@@ -1,0 +1,27 @@
+name = "minirust-lean"
+version = "0.1.0"
+defaultTargets = ["Specr", "MiniRust", "parse-json-test", "minirun-lean"]
+
+[leanOptions]
+autoImplicit = false
+relaxedAutoImplicit = false
+
+[[require]]
+name = "iris"
+git.url = "https://github.com/leanprover-community/iris-lean.git"
+git.subDir = "Iris"
+rev = "v4.35.0"
+
+[[lean_lib]]
+name = "Specr"
+
+[[lean_lib]]
+name = "MiniRust"
+
+[[lean_exe]]
+name = "parse-json-test"
+root = "ParseJsonTest"
+
+[[lean_exe]]
+name = "minirun-lean"
+root = "MiniRun"
