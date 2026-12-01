@@ -1,6 +1,6 @@
-import MiniRust.Lang.Machine
-import MiniRust.Mem.Basic
-import MiniRust.Mem.TreeBorrows
+import MiniRustSpec.Lang.Machine
+import MiniRustSpec.Mem.Basic
+import MiniRustSpec.Mem.TreeBorrows
 
 namespace MiniRust
 

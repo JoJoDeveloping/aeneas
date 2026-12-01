@@ -1,5 +1,5 @@
 import MiniRust.Iris.PlaceAlgebra
-import MiniRust.Lang.EnumWf
+import MiniRust.Meta.EnumWf
 
 /-!
 # Sum, Union, & PatternedPrim Place Algebra in Iris (`IProp GF`)

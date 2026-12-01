@@ -1,6 +1,6 @@
 import Iris
 import Specr.ITree
-import MiniRust.Lang.Machine
+import MiniRustSpec.Lang.Machine
 
 namespace MiniRust.Iris
 

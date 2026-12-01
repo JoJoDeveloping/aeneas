@@ -1,5 +1,5 @@
 import MiniRust.Iris.ITreeWP
-import MiniRust.Lang.LangStep
+import MiniRustSpec.Lang.LangStep
 
 namespace MiniRust.Iris
 

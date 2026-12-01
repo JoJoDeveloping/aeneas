@@ -1,7 +1,7 @@
 import Iris
-import MiniRust.Mem.Basic
-import MiniRust.Lang.LangStep
-import MiniRust.Lang.EnumWf
+import MiniRustSpec.Mem.Basic
+import MiniRustSpec.Lang.LangStep
+import MiniRust.Meta.EnumWf
 import MiniRust.Iris.ITreeWP
 
 open _root_.Iris _root_.Iris.Std _root_.Iris.BI _root_.Iris.ProofMode

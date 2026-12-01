@@ -1,19 +1,20 @@
 name = "minirust-lean"
 version = "0.1.0"
-defaultTargets = ["Specr", "MiniRust", "parse-json-test", "minirun-lean"]
+defaultTargets = ["MiniRust", "parse-json-test", "minirun-lean"]
 
 [leanOptions]
 autoImplicit = false
 relaxedAutoImplicit = false
 
 [[require]]
+name = "minirust-tcb"
+path = "tcb"
+
+[[require]]
 name = "iris"
 git.url = "https://github.com/leanprover-community/iris-lean.git"
 git.subDir = "Iris"
 rev = "v4.35.0"
-
-[[lean_lib]]
-name = "Specr"
 
 [[lean_lib]]
 name = "MiniRust"

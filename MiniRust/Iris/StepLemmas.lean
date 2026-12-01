@@ -1,6 +1,6 @@
-import MiniRust.Lang.Machine
-import MiniRust.Lang.EnumWf
-import MiniRust.Mem.Basic
+import MiniRustSpec.Lang.Machine
+import MiniRust.Meta.EnumWf
+import MiniRustSpec.Mem.Basic
 
 /-! # Finite-Branching Adequacy Support & Operational Reduction Lemmas
 

@@ -1,4 +1,4 @@
-import MiniRust
+import MiniRust.Run
 
 open Specr MiniRust
 open Lean (Json fromJson?)

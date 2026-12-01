@@ -6,16 +6,20 @@ This document describes the architecture, module layering, runtime execution mod
 
 ## 1. High-Level Package & Build Structure
 
-`minirust-lean` is a standalone Lean 4 (`leanprover/lean4:v4.35.0`) Lake workspace configured in [lakefile.toml](file:///usr/local/google/home/jhostert/internship/minirust/minirust-lean/lakefile.toml) with strict binder hygiene (`autoImplicit = false`, `relaxedAutoImplicit = false`) and upstream [`iris-lean`](https://github.com/leanprover-community/iris-lean) (`v4.35.0`, mathlib-free: `Iris`, `batteries`, `Qq`) for its `MiniRust/Iris/*` program-logic layer.
+`minirust-lean` is split into **two Lake packages** (`leanprover/lean4:v4.35.0`, `autoImplicit = false`, `relaxedAutoImplicit = false`) to enforce a hard, compiler-checked TCB boundary:
 
-It builds four default targets (`742` Lake build jobs total, including pre-built `Iris` dependencies):
+1. **Standalone TCB package — [tcb/](file:///usr/local/google/home/jhostert/internship/minirust/minirust-lean/tcb) (`minirust-tcb`, [tcb/lakefile.toml](file:///usr/local/google/home/jhostert/internship/minirust/minirust-lean/tcb/lakefile.toml))**: Zero external dependencies (no `iris-lean`, `batteries`, or `Qq`; `cd tcb && lake build` compiles in 32 jobs).
+   - `Specr` ([tcb/Specr.lean](file:///usr/local/google/home/jhostert/internship/minirust/minirust-lean/tcb/Specr.lean)): Lean encoding of `libspecr` (Interaction Trees, `SafeSteps`/`SafeStepsIO`, `SpecInt`/`Size`/`Align`, canonical collections, and `serde_json` codecs).
+   - `MiniRustSpec` ([tcb/MiniRustSpec.lean](file:///usr/local/google/home/jhostert/internship/minirust/minirust-lean/tcb/MiniRustSpec.lean), `namespace MiniRust`): Complete MiniRust operational specification (`Prelude/*`, `Mem/*`, `Lang/{Types,Values,Syntax,Representation,EnumWfCheck,WellFormed,MachineState,Step/*,LangStep,Machine}.lean`).
+2. **Proofs, Program Logic, & Tooling package — [minirust-lean](file:///usr/local/google/home/jhostert/internship/minirust/minirust-lean) ([lakefile.toml](file:///usr/local/google/home/jhostert/internship/minirust/minirust-lean/lakefile.toml))**: Requires local `minirust-tcb` (`path = "tcb"`) + upstream [`iris-lean`](https://github.com/leanprover-community/iris-lean) (`v4.35.0`, mathlib-free: `Iris`, `batteries`, `Qq`).
 
-| Target | Kind | Root Module | Role |
+| Package / Target | Kind | Root Module | Role |
 |---|---|---|---|
-| `Specr` | `lean_lib` | [Specr.lean](file:///usr/local/google/home/jhostert/internship/minirust/minirust-lean/Specr.lean) | Lean encoding of `libspecr`: Interaction Trees, machine-independent integer/layout primitives, canonical collections, and `serde_json` codecs |
-| `MiniRust` | `lean_lib` | [MiniRust.lean](file:///usr/local/google/home/jhostert/internship/minirust/minirust-lean/MiniRust.lean) | Complete MiniRust AST, representation relation + unconditional round-trip proofs, strengthened computable enum well-formedness checker, `BasicMemory` + `TreeBorrowsMemory` + split-step SC-DRF `ConcurrentMemory`, algebraic ITree `Machine.step` (`expandNonAtomic` + `stepUntilYield`), upstream `Iris-Lean` (`IProp GF`) *Program Logics à la Carte* WP + adequacy (`MiniRust/Iris/*`), pure/IO runners, and kernel proofs |
-| `parse-json-test` | `lean_exe` | [ParseJsonTest.lean](file:///usr/local/google/home/jhostert/internship/minirust/minirust-lean/ParseJsonTest.lean) | Batch validator checking JSON parsing, `ToJson`/`FromJson` AST round-trip equality, local layout computation, and `Program.checkWf` |
-| `minirun-lean` | `lean_exe` | [MiniRun.lean](file:///usr/local/google/home/jhostert/internship/minirust/minirust-lean/MiniRun.lean) | Drop-in CLI interpreter matching upstream `minirun` flags, stdout/stderr behavior, and exit codes (`0`, `101`, `102`) |
+| `tcb` / `Specr` | `lean_lib` (TCB) | [tcb/Specr.lean](file:///usr/local/google/home/jhostert/internship/minirust/minirust-lean/tcb/Specr.lean) | Lean encoding of `libspecr`: Interaction Trees, `SafeSteps`/`SafeStepsIO`, integer/layout primitives, canonical collections, and `serde_json` codecs |
+| `tcb` / `MiniRustSpec` | `lean_lib` (TCB) | [tcb/MiniRustSpec.lean](file:///usr/local/google/home/jhostert/internship/minirust/minirust-lean/tcb/MiniRustSpec.lean) | Complete MiniRust operational spec: AST, byte representation, pure `WfM` + `EnumWfCheck`, `BasicMem`/`TreeBorrowsMemory`/`ConcurrentMemory`, and algebraic ITree `Machine.new`/`Machine.step` |
+| `MiniRust` | `lean_lib` | [MiniRust.lean](file:///usr/local/google/home/jhostert/internship/minirust/minirust-lean/MiniRust.lean) | Meta-theory proofs (`MiniRust/Meta/{RepresentationLemmas,EnumWf}.lean`), upstream `Iris-Lean` (`IProp GF`) program logic & showcases (`MiniRust/Iris/*`), pure/IO runners (`MiniRust/Run.lean`, `RunSoundness.lean`), and tests (`MiniRust/Tests.lean`) |
+| `parse-json-test` | `lean_exe` | [ParseJsonTest.lean](file:///usr/local/google/home/jhostert/internship/minirust/minirust-lean/ParseJsonTest.lean) | Batch validator (`import MiniRustSpec`) checking JSON parsing, `ToJson`/`FromJson` AST round-trip equality, local layout computation, and `Program.checkWf` |
+| `minirun-lean` | `lean_exe` | [MiniRun.lean](file:///usr/local/google/home/jhostert/internship/minirust/minirust-lean/MiniRun.lean) | Drop-in CLI interpreter (`import MiniRust.Run`) matching upstream `minirun` flags, stdout/stderr behavior, and exit codes (`0`, `101`, `102`) |
 
 ### Module Dependency DAG
 
