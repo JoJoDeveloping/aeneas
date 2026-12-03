@@ -195,7 +195,11 @@ mutual
       checkTyLayoutWf T prog self
     | self@(.Tuple sized_fields sized_head_layout unsized_field) => do
       let attached := attachTupleFieldsWf T prog sized_fields
-      let sorted := SpecList.sortByKey attached Prod.fst
+      let sorted := SpecList.sortByKey attached fun (offset, ty, _) =>
+        let sz := match ty.layout? T with
+          | some (.Sized sz _) => sz
+          | _ => Size.ZERO
+        (offset, sz)
       let mut last_end := Size.ZERO
       for (offset, ty, wfAction) in sorted do
         wfAction

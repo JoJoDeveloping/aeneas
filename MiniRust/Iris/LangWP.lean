@@ -196,7 +196,7 @@ theorem ptr_valid_checkPtr {T : Type} [Target T]
   | none =>
     cases ptr_ty with
     | Ref _ _ | Box _ => cases hsp
-    | Raw _ | FnPtr =>
+    | Raw _ =>
       ipureintro
       unfold GlobalEnv.checkPtr ensureElseUb
       simp only [Memory.T] at h1 ⊢
@@ -204,6 +204,17 @@ theorem ptr_valid_checkPtr {T : Type} [Target T]
         Bind.bind, ExceptT.bind, ExceptT.bindCont, ExceptT.run, ExceptT.mk,
         Pure.pure, ExceptT.pure, ITree.pure, ITree.bind]
       erw [hmeta]; rfl
+    | FnPtr =>
+      icases Hsp with %hne0
+      ipureintro
+      unfold GlobalEnv.checkPtr ensureElseUb
+      simp only [Memory.T] at h1 ⊢
+      simp only [h1, hsp, Bool.not_true, Bool.false_eq_true, ↓reduceIte,
+        Bind.bind, ExceptT.bind, ExceptT.bindCont, ExceptT.run, ExceptT.mk,
+        Pure.pure, ExceptT.pure, ITree.pure, ITree.bind]
+      erw [hmeta]
+      simp only [ITree.bind, ExceptT.bindCont, bne_iff_ne.mpr hne0,
+        Bool.not_true, Bool.false_eq_true, ↓reduceIte]
     | VTablePtr tn =>
       icases Hsp with %hvt_ex
       rcases hvt_ex with ⟨vt, hvt, htn⟩

@@ -240,7 +240,9 @@ mutual
     | .Ptr ptr_type =>
       let psz := Target.ptrSize T
       if 0 < psz.raw then
-        let thinIvs := if ptr_type.safePointee.isSome then [(1, intMod psz)] else [(0, intMod psz)]
+        let thinIvs :=
+          if ptr_type.safePointee.isSome || ptr_type == .FnPtr then [(1, intMod psz)]
+          else [(0, intMod psz)]
         if ptr_type.metaKind == .None then [((Size.ZERO, psz), thinIvs)]
         else [((Size.ZERO, psz), thinIvs), ((psz, psz), [(0, intMod psz)])]
       else []
@@ -385,56 +387,6 @@ def checkEnumVariantsLocalGaloisWf (T : Type) [Target T] (disc : Discriminator) 
     if vty.isInhabited then
       checkDiscrComplete d (variantValidScalars (vty.validScalars T) vtagger) disc
     checkEnumVariantsLocalGaloisWf T disc rest
-
-mutual
-  /-- Computable syntactic enum well-formedness check (`tags_preserve_payload`, `discr_complete`,
-  and `discr_tags_le_defined` from `enum_wf_properties.md`), recursing into all child types. -/
-  def checkEnumGaloisWf (T : Type) [Target T] : Ty → WfM Unit
-    | .Bool | .Int _ | .Ptr _ | .TraitObject _ => .ok ()
-    | .PatternedPrim inner _ => checkEnumGaloisWf T inner
-    | .Tuple flds _ unsized => do
-      checkTupleFieldsGaloisWf T flds
-      match unsized with
-      | none => .ok ()
-      | some uf => checkEnumGaloisWf T uf
-    | .Array elem _ => checkEnumGaloisWf T elem
-    | .Slice elem => checkEnumGaloisWf T elem
-    | .Union flds _ _ _ => checkTupleFieldsGaloisWf T flds
-    | .Enum ⟨entries⟩ _ disc _ _ => do
-      checkEnumVariantsGaloisWf T disc entries
-      checkDiscrTagsLeDefined ⟨entries⟩ [] disc
-  termination_by ty => sizeOf ty
-  decreasing_by
-    all_goals
-      try simp only [Ty.Slice.sizeOf_spec] at *
-      first | omega | (simp_wf; omega)
-
-  def checkTupleFieldsGaloisWf (T : Type) [Target T] : List (Offset × Ty) → WfM Unit
-    | [] => .ok ()
-    | (_, fty) :: fs => do
-      checkEnumGaloisWf T fty
-      checkTupleFieldsGaloisWf T fs
-  termination_by fs => sizeOf fs
-  decreasing_by
-    all_goals
-      try simp only [Prod.mk.sizeOf_spec] at *
-      simp_wf; omega
-
-  def checkEnumVariantsGaloisWf (T : Type) [Target T] (disc : Discriminator) :
-      List (Int × Variant) → WfM Unit
-    | [] => .ok ()
-    | (d, ⟨vty, vtagger⟩) :: rest => do
-      checkEnumGaloisWf T vty
-      checkTaggerDisjointAux vtagger.entries (vty.usedBytes T)
-      if vty.isInhabited then
-        checkDiscrComplete d (variantValidScalars (vty.validScalars T) vtagger) disc
-      checkEnumVariantsGaloisWf T disc rest
-  termination_by vs => sizeOf vs
-  decreasing_by
-    all_goals
-      try simp only [Prod.mk.sizeOf_spec, Variant.mk.sizeOf_spec] at *
-      simp_wf; omega
-end
 
 end EnumGaloisCheck
 

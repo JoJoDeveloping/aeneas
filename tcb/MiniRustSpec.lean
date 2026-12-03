@@ -14,11 +14,6 @@ import MiniRustSpec.Lang.Representation
 import MiniRustSpec.Lang.EnumWfCheck
 import MiniRustSpec.Lang.WellFormed
 import MiniRustSpec.Lang.MachineState
-import MiniRustSpec.Lang.Step.Operators
-import MiniRustSpec.Lang.Step.Expressions
-import MiniRustSpec.Lang.Step.Statements
-import MiniRustSpec.Lang.Step.Locks
-import MiniRustSpec.Lang.Step.Intrinsics
-import MiniRustSpec.Lang.Step.Terminators
+import MiniRustSpec.Lang.StepHelpers
 import MiniRustSpec.Lang.LangStep
 import MiniRustSpec.Lang.Machine

@@ -1,6 +1,6 @@
 name = "minirust-lean"
 version = "0.1.0"
-defaultTargets = ["MiniRust", "parse-json-test", "minirun-lean"]
+defaultTargets = ["MiniRust", "parse-json-test", "minirun-lean", "poly-json-test", "llbc-json-test"]
 
 [leanOptions]
 autoImplicit = false
@@ -26,3 +26,11 @@ root = "ParseJsonTest"
 [[lean_exe]]
 name = "minirun-lean"
 root = "MiniRun"
+
+[[lean_exe]]
+name = "poly-json-test"
+root = "PolyJsonTest"
+
+[[lean_exe]]
+name = "llbc-json-test"
+root = "LlbcJsonTest"

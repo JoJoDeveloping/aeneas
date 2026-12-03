@@ -1094,6 +1094,7 @@ theorem iwp_evalValue_constructWidePointer_slice_raw {T : Type} [Target T]
     rw [hsafe]
     cases ptr_ty with
     | VTablePtr tn => exact absurd rfl (hnot_vt tn)
+    | FnPtr => simp [PtrType.metaKind] at hmk
     | _ => itrivial
   isplitr [HΦ]
   · ipureintro; refine ⟨hlv, hrv, ?_⟩
@@ -1681,6 +1682,7 @@ theorem iwp_evalValue_unOp_cast_transmute_rawPtr {T : Type} [Target T]
     (hnew_mk : new_ptr_ty.metaKind = .None)
     (hnew_safe : new_ptr_ty.safePointee = none)
     (hnot_vt : ∀ tn, new_ptr_ty ≠ .VTablePtr tn)
+    (hnot_fn : new_ptr_ty ≠ .FnPtr)
     (Φ : (Value (BasicProvenance Unit) × Ty) × Thread (BasicMem T) → IProp GF)
     (P : IProp GF)
     (hop : P ⊢ iwp_itree (lang_iHandler T H_conc LeakPost) NoErrPost (self.evalValueLang env operand).run
@@ -1732,6 +1734,7 @@ theorem iwp_evalValue_unOp_cast_transmute_rawPtr {T : Type} [Target T]
     rw [hnew_safe]
     cases new_ptr_ty with
     | VTablePtr tn => exact absurd rfl (hnot_vt tn)
+    | FnPtr => exact absurd rfl hnot_fn
     | _ => itrivial
   iintro _; iexact HΦ
 

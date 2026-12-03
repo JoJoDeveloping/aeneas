@@ -560,6 +560,56 @@ end
 
 end ComputableHelpers
 
+mutual
+  /-- Computable syntactic enum well-formedness check (`tags_preserve_payload`, `discr_complete`,
+  and `discr_tags_le_defined` from `enum_wf_properties.md`), recursing into all child types. -/
+  def checkEnumGaloisWf (T : Type) [Target T] : Ty → WfM Unit
+    | .Bool | .Int _ | .Ptr _ | .TraitObject _ => .ok ()
+    | .PatternedPrim inner _ => checkEnumGaloisWf T inner
+    | .Tuple flds _ unsized => do
+      checkTupleFieldsGaloisWf T flds
+      match unsized with
+      | none => .ok ()
+      | some uf => checkEnumGaloisWf T uf
+    | .Array elem _ => checkEnumGaloisWf T elem
+    | .Slice elem => checkEnumGaloisWf T elem
+    | .Union flds _ _ _ => checkTupleFieldsGaloisWf T flds
+    | .Enum ⟨entries⟩ _ disc _ _ => do
+      checkEnumVariantsGaloisWf T disc entries
+      checkDiscrTagsLeDefined ⟨entries⟩ [] disc
+  termination_by ty => sizeOf ty
+  decreasing_by
+    all_goals
+      try simp only [Ty.Slice.sizeOf_spec] at *
+      first | omega | (simp_wf; omega)
+
+  def checkTupleFieldsGaloisWf (T : Type) [Target T] : List (Offset × Ty) → WfM Unit
+    | [] => .ok ()
+    | (_, fty) :: fs => do
+      checkEnumGaloisWf T fty
+      checkTupleFieldsGaloisWf T fs
+  termination_by fs => sizeOf fs
+  decreasing_by
+    all_goals
+      try simp only [Prod.mk.sizeOf_spec] at *
+      simp_wf; omega
+
+  def checkEnumVariantsGaloisWf (T : Type) [Target T] (disc : Discriminator) :
+      List (Int × Variant) → WfM Unit
+    | [] => .ok ()
+    | (d, ⟨vty, vtagger⟩) :: rest => do
+      checkEnumGaloisWf T vty
+      checkTaggerDisjointAux vtagger.entries (vty.usedBytes T)
+      if vty.isInhabited then
+        checkDiscrComplete d (variantValidScalars (vty.validScalars T) vtagger) disc
+      checkEnumVariantsGaloisWf T disc rest
+  termination_by vs => sizeOf vs
+  decreasing_by
+    all_goals
+      try simp only [Prod.mk.sizeOf_spec, Variant.mk.sizeOf_spec] at *
+      simp_wf; omega
+end
+
 section InversionAndBounds
 
 theorem checkEnumGaloisWf_ok_of_isOk {T : Type} [Target T] {ty : Ty}
@@ -2629,7 +2679,7 @@ private theorem ptr_roundtrip_and_scalars (T : Type) [Target T] (prog : Program)
       unfold Ty.layout? at hlay; simp [hmk] at hlay; cases hlay; rfl
     subst hsz_eq
     have hthin_key : BytesSatisfyKey T bs0 (Size.ZERO, Target.ptrSize T)
-        (if ptr_type.safePointee.isSome then [(1, intMod (Target.ptrSize T))]
+        (if ptr_type.safePointee.isSome || ptr_type == .FnPtr then [(1, intMod (Target.ptrSize T))]
           else [(0, intMod (Target.ptrSize T))]) := by
       obtain ⟨_, _, h2⟩ := panic_bind_eq_ret _ _ _ h1
       obtain ⟨bs_u8, hbs_u8, henc0, _⟩ := encodePtr_eq_ret T ptr.thin_pointer hv.1
@@ -2648,27 +2698,29 @@ private theorem ptr_roundtrip_and_scalars (T : Type) [Target T] (prog : Program)
       refine ⟨hpos, by simp [Size.ZERO, hbs0_len], bs0, ptr.thin_pointer.addr, hsub, hdec_u, ?_⟩
       split
       · rename_i hs
-        cases hsp : ptr_type.safePointee with
-        | none => rw [hsp] at hs; cases hs
-        | some pi =>
-          rw [hsp] at hv
-          obtain ⟨hne, _⟩ := hv.2.2
-          have hge1 : 1 ≤ ptr.thin_pointer.addr := by
-            cases h0 : ptr.thin_pointer.addr with
-            | ofNat k => cases k with
-              | zero => exact absurd h0 hne
-              | succ m => exact Int.ofNat_le.mpr (Nat.succ_le_succ (Nat.zero_le m))
-            | negSucc k => rw [h0] at hu0; cases hu0
-          exact ⟨(1, intMod (Target.ptrSize T)), by simp, hge1, hult⟩
+        have hne : ptr.thin_pointer.addr ≠ 0 := by
+          cases hsp : ptr_type.safePointee with
+          | some pi => rw [hsp] at hv; exact hv.2.2.1
+          | none =>
+            rw [hsp] at hs hv
+            cases ptr_type with
+            | FnPtr => exact hv.2.2
+            | Ref _ _ | Box _ | Raw _ | VTablePtr _ => cases hs
+        have hge1 : 1 ≤ ptr.thin_pointer.addr := by
+          cases h0 : ptr.thin_pointer.addr with
+          | ofNat k => cases k with
+            | zero => exact absurd h0 hne
+            | succ m => exact Int.ofNat_le.mpr (Nat.succ_le_succ (Nat.zero_le m))
+          | negSucc k => rw [h0] at hu0; cases hu0
+        exact ⟨(1, intMod (Target.ptrSize T)), by simp, hge1, hult⟩
       · exact ⟨(0, intMod (Target.ptrSize T)), by simp, hu0, hult⟩
     have hthin_nz : ptr.thin_pointer.addr ≠ 0 →
         BytesSatisfyKey T bs0 (Size.ZERO, Target.ptrSize T) [(1, intMod (Target.ptrSize T))] := by
       intro hne
       rcases hthin_key with ⟨hp1, hp2, sub, u, hsub, hdec_u, hm⟩
-      cases hsp : ptr_type.safePointee with
-      | some _ => simp only [hsp, Option.isSome_some, ↓reduceIte] at hm; exact ⟨hp1, hp2, sub, u, hsub, hdec_u, hm⟩
-      | none =>
-        simp only [hsp, Option.isSome_none, Bool.false_eq_true, ↓reduceIte] at hm
+      by_cases hcond : ptr_type.safePointee.isSome || ptr_type == .FnPtr
+      · simp only [hcond, ↓reduceIte] at hm; exact ⟨hp1, hp2, sub, u, hsub, hdec_u, hm⟩
+      · simp only [hcond, Bool.false_eq_true, ↓reduceIte] at hm
         obtain ⟨_, hiv_m, hu0, hult⟩ := hm
         simp only [List.mem_singleton] at hiv_m; subst hiv_m
         have hlu : u = ptr.thin_pointer.addr := by
@@ -2695,7 +2747,9 @@ private theorem ptr_roundtrip_and_scalars (T : Type) [Target T] (prog : Program)
           ⟨(1, intMod (Target.ptrSize T)), by simp, hge1, hult⟩⟩
     have hnone_beq : (PointerMetaKind.None == PointerMetaKind.None) = true := rfl
     refine ⟨fun p hp => ?_, hthin_nz, fun bs1 hbs1 hag => ?_⟩
-    · unfold Ty.validScalars at hp; simp [hpos, hmk, hnone_beq] at hp; subst hp; exact hthin_key
+    · unfold Ty.validScalars at hp
+      simp only [hpos, hmk, hnone_beq, ↓reduceIte, List.mem_singleton] at hp
+      subst hp; exact hthin_key
     · have hag' : AgreesOn bs1 bs0 [(Size.ZERO, Target.ptrSize T)] :=
         agreesOn_mono bs1 bs0 _ _ (fun x hx => by unfold Ty.usedBytes; simp [hpos, hmk, hnone_beq] at hx ⊢; exact hx) hag
       rw [bs_eq_of_agreesOn_full bs1 bs0 (Target.ptrSize T) hpos hbs1 hbs0_len hag']; exact hdec0
@@ -2723,7 +2777,7 @@ private theorem ptr_roundtrip_and_scalars (T : Type) [Target T] (prog : Program)
     have hlen_b1 := (writeSubsliceAtIndexM_spec _ enc0 bytes1 Size.ZERO.bytes hw1).2.2.2
     simp only [List.length_replicate, Size.bytesNat] at hlen_b1
     have hthin_key : BytesSatisfyKey T bs0 (Size.ZERO, Target.ptrSize T)
-        (if ptr_type.safePointee.isSome then [(1, intMod (Target.ptrSize T))]
+        (if ptr_type.safePointee.isSome || ptr_type == .FnPtr then [(1, intMod (Target.ptrSize T))]
           else [(0, intMod (Target.ptrSize T))]) := by
       have hdisj : (0 : Nat) + (Target.ptrSize T).raw ≤ (Target.ptrSize T).raw ∨
           (Target.ptrSize T).raw + (Target.ptrSize T).raw ≤ 0 := Or.inl (by omega)
@@ -2733,22 +2787,25 @@ private theorem ptr_roundtrip_and_scalars (T : Type) [Target T] (prog : Program)
       have hdec_u := decodeIntBytes_unsigned_of_data T (Target.ptrSize T) ptr.thin_pointer.addr enc0 bs_u8 hmap0 hbs_u8
       obtain ⟨hu0, hult⟩ := unsigned_nonneg_of_inBounds ptr.thin_pointer.addr (Target.ptrSize T) hv.1
       have hmem0 : memIvs ptr.thin_pointer.addr
-          (if ptr_type.safePointee.isSome then [(1, intMod (Target.ptrSize T))]
+          (if ptr_type.safePointee.isSome || ptr_type == .FnPtr then [(1, intMod (Target.ptrSize T))]
             else [(0, intMod (Target.ptrSize T))]) := by
         split
         · rename_i hs
-          cases hsp : ptr_type.safePointee with
-          | none => rw [hsp] at hs; cases hs
-          | some pi =>
-            rw [hsp] at hv
-            obtain ⟨hne, _⟩ := hv.2.2
-            have hge1 : 1 ≤ ptr.thin_pointer.addr := by
-              cases h0 : ptr.thin_pointer.addr with
-              | ofNat k => cases k with
-                | zero => exact absurd h0 hne
-                | succ m => exact Int.ofNat_le.mpr (Nat.succ_le_succ (Nat.zero_le m))
-              | negSucc k => rw [h0] at hu0; cases hu0
-            exact ⟨(1, intMod (Target.ptrSize T)), by simp, hge1, hult⟩
+          have hne : ptr.thin_pointer.addr ≠ 0 := by
+            cases hsp : ptr_type.safePointee with
+            | some pi => rw [hsp] at hv; exact hv.2.2.1
+            | none =>
+              rw [hsp] at hs hv
+              cases ptr_type with
+              | FnPtr => exact hv.2.2
+              | Ref _ _ | Box _ | Raw _ | VTablePtr _ => cases hs
+          have hge1 : 1 ≤ ptr.thin_pointer.addr := by
+            cases h0 : ptr.thin_pointer.addr with
+            | ofNat k => cases k with
+              | zero => exact absurd h0 hne
+              | succ m => exact Int.ofNat_le.mpr (Nat.succ_le_succ (Nat.zero_le m))
+            | negSucc k => rw [h0] at hu0; cases hu0
+          exact ⟨(1, intMod (Target.ptrSize T)), by simp, hge1, hult⟩
         · exact ⟨(0, intMod (Target.ptrSize T)), by simp, hu0, hult⟩
       cases hmk_c : ptr_type.metaKind <;> rw [hmk_c] at hmval h4
       · exact absurd hmk_c hmk
@@ -2817,10 +2874,9 @@ private theorem ptr_roundtrip_and_scalars (T : Type) [Target T] (prog : Program)
         BytesSatisfyKey T bs0 (Size.ZERO, Target.ptrSize T) [(1, intMod (Target.ptrSize T))] := by
       intro hne
       rcases hthin_key with ⟨hp1, hp2, sub, u, hsub, hdec_u, hm⟩
-      cases hsp : ptr_type.safePointee with
-      | some _ => simp only [hsp, Option.isSome_some, ↓reduceIte] at hm; exact ⟨hp1, hp2, sub, u, hsub, hdec_u, hm⟩
-      | none =>
-        simp only [hsp, Option.isSome_none, Bool.false_eq_true, ↓reduceIte] at hm
+      by_cases hcond : ptr_type.safePointee.isSome || ptr_type == .FnPtr
+      · simp only [hcond, ↓reduceIte] at hm; exact ⟨hp1, hp2, sub, u, hsub, hdec_u, hm⟩
+      · simp only [hcond, Bool.false_eq_true, ↓reduceIte] at hm
         obtain ⟨_, hiv_m, hu0, hult⟩ := hm
         simp only [List.mem_singleton] at hiv_m; subst hiv_m
         have hge1 : 1 ≤ u := by
@@ -3546,13 +3602,18 @@ private theorem wf_tuple_subtypes (T : Type) [Target T] (prog : Program)
     cases hlay : t.layout? T with
     | none => rfl
     | some lay => cases lay <;> rfl
-  have hrun : forIn (SpecList.sortByKey (Ty.attachTupleFieldsWf T prog fields) Prod.fst) Size.ZERO
+  let keyFn : Offset × Ty × WfM Unit → Offset × Size := fun (offset, ty, _) =>
+    let sz := match ty.layout? T with
+      | some (.Sized sz _) => sz
+      | _ => Size.ZERO
+    (offset, sz)
+  have hrun : forIn (SpecList.sortByKey (Ty.attachTupleFieldsWf T prog fields) keyFn) Size.ZERO
       (fun x s => do let s' ← step x s; pure (ForInStep.yield s')) = .ok final := by
     rw [hstep_fun]; exact hloop
   have hall := forIn_yield_all (P := fun x : Offset × Ty × WfM Unit => x.2.2 = .ok ())
     _ Size.ZERO final step hrun (fun ⟨_, _, w⟩ _ _ _ hs => by
       obtain ⟨_, hw, _⟩ := wf_bind_ok _ _ _ hs; exact hw)
-  have hperm := sortByKey_perm (Ty.attachTupleFieldsWf T prog fields) Prod.fst
+  have hperm := sortByKey_perm (Ty.attachTupleFieldsWf T prog fields) keyFn
   refine ⟨fun ⟨o, t⟩ hf => ?_, fun uf hu => ?_⟩
   · have hm : (o, t, Ty.checkWf T prog t) ∈ Ty.attachTupleFieldsWf T prog fields := by
       rw [attachTupleFieldsWf_eq_map']; exact List.mem_map_of_mem hf

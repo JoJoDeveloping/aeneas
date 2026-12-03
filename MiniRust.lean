@@ -34,4 +34,14 @@ import MiniRust.Iris.ShowcaseEnumUnion
 import MiniRust.Iris.ShowcaseAtomicLC
 import MiniRust.Iris.ShowcaseExposedProv
 import MiniRust.Iris.CompleteLogicTests
+import MiniRust.Poly.Syntax
+import MiniRust.Poly.Json
+import MiniRust.Poly.Monomorphize
+import MiniRust.Poly.HasRepr
+import MiniRust.Poly.LayoutCompute
+import MiniRust.LLBC.Syntax
+import MiniRust.LLBC.Json
+import MiniRust.LLBC.Destructure
+import MiniRust.LLBC.Oracle
+import MiniRust.LLBC.Lower
 import MiniRust.Tests

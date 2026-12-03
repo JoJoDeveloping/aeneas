@@ -2730,6 +2730,7 @@ def ptr_valid (T : Type) [Target T] {GF : BundledGFunctors} [_G : BasicMemGS T G
        match ptr_ty with
        | .VTablePtr trait_name =>
          ⌜∃ vt, (env.vtableFromPtr ptr.thin_pointer).run = .ret (.ok vt) ∧ vt.trait_name = trait_name⌝
+       | .FnPtr => ⌜ptr.thin_pointer.addr ≠ 0⌝
        | _ => emp))
 
 instance ptr_valid_persistent (T : Type) [Target T] {GF : BundledGFunctors} [G : BasicMemGS T GF]
@@ -3089,17 +3090,36 @@ mutual
     | .Ptr ptr_ty => by
       cases v with
       | Ptr ptr =>
-        simp only [val_valid, ValueValid, ptr_valid]
+        simp only [val_valid, ptr_valid]
         cases hsp : ptr_ty.safePointee with
         | none =>
-          iintro ⟨%h1, %h2, _⟩
-          ipureintro; refine ⟨h1, ?_, trivial⟩
-          cases hmk : ptr_ty.metaKind <;> cases hm : ptr.metadata <;> rw [hmk, hm] at h2 <;>
-            try exact h2
-          all_goals (rename_i pm; cases pm <;> first | exact h2 | exact h2.1 | exact False.elim h2)
+          cases hpt : ptr_ty with
+          | Ref _ _ | Box _ => rw [hpt] at hsp; cases hsp
+          | FnPtr =>
+            iintro ⟨%h1, %h2, %hne⟩
+            ipureintro; unfold ValueValid
+            simp only [PtrType.safePointee, PtrType.metaKind] at h2 ⊢
+            refine ⟨h1, ?_, hne⟩
+            cases hm : ptr.metadata <;> rw [hm] at h2 <;> exact h2
+          | Raw mk =>
+            iintro ⟨%h1, %h2, _⟩
+            ipureintro; unfold ValueValid
+            dsimp only [PtrType.safePointee]
+            refine ⟨h1, ?_, trivial⟩
+            cases mk <;> cases hm : ptr.metadata <;> rw [hm] at h2 <;> try exact h2
+            all_goals (rename_i pm; cases pm <;> first | exact h2 | exact h2.1 | exact False.elim h2)
+          | VTablePtr _ =>
+            iintro ⟨%h1, %h2, _⟩
+            ipureintro; unfold ValueValid
+            dsimp only [PtrType.safePointee]
+            refine ⟨h1, ?_, trivial⟩
+            cases hm : ptr.metadata <;> rw [hm] at h2 <;> try exact h2
+            all_goals (rename_i pm; cases pm <;> first | exact h2 | exact h2.1 | exact False.elim h2)
         | some pointee =>
           iintro ⟨%h1, %h2, %sz, %al, %hsizes⟩
-          ipureintro; refine ⟨h1, ?_, hsizes.2.2.2.1, hsizes.2.2.2.2.2⟩
+          ipureintro; unfold ValueValid
+          rw [hsp]; dsimp only
+          refine ⟨h1, ?_, hsizes.2.2.2.1, hsizes.2.2.2.2.2⟩
           cases hmk : ptr_ty.metaKind <;> cases hm : ptr.metadata <;> rw [hmk, hm] at h2 <;>
             try exact h2
           all_goals (rename_i pm; cases pm <;> first | exact h2 | exact h2.1 | exact False.elim h2)

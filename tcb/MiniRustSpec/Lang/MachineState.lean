@@ -57,13 +57,6 @@ structure GlobalEnv (M : Type) [inst : Memory M] where
   stdout : DynWrite
   stderr : DynWrite
 
-/-- Single-threaded execution state (thread-local stack/unwind state + shared memory/provenance),
-decoupled from the multi-threaded scheduler pool and lock table. -/
-structure ThreadExec (M : Type) [inst : Memory M] where
-  mem : ConcurrentMemory M
-  intptrcast : IntPtrCast inst.Provenance
-  thread : Thread M
-
 /-- Algebraic concurrency requests emitted by a single thread (`Thread.stepLang`). -/
 inductive ConcReq (M : Type) [inst : Memory M] : Type where
   | spawn (initFrame : StackFrame M)
@@ -348,6 +341,8 @@ def checkPtr {M : Type} [inst : Memory M] (self : GlobalEnv M)
   else if let .VTablePtr trait_name := ptr_ty then
     let vtable ← self.vtableFromPtr ptr.thin_pointer
     ensureElseUb (vtable.trait_name == trait_name) "Value::Ptr: invalid vtable in metadata"
+  else if let .FnPtr := ptr_ty then
+    ensureElseUb (ptr.thin_pointer.addr != 0) "Value::Ptr: null function pointer"
 
 mutual
   def checkValue {M : Type} [inst : Memory M] (self : GlobalEnv M)
@@ -416,66 +411,6 @@ mutual
       apply Prod.Lex.right; simp_wf; omega
 end
 
-def checkPtrDeref {M : Type} [inst : Memory M] (self : GlobalEnv M) (mem : ConcurrentMemory M)
-    (ptr : Pointer inst.Provenance) (ptr_ty : PtrType) : ResultPanicM Unit := do
-  if let some pointee := ptr_ty.safePointee then
-    let size ← liftM (self.computeSize pointee.layout ptr.metadata)
-    let derefOk ← liftM (mem.isDereferenceable ptr.thin_pointer size)
-    ensureElseUb derefOk "Value::Ptr: non-dereferenceable safe pointer"
-
-mutual
-  def checkValueDeref {M : Type} [inst : Memory M] (self : GlobalEnv M) (mem : ConcurrentMemory M)
-      (value : Value inst.Provenance) (ty : Ty) : ResultPanicM Unit := do
-    match value, ty with
-    | .Ptr ptr, .Ptr ptr_ty => checkPtrDeref self mem ptr ptr_ty
-    | val, .PatternedPrim innerTy _ => checkValueDeref self mem val innerTy
-    | .Tuple vals, .Tuple sized_fields _ none =>
-      checkTupleFieldsDeref self mem vals sized_fields
-    | .Tuple _, .Tuple _ _ (some _) =>
-      liftM (specPanic "Value: unsized structs cannot be represented as values")
-    | .Tuple vals, .Array elem _ =>
-      checkArrayValsDeref self mem elem vals
-    | .Variant discriminant data, .Enum variants _ _ _ _ =>
-      match hvar : variants.get discriminant with
-      | none => throwUb "Value::Variant: invalid discrimant"
-      | some ⟨vty, _vtagger⟩ =>
-        have _hlt := SpecMap.get_sizeOf_lt variants discriminant hvar
-        checkValueDeref self mem data vty
-    | .Int _, .Int _ | .Bool _, .Bool | .Union _, .Union _ _ _ _ => pure ()
-    | _, .Slice _ => liftM (specPanic "Value: slices cannot be represented as values")
-    | _, .TraitObject _ => liftM (specPanic "Value: trait objects cannot be represented as values")
-    | _, _ => liftM (specPanic "Value: value does not match type")
-  termination_by (sizeOf ty, 0)
-  decreasing_by
-    all_goals
-      try simp only [Variant.mk.sizeOf_spec] at *
-      first | (apply Prod.Lex.left; simp_wf; omega) | (apply Prod.Lex.right; simp_wf; omega)
-
-  def checkTupleFieldsDeref {M : Type} [inst : Memory M] (self : GlobalEnv M) (mem : ConcurrentMemory M) :
-      List (Value inst.Provenance) → (fields : List (Offset × Ty)) → ResultPanicM Unit
-    | [], _ => pure ()
-    | _, [] => pure ()
-    | v :: vs, (_, fty) :: rest => do
-      checkValueDeref self mem v fty
-      checkTupleFieldsDeref self mem vs rest
-  termination_by _ fields => (sizeOf fields, 0)
-  decreasing_by
-    all_goals
-      try simp only [Prod.mk.sizeOf_spec] at *
-      first | (apply Prod.Lex.left; simp_wf; omega) | (apply Prod.Lex.right; simp_wf; omega)
-
-  def checkArrayValsDeref {M : Type} [inst : Memory M] (self : GlobalEnv M) (mem : ConcurrentMemory M)
-      (elem : Ty) : (vals : List (Value inst.Provenance)) → ResultPanicM Unit
-    | [] => pure ()
-    | v :: vs => do
-      checkValueDeref self mem v elem
-      checkArrayValsDeref self mem elem vs
-  termination_by vals => (sizeOf elem, sizeOf vals)
-  decreasing_by
-    all_goals
-      apply Prod.Lex.right; simp_wf; omega
-end
-
 def typedStore {M : Type} [inst : Memory M] (self : GlobalEnv M) (mem : ConcurrentMemory M)
     (ptr : ThinPointer inst.Provenance) (val : Value inst.Provenance) (ty : Ty)
     (align : Align) (atomicity : Atomicity) : ResultPanicM (ConcurrentMemory M) := do
@@ -484,78 +419,7 @@ def typedStore {M : Type} [inst : Memory M] (self : GlobalEnv M) (mem : Concurre
   let bytes ← liftM (ty.encode inst.T val)
   mem.store ptr bytes align atomicity
 
-def typedLoad {M : Type} [inst : Memory M] (self : GlobalEnv M) (mem : ConcurrentMemory M)
-    (ptr : ThinPointer inst.Provenance) (ty : Ty)
-    (align : Align) (atomicity : Atomicity) : ResultPanicM (Value inst.Provenance × ConcurrentMemory M) := do
-  let lay ← liftM (ty.layout inst.T)
-  let size ← liftM (lay.expectSize "the callers ensure `ty` is sized")
-  let (bytes, mem') ← mem.load ptr size align atomicity
-  match ← liftM (OptionT.run (ty.decode inst.T bytes)) with
-  | some val =>
-    self.checkValue val ty
-    self.checkValueDeref mem' val ty
-    return (val, mem')
-  | none => throwUb s!"load at type {reprStr ty} but the data in memory violates the language invariant"
-
-def transmute {M : Type} [inst : Memory M] (self : GlobalEnv M) (mem : ConcurrentMemory M)
-    (val : Value inst.Provenance) (type1 type2 : Ty) : ResultPanicM (Value inst.Provenance) := do
-  let lay1 ← liftM (type1.layout inst.T)
-  let lay2 ← liftM (type2.layout inst.T)
-  let sz1 ← liftM (lay1.expectSize "WF ensures sized operands")
-  let sz2 ← liftM (lay2.expectSize "WF ensures sized operands")
-  liftM (assertM (sz1 == sz2) "transmute: sizes differ")
-  let bytes ← liftM (type1.encode inst.T val)
-  match ← liftM (OptionT.run (type2.decode inst.T bytes)) with
-  | some raw_value =>
-    self.checkValue raw_value type2
-    self.checkValueDeref mem raw_value type2
-    return raw_value
-  | none => throwUb "transmuted value is not valid at new type"
-
 end GlobalEnv
-
-namespace ThreadExec
-
-@[inline] def curFrame {M : Type} [Memory M] (self : ThreadExec M) : PanicM (StackFrame M) :=
-  self.thread.curFrame
-
-def mutateCurFrame {M : Type} [Memory M]
-    {m : Type → Type} [Monad m] [MonadLiftT PanicM m] {O : Type}
-    (self : ThreadExec M)
-    (f : StackFrame M → ConcurrentMemory M → m (O × StackFrame M × ConcurrentMemory M)) :
-    m (O × ThreadExec M) := do
-  let curMem := self.mem
-  let ((out, nextMem), nextThread) ← self.thread.mutateCurFrame fun frame => do
-    let (out, frame', mem') ← f frame curMem
-    return ((out, mem'), frame')
-  return (out, { self with mem := nextMem, thread := nextThread })
-
-def mutateCurStack {M : Type} [Memory M]
-    {m : Type → Type} [Monad m] [MonadLiftT PanicM m] {O : Type}
-    (self : ThreadExec M) (f : SpecList (StackFrame M) → m (O × SpecList (StackFrame M))) :
-    m (O × ThreadExec M) := do
-  let (out, stack') ← f self.thread.stack
-  return (out, { self with thread := { self.thread with stack := stack' } })
-
-def jumpToBlock {M : Type} [Memory M] (self : ThreadExec M) (block : BbName) :
-    PanicM (ThreadExec M) := do
-  let ((), thread') ← self.thread.mutateCurFrame fun frame =>
-    pure ((), frame.jumpToBlock block)
-  return { self with thread := thread' }
-
-def typedStore {M : Type} [inst : Memory M] (self : ThreadExec M) (env : GlobalEnv M)
-    (ptr : ThinPointer inst.Provenance) (val : Value inst.Provenance) (ty : Ty)
-    (align : Align) (atomicity : Atomicity) : ResultPanicM (ThreadExec M) := do
-  let mem' ← env.typedStore self.mem ptr val ty align atomicity
-  return { self with mem := mem' }
-
-def typedLoad {M : Type} [inst : Memory M] (self : ThreadExec M) (env : GlobalEnv M)
-    (ptr : ThinPointer inst.Provenance) (ty : Ty)
-    (align : Align) (atomicity : Atomicity) : ResultPanicM (Value inst.Provenance × ThreadExec M) := do
-  let (val, mem') ← env.typedLoad self.mem ptr ty align atomicity
-  return (val, { self with mem := mem' })
-
-end ThreadExec
 
 namespace Machine
 
@@ -574,123 +438,6 @@ namespace Machine
   active_thread := self.active_thread
   locks := self.locks
 }
-
-@[inline] def ofExecAndPool {M : Type} [Memory M]
-    (env : GlobalEnv M) (exec : ThreadExec M) (pool : SchedulerPool M) : Machine M := {
-  prog := env.prog
-  mem := exec.mem
-  intptrcast := exec.intptrcast
-  threads := pool.threads.set pool.active_thread.toNat exec.thread
-  pending := pool.pending
-  active_thread := pool.active_thread
-  locks := pool.locks
-  global_ptrs := env.global_ptrs
-  fn_ptrs := env.fn_ptrs
-  vtable_ptrs := env.vtable_ptrs
-  stdout := env.stdout
-  stderr := env.stderr
-}
-
-def extractActive {M : Type} [Memory M] (self : Machine M) : PanicM (ThreadExec M) := do
-  let t ← SpecList.indexAtM self.threads self.active_thread
-  return { mem := self.mem, intptrcast := self.intptrcast, thread := t }
-
-@[inline] def applyThreadExec {M : Type} [Memory M] (self : Machine M) (exec : ThreadExec M) : Machine M :=
-  { self with
-    mem := exec.mem
-    intptrcast := exec.intptrcast
-    threads := self.threads.set self.active_thread.toNat exec.thread }
-
-def activeThread {M : Type} [Memory M] (self : Machine M) : PanicM (Thread M) :=
-  SpecList.indexAtM self.threads self.active_thread
-
-def mutateActiveThread {M : Type} [Memory M]
-    {m : Type → Type} [Monad m] [MonadLiftT PanicM m] {O : Type}
-    (self : Machine M) (f : Thread M → m (O × Thread M)) : m (O × Machine M) := do
-  let (out, threads') ← SpecList.mutateAtM self.threads self.active_thread f
-  return (out, { self with threads := threads' })
-
-def curFrame {M : Type} [Memory M] (self : Machine M) : PanicM (StackFrame M) := do
-  let t ← self.activeThread
-  t.curFrame
-
-def mutateCurFrame {M : Type} [Memory M]
-    {m : Type → Type} [Monad m] [MonadLiftT PanicM m] {O : Type}
-    (self : Machine M)
-    (f : StackFrame M → ConcurrentMemory M → m (O × StackFrame M × ConcurrentMemory M)) :
-    m (O × Machine M) := do
-  let curMem := self.mem
-  let ((out, nextMem), nextThreads) ← SpecList.mutateAtM self.threads self.active_thread fun thread => do
-    let ((out, nextMem), nextThread) ← thread.mutateCurFrame fun frame => do
-      let (out, frame', mem') ← f frame curMem
-      return ((out, mem'), frame')
-    return ((out, nextMem), nextThread)
-  return (out, { self with mem := nextMem, threads := nextThreads })
-
-def mutateCurStack {M : Type} [Memory M]
-    {m : Type → Type} [Monad m] [MonadLiftT PanicM m] {O : Type}
-    (self : Machine M) (f : SpecList (StackFrame M) → m (O × SpecList (StackFrame M))) :
-    m (O × Machine M) :=
-  self.mutateActiveThread fun thread => do
-    let (out, stack') ← f thread.stack
-    return (out, { thread with stack := stack' })
-
-@[inline] def fnFromPtr {M : Type} [inst : Memory M]
-    (self : Machine M) (ptr : Value inst.Provenance) : ResultPanicM Function :=
-  self.toGlobalEnv.fnFromPtr ptr
-
-@[inline] def vtableFromPtr {M : Type} [inst : Memory M]
-    (self : Machine M) (ptr : ThinPointer inst.Provenance) : ResultPanicM VTable :=
-  self.toGlobalEnv.vtableFromPtr ptr
-
-@[inline] def vtableLookup {M : Type} [inst : Memory M] (self : Machine M) :
-    ThinPointer inst.Provenance → PanicM VTable :=
-  self.toGlobalEnv.vtableLookup
-
-@[inline] def computeSize {M : Type} [inst : Memory M] (self : Machine M)
-    (layout : LayoutStrategy) (metaOpt : Option (PointerMeta inst.Provenance)) : PanicM Size :=
-  self.toGlobalEnv.computeSize layout metaOpt
-
-@[inline] def computeAlign {M : Type} [inst : Memory M] (self : Machine M)
-    (layout : LayoutStrategy) (metaOpt : Option (PointerMeta inst.Provenance)) : PanicM Align :=
-  self.toGlobalEnv.computeAlign layout metaOpt
-
-@[inline] def checkPtrMetadata {M : Type} [inst : Memory M] (self : Machine M)
-    (metaOpt : Option (PointerMeta inst.Provenance)) (kind : PointerMetaKind) :
-    ResultPanicM Unit :=
-  self.toGlobalEnv.checkPtrMetadata metaOpt kind
-
-@[inline] def checkPtr {M : Type} [inst : Memory M] (self : Machine M)
-    (ptr : Pointer inst.Provenance) (ptr_ty : PtrType) : ResultPanicM Unit :=
-  self.toGlobalEnv.checkPtr ptr ptr_ty
-
-@[inline] def checkValue {M : Type} [inst : Memory M] (self : Machine M)
-    (value : Value inst.Provenance) (ty : Ty) : ResultPanicM Unit :=
-  self.toGlobalEnv.checkValue value ty
-
-@[inline] def checkPtrDeref {M : Type} [inst : Memory M] (self : Machine M)
-    (ptr : Pointer inst.Provenance) (ptr_ty : PtrType) : ResultPanicM Unit :=
-  self.toGlobalEnv.checkPtrDeref self.mem ptr ptr_ty
-
-@[inline] def checkValueDeref {M : Type} [inst : Memory M] (self : Machine M)
-    (value : Value inst.Provenance) (ty : Ty) : ResultPanicM Unit :=
-  self.toGlobalEnv.checkValueDeref self.mem value ty
-
-def typedStore {M : Type} [inst : Memory M] (self : Machine M)
-    (ptr : ThinPointer inst.Provenance) (val : Value inst.Provenance) (ty : Ty)
-    (align : Align) (atomicity : Atomicity) : ResultPanicM (Machine M) := do
-  let mem' ← self.toGlobalEnv.typedStore self.mem ptr val ty align atomicity
-  return { self with mem := mem' }
-
-def typedLoad {M : Type} [inst : Memory M] (self : Machine M)
-    (ptr : ThinPointer inst.Provenance) (ty : Ty)
-    (align : Align) (atomicity : Atomicity) : ResultPanicM (Value inst.Provenance × Machine M) := do
-  let (val, mem') ← self.toGlobalEnv.typedLoad self.mem ptr ty align atomicity
-  return (val, { self with mem := mem' })
-
-@[inline] def transmute {M : Type} [inst : Memory M] (self : Machine M)
-    (val : Value inst.Provenance) (type1 type2 : Ty) : ResultPanicM (Value inst.Provenance) :=
-  self.toGlobalEnv.transmute self.mem val type1 type2
 
 end Machine
 

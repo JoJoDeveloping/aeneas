@@ -17,7 +17,7 @@ cd tcb && lake build
 2. **`MiniRustSpec`** (`MiniRustSpec.lean`, `MiniRustSpec/**/*.lean`, exporting `namespace MiniRust`) — translated MiniRust operational specification plus formalization refinements:
    - `MiniRustSpec/Prelude/{Main,Target}.lean` — stratified monad stack (`PanicM`, `ResultPanicM`, `NdResultM`, `ThreadStepM`) and target layouts (`X86_64`).
    - `MiniRustSpec/Mem/{Pointer,IntPtrCast,Interface,Basic,Concurrent,TreeBorrows}.lean` — pointer/provenance model, `IntPtrCast`, `Memory` interface, `BasicMemory`/`BasicMem`, split-step SC-DRF `ConcurrentMemory`, and `TreeBorrowsMemory`.
-   - `MiniRustSpec/Lang/{Types,Values,Syntax,Representation,EnumWfCheck,WellFormed,MachineState,LangStep,Machine}.lean` and `MiniRustSpec/Lang/Step/{Operators,Expressions,Statements,Locks,Intrinsics,Terminators}.lean` — AST, byte encoding/decoding, pure static well-formedness (`WfM` + `EnumWfCheck`), algebraic `Thread.stepLang` + `expandNonAtomic` + `stepUntilYield`, `Machine.new`, `Machine.step`, and `Machine.SafeProgram` / `Machine.TermOk*`.
+   - `MiniRustSpec/Lang/{Types,Values,Syntax,Representation,EnumWfCheck,WellFormed,MachineState,StepHelpers,LangStep,Machine}.lean` — AST, byte encoding/decoding, pure static well-formedness (`WfM` + `EnumWfCheck`, including non-null `FnPtr` niche), pure step helpers, algebraic `Thread.stepLang` + `expandNonAtomic` + `stepUntilYield`, `Machine.new`, `Machine.step`, and `Machine.SafeProgram` / `Machine.TermOk*`.
 
 ## What Lives Outside the TCB (`..`)
 

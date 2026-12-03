@@ -1,0 +1,1395 @@
+import MiniRust.Poly.HasRepr
+
+/-!
+# 3-Tier ADT Layout Resolution & Import-Time Oracle Verification
+
+Implements the 3-tier layout finding policy:
+1. **Fixed by `rustc` (`bundle.oracle`):** use `rustc`'s recorded layout, verified against
+   `ReprOptions` / `HasRepr` at import time (`verifyFixedOracle`). Remains explicitly queryable
+   via `PolyBundle.rustcLayoutOf?` (e.g. for `rustc`-inlined constants).
+2. **Deterministic `#[repr(...)]` (`computeDeterministicLayout?`):** when absent from `rustc`'s
+   oracle, deterministically compute the exact Rust Reference layout for `repr(transparent)`,
+   `repr(C)` (with optional `packed(N)` / `align(N)` / `explicitDiscrType`), and `repr(prim)` enums
+   matching `HasRepr.lean` (plus opaque `UnsafeCell<T>`).
+3. **`repr(Rust)` fallback (`clientOracle` → `synthesizeFallbackLayout?`):** for non-deterministic
+   `repr(Rust)` types not fixed by `rustc`, accept a caller-supplied `clientOracle` entry (checked
+   against `HasRepr`) or synthesize a canonical `HasRepr`-valid layout on the fly.
+-/
+
+namespace MiniRust.Poly
+
+open Specr
+open MiniRust (IntType LayoutStrategy UnsafeCellStrategy PointeeInfo Discriminator
+  Variant Ty TupleHeadLayout Program TraitName TraitMethodName Offset Target)
+
+/-- Minimal `Program` stub containing only `bundle.traits`, sufficient for `Ty.checkWf` and
+    `PointeeInfo.checkWf` during import-time oracle verification before monomorphizing bodies. -/
+def traitsStubProgram (bundle : PolyBundle) : Program :=
+  Id.run do
+    let mut traitsMap : SpecMap TraitName (SpecSet TraitMethodName) := SpecMap.empty
+    for td in bundle.traits do
+      let mut mset : SpecSet TraitMethodName := SpecSet.empty
+      let slots := td.vtableMethodSlots.getD (List.range td.methods.length)
+      for i in slots do
+        mset := mset.insert ⟨mkName i⟩
+      traitsMap := (traitsMap.insert ⟨mkName td.id⟩ mset).2
+    return {
+      functions := SpecMap.empty
+      start := ⟨mkName 0⟩
+      globals := SpecMap.empty
+      traits := traitsMap
+      vtables := SpecMap.empty
+    }
+
+/-- Query `rustc`'s fixed layout for an instantiation (useful when matching `rustc`-folded
+    constants such as `const { size_of::<T>() }`). -/
+def PolyBundle.rustcLayoutOf? (bundle : PolyBundle) (declId : Nat)
+    (typeArgs : List Ty) (constArgs : List Int)
+    (typeArgPointees : List PointeeInfo := [])
+    (traitArgs : List ResolvedTraitRef := []) : Option OracleEntry :=
+  bundle.oracle.lookup? declId typeArgs constArgs typeArgPointees traitArgs
+
+/-- Verify at import time that every `rustc`-fixed layout in `bundle.oracle` satisfies its
+    `ReprOptions` and `HasRepr` constraints; fails with a descriptive error otherwise. -/
+def verifyFixedOracle (T : Type) [Target T] (bundle : PolyBundle) : Except String Unit :=
+  checkBundleOracle T (traitsStubProgram bundle) bundle
+
+theorem verifyFixedOracle_sound (T : Type) [Target T] (bundle : PolyBundle)
+    (h : verifyFixedOracle T bundle = .ok ()) :
+    OracleValid T (traitsStubProgram bundle) bundle :=
+  checkBundleOracle_sound T (traitsStubProgram bundle) bundle h
+
+/-- Relational compatibility between `rustc`'s fixed oracle and an effective layout oracle:
+    every entry in `effectiveBundle.oracle` satisfies `AdtHasRepr`, and every `rustc`-fixed
+    instantiation keeps its exact `rustc` layout. -/
+def LayoutCompatible (T : Type) [Target T] (prog : Program)
+    (rustcOracle : LayoutOracle) (effectiveBundle : PolyBundle) : Prop :=
+  OracleValid T prog effectiveBundle ∧
+  ∀ e ∈ rustcOracle.entries,
+    effectiveBundle.oracle.lookup? e.declId e.typeArgs e.constArgs e.typeArgPointees e.resolvedTraitArgs = some e
+
+/-! ## Helpers for Computing `PointeeInfo` and `Align` -/
+
+private def mkAlign? (n : Nat) : Except String Align :=
+  match Align.fromBytes n with
+  | some a => return a
+  | none => throw s!"invalid alignment {n}"
+
+private def allCellsForLayout : LayoutStrategy → UnsafeCellStrategy
+  | .Sized sz _ => if sz.raw == 0 then .Sized [] else .Sized [(Size.ZERO, sz)]
+  | .Slice esz _ => if esz.raw == 0 then .Slice [] else .Slice [(Size.ZERO, esz)]
+  | .Tuple head tail =>
+    let hc := if head.«end».raw == 0 then [] else [(Size.ZERO, head.«end»)]
+    .Tuple hc (allCellsForLayout tail)
+  | .TraitObject _ => .TraitObject
+
+private def structPointeeInfo? (T : Type) [Target T] (ty : Ty)
+    (specSized : List ResolvedTy) (specUnsized : Option ResolvedTy)
+    (sizedFields : List (Offset × Ty))
+    (isUnsafeCell isPhantomPinned : Bool) : Except String PointeeInfo := do
+  let some layout := ty.layout? T | throw s!"cannot compute layout for {repr ty}"
+  let allFields := match specUnsized with
+    | none => specSized
+    | some u => specSized ++ [u]
+  let inhabited := allFields.all (·.pointee.inhabited)
+  let freeze := if isUnsafeCell then false else allFields.all (·.pointee.freeze)
+  let unpin := if isPhantomPinned then false else allFields.all (·.pointee.unpin)
+  let unsafe_cells : UnsafeCellStrategy ←
+    if isUnsafeCell then
+      pure (allCellsForLayout layout)
+    else
+      let mut headCells : List (Offset × Size) := []
+      for ((off, _), sf) in sizedFields.zip specSized do
+        if let .Sized fc := sf.pointee.unsafe_cells then
+          headCells := headCells ++ shiftCells off fc
+      let normHead : List (Offset × Size) := (normalizeCells headCells).map fun (o, s) => (⟨o⟩, ⟨s⟩)
+      match specUnsized with
+      | none => pure (.Sized normHead)
+      | some u => pure (.Tuple normHead u.pointee.unsafe_cells)
+  return { layout, inhabited, unsafe_cells, freeze, unpin }
+
+private def buildTransparentTuple? (T : Type) [Target T] (fields : List ResolvedTy)
+    (reprOpts : ReprOptions) (isUnsafeCell isPhantomPinned : Bool) :
+    Except String ResolvedTy := do
+  checkTransparentExclusive reprOpts
+  let (specSized, specUnsized) := splitStructFields fields
+  let mut sizedFields : List (Offset × Ty) := []
+  let mut nonZsts : List (Nat × Nat) := []
+  for sf in specSized do
+    let some (fsz, fal) := sizedLayoutOf? T sf.ty
+      | throw s!"expected sized head field {repr sf.ty}"
+    sizedFields := sizedFields ++ [(Size.ZERO, sf.ty)]
+    if !(fsz == 0 && fal == 1) then
+      nonZsts := nonZsts ++ [(fsz, fal)]
+  let (headEnd, headAl, unsizedTy) ← match specUnsized with
+    | none =>
+      match nonZsts with
+      | [] => pure (0, 1, none)
+      | [(fsz, fal)] => pure (fsz, fal, none)
+      | _ => throw s!"repr(transparent) has {nonZsts.length} non-1-ZST fields"
+    | some u =>
+      if !nonZsts.isEmpty then
+        throw "unsized repr(transparent) has non-1-ZST head field"
+      pure (0, 1, some u.ty)
+  let head : TupleHeadLayout := {
+    «end» := ⟨headEnd⟩
+    align := ← mkAlign? headAl
+    packed_align := none
+  }
+  let ty : Ty := .Tuple sizedFields head unsizedTy
+  let pi ← structPointeeInfo? T ty specSized specUnsized sizedFields isUnsafeCell isPhantomPinned
+  return { ty, pointee := pi }
+
+private def buildSequentialStruct? (T : Type) [Target T] (fields : List ResolvedTy)
+    (alignModif : Option AlignmentModifier) (isUnsafeCell isPhantomPinned : Bool) :
+    Except String ResolvedTy := do
+  let (packed, minAlign, packedAlignOpt) ← match alignModif with
+    | none => pure (none, 1, none)
+    | some (.Pack p) =>
+      if !isValidReprAlign p then throw s!"repr(packed({p})) must be a power of two in 1..=2^29"
+      pure (some p, 1, some (← mkAlign? p))
+    | some (.Align a) =>
+      if !isValidReprAlign a then throw s!"repr(align({a})) must be a power of two in 1..=2^29"
+      pure (none, a, none)
+  let (specSized, specUnsized) := splitStructFields fields
+  let mut fieldSAs : List (Nat × Nat) := []
+  for sf in specSized do
+    let some sa := sizedLayoutOf? T sf.ty
+      | throw s!"expected sized head field {repr sf.ty}"
+    fieldSAs := fieldSAs ++ [sa]
+  let (offs, cursor, expAlign) := reprCFields packed 0 minAlign fieldSAs
+  let sizedFields : List (Offset × Ty) :=
+    (offs.zip specSized).map fun (o, sf) => (⟨o⟩, sf.ty)
+  let headEnd := match specUnsized with
+    | none => alignUp cursor expAlign
+    | some _ => cursor
+  let head : TupleHeadLayout := {
+    «end» := ⟨headEnd⟩
+    align := ← mkAlign? expAlign
+    packed_align := if specUnsized.isSome then packedAlignOpt else none
+  }
+  let ty : Ty := .Tuple sizedFields head (specUnsized.map (·.ty))
+  let pi ← structPointeeInfo? T ty specSized specUnsized sizedFields isUnsafeCell isPhantomPinned
+  return { ty, pointee := pi }
+
+private def buildUnion? (T : Type) [Target T] (fields : List ResolvedTy)
+    (reprOpts : ReprOptions) (isPhantomPinned : Bool) : Except String ResolvedTy := do
+  if reprOpts.explicitDiscrType.isSome then
+    throw "primitive representation is only valid on enums"
+  let mut uFields : List (Offset × Ty) := []
+  let mut maxSize := 0
+  let mut maxNatAlign := 1
+  let mut nonZsts : List (Nat × Nat) := []
+  let mut rawChunks : List (Offset × Size) := []
+  let mut rawCells : List (Offset × Size) := []
+  for sf in fields do
+    let some (fsz, fal) := sizedLayoutOf? T sf.ty
+      | throw s!"expected sized union field {repr sf.ty}"
+    uFields := uFields ++ [(Size.ZERO, sf.ty)]
+    maxSize := max maxSize fsz
+    maxNatAlign := max maxNatAlign fal
+    if !(fsz == 0 && fal == 1) then
+      nonZsts := nonZsts ++ [(fsz, fal)]
+    if fsz > 0 then
+      rawChunks := rawChunks ++ [(Size.ZERO, ⟨fsz⟩)]
+    if let .Sized fc := sf.pointee.unsafe_cells then
+      rawCells := rawCells ++ fc
+  let (sz, al) ←
+    if reprOpts.transparent then
+      checkTransparentExclusive reprOpts
+      match nonZsts with
+      | [] => pure (0, 1)
+      | [(fsz, fal)] => pure (fsz, fal)
+      | _ => throw "transparent union has multiple non-1-ZST fields"
+    else
+      let expAl ← match reprOpts.alignModif with
+        | none => pure maxNatAlign
+        | some (.Align a) =>
+          if !isValidReprAlign a then throw s!"repr(align({a})) must be a power of two in 1..=2^29"
+          pure (max a maxNatAlign)
+        | some (.Pack p) =>
+          if !isValidReprAlign p then throw s!"repr(packed({p})) must be a power of two in 1..=2^29"
+          pure (min p maxNatAlign)
+      pure (alignUp maxSize expAl, expAl)
+  let chunks : List (Offset × Size) := (normalizeCells rawChunks).map fun (o, s) => (⟨o⟩, ⟨s⟩)
+  let align ← mkAlign? al
+  let ty : Ty := .Union uFields chunks ⟨sz⟩ align
+  let pi : PointeeInfo := {
+    layout := .Sized ⟨sz⟩ align
+    inhabited := true
+    unsafe_cells := .Sized ((normalizeCells rawCells).map fun (o, s) => (⟨o⟩, ⟨s⟩))
+    freeze := fields.all (·.pointee.freeze)
+    unpin := if isPhantomPinned then false else fields.all (·.pointee.unpin)
+  }
+  return { ty, pointee := pi }
+
+private def defaultEnumDiscTy (T : Type) [Target T] (reprOpts : ReprOptions)
+    (discTyOpt : Option IntType) : IntType :=
+  match reprOpts.explicitDiscrType with
+  | some dt => dt
+  | none =>
+    match discTyOpt with
+    | some dt => dt
+    | none => { signed := .Signed, size := Target.PTR_SIZE T }
+
+private def buildTaggedDiscriminator (tagTy : IntType) (discs : List Int) : Discriminator :=
+  match discs with
+  | [] => .Invalid
+  | _ =>
+    let cmap := discs.foldl (fun (m : SpecMap (Int × Int) Discriminator) d =>
+      (m.insert (d, d + 1) (.Known d)).2) SpecMap.empty
+    .Branch Size.ZERO tagTy .Invalid cmap
+
+private def buildEnumPointee (variants : List (Int × List ResolvedTy))
+    (variantSized : List (List (Offset × Ty) × List ResolvedTy))
+    (sz : Size) (al : Align) (isPhantomPinned : Bool) : PointeeInfo :=
+  let inhabited := variants.any fun (_, fs) => fs.all (·.pointee.inhabited)
+  let freeze := variants.all fun (_, fs) => fs.all (·.pointee.freeze)
+  let unpin := if isPhantomPinned then false else variants.all fun (_, fs) => fs.all (·.pointee.unpin)
+  let cells := Id.run do
+    let mut acc : List (Offset × Size) := []
+    for (vSized, vFields) in variantSized do
+      for ((off, _), sf) in vSized.zip vFields do
+        if let .Sized fc := sf.pointee.unsafe_cells then
+          acc := acc ++ shiftCells off fc
+    return (normalizeCells acc).map fun (o, s) => (⟨o⟩, ⟨s⟩)
+  { layout := .Sized sz al, inhabited, unsafe_cells := .Sized cells, freeze, unpin }
+
+private def buildReprPrimEnum? (T : Type) [Target T] (variants : List (Int × List ResolvedTy))
+    (minAlign : Nat) (tagTy : IntType) (discTy : IntType) (isPhantomPinned : Bool) :
+    Except String ResolvedTy := do
+  if variants.isEmpty then
+    throw "zero-variant enum cannot have a primitive representation"
+  let some tagAl := tagTy.align? T
+    | throw s!"invalid tag alignment for {repr tagTy}"
+  let tagSz := tagTy.size.bytes.toNat
+  let mut accAl := max minAlign tagAl.bytes.toNat
+  let mut maxEnd := tagSz
+  let mut perVar : List (Int × List ResolvedTy × List (Offset × Ty)) := []
+  for (disc, vFields) in variants do
+    let mut fsas : List (Nat × Nat) := []
+    for sf in vFields do
+      let some sa := sizedLayoutOf? T sf.ty
+        | throw s!"expected sized enum variant field {repr sf.ty}"
+      fsas := fsas ++ [sa]
+    let (offs, cursor, varAl) := reprCFields none tagSz tagAl.bytes.toNat fsas
+    let vSized := (offs.zip vFields).map fun (o, sf) => (⟨o⟩, sf.ty)
+    accAl := max accAl varAl
+    maxEnd := max maxEnd cursor
+    perVar := perVar ++ [(disc, vFields, vSized)]
+  let sz : Size := ⟨alignUp maxEnd accAl⟩
+  let al ← mkAlign? accAl
+  let mut vmap : SpecMap Int Variant := SpecMap.empty
+  for (disc, _, vSized) in perVar do
+    let vty : Ty := .Tuple vSized { «end» := sz, align := al, packed_align := none } none
+    let tagger := (SpecMap.empty.insert Size.ZERO (tagTy, disc)).2
+    vmap := (vmap.insert disc { ty := vty, tagger }).2
+  let discriminator := buildTaggedDiscriminator tagTy (variants.map Prod.fst)
+  let ty : Ty := .Enum vmap discTy discriminator sz al
+  let pi := buildEnumPointee variants (perVar.map fun (_, vf, vs) => (vs, vf)) sz al isPhantomPinned
+  return { ty, pointee := pi }
+
+private def buildReprCEnum? (T : Type) [Target T] (variants : List (Int × List ResolvedTy))
+    (minAlign : Nat) (tagTy : IntType) (discTy : IntType) (isPhantomPinned : Bool) :
+    Except String ResolvedTy := do
+  if variants.isEmpty then
+    throw "zero-variant enum cannot have repr(C)"
+  let some tagAl := tagTy.align? T
+    | throw s!"invalid repr(C) tag alignment for {repr tagTy}"
+  let tagSz := tagTy.size.bytes.toNat
+  let allFieldless := variants.all fun (_, vf) => vf.isEmpty
+  if allFieldless then
+    let expAl := max minAlign tagAl.bytes.toNat
+    let sz : Size := ⟨alignUp tagSz expAl⟩
+    let al ← mkAlign? expAl
+    let mut vmap : SpecMap Int Variant := SpecMap.empty
+    for (disc, _) in variants do
+      let vty : Ty := .Tuple [] { «end» := sz, align := al, packed_align := none } none
+      let tagger := (SpecMap.empty.insert Size.ZERO (tagTy, disc)).2
+      vmap := (vmap.insert disc { ty := vty, tagger }).2
+    let discriminator := buildTaggedDiscriminator tagTy (variants.map Prod.fst)
+    let ty : Ty := .Enum vmap discTy discriminator sz al
+    let pi := buildEnumPointee variants [] sz al isPhantomPinned
+    return { ty, pointee := pi }
+  else
+    let mut payloadAlign := 1
+    let mut maxPayloadSize := 0
+    let mut relVars : List (Int × List ResolvedTy × List Nat) := []
+    for (disc, vFields) in variants do
+      let mut fsas : List (Nat × Nat) := []
+      for sf in vFields do
+        let some sa := sizedLayoutOf? T sf.ty
+          | throw s!"expected sized repr(C) enum variant field {repr sf.ty}"
+        fsas := fsas ++ [sa]
+      let (relOffs, cursor, varAl) := reprCFields none 0 1 fsas
+      payloadAlign := max payloadAlign varAl
+      maxPayloadSize := max maxPayloadSize (alignUp cursor varAl)
+      relVars := relVars ++ [(disc, vFields, relOffs)]
+    let payloadOff := alignUp tagSz payloadAlign
+    let expAl := max minAlign (max tagAl.bytes.toNat payloadAlign)
+    let sz : Size := ⟨alignUp (payloadOff + maxPayloadSize) expAl⟩
+    let al ← mkAlign? expAl
+    let mut vmap : SpecMap Int Variant := SpecMap.empty
+    let mut vSizedList : List (List (Offset × Ty) × List ResolvedTy) := []
+    for (disc, vFields, relOffs) in relVars do
+      let vSized := (relOffs.zip vFields).map fun (ro, sf) => (⟨payloadOff + ro⟩, sf.ty)
+      let vty : Ty := .Tuple vSized { «end» := sz, align := al, packed_align := none } none
+      let tagger := (SpecMap.empty.insert Size.ZERO (tagTy, disc)).2
+      vmap := (vmap.insert disc { ty := vty, tagger }).2
+      vSizedList := vSizedList ++ [(vSized, vFields)]
+    let discriminator := buildTaggedDiscriminator tagTy (variants.map Prod.fst)
+    let ty : Ty := .Enum vmap discTy discriminator sz al
+    let pi := buildEnumPointee variants vSizedList sz al isPhantomPinned
+    return { ty, pointee := pi }
+
+/-! ## Tier 2 (Deterministic `#[repr(...)]`) & Tier 3 (Canonical `repr(Rust)`) -/
+
+/-- Tier 2: deterministically compute the unique Rust Reference layout when `spec` has a
+    layout-fixing `#[repr(...)]` (`repr(transparent)`, `repr(C)`, `repr(C, packed/align)`,
+    `repr(C, prim)`, or `repr(prim)` enum). Returns `none` for unconstrained `repr(Rust)`. -/
+def computeDeterministicLayout? (T : Type) [Target T] (spec : AdtReprSpec)
+    (discTyOpt : Option IntType := none) (cEnumMinBytes : Nat := 4) :
+    Except String (Option ResolvedTy) := do
+  match spec with
+  | .struct fields reprOpts isUnsafeCell isPhantomPinned _ =>
+    if reprOpts.explicitDiscrType.isSome then
+      throw "primitive representation is only valid on enums"
+    if reprOpts.transparent then
+      return some (← buildTransparentTuple? T fields reprOpts isUnsafeCell isPhantomPinned)
+    else match reprOpts.reprAlgo with
+    | .C =>
+      return some (← buildSequentialStruct? T fields reprOpts.alignModif isUnsafeCell isPhantomPinned)
+    | .Simd => throw "repr(simd) cannot be synthesized without rustc layout"
+    | .Rust => return none
+  | .union fields reprOpts isPhantomPinned =>
+    if reprOpts.explicitDiscrType.isSome then
+      throw "primitive representation is only valid on enums"
+    if reprOpts.transparent || reprOpts.reprAlgo == .C then
+      return some (← buildUnion? T fields reprOpts isPhantomPinned)
+    else if reprOpts.reprAlgo == .Simd then
+      throw "repr(simd) union is not supported in MiniRust"
+    else
+      return none
+  | .enum variants reprOpts isPhantomPinned _ =>
+    let discTy := defaultEnumDiscTy T reprOpts discTyOpt
+    if reprOpts.transparent then
+      checkTransparentExclusive reprOpts
+      match variants with
+      | [(disc, vFields)] =>
+        let inner ← buildTransparentTuple? T vFields reprOpts false isPhantomPinned
+        let .Tuple _ head none := inner.ty
+          | throw "repr(transparent) enum must be sized"
+        let vmap := (SpecMap.empty.insert disc { ty := inner.ty, tagger := SpecMap.empty }).2
+        let ty : Ty := .Enum vmap discTy (.Known disc) head.«end» head.align
+        return some { ty, pointee := inner.pointee }
+      | _ => throw s!"repr(transparent) enum must have 1 variant, got {variants.length}"
+    else
+      let minAlign ← match reprOpts.alignModif with
+        | none => pure 1
+        | some (.Align a) =>
+          if !isValidReprAlign a then throw s!"repr(align({a})) must be a power of two in 1..=2^29"
+          pure a
+        | some (.Pack _) => throw "repr(packed) is invalid on enums"
+      match reprOpts.reprAlgo with
+      | .Simd => throw "repr(simd) is not supported on enums"
+      | .C =>
+        if variants.isEmpty then
+          throw "zero-variant enum cannot have repr(C)"
+        let tagTy ← match reprOpts.explicitDiscrType with
+          | some p => pure p
+          | none => cEnumTagTy? cEnumMinBytes (variants.map Prod.fst)
+        return some (← buildReprCEnum? T variants minAlign tagTy discTy isPhantomPinned)
+      | .Rust =>
+        match reprOpts.explicitDiscrType with
+        | some tagTy =>
+          return some (← buildReprPrimEnum? T variants minAlign tagTy discTy isPhantomPinned)
+        | none => return none
+  | .opaque _ _ => return none
+
+/-- Tier 3: synthesize a canonical `HasRepr`-valid layout for a `repr(Rust)` ADT (respecting
+    any `align(N)` / `packed(N)` modifiers, zero-sized enum guarantees, `UnsafeCell`, and
+    `PhantomPinned`). -/
+def synthesizeFallbackLayout? (T : Type) [Target T] (spec : AdtReprSpec)
+    (discTyOpt : Option IntType := none) : Except String ResolvedTy := do
+  match spec with
+  | .struct fields reprOpts isUnsafeCell isPhantomPinned _ =>
+    if reprOpts.explicitDiscrType.isSome then
+      throw "primitive representation is only valid on enums"
+    buildSequentialStruct? T fields reprOpts.alignModif isUnsafeCell isPhantomPinned
+  | .union fields reprOpts isPhantomPinned =>
+    buildUnion? T fields reprOpts isPhantomPinned
+  | .enum variants reprOpts isPhantomPinned _ =>
+    let discTy := defaultEnumDiscTy T reprOpts discTyOpt
+    let minAlign ← match reprOpts.alignModif with
+      | none => pure 1
+      | some (.Align a) =>
+        if !isValidReprAlign a then throw s!"repr(align({a})) must be a power of two in 1..=2^29"
+        pure a
+      | some (.Pack _) => throw "repr(packed) is invalid on enums"
+    match variants with
+    | [] =>
+      let al0 ← mkAlign? minAlign
+      let ty : Ty := .Enum SpecMap.empty discTy .Invalid Size.ZERO al0
+      return {
+        ty
+        pointee := {
+          layout := .Sized Size.ZERO al0
+          inhabited := false
+          unsafe_cells := .Sized []
+          freeze := true
+          unpin := !isPhantomPinned
+        }
+      }
+    | [(disc, vFields)] =>
+      let mut allZst := true
+      let mut expAl := minAlign
+      for sf in vFields do
+        let some (fsz, fal) := sizedLayoutOf? T sf.ty
+          | throw s!"expected sized enum variant field {repr sf.ty}"
+        if fsz != 0 then allZst := false
+        expAl := max expAl fal
+      if allZst then
+        let al ← mkAlign? expAl
+        let vSized := vFields.map fun sf => (Size.ZERO, sf.ty)
+        let vty : Ty := .Tuple vSized { «end» := Size.ZERO, align := al, packed_align := none } none
+        let vmap := (SpecMap.empty.insert disc { ty := vty, tagger := SpecMap.empty }).2
+        let ty : Ty := .Enum vmap discTy (.Known disc) Size.ZERO al
+        let pi := buildEnumPointee variants [(vSized, vFields)] Size.ZERO al isPhantomPinned
+        return { ty, pointee := pi }
+      else
+        buildReprPrimEnum? T variants minAlign discTy discTy isPhantomPinned
+    | _ =>
+      buildReprPrimEnum? T variants minAlign discTy discTy isPhantomPinned
+  | .opaque _ _ => throw "cannot synthesize layout for opaque ADT without rustc layout"
+
+/-- Resolve a missing (non-`rustc`-fixed) ADT instantiation via Tier 2 (deterministic repr)
+    then Tier 3 (`clientOracle`, or canonical `HasRepr`-valid synthesis), verifying every
+    produced layout with `checkAdtHasRepr`. -/
+def resolveMissingAdt? (T : Type) [Target T] (prog : Program)
+    (clientOracle : LayoutOracle) (adt : PolyAdtDecl)
+    (rTys : List ResolvedTy) (mConsts : List Int)
+    (rTraits : List ResolvedTraitRef := [])
+    (resolveField : MonoEnv → PolyTyId → Except String ResolvedTy)
+    (cEnumMinBytes : Nat := 4) :
+    Except String ResolvedTy := do
+  let isPhantomPinned := adt.isPhantomPinned || adt.name == "core::marker::PhantomPinned"
+  let isUnit := adt.name == "Tuple0" || adt.name == "()"
+  if adt.isUnsafeCell && matchesKindOpaque adt.kind then
+    let some inner := rTys.head?
+      | throw s!"UnsafeCell (#{adt.id}) missing type argument"
+    let r ← buildTransparentTuple? T [inner] { transparent := true } true isPhantomPinned
+    checkAdtHasRepr T prog (.opaque true isPhantomPinned) r cEnumMinBytes
+    return r
+  let env : MonoEnv := { tyArgs := rTys, constArgs := mConsts, traitArgs := rTraits }
+  let spec : AdtReprSpec ← match adt.kind with
+    | .Struct fields =>
+      pure (.struct (← fields.mapM (resolveField env)) adt.repr adt.isUnsafeCell isPhantomPinned isUnit)
+    | .Union fields =>
+      pure (.union (← fields.mapM (resolveField env)) adt.repr isPhantomPinned)
+    | .Enum variants =>
+      let rVars ← variants.mapM fun (_, disc, fs) => do
+        return (disc, ← fs.mapM (resolveField env))
+      pure (.enum rVars adt.repr isPhantomPinned adt.enumDiscrTy)
+    | .Opaque | .Alias _ =>
+      throw s!"cannot synthesize layout for opaque/alias Adt `{adt.name}` (#{adt.id})"
+  match ← computeDeterministicLayout? T spec adt.enumDiscrTy cEnumMinBytes with
+  | some det =>
+    checkAdtHasRepr T prog spec det cEnumMinBytes
+    return det
+  | none =>
+    let mTys := rTys.map (·.ty)
+    let mPts := rTys.map (·.pointee)
+    let mPo := rTys.map (·.isPointeeOnly)
+    match clientOracle.lookup? adt.id mTys mConsts mPts rTraits mPo with
+    | some ce =>
+      if ce.pointeeOnly then
+        throw s!"client LayoutOracle entry for `{adt.name}` (#{adt.id}) is pointee-only"
+      let some pi := ce.pointeeInfo
+        | throw s!"client LayoutOracle entry for `{adt.name}` (#{adt.id}) missing pointee_info"
+      let r : ResolvedTy := { ty := ce.monoTy, pointee := pi }
+      checkAdtHasRepr T prog spec r cEnumMinBytes
+      return r
+    | none =>
+      let syn ← synthesizeFallbackLayout? T spec adt.enumDiscrTy
+      checkAdtHasRepr T prog spec syn cEnumMinBytes
+      return syn
+where
+  matchesKindOpaque : PolyAdtKind → Bool
+    | .Opaque => true
+    | _ => false
+
+/-! ## Demand-Driven Oracle Completion Across Reachable Functions -/
+
+private def findAdtDecl? (bundle : PolyBundle) (id : Nat) : Except String PolyAdtDecl :=
+  match bundle.adts.find? (·.id == id) with
+  | some a => return a
+  | none => throw s!"missing PolyAdtDecl {id}"
+
+private def findPolyFun? (bundle : PolyBundle) (id : Nat) : Except String PolyFunction :=
+  match bundle.functions.find? (·.id == id) with
+  | some f => return f
+  | none => throw s!"missing PolyFunction {id}"
+
+private def findImpl? (bundle : PolyBundle) (id : Nat) : Except String PolyTraitImpl :=
+  match bundle.traitImpls.find? (·.id == id) with
+  | some ti => return ti
+  | none => throw s!"missing PolyTraitImpl {id}"
+
+private def getPolyTyDef? (bundle : PolyBundle) (id : PolyTyId) : Except String PolyTyDef :=
+  if h : id < bundle.polyTypes.size then return bundle.polyTypes[id]
+  else throw s!"invalid PolyTyId {id}"
+
+private def getTraitRef? (bundle : PolyBundle) (id : TraitRefId) : Except String PolyTraitRefDef :=
+  if h : id < bundle.traitRefs.size then return bundle.traitRefs[id]
+  else throw s!"invalid TraitRefId {id}"
+
+private def inferConcreteTraitArgs (T : Type) [Target T] (bundle : PolyBundle)
+    (adt : PolyAdtDecl) (rTys : List ResolvedTy) : List ResolvedTraitRef :=
+  if adt.numTraitClauses == 0 then []
+  else
+    let mTys := rTys.map (·.ty)
+    -- Map each clause id referenced by a field `.TraitType` to its expected `traitId`.
+    let fieldIds : List PolyTyId := match adt.kind with
+      | .Struct fs | .Union fs => fs
+      | .Enum vs => vs.foldl (fun acc (_, _, fs) => acc ++ fs) []
+      | .Opaque | .Alias _ => []
+    let clauseTraitId (cid : Nat) : Option Nat :=
+      fieldIds.findSome? fun fid =>
+        if h : fid < bundle.polyTypes.size then
+          match bundle.polyTypes[fid] with
+          | .TraitType trId _ _ =>
+            if h2 : trId < bundle.traitRefs.size then
+              match bundle.traitRefs[trId] with
+              | .Clause 0 c tid => if c == cid then some tid else none
+              | _ => none
+            else none
+          | _ => none
+        else none
+    (List.range adt.numTraitClauses).map fun cid =>
+      match clauseTraitId cid with
+      | none => .Builtin 0
+      | some tid =>
+        let found := bundle.traitImpls.toList.findSome? fun ti =>
+          if ti.traitId == tid && ti.numTypeVars == 0 && ti.numConstVars == 0 && ti.numTraitClauses == 0 then
+            match ti.implTypeArgs.mapM (resolvePoly? T bundle { tyArgs := [], constArgs := [], traitArgs := [] }) with
+            | .ok resolved =>
+              if resolved == rTys then
+                some (ResolvedTraitRef.Impl ti.id [] [] [])
+              else none
+            | .error _ => none
+          else none
+        found.getD (.Builtin tid)
+
+private abbrev AdtKey := Nat × List ResolvedTy × List Int × List ResolvedTraitRef
+
+private def upsertOracleEntry (b : PolyBundle) (e : OracleEntry) : PolyBundle :=
+  let same (cur : OracleEntry) : Bool :=
+    cur.matchesKey e.declId e.typeArgs e.constArgs e.typeArgPointees e.resolvedTraitArgs e.typeArgPointeeOnly
+  let replaced := b.oracle.entries.any same
+  let entries :=
+    if replaced then
+      b.oracle.entries.map fun cur => if same cur then e else cur
+    else
+      b.oracle.entries ++ [e]
+  { b with oracle := { entries } }
+
+private def placeholderPointeeForMeta (mk : PointerMetaKind) : PointeeInfo × Ty :=
+  match mk with
+  | .None =>
+    ({ layout := .Sized Size.ZERO Align.ONE
+       inhabited := true
+       unsafe_cells := .Sized []
+       freeze := true
+       unpin := true },
+     .Tuple [] { «end» := Size.ZERO, align := Align.ONE, packed_align := none } none)
+  | .ElementCount =>
+    ({ layout := .Slice Size.ZERO Align.ONE
+       inhabited := true
+       unsafe_cells := .Slice []
+       freeze := true
+       unpin := true },
+     .Slice (.Tuple [] { «end» := Size.ZERO, align := Align.ONE, packed_align := none } none))
+  | .VTablePointer tn =>
+    ({ layout := .TraitObject tn
+       inhabited := true
+       unsafe_cells := .TraitObject
+       freeze := false
+       unpin := false },
+     .TraitObject tn)
+
+private def placeholderTyForLayout : LayoutStrategy → Ty
+  | .Sized sz al => .Tuple [] { «end» := sz, align := al, packed_align := none } none
+  | .Slice sz al =>
+    .Slice (.Tuple [] { «end» := sz, align := al, packed_align := none } none)
+  | .TraitObject tn => .TraitObject tn
+  | .Tuple head tail =>
+    .Tuple [] head (some (placeholderTyForLayout tail))
+
+private def placeholderTyForPointee (pi : PointeeInfo) : Ty :=
+  placeholderTyForLayout pi.layout
+
+mutual
+  private def ensureConstResolved? (T : Type) [Target T] (prog : Program)
+      (clientOracle : LayoutOracle) (activeAll activeDirect : List AdtKey) (b : PolyBundle)
+      (env : MonoEnv) (c : PolyConst) (fuel : Nat) : Except String (PolyBundle × Bool) :=
+    match fuel with
+    | 0 => return (b, false)
+    | fuel' + 1 => do
+      match c with
+      | .SizeOf pty | .AlignOf pty =>
+        let (b', _, cyc) ← ensureTyResolved? T prog clientOracle activeAll activeDirect b env pty fuel'
+        return (b', cyc)
+      | .FnPtr _ tArgs cArgs trArgs =>
+        let mut cur := b
+        let mut cyc := false
+        for t in tArgs do
+          let (cur', _, c1) ← ensureTyResolved? T prog clientOracle activeAll activeDirect cur env t fuel'
+          cur := cur'; cyc := cyc || c1
+        for ca in cArgs do
+          let (cur', c1) ← ensureConstResolved? T prog clientOracle activeAll activeDirect cur env ca fuel'
+          cur := cur'; cyc := cyc || c1
+        for tr in trArgs do
+          let (cur', c1) ← ensureTraitRefResolved? T prog clientOracle activeAll activeDirect cur env tr fuel'
+          cur := cur'; cyc := cyc || c1
+        return (cur, cyc)
+      | .TraitFnPtr tr _ tArgs cArgs trArgs =>
+        let (cur0, cyc0) ← ensureTraitRefResolved? T prog clientOracle activeAll activeDirect b env tr fuel'
+        let mut cur := cur0
+        let mut cyc := cyc0
+        for t in tArgs do
+          let (cur', _, c1) ← ensureTyResolved? T prog clientOracle activeAll activeDirect cur env t fuel'
+          cur := cur'; cyc := cyc || c1
+        for ca in cArgs do
+          let (cur', c1) ← ensureConstResolved? T prog clientOracle activeAll activeDirect cur env ca fuel'
+          cur := cur'; cyc := cyc || c1
+        for tr2 in trArgs do
+          let (cur', c1) ← ensureTraitRefResolved? T prog clientOracle activeAll activeDirect cur env tr2 fuel'
+          cur := cur'; cyc := cyc || c1
+        return (cur, cyc)
+      | .GlobalRef declId tArgs cArgs =>
+        let mut cur := b
+        let mut cyc := false
+        for t in tArgs do
+          let (cur', _, c1) ← ensureTyResolved? T prog clientOracle activeAll activeDirect cur env t fuel'
+          cur := cur'; cyc := cyc || c1
+        for ca in cArgs do
+          let (cur', c1) ← ensureConstResolved? T prog clientOracle activeAll activeDirect cur env ca fuel'
+          cur := cur'; cyc := cyc || c1
+        let mut seenG : List Nat := [declId]
+        let mut queueG : List Nat := [declId]
+        for _ in [0:cur.globals.size + 1] do
+          match queueG with
+          | [] => break
+          | gid :: rest =>
+            queueG := rest
+            if let some g := cur.globals.find? (·.id == gid) then
+              if g.bytes.isSome then
+                let (cur', _, c1) ← ensureTyResolved? T prog clientOracle activeAll activeDirect cur
+                  { tyArgs := [], constArgs := [], traitArgs := [] } g.ty fuel'
+                cur := cur'; cyc := cyc || c1
+              for r in g.relocations do
+                if !seenG.contains r.globalId then
+                  seenG := r.globalId :: seenG
+                  queueG := r.globalId :: queueG
+        return (cur, cyc)
+      | .VTablePtr _ _ tArgs cArgs trArgs =>
+        let mut cur := b
+        let mut cyc := false
+        for t in tArgs do
+          let (cur', _, c1) ← ensureTyResolved? T prog clientOracle activeAll activeDirect cur env t fuel'
+          cur := cur'; cyc := cyc || c1
+        for ca in cArgs do
+          let (cur', c1) ← ensureConstResolved? T prog clientOracle activeAll activeDirect cur env ca fuel'
+          cur := cur'; cyc := cyc || c1
+        for tr in trArgs do
+          let (cur', c1) ← ensureTraitRefResolved? T prog clientOracle activeAll activeDirect cur env tr fuel'
+          cur := cur'; cyc := cyc || c1
+        return (cur, cyc)
+      | .TraitVTablePtr tr _ =>
+        ensureTraitRefResolved? T prog clientOracle activeAll activeDirect b env tr fuel'
+      | _ => return (b, false)
+  termination_by structural fuel
+
+  private def ensureTraitRefResolved? (T : Type) [Target T] (prog : Program)
+      (clientOracle : LayoutOracle) (activeAll activeDirect : List AdtKey) (b : PolyBundle)
+      (env : MonoEnv) (id : TraitRefId) (fuel : Nat) : Except String (PolyBundle × Bool) :=
+    match fuel with
+    | 0 => return (b, false)
+    | fuel' + 1 => do
+      match ← getTraitRef? b id with
+      | .TraitImpl _ _ tArgs cArgs trArgs =>
+        let mut cur := b
+        let mut cyc := false
+        for t in tArgs do
+          let isAlreadyPointeeOnly :=
+            match resolvePoly? T cur env t true with
+            | .ok r => r.isPointeeOnly
+            | .error _ => false
+          if isAlreadyPointeeOnly then
+            let (cur', c1) ← ensurePointeeResolved? T prog clientOracle activeAll [] cur env t fuel'
+            cur := cur'; cyc := cyc || c1
+          else
+            let (cur', _, c1) ← ensureTyResolved? T prog clientOracle activeAll activeDirect cur env t fuel'
+            cur := cur'; cyc := cyc || c1
+        for ca in cArgs do
+          let (cur', c1) ← ensureConstResolved? T prog clientOracle activeAll activeDirect cur env ca fuel'
+          cur := cur'; cyc := cyc || c1
+        for tr in trArgs do
+          let (cur', c1) ← ensureTraitRefResolved? T prog clientOracle activeAll activeDirect cur env tr fuel'
+          cur := cur'; cyc := cyc || c1
+        return (cur, cyc)
+      | .ParentClause base cid _ =>
+        let (cur0, c0) ← ensureTraitRefResolved? T prog clientOracle activeAll activeDirect b env base fuel'
+        match ← resolveTraitRef? T cur0 env base with
+        | .Impl implId implTys implConsts implTrs =>
+          let timpl ← findImpl? cur0 implId
+          match timpl.impliedTraitRefs[cid]? with
+          | some parentId =>
+            let (cur1, c1) ← ensureTraitRefResolved? T prog clientOracle activeAll activeDirect cur0
+              { tyArgs := implTys, constArgs := implConsts, traitArgs := implTrs } parentId fuel'
+            return (cur1, c0 || c1)
+          | none => return (cur0, c0)
+        | .Builtin _ =>
+          match ← getTraitRef? cur0 base with
+          | .BuiltinOrAuto _ _ parents =>
+            match parents[cid]? with
+            | some parentId =>
+              let (cur1, c1) ← ensureTraitRefResolved? T prog clientOracle activeAll activeDirect cur0 env parentId fuel'
+              return (cur1, c0 || c1)
+            | none => return (cur0, c0)
+          | _ => return (cur0, c0)
+        | _ => return (cur0, c0)
+      | _ => return (b, false)
+  termination_by structural fuel
+
+  private def ensurePointeeResolved? (T : Type) [Target T] (prog : Program)
+      (clientOracle : LayoutOracle) (activeAll activeDirect : List AdtKey) (b : PolyBundle)
+      (env : MonoEnv) (id : PolyTyId) (fuel : Nat) : Except String (PolyBundle × Bool) :=
+    match fuel with
+    | 0 => throw s!"layout resolution recursion limit hit while resolving pointee PolyTyId #{id}"
+    | fuel' + 1 => do
+      match ← getPolyTyDef? b id with
+      | .TypeVar _ _ => return (b, false)
+      | .Slice elem | .Pattern elem _ =>
+        ensurePointeeResolved? T prog clientOracle activeAll activeDirect b env elem fuel'
+      | .Array elem count =>
+        let (b1, c1) ← ensurePointeeResolved? T prog clientOracle activeAll activeDirect b env elem fuel'
+        let (b2, c2) ← ensureConstResolved? T prog clientOracle activeAll activeDirect b1 env count fuel'
+        return (b2, c1 || c2)
+      | .Adt declId tArgs cArgs trArgs =>
+        let adt ← findAdtDecl? b declId
+        let mut cur := b
+        let mut cyc := false
+        let mut rTys : List ResolvedTy := []
+        for (t, idx) in tArgs.zipIdx do
+          let needByValue := adtUsesTypeVarByValue cur adt idx &&
+            match resolvePoly? T cur env t true with
+            | .ok r => !r.isPointeeOnly
+            | .error _ => true
+          if needByValue then
+            let (cur', r, c1) ← ensureTyResolved? T prog clientOracle activeAll [] cur env t fuel'
+            cur := cur'; cyc := cyc || c1
+            rTys := rTys ++ [r]
+          else
+            let (cur', c1) ← ensurePointeeResolved? T prog clientOracle activeAll [] cur env t fuel'
+            let r ← resolvePoly? T cur' env t true
+            cur := cur'; cyc := cyc || c1
+            rTys := rTys ++ [r]
+        for ca in cArgs do
+          let (cur', c1) ← ensureConstResolved? T prog clientOracle activeAll activeDirect cur env ca fuel'
+          cur := cur'; cyc := cyc || c1
+        for tr in trArgs do
+          let (cur', c1) ← ensureTraitRefResolved? T prog clientOracle activeAll activeDirect cur env tr fuel'
+          cur := cur'; cyc := cyc || c1
+        let mConsts ← cArgs.mapM (resolveConstInt? T cur env)
+        let rTraits ←
+          if trArgs.isEmpty && adt.numTraitClauses > 0 then
+            pure (inferConcreteTraitArgs T cur adt rTys)
+          else
+            trArgs.mapM (resolveTraitRef? T cur env)
+        match adt.kind with
+        | .Alias inner =>
+          let (cur', c1) ← ensurePointeeResolved? T prog clientOracle activeAll activeDirect cur
+            { tyArgs := rTys, constArgs := mConsts, traitArgs := rTraits } inner fuel'
+          return (cur', cyc || c1)
+        | _ =>
+          let mTys := rTys.map (·.ty)
+          let mPts := rTys.map (·.pointee)
+          let mPo := rTys.map (·.isPointeeOnly)
+          let key : AdtKey := (declId, rTys, mConsts, rTraits)
+          match cur.oracle.lookup? declId mTys mConsts mPts rTraits mPo with
+          | some _ => return (cur, cyc)
+          | none =>
+            -- Cyclic `&`/`Box`/pointer-wrapper back-edge to an active ADT: only `PointerMetaKind`
+            -- affects the pointer's size/align, so insert a temporary `pointeeOnly` stub for Pass 1;
+            -- the enclosing cycle root discards placeholder-tainted entries in Pass 2 and re-keys
+            -- all wrappers against its final `monoTy` in Pass 3.
+            if activeAll.any (· == key) then
+              let mk ← resolveMetaKind? T cur env id
+              let (stubPi, stubTy) := placeholderPointeeForMeta mk
+              let stubEntry : OracleEntry := {
+                declId := adt.id
+                name := adt.name
+                typeArgs := mTys
+                typeArgPointees := mPts
+                typeArgPointeeOnly := mPo
+                constArgs := mConsts
+                traitRefs := []
+                resolvedTraitArgs := rTraits
+                monoTy := stubTy
+                pointeeInfo := some stubPi
+                markerTraitsExact := false
+                pointeeOnly := true
+              }
+              return (upsertOracleEntry cur stubEntry, true)
+            else
+              let (cur', _, c1) ← ensureTyResolved? T prog clientOracle activeAll [] cur env id fuel'
+              return (cur', cyc || c1)
+      | _ =>
+        let (cur', _, c1) ← ensureTyResolved? T prog clientOracle activeAll [] b env id fuel'
+        return (cur', c1)
+  termination_by structural fuel
+
+  private def ensureAdtFieldsResolved? (T : Type) [Target T] (prog : Program)
+      (clientOracle : LayoutOracle) (actAll actDirect : List AdtKey) (startB : PolyBundle)
+      (adt : PolyAdtDecl) (fieldEnv : MonoEnv) (fuel : Nat) :
+      Except String (PolyBundle × Bool) :=
+    match fuel with
+    | 0 => throw s!"layout resolution recursion limit hit while resolving fields of `{adt.name}` (#{adt.id})"
+    | fuel' + 1 => do
+      let mut sb := startB
+      let mut fCyc := false
+      match adt.kind with
+      | .Struct fields | .Union fields =>
+        for f in fields do
+          let (sb', _, c1) ← ensureTyResolved? T prog clientOracle actAll actDirect sb fieldEnv f fuel'
+          sb := sb'; fCyc := fCyc || c1
+      | .Enum variants =>
+        for (_, _, fs) in variants do
+          for f in fs do
+            let (sb', _, c1) ← ensureTyResolved? T prog clientOracle actAll actDirect sb fieldEnv f fuel'
+            sb := sb'; fCyc := fCyc || c1
+      | .Opaque | .Alias _ => pure ()
+      return (sb, fCyc)
+  termination_by structural fuel
+
+  private def ensureTyResolved? (T : Type) [Target T] (prog : Program)
+      (clientOracle : LayoutOracle) (activeAll activeDirect : List AdtKey) (b : PolyBundle)
+      (env : MonoEnv) (id : PolyTyId) (fuel : Nat := 64) :
+      Except String (PolyBundle × ResolvedTy × Bool) :=
+    match fuel with
+    | 0 => throw s!"layout resolution recursion limit hit on PolyTyId #{id}"
+    | fuel' + 1 => do
+      match ← getPolyTyDef? b id with
+      | .Ref _ pt =>
+        let (cur, cyc) ← ensurePointeeResolved? T prog clientOracle activeAll [] b env pt fuel'
+        let r ← resolvePoly? T cur env id
+        return (cur, r, cyc)
+      | .Box pt alloc? =>
+        let mut cur := b
+        let mut cyc := false
+        if let some allocId := alloc? then
+          let (cur', _, c1) ← ensureTyResolved? T prog clientOracle activeAll activeDirect cur env allocId fuel'
+          cur := cur'; cyc := cyc || c1
+        let (cur', c2) ← ensurePointeeResolved? T prog clientOracle activeAll [] cur env pt fuel'
+        let r ← resolvePoly? T cur' env id
+        return (cur', r, cyc || c2)
+      | .RawPtr _ | .PtrMetadata _ =>
+        let r ← resolvePoly? T b env id
+        return (b, r, false)
+      | .Array elem count =>
+        let (b1, _, c1) ← ensureTyResolved? T prog clientOracle activeAll activeDirect b env elem fuel'
+        let (b2, c2) ← ensureConstResolved? T prog clientOracle activeAll activeDirect b1 env count fuel'
+        let r ← resolvePoly? T b2 env id (c1 && !activeAll.isEmpty)
+        return (b2, r, c1 || c2)
+      | .Slice elem | .Pattern elem _ =>
+        let (b1, _, c1) ← ensureTyResolved? T prog clientOracle activeAll activeDirect b env elem fuel'
+        let r ← resolvePoly? T b1 env id (c1 && !activeAll.isEmpty)
+        return (b1, r, c1)
+      | .TraitType trId assocId extraTys =>
+        let (cur0, cyc0) ← ensureTraitRefResolved? T prog clientOracle activeAll activeDirect b env trId fuel'
+        let mut cur := cur0
+        let mut cyc := cyc0
+        let mut rExtra : List ResolvedTy := []
+        for t in extraTys do
+          let (cur', r, c1) ← ensureTyResolved? T prog clientOracle activeAll activeDirect cur env t fuel'
+          cur := cur'; cyc := cyc || c1
+          rExtra := rExtra ++ [r]
+        match ← resolveTraitRef? T cur env trId with
+        | .Impl implId implTys implConsts implTrs =>
+          let timpl ← findImpl? cur implId
+          let some (_, assocPolyTy) := timpl.types.find? (fun p => p.1 == assocId)
+            | throw s!"TraitImpl {timpl.name} missing associated type {assocId}"
+          let subEnv : MonoEnv := {
+            tyArgs := implTys ++ rExtra
+            constArgs := implConsts
+            traitArgs := implTrs
+          }
+          let (cur', r, c1) ← ensureTyResolved? T prog clientOracle activeAll activeDirect cur subEnv assocPolyTy fuel'
+          return (cur', r, cyc || c1)
+        | _ =>
+          let r ← resolvePoly? T cur env id (cyc && !activeAll.isEmpty)
+          return (cur, r, cyc)
+      | .Adt declId tArgs cArgs trArgs =>
+        let adt ← findAdtDecl? b declId
+        let mut cur := b
+        let mut argCyc := false
+        let mut rTys : List ResolvedTy := []
+        for (t, idx) in tArgs.zipIdx do
+          if adtUsesTypeVarByValue cur adt idx then
+            let (cur', r, c1) ← ensureTyResolved? T prog clientOracle activeAll activeDirect cur env t fuel'
+            cur := cur'; argCyc := argCyc || c1
+            rTys := rTys ++ [r]
+          else
+            -- `adt` only mentions parameter `idx` behind a pointer (e.g. `NonNull<T>`, `MyRef<T>`)
+            -- or not at all (`PhantomData<T>`), so `PointeeInfo` suffices and breaks cycles.
+            let (cur', c1) ← ensurePointeeResolved? T prog clientOracle activeAll [] cur env t fuel'
+            let r ← resolvePoly? T cur' env t true
+            cur := cur'; argCyc := argCyc || c1
+            rTys := rTys ++ [r]
+        for ca in cArgs do
+          let (cur', c1) ← ensureConstResolved? T prog clientOracle activeAll activeDirect cur env ca fuel'
+          cur := cur'; argCyc := argCyc || c1
+        for tr in trArgs do
+          let (cur', c1) ← ensureTraitRefResolved? T prog clientOracle activeAll activeDirect cur env tr fuel'
+          cur := cur'; argCyc := argCyc || c1
+        let mConsts ← cArgs.mapM (resolveConstInt? T cur env)
+        let rTraits ←
+          if trArgs.isEmpty && adt.numTraitClauses > 0 then
+            pure (inferConcreteTraitArgs T cur adt rTys)
+          else
+            trArgs.mapM (resolveTraitRef? T cur env)
+        match adt.kind with
+        | .Alias inner =>
+          let (cur', r, c1) ← ensureTyResolved? T prog clientOracle activeAll activeDirect cur
+            { tyArgs := rTys, constArgs := mConsts, traitArgs := rTraits } inner fuel'
+          return (cur', r, argCyc || c1)
+        | _ =>
+          let mTys := rTys.map (·.ty)
+          let mPts := rTys.map (·.pointee)
+          let mPo := rTys.map (·.isPointeeOnly)
+          let key : AdtKey := (declId, rTys, mConsts, rTraits)
+          if activeDirect.any (· == key) then
+            throw s!"by-value cyclic ADT `{adt.name}` (#{declId}) has infinite size"
+          match cur.oracle.lookup? declId mTys mConsts mPts rTraits mPo with
+          | some entry =>
+            let isCycleStub := entry.pointeeOnly && activeAll.any (· == key)
+            let r ← resolvePoly? T cur env id isCycleStub
+            return (cur, r, argCyc || isCycleStub)
+          | none =>
+            if activeAll.any (· == key) then
+              -- Pointer-mediated mutual cycle back-edge (e.g. `LeafNode -> NonNull -> InternalNode -> LeafNode`):
+              -- `key` crossed a pointer boundary before reaching this by-value occurrence, so insert
+              -- a temporary `pointeeOnly` stub for Pass 1 and propagate `cyc = true` to the root.
+              let mk ← resolveMetaKind? T cur env id
+              let (stubPi, stubTy) := placeholderPointeeForMeta mk
+              let stubEntry : OracleEntry := {
+                declId := adt.id
+                name := adt.name
+                typeArgs := mTys
+                typeArgPointees := mPts
+                typeArgPointeeOnly := mPo
+                constArgs := mConsts
+                traitRefs := []
+                resolvedTraitArgs := rTraits
+                monoTy := stubTy
+                pointeeInfo := some stubPi
+                markerTraitsExact := false
+                pointeeOnly := true
+              }
+              return (upsertOracleEntry cur stubEntry,
+                { ty := stubTy, pointee := stubPi, isPointeeOnly := true }, true)
+            let baseBundle := cur
+            let fieldEnv : MonoEnv := { tyArgs := rTys, constArgs := mConsts, traitArgs := rTraits }
+            let activeAll' := key :: activeAll
+            let activeDirect' := key :: activeDirect
+            -- Pass 1: resolve fields, allowing `&`/`Box`/pointer-wrapper back-edges to use a stub.
+            let (pass1B, fieldCyc) ←
+              ensureAdtFieldsResolved? T prog clientOracle activeAll' activeDirect' baseBundle adt fieldEnv fuel'
+            let rPass1 ←
+              if fieldCyc then
+                let allowPo := !activeAll.isEmpty
+                match clientOracle.lookup? adt.id mTys mConsts mPts rTraits mPo with
+                | some ce =>
+                  match ce.pointeeOnly, ce.pointeeInfo with
+                  | false, some pi => pure { ty := ce.monoTy, pointee := pi }
+                  | _, _ =>
+                    resolveMissingAdt? T prog { entries := [] } adt rTys mConsts rTraits
+                      (fun e fid => resolvePoly? T pass1B e fid allowPo) pass1B.cEnumMinBytes
+                | none =>
+                  resolveMissingAdt? T prog { entries := [] } adt rTys mConsts rTraits
+                    (fun e fid => resolvePoly? T pass1B e fid allowPo) pass1B.cEnumMinBytes
+              else
+                resolveMissingAdt? T prog clientOracle adt rTys mConsts rTraits
+                  (fun e fid => resolvePoly? T pass1B e fid) pass1B.cEnumMinBytes
+            if !fieldCyc then
+              let newEntry : OracleEntry := {
+                declId := adt.id
+                name := adt.name
+                typeArgs := mTys
+                typeArgPointees := mPts
+                typeArgPointeeOnly := mPo
+                constArgs := mConsts
+                traitRefs := []
+                resolvedTraitArgs := rTraits
+                monoTy := rPass1.ty
+                pointeeInfo := some rPass1.pointee
+                markerTraitsExact := true
+                pointeeOnly := false
+              }
+              return (upsertOracleEntry pass1B newEntry, rPass1, argCyc)
+            else if !activeAll.isEmpty then
+              -- Inside an outer active cycle: return Pass 1's exact `PointeeInfo` via scratch so
+              -- the outermost cycle root computes its exact `PointeeInfo` before Pass 2 & 3.
+              let tempEntry : OracleEntry := {
+                declId := adt.id
+                name := adt.name
+                typeArgs := mTys
+                typeArgPointees := mPts
+                typeArgPointeeOnly := mPo
+                constArgs := mConsts
+                traitRefs := []
+                resolvedTraitArgs := rTraits
+                monoTy := rPass1.ty
+                pointeeInfo := some rPass1.pointee
+                markerTraitsExact := true
+                pointeeOnly := false
+              }
+              return (upsertOracleEntry pass1B tempEntry, rPass1, true)
+            else
+              -- Pass 2 (outermost cycle root): discard Pass-1 scratch, seed `rPass1`'s provisional
+              -- layout (`pointeeOnly := false` so pointer-mediated by-value fields like `InternalNode -> LeafNode`
+              -- resolve), compute `rFinal`, and check `rFinal.pointee == rPass1.pointee`.
+              let seededEntry : OracleEntry := {
+                declId := adt.id
+                name := adt.name
+                typeArgs := mTys
+                typeArgPointees := mPts
+                typeArgPointeeOnly := mPo
+                constArgs := mConsts
+                traitRefs := []
+                resolvedTraitArgs := rTraits
+                monoTy := rPass1.ty
+                pointeeInfo := some rPass1.pointee
+                markerTraitsExact := true
+                pointeeOnly := false
+              }
+              let seededB := upsertOracleEntry baseBundle seededEntry
+              let (pass2B, _) ←
+                ensureAdtFieldsResolved? T prog clientOracle [] [] seededB adt fieldEnv fuel'
+              let rFinal ← resolveMissingAdt? T prog clientOracle adt rTys mConsts rTraits
+                (fun e fid => resolvePoly? T pass2B e fid) pass2B.cEnumMinBytes
+              if rFinal.pointee != rPass1.pointee then
+                throw s!"cyclic ADT `{adt.name}` (#{adt.id}) PointeeInfo did not reach a fixed point"
+              -- Pass 3: discard Pass 2 scratch, commit `finalEntry` with the real `rFinal.ty`,
+              -- and re-resolve all fields cleanly so every wrapper/mutual entry is keyed by `rFinal.ty`.
+              let finalEntry : OracleEntry := {
+                declId := adt.id
+                name := adt.name
+                typeArgs := mTys
+                typeArgPointees := mPts
+                typeArgPointeeOnly := mPo
+                constArgs := mConsts
+                traitRefs := []
+                resolvedTraitArgs := rTraits
+                monoTy := rFinal.ty
+                pointeeInfo := some rFinal.pointee
+                markerTraitsExact := true
+                pointeeOnly := false
+              }
+              let committedB := upsertOracleEntry baseBundle finalEntry
+              let (pass3B, _) ←
+                ensureAdtFieldsResolved? T prog clientOracle [] [] committedB adt fieldEnv fuel'
+              let rCheck ← resolveMissingAdt? T prog clientOracle adt rTys mConsts rTraits
+                (fun e fid => resolvePoly? T pass3B e fid) pass3B.cEnumMinBytes
+              if rCheck != rFinal then
+                throw s!"cyclic ADT `{adt.name}` (#{adt.id}) final layout did not match Pass 2"
+              return (pass3B, rFinal, argCyc)
+      | _ =>
+        let r ← resolvePoly? T b env id (!activeAll.isEmpty)
+        return (b, r, r.isPointeeOnly)
+  termination_by structural fuel
+end
+
+mutual
+  private def ensurePlaceResolved? (T : Type) [Target T] (prog : Program)
+      (clientOracle : LayoutOracle) (b : PolyBundle) (env : MonoEnv)
+      (p : PolyPlaceExpr) : Except String PolyBundle :=
+    match p with
+    | .Local _ => return b
+    | .Global declId tArgs cArgs => do
+      let mut cur := b
+      for t in tArgs do cur := (← ensureTyResolved? T prog clientOracle [] [] cur env t).1
+      for c in cArgs do cur := (← ensureConstResolved? T prog clientOracle [] [] cur env c 64).1
+      let mut seenG : List Nat := [declId]
+      let mut queueG : List Nat := [declId]
+      for _ in [0:cur.globals.size + 1] do
+        match queueG with
+        | [] => break
+        | gid :: rest =>
+          queueG := rest
+          if let some g := cur.globals.find? (·.id == gid) then
+            if g.bytes.isSome then
+              cur := (← ensureTyResolved? T prog clientOracle [] [] cur
+                { tyArgs := [], constArgs := [], traitArgs := [] } g.ty).1
+            for r in g.relocations do
+              if !seenG.contains r.globalId then
+                seenG := r.globalId :: seenG
+                queueG := r.globalId :: queueG
+      return cur
+    | .Deref op ty => do
+      let b1 ← ensureValueResolved? T prog clientOracle b env op
+      return (← ensureTyResolved? T prog clientOracle [] [] b1 env ty).1
+    | .Field root _ | .Downcast root _ _ =>
+      ensurePlaceResolved? T prog clientOracle b env root
+    | .Index root idx => do
+      let b1 ← ensurePlaceResolved? T prog clientOracle b env root
+      ensureValueResolved? T prog clientOracle b1 env idx
+  termination_by structural p
+
+  private def ensureValueListResolved? (T : Type) [Target T] (prog : Program)
+      (clientOracle : LayoutOracle) (b : PolyBundle) (env : MonoEnv)
+      (vs : List PolyValueExpr) : Except String PolyBundle :=
+    match vs with
+    | [] => return b
+    | v :: rest => do
+      let b1 ← ensureValueResolved? T prog clientOracle b env v
+      ensureValueListResolved? T prog clientOracle b1 env rest
+  termination_by structural vs
+
+  private def ensureValueResolved? (T : Type) [Target T] (prog : Program)
+      (clientOracle : LayoutOracle) (b : PolyBundle) (env : MonoEnv)
+      (v : PolyValueExpr) : Except String PolyBundle :=
+    match v with
+    | .Constant c ty => do
+      let b1 := (← ensureConstResolved? T prog clientOracle [] [] b env c 64).1
+      return (← ensureTyResolved? T prog clientOracle [] [] b1 env ty).1
+    | .Tuple elems ty => do
+      let cur ← ensureValueListResolved? T prog clientOracle b env elems
+      return (← ensureTyResolved? T prog clientOracle [] [] cur env ty).1
+    | .Repeat val count ty => do
+      let b1 ← ensureValueResolved? T prog clientOracle b env val
+      let b2 := (← ensureConstResolved? T prog clientOracle [] [] b1 env count 64).1
+      return (← ensureTyResolved? T prog clientOracle [] [] b2 env ty).1
+    | .Union _ expr ty | .Variant _ _ expr ty => do
+      let b1 ← ensureValueResolved? T prog clientOracle b env expr
+      return (← ensureTyResolved? T prog clientOracle [] [] b1 env ty).1
+    | .GetDiscriminant p | .Load p =>
+      ensurePlaceResolved? T prog clientOracle b env p
+    | .AddrOf p ptrTy => do
+      let b1 ← ensurePlaceResolved? T prog clientOracle b env p
+      return (← ensureTyResolved? T prog clientOracle [] [] b1 env ptrTy).1
+    | .UnOp op operand => do
+      let b1 ← ensureValueResolved? T prog clientOracle b env operand
+      match op with
+      | .Cast (.Transmute ty) | .Cast (.RawPtrCast _ ty) | .ComputeSize ty | .ComputeAlign ty =>
+        return (← ensureTyResolved? T prog clientOracle [] [] b1 env ty).1
+      | _ => return b1
+    | .BinOp op l r => do
+      let b1 ← ensureValueResolved? T prog clientOracle b env l
+      let b2 ← ensureValueResolved? T prog clientOracle b1 env r
+      match op with
+      | .ConstructWidePointer ty =>
+        return (← ensureTyResolved? T prog clientOracle [] [] b2 env ty).1
+      | _ => return b2
+    | .SizeOf ty | .AlignOf ty => do
+      return (← ensureTyResolved? T prog clientOracle [] [] b env ty).1
+  termination_by structural v
+end
+
+private def resolveCalleeKey? (T : Type) [Target T] (b : PolyBundle) (env : MonoEnv)
+    (callee : PolyCallee) : Except String (Option (Nat × MonoEnv)) := do
+  return (← resolveCalleeTarget? T b env callee).map fun k => (k.funId, k.env)
+
+mutual
+  private def collectConstCallees (c : PolyConst) : List PolyCallee :=
+    match c with
+    | .FnPtr funId tArgs cArgs trArgs =>
+      .Fun { funId, typeArgs := tArgs, constArgs := cArgs, traitRefs := trArgs } ::
+        collectConstListCallees cArgs
+    | .TraitFnPtr tr mid tArgs cArgs trArgs =>
+      .Trait tr mid tArgs cArgs trArgs :: collectConstListCallees cArgs
+    | .GlobalRef _ _ cArgs | .VTablePtr _ _ _ cArgs _ => collectConstListCallees cArgs
+    | _ => []
+  termination_by structural c
+
+  private def collectConstListCallees (cs : List PolyConst) : List PolyCallee :=
+    match cs with
+    | [] => []
+    | c :: rest => collectConstCallees c ++ collectConstListCallees rest
+  termination_by structural cs
+end
+
+mutual
+  private def collectPlaceCallees (p : PolyPlaceExpr) : List PolyCallee :=
+    match p with
+    | .Local _ => []
+    | .Global _ _ cArgs => collectConstListCallees cArgs
+    | .Deref op _ => collectValueCallees op
+    | .Field root _ | .Downcast root _ _ => collectPlaceCallees root
+    | .Index root idx => collectPlaceCallees root ++ collectValueCallees idx
+  termination_by structural p
+
+  private def collectValueListCallees (vs : List PolyValueExpr) : List PolyCallee :=
+    match vs with
+    | [] => []
+    | v :: rest => collectValueCallees v ++ collectValueListCallees rest
+  termination_by structural vs
+
+  private def collectValueCallees (v : PolyValueExpr) : List PolyCallee :=
+    match v with
+    | .Constant c _ => collectConstCallees c
+    | .Tuple elems _ => collectValueListCallees elems
+    | .Repeat val count _ => collectValueCallees val ++ collectConstCallees count
+    | .Union _ expr _ | .Variant _ _ expr _ => collectValueCallees expr
+    | .GetDiscriminant p | .Load p | .AddrOf p _ => collectPlaceCallees p
+    | .UnOp _ operand => collectValueCallees operand
+    | .BinOp _ l r => collectValueCallees l ++ collectValueCallees r
+    | .SizeOf _ | .AlignOf _ => []
+  termination_by structural v
+end
+
+private def collectBlockCallees (blk : PolyBasicBlock) : List PolyCallee :=
+  let fromStmts := blk.statements.foldl (fun acc s =>
+    match s with
+    | .Assign d src => acc ++ collectPlaceCallees d ++ collectValueCallees src
+    | .PlaceMention p | .SetDiscriminant p _ _ | .Validate p _ | .Deinit p =>
+      acc ++ collectPlaceCallees p
+    | .StorageLive _ | .StorageDead _ => acc) []
+  let fromArg (a : PolyArgumentExpr) : List PolyCallee :=
+    match a with
+    | .ByValue v => collectValueCallees v
+    | .InPlace p => collectPlaceCallees p
+  let fromTerm := match blk.terminator with
+    | .Switch val _ _ | .StartUnwind val _ => collectValueCallees val
+    | .Intrinsic _ args ret _ =>
+      args.foldl (fun acc a => acc ++ collectValueCallees a) [] ++ collectPlaceCallees ret
+    | .Call callee _ args ret _ _ =>
+      callee :: (args.foldl (fun acc a => acc ++ fromArg a) [] ++ collectPlaceCallees ret)
+    | .CallIndirect fnVal _ args ret _ _ =>
+      collectValueCallees fnVal ++
+        args.foldl (fun acc a => acc ++ fromArg a) [] ++ collectPlaceCallees ret
+    | _ => []
+  fromStmts ++ fromTerm
+
+/-- Synthesize missing ADT dependency entries needed to check `entry`'s fields
+    (Tier 2 deterministic repr + Tier 3 canonical `HasRepr`-valid `repr(Rust)`).
+    Never overwrites existing `rustc` entries; every synthesized entry is verified by
+    `checkAdtHasRepr`. Returns `(updatedBundle, numSynthesized)`. -/
+def completeMissingDepsForEntry? (T : Type) [Target T] (prog : Program)
+    (bundle : PolyBundle) (entry : OracleEntry)
+    (clientOracle : LayoutOracle := { entries := [] }) :
+    Except String (PolyBundle × Nat) := do
+  if entry.pointeeOnly then
+    return (bundle, 0)
+  let adt ← findAdtDecl? bundle entry.declId
+  if adt.isBox then
+    return (bundle, 0)
+  let env ← buildEntryEnv? T bundle entry
+  let beforeLen := bundle.oracle.entries.length
+  let (cur', _) ← ensureAdtFieldsResolved? T prog clientOracle [] [] bundle adt env 256
+  return (cur', cur'.oracle.entries.length - beforeLen)
+
+/-- Complete missing ADT field dependencies across all `bundle.oracle.entries` using
+    Tier 2/3 layout synthesis, then verify the entire resulting oracle (`verifyFixedOracle`)
+    so every original `rustc` entry and every synthesized entry satisfies `AdtHasRepr`
+    without conflicts. -/
+def completeOracleEntries? (T : Type) [Target T] (bundle : PolyBundle)
+    (clientOracle : LayoutOracle := { entries := [] }) :
+    Except String PolyBundle := do
+  let stubProg := traitsStubProgram bundle
+  let mut cur := bundle
+  for e in bundle.oracle.entries do
+    match checkOracleEntryHasRepr T stubProg cur e with
+    | .ok () => pure ()
+    | .error msg =>
+      if msg.startsWith "LayoutOracle missing entry for Adt " then
+        let (cur', _) ← completeMissingDepsForEntry? T stubProg cur e clientOracle
+        cur := cur'
+      else
+        throw msg
+  verifyFixedOracle T cur
+  return cur
+
+/-- Complete `bundle.oracle` across all reachable functions using the 3-tier policy:
+    1. Keep every `rustc`-fixed layout in `bundle.oracle` (verified at import time first!).
+    2. For missing ADTs with deterministic `#[repr(...)]`, compute the exact layout.
+    3. For missing `repr(Rust)` ADTs, use `clientOracle` (checked with `HasRepr`) or synthesize
+       a canonical `HasRepr`-valid layout. -/
+def completeBundleOracle? (T : Type) [Target T] (bundle : PolyBundle)
+    (clientOracle : LayoutOracle := { entries := [] }) (fuel : Nat := 1000) :
+    Except String PolyBundle := do
+  -- Tier 1 gate: reject any invalid rustc-fixed layout immediately.
+  verifyFixedOracle T bundle
+  let traitsProg := traitsStubProgram bundle
+  let some mainId := bundle.startFn
+    | return bundle
+  let initKey : Nat × MonoEnv := (mainId, { tyArgs := [], constArgs := [], traitArgs := [] })
+  let mut worklist : List (Nat × MonoEnv) := [initKey]
+  let mut visited : List (Nat × MonoEnv) := [initKey]
+  let mut cur := bundle
+  for _ in [0:fuel] do
+    let (fid, env) :: rest := worklist | break
+    worklist := rest
+    let pfun ← findPolyFun? cur fid
+    for (_, pty) in pfun.locals do
+      cur := (← ensureTyResolved? T traitsProg clientOracle [] [] cur env pty).1
+    for (_, blk) in pfun.blocks do
+      for s in blk.statements do
+        match s with
+        | .Assign d src =>
+          cur ← ensurePlaceResolved? T traitsProg clientOracle cur env d
+          cur ← ensureValueResolved? T traitsProg clientOracle cur env src
+        | .PlaceMention p | .SetDiscriminant p _ _ | .Validate p _ | .Deinit p =>
+          cur ← ensurePlaceResolved? T traitsProg clientOracle cur env p
+        | .StorageLive _ | .StorageDead _ => pure ()
+      match blk.terminator with
+      | .Switch val _ _ | .StartUnwind val _ =>
+        cur ← ensureValueResolved? T traitsProg clientOracle cur env val
+      | .Intrinsic _ args ret _ =>
+        for a in args do cur ← ensureValueResolved? T traitsProg clientOracle cur env a
+        cur ← ensurePlaceResolved? T traitsProg clientOracle cur env ret
+      | .Call callee _ args ret _ _ =>
+        match callee with
+        | .Fun fr =>
+          for t in fr.typeArgs do cur := (← ensureTyResolved? T traitsProg clientOracle [] [] cur env t).1
+          for c in fr.constArgs do cur := (← ensureConstResolved? T traitsProg clientOracle [] [] cur env c 64).1
+          for tr in fr.traitRefs do cur := (← ensureTraitRefResolved? T traitsProg clientOracle [] [] cur env tr 64).1
+        | .Trait trId _ tArgs cArgs trArgs =>
+          cur := (← ensureTraitRefResolved? T traitsProg clientOracle [] [] cur env trId 64).1
+          for t in tArgs do cur := (← ensureTyResolved? T traitsProg clientOracle [] [] cur env t).1
+          for c in cArgs do cur := (← ensureConstResolved? T traitsProg clientOracle [] [] cur env c 64).1
+          for tr in trArgs do cur := (← ensureTraitRefResolved? T traitsProg clientOracle [] [] cur env tr 64).1
+        for a in args do
+          match a with
+          | .ByValue v => cur ← ensureValueResolved? T traitsProg clientOracle cur env v
+          | .InPlace p => cur ← ensurePlaceResolved? T traitsProg clientOracle cur env p
+        cur ← ensurePlaceResolved? T traitsProg clientOracle cur env ret
+      | .CallIndirect fnVal _ args ret _ _ =>
+        cur ← ensureValueResolved? T traitsProg clientOracle cur env fnVal
+        for a in args do
+          match a with
+          | .ByValue v => cur ← ensureValueResolved? T traitsProg clientOracle cur env v
+          | .InPlace p => cur ← ensurePlaceResolved? T traitsProg clientOracle cur env p
+        cur ← ensurePlaceResolved? T traitsProg clientOracle cur env ret
+      | _ => pure ()
+      for callee in collectBlockCallees blk do
+        if let some nextKey ← resolveCalleeKey? T cur env callee then
+          if !visited.any (· == nextKey) then
+            visited := visited ++ [nextKey]
+            worklist := worklist ++ [nextKey]
+  if !worklist.isEmpty then
+    throw s!"completeBundleOracle? exceeded fuel {fuel}"
+  return cur
+
+/-- End-to-end 3-tier monomorphization: verifies `rustc`'s fixed oracle, fills any missing
+    instantiations deterministically (`repr(C)`/`repr(transparent)`/`repr(prim)`) or via
+    `clientOracle` / canonical `repr(Rust)` synthesis, and monomorphizes into `Program`. -/
+def monomorphize3Tier? (T : Type) [Target T] (bundle : PolyBundle)
+    (clientOracle : LayoutOracle := { entries := [] }) (fuel : Nat := 1000) :
+    Except String (PolyBundle × Program) := do
+  let effectiveBundle ← completeBundleOracle? T bundle clientOracle fuel
+  let prog ← monomorphize? T effectiveBundle fuel
+  return (effectiveBundle, prog)
+
+end MiniRust.Poly

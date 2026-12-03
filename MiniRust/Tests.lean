@@ -870,5 +870,52 @@ theorem minimalExitProg_safe_modLeak :
   | pick dom distr pred k hk => exact Or.inr (Or.inr (Or.inr (Or.inl ⟨dom, distr, pred, k, hk, rfl⟩)))
   | predict dom pred k hk => exact Or.inr (Or.inr (Or.inr (Or.inr ⟨dom, pred, k, hk, rfl⟩)))
 
+/-! ### PR #300 (`null-fn-ptr`) regression tests -/
+
+private def emptyProg : Program := {
+  functions := SpecMap.empty
+  start := fn0
+  globals := SpecMap.empty
+  traits := SpecMap.empty
+  vtables := SpecMap.empty
+}
+
+private def optionFnPtrTy : Ty :=
+  let usize : IntType := { signed := .Unsigned, size := Size.fromBytesConst 8 }
+  let align8 : Align := (Align.fromBytesConst 8).get!
+  let layout8 : TupleHeadLayout := {
+    «end» := Size.fromBytesConst 8
+    align := align8
+    packed_align := none
+  }
+  let noneVariant : Variant := {
+    ty := Ty.Tuple [] layout8 none
+    tagger := ⟨[(Size.ZERO, (usize, 0))]⟩
+  }
+  let someVariant : Variant := {
+    ty := Ty.Tuple [(Size.ZERO, Ty.Ptr .FnPtr)] layout8 none
+    tagger := SpecMap.empty
+  }
+  let disc : Discriminator :=
+    .Branch Size.ZERO usize (.Known 1) ⟨[((0, 1), .Known 0)]⟩
+  .Enum ⟨[(0, noneVariant), (1, someVariant)]⟩ usize disc (Size.fromBytesConst 8) align8
+
+#guard (optionFnPtrTy.checkWf X86_64 emptyProg).isOk == true
+
+private def minimalTestEnv : GlobalEnv (BasicMem X86_64) := {
+  prog := emptyProg
+  global_ptrs := SpecMap.empty
+  fn_ptrs := SpecMap.empty
+  vtable_ptrs := SpecMap.empty
+  stdout := .Stdout
+  stderr := .Stderr
+}
+
+#guard
+  runPanic (minimalTestEnv.checkPtr ((ThinPointer.mk 0 none).widen none) .FnPtr).run ==
+    .ok (.error (.Ub "Value::Ptr: null function pointer")) &&
+  runPanic (minimalTestEnv.checkPtr ((ThinPointer.mk 8 none).widen none) .FnPtr).run ==
+    .ok (.ok ())
+
 end MiniRust
 

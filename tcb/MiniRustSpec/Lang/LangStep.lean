@@ -1,4 +1,4 @@
-import MiniRustSpec.Lang.Step.Terminators
+import MiniRustSpec.Lang.StepHelpers
 
 namespace MiniRust
 
@@ -6,21 +6,10 @@ open Specr
 
 /-! ## Shared Memory, Split-Step Race Handlers, & Concurrency Handler -/
 
-/-- Shared memory and exposed-provenance state factored out of `ThreadExec M`. -/
+/-- Shared memory and exposed-provenance state used by split-step race and concurrency handlers. -/
 structure SharedMem (M : Type) [inst : Memory M] where
   mem : ConcurrentMemory M
   intptrcast : IntPtrCast inst.Provenance
-
-namespace ThreadExec
-
-@[inline] def toSharedMem {M : Type} [Memory M] (self : ThreadExec M) : SharedMem M :=
-  { mem := self.mem, intptrcast := self.intptrcast }
-
-@[inline] def ofThreadAndShared {M : Type} [Memory M]
-    (thread : Thread M) (shared : SharedMem M) : ThreadExec M :=
-  { mem := shared.mem, intptrcast := shared.intptrcast, thread := thread }
-
-end ThreadExec
 
 instance {M : Type} [inst : Memory M] : HasPanic (LangStepSig M) where
   mkPanic msg := .inl (.inl (MiniRustReq.panic msg))

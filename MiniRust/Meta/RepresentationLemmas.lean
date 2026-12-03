@@ -1056,7 +1056,12 @@ theorem Ty.wf_tuple_none (T : Type) [Target T] (prog : Program)
     intro ⟨o, t, w⟩ s s' hs
     obtain ⟨_, hge, sz, _, _, rfl⟩ := hstep_ok o t w s s' hs
     change s.raw ≤ o.raw + sz.raw; omega
-  let sorted := SpecList.sortByKey (Ty.attachTupleFieldsWf T prog sized_fields) Prod.fst
+  let keyFn : Offset × Ty × WfM Unit → Offset × Size := fun (offset, ty, _) =>
+    let sz := match ty.layout? T with
+      | some (.Sized sz _) => sz
+      | _ => Size.ZERO
+    (offset, sz)
+  let sorted := SpecList.sortByKey (Ty.attachTupleFieldsWf T prog sized_fields) keyFn
   have hstep_fun : (fun (x : Offset × Ty × WfM Unit) s => do let s' ← step x s; pure (ForInStep.yield s')) =
       (fun x __s =>
         have last_end := __s
@@ -1083,7 +1088,7 @@ theorem Ty.wf_tuple_none (T : Type) [Target T] (prog : Program)
     rw [hstep_fun]
     exact hloop
   obtain ⟨_, hmem, hpw⟩ := forIn_size_monotone step hmono sorted Size.ZERO final hrun
-  have hperm := sortByKey_perm (Ty.attachTupleFieldsWf T prog sized_fields) Prod.fst
+  have hperm := sortByKey_perm (Ty.attachTupleFieldsWf T prog sized_fields) keyFn
   have hmem_orig : ∀ x ∈ Ty.attachTupleFieldsWf T prog sized_fields, x ∈ sorted :=
     fun x hx => hperm.mem_iff.mpr hx
   refine ⟨?_, ?_⟩
@@ -1605,7 +1610,10 @@ mutual
        | _, _ => False) ∧
       (match ptr_type.safePointee with
        | some pi => ptr.thin_pointer.addr ≠ 0 ∧ pi.inhabited = true
-       | none => True)
+       | none =>
+         match ptr_type with
+         | .FnPtr => ptr.thin_pointer.addr ≠ 0
+         | _ => True)
     | v, .PatternedPrim innerTy pat =>
       ValueValid T prog v innerTy ∧
       match v, pat with
