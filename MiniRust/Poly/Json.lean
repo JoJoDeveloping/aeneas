@@ -154,6 +154,9 @@ private def parsePolyConst (j : Json) (fuel : Nat := 128) : Except String PolyCo
     | "TraitVTablePtr" =>
       return .TraitVTablePtr (← fromJson? (← getObjVal? v "trait_ref"))
         (← fromJson? (← getObjVal? v "trait_id"))
+    | "TraitConst" =>
+      return .TraitConst (← fromJson? (← getObjVal? v "trait_ref"))
+        (← fromJson? (← getObjVal? v "const_id"))
     | "Unsupported" => return .Unsupported (← fromJson? v)
     | _ => throw s!"unknown PolyConst: {k}"
 termination_by structural fuel
@@ -168,6 +171,16 @@ instance : FromJson PolyFunRef where
     let traitRefs ← fromJson? (← getObjVal? j "trait_refs")
     return { funId, typeArgs, constArgs, traitRefs }
 
+instance : FromJson PolyGlobalRef where
+  fromJson? j := do
+    let declId ← fromJson? (← getObjVal? j "decl_id")
+    let typeArgs ← fromJson? (← getObjVal? j "type_args")
+    let constArgs ← fromJson? (← getObjVal? j "const_args")
+    let traitRefs ← match j.getObjVal? "trait_refs" with
+      | .ok trJ => fromJson? trJ
+      | .error _ => pure []
+    return { declId, typeArgs, constArgs, traitRefs }
+
 instance : FromJson PolyCallee where
   fromJson? j := do
     let (k, v) ← asSingleKeyObj j
@@ -180,6 +193,10 @@ instance : FromJson PolyCallee where
       let constArgs ← fromJson? (← getObjVal? v "const_args")
       let traitRefs ← fromJson? (← getObjVal? v "trait_refs")
       return .Trait traitRef methodId typeArgs constArgs traitRefs
+    | "TraitConstInit" =>
+      let traitRef ← fromJson? (← getObjVal? v "trait_ref")
+      let constId ← fromJson? (← getObjVal? v "const_id")
+      return .TraitConstInit traitRef constId
     | _ => throw s!"unknown PolyCallee: {k}"
 
 private def parsePrimPattern (patJ : Json) : Except String PrimPattern := do
@@ -261,9 +278,30 @@ instance : FromJson PolyTraitRefDef where
         (← fromJson? (← getObjVal? v "clause_id")) (← fromJson? (← getObjVal? v "trait_id"))
     | "SelfId" => return .SelfId (← fromJson? (← getObjVal? v "trait_id"))
     | "BuiltinOrAuto" =>
+      let parents ← match v.getObjVal? "parent_trait_refs" with
+        | .ok pj => fromJson? pj
+        | .error _ => pure []
+      let assocTypes ← match v.getObjVal? "assoc_types" with
+        | .ok aj => (← aj.getArr?).toList.mapM parseTuple2
+        | .error _ => pure []
+      let pointeeSelfTy? ← match v.getObjVal? "pointee_self_ty" with
+        | .ok sj => if sj.isNull then pure none else some <$> fromJson? sj
+        | .error _ => pure none
       return .BuiltinOrAuto (← fromJson? (← getObjVal? v "trait_id"))
-        (← fromJson? (← getObjVal? v "is_noop_destruct"))
-    | "Dyn" => return .Dyn (← fromJson? (← getObjVal? v "trait_id"))
+        (← fromJson? (← getObjVal? v "is_noop_destruct")) parents assocTypes pointeeSelfTy?
+    | "ItemClause" =>
+      return .ItemClause (← fromJson? (← getObjVal? v "base"))
+        (← fromJson? (← getObjVal? v "assoc_id"))
+        (← fromJson? (← getObjVal? v "clause_id"))
+        (← fromJson? (← getObjVal? v "trait_id"))
+    | "Dyn" =>
+      let tArgs ← match v.getObjVal? "type_args" with
+        | .ok tj => fromJson? tj
+        | .error _ => pure []
+      let cArgs ← match v.getObjVal? "const_args" with
+        | .ok cj => fromJson? cj
+        | .error _ => pure []
+      return .Dyn (← fromJson? (← getObjVal? v "trait_id")) tArgs cArgs
     | "Unsupported" => return .Unsupported (← fromJson? v)
     | _ => throw s!"unknown PolyTraitRefDef: {k}"
 
@@ -835,22 +873,47 @@ instance : FromJson PolyAdtDecl where
       kind := ← fromJson? (← getObjVal? j "kind")
     }
 
+instance : FromJson PolyTraitMethodSig where
+  fromJson? j := do
+    let abi ← match j.getObjVal? "abi" with
+      | .ok aj => fromJson? aj
+      | .error _ => pure .Rust
+    return {
+      inputs := ← fromJson? (← getObjVal? j "inputs")
+      output := ← fromJson? (← getObjVal? j "output")
+      abi
+    }
+
 instance : FromJson PolyTraitDecl where
   fromJson? j := do
     let vtableMethodSlots ← match j.getObjVal? "vtable_method_slots" with
       | .ok vj => if vj.isNull then pure none else some <$> fromJson? vj
       | .error _ => pure none
+    let methodSigs ← match j.getObjVal? "method_sigs" with
+      | .ok mj => fromJson? mj
+      | .error _ => pure []
+    let vtableMethodMap ← match j.getObjVal? "vtable_method_map" with
+      | .ok vmj => (← vmj.getArr?).toList.mapM parseTuple2
+      | .error _ => pure []
     return {
       id := ← fromJson? (← getObjVal? j "id")
       name := ← fromJson? (← getObjVal? j "name")
       methods := ← fromJson? (← getObjVal? j "methods")
       vtableMethodSlots
+      methodSigs
+      vtableMethodMap
     }
 
 instance : FromJson PolyTraitImpl where
   fromJson? j := do
     let types ← match j.getObjVal? "types" with
       | .ok tj => (← tj.getArr?).toList.mapM parseTuple2
+      | .error _ => pure []
+    let typeClauses ← match j.getObjVal? "type_clauses" with
+      | .ok tcj => (← tcj.getArr?).toList.mapM parseTuple2
+      | .error _ => pure []
+    let consts ← match j.getObjVal? "consts" with
+      | .ok cj => (← cj.getArr?).toList.mapM parseTuple2
       | .error _ => pure []
     let mArr ← (← getObjVal? j "methods").getArr?
     let methods ← mArr.toList.mapM parseTuple2
@@ -863,6 +926,8 @@ instance : FromJson PolyTraitImpl where
       numTraitClauses := ← fromJson? (← getObjVal? j "num_trait_clauses")
       implTypeArgs := ← fromJson? (← getObjVal? j "impl_type_args")
       types
+      typeClauses
+      consts
       methods
     }
 
@@ -878,6 +943,18 @@ instance : FromJson PolyGlobalDecl where
   fromJson? j := do
     let al : Nat ← fromJson? (← getObjVal? j "align")
     let some align := Align.fromBytes al | throw s!"invalid global align {al}"
+    let initFun? ← match j.getObjVal? "init_fun" with
+      | .ok v => fromJson? v
+      | .error _ => pure none
+    let initTypeArgs ← match j.getObjVal? "init_type_args" with
+      | .ok v => fromJson? v
+      | .error _ => pure []
+    let initConstArgs ← match j.getObjVal? "init_const_args" with
+      | .ok v => fromJson? v
+      | .error _ => pure []
+    let initTraitRefs ← match j.getObjVal? "init_trait_refs" with
+      | .ok v => fromJson? v
+      | .error _ => pure []
     return {
       id := ← fromJson? (← getObjVal? j "id")
       name := ← fromJson? (← getObjVal? j "name")
@@ -885,6 +962,10 @@ instance : FromJson PolyGlobalDecl where
       bytes := ← fromJson? (← getObjVal? j "bytes")
       relocations := ← fromJson? (← getObjVal? j "relocations")
       align
+      initFun?
+      initTypeArgs
+      initConstArgs
+      initTraitRefs
     }
 
 def polyBundleFromJson? (j : Json) : Except String PolyBundle := do

@@ -38,6 +38,9 @@ def getTraitDecl? (krate : Crate) (id : TraitDeclId) : Option TraitDecl :=
 def TypeDecl.isBox (td : TypeDecl) : Bool :=
   td.itemMeta.langItem == some "OwnedBox" || td.itemMeta.name == "alloc::boxed::Box"
 
+def TypeDecl.isNonNull (td : TypeDecl) : Bool :=
+  td.itemMeta.name == "core::ptr::non_null::NonNull"
+
 def TypeDecl.isUnsafeCell (td : TypeDecl) : Bool :=
   td.itemMeta.langItem == some "UnsafeCell"
 
@@ -109,7 +112,8 @@ mutual
     | .ParentClause b cid => .ParentClause (substTraitRef env b) cid
     | .ItemClause b aid cid => .ItemClause (substTraitRef env b) aid cid
     | .SelfId => .SelfId
-    | .BuiltinOrAuto b ps => .BuiltinOrAuto b (ps.map (substTraitRef env))
+    | .BuiltinOrAuto b ps ts =>
+      .BuiltinOrAuto b (ps.map (substTraitRef env)) (ts.map fun (aid, t) => (aid, substTy env t))
     | .Dyn => .Dyn
     | .Unknown m => .Unknown m
 
@@ -150,7 +154,10 @@ mutual
     | .Discriminant r v => .Discriminant (substTypeDeclRef env r) v
     | .RefGlobal id g => .RefGlobal id (substGenericArgs env g)
     | .VTableRef tr => .VTableRef (substTraitRef env tr)
-    | .Adt fs => .Adt (fs.map (substConst env))
+    | .Adt vid fs => .Adt vid (fs.map (substConst env))
+    | .Repeat v cnt => .Repeat (substConst env v) (substConst env cnt)
+    | .Call fn args => .Call (substFnPtr env fn) (args.map (substConst env))
+    | .TraitConst tr cid => .TraitConst (substTraitRef env tr) cid
     | .Cast c => .Cast (substConst env c)
     | other => other
 
@@ -176,9 +183,23 @@ private partial def expandConcreteTraitRef (krate : Crate) (tr : TraitRef)
         | some p => expandConcreteTraitRef krate (substTraitRef iref.generics p) (fuel - 1)
         | none => tr
       | none => tr
-    | .BuiltinOrAuto _ ps =>
+    | .BuiltinOrAuto _ ps _ =>
       match ps[cid]? with
       | some p => expandConcreteTraitRef krate p (fuel - 1)
+      | none => tr
+    | _ => tr
+  | .ItemClause base assocId cid =>
+    let expBase := expandConcreteTraitRef krate base (fuel - 1)
+    match expBase.kind with
+    | .TraitImpl iref =>
+      match getTraitImpl? krate iref.id with
+      | some timpl =>
+        match timpl.typeClauses.find? (fun p => p.1 == assocId) with
+        | some (_, clauses) =>
+          match clauses[cid]? with
+          | some p => expandConcreteTraitRef krate (substTraitRef iref.generics p) (fuel - 1)
+          | none => tr
+        | none => tr
       | none => tr
     | _ => tr
   | _ => tr
@@ -197,6 +218,16 @@ partial def normalizeMonoTy (krate : Crate) (ty : Ty) (fuel : Nat := 16) : Ty :=
           normalizeMonoTy krate (substTy implRef.generics assocTy) (fuel - 1)
         | none => ty
       | none => ty
+    | .BuiltinOrAuto _ _ assocTypes =>
+      match assocTypes.find? (fun p => p.1 == assocId) with
+      | some (_, assocTy) => normalizeMonoTy krate assocTy (fuel - 1)
+      | none =>
+        if assocId == 0 &&
+           ((getTraitDecl? krate tr.traitDeclId).map (·.itemMeta.name)) == some "core::ptr::metadata::Pointee" then
+          match tr.traitGenerics.types.head? with
+          | some selfTy => .PtrMetadata (normalizeMonoTy krate selfTy (fuel - 1))
+          | none => ty
+        else ty
     | _ => ty
   | .Adt ref =>
     let normArgs : GenericArgs := {
@@ -506,6 +537,11 @@ mutual
           let mk ← monoMetaKind? krate pt
           let sz := match mk with | .None => ti.ptrSize | _ => ti.ptrSize * 2
           return .Sized ⟨sz⟩ ptrAl
+      if td.isNonNull then
+        if let some pt := ref.generics.types.head? then
+          let mk ← monoMetaKind? krate pt
+          let sz := match mk with | .None => ti.ptrSize | _ => ti.ptrSize * 2
+          return .Sized ⟨sz⟩ ptrAl
       let some lay := lookupRawLayout krate ti.triple td ref.generics
         | throw s!"missing layout for `{td.itemMeta.name}` (#{ref.id})"
       match lay.size, lay.align with
@@ -551,7 +587,7 @@ mutual
       if ref.builtin == some .Str || ref.builtin == some .Box then
         return (true, true, true)
       let some td := getTypeDecl? krate ref.id | return (true, true, false)
-      if td.isBox then return (true, true, true)
+      if td.isBox || td.isNonNull then return (true, true, true)
       if !td.hasNonLtParams then
         if let some mt := td.markerTraits then
           return (mt.isFreeze, mt.isUnpin, true)
@@ -612,7 +648,7 @@ mutual
       if ref.builtin == some .Str then return .Slice []
       if ref.builtin == some .Box then return .Sized []
       let some td := getTypeDecl? krate ref.id | throw s!"missing TypeDecl #{ref.id}"
-      if td.isBox then return .Sized []
+      if td.isBox || td.isNonNull then return .Sized []
       if td.isUnsafeCell then
         return allCellsStrategy (← monoLayoutStrategy? krate ti ty (fuel - 1))
       match monoFreezeAndUnpin? krate ty (fuel - 1) with
@@ -689,7 +725,7 @@ mutual
       | .Adt ref =>
         match getTypeDecl? krate ref.id with
         | some td =>
-          if td.isBox || ref.builtin == some .Str || ref.builtin == some .Box then true
+          if td.isBox || td.isNonNull || ref.builtin == some .Str || ref.builtin == some .Box then true
           else match td.kind with
           | .Union _ => true
           | .Struct fs =>
@@ -831,6 +867,10 @@ mutual
           checkBoxAlloc? krate ti ref.generics fuel
           let (pi, _) ← tagFrontierPointeeErr (monoPointeeInfo? krate ti pt (fuel - 1))
           return .Ptr (.Box pi)
+      if td.isNonNull then
+        if let some pt := ref.generics.types.head? then
+          let mk ← monoMetaKind? krate pt
+          return .PatternedPrim (.Ptr (.Raw mk)) .PatternedPtrNonNull
       let some lay := lookupRawLayout krate ti.triple td ref.generics
         | throw s!"missing layout for `{td.itemMeta.name}` (#{ref.id})"
       match td.kind with
@@ -904,7 +944,7 @@ mutual
       | none => return (bTy, bPo)
     | .Adt ref =>
       let isStrOrBox := ref.builtin == some .Str || ref.builtin == some .Box ||
-        ((getTypeDecl? krate ref.id).map TypeDecl.isBox).getD false
+        ((getTypeDecl? krate ref.id).map fun td => td.isBox || td.isNonNull).getD false
       if isStrOrBox then
         return (← monoTy? krate ti ty fuel, false)
       match monoTy? krate ti ty fuel with
@@ -933,8 +973,23 @@ mutual
         | none => throw "non-integer const arg"
       let rTrs ← iref.generics.traitRefs.mapM (monoResolvedTraitRef? krate ti · (fuel - 1))
       return .Impl iref.id rTys mConsts rTrs
-    | .BuiltinOrAuto isNoop _ =>
-      return if isNoop then .NoopDestruct else .Builtin tr.traitDeclId
+    | .BuiltinOrAuto isNoop _ assocTypes =>
+      if isNoop then return .NoopDestruct
+      else
+        let mut resolvedAssoc := assocTypes.filterMap fun (aid, aty) =>
+          match monoTyOrPointee? krate ti aty true (fuel - 1), monoPointeeInfo? krate ti aty (fuel - 1) with
+          | .ok (mty, isPo), .ok (pi, _) =>
+            some (aid, { ty := mty, pointee := pi, isPointeeOnly := isPo })
+          | _, _ => none
+        if !(resolvedAssoc.any (·.1 == 0)) &&
+           ((getTraitDecl? krate tr.traitDeclId).map (·.itemMeta.name)) == some "core::ptr::metadata::Pointee" then
+          if let some selfTy := tr.traitGenerics.types.head? then
+            let pmTy : Ty := .PtrMetadata selfTy
+            match monoTyOrPointee? krate ti pmTy true (fuel - 1), monoPointeeInfo? krate ti pmTy (fuel - 1) with
+            | .ok (mty, isPo), .ok (pi, _) =>
+              resolvedAssoc := (0, { ty := mty, pointee := pi, isPointeeOnly := isPo }) :: resolvedAssoc
+            | _, _ => pure ()
+        return .Builtin tr.traitDeclId resolvedAssoc
     | .SelfId => return .Builtin tr.traitDeclId
     | .Dyn => return .Dyn tr.traitDeclId
     | .ParentClause base _ =>
@@ -942,7 +997,10 @@ mutual
       | .Dyn => return .Dyn tr.traitDeclId
       | _ => return .Builtin tr.traitDeclId
     | .Clause v => throw s!"cannot lower non-monomorphic TraitClause {repr v}"
-    | .ItemClause _ _ _ => throw "unsupported ItemClause in oracle TraitRef"
+    | .ItemClause base _ _ =>
+      match (expandConcreteTraitRef krate base).kind with
+      | .Dyn => return .Dyn tr.traitDeclId
+      | _ => return .Builtin tr.traitDeclId
     | .Unknown msg => throw s!"unsupported TraitRef: {msg}"
 end
 
@@ -1008,7 +1066,7 @@ mutual
     match fuel with
     | 0 => true
     | fuel' + 1 =>
-      if td.isBox then false
+      if td.isBox || td.isNonNull then false
       else if td.isUnsafeCell then paramIdx == 0
       else match td.kind with
       | .Struct fs | .Union fs => llbcFieldListUsesTypeVarByValue krate paramIdx fs fuel'
@@ -1083,7 +1141,7 @@ def buildConcreteOracle {m : Type → Type} [Monad m] [MonadExcept String m]
     let isSkippableKind := match td.kind with
       | .Alias _ | .Error _ => true
       | _ => false
-    if (td.isBox && td.generics.numTypes > 0) || isSkippableKind then
+    if ((td.isBox || td.isNonNull) && td.generics.numTypes > 0) || isSkippableKind then
       continue
     let isNonCellOpaque := match td.kind with
       | .Opaque => !td.isUnsafeCell
@@ -1274,7 +1332,7 @@ def buildConcreteOracleAudit {m : Type → Type} [Monad m]
     let isSkippableKind := match td.kind with
       | .Alias _ | .Error _ => true
       | _ => false
-    if td.isBox && td.generics.numTypes > 0 then
+    if (td.isBox || td.isNonNull) && td.generics.numTypes > 0 then
       stats := { stats with skippedTypeDeclsBox := stats.skippedTypeDeclsBox + 1 }
       continue
     if isSkippableKind then

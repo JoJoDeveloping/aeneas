@@ -1,11 +1,13 @@
-import MiniRust.Iris.ITreeWP
+import MiniRust.Iris.ITreeBase
 import MiniRustSpec.Lang.LangStep
-import MiniRust.Iris.ConcLogic
 
 namespace MiniRust.Iris
 
 open _root_.Iris _root_.Iris.BI _root_.Iris.OFE _root_.Iris.Std _root_.Iris.Algebra _root_.Iris.ORA
   Specr MiniRust
+
+/-- Ghost-map functor over `Nat` keys (used by thread-status and lock ghost maps). -/
+abbrev SeqLockMapF (V : Type _) := Std.ExtTreeMap Nat V compare
 
 section MapHelpers
 

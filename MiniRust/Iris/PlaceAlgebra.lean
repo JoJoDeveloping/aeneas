@@ -1210,10 +1210,10 @@ private theorem alloc_slice_pts_recombine_sorted {T : Type} {GF : BundledGFuncto
         simp only [List.mem_cons] at hiv
         rcases hiv with rfl | hiv_rest
         · simp only [bs, subsliceBytes, Size.bytesNat, List.append_assoc]
-          rw [List.drop_append, List.drop_eq_nil_of_le (by rw [hg0_len]; exact Nat.le_refl _),
+          rw [List.drop_append, List.drop_eq_nil_of_le (by rw [hg0_len]),
             List.nil_append, hg0_len, Nat.sub_self, List.drop_zero]
-          rw [List.take_append_of_le_length (by rw [hiv0_len]; exact Nat.le_refl _),
-            List.take_of_length_le (by rw [hiv0_len]; exact Nat.le_refl _)]
+          rw [List.take_append_of_le_length (by rw [hiv0_len]),
+            List.take_of_length_le (by rw [hiv0_len])]
         · have hge := hpw_cons.1 iv hiv_rest
           have hpre_len : (f_g g0 ++ f_iv (o, sz)).length = o.raw + sz.raw - cursor := by
             simp only [List.length_append, hg0_len, hiv0_len]; omega
@@ -1229,8 +1229,8 @@ private theorem alloc_slice_pts_recombine_sorted {T : Type} {GF : BundledGFuncto
         simp only [List.mem_cons] at hg
         rcases hg with rfl | hg_rest
         · simp only [bs, g0, subsliceBytes, Size.bytesNat, Nat.sub_self, List.drop_zero, List.append_assoc]
-          rw [List.take_append_of_le_length (by rw [hg0_len]; exact Nat.le_refl _),
-            List.take_of_length_le (by rw [hg0_len]; exact Nat.le_refl _)]
+          rw [List.take_append_of_le_length (by rw [hg0_len]),
+            List.take_of_length_le (by rw [hg0_len])]
         · have hg_b := complementGapsSorted_mem_bounded (o.raw + sz.raw) totalSize rest ho_end
             (fun iv hiv => hpw_cons.1 iv hiv)
             (fun iv hiv => hb iv (List.mem_cons_of_mem _ hiv))

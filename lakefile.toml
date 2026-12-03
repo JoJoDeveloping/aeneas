@@ -11,10 +11,10 @@ name = "minirust-tcb"
 path = "tcb"
 
 [[require]]
-name = "iris"
+name = "irisitree"
 git.url = "https://github.com/leanprover-community/iris-lean.git"
-git.subDir = "Iris"
-rev = "v4.35.0"
+git.subDir = "IrisITree"
+rev = "b0640393044eb6e77c99993c96a6f3b341c9f6a0"
 
 [[lean_lib]]
 name = "MiniRust"

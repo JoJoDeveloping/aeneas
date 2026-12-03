@@ -248,8 +248,8 @@ private def hasSubstr (hay needle : String) : Bool :=
   needle.isEmpty || (hay.splitOn needle).length > 1
 
 private def runTestsJson (krate : Crate) (preferredTarget? : Option String)
-    (treeBorrows : Bool) (filterOpt : Option String)
-    (maxTests maxSteps : Nat) : Except String Json := do
+    (treeBorrows rustTestsOnly : Bool) (filterOpt : Option String)
+    (maxTests maxSteps : Nat) (shardOpt : Option (Nat × Nat)) : Except String Json := do
   let (_, bundle, localFunIds) ← auditLlbcCrateWithBundle X86_64 krate preferredTarget? (runMonoAudit := false)
   let emptyEnv : MonoEnv := { tyArgs := [], constArgs := [], traitArgs := [] }
   let isUnitRet (pf : PolyFunction) : Bool :=
@@ -259,13 +259,28 @@ private def runTestsJson (krate : Crate) (preferredTarget? : Option String)
       | .ok rty => rty == MiniRust.Poly.unitTy
       | .error _ => false
     | none => false
+  let mut rustTestNames : Std.HashSet String := {}
+  if rustTestsOnly then
+    for gdOpt in krate.globalDecls do
+      let some gd := gdOpt | continue
+      if gd.itemMeta.isLocal then
+        if let .Adt tref := gd.ty then
+          if let some td := (krate.typeDecls[tref.id]?).join then
+            if td.itemMeta.name.endsWith "::TestDescAndFn" then
+              rustTestNames := rustTestNames.insert gd.itemMeta.name
   let mainName := s!"{krate.crateName}::main"
   let allCands := bundle.functions.filter fun pf =>
     localFunIds.contains pf.id && pf.numTypeVars == 0 && pf.numConstVars == 0 &&
     pf.numTraitClauses == 0 && pf.args.isEmpty && pf.name != mainName &&
+    (!rustTestsOnly || rustTestNames.contains pf.name) &&
     (match filterOpt with | some sub => hasSubstr pf.name sub | none => true) &&
     isUnitRet pf
-  let cands := if allCands.size > maxTests then allCands.extract 0 maxTests else allCands
+  let cappedCands := if allCands.size > maxTests then allCands.extract 0 maxTests else allCands
+  let cands := match shardOpt with
+    | none => cappedCands
+    | some (k, n) =>
+      (cappedCands.toList.zipIdx.filterMap fun (p : PolyFunction × Nat) =>
+        if p.2 % n == k then some p.1 else none).toArray
   let mut passed : Nat := 0
   let mut aborted : Nat := 0
   let mut ub : Nat := 0
@@ -289,11 +304,11 @@ private def runTestsJson (krate : Crate) (preferredTarget? : Option String)
   for pf in cands do
     let b : PolyBundle := { bundle with startFn := some pf.id }
     let monoRes : Except String MiniRust.Program :=
-      match monomorphize? X86_64 b (fuel := 1000) with
+      match monomorphize? X86_64 b (fuel := 4000) with
       | .ok p => .ok p
       | .error err =>
         if hasSubstr err "LayoutOracle missing" then
-          (monomorphize3Tier? X86_64 b).map Prod.snd
+          (monomorphize3Tier? X86_64 b (fuel := 4000)).map Prod.snd
         else
           .error err
     match monoRes with
@@ -355,9 +370,11 @@ def main (args : List String) : IO UInt32 := do
   let mut layoutsOnly := false
   let mut statsMode := false
   let mut runTests := false
+  let mut rustTestsOnly := false
   let mut filterOpt : Option String := none
   let mut maxTests : Nat := 500
   let mut maxSteps : Nat := 200000
+  let mut shardOpt : Option (Nat × Nat) := none
   let mut pathOpt : Option String := none
   let argArr := args.toArray
   let mut i : Nat := 0
@@ -377,6 +394,8 @@ def main (args : List String) : IO UInt32 := do
       statsMode := true
     else if arg == "--run-tests" then
       runTests := true
+    else if arg == "--rust-tests" then
+      rustTestsOnly := true
     else if arg == "--filter" then
       if i + 1 < argArr.size then
         i := i + 1
@@ -406,6 +425,26 @@ def main (args : List String) : IO UInt32 := do
       else
         IO.eprintln "--max-steps requires an argument"
         return 1
+    else if arg == "--shard" then
+      if i + 1 < argArr.size then
+        i := i + 1
+        match argArr[i]!.splitOn "/" with
+        | [ks, ns] =>
+          match ks.toNat?, ns.toNat? with
+          | some k, some n =>
+            if n == 0 || k >= n then
+              IO.eprintln s!"--shard requires 0 <= k < n, got: {argArr[i]!}"
+              return 1
+            shardOpt := some (k, n)
+          | _, _ =>
+            IO.eprintln s!"--shard expects <k>/<n>, got: {argArr[i]!}"
+            return 1
+        | _ =>
+          IO.eprintln s!"--shard expects <k>/<n>, got: {argArr[i]!}"
+          return 1
+      else
+        IO.eprintln "--shard requires an argument"
+        return 1
     else if pathOpt.isNone then
       pathOpt := some arg
     else
@@ -414,7 +453,7 @@ def main (args : List String) : IO UInt32 := do
     i := i + 1
   let some path := pathOpt
     | do
-      IO.eprintln "usage: llbc-json-test [--run] [--tree-borrows] [--alt-repr-rust] [--drop-rustc-layouts] [--check-layouts-only] [--stats] [--run-tests] [--filter <substr>] [--max-tests <N>] [--max-steps <N>] <crate.llbc>"
+      IO.eprintln "usage: llbc-json-test [--run] [--tree-borrows] [--alt-repr-rust] [--drop-rustc-layouts] [--check-layouts-only] [--stats] [--run-tests] [--rust-tests] [--filter <substr>] [--max-tests <N>] [--max-steps <N>] [--shard <k>/<n>] <crate.llbc>"
       return 1
   let text ← IO.FS.readFile path
   let j ← match Json.parse text with
@@ -431,7 +470,7 @@ def main (args : List String) : IO UInt32 := do
     (krate.targets.find? fun t => t.triple.startsWith "x86_64").map (·.triple)
     <|> (krate.targets.find? fun t => t.ptrSize == 8).map (·.triple)
   if runTests then
-    match runTestsJson krate preferredTarget? treeBorrows filterOpt maxTests maxSteps with
+    match runTestsJson krate preferredTarget? treeBorrows rustTestsOnly filterOpt maxTests maxSteps shardOpt with
     | .ok outJson =>
       IO.println outJson.compress
       return 0

@@ -12,7 +12,7 @@ the lock, prints `"42\n"` via `PrintStdout`, and exits via `Exit`.
 -/
 
 open _root_.Iris _root_.Iris.BI _root_.Iris.ProofMode _root_.Iris.Algebra
-open _root_.Auth _root_.Iris.ORA _root_.Iris.COFE _root_.Iris.Std
+open _root_.Auth _root_.Iris.ORA _root_.Iris.COFE _root_.Iris.Std _root_.IrisITree
 open Specr MiniRust
 
 namespace MiniRust.Iris
@@ -231,18 +231,60 @@ private def psLockInv {GF : BundledGFunctors} [BasicMemGS X86_64 GF] [TokenG GF]
   iprop((token γInit ∗ place_pts X86_64 env (psPlace (psField1Ptr p)) (.own 1) (.Int 10) psI32Ty) ∨
         (token γDone ∗ place_pts X86_64 env (psPlace (psField1Ptr p)) (.own 1) (.Int 42) psI32Ty))
 
-private theorem ps_step_fupd_intro {hlc : HasLC} {GF : BundledGFunctors} [InvGS_gen hlc GF]
-    (P : IProp GF) :
-    P ⊢ |={⊤,∅}=> ▷ |={∅,⊤}=> P := by
-  iintro HP; iapply fupd_mask_intro; · simp
-  iintro Hclose; imodintro; imod Hclose; imodintro; iexact HP
+private theorem ps_wpi_mono {E : ITree.Effect.{0}} {R : Type} {hlc : HasLC} {GF : BundledGFunctors}
+    [InvGS_gen hlc GF] {H : IrisITree.IHandler (IProp GF) E} {Ms : CoPset}
+    {t : ITree.ITree E R} {Φ Ψ : R → IProp GF}
+    (h : ∀ x, Φ x ⊢ Ψ x) :
+    WPi t @> H; Ms {{ Φ }} ⊢ WPi t @> H; Ms {{ Ψ }} := by
+  iintro Ht
+  iapply IrisITree.wpi_wand $$ Ht
+  iintro %x Hx
+  iapply (h x) $$ Hx
 
-private theorem ps_iwp_frame_emp {E : EffectSig} {α : Type} {hlc : HasLC} {GF : BundledGFunctors}
-    [InvGS_gen hlc GF] {H : iHandler E GF} {TermPost : TerminationInfo → IProp GF}
-    {t : ITree E (Except TerminationInfo α)} {Φ : α → IProp GF}
-    (ht : (emp : IProp GF) ⊢ iwp_itree H TermPost t Φ) (R : IProp GF) :
-    R ⊢ iwp_itree H TermPost t (fun x => iprop(Φ x ∗ R)) := by
-  iintro HR; iapply (iwp_itree_frame_r H TermPost t Φ R) $$ HR; iapply ht; itrivial
+private theorem ps_wpi_frame_r {E : ITree.Effect.{0}} {R : Type} {hlc : HasLC} {GF : BundledGFunctors}
+    [InvGS_gen hlc GF] {H : IrisITree.IHandler (IProp GF) E} {Ms : CoPset}
+    {t : ITree.ITree E R} {Φ : R → IProp GF}
+    (P : IProp GF) :
+    P -∗ WPi t @> H; Ms {{ Φ }} -∗ WPi t @> H; Ms {{ x, Φ x ∗ P }} := by
+  iintro HP Ht
+  iapply IrisITree.wpi_wand $$ Ht
+  iintro %x Hx
+  isplitl [Hx]; · iexact Hx
+  iexact HP
+
+private theorem ps_wpi_frame_emp {E : ITree.Effect.{0}} {R : Type} {hlc : HasLC} {GF : BundledGFunctors}
+    [InvGS_gen hlc GF] {H : IrisITree.IHandler (IProp GF) E} {Ms : CoPset}
+    {t : ITree.ITree E R} {Φ : R → IProp GF}
+    (ht : (emp : IProp GF) ⊢ WPi t @> H; Ms {{ Φ }}) (P : IProp GF) :
+    P ⊢ WPi t @> H; Ms {{ x, Φ x ∗ P }} := by
+  iintro HP
+  ihave Ht := ht $$ []
+  · itrivial
+  iapply ps_wpi_frame_r $$ HP Ht
+
+private theorem ps_wpi_bind {hlc : HasLC} {GF : BundledGFunctors}
+    [InvGS_gen hlc GF] [BasicMemGS X86_64 GF] [OutputGS GF] [ThreadStatusGS GF] [ParLockGS GF]
+    (SpawnOblig : ThreadId → Thread (BasicMem X86_64) → IProp GF)
+    (TermPost : TerminationInfo → IProp GF) (tid : ThreadId) {α β : Type}
+    (t : LangStepM (BasicMem X86_64) α) (f : α → LangStepM (BasicMem X86_64) β)
+    (Φ : β → IProp GF) :
+    WPi (embedLangStep tid t.run) @> langH X86_64 SpawnOblig TermPost; ⊤
+      {{ a, WPi (embedLangStep tid (f a).run) @> langH X86_64 SpawnOblig TermPost; ⊤ {{ Φ }} }} -∗
+    WPi (embedLangStep tid (t >>= f).run) @> langH X86_64 SpawnOblig TermPost; ⊤ {{ Φ }} := by
+  iintro H
+  rw [embedLangStep_bind]
+  iapply IrisITree.wpi_bind
+  iexact H
+
+private theorem ps_wpi_except_ret_ok {hlc : HasLC} {GF : BundledGFunctors}
+    [InvGS_gen hlc GF] [BasicMemGS X86_64 GF] [OutputGS GF] [ThreadStatusGS GF] [ParLockGS GF]
+    (SpawnOblig : ThreadId → Thread (BasicMem X86_64) → IProp GF)
+    (TermPost : TerminationInfo → IProp GF) (tid : ThreadId) {A : Type} (x : A)
+    (Φ : A → IProp GF) :
+    Φ x ⊢ WPi (embedLangStep tid (ExceptT.mk (ITree.ret (Except.ok x))).run) @>
+      langH X86_64 SpawnOblig TermPost; ⊤ {{ Φ }} := by
+  rw [show embedLangStep (M := BasicMem X86_64) tid (ExceptT.mk (ITree.ret (Except.ok x))).run = pure x from rfl]
+  exact IrisITree.wpi_pure ⊤ Φ x
 
 private theorem ps_widePtrWf : Target.WidePtrWf X86_64 := by
   unfold Target.WidePtrWf IntType.align IntType.usizeTy; rfl
@@ -252,26 +294,28 @@ private theorem ps_par_step_fold_lang
     [ThreadStatusGS GF] [ParLockGS GF]
     (env : GlobalEnv (BasicMem X86_64)) (TermPost : TerminationInfo → IProp GF)
     (tid : ThreadId) (t : Thread (BasicMem X86_64)) :
-    iwp_itree (lang_iHandler X86_64 (parConc_iHandler (BasicMem X86_64)
-        (par_thread_steps env (basicMem_iHandler X86_64 (TermPost .MemoryLeak)) TermPost) tid)
-        (TermPost .MemoryLeak))
-      TermPost (t.stepLang env).run
-      (fun t' => iprop(|={⊤}[∅]▷=>
-        match t'.state with
-        | .Enabled => par_thread_steps env (basicMem_iHandler X86_64 (TermPost .MemoryLeak)) TermPost tid t'
-        | .Terminated => thread_terminated tid.toNat
+    WPi (embedLangStep tid (t.stepLang env).run) @>
+        langH X86_64 (threadWP env TermPost) TermPost; ⊤
+      {{ th',
+        match th'.state with
+        | .Enabled => threadWP env TermPost tid th'
         | .BlockedOnJoin target =>
-          thread_terminated target.toNat -∗
-            par_thread_steps env (basicMem_iHandler X86_64 (TermPost .MemoryLeak)) TermPost tid
-              { t' with state := .Enabled }
+          (thread_terminated target.toNat -∗
+            threadWP env TermPost tid { th' with state := .Enabled }) ∧
+          ▷ TermPost .Deadlock
         | .BlockedOnLock lid =>
-          par_lock_woken lid.toNat tid -∗
-            ∀ physLocks, par_lock_interp physLocks ={⊤}=∗
-              par_lock_interp physLocks ∗
-              par_thread_steps env (basicMem_iHandler X86_64 (TermPost .MemoryLeak)) TermPost tid
-                { t' with state := .Enabled })) ⊢
-      par_thread_steps env (basicMem_iHandler X86_64 (TermPost .MemoryLeak)) TermPost tid t :=
-  par_thread_steps_fold env (basicMem_iHandler X86_64 (TermPost .MemoryLeak)) TermPost tid t
+          (∃ Q : IProp GF,
+            lockClaimVS lid tid Q ∗
+            (Q -∗ threadWP env TermPost tid { th' with state := .Enabled })) ∧
+          ▷ TermPost .Deadlock
+        | .Terminated => False }} ⊢
+      threadWP env TermPost tid t := by
+  iintro H
+  iapply threadWP_step
+  inext
+  iapply IrisITree.wpi_wand $$ H
+  iintro %th' H'
+  cases th'.state <;> iexact H'
 
 private theorem ps_splitPairPts {hlc : HasLC} {GF : BundledGFunctors}
     [InvGS_gen hlc GF] [BasicMemGS X86_64 GF]
@@ -337,8 +381,10 @@ private theorem ps_splitPairPts {hlc : HasLC} {GF : BundledGFunctors}
 
 private theorem ps_evalPlace_deref_field
     {hlc : HasLC} {GF : BundledGFunctors} [InvGS_gen hlc GF] [BasicMemGS X86_64 GF] [OutputGS GF]
-    (H_conc : iHandler (ConcSig (BasicMem X86_64)) GF) (TermPost : TerminationInfo → IProp GF)
-    {LeakPost : IProp GF} (th : Thread (BasicMem X86_64)) (env : GlobalEnv (BasicMem X86_64))
+    [ThreadStatusGS GF] [ParLockGS GF]
+    (SpawnOblig : ThreadId → Thread (BasicMem X86_64) → IProp GF)
+    (TermPost : TerminationInfo → IProp GF) (tid : ThreadId)
+    (th : Thread (BasicMem X86_64)) (env : GlobalEnv (BasicMem X86_64))
     (fr : StackFrame (BasicMem X86_64)) (loc : LocalName) (locPtr p : psPtr) (dq : DFrac)
     (field : Int) (off : Offset) (field_ty : Ty)
     (hth : th = { stack := [fr], state := .Enabled, unwind_payloads := [] })
@@ -356,23 +402,22 @@ private theorem ps_evalPlace_deref_field
     let outPtr : psPtr := { addr := p.addr + Size.bytes off, provenance := p.provenance }
     iprop(ptr_inbounds_alive X86_64 p (Size.bytes off) .discard ∗
       place_pts X86_64 env (psPlace locPtr) dq (.Ptr (p.widen none)) psRawPtrTy) ⊢
-      iwp_itree (lang_iHandler X86_64 H_conc LeakPost) TermPost
-        (th.evalPlaceLang env (.Field (psDerefPair loc) field)).run
-        (fun res => iprop(⌜res = ((psPlace outPtr, field_ty), th)⌝ ∗
+      WPi (embedLangStep tid (th.evalPlaceLang env (.Field (psDerefPair loc) field)).run) @>
+        langH X86_64 SpawnOblig TermPost; ⊤
+        {{ res, ⌜res = ((psPlace outPtr, field_ty), th)⌝ ∗
           ptr_inbounds_alive X86_64 p (Size.bytes off) .discard ∗
-          place_pts X86_64 env (psPlace locPtr) dq (.Ptr (p.widen none)) psRawPtrTy)) := by
+          place_pts X86_64 env (psPlace locPtr) dq (.Ptr (p.widen none)) psRawPtrTy }} := by
   subst hth
   intro outPtr
-  refine iwp_evalPlace_field H_conc TermPost _ env (psDerefPair loc) field _ _ ?_
-  refine iwp_evalPlace_deref_raw H_conc NoErrPost _ env (.Load (.Local loc)) psPairTy _ _ ?_
+  refine iwp_evalPlace_field SpawnOblig TermPost tid _ env (psDerefPair loc) field _ _ ?_
+  refine iwp_evalPlace_deref_raw SpawnOblig NoErrPost tid _ env (.Load (.Local loc)) psPairTy _ _ ?_
   iintro ⟨Hpib, Hlp⟩
-  ihave Hld := (iwp_evalValue_load_local_noSafePtrs H_conc NoErrPost
+  ihave Hld := (iwp_evalValue_load_local_noSafePtrs SpawnOblig NoErrPost tid
     { stack := [fr], state := .Enabled, unwind_payloads := [] } env fr loc psRawPtrTy locPtr dq
     (.Ptr (p.widen none)) hcur hlty hloc hwf (by unfold psRawPtrTy Ty.hasNoSafePtrs; rfl) :
     place_pts X86_64 env (psPlace locPtr) dq (.Ptr (p.widen none)) psRawPtrTy ⊢ _) $$ Hlp
-  ihave HldF := iwp_itree_frame_r (lang_iHandler X86_64 H_conc LeakPost) NoErrPost _ _
-    (ptr_inbounds_alive X86_64 p (Size.bytes off) .discard) $$ Hpib Hld
-  iapply iwp_itree_mono $$ HldF
+  ihave HldF := ps_wpi_frame_r (ptr_inbounds_alive X86_64 p (Size.bytes off) .discard) $$ Hpib Hld
+  iapply ps_wpi_mono $$ HldF
   intro ((v, ty), th1); iintro ⟨⟨%heq, Hlp'⟩, Hpib'⟩
   injection heq with hvt hth1; injection hvt with hv hty; subst hv hty hth1
   iexists p.widen none, (.Raw .None), (.Sized psSz8 psAl4), psAl4
@@ -438,14 +483,16 @@ private theorem ps_unit_uninit_to_pts {GF : BundledGFunctors} [BasicMemGS X86_64
 
 private theorem ps_evalValue_constant_fnPointer
     {hlc : HasLC} {GF : BundledGFunctors} [InvGS_gen hlc GF] [BasicMemGS X86_64 GF] [OutputGS GF]
-    (H_conc : iHandler (ConcSig (BasicMem X86_64)) GF) (TermPost : TerminationInfo → IProp GF)
-    {LeakPost : IProp GF} (th : Thread (BasicMem X86_64)) (env : GlobalEnv (BasicMem X86_64))
+    [ThreadStatusGS GF] [ParLockGS GF]
+    (SpawnOblig : ThreadId → Thread (BasicMem X86_64) → IProp GF)
+    (TermPost : TerminationInfo → IProp GF) (tid : ThreadId)
+    (th : Thread (BasicMem X86_64)) (env : GlobalEnv (BasicMem X86_64))
     (fnName : FnName) (ptr : ThinPointer (BasicProvenance Unit)) (ty : Ty)
     (hget : env.fn_ptrs.get fnName = some ptr) :
     (emp : IProp GF) ⊢
-      iwp_itree (lang_iHandler X86_64 H_conc LeakPost) TermPost
-        (th.evalValueLang env (.Constant (.FnPointer fnName) ty)).run
-        (fun res => iprop(⌜res = ((.Ptr (ptr.widen none), ty), th)⌝)) := by
+      WPi (embedLangStep tid (th.evalValueLang env (.Constant (.FnPointer fnName) ty)).run) @>
+        langH X86_64 SpawnOblig TermPost; ⊤
+        {{ res, ⌜res = ((.Ptr (ptr.widen none), ty), th)⌝ }} := by
   have heval : env.evalConstant (.FnPointer fnName) = Pure.pure (.Ptr (ptr.widen none)) := by
     unfold GlobalEnv.evalConstant
     dsimp only
@@ -457,9 +504,8 @@ private theorem ps_evalValue_constant_fnPointer
       pure ((.Ptr (ptr.widen none), ty), th) := by
     unfold Thread.evalValueLang
     rw [heval]; rfl
-  rw [heq]
-  dsimp only [ExceptT.run, ExceptT.mk, ITree.pure, Pure.pure, ExceptT.pure, iwp_itree]
-  iintro _; imodintro; ipureintro; rfl
+  rw [heq, embedLangStep_pure]
+  iintro _; iapply IrisITree.wpi_pure; ipureintro; rfl
 
 private instance ps_ptr_inbounds_timeless {GF : BundledGFunctors} [BasicMemGS X86_64 GF]
     (p : ThinPointer (BasicProvenance Unit)) (off : Int) (dq : DFrac) :
@@ -562,60 +608,42 @@ private theorem ps_par_lockAcquire_next
     {hlc : HasLC} {GF : BundledGFunctors}
     [InvGS_gen hlc GF] [BasicMemGS X86_64 GF] [OutputGS GF] [ThreadStatusGS GF] [ParLockGS GF]
     (env : GlobalEnv (BasicMem X86_64)) (TermPost : TerminationInfo → IProp GF)
-    (N : Namespace) (tid : ThreadId) (lid : LockId)
+    (N : Namespace) (tid : ThreadId) (lid : LockId) (arg_ty : Ty)
     (thSelf thNext : Thread (BasicMem X86_64)) (nb : BbName) (retPlace : Place (BasicProvenance Unit))
     (R Rem : IProp GF) [Timeless R]
+    (hdead : ⊢@{IProp GF} TermPost .Deadlock)
     (hnext_en : thNext.state = .Enabled) (hlid : 0 ≤ lid)
     (hjmp_t : thSelf.jumpToBlock nb = .ret thNext)
     (hjmp_f : ({ thSelf with state := .BlockedOnLock lid } : Thread (BasicMem X86_64)).jumpToBlock nb =
       .ret { thNext with state := .BlockedOnLock lid })
     (hnext : (par_lock_owner lid.toNat tid ∗ R ∗
         place_pts X86_64 env retPlace (.own 1) unitValue unitTy ∗ Rem) ⊢
-      par_thread_steps env (basicMem_iHandler X86_64 (TermPost .MemoryLeak)) TermPost tid thNext) :
+      threadWP env TermPost tid thNext) :
     (is_par_lock N lid.toNat R ∗ place_pts_uninit X86_64 env retPlace (.own 1) unitTy ∗ Rem) ⊢
-      (parConc_iHandler (BasicMem X86_64)
-        (par_thread_steps env (basicMem_iHandler X86_64 (TermPost .MemoryLeak)) TermPost) tid).handle
-        (.lockAcquire lid)
-        (fun (acq : Bool) =>
-          let th3 := ((unitValue : Value (BasicProvenance Unit)), if acq = true then thSelf else { thSelf with state := .BlockedOnLock lid }).snd
+      WPi (embedLangStep tid
+        (thSelf.evalIntrinsicLang env (.Lock .Acquire) [(.Int lid, arg_ty)] unitTy).run) @>
+        langH X86_64 (threadWP env TermPost) NoErrPost; ⊤
+        {{ fun (value, th3) =>
           iprop(∃ th4, ⌜unitTy.Wf X86_64 env.prog ∧ th3.jumpToBlock nb = .ret th4⌝ ∗
-            val_valid X86_64 env ((unitValue : Value (BasicProvenance Unit)), if acq = true then thSelf else { thSelf with state := .BlockedOnLock lid }).fst unitTy ∗
+            val_valid X86_64 env value unitTy ∗
             place_pts_uninit X86_64 env retPlace (.own 1) unitTy ∗
-            (place_pts X86_64 env retPlace (.own 1) ((unitValue : Value (BasicProvenance Unit)), if acq = true then thSelf else { thSelf with state := .BlockedOnLock lid }).fst unitTy -∗
-              |={⊤}[∅]▷=>
-                match th4.state with
-                | .Enabled => par_thread_steps env (basicMem_iHandler X86_64 (TermPost .MemoryLeak)) TermPost tid th4
-                | .Terminated => thread_terminated tid.toNat
-                | .BlockedOnJoin target => thread_terminated target.toNat -∗
-                    par_thread_steps env (basicMem_iHandler X86_64 (TermPost .MemoryLeak)) TermPost tid { th4 with state := .Enabled }
-                | .BlockedOnLock l => par_lock_woken l.toNat tid -∗ ∀ physLocks, par_lock_interp physLocks ={⊤}=∗
-                    par_lock_interp physLocks ∗
-                    par_thread_steps env (basicMem_iHandler X86_64 (TermPost .MemoryLeak)) TermPost tid { th4 with state := .Enabled }))) := by
-  let Ψ : (ConcSig (BasicMem X86_64)).Resp (.lockAcquire lid) → IProp GF := fun (acq : Bool) =>
-    let th3 := ((unitValue : Value (BasicProvenance Unit)), if acq = true then thSelf else { thSelf with state := .BlockedOnLock lid }).snd
-    iprop(∃ th4, ⌜unitTy.Wf X86_64 env.prog ∧ th3.jumpToBlock nb = .ret th4⌝ ∗
-      val_valid X86_64 env ((unitValue : Value (BasicProvenance Unit)), if acq = true then thSelf else { thSelf with state := .BlockedOnLock lid }).fst unitTy ∗
-      place_pts_uninit X86_64 env retPlace (.own 1) unitTy ∗
-      (place_pts X86_64 env retPlace (.own 1) ((unitValue : Value (BasicProvenance Unit)), if acq = true then thSelf else { thSelf with state := .BlockedOnLock lid }).fst unitTy -∗
-        |={⊤}[∅]▷=>
-          match th4.state with
-          | .Enabled => par_thread_steps env (basicMem_iHandler X86_64 (TermPost .MemoryLeak)) TermPost tid th4
-          | .Terminated => thread_terminated tid.toNat
-          | .BlockedOnJoin target => thread_terminated target.toNat -∗
-              par_thread_steps env (basicMem_iHandler X86_64 (TermPost .MemoryLeak)) TermPost tid { th4 with state := .Enabled }
-          | .BlockedOnLock l => par_lock_woken l.toNat tid -∗ ∀ physLocks, par_lock_interp physLocks ={⊤}=∗
-              par_lock_interp physLocks ∗
-              par_thread_steps env (basicMem_iHandler X86_64 (TermPost .MemoryLeak)) TermPost tid { th4 with state := .Enabled }))
-  have hacq : ⊢@{IProp GF} ⌜0 ≤ lid⌝ -∗ is_par_lock N lid.toNat R -∗
-      (∀ acq : Bool, (match acq with | true => par_lock_owner lid.toNat tid ∗ ▷ R | false => emp) -∗ Ψ acq) -∗
-      (parConc_iHandler (BasicMem X86_64)
-        (par_thread_steps env (basicMem_iHandler X86_64 (TermPost .MemoryLeak)) TermPost) tid).handle
-        (.lockAcquire lid) Ψ :=
-    parConc_handle_lockAcquire env (basicMem_iHandler X86_64 (TermPost .MemoryLeak)) TermPost N tid lid R Ψ
+            (place_pts X86_64 env retPlace (.own 1) value unitTy -∗
+              match th4.state with
+              | .Enabled => threadWP env TermPost tid th4
+              | .BlockedOnJoin target =>
+                (thread_terminated target.toNat -∗
+                  threadWP env TermPost tid { th4 with state := .Enabled }) ∧
+                ▷ TermPost .Deadlock
+              | .BlockedOnLock l =>
+                (∃ Q : IProp GF, lockClaimVS l tid Q ∗
+                  (Q -∗ threadWP env TermPost tid { th4 with state := .Enabled })) ∧
+                ▷ TermPost .Deadlock
+              | .Terminated => False)) }} := by
   iintro ⟨#Hlock, HretU, Hrem⟩
-  iapply hacq $$ %hlid Hlock [HretU Hrem]
+  iapply (iwp_evalIntrinsic_lockAcquire (threadWP env TermPost) NoErrPost N tid thSelf env lid arg_ty R _)
+  isplitr; · ipureintro; exact hlid
+  isplitr; · iexact Hlock
   iintro %acq Hacq
-  dsimp only [Ψ]
   cases acq with
   | true =>
     simp only [↓reduceIte]
@@ -624,13 +652,11 @@ private theorem ps_par_lockAcquire_next
     isplitr; · iapply (ps_valValid_unit env); itrivial
     isplitl [HretU]; · iexact HretU
     iintro HretP
-    rw [hnext_en]
-    dsimp only
+    rw [hnext_en]; dsimp only
     icases Hacq with ⟨Hown, HR⟩
-    iapply fupd_mask_intro; · simp
-    iintro Hclose
+    iapply threadWP_fupd
+    imod HR with HR
     imodintro
-    imod Hclose
     iapply hnext
     isplitl [Hown]; · iexact Hown
     isplitl [HR]; · iexact HR
@@ -644,79 +670,66 @@ private theorem ps_par_lockAcquire_next
     isplitl [HretU]; · iexact HretU
     iintro HretP
     dsimp only
-    iapply ps_step_fupd_intro
-    iintro Hwok %physLocks Hinterp
-    ihave Hcl := par_lock_claim_woken N lid tid R $$ Hlock Hwok Hinterp
-    imod Hcl with ⟨Hinterp', Hown, >HR⟩
-    imodintro
-    isplitl [Hinterp']; · iexact Hinterp'
-    rw [show ({ thNext with state := .Enabled } : Thread (BasicMem X86_64)) = thNext by
-      cases thNext; simpa using hnext_en.symm]
-    iapply hnext
-    isplitl [Hown]; · iexact Hown
-    isplitl [HR]; · iexact HR
-    isplitl [HretP]; · iexact HretP
-    iexact Hrem
+    isplit
+    · iexists iprop(par_lock_owner lid.toNat tid ∗ ▷ R)
+      isplitr
+      · iapply (par_lock_claim_woken N lid tid R) $$ Hlock
+      · iintro ⟨Hown, HR⟩
+        rw [show ({ thNext with state := .Enabled } : Thread (BasicMem X86_64)) = thNext by
+          cases thNext; simpa using hnext_en.symm]
+        iapply threadWP_fupd
+        imod HR with HR
+        imodintro
+        iapply hnext
+        isplitl [Hown]; · iexact Hown
+        isplitl [HR]; · iexact HR
+        isplitl [HretP]; · iexact HretP
+        iexact Hrem
+    · inext; iapply hdead
 
 private theorem ps_par_lockRelease_next
     {hlc : HasLC} {GF : BundledGFunctors}
     [InvGS_gen hlc GF] [BasicMemGS X86_64 GF] [OutputGS GF] [ThreadStatusGS GF] [ParLockGS GF]
     (env : GlobalEnv (BasicMem X86_64)) (TermPost : TerminationInfo → IProp GF)
-    (N : Namespace) (tid : ThreadId) (lid : LockId)
+    (N : Namespace) (tid : ThreadId) (lid : LockId) (arg_ty : Ty)
     (thSelf thNext : Thread (BasicMem X86_64)) (nb : BbName) (retPlace : Place (BasicProvenance Unit))
     (R Rem : IProp GF) (hnext_en : thNext.state = .Enabled) (hlid : 0 ≤ lid)
     (hjmp : thSelf.jumpToBlock nb = .ret thNext)
     (hnext : (place_pts X86_64 env retPlace (.own 1) unitValue unitTy ∗ Rem) ⊢
-      par_thread_steps env (basicMem_iHandler X86_64 (TermPost .MemoryLeak)) TermPost tid thNext) :
+      threadWP env TermPost tid thNext) :
     (is_par_lock N lid.toNat R ∗ par_lock_owner lid.toNat tid ∗ ▷ R ∗
         place_pts_uninit X86_64 env retPlace (.own 1) unitTy ∗ Rem) ⊢
-      (parConc_iHandler (BasicMem X86_64)
-        (par_thread_steps env (basicMem_iHandler X86_64 (TermPost .MemoryLeak)) TermPost) tid).handle
-        (.lockRelease lid)
-        (fun _ => iprop(∃ th4, ⌜unitTy.Wf X86_64 env.prog ∧ thSelf.jumpToBlock nb = .ret th4⌝ ∗
-          val_valid X86_64 env unitValue unitTy ∗
-          place_pts_uninit X86_64 env retPlace (.own 1) unitTy ∗
-          (place_pts X86_64 env retPlace (.own 1) unitValue unitTy -∗
-            |={⊤}[∅]▷=>
+      WPi (embedLangStep tid
+        (thSelf.evalIntrinsicLang env (.Lock .Release) [(.Int lid, arg_ty)] unitTy).run) @>
+        langH X86_64 (threadWP env TermPost) NoErrPost; ⊤
+        {{ fun (value, th3) =>
+          iprop(∃ th4, ⌜unitTy.Wf X86_64 env.prog ∧ th3.jumpToBlock nb = .ret th4⌝ ∗
+            val_valid X86_64 env value unitTy ∗
+            place_pts_uninit X86_64 env retPlace (.own 1) unitTy ∗
+            (place_pts X86_64 env retPlace (.own 1) value unitTy -∗
               match th4.state with
-              | .Enabled => par_thread_steps env (basicMem_iHandler X86_64 (TermPost .MemoryLeak)) TermPost tid th4
-              | .Terminated => thread_terminated tid.toNat
-              | .BlockedOnJoin target => thread_terminated target.toNat -∗
-                  par_thread_steps env (basicMem_iHandler X86_64 (TermPost .MemoryLeak)) TermPost tid { th4 with state := .Enabled }
-              | .BlockedOnLock l => par_lock_woken l.toNat tid -∗ ∀ physLocks, par_lock_interp physLocks ={⊤}=∗
-                  par_lock_interp physLocks ∗
-                  par_thread_steps env (basicMem_iHandler X86_64 (TermPost .MemoryLeak)) TermPost tid { th4 with state := .Enabled }))) := by
-  let Ψ : (ConcSig (BasicMem X86_64)).Resp (.lockRelease lid) → IProp GF := fun _ =>
-    iprop(∃ th4, ⌜unitTy.Wf X86_64 env.prog ∧ thSelf.jumpToBlock nb = .ret th4⌝ ∗
-      val_valid X86_64 env unitValue unitTy ∗
-      place_pts_uninit X86_64 env retPlace (.own 1) unitTy ∗
-      (place_pts X86_64 env retPlace (.own 1) unitValue unitTy -∗
-        |={⊤}[∅]▷=>
-          match th4.state with
-          | .Enabled => par_thread_steps env (basicMem_iHandler X86_64 (TermPost .MemoryLeak)) TermPost tid th4
-          | .Terminated => thread_terminated tid.toNat
-          | .BlockedOnJoin target => thread_terminated target.toNat -∗
-              par_thread_steps env (basicMem_iHandler X86_64 (TermPost .MemoryLeak)) TermPost tid { th4 with state := .Enabled }
-          | .BlockedOnLock l => par_lock_woken l.toNat tid -∗ ∀ physLocks, par_lock_interp physLocks ={⊤}=∗
-              par_lock_interp physLocks ∗
-              par_thread_steps env (basicMem_iHandler X86_64 (TermPost .MemoryLeak)) TermPost tid { th4 with state := .Enabled }))
-  have hrel : ⊢@{IProp GF} ⌜0 ≤ lid⌝ -∗ is_par_lock N lid.toNat R -∗
-      par_lock_owner lid.toNat tid -∗ ▷ R -∗ Ψ () -∗
-      (parConc_iHandler (BasicMem X86_64)
-        (par_thread_steps env (basicMem_iHandler X86_64 (TermPost .MemoryLeak)) TermPost) tid).handle
-        (.lockRelease lid) Ψ :=
-    parConc_handle_lockRelease env (basicMem_iHandler X86_64 (TermPost .MemoryLeak)) TermPost N tid lid R Ψ
+              | .Enabled => threadWP env TermPost tid th4
+              | .BlockedOnJoin target =>
+                (thread_terminated target.toNat -∗
+                  threadWP env TermPost tid { th4 with state := .Enabled }) ∧
+                ▷ TermPost .Deadlock
+              | .BlockedOnLock l =>
+                (∃ Q : IProp GF, lockClaimVS l tid Q ∗
+                  (Q -∗ threadWP env TermPost tid { th4 with state := .Enabled })) ∧
+                ▷ TermPost .Deadlock
+              | .Terminated => False)) }} := by
   iintro ⟨#Hlock, Hown, HR, HretU, Hrem⟩
-  iapply hrel $$ %hlid Hlock Hown HR [HretU Hrem]
-  dsimp only [Ψ]
+  iapply (iwp_evalIntrinsic_lockRelease (threadWP env TermPost) NoErrPost N tid thSelf env lid arg_ty R _)
+  isplitr; · ipureintro; exact hlid
+  isplitr; · iexact Hlock
+  isplitl [Hown]; · iexact Hown
+  isplitl [HR]; · iexact HR
   iexists thNext
   isplitr; · ipureintro; exact ⟨by unfold Ty.Wf unitTy Ty.checkWf; rfl, hjmp⟩
   isplitr; · iapply (ps_valValid_unit env); itrivial
   isplitl [HretU]; · iexact HretU
   iintro HretP
-  rw [hnext_en]
-  dsimp only
-  iapply ps_step_fupd_intro
+  rw [hnext_en]; dsimp only
   iapply hnext
   isplitl [HretP]; · iexact HretP
   iexact Hrem
@@ -725,58 +738,40 @@ private theorem ps_par_join_next
     {hlc : HasLC} {GF : BundledGFunctors}
     [InvGS_gen hlc GF] [BasicMemGS X86_64 GF] [OutputGS GF] [ThreadStatusGS GF] [ParLockGS GF] [TokenG GF]
     (env : GlobalEnv (BasicMem X86_64)) (TermPost : TerminationInfo → IProp GF)
-    (N : Namespace) (γ : GName × GName) (tid target : ThreadId)
+    (N : Namespace) (γ : GName × GName) (tid target : ThreadId) (arg_ty : Ty)
     (thSelf thNext : Thread (BasicMem X86_64)) (nb : BbName) (retPlace : Place (BasicProvenance Unit))
-    (Q Rem : IProp GF) (hnext_en : thNext.state = .Enabled)
+    (Q Rem : IProp GF)
+    (hdead : ⊢@{IProp GF} TermPost .Deadlock)
+    (hnext_en : thNext.state = .Enabled)
     (hjmp_t : thSelf.jumpToBlock nb = .ret thNext)
     (hjmp_f : ({ thSelf with state := .BlockedOnJoin target } : Thread (BasicMem X86_64)).jumpToBlock nb =
       .ret { thNext with state := .BlockedOnJoin target })
     (hnext : ((|={⊤}=> ▷ Q) ∗ place_pts X86_64 env retPlace (.own 1) unitValue unitTy ∗ Rem) ⊢
-      par_thread_steps env (basicMem_iHandler X86_64 (TermPost .MemoryLeak)) TermPost tid thNext) :
+      threadWP env TermPost tid thNext) :
     (join_handle N γ target Q ∗ place_pts_uninit X86_64 env retPlace (.own 1) unitTy ∗ Rem) ⊢
-      (parConc_iHandler (BasicMem X86_64)
-        (par_thread_steps env (basicMem_iHandler X86_64 (TermPost .MemoryLeak)) TermPost) tid).handle
-        (.join target)
-        (fun (done : Bool) =>
-          let th3 := ((unitValue : Value (BasicProvenance Unit)), if done = true then thSelf else { thSelf with state := .BlockedOnJoin target }).snd
+      WPi (embedLangStep tid
+        (thSelf.evalIntrinsicLang env .Join [(.Int target, arg_ty)] unitTy).run) @>
+        langH X86_64 (threadWP env TermPost) NoErrPost; ⊤
+        {{ fun (value, th3) =>
           iprop(∃ th4, ⌜unitTy.Wf X86_64 env.prog ∧ th3.jumpToBlock nb = .ret th4⌝ ∗
-            val_valid X86_64 env ((unitValue : Value (BasicProvenance Unit)), if done = true then thSelf else { thSelf with state := .BlockedOnJoin target }).fst unitTy ∗
+            val_valid X86_64 env value unitTy ∗
             place_pts_uninit X86_64 env retPlace (.own 1) unitTy ∗
-            (place_pts X86_64 env retPlace (.own 1) ((unitValue : Value (BasicProvenance Unit)), if done = true then thSelf else { thSelf with state := .BlockedOnJoin target }).fst unitTy -∗
-              |={⊤}[∅]▷=>
-                match th4.state with
-                | .Enabled => par_thread_steps env (basicMem_iHandler X86_64 (TermPost .MemoryLeak)) TermPost tid th4
-                | .Terminated => thread_terminated tid.toNat
-                | .BlockedOnJoin tg => thread_terminated tg.toNat -∗
-                    par_thread_steps env (basicMem_iHandler X86_64 (TermPost .MemoryLeak)) TermPost tid { th4 with state := .Enabled }
-                | .BlockedOnLock l => par_lock_woken l.toNat tid -∗ ∀ physLocks, par_lock_interp physLocks ={⊤}=∗
-                    par_lock_interp physLocks ∗
-                    par_thread_steps env (basicMem_iHandler X86_64 (TermPost .MemoryLeak)) TermPost tid { th4 with state := .Enabled }))) := by
-  let Ψ : (ConcSig (BasicMem X86_64)).Resp (.join target) → IProp GF := fun (done : Bool) =>
-    let th3 := ((unitValue : Value (BasicProvenance Unit)), if done = true then thSelf else { thSelf with state := .BlockedOnJoin target }).snd
-    iprop(∃ th4, ⌜unitTy.Wf X86_64 env.prog ∧ th3.jumpToBlock nb = .ret th4⌝ ∗
-      val_valid X86_64 env ((unitValue : Value (BasicProvenance Unit)), if done = true then thSelf else { thSelf with state := .BlockedOnJoin target }).fst unitTy ∗
-      place_pts_uninit X86_64 env retPlace (.own 1) unitTy ∗
-      (place_pts X86_64 env retPlace (.own 1) ((unitValue : Value (BasicProvenance Unit)), if done = true then thSelf else { thSelf with state := .BlockedOnJoin target }).fst unitTy -∗
-        |={⊤}[∅]▷=>
-          match th4.state with
-          | .Enabled => par_thread_steps env (basicMem_iHandler X86_64 (TermPost .MemoryLeak)) TermPost tid th4
-          | .Terminated => thread_terminated tid.toNat
-          | .BlockedOnJoin tg => thread_terminated tg.toNat -∗
-              par_thread_steps env (basicMem_iHandler X86_64 (TermPost .MemoryLeak)) TermPost tid { th4 with state := .Enabled }
-          | .BlockedOnLock l => par_lock_woken l.toNat tid -∗ ∀ physLocks, par_lock_interp physLocks ={⊤}=∗
-              par_lock_interp physLocks ∗
-              par_thread_steps env (basicMem_iHandler X86_64 (TermPost .MemoryLeak)) TermPost tid { th4 with state := .Enabled }))
-  have hj : ⊢@{IProp GF} join_handle N γ target Q -∗
-      (∀ done : Bool, (match done with | true => ▷ Q | false => join_handle N γ target Q) -∗ Ψ done) -∗
-      (parConc_iHandler (BasicMem X86_64)
-        (par_thread_steps env (basicMem_iHandler X86_64 (TermPost .MemoryLeak)) TermPost) tid).handle
-        (.join target) Ψ :=
-    parConc_handle_join env (basicMem_iHandler X86_64 (TermPost .MemoryLeak)) TermPost N γ tid target Q Ψ
+            (place_pts X86_64 env retPlace (.own 1) value unitTy -∗
+              match th4.state with
+              | .Enabled => threadWP env TermPost tid th4
+              | .BlockedOnJoin tg =>
+                (thread_terminated tg.toNat -∗
+                  threadWP env TermPost tid { th4 with state := .Enabled }) ∧
+                ▷ TermPost .Deadlock
+              | .BlockedOnLock l =>
+                (∃ Q' : IProp GF, lockClaimVS l tid Q' ∗
+                  (Q' -∗ threadWP env TermPost tid { th4 with state := .Enabled })) ∧
+                ▷ TermPost .Deadlock
+              | .Terminated => False)) }} := by
   iintro ⟨Hjh, HretU, Hrem⟩
-  iapply hj $$ Hjh [HretU Hrem]
+  iapply (iwp_evalIntrinsic_join (threadWP env TermPost) NoErrPost N γ tid thSelf env target arg_ty Q _)
+  isplitl [Hjh]; · iexact Hjh
   iintro %done Hdone
-  dsimp only [Ψ]
   cases done with
   | true =>
     simp only [↓reduceIte]
@@ -786,7 +781,6 @@ private theorem ps_par_join_next
     isplitl [HretU]; · iexact HretU
     iintro HretP
     rw [hnext_en]; dsimp only
-    iapply ps_step_fupd_intro
     iapply hnext
     isplitl [Hdone]; · imodintro; iexact Hdone
     isplitl [HretP]; · iexact HretP
@@ -799,15 +793,16 @@ private theorem ps_par_join_next
     isplitl [HretU]; · iexact HretU
     iintro HretP
     dsimp only
-    iapply ps_step_fupd_intro
-    iintro Hterm
-    rw [show ({ thNext with state := .Enabled } : Thread (BasicMem X86_64)) = thNext by
-      cases thNext; simpa using hnext_en.symm]
-    iapply hnext
-    isplitl [Hdone Hterm]
-    · iapply (join_claim N γ target Q) $$ Hdone Hterm
-    isplitl [HretP]; · iexact HretP
-    iexact Hrem
+    isplit
+    · iintro Hterm
+      rw [show ({ thNext with state := .Enabled } : Thread (BasicMem X86_64)) = thNext by
+        cases thNext; simpa using hnext_en.symm]
+      iapply hnext
+      isplitl [Hdone Hterm]
+      · iapply (join_claim N γ target Q) $$ Hdone Hterm
+      isplitl [HretP]; · iexact HretP
+      iexact Hrem
+    · inext; iapply hdead
 
 private theorem ps_place_pts_to_uninit {GF : BundledGFunctors} [BasicMemGS X86_64 GF]
     (env : GlobalEnv (BasicMem X86_64)) (p : Place (BasicProvenance Unit))
@@ -873,8 +868,10 @@ private theorem ps_valValid_rawPtr {GF : BundledGFunctors} [BasicMemGS X86_64 GF
 
 private theorem ps_evalStatement_storageDead_pts
     {hlc : HasLC} {GF : BundledGFunctors} [InvGS_gen hlc GF] [BasicMemGS X86_64 GF] [OutputGS GF]
-    (H_conc : iHandler (ConcSig (BasicMem X86_64)) GF) (TermPost : TerminationInfo → IProp GF)
-    {LeakPost : IProp GF} (env : GlobalEnv (BasicMem X86_64))
+    [ThreadStatusGS GF] [ParLockGS GF]
+    (SpawnOblig : ThreadId → Thread (BasicMem X86_64) → IProp GF)
+    (TermPost : TerminationInfo → IProp GF) (tid : ThreadId)
+    (env : GlobalEnv (BasicMem X86_64))
     (fr : StackFrame (BasicMem X86_64)) (up : SpecList (ThinPointer (BasicProvenance Unit)))
     (loc : LocalName) (ty : Ty) (sz : Size) (al : Align)
     (ptr : psPtr) (locals' : SpecMap LocalName psPtr) (id : AllocId)
@@ -885,9 +882,9 @@ private theorem ps_evalStatement_storageDead_pts
     alloc_info (T := X86_64) id .Stack ptr.addr sz al ∗
       alloc_alive (T := X86_64) id .Stack sz (.own 1) ∗
       place_pts_uninit X86_64 env { ptr := ptr.widen none, aligned := true } (.own 1) ty ⊢
-      iwp_itree (lang_iHandler X86_64 H_conc LeakPost) TermPost
-        (({ stack := [fr], state := .Enabled, unwind_payloads := up } : Thread (BasicMem X86_64)).evalStatementLang env (.StorageDead loc)).run
-        (fun th' => iprop(⌜th' = { stack := [{ fr with locals := locals' }], state := .Enabled, unwind_payloads := up }⌝)) := by
+      WPi (embedLangStep tid (({ stack := [fr], state := .Enabled, unwind_payloads := up } : Thread (BasicMem X86_64)).evalStatementLang env (.StorageDead loc)).run) @>
+        langH X86_64 SpawnOblig TermPost; ⊤
+        {{ th', ⌜th' = { stack := [{ fr with locals := locals' }], state := .Enabled, unwind_payloads := up }⌝ }} := by
   iintro ⟨#Hinfo, Halive, Hu⟩
   icases (show place_pts_uninit X86_64 env { ptr := ptr.widen none, aligned := true } (.own 1) ty ⊢@{IProp GF}
       iprop(∃ bs, place_pts_raw X86_64 env { ptr := ptr.widen none, aligned := true } (.own 1) bs ty) from by
@@ -923,13 +920,13 @@ private theorem ps_evalStatement_storageDead_pts
   subst hoff0
   have hlay_ret : ty.layout X86_64 = .ret (.Sized sz al) :=
     Ty.layout_eq_ret_of_layout? X86_64 ty (.Sized sz al) hlay
-  ihave Hsd := iwp_evalStatement_storageDead H_conc TermPost (LeakPost := LeakPost)
+  ihave Hsd := iwp_evalStatement_storageDead SpawnOblig TermPost tid
     { stack := [fr], state := .Enabled, unwind_payloads := up }
     env [] fr loc ty sz al ptr locals' id bs rfl hfty hlay_ret hrem hprov hlen' $$ [Hinfo Halive Hsl]
   · isplitr; · iexact Hinfo
     isplitl [Halive]; · iexact Halive
     iexact Hsl
-  iapply iwp_itree_mono $$ Hsd
+  iapply ps_wpi_mono $$ Hsd
   intro th'; iintro %hth; ipureintro; simpa using hth
 
 end ParShowcaseHelpers
@@ -938,31 +935,19 @@ section ParShowcaseProof
 
 private abbrev psAl8 : Align := ⟨3⟩
 
-private theorem ps_iwp_except_ret_ok {E : EffectSig} {GF : BundledGFunctors} [InvGS_gen .hasNoLC GF]
-    (H : iHandler E GF) (TermPost : TerminationInfo → IProp GF) {A : Type} (x : A)
-    (Φ : A → IProp GF) :
-    Φ x ⊢ iwp_itree H TermPost (ExceptT.mk (ITree.ret (Except.ok x))).run Φ := by
-  dsimp only [ExceptT.run, ExceptT.mk, iwp_itree]; exact fupd_intro
-
 private instance ps_token_timeless {GF : BundledGFunctors} [TokenG GF] (γ : GName) :
     Timeless (PROP := IProp GF) (token γ) := by
   unfold token; infer_instance
 
-private instance ps_lockInv_timeless {GF : BundledGFunctors} [InvGS_gen .hasNoLC GF]
+private instance ps_lockInv_timeless {GF : BundledGFunctors}
     [BasicMemGS X86_64 GF] [TokenG GF]
     (env : GlobalEnv (BasicMem X86_64)) (p : psPtr) (γInit γDone : GName) :
     Timeless (PROP := IProp GF) (psLockInv env p γInit γDone) := by
   unfold psLockInv; infer_instance
 
-private noncomputable abbrev psParH
-    [InvGS_gen .hasNoLC MiniRustParGF] [BasicMemGS X86_64 MiniRustParGF] [OutputGS MiniRustParGF]
-    [ThreadStatusGS MiniRustParGF] [ParLockGS MiniRustParGF]
-    (env : GlobalEnv (BasicMem X86_64)) (tid : ThreadId) :
-    iHandler (ConcSig (BasicMem X86_64)) MiniRustParGF :=
-  parConc_iHandler (BasicMem X86_64)
-    (par_thread_steps (GF := MiniRustParGF) env
-      (basicMem_iHandler X86_64 (parShowcaseTermPost .MemoryLeak)) parShowcaseTermPost)
-    tid
+private theorem ps_deadlock_ok {GF : BundledGFunctors} [OutputGS GF] :
+    ⊢@{IProp GF} parShowcaseTermPost .Deadlock := by
+  unfold parShowcaseTermPost; ipureintro; trivial
 
 private def psWorkerLocals2 (retPtr argPtr lidPtr : psPtr) : SpecMap LocalName psPtr :=
   ((SpecMap.empty.insertOnly psWRet retPtr).insertOnly psWArg argPtr).insertOnly psWLid lidPtr
@@ -973,7 +958,7 @@ private abbrev psWorkerFrame (locals : SpecMap LocalName psPtr) (bb : BbName) (s
     next_block := bb, next_stmt := stmt, extra := () }
 
 private theorem ps_worker_bb2
-    [InvGS_gen .hasNoLC MiniRustParGF] [BasicMemGS X86_64 MiniRustParGF] [OutputGS MiniRustParGF]
+    [InvGS MiniRustParGF] [BasicMemGS X86_64 MiniRustParGF] [OutputGS MiniRustParGF]
     [ThreadStatusGS MiniRustParGF] [ParLockGS MiniRustParGF]
     (env : GlobalEnv (BasicMem X86_64))
     (γ : GName × GName) (γInit : GName)
@@ -997,14 +982,13 @@ private theorem ps_worker_bb2
       place_pts X86_64 env (psPlace lidPtr) (.own 1) (.Int 0) psU32Ty ∗
       finish_oblig psJoinN γ (1 : Int) (token (GF := MiniRustParGF) γInit) ∗
       token (GF := MiniRustParGF) γInit ⊢
-      par_thread_steps env (basicMem_iHandler X86_64 (parShowcaseTermPost .MemoryLeak))
-        parShowcaseTermPost (1 : Int) th := by
+      threadWP env parShowcaseTermPost (1 : Int) th := by
   intro th
   iintro ⟨Hri, Hra, Hrp, Hai, Haa, Hap, Hli, Hla, Hlp, Hfin, Htok⟩
   iapply ps_par_step_fold_lang
   have hblk2 : psWorkerFn.blocks.get (psBb 2) = some
       { statements := [.StorageDead psWLid], terminator := .Return, kind := .Regular } := rfl
-  iapply (iwp_stepLang_stmt_singleton _ parShowcaseTermPost
+  iapply (iwp_stepLang_stmt_singleton (threadWP env parShowcaseTermPost) parShowcaseTermPost (1 : Int)
     (psWorkerFrame (psWorkerLocals2 retPtr argPtr lidPtr) (psBb 2) 0) .Enabled [] env
     { statements := [.StorageDead psWLid], terminator := .Return, kind := .Regular }
     (.StorageDead psWLid) hblk2 rfl rfl _
@@ -1020,15 +1004,14 @@ private theorem ps_worker_bb2
       finish_oblig psJoinN γ (1 : Int) (token (GF := MiniRustParGF) γInit) ∗
       token (GF := MiniRustParGF) γInit)) ?_)
   · iintro ⟨Hli', Hla', Hlu', Hri', Hra', Hrp', Hai', Haa', Hap', Hfin', Htok'⟩
-    ihave Hsd := ps_evalStatement_storageDead_pts _ NoErrPost
-      (LeakPost := parShowcaseTermPost .MemoryLeak) env
+    ihave Hsd := ps_evalStatement_storageDead_pts (threadWP env parShowcaseTermPost) NoErrPost (1 : Int) env
       (psWorkerFrame (psWorkerLocals2 retPtr argPtr lidPtr) (psBb 2) 0) []
       psWLid psU32Ty psSz4 psAl4 lidPtr ((SpecMap.empty.insertOnly psWRet retPtr).insertOnly psWArg argPtr)
       lidId rfl rfl rfl hlid_prov $$ [Hli' Hla' Hlu']
     · isplitl [Hli']; · iexact Hli'
       isplitl [Hla']; · iexact Hla'
       iexact Hlu'
-    ihave Hw := iwp_itree_frame_r _ NoErrPost _ _
+    ihave Hw := ps_wpi_frame_r
       iprop(_ ∗ _ ∗ _ ∗ _ ∗ _ ∗ _ ∗ _ ∗ _) $$
       [Hri' Hra' Hrp' Hai' Haa' Hap' Hfin' Htok'] Hsd
     · isplitl [Hri']; · iexact Hri'
@@ -1039,19 +1022,17 @@ private theorem ps_worker_bb2
       isplitl [Hap']; · iexact Hap'
       isplitl [Hfin']; · iexact Hfin'
       iexact Htok'
-    iapply iwp_itree_mono $$ Hw
+    iapply ps_wpi_mono $$ Hw
     intro th1; iintro ⟨%hth1, Hri'', Hra'', Hrp'', Hai'', Haa'', Hap'', Hfin'', Htok''⟩
     subst hth1
     iexists []; iexists (psWorkerFrame ((SpecMap.empty.insertOnly psWRet retPtr).insertOnly psWArg argPtr) (psBb 2) 0)
     isplitr; · ipureintro; rfl
-    iapply ps_step_fupd_intro
     iapply ps_par_step_fold_lang
     dsimp only [List.nil_append]
     rw [show (0 : Int) + 1 = 1 from rfl]
     have hblk2' : (psWorkerFrame ((SpecMap.empty.insertOnly psWRet retPtr).insertOnly psWArg argPtr) (psBb 2) 1).func.blocks.get (psBb 2) =
         some { statements := [.StorageDead psWLid], terminator := .Return, kind := .Regular } := rfl
-    iapply (iwp_stepLang_terminator_singleton (psParH env 1) parShowcaseTermPost
-      (LeakPost := parShowcaseTermPost .MemoryLeak)
+    iapply (iwp_stepLang_terminator_singleton (threadWP env parShowcaseTermPost) parShowcaseTermPost (1 : Int)
       (psWorkerFrame ((SpecMap.empty.insertOnly psWRet retPtr).insertOnly psWArg argPtr) (psBb 2) 1) .Enabled [] env
       { statements := [.StorageDead psWLid], terminator := .Return, kind := .Regular } hblk2' rfl _
       (iprop(alloc_info (T := X86_64) retId .Stack retPtr.addr Size.ZERO Align.ONE ∗
@@ -1063,34 +1044,21 @@ private theorem ps_worker_bb2
         finish_oblig psJoinN γ (1 : Int) (token (GF := MiniRustParGF) γInit) ∗
         token (GF := MiniRustParGF) γInit)) ?_)
     · iintro ⟨Hri3, Hra3, Hrp3, Hai3, Haa3, Hau3, Hfin3, Htok3⟩
-      ihave Hret := iwp_evalTerminator_return_bottom_unit (psParH env 1) parShowcaseTermPost
-        (LeakPost := parShowcaseTermPost .MemoryLeak) env
+      iapply (iwp_evalTerminator_return_bottom_unit (threadWP env parShowcaseTermPost) parShowcaseTermPost
+        psJoinN γ (1 : Int) env
         (psWorkerFrame ((SpecMap.empty.insertOnly psWRet retPtr).insertOnly psWArg argPtr) (psBb 2) 1) []
-        psWArg psRawPtrTy retPtr argPtr retId argId psSz8 psAl8 (thread_terminated (1 : Int).toNat)
-        (by dsimp only [psWorkerFrame, psWorkerFn]; decide) rfl rfl rfl rfl hret_prov harg_prov rfl (by unfold Ty.Wf unitTy Ty.checkWf; rfl)
-        $$ [Hri3 Hra3 Hrp3 Hai3 Haa3 Hau3 Hfin3 Htok3]
-      · isplitl [Hri3]; · iexact Hri3
-        isplitl [Hra3]; · iexact Hra3
-        isplitl [Hrp3]; · iexact Hrp3
-        isplitl [Hai3]; · iexact Hai3
-        isplitl [Haa3]; · iexact Haa3
-        isplitl [Hau3]; · iexact Hau3
-        have hfb : ⊢@{IProp MiniRustParGF}
-            finish_oblig psJoinN γ (1 : Int) (token γInit) -∗
-            ▷ token γInit -∗
-            (thread_terminated (1 : Int).toNat -∗ (fun () => thread_terminated (1 : Int).toNat) ()) -∗
-            (psParH env 1).handle .finishBottomFrame (fun () => thread_terminated (1 : Int).toNat) := by
-          dsimp only [psParH]
-          exact parConc_handle_finishBottomFrame env
-            (basicMem_iHandler X86_64 (parShowcaseTermPost .MemoryLeak))
-            parShowcaseTermPost psJoinN γ (1 : Int) (token γInit)
-            (fun () => thread_terminated (1 : Int).toNat)
-        iapply hfb $$ Hfin3 [Htok3]
-        · imodintro; iexact Htok3
-        · iintro Ht; iexact Ht
-      iapply iwp_itree_mono $$ Hret
-      intro th2; iintro ⟨%hth2, Hterm⟩; subst hth2
-      iapply ps_step_fupd_intro; iexact Hterm
+        psWArg psRawPtrTy retPtr argPtr retId argId psSz8 psAl8
+        (token (GF := MiniRustParGF) γInit) _
+        (by dsimp only [psWorkerFrame, psWorkerFn]; decide) rfl rfl rfl rfl hret_prov harg_prov rfl (by unfold Ty.Wf unitTy Ty.checkWf; rfl))
+      isplitl [Hri3]; · iexact Hri3
+      isplitl [Hra3]; · iexact Hra3
+      isplitl [Hrp3]; · iexact Hrp3
+      isplitl [Hai3]; · iexact Hai3
+      isplitl [Haa3]; · iexact Haa3
+      isplitl [Hau3]; · iexact Hau3
+      isplitl [Hfin3]; · iexact Hfin3
+      isplitl [Htok3]; · inext; iexact Htok3
+      inext; iapply ps_deadlock_ok
     · isplitl [Hri'']; · iexact Hri''
       isplitl [Hra'']; · iexact Hra''
       isplitl [Hrp'']; · iexact Hrp''
@@ -1116,7 +1084,7 @@ private theorem ps_worker_bb2
     iexact Htok
 
 private theorem ps_worker_bb1
-    [InvGS_gen .hasNoLC MiniRustParGF] [BasicMemGS X86_64 MiniRustParGF] [OutputGS MiniRustParGF]
+    [InvGS MiniRustParGF] [BasicMemGS X86_64 MiniRustParGF] [OutputGS MiniRustParGF]
     [ThreadStatusGS MiniRustParGF] [ParLockGS MiniRustParGF]
     (env : GlobalEnv (BasicMem X86_64))
     (γ : GName × GName) (γInit γDone : GName)
@@ -1146,8 +1114,7 @@ private theorem ps_worker_bb1
       alloc_alive (T := X86_64) lidId .Stack psSz4 (.own 1) ∗
       place_pts X86_64 env (psPlace lidPtr) (.own 1) (.Int 0) psU32Ty ∗
       finish_oblig psJoinN γ (1 : Int) (token (GF := MiniRustParGF) γInit) ⊢
-      par_thread_steps env (basicMem_iHandler X86_64 (parShowcaseTermPost .MemoryLeak))
-        parShowcaseTermPost (1 : Int) th := by
+      threadWP env parShowcaseTermPost (1 : Int) th := by
   intro th
   unfold psLockInv
   iintro ⟨Hown, Hdisj, #Hlock, #Hpib4, HtokD,
@@ -1158,7 +1125,7 @@ private theorem ps_worker_bb1
         { statements := [.Assign (.Field (psDerefPair psWArg) 1) (.Constant (.Int 42) psI32Ty)],
           terminator := .Intrinsic (.Lock .Release) [.Load (.Local psWLid)] (.Local psWRet) (some (psBb 2)),
           kind := .Regular } := rfl
-    iapply (iwp_stepLang_stmt_singleton _ parShowcaseTermPost
+    iapply (iwp_stepLang_stmt_singleton (threadWP env parShowcaseTermPost) parShowcaseTermPost (1 : Int)
       (psWorkerFrame (psWorkerLocals2 retPtr argPtr lidPtr) (psBb 1) 0) .Enabled [] env
       { statements := [.Assign (.Field (psDerefPair psWArg) 1) (.Constant (.Int 42) psI32Ty)],
         terminator := .Intrinsic (.Lock .Release) [.Load (.Local psWLid)] (.Local psWRet) (some (psBb 2)),
@@ -1179,8 +1146,7 @@ private theorem ps_worker_bb1
         place_pts X86_64 env (psPlace lidPtr) (.own 1) (.Int 0) psU32Ty ∗
         finish_oblig psJoinN γ (1 : Int) (token (GF := MiniRustParGF) γInit))) ?_)
     · iintro ⟨Hlock', Hpib4', Hap', Hf1u, Hown', HtokD', HtokI', Hri', Hra', Hrp', Hai', Haa', Hli', Hla', Hlp', Hfin'⟩
-      iapply (iwp_evalStatement_assign _ NoErrPost
-        (LeakPost := parShowcaseTermPost .MemoryLeak)
+      iapply (iwp_evalStatement_assign (threadWP env parShowcaseTermPost) NoErrPost (1 : Int)
         { stack := [psWorkerFrame (psWorkerLocals2 retPtr argPtr lidPtr) (psBb 1) 0], state := .Enabled, unwind_payloads := [] }
         env (.Field (psDerefPair psWArg) 1) (.Constant (.Int 42) psI32Ty) _
         (iprop(is_par_lock psLockN 0 (psLockInv env p γInit γDone) ∗
@@ -1199,8 +1165,7 @@ private theorem ps_worker_bb1
           finish_oblig psJoinN γ (1 : Int) (token (GF := MiniRustParGF) γInit))) ?_)
       {
       iintro ⟨Hlock'', Hpib4'', Hap'', Hf1u', Hown'', HtokD'', HtokI'', Hri'', Hra'', Hrp'', Hai'', Haa'', Hli'', Hla'', Hlp'', Hfin''⟩
-      ihave Hpl := (ps_evalPlace_deref_field (psParH env 1) NoErrPost
-        (LeakPost := parShowcaseTermPost .MemoryLeak)
+      ihave Hpl := (ps_evalPlace_deref_field (threadWP env parShowcaseTermPost) NoErrPost (1 : Int)
         { stack := [psWorkerFrame (psWorkerLocals2 retPtr argPtr lidPtr) (psBb 1) 0], state := .Enabled, unwind_payloads := [] }
         env (psWorkerFrame (psWorkerLocals2 retPtr argPtr lidPtr) (psBb 1) 0)
         psWArg argPtr p (.own 1) 1 ⟨4⟩ psI32Ty rfl rfl rfl rfl
@@ -1209,7 +1174,7 @@ private theorem ps_worker_bb1
       · isplitl [Hpib4'']; · rw [show Size.bytes ⟨4⟩ = (4 : Int) from rfl]; iexact Hpib4''
         simp only [psPlace]
         iexact Hap''
-      ihave HplF := iwp_itree_frame_r _ NoErrPost _ _
+      ihave HplF := ps_wpi_frame_r
         iprop(_ ∗ _ ∗ _ ∗ _ ∗ _ ∗ _ ∗ _ ∗ _ ∗ _ ∗ _ ∗ _ ∗ _ ∗ _ ∗ _) $$
         [Hlock'' Hf1u' Hown'' HtokD'' HtokI'' Hri'' Hra'' Hrp'' Hai'' Haa'' Hli'' Hla'' Hlp'' Hfin''] Hpl
       · isplitl [Hlock'']; · iexact Hlock''
@@ -1226,12 +1191,11 @@ private theorem ps_worker_bb1
         isplitl [Hla'']; · iexact Hla''
         isplitl [Hlp'']; · iexact Hlp''
         iexact Hfin''
-      iapply iwp_itree_mono $$ HplF
+      iapply ps_wpi_mono $$ HplF
       intro ((pl, ty_d), th1); iintro ⟨⟨%hpl, _, Hap3⟩,
         Hlock3, Hf1u3, Hown3, HtokD3, HtokI3, Hri3, Hra3, Hrp3, Hai3, Haa3, Hli3, Hla3, Hlp3, Hfin3⟩
       injection hpl with hplt hth1; injection hplt with hpl_eq htyd_eq; subst hpl_eq htyd_eq hth1
-      ihave HvalF := ps_iwp_frame_emp (iwp_evalValue_constant_int (psParH env 1) NoErrPost
-        (LeakPost := parShowcaseTermPost .MemoryLeak)
+      ihave HvalF := ps_wpi_frame_emp (iwp_evalValue_constant_int (threadWP env parShowcaseTermPost) NoErrPost (1 : Int)
         { stack := [psWorkerFrame (psWorkerLocals2 retPtr argPtr lidPtr) (psBb 1) 0], state := .Enabled, unwind_payloads := [] }
         env 42 psI32Ty)
         iprop(_ ∗ _ ∗ _ ∗ _ ∗ _ ∗ _ ∗ _ ∗ _ ∗ _ ∗ _ ∗ _ ∗ _ ∗ _ ∗ _ ∗ _) $$
@@ -1251,7 +1215,7 @@ private theorem ps_worker_bb1
         isplitl [Hla3]; · iexact Hla3
         isplitl [Hlp3]; · iexact Hlp3
         iexact Hfin3
-      iapply iwp_itree_mono $$ HvalF
+      iapply ps_wpi_mono $$ HvalF
       intro ((v, ty_s), th2); iintro ⟨%hv, Hlock4, Hap4, Hf1u4, Hown4, HtokD4, HtokI4, Hri4, Hra4, Hrp4, Hai4, Haa4, Hli4, Hla4, Hlp4, Hfin4⟩
       injection hv with hvt hth2; injection hvt with hv_eq htys_eq; subst hv_eq htys_eq hth2
       isplitr; · ipureintro; refine ⟨rfl, by unfold Target.WidePtrWf IntType.align IntType.usizeTy; rfl, by unfold Ty.Wf psI32Ty Ty.checkWf IntType.checkWf; rfl⟩
@@ -1263,7 +1227,6 @@ private theorem ps_worker_bb1
       iintro Hf42
       iexists []; iexists (psWorkerFrame (psWorkerLocals2 retPtr argPtr lidPtr) (psBb 1) 0)
       isplitr; · ipureintro; rfl
-      iapply ps_step_fupd_intro
       iapply ps_par_step_fold_lang
       dsimp only [List.nil_append, psWorkerFrame]
       rw [show (0 : Int) + 1 = 1 from rfl]
@@ -1271,7 +1234,7 @@ private theorem ps_worker_bb1
           { statements := [.Assign (.Field (psDerefPair psWArg) 1) (.Constant (.Int 42) psI32Ty)],
             terminator := .Intrinsic (.Lock .Release) [.Load (.Local psWLid)] (.Local psWRet) (some (psBb 2)),
             kind := .Regular } := rfl
-      iapply (iwp_stepLang_terminator_singleton _ parShowcaseTermPost
+      iapply (iwp_stepLang_terminator_singleton (threadWP env parShowcaseTermPost) parShowcaseTermPost (1 : Int)
         (psWorkerFrame (psWorkerLocals2 retPtr argPtr lidPtr) (psBb 1) 1) .Enabled [] env
         { statements := [.Assign (.Field (psDerefPair psWArg) 1) (.Constant (.Int 42) psI32Ty)],
           terminator := .Intrinsic (.Lock .Release) [.Load (.Local psWLid)] (.Local psWRet) (some (psBb 2)),
@@ -1291,8 +1254,7 @@ private theorem ps_worker_bb1
           alloc_alive (T := X86_64) lidId .Stack psSz4 (.own 1) ∗
           finish_oblig psJoinN γ (1 : Int) (token (GF := MiniRustParGF) γInit))) ?_)
       · iintro ⟨Hlock5, Hrp5, Hlp5, Hown5, Hf42', HtokD5, HtokI5, Hri5, Hra5, Hai5, Haa5, Hap5, Hli5, Hla5, Hfin5⟩
-        iapply (iwp_evalTerminator_intrinsic (by unfold Target.WidePtrWf IntType.align IntType.usizeTy; rfl) (psParH env 1) parShowcaseTermPost
-          (LeakPost := parShowcaseTermPost .MemoryLeak)
+        iapply (iwp_evalTerminator_intrinsic (by unfold Target.WidePtrWf IntType.align IntType.usizeTy; rfl) (threadWP env parShowcaseTermPost) parShowcaseTermPost (1 : Int)
           { stack := [psWorkerFrame (psWorkerLocals2 retPtr argPtr lidPtr) (psBb 1) 1], state := .Enabled, unwind_payloads := [] }
           env (.Lock .Release) [.Load (.Local psWLid)] (.Local psWRet) (psBb 2) _
           (iprop(is_par_lock psLockN 0 (psLockInv env p γInit γDone) ∗
@@ -1311,8 +1273,7 @@ private theorem ps_worker_bb1
             finish_oblig psJoinN γ (1 : Int) (token (GF := MiniRustParGF) γInit))) ?_)
         {
         iintro ⟨Hlock6, Hrp6, Hlp6, Hown6, Hf42'', HtokD6, HtokI6, Hri6, Hra6, Hai6, Haa6, Hap6, Hli6, Hla6, Hfin6⟩
-        ihave HlocR := ps_iwp_frame_emp (iwp_evalPlace_local (psParH env 1) NoErrPost
-          (LeakPost := parShowcaseTermPost .MemoryLeak)
+        ihave HlocR := ps_wpi_frame_emp (iwp_evalPlace_local (threadWP env parShowcaseTermPost) NoErrPost (1 : Int)
           { stack := [psWorkerFrame (psWorkerLocals2 retPtr argPtr lidPtr) (psBb 1) 1], state := .Enabled, unwind_payloads := [] }
           env psWRet (psWorkerFrame (psWorkerLocals2 retPtr argPtr lidPtr) (psBb 1) 1) unitTy retPtr rfl rfl rfl)
           iprop(_ ∗ _ ∗ _ ∗ _ ∗ _ ∗ _ ∗ _ ∗ _ ∗ _ ∗ _ ∗ _ ∗ _ ∗ _ ∗ _ ∗ _) $$
@@ -1332,7 +1293,7 @@ private theorem ps_worker_bb1
           isplitl [Hli6]; · iexact Hli6
           isplitl [Hla6]; · iexact Hla6
           iexact Hfin6
-        iapply iwp_itree_mono $$ HlocR
+        iapply ps_wpi_mono $$ HlocR
         intro ((rp, rty), th1); iintro ⟨%hrp, Hlock7, Hrp7, Hlp7, Hown7, Hf42_7, HtokD7, HtokI7, Hri7, Hra7, Hai7, Haa7, Hap7, Hli7, Hla7, Hfin7⟩
         injection hrp with hrpt hth1; injection hrpt with hrp_eq hrty_eq; subst hrp_eq hrty_eq hth1
         have hmap1 : SpecList.mapStateM ([.Load (.Local psWLid)] : SpecList ValueExpr)
@@ -1343,9 +1304,8 @@ private theorem ps_worker_bb1
                 Thread (BasicMem X86_64)).evalValueLang env (.Load (.Local psWLid)) >>= fun (a, th') => pure ([a], th')) := rfl
         dsimp only
         rw [hmap1]
-        iapply (iwp_itree_noErr_bind (lang_iHandler X86_64 (psParH env 1) (parShowcaseTermPost .MemoryLeak)) NoErrPost)
-        ihave HldL := (iwp_evalValue_load_local_noSafePtrs (psParH env 1) NoErrPost
-          (LeakPost := parShowcaseTermPost .MemoryLeak)
+        iapply (wpi_lang_noErr_bind (threadWP env parShowcaseTermPost) NoErrPost (1 : Int) ⊤ ⊤ ⊤)
+        ihave HldL := (iwp_evalValue_load_local_noSafePtrs (threadWP env parShowcaseTermPost) NoErrPost (1 : Int)
           { stack := [psWorkerFrame (psWorkerLocals2 retPtr argPtr lidPtr) (psBb 1) 1], state := .Enabled, unwind_payloads := [] }
           env (psWorkerFrame (psWorkerLocals2 retPtr argPtr lidPtr) (psBb 1) 1) psWLid psU32Ty lidPtr (.own 1) (.Int 0)
           rfl rfl rfl (by unfold Ty.Wf psU32Ty Ty.checkWf IntType.checkWf; rfl) (by unfold psU32Ty Ty.hasNoSafePtrs; rfl) :
@@ -1353,7 +1313,7 @@ private theorem ps_worker_bb1
           [Hlp7]
         · rw [← show psPlace lidPtr = { ptr := lidPtr.widen none, aligned := true } by simp [psPlace]]
           iexact Hlp7
-        ihave HldLF := iwp_itree_frame_r _ NoErrPost _ _
+        ihave HldLF := ps_wpi_frame_r
           iprop(_ ∗ _ ∗ _ ∗ _ ∗ _ ∗ _ ∗ _ ∗ _ ∗ _ ∗ _ ∗ _ ∗ _ ∗ _ ∗ _) $$
           [Hlock7 Hrp7 Hown7 Hf42_7 HtokD7 HtokI7 Hri7 Hra7 Hai7 Haa7 Hap7 Hli7 Hla7 Hfin7] HldL
         · isplitl [Hlock7]; · iexact Hlock7
@@ -1370,14 +1330,12 @@ private theorem ps_worker_bb1
           isplitl [Hli7]; · iexact Hli7
           isplitl [Hla7]; · iexact Hla7
           iexact Hfin7
-        iapply iwp_itree_mono $$ HldLF
+        iapply ps_wpi_mono $$ HldLF
         intro ((lv, lty), th2); iintro ⟨⟨%hlv, Hlp8⟩, Hlock8, Hrp8, Hown8, Hf42_8, HtokD8, HtokI8, Hri8, Hra8, Hai8, Haa8, Hap8, Hli8, Hla8, Hfin8⟩
         injection hlv with hlvt hth2; injection hlvt with hlv_eq hlty_eq; subst hlv_eq hlty_eq hth2
         dsimp only [Bind.bind, ExceptT.bind, ExceptT.bindCont, ITree.pure, Pure.pure, ExceptT.pure, ITree.bind]
-        iapply ps_iwp_except_ret_ok
-        iapply (iwp_evalIntrinsic_lockRelease (psParH env 1) NoErrPost
-          (LeakPost := parShowcaseTermPost .MemoryLeak) _ env 0 psU32Ty _)
-        iapply (ps_par_lockRelease_next env parShowcaseTermPost psLockN (1 : Int) 0
+        iapply ps_wpi_except_ret_ok
+        iapply (ps_par_lockRelease_next env parShowcaseTermPost psLockN (1 : Int) 0 psU32Ty
           { stack := [psWorkerFrame (psWorkerLocals2 retPtr argPtr lidPtr) (psBb 1) 1], state := .Enabled, unwind_payloads := [] }
           { stack := [psWorkerFrame (psWorkerLocals2 retPtr argPtr lidPtr) (psBb 2) 0], state := .Enabled, unwind_payloads := [] }
           (psBb 2) { ptr := retPtr.widen none, aligned := true }
@@ -1501,7 +1459,7 @@ private theorem ps_worker_bb1
     ipureintro; exact hc
 
 private theorem ps_worker_bb0_stmt1
-    [InvGS_gen .hasNoLC MiniRustParGF] [BasicMemGS X86_64 MiniRustParGF] [OutputGS MiniRustParGF]
+    [InvGS MiniRustParGF] [BasicMemGS X86_64 MiniRustParGF] [OutputGS MiniRustParGF]
     [ThreadStatusGS MiniRustParGF] [ParLockGS MiniRustParGF]
     (env : GlobalEnv (BasicMem X86_64))
     (γ : GName × GName) (γInit γDone : GName)
@@ -1529,8 +1487,7 @@ private theorem ps_worker_bb0_stmt1
       alloc_alive (T := X86_64) lidId .Stack psSz4 (.own 1) ∗
       place_pts_uninit X86_64 env { ptr := lidPtr.widen none, aligned := true } (.own 1) psU32Ty ∗
       finish_oblig psJoinN γ (1 : Int) (token (GF := MiniRustParGF) γInit) ⊢
-      par_thread_steps env (basicMem_iHandler X86_64 (parShowcaseTermPost .MemoryLeak))
-        parShowcaseTermPost (1 : Int) th := by
+      threadWP env parShowcaseTermPost (1 : Int) th := by
   intro th
   iintro ⟨#Hlock, #Hpib4, Hp0, HtokD, Hri, Hra, Hru, Hai, Haa, Hap, Hli, Hla, Hlu, Hfin⟩
   iapply ps_par_step_fold_lang
@@ -1538,7 +1495,7 @@ private theorem ps_worker_bb0_stmt1
       { statements := [.StorageLive psWLid, .Assign (.Local psWLid) (.Load (.Field (psDerefPair psWArg) 0))],
         terminator := .Intrinsic (.Lock .Acquire) [.Load (.Local psWLid)] (.Local psWRet) (some (psBb 1)),
         kind := .Regular } := rfl
-  iapply (iwp_stepLang_stmt_singleton _ parShowcaseTermPost
+  iapply (iwp_stepLang_stmt_singleton (threadWP env parShowcaseTermPost) parShowcaseTermPost (1 : Int)
     (psWorkerFrame (psWorkerLocals2 retPtr argPtr lidPtr) (psBb 0) 1) .Enabled [] env
     { statements := [.StorageLive psWLid, .Assign (.Local psWLid) (.Load (.Field (psDerefPair psWArg) 0))],
       terminator := .Intrinsic (.Lock .Acquire) [.Load (.Local psWLid)] (.Local psWRet) (some (psBb 1)),
@@ -1559,8 +1516,7 @@ private theorem ps_worker_bb0_stmt1
       alloc_alive (T := X86_64) lidId .Stack psSz4 (.own 1) ∗
       finish_oblig psJoinN γ (1 : Int) (token (GF := MiniRustParGF) γInit))) ?_)
   · iintro ⟨Hlock', Hpib4', Hlu', Hap', Hp0', HtokD', Hri', Hra', Hru', Hai', Haa', Hli', Hla', Hfin'⟩
-    iapply (iwp_evalStatement_assign _ NoErrPost
-      (LeakPost := parShowcaseTermPost .MemoryLeak)
+    iapply (iwp_evalStatement_assign (threadWP env parShowcaseTermPost) NoErrPost (1 : Int)
       { stack := [psWorkerFrame (psWorkerLocals2 retPtr argPtr lidPtr) (psBb 0) 1], state := .Enabled, unwind_payloads := [] }
       env (.Local psWLid) (.Load (.Field (psDerefPair psWArg) 0)) _
       (iprop(is_par_lock psLockN 0 (psLockInv env p γInit γDone) ∗
@@ -1579,8 +1535,7 @@ private theorem ps_worker_bb0_stmt1
         finish_oblig psJoinN γ (1 : Int) (token (GF := MiniRustParGF) γInit))) ?_)
     {
     iintro ⟨Hlock'', Hpib4'', Hlu'', Hap'', Hp0'', HtokD'', Hri'', Hra'', Hru'', Hai'', Haa'', Hli'', Hla'', Hfin''⟩
-    ihave HdstF := ps_iwp_frame_emp (iwp_evalPlace_local (psParH env 1) NoErrPost
-      (LeakPost := parShowcaseTermPost .MemoryLeak)
+    ihave HdstF := ps_wpi_frame_emp (iwp_evalPlace_local (threadWP env parShowcaseTermPost) NoErrPost (1 : Int)
       { stack := [psWorkerFrame (psWorkerLocals2 retPtr argPtr lidPtr) (psBb 0) 1], state := .Enabled, unwind_payloads := [] }
       env psWLid (psWorkerFrame (psWorkerLocals2 retPtr argPtr lidPtr) (psBb 0) 1) psU32Ty lidPtr rfl rfl rfl)
       iprop(_ ∗ _ ∗ _ ∗ _ ∗ _ ∗ _ ∗ _ ∗ _ ∗ _ ∗ _ ∗ _ ∗ _ ∗ _ ∗ _) $$
@@ -1599,34 +1554,29 @@ private theorem ps_worker_bb0_stmt1
       isplitl [Hli'']; · iexact Hli''
       isplitl [Hla'']; · iexact Hla''
       iexact Hfin''
-    iapply iwp_itree_mono $$ HdstF
+    iapply ps_wpi_mono $$ HdstF
     intro ((pl, ty_d), th1); iintro ⟨%hpl, Hlock3, Hpib4_3, Hlu3, Hap3, Hp0_3, HtokD3, Hri3, Hra3, Hru3, Hai3, Haa3, Hli3, Hla3, Hfin3⟩
     injection hpl with hplt hth1; injection hplt with hpl_eq htyd_eq; subst hpl_eq htyd_eq hth1
     have hpib0 : (emp : IProp MiniRustParGF) ⊢ ptr_inbounds_alive X86_64 p (Size.bytes ⟨0⟩) .discard := by
       iintro _; unfold ptr_inbounds_alive; simp [Size.bytes]; itrivial
     ihave Hpib0' := hpib0 $$ []
     · itrivial
-    ihave Hsrc : iwp_itree (lang_iHandler X86_64 (psParH env 1) (parShowcaseTermPost .MemoryLeak)) NoErrPost
+    ihave Hsrc : WPi (embedLangStep (1 : Int)
         (({ stack := [psWorkerFrame (psWorkerLocals2 retPtr argPtr lidPtr) (psBb 0) 1], state := .Enabled, unwind_payloads := [] } :
-            Thread (BasicMem X86_64)).evalValueLang env (.Load (.Field (psDerefPair psWArg) 0))).run
-        (fun res => iprop(⌜res = ((.Int 0, psU32Ty),
+            Thread (BasicMem X86_64)).evalValueLang env (.Load (.Field (psDerefPair psWArg) 0))).run) @>
+        langH X86_64 (threadWP env parShowcaseTermPost) NoErrPost; ⊤
+        {{ res, ⌜res = ((.Int 0, psU32Ty),
             { stack := [psWorkerFrame (psWorkerLocals2 retPtr argPtr lidPtr) (psBb 0) 1], state := .Enabled, unwind_payloads := [] })⌝ ∗
           place_pts X86_64 env (psPlace p) (.own (Qp.half 1)) (.Int 0) psU32Ty ∗
-          place_pts X86_64 env { ptr := argPtr.widen none, aligned := true } (.own 1) (.Ptr (p.widen none)) psRawPtrTy)) $$ [Hpib0' Hap3 Hp0_3]
-    · iapply (iwp_evalValue_load_noSafePtrs
-        (parConc_iHandler (BasicMem X86_64)
-          (par_thread_steps env (basicMem_iHandler X86_64 (parShowcaseTermPost .MemoryLeak)) parShowcaseTermPost) (1 : Int))
-        NoErrPost (LeakPost := parShowcaseTermPost .MemoryLeak)
+          place_pts X86_64 env { ptr := argPtr.widen none, aligned := true } (.own 1) (.Ptr (p.widen none)) psRawPtrTy }} $$ [Hpib0' Hap3 Hp0_3]
+    · iapply (iwp_evalValue_load_noSafePtrs (threadWP env parShowcaseTermPost) NoErrPost (1 : Int)
         { stack := [psWorkerFrame (psWorkerLocals2 retPtr argPtr lidPtr) (psBb 0) 1], state := .Enabled, unwind_payloads := [] }
         env (.Field (psDerefPair psWArg) 0) _
         (iprop(ptr_inbounds_alive X86_64 p (Size.bytes ⟨0⟩) .discard ∗
           place_pts X86_64 env { ptr := argPtr.widen none, aligned := true } (.own 1) (.Ptr (p.widen none)) psRawPtrTy ∗
           place_pts X86_64 env (psPlace p) (.own (Qp.half 1)) (.Int 0) psU32Ty)) ?_)
       · iintro ⟨Hpib0'', Hap3_, Hp0_3_⟩
-        ihave Hfld := (ps_evalPlace_deref_field
-          (parConc_iHandler (BasicMem X86_64)
-            (par_thread_steps env (basicMem_iHandler X86_64 (parShowcaseTermPost .MemoryLeak)) parShowcaseTermPost) (1 : Int))
-          NoErrPost (LeakPost := parShowcaseTermPost .MemoryLeak)
+        ihave Hfld := (ps_evalPlace_deref_field (threadWP env parShowcaseTermPost) NoErrPost (1 : Int)
           { stack := [psWorkerFrame (psWorkerLocals2 retPtr argPtr lidPtr) (psBb 0) 1], state := .Enabled, unwind_payloads := [] }
           env (psWorkerFrame (psWorkerLocals2 retPtr argPtr lidPtr) (psBb 0) 1) psWArg argPtr p (.own 1)
           0 ⟨0⟩ psU32Ty rfl rfl rfl rfl (by unfold Ty.Wf psRawPtrTy Ty.checkWf PtrType.checkWf; rfl) hal_p
@@ -1635,8 +1585,8 @@ private theorem ps_worker_bb0_stmt1
         · isplitl [Hpib0'']; · iexact Hpib0''
           rw [show psPlace argPtr = { ptr := argPtr.widen none, aligned := true } by simp [psPlace]]
           iexact Hap3_
-        ihave HfldF := iwp_itree_frame_r _ NoErrPost _ _ _ $$ Hp0_3_ Hfld
-        iapply iwp_itree_mono $$ HfldF
+        ihave HfldF := ps_wpi_frame_r _ $$ Hp0_3_ Hfld
+        iapply ps_wpi_mono $$ HfldF
         intro ((fp, fty), th2); iintro ⟨⟨%hfp, _, Hap3'⟩, Hp0_3'⟩
         injection hfp with hfpt hth2; injection hfpt with hfp_eq hfty_eq; subst hfp_eq hfty_eq hth2
         iexists (.own (Qp.half 1)), (.Int 0)
@@ -1655,7 +1605,7 @@ private theorem ps_worker_bb0_stmt1
       · isplitl [Hpib0']; · iexact Hpib0'
         isplitl [Hap3]; · iexact Hap3
         iexact Hp0_3
-    ihave HsrcF := iwp_itree_frame_r _ NoErrPost _ _
+    ihave HsrcF := ps_wpi_frame_r
       iprop(_ ∗ _ ∗ _ ∗ _ ∗ _ ∗ _ ∗ _ ∗ _ ∗ _ ∗ _ ∗ _ ∗ _) $$
       [Hlock3 Hpib4_3 Hlu3 HtokD3 Hri3 Hra3 Hru3 Hai3 Haa3 Hli3 Hla3 Hfin3] Hsrc
     · isplitl [Hlock3]; · iexact Hlock3
@@ -1670,7 +1620,7 @@ private theorem ps_worker_bb0_stmt1
       isplitl [Hli3]; · iexact Hli3
       isplitl [Hla3]; · iexact Hla3
       iexact Hfin3
-    iapply iwp_itree_mono $$ HsrcF
+    iapply ps_wpi_mono $$ HsrcF
     intro ((v, ty_s), th2); iintro ⟨⟨%hv, _, Hap4⟩, Hlock4, Hpib4_4, Hlu4, HtokD4, Hri4, Hra4, Hru4, Hai4, Haa4, Hli4, Hla4, Hfin4⟩
     injection hv with hvt hth2; injection hvt with hv_eq htys_eq; subst hv_eq htys_eq hth2
     isplitr; · ipureintro; refine ⟨rfl, by unfold Target.WidePtrWf IntType.align IntType.usizeTy; rfl, by unfold Ty.Wf psU32Ty Ty.checkWf IntType.checkWf; rfl⟩
@@ -1679,7 +1629,6 @@ private theorem ps_worker_bb0_stmt1
     iintro Hlp4
     iexists []; iexists (psWorkerFrame (psWorkerLocals2 retPtr argPtr lidPtr) (psBb 0) 1)
     isplitr; · ipureintro; rfl
-    iapply ps_step_fupd_intro
     iapply ps_par_step_fold_lang
     dsimp only [List.nil_append, psWorkerFrame]
     rw [show (1 : Int) + 1 = 2 from rfl]
@@ -1687,7 +1636,7 @@ private theorem ps_worker_bb0_stmt1
         { statements := [.StorageLive psWLid, .Assign (.Local psWLid) (.Load (.Field (psDerefPair psWArg) 0))],
           terminator := .Intrinsic (.Lock .Acquire) [.Load (.Local psWLid)] (.Local psWRet) (some (psBb 1)),
           kind := .Regular } := rfl
-    iapply (iwp_stepLang_terminator_singleton _ parShowcaseTermPost
+    iapply (iwp_stepLang_terminator_singleton (threadWP env parShowcaseTermPost) parShowcaseTermPost (1 : Int)
       (psWorkerFrame (psWorkerLocals2 retPtr argPtr lidPtr) (psBb 0) 2) .Enabled [] env
       { statements := [.StorageLive psWLid, .Assign (.Local psWLid) (.Load (.Field (psDerefPair psWArg) 0))],
         terminator := .Intrinsic (.Lock .Acquire) [.Load (.Local psWLid)] (.Local psWRet) (some (psBb 1)),
@@ -1706,8 +1655,7 @@ private theorem ps_worker_bb0_stmt1
         alloc_alive (T := X86_64) lidId .Stack psSz4 (.own 1) ∗
         finish_oblig psJoinN γ (1 : Int) (token (GF := MiniRustParGF) γInit))) ?_)
     · iintro ⟨Hlock5, Hpib4_5, Hru5, Hlp5, HtokD5, Hri5, Hra5, Hai5, Haa5, Hap5, Hli5, Hla5, Hfin5⟩
-      iapply (iwp_evalTerminator_intrinsic (by unfold Target.WidePtrWf IntType.align IntType.usizeTy; rfl) (psParH env 1) parShowcaseTermPost
-        (LeakPost := parShowcaseTermPost .MemoryLeak)
+      iapply (iwp_evalTerminator_intrinsic (by unfold Target.WidePtrWf IntType.align IntType.usizeTy; rfl) (threadWP env parShowcaseTermPost) parShowcaseTermPost (1 : Int)
         { stack := [psWorkerFrame (psWorkerLocals2 retPtr argPtr lidPtr) (psBb 0) 2], state := .Enabled, unwind_payloads := [] }
         env (.Lock .Acquire) [.Load (.Local psWLid)] (.Local psWRet) (psBb 1) _
         (iprop(is_par_lock psLockN 0 (psLockInv env p γInit γDone) ∗
@@ -1725,8 +1673,7 @@ private theorem ps_worker_bb0_stmt1
           finish_oblig psJoinN γ (1 : Int) (token (GF := MiniRustParGF) γInit))) ?_)
       {
       iintro ⟨Hlock6, Hpib4_6, Hru6, Hlp6, HtokD6, Hri6, Hra6, Hai6, Haa6, Hap6, Hli6, Hla6, Hfin6⟩
-      ihave HlocR := ps_iwp_frame_emp (iwp_evalPlace_local (psParH env 1) NoErrPost
-        (LeakPost := parShowcaseTermPost .MemoryLeak)
+      ihave HlocR := ps_wpi_frame_emp (iwp_evalPlace_local (threadWP env parShowcaseTermPost) NoErrPost (1 : Int)
         { stack := [psWorkerFrame (psWorkerLocals2 retPtr argPtr lidPtr) (psBb 0) 2], state := .Enabled, unwind_payloads := [] }
         env psWRet (psWorkerFrame (psWorkerLocals2 retPtr argPtr lidPtr) (psBb 0) 2) unitTy retPtr rfl rfl rfl)
         iprop(_ ∗ _ ∗ _ ∗ _ ∗ _ ∗ _ ∗ _ ∗ _ ∗ _ ∗ _ ∗ _ ∗ _ ∗ _) $$
@@ -1744,7 +1691,7 @@ private theorem ps_worker_bb0_stmt1
         isplitl [Hli6]; · iexact Hli6
         isplitl [Hla6]; · iexact Hla6
         iexact Hfin6
-      iapply iwp_itree_mono $$ HlocR
+      iapply ps_wpi_mono $$ HlocR
       intro ((rp, rty), th1); iintro ⟨%hrp, Hlock7, Hpib4_7, Hru7, Hlp7, HtokD7, Hri7, Hra7, Hai7, Haa7, Hap7, Hli7, Hla7, Hfin7⟩
       injection hrp with hrpt hth1; injection hrpt with hrp_eq hrty_eq; subst hrp_eq hrty_eq hth1
       have hmap1 : SpecList.mapStateM ([.Load (.Local psWLid)] : SpecList ValueExpr)
@@ -1755,14 +1702,13 @@ private theorem ps_worker_bb0_stmt1
               Thread (BasicMem X86_64)).evalValueLang env (.Load (.Local psWLid)) >>= fun (a, th') => pure ([a], th')) := rfl
       dsimp only
       rw [hmap1]
-      iapply (iwp_itree_noErr_bind (lang_iHandler X86_64 (psParH env 1) (parShowcaseTermPost .MemoryLeak)) NoErrPost)
-      ihave HldL := (iwp_evalValue_load_local_noSafePtrs (psParH env 1) NoErrPost
-        (LeakPost := parShowcaseTermPost .MemoryLeak)
+      iapply (wpi_lang_noErr_bind (threadWP env parShowcaseTermPost) NoErrPost (1 : Int) ⊤ ⊤ ⊤)
+      ihave HldL := (iwp_evalValue_load_local_noSafePtrs (threadWP env parShowcaseTermPost) NoErrPost (1 : Int)
         { stack := [psWorkerFrame (psWorkerLocals2 retPtr argPtr lidPtr) (psBb 0) 2], state := .Enabled, unwind_payloads := [] }
         env (psWorkerFrame (psWorkerLocals2 retPtr argPtr lidPtr) (psBb 0) 2) psWLid psU32Ty lidPtr (.own 1) (.Int 0)
         rfl rfl rfl (by unfold Ty.Wf psU32Ty Ty.checkWf IntType.checkWf; rfl) (by unfold psU32Ty Ty.hasNoSafePtrs; rfl) :
         place_pts X86_64 env { ptr := lidPtr.widen none, aligned := true } (.own 1) (.Int 0) psU32Ty ⊢ _) $$ Hlp7
-      ihave HldLF := iwp_itree_frame_r _ NoErrPost _ _
+      ihave HldLF := ps_wpi_frame_r
         iprop(_ ∗ _ ∗ _ ∗ _ ∗ _ ∗ _ ∗ _ ∗ _ ∗ _ ∗ _ ∗ _ ∗ _) $$
         [Hlock7 Hpib4_7 Hru7 HtokD7 Hri7 Hra7 Hai7 Haa7 Hap7 Hli7 Hla7 Hfin7] HldL
       · isplitl [Hlock7]; · iexact Hlock7
@@ -1777,15 +1723,12 @@ private theorem ps_worker_bb0_stmt1
         isplitl [Hli7]; · iexact Hli7
         isplitl [Hla7]; · iexact Hla7
         iexact Hfin7
-      iapply iwp_itree_mono $$ HldLF
+      iapply ps_wpi_mono $$ HldLF
       intro ((lv, lty), th2); iintro ⟨⟨%hlv, Hlp8⟩, #Hlock8, Hpib4_8, Hru8, HtokD8, Hri8, Hra8, Hai8, Haa8, Hap8, Hli8, Hla8, Hfin8⟩
       injection hlv with hlvt hth2; injection hlvt with hlv_eq hlty_eq; subst hlv_eq hlty_eq hth2
       dsimp only [Bind.bind, ExceptT.bind, ExceptT.bindCont, ITree.pure, Pure.pure, ExceptT.pure, ITree.bind, Prod.fst, Prod.snd]
-      iapply ps_iwp_except_ret_ok
-      iapply (iwp_evalIntrinsic_lockAcquire (psParH env 1) NoErrPost
-        (LeakPost := parShowcaseTermPost .MemoryLeak) _ env 0 psU32Ty _)
-      dsimp only [psParH]
-      iapply (ps_par_lockAcquire_next env parShowcaseTermPost psLockN (1 : Int) 0
+      iapply ps_wpi_except_ret_ok
+      iapply (ps_par_lockAcquire_next env parShowcaseTermPost psLockN (1 : Int) 0 psU32Ty
         { stack := [psWorkerFrame (psWorkerLocals2 retPtr argPtr lidPtr) (psBb 0) 2], state := .Enabled, unwind_payloads := [] }
         { stack := [psWorkerFrame (psWorkerLocals2 retPtr argPtr lidPtr) (psBb 1) 0], state := .Enabled, unwind_payloads := [] }
         (psBb 1) { ptr := retPtr.widen none, aligned := true }
@@ -1802,7 +1745,7 @@ private theorem ps_worker_bb0_stmt1
           alloc_alive (T := X86_64) lidId .Stack psSz4 (.own 1) ∗
           place_pts X86_64 env (psPlace lidPtr) (.own 1) (.Int 0) psU32Ty ∗
           finish_oblig psJoinN γ (1 : Int) (token (GF := MiniRustParGF) γInit)))
-        rfl (Int.le_refl 0) rfl rfl
+        ps_deadlock_ok rfl (Int.le_refl 0) rfl rfl
         (by
           iintro ⟨Hown9, HR9, Hrp9, Hlock9, Hpib4_9, HtokD9, Hri9, Hra9, Hai9, Haa9, Hap9, Hli9, Hla9, Hlp9, Hfin9⟩
           iapply (ps_worker_bb1 env γ γInit γDone retPtr argPtr lidPtr retId argId lidId p
@@ -1896,7 +1839,7 @@ private theorem ps_worker_bb0_stmt1
     iexact Hfin
 
 private theorem ps_worker_steps
-    [InvGS_gen .hasNoLC MiniRustParGF] [BasicMemGS X86_64 MiniRustParGF] [OutputGS MiniRustParGF]
+    [InvGS MiniRustParGF] [BasicMemGS X86_64 MiniRustParGF] [OutputGS MiniRustParGF]
     [ThreadStatusGS MiniRustParGF] [ParLockGS MiniRustParGF]
     (env : GlobalEnv (BasicMem X86_64))
     (γ : GName × GName) (γInit γDone : GName)
@@ -1920,8 +1863,7 @@ private theorem ps_worker_steps
       alloc_alive (T := X86_64) argId .Stack psSz8 (.own 1) ∗
       place_pts X86_64 env { ptr := argPtr.widen none, aligned := true } (.own 1) (.Ptr (p.widen none)) psRawPtrTy ∗
       finish_oblig psJoinN γ (1 : Int) (token (GF := MiniRustParGF) γInit) ⊢
-      par_thread_steps env (basicMem_iHandler X86_64 (parShowcaseTermPost .MemoryLeak))
-        parShowcaseTermPost (1 : Int) { stack := [initFrame], state := .Enabled, unwind_payloads := [] } := by
+      threadWP env parShowcaseTermPost (1 : Int) { stack := [initFrame], state := .Enabled, unwind_payloads := [] } := by
   intro initFrame
   iintro ⟨#Hlock, #Hpib4, Hp0, HtokD, Hri, Hra, Hru, Hai, Haa, Hap, Hfin⟩
   iapply ps_par_step_fold_lang
@@ -1929,7 +1871,7 @@ private theorem ps_worker_steps
       { statements := [.StorageLive psWLid, .Assign (.Local psWLid) (.Load (.Field (psDerefPair psWArg) 0))],
         terminator := .Intrinsic (.Lock .Acquire) [.Load (.Local psWLid)] (.Local psWRet) (some (psBb 1)),
         kind := .Regular } := rfl
-  iapply (iwp_stepLang_stmt_singleton _ parShowcaseTermPost initFrame .Enabled [] env
+  iapply (iwp_stepLang_stmt_singleton (threadWP env parShowcaseTermPost) parShowcaseTermPost (1 : Int) initFrame .Enabled [] env
     { statements := [.StorageLive psWLid, .Assign (.Local psWLid) (.Load (.Field (psDerefPair psWArg) 0))],
       terminator := .Intrinsic (.Lock .Acquire) [.Load (.Local psWLid)] (.Local psWRet) (some (psBb 1)),
       kind := .Regular }
@@ -1946,8 +1888,7 @@ private theorem ps_worker_steps
       place_pts X86_64 env { ptr := argPtr.widen none, aligned := true } (.own 1) (.Ptr (p.widen none)) psRawPtrTy ∗
       finish_oblig psJoinN γ (1 : Int) (token (GF := MiniRustParGF) γInit))) ?_)
   · iintro ⟨Hlock', Hpib4', Hp0', HtokD', Hri', Hra', Hru', Hai', Haa', Hap', Hfin'⟩
-    ihave Hsl := ps_iwp_frame_emp (iwp_evalStatement_storageLive (psParH env 1) NoErrPost
-      (LeakPost := parShowcaseTermPost .MemoryLeak)
+    ihave Hsl := ps_wpi_frame_emp (iwp_evalStatement_storageLive (threadWP env parShowcaseTermPost) NoErrPost (1 : Int)
       { stack := [initFrame], state := .Enabled, unwind_payloads := [] } env [] initFrame
       psWLid psU32Ty psSz4 psAl4 ((SpecMap.empty.insertOnly psWRet retPtr).insertOnly psWArg argPtr)
       rfl rfl rfl rfl (by decide))
@@ -1964,14 +1905,13 @@ private theorem ps_worker_steps
       isplitl [Haa']; · iexact Haa'
       isplitl [Hap']; · iexact Hap'
       iexact Hfin'
-    iapply iwp_itree_mono $$ Hsl
+    iapply ps_wpi_mono $$ Hsl
     intro th1; iintro ⟨⟨%lidId, %lidAddr, ⟨%_, %hal_lid, %_, %hth1⟩, #Hli, Hla, Hls⟩,
       Hlock'', Hpib4'', Hp0'', HtokD'', Hri'', Hra'', Hru'', Hai'', Haa'', Hap'', Hfin''⟩
     subst hth1
     let lidPtr : psPtr := { addr := lidAddr, provenance := some (lidId, ()) }
     iexists []; iexists { initFrame with locals := psWorkerLocals2 retPtr argPtr lidPtr }
     isplitr; · ipureintro; rfl
-    iapply ps_step_fupd_intro
     dsimp only [List.nil_append]
     rw [show ({ func := initFrame.func, locals := psWorkerLocals2 retPtr argPtr lidPtr, stack_pop_action := initFrame.stack_pop_action, next_block := initFrame.next_block, next_stmt := initFrame.next_stmt + 1, extra := initFrame.extra } : StackFrame (BasicMem X86_64)) = psWorkerFrame (psWorkerLocals2 retPtr argPtr lidPtr) (psBb 0) 1 from by rfl]
     iapply (ps_worker_bb0_stmt1 env γ γInit γDone retPtr argPtr lidPtr retId argId lidId p
@@ -2029,7 +1969,7 @@ private abbrev psMainFrame (locals : SpecMap LocalName psPtr) (bb : BbName) (stm
     next_block := bb, next_stmt := stmt, extra := () }
 
 private theorem ps_main_bb9_exit
-    [InvGS_gen .hasNoLC MiniRustParGF] [BasicMemGS X86_64 MiniRustParGF] [OutputGS MiniRustParGF]
+    [InvGS MiniRustParGF] [BasicMemGS X86_64 MiniRustParGF] [OutputGS MiniRustParGF]
     [ThreadStatusGS MiniRustParGF] [ParLockGS MiniRustParGF]
     (env : GlobalEnv (BasicMem X86_64))
     (retPtr pPtr lidPtr tidPtr valPtr : psPtr) :
@@ -2039,15 +1979,13 @@ private theorem ps_main_bb9_exit
     place_pts_uninit X86_64 env { ptr := retPtr.widen none, aligned := true } (.own 1) unitTy ∗
       output_is .Stdout parShowcaseExpectedStdout ∗
       output_is .Stderr "" ⊢@{IProp MiniRustParGF}
-      par_thread_steps env (basicMem_iHandler X86_64 (parShowcaseTermPost .MemoryLeak))
-        parShowcaseTermPost (0 : Int) th := by
+      threadWP env parShowcaseTermPost (0 : Int) th := by
   intro locs th
   iintro ⟨Hru, Hout, Herr⟩
   iapply ps_par_step_fold_lang
   have hblk9 : psMainFn.blocks.get (psBb 9) = some
       { statements := [], terminator := .Intrinsic .Exit [] (.Local psMRet) (some (psBb 9)), kind := .Regular } := rfl
-  iapply (iwp_stepLang_terminator_singleton (psParH env 0) parShowcaseTermPost
-    (LeakPost := parShowcaseTermPost .MemoryLeak)
+  iapply (iwp_stepLang_terminator_singleton (threadWP env parShowcaseTermPost) parShowcaseTermPost (0 : Int)
     (psMainFrame locs (psBb 9) 0) .Enabled [] env
     { statements := [], terminator := .Intrinsic .Exit [] (.Local psMRet) (some (psBb 9)), kind := .Regular }
     hblk9 rfl _
@@ -2056,16 +1994,15 @@ private theorem ps_main_bb9_exit
   · iintro ⟨Hru1, Hout1, Herr1⟩
     unfold Thread.evalTerminatorLang
     dsimp only
-    iapply (iwp_itree_bind (lang_iHandler X86_64 (psParH env 0) (parShowcaseTermPost .MemoryLeak)) parShowcaseTermPost)
-    ihave HlocR := ps_iwp_frame_emp (iwp_evalPlace_local (psParH env 0) parShowcaseTermPost
-      (LeakPost := parShowcaseTermPost .MemoryLeak)
+    iapply (wpi_lang_noErr_bind (threadWP env parShowcaseTermPost) parShowcaseTermPost (0 : Int) ⊤ ⊤ ⊤)
+    ihave HlocR := ps_wpi_frame_emp (iwp_evalPlace_local (threadWP env parShowcaseTermPost) NoErrPost (0 : Int)
       { stack := [psMainFrame locs (psBb 9) 0], state := .Enabled, unwind_payloads := [] }
       env psMRet (psMainFrame locs (psBb 9) 0) unitTy retPtr rfl rfl rfl)
       iprop(_ ∗ _ ∗ _) $$ [Hru1 Hout1 Herr1]
     · isplitl [Hru1]; · iexact Hru1
       isplitl [Hout1]; · iexact Hout1
       iexact Herr1
-    iapply iwp_itree_mono $$ HlocR
+    iapply ps_wpi_mono $$ HlocR
     intro ((rp, rty), th1); iintro ⟨%hrp, Hru2, Hout2, Herr2⟩
     injection hrp with hrpt hth1; injection hrpt with hrp_eq hrty_eq; subst hrp_eq hrty_eq hth1
     have hmap0 : SpecList.mapStateM ([] : SpecList ValueExpr)
@@ -2076,9 +2013,8 @@ private theorem ps_main_bb9_exit
     dsimp only
     rw [hmap0, pure_bind]
     dsimp only [Prod.fst, Prod.snd]
-    iapply (iwp_itree_bind (lang_iHandler X86_64 (psParH env 0) (parShowcaseTermPost .MemoryLeak)) parShowcaseTermPost)
-    iapply (iwp_evalIntrinsic_exit (psParH env 0) parShowcaseTermPost
-      (LeakPost := parShowcaseTermPost .MemoryLeak))
+    iapply (ps_wpi_bind (threadWP env parShowcaseTermPost) parShowcaseTermPost (0 : Int))
+    iapply (iwp_evalIntrinsic_exit (threadWP env parShowcaseTermPost) parShowcaseTermPost (0 : Int))
     unfold parShowcaseTermPost
     isplit
     · isplitl [Hout2]; · iexact Hout2
@@ -2090,7 +2026,7 @@ private theorem ps_main_bb9_exit
     iexact Herr
 
 private theorem ps_main_bb8_to_exit
-    [InvGS_gen .hasNoLC MiniRustParGF] [BasicMemGS X86_64 MiniRustParGF] [OutputGS MiniRustParGF]
+    [InvGS MiniRustParGF] [BasicMemGS X86_64 MiniRustParGF] [OutputGS MiniRustParGF]
     [ThreadStatusGS MiniRustParGF] [ParLockGS MiniRustParGF]
     (env : GlobalEnv (BasicMem X86_64))
     (retPtr pPtr lidPtr tidPtr valPtr : psPtr)
@@ -2102,16 +2038,14 @@ private theorem ps_main_bb8_to_exit
       place_pts X86_64 env { ptr := valPtr.widen none, aligned := true } (.own 1) (.Int 42) psI32Ty ∗
       output_is .Stdout "" ∗
       output_is .Stderr "" ⊢@{IProp MiniRustParGF}
-      par_thread_steps env (basicMem_iHandler X86_64 (parShowcaseTermPost .MemoryLeak))
-        parShowcaseTermPost (0 : Int) th := by
+      threadWP env parShowcaseTermPost (0 : Int) th := by
   intro locs th
   iintro ⟨Hru, Hval, Hout, Herr⟩
   iapply ps_par_step_fold_lang
   have hblk8 : psMainFn.blocks.get (psBb 8) = some
       { statements := [], terminator := .Intrinsic .PrintStdout [.Load (.Local psMVal)] (.Local psMRet) (some (psBb 9)),
         kind := .Regular } := rfl
-  iapply (iwp_stepLang_terminator_singleton (psParH env 0) parShowcaseTermPost
-    (LeakPost := parShowcaseTermPost .MemoryLeak)
+  iapply (iwp_stepLang_terminator_singleton (threadWP env parShowcaseTermPost) parShowcaseTermPost (0 : Int)
     (psMainFrame locs (psBb 8) 0) .Enabled [] env
     { statements := [], terminator := .Intrinsic .PrintStdout [.Load (.Local psMVal)] (.Local psMRet) (some (psBb 9)),
       kind := .Regular }
@@ -2121,7 +2055,7 @@ private theorem ps_main_bb8_to_exit
       output_is .Stdout "" ∗ output_is .Stderr "")) ?_)
   · iintro ⟨Hru1, Hval1, Hout1, Herr1⟩
     iapply (iwp_evalTerminator_intrinsic (by unfold Target.WidePtrWf IntType.align IntType.usizeTy; rfl)
-      (psParH env 0) parShowcaseTermPost (LeakPost := parShowcaseTermPost .MemoryLeak)
+      (threadWP env parShowcaseTermPost) parShowcaseTermPost (0 : Int)
       { stack := [psMainFrame locs (psBb 8) 0], state := .Enabled, unwind_payloads := [] }
       env .PrintStdout [.Load (.Local psMVal)] (.Local psMRet) (psBb 9) _
       (iprop(place_pts_uninit X86_64 env { ptr := retPtr.widen none, aligned := true } (.own 1) unitTy ∗
@@ -2129,8 +2063,7 @@ private theorem ps_main_bb8_to_exit
         output_is .Stdout "" ∗ output_is .Stderr "")) ?_)
     {
     iintro ⟨Hru2, Hval2, Hout2, Herr2⟩
-    ihave HlocR := ps_iwp_frame_emp (iwp_evalPlace_local (psParH env 0) NoErrPost
-      (LeakPost := parShowcaseTermPost .MemoryLeak)
+    ihave HlocR := ps_wpi_frame_emp (iwp_evalPlace_local (threadWP env parShowcaseTermPost) NoErrPost (0 : Int)
       { stack := [psMainFrame locs (psBb 8) 0], state := .Enabled, unwind_payloads := [] }
       env psMRet (psMainFrame locs (psBb 8) 0) unitTy retPtr rfl rfl rfl)
       iprop(_ ∗ _ ∗ _ ∗ _) $$ [Hru2 Hval2 Hout2 Herr2]
@@ -2138,7 +2071,7 @@ private theorem ps_main_bb8_to_exit
       isplitl [Hval2]; · iexact Hval2
       isplitl [Hout2]; · iexact Hout2
       iexact Herr2
-    iapply iwp_itree_mono $$ HlocR
+    iapply ps_wpi_mono $$ HlocR
     intro ((rp, rty), th1); iintro ⟨%hrp, Hru3, Hval3, Hout3, Herr3⟩
     injection hrp with hrpt hth1; injection hrpt with hrp_eq hrty_eq; subst hrp_eq hrty_eq hth1
     have hmap1 : SpecList.mapStateM ([.Load (.Local psMVal)] : SpecList ValueExpr)
@@ -2149,33 +2082,31 @@ private theorem ps_main_bb8_to_exit
             Thread (BasicMem X86_64)).evalValueLang env (.Load (.Local psMVal)) >>= fun (a, th') => pure ([a], th')) := rfl
     dsimp only
     rw [hmap1]
-    iapply (iwp_itree_noErr_bind (lang_iHandler X86_64 (psParH env 0) (parShowcaseTermPost .MemoryLeak)) NoErrPost)
-    ihave Hld := (iwp_evalValue_load_local_noSafePtrs (psParH env 0) NoErrPost
-      (LeakPost := parShowcaseTermPost .MemoryLeak)
+    iapply (wpi_lang_noErr_bind (threadWP env parShowcaseTermPost) NoErrPost (0 : Int) ⊤ ⊤ ⊤)
+    ihave Hld := (iwp_evalValue_load_local_noSafePtrs (threadWP env parShowcaseTermPost) NoErrPost (0 : Int)
       { stack := [psMainFrame locs (psBb 8) 0], state := .Enabled, unwind_payloads := [] }
       env (psMainFrame locs (psBb 8) 0) psMVal psI32Ty valPtr (.own 1) (.Int 42)
       rfl rfl rfl (by unfold Ty.Wf psI32Ty Ty.checkWf IntType.checkWf; rfl)
       (by unfold psI32Ty Ty.hasNoSafePtrs; rfl) :
       place_pts X86_64 env { ptr := valPtr.widen none, aligned := true } (.own 1) (.Int 42) psI32Ty ⊢ _) $$ Hval3
-    ihave HldF := iwp_itree_frame_r _ NoErrPost _ _ iprop(_ ∗ _ ∗ _) $$ [Hru3 Hout3 Herr3] Hld
+    ihave HldF := ps_wpi_frame_r iprop(_ ∗ _ ∗ _) $$ [Hru3 Hout3 Herr3] Hld
     · isplitl [Hru3]; · iexact Hru3
       isplitl [Hout3]; · iexact Hout3
       iexact Herr3
-    iapply iwp_itree_mono $$ HldF
+    iapply ps_wpi_mono $$ HldF
     intro ((v, ty), th2); iintro ⟨⟨%hv, _⟩, Hru4, Hout4, Herr4⟩
     injection hv with hvt hth2; injection hvt with hv_eq hty_eq; subst hv_eq hty_eq hth2
     dsimp only [Bind.bind, ExceptT.bind, ExceptT.bindCont, ITree.pure, Pure.pure, ExceptT.pure, ITree.bind, Prod.fst, Prod.snd]
-    iapply ps_iwp_except_ret_ok
-    ihave Hpr := iwp_evalIntrinsic_printStdout (psParH env 0) NoErrPost
-      (LeakPost := parShowcaseTermPost .MemoryLeak)
+    iapply ps_wpi_except_ret_ok
+    ihave Hpr := iwp_evalIntrinsic_printStdout (threadWP env parShowcaseTermPost) NoErrPost (0 : Int)
       { stack := [psMainFrame locs (psBb 8) 0], state := .Enabled, unwind_payloads := [] }
       env [(.Int 42, psI32Ty)] (fun p hp => by
         simp only [List.mem_singleton] at hp; subst hp; left; exact ⟨42, rfl⟩) "" $$ [Hout4]
     · rw [hstdout]; iexact Hout4
-    ihave HprF := iwp_itree_frame_r _ NoErrPost _ _ iprop(_ ∗ _) $$ [Hru4 Herr4] Hpr
+    ihave HprF := ps_wpi_frame_r iprop(_ ∗ _) $$ [Hru4 Herr4] Hpr
     · isplitl [Hru4]; · iexact Hru4
       iexact Herr4
-    iapply iwp_itree_mono $$ HprF
+    iapply ps_wpi_mono $$ HprF
     intro (pv, th3); iintro ⟨⟨%hpr, Hout5⟩, Hru5, Herr5⟩
     injection hpr with hpv hth3; subst hpv hth3
     iexists { stack := [psMainFrame locs (psBb 9) 0], state := .Enabled, unwind_payloads := [] }
@@ -2184,7 +2115,6 @@ private theorem ps_main_bb8_to_exit
     isplitl [Hru5]; · iexact Hru5
     iintro Hrp5
     dsimp only
-    iapply ps_step_fupd_intro
     iapply (ps_main_bb9_exit env retPtr pPtr lidPtr tidPtr valPtr)
     isplitl [Hrp5]; · iapply (ps_place_pts_to_uninit env) $$ Hrp5
     isplitl [Hout5]
@@ -2204,7 +2134,7 @@ private theorem ps_main_bb8_to_exit
     iexact Herr
 
 private theorem ps_main_bb7_term
-    [InvGS_gen .hasNoLC MiniRustParGF] [BasicMemGS X86_64 MiniRustParGF] [OutputGS MiniRustParGF]
+    [InvGS MiniRustParGF] [BasicMemGS X86_64 MiniRustParGF] [OutputGS MiniRustParGF]
     [ThreadStatusGS MiniRustParGF] [ParLockGS MiniRustParGF]
     (env : GlobalEnv (BasicMem X86_64))
     (γInit γDone : GName) (retPtr pPtr lidPtr tidPtr valPtr p : psPtr)
@@ -2221,8 +2151,7 @@ private theorem ps_main_bb7_term
       place_pts X86_64 env { ptr := valPtr.widen none, aligned := true } (.own 1) (.Int 42) psI32Ty ∗
       output_is .Stdout "" ∗
       output_is .Stderr "" ⊢@{IProp MiniRustParGF}
-      par_thread_steps env (basicMem_iHandler X86_64 (parShowcaseTermPost .MemoryLeak))
-        parShowcaseTermPost (0 : Int) th := by
+      threadWP env parShowcaseTermPost (0 : Int) th := by
   intro locs th
   iintro ⟨Hlock, Hown, HtokD, Hf1, Hrp, Hlp, Hval, Hout, Herr⟩
   iapply ps_par_step_fold_lang
@@ -2230,8 +2159,7 @@ private theorem ps_main_bb7_term
       { statements := [.Assign (.Local psMVal) (.Load (.Field (psDerefPair psMPtr) 1))],
         terminator := .Intrinsic (.Lock .Release) [.Load (.Local psMLid)] (.Local psMRet) (some (psBb 8)),
         kind := .Regular } := rfl
-  iapply (iwp_stepLang_terminator_singleton (psParH env 0) parShowcaseTermPost
-    (LeakPost := parShowcaseTermPost .MemoryLeak)
+  iapply (iwp_stepLang_terminator_singleton (threadWP env parShowcaseTermPost) parShowcaseTermPost (0 : Int)
     (psMainFrame locs (psBb 7) 1) .Enabled [] env
     { statements := [.Assign (.Local psMVal) (.Load (.Field (psDerefPair psMPtr) 1))],
       terminator := .Intrinsic (.Lock .Release) [.Load (.Local psMLid)] (.Local psMRet) (some (psBb 8)),
@@ -2245,7 +2173,7 @@ private theorem ps_main_bb7_term
       output_is .Stdout "" ∗ output_is .Stderr "")) ?_)
   · iintro ⟨Hlock1, Hown1, HtokD1, Hf1_1, Hrp1, Hlp1, Hval1, Hout1, Herr1⟩
     iapply (iwp_evalTerminator_intrinsic (by unfold Target.WidePtrWf IntType.align IntType.usizeTy; rfl)
-      (psParH env 0) parShowcaseTermPost (LeakPost := parShowcaseTermPost .MemoryLeak)
+      (threadWP env parShowcaseTermPost) parShowcaseTermPost (0 : Int)
       { stack := [psMainFrame locs (psBb 7) 1], state := .Enabled, unwind_payloads := [] }
       env (.Lock .Release) [.Load (.Local psMLid)] (.Local psMRet) (psBb 8) _
       (iprop(is_par_lock psLockN 0 (psLockInv env p γInit γDone) ∗
@@ -2257,8 +2185,7 @@ private theorem ps_main_bb7_term
         output_is .Stdout "" ∗ output_is .Stderr "")) ?_)
     {
     iintro ⟨Hlock2, Hown2, HtokD2, Hf1_2, Hrp2, Hlp2, Hval2, Hout2, Herr2⟩
-    ihave HlocR := ps_iwp_frame_emp (iwp_evalPlace_local (psParH env 0) NoErrPost
-      (LeakPost := parShowcaseTermPost .MemoryLeak)
+    ihave HlocR := ps_wpi_frame_emp (iwp_evalPlace_local (threadWP env parShowcaseTermPost) NoErrPost (0 : Int)
       { stack := [psMainFrame locs (psBb 7) 1], state := .Enabled, unwind_payloads := [] }
       env psMRet (psMainFrame locs (psBb 7) 1) unitTy retPtr rfl rfl rfl)
       iprop(_ ∗ _ ∗ _ ∗ _ ∗ _ ∗ _ ∗ _ ∗ _ ∗ _) $$
@@ -2272,7 +2199,7 @@ private theorem ps_main_bb7_term
       isplitl [Hval2]; · iexact Hval2
       isplitl [Hout2]; · iexact Hout2
       iexact Herr2
-    iapply iwp_itree_mono $$ HlocR
+    iapply ps_wpi_mono $$ HlocR
     intro ((rp, rty), th1); iintro ⟨%hrp, Hlock3, Hown3, HtokD3, Hf1_3, Hrp3, Hlp3, Hval3, Hout3, Herr3⟩
     injection hrp with hrpt hth1; injection hrpt with hrp_eq hrty_eq; subst hrp_eq hrty_eq hth1
     have hmap1 : SpecList.mapStateM ([.Load (.Local psMLid)] : SpecList ValueExpr)
@@ -2283,15 +2210,14 @@ private theorem ps_main_bb7_term
             Thread (BasicMem X86_64)).evalValueLang env (.Load (.Local psMLid)) >>= fun (a, th') => pure ([a], th')) := rfl
     dsimp only
     rw [hmap1]
-    iapply (iwp_itree_noErr_bind (lang_iHandler X86_64 (psParH env 0) (parShowcaseTermPost .MemoryLeak)) NoErrPost)
-    ihave Hld := (iwp_evalValue_load_local_noSafePtrs (psParH env 0) NoErrPost
-      (LeakPost := parShowcaseTermPost .MemoryLeak)
+    iapply (wpi_lang_noErr_bind (threadWP env parShowcaseTermPost) NoErrPost (0 : Int) ⊤ ⊤ ⊤)
+    ihave Hld := (iwp_evalValue_load_local_noSafePtrs (threadWP env parShowcaseTermPost) NoErrPost (0 : Int)
       { stack := [psMainFrame locs (psBb 7) 1], state := .Enabled, unwind_payloads := [] }
       env (psMainFrame locs (psBb 7) 1) psMLid psU32Ty lidPtr (.own 1) (.Int 0)
       rfl rfl rfl (by unfold Ty.Wf psU32Ty Ty.checkWf IntType.checkWf; rfl)
       (by unfold psU32Ty Ty.hasNoSafePtrs; rfl) :
       place_pts X86_64 env { ptr := lidPtr.widen none, aligned := true } (.own 1) (.Int 0) psU32Ty ⊢ _) $$ Hlp3
-    ihave HldF := iwp_itree_frame_r _ NoErrPost _ _ iprop(_ ∗ _ ∗ _ ∗ _ ∗ _ ∗ _ ∗ _ ∗ _) $$
+    ihave HldF := ps_wpi_frame_r iprop(_ ∗ _ ∗ _ ∗ _ ∗ _ ∗ _ ∗ _ ∗ _) $$
       [Hlock3 Hown3 HtokD3 Hf1_3 Hrp3 Hval3 Hout3 Herr3] Hld
     · isplitl [Hlock3]; · iexact Hlock3
       isplitl [Hown3]; · iexact Hown3
@@ -2301,15 +2227,12 @@ private theorem ps_main_bb7_term
       isplitl [Hval3]; · iexact Hval3
       isplitl [Hout3]; · iexact Hout3
       iexact Herr3
-    iapply iwp_itree_mono $$ HldF
+    iapply ps_wpi_mono $$ HldF
     intro ((lv, lty), th2); iintro ⟨⟨%hlv, _⟩, Hlock4, Hown4, HtokD4, Hf1_4, Hrp4, Hval4, Hout4, Herr4⟩
     injection hlv with hlvt hth2; injection hlvt with hlv_eq hlty_eq; subst hlv_eq hlty_eq hth2
     dsimp only [Bind.bind, ExceptT.bind, ExceptT.bindCont, ITree.pure, Pure.pure, ExceptT.pure, ITree.bind, Prod.fst, Prod.snd]
-    iapply ps_iwp_except_ret_ok
-    iapply (iwp_evalIntrinsic_lockRelease (psParH env 0) NoErrPost
-      (LeakPost := parShowcaseTermPost .MemoryLeak) _ env 0 psU32Ty _)
-    dsimp only [psParH]
-    iapply (ps_par_lockRelease_next env parShowcaseTermPost psLockN (0 : Int) 0
+    iapply ps_wpi_except_ret_ok
+    iapply (ps_par_lockRelease_next env parShowcaseTermPost psLockN (0 : Int) 0 psU32Ty
       { stack := [psMainFrame locs (psBb 7) 1], state := .Enabled, unwind_payloads := [] }
       { stack := [psMainFrame locs (psBb 8) 0], state := .Enabled, unwind_payloads := [] }
       (psBb 8) { ptr := retPtr.widen none, aligned := true }
@@ -2355,7 +2278,7 @@ private theorem ps_main_bb7_term
     iexact Herr
 
 private theorem ps_main_bb7_to_exit
-    [InvGS_gen .hasNoLC MiniRustParGF] [BasicMemGS X86_64 MiniRustParGF] [OutputGS MiniRustParGF]
+    [InvGS MiniRustParGF] [BasicMemGS X86_64 MiniRustParGF] [OutputGS MiniRustParGF]
     [ThreadStatusGS MiniRustParGF] [ParLockGS MiniRustParGF]
     (env : GlobalEnv (BasicMem X86_64)) (γInit γDone : GName)
     (retPtr pPtr lidPtr tidPtr valPtr p : psPtr)
@@ -2372,8 +2295,7 @@ private theorem ps_main_bb7_to_exit
       place_pts X86_64 env { ptr := lidPtr.widen none, aligned := true } (.own 1) (.Int 0) psU32Ty ∗
       place_pts_uninit X86_64 env { ptr := valPtr.widen none, aligned := true } (.own 1) psI32Ty ∗
       output_is .Stdout "" ∗ output_is .Stderr "" ⊢@{IProp MiniRustParGF}
-      par_thread_steps env (basicMem_iHandler X86_64 (parShowcaseTermPost .MemoryLeak))
-        parShowcaseTermPost (0 : Int) th := by
+      threadWP env parShowcaseTermPost (0 : Int) th := by
   intro locs th
   iintro ⟨Hown, Hdisj, HtokI0, Hlock, Hpib4, Hrp, Hp, Hlp, Hvu, Hout, Herr⟩
   have hinv_eq : psLockInv env p γInit γDone ⊢@{IProp MiniRustParGF}
@@ -2383,7 +2305,7 @@ private theorem ps_main_bb7_to_exit
   ihave Hdisj' := hinv_eq $$ Hdisj
   icases Hdisj' with (⟨HtokI1, _⟩ | ⟨HtokD, Hf1⟩)
   · iapply ps_par_step_fold_lang
-    iapply fupd_iwp_itree
+    iapply fupd_wpi
     have hf : (▷ token (GF := MiniRustParGF) γInit) ⊢@{IProp MiniRustParGF} |={⊤}=> token γInit := by
       iintro >H; imodintro; iexact H
     ihave HtokI0' := hf $$ HtokI0
@@ -2397,7 +2319,7 @@ private theorem ps_main_bb7_to_exit
         { statements := [.Assign (.Local psMVal) (.Load (.Field (psDerefPair psMPtr) 1))],
           terminator := .Intrinsic (.Lock .Release) [.Load (.Local psMLid)] (.Local psMRet) (some (psBb 8)),
           kind := .Regular } := rfl
-    iapply (iwp_stepLang_stmt_singleton (psParH env 0) parShowcaseTermPost
+    iapply (iwp_stepLang_stmt_singleton (threadWP env parShowcaseTermPost) parShowcaseTermPost (0 : Int)
       (psMainFrame locs (psBb 7) 0) .Enabled [] env _
       (.Assign (.Local psMVal) (.Load (.Field (psDerefPair psMPtr) 1))) hblk7 rfl rfl _
       (iprop(is_par_lock psLockN 0 (psLockInv env p γInit γDone) ∗ ptr_inbounds_alive X86_64 p 4 .discard ∗
@@ -2409,7 +2331,7 @@ private theorem ps_main_bb7_to_exit
         place_pts_uninit X86_64 env { ptr := valPtr.widen none, aligned := true } (.own 1) psI32Ty ∗
         output_is .Stdout "" ∗ output_is .Stderr "")) ?_)
     · iintro ⟨Hlock', Hpib4', Hown', HtokD', Hf1', Hrp', Hp', Hlp', Hvu', Hout', Herr'⟩
-      iapply (iwp_evalStatement_assign (psParH env 0) NoErrPost (LeakPost := parShowcaseTermPost .MemoryLeak)
+      iapply (iwp_evalStatement_assign (threadWP env parShowcaseTermPost) NoErrPost (0 : Int)
         { stack := [psMainFrame locs (psBb 7) 0], state := .Enabled, unwind_payloads := [] }
         env (.Local psMVal) (.Load (.Field (psDerefPair psMPtr) 1)) _
         (iprop(is_par_lock psLockN 0 (psLockInv env p γInit γDone) ∗ ptr_inbounds_alive X86_64 p 4 .discard ∗
@@ -2422,8 +2344,7 @@ private theorem ps_main_bb7_to_exit
           output_is .Stdout "" ∗ output_is .Stderr "")) ?_)
       {
       iintro ⟨Hlock2, Hpib4_2, Hown2, HtokD2, Hf1_2, Hrp2, Hp2, Hlp2, Hvu2, Hout2, Herr2⟩
-      ihave HdstF := ps_iwp_frame_emp (iwp_evalPlace_local (psParH env 0) NoErrPost
-        (LeakPost := parShowcaseTermPost .MemoryLeak)
+      ihave HdstF := ps_wpi_frame_emp (iwp_evalPlace_local (threadWP env parShowcaseTermPost) NoErrPost (0 : Int)
         { stack := [psMainFrame locs (psBb 7) 0], state := .Enabled, unwind_payloads := [] }
         env psMVal (psMainFrame locs (psBb 7) 0) psI32Ty valPtr rfl rfl rfl)
         iprop(_ ∗ _ ∗ _ ∗ _ ∗ _ ∗ _ ∗ _ ∗ _ ∗ _ ∗ _ ∗ _) $$
@@ -2439,26 +2360,26 @@ private theorem ps_main_bb7_to_exit
         isplitl [Hvu2]; · iexact Hvu2
         isplitl [Hout2]; · iexact Hout2
         iexact Herr2
-      iapply iwp_itree_mono $$ HdstF
+      iapply ps_wpi_mono $$ HdstF
       intro ((pl, ty_d), th1); iintro ⟨%hpl, Hlock3, Hpib4_3, Hown3, HtokD3, Hf1_3, Hrp3, Hp3, Hlp3, Hvu3, Hout3, Herr3⟩
       injection hpl with hplt hth1; injection hplt with hpl_eq htyd_eq; subst hpl_eq htyd_eq hth1
-      ihave Hsrc : iwp_itree (lang_iHandler X86_64 (psParH env 0) (parShowcaseTermPost .MemoryLeak)) NoErrPost
+      ihave Hsrc : WPi (embedLangStep (0 : Int)
           (({ stack := [psMainFrame locs (psBb 7) 0], state := .Enabled, unwind_payloads := [] } :
-              Thread (BasicMem X86_64)).evalValueLang env (.Load (.Field (psDerefPair psMPtr) 1))).run
-          (fun res => iprop(⌜res = ((.Int 42, psI32Ty),
+              Thread (BasicMem X86_64)).evalValueLang env (.Load (.Field (psDerefPair psMPtr) 1))).run) @>
+          langH X86_64 (threadWP env parShowcaseTermPost) NoErrPost; ⊤
+          {{ res, ⌜res = ((.Int 42, psI32Ty),
               { stack := [psMainFrame locs (psBb 7) 0], state := .Enabled, unwind_payloads := [] })⌝ ∗
             place_pts X86_64 env (psPlace (psField1Ptr p)) (.own 1) (.Int 42) psI32Ty ∗
-            place_pts X86_64 env { ptr := pPtr.widen none, aligned := true } (.own 1) (.Ptr (p.widen none)) psRawPtrTy)) $$
+            place_pts X86_64 env { ptr := pPtr.widen none, aligned := true } (.own 1) (.Ptr (p.widen none)) psRawPtrTy }} $$
           [Hpib4_3 Hp3 Hf1_3]
-      · iapply (iwp_evalValue_load_noSafePtrs (psParH env 0) NoErrPost (LeakPost := parShowcaseTermPost .MemoryLeak)
+      · iapply (iwp_evalValue_load_noSafePtrs (threadWP env parShowcaseTermPost) NoErrPost (0 : Int)
           { stack := [psMainFrame locs (psBb 7) 0], state := .Enabled, unwind_payloads := [] }
           env (.Field (psDerefPair psMPtr) 1) _
           (iprop(ptr_inbounds_alive X86_64 p 4 .discard ∗
             place_pts X86_64 env { ptr := pPtr.widen none, aligned := true } (.own 1) (.Ptr (p.widen none)) psRawPtrTy ∗
             place_pts X86_64 env (psPlace (psField1Ptr p)) (.own 1) (.Int 42) psI32Ty)) ?_)
         · iintro ⟨Hpib4_4, Hp4, Hf1_4⟩
-          ihave Hfld := (ps_evalPlace_deref_field (psParH env 0) NoErrPost
-            (LeakPost := parShowcaseTermPost .MemoryLeak)
+          ihave Hfld := (ps_evalPlace_deref_field (threadWP env parShowcaseTermPost) NoErrPost (0 : Int)
             { stack := [psMainFrame locs (psBb 7) 0], state := .Enabled, unwind_payloads := [] }
             env (psMainFrame locs (psBb 7) 0) psMPtr pPtr p (.own 1) 1 ⟨4⟩ psI32Ty
             rfl rfl rfl rfl (by unfold Ty.Wf psRawPtrTy Ty.checkWf PtrType.checkWf; rfl) hal_p
@@ -2466,8 +2387,8 @@ private theorem ps_main_bb7_to_exit
           · isplitl [Hpib4_4]; · rw [show Size.bytes ⟨4⟩ = (4 : Int) from rfl]; iexact Hpib4_4
             rw [show psPlace pPtr = { ptr := pPtr.widen none, aligned := true } by simp [psPlace]]
             iexact Hp4
-          ihave HfldF := iwp_itree_frame_r _ NoErrPost _ _ _ $$ Hf1_4 Hfld
-          iapply iwp_itree_mono $$ HfldF
+          ihave HfldF := ps_wpi_frame_r _ $$ Hf1_4 Hfld
+          iapply ps_wpi_mono $$ HfldF
           intro ((fp, fty), th2); iintro ⟨⟨%hfp, _, Hp4'⟩, Hf1_4'⟩
           injection hfp with hfpt hth2; injection hfpt with hfp_eq hfty_eq; subst hfp_eq hfty_eq hth2
           iexists (.own 1), (.Int 42)
@@ -2486,7 +2407,7 @@ private theorem ps_main_bb7_to_exit
         · isplitl [Hpib4_3]; · iexact Hpib4_3
           isplitl [Hp3]; · iexact Hp3
           iexact Hf1_3
-      ihave HsrcF := iwp_itree_frame_r _ NoErrPost _ _
+      ihave HsrcF := ps_wpi_frame_r
         iprop(_ ∗ _ ∗ _ ∗ _ ∗ _ ∗ _ ∗ _ ∗ _) $$
         [Hlock3 Hown3 HtokD3 Hrp3 Hlp3 Hvu3 Hout3 Herr3] Hsrc
       · isplitl [Hlock3]; · iexact Hlock3
@@ -2497,7 +2418,7 @@ private theorem ps_main_bb7_to_exit
         isplitl [Hvu3]; · iexact Hvu3
         isplitl [Hout3]; · iexact Hout3
         iexact Herr3
-      iapply iwp_itree_mono $$ HsrcF
+      iapply ps_wpi_mono $$ HsrcF
       intro ((v, ty_s), th2); iintro ⟨⟨%hv, Hf1_4, _⟩, Hlock4, Hown4, HtokD4, Hrp4, Hlp4, Hvu4, Hout4, Herr4⟩
       injection hv with hvt hth2; injection hvt with hv_eq htys_eq; subst hv_eq htys_eq hth2
       isplitr; · ipureintro; refine ⟨rfl, by unfold Target.WidePtrWf IntType.align IntType.usizeTy; rfl, by unfold Ty.Wf psI32Ty Ty.checkWf IntType.checkWf; rfl⟩
@@ -2506,7 +2427,6 @@ private theorem ps_main_bb7_to_exit
       iintro Hval42
       iexists []; iexists (psMainFrame locs (psBb 7) 0)
       isplitr; · ipureintro; rfl
-      iapply ps_step_fupd_intro
       dsimp only [List.nil_append]
       rw [show (0 : Int) + 1 = 1 from rfl]
       iapply (ps_main_bb7_term env γInit γDone retPtr pPtr lidPtr tidPtr valPtr p hstdout)
@@ -2544,7 +2464,7 @@ private theorem ps_main_bb7_to_exit
       iexact Herr
 
 private theorem ps_main_bb6_to_exit
-    [InvGS_gen .hasNoLC MiniRustParGF] [BasicMemGS X86_64 MiniRustParGF] [OutputGS MiniRustParGF]
+    [InvGS MiniRustParGF] [BasicMemGS X86_64 MiniRustParGF] [OutputGS MiniRustParGF]
     [ThreadStatusGS MiniRustParGF] [ParLockGS MiniRustParGF]
     (env : GlobalEnv (BasicMem X86_64)) (γInit γDone : GName)
     (retPtr pPtr lidPtr tidPtr valPtr p : psPtr)
@@ -2562,20 +2482,18 @@ private theorem ps_main_bb6_to_exit
       place_pts X86_64 env { ptr := lidPtr.widen none, aligned := true } (.own 1) (.Int 0) psU32Ty ∗
       place_pts_uninit X86_64 env { ptr := valPtr.widen none, aligned := true } (.own 1) psI32Ty ∗
       output_is .Stdout "" ∗ output_is .Stderr "" ⊢@{IProp MiniRustParGF}
-      par_thread_steps env (basicMem_iHandler X86_64 (parShowcaseTermPost .MemoryLeak))
-        parShowcaseTermPost (0 : Int) th := by
+      threadWP env parShowcaseTermPost (0 : Int) th := by
   intro locs th
   iintro ⟨HtokI, Hrp, Hlock, Hpib4, Hp, Hlp, Hvu, Hout, Herr⟩
   iapply ps_par_step_fold_lang
-  iapply fupd_iwp_itree
+  iapply fupd_wpi
   imod HtokI with HtokI
   imodintro
   have hblk6 : psMainFn.blocks.get (psBb 6) = some
       { statements := [],
         terminator := .Intrinsic (.Lock .Acquire) [.Load (.Local psMLid)] (.Local psMRet) (some (psBb 7)),
         kind := .Regular } := rfl
-  iapply (iwp_stepLang_terminator_singleton (psParH env 0) parShowcaseTermPost
-    (LeakPost := parShowcaseTermPost .MemoryLeak)
+  iapply (iwp_stepLang_terminator_singleton (threadWP env parShowcaseTermPost) parShowcaseTermPost (0 : Int)
     (psMainFrame locs (psBb 6) 0) .Enabled [] env
     { statements := [],
       terminator := .Intrinsic (.Lock .Acquire) [.Load (.Local psMLid)] (.Local psMRet) (some (psBb 7)),
@@ -2589,7 +2507,7 @@ private theorem ps_main_bb6_to_exit
       output_is .Stdout "" ∗ output_is .Stderr "")) ?_)
   · iintro ⟨HtokI1, Hrp1, Hlock1, Hpib4_1, Hp1, Hlp1, Hvu1, Hout1, Herr1⟩
     iapply (iwp_evalTerminator_intrinsic (by unfold Target.WidePtrWf IntType.align IntType.usizeTy; rfl)
-      (psParH env 0) parShowcaseTermPost (LeakPost := parShowcaseTermPost .MemoryLeak)
+      (threadWP env parShowcaseTermPost) parShowcaseTermPost (0 : Int)
       { stack := [psMainFrame locs (psBb 6) 0], state := .Enabled, unwind_payloads := [] }
       env (.Lock .Acquire) [.Load (.Local psMLid)] (.Local psMRet) (psBb 7) _
       (iprop(▷ token (GF := MiniRustParGF) γInit ∗
@@ -2601,8 +2519,7 @@ private theorem ps_main_bb6_to_exit
         output_is .Stdout "" ∗ output_is .Stderr "")) ?_)
     {
     iintro ⟨HtokI2, Hrp2, Hlock2, Hpib4_2, Hp2, Hlp2, Hvu2, Hout2, Herr2⟩
-    ihave HlocR := ps_iwp_frame_emp (iwp_evalPlace_local (psParH env 0) NoErrPost
-      (LeakPost := parShowcaseTermPost .MemoryLeak)
+    ihave HlocR := ps_wpi_frame_emp (iwp_evalPlace_local (threadWP env parShowcaseTermPost) NoErrPost (0 : Int)
       { stack := [psMainFrame locs (psBb 6) 0], state := .Enabled, unwind_payloads := [] }
       env psMRet (psMainFrame locs (psBb 6) 0) unitTy retPtr rfl rfl rfl)
       iprop(_ ∗ _ ∗ _ ∗ _ ∗ _ ∗ _ ∗ _ ∗ _ ∗ _) $$
@@ -2616,7 +2533,7 @@ private theorem ps_main_bb6_to_exit
       isplitl [Hvu2]; · iexact Hvu2
       isplitl [Hout2]; · iexact Hout2
       iexact Herr2
-    iapply iwp_itree_mono $$ HlocR
+    iapply ps_wpi_mono $$ HlocR
     intro ((rp, rty), th1); iintro ⟨%hrp, HtokI3, Hrp3, Hlock3, Hpib4_3, Hp3, Hlp3, Hvu3, Hout3, Herr3⟩
     injection hrp with hrpt hth1; injection hrpt with hrp_eq hrty_eq; subst hrp_eq hrty_eq hth1
     have hmap1 : SpecList.mapStateM ([.Load (.Local psMLid)] : SpecList ValueExpr)
@@ -2627,15 +2544,14 @@ private theorem ps_main_bb6_to_exit
             Thread (BasicMem X86_64)).evalValueLang env (.Load (.Local psMLid)) >>= fun (a, th') => pure ([a], th')) := rfl
     dsimp only
     rw [hmap1]
-    iapply (iwp_itree_noErr_bind (lang_iHandler X86_64 (psParH env 0) (parShowcaseTermPost .MemoryLeak)) NoErrPost)
-    ihave Hld := (iwp_evalValue_load_local_noSafePtrs (psParH env 0) NoErrPost
-      (LeakPost := parShowcaseTermPost .MemoryLeak)
+    iapply (wpi_lang_noErr_bind (threadWP env parShowcaseTermPost) NoErrPost (0 : Int) ⊤ ⊤ ⊤)
+    ihave Hld := (iwp_evalValue_load_local_noSafePtrs (threadWP env parShowcaseTermPost) NoErrPost (0 : Int)
       { stack := [psMainFrame locs (psBb 6) 0], state := .Enabled, unwind_payloads := [] }
       env (psMainFrame locs (psBb 6) 0) psMLid psU32Ty lidPtr (.own 1) (.Int 0)
       rfl rfl rfl (by unfold Ty.Wf psU32Ty Ty.checkWf IntType.checkWf; rfl)
       (by unfold psU32Ty Ty.hasNoSafePtrs; rfl) :
       place_pts X86_64 env { ptr := lidPtr.widen none, aligned := true } (.own 1) (.Int 0) psU32Ty ⊢ _) $$ Hlp3
-    ihave HldF := iwp_itree_frame_r _ NoErrPost _ _ iprop(_ ∗ _ ∗ _ ∗ _ ∗ _ ∗ _ ∗ _ ∗ _) $$
+    ihave HldF := ps_wpi_frame_r iprop(_ ∗ _ ∗ _ ∗ _ ∗ _ ∗ _ ∗ _ ∗ _) $$
       [HtokI3 Hrp3 Hlock3 Hpib4_3 Hp3 Hvu3 Hout3 Herr3] Hld
     · isplitl [HtokI3]; · iexact HtokI3
       isplitl [Hrp3]; · iexact Hrp3
@@ -2645,15 +2561,12 @@ private theorem ps_main_bb6_to_exit
       isplitl [Hvu3]; · iexact Hvu3
       isplitl [Hout3]; · iexact Hout3
       iexact Herr3
-    iapply iwp_itree_mono $$ HldF
+    iapply ps_wpi_mono $$ HldF
     intro ((lv, lty), th2); iintro ⟨⟨%hlv, Hlp4⟩, HtokI4, Hrp4, #Hlock4, Hpib4_4, Hp4, Hvu4, Hout4, Herr4⟩
     injection hlv with hlvt hth2; injection hlvt with hlv_eq hlty_eq; subst hlv_eq hlty_eq hth2
     dsimp only [Bind.bind, ExceptT.bind, ExceptT.bindCont, ITree.pure, Pure.pure, ExceptT.pure, ITree.bind, Prod.fst, Prod.snd]
-    iapply ps_iwp_except_ret_ok
-    iapply (iwp_evalIntrinsic_lockAcquire (psParH env 0) NoErrPost
-      (LeakPost := parShowcaseTermPost .MemoryLeak) _ env 0 psU32Ty _)
-    dsimp only [psParH]
-    iapply (ps_par_lockAcquire_next env parShowcaseTermPost psLockN (0 : Int) 0
+    iapply ps_wpi_except_ret_ok
+    iapply (ps_par_lockAcquire_next env parShowcaseTermPost psLockN (0 : Int) 0 psU32Ty
       { stack := [psMainFrame locs (psBb 6) 0], state := .Enabled, unwind_payloads := [] }
       { stack := [psMainFrame locs (psBb 7) 0], state := .Enabled, unwind_payloads := [] }
       (psBb 7) { ptr := retPtr.widen none, aligned := true }
@@ -2664,7 +2577,7 @@ private theorem ps_main_bb6_to_exit
         place_pts X86_64 env { ptr := lidPtr.widen none, aligned := true } (.own 1) (.Int 0) psU32Ty ∗
         place_pts_uninit X86_64 env { ptr := valPtr.widen none, aligned := true } (.own 1) psI32Ty ∗
         output_is .Stdout "" ∗ output_is .Stderr ""))
-      rfl (Int.le_refl 0) rfl rfl
+      ps_deadlock_ok rfl (Int.le_refl 0) rfl rfl
       (by
         iintro ⟨Hown5, HR5, Hrp5, HtokI5, Hlock5, Hpib4_5, Hp5, Hlp5, Hvu5, Hout5, Herr5⟩
         iapply (ps_main_bb7_to_exit env γInit γDone retPtr pPtr lidPtr tidPtr valPtr p hal_p hinb_p4 hstdout)
@@ -2710,7 +2623,7 @@ private theorem ps_main_bb6_to_exit
     iexact Herr
 
 private theorem ps_main_bb5_to_exit
-    [InvGS_gen .hasNoLC MiniRustParGF] [BasicMemGS X86_64 MiniRustParGF] [OutputGS MiniRustParGF]
+    [InvGS MiniRustParGF] [BasicMemGS X86_64 MiniRustParGF] [OutputGS MiniRustParGF]
     [ThreadStatusGS MiniRustParGF] [ParLockGS MiniRustParGF]
     (env : GlobalEnv (BasicMem X86_64)) (γ : GName × GName) (γInit γDone : GName)
     (retPtr pPtr lidPtr tidPtr valPtr p : psPtr)
@@ -2729,16 +2642,14 @@ private theorem ps_main_bb5_to_exit
       place_pts X86_64 env { ptr := tidPtr.widen none, aligned := true } (.own 1) (.Int 1) psU32Ty ∗
       place_pts_uninit X86_64 env { ptr := valPtr.widen none, aligned := true } (.own 1) psI32Ty ∗
       output_is .Stdout "" ∗ output_is .Stderr "" ⊢@{IProp MiniRustParGF}
-      par_thread_steps env (basicMem_iHandler X86_64 (parShowcaseTermPost .MemoryLeak))
-        parShowcaseTermPost (0 : Int) th := by
+      threadWP env parShowcaseTermPost (0 : Int) th := by
   intro locs th
   iintro ⟨Hjh, Hrp, Hlock, Hpib4, Hp, Hlp, Htp, Hvu, Hout, Herr⟩
   iapply ps_par_step_fold_lang
   have hblk5 : psMainFn.blocks.get (psBb 5) = some
       { statements := [], terminator := .Intrinsic .Join [.Load (.Local psMTid)] (.Local psMRet) (some (psBb 6)),
         kind := .Regular } := rfl
-  iapply (iwp_stepLang_terminator_singleton (psParH env 0) parShowcaseTermPost
-    (LeakPost := parShowcaseTermPost .MemoryLeak)
+  iapply (iwp_stepLang_terminator_singleton (threadWP env parShowcaseTermPost) parShowcaseTermPost (0 : Int)
     (psMainFrame locs (psBb 5) 0) .Enabled [] env
     { statements := [], terminator := .Intrinsic .Join [.Load (.Local psMTid)] (.Local psMRet) (some (psBb 6)),
       kind := .Regular } hblk5 rfl _
@@ -2752,7 +2663,7 @@ private theorem ps_main_bb5_to_exit
       output_is .Stdout "" ∗ output_is .Stderr "")) ?_)
   · iintro ⟨Hjh1, Hrp1, Hlock1, Hpib4_1, Hp1, Hlp1, Htp1, Hvu1, Hout1, Herr1⟩
     iapply (iwp_evalTerminator_intrinsic (by unfold Target.WidePtrWf IntType.align IntType.usizeTy; rfl)
-      (psParH env 0) parShowcaseTermPost (LeakPost := parShowcaseTermPost .MemoryLeak)
+      (threadWP env parShowcaseTermPost) parShowcaseTermPost (0 : Int)
       { stack := [psMainFrame locs (psBb 5) 0], state := .Enabled, unwind_payloads := [] }
       env .Join [.Load (.Local psMTid)] (.Local psMRet) (psBb 6) _
       (iprop(join_handle psJoinN γ (1 : Int) (token (GF := MiniRustParGF) γInit) ∗
@@ -2765,8 +2676,7 @@ private theorem ps_main_bb5_to_exit
         output_is .Stdout "" ∗ output_is .Stderr "")) ?_)
     {
     iintro ⟨Hjh2, Hrp2, Hlock2, Hpib4_2, Hp2, Hlp2, Htp2, Hvu2, Hout2, Herr2⟩
-    ihave HlocR := ps_iwp_frame_emp (iwp_evalPlace_local (psParH env 0) NoErrPost
-      (LeakPost := parShowcaseTermPost .MemoryLeak)
+    ihave HlocR := ps_wpi_frame_emp (iwp_evalPlace_local (threadWP env parShowcaseTermPost) NoErrPost (0 : Int)
       { stack := [psMainFrame locs (psBb 5) 0], state := .Enabled, unwind_payloads := [] }
       env psMRet (psMainFrame locs (psBb 5) 0) unitTy retPtr rfl rfl rfl)
       iprop(_ ∗ _ ∗ _ ∗ _ ∗ _ ∗ _ ∗ _ ∗ _ ∗ _ ∗ _) $$
@@ -2781,7 +2691,7 @@ private theorem ps_main_bb5_to_exit
       isplitl [Hvu2]; · iexact Hvu2
       isplitl [Hout2]; · iexact Hout2
       iexact Herr2
-    iapply iwp_itree_mono $$ HlocR
+    iapply ps_wpi_mono $$ HlocR
     intro ((rp, rty), th1); iintro ⟨%hrp, Hjh3, Hrp3, Hlock3, Hpib4_3, Hp3, Hlp3, Htp3, Hvu3, Hout3, Herr3⟩
     injection hrp with hrpt hth1; injection hrpt with hrp_eq hrty_eq; subst hrp_eq hrty_eq hth1
     have hmap1 : SpecList.mapStateM ([.Load (.Local psMTid)] : SpecList ValueExpr)
@@ -2792,15 +2702,14 @@ private theorem ps_main_bb5_to_exit
             Thread (BasicMem X86_64)).evalValueLang env (.Load (.Local psMTid)) >>= fun (a, th') => pure ([a], th')) := rfl
     dsimp only
     rw [hmap1]
-    iapply (iwp_itree_noErr_bind (lang_iHandler X86_64 (psParH env 0) (parShowcaseTermPost .MemoryLeak)) NoErrPost)
-    ihave Hld := (iwp_evalValue_load_local_noSafePtrs (psParH env 0) NoErrPost
-      (LeakPost := parShowcaseTermPost .MemoryLeak)
+    iapply (wpi_lang_noErr_bind (threadWP env parShowcaseTermPost) NoErrPost (0 : Int) ⊤ ⊤ ⊤)
+    ihave Hld := (iwp_evalValue_load_local_noSafePtrs (threadWP env parShowcaseTermPost) NoErrPost (0 : Int)
       { stack := [psMainFrame locs (psBb 5) 0], state := .Enabled, unwind_payloads := [] }
       env (psMainFrame locs (psBb 5) 0) psMTid psU32Ty tidPtr (.own 1) (.Int 1)
       rfl rfl rfl (by unfold Ty.Wf psU32Ty Ty.checkWf IntType.checkWf; rfl)
       (by unfold psU32Ty Ty.hasNoSafePtrs; rfl) :
       place_pts X86_64 env { ptr := tidPtr.widen none, aligned := true } (.own 1) (.Int 1) psU32Ty ⊢ _) $$ Htp3
-    ihave HldF := iwp_itree_frame_r _ NoErrPost _ _ iprop(_ ∗ _ ∗ _ ∗ _ ∗ _ ∗ _ ∗ _ ∗ _ ∗ _) $$
+    ihave HldF := ps_wpi_frame_r iprop(_ ∗ _ ∗ _ ∗ _ ∗ _ ∗ _ ∗ _ ∗ _ ∗ _) $$
       [Hjh3 Hrp3 Hlock3 Hpib4_3 Hp3 Hlp3 Hvu3 Hout3 Herr3] Hld
     · isplitl [Hjh3]; · iexact Hjh3
       isplitl [Hrp3]; · iexact Hrp3
@@ -2811,15 +2720,12 @@ private theorem ps_main_bb5_to_exit
       isplitl [Hvu3]; · iexact Hvu3
       isplitl [Hout3]; · iexact Hout3
       iexact Herr3
-    iapply iwp_itree_mono $$ HldF
+    iapply ps_wpi_mono $$ HldF
     intro ((tv, tty), th2); iintro ⟨⟨%htv, _⟩, Hjh4, Hrp4, Hlock4, Hpib4_4, Hp4, Hlp4, Hvu4, Hout4, Herr4⟩
     injection htv with htvt hth2; injection htvt with htv_eq htty_eq; subst htv_eq htty_eq hth2
     dsimp only [Bind.bind, ExceptT.bind, ExceptT.bindCont, ITree.pure, Pure.pure, ExceptT.pure, ITree.bind, Prod.fst, Prod.snd]
-    iapply ps_iwp_except_ret_ok
-    iapply (iwp_evalIntrinsic_join (psParH env 0) NoErrPost
-      (LeakPost := parShowcaseTermPost .MemoryLeak) _ env 1 psU32Ty _)
-    dsimp only [psParH]
-    iapply (ps_par_join_next env parShowcaseTermPost psJoinN γ (0 : Int) 1
+    iapply ps_wpi_except_ret_ok
+    iapply (ps_par_join_next env parShowcaseTermPost psJoinN γ (0 : Int) 1 psU32Ty
       { stack := [psMainFrame locs (psBb 5) 0], state := .Enabled, unwind_payloads := [] }
       { stack := [psMainFrame locs (psBb 6) 0], state := .Enabled, unwind_payloads := [] }
       (psBb 6) { ptr := retPtr.widen none, aligned := true } (token (GF := MiniRustParGF) γInit)
@@ -2828,7 +2734,7 @@ private theorem ps_main_bb5_to_exit
         place_pts X86_64 env { ptr := lidPtr.widen none, aligned := true } (.own 1) (.Int 0) psU32Ty ∗
         place_pts_uninit X86_64 env { ptr := valPtr.widen none, aligned := true } (.own 1) psI32Ty ∗
         output_is .Stdout "" ∗ output_is .Stderr ""))
-      rfl rfl rfl
+      ps_deadlock_ok rfl rfl rfl
       (by
         iintro ⟨HtokI5, Hrp5, Hlock5, Hpib4_5, Hp5, Hlp5, Hvu5, Hout5, Herr5⟩
         iapply (ps_main_bb6_to_exit env γInit γDone retPtr pPtr lidPtr tidPtr valPtr p hal_p hinb_p4 hstdout)
@@ -2873,7 +2779,7 @@ private theorem ps_main_bb5_to_exit
     iexact Herr
 
 private theorem ps_main_bb4_to_exit
-    [InvGS_gen .hasNoLC MiniRustParGF] [BasicMemGS X86_64 MiniRustParGF] [OutputGS MiniRustParGF]
+    [InvGS MiniRustParGF] [BasicMemGS X86_64 MiniRustParGF] [OutputGS MiniRustParGF]
     [ThreadStatusGS MiniRustParGF] [ParLockGS MiniRustParGF]
     (env : GlobalEnv (BasicMem X86_64)) (γ : GName × GName) (γInit γDone : GName)
     (retPtr pPtr lidPtr tidPtr valPtr p : psPtr)
@@ -2892,16 +2798,14 @@ private theorem ps_main_bb4_to_exit
       place_pts X86_64 env { ptr := tidPtr.widen none, aligned := true } (.own 1) (.Int 1) psU32Ty ∗
       place_pts_uninit X86_64 env { ptr := valPtr.widen none, aligned := true } (.own 1) psI32Ty ∗
       output_is .Stdout "" ∗ output_is .Stderr "" ⊢@{IProp MiniRustParGF}
-      par_thread_steps env (basicMem_iHandler X86_64 (parShowcaseTermPost .MemoryLeak))
-        parShowcaseTermPost (0 : Int) th := by
+      threadWP env parShowcaseTermPost (0 : Int) th := by
   intro locs th
   iintro ⟨Hown, HR, Hjh, Hrp, Hlock, Hpib4, Hp, Hlp, Htp, Hvu, Hout, Herr⟩
   iapply ps_par_step_fold_lang
   have hblk4 : psMainFn.blocks.get (psBb 4) = some
       { statements := [], terminator := .Intrinsic (.Lock .Release) [.Load (.Local psMLid)] (.Local psMRet) (some (psBb 5)),
         kind := .Regular } := rfl
-  iapply (iwp_stepLang_terminator_singleton (psParH env 0) parShowcaseTermPost
-    (LeakPost := parShowcaseTermPost .MemoryLeak)
+  iapply (iwp_stepLang_terminator_singleton (threadWP env parShowcaseTermPost) parShowcaseTermPost (0 : Int)
     (psMainFrame locs (psBb 4) 0) .Enabled [] env
     { statements := [], terminator := .Intrinsic (.Lock .Release) [.Load (.Local psMLid)] (.Local psMRet) (some (psBb 5)),
       kind := .Regular } hblk4 rfl _
@@ -2916,7 +2820,7 @@ private theorem ps_main_bb4_to_exit
       output_is .Stdout "" ∗ output_is .Stderr "")) ?_)
   · iintro ⟨Hown1, HR1, Hjh1, Hrp1, Hlock1, Hpib4_1, Hp1, Hlp1, Htp1, Hvu1, Hout1, Herr1⟩
     iapply (iwp_evalTerminator_intrinsic (by unfold Target.WidePtrWf IntType.align IntType.usizeTy; rfl)
-      (psParH env 0) parShowcaseTermPost (LeakPost := parShowcaseTermPost .MemoryLeak)
+      (threadWP env parShowcaseTermPost) parShowcaseTermPost (0 : Int)
       { stack := [psMainFrame locs (psBb 4) 0], state := .Enabled, unwind_payloads := [] }
       env (.Lock .Release) [.Load (.Local psMLid)] (.Local psMRet) (psBb 5) _
       (iprop(par_lock_owner 0 (0 : Int) ∗ psLockInv env p γInit γDone ∗
@@ -2930,8 +2834,7 @@ private theorem ps_main_bb4_to_exit
         output_is .Stdout "" ∗ output_is .Stderr "")) ?_)
     {
     iintro ⟨Hown2, HR2, Hjh2, Hrp2, Hlock2, Hpib4_2, Hp2, Hlp2, Htp2, Hvu2, Hout2, Herr2⟩
-    ihave HlocR := ps_iwp_frame_emp (iwp_evalPlace_local (psParH env 0) NoErrPost
-      (LeakPost := parShowcaseTermPost .MemoryLeak)
+    ihave HlocR := ps_wpi_frame_emp (iwp_evalPlace_local (threadWP env parShowcaseTermPost) NoErrPost (0 : Int)
       { stack := [psMainFrame locs (psBb 4) 0], state := .Enabled, unwind_payloads := [] }
       env psMRet (psMainFrame locs (psBb 4) 0) unitTy retPtr rfl rfl rfl)
       iprop(_ ∗ _ ∗ _ ∗ _ ∗ _ ∗ _ ∗ _ ∗ _ ∗ _ ∗ _ ∗ _ ∗ _) $$
@@ -2948,7 +2851,7 @@ private theorem ps_main_bb4_to_exit
       isplitl [Hvu2]; · iexact Hvu2
       isplitl [Hout2]; · iexact Hout2
       iexact Herr2
-    iapply iwp_itree_mono $$ HlocR
+    iapply ps_wpi_mono $$ HlocR
     intro ((rp, rty), th1); iintro ⟨%hrp, Hown3, HR3, Hjh3, Hrp3, Hlock3, Hpib4_3, Hp3, Hlp3, Htp3, Hvu3, Hout3, Herr3⟩
     injection hrp with hrpt hth1; injection hrpt with hrp_eq hrty_eq; subst hrp_eq hrty_eq hth1
     have hmap1 : SpecList.mapStateM ([.Load (.Local psMLid)] : SpecList ValueExpr)
@@ -2959,15 +2862,14 @@ private theorem ps_main_bb4_to_exit
             Thread (BasicMem X86_64)).evalValueLang env (.Load (.Local psMLid)) >>= fun (a, th') => pure ([a], th')) := rfl
     dsimp only
     rw [hmap1]
-    iapply (iwp_itree_noErr_bind (lang_iHandler X86_64 (psParH env 0) (parShowcaseTermPost .MemoryLeak)) NoErrPost)
-    ihave Hld := (iwp_evalValue_load_local_noSafePtrs (psParH env 0) NoErrPost
-      (LeakPost := parShowcaseTermPost .MemoryLeak)
+    iapply (wpi_lang_noErr_bind (threadWP env parShowcaseTermPost) NoErrPost (0 : Int) ⊤ ⊤ ⊤)
+    ihave Hld := (iwp_evalValue_load_local_noSafePtrs (threadWP env parShowcaseTermPost) NoErrPost (0 : Int)
       { stack := [psMainFrame locs (psBb 4) 0], state := .Enabled, unwind_payloads := [] }
       env (psMainFrame locs (psBb 4) 0) psMLid psU32Ty lidPtr (.own 1) (.Int 0)
       rfl rfl rfl (by unfold Ty.Wf psU32Ty Ty.checkWf IntType.checkWf; rfl)
       (by unfold psU32Ty Ty.hasNoSafePtrs; rfl) :
       place_pts X86_64 env { ptr := lidPtr.widen none, aligned := true } (.own 1) (.Int 0) psU32Ty ⊢ _) $$ Hlp3
-    ihave HldF := iwp_itree_frame_r _ NoErrPost _ _ iprop(_ ∗ _ ∗ _ ∗ _ ∗ _ ∗ _ ∗ _ ∗ _ ∗ _ ∗ _ ∗ _) $$
+    ihave HldF := ps_wpi_frame_r iprop(_ ∗ _ ∗ _ ∗ _ ∗ _ ∗ _ ∗ _ ∗ _ ∗ _ ∗ _ ∗ _) $$
       [Hown3 HR3 Hjh3 Hrp3 Hlock3 Hpib4_3 Hp3 Htp3 Hvu3 Hout3 Herr3] Hld
     · isplitl [Hown3]; · iexact Hown3
       isplitl [HR3]; · iexact HR3
@@ -2980,15 +2882,12 @@ private theorem ps_main_bb4_to_exit
       isplitl [Hvu3]; · iexact Hvu3
       isplitl [Hout3]; · iexact Hout3
       iexact Herr3
-    iapply iwp_itree_mono $$ HldF
+    iapply ps_wpi_mono $$ HldF
     intro ((lv, lty), th2); iintro ⟨⟨%hlv, Hlp4⟩, Hown4, HR4, Hjh4, Hrp4, #Hlock4, Hpib4_4, Hp4, Htp4, Hvu4, Hout4, Herr4⟩
     injection hlv with hlvt hth2; injection hlvt with hlv_eq hlty_eq; subst hlv_eq hlty_eq hth2
     dsimp only [Bind.bind, ExceptT.bind, ExceptT.bindCont, ITree.pure, Pure.pure, ExceptT.pure, ITree.bind, Prod.fst, Prod.snd]
-    iapply ps_iwp_except_ret_ok
-    iapply (iwp_evalIntrinsic_lockRelease (psParH env 0) NoErrPost
-      (LeakPost := parShowcaseTermPost .MemoryLeak) _ env 0 psU32Ty _)
-    dsimp only [psParH]
-    iapply (ps_par_lockRelease_next env parShowcaseTermPost psLockN (0 : Int) 0
+    iapply ps_wpi_except_ret_ok
+    iapply (ps_par_lockRelease_next env parShowcaseTermPost psLockN (0 : Int) 0 psU32Ty
       { stack := [psMainFrame locs (psBb 4) 0], state := .Enabled, unwind_payloads := [] }
       { stack := [psMainFrame locs (psBb 5) 0], state := .Enabled, unwind_payloads := [] }
       (psBb 5) { ptr := retPtr.widen none, aligned := true }
@@ -3054,7 +2953,7 @@ private theorem ps_main_bb4_to_exit
     iexact Herr
 
 private theorem ps_main_bb3_to_exit
-    [InvGS_gen .hasNoLC MiniRustParGF] [BasicMemGS X86_64 MiniRustParGF] [OutputGS MiniRustParGF]
+    [InvGS MiniRustParGF] [BasicMemGS X86_64 MiniRustParGF] [OutputGS MiniRustParGF]
     [ThreadStatusGS MiniRustParGF] [ParLockGS MiniRustParGF]
     (env : GlobalEnv (BasicMem X86_64)) (γ : GName × GName) (γInit γDone : GName)
     (retPtr pPtr lidPtr tidPtr valPtr p : psPtr)
@@ -3072,16 +2971,14 @@ private theorem ps_main_bb3_to_exit
       place_pts X86_64 env { ptr := tidPtr.widen none, aligned := true } (.own 1) (.Int 1) psU32Ty ∗
       place_pts_uninit X86_64 env { ptr := valPtr.widen none, aligned := true } (.own 1) psI32Ty ∗
       output_is .Stdout "" ∗ output_is .Stderr "" ⊢@{IProp MiniRustParGF}
-      par_thread_steps env (basicMem_iHandler X86_64 (parShowcaseTermPost .MemoryLeak))
-        parShowcaseTermPost (0 : Int) th := by
+      threadWP env parShowcaseTermPost (0 : Int) th := by
   intro locs th
   iintro ⟨Hjh, Hrp, Hlock, Hpib4, Hp, Hlp, Htp, Hvu, Hout, Herr⟩
   iapply ps_par_step_fold_lang
   have hblk3 : psMainFn.blocks.get (psBb 3) = some
       { statements := [], terminator := .Intrinsic (.Lock .Acquire) [.Load (.Local psMLid)] (.Local psMRet) (some (psBb 4)),
         kind := .Regular } := rfl
-  iapply (iwp_stepLang_terminator_singleton (psParH env 0) parShowcaseTermPost
-    (LeakPost := parShowcaseTermPost .MemoryLeak)
+  iapply (iwp_stepLang_terminator_singleton (threadWP env parShowcaseTermPost) parShowcaseTermPost (0 : Int)
     (psMainFrame locs (psBb 3) 0) .Enabled [] env
     { statements := [], terminator := .Intrinsic (.Lock .Acquire) [.Load (.Local psMLid)] (.Local psMRet) (some (psBb 4)),
       kind := .Regular } hblk3 rfl _
@@ -3095,7 +2992,7 @@ private theorem ps_main_bb3_to_exit
       output_is .Stdout "" ∗ output_is .Stderr "")) ?_)
   · iintro ⟨Hjh1, Hrp1, Hlock1, Hpib4_1, Hp1, Hlp1, Htp1, Hvu1, Hout1, Herr1⟩
     iapply (iwp_evalTerminator_intrinsic (by unfold Target.WidePtrWf IntType.align IntType.usizeTy; rfl)
-      (psParH env 0) parShowcaseTermPost (LeakPost := parShowcaseTermPost .MemoryLeak)
+      (threadWP env parShowcaseTermPost) parShowcaseTermPost (0 : Int)
       { stack := [psMainFrame locs (psBb 3) 0], state := .Enabled, unwind_payloads := [] }
       env (.Lock .Acquire) [.Load (.Local psMLid)] (.Local psMRet) (psBb 4) _
       (iprop(join_handle psJoinN γ (1 : Int) (token (GF := MiniRustParGF) γInit) ∗
@@ -3108,8 +3005,7 @@ private theorem ps_main_bb3_to_exit
         output_is .Stdout "" ∗ output_is .Stderr "")) ?_)
     {
     iintro ⟨Hjh2, Hrp2, Hlock2, Hpib4_2, Hp2, Hlp2, Htp2, Hvu2, Hout2, Herr2⟩
-    ihave HlocR := ps_iwp_frame_emp (iwp_evalPlace_local (psParH env 0) NoErrPost
-      (LeakPost := parShowcaseTermPost .MemoryLeak)
+    ihave HlocR := ps_wpi_frame_emp (iwp_evalPlace_local (threadWP env parShowcaseTermPost) NoErrPost (0 : Int)
       { stack := [psMainFrame locs (psBb 3) 0], state := .Enabled, unwind_payloads := [] }
       env psMRet (psMainFrame locs (psBb 3) 0) unitTy retPtr rfl rfl rfl)
       iprop(_ ∗ _ ∗ _ ∗ _ ∗ _ ∗ _ ∗ _ ∗ _ ∗ _ ∗ _) $$
@@ -3124,7 +3020,7 @@ private theorem ps_main_bb3_to_exit
       isplitl [Hvu2]; · iexact Hvu2
       isplitl [Hout2]; · iexact Hout2
       iexact Herr2
-    iapply iwp_itree_mono $$ HlocR
+    iapply ps_wpi_mono $$ HlocR
     intro ((rp, rty), th1); iintro ⟨%hrp, Hjh3, Hrp3, Hlock3, Hpib4_3, Hp3, Hlp3, Htp3, Hvu3, Hout3, Herr3⟩
     injection hrp with hrpt hth1; injection hrpt with hrp_eq hrty_eq; subst hrp_eq hrty_eq hth1
     have hmap1 : SpecList.mapStateM ([.Load (.Local psMLid)] : SpecList ValueExpr)
@@ -3135,15 +3031,14 @@ private theorem ps_main_bb3_to_exit
             Thread (BasicMem X86_64)).evalValueLang env (.Load (.Local psMLid)) >>= fun (a, th') => pure ([a], th')) := rfl
     dsimp only
     rw [hmap1]
-    iapply (iwp_itree_noErr_bind (lang_iHandler X86_64 (psParH env 0) (parShowcaseTermPost .MemoryLeak)) NoErrPost)
-    ihave Hld := (iwp_evalValue_load_local_noSafePtrs (psParH env 0) NoErrPost
-      (LeakPost := parShowcaseTermPost .MemoryLeak)
+    iapply (wpi_lang_noErr_bind (threadWP env parShowcaseTermPost) NoErrPost (0 : Int) ⊤ ⊤ ⊤)
+    ihave Hld := (iwp_evalValue_load_local_noSafePtrs (threadWP env parShowcaseTermPost) NoErrPost (0 : Int)
       { stack := [psMainFrame locs (psBb 3) 0], state := .Enabled, unwind_payloads := [] }
       env (psMainFrame locs (psBb 3) 0) psMLid psU32Ty lidPtr (.own 1) (.Int 0)
       rfl rfl rfl (by unfold Ty.Wf psU32Ty Ty.checkWf IntType.checkWf; rfl)
       (by unfold psU32Ty Ty.hasNoSafePtrs; rfl) :
       place_pts X86_64 env { ptr := lidPtr.widen none, aligned := true } (.own 1) (.Int 0) psU32Ty ⊢ _) $$ Hlp3
-    ihave HldF := iwp_itree_frame_r _ NoErrPost _ _ iprop(_ ∗ _ ∗ _ ∗ _ ∗ _ ∗ _ ∗ _ ∗ _ ∗ _) $$
+    ihave HldF := ps_wpi_frame_r iprop(_ ∗ _ ∗ _ ∗ _ ∗ _ ∗ _ ∗ _ ∗ _ ∗ _) $$
       [Hjh3 Hrp3 Hlock3 Hpib4_3 Hp3 Htp3 Hvu3 Hout3 Herr3] Hld
     · isplitl [Hjh3]; · iexact Hjh3
       isplitl [Hrp3]; · iexact Hrp3
@@ -3154,15 +3049,12 @@ private theorem ps_main_bb3_to_exit
       isplitl [Hvu3]; · iexact Hvu3
       isplitl [Hout3]; · iexact Hout3
       iexact Herr3
-    iapply iwp_itree_mono $$ HldF
+    iapply ps_wpi_mono $$ HldF
     intro ((lv, lty), th2); iintro ⟨⟨%hlv, Hlp4⟩, Hjh4, Hrp4, #Hlock4, Hpib4_4, Hp4, Htp4, Hvu4, Hout4, Herr4⟩
     injection hlv with hlvt hth2; injection hlvt with hlv_eq hlty_eq; subst hlv_eq hlty_eq hth2
     dsimp only [Bind.bind, ExceptT.bind, ExceptT.bindCont, ITree.pure, Pure.pure, ExceptT.pure, ITree.bind, Prod.fst, Prod.snd]
-    iapply ps_iwp_except_ret_ok
-    iapply (iwp_evalIntrinsic_lockAcquire (psParH env 0) NoErrPost
-      (LeakPost := parShowcaseTermPost .MemoryLeak) _ env 0 psU32Ty _)
-    dsimp only [psParH]
-    iapply (ps_par_lockAcquire_next env parShowcaseTermPost psLockN (0 : Int) 0
+    iapply ps_wpi_except_ret_ok
+    iapply (ps_par_lockAcquire_next env parShowcaseTermPost psLockN (0 : Int) 0 psU32Ty
       { stack := [psMainFrame locs (psBb 3) 0], state := .Enabled, unwind_payloads := [] }
       { stack := [psMainFrame locs (psBb 4) 0], state := .Enabled, unwind_payloads := [] }
       (psBb 4) { ptr := retPtr.widen none, aligned := true }
@@ -3174,7 +3066,7 @@ private theorem ps_main_bb3_to_exit
         place_pts X86_64 env { ptr := tidPtr.widen none, aligned := true } (.own 1) (.Int 1) psU32Ty ∗
         place_pts_uninit X86_64 env { ptr := valPtr.widen none, aligned := true } (.own 1) psI32Ty ∗
         output_is .Stdout "" ∗ output_is .Stderr ""))
-      rfl (Int.le_refl 0) rfl rfl
+      ps_deadlock_ok rfl (Int.le_refl 0) rfl rfl
       (by
         iintro ⟨Hown5, HR5, Hrp5, Hjh5, Hlock5, Hpib4_5, Hp5, Hlp5, Htp5, Hvu5, Hout5, Herr5⟩
         iapply (ps_main_bb4_to_exit env γ γInit γDone retPtr pPtr lidPtr tidPtr valPtr p hal_p hinb_p4 hstdout)
@@ -3240,7 +3132,7 @@ private theorem ps_inbounds_of_add8 (addr : Int) (hpos : 0 < addr)
     exact (Int.emod_eq_of_lt (by omega) (by omega)).symm
 
 private theorem ps_par_lockCreate_next
-    [InvGS_gen .hasNoLC MiniRustParGF] [BasicMemGS X86_64 MiniRustParGF] [OutputGS MiniRustParGF]
+    [InvGS MiniRustParGF] [BasicMemGS X86_64 MiniRustParGF] [OutputGS MiniRustParGF]
     [ThreadStatusGS MiniRustParGF] [ParLockGS MiniRustParGF]
     (env : GlobalEnv (BasicMem X86_64))
     (N : Namespace) (tid : ThreadId) (n : Nat) (R : IProp MiniRustParGF)
@@ -3248,19 +3140,18 @@ private theorem ps_par_lockCreate_next
     (Φ : Value (BasicProvenance Unit) × Thread (BasicMem X86_64) → IProp MiniRustParGF) :
     par_lock_count n ∗ ▷ R ∗
       (par_lock_count (n + 1) -∗ is_par_lock N n R -∗ Φ (.Int (n : Int), self)) ⊢
-      iwp_itree (lang_iHandler X86_64 (psParH env tid) (parShowcaseTermPost .MemoryLeak)) NoErrPost
-        (self.evalIntrinsicLang env (.Lock .Create) [] (.Int int_ty)).run Φ := by
+      WPi (embedLangStep tid (self.evalIntrinsicLang env (.Lock .Create) [] (.Int int_ty)).run) @>
+        langH X86_64 (threadWP env parShowcaseTermPost) NoErrPost; ⊤ {{ Φ }} := by
   iintro ⟨Hcnt, HR, Hk⟩
-  iapply (iwp_evalIntrinsic_lockCreate (psParH env tid) NoErrPost
-    (LeakPost := parShowcaseTermPost .MemoryLeak) self env int_ty Φ)
-  dsimp only [psParH]
-  ihave Hlc := (parConc_handle_lockCreate env (basicMem_iHandler X86_64 (parShowcaseTermPost .MemoryLeak))
-    parShowcaseTermPost N tid n R (fun lid => Φ (.Int lid, self))) $$ Hcnt HR Hk
-  istop
-  exact entails_refl
+  iapply (iwp_evalIntrinsic_lockCreate (threadWP env parShowcaseTermPost) NoErrPost N tid n R self env int_ty Φ)
+  isplitl [Hcnt]; · iexact Hcnt
+  isplitl [HR]; · iexact HR
+  iintro Hcnt' Hlock
+  imodintro
+  iapply Hk $$ Hcnt' Hlock
 
 private theorem ps_par_spawn_next
-    [InvGS_gen .hasNoLC MiniRustParGF] [BasicMemGS X86_64 MiniRustParGF] [OutputGS MiniRustParGF]
+    [InvGS MiniRustParGF] [BasicMemGS X86_64 MiniRustParGF] [OutputGS MiniRustParGF]
     [ThreadStatusGS MiniRustParGF] [ParLockGS MiniRustParGF]
     (hwptr : Target.WidePtrWf X86_64)
     (env : GlobalEnv (BasicMem X86_64))
@@ -3301,28 +3192,25 @@ private theorem ps_par_spawn_next
           alloc_alive argId .Stack ptr_sz ∗
           place_pts X86_64 env { ptr := argPtr.widen none, aligned := true } (.own 1) data_ptr (.Ptr data_ptr_ty)) -∗
         ∀ γ, ⌜0 < n⌝ -∗ finish_oblig N γ (n : Int) (Q (n : Int)) -∗
-          par_thread_steps env (basicMem_iHandler X86_64 (parShowcaseTermPost .MemoryLeak))
-            parShowcaseTermPost (n : Int) { stack := [init_frame], state := .Enabled, unwind_payloads := [] }) ∗
+          threadWP env parShowcaseTermPost (n : Int) { stack := [init_frame], state := .Enabled, unwind_payloads := [] }) ∗
       (∀ γ, ⌜0 < n⌝ -∗ thread_count (n + 1) -∗ join_handle N γ (n : Int) (Q (n : Int)) -∗
         Φ (.Int (n : Int), self)) ⊢
-      iwp_itree (lang_iHandler X86_64 (psParH env tid) (parShowcaseTermPost .MemoryLeak)) NoErrPost
-        (self.evalIntrinsicLang env .Spawn [(fn_ptr, fn_ty), (data_ptr, .Ptr data_ptr_ty)] (.Int int_ty)).run Φ := by
+      WPi (embedLangStep tid
+        (self.evalIntrinsicLang env .Spawn [(fn_ptr, fn_ty), (data_ptr, .Ptr data_ptr_ty)] (.Int int_ty)).run) @>
+        langH X86_64 (threadWP env parShowcaseTermPost) NoErrPost; ⊤ {{ Φ }} := by
   iintro ⟨Hval, Hcnt, Hspawn, Hk⟩
-  iapply (iwp_evalIntrinsic_spawn hwptr (psParH env tid) NoErrPost
-    (LeakPost := parShowcaseTermPost .MemoryLeak)
+  iapply (iwp_evalIntrinsic_spawn hwptr (threadWP env parShowcaseTermPost) NoErrPost N tid n Q
     self env fn_ptr fn_ty func argLoc arg_ty data_ptr data_ptr_ty int_ty ptr_sz ptr_al
     hfn hcc hargs hret_ne hret_loc harg_loc hcompat hlay hwf hsz0 hsz Φ)
   isplitl [Hval]; · iexact Hval
-  iintro %init_frame HchildPre
-  dsimp only [psParH]
-  ihave Hchild := Hspawn $$ %init_frame HchildPre
-  ihave Hsp := (parConc_handle_spawn env (basicMem_iHandler X86_64 (parShowcaseTermPost .MemoryLeak))
-    parShowcaseTermPost N tid init_frame n Q (fun ctid => Φ (.Int ctid, self))) $$ Hcnt Hchild Hk
-  istop
-  exact entails_refl
+  isplitl [Hcnt]; · iexact Hcnt
+  isplitl [Hspawn]; · iexact Hspawn
+  iintro %γ %hn Hcnt' Hjh
+  imodintro
+  iapply Hk $$ %γ %hn Hcnt' Hjh
 
 private theorem ps_main_bb2_to_exit
-    [InvGS_gen .hasNoLC MiniRustParGF] [BasicMemGS X86_64 MiniRustParGF] [OutputGS MiniRustParGF]
+    [InvGS MiniRustParGF] [BasicMemGS X86_64 MiniRustParGF] [OutputGS MiniRustParGF]
     [ThreadStatusGS MiniRustParGF] [ParLockGS MiniRustParGF]
     (env : GlobalEnv (BasicMem X86_64)) (γInit γDone : GName)
     (retPtr pPtr lidPtr tidPtr valPtr p workerPtr : psPtr)
@@ -3346,8 +3234,7 @@ private theorem ps_main_bb2_to_exit
       place_pts_uninit X86_64 env { ptr := tidPtr.widen none, aligned := true } (.own 1) psU32Ty ∗
       place_pts_uninit X86_64 env { ptr := valPtr.widen none, aligned := true } (.own 1) psI32Ty ∗
       output_is .Stdout "" ∗ output_is .Stderr "" ⊢@{IProp MiniRustParGF}
-      par_thread_steps env (basicMem_iHandler X86_64 (parShowcaseTermPost .MemoryLeak))
-        parShowcaseTermPost (0 : Int) th := by
+      threadWP env parShowcaseTermPost (0 : Int) th := by
   intro locs th
   iintro ⟨Hcnt, #Hlock, #Hpib4, Hp0u, HtokD, Hrp, Hp, Hlp, Htu, Hvu, Hout, Herr⟩
   iapply ps_par_step_fold_lang
@@ -3356,7 +3243,7 @@ private theorem ps_main_bb2_to_exit
         terminator := .Intrinsic .Spawn
           [.Constant (.FnPointer psWorkerName) psFnPtrTy, .Load (.Local psMPtr)] (.Local psMTid) (some (psBb 3)),
         kind := .Regular } := rfl
-  iapply (iwp_stepLang_stmt_singleton (psParH env 0) parShowcaseTermPost
+  iapply (iwp_stepLang_stmt_singleton (threadWP env parShowcaseTermPost) parShowcaseTermPost (0 : Int)
     (psMainFrame locs (psBb 2) 0) .Enabled [] env _
     (.Assign (.Field (psDerefPair psMPtr) 0) (.Load (.Local psMLid))) hblk2 rfl rfl _
     (iprop(thread_count 1 ∗ is_par_lock psLockN 0 (psLockInv env p γInit γDone) ∗
@@ -3369,7 +3256,7 @@ private theorem ps_main_bb2_to_exit
       place_pts_uninit X86_64 env { ptr := valPtr.widen none, aligned := true } (.own 1) psI32Ty ∗
       output_is .Stdout "" ∗ output_is .Stderr "")) ?_)
   · iintro ⟨Hcnt', Hlock', Hpib4', Hp0u', HtokD', Hrp', Hp', Hlp', Htu', Hvu', Hout', Herr'⟩
-    iapply (iwp_evalStatement_assign (psParH env 0) NoErrPost (LeakPost := parShowcaseTermPost .MemoryLeak)
+    iapply (iwp_evalStatement_assign (threadWP env parShowcaseTermPost) NoErrPost (0 : Int)
       { stack := [psMainFrame locs (psBb 2) 0], state := .Enabled, unwind_payloads := [] }
       env (.Field (psDerefPair psMPtr) 0) (.Load (.Local psMLid)) _
       (iprop(thread_count 1 ∗ is_par_lock psLockN 0 (psLockInv env p γInit γDone) ∗
@@ -3387,8 +3274,7 @@ private theorem ps_main_bb2_to_exit
       iintro _; unfold ptr_inbounds_alive; simp [Size.bytes]; itrivial
     ihave Hpib0' := hpib0 $$ []
     · itrivial
-    ihave Hpl := (ps_evalPlace_deref_field (psParH env 0) NoErrPost
-      (LeakPost := parShowcaseTermPost .MemoryLeak)
+    ihave Hpl := (ps_evalPlace_deref_field (threadWP env parShowcaseTermPost) NoErrPost (0 : Int)
       { stack := [psMainFrame locs (psBb 2) 0], state := .Enabled, unwind_payloads := [] }
       env (psMainFrame locs (psBb 2) 0) psMPtr pPtr p (.own 1) 0 ⟨0⟩ psU32Ty
       rfl rfl rfl rfl (by unfold Ty.Wf psRawPtrTy Ty.checkWf PtrType.checkWf; rfl) hal_p
@@ -3397,7 +3283,7 @@ private theorem ps_main_bb2_to_exit
     · isplitl [Hpib0']; · iexact Hpib0'
       rw [show psPlace pPtr = { ptr := pPtr.widen none, aligned := true } by simp [psPlace]]
       iexact Hp2
-    ihave HplF := iwp_itree_frame_r _ NoErrPost _ _ iprop(_ ∗ _ ∗ _ ∗ _ ∗ _ ∗ _ ∗ _ ∗ _ ∗ _ ∗ _ ∗ _) $$
+    ihave HplF := ps_wpi_frame_r iprop(_ ∗ _ ∗ _ ∗ _ ∗ _ ∗ _ ∗ _ ∗ _ ∗ _ ∗ _ ∗ _) $$
       [Hcnt2 Hlock2 Hpib4_2 Hp0u2 HtokD2 Hrp2 Hlp2 Htu2 Hvu2 Hout2 Herr2] Hpl
     · isplitl [Hcnt2]; · iexact Hcnt2
       isplitl [Hlock2]; · iexact Hlock2
@@ -3410,18 +3296,17 @@ private theorem ps_main_bb2_to_exit
       isplitl [Hvu2]; · iexact Hvu2
       isplitl [Hout2]; · iexact Hout2
       iexact Herr2
-    iapply iwp_itree_mono $$ HplF
+    iapply ps_wpi_mono $$ HplF
     intro ((pl, ty_d), th1); iintro ⟨⟨%hpl, _, Hp3⟩,
       Hcnt3, Hlock3, Hpib4_3, Hp0u3, HtokD3, Hrp3, Hlp3, Htu3, Hvu3, Hout3, Herr3⟩
     injection hpl with hplt hth1; injection hplt with hpl_eq htyd_eq; subst hpl_eq htyd_eq hth1
-    ihave Hval := (iwp_evalValue_load_local_noSafePtrs (psParH env 0) NoErrPost
-      (LeakPost := parShowcaseTermPost .MemoryLeak)
+    ihave Hval := (iwp_evalValue_load_local_noSafePtrs (threadWP env parShowcaseTermPost) NoErrPost (0 : Int)
       { stack := [psMainFrame locs (psBb 2) 0], state := .Enabled, unwind_payloads := [] }
       env (psMainFrame locs (psBb 2) 0) psMLid psU32Ty lidPtr (.own 1) (.Int 0)
       rfl rfl rfl (by unfold Ty.Wf psU32Ty Ty.checkWf IntType.checkWf; rfl)
       (by unfold psU32Ty Ty.hasNoSafePtrs; rfl) :
       place_pts X86_64 env { ptr := lidPtr.widen none, aligned := true } (.own 1) (.Int 0) psU32Ty ⊢ _) $$ Hlp3
-    ihave HvalF := iwp_itree_frame_r _ NoErrPost _ _ iprop(_ ∗ _ ∗ _ ∗ _ ∗ _ ∗ _ ∗ _ ∗ _ ∗ _ ∗ _ ∗ _) $$
+    ihave HvalF := ps_wpi_frame_r iprop(_ ∗ _ ∗ _ ∗ _ ∗ _ ∗ _ ∗ _ ∗ _ ∗ _ ∗ _ ∗ _) $$
       [Hcnt3 Hlock3 Hpib4_3 Hp0u3 HtokD3 Hrp3 Hp3 Htu3 Hvu3 Hout3 Herr3] Hval
     · isplitl [Hcnt3]; · iexact Hcnt3
       isplitl [Hlock3]; · iexact Hlock3
@@ -3434,7 +3319,7 @@ private theorem ps_main_bb2_to_exit
       isplitl [Hvu3]; · iexact Hvu3
       isplitl [Hout3]; · iexact Hout3
       iexact Herr3
-    iapply iwp_itree_mono $$ HvalF
+    iapply ps_wpi_mono $$ HvalF
     intro ((v, ty_s), th2); iintro ⟨⟨%hv, Hlp4⟩, Hcnt4, Hlock4, Hpib4_4, Hp0u4, HtokD4, Hrp4, Hp4, Htu4, Hvu4, Hout4, Herr4⟩
     injection hv with hvt hth2; injection hvt with hv_eq htys_eq; subst hv_eq htys_eq hth2
     isplitr; · ipureintro; refine ⟨rfl, by unfold Target.WidePtrWf IntType.align IntType.usizeTy; rfl, by unfold Ty.Wf psU32Ty Ty.checkWf IntType.checkWf; rfl⟩
@@ -3445,7 +3330,6 @@ private theorem ps_main_bb2_to_exit
     iintro Hp0_4
     iexists []; iexists (psMainFrame locs (psBb 2) 0)
     isplitr; · ipureintro; rfl
-    iapply ps_step_fupd_intro
     iapply ps_par_step_fold_lang
     dsimp only [List.nil_append]
     rw [show (0 : Int) + 1 = 1 from rfl]
@@ -3454,8 +3338,7 @@ private theorem ps_main_bb2_to_exit
           terminator := .Intrinsic .Spawn
             [.Constant (.FnPointer psWorkerName) psFnPtrTy, .Load (.Local psMPtr)] (.Local psMTid) (some (psBb 3)),
           kind := .Regular } := rfl
-    iapply (iwp_stepLang_terminator_singleton (psParH env 0) parShowcaseTermPost
-      (LeakPost := parShowcaseTermPost .MemoryLeak)
+    iapply (iwp_stepLang_terminator_singleton (threadWP env parShowcaseTermPost) parShowcaseTermPost (0 : Int)
       (psMainFrame locs (psBb 2) 1) .Enabled [] env _ hblk2' rfl _
       (iprop(place_pts X86_64 env (psPlace p) (.own 1) (.Int 0) psU32Ty ∗
         thread_count 1 ∗ is_par_lock psLockN 0 (psLockInv env p γInit γDone) ∗
@@ -3468,7 +3351,7 @@ private theorem ps_main_bb2_to_exit
         output_is .Stdout "" ∗ output_is .Stderr "")) ?_)
     · iintro ⟨Hp0_5, Hcnt5, Hlock5, Hpib4_5, HtokD5, Hrp5, Hp5, Hlp5, Htu5, Hvu5, Hout5, Herr5⟩
       iapply (iwp_evalTerminator_intrinsic (by unfold Target.WidePtrWf IntType.align IntType.usizeTy; rfl)
-        (psParH env 0) parShowcaseTermPost (LeakPost := parShowcaseTermPost .MemoryLeak)
+        (threadWP env parShowcaseTermPost) parShowcaseTermPost (0 : Int)
         { stack := [psMainFrame locs (psBb 2) 1], state := .Enabled, unwind_payloads := [] }
         env .Spawn [.Constant (.FnPointer psWorkerName) psFnPtrTy, .Load (.Local psMPtr)] (.Local psMTid) (psBb 3) _
         (iprop(place_pts X86_64 env (psPlace p) (.own 1) (.Int 0) psU32Ty ∗
@@ -3482,8 +3365,7 @@ private theorem ps_main_bb2_to_exit
           output_is .Stdout "" ∗ output_is .Stderr "")) ?_)
       {
       iintro ⟨Hp0_6, Hcnt6, Hlock6, Hpib4_6, HtokD6, Hrp6, Hp6, Hlp6, Htu6, Hvu6, Hout6, Herr6⟩
-      ihave HlocR := ps_iwp_frame_emp (iwp_evalPlace_local (psParH env 0) NoErrPost
-        (LeakPost := parShowcaseTermPost .MemoryLeak)
+      ihave HlocR := ps_wpi_frame_emp (iwp_evalPlace_local (threadWP env parShowcaseTermPost) NoErrPost (0 : Int)
         { stack := [psMainFrame locs (psBb 2) 1], state := .Enabled, unwind_payloads := [] }
         env psMTid (psMainFrame locs (psBb 2) 1) psU32Ty tidPtr rfl rfl rfl)
         iprop(_ ∗ _ ∗ _ ∗ _ ∗ _ ∗ _ ∗ _ ∗ _ ∗ _ ∗ _ ∗ _ ∗ _) $$
@@ -3500,7 +3382,7 @@ private theorem ps_main_bb2_to_exit
         isplitl [Hvu6]; · iexact Hvu6
         isplitl [Hout6]; · iexact Hout6
         iexact Herr6
-      iapply iwp_itree_mono $$ HlocR
+      iapply ps_wpi_mono $$ HlocR
       intro ((tp, tty), th1); iintro ⟨%htp, Hp0_7, Hcnt7, Hlock7, Hpib4_7, HtokD7, Hrp7, Hp7, Hlp7, Htu7, Hvu7, Hout7, Herr7⟩
       injection htp with htpt hth1; injection htpt with htp_eq htty_eq; subst htp_eq htty_eq hth1
       have hmap2 : SpecList.mapStateM
@@ -3516,9 +3398,8 @@ private theorem ps_main_bb2_to_exit
         simp only [SpecList.mapStateM, bind_assoc, pure_bind]
       dsimp only
       rw [hmap2]
-      iapply (iwp_itree_noErr_bind (lang_iHandler X86_64 (psParH env 0) (parShowcaseTermPost .MemoryLeak)) NoErrPost)
-      ihave HfnV := ps_iwp_frame_emp (ps_evalValue_constant_fnPointer (psParH env 0) NoErrPost
-        (LeakPost := parShowcaseTermPost .MemoryLeak)
+      iapply (wpi_lang_noErr_bind (threadWP env parShowcaseTermPost) NoErrPost (0 : Int) ⊤ ⊤ ⊤)
+      ihave HfnV := ps_wpi_frame_emp (ps_evalValue_constant_fnPointer (threadWP env parShowcaseTermPost) NoErrPost (0 : Int)
         { stack := [psMainFrame locs (psBb 2) 1], state := .Enabled, unwind_payloads := [] }
         env psWorkerName workerPtr psFnPtrTy hget_w)
         iprop(_ ∗ _ ∗ _ ∗ _ ∗ _ ∗ _ ∗ _ ∗ _ ∗ _ ∗ _ ∗ _ ∗ _) $$
@@ -3535,19 +3416,18 @@ private theorem ps_main_bb2_to_exit
         isplitl [Hvu7]; · iexact Hvu7
         isplitl [Hout7]; · iexact Hout7
         iexact Herr7
-      iapply iwp_itree_mono $$ HfnV
+      iapply ps_wpi_mono $$ HfnV
       intro (a1, th1'); iintro ⟨%ha1, Hp0_8, Hcnt8, Hlock8, Hpib4_8, HtokD8, Hrp8, Hp8, Hlp8, Htu8, Hvu8, Hout8, Herr8⟩
       injection ha1 with ha1t hth1'; subst ha1t hth1'
       dsimp only [Prod.fst, Prod.snd]
-      iapply (iwp_itree_noErr_bind (lang_iHandler X86_64 (psParH env 0) (parShowcaseTermPost .MemoryLeak)) NoErrPost)
-      ihave HldP := (iwp_evalValue_load_local_noSafePtrs (psParH env 0) NoErrPost
-        (LeakPost := parShowcaseTermPost .MemoryLeak)
+      iapply (wpi_lang_noErr_bind (threadWP env parShowcaseTermPost) NoErrPost (0 : Int) ⊤ ⊤ ⊤)
+      ihave HldP := (iwp_evalValue_load_local_noSafePtrs (threadWP env parShowcaseTermPost) NoErrPost (0 : Int)
         { stack := [psMainFrame locs (psBb 2) 1], state := .Enabled, unwind_payloads := [] }
         env (psMainFrame locs (psBb 2) 1) psMPtr psRawPtrTy pPtr (.own 1) (.Ptr (p.widen none))
         rfl rfl rfl (by unfold Ty.Wf psRawPtrTy Ty.checkWf PtrType.checkWf; rfl)
         (by unfold psRawPtrTy Ty.hasNoSafePtrs; rfl) :
         place_pts X86_64 env { ptr := pPtr.widen none, aligned := true } (.own 1) (.Ptr (p.widen none)) psRawPtrTy ⊢ _) $$ Hp8
-      ihave HldPF := iwp_itree_frame_r _ NoErrPost _ _ iprop(_ ∗ _ ∗ _ ∗ _ ∗ _ ∗ _ ∗ _ ∗ _ ∗ _ ∗ _ ∗ _) $$
+      ihave HldPF := ps_wpi_frame_r iprop(_ ∗ _ ∗ _ ∗ _ ∗ _ ∗ _ ∗ _ ∗ _ ∗ _ ∗ _ ∗ _) $$
         [Hp0_8 Hcnt8 Hlock8 Hpib4_8 HtokD8 Hrp8 Hlp8 Htu8 Hvu8 Hout8 Herr8] HldP
       · isplitl [Hp0_8]; · iexact Hp0_8
         isplitl [Hcnt8]; · iexact Hcnt8
@@ -3560,11 +3440,11 @@ private theorem ps_main_bb2_to_exit
         isplitl [Hvu8]; · iexact Hvu8
         isplitl [Hout8]; · iexact Hout8
         iexact Herr8
-      iapply iwp_itree_mono $$ HldPF
+      iapply ps_wpi_mono $$ HldPF
       intro ((pv, pty), th2); iintro ⟨⟨%hpv, Hp9⟩, Hp0_9, Hcnt9, #Hlock9, #Hpib4_9, HtokD9, Hrp9, Hlp9, Htu9, Hvu9, Hout9, Herr9⟩
       injection hpv with hpvt hth2; injection hpvt with hpv_eq hpty_eq; subst hpv_eq hpty_eq hth2
       dsimp only [Bind.bind, ExceptT.bind, ExceptT.bindCont, ITree.pure, Pure.pure, ExceptT.pure, ITree.bind, Prod.fst, Prod.snd]
-      iapply ps_iwp_except_ret_ok
+      iapply ps_wpi_except_ret_ok
       icases (ps_place_pts_split_half env (psPlace p) (.Int 0) psU32Ty) $$ Hp0_9 with ⟨Hp0_w, _⟩
       have hsp_eq : Thread.evalIntrinsicLang
           { stack := [psMainFrame locs (psBb 2) 1], state := .Enabled, unwind_payloads := [] }
@@ -3614,7 +3494,6 @@ private theorem ps_main_bb2_to_exit
       isplitl [Htu9]; · iexact Htu9
       iintro Htp9
       dsimp only
-      iapply ps_step_fupd_intro
       iapply (ps_main_bb3_to_exit env γ γInit γDone retPtr pPtr lidPtr tidPtr valPtr p hal_p hinb_p4 hstdout)
       isplitl [Hjh]; · iexact Hjh
       isplitl [Hrp9]; · iexact Hrp9
@@ -3678,7 +3557,7 @@ private theorem ps_main_bb2_to_exit
     iexact Herr
 
 private theorem ps_main_bb1_to_exit
-    [InvGS_gen .hasNoLC MiniRustParGF] [BasicMemGS X86_64 MiniRustParGF] [OutputGS MiniRustParGF]
+    [InvGS MiniRustParGF] [BasicMemGS X86_64 MiniRustParGF] [OutputGS MiniRustParGF]
     [ThreadStatusGS MiniRustParGF] [ParLockGS MiniRustParGF]
     (env : GlobalEnv (BasicMem X86_64))
     (retPtr pPtr lidPtr tidPtr valPtr p workerPtr : psPtr)
@@ -3702,8 +3581,7 @@ private theorem ps_main_bb1_to_exit
       place_pts_uninit X86_64 env { ptr := tidPtr.widen none, aligned := true } (.own 1) psU32Ty ∗
       place_pts_uninit X86_64 env { ptr := valPtr.widen none, aligned := true } (.own 1) psI32Ty ∗
       output_is .Stdout "" ∗ output_is .Stderr "" ⊢@{IProp MiniRustParGF}
-      par_thread_steps env (basicMem_iHandler X86_64 (parShowcaseTermPost .MemoryLeak))
-        parShowcaseTermPost (0 : Int) th := by
+      threadWP env parShowcaseTermPost (0 : Int) th := by
   intro locs th
   iintro ⟨Hcnt, Hlcnt, #Hpib4, Hp0u, Hf1u, Hrp, Hp, Hlu, Htu, Hvu, Hout, Herr⟩
   iapply ps_par_step_fold_lang
@@ -3711,7 +3589,7 @@ private theorem ps_main_bb1_to_exit
       { statements := [.Assign (.Field (psDerefPair psMPtr) 1) (.Constant (.Int 10) psI32Ty)],
         terminator := .Intrinsic (.Lock .Create) [] (.Local psMLid) (some (psBb 2)),
         kind := .Regular } := rfl
-  iapply (iwp_stepLang_stmt_singleton (psParH env 0) parShowcaseTermPost
+  iapply (iwp_stepLang_stmt_singleton (threadWP env parShowcaseTermPost) parShowcaseTermPost (0 : Int)
     (psMainFrame locs (psBb 1) 0) .Enabled [] env _
     (.Assign (.Field (psDerefPair psMPtr) 1) (.Constant (.Int 10) psI32Ty)) hblk1 rfl rfl _
     (iprop(thread_count 1 ∗ par_lock_count 0 ∗ ptr_inbounds_alive X86_64 p 4 .discard ∗
@@ -3724,7 +3602,7 @@ private theorem ps_main_bb1_to_exit
       place_pts_uninit X86_64 env { ptr := valPtr.widen none, aligned := true } (.own 1) psI32Ty ∗
       output_is .Stdout "" ∗ output_is .Stderr "")) ?_)
   · iintro ⟨Hcnt', Hlcnt', Hpib4', Hp0u', Hf1u', Hrp', Hp', Hlu', Htu', Hvu', Hout', Herr'⟩
-    iapply (iwp_evalStatement_assign (psParH env 0) NoErrPost (LeakPost := parShowcaseTermPost .MemoryLeak)
+    iapply (iwp_evalStatement_assign (threadWP env parShowcaseTermPost) NoErrPost (0 : Int)
       { stack := [psMainFrame locs (psBb 1) 0], state := .Enabled, unwind_payloads := [] }
       env (.Field (psDerefPair psMPtr) 1) (.Constant (.Int 10) psI32Ty) _
       (iprop(thread_count 1 ∗ par_lock_count 0 ∗ ptr_inbounds_alive X86_64 p 4 .discard ∗
@@ -3738,8 +3616,7 @@ private theorem ps_main_bb1_to_exit
         output_is .Stdout "" ∗ output_is .Stderr "")) ?_)
     {
     iintro ⟨Hcnt2, Hlcnt2, Hpib4_2, Hp0u2, Hf1u2, Hrp2, Hp2, Hlu2, Htu2, Hvu2, Hout2, Herr2⟩
-    ihave Hpl := (ps_evalPlace_deref_field (psParH env 0) NoErrPost
-      (LeakPost := parShowcaseTermPost .MemoryLeak)
+    ihave Hpl := (ps_evalPlace_deref_field (threadWP env parShowcaseTermPost) NoErrPost (0 : Int)
       { stack := [psMainFrame locs (psBb 1) 0], state := .Enabled, unwind_payloads := [] }
       env (psMainFrame locs (psBb 1) 0) psMPtr pPtr p (.own 1) 1 ⟨4⟩ psI32Ty
       rfl rfl rfl rfl (by unfold Ty.Wf psRawPtrTy Ty.checkWf PtrType.checkWf; rfl) hal_p
@@ -3747,7 +3624,7 @@ private theorem ps_main_bb1_to_exit
     · isplitl [Hpib4_2]; · rw [show Size.bytes ⟨4⟩ = (4 : Int) from rfl]; iexact Hpib4_2
       rw [show psPlace pPtr = { ptr := pPtr.widen none, aligned := true } by simp [psPlace]]
       iexact Hp2
-    ihave HplF := iwp_itree_frame_r _ NoErrPost _ _ iprop(_ ∗ _ ∗ _ ∗ _ ∗ _ ∗ _ ∗ _ ∗ _ ∗ _ ∗ _) $$
+    ihave HplF := ps_wpi_frame_r iprop(_ ∗ _ ∗ _ ∗ _ ∗ _ ∗ _ ∗ _ ∗ _ ∗ _ ∗ _) $$
       [Hcnt2 Hlcnt2 Hp0u2 Hf1u2 Hrp2 Hlu2 Htu2 Hvu2 Hout2 Herr2] Hpl
     · isplitl [Hcnt2]; · iexact Hcnt2
       isplitl [Hlcnt2]; · iexact Hlcnt2
@@ -3759,12 +3636,11 @@ private theorem ps_main_bb1_to_exit
       isplitl [Hvu2]; · iexact Hvu2
       isplitl [Hout2]; · iexact Hout2
       iexact Herr2
-    iapply iwp_itree_mono $$ HplF
+    iapply ps_wpi_mono $$ HplF
     intro ((pl, ty_d), th1); iintro ⟨⟨%hpl, Hpib4_3, Hp3⟩,
       Hcnt3, Hlcnt3, Hp0u3, Hf1u3, Hrp3, Hlu3, Htu3, Hvu3, Hout3, Herr3⟩
     injection hpl with hplt hth1; injection hplt with hpl_eq htyd_eq; subst hpl_eq htyd_eq hth1
-    ihave HvalF := ps_iwp_frame_emp (iwp_evalValue_constant_int (psParH env 0) NoErrPost
-      (LeakPost := parShowcaseTermPost .MemoryLeak)
+    ihave HvalF := ps_wpi_frame_emp (iwp_evalValue_constant_int (threadWP env parShowcaseTermPost) NoErrPost (0 : Int)
       { stack := [psMainFrame locs (psBb 1) 0], state := .Enabled, unwind_payloads := [] }
       env 10 psI32Ty) iprop(_ ∗ _ ∗ _ ∗ _ ∗ _ ∗ _ ∗ _ ∗ _ ∗ _ ∗ _ ∗ _ ∗ _) $$
       [Hpib4_3 Hp3 Hcnt3 Hlcnt3 Hp0u3 Hf1u3 Hrp3 Hlu3 Htu3 Hvu3 Hout3 Herr3]
@@ -3780,7 +3656,7 @@ private theorem ps_main_bb1_to_exit
       isplitl [Hvu3]; · iexact Hvu3
       isplitl [Hout3]; · iexact Hout3
       iexact Herr3
-    iapply iwp_itree_mono $$ HvalF
+    iapply ps_wpi_mono $$ HvalF
     intro ((v, ty_s), th2); iintro ⟨%hv, Hpib4_4, Hp4, Hcnt4, Hlcnt4, Hp0u4, Hf1u4, Hrp4, Hlu4, Htu4, Hvu4, Hout4, Herr4⟩
     injection hv with hvt hth2; injection hvt with hv_eq htys_eq; subst hv_eq htys_eq hth2
     isplitr; · ipureintro; refine ⟨rfl, by unfold Target.WidePtrWf IntType.align IntType.usizeTy; rfl, by unfold Ty.Wf psI32Ty Ty.checkWf IntType.checkWf; rfl⟩
@@ -3792,7 +3668,6 @@ private theorem ps_main_bb1_to_exit
     iintro Hf1_10
     iexists []; iexists (psMainFrame locs (psBb 1) 0)
     isplitr; · ipureintro; rfl
-    iapply ps_step_fupd_intro
     iapply ps_par_step_fold_lang
     dsimp only [List.nil_append]
     rw [show (0 : Int) + 1 = 1 from rfl]
@@ -3800,8 +3675,7 @@ private theorem ps_main_bb1_to_exit
         { statements := [.Assign (.Field (psDerefPair psMPtr) 1) (.Constant (.Int 10) psI32Ty)],
           terminator := .Intrinsic (.Lock .Create) [] (.Local psMLid) (some (psBb 2)),
           kind := .Regular } := rfl
-    iapply (iwp_stepLang_terminator_singleton (psParH env 0) parShowcaseTermPost
-      (LeakPost := parShowcaseTermPost .MemoryLeak)
+    iapply (iwp_stepLang_terminator_singleton (threadWP env parShowcaseTermPost) parShowcaseTermPost (0 : Int)
       (psMainFrame locs (psBb 1) 1) .Enabled [] env _ hblk1' rfl _
       (iprop(place_pts X86_64 env (psPlace (psField1Ptr p)) (.own 1) (.Int 10) psI32Ty ∗
         ptr_inbounds_alive X86_64 p 4 .discard ∗
@@ -3815,7 +3689,7 @@ private theorem ps_main_bb1_to_exit
         output_is .Stdout "" ∗ output_is .Stderr "")) ?_)
     · iintro ⟨Hf1_5, Hpib4_5, Hp5, Hcnt5, Hlcnt5, Hp0u5, Hrp5, Hlu5, Htu5, Hvu5, Hout5, Herr5⟩
       iapply (iwp_evalTerminator_intrinsic (by unfold Target.WidePtrWf IntType.align IntType.usizeTy; rfl)
-        (psParH env 0) parShowcaseTermPost (LeakPost := parShowcaseTermPost .MemoryLeak)
+        (threadWP env parShowcaseTermPost) parShowcaseTermPost (0 : Int)
         { stack := [psMainFrame locs (psBb 1) 1], state := .Enabled, unwind_payloads := [] }
         env (.Lock .Create) [] (.Local psMLid) (psBb 2) _
         (iprop(place_pts X86_64 env (psPlace (psField1Ptr p)) (.own 1) (.Int 10) psI32Ty ∗
@@ -3830,8 +3704,7 @@ private theorem ps_main_bb1_to_exit
           output_is .Stdout "" ∗ output_is .Stderr "")) ?_)
       {
       iintro ⟨Hf1_6, Hpib4_6, Hp6, Hcnt6, Hlcnt6, Hp0u6, Hrp6, Hlu6, Htu6, Hvu6, Hout6, Herr6⟩
-      ihave HlocR := ps_iwp_frame_emp (iwp_evalPlace_local (psParH env 0) NoErrPost
-        (LeakPost := parShowcaseTermPost .MemoryLeak)
+      ihave HlocR := ps_wpi_frame_emp (iwp_evalPlace_local (threadWP env parShowcaseTermPost) NoErrPost (0 : Int)
         { stack := [psMainFrame locs (psBb 1) 1], state := .Enabled, unwind_payloads := [] }
         env psMLid (psMainFrame locs (psBb 1) 1) psU32Ty lidPtr rfl rfl rfl)
         iprop(_ ∗ _ ∗ _ ∗ _ ∗ _ ∗ _ ∗ _ ∗ _ ∗ _ ∗ _ ∗ _ ∗ _) $$
@@ -3848,12 +3721,12 @@ private theorem ps_main_bb1_to_exit
         isplitl [Hvu6]; · iexact Hvu6
         isplitl [Hout6]; · iexact Hout6
         iexact Herr6
-      iapply iwp_itree_mono $$ HlocR
+      iapply ps_wpi_mono $$ HlocR
       intro ((pl, ty_d), th1); iintro ⟨%hpl, Hf1_7, Hpib4_7, Hp7, Hcnt7, Hlcnt7, Hp0u7, Hrp7, Hlu7, Htu7, Hvu7, Hout7, Herr7⟩
       injection hpl with hplt hth1; injection hplt with hpl_eq htyd_eq; subst hpl_eq htyd_eq hth1
       dsimp only [SpecList.mapStateM, Bind.bind, ExceptT.bind, ExceptT.bindCont, ITree.pure, Pure.pure, ExceptT.pure, ITree.bind, Prod.fst, Prod.snd]
-      iapply ps_iwp_except_ret_ok
-      iapply fupd_iwp_itree
+      iapply ps_wpi_except_ret_ok
+      iapply fupd_wpi
       imod (token_alloc (GF := MiniRustParGF)) with ⟨%γInit, HtokI⟩
       imod (token_alloc (GF := MiniRustParGF)) with ⟨%γDone, HtokD⟩
       imodintro
@@ -3884,7 +3757,6 @@ private theorem ps_main_bb1_to_exit
       isplitl [Hlu7]; · iexact Hlu7
       iintro Hlp8
       dsimp only
-      iapply ps_step_fupd_intro
       iapply (ps_main_bb2_to_exit env γInit γDone retPtr pPtr lidPtr tidPtr valPtr p workerPtr
         hal_p hinb_p0 hinb_p4 hinb_p8 hp_pos hfn_w hget_w hstdout)
       isplitl [Hcnt7]; · iexact Hcnt7
@@ -3976,7 +3848,7 @@ private theorem ps_stack_alloc_to_uninit {GF : BundledGFunctors} [BasicMemGS X86
     iexact Hslice
 
 private theorem ps_main_storageLive_step
-    [InvGS_gen .hasNoLC MiniRustParGF] [BasicMemGS X86_64 MiniRustParGF] [OutputGS MiniRustParGF]
+    [InvGS MiniRustParGF] [BasicMemGS X86_64 MiniRustParGF] [OutputGS MiniRustParGF]
     [ThreadStatusGS MiniRustParGF] [ParLockGS MiniRustParGF]
     (env : GlobalEnv (BasicMem X86_64))
     (fr : StackFrame (BasicMem X86_64)) (blk : BasicBlock)
@@ -3993,28 +3865,25 @@ private theorem ps_main_storageLive_step
     let cont : IProp MiniRustParGF := iprop(∀ ptr : psPtr,
       place_pts_uninit X86_64 env { ptr := ptr.widen none, aligned := true } (.own 1) ty -∗
       P -∗
-      par_thread_steps env (basicMem_iHandler X86_64 (parShowcaseTermPost .MemoryLeak))
-        parShowcaseTermPost (0 : Int)
+      threadWP env parShowcaseTermPost (0 : Int)
         { stack := [{ fr with locals := fr.locals.insertOnly loc ptr, next_stmt := fr.next_stmt + 1 }],
           state := .Enabled, unwind_payloads := [] })
     P ∗ cont ⊢
-      par_thread_steps env (basicMem_iHandler X86_64 (parShowcaseTermPost .MemoryLeak))
-        parShowcaseTermPost (0 : Int)
+      threadWP env parShowcaseTermPost (0 : Int)
         { stack := [fr], state := .Enabled, unwind_payloads := [] } := by
   intro cont
   iintro ⟨HP, Hcont⟩
   iapply ps_par_step_fold_lang
-  iapply (iwp_stepLang_stmt_singleton (psParH env 0) parShowcaseTermPost
+  iapply (iwp_stepLang_stmt_singleton (threadWP env parShowcaseTermPost) parShowcaseTermPost (0 : Int)
     fr .Enabled [] env blk (.StorageLive loc) hblk hne hstmt _ iprop(P ∗ cont) ?_)
   · iintro ⟨HP', Hcont'⟩
-    ihave Hsl := ps_iwp_frame_emp (iwp_evalStatement_storageLive (psParH env 0) NoErrPost
-      (LeakPost := parShowcaseTermPost .MemoryLeak)
+    ihave Hsl := ps_wpi_frame_emp (iwp_evalStatement_storageLive (threadWP env parShowcaseTermPost) NoErrPost (0 : Int)
       { stack := [fr], state := .Enabled, unwind_payloads := [] }
       env [] fr loc ty size align fr.locals rfl hloc_ty hlay hrem hvsz)
       iprop(P ∗ cont) $$ [HP' Hcont']
     · isplitl [HP']; · iexact HP'
       iexact Hcont'
-    iapply iwp_itree_mono $$ Hsl
+    iapply ps_wpi_mono $$ Hsl
     intro th1
     iintro ⟨⟨%id, %addr, ⟨%hpos, %hal, %hinb, %hth1⟩, #Hinfo, Halive, Hslice⟩, HP2, Hcont2⟩
     subst hth1
@@ -4023,7 +3892,6 @@ private theorem ps_main_storageLive_step
     isplitr
     · ipureintro; rfl
     · dsimp only [List.nil_append]
-      iapply ps_step_fupd_intro
       ihave Hpu := (ps_stack_alloc_to_uninit env id ptr size align ty rfl hal hlay hlay?) $$ [Hslice]
       · isplitr; · iexact Hinfo
         iexact Hslice
@@ -4033,7 +3901,7 @@ private theorem ps_main_storageLive_step
     iexact Hcont
 
 private theorem ps_main_bb0_to_exit
-    [InvGS_gen .hasNoLC MiniRustParGF] [BasicMemGS X86_64 MiniRustParGF] [OutputGS MiniRustParGF]
+    [InvGS MiniRustParGF] [BasicMemGS X86_64 MiniRustParGF] [OutputGS MiniRustParGF]
     [ThreadStatusGS MiniRustParGF] [ParLockGS MiniRustParGF]
     (env : GlobalEnv (BasicMem X86_64))
     (retPtr workerPtr : psPtr)
@@ -4043,8 +3911,7 @@ private theorem ps_main_bb0_to_exit
     thread_count 1 ∗ par_lock_count 0 ∗
       place_pts X86_64 env { ptr := retPtr.widen none, aligned := true } (.own 1) unitValue unitTy ∗
       output_is .Stdout "" ∗ output_is .Stderr "" ⊢@{IProp MiniRustParGF}
-      par_thread_steps env (basicMem_iHandler X86_64 (parShowcaseTermPost .MemoryLeak))
-        parShowcaseTermPost (0 : Int)
+      threadWP env parShowcaseTermPost (0 : Int)
         { stack := [psMainFrame (psMainLocals1 retPtr) (psBb 0) 0],
           state := .Enabled, unwind_payloads := [] } := by
   iintro ⟨Hcnt, Hlcnt, Hrp, Hout, Herr⟩
@@ -4135,8 +4002,7 @@ private theorem ps_main_bb0_to_exit
         terminator := .Intrinsic .Allocate [.Constant (.Int 8) psU32Ty, .Constant (.Int 4) psU32Ty]
           (.Local psMPtr) (some (psBb 1)),
         kind := .Regular } := rfl
-  iapply (iwp_stepLang_terminator_singleton (psParH env 0) parShowcaseTermPost
-    (LeakPost := parShowcaseTermPost .MemoryLeak)
+  iapply (iwp_stepLang_terminator_singleton (threadWP env parShowcaseTermPost) parShowcaseTermPost (0 : Int)
     (psMainFrame locs (psBb 0) 4) .Enabled [] env _ hblk0' rfl _
     (iprop(thread_count 1 ∗ par_lock_count 0 ∗
       place_pts X86_64 env { ptr := retPtr.widen none, aligned := true } (.own 1) unitValue unitTy ∗
@@ -4147,7 +4013,7 @@ private theorem ps_main_bb0_to_exit
       output_is .Stdout "" ∗ output_is .Stderr "")) ?_)
   · iintro ⟨Hcnt', Hlcnt', Hrp', Hp_u', Hlu', Htu', Hvu', Hout', Herr'⟩
     iapply (iwp_evalTerminator_intrinsic (by unfold Target.WidePtrWf IntType.align IntType.usizeTy; rfl)
-      (psParH env 0) parShowcaseTermPost (LeakPost := parShowcaseTermPost .MemoryLeak)
+      (threadWP env parShowcaseTermPost) parShowcaseTermPost (0 : Int)
       { stack := [psMainFrame locs (psBb 0) 4], state := .Enabled, unwind_payloads := [] }
       env .Allocate [.Constant (.Int 8) psU32Ty, .Constant (.Int 4) psU32Ty] (.Local psMPtr) (psBb 1) _
       (iprop(thread_count 1 ∗ par_lock_count 0 ∗
@@ -4159,8 +4025,7 @@ private theorem ps_main_bb0_to_exit
         output_is .Stdout "" ∗ output_is .Stderr "")) ?_)
     {
     iintro ⟨Hcnt2, Hlcnt2, Hrp2, Hp_u2, Hlu2, Htu2, Hvu2, Hout2, Herr2⟩
-    ihave HlocR := ps_iwp_frame_emp (iwp_evalPlace_local (psParH env 0) NoErrPost
-      (LeakPost := parShowcaseTermPost .MemoryLeak)
+    ihave HlocR := ps_wpi_frame_emp (iwp_evalPlace_local (threadWP env parShowcaseTermPost) NoErrPost (0 : Int)
       { stack := [psMainFrame locs (psBb 0) 4], state := .Enabled, unwind_payloads := [] }
       env psMPtr (psMainFrame locs (psBb 0) 4) psRawPtrTy pPtr rfl rfl rfl)
       iprop(_ ∗ _ ∗ _ ∗ _ ∗ _ ∗ _ ∗ _ ∗ _ ∗ _) $$
@@ -4174,7 +4039,7 @@ private theorem ps_main_bb0_to_exit
       isplitl [Hvu2]; · iexact Hvu2
       isplitl [Hout2]; · iexact Hout2
       iexact Herr2
-    iapply iwp_itree_mono $$ HlocR
+    iapply ps_wpi_mono $$ HlocR
     intro ((pl, ty_d), th1); iintro ⟨%hpl, Hcnt3, Hlcnt3, Hrp3, Hp_u3, Hlu3, Htu3, Hvu3, Hout3, Herr3⟩
     injection hpl with hplt hth1; injection hplt with hpl_eq htyd_eq; subst hpl_eq htyd_eq hth1
     have hmap2 : SpecList.mapStateM
@@ -4190,9 +4055,8 @@ private theorem ps_main_bb0_to_exit
       simp only [SpecList.mapStateM, bind_assoc, pure_bind]
     dsimp only
     rw [hmap2]
-    iapply (iwp_itree_noErr_bind (lang_iHandler X86_64 (psParH env 0) (parShowcaseTermPost .MemoryLeak)) NoErrPost)
-    ihave Hv8 := ps_iwp_frame_emp (iwp_evalValue_constant_int (psParH env 0) NoErrPost
-      (LeakPost := parShowcaseTermPost .MemoryLeak)
+    iapply (wpi_lang_noErr_bind (threadWP env parShowcaseTermPost) NoErrPost (0 : Int) ⊤ ⊤ ⊤)
+    ihave Hv8 := ps_wpi_frame_emp (iwp_evalValue_constant_int (threadWP env parShowcaseTermPost) NoErrPost (0 : Int)
       { stack := [psMainFrame locs (psBb 0) 4], state := .Enabled, unwind_payloads := [] }
       env 8 psU32Ty) iprop(_ ∗ _ ∗ _ ∗ _ ∗ _ ∗ _ ∗ _ ∗ _ ∗ _) $$
       [Hcnt3 Hlcnt3 Hrp3 Hp_u3 Hlu3 Htu3 Hvu3 Hout3 Herr3]
@@ -4205,13 +4069,12 @@ private theorem ps_main_bb0_to_exit
       isplitl [Hvu3]; · iexact Hvu3
       isplitl [Hout3]; · iexact Hout3
       iexact Herr3
-    iapply iwp_itree_mono $$ Hv8
+    iapply ps_wpi_mono $$ Hv8
     intro (a1, th1'); iintro ⟨%ha1, Hcnt4, Hlcnt4, Hrp4, Hp_u4, Hlu4, Htu4, Hvu4, Hout4, Herr4⟩
     injection ha1 with ha1t hth1'; subst ha1t hth1'
     dsimp only [Prod.fst, Prod.snd]
-    iapply (iwp_itree_noErr_bind (lang_iHandler X86_64 (psParH env 0) (parShowcaseTermPost .MemoryLeak)) NoErrPost)
-    ihave Hv4 := ps_iwp_frame_emp (iwp_evalValue_constant_int (psParH env 0) NoErrPost
-      (LeakPost := parShowcaseTermPost .MemoryLeak)
+    iapply (wpi_lang_noErr_bind (threadWP env parShowcaseTermPost) NoErrPost (0 : Int) ⊤ ⊤ ⊤)
+    ihave Hv4 := ps_wpi_frame_emp (iwp_evalValue_constant_int (threadWP env parShowcaseTermPost) NoErrPost (0 : Int)
       { stack := [psMainFrame locs (psBb 0) 4], state := .Enabled, unwind_payloads := [] }
       env 4 psU32Ty) iprop(_ ∗ _ ∗ _ ∗ _ ∗ _ ∗ _ ∗ _ ∗ _ ∗ _) $$
       [Hcnt4 Hlcnt4 Hrp4 Hp_u4 Hlu4 Htu4 Hvu4 Hout4 Herr4]
@@ -4224,11 +4087,11 @@ private theorem ps_main_bb0_to_exit
       isplitl [Hvu4]; · iexact Hvu4
       isplitl [Hout4]; · iexact Hout4
       iexact Herr4
-    iapply iwp_itree_mono $$ Hv4
+    iapply ps_wpi_mono $$ Hv4
     intro (a2, th2); iintro ⟨%ha2, Hcnt5, Hlcnt5, Hrp5, Hp_u5, Hlu5, Htu5, Hvu5, Hout5, Herr5⟩
     injection ha2 with ha2t hth2; subst ha2t hth2
     dsimp only [Bind.bind, ExceptT.bind, ExceptT.bindCont, ITree.pure, Pure.pure, ExceptT.pure, ITree.bind, Prod.fst, Prod.snd]
-    iapply ps_iwp_except_ret_ok
+    iapply ps_wpi_except_ret_ok
     have halc_eq : Thread.evalIntrinsicLang
         { stack := [psMainFrame locs (psBb 0) 4], state := .Enabled, unwind_payloads := [] }
         env .Allocate [(.Int 8, psU32Ty), (.Int 4, psU32Ty)] psRawPtrTy =
@@ -4236,8 +4099,7 @@ private theorem ps_main_bb0_to_exit
         { stack := [psMainFrame locs (psBb 0) 4], state := .Enabled, unwind_payloads := [] }
         env .Allocate [(.Int 8, psU32Ty), (.Int 4, psU32Ty)] (.Ptr (.Raw .None)) := rfl
     rw [halc_eq]
-    ihave HallocF := ps_iwp_frame_emp (iwp_evalIntrinsic_allocate (psParH env 0) NoErrPost
-      (LeakPost := parShowcaseTermPost .MemoryLeak)
+    ihave HallocF := ps_wpi_frame_emp (iwp_evalIntrinsic_allocate (threadWP env parShowcaseTermPost) NoErrPost (0 : Int)
       { stack := [psMainFrame locs (psBb 0) 4], state := .Enabled, unwind_payloads := [] }
       env 8 4 psU32Ty psU32Ty (.Raw .None) psSz8 psAl4 rfl rfl rfl (by decide))
       iprop(_ ∗ _ ∗ _ ∗ _ ∗ _ ∗ _ ∗ _ ∗ _ ∗ _) $$
@@ -4251,7 +4113,7 @@ private theorem ps_main_bb0_to_exit
       isplitl [Hvu5]; · iexact Hvu5
       isplitl [Hout5]; · iexact Hout5
       iexact Herr5
-    iapply iwp_itree_mono $$ HallocF
+    iapply ps_wpi_mono $$ HallocF
     intro (res, th3)
     iintro ⟨⟨%id, %addr, ⟨%hpos, %hal_p, %hinb_p8, %hres⟩, #Hinfo, Halive, Hslice⟩,
       Hcnt6, Hlcnt6, Hrp6, Hp_u6, Hlu6, Htu6, Hvu6, Hout6, Herr6⟩
@@ -4270,8 +4132,9 @@ private theorem ps_main_bb0_to_exit
     · isplitr; · iexact Hinfo
       isplitl [Halive]; · iexact Halive
       iexact Hslice
+    iapply threadWP_fupd
     imod Hsplit with ⟨#Hpib4, Hp0u, Hf1u⟩
-    iapply ps_step_fupd_intro
+    imodintro
     iapply (ps_main_bb1_to_exit env retPtr pPtr lidPtr tidPtr valPtr p workerPtr
       hal_p hinb_p0 hinb_p4 hinb_p8 hpos hfn_w hget_w hstdout)
     isplitl [Hcnt6]; · iexact Hcnt6
@@ -4314,14 +4177,10 @@ theorem parShowcaseProg_itree_safe_io :
     SafeStepsIO (fun s => (Machine.step s).run) parShowcaseTermOk "" ""
       (Machine.new (BasicMem X86_64) parShowcaseProg () .Stdout .Stderr).run :=
   minirust_iris_par_verify_io_step parShowcaseProg parShowcaseProg_initOk
-    (fun [InvGS_gen .hasNoLC MiniRustParGF] [OutputGS MiniRustParGF]
+    (fun [InvGS MiniRustParGF] [OutputGS MiniRustParGF]
          [ThreadStatusGS MiniRustParGF] [ParLockGS MiniRustParGF] => parShowcaseTermPost)
     parShowcaseTermOk
     (fun info out err => parShowcaseTermPost_sound info out err)
-    (by
-      intro _ _ _ _
-      unfold parShowcaseTermPost
-      ipureintro; trivial)
     (fun m₀ start_fn ret_ty t₀ retPtr retId => by
       iintro %hpost Hres Hcnt Hlcnt Hout Herr
       have hprog : m₀.toGlobalEnv.prog = parShowcaseProg := hpost.prog_eq

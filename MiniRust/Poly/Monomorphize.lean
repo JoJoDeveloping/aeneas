@@ -72,6 +72,50 @@ private def scalarResolved? (T : Type) [Target T] (ty : Ty) (inhabited : Bool :=
     }
   }
 
+private def decodeLittleEndianInt? (bytes : List (Option UInt8)) (ty : Ty) : Except String Int := do
+  let mut bs : List UInt8 := []
+  for ob in bytes do
+    match ob with
+    | some b => bs := bs ++ [b]
+    | none => throw "TraitConst global contains uninit bytes"
+  let rawNat : Nat := bs.foldr (fun b acc => b.toNat + 256 * acc) 0
+  let it? : Option IntType := match ty with
+    | .Int it => some it
+    | .PatternedPrim (.Int it) _ => some it
+    | _ => none
+  match it? with
+  | some it =>
+    let bits := 8 * it.size.bytes.toNat
+    if it.signed == .Signed && bits > 0 then
+      let half := 1 <<< (bits - 1)
+      let twoPow := 1 <<< bits
+      if rawNat ≥ half then return Int.ofNat rawNat - Int.ofNat twoPow
+      else return Int.ofNat rawNat
+    else
+      return Int.ofNat rawNat
+  | none =>
+    match ty with
+    | .Bool => return (if rawNat != 0 then 1 else 0)
+    | _ => throw s!"non-integer TraitConst target type {repr ty}"
+
+private def evalSizedTypePropInt? (T : Type) [Target T] (name : String)
+    (implTys : List ResolvedTy) : Option Int :=
+  match implTys with
+  | rSelf :: _ =>
+    match rSelf.pointee.layout with
+    | .Sized sz al =>
+      match name with
+      | "core::mem::SizedTypeProperties::SIZE" => some sz.bytes
+      | "core::mem::SizedTypeProperties::ALIGN" => some al.bytes
+      | "core::mem::SizedTypeProperties::IS_ZST" => some (if sz.bytes == 0 then 1 else 0)
+      | "core::mem::SizedTypeProperties::MAX_SLICE_LEN" =>
+        let bits := (Target.ptrSize T).bytes.toNat * 8
+        let isizeMax : Int := Int.ofNat ((1 <<< (bits - 1)) - 1)
+        some (if sz.bytes == 0 then isizeMax else isizeMax / sz.bytes)
+      | _ => none
+    | _ => none
+  | [] => none
+
 mutual
   def resolveConstInt? (T : Type) [Target T] (bundle : PolyBundle) (env : MonoEnv)
       (c : PolyConst) (fuel : Nat := 64) : Except String Int :=
@@ -94,6 +138,24 @@ mutual
         let r ← resolvePoly? T bundle env pty false fuel'
         let .Sized _ al := r.pointee.layout | throw "AlignOf: unsized type"
         return al.bytes
+      | .TraitConst trId cid => do
+        match ← resolveTraitRef? T bundle env trId fuel' with
+        | .Impl implId implTys implConsts implTrs =>
+          let timpl ← findTraitImpl? bundle implId
+          let some (_, gref) := timpl.consts.find? (fun p => p.1 == cid)
+            | throw s!"TraitImpl {timpl.name} missing associated const {cid}"
+          let some g := bundle.globals.find? (·.id == gref.declId)
+            | throw s!"missing TraitConst global {gref.declId}"
+          match g.bytes with
+          | some bytes =>
+            let gEnv : MonoEnv := { tyArgs := implTys, constArgs := implConsts, traitArgs := implTrs }
+            let gRes ← resolvePoly? T bundle gEnv g.ty false fuel'
+            decodeLittleEndianInt? bytes gRes.ty
+          | none =>
+            match evalSizedTypePropInt? T g.name implTys with
+            | some n => return n
+            | none => throw s!"TraitConst global `{g.name}` (#{g.id}) has no static bytes"
+        | other => throw s!"cannot resolve TraitConst for non-concrete TraitRef {repr other}"
       | other => throw s!"non-integer PolyConst {repr other}"
   termination_by structural fuel
 
@@ -119,10 +181,63 @@ mutual
         else match env.traitArgs[cid]? with
         | some tr => return tr
         | none => throw s!"missing TraitClause {cid} in env"
-      | .BuiltinOrAuto tid isNoop _ =>
-        if isNoop then return .NoopDestruct else return .Builtin tid
+      | .BuiltinOrAuto tid isNoop _ assocTypes pointeeSelfTy? =>
+        if isNoop then return .NoopDestruct
+        else
+          let mut resolvedAssoc := assocTypes.filterMap fun (aid, pty) =>
+            match resolvePoly? T bundle env pty false fuel' with
+            | .ok r => some (aid, r)
+            | .error _ =>
+              match resolvePoly? T bundle env pty true fuel' with
+              | .ok r => some (aid, r)
+              | .error _ => none
+          if let some selfPolyTy := pointeeSelfTy? then
+            if !(resolvedAssoc.any (·.1 == 0)) then
+              match resolveMetaKind? T bundle env selfPolyTy fuel' with
+              | .ok mk =>
+                let metaTy : Ty := match mk with
+                  | .None => unitTy
+                  | .ElementCount => .Int (IntType.usizeTy T)
+                  | .VTablePointer vtId => .Ptr (.VTablePtr vtId)
+                if let .ok r := scalarResolved? T metaTy then
+                  resolvedAssoc := (0, r) :: resolvedAssoc
+              | .error _ => pure ()
+          return .Builtin tid resolvedAssoc
       | .SelfId tid => return .Builtin tid
-      | .Dyn tid => return .Dyn tid
+      | .Dyn tid tArgs cArgs =>
+        let mut rTys : List ResolvedTy := []
+        for t in tArgs do
+          match resolvePoly? T bundle env t true fuel' with
+          | .ok r => rTys := rTys ++ [r]
+          | .error _ =>
+            if let .ok fb := scalarResolved? T unitTy then
+              rTys := rTys ++ [{ fb with isPointeeOnly := true }]
+        let mut mConsts : List Int := []
+        for c in cArgs do
+          match resolveConstInt? T bundle env c fuel' with
+          | .ok n => mConsts := mConsts ++ [n]
+          | .error _ => mConsts := mConsts ++ [0]
+        return .Dyn tid rTys mConsts
+      | .ItemClause baseId assocId cid tid =>
+        match ← resolveTraitRef? T bundle env baseId fuel' with
+        | .Impl implId implTys implConsts implTrs =>
+          let timpl ← findTraitImpl? bundle implId
+          match timpl.typeClauses.find? (fun p => p.1 == assocId) with
+          | some (_, clauses) =>
+            match clauses[cid]? with
+            | some clauseId =>
+              resolveTraitRef? T bundle
+                { tyArgs := implTys, constArgs := implConsts, traitArgs := implTrs }
+                clauseId fuel'
+            | none =>
+              if clauses.isEmpty then return .Builtin tid
+              else throw s!"TraitImpl {timpl.name} assoc #{assocId} missing type_clause {cid}"
+          | none =>
+            if timpl.typeClauses.isEmpty then return .Builtin tid
+            else throw s!"TraitImpl {timpl.name} missing type_clauses for assoc #{assocId}"
+        | .Builtin _ _ => return .Builtin tid
+        | .Dyn _ _ _ => return .Dyn tid
+        | .NoopDestruct => return .Builtin tid
       | .ParentClause baseId cid tid =>
         match ← resolveTraitRef? T bundle env baseId fuel' with
         | .Impl implId implTys implConsts implTrs =>
@@ -138,14 +253,14 @@ mutual
               return .Builtin tid
             else
               throw s!"TraitImpl {timpl.name} missing implied_trait_ref {cid}"
-        | .Builtin _ =>
+        | .Builtin _ _ =>
           match ← getTraitRefDef? bundle baseId with
-          | .BuiltinOrAuto _ _ parents =>
+          | .BuiltinOrAuto _ _ parents _ _ =>
             match parents[cid]? with
             | some parentId => resolveTraitRef? T bundle env parentId fuel'
             | none => return .Builtin tid
           | _ => return .Builtin tid
-        | .Dyn _ => return .Dyn tid
+        | .Dyn _ _ _ => return .Dyn tid
         | .NoopDestruct => return .Builtin tid
       | .Unsupported msg => throw s!"unsupported TraitRef: {msg}"
   termination_by structural fuel
@@ -224,6 +339,11 @@ mutual
             traitArgs := implTrs
           }
           resolveMetaKind? T bundle implEnv assocPolyTy fuel'
+        | .Builtin tid assocTypes =>
+          match assocTypes.find? (fun p => p.1 == assocId) with
+          | some (_, r) => return r.pointee.layout.metaKind
+          | none =>
+            throw s!"cannot resolve pointer metadata for TraitType (assoc #{assocId}) on Builtin TraitRef {tid}"
         | other => throw s!"cannot resolve pointer metadata for TraitType on non-concrete TraitRef {repr other}"
       | .Adt declId tArgs cArgs trArgs =>
         let adt ← findAdt? bundle declId
@@ -400,6 +520,14 @@ mutual
             traitArgs := implTrs
           }
           resolvePoly? T bundle implEnv assocPolyTy allowPointeeOnly fuel'
+        | .Builtin tid assocTypes =>
+          match assocTypes.find? (fun p => p.1 == assocId) with
+          | some (_, r) =>
+            if r.isPointeeOnly && !allowPointeeOnly then
+              throw s!"pointee-only associated type {assocId} on Builtin TraitRef {tid} cannot be used by value"
+            return r
+          | none =>
+            throw s!"cannot resolve TraitType (assoc #{assocId}) on Builtin TraitRef {tid}"
         | other => throw s!"cannot resolve TraitType on non-concrete TraitRef {repr other}"
       | .Unsupported msg => throw s!"unsupported PolyTy: {msg}"
   termination_by structural fuel
@@ -433,6 +561,10 @@ structure MonoState where
   vtableAssigned : List (VTableMonoKey × VTableName) := []
   vtables : SpecMap VTableName VTable := SpecMap.empty
   nextVTableId : Nat := 0
+  dynTrampolines : List ((Nat × Nat × List Ty × Ty) × FnName) := []
+  staticGlobalGetters : List ((Nat × Ty) × FnName) := []
+  promotedGlobals : List (GlobalName × Global) := []
+  nextPromotedGlobalId : Nat := 1000000
 
 private def markGlobalUsed (st : MonoState) (gid : Nat) : MonoState :=
   if st.usedGlobals.contains gid then st
@@ -453,22 +585,25 @@ private def internInst (st : MonoState) (key : MonoKey) : FnName × MonoState :=
         assignedByFun := st.assignedByFun.insert key.funId ((key, nm) :: bucket)
         nextFnId := st.nextFnId + 1 })
 
-/-- Single shared callee resolver used by both `completeBundleOracle?` and `monomorphize?`.
-    Assumes `TraitImpl.methods` have already flattened their child binder so impl vars occupy
-    `0 .. nImpl - 1` and method vars occupy `nImpl .. nImpl + nMethod - 1`.
-    Returns `none` exclusively for `NoopDestruct`. -/
-def resolveCalleeTarget? (T : Type) [Target T] (bundle : PolyBundle) (env : MonoEnv)
-    (callee : PolyCallee) : Except String (Option MonoKey) := do
+private inductive ResolvedCallee where
+  | noopDestruct
+  | mono (key : MonoKey)
+  | dynDispatch (tid : Nat) (dynTys : List ResolvedTy) (dynConsts : List Int)
+      (methodId : Nat) (mCallTys : List ResolvedTy) (mCallConsts : List Int) (mCallTrs : List ResolvedTraitRef)
+  | staticGlobalGetter (globalId : Nat) (ty : Ty)
+
+private def resolveCalleeFull? (T : Type) [Target T] (bundle : PolyBundle) (env : MonoEnv)
+    (callee : PolyCallee) : Except String ResolvedCallee := do
   match callee with
   | .Fun fref =>
     let rTys ← fref.typeArgs.mapM (resolvePoly? T bundle env)
     let mConsts ← fref.constArgs.mapM (resolveConstInt? T bundle env)
     let mTrs ← fref.traitRefs.mapM (resolveTraitRef? T bundle env)
-    return some { funId := fref.funId, env := { tyArgs := rTys, constArgs := mConsts, traitArgs := mTrs } }
+    return .mono { funId := fref.funId, env := { tyArgs := rTys, constArgs := mConsts, traitArgs := mTrs } }
   | .Trait traitRef methodId mTysPoly mConstsPoly mTrsPoly =>
     let resolvedRef ← resolveTraitRef? T bundle env traitRef
     match resolvedRef with
-    | .NoopDestruct => return none
+    | .NoopDestruct => return .noopDestruct
     | .Impl implId implTys implConsts implTrs =>
       let timpl ← findTraitImpl? bundle implId
       let some (_, methodFun) := timpl.methods.find? (fun p => p.1 == methodId)
@@ -484,22 +619,191 @@ def resolveCalleeTarget? (T : Type) [Target T] (bundle : PolyBundle) (env : Mono
       let fTys ← methodFun.typeArgs.mapM (resolvePoly? T bundle combinedEnv)
       let fConsts ← methodFun.constArgs.mapM (resolveConstInt? T bundle combinedEnv)
       let fTrs ← methodFun.traitRefs.mapM (resolveTraitRef? T bundle combinedEnv)
-      return some {
+      return .mono {
         funId := methodFun.funId
         env := { tyArgs := fTys, constArgs := fConsts, traitArgs := fTrs }
       }
+    | .Dyn tid dynTys dynConsts =>
+      let rCallTys ← mTysPoly.mapM (resolvePoly? T bundle env)
+      let mCallConsts ← mConstsPoly.mapM (resolveConstInt? T bundle env)
+      let mCallTrs ← mTrsPoly.mapM (resolveTraitRef? T bundle env)
+      return .dynDispatch tid dynTys dynConsts methodId rCallTys mCallConsts mCallTrs
     | _ => throw s!"cannot monomorphize non-concrete TraitRef {repr resolvedRef}"
+  | .TraitConstInit trId cid =>
+    let resolvedRef ← resolveTraitRef? T bundle env trId
+    match resolvedRef with
+    | .Impl implId implTys implConsts implTrs =>
+      let timpl ← findTraitImpl? bundle implId
+      let some (_, gref) := timpl.consts.find? (fun p => p.1 == cid)
+        | throw s!"TraitImpl `{timpl.name}` (#{implId}) missing associated const {cid}"
+      let some g := bundle.globals.find? (·.id == gref.declId)
+        | throw s!"missing TraitConst global {gref.declId}"
+      let implEnv : MonoEnv := { tyArgs := implTys, constArgs := implConsts, traitArgs := implTrs }
+      let gTys ← gref.typeArgs.mapM (resolvePoly? T bundle implEnv)
+      let gConsts ← gref.constArgs.mapM (resolveConstInt? T bundle implEnv)
+      let gTrs ← gref.traitRefs.mapM (resolveTraitRef? T bundle implEnv)
+      let gEnv : MonoEnv := { tyArgs := gTys, constArgs := gConsts, traitArgs := gTrs }
+      match g.initFun? with
+      | some initFid =>
+        let initEnv ←
+          if g.initTypeArgs.isEmpty && g.initConstArgs.isEmpty && g.initTraitRefs.isEmpty then
+            pure gEnv
+          else
+            let iTys ← g.initTypeArgs.mapM (resolvePoly? T bundle gEnv)
+            let iConsts ← g.initConstArgs.mapM (resolveConstInt? T bundle gEnv)
+            let iTrs ← g.initTraitRefs.mapM (resolveTraitRef? T bundle gEnv)
+            pure { tyArgs := iTys, constArgs := iConsts, traitArgs := iTrs }
+        return .mono { funId := initFid, env := initEnv }
+      | none =>
+        if g.bytes.isSome then
+          let gTy ← resolvePolyTy? T bundle gEnv g.ty
+          return .staticGlobalGetter g.id gTy
+        else
+          throw s!"TraitConstInit global `{g.name}` (#{g.id}) has neither static bytes nor initFun"
+    | _ => throw s!"cannot monomorphize non-concrete TraitConstInit ref {repr resolvedRef}"
+
+/-- Single shared callee resolver used by `completeBundleOracle?`.
+    Assumes `TraitImpl.methods` have already flattened their child binder so impl vars occupy
+    `0 .. nImpl - 1` and method vars occupy `nImpl .. nImpl + nMethod - 1`.
+    Returns `none` for `NoopDestruct`, runtime `Dyn` vtable dispatch, and static global getters. -/
+def resolveCalleeTarget? (T : Type) [Target T] (bundle : PolyBundle) (env : MonoEnv)
+    (callee : PolyCallee) : Except String (Option MonoKey) := do
+  match ← resolveCalleeFull? T bundle env callee with
+  | .mono key => return some key
+  | .noopDestruct | .dynDispatch .. | .staticGlobalGetter .. => return none
+
+private def findTraitDecl? (bundle : PolyBundle) (id : Nat) : Except String PolyTraitDecl :=
+  match bundle.traits.find? (·.id == id) with
+  | some td => return td
+  | none => throw s!"missing PolyTraitDecl {id}"
 
 private def findVTableDecl? (bundle : PolyBundle) (id : Nat) : Except String PolyVTableDecl :=
   match bundle.vtables.find? (·.id == id) with
   | some vt => return vt
   | none => throw s!"missing PolyVTableDecl {id}"
 
+private def internDynDispatchTrampoline? (T : Type) [Target T] (bundle : PolyBundle)
+    (tid : Nat) (dynTys : List ResolvedTy) (dynConsts : List Int) (methodId : Nat)
+    (mCallTys : List ResolvedTy) (mCallConsts : List Int) (mCallTrs : List ResolvedTraitRef)
+    (st : MonoState) : Except String (FnName × MonoState) := do
+  let td ← findTraitDecl? bundle tid
+  let some (_, slotIdx) := td.vtableMethodMap.find? (fun p => p.1 == methodId)
+    | throw s!"TraitDecl `{td.name}` (#{tid}) missing vtable slot for method {methodId}"
+  let some (some msig) := td.methodSigs[methodId]?
+    | throw s!"TraitDecl `{td.name}` (#{tid}) missing signature for method {methodId}"
+  let dynSelfTys ←
+    if dynTys.isEmpty then
+      let tn : TraitName := ⟨mkName tid⟩
+      pure [{
+        ty := .TraitObject tn
+        pointee := {
+          layout := .TraitObject tn
+          inhabited := true
+          unsafe_cells := .TraitObject
+          freeze := false
+          unpin := false
+        }
+      }]
+    else
+      pure dynTys
+  let dynEnv : MonoEnv := {
+    tyArgs := dynSelfTys ++ mCallTys
+    constArgs := dynConsts ++ mCallConsts
+    traitArgs := [.Dyn tid dynTys dynConsts] ++ mCallTrs
+  }
+  let argTys ← msig.inputs.mapM (resolvePolyTy? T bundle dynEnv)
+  let retTy ← resolvePolyTy? T bundle dynEnv msig.output
+  let some recvTy := argTys[0]?
+    | throw s!"dyn dispatch on `{td.name}` method {methodId} has no receiver argument"
+  let expectedMk := PointerMetaKind.VTablePointer ⟨mkName tid⟩
+  match recvTy with
+  | .Ptr pt =>
+    if pt.metaKind != expectedMk then
+      throw s!"dyn dispatch receiver on `{td.name}` method {methodId} has wrong pointer metadata {repr pt.metaKind}"
+  | _ =>
+    throw s!"dyn dispatch receiver on `{td.name}` method {methodId} is not a wide pointer: {repr recvTy}"
+  let cacheKey := (tid, slotIdx, argTys, retTy)
+  match st.dynTrampolines.find? (fun p => p.1 == cacheKey) with
+  | some (_, nm) => return (nm, st)
+  | none =>
+    let fnName : FnName := ⟨mkName st.nextFnId⟩
+    let mut localsMap : SpecMap LocalName Ty := SpecMap.empty
+    localsMap := (localsMap.insert ⟨mkName 0⟩ retTy).2
+    let mut argLocs : List LocalName := []
+    for (aty, idx) in argTys.zipIdx do
+      let loc : LocalName := ⟨mkName (idx + 1)⟩
+      localsMap := (localsMap.insert loc aty).2
+      argLocs := argLocs ++ [loc]
+    let recvMeta := ValueExpr.UnOp .GetMetadata (.Load (.Local ⟨mkName 1⟩))
+    let fnPtrExpr := ValueExpr.UnOp (.VTableMethodLookup ⟨mkName slotIdx⟩) recvMeta
+    let callArgs := argLocs.map fun l => ArgumentExpr.ByValue (.Load (.Local l))
+    let bb0 : BasicBlock := {
+      statements := argLocs.map fun l => .Validate (.Local l) true
+      terminator := .Call fnPtrExpr msig.abi callArgs (.Local ⟨mkName 0⟩) (some ⟨mkName 1⟩) none
+      kind := .Regular
+    }
+    let bb1 : BasicBlock := {
+      statements := []
+      terminator := .Return
+      kind := .Regular
+    }
+    let blocksMap := ((SpecMap.empty.insert ⟨mkName 0⟩ bb0).2.insert ⟨mkName 1⟩ bb1).2
+    let fn : Function := {
+      locals := localsMap
+      args := argLocs
+      ret := ⟨mkName 0⟩
+      calling_convention := msig.abi
+      blocks := blocksMap
+      start := ⟨mkName 0⟩
+      implicit_writes := true
+    }
+    return (fnName, { st with
+      functions := (st.functions.insert fnName fn).2
+      nextFnId := st.nextFnId + 1
+      dynTrampolines := (cacheKey, fnName) :: st.dynTrampolines
+    })
+
+private def internStaticGlobalGetter? (gid : Nat) (ty : Ty) (st : MonoState) :
+    FnName × MonoState :=
+  let cacheKey := (gid, ty)
+  match st.staticGlobalGetters.find? (fun p => p.1 == cacheKey) with
+  | some (_, nm) => (nm, st)
+  | none =>
+    let fnName : FnName := ⟨mkName st.nextFnId⟩
+    let localsMap : SpecMap LocalName Ty := (SpecMap.empty.insert ⟨mkName 0⟩ ty).2
+    let ptrTy : PtrType := .Raw ty.metaKind
+    let ptrExpr : ValueExpr :=
+      .Constant (.GlobalPointer { name := ⟨mkName gid⟩, offset := Size.ZERO }) (.Ptr ptrTy)
+    let bb0 : BasicBlock := {
+      statements := [.Assign (.Local ⟨mkName 0⟩) (.Load (.Deref ptrExpr ty))]
+      terminator := .Return
+      kind := .Regular
+    }
+    let blocksMap := (SpecMap.empty.insert ⟨mkName 0⟩ bb0).2
+    let fn : Function := {
+      locals := localsMap
+      args := []
+      ret := ⟨mkName 0⟩
+      calling_convention := .Rust
+      blocks := blocksMap
+      start := ⟨mkName 0⟩
+      implicit_writes := true
+    }
+    let st1 := markGlobalUsed st gid
+    (fnName, { st1 with
+      functions := (st1.functions.insert fnName fn).2
+      nextFnId := st1.nextFnId + 1
+      staticGlobalGetters := (cacheKey, fnName) :: st1.staticGlobalGetters
+    })
+
 private def resolveCallee? (T : Type) [Target T] (bundle : PolyBundle) (env : MonoEnv)
     (callee : PolyCallee) (st : MonoState) : Except String (FnName × MonoState) := do
-  match ← resolveCalleeTarget? T bundle env callee with
-  | some key => return internInst st key
-  | none => throw "cannot form function pointer to NoopDestruct callee"
+  match ← resolveCalleeFull? T bundle env callee with
+  | .mono key => return internInst st key
+  | .dynDispatch tid dynTys dynConsts methodId mCallTys mCallConsts mCallTrs =>
+    internDynDispatchTrampoline? T bundle tid dynTys dynConsts methodId mCallTys mCallConsts mCallTrs st
+  | .staticGlobalGetter gid gTy => return internStaticGlobalGetter? gid gTy st
+  | .noopDestruct => throw "cannot form function pointer to NoopDestruct callee"
 
 private def internVTable? (T : Type) [Target T] (bundle : PolyBundle)
     (globalId : Nat) (vtEnv : MonoEnv) (st : MonoState) :
@@ -647,13 +951,44 @@ private def lowerConst? (T : Type) [Target T] (bundle : PolyBundle) (env : MonoE
       let (vtName, st') ← internVTable? T bundle vtGid vtEnv st
       return (.Constant (.VTablePointer vtName) expectedTy, st')
     | other => throw s!"cannot resolve TraitVTablePtr for non-concrete TraitRef {repr other}"
+  | .TraitConst trId cid =>
+    let resolvedRef ← resolveTraitRef? T bundle env trId
+    match resolvedRef with
+    | .Impl implId implTys _ _ =>
+      let timpl ← findTraitImpl? bundle implId
+      let some (_, gref) := timpl.consts.find? (fun p => p.1 == cid)
+        | throw s!"TraitImpl `{timpl.name}` (#{implId}) missing associated const {cid}"
+      let some g := bundle.globals.find? (·.id == gref.declId)
+        | throw s!"missing TraitConst global {gref.declId}"
+      if g.bytes.isNone then
+        match evalSizedTypePropInt? T g.name implTys with
+        | some n =>
+          if expectedTy == .Bool then
+            return (.Constant (.Bool (n != 0)) .Bool, st)
+          else
+            return (.Constant (.Int n) expectedTy, st)
+        | none => throw s!"TraitConst global `{g.name}` (#{g.id}) has no static bytes"
+      let ptrTy : PtrType := .Raw expectedTy.metaKind
+      let ptrExpr : ValueExpr := .Constant (.GlobalPointer { name := ⟨mkName gref.declId⟩, offset := Size.ZERO }) (.Ptr ptrTy)
+      return (.Load (.Deref ptrExpr expectedTy), markGlobalUsed st gref.declId)
+    | other => throw s!"cannot resolve TraitConst for non-concrete TraitRef {repr other}"
   | .Unsupported msg => throw s!"unsupported PolyConst: {msg}"
 
 mutual
   private def lowerPlace? (T : Type) [Target T] (bundle : PolyBundle) (env : MonoEnv)
-      (p : PolyPlaceExpr) (st : MonoState) : Except String (PlaceExpr × MonoState) := do
+      (p : PolyPlaceExpr) (st : MonoState)
+      (promotedSub? : Option (Nat × GlobalName × Ty) := none) :
+      Except String (PlaceExpr × MonoState) := do
     match p with
-    | .Local id => return (.Local ⟨mkName id⟩, st)
+    | .Local id =>
+      match promotedSub? with
+      | some (tid, bufName, pointeeTy) =>
+        if id == tid then
+          let ptrExpr : ValueExpr := .Constant (.GlobalPointer { name := bufName, offset := Size.ZERO }) (.Ptr (.Raw .None))
+          return (.Deref ptrExpr pointeeTy, st)
+        else
+          return (.Local ⟨mkName id⟩, st)
+      | none => return (.Local ⟨mkName id⟩, st)
     | .Global declId _ _ =>
       let some g := bundle.globals.find? (·.id == declId)
         | throw s!"missing global {declId}"
@@ -662,51 +997,70 @@ mutual
       let ptrExpr : ValueExpr := .Constant (.GlobalPointer { name := ⟨mkName declId⟩, offset := Size.ZERO }) (.Ptr ptrTy)
       return (.Deref ptrExpr gty, markGlobalUsed st declId)
     | .Deref operand ty =>
-      let (opExpr, st') ← lowerValue? T bundle env operand st
+      let (opExpr, st') ← lowerValue? T bundle env operand st promotedSub?
       let mTy ← resolvePolyTy? T bundle env ty
       return (.Deref opExpr mTy, st')
     | .Field root field =>
-      let (mRoot, st') ← lowerPlace? T bundle env root st
+      let (mRoot, st') ← lowerPlace? T bundle env root st promotedSub?
       return (.Field mRoot (Int.ofNat field), st')
     | .Index root index =>
-      let (mRoot, st1) ← lowerPlace? T bundle env root st
-      let (mIdx, st2) ← lowerValue? T bundle env index st1
+      let (mRoot, st1) ← lowerPlace? T bundle env root st promotedSub?
+      let (mIdx, st2) ← lowerValue? T bundle env index st1 promotedSub?
       return (.Index mRoot mIdx, st2)
     | .Downcast root adtId variantIdx =>
-      let (mRoot, st') ← lowerPlace? T bundle env root st
+      let (mRoot, st') ← lowerPlace? T bundle env root st promotedSub?
       let disc ← variantDiscriminant? bundle adtId variantIdx
       return (.Downcast mRoot disc, st')
   termination_by structural p
 
   private def lowerValueList? (T : Type) [Target T] (bundle : PolyBundle) (env : MonoEnv)
-      (vs : List PolyValueExpr) (st : MonoState) : Except String (List ValueExpr × MonoState) :=
+      (vs : List PolyValueExpr) (st : MonoState)
+      (promotedSub? : Option (Nat × GlobalName × Ty) := none) :
+      Except String (List ValueExpr × MonoState) := do
     match vs with
     | [] => return ([], st)
     | v :: rest => do
-      let (mv, st1) ← lowerValue? T bundle env v st
-      let (mRest, st2) ← lowerValueList? T bundle env rest st1
+      let (mv, st1) ← lowerValue? T bundle env v st promotedSub?
+      let (mRest, st2) ← lowerValueList? T bundle env rest st1 promotedSub?
       return (mv :: mRest, st2)
   termination_by structural vs
 
   private def lowerValue? (T : Type) [Target T] (bundle : PolyBundle) (env : MonoEnv)
-      (v : PolyValueExpr) (st : MonoState) : Except String (ValueExpr × MonoState) := do
+      (v : PolyValueExpr) (st : MonoState)
+      (promotedSub? : Option (Nat × GlobalName × Ty) := none) :
+      Except String (ValueExpr × MonoState) := do
     match v with
     | .Constant c pty =>
       let mTy ← resolvePolyTy? T bundle env pty
-      lowerConst? T bundle env c mTy st
+      match mTy, c with
+      | .Enum variants _ _ _ _, .Int disc _ =>
+        match variants.get disc with
+        | some var => return (.Variant disc (.Tuple [] var.ty) mTy, st)
+        | none => throw s!"invalid enum constant discriminant {disc} in {repr mTy}"
+      | .Enum variants _ _ _ _, .Var depth vid =>
+        if depth != 0 then throw s!"non-zero depth {depth} for ConstVar"
+        match env.constArgs[vid]? with
+        | some disc =>
+          match variants.get disc with
+          | some var => return (.Variant disc (.Tuple [] var.ty) mTy, st)
+          | none => throw s!"invalid enum constant discriminant {disc} in {repr mTy}"
+        | none => throw s!"missing ConstVar {vid}"
+      | .Tuple [] _ _, .Int _ _ | .Tuple [] _ _, .Var _ _ =>
+        return (.Tuple [] mTy, st)
+      | _, _ => lowerConst? T bundle env c mTy st
     | .Tuple elems pty =>
       let mTy ← resolvePolyTy? T bundle env pty
-      let (mElems, st') ← lowerValueList? T bundle env elems st
+      let (mElems, st') ← lowerValueList? T bundle env elems st promotedSub?
       return (.Tuple mElems mTy, st')
     | .Repeat val count pty =>
       let mTy ← resolvePolyTy? T bundle env pty
       let n ← resolveConstInt? T bundle env count
       if n < 0 then throw s!"negative Repeat count {n}"
-      let (mVal, st') ← lowerValue? T bundle env val st
+      let (mVal, st') ← lowerValue? T bundle env val st promotedSub?
       return (.Tuple (List.replicate n.toNat mVal) mTy, st')
     | .Union field expr unionTy =>
       let mTy ← resolvePolyTy? T bundle env unionTy
-      let (mExpr, st') ← lowerValue? T bundle env expr st
+      let (mExpr, st') ← lowerValue? T bundle env expr st promotedSub?
       return (.Union (Int.ofNat field) mExpr mTy, st')
     | .Variant adtId variantIdx data enumTy =>
       let mEnumTy ← resolvePolyTy? T bundle env enumTy
@@ -719,29 +1073,29 @@ mutual
         | _ => throw s!"expected Enum type for Variant, got {repr mEnumTy}"
       let (mData, st') ← match data with
         | .Tuple elems _ =>
-          let (mElems, st1) ← lowerValueList? T bundle env elems st
+          let (mElems, st1) ← lowerValueList? T bundle env elems st promotedSub?
           pure (.Tuple mElems variantTy, st1)
-        | other => lowerValue? T bundle env other st
+        | other => lowerValue? T bundle env other st promotedSub?
       return (.Variant disc mData mEnumTy, st')
     | .GetDiscriminant place =>
-      let (mPlace, st') ← lowerPlace? T bundle env place st
+      let (mPlace, st') ← lowerPlace? T bundle env place st promotedSub?
       return (.GetDiscriminant mPlace, st')
     | .Load place =>
-      let (mPlace, st') ← lowerPlace? T bundle env place st
+      let (mPlace, st') ← lowerPlace? T bundle env place st promotedSub?
       return (.Load mPlace, st')
     | .AddrOf target ptrTy =>
-      let (mTarget, st') ← lowerPlace? T bundle env target st
+      let (mTarget, st') ← lowerPlace? T bundle env target st promotedSub?
       let mPtrTy ← resolvePolyTy? T bundle env ptrTy
       match mPtrTy with
       | .Ptr pt => return (.AddrOf mTarget pt, st')
       | _ => throw s!"AddrOf expected PtrType, got {repr mPtrTy}"
     | .UnOp op operand =>
-      let (mOperand, st') ← lowerValue? T bundle env operand st
+      let (mOperand, st') ← lowerValue? T bundle env operand st promotedSub?
       let res ← lowerUnOpExpr? T bundle env op mOperand
       return (res, st')
     | .BinOp op left right =>
-      let (mLeft, st1) ← lowerValue? T bundle env left st
-      let (mRight, st2) ← lowerValue? T bundle env right st1
+      let (mLeft, st1) ← lowerValue? T bundle env left st promotedSub?
+      let (mRight, st2) ← lowerValue? T bundle env right st1 promotedSub?
       let res ← lowerBinOpExpr? T bundle env op mLeft mRight
       return (res, st2)
     | .SizeOf pty =>
@@ -754,84 +1108,102 @@ mutual
 end
 
 private def lowerStmt? (T : Type) [Target T] (bundle : PolyBundle) (env : MonoEnv)
-    (stmt : PolyStatement) (st : MonoState) : Except String (Statement × MonoState) := do
+    (stmt : PolyStatement) (st : MonoState)
+    (promotedSub? : Option (Nat × GlobalName × Ty) := none) :
+    Except String (Statement × MonoState) := do
   match stmt with
   | .Assign dest src =>
-    let (mDest, st1) ← lowerPlace? T bundle env dest st
-    let (mSrc, st2) ← lowerValue? T bundle env src st1
+    let (mDest, st1) ← lowerPlace? T bundle env dest st promotedSub?
+    let (mSrc, st2) ← lowerValue? T bundle env src st1 promotedSub?
     return (.Assign mDest mSrc, st2)
   | .PlaceMention p =>
-    let (mP, st') ← lowerPlace? T bundle env p st
+    let (mP, st') ← lowerPlace? T bundle env p st promotedSub?
     return (.PlaceMention mP, st')
   | .SetDiscriminant dest adtId variantIdx =>
-    let (mDest, st') ← lowerPlace? T bundle env dest st
+    let (mDest, st') ← lowerPlace? T bundle env dest st promotedSub?
     let disc ← variantDiscriminant? bundle adtId variantIdx
     return (.SetDiscriminant mDest disc, st')
   | .Validate p fnEntry =>
-    let (mP, st') ← lowerPlace? T bundle env p st
+    let (mP, st') ← lowerPlace? T bundle env p st promotedSub?
     return (.Validate mP fnEntry, st')
   | .Deinit p =>
-    let (mP, st') ← lowerPlace? T bundle env p st
+    let (mP, st') ← lowerPlace? T bundle env p st promotedSub?
     return (.Deinit mP, st')
   | .StorageLive loc => return (.StorageLive ⟨mkName loc⟩, st)
   | .StorageDead loc => return (.StorageDead ⟨mkName loc⟩, st)
 
 private def lowerArg? (T : Type) [Target T] (bundle : PolyBundle) (env : MonoEnv)
-    (arg : PolyArgumentExpr) (st : MonoState) : Except String (ArgumentExpr × MonoState) := do
+    (arg : PolyArgumentExpr) (st : MonoState)
+    (promotedSub? : Option (Nat × GlobalName × Ty) := none) :
+    Except String (ArgumentExpr × MonoState) := do
   match arg with
   | .ByValue v =>
-    let (mv, st') ← lowerValue? T bundle env v st
+    let (mv, st') ← lowerValue? T bundle env v st promotedSub?
     return (.ByValue mv, st')
   | .InPlace p =>
-    let (mp, st') ← lowerPlace? T bundle env p st
+    let (mp, st') ← lowerPlace? T bundle env p st promotedSub?
     return (.InPlace mp, st')
 
 private def lowerArgsAndRet? (T : Type) [Target T] (bundle : PolyBundle) (env : MonoEnv)
-    (args : List PolyArgumentExpr) (ret : PolyPlaceExpr) (st : MonoState) :
+    (args : List PolyArgumentExpr) (ret : PolyPlaceExpr) (st : MonoState)
+    (promotedSub? : Option (Nat × GlobalName × Ty) := none) :
     Except String (List ArgumentExpr × PlaceExpr × MonoState) := do
   let mut cur := st
   let mut mArgs : List ArgumentExpr := []
   for a in args do
-    let (ma, st') ← lowerArg? T bundle env a cur
+    let (ma, st') ← lowerArg? T bundle env a cur promotedSub?
     mArgs := mArgs ++ [ma]
     cur := st'
-  let (mRet, st') ← lowerPlace? T bundle env ret cur
+  let (mRet, st') ← lowerPlace? T bundle env ret cur promotedSub?
   return (mArgs, mRet, st')
 
 private def lowerTerm? (T : Type) [Target T] (bundle : PolyBundle) (env : MonoEnv)
-    (term : PolyTerminator) (st : MonoState) : Except String (Terminator × MonoState) := do
+    (term : PolyTerminator) (st : MonoState)
+    (promotedSub? : Option (Nat × GlobalName × Ty) := none) :
+    Except String (Terminator × MonoState) := do
   match term with
   | .Goto bid => return (.Goto ⟨mkName bid⟩, st)
   | .Switch val cases fb =>
-    let (mVal, st') ← lowerValue? T bundle env val st
+    let (mVal, st') ← lowerValue? T bundle env val st promotedSub?
     let mut cmap : SpecMap Int BbName := SpecMap.empty
     for (k, bid) in cases do
       cmap := (cmap.insert k ⟨mkName bid⟩).2
     return (.Switch mVal cmap ⟨mkName fb⟩, st')
   | .Unreachable => return (.Unreachable, st)
   | .Intrinsic intr args ret nextOpt =>
-    let (mArgs, st1) ← lowerValueList? T bundle env args st
-    let (mRet, st2) ← lowerPlace? T bundle env ret st1
+    let (mArgs, st1) ← lowerValueList? T bundle env args st promotedSub?
+    let (mRet, st2) ← lowerPlace? T bundle env ret st1 promotedSub?
     return (.Intrinsic intr.toMini mArgs mRet (nextOpt.map (fun b => ⟨mkName b⟩)), st2)
   | .Call callee cc args ret nextOpt unwindOpt =>
-    match ← resolveCalleeTarget? T bundle env callee with
-    | none =>
+    match ← resolveCalleeFull? T bundle env callee with
+    | .noopDestruct =>
       match nextOpt with
       | some nb => return (.Goto ⟨mkName nb⟩, st)
       | none => return (.Unreachable, st)
-    | some key =>
+    | .mono key =>
       let (calleeName, st1) := internInst st key
-      let (mArgs, mRet, st2) ← lowerArgsAndRet? T bundle env args ret st1
+      let (mArgs, mRet, st2) ← lowerArgsAndRet? T bundle env args ret st1 promotedSub?
+      return (.Call (.Constant (.FnPointer calleeName) (.Ptr .FnPtr)) cc mArgs mRet
+        (nextOpt.map (fun b => ⟨mkName b⟩)) (unwindOpt.map (fun b => ⟨mkName b⟩)), st2)
+    | .dynDispatch tid dynTys dynConsts methodId mCallTys mCallConsts mCallTrs =>
+      let (calleeName, st1) ← internDynDispatchTrampoline? T bundle tid dynTys dynConsts methodId
+        mCallTys mCallConsts mCallTrs st
+      let (mArgs, mRet, st2) ← lowerArgsAndRet? T bundle env args ret st1 promotedSub?
+      return (.Call (.Constant (.FnPointer calleeName) (.Ptr .FnPtr)) cc mArgs mRet
+        (nextOpt.map (fun b => ⟨mkName b⟩)) (unwindOpt.map (fun b => ⟨mkName b⟩)), st2)
+    | .staticGlobalGetter gid gTy =>
+      let (calleeName, st1) := internStaticGlobalGetter? gid gTy st
+      let (mArgs, mRet, st2) ← lowerArgsAndRet? T bundle env args ret st1 promotedSub?
       return (.Call (.Constant (.FnPointer calleeName) (.Ptr .FnPtr)) cc mArgs mRet
         (nextOpt.map (fun b => ⟨mkName b⟩)) (unwindOpt.map (fun b => ⟨mkName b⟩)), st2)
   | .CallIndirect fnVal cc args ret nextOpt unwindOpt =>
-    let (mFnVal, st1) ← lowerValue? T bundle env fnVal st
-    let (mArgs, mRet, st2) ← lowerArgsAndRet? T bundle env args ret st1
+    let (mFnVal, st1) ← lowerValue? T bundle env fnVal st promotedSub?
+    let (mArgs, mRet, st2) ← lowerArgsAndRet? T bundle env args ret st1 promotedSub?
     return (.Call mFnVal cc mArgs mRet
       (nextOpt.map (fun b => ⟨mkName b⟩)) (unwindOpt.map (fun b => ⟨mkName b⟩)), st2)
   | .Return => return (.Return, st)
   | .StartUnwind payload ub =>
-    let (mPay, st') ← lowerValue? T bundle env payload st
+    let (mPay, st') ← lowerValue? T bundle env payload st promotedSub?
     return (.StartUnwind mPay ⟨mkName ub⟩, st')
   | .StopUnwind nb => return (.StopUnwind ⟨mkName nb⟩, st)
   | .ResumeUnwind => return (.ResumeUnwind, st)
@@ -843,27 +1215,83 @@ private def instantiatePolyFunction? (T : Type) [Target T] (bundle : PolyBundle)
     let mTy ← resolvePolyTy? T bundle key.env pty
     localsMap := (localsMap.insert ⟨mkName lid⟩ mTy).2
   let mut cur := st
+  let (promotedSub?, flagName?) ← match pfun.promotedLocal? with
+    | some (targetLoc, ptPolyId) =>
+      let pointeeTy ← resolvePolyTy? T bundle key.env ptPolyId
+      let some (.Sized sz al) := pointeeTy.layout? T
+        | throw s!"promoted const `{pfun.name}` pointee is not sized: {repr pointeeTy}"
+      let bufId := cur.nextPromotedGlobalId
+      let flagId := bufId + 1
+      let bufName : GlobalName := ⟨mkName bufId⟩
+      let flagName : GlobalName := ⟨mkName flagId⟩
+      let bufGlobal : Global := { bytes := List.replicate sz.bytes.toNat none, relocations := [], align := al }
+      let flagGlobal : Global := { bytes := [some 0], relocations := [], align := Align.ONE }
+      cur := {
+        cur with
+          nextPromotedGlobalId := flagId + 1
+          promotedGlobals := (bufName, bufGlobal) :: (flagName, flagGlobal) :: cur.promotedGlobals
+      }
+      pure (some (targetLoc, bufName, pointeeTy), some flagName)
+    | none => pure (none, none)
   let mut blocksMap : SpecMap BbName BasicBlock := SpecMap.empty
   for (bid, blk) in pfun.blocks do
     let mut mStmts : List Statement := []
     for s in blk.statements do
-      let (ms, st') ← lowerStmt? T bundle key.env s cur
-      mStmts := mStmts ++ [ms]
-      cur := st'
-    let (mTerm, st'') ← lowerTerm? T bundle key.env blk.terminator cur
+      let skipPromoted := match s, promotedSub? with
+        | .StorageLive loc, some (tid, _, _) => loc == tid
+        | .StorageDead loc, some (tid, _, _) => loc == tid
+        | _, _ => false
+      if !skipPromoted then
+        let (ms, st') ← lowerStmt? T bundle key.env s cur promotedSub?
+        mStmts := mStmts ++ [ms]
+        cur := st'
+    let (mTerm, st'') ← lowerTerm? T bundle key.env blk.terminator cur promotedSub?
     cur := st''
     blocksMap := (blocksMap.insert ⟨mkName bid⟩ {
       statements := mStmts
       terminator := mTerm
       kind := blk.kind
     }).2
+  let mut startBb : BbName := ⟨mkName pfun.start⟩
+  if let (some (_, bufName, pointeeTy), some flagName) := (promotedSub?, flagName?) then
+    let retLocal : LocalName := ⟨mkName pfun.ret⟩
+    let some (.Ptr retPtrTy) := localsMap.get retLocal
+      | throw s!"promoted const `{pfun.name}` return type is not a pointer"
+    let maxLid := pfun.locals.foldl (fun m p => max m p.1) 0
+    let maxBid := pfun.blocks.foldl (fun m p => max m p.1) 0
+    let flagTmpLoc : LocalName := ⟨mkName (maxLid + 1)⟩
+    let entryBb : BbName := ⟨mkName (maxBid + 1)⟩
+    let initBb : BbName := ⟨mkName (maxBid + 2)⟩
+    let cachedBb : BbName := ⟨mkName (maxBid + 3)⟩
+    localsMap := (localsMap.insert flagTmpLoc (.Int u8IntTy)).2
+    let flagPlace : PlaceExpr :=
+      .Deref (.Constant (.GlobalPointer { name := flagName, offset := Size.ZERO }) (.Ptr (.Raw .None))) (.Int u8IntTy)
+    let bufPlace : PlaceExpr :=
+      .Deref (.Constant (.GlobalPointer { name := bufName, offset := Size.ZERO }) (.Ptr (.Raw .None))) pointeeTy
+    let entryBlk : BasicBlock := {
+      statements := [.StorageLive flagTmpLoc, .Assign (.Local flagTmpLoc) (.Load flagPlace)]
+      terminator := .Switch (.Load (.Local flagTmpLoc)) ((SpecMap.empty.insert 0 initBb).2) cachedBb
+      kind := .Regular
+    }
+    let initBlk : BasicBlock := {
+      statements := [.StorageDead flagTmpLoc, .Assign flagPlace (.Constant (.Int 1) (.Int u8IntTy))]
+      terminator := .Goto ⟨mkName pfun.start⟩
+      kind := .Regular
+    }
+    let cachedBlk : BasicBlock := {
+      statements := [.StorageDead flagTmpLoc, .Assign (.Local retLocal) (.AddrOf bufPlace retPtrTy)]
+      terminator := .Return
+      kind := .Regular
+    }
+    blocksMap := (((blocksMap.insert entryBb entryBlk).2.insert initBb initBlk).2.insert cachedBb cachedBlk).2
+    startBb := entryBb
   return ({
     locals := localsMap
     args := pfun.args.map (fun l => ⟨mkName l⟩)
     ret := ⟨mkName pfun.ret⟩
     calling_convention := pfun.callingConvention
     blocks := blocksMap
-    start := ⟨mkName pfun.start⟩
+    start := startBb
     implicit_writes := pfun.implicitWrites
   }, cur)
 
@@ -1005,6 +1433,7 @@ def monomorphize? (T : Type) [Target T] (bundle : PolyBundle) (fuel : Nat := 100
     assignedByFun := ({} : Std.HashMap Nat (List (MonoKey × FnName))).insert mainKey.funId [(mainKey, mainName)]
     functions := SpecMap.empty
     nextFnId := 1
+    nextPromotedGlobalId := 1 + bundle.globals.foldl (fun m g => max m g.id) 0
   }
   for _ in [0:fuel] do
     match st.worklist with
@@ -1020,26 +1449,49 @@ def monomorphize? (T : Type) [Target T] (bundle : PolyBundle) (fuel : Nat := 100
   let startFn := makeStartFunction mainName
   let functions := (st.functions.insert startName startFn).2
 
-  -- Transitive closure of globals reachable from monomorphized functions via relocations.
-  let mut reachGlobals : List Nat := st.usedGlobals
-  let mut gQueue : List Nat := st.usedGlobals
+  -- Transitive closure of globals reachable from monomorphized functions via relocations,
+  -- plus any unreferenced non-rustc globals (for legacy `.poly.json` bundles).
+  let mut globalMap : Std.HashMap Nat PolyGlobalDecl := {}
+  for g in bundle.globals do
+    globalMap := globalMap.insert g.id g
+
+  let mut reachSet : Std.HashSet Nat := {}
+  let mut reachGlobals : List Nat := []
+  let mut gQueue : List Nat := []
+  for gid in st.usedGlobals do
+    if !reachSet.contains gid then
+      reachSet := reachSet.insert gid
+      reachGlobals := gid :: reachGlobals
+      gQueue := gid :: gQueue
+  for g in bundle.globals do
+    if !g.bytesFromRustc && g.bytes.isSome && !reachSet.contains g.id then
+      reachSet := reachSet.insert g.id
+      reachGlobals := g.id :: reachGlobals
+      gQueue := g.id :: gQueue
+
   for _ in [0:bundle.globals.size + st.usedGlobals.length + 1] do
     match gQueue with
     | [] => break
     | gid :: rest =>
       gQueue := rest
-      if let some g := bundle.globals.find? (·.id == gid) then
+      if let some g := globalMap.get? gid then
         for r in g.relocations do
-          if !reachGlobals.contains r.globalId then
+          if !reachSet.contains r.globalId then
+            reachSet := reachSet.insert r.globalId
             reachGlobals := r.globalId :: reachGlobals
             gQueue := r.globalId :: gQueue
 
   let mut globalsMap : SpecMap GlobalName Global := SpecMap.empty
-  for g in bundle.globals do
-    let isReach := reachGlobals.contains g.id
-    if !g.bytesFromRustc || isReach then
-      if let some mg ← materializeGlobal? T bundle g isReach then
-        globalsMap := (globalsMap.insert ⟨mkName g.id⟩ mg).2
+  for gid in reachGlobals do
+    let some g := globalMap.get? gid
+      | throw s!"missing global #{gid}"
+    match ← materializeGlobal? T bundle g true with
+    | some mg =>
+      globalsMap := (globalsMap.insert ⟨mkName g.id⟩ mg).2
+    | none =>
+      throw s!"missing bytes for global `{g.name}` (#{g.id})"
+  for (gname, mg) in st.promotedGlobals do
+    globalsMap := (globalsMap.insert gname mg).2
 
   return {
     functions
@@ -1161,8 +1613,11 @@ def auditMonoRoots (T : Type) [Target T] (bundle : PolyBundle)
     let mut goodAssigned : List (MonoKey × FnName) := []
     let mut goodAssignedByFun : Std.HashMap Nat (List (MonoKey × FnName)) := {}
     let mut goodVtableAssigned : List (VTableMonoKey × VTableName) := []
+    let mut goodDynTrampolines : List ((Nat × Nat × List Ty × Ty) × FnName) := []
+    let mut goodStaticGlobalGetters : List ((Nat × Ty) × FnName) := []
     let mut goodNextFnId : Nat := 1
     let mut goodNextVTableId : Nat := 0
+    let mut goodNextPromotedGlobalId : Nat := 1 + bundle.globals.foldl (fun m g => max m g.id) 0
     let mut failedKeys : Std.HashMap Nat (List (MonoKey × String)) := {}
 
     let mut rootsMonomorphized : Nat := 0
@@ -1191,6 +1646,9 @@ def auditMonoRoots (T : Type) [Target T] (bundle : PolyBundle)
         vtableAssigned := goodVtableAssigned
         vtables := goodVtables
         nextVTableId := goodNextVTableId
+        dynTrampolines := goodDynTrampolines
+        staticGlobalGetters := goodStaticGlobalGetters
+        nextPromotedGlobalId := goodNextPromotedGlobalId
       }
       let mut deltaFns : List (FnName × Function) := []
       let mut monoErr? : Option String := none
@@ -1255,6 +1713,8 @@ def auditMonoRoots (T : Type) [Target T] (bundle : PolyBundle)
             | .error err =>
               monoErr? := some err
               break
+        if monoErr?.isNone then
+          deltaGlobals := st.promotedGlobals ++ deltaGlobals
 
       if let some err := monoErr? then
         if err.startsWith "missing PolyFunction " then
@@ -1264,7 +1724,8 @@ def auditMonoRoots (T : Type) [Target T] (bundle : PolyBundle)
         monoErrors := monoErrors.push { itemName := pf.name, message := err }
       else
         rootsMonomorphized := rootsMonomorphized + 1
-        let candFunctions := deltaFns.foldl (fun m (k, v) => (m.insert k v).2) goodFunctions
+        let allDeltaFns := st.functions.entries ++ deltaFns
+        let candFunctions := allDeltaFns.foldl (fun m (k, v) => (m.insert k v).2) goodFunctions
         let candGlobals := deltaGlobals.foldl (fun m (k, v) => (m.insert k v).2) goodGlobals
         let candProg : Program := {
           functions := (candFunctions.insert dummyStartName dummyStartFn).2
@@ -1273,7 +1734,7 @@ def auditMonoRoots (T : Type) [Target T] (bundle : PolyBundle)
           traits := traitsMap
           vtables := st.vtables
         }
-        match checkDeltaWf? T candProg deltaFns deltaGlobals goodNextVTableId st.nextVTableId with
+        match checkDeltaWf? T candProg allDeltaFns deltaGlobals goodNextVTableId st.nextVTableId with
         | .ok () =>
           goodFunctions := candFunctions
           goodGlobals := candGlobals
@@ -1283,8 +1744,11 @@ def auditMonoRoots (T : Type) [Target T] (bundle : PolyBundle)
           goodAssigned := st.assigned
           goodAssignedByFun := st.assignedByFun
           goodVtableAssigned := st.vtableAssigned
+          goodDynTrampolines := st.dynTrampolines
+          goodStaticGlobalGetters := st.staticGlobalGetters
           goodNextFnId := st.nextFnId
           goodNextVTableId := st.nextVTableId
+          goodNextPromotedGlobalId := st.nextPromotedGlobalId
           rootsWfOk := rootsWfOk + 1
         | .error wfErr =>
           rootsWfErr := rootsWfErr + 1

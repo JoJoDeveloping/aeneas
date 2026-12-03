@@ -14,7 +14,7 @@ semantics (`SafeSteps` on `Machine.step` and `Machine.SafeProgramModLeak`) via a
 -/
 
 open _root_.Iris _root_.Iris.BI _root_.Iris.ProofMode _root_.Iris.Algebra
-open _root_.Auth _root_.Iris.ORA _root_.Iris.COFE _root_.Iris.Std
+open _root_.Auth _root_.Iris.ORA _root_.Iris.COFE _root_.Iris.Std _root_.IrisITree
 open Specr MiniRust
 
 namespace MiniRust.Iris
@@ -151,12 +151,6 @@ private def hwMsgDeadRes {GF : BundledGFunctors} [BasicMemGS X86_64 GF]
     alloc_info (T := X86_64) msgId .Stack msgPtr.addr hwSz1 hwAl1 ∗
     alloc_alive (T := X86_64) msgId .Stack hwSz1 (.own 1))
 
-private theorem hw_step_fupd_intro {hlc : HasLC} {GF : BundledGFunctors} [InvGS_gen hlc GF]
-    (P : IProp GF) :
-    P ⊢ |={⊤,∅}=> ▷ |={∅,⊤}=> P := by
-  iintro HP; iapply fupd_mask_intro; · simp
-  iintro Hclose; imodintro; imod Hclose; imodintro; iexact HP
-
 private theorem hw_widePtrWf : Target.WidePtrWf X86_64 := by
   unfold Target.WidePtrWf IntType.align IntType.usizeTy; rfl
 
@@ -176,35 +170,52 @@ private theorem hw_valValid_unit {GF : BundledGFunctors} [BasicMemGS X86_64 GF]
     (emp : IProp GF) ⊢ val_valid X86_64 env unitValue unitTy := by
   iintro _; unfold val_valid unitValue unitTy tuple_fields_valid; ipureintro; exact ⟨rfl, trivial⟩
 
-private theorem hw_iwp_frame_emp {E : EffectSig} {α : Type} {hlc : HasLC} {GF : BundledGFunctors}
-    [InvGS_gen hlc GF] {H : iHandler E GF} {TermPost : TerminationInfo → IProp GF}
-    {t : ITree E (Except TerminationInfo α)} {Φ : α → IProp GF}
-    (ht : (emp : IProp GF) ⊢ iwp_itree H TermPost t Φ) (R : IProp GF) :
-    R ⊢ iwp_itree H TermPost t (fun x => iprop(Φ x ∗ R)) := by
-  iintro HR; iapply (iwp_itree_frame_r H TermPost t Φ R) $$ HR; iapply ht; itrivial
+private theorem hw_iwp_frame_r {E : _root_.ITree.Effect} {α : Type} {hlc : HasLC} {GF : BundledGFunctors}
+    [InvGS_gen hlc GF] {H : IHandler (IProp GF) E} {Ms Me : CoPset}
+    {t : _root_.ITree.ITree E α} {Φ : α → IProp GF} (R : IProp GF) :
+    R ∗ WPi t @> H; Ms, Me {{ Φ }} ⊢ WPi t @> H; Ms, Me {{ x, Φ x ∗ R }} := by
+  iintro ⟨HR, Hw⟩
+  iapply wpi_wand $$ Hw
+  iintro %x Hφ
+  isplitl [Hφ]; · iexact Hφ
+  iexact HR
+
+private theorem hw_iwp_frame_emp {E : _root_.ITree.Effect} {α : Type} {hlc : HasLC} {GF : BundledGFunctors}
+    [InvGS_gen hlc GF] {H : IHandler (IProp GF) E} {Ms Me : CoPset}
+    {t : _root_.ITree.ITree E α} {Φ : α → IProp GF}
+    (ht : (emp : IProp GF) ⊢ WPi t @> H; Ms, Me {{ Φ }}) (R : IProp GF) :
+    R ⊢ WPi t @> H; Ms, Me {{ x, Φ x ∗ R }} := by
+  iintro HR
+  ihave Hw := ht $$ []
+  · itrivial
+  iapply wpi_wand $$ Hw
+  iintro %x Hφ
+  isplitl [Hφ]; · iexact Hφ
+  iexact HR
 
 private theorem hw_iwp_step_0
-    {hlc : HasLC} {GF : BundledGFunctors} [InvGS_gen hlc GF] [BasicMemGS X86_64 GF] [OutputGS GF]
-    (H_conc : iHandler (ConcSig (BasicMem X86_64)) GF)
+    {hlc : HasLC} {GF : BundledGFunctors}
+    [InvGS_gen hlc GF] [BasicMemGS X86_64 GF] [OutputGS GF] [ThreadStatusGS GF] [ParLockGS GF]
+    (SpawnOblig : ThreadId → Thread (BasicMem X86_64) → IProp GF) (tid : ThreadId)
     (env : GlobalEnv (BasicMem X86_64)) (retPtr : HwPtr) :
     place_pts_uninit X86_64 env (hwPlace retPtr) (.own 1) unitTy ∗
       output_is .Stdout "" ∗ output_is .Stderr "" ⊢
-      iwp_itree (lang_iHandler X86_64 H_conc (helloWorldTermPost .MemoryLeak)) helloWorldTermPost
-        ((mkHwThread hwBb0 0 (mkHwLocs1 retPtr)).stepLang env).run
-        (fun t' => iprop(∃ msgPtr msgId, ⌜t' = mkHwThread hwBb0 1 (mkHwLocs2 retPtr msgPtr)⌝ ∗
+      WPi (embedLangStep tid ((mkHwThread hwBb0 0 (mkHwLocs1 retPtr)).stepLang env).run) @>
+        langH X86_64 SpawnOblig helloWorldTermPost; ⊤
+        {{ t', ∃ msgPtr msgId, ⌜t' = mkHwThread hwBb0 1 (mkHwLocs2 retPtr msgPtr)⌝ ∗
           place_pts_uninit X86_64 env (hwPlace retPtr) (.own 1) unitTy ∗
           hwMsgDeadRes env msgId msgPtr ∗
           place_pts_uninit X86_64 env (hwPlace msgPtr) (.own 1) hwU8Ty ∗
-          output_is .Stdout "" ∗ output_is .Stderr "")) := by
+          output_is .Stdout "" ∗ output_is .Stderr "" }} := by
   iintro ⟨HretU, Hout, Herr⟩
   dsimp only [mkHwThread]
-  iapply (iwp_stepLang_stmt_singleton H_conc helloWorldTermPost
+  iapply (iwp_stepLang_stmt_singleton SpawnOblig helloWorldTermPost tid
     (mkHwFrame hwBb0 0 (mkHwLocs1 retPtr)) .Enabled [] env hwBb0Block (.StorageLive hwMsgLoc)
     rfl rfl rfl _
     (iprop(place_pts_uninit X86_64 env (hwPlace retPtr) (.own 1) unitTy ∗
       output_is .Stdout "" ∗ output_is .Stderr "")) ?_)
   · iintro ⟨HretU', Hout', Herr'⟩
-    ihave HslF := hw_iwp_frame_emp (iwp_evalStatement_storageLive H_conc NoErrPost
+    ihave HslF := hw_iwp_frame_emp (iwp_evalStatement_storageLive SpawnOblig NoErrPost tid (Ms := ⊤)
       { stack := [mkHwFrame hwBb0 0 (mkHwLocs1 retPtr)], state := .Enabled, unwind_payloads := [] }
       env [] (mkHwFrame hwBb0 0 (mkHwLocs1 retPtr))
       hwMsgLoc hwU8Ty hwSz1 hwAl1 (mkHwLocs1 retPtr) rfl rfl rfl rfl (by decide))
@@ -213,8 +224,8 @@ private theorem hw_iwp_step_0
     · isplitl [HretU']; · iexact HretU'
       isplitl [Hout']; · iexact Hout'
       iexact Herr'
-    iapply iwp_itree_mono $$ HslF
-    intro th1; iintro ⟨⟨%msgId, %msgAddr, ⟨%hgt, %hal, %hinb, %hth⟩, #HmsgInfo, HmsgFree, HmsgSlice⟩, HretU'', Hout'', Herr''⟩
+    iapply wpi_wand $$ HslF
+    iintro %th1 ⟨⟨%msgId, %msgAddr, ⟨%hgt, %hal, %hinb, %hth⟩, #HmsgInfo, HmsgFree, HmsgSlice⟩, HretU'', Hout'', Herr''⟩
     subst hth
     iexists []; iexists (mkHwFrame hwBb0 0 (mkHwLocs2 retPtr { addr := msgAddr, provenance := some (msgId, ()) }))
     isplitr; · ipureintro; rfl
@@ -240,36 +251,37 @@ private theorem hw_iwp_step_0
     iexact Herr
 
 private theorem hw_iwp_step_1
-    {hlc : HasLC} {GF : BundledGFunctors} [InvGS_gen hlc GF] [BasicMemGS X86_64 GF] [OutputGS GF]
-    (H_conc : iHandler (ConcSig (BasicMem X86_64)) GF)
+    {hlc : HasLC} {GF : BundledGFunctors}
+    [InvGS_gen hlc GF] [BasicMemGS X86_64 GF] [OutputGS GF] [ThreadStatusGS GF] [ParLockGS GF]
+    (SpawnOblig : ThreadId → Thread (BasicMem X86_64) → IProp GF) (tid : ThreadId)
     (env : GlobalEnv (BasicMem X86_64)) (retPtr msgPtr : HwPtr) (msgId : AllocId) :
     place_pts_uninit X86_64 env (hwPlace retPtr) (.own 1) unitTy ∗
       hwMsgDeadRes env msgId msgPtr ∗
       place_pts_uninit X86_64 env (hwPlace msgPtr) (.own 1) hwU8Ty ∗
       output_is .Stdout "" ∗ output_is .Stderr "" ⊢
-      iwp_itree (lang_iHandler X86_64 H_conc (helloWorldTermPost .MemoryLeak)) helloWorldTermPost
-        ((mkHwThread hwBb0 1 (mkHwLocs2 retPtr msgPtr)).stepLang env).run
-        (fun t' => iprop(⌜t' = mkHwThread hwBb0 2 (mkHwLocs2 retPtr msgPtr)⌝ ∗
+      WPi (embedLangStep tid ((mkHwThread hwBb0 1 (mkHwLocs2 retPtr msgPtr)).stepLang env).run) @>
+        langH X86_64 SpawnOblig helloWorldTermPost; ⊤
+        {{ t', ⌜t' = mkHwThread hwBb0 2 (mkHwLocs2 retPtr msgPtr)⌝ ∗
           place_pts_uninit X86_64 env (hwPlace retPtr) (.own 1) unitTy ∗
           hwMsgDeadRes env msgId msgPtr ∗
           place_pts X86_64 env (hwPlace msgPtr) (.own 1) (.Int 72) hwU8Ty ∗
-          output_is .Stdout "" ∗ output_is .Stderr "")) := by
+          output_is .Stdout "" ∗ output_is .Stderr "" }} := by
   iintro ⟨HretU, Hdead, HmsgU, Hout, Herr⟩
   dsimp only [mkHwThread]
-  iapply (iwp_stepLang_stmt_singleton H_conc helloWorldTermPost
+  iapply (iwp_stepLang_stmt_singleton SpawnOblig helloWorldTermPost tid
     (mkHwFrame hwBb0 1 (mkHwLocs2 retPtr msgPtr)) .Enabled [] env hwBb0Block
     (.Assign (.Local hwMsgLoc) (.Constant (.Int 72) hwU8Ty)) rfl rfl rfl _
     (iprop(place_pts_uninit X86_64 env (hwPlace retPtr) (.own 1) unitTy ∗
       hwMsgDeadRes env msgId msgPtr ∗
       place_pts_uninit X86_64 env (hwPlace msgPtr) (.own 1) hwU8Ty ∗
       output_is .Stdout "" ∗ output_is .Stderr "")) ?_)
-  · iapply (iwp_evalStatement_assign H_conc NoErrPost _ env (.Local hwMsgLoc) (.Constant (.Int 72) hwU8Ty) _
+  · iapply (iwp_evalStatement_assign SpawnOblig NoErrPost tid _ env (.Local hwMsgLoc) (.Constant (.Int 72) hwU8Ty) _
       (iprop(place_pts_uninit X86_64 env (hwPlace retPtr) (.own 1) unitTy ∗
         hwMsgDeadRes env msgId msgPtr ∗
         place_pts_uninit X86_64 env (hwPlace msgPtr) (.own 1) hwU8Ty ∗
         output_is .Stdout "" ∗ output_is .Stderr "")) ?_)
     iintro ⟨HretU', Hdead', HmsgU', Hout', Herr'⟩
-    ihave HplF := hw_iwp_frame_emp (iwp_evalPlace_local H_conc NoErrPost
+    ihave HplF := hw_iwp_frame_emp (iwp_evalPlace_local SpawnOblig NoErrPost tid (Ms := ⊤)
       { stack := [mkHwFrame hwBb0 1 (mkHwLocs2 retPtr msgPtr)], state := .Enabled, unwind_payloads := [] }
       env hwMsgLoc (mkHwFrame hwBb0 1 (mkHwLocs2 retPtr msgPtr)) hwU8Ty msgPtr rfl rfl rfl)
       (iprop(place_pts_uninit X86_64 env (hwPlace retPtr) (.own 1) unitTy ∗
@@ -281,10 +293,11 @@ private theorem hw_iwp_step_1
       isplitl [HmsgU']; · iexact HmsgU'
       isplitl [Hout']; · iexact Hout'
       iexact Herr'
-    iapply iwp_itree_mono $$ HplF
-    intro ((p, ty_dst), th1); iintro ⟨%hp, HretU'', Hdead'', HmsgU'', Hout'', Herr''⟩
+    iapply wpi_wand $$ HplF
+    iintro %res1 ⟨%hp, HretU'', Hdead'', HmsgU'', Hout'', Herr''⟩
+    rcases res1 with ⟨⟨p, ty_dst⟩, th1⟩
     injection hp with hpt hth1; injection hpt with hp_eq hty_eq; subst hp_eq hty_eq hth1
-    ihave HvalF := hw_iwp_frame_emp (iwp_evalValue_constant_int H_conc NoErrPost
+    ihave HvalF := hw_iwp_frame_emp (iwp_evalValue_constant_int SpawnOblig NoErrPost tid (Ms := ⊤)
       { stack := [mkHwFrame hwBb0 1 (mkHwLocs2 retPtr msgPtr)], state := .Enabled, unwind_payloads := [] }
       env 72 hwU8Ty)
       (iprop(place_pts_uninit X86_64 env (hwPlace retPtr) (.own 1) unitTy ∗
@@ -296,8 +309,9 @@ private theorem hw_iwp_step_1
       isplitl [HmsgU'']; · iexact HmsgU''
       isplitl [Hout'']; · iexact Hout''
       iexact Herr''
-    iapply iwp_itree_mono $$ HvalF
-    intro ((v, ty_src), th2); iintro ⟨%hv, HretU''', Hdead''', HmsgU''', Hout''', Herr'''⟩
+    iapply wpi_wand $$ HvalF
+    iintro %res2 ⟨%hv, HretU''', Hdead''', HmsgU''', Hout''', Herr'''⟩
+    rcases res2 with ⟨⟨v, ty_src⟩, th2⟩
     injection hv with hvt hth2; injection hvt with hv_eq hty_eq; subst hv_eq hty_eq hth2
     isplitr; · ipureintro; exact ⟨rfl, hw_widePtrWf, hw_u8Ty_wf_any env.prog⟩
     isplitl [HmsgU''']; · dsimp only [hwPlace]; iexact HmsgU'''
@@ -318,23 +332,23 @@ private theorem hw_iwp_step_1
     iexact Herr
 
 private theorem iwp_mapStateM_constInts
-    {hlc : HasLC} {GF : BundledGFunctors} [InvGS_gen hlc GF] [BasicMemGS X86_64 GF] [OutputGS GF]
-    {LeakPost : IProp GF}
-    (H_conc : iHandler (ConcSig (BasicMem X86_64)) GF)
+    {hlc : HasLC} {GF : BundledGFunctors}
+    [InvGS_gen hlc GF] [BasicMemGS X86_64 GF] [OutputGS GF] [ThreadStatusGS GF] [ParLockGS GF]
+    (SpawnOblig : ThreadId → Thread (BasicMem X86_64) → IProp GF) (tid : ThreadId) {Ms : CoPset}
     (th : Thread (BasicMem X86_64)) (env : GlobalEnv (BasicMem X86_64))
     (cs : List Int) (R : IProp GF) :
     R ⊢
-      iwp_itree (lang_iHandler X86_64 H_conc LeakPost) NoErrPost
+      WPi (embedLangStep tid
         (SpecList.mapStateM (cs.map fun c => ValueExpr.Constant (.Int c) hwU8Ty) th
-          fun arg t => t.evalValueLang env arg).run
-        (fun res => iprop(⌜res = (cs.map fun c => (Value.Int c, hwU8Ty), th)⌝ ∗ R)) := by
+          fun arg t => t.evalValueLang env arg).run) @>
+        langH X86_64 SpawnOblig NoErrPost; Ms
+        {{ res, ⌜res = (cs.map fun c => (Value.Int c, hwU8Ty), th)⌝ ∗ R }} := by
   induction cs with
   | nil =>
     have hnil : (SpecList.mapStateM ([] : List ValueExpr) th fun arg t => t.evalValueLang env arg) =
         pure ([], th) := rfl
-    dsimp only [List.map]; rw [hnil]
-    dsimp only [ExceptT.run, ExceptT.mk, ITree.pure, Pure.pure, ExceptT.pure, iwp_itree]
-    iintro HR; imodintro; isplitr; · ipureintro; rfl
+    dsimp only [List.map]; rw [hnil, embedLangStep_pure]
+    iintro HR; iapply wpi_pure; isplitr; · ipureintro; rfl
     iexact HR
   | cons x xs ih =>
     have hcons : (SpecList.mapStateM (ValueExpr.Constant (.Int x) hwU8Ty ::
@@ -346,17 +360,20 @@ private theorem iwp_mapStateM_constInts
     dsimp only [List.map] at hcons ⊢
     rw [hcons]
     iintro HR
-    iapply (iwp_itree_noErr_bind (lang_iHandler X86_64 H_conc LeakPost) NoErrPost)
-    ihave H1 := hw_iwp_frame_emp (iwp_evalValue_constant_int H_conc NoErrPost (LeakPost := LeakPost) th env x hwU8Ty) R $$ HR
-    iapply iwp_itree_mono $$ H1
-    intro ((v, ty), th1); iintro ⟨%heq, HR2⟩
+    iapply (wpi_lang_noErr_bind SpawnOblig NoErrPost tid Ms Ms Ms)
+    ihave H1 := hw_iwp_frame_emp (iwp_evalValue_constant_int SpawnOblig NoErrPost tid (Ms := Ms) th env x hwU8Ty) R $$ HR
+    iapply wpi_wand $$ H1
+    iintro %res1 ⟨%heq, HR2⟩
+    rcases res1 with ⟨⟨v, ty⟩, th1⟩
     injection heq with hvt hth1; injection hvt with hv hty; subst hv hty hth1
-    iapply (iwp_itree_noErr_bind (lang_iHandler X86_64 H_conc LeakPost) NoErrPost)
+    iapply (wpi_lang_noErr_bind SpawnOblig NoErrPost tid Ms Ms Ms)
     ihave H2 := ih $$ HR2
-    iapply iwp_itree_mono $$ H2
-    intro (bs, th2); iintro ⟨%heq2, HR3⟩; injection heq2 with hbs hth2; subst hbs hth2
-    dsimp only [ExceptT.run, ExceptT.mk, ITree.pure, Pure.pure, ExceptT.pure, iwp_itree]
-    imodintro; isplitr; · ipureintro; rfl
+    iapply wpi_wand $$ H2
+    iintro %res2 ⟨%heq2, HR3⟩
+    rcases res2 with ⟨bs, th2⟩
+    injection heq2 with hbs hth2; subst hbs hth2
+    rw [embedLangStep_pure]
+    iapply wpi_pure; isplitr; · ipureintro; rfl
     iexact HR3
 
 private def hwTailInts : List Int := [101, 108, 108, 111, 44, 32, 87, 111, 114, 108, 100, 33]
@@ -374,23 +391,24 @@ private theorem mapStateM_cons_eq {m : Type → Type} [Monad m] {S A B : Type}
       (f x s >>= fun (b, s') => SpecList.mapStateM xs s' f >>= fun (bs, s'') => pure (b :: bs, s'')) := rfl
 
 private theorem hw_iwp_step_2
-    {hlc : HasLC} {GF : BundledGFunctors} [InvGS_gen hlc GF] [BasicMemGS X86_64 GF] [OutputGS GF]
-    (H_conc : iHandler (ConcSig (BasicMem X86_64)) GF)
+    {hlc : HasLC} {GF : BundledGFunctors}
+    [InvGS_gen hlc GF] [BasicMemGS X86_64 GF] [OutputGS GF] [ThreadStatusGS GF] [ParLockGS GF]
+    (SpawnOblig : ThreadId → Thread (BasicMem X86_64) → IProp GF) (tid : ThreadId)
     (env : GlobalEnv (BasicMem X86_64)) (hstdout : env.stdout = .Stdout)
     (retPtr msgPtr : HwPtr) (msgId : AllocId) :
     place_pts_uninit X86_64 env (hwPlace retPtr) (.own 1) unitTy ∗
       hwMsgDeadRes env msgId msgPtr ∗
       place_pts X86_64 env (hwPlace msgPtr) (.own 1) (.Int 72) hwU8Ty ∗
       output_is .Stdout "" ∗ output_is .Stderr "" ⊢
-      iwp_itree (lang_iHandler X86_64 H_conc (helloWorldTermPost .MemoryLeak)) helloWorldTermPost
-        ((mkHwThread hwBb0 2 (mkHwLocs2 retPtr msgPtr)).stepLang env).run
-        (fun t' => iprop(⌜t' = mkHwThread hwBb1 0 (mkHwLocs2 retPtr msgPtr)⌝ ∗
+      WPi (embedLangStep tid ((mkHwThread hwBb0 2 (mkHwLocs2 retPtr msgPtr)).stepLang env).run) @>
+        langH X86_64 SpawnOblig helloWorldTermPost; ⊤
+        {{ t', ⌜t' = mkHwThread hwBb1 0 (mkHwLocs2 retPtr msgPtr)⌝ ∗
           hwMsgDeadRes env msgId msgPtr ∗
           place_pts X86_64 env (hwPlace msgPtr) (.own 1) (.Int 72) hwU8Ty ∗
-          output_is .Stdout helloWorldExpectedStdout ∗ output_is .Stderr "")) := by
+          output_is .Stdout helloWorldExpectedStdout ∗ output_is .Stderr "" }} := by
   iintro ⟨HretU, Hdead, HmsgPts, Hout, Herr⟩
   dsimp only [mkHwThread]
-  iapply (iwp_stepLang_terminator_singleton H_conc helloWorldTermPost
+  iapply (iwp_stepLang_terminator_singleton SpawnOblig helloWorldTermPost tid
     (mkHwFrame hwBb0 2 (mkHwLocs2 retPtr msgPtr)) .Enabled [] env hwBb0Block rfl rfl _
     (iprop(place_pts_uninit X86_64 env (hwPlace retPtr) (.own 1) unitTy ∗
       hwMsgDeadRes env msgId msgPtr ∗
@@ -398,7 +416,7 @@ private theorem hw_iwp_step_2
       output_is .Stdout "" ∗ output_is .Stderr "")) ?_)
   · iintro ⟨HretU', Hdead', HmsgP', Hout', Herr'⟩
     dsimp only [hwBb0Block]
-    iapply (iwp_evalTerminator_intrinsic hw_widePtrWf H_conc helloWorldTermPost
+    iapply (iwp_evalTerminator_intrinsic hw_widePtrWf SpawnOblig helloWorldTermPost tid
       { stack := [mkHwFrame hwBb0 2 (mkHwLocs2 retPtr msgPtr)], state := .Enabled, unwind_payloads := [] }
       env .PrintStdout
       [ .Load (.Local hwMsgLoc), .Constant (.Int 101) hwU8Ty, .Constant (.Int 108) hwU8Ty,
@@ -413,7 +431,7 @@ private theorem hw_iwp_step_2
         output_is .Stdout "" ∗ output_is .Stderr "")) ?_)
     {
     iintro ⟨HretU'', Hdead'', HmsgP'', Hout'', Herr''⟩
-    ihave HplF := hw_iwp_frame_emp (iwp_evalPlace_local H_conc NoErrPost
+    ihave HplF := hw_iwp_frame_emp (iwp_evalPlace_local SpawnOblig NoErrPost tid (Ms := ⊤)
       { stack := [mkHwFrame hwBb0 2 (mkHwLocs2 retPtr msgPtr)], state := .Enabled, unwind_payloads := [] }
       env hwRetLoc (mkHwFrame hwBb0 2 (mkHwLocs2 retPtr msgPtr)) unitTy retPtr rfl rfl rfl)
       (iprop(place_pts_uninit X86_64 env (hwPlace retPtr) (.own 1) unitTy ∗
@@ -425,29 +443,33 @@ private theorem hw_iwp_step_2
       isplitl [HmsgP'']; · iexact HmsgP''
       isplitl [Hout'']; · iexact Hout''
       iexact Herr''
-    iapply iwp_itree_mono $$ HplF
-    intro ((ret_p, ret_ty), th1); iintro ⟨%hp, HretU''', Hdead''', HmsgP''', Hout''', Herr'''⟩
+    iapply wpi_wand $$ HplF
+    iintro %res1 ⟨%hp, HretU''', Hdead''', HmsgP''', Hout''', Herr'''⟩
+    rcases res1 with ⟨⟨ret_p, ret_ty⟩, th1⟩
     injection hp with hpt hth1; injection hpt with hp_eq hty_eq; subst hp_eq hty_eq hth1
     rw [hw_tail_map_eq]; dsimp only; rw [mapStateM_cons_eq]
-    iapply (iwp_itree_noErr_bind (lang_iHandler X86_64 H_conc (helloWorldTermPost .MemoryLeak)) NoErrPost)
-    ihave Hld := (iwp_evalValue_load_local_noSafePtrs H_conc NoErrPost
+    iapply (wpi_lang_noErr_bind SpawnOblig NoErrPost tid ⊤ ⊤ ⊤)
+    ihave Hld := (iwp_evalValue_load_local_noSafePtrs SpawnOblig NoErrPost tid
       { stack := [mkHwFrame hwBb0 2 (mkHwLocs2 retPtr msgPtr)], state := .Enabled, unwind_payloads := [] } env
       (mkHwFrame hwBb0 2 (mkHwLocs2 retPtr msgPtr)) hwMsgLoc hwU8Ty msgPtr (.own 1) (.Int 72)
       rfl rfl rfl (hw_u8Ty_wf_any env.prog) (by unfold hwU8Ty Ty.hasNoSafePtrs; rfl) :
       place_pts X86_64 env (hwPlace msgPtr) (.own 1) (.Int 72) hwU8Ty ⊢ _) $$ HmsgP'''
-    ihave HldF := iwp_itree_frame_r (lang_iHandler X86_64 H_conc (helloWorldTermPost .MemoryLeak)) NoErrPost _ _
+    ihave HldF := hw_iwp_frame_r
       (iprop(place_pts_uninit X86_64 env (hwPlace retPtr) (.own 1) unitTy ∗
         hwMsgDeadRes env msgId msgPtr ∗ output_is .Stdout "" ∗ output_is .Stderr ""))
-      $$ [HretU''' Hdead''' Hout''' Herr'''] Hld
-    · isplitl [HretU''']; · iexact HretU'''
-      isplitl [Hdead''']; · iexact Hdead'''
-      isplitl [Hout''']; · iexact Hout'''
-      iexact Herr'''
-    iapply iwp_itree_mono $$ HldF
-    intro ((v0, ty0), th1'); iintro ⟨⟨%hv0, HmsgP4⟩, HretU4, Hdead4, Hout4, Herr4⟩
+      $$ [HretU''' Hdead''' Hout''' Herr''' Hld]
+    · isplitr [Hld]
+      · isplitl [HretU''']; · iexact HretU'''
+        isplitl [Hdead''']; · iexact Hdead'''
+        isplitl [Hout''']; · iexact Hout'''
+        iexact Herr'''
+      · iexact Hld
+    iapply wpi_wand $$ HldF
+    iintro %res2 ⟨⟨%hv0, HmsgP4⟩, HretU4, Hdead4, Hout4, Herr4⟩
+    rcases res2 with ⟨⟨v0, ty0⟩, th1'⟩
     injection hv0 with hvt0 hth1'; injection hvt0 with hv0_eq hty0_eq; subst hv0_eq hty0_eq hth1'
-    iapply (iwp_itree_noErr_bind (lang_iHandler X86_64 H_conc (helloWorldTermPost .MemoryLeak)) NoErrPost)
-    ihave HrestF := iwp_mapStateM_constInts H_conc
+    iapply (wpi_lang_noErr_bind SpawnOblig NoErrPost tid ⊤ ⊤ ⊤)
+    ihave HrestF := iwp_mapStateM_constInts SpawnOblig tid (Ms := ⊤)
       { stack := [mkHwFrame hwBb0 2 (mkHwLocs2 retPtr msgPtr)], state := .Enabled, unwind_payloads := [] } env
       hwTailInts
       (iprop(place_pts_uninit X86_64 env (hwPlace retPtr) (.own 1) unitTy ∗
@@ -459,12 +481,13 @@ private theorem hw_iwp_step_2
       isplitl [HmsgP4]; · iexact HmsgP4
       isplitl [Hout4]; · iexact Hout4
       iexact Herr4
-    iapply iwp_itree_mono $$ HrestF
-    intro (vs, th2); iintro ⟨%hvs, HretU5, Hdead5, HmsgP5, Hout5, Herr5⟩
-    dsimp only [ExceptT.run, ExceptT.mk, ITree.pure, Pure.pure, ExceptT.pure, iwp_itree]
-    imodintro; injection hvs with hvs_eq hth2; subst hvs_eq hth2
-    have hpr := iwp_evalIntrinsic_printStdout H_conc NoErrPost
-      (LeakPost := helloWorldTermPost .MemoryLeak)
+    iapply wpi_wand $$ HrestF
+    iintro %res3 ⟨%hvs, HretU5, Hdead5, HmsgP5, Hout5, Herr5⟩
+    rcases res3 with ⟨vs, th2⟩
+    rw [embedLangStep_pure]
+    iapply wpi_pure
+    injection hvs with hvs_eq hth2; subst hvs_eq hth2; dsimp only
+    have hpr := iwp_evalIntrinsic_printStdout SpawnOblig NoErrPost tid (Ms := ⊤)
       { stack := [mkHwFrame hwBb0 2 (mkHwLocs2 retPtr msgPtr)], state := .Enabled, unwind_payloads := [] } env
       ((.Int 72, hwU8Ty) :: hwTailInts.map fun c => (Value.Int c, hwU8Ty))
       (by intro p hp
@@ -472,21 +495,23 @@ private theorem hw_iwp_step_2
           | head => left; exact ⟨72, rfl⟩
           | tail _ h => obtain ⟨c, _, hc⟩ := List.mem_map.mp h; left; exact ⟨c, congrArg Prod.fst hc.symm⟩)
       ""
-    dsimp only [ExceptT.run] at hpr
     rw [hstdout, show ("" ++ evalPrintOutput ((.Int 72, hwU8Ty) :: hwTailInts.map fun c => (Value.Int c, hwU8Ty))) =
       helloWorldExpectedStdout from by decide] at hpr
     ihave Hpr := hpr $$ Hout5
-    ihave HprF := iwp_itree_frame_r (lang_iHandler X86_64 H_conc (helloWorldTermPost .MemoryLeak)) NoErrPost _ _
+    ihave HprF := hw_iwp_frame_r
       (iprop(place_pts_uninit X86_64 env (hwPlace retPtr) (.own 1) unitTy ∗
         hwMsgDeadRes env msgId msgPtr ∗
         place_pts X86_64 env (hwPlace msgPtr) (.own 1) (.Int 72) hwU8Ty ∗
-        output_is .Stderr "")) $$ [HretU5 Hdead5 HmsgP5 Herr5] Hpr
-    · isplitl [HretU5]; · iexact HretU5
-      isplitl [Hdead5]; · iexact Hdead5
-      isplitl [HmsgP5]; · iexact HmsgP5
-      iexact Herr5
-    iapply iwp_itree_mono $$ HprF
-    intro (val_res, th3); iintro ⟨⟨%hpr, Hout6⟩, HretU6, Hdead6, HmsgP6, Herr6⟩
+        output_is .Stderr "")) $$ [HretU5 Hdead5 HmsgP5 Herr5 Hpr]
+    · isplitr [Hpr]
+      · isplitl [HretU5]; · iexact HretU5
+        isplitl [Hdead5]; · iexact Hdead5
+        isplitl [HmsgP5]; · iexact HmsgP5
+        iexact Herr5
+      · iexact Hpr
+    iapply wpi_wand $$ HprF
+    iintro %res4 ⟨⟨%hpr, Hout6⟩, HretU6, Hdead6, HmsgP6, Herr6⟩
+    rcases res4 with ⟨val_res, th3⟩
     injection hpr with hval_eq hth3; subst hval_eq hth3
     iexists (mkHwThread hwBb1 0 (mkHwLocs2 retPtr msgPtr))
     isplitr; · ipureintro; exact ⟨hw_unitTy_wf_any env.prog, rfl⟩
@@ -510,16 +535,17 @@ private theorem hw_iwp_step_2
     iexact Herr
 
 private theorem hw_iwp_step_3
-    {hlc : HasLC} {GF : BundledGFunctors} [InvGS_gen hlc GF] [BasicMemGS X86_64 GF] [OutputGS GF]
-    (H_conc : iHandler (ConcSig (BasicMem X86_64)) GF)
+    {hlc : HasLC} {GF : BundledGFunctors}
+    [InvGS_gen hlc GF] [BasicMemGS X86_64 GF] [OutputGS GF] [ThreadStatusGS GF] [ParLockGS GF]
+    (SpawnOblig : ThreadId → Thread (BasicMem X86_64) → IProp GF) (tid : ThreadId)
     (env : GlobalEnv (BasicMem X86_64)) (retPtr msgPtr : HwPtr) (msgId : AllocId) :
     hwMsgDeadRes env msgId msgPtr ∗
       place_pts X86_64 env (hwPlace msgPtr) (.own 1) (.Int 72) hwU8Ty ∗
       output_is .Stdout helloWorldExpectedStdout ∗ output_is .Stderr "" ⊢
-      iwp_itree (lang_iHandler X86_64 H_conc (helloWorldTermPost .MemoryLeak)) helloWorldTermPost
-        ((mkHwThread hwBb1 0 (mkHwLocs2 retPtr msgPtr)).stepLang env).run
-        (fun t' => iprop(⌜t' = mkHwThread hwBb1 1 (mkHwLocs1 retPtr)⌝ ∗
-          output_is .Stdout helloWorldExpectedStdout ∗ output_is .Stderr "")) := by
+      WPi (embedLangStep tid ((mkHwThread hwBb1 0 (mkHwLocs2 retPtr msgPtr)).stepLang env).run) @>
+        langH X86_64 SpawnOblig helloWorldTermPost; ⊤
+        {{ t', ⌜t' = mkHwThread hwBb1 1 (mkHwLocs1 retPtr)⌝ ∗
+          output_is .Stdout helloWorldExpectedStdout ∗ output_is .Stderr "" }} := by
   iintro ⟨Hdead, HmsgP, Hout, Herr⟩
   unfold hwMsgDeadRes place_pts place_pts_raw
   icases Hdead with ⟨⟨%hprov, _⟩, #Hinfo, Hfree⟩
@@ -540,7 +566,7 @@ private theorem hw_iwp_step_3
     rw [hlo] at hlay_opt; cases hlay_opt; rfl
   subst hsz1
   dsimp only [mkHwThread]
-  iapply (iwp_stepLang_stmt_singleton H_conc helloWorldTermPost
+  iapply (iwp_stepLang_stmt_singleton SpawnOblig helloWorldTermPost tid
     (mkHwFrame hwBb1 0 (mkHwLocs2 retPtr msgPtr)) .Enabled [] env hwBb1Block (.StorageDead hwMsgLoc)
     rfl rfl rfl _
     (iprop((alloc_info (T := X86_64) msgId .Stack msgPtr.addr hwSz1 hwAl1 ∗
@@ -548,18 +574,19 @@ private theorem hw_iwp_step_3
       alloc_slice_pts (T := X86_64) msgId ⟨0⟩ (.own 1) bs) ∗
       output_is .Stdout helloWorldExpectedStdout ∗ output_is .Stderr "")) ?_)
   · iintro ⟨Hres, Hout', Herr'⟩
-    ihave Hsd := iwp_evalStatement_storageDead H_conc NoErrPost
-      (LeakPost := helloWorldTermPost .MemoryLeak)
+    ihave Hsd := iwp_evalStatement_storageDead SpawnOblig NoErrPost tid (Ms := ⊤)
       { stack := [mkHwFrame hwBb1 0 (mkHwLocs2 retPtr msgPtr)], state := .Enabled, unwind_payloads := [] }
       env [] (mkHwFrame hwBb1 0 (mkHwLocs2 retPtr msgPtr))
       hwMsgLoc hwU8Ty hwSz1 hwAl1 msgPtr (mkHwLocs1 retPtr) msgId bs
       rfl rfl rfl rfl hprov hlen $$ Hres
-    ihave HsdF := iwp_itree_frame_r (lang_iHandler X86_64 H_conc (helloWorldTermPost .MemoryLeak)) NoErrPost _ _
-      (iprop(output_is .Stdout helloWorldExpectedStdout ∗ output_is .Stderr "")) $$ [Hout' Herr'] Hsd
-    · isplitl [Hout']; · iexact Hout'
-      iexact Herr'
-    iapply iwp_itree_mono $$ HsdF
-    intro th1; iintro ⟨%hth1, Hout'', Herr''⟩; subst hth1
+    ihave HsdF := hw_iwp_frame_r
+      (iprop(output_is .Stdout helloWorldExpectedStdout ∗ output_is .Stderr "")) $$ [Hout' Herr' Hsd]
+    · isplitr [Hsd]
+      · isplitl [Hout']; · iexact Hout'
+        iexact Herr'
+      · iexact Hsd
+    iapply wpi_wand $$ HsdF
+    iintro %th1 ⟨%hth1, Hout'', Herr''⟩; subst hth1
     iexists []; iexists (mkHwFrame hwBb1 0 (mkHwLocs1 retPtr))
     isplitr; · ipureintro; rfl
     isplitr; · ipureintro; rfl
@@ -573,45 +600,45 @@ private theorem hw_iwp_step_3
       iexact Herr
 
 private theorem hw_thread_steps_fold_lang
-    {hlc : HasLC} {GF : BundledGFunctors} [InvGS_gen hlc GF] [BasicMemGS X86_64 GF] [OutputGS GF]
-    (H_conc : iHandler (ConcSig (BasicMem X86_64)) GF)
+    {hlc : HasLC} {GF : BundledGFunctors}
+    [InvGS_gen hlc GF] [BasicMemGS X86_64 GF] [OutputGS GF] [ThreadStatusGS GF] [ParLockGS GF]
     (env : GlobalEnv (BasicMem X86_64)) (t : Thread (BasicMem X86_64)) :
-    iwp_itree (lang_iHandler X86_64 H_conc (helloWorldTermPost .MemoryLeak)) helloWorldTermPost
-        (t.stepLang env).run
-        (fun t' => iprop(|={⊤,∅}=> ▷ |={∅,⊤}=> (⌜t'.state = .Enabled⌝ ∗
-          iwp_thread_steps H_conc (basicMem_iHandler X86_64 (helloWorldTermPost .MemoryLeak))
-            helloWorldTermPost env t'))) ⊢
-      iwp_thread_steps H_conc (basicMem_iHandler X86_64 (helloWorldTermPost .MemoryLeak))
-        helloWorldTermPost env t :=
-  iwp_thread_steps_fold H_conc (basicMem_iHandler X86_64 (helloWorldTermPost .MemoryLeak))
-    helloWorldTermPost env t
+    WPi (embedLangStep 0 (t.stepLang env).run) @>
+      langH X86_64 (threadWP env (helloWorldTermPost (GF := GF))) (helloWorldTermPost (GF := GF)); ⊤
+      {{ t', ⌜t'.state = .Enabled⌝ ∗ threadWP env (helloWorldTermPost (GF := GF)) 0 t' }} ⊢
+      threadWP env (helloWorldTermPost (GF := GF)) 0 t := by
+  iintro H
+  iapply threadWP_step
+  inext
+  iapply wpi_wand $$ H
+  iintro %t' ⟨%hst, Hnext⟩
+  rw [hst]; iexact Hnext
 
 private theorem hw_iwp_step_4
-    {hlc : HasLC} {GF : BundledGFunctors} [InvGS_gen hlc GF] [BasicMemGS X86_64 GF] [OutputGS GF]
-    (H_conc : iHandler (ConcSig (BasicMem X86_64)) GF)
+    {hlc : HasLC} {GF : BundledGFunctors}
+    [InvGS_gen hlc GF] [BasicMemGS X86_64 GF] [OutputGS GF] [ThreadStatusGS GF] [ParLockGS GF]
     (env : GlobalEnv (BasicMem X86_64)) (retPtr : HwPtr) :
     output_is .Stdout helloWorldExpectedStdout ∗ output_is .Stderr "" ⊢
-      iwp_thread_steps H_conc (basicMem_iHandler X86_64 (helloWorldTermPost .MemoryLeak))
-        helloWorldTermPost env (mkHwThread hwBb1 1 (mkHwLocs1 retPtr)) := by
+      threadWP env (helloWorldTermPost (GF := GF)) 0 (mkHwThread hwBb1 1 (mkHwLocs1 retPtr)) := by
   iintro ⟨Hout, Herr⟩
   iapply hw_thread_steps_fold_lang
   dsimp only [mkHwThread]
-  iapply (iwp_stepLang_terminator_singleton H_conc helloWorldTermPost
+  iapply (iwp_stepLang_terminator_singleton (threadWP env (helloWorldTermPost (GF := GF))) helloWorldTermPost 0
     (mkHwFrame hwBb1 1 (mkHwLocs1 retPtr)) .Enabled [] env hwBb1Block rfl rfl _
     (iprop(output_is .Stdout helloWorldExpectedStdout ∗ output_is .Stderr "")) ?_)
   · iintro ⟨Hout', Herr'⟩
     dsimp only [hwBb1Block]
     unfold Thread.evalTerminatorLang; dsimp only
-    iapply (iwp_itree_noErr_bind (lang_iHandler X86_64 H_conc (helloWorldTermPost .MemoryLeak)) helloWorldTermPost)
-    ihave HplF := hw_iwp_frame_emp (iwp_evalPlace_local H_conc NoErrPost
-      (LeakPost := helloWorldTermPost .MemoryLeak)
+    iapply (wpi_lang_noErr_bind (threadWP env (helloWorldTermPost (GF := GF))) helloWorldTermPost 0 ⊤ ⊤ ⊤)
+    ihave HplF := hw_iwp_frame_emp (iwp_evalPlace_local (threadWP env (helloWorldTermPost (GF := GF))) NoErrPost 0 (Ms := ⊤)
       { stack := [mkHwFrame hwBb1 1 (mkHwLocs1 retPtr)], state := .Enabled, unwind_payloads := [] }
       env hwRetLoc (mkHwFrame hwBb1 1 (mkHwLocs1 retPtr)) unitTy retPtr rfl rfl rfl)
       (iprop(output_is .Stdout helloWorldExpectedStdout ∗ output_is .Stderr "")) $$ [Hout' Herr']
     · isplitl [Hout']; · iexact Hout'
       iexact Herr'
-    iapply iwp_itree_mono $$ HplF
-    intro ((p, ty), th1); iintro ⟨%hp, Hout'', Herr''⟩
+    iapply wpi_wand $$ HplF
+    iintro %res1 ⟨%hp, Hout'', Herr''⟩
+    rcases res1 with ⟨⟨p, ty⟩, th1⟩
     injection hp with hpt hth1; injection hpt with hp_eq hty_eq; subst hp_eq hty_eq hth1
     have hnil_bind : ∀ (f : SpecList (Value (BasicProvenance Unit) × Ty) × Thread (BasicMem X86_64) →
         LangStepM (BasicMem X86_64) (Thread (BasicMem X86_64))),
@@ -620,9 +647,9 @@ private theorem hw_iwp_step_4
           fun arg th => th.evalValueLang env arg) >>= f).run =
         (f ([], { stack := [mkHwFrame hwBb1 1 (mkHwLocs1 retPtr)], state := .Enabled, unwind_payloads := [] })).run :=
       fun _ => rfl
-    rw [hnil_bind]
-    iapply (iwp_itree_bind (lang_iHandler X86_64 H_conc (helloWorldTermPost .MemoryLeak)) helloWorldTermPost)
-    iapply (iwp_evalIntrinsic_exit H_conc helloWorldTermPost (LeakPost := helloWorldTermPost .MemoryLeak) _ env [] unitTy _)
+    rw [hnil_bind, embedLangStep_bind]
+    iapply (wpi_bind (A := Value (BasicProvenance Unit) × Thread (BasicMem X86_64)))
+    iapply (iwp_evalIntrinsic_exit (threadWP env (helloWorldTermPost (GF := GF))) helloWorldTermPost 0 _ env [] unitTy _)
     isplit
     · unfold helloWorldTermPost
       isplitr; · ipureintro; unfold Machine.TermOkModLeak; trivial
@@ -636,52 +663,51 @@ private theorem hw_iwp_step_4
     iexact Herr
 
 private theorem hw_thread_steps
-    {hlc : HasLC} {GF : BundledGFunctors} [InvGS_gen hlc GF] [BasicMemGS X86_64 GF] [OutputGS GF]
-    (H_conc : iHandler (ConcSig (BasicMem X86_64)) GF)
+    {hlc : HasLC} {GF : BundledGFunctors}
+    [InvGS_gen hlc GF] [BasicMemGS X86_64 GF] [OutputGS GF] [ThreadStatusGS GF] [ParLockGS GF]
     (env : GlobalEnv (BasicMem X86_64)) (hstdout : env.stdout = .Stdout)
     (retPtr : HwPtr) :
     place_pts_uninit X86_64 env (hwPlace retPtr) (.own 1) unitTy ∗
       output_is .Stdout "" ∗ output_is .Stderr "" ⊢
-      iwp_thread_steps H_conc (basicMem_iHandler X86_64 (helloWorldTermPost .MemoryLeak))
-        helloWorldTermPost env (mkHwThread hwBb0 0 (mkHwLocs1 retPtr)) := by
+      threadWP env (helloWorldTermPost (GF := GF)) 0 (mkHwThread hwBb0 0 (mkHwLocs1 retPtr)) := by
   iintro ⟨HretU, Hout, Herr⟩
   iapply hw_thread_steps_fold_lang
-  ihave H0 := hw_iwp_step_0 H_conc env retPtr $$ [HretU Hout Herr]
+  ihave H0 := hw_iwp_step_0 (threadWP env (helloWorldTermPost (GF := GF))) 0 env retPtr $$ [HretU Hout Herr]
   · isplitl [HretU]; · iexact HretU
     isplitl [Hout]; · iexact Hout
     iexact Herr
-  iapply iwp_itree_mono $$ H0
-  intro t1; iintro ⟨%msgPtr, %msgId, %ht1, HretU, Hdead, HmsgU, Hout, Herr⟩; subst ht1
-  iapply hw_step_fupd_intro; isplitr; · ipureintro; rfl
+  iapply wpi_wand $$ H0
+  iintro %t1 ⟨%msgPtr, %msgId, %ht1, HretU, Hdead, HmsgU, Hout, Herr⟩; subst ht1
+  isplitr; · ipureintro; rfl
   iapply hw_thread_steps_fold_lang
-  ihave H1 := hw_iwp_step_1 H_conc env retPtr msgPtr msgId $$ [HretU Hdead HmsgU Hout Herr]
+  ihave H1 := hw_iwp_step_1 (threadWP env (helloWorldTermPost (GF := GF))) 0 env retPtr msgPtr msgId $$ [HretU Hdead HmsgU Hout Herr]
   · isplitl [HretU]; · iexact HretU
     isplitl [Hdead]; · iexact Hdead
     isplitl [HmsgU]; · iexact HmsgU
     isplitl [Hout]; · iexact Hout
     iexact Herr
-  iapply iwp_itree_mono $$ H1
-  intro t2; iintro ⟨%ht2, HretU, Hdead, HmsgP, Hout, Herr⟩; subst ht2
-  iapply hw_step_fupd_intro; isplitr; · ipureintro; rfl
+  iapply wpi_wand $$ H1
+  iintro %t2 ⟨%ht2, HretU, Hdead, HmsgP, Hout, Herr⟩; subst ht2
+  isplitr; · ipureintro; rfl
   iapply hw_thread_steps_fold_lang
-  ihave H2 := hw_iwp_step_2 H_conc env hstdout retPtr msgPtr msgId $$ [HretU Hdead HmsgP Hout Herr]
+  ihave H2 := hw_iwp_step_2 (threadWP env (helloWorldTermPost (GF := GF))) 0 env hstdout retPtr msgPtr msgId $$ [HretU Hdead HmsgP Hout Herr]
   · isplitl [HretU]; · iexact HretU
     isplitl [Hdead]; · iexact Hdead
     isplitl [HmsgP]; · iexact HmsgP
     isplitl [Hout]; · iexact Hout
     iexact Herr
-  iapply iwp_itree_mono $$ H2
-  intro t3; iintro ⟨%ht3, Hdead, HmsgP, Hout, Herr⟩; subst ht3
-  iapply hw_step_fupd_intro; isplitr; · ipureintro; rfl
+  iapply wpi_wand $$ H2
+  iintro %t3 ⟨%ht3, Hdead, HmsgP, Hout, Herr⟩; subst ht3
+  isplitr; · ipureintro; rfl
   iapply hw_thread_steps_fold_lang
-  ihave H3 := hw_iwp_step_3 H_conc env retPtr msgPtr msgId $$ [Hdead HmsgP Hout Herr]
+  ihave H3 := hw_iwp_step_3 (threadWP env (helloWorldTermPost (GF := GF))) 0 env retPtr msgPtr msgId $$ [Hdead HmsgP Hout Herr]
   · isplitl [Hdead]; · iexact Hdead
     isplitl [HmsgP]; · iexact HmsgP
     isplitl [Hout]; · iexact Hout
     iexact Herr
-  iapply iwp_itree_mono $$ H3
-  intro t4; iintro ⟨%ht4, Hout, Herr⟩; subst ht4
-  iapply hw_step_fupd_intro; isplitr; · ipureintro; rfl
+  iapply wpi_wand $$ H3
+  iintro %t4 ⟨%ht4, Hout, Herr⟩; subst ht4
+  isplitr; · ipureintro; rfl
   iapply hw_iwp_step_4
   isplitl [Hout]; · iexact Hout
   iexact Herr
@@ -715,7 +741,7 @@ theorem helloWorldProg_itree_safe_io :
     SafeStepsIO (fun s => (Machine.step s).run) helloWorldTermOk "" ""
       (Machine.new (BasicMem X86_64) helloWorldProg () .Stdout .Stderr).run :=
   minirust_iris_verify_io_step helloWorldProg
-    (fun [InvGS_gen .hasNoLC MiniRustFullGF] [OutputGS MiniRustFullGF] => helloWorldTermPost)
+    (fun [InvGS MiniRustParGF] [OutputGS MiniRustParGF] => helloWorldTermPost)
     helloWorldTermOk
     helloWorldProg_initOk
     (fun info out err => helloWorldTermPost_sound info out err)
@@ -739,11 +765,11 @@ theorem helloWorldProg_itree_safe_io :
         rw [hst, hsk, huw, hsf]
         rfl
       rw [ht0]
-      have hunfold : prog_init_resources (GF := MiniRustFullGF) X86_64 m₀.toGlobalEnv ret_ty retPtr retId ⊢
+      have hunfold : prog_init_resources (GF := MiniRustParGF) X86_64 m₀.toGlobalEnv ret_ty retPtr retId ⊢
           place_pts_uninit X86_64 m₀.toGlobalEnv (hwPlace retPtr) (.own 1) ret_ty := by
         unfold prog_init_resources; iintro ⟨_, _, HretU, _⟩; iexact HretU
       ihave HretU := hunfold $$ Hres
-      iapply (hw_thread_steps (seqNoLockConc_iHandler (BasicMem X86_64)) m₀.toGlobalEnv hpost.stdout_eq retPtr)
+      iapply (hw_thread_steps m₀.toGlobalEnv hpost.stdout_eq retPtr)
       isplitl [HretU]
       · rw [← hrty]; iexact HretU
       · isplitl [Hout]; · iexact Hout

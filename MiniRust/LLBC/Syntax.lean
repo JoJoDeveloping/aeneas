@@ -239,6 +239,7 @@ mutual
     | ItemClause (base : TraitRef) (assocId : AssocTypeId) (clauseId : TraitClauseId)
     | SelfId
     | BuiltinOrAuto (isNoopDestruct : Bool) (parentTraitRefs : List TraitRef)
+        (assocTypes : List (AssocTypeId × Ty))
     | Dyn
     | Unknown (msg : String)
     deriving Repr
@@ -279,7 +280,10 @@ mutual
     | RawMemory (bytes : List (Option UInt8))
     | RefGlobal (globalId : GlobalDeclId) (generics : GenericArgs)
     | VTableRef (traitRef : TraitRef)
-    | Adt (fields : List ConstExpr)
+    | Adt (variantId : Option VariantId) (fields : List ConstExpr)
+    | Repeat (value : ConstExpr) (count : ConstExpr)
+    | Call (fn : FnPtr) (args : List ConstExpr)
+    | TraitConst (traitRef : TraitRef) (constId : Nat)
     | Cast (inner : ConstExpr)
     | Opaque (msg : String)
     deriving Repr
@@ -374,11 +378,19 @@ structure TypeDecl where
   vtableFields : List (String × Nat) := []
   deriving Repr
 
+structure TraitMethodSig where
+  inputs : List Ty
+  output : Ty
+  abi : String := "Rust"
+  deriving Repr
+
 structure TraitDecl where
   id : TraitDeclId
   itemMeta : ItemMeta
   methods : List String
   vtableMethodSlots : Option (List Nat) := none
+  methodSigs : List (Option TraitMethodSig) := []
+  vtableMethodMap : List (Nat × Nat) := []
   deriving Repr
 
 structure TraitImpl where
@@ -389,6 +401,8 @@ structure TraitImpl where
   generics : GenericParams
   impliedTraitRefs : List TraitRef := []
   types : List (AssocTypeId × Ty)
+  typeClauses : List (AssocTypeId × List TraitRef) := []
+  consts : List (Nat × GlobalDeclId × GenericArgs) := []
   methods : List (MethodId × FnPtr)
   vtableGlobalId : Option GlobalDeclId := none
   deriving Repr
@@ -411,6 +425,8 @@ structure GlobalDecl where
   vtableSelfTy : Option Ty := none
   vtableTraitDeclId : Option TraitDeclId := none
   vtableMethods : List (Nat × FnPtr) := []
+  initFun? : Option FunDeclId := none
+  initGenerics? : Option GenericArgs := none
   deriving Repr
 
 /-! ## Structured LLBC Places, Expressions, and Statements -/
@@ -448,6 +464,7 @@ inductive NullOp where
   | OffsetOf (fields : List (Nat × Nat))
   | UbChecks
   | ContractChecks
+  | OverflowChecks
   deriving Repr
 
 inductive AggregateKind where
@@ -651,6 +668,11 @@ mutual
     | x :: xs, y :: ys => beqTraitRef x y && beqTraitRefList xs ys
     | _, _ => false
 
+  partial def beqAssocTyList : List (AssocTypeId × Ty) → List (AssocTypeId × Ty) → Bool
+    | [], [] => true
+    | (id1, t1) :: xs, (id2, t2) :: ys => id1 == id2 && beqTy t1 t2 && beqAssocTyList xs ys
+    | _, _ => false
+
   partial def beqPatternList : List TypePattern → List TypePattern → Bool
     | [], [] => true
     | x :: xs, y :: ys => beqPattern x y && beqPatternList xs ys
@@ -693,7 +715,8 @@ mutual
     | .ParentClause b1 c1, .ParentClause b2 c2 => c1 == c2 && beqTraitRef b1 b2
     | .ItemClause b1 a1 c1, .ItemClause b2 a2 c2 => a1 == a2 && c1 == c2 && beqTraitRef b1 b2
     | .SelfId, .SelfId => true
-    | .BuiltinOrAuto a ps1, .BuiltinOrAuto b ps2 => a == b && beqTraitRefList ps1 ps2
+    | .BuiltinOrAuto a ps1 ts1, .BuiltinOrAuto b ps2 ts2 =>
+      a == b && beqTraitRefList ps1 ps2 && beqAssocTyList ts1 ts2
     | .Dyn, .Dyn => true
     | .Unknown a, .Unknown b => a == b
     | _, _ => false
@@ -732,7 +755,10 @@ mutual
     | .RawMemory a, .RawMemory b => a == b
     | .RefGlobal id1 g1, .RefGlobal id2 g2 => id1 == id2 && beqGenericArgs g1 g2
     | .VTableRef t1, .VTableRef t2 => beqTraitRef t1 t2
-    | .Adt fs1, .Adt fs2 => beqConstList fs1 fs2
+    | .Adt v1 fs1, .Adt v2 fs2 => v1 == v2 && beqConstList fs1 fs2
+    | .Repeat a1 c1, .Repeat a2 c2 => beqConst a1 a2 && beqConst c1 c2
+    | .Call f1 a1, .Call f2 a2 => beqFnPtr f1 f2 && beqConstList a1 a2
+    | .TraitConst tr1 cid1, .TraitConst tr2 cid2 => cid1 == cid2 && beqTraitRef tr1 tr2
     | .Cast c1, .Cast c2 => beqConst c1 c2
     | .Opaque a, .Opaque b => a == b
     | _, _ => false
@@ -788,7 +814,8 @@ mutual
     | .ParentClause b cid => .ParentClause (unshiftTraitRef b) cid
     | .ItemClause b aid cid => .ItemClause (unshiftTraitRef b) aid cid
     | .SelfId => .SelfId
-    | .BuiltinOrAuto b ps => .BuiltinOrAuto b (ps.map unshiftTraitRef)
+    | .BuiltinOrAuto b ps ts =>
+      .BuiltinOrAuto b (ps.map unshiftTraitRef) (ts.map fun (aid, t) => (aid, unshiftTy t))
     | .Dyn => .Dyn
     | .Unknown m => .Unknown m
 
@@ -816,7 +843,10 @@ mutual
     | .Discriminant r v => .Discriminant (unshiftTypeDeclRef r) v
     | .RefGlobal id g => .RefGlobal id (unshiftGenericArgs g)
     | .VTableRef tr => .VTableRef (unshiftTraitRef tr)
-    | .Adt fs => .Adt (fs.map unshiftConst)
+    | .Adt vid fs => .Adt vid (fs.map unshiftConst)
+    | .Repeat v c => .Repeat (unshiftConst v) (unshiftConst c)
+    | .Call fp args => .Call (unshiftFnPtr fp) (args.map unshiftConst)
+    | .TraitConst tr cid => .TraitConst (unshiftTraitRef tr) cid
     | .Cast c => .Cast (unshiftConst c)
     | other => other
 
@@ -878,7 +908,9 @@ mutual
     | .ParentClause b cid => .ParentClause (flattenBinderTraitRef nTy nConst nClause b) cid
     | .ItemClause b aid cid => .ItemClause (flattenBinderTraitRef nTy nConst nClause b) aid cid
     | .SelfId => .SelfId
-    | .BuiltinOrAuto b ps => .BuiltinOrAuto b (ps.map (flattenBinderTraitRef nTy nConst nClause))
+    | .BuiltinOrAuto b ps ts =>
+      .BuiltinOrAuto b (ps.map (flattenBinderTraitRef nTy nConst nClause))
+        (ts.map fun (aid, t) => (aid, flattenBinderTy nTy nConst nClause t))
     | .Dyn => .Dyn
     | .Unknown m => .Unknown m
 
@@ -907,7 +939,11 @@ mutual
     | .Discriminant r v => .Discriminant (flattenBinderTypeDeclRef nTy nConst nClause r) v
     | .RefGlobal id g => .RefGlobal id (flattenBinderGenericArgs nTy nConst nClause g)
     | .VTableRef tr => .VTableRef (flattenBinderTraitRef nTy nConst nClause tr)
-    | .Adt fs => .Adt (fs.map (flattenBinderConst nTy nConst nClause))
+    | .Adt vid fs => .Adt vid (fs.map (flattenBinderConst nTy nConst nClause))
+    | .Repeat v c => .Repeat (flattenBinderConst nTy nConst nClause v) (flattenBinderConst nTy nConst nClause c)
+    | .Call fp args =>
+      .Call (flattenBinderFnPtr nTy nConst nClause fp) (args.map (flattenBinderConst nTy nConst nClause))
+    | .TraitConst tr cid => .TraitConst (flattenBinderTraitRef nTy nConst nClause tr) cid
     | .Cast c => .Cast (flattenBinderConst nTy nConst nClause c)
     | other => other
 

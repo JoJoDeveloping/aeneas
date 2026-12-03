@@ -21,8 +21,8 @@ This module implements End-to-End Showcase 4 from Milestone 7B of the MiniRust I
    a fractional share `arc_share γ (Qp.half 1)`. The last dropper combines both shares to deposit
    `arc_share γ 1` into the outer invariant, statically ruling out any further access to the
    already-deallocated `0`-refcount state.
-3. **Genuine later-credit consumption (`£ 1`) with `hlc := .hasLC`:**
-   Verified via `minirust_iris_par_verify_io_step_lc (hlc := .hasLC) (GF := extendMiniRustParGF arcExtraGF)
+3. **Genuine later-credit consumption (`£ 1`) with `InvGS ArcGF` (`hlc := .hasLC`):**
+   Verified via `minirust_iris_par_verify_io_step_lc (GF := ArcGF)
    arcDropProg arcDropProg_initOk 1 ...`, placing `£ 1` inside the outer invariant alongside a
    non-timeless nested invariant `inv arcInnerN (arcPayloadInv ...)`. Whichever thread observes
    `old == 1` extracts `£ 1` and consumes it via `lc_fupd_elim_later` to strip `▷` from
@@ -32,6 +32,7 @@ This module implements End-to-End Showcase 4 from Milestone 7B of the MiniRust I
 
 open _root_.Iris _root_.Iris.BI _root_.Iris.ProofMode _root_.Iris.Algebra
 open _root_.Auth _root_.Iris.ORA _root_.Iris.COFE _root_.Iris.Std
+open _root_.IrisITree
 open Specr MiniRust
 
 namespace MiniRust.Iris
@@ -378,11 +379,6 @@ private noncomputable def arcOuterInv [InvGS_gen .hasLC ArcGF] [BasicMemGS X86_6
 private theorem arc_widePtrWf : Target.WidePtrWf X86_64 := by
   unfold Target.WidePtrWf IntType.align IntType.usizeTy; rfl
 
-private theorem arc_step_fupd_intro {hlc : HasLC} {GF : BundledGFunctors} [InvGS_gen hlc GF]
-    (P : IProp GF) : P ⊢ |={⊤,∅}=> ▷ |={∅,⊤}=> P := by
-  iintro HP; iapply fupd_mask_intro; · simp
-  iintro Hclose; imodintro; imod Hclose; imodintro; iexact HP
-
 private theorem arc_coPset_sub_top (N : Namespace) : ↑N ⊆ (⊤ : CoPset) := by
   intro _ _; exact CoPset.mem_full
 
@@ -407,23 +403,20 @@ private theorem arc_u32_wf (prog : Program) : arcU32Ty.Wf X86_64 prog := by
 private theorem arc_rawPtr_wf (prog : Program) : arcRawPtrTy.Wf X86_64 prog := by
   unfold Ty.Wf arcRawPtrTy Ty.checkWf PtrType.checkWf; rfl
 
-private theorem arc_iwp_wand_of {E : EffectSig} {α : Type} {hlc : HasLC} {GF : BundledGFunctors}
-    [InvGS_gen hlc GF] {H : iHandler E GF} {TermPost : TerminationInfo → IProp GF}
-    {t : ITree E (Except TerminationInfo α)} {P : IProp GF} {Φ Ψ : α → IProp GF}
-    (ht : P ⊢ iwp_itree H TermPost t Φ) :
-    ⊢ P -∗ (∀ x, Φ x -∗ Ψ x) -∗ iwp_itree H TermPost t Ψ := by
+private theorem arc_iwp_wand_of {E : _root_.ITree.Effect.{0}} {α : Type} {hlc : HasLC} {GF : BundledGFunctors}
+    [InvGS_gen hlc GF] {H : IrisITree.IHandler (IProp GF) E} {Ms Me : CoPset}
+    {t : _root_.ITree.ITree E α} {P : IProp GF} {Φ Ψ : α → IProp GF}
+    (ht : P ⊢ WPi t @> H; Ms, Me {{ Φ }}) :
+    ⊢ P -∗ (∀ x, Φ x -∗ Ψ x) -∗ WPi t @> H; Ms, Me {{ Ψ }} := by
   iintro HP Hk
   ihave Hw := ht $$ HP
-  ihave Hf := iwp_itree_frame_r H TermPost t Φ (iprop(∀ x, Φ x -∗ Ψ x)) $$ Hk Hw
-  iapply iwp_itree_mono $$ Hf
-  intro x; iintro ⟨Hφ, Hk⟩
-  iapply Hk $$ Hφ
+  iapply wpi_wand $$ Hw Hk
 
-private theorem arc_iwp_wand_emp {E : EffectSig} {α : Type} {hlc : HasLC} {GF : BundledGFunctors}
-    [InvGS_gen hlc GF] {H : iHandler E GF} {TermPost : TerminationInfo → IProp GF}
-    {t : ITree E (Except TerminationInfo α)} {Φ Ψ : α → IProp GF}
-    (ht : (emp : IProp GF) ⊢ iwp_itree H TermPost t Φ) :
-    (∀ x, Φ x -∗ Ψ x) ⊢ iwp_itree H TermPost t Ψ := by
+private theorem arc_iwp_wand_emp {E : _root_.ITree.Effect.{0}} {α : Type} {hlc : HasLC} {GF : BundledGFunctors}
+    [InvGS_gen hlc GF] {H : IrisITree.IHandler (IProp GF) E} {Ms Me : CoPset}
+    {t : _root_.ITree.ITree E α} {Φ Ψ : α → IProp GF}
+    (ht : (emp : IProp GF) ⊢ WPi t @> H; Ms, Me {{ Φ }}) :
+    (∀ x, Φ x -∗ Ψ x) ⊢ WPi t @> H; Ms, Me {{ Ψ }} := by
   iintro Hk
   iapply (arc_iwp_wand_of ht) $$ [] Hk
   itrivial
@@ -658,9 +651,10 @@ private theorem arc_alive_from_ptr_inbounds {GF : BundledGFunctors} [BasicMemGS 
   iexact Halive
 
 private theorem arc_storageDead_place_uninit {T : Type} [Target T]
-    {hlc : HasLC} {GF : BundledGFunctors} [InvGS_gen hlc GF] [BasicMemGS T GF] [OutputGS GF]
-    (H_conc : iHandler (ConcSig (BasicMem T)) GF) (TermPost : TerminationInfo → IProp GF)
-    {LeakPost : IProp GF}
+    {hlc : HasLC} {GF : BundledGFunctors}
+    [InvGS_gen hlc GF] [BasicMemGS T GF] [OutputGS GF] [ThreadStatusGS GF] [ParLockGS GF]
+    (SpawnOblig : ThreadId → Thread (BasicMem T) → IProp GF)
+    (TermPost : TerminationInfo → IProp GF) (tid : ThreadId) {Ms : CoPset}
     (self : Thread (BasicMem T)) (env : GlobalEnv (BasicMem T))
     (init : List (StackFrame (BasicMem T))) (frame : StackFrame (BasicMem T))
     (loc : LocalName) (ty : Ty) (size : Size) (align : Align)
@@ -675,9 +669,9 @@ private theorem arc_storageDead_place_uninit {T : Type} [Target T]
     alloc_info (T := T) aid .Stack ptr.addr size align ∗
       alloc_alive (T := T) aid .Stack size (.own 1) ∗
       place_pts_uninit T env { ptr := ptr.widen none, aligned := true } (.own 1) ty ⊢
-      iwp_itree (lang_iHandler T H_conc LeakPost) TermPost
-        (self.evalStatementLang env (.StorageDead loc)).run
-        (fun th => iprop(⌜th = { self with stack := init ++ [{ frame with locals := locals' }] }⌝)) := by
+      WPi (embedLangStep tid (self.evalStatementLang env (.StorageDead loc)).run) @>
+        langH T SpawnOblig TermPost; Ms
+        {{ th, ⌜th = { self with stack := init ++ [{ frame with locals := locals' }] }⌝ }} := by
   iintro ⟨#Hinfo, Halive, Hu⟩
   unfold place_pts_uninit place_pts_raw
   icases Hu with ⟨%bs, %id', %kind', %ba', %asz', %aal', %off', %sz', %al',
@@ -701,16 +695,17 @@ private theorem arc_storageDead_place_uninit {T : Type} [Target T]
     rw [hlay] at hlay'
     exact (LayoutStrategy.Sized.inj (ITree.ret.inj hlay')).1.symm
   subst sz'
-  iapply (iwp_evalStatement_storageDead H_conc TermPost self env init frame loc ty size align ptr
+  iapply (iwp_evalStatement_storageDead SpawnOblig TermPost tid self env init frame loc ty size align ptr
     locals' aid bs hstack hfty hlay hrem hprov hlen')
   isplitr; · iexact Hinfo
   isplitl [Halive]; · iexact Halive
   iexact Hsl
 
 private theorem arc_storageDead_place {T : Type} [Target T]
-    {hlc : HasLC} {GF : BundledGFunctors} [InvGS_gen hlc GF] [BasicMemGS T GF] [OutputGS GF]
-    (H_conc : iHandler (ConcSig (BasicMem T)) GF) (TermPost : TerminationInfo → IProp GF)
-    {LeakPost : IProp GF}
+    {hlc : HasLC} {GF : BundledGFunctors}
+    [InvGS_gen hlc GF] [BasicMemGS T GF] [OutputGS GF] [ThreadStatusGS GF] [ParLockGS GF]
+    (SpawnOblig : ThreadId → Thread (BasicMem T) → IProp GF)
+    (TermPost : TerminationInfo → IProp GF) (tid : ThreadId) {Ms : CoPset}
     (self : Thread (BasicMem T)) (env : GlobalEnv (BasicMem T))
     (init : List (StackFrame (BasicMem T))) (frame : StackFrame (BasicMem T))
     (loc : LocalName) (ty : Ty) (size : Size) (align : Align)
@@ -725,20 +720,21 @@ private theorem arc_storageDead_place {T : Type} [Target T]
     alloc_info (T := T) id .Stack ptr.addr size align ∗
       alloc_alive (T := T) id .Stack size (.own 1) ∗
       place_pts T env { ptr := ptr.widen none, aligned := true } (.own 1) v ty ⊢
-      iwp_itree (lang_iHandler T H_conc LeakPost) TermPost
-        (self.evalStatementLang env (.StorageDead loc)).run
-        (fun th => iprop(⌜th = { self with stack := init ++ [{ frame with locals := locals' }] }⌝)) := by
+      WPi (embedLangStep tid (self.evalStatementLang env (.StorageDead loc)).run) @>
+        langH T SpawnOblig TermPost; Ms
+        {{ th, ⌜th = { self with stack := init ++ [{ frame with locals := locals' }] }⌝ }} := by
   iintro ⟨#Hinfo, Halive, Hpts⟩
-  iapply (arc_storageDead_place_uninit H_conc TermPost self env init frame loc ty size align ptr
+  iapply (arc_storageDead_place_uninit SpawnOblig TermPost tid self env init frame loc ty size align ptr
     locals' id hstack hfty hlay hrem hprov)
   isplitr; · iexact Hinfo
   isplitl [Halive]; · iexact Halive
   iapply (place_pts_to_uninit T env _ (.own 1) v ty) $$ Hpts
 
 private theorem arc_storageLive_place_uninit {T : Type} [Target T]
-    {hlc : HasLC} {GF : BundledGFunctors} [InvGS_gen hlc GF] [BasicMemGS T GF] [OutputGS GF]
-    (H_conc : iHandler (ConcSig (BasicMem T)) GF) (TermPost : TerminationInfo → IProp GF)
-    {LeakPost : IProp GF}
+    {hlc : HasLC} {GF : BundledGFunctors}
+    [InvGS_gen hlc GF] [BasicMemGS T GF] [OutputGS GF] [ThreadStatusGS GF] [ParLockGS GF]
+    (SpawnOblig : ThreadId → Thread (BasicMem T) → IProp GF)
+    (TermPost : TerminationInfo → IProp GF) (tid : ThreadId) {Ms : CoPset}
     (self : Thread (BasicMem T)) (env : GlobalEnv (BasicMem T))
     (init : List (StackFrame (BasicMem T))) (frame : StackFrame (BasicMem T))
     (loc : LocalName) (ty : Ty) (size : Size) (align : Align)
@@ -749,9 +745,9 @@ private theorem arc_storageLive_place_uninit {T : Type} [Target T]
     (hrem : frame.locals.remove loc = (none, locals'))
     (hsz : Target.validSize T size = true) :
     (emp : IProp GF) ⊢
-      iwp_itree (lang_iHandler T H_conc LeakPost) TermPost
-        (self.evalStatementLang env (.StorageLive loc)).run
-        (fun th => iprop(∃ aid addr,
+      WPi (embedLangStep tid (self.evalStatementLang env (.StorageLive loc)).run) @>
+        langH T SpawnOblig TermPost; Ms
+        {{ th, ∃ aid addr,
           ⌜addr > 0 ∧ align.isAligned addr = true ∧
             SpecInt.inBounds (addr + size.bytes) .Unsigned (Target.ptrSize T) = true ∧
             th = { self with stack := init ++ [{ frame with locals := locals'.insertOnly loc { addr := addr, provenance := some (aid, ()) } }] }⌝ ∗
@@ -760,14 +756,14 @@ private theorem arc_storageLive_place_uninit {T : Type} [Target T]
           place_pts_uninit T env
             { ptr := ({ addr := addr, provenance := some (aid, ()) } : ThinPointer (BasicProvenance Unit)).widen none,
               aligned := true }
-            (.own 1) ty)) := by
+            (.own 1) ty }} := by
   have hlay : ty.layout T = .ret (.Sized size align) :=
     Ty.layout_eq_ret_of_layout? T ty (.Sized size align) hlay_opt
   iintro Hemp
-  ihave Hsl := iwp_evalStatement_storageLive H_conc TermPost self env init frame loc ty size align locals'
+  ihave Hsl := iwp_evalStatement_storageLive SpawnOblig TermPost tid (Ms := Ms) self env init frame loc ty size align locals'
     hstack hfty hlay hrem hsz $$ Hemp
-  iapply iwp_itree_mono $$ Hsl
-  intro th; iintro ⟨%aid, %addr, ⟨%hgt, %hal, %hinb, %hth⟩, #Hinfo, Hfree, Hslice⟩
+  iapply wpi_wand $$ Hsl
+  iintro %th ⟨%aid, %addr, ⟨%hgt, %hal, %hinb, %hth⟩, #Hinfo, Hfree, Hslice⟩
   iexists aid, addr
   isplitr; · ipureintro; exact ⟨hgt, hal, hinb, hth⟩
   isplitr; · iexact Hinfo
@@ -782,30 +778,25 @@ private theorem arc_storageLive_place_uninit {T : Type} [Target T]
   iexact Hslice
 
 private theorem arc_evalValue_constant_fnPointer
-    {hlc : HasLC} {GF : BundledGFunctors} [InvGS_gen hlc GF] [BasicMemGS X86_64 GF] [OutputGS GF]
-    (H_conc : iHandler (ConcSig (BasicMem X86_64)) GF) (TermPost : TerminationInfo → IProp GF)
-    {LeakPost : IProp GF} (th : Thread (BasicMem X86_64)) (env : GlobalEnv (BasicMem X86_64))
+    {hlc : HasLC} {GF : BundledGFunctors}
+    [InvGS_gen hlc GF] [BasicMemGS X86_64 GF] [OutputGS GF] [ThreadStatusGS GF] [ParLockGS GF]
+    (SpawnOblig : ThreadId → Thread (BasicMem X86_64) → IProp GF)
+    (TermPost : TerminationInfo → IProp GF) (tid : ThreadId) {Ms : CoPset}
+    (th : Thread (BasicMem X86_64)) (env : GlobalEnv (BasicMem X86_64))
     (fnName : FnName) (ptr : arcPtr) (ty : Ty)
     (hget : env.fn_ptrs.get fnName = some ptr) :
     (emp : IProp GF) ⊢
-      iwp_itree (lang_iHandler X86_64 H_conc LeakPost) TermPost
-        (th.evalValueLang env (.Constant (.FnPointer fnName) ty)).run
-        (fun res => iprop(⌜res = ((.Ptr (ptr.widen none), ty), th)⌝)) := by
-  have heval : env.evalConstant (.FnPointer fnName) = Pure.pure (.Ptr (ptr.widen none)) := by
-    unfold GlobalEnv.evalConstant; dsimp only
-    have hidx : (liftM (env.fn_ptrs.indexAtM fnName) : ResultPanicM arcPtr) = Pure.pure ptr := by
-      simp [SpecMap.indexAtM, hget, Option.unwrapM]
-    rw [hidx]; rfl
-  have heq : th.evalValueLang env (.Constant (.FnPointer fnName) ty) =
-      pure ((.Ptr (ptr.widen none), ty), th) := by
-    unfold Thread.evalValueLang; rw [heval]; rfl
-  rw [heq]; dsimp only [ExceptT.run, ExceptT.mk, ITree.pure, Pure.pure, ExceptT.pure, iwp_itree]
-  iintro _; imodintro; ipureintro; rfl
+      WPi (embedLangStep tid (th.evalValueLang env (.Constant (.FnPointer fnName) ty)).run) @>
+        langH X86_64 SpawnOblig TermPost; Ms
+        {{ res, ⌜res = ((.Ptr (ptr.widen none), ty), th)⌝ }} :=
+  iwp_evalValue_constant_fnPointer SpawnOblig TermPost tid th env fnName ty ptr hget
 
 private theorem arc_evalPlace_deref_field1
-    {hlc : HasLC} {GF : BundledGFunctors} [InvGS_gen hlc GF] [BasicMemGS X86_64 GF] [OutputGS GF]
-    (H_conc : iHandler (ConcSig (BasicMem X86_64)) GF) (TermPost : TerminationInfo → IProp GF)
-    {LeakPost : IProp GF} (env : GlobalEnv (BasicMem X86_64))
+    {hlc : HasLC} {GF : BundledGFunctors}
+    [InvGS_gen hlc GF] [BasicMemGS X86_64 GF] [OutputGS GF] [ThreadStatusGS GF] [ParLockGS GF]
+    (SpawnOblig : ThreadId → Thread (BasicMem X86_64) → IProp GF)
+    (TermPost : TerminationInfo → IProp GF) (tid : ThreadId)
+    (env : GlobalEnv (BasicMem X86_64))
     (fr : StackFrame (BasicMem X86_64)) (loc : LocalName) (locPtr p : arcPtr) (dq dqPib : DFrac)
     (hloc : fr.locals.get loc = some locPtr)
     (hlty : fr.func.locals.get loc = some arcRawPtrTy)
@@ -814,23 +805,22 @@ private theorem arc_evalPlace_deref_field1
     let th : Thread (BasicMem X86_64) := { stack := [fr], state := .Enabled, unwind_payloads := [] }
     iprop(ptr_inbounds_alive X86_64 p 4 dqPib ∗
       place_pts X86_64 env (arcPlace locPtr) dq (.Ptr (p.widen none)) arcRawPtrTy) ⊢
-      iwp_itree (lang_iHandler X86_64 H_conc LeakPost) TermPost
-        (th.evalPlaceLang env (.Field (arcDerefPair loc) 1)).run
-        (fun res => iprop(⌜res = ((arcPlace (arcField1Ptr p), arcI32Ty), th)⌝ ∗
+      WPi (embedLangStep tid (th.evalPlaceLang env (.Field (arcDerefPair loc) 1)).run) @>
+        langH X86_64 SpawnOblig TermPost; ⊤
+        {{ res, ⌜res = ((arcPlace (arcField1Ptr p), arcI32Ty), th)⌝ ∗
           ptr_inbounds_alive X86_64 p 4 dqPib ∗
-          place_pts X86_64 env (arcPlace locPtr) dq (.Ptr (p.widen none)) arcRawPtrTy)) := by
+          place_pts X86_64 env (arcPlace locPtr) dq (.Ptr (p.widen none)) arcRawPtrTy }} := by
   intro th
   have hwf : arcRawPtrTy.Wf X86_64 env.prog := arc_rawPtr_wf env.prog
-  refine iwp_evalPlace_field H_conc TermPost th env (arcDerefPair loc) 1 _ _ ?_
-  refine iwp_evalPlace_deref_raw H_conc NoErrPost th env (.Load (.Local loc)) arcPairTy _ _ ?_
+  refine iwp_evalPlace_field SpawnOblig TermPost tid th env (arcDerefPair loc) 1 _ _ ?_
+  refine iwp_evalPlace_deref_raw SpawnOblig NoErrPost tid th env (.Load (.Local loc)) arcPairTy _ _ ?_
   iintro ⟨Hpib, Hlp⟩
-  ihave Hld := (iwp_evalValue_load_local_noSafePtrs H_conc NoErrPost th env fr loc arcRawPtrTy locPtr dq
+  ihave Hld := (iwp_evalValue_load_local_noSafePtrs SpawnOblig NoErrPost tid th env fr loc arcRawPtrTy locPtr dq
     (.Ptr (p.widen none)) rfl hlty hloc hwf arc_rawPtr_noSafe :
     place_pts X86_64 env (arcPlace locPtr) dq (.Ptr (p.widen none)) arcRawPtrTy ⊢ _) $$ Hlp
-  ihave HldF := iwp_itree_frame_r (lang_iHandler X86_64 H_conc LeakPost) NoErrPost _ _
-    (ptr_inbounds_alive X86_64 p 4 dqPib) $$ Hpib Hld
-  iapply iwp_itree_mono $$ HldF
-  intro ((v, ty), th1); iintro ⟨⟨%heq, Hlp'⟩, Hpib'⟩
+  iapply wpi_wand $$ Hld
+  iintro %res ⟨%heq, Hlp'⟩
+  rcases res with ⟨⟨v, ty⟩, th1⟩
   injection heq with hvt hth1; injection hvt with hv hty; subst hv hty hth1
   iexists p.widen none, (.Raw .None), (.Sized arcSz8 arcAl4), arcAl4
   isplitr; · ipureintro; refine ⟨rfl, rfl, rfl, rfl, rfl⟩
@@ -839,7 +829,7 @@ private theorem arc_evalPlace_deref_field1
   isplitr
   · ipureintro
     exact ⟨rfl, by decide, by decide, rfl, rfl, rfl, by decide, rfl, by decide, hinb4⟩
-  · isplitl [Hpib']; · dsimp only [ThinPointer.widen, Size.bytes]; iexact Hpib'
+  · isplitl [Hpib]; · dsimp only [ThinPointer.widen, Size.bytes]; iexact Hpib
     iintro Hpib''
     isplitr
     · ipureintro
@@ -848,43 +838,50 @@ private theorem arc_evalPlace_deref_field1
       iexact Hlp'
 
 private theorem arc_mapStateM_nil {T : Type} [Target T]
-    {hlc : HasLC} {GF : BundledGFunctors} [InvGS_gen hlc GF] [BasicMemGS T GF] [OutputGS GF]
-    (H_conc : iHandler (ConcSig (BasicMem T)) GF) (TermPost : TerminationInfo → IProp GF)
-    {LeakPost : IProp GF} (env : GlobalEnv (BasicMem T)) (th : Thread (BasicMem T))
+    {hlc : HasLC} {GF : BundledGFunctors}
+    [InvGS_gen hlc GF] [BasicMemGS T GF] [OutputGS GF] [ThreadStatusGS GF] [ParLockGS GF]
+    (SpawnOblig : ThreadId → Thread (BasicMem T) → IProp GF)
+    (TermPost : TerminationInfo → IProp GF) (tid : ThreadId) {Ms : CoPset}
+    (env : GlobalEnv (BasicMem T)) (th : Thread (BasicMem T))
     (Φ : SpecList (Value (BasicProvenance Unit) × Ty) × Thread (BasicMem T) → IProp GF) :
     Φ ([], th) ⊢
-      iwp_itree (lang_iHandler T H_conc LeakPost) TermPost
-        (SpecList.mapStateM [] th fun arg t => t.evalValueLang env arg).run Φ := by
-  dsimp only [SpecList.mapStateM, ExceptT.run, ExceptT.mk, ITree.pure, Pure.pure, ExceptT.pure, iwp_itree]
-  exact fupd_intro
+      WPi (embedLangStep tid (SpecList.mapStateM [] th fun arg t => t.evalValueLang env arg).run) @>
+        langH T SpawnOblig TermPost; Ms {{ Φ }} := by
+  dsimp only [SpecList.mapStateM]
+  rw [embedLangStep_pure]
+  iintro H; iapply wpi_pure; iexact H
 
 private theorem arc_mapStateM_cons {T : Type} [Target T]
-    {hlc : HasLC} {GF : BundledGFunctors} [InvGS_gen hlc GF] [BasicMemGS T GF] [OutputGS GF]
-    (H_conc : iHandler (ConcSig (BasicMem T)) GF) (TermPost : TerminationInfo → IProp GF)
-    {LeakPost : IProp GF} (env : GlobalEnv (BasicMem T)) (th : Thread (BasicMem T))
+    {hlc : HasLC} {GF : BundledGFunctors}
+    [InvGS_gen hlc GF] [BasicMemGS T GF] [OutputGS GF] [ThreadStatusGS GF] [ParLockGS GF]
+    (SpawnOblig : ThreadId → Thread (BasicMem T) → IProp GF)
+    (TermPost : TerminationInfo → IProp GF) (tid : ThreadId) {Ms : CoPset}
+    (env : GlobalEnv (BasicMem T)) (th : Thread (BasicMem T))
     (e : ValueExpr) (es : List ValueExpr)
     (Φ : SpecList (Value (BasicProvenance Unit) × Ty) × Thread (BasicMem T) → IProp GF) :
-    iwp_itree (lang_iHandler T H_conc LeakPost) NoErrPost (th.evalValueLang env e).run
-      (fun (v, th1) =>
-        iwp_itree (lang_iHandler T H_conc LeakPost) NoErrPost
-          (SpecList.mapStateM es th1 fun arg t => t.evalValueLang env arg).run
-          (fun (vs, th2) => Φ (v :: vs, th2))) ⊢
-      iwp_itree (lang_iHandler T H_conc LeakPost) TermPost
-        (SpecList.mapStateM (e :: es) th fun arg t => t.evalValueLang env arg).run Φ := by
+    WPi (embedLangStep tid (th.evalValueLang env e).run) @> langH T SpawnOblig NoErrPost; Ms
+      {{ fun (v, th1) =>
+        WPi (embedLangStep tid (SpecList.mapStateM es th1 fun arg t => t.evalValueLang env arg).run) @>
+          langH T SpawnOblig NoErrPost; Ms
+          {{ fun (vs, th2) => Φ (v :: vs, th2) }} }} ⊢
+      WPi (embedLangStep tid (SpecList.mapStateM (e :: es) th fun arg t => t.evalValueLang env arg).run) @>
+        langH T SpawnOblig TermPost; Ms {{ Φ }} := by
   have hcons : SpecList.mapStateM (e :: es) th (fun arg t => t.evalValueLang env arg) = (do
       let (b, s1) ← th.evalValueLang env e
       let (bs, s2) ← SpecList.mapStateM es s1 fun arg t => t.evalValueLang env arg
       Pure.pure (b :: bs, s2)) := rfl
   rw [hcons]
   iintro H1
-  iapply (iwp_itree_noErr_bind (lang_iHandler T H_conc LeakPost) TermPost)
-  iapply iwp_itree_mono $$ H1
-  intro (v, th1); iintro H2
-  iapply (iwp_itree_noErr_bind (lang_iHandler T H_conc LeakPost) TermPost)
-  iapply iwp_itree_mono $$ H2
-  intro (vs, th2); iintro Hφ
-  dsimp only [ExceptT.run, ExceptT.mk, ITree.pure, Pure.pure, ExceptT.pure, iwp_itree]
-  imodintro; iexact Hφ
+  iapply (wpi_lang_noErr_bind SpawnOblig TermPost tid Ms Ms Ms)
+  iapply wpi_wand $$ H1
+  iintro %res1 H2
+  rcases res1 with ⟨v, th1⟩
+  iapply (wpi_lang_noErr_bind SpawnOblig TermPost tid Ms Ms Ms)
+  iapply wpi_wand $$ H2
+  iintro %res2 Hφ
+  rcases res2 with ⟨vs, th2⟩
+  rw [embedLangStep_pure]
+  iapply wpi_pure; iexact Hφ
 
 private theorem arc_outer_split [InvGS_gen .hasLC ArcGF] [BasicMemGS X86_64 ArcGF]
     (env : GlobalEnv (BasicMem X86_64)) (id : AllocId) (p : arcPtr) (γ_share γ_claim : GName) :
@@ -948,36 +945,12 @@ end ArcGhostAndHelpers
 
 section ArcDropProof
 
-private noncomputable abbrev arcParH
+private noncomputable abbrev arcSpawn
     [InvGS_gen .hasLC ArcGF] [BasicMemGS X86_64 ArcGF] [OutputGS ArcGF]
     [ThreadStatusGS ArcGF] [ParLockGS ArcGF]
-    (env : GlobalEnv (BasicMem X86_64)) (tid : ThreadId) :
-    iHandler (ConcSig (BasicMem X86_64)) ArcGF :=
-  parConc_iHandler (BasicMem X86_64)
-    (par_thread_steps env (basicMem_iHandler X86_64 (arcTermPost .MemoryLeak)) arcTermPost) tid
-
-private theorem arc_par_step_fold
-    [InvGS_gen .hasLC ArcGF] [BasicMemGS X86_64 ArcGF] [OutputGS ArcGF]
-    [ThreadStatusGS ArcGF] [ParLockGS ArcGF]
-    (env : GlobalEnv (BasicMem X86_64)) (tid : ThreadId) (t : Thread (BasicMem X86_64)) :
-    iwp_itree (lang_iHandler X86_64 (arcParH env tid) (arcTermPost .MemoryLeak))
-      arcTermPost (t.stepLang env).run
-      (fun t' => iprop(|={⊤}[∅]▷=>
-        match t'.state with
-        | .Enabled => par_thread_steps env (basicMem_iHandler X86_64 (arcTermPost .MemoryLeak)) arcTermPost tid t'
-        | .Terminated => thread_terminated tid.toNat
-        | .BlockedOnJoin target =>
-          thread_terminated target.toNat -∗
-            par_thread_steps env (basicMem_iHandler X86_64 (arcTermPost .MemoryLeak)) arcTermPost tid
-              { t' with state := .Enabled }
-        | .BlockedOnLock lid =>
-          par_lock_woken lid.toNat tid -∗
-            ∀ physLocks, par_lock_interp physLocks ={⊤}=∗
-              par_lock_interp physLocks ∗
-              par_thread_steps env (basicMem_iHandler X86_64 (arcTermPost .MemoryLeak)) arcTermPost tid
-                { t' with state := .Enabled })) ⊢
-      par_thread_steps env (basicMem_iHandler X86_64 (arcTermPost .MemoryLeak)) arcTermPost tid t :=
-  par_thread_steps_fold env (basicMem_iHandler X86_64 (arcTermPost .MemoryLeak)) arcTermPost tid t
+    (env : GlobalEnv (BasicMem X86_64)) :
+    ThreadId → Thread (BasicMem X86_64) → IProp ArcGF :=
+  threadWP env arcTermPost
 
 /-- Unified verification of the 4-block `Arc::drop` protocol (`AtomicFetchAndOp .Sub`,
 `Switch`, `Assume(payload == 42)`, `Deallocate`), parameterized by thread ID, frame layout,
@@ -1027,7 +1000,7 @@ private theorem arc_drop_blocks_verify
         place_pts X86_64 env (arcPlace ptrLocalPtr) (.own 1) (.Ptr (p.widen none)) arcRawPtrTy ∗
         place_pts_uninit X86_64 env (arcPlace oldPtr) (.own 1) arcI32Ty ∗
         K_done ⊢
-        par_thread_steps env (basicMem_iHandler X86_64 (arcTermPost .MemoryLeak)) arcTermPost tid
+        threadWP env arcTermPost tid
           { stack := [mkFrame bbDone 0], state := .Enabled, unwind_payloads := [] }) :
     let p : arcPtr := { addr := addr, provenance := some (id, ()) }
     let mkFrame := fun bb stmt => ({
@@ -1041,50 +1014,48 @@ private theorem arc_drop_blocks_verify
       place_pts X86_64 env (arcPlace ptrLocalPtr) (.own 1) (.Ptr (p.widen none)) arcRawPtrTy ∗
       place_pts_uninit X86_64 env (arcPlace oldPtr) (.own 1) arcI32Ty ∗
       K_done ⊢
-      par_thread_steps env (basicMem_iHandler X86_64 (arcTermPost .MemoryLeak)) arcTermPost tid
+      threadWP env arcTermPost tid
         { stack := [mkFrame bbFetch stmtFetch], state := .Enabled, unwind_payloads := [] } := by
   intro p mkFrame
   iintro ⟨#Hinfo, #Houter, Hshare, Hret, Hptr, Holdu, HKdone⟩
   -- Step 1 (`bbFetch`): `old = AtomicFetchAndOp .Sub (p, 1)`
-  iapply (arc_par_step_fold env tid)
+  iapply threadWP_step; inext
   have hstmt_idx : (stmtFetch == (SpecList.len (if stmtFetch == 0 then [] else [Statement.StorageLive oldLoc]))) = true := by
     rcases hstmtFetch with rfl | rfl <;> rfl
-  iapply (iwp_stepLang_terminator_singleton (arcParH env tid) arcTermPost (LeakPost := arcTermPost .MemoryLeak)
+  iapply (iwp_stepLang_terminator_singleton (arcSpawn env) arcTermPost tid
     (mkFrame bbFetch stmtFetch) .Enabled [] env _ hbbFetch hstmt_idx _ _ .rfl)
-  iapply (iwp_evalTerminator_intrinsic arc_widePtrWf (arcParH env tid) arcTermPost
-    (LeakPost := arcTermPost .MemoryLeak) _ env _ _ _ _ _ _ .rfl)
-  iapply (arc_iwp_wand_emp (iwp_evalPlace_local (arcParH env tid) NoErrPost
-    (LeakPost := arcTermPost .MemoryLeak) { stack := [mkFrame bbFetch stmtFetch], state := .Enabled, unwind_payloads := [] }
+  iapply (iwp_evalTerminator_intrinsic arc_widePtrWf (arcSpawn env) arcTermPost tid
+    _ env _ _ _ _ _ _ .rfl)
+  iapply (arc_iwp_wand_emp (iwp_evalPlace_local (arcSpawn env) NoErrPost tid
+    { stack := [mkFrame bbFetch stmtFetch], state := .Enabled, unwind_payloads := [] }
     env oldLoc (mkFrame bbFetch stmtFetch) arcI32Ty oldPtr rfl hold_ty hold_loc))
   iintro %res %hr
   rcases res with ⟨⟨rpl, rty⟩, th1⟩
   injection hr with hpt hth1; injection hpt with hrpl hrty; subst hrpl hrty hth1; dsimp only
   -- Evaluate 2 args: `[Load (Local ptrLoc), Constant 1]`
-  iapply (arc_mapStateM_cons (arcParH env tid) NoErrPost (LeakPost := arcTermPost .MemoryLeak) env)
-  iapply (arc_iwp_wand_of (iwp_evalValue_load_local_noSafePtrs (arcParH env tid) NoErrPost
-    (LeakPost := arcTermPost .MemoryLeak)
+  iapply (arc_mapStateM_cons (arcSpawn env) NoErrPost tid env)
+  iapply (arc_iwp_wand_of (iwp_evalValue_load_local_noSafePtrs (arcSpawn env) NoErrPost tid
     { stack := [mkFrame bbFetch stmtFetch], state := .Enabled, unwind_payloads := [] }
     env (mkFrame bbFetch stmtFetch) ptrLoc arcRawPtrTy ptrLocalPtr (.own 1)
     (.Ptr (p.widen none)) rfl hptr_ty hptr_loc (arc_rawPtr_wf env.prog) arc_rawPtr_noSafe)) $$ Hptr
   iintro %res ⟨%ha0, Hptr⟩
   rcases res with ⟨a0, th2⟩
   injection ha0 with ha0 hth2; subst ha0 hth2; dsimp only
-  iapply (arc_mapStateM_cons (arcParH env tid) NoErrPost (LeakPost := arcTermPost .MemoryLeak) env)
-  iapply (arc_iwp_wand_emp (iwp_evalValue_constant_int (arcParH env tid) NoErrPost
-    (LeakPost := arcTermPost .MemoryLeak)
+  iapply (arc_mapStateM_cons (arcSpawn env) NoErrPost tid env)
+  iapply (arc_iwp_wand_emp (iwp_evalValue_constant_int (arcSpawn env) NoErrPost tid
     { stack := [mkFrame bbFetch stmtFetch], state := .Enabled, unwind_payloads := [] } env 1 arcI32Ty))
   iintro %res %ha1
   rcases res with ⟨a1, th3⟩
   injection ha1 with ha1 hth3; subst ha1 hth3; dsimp only
-  iapply (arc_mapStateM_nil (arcParH env tid) NoErrPost (LeakPost := arcTermPost .MemoryLeak) env)
+  iapply (arc_mapStateM_nil (arcSpawn env) NoErrPost tid env)
   dsimp only
   -- Apply `iwp_evalIntrinsic_atomicFetchSub` opening `inv arcOuterN`!
-  iapply (show _ ⊢ iwp_itree (lang_iHandler X86_64 (arcParH env tid) (arcTermPost .MemoryLeak)) NoErrPost
+  iapply (show _ ⊢ WPi (embedLangStep tid
       (({ stack := [mkFrame bbFetch stmtFetch], state := .Enabled, unwind_payloads := [] } :
           Thread (BasicMem X86_64)).evalIntrinsicLang env (.AtomicFetchAndOp .Sub)
-        [(.Ptr (p.widen none), arcRawPtrTy), (.Int 1, arcI32Ty)] arcI32Ty).run _ from
-    iwp_evalIntrinsic_atomicFetchSub (arcParH env tid) NoErrPost
-      (LeakPost := arcTermPost .MemoryLeak)
+        [(.Ptr (p.widen none), arcRawPtrTy), (.Int 1, arcI32Ty)] arcI32Ty).run) @>
+      langH X86_64 (arcSpawn env) NoErrPost; ⊤ {{ _ }} from
+    iwp_evalIntrinsic_atomicFetchSub (arcSpawn env) NoErrPost tid
       { stack := [mkFrame bbFetch stmtFetch], state := .Enabled, unwind_payloads := [] }
       env p arcRawPtrTy { signed := .Signed, size := Size.fromBytesConst 4 } 1
       arcSz4 arcAl4 arcAl4 rfl rfl (by decide) hal_p _)
@@ -1114,15 +1085,13 @@ private theorem arc_drop_blocks_verify
     isplitl [Holdu]; · iexact Holdu
     iintro Hold
     dsimp only
-    iapply arc_step_fupd_intro
     -- `bbSwitch`: `Switch old` sees `2 ≠ 1`, jumps to `bbDone`!
-    iapply (arc_par_step_fold env tid)
-    iapply (iwp_stepLang_terminator_singleton (arcParH env tid) arcTermPost (LeakPost := arcTermPost .MemoryLeak)
+    iapply threadWP_step; inext
+    iapply (iwp_stepLang_terminator_singleton (arcSpawn env) arcTermPost tid
       (mkFrame bbSwitch 0) .Enabled [] env _ hbbSwitch rfl _ _ .rfl)
-    iapply (iwp_evalTerminator_switch (arcParH env tid) arcTermPost (LeakPost := arcTermPost .MemoryLeak)
+    iapply (iwp_evalTerminator_switch (arcSpawn env) arcTermPost tid
       _ env _ _ _ _ _ .rfl)
-    iapply (arc_iwp_wand_of (iwp_evalValue_load_local_noSafePtrs (arcParH env tid) NoErrPost
-      (LeakPost := arcTermPost .MemoryLeak)
+    iapply (arc_iwp_wand_of (iwp_evalValue_load_local_noSafePtrs (arcSpawn env) NoErrPost tid
       { stack := [mkFrame bbSwitch 0], state := .Enabled, unwind_payloads := [] }
       env (mkFrame bbSwitch 0) oldLoc arcI32Ty oldPtr (.own 1) (.Int 2)
       rfl hold_ty hold_loc (arc_i32_wf env.prog) arc_i32_noSafe)) $$ Hold
@@ -1132,7 +1101,6 @@ private theorem arc_drop_blocks_verify
     iexists 2, { stack := [mkFrame bbDone 0], state := .Enabled, unwind_payloads := [] }
     isplitr; · ipureintro; exact ⟨rfl, rfl⟩
     dsimp only
-    iapply arc_step_fupd_intro
     ihave Holdu' := arc_place_pts_to_uninit env (arcPlace oldPtr) (.own 1) (.Int 2) arcI32Ty $$ Hold
     iapply hK
     isplitl [Hret]; · iexact Hret
@@ -1173,15 +1141,13 @@ private theorem arc_drop_blocks_verify
       isplitl [Holdu]; · iexact Holdu
       iintro Hold
       dsimp only
-      iapply arc_step_fupd_intro
       -- `bbSwitch`: `Switch old` sees `1`, jumps to `bbAssume`!
-      iapply (arc_par_step_fold env tid)
-      iapply (iwp_stepLang_terminator_singleton (arcParH env tid) arcTermPost (LeakPost := arcTermPost .MemoryLeak)
+      iapply threadWP_step; inext
+      iapply (iwp_stepLang_terminator_singleton (arcSpawn env) arcTermPost tid
         (mkFrame bbSwitch 0) .Enabled [] env _ hbbSwitch rfl _ _ .rfl)
-      iapply (iwp_evalTerminator_switch (arcParH env tid) arcTermPost (LeakPost := arcTermPost .MemoryLeak)
+      iapply (iwp_evalTerminator_switch (arcSpawn env) arcTermPost tid
         _ env _ _ _ _ _ .rfl)
-      iapply (arc_iwp_wand_of (iwp_evalValue_load_local_noSafePtrs (arcParH env tid) NoErrPost
-        (LeakPost := arcTermPost .MemoryLeak)
+      iapply (arc_iwp_wand_of (iwp_evalValue_load_local_noSafePtrs (arcSpawn env) NoErrPost tid
         { stack := [mkFrame bbSwitch 0], state := .Enabled, unwind_payloads := [] }
         env (mkFrame bbSwitch 0) oldLoc arcI32Ty oldPtr (.own 1) (.Int 1)
         rfl hold_ty hold_loc (arc_i32_wf env.prog) arc_i32_noSafe)) $$ Hold
@@ -1191,26 +1157,23 @@ private theorem arc_drop_blocks_verify
       iexists 1, { stack := [mkFrame bbAssume 0], state := .Enabled, unwind_payloads := [] }
       isplitr; · ipureintro; exact ⟨rfl, rfl⟩
       dsimp only
-      iapply arc_step_fupd_intro
       -- `bbAssume`: `Assume (Load (Field (Deref (Load ptrLoc)) 1) == 42)` → `bbDealloc`!
-      iapply (arc_par_step_fold env tid)
-      iapply (iwp_stepLang_terminator_singleton (arcParH env tid) arcTermPost (LeakPost := arcTermPost .MemoryLeak)
+      iapply threadWP_step; inext
+      iapply (iwp_stepLang_terminator_singleton (arcSpawn env) arcTermPost tid
         (mkFrame bbAssume 0) .Enabled [] env _ hbbAssume rfl _ _ .rfl)
-      iapply (iwp_evalTerminator_intrinsic arc_widePtrWf (arcParH env tid) arcTermPost
-        (LeakPost := arcTermPost .MemoryLeak) _ env _ _ _ _ _ _ .rfl)
-      iapply (arc_iwp_wand_emp (iwp_evalPlace_local (arcParH env tid) NoErrPost
-        (LeakPost := arcTermPost .MemoryLeak)
+      iapply (iwp_evalTerminator_intrinsic arc_widePtrWf (arcSpawn env) arcTermPost tid
+        _ env _ _ _ _ _ _ .rfl)
+      iapply (arc_iwp_wand_emp (iwp_evalPlace_local (arcSpawn env) NoErrPost tid
         { stack := [mkFrame bbAssume 0], state := .Enabled, unwind_payloads := [] }
         env retLoc (mkFrame bbAssume 0) unitTy retPtr rfl hret_ty hret_loc))
       iintro %res %hr_a
       rcases res with ⟨⟨rpl_a, rty_a⟩, th_a1⟩
       injection hr_a with hpt htha; injection hpt with hrpla hrtya; subst hrpla hrtya htha; dsimp only
-      iapply (arc_mapStateM_cons (arcParH env tid) NoErrPost (LeakPost := arcTermPost .MemoryLeak) env)
+      iapply (arc_mapStateM_cons (arcSpawn env) NoErrPost tid env)
       ihave Hpib := arc_ptr_inbounds_from_alive id addr $$ [Halive]
       · isplitr; · iexact Hinfo
         iexact Halive
-      iapply (arc_iwp_wand_of (iwp_evalValue_binOp_rel_int (arcParH env tid) NoErrPost
-        (LeakPost := arcTermPost .MemoryLeak)
+      iapply (arc_iwp_wand_of (iwp_evalValue_binOp_rel_int (arcSpawn env) NoErrPost tid
         { stack := [mkFrame bbAssume 0], state := .Enabled, unwind_payloads := [] }
         env .Eq (.Load (.Field (arcDerefPair ptrLoc) 1)) (.Constant (.Int 42) arcI32Ty)
         (fun res => iprop(⌜res = ((.Bool true, .Bool), { stack := [mkFrame bbAssume 0], state := .Enabled, unwind_payloads := [] })⌝ ∗
@@ -1222,10 +1185,10 @@ private theorem arc_drop_blocks_verify
           place_pts X86_64 env (arcPlace (arcField1Ptr p)) (.own 1) (.Int 42) arcI32Ty)
         ?_)) $$ [Hpib Hptr Hpay]
       · iintro ⟨Hpib0, Hptr0, Hpay0⟩
-        iapply (iwp_evalValue_load_noSafePtrs (arcParH env tid) NoErrPost (LeakPost := arcTermPost .MemoryLeak)
+        iapply (iwp_evalValue_load_noSafePtrs (arcSpawn env) NoErrPost tid
           _ env _ _ _ .rfl)
-        iapply (arc_iwp_wand_of (arc_evalPlace_deref_field1 (arcParH env tid) NoErrPost
-          (LeakPost := arcTermPost .MemoryLeak) env (mkFrame bbAssume 0)
+        iapply (arc_iwp_wand_of (arc_evalPlace_deref_field1 (arcSpawn env) NoErrPost tid
+          env (mkFrame bbAssume 0)
           ptrLoc ptrLocalPtr p (.own 1) (.own 1) hptr_loc hptr_ty hal_p hinb4)) $$ [Hpib0 Hptr0]
         · isplitl [Hpib0]; · iexact Hpib0
           iexact Hptr0
@@ -1236,8 +1199,7 @@ private theorem arc_drop_blocks_verify
         isplitr; · ipureintro; exact ⟨arc_i32_wf env.prog, arc_i32_noSafe⟩
         isplitl [Hpay0]; · iexact Hpay0
         iintro Hpay1
-        iapply (arc_iwp_wand_emp (iwp_evalValue_constant_int (arcParH env tid) NoErrPost
-          (LeakPost := arcTermPost .MemoryLeak)
+        iapply (arc_iwp_wand_emp (iwp_evalValue_constant_int (arcSpawn env) NoErrPost tid
           { stack := [mkFrame bbAssume 0], state := .Enabled, unwind_payloads := [] } env 42 arcI32Ty))
         iintro %res %hc42
         rcases res with ⟨⟨rv42, rty42⟩, th_a3⟩
@@ -1255,10 +1217,9 @@ private theorem arc_drop_blocks_verify
       iintro %res ⟨%hcmp, Hpib1, Hptr1, Hpay1⟩
       rcases res with ⟨a0, th_a4⟩
       injection hcmp with ha0 htha4; subst ha0 htha4; dsimp only
-      iapply (arc_mapStateM_nil (arcParH env tid) NoErrPost (LeakPost := arcTermPost .MemoryLeak) env)
+      iapply (arc_mapStateM_nil (arcSpawn env) NoErrPost tid env)
       dsimp only
-      iapply (arc_iwp_wand_emp (iwp_evalIntrinsic_assume (arcParH env tid) NoErrPost
-        (LeakPost := arcTermPost .MemoryLeak)
+      iapply (arc_iwp_wand_emp (iwp_evalIntrinsic_assume (arcSpawn env) NoErrPost tid
         { stack := [mkFrame bbAssume 0], state := .Enabled, unwind_payloads := [] } env .Bool))
       iintro %res %ha_res
       rcases res with ⟨aval, th_a5⟩
@@ -1269,44 +1230,39 @@ private theorem arc_drop_blocks_verify
       isplitl [Hret]; · iapply (arc_place_pts_to_uninit env) $$ Hret
       iintro Hret
       dsimp only
-      iapply arc_step_fupd_intro
       -- `bbDealloc`: `Deallocate(p, 8, 4)` → `bbDone`!
-      iapply (arc_par_step_fold env tid)
-      iapply (iwp_stepLang_terminator_singleton (arcParH env tid) arcTermPost (LeakPost := arcTermPost .MemoryLeak)
+      iapply threadWP_step; inext
+      iapply (iwp_stepLang_terminator_singleton (arcSpawn env) arcTermPost tid
         (mkFrame bbDealloc 0) .Enabled [] env _ hbbDealloc rfl _ _ .rfl)
-      iapply (iwp_evalTerminator_intrinsic arc_widePtrWf (arcParH env tid) arcTermPost
-        (LeakPost := arcTermPost .MemoryLeak) _ env _ _ _ _ _ _ .rfl)
-      iapply (arc_iwp_wand_emp (iwp_evalPlace_local (arcParH env tid) NoErrPost
-        (LeakPost := arcTermPost .MemoryLeak)
+      iapply (iwp_evalTerminator_intrinsic arc_widePtrWf (arcSpawn env) arcTermPost tid
+        _ env _ _ _ _ _ _ .rfl)
+      iapply (arc_iwp_wand_emp (iwp_evalPlace_local (arcSpawn env) NoErrPost tid
         { stack := [mkFrame bbDealloc 0], state := .Enabled, unwind_payloads := [] }
         env retLoc (mkFrame bbDealloc 0) unitTy retPtr rfl hret_ty hret_loc))
       iintro %res %hr_d
       rcases res with ⟨⟨rpl_d, rty_d⟩, th_d1⟩
       injection hr_d with hpt hthd1; injection hpt with hrpld hrtyd; subst hrpld hrtyd hthd1; dsimp only
-      iapply (arc_mapStateM_cons (arcParH env tid) NoErrPost (LeakPost := arcTermPost .MemoryLeak) env)
-      iapply (arc_iwp_wand_of (iwp_evalValue_load_local_noSafePtrs (arcParH env tid) NoErrPost
-        (LeakPost := arcTermPost .MemoryLeak)
+      iapply (arc_mapStateM_cons (arcSpawn env) NoErrPost tid env)
+      iapply (arc_iwp_wand_of (iwp_evalValue_load_local_noSafePtrs (arcSpawn env) NoErrPost tid
         { stack := [mkFrame bbDealloc 0], state := .Enabled, unwind_payloads := [] }
         env (mkFrame bbDealloc 0) ptrLoc arcRawPtrTy ptrLocalPtr (.own 1)
         (.Ptr (p.widen none)) rfl hptr_ty hptr_loc (arc_rawPtr_wf env.prog) arc_rawPtr_noSafe)) $$ Hptr1
       iintro %res ⟨%hd0, Hptr2⟩
       rcases res with ⟨d0, th_d2⟩
       injection hd0 with hd0 hthd2; subst hd0 hthd2; dsimp only
-      iapply (arc_mapStateM_cons (arcParH env tid) NoErrPost (LeakPost := arcTermPost .MemoryLeak) env)
-      iapply (arc_iwp_wand_emp (iwp_evalValue_constant_int (arcParH env tid) NoErrPost
-        (LeakPost := arcTermPost .MemoryLeak)
+      iapply (arc_mapStateM_cons (arcSpawn env) NoErrPost tid env)
+      iapply (arc_iwp_wand_emp (iwp_evalValue_constant_int (arcSpawn env) NoErrPost tid
         { stack := [mkFrame bbDealloc 0], state := .Enabled, unwind_payloads := [] } env 8 arcU32Ty))
       iintro %res %hd1
       rcases res with ⟨d1, th_d3⟩
       injection hd1 with hd1 hthd3; subst hd1 hthd3; dsimp only
-      iapply (arc_mapStateM_cons (arcParH env tid) NoErrPost (LeakPost := arcTermPost .MemoryLeak) env)
-      iapply (arc_iwp_wand_emp (iwp_evalValue_constant_int (arcParH env tid) NoErrPost
-        (LeakPost := arcTermPost .MemoryLeak)
+      iapply (arc_mapStateM_cons (arcSpawn env) NoErrPost tid env)
+      iapply (arc_iwp_wand_emp (iwp_evalValue_constant_int (arcSpawn env) NoErrPost tid
         { stack := [mkFrame bbDealloc 0], state := .Enabled, unwind_payloads := [] } env 4 arcU32Ty))
       iintro %res %hd2
       rcases res with ⟨d2, th_d4⟩
       injection hd2 with hd2 hthd4; subst hd2 hthd4; dsimp only
-      iapply (arc_mapStateM_nil (arcParH env tid) NoErrPost (LeakPost := arcTermPost .MemoryLeak) env)
+      iapply (arc_mapStateM_nil (arcSpawn env) NoErrPost tid env)
       dsimp only
       ihave Halive' := arc_alive_from_ptr_inbounds id addr $$ [Hpib1]
       · isplitr; · iexact Hinfo
@@ -1315,8 +1271,7 @@ private theorem arc_drop_blocks_verify
       · isplitr; · iexact Hinfo
         isplitl [Hsl0_new]; · iexact Hsl0_new
         iexact Hpay1
-      iapply (arc_iwp_wand_of (iwp_evalIntrinsic_deallocate (arcParH env tid) NoErrPost
-        (LeakPost := arcTermPost .MemoryLeak)
+      iapply (arc_iwp_wand_of (iwp_evalIntrinsic_deallocate (arcSpawn env) NoErrPost tid
         { stack := [mkFrame bbDealloc 0], state := .Enabled, unwind_payloads := [] }
         env p 8 4 arcRawPtrTy arcU32Ty arcU32Ty arcSz8 arcAl4 id bs8 rfl rfl rfl hlen8)) $$ [Halive' Hsl8]
       · isplitr; · iexact Hinfo
@@ -1331,7 +1286,6 @@ private theorem arc_drop_blocks_verify
       isplitl [Hret]; · iapply (arc_place_pts_to_uninit env) $$ Hret
       iintro Hret
       dsimp only
-      iapply arc_step_fupd_intro
       ihave Holdu' := arc_place_pts_to_uninit env (arcPlace oldPtr) (.own 1) (.Int 1) arcI32Ty $$ Hold
       iapply hK
       isplitl [Hret]; · iexact Hret
@@ -1398,17 +1352,17 @@ private theorem arc_worker_verify
       alloc_info (T := X86_64) argId .Stack argPtr.addr arcSz8 arcAl8 ∗
       alloc_alive (T := X86_64) argId .Stack arcSz8 (.own 1) ∗
       place_pts X86_64 env (arcPlace argPtr) (.own 1) (.Ptr (p.widen none)) arcRawPtrTy ⊢
-      par_thread_steps env (basicMem_iHandler X86_64 (arcTermPost .MemoryLeak)) arcTermPost 1
+      threadWP env arcTermPost 1
         { stack := [arcWorkerFrame initLocs (arcBb 0) 0], state := .Enabled, unwind_payloads := [] } := by
   intro p initLocs
   iintro ⟨#Hinfo, #Houter, Hshare, Hfin, #Hri, Hra, Hru, #Hai, Haa, Hap⟩
   ihave Hrp := arc_unit_uninit_to_pts env (arcPlace retPtr) $$ Hru
   -- `bb0`, stmt 0: `StorageLive arcWOld`
-  iapply (arc_par_step_fold env 1)
-  iapply (iwp_stepLang_stmt_singleton (arcParH env 1) arcTermPost (LeakPost := arcTermPost .MemoryLeak)
+  iapply threadWP_step; inext
+  iapply (iwp_stepLang_stmt_singleton (arcSpawn env) arcTermPost 1
     (arcWorkerFrame initLocs (arcBb 0) 0) .Enabled [] env _ (.StorageLive arcWOld) rfl rfl rfl _ _ .rfl)
-  iapply (arc_iwp_wand_emp (arc_storageLive_place_uninit (arcParH env 1) NoErrPost
-    (LeakPost := arcTermPost .MemoryLeak) (arcTh (arcWorkerFrame initLocs (arcBb 0) 0))
+  iapply (arc_iwp_wand_emp (arc_storageLive_place_uninit (arcSpawn env) NoErrPost 1
+    (arcTh (arcWorkerFrame initLocs (arcBb 0) 0))
     env [] (arcWorkerFrame initLocs (arcBb 0) 0) arcWOld arcI32Ty arcSz4 arcAl4 initLocs
     rfl rfl rfl rfl (by decide)))
   iintro %th1 ⟨%oldId, %oldAddr, ⟨_, _, _, %hth1⟩, #Hoi, Hoa, Holdu⟩
@@ -1419,7 +1373,6 @@ private theorem arc_worker_verify
   isplitr; · ipureintro; rfl
   dsimp only [List.nil_append]
   rw [show (0 : Int) + 1 = 1 from rfl]
-  iapply arc_step_fupd_intro
   -- `bb0..bb3` via shared `arc_drop_blocks_verify`!
   iapply (arc_drop_blocks_verify env 1 arcWorkerFn locs arcWArg arcWOld arcWRet
     argPtr oldPtr retPtr
@@ -1440,11 +1393,11 @@ private theorem arc_worker_verify
     ?_)
   · iintro ⟨Hrp, Hap, Holdu, #Hri2, Hra, #Hai2, Haa, #Hoi2, Hoa, Hfin⟩
     -- `bb4`, stmt 0: `StorageDead arcWOld`
-    iapply (arc_par_step_fold env 1)
-    iapply (iwp_stepLang_stmt_singleton (arcParH env 1) arcTermPost (LeakPost := arcTermPost .MemoryLeak)
+    iapply threadWP_step; inext
+    iapply (iwp_stepLang_stmt_singleton (arcSpawn env) arcTermPost 1
       (arcWorkerFrame locs (arcBb 4) 0) .Enabled [] env _ (.StorageDead arcWOld) rfl rfl rfl _ _ .rfl)
-    iapply (arc_iwp_wand_of (arc_storageDead_place_uninit (arcParH env 1) NoErrPost
-      (LeakPost := arcTermPost .MemoryLeak) (arcTh (arcWorkerFrame locs (arcBb 4) 0))
+    iapply (arc_iwp_wand_of (arc_storageDead_place_uninit (arcSpawn env) NoErrPost 1
+      (arcTh (arcWorkerFrame locs (arcBb 4) 0))
       env [] (arcWorkerFrame locs (arcBb 4) 0) arcWOld arcI32Ty arcSz4 arcAl4 oldPtr initLocs oldId
       rfl rfl rfl (by dsimp only [locs, initLocs]; rfl) rfl)) $$ [Hoa Holdu]
     · isplitr; · iexact Hoi2
@@ -1456,38 +1409,24 @@ private theorem arc_worker_verify
     isplitr; · ipureintro; rfl
     dsimp only [List.nil_append]
     rw [show (0 : Int) + 1 = 1 from rfl]
-    iapply arc_step_fupd_intro
     -- `bb4`, terminator: `Return` (`.BottomOfStack`)
-    iapply (arc_par_step_fold env 1)
-    iapply (iwp_stepLang_terminator_singleton (arcParH env 1) arcTermPost (LeakPost := arcTermPost .MemoryLeak)
+    iapply threadWP_step; inext
+    iapply (iwp_stepLang_terminator_singleton (arcSpawn env) arcTermPost 1
       (arcWorkerFrame initLocs (arcBb 4) 1) .Enabled [] env _ rfl rfl _ _ .rfl)
     ihave Hau := arc_place_pts_to_uninit env (arcPlace argPtr) (.own 1) (.Ptr (p.widen none)) arcRawPtrTy $$ Hap
-    iapply (arc_iwp_wand_of (iwp_evalTerminator_return_bottom_unit (arcParH env 1) arcTermPost
-      (LeakPost := arcTermPost .MemoryLeak) env (arcWorkerFrame initLocs (arcBb 4) 1) []
-      arcWArg arcRawPtrTy retPtr argPtr retId argId arcSz8 arcAl8 (thread_terminated (1 : Int).toNat)
-      (by dsimp only [arcWorkerFrame, arcWorkerFn]; decide) rfl rfl rfl rfl hr_prov ha_prov rfl (arc_unit_wf env.prog))) $$ [Hra Hrp Haa Hau Hfin]
-    · isplitr; · iexact Hri2
-      isplitl [Hra]; · iexact Hra
-      isplitl [Hrp]; · iexact Hrp
-      isplitr; · iexact Hai2
-      isplitl [Haa]; · iexact Haa
-      isplitl [Hau]; · iexact Hau
-      have hfb : ⊢@{IProp ArcGF}
-          finish_oblig arcJoinN γ_join (1 : Int) emp -∗
-          ▷ emp -∗
-          (thread_terminated (1 : Int).toNat -∗ thread_terminated (1 : Int).toNat) -∗
-          (arcParH env 1).handle .finishBottomFrame (fun _ => thread_terminated (1 : Int).toNat) := by
-        dsimp only [arcParH]
-        exact parConc_handle_finishBottomFrame env
-          (basicMem_iHandler X86_64 (arcTermPost .MemoryLeak)) arcTermPost arcJoinN γ_join (1 : Int) emp
-          (fun _ => thread_terminated (1 : Int).toNat)
-      iapply hfb $$ Hfin
-      · imodintro; itrivial
-      · iintro Ht; iexact Ht
-    iintro %th' ⟨%hth', #Hterm⟩
-    subst hth'; dsimp only
-    iapply arc_step_fupd_intro
-    iexact Hterm
+    iapply (iwp_evalTerminator_return_bottom_unit (arcSpawn env) arcTermPost arcJoinN γ_join 1
+      env (arcWorkerFrame initLocs (arcBb 4) 1) []
+      arcWArg arcRawPtrTy retPtr argPtr retId argId arcSz8 arcAl8 emp _
+      (by dsimp only [arcWorkerFrame, arcWorkerFn]; decide) rfl rfl rfl rfl hr_prov ha_prov rfl (arc_unit_wf env.prog))
+    isplitr; · iexact Hri2
+    isplitl [Hra]; · iexact Hra
+    isplitl [Hrp]; · iexact Hrp
+    isplitr; · iexact Hai2
+    isplitl [Haa]; · iexact Haa
+    isplitl [Hau]; · iexact Hau
+    isplitl [Hfin]; · iexact Hfin
+    isplitr; · imodintro; itrivial
+    imodintro; unfold arcTermPost; itrivial
   · isplitr; · iexact Hinfo
     isplitr; · iexact Houter
     isplitl [Hshare]; · iexact Hshare
@@ -1597,7 +1536,7 @@ private theorem arc_main_bb6_to_exit
       join_handle arcJoinN γ_join 1 emp ∗
       output_is .Stdout "" ∗
       output_is .Stderr "" ⊢@{IProp ArcGF}
-      par_thread_steps env (basicMem_iHandler X86_64 (arcTermPost .MemoryLeak)) arcTermPost 0
+      threadWP env arcTermPost 0
         { stack := [arcMainFrame locs (arcBb 6) 0], state := .Enabled, unwind_payloads := [] } := by
   intro locs
   iintro ⟨Hrp, Hp, Htid, Holdu, #Hpi, Hpa, #Hti, Hta, #Hoi, Hoa, Hjh, Hout, Herr⟩
@@ -1615,31 +1554,31 @@ private theorem arc_main_bb6_to_exit
       alloc_alive (T := X86_64) oldId .Stack arcSz4 (.own 1) ∗
       output_is .Stdout "" ∗
       output_is .Stderr "" ⊢@{IProp ArcGF}
-      par_thread_steps env (basicMem_iHandler X86_64 (arcTermPost .MemoryLeak)) arcTermPost 0
+      threadWP env arcTermPost 0
         { stack := [arcMainFrame locs (arcBb 7) 0], state := .Enabled, unwind_payloads := [] } := by
     iintro ⟨#Hpi7, #Hti7, #Hoi7, Hrp7, Hp7, Htid7, Holdu7, Hpa7, Hta7, Hoa7, Hout7, Herr7⟩
     -- `bb7`: `PrintStdout [1]` → `bb8`
-    iapply (arc_par_step_fold env 0)
-    iapply (iwp_stepLang_terminator_singleton (arcParH env 0) arcTermPost (LeakPost := arcTermPost .MemoryLeak)
+    iapply threadWP_step; inext
+    iapply (iwp_stepLang_terminator_singleton (arcSpawn env) arcTermPost 0
       (arcMainFrame locs (arcBb 7) 0) .Enabled [] env _ rfl rfl _ _ .rfl)
-    iapply (iwp_evalTerminator_intrinsic arc_widePtrWf (arcParH env 0) arcTermPost
-      (LeakPost := arcTermPost .MemoryLeak) _ env _ _ _ _ _ _ .rfl)
-    iapply (arc_iwp_wand_emp (iwp_evalPlace_local (arcParH env 0) NoErrPost
-      (LeakPost := arcTermPost .MemoryLeak) (arcTh (arcMainFrame locs (arcBb 7) 0))
+    iapply (iwp_evalTerminator_intrinsic arc_widePtrWf (arcSpawn env) arcTermPost 0
+      _ env _ _ _ _ _ _ .rfl)
+    iapply (arc_iwp_wand_emp (iwp_evalPlace_local (arcSpawn env) NoErrPost 0
+      (arcTh (arcMainFrame locs (arcBb 7) 0))
       env arcMRet (arcMainFrame locs (arcBb 7) 0) unitTy retPtr rfl rfl rfl))
     iintro %res %hr7
     rcases res with ⟨⟨rpl7, rty7⟩, th7⟩
     injection hr7 with hpt hth7; injection hpt with hrpl7 hrty7; subst hrpl7 hrty7 hth7; dsimp only
-    iapply (arc_mapStateM_cons (arcParH env 0) NoErrPost (LeakPost := arcTermPost .MemoryLeak) env)
-    iapply (arc_iwp_wand_emp (iwp_evalValue_constant_int (arcParH env 0) NoErrPost
-      (LeakPost := arcTermPost .MemoryLeak) (arcTh (arcMainFrame locs (arcBb 7) 0)) env 1 arcI32Ty))
+    iapply (arc_mapStateM_cons (arcSpawn env) NoErrPost 0 env)
+    iapply (arc_iwp_wand_emp (iwp_evalValue_constant_int (arcSpawn env) NoErrPost 0
+      (arcTh (arcMainFrame locs (arcBb 7) 0)) env 1 arcI32Ty))
     iintro %res %hc1
     rcases res with ⟨a0, th8⟩
     injection hc1 with ha0 hth8; subst ha0 hth8; dsimp only
-    iapply (arc_mapStateM_nil (arcParH env 0) NoErrPost (LeakPost := arcTermPost .MemoryLeak) env)
+    iapply (arc_mapStateM_nil (arcSpawn env) NoErrPost 0 env)
     dsimp only
-    iapply (arc_iwp_wand_of (iwp_evalIntrinsic_printStdout (arcParH env 0) NoErrPost
-      (LeakPost := arcTermPost .MemoryLeak) (arcTh (arcMainFrame locs (arcBb 7) 0))
+    iapply (arc_iwp_wand_of (iwp_evalIntrinsic_printStdout (arcSpawn env) NoErrPost 0
+      (arcTh (arcMainFrame locs (arcBb 7) 0))
       env [(.Int 1, arcI32Ty)]
       (fun p hp => by simp at hp; subst hp; exact Or.inl ⟨1, rfl⟩) "")) $$ [Hout7]
     · rw [hstdout]; iexact Hout7
@@ -1653,14 +1592,13 @@ private theorem arc_main_bb6_to_exit
     isplitl [Hrp7]; · iapply (arc_place_pts_to_uninit env) $$ Hrp7
     iintro Hrp8
     dsimp only
-    iapply arc_step_fupd_intro
     -- `bb8`, stmt 0: `StorageDead arcMOld`
     let locs3 : SpecMap LocalName arcPtr := ⟨[(arcMRet, retPtr), (arcMPtr, pPtr), (arcMTid, tidPtr)]⟩
-    iapply (arc_par_step_fold env 0)
-    iapply (iwp_stepLang_stmt_singleton (arcParH env 0) arcTermPost (LeakPost := arcTermPost .MemoryLeak)
+    iapply threadWP_step; inext
+    iapply (iwp_stepLang_stmt_singleton (arcSpawn env) arcTermPost 0
       (arcMainFrame locs (arcBb 8) 0) .Enabled [] env _ (.StorageDead arcMOld) rfl rfl rfl _ _ .rfl)
-    iapply (arc_iwp_wand_of (arc_storageDead_place_uninit (arcParH env 0) NoErrPost
-      (LeakPost := arcTermPost .MemoryLeak) (arcTh (arcMainFrame locs (arcBb 8) 0))
+    iapply (arc_iwp_wand_of (arc_storageDead_place_uninit (arcSpawn env) NoErrPost 0
+      (arcTh (arcMainFrame locs (arcBb 8) 0))
       env [] (arcMainFrame locs (arcBb 8) 0) arcMOld arcI32Ty arcSz4 arcAl4 oldPtr locs3 oldId
       rfl rfl rfl rfl hold_prov)) $$ [Hoa7 Holdu7]
     · isplitr; · iexact Hoi7
@@ -1672,14 +1610,13 @@ private theorem arc_main_bb6_to_exit
     isplitr; · ipureintro; rfl
     dsimp only [List.nil_append]
     rw [show (0 : Int) + 1 = 1 from rfl]
-    iapply arc_step_fupd_intro
     -- `bb8`, stmt 1: `StorageDead arcMTid`
     let locs2 : SpecMap LocalName arcPtr := ⟨[(arcMRet, retPtr), (arcMPtr, pPtr)]⟩
-    iapply (arc_par_step_fold env 0)
-    iapply (iwp_stepLang_stmt_singleton (arcParH env 0) arcTermPost (LeakPost := arcTermPost .MemoryLeak)
+    iapply threadWP_step; inext
+    iapply (iwp_stepLang_stmt_singleton (arcSpawn env) arcTermPost 0
       (arcMainFrame locs3 (arcBb 8) 1) .Enabled [] env _ (.StorageDead arcMTid) rfl rfl rfl _ _ .rfl)
-    iapply (arc_iwp_wand_of (arc_storageDead_place (arcParH env 0) NoErrPost
-      (LeakPost := arcTermPost .MemoryLeak) (arcTh (arcMainFrame locs3 (arcBb 8) 1))
+    iapply (arc_iwp_wand_of (arc_storageDead_place (arcSpawn env) NoErrPost 0
+      (arcTh (arcMainFrame locs3 (arcBb 8) 1))
       env [] (arcMainFrame locs3 (arcBb 8) 1) arcMTid arcU32Ty arcSz4 arcAl4 tidPtr locs2 tidId (.Int 1)
       rfl rfl rfl rfl htid_prov)) $$ [Hta7 Htid7]
     · isplitr; · iexact Hti7
@@ -1691,14 +1628,13 @@ private theorem arc_main_bb6_to_exit
     isplitr; · ipureintro; rfl
     dsimp only [List.nil_append]
     rw [show (1 : Int) + 1 = 2 from rfl]
-    iapply arc_step_fupd_intro
     -- `bb8`, stmt 2: `StorageDead arcMPtr`
     let locs1 := arcMainLocs1 retPtr
-    iapply (arc_par_step_fold env 0)
-    iapply (iwp_stepLang_stmt_singleton (arcParH env 0) arcTermPost (LeakPost := arcTermPost .MemoryLeak)
+    iapply threadWP_step; inext
+    iapply (iwp_stepLang_stmt_singleton (arcSpawn env) arcTermPost 0
       (arcMainFrame locs2 (arcBb 8) 2) .Enabled [] env _ (.StorageDead arcMPtr) rfl rfl rfl _ _ .rfl)
-    iapply (arc_iwp_wand_of (arc_storageDead_place (arcParH env 0) NoErrPost
-      (LeakPost := arcTermPost .MemoryLeak) (arcTh (arcMainFrame locs2 (arcBb 8) 2))
+    iapply (arc_iwp_wand_of (arc_storageDead_place (arcSpawn env) NoErrPost 0
+      (arcTh (arcMainFrame locs2 (arcBb 8) 2))
       env [] (arcMainFrame locs2 (arcBb 8) 2) arcMPtr arcRawPtrTy arcSz8 arcAl8 pPtr locs1 pId
       (.Ptr (p.widen none)) rfl rfl rfl rfl hp_prov)) $$ [Hpa7 Hp7]
     · isplitr; · iexact Hpi7
@@ -1710,24 +1646,24 @@ private theorem arc_main_bb6_to_exit
     isplitr; · ipureintro; rfl
     dsimp only [List.nil_append]
     rw [show (2 : Int) + 1 = 3 from rfl]
-    iapply arc_step_fupd_intro
     -- `bb8`, terminator: `Exit`
-    iapply (arc_par_step_fold env 0)
-    iapply (iwp_stepLang_terminator_singleton (arcParH env 0) arcTermPost (LeakPost := arcTermPost .MemoryLeak)
+    iapply threadWP_step; inext
+    iapply (iwp_stepLang_terminator_singleton (arcSpawn env) arcTermPost 0
       (arcMainFrame locs1 (arcBb 8) 3) .Enabled [] env _ rfl rfl _ _ .rfl)
     rw [evalTerminatorLang_intrinsic]
-    iapply (iwp_itree_noErr_bind (lang_iHandler X86_64 (arcParH env 0) (arcTermPost .MemoryLeak)) arcTermPost)
-    iapply (arc_iwp_wand_emp (iwp_evalPlace_local (arcParH env 0) NoErrPost
-      (LeakPost := arcTermPost .MemoryLeak) (arcTh (arcMainFrame locs1 (arcBb 8) 3))
+    iapply (wpi_lang_noErr_bind (arcSpawn env) arcTermPost 0 ⊤ ⊤ ⊤)
+    iapply (arc_iwp_wand_emp (iwp_evalPlace_local (arcSpawn env) NoErrPost 0
+      (arcTh (arcMainFrame locs1 (arcBb 8) 3))
       env arcMRet (arcMainFrame locs1 (arcBb 8) 3) unitTy retPtr rfl rfl rfl))
     iintro %res %hr8
     rcases res with ⟨⟨rpl8, rty8⟩, th10⟩
     injection hr8 with hpt hth10; injection hpt with hrpl8 hrty8; subst hrpl8 hrty8 hth10; dsimp only
-    iapply (iwp_itree_noErr_bind (lang_iHandler X86_64 (arcParH env 0) (arcTermPost .MemoryLeak)) arcTermPost)
-    iapply (arc_mapStateM_nil (arcParH env 0) NoErrPost (LeakPost := arcTermPost .MemoryLeak) env)
+    iapply (wpi_lang_noErr_bind (arcSpawn env) arcTermPost 0 ⊤ ⊤ ⊤)
+    iapply (arc_mapStateM_nil (arcSpawn env) NoErrPost 0 env)
     dsimp only
-    iapply (iwp_itree_bind (lang_iHandler X86_64 (arcParH env 0) (arcTermPost .MemoryLeak)) arcTermPost)
-    iapply (iwp_evalIntrinsic_exit (arcParH env 0) arcTermPost (LeakPost := arcTermPost .MemoryLeak) _ env [] unitTy)
+    rw [embedLangStep_bind]
+    iapply (wpi_bind (A := Value (BasicProvenance Unit) × Thread (BasicMem X86_64)))
+    iapply (iwp_evalIntrinsic_exit (arcSpawn env) arcTermPost 0 _ env [] unitTy)
     unfold arcTermPost
     isplit
     · isplitl [Hout8]; · iexact Hout8
@@ -1735,31 +1671,29 @@ private theorem arc_main_bb6_to_exit
     · isplitl [Hout8]; · iexact Hout8
       iexact Herr7
   -- `bb6`: `Join (Load tid)` → `bb7`
-  iapply (arc_par_step_fold env 0)
-  iapply (iwp_stepLang_terminator_singleton (arcParH env 0) arcTermPost (LeakPost := arcTermPost .MemoryLeak)
+  iapply threadWP_step; inext
+  iapply (iwp_stepLang_terminator_singleton (arcSpawn env) arcTermPost 0
     (arcMainFrame locs (arcBb 6) 0) .Enabled [] env _ rfl rfl _ _ .rfl)
-  iapply (iwp_evalTerminator_intrinsic arc_widePtrWf (arcParH env 0) arcTermPost
-    (LeakPost := arcTermPost .MemoryLeak) _ env _ _ _ _ _ _ .rfl)
-  iapply (arc_iwp_wand_emp (iwp_evalPlace_local (arcParH env 0) NoErrPost
-    (LeakPost := arcTermPost .MemoryLeak) (arcTh (arcMainFrame locs (arcBb 6) 0))
+  iapply (iwp_evalTerminator_intrinsic arc_widePtrWf (arcSpawn env) arcTermPost 0
+    _ env _ _ _ _ _ _ .rfl)
+  iapply (arc_iwp_wand_emp (iwp_evalPlace_local (arcSpawn env) NoErrPost 0
+    (arcTh (arcMainFrame locs (arcBb 6) 0))
     env arcMRet (arcMainFrame locs (arcBb 6) 0) unitTy retPtr rfl rfl rfl))
   iintro %res %hr6
   rcases res with ⟨⟨rpl6, rty6⟩, th6⟩
   injection hr6 with hpt hth6; injection hpt with hrpl6 hrty6; subst hrpl6 hrty6 hth6; dsimp only
-  iapply (arc_mapStateM_cons (arcParH env 0) NoErrPost (LeakPost := arcTermPost .MemoryLeak) env)
-  iapply (arc_iwp_wand_of (iwp_evalValue_load_local_noSafePtrs (arcParH env 0) NoErrPost
-    (LeakPost := arcTermPost .MemoryLeak) (arcTh (arcMainFrame locs (arcBb 6) 0))
+  iapply (arc_mapStateM_cons (arcSpawn env) NoErrPost 0 env)
+  iapply (arc_iwp_wand_of (iwp_evalValue_load_local_noSafePtrs (arcSpawn env) NoErrPost 0
+    (arcTh (arcMainFrame locs (arcBb 6) 0))
     env (arcMainFrame locs (arcBb 6) 0) arcMTid arcU32Ty tidPtr (.own 1) (.Int 1)
     rfl rfl rfl (arc_u32_wf env.prog) arc_u32_noSafe)) $$ Htid
   iintro %res ⟨%ha0, Htid⟩
   rcases res with ⟨a0, th7⟩
   injection ha0 with ha0 hth7; subst ha0 hth7; dsimp only
-  iapply (arc_mapStateM_nil (arcParH env 0) NoErrPost (LeakPost := arcTermPost .MemoryLeak) env)
+  iapply (arc_mapStateM_nil (arcSpawn env) NoErrPost 0 env)
   dsimp only
-  iapply (iwp_evalIntrinsic_join (arcParH env 0) NoErrPost (LeakPost := arcTermPost .MemoryLeak) _ env 1 arcU32Ty)
-  dsimp only [arcParH]
-  iapply (parConc_handle_join env (basicMem_iHandler X86_64 (arcTermPost .MemoryLeak))
-    arcTermPost arcJoinN γ_join (0 : Int) (1 : Int) emp) $$ Hjh [Hrp Hp Htid Holdu Hpa Hta Hoa Hout Herr]
+  iapply (iwp_evalIntrinsic_join (arcSpawn env) NoErrPost arcJoinN γ_join 0 _ env 1 arcU32Ty emp)
+  isplitl [Hjh]; · iexact Hjh
   iintro %done _
   cases done with
   | true =>
@@ -1769,7 +1703,6 @@ private theorem arc_main_bb6_to_exit
     isplitr; · iapply (arc_valValid_unit env); itrivial
     isplitl [Hrp]; · iapply (arc_place_pts_to_uninit env) $$ Hrp
     iintro Hrp; dsimp only
-    iapply arc_step_fupd_intro
     iapply hbb7
     isplitr; · iexact Hpi
     isplitr; · iexact Hti
@@ -1790,21 +1723,22 @@ private theorem arc_main_bb6_to_exit
     isplitr; · iapply (arc_valValid_unit env); itrivial
     isplitl [Hrp]; · iapply (arc_place_pts_to_uninit env) $$ Hrp
     iintro Hrp; dsimp only
-    iapply arc_step_fupd_intro
-    iintro _
-    iapply hbb7
-    isplitr; · iexact Hpi
-    isplitr; · iexact Hti
-    isplitr; · iexact Hoi
-    isplitl [Hrp]; · iexact Hrp
-    isplitl [Hp]; · iexact Hp
-    isplitl [Htid]; · iexact Htid
-    isplitl [Holdu]; · iexact Holdu
-    isplitl [Hpa]; · iexact Hpa
-    isplitl [Hta]; · iexact Hta
-    isplitl [Hoa]; · iexact Hoa
-    isplitl [Hout]; · iexact Hout
-    iexact Herr
+    isplit
+    · iintro _
+      iapply hbb7
+      isplitr; · iexact Hpi
+      isplitr; · iexact Hti
+      isplitr; · iexact Hoi
+      isplitl [Hrp]; · iexact Hrp
+      isplitl [Hp]; · iexact Hp
+      isplitl [Htid]; · iexact Htid
+      isplitl [Holdu]; · iexact Holdu
+      isplitl [Hpa]; · iexact Hpa
+      isplitl [Hta]; · iexact Hta
+      isplitl [Hoa]; · iexact Hoa
+      isplitl [Hout]; · iexact Hout
+      iexact Herr
+    · imodintro; unfold arcTermPost; itrivial
 
 /-- Main entry verification (`bb0 → bb1 → bb2..bb5 → bb6..bb8`): allocates locals and shared
 `(refcount, payload)`, initializes `refcount = 2` and `payload = 42`, allocates `inv arcInnerN`
@@ -1823,7 +1757,7 @@ private theorem arc_main_bb0_to_exit
       place_pts X86_64 env (arcPlace retPtr) (.own 1) unitValue unitTy ∗
       output_is .Stdout "" ∗
       output_is .Stderr "" ⊢@{IProp ArcGF}
-      par_thread_steps env (basicMem_iHandler X86_64 (arcTermPost .MemoryLeak)) arcTermPost 0
+      threadWP env arcTermPost 0
         { stack := [arcMainFrame (arcMainLocs1 retPtr) (arcBb 0) 0], state := .Enabled, unwind_payloads := [] } := by
   have hstepSL : ∀ (locs : SpecMap LocalName arcPtr) (stmtIdx : Int) (loc : LocalName)
       (ty : Ty) (sz : Size) (al : Align) (R : IProp ArcGF)
@@ -1838,18 +1772,18 @@ private theorem arc_main_bb0_to_exit
           alloc_info (T := X86_64) aid .Stack ptr.addr sz al ∗
           alloc_alive (T := X86_64) aid .Stack sz (.own 1) ∗
           place_pts_uninit X86_64 env (arcPlace ptr) (.own 1) ty ∗ R ⊢
-          par_thread_steps env (basicMem_iHandler X86_64 (arcTermPost .MemoryLeak)) arcTermPost 0
+          threadWP env arcTermPost 0
             { stack := [arcMainFrame (locs.insertOnly loc ptr) (arcBb 0) (stmtIdx + 1)],
               state := .Enabled, unwind_payloads := [] }) →
-      R ⊢ par_thread_steps env (basicMem_iHandler X86_64 (arcTermPost .MemoryLeak)) arcTermPost 0
+      R ⊢ threadWP env arcTermPost 0
         { stack := [arcMainFrame locs (arcBb 0) stmtIdx], state := .Enabled, unwind_payloads := [] } := by
     intro locs stmtIdx loc ty sz al R hne hstmt hfty hlay hrem hsz hnext
     iintro HR
-    iapply (arc_par_step_fold env 0)
-    iapply (iwp_stepLang_stmt_singleton (arcParH env 0) arcTermPost (LeakPost := arcTermPost .MemoryLeak)
+    iapply threadWP_step; inext
+    iapply (iwp_stepLang_stmt_singleton (arcSpawn env) arcTermPost 0
       (arcMainFrame locs (arcBb 0) stmtIdx) .Enabled [] env _ (.StorageLive loc) rfl hne hstmt _ _ .rfl)
-    iapply (arc_iwp_wand_emp (arc_storageLive_place_uninit (arcParH env 0) NoErrPost
-      (LeakPost := arcTermPost .MemoryLeak) (arcTh (arcMainFrame locs (arcBb 0) stmtIdx))
+    iapply (arc_iwp_wand_emp (arc_storageLive_place_uninit (arcSpawn env) NoErrPost 0
+      (arcTh (arcMainFrame locs (arcBb 0) stmtIdx))
       env [] (arcMainFrame locs (arcBb 0) stmtIdx) loc ty sz al locs rfl hfty hlay hrem hsz))
     iintro %th1 ⟨%aid, %addr, ⟨_, _, _, %hth1⟩, #Hinfo_l, Hal_l, Hu_l⟩
     subst hth1
@@ -1857,7 +1791,6 @@ private theorem arc_main_bb0_to_exit
     iexists [], { arcMainFrame locs (arcBb 0) stmtIdx with locals := locs.insertOnly loc lptr }
     isplitr; · ipureintro; rfl
     dsimp only [List.nil_append]
-    iapply arc_step_fupd_intro
     iapply (hnext aid lptr)
     isplitr; · ipureintro; rfl
     isplitr; · iexact Hinfo_l
@@ -1874,36 +1807,37 @@ private theorem arc_main_bb0_to_exit
   let locs := arcMainLocs4 retPtr pPtr tidPtr oldPtr
   iintro ⟨%hold_prov, #Hoi, Hoa, Holdu, ⟨%htid_prov, #Hti, Hta, Htidu, ⟨%hp_prov, #Hpi, Hpa, Hpu, Hlc, Hcnt, Hrp, Hout, Herr⟩⟩⟩
   -- `bb0` terminator: `Allocate(8, 4) -> pPtr, bb1`
-  iapply (arc_par_step_fold env 0)
-  iapply (iwp_stepLang_terminator_singleton (arcParH env 0) arcTermPost (LeakPost := arcTermPost .MemoryLeak)
+  iapply threadWP_step; inext
+  iapply (iwp_stepLang_terminator_singleton (arcSpawn env) arcTermPost 0
     (arcMainFrame locs (arcBb 0) 3) .Enabled [] env _ rfl rfl _ _ .rfl)
-  iapply (iwp_evalTerminator_intrinsic arc_widePtrWf (arcParH env 0) arcTermPost
-    (LeakPost := arcTermPost .MemoryLeak) _ env _ _ _ _ _ _ .rfl)
-  iapply (arc_iwp_wand_emp (iwp_evalPlace_local (arcParH env 0) NoErrPost
-    (LeakPost := arcTermPost .MemoryLeak) (arcTh (arcMainFrame locs (arcBb 0) 3))
+  iapply (iwp_evalTerminator_intrinsic arc_widePtrWf (arcSpawn env) arcTermPost 0
+    _ env _ _ _ _ _ _ .rfl)
+  iapply (arc_iwp_wand_emp (iwp_evalPlace_local (arcSpawn env) NoErrPost 0
+    (arcTh (arcMainFrame locs (arcBb 0) 3))
     env arcMPtr (arcMainFrame locs (arcBb 0) 3) arcRawPtrTy pPtr rfl rfl rfl))
   iintro %res %hr
   rcases res with ⟨⟨rpl, rty⟩, th1⟩
   injection hr with hpt hth1; injection hpt with hrpl hrty; subst hrpl hrty hth1; dsimp only
-  iapply (arc_mapStateM_cons (arcParH env 0) NoErrPost (LeakPost := arcTermPost .MemoryLeak) env)
-  iapply (arc_iwp_wand_emp (iwp_evalValue_constant_int (arcParH env 0) NoErrPost
-    (LeakPost := arcTermPost .MemoryLeak) (arcTh (arcMainFrame locs (arcBb 0) 3)) env 8 arcU32Ty))
+  iapply (arc_mapStateM_cons (arcSpawn env) NoErrPost 0 env)
+  iapply (arc_iwp_wand_emp (iwp_evalValue_constant_int (arcSpawn env) NoErrPost 0
+    (arcTh (arcMainFrame locs (arcBb 0) 3)) env 8 arcU32Ty))
   iintro %res %ha0
   rcases res with ⟨a0, th2⟩
   injection ha0 with ha0 hth2; subst ha0 hth2; dsimp only
-  iapply (arc_mapStateM_cons (arcParH env 0) NoErrPost (LeakPost := arcTermPost .MemoryLeak) env)
-  iapply (arc_iwp_wand_emp (iwp_evalValue_constant_int (arcParH env 0) NoErrPost
-    (LeakPost := arcTermPost .MemoryLeak) (arcTh (arcMainFrame locs (arcBb 0) 3)) env 4 arcU32Ty))
+  iapply (arc_mapStateM_cons (arcSpawn env) NoErrPost 0 env)
+  iapply (arc_iwp_wand_emp (iwp_evalValue_constant_int (arcSpawn env) NoErrPost 0
+    (arcTh (arcMainFrame locs (arcBb 0) 3)) env 4 arcU32Ty))
   iintro %res %ha1
   rcases res with ⟨a1, th3⟩
   injection ha1 with ha1 hth3; subst ha1 hth3; dsimp only
-  iapply (arc_mapStateM_nil (arcParH env 0) NoErrPost (LeakPost := arcTermPost .MemoryLeak) env)
+  iapply (arc_mapStateM_nil (arcSpawn env) NoErrPost 0 env)
   dsimp only
-  have halloc := iwp_evalIntrinsic_allocate (arcParH env 0) NoErrPost
-    (LeakPost := arcTermPost .MemoryLeak) (arcTh (arcMainFrame locs (arcBb 0) 3)) env 8 4
+  have halloc := iwp_evalIntrinsic_allocate (arcSpawn env) NoErrPost 0 (Ms := ⊤)
+    (arcTh (arcMainFrame locs (arcBb 0) 3)) env 8 4
     arcU32Ty arcU32Ty (.Raw .None) arcSz8 arcAl4 rfl rfl rfl (by decide)
-  change _ ⊢ iwp_itree _ _ ((arcTh (arcMainFrame locs (arcBb 0) 3)).evalIntrinsicLang env .Allocate
-    [(.Int 8, arcU32Ty), (.Int 4, arcU32Ty)] arcRawPtrTy).run _ at halloc
+  change _ ⊢ WPi (embedLangStep 0 ((arcTh (arcMainFrame locs (arcBb 0) 3)).evalIntrinsicLang env .Allocate
+    [(.Int 8, arcU32Ty), (.Int 4, arcU32Ty)] arcRawPtrTy).run) @>
+    langH X86_64 (arcSpawn env) NoErrPost; ⊤ {{ _ }} at halloc
   iapply (arc_iwp_wand_emp halloc)
   iintro %res ⟨%id, %addr, ⟨%hpos, %hal_p, %hinb8, %hres⟩, #Hinfo, Halive, Hslice⟩
   rcases res with ⟨val, th4⟩
@@ -1919,17 +1853,16 @@ private theorem arc_main_bb0_to_exit
   ihave ⟨Hf0u, Hf1u⟩ := arc_splitPairPts env id addr hal_p $$ [Hslice]
   · isplitr; · iexact Hinfo
     iexact Hslice
-  iapply arc_step_fupd_intro
   -- `bb1`, stmt 0: `*p = 2` (initialize atomic refcount to `2`)
-  iapply (arc_par_step_fold env 0)
-  iapply (iwp_stepLang_stmt_singleton (arcParH env 0) arcTermPost (LeakPost := arcTermPost .MemoryLeak)
+  iapply threadWP_step; inext
+  iapply (iwp_stepLang_stmt_singleton (arcSpawn env) arcTermPost 0
     (arcMainFrame locs (arcBb 1) 0) .Enabled [] env _ _ rfl rfl rfl _ _ .rfl)
-  iapply (iwp_evalStatement_assign (arcParH env 0) NoErrPost (LeakPost := arcTermPost .MemoryLeak)
+  iapply (iwp_evalStatement_assign (arcSpawn env) NoErrPost 0
     _ env _ _ _ _ .rfl)
-  iapply (iwp_evalPlace_deref_raw (arcParH env 0) NoErrPost (LeakPost := arcTermPost .MemoryLeak)
+  iapply (iwp_evalPlace_deref_raw (arcSpawn env) NoErrPost 0
     _ env _ arcI32Ty _ _ .rfl)
-  iapply (arc_iwp_wand_of (iwp_evalValue_load_local_noSafePtrs (arcParH env 0) NoErrPost
-    (LeakPost := arcTermPost .MemoryLeak) (arcTh (arcMainFrame locs (arcBb 1) 0))
+  iapply (arc_iwp_wand_of (iwp_evalValue_load_local_noSafePtrs (arcSpawn env) NoErrPost 0
+    (arcTh (arcMainFrame locs (arcBb 1) 0))
     env (arcMainFrame locs (arcBb 1) 0) arcMPtr arcRawPtrTy pPtr (.own 1)
     (.Ptr (p.widen none)) rfl rfl rfl (arc_rawPtr_wf env.prog) arc_rawPtr_noSafe)) $$ Hp
   iintro %res ⟨%hv, Hp⟩
@@ -1939,8 +1872,8 @@ private theorem arc_main_bb0_to_exit
   isplitr; · ipureintro; exact ⟨rfl, rfl, rfl, rfl, rfl⟩
   have hal_w : arcAl4.isAligned (p.widen none).thin_pointer.addr = true := hal_p
   rw [hal_w]
-  iapply (arc_iwp_wand_emp (iwp_evalValue_constant_int (arcParH env 0) NoErrPost
-    (LeakPost := arcTermPost .MemoryLeak) (arcTh (arcMainFrame locs (arcBb 1) 0)) env 2 arcI32Ty))
+  iapply (arc_iwp_wand_emp (iwp_evalValue_constant_int (arcSpawn env) NoErrPost 0
+    (arcTh (arcMainFrame locs (arcBb 1) 0)) env 2 arcI32Ty))
   iintro %res %hv2
   rcases res with ⟨⟨v2, ty2⟩, th6⟩
   injection hv2 with hvt hth6; injection hvt with hv2 hty2; subst hv2 hty2 hth6; dsimp only
@@ -1952,26 +1885,25 @@ private theorem arc_main_bb0_to_exit
   isplitr; · ipureintro; rfl
   dsimp only [List.nil_append]
   rw [show (0 : Int) + 1 = 1 from rfl]
-  iapply arc_step_fupd_intro
   -- `bb1`, stmt 1: `(*p).1 = 42` (initialize non-atomic payload to `42`)
-  iapply (arc_par_step_fold env 0)
-  iapply (iwp_stepLang_stmt_singleton (arcParH env 0) arcTermPost (LeakPost := arcTermPost .MemoryLeak)
+  iapply threadWP_step; inext
+  iapply (iwp_stepLang_stmt_singleton (arcSpawn env) arcTermPost 0
     (arcMainFrame locs (arcBb 1) 1) .Enabled [] env _ _ rfl rfl rfl _ _ .rfl)
-  iapply (iwp_evalStatement_assign (arcParH env 0) NoErrPost (LeakPost := arcTermPost .MemoryLeak)
+  iapply (iwp_evalStatement_assign (arcSpawn env) NoErrPost 0
     _ env _ _ _ _ .rfl)
   ihave Hpib := arc_ptr_inbounds_from_alive id addr $$ [Halive]
   · isplitr; · iexact Hinfo
     iexact Halive
-  iapply (arc_iwp_wand_of (arc_evalPlace_deref_field1 (arcParH env 0) NoErrPost
-    (LeakPost := arcTermPost .MemoryLeak) env (arcMainFrame locs (arcBb 1) 1)
+  iapply (arc_iwp_wand_of (arc_evalPlace_deref_field1 (arcSpawn env) NoErrPost 0
+    env (arcMainFrame locs (arcBb 1) 1)
     arcMPtr pPtr p (.own 1) (.own 1) rfl rfl hal_p hinb4)) $$ [Hpib Hp]
   · isplitl [Hpib]; · iexact Hpib
     iexact Hp
   iintro %res ⟨%hpl1, Hpib, Hp⟩
   rcases res with ⟨⟨pl1, ty1⟩, th7⟩
   injection hpl1 with hpt hth7; injection hpt with hpl1 hty1; subst hpl1 hty1 hth7; dsimp only
-  iapply (arc_iwp_wand_emp (iwp_evalValue_constant_int (arcParH env 0) NoErrPost
-    (LeakPost := arcTermPost .MemoryLeak) (arcTh (arcMainFrame locs (arcBb 1) 1)) env 42 arcI32Ty))
+  iapply (arc_iwp_wand_emp (iwp_evalValue_constant_int (arcSpawn env) NoErrPost 0
+    (arcTh (arcMainFrame locs (arcBb 1) 1)) env 42 arcI32Ty))
   iintro %res %hv42
   rcases res with ⟨⟨v42, ty42⟩, th8⟩
   injection hv42 with hvt hth8; injection hvt with hv42 hty42; subst hv42 hty42 hth8; dsimp only
@@ -1987,6 +1919,7 @@ private theorem arc_main_bb0_to_exit
   ihave Halive' := arc_alive_from_ptr_inbounds id addr $$ [Hpib]
   · isplitr; · iexact Hinfo
     iexact Hpib
+  iapply threadWP_fupd
   imod (token_alloc (GF := ArcGF)) with ⟨%γ_claim, Htok⟩
   imod arcShare_alloc with ⟨%γ_share, Hsh_full⟩
   ihave ⟨Hsh_main, Hsh_worker⟩ := arcShare_split γ_share $$ Hsh_full
@@ -2003,41 +1936,42 @@ private theorem arc_main_bb0_to_exit
     isplitl [Htok]; · iexact Htok
     isplitl [Hlc]; · iexact Hlc
     iexact Hinner
-  iapply arc_step_fupd_intro
+  imodintro
   -- `bb1` terminator: `Spawn(worker, p) -> tidPtr, bb2`
-  iapply (arc_par_step_fold env 0)
-  iapply (iwp_stepLang_terminator_singleton (arcParH env 0) arcTermPost (LeakPost := arcTermPost .MemoryLeak)
+  iapply threadWP_step; inext
+  iapply (iwp_stepLang_terminator_singleton (arcSpawn env) arcTermPost 0
     (arcMainFrame locs (arcBb 1) 2) .Enabled [] env _ rfl rfl _ _ .rfl)
-  iapply (iwp_evalTerminator_intrinsic arc_widePtrWf (arcParH env 0) arcTermPost
-    (LeakPost := arcTermPost .MemoryLeak) _ env _ _ _ _ _ _ .rfl)
-  iapply (arc_iwp_wand_emp (iwp_evalPlace_local (arcParH env 0) NoErrPost
-    (LeakPost := arcTermPost .MemoryLeak) (arcTh (arcMainFrame locs (arcBb 1) 2))
+  iapply (iwp_evalTerminator_intrinsic arc_widePtrWf (arcSpawn env) arcTermPost 0
+    _ env _ _ _ _ _ _ .rfl)
+  iapply (arc_iwp_wand_emp (iwp_evalPlace_local (arcSpawn env) NoErrPost 0
+    (arcTh (arcMainFrame locs (arcBb 1) 2))
     env arcMTid (arcMainFrame locs (arcBb 1) 2) arcU32Ty tidPtr rfl rfl rfl))
   iintro %res %hr_sp
   rcases res with ⟨⟨rpl_sp, rty_sp⟩, th9⟩
   injection hr_sp with hpt hth9; injection hpt with hrplsp hrtysp; subst hrplsp hrtysp hth9; dsimp only
-  iapply (arc_mapStateM_cons (arcParH env 0) NoErrPost (LeakPost := arcTermPost .MemoryLeak) env)
-  iapply (arc_iwp_wand_emp (arc_evalValue_constant_fnPointer (arcParH env 0) NoErrPost
-    (LeakPost := arcTermPost .MemoryLeak) (arcTh (arcMainFrame locs (arcBb 1) 2))
+  iapply (arc_mapStateM_cons (arcSpawn env) NoErrPost 0 env)
+  iapply (arc_iwp_wand_emp (arc_evalValue_constant_fnPointer (arcSpawn env) NoErrPost 0
+    (arcTh (arcMainFrame locs (arcBb 1) 2))
     env arcWorkerName workerPtr arcFnPtrTy hget_w))
   iintro %res %ha0_sp
   rcases res with ⟨a0_sp, th10⟩
   injection ha0_sp with ha0sp hth10; subst ha0sp hth10; dsimp only
-  iapply (arc_mapStateM_cons (arcParH env 0) NoErrPost (LeakPost := arcTermPost .MemoryLeak) env)
-  iapply (arc_iwp_wand_of (iwp_evalValue_load_local_noSafePtrs (arcParH env 0) NoErrPost
-    (LeakPost := arcTermPost .MemoryLeak) (arcTh (arcMainFrame locs (arcBb 1) 2))
+  iapply (arc_mapStateM_cons (arcSpawn env) NoErrPost 0 env)
+  iapply (arc_iwp_wand_of (iwp_evalValue_load_local_noSafePtrs (arcSpawn env) NoErrPost 0
+    (arcTh (arcMainFrame locs (arcBb 1) 2))
     env (arcMainFrame locs (arcBb 1) 2) arcMPtr arcRawPtrTy pPtr (.own 1)
     (.Ptr (p.widen none)) rfl rfl rfl (arc_rawPtr_wf env.prog) arc_rawPtr_noSafe)) $$ Hp
   iintro %res ⟨%ha1_sp, Hp⟩
   rcases res with ⟨a1_sp, th11⟩
   injection ha1_sp with ha1sp hth11; subst ha1sp hth11; dsimp only
-  iapply (arc_mapStateM_nil (arcParH env 0) NoErrPost (LeakPost := arcTermPost .MemoryLeak) env)
+  iapply (arc_mapStateM_nil (arcSpawn env) NoErrPost 0 env)
   dsimp only
-  iapply (show _ ⊢ iwp_itree (lang_iHandler X86_64 (arcParH env 0) (arcTermPost .MemoryLeak)) NoErrPost
-    ((arcTh (arcMainFrame locs (arcBb 1) 2)).evalIntrinsicLang env .Spawn
-      [(.Ptr (workerPtr.widen none), arcFnPtrTy), (.Ptr (p.widen none), arcRawPtrTy)] arcU32Ty).run _ from
-    iwp_evalIntrinsic_spawn arc_widePtrWf (arcParH env 0) NoErrPost
-      (LeakPost := arcTermPost .MemoryLeak) (arcTh (arcMainFrame locs (arcBb 1) 2)) env
+  iapply (show _ ⊢ WPi (embedLangStep 0
+      ((arcTh (arcMainFrame locs (arcBb 1) 2)).evalIntrinsicLang env .Spawn
+        [(.Ptr (workerPtr.widen none), arcFnPtrTy), (.Ptr (p.widen none), arcRawPtrTy)] arcU32Ty).run) @>
+      langH X86_64 (arcSpawn env) NoErrPost; ⊤ {{ _ }} from
+    iwp_evalIntrinsic_spawn arc_widePtrWf (arcSpawn env) NoErrPost arcJoinN 0 1 (fun _ => iprop(emp))
+      (arcTh (arcMainFrame locs (arcBb 1) 2)) env
       (.Ptr (workerPtr.widen none)) arcFnPtrTy arcWorkerFn arcWArg arcRawPtrTy
       (.Ptr (p.widen none)) (.Raw .None)
       { signed := .Unsigned, size := Size.fromBytesConst 4 } arcSz8 arcAl8
@@ -2047,52 +1981,34 @@ private theorem arc_main_bb0_to_exit
   · iapply (show (emp : IProp ArcGF) ⊢ val_valid X86_64 env (.Ptr (p.widen none)) (.Ptr (.Raw .None)) from
       arc_valValid_rawPtr env p hpos hinb8)
     itrivial
-  iintro %init_frame ⟨%wRetId, %wRetPtr, %wArgId, %wArgPtr,
-    ⟨%hwrp, %hwap, %_, %_, %_, %_, %hinit_eq⟩, #Hwri, Hwra, Hwru, #Hwai, Hwaa, Hwap⟩
-  subst hinit_eq
-  dsimp only
-  let Ψ : ThreadId → IProp ArcGF := fun tid =>
-    iprop(∃ th4,
-      ⌜arcU32Ty.Wf X86_64 env.prog ∧ (arcTh (arcMainFrame locs (arcBb 1) 2)).jumpToBlock (arcBb 2) = .ret th4⌝ ∗
-      val_valid X86_64 env (.Int tid) arcU32Ty ∗
-      place_pts_uninit X86_64 env (arcPlace tidPtr) (.own 1) arcU32Ty ∗
-      (place_pts X86_64 env (arcPlace tidPtr) (.own 1) (.Int tid) arcU32Ty ={⊤}[∅]▷=∗
-        match th4.state with
-        | .Enabled =>
-          par_thread_steps env (basicMem_iHandler X86_64 (arcTermPost .MemoryLeak)) arcTermPost 0 th4
-        | .Terminated => thread_terminated (Int.toNat 0)
-        | .BlockedOnJoin target =>
-          thread_terminated target.toNat -∗
-            par_thread_steps env (basicMem_iHandler X86_64 (arcTermPost .MemoryLeak)) arcTermPost 0
-              { th4 with state := .Enabled }
-        | .BlockedOnLock lid =>
-          par_lock_woken lid.toNat 0 -∗
-            ∀ physLocks, par_lock_interp physLocks ={⊤}=∗
-              par_lock_interp physLocks ∗
-              par_thread_steps env (basicMem_iHandler X86_64 (arcTermPost .MemoryLeak)) arcTermPost 0
-                { th4 with state := .Enabled }))
-  have hsp : ⊢@{IProp ArcGF}
-      thread_count 1 -∗
-      (∀ γ_join, ⌜0 < 1⌝ -∗ finish_oblig arcJoinN γ_join (1 : Int) emp -∗
-        par_thread_steps env (basicMem_iHandler X86_64 (arcTermPost .MemoryLeak)) arcTermPost (1 : Int)
-          { stack := [arcWorkerFrame ((SpecMap.empty.insertOnly arcWRet wRetPtr).insertOnly arcWArg wArgPtr) (arcBb 0) 0],
-            state := .Enabled, unwind_payloads := [] }) -∗
-      (∀ γ_join, ⌜0 < 1⌝ -∗ thread_count (1 + 1) -∗ join_handle arcJoinN γ_join (1 : Int) emp -∗ Ψ (1 : Int)) -∗
-      (arcParH env 0).handle (.spawn {
-        func := arcWorkerFn
-        locals := (SpecMap.empty.insertOnly arcWorkerFn.ret wRetPtr).insertOnly arcWArg wArgPtr
-        stack_pop_action := .BottomOfStack
-        next_block := arcWorkerFn.start
-        next_stmt := 0
-        extra := ()
-      }) Ψ := by
-    dsimp only [arcParH]
-    exact parConc_handle_spawn env (basicMem_iHandler X86_64 (arcTermPost .MemoryLeak))
-      arcTermPost arcJoinN (0 : Int) _ 1 (fun _ => iprop(emp)) Ψ
-  ihave Hsp := hsp $$ Hcnt [Hsh_worker Hwra Hwru Hwaa Hwap] [Hsh_main Hp Holdu Htidu Hrp Hpa Hta Hoa Hout Herr]
-  · iintro %γ_join _ Hfin
-    iapply (arc_worker_verify env γ_join id wRetId wArgId addr wRetPtr wArgPtr γ_share γ_claim
-      hal_p hinb4 hwrp hwap)
+  isplitl [Hcnt]; · iexact Hcnt
+  isplitl [Hsh_worker]
+  · iintro %init_frame ⟨%wRetId, %wRetPtr, %wArgId, %wArgPtr,
+      ⟨%hwrp, %hwap, %_, %_, %_, %_, %hinit_eq⟩, #Hwri, Hwra, Hwru, #Hwai, Hwaa, Hwap⟩ %γ_join _ Hfin
+    subst hinit_eq
+    have hworker :
+        alloc_info (T := X86_64) (GF := ArcGF) id .Heap addr arcSz8 arcAl4 ∗
+          inv arcOuterN (arcOuterInv env id p γ_share γ_claim) ∗
+          arcShare γ_share (Qp.half 1) ∗
+          finish_oblig arcJoinN γ_join ((1 : Nat) : Int) emp ∗
+          alloc_info (T := X86_64) wRetId .Stack wRetPtr.addr Size.ZERO arcAl1 ∗
+          alloc_alive (T := X86_64) wRetId .Stack Size.ZERO (.own 1) ∗
+          place_pts_uninit X86_64 env (arcPlace wRetPtr) (.own 1) unitTy ∗
+          alloc_info (T := X86_64) wArgId .Stack wArgPtr.addr arcSz8 arcAl8 ∗
+          alloc_alive (T := X86_64) wArgId .Stack arcSz8 (.own 1) ∗
+          place_pts X86_64 env (arcPlace wArgPtr) (.own 1) (.Ptr (p.widen none)) arcRawPtrTy ⊢
+          arcSpawn env ((1 : Nat) : Int)
+            { stack := [{
+                func := arcWorkerFn
+                locals := (SpecMap.empty.insertOnly arcWorkerFn.ret wRetPtr).insertOnly arcWArg wArgPtr
+                stack_pop_action := .BottomOfStack
+                next_block := arcWorkerFn.start
+                next_stmt := 0
+                extra := ()
+              }], state := .Enabled, unwind_payloads := [] } :=
+      arc_worker_verify env γ_join id wRetId wArgId addr wRetPtr wArgPtr γ_share γ_claim
+        hal_p hinb4 hwrp hwap
+    iapply hworker
     isplitr; · iexact Hinfo
     isplitr; · iexact Houter
     isplitl [Hsh_worker]; · iexact Hsh_worker
@@ -2106,14 +2022,14 @@ private theorem arc_main_bb0_to_exit
           (.Ptr (p.widen none)) (.Ptr (.Raw .None)) ⊢@{IProp ArcGF}
           place_pts X86_64 env (arcPlace wArgPtr) (.own 1)
           (.Ptr (({ addr := addr, provenance := some (id, ()) } : arcPtr).widen none)) arcRawPtrTy from .rfl) $$ Hwap
-  · iintro %γ_join _ _ Hjh; dsimp only [Ψ]
+  · iintro %γ_join _ _ Hjh
+    imodintro
     iexists { stack := [arcMainFrame locs (arcBb 2) 0], state := .Enabled, unwind_payloads := [] }
     isplitr; · ipureintro; exact ⟨arc_u32_wf env.prog, rfl⟩
     isplitr; · iapply (arc_valValid_u32 env 1 (by decide)); itrivial
     isplitl [Htidu]; · iexact Htidu
     iintro Htid
     dsimp only
-    iapply arc_step_fupd_intro
     -- `bb2..bb5` via shared `arc_drop_blocks_verify`!
     iapply (arc_drop_blocks_verify env 0 arcMainFn locs arcMPtr arcMOld arcMRet
       pPtr oldPtr retPtr (arcBb 2) (arcBb 3) (arcBb 4) (arcBb 5) (arcBb 6) 0
@@ -2165,9 +2081,6 @@ private theorem arc_main_bb0_to_exit
       isplitl [Hjh]; · iexact Hjh
       isplitl [Hout]; · iexact Hout
       iexact Herr
-  iclear Hinfo Houter Hinner Hwri Hwai Hpi Hti Hoi
-  istop
-  exact entails_refl
 
 end ArcDropProof
 
@@ -2175,18 +2088,17 @@ end ArcDropProof
 
 section ClosedArcAdequacy
 
-/-- Closed Iris-Lean multi-threaded I/O adequacy for `arcDropProg` under `hlc := .hasLC`,
+/-- Closed Iris-Lean multi-threaded I/O adequacy for `arcDropProg` under `InvGS ArcGF` (`hlc := .hasLC`),
 custom extra CMRA `extendMiniRustParGF arcExtraGF`, and initial later credit `£ 1`. -/
 theorem arcDropProg_safe_io :
     SafeStepsIO (fun s => (Machine.step s).run) arcTermOk "" ""
       (Machine.new (BasicMem X86_64) arcDropProg () .Stdout .Stderr).run :=
-  minirust_iris_par_verify_io_step_lc (hlc := .hasLC) (GF := ArcGF)
+  minirust_iris_par_verify_io_step_lc (GF := ArcGF)
     arcDropProg arcDropProg_initOk 1
-    (fun [InvGS_gen .hasLC ArcGF] [OutputGS ArcGF]
+    (fun [InvGS ArcGF] [OutputGS ArcGF]
          [ThreadStatusGS ArcGF] [ParLockGS ArcGF] => arcTermPost)
     arcTermOk
     (fun info out err => arcTermPost_sound info out err)
-    (by intro _ _ _ _; unfold arcTermPost; ipureintro; trivial)
     (fun m₀ start_fn ret_ty t₀ retPtr retId => by
       iintro Hlc %hpost Hres Hcnt _ Hout Herr
       have hsf : start_fn = arcMainFn := by

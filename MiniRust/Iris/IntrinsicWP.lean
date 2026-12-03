@@ -2,8 +2,9 @@ import MiniRust.Iris.LangWP
 
 /-! # Weakest-Precondition Rules for Remaining Intrinsics & `Unreachable` (Milestone 6B)
 
-Provides `iwp_itree` WP rules over `lang_iHandler` for:
-1. `Terminator.Unreachable`: `iwp_evalTerminator_unreachable` and `iwp_stepLang_unreachable_singleton`.
+Provides `IrisITree` weakest-precondition rules (`WPi ... @> langH T SpawnOblig TermPost; ...`) for:
+1. `Terminator.Unreachable`: `iwp_evalTerminator_unreachable`, `iwp_evalTerminator_unreachable_of`,
+   and `iwp_stepLang_unreachable_singleton`.
 2. `IntrinsicOp.Abort`: `iwp_evalIntrinsic_abort` and `iwp_evalTerminator_intrinsic_abort`.
 3. `IntrinsicOp.Assume`: `iwp_evalIntrinsic_assume` and `iwp_evalIntrinsic_assume_bool`.
 4. `IntrinsicOp.RawEq`: `iwp_evalIntrinsic_rawEq` (with fractional `dq1`, `dq2` slices of `.Init` bytes,
@@ -15,7 +16,9 @@ Provides `iwp_itree` WP rules over `lang_iHandler` for:
 
 namespace MiniRust.Iris
 
-open _root_.Iris _root_.Iris.BI _root_.Iris.OFE _root_.Iris.Std Specr MiniRust
+open _root_.Iris _root_.Iris.BI _root_.Iris.OFE _root_.Iris.Std _root_.Iris.ProofMode
+open _root_.IrisITree
+open Specr MiniRust
 
 /-! ## Pure Operational Reduction Helpers -/
 
@@ -200,37 +203,37 @@ section UnreachableWP
 
 /-- Exfalso rule for `Terminator.Unreachable` (`evalTerminatorLang`). -/
 theorem iwp_evalTerminator_unreachable {T : Type} [Target T]
-    {hlc : HasLC} {GF : BundledGFunctors} [InvGS_gen hlc GF] [BasicMemGS T GF] [OutputGS GF]
-    (H_conc : iHandler (ConcSig (BasicMem T)) GF)
-    (TermPost : TerminationInfo → IProp GF)
-    {LeakPost : IProp GF}
+    {hlc : HasLC} {GF : BundledGFunctors}
+    [InvGS_gen hlc GF] [BasicMemGS T GF] [OutputGS GF] [ThreadStatusGS GF] [ParLockGS GF]
+    (SpawnOblig : ThreadId → Thread (BasicMem T) → IProp GF)
+    (TermPost : TerminationInfo → IProp GF) (tid : ThreadId) {Ms : CoPset}
     (self : Thread (BasicMem T)) (env : GlobalEnv (BasicMem T))
     (Φ : Thread (BasicMem T) → IProp GF) :
     iprop(False) ⊢
-      iwp_itree (lang_iHandler T H_conc LeakPost) TermPost
-        (self.evalTerminatorLang env .Unreachable).run Φ :=
+      WPi (embedLangStep tid (self.evalTerminatorLang env .Unreachable).run) @>
+        langH T SpawnOblig TermPost; Ms {{ Φ }} :=
   BI.false_elim
 
 /-- Exfalso rule for `Terminator.Unreachable` framed with an arbitrary precondition `P ⊢ False`. -/
 theorem iwp_evalTerminator_unreachable_of {T : Type} [Target T]
-    {hlc : HasLC} {GF : BundledGFunctors} [InvGS_gen hlc GF] [BasicMemGS T GF] [OutputGS GF]
-    (H_conc : iHandler (ConcSig (BasicMem T)) GF)
-    (TermPost : TerminationInfo → IProp GF)
-    {LeakPost : IProp GF}
+    {hlc : HasLC} {GF : BundledGFunctors}
+    [InvGS_gen hlc GF] [BasicMemGS T GF] [OutputGS GF] [ThreadStatusGS GF] [ParLockGS GF]
+    (SpawnOblig : ThreadId → Thread (BasicMem T) → IProp GF)
+    (TermPost : TerminationInfo → IProp GF) (tid : ThreadId) {Ms : CoPset}
     (self : Thread (BasicMem T)) (env : GlobalEnv (BasicMem T))
     (Φ : Thread (BasicMem T) → IProp GF) (P : IProp GF)
     (hfalse : P ⊢ iprop(False)) :
     P ⊢
-      iwp_itree (lang_iHandler T H_conc LeakPost) TermPost
-        (self.evalTerminatorLang env .Unreachable).run Φ :=
-  hfalse.trans (iwp_evalTerminator_unreachable H_conc TermPost self env Φ)
+      WPi (embedLangStep tid (self.evalTerminatorLang env .Unreachable).run) @>
+        langH T SpawnOblig TermPost; Ms {{ Φ }} :=
+  hfalse.trans (iwp_evalTerminator_unreachable SpawnOblig TermPost tid self env Φ)
 
 /-- `stepLang`-friendly exfalso rule for a singleton-stack block ending in `Terminator.Unreachable`. -/
 theorem iwp_stepLang_unreachable_singleton {T : Type} [Target T]
-    {hlc : HasLC} {GF : BundledGFunctors} [InvGS_gen hlc GF] [BasicMemGS T GF] [OutputGS GF]
-    (H_conc : iHandler (ConcSig (BasicMem T)) GF)
-    (TermPost : TerminationInfo → IProp GF)
-    {LeakPost : IProp GF}
+    {hlc : HasLC} {GF : BundledGFunctors}
+    [InvGS_gen hlc GF] [BasicMemGS T GF] [OutputGS GF] [ThreadStatusGS GF] [ParLockGS GF]
+    (SpawnOblig : ThreadId → Thread (BasicMem T) → IProp GF)
+    (TermPost : TerminationInfo → IProp GF) (tid : ThreadId) {Ms : CoPset}
     (fr : StackFrame (BasicMem T)) (st : ThreadState)
     (up : SpecList (ThinPointer (BasicProvenance Unit)))
     (env : GlobalEnv (BasicMem T)) (blk : BasicBlock)
@@ -239,12 +242,12 @@ theorem iwp_stepLang_unreachable_singleton {T : Type} [Target T]
     (hterm : blk.terminator = .Unreachable)
     (Φ : Thread (BasicMem T) → IProp GF) :
     iprop(False) ⊢
-      iwp_itree (lang_iHandler T H_conc LeakPost) TermPost
-        (({ stack := [fr], state := st, unwind_payloads := up } : Thread (BasicMem T)).stepLang env).run
-        Φ := by
-  refine iwp_stepLang_terminator_singleton H_conc TermPost fr st up env blk hblk heq Φ iprop(False) ?_
+      WPi (embedLangStep tid
+        (({ stack := [fr], state := st, unwind_payloads := up } : Thread (BasicMem T)).stepLang env).run) @>
+        langH T SpawnOblig TermPost; Ms {{ Φ }} := by
+  refine iwp_stepLang_terminator_singleton SpawnOblig TermPost tid fr st up env blk hblk heq Φ iprop(False) ?_
   rw [hterm]
-  exact iwp_evalTerminator_unreachable H_conc TermPost _ env Φ
+  exact iwp_evalTerminator_unreachable SpawnOblig TermPost tid _ env Φ
 
 end UnreachableWP
 
@@ -252,51 +255,57 @@ end UnreachableWP
 
 section AbortWP
 
-/-- WP rule for `IntrinsicOp.Abort`: discharged directly via `TermPost .Abort`. -/
+/-- WP rule for `IntrinsicOp.Abort`: discharged directly via `TermPost .Abort` at mask `⊤`. -/
 theorem iwp_evalIntrinsic_abort {T : Type} [Target T]
-    {hlc : HasLC} {GF : BundledGFunctors} [InvGS_gen hlc GF] [BasicMemGS T GF] [OutputGS GF]
-    (H_conc : iHandler (ConcSig (BasicMem T)) GF)
-    (TermPost : TerminationInfo → IProp GF)
-    {LeakPost : IProp GF}
+    {hlc : HasLC} {GF : BundledGFunctors}
+    [InvGS_gen hlc GF] [BasicMemGS T GF] [OutputGS GF] [ThreadStatusGS GF] [ParLockGS GF]
+    (SpawnOblig : ThreadId → Thread (BasicMem T) → IProp GF)
+    (TermPost : TerminationInfo → IProp GF) (tid : ThreadId)
     (self : Thread (BasicMem T)) (env : GlobalEnv (BasicMem T))
     (args : SpecList (Value (BasicProvenance Unit) × Ty)) (ret_ty : Ty)
     (Φ : Value (BasicProvenance Unit) × Thread (BasicMem T) → IProp GF) :
     TermPost .Abort ⊢
-      iwp_itree (lang_iHandler T H_conc LeakPost) TermPost
-        (self.evalIntrinsicLang env .Abort args ret_ty).run Φ := by
-  rw [evalIntrinsicLang_abort]
-  dsimp only [iwp_itree]
-  exact fupd_intro
+      WPi (embedLangStep tid (self.evalIntrinsicLang env .Abort args ret_ty).run) @>
+        langH T SpawnOblig TermPost; ⊤ {{ Φ }} := by
+  rw [evalIntrinsicLang_abort, embedLangStep_ret_error]
+  iintro H
+  iapply (wpi_term (H := langH T SpawnOblig TermPost) (TermPost := TermPost) ⊤ .Abort Φ) $$ H
 
 /-- Terminator-level WP rule for `.Intrinsic .Abort arguments ret_expr next_block`. -/
 theorem iwp_evalTerminator_intrinsic_abort {T : Type} [Target T]
-    {hlc : HasLC} {GF : BundledGFunctors} [InvGS_gen hlc GF] [BasicMemGS T GF] [OutputGS GF]
-    (H_conc : iHandler (ConcSig (BasicMem T)) GF)
-    (TermPost : TerminationInfo → IProp GF)
-    {LeakPost : IProp GF}
+    {hlc : HasLC} {GF : BundledGFunctors}
+    [InvGS_gen hlc GF] [BasicMemGS T GF] [OutputGS GF] [ThreadStatusGS GF] [ParLockGS GF]
+    (SpawnOblig : ThreadId → Thread (BasicMem T) → IProp GF)
+    (TermPost : TerminationInfo → IProp GF) (tid : ThreadId)
     (self : Thread (BasicMem T)) (env : GlobalEnv (BasicMem T))
     (arguments : SpecList ValueExpr) (ret_expr : PlaceExpr) (next_block : Option BbName)
     (Φ : Thread (BasicMem T) → IProp GF) (P : IProp GF)
-    (hstep : P ⊢ iwp_itree (lang_iHandler T H_conc LeakPost) NoErrPost (self.evalPlaceLang env ret_expr).run
-      (fun ((_, _ret_ty), th1) =>
-        iwp_itree (lang_iHandler T H_conc LeakPost) NoErrPost
-          (SpecList.mapStateM arguments th1 fun arg th => th.evalValueLang env arg).run
-          (fun (_, _) => TermPost .Abort))) :
+    (hstep : P ⊢ WPi (embedLangStep tid (self.evalPlaceLang env ret_expr).run) @>
+      langH T SpawnOblig NoErrPost; ⊤
+      {{ fun ((_, _ret_ty), th1) =>
+        WPi (embedLangStep tid
+          (SpecList.mapStateM arguments th1 fun arg th => th.evalValueLang env arg).run) @>
+          langH T SpawnOblig NoErrPost; ⊤
+          {{ fun (_, _) => TermPost .Abort }} }}) :
     P ⊢
-      iwp_itree (lang_iHandler T H_conc LeakPost) TermPost
-        (self.evalTerminatorLang env (.Intrinsic .Abort arguments ret_expr next_block)).run Φ := by
+      WPi (embedLangStep tid
+        (self.evalTerminatorLang env (.Intrinsic .Abort arguments ret_expr next_block)).run) @>
+        langH T SpawnOblig TermPost; ⊤ {{ Φ }} := by
   iintro HP
   unfold Thread.evalTerminatorLang
   dsimp only
-  iapply (iwp_itree_noErr_bind (lang_iHandler T H_conc LeakPost) TermPost)
+  iapply (wpi_lang_noErr_bind SpawnOblig TermPost tid ⊤ ⊤ ⊤)
   ihave H1 := hstep $$ HP
-  iapply iwp_itree_mono $$ H1
-  intro ((_, ret_ty), th1); iintro Hargs
-  iapply (iwp_itree_noErr_bind (lang_iHandler T H_conc LeakPost) TermPost)
-  iapply iwp_itree_mono $$ Hargs
-  intro (evalArgs, th2); iintro Habort
-  iapply (iwp_itree_bind (lang_iHandler T H_conc LeakPost) TermPost)
-  iapply (iwp_evalIntrinsic_abort H_conc TermPost th2 env evalArgs ret_ty)
+  iapply wpi_wand $$ H1
+  iintro %res1 Hargs
+  rcases res1 with ⟨⟨_, ret_ty⟩, th1⟩
+  iapply (wpi_lang_noErr_bind SpawnOblig TermPost tid ⊤ ⊤ ⊤)
+  iapply wpi_wand $$ Hargs
+  iintro %res2 Habort
+  rcases res2 with ⟨evalArgs, th2⟩
+  rw [embedLangStep_bind]
+  iapply (wpi_bind (A := Value (BasicProvenance Unit) × Thread (BasicMem T)))
+  iapply (iwp_evalIntrinsic_abort SpawnOblig TermPost tid th2 env evalArgs ret_ty)
   iexact Habort
 
 end AbortWP
@@ -307,35 +316,34 @@ section AssumeWP
 
 /-- WP rule for `IntrinsicOp.Assume` on `Value.Bool true`, returning `Value.Tuple []`. -/
 theorem iwp_evalIntrinsic_assume {T : Type} [Target T]
-    {hlc : HasLC} {GF : BundledGFunctors} [InvGS_gen hlc GF] [BasicMemGS T GF] [OutputGS GF]
-    (H_conc : iHandler (ConcSig (BasicMem T)) GF)
-    (TermPost : TerminationInfo → IProp GF)
-    {LeakPost : IProp GF}
+    {hlc : HasLC} {GF : BundledGFunctors}
+    [InvGS_gen hlc GF] [BasicMemGS T GF] [OutputGS GF] [ThreadStatusGS GF] [ParLockGS GF]
+    (SpawnOblig : ThreadId → Thread (BasicMem T) → IProp GF)
+    (TermPost : TerminationInfo → IProp GF) (tid : ThreadId) {Ms : CoPset}
     (self : Thread (BasicMem T)) (env : GlobalEnv (BasicMem T))
     (argTy : Ty) :
     (emp : IProp GF) ⊢
-      iwp_itree (lang_iHandler T H_conc LeakPost) TermPost
-        (self.evalIntrinsicLang env .Assume [(.Bool true, argTy)] unitTy).run
-        (fun res => iprop(⌜res = (.Tuple [], self)⌝)) := by
-  rw [evalIntrinsicLang_assume self env true argTy rfl]
-  dsimp only [Pure.pure, ExceptT.pure, ITree.pure, ExceptT.run, ExceptT.mk, iwp_itree, unitValue]
-  iintro _; imodintro; ipureintro; rfl
+      WPi (embedLangStep tid (self.evalIntrinsicLang env .Assume [(.Bool true, argTy)] unitTy).run) @>
+        langH T SpawnOblig TermPost; Ms
+        {{ res, ⌜res = (.Tuple [], self)⌝ }} := by
+  rw [evalIntrinsicLang_assume self env true argTy rfl, embedLangStep_pure]
+  iintro _; iapply wpi_pure; ipureintro; rfl
 
 /-- WP rule for `IntrinsicOp.Assume` parameterized by `b : Bool` with pure assumption `⌜b = true⌝`. -/
 theorem iwp_evalIntrinsic_assume_bool {T : Type} [Target T]
-    {hlc : HasLC} {GF : BundledGFunctors} [InvGS_gen hlc GF] [BasicMemGS T GF] [OutputGS GF]
-    (H_conc : iHandler (ConcSig (BasicMem T)) GF)
-    (TermPost : TerminationInfo → IProp GF)
-    {LeakPost : IProp GF}
+    {hlc : HasLC} {GF : BundledGFunctors}
+    [InvGS_gen hlc GF] [BasicMemGS T GF] [OutputGS GF] [ThreadStatusGS GF] [ParLockGS GF]
+    (SpawnOblig : ThreadId → Thread (BasicMem T) → IProp GF)
+    (TermPost : TerminationInfo → IProp GF) (tid : ThreadId) {Ms : CoPset}
     (self : Thread (BasicMem T)) (env : GlobalEnv (BasicMem T))
     (b : Bool) (argTy : Ty) :
     iprop(⌜b = true⌝) ⊢
-      iwp_itree (lang_iHandler T H_conc LeakPost) TermPost
-        (self.evalIntrinsicLang env .Assume [(.Bool b, argTy)] unitTy).run
-        (fun res => iprop(⌜res = (.Tuple [], self)⌝)) := by
+      WPi (embedLangStep tid (self.evalIntrinsicLang env .Assume [(.Bool b, argTy)] unitTy).run) @>
+        langH T SpawnOblig TermPost; Ms
+        {{ res, ⌜res = (.Tuple [], self)⌝ }} := by
   iintro %hb
   subst hb
-  iapply (iwp_evalIntrinsic_assume H_conc TermPost self env argTy)
+  iapply (iwp_evalIntrinsic_assume SpawnOblig TermPost tid self env argTy)
   itrivial
 
 end AssumeWP
@@ -360,10 +368,10 @@ theorem list_mapM_data_of_forall_init {Prov : Type} (bs : List (AbstractByte Pro
       simp only [List.mapM_cons, AbstractByte.data, Pure.pure, Option.bind_eq_bind, hraw, Option.bind_some]
 
 private theorem iwp_loadSlice_eq {T : Type} [Target T]
-    {hlc : HasLC} {GF : BundledGFunctors} [InvGS_gen hlc GF] [BasicMemGS T GF] [OutputGS GF]
-    (H_conc : iHandler (ConcSig (BasicMem T)) GF)
-    (TermPost : TerminationInfo → IProp GF)
-    {LeakPost : IProp GF}
+    {hlc : HasLC} {GF : BundledGFunctors}
+    [InvGS_gen hlc GF] [BasicMemGS T GF] [OutputGS GF] [ThreadStatusGS GF] [ParLockGS GF]
+    (SpawnOblig : ThreadId → Thread (BasicMem T) → IProp GF)
+    (TermPost : TerminationInfo → IProp GF) (tid : ThreadId)
     (ptr : ThinPointer (BasicProvenance Unit)) (size : Size) (align : Align)
     (id : AllocId) (kind : AllocationKind) (base_addr : Address)
     (alloc_sz : Size) (alloc_al : Align)
@@ -374,37 +382,41 @@ private theorem iwp_loadSlice_eq {T : Type} [Target T]
     (hlen : bs.length = size.bytesNat) :
     alloc_info (T := T) id kind base_addr alloc_sz alloc_al ∗
       alloc_slice_pts (T := T) id off dq bs ⊢
-      iwp_itree (lang_iHandler T H_conc LeakPost) TermPost
-        (triggerMem (M := BasicMem T) (.load ptr size align .None)).run
-        (fun bs' => iprop(⌜bs' = bs⌝ ∗ alloc_slice_pts (T := T) id off dq bs)) := by
+      WPi (embedLangStep tid (triggerMem (M := BasicMem T) (.load ptr size align .None)).run) @>
+        langH T SpawnOblig TermPost; ⊤
+        {{ bs', ⌜bs' = bs⌝ ∗ alloc_slice_pts (T := T) id off dq bs }} := by
   iintro ⟨#Hi, Hs⟩
-  iapply (iwp_lang_triggerMem H_conc TermPost (.load ptr size align .None))
-  dsimp only [basicMem_iHandler, basicMem_handle, basicMem_load_spec]
-  isplit; · ipureintro; exact hal
+  rw [embedLangStep_triggerMem]
+  iapply (wpi_mem_load_na (T := T) (H := langH T SpawnOblig TermPost) ⊤ ptr size align)
+  unfold basicMem_load_spec
+  isplitr; · ipureintro; exact hal
   by_cases hz : size.isZero = true
   · have hbs_nil : bs = [] :=
       List.length_eq_zero_iff.mp (hlen.trans (by simp [Size.isZero, Size.bytesNat] at hz ⊢; omega))
-    ileft; isplit; · ipureintro; exact hz
-    subst hbs_nil; isplit; · ipureintro; rfl
+    ileft; isplitr; · ipureintro; exact hz
+    subst hbs_nil
+    imodintro
+    isplitr; · ipureintro; rfl
     iexact Hs
   · have hnz : size.isZero = false := Bool.eq_false_iff.mpr hz
-    iright; isplit; · ipureintro; exact hnz
-    iexists id; iexists kind; iexists base_addr; iexists alloc_sz; iexists alloc_al
-    iexists off; iexists dq; iexists bs
-    isplit; · ipureintro; exact ⟨hprov, hoff, hlen⟩
-    isplit; · iexact Hi
+    iright; isplitr; · ipureintro; exact hnz
+    iexists id, kind, base_addr, alloc_sz, alloc_al, off, dq, bs
+    isplitr; · ipureintro; exact ⟨hprov, hoff, hlen⟩
+    isplitr; · iexact Hi
     isplitl [Hs]; · iexact Hs
-    iintro Hs'; isplit; · ipureintro; rfl
+    iintro Hs'
+    imodintro
+    isplitr; · ipureintro; rfl
     iexact Hs'
 
 /-- WP rule for `IntrinsicOp.RawEq` on fractional `dq1`, `dq2` slices of initialized bytes,
 returning `Value.Bool (bs1_raw == bs2_raw)` and handing both slices back. Works for both
 non-zero and zero `size` (when `alloc_info` and `alloc_slice_pts` are provided). -/
 theorem iwp_evalIntrinsic_rawEq {T : Type} [Target T]
-    {hlc : HasLC} {GF : BundledGFunctors} [InvGS_gen hlc GF] [BasicMemGS T GF] [OutputGS GF]
-    (H_conc : iHandler (ConcSig (BasicMem T)) GF)
-    (TermPost : TerminationInfo → IProp GF)
-    {LeakPost : IProp GF}
+    {hlc : HasLC} {GF : BundledGFunctors}
+    [InvGS_gen hlc GF] [BasicMemGS T GF] [OutputGS GF] [ThreadStatusGS GF] [ParLockGS GF]
+    (SpawnOblig : ThreadId → Thread (BasicMem T) → IProp GF)
+    (TermPost : TerminationInfo → IProp GF) (tid : ThreadId)
     (self : Thread (BasicMem T)) (env : GlobalEnv (BasicMem T))
     (leftPtr rightPtr : Pointer (BasicProvenance Unit))
     (mutbl : Mutability) (pointee : PointeeInfo) (size : Size) (align : Align)
@@ -427,54 +439,49 @@ theorem iwp_evalIntrinsic_rawEq {T : Type} [Target T]
       alloc_slice_pts (T := T) id1 off1 dq1 bs1 ∗
       alloc_info (T := T) id2 kind2 base2 asz2 aal2 ∗
       alloc_slice_pts (T := T) id2 off2 dq2 bs2 ⊢
-      iwp_itree (lang_iHandler T H_conc LeakPost) TermPost
+      WPi (embedLangStep tid
         (self.evalIntrinsicLang env .RawEq
           [(.Ptr leftPtr, .Ptr (.Ref mutbl pointee)),
-           (.Ptr rightPtr, .Ptr (.Ref mutbl pointee))] .Bool).run
-        (fun res => iprop(⌜res = (.Bool (bs1_raw == bs2_raw), self)⌝ ∗
+           (.Ptr rightPtr, .Ptr (.Ref mutbl pointee))] .Bool).run) @>
+        langH T SpawnOblig TermPost; ⊤
+        {{ res, ⌜res = (.Bool (bs1_raw == bs2_raw), self)⌝ ∗
           alloc_slice_pts (T := T) id1 off1 dq1 bs1 ∗
-          alloc_slice_pts (T := T) id2 off2 dq2 bs2)) := by
+          alloc_slice_pts (T := T) id2 off2 dq2 bs2 }} := by
   iintro ⟨Hinfo1, Hs1, Hinfo2, Hs2⟩
   rw [evalIntrinsicLang_rawEq self env leftPtr rightPtr mutbl pointee size align hlay]
-  iapply (iwp_itree_noErr_bind (lang_iHandler T H_conc LeakPost) TermPost)
-  ihave Hld1 := iwp_loadSlice_eq H_conc NoErrPost leftPtr.thin_pointer size align
+  iapply (wpi_lang_noErr_bind SpawnOblig TermPost tid ⊤ ⊤ ⊤)
+  ihave Hld1 := iwp_loadSlice_eq SpawnOblig NoErrPost tid leftPtr.thin_pointer size align
     id1 kind1 base1 asz1 aal1 off1 dq1 bs1 hal1 hprov1 hoff1 hlen1 $$ [Hinfo1 Hs1]
   · isplitl [Hinfo1]; · iexact Hinfo1
     · iexact Hs1
-  ihave Hw1 := iwp_itree_frame_r (lang_iHandler T H_conc LeakPost) NoErrPost _ _
-    (iprop(alloc_info (T := T) id2 kind2 base2 asz2 aal2 ∗
-      alloc_slice_pts (T := T) id2 off2 dq2 bs2)) $$ [Hinfo2 Hs2] Hld1
-  · isplitl [Hinfo2]; · iexact Hinfo2
-    · iexact Hs2
-  iapply iwp_itree_mono $$ Hw1
-  intro left_bytes; iintro ⟨⟨%hleft_eq, Hs1'⟩, Hinfo2, Hs2⟩
+  iapply wpi_wand $$ Hld1
+  iintro %left_bytes ⟨%hleft_eq, Hs1'⟩
   subst left_bytes
   rw [hinit1]
   dsimp only
-  iapply (iwp_itree_noErr_bind (lang_iHandler T H_conc LeakPost) TermPost)
-  ihave Hld2 := iwp_loadSlice_eq H_conc NoErrPost rightPtr.thin_pointer size align
+  iapply (wpi_lang_noErr_bind SpawnOblig TermPost tid ⊤ ⊤ ⊤)
+  ihave Hld2 := iwp_loadSlice_eq SpawnOblig NoErrPost tid rightPtr.thin_pointer size align
     id2 kind2 base2 asz2 aal2 off2 dq2 bs2 hal2 hprov2 hoff2 hlen2 $$ [Hinfo2 Hs2]
   · isplitl [Hinfo2]; · iexact Hinfo2
     · iexact Hs2
-  ihave Hw2 := iwp_itree_frame_r (lang_iHandler T H_conc LeakPost) NoErrPost _ _
-    (alloc_slice_pts (T := T) id1 off1 dq1 bs1) $$ Hs1' Hld2
-  iapply iwp_itree_mono $$ Hw2
-  intro right_bytes; iintro ⟨⟨%hright_eq, Hs2'⟩, Hs1''⟩
+  iapply wpi_wand $$ Hld2
+  iintro %right_bytes ⟨%hright_eq, Hs2'⟩
   subst right_bytes
   rw [hinit2]
-  dsimp only [Pure.pure, ExceptT.pure, ITree.pure, ExceptT.run, ExceptT.mk, iwp_itree]
-  imodintro
-  isplitr [Hs1'' Hs2']; · ipureintro; rfl
-  isplitl [Hs1'']; · iexact Hs1''
+  dsimp only
+  rw [embedLangStep_pure]
+  iapply wpi_pure
+  isplitr; · ipureintro; rfl
+  isplitl [Hs1']; · iexact Hs1'
   · iexact Hs2'
 
 /-- ZST (`size.isZero = true`) WP rule for `IntrinsicOp.RawEq`, requiring only pointer alignment
 (no provenance or allocation ownership needed) and returning `Value.Bool true`. -/
 theorem iwp_evalIntrinsic_rawEq_zst {T : Type} [Target T]
-    {hlc : HasLC} {GF : BundledGFunctors} [InvGS_gen hlc GF] [BasicMemGS T GF] [OutputGS GF]
-    (H_conc : iHandler (ConcSig (BasicMem T)) GF)
-    (TermPost : TerminationInfo → IProp GF)
-    {LeakPost : IProp GF}
+    {hlc : HasLC} {GF : BundledGFunctors}
+    [InvGS_gen hlc GF] [BasicMemGS T GF] [OutputGS GF] [ThreadStatusGS GF] [ParLockGS GF]
+    (SpawnOblig : ThreadId → Thread (BasicMem T) → IProp GF)
+    (TermPost : TerminationInfo → IProp GF) (tid : ThreadId)
     (self : Thread (BasicMem T)) (env : GlobalEnv (BasicMem T))
     (leftPtr rightPtr : Pointer (BasicProvenance Unit))
     (mutbl : Mutability) (pointee : PointeeInfo) (size : Size) (align : Align)
@@ -483,41 +490,44 @@ theorem iwp_evalIntrinsic_rawEq_zst {T : Type} [Target T]
     (hal1 : align.isAligned leftPtr.thin_pointer.addr = true)
     (hal2 : align.isAligned rightPtr.thin_pointer.addr = true) :
     (emp : IProp GF) ⊢
-      iwp_itree (lang_iHandler T H_conc LeakPost) TermPost
+      WPi (embedLangStep tid
         (self.evalIntrinsicLang env .RawEq
           [(.Ptr leftPtr, .Ptr (.Ref mutbl pointee)),
-           (.Ptr rightPtr, .Ptr (.Ref mutbl pointee))] .Bool).run
-        (fun res => iprop(⌜res = (.Bool true, self)⌝)) := by
+           (.Ptr rightPtr, .Ptr (.Ref mutbl pointee))] .Bool).run) @>
+        langH T SpawnOblig TermPost; ⊤
+        {{ res, ⌜res = (.Bool true, self)⌝ }} := by
   iintro Hemp
   rw [evalIntrinsicLang_rawEq self env leftPtr rightPtr mutbl pointee size align hlay]
-  iapply (iwp_itree_noErr_bind (lang_iHandler T H_conc LeakPost) TermPost)
   have hload_zst : ∀ (p : ThinPointer (BasicProvenance Unit)),
       align.isAligned p.addr = true →
       (emp : IProp GF) ⊢
-        iwp_itree (lang_iHandler T H_conc LeakPost) NoErrPost
-          (triggerMem (M := BasicMem T) (.load p size align .None)).run
-          (fun bs => iprop(⌜bs = []⌝)) := by
+        WPi (embedLangStep tid (triggerMem (M := BasicMem T) (.load p size align .None)).run) @>
+          langH T SpawnOblig NoErrPost; ⊤
+          {{ bs, ⌜bs = []⌝ }} := by
     intro p halp
     iintro _
-    iapply (iwp_lang_triggerMem H_conc NoErrPost (.load p size align .None))
-    dsimp only [basicMem_iHandler, basicMem_handle, basicMem_load_spec]
-    isplit; · ipureintro; exact halp
-    ileft; isplit; · ipureintro; exact hz
-    ipureintro; rfl
+    rw [embedLangStep_triggerMem]
+    iapply (wpi_mem_load_na (T := T) (H := langH T SpawnOblig NoErrPost) ⊤ p size align)
+    unfold basicMem_load_spec
+    isplitr; · ipureintro; exact halp
+    ileft; isplitr; · ipureintro; exact hz
+    imodintro; ipureintro; rfl
+  iapply (wpi_lang_noErr_bind SpawnOblig TermPost tid ⊤ ⊤ ⊤)
   ihave H1 := hload_zst leftPtr.thin_pointer hal1 $$ Hemp
-  iapply iwp_itree_mono $$ H1
-  intro left_bytes; iintro %hleft
+  iapply wpi_wand $$ H1
+  iintro %left_bytes %hleft
   subst hleft
   dsimp only [List.mapM_nil, Pure.pure]
-  iapply (iwp_itree_noErr_bind (lang_iHandler T H_conc LeakPost) TermPost)
+  iapply (wpi_lang_noErr_bind SpawnOblig TermPost tid ⊤ ⊤ ⊤)
   ihave H2 := hload_zst rightPtr.thin_pointer hal2 $$ []
   · itrivial
-  iapply iwp_itree_mono $$ H2
-  intro right_bytes; iintro %hright
+  iapply wpi_wand $$ H2
+  iintro %right_bytes %hright
   subst hright
-  dsimp only [List.mapM_nil, Pure.pure, ExceptT.pure, ITree.pure, ExceptT.run, ExceptT.mk,
-    iwp_itree]
-  imodintro; ipureintro; rfl
+  dsimp only [List.mapM_nil, Pure.pure, ExceptT.pure, Specr.ITree.pure, ExceptT.run, ExceptT.mk]
+  rw [embedLangStep_ret_ok]
+  iapply wpi_pure
+  ipureintro; rfl
 
 end RawEqWP
 
@@ -526,14 +536,14 @@ end RawEqWP
 section PtrWithExposedProvenanceWP
 
 /-- Combined disjunctive WP rule for `IntrinsicOp.PointerWithExposedProvenance`, exposing both
-branches of `basicMem_handle` `.int2ptr`:
+branches of `wpi_cast_int2ptr`:
 - Left branch: angelic choice yields `provenance := none`.
 - Right branch: given `is_exposed p`, angelic `predict` yields `provenance := some p` and returns `is_exposed p`. -/
 theorem iwp_evalIntrinsic_ptrWithExposedProvenance {T : Type} [Target T]
-    {hlc : HasLC} {GF : BundledGFunctors} [InvGS_gen hlc GF] [BasicMemGS T GF] [OutputGS GF]
-    (H_conc : iHandler (ConcSig (BasicMem T)) GF)
-    (TermPost : TerminationInfo → IProp GF)
-    {LeakPost : IProp GF}
+    {hlc : HasLC} {GF : BundledGFunctors}
+    [InvGS_gen hlc GF] [BasicMemGS T GF] [OutputGS GF] [ThreadStatusGS GF] [ParLockGS GF]
+    (SpawnOblig : ThreadId → Thread (BasicMem T) → IProp GF)
+    (TermPost : TerminationInfo → IProp GF) (tid : ThreadId) {Ms : CoPset}
     (self : Thread (BasicMem T)) (env : GlobalEnv (BasicMem T))
     (addr : Int) (argTy : Ty) (ret_ptr_ty : PtrType)
     (hmk : ret_ptr_ty.metaKind = .None)
@@ -544,67 +554,73 @@ theorem iwp_evalIntrinsic_ptrWithExposedProvenance {T : Type} [Target T]
             (is_exposed (T := T) p -∗
               Φ (.Ptr (({ addr := addr, provenance := some p } :
                 ThinPointer (BasicProvenance Unit)).widen none), self)))) ⊢
-      iwp_itree (lang_iHandler T H_conc LeakPost) TermPost
+      WPi (embedLangStep tid
         (self.evalIntrinsicLang env .PointerWithExposedProvenance
-          [(.Int addr, argTy)] (.Ptr ret_ptr_ty)).run Φ := by
+          [(.Int addr, argTy)] (.Ptr ret_ptr_ty)).run) @>
+        langH T SpawnOblig TermPost; Ms {{ Φ }} := by
   iintro Hpre
   rw [evalIntrinsicLang_pointerWithExposedProvenance self env addr argTy ret_ptr_ty hmk]
-  iapply (iwp_itree_noErr_bind (lang_iHandler T H_conc LeakPost) TermPost)
-  iapply (iwp_lang_triggerCast H_conc NoErrPost (.int2ptr addr))
-  dsimp only [basicMem_iHandler, basicMem_handle]
+  iapply (wpi_lang_noErr_bind SpawnOblig TermPost tid Ms Ms Ms)
+  rw [embedLangStep_triggerCast]
+  iapply (wpi_cast_int2ptr (T := T) (H := langH T SpawnOblig NoErrPost) Ms Ms addr)
   icases Hpre with (Hnone | ⟨%p, Hexp, Hk⟩)
   · ileft
-    dsimp only [Pure.pure, ExceptT.pure, ITree.pure, ExceptT.run, ExceptT.mk, iwp_itree]
-    imodintro; iexact Hnone
+    imodintro
+    rw [embedLangStep_pure]
+    iapply wpi_pure
+    iexact Hnone
   · iright
     iexists p
     isplitl [Hexp]; · iexact Hexp
     iintro Hexp'
-    dsimp only [Pure.pure, ExceptT.pure, ITree.pure, ExceptT.run, ExceptT.mk, iwp_itree]
     imodintro
+    rw [embedLangStep_pure]
+    iapply wpi_pure
     iapply Hk $$ Hexp'
 
 /-- Branch 1 (`provenance := none`) of `IntrinsicOp.PointerWithExposedProvenance`. -/
 theorem iwp_evalIntrinsic_ptrWithExposedProvenance_none {T : Type} [Target T]
-    {hlc : HasLC} {GF : BundledGFunctors} [InvGS_gen hlc GF] [BasicMemGS T GF] [OutputGS GF]
-    (H_conc : iHandler (ConcSig (BasicMem T)) GF)
-    (TermPost : TerminationInfo → IProp GF)
-    {LeakPost : IProp GF}
+    {hlc : HasLC} {GF : BundledGFunctors}
+    [InvGS_gen hlc GF] [BasicMemGS T GF] [OutputGS GF] [ThreadStatusGS GF] [ParLockGS GF]
+    (SpawnOblig : ThreadId → Thread (BasicMem T) → IProp GF)
+    (TermPost : TerminationInfo → IProp GF) (tid : ThreadId) {Ms : CoPset}
     (self : Thread (BasicMem T)) (env : GlobalEnv (BasicMem T))
     (addr : Int) (argTy : Ty) (ret_ptr_ty : PtrType)
     (hmk : ret_ptr_ty.metaKind = .None) :
     (emp : IProp GF) ⊢
-      iwp_itree (lang_iHandler T H_conc LeakPost) TermPost
+      WPi (embedLangStep tid
         (self.evalIntrinsicLang env .PointerWithExposedProvenance
-          [(.Int addr, argTy)] (.Ptr ret_ptr_ty)).run
-        (fun res => iprop(⌜res = (.Ptr (({ addr := addr, provenance := none } :
-          ThinPointer (BasicProvenance Unit)).widen none), self)⌝)) := by
+          [(.Int addr, argTy)] (.Ptr ret_ptr_ty)).run) @>
+        langH T SpawnOblig TermPost; Ms
+        {{ res, ⌜res = (.Ptr (({ addr := addr, provenance := none } :
+          ThinPointer (BasicProvenance Unit)).widen none), self)⌝ }} := by
   iintro _
-  iapply (iwp_evalIntrinsic_ptrWithExposedProvenance H_conc TermPost self env addr argTy ret_ptr_ty hmk)
+  iapply (iwp_evalIntrinsic_ptrWithExposedProvenance SpawnOblig TermPost tid self env addr argTy ret_ptr_ty hmk)
   ileft; ipureintro; rfl
 
 /-- Branch 2 (`provenance := some p`, given `is_exposed p`) of `IntrinsicOp.PointerWithExposedProvenance`. -/
 theorem iwp_evalIntrinsic_ptrWithExposedProvenance_exposed {T : Type} [Target T]
-    {hlc : HasLC} {GF : BundledGFunctors} [InvGS_gen hlc GF] [BasicMemGS T GF] [OutputGS GF]
-    (H_conc : iHandler (ConcSig (BasicMem T)) GF)
-    (TermPost : TerminationInfo → IProp GF)
-    {LeakPost : IProp GF}
+    {hlc : HasLC} {GF : BundledGFunctors}
+    [InvGS_gen hlc GF] [BasicMemGS T GF] [OutputGS GF] [ThreadStatusGS GF] [ParLockGS GF]
+    (SpawnOblig : ThreadId → Thread (BasicMem T) → IProp GF)
+    (TermPost : TerminationInfo → IProp GF) (tid : ThreadId) {Ms : CoPset}
     (self : Thread (BasicMem T)) (env : GlobalEnv (BasicMem T))
     (addr : Int) (argTy : Ty) (ret_ptr_ty : PtrType)
     (p : BasicProvenance Unit)
     (hmk : ret_ptr_ty.metaKind = .None) :
     is_exposed (T := T) p ⊢
-      iwp_itree (lang_iHandler T H_conc LeakPost) TermPost
+      WPi (embedLangStep tid
         (self.evalIntrinsicLang env .PointerWithExposedProvenance
-          [(.Int addr, argTy)] (.Ptr ret_ptr_ty)).run
-        (fun res => iprop(⌜res = (.Ptr (({ addr := addr, provenance := some p } :
-          ThinPointer (BasicProvenance Unit)).widen none), self)⌝ ∗ is_exposed (T := T) p)) := by
+          [(.Int addr, argTy)] (.Ptr ret_ptr_ty)).run) @>
+        langH T SpawnOblig TermPost; Ms
+        {{ res, ⌜res = (.Ptr (({ addr := addr, provenance := some p } :
+          ThinPointer (BasicProvenance Unit)).widen none), self)⌝ ∗ is_exposed (T := T) p }} := by
   iintro Hexp
-  iapply (iwp_evalIntrinsic_ptrWithExposedProvenance H_conc TermPost self env addr argTy ret_ptr_ty hmk)
+  iapply (iwp_evalIntrinsic_ptrWithExposedProvenance SpawnOblig TermPost tid self env addr argTy ret_ptr_ty hmk)
   iright; iexists p
   isplitl [Hexp]; · iexact Hexp
   iintro Hexp'
-  isplitr [Hexp']; · ipureintro; rfl
+  isplitr; · ipureintro; rfl
   · iexact Hexp'
 
 end PtrWithExposedProvenanceWP

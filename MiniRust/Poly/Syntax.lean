@@ -31,6 +31,7 @@ inductive PolyConst where
   | VTablePtr (globalId : Nat) (traitId : Nat)
       (typeArgs : List PolyTyId) (constArgs : List PolyConst) (traitRefs : List TraitRefId)
   | TraitVTablePtr (traitRef : TraitRefId) (traitId : Nat)
+  | TraitConst (traitRef : TraitRefId) (constId : Nat)
   | Unsupported (msg : String)
   deriving Repr, BEq
 
@@ -51,6 +52,7 @@ mutual
     | .VTablePtr gid tid ts cs trs =>
       mixHash 10 (mixHash (hash gid) (mixHash (hash tid) (mixHash (hash ts) (mixHash (hashPolyConstList cs) (hash trs)))))
     | .TraitVTablePtr tr tid => mixHash 11 (mixHash (hash tr) (hash tid))
+    | .TraitConst tr cid => mixHash 14 (mixHash (hash tr) (hash cid))
     | .Unsupported msg => mixHash 12 (hash msg)
 
   private def hashPolyConstList : List PolyConst → UInt64
@@ -66,6 +68,13 @@ structure PolyFunRef where
   typeArgs : List PolyTyId
   constArgs : List PolyConst
   traitRefs : List TraitRefId
+  deriving Repr, BEq, Hashable
+
+structure PolyGlobalRef where
+  declId : Nat
+  typeArgs : List PolyTyId
+  constArgs : List PolyConst
+  traitRefs : List TraitRefId := []
   deriving Repr, BEq, Hashable
 
 inductive PolyTyDef where
@@ -96,8 +105,11 @@ inductive PolyTraitRefDef where
   | Clause (depth : Nat) (clauseId : Nat) (traitId : Nat)
   | ParentClause (base : TraitRefId) (clauseId : Nat) (traitId : Nat)
   | SelfId (traitId : Nat)
-  | BuiltinOrAuto (traitId : Nat) (isNoopDestruct : Bool) (parentTraitRefs : List TraitRefId := [])
-  | Dyn (traitId : Nat)
+  | BuiltinOrAuto (traitId : Nat) (isNoopDestruct : Bool)
+      (parentTraitRefs : List TraitRefId := []) (assocTypes : List (Nat × PolyTyId) := [])
+      (pointeeSelfTy? : Option PolyTyId := none)
+  | ItemClause (base : TraitRefId) (assocId : Nat) (clauseId : Nat) (traitId : Nat)
+  | Dyn (traitId : Nat) (typeArgs : List PolyTyId := []) (constArgs : List PolyConst := [])
   | Unsupported (msg : String)
   deriving Repr, BEq, Hashable
 
@@ -105,6 +117,7 @@ inductive PolyCallee where
   | Fun (funRef : PolyFunRef)
   | Trait (traitRef : TraitRefId) (methodId : Nat)
       (typeArgs : List PolyTyId) (constArgs : List PolyConst) (traitRefs : List TraitRefId)
+  | TraitConstInit (traitRef : TraitRefId) (constId : Nat)
   deriving Repr, BEq
 
 inductive PolyAdtKind where
@@ -155,11 +168,19 @@ structure PolyAdtDecl where
   kind : PolyAdtKind
   deriving Repr, BEq
 
+structure PolyTraitMethodSig where
+  inputs : List PolyTyId
+  output : PolyTyId
+  abi : CallingConvention := .Rust
+  deriving Repr, BEq
+
 structure PolyTraitDecl where
   id : Nat
   name : String
   methods : List String
   vtableMethodSlots : Option (List Nat) := none
+  methodSigs : List (Option PolyTraitMethodSig) := []
+  vtableMethodMap : List (Nat × Nat) := []
   deriving Repr, BEq
 
 structure PolyTraitImpl where
@@ -172,6 +193,8 @@ structure PolyTraitImpl where
   implTypeArgs : List PolyTyId
   impliedTraitRefs : List TraitRefId := []
   types : List (Nat × PolyTyId) := []
+  typeClauses : List (Nat × List TraitRefId) := []
+  consts : List (Nat × PolyGlobalRef) := []
   methods : List (Nat × PolyFunRef)
   vtableGlobalId : Option Nat := none
   deriving Repr, BEq
@@ -202,6 +225,10 @@ structure PolyGlobalDecl where
   align : Align
   rustcTy : Option Ty := none
   bytesFromRustc : Bool := false
+  initFun? : Option Nat := none
+  initTypeArgs : List PolyTyId := []
+  initConstArgs : List PolyConst := []
+  initTraitRefs : List TraitRefId := []
   deriving Repr, BEq
 
 inductive SafetyKind where
@@ -353,6 +380,7 @@ structure PolyFunction where
   implicitWrites : Bool
   blocks : List (Nat × PolyBasicBlock)
   start : Nat
+  promotedLocal? : Option (Nat × PolyTyId) := none
   deriving Repr
 
 structure ResolvedTy where
@@ -365,8 +393,8 @@ inductive ResolvedTraitRef where
   | Impl (implId : Nat) (tyArgs : List ResolvedTy) (constArgs : List Int)
       (traitArgs : List ResolvedTraitRef)
   | NoopDestruct
-  | Builtin (traitId : Nat)
-  | Dyn (traitId : Nat)
+  | Builtin (traitId : Nat) (assocTypes : List (Nat × ResolvedTy) := [])
+  | Dyn (traitId : Nat) (typeArgs : List ResolvedTy := []) (constArgs : List Int := [])
   deriving Repr, BEq
 
 structure OracleEntry where

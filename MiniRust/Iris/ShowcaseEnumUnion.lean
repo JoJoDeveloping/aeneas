@@ -35,7 +35,7 @@ End-to-end Milestone 7B showcase verifying `enumUnionProg` via `minirust_iris_pa
 -/
 
 open _root_.Iris _root_.Iris.BI _root_.Iris.ProofMode _root_.Iris.Algebra
-open _root_.Iris.Std Specr MiniRust
+open _root_.Iris.Std _root_.IrisITree Specr MiniRust
 
 namespace MiniRust.Iris
 
@@ -237,86 +237,88 @@ private def euOff4 (p : euPtr) : euPtr :=
 private theorem eu_widePtrWf : Target.WidePtrWf X86_64 := by
   unfold Target.WidePtrWf IntType.align IntType.usizeTy; rfl
 
-private theorem eu_step_fupd_intro {hlc : HasLC} {GF : BundledGFunctors} [InvGS_gen hlc GF]
-    (P : IProp GF) : P ⊢ |={⊤,∅}=> ▷ |={∅,⊤}=> P := by
-  iintro HP; iapply fupd_mask_intro; · simp
-  iintro Hclose; imodintro; imod Hclose; imodintro; iexact HP
-
 private theorem eu_par_step_fold
-    [InvGS_gen .hasNoLC MiniRustParGF] [BasicMemGS X86_64 MiniRustParGF] [OutputGS MiniRustParGF]
+    [InvGS MiniRustParGF] [BasicMemGS X86_64 MiniRustParGF] [OutputGS MiniRustParGF]
     [ThreadStatusGS MiniRustParGF] [ParLockGS MiniRustParGF]
     (env : GlobalEnv (BasicMem X86_64)) (th : Thread (BasicMem X86_64)) :
-    iwp_itree (lang_iHandler X86_64 (parConcHandler X86_64 env (enumUnionTermPost (GF := MiniRustParGF) .MemoryLeak)
-        (enumUnionTermPost (GF := MiniRustParGF)) 0)
-        (enumUnionTermPost (GF := MiniRustParGF) .MemoryLeak)) (enumUnionTermPost (GF := MiniRustParGF))
-      (th.stepLang env).run
-      (fun th' => iprop(|={⊤,∅}=> ▷ |={∅,⊤}=> (⌜th'.state = .Enabled⌝ ∗
-        par_thread_steps env (basicMem_iHandler X86_64 (enumUnionTermPost (GF := MiniRustParGF) .MemoryLeak))
-          (enumUnionTermPost (GF := MiniRustParGF)) 0 th'))) ⊢
-      par_thread_steps env (basicMem_iHandler X86_64 (enumUnionTermPost (GF := MiniRustParGF) .MemoryLeak))
-        (enumUnionTermPost (GF := MiniRustParGF)) 0 th :=
-  par_thread_steps_fold_enabled env (enumUnionTermPost (GF := MiniRustParGF))
-    (LeakPost := enumUnionTermPost (GF := MiniRustParGF) .MemoryLeak) 0 th
+    WPi (embedLangStep 0 (th.stepLang env).run) @>
+      langH X86_64 (threadWP env (enumUnionTermPost (GF := MiniRustParGF)))
+        (enumUnionTermPost (GF := MiniRustParGF)); ⊤
+      {{ th', ⌜th'.state = .Enabled⌝ ∗
+        threadWP env (enumUnionTermPost (GF := MiniRustParGF)) 0 th' }} ⊢
+      threadWP env (enumUnionTermPost (GF := MiniRustParGF)) 0 th :=
+  BI.later_intro.trans (threadWP_step_enabled env (enumUnionTermPost (GF := MiniRustParGF)) 0 th)
 
-private theorem eu_iwp_wand_of {E : EffectSig} {α : Type} {hlc : HasLC} {GF : BundledGFunctors}
-    [InvGS_gen hlc GF] {H : iHandler E GF} {TermPost : TerminationInfo → IProp GF}
-    {t : ITree E (Except TerminationInfo α)} {P : IProp GF} {Φ Ψ : α → IProp GF}
-    (ht : P ⊢ iwp_itree H TermPost t Φ) :
-    ⊢ P -∗ (∀ x, Φ x -∗ Ψ x) -∗ iwp_itree H TermPost t Ψ := by
+private theorem eu_iwp_wand_of {E : _root_.ITree.Effect} {α : Type} {hlc : HasLC} {GF : BundledGFunctors}
+    [InvGS_gen hlc GF] {H : IHandler (IProp GF) E} {Ms Me : CoPset}
+    {t : _root_.ITree.ITree E α} {P : IProp GF} {Φ Ψ : α → IProp GF}
+    (ht : P ⊢ WPi t @> H; Ms, Me {{ Φ }}) :
+    ⊢ P -∗ (∀ x, Φ x -∗ Ψ x) -∗ WPi t @> H; Ms, Me {{ Ψ }} := by
   iintro HP Hk
   ihave Hw := ht $$ HP
-  ihave Hf := iwp_itree_frame_r H TermPost t Φ (iprop(∀ x, Φ x -∗ Ψ x)) $$ Hk Hw
-  iapply iwp_itree_mono $$ Hf
-  intro x; iintro ⟨Hφ, Hk⟩
+  iapply wpi_wand $$ Hw
+  iintro %x Hφ
   iapply Hk $$ Hφ
 
-private theorem eu_iwp_wand_emp {E : EffectSig} {α : Type} {hlc : HasLC} {GF : BundledGFunctors}
-    [InvGS_gen hlc GF] {H : iHandler E GF} {TermPost : TerminationInfo → IProp GF}
-    {t : ITree E (Except TerminationInfo α)} {Φ Ψ : α → IProp GF}
-    (ht : (emp : IProp GF) ⊢ iwp_itree H TermPost t Φ) :
-    (∀ x, Φ x -∗ Ψ x) ⊢ iwp_itree H TermPost t Ψ := by
+private theorem eu_iwp_wand_emp {E : _root_.ITree.Effect} {α : Type} {hlc : HasLC} {GF : BundledGFunctors}
+    [InvGS_gen hlc GF] {H : IHandler (IProp GF) E} {Ms Me : CoPset}
+    {t : _root_.ITree.ITree E α} {Φ Ψ : α → IProp GF}
+    (ht : (emp : IProp GF) ⊢ WPi t @> H; Ms, Me {{ Φ }}) :
+    (∀ x, Φ x -∗ Ψ x) ⊢ WPi t @> H; Ms, Me {{ Ψ }} := by
   iintro Hk
   iapply (eu_iwp_wand_of ht) $$ [] Hk
   itrivial
 
 private theorem eu_mapStateM_nil {T : Type} [Target T]
-    {hlc : HasLC} {GF : BundledGFunctors} [InvGS_gen hlc GF] [BasicMemGS T GF] [OutputGS GF]
-    (H_conc : iHandler (ConcSig (BasicMem T)) GF) (TermPost : TerminationInfo → IProp GF)
-    {LeakPost : IProp GF} (env : GlobalEnv (BasicMem T)) (th : Thread (BasicMem T))
+    {hlc : HasLC} {GF : BundledGFunctors}
+    [InvGS_gen hlc GF] [BasicMemGS T GF] [OutputGS GF] [ThreadStatusGS GF] [ParLockGS GF]
+    (SpawnOblig : ThreadId → Thread (BasicMem T) → IProp GF)
+    (TermPost : TerminationInfo → IProp GF) (tid : ThreadId) {Ms : CoPset}
+    (env : GlobalEnv (BasicMem T)) (th : Thread (BasicMem T))
     (Φ : SpecList (Value (BasicProvenance Unit) × Ty) × Thread (BasicMem T) → IProp GF) :
     Φ ([], th) ⊢
-      iwp_itree (lang_iHandler T H_conc LeakPost) TermPost
-        (SpecList.mapStateM [] th fun arg t => t.evalValueLang env arg).run Φ := by
-  dsimp only [SpecList.mapStateM, ExceptT.run, ExceptT.mk, ITree.pure, Pure.pure, ExceptT.pure, iwp_itree]
-  exact fupd_intro
+      WPi (embedLangStep tid
+        (SpecList.mapStateM [] th fun arg t => t.evalValueLang env arg).run) @>
+        langH T SpawnOblig TermPost; Ms {{ Φ }} := by
+  have hnil : (SpecList.mapStateM [] th fun arg t => t.evalValueLang env arg).run =
+      .ret (.ok ([], th)) := rfl
+  rw [hnil, embedLangStep_ret_ok]
+  iintro Hφ; iapply wpi_pure; iexact Hφ
 
 private theorem eu_mapStateM_cons {T : Type} [Target T]
-    {hlc : HasLC} {GF : BundledGFunctors} [InvGS_gen hlc GF] [BasicMemGS T GF] [OutputGS GF]
-    (H_conc : iHandler (ConcSig (BasicMem T)) GF) (TermPost : TerminationInfo → IProp GF)
-    {LeakPost : IProp GF} (env : GlobalEnv (BasicMem T)) (th : Thread (BasicMem T))
+    {hlc : HasLC} {GF : BundledGFunctors}
+    [InvGS_gen hlc GF] [BasicMemGS T GF] [OutputGS GF] [ThreadStatusGS GF] [ParLockGS GF]
+    (SpawnOblig : ThreadId → Thread (BasicMem T) → IProp GF)
+    (TermPost : TerminationInfo → IProp GF) (tid : ThreadId) {Ms : CoPset}
+    (env : GlobalEnv (BasicMem T)) (th : Thread (BasicMem T))
     (e : ValueExpr) (es : List ValueExpr)
     (Φ : SpecList (Value (BasicProvenance Unit) × Ty) × Thread (BasicMem T) → IProp GF) :
-    iwp_itree (lang_iHandler T H_conc LeakPost) NoErrPost (th.evalValueLang env e).run
-      (fun (v, th1) =>
-        iwp_itree (lang_iHandler T H_conc LeakPost) NoErrPost
-          (SpecList.mapStateM es th1 fun arg t => t.evalValueLang env arg).run
-          (fun (vs, th2) => Φ (v :: vs, th2))) ⊢
-      iwp_itree (lang_iHandler T H_conc LeakPost) TermPost
-        (SpecList.mapStateM (e :: es) th fun arg t => t.evalValueLang env arg).run Φ := by
+    WPi (embedLangStep tid (th.evalValueLang env e).run) @>
+      langH T SpawnOblig NoErrPost; Ms
+      {{ fun (v, th1) =>
+        WPi (embedLangStep tid
+          (SpecList.mapStateM es th1 fun arg t => t.evalValueLang env arg).run) @>
+          langH T SpawnOblig NoErrPost; Ms
+          {{ fun (vs, th2) => Φ (v :: vs, th2) }} }} ⊢
+      WPi (embedLangStep tid
+        (SpecList.mapStateM (e :: es) th fun arg t => t.evalValueLang env arg).run) @>
+        langH T SpawnOblig TermPost; Ms {{ Φ }} := by
   have hcons : SpecList.mapStateM (e :: es) th (fun arg t => t.evalValueLang env arg) = (do
       let (b, s1) ← th.evalValueLang env e
       let (bs, s2) ← SpecList.mapStateM es s1 fun arg t => t.evalValueLang env arg
       Pure.pure (b :: bs, s2)) := rfl
   rw [hcons]
   iintro H1
-  iapply (iwp_itree_noErr_bind (lang_iHandler T H_conc LeakPost) TermPost)
-  iapply iwp_itree_mono $$ H1
-  intro (v, th1); iintro H2
-  iapply (iwp_itree_noErr_bind (lang_iHandler T H_conc LeakPost) TermPost)
-  iapply iwp_itree_mono $$ H2
-  intro (vs, th2); iintro Hφ
-  dsimp only [ExceptT.run, ExceptT.mk, ITree.pure, Pure.pure, ExceptT.pure, iwp_itree]
-  imodintro; iexact Hφ
+  iapply (wpi_lang_noErr_bind SpawnOblig TermPost tid Ms Ms Ms)
+  iapply wpi_wand $$ H1
+  iintro %res1 H2
+  rcases res1 with ⟨v, th1⟩
+  iapply (wpi_lang_noErr_bind SpawnOblig TermPost tid Ms Ms Ms)
+  iapply wpi_wand $$ H2
+  iintro %res2 Hφ
+  rcases res2 with ⟨vs, th2⟩
+  rw [embedLangStep_pure]
+  iapply wpi_pure; iexact Hφ
 
 private theorem eu_unit_wf (prog : Program) : unitTy.Wf X86_64 prog := by
   unfold Ty.Wf unitTy Ty.checkWf; rfl
@@ -647,9 +649,10 @@ private theorem eu_enum_some_acc_payload {GF : BundledGFunctors} [BasicMemGS X86
     iexact Hgnil
 
 private theorem eu_storageDead_of_place_pts_uninit
-    {hlc : HasLC} {GF : BundledGFunctors} [InvGS_gen hlc GF] [BasicMemGS X86_64 GF] [OutputGS GF]
-    (H_conc : iHandler (ConcSig (BasicMem X86_64)) GF)
-    (TermPost : TerminationInfo → IProp GF) {LeakPost : IProp GF}
+    {hlc : HasLC} {GF : BundledGFunctors}
+    [InvGS_gen hlc GF] [BasicMemGS X86_64 GF] [OutputGS GF] [ThreadStatusGS GF] [ParLockGS GF]
+    (SpawnOblig : ThreadId → Thread (BasicMem X86_64) → IProp GF)
+    (TermPost : TerminationInfo → IProp GF) (tid : ThreadId) {Ms : CoPset}
     (env : GlobalEnv (BasicMem X86_64)) (fr : StackFrame (BasicMem X86_64))
     (loc : LocalName) (ty : Ty) (ptr : euPtr)
     (locals' : SpecMap LocalName euPtr)
@@ -661,9 +664,10 @@ private theorem eu_storageDead_of_place_pts_uninit
     alloc_info (T := X86_64) id .Stack ptr.addr sz al ∗
       alloc_alive (T := X86_64) id .Stack sz (.own 1) ∗
       place_pts_uninit X86_64 env (euPlace ptr) (.own 1) ty ⊢
-      iwp_itree (lang_iHandler X86_64 H_conc LeakPost) TermPost
-        (({ stack := [fr], state := .Enabled, unwind_payloads := [] } : Thread (BasicMem X86_64)).evalStatementLang env (.StorageDead loc)).run
-        (fun th' => iprop(⌜th' = { stack := [{ fr with locals := locals' }], state := .Enabled, unwind_payloads := [] }⌝)) := by
+      WPi (embedLangStep tid
+        (({ stack := [fr], state := .Enabled, unwind_payloads := [] } : Thread (BasicMem X86_64)).evalStatementLang env (.StorageDead loc)).run) @>
+        langH X86_64 SpawnOblig TermPost; Ms
+        {{ th', ⌜th' = { stack := [{ fr with locals := locals' }], state := .Enabled, unwind_payloads := [] }⌝ }} := by
   iintro ⟨#Hinfo, Halive, Hu⟩
   icases (show place_pts_uninit X86_64 env (euPlace ptr) (.own 1) ty ⊢@{IProp GF}
       iprop(∃ bs, place_pts_raw X86_64 env (euPlace ptr) (.own 1) bs ty) from by
@@ -697,19 +701,20 @@ private theorem eu_storageDead_of_place_pts_uninit
   subst hoff0
   have hlay_ret : ty.layout X86_64 = .ret (.Sized sz al) :=
     Ty.layout_eq_ret_of_layout? X86_64 ty (.Sized sz al) hlay
-  ihave Hsd := iwp_evalStatement_storageDead H_conc TermPost (LeakPost := LeakPost)
+  ihave Hsd := iwp_evalStatement_storageDead SpawnOblig TermPost tid (Ms := Ms)
     { stack := [fr], state := .Enabled, unwind_payloads := [] }
     env [] fr loc ty sz al ptr locals' id bs rfl hfty hlay_ret hrem hprov hlen' $$ [Hinfo Halive Hsl]
   · isplitr; · iexact Hinfo
     isplitl [Halive]; · iexact Halive
     iexact Hsl
-  iapply iwp_itree_mono $$ Hsd
-  intro th'; iintro %hth; ipureintro; simpa using hth
+  iapply wpi_wand $$ Hsd
+  iintro %th' %hth; ipureintro; simpa using hth
 
 private theorem eu_storageDead_of_place_pts
-    {hlc : HasLC} {GF : BundledGFunctors} [InvGS_gen hlc GF] [BasicMemGS X86_64 GF] [OutputGS GF]
-    (H_conc : iHandler (ConcSig (BasicMem X86_64)) GF)
-    (TermPost : TerminationInfo → IProp GF) {LeakPost : IProp GF}
+    {hlc : HasLC} {GF : BundledGFunctors}
+    [InvGS_gen hlc GF] [BasicMemGS X86_64 GF] [OutputGS GF] [ThreadStatusGS GF] [ParLockGS GF]
+    (SpawnOblig : ThreadId → Thread (BasicMem X86_64) → IProp GF)
+    (TermPost : TerminationInfo → IProp GF) (tid : ThreadId) {Ms : CoPset}
     (env : GlobalEnv (BasicMem X86_64)) (fr : StackFrame (BasicMem X86_64))
     (loc : LocalName) (ty : Ty) (ptr : euPtr) (v : Value (BasicProvenance Unit))
     (locals' : SpecMap LocalName euPtr)
@@ -721,11 +726,12 @@ private theorem eu_storageDead_of_place_pts
     alloc_info (T := X86_64) id .Stack ptr.addr sz al ∗
       alloc_alive (T := X86_64) id .Stack sz (.own 1) ∗
       place_pts X86_64 env (euPlace ptr) (.own 1) v ty ⊢
-      iwp_itree (lang_iHandler X86_64 H_conc LeakPost) TermPost
-        (({ stack := [fr], state := .Enabled, unwind_payloads := [] } : Thread (BasicMem X86_64)).evalStatementLang env (.StorageDead loc)).run
-        (fun th' => iprop(⌜th' = { stack := [{ fr with locals := locals' }], state := .Enabled, unwind_payloads := [] }⌝)) := by
+      WPi (embedLangStep tid
+        (({ stack := [fr], state := .Enabled, unwind_payloads := [] } : Thread (BasicMem X86_64)).evalStatementLang env (.StorageDead loc)).run) @>
+        langH X86_64 SpawnOblig TermPost; Ms
+        {{ th', ⌜th' = { stack := [{ fr with locals := locals' }], state := .Enabled, unwind_payloads := [] }⌝ }} := by
   iintro ⟨#Hinfo, Halive, Hpts⟩
-  iapply (eu_storageDead_of_place_pts_uninit H_conc TermPost env fr loc ty ptr locals' id sz al hfty hlay hrem hprov)
+  iapply (eu_storageDead_of_place_pts_uninit SpawnOblig TermPost tid env fr loc ty ptr locals' id sz al hfty hlay hrem hprov)
   isplitr; · iexact Hinfo
   isplitl [Halive]; · iexact Halive
   iapply (eu_place_pts_to_uninit env) $$ Hpts
@@ -806,24 +812,26 @@ private theorem eu_slice_to_place_pts_uninit {GF : BundledGFunctors} [BasicMemGS
   iexact Hsl
 
 private theorem eu_evalPlace_downcast_opt_field
-    {hlc : HasLC} {GF : BundledGFunctors} [InvGS_gen hlc GF] [BasicMemGS X86_64 GF] [OutputGS GF]
-    (H_conc : iHandler (ConcSig (BasicMem X86_64)) GF) (TermPost : TerminationInfo → IProp GF)
-    {LeakPost : IProp GF} (env : GlobalEnv (BasicMem X86_64))
+    {hlc : HasLC} {GF : BundledGFunctors}
+    [InvGS_gen hlc GF] [BasicMemGS X86_64 GF] [OutputGS GF] [ThreadStatusGS GF] [ParLockGS GF]
+    (SpawnOblig : ThreadId → Thread (BasicMem X86_64) → IProp GF)
+    (TermPost : TerminationInfo → IProp GF) (tid : ThreadId) {Ms : CoPset}
+    (env : GlobalEnv (BasicMem X86_64))
     (fr : StackFrame (BasicMem X86_64)) (optPtr : euPtr) (dq : DFrac)
     (hloc : fr.locals.get euOpt = some optPtr)
     (hlty : fr.func.locals.get euOpt = some euOptionI32Ty)
     (hinb4 : SpecInt.inBounds (optPtr.addr + 4) .Unsigned (Target.ptrSize X86_64) = true) :
     let th : Thread (BasicMem X86_64) := { stack := [fr], state := .Enabled, unwind_payloads := [] }
     ptr_inbounds_alive X86_64 optPtr 4 dq ⊢
-      iwp_itree (lang_iHandler X86_64 H_conc LeakPost) TermPost
-        (th.evalPlaceLang env (.Field (.Downcast (.Local euOpt) 1) 0)).run
-        (fun res => iprop(⌜res = ((euPlace (euOff4 optPtr), euI32Ty), th)⌝ ∗
-          ptr_inbounds_alive X86_64 optPtr 4 dq)) := by
+      WPi (embedLangStep tid (th.evalPlaceLang env (.Field (.Downcast (.Local euOpt) 1) 0)).run) @>
+        langH X86_64 SpawnOblig TermPost; Ms
+        {{ res, ⌜res = ((euPlace (euOff4 optPtr), euI32Ty), th)⌝ ∗
+          ptr_inbounds_alive X86_64 optPtr 4 dq }} := by
   intro th
-  refine iwp_evalPlace_field H_conc TermPost th env (.Downcast (.Local euOpt) 1) 0 _ _ ?_
-  refine iwp_evalPlace_downcast H_conc NoErrPost th env (.Local euOpt) 1 _ _ ?_
+  refine iwp_evalPlace_field SpawnOblig TermPost tid th env (.Downcast (.Local euOpt) 1) 0 _ _ ?_
+  refine iwp_evalPlace_downcast SpawnOblig NoErrPost tid th env (.Local euOpt) 1 _ _ ?_
   iintro Hpib
-  iapply (eu_iwp_wand_emp (iwp_evalPlace_local H_conc NoErrPost (LeakPost := LeakPost)
+  iapply (eu_iwp_wand_emp (iwp_evalPlace_local SpawnOblig NoErrPost tid (Ms := Ms)
     th env euOpt fr euOptionI32Ty optPtr rfl hlty hloc)) $$ [Hpib]
   iintro %res %hr
   rcases res with ⟨⟨pl, ty⟩, th1⟩
@@ -844,22 +852,24 @@ private theorem eu_evalPlace_downcast_opt_field
   dsimp only [ThinPointer.widen, Size.bytes]; iexact Hpib'
 
 private theorem eu_evalPlace_union_mu_field0
-    {hlc : HasLC} {GF : BundledGFunctors} [InvGS_gen hlc GF] [BasicMemGS X86_64 GF] [OutputGS GF]
-    (H_conc : iHandler (ConcSig (BasicMem X86_64)) GF) (TermPost : TerminationInfo → IProp GF)
-    {LeakPost : IProp GF} (env : GlobalEnv (BasicMem X86_64))
+    {hlc : HasLC} {GF : BundledGFunctors}
+    [InvGS_gen hlc GF] [BasicMemGS X86_64 GF] [OutputGS GF] [ThreadStatusGS GF] [ParLockGS GF]
+    (SpawnOblig : ThreadId → Thread (BasicMem X86_64) → IProp GF)
+    (TermPost : TerminationInfo → IProp GF) (tid : ThreadId) {Ms : CoPset}
+    (env : GlobalEnv (BasicMem X86_64))
     (fr : StackFrame (BasicMem X86_64)) (muPtr : euPtr)
     (hloc : fr.locals.get euMu = some muPtr)
     (hlty : fr.func.locals.get euMu = some euMaybeUninitTy)
     (hinb0 : SpecInt.inBounds muPtr.addr .Unsigned (Target.ptrSize X86_64) = true) :
     let th : Thread (BasicMem X86_64) := { stack := [fr], state := .Enabled, unwind_payloads := [] }
     (emp : IProp GF) ⊢
-      iwp_itree (lang_iHandler X86_64 H_conc LeakPost) TermPost
-        (th.evalPlaceLang env (.Field (.Local euMu) 0)).run
-        (fun res => iprop(⌜res = ((euPlace muPtr, euI32Ty), th)⌝)) := by
+      WPi (embedLangStep tid (th.evalPlaceLang env (.Field (.Local euMu) 0)).run) @>
+        langH X86_64 SpawnOblig TermPost; Ms
+        {{ res, ⌜res = ((euPlace muPtr, euI32Ty), th)⌝ }} := by
   intro th
-  refine iwp_evalPlace_field_union H_conc TermPost th env (.Local euMu) 0 _ _ ?_
+  refine iwp_evalPlace_field_union SpawnOblig TermPost tid th env (.Local euMu) 0 _ _ ?_
   iintro _
-  iapply (eu_iwp_wand_emp (iwp_evalPlace_local H_conc NoErrPost (LeakPost := LeakPost)
+  iapply (eu_iwp_wand_emp (iwp_evalPlace_local SpawnOblig NoErrPost tid (Ms := Ms)
     th env euMu fr euMaybeUninitTy muPtr rfl hlty hloc))
   iintro %res %hr
   rcases res with ⟨⟨pl, ty⟩, th1⟩
@@ -881,12 +891,11 @@ end EnumUnionHelpers
 
 section EnumUnionProof
 
-private noncomputable abbrev euParH
-    [InvGS_gen .hasNoLC MiniRustParGF] [BasicMemGS X86_64 MiniRustParGF] [OutputGS MiniRustParGF]
+private noncomputable abbrev euSpawn
+    [InvGS MiniRustParGF] [BasicMemGS X86_64 MiniRustParGF] [OutputGS MiniRustParGF]
     [ThreadStatusGS MiniRustParGF] [ParLockGS MiniRustParGF]
-    (env : GlobalEnv (BasicMem X86_64)) : iHandler (ConcSig (BasicMem X86_64)) MiniRustParGF :=
-  parConcHandler X86_64 env (enumUnionTermPost (GF := MiniRustParGF) .MemoryLeak)
-    (enumUnionTermPost (GF := MiniRustParGF)) 0
+    (env : GlobalEnv (BasicMem X86_64)) : ThreadId → Thread (BasicMem X86_64) → IProp MiniRustParGF :=
+  threadWP env (enumUnionTermPost (GF := MiniRustParGF))
 
 private abbrev euMainFrame (locs : SpecMap LocalName euPtr) (bb : BbName) (idx : Int) :
     StackFrame (BasicMem X86_64) :=
@@ -917,7 +926,7 @@ private def euLocs6 (retPtr muPtr tmpPtr optPtr discrPtr condPtr : euPtr) : Spec
 /-- Verification of `bb2 → bb3 → Exit`: prints `"42\n"`, cleans up all non-return locals
 via `StorageDead`, and exits cleanly with `MachineStop`. -/
 private theorem eu_bb2_to_exit
-    [InvGS_gen .hasNoLC MiniRustParGF] [BasicMemGS X86_64 MiniRustParGF] [OutputGS MiniRustParGF]
+    [InvGS MiniRustParGF] [BasicMemGS X86_64 MiniRustParGF] [OutputGS MiniRustParGF]
     [ThreadStatusGS MiniRustParGF] [ParLockGS MiniRustParGF]
     (env : GlobalEnv (BasicMem X86_64))
     (retPtr muPtr tmpPtr optPtr discrPtr condPtr : euPtr)
@@ -947,38 +956,36 @@ private theorem eu_bb2_to_exit
       place_pts X86_64 env (euPlace condPtr) (.own 1) (.Bool true) .Bool ∗
       output_is .Stdout "" ∗
       output_is .Stderr "" ⊢@{IProp MiniRustParGF}
-      par_thread_steps env (basicMem_iHandler X86_64 (enumUnionTermPost .MemoryLeak)) enumUnionTermPost 0
-        (euMainTh locs (euBb 2) 0) := by
+      threadWP env enumUnionTermPost 0 (euMainTh locs (euBb 2) 0) := by
   intro locs
   iintro ⟨#HmuI, HmuA, #HtmpI, HtmpA, #HoptI, HoptPib, #HdiscrI, HdiscrA, #HcondI, HcondA,
     Hrp, HmuP, HtmpP, HoptP, HdiscrP, HcondP, Hout, Herr⟩
   -- `bb2`, terminator: `PrintStdout [Load euTmp]` → `"42\n"`, jumps to `bb3`
   dsimp only [euMainTh]
   iapply (eu_par_step_fold env)
-  iapply (iwp_stepLang_terminator_singleton (euParH env) enumUnionTermPost
-    (LeakPost := enumUnionTermPost .MemoryLeak)
+  iapply (iwp_stepLang_terminator_singleton (euSpawn env) enumUnionTermPost 0
     (euMainFrame locs (euBb 2) 0) .Enabled [] env _ rfl rfl _ _ .rfl)
   dsimp only [euBb2Block]
-  iapply (iwp_evalTerminator_intrinsic eu_widePtrWf (euParH env) enumUnionTermPost
-    (LeakPost := enumUnionTermPost .MemoryLeak) _ env _ _ _ _ _ _ .rfl)
-  iapply (eu_iwp_wand_emp (iwp_evalPlace_local (euParH env) NoErrPost
-    (LeakPost := enumUnionTermPost .MemoryLeak) (euMainTh locs (euBb 2) 0)
+  iapply (iwp_evalTerminator_intrinsic eu_widePtrWf (euSpawn env) enumUnionTermPost 0
+    _ env _ _ _ _ _ _ .rfl)
+  iapply (eu_iwp_wand_emp (iwp_evalPlace_local (euSpawn env) NoErrPost 0
+    (euMainTh locs (euBb 2) 0)
     env euRet (euMainFrame locs (euBb 2) 0) unitTy retPtr rfl rfl rfl))
   iintro %res %hr
   rcases res with ⟨⟨rpl, rty⟩, th1⟩
   injection hr with hpt hth1; injection hpt with hrpl hrty; subst hrpl hrty hth1; dsimp only
-  iapply (eu_mapStateM_cons (euParH env) NoErrPost (LeakPost := enumUnionTermPost .MemoryLeak) env)
-  iapply (eu_iwp_wand_of (iwp_evalValue_load_local_noSafePtrs (euParH env) NoErrPost
-    (LeakPost := enumUnionTermPost .MemoryLeak) (euMainTh locs (euBb 2) 0)
+  iapply (eu_mapStateM_cons (euSpawn env) NoErrPost 0 env)
+  iapply (eu_iwp_wand_of (iwp_evalValue_load_local_noSafePtrs (euSpawn env) NoErrPost 0
+    (euMainTh locs (euBb 2) 0)
     env (euMainFrame locs (euBb 2) 0) euTmp euI32Ty tmpPtr (.own 1) (.Int 42)
     rfl rfl rfl (eu_i32_wf env.prog) eu_i32_noSafe)) $$ HtmpP
   iintro %res ⟨%ha0, HtmpP⟩
   rcases res with ⟨a0, th2⟩
   injection ha0 with ha0 hth2; subst ha0 hth2; dsimp only
-  iapply (eu_mapStateM_nil (euParH env) NoErrPost (LeakPost := enumUnionTermPost .MemoryLeak) env)
+  iapply (eu_mapStateM_nil (euSpawn env) NoErrPost 0 env)
   dsimp only
-  iapply (eu_iwp_wand_of (iwp_evalIntrinsic_printStdout (euParH env) NoErrPost
-    (LeakPost := enumUnionTermPost .MemoryLeak) (euMainTh locs (euBb 2) 0)
+  iapply (eu_iwp_wand_of (iwp_evalIntrinsic_printStdout (euSpawn env) NoErrPost 0
+    (euMainTh locs (euBb 2) 0)
     env [(.Int 42, euI32Ty)]
     (fun p hp => by simp at hp; subst hp; exact Or.inl ⟨42, rfl⟩) "")) $$ [Hout]
   · rw [hstdout]; iexact Hout
@@ -992,7 +999,6 @@ private theorem eu_bb2_to_exit
   isplitl [Hrp]; · iapply (eu_place_pts_to_uninit env) $$ Hrp
   iintro Hrp
   dsimp only
-  iapply eu_step_fupd_intro
   isplitr; · ipureintro; rfl
   -- Helper for stepping `StorageDead` in `bb3` (preserving Iris context across steps)
   have hsdStep : ∀ (lcur lnext : SpecMap LocalName euPtr) (idx : Int) (loc : LocalName)
@@ -1007,18 +1013,15 @@ private theorem eu_bb2_to_exit
       (alloc_info (T := X86_64) id .Stack ptr.addr sz al ∗
         alloc_alive (T := X86_64) id .Stack sz (.own 1) ∗
         place_pts X86_64 env (euPlace ptr) (.own 1) v ty ∗
-        par_thread_steps env (basicMem_iHandler X86_64 (enumUnionTermPost .MemoryLeak)) enumUnionTermPost 0
-          (euMainTh lnext (euBb 3) (idx + 1))) ⊢@{IProp MiniRustParGF}
-      par_thread_steps env (basicMem_iHandler X86_64 (enumUnionTermPost .MemoryLeak)) enumUnionTermPost 0
-        (euMainTh lcur (euBb 3) idx) := by
+        threadWP env enumUnionTermPost 0 (euMainTh lnext (euBb 3) (idx + 1))) ⊢@{IProp MiniRustParGF}
+      threadWP env enumUnionTermPost 0 (euMainTh lcur (euBb 3) idx) := by
     intro lcur lnext idx loc ty ptr v id sz al hne hstmt hfty hlay hrem hprov
     iintro ⟨#Hi, Ha, Hp, Hnext⟩
     iapply (eu_par_step_fold env)
-    iapply (iwp_stepLang_stmt_singleton (euParH env) enumUnionTermPost
-      (LeakPost := enumUnionTermPost .MemoryLeak)
+    iapply (iwp_stepLang_stmt_singleton (euSpawn env) enumUnionTermPost 0
       (euMainFrame lcur (euBb 3) idx) .Enabled [] env _ (.StorageDead loc) rfl hne hstmt _ _ .rfl)
-    iapply (eu_iwp_wand_of (eu_storageDead_of_place_pts (euParH env) NoErrPost
-      (LeakPost := enumUnionTermPost .MemoryLeak) env (euMainFrame lcur (euBb 3) idx)
+    iapply (eu_iwp_wand_of (eu_storageDead_of_place_pts (euSpawn env) NoErrPost 0
+      env (euMainFrame lcur (euBb 3) idx)
       loc ty ptr v lnext id sz al hfty hlay hrem hprov)) $$ [Ha Hp]
     · isplitr; · iexact Hi
       isplitl [Ha]; · iexact Ha
@@ -1027,7 +1030,6 @@ private theorem eu_bb2_to_exit
     iexists [], { euMainFrame lcur (euBb 3) idx with locals := lnext }
     isplitr; · ipureintro; rfl
     dsimp only [List.nil_append]
-    iapply eu_step_fupd_intro
     isplitr; · ipureintro; rfl
     iexact Hnext
   -- Step `StorageDead euCond`, `euDiscr`, `euOpt`, `euTmp`, `euMu`
@@ -1074,25 +1076,24 @@ private theorem eu_bb2_to_exit
   isplitl [HmuP]; · iexact HmuP
   rw [show (4 : Int) + 1 = 5 from rfl]
   iapply (eu_par_step_fold env)
-  iapply (iwp_stepLang_terminator_singleton (euParH env) enumUnionTermPost
-    (LeakPost := enumUnionTermPost .MemoryLeak)
+  iapply (iwp_stepLang_terminator_singleton (euSpawn env) enumUnionTermPost 0
     (euMainFrame (euLocs1 retPtr) (euBb 3) 5) .Enabled [] env _ rfl rfl _ _ .rfl)
   dsimp only [euBb3Block]
   unfold Thread.evalTerminatorLang; dsimp only
-  iapply (iwp_itree_noErr_bind (lang_iHandler X86_64 (euParH env) (enumUnionTermPost .MemoryLeak)) enumUnionTermPost)
-  iapply (eu_iwp_wand_emp (iwp_evalPlace_local (euParH env) NoErrPost
-    (LeakPost := enumUnionTermPost .MemoryLeak) (euMainTh (euLocs1 retPtr) (euBb 3) 5)
+  iapply (wpi_lang_noErr_bind (euSpawn env) enumUnionTermPost 0 ⊤ ⊤ ⊤)
+  iapply (eu_iwp_wand_emp (iwp_evalPlace_local (euSpawn env) NoErrPost 0
+    (euMainTh (euLocs1 retPtr) (euBb 3) 5)
     env euRet (euMainFrame (euLocs1 retPtr) (euBb 3) 5) unitTy retPtr rfl rfl rfl))
   iintro %res %hr_ex
   rcases res with ⟨⟨rpl_ex, rty_ex⟩, th_ex⟩
   injection hr_ex with hpt_ex hth_ex; injection hpt_ex with hrpl_ex hrty_ex
   subst hrpl_ex hrty_ex hth_ex; dsimp only
-  iapply (iwp_itree_noErr_bind (lang_iHandler X86_64 (euParH env) (enumUnionTermPost .MemoryLeak)) enumUnionTermPost)
-  iapply (eu_mapStateM_nil (euParH env) NoErrPost (LeakPost := enumUnionTermPost .MemoryLeak) env)
+  iapply (wpi_lang_noErr_bind (euSpawn env) enumUnionTermPost 0 ⊤ ⊤ ⊤)
+  iapply (eu_mapStateM_nil (euSpawn env) NoErrPost 0 env)
   dsimp only
-  iapply (iwp_itree_bind (lang_iHandler X86_64 (euParH env) (enumUnionTermPost .MemoryLeak)) enumUnionTermPost)
-  iapply (iwp_evalIntrinsic_exit (euParH env) enumUnionTermPost
-    (LeakPost := enumUnionTermPost .MemoryLeak) _ env [] unitTy)
+  rw [embedLangStep_bind]
+  iapply (wpi_bind (A := Value (BasicProvenance Unit) × Thread (BasicMem X86_64)))
+  iapply (iwp_evalIntrinsic_exit (euSpawn env) enumUnionTermPost 0 _ env [] unitTy)
   unfold enumUnionTermPost
   isplit
   · isplitl [Hout']; · iexact Hout'
@@ -1103,7 +1104,7 @@ private theorem eu_bb2_to_exit
 /-- Verification of `bb1 → bb2`: projects variant `1` via `PlaceExpr.Downcast`, reads the `i32`
 payload (`42`), checks `payload == 42` via `BinOp.Rel .Eq` + `Intrinsic.Assume`, and continues. -/
 private theorem eu_bb1_to_exit
-    [InvGS_gen .hasNoLC MiniRustParGF] [BasicMemGS X86_64 MiniRustParGF] [OutputGS MiniRustParGF]
+    [InvGS MiniRustParGF] [BasicMemGS X86_64 MiniRustParGF] [OutputGS MiniRustParGF]
     [ThreadStatusGS MiniRustParGF] [ParLockGS MiniRustParGF]
     (env : GlobalEnv (BasicMem X86_64))
     (retPtr muPtr tmpPtr optPtr discrPtr condPtr : euPtr)
@@ -1135,31 +1136,29 @@ private theorem eu_bb1_to_exit
       place_pts X86_64 env (euPlace condPtr) (.own 1) (.Bool true) .Bool ∗
       output_is .Stdout "" ∗
       output_is .Stderr "" ⊢@{IProp MiniRustParGF}
-      par_thread_steps env (basicMem_iHandler X86_64 (enumUnionTermPost .MemoryLeak)) enumUnionTermPost 0
-        (euMainTh locs (euBb 1) 0) := by
+      threadWP env enumUnionTermPost 0 (euMainTh locs (euBb 1) 0) := by
   intro locs
   iintro ⟨#HmuI, HmuA, #HtmpI, HtmpA, #HoptI, HoptPib, #HdiscrI, HdiscrA, #HcondI, HcondA,
     Hrp, HmuP, HtmpP, HoptP, HdiscrP, HcondP, Hout, Herr⟩
   -- `bb1`, stmt 0: `euTmp = Load (Field (Downcast (Local euOpt) 1) 0)`
   dsimp only [euMainTh]
   iapply (eu_par_step_fold env)
-  iapply (iwp_stepLang_stmt_singleton (euParH env) enumUnionTermPost
-    (LeakPost := enumUnionTermPost .MemoryLeak)
+  iapply (iwp_stepLang_stmt_singleton (euSpawn env) enumUnionTermPost 0
     (euMainFrame locs (euBb 1) 0) .Enabled [] env _ _ rfl rfl rfl _ _ .rfl)
-  iapply (iwp_evalStatement_assign (euParH env) NoErrPost (LeakPost := enumUnionTermPost .MemoryLeak)
+  iapply (iwp_evalStatement_assign (euSpawn env) NoErrPost 0
     _ env _ _ _ _ .rfl)
-  iapply (eu_iwp_wand_emp (iwp_evalPlace_local (euParH env) NoErrPost
-    (LeakPost := enumUnionTermPost .MemoryLeak) (euMainTh locs (euBb 1) 0)
+  iapply (eu_iwp_wand_emp (iwp_evalPlace_local (euSpawn env) NoErrPost 0
+    (euMainTh locs (euBb 1) 0)
     env euTmp (euMainFrame locs (euBb 1) 0) euI32Ty tmpPtr rfl rfl rfl))
   iintro %res %hd0
   rcases res with ⟨⟨dpl0, dty0⟩, th0⟩
   injection hd0 with hpt0 hth0; injection hpt0 with hdpl0 hdty0; subst hdpl0 hdty0 hth0; dsimp only
   icases (eu_opt_pib_8_to_4 optPtr (.own 1)) $$ HoptPib with ⟨HoptPib4, HoptPib8⟩
   icases (eu_enum_some_acc_payload env optPtr hopt_al) $$ HoptP with ⟨Hpay, HoptClose⟩
-  iapply (iwp_evalValue_load_noSafePtrs (euParH env) NoErrPost
-    (LeakPost := enumUnionTermPost .MemoryLeak) _ env _ _ _ .rfl)
-  iapply (eu_iwp_wand_of (eu_evalPlace_downcast_opt_field (euParH env) NoErrPost
-    (LeakPost := enumUnionTermPost .MemoryLeak) env (euMainFrame locs (euBb 1) 0)
+  iapply (iwp_evalValue_load_noSafePtrs (euSpawn env) NoErrPost 0
+    _ env _ _ _ .rfl)
+  iapply (eu_iwp_wand_of (eu_evalPlace_downcast_opt_field (euSpawn env) NoErrPost 0
+    env (euMainFrame locs (euBb 1) 0)
     optPtr (.own 1) rfl rfl hopt_inb4)) $$ [HoptPib4]
   · iexact HoptPib4
   iintro %res ⟨%hs0, HoptPib4'⟩
@@ -1179,33 +1178,31 @@ private theorem eu_bb1_to_exit
   isplitr; · ipureintro; rfl
   dsimp only [List.nil_append, euMainFrame]
   rw [show (0 : Int) + 1 = 1 from rfl]
-  iapply eu_step_fupd_intro
   isplitr; · ipureintro; rfl
   -- `bb1`, stmt 1: `euCond = BinOp (Rel Eq) (Load euTmp) (Constant 42)`
   iapply (eu_par_step_fold env)
-  iapply (iwp_stepLang_stmt_singleton (euParH env) enumUnionTermPost
-    (LeakPost := enumUnionTermPost .MemoryLeak)
+  iapply (iwp_stepLang_stmt_singleton (euSpawn env) enumUnionTermPost 0
     (euMainFrame locs (euBb 1) 1) .Enabled [] env _ _ rfl rfl rfl _ _ .rfl)
-  iapply (iwp_evalStatement_assign (euParH env) NoErrPost (LeakPost := enumUnionTermPost .MemoryLeak)
+  iapply (iwp_evalStatement_assign (euSpawn env) NoErrPost 0
     _ env _ _ _ _ .rfl)
-  iapply (eu_iwp_wand_emp (iwp_evalPlace_local (euParH env) NoErrPost
-    (LeakPost := enumUnionTermPost .MemoryLeak) (euMainTh locs (euBb 1) 1)
+  iapply (eu_iwp_wand_emp (iwp_evalPlace_local (euSpawn env) NoErrPost 0
+    (euMainTh locs (euBb 1) 1)
     env euCond (euMainFrame locs (euBb 1) 1) .Bool condPtr rfl rfl rfl))
   iintro %res %hd1
   rcases res with ⟨⟨dpl1, dty1⟩, th1⟩
   injection hd1 with hpt1 hth1; injection hpt1 with hdpl1 hdty1; subst hdpl1 hdty1 hth1; dsimp only
-  iapply (iwp_evalValue_binOp_rel_int (euParH env) NoErrPost
-    (LeakPost := enumUnionTermPost .MemoryLeak) _ env _ _ _ _ _ .rfl)
-  iapply (eu_iwp_wand_of (iwp_evalValue_load_local_noSafePtrs (euParH env) NoErrPost
-    (LeakPost := enumUnionTermPost .MemoryLeak) (euMainTh locs (euBb 1) 1)
+  iapply (iwp_evalValue_binOp_rel_int (euSpawn env) NoErrPost 0
+    _ env _ _ _ _ _ .rfl)
+  iapply (eu_iwp_wand_of (iwp_evalValue_load_local_noSafePtrs (euSpawn env) NoErrPost 0
+    (euMainTh locs (euBb 1) 1)
     env (euMainFrame locs (euBb 1) 1) euTmp euI32Ty tmpPtr (.own 1) (.Int 42)
     rfl rfl rfl (eu_i32_wf env.prog) eu_i32_noSafe)) $$ HtmpP'
   iintro %res ⟨%hl1, HtmpP''⟩
   rcases res with ⟨⟨lv1, lty1⟩, th_l1⟩
   injection hl1 with hlv1 hthl1; injection hlv1 with hlv1_v hlv1_t
   subst hlv1_v hlv1_t hthl1; dsimp only
-  iapply (eu_iwp_wand_emp (iwp_evalValue_constant_int (euParH env) NoErrPost
-    (LeakPost := enumUnionTermPost .MemoryLeak) (euMainTh locs (euBb 1) 1) env 42 euI32Ty))
+  iapply (eu_iwp_wand_emp (iwp_evalValue_constant_int (euSpawn env) NoErrPost 0
+    (euMainTh locs (euBb 1) 1) env 42 euI32Ty))
   iintro %res %hr1
   rcases res with ⟨⟨rv1, rty1⟩, th_r1⟩
   injection hr1 with hrv1 hthr1; injection hrv1 with hrv1_v hrv1_t
@@ -1221,35 +1218,33 @@ private theorem eu_bb1_to_exit
   isplitr; · ipureintro; rfl
   dsimp only [List.nil_append, euMainFrame]
   rw [show (1 : Int) + 1 = 2 from rfl]
-  iapply eu_step_fupd_intro
   isplitr; · ipureintro; rfl
   -- `bb1`, terminator: `Assume [Load euCond]` → `bb2`
   iapply (eu_par_step_fold env)
-  iapply (iwp_stepLang_terminator_singleton (euParH env) enumUnionTermPost
-    (LeakPost := enumUnionTermPost .MemoryLeak)
+  iapply (iwp_stepLang_terminator_singleton (euSpawn env) enumUnionTermPost 0
     (euMainFrame locs (euBb 1) 2) .Enabled [] env _ rfl rfl _ _ .rfl)
   dsimp only [euBb1Block]
-  iapply (iwp_evalTerminator_intrinsic eu_widePtrWf (euParH env) enumUnionTermPost
-    (LeakPost := enumUnionTermPost .MemoryLeak) _ env _ _ _ _ _ _ .rfl)
-  iapply (eu_iwp_wand_emp (iwp_evalPlace_local (euParH env) NoErrPost
-    (LeakPost := enumUnionTermPost .MemoryLeak) (euMainTh locs (euBb 1) 2)
+  iapply (iwp_evalTerminator_intrinsic eu_widePtrWf (euSpawn env) enumUnionTermPost 0
+    _ env _ _ _ _ _ _ .rfl)
+  iapply (eu_iwp_wand_emp (iwp_evalPlace_local (euSpawn env) NoErrPost 0
+    (euMainTh locs (euBb 1) 2)
     env euRet (euMainFrame locs (euBb 1) 2) unitTy retPtr rfl rfl rfl))
   iintro %res %hr_a
   rcases res with ⟨⟨rpl_a, rty_a⟩, th_a0⟩
   injection hr_a with hpt_a hth_a0; injection hpt_a with hrpl_a hrty_a
   subst hrpl_a hrty_a hth_a0; dsimp only
-  iapply (eu_mapStateM_cons (euParH env) NoErrPost (LeakPost := enumUnionTermPost .MemoryLeak) env)
-  iapply (eu_iwp_wand_of (iwp_evalValue_load_local_noSafePtrs (euParH env) NoErrPost
-    (LeakPost := enumUnionTermPost .MemoryLeak) (euMainTh locs (euBb 1) 2)
+  iapply (eu_mapStateM_cons (euSpawn env) NoErrPost 0 env)
+  iapply (eu_iwp_wand_of (iwp_evalValue_load_local_noSafePtrs (euSpawn env) NoErrPost 0
+    (euMainTh locs (euBb 1) 2)
     env (euMainFrame locs (euBb 1) 2) euCond .Bool condPtr (.own 1) (.Bool true)
     rfl rfl rfl (eu_bool_wf env.prog) eu_bool_noSafe)) $$ HcondP'
   iintro %res ⟨%ha_c, HcondP''⟩
   rcases res with ⟨ac, th_a1⟩
   injection ha_c with hac hth_a1; subst hac hth_a1; dsimp only
-  iapply (eu_mapStateM_nil (euParH env) NoErrPost (LeakPost := enumUnionTermPost .MemoryLeak) env)
+  iapply (eu_mapStateM_nil (euSpawn env) NoErrPost 0 env)
   dsimp only
-  iapply (eu_iwp_wand_of (iwp_evalIntrinsic_assume_bool (euParH env) NoErrPost
-    (LeakPost := enumUnionTermPost .MemoryLeak) (euMainTh locs (euBb 1) 2) env true .Bool))
+  iapply (eu_iwp_wand_of (iwp_evalIntrinsic_assume_bool (euSpawn env) NoErrPost 0
+    (euMainTh locs (euBb 1) 2) env true .Bool))
   · ipureintro; rfl
   iintro %res %hres_a
   rcases res with ⟨av, th_a2⟩
@@ -1260,7 +1255,6 @@ private theorem eu_bb1_to_exit
   isplitl [Hrp]; · iapply (eu_place_pts_to_uninit env) $$ Hrp
   iintro Hrp'
   rw [show (Value.Tuple [] : Value (BasicProvenance Unit)) = unitValue from rfl] at *
-  iapply eu_step_fupd_intro
   isplitr; · ipureintro; rfl
   iapply (eu_bb2_to_exit env retPtr muPtr tmpPtr optPtr discrPtr condPtr
     muId tmpId optId discrId condId hmu_prov htmp_prov hopt_prov hdiscr_prov hcond_prov hstdout)
@@ -1288,15 +1282,14 @@ private theorem eu_bb1_to_exit
 `Statement.SetDiscriminant` (recombine into typed `place_pts`), `ValueExpr.GetDiscriminant`,
 and `BinOp.Rel .Eq` + `Intrinsic.Assume` (`discr == 1`). -/
 private theorem eu_bb0_to_exit
-    [InvGS_gen .hasNoLC MiniRustParGF] [BasicMemGS X86_64 MiniRustParGF] [OutputGS MiniRustParGF]
+    [InvGS MiniRustParGF] [BasicMemGS X86_64 MiniRustParGF] [OutputGS MiniRustParGF]
     [ThreadStatusGS MiniRustParGF] [ParLockGS MiniRustParGF]
     (env : GlobalEnv (BasicMem X86_64)) (retPtr : euPtr)
     (hstdout : env.stdout = .Stdout) :
     place_pts X86_64 env (euPlace retPtr) (.own 1) unitValue unitTy ∗
       output_is .Stdout "" ∗
       output_is .Stderr "" ⊢@{IProp MiniRustParGF}
-      par_thread_steps env (basicMem_iHandler X86_64 (enumUnionTermPost .MemoryLeak)) enumUnionTermPost 0
-        (euMainTh (euLocs1 retPtr) (euBb 0) 0) := by
+      threadWP env enumUnionTermPost 0 (euMainTh (euLocs1 retPtr) (euBb 0) 0) := by
   -- Helper for stepping `StorageLive` in `bb0` (preserving Iris context via wand)
   have hstepSL : ∀ (lcur : SpecMap LocalName euPtr) (idx : Int) (loc : LocalName)
       (ty : Ty) (sz : Size) (al : Align)
@@ -1313,18 +1306,16 @@ private theorem eu_bb0_to_exit
         alloc_info (T := X86_64) (GF := MiniRustParGF) id .Stack ptr.addr sz al -∗
         alloc_alive (T := X86_64) id .Stack sz (.own 1) -∗
         alloc_slice_pts (T := X86_64) id ⟨0⟩ (.own 1) (List.replicate sz.bytesNat .Uninit) -∗
-        par_thread_steps env (basicMem_iHandler X86_64 (enumUnionTermPost .MemoryLeak)) enumUnionTermPost 0
+        threadWP env enumUnionTermPost 0
           (euMainTh (lcur.insertOnly loc ptr) (euBb 0) (idx + 1))) ⊢@{IProp MiniRustParGF}
-        par_thread_steps env (basicMem_iHandler X86_64 (enumUnionTermPost .MemoryLeak)) enumUnionTermPost 0
-          (euMainTh lcur (euBb 0) idx) := by
+        threadWP env enumUnionTermPost 0 (euMainTh lcur (euBb 0) idx) := by
     intro lcur idx loc ty sz al hne hstmt hfty hlay hrem hsz
     iintro Hnext
     iapply (eu_par_step_fold env)
-    iapply (iwp_stepLang_stmt_singleton (euParH env) enumUnionTermPost
-      (LeakPost := enumUnionTermPost .MemoryLeak)
+    iapply (iwp_stepLang_stmt_singleton (euSpawn env) enumUnionTermPost 0
       (euMainFrame lcur (euBb 0) idx) .Enabled [] env _ (.StorageLive loc) rfl hne hstmt _ _ .rfl)
-    iapply (eu_iwp_wand_emp (iwp_evalStatement_storageLive (euParH env) NoErrPost
-      (LeakPost := enumUnionTermPost .MemoryLeak) (euMainTh lcur (euBb 0) idx)
+    iapply (eu_iwp_wand_emp (iwp_evalStatement_storageLive (euSpawn env) NoErrPost 0
+      (euMainTh lcur (euBb 0) idx)
       env [] (euMainFrame lcur (euBb 0) idx) loc ty sz al lcur rfl hfty hlay hrem hsz))
     iintro %th1 ⟨%id, %addr, ⟨%hpos, %hal, %hinb, %hth1⟩, #Hi, Ha, Hsl⟩
     subst hth1
@@ -1332,7 +1323,6 @@ private theorem eu_bb0_to_exit
     iexists [], { euMainFrame lcur (euBb 0) idx with locals := lcur.insertOnly loc ptr }
     isplitr; · ipureintro; rfl
     dsimp only [List.nil_append]
-    iapply eu_step_fupd_intro
     isplitr; · ipureintro; rfl
     iapply Hnext $$ %id %ptr [] Hi Ha Hsl
     ipureintro; exact ⟨hpos, hal, rfl, hinb⟩
@@ -1347,24 +1337,23 @@ private theorem eu_bb0_to_exit
   rw [show (0 : Int) + 1 = 1 from rfl]
   -- Stmt 1: `euMu = ValueExpr.Union 0 (Constant 0 i32) MaybeUninit<i32>`
   iapply (eu_par_step_fold env)
-  iapply (iwp_stepLang_stmt_singleton (euParH env) enumUnionTermPost
-    (LeakPost := enumUnionTermPost .MemoryLeak)
+  iapply (iwp_stepLang_stmt_singleton (euSpawn env) enumUnionTermPost 0
     (euMainFrame (euLocs2 retPtr muPtr) (euBb 0) 1) .Enabled [] env _ _ rfl rfl rfl _ _ .rfl)
-  iapply (iwp_evalStatement_assign (euParH env) NoErrPost (LeakPost := enumUnionTermPost .MemoryLeak)
+  iapply (iwp_evalStatement_assign (euSpawn env) NoErrPost 0
     _ env _ _ _ _ .rfl)
-  iapply (eu_iwp_wand_emp (iwp_evalPlace_local (euParH env) NoErrPost
-    (LeakPost := enumUnionTermPost .MemoryLeak) (euMainTh (euLocs2 retPtr muPtr) (euBb 0) 1)
+  iapply (eu_iwp_wand_emp (iwp_evalPlace_local (euSpawn env) NoErrPost 0
+    (euMainTh (euLocs2 retPtr muPtr) (euBb 0) 1)
     env euMu (euMainFrame (euLocs2 retPtr muPtr) (euBb 0) 1) euMaybeUninitTy muPtr rfl rfl rfl))
   iintro %res %hs1_d
   rcases res with ⟨⟨dpl1, dty1⟩, th1_d⟩
   injection hs1_d with hpt1 hth1_d; injection hpt1 with hdpl1 hdty1; subst hdpl1 hdty1 hth1_d; dsimp only
   dsimp only [euMaybeUninitTy]
-  iapply (iwp_evalValue_union_maybeUninit eu_widePtrWf (euParH env) NoErrPost
-    (LeakPost := enumUnionTermPost .MemoryLeak) (euMainTh (euLocs2 retPtr muPtr) (euBb 0) 1)
+  iapply (iwp_evalValue_union_maybeUninit eu_widePtrWf (euSpawn env) NoErrPost 0
+    (euMainTh (euLocs2 retPtr muPtr) (euBb 0) 1)
     env 0 (.Constant (.Int 0) euI32Ty) [(Size.ZERO, euI32Ty), (Size.ZERO, unitTy)] euSz4 euAl4
     euI32Ty euAl4 (euMaybeUninitTy_wf env.prog) (by decide) rfl rfl _ _ .rfl)
-  iapply (eu_iwp_wand_emp (iwp_evalValue_constant_int (euParH env) NoErrPost
-    (LeakPost := enumUnionTermPost .MemoryLeak) (euMainTh (euLocs2 retPtr muPtr) (euBb 0) 1) env 0 euI32Ty))
+  iapply (eu_iwp_wand_emp (iwp_evalValue_constant_int (euSpawn env) NoErrPost 0
+    (euMainTh (euLocs2 retPtr muPtr) (euBb 0) 1) env 0 euI32Ty))
   iintro %res %hs1_v
   rcases res with ⟨⟨v1, vt1⟩, th1_v⟩
   injection hs1_v with hvt1 hth1_v; injection hvt1 with hv1 hvt1_t; subst hv1 hvt1_t hth1_v; dsimp only
@@ -1380,7 +1369,6 @@ private theorem eu_bb0_to_exit
   isplitr; · ipureintro; rfl
   dsimp only [List.nil_append]
   rw [show (1 : Int) + 1 = 2 from rfl]
-  iapply eu_step_fupd_intro
   isplitr; · ipureintro; rfl
   -- Stmt 2: `euMu.0 = 42 : i32` (using `PlaceExpr.Field` on union + `place_pts_maybeUninit_*`)
   have hmu_inb0 : SpecInt.inBounds muPtr.addr .Unsigned (Target.ptrSize X86_64) = true :=
@@ -1390,19 +1378,18 @@ private theorem eu_bb0_to_exit
       euI32Ty euAl4 [(Size.ZERO, euI32Ty), (Size.ZERO, unitTy)] euSz4 euAl4 rfl hmu_al)
     iapply (eu_place_pts_to_uninit env) $$ HmuP0
   iapply (eu_par_step_fold env)
-  iapply (iwp_stepLang_stmt_singleton (euParH env) enumUnionTermPost
-    (LeakPost := enumUnionTermPost .MemoryLeak)
+  iapply (iwp_stepLang_stmt_singleton (euSpawn env) enumUnionTermPost 0
     (euMainFrame (euLocs2 retPtr muPtr) (euBb 0) 2) .Enabled [] env _ _ rfl rfl rfl _ _ .rfl)
-  iapply (iwp_evalStatement_assign (euParH env) NoErrPost (LeakPost := enumUnionTermPost .MemoryLeak)
+  iapply (iwp_evalStatement_assign (euSpawn env) NoErrPost 0
     _ env _ _ _ _ .rfl)
-  iapply (eu_iwp_wand_emp (eu_evalPlace_union_mu_field0 (euParH env) NoErrPost
-    (LeakPost := enumUnionTermPost .MemoryLeak) env (euMainFrame (euLocs2 retPtr muPtr) (euBb 0) 2)
+  iapply (eu_iwp_wand_emp (eu_evalPlace_union_mu_field0 (euSpawn env) NoErrPost 0
+    env (euMainFrame (euLocs2 retPtr muPtr) (euBb 0) 2)
     muPtr rfl rfl hmu_inb0))
   iintro %res %hs2_d
   rcases res with ⟨⟨dpl2, dty2⟩, th2_d⟩
   injection hs2_d with hpt2 hth2_d; injection hpt2 with hdpl2 hdty2; subst hdpl2 hdty2 hth2_d; dsimp only
-  iapply (eu_iwp_wand_emp (iwp_evalValue_constant_int (euParH env) NoErrPost
-    (LeakPost := enumUnionTermPost .MemoryLeak) (euMainTh (euLocs2 retPtr muPtr) (euBb 0) 2) env 42 euI32Ty))
+  iapply (eu_iwp_wand_emp (iwp_evalValue_constant_int (euSpawn env) NoErrPost 0
+    (euMainTh (euLocs2 retPtr muPtr) (euBb 0) 2) env 42 euI32Ty))
   iintro %res %hs2_v
   rcases res with ⟨⟨v2, vt2⟩, th2_v⟩
   injection hs2_v with hvt2 hth2_v; injection hvt2 with hv2 hvt2_t; subst hv2 hvt2_t hth2_v; dsimp only
@@ -1420,7 +1407,6 @@ private theorem eu_bb0_to_exit
   isplitr; · ipureintro; rfl
   dsimp only [List.nil_append]
   rw [show (2 : Int) + 1 = 3 from rfl]
-  iapply eu_step_fupd_intro
   isplitr; · ipureintro; rfl
   -- Stmt 3: `StorageLive euTmp`
   iapply (hstepSL (euLocs2 retPtr muPtr) 3 euTmp euI32Ty euSz4 euAl4 rfl rfl rfl rfl rfl (by decide))
@@ -1438,21 +1424,20 @@ private theorem eu_bb0_to_exit
     isplitl [HmuP42]; · iexact HmuP42
     iapply (eu_valValid_i32 env 42 (by decide)); itrivial
   iapply (eu_par_step_fold env)
-  iapply (iwp_stepLang_stmt_singleton (euParH env) enumUnionTermPost
-    (LeakPost := enumUnionTermPost .MemoryLeak)
+  iapply (iwp_stepLang_stmt_singleton (euSpawn env) enumUnionTermPost 0
     (euMainFrame (euLocs3 retPtr muPtr tmpPtr) (euBb 0) 4) .Enabled [] env _ _ rfl rfl rfl _ _ .rfl)
-  iapply (iwp_evalStatement_assign (euParH env) NoErrPost (LeakPost := enumUnionTermPost .MemoryLeak)
+  iapply (iwp_evalStatement_assign (euSpawn env) NoErrPost 0
     _ env _ _ _ _ .rfl)
-  iapply (eu_iwp_wand_emp (iwp_evalPlace_local (euParH env) NoErrPost
-    (LeakPost := enumUnionTermPost .MemoryLeak) (euMainTh (euLocs3 retPtr muPtr tmpPtr) (euBb 0) 4)
+  iapply (eu_iwp_wand_emp (iwp_evalPlace_local (euSpawn env) NoErrPost 0
+    (euMainTh (euLocs3 retPtr muPtr tmpPtr) (euBb 0) 4)
     env euTmp (euMainFrame (euLocs3 retPtr muPtr tmpPtr) (euBb 0) 4) euI32Ty tmpPtr rfl rfl rfl))
   iintro %res %hs4_d
   rcases res with ⟨⟨dpl4, dty4⟩, th4_d⟩
   injection hs4_d with hpt4 hth4_d; injection hpt4 with hdpl4 hdty4; subst hdpl4 hdty4 hth4_d; dsimp only
-  iapply (iwp_evalValue_load_noSafePtrs (euParH env) NoErrPost
-    (LeakPost := enumUnionTermPost .MemoryLeak) _ env _ _ _ .rfl)
-  iapply (eu_iwp_wand_emp (eu_evalPlace_union_mu_field0 (euParH env) NoErrPost
-    (LeakPost := enumUnionTermPost .MemoryLeak) env (euMainFrame (euLocs3 retPtr muPtr tmpPtr) (euBb 0) 4)
+  iapply (iwp_evalValue_load_noSafePtrs (euSpawn env) NoErrPost 0
+    _ env _ _ _ .rfl)
+  iapply (eu_iwp_wand_emp (eu_evalPlace_union_mu_field0 (euSpawn env) NoErrPost 0
+    env (euMainFrame (euLocs3 retPtr muPtr tmpPtr) (euBb 0) 4)
     muPtr rfl rfl hmu_inb0))
   iintro %res %hs4_s
   rcases res with ⟨⟨spl4, sty4⟩, th4_s⟩
@@ -1475,7 +1460,6 @@ private theorem eu_bb0_to_exit
   isplitr; · ipureintro; rfl
   dsimp only [List.nil_append]
   rw [show (4 : Int) + 1 = 5 from rfl]
-  iapply eu_step_fupd_intro
   isplitr; · ipureintro; rfl
   -- Stmt 5: `StorageLive euOpt`
   iapply (hstepSL (euLocs3 retPtr muPtr tmpPtr) 5 euOpt euOptionI32Ty euSz8 euAl4 rfl rfl rfl rfl rfl (by decide))
@@ -1494,13 +1478,12 @@ private theorem eu_bb0_to_exit
     eu_inbounds_of_add hopt_pos (by decide) hopt_inb8
   icases (eu_opt_pib_8_to_4 optPtr (.own 1)) $$ HoptPib with ⟨HoptPib4, HoptPib8⟩
   iapply (eu_par_step_fold env)
-  iapply (iwp_stepLang_stmt_singleton (euParH env) enumUnionTermPost
-    (LeakPost := enumUnionTermPost .MemoryLeak)
+  iapply (iwp_stepLang_stmt_singleton (euSpawn env) enumUnionTermPost 0
     (euMainFrame (euLocs4 retPtr muPtr tmpPtr optPtr) (euBb 0) 6) .Enabled [] env _ _ rfl rfl rfl _ _ .rfl)
-  iapply (iwp_evalStatement_assign (euParH env) NoErrPost (LeakPost := enumUnionTermPost .MemoryLeak)
+  iapply (iwp_evalStatement_assign (euSpawn env) NoErrPost 0
     _ env _ _ _ _ .rfl)
-  iapply (eu_iwp_wand_of (eu_evalPlace_downcast_opt_field (euParH env) NoErrPost
-    (LeakPost := enumUnionTermPost .MemoryLeak) env
+  iapply (eu_iwp_wand_of (eu_evalPlace_downcast_opt_field (euSpawn env) NoErrPost 0
+    env
     (euMainFrame (euLocs4 retPtr muPtr tmpPtr optPtr) (euBb 0) 6)
     optPtr (.own 1) rfl rfl hopt_inb4)) $$ [HoptPib4]
   · iexact HoptPib4
@@ -1508,8 +1491,8 @@ private theorem eu_bb0_to_exit
   rcases res with ⟨⟨dpl6, dty6⟩, th6_d⟩
   injection hs6_d with hpt6 hth6_d; injection hpt6 with hdpl6 hdty6; subst hdpl6 hdty6 hth6_d; dsimp only
   ihave HoptPib' := HoptPib8 $$ HoptPib4'
-  iapply (eu_iwp_wand_of (iwp_evalValue_load_local_noSafePtrs (euParH env) NoErrPost
-    (LeakPost := enumUnionTermPost .MemoryLeak) (euMainTh (euLocs4 retPtr muPtr tmpPtr optPtr) (euBb 0) 6)
+  iapply (eu_iwp_wand_of (iwp_evalValue_load_local_noSafePtrs (euSpawn env) NoErrPost 0
+    (euMainTh (euLocs4 retPtr muPtr tmpPtr optPtr) (euBb 0) 6)
     env (euMainFrame (euLocs4 retPtr muPtr tmpPtr optPtr) (euBb 0) 6) euTmp euI32Ty tmpPtr (.own 1) (.Int 42)
     rfl rfl rfl (eu_i32_wf env.prog) eu_i32_noSafe)) $$ HtmpP
   iintro %res ⟨%hs6_v, HtmpP'⟩
@@ -1523,7 +1506,6 @@ private theorem eu_bb0_to_exit
   isplitr; · ipureintro; rfl
   dsimp only [List.nil_append]
   rw [show (6 : Int) + 1 = 7 from rfl]
-  iapply eu_step_fupd_intro
   isplitr; · ipureintro; rfl
   -- Stmt 7: `SetDiscriminant (Local euOpt) 1`
   icases (eu_opt_payload_to_slices env optId optPtr hopt_prov) $$ [HoptPayP] with
@@ -1531,13 +1513,12 @@ private theorem eu_bb0_to_exit
   · isplitr; · iexact HoptI
     iexact HoptPayP
   iapply (eu_par_step_fold env)
-  iapply (iwp_stepLang_stmt_singleton (euParH env) enumUnionTermPost
-    (LeakPost := enumUnionTermPost .MemoryLeak)
+  iapply (iwp_stepLang_stmt_singleton (euSpawn env) enumUnionTermPost 0
     (euMainFrame (euLocs4 retPtr muPtr tmpPtr optPtr) (euBb 0) 7) .Enabled [] env _ _ rfl rfl rfl _ _ .rfl)
-  iapply (iwp_evalStatement_setDiscriminant_recombine (euParH env) NoErrPost
-    (LeakPost := enumUnionTermPost .MemoryLeak) _ env _ _ _ _ .rfl)
-  iapply (eu_iwp_wand_emp (iwp_evalPlace_local (euParH env) NoErrPost
-    (LeakPost := enumUnionTermPost .MemoryLeak) (euMainTh (euLocs4 retPtr muPtr tmpPtr optPtr) (euBb 0) 7)
+  iapply (iwp_evalStatement_setDiscriminant_recombine (euSpawn env) NoErrPost 0
+    _ env _ _ _ _ .rfl)
+  iapply (eu_iwp_wand_emp (iwp_evalPlace_local (euSpawn env) NoErrPost 0
+    (euMainTh (euLocs4 retPtr muPtr tmpPtr optPtr) (euBb 0) 7)
     env euOpt (euMainFrame (euLocs4 retPtr muPtr tmpPtr optPtr) (euBb 0) 7) euOptionI32Ty optPtr rfl rfl rfl))
   iintro %res %hs7
   rcases res with ⟨⟨pl7, ty7⟩, th7⟩
@@ -1565,7 +1546,6 @@ private theorem eu_bb0_to_exit
   isplitr; · ipureintro; rfl
   dsimp only [List.nil_append]
   rw [show (7 : Int) + 1 = 8 from rfl]
-  iapply eu_step_fupd_intro
   isplitr; · ipureintro; rfl
   -- Stmt 8: `StorageLive euDiscr`
   iapply (hstepSL (euLocs4 retPtr muPtr tmpPtr optPtr) 8 euDiscr euU32Ty euSz4 euAl4 rfl rfl rfl rfl rfl (by decide))
@@ -1578,23 +1558,19 @@ private theorem eu_bb0_to_exit
   rw [show (8 : Int) + 1 = 9 from rfl]
   -- Stmt 9: `euDiscr = GetDiscriminant (Local euOpt)`
   iapply (eu_par_step_fold env)
-  iapply (iwp_stepLang_stmt_singleton (euParH env) enumUnionTermPost
-    (LeakPost := enumUnionTermPost .MemoryLeak)
+  iapply (iwp_stepLang_stmt_singleton (euSpawn env) enumUnionTermPost 0
     (euMainFrame (euLocs5 retPtr muPtr tmpPtr optPtr discrPtr) (euBb 0) 9) .Enabled [] env _ _ rfl rfl rfl _ _ .rfl)
-  iapply (iwp_evalStatement_assign (euParH env) NoErrPost (LeakPost := enumUnionTermPost .MemoryLeak)
+  iapply (iwp_evalStatement_assign (euSpawn env) NoErrPost 0
     _ env _ _ _ _ .rfl)
-  iapply (eu_iwp_wand_emp (iwp_evalPlace_local (euParH env) NoErrPost
-    (LeakPost := enumUnionTermPost .MemoryLeak)
+  iapply (eu_iwp_wand_emp (iwp_evalPlace_local (euSpawn env) NoErrPost 0
     (euMainTh (euLocs5 retPtr muPtr tmpPtr optPtr discrPtr) (euBb 0) 9)
     env euDiscr (euMainFrame (euLocs5 retPtr muPtr tmpPtr optPtr discrPtr) (euBb 0) 9) euU32Ty discrPtr rfl rfl rfl))
   iintro %res %hs9_d
   rcases res with ⟨⟨dpl9, dty9⟩, th9_d⟩
   injection hs9_d with hpt9 hth9_d; injection hpt9 with hdpl9 hdty9; subst hdpl9 hdty9 hth9_d; dsimp only
-  iapply (iwp_evalValue_getDiscriminant (euParH env) NoErrPost
-    (LeakPost := enumUnionTermPost .MemoryLeak)
+  iapply (iwp_evalValue_getDiscriminant (euSpawn env) NoErrPost 0
     (euMainTh (euLocs5 retPtr muPtr tmpPtr optPtr discrPtr) (euBb 0) 9) env (.Local euOpt) _ _ .rfl)
-  iapply (eu_iwp_wand_emp (iwp_evalPlace_local (euParH env) NoErrPost
-    (LeakPost := enumUnionTermPost .MemoryLeak)
+  iapply (eu_iwp_wand_emp (iwp_evalPlace_local (euSpawn env) NoErrPost 0
     (euMainTh (euLocs5 retPtr muPtr tmpPtr optPtr discrPtr) (euBb 0) 9)
     env euOpt (euMainFrame (euLocs5 retPtr muPtr tmpPtr optPtr discrPtr) (euBb 0) 9) euOptionI32Ty optPtr rfl rfl rfl))
   iintro %res %hs9_p
@@ -1614,7 +1590,6 @@ private theorem eu_bb0_to_exit
   isplitr; · ipureintro; rfl
   dsimp only [List.nil_append]
   rw [show (9 : Int) + 1 = 10 from rfl]
-  iapply eu_step_fupd_intro
   isplitr; · ipureintro; rfl
   -- Stmt 10: `StorageLive euCond`
   iapply (hstepSL (euLocs5 retPtr muPtr tmpPtr optPtr discrPtr) 10 euCond .Bool
@@ -1630,29 +1605,28 @@ private theorem eu_bb0_to_exit
   let locs := euLocs6 retPtr muPtr tmpPtr optPtr discrPtr condPtr
   -- Stmt 11: `euCond = BinOp (Rel Eq) (Load euDiscr) (Constant 1)`
   iapply (eu_par_step_fold env)
-  iapply (iwp_stepLang_stmt_singleton (euParH env) enumUnionTermPost
-    (LeakPost := enumUnionTermPost .MemoryLeak)
+  iapply (iwp_stepLang_stmt_singleton (euSpawn env) enumUnionTermPost 0
     (euMainFrame locs (euBb 0) 11) .Enabled [] env _ _ rfl rfl rfl _ _ .rfl)
-  iapply (iwp_evalStatement_assign (euParH env) NoErrPost (LeakPost := enumUnionTermPost .MemoryLeak)
+  iapply (iwp_evalStatement_assign (euSpawn env) NoErrPost 0
     _ env _ _ _ _ .rfl)
-  iapply (eu_iwp_wand_emp (iwp_evalPlace_local (euParH env) NoErrPost
-    (LeakPost := enumUnionTermPost .MemoryLeak) (euMainTh locs (euBb 0) 11)
+  iapply (eu_iwp_wand_emp (iwp_evalPlace_local (euSpawn env) NoErrPost 0
+    (euMainTh locs (euBb 0) 11)
     env euCond (euMainFrame locs (euBb 0) 11) .Bool condPtr rfl rfl rfl))
   iintro %res %hs11_d
   rcases res with ⟨⟨dpl11, dty11⟩, th11_d⟩
   injection hs11_d with hpt11 hth11_d; injection hpt11 with hdpl11 hdty11; subst hdpl11 hdty11 hth11_d; dsimp only
-  iapply (iwp_evalValue_binOp_rel_int (euParH env) NoErrPost
-    (LeakPost := enumUnionTermPost .MemoryLeak) _ env _ _ _ _ _ .rfl)
-  iapply (eu_iwp_wand_of (iwp_evalValue_load_local_noSafePtrs (euParH env) NoErrPost
-    (LeakPost := enumUnionTermPost .MemoryLeak) (euMainTh locs (euBb 0) 11)
+  iapply (iwp_evalValue_binOp_rel_int (euSpawn env) NoErrPost 0
+    _ env _ _ _ _ _ .rfl)
+  iapply (eu_iwp_wand_of (iwp_evalValue_load_local_noSafePtrs (euSpawn env) NoErrPost 0
+    (euMainTh locs (euBb 0) 11)
     env (euMainFrame locs (euBb 0) 11) euDiscr euU32Ty discrPtr (.own 1) (.Int 1)
     rfl rfl rfl (eu_u32_wf env.prog) eu_u32_noSafe)) $$ HdiscrP
   iintro %res ⟨%hs11_l, HdiscrP'⟩
   rcases res with ⟨⟨lv11, lty11⟩, th11_l⟩
   injection hs11_l with hlv11 hth11_l; injection hlv11 with hlv11_v hlv11_t
   subst hlv11_v hlv11_t hth11_l; dsimp only
-  iapply (eu_iwp_wand_emp (iwp_evalValue_constant_int (euParH env) NoErrPost
-    (LeakPost := enumUnionTermPost .MemoryLeak) (euMainTh locs (euBb 0) 11) env 1 euU32Ty))
+  iapply (eu_iwp_wand_emp (iwp_evalValue_constant_int (euSpawn env) NoErrPost 0
+    (euMainTh locs (euBb 0) 11) env 1 euU32Ty))
   iintro %res %hs11_r
   rcases res with ⟨⟨rv11, rty11⟩, th11_r⟩
   injection hs11_r with hrv11 hth11_r; injection hrv11 with hrv11_v hrv11_t
@@ -1668,35 +1642,33 @@ private theorem eu_bb0_to_exit
   isplitr; · ipureintro; rfl
   dsimp only [List.nil_append]
   rw [show (11 : Int) + 1 = 12 from rfl]
-  iapply eu_step_fupd_intro
   isplitr; · ipureintro; rfl
   -- `bb0`, terminator: `Assume [Load euCond]` → `bb1`
   iapply (eu_par_step_fold env)
-  iapply (iwp_stepLang_terminator_singleton (euParH env) enumUnionTermPost
-    (LeakPost := enumUnionTermPost .MemoryLeak)
+  iapply (iwp_stepLang_terminator_singleton (euSpawn env) enumUnionTermPost 0
     (euMainFrame locs (euBb 0) 12) .Enabled [] env _ rfl rfl _ _ .rfl)
   dsimp only [euBb0Block]
-  iapply (iwp_evalTerminator_intrinsic eu_widePtrWf (euParH env) enumUnionTermPost
-    (LeakPost := enumUnionTermPost .MemoryLeak) _ env _ _ _ _ _ _ .rfl)
-  iapply (eu_iwp_wand_emp (iwp_evalPlace_local (euParH env) NoErrPost
-    (LeakPost := enumUnionTermPost .MemoryLeak) (euMainTh locs (euBb 0) 12)
+  iapply (iwp_evalTerminator_intrinsic eu_widePtrWf (euSpawn env) enumUnionTermPost 0
+    _ env _ _ _ _ _ _ .rfl)
+  iapply (eu_iwp_wand_emp (iwp_evalPlace_local (euSpawn env) NoErrPost 0
+    (euMainTh locs (euBb 0) 12)
     env euRet (euMainFrame locs (euBb 0) 12) unitTy retPtr rfl rfl rfl))
   iintro %res %hr_a0
   rcases res with ⟨⟨rpl_a0, rty_a0⟩, th_a0⟩
   injection hr_a0 with hpt_a0 hth_a0; injection hpt_a0 with hrpl_a0 hrty_a0
   subst hrpl_a0 hrty_a0 hth_a0; dsimp only
-  iapply (eu_mapStateM_cons (euParH env) NoErrPost (LeakPost := enumUnionTermPost .MemoryLeak) env)
-  iapply (eu_iwp_wand_of (iwp_evalValue_load_local_noSafePtrs (euParH env) NoErrPost
-    (LeakPost := enumUnionTermPost .MemoryLeak) (euMainTh locs (euBb 0) 12)
+  iapply (eu_mapStateM_cons (euSpawn env) NoErrPost 0 env)
+  iapply (eu_iwp_wand_of (iwp_evalValue_load_local_noSafePtrs (euSpawn env) NoErrPost 0
+    (euMainTh locs (euBb 0) 12)
     env (euMainFrame locs (euBb 0) 12) euCond .Bool condPtr (.own 1) (.Bool true)
     rfl rfl rfl (eu_bool_wf env.prog) eu_bool_noSafe)) $$ HcondP
   iintro %res ⟨%ha_c0, HcondP'⟩
   rcases res with ⟨ac0, th_a1⟩
   injection ha_c0 with hac0 hth_a1; subst hac0 hth_a1; dsimp only
-  iapply (eu_mapStateM_nil (euParH env) NoErrPost (LeakPost := enumUnionTermPost .MemoryLeak) env)
+  iapply (eu_mapStateM_nil (euSpawn env) NoErrPost 0 env)
   dsimp only
-  iapply (eu_iwp_wand_of (iwp_evalIntrinsic_assume_bool (euParH env) NoErrPost
-    (LeakPost := enumUnionTermPost .MemoryLeak) (euMainTh locs (euBb 0) 12) env true .Bool))
+  iapply (eu_iwp_wand_of (iwp_evalIntrinsic_assume_bool (euSpawn env) NoErrPost 0
+    (euMainTh locs (euBb 0) 12) env true .Bool))
   · ipureintro; rfl
   iintro %res %hres_a0
   rcases res with ⟨av0, th_a2⟩
@@ -1707,7 +1679,6 @@ private theorem eu_bb0_to_exit
   isplitl [Hrp]; · iapply (eu_place_pts_to_uninit env) $$ Hrp
   iintro Hrp'
   rw [show (Value.Tuple [] : Value (BasicProvenance Unit)) = unitValue from rfl] at *
-  iapply eu_step_fupd_intro
   isplitr; · ipureintro; rfl
   iapply (eu_bb1_to_exit env retPtr muPtr tmpPtr optPtr discrPtr condPtr
     muId tmpId optId discrId condId hmu_prov htmp_prov hopt_prov hdiscr_prov hcond_prov
@@ -1742,13 +1713,12 @@ section ClosedEnumUnionAdequacy
 theorem enumUnionProg_safe_io :
     SafeStepsIO (fun s => (Machine.step s).run) enumUnionTermOk "" ""
       (Machine.new (BasicMem X86_64) enumUnionProg () .Stdout .Stderr).run :=
-  minirust_iris_par_verify_io_step_gen (hlc := .hasNoLC) (GF := MiniRustParGF)
+  minirust_iris_par_verify_io_step_gen (GF := MiniRustParGF)
     enumUnionProg enumUnionProg_initOk
-    (fun [InvGS_gen .hasNoLC MiniRustParGF] [OutputGS MiniRustParGF]
+    (fun [InvGS MiniRustParGF] [OutputGS MiniRustParGF]
          [ThreadStatusGS MiniRustParGF] [ParLockGS MiniRustParGF] => enumUnionTermPost)
     enumUnionTermOk
     (fun info out err => enumUnionTermPost_sound info out err)
-    (by intro _ _ _ _; unfold enumUnionTermPost; ipureintro; trivial)
     (fun m₀ start_fn ret_ty t₀ retPtr retId => by
       iintro %hpost Hres _ _ Hout Herr
       have hsf : start_fn = euMainFn := by

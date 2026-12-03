@@ -361,12 +361,13 @@ mutual
     let tr ← parseRegionBinder parseTraitRef j
     return unshiftTraitRef tr
 
-  private partial def parseTraitAssocTyImpl (j : Json) : ParseM Ty := do
+  private partial def parseTraitAssocTyImpl (j : Json) : ParseM (Ty × List TraitRef) := do
     -- Rust field order: value, implied_trait_refs
     let aty ← parseTy (← getField j "value")
+    let mut clauses : List TraitRef := []
     for itr in (← asArr (← getField j "implied_trait_refs")) do
-      let _ ← parsePolyTraitRef itr
-    return aty
+      clauses := clauses ++ [← parsePolyTraitRef itr]
+    return (aty, clauses)
 
   private partial def parseGenericParams (j : Json) : ParseM GenericParams := do
     -- Rust field order: regions, types, const_generics, trait_clauses, outlives, trait_type_constraints
@@ -552,17 +553,24 @@ mutual
         if let some parentClauses := getField? v "parent_trait_refs" then
           for pc in (← asArr parentClauses) do
             parentRefs := parentRefs ++ [← parsePolyTraitRef pc]
+        let mut assocTypes : List (AssocTypeId × Ty) := []
         if let some typesJ := getField? v "types" then
-          for tb in (← asArr typesJ) do
+          let typesArr ← asArr typesJ
+          for aid in [0:typesArr.size] do
+            let tb := typesArr[aid]!
             if tb.isNull then continue
-            if let some paramsJ := getField? tb "params" then
-              let _ ← parseGenericParams paramsJ
-              let _ ← parseTraitAssocTyImpl (← getField tb "skip_binder")
-            else
-              let _ ← parseTraitAssocTyImpl tb
+            let aty ←
+              if let some paramsJ := getField? tb "params" then
+                let _ ← parseGenericParams paramsJ
+                let (ty, _) ← parseTraitAssocTyImpl (← getField tb "skip_binder")
+                pure (unshiftTy ty)
+              else
+                let (ty, _) ← parseTraitAssocTyImpl tb
+                pure ty
+            assocTypes := assocTypes ++ [(aid, aty)]
         if let some vtJ := getField? v "vtable" then
           let _ ← asOpt parseGlobalDeclRef vtJ
-        pure (.BuiltinOrAuto isNoop parentRefs)
+        pure (.BuiltinOrAuto isNoop parentRefs assocTypes)
       | "Dyn", _ => pure .Dyn
       | "Unknown", some v => pure (.Unknown (v.getStr?.toOption.getD v.compress))
       | _, _ => pure (.Unknown tag)
@@ -724,8 +732,9 @@ mutual
         | "Adt", some v =>
           let a ← asArr v
           if h2 : a.size = 2 then
+            let vid ← asOpt asNat a[0]
             let fields ← (← asArr a[1]).toList.mapM parseConstExpr
-            pure (.Adt fields)
+            pure (.Adt vid fields)
           else
             pure (.Opaque "Adt")
         | "Array", some v =>
@@ -777,15 +786,18 @@ mutual
         | "Call", some v =>
           let a ← asArr v
           if h2 : a.size = 2 then
-            let _ ← parseFnPtr a[0]
-            for arg in (← asArr a[1]) do
-              let _ ← parseConstExpr arg
-          pure (.Opaque "Call")
+            let fp ← parseFnPtr a[0]
+            let args ← (← asArr a[1]).toList.mapM parseConstExpr
+            pure (.Call fp args)
+          else
+            pure (.Opaque "Call")
         | "TraitConst", some v =>
           let a ← asArr v
-          if h2 : 0 < a.size then
-            let _ ← parseTraitRef a[0]
-          pure (.Opaque "TraitConst")
+          if h2 : a.size ≥ 2 then
+            let tr ← parseTraitRef a[0]
+            let cid ← asNat a[1]
+            pure (.TraitConst tr cid)
+          else throw "malformed ConstantExprKind::TraitConst"
         | "VTableRef", some v =>
           pure (.VTableRef (← parsePolyTraitRef v))
         | "Discriminant", some v =>
@@ -796,10 +808,10 @@ mutual
             pure (.Discriminant tref vid)
           else throw "malformed ConstantExprKind::Discriminant"
         | "Repeat", some v =>
-          let _ ← parseConstExpr (← getField v "value")
-          let _ ← parseConstExpr (← getField v "count")
+          let val ← parseConstExpr (← getField v "value")
+          let cnt ← parseConstExpr (← getField v "count")
           let _ ← asOpt parseTraitRef (← getField v "value_is_sized")
-          pure (.Opaque "Repeat")
+          pure (.Repeat val cnt)
         | "SizeOf", some v => pure (.SizeOf (← parseTy v))
         | "AlignOf", some v => pure (.AlignOf (← parseTy v))
         | "OffsetOf", some v =>
@@ -1210,6 +1222,7 @@ private def parseNullOp (j : Json) : ParseM NullOp := do
     return .OffsetOf pairs
   | "UbChecks", _ => return .UbChecks
   | "ContractChecks", _ => return .ContractChecks
+  | "OverflowChecks", _ => return .OverflowChecks
   | _, _ => throw s!"unknown NullOp `{tag}`"
 
 private def parseAggregateKind (j : Json) : ParseM AggregateKind := do
@@ -2337,7 +2350,7 @@ private def parseGlobalDecl (ptrSize : Nat) (isLittleEndian : Bool) (triple : St
   let mut vtableMethods : List (Nat × FnPtr) := []
   if isVTable then
     match c.kind, ty with
-    | .Adt fields, .Adt vtRef =>
+    | .Adt _ fields, .Adt vtRef =>
       if let some vtTd := typeDecls[vtRef.id]?.join then
         for (fieldKey, idx) in vtTd.vtableFields do
           if fieldKey == "Drop" || fieldKey.startsWith "Method:" then
@@ -2346,9 +2359,15 @@ private def parseGlobalDecl (ptrSize : Nat) (isLittleEndian : Bool) (triple : St
               | .FnPtr fp | .FnDef fp => vtableMethods := vtableMethods ++ [(idx, fp)]
               | _ => pure ()
     | _, _ => pure ()
+  let (initFun?, initGenerics?) :=
+    if bytes.isNone && !isVTable then
+      match unwrapConstExprCast c.kind with
+      | .Call { kind := .Fun fid, generics := fg } [] => (some fid, some fg)
+      | _ => (none, none)
+    else (none, none)
   return ({
     id, itemMeta, generics, ty, bytes, relocations, align,
-    isVTable, vtableSelfTy, vtableTraitDeclId, vtableMethods
+    isVTable, vtableSelfTy, vtableTraitDeclId, vtableMethods, initFun?, initGenerics?
   }, isRawMemory)
 
 private def parseTraitDecl (typeDecls : Array (Option TypeDecl)) (j : Json) : ParseM TraitDecl := do
@@ -2361,7 +2380,7 @@ private def parseTraitDecl (typeDecls : Array (Option TypeDecl)) (j : Json) : Pa
     if irTag == "Restricted" then
       if let some nm := irPay then
         let _ ← parseName nm
-  let _ ← parseGenericParams (← getField j "generics")
+  let traitGen ← parseGenericParams (← getField j "generics")
   for ic in (← asArr (← getField j "implied_clauses")) do
     let _ ← parseRegionBinder parseTraitDeclRef (← getField ic "trait_")
   for c in (← asArr (← getField j "consts")) do
@@ -2381,9 +2400,11 @@ private def parseTraitDecl (typeDecls : Array (Option TypeDecl)) (j : Json) : Pa
       for cl in (← asArr clauses) do
         let _ ← parseRegionBinder parseTraitDeclRef (← getField cl "trait_")
   let mut methods : List String := []
+  let mut methodSigs : List (Option TraitMethodSig) := []
   for mb in (← asArr (← getField j "methods")) do
     if mb.isNull then
       methods := methods ++ ["<skipped>"]
+      methodSigs := methodSigs ++ [none]
       continue
     let _ ← parseGenericParams (← getField mb "params")
     let sb ← getField mb "skip_binder"
@@ -2392,18 +2413,28 @@ private def parseTraitDecl (typeDecls : Array (Option TypeDecl)) (j : Json) : Pa
     methods := methods ++ [mname]
     if let some im := getField? sb "item_meta" then
       let _ ← parseItemMeta im
-    if let some sig := getField? sb "signature" then
-      let _ ← parseFunSigRaw sig
+    let mut msig? : Option TraitMethodSig := none
+    if let some sigJ := getField? sb "signature" then
+      let sig ← parseFunSigRaw sigJ
+      let flatInputs := sig.inputs.map (flattenBinderTy traitGen.numTypes traitGen.numConsts traitGen.numTraitClauses)
+      let flatOutput := flattenBinderTy traitGen.numTypes traitGen.numConsts traitGen.numTraitClauses sig.output
+      msig? := some { inputs := flatInputs, output := flatOutput, abi := sig.abi }
+    methodSigs := methodSigs ++ [msig?]
     if let some defJ := getField? sb "default" then
       let _ ← asOpt parseFunDeclRef defJ
   let mut vtableMethodSlots : Option (List Nat) := none
+  let mut vtableMethodMap : List (Nat × Nat) := []
   if let some vt := getField? j "vtable" then
     if let some vtRef ← asOpt parseTypeDeclRef vt then
       if let some (some vtd) := typeDecls[vtRef.id]? then
         let slots := vtd.vtableFields.filterMap fun (k, idx) =>
           if k == "Drop" || k.startsWith "Method:" then some idx else none
         vtableMethodSlots := some slots
-  return { id, itemMeta, methods, vtableMethodSlots }
+        vtableMethodMap := vtd.vtableFields.filterMap fun (k, idx) =>
+          match k.splitOn ":" with
+          | ["Method", midStr, "[]"] => (midStr.toNat?).map (·, idx)
+          | _ => none
+  return { id, itemMeta, methods, vtableMethodSlots, methodSigs, vtableMethodMap }
 
 private def parseTraitImpl (j : Json) : ParseM TraitImpl := do
   -- Rust field order: def_id, item_meta, src, impl_trait, is_negative, is_unsafe, generics,
@@ -2415,21 +2446,29 @@ private def parseTraitImpl (j : Json) : ParseM TraitImpl := do
   let mut impliedTraitRefs : List TraitRef := []
   for itr in (← asArr (← getField j "implied_trait_refs")) do
     impliedTraitRefs := impliedTraitRefs ++ [← parsePolyTraitRef itr]
-  for c in (← asArr (← getField j "consts")) do
-    if !c.isNull then
-      -- Rust: IndexMap<AssocConstId, GlobalDeclRef>
+  let mut consts : List (Nat × GlobalDeclId × GenericArgs) := []
+  let constsArr ← asArr (← getField j "consts")
+  for cid in [0:constsArr.size] do
+    let c := constsArr[cid]!
+    if c.isNull then continue
+    -- Rust: IndexMap<AssocConstId, GlobalDeclRef>
+    let (gid, cg) ←
       if let some v := getField? c "value" then
-        let _ ← parseGlobalDeclRef v
+        parseGlobalDeclRef v
       else
-        let _ ← parseGlobalDeclRef c
+        parseGlobalDeclRef c
+    consts := consts ++ [(cid, gid, cg)]
   let mut types : List (AssocTypeId × Ty) := []
+  let mut typeClauses : List (AssocTypeId × List TraitRef) := []
   let typesArr ← asArr (← getField j "types")
   for aid in [0:typesArr.size] do
     let tb := typesArr[aid]!
     if tb.isNull then continue
     let _ ← parseGenericParams (← getField tb "params")
-    let aty ← parseTraitAssocTyImpl (← getField tb "skip_binder")
+    let (aty, clauses) ← parseTraitAssocTyImpl (← getField tb "skip_binder")
     types := types ++ [(aid, flattenBinderTy generics.numTypes generics.numConsts generics.numTraitClauses aty)]
+    let flatClauses := clauses.map (flattenBinderTraitRef generics.numTypes generics.numConsts generics.numTraitClauses)
+    typeClauses := typeClauses ++ [(aid, flatClauses)]
   let mut methods : List (MethodId × FnPtr) := []
   let methodsArr ← asArr (← getField j "methods")
   for mid in [0:methodsArr.size] do
@@ -2458,7 +2497,7 @@ private def parseTraitImpl (j : Json) : ParseM TraitImpl := do
         | _ => pure ()
   return {
     id, itemMeta, traitId := implTrait.id, implTypeArgs := implTrait.generics.types,
-    generics, impliedTraitRefs, types, methods, vtableGlobalId
+    generics, impliedTraitRefs, types, typeClauses, consts, methods, vtableGlobalId
   }
 
 private def parseTargetInfo (j : Json) : ParseM TargetInfo := do

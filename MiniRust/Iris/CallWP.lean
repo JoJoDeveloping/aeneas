@@ -1,27 +1,30 @@
 import MiniRust.Iris.ConcLangWP
-import MiniRust.Iris.ParConc
 import MiniRust.Iris.MachineInit
 
 /-!
 # Call/Return Lifecycle, Multi-Frame Stepping, and Stack-Polymorphic Function Specs (`CallWP`)
 
-Milestone 2 of the MiniRust Iris program logic:
 1. Multi-frame `stepLang` reductions (`Thread.stepLang_stmt`, `Thread.stepLang_terminator`) and
    weakest-precondition wrappers (`iwp_stepLang_stmt`, `iwp_stepLang_terminator`) for arbitrary
-   `stack := callers ++ [fr]`.
+   `stack := callers ++ [fr]` over `langH`.
 2. Complete `ArgumentExpr` and Call/Return frame lifecycle:
-   - `iwp_evalArgumentLang_byValue`, `iwp_evalArgumentLang_inPlace`, `evalArgsWP`, `iwp_evalArgumentsLang`
+   - `iwp_evalArgumentLang_byValue`, `iwp_evalArgumentLang_inPlace`,
+     `iwp_evalArgumentLang_inPlace_noSafePtrs`, `evalArgsWP`, `evalArgsWP_mono`,
+     `iwp_evalArgumentsLang`, `iwp_evalArgumentsLang_nil`, `iwp_evalArgumentsLang_cons`
    - General `iwp_createFrameLang` for arbitrary `func.locals` and `func.args`
    - General `iwp_teardownLocalsLang` for arbitrary `fr.locals`
    - `iwp_evalCallLang`, `iwp_evalTerminator_call_complete`, `iwp_evalTerminator_return_complete`
-3. Stack-polymorphic `fn_wp` / `fn_spec` generic over `H_conc`, Löb recursion (`fn_spec_loeb`,
-   `prog_fn_specs_sound`), and multi-threaded `par_fn_wp` / `par_fn_spec` / `par_prog_fn_specs_sound`
-   specializations over `par_thread_steps`.
+3. Unified stack- and thread-polymorphic `fn_wp` / `fn_spec` directly on `threadWP`,
+   Löb recursion (`fn_spec_loeb`, `prog_fn_specs_sound`), `threadWP_call_spec`, and
+   compatibility aliases (`par_fn_wp`, `par_fn_spec`, `par_fn_spec_loeb`,
+   `par_prog_fn_specs_sound`, `par_thread_steps_call_spec`, `iwp_thread_steps_call_spec`).
 -/
 
 namespace MiniRust.Iris
 
-open _root_.Iris _root_.Iris.BI _root_.Iris.OFE _root_.Iris.Std Specr MiniRust
+open _root_.Iris _root_.Iris.BI _root_.Iris.OFE _root_.Iris.Std _root_.Iris.ProofMode
+open _root_.IrisITree
+open Specr MiniRust
 
 section SpecMapAndListSepHelpers
 
@@ -79,7 +82,7 @@ private theorem specMap_insertOnly_cons_callwp {K V : Type} [Ord K] (k : K) (v :
   unfold SpecMap.insertOnly SpecMap.insert
   dsimp only
   conv => lhs; arg 1; whnf
-  cases compare k ek <;> first | rfl | dsimp only
+  cases compare k ek <;> rfl
 
 private theorem specMap_get_insertOnly_self_callwp {K V : Type} [Ord K]
     [Std.OrientedOrd K] [Std.LawfulEqOrd K]
@@ -144,7 +147,7 @@ private theorem specMap_remove_cons_callwp {K V : Type} [Ord K] (k : K)
   dsimp only
   conv => lhs; arg 1; arg 1; whnf
   conv => lhs; arg 2; arg 1; arg 1; whnf
-  cases compare k ek <;> first | rfl | dsimp only
+  cases compare k ek <;> rfl
 
 private theorem specMap_remove_not_mem {K V : Type} [Ord K] [Std.LawfulEqOrd K]
     (m : SpecMap K V) (k : K) (hnot : ∀ p ∈ m.entries, p.1 ≠ k) :
@@ -244,22 +247,24 @@ theorem Thread.mutateCurFrame_append_singleton_panic {M : Type} [Memory M] {O : 
   have hget : (callers ++ [fr])[callers.length]? = some fr := by simp
   have hnat : (Int.ofNat callers.length).toNat = callers.length := rfl
   simp only [hlen_eq, assertM, hge, ↓reduceIte, Option.unwrapM, Bind.bind, Pure.pure,
-    ITree.bind, ITree.pure, liftM, MonadLiftT.monadLift]
+    Specr.ITree.bind, Specr.ITree.pure, liftM, MonadLiftT.monadLift]
   rw [hnat, hget]
-  dsimp only [ITree.bind]
-  have hbind : ∀ {α β γ : Type} (t : ITree PanicSig α) (g : α → ITree PanicSig β) (h : β → ITree PanicSig γ),
-      ITree.bind (ITree.bind t g) h = ITree.bind t (fun a => ITree.bind (g a) h) := by
+  dsimp only [Specr.ITree.bind]
+  have hbind : ∀ {α β γ : Type} (t : Specr.ITree PanicSig α)
+      (g : α → Specr.ITree PanicSig β) (h : β → Specr.ITree PanicSig γ),
+      Specr.ITree.bind (Specr.ITree.bind t g) h =
+        Specr.ITree.bind t (fun a => Specr.ITree.bind (g a) h) := by
     intro α β γ t g h
     induction t with
     | ret a => rfl
-    | vis q k ih => simp only [ITree.bind]; congr 1; funext r; exact ih r
+    | vis q k ih => simp only [Specr.ITree.bind]; congr 1; funext r; exact ih r
   rw [hbind]
   congr 1; funext (out, fr')
   have hset' : (callers ++ [fr]).set callers.length fr' = callers ++ [fr'] := by
     induction callers with
     | nil => rfl
     | cons _ _ ih => simp [ih]
-  simp only [ITree.bind, hset']
+  simp only [Specr.ITree.bind, hset']
 
 theorem Thread.jumpToBlock_append_singleton {M : Type} [Memory M]
     (callers : SpecList (StackFrame M)) (fr : StackFrame M)
@@ -285,7 +290,7 @@ theorem Thread.stepLang_stmt {M : Type} [Memory M]
       return self2) := by
   unfold Thread.stepLang
   have hcur : (liftM (Thread.mk (callers ++ [fr]) st up).curFrame : LangStepM M (StackFrame M)) = pure fr := by
-    change ITree.liftPanic (Functor.map Except.ok _) = _
+    change Specr.ITree.liftPanic (Functor.map Except.ok _) = _
     rw [Thread.curFrame_append_singleton]; rfl
   have hb : (liftM (fr.func.blocks.indexAtM fr.next_block) : LangStepM M BasicBlock) = pure blk := by
     simp [SpecMap.indexAtM, hblk, Option.unwrapM, liftM_pure_lang]
@@ -305,7 +310,7 @@ theorem Thread.stepLang_terminator {M : Type} [Memory M]
       (Thread.mk (callers ++ [fr]) st up).evalTerminatorLang env blk.terminator := by
   unfold Thread.stepLang
   have hcur : (liftM (Thread.mk (callers ++ [fr]) st up).curFrame : LangStepM M (StackFrame M)) = pure fr := by
-    change ITree.liftPanic (Functor.map Except.ok _) = _
+    change Specr.ITree.liftPanic (Functor.map Except.ok _) = _
     rw [Thread.curFrame_append_singleton]; rfl
   have hb : (liftM (fr.func.blocks.indexAtM fr.next_block) : LangStepM M BasicBlock) = pure blk := by
     simp [SpecMap.indexAtM, hblk, Option.unwrapM, liftM_pure_lang]
@@ -325,10 +330,10 @@ private theorem mutateCurFrame_nextStmt_eq_callwp {M : Type} [Memory M]
   rfl
 
 theorem iwp_stepLang_stmt {T : Type} [Target T]
-    {hlc : HasLC} {GF : BundledGFunctors} [InvGS_gen hlc GF] [BasicMemGS T GF] [OutputGS GF]
-    (H_conc : iHandler (ConcSig (BasicMem T)) GF)
-    (TermPost : TerminationInfo → IProp GF)
-    {LeakPost : IProp GF}
+    {hlc : HasLC} {GF : BundledGFunctors}
+    [InvGS_gen hlc GF] [BasicMemGS T GF] [OutputGS GF] [ThreadStatusGS GF] [ParLockGS GF]
+    (SpawnOblig : ThreadId → Thread (BasicMem T) → IProp GF)
+    (TermPost : TerminationInfo → IProp GF) (tid : ThreadId) {Ms : CoPset}
     (callers : SpecList (StackFrame (BasicMem T)))
     (fr : StackFrame (BasicMem T)) (st : ThreadState)
     (up : SpecList (ThinPointer (BasicProvenance Unit)))
@@ -337,33 +342,35 @@ theorem iwp_stepLang_stmt {T : Type} [Target T]
     (hne : (fr.next_stmt == blk.statements.len) = false)
     (hstmt : blk.statements.indexAtM fr.next_stmt = .ret stmt)
     (Φ : Thread (BasicMem T) → IProp GF) (P : IProp GF)
-    (heval : P ⊢ iwp_itree (lang_iHandler T H_conc LeakPost) NoErrPost
-      (({ stack := callers ++ [fr], state := st, unwind_payloads := up } : Thread (BasicMem T)).evalStatementLang env stmt).run
-      (fun th1 => iprop(∃ init1 fr1, ⌜th1.stack = init1 ++ [fr1]⌝ ∗
-        Φ { th1 with stack := init1 ++ [{ fr1 with next_stmt := fr1.next_stmt + 1 }] }))) :
-    P ⊢ iwp_itree (lang_iHandler T H_conc LeakPost) TermPost
-      (({ stack := callers ++ [fr], state := st, unwind_payloads := up } : Thread (BasicMem T)).stepLang env).run Φ := by
+    (heval : P ⊢ WPi (embedLangStep tid
+      (({ stack := callers ++ [fr], state := st, unwind_payloads := up } : Thread (BasicMem T)).evalStatementLang env stmt).run) @>
+      langH T SpawnOblig NoErrPost; Ms
+      {{ fun th1 => iprop(∃ init1 fr1, ⌜th1.stack = init1 ++ [fr1]⌝ ∗
+        Φ { th1 with stack := init1 ++ [{ fr1 with next_stmt := fr1.next_stmt + 1 }] }) }}) :
+    P ⊢ WPi (embedLangStep tid
+      (({ stack := callers ++ [fr], state := st, unwind_payloads := up } : Thread (BasicMem T)).stepLang env).run) @>
+      langH T SpawnOblig TermPost; Ms {{ Φ }} := by
   iintro HP
   rw [Thread.stepLang_stmt callers fr st up env blk stmt hblk hne hstmt]
-  iapply (iwp_itree_noErr_bind (lang_iHandler T H_conc LeakPost) TermPost)
+  iapply (wpi_lang_noErr_bind SpawnOblig TermPost tid Ms Ms Ms)
   ihave H1 := heval $$ HP
-  iapply iwp_itree_mono $$ H1
-  intro th1; iintro ⟨%init1, %fr1, %hstack, HΦ⟩
+  iapply wpi_wand $$ H1
+  iintro %th1 ⟨%init1, %fr1, %hstack, HΦ⟩
   have hmut : (liftM (th1.mutateCurFrame (m := PanicM) fun fr' =>
       pure ((), { fr' with next_stmt := fr'.next_stmt + 1 })) :
       LangStepM (BasicMem T) (Unit × Thread (BasicMem T))) =
       pure ((), { th1 with stack := init1 ++ [{ fr1 with next_stmt := fr1.next_stmt + 1 }] }) := by
-    change ITree.liftPanic (Functor.map Except.ok _) = _
+    change Specr.ITree.liftPanic (Functor.map Except.ok _) = _
     rw [mutateCurFrame_nextStmt_eq_callwp th1 init1 fr1 hstack]; rfl
-  rw [hmut, pure_bind]
-  dsimp only [ExceptT.run, ExceptT.mk, ITree.pure, Pure.pure, ExceptT.pure, iwp_itree]
-  imodintro; iexact HΦ
+  rw [hmut, pure_bind, embedLangStep_pure]
+  iapply wpi_pure
+  iexact HΦ
 
 theorem iwp_stepLang_terminator {T : Type} [Target T]
-    {hlc : HasLC} {GF : BundledGFunctors} [InvGS_gen hlc GF] [BasicMemGS T GF] [OutputGS GF]
-    (H_conc : iHandler (ConcSig (BasicMem T)) GF)
-    (TermPost : TerminationInfo → IProp GF)
-    {LeakPost : IProp GF}
+    {hlc : HasLC} {GF : BundledGFunctors}
+    [InvGS_gen hlc GF] [BasicMemGS T GF] [OutputGS GF] [ThreadStatusGS GF] [ParLockGS GF]
+    (SpawnOblig : ThreadId → Thread (BasicMem T) → IProp GF)
+    (TermPost : TerminationInfo → IProp GF) (tid : ThreadId) {Ms : CoPset}
     (callers : SpecList (StackFrame (BasicMem T)))
     (fr : StackFrame (BasicMem T)) (st : ThreadState)
     (up : SpecList (ThinPointer (BasicProvenance Unit)))
@@ -371,11 +378,13 @@ theorem iwp_stepLang_terminator {T : Type} [Target T]
     (hblk : fr.func.blocks.get fr.next_block = some blk)
     (heq : (fr.next_stmt == blk.statements.len) = true)
     (Φ : Thread (BasicMem T) → IProp GF) (P : IProp GF)
-    (hterm : P ⊢ iwp_itree (lang_iHandler T H_conc LeakPost) TermPost
+    (hterm : P ⊢ WPi (embedLangStep tid
       (({ stack := callers ++ [fr], state := st, unwind_payloads := up } : Thread (BasicMem T)).evalTerminatorLang env
-        blk.terminator).run Φ) :
-    P ⊢ iwp_itree (lang_iHandler T H_conc LeakPost) TermPost
-      (({ stack := callers ++ [fr], state := st, unwind_payloads := up } : Thread (BasicMem T)).stepLang env).run Φ := by
+        blk.terminator).run) @>
+      langH T SpawnOblig TermPost; Ms {{ Φ }}) :
+    P ⊢ WPi (embedLangStep tid
+      (({ stack := callers ++ [fr], state := st, unwind_payloads := up } : Thread (BasicMem T)).stepLang env).run) @>
+      langH T SpawnOblig TermPost; Ms {{ Φ }} := by
   rw [Thread.stepLang_terminator callers fr st up env blk hblk heq]
   exact hterm
 
@@ -405,90 +414,88 @@ private theorem place_pts_to_uninit_callwp {T : Type} [Target T]
   iexists bs; iexact Hraw
 
 theorem iwp_evalArgumentLang_byValue {T : Type} [Target T]
-    {hlc : HasLC} {GF : BundledGFunctors} [InvGS_gen hlc GF] [BasicMemGS T GF] [OutputGS GF]
-    (H_conc : iHandler (ConcSig (BasicMem T)) GF)
-    (TermPost : TerminationInfo → IProp GF)
-    {LeakPost : IProp GF}
+    {hlc : HasLC} {GF : BundledGFunctors}
+    [InvGS_gen hlc GF] [BasicMemGS T GF] [OutputGS GF] [ThreadStatusGS GF] [ParLockGS GF]
+    (SpawnOblig : ThreadId → Thread (BasicMem T) → IProp GF)
+    (TermPost : TerminationInfo → IProp GF) (tid : ThreadId) {Ms : CoPset}
     (self : Thread (BasicMem T)) (env : GlobalEnv (BasicMem T)) (valExpr : ValueExpr)
     (Φ : (Value (BasicProvenance Unit) × Ty) × Thread (BasicMem T) → IProp GF)
     (P : IProp GF)
-    (hval : P ⊢ iwp_itree (lang_iHandler T H_conc LeakPost) TermPost (self.evalValueLang env valExpr).run Φ) :
-    P ⊢ iwp_itree (lang_iHandler T H_conc LeakPost) TermPost
-      (self.evalArgumentLang env (.ByValue valExpr)).run Φ := by
-  exact hval
+    (hval : P ⊢ WPi (embedLangStep tid (self.evalValueLang env valExpr).run) @>
+      langH T SpawnOblig TermPost; Ms {{ Φ }}) :
+    P ⊢ WPi (embedLangStep tid (self.evalArgumentLang env (.ByValue valExpr)).run) @>
+      langH T SpawnOblig TermPost; Ms {{ Φ }} :=
+  hval
 
 theorem iwp_evalArgumentLang_inPlace {T : Type} [Target T]
-    {hlc : HasLC} {GF : BundledGFunctors} [InvGS_gen hlc GF] [BasicMemGS T GF] [OutputGS GF]
-    (H_conc : iHandler (ConcSig (BasicMem T)) GF)
-    (TermPost : TerminationInfo → IProp GF)
-    {LeakPost : IProp GF}
+    {hlc : HasLC} {GF : BundledGFunctors}
+    [InvGS_gen hlc GF] [BasicMemGS T GF] [OutputGS GF] [ThreadStatusGS GF] [ParLockGS GF]
+    (SpawnOblig : ThreadId → Thread (BasicMem T) → IProp GF)
+    (TermPost : TerminationInfo → IProp GF) (tid : ThreadId)
     (self : Thread (BasicMem T)) (env : GlobalEnv (BasicMem T)) (placeExpr : PlaceExpr)
     (Φ : (Value (BasicProvenance Unit) × Ty) × Thread (BasicMem T) → IProp GF)
     (P : IProp GF)
-    (hplace : P ⊢ iwp_itree (lang_iHandler T H_conc LeakPost) NoErrPost (self.evalPlaceLang env placeExpr).run
-      (fun ((p, ty), th1) => iprop(∃ v D,
+    (hplace : P ⊢ WPi (embedLangStep tid (self.evalPlaceLang env placeExpr).run) @>
+      langH T SpawnOblig NoErrPost; ⊤
+      {{ fun ((p, ty), th1) => iprop(∃ v D,
         ⌜ty.Wf T env.prog ∧
-          (D ⊢ iwp_itree (lang_iHandler T H_conc LeakPost) NoErrPost (env.checkValueDerefLang v ty).run (fun () => D))⌝ ∗
+          (D ⊢ WPi (embedLangStep tid (env.checkValueDerefLang v ty).run) @>
+            langH T SpawnOblig NoErrPost; ⊤ {{ fun () => D }})⌝ ∗
         place_pts T env p (.own 1) v ty ∗ D ∗
-        (place_pts_uninit T env p (.own 1) ty ∗ val_valid T env v ty ∗ D -∗ Φ ((v, ty), th1))))) :
-    P ⊢ iwp_itree (lang_iHandler T H_conc LeakPost) TermPost
-      (self.evalArgumentLang env (.InPlace placeExpr)).run Φ := by
+        (place_pts_uninit T env p (.own 1) ty ∗ val_valid T env v ty ∗ D -∗ Φ ((v, ty), th1))) }}) :
+    P ⊢ WPi (embedLangStep tid (self.evalArgumentLang env (.InPlace placeExpr)).run) @>
+      langH T SpawnOblig TermPost; ⊤ {{ Φ }} := by
   iintro HP
   unfold Thread.evalArgumentLang
   dsimp only
-  iapply (iwp_itree_noErr_bind (lang_iHandler T H_conc LeakPost) TermPost (self.evalPlaceLang env placeExpr))
+  iapply (wpi_lang_noErr_bind SpawnOblig TermPost tid ⊤ ⊤ ⊤ (self.evalPlaceLang env placeExpr))
   ihave H1 := hplace $$ HP
-  iapply iwp_itree_mono $$ H1
-  intro ((p, ty), th1)
+  iapply wpi_wand $$ H1
+  iintro %res
+  rcases res with ⟨⟨p, ty⟩, th1⟩
   iintro ⟨%v, %D, %⟨hwf, hDeref⟩, Hp, HD, Hwand⟩
-  iapply (iwp_itree_noErr_bind (lang_iHandler T H_conc LeakPost) TermPost (env.placeLoadLang p ty))
-  ihave Hld := iwp_placeLoad H_conc NoErrPost env p (.own 1) v ty D hwf hDeref $$ [Hp HD]
+  iapply (wpi_lang_noErr_bind SpawnOblig TermPost tid ⊤ ⊤ ⊤ (env.placeLoadLang p ty))
+  ihave Hld := iwp_placeLoad SpawnOblig NoErrPost tid env p (.own 1) v ty D hwf hDeref $$ [Hp HD]
   · isplitl [Hp]; · iexact Hp
     · iexact HD
-  ihave Hw1 := iwp_itree_frame_r (lang_iHandler T H_conc LeakPost) NoErrPost _ _ _ $$ Hwand Hld
-  iapply iwp_itree_mono $$ Hw1
-  intro val; iintro ⟨⟨%hval, Hp', HD'⟩, Hwand⟩; subst val
+  iapply wpi_wand $$ Hld
+  iintro %val ⟨%hval, Hp', HD'⟩; subst val
   ihave ⟨Huninit, Hv⟩ := place_pts_to_uninit_and_valid env p v ty $$ Hp'
-  iapply (iwp_itree_noErr_bind (lang_iHandler T H_conc LeakPost) TermPost
-    (env.prepareForInplacePassingLang p ty))
-  ihave Hprep := iwp_prepareForInplacePassingLang H_conc NoErrPost env p ty $$ Huninit
-  ihave Hw2 := iwp_itree_frame_r (lang_iHandler T H_conc LeakPost) NoErrPost _ _
-    (iprop(val_valid T env v ty ∗ D ∗ (place_pts_uninit T env p (.own 1) ty ∗ val_valid T env v ty ∗ D -∗ Φ ((v, ty), th1)))) $$
-    [Hv HD' Hwand] Hprep
-  · isplitl [Hv]; · iexact Hv
-    isplitl [HD']; · iexact HD'
-    iexact Hwand
-  iapply iwp_itree_mono $$ Hw2
-  intro (); iintro ⟨Huninit', Hv, HD', Hwand⟩
-  dsimp only [ExceptT.run, ExceptT.mk, ITree.pure, Pure.pure, ExceptT.pure, iwp_itree]
-  imodintro
+  iapply (wpi_lang_noErr_bind SpawnOblig TermPost tid ⊤ ⊤ ⊤ (env.prepareForInplacePassingLang p ty))
+  ihave Hprep := iwp_prepareForInplacePassingLang SpawnOblig NoErrPost tid env p ty $$ Huninit
+  iapply wpi_wand $$ Hprep
+  iintro %u Huninit'; cases u
+  rw [embedLangStep_pure]
+  iapply wpi_pure
   iapply Hwand
   isplitl [Huninit']; · iexact Huninit'
   isplitl [Hv]; · iexact Hv
   iexact HD'
 
 theorem iwp_evalArgumentLang_inPlace_noSafePtrs {T : Type} [Target T]
-    {hlc : HasLC} {GF : BundledGFunctors} [InvGS_gen hlc GF] [BasicMemGS T GF] [OutputGS GF]
-    (H_conc : iHandler (ConcSig (BasicMem T)) GF)
-    (TermPost : TerminationInfo → IProp GF)
-    {LeakPost : IProp GF}
+    {hlc : HasLC} {GF : BundledGFunctors}
+    [InvGS_gen hlc GF] [BasicMemGS T GF] [OutputGS GF] [ThreadStatusGS GF] [ParLockGS GF]
+    (SpawnOblig : ThreadId → Thread (BasicMem T) → IProp GF)
+    (TermPost : TerminationInfo → IProp GF) (tid : ThreadId)
     (self : Thread (BasicMem T)) (env : GlobalEnv (BasicMem T)) (placeExpr : PlaceExpr)
     (Φ : (Value (BasicProvenance Unit) × Ty) × Thread (BasicMem T) → IProp GF)
     (P : IProp GF)
-    (hplace : P ⊢ iwp_itree (lang_iHandler T H_conc LeakPost) NoErrPost (self.evalPlaceLang env placeExpr).run
-      (fun ((p, ty), th1) => iprop(∃ v,
+    (hplace : P ⊢ WPi (embedLangStep tid (self.evalPlaceLang env placeExpr).run) @>
+      langH T SpawnOblig NoErrPost; ⊤
+      {{ fun ((p, ty), th1) => iprop(∃ v,
         ⌜ty.Wf T env.prog ∧ ty.hasNoSafePtrs = true⌝ ∗
         place_pts T env p (.own 1) v ty ∗
-        (place_pts_uninit T env p (.own 1) ty ∗ val_valid T env v ty -∗ Φ ((v, ty), th1))))) :
-    P ⊢ iwp_itree (lang_iHandler T H_conc LeakPost) TermPost
-      (self.evalArgumentLang env (.InPlace placeExpr)).run Φ := by
-  refine iwp_evalArgumentLang_inPlace H_conc TermPost self env placeExpr Φ P ?_
+        (place_pts_uninit T env p (.own 1) ty ∗ val_valid T env v ty -∗ Φ ((v, ty), th1))) }}) :
+    P ⊢ WPi (embedLangStep tid (self.evalArgumentLang env (.InPlace placeExpr)).run) @>
+      langH T SpawnOblig TermPost; ⊤ {{ Φ }} := by
+  refine iwp_evalArgumentLang_inPlace SpawnOblig TermPost tid self env placeExpr Φ P ?_
   iintro HP
   ihave H1 := hplace $$ HP
-  iapply iwp_itree_mono $$ H1
-  intro ((p, ty), th1)
+  iapply wpi_wand $$ H1
+  iintro %res
+  rcases res with ⟨⟨p, ty⟩, th1⟩
   iintro ⟨%v, %⟨hwf, hno⟩, Hp, Hwand⟩
-  icases (show place_pts T env p (.own 1) v ty ⊢@{IProp GF}
+  ihave ⟨Hp', #Hv⟩ := (show place_pts T env p (.own 1) v ty ⊢@{IProp GF}
       iprop(place_pts T env p (.own 1) v ty ∗ val_valid T env v ty) from by
     unfold place_pts
     iintro ⟨%bs, %henc, Hraw, #Hv⟩
@@ -496,47 +503,45 @@ theorem iwp_evalArgumentLang_inPlace_noSafePtrs {T : Type} [Target T]
     · iexists bs; isplitr; · ipureintro; exact henc
       isplitl [Hraw]; · iexact Hraw
       · iexact Hv
-    · iexact Hv) $$ Hp with ⟨Hp', Hv⟩
+    · iexact Hv) $$ Hp
   iexists v, iprop(val_valid T env v ty)
   isplitr
   · ipureintro
     refine ⟨hwf, ?_⟩
-    iintro Hv'
-    icases (val_valid_dup T env v ty) $$ Hv' with ⟨Hv1, Hv2⟩
-    ihave Hdf := iwp_checkValueDerefLang_of_noSafePtrs H_conc NoErrPost env v ty hno $$ Hv1
-    ihave Hfr := iwp_itree_frame_r (lang_iHandler T H_conc LeakPost) NoErrPost _ _
-      (val_valid T env v ty) $$ Hv2 Hdf
-    iapply iwp_itree_mono $$ Hfr
-    intro (); iintro ⟨_, Hv2'⟩; iexact Hv2'
+    iintro #Hv'
+    ihave Hdf := iwp_checkValueDerefLang_of_noSafePtrs SpawnOblig NoErrPost tid (Ms := ⊤) env v ty hno $$ Hv'
+    iapply wpi_wand $$ Hdf
+    iintro %u _; cases u; iexact Hv'
   isplitl [Hp']; · iexact Hp'
-  isplitl [Hv]; · iexact Hv
-  iintro ⟨Huninit, Hv, _⟩
+  isplitr [Hwand]; · iexact Hv
+  iintro ⟨Huninit, Hv1, _⟩
   iapply Hwand
   isplitl [Huninit]; · iexact Huninit
-  iexact Hv
+  iexact Hv1
 
 /-- Recursive weakest-precondition combinator for evaluating `SpecList ArgumentExpr` left-to-right. -/
 def evalArgsWP {T : Type} [Target T]
-    {hlc : HasLC} {GF : BundledGFunctors} [InvGS_gen hlc GF] [BasicMemGS T GF] [OutputGS GF]
-    (H_conc : iHandler (ConcSig (BasicMem T)) GF)
-    (LeakPost : IProp GF)
+    {hlc : HasLC} {GF : BundledGFunctors}
+    [InvGS_gen hlc GF] [BasicMemGS T GF] [OutputGS GF] [ThreadStatusGS GF] [ParLockGS GF]
+    (SpawnOblig : ThreadId → Thread (BasicMem T) → IProp GF) (tid : ThreadId)
     (env : GlobalEnv (BasicMem T)) :
     SpecList ArgumentExpr → Thread (BasicMem T) →
     (SpecList (Value (BasicProvenance Unit) × Ty) × Thread (BasicMem T) → IProp GF) → IProp GF
   | [], th, Φ => Φ ([], th)
   | arg :: rest, th, Φ =>
-    iwp_itree (lang_iHandler T H_conc LeakPost) NoErrPost (th.evalArgumentLang env arg).run
-      (fun (v, th1) => evalArgsWP H_conc LeakPost env rest th1 (fun (vs, th2) => Φ (v :: vs, th2)))
+    WPi (embedLangStep tid (th.evalArgumentLang env arg).run) @>
+      langH T SpawnOblig NoErrPost; ⊤
+      {{ fun (v, th1) => evalArgsWP SpawnOblig tid env rest th1 (fun (vs, th2) => Φ (v :: vs, th2)) }}
 
 theorem evalArgsWP_mono {T : Type} [Target T]
-    {hlc : HasLC} {GF : BundledGFunctors} [InvGS_gen hlc GF] [BasicMemGS T GF] [OutputGS GF]
-    (H_conc : iHandler (ConcSig (BasicMem T)) GF)
-    (LeakPost : IProp GF)
+    {hlc : HasLC} {GF : BundledGFunctors}
+    [InvGS_gen hlc GF] [BasicMemGS T GF] [OutputGS GF] [ThreadStatusGS GF] [ParLockGS GF]
+    (SpawnOblig : ThreadId → Thread (BasicMem T) → IProp GF) (tid : ThreadId)
     (env : GlobalEnv (BasicMem T))
     (args : SpecList ArgumentExpr) (th : Thread (BasicMem T))
     (Φ Ψ : SpecList (Value (BasicProvenance Unit) × Ty) × Thread (BasicMem T) → IProp GF) :
-    (∀ res, Φ res -∗ Ψ res) ∗ evalArgsWP H_conc LeakPost env args th Φ ⊢
-      evalArgsWP H_conc LeakPost env args th Ψ := by
+    (∀ res, Φ res -∗ Ψ res) ∗ evalArgsWP SpawnOblig tid env args th Φ ⊢
+      evalArgsWP SpawnOblig tid env args th Ψ := by
   induction args generalizing th Φ Ψ with
   | nil =>
     dsimp only [evalArgsWP]
@@ -545,86 +550,93 @@ theorem evalArgsWP_mono {T : Type} [Target T]
   | cons arg rest ih =>
     dsimp only [evalArgsWP]
     iintro ⟨Hwand, Hwp⟩
-    ihave Hw := iwp_itree_frame_r (lang_iHandler T H_conc LeakPost) NoErrPost _ _ _ $$ Hwand Hwp
-    iapply iwp_itree_mono $$ Hw
-    intro (v, th1)
-    iintro ⟨Hrest, Hwand⟩
+    iapply wpi_wand $$ Hwp
+    iintro %res Hrest
+    rcases res with ⟨v, th1⟩
     iapply (ih th1 (fun (vs, th2) => Φ (v :: vs, th2)) (fun (vs, th2) => Ψ (v :: vs, th2)))
     isplitl [Hwand]
-    · iintro %res
-      rcases res with ⟨vs, th2⟩
+    · iintro %res2
+      rcases res2 with ⟨vs, th2⟩
       iintro Hφ
       iapply Hwand $$ Hφ
     · iexact Hrest
 
 theorem iwp_evalArgumentsLang {T : Type} [Target T]
-    {hlc : HasLC} {GF : BundledGFunctors} [InvGS_gen hlc GF] [BasicMemGS T GF] [OutputGS GF]
-    (H_conc : iHandler (ConcSig (BasicMem T)) GF)
-    (TermPost : TerminationInfo → IProp GF)
-    {LeakPost : IProp GF}
+    {hlc : HasLC} {GF : BundledGFunctors}
+    [InvGS_gen hlc GF] [BasicMemGS T GF] [OutputGS GF] [ThreadStatusGS GF] [ParLockGS GF]
+    (SpawnOblig : ThreadId → Thread (BasicMem T) → IProp GF)
+    (TermPost : TerminationInfo → IProp GF) (tid : ThreadId)
     (env : GlobalEnv (BasicMem T))
     (args : SpecList ArgumentExpr) (th : Thread (BasicMem T))
     (Φ : SpecList (Value (BasicProvenance Unit) × Ty) × Thread (BasicMem T) → IProp GF) :
-    evalArgsWP H_conc LeakPost env args th Φ ⊢
-      iwp_itree (lang_iHandler T H_conc LeakPost) TermPost
-        (SpecList.mapStateM args th fun arg th' => th'.evalArgumentLang env arg).run Φ := by
+    evalArgsWP SpawnOblig tid env args th Φ ⊢
+      WPi (embedLangStep tid
+        (SpecList.mapStateM args th fun arg th' => th'.evalArgumentLang env arg).run) @>
+        langH T SpawnOblig TermPost; ⊤ {{ Φ }} := by
   induction args generalizing TermPost th Φ with
   | nil =>
-    dsimp only [evalArgsWP, SpecList.mapStateM, Pure.pure, ExceptT.pure, ExceptT.run, ExceptT.mk,
-      ITree.pure, iwp_itree]
-    iintro Hφ; imodintro; iexact Hφ
+    dsimp only [evalArgsWP, SpecList.mapStateM]
+    rw [embedLangStep_pure]
+    iintro Hφ; iapply wpi_pure; iexact Hφ
   | cons arg rest ih =>
     dsimp only [evalArgsWP, SpecList.mapStateM]
     iintro Hwp
-    iapply (iwp_itree_noErr_bind (lang_iHandler T H_conc LeakPost) TermPost
-      (th.evalArgumentLang env arg))
-    iapply iwp_itree_mono $$ Hwp
-    intro (v, th1); iintro Hrest
-    iapply (iwp_itree_noErr_bind (lang_iHandler T H_conc LeakPost) TermPost)
+    iapply (wpi_lang_noErr_bind SpawnOblig TermPost tid ⊤ ⊤ ⊤ (th.evalArgumentLang env arg))
+    iapply wpi_wand $$ Hwp
+    iintro %res Hrest
+    rcases res with ⟨v, th1⟩
+    iapply (wpi_lang_noErr_bind SpawnOblig TermPost tid ⊤ ⊤ ⊤)
     ihave Hih := ih NoErrPost th1 (fun (vs, th2) => Φ (v :: vs, th2)) $$ Hrest
-    iapply iwp_itree_mono $$ Hih
-    intro (vs, th2); iintro HΦ
-    dsimp only [Pure.pure, ExceptT.pure, ExceptT.run, ExceptT.mk, ITree.pure, iwp_itree]
-    imodintro; iexact HΦ
+    iapply wpi_wand $$ Hih
+    iintro %res2 HΦ
+    rcases res2 with ⟨vs, th2⟩
+    rw [embedLangStep_pure]
+    iapply wpi_pure; iexact HΦ
 
 theorem iwp_evalArgumentsLang_nil {T : Type} [Target T]
-    {hlc : HasLC} {GF : BundledGFunctors} [InvGS_gen hlc GF] [BasicMemGS T GF] [OutputGS GF]
-    (H_conc : iHandler (ConcSig (BasicMem T)) GF)
-    (TermPost : TerminationInfo → IProp GF)
-    {LeakPost : IProp GF}
+    {hlc : HasLC} {GF : BundledGFunctors}
+    [InvGS_gen hlc GF] [BasicMemGS T GF] [OutputGS GF] [ThreadStatusGS GF] [ParLockGS GF]
+    (SpawnOblig : ThreadId → Thread (BasicMem T) → IProp GF)
+    (TermPost : TerminationInfo → IProp GF) (tid : ThreadId)
     (env : GlobalEnv (BasicMem T)) (th : Thread (BasicMem T))
     (Φ : SpecList (Value (BasicProvenance Unit) × Ty) × Thread (BasicMem T) → IProp GF) :
     Φ ([], th) ⊢
-      iwp_itree (lang_iHandler T H_conc LeakPost) TermPost
-        (SpecList.mapStateM [] th fun arg th' => th'.evalArgumentLang env arg).run Φ :=
-  iwp_evalArgumentsLang H_conc TermPost (LeakPost := LeakPost) env [] th Φ
+      WPi (embedLangStep tid
+        (SpecList.mapStateM [] th fun arg th' => th'.evalArgumentLang env arg).run) @>
+        langH T SpawnOblig TermPost; ⊤ {{ Φ }} :=
+  iwp_evalArgumentsLang SpawnOblig TermPost tid env [] th Φ
 
 theorem iwp_evalArgumentsLang_cons {T : Type} [Target T]
-    {hlc : HasLC} {GF : BundledGFunctors} [InvGS_gen hlc GF] [BasicMemGS T GF] [OutputGS GF]
-    (H_conc : iHandler (ConcSig (BasicMem T)) GF)
-    (TermPost : TerminationInfo → IProp GF)
-    {LeakPost : IProp GF}
+    {hlc : HasLC} {GF : BundledGFunctors}
+    [InvGS_gen hlc GF] [BasicMemGS T GF] [OutputGS GF] [ThreadStatusGS GF] [ParLockGS GF]
+    (SpawnOblig : ThreadId → Thread (BasicMem T) → IProp GF)
+    (TermPost : TerminationInfo → IProp GF) (tid : ThreadId)
     (env : GlobalEnv (BasicMem T))
     (arg : ArgumentExpr) (rest : SpecList ArgumentExpr) (th : Thread (BasicMem T))
     (Φ : SpecList (Value (BasicProvenance Unit) × Ty) × Thread (BasicMem T) → IProp GF)
     (P : IProp GF)
-    (hstep : P ⊢ iwp_itree (lang_iHandler T H_conc LeakPost) NoErrPost (th.evalArgumentLang env arg).run
-      (fun (v, th1) => iwp_itree (lang_iHandler T H_conc LeakPost) NoErrPost
-        (SpecList.mapStateM rest th1 fun a t => t.evalArgumentLang env a).run
-        (fun (vs, th2) => Φ (v :: vs, th2)))) :
-    P ⊢ iwp_itree (lang_iHandler T H_conc LeakPost) TermPost
-      (SpecList.mapStateM (arg :: rest) th fun a t => t.evalArgumentLang env a).run Φ := by
+    (hstep : P ⊢ WPi (embedLangStep tid (th.evalArgumentLang env arg).run) @>
+      langH T SpawnOblig NoErrPost; ⊤
+      {{ fun (v, th1) => WPi (embedLangStep tid
+        (SpecList.mapStateM rest th1 fun a t => t.evalArgumentLang env a).run) @>
+        langH T SpawnOblig NoErrPost; ⊤
+        {{ fun (vs, th2) => Φ (v :: vs, th2) }} }}) :
+    P ⊢ WPi (embedLangStep tid
+      (SpecList.mapStateM (arg :: rest) th fun a t => t.evalArgumentLang env a).run) @>
+      langH T SpawnOblig TermPost; ⊤ {{ Φ }} := by
   iintro HP
   dsimp only [SpecList.mapStateM]
-  iapply (iwp_itree_noErr_bind (lang_iHandler T H_conc LeakPost) TermPost)
+  iapply (wpi_lang_noErr_bind SpawnOblig TermPost tid ⊤ ⊤ ⊤)
   ihave H1 := hstep $$ HP
-  iapply iwp_itree_mono $$ H1
-  intro (v, th1); iintro H2
-  iapply (iwp_itree_noErr_bind (lang_iHandler T H_conc LeakPost) TermPost)
-  iapply iwp_itree_mono $$ H2
-  intro (vs, th2); iintro HΦ
-  dsimp only [Pure.pure, ExceptT.pure, ExceptT.run, ExceptT.mk, ITree.pure, iwp_itree]
-  imodintro; iexact HΦ
+  iapply wpi_wand $$ H1
+  iintro %res H2
+  rcases res with ⟨v, th1⟩
+  iapply (wpi_lang_noErr_bind SpawnOblig TermPost tid ⊤ ⊤ ⊤)
+  iapply wpi_wand $$ H2
+  iintro %res2 HΦ
+  rcases res2 with ⟨vs, th2⟩
+  rw [embedLangStep_pure]
+  iapply wpi_pure; iexact HΦ
 
 end ArgumentEvalWP
 
@@ -635,19 +647,6 @@ private theorem panicM_bind_ret_eq {α β : Type} (m : PanicM α) (f : α → Pa
   cases m with
   | ret a => exact ⟨a, rfl, h⟩
   | vis q k => cases h
-
-private theorem wfm_bind_isOk_callwp {α β : Type} (m : WfM α) (f : α → WfM β)
-    (h : (m >>= f).isOk = true) : ∃ a, m = .ok a ∧ (f a).isOk = true := by
-  cases m with
-  | error _ => cases h
-  | ok a => exact ⟨a, rfl, h⟩
-
-private theorem ensureWfPure_isOk_callwp (b : Bool) (msg : String)
-    (h : (ensureWfPure b msg).isOk = true) : b = true := by
-  unfold ensureWfPure at h
-  cases b with
-  | false => cases h
-  | true => rfl
 
 private theorem checkAbiCompatibility_patterned_left (inner ty2 : Ty) (pat : PrimPattern) :
     checkAbiCompatibility (.PatternedPrim inner pat) ty2 = checkAbiCompatibility inner ty2 := by
@@ -663,37 +662,6 @@ private theorem checkAbiCompatibility_patterned_right (ty1 inner : Ty) (pat : Pr
   | .Union _ _ _ _ | .Enum _ _ _ _ _ | .Slice _ | .TraitObject _ =>
     rw [checkAbiCompatibility.eq_def]
 termination_by sizeOf ty1
-decreasing_by simp_wf; omega
-
-private theorem unpattern_layout (T : Type) [Target T] (ty : Ty) :
-    ty.unpattern.layout? T = ty.layout? T ∧ ty.unpattern.layout T = ty.layout T := by
-  match ty with
-  | .PatternedPrim inner _ => exact unpattern_layout T inner
-  | .Int _ | .Bool | .Ptr _ | .Tuple _ _ _ | .Array _ _
-  | .Union _ _ _ _ | .Enum _ _ _ _ _ | .Slice _ | .TraitObject _ => exact ⟨rfl, rfl⟩
-termination_by sizeOf ty
-decreasing_by simp_wf; omega
-
-private theorem checkAbiCompatibility_unpattern_left (ty1 ty2 : Ty) :
-    checkAbiCompatibility ty1 ty2 = checkAbiCompatibility ty1.unpattern ty2 := by
-  match ty1 with
-  | .PatternedPrim inner pat =>
-    unfold Ty.unpattern
-    rw [checkAbiCompatibility_patterned_left, checkAbiCompatibility_unpattern_left inner ty2]
-  | .Int _ | .Bool | .Ptr _ | .Tuple _ _ _ | .Array _ _
-  | .Union _ _ _ _ | .Enum _ _ _ _ _ | .Slice _ | .TraitObject _ => rfl
-termination_by sizeOf ty1
-decreasing_by simp_wf; omega
-
-private theorem checkAbiCompatibility_unpattern_right (ty1 ty2 : Ty) :
-    checkAbiCompatibility ty1 ty2 = checkAbiCompatibility ty1 ty2.unpattern := by
-  match ty2 with
-  | .PatternedPrim inner pat =>
-    unfold Ty.unpattern
-    rw [checkAbiCompatibility_patterned_right, checkAbiCompatibility_unpattern_right ty1 inner]
-  | .Int _ | .Bool | .Ptr _ | .Tuple _ _ _ | .Array _ _
-  | .Union _ _ _ _ | .Enum _ _ _ _ _ | .Slice _ | .TraitObject _ => rfl
-termination_by sizeOf ty2
 decreasing_by simp_wf; omega
 
 private theorem intType_beq_eq {a b : IntType} (h : (a == b) = true) : a = b := by
@@ -740,12 +708,12 @@ private theorem checkAbiCompatibility_layout_aux (T : Type) [Target T] :
     exact ⟨ih.1, ih.2⟩
   | .Int i1, .Int i2, h => by
     rw [checkAbiCompatibility.eq_def] at h
-    have heq := intType_beq_eq (ITree.ret.inj h)
+    have heq := intType_beq_eq (Specr.ITree.ret.inj h)
     subst heq; exact ⟨rfl, rfl⟩
   | .Bool, .Bool, _ => ⟨rfl, rfl⟩
   | .Ptr p1, .Ptr p2, h => by
     rw [checkAbiCompatibility.eq_def] at h
-    have hmk := pointerMetaKind_beq_eq (ITree.ret.inj h)
+    have hmk := pointerMetaKind_beq_eq (Specr.ITree.ret.inj h)
     simp [Ty.layout?, Ty.layout, hmk]
   | .Tuple cFields cHead cUnsized, .Tuple kFields kHead kUnsized, h => by
     rw [checkAbiCompatibility.eq_def] at h
@@ -759,7 +727,7 @@ private theorem checkAbiCompatibility_layout_aux (T : Type) [Target T] :
     · simp [hlen] at h4; cases h4
     · simp only [hlen, Bool.false_eq_true, ↓reduceIte] at h4
       obtain ⟨_, _, h5⟩ := panicM_bind_ret_eq _ _ _ h4
-      have hres := ITree.ret.inj h5
+      have hres := Specr.ITree.ret.inj h5
       simp only [Bool.and_eq_true] at hres
       rcases hres with ⟨⟨_, hsz⟩, hal⟩
       have hsz' := size_beq_eq hsz
@@ -770,7 +738,7 @@ private theorem checkAbiCompatibility_layout_aux (T : Type) [Target T] :
     rw [checkAbiCompatibility.eq_def] at h
     dsimp only at h
     obtain ⟨elemOk, helem, hret⟩ := panicM_bind_ret_eq _ _ _ h
-    have hres := ITree.ret.inj hret
+    have hres := Specr.ITree.ret.inj hret
     simp only [Bool.and_eq_true, beq_iff_eq] at hres
     rcases hres with ⟨rfl, rfl⟩
     have ih := checkAbiCompatibility_layout_aux T cElem kElem helem
@@ -783,7 +751,7 @@ private theorem checkAbiCompatibility_layout_aux (T : Type) [Target T] :
     · simp [hlen] at h; cases h
     · simp only [hlen, Bool.false_eq_true, ↓reduceIte] at h
       obtain ⟨_, _, h5⟩ := panicM_bind_ret_eq _ _ _ h
-      have hres := ITree.ret.inj h5
+      have hres := Specr.ITree.ret.inj h5
       simp only [Bool.and_eq_true] at hres
       rcases hres with ⟨⟨⟨_, _⟩, hsz⟩, hal⟩
       have hsz' := size_beq_eq hsz
@@ -797,7 +765,7 @@ private theorem checkAbiCompatibility_layout_aux (T : Type) [Target T] :
     · simp [hlen] at h; cases h
     · simp only [hlen, Bool.false_eq_true, ↓reduceIte] at h
       obtain ⟨_, _, h5⟩ := panicM_bind_ret_eq _ _ _ h
-      have hres := ITree.ret.inj h5
+      have hres := Specr.ITree.ret.inj h5
       simp only [Bool.and_eq_true] at hres
       rcases hres with ⟨⟨⟨⟨_, _⟩, _⟩, hsz⟩, hal⟩
       have hsz' := size_beq_eq hsz
@@ -974,7 +942,9 @@ theorem Function.wf_locals_get {T : Type} [Target T] {prog : Program} {func : Fu
       ty.layout T = .ret (.Sized sz al) := by
   have hwf_ok : func.checkWf T prog = .ok () := by
     unfold Function.Wf at hwf
-    cases hc : func.checkWf T prog <;> rw [hc] at hwf <;> simp [Except.isOk, Except.toBool] at hwf
+    cases hc : func.checkWf T prog with
+    | error _ => simp [hc, Except.isOk, Except.toBool] at hwf
+    | ok _ => rfl
   unfold Function.checkWf at hwf_ok
   let step : Ty → PUnit → WfM (ForInStep PUnit) := fun ty _ => do
     ty.checkWf T prog
@@ -1033,7 +1003,7 @@ private theorem specSet_insert_cons_callwp {K : Type} [Ord K] (x e : K) (tl : Li
   unfold SpecSet.insert
   dsimp only
   conv => lhs; whnf
-  cases compare x e <;> first | rfl | dsimp only
+  cases compare x e <;> rfl
 
 private theorem specSet_mem_insert_iff {K : Type} [Ord K] [Std.LawfulEqOrd K]
     (elems : List K) (x y : K) :
@@ -1091,7 +1061,9 @@ theorem Function.wf_args_nodup_and_ret {T : Type} [Target T] {prog : Program} {f
       ∀ a ∈ func.args, func.locals.containsKey a = true := by
   have hwf_ok : func.checkWf T prog = .ok () := by
     unfold Function.Wf at hwf
-    cases hc : func.checkWf T prog <;> rw [hc] at hwf <;> simp [Except.isOk, Except.toBool] at hwf
+    cases hc : func.checkWf T prog with
+    | error _ => simp [hc, Except.isOk, Except.toBool] at hwf
+    | ok _ => rfl
   unfold Function.checkWf at hwf_ok
   obtain ⟨_, _, h1⟩ := except_bind_ok_callwp hwf_ok
   obtain ⟨start_live, hfor, h2⟩ := except_bind_ok_callwp h1
@@ -1178,13 +1150,14 @@ end AbiAndWfHelpers
 
 section FrameLifecycleWP
 
-private theorem liftM_panic_ret_callwp {M : Type} [inst : Memory M] {α : Type} (x : α) (t : ITree PanicSig α)
-    (ht : t = .ret x) : (liftM t : LangStepM M α) = pure x := by
-  change ITree.liftPanic (Functor.map Except.ok t) = _
+private theorem liftM_panic_ret_callwp {M : Type} [Memory M] {α : Type} (x : α)
+    (t : Specr.ITree PanicSig α) (ht : t = .ret x) :
+    (liftM t : LangStepM M α) = pure x := by
+  change Specr.ITree.liftPanic (Functor.map Except.ok t) = _
   rw [ht]; rfl
 
 private theorem place_pts_uninit_unpack_callwp {T : Type} [Target T]
-    {hlc : HasLC} {GF : BundledGFunctors} [InvGS_gen hlc GF] [BasicMemGS T GF]
+    {GF : BundledGFunctors} [BasicMemGS T GF]
     (env : GlobalEnv (BasicMem T)) (ptr : ThinPointer (BasicProvenance Unit))
     (aid : AllocId) (sz : Size) (al : Align) (ty : Ty)
     (hprov : ptr.provenance = some (aid, ()))
@@ -1193,23 +1166,9 @@ private theorem place_pts_uninit_unpack_callwp {T : Type} [Target T]
       place_pts_uninit T env { ptr := ptr.widen none, aligned := true } (.own 1) ty ⊢@{IProp GF}
       ∃ bs, ⌜bs.length = sz.bytesNat⌝ ∗ alloc_slice_pts (T := T) aid ⟨0⟩ (.own 1) bs := by
   iintro ⟨#Hinfo, Huninit⟩
-  icases (show place_pts_uninit T env { ptr := ptr.widen none, aligned := true } (.own 1) ty ⊢@{IProp GF}
-      iprop(∃ bs, place_pts_raw T env { ptr := ptr.widen none, aligned := true } (.own 1) bs ty) from by
-      unfold place_pts_uninit; exact .rfl) $$ Huninit with ⟨%bs, Hraw⟩
-  icases (show place_pts_raw T env { ptr := ptr.widen none, aligned := true } (.own 1) bs ty ⊢@{IProp GF}
-      iprop(∃ id', ∃ kind', ∃ base_addr', ∃ alloc_sz', ∃ alloc_al', ∃ off', ∃ size', ∃ align',
-        ⌜({ ptr := ptr.widen none, aligned := true } : Place (BasicProvenance Unit)).aligned = true ∧
-          ({ ptr := ptr.widen none, aligned := true } : Place (BasicProvenance Unit)).ptr.thin_pointer.provenance = some (id', ()) ∧
-          off'.bytes = ({ ptr := ptr.widen none, aligned := true } : Place (BasicProvenance Unit)).ptr.thin_pointer.addr - base_addr' ∧
-          ty.layout? T = some (.Sized size' align') ∧
-          ty.layout T = .ret (.Sized size' align') ∧
-          align'.isAligned ({ ptr := ptr.widen none, aligned := true } : Place (BasicProvenance Unit)).ptr.thin_pointer.addr = true ∧
-          bs.length = size'.bytesNat⌝ ∗
-        alloc_info (T := T) id' kind' base_addr' alloc_sz' alloc_al' ∗
-        alloc_slice_pts (T := T) id' off' (.own 1) bs) from by
-      unfold place_pts_raw; exact .rfl) $$ Hraw with
-    ⟨%id', %kind', %base_addr', %alloc_sz', %alloc_al', %off', %size', %align',
-      ⟨%_, %hp', %hoff', %hl', %_, %_, %hlen'⟩, #Hinfo', Hslice⟩
+  ieval (unfold place_pts_uninit place_pts_raw) at Huninit
+  icases Huninit with ⟨%bs, %id', %kind', %base_addr', %alloc_sz', %alloc_al', %off', %size', %align',
+    ⟨%_, %hp', %hoff', %hl', %_, %_, %hlen'⟩, #Hinfo', Hslice⟩
   have hid : id' = aid := by
     have : (some (id', ()) : Option (AllocId × Unit)) = some (aid, ()) := by
       simpa [ThinPointer.widen] using hp'.symm.trans hprov
@@ -1244,10 +1203,10 @@ def local_slot_res (T : Type) [Target T] {GF : BundledGFunctors} [BasicMemGS T G
     place_pts_uninit T env { ptr := entry.2.widen none, aligned := true } (.own 1) ty)
 
 private theorem iwp_storageDead_local_callwp {T : Type} [Target T]
-    {hlc : HasLC} {GF : BundledGFunctors} [InvGS_gen hlc GF] [BasicMemGS T GF] [OutputGS GF]
-    (H_conc : iHandler (ConcSig (BasicMem T)) GF)
-    (TermPost : TerminationInfo → IProp GF)
-    {LeakPost : IProp GF}
+    {hlc : HasLC} {GF : BundledGFunctors}
+    [InvGS_gen hlc GF] [BasicMemGS T GF] [OutputGS GF] [ThreadStatusGS GF] [ParLockGS GF]
+    (SpawnOblig : ThreadId → Thread (BasicMem T) → IProp GF)
+    (TermPost : TerminationInfo → IProp GF) (tid : ThreadId) {Ms : CoPset}
     (env : GlobalEnv (BasicMem T))
     (fr : StackFrame (BasicMem T)) (k : LocalName)
     (ptr : ThinPointer (BasicProvenance Unit)) (locals' : SpecMap LocalName (ThinPointer (BasicProvenance Unit)))
@@ -1259,16 +1218,17 @@ private theorem iwp_storageDead_local_callwp {T : Type} [Target T]
     alloc_info (T := T) aid .Stack ptr.addr sz al ∗
       alloc_alive (T := T) aid .Stack sz (.own 1) ∗
       place_pts_uninit T env { ptr := ptr.widen none, aligned := true } (.own 1) ty ⊢
-      iwp_itree (lang_iHandler T H_conc LeakPost) TermPost (fr.storageDeadLang k).run
-        (fun fr' => iprop(⌜fr' = { fr with locals := locals' }⌝)) := by
+      WPi (embedLangStep tid (fr.storageDeadLang k).run) @>
+        langH T SpawnOblig TermPost; Ms
+        {{ fun fr' => iprop(⌜fr' = { fr with locals := locals' }⌝) }} := by
   iintro ⟨#Hinfo, Halive, Huninit⟩
   ihave ⟨%bs, %hbs_len, Hslice⟩ := place_pts_uninit_unpack_callwp env ptr aid sz al ty hprov hlay $$ [Hinfo Huninit]
   · isplitr; · iexact Hinfo
     iexact Huninit
   have hlay_ret : ty.layout T = .ret (.Sized sz al) := Ty.layout_eq_ret_of_layout? T ty (.Sized sz al) hlay
-  iapply (iwp_stackFrame_storageDeadLang H_conc TermPost (LeakPost := LeakPost)
+  iapply (iwp_stackFrame_storageDeadLang SpawnOblig TermPost tid (Ms := Ms)
     fr k ty sz al ptr locals' aid bs hidx hlay_ret hrem hprov hbs_len) $$ [Hinfo Halive Hslice]
-  isplitl [Hinfo]; · iexact Hinfo
+  isplitr [Halive Hslice]; · iexact Hinfo
   isplitl [Halive]; · iexact Halive
   iexact Hslice
 
@@ -1292,13 +1252,14 @@ private theorem forIn'_loop_cons {m : Type → Type} [Monad m] {α β : Type}
 
 /-- General stack-frame teardown WP for an arbitrary `fr.locals` map. -/
 theorem iwp_teardownLocalsLang {T : Type} [Target T]
-    {hlc : HasLC} {GF : BundledGFunctors} [InvGS_gen hlc GF] [BasicMemGS T GF] [OutputGS GF]
-    (H_conc : iHandler (ConcSig (BasicMem T)) GF)
-    (TermPost : TerminationInfo → IProp GF)
-    {LeakPost : IProp GF}
+    {hlc : HasLC} {GF : BundledGFunctors}
+    [InvGS_gen hlc GF] [BasicMemGS T GF] [OutputGS GF] [ThreadStatusGS GF] [ParLockGS GF]
+    (SpawnOblig : ThreadId → Thread (BasicMem T) → IProp GF)
+    (TermPost : TerminationInfo → IProp GF) (tid : ThreadId) {Ms : CoPset}
     (env : GlobalEnv (BasicMem T)) (fr : StackFrame (BasicMem T)) :
     listSep (local_slot_res T env fr.func) fr.locals.entries ⊢
-      iwp_itree (lang_iHandler T H_conc LeakPost) TermPost fr.teardownLocalsLang.run (fun () => iprop(emp)) := by
+      WPi (embedLangStep tid fr.teardownLocalsLang.run) @>
+        langH T SpawnOblig TermPost; Ms {{ fun () => emp }} := by
   let step : LocalName → StackFrame (BasicMem T) → LangStepM (BasicMem T) (ForInStep (StackFrame (BasicMem T))) :=
     fun loc fr0 => do
       let fr1 ← fr0.storageDeadLang loc
@@ -1310,19 +1271,19 @@ theorem iwp_teardownLocalsLang {T : Type} [Target T]
       keys = entries.map Prod.fst →
       fr0.locals = ⟨entries⟩ →
       listSep (local_slot_res T env fr0.func) entries ⊢
-        iwp_itree (lang_iHandler T H_conc LeakPost) NoErrPost
+        WPi (embedLangStep tid
           (List.forIn'.loop (m := LangStepM (BasicMem T)) keys0 (fun loc _ s => step loc s)
-            keys fr0 hl).run
-          (fun fr1 => iprop(⌜fr1.extra = fr0.extra⌝)) := by
+            keys fr0 hl).run) @>
+          langH T SpawnOblig NoErrPost; Ms
+          {{ fun fr1 => iprop(⌜fr1.extra = fr0.extra⌝) }} := by
     intro keys0 keys entries
     induction entries generalizing keys with
     | nil =>
       intro fr0 hl hkeys _
       simp only [List.map_nil] at hkeys
       subst hkeys
-      rw [forIn'_loop_nil]
-      dsimp only [Pure.pure, ExceptT.pure, ExceptT.run, ExceptT.mk, ITree.pure, iwp_itree]
-      iintro _; imodintro; ipureintro; rfl
+      rw [forIn'_loop_nil, embedLangStep_pure]
+      iintro _; iapply wpi_pure; ipureintro; rfl
     | cons hd tl ih =>
       rcases hd with ⟨k, ptr⟩
       intro fr0 hl hkeys hloc
@@ -1332,25 +1293,23 @@ theorem iwp_teardownLocalsLang {T : Type} [Target T]
       iintro ⟨Hhd, Htl⟩
       rw [forIn'_loop_cons]
       dsimp only [step]
-      iapply (iwp_itree_noErr_bind (lang_iHandler T H_conc LeakPost) NoErrPost)
-      iapply (iwp_itree_noErr_bind (lang_iHandler T H_conc LeakPost) NoErrPost (fr0.storageDeadLang k))
+      iapply (wpi_lang_noErr_bind SpawnOblig NoErrPost tid Ms Ms Ms)
+      iapply (wpi_lang_noErr_bind SpawnOblig NoErrPost tid Ms Ms Ms (fr0.storageDeadLang k))
       icases Hhd with ⟨%id, %sz, %al, %ty, %⟨hfty, hlay, hprov⟩, Hinfo, Halive, Huninit⟩
       have hidx : fr0.func.locals.indexAtM k = .ret ty := by
         dsimp [SpecMap.indexAtM]; rw [hfty]; rfl
       have hrem : fr0.locals.remove k = (some ptr, ⟨tl⟩) := by
         rw [hloc]; exact specMap_remove_cons_head k ptr tl
-      ihave Hsd := iwp_storageDead_local_callwp H_conc NoErrPost (LeakPost := LeakPost)
+      ihave Hsd := iwp_storageDead_local_callwp SpawnOblig NoErrPost tid (Ms := Ms)
         env fr0 k ptr ⟨tl⟩ id sz al ty hidx hrem hprov hlay $$ [Hinfo Halive Huninit]
       · isplitl [Hinfo]; · iexact Hinfo
         isplitl [Halive]; · iexact Halive
         iexact Huninit
-      ihave Hw := iwp_itree_frame_r (lang_iHandler T H_conc LeakPost) NoErrPost _ _ _ $$ Htl Hsd
-      iapply iwp_itree_mono $$ Hw
-      intro fr1; iintro ⟨%hfr1, Htl⟩
+      iapply wpi_wand $$ Hsd
+      iintro %fr1 %hfr1
       subst hfr1
-      conv => arg 2; arg 3; dsimp only [Pure.pure, ExceptT.pure, ExceptT.run, ExceptT.mk, ITree.pure]
-      dsimp only [iwp_itree]
-      imodintro
+      rw [embedLangStep_pure]
+      iapply wpi_pure
       have htl_mem : ∃ bs, bs ++ tl.map Prod.fst = keys0 := by
         rcases hl with ⟨bs, hleq⟩
         exact ⟨bs ++ [k], by simpa using hleq⟩
@@ -1359,18 +1318,18 @@ theorem iwp_teardownLocalsLang {T : Type} [Target T]
   iintro Hlocs
   unfold StackFrame.teardownLocalsLang
   dsimp only
-  iapply (iwp_itree_noErr_bind (lang_iHandler T H_conc LeakPost) TermPost)
+  iapply (wpi_lang_noErr_bind SpawnOblig TermPost tid Ms Ms Ms)
   have hfor : (forIn (m := LangStepM (BasicMem T)) fr.locals.keys fr
       (fun loc fr0 => do let fr1 ← fr0.storageDeadLang loc; Pure.pure (ForInStep.yield fr1))) =
       List.forIn'.loop (m := LangStepM (BasicMem T)) fr.locals.keys
         (fun loc _ s => step loc s) (fr.locals.entries.map Prod.fst) fr ⟨[], rfl⟩ := rfl
   rw [hfor]
   ihave H1 := hloop fr.locals.keys (fr.locals.entries.map Prod.fst) fr.locals.entries fr ⟨[], rfl⟩ rfl rfl $$ Hlocs
-  iapply iwp_itree_mono $$ H1
-  intro fr1; iintro %hex
-  iapply (iwp_lang_triggerMem H_conc TermPost (.endCall fr1.extra))
-  dsimp only [basicMem_iHandler, basicMem_handle]
-  itrivial
+  iapply wpi_wand $$ H1
+  iintro %fr1 %_
+  rw [embedLangStep_triggerMem]
+  iapply (wpi_mem_endCall (T := T) (H := langH T SpawnOblig TermPost) Ms Ms fr1.extra)
+  imodintro; itrivial
 
 /-- Ownership of the freshly allocated return local slot in `frame`. -/
 def frame_ret_pts (T : Type) [Target T] {GF : BundledGFunctors} [BasicMemGS T GF]
@@ -1491,9 +1450,9 @@ theorem frame_ret_and_args_to_locals_res {T : Type} [Target T]
   · iapply (hargs_sub arg_locs arg_ptrs args hlen1 hlen2); iexact Hargs
 
 private theorem iwp_createFrame_allocArgs {T : Type} [Target T]
-    {hlc : HasLC} {GF : BundledGFunctors} [InvGS_gen hlc GF] [BasicMemGS T GF] [OutputGS GF]
-    (H_conc : iHandler (ConcSig (BasicMem T)) GF)
-    {LeakPost : IProp GF}
+    {hlc : HasLC} {GF : BundledGFunctors}
+    [InvGS_gen hlc GF] [BasicMemGS T GF] [OutputGS GF] [ThreadStatusGS GF] [ParLockGS GF]
+    (SpawnOblig : ThreadId → Thread (BasicMem T) → IProp GF) (tid : ThreadId) {Ms : CoPset}
     (env : GlobalEnv (BasicMem T))
     (args0 : List LocalName) :
     ∀ (args : List LocalName) (frame : StackFrame (BasicMem T))
@@ -1506,13 +1465,14 @@ private theorem iwp_createFrame_allocArgs {T : Type} [Target T]
         ty.layout T = .ret (.Sized sz al) ∧
         Target.validSize T sz = true) →
       (emp : IProp GF) ⊢
-        iwp_itree (lang_iHandler T H_conc LeakPost) NoErrPost
+        WPi (embedLangStep tid
           (List.forIn'.loop (m := LangStepM (BasicMem T)) args0
             (fun arg_local _ fr => do
               let fr' ← fr.storageLiveLang arg_local
               Pure.pure (ForInStep.yield fr'))
-            args frame hl).run
-          (fun frame' => iprop(∃ arg_ptrs : List (ThinPointer (BasicProvenance Unit)),
+            args frame hl).run) @>
+          langH T SpawnOblig NoErrPost; Ms
+          {{ fun frame' => iprop(∃ arg_ptrs : List (ThinPointer (BasicProvenance Unit)),
             ⌜arg_ptrs.length = args.length ∧
               frame'.func = frame.func ∧
               frame'.stack_pop_action = frame.stack_pop_action ∧
@@ -1531,14 +1491,13 @@ private theorem iwp_createFrame_allocArgs {T : Type} [Target T]
                 alloc_info (T := T) id .Stack ptr.addr sz al ∗
                 alloc_alive (T := T) id .Stack sz (.own 1) ∗
                 place_pts_uninit T env { ptr := ptr.widen none, aligned := true } (.own 1) ty))
-              (args.zip arg_ptrs))) := by
+              (args.zip arg_ptrs)) }} := by
   intro args
   induction args with
   | nil =>
     intro frame hl _ _ _
-    rw [forIn'_loop_nil]
-    dsimp only [Pure.pure, ExceptT.pure, ExceptT.run, ExceptT.mk, ITree.pure, iwp_itree]
-    iintro _; imodintro
+    rw [forIn'_loop_nil, embedLangStep_pure]
+    iintro _; iapply wpi_pure
     iexists []
     isplitr
     · ipureintro; exact ⟨rfl, rfl, rfl, rfl, rfl, rfl, .refl _, fun _ _ => rfl, by simp⟩
@@ -1554,12 +1513,12 @@ private theorem iwp_createFrame_allocArgs {T : Type} [Target T]
     iintro Hemp
     rw [forIn'_loop_cons]
     dsimp only
-    iapply (iwp_itree_noErr_bind (lang_iHandler T H_conc LeakPost) NoErrPost)
-    iapply (iwp_itree_noErr_bind (lang_iHandler T H_conc LeakPost) NoErrPost (frame.storageLiveLang a))
-    ihave Hsl := iwp_stackFrame_storageLiveLang H_conc NoErrPost (LeakPost := LeakPost)
+    iapply (wpi_lang_noErr_bind SpawnOblig NoErrPost tid Ms Ms Ms)
+    iapply (wpi_lang_noErr_bind SpawnOblig NoErrPost tid Ms Ms Ms (frame.storageLiveLang a))
+    ihave Hsl := iwp_stackFrame_storageLiveLang SpawnOblig NoErrPost tid (Ms := Ms)
       frame a ty sz al frame.locals hidx hlay_ret hrem hsz $$ Hemp
-    iapply iwp_itree_mono $$ Hsl
-    intro frame1; iintro ⟨%id, %addr, ⟨%hgt, %hal, %hinb, %hf1⟩, Hinfo, Halive, Hslice⟩
+    iapply wpi_wand $$ Hsl
+    iintro %frame1 ⟨%id, %addr, ⟨%hgt, %hal, %hinb, %hf1⟩, #Hinfo, Halive, Hslice⟩
     subst hf1
     let ptr : ThinPointer (BasicProvenance Unit) := { addr := addr, provenance := some (id, ()) }
     let frame1' : StackFrame (BasicMem T) := { frame with locals := frame.locals.insertOnly a ptr }
@@ -1577,22 +1536,12 @@ private theorem iwp_createFrame_allocArgs {T : Type} [Target T]
         ty.layout T = .ret (.Sized sz al) ∧
         Target.validSize T sz = true :=
       fun b hb => hmem b (by simp [hb])
-    conv => arg 2; arg 3; dsimp only [Pure.pure, ExceptT.pure, ExceptT.run, ExceptT.mk, ITree.pure]
-    dsimp only [iwp_itree]
-    imodintro
+    rw [embedLangStep_pure]
+    iapply wpi_pure
     ihave Hrest := ih frame1' htl hnodup_rest hdisj_rest hmem_rest $$ []
     · itrivial
-    ihave Hw := iwp_itree_frame_r (lang_iHandler T H_conc LeakPost) NoErrPost _ _
-      (iprop(alloc_info (T := T) id .Stack addr sz al ∗
-        alloc_alive (T := T) id .Stack sz (.own 1) ∗
-        alloc_slice_pts (T := T) id ⟨0⟩ (.own 1) (List.replicate sz.bytesNat .Uninit))) $$
-      [Hinfo Halive Hslice] Hrest
-    · isplitl [Hinfo]; · iexact Hinfo
-      isplitl [Halive]; · iexact Halive
-      iexact Hslice
-    iapply iwp_itree_mono $$ Hw
-    intro frame'; iintro ⟨⟨%rest_ptrs, %⟨hlen_r, hf_r, hspa_r, hnb_r, hns_r, hex_r, hperm_r, hget_old, hget_new⟩, Hrest_sep⟩,
-      Hinfo, Halive, Hslice⟩
+    iapply wpi_wand $$ Hrest
+    iintro %frame' ⟨%rest_ptrs, %⟨hlen_r, hf_r, hspa_r, hnb_r, hns_r, hex_r, hperm_r, hget_old, hget_new⟩, Hrest_sep⟩
     iexists (ptr :: rest_ptrs)
     have hperm_step : List.Perm frame1'.locals.entries ((a, ptr) :: frame.locals.entries) :=
       specMap_insertOnly_entries_perm frame.locals a ptr (hdisj a (by simp))
@@ -1617,29 +1566,28 @@ private theorem iwp_createFrame_allocArgs {T : Type} [Target T]
         rw [hget_old (b, ptr) hp1]
         exact specMap_get_insertOnly_self_callwp frame.locals b ptr
       · exact hget_new b ptrb hmem_rest
-    isplitr [Hrest_sep Hinfo Halive Hslice]
+    isplitr [Hrest_sep Halive Hslice]
     · ipureintro
       exact ⟨by simp [hlen_r], hf_r, hspa_r, hnb_r, hns_r, hex_r, hperm_all, hget_prev, hget_curr⟩
     simp only [List.zip_cons_cons, listSep]
-    isplitl [Hinfo Halive Hslice]
-    · ihave ⟨Hinfo1, Hinfo2⟩ := (Iris.BI.persistent_sep_dup (P := alloc_info (T := T) id .Stack addr sz al)) $$ Hinfo
-      iexists id, sz, al, ty
-      isplitr [Hinfo1 Halive Hinfo2 Hslice]
+    isplitl [Halive Hslice]
+    · iexists id, sz, al, ty
+      isplitr [Halive Hslice]
       · ipureintro; exact ⟨hfty, hlay_opt, rfl, hgt, hal⟩
-      isplitl [Hinfo1]; · iexact Hinfo1
+      isplitr [Halive Hslice]; · iexact Hinfo
       isplitl [Halive]; · iexact Halive
       unfold place_pts_uninit place_pts_raw
       iexists (List.replicate sz.bytesNat .Uninit), id, .Stack, addr, sz, al, ⟨0⟩, sz, al
-      isplitr [Hinfo2 Hslice]
+      isplitr [Hslice]
       · ipureintro; exact ⟨rfl, rfl, by simp [Size.bytes, ThinPointer.widen, ptr], hlay_opt, hlay_ret, hal, List.length_replicate⟩
-      isplitl [Hinfo2]; · iexact Hinfo2
+      isplitr [Hslice]; · iexact Hinfo
       iexact Hslice
     · iexact Hrest_sep
 
 private theorem iwp_createFrame_initArgs {T : Type} [Target T] (hwide : Target.WidePtrWf T)
-    {hlc : HasLC} {GF : BundledGFunctors} [InvGS_gen hlc GF] [BasicMemGS T GF] [OutputGS GF]
-    (H_conc : iHandler (ConcSig (BasicMem T)) GF)
-    {LeakPost : IProp GF}
+    {hlc : HasLC} {GF : BundledGFunctors}
+    [InvGS_gen hlc GF] [BasicMemGS T GF] [OutputGS GF] [ThreadStatusGS GF] [ParLockGS GF]
+    (SpawnOblig : ThreadId → Thread (BasicMem T) → IProp GF) (tid : ThreadId)
     (env : GlobalEnv (BasicMem T))
     (frame : StackFrame (BasicMem T))
     (pairs0 : List (LocalName × (Value (BasicProvenance Unit) × Ty))) :
@@ -1663,7 +1611,7 @@ private theorem iwp_createFrame_initArgs {T : Type} [Target T] (hwide : Target.W
             alloc_alive (T := T) id .Stack sz (.own 1) ∗
             place_pts_uninit T env { ptr := t.2.1.widen none, aligned := true } (.own 1) ty)) triples ∗
         listSep (fun t => val_valid T env t.2.2.1 t.2.2.2) triples) ⊢
-        iwp_itree (lang_iHandler T H_conc LeakPost) NoErrPost
+        WPi (embedLangStep tid
           (List.forIn'.loop (m := LangStepM (BasicMem T)) pairs0
             (fun (callee_local, (caller_val, caller_ty)) _ () => do
               let callee_arg_ty ← liftM (frame.func.locals.indexAtM callee_local)
@@ -1681,18 +1629,18 @@ private theorem iwp_createFrame_initArgs {T : Type} [Target T] (hwide : Target.W
                 let local_ptr ← liftM (frame.locals.indexAtM callee_local)
                 env.typedStoreUnwrapLang local_ptr caller_val caller_ty align .None
                 Pure.pure (ForInStep.yield ()))
-            pairs () hl).run
-          (fun () => listSep (frame_arg_pts T env frame) triples) := by
+            pairs () hl).run) @>
+          langH T SpawnOblig NoErrPost; ⊤
+          {{ fun () => listSep (frame_arg_pts T env frame) triples }} := by
   intro pairs triples
   induction triples generalizing pairs with
   | nil =>
     intro hl hpairs _
     simp only [List.map_nil] at hpairs
     subst hpairs
-    rw [forIn'_loop_nil]
-    dsimp only [listSep, Pure.pure, ExceptT.pure, ExceptT.run,
-      ExceptT.mk, ITree.pure, iwp_itree]
-    iintro _; imodintro; itrivial
+    rw [forIn'_loop_nil, embedLangStep_pure]
+    dsimp only [listSep]
+    iintro _; iapply wpi_pure; itrivial
   | cons hd tl ih =>
     rcases hd with ⟨loc, ptr, cval, cty⟩
     intro hl hpairs hall
@@ -1727,37 +1675,18 @@ private theorem iwp_createFrame_initArgs {T : Type} [Target T] (hwide : Target.W
     dsimp only
     simp only [hidx_fty, pure_bind, hab, Bool.not_true, Bool.false_eq_true, ↓reduceIte,
       hlay_m, hal_m, hloc_idx]
-    iapply (iwp_itree_noErr_bind (lang_iHandler T H_conc LeakPost) NoErrPost)
-    iapply (iwp_itree_noErr_bind (lang_iHandler T H_conc LeakPost) NoErrPost
+    iapply (wpi_lang_noErr_bind SpawnOblig NoErrPost tid ⊤ ⊤ ⊤)
+    iapply (wpi_lang_noErr_bind SpawnOblig NoErrPost tid ⊤ ⊤ ⊤
       (env.typedStoreUnwrapLang ptr cval cty al .None))
     ihave Huninit_c := place_pts_uninit_cast_layout env _ (.own 1) callee_ty cty hc_lay.1.symm hc_lay.2.symm $$ Huninit
-    ihave Hst := iwp_typedStoreUnwrapLang_uninit hwide H_conc NoErrPost (LeakPost := LeakPost)
+    ihave Hst := iwp_typedStoreUnwrapLang_uninit hwide SpawnOblig NoErrPost tid
       env ptr al cval cty hal hcty_wf $$ [Hv Huninit_c]
     · isplitl [Hv]; · iexact Hv
       iexact Huninit_c
-    ihave Hw := iwp_itree_frame_r (lang_iHandler T H_conc LeakPost) NoErrPost _ _
-      (iprop(alloc_info (T := T) id .Stack ptr.addr sz al ∗
-        alloc_alive (T := T) id .Stack sz (.own 1) ∗
-        listSep (fun t =>
-          iprop(∃ id sz al ty,
-            ⌜frame.func.locals.get t.1 = some ty ∧
-              ty.layout? T = some (.Sized sz al) ∧
-              t.2.1.provenance = some (id, ()) ∧
-              0 < t.2.1.addr ∧ al.isAligned t.2.1.addr = true⌝ ∗
-            alloc_info (T := T) id .Stack t.2.1.addr sz al ∗
-            alloc_alive (T := T) id .Stack sz (.own 1) ∗
-            place_pts_uninit T env { ptr := t.2.1.widen none, aligned := true } (.own 1) ty)) tl ∗
-        listSep (fun t => val_valid T env t.2.2.1 t.2.2.2) tl)) $$
-      [Hinfo Halive Hslots Hvs] Hst
-    · isplitl [Hinfo]; · iexact Hinfo
-      isplitl [Halive]; · iexact Halive
-      isplitl [Hslots]; · iexact Hslots
-      iexact Hvs
-    iapply iwp_itree_mono $$ Hw
-    intro (); iintro ⟨Hpts, Hinfo, Halive, Hslots, Hvs⟩
-    conv => arg 2; arg 3; dsimp only [Pure.pure, ExceptT.pure, ExceptT.run, ExceptT.mk, ITree.pure]
-    dsimp only [iwp_itree]
-    imodintro
+    iapply wpi_wand $$ Hst
+    iintro %u Hpts; cases u
+    rw [embedLangStep_pure]
+    iapply wpi_pure
     have htl_mem : ∃ bs, bs ++ tl.map (fun t => (t.1, t.2.2)) = pairs0 := by
       rcases hl with ⟨bs, hleq⟩
       exact ⟨bs ++ [(loc, (cval, cty))], by simpa using hleq⟩
@@ -1771,15 +1700,8 @@ private theorem iwp_createFrame_initArgs {T : Type} [Target T] (hwide : Target.W
     ihave Hrest := ih (tl.map fun t => (t.1, t.2.2)) htl_mem rfl hall_tl $$ [Hslots Hvs]
     · isplitl [Hslots]; · iexact Hslots
       iexact Hvs
-    ihave Hw2 := iwp_itree_frame_r (lang_iHandler T H_conc LeakPost) NoErrPost _ _
-      (iprop(place_pts T env { ptr := ptr.widen none, aligned := true } (.own 1) cval cty ∗
-        alloc_info (T := T) id .Stack ptr.addr sz al ∗
-        alloc_alive (T := T) id .Stack sz (.own 1))) $$ [Hpts Hinfo Halive] Hrest
-    · isplitl [Hpts]; · iexact Hpts
-      isplitl [Hinfo]; · iexact Hinfo
-      iexact Halive
-    iapply iwp_itree_mono $$ Hw2
-    intro (); iintro ⟨Htl_args, Hpts, Hinfo, Halive⟩
+    iapply wpi_wand $$ Hrest
+    iintro %u Htl_args; cases u
     isplitr [Htl_args]
     · unfold frame_arg_pts
       iexists id, sz, al, callee_ty
@@ -1826,10 +1748,10 @@ private theorem listSep_zip_perm_map {GF : BundledGFunctors} {α β γ : Type}
 
 /-- General `createFrameLang` WP for arbitrary `func : Function` (`func.locals`, `func.args`). -/
 theorem iwp_createFrameLang {T : Type} [Target T] (hwide : Target.WidePtrWf T)
-    {hlc : HasLC} {GF : BundledGFunctors} [InvGS_gen hlc GF] [BasicMemGS T GF] [OutputGS GF]
-    (H_conc : iHandler (ConcSig (BasicMem T)) GF)
-    (TermPost : TerminationInfo → IProp GF)
-    {LeakPost : IProp GF}
+    {hlc : HasLC} {GF : BundledGFunctors}
+    [InvGS_gen hlc GF] [BasicMemGS T GF] [OutputGS GF] [ThreadStatusGS GF] [ParLockGS GF]
+    (SpawnOblig : ThreadId → Thread (BasicMem T) → IProp GF)
+    (TermPost : TerminationInfo → IProp GF) (tid : ThreadId)
     (env : GlobalEnv (BasicMem T)) (func : Function)
     (spa : StackPopAction (BasicProvenance Unit))
     (caller_conv : CallingConvention) (caller_ret_ty : Ty)
@@ -1846,9 +1768,10 @@ theorem iwp_createFrameLang {T : Type} [Target T] (hwide : Target.WidePtrWf T)
       ∃ aty, func.locals.get loc = some aty ∧
         checkAbiCompatibility cty aty = .ret true ∧ cty.Wf T env.prog) :
     listSep (fun (v, ty) => val_valid T env v ty) caller_args ⊢
-      iwp_itree (lang_iHandler T H_conc LeakPost) TermPost
-        (env.createFrameLang func spa caller_conv caller_ret_ty caller_args).run
-        (fun frame => iprop(∃ ret_ptr arg_ptrs,
+      WPi (embedLangStep tid
+        (env.createFrameLang func spa caller_conv caller_ret_ty caller_args).run) @>
+        langH T SpawnOblig TermPost; ⊤
+        {{ fun frame => iprop(∃ ret_ptr arg_ptrs,
           ⌜arg_ptrs.length = caller_args.length ∧
             frame.func = func ∧
             frame.stack_pop_action = spa ∧
@@ -1857,7 +1780,7 @@ theorem iwp_createFrameLang {T : Type} [Target T] (hwide : Target.WidePtrWf T)
             frame.extra = () ∧
             List.Perm frame.locals.entries ((func.ret, ret_ptr) :: func.args.zip arg_ptrs)⌝ ∗
           frame_ret_pts T env frame ret_ptr callee_ret_ty ∗
-          frame_args_pts T env frame func.args arg_ptrs caller_args)) := by
+          frame_args_pts T env frame func.args arg_ptrs caller_args) }} := by
   have ⟨hnodup, hret_notin, _, hargs_cont⟩ := Function.wf_args_nodup_and_ret hwf_fn
   have ⟨_, ret_sz, ret_al, hret_lay_opt, hret_lay_ret⟩ := Function.wf_locals_get hwf_fn hret_ty
   have hret_vsz : Target.validSize T ret_sz = true :=
@@ -1876,13 +1799,12 @@ theorem iwp_createFrameLang {T : Type} [Target T] (hwide : Target.WidePtrWf T)
   iintro Hvals
   unfold GlobalEnv.createFrameLang
   dsimp only [instMemoryBasicMemOfTarget]
-  iapply (iwp_itree_noErr_bind (lang_iHandler T H_conc LeakPost) TermPost (frame0.storageLiveLang func.ret))
-  ihave Hsl0 := iwp_stackFrame_storageLiveLang H_conc NoErrPost (LeakPost := LeakPost)
+  iapply (wpi_lang_noErr_bind SpawnOblig TermPost tid ⊤ ⊤ ⊤ (frame0.storageLiveLang func.ret))
+  ihave Hsl0 := iwp_stackFrame_storageLiveLang SpawnOblig NoErrPost tid (Ms := ⊤)
     frame0 func.ret callee_ret_ty ret_sz ret_al SpecMap.empty hret_idx hret_lay_ret hret_rem hret_vsz $$ []
   · itrivial
-  ihave Hw0 := iwp_itree_frame_r (lang_iHandler T H_conc LeakPost) NoErrPost _ _ _ $$ Hvals Hsl0
-  iapply iwp_itree_mono $$ Hw0
-  intro frame1; iintro ⟨⟨%retId, %retAddr, ⟨%hr_pos, %hr_al, %hr_inb, %hf1⟩, HretInfo, HretAlive, HretSlice⟩, Hvals⟩
+  iapply wpi_wand $$ Hsl0
+  iintro %frame1 ⟨%retId, %retAddr, ⟨%hr_pos, %hr_al, %hr_inb, %hf1⟩, #HretInfo, HretAlive, HretSlice⟩
   subst hf1
   let retPtr : ThinPointer (BasicProvenance Unit) := { addr := retAddr, provenance := some (retId, ()) }
   let frame1' : StackFrame (BasicMem T) := { frame0 with locals := SpecMap.empty.insertOnly func.ret retPtr }
@@ -1905,7 +1827,7 @@ theorem iwp_createFrameLang {T : Type} [Target T] (hwide : Target.WidePtrWf T)
     | some ty =>
       have ⟨_, sz, al, hl_opt, hl_ret⟩ := Function.wf_locals_get hwf_fn hg
       exact ⟨ty, sz, al, rfl, hl_opt, hl_ret, func.localsValidSize_spec hvalid_sz hg hl_opt⟩
-  iapply (iwp_itree_noErr_bind (lang_iHandler T H_conc LeakPost) TermPost)
+  iapply (wpi_lang_noErr_bind SpawnOblig TermPost tid ⊤ ⊤ ⊤)
   have hfor1 : (forIn (m := LangStepM (BasicMem T)) func.args frame1'
       (fun arg_local fr => do
         let fr' ← fr.storageLiveLang arg_local
@@ -1916,23 +1838,11 @@ theorem iwp_createFrameLang {T : Type} [Target T] (hwide : Target.WidePtrWf T)
           Pure.pure (ForInStep.yield fr'))
         func.args frame1' ⟨[], rfl⟩ := rfl
   rw [hfor1]
-  ihave Hloop1 := iwp_createFrame_allocArgs H_conc (LeakPost := LeakPost) env func.args func.args frame1'
+  ihave Hloop1 := iwp_createFrame_allocArgs SpawnOblig tid (Ms := ⊤) env func.args func.args frame1'
     ⟨[], rfl⟩ hnodup hdisj1 hmem1 $$ []
   · itrivial
-  ihave Hw1 := iwp_itree_frame_r (lang_iHandler T H_conc LeakPost) NoErrPost _ _
-    (iprop(listSep (fun (v, ty) => val_valid T env v ty) caller_args ∗
-      alloc_info (T := T) retId .Stack retAddr ret_sz ret_al ∗
-      alloc_alive (T := T) retId .Stack ret_sz (.own 1) ∗
-      alloc_slice_pts (T := T) retId ⟨0⟩ (.own 1) (List.replicate ret_sz.bytesNat .Uninit))) $$
-    [Hvals HretInfo HretAlive HretSlice] Hloop1
-  · isplitl [Hvals]; · iexact Hvals
-    isplitl [HretInfo]; · iexact HretInfo
-    isplitl [HretAlive]; · iexact HretAlive
-    iexact HretSlice
-  iapply iwp_itree_mono $$ Hw1
-  intro frame2
-  iintro ⟨⟨%arg_ptrs, %⟨hlen_ap, hf_2, hspa_2, hnb_2, hns_2, hex_2, hperm_2, hget_ret, hget_args⟩, Hslots⟩,
-    Hvals, HretInfo, HretAlive, HretSlice⟩
+  iapply wpi_wand $$ Hloop1
+  iintro %frame2 ⟨%arg_ptrs, %⟨hlen_ap, hf_2, hspa_2, hnb_2, hns_2, hex_2, hperm_2, hget_ret, hget_args⟩, Hslots⟩
   have hconv_bne : (caller_conv != func.calling_convention) = false := by
     rw [hconv]; cases func.calling_convention <;> rfl
   have hret_idx2 : (liftM (func.locals.indexAtM func.ret) : LangStepM (BasicMem T) Ty) = pure callee_ret_ty :=
@@ -1980,12 +1890,12 @@ theorem iwp_createFrameLang {T : Type} [Target T] (hwide : Target.WidePtrWf T)
     obtain ⟨aty, haty, hcompat_a, hcty_wf⟩ := hargs_compat t.1 t.2.2.1 t.2.2.2 hmem_ac
     have ⟨_, sz, al, hl_opt, _⟩ := Function.wf_locals_get hwf_fn haty
     exact ⟨aty, sz, al, hget_args t.1 t.2.1 hmem_ap, by rw [hf_2]; exact haty, hcompat_a, hcty_wf, hl_opt⟩
-  iapply (iwp_itree_noErr_bind (lang_iHandler T H_conc LeakPost) TermPost)
+  iapply (wpi_lang_noErr_bind SpawnOblig TermPost tid ⊤ ⊤ ⊤)
   have hfn2 : frame2.func.locals = func.locals := by rw [hf_2]
-  conv => arg 2; arg 3; rw [← hfn2]
+  conv => arg 2; rw [← hfn2]
   conv =>
     arg 2
-    change (iwp_itree (lang_iHandler T H_conc LeakPost) NoErrPost
+    change (WPi (embedLangStep tid
       (List.forIn'.loop (m := LangStepM (BasicMem T)) (func.args.zip caller_args)
         (fun (callee_local, (caller_val, caller_ty)) _ () => do
           let callee_arg_ty ← liftM (frame2.func.locals.indexAtM callee_local)
@@ -2003,26 +1913,19 @@ theorem iwp_createFrameLang {T : Type} [Target T] (hwide : Target.WidePtrWf T)
             let local_ptr ← liftM (frame2.locals.indexAtM callee_local)
             env.typedStoreUnwrapLang local_ptr caller_val caller_ty align .None
             Pure.pure (ForInStep.yield ()))
-        (func.args.zip caller_args) () ⟨[], rfl⟩).run _)
+        (func.args.zip caller_args) () ⟨[], rfl⟩).run) @>
+      langH T SpawnOblig NoErrPost; ⊤ {{ _ }})
   ihave Hslots' := Hslots_t $$ Hslots
   ihave Hvals' := Hvals_t $$ Hvals
-  ihave Hloop2 := iwp_createFrame_initArgs hwide H_conc (LeakPost := LeakPost)
+  ihave Hloop2 := iwp_createFrame_initArgs hwide SpawnOblig tid
     env frame2 (func.args.zip caller_args) (func.args.zip caller_args) triples
     ⟨[], rfl⟩ hmaps.1.symm hall_triples $$ [Hslots' Hvals']
   · isplitl [Hslots']; · iexact Hslots'
     iexact Hvals'
-  ihave Hw2 := iwp_itree_frame_r (lang_iHandler T H_conc LeakPost) NoErrPost _ _
-    (iprop(alloc_info (T := T) retId .Stack retAddr ret_sz ret_al ∗
-      alloc_alive (T := T) retId .Stack ret_sz (.own 1) ∗
-      alloc_slice_pts (T := T) retId ⟨0⟩ (.own 1) (List.replicate ret_sz.bytesNat .Uninit))) $$
-    [HretInfo HretAlive HretSlice] Hloop2
-  · isplitl [HretInfo]; · iexact HretInfo
-    isplitl [HretAlive]; · iexact HretAlive
-    iexact HretSlice
-  iapply iwp_itree_mono $$ Hw2
-  intro (); iintro ⟨Hargs_pts, HretInfo, HretAlive, HretSlice⟩
-  dsimp only [Pure.pure, ExceptT.pure, ExceptT.run, ExceptT.mk, ITree.pure, iwp_itree]
-  imodintro
+  iapply wpi_wand $$ Hloop2
+  iintro %u Hargs_pts; cases u
+  rw [embedLangStep_pure]
+  iapply wpi_pure
   have hret_mem1 : (func.ret, retPtr) ∈ frame1'.locals.entries := by
     change (func.ret, retPtr) ∈ [(func.ret, retPtr)]
     simp
@@ -2034,31 +1937,29 @@ theorem iwp_createFrameLang {T : Type} [Target T] (hwide : Target.WidePtrWf T)
     change List.Perm (func.args.zip arg_ptrs ++ [(func.ret, retPtr)]) ((func.ret, retPtr) :: func.args.zip arg_ptrs)
     exact List.perm_append_singleton (func.ret, retPtr) (func.args.zip arg_ptrs)
   iexists retPtr, arg_ptrs
-  isplitr [Hargs_pts HretInfo HretAlive HretSlice]
+  isplitr [Hargs_pts HretAlive HretSlice]
   · ipureintro; exact ⟨hlen_ap_ca, hf_2, hspa_2, hnb_2, hns_2, hex_2, hperm_final⟩
-  isplitl [HretInfo HretAlive HretSlice]
+  isplitl [HretAlive HretSlice]
   · unfold frame_ret_pts
-    ihave ⟨HretInfo1, HretInfo2⟩ :=
-      (Iris.BI.persistent_sep_dup (P := alloc_info (T := T) retId .Stack retAddr ret_sz ret_al)) $$ HretInfo
     iexists retId, ret_sz, ret_al
-    isplitr [HretInfo1 HretAlive HretInfo2 HretSlice]
+    isplitr [HretAlive HretSlice]
     · ipureintro; exact ⟨by rw [hf_2]; exact hret_get2, rfl, hr_pos, hr_al, hret_lay_opt⟩
-    isplitl [HretInfo1]; · iexact HretInfo1
+    isplitr [HretAlive HretSlice]; · iexact HretInfo
     isplitl [HretAlive]; · iexact HretAlive
     unfold place_pts_uninit place_pts_raw
     iexists (List.replicate ret_sz.bytesNat .Uninit), retId, .Stack, retAddr, ret_sz, ret_al, ⟨0⟩, ret_sz, ret_al
-    isplitr [HretInfo2 HretSlice]
+    isplitr [HretSlice]
     · ipureintro; exact ⟨rfl, rfl, by simp [Size.bytes, ThinPointer.widen, retPtr], hret_lay_opt, hret_lay_ret, hr_al, List.length_replicate⟩
-    isplitl [HretInfo2]; · iexact HretInfo2
+    isplitr [HretSlice]; · iexact HretInfo
     iexact HretSlice
   · unfold frame_args_pts; iexact Hargs_pts
 
 /-- Complete `evalCallLang` WP rule pushing the freshly allocated `callee` frame onto `self.stack`. -/
 theorem iwp_evalCallLang {T : Type} [Target T] (hwide : Target.WidePtrWf T)
-    {hlc : HasLC} {GF : BundledGFunctors} [InvGS_gen hlc GF] [BasicMemGS T GF] [OutputGS GF]
-    (H_conc : iHandler (ConcSig (BasicMem T)) GF)
-    (TermPost : TerminationInfo → IProp GF)
-    {LeakPost : IProp GF}
+    {hlc : HasLC} {GF : BundledGFunctors}
+    [InvGS_gen hlc GF] [BasicMemGS T GF] [OutputGS GF] [ThreadStatusGS GF] [ParLockGS GF]
+    (SpawnOblig : ThreadId → Thread (BasicMem T) → IProp GF)
+    (TermPost : TerminationInfo → IProp GF) (tid : ThreadId)
     (self : Thread (BasicMem T)) (env : GlobalEnv (BasicMem T))
     (callee : Function) (caller_conv : CallingConvention)
     (arguments : SpecList (Value (BasicProvenance Unit) × Ty))
@@ -2076,9 +1977,10 @@ theorem iwp_evalCallLang {T : Type} [Target T] (hwide : Target.WidePtrWf T)
       ∃ aty, callee.locals.get loc = some aty ∧
         checkAbiCompatibility cty aty = .ret true ∧ cty.Wf T env.prog) :
     listSep (fun (v, ty) => val_valid T env v ty) arguments ⊢
-      iwp_itree (lang_iHandler T H_conc LeakPost) TermPost
-        (self.evalCallLang env callee caller_conv arguments caller_ret next_block unwind_block).run
-        (fun th' => iprop(∃ callee_fr ret_ptr arg_ptrs,
+      WPi (embedLangStep tid
+        (self.evalCallLang env callee caller_conv arguments caller_ret next_block unwind_block).run) @>
+        langH T SpawnOblig TermPost; ⊤
+        {{ fun th' => iprop(∃ callee_fr ret_ptr arg_ptrs,
           ⌜th' = { self with stack := self.stack ++ [callee_fr] } ∧
             arg_ptrs.length = arguments.length ∧
             callee_fr.func = callee ∧
@@ -2088,21 +1990,22 @@ theorem iwp_evalCallLang {T : Type} [Target T] (hwide : Target.WidePtrWf T)
             callee_fr.extra = () ∧
             List.Perm callee_fr.locals.entries ((callee.ret, ret_ptr) :: callee.args.zip arg_ptrs)⌝ ∗
           frame_ret_pts T env callee_fr ret_ptr callee_ret_ty ∗
-          frame_args_pts T env callee_fr callee.args arg_ptrs arguments)) := by
+          frame_args_pts T env callee_fr callee.args arg_ptrs arguments) }} := by
   iintro Hvals
   unfold Thread.evalCallLang
   dsimp only
-  iapply (iwp_itree_noErr_bind (lang_iHandler T H_conc LeakPost) TermPost)
-  ihave Hcf := iwp_createFrameLang hwide H_conc NoErrPost (LeakPost := LeakPost)
+  iapply (wpi_lang_noErr_bind SpawnOblig TermPost tid ⊤ ⊤ ⊤)
+  ihave Hcf := iwp_createFrameLang hwide SpawnOblig NoErrPost tid
     env callee (.BackToCaller next_block unwind_block caller_ret.1.ptr.thin_pointer)
     caller_conv caller_ret.2 arguments callee_ret_ty hwf_fn hvalid_sz hconv hret_ty
     hret_compat hlen hargs_compat $$ Hvals
-  iapply iwp_itree_mono $$ Hcf
-  intro callee_fr; iintro ⟨%ret_ptr, %arg_ptrs, %⟨hlen_ap, hf, hspa, hnb, hns, hex, hperm⟩, Hret, Hargs⟩
+  iapply wpi_wand $$ Hcf
+  iintro %callee_fr ⟨%ret_ptr, %arg_ptrs, %⟨hlen_ap, hf, hspa, hnb, hns, hex, hperm⟩, Hret, Hargs⟩
   unfold Thread.mutateCurStack SpecList.push
-  dsimp only [Bind.bind, Pure.pure, ITree.bind, ITree.pure, ExceptT.bind, ExceptT.pure,
-    ExceptT.bindCont, ExceptT.run, ExceptT.mk, iwp_itree]
-  imodintro
+  dsimp only [Bind.bind, Pure.pure, Specr.ITree.bind, Specr.ITree.pure, ExceptT.bind, ExceptT.pure,
+    ExceptT.bindCont, ExceptT.run, ExceptT.mk]
+  rw [embedLangStep_ret_ok]
+  iapply wpi_pure
   iexists callee_fr, ret_ptr, arg_ptrs
   isplitr [Hret Hargs]
   · ipureintro; exact ⟨rfl, hlen_ap, hf, hspa, hnb, hns, hex, hperm⟩
@@ -2112,23 +2015,25 @@ theorem iwp_evalCallLang {T : Type} [Target T] (hwide : Target.WidePtrWf T)
 /-- Complete composed `Terminator.Call` WP combining `iwp_evalTerminator_call`,
     `iwp_evalArgumentsLang`, and `iwp_evalCallLang` / `iwp_createFrameLang`. -/
 theorem iwp_evalTerminator_call_complete {T : Type} [Target T] (hwide : Target.WidePtrWf T)
-    {hlc : HasLC} {GF : BundledGFunctors} [InvGS_gen hlc GF] [BasicMemGS T GF] [OutputGS GF]
-    (H_conc : iHandler (ConcSig (BasicMem T)) GF)
-    (TermPost : TerminationInfo → IProp GF)
-    {LeakPost : IProp GF}
+    {hlc : HasLC} {GF : BundledGFunctors}
+    [InvGS_gen hlc GF] [BasicMemGS T GF] [OutputGS GF] [ThreadStatusGS GF] [ParLockGS GF]
+    (SpawnOblig : ThreadId → Thread (BasicMem T) → IProp GF)
+    (TermPost : TerminationInfo → IProp GF) (tid : ThreadId)
     (self : Thread (BasicMem T)) (env : GlobalEnv (BasicMem T))
     (callee_expr : ValueExpr) (caller_conv : CallingConvention)
     (arguments : SpecList ArgumentExpr) (ret_expr : PlaceExpr)
     (next_block unwind_block : Option BbName)
     (Φ : Thread (BasicMem T) → IProp GF) (P : IProp GF)
-    (hstep : P ⊢ iwp_itree (lang_iHandler T H_conc LeakPost) NoErrPost (self.evalPlaceLang env ret_expr).run
-      (fun ((ret_place, ret_ty), th1) =>
+    (hstep : P ⊢ WPi (embedLangStep tid (self.evalPlaceLang env ret_expr).run) @>
+      langH T SpawnOblig NoErrPost; ⊤
+      {{ fun ((ret_place, ret_ty), th1) =>
         iprop(place_pts_uninit T env ret_place (.own 1) ret_ty ∗
           (place_pts_uninit T env ret_place (.own 1) ret_ty -∗
-            iwp_itree (lang_iHandler T H_conc LeakPost) NoErrPost (th1.evalValueLang env callee_expr).run
-              (fun ((callee_val, _), th2) => iprop(∃ callee_fn : Function,
+            WPi (embedLangStep tid (th1.evalValueLang env callee_expr).run) @>
+              langH T SpawnOblig NoErrPost; ⊤
+              {{ fun ((callee_val, _), th2) => iprop(∃ callee_fn : Function,
                 ⌜(env.fnFromPtr callee_val).run = .ret (.ok callee_fn)⌝ ∗
-                evalArgsWP H_conc LeakPost env arguments th2
+                evalArgsWP SpawnOblig tid env arguments th2
                   (fun (evalArgs, th3) => iprop(∃ callee_ret_ty : Ty,
                     ⌜callee_fn.Wf T env.prog ∧
                       callee_fn.localsValidSize T = true ∧
@@ -2152,26 +2057,29 @@ theorem iwp_evalTerminator_call_complete {T : Type} [Target T] (hwide : Target.W
                         List.Perm callee_fr.locals.entries ((callee_fn.ret, ret_ptr) :: callee_fn.args.zip arg_ptrs)⌝ -∗
                       frame_ret_pts T env callee_fr ret_ptr callee_ret_ty -∗
                       frame_args_pts T env callee_fr callee_fn.args arg_ptrs evalArgs -∗
-                      Φ { th3 with stack := th3.stack ++ [callee_fr] }))))))))) :
-    P ⊢ iwp_itree (lang_iHandler T H_conc LeakPost) TermPost
-      (self.evalTerminatorLang env (.Call callee_expr caller_conv arguments ret_expr next_block unwind_block)).run Φ := by
-  refine iwp_evalTerminator_call H_conc TermPost self env callee_expr caller_conv arguments
+                      Φ { th3 with stack := th3.stack ++ [callee_fr] })))) }})) }}) :
+    P ⊢ WPi (embedLangStep tid
+      (self.evalTerminatorLang env (.Call callee_expr caller_conv arguments ret_expr next_block unwind_block)).run) @>
+      langH T SpawnOblig TermPost; ⊤ {{ Φ }} := by
+  refine iwp_evalTerminator_call SpawnOblig TermPost tid self env callee_expr caller_conv arguments
     ret_expr next_block unwind_block Φ P ?_
   iintro HP
   ihave H1 := hstep $$ HP
-  iapply iwp_itree_mono $$ H1
-  intro ((ret_place, ret_ty), th1)
+  iapply wpi_wand $$ H1
+  iintro %res1
+  rcases res1 with ⟨⟨ret_place, ret_ty⟩, th1⟩
   iintro ⟨Huninit, Hwand⟩
   isplitl [Huninit]; · iexact Huninit
   iintro Huninit'
   ihave H2 := Hwand $$ Huninit'
-  iapply iwp_itree_mono $$ H2
-  intro ((callee_val, _), th2)
+  iapply wpi_wand $$ H2
+  iintro %res2
+  rcases res2 with ⟨⟨callee_val, _⟩, th2⟩
   iintro ⟨%callee_fn, %hfn, Hargs⟩
   iexists callee_fn
   isplitr; · ipureintro; exact hfn
-  iapply (iwp_evalArgumentsLang H_conc NoErrPost (LeakPost := LeakPost) env arguments th2)
-  iapply (evalArgsWP_mono H_conc LeakPost env arguments th2
+  iapply (iwp_evalArgumentsLang SpawnOblig NoErrPost tid env arguments th2)
+  iapply (evalArgsWP_mono SpawnOblig tid env arguments th2
     (fun (evalArgs, th3) => iprop(∃ callee_ret_ty,
       ⌜Function.Wf T callee_fn env.prog ∧
         Function.localsValidSize T callee_fn = true ∧
@@ -2197,36 +2105,30 @@ theorem iwp_evalTerminator_call_complete {T : Type} [Target T] (hwide : Target.W
         frame_args_pts T env callee_fr callee_fn.args arg_ptrs evalArgs -∗
         Φ { th3 with stack := th3.stack ++ [callee_fr] })))
     (fun (evalArgs, th3) =>
-      iwp_itree (lang_iHandler T H_conc LeakPost) TermPost
-        (th3.evalCallLang env callee_fn caller_conv evalArgs (ret_place, ret_ty) next_block unwind_block).run
-        Φ))
+      WPi (embedLangStep tid
+        (th3.evalCallLang env callee_fn caller_conv evalArgs (ret_place, ret_ty) next_block unwind_block).run) @>
+        langH T SpawnOblig TermPost; ⊤ {{ Φ }}))
   isplitr [Hargs]
   · iintro %res
     rcases res with ⟨evalArgs, th3⟩
     iintro ⟨%callee_ret_ty, %⟨hwf_fn, hvsz, hconv, hret_ty, hret_compat, hlen, hargs_compat⟩, Hvals, Hcont⟩
-    ihave Hcall := iwp_evalCallLang hwide H_conc TermPost (LeakPost := LeakPost)
+    ihave Hcall := iwp_evalCallLang hwide SpawnOblig TermPost tid
       th3 env callee_fn caller_conv evalArgs (ret_place, ret_ty) next_block unwind_block
       callee_ret_ty hwf_fn hvsz hconv hret_ty hret_compat hlen hargs_compat $$ Hvals
-    ihave Hw := iwp_itree_frame_r (lang_iHandler T H_conc LeakPost) TermPost _ _ _ $$ Hcont Hcall
-    iapply iwp_itree_mono $$ Hw
-    intro th'; iintro ⟨⟨%callee_fr, %ret_ptr, %arg_ptrs, %⟨hth, hlen_ap, hf, hspa, hnb, hns, hex, hperm⟩, Hret, Hargs⟩, Hcont⟩
+    iapply wpi_wand $$ Hcall
+    iintro %th' ⟨%callee_fr, %ret_ptr, %arg_ptrs, %⟨hth, hlen_ap, hf, hspa, hnb, hns, hex, hperm⟩, Hret, Hargs⟩
     subst hth
-    ihave Hcont1 := (Iris.BI.forall_elim (PROP := IProp GF) callee_fr) $$ Hcont
-    ihave Hcont2 := (Iris.BI.forall_elim (PROP := IProp GF) ret_ptr) $$ Hcont1
-    ihave Hcont3 := (Iris.BI.forall_elim (PROP := IProp GF) arg_ptrs) $$ Hcont2
-    ihave Hcont4 := Hcont3 $$ []
-    · ipureintro; exact ⟨hlen_ap, hf, hspa, hnb, hns, hex, hperm⟩
-    ihave Hcont5 := Hcont4 $$ Hret
-    iapply Hcont5 $$ Hargs
+    iapply Hcont $$ %callee_fr %ret_ptr %arg_ptrs [] Hret Hargs
+    ipureintro; exact ⟨hlen_ap, hf, hspa, hnb, hns, hex, hperm⟩
   · iexact Hargs
 
 /-- Complete composed `Terminator.Return` WP pairing `iwp_evalTerminator_return_backToCaller`
     with general `iwp_teardownLocalsLang`. -/
 theorem iwp_evalTerminator_return_complete {T : Type} [Target T] (hwide : Target.WidePtrWf T)
-    {hlc : HasLC} {GF : BundledGFunctors} [InvGS_gen hlc GF] [BasicMemGS T GF] [OutputGS GF]
-    (H_conc : iHandler (ConcSig (BasicMem T)) GF)
-    (TermPost : TerminationInfo → IProp GF)
-    {LeakPost : IProp GF}
+    {hlc : HasLC} {GF : BundledGFunctors}
+    [InvGS_gen hlc GF] [BasicMemGS T GF] [OutputGS GF] [ThreadStatusGS GF] [ParLockGS GF]
+    (SpawnOblig : ThreadId → Thread (BasicMem T) → IProp GF)
+    (TermPost : TerminationInfo → IProp GF) (tid : ThreadId)
     (caller_fr fr : StackFrame (BasicMem T))
     (callers : SpecList (StackFrame (BasicMem T))) (st : ThreadState)
     (up : SpecList (ThinPointer (BasicProvenance Unit)))
@@ -2240,8 +2142,8 @@ theorem iwp_evalTerminator_return_complete {T : Type} [Target T] (hwide : Target
     (hloc : fr.locals.get fr.func.ret = some ret_local_ptr)
     (hentries : fr.locals.entries = pref ++ (fr.func.ret, ret_local_ptr) :: suff)
     (hwf : callee_ty.Wf T env.prog)
-    (hDeref : D ⊢ iwp_itree (lang_iHandler T H_conc LeakPost) NoErrPost
-      (env.checkValueDerefLang ret_val callee_ty).run (fun () => D)) :
+    (hDeref : D ⊢ WPi (embedLangStep tid (env.checkValueDerefLang ret_val callee_ty).run) @>
+      langH T SpawnOblig NoErrPost; ⊤ {{ fun () => D }}) :
     D ∗
       (∃ ret_id ret_sz ret_al,
         ⌜ret_local_ptr.provenance = some (ret_id, ()) ∧
@@ -2251,13 +2153,14 @@ theorem iwp_evalTerminator_return_complete {T : Type} [Target T] (hwide : Target
       place_pts T env { ptr := ret_local_ptr.widen none, aligned := true } (.own 1) ret_val callee_ty ∗
       listSep (local_slot_res T env fr.func) (pref ++ suff) ∗
       place_pts_uninit T env { ptr := caller_ret_ptr.widen none, aligned := true } (.own 1) callee_ty ⊢
-      iwp_itree (lang_iHandler T H_conc LeakPost) TermPost
+      WPi (embedLangStep tid
         (({ stack := callers ++ [caller_fr, fr], state := st, unwind_payloads := up } :
-          Thread (BasicMem T)).evalTerminatorLang env .Return).run
-        (fun th => iprop(⌜th = { stack := callers ++ [caller_fr.jumpToBlock nb], state := st, unwind_payloads := up }⌝ ∗
-          D ∗ place_pts T env { ptr := caller_ret_ptr.widen none, aligned := true } (.own 1) ret_val callee_ty)) := by
+          Thread (BasicMem T)).evalTerminatorLang env .Return).run) @>
+        langH T SpawnOblig TermPost; ⊤
+        {{ fun th => iprop(⌜th = { stack := callers ++ [caller_fr.jumpToBlock nb], state := st, unwind_payloads := up }⌝ ∗
+          D ∗ place_pts T env { ptr := caller_ret_ptr.widen none, aligned := true } (.own 1) ret_val callee_ty) }} := by
   iintro ⟨HD, ⟨%ret_id, %ret_sz, %ret_al, %⟨hr_prov, hlay_opt⟩, HretInfo, HretAlive⟩, Hret_pts, Hother_locals, Hdst_uninit⟩
-  icases (show place_pts T env { ptr := ret_local_ptr.widen none, aligned := true } (.own 1) ret_val callee_ty ⊢@{IProp GF}
+  ihave ⟨%hal_src, Hret_pts⟩ := (show place_pts T env { ptr := ret_local_ptr.widen none, aligned := true } (.own 1) ret_val callee_ty ⊢@{IProp GF}
       iprop(⌜ret_al.isAligned ret_local_ptr.addr = true⌝ ∗
         place_pts T env { ptr := ret_local_ptr.widen none, aligned := true } (.own 1) ret_val callee_ty) from by
       unfold place_pts place_pts_raw
@@ -2274,8 +2177,8 @@ theorem iwp_evalTerminator_return_complete {T : Type} [Target T] (hwide : Target
         isplitr; · ipureintro; exact ⟨h1, h2, h3, hl', h5, hal', h7⟩
         isplitl [Hi]; · iexact Hi
         iexact Hs
-      iexact Hv) $$ Hret_pts with ⟨%hal_src, Hret_pts⟩
-  icases (show place_pts_uninit T env { ptr := caller_ret_ptr.widen none, aligned := true } (.own 1) callee_ty ⊢@{IProp GF}
+      iexact Hv) $$ Hret_pts
+  ihave ⟨%hal_dst, Hdst_uninit⟩ := (show place_pts_uninit T env { ptr := caller_ret_ptr.widen none, aligned := true } (.own 1) callee_ty ⊢@{IProp GF}
       iprop(⌜ret_al.isAligned caller_ret_ptr.addr = true⌝ ∗
         place_pts_uninit T env { ptr := caller_ret_ptr.widen none, aligned := true } (.own 1) callee_ty) from by
       unfold place_pts_uninit place_pts_raw
@@ -2289,7 +2192,7 @@ theorem iwp_evalTerminator_return_complete {T : Type} [Target T] (hwide : Target
       iexists bs, id', k', ba', asz', aal', off', sz', al'
       isplitr; · ipureintro; exact ⟨h1, h2, h3, hl', h5, hal', h7⟩
       isplitl [Hi]; · iexact Hi
-      iexact Hs) $$ Hdst_uninit with ⟨%hal_dst, Hdst_uninit⟩
+      iexact Hs) $$ Hdst_uninit
   have hlay_ret : callee_ty.layout T = .ret (.Sized ret_sz ret_al) :=
     Ty.layout_eq_ret_of_layout? T callee_ty (.Sized ret_sz ret_al) hlay_opt
   have hjmp := Thread.jumpToBlock_append_singleton callers caller_fr st up nb
@@ -2297,12 +2200,12 @@ theorem iwp_evalTerminator_return_complete {T : Type} [Target T] (hwide : Target
     alloc_info (T := T) ret_id .Stack ret_local_ptr.addr ret_sz ret_al ∗
     alloc_alive (T := T) ret_id .Stack ret_sz (.own 1) ∗
     listSep (local_slot_res T env fr.func) (pref ++ suff))
-  iapply (iwp_evalTerminator_return_backToCaller hwide H_conc TermPost (LeakPost := LeakPost)
+  iapply (iwp_evalTerminator_return_backToCaller hwide SpawnOblig TermPost tid
     caller_fr fr callers st up env nb ub caller_ret_ptr ret_local_ptr callee_ty (.Sized ret_sz ret_al)
     ret_al (.own 1) ret_val _ R D hpop hret hlay_ret rfl hloc hal_src hal_dst hwf hjmp)
   · iintro ⟨⟨HD', Hinfo', Halive', Hothers'⟩, Hret_pts'⟩
     ihave Hret_uninit := place_pts_to_uninit_callwp env _ (.own 1) ret_val callee_ty $$ Hret_pts'
-    icases (show alloc_info (T := T) ret_id .Stack ret_local_ptr.addr ret_sz ret_al ∗
+    ihave Hlocs := (show alloc_info (T := T) ret_id .Stack ret_local_ptr.addr ret_sz ret_al ∗
         alloc_alive (T := T) ret_id .Stack ret_sz (.own 1) ∗
         place_pts_uninit T env { ptr := ret_local_ptr.widen none, aligned := true } (.own 1) callee_ty ∗
         listSep (local_slot_res T env fr.func) (pref ++ suff) ⊢@{IProp GF}
@@ -2318,31 +2221,22 @@ theorem iwp_evalTerminator_return_complete {T : Type} [Target T] (hwide : Target
         isplitl [Hinfo']; · iexact Hinfo'
         isplitl [Halive']; · iexact Halive'
         iexact Hret_uninit
-      · iexact Hothers') $$ [Hinfo' Halive' Hret_uninit Hothers'] with Hlocs
+      · iexact Hothers') $$ [Hinfo' Halive' Hret_uninit Hothers']
     · isplitl [Hinfo']; · iexact Hinfo'
       isplitl [Halive']; · iexact Halive'
       isplitl [Hret_uninit]; · iexact Hret_uninit
       iexact Hothers'
-    ihave Htd := iwp_teardownLocalsLang H_conc NoErrPost (LeakPost := LeakPost) env fr $$ Hlocs
-    ihave Hw := iwp_itree_frame_r (lang_iHandler T H_conc LeakPost) NoErrPost _ _ D $$ HD' Htd
-    iapply iwp_itree_mono $$ Hw
-    intro (); iintro ⟨_, HD''⟩; iexact HD''
+    ihave Htd := iwp_teardownLocalsLang SpawnOblig NoErrPost tid (Ms := ⊤) env fr $$ Hlocs
+    iapply wpi_wand $$ Htd
+    iintro %u _; cases u; iexact HD'
   · iintro ⟨HD', Hinfo', Halive', Hothers'⟩
     ihave Hdf := hDeref $$ HD'
-    ihave Hw := iwp_itree_frame_r (lang_iHandler T H_conc LeakPost) NoErrPost _ _
-      (iprop(alloc_info (T := T) ret_id .Stack ret_local_ptr.addr ret_sz ret_al ∗
-        alloc_alive (T := T) ret_id .Stack ret_sz (.own 1) ∗
-        listSep (local_slot_res T env fr.func) (pref ++ suff))) $$
-      [Hinfo' Halive' Hothers'] Hdf
-    · isplitl [Hinfo']; · iexact Hinfo'
-      isplitl [Halive']; · iexact Halive'
-      iexact Hothers'
-    iapply iwp_itree_mono $$ Hw
-    intro (); iintro ⟨HD'', Hinfo'', Halive'', Hothers''⟩
+    iapply wpi_wand $$ Hdf
+    iintro %u HD''; cases u
     isplitl [HD'']; · iexact HD''
-    isplitl [Hinfo'']; · iexact Hinfo''
-    isplitl [Halive'']; · iexact Halive''
-    iexact Hothers''
+    isplitl [Hinfo']; · iexact Hinfo'
+    isplitl [Halive']; · iexact Halive'
+    iexact Hothers'
   · isplitl [HD HretInfo HretAlive Hother_locals]
     · isplitl [HD]; · iexact HD
       isplitl [HretInfo]; · iexact HretInfo
@@ -2361,312 +2255,14 @@ structure FnSpecEntry (GF : BundledGFunctors) where
   Pre : SpecList (Value (BasicProvenance Unit) × Ty) → IProp GF
   Post : Value (BasicProvenance Unit) → IProp GF
 
-/-- Stack-polymorphic weakest precondition for executing a MiniRust function frame on top of
-    an arbitrary caller frame `caller_fr` and call stack `callers`, generic over concurrency
-    handler `H_conc`. -/
+/-- Stack- and thread-polymorphic weakest precondition for executing a MiniRust function frame
+    on top of an arbitrary caller frame `caller_fr` and call stack `callers` on thread `tid`,
+    directly over unified `threadWP`. -/
 def fn_wp {T : Type} [Target T]
-    {hlc : HasLC} {GF : BundledGFunctors} [InvGS_gen hlc GF] [BasicMemGS T GF] [OutputGS GF]
-    (H_conc : iHandler (ConcSig (BasicMem T)) GF)
-    (TermPost : TerminationInfo → IProp GF)
-    {LeakPost : IProp GF}
-    (env : GlobalEnv (BasicMem T))
-    (func : Function)
-    (Pre : SpecList (Value (BasicProvenance Unit) × Ty) → IProp GF)
-    (Post : Value (BasicProvenance Unit) → IProp GF)
-    (callers : SpecList (StackFrame (BasicMem T)))
-    (caller_fr : StackFrame (BasicMem T))
-    (nb : BbName) (ub : Option BbName)
-    (caller_ret_ptr : ThinPointer (BasicProvenance Unit))
-    (st : ThreadState)
-    (up : SpecList (ThinPointer (BasicProvenance Unit))) : IProp GF :=
-  iprop(∀ callee_fr ret_ptr arg_ptrs args callee_ret_ty,
-    ⌜st = .Enabled ∧
-      func.locals.get func.ret = some callee_ret_ty ∧
-      callee_fr.func = func ∧
-      callee_fr.stack_pop_action = .BackToCaller (some nb) ub caller_ret_ptr ∧
-      callee_fr.next_block = func.start ∧
-      callee_fr.next_stmt = 0 ∧
-      callee_fr.extra = () ∧
-      List.Perm callee_fr.locals.entries ((func.ret, ret_ptr) :: func.args.zip arg_ptrs) ∧
-      func.args.length = args.length ∧
-      arg_ptrs.length = args.length⌝ -∗
-    Pre args -∗
-    frame_ret_pts T env callee_fr ret_ptr callee_ret_ty -∗
-    frame_args_pts T env callee_fr func.args arg_ptrs args -∗
-    place_pts_uninit T env { ptr := caller_ret_ptr.widen none, aligned := true } (.own 1) callee_ret_ty -∗
-    (∀ ret_val caller_th',
-      ⌜({ stack := callers ++ [caller_fr], state := st, unwind_payloads := up } :
-        Thread (BasicMem T)).jumpToBlock nb = .ret caller_th'⌝ -∗
-      Post ret_val -∗
-      place_pts T env { ptr := caller_ret_ptr.widen none, aligned := true } (.own 1) ret_val callee_ret_ty -∗
-      iwp_thread_steps H_conc (basicMem_iHandler T LeakPost) TermPost env caller_th') -∗
-    iwp_thread_steps H_conc (basicMem_iHandler T LeakPost) TermPost env
-      { stack := callers ++ [caller_fr, callee_fr], state := st, unwind_payloads := up })
-
-/-- Persistent, stack-polymorphic specification for a MiniRust function, generic over `H_conc`. -/
-def fn_spec {T : Type} [Target T]
-    {hlc : HasLC} {GF : BundledGFunctors} [InvGS_gen hlc GF] [BasicMemGS T GF] [OutputGS GF]
-    (H_conc : iHandler (ConcSig (BasicMem T)) GF)
-    (TermPost : TerminationInfo → IProp GF)
-    {LeakPost : IProp GF}
-    (env : GlobalEnv (BasicMem T))
-    (func : Function)
-    (Pre : SpecList (Value (BasicProvenance Unit) × Ty) → IProp GF)
-    (Post : Value (BasicProvenance Unit) → IProp GF) : IProp GF :=
-  iprop(□ ∀ callers caller_fr nb ub caller_ret_ptr st up,
-    fn_wp H_conc TermPost (LeakPost := LeakPost) env func Pre Post
-      callers caller_fr nb ub caller_ret_ptr st up)
-
-instance fn_spec_persistent {T : Type} [Target T]
-    {hlc : HasLC} {GF : BundledGFunctors} [InvGS_gen hlc GF] [BasicMemGS T GF] [OutputGS GF]
-    (H_conc : iHandler (ConcSig (BasicMem T)) GF)
-    (TermPost : TerminationInfo → IProp GF)
-    {LeakPost : IProp GF}
-    (env : GlobalEnv (BasicMem T))
-    (func : Function)
-    (Pre : SpecList (Value (BasicProvenance Unit) × Ty) → IProp GF)
-    (Post : Value (BasicProvenance Unit) → IProp GF) :
-    Persistent (fn_spec H_conc TermPost (LeakPost := LeakPost) env func Pre Post) := by
-  unfold fn_spec; infer_instance
-
-/-- Löb induction principle for a single (possibly recursive) function specification. -/
-theorem fn_spec_loeb {T : Type} [Target T]
-    {hlc : HasLC} {GF : BundledGFunctors} [InvGS_gen hlc GF] [BasicMemGS T GF] [OutputGS GF]
-    (H_conc : iHandler (ConcSig (BasicMem T)) GF)
-    (TermPost : TerminationInfo → IProp GF)
-    {LeakPost : IProp GF}
-    (env : GlobalEnv (BasicMem T))
-    (func : Function)
-    (Pre : SpecList (Value (BasicProvenance Unit) × Ty) → IProp GF)
-    (Post : Value (BasicProvenance Unit) → IProp GF) :
-    □ (▷ fn_spec H_conc TermPost (LeakPost := LeakPost) env func Pre Post -∗
-      ∀ callers caller_fr nb ub caller_ret_ptr st up,
-        fn_wp H_conc TermPost (LeakPost := LeakPost) env func Pre Post
-          callers caller_fr nb ub caller_ret_ptr st up) ⊢
-      fn_spec H_conc TermPost (LeakPost := LeakPost) env func Pre Post := by
-  iintro #Hbody
-  iapply (Iris.BI.loeb_wand_intuitionistically
-    (P := fn_spec H_conc TermPost (LeakPost := LeakPost) env func Pre Post))
-  imodintro
-  iintro #Hlater
-  unfold fn_spec
-  imodintro
-  iapply Hbody
-  iexact Hlater
-
-/-- Mutual Löb induction for verifying an arbitrary family of (mutually recursive) functions. -/
-theorem prog_fn_specs_sound {T : Type} [Target T]
-    {hlc : HasLC} {GF : BundledGFunctors} [InvGS_gen hlc GF] [BasicMemGS T GF] [OutputGS GF]
-    (H_conc : iHandler (ConcSig (BasicMem T)) GF)
-    (TermPost : TerminationInfo → IProp GF)
-    {LeakPost : IProp GF}
-    (env : GlobalEnv (BasicMem T))
-    {ι : Type} (specs : ι → FnSpecEntry GF) :
-    □ (▷ (∀ i, fn_spec H_conc TermPost (LeakPost := LeakPost) env
-          (specs i).func (specs i).Pre (specs i).Post) -∗
-      ∀ i callers caller_fr nb ub caller_ret_ptr st up,
-        fn_wp H_conc TermPost (LeakPost := LeakPost) env
-          (specs i).func (specs i).Pre (specs i).Post
-          callers caller_fr nb ub caller_ret_ptr st up) ⊢
-      ∀ i, fn_spec H_conc TermPost (LeakPost := LeakPost) env
-        (specs i).func (specs i).Pre (specs i).Post := by
-  iintro #Hbody
-  iapply (Iris.BI.loeb_wand_intuitionistically
-    (P := iprop(∀ i, fn_spec H_conc TermPost (LeakPost := LeakPost) env
-      (specs i).func (specs i).Pre (specs i).Post)))
-  imodintro
-  iintro #Hlater %i
-  unfold fn_spec
-  imodintro
-  ihave Hall := Hbody $$ Hlater
-  iapply (Iris.BI.forall_elim (PROP := IProp GF) i) $$ Hall
-
-/-- Step-and-call rule for `iwp_thread_steps`: executes a `Terminator.Call` in `caller_fr` on top
-    of `callers`, strips `▷` from a callee `fn_spec` across the step-taking modality, and invokes
-    the callee `fn_wp`. -/
-theorem iwp_thread_steps_call_spec {T : Type} [Target T] (hwide : Target.WidePtrWf T)
-    {hlc : HasLC} {GF : BundledGFunctors} [InvGS_gen hlc GF] [BasicMemGS T GF] [OutputGS GF]
-    (H_conc : iHandler (ConcSig (BasicMem T)) GF)
-    (TermPost : TerminationInfo → IProp GF)
-    {LeakPost : IProp GF}
-    (env : GlobalEnv (BasicMem T))
-    (callers : SpecList (StackFrame (BasicMem T)))
-    (caller_fr : StackFrame (BasicMem T))
-    (up : SpecList (ThinPointer (BasicProvenance Unit)))
-    (blk : BasicBlock)
-    (callee_expr : ValueExpr) (caller_conv : CallingConvention)
-    (arguments : SpecList ArgumentExpr) (ret_expr : PlaceExpr)
-    (nb : BbName) (ub : Option BbName)
-    (callee_fn : Function)
-    (Pre : SpecList (Value (BasicProvenance Unit) × Ty) → IProp GF)
-    (Post : Value (BasicProvenance Unit) → IProp GF)
-    (P : IProp GF)
-    (hbb : caller_fr.func.blocks.get caller_fr.next_block = some blk)
-    (hlen_stmts : (caller_fr.next_stmt == blk.statements.len) = true)
-    (hterm : blk.terminator = .Call callee_expr caller_conv arguments ret_expr (some nb) ub)
-    (hstep : P ⊢ iwp_itree (lang_iHandler T H_conc LeakPost) NoErrPost
-      (({ stack := callers ++ [caller_fr], state := .Enabled, unwind_payloads := up } :
-        Thread (BasicMem T)).evalPlaceLang env ret_expr).run
-      (fun ((ret_place, ret_ty), th1) => iprop(
-        place_pts_uninit T env ret_place (.own 1) ret_ty ∗
-        (place_pts_uninit T env ret_place (.own 1) ret_ty -∗
-          iwp_itree (lang_iHandler T H_conc LeakPost) NoErrPost (th1.evalValueLang env callee_expr).run
-          (fun ((callee_val, _), th2) => iprop(
-            ⌜(env.fnFromPtr callee_val).run = .ret (.ok callee_fn)⌝ ∗
-            evalArgsWP H_conc LeakPost env arguments th2 (fun (evalArgs, th3) =>
-              iprop(∃ callee_ret_ty caller_ret_ptr callers' caller_fr' up',
-                ⌜Function.Wf T callee_fn env.prog ∧
-                  Function.localsValidSize T callee_fn = true ∧
-                  caller_conv = callee_fn.calling_convention ∧
-                  callee_fn.locals.get callee_fn.ret = some callee_ret_ty ∧
-                  checkAbiCompatibility ret_ty callee_ret_ty = .ret true ∧
-                  callee_fn.args.length = evalArgs.length ∧
-                  (∀ loc cval cty, (loc, cval, cty) ∈ callee_fn.args.zip evalArgs →
-                    ∃ aty, callee_fn.locals.get loc = some aty ∧
-                      checkAbiCompatibility cty aty = .ret true ∧
-                      cty.Wf T env.prog) ∧
-                  th3 = { stack := callers' ++ [caller_fr'], state := .Enabled, unwind_payloads := up' } ∧
-                  ret_place = { ptr := ThinPointer.widen caller_ret_ptr none, aligned := true }⌝ ∗
-                listSep (fun (v, ty) => val_valid T env v ty) evalArgs ∗
-                ▷ fn_spec H_conc TermPost (LeakPost := LeakPost) env callee_fn Pre Post ∗
-                Pre evalArgs ∗
-                place_pts_uninit T env { ptr := ThinPointer.widen caller_ret_ptr none, aligned := true } (.own 1) callee_ret_ty ∗
-                (∀ ret_val caller_th',
-                  ⌜Thread.jumpToBlock (M := BasicMem T)
-                    { stack := callers' ++ [caller_fr'], state := .Enabled, unwind_payloads := up' }
-                    nb = .ret caller_th'⌝ -∗
-                  Post ret_val -∗
-                  place_pts T env { ptr := ThinPointer.widen caller_ret_ptr none, aligned := true } (.own 1) ret_val callee_ret_ty -∗
-                  iwp_thread_steps H_conc (basicMem_iHandler T LeakPost) TermPost env caller_th'))))))))) :
-    P ⊢ iwp_thread_steps H_conc (basicMem_iHandler T LeakPost) TermPost env
-      { stack := callers ++ [caller_fr], state := .Enabled, unwind_payloads := up } := by
-  iintro HP
-  iapply (iwp_thread_steps_fold H_conc (basicMem_iHandler T LeakPost) TermPost env)
-  conv => arg 2; change iwp_itree (lang_iHandler T H_conc LeakPost) TermPost _ _
-  iapply (iwp_stepLang_terminator H_conc TermPost (LeakPost := LeakPost)
-    callers caller_fr .Enabled up env blk hbb hlen_stmts)
-  rw [hterm]
-  iapply (iwp_evalTerminator_call_complete hwide H_conc TermPost (LeakPost := LeakPost)
-    { stack := callers ++ [caller_fr], state := .Enabled, unwind_payloads := up }
-    env callee_expr caller_conv arguments ret_expr (some nb) ub _ P ?_)
-  · iintro HP
-    ihave H1 := hstep $$ HP
-    iapply iwp_itree_mono $$ H1
-    intro ((ret_place, ret_ty), th1)
-    iintro ⟨Huninit, Hwand⟩
-    isplitl [Huninit]; · iexact Huninit
-    iintro Huninit'
-    ihave H2 := Hwand $$ Huninit'
-    iapply iwp_itree_mono $$ H2
-    intro ((callee_val, _), th2)
-    iintro ⟨%hfn, Hargs⟩
-    iexists callee_fn
-    isplitr; · ipureintro; exact hfn
-    iapply (evalArgsWP_mono H_conc LeakPost env arguments th2
-      (fun (evalArgs, th3) =>
-        iprop(∃ callee_ret_ty caller_ret_ptr callers' caller_fr' up',
-          ⌜Function.Wf T callee_fn env.prog ∧
-            Function.localsValidSize T callee_fn = true ∧
-            caller_conv = callee_fn.calling_convention ∧
-            callee_fn.locals.get callee_fn.ret = some callee_ret_ty ∧
-            checkAbiCompatibility ret_ty callee_ret_ty = .ret true ∧
-            callee_fn.args.length = evalArgs.length ∧
-            (∀ loc cval cty, (loc, cval, cty) ∈ callee_fn.args.zip evalArgs →
-              ∃ aty, callee_fn.locals.get loc = some aty ∧
-                checkAbiCompatibility cty aty = .ret true ∧
-                cty.Wf T env.prog) ∧
-            th3 = { stack := callers' ++ [caller_fr'], state := .Enabled, unwind_payloads := up' } ∧
-            ret_place = { ptr := ThinPointer.widen caller_ret_ptr none, aligned := true }⌝ ∗
-          listSep (fun (v, ty) => val_valid T env v ty) evalArgs ∗
-          ▷ fn_spec H_conc TermPost (LeakPost := LeakPost) env callee_fn Pre Post ∗
-          Pre evalArgs ∗
-          place_pts_uninit T env { ptr := ThinPointer.widen caller_ret_ptr none, aligned := true } (.own 1) callee_ret_ty ∗
-          (∀ ret_val caller_th',
-            ⌜Thread.jumpToBlock (M := BasicMem T)
-              { stack := callers' ++ [caller_fr'], state := .Enabled, unwind_payloads := up' }
-              nb = .ret caller_th'⌝ -∗
-            Post ret_val -∗
-            place_pts T env { ptr := ThinPointer.widen caller_ret_ptr none, aligned := true } (.own 1) ret_val callee_ret_ty -∗
-            iwp_thread_steps H_conc (basicMem_iHandler T LeakPost) TermPost env caller_th'))) _)
-    isplitr [Hargs]
-    · iintro %res; rcases res with ⟨evalArgs, th3⟩
-      iintro ⟨%callee_ret_ty, %caller_ret_ptr, %callers', %caller_fr', %up',
-        %⟨hwf_fn, hvsz, hconv, hret_ty, hret_compat, hlen, hargs_compat, hth3, hret_eq⟩,
-        Hvals, #Hspec, Hpre, Hdst, Hret_cont⟩
-      iexists callee_ret_ty
-      isplitr [Hvals Hpre Hdst Hret_cont]
-      · ipureintro; exact ⟨hwf_fn, hvsz, hconv, hret_ty, hret_compat, hlen, hargs_compat⟩
-      isplitl [Hvals]; · iexact Hvals
-      iintro %callee_fr %ret_ptr %arg_ptrs %⟨hlen_ap, hf, hspa, hnb, hns, hex, hperm⟩ Hret Hargs
-      subst hth3 hret_eq
-      iapply (Iris.step_fupd_intro (Ei := ∅) (Eo := ⊤)
-        (fun _ hx => False.elim (CoPset.mem_empty hx)))
-      imodintro
-      dsimp only
-      simp only [List.append_assoc, List.cons_append, List.nil_append]
-      isplitr; · ipureintro; trivial
-      ihave Hwp0 := (show fn_spec H_conc TermPost (LeakPost := LeakPost) env callee_fn Pre Post ⊢
-          ∀ callers caller_fr nb ub caller_ret_ptr st up,
-            fn_wp H_conc TermPost (LeakPost := LeakPost) env callee_fn Pre Post
-              callers caller_fr nb ub caller_ret_ptr st up from
-        Iris.BI.intuitionistically_elim) $$ Hspec
-      ihave Hwp1 := (Iris.BI.forall_elim (PROP := IProp GF) callers') $$ Hwp0
-      ihave Hwp2 := (Iris.BI.forall_elim (PROP := IProp GF) caller_fr') $$ Hwp1
-      ihave Hwp3 := (Iris.BI.forall_elim (PROP := IProp GF) nb) $$ Hwp2
-      ihave Hwp4 := (Iris.BI.forall_elim (PROP := IProp GF) ub) $$ Hwp3
-      ihave Hwp5 := (Iris.BI.forall_elim (PROP := IProp GF) caller_ret_ptr) $$ Hwp4
-      ihave Hwp6 := (Iris.BI.forall_elim (PROP := IProp GF) ThreadState.Enabled) $$ Hwp5
-      ihave Hwp7 := (Iris.BI.forall_elim (PROP := IProp GF) up') $$ Hwp6
-      ihave Hwp7' := (show fn_wp H_conc TermPost (LeakPost := LeakPost) env callee_fn Pre Post
-          callers' caller_fr' nb ub caller_ret_ptr ThreadState.Enabled up' ⊢
-          ∀ callee_fr ret_ptr arg_ptrs args callee_ret_ty,
-            ⌜ThreadState.Enabled = .Enabled ∧
-              callee_fn.locals.get callee_fn.ret = some callee_ret_ty ∧
-              callee_fr.func = callee_fn ∧
-              callee_fr.stack_pop_action = .BackToCaller (some nb) ub caller_ret_ptr ∧
-              callee_fr.next_block = callee_fn.start ∧
-              callee_fr.next_stmt = 0 ∧
-              callee_fr.extra = () ∧
-              List.Perm callee_fr.locals.entries ((callee_fn.ret, ret_ptr) :: callee_fn.args.zip arg_ptrs) ∧
-              callee_fn.args.length = args.length ∧
-              arg_ptrs.length = args.length⌝ -∗
-            Pre args -∗
-            frame_ret_pts T env callee_fr ret_ptr callee_ret_ty -∗
-            frame_args_pts T env callee_fr callee_fn.args arg_ptrs args -∗
-            place_pts_uninit T env { ptr := caller_ret_ptr.widen none, aligned := true } (.own 1) callee_ret_ty -∗
-            (∀ ret_val caller_th',
-              ⌜({ stack := callers' ++ [caller_fr'], state := ThreadState.Enabled, unwind_payloads := up' } :
-                Thread (BasicMem T)).jumpToBlock nb = .ret caller_th'⌝ -∗
-              Post ret_val -∗
-              place_pts T env { ptr := caller_ret_ptr.widen none, aligned := true } (.own 1) ret_val callee_ret_ty -∗
-              iwp_thread_steps H_conc (basicMem_iHandler T LeakPost) TermPost env caller_th') -∗
-            iwp_thread_steps H_conc (basicMem_iHandler T LeakPost) TermPost env
-              { stack := callers' ++ [caller_fr', callee_fr], state := ThreadState.Enabled, unwind_payloads := up' } from by
-        unfold fn_wp; exact .rfl) $$ Hwp7
-      ihave Hwp8 := (Iris.BI.forall_elim (PROP := IProp GF) callee_fr) $$ Hwp7'
-      ihave Hwp9 := (Iris.BI.forall_elim (PROP := IProp GF) ret_ptr) $$ Hwp8
-      ihave Hwp10 := (Iris.BI.forall_elim (PROP := IProp GF) arg_ptrs) $$ Hwp9
-      ihave Hwp11 := (Iris.BI.forall_elim (PROP := IProp GF) evalArgs) $$ Hwp10
-      ihave Hwp12 := (Iris.BI.forall_elim (PROP := IProp GF) callee_ret_ty) $$ Hwp11
-      ihave Hw1 := Hwp12 $$ []
-      · ipureintro
-        exact ⟨rfl, hret_ty, hf, hspa, hnb, hns, hex, hperm, hlen, hlen_ap⟩
-      ihave Hw2 := Hw1 $$ Hpre
-      ihave Hw3 := Hw2 $$ Hret
-      ihave Hw4 := Hw3 $$ Hargs
-      ihave Hw5 := Hw4 $$ Hdst
-      iapply Hw5 $$ Hret_cont
-    · iexact Hargs
-  · iexact HP
-
-/-- Multi-threaded (`par_thread_steps`) specialization of `fn_wp`, quantified over `tid : ThreadId`
-    so specifications compose directly with `spawn` callbacks. -/
-def par_fn_wp {T : Type} [Target T]
     {hlc : HasLC} {GF : BundledGFunctors}
     [InvGS_gen hlc GF] [BasicMemGS T GF] [OutputGS GF] [ThreadStatusGS GF] [ParLockGS GF]
     (env : GlobalEnv (BasicMem T))
     (TermPost : TerminationInfo → IProp GF)
-    {LeakPost : IProp GF}
     (func : Function)
     (Pre : SpecList (Value (BasicProvenance Unit) × Ty) → IProp GF)
     (Post : Value (BasicProvenance Unit) → IProp GF)
@@ -2697,97 +2293,275 @@ def par_fn_wp {T : Type} [Target T]
         Thread (BasicMem T)).jumpToBlock nb = .ret caller_th'⌝ -∗
       Post ret_val -∗
       place_pts T env { ptr := caller_ret_ptr.widen none, aligned := true } (.own 1) ret_val callee_ret_ty -∗
-      par_thread_steps env (basicMem_iHandler T LeakPost) TermPost tid caller_th') -∗
-    par_thread_steps env (basicMem_iHandler T LeakPost) TermPost tid
+      threadWP env TermPost tid caller_th') -∗
+    threadWP env TermPost tid
       { stack := callers ++ [caller_fr, callee_fr], state := st, unwind_payloads := up })
 
-/-- Persistent multi-threaded (`par_thread_steps`) function specification quantified over `tid`. -/
-def par_fn_spec {T : Type} [Target T]
+/-- Persistent, stack- and thread-polymorphic specification for a MiniRust function over `threadWP`. -/
+def fn_spec {T : Type} [Target T]
     {hlc : HasLC} {GF : BundledGFunctors}
     [InvGS_gen hlc GF] [BasicMemGS T GF] [OutputGS GF] [ThreadStatusGS GF] [ParLockGS GF]
     (env : GlobalEnv (BasicMem T))
     (TermPost : TerminationInfo → IProp GF)
-    {LeakPost : IProp GF}
     (func : Function)
     (Pre : SpecList (Value (BasicProvenance Unit) × Ty) → IProp GF)
     (Post : Value (BasicProvenance Unit) → IProp GF) : IProp GF :=
   iprop(□ ∀ tid callers caller_fr nb ub caller_ret_ptr st up,
-    par_fn_wp env TermPost (LeakPost := LeakPost) func Pre Post
+    fn_wp env TermPost func Pre Post
       tid callers caller_fr nb ub caller_ret_ptr st up)
 
-instance par_fn_spec_persistent {T : Type} [Target T]
+instance fn_spec_persistent {T : Type} [Target T]
     {hlc : HasLC} {GF : BundledGFunctors}
     [InvGS_gen hlc GF] [BasicMemGS T GF] [OutputGS GF] [ThreadStatusGS GF] [ParLockGS GF]
     (env : GlobalEnv (BasicMem T))
     (TermPost : TerminationInfo → IProp GF)
-    {LeakPost : IProp GF}
     (func : Function)
     (Pre : SpecList (Value (BasicProvenance Unit) × Ty) → IProp GF)
     (Post : Value (BasicProvenance Unit) → IProp GF) :
-    Persistent (par_fn_spec env TermPost (LeakPost := LeakPost) func Pre Post) := by
-  unfold par_fn_spec; infer_instance
+    Persistent (fn_spec env TermPost func Pre Post) := by
+  unfold fn_spec; infer_instance
 
-/-- Löb induction principle for a single multi-threaded (`par_thread_steps`) function specification. -/
+/-- Löb induction principle for a single (possibly recursive) function specification. -/
+theorem fn_spec_loeb {T : Type} [Target T]
+    {hlc : HasLC} {GF : BundledGFunctors}
+    [InvGS_gen hlc GF] [BasicMemGS T GF] [OutputGS GF] [ThreadStatusGS GF] [ParLockGS GF]
+    (env : GlobalEnv (BasicMem T))
+    (TermPost : TerminationInfo → IProp GF)
+    (func : Function)
+    (Pre : SpecList (Value (BasicProvenance Unit) × Ty) → IProp GF)
+    (Post : Value (BasicProvenance Unit) → IProp GF) :
+    □ (▷ fn_spec env TermPost func Pre Post -∗
+      ∀ tid callers caller_fr nb ub caller_ret_ptr st up,
+        fn_wp env TermPost func Pre Post
+          tid callers caller_fr nb ub caller_ret_ptr st up) ⊢
+      fn_spec env TermPost func Pre Post := by
+  iintro #Hbody
+  iapply (Iris.BI.loeb_wand_intuitionistically
+    (P := fn_spec env TermPost func Pre Post))
+  imodintro
+  iintro #Hlater
+  unfold fn_spec
+  imodintro
+  iapply Hbody $$ Hlater
+
+/-- Mutual Löb induction for verifying an arbitrary family of (mutually recursive) functions. -/
+theorem prog_fn_specs_sound {T : Type} [Target T]
+    {hlc : HasLC} {GF : BundledGFunctors}
+    [InvGS_gen hlc GF] [BasicMemGS T GF] [OutputGS GF] [ThreadStatusGS GF] [ParLockGS GF]
+    (env : GlobalEnv (BasicMem T))
+    (TermPost : TerminationInfo → IProp GF)
+    {ι : Type} (specs : ι → FnSpecEntry GF) :
+    □ (▷ (∀ i, fn_spec env TermPost (specs i).func (specs i).Pre (specs i).Post) -∗
+      ∀ i tid callers caller_fr nb ub caller_ret_ptr st up,
+        fn_wp env TermPost (specs i).func (specs i).Pre (specs i).Post
+          tid callers caller_fr nb ub caller_ret_ptr st up) ⊢
+      ∀ i, fn_spec env TermPost (specs i).func (specs i).Pre (specs i).Post := by
+  iintro #Hbody
+  iapply (Iris.BI.loeb_wand_intuitionistically
+    (P := iprop(∀ i, fn_spec env TermPost (specs i).func (specs i).Pre (specs i).Post)))
+  imodintro
+  iintro #Hlater %i
+  unfold fn_spec
+  imodintro
+  ihave Hall := Hbody $$ Hlater
+  iapply (Iris.BI.forall_elim (PROP := IProp GF) i) $$ Hall
+
+/-- Step-and-call rule for `threadWP`: consumes one `▷` via `threadWP_step` (so Löb-inductive
+    `▷ fn_spec` assumptions in the caller context are stripped before evaluating the call),
+    executes a `Terminator.Call` in `caller_fr` on top of `callers`, and invokes the callee `fn_spec`. -/
+theorem threadWP_call_spec {T : Type} [Target T] (hwide : Target.WidePtrWf T)
+    {hlc : HasLC} {GF : BundledGFunctors}
+    [InvGS_gen hlc GF] [BasicMemGS T GF] [OutputGS GF] [ThreadStatusGS GF] [ParLockGS GF]
+    (env : GlobalEnv (BasicMem T))
+    (TermPost : TerminationInfo → IProp GF)
+    (tid : ThreadId)
+    (callers : SpecList (StackFrame (BasicMem T)))
+    (caller_fr : StackFrame (BasicMem T))
+    (up : SpecList (ThinPointer (BasicProvenance Unit)))
+    (blk : BasicBlock)
+    (callee_expr : ValueExpr) (caller_conv : CallingConvention)
+    (arguments : SpecList ArgumentExpr) (ret_expr : PlaceExpr)
+    (nb : BbName) (ub : Option BbName)
+    (callee_fn : Function)
+    (Pre : SpecList (Value (BasicProvenance Unit) × Ty) → IProp GF)
+    (Post : Value (BasicProvenance Unit) → IProp GF)
+    (P : IProp GF)
+    (hbb : caller_fr.func.blocks.get caller_fr.next_block = some blk)
+    (hlen_stmts : (caller_fr.next_stmt == blk.statements.len) = true)
+    (hterm : blk.terminator = .Call callee_expr caller_conv arguments ret_expr (some nb) ub)
+    (hstep : P ⊢ WPi (embedLangStep tid
+      (({ stack := callers ++ [caller_fr], state := .Enabled, unwind_payloads := up } :
+        Thread (BasicMem T)).evalPlaceLang env ret_expr).run) @>
+      langH T (threadWP env TermPost) NoErrPost; ⊤
+      {{ fun ((ret_place, ret_ty), th1) => iprop(
+        place_pts_uninit T env ret_place (.own 1) ret_ty ∗
+        (place_pts_uninit T env ret_place (.own 1) ret_ty -∗
+          WPi (embedLangStep tid (th1.evalValueLang env callee_expr).run) @>
+            langH T (threadWP env TermPost) NoErrPost; ⊤
+          {{ fun ((callee_val, _), th2) => iprop(
+            ⌜(env.fnFromPtr callee_val).run = .ret (.ok callee_fn)⌝ ∗
+            evalArgsWP (threadWP env TermPost) tid env arguments th2 (fun (evalArgs, th3) =>
+              iprop(∃ callee_ret_ty caller_ret_ptr callers' caller_fr' up',
+                ⌜Function.Wf T callee_fn env.prog ∧
+                  Function.localsValidSize T callee_fn = true ∧
+                  caller_conv = callee_fn.calling_convention ∧
+                  callee_fn.locals.get callee_fn.ret = some callee_ret_ty ∧
+                  checkAbiCompatibility ret_ty callee_ret_ty = .ret true ∧
+                  callee_fn.args.length = evalArgs.length ∧
+                  (∀ loc cval cty, (loc, cval, cty) ∈ callee_fn.args.zip evalArgs →
+                    ∃ aty, callee_fn.locals.get loc = some aty ∧
+                      checkAbiCompatibility cty aty = .ret true ∧
+                      cty.Wf T env.prog) ∧
+                  th3 = { stack := callers' ++ [caller_fr'], state := .Enabled, unwind_payloads := up' } ∧
+                  ret_place = { ptr := ThinPointer.widen caller_ret_ptr none, aligned := true }⌝ ∗
+                listSep (fun (v, ty) => val_valid T env v ty) evalArgs ∗
+                fn_spec env TermPost callee_fn Pre Post ∗
+                Pre evalArgs ∗
+                place_pts_uninit T env { ptr := ThinPointer.widen caller_ret_ptr none, aligned := true } (.own 1) callee_ret_ty ∗
+                (∀ ret_val caller_th',
+                  ⌜Thread.jumpToBlock (M := BasicMem T)
+                    { stack := callers' ++ [caller_fr'], state := .Enabled, unwind_payloads := up' }
+                    nb = .ret caller_th'⌝ -∗
+                  Post ret_val -∗
+                  place_pts T env { ptr := ThinPointer.widen caller_ret_ptr none, aligned := true } (.own 1) ret_val callee_ret_ty -∗
+                  threadWP env TermPost tid caller_th')))) }})) }}) :
+    ▷ P ⊢ threadWP env TermPost tid
+      { stack := callers ++ [caller_fr], state := .Enabled, unwind_payloads := up } := by
+  iintro HP
+  iapply threadWP_step
+  inext
+  iapply (iwp_stepLang_terminator (threadWP env TermPost) TermPost tid (Ms := ⊤)
+    callers caller_fr .Enabled up env blk hbb hlen_stmts)
+  rw [hterm]
+  iapply (iwp_evalTerminator_call_complete hwide (threadWP env TermPost) TermPost tid
+    { stack := callers ++ [caller_fr], state := .Enabled, unwind_payloads := up }
+    env callee_expr caller_conv arguments ret_expr (some nb) ub _ P ?_) $$ HP
+  iintro HP
+  ihave H1 := hstep $$ HP
+  iapply wpi_wand $$ H1
+  iintro %res1
+  rcases res1 with ⟨⟨ret_place, ret_ty⟩, th1⟩
+  iintro ⟨Huninit, Hwand⟩
+  isplitl [Huninit]; · iexact Huninit
+  iintro Huninit'
+  ihave H2 := Hwand $$ Huninit'
+  iapply wpi_wand $$ H2
+  iintro %res2
+  rcases res2 with ⟨⟨callee_val, _⟩, th2⟩
+  iintro ⟨%hfn, Hargs⟩
+  iexists callee_fn
+  isplitr; · ipureintro; exact hfn
+  iapply (evalArgsWP_mono (threadWP env TermPost) tid env arguments th2
+    (fun (evalArgs, th3) =>
+      iprop(∃ callee_ret_ty caller_ret_ptr callers' caller_fr' up',
+        ⌜Function.Wf T callee_fn env.prog ∧
+          Function.localsValidSize T callee_fn = true ∧
+          caller_conv = callee_fn.calling_convention ∧
+          callee_fn.locals.get callee_fn.ret = some callee_ret_ty ∧
+          checkAbiCompatibility ret_ty callee_ret_ty = .ret true ∧
+          callee_fn.args.length = evalArgs.length ∧
+          (∀ loc cval cty, (loc, cval, cty) ∈ callee_fn.args.zip evalArgs →
+            ∃ aty, callee_fn.locals.get loc = some aty ∧
+              checkAbiCompatibility cty aty = .ret true ∧
+              cty.Wf T env.prog) ∧
+          th3 = { stack := callers' ++ [caller_fr'], state := .Enabled, unwind_payloads := up' } ∧
+          ret_place = { ptr := ThinPointer.widen caller_ret_ptr none, aligned := true }⌝ ∗
+        listSep (fun (v, ty) => val_valid T env v ty) evalArgs ∗
+        fn_spec env TermPost callee_fn Pre Post ∗
+        Pre evalArgs ∗
+        place_pts_uninit T env { ptr := ThinPointer.widen caller_ret_ptr none, aligned := true } (.own 1) callee_ret_ty ∗
+        (∀ ret_val caller_th',
+          ⌜Thread.jumpToBlock (M := BasicMem T)
+            { stack := callers' ++ [caller_fr'], state := .Enabled, unwind_payloads := up' }
+            nb = .ret caller_th'⌝ -∗
+          Post ret_val -∗
+          place_pts T env { ptr := ThinPointer.widen caller_ret_ptr none, aligned := true } (.own 1) ret_val callee_ret_ty -∗
+          threadWP env TermPost tid caller_th'))) _)
+  isplitr [Hargs]
+  · iintro %res; rcases res with ⟨evalArgs, th3⟩
+    iintro ⟨%callee_ret_ty, %caller_ret_ptr, %callers', %caller_fr', %up',
+      %⟨hwf_fn, hvsz, hconv, hret_ty, hret_compat, hlen, hargs_compat, hth3, hret_eq⟩,
+      Hvals, #Hspec, Hpre, Hdst, Hret_cont⟩
+    iexists callee_ret_ty
+    isplitr [Hvals Hpre Hdst Hret_cont]
+    · ipureintro; exact ⟨hwf_fn, hvsz, hconv, hret_ty, hret_compat, hlen, hargs_compat⟩
+    isplitl [Hvals]; · iexact Hvals
+    iintro %callee_fr %ret_ptr %arg_ptrs %⟨hlen_ap, hf, hspa, hnb, hns, hex, hperm⟩ Hret Hargs
+    subst hth3 hret_eq
+    dsimp only
+    simp only [List.append_assoc, List.cons_append, List.nil_append]
+    ieval (unfold fn_spec fn_wp) at Hspec
+    iapply Hspec $$ %tid %callers' %caller_fr' %nb %ub %caller_ret_ptr %ThreadState.Enabled %up'
+      %callee_fr %ret_ptr %arg_ptrs %evalArgs %callee_ret_ty [] Hpre Hret Hargs Hdst Hret_cont
+    ipureintro
+    exact ⟨rfl, hret_ty, hf, hspa, hnb, hns, hex, hperm, hlen, hlen_ap⟩
+  · iexact Hargs
+
+/-- Alias for `fn_wp` preserving multi-threaded naming compatibility. -/
+abbrev par_fn_wp {T : Type} [Target T]
+    {hlc : HasLC} {GF : BundledGFunctors}
+    [InvGS_gen hlc GF] [BasicMemGS T GF] [OutputGS GF] [ThreadStatusGS GF] [ParLockGS GF]
+    (env : GlobalEnv (BasicMem T))
+    (TermPost : TerminationInfo → IProp GF)
+    (func : Function)
+    (Pre : SpecList (Value (BasicProvenance Unit) × Ty) → IProp GF)
+    (Post : Value (BasicProvenance Unit) → IProp GF)
+    (tid : ThreadId)
+    (callers : SpecList (StackFrame (BasicMem T)))
+    (caller_fr : StackFrame (BasicMem T))
+    (nb : BbName) (ub : Option BbName)
+    (caller_ret_ptr : ThinPointer (BasicProvenance Unit))
+    (st : ThreadState)
+    (up : SpecList (ThinPointer (BasicProvenance Unit))) : IProp GF :=
+  fn_wp env TermPost func Pre Post tid callers caller_fr nb ub caller_ret_ptr st up
+
+/-- Alias for `fn_spec` preserving multi-threaded naming compatibility. -/
+abbrev par_fn_spec {T : Type} [Target T]
+    {hlc : HasLC} {GF : BundledGFunctors}
+    [InvGS_gen hlc GF] [BasicMemGS T GF] [OutputGS GF] [ThreadStatusGS GF] [ParLockGS GF]
+    (env : GlobalEnv (BasicMem T))
+    (TermPost : TerminationInfo → IProp GF)
+    (func : Function)
+    (Pre : SpecList (Value (BasicProvenance Unit) × Ty) → IProp GF)
+    (Post : Value (BasicProvenance Unit) → IProp GF) : IProp GF :=
+  fn_spec env TermPost func Pre Post
+
+/-- Alias for `fn_spec_loeb` preserving multi-threaded naming compatibility. -/
 theorem par_fn_spec_loeb {T : Type} [Target T]
     {hlc : HasLC} {GF : BundledGFunctors}
     [InvGS_gen hlc GF] [BasicMemGS T GF] [OutputGS GF] [ThreadStatusGS GF] [ParLockGS GF]
     (env : GlobalEnv (BasicMem T))
     (TermPost : TerminationInfo → IProp GF)
-    {LeakPost : IProp GF}
     (func : Function)
     (Pre : SpecList (Value (BasicProvenance Unit) × Ty) → IProp GF)
     (Post : Value (BasicProvenance Unit) → IProp GF) :
-    □ (▷ par_fn_spec env TermPost (LeakPost := LeakPost) func Pre Post -∗
+    □ (▷ par_fn_spec env TermPost func Pre Post -∗
       ∀ tid callers caller_fr nb ub caller_ret_ptr st up,
-        par_fn_wp env TermPost (LeakPost := LeakPost) func Pre Post
+        par_fn_wp env TermPost func Pre Post
           tid callers caller_fr nb ub caller_ret_ptr st up) ⊢
-      par_fn_spec env TermPost (LeakPost := LeakPost) func Pre Post := by
-  iintro #Hbody
-  iapply (Iris.BI.loeb_wand_intuitionistically
-    (P := par_fn_spec env TermPost (LeakPost := LeakPost) func Pre Post))
-  imodintro
-  iintro #Hlater
-  unfold par_fn_spec
-  imodintro
-  iapply Hbody
-  iexact Hlater
+      par_fn_spec env TermPost func Pre Post :=
+  fn_spec_loeb env TermPost func Pre Post
 
-/-- Mutual Löb induction for a family of multi-threaded (`par_thread_steps`) function specifications. -/
+/-- Alias for `prog_fn_specs_sound` preserving multi-threaded naming compatibility. -/
 theorem par_prog_fn_specs_sound {T : Type} [Target T]
     {hlc : HasLC} {GF : BundledGFunctors}
     [InvGS_gen hlc GF] [BasicMemGS T GF] [OutputGS GF] [ThreadStatusGS GF] [ParLockGS GF]
     (env : GlobalEnv (BasicMem T))
     (TermPost : TerminationInfo → IProp GF)
-    {LeakPost : IProp GF}
     {ι : Type} (specs : ι → FnSpecEntry GF) :
-    □ (▷ (∀ i, par_fn_spec env TermPost (LeakPost := LeakPost)
-          (specs i).func (specs i).Pre (specs i).Post) -∗
+    □ (▷ (∀ i, par_fn_spec env TermPost (specs i).func (specs i).Pre (specs i).Post) -∗
       ∀ i tid callers caller_fr nb ub caller_ret_ptr st up,
-        par_fn_wp env TermPost (LeakPost := LeakPost)
-          (specs i).func (specs i).Pre (specs i).Post
+        par_fn_wp env TermPost (specs i).func (specs i).Pre (specs i).Post
           tid callers caller_fr nb ub caller_ret_ptr st up) ⊢
-      ∀ i, par_fn_spec env TermPost (LeakPost := LeakPost)
-        (specs i).func (specs i).Pre (specs i).Post := by
-  iintro #Hbody
-  iapply (Iris.BI.loeb_wand_intuitionistically
-    (P := iprop(∀ i, par_fn_spec env TermPost (LeakPost := LeakPost)
-      (specs i).func (specs i).Pre (specs i).Post)))
-  imodintro
-  iintro #Hlater %i
-  unfold par_fn_spec
-  imodintro
-  ihave Hall := Hbody $$ Hlater
-  iapply (Iris.BI.forall_elim (PROP := IProp GF) i) $$ Hall
+      ∀ i, par_fn_spec env TermPost (specs i).func (specs i).Pre (specs i).Post :=
+  prog_fn_specs_sound env TermPost specs
 
-/-- Step-and-call rule for `par_thread_steps`: executes a `Terminator.Call` in thread `tid`,
-    strips `▷` from a callee `par_fn_spec` across the step-taking modality, and invokes the
-    callee `par_fn_wp`. -/
+/-- Alias for `threadWP_call_spec` preserving multi-threaded naming compatibility. -/
 theorem par_thread_steps_call_spec {T : Type} [Target T] (hwide : Target.WidePtrWf T)
     {hlc : HasLC} {GF : BundledGFunctors}
     [InvGS_gen hlc GF] [BasicMemGS T GF] [OutputGS GF] [ThreadStatusGS GF] [ParLockGS GF]
     (env : GlobalEnv (BasicMem T))
     (TermPost : TerminationInfo → IProp GF)
-    {LeakPost : IProp GF}
     (tid : ThreadId)
     (callers : SpecList (StackFrame (BasicMem T)))
     (caller_fr : StackFrame (BasicMem T))
@@ -2803,21 +2577,18 @@ theorem par_thread_steps_call_spec {T : Type} [Target T] (hwide : Target.WidePtr
     (hbb : caller_fr.func.blocks.get caller_fr.next_block = some blk)
     (hlen_stmts : (caller_fr.next_stmt == blk.statements.len) = true)
     (hterm : blk.terminator = .Call callee_expr caller_conv arguments ret_expr (some nb) ub)
-    (hstep : P ⊢ iwp_itree
-      (lang_iHandler T (parConc_iHandler (BasicMem T) (par_thread_steps env (basicMem_iHandler T LeakPost) TermPost) tid) LeakPost)
-      NoErrPost
+    (hstep : P ⊢ WPi (embedLangStep tid
       (({ stack := callers ++ [caller_fr], state := .Enabled, unwind_payloads := up } :
-        Thread (BasicMem T)).evalPlaceLang env ret_expr).run
-      (fun ((ret_place, ret_ty), th1) => iprop(
+        Thread (BasicMem T)).evalPlaceLang env ret_expr).run) @>
+      langH T (threadWP env TermPost) NoErrPost; ⊤
+      {{ fun ((ret_place, ret_ty), th1) => iprop(
         place_pts_uninit T env ret_place (.own 1) ret_ty ∗
         (place_pts_uninit T env ret_place (.own 1) ret_ty -∗
-          iwp_itree
-            (lang_iHandler T (parConc_iHandler (BasicMem T) (par_thread_steps env (basicMem_iHandler T LeakPost) TermPost) tid) LeakPost)
-            NoErrPost (th1.evalValueLang env callee_expr).run
-          (fun ((callee_val, _), th2) => iprop(
+          WPi (embedLangStep tid (th1.evalValueLang env callee_expr).run) @>
+            langH T (threadWP env TermPost) NoErrPost; ⊤
+          {{ fun ((callee_val, _), th2) => iprop(
             ⌜(env.fnFromPtr callee_val).run = .ret (.ok callee_fn)⌝ ∗
-            evalArgsWP (parConc_iHandler (BasicMem T) (par_thread_steps env (basicMem_iHandler T LeakPost) TermPost) tid)
-              LeakPost env arguments th2 (fun (evalArgs, th3) =>
+            evalArgsWP (threadWP env TermPost) tid env arguments th2 (fun (evalArgs, th3) =>
               iprop(∃ callee_ret_ty caller_ret_ptr callers' caller_fr' up',
                 ⌜Function.Wf T callee_fn env.prog ∧
                   Function.localsValidSize T callee_fn = true ∧
@@ -2832,7 +2603,7 @@ theorem par_thread_steps_call_spec {T : Type} [Target T] (hwide : Target.WidePtr
                   th3 = { stack := callers' ++ [caller_fr'], state := .Enabled, unwind_payloads := up' } ∧
                   ret_place = { ptr := ThinPointer.widen caller_ret_ptr none, aligned := true }⌝ ∗
                 listSep (fun (v, ty) => val_valid T env v ty) evalArgs ∗
-                ▷ par_fn_spec env TermPost (LeakPost := LeakPost) callee_fn Pre Post ∗
+                par_fn_spec env TermPost callee_fn Pre Post ∗
                 Pre evalArgs ∗
                 place_pts_uninit T env { ptr := ThinPointer.widen caller_ret_ptr none, aligned := true } (.own 1) callee_ret_ty ∗
                 (∀ ret_val caller_th',
@@ -2841,141 +2612,74 @@ theorem par_thread_steps_call_spec {T : Type} [Target T] (hwide : Target.WidePtr
                     nb = .ret caller_th'⌝ -∗
                   Post ret_val -∗
                   place_pts T env { ptr := ThinPointer.widen caller_ret_ptr none, aligned := true } (.own 1) ret_val callee_ret_ty -∗
-                  par_thread_steps env (basicMem_iHandler T LeakPost) TermPost tid caller_th'))))))))) :
-    P ⊢ par_thread_steps env (basicMem_iHandler T LeakPost) TermPost tid
-      { stack := callers ++ [caller_fr], state := .Enabled, unwind_payloads := up } := by
-  iintro HP
-  iapply (par_thread_steps_fold env (basicMem_iHandler T LeakPost) TermPost tid)
-  conv =>
-    arg 2
-    change iwp_itree
-      (lang_iHandler T (parConc_iHandler (BasicMem T) (par_thread_steps env (basicMem_iHandler T LeakPost) TermPost) tid) LeakPost)
-      TermPost _ _
-  iapply (iwp_stepLang_terminator
-    (parConc_iHandler (BasicMem T) (par_thread_steps env (basicMem_iHandler T LeakPost) TermPost) tid)
-    TermPost (LeakPost := LeakPost) callers caller_fr .Enabled up env blk hbb hlen_stmts)
-  rw [hterm]
-  iapply (iwp_evalTerminator_call_complete hwide
-    (parConc_iHandler (BasicMem T) (par_thread_steps env (basicMem_iHandler T LeakPost) TermPost) tid)
-    TermPost (LeakPost := LeakPost)
-    { stack := callers ++ [caller_fr], state := .Enabled, unwind_payloads := up }
-    env callee_expr caller_conv arguments ret_expr (some nb) ub _ P ?_)
-  · iintro HP
-    ihave H1 := hstep $$ HP
-    iapply iwp_itree_mono $$ H1
-    intro ((ret_place, ret_ty), th1)
-    iintro ⟨Huninit, Hwand⟩
-    isplitl [Huninit]; · iexact Huninit
-    iintro Huninit'
-    ihave H2 := Hwand $$ Huninit'
-    iapply iwp_itree_mono $$ H2
-    intro ((callee_val, _), th2)
-    iintro ⟨%hfn, Hargs⟩
-    iexists callee_fn
-    isplitr; · ipureintro; exact hfn
-    iapply (evalArgsWP_mono
-      (parConc_iHandler (BasicMem T) (par_thread_steps env (basicMem_iHandler T LeakPost) TermPost) tid)
-      LeakPost env arguments th2
-      (fun (evalArgs, th3) =>
-        iprop(∃ callee_ret_ty caller_ret_ptr callers' caller_fr' up',
-          ⌜Function.Wf T callee_fn env.prog ∧
-            Function.localsValidSize T callee_fn = true ∧
-            caller_conv = callee_fn.calling_convention ∧
-            callee_fn.locals.get callee_fn.ret = some callee_ret_ty ∧
-            checkAbiCompatibility ret_ty callee_ret_ty = .ret true ∧
-            callee_fn.args.length = evalArgs.length ∧
-            (∀ loc cval cty, (loc, cval, cty) ∈ callee_fn.args.zip evalArgs →
-              ∃ aty, callee_fn.locals.get loc = some aty ∧
-                checkAbiCompatibility cty aty = .ret true ∧
-                cty.Wf T env.prog) ∧
-            th3 = { stack := callers' ++ [caller_fr'], state := .Enabled, unwind_payloads := up' } ∧
-            ret_place = { ptr := ThinPointer.widen caller_ret_ptr none, aligned := true }⌝ ∗
-          listSep (fun (v, ty) => val_valid T env v ty) evalArgs ∗
-          ▷ par_fn_spec env TermPost (LeakPost := LeakPost) callee_fn Pre Post ∗
-          Pre evalArgs ∗
-          place_pts_uninit T env { ptr := ThinPointer.widen caller_ret_ptr none, aligned := true } (.own 1) callee_ret_ty ∗
-          (∀ ret_val caller_th',
-            ⌜Thread.jumpToBlock (M := BasicMem T)
-              { stack := callers' ++ [caller_fr'], state := .Enabled, unwind_payloads := up' }
-              nb = .ret caller_th'⌝ -∗
-            Post ret_val -∗
-            place_pts T env { ptr := ThinPointer.widen caller_ret_ptr none, aligned := true } (.own 1) ret_val callee_ret_ty -∗
-            par_thread_steps env (basicMem_iHandler T LeakPost) TermPost tid caller_th'))) _)
-    isplitr [Hargs]
-    · iintro %res; rcases res with ⟨evalArgs, th3⟩
-      iintro ⟨%callee_ret_ty, %caller_ret_ptr, %callers', %caller_fr', %up',
-        %⟨hwf_fn, hvsz, hconv, hret_ty, hret_compat, hlen, hargs_compat, hth3, hret_eq⟩,
-        Hvals, #Hspec, Hpre, Hdst, Hret_cont⟩
-      iexists callee_ret_ty
-      isplitr [Hvals Hpre Hdst Hret_cont]
-      · ipureintro; exact ⟨hwf_fn, hvsz, hconv, hret_ty, hret_compat, hlen, hargs_compat⟩
-      isplitl [Hvals]; · iexact Hvals
-      iintro %callee_fr %ret_ptr %arg_ptrs %⟨hlen_ap, hf, hspa, hnb, hns, hex, hperm⟩ Hret Hargs
-      subst hth3 hret_eq
-      iapply (Iris.step_fupd_intro (Ei := ∅) (Eo := ⊤)
-        (fun _ hx => False.elim (CoPset.mem_empty hx)))
-      imodintro
-      dsimp only
-      simp only [List.append_assoc, List.cons_append, List.nil_append]
-      ihave Hwp_all := (show par_fn_spec env TermPost (LeakPost := LeakPost) callee_fn Pre Post ⊢
-          ∀ tid callers caller_fr nb ub caller_ret_ptr st up,
-            par_fn_wp env TermPost (LeakPost := LeakPost) callee_fn Pre Post
-              tid callers caller_fr nb ub caller_ret_ptr st up from
-        Iris.BI.intuitionistically_elim) $$ Hspec
-      ihave Hwp0 := (Iris.BI.forall_elim (PROP := IProp GF) tid) $$ Hwp_all
-      ihave Hwp1 := (Iris.BI.forall_elim (PROP := IProp GF) callers') $$ Hwp0
-      ihave Hwp2 := (Iris.BI.forall_elim (PROP := IProp GF) caller_fr') $$ Hwp1
-      ihave Hwp3 := (Iris.BI.forall_elim (PROP := IProp GF) nb) $$ Hwp2
-      ihave Hwp4 := (Iris.BI.forall_elim (PROP := IProp GF) ub) $$ Hwp3
-      ihave Hwp5 := (Iris.BI.forall_elim (PROP := IProp GF) caller_ret_ptr) $$ Hwp4
-      ihave Hwp6 := (Iris.BI.forall_elim (PROP := IProp GF) ThreadState.Enabled) $$ Hwp5
-      ihave Hwp7 := (Iris.BI.forall_elim (PROP := IProp GF) up') $$ Hwp6
-      ihave Hwp7' := (show par_fn_wp env TermPost (LeakPost := LeakPost) callee_fn Pre Post
-          tid callers' caller_fr' nb ub caller_ret_ptr ThreadState.Enabled up' ⊢
-          ∀ callee_fr ret_ptr arg_ptrs args callee_ret_ty,
-            ⌜ThreadState.Enabled = .Enabled ∧
-              callee_fn.locals.get callee_fn.ret = some callee_ret_ty ∧
-              callee_fr.func = callee_fn ∧
-              callee_fr.stack_pop_action = .BackToCaller (some nb) ub caller_ret_ptr ∧
-              callee_fr.next_block = callee_fn.start ∧
-              callee_fr.next_stmt = 0 ∧
-              callee_fr.extra = () ∧
-              List.Perm callee_fr.locals.entries ((callee_fn.ret, ret_ptr) :: callee_fn.args.zip arg_ptrs) ∧
-              callee_fn.args.length = args.length ∧
-              arg_ptrs.length = args.length⌝ -∗
-            Pre args -∗
-            frame_ret_pts T env callee_fr ret_ptr callee_ret_ty -∗
-            frame_args_pts T env callee_fr callee_fn.args arg_ptrs args -∗
-            place_pts_uninit T env { ptr := caller_ret_ptr.widen none, aligned := true } (.own 1) callee_ret_ty -∗
-            (∀ ret_val caller_th',
-              ⌜({ stack := callers' ++ [caller_fr'], state := ThreadState.Enabled, unwind_payloads := up' } :
-                Thread (BasicMem T)).jumpToBlock nb = .ret caller_th'⌝ -∗
-              Post ret_val -∗
-              place_pts T env { ptr := caller_ret_ptr.widen none, aligned := true } (.own 1) ret_val callee_ret_ty -∗
-              par_thread_steps env (basicMem_iHandler T LeakPost) TermPost tid caller_th') -∗
-            par_thread_steps env (basicMem_iHandler T LeakPost) TermPost tid
-              { stack := callers' ++ [caller_fr', callee_fr], state := ThreadState.Enabled, unwind_payloads := up' } from by
-        unfold par_fn_wp; exact .rfl) $$ Hwp7
-      ihave Hwp8 := (Iris.BI.forall_elim (PROP := IProp GF) callee_fr) $$ Hwp7'
-      ihave Hwp9 := (Iris.BI.forall_elim (PROP := IProp GF) ret_ptr) $$ Hwp8
-      ihave Hwp10 := (Iris.BI.forall_elim (PROP := IProp GF) arg_ptrs) $$ Hwp9
-      ihave Hwp11 := (Iris.BI.forall_elim (PROP := IProp GF) evalArgs) $$ Hwp10
-      ihave Hwp12 := (Iris.BI.forall_elim (PROP := IProp GF) callee_ret_ty) $$ Hwp11
-      ihave Hw1 := Hwp12 $$ []
-      · ipureintro
-        exact ⟨rfl, hret_ty, hf, hspa, hnb, hns, hex, hperm, hlen, hlen_ap⟩
-      ihave Hw2 := Hw1 $$ Hpre
-      ihave Hw3 := Hw2 $$ Hret
-      ihave Hw4 := Hw3 $$ Hargs
-      ihave Hw5 := Hw4 $$ Hdst
-      iapply Hw5 $$ Hret_cont
-    · iexact Hargs
-  · iexact HP
+                  threadWP env TermPost tid caller_th')))) }})) }}) :
+    ▷ P ⊢ threadWP env TermPost tid
+      { stack := callers ++ [caller_fr], state := .Enabled, unwind_payloads := up } :=
+  threadWP_call_spec hwide env TermPost tid callers caller_fr up blk callee_expr caller_conv
+    arguments ret_expr nb ub callee_fn Pre Post P hbb hlen_stmts hterm hstep
+
+/-- Alias for `threadWP_call_spec` preserving sequential naming compatibility. -/
+theorem iwp_thread_steps_call_spec {T : Type} [Target T] (hwide : Target.WidePtrWf T)
+    {hlc : HasLC} {GF : BundledGFunctors}
+    [InvGS_gen hlc GF] [BasicMemGS T GF] [OutputGS GF] [ThreadStatusGS GF] [ParLockGS GF]
+    (env : GlobalEnv (BasicMem T))
+    (TermPost : TerminationInfo → IProp GF)
+    (tid : ThreadId)
+    (callers : SpecList (StackFrame (BasicMem T)))
+    (caller_fr : StackFrame (BasicMem T))
+    (up : SpecList (ThinPointer (BasicProvenance Unit)))
+    (blk : BasicBlock)
+    (callee_expr : ValueExpr) (caller_conv : CallingConvention)
+    (arguments : SpecList ArgumentExpr) (ret_expr : PlaceExpr)
+    (nb : BbName) (ub : Option BbName)
+    (callee_fn : Function)
+    (Pre : SpecList (Value (BasicProvenance Unit) × Ty) → IProp GF)
+    (Post : Value (BasicProvenance Unit) → IProp GF)
+    (P : IProp GF)
+    (hbb : caller_fr.func.blocks.get caller_fr.next_block = some blk)
+    (hlen_stmts : (caller_fr.next_stmt == blk.statements.len) = true)
+    (hterm : blk.terminator = .Call callee_expr caller_conv arguments ret_expr (some nb) ub)
+    (hstep : P ⊢ WPi (embedLangStep tid
+      (({ stack := callers ++ [caller_fr], state := .Enabled, unwind_payloads := up } :
+        Thread (BasicMem T)).evalPlaceLang env ret_expr).run) @>
+      langH T (threadWP env TermPost) NoErrPost; ⊤
+      {{ fun ((ret_place, ret_ty), th1) => iprop(
+        place_pts_uninit T env ret_place (.own 1) ret_ty ∗
+        (place_pts_uninit T env ret_place (.own 1) ret_ty -∗
+          WPi (embedLangStep tid (th1.evalValueLang env callee_expr).run) @>
+            langH T (threadWP env TermPost) NoErrPost; ⊤
+          {{ fun ((callee_val, _), th2) => iprop(
+            ⌜(env.fnFromPtr callee_val).run = .ret (.ok callee_fn)⌝ ∗
+            evalArgsWP (threadWP env TermPost) tid env arguments th2 (fun (evalArgs, th3) =>
+              iprop(∃ callee_ret_ty caller_ret_ptr callers' caller_fr' up',
+                ⌜Function.Wf T callee_fn env.prog ∧
+                  Function.localsValidSize T callee_fn = true ∧
+                  caller_conv = callee_fn.calling_convention ∧
+                  callee_fn.locals.get callee_fn.ret = some callee_ret_ty ∧
+                  checkAbiCompatibility ret_ty callee_ret_ty = .ret true ∧
+                  callee_fn.args.length = evalArgs.length ∧
+                  (∀ loc cval cty, (loc, cval, cty) ∈ callee_fn.args.zip evalArgs →
+                    ∃ aty, callee_fn.locals.get loc = some aty ∧
+                      checkAbiCompatibility cty aty = .ret true ∧
+                      cty.Wf T env.prog) ∧
+                  th3 = { stack := callers' ++ [caller_fr'], state := .Enabled, unwind_payloads := up' } ∧
+                  ret_place = { ptr := ThinPointer.widen caller_ret_ptr none, aligned := true }⌝ ∗
+                listSep (fun (v, ty) => val_valid T env v ty) evalArgs ∗
+                fn_spec env TermPost callee_fn Pre Post ∗
+                Pre evalArgs ∗
+                place_pts_uninit T env { ptr := ThinPointer.widen caller_ret_ptr none, aligned := true } (.own 1) callee_ret_ty ∗
+                (∀ ret_val caller_th',
+                  ⌜Thread.jumpToBlock (M := BasicMem T)
+                    { stack := callers' ++ [caller_fr'], state := .Enabled, unwind_payloads := up' }
+                    nb = .ret caller_th'⌝ -∗
+                  Post ret_val -∗
+                  place_pts T env { ptr := ThinPointer.widen caller_ret_ptr none, aligned := true } (.own 1) ret_val callee_ret_ty -∗
+                  threadWP env TermPost tid caller_th')))) }})) }}) :
+    ▷ P ⊢ threadWP env TermPost tid
+      { stack := callers ++ [caller_fr], state := .Enabled, unwind_payloads := up } :=
+  threadWP_call_spec hwide env TermPost tid callers caller_fr up blk callee_expr caller_conv
+    arguments ret_expr nb ub callee_fn Pre Post P hbb hlen_stmts hterm hstep
 
 end FunctionSpecsAndLoeb
 
 end MiniRust.Iris
-
-
-
-

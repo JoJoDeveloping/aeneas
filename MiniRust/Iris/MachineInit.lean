@@ -1,16 +1,16 @@
-import MiniRust.Iris.BasicMemLogic
-import MiniRust.Iris.LangWP
-import MiniRust.Iris.Adequacy
+import MiniRust.Iris.ITreeBase
+import MiniRust.Iris.BasicMemHeap
 
-/-! # Generic MiniRust Machine Initialization (`iwp_machine_new`) & Closed Adequacy Wrappers
+/-! # Generic MiniRust Machine Initialization (`iwp_machine_new`)
 
-Proves a concurrency-generic weakest precondition for `Machine.new (BasicMem T) prog () stdout stderr`
-under a single decidable precondition `prog.InitOk T = true`, plus closed adequacy wrappers
-(`minirust_iris_verify_*`) for `seqNoLockConc` and `seqConc`.
+Proves a concurrency-generic `IrisITree` weakest precondition (`WPi` over `baseTermH`) for
+`Machine.new (BasicMem T) prog () stdout stderr` under a single decidable precondition
+`prog.InitOk T = true`.
 -/
 
 open _root_.Iris _root_.Iris.BI _root_.Iris.ProofMode _root_.Iris.Algebra
 open _root_.Auth _root_.Iris.ORA _root_.Iris.COFE _root_.Iris.Std
+open _root_.IrisITree
 open Specr MiniRust
 
 namespace MiniRust.Iris
@@ -521,37 +521,44 @@ private theorem exceptT_bind_pure_yield {Sig : EffectSig} {σ : Type}
   | error e => rfl
   | ok a => rfl
 
-theorem iwp_forIn_list_step {Sig : EffectSig} {hlc : HasLC} {GF : BundledGFunctors} [InvGS_gen hlc GF]
-    {α σ : Type} (H : iHandler Sig GF) (TermPost : TerminationInfo → IProp GF)
+theorem iwp_forIn_list_step {Sig : EffectSig} {GE : _root_.ITree.Effect.{0}}
+    [_root_.ITree.Subeffect termE GE]
+    (f : (q : Sig.Req) → _root_.ITree.ITree GE (Sig.Resp q))
+    {hlc : HasLC} {GF : BundledGFunctors} [InvGS_gen hlc GF]
+    {α σ : Type} (H : IrisITree.IHandler (IProp GF) GE)
     (body : α → σ → ExceptT TerminationInfo (ITree Sig) (ForInStep σ))
     (orig : List α) (Inv : List α → σ → IProp GF)
     (hstep : ∀ pref x (suff : List α) s, pref ++ x :: suff = orig →
-      Inv pref s ⊢ iwp_itree H TermPost (body x s).run
-        (fun r => match r with | .yield s' => Inv (pref ++ [x]) s' | .done _ => iprop(False)))
+      Inv pref s ⊢ WPi (embedResultITree f (body x s).run) @> H; ⊤
+        {{ r, match r with | .yield s' => Inv (pref ++ [x]) s' | .done _ => iprop(False) }})
     (xs : List α) (pref : List α) (horig : pref ++ xs = orig) (s₀ : σ)
     (Φ : σ → IProp GF)
     (hdone : ∀ s, Inv orig s ⊢ Φ s) :
     Inv pref s₀ ⊢
-      iwp_itree H TermPost (forIn xs s₀ body).run Φ := by
+      WPi (embedResultITree f (forIn xs s₀ body).run) @> H; ⊤ {{ Φ }} := by
   induction xs generalizing pref s₀ with
   | nil =>
-    change Inv pref s₀ ⊢ iwp_itree H TermPost (ITree.ret (.ok s₀)) Φ
-    dsimp only [iwp_itree]
+    change Inv pref s₀ ⊢ WPi (embedResultITree f (ITree.ret (.ok s₀))) @> H; ⊤ {{ Φ }}
+    simp only [embedResultITree_ret_ok]
     iintro Hinv
-    imodintro
+    iapply wpi_pure
     rw [List.append_nil] at horig
     subst horig
     iapply (hdone s₀)
     iexact Hinv
   | cons x xs ih =>
-    rw [List.forIn_cons]
-    refine (hstep pref x xs s₀ horig).trans
-      ((iwp_itree_mono H TermPost (body x s₀).run ?_).trans
-        (iwp_itree_bind H TermPost (body x s₀) _ Φ))
-    intro r
-    cases r with
-    | done _ => iintro %Hf; exfalso; exact Hf
-    | yield s₁ => exact ih (pref ++ [x]) (by simpa [List.append_assoc] using horig) s₁
+    rw [List.forIn_cons, embedResultITree_bind]
+    iintro Hinv
+    iapply wpi_bind
+    iapply wpi_wand $$ [Hinv]
+    · iapply (hstep pref x xs s₀ horig)
+      iexact Hinv
+    · iintro %r Hr
+      cases r with
+      | done _ => icases Hr with ⟨⟩
+      | yield s₁ =>
+        iapply (ih (pref ++ [x]) (by simpa [List.append_assoc] using horig) s₁)
+        iexact Hr
 
 end InitLoopHelpers
 
@@ -563,27 +570,70 @@ private def ITreeRetSat {E : EffectSig} {α : Type} (P : α → Prop) :
   | .ret (.error _) => True
   | .vis _ k => ∀ r, ITreeRetSat P (k r)
 
-private theorem iwp_itree_ret_sat {E : EffectSig} {α : Type} {hlc : HasLC} {GF : BundledGFunctors}
-    [InvGS_gen hlc GF] (H : iHandler E GF) (TermPost : TerminationInfo → IProp GF)
-    (P : α → Prop) (t : ITree E (Except TerminationInfo α)) (Φ : α → IProp GF)
-    (hsat : ITreeRetSat P t) :
-    iwp_itree H TermPost t Φ ⊢ iwp_itree H TermPost t (fun a => iprop(⌜P a⌝ ∗ Φ a)) := by
+private theorem treePostSat_of_itreeRetSat {Prov α : Type} {P : α → Prop}
+    {t : SpecTree Prov (Except TerminationInfo α)} (h : ITreeRetSat P t) :
+    TreePostSat P t := by
   induction t with
+  | ret res => cases res <;> exact h
+  | vis _ _ ih => intro r; exact ih r (h r)
+
+theorem wpi_base_ret_sat {Prov α : Type} {GE : _root_.ITree.Effect.{0}}
+    [_root_.ITree.Subeffect termE GE] [_root_.ITree.Subeffect (miniRustBaseE Prov) GE]
+    {hlc : HasLC} {GF : BundledGFunctors} [InvGS_gen hlc GF]
+    (H : IrisITree.IHandler (IProp GF) GE)
+    (P : α → Prop) (t : SpecTree Prov (Except TerminationInfo α))
+    (Ms Me : CoPset) (Φ : α → IProp GF)
+    (hsat : TreePostSat P t) :
+    WPi (embedResultITree (GE := GE) triggerMiniRustBase t) @> H; Ms, Me {{ Φ }} ⊢
+      WPi (embedResultITree (GE := GE) triggerMiniRustBase t) @> H; Ms, Me {{ a, ⌜P a⌝ ∗ Φ a }} := by
+  induction t generalizing Ms with
   | ret res =>
     cases res with
     | ok a =>
-      dsimp only [iwp_itree, ITreeRetSat] at hsat ⊢
-      iintro >Hφ; imodintro
+      simp only [embedResultITree_ret_ok]
+      dsimp only [TreePostSat] at hsat
+      iintro Hwp
+      icases (wpi_pure_fupd (H := H) (Ms := Ms) (Me := Me) Φ a).mp $$ Hwp with >Hφ
+      iapply wpi_pure
       isplitr
       · ipureintro; exact hsat
       · iexact Hφ
-    | error _ => exact .rfl
+    | error info =>
+      simp only [embedResultITree_ret_error]
+      unfold TermE.term _root_.ITree.Effect.trigger
+      rw [_root_.ITree.vis_bind]
+      iintro Hwp
+      icases (wpi_vis (H := H) (Ms := Ms) (Me := Me) _ _ _).mp $$ Hwp with >Hh
+      iapply (wpi_vis (H := H) (Ms := ∅) (Me := Me) _ _ _).mpr
+      imodintro
+      iapply H.ihandle_mono $$ [] [] Hh
+      · iintro %x _
+        exact ((_root_.ITree.Subeffect.map (E₁ := termE) (E₂ := GE) info).snd x).elim
+      · iintro !> %x _
+        exact ((_root_.ITree.Subeffect.map (E₁ := termE) (E₂ := GE) info).snd x).elim
   | vis q k ih =>
-    dsimp only [iwp_itree, ITreeRetSat] at hsat ⊢
-    iintro >Hq; imodintro
-    iapply H.mono $$ [] Hq
-    iintro %r Hr
-    iapply (ih r (hsat r)); iexact Hr
+    have hvis : embedResultITree (GE := GE) triggerMiniRustBase (.vis q k) =
+        _root_.ITree.ITree.vis (_root_.ITree.Subeffect.map (E₁ := miniRustBaseE Prov) (E₂ := GE) q).fst
+          (fun x => embedResultITree (GE := GE) triggerMiniRustBase
+            (k ((_root_.ITree.Subeffect.map (E₁ := miniRustBaseE Prov) (E₂ := GE) q).snd x))) := by
+      change ((miniRustBaseE Prov).trigger q) >>=
+        (fun r => embedResultITree (GE := GE) triggerMiniRustBase (k r)) = _
+      unfold _root_.ITree.Effect.trigger
+      rw [_root_.ITree.vis_bind]
+      simp only [pure_bind]
+    rw [hvis]
+    dsimp only [TreePostSat] at hsat
+    iintro Hwp
+    icases (wpi_vis (H := H) (Ms := Ms) (Me := Me) _ _ _).mp $$ Hwp with >Hh
+    iapply (wpi_vis (H := H) (Ms := ∅) (Me := Me) _ _ _).mpr
+    imodintro
+    iapply H.ihandle_mono $$ [] [] Hh
+    · iintro %x Hk
+      iapply (ih ((_root_.ITree.Subeffect.map (E₁ := miniRustBaseE Prov) (E₂ := GE) q).snd x) ∅
+        (hsat _))
+      iexact Hk
+    · iintro !> %x Hk
+      iexact Hk
 
 private theorem itreeRetSat_bind {E : EffectSig} {α β : Type} (P : β → Prop)
     (t : ITree E (Except TerminationInfo α)) (f : α → ITree E (Except TerminationInfo β))
@@ -595,7 +645,8 @@ private theorem itreeRetSat_bind {E : EffectSig} {α β : Type} (P : β → Prop
 
 private theorem concurrentMemory_allocate_retSat_accesses (T : Type) [Target T]
     (mem : ConcurrentMemory (BasicMem T)) (kind : AllocationKind) (size : Size) (align : Align) :
-    ITreeRetSat (fun res => res.2.active_accesses = mem.active_accesses) (mem.allocate kind size align).run := by
+    TreePostSat (fun res => res.2.active_accesses = mem.active_accesses) (mem.allocate kind size align).run := by
+  apply treePostSat_of_itreeRetSat
   unfold ConcurrentMemory.allocate
   dsimp only [ExceptT.run, bind, ExceptT.bind]
   apply itreeRetSat_bind
@@ -605,9 +656,10 @@ private theorem concurrentMemory_allocate_retSat_accesses (T : Type) [Target T]
 private theorem concurrentMemory_store_unwrap_retSat_active (T : Type) [Target T]
     (mem : ConcurrentMemory (BasicMem T)) (ptr : ThinPointer (BasicProvenance Unit))
     (bytes : SpecList (AbstractByte (BasicProvenance Unit))) (align : Align) (atomicity : Atomicity) :
-    ITreeRetSat (fun mem' => mem'.active_accesses = mem.active_accesses)
+    TreePostSat (fun mem' => mem'.active_accesses = mem.active_accesses)
       (liftM (ResultPanicM.unwrapM (mem.store ptr bytes align atomicity)) :
         NdResultM (BasicProvenance Unit) (ConcurrentMemory (BasicMem T))).run := by
+  apply treePostSat_of_itreeRetSat
   have aux : ∀ (t : ResultPanicM (ConcurrentMemory (BasicMem T))),
       ITreeRetSat (fun m' => m'.active_accesses = mem.active_accesses) t.run →
       ITreeRetSat (fun m' => m'.active_accesses = mem.active_accesses)
@@ -639,30 +691,156 @@ private theorem concurrentMemory_store_unwrap_retSat_active (T : Type) [Target T
     · rfl
     · intro e; exact Empty.elim e
 
+/-- Step `ConcurrentMemory.allocate` directly under `WPi` over `baseTermH` during `Machine.new`. -/
+theorem iwp_basicMem_allocate_init (T : Type) [Target T] {hlc : HasLC} {GF : BundledGFunctors}
+    [InvGS_gen hlc GF] [G : BasicMemGS T GF] [OutputGS GF]
+    (shared : SharedMem (BasicMem T)) (kind : AllocationKind) (size : Size) (align : Align)
+    (TermPost : TerminationInfo → IProp GF)
+    (hsz : Target.validSize T size = true) :
+    ⊢@{IProp GF} basicMemInterp T shared -∗
+      WPi (embedResultITree triggerMiniRustBase (shared.mem.allocate kind size align).run) @>
+        baseTermH (BasicProvenance Unit) TermPost; ⊤
+        {{ res,
+          let id : AllocId := ⟨shared.mem.memory.allocations.length⟩
+          iprop(basicMemInterp T { shared with mem := res.2 } ∗
+            ⌜res.1.provenance = some (id, ()) ∧ 0 < res.1.addr ∧ align.isAligned res.1.addr = true ∧
+              SpecInt.inBounds (res.1.addr + size.bytes) .Unsigned (Target.ptrSize T) = true⌝ ∗
+            alloc_info (T := T) id kind res.1.addr size align ∗
+            alloc_alive (T := T) id kind size (.own 1) ∗
+            alloc_slice_pts (T := T) id ⟨0⟩ (.own 1) (List.replicate size.bytesNat .Uninit)) }} := by
+  have halloc :
+      let distr : IntDistribution := { start := 1, «end» := (2 : Int) ^ (Target.ptrSize T).bits.toNat, divisor := align.bytes }
+      let pred : Int → Bool := fun addr =>
+        if addr ≤ 0 then false
+        else if !(align.isAligned addr) then false
+        else if !(SpecInt.inBounds (addr + size.bytes) .Unsigned (Target.ptrSize T)) then false
+        else if shared.mem.memory.allocations.any (fun a => a.live && a.overlaps addr size) then false
+        else true
+      let id : AllocId := ⟨shared.mem.memory.allocations.length⟩
+      (shared.mem.allocate kind size align).run =
+        .vis (.pick .int (some distr) pred) (fun x =>
+          let alloc : Allocation Unit Unit :=
+            { data := List.replicate size.bytesNat .Uninit, addr := x.val, align := align, kind := kind, live := true, extra := () }
+          let mem' : BasicMem T := BasicMemory.mk (shared.mem.memory.allocations.push alloc)
+          .ret (.ok ({ addr := x.val, provenance := some (id, ()) },
+            ConcurrentMemory.mk mem' shared.mem.active_accesses shared.mem.next_access_id))) := by
+    unfold ConcurrentMemory.allocate Memory.allocate instMemoryBasicMemOfTarget BasicMemory.allocate SpecList.len
+    simp only [hsz, Bool.not_true, Bool.false_eq_true, ↓reduceIte, pickInt,
+      liftM, MonadLiftT.monadLift, MonadLift.monadLift, ExceptT.lift,
+      Bind.bind, ExceptT.bind, ExceptT.bindCont, ExceptT.run, ExceptT.mk,
+      Pure.pure, ExceptT.pure, Functor.map, Function.comp, ITree.pure, ITree.bind]
+    congr 1
+  rw [halloc]
+  iintro Hi
+  dsimp only [embedResultITree]
+  iapply wpi_bind
+  dsimp only [triggerMiniRustBase, Memory.Provenance, MiniRustSig, MiniRustResp]
+  iapply (wpi_pick (Prov := BasicProvenance Unit) (H := baseTermH (BasicProvenance Unit) TermPost) ⊤ ⊤)
+  iintro %x
+  have hx := x.2
+  have hpos : 0 < x.1 := by
+    by_cases hle : x.1 ≤ 0
+    · simp [hle] at hx
+    · exact Int.not_le.mp hle
+  have hal : align.isAligned x.1 = true := by
+    by_cases hle : x.1 ≤ 0
+    · simp [hle] at hx
+    · cases ha : align.isAligned x.1
+      · simp [hle, ha] at hx
+      · rfl
+  have hib : SpecInt.inBounds (x.1 + size.bytes) .Unsigned (Target.ptrSize T) = true := by
+    by_cases hle : x.1 ≤ 0
+    · simp [hle] at hx
+    · cases ha : align.isAligned x.1
+      · simp [hle, ha] at hx
+      · cases hi : SpecInt.inBounds (x.1 + size.bytes) .Unsigned (Target.ptrSize T)
+        · simp [hle, ha, hi] at hx
+        · rfl
+  iapply BIUpdateFUpdate.fupd_of_bupd
+  imod basicMem_alloc_step T shared kind size align x.1 hpos hal hib $$ Hi with ⟨Hi', #Hinfo, Hfree, Hslice⟩
+  imodintro
+  iapply wpi_pure
+  isplitl [Hi']; { iexact Hi' }
+  isplitr; { ipureintro; exact ⟨rfl, hpos, hal, hib⟩ }
+  isplitr; { iexact Hinfo }
+  isplitl [Hfree]; { iexact Hfree }
+  iexact Hslice
+
+/-- Step `liftM (ResultPanicM.unwrapM (mem.store ...))` directly under `WPi` over `baseTermH` during `Machine.new`. -/
+theorem iwp_basicMem_storeUnwrap_init (T : Type) [Target T] {hlc : HasLC} {GF : BundledGFunctors}
+    [InvGS_gen hlc GF] [G : BasicMemGS T GF] [OutputGS GF]
+    (shared : SharedMem (BasicMem T)) (ptr : ThinPointer (BasicProvenance Unit))
+    (new_bs : SpecList (AbstractByte (BasicProvenance Unit))) (align : Align) (atomicity : Atomicity)
+    (id : AllocId) (kind : AllocationKind) (base_addr : Address) (alloc_sz : Size) (alloc_al : Align)
+    (off : Offset) (old_bs : List ByteVal)
+    (TermPost : TerminationInfo → IProp GF)
+    (hal : align.isAligned ptr.addr = true) (hprov : ptr.provenance = some (id, ()))
+    (hoff : off.bytes = ptr.addr - base_addr) (hlen : new_bs.length = old_bs.length) :
+    ⊢@{IProp GF} basicMemInterp T shared -∗
+      alloc_info (T := T) id kind base_addr alloc_sz alloc_al -∗
+      alloc_slice_pts (T := T) id off (.own 1) old_bs -∗
+      WPi (embedResultITree triggerMiniRustBase
+        (liftM (ResultPanicM.unwrapM (shared.mem.store ptr new_bs align atomicity)) :
+          NdResultM (BasicProvenance Unit) (ConcurrentMemory (BasicMem T))).run) @>
+        baseTermH (BasicProvenance Unit) TermPost; ⊤
+        {{ mem', basicMemInterp T { shared with mem := mem' } ∗
+          alloc_slice_pts (T := T) id off (.own 1) new_bs }} := by
+  have hunw_of : ∀ (mem' : ConcurrentMemory (BasicMem T)),
+      (shared.mem.store ptr new_bs align atomicity).run = .ret (.ok mem') →
+      (liftM (ResultPanicM.unwrapM (shared.mem.store ptr new_bs align atomicity)) :
+        NdResultM (BasicProvenance Unit) (ConcurrentMemory (BasicMem T))).run = .ret (.ok mem') := by
+    intro mem' hstore
+    have h1 : ResultPanicM.unwrapM (shared.mem.store ptr new_bs align atomicity) = ITree.ret mem' := by
+      unfold ResultPanicM.unwrapM
+      change ITree.bind (shared.mem.store ptr new_bs align atomicity).run _ = _
+      rw [hstore]; rfl
+    simp only [liftM, MonadLiftT.monadLift, MonadLift.monadLift, ExceptT.lift,
+      ExceptT.run, ExceptT.mk, Functor.map]
+    rw [h1]; rfl
+  iintro Hi #Hinfo Hslice
+  by_cases hnil : new_bs = []
+  · subst hnil
+    have hold : old_bs = [] := List.eq_nil_of_length_eq_zero hlen.symm
+    subst hold
+    rw [hunw_of shared.mem (basicMem_store_zero T shared ptr align atomicity hal), embedResultITree_ret_ok]
+    iapply wpi_pure
+    isplitl [Hi]
+    · unfold basicMemInterp; dsimp only; iexact Hi
+    · iexact Hslice
+  · iapply fupd_wpi
+    iapply BIUpdateFUpdate.fupd_of_bupd
+    imod basicMem_store_step T shared ptr new_bs align atomicity id kind base_addr alloc_sz alloc_al off old_bs
+        hal hprov hoff hlen hnil $$ Hi Hinfo Hslice with ⟨%mem', %hstore, Hi', Hslice'⟩
+    rw [hunw_of mem' hstore, embedResultITree_ret_ok]
+    imodintro
+    iapply wpi_pure
+    isplitl [Hi']; · iexact Hi'
+    iexact Hslice'
+
 private theorem iwp_basicMem_allocate_init_accesses (T : Type) [Target T]
     {hlc : HasLC} {GF : BundledGFunctors} [InvGS_gen hlc GF] [G : BasicMemGS T GF] [OutputGS GF]
     (shared : SharedMem (BasicMem T)) (kind : AllocationKind) (size : Size) (align : Align)
     (TermPost : TerminationInfo → IProp GF) (hsz : Target.validSize T size = true) :
     ⊢@{IProp GF} basicMemInterp T shared -∗
-      iwp_itree (base_iHandler (BasicProvenance Unit)) TermPost (shared.mem.allocate kind size align).run
-        (fun (ptr, mem') =>
+      WPi (embedResultITree triggerMiniRustBase (shared.mem.allocate kind size align).run) @>
+        baseTermH (BasicProvenance Unit) TermPost; ⊤
+        {{ res,
           let id : AllocId := ⟨shared.mem.memory.allocations.length⟩
-          iprop(basicMemInterp T { shared with mem := mem' } ∗
-            ⌜mem'.active_accesses = shared.mem.active_accesses ∧ ptr.provenance = some (id, ()) ∧
-              0 < ptr.addr ∧ align.isAligned ptr.addr = true ∧
-              SpecInt.inBounds (ptr.addr + size.bytes) .Unsigned (Target.ptrSize T) = true⌝ ∗
-            alloc_info (T := T) id kind ptr.addr size align ∗
+          iprop(basicMemInterp T { shared with mem := res.2 } ∗
+            ⌜res.2.active_accesses = shared.mem.active_accesses ∧ res.1.provenance = some (id, ()) ∧
+              0 < res.1.addr ∧ align.isAligned res.1.addr = true ∧
+              SpecInt.inBounds (res.1.addr + size.bytes) .Unsigned (Target.ptrSize T) = true⌝ ∗
+            alloc_info (T := T) id kind res.1.addr size align ∗
             alloc_alive (T := T) id kind size (.own 1) ∗
-            alloc_slice_pts (T := T) id ⟨0⟩ (.own 1) (List.replicate size.bytesNat .Uninit))) := by
+            alloc_slice_pts (T := T) id ⟨0⟩ (.own 1) (List.replicate size.bytesNat .Uninit)) }} := by
   iintro Hmem
   ihave Halloc := iwp_basicMem_allocate_init T shared kind size align TermPost hsz $$ Hmem
-  ihave Hsat := iwp_itree_ret_sat (base_iHandler (BasicProvenance Unit)) TermPost
+  ihave Hsat := wpi_base_ret_sat (baseTermH (BasicProvenance Unit) TermPost)
     (fun res : ThinPointer (BasicProvenance Unit) × ConcurrentMemory (BasicMem T) =>
       res.2.active_accesses = shared.mem.active_accesses)
-    (shared.mem.allocate kind size align).run _ (concurrentMemory_allocate_retSat_accesses T shared.mem kind size align) $$ Halloc
-  iapply iwp_itree_mono $$ Hsat
-  intro (ptr, mem')
-  iintro ⟨%hacc, Hmem', ⟨%hp1, %hp2, %hp3, %hp4⟩, Hinfo, Halive, Hslice⟩
+    (shared.mem.allocate kind size align).run ⊤ ⊤ _ (concurrentMemory_allocate_retSat_accesses T shared.mem kind size align) $$ Halloc
+  iapply wpi_wand $$ Hsat
+  iintro %⟨ptr, mem'⟩ ⟨%hacc, Hmem', ⟨%hp1, %hp2, %hp3, %hp4⟩, Hinfo, Halive, Hslice⟩
   isplitl [Hmem']; · iexact Hmem'
   isplitr; · ipureintro; exact ⟨hacc, hp1, hp2, hp3, hp4⟩
   isplitl [Hinfo]; · iexact Hinfo
@@ -974,16 +1152,17 @@ private theorem iwp_alloc_globals (T : Type) [Target T]
     (hvalid : ∀ p ∈ prog.globals.entries, Target.validSize T ⟨p.2.bytes.length⟩ = true)
     (huniq : mapEntriesUnique prog.globals.entries = true) :
     basicMemInterp T ⟨ConcurrentMemory.new (), IntPtrCast.new⟩ ⊢
-      iwp_itree (base_iHandler (BasicProvenance Unit)) TermPost
+      WPi (embedResultITree triggerMiniRustBase
         (forIn prog.globals.entries (ConcurrentMemory.new (), (SpecMap.empty : SpecMap GlobalName (ThinPointer (BasicProvenance Unit))))
           (fun (x : GlobalName × Global) (s : ConcurrentMemory (BasicMem T) × SpecMap GlobalName (ThinPointer (BasicProvenance Unit))) => do
             let size ← liftM ((Size.fromBytes (SpecList.len x.2.bytes)).unwrapM
               "Machine.new: negative global bytes length")
             let (alloc, mem') ← s.1.allocate .Global size x.2.align
-            Pure.pure (ForInStep.yield (mem', s.2.insertOnly x.1 alloc)))).run
-        (fun (mem1, global_ptrs) =>
-          iprop(basicMemInterp T ⟨mem1, IntPtrCast.new⟩ ∗ ⌜mem1.active_accesses = []⌝ ∗
-            listSep (globalAllocStub T global_ptrs) prog.globals.entries)) := by
+            Pure.pure (ForInStep.yield (mem', s.2.insertOnly x.1 alloc)))).run) @>
+        baseTermH (BasicProvenance Unit) TermPost; ⊤
+        {{ res,
+          iprop(basicMemInterp T ⟨res.1, IntPtrCast.new⟩ ∗ ⌜res.1.active_accesses = []⌝ ∗
+            listSep (globalAllocStub T res.2) prog.globals.entries) }} := by
   let stepFn : GlobalName × Global →
       ConcurrentMemory (BasicMem T) × SpecMap GlobalName (ThinPointer (BasicProvenance Unit)) →
       NdResultM (BasicProvenance Unit) (ForInStep (ConcurrentMemory (BasicMem T) × SpecMap GlobalName (ThinPointer (BasicProvenance Unit)))) :=
@@ -997,12 +1176,12 @@ private theorem iwp_alloc_globals (T : Type) [Target T]
       iprop(basicMemInterp T ⟨mem, IntPtrCast.new⟩ ∗ ⌜mem.active_accesses = []⌝ ∗
         listSep (globalAllocStub T gmap) pref)
   iintro Hmem
-  iapply (iwp_forIn_list_step (hlc := hlc) (base_iHandler (hlc := hlc) (BasicProvenance Unit)) TermPost stepFn
+  iapply (iwp_forIn_list_step triggerMiniRustBase (baseTermH (BasicProvenance Unit) TermPost) stepFn
     prog.globals.entries Inv ?_ prog.globals.entries [] rfl
     (ConcurrentMemory.new (), SpecMap.empty)
     (fun s => iprop(basicMemInterp T ⟨s.1, IntPtrCast.new⟩ ∗ ⌜s.1.active_accesses = []⌝ ∗
       listSep (globalAllocStub T s.2) prog.globals.entries))
-    (fun s => .rfl))
+    (fun _ => .rfl))
   · intro pref ⟨gn, g⟩ suff ⟨mem, gmap⟩ horig
     dsimp only [Inv, stepFn]
     have hsz : Target.validSize T ⟨g.bytes.length⟩ = true :=
@@ -1023,28 +1202,24 @@ private theorem iwp_alloc_globals (T : Type) [Target T]
           Pure.pure (ForInStep.yield (res.2, gmap.insertOnly gn res.1))).run := by
       dsimp only [stepFn]; rw [hfrom]; rfl
     iintro ⟨Hmem', %hacc, Hpref⟩
-    rw [hstep_eq]
+    rw [hstep_eq, embedResultITree_bind]
     ihave Halloc := iwp_basicMem_allocate_init_accesses T ⟨mem, IntPtrCast.new⟩ .Global
       ⟨g.bytes.length⟩ g.align TermPost hsz $$ Hmem'
-    iapply (iwp_itree_bind (base_iHandler (hlc := hlc) (BasicProvenance Unit)) TermPost
-      (mem.allocate .Global ⟨g.bytes.length⟩ g.align))
-    ihave Hw := iwp_itree_frame_r (base_iHandler (hlc := hlc) (BasicProvenance Unit)) TermPost
-      (mem.allocate .Global ⟨g.bytes.length⟩ g.align).run _ (listSep (globalAllocStub T gmap) pref) $$ Hpref Halloc
-    iapply iwp_itree_mono $$ Hw
-    intro (alloc, mem')
-    iintro ⟨⟨Hmem'', %hacc', Hinfo, Halive, Hslice⟩, Hpref'⟩
-    dsimp only [iwp_itree, ExceptT.run, ExceptT.mk, Pure.pure, ExceptT.pure, ITree.pure]
-    imodintro
+    iapply wpi_bind
+    iapply wpi_wand $$ Halloc
+    iintro %⟨alloc, mem'⟩ ⟨Hmem'', %hacc', Hinfo, Halive, Hslice⟩
+    simp only [embedResultITree_pure]
+    iapply wpi_pure
     isplitl [Hmem'']; · iexact Hmem''
     isplitr; · ipureintro; exact hacc'.1.trans hacc
     iapply (listSep_app (globalAllocStub T (gmap.insertOnly gn alloc)) pref [(gn, g)]).2
-    isplitl [Hpref']
+    isplitl [Hpref]
     · iapply listSep_mono_mem
       · intro q hq
         have hcmp := mapEntriesUnique_head_ne (horig ▸ huniq) q hq
         have hne : q.1 ≠ gn := fun heq => hcmp (by rw [heq]; exact Std.ReflCmp.compare_self)
         exact globalAllocStub_insert_mono T gmap alloc hne
-      · iexact Hpref'
+      · iexact Hpref
     · dsimp only [listSep]
       isplitl [Hinfo Halive Hslice]
       · unfold globalAllocStub
@@ -1169,7 +1344,7 @@ private theorem iwp_fill_globals (T : Type) [Target T]
         vtable_ptrs := SpecMap.empty, stdout := stdout, stderr := stderr }
     iprop(basicMemInterp T ⟨mem1, IntPtrCast.new⟩ ∗ ⌜mem1.active_accesses = []⌝ ∗
       listSep (globalAllocStub T global_ptrs) prog.globals.entries) ⊢
-      iwp_itree (base_iHandler (hlc := hlc) (BasicProvenance Unit)) TermPost
+      WPi (embedResultITree triggerMiniRustBase
         (forIn (m := NdResultM (BasicProvenance Unit)) prog.globals.entries mem1
           (fun (x : GlobalName × Global) (mem : ConcurrentMemory (BasicMem T)) => do
             let bytes₀ : SpecList (AbstractByte (BasicProvenance Unit)) := x.2.bytes.map fun b =>
@@ -1182,10 +1357,11 @@ private theorem iwp_fill_globals (T : Type) [Target T]
               Pure.pure (ForInStep.yield bytes'))
             let gptr ← liftM (global_ptrs.indexAtM x.1)
             let mem' ← liftM (ResultPanicM.unwrapM (mem.store gptr bytes x.2.align .None))
-            Pure.pure (ForInStep.yield mem'))).run
-        (fun mem2 => iprop(basicMemInterp T ⟨mem2, IntPtrCast.new⟩ ∗
+            Pure.pure (ForInStep.yield mem'))).run) @>
+        baseTermH (BasicProvenance Unit) TermPost; ⊤
+        {{ mem2, iprop(basicMemInterp T ⟨mem2, IntPtrCast.new⟩ ∗
           ⌜mem2.active_accesses = []⌝ ∗
-          listSep (global_init_res T env0) prog.globals.entries)) := by
+          listSep (global_init_res T env0) prog.globals.entries) }} := by
   intro env0
   iintro ⟨Hmem1, %hacc1, Hstubs⟩
   ihave ⟨%hgcomplete, Hstubs'⟩ := listSep_pure_all (globalAllocStub T global_ptrs)
@@ -1222,7 +1398,7 @@ private theorem iwp_fill_globals (T : Type) [Target T]
     fun pref mem => iprop(∃ suff, ⌜pref ++ suff = prog.globals.entries⌝ ∗
       basicMemInterp T ⟨mem, IntPtrCast.new⟩ ∗ ⌜mem.active_accesses = []⌝ ∗
       listSep (global_init_res T env0) pref ∗ listSep (globalAllocStub T global_ptrs) suff)
-  iapply (iwp_forIn_list_step (hlc := hlc) (base_iHandler (hlc := hlc) (BasicProvenance Unit)) TermPost stepFn
+  iapply (iwp_forIn_list_step triggerMiniRustBase (baseTermH (BasicProvenance Unit) TermPost) stepFn
     prog.globals.entries Inv ?_ prog.globals.entries [] rfl mem1 _ (fun mem2 => by
       iintro ⟨%suff, _, Hmem2, %hacc2, Hres, _⟩
       isplitl [Hmem2]; · iexact Hmem2
@@ -1247,85 +1423,37 @@ private theorem iwp_fill_globals (T : Type) [Target T]
       rw [hbs_nd]
       dsimp only [bind, ExceptT.bind, Pure.pure, ExceptT.pure]
       rw [hidx_gptr]; rfl
-    rw [hstep_eq]
-    iapply (iwp_itree_bind (base_iHandler (hlc := hlc) (BasicProvenance Unit)) TermPost
-      (liftM (ResultPanicM.unwrapM (mem.store gptr bs g.align .None))))
-    ihave Hstore0 := iwp_basicMem_storeUnwrap_init T ⟨mem, IntPtrCast.new⟩ gptr bs g.align .None
-      TermPost (fun mem' => iprop(basicMemInterp T ⟨mem', IntPtrCast.new⟩ ∗
-        (alloc_slice_pts (T := T) id ⟨0⟩ (.own 1) bs))) $$ Hmem
-    have hspec : iprop(alloc_info (T := T) (GF := GF) id .Global gptr.addr ⟨g.bytes.length⟩ g.align ∗
-        alloc_slice_pts (T := T) (GF := GF) id ⟨0⟩ (.own 1) (List.replicate g.bytes.length .Uninit)) ⊢
-        basicMem_store_spec T (GF := GF) gptr bs g.align (fun () => iprop(∀ mem',
-          basicMemInterp (GF := GF) T ⟨mem', IntPtrCast.new⟩ -∗
-          iprop(basicMemInterp (GF := GF) T ⟨mem', IntPtrCast.new⟩ ∗ alloc_slice_pts (T := T) (GF := GF) id ⟨0⟩ (.own 1) bs))) := by
-      iintro ⟨#Hinfo0, Hsl⟩
-      unfold basicMem_store_spec
-      isplitr; · ipureintro; exact hal
-      by_cases hbs : bs = []
-      · ileft
-        isplitr; · ipureintro; exact hbs
-        have hlen0 : g.bytes.length = 0 := by rw [← hbs_len, hbs]; rfl
-        have hsl_eq : List.replicate g.bytes.length (AbstractByte.Uninit : AbstractByte (BasicProvenance Unit)) = bs := by
-          rw [hlen0, hbs]; rfl
-        rw [hsl_eq]
-        iintro %mem' Hmem'
-        isplitl [Hmem']; · iexact Hmem'
-        iexact Hsl
-      · iright
-        isplitr; · ipureintro; exact hbs
-        iexists id; iexists .Global; iexists gptr.addr; iexists ⟨g.bytes.length⟩
-        iexists g.align; iexists ⟨0⟩; iexists (List.replicate g.bytes.length .Uninit)
-        isplitr
-        · ipureintro
-          refine ⟨hprov, ?_, ?_⟩
-          · simp [Size.bytes]
-          · simp [hbs_len]
-        · isplitr; · iexact Hinfo0
-          isplitl [Hsl]; · iexact Hsl
-          iintro Hsl' %mem' Hmem'
-          isplitl [Hmem']; · iexact Hmem'
-          iexact Hsl'
-    ihave Hspec := hspec $$ [Hslice]
-    · isplitr; · iexact Hinfo
-      iexact Hslice
-    ihave Hstore := Hstore0 $$ Hspec
-    ihave HstoreSat := iwp_itree_ret_sat (base_iHandler (hlc := hlc) (BasicProvenance Unit)) TermPost
+    rw [hstep_eq, embedResultITree_bind]
+    iapply wpi_bind
+    ihave Hstore := iwp_basicMem_storeUnwrap_init T ⟨mem, IntPtrCast.new⟩ gptr bs g.align .None
+      id .Global gptr.addr ⟨g.bytes.length⟩ g.align ⟨0⟩ (List.replicate g.bytes.length .Uninit)
+      TermPost hal hprov (by simp [Size.bytes]) (by simp [hbs_len]) $$ Hmem Hinfo Hslice
+    ihave HstoreSat := wpi_base_ret_sat (baseTermH (BasicProvenance Unit) TermPost)
       (fun mem' : ConcurrentMemory (BasicMem T) => mem'.active_accesses = mem.active_accesses)
-      _ _ (concurrentMemory_store_unwrap_retSat_active T mem gptr bs g.align .None) $$ Hstore
-    ihave Hfr := iwp_itree_frame_r (base_iHandler (hlc := hlc) (BasicProvenance Unit)) TermPost
-      (liftM (ResultPanicM.unwrapM (mem.store gptr bs g.align .None)) :
-        NdResultM (BasicProvenance Unit) (ConcurrentMemory (BasicMem T))).run _
-      (iprop(listSep (global_init_res T env0) pref ∗ listSep (globalAllocStub T global_ptrs) suff ∗
-        alloc_info (T := T) id .Global gptr.addr ⟨g.bytes.length⟩ g.align ∗
-        alloc_alive (T := T) id .Global ⟨g.bytes.length⟩ (.own 1))) $$ [Hpref Hsuff' Halive] HstoreSat
-    · isplitl [Hpref]; · iexact Hpref
-      isplitl [Hsuff']; · iexact Hsuff'
-      isplitr; · iexact Hinfo
-      iexact Halive
-    iapply iwp_itree_mono $$ Hfr
-    intro mem'
-    iintro ⟨⟨%hacc', Hmem', Hsl'⟩, Hpref', Hsuff'', #Hinfo', Halive'⟩
-    dsimp only [iwp_itree, ExceptT.run, ExceptT.mk, Pure.pure, ExceptT.pure, ITree.pure]
-    imodintro
+      _ ⊤ ⊤ _ (concurrentMemory_store_unwrap_retSat_active T mem gptr bs g.align .None) $$ Hstore
+    iapply wpi_wand $$ HstoreSat
+    iintro %mem' ⟨%hacc', Hmem', Hsl'⟩
+    simp only [embedResultITree_pure]
+    iapply wpi_pure
     iexists suff
     isplitr; · ipureintro; simpa [List.append_assoc] using horig
     isplitl [Hmem']; · iexact Hmem'
     isplitr
     · ipureintro; exact hacc'.trans hacc
-    · isplitl [Hpref' Halive' Hsl']
+    · isplitl [Hpref Halive Hsl']
       · iapply (listSep_app (global_init_res T env0) pref [(gn, g)]).2
-        isplitl [Hpref']; · iexact Hpref'
+        isplitl [Hpref]; · iexact Hpref
         dsimp only [listSep]
-        isplitl [Halive' Hsl']
+        isplitl [Halive Hsl']
         · unfold global_init_res
           iexists gptr; iexists id; iexists bs
           isplitr
           · ipureintro; exact ⟨hgget, hprov, hpos, hal, hinb, hbs_init⟩
-          · isplitr; · iexact Hinfo'
-            isplitl [Halive']; · iexact Halive'
+          · isplitr; · iexact Hinfo
+            isplitl [Halive]; · iexact Halive
             iexact Hsl'
         · ipureintro; trivial
-      · iexact Hsuff''
+      · iexact Hsuff'
   · iexists prog.globals.entries
     isplitr; · ipureintro; rfl
     isplitl [Hmem1]; · iexact Hmem1
@@ -1365,16 +1493,17 @@ private theorem iwp_alloc_zero_map (T : Type) [Target T]
     (huniq : mapEntriesUnique entries = true)
     (mem₀ : ConcurrentMemory (BasicMem T)) :
     basicMemInterp T ⟨mem₀, IntPtrCast.new⟩ ⊢
-      iwp_itree (base_iHandler (hlc := hlc) (BasicProvenance Unit)) TermPost
+      WPi (embedResultITree triggerMiniRustBase
         (forIn (m := NdResultM (BasicProvenance Unit)) entries
           (mem₀, (SpecMap.empty : SpecMap K (ThinPointer (BasicProvenance Unit))))
           (fun (x : K × V) (s : ConcurrentMemory (BasicMem T) × SpecMap K (ThinPointer (BasicProvenance Unit))) => do
             let (alloc, mem') ← s.1.allocate kind Size.ZERO Align.ONE
-            Pure.pure (ForInStep.yield (mem', s.2.insertOnly x.1 alloc)))).run
-        (fun (mem', kmap) => iprop(basicMemInterp T ⟨mem', IntPtrCast.new⟩ ∗
-          ⌜mem'.active_accesses = mem₀.active_accesses ∧
-            ∀ a b, (a, b) ∈ kmap.entries → kmap.get a = some b ∧ ∃ v0, (a, v0) ∈ entries⌝ ∗
-          listSep (zeroAllocStub T kind kmap) entries)) := by
+            Pure.pure (ForInStep.yield (mem', s.2.insertOnly x.1 alloc)))).run) @>
+        baseTermH (BasicProvenance Unit) TermPost; ⊤
+        {{ res, iprop(basicMemInterp T ⟨res.1, IntPtrCast.new⟩ ∗
+          ⌜res.1.active_accesses = mem₀.active_accesses ∧
+            ∀ a b, (a, b) ∈ res.2.entries → res.2.get a = some b ∧ ∃ v0, (a, v0) ∈ entries⌝ ∗
+          listSep (zeroAllocStub T kind res.2) entries) }} := by
   let stepFn : K × V → ConcurrentMemory (BasicMem T) × SpecMap K (ThinPointer (BasicProvenance Unit)) →
       NdResultM (BasicProvenance Unit) (ForInStep (ConcurrentMemory (BasicMem T) × SpecMap K (ThinPointer (BasicProvenance Unit)))) :=
     fun x s => do
@@ -1386,21 +1515,19 @@ private theorem iwp_alloc_zero_map (T : Type) [Target T]
         ∀ a b, (a, b) ∈ kmap.entries → kmap.get a = some b ∧ ∃ v0, (a, v0) ∈ pref⌝ ∗
       listSep (zeroAllocStub T kind kmap) pref)
   iintro Hmem0
-  iapply (iwp_forIn_list_step (hlc := hlc) (base_iHandler (hlc := hlc) (BasicProvenance Unit)) TermPost stepFn
-    entries Inv ?_ entries [] rfl (mem₀, SpecMap.empty) _ (fun s => .rfl))
+  iapply (iwp_forIn_list_step triggerMiniRustBase (baseTermH (BasicProvenance Unit) TermPost) stepFn
+    entries Inv ?_ entries [] rfl (mem₀, SpecMap.empty) _ (fun _ => .rfl))
   · intro pref ⟨k, v⟩ suff ⟨mem, kmap⟩ horig
     iintro ⟨Hmem, ⟨%hacc, %hdom⟩, Hpref⟩
+    dsimp only [stepFn]
+    rw [embedResultITree_bind]
     ihave Halloc := iwp_basicMem_allocate_init_accesses T ⟨mem, IntPtrCast.new⟩ kind
       Size.ZERO Align.ONE TermPost hsz0 $$ Hmem
-    iapply (iwp_itree_bind (base_iHandler (hlc := hlc) (BasicProvenance Unit)) TermPost
-      (mem.allocate kind Size.ZERO Align.ONE))
-    ihave Hw := iwp_itree_frame_r (base_iHandler (hlc := hlc) (BasicProvenance Unit)) TermPost
-      (mem.allocate kind Size.ZERO Align.ONE).run _ (listSep (zeroAllocStub T kind kmap) pref) $$ Hpref Halloc
-    iapply iwp_itree_mono $$ Hw
-    intro (alloc, mem')
-    iintro ⟨⟨Hmem', %hacc', Hinfo, Halive, _⟩, Hpref'⟩
-    dsimp only [iwp_itree, ExceptT.run, ExceptT.mk, Pure.pure, ExceptT.pure, ITree.pure]
-    imodintro
+    iapply wpi_bind
+    iapply wpi_wand $$ Halloc
+    iintro %⟨alloc, mem'⟩ ⟨Hmem', %hacc', Hinfo, Halive, _⟩
+    simp only [embedResultITree_pure]
+    iapply wpi_pure
     isplitl [Hmem']; · iexact Hmem'
     isplitr
     · ipureintro
@@ -1412,13 +1539,13 @@ private theorem iwp_alloc_zero_map (T : Type) [Target T]
         have hne : a ≠ k := fun heq => hcmp (by rw [heq]; exact Std.ReflCmp.compare_self)
         exact ⟨by rw [specMap_get_insertOnly_ne kmap hne.symm alloc]; exact hget, v0, by simp [hv0]⟩
     iapply (listSep_app (zeroAllocStub T kind (kmap.insertOnly k alloc)) pref [(k, v)]).2
-    isplitl [Hpref']
+    isplitl [Hpref]
     · iapply listSep_mono_mem
       · intro q hq
         have hcmp := mapEntriesUnique_head_ne (horig ▸ huniq) q hq
         have hne : q.1 ≠ k := fun heq => hcmp (by rw [heq]; exact Std.ReflCmp.compare_self)
         exact zeroAllocStub_insert_mono T kind kmap alloc hne
-      · iexact Hpref'
+      · iexact Hpref
     · dsimp only [listSep]
       isplitl [Hinfo Halive]
       · unfold zeroAllocStub
@@ -1445,11 +1572,11 @@ private theorem iwp_newThread_start (T : Type) [Target T]
     (hargs : start_fn.args = [])
     (hcompat : checkAbiCompatibility unitTy ret_ty = .ret true) :
     basicMemInterp T ⟨m4.mem, IntPtrCast.new⟩ ⊢
-      iwp_itree (base_iHandler (hlc := hlc) (BasicProvenance Unit)) TermPost
-        (m4.newThread start_fn []).run
-        (fun (_, m₀) => iprop(∃ t₀ retPtr retId,
-          ⌜m₀ = { m4 with mem := m₀.mem, threads := [t₀], pending := [none] } ∧
-            m₀.mem.active_accesses = m4.mem.active_accesses ∧
+      WPi (embedResultITree triggerMiniRustBase (m4.newThread start_fn []).run) @>
+        baseTermH (BasicProvenance Unit) TermPost; ⊤
+        {{ res, iprop(∃ t₀ retPtr retId,
+          ⌜res.2 = { m4 with mem := res.2.mem, threads := [t₀], pending := [none] } ∧
+            res.2.mem.active_accesses = m4.mem.active_accesses ∧
             t₀ = {
               stack := [{
                 func := start_fn
@@ -1465,10 +1592,10 @@ private theorem iwp_newThread_start (T : Type) [Target T]
             retPtr.provenance = some (retId, ()) ∧
             0 < retPtr.addr ∧
             Align.ONE.isAligned retPtr.addr = true⌝ ∗
-          basicMemInterp T ⟨m₀.mem, IntPtrCast.new⟩ ∗
+          basicMemInterp T ⟨res.2.mem, IntPtrCast.new⟩ ∗
           alloc_info (T := T) retId .Stack retPtr.addr Size.ZERO Align.ONE ∗
           alloc_alive (T := T) retId .Stack Size.ZERO (.own 1) ∗
-          place_pts_uninit T m₀.toGlobalEnv { ptr := retPtr.widen none, aligned := true } (.own 1) ret_ty)) := by
+          place_pts_uninit T res.2.toGlobalEnv { ptr := retPtr.widen none, aligned := true } (.own 1) ret_ty) }} := by
   let frame0 : StackFrame (BasicMem T) := {
     func := start_fn
     locals := SpecMap.empty
@@ -1556,16 +1683,15 @@ private theorem iwp_newThread_start (T : Type) [Target T]
     rcases p with ⟨retPtr, mem1⟩
     dsimp only [bind, ExceptT.bind, Pure.pure, ExceptT.pure, ITree.pure, ExceptT.mk, ITree.bind, ExceptT.bindCont]
   iintro Hmem
-  rw [hnew_eq]
+  rw [hnew_eq, embedResultITree_bind]
   ihave Halloc := iwp_basicMem_allocate_init_accesses T ⟨m4.mem, IntPtrCast.new⟩ .Stack
     Size.ZERO Align.ONE TermPost hsz0 $$ Hmem
-  iapply (iwp_itree_bind (base_iHandler (hlc := hlc) (BasicProvenance Unit)) TermPost
-    (m4.mem.allocate .Stack Size.ZERO Align.ONE))
-  iapply iwp_itree_mono $$ Halloc
-  intro (retPtr, mem1)
-  iintro ⟨Hmem1, %hacc, #Hinfo, Halive, Hslice⟩
-  dsimp only [iwp_itree, ExceptT.run, ExceptT.mk, Pure.pure, ExceptT.pure, ITree.pure]
-  imodintro
+  iapply wpi_bind
+  iapply wpi_wand $$ Halloc
+  iintro %⟨retPtr, mem1⟩ ⟨Hmem1, %hacc, #Hinfo, Halive, Hslice⟩
+  dsimp only at hacc
+  simp only [embedResultITree_pure]
+  iapply wpi_pure
   let t₀ : Thread (BasicMem T) := {
     stack := [{
       func := start_fn
@@ -1624,8 +1750,8 @@ theorem iwp_machine_new (T : Type) [Target T]
       @prog_init_resources T _ GF G m₀.toGlobalEnv ret_ty retPtr retId -∗
       @Φ G m₀) ⊢
       iprop(|={⊤}=> ∃ (G : BasicMemGS T GF),
-        iwp_itree (base_iHandler (BasicProvenance Unit)) TermPost
-          (Machine.new (BasicMem T) prog () stdout stderr).run (@Φ G)) := by
+        WPi (embedResultITree triggerMiniRustBase (Machine.new (BasicMem T) prog () stdout stderr).run) @>
+          baseTermH (BasicProvenance Unit) TermPost; ⊤ {{ m₀, @Φ G m₀ }}) := by
   have hcheck := initOk_checkWf hInit
   have hptr := initOk_ptrSize_pos hInit
   have hsz0 := initOk_validSize_zero hInit
@@ -1646,38 +1772,29 @@ theorem iwp_machine_new (T : Type) [Target T]
   iexists G
   unfold Machine.new
   simp only [Memory.T, hcheck]
-  iapply (iwp_itree_bind (base_iHandler (hlc := hlc) (BasicProvenance Unit)) TermPost _)
+  rw [embedResultITree_bind]
+  iapply wpi_bind
   ihave Ha1 := iwp_alloc_globals T prog TermPost hvalid huniq_g $$ Hmem0
-  ihave H1 := iwp_itree_frame_r (base_iHandler (hlc := hlc) (BasicProvenance Unit)) TermPost _ _ _ $$ HΦ Ha1
-  iapply iwp_itree_mono $$ H1
-  intro ⟨mem1, global_ptrs⟩
-  iintro ⟨⟨Hmem1, %hacc1, Hstubs⟩, HΦ⟩
-  iapply (iwp_itree_bind (base_iHandler (hlc := hlc) (BasicProvenance Unit)) TermPost _)
+  iapply wpi_wand $$ Ha1
+  iintro %⟨mem1, global_ptrs⟩ ⟨Hmem1, %hacc1, Hstubs⟩
+  rw [embedResultITree_bind]
+  iapply wpi_bind
   ihave Ha2 := iwp_fill_globals T prog stdout stderr TermPost hptr hrelAll global_ptrs mem1 $$ [Hmem1 Hstubs]
   · isplitl [Hmem1]; · iexact Hmem1
     isplitr; · ipureintro; exact hacc1
     iexact Hstubs
-  ihave H2 := iwp_itree_frame_r (base_iHandler (hlc := hlc) (BasicProvenance Unit)) TermPost _ _ _ $$ HΦ Ha2
-  iapply iwp_itree_mono $$ H2
-  intro mem2
-  iintro ⟨⟨Hmem2, %hacc2, Hglobs⟩, HΦ⟩
-  iapply (iwp_itree_bind (base_iHandler (hlc := hlc) (BasicProvenance Unit)) TermPost _)
+  iapply wpi_wand $$ Ha2
+  iintro %mem2 ⟨Hmem2, %hacc2, Hglobs⟩
+  rw [embedResultITree_bind]
+  iapply wpi_bind
   ihave Ha3 := iwp_alloc_zero_map T .Function prog.functions.entries TermPost hsz0 huniq_f mem2 $$ Hmem2
-  ihave H3 := iwp_itree_frame_r (base_iHandler (hlc := hlc) (BasicProvenance Unit)) TermPost _ _ iprop(_ ∗ _) $$ [HΦ Hglobs] Ha3
-  · isplitl [HΦ]; · iexact HΦ
-    iexact Hglobs
-  iapply iwp_itree_mono $$ H3
-  intro ⟨mem3, fn_ptrs⟩
-  iintro ⟨⟨Hmem3, ⟨%hacc3, %hfdom⟩, Hfn⟩, HΦ, Hglobs⟩
-  iapply (iwp_itree_bind (base_iHandler (hlc := hlc) (BasicProvenance Unit)) TermPost _)
+  iapply wpi_wand $$ Ha3
+  iintro %⟨mem3, fn_ptrs⟩ ⟨Hmem3, ⟨%hacc3, %hfdom⟩, Hfn⟩
+  rw [embedResultITree_bind]
+  iapply wpi_bind
   ihave Ha4 := iwp_alloc_zero_map T .VTable prog.vtables.entries TermPost hsz0 huniq_v mem3 $$ Hmem3
-  ihave H4 := iwp_itree_frame_r (base_iHandler (hlc := hlc) (BasicProvenance Unit)) TermPost _ _ iprop(_ ∗ _ ∗ _) $$ [HΦ Hglobs Hfn] Ha4
-  · isplitl [HΦ]; · iexact HΦ
-    isplitl [Hglobs]; · iexact Hglobs
-    iexact Hfn
-  iapply iwp_itree_mono $$ H4
-  intro ⟨mem4, vtable_ptrs⟩
-  iintro ⟨⟨Hmem4, ⟨%hacc4, _⟩, Hvt⟩, HΦ, Hglobs, Hfn⟩
+  iapply wpi_wand $$ Ha4
+  iintro %⟨mem4, vtable_ptrs⟩ ⟨Hmem4, ⟨%hacc4, _⟩, Hvt⟩
   let m4 : Machine (BasicMem T) := {
     prog := prog, mem := mem4, intptrcast := IntPtrCast.new, threads := [], pending := [], active_thread := 0,
     locks := [], global_ptrs := global_ptrs,
@@ -1700,18 +1817,14 @@ theorem iwp_machine_new (T : Type) [Target T]
     } : Machine (BasicMem T)) = m4 := rfl
   rw [hm4, show ITree.bind (m4.newThread start_fn []) (ExceptT.bindCont fun __x => ITree.ret (Except.ok __x.snd)) =
       (m4.newThread start_fn [] >>= fun __x => Pure.pure __x.snd).run from rfl]
-  iapply (iwp_itree_bind (base_iHandler (hlc := hlc) (BasicProvenance Unit)) TermPost _)
+  rw [embedResultITree_bind]
+  iapply wpi_bind
   ihave Ha5 := iwp_newThread_start T m4 start_fn ret_ty TermPost hsz0 rfl rfl hcc hret_loc hret_lay hargs hcompat $$ Hmem4
-  ihave H5 := iwp_itree_frame_r (base_iHandler (hlc := hlc) (BasicProvenance Unit)) TermPost _ _ iprop(_ ∗ _ ∗ _ ∗ _) $$ [HΦ Hglobs Hfn Hvt] Ha5
-  · isplitl [HΦ]; · iexact HΦ
-    isplitl [Hglobs]; · iexact Hglobs
-    isplitl [Hfn]; · iexact Hfn
-    iexact Hvt
-  iapply iwp_itree_mono $$ H5
-  intro ⟨_, m₀⟩
-  iintro ⟨⟨%t₀, %retPtr, %retId, ⟨%hm0, %hacc0, %ht0, %hprov, %hpos, %_⟩, Hmem0', Hinfo, Halive, Hplace⟩, HΦ, Hglobs, Hfn, Hvt⟩
-  dsimp only [iwp_itree, Pure.pure, ExceptT.pure, ITree.pure, ExceptT.run, ExceptT.mk]
-  imodintro
+  iapply wpi_wand $$ Ha5
+  iintro %⟨_, m₀⟩ ⟨%t₀, %retPtr, %retId, ⟨%hm0, %hacc0, %ht0, %hprov, %hpos, %_⟩, Hmem0', Hinfo, Halive, Hplace⟩
+  dsimp only at hm0 hacc0 hacc1 hacc3 hacc4 hfdom
+  simp only [embedResultITree_pure]
+  iapply wpi_pure
   ihave ⟨%hg_corr, Hglobs'⟩ := listSep_pure_all (global_init_res T { prog := prog, global_ptrs := global_ptrs, fn_ptrs := SpecMap.empty, vtable_ptrs := SpecMap.empty, stdout := stdout, stderr := stderr })
     (fun p => ∃ ptr, global_ptrs.get p.1 = some ptr) prog.globals.entries
     (fun p _ => by
@@ -1795,278 +1908,4 @@ theorem fnFromPtr_of_fn_ptrs_dom {M : Type} [Memory M] (env : GlobalEnv M)
 
 end MachineNewWP
 
-section VerifyAdequacy
-
-private theorem verify_nolock_init {T : Type} [Target T] (prog : Program)
-    {hlc : HasLC} {GF : BundledGFunctors} [InvGS_gen hlc GF] [BasicMemPreG GF] [OutputGS GF]
-    (P0 : IProp GF) (TermPost : TerminationInfo → IProp GF)
-    (hInit : prog.InitOk T = true)
-    (hBody : ∀ [BasicMemGS T GF] (m₀ : Machine (BasicMem T)) (start_fn : Function)
-        (ret_ty : Ty) (t₀ : Thread (BasicMem T))
-        (retPtr : ThinPointer (BasicProvenance Unit)) (retId : AllocId),
-      iprop(⌜MachineNewPost T prog .Stdout .Stderr m₀ start_fn ret_ty t₀ retPtr retId⌝ ∗
-        P0 ∗ prog_init_resources T m₀.toGlobalEnv ret_ty retPtr retId) ⊢
-        iwp_thread_steps (seqNoLockConc_iHandler (BasicMem T))
-          (basicMem_iHandler T (TermPost TerminationInfo.MemoryLeak)) TermPost m₀.toGlobalEnv t₀) :
-    P0 ⊢ |={⊤}=> ∃ (_ : BasicMemGS T GF),
-      iwp_itree (base_iHandler (BasicProvenance Unit)) TermPost
-        (Machine.new (BasicMem T) prog () .Stdout .Stderr).run
-        (fun m₀ => iprop(∃ t₀,
-          ⌜m₀.threads = [t₀] ∧ m₀.pending = [none] ∧ t₀.state = ThreadState.Enabled ∧ m₀.active_thread = 0⌝ ∗
-          basicMemInterp T ⟨m₀.mem, m₀.intptrcast⟩ ∗
-          iwp_thread_steps (seqNoLockConc_iHandler (BasicMem T))
-            (basicMem_iHandler T (TermPost TerminationInfo.MemoryLeak)) TermPost m₀.toGlobalEnv t₀)) := by
-  iintro HP0
-  iapply (iwp_machine_new T prog .Stdout .Stderr TermPost hInit
-    (fun [G : BasicMemGS T GF] m₀ =>
-      letI := G
-      iprop(∃ t₀,
-        ⌜m₀.threads = [t₀] ∧ m₀.pending = [none] ∧ t₀.state = ThreadState.Enabled ∧ m₀.active_thread = 0⌝ ∗
-        basicMemInterp T ⟨m₀.mem, m₀.intptrcast⟩ ∗
-        iwp_thread_steps (seqNoLockConc_iHandler (BasicMem T))
-          (basicMem_iHandler T (TermPost TerminationInfo.MemoryLeak))
-          TermPost m₀.toGlobalEnv t₀)))
-  iintro %G %m₀ %start_fn %ret_ty %t₀ %retPtr %retId %hpost Hmem Hres
-  iexists t₀
-  isplitr; · ipureintro; exact ⟨hpost.threads_eq, hpost.pending_eq, hpost.t0_state_eq, hpost.active_thread_eq⟩
-  isplitl [Hmem]; · iexact Hmem
-  iapply (@hBody G m₀ start_fn ret_ty t₀ retPtr retId)
-  isplitr; · ipureintro; exact hpost
-  isplitl [HP0]; · iexact HP0
-  iexact Hres
-
-private theorem verify_locks_init {T : Type} [Target T] (prog : Program)
-    {hlc : HasLC} {GF : BundledGFunctors}
-    [InvGS_gen hlc GF] [BasicMemPreG GF] [SeqLockPreG GF] [OutputGS GF]
-    (P0 : IProp GF) (TermPost : TerminationInfo → IProp GF)
-    (hInit : prog.InitOk T = true)
-    (hBody : ∀ [BasicMemGS T GF] [SeqLockGS GF]
-        (m₀ : Machine (BasicMem T)) (start_fn : Function) (ret_ty : Ty)
-        (t₀ : Thread (BasicMem T)) (retPtr : ThinPointer (BasicProvenance Unit)) (retId : AllocId),
-      iprop(⌜MachineNewPost T prog .Stdout .Stderr m₀ start_fn ret_ty t₀ retPtr retId⌝ ∗
-        P0 ∗ prog_init_resources T m₀.toGlobalEnv ret_ty retPtr retId) ⊢
-        iwp_thread_steps (seqConc_iHandler (BasicMem T))
-          (basicMem_iHandler T (TermPost TerminationInfo.MemoryLeak)) TermPost m₀.toGlobalEnv t₀) :
-    P0 ⊢ |={⊤}=> ∃ (_ : BasicMemGS T GF) (_ : SeqLockGS GF),
-      iwp_itree (base_iHandler (BasicProvenance Unit)) TermPost
-        (Machine.new (BasicMem T) prog () .Stdout .Stderr).run
-        (fun m₀ => iprop(∃ t₀,
-          ⌜m₀.threads = [t₀] ∧ m₀.pending = [none] ∧ t₀.state = ThreadState.Enabled ∧ m₀.active_thread = 0⌝ ∗
-          seqConc_state_interp m₀.toSchedulerPool ∗
-          basicMemInterp T ⟨m₀.mem, m₀.intptrcast⟩ ∗
-          iwp_thread_steps (seqConc_iHandler (BasicMem T))
-            (basicMem_iHandler T (TermPost TerminationInfo.MemoryLeak)) TermPost m₀.toGlobalEnv t₀)) := by
-  iintro HP0
-  imod (@lockAuth_init GF _) with ⟨%SL, Hlock⟩
-  ihave Hw := iwp_machine_new T prog .Stdout .Stderr TermPost hInit
-    (fun [G : BasicMemGS T GF] m₀ =>
-      letI := G; letI := SL
-      iprop(∃ t₀,
-        ⌜m₀.threads = [t₀] ∧ m₀.pending = [none] ∧ t₀.state = ThreadState.Enabled ∧ m₀.active_thread = 0⌝ ∗
-        seqConc_state_interp m₀.toSchedulerPool ∗
-        basicMemInterp T ⟨m₀.mem, m₀.intptrcast⟩ ∗
-        iwp_thread_steps (seqConc_iHandler (BasicMem T))
-          (basicMem_iHandler T (TermPost TerminationInfo.MemoryLeak))
-          TermPost m₀.toGlobalEnv t₀)) $$ [HP0 Hlock]
-  · iintro %G %m₀ %start_fn %ret_ty %t₀ %retPtr %retId %hpost Hmem Hres
-    iexists t₀
-    isplitr; · ipureintro; exact ⟨hpost.threads_eq, hpost.pending_eq, hpost.t0_state_eq, hpost.active_thread_eq⟩
-    isplitl [Hlock]
-    · unfold seqConc_state_interp
-      isplitr; · ipureintro; exact ⟨t₀, none, hpost.threads_eq, hpost.pending_eq, hpost.t0_state_eq, hpost.active_thread_eq⟩
-      rw [show m₀.toSchedulerPool.locks = [] from hpost.locks_eq]
-      iexact Hlock
-    isplitl [Hmem]; · iexact Hmem
-    iapply (@hBody G SL m₀ start_fn ret_ty t₀ retPtr retId)
-    isplitr; · ipureintro; exact hpost
-    isplitl [HP0]; · iexact HP0
-    iexact Hres
-  · imod Hw with ⟨%G, Hitree⟩; imodintro; iexists G; iexists SL; iexact Hitree
-
-/-- Open-functor adequacy wrapper for lock-free programs with stdout/stderr output postcondition
-(generic over `hlc : HasLC` and `GF : BundledGFunctors`). -/
-theorem minirust_iris_verify_io_step_gen {hlc : HasLC} {GF : BundledGFunctors}
-    [InvGpreS GF] [BasicMemPreG GF] [OutputPreG GF]
-    {T : Type} [Target T] (prog : Program)
-    (TermPost : [InvGS_gen hlc GF] → [OutputGS GF] → TerminationInfo → IProp GF)
-    (TermOk : TerminationInfo → String → String → Prop)
-    (hInit : prog.InitOk T = true)
-    (hTerm : ∀ [InvGS_gen hlc GF] [OutputGS GF]
-        (info : TerminationInfo) (out err : String),
-      output_interp out err ∗ TermPost info ⊢ |={⊤}=> ⌜TermOk info out err⌝)
-    (hBody : ∀ [InvGS_gen hlc GF] [BasicMemGS T GF] [OutputGS GF]
-        (m₀ : Machine (BasicMem T)) (start_fn : Function) (ret_ty : Ty)
-        (t₀ : Thread (BasicMem T)) (retPtr : ThinPointer (BasicProvenance Unit)) (retId : AllocId),
-      iprop(⌜MachineNewPost T prog .Stdout .Stderr m₀ start_fn ret_ty t₀ retPtr retId⌝ ∗
-        output_is .Stdout "" ∗ output_is .Stderr "" ∗
-        prog_init_resources T m₀.toGlobalEnv ret_ty retPtr retId) ⊢
-        iwp_thread_steps (seqNoLockConc_iHandler (BasicMem T))
-          (basicMem_iHandler T (TermPost TerminationInfo.MemoryLeak)) TermPost m₀.toGlobalEnv t₀) :
-    SafeStepsIO (fun s => s.step.run) TermOk "" ""
-      (Machine.new (BasicMem T) prog () .Stdout .Stderr).run :=
-  minirust_iris_adequacy_io_step_gen (hlc := hlc) (GF := GF) prog TermPost TermOk hTerm
-    (raceMem_handler_sound T TermPost)
-    (fun H_conc _ t Φ => iwp_expandNonAtomic T H_conc (TermPost .MemoryLeak) TermPost t Φ)
-    (fun {_ _} => verify_nolock_init prog _ TermPost hInit (fun m₀ start_fn ret_ty t₀ retPtr retId => by
-      iintro ⟨%hpost, ⟨Hout, Herr⟩, Hres⟩
-      iapply (hBody m₀ start_fn ret_ty t₀ retPtr retId)
-      isplitr; · ipureintro; exact hpost
-      isplitl [Hout]; · iexact Hout
-      isplitl [Herr]; · iexact Herr
-      iexact Hres))
-
-/-- Closed adequacy wrapper for lock-free programs with stdout/stderr output postcondition. -/
-theorem minirust_iris_verify_io_step {T : Type} [Target T] (prog : Program)
-    (TermPost : [InvGS_gen .hasNoLC MiniRustFullGF] → [OutputGS MiniRustFullGF] → TerminationInfo → IProp MiniRustFullGF)
-    (TermOk : TerminationInfo → String → String → Prop)
-    (hInit : prog.InitOk T = true)
-    (hTerm : ∀ [InvGS_gen .hasNoLC MiniRustFullGF] [OutputGS MiniRustFullGF]
-        (info : TerminationInfo) (out err : String),
-      output_interp out err ∗ TermPost info ⊢ |={⊤}=> ⌜TermOk info out err⌝)
-    (hBody : ∀ [InvGS_gen .hasNoLC MiniRustFullGF] [BasicMemGS T MiniRustFullGF] [OutputGS MiniRustFullGF]
-        (m₀ : Machine (BasicMem T)) (start_fn : Function) (ret_ty : Ty)
-        (t₀ : Thread (BasicMem T)) (retPtr : ThinPointer (BasicProvenance Unit)) (retId : AllocId),
-      iprop(⌜MachineNewPost T prog .Stdout .Stderr m₀ start_fn ret_ty t₀ retPtr retId⌝ ∗
-        output_is .Stdout "" ∗ output_is .Stderr "" ∗
-        prog_init_resources T m₀.toGlobalEnv ret_ty retPtr retId) ⊢
-        iwp_thread_steps (seqNoLockConc_iHandler (BasicMem T))
-          (basicMem_iHandler T (TermPost TerminationInfo.MemoryLeak)) TermPost m₀.toGlobalEnv t₀) :
-    SafeStepsIO (fun s => s.step.run) TermOk "" ""
-      (Machine.new (BasicMem T) prog () .Stdout .Stderr).run :=
-  minirust_iris_verify_io_step_gen (hlc := .hasNoLC) (GF := MiniRustFullGF)
-    prog TermPost TermOk hInit hTerm hBody
-
-/-- Open-functor adequacy wrapper for lock-free programs with `Machine.TermOkModLeak`
-(generic over `hlc : HasLC` and `GF : BundledGFunctors`). -/
-theorem minirust_iris_verify_step_gen {hlc : HasLC} {GF : BundledGFunctors}
-    [InvGpreS GF] [BasicMemPreG GF] [OutputPreG GF]
-    {T : Type} [Target T] (prog : Program)
-    (hInit : prog.InitOk T = true)
-    (hBody : ∀ [InvGS_gen hlc GF] [BasicMemGS T GF] [OutputGS GF]
-        (m₀ : Machine (BasicMem T)) (start_fn : Function) (ret_ty : Ty)
-        (t₀ : Thread (BasicMem T)) (retPtr : ThinPointer (BasicProvenance Unit)) (retId : AllocId),
-      iprop(⌜MachineNewPost T prog .Stdout .Stderr m₀ start_fn ret_ty t₀ retPtr retId⌝ ∗
-        prog_init_resources (GF := GF) T m₀.toGlobalEnv ret_ty retPtr retId) ⊢
-        iwp_thread_steps (seqNoLockConc_iHandler (BasicMem T))
-          (basicMem_iHandler T (TermOkModLeakPost TerminationInfo.MemoryLeak)) TermOkModLeakPost m₀.toGlobalEnv t₀) :
-    SafeSteps (fun s => s.step.run) Machine.TermOkModLeak
-      (Machine.new (BasicMem T) prog () .Stdout .Stderr).run :=
-  minirust_iris_adequacy_step_gen (hlc := hlc) (GF := GF) prog
-    (raceMem_handler_sound T TermOkModLeakPost)
-    (fun H_conc _ t Φ => iwp_expandNonAtomic T H_conc (TermOkModLeakPost .MemoryLeak) TermOkModLeakPost t Φ)
-    (fun {_ _} => by
-      istart
-      iapply (verify_nolock_init prog emp TermOkModLeakPost hInit (fun m₀ start_fn ret_ty t₀ retPtr retId => by
-        iintro ⟨%hpost, _, Hres⟩; iapply (hBody m₀ start_fn ret_ty t₀ retPtr retId)
-        isplitr; · ipureintro; exact hpost
-        iexact Hres))
-      ipureintro; trivial)
-
-/-- Closed adequacy wrapper for lock-free programs with `Machine.TermOkModLeak`. -/
-theorem minirust_iris_verify_step {T : Type} [Target T] (prog : Program)
-    (hInit : prog.InitOk T = true)
-    (hBody : ∀ [InvGS_gen .hasNoLC MiniRustFullGF] [BasicMemGS T MiniRustFullGF] [OutputGS MiniRustFullGF]
-        (m₀ : Machine (BasicMem T)) (start_fn : Function) (ret_ty : Ty)
-        (t₀ : Thread (BasicMem T)) (retPtr : ThinPointer (BasicProvenance Unit)) (retId : AllocId),
-      iprop(⌜MachineNewPost T prog .Stdout .Stderr m₀ start_fn ret_ty t₀ retPtr retId⌝ ∗
-        prog_init_resources (GF := MiniRustFullGF) T m₀.toGlobalEnv ret_ty retPtr retId) ⊢
-        iwp_thread_steps (seqNoLockConc_iHandler (BasicMem T))
-          (basicMem_iHandler T (TermOkModLeakPost TerminationInfo.MemoryLeak)) TermOkModLeakPost m₀.toGlobalEnv t₀) :
-    SafeSteps (fun s => s.step.run) Machine.TermOkModLeak
-      (Machine.new (BasicMem T) prog () .Stdout .Stderr).run :=
-  minirust_iris_verify_step_gen (hlc := .hasNoLC) (GF := MiniRustFullGF) prog hInit hBody
-
-/-- Open-functor adequacy wrapper for lock-enabled programs with stdout/stderr output postcondition
-(generic over `hlc : HasLC` and `GF : BundledGFunctors`). -/
-theorem minirust_iris_verify_locks_io_step_gen {hlc : HasLC} {GF : BundledGFunctors}
-    [InvGpreS GF] [BasicMemPreG GF] [OutputPreG GF] [SeqLockPreG GF]
-    {T : Type} [Target T] (prog : Program)
-    (TermPost : [InvGS_gen hlc GF] → [OutputGS GF] → TerminationInfo → IProp GF)
-    (TermOk : TerminationInfo → String → String → Prop)
-    (hInit : prog.InitOk T = true)
-    (hTerm : ∀ [InvGS_gen hlc GF] [OutputGS GF]
-        (info : TerminationInfo) (out err : String),
-      output_interp out err ∗ TermPost info ⊢ |={⊤}=> ⌜TermOk info out err⌝)
-    (hBody : ∀ [InvGS_gen hlc GF] [BasicMemGS T GF] [SeqLockGS GF] [OutputGS GF]
-        (m₀ : Machine (BasicMem T)) (start_fn : Function) (ret_ty : Ty)
-        (t₀ : Thread (BasicMem T)) (retPtr : ThinPointer (BasicProvenance Unit)) (retId : AllocId),
-      iprop(⌜MachineNewPost T prog .Stdout .Stderr m₀ start_fn ret_ty t₀ retPtr retId⌝ ∗
-        output_is .Stdout "" ∗ output_is .Stderr "" ∗
-        prog_init_resources T m₀.toGlobalEnv ret_ty retPtr retId) ⊢
-        iwp_thread_steps (seqConc_iHandler (BasicMem T))
-          (basicMem_iHandler T (TermPost TerminationInfo.MemoryLeak)) TermPost m₀.toGlobalEnv t₀) :
-    SafeStepsIO (fun s => s.step.run) TermOk "" ""
-      (Machine.new (BasicMem T) prog () .Stdout .Stderr).run :=
-  minirust_iris_adequacy_io_locks_step_gen (hlc := hlc) (GF := GF) prog TermPost TermOk hTerm
-    (raceMem_handler_sound T TermPost)
-    (fun H_conc _ t Φ => iwp_expandNonAtomic T H_conc (TermPost .MemoryLeak) TermPost t Φ)
-    (fun {_ _} => verify_locks_init prog _ TermPost hInit (fun m₀ start_fn ret_ty t₀ retPtr retId => by
-      iintro ⟨%hpost, ⟨Hout, Herr⟩, Hres⟩
-      iapply (hBody m₀ start_fn ret_ty t₀ retPtr retId)
-      isplitr; · ipureintro; exact hpost
-      isplitl [Hout]; · iexact Hout
-      isplitl [Herr]; · iexact Herr
-      iexact Hres))
-
-/-- Closed adequacy wrapper for lock-enabled programs with stdout/stderr output postcondition. -/
-theorem minirust_iris_verify_locks_io_step {T : Type} [Target T] (prog : Program)
-    (TermPost : [InvGS_gen .hasNoLC MiniRustFullGF] → [OutputGS MiniRustFullGF] → TerminationInfo → IProp MiniRustFullGF)
-    (TermOk : TerminationInfo → String → String → Prop)
-    (hInit : prog.InitOk T = true)
-    (hTerm : ∀ [InvGS_gen .hasNoLC MiniRustFullGF] [OutputGS MiniRustFullGF]
-        (info : TerminationInfo) (out err : String),
-      output_interp out err ∗ TermPost info ⊢ |={⊤}=> ⌜TermOk info out err⌝)
-    (hBody : ∀ [InvGS_gen .hasNoLC MiniRustFullGF] [BasicMemGS T MiniRustFullGF] [SeqLockGS MiniRustFullGF] [OutputGS MiniRustFullGF]
-        (m₀ : Machine (BasicMem T)) (start_fn : Function) (ret_ty : Ty)
-        (t₀ : Thread (BasicMem T)) (retPtr : ThinPointer (BasicProvenance Unit)) (retId : AllocId),
-      iprop(⌜MachineNewPost T prog .Stdout .Stderr m₀ start_fn ret_ty t₀ retPtr retId⌝ ∗
-        output_is .Stdout "" ∗ output_is .Stderr "" ∗
-        prog_init_resources T m₀.toGlobalEnv ret_ty retPtr retId) ⊢
-        iwp_thread_steps (seqConc_iHandler (BasicMem T))
-          (basicMem_iHandler T (TermPost TerminationInfo.MemoryLeak)) TermPost m₀.toGlobalEnv t₀) :
-    SafeStepsIO (fun s => s.step.run) TermOk "" ""
-      (Machine.new (BasicMem T) prog () .Stdout .Stderr).run :=
-  minirust_iris_verify_locks_io_step_gen (hlc := .hasNoLC) (GF := MiniRustFullGF)
-    prog TermPost TermOk hInit hTerm hBody
-
-/-- Open-functor adequacy wrapper for lock-enabled programs with `Machine.TermOkModLeak`
-(generic over `hlc : HasLC` and `GF : BundledGFunctors`). -/
-theorem minirust_iris_verify_locks_step_gen {hlc : HasLC} {GF : BundledGFunctors}
-    [InvGpreS GF] [BasicMemPreG GF] [OutputPreG GF] [SeqLockPreG GF]
-    {T : Type} [Target T] (prog : Program)
-    (hInit : prog.InitOk T = true)
-    (hBody : ∀ [InvGS_gen hlc GF] [BasicMemGS T GF] [SeqLockGS GF] [OutputGS GF]
-        (m₀ : Machine (BasicMem T)) (start_fn : Function) (ret_ty : Ty)
-        (t₀ : Thread (BasicMem T)) (retPtr : ThinPointer (BasicProvenance Unit)) (retId : AllocId),
-      iprop(⌜MachineNewPost T prog .Stdout .Stderr m₀ start_fn ret_ty t₀ retPtr retId⌝ ∗
-        prog_init_resources (GF := GF) T m₀.toGlobalEnv ret_ty retPtr retId) ⊢
-        iwp_thread_steps (seqConc_iHandler (GF := GF) (BasicMem T))
-          (basicMem_iHandler T (TermOkModLeakPost TerminationInfo.MemoryLeak)) TermOkModLeakPost m₀.toGlobalEnv t₀) :
-    SafeSteps (fun s => s.step.run) Machine.TermOkModLeak
-      (Machine.new (BasicMem T) prog () .Stdout .Stderr).run :=
-  minirust_iris_adequacy_locks_step_gen (hlc := hlc) (GF := GF) prog
-    (raceMem_handler_sound T TermOkModLeakPost)
-    (fun H_conc _ t Φ => iwp_expandNonAtomic T H_conc (TermOkModLeakPost .MemoryLeak) TermOkModLeakPost t Φ)
-    (fun {_ _} => by
-      istart
-      iapply (verify_locks_init prog emp TermOkModLeakPost hInit (fun m₀ start_fn ret_ty t₀ retPtr retId => by
-        iintro ⟨%hpost, _, Hres⟩; iapply (hBody m₀ start_fn ret_ty t₀ retPtr retId)
-        isplitr; · ipureintro; exact hpost
-        iexact Hres))
-      ipureintro; trivial)
-
-/-- Closed adequacy wrapper for lock-enabled programs with `Machine.TermOkModLeak`. -/
-theorem minirust_iris_verify_locks_step {T : Type} [Target T] (prog : Program)
-    (hInit : prog.InitOk T = true)
-    (hBody : ∀ [InvGS_gen .hasNoLC MiniRustFullGF] [BasicMemGS T MiniRustFullGF] [SeqLockGS MiniRustFullGF] [OutputGS MiniRustFullGF]
-        (m₀ : Machine (BasicMem T)) (start_fn : Function) (ret_ty : Ty)
-        (t₀ : Thread (BasicMem T)) (retPtr : ThinPointer (BasicProvenance Unit)) (retId : AllocId),
-      iprop(⌜MachineNewPost T prog .Stdout .Stderr m₀ start_fn ret_ty t₀ retPtr retId⌝ ∗
-        prog_init_resources (GF := MiniRustFullGF) T m₀.toGlobalEnv ret_ty retPtr retId) ⊢
-        iwp_thread_steps (seqConc_iHandler (GF := MiniRustFullGF) (BasicMem T))
-          (basicMem_iHandler T (TermOkModLeakPost TerminationInfo.MemoryLeak)) TermOkModLeakPost m₀.toGlobalEnv t₀) :
-    SafeSteps (fun s => s.step.run) Machine.TermOkModLeak
-      (Machine.new (BasicMem T) prog () .Stdout .Stderr).run :=
-  minirust_iris_verify_locks_step_gen (hlc := .hasNoLC) (GF := MiniRustFullGF) prog hInit hBody
-
-end VerifyAdequacy
+end MiniRust.Iris

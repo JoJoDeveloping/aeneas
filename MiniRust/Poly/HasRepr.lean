@@ -348,7 +348,7 @@ def checkTupleRepr (T : Type) [Target T] (repr : ReprOptions)
     checkTupleTransparent T repr sizedFields head unsizedField
   else
     match repr.reprAlgo with
-    | .Rust | .Simd =>
+    | .Rust =>
       match repr.alignModif with
       | none =>
         checkTupleReasonablyAligned T sizedFields head.align.bytes.toNat
@@ -371,6 +371,10 @@ def checkTupleRepr (T : Type) [Target T] (repr : ReprOptions)
       if isUnit then
         if unsizedField.isSome || head.«end».bytes.toNat != 0 || head.align.bytes.toNat != 1 then
           throw s!"unit tuple `()` must have size 0, align 1; got ({head.«end».bytes}, {head.align.bytes})"
+    | .Simd =>
+      if unsizedField.isSome then
+        throw "repr(simd) struct cannot be unsized"
+      checkTupleReasonablyAligned T sizedFields head.align.bytes.toNat
     | .C => checkTupleReprC T repr.alignModif 0 sizedFields head unsizedField
 
 def checkUnionRepr (T : Type) [Target T] (specFields : List ResolvedTy)

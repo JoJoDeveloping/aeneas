@@ -1,14 +1,14 @@
-import MiniRust.Iris.LangWP
+import MiniRust.Iris.LangWPBase
 
 /-!
 # SC-DRF Atomic Intrinsic WP Rules (`MiniRust.Iris.AtomicWP`)
 
-This module provides generic Iris weakest-precondition rules for all atomic memory
-intrinsics in `Thread.evalIntrinsicLang` (`AtomicStore`, `AtomicLoad`,
-`AtomicCompareExchange`, and `AtomicFetchAndOp` for `.Add`/`.Sub`), allowing
-each atomic step to open an arbitrary Iris invariant mask `|={⊤, E}=> ... ={E, ⊤}=∗`
-around the underlying `MemReq.store ... .Atomic`, `MemReq.load ... .Atomic`, or
-`MemReq.atomicRmw` operation.
+This module provides generic mask-polymorphic `IrisITree` weakest-precondition rules
+(`WPi ... @> langH T SpawnOblig TermPost; Ms {{ Φ }}`) for all atomic memory intrinsics in
+`Thread.evalIntrinsicLang` (`AtomicStore`, `AtomicLoad`, `AtomicCompareExchange`, and
+`AtomicFetchAndOp` for `.Add`/`.Sub`), allowing each atomic step to open an arbitrary Iris
+invariant mask `|={Ms, E}=> ... ={E, Ms}=∗` around the underlying `MemReq.store ... .Atomic`,
+`MemReq.load ... .Atomic`, or `MemReq.atomicRmw` operation.
 
 Two layers are provided:
 1. **Low-level byte-slice rules** (`iwp_evalIntrinsic_atomicStore`,
@@ -20,8 +20,8 @@ Two layers are provided:
    reference counts (`Arc`, `Rc`, atomic flags, counters).
 -/
 
-open _root_.Iris _root_.Iris.BI _root_.Iris.ProofMode _root_.Iris.Algebra
-open _root_.Auth _root_.Iris.ORA _root_.Iris.COFE _root_.Iris.Std
+open _root_.Iris _root_.Iris.BI _root_.Iris.OFE _root_.Iris.Std _root_.Iris.ProofMode
+open _root_.IrisITree
 open Specr MiniRust
 
 namespace MiniRust.Iris
@@ -59,18 +59,18 @@ private theorem atomic_liftM_indexAtM_2 {M : Type} [Memory M] {α : Type} (x y z
 
 private theorem atomic_liftM_panic_ret {M : Type} [Memory M] {α : Type} (x : α) (t : PanicM α)
     (ht : t = .ret x) : (liftM t : LangStepM M α) = pure x := by
-  change ITree.liftPanic (Functor.map Except.ok t) = _
+  change Specr.ITree.liftPanic (Functor.map Except.ok t) = _
   rw [ht]; rfl
 
 private theorem atomic_liftM_resultPanic_ret {M : Type} [Memory M] {α : Type} (x : α) (t : ResultPanicM α)
     (ht : t.run = .ret (.ok x)) : (liftM t : LangStepM M α) = pure x := by
-  change ITree.liftPanic t.run = _
+  change Specr.ITree.liftPanic t.run = _
   rw [ht]; rfl
 
 private theorem atomic_liftM_specPanic_bind {M : Type} [Memory M] {α β : Type}
     (msg : String) (k : α → LangStepM M β) :
     ((liftM (specPanic msg) : LangStepM M α) >>= k) = liftM (specPanic msg) := by
-  change ITree.vis _ _ = ITree.vis _ _
+  change Specr.ITree.vis _ _ = Specr.ITree.vis _ _
   congr 1; funext e; exact Empty.elim e
 
 private theorem atomic_size_isZero_false_of_alignFromBytes {size : Size} {a : Align}
@@ -89,12 +89,13 @@ private theorem atomic_int_layout_size (T : Type) [Target T] (int_ty : IntType)
   unfold Ty.layout at hlay
   cases ha : int_ty.align T with
   | ret al =>
-    change ITree.bind (int_ty.align T) _ = _ at hlay
+    change Specr.ITree.bind (int_ty.align T) _ = _ at hlay
     rw [ha] at hlay
-    simp only [ITree.bind, Pure.pure, ITree.pure, ITree.ret.injEq, LayoutStrategy.Sized.injEq] at hlay
+    simp only [Specr.ITree.bind, Pure.pure, Specr.ITree.pure, Specr.ITree.ret.injEq,
+      LayoutStrategy.Sized.injEq] at hlay
     exact hlay.1.symm
   | vis e k =>
-    change ITree.bind (int_ty.align T) _ = _ at hlay
+    change Specr.ITree.bind (int_ty.align T) _ = _ at hlay
     rw [ha] at hlay
     cases hlay
 
@@ -116,10 +117,10 @@ section AtomicIntrinsicWP
 
 /-- Atomic store WP rule opening an invariant mask `E` around `MemReq.store ... .Atomic`. -/
 theorem iwp_evalIntrinsic_atomicStore {T : Type} [Target T]
-    {hlc : HasLC} {GF : BundledGFunctors} [InvGS_gen hlc GF] [BasicMemGS T GF] [OutputGS GF]
-    (H_conc : iHandler (ConcSig (BasicMem T)) GF)
-    (TermPost : TerminationInfo → IProp GF)
-    {LeakPost : IProp GF}
+    {hlc : HasLC} {GF : BundledGFunctors}
+    [InvGS_gen hlc GF] [BasicMemGS T GF] [OutputGS GF] [ThreadStatusGS GF] [ParLockGS GF]
+    (SpawnOblig : ThreadId → Thread (BasicMem T) → IProp GF)
+    (TermPost : TerminationInfo → IProp GF) (tid : ThreadId) {Ms : CoPset}
     (self : Thread (BasicMem T)) (env : GlobalEnv (BasicMem T))
     (ptr : ThinPointer (BasicProvenance Unit)) (ptrTy : Ty)
     (val : Value (BasicProvenance Unit)) (ty : Ty)
@@ -133,21 +134,22 @@ theorem iwp_evalIntrinsic_atomicStore {T : Type} [Target T]
     (hal : atomicAlign.isAligned ptr.addr = true)
     (hne : new_bs ≠ [])
     (Φ : Value (BasicProvenance Unit) × Thread (BasicMem T) → IProp GF) :
-    iprop(∃ (E : CoPset), |={⊤, E}=>
+    iprop(∃ (E : CoPset), |={Ms, E}=>
       ∃ id kind base_addr alloc_sz alloc_al off old_bs,
         ⌜ptr.provenance = some (id, ()) ∧ off.bytes = ptr.addr - base_addr ∧
           old_bs.length = new_bs.length⌝ ∗
         alloc_info (T := T) id kind base_addr alloc_sz alloc_al ∗
         alloc_slice_pts (T := T) id off (.own 1) old_bs ∗
-        (alloc_slice_pts (T := T) id off (.own 1) new_bs ={E, ⊤}=∗ Φ (unitValue, self))) ⊢
-      iwp_itree (lang_iHandler T H_conc LeakPost) TermPost
+        (alloc_slice_pts (T := T) id off (.own 1) new_bs ={E, Ms}=∗ Φ (unitValue, self))) ⊢
+      WPi (embedLangStep tid
         (self.evalIntrinsicLang env .AtomicStore
-          [(.Ptr (ptr.widen none), ptrTy), (val, ty)] unitTy).run Φ := by
+          [(.Ptr (ptr.widen none), ptrTy), (val, ty)] unitTy).run) @>
+        langH T SpawnOblig TermPost; Ms {{ Φ }} := by
   have hisok : (liftM (ResultPanicM.isOk (env.checkValue val ty)) : LangStepM (BasicMem T) Bool) =
       Pure.pure true := by
     refine atomic_liftM_panic_ret true _ ?_
     unfold ResultPanicM.isOk ResultM.isOk
-    change ITree.bind (env.checkValue val ty).run _ = .ret true
+    change Specr.ITree.bind (env.checkValue val ty).run _ = .ret true
     rw [hchk]; rfl
   have heq : self.evalIntrinsicLang env .AtomicStore
         [(.Ptr (ptr.widen none), ptrTy), (val, ty)] unitTy =
@@ -169,31 +171,26 @@ theorem iwp_evalIntrinsic_atomicStore {T : Type} [Target T]
       GlobalEnv.typedStoreLang, hisok, hassert, henc_m, pure_bind, bind_assoc]
   rw [heq]
   iintro ⟨%E, Hopen⟩
-  iapply (iwp_itree_noErr_bind (lang_iHandler T H_conc LeakPost) TermPost)
-  iapply (iwp_lang_triggerMem H_conc NoErrPost (.store ptr new_bs atomicAlign .Atomic))
-  dsimp only [basicMem_iHandler, basicMem_handle]
-  iexists E
-  imod Hopen with ⟨%id, %kind, %ba, %asz, %aal, %off, %obs, %hp, #Hinfo, Hsl, Hclose⟩
-  imodintro
-  unfold basicMem_store_spec
-  isplitr; · ipureintro; exact hal
-  iright; isplitr; · ipureintro; exact hne
-  iexists id, kind, ba, asz, aal, off, obs
-  isplitr; · ipureintro; exact hp
-  isplitr; · iexact Hinfo
-  isplitl [Hsl]; · iexact Hsl
+  imod Hopen with ⟨%id, %kind, %ba, %asz, %aal, %off, %obs, ⟨%hprov, %hoff, %hlen⟩, #Hinfo, Hsl, Hclose⟩
+  iapply (wpi_lang_noErr_bind SpawnOblig TermPost tid E Ms Ms
+    (triggerMem (.store ptr new_bs atomicAlign .Atomic)))
+  rw [embedLangStep_triggerMem]
+  iapply (wpi_mem_store_slice (T := T) (H := langH T SpawnOblig NoErrPost) E Ms
+    ptr new_bs atomicAlign .Atomic (fun h => by cases h) id kind ba asz aal off obs
+    hal hne hprov hoff hlen) $$ Hinfo Hsl
   iintro Hsl'
   imod Hclose $$ Hsl' with Hφ
   imodintro
-  dsimp only [ExceptT.run, ExceptT.mk, ITree.pure, Pure.pure, ExceptT.pure, iwp_itree]
-  imodintro; iexact Hφ
+  rw [embedLangStep_pure]
+  iapply wpi_pure
+  iexact Hφ
 
 /-- Atomic integer load WP rule opening an invariant mask `E` around `MemReq.load ... .Atomic`. -/
 theorem iwp_evalIntrinsic_atomicLoad {T : Type} [Target T]
-    {hlc : HasLC} {GF : BundledGFunctors} [InvGS_gen hlc GF] [BasicMemGS T GF] [OutputGS GF]
-    (H_conc : iHandler (ConcSig (BasicMem T)) GF)
-    (TermPost : TerminationInfo → IProp GF)
-    {LeakPost : IProp GF}
+    {hlc : HasLC} {GF : BundledGFunctors}
+    [InvGS_gen hlc GF] [BasicMemGS T GF] [OutputGS GF] [ThreadStatusGS GF] [ParLockGS GF]
+    (SpawnOblig : ThreadId → Thread (BasicMem T) → IProp GF)
+    (TermPost : TerminationInfo → IProp GF) (tid : ThreadId) {Ms : CoPset}
     (self : Thread (BasicMem T)) (env : GlobalEnv (BasicMem T))
     (ptr : ThinPointer (BasicProvenance Unit)) (ptrTy : Ty)
     (int_ty : IntType) (size : Size) (tyAlign atomicAlign : Align)
@@ -203,7 +200,7 @@ theorem iwp_evalIntrinsic_atomicLoad {T : Type} [Target T]
     (hnz : size.isZero = false)
     (hal : atomicAlign.isAligned ptr.addr = true)
     (Φ : Value (BasicProvenance Unit) × Thread (BasicMem T) → IProp GF) :
-    iprop(∃ (E : CoPset), |={⊤, E}=>
+    iprop(∃ (E : CoPset), |={Ms, E}=>
       ∃ id kind base_addr alloc_sz alloc_al off dq bs v,
         ⌜ptr.provenance = some (id, ()) ∧ off.bytes = ptr.addr - base_addr ∧
           bs.length = size.bytesNat ∧
@@ -211,10 +208,11 @@ theorem iwp_evalIntrinsic_atomicLoad {T : Type} [Target T]
           int_ty.canRepresent v = true⌝ ∗
         alloc_info (T := T) id kind base_addr alloc_sz alloc_al ∗
         alloc_slice_pts (T := T) id off dq bs ∗
-        (alloc_slice_pts (T := T) id off dq bs ={E, ⊤}=∗ Φ (.Int v, self))) ⊢
-      iwp_itree (lang_iHandler T H_conc LeakPost) TermPost
+        (alloc_slice_pts (T := T) id off dq bs ={E, Ms}=∗ Φ (.Int v, self))) ⊢
+      WPi (embedLangStep tid
         (self.evalIntrinsicLang env .AtomicLoad
-          [(.Ptr (ptr.widen none), ptrTy)] (.Int int_ty)).run Φ := by
+          [(.Ptr (ptr.widen none), ptrTy)] (.Int int_ty)).run) @>
+        langH T SpawnOblig TermPost; Ms {{ Φ }} := by
   have heq : self.evalIntrinsicLang env .AtomicLoad
         [(.Ptr (ptr.widen none), ptrTy)] (.Int int_ty) =
       (triggerMem (.load ptr size atomicAlign .Atomic) >>= fun bytes => do
@@ -239,22 +237,19 @@ theorem iwp_evalIntrinsic_atomicLoad {T : Type} [Target T]
       hlay_m, hexp, hab, hmax', GlobalEnv.typedLoadLang, pure_bind, bind_assoc]
     congr 1; funext bytes
     congr 1; funext opt
-    cases opt <;> simp only [pure_bind, bind_assoc] <;> rfl
+    cases opt with
+    | some _ => simp only [pure_bind, bind_assoc]
+    | none => rfl
   rw [heq]
   iintro ⟨%E, Hopen⟩
-  iapply (iwp_itree_noErr_bind (lang_iHandler T H_conc LeakPost) TermPost)
-  iapply (iwp_lang_triggerMem H_conc NoErrPost (.load ptr size atomicAlign .Atomic))
-  dsimp only [basicMem_iHandler, basicMem_handle]
-  iexists E
-  imod Hopen with ⟨%id, %kind, %ba, %asz, %aal, %off, %dq, %bs, %v, ⟨%hprov, %hoff, %hlen, %hdec, %hrep⟩, #Hinfo, Hsl, Hclose⟩
-  imodintro
-  unfold basicMem_load_spec
-  isplitr; · ipureintro; exact hal
-  iright; isplitr; · ipureintro; exact hnz
-  iexists id, kind, ba, asz, aal, off, dq, bs
-  isplitr; · ipureintro; exact ⟨hprov, hoff, hlen⟩
-  isplitr; · iexact Hinfo
-  isplitl [Hsl]; · iexact Hsl
+  imod Hopen with ⟨%id, %kind, %ba, %asz, %aal, %off, %dq, %bs, %v,
+    ⟨%hprov, %hoff, %hlen, %hdec, %hrep⟩, #Hinfo, Hsl, Hclose⟩
+  iapply (wpi_lang_noErr_bind SpawnOblig TermPost tid E Ms Ms
+    (triggerMem (.load ptr size atomicAlign .Atomic)))
+  rw [embedLangStep_triggerMem]
+  iapply (wpi_mem_load_slice (T := T) (H := langH T SpawnOblig NoErrPost) E Ms
+    ptr size atomicAlign .Atomic (fun h => by cases h) id kind ba asz aal off dq bs
+    hal hnz hprov hoff hlen) $$ Hinfo Hsl
   iintro Hsl'
   imod Hclose $$ Hsl' with Hφ
   imodintro
@@ -271,18 +266,19 @@ theorem iwp_evalIntrinsic_atomicLoad {T : Type} [Target T]
   have hderef : env.checkValueDerefLang (.Int v) (.Int int_ty) = pure () := by
     unfold GlobalEnv.checkValueDerefLang; rfl
   simp only [hdec', hchk', hderef, pure_bind]
-  dsimp only [ExceptT.run, ExceptT.mk, ITree.pure, Pure.pure, ExceptT.pure, iwp_itree]
-  imodintro; iexact Hφ
+  rw [embedLangStep_pure]
+  iapply wpi_pure
+  iexact Hφ
 
 /-- Atomic CAS WP rule opening an Iris invariant **once** across `MemReq.atomicRmw`.
 A failing CAS (`currVal ≠ oldVal`) only requires fractional/discardable ownership `dq`;
 a succeeding CAS (`currVal = oldVal`) requires full ownership `dq = .own 1` and updates
 the slice to `next_bs`. -/
 theorem iwp_evalIntrinsic_atomicCompareExchange {T : Type} [Target T]
-    {hlc : HasLC} {GF : BundledGFunctors} [InvGS_gen hlc GF] [BasicMemGS T GF] [OutputGS GF]
-    (H_conc : iHandler (ConcSig (BasicMem T)) GF)
-    (TermPost : TerminationInfo → IProp GF)
-    {LeakPost : IProp GF}
+    {hlc : HasLC} {GF : BundledGFunctors}
+    [InvGS_gen hlc GF] [BasicMemGS T GF] [OutputGS GF] [ThreadStatusGS GF] [ParLockGS GF]
+    (SpawnOblig : ThreadId → Thread (BasicMem T) → IProp GF)
+    (TermPost : TerminationInfo → IProp GF) (tid : ThreadId) {Ms : CoPset}
     (self : Thread (BasicMem T)) (env : GlobalEnv (BasicMem T))
     (ptr : ThinPointer (BasicProvenance Unit)) (ptrTy : Ty)
     (int_ty : IntType) (currVal nextVal : Int)
@@ -297,7 +293,7 @@ theorem iwp_evalIntrinsic_atomicCompareExchange {T : Type} [Target T]
     (hnext_enc : Ty.encode T (.Int int_ty) (.Int nextVal) = .ret next_bs)
     (hnext_len : next_bs.length = size.bytesNat)
     (Φ : Value (BasicProvenance Unit) × Thread (BasicMem T) → IProp GF) :
-    iprop(∃ (E : CoPset), |={⊤, E}=>
+    iprop(∃ (E : CoPset), |={Ms, E}=>
       ∃ id kind base_addr alloc_sz alloc_al off dq old_bs oldVal,
         ⌜ptr.provenance = some (id, ()) ∧ off.bytes = ptr.addr - base_addr ∧
           old_bs.length = size.bytesNat ∧
@@ -307,11 +303,12 @@ theorem iwp_evalIntrinsic_atomicCompareExchange {T : Type} [Target T]
         alloc_info (T := T) id kind base_addr alloc_sz alloc_al ∗
         alloc_slice_pts (T := T) id off dq old_bs ∗
         (alloc_slice_pts (T := T) id off dq (if currVal = oldVal then next_bs else old_bs)
-          ={E, ⊤}=∗ Φ (.Int oldVal, self))) ⊢
-      iwp_itree (lang_iHandler T H_conc LeakPost) TermPost
+          ={E, Ms}=∗ Φ (.Int oldVal, self))) ⊢
+      WPi (embedLangStep tid
         (self.evalIntrinsicLang env .AtomicCompareExchange
           [(.Ptr (ptr.widen none), ptrTy), (.Int currVal, .Int int_ty), (.Int nextVal, .Int int_ty)]
-          (.Int int_ty)).run Φ := by
+          (.Int int_ty)).run) @>
+        langH T SpawnOblig TermPost; Ms {{ Φ }} := by
   let f : SpecList (AbstractByte (BasicProvenance Unit)) →
       ResultPanicM (Option (SpecList (AbstractByte (BasicProvenance Unit)))) := fun before_bytes => do
     let before ← match ← liftM (OptionT.run (@Ty.decode (Memory.T (BasicMem T)) (@Memory.targetInst (BasicMem T) _)
@@ -368,14 +365,8 @@ theorem iwp_evalIntrinsic_atomicCompareExchange {T : Type} [Target T]
       | none => exact atomic_liftM_specPanic_bind _ _
   rw [heq]
   iintro ⟨%E, Hopen⟩
-  iapply (iwp_itree_noErr_bind (lang_iHandler T H_conc LeakPost) TermPost)
-  iapply (iwp_lang_triggerMem H_conc NoErrPost (.atomicRmw ptr size atomicAlign f))
-  dsimp only [basicMem_iHandler, basicMem_handle, basicMem_atomicRmw_spec]
-  isplitr; · ipureintro; exact ⟨hal, hnz⟩
-  iexists E
   imod Hopen with ⟨%id, %kind, %ba, %asz, %aal, %off, %dq, %obs, %oldVal,
     ⟨%hprov, %hoff, %hlen, %hdec, %hrep, %hdq⟩, #Hinfo, Hsl, Hclose⟩
-  imodintro
   have hdec_f : (OptionT.run (@Ty.decode (Memory.T (BasicMem T)) (@Memory.targetInst (BasicMem T) _)
       (Memory.Provenance (BasicMem T))
       (@instBEqOfDecidableEq _ (@Memory.provDecEq (BasicMem T) _)) (.Int int_ty) obs)) =
@@ -410,42 +401,48 @@ theorem iwp_evalIntrinsic_atomicCompareExchange {T : Type} [Target T]
         rw [hnext_enc]; rfl
       simp only [hisok_r, hassert_r, henc_r, pure_bind]; rfl
     · simp only [h, _root_.decide_false, Bool.false_eq_true, ↓reduceIte]; rfl
-  let nextOpt : Option (SpecList (AbstractByte (BasicProvenance Unit))) :=
-    if currVal = oldVal then some next_bs else none
-  iexists id, kind, ba, asz, aal, off, dq, obs, nextOpt
-  isplitr
-  · ipureintro
-    refine ⟨hprov, hoff, hlen, hf_run, ?_⟩
-    dsimp only [nextOpt]
-    by_cases h : currVal = oldVal
-    · simp only [h, ↓reduceIte]
-      exact ⟨hdq h, hnext_len.trans hlen.symm⟩
-    · simp only [h, ↓reduceIte]
-  isplitr; · iexact Hinfo
-  isplitl [Hsl]; · iexact Hsl
-  iintro Hsl'
-  have hgetD : nextOpt.getD obs = (if currVal = oldVal then next_bs else obs) := by
-    dsimp only [nextOpt]; by_cases h : currVal = oldVal <;> simp [h]
-  rw [hgetD]
-  imod Hclose $$ Hsl' with Hφ
-  imodintro
   have hdec_m : (liftM (OptionT.run (@Ty.decode (Memory.T (BasicMem T)) (@Memory.targetInst (BasicMem T) _)
       (Memory.Provenance (BasicMem T))
       (@instBEqOfDecidableEq _ (@Memory.provDecEq (BasicMem T) _)) (.Int int_ty) obs)) :
       LangStepM (BasicMem T) (Option (Value (BasicProvenance Unit)))) = pure (some (.Int oldVal)) :=
     atomic_liftM_panic_ret _ _ hdec_f
-  rw [hdec_m, pure_bind]
-  dsimp only [ExceptT.run, ExceptT.mk, ITree.pure, Pure.pure, ExceptT.pure, iwp_itree]
-  imodintro; iexact Hφ
+  iapply (wpi_lang_noErr_bind SpawnOblig TermPost tid E Ms Ms
+    (triggerMem (.atomicRmw ptr size atomicAlign f)))
+  rw [embedLangStep_triggerMem]
+  by_cases h : currVal = oldVal
+  · simp only [h, ↓reduceIte] at hf_run
+    iapply (wpi_mem_atomicRmw_slice (T := T) (H := langH T SpawnOblig NoErrPost) E Ms
+      ptr size atomicAlign f id kind ba asz aal off dq obs (some next_bs)
+      hal hnz hprov hoff hlen hf_run ⟨hdq h, hnext_len.trans hlen.symm⟩) $$ Hinfo Hsl
+    iintro Hsl'
+    dsimp only [Option.getD]
+    imod Hclose $$ [Hsl'] with Hφ
+    · simp only [h, ↓reduceIte]; iexact Hsl'
+    imodintro
+    rw [hdec_m, pure_bind, embedLangStep_pure]
+    iapply wpi_pure
+    iexact Hφ
+  · simp only [h, ↓reduceIte] at hf_run
+    iapply (wpi_mem_atomicRmw_slice (T := T) (H := langH T SpawnOblig NoErrPost) E Ms
+      ptr size atomicAlign f id kind ba asz aal off dq obs none
+      hal hnz hprov hoff hlen hf_run trivial) $$ Hinfo Hsl
+    iintro Hsl'
+    dsimp only [Option.getD]
+    imod Hclose $$ [Hsl'] with Hφ
+    · simp only [h, ↓reduceIte]; iexact Hsl'
+    imodintro
+    rw [hdec_m, pure_bind, embedLangStep_pure]
+    iapply wpi_pure
+    iexact Hφ
 
 /-- Atomic fetch-and-op WP rule opening an Iris invariant **once** across `MemReq.atomicRmw`.
 Covers `IntrinsicOp.AtomicFetchAndOp op` (in particular `.Add` and `.Sub`), returning the old
 value `.Int oldVal` while updating the atomic byte slice to the newly encoded `newVal`. -/
 theorem iwp_evalIntrinsic_atomicFetchAndOp {T : Type} [Target T]
-    {hlc : HasLC} {GF : BundledGFunctors} [InvGS_gen hlc GF] [BasicMemGS T GF] [OutputGS GF]
-    (H_conc : iHandler (ConcSig (BasicMem T)) GF)
-    (TermPost : TerminationInfo → IProp GF)
-    {LeakPost : IProp GF}
+    {hlc : HasLC} {GF : BundledGFunctors}
+    [InvGS_gen hlc GF] [BasicMemGS T GF] [OutputGS GF] [ThreadStatusGS GF] [ParLockGS GF]
+    (SpawnOblig : ThreadId → Thread (BasicMem T) → IProp GF)
+    (TermPost : TerminationInfo → IProp GF) (tid : ThreadId) {Ms : CoPset}
     (self : Thread (BasicMem T)) (env : GlobalEnv (BasicMem T))
     (op : IntBinOp)
     (ptr : ThinPointer (BasicProvenance Unit)) (ptrTy : Ty)
@@ -456,7 +453,7 @@ theorem iwp_evalIntrinsic_atomicFetchAndOp {T : Type} [Target T]
     (hmax : ¬ (size > Target.maxAtomicSize T))
     (hal : atomicAlign.isAligned ptr.addr = true)
     (Φ : Value (BasicProvenance Unit) × Thread (BasicMem T) → IProp GF) :
-    iprop(∃ (E : CoPset), |={⊤, E}=>
+    iprop(∃ (E : CoPset), |={Ms, E}=>
       ∃ id kind base_addr alloc_sz alloc_al off old_bs oldVal newVal,
         ⌜ptr.provenance = some (id, ()) ∧ off.bytes = ptr.addr - base_addr ∧
           old_bs.length = size.bytesNat ∧
@@ -469,11 +466,12 @@ theorem iwp_evalIntrinsic_atomicFetchAndOp {T : Type} [Target T]
         (∀ new_bs,
           ⌜Ty.encode T (.Int int_ty) (.Int newVal) = .ret new_bs ∧
             new_bs.length = size.bytesNat⌝ -∗
-          alloc_slice_pts (T := T) id off (.own 1) new_bs ={E, ⊤}=∗ Φ (.Int oldVal, self))) ⊢
-      iwp_itree (lang_iHandler T H_conc LeakPost) TermPost
+          alloc_slice_pts (T := T) id off (.own 1) new_bs ={E, Ms}=∗ Φ (.Int oldVal, self))) ⊢
+      WPi (embedLangStep tid
         (self.evalIntrinsicLang env (.AtomicFetchAndOp op)
           [(.Ptr (ptr.widen none), ptrTy), (.Int deltaVal, .Int int_ty)]
-          (.Int int_ty)).run Φ := by
+          (.Int int_ty)).run) @>
+        langH T SpawnOblig TermPost; Ms {{ Φ }} := by
   have hnz : size.isZero = false := atomic_size_isZero_false_of_alignFromBytes hab
   have hsz_eq : size = int_ty.size := atomic_int_layout_size T int_ty size tyAlign hlay
   let f : SpecList (AbstractByte (BasicProvenance Unit)) →
@@ -531,14 +529,8 @@ theorem iwp_evalIntrinsic_atomicFetchAndOp {T : Type} [Target T]
       | none => exact atomic_liftM_specPanic_bind _ _
   rw [heq]
   iintro ⟨%E, Hopen⟩
-  iapply (iwp_itree_noErr_bind (lang_iHandler T H_conc LeakPost) TermPost)
-  iapply (iwp_lang_triggerMem H_conc NoErrPost (.atomicRmw ptr size atomicAlign f))
-  dsimp only [basicMem_iHandler, basicMem_handle, basicMem_atomicRmw_spec]
-  isplitr; · ipureintro; exact ⟨hal, hnz⟩
-  iexists E
   imod Hopen with ⟨%id, %kind, %ba, %asz, %aal, %off, %obs, %oldVal, %newVal,
     ⟨%hprov, %hoff, %hlen, %hdec, %hrep, %heval, %hnew_rep⟩, #Hinfo, Hsl, Hclose⟩
-  imodintro
   obtain ⟨new_bs, hnew_enc, hnew_len_int⟩ := atomic_int_encode_exists T int_ty newVal hnew_rep
   have hnew_len : new_bs.length = size.bytesNat := by
     rw [hsz_eq]; exact hnew_len_int
@@ -572,12 +564,12 @@ theorem iwp_evalIntrinsic_atomicFetchAndOp {T : Type} [Target T]
       change liftM (Ty.encode T (.Int int_ty) (.Int newVal)) = _
       rw [hnew_enc]; rfl
     simp only [hisok_r, hassert_r, henc_r, pure_bind]; rfl
-  iexists id, kind, ba, asz, aal, off, .own 1, obs, some new_bs
-  isplitr
-  · ipureintro
-    exact ⟨hprov, hoff, hlen, hf_run, rfl, hnew_len.trans hlen.symm⟩
-  isplitr; · iexact Hinfo
-  isplitl [Hsl]; · iexact Hsl
+  iapply (wpi_lang_noErr_bind SpawnOblig TermPost tid E Ms Ms
+    (triggerMem (.atomicRmw ptr size atomicAlign f)))
+  rw [embedLangStep_triggerMem]
+  iapply (wpi_mem_atomicRmw_slice (T := T) (H := langH T SpawnOblig NoErrPost) E Ms
+    ptr size atomicAlign f id kind ba asz aal off (.own 1) obs (some new_bs)
+    hal hnz hprov hoff hlen hf_run ⟨rfl, hnew_len.trans hlen.symm⟩) $$ Hinfo Hsl
   iintro Hsl'
   dsimp only [Option.getD]
   ispecialize Hclose $$ %new_bs %⟨hnew_enc, hnew_len⟩
@@ -588,16 +580,16 @@ theorem iwp_evalIntrinsic_atomicFetchAndOp {T : Type} [Target T]
       (@instBEqOfDecidableEq _ (@Memory.provDecEq (BasicMem T) _)) (.Int int_ty) obs)) :
       LangStepM (BasicMem T) (Option (Value (BasicProvenance Unit)))) = pure (some (.Int oldVal)) :=
     atomic_liftM_panic_ret _ _ hdec_f
-  rw [hdec_m, pure_bind]
-  dsimp only [ExceptT.run, ExceptT.mk, ITree.pure, Pure.pure, ExceptT.pure, iwp_itree]
-  imodintro; iexact Hφ
+  rw [hdec_m, pure_bind, embedLangStep_pure]
+  iapply wpi_pure
+  iexact Hφ
 
 /-- Specialized atomic fetch-add WP rule (`AtomicFetchAndOp .Add`). -/
 theorem iwp_evalIntrinsic_atomicFetchAdd {T : Type} [Target T]
-    {hlc : HasLC} {GF : BundledGFunctors} [InvGS_gen hlc GF] [BasicMemGS T GF] [OutputGS GF]
-    (H_conc : iHandler (ConcSig (BasicMem T)) GF)
-    (TermPost : TerminationInfo → IProp GF)
-    {LeakPost : IProp GF}
+    {hlc : HasLC} {GF : BundledGFunctors}
+    [InvGS_gen hlc GF] [BasicMemGS T GF] [OutputGS GF] [ThreadStatusGS GF] [ParLockGS GF]
+    (SpawnOblig : ThreadId → Thread (BasicMem T) → IProp GF)
+    (TermPost : TerminationInfo → IProp GF) (tid : ThreadId) {Ms : CoPset}
     (self : Thread (BasicMem T)) (env : GlobalEnv (BasicMem T))
     (ptr : ThinPointer (BasicProvenance Unit)) (ptrTy : Ty)
     (int_ty : IntType) (deltaVal : Int)
@@ -607,7 +599,7 @@ theorem iwp_evalIntrinsic_atomicFetchAdd {T : Type} [Target T]
     (hmax : ¬ (size > Target.maxAtomicSize T))
     (hal : atomicAlign.isAligned ptr.addr = true)
     (Φ : Value (BasicProvenance Unit) × Thread (BasicMem T) → IProp GF) :
-    iprop(∃ (E : CoPset), |={⊤, E}=>
+    iprop(∃ (E : CoPset), |={Ms, E}=>
       ∃ id kind base_addr alloc_sz alloc_al off old_bs oldVal,
         ⌜ptr.provenance = some (id, ()) ∧ off.bytes = ptr.addr - base_addr ∧
           old_bs.length = size.bytesNat ∧
@@ -619,13 +611,14 @@ theorem iwp_evalIntrinsic_atomicFetchAdd {T : Type} [Target T]
         (∀ new_bs,
           ⌜Ty.encode T (.Int int_ty) (.Int (oldVal + deltaVal)) = .ret new_bs ∧
             new_bs.length = size.bytesNat⌝ -∗
-          alloc_slice_pts (T := T) id off (.own 1) new_bs ={E, ⊤}=∗ Φ (.Int oldVal, self))) ⊢
-      iwp_itree (lang_iHandler T H_conc LeakPost) TermPost
+          alloc_slice_pts (T := T) id off (.own 1) new_bs ={E, Ms}=∗ Φ (.Int oldVal, self))) ⊢
+      WPi (embedLangStep tid
         (self.evalIntrinsicLang env (.AtomicFetchAndOp .Add)
           [(.Ptr (ptr.widen none), ptrTy), (.Int deltaVal, .Int int_ty)]
-          (.Int int_ty)).run Φ := by
+          (.Int int_ty)).run) @>
+        langH T SpawnOblig TermPost; Ms {{ Φ }} := by
   iintro ⟨%E, Hopen⟩
-  iapply (iwp_evalIntrinsic_atomicFetchAndOp H_conc TermPost self env .Add
+  iapply (iwp_evalIntrinsic_atomicFetchAndOp SpawnOblig TermPost tid self env .Add
     ptr ptrTy int_ty deltaVal size tyAlign atomicAlign hlay hab hmax hal Φ)
   iexists E
   imod Hopen with ⟨%id, %kind, %ba, %asz, %aal, %off, %obs, %oldVal,
@@ -639,10 +632,10 @@ theorem iwp_evalIntrinsic_atomicFetchAdd {T : Type} [Target T]
 
 /-- Specialized atomic fetch-sub WP rule (`AtomicFetchAndOp .Sub`). -/
 theorem iwp_evalIntrinsic_atomicFetchSub {T : Type} [Target T]
-    {hlc : HasLC} {GF : BundledGFunctors} [InvGS_gen hlc GF] [BasicMemGS T GF] [OutputGS GF]
-    (H_conc : iHandler (ConcSig (BasicMem T)) GF)
-    (TermPost : TerminationInfo → IProp GF)
-    {LeakPost : IProp GF}
+    {hlc : HasLC} {GF : BundledGFunctors}
+    [InvGS_gen hlc GF] [BasicMemGS T GF] [OutputGS GF] [ThreadStatusGS GF] [ParLockGS GF]
+    (SpawnOblig : ThreadId → Thread (BasicMem T) → IProp GF)
+    (TermPost : TerminationInfo → IProp GF) (tid : ThreadId) {Ms : CoPset}
     (self : Thread (BasicMem T)) (env : GlobalEnv (BasicMem T))
     (ptr : ThinPointer (BasicProvenance Unit)) (ptrTy : Ty)
     (int_ty : IntType) (deltaVal : Int)
@@ -652,7 +645,7 @@ theorem iwp_evalIntrinsic_atomicFetchSub {T : Type} [Target T]
     (hmax : ¬ (size > Target.maxAtomicSize T))
     (hal : atomicAlign.isAligned ptr.addr = true)
     (Φ : Value (BasicProvenance Unit) × Thread (BasicMem T) → IProp GF) :
-    iprop(∃ (E : CoPset), |={⊤, E}=>
+    iprop(∃ (E : CoPset), |={Ms, E}=>
       ∃ id kind base_addr alloc_sz alloc_al off old_bs oldVal,
         ⌜ptr.provenance = some (id, ()) ∧ off.bytes = ptr.addr - base_addr ∧
           old_bs.length = size.bytesNat ∧
@@ -664,13 +657,14 @@ theorem iwp_evalIntrinsic_atomicFetchSub {T : Type} [Target T]
         (∀ new_bs,
           ⌜Ty.encode T (.Int int_ty) (.Int (oldVal - deltaVal)) = .ret new_bs ∧
             new_bs.length = size.bytesNat⌝ -∗
-          alloc_slice_pts (T := T) id off (.own 1) new_bs ={E, ⊤}=∗ Φ (.Int oldVal, self))) ⊢
-      iwp_itree (lang_iHandler T H_conc LeakPost) TermPost
+          alloc_slice_pts (T := T) id off (.own 1) new_bs ={E, Ms}=∗ Φ (.Int oldVal, self))) ⊢
+      WPi (embedLangStep tid
         (self.evalIntrinsicLang env (.AtomicFetchAndOp .Sub)
           [(.Ptr (ptr.widen none), ptrTy), (.Int deltaVal, .Int int_ty)]
-          (.Int int_ty)).run Φ := by
+          (.Int int_ty)).run) @>
+        langH T SpawnOblig TermPost; Ms {{ Φ }} := by
   iintro ⟨%E, Hopen⟩
-  iapply (iwp_evalIntrinsic_atomicFetchAndOp H_conc TermPost self env .Sub
+  iapply (iwp_evalIntrinsic_atomicFetchAndOp SpawnOblig TermPost tid self env .Sub
     ptr ptrTy int_ty deltaVal size tyAlign atomicAlign hlay hab hmax hal Φ)
   iexists E
   imod Hopen with ⟨%id, %kind, %ba, %asz, %aal, %off, %obs, %oldVal,
@@ -690,10 +684,10 @@ section AtomicPlaceWP
 
 /-- Atomic store WP rule lifted to `place_pts_uninit` for any well-formed sized `ty`. -/
 theorem iwp_evalIntrinsic_atomicStore_place_uninit {T : Type} [Target T] (hwide : Target.WidePtrWf T)
-    {hlc : HasLC} {GF : BundledGFunctors} [InvGS_gen hlc GF] [BasicMemGS T GF] [OutputGS GF]
-    (H_conc : iHandler (ConcSig (BasicMem T)) GF)
-    (TermPost : TerminationInfo → IProp GF)
-    {LeakPost : IProp GF}
+    {hlc : HasLC} {GF : BundledGFunctors}
+    [InvGS_gen hlc GF] [BasicMemGS T GF] [OutputGS GF] [ThreadStatusGS GF] [ParLockGS GF]
+    (SpawnOblig : ThreadId → Thread (BasicMem T) → IProp GF)
+    (TermPost : TerminationInfo → IProp GF) (tid : ThreadId) {Ms : CoPset}
     (self : Thread (BasicMem T)) (env : GlobalEnv (BasicMem T))
     (ptr : ThinPointer (BasicProvenance Unit)) (ptrTy : Ty)
     (val : Value (BasicProvenance Unit)) (ty : Ty)
@@ -705,13 +699,14 @@ theorem iwp_evalIntrinsic_atomicStore_place_uninit {T : Type} [Target T] (hwide 
     (hal : atomicAlign.isAligned ptr.addr = true)
     (Φ : Value (BasicProvenance Unit) × Thread (BasicMem T) → IProp GF) :
     iprop(val_valid T env val ty ∗
-      ∃ (E : CoPset), |={⊤, E}=>
+      ∃ (E : CoPset), |={Ms, E}=>
         place_pts_uninit T env { ptr := ptr.widen none, aligned := true } (.own 1) ty ∗
         (place_pts T env { ptr := ptr.widen none, aligned := true } (.own 1) val ty
-          ={E, ⊤}=∗ Φ (unitValue, self))) ⊢
-      iwp_itree (lang_iHandler T H_conc LeakPost) TermPost
+          ={E, Ms}=∗ Φ (unitValue, self))) ⊢
+      WPi (embedLangStep tid
         (self.evalIntrinsicLang env .AtomicStore
-          [(.Ptr (ptr.widen none), ptrTy), (val, ty)] unitTy).run Φ := by
+          [(.Ptr (ptr.widen none), ptrTy), (val, ty)] unitTy).run) @>
+        langH T SpawnOblig TermPost; Ms {{ Φ }} := by
   iintro ⟨#Hv, %E, Hopen⟩
   ihave %hchk := val_valid_checkValue env val ty $$ Hv
   icases (val_valid_imp_ValueValid T env val ty) $$ Hv with ⟨%hvv, _⟩
@@ -731,7 +726,7 @@ theorem iwp_evalIntrinsic_atomicStore_place_uninit {T : Type} [Target T] (hwide 
     cases hsraw : size.raw with
     | zero => simp [hsraw] at hnz
     | succ _ => simp [Size.bytesNat, hsraw] at hnew_len0
-  iapply (iwp_evalIntrinsic_atomicStore H_conc TermPost self env ptr ptrTy val ty
+  iapply (iwp_evalIntrinsic_atomicStore SpawnOblig TermPost tid self env ptr ptrTy val ty
     size tyAlign atomicAlign new_bs hlay hab hmax hchk henc hal hne Φ)
   iexists E
   imod Hopen with ⟨Huninit, Hclose⟩
@@ -768,10 +763,10 @@ theorem iwp_evalIntrinsic_atomicStore_place_uninit {T : Type} [Target T] (hwide 
 
 /-- Atomic store WP rule lifted to `place_pts` for any well-formed sized `ty`. -/
 theorem iwp_evalIntrinsic_atomicStore_place {T : Type} [Target T] (hwide : Target.WidePtrWf T)
-    {hlc : HasLC} {GF : BundledGFunctors} [InvGS_gen hlc GF] [BasicMemGS T GF] [OutputGS GF]
-    (H_conc : iHandler (ConcSig (BasicMem T)) GF)
-    (TermPost : TerminationInfo → IProp GF)
-    {LeakPost : IProp GF}
+    {hlc : HasLC} {GF : BundledGFunctors}
+    [InvGS_gen hlc GF] [BasicMemGS T GF] [OutputGS GF] [ThreadStatusGS GF] [ParLockGS GF]
+    (SpawnOblig : ThreadId → Thread (BasicMem T) → IProp GF)
+    (TermPost : TerminationInfo → IProp GF) (tid : ThreadId) {Ms : CoPset}
     (self : Thread (BasicMem T)) (env : GlobalEnv (BasicMem T))
     (ptr : ThinPointer (BasicProvenance Unit)) (ptrTy : Ty)
     (val : Value (BasicProvenance Unit)) (ty : Ty)
@@ -783,16 +778,17 @@ theorem iwp_evalIntrinsic_atomicStore_place {T : Type} [Target T] (hwide : Targe
     (hal : atomicAlign.isAligned ptr.addr = true)
     (Φ : Value (BasicProvenance Unit) × Thread (BasicMem T) → IProp GF) :
     iprop(val_valid T env val ty ∗
-      ∃ (E : CoPset), |={⊤, E}=>
+      ∃ (E : CoPset), |={Ms, E}=>
         ∃ oldVal,
           place_pts T env { ptr := ptr.widen none, aligned := true } (.own 1) oldVal ty ∗
           (place_pts T env { ptr := ptr.widen none, aligned := true } (.own 1) val ty
-            ={E, ⊤}=∗ Φ (unitValue, self))) ⊢
-      iwp_itree (lang_iHandler T H_conc LeakPost) TermPost
+            ={E, Ms}=∗ Φ (unitValue, self))) ⊢
+      WPi (embedLangStep tid
         (self.evalIntrinsicLang env .AtomicStore
-          [(.Ptr (ptr.widen none), ptrTy), (val, ty)] unitTy).run Φ := by
+          [(.Ptr (ptr.widen none), ptrTy), (val, ty)] unitTy).run) @>
+        langH T SpawnOblig TermPost; Ms {{ Φ }} := by
   iintro ⟨Hv, %E, Hopen⟩
-  iapply (iwp_evalIntrinsic_atomicStore_place_uninit hwide H_conc TermPost self env
+  iapply (iwp_evalIntrinsic_atomicStore_place_uninit hwide SpawnOblig TermPost tid self env
     ptr ptrTy val ty size tyAlign atomicAlign hwf hlay hab hmax hal Φ)
   isplitl [Hv]; · iexact Hv
   iexists E
@@ -804,10 +800,10 @@ theorem iwp_evalIntrinsic_atomicStore_place {T : Type} [Target T] (hwide : Targe
 
 /-- Atomic integer store WP rule lifted to `place_pts_uninit` without `Target.WidePtrWf` or `Ty.Wf`. -/
 theorem iwp_evalIntrinsic_atomicStore_int_place_uninit {T : Type} [Target T]
-    {hlc : HasLC} {GF : BundledGFunctors} [InvGS_gen hlc GF] [BasicMemGS T GF] [OutputGS GF]
-    (H_conc : iHandler (ConcSig (BasicMem T)) GF)
-    (TermPost : TerminationInfo → IProp GF)
-    {LeakPost : IProp GF}
+    {hlc : HasLC} {GF : BundledGFunctors}
+    [InvGS_gen hlc GF] [BasicMemGS T GF] [OutputGS GF] [ThreadStatusGS GF] [ParLockGS GF]
+    (SpawnOblig : ThreadId → Thread (BasicMem T) → IProp GF)
+    (TermPost : TerminationInfo → IProp GF) (tid : ThreadId) {Ms : CoPset}
     (self : Thread (BasicMem T)) (env : GlobalEnv (BasicMem T))
     (ptr : ThinPointer (BasicProvenance Unit)) (ptrTy : Ty)
     (val : Int) (int_ty : IntType)
@@ -818,13 +814,14 @@ theorem iwp_evalIntrinsic_atomicStore_int_place_uninit {T : Type} [Target T]
     (hal : atomicAlign.isAligned ptr.addr = true)
     (hrep : int_ty.canRepresent val = true)
     (Φ : Value (BasicProvenance Unit) × Thread (BasicMem T) → IProp GF) :
-    iprop(∃ (E : CoPset), |={⊤, E}=>
+    iprop(∃ (E : CoPset), |={Ms, E}=>
       place_pts_uninit T env { ptr := ptr.widen none, aligned := true } (.own 1) (.Int int_ty) ∗
       (place_pts T env { ptr := ptr.widen none, aligned := true } (.own 1) (.Int val) (.Int int_ty)
-        ={E, ⊤}=∗ Φ (unitValue, self))) ⊢
-      iwp_itree (lang_iHandler T H_conc LeakPost) TermPost
+        ={E, Ms}=∗ Φ (unitValue, self))) ⊢
+      WPi (embedLangStep tid
         (self.evalIntrinsicLang env .AtomicStore
-          [(.Ptr (ptr.widen none), ptrTy), (.Int val, .Int int_ty)] unitTy).run Φ := by
+          [(.Ptr (ptr.widen none), ptrTy), (.Int val, .Int int_ty)] unitTy).run) @>
+        langH T SpawnOblig TermPost; Ms {{ Φ }} := by
   iintro ⟨%E, Hopen⟩
   have hsz_eq : size = int_ty.size := atomic_int_layout_size T int_ty size tyAlign hlay
   have hnz : size.isZero = false := atomic_size_isZero_false_of_alignFromBytes hab
@@ -839,7 +836,7 @@ theorem iwp_evalIntrinsic_atomicStore_int_place_uninit {T : Type} [Target T]
     cases hsraw : size.raw with
     | zero => simp [hsraw] at hnz
     | succ _ => simp [Size.bytesNat, hsraw] at hnew_len
-  iapply (iwp_evalIntrinsic_atomicStore H_conc TermPost self env ptr ptrTy (.Int val) (.Int int_ty)
+  iapply (iwp_evalIntrinsic_atomicStore SpawnOblig TermPost tid self env ptr ptrTy (.Int val) (.Int int_ty)
     size tyAlign atomicAlign new_bs hlay hab hmax hchk henc hal hne Φ)
   iexists E
   imod Hopen with ⟨Huninit, Hclose⟩
@@ -876,10 +873,10 @@ theorem iwp_evalIntrinsic_atomicStore_int_place_uninit {T : Type} [Target T]
 
 /-- Atomic integer store WP rule lifted to `place_pts` without `Target.WidePtrWf` or `Ty.Wf`. -/
 theorem iwp_evalIntrinsic_atomicStore_int_place {T : Type} [Target T]
-    {hlc : HasLC} {GF : BundledGFunctors} [InvGS_gen hlc GF] [BasicMemGS T GF] [OutputGS GF]
-    (H_conc : iHandler (ConcSig (BasicMem T)) GF)
-    (TermPost : TerminationInfo → IProp GF)
-    {LeakPost : IProp GF}
+    {hlc : HasLC} {GF : BundledGFunctors}
+    [InvGS_gen hlc GF] [BasicMemGS T GF] [OutputGS GF] [ThreadStatusGS GF] [ParLockGS GF]
+    (SpawnOblig : ThreadId → Thread (BasicMem T) → IProp GF)
+    (TermPost : TerminationInfo → IProp GF) (tid : ThreadId) {Ms : CoPset}
     (self : Thread (BasicMem T)) (env : GlobalEnv (BasicMem T))
     (ptr : ThinPointer (BasicProvenance Unit)) (ptrTy : Ty)
     (val : Int) (int_ty : IntType)
@@ -890,16 +887,17 @@ theorem iwp_evalIntrinsic_atomicStore_int_place {T : Type} [Target T]
     (hal : atomicAlign.isAligned ptr.addr = true)
     (hrep : int_ty.canRepresent val = true)
     (Φ : Value (BasicProvenance Unit) × Thread (BasicMem T) → IProp GF) :
-    iprop(∃ (E : CoPset), |={⊤, E}=>
+    iprop(∃ (E : CoPset), |={Ms, E}=>
       ∃ oldVal,
         place_pts T env { ptr := ptr.widen none, aligned := true } (.own 1) oldVal (.Int int_ty) ∗
         (place_pts T env { ptr := ptr.widen none, aligned := true } (.own 1) (.Int val) (.Int int_ty)
-          ={E, ⊤}=∗ Φ (unitValue, self))) ⊢
-      iwp_itree (lang_iHandler T H_conc LeakPost) TermPost
+          ={E, Ms}=∗ Φ (unitValue, self))) ⊢
+      WPi (embedLangStep tid
         (self.evalIntrinsicLang env .AtomicStore
-          [(.Ptr (ptr.widen none), ptrTy), (.Int val, .Int int_ty)] unitTy).run Φ := by
+          [(.Ptr (ptr.widen none), ptrTy), (.Int val, .Int int_ty)] unitTy).run) @>
+        langH T SpawnOblig TermPost; Ms {{ Φ }} := by
   iintro ⟨%E, Hopen⟩
-  iapply (iwp_evalIntrinsic_atomicStore_int_place_uninit H_conc TermPost self env
+  iapply (iwp_evalIntrinsic_atomicStore_int_place_uninit SpawnOblig TermPost tid self env
     ptr ptrTy val int_ty size tyAlign atomicAlign hlay hab hmax hal hrep Φ)
   iexists E
   imod Hopen with ⟨%oldVal, Hpts, Hclose⟩
@@ -910,10 +908,10 @@ theorem iwp_evalIntrinsic_atomicStore_int_place {T : Type} [Target T]
 
 /-- Atomic integer load WP rule lifted to `place_pts` (with fractional/discardable `dq`). -/
 theorem iwp_evalIntrinsic_atomicLoad_place {T : Type} [Target T]
-    {hlc : HasLC} {GF : BundledGFunctors} [InvGS_gen hlc GF] [BasicMemGS T GF] [OutputGS GF]
-    (H_conc : iHandler (ConcSig (BasicMem T)) GF)
-    (TermPost : TerminationInfo → IProp GF)
-    {LeakPost : IProp GF}
+    {hlc : HasLC} {GF : BundledGFunctors}
+    [InvGS_gen hlc GF] [BasicMemGS T GF] [OutputGS GF] [ThreadStatusGS GF] [ParLockGS GF]
+    (SpawnOblig : ThreadId → Thread (BasicMem T) → IProp GF)
+    (TermPost : TerminationInfo → IProp GF) (tid : ThreadId) {Ms : CoPset}
     (self : Thread (BasicMem T)) (env : GlobalEnv (BasicMem T))
     (ptr : ThinPointer (BasicProvenance Unit)) (ptrTy : Ty)
     (int_ty : IntType) (size : Size) (tyAlign atomicAlign : Align)
@@ -922,17 +920,18 @@ theorem iwp_evalIntrinsic_atomicLoad_place {T : Type} [Target T]
     (hmax : ¬ (size > Target.maxAtomicSize T))
     (hal : atomicAlign.isAligned ptr.addr = true)
     (Φ : Value (BasicProvenance Unit) × Thread (BasicMem T) → IProp GF) :
-    iprop(∃ (E : CoPset), |={⊤, E}=>
+    iprop(∃ (E : CoPset), |={Ms, E}=>
       ∃ dq oldVal,
         place_pts T env { ptr := ptr.widen none, aligned := true } dq (.Int oldVal) (.Int int_ty) ∗
         (place_pts T env { ptr := ptr.widen none, aligned := true } dq (.Int oldVal) (.Int int_ty)
-          ={E, ⊤}=∗ Φ (.Int oldVal, self))) ⊢
-      iwp_itree (lang_iHandler T H_conc LeakPost) TermPost
+          ={E, Ms}=∗ Φ (.Int oldVal, self))) ⊢
+      WPi (embedLangStep tid
         (self.evalIntrinsicLang env .AtomicLoad
-          [(.Ptr (ptr.widen none), ptrTy)] (.Int int_ty)).run Φ := by
+          [(.Ptr (ptr.widen none), ptrTy)] (.Int int_ty)).run) @>
+        langH T SpawnOblig TermPost; Ms {{ Φ }} := by
   have hnz : size.isZero = false := atomic_size_isZero_false_of_alignFromBytes hab
   iintro ⟨%E, Hopen⟩
-  iapply (iwp_evalIntrinsic_atomicLoad H_conc TermPost self env ptr ptrTy int_ty
+  iapply (iwp_evalIntrinsic_atomicLoad SpawnOblig TermPost tid self env ptr ptrTy int_ty
     size tyAlign atomicAlign hlay hab hmax hnz hal Φ)
   iexists E
   imod Hopen with ⟨%dq, %oldVal, Hpts, Hclose⟩
@@ -971,10 +970,10 @@ A failing CAS (`currVal ≠ oldVal`) only requires fractional/discardable owners
 a succeeding CAS (`currVal = oldVal`) requires full ownership `dq = .own 1` and updates
 the `place_pts` value to `.Int nextVal`. -/
 theorem iwp_evalIntrinsic_atomicCompareExchange_place {T : Type} [Target T]
-    {hlc : HasLC} {GF : BundledGFunctors} [InvGS_gen hlc GF] [BasicMemGS T GF] [OutputGS GF]
-    (H_conc : iHandler (ConcSig (BasicMem T)) GF)
-    (TermPost : TerminationInfo → IProp GF)
-    {LeakPost : IProp GF}
+    {hlc : HasLC} {GF : BundledGFunctors}
+    [InvGS_gen hlc GF] [BasicMemGS T GF] [OutputGS GF] [ThreadStatusGS GF] [ParLockGS GF]
+    (SpawnOblig : ThreadId → Thread (BasicMem T) → IProp GF)
+    (TermPost : TerminationInfo → IProp GF) (tid : ThreadId) {Ms : CoPset}
     (self : Thread (BasicMem T)) (env : GlobalEnv (BasicMem T))
     (ptr : ThinPointer (BasicProvenance Unit)) (ptrTy : Ty)
     (int_ty : IntType) (currVal nextVal : Int)
@@ -985,23 +984,24 @@ theorem iwp_evalIntrinsic_atomicCompareExchange_place {T : Type} [Target T]
     (hal : atomicAlign.isAligned ptr.addr = true)
     (hnext_rep : int_ty.canRepresent nextVal = true)
     (Φ : Value (BasicProvenance Unit) × Thread (BasicMem T) → IProp GF) :
-    iprop(∃ (E : CoPset), |={⊤, E}=>
+    iprop(∃ (E : CoPset), |={Ms, E}=>
       ∃ dq oldVal,
         ⌜currVal = oldVal → dq = .own 1⌝ ∗
         place_pts T env { ptr := ptr.widen none, aligned := true } dq (.Int oldVal) (.Int int_ty) ∗
         (place_pts T env { ptr := ptr.widen none, aligned := true } dq
           (.Int (if currVal = oldVal then nextVal else oldVal)) (.Int int_ty)
-          ={E, ⊤}=∗ Φ (.Int oldVal, self))) ⊢
-      iwp_itree (lang_iHandler T H_conc LeakPost) TermPost
+          ={E, Ms}=∗ Φ (.Int oldVal, self))) ⊢
+      WPi (embedLangStep tid
         (self.evalIntrinsicLang env .AtomicCompareExchange
           [(.Ptr (ptr.widen none), ptrTy), (.Int currVal, .Int int_ty), (.Int nextVal, .Int int_ty)]
-          (.Int int_ty)).run Φ := by
+          (.Int int_ty)).run) @>
+        langH T SpawnOblig TermPost; Ms {{ Φ }} := by
   have hnz : size.isZero = false := atomic_size_isZero_false_of_alignFromBytes hab
   have hsz_eq : size = int_ty.size := atomic_int_layout_size T int_ty size tyAlign hlay
   obtain ⟨next_bs, hnext_enc, hnext_len_int⟩ := atomic_int_encode_exists T int_ty nextVal hnext_rep
   have hnext_len : next_bs.length = size.bytesNat := by rw [hsz_eq]; exact hnext_len_int
   iintro ⟨%E, Hopen⟩
-  iapply (iwp_evalIntrinsic_atomicCompareExchange H_conc TermPost self env ptr ptrTy int_ty
+  iapply (iwp_evalIntrinsic_atomicCompareExchange SpawnOblig TermPost tid self env ptr ptrTy int_ty
     currVal nextVal size tyAlign atomicAlign next_bs hlay hab hmax hnz hal
     hnext_rep hnext_enc hnext_len Φ)
   iexists E
@@ -1049,10 +1049,10 @@ theorem iwp_evalIntrinsic_atomicCompareExchange_place {T : Type} [Target T]
 
 /-- Atomic fetch-and-op WP rule lifted to `place_pts`. -/
 theorem iwp_evalIntrinsic_atomicFetchAndOp_place {T : Type} [Target T]
-    {hlc : HasLC} {GF : BundledGFunctors} [InvGS_gen hlc GF] [BasicMemGS T GF] [OutputGS GF]
-    (H_conc : iHandler (ConcSig (BasicMem T)) GF)
-    (TermPost : TerminationInfo → IProp GF)
-    {LeakPost : IProp GF}
+    {hlc : HasLC} {GF : BundledGFunctors}
+    [InvGS_gen hlc GF] [BasicMemGS T GF] [OutputGS GF] [ThreadStatusGS GF] [ParLockGS GF]
+    (SpawnOblig : ThreadId → Thread (BasicMem T) → IProp GF)
+    (TermPost : TerminationInfo → IProp GF) (tid : ThreadId) {Ms : CoPset}
     (self : Thread (BasicMem T)) (env : GlobalEnv (BasicMem T))
     (op : IntBinOp)
     (ptr : ThinPointer (BasicProvenance Unit)) (ptrTy : Ty)
@@ -1063,19 +1063,20 @@ theorem iwp_evalIntrinsic_atomicFetchAndOp_place {T : Type} [Target T]
     (hmax : ¬ (size > Target.maxAtomicSize T))
     (hal : atomicAlign.isAligned ptr.addr = true)
     (Φ : Value (BasicProvenance Unit) × Thread (BasicMem T) → IProp GF) :
-    iprop(∃ (E : CoPset), |={⊤, E}=>
+    iprop(∃ (E : CoPset), |={Ms, E}=>
       ∃ oldVal newVal,
         ⌜GlobalEnv.evalIntBinOp op oldVal deltaVal int_ty = .ret (.ok newVal) ∧
           int_ty.canRepresent newVal = true⌝ ∗
         place_pts T env { ptr := ptr.widen none, aligned := true } (.own 1) (.Int oldVal) (.Int int_ty) ∗
         (place_pts T env { ptr := ptr.widen none, aligned := true } (.own 1) (.Int newVal) (.Int int_ty)
-          ={E, ⊤}=∗ Φ (.Int oldVal, self))) ⊢
-      iwp_itree (lang_iHandler T H_conc LeakPost) TermPost
+          ={E, Ms}=∗ Φ (.Int oldVal, self))) ⊢
+      WPi (embedLangStep tid
         (self.evalIntrinsicLang env (.AtomicFetchAndOp op)
           [(.Ptr (ptr.widen none), ptrTy), (.Int deltaVal, .Int int_ty)]
-          (.Int int_ty)).run Φ := by
+          (.Int int_ty)).run) @>
+        langH T SpawnOblig TermPost; Ms {{ Φ }} := by
   iintro ⟨%E, Hopen⟩
-  iapply (iwp_evalIntrinsic_atomicFetchAndOp H_conc TermPost self env op ptr ptrTy int_ty
+  iapply (iwp_evalIntrinsic_atomicFetchAndOp SpawnOblig TermPost tid self env op ptr ptrTy int_ty
     deltaVal size tyAlign atomicAlign hlay hab hmax hal Φ)
   iexists E
   imod Hopen with ⟨%oldVal, %newVal, ⟨%heval, %hnew_rep⟩, Hpts, Hclose⟩
@@ -1111,10 +1112,10 @@ theorem iwp_evalIntrinsic_atomicFetchAndOp_place {T : Type} [Target T]
 
 /-- Specialized `place_pts`-level atomic fetch-add WP rule (`AtomicFetchAndOp .Add`). -/
 theorem iwp_evalIntrinsic_atomicFetchAdd_place {T : Type} [Target T]
-    {hlc : HasLC} {GF : BundledGFunctors} [InvGS_gen hlc GF] [BasicMemGS T GF] [OutputGS GF]
-    (H_conc : iHandler (ConcSig (BasicMem T)) GF)
-    (TermPost : TerminationInfo → IProp GF)
-    {LeakPost : IProp GF}
+    {hlc : HasLC} {GF : BundledGFunctors}
+    [InvGS_gen hlc GF] [BasicMemGS T GF] [OutputGS GF] [ThreadStatusGS GF] [ParLockGS GF]
+    (SpawnOblig : ThreadId → Thread (BasicMem T) → IProp GF)
+    (TermPost : TerminationInfo → IProp GF) (tid : ThreadId) {Ms : CoPset}
     (self : Thread (BasicMem T)) (env : GlobalEnv (BasicMem T))
     (ptr : ThinPointer (BasicProvenance Unit)) (ptrTy : Ty)
     (int_ty : IntType) (deltaVal : Int)
@@ -1124,18 +1125,19 @@ theorem iwp_evalIntrinsic_atomicFetchAdd_place {T : Type} [Target T]
     (hmax : ¬ (size > Target.maxAtomicSize T))
     (hal : atomicAlign.isAligned ptr.addr = true)
     (Φ : Value (BasicProvenance Unit) × Thread (BasicMem T) → IProp GF) :
-    iprop(∃ (E : CoPset), |={⊤, E}=>
+    iprop(∃ (E : CoPset), |={Ms, E}=>
       ∃ oldVal,
         ⌜int_ty.canRepresent (oldVal + deltaVal) = true⌝ ∗
         place_pts T env { ptr := ptr.widen none, aligned := true } (.own 1) (.Int oldVal) (.Int int_ty) ∗
         (place_pts T env { ptr := ptr.widen none, aligned := true } (.own 1) (.Int (oldVal + deltaVal)) (.Int int_ty)
-          ={E, ⊤}=∗ Φ (.Int oldVal, self))) ⊢
-      iwp_itree (lang_iHandler T H_conc LeakPost) TermPost
+          ={E, Ms}=∗ Φ (.Int oldVal, self))) ⊢
+      WPi (embedLangStep tid
         (self.evalIntrinsicLang env (.AtomicFetchAndOp .Add)
           [(.Ptr (ptr.widen none), ptrTy), (.Int deltaVal, .Int int_ty)]
-          (.Int int_ty)).run Φ := by
+          (.Int int_ty)).run) @>
+        langH T SpawnOblig TermPost; Ms {{ Φ }} := by
   iintro ⟨%E, Hopen⟩
-  iapply (iwp_evalIntrinsic_atomicFetchAndOp_place H_conc TermPost self env .Add
+  iapply (iwp_evalIntrinsic_atomicFetchAndOp_place SpawnOblig TermPost tid self env .Add
     ptr ptrTy int_ty deltaVal size tyAlign atomicAlign hlay hab hmax hal Φ)
   iexists E
   imod Hopen with ⟨%oldVal, %hnew_rep, Hpts, Hclose⟩
@@ -1147,10 +1149,10 @@ theorem iwp_evalIntrinsic_atomicFetchAdd_place {T : Type} [Target T]
 
 /-- Specialized `place_pts`-level atomic fetch-sub WP rule (`AtomicFetchAndOp .Sub`). -/
 theorem iwp_evalIntrinsic_atomicFetchSub_place {T : Type} [Target T]
-    {hlc : HasLC} {GF : BundledGFunctors} [InvGS_gen hlc GF] [BasicMemGS T GF] [OutputGS GF]
-    (H_conc : iHandler (ConcSig (BasicMem T)) GF)
-    (TermPost : TerminationInfo → IProp GF)
-    {LeakPost : IProp GF}
+    {hlc : HasLC} {GF : BundledGFunctors}
+    [InvGS_gen hlc GF] [BasicMemGS T GF] [OutputGS GF] [ThreadStatusGS GF] [ParLockGS GF]
+    (SpawnOblig : ThreadId → Thread (BasicMem T) → IProp GF)
+    (TermPost : TerminationInfo → IProp GF) (tid : ThreadId) {Ms : CoPset}
     (self : Thread (BasicMem T)) (env : GlobalEnv (BasicMem T))
     (ptr : ThinPointer (BasicProvenance Unit)) (ptrTy : Ty)
     (int_ty : IntType) (deltaVal : Int)
@@ -1160,18 +1162,19 @@ theorem iwp_evalIntrinsic_atomicFetchSub_place {T : Type} [Target T]
     (hmax : ¬ (size > Target.maxAtomicSize T))
     (hal : atomicAlign.isAligned ptr.addr = true)
     (Φ : Value (BasicProvenance Unit) × Thread (BasicMem T) → IProp GF) :
-    iprop(∃ (E : CoPset), |={⊤, E}=>
+    iprop(∃ (E : CoPset), |={Ms, E}=>
       ∃ oldVal,
         ⌜int_ty.canRepresent (oldVal - deltaVal) = true⌝ ∗
         place_pts T env { ptr := ptr.widen none, aligned := true } (.own 1) (.Int oldVal) (.Int int_ty) ∗
         (place_pts T env { ptr := ptr.widen none, aligned := true } (.own 1) (.Int (oldVal - deltaVal)) (.Int int_ty)
-          ={E, ⊤}=∗ Φ (.Int oldVal, self))) ⊢
-      iwp_itree (lang_iHandler T H_conc LeakPost) TermPost
+          ={E, Ms}=∗ Φ (.Int oldVal, self))) ⊢
+      WPi (embedLangStep tid
         (self.evalIntrinsicLang env (.AtomicFetchAndOp .Sub)
           [(.Ptr (ptr.widen none), ptrTy), (.Int deltaVal, .Int int_ty)]
-          (.Int int_ty)).run Φ := by
+          (.Int int_ty)).run) @>
+        langH T SpawnOblig TermPost; Ms {{ Φ }} := by
   iintro ⟨%E, Hopen⟩
-  iapply (iwp_evalIntrinsic_atomicFetchAndOp_place H_conc TermPost self env .Sub
+  iapply (iwp_evalIntrinsic_atomicFetchAndOp_place SpawnOblig TermPost tid self env .Sub
     ptr ptrTy int_ty deltaVal size tyAlign atomicAlign hlay hab hmax hal Φ)
   iexists E
   imod Hopen with ⟨%oldVal, %hnew_rep, Hpts, Hclose⟩

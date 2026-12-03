@@ -629,6 +629,33 @@ private def placeholderTyForPointee (pi : PointeeInfo) : Ty :=
   placeholderTyForLayout pi.layout
 
 mutual
+  private def ensureGlobalClosureResolved? (T : Type) [Target T] (prog : Program)
+      (clientOracle : LayoutOracle) (activeAll activeDirect : List AdtKey) (b : PolyBundle)
+      (declId : Nat) (fuel : Nat) : Except String (PolyBundle × Bool) := do
+    match fuel with
+    | 0 => return (b, false)
+    | fuel' + 1 =>
+      let mut cur := b
+      let mut cyc := false
+      let mut seenG : List Nat := [declId]
+      let mut queueG : List Nat := [declId]
+      for _ in [0:cur.globals.size + 1] do
+        match queueG with
+        | [] => break
+        | gid :: rest =>
+          queueG := rest
+          if let some g := cur.globals.find? (·.id == gid) then
+            if g.bytes.isSome then
+              let (cur', _, c1) ← ensureTyResolved? T prog clientOracle activeAll activeDirect cur
+                { tyArgs := [], constArgs := [], traitArgs := [] } g.ty fuel'
+              cur := cur'; cyc := cyc || c1
+            for r in g.relocations do
+              if !seenG.contains r.globalId then
+                seenG := r.globalId :: seenG
+                queueG := r.globalId :: queueG
+      return (cur, cyc)
+  termination_by structural fuel
+
   private def ensureConstResolved? (T : Type) [Target T] (prog : Program)
       (clientOracle : LayoutOracle) (activeAll activeDirect : List AdtKey) (b : PolyBundle)
       (env : MonoEnv) (c : PolyConst) (fuel : Nat) : Except String (PolyBundle × Bool) :=
@@ -675,22 +702,31 @@ mutual
         for ca in cArgs do
           let (cur', c1) ← ensureConstResolved? T prog clientOracle activeAll activeDirect cur env ca fuel'
           cur := cur'; cyc := cyc || c1
-        let mut seenG : List Nat := [declId]
-        let mut queueG : List Nat := [declId]
-        for _ in [0:cur.globals.size + 1] do
-          match queueG with
-          | [] => break
-          | gid :: rest =>
-            queueG := rest
-            if let some g := cur.globals.find? (·.id == gid) then
-              if g.bytes.isSome then
-                let (cur', _, c1) ← ensureTyResolved? T prog clientOracle activeAll activeDirect cur
-                  { tyArgs := [], constArgs := [], traitArgs := [] } g.ty fuel'
-                cur := cur'; cyc := cyc || c1
-              for r in g.relocations do
-                if !seenG.contains r.globalId then
-                  seenG := r.globalId :: seenG
-                  queueG := r.globalId :: queueG
+        let (cur', c2) ← ensureGlobalClosureResolved? T prog clientOracle activeAll activeDirect cur declId fuel'
+        return (cur', cyc || c2)
+      | .TraitConst tr cid =>
+        let (cur0, cyc0) ← ensureTraitRefResolved? T prog clientOracle activeAll activeDirect b env tr fuel'
+        let mut cur := cur0
+        let mut cyc := cyc0
+        match ← resolveTraitRef? T cur env tr with
+        | .Impl implId implTys implConsts implTrs =>
+          let timpl ← findImpl? cur implId
+          if let some (_, gref) := timpl.consts.find? (fun p => p.1 == cid) then
+            let gEnv : MonoEnv := { tyArgs := implTys, constArgs := implConsts, traitArgs := implTrs }
+            for t in gref.typeArgs do
+              let (cur', _, c1) ← ensureTyResolved? T prog clientOracle activeAll activeDirect cur gEnv t fuel'
+              cur := cur'; cyc := cyc || c1
+            for ca in gref.constArgs do
+              let (cur', c1) ← ensureConstResolved? T prog clientOracle activeAll activeDirect cur gEnv ca fuel'
+              cur := cur'; cyc := cyc || c1
+            for gtr in gref.traitRefs do
+              let (cur', c1) ← ensureTraitRefResolved? T prog clientOracle activeAll activeDirect cur gEnv gtr fuel'
+              cur := cur'; cyc := cyc || c1
+            if let some g := cur.globals.find? (·.id == gref.declId) then
+              if !(g.bytes.isNone && g.name.startsWith "core::mem::SizedTypeProperties::") then
+                let (cur', c2) ← ensureGlobalClosureResolved? T prog clientOracle activeAll activeDirect cur gref.declId fuel'
+                cur := cur'; cyc := cyc || c2
+        | _ => pure ()
         return (cur, cyc)
       | .VTablePtr _ _ tArgs cArgs trArgs =>
         let mut cur := b
@@ -749,9 +785,9 @@ mutual
               { tyArgs := implTys, constArgs := implConsts, traitArgs := implTrs } parentId fuel'
             return (cur1, c0 || c1)
           | none => return (cur0, c0)
-        | .Builtin _ =>
+        | .Builtin _ _ =>
           match ← getTraitRef? cur0 base with
-          | .BuiltinOrAuto _ _ parents =>
+          | .BuiltinOrAuto _ _ parents _ _ =>
             match parents[cid]? with
             | some parentId =>
               let (cur1, c1) ← ensureTraitRefResolved? T prog clientOracle activeAll activeDirect cur0 env parentId fuel'
@@ -759,6 +795,54 @@ mutual
             | none => return (cur0, c0)
           | _ => return (cur0, c0)
         | _ => return (cur0, c0)
+      | .ItemClause base assocId cid _ =>
+        let (cur0, c0) ← ensureTraitRefResolved? T prog clientOracle activeAll activeDirect b env base fuel'
+        match ← resolveTraitRef? T cur0 env base with
+        | .Impl implId implTys implConsts implTrs =>
+          let timpl ← findImpl? cur0 implId
+          match timpl.typeClauses.find? (fun p => p.1 == assocId) with
+          | some (_, clauses) =>
+            match clauses[cid]? with
+            | some clauseId =>
+              let (cur1, c1) ← ensureTraitRefResolved? T prog clientOracle activeAll activeDirect cur0
+                { tyArgs := implTys, constArgs := implConsts, traitArgs := implTrs } clauseId fuel'
+              return (cur1, c0 || c1)
+            | none => return (cur0, c0)
+          | none => return (cur0, c0)
+        | _ => return (cur0, c0)
+      | .BuiltinOrAuto _ isNoop parentRefs assocTypes pointeeSelfTy? =>
+        if isNoop then
+          return (b, false)
+        let mut cur := b
+        let mut cyc := false
+        for pr in parentRefs do
+          match ensureTraitRefResolved? T prog clientOracle activeAll activeDirect cur env pr fuel' with
+          | .ok (cur', c1) => cur := cur'; cyc := cyc || c1
+          | .error _ => pure ()
+        for (_, pty) in assocTypes do
+          match ensureTyResolved? T prog clientOracle activeAll activeDirect cur env pty fuel' with
+          | .ok (cur', _, c1) => cur := cur'; cyc := cyc || c1
+          | .error _ =>
+            match ensurePointeeResolved? T prog clientOracle activeAll [] cur env pty fuel' with
+            | .ok (cur', c1) => cur := cur'; cyc := cyc || c1
+            | .error _ => pure ()
+        if let some sTy := pointeeSelfTy? then
+          match ensurePointeeResolved? T prog clientOracle activeAll [] cur env sTy fuel' with
+          | .ok (cur', c1) => cur := cur'; cyc := cyc || c1
+          | .error _ => pure ()
+        return (cur, cyc)
+      | .Dyn _ tArgs cArgs =>
+        let mut cur := b
+        let mut cyc := false
+        for t in tArgs do
+          match ensurePointeeResolved? T prog clientOracle activeAll [] cur env t fuel' with
+          | .ok (cur', c1) => cur := cur'; cyc := cyc || c1
+          | .error _ => pure ()
+        for ca in cArgs do
+          match ensureConstResolved? T prog clientOracle activeAll activeDirect cur env ca fuel' with
+          | .ok (cur', c1) => cur := cur'; cyc := cyc || c1
+          | .error _ => pure ()
+        return (cur, cyc)
       | _ => return (b, false)
   termination_by structural fuel
 
@@ -894,9 +978,13 @@ mutual
         let (cur', c2) ← ensurePointeeResolved? T prog clientOracle activeAll [] cur env pt fuel'
         let r ← resolvePoly? T cur' env id
         return (cur', r, cyc || c2)
-      | .RawPtr _ | .PtrMetadata _ =>
-        let r ← resolvePoly? T b env id
-        return (b, r, false)
+      | .RawPtr pt | .PtrMetadata pt =>
+        match resolvePoly? T b env id with
+        | .ok r => return (b, r, false)
+        | .error _ =>
+          let (cur, cyc) ← ensurePointeeResolved? T prog clientOracle activeAll [] b env pt fuel'
+          let r ← resolvePoly? T cur env id
+          return (cur, r, cyc)
       | .Array elem count =>
         let (b1, _, c1) ← ensureTyResolved? T prog clientOracle activeAll activeDirect b env elem fuel'
         let (b2, c2) ← ensureConstResolved? T prog clientOracle activeAll activeDirect b1 env count fuel'
@@ -927,6 +1015,22 @@ mutual
           }
           let (cur', r, c1) ← ensureTyResolved? T prog clientOracle activeAll activeDirect cur subEnv assocPolyTy fuel'
           return (cur', r, cyc || c1)
+        | .Builtin _ assocTypes =>
+          match assocTypes.find? (fun p => p.1 == assocId) with
+          | some (_, r) => return (cur, r, cyc)
+          | none =>
+            match ← getTraitRef? cur trId with
+            | .BuiltinOrAuto _ false _ polyAssocs _ =>
+              match polyAssocs.find? (fun p => p.1 == assocId) with
+              | some (_, assocPolyTy) =>
+                let (cur', r, c1) ← ensureTyResolved? T prog clientOracle activeAll activeDirect cur env assocPolyTy fuel'
+                return (cur', r, cyc || c1)
+              | none =>
+                let r ← resolvePoly? T cur env id (cyc && !activeAll.isEmpty)
+                return (cur, r, cyc)
+            | _ =>
+              let r ← resolvePoly? T cur env id (cyc && !activeAll.isEmpty)
+              return (cur, r, cyc)
         | _ =>
           let r ← resolvePoly? T cur env id (cyc && !activeAll.isEmpty)
           return (cur, r, cyc)
@@ -1221,6 +1325,135 @@ mutual
 end
 
 mutual
+  private def collectConstVTables (c : PolyConst) : List PolyConst :=
+    match c with
+    | .VTablePtr _ _ _ cArgs _ => c :: collectConstListVTables cArgs
+    | .TraitVTablePtr _ _ => [c]
+    | .FnPtr _ _ cArgs _ | .TraitFnPtr _ _ _ cArgs _ | .GlobalRef _ _ cArgs =>
+      collectConstListVTables cArgs
+    | _ => []
+  termination_by structural c
+
+  private def collectConstListVTables (cs : List PolyConst) : List PolyConst :=
+    match cs with
+    | [] => []
+    | c :: rest => collectConstVTables c ++ collectConstListVTables rest
+  termination_by structural cs
+end
+
+mutual
+  private def collectPlaceVTables (p : PolyPlaceExpr) : List PolyConst :=
+    match p with
+    | .Local _ => []
+    | .Global _ _ cArgs => collectConstListVTables cArgs
+    | .Deref op _ => collectValueVTables op
+    | .Field root _ | .Downcast root _ _ => collectPlaceVTables root
+    | .Index root idx => collectPlaceVTables root ++ collectValueVTables idx
+  termination_by structural p
+
+  private def collectValueListVTables (vs : List PolyValueExpr) : List PolyConst :=
+    match vs with
+    | [] => []
+    | v :: rest => collectValueVTables v ++ collectValueListVTables rest
+  termination_by structural vs
+
+  private def collectValueVTables (v : PolyValueExpr) : List PolyConst :=
+    match v with
+    | .Constant c _ => collectConstVTables c
+    | .Tuple elems _ => collectValueListVTables elems
+    | .Repeat val count _ => collectValueVTables val ++ collectConstVTables count
+    | .Union _ expr _ | .Variant _ _ expr _ => collectValueVTables expr
+    | .GetDiscriminant p | .Load p | .AddrOf p _ => collectPlaceVTables p
+    | .UnOp _ operand => collectValueVTables operand
+    | .BinOp _ l r => collectValueVTables l ++ collectValueVTables r
+    | .SizeOf _ | .AlignOf _ => []
+  termination_by structural v
+end
+
+private def collectBlockVTables (blk : PolyBasicBlock) : List PolyConst :=
+  let fromStmts := blk.statements.foldl (fun acc s =>
+    match s with
+    | .Assign d src => acc ++ collectPlaceVTables d ++ collectValueVTables src
+    | .PlaceMention p | .SetDiscriminant p _ _ | .Validate p _ | .Deinit p =>
+      acc ++ collectPlaceVTables p
+    | .StorageLive _ | .StorageDead _ => acc) []
+  let fromArg (a : PolyArgumentExpr) : List PolyConst :=
+    match a with
+    | .ByValue v => collectValueVTables v
+    | .InPlace p => collectPlaceVTables p
+  let fromTerm := match blk.terminator with
+    | .Switch val _ _ | .StartUnwind val _ => collectValueVTables val
+    | .Intrinsic _ args ret _ =>
+      args.foldl (fun acc a => acc ++ collectValueVTables a) [] ++ collectPlaceVTables ret
+    | .Call _ _ args ret _ _ | .CallIndirect _ _ args ret _ _ =>
+      args.foldl (fun acc a => acc ++ fromArg a) [] ++ collectPlaceVTables ret
+    | _ => []
+  fromStmts ++ fromTerm
+
+private def ensureCalleeResolved? (T : Type) [Target T] (prog : Program)
+    (clientOracle : LayoutOracle) (b : PolyBundle) (env : MonoEnv)
+    (callee : PolyCallee) : Except String PolyBundle := do
+  let mut cur := b
+  match callee with
+  | .Fun fr =>
+    for t in fr.typeArgs do cur := (← ensureTyResolved? T prog clientOracle [] [] cur env t).1
+    for c in fr.constArgs do cur := (← ensureConstResolved? T prog clientOracle [] [] cur env c 64).1
+    for tr in fr.traitRefs do cur := (← ensureTraitRefResolved? T prog clientOracle [] [] cur env tr 64).1
+  | .Trait trId methodId tArgs cArgs trArgs =>
+    cur := (← ensureTraitRefResolved? T prog clientOracle [] [] cur env trId 64).1
+    for t in tArgs do cur := (← ensureTyResolved? T prog clientOracle [] [] cur env t).1
+    for c in cArgs do cur := (← ensureConstResolved? T prog clientOracle [] [] cur env c 64).1
+    for tr in trArgs do cur := (← ensureTraitRefResolved? T prog clientOracle [] [] cur env tr 64).1
+    match ← resolveTraitRef? T cur env trId with
+    | .Impl implId implTys implConsts implTrs =>
+      let timpl ← findImpl? cur implId
+      if let some (_, methodFun) := timpl.methods.find? (fun p => p.1 == methodId) then
+        let rCallTys ← tArgs.mapM (resolvePoly? T cur env)
+        let mCallConsts ← cArgs.mapM (resolveConstInt? T cur env)
+        let mCallTrs ← trArgs.mapM (resolveTraitRef? T cur env)
+        let combinedEnv : MonoEnv := {
+          tyArgs := implTys ++ rCallTys
+          constArgs := implConsts ++ mCallConsts
+          traitArgs := implTrs ++ mCallTrs
+        }
+        for t in methodFun.typeArgs do
+          cur := (← ensureTyResolved? T prog clientOracle [] [] cur combinedEnv t).1
+        for c in methodFun.constArgs do
+          cur := (← ensureConstResolved? T prog clientOracle [] [] cur combinedEnv c 64).1
+        for tr in methodFun.traitRefs do
+          cur := (← ensureTraitRefResolved? T prog clientOracle [] [] cur combinedEnv tr 64).1
+    | _ => pure ()
+  | .TraitConstInit trId cid =>
+    cur := (← ensureTraitRefResolved? T prog clientOracle [] [] cur env trId 64).1
+    match ← resolveTraitRef? T cur env trId with
+    | .Impl implId implTys implConsts implTrs =>
+      let timpl ← findImpl? cur implId
+      if let some (_, gref) := timpl.consts.find? (fun p => p.1 == cid) then
+        let implEnv : MonoEnv := { tyArgs := implTys, constArgs := implConsts, traitArgs := implTrs }
+        for t in gref.typeArgs do
+          cur := (← ensureTyResolved? T prog clientOracle [] [] cur implEnv t).1
+        for c in gref.constArgs do
+          cur := (← ensureConstResolved? T prog clientOracle [] [] cur implEnv c 64).1
+        for tr in gref.traitRefs do
+          cur := (← ensureTraitRefResolved? T prog clientOracle [] [] cur implEnv tr 64).1
+        if let some g := cur.globals.find? (·.id == gref.declId) then
+          if g.initFun?.isSome then
+            let gTys ← gref.typeArgs.mapM (resolvePoly? T cur implEnv)
+            let gConsts ← gref.constArgs.mapM (resolveConstInt? T cur implEnv)
+            let gTrs ← gref.traitRefs.mapM (resolveTraitRef? T cur implEnv)
+            let gEnv : MonoEnv := { tyArgs := gTys, constArgs := gConsts, traitArgs := gTrs }
+            for t in g.initTypeArgs do
+              cur := (← ensureTyResolved? T prog clientOracle [] [] cur gEnv t).1
+            for c in g.initConstArgs do
+              cur := (← ensureConstResolved? T prog clientOracle [] [] cur gEnv c 64).1
+            for tr in g.initTraitRefs do
+              cur := (← ensureTraitRefResolved? T prog clientOracle [] [] cur gEnv tr 64).1
+          else if g.bytes.isSome then
+            cur := (← ensureGlobalClosureResolved? T prog clientOracle [] [] cur g.id 64).1
+    | _ => pure ()
+  return cur
+
+mutual
   private def collectPlaceCallees (p : PolyPlaceExpr) : List PolyCallee :=
     match p with
     | .Local _ => []
@@ -1350,16 +1583,7 @@ def completeBundleOracle? (T : Type) [Target T] (bundle : PolyBundle)
         for a in args do cur ← ensureValueResolved? T traitsProg clientOracle cur env a
         cur ← ensurePlaceResolved? T traitsProg clientOracle cur env ret
       | .Call callee _ args ret _ _ =>
-        match callee with
-        | .Fun fr =>
-          for t in fr.typeArgs do cur := (← ensureTyResolved? T traitsProg clientOracle [] [] cur env t).1
-          for c in fr.constArgs do cur := (← ensureConstResolved? T traitsProg clientOracle [] [] cur env c 64).1
-          for tr in fr.traitRefs do cur := (← ensureTraitRefResolved? T traitsProg clientOracle [] [] cur env tr 64).1
-        | .Trait trId _ tArgs cArgs trArgs =>
-          cur := (← ensureTraitRefResolved? T traitsProg clientOracle [] [] cur env trId 64).1
-          for t in tArgs do cur := (← ensureTyResolved? T traitsProg clientOracle [] [] cur env t).1
-          for c in cArgs do cur := (← ensureConstResolved? T traitsProg clientOracle [] [] cur env c 64).1
-          for tr in trArgs do cur := (← ensureTraitRefResolved? T traitsProg clientOracle [] [] cur env tr 64).1
+        cur ← ensureCalleeResolved? T traitsProg clientOracle cur env callee
         for a in args do
           match a with
           | .ByValue v => cur ← ensureValueResolved? T traitsProg clientOracle cur env v
@@ -1374,10 +1598,35 @@ def completeBundleOracle? (T : Type) [Target T] (bundle : PolyBundle)
         cur ← ensurePlaceResolved? T traitsProg clientOracle cur env ret
       | _ => pure ()
       for callee in collectBlockCallees blk do
+        cur ← ensureCalleeResolved? T traitsProg clientOracle cur env callee
         if let some nextKey ← resolveCalleeKey? T cur env callee then
           if !visited.any (· == nextKey) then
             visited := visited ++ [nextKey]
             worklist := worklist ++ [nextKey]
+      for vtConst in collectBlockVTables blk do
+        cur := (← ensureConstResolved? T traitsProg clientOracle [] [] cur env vtConst 64).1
+        let vtTarget? : Option (Nat × MonoEnv) ← match vtConst with
+          | .VTablePtr globalId _ tArgs cArgs trArgs =>
+            let rTys ← tArgs.mapM (resolvePoly? T cur env)
+            let mConsts ← cArgs.mapM (resolveConstInt? T cur env)
+            let rTrs ← trArgs.mapM (resolveTraitRef? T cur env)
+            pure (some (globalId, { tyArgs := rTys, constArgs := mConsts, traitArgs := rTrs }))
+          | .TraitVTablePtr trId _ =>
+            match ← resolveTraitRef? T cur env trId with
+            | .Impl implId implTys implConsts implTrs =>
+              let timpl ← findImpl? cur implId
+              pure (timpl.vtableGlobalId.map (·, { tyArgs := implTys, constArgs := implConsts, traitArgs := implTrs }))
+            | _ => pure none
+          | _ => pure none
+        if let some (vtGid, vtEnv) := vtTarget? then
+          if let some vt := cur.vtables.find? (·.id == vtGid) then
+            cur := (← ensureTyResolved? T traitsProg clientOracle [] [] cur vtEnv vt.selfTy).1
+            for (_, mFun) in vt.methods do
+              cur ← ensureCalleeResolved? T traitsProg clientOracle cur vtEnv (.Fun mFun)
+              if let some nextKey ← resolveCalleeKey? T cur vtEnv (.Fun mFun) then
+                if !visited.any (· == nextKey) then
+                  visited := visited ++ [nextKey]
+                  worklist := worklist ++ [nextKey]
   if !worklist.isEmpty then
     throw s!"completeBundleOracle? exceeded fuel {fuel}"
   return cur
