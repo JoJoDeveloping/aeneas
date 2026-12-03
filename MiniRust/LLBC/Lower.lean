@@ -96,6 +96,13 @@ private def isNonNullTy (krate : Crate) : Ty → Bool
   | .Adt ref => isNonNullRef krate ref
   | _ => false
 
+private def isLoweredBoxTy (krate : Crate) : Ty → Bool
+  | .Adt ref =>
+    let isBox := ref.builtin == some .Box ||
+      ((getTypeDecl? krate ref.id).map TypeDecl.isBox |>.getD false)
+    isBox && ref.generics.types.head?.isSome
+  | _ => false
+
 /-! ## Lowering Types, TraitRefs, Constants, and Callees -/
 
 mutual
@@ -271,9 +278,17 @@ mutual
       | .Deref =>
         let pointeeTy ← lowerPolyTy krate ptrSize p.ty
         return .Deref (.Load baseExpr) pointeeTy
-      | .Field none 0 =>
-        if isNonNullTy krate base.ty then return baseExpr else return .Field baseExpr 0
-      | .Field none fid => return .Field baseExpr fid
+      | .Field none fid =>
+        if fid == 0 && isNonNullTy krate base.ty then
+          return baseExpr
+        else if (fid == 0 || fid == 1) && isLoweredBoxTy krate base.ty then
+          let basePt ← lowerPolyTy krate ptrSize base.ty
+          let basePtrTy ← internPolyTy (.RawPtr basePt)
+          let fieldTy ← lowerPolyTy krate ptrSize p.ty
+          let fieldPtrTy ← internPolyTy (.RawPtr fieldTy)
+          return .Deref (.UnOp (.Cast (.Transmute fieldPtrTy)) (.UnOp .GetThinPointer (.AddrOf baseExpr basePtrTy))) fieldTy
+        else
+          return .Field baseExpr fid
       | .Field (some vid) fid =>
         let adtId ← match base.ty with
           | .Adt ref => pure ref.id
@@ -377,13 +392,6 @@ mutual
         let tyId ← lowerPolyTy krate ptrSize c.ty
         return .Constant pc tyId
 end
-
-private def isLoweredBoxTy (krate : Crate) : Ty → Bool
-  | .Adt ref =>
-    let isBox := ref.builtin == some .Box ||
-      ((getTypeDecl? krate ref.id).map TypeDecl.isBox |>.getD false)
-    isBox && ref.generics.types.head?.isSome
-  | _ => false
 
 private def unwrapConstCast : ConstExpr → ConstExpr
   | { kind := .Cast inner, .. } => unwrapConstCast inner
@@ -588,16 +596,23 @@ private def lowerRvalue (krate : Crate) (ptrSize : Nat) (rval : Rvalue) (destTy 
       | .Ge => pure (.Rel .Ge)
       | .Cmp => pure (.Rel .Cmp)
       | .Offset => throw "unsupported BinOp::Offset (unscaled raw pointer offset)"
-    if lty == .Scalar .Char then
-      match pop with
-      | .Rel _ =>
-        let u32Ty ← internPolyTy (.Int { signed := .Unsigned, size := Specr.Size.fromBytesConst 4 })
-        let l' : PolyValueExpr := .UnOp (.Cast (.Transmute u32Ty)) l
-        let r' : PolyValueExpr := .UnOp (.Cast (.Transmute u32Ty)) r
-        return .BinOp pop l' r'
-      | _ => return .BinOp pop l r
-    else
-      return .BinOp pop l r
+    let binExpr ←
+      if lty == .Scalar .Char then
+        match pop with
+        | .Rel _ =>
+          let u32Ty ← internPolyTy (.Int { signed := .Unsigned, size := Specr.Size.fromBytesConst 4 })
+          let l' : PolyValueExpr := .UnOp (.Cast (.Transmute u32Ty)) l
+          let r' : PolyValueExpr := .UnOp (.Cast (.Transmute u32Ty)) r
+          pure (PolyValueExpr.BinOp pop l' r')
+        | _ => pure (PolyValueExpr.BinOp pop l r)
+      else
+        pure (PolyValueExpr.BinOp pop l r)
+    match pop, destTy with
+    | .Rel .Cmp, .Scalar (.Integer _) => return binExpr
+    | .Rel .Cmp, _ =>
+      let ordTy ← lowerPolyTy krate ptrSize destTy
+      return .UnOp (.Cast (.Transmute ordTy)) binExpr
+    | _, _ => return binExpr
   | .NullaryOp nop ty =>
     match nop with
     | .SizeOf => return .SizeOf (← lowerPolyTy krate ptrSize ty)
@@ -814,6 +829,11 @@ private def recognizeSynth (fd : FunDecl) : Option SynthKind :=
     | some "saturating_add" => some (.saturating true)
     | some "saturating_sub" => some (.saturating false)
     | some "type_name" => some .emptyStr
+    | some "atomic_load" => some (.intrinsic .AtomicLoad)
+    | some "atomic_store" => some (.intrinsic .AtomicStore)
+    | some "atomic_xadd" => some (.intrinsic (.AtomicFetchAndOp .Add))
+    | some "atomic_xsub" => some (.intrinsic (.AtomicFetchAndOp .Sub))
+    | some "atomic_fence" | some "atomic_singlethreadfence" => some .noopUnit
     | _ => none
 
 private def synthesizeFunction (krate : Crate) (ptrSize : Nat) (fd : FunDecl) (sk : SynthKind) :
@@ -1060,7 +1080,8 @@ private def synthesizeFunction (krate : Crate) (ptrSize : Nat) (fd : FunDecl) (s
           (.Load (.Local allocDestLoc)) (.Load (.Local iLoc))
         let srcPtr := PolyValueExpr.BinOp (.PtrOffset false)
           oldPtrExpr (.Load (.Local iLoc))
-        let copyStmt := PolyStatement.Assign (.Deref dstPtr u8Ty) (.Load (.Deref srcPtr u8Ty))
+        let rawByteTy ← internPolyTy .RawByte
+        let copyStmt := PolyStatement.Assign (.Deref dstPtr rawByteTy) (.Load (.Deref srcPtr rawByteTy))
         let incStmt := PolyStatement.Assign (.Local iLoc)
           (.BinOp (.Int .Add) (.Load (.Local iLoc)) (.Constant (.Int 1 usizeIntTy) usizeTy))
         blocks := [
@@ -3065,7 +3086,13 @@ def auditLlbcCrateWithBundle (T : Type) [Target T] (krate : Crate)
     if isLoc then
       localFunIds := localFunIds.insert pf.id
   let monoAudit : MiniRust.Poly.MonoRootAuditReport :=
-    if runMonoAudit then MiniRust.Poly.auditMonoRoots T curBundle localFunIds else {}
+    if runMonoAudit then
+      MiniRust.Poly.auditMonoRoots T curBundle localFunIds
+        (completeOracle? := fun b rootId =>
+          match MiniRust.Poly.completeBundleOracle? T { b with startFn := some rootId } with
+          | .ok b' => some { b' with startFn := b.startFn }
+          | .error _ => none)
+    else {}
 
   let layoutsOnlyOk :=
     adtErrors.isEmpty && traitImplErrors.isEmpty && globalErrors.isEmpty &&

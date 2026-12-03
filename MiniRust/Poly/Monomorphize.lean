@@ -25,6 +25,9 @@ def neverTy : Ty :=
   .Enum SpecMap.empty { signed := .Unsigned, size := Size.fromBytesConst 1 }
     .Invalid Size.ZERO Align.ONE
 
+def rawByteTy : Ty :=
+  .Union [] [(Size.ZERO, Size.fromBytesConst 1)] (Size.fromBytesConst 1) Align.ONE
+
 private def getPolyTy? (bundle : PolyBundle) (id : PolyTyId) : Except String PolyTyDef :=
   if h : id < bundle.polyTypes.size then return bundle.polyTypes[id]
   else throw s!"invalid PolyTyId {id}"
@@ -367,7 +370,7 @@ mutual
               | none => throw s!"UnsafeCell (#{declId}) missing type arg for pointer metadata"
             else
               throw s!"cannot determine pointer metadata for opaque Adt {adt.name} (#{declId})"
-      | .Int _ | .Bool | .Char | .Ref _ _ | .Box _ _ | .RawPtr _ | .FnDef | .FnPtr
+      | .Int _ | .Bool | .Char | .RawByte | .Ref _ _ | .Box _ _ | .RawPtr _ | .FnDef | .FnPtr
       | .Never | .Array _ _ | .PtrMetadata _ => return .None
       | .Unsupported msg => throw s!"cannot determine pointer metadata for unsupported PolyTy: {msg}"
   termination_by structural fuel
@@ -391,6 +394,7 @@ mutual
       | .Int it => scalarResolved? T (.Int it)
       | .Bool => scalarResolved? T .Bool
       | .Char => scalarResolved? T IntType.charType
+      | .RawByte => scalarResolved? T rawByteTy
       | .Ref mutbl pointee =>
         let pi ← resolvePointee? T bundle env pointee fuel'
         scalarResolved? T (.Ptr (.Ref mutbl pi))
@@ -1587,8 +1591,11 @@ private def checkDeltaWf? (T : Type) [Target T] (candProg : Program)
     accumulated `Program`, followed by a final TCB `Program.checkWf` on the full program. -/
 def auditMonoRoots (T : Type) [Target T] (bundle : PolyBundle)
     (localFunIds : Std.HashSet Nat)
-    (perRootFuel : Nat := 256) (maxRoots : Nat := 2000) : MonoRootAuditReport :=
+    (perRootFuel : Nat := 4000) (maxRoots : Nat := 5000)
+    (completeOracle? : PolyBundle → Nat → Option PolyBundle := fun _ _ => none) :
+    MonoRootAuditReport :=
   Id.run do
+    let mut curBundle := bundle
     let traitsMap := buildTraitsMap bundle
     let mut funMap : Std.HashMap Nat PolyFunction := {}
     for pf in bundle.functions do
@@ -1635,124 +1642,135 @@ def auditMonoRoots (T : Type) [Target T] (bundle : PolyBundle)
         rootsWfOk := rootsWfOk + 1
         continue
 
-      let rootFnName : FnName := ⟨mkName goodNextFnId⟩
-      let mut st : MonoState := {
-        worklist := [(rootKey, rootFnName)]
-        assigned := (rootKey, rootFnName) :: goodAssigned
-        assignedByFun := goodAssignedByFun.insert pf.id ((rootKey, rootFnName) :: goodAssignedByFun.getD pf.id [])
-        functions := SpecMap.empty
-        nextFnId := goodNextFnId + 1
-        usedGlobals := []
-        vtableAssigned := goodVtableAssigned
-        vtables := goodVtables
-        nextVTableId := goodNextVTableId
-        dynTrampolines := goodDynTrampolines
-        staticGlobalGetters := goodStaticGlobalGetters
-        nextPromotedGlobalId := goodNextPromotedGlobalId
-      }
-      let mut deltaFns : List (FnName × Function) := []
-      let mut monoErr? : Option String := none
-
-      for _ in [0:perRootFuel] do
-        match st.worklist with
-        | [] => break
-        | (key, fname) :: rest =>
-          st := { st with worklist := rest }
-          if (goodAssignedByFun.getD key.funId []).any (fun p => p.1 == key) then
-            continue
-          if let some (_, cachedErr) := (failedKeys.getD key.funId []).find? (fun p => p.1 == key) then
-            monoErr? := some cachedErr
-            break
-          let some pfun := funMap.get? key.funId
-            | let err := s!"missing PolyFunction {key.funId}"
-              failedKeys := failedKeys.insert key.funId ((key, err) :: failedKeys.getD key.funId [])
-              monoErr? := some err
-              break
-          match instantiatePolyFunction? T bundle pfun key st with
-          | .ok (fn, st') =>
-            st := st'
-            deltaFns := (fname, fn) :: deltaFns
-          | .error err =>
-            failedKeys := failedKeys.insert key.funId ((key, err) :: failedKeys.getD key.funId [])
-            monoErr? := some err
-            break
-
-      if monoErr?.isNone && !st.worklist.isEmpty then
-        monoErr? := some s!"monomorphize exceeded per-root fuel {perRootFuel}"
-
-      let mut deltaGlobals : List (GlobalName × Global) := []
-      let mut deltaGlobalIds : List Nat := []
-      if monoErr?.isNone then
-        let mut gQueue : List Nat := st.usedGlobals.filter (fun gid => !goodGlobalIds.contains gid)
-        let mut seenNew : Std.HashSet Nat := {}
-        for gid in gQueue do
-          seenNew := seenNew.insert gid
-        let mut newGlobalsToCheck : List PolyGlobalDecl := []
-        for _ in [0:bundle.globals.size + 1] do
-          match gQueue with
-          | [] => break
-          | gid :: rest =>
-            gQueue := rest
-            let some g := globalMap.get? gid
-              | monoErr? := some s!"missing global {gid}"
-                break
-            newGlobalsToCheck := g :: newGlobalsToCheck
-            for r in g.relocations do
-              if !goodGlobalIds.contains r.globalId && !seenNew.contains r.globalId then
-                seenNew := seenNew.insert r.globalId
-                gQueue := r.globalId :: gQueue
-        if monoErr?.isNone then
-          for g in newGlobalsToCheck do
-            match materializeGlobal? T bundle g true with
-            | .ok (some mg) =>
-              deltaGlobals := (⟨mkName g.id⟩, mg) :: deltaGlobals
-              deltaGlobalIds := g.id :: deltaGlobalIds
-            | .ok none =>
-              monoErr? := some s!"missing bytes for global `{g.name}` (#{g.id})"
-              break
-            | .error err =>
-              monoErr? := some err
-              break
-        if monoErr?.isNone then
-          deltaGlobals := st.promotedGlobals ++ deltaGlobals
-
-      if let some err := monoErr? then
-        if err.startsWith "missing PolyFunction " then
-          rootsBodylessCallee := rootsBodylessCallee + 1
-        else
-          rootsMonoErr := rootsMonoErr + 1
-        monoErrors := monoErrors.push { itemName := pf.name, message := err }
-      else
-        rootsMonomorphized := rootsMonomorphized + 1
-        let allDeltaFns := st.functions.entries ++ deltaFns
-        let candFunctions := allDeltaFns.foldl (fun m (k, v) => (m.insert k v).2) goodFunctions
-        let candGlobals := deltaGlobals.foldl (fun m (k, v) => (m.insert k v).2) goodGlobals
-        let candProg : Program := {
-          functions := (candFunctions.insert dummyStartName dummyStartFn).2
-          start := dummyStartName
-          globals := candGlobals
-          traits := traitsMap
-          vtables := st.vtables
+      let mut completedThisRoot := false
+      for _ in [0:2] do
+        let rootFnName : FnName := ⟨mkName goodNextFnId⟩
+        let mut st : MonoState := {
+          worklist := [(rootKey, rootFnName)]
+          assigned := (rootKey, rootFnName) :: goodAssigned
+          assignedByFun := goodAssignedByFun.insert pf.id ((rootKey, rootFnName) :: goodAssignedByFun.getD pf.id [])
+          functions := SpecMap.empty
+          nextFnId := goodNextFnId + 1
+          usedGlobals := []
+          vtableAssigned := goodVtableAssigned
+          vtables := goodVtables
+          nextVTableId := goodNextVTableId
+          dynTrampolines := goodDynTrampolines
+          staticGlobalGetters := goodStaticGlobalGetters
+          nextPromotedGlobalId := goodNextPromotedGlobalId
         }
-        match checkDeltaWf? T candProg allDeltaFns deltaGlobals goodNextVTableId st.nextVTableId with
-        | .ok () =>
-          goodFunctions := candFunctions
-          goodGlobals := candGlobals
-          for gid in deltaGlobalIds do
-            goodGlobalIds := goodGlobalIds.insert gid
-          goodVtables := st.vtables
-          goodAssigned := st.assigned
-          goodAssignedByFun := st.assignedByFun
-          goodVtableAssigned := st.vtableAssigned
-          goodDynTrampolines := st.dynTrampolines
-          goodStaticGlobalGetters := st.staticGlobalGetters
-          goodNextFnId := st.nextFnId
-          goodNextVTableId := st.nextVTableId
-          goodNextPromotedGlobalId := st.nextPromotedGlobalId
-          rootsWfOk := rootsWfOk + 1
-        | .error wfErr =>
-          rootsWfErr := rootsWfErr + 1
-          wfErrors := wfErrors.push { itemName := pf.name, message := wfErr }
+        let mut deltaFns : List (FnName × Function) := []
+        let mut monoErr? : Option String := none
+
+        for _ in [0:perRootFuel] do
+          match st.worklist with
+          | [] => break
+          | (key, fname) :: rest =>
+            st := { st with worklist := rest }
+            if (goodAssignedByFun.getD key.funId []).any (fun p => p.1 == key) then
+              continue
+            if let some (_, cachedErr) := (failedKeys.getD key.funId []).find? (fun p => p.1 == key) then
+              monoErr? := some cachedErr
+              break
+            let some pfun := funMap.get? key.funId
+              | let err := s!"missing PolyFunction {key.funId}"
+                failedKeys := failedKeys.insert key.funId ((key, err) :: failedKeys.getD key.funId [])
+                monoErr? := some err
+                break
+            match instantiatePolyFunction? T curBundle pfun key st with
+            | .ok (fn, st') =>
+              st := st'
+              deltaFns := (fname, fn) :: deltaFns
+            | .error err =>
+              if !(!completedThisRoot && err.startsWith "LayoutOracle missing") then
+                failedKeys := failedKeys.insert key.funId ((key, err) :: failedKeys.getD key.funId [])
+              monoErr? := some err
+              break
+
+        if monoErr?.isNone && !st.worklist.isEmpty then
+          monoErr? := some s!"monomorphize exceeded per-root fuel {perRootFuel}"
+
+        let mut deltaGlobals : List (GlobalName × Global) := []
+        let mut deltaGlobalIds : List Nat := []
+        if monoErr?.isNone then
+          let mut gQueue : List Nat := st.usedGlobals.filter (fun gid => !goodGlobalIds.contains gid)
+          let mut seenNew : Std.HashSet Nat := {}
+          for gid in gQueue do
+            seenNew := seenNew.insert gid
+          let mut newGlobalsToCheck : List PolyGlobalDecl := []
+          for _ in [0:curBundle.globals.size + 1] do
+            match gQueue with
+            | [] => break
+            | gid :: rest =>
+              gQueue := rest
+              let some g := globalMap.get? gid
+                | monoErr? := some s!"missing global {gid}"
+                  break
+              newGlobalsToCheck := g :: newGlobalsToCheck
+              for r in g.relocations do
+                if !goodGlobalIds.contains r.globalId && !seenNew.contains r.globalId then
+                  seenNew := seenNew.insert r.globalId
+                  gQueue := r.globalId :: gQueue
+          if monoErr?.isNone then
+            for g in newGlobalsToCheck do
+              match materializeGlobal? T curBundle g true with
+              | .ok (some mg) =>
+                deltaGlobals := (⟨mkName g.id⟩, mg) :: deltaGlobals
+                deltaGlobalIds := g.id :: deltaGlobalIds
+              | .ok none =>
+                monoErr? := some s!"missing bytes for global `{g.name}` (#{g.id})"
+                break
+              | .error err =>
+                monoErr? := some err
+                break
+          if monoErr?.isNone then
+            deltaGlobals := st.promotedGlobals ++ deltaGlobals
+
+        if let some err := monoErr? then
+          if !completedThisRoot && err.startsWith "LayoutOracle missing" then
+            if let some b' := completeOracle? curBundle pf.id then
+              curBundle := b'
+              failedKeys := {}
+              completedThisRoot := true
+              continue
+          if err.startsWith "missing PolyFunction " then
+            rootsBodylessCallee := rootsBodylessCallee + 1
+          else
+            rootsMonoErr := rootsMonoErr + 1
+          monoErrors := monoErrors.push { itemName := pf.name, message := err }
+          break
+        else
+          rootsMonomorphized := rootsMonomorphized + 1
+          let allDeltaFns := st.functions.entries ++ deltaFns
+          let candFunctions := allDeltaFns.foldl (fun m (k, v) => (m.insert k v).2) goodFunctions
+          let candGlobals := deltaGlobals.foldl (fun m (k, v) => (m.insert k v).2) goodGlobals
+          let candProg : Program := {
+            functions := (candFunctions.insert dummyStartName dummyStartFn).2
+            start := dummyStartName
+            globals := candGlobals
+            traits := traitsMap
+            vtables := st.vtables
+          }
+          match checkDeltaWf? T candProg allDeltaFns deltaGlobals goodNextVTableId st.nextVTableId with
+          | .ok () =>
+            goodFunctions := candFunctions
+            goodGlobals := candGlobals
+            for gid in deltaGlobalIds do
+              goodGlobalIds := goodGlobalIds.insert gid
+            goodVtables := st.vtables
+            goodAssigned := st.assigned
+            goodAssignedByFun := st.assignedByFun
+            goodVtableAssigned := st.vtableAssigned
+            goodDynTrampolines := st.dynTrampolines
+            goodStaticGlobalGetters := st.staticGlobalGetters
+            goodNextFnId := st.nextFnId
+            goodNextVTableId := st.nextVTableId
+            goodNextPromotedGlobalId := st.nextPromotedGlobalId
+            rootsWfOk := rootsWfOk + 1
+          | .error wfErr =>
+            rootsWfErr := rootsWfErr + 1
+            wfErrors := wfErrors.push { itemName := pf.name, message := wfErr }
+          break
 
     let finalProg : Program := {
       functions := (goodFunctions.insert dummyStartName dummyStartFn).2

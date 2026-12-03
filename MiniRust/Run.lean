@@ -1,6 +1,7 @@
 import MiniRustSpec.Lang.Machine
 import MiniRustSpec.Mem.Basic
 import MiniRustSpec.Mem.TreeBorrows
+import MiniRust.FastMem
 
 namespace MiniRust
 
@@ -171,6 +172,11 @@ def runProgramPure (M : Type) [inst : Memory M] (prog : Program) (params : inst.
 def runBasicProgramPure (T : Type) [Target T] (prog : Program)
     (seed : Nat := 0) (maxSteps : Nat := 2000000) : RunResult :=
   runProgramPure (BasicMem T) prog () (fun m => m.intptrcast.exposed.elements) seed maxSteps
+
+/-- Convenience wrapper running `Program` on `FastBasicMem T` with exposed provenance hints. -/
+def runFastBasicProgramPure (T : Type) [Target T] (prog : Program)
+    (seed : Nat := 0) (maxSteps : Nat := 2000000) : RunResult :=
+  runProgramPure (FastBasicMem T) prog () (fun m => m.intptrcast.exposed.elements) seed maxSteps
 
 /-- Execute a `Program` on `TreeBorrowsMemory T` purely using PRNG `seed`. -/
 def runTreeBorrowsProgramPure (T : Type) [Target T] (prog : Program)

@@ -247,9 +247,10 @@ private def auditReportToJson (r : CrateAuditReport) : Json :=
 private def hasSubstr (hay needle : String) : Bool :=
   needle.isEmpty || (hay.splitOn needle).length > 1
 
-private def runTestsJson (krate : Crate) (preferredTarget? : Option String)
-    (treeBorrows rustTestsOnly : Bool) (filterOpt : Option String)
-    (maxTests maxSteps : Nat) (shardOpt : Option (Nat × Nat)) : Except String Json := do
+private def selectTestCands (krate : Crate) (preferredTarget? : Option String)
+    (rustTestsOnly : Bool) (filterOpt : Option String)
+    (onlyNames? : Option (List String)) (maxTests : Nat)
+    (shardOpt : Option (Nat × Nat)) : Except String (PolyBundle × Array PolyFunction) := do
   let (_, bundle, localFunIds) ← auditLlbcCrateWithBundle X86_64 krate preferredTarget? (runMonoAudit := false)
   let emptyEnv : MonoEnv := { tyArgs := [], constArgs := [], traitArgs := [] }
   let isUnitRet (pf : PolyFunction) : Bool :=
@@ -275,12 +276,69 @@ private def runTestsJson (krate : Crate) (preferredTarget? : Option String)
     (!rustTestsOnly || rustTestNames.contains pf.name) &&
     (match filterOpt with | some sub => hasSubstr pf.name sub | none => true) &&
     isUnitRet pf
-  let cappedCands := if allCands.size > maxTests then allCands.extract 0 maxTests else allCands
+  let orderedCands : Array PolyFunction := match onlyNames? with
+    | none => allCands
+    | some onlyNames =>
+      let byName : Std.HashMap String PolyFunction :=
+        allCands.foldl (fun m pf => if m.contains pf.name then m else m.insert pf.name pf) {}
+      (onlyNames.filterMap fun nm => byName[nm]?).toArray
+  let cappedCands := if orderedCands.size > maxTests then orderedCands.extract 0 maxTests else orderedCands
   let cands := match shardOpt with
     | none => cappedCands
     | some (k, n) =>
       (cappedCands.toList.zipIdx.filterMap fun (p : PolyFunction × Nat) =>
         if p.2 % n == k then some p.1 else none).toArray
+  return (bundle, cands)
+
+private def runSingleTest (curBundle : PolyBundle) (treeBorrows fastMem : Bool)
+    (maxSteps : Nat) (pf : PolyFunction) :
+    PolyBundle × String × Nat × Nat × Option String :=
+  let b : PolyBundle := { curBundle with startFn := some pf.id }
+  let monoRes : Except String (Option PolyBundle × MiniRust.Program) :=
+    match monomorphize? X86_64 b (fuel := 4000) with
+    | .ok p => .ok (none, p)
+    | .error err =>
+      if hasSubstr err "LayoutOracle missing" then
+        (monomorphize3Tier? X86_64 b (fuel := 4000)).map fun (b', p) => (some b', p)
+      else
+        .error err
+  match monoRes with
+  | .error err => (curBundle, "mono_err", 0, 0, some err)
+  | .ok (b'?, prog) =>
+    let nextBundle := match b'? with
+      | some b' => { b' with startFn := none }
+      | none => curBundle
+    let monoFns := prog.functions.entries.length
+    match prog.checkWf X86_64 with
+    | .error msg => (nextBundle, "wf_err", 0, monoFns, some msg)
+    | .ok () =>
+      let res :=
+        if treeBorrows then
+          runTreeBorrowsProgramPure X86_64 prog (seed := 0) (maxSteps := maxSteps)
+        else if fastMem then
+          runFastBasicProgramPure X86_64 prog (seed := 0) (maxSteps := maxSteps)
+        else
+          runBasicProgramPure X86_64 prog (seed := 0) (maxSteps := maxSteps)
+      let (status, detail?) : String × Option String := match res.outcome with
+        | .Terminated .MachineStop => ("passed", none)
+        | .Terminated .Abort => ("aborted", none)
+        | .Terminated (.Ub msg) => ("ub", some msg)
+        | .Terminated .MemoryLeak => ("memory_leak", none)
+        | .Terminated .Deadlock => ("deadlock", none)
+        | .Terminated (.IllFormed msg) => ("ill_formed_exec", some msg)
+        | .FuelExhausted => ("fuel_exhausted", none)
+        | .SpecPanic msg => ("spec_panic", some msg)
+        | .StuckPick msg => ("stuck_pick", some msg)
+      (nextBundle, status, res.steps, monoFns, detail?)
+
+private def runTestsIO (krate : Crate) (preferredTarget? : Option String)
+    (treeBorrows fastMem rustTestsOnly streamMode : Bool) (filterOpt : Option String)
+    (onlyNames? : Option (List String)) (maxTests maxSteps : Nat)
+    (shardOpt : Option (Nat × Nat)) : IO (Except String Unit) := do
+  let (bundle, cands) ← match selectTestCands krate preferredTarget? rustTestsOnly filterOpt onlyNames? maxTests shardOpt with
+    | .ok r => pure r
+    | .error err => return .error err
+  let mut curBundle := bundle
   let mut passed : Nat := 0
   let mut aborted : Nat := 0
   let mut ub : Nat := 0
@@ -291,87 +349,77 @@ private def runTestsJson (krate : Crate) (preferredTarget? : Option String)
   let mut otherErr : Nat := 0
   let mut totalSteps : Nat := 0
   let mut results : Array Json := #[]
-  let mkResult (name status : String) (steps monoFns : Nat) (detail? : Option String) : Json :=
+  let mkResultFields (name status : String) (steps monoFns : Nat) (detail? : Option String) :
+      List (String × Json) :=
     let base : List (String × Json) := [
       ("name", Json.str name),
       ("status", Json.str status),
       ("steps", Json.num steps),
       ("mono_fns", Json.num monoFns)
     ]
-    Json.mkObj <| match detail? with
-      | some d => base ++ [("detail", Json.str d)]
-      | none => base
+    match detail? with
+    | some d => base ++ [("detail", Json.str d)]
+    | none => base
+  let stdout ← IO.getStdout
   for pf in cands do
-    let b : PolyBundle := { bundle with startFn := some pf.id }
-    let monoRes : Except String MiniRust.Program :=
-      match monomorphize? X86_64 b (fuel := 4000) with
-      | .ok p => .ok p
-      | .error err =>
-        if hasSubstr err "LayoutOracle missing" then
-          (monomorphize3Tier? X86_64 b (fuel := 4000)).map Prod.snd
-        else
-          .error err
-    match monoRes with
-    | .error err =>
-      monoErr := monoErr + 1
-      results := results.push (mkResult pf.name "mono_err" 0 0 (some err))
-    | .ok prog =>
-      let monoFns := prog.functions.entries.length
-      match prog.checkWf X86_64 with
-      | .error msg =>
-        wfErr := wfErr + 1
-        results := results.push (mkResult pf.name "wf_err" 0 monoFns (some msg))
-      | .ok () =>
-        let res :=
-          if treeBorrows then
-            runTreeBorrowsProgramPure X86_64 prog (seed := 0) (maxSteps := maxSteps)
-          else
-            runBasicProgramPure X86_64 prog (seed := 0) (maxSteps := maxSteps)
-        totalSteps := totalSteps + res.steps
-        let (status, detail?) : String × Option String := match res.outcome with
-          | .Terminated .MachineStop => ("passed", none)
-          | .Terminated .Abort => ("aborted", none)
-          | .Terminated (.Ub msg) => ("ub", some msg)
-          | .Terminated .MemoryLeak => ("memory_leak", none)
-          | .Terminated .Deadlock => ("deadlock", none)
-          | .Terminated (.IllFormed msg) => ("ill_formed_exec", some msg)
-          | .FuelExhausted => ("fuel_exhausted", none)
-          | .SpecPanic msg => ("spec_panic", some msg)
-          | .StuckPick msg => ("stuck_pick", some msg)
-        match res.outcome with
-        | .Terminated .MachineStop => passed := passed + 1
-        | .Terminated .Abort => aborted := aborted + 1
-        | .Terminated (.Ub _) => ub := ub + 1
-        | .Terminated .MemoryLeak => memoryLeak := memoryLeak + 1
-        | .FuelExhausted => fuelExhausted := fuelExhausted + 1
-        | _ => otherErr := otherErr + 1
-        results := results.push (mkResult pf.name status res.steps monoFns detail?)
-  return Json.mkObj [
-    ("crate_name", Json.str krate.crateName),
-    ("candidates", Json.num cands.size),
-    ("passed", Json.num passed),
-    ("aborted", Json.num aborted),
-    ("ub", Json.num ub),
-    ("memory_leak", Json.num memoryLeak),
-    ("fuel_exhausted", Json.num fuelExhausted),
-    ("mono_err", Json.num monoErr),
-    ("wf_err", Json.num wfErr),
-    ("other_err", Json.num otherErr),
-    ("total_steps", Json.num totalSteps),
-    ("memory_model", Json.str (if treeBorrows then "tree_borrows" else "basic")),
-    ("results", Json.arr results)
-  ]
+    let t0 ← if streamMode then IO.monoMsNow else pure 0
+    let (nextBundle, status, steps, monoFns, detail?) :=
+      runSingleTest curBundle treeBorrows fastMem maxSteps pf
+    curBundle := nextBundle
+    let fields := mkResultFields pf.name status steps monoFns detail?
+    let baseObj := Json.mkObj fields
+    if streamMode then
+      -- Force evaluation of baseObj before reading end timestamp.
+      if baseObj.compress.isEmpty then
+        return .error "unexpected empty JSON"
+      let t1 ← IO.monoMsNow
+      let streamObj := Json.mkObj (fields ++ [("elapsed_ms", Json.num (t1 - t0))])
+      stdout.putStrLn streamObj.compress
+      stdout.flush
+    else
+      totalSteps := totalSteps + steps
+      match status with
+      | "passed" => passed := passed + 1
+      | "aborted" => aborted := aborted + 1
+      | "ub" => ub := ub + 1
+      | "memory_leak" => memoryLeak := memoryLeak + 1
+      | "fuel_exhausted" => fuelExhausted := fuelExhausted + 1
+      | "mono_err" => monoErr := monoErr + 1
+      | "wf_err" => wfErr := wfErr + 1
+      | _ => otherErr := otherErr + 1
+      results := results.push baseObj
+  if !streamMode then
+    let outJson := Json.mkObj [
+      ("crate_name", Json.str krate.crateName),
+      ("candidates", Json.num cands.size),
+      ("passed", Json.num passed),
+      ("aborted", Json.num aborted),
+      ("ub", Json.num ub),
+      ("memory_leak", Json.num memoryLeak),
+      ("fuel_exhausted", Json.num fuelExhausted),
+      ("mono_err", Json.num monoErr),
+      ("wf_err", Json.num wfErr),
+      ("other_err", Json.num otherErr),
+      ("total_steps", Json.num totalSteps),
+      ("memory_model", Json.str (if treeBorrows then "tree_borrows" else if fastMem then "fast_basic" else "basic")),
+      ("results", Json.arr results)
+    ]
+    IO.println outJson.compress
+  return .ok ()
 
 def main (args : List String) : IO UInt32 := do
   let mut runExec := false
   let mut treeBorrows := false
+  let mut fastMem := false
   let mut altLayout := false
   let mut dropRustcLayouts := false
   let mut layoutsOnly := false
   let mut statsMode := false
   let mut runTests := false
   let mut rustTestsOnly := false
+  let mut streamMode := false
   let mut filterOpt : Option String := none
+  let mut onlyFileOpt : Option String := none
   let mut maxTests : Nat := 500
   let mut maxSteps : Nat := 200000
   let mut shardOpt : Option (Nat × Nat) := none
@@ -384,6 +432,8 @@ def main (args : List String) : IO UInt32 := do
       runExec := true
     else if arg == "--tree-borrows" then
       treeBorrows := true
+    else if arg == "--fast-mem" then
+      fastMem := true
     else if arg == "--alt-repr-rust" then
       altLayout := true
     else if arg == "--drop-rustc-layouts" then
@@ -396,6 +446,15 @@ def main (args : List String) : IO UInt32 := do
       runTests := true
     else if arg == "--rust-tests" then
       rustTestsOnly := true
+    else if arg == "--stream" then
+      streamMode := true
+    else if arg == "--only-file" then
+      if i + 1 < argArr.size then
+        i := i + 1
+        onlyFileOpt := some argArr[i]!
+      else
+        IO.eprintln "--only-file requires an argument"
+        return 1
     else if arg == "--filter" then
       if i + 1 < argArr.size then
         i := i + 1
@@ -453,7 +512,7 @@ def main (args : List String) : IO UInt32 := do
     i := i + 1
   let some path := pathOpt
     | do
-      IO.eprintln "usage: llbc-json-test [--run] [--tree-borrows] [--alt-repr-rust] [--drop-rustc-layouts] [--check-layouts-only] [--stats] [--run-tests] [--rust-tests] [--filter <substr>] [--max-tests <N>] [--max-steps <N>] [--shard <k>/<n>] <crate.llbc>"
+      IO.eprintln "usage: llbc-json-test [--run] [--tree-borrows] [--fast-mem] [--alt-repr-rust] [--drop-rustc-layouts] [--check-layouts-only] [--stats] [--run-tests] [--rust-tests] [--stream] [--only-file <path>] [--filter <substr>] [--max-tests <N>] [--max-steps <N>] [--shard <k>/<n>] <crate.llbc>"
       return 1
   let text ← IO.FS.readFile path
   let j ← match Json.parse text with
@@ -470,10 +529,14 @@ def main (args : List String) : IO UInt32 := do
     (krate.targets.find? fun t => t.triple.startsWith "x86_64").map (·.triple)
     <|> (krate.targets.find? fun t => t.ptrSize == 8).map (·.triple)
   if runTests then
-    match runTestsJson krate preferredTarget? treeBorrows rustTestsOnly filterOpt maxTests maxSteps shardOpt with
-    | .ok outJson =>
-      IO.println outJson.compress
-      return 0
+    let onlyNames? ← match onlyFileOpt with
+      | none => pure none
+      | some onlyPath =>
+        let onlyText ← IO.FS.readFile onlyPath
+        let lines := (onlyText.splitOn "\n").map (·.trimAscii.toString) |>.filter (· != "")
+        pure (some lines)
+    match ← runTestsIO krate preferredTarget? treeBorrows fastMem rustTestsOnly streamMode filterOpt onlyNames? maxTests maxSteps shardOpt with
+    | .ok () => return 0
     | .error err =>
       IO.eprintln s!"runTests error: {err}"
       return 1

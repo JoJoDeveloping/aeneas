@@ -81,6 +81,7 @@ inductive PolyTyDef where
   | Int (intTy : IntType)
   | Bool
   | Char
+  | RawByte
   | Ref (mutbl : Mutability) (pointee : PolyTyId)
   | Box (pointee : PolyTyId) (alloc : Option PolyTyId := none)
   | RawPtr (pointee : PolyTyId)
@@ -321,6 +322,7 @@ inductive PolyIntrinsicOp where
   | AtomicStore
   | AtomicLoad
   | AtomicCompareExchange
+  | AtomicFetchAndOp (op : IntBinOp)
   | PointerExposeProvenance
   | PointerWithExposedProvenance
   deriving Repr, BEq
@@ -339,6 +341,7 @@ def PolyIntrinsicOp.toMini : PolyIntrinsicOp → MiniRust.IntrinsicOp
   | .AtomicStore => .AtomicStore
   | .AtomicLoad => .AtomicLoad
   | .AtomicCompareExchange => .AtomicCompareExchange
+  | .AtomicFetchAndOp op => .AtomicFetchAndOp op
   | .PointerExposeProvenance => .PointerExposeProvenance
   | .PointerWithExposedProvenance => .PointerWithExposedProvenance
 
@@ -522,7 +525,7 @@ mutual
       if h : id < bundle.polyTypes.size then
         match bundle.polyTypes[id] with
         | .TypeVar d v => d == 0 && v == vid
-        | .Int _ | .Bool | .Char | .Ref _ _ | .Box _ _ | .RawPtr _
+        | .Int _ | .Bool | .Char | .RawByte | .Ref _ _ | .Box _ _ | .RawPtr _
         | .FnDef | .FnPtr | .Never | .DynTrait _ | .PtrMetadata _ | .Unsupported _ => false
         | .Array e _ | .Slice e | .Pattern e _ =>
           tyUsesTypeVarByValue bundle vid e fuel'

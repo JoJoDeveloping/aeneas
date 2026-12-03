@@ -895,7 +895,7 @@ def buildEntrySpec? (T : Type) [Target T] (bundle : PolyBundle) (entry : OracleE
     let fieldFreezeStatus (fid : PolyTyId) : Bool × Bool :=
       if h : fid < bundle.polyTypes.size then
         match bundle.polyTypes[fid] with
-        | .Ref _ _ | .Box _ _ | .RawPtr _ | .FnDef | .FnPtr | .Int _ | .Bool | .Char | .Never =>
+        | .Ref _ _ | .Box _ _ | .RawPtr _ | .FnDef | .FnPtr | .Int _ | .Bool | .Char | .RawByte | .Never =>
           (false, true)
         | .Adt declId _ _ _ =>
           match resolvePoly? T bundle env fid true with

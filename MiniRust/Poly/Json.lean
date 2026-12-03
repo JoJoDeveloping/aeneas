@@ -224,6 +224,7 @@ instance : FromJson PolyTyDef where
     match j with
     | .str "Bool" => return .Bool
     | .str "Char" => return .Char
+    | .str "RawByte" => return .RawByte
     | .str "FnDef" => return .FnDef
     | .str "FnPtr" => return .FnPtr
     | .str "Never" => return .Never
