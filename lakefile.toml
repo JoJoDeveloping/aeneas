@@ -1,6 +1,6 @@
 name = "minirust-lean"
 version = "0.1.0"
-defaultTargets = ["MiniRust", "parse-json-test", "minirun-lean", "poly-json-test", "llbc-json-test"]
+defaultTargets = ["parse-json-test", "minirun-lean", "llbc-json-test"]
 
 [leanOptions]
 autoImplicit = false
@@ -17,7 +17,7 @@ git.subDir = "IrisITree"
 rev = "b0640393044eb6e77c99993c96a6f3b341c9f6a0"
 
 [[lean_lib]]
-name = "MiniRust"
+name = "Proofs"
 
 [[lean_exe]]
 name = "parse-json-test"
@@ -26,10 +26,6 @@ root = "ParseJsonTest"
 [[lean_exe]]
 name = "minirun-lean"
 root = "MiniRun"
-
-[[lean_exe]]
-name = "poly-json-test"
-root = "PolyJsonTest"
 
 [[lean_exe]]
 name = "llbc-json-test"

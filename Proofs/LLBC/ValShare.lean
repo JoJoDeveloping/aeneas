@@ -1,0 +1,2906 @@
+import Proofs.LLBC.ValOwnPlaceIff
+
+/-!
+# Keyed Sharing / Unsharing & Semantic Type Assembly (`LLBC/ValShare.lean`)
+
+Implements Wave 1's final module:
+- **Section 1**: `NonPackedTy`, alignment elimination lemmas
+  (`tupleFieldsAligned_of_nonPacked`, `enumVariant_splittable_of_nonPacked`),
+  per-type reachability & shareability (`TyAppStep`, `TyAppReachable`, `ShareableNode`,
+  `ShareableApp`, `ShareablePoly`), and custom ADT share/unshare well-formedness
+  (`SemAdtEntryShareWf`, `SemCtxShareWf`).
+- **Section 2**: Recursive unshare mask `unshareMaskApp` / `unshareMaskPoly` and unfolding lemmas.
+- **Section 3**: Keyed sharing (`evalOwnPlace_share_keyed`, `evalTyAppPreds_share_keyed`,
+  `shareValPlace`) and unsharing (`evalShrPlace_unshare_keyed`, `evalTyAppPreds_unshare_keyed`,
+  `unshareValPlace`).
+- **Section 4**: Full `SemTyInterp` assembly (`evalTyAppSem`, `evalPolyTySem`) and coherence lemmas.
+-/
+
+namespace LLBC
+
+local stepindex Nat
+
+open Iris Iris.Std Iris.BI Iris.ProofMode Specr MiniRust MiniRust.Poly MiniRust.Iris LLBC.Poly
+
+/-! ## Section 1: `NonPackedTy`, `ShareableApp`, & `SemAdtEntryShareWf` / `SemCtxShareWf` -/
+
+section NonPackedAndShareWf
+
+/-- Decidable check ensuring `Tuple` / `Enum` layouts are non-packed and enum variant fields
+    are disjoint from tagger bytes, so the unaligned fallback branch in `evalOwnPlace` /
+    `evalShrPlace` is unreachable. -/
+def NonPackedTy (T : Type) [Target T] : Ty → Bool
+  | .Tuple sizedFields head none =>
+    sizedFields.all fun (off, fty) =>
+      match fty.layout? T with
+      | some (.Sized _ fal) => decide (fal ≤ head.align) && fal.isAligned off.bytes
+      | _ => false
+  | .Enum vmap _ _ _ align =>
+    vmap.entries.all fun (_, var) =>
+      match var.ty with
+      | .Tuple vSized vHead none =>
+        intervalsDisjoint (tupleFieldIntervals T vSized) (taggerIntervals var.tagger) &&
+        decide (vHead.align ≤ align) &&
+        vSized.all fun (off, fty) =>
+          match fty.layout? T with
+          | some (.Sized _ fal) => decide (fal ≤ vHead.align) && fal.isAligned off.bytes
+          | _ => false
+      | _ => true
+  | _ => true
+
+private theorem tupleFieldsAligned_of_nonPacked_aux (T : Type) [Target T]
+    (p : MrPlace) (parentAl : Align) (hal : parentAl.isAligned p.ptr.thin_pointer.addr = true) :
+    ∀ (fields : List (Offset × Ty)),
+      (fields.all fun (off, fty) =>
+        match fty.layout? T with
+        | some (.Sized _ fal) => decide (fal ≤ parentAl) && fal.isAligned off.bytes
+        | _ => false) = true →
+      tupleFieldsAligned T p fields = true
+  | [], _ => rfl
+  | (off, fty) :: rest, h => by
+    simp only [List.all_cons, Bool.and_eq_true] at h
+    unfold tupleFieldsAligned
+    simp only [List.all_cons, Bool.and_eq_true]
+    constructor
+    · cases hlay : fty.layout? T with
+      | none => rw [hlay] at h; simp at h
+      | some lay =>
+        cases lay with
+        | Sized _ fal =>
+          rw [hlay] at h
+          simp only [Bool.and_eq_true, decide_eq_true_eq] at h
+          have hdvd : fal.bytes ∣ off.bytes := by
+            have heq := h.1.2
+            simp only [Align.isAligned, beq_iff_eq] at heq
+            exact Int.dvd_of_emod_eq_zero heq
+          exact Align.isAligned_add_of_le_of_dvd h.1.1 hal hdvd
+        | _ => rw [hlay] at h; simp at h
+    · exact tupleFieldsAligned_of_nonPacked_aux T p parentAl hal rest h.2
+
+/-- Non-packedness of a sized tuple plus parent alignment of `p` implies `tupleFieldsAligned`. -/
+theorem tupleFieldsAligned_of_nonPacked (T : Type) [Target T]
+    (p : MrPlace) (sizedFields : List (Offset × Ty)) (head : TupleHeadLayout)
+    (hnp : NonPackedTy T (.Tuple sizedFields head none) = true)
+    (hal : head.align.isAligned p.ptr.thin_pointer.addr = true) :
+    tupleFieldsAligned T p sizedFields = true :=
+  tupleFieldsAligned_of_nonPacked_aux T p head.align hal sizedFields hnp
+
+private theorem align_le_trans {a b c : Align} (hab : a ≤ b) (hbc : b ≤ c) : a ≤ c :=
+  Nat.le_trans hab hbc
+
+private theorem specMap_get_mem_entries {K V : Type} [Ord K] (m : SpecMap K V) (k : K) (v : V)
+    (hget : m.get k = some v) : ∃ ek, (ek, v) ∈ m.entries := by
+  unfold SpecMap.get at hget
+  cases hf : m.entries.find? (fun (ek, _) => compare ek k == .eq) with
+  | none => rw [hf] at hget; cases hget
+  | some p =>
+    rw [hf] at hget
+    dsimp only at hget
+    injection hget with hp
+    subst hp
+    exact ⟨p.1, List.mem_of_find?_eq_some hf⟩
+
+/-- Non-packedness of an enum plus enum alignment of `p` implies variant field disjointness
+    and field alignment (`intervalsDisjoint ... && tupleFieldsAligned ... = true`). -/
+theorem enumVariant_splittable_of_nonPacked (T : Type) [Target T]
+    (p : MrPlace) (vmap : SpecMap Int Variant) (dt : IntType) (disc : Discriminator)
+    (size : Size) (align : Align) (d : Int) (var : Variant)
+    (vSized : List (Offset × Ty)) (vHead : TupleHeadLayout)
+    (hnp : NonPackedTy T (.Enum vmap dt disc size align) = true)
+    (hal : align.isAligned p.ptr.thin_pointer.addr = true)
+    (hget : vmap.get d = some var)
+    (hvty : var.ty = .Tuple vSized vHead none) :
+    (intervalsDisjoint (tupleFieldIntervals T vSized) (taggerIntervals var.tagger) &&
+      tupleFieldsAligned T p vSized) = true := by
+  obtain ⟨ek, hmem⟩ := specMap_get_mem_entries vmap d var hget
+  unfold NonPackedTy at hnp
+  rw [List.all_eq_true] at hnp
+  have hvar := hnp (ek, var) hmem
+  dsimp only at hvar
+  rw [hvty] at hvar
+  simp only [Bool.and_eq_true, decide_eq_true_eq] at hvar
+  rcases hvar with ⟨⟨hdisj, hle⟩, hfields⟩
+  rw [Bool.and_eq_true]
+  refine ⟨hdisj, tupleFieldsAligned_of_nonPacked_aux T p align hal vSized ?_⟩
+  rw [List.all_eq_true] at hfields ⊢
+  intro x hx
+  have hx' := hfields x hx
+  rcases x with ⟨off, fty⟩
+  cases hlay : fty.layout? T with
+  | none => rw [hlay] at hx'; simp at hx'
+  | some lay =>
+    cases lay with
+    | Sized _ fal =>
+      dsimp only at hx' ⊢
+      rw [hlay] at hx' ⊢
+      simp only [Bool.and_eq_true, decide_eq_true_eq] at hx' ⊢
+      exact ⟨align_le_trans hx'.1 hle, hx'.2⟩
+    | _ => rw [hlay] at hx'; simp at hx'
+
+theorem live_place_pts_extract_place_meta {T : Type} [Target T] {GF : BundledGFunctors}
+    [BasicMemGS T GF]
+    (env : GlobalEnv (BasicMem T)) (p : MrPlace) (dq : DFrac) (mv : MrValue) (ty : Ty)
+    (sz : Size) (al : Align) (hlay : ty.layout? T = some (.Sized sz al)) :
+    live_place_pts T env p dq mv ty ⊢@{IProp GF}
+      ⌜al.isAligned p.ptr.thin_pointer.addr = true⌝ ∗ live_place_pts T env p dq mv ty := by
+  unfold live_place_pts live_place_pts_raw
+  iintro ⟨%bs, %hdec, ⟨%id, %kind, %ba, %asz, %aal, %off, %sz', %al', %hp, #Hi, Hsl⟩, Hv⟩
+  have hal_eq : al' = al := by
+    have h1 := hp.2.2.2.1; rw [hlay] at h1; cases h1; rfl
+  isplitr
+  · ipureintro; rw [← hal_eq]; exact hp.2.2.2.2.2.1
+  · iexists bs; isplitr; · ipureintro; exact hdec
+    isplitr [Hv]; · iexists id, kind, ba, asz, aal, off, sz', al'; isplitr; · ipureintro; exact hp
+                    iframe Hi Hsl
+    · iexact Hv
+
+theorem live_place_pts_tuple_aligned {T : Type} [Target T] {GF : BundledGFunctors}
+    [BasicMemGS T GF]
+    (env : GlobalEnv (BasicMem T)) (p : MrPlace) (dq : DFrac) (mv : MrValue)
+    (sizedFields : List (Offset × Ty)) (head : TupleHeadLayout) :
+    live_place_pts T env p dq mv (.Tuple sizedFields head none) ⊢@{IProp GF}
+      ⌜head.align.isAligned p.ptr.thin_pointer.addr = true⌝ := by
+  iintro H
+  icases live_place_pts_extract_place_meta env p dq mv (.Tuple sizedFields head none)
+      head.headSizeAndAlign.1 head.align rfl $$ H with ⟨%hal, _⟩
+  ipureintro; exact hal
+
+theorem live_place_pts_enum_aligned {T : Type} [Target T] {GF : BundledGFunctors}
+    [BasicMemGS T GF]
+    (env : GlobalEnv (BasicMem T)) (p : MrPlace) (dq : DFrac) (mv : MrValue)
+    (vmap : SpecMap Int Variant) (dt : IntType) (disc : Discriminator)
+    (size : Size) (align : Align) :
+    live_place_pts T env p dq mv (.Enum vmap dt disc size align) ⊢@{IProp GF}
+      ⌜align.isAligned p.ptr.thin_pointer.addr = true⌝ := by
+  iintro H
+  icases live_place_pts_extract_place_meta env p dq mv (.Enum vmap dt disc size align)
+      size align rfl $$ H with ⟨%hal, _⟩
+  ipureintro; exact hal
+
+section ShareableDef
+
+variable {T : Type} [Target T] {GF : BundledGFunctors} {hlc : HasLC}
+  [InvGS_gen hlc GF] [BasicMemGS T GF] [LLBCBaseGS GF]
+  {pc : ProgCtx T} {sem : SemCtx T GF pc}
+
+/-- One-step syntactic descent of `TyApp` along every recursive call in `evalOwnPlace` /
+    `evalShrPlace` (`.base`, `.assoc`, custom `sem.adtEnv` entries, and `UnsafeCell` have no
+    outgoing steps). -/
+inductive TyAppStep (κ : InstCtx T GF pc sem) : TyApp → TyApp → Prop where
+  | refMut {id : PolyTyId} {tyApps : List TyApp} {cArgs : List Int} {trArgs : List (TraitArg TyApp)}
+      {inner : PolyTyId} :
+      getPolyTy? pc.bundle id = .ok (.Ref .Mutable inner) →
+      TyAppStep κ (.poly id tyApps cArgs trArgs) (.poly inner tyApps cArgs trArgs)
+  | box {id : PolyTyId} {tyApps : List TyApp} {cArgs : List Int} {trArgs : List (TraitArg TyApp)}
+      {inner : PolyTyId} {alloc? : Option PolyTyId} :
+      getPolyTy? pc.bundle id = .ok (.Box inner alloc?) →
+      TyAppStep κ (.poly id tyApps cArgs trArgs) (.poly inner tyApps cArgs trArgs)
+  | array {id : PolyTyId} {tyApps : List TyApp} {cArgs : List Int} {trArgs : List (TraitArg TyApp)}
+      {elem : PolyTyId} {count : PolyConst} :
+      getPolyTy? pc.bundle id = .ok (.Array elem count) →
+      TyAppStep κ (.poly id tyApps cArgs trArgs) (.poly elem tyApps cArgs trArgs)
+  | pattern {id : PolyTyId} {tyApps : List TyApp} {cArgs : List Int} {trArgs : List (TraitArg TyApp)}
+      {base : PolyTyId} {pat? : Option PrimPattern} :
+      getPolyTy? pc.bundle id = .ok (.Pattern base pat?) →
+      TyAppStep κ (.poly id tyApps cArgs trArgs) (.poly base tyApps cArgs trArgs)
+  | typeVar {id : PolyTyId} {tyApps : List TyApp} {cArgs : List Int} {trArgs : List (TraitArg TyApp)}
+      {vid : Nat} {a : TyApp} :
+      getPolyTy? pc.bundle id = .ok (.TypeVar 0 vid) →
+      tyApps[vid]? = some a →
+      TyAppStep κ (.poly id tyApps cArgs trArgs) a
+  | traitType {id : PolyTyId} {tyApps : List TyApp} {cArgs : List Int} {trArgs : List (TraitArg TyApp)}
+      {trId : TraitRefId} {assocId : Nat}
+      {extraTys : List PolyTyId} {extraConsts : List PolyConst} {extraTrs : List TraitRefId}
+      {rTys : List ResolvedTy} {rTrs : List ResolvedTraitRef} {a : TyApp} :
+      getPolyTy? pc.bundle id = .ok (.TraitType trId assocId extraTys extraConsts extraTrs) →
+      TyApp.resolveList? T pc κ tyApps true 64 = .ok rTys →
+      TyApp.resolveTraitArgs? T pc κ trArgs = .ok rTrs →
+      resolveTraitTypeApp? T pc.bundle rTys tyApps cArgs rTrs trArgs
+        trId assocId extraTys extraConsts extraTrs = some a →
+      TyAppStep κ (.poly id tyApps cArgs trArgs) a
+  | adtAlias {id : PolyTyId} {tyApps : List TyApp} {cArgs : List Int} {trArgs : List (TraitArg TyApp)}
+      {declId : Nat} {tArgs : List PolyTyId} {cArgs' : List PolyConst} {trArgs' : List TraitRefId}
+      {rTys : List ResolvedTy} {rTrs : List ResolvedTraitRef} {adt : PolyAdtDecl}
+      {mConsts' : List Int} {rTraits' : List ResolvedTraitRef} {inner : PolyTyId} :
+      getPolyTy? pc.bundle id = .ok (.Adt declId tArgs cArgs' trArgs') →
+      TyApp.resolveList? T pc κ tyApps true 64 = .ok rTys →
+      TyApp.resolveTraitArgs? T pc κ trArgs = .ok rTrs →
+      findAdt? pc.bundle declId = .ok adt →
+      resolveConstsAndTraits T pc.bundle
+        { tyArgs := rTys, constArgs := cArgs, traitArgs := rTrs } cArgs' trArgs' 63 =
+        .ok (mConsts', rTraits') →
+      adt.kind = .Alias inner →
+      TyAppStep κ (.poly id tyApps cArgs trArgs)
+        (.poly inner (tArgs.map fun tid => TyApp.poly tid tyApps cArgs trArgs) mConsts'
+          (buildTraitArgs pc.bundle tyApps cArgs trArgs trArgs' rTraits'))
+  | adtBox {id : PolyTyId} {tyApps : List TyApp} {cArgs : List Int} {trArgs : List (TraitArg TyApp)}
+      {declId : Nat} {tArgs : List PolyTyId} {cArgs' : List PolyConst} {trArgs' : List TraitRefId}
+      {rTys : List ResolvedTy} {rTrs : List ResolvedTraitRef} {adt : PolyAdtDecl}
+      {mConsts' : List Int} {rTraits' : List ResolvedTraitRef} {innerApp : TyApp} :
+      getPolyTy? pc.bundle id = .ok (.Adt declId tArgs cArgs' trArgs') →
+      TyApp.resolveList? T pc κ tyApps true 64 = .ok rTys →
+      TyApp.resolveTraitArgs? T pc κ trArgs = .ok rTrs →
+      findAdt? pc.bundle declId = .ok adt →
+      resolveConstsAndTraits T pc.bundle
+        { tyArgs := rTys, constArgs := cArgs, traitArgs := rTrs } cArgs' trArgs' 63 =
+        .ok (mConsts', rTraits') →
+      sem.adtEnv declId = none →
+      adt.isBox = true →
+      (tArgs.map fun tid => TyApp.poly tid tyApps cArgs trArgs)[0]? = some innerApp →
+      TyAppStep κ (.poly id tyApps cArgs trArgs) innerApp
+  | adtStruct {id : PolyTyId} {tyApps : List TyApp} {cArgs : List Int} {trArgs : List (TraitArg TyApp)}
+      {declId : Nat} {tArgs : List PolyTyId} {cArgs' : List PolyConst} {trArgs' : List TraitRefId}
+      {rTys : List ResolvedTy} {rTrs : List ResolvedTraitRef} {adt : PolyAdtDecl}
+      {mConsts' : List Int} {rTraits' : List ResolvedTraitRef}
+      {fields : List PolyTyId} {fid : PolyTyId} :
+      getPolyTy? pc.bundle id = .ok (.Adt declId tArgs cArgs' trArgs') →
+      TyApp.resolveList? T pc κ tyApps true 64 = .ok rTys →
+      TyApp.resolveTraitArgs? T pc κ trArgs = .ok rTrs →
+      findAdt? pc.bundle declId = .ok adt →
+      resolveConstsAndTraits T pc.bundle
+        { tyArgs := rTys, constArgs := cArgs, traitArgs := rTrs } cArgs' trArgs' 63 =
+        .ok (mConsts', rTraits') →
+      sem.adtEnv declId = none →
+      adt.isBox = false →
+      adt.isUnsafeCell = false →
+      adt.kind = .Struct fields →
+      fid ∈ fields →
+      TyAppStep κ (.poly id tyApps cArgs trArgs)
+        (.poly fid (tArgs.map fun tid => TyApp.poly tid tyApps cArgs trArgs) mConsts'
+          (buildTraitArgs pc.bundle tyApps cArgs trArgs trArgs' rTraits'))
+  | adtEnum {id : PolyTyId} {tyApps : List TyApp} {cArgs : List Int} {trArgs : List (TraitArg TyApp)}
+      {declId : Nat} {tArgs : List PolyTyId} {cArgs' : List PolyConst} {trArgs' : List TraitRefId}
+      {rTys : List ResolvedTy} {rTrs : List ResolvedTraitRef} {adt : PolyAdtDecl}
+      {mConsts' : List Int} {rTraits' : List ResolvedTraitRef}
+      {variants : List (String × Int × List PolyTyId)} {vname : String} {vd : Int}
+      {vFields : List PolyTyId} {fid : PolyTyId} :
+      getPolyTy? pc.bundle id = .ok (.Adt declId tArgs cArgs' trArgs') →
+      TyApp.resolveList? T pc κ tyApps true 64 = .ok rTys →
+      TyApp.resolveTraitArgs? T pc κ trArgs = .ok rTrs →
+      findAdt? pc.bundle declId = .ok adt →
+      resolveConstsAndTraits T pc.bundle
+        { tyArgs := rTys, constArgs := cArgs, traitArgs := rTrs } cArgs' trArgs' 63 =
+        .ok (mConsts', rTraits') →
+      sem.adtEnv declId = none →
+      adt.isBox = false →
+      adt.isUnsafeCell = false →
+      adt.kind = .Enum variants →
+      (vname, vd, vFields) ∈ variants →
+      fid ∈ vFields →
+      TyAppStep κ (.poly id tyApps cArgs trArgs)
+        (.poly fid (tArgs.map fun tid => TyApp.poly tid tyApps cArgs trArgs) mConsts'
+          (buildTraitArgs pc.bundle tyApps cArgs trArgs trArgs' rTraits'))
+
+/-- Reflexive-transitive closure of `TyAppStep κ`, capturing every sub-type reachable from `t`
+    (including through recursive ADTs). -/
+inductive TyAppReachable (κ : InstCtx T GF pc sem) : TyApp → TyApp → Prop where
+  | refl (t : TyApp) : TyAppReachable κ t t
+  | head {t₁ t₂ t₃ : TyApp} :
+      TyAppStep κ t₁ t₂ → TyAppReachable κ t₂ t₃ → TyAppReachable κ t₁ t₃
+
+/-- Single-node shareability condition for `t : TyApp`: structural structs/enums have
+    `NonPackedTy`, and `.Pattern` types wrap a primitive base constructor. -/
+def ShareableNode (κ : InstCtx T GF pc sem) : TyApp → Prop
+  | .base _ | .assoc _ _ => True
+  | .poly id tyApps cArgs trArgs =>
+    ∀ rty, TyApp.resolve? T pc κ (.poly id tyApps cArgs trArgs) false 64 = .ok rty →
+      match getPolyTy? pc.bundle id with
+      | .ok (.Adt declId _ _ _) =>
+        ∀ adt, findAdt? pc.bundle declId = .ok adt →
+          sem.adtEnv declId = none → adt.isBox = false → adt.isUnsafeCell = false →
+          ((∃ fs, adt.kind = .Struct fs) ∨ (∃ vs, adt.kind = .Enum vs)) →
+          NonPackedTy T rty.ty = true
+      | .ok (.Pattern base _) =>
+        ∃ bpty, getPolyTy? pc.bundle base = .ok bpty ∧
+          match bpty with
+          | .Int _ | .Bool | .Char | .RawByte | .FnDef | .FnPtr | .RawPtr _ | .DynMetadata _ => True
+          | _ => False
+      | _ => True
+
+/-- Per-type shareability: every `TyApp` reachable from `t` satisfies `ShareableNode κ`. -/
+def ShareableApp (κ : InstCtx T GF pc sem) (t : TyApp) : Prop :=
+  ∀ t', TyAppReachable κ t t' → ShareableNode κ t'
+
+theorem ShareableApp.here {κ : InstCtx T GF pc sem} {t : TyApp} (h : ShareableApp κ t) :
+    ShareableNode κ t :=
+  h t (.refl t)
+
+theorem ShareableApp.step {κ : InstCtx T GF pc sem} {t t' : TyApp}
+    (h : ShareableApp κ t) (hs : TyAppStep κ t t') : ShareableApp κ t' :=
+  fun _ hr => h _ (.head hs hr)
+
+theorem ShareableApp.base (κ : InstCtx T GF pc sem) (i : Nat) :
+    ShareableApp κ (.base i) := by
+  intro t' hr
+  cases hr with
+  | refl _ => trivial
+  | head hs _ => cases hs
+
+theorem ShareableApp.assoc (κ : InstCtx T GF pc sem) (c a : Nat) :
+    ShareableApp κ (.assoc c a) := by
+  intro t' hr
+  cases hr with
+  | refl _ => trivial
+  | head hs _ => cases hs
+
+theorem ShareableApp.of_closed_set (κ : InstCtx T GF pc sem) (S : TyApp → Prop)
+    (hnode : ∀ t, S t → ShareableNode κ t)
+    (hstep : ∀ t t', S t → TyAppStep κ t t' → S t') :
+    ∀ t, S t → ShareableApp κ t := by
+  intro t ht t' hr
+  induction hr with
+  | refl t => exact hnode t ht
+  | head hs _ ih => exact ih (hstep _ _ ht hs)
+
+/-- Polymorphic type ID wrapper for `ShareableApp`. -/
+def ShareablePoly (κ : InstCtx T GF pc sem) (pty : PolyTyId) : Prop :=
+  ShareableApp κ (TyApp.ofPoly κ pty)
+
+end ShareableDef
+
+/-- Share/unshare well-formedness specification for a custom `SemAdtEntry`.
+    Provides a predicate-independent `adtUnshareMask` and keyed `share`/`unshare`
+    for `e.mkPreds effArgs cs rty`, witnessing `ShareRel` and `regionProj` key preservation. -/
+structure SemAdtEntryShareWf {T : Type} [Target T] {GF : BundledGFunctors} {hlc : HasLC}
+    [InvGS_gen hlc GF] [BasicMemGS T GF] [LLBCBaseGS GF] {pc : ProgCtx T}
+    (e : SemAdtEntry T GF pc) : Type where
+  adtUnshareMask : List ResolvedTy → List Int → ResolvedTy → LLBCVal → CoPset
+  mkPreds_share_keyed :
+    ∀ (args : List (ResolvedTy × SemTyPreds GF)) (cs : List Int) (rty : ResolvedTy),
+      let effArgs := args.map fun (r, P) => (r, if e.isContractive then P else P.later)
+      ∀ γt p v E F, v.hasNoLoans = true → v.hasNoBot = true →
+        (e.mkPreds effArgs cs rty).ownPlace γt p v ∗ NaPool γt F ⊢@{IProp GF}
+          |={E}=> ∃ v_sh,
+            ⌜ShareRel v v_sh ∧
+              (∀ mv ownAux shrAux, v = .adt mv ownAux → v_sh = .adtShr mv shrAux →
+                e.regionProj.numRegions ≠ 0 →
+                e.regionProj.shrProjKeyOf mv shrAux = e.regionProj.projKeyOf mv ownAux)⌝ ∗
+            (e.mkPreds effArgs cs rty).shrPlace γt 1 p v_sh ∗ NaPool γt F
+  mkPreds_unshare_keyed :
+    ∀ (args : List (ResolvedTy × SemTyPreds GF)) (cs : List Int) (rty : ResolvedTy),
+      let effArgs := args.map fun (r, P) => (r, if e.isContractive then P else P.later)
+      ∀ γt p v_sh E F, adtUnshareMask (args.map (·.1)) cs rty v_sh ⊆ E →
+        (e.mkPreds effArgs cs rty).shrPlace γt 1 p v_sh ∗ NaPool γt F ⊢@{IProp GF}
+          |={E}=> ∃ v,
+            ⌜ShareRel v v_sh ∧
+              (∀ mv ownAux shrAux, v = .adt mv ownAux → v_sh = .adtShr mv shrAux →
+                e.regionProj.numRegions ≠ 0 →
+                e.regionProj.projKeyOf mv ownAux = e.regionProj.shrProjKeyOf mv shrAux)⌝ ∗
+            (e.mkPreds effArgs cs rty).ownPlace γt p v ∗ NaPool γt F
+
+/-- Share/unshare well-formedness for every custom ADT override in `sem : SemCtx T GF pc`. -/
+def SemCtxShareWf {T : Type} [Target T] {GF : BundledGFunctors} {hlc : HasLC}
+    [InvGS_gen hlc GF] [BasicMemGS T GF] [LLBCBaseGS GF] {pc : ProgCtx T}
+    (sem : SemCtx T GF pc) : Type :=
+  ∀ (declId : Nat) (e : SemAdtEntry T GF pc),
+    sem.adtEnv declId = some e → SemAdtEntryShareWf e
+
+/-- Empty `SemCtx` trivially satisfies `SemCtxShareWf`. -/
+def SemCtxShareWf.empty {T : Type} [Target T] {GF : BundledGFunctors} {hlc : HasLC}
+    [InvGS_gen hlc GF] [BasicMemGS T GF] [LLBCBaseGS GF] {pc : ProgCtx T} :
+    SemCtxShareWf (SemCtx.empty (T := T) (GF := GF) (pc := pc)) :=
+  fun _ _ h => nomatch h
+
+end NonPackedAndShareWf
+
+/-! ## Section 2: `unshareMaskApp` & `unshareMaskPoly` -/
+
+section UnshareMask
+
+variable {T : Type} [Target T] {GF : BundledGFunctors} {hlc : HasLC}
+  [InvGS_gen hlc GF] [BasicMemGS T GF] [LLBCBaseGS GF]
+  {pc : ProgCtx T} {sem : SemCtx T GF pc}
+
+mutual
+  /-- Exact invariant mask required to unshare a shared `LLBCVal` `v` at type `t : TyApp`.
+      Deep-freeze types return `∅`; `Box` recurses structurally on its pointee; `UnsafeCell`
+      returns `↑(pcellN .@ cid)`; mutable references, trait types, arrays, structs, and enums
+      recurse or take unions of their inner masks. -/
+  def unshareMaskApp (κ : InstCtx T GF pc sem) (hShareWf : SemCtxShareWf sem)
+      (t : TyApp) (v : LLBCVal) (aliasFuel : Nat := 64) : CoPset :=
+    match t with
+    | .base i =>
+      (κ.tyArgs[i]?.map (·.unshareMask v)).getD ∅
+    | .assoc c a =>
+      (κ.traitArgs[c]?.bind (·.assocSem a) |>.map (·.unshareMask v)).getD ∅
+    | .poly id tyApps cArgs trArgs =>
+      match TyApp.resolve? T pc κ (.poly id tyApps cArgs trArgs) false 64,
+            TyApp.resolveList? T pc κ tyApps true 64,
+            TyApp.resolveTraitArgs? T pc κ trArgs,
+            getPolyTy? pc.bundle id with
+      | .ok rty, .ok rTys, .ok rTrs, .ok pty =>
+        let monoEnv : MonoEnv := { tyArgs := rTys, constArgs := cArgs, traitArgs := rTrs }
+        match pty with
+        | .Ref .Mutable inner =>
+          match v with
+          | .borrowMut _ v_in =>
+            unshareMaskApp κ hShareWf (.poly inner tyApps cArgs trArgs) v_in 64
+          | _ => ∅
+        | .Box inner _ =>
+          match v with
+          | .box _ inner_v =>
+            unshareMaskApp κ hShareWf (.poly inner tyApps cArgs trArgs) inner_v 64
+          | _ => ∅
+        | .Array elem _ =>
+          match rty.ty, v with
+          | .Array mElem mCount, .array vs =>
+            match mElem.layout? T with
+            | some (.Sized _ _) =>
+              if vs.length == mCount.toNat then
+                unshareMaskArray κ hShareWf (.poly elem tyApps cArgs trArgs) vs 64
+              else ∅
+            | _ => ∅
+          | _, _ => ∅
+        | .TypeVar depth vid =>
+          if depth == 0 then
+            match harg : tyApps[vid]? with
+            | some a =>
+              have _hlt := List.sizeOf_lt_of_mem (List.mem_of_getElem? harg)
+              unshareMaskApp κ hShareWf a v aliasFuel
+            | none => ∅
+          else ∅
+        | .TraitType trId assocId extraTys extraConsts extraTrs =>
+          match aliasFuel with
+          | 0 => ∅
+          | aliasFuel' + 1 =>
+            match resolveTraitTypeApp? T pc.bundle rTys tyApps cArgs rTrs trArgs
+                    trId assocId extraTys extraConsts extraTrs with
+            | some a => unshareMaskApp κ hShareWf a v aliasFuel'
+            | none => ∅
+        | .Adt declId tArgs cArgs' trArgs' =>
+          match findAdt? pc.bundle declId,
+                resolveConstsAndTraitsLocal T pc.bundle monoEnv cArgs' trArgs' 63 with
+          | .ok adt, .ok (mConsts', rTraits') =>
+            let subApps := tArgs.map (fun tid => TyApp.poly tid tyApps cArgs trArgs)
+            let subTrArgs := buildTraitArgs pc.bundle tyApps cArgs trArgs trArgs' rTraits'
+            match adt.kind with
+            | .Alias inner =>
+              match aliasFuel with
+              | 0 => ∅
+              | aliasFuel' + 1 =>
+                unshareMaskApp κ hShareWf (.poly inner subApps mConsts' subTrArgs) v aliasFuel'
+            | _ =>
+              match hsem : sem.adtEnv declId with
+              | some entry =>
+                match TyApp.resolveList? T pc κ subApps true 64 with
+                | .ok rSub => (hShareWf declId entry hsem).adtUnshareMask rSub mConsts' rty v
+                | .error _ => ∅
+              | none =>
+                if adt.isBox then
+                  match subApps[0]?, v with
+                  | some innerApp, .box _ inner_v =>
+                    unshareMaskApp κ hShareWf innerApp inner_v 64
+                  | _, _ => ∅
+                else if adt.isUnsafeCell then
+                  match v, rty.ty.layout? T with
+                  | .unsafeCellShr cid _, some (.Sized _ _) => ↑(pcellN .@ cid)
+                  | _, _ => ∅
+                else
+                  match adt.kind with
+                  | .Struct fields =>
+                    let fieldApps := fields.map (fun fid => .poly fid subApps mConsts' subTrArgs)
+                    match rty.ty, v with
+                    | .Tuple sizedFields _ none, .tuple vs =>
+                      if vs.length == sizedFields.length && vs.length == fieldApps.length then
+                        unshareMaskFieldList κ hShareWf fieldApps vs 64
+                      else ∅
+                    | _, _ => ∅
+                  | .Enum variants =>
+                    match rty.ty, v with
+                    | .Enum vmap _ _ _ _, .variant d vs =>
+                      match variants.find? (fun (_, vd, _) => vd == d), vmap.get d with
+                      | some (_, _, vFields), some var =>
+                        let vFieldApps := vFields.map (fun fid => .poly fid subApps mConsts' subTrArgs)
+                        match var.ty with
+                        | .Tuple vSized _ none =>
+                          if vs.length == vSized.length && vs.length == vFieldApps.length then
+                            unshareMaskFieldList κ hShareWf vFieldApps vs 64
+                          else ∅
+                        | _ => ∅
+                      | _, _ => ∅
+                    | _, _ => ∅
+                  | _ => ∅
+          | _, _ => ∅
+        | _ => ∅
+      | _, _, _, _ => ∅
+  termination_by (sizeOf v, aliasFuel, sizeOf t, 1)
+  decreasing_by
+    all_goals
+      first
+      | (apply Prod.Lex.left; change _ < _; first
+          | assumption
+          | (simp only [LLBCVal.borrowMut.sizeOf_spec]; omega)
+          | (simp only [LLBCVal.box.sizeOf_spec]; omega)
+          | (simp only [LLBCVal.array.sizeOf_spec]; omega)
+          | (simp only [LLBCVal.tuple.sizeOf_spec]; omega)
+          | (simp only [LLBCVal.variant.sizeOf_spec]; omega))
+      | (apply Prod.Lex.right; apply Prod.Lex.left; change _ < _; omega)
+      | (apply Prod.Lex.right; apply Prod.Lex.right; apply Prod.Lex.left; change _ < _;
+          simp only [TyApp.poly.sizeOf_spec]; omega)
+
+  /-- Union of `unshareMaskApp` across all array elements. -/
+  def unshareMaskArray (κ : InstCtx T GF pc sem) (hShareWf : SemCtxShareWf sem)
+      (elemApp : TyApp) : List LLBCVal → Nat → CoPset
+    | [], _ => ∅
+    | v :: vs, aliasFuel =>
+      unshareMaskApp κ hShareWf elemApp v aliasFuel ∪
+        unshareMaskArray κ hShareWf elemApp vs aliasFuel
+  termination_by vs aliasFuel => (sizeOf vs, aliasFuel, 0, 2)
+  decreasing_by
+    all_goals
+      apply Prod.Lex.left; simp_wf; omega
+
+  /-- Union of `unshareMaskApp` across aligned field type applications and field values. -/
+  def unshareMaskFieldList (κ : InstCtx T GF pc sem) (hShareWf : SemCtxShareWf sem) :
+      List TyApp → List LLBCVal → Nat → CoPset
+    | t :: ts, v :: vs, aliasFuel =>
+      unshareMaskApp κ hShareWf t v aliasFuel ∪
+        unshareMaskFieldList κ hShareWf ts vs aliasFuel
+    | _, _, _ => ∅
+  termination_by _ vs aliasFuel => (sizeOf vs, aliasFuel, 0, 2)
+  decreasing_by
+    all_goals
+      apply Prod.Lex.left; simp_wf; omega
+end
+
+/-- Polymorphic type ID wrapper for `unshareMaskApp`. -/
+def unshareMaskPoly (κ : InstCtx T GF pc sem) (hShareWf : SemCtxShareWf sem)
+    (pty : PolyTyId) (v : LLBCVal) : CoPset :=
+  unshareMaskApp κ hShareWf (TyApp.ofPoly κ pty) v 64
+
+theorem unshareMaskApp_base (κ : InstCtx T GF pc sem) (hShareWf : SemCtxShareWf sem)
+    (i : Nat) (v : LLBCVal) (aliasFuel : Nat) :
+    unshareMaskApp κ hShareWf (.base i) v aliasFuel =
+      (κ.tyArgs[i]?.map (·.unshareMask v)).getD ∅ := by
+  unfold unshareMaskApp; rfl
+
+theorem unshareMaskApp_assoc (κ : InstCtx T GF pc sem) (hShareWf : SemCtxShareWf sem)
+    (c a : Nat) (v : LLBCVal) (aliasFuel : Nat) :
+    unshareMaskApp κ hShareWf (.assoc c a) v aliasFuel =
+      (κ.traitArgs[c]?.bind (·.assocSem a) |>.map (·.unshareMask v)).getD ∅ := by
+  unfold unshareMaskApp; rfl
+
+theorem unshareMaskApp_empty_of_prim (κ : InstCtx T GF pc sem) (hShareWf : SemCtxShareWf sem)
+    {id : PolyTyId} {tyApps : List TyApp} {cArgs : List Int} {trArgs : List (TraitArg TyApp)}
+    {rty : ResolvedTy} {rTys : List ResolvedTy} {rTrs : List ResolvedTraitRef} {pty : PolyTyDef}
+    (hres : TyApp.resolve? T pc κ (.poly id tyApps cArgs trArgs) false 64 = .ok rty)
+    (hrl : TyApp.resolveList? T pc κ tyApps true 64 = .ok rTys)
+    (htrs : TyApp.resolveTraitArgs? T pc κ trArgs = .ok rTrs)
+    (hgp : getPolyTy? pc.bundle id = .ok pty)
+    (hprim : match pty with
+      | .Int _ | .Bool | .Char | .RawByte | .FnDef | .FnPtr | .RawPtr _ | .DynMetadata _
+      | .Never | .PtrMetadata _ | .Ref .Immutable _ | .Pattern _ _
+      | .Slice _ | .DynTrait _ _ _ _ | .Unsupported _ => True
+      | _ => False)
+    (v : LLBCVal) (aliasFuel : Nat) :
+    unshareMaskApp κ hShareWf (.poly id tyApps cArgs trArgs) v aliasFuel = ∅ := by
+  unfold unshareMaskApp
+  rw [hres, hrl, htrs, hgp]
+  cases pty with
+  | Ref m _ =>
+    cases m
+    · simp at hprim
+    · rfl
+  | Box _ _ | Array _ _ | TypeVar _ _ | TraitType _ _ _ _ _ | Adt _ _ _ _ => simp at hprim
+  | _ => rfl
+
+theorem unshareMaskApp_box (κ : InstCtx T GF pc sem) (hShareWf : SemCtxShareWf sem)
+    {id : PolyTyId} {tyApps : List TyApp} {cArgs : List Int} {trArgs : List (TraitArg TyApp)}
+    {rty : ResolvedTy} {rTys : List ResolvedTy} {rTrs : List ResolvedTraitRef}
+    {inner : PolyTyId} {alloc? : Option PolyTyId}
+    (hres : TyApp.resolve? T pc κ (.poly id tyApps cArgs trArgs) false 64 = .ok rty)
+    (hrl : TyApp.resolveList? T pc κ tyApps true 64 = .ok rTys)
+    (htrs : TyApp.resolveTraitArgs? T pc κ trArgs = .ok rTrs)
+    (hgp : getPolyTy? pc.bundle id = .ok (.Box inner alloc?))
+    (p' : MrPlace) (inner_v : LLBCVal) (aliasFuel : Nat) :
+    unshareMaskApp κ hShareWf (.poly id tyApps cArgs trArgs) (.box p' inner_v) aliasFuel =
+      unshareMaskApp κ hShareWf (.poly inner tyApps cArgs trArgs) inner_v 64 := by
+  conv => lhs; unfold unshareMaskApp; rw [hres, hrl, htrs, hgp]
+
+theorem unshareMaskApp_unsafeCell (κ : InstCtx T GF pc sem) (hShareWf : SemCtxShareWf sem)
+    {id : PolyTyId} {tyApps : List TyApp} {cArgs : List Int} {trArgs : List (TraitArg TyApp)}
+    {rty : ResolvedTy} {rTys : List ResolvedTy} {rTrs : List ResolvedTraitRef}
+    {declId : Nat} {tArgs : List PolyTyId} {cArgs' : List PolyConst} {trArgs' : List TraitRefId}
+    {adt : PolyAdtDecl} {mConsts' : List Int} {rTraits' : List ResolvedTraitRef}
+    {sz : Size} {al : Align}
+    (hres : TyApp.resolve? T pc κ (.poly id tyApps cArgs trArgs) false 64 = .ok rty)
+    (hrl : TyApp.resolveList? T pc κ tyApps true 64 = .ok rTys)
+    (htrs : TyApp.resolveTraitArgs? T pc κ trArgs = .ok rTrs)
+    (hgp : getPolyTy? pc.bundle id = .ok (.Adt declId tArgs cArgs' trArgs'))
+    (hadt : findAdt? pc.bundle declId = .ok adt)
+    (_hna : ∀ inner, adt.kind ≠ .Alias inner)
+    (hct : resolveConstsAndTraitsLocal T pc.bundle
+      { tyArgs := rTys, constArgs := cArgs, traitArgs := rTrs } cArgs' trArgs' 63 =
+      .ok (mConsts', rTraits'))
+    (hnone : sem.adtEnv declId = none)
+    (hnotBox : adt.isBox = false) (huc : adt.isUnsafeCell = true)
+    (hlay : rty.ty.layout? T = some (.Sized sz al))
+    (cid : CellId) (γ_sh : GName) (aliasFuel : Nat) :
+    unshareMaskApp κ hShareWf (.poly id tyApps cArgs trArgs)
+        (.unsafeCellShr cid γ_sh) aliasFuel = ↑(pcellN .@ cid) := by
+  unfold unshareMaskApp
+  rw [hres, hrl, htrs, hgp]; dsimp only
+  rw [hadt, hct]; dsimp only
+  cases hk : adt.kind with
+  | Alias inner => exact absurd hk (_hna inner)
+  | _ =>
+    dsimp only
+    split
+    · rename_i hbad; rw [hnone] at hbad; cases hbad
+    · simp only [hnotBox, huc, hlay, Bool.false_eq_true, ↓reduceIte]
+
+end UnshareMask
+
+/-! ## Section 2b: `.Pattern`, `.PtrMetadata`, & `.TraitType` Shareability Helpers -/
+
+section PatternAndTraitHelpers
+
+private theorem resolveList?_length_local {T : Type} [Target T] {GF : BundledGFunctors} {hlc : HasLC}
+    [InvGS_gen hlc GF] [BasicMemGS T GF] [LLBCBaseGS GF]
+    {pc : ProgCtx T} {sem : SemCtx T GF pc} (κ : InstCtx T GF pc sem) :
+    ∀ (ts : List TyApp) (allowPo : Bool) (fuel : Nat) (rs : List ResolvedTy),
+      TyApp.resolveList? T pc κ ts allowPo fuel = .ok rs → rs.length = ts.length
+  | [], _, _, rs, h => by
+    simp only [TyApp.resolveList?, Pure.pure, Except.pure, Except.ok.injEq] at h
+    subst h; rfl
+  | t :: ts', allowPo, fuel, rs, h => by
+    simp only [TyApp.resolveList?, bind, Except.bind, Pure.pure, Except.pure] at h
+    cases ht : TyApp.resolve? T pc κ t allowPo fuel with
+    | error _ => simp [ht] at h
+    | ok _ =>
+      simp only [ht] at h
+      cases hts : TyApp.resolveList? T pc κ ts' allowPo fuel with
+      | error _ => simp [hts] at h
+      | ok rs' =>
+        simp only [hts, Except.ok.injEq] at h
+        subst h
+        simp [resolveList?_length_local κ ts' allowPo fuel rs' hts]
+
+private theorem map_fst_zip_snd_of_length {α β γ : Type _} (f : α × β → γ)
+    (xs : List α) (ys : List β) (h : xs.length = ys.length) :
+    ((xs.zip ys).map (fun p => (p.2, f p))).map (·.1) = ys := by
+  induction xs generalizing ys with
+  | nil =>
+    cases ys with
+    | nil => rfl
+    | cons _ _ => simp at h
+  | cons x xs ih =>
+    cases ys with
+    | nil => simp at h
+    | cons y ys =>
+      simp only [List.length_cons, Nat.succ.injEq] at h
+      simp only [List.zip_cons_cons, List.map_cons, ih ys h]
+
+private theorem copset_union_sub_left {A B E : CoPset} (h : A ∪ B ⊆ E) : A ⊆ E :=
+  fun x hx => h x (CoPset.in_union.mpr (.inl hx))
+
+private theorem copset_union_sub_right {A B E : CoPset} (h : A ∪ B ⊆ E) : B ⊆ E :=
+  fun x hx => h x (CoPset.in_union.mpr (.inr hx))
+
+/-- From `concretizesApp` at one of the 8 primitive constructors, deduce `ShareRel v v` and
+    `evalOwnNoAddr`. -/
+theorem concretizesApp_to_evalOwnNoAddr_of_primBase
+    {T : Type} [Target T] {GF : BundledGFunctors} {hlc : HasLC}
+    [InvGS_gen hlc GF] [BasicMemGS T GF] [LLBCBaseGS GF]
+    {pc : ProgCtx T} {sem : SemCtx T GF pc}
+    (κ : InstCtx T GF pc sem) (Φ : TyApp → SemTyPreds GF)
+    {base : PolyTyId} {tyApps : List TyApp} {cArgs : List Int} {trArgs : List (TraitArg TyApp)}
+    {pty : PolyTyDef}
+    (hprim : match pty with
+      | .Int _ | .Bool | .Char | .RawByte | .FnDef | .FnPtr | .RawPtr _ | .DynMetadata _ => True
+      | _ => False)
+    (hgp : getPolyTy? pc.bundle base = .ok pty)
+    (γt : LLBCThreadId) (v : LLBCVal) (mv : MrValue) (af : Nat) :
+    concretizesApp κ (.poly base tyApps cArgs trArgs) v mv af ⊢@{IProp GF}
+      ⌜ShareRel v v⌝ ∗
+      evalOwnNoAddr κ Φ (.poly base tyApps cArgs trArgs) γt v af := by
+  cases hres : TyApp.resolve? T pc κ (.poly base tyApps cArgs trArgs) false 64 with
+  | error _ => unfold concretizesApp; rw [hres]; iintro %hf; cases hf
+  | ok rty =>
+    cases hrl : TyApp.resolveList? T pc κ tyApps true 64 with
+    | error _ => unfold concretizesApp; rw [hres, hrl]; iintro %hf; cases hf
+    | ok rTys =>
+      cases htrs : TyApp.resolveTraitArgs? T pc κ trArgs with
+      | error _ => unfold concretizesApp; rw [hres, hrl, htrs]; iintro %hf; cases hf
+      | ok rTrs =>
+        unfold concretizesApp evalOwnNoAddr
+        rw [hres, hrl, htrs, hgp]
+        dsimp only
+        cases pty with
+        | Int it =>
+          iintro ⟨%n, %hv, _, %hcan⟩
+          subst hv
+          isplitr; · ipureintro; exact .int n
+          iexists n; ipureintro; exact ⟨rfl, hcan⟩
+        | Bool =>
+          iintro ⟨%b, %hv, _⟩
+          subst hv
+          isplitr; · ipureintro; exact .bool b
+          iexists b; ipureintro; rfl
+        | Char =>
+          iintro ⟨%c, %hv, _, %hch⟩
+          subst hv
+          isplitr; · ipureintro; exact .char c
+          iexists c; ipureintro; exact ⟨rfl, hch⟩
+        | RawByte =>
+          iintro ⟨%b, %hv, _⟩
+          subst hv
+          isplitr; · ipureintro; exact .rawByte b
+          iexists b; ipureintro; rfl
+        | FnDef =>
+          iintro ⟨%hv, _⟩
+          subst hv
+          isplitr; · ipureintro; exact .fnDef
+          ipureintro; rfl
+        | FnPtr =>
+          iintro ⟨%p, ⟨%hv, _⟩, Hval⟩
+          subst hv
+          isplitr; · ipureintro; exact .fnPtr p
+          iexists p; isplitr; · ipureintro; rfl
+          iexact Hval
+        | RawPtr _ | DynMetadata _ =>
+          iintro ⟨%p, ⟨%hv, _⟩, Hval⟩
+          subst hv
+          isplitr; · ipureintro; exact .rawPtr p
+          iexists p; isplitr; · ipureintro; rfl
+          iexact Hval
+        | _ => simp at hprim
+
+/-- Pure-scalar fallback for `.TraitType`: when `isPureScalarTy ty = true`,
+    `concretizesResolvedTy` implies `ShareRel v v`. -/
+theorem concretizesResolvedTy_pureScalar_shareRel
+    {T : Type} [Target T] {GF : BundledGFunctors}
+    [BasicMemGS T GF] [LLBCBaseGS GF]
+    (pc : ProgCtx T) (ty : Ty) (v : LLBCVal) (mv : MrValue)
+    (hps : isPureScalarTy ty = true) :
+    concretizesResolvedTy T pc ty v mv ⊢@{IProp GF} ⌜ShareRel v v⌝ := by
+  cases ty with
+  | Bool =>
+    unfold concretizesResolvedTy
+    iintro ⟨%b, %hv, _⟩; subst hv; ipureintro; exact .bool b
+  | Int _ =>
+    unfold concretizesResolvedTy
+    iintro ⟨%n, %hv, _, _⟩; subst hv; ipureintro; exact .int n
+  | Tuple sizedFields head unsized =>
+    cases unsized with
+    | some _ => simp [isPureScalarTy] at hps
+    | none =>
+      cases sizedFields with
+      | nil =>
+        unfold concretizesResolvedTy
+        simp only [List.isEmpty_nil, ↓reduceIte]
+        iintro ⟨%hv, _⟩
+        rcases hv with rfl | rfl <;> ipureintro
+        · exact .tuple .nil
+        · exact .fnDef
+      | cons _ _ => simp [isPureScalarTy] at hps
+  | Ptr ptrTy =>
+    cases ptrTy with
+    | VTablePtr _ =>
+      unfold concretizesResolvedTy
+      iintro ⟨%p, ⟨%hv, _⟩, _⟩; subst hv; ipureintro; exact .rawPtr p
+    | _ => simp [isPureScalarTy] at hps
+  | _ => simp [isPureScalarTy] at hps
+
+private theorem concretizesApp_ptrMetadata_shareRel
+    {T : Type} [Target T] {GF : BundledGFunctors} {hlc : HasLC}
+    [InvGS_gen hlc GF] [BasicMemGS T GF] [LLBCBaseGS GF]
+    {pc : ProgCtx T} {sem : SemCtx T GF pc}
+    (κ : InstCtx T GF pc sem)
+    {id : PolyTyId} {tyApps : List TyApp} {cArgs : List Int} {trArgs : List (TraitArg TyApp)}
+    {rty : ResolvedTy} {rTys : List ResolvedTy} {rTrs : List ResolvedTraitRef} {pt : PolyTyId}
+    (hres : TyApp.resolve? T pc κ (.poly id tyApps cArgs trArgs) false 64 = .ok rty)
+    (hrl : TyApp.resolveList? T pc κ tyApps true 64 = .ok rTys)
+    (htrs : TyApp.resolveTraitArgs? T pc κ trArgs = .ok rTrs)
+    (hgp : getPolyTy? pc.bundle id = .ok (.PtrMetadata pt))
+    (v : LLBCVal) (mv : MrValue) :
+    concretizesApp κ (.poly id tyApps cArgs trArgs) v mv 64 ⊢@{IProp GF} ⌜ShareRel v v⌝ := by
+  unfold concretizesApp
+  rw [hres, hrl, htrs, hgp]
+  dsimp only
+  cases rty.ty with
+  | Tuple _ _ _ => iintro ⟨%hv, _⟩; subst hv; ipureintro; exact .tuple .nil
+  | Int _ => iintro ⟨%n, %hv, _⟩; subst hv; ipureintro; exact .int n
+  | Ptr _ => iintro ⟨%ptr, ⟨%hv, _⟩, _⟩; subst hv; ipureintro; exact .rawPtr ptr
+  | _ => iintro %hf; cases hf
+
+end PatternAndTraitHelpers
+
+/-! ## Section 3: Keyed `shareValPlace` & `unshareValPlace` -/
+
+section ShareUnshareKeyed
+
+local macro "clean_outer_loan" hno:ident hbot:ident : tactic =>
+  `(tactic| (
+    split
+    { rename_i heq_ol
+      split at heq_ol
+      { simp [LLBCVal.hasNoBot] at $hbot:ident }
+      { simp [LLBCVal.hasOuterLoan] at $hno:ident }
+      { simp [LLBCVal.hasOuterLoan] at $hno:ident }
+      { cases heq_ol } }
+    try dsimp only))
+
+local macro "clean_outer_loan_rel" hrel:ident : tactic =>
+  `(tactic| (
+    split
+    { rename_i heq_ol
+      split at heq_ol
+      { exact absurd rfl ($hrel:ident).ne_bot_left }
+      { have hno_ol := ($hrel:ident).hasOuterLoan_left
+        simp [LLBCVal.hasOuterLoan] at hno_ol }
+      { have hno_ol := ($hrel:ident).hasOuterLoan_left
+        simp [LLBCVal.hasOuterLoan] at hno_ol }
+      { cases heq_ol } }
+    try dsimp only))
+
+variable {T : Type} [Target T] {GF : BundledGFunctors} {hlc : HasLC}
+  [InvGS_gen hlc GF] [BasicMemGS T GF] [LLBCBaseGS GF]
+  {pc : ProgCtx T} {sem : SemCtx T GF pc}
+
+private theorem box_share_structural
+    (κ : InstCtx T GF pc sem)
+    (innerApp : TyApp) (γt : LLBCThreadId) (p p' : MrPlace) (inner_v : LLBCVal) (rtyTy : Ty)
+    (E F : CoPset)
+    (hrec : evalOwnPlace κ (evalTyAppPreds κ) innerApp γt p' inner_v 64 ∗ NaPool γt F ⊢@{IProp GF}
+      |={E}=> ∃ inner_v_sh, ⌜ShareRel inner_v inner_v_sh⌝ ∗
+        evalShrPlace κ (evalTyAppPreds κ) innerApp γt 1 p' inner_v_sh 64 ∗ NaPool γt F) :
+    iprop(∃ (id : AllocId) (sz : Size) (al : Align),
+      ⌜p'.ptr.thin_pointer.provenance = some (id, ()) ∧
+        p'.ptr.metadata = none ∧
+        p'.aligned = true ∧
+        0 < p'.ptr.thin_pointer.addr ∧
+        al.isAligned p'.ptr.thin_pointer.addr = true ∧
+        (match TyApp.resolve? T pc κ innerApp false 64 with
+         | .ok irty => irty.ty.layout? T = some (.Sized sz al)
+         | .error _ => False)⌝ ∗
+      live_place_pts T pc.env p (.own 1) (.Ptr p'.ptr) rtyTy ∗
+      stackSlotTok T id .Heap p'.ptr.thin_pointer.addr sz al ∗
+      evalOwnPlace κ (evalTyAppPreds κ) innerApp γt p' inner_v 64) ∗ NaPool γt F ⊢@{IProp GF}
+      |={E}=> ∃ v_sh, ⌜ShareRel (.box p' inner_v) v_sh⌝ ∗
+        (match v_sh with
+         | .box q' inner_v_sh =>
+           iprop(∃ (id : AllocId) (sz : Size) (al : Align),
+             ⌜q'.ptr.thin_pointer.provenance = some (id, ()) ∧
+               q'.ptr.metadata = none ∧
+               q'.aligned = true ∧
+               0 < q'.ptr.thin_pointer.addr ∧
+               al.isAligned q'.ptr.thin_pointer.addr = true ∧
+               (match TyApp.resolve? T pc κ innerApp false 64 with
+                | .ok irty => irty.ty.layout? T = some (LayoutStrategy.Sized sz al)
+                | .error _ => False)⌝ ∗
+             live_place_pts T pc.env p (.own 1) (.Ptr q'.ptr) rtyTy ∗
+             alloc_info (T := T) id .Heap q'.ptr.thin_pointer.addr sz al ∗
+             (if sz.bytesNat = 0 then alloc_alive (T := T) id .Heap sz (.own 1) else emp) ∗
+             evalShrPlace κ (evalTyAppPreds κ) innerApp γt 1 q' inner_v_sh 64)
+         | _ => iprop(⌜False⌝)) ∗ NaPool γt F := by
+  iintro ⟨⟨%id, %sz, %al, %hp, Hpts, Hss, Hin⟩, Hpool⟩
+  unfold stackSlotTok
+  icases Hss with ⟨#Hinfo, Hal⟩
+  imod hrec $$ [Hin Hpool] with ⟨%inner_v_sh, %hrel, Hin_sh, Hpool'⟩
+  · iframe Hin Hpool
+  imodintro
+  iexists (.box p' inner_v_sh)
+  isplitr; · ipureintro; exact .box hrel
+  dsimp only
+  isplitr [Hpool']
+  · iexists id, sz, al
+    isplitr; · ipureintro; exact hp
+    iframe Hpts Hinfo Hal Hin_sh
+  · iexact Hpool'
+
+private theorem unsafeCell_share_helper
+    (γt : LLBCThreadId)
+    (p : MrPlace) (rtyTy : Ty) (sz : Size) (al : Align) (cid : CellId) (bs : List ByteVal)
+    (hlay : rtyTy.layout? T = some (.Sized sz al)) (E F : CoPset) :
+    iprop(⌜bs.length = sz.bytesNat⌝ ∗
+      live_place_pts_raw T pc.env p (.own 1) bs rtyTy ∗
+      pcellAuth cid (some bs) ∗
+      (∃ q_idle, pcellPark cid 1 q_idle)) ∗ NaPool γt F ⊢@{IProp GF}
+      |={E}=> ∃ v_sh, ⌜ShareRel (.unsafeCell cid bs) v_sh⌝ ∗
+        (match v_sh with
+         | LLBCVal.unsafeCellShr cid' γ_sh =>
+           iprop(∃ id off kind ba asz aal,
+             ⌜sz.bytesNat > 0 → Size.bytesNat asz > 0⌝ ∗
+             place_meta T p rtyTy id off ∗
+             alloc_info (T := T) id kind ba asz aal ∗
+             (if h : asz.bytesNat > 0 then
+               alloc_alive_nat T id kind asz (.own 1) (qp_nat_inv asz.bytesNat h) sz.bytesNat
+              else emp) ∗
+             pcellInv (hlc := hlc) T id off sz.bytesNat cid' γ_sh ∗
+             CancelableInvariant.own γ_sh 1)
+         | _ => iprop(⌜False⌝)) ∗ NaPool γt F := by
+  iintro ⟨⟨%hlen, Hraw, Hauth, Hpark⟩, Hpool⟩
+  unfold live_place_pts_raw
+  icases Hraw with ⟨%id, %kind, %ba, %asz, %aal, %off, %sz', %al', %hp, #Hinfo, Hsl⟩
+  have hsz_eq : sz' = sz := by have h1 := hp.2.2.2.1; rw [hlay] at h1; cases h1; rfl
+  have hal_eq : al' = al := by have h1 := hp.2.2.2.1; rw [hlay] at h1; cases h1; rfl
+  subst sz'; subst al'
+  have hmeta : ⊢@{IProp GF} alloc_info (T := T) id kind ba asz aal -∗ place_meta T p rtyTy id off := by
+    iintro #Hi
+    unfold place_meta
+    iexists kind, ba, asz, aal, sz, al
+    isplitr; · ipureintro; exact ⟨hp.1, hp.2.1, hp.2.2.1, hp.2.2.2.1, hp.2.2.2.2.1, hp.2.2.2.2.2.1⟩
+    iexact Hi
+  ihave #Hpm := hmeta $$ Hinfo
+  by_cases hpos : sz.bytesNat > 0
+  · have hbs_pos : bs.length > 0 := by omega
+    icases (live_slice_pts_to_raw_and_alive id off (.own 1) bs hbs_pos).mp $$ Hsl with
+      ⟨%k', %ba', %asz', %aal', %hasz', #Hi', Hslice, Hal⟩
+    ihave %heq := alloc_info_agree (T := T) id kind k' ba ba' asz asz' aal aal' $$ Hinfo Hi'
+    obtain ⟨rfl, rfl, rfl, rfl⟩ := heq
+    imod pcell_share (T := T) (E := E) (id := id) (off := off) (len := sz.bytesNat)
+        (cid := cid) (bs := bs) $$ Hslice [ ] Hauth Hpark with ⟨%γ_sh, #Hinv, Hown⟩
+    · ipureintro; exact hlen
+    imodintro
+    iexists (LLBCVal.unsafeCellShr cid γ_sh)
+    isplitr; · ipureintro; exact .unsafeCell cid bs γ_sh
+    dsimp only
+    isplitr [Hpool]
+    · iexists id, off, kind, ba, asz, aal
+      isplitr; · ipureintro; exact fun _ => hasz'
+      isplitr; · iexact Hpm
+      isplitr; · iexact Hinfo
+      isplitl [Hal]
+      · rw [dite_eq_left_of_eq_true (eq_true hasz')]
+        rw [(alloc_alive_nat_pos id kind asz (.own 1) (qp_nat_inv asz.bytesNat hasz') sz.bytesNat hpos).to_eq]
+        have hq : qpMulNat bs.length hbs_pos (qp_nat_inv_default asz.bytesNat) =
+            qpMulNat sz.bytesNat hpos (qp_nat_inv asz.bytesNat hasz') := by
+          rw [qp_nat_inv_default_pos asz.bytesNat hasz']; ext; simp [qpMulNat_val, hlen]
+        rw [hq]
+        iexact Hal
+      · iframe Hinv Hown
+    · iexact Hpool
+  · have hz : sz.bytesNat = 0 := by omega
+    have hbs_nil : bs = [] := List.length_eq_zero_iff.mp (hlen.trans hz)
+    subst hbs_nil
+    have hslice_emp : ⊢@{IProp GF} alloc_slice_pts (T := T) id off (.own 1) [] := by
+      unfold alloc_slice_pts; itrivial
+    ihave Hslice := hslice_emp
+    imod pcell_share (T := T) (E := E) (id := id) (off := off) (len := sz.bytesNat)
+        (cid := cid) (bs := []) $$ Hslice [ ] Hauth Hpark with ⟨%γ_sh, #Hinv, Hown⟩
+    · ipureintro; exact hlen
+    imodintro
+    iexists (LLBCVal.unsafeCellShr cid γ_sh)
+    isplitr; · ipureintro; exact .unsafeCell cid [] γ_sh
+    dsimp only
+    isplitr [Hpool]
+    · iexists id, off, kind, ba, asz, aal
+      isplitr; · ipureintro; exact fun h => absurd h hpos
+      isplitr; · iexact Hpm
+      isplitr; · iexact Hinfo
+      isplitr
+      · split
+        · next h =>
+          rw [hz, (alloc_alive_nat_zero (T := T) id kind asz (.own 1) (qp_nat_inv asz.bytesNat h)).to_eq]
+          itrivial
+        · itrivial
+      · iframe Hinv Hown
+    · iexact Hpool
+
+private theorem evalOwnPlaceArrayElems_share_keyed
+    (κ : InstCtx T GF pc sem)
+    (elemApp : TyApp) (p : MrPlace) (elemSz : Size) (γt : LLBCThreadId) (E : CoPset) :
+    ∀ (idx : Nat) (vs : List LLBCVal) (F : CoPset),
+      vs.all LLBCVal.hasNoLoans = true →
+      vs.all LLBCVal.hasNoBot = true →
+      (∀ w ∈ vs, ∀ i F' E', w.hasNoLoans = true → w.hasNoBot = true →
+        evalOwnPlace κ (evalTyAppPreds κ) elemApp γt (placeOffset p ⟨i * elemSz.raw⟩) w 64 ∗
+          NaPool γt F' ⊢@{IProp GF}
+          |={E'}=> ∃ w_sh, ⌜ShareRel w w_sh⌝ ∗
+            evalShrPlace κ (evalTyAppPreds κ) elemApp γt 1 (placeOffset p ⟨i * elemSz.raw⟩) w_sh 64 ∗
+              NaPool γt F') →
+      evalOwnPlaceArrayElems κ (evalTyAppPreds κ) elemApp p elemSz idx γt vs 64 ∗ NaPool γt F ⊢@{IProp GF}
+        |={E}=> ∃ vs_sh : List LLBCVal, ⌜List.Forall₂ ShareRel vs vs_sh⌝ ∗
+          evalShrPlaceArrayElems κ (evalTyAppPreds κ) elemApp 1 p elemSz idx γt vs_sh 64 ∗ NaPool γt F
+  | _, [], _, _, _, _ => by
+    unfold evalOwnPlaceArrayElems evalShrPlaceArrayElems
+    iintro ⟨_, Hpool⟩
+    imodintro
+    iexists []
+    isplitr; · ipureintro; exact .nil
+    isplitr; · itrivial
+    iexact Hpool
+  | idx, w :: ws, F, hno, hbot, hrec => by
+    simp only [List.all_cons, Bool.and_eq_true] at hno hbot
+    have hw := hrec w (by simp) idx F E hno.1 hbot.1
+    have hws := evalOwnPlaceArrayElems_share_keyed κ elemApp p elemSz γt E
+      (idx + 1) ws F hno.2 hbot.2 (fun u hu i F' E' => hrec u (List.mem_cons_of_mem _ hu) i F' E')
+    unfold evalOwnPlaceArrayElems
+    iintro ⟨⟨Hw, Hws⟩, Hpool⟩
+    imod hw $$ [Hw Hpool] with ⟨%w_sh, %hrel, Hw_sh, Hpool1⟩
+    · iframe Hw Hpool
+    imod hws $$ [Hws Hpool1] with ⟨%ws_sh, %hfa, Hws_sh, Hpool2⟩
+    · iframe Hws Hpool1
+    imodintro
+    iexists (w_sh :: ws_sh)
+    isplitr; · ipureintro; exact .cons hrel hfa
+    have hunf : evalShrPlaceArrayElems κ (evalTyAppPreds κ) elemApp 1 p elemSz idx γt (w_sh :: ws_sh) 64 =
+        iprop(evalShrPlace κ (evalTyAppPreds κ) elemApp γt 1 (placeOffset p ⟨idx * elemSz.raw⟩) w_sh 64 ∗
+          evalShrPlaceArrayElems κ (evalTyAppPreds κ) elemApp 1 p elemSz (idx + 1) γt ws_sh 64) := by
+      conv => lhs; unfold evalShrPlaceArrayElems
+    rw [hunf]
+    iframe Hw_sh Hws_sh Hpool2
+
+private theorem evalOwnPlaceFieldList_share_keyed
+    (κ : InstCtx T GF pc sem)
+    (p : MrPlace) (γt : LLBCThreadId) (E : CoPset) :
+    ∀ (ts : List TyApp) (fs : List (Offset × Ty)) (vs : List LLBCVal) (F : CoPset),
+      vs.all LLBCVal.hasNoLoans = true →
+      vs.all LLBCVal.hasNoBot = true →
+      (∀ t ∈ ts, ∀ (f : Offset × Ty) (w : LLBCVal), w ∈ vs → ∀ F' E',
+        w.hasNoLoans = true → w.hasNoBot = true →
+        evalOwnPlace κ (evalTyAppPreds κ) t γt (placeOffset p f.1) w 64 ∗
+          NaPool γt F' ⊢@{IProp GF}
+          |={E'}=> ∃ w_sh, ⌜ShareRel w w_sh⌝ ∗
+            evalShrPlace κ (evalTyAppPreds κ) t γt 1 (placeOffset p f.1) w_sh 64 ∗
+              NaPool γt F') →
+      evalOwnPlaceFieldList κ (evalTyAppPreds κ) ts p fs γt vs 64 ∗ NaPool γt F ⊢@{IProp GF}
+        |={E}=> ∃ vs_sh : List LLBCVal, ⌜List.Forall₂ ShareRel vs vs_sh⌝ ∗
+          evalShrPlaceFieldList κ (evalTyAppPreds κ) ts 1 p fs γt vs_sh 64 ∗ NaPool γt F
+  | [], [], [], _, _, _, _ => by
+    unfold evalOwnPlaceFieldList evalShrPlaceFieldList
+    iintro ⟨_, Hpool⟩
+    imodintro
+    iexists []
+    isplitr; · ipureintro; exact .nil
+    isplitr; · itrivial
+    iexact Hpool
+  | t :: ts, f :: fs, w :: ws, F, hno, hbot, hrec => by
+    simp only [List.all_cons, Bool.and_eq_true] at hno hbot
+    have hw := hrec t (by simp) f w (by simp) F E hno.1 hbot.1
+    have hws := evalOwnPlaceFieldList_share_keyed κ p γt E ts fs ws F
+      hno.2 hbot.2 (fun t' ht' f' w' hw' =>
+        hrec t' (List.mem_cons_of_mem _ ht') f' w' (List.mem_cons_of_mem _ hw'))
+    unfold evalOwnPlaceFieldList
+    iintro ⟨⟨Hw, Hws⟩, Hpool⟩
+    imod hw $$ [Hw Hpool] with ⟨%w_sh, %hrel, Hw_sh, Hpool1⟩
+    · iframe Hw Hpool
+    imod hws $$ [Hws Hpool1] with ⟨%ws_sh, %hfa, Hws_sh, Hpool2⟩
+    · iframe Hws Hpool1
+    imodintro
+    iexists (w_sh :: ws_sh)
+    isplitr; · ipureintro; exact .cons hrel hfa
+    have hunf : evalShrPlaceFieldList κ (evalTyAppPreds κ) (t :: ts) 1 p (f :: fs) γt (w_sh :: ws_sh) 64 =
+        iprop(evalShrPlace κ (evalTyAppPreds κ) t γt 1 (placeOffset p f.1) w_sh 64 ∗
+          evalShrPlaceFieldList κ (evalTyAppPreds κ) ts 1 p fs γt ws_sh 64) := by
+      conv => lhs; unfold evalShrPlaceFieldList
+    rw [hunf]
+    iframe Hw_sh Hws_sh Hpool2
+  | [], _ :: _, _, _, _, _, _ | _ :: _, [], _, _, _, _, _
+  | [], [], _ :: _, _, _, _, _ | _ :: _, _ :: _, [], _, _, _, _ => by
+    unfold evalOwnPlaceFieldList; iintro ⟨%hf, _⟩; cases hf
+
+private theorem adtNonAlias_prefix_share
+    (κ : InstCtx T GF pc sem)
+    (hShareWf : SemCtxShareWf sem)
+    (declId : Nat) (adt : PolyAdtDecl)
+    (subApps : List TyApp) (mConsts' : List Int) (_rTraits' : List ResolvedTraitRef)
+    (rty : ResolvedTy) (γt : LLBCThreadId) (p : MrPlace) (v : LLBCVal) (E F : CoPset)
+    (ownBody : IProp GF) (shrBody : LLBCVal → IProp GF) :
+    v.hasNoLoans = true → v.hasNoBot = true →
+    (sem.adtEnv declId = none → adt.isBox = true →
+      ∀ innerApp p' inner_v, subApps[0]? = some innerApp → v = .box p' inner_v →
+        inner_v.hasNoLoans = true → inner_v.hasNoBot = true →
+        evalOwnPlace κ (evalTyAppPreds κ) innerApp γt p' inner_v 64 ∗ NaPool γt F ⊢@{IProp GF}
+          |={E}=> ∃ inner_v_sh, ⌜ShareRel inner_v inner_v_sh⌝ ∗
+            evalShrPlace κ (evalTyAppPreds κ) innerApp γt 1 p' inner_v_sh 64 ∗ NaPool γt F) →
+    (sem.adtEnv declId = none → adt.isBox = false → adt.isUnsafeCell = false →
+      ownBody ∗ NaPool γt F ⊢@{IProp GF}
+        |={E}=> ∃ v_sh, ⌜ShareRel v v_sh⌝ ∗ shrBody v_sh ∗ NaPool γt F) →
+    (match sem.adtEnv declId with
+     | some entry =>
+       match TyApp.resolveList? T pc κ subApps true 64 with
+       | .ok rSub =>
+         (entry.mkPreds
+           ((subApps.zip rSub).map fun (a, r) =>
+             (r,
+               if entry.isContractive then
+                 { evalTyAppPreds κ a with concretizes := concretizesApp κ a }
+               else
+                 { (evalTyAppPreds κ a).later with concretizes := concretizesApp κ a }))
+           mConsts' rty).ownPlace γt p v
+       | .error _ => iprop(⌜False⌝)
+     | none =>
+       if adt.isBox then
+         match subApps[0]? with
+         | some innerApp =>
+           match v with
+           | .box p' inner_v =>
+             iprop(∃ (id : AllocId) (sz : Size) (al : Align),
+               ⌜p'.ptr.thin_pointer.provenance = some (id, ()) ∧
+                 p'.ptr.metadata = none ∧
+                 p'.aligned = true ∧
+                 0 < p'.ptr.thin_pointer.addr ∧
+                 al.isAligned p'.ptr.thin_pointer.addr = true ∧
+                 (match TyApp.resolve? T pc κ innerApp false 64 with
+                  | .ok irty => irty.ty.layout? T = some (LayoutStrategy.Sized sz al)
+                  | .error _ => False)⌝ ∗
+               live_place_pts T pc.env p (.own 1) (.Ptr p'.ptr) rty.ty ∗
+               stackSlotTok T id .Heap p'.ptr.thin_pointer.addr sz al ∗
+               evalOwnPlace κ (evalTyAppPreds κ) innerApp γt p' inner_v 64)
+           | _ => iprop(⌜False⌝)
+         | none => iprop(⌜False⌝)
+       else if adt.isUnsafeCell then
+         match v, rty.ty.layout? T with
+         | .unsafeCell cid bs, some (.Sized sz _) =>
+           iprop(⌜bs.length = sz.bytesNat⌝ ∗
+             live_place_pts_raw T pc.env p (.own 1) bs rty.ty ∗
+             pcellAuth cid (some bs) ∗
+             (∃ q_idle, pcellPark cid 1 q_idle))
+         | _, _ => iprop(⌜False⌝)
+       else ownBody) ∗ NaPool γt F ⊢@{IProp GF}
+      |={E}=> ∃ v_sh, ⌜ShareRel v v_sh⌝ ∗
+        (match sem.adtEnv declId with
+         | some entry =>
+           match TyApp.resolveList? T pc κ subApps true 64 with
+           | .ok rSub =>
+             (entry.mkPreds
+               ((subApps.zip rSub).map fun (a, r) =>
+                 (r,
+                   if entry.isContractive then
+                     { evalTyAppPreds κ a with concretizes := concretizesApp κ a }
+                   else
+                     { (evalTyAppPreds κ a).later with concretizes := concretizesApp κ a }))
+               mConsts' rty).shrPlace γt 1 p v_sh
+           | .error _ => iprop(⌜False⌝)
+         | none =>
+           if adt.isBox then
+             match subApps[0]? with
+             | some innerApp =>
+               match v_sh with
+               | .box q' inner_v_sh =>
+                 iprop(∃ (id : AllocId) (sz : Size) (al : Align),
+                   ⌜q'.ptr.thin_pointer.provenance = some (id, ()) ∧
+                     q'.ptr.metadata = none ∧
+                     q'.aligned = true ∧
+                     0 < q'.ptr.thin_pointer.addr ∧
+                     al.isAligned q'.ptr.thin_pointer.addr = true ∧
+                     (match TyApp.resolve? T pc κ innerApp false 64 with
+                      | .ok irty => irty.ty.layout? T = some (LayoutStrategy.Sized sz al)
+                      | .error _ => False)⌝ ∗
+                   live_place_pts T pc.env p (.own 1) (.Ptr q'.ptr) rty.ty ∗
+                   alloc_info (T := T) id .Heap q'.ptr.thin_pointer.addr sz al ∗
+                   (if sz.bytesNat = 0 then alloc_alive (T := T) id .Heap sz (.own 1) else emp) ∗
+                   evalShrPlace κ (evalTyAppPreds κ) innerApp γt 1 q' inner_v_sh 64)
+               | _ => iprop(⌜False⌝)
+             | none => iprop(⌜False⌝)
+           else if adt.isUnsafeCell then
+             match v_sh, rty.ty.layout? T with
+             | .unsafeCellShr cid' γ_sh, some (.Sized sz _) =>
+               iprop(∃ id off kind ba asz aal,
+                 ⌜sz.bytesNat > 0 → asz.bytesNat > 0⌝ ∗
+                 place_meta T p rty.ty id off ∗
+                 alloc_info (T := T) id kind ba asz aal ∗
+                 (if h : asz.bytesNat > 0 then
+                   alloc_alive_nat T id kind asz (.own 1) (qp_nat_inv asz.bytesNat h) sz.bytesNat
+                  else emp) ∗
+                 pcellInv (hlc := hlc) T id off sz.bytesNat cid' γ_sh ∗
+                 CancelableInvariant.own γ_sh 1)
+             | _, _ => iprop(⌜False⌝)
+           else shrBody v_sh) ∗ NaPool γt F := by
+  intro hno hbot hBoxRec hrest
+  cases hsem : sem.adtEnv declId with
+  | some entry =>
+    cases hrsub : TyApp.resolveList? T pc κ subApps true 64 with
+    | error _ => dsimp only; iintro ⟨%hf, _⟩; cases hf
+    | ok rSub =>
+      dsimp only
+      have hentWf := hShareWf declId entry hsem
+      let args := (subApps.zip rSub).map fun (a, r) =>
+        (r, { evalTyAppPreds κ a with concretizes := concretizesApp κ a })
+      have hmap :
+          args.map (fun (r, P) => (r, if entry.isContractive then P else P.later)) =
+          (subApps.zip rSub).map (fun (a, r) => (r,
+            if entry.isContractive then
+              { evalTyAppPreds κ a with concretizes := concretizesApp κ a }
+            else
+              { (evalTyAppPreds κ a).later with concretizes := concretizesApp κ a })) := by
+        simp only [args, List.map_map]
+        congr 1
+      rw [← hmap]
+      iintro H
+      imod hentWf.mkPreds_share_keyed args mConsts' rty γt p v E F hno hbot $$ H with
+        ⟨%v_sh, ⟨%hrel, _⟩, Hsh, Hpool'⟩
+      imodintro
+      iexists v_sh
+      isplitr; · ipureintro; exact hrel
+      iframe Hsh Hpool'
+  | none =>
+    by_cases hbox : adt.isBox
+    · simp only [hbox, ↓reduceIte]
+      cases hsub0 : subApps[0]? with
+      | none => dsimp only; iintro ⟨%hf, _⟩; cases hf
+      | some innerApp =>
+        cases hv : v with
+        | box p' inner_v =>
+          dsimp only
+          have hno_in : inner_v.hasNoLoans = true := by simpa [hv] using hno
+          have hbot_in : inner_v.hasNoBot = true := by simpa [hv] using hbot
+          have hstep := box_share_structural κ innerApp γt p p' inner_v rty.ty E F
+            (hBoxRec hsem hbox innerApp p' inner_v hsub0 hv hno_in hbot_in)
+          iintro ⟨Hbox, Hpool⟩
+          imod hstep $$ [Hbox Hpool] with ⟨%v_sh, %hrel, Hsh, Hpool'⟩
+          · iframe Hbox Hpool
+          imodintro
+          iexists v_sh
+          isplitr; · ipureintro; exact hrel
+          cases v_sh with
+          | box q' inner_v_sh => dsimp only; iframe Hsh Hpool'
+          | _ => icases Hsh with %hf; cases hf
+        | _ => dsimp only; iintro ⟨%hf, _⟩; cases hf
+    · simp only [hbox, Bool.false_eq_true, ↓reduceIte]
+      by_cases huc : adt.isUnsafeCell
+      · simp only [huc, ↓reduceIte]
+        cases v with
+        | unsafeCell cid bs =>
+          cases hlay : rty.ty.layout? T with
+          | none => dsimp only; iintro ⟨%hf, _⟩; cases hf
+          | some lay =>
+            cases lay with
+            | Sized sz al =>
+              dsimp only
+              iintro ⟨Huc, Hpool⟩
+              have hstep := unsafeCell_share_helper (GF := GF) (pc := pc) γt p rty.ty sz al cid bs hlay E F
+              imod hstep $$ [Huc Hpool] with ⟨%v_sh, %hrel, Hsh, Hpool'⟩
+              · iframe Huc Hpool
+              imodintro
+              iexists v_sh
+              isplitr; · ipureintro; exact hrel
+              cases v_sh with
+              | unsafeCellShr cid' γ_sh => dsimp only; iframe Hsh Hpool'
+              | _ => icases Hsh with %hf; cases hf
+            | _ => dsimp only; iintro ⟨%hf, _⟩; cases hf
+        | _ => dsimp only; iintro ⟨%hf, _⟩; cases hf
+      · have hbox_f : adt.isBox = false := Bool.eq_false_iff.mpr hbox
+        have huc_f : adt.isUnsafeCell = false := Bool.eq_false_iff.mpr huc
+        simp only [huc_f, Bool.false_eq_true, ↓reduceIte]
+        exact hrest hsem hbox_f huc_f
+
+/-- Keyed sharing on `evalOwnPlace` → `evalShrPlace` at fixed `Φ := evalTyAppPreds κ`. -/
+theorem evalOwnPlace_share_keyed
+    (κ : InstCtx T GF pc sem)
+    (hShareWf : SemCtxShareWf sem)
+    (t : TyApp) (hShareable : ShareableApp κ t)
+    (γt : LLBCThreadId) (p : MrPlace) (v : LLBCVal) (E F : CoPset)
+    (aliasFuel : Nat)
+    (hno : v.hasNoLoans = true) (hbot : v.hasNoBot = true) :
+    evalOwnPlace κ (evalTyAppPreds κ) t γt p v aliasFuel ∗ NaPool γt F ⊢@{IProp GF}
+      |={E}=> ∃ v_sh, ⌜ShareRel v v_sh⌝ ∗
+        evalShrPlace κ (evalTyAppPreds κ) t γt 1 p v_sh aliasFuel ∗ NaPool γt F := by
+  cases t with
+  | base i =>
+    unfold evalOwnPlace evalShrPlace
+    cases hget : κ.tyArgs[i]? with
+    | none => iintro ⟨%hf, _⟩; cases hf
+    | some I => exact I.share_keyed γt p v E F hno hbot
+  | assoc c a =>
+    unfold evalOwnPlace evalShrPlace
+    cases hget : κ.traitArgs[c]?.bind (·.assocSem a) with
+    | none => iintro ⟨%hf, _⟩; cases hf
+    | some I => exact I.share_keyed γt p v E F hno hbot
+  | poly id tyApps cArgs trArgs =>
+    cases hres : TyApp.resolve? T pc κ (.poly id tyApps cArgs trArgs) false 64 with
+    | error _ => unfold evalOwnPlace; rw [hres]; iintro ⟨%hf, _⟩; cases hf
+    | ok rty =>
+      cases hrl : TyApp.resolveList? T pc κ tyApps true 64 with
+      | error _ => unfold evalOwnPlace; rw [hres, hrl]; iintro ⟨%hf, _⟩; cases hf
+      | ok rTys =>
+        cases htrs : TyApp.resolveTraitArgs? T pc κ trArgs with
+        | error _ => unfold evalOwnPlace; rw [hres, hrl, htrs]; iintro ⟨%hf, _⟩; cases hf
+        | ok rTrs =>
+          cases hgp : getPolyTy? pc.bundle id with
+          | error _ => unfold evalOwnPlace; rw [hres, hrl, htrs, hgp]; iintro ⟨%hf, _⟩; cases hf
+          | ok pty =>
+            unfold evalOwnPlace; rw [hres, hrl, htrs, hgp]; dsimp only
+            clean_outer_loan hno hbot
+            conv => rhs; arg 3; arg 1; ext v_sh; arg 2; arg 1; unfold evalShrPlace
+                    rw [hres, hrl, htrs, hgp]
+            dsimp only
+            cases pty with
+            | Int it =>
+              iintro ⟨⟨%n, ⟨%hv, %hcan⟩, Hpts⟩, Hpool⟩
+              subst hv; imodintro; iexists (.int n)
+              isplitr; · ipureintro; exact .int n
+              isplitr [Hpool]; · iexists n; isplitr; · { ipureintro; exact ⟨rfl, hcan⟩ }; iexact Hpts
+              · iexact Hpool
+            | Bool =>
+              iintro ⟨⟨%b, %hv, Hpts⟩, Hpool⟩
+              subst hv; imodintro; iexists (.bool b)
+              isplitr; · ipureintro; exact .bool b
+              isplitr [Hpool]; · iexists b; isplitr; · { ipureintro; rfl }; iexact Hpts
+              · iexact Hpool
+            | Char =>
+              iintro ⟨⟨%c, ⟨%hv, %hch⟩, Hpts⟩, Hpool⟩
+              subst hv; imodintro; iexists (.char c)
+              isplitr; · ipureintro; exact .char c
+              isplitr [Hpool]; · iexists c; isplitr; · { ipureintro; exact ⟨rfl, hch⟩ }; iexact Hpts
+              · iexact Hpool
+            | RawByte =>
+              iintro ⟨⟨%b, %hv, Hpts⟩, Hpool⟩
+              subst hv; imodintro; iexists (.rawByte b)
+              isplitr; · ipureintro; exact .rawByte b
+              isplitr [Hpool]; · iexists b; isplitr; · { ipureintro; rfl }; iexact Hpts
+              · iexact Hpool
+            | FnDef =>
+              iintro ⟨⟨%hv, Hpts⟩, Hpool⟩
+              subst hv; imodintro; iexists .fnDef
+              isplitr; · ipureintro; exact .fnDef
+              isplitr [Hpool]; · isplitr; · { ipureintro; rfl }; iexact Hpts
+              · iexact Hpool
+            | FnPtr =>
+              iintro ⟨⟨%ptr, %hv, Hpts⟩, Hpool⟩
+              subst hv; imodintro; iexists (.fnPtr ptr)
+              isplitr; · ipureintro; exact .fnPtr ptr
+              isplitr [Hpool]; · iexists ptr; isplitr; · { ipureintro; rfl }; iexact Hpts
+              · iexact Hpool
+            | RawPtr _ | DynMetadata _ =>
+              iintro ⟨⟨%ptr, %hv, Hpts⟩, Hpool⟩
+              subst hv; imodintro; iexists (.rawPtr ptr)
+              isplitr; · ipureintro; exact .rawPtr ptr
+              isplitr [Hpool]; · iexists ptr; isplitr; · { ipureintro; rfl }; iexact Hpts
+              · iexact Hpool
+            | Never | Slice _ | DynTrait _ _ _ _ | Unsupported _ =>
+              iintro ⟨%hf, _⟩; cases hf
+            | PtrMetadata pt =>
+              iintro ⟨⟨%mv, Hpts, #Hc⟩, Hpool⟩
+              ihave %hrel := concretizesApp_ptrMetadata_shareRel κ hres hrl htrs hgp v mv $$ Hc
+              imodintro; iexists v
+              isplitr; · ipureintro; exact hrel
+              isplitr [Hpool]; · iexists mv; iframe Hpts Hc
+              · iexact Hpool
+            | Ref rk inner =>
+              cases rk with
+              | Immutable =>
+                iintro ⟨⟨%ℓ, %p', %hv, Hpts, Htok⟩, Hpool⟩
+                subst hv; imodintro; iexists (.borrowShr ℓ)
+                isplitr; · ipureintro; exact .borrowShr ℓ
+                isplitr [Hpool]; · iexists ℓ, p'; isplitr; · { ipureintro; rfl }; iframe Hpts Htok
+                · iexact Hpool
+              | Mutable =>
+                cases hv : v with
+                | borrowMut ℓ v_in =>
+                  dsimp only
+                  rw [hv] at hno hbot
+                  simp only [LLBCVal.hasNoLoans_borrowMut] at hno
+                  simp only [LLBCVal.hasNoBot_borrowMut] at hbot
+                  have _hlt : sizeOf v_in < sizeOf v := by
+                    rw [hv]; simp only [LLBCVal.borrowMut.sizeOf_spec]; omega
+                  have hstep := hShareable.step (.refMut hgp)
+                  iintro ⟨⟨%p', Hpts, #Htok, Hin⟩, Hpool⟩
+                  imod evalOwnPlace_share_keyed κ hShareWf (.poly inner tyApps cArgs trArgs) hstep
+                      γt p' v_in E F 64 hno hbot $$ [Hin Hpool] with ⟨%v_in', %hrel, Hin', Hpool'⟩
+                  · iframe Hin Hpool
+                  imodintro
+                  iexists (.borrowMut ℓ v_in')
+                  isplitr; · ipureintro; exact .borrowMut hrel
+                  isplitr [Hpool']; · iexists p'; iframe Hpts Htok Hin'
+                  · iexact Hpool'
+                | borrowRes ℓ =>
+                  dsimp only
+                  iintro ⟨⟨%p', Hpts, Htok⟩, Hpool⟩
+                  imodintro; iexists (.borrowRes ℓ)
+                  isplitr; · ipureintro; exact .borrowRes ℓ
+                  isplitr [Hpool]; · iexists p'; iframe Hpts Htok
+                  · iexact Hpool
+                | _ => dsimp only; iintro ⟨%hf, _⟩; cases hf
+            | Box inner alloc? =>
+              cases hv : v with
+              | box p' inner_v =>
+                dsimp only
+                rw [hv] at hno hbot
+                simp only [LLBCVal.hasNoLoans_box] at hno
+                simp only [LLBCVal.hasNoBot_box] at hbot
+                have _hlt : sizeOf inner_v < sizeOf v := by
+                  rw [hv]; simp only [LLBCVal.box.sizeOf_spec]; omega
+                have hstep := hShareable.step (.box hgp)
+                exact box_share_structural κ (.poly inner tyApps cArgs trArgs) γt p p' inner_v rty.ty E F
+                  (evalOwnPlace_share_keyed κ hShareWf (.poly inner tyApps cArgs trArgs) hstep
+                    γt p' inner_v E F 64 hno hbot)
+              | _ => dsimp only; iintro ⟨%hf, _⟩; cases hf
+            | Array elem _ =>
+              cases hr : rty.ty with
+              | Array mElem mCount =>
+                cases hv : v with
+                | array vs =>
+                  dsimp only
+                  cases hm : mElem.layout? T with
+                  | none => dsimp only; iintro ⟨%hf, _⟩; cases hf
+                  | some lay =>
+                    cases lay with
+                    | Sized elemSz _ =>
+                      dsimp only
+                      by_cases hlen : (vs.length == mCount.toNat)
+                      · simp only [hlen, ↓reduceIte]
+                        have hno_l : vs.all LLBCVal.hasNoLoans = true := by simpa [hv] using hno
+                        have hbot_l : vs.all LLBCVal.hasNoBot = true := by simpa [hv] using hbot
+                        have hstep := hShareable.step (.array hgp)
+                        have har := evalOwnPlaceArrayElems_share_keyed κ
+                          (.poly elem tyApps cArgs trArgs) p elemSz γt E 0 vs F hno_l hbot_l
+                          (fun w hw i F' E' hnow hbotw => by
+                            have _hlt : sizeOf w < sizeOf v := by
+                              rw [hv]; exact LLBCVal.mem_array_sizeOf_lt hw
+                            exact evalOwnPlace_share_keyed κ hShareWf
+                              (.poly elem tyApps cArgs trArgs) hstep γt (placeOffset p ⟨i * elemSz.raw⟩)
+                              w E' F' 64 hnow hbotw)
+                        iintro ⟨⟨%id, %off, #Hm, Helems⟩, Hpool⟩
+                        imod har $$ [Helems Hpool] with ⟨%vs', %hfa, Helems', Hpool'⟩
+                        · iframe Helems Hpool
+                        imodintro
+                        iexists (.array vs')
+                        isplitr; · ipureintro; exact .array hfa
+                        dsimp only
+                        have hlen_eq : (vs'.length == mCount.toNat) = true := by
+                          have h1 := beq_iff_eq.mp hlen
+                          exact beq_iff_eq.mpr (hfa.length_eq.symm.trans h1)
+                        simp only [hm, hlen_eq, ↓reduceIte]
+                        isplitr [Hpool']
+                        · iexists id, off; iframe Hm Helems'
+                        · iexact Hpool'
+                      · simp only [hlen, Bool.false_eq_true, ↓reduceIte]
+                        iintro ⟨%hf, _⟩; cases hf
+                    | _ => dsimp only; iintro ⟨%hf, _⟩; cases hf
+                | _ => dsimp only; iintro ⟨%hf, _⟩; cases hf
+              | _ => dsimp only; iintro ⟨%hf, _⟩; cases hf
+            | Pattern base patOpt =>
+              cases aliasFuel with
+              | zero => dsimp only; iintro ⟨%hf, _⟩; cases hf
+              | succ aliasFuel' =>
+                dsimp only
+                iintro ⟨⟨%mv, Hpts, #Hc, _⟩, Hpool⟩
+                have hnode := hShareable.here rty hres
+                rw [hgp] at hnode
+                rcases hnode with ⟨bpty, hgp_base, hprim⟩
+                have hcon_unf :
+                    concretizesApp κ (.poly id tyApps cArgs trArgs) v mv (aliasFuel' + 1) =
+                    iprop(concretizesApp κ (.poly base tyApps cArgs trArgs) v mv aliasFuel' ∗
+                      val_valid T pc.env mv rty.ty) := by
+                  conv => lhs; unfold concretizesApp; rw [hres, hrl, htrs, hgp]
+                ihave ⟨Hc_base, _⟩ := (by rw [hcon_unf] :
+                  concretizesApp κ (.poly id tyApps cArgs trArgs) v mv (aliasFuel' + 1) ⊢@{IProp GF}
+                    concretizesApp κ (.poly base tyApps cArgs trArgs) v mv aliasFuel' ∗
+                      val_valid T pc.env mv rty.ty) $$ Hc
+                ihave ⟨%hrel, _⟩ :=
+                  concretizesApp_to_evalOwnNoAddr_of_primBase κ (evalTyAppPreds κ) hprim hgp_base
+                    γt v mv aliasFuel' $$ Hc_base
+                imodintro
+                iexists v
+                isplitr; · ipureintro; exact hrel
+                isplitr [Hpool]
+                · iexists mv; iframe Hpts Hc
+                · iexact Hpool
+            | TypeVar depth vid =>
+              by_cases hd : depth == 0
+              · simp only [hd, ↓reduceIte]
+                cases harg : tyApps[vid]? with
+                | none => dsimp only; iintro ⟨%hf, _⟩; cases hf
+                | some a =>
+                  dsimp only
+                  have _hlt : sizeOf a < sizeOf (TyApp.poly id tyApps cArgs trArgs) := by
+                    have hm := List.sizeOf_lt_of_mem (List.mem_of_getElem? harg)
+                    simp only [TyApp.poly.sizeOf_spec]; omega
+                  have hgp0 : getPolyTy? pc.bundle id = .ok (.TypeVar 0 vid) := by
+                    simpa [beq_iff_eq.mp hd] using hgp
+                  have hstep := hShareable.step (.typeVar hgp0 harg)
+                  exact evalOwnPlace_share_keyed κ hShareWf a hstep γt p v E F aliasFuel hno hbot
+              · simp only [hd, Bool.false_eq_true, ↓reduceIte]
+                iintro ⟨%hf, _⟩; cases hf
+            | TraitType trId assocId extraTys extraConsts extraTrs =>
+              cases haf : aliasFuel with
+              | zero => dsimp only; iintro ⟨%hf, _⟩; cases hf
+              | succ af' =>
+                dsimp only
+                cases hrt : resolveTraitTypeApp? T pc.bundle rTys tyApps cArgs rTrs trArgs
+                        trId assocId extraTys extraConsts extraTrs with
+                | some a =>
+                  dsimp only
+                  have _ha : af' < aliasFuel := by rw [haf]; exact Nat.lt_succ_self af'
+                  have hstep := hShareable.step (.traitType hgp hrl htrs hrt)
+                  iintro ⟨⟨%ha_res, Hin⟩, Hpool⟩
+                  imod evalOwnPlace_share_keyed κ hShareWf a hstep γt p v E F af' hno hbot $$
+                      [Hin Hpool] with ⟨%v_sh, %hrel, Hin_sh, Hpool'⟩
+                  · iframe Hin Hpool
+                  imodintro
+                  iexists v_sh
+                  isplitr; · ipureintro; exact hrel
+                  isplitr [Hpool']
+                  · isplitr; · { ipureintro; exact ha_res }
+                    iexact Hin_sh
+                  · iexact Hpool'
+                | none =>
+                  dsimp only
+                  by_cases hps : isPureScalarTy rty.ty
+                  · simp only [hps, ↓reduceIte]
+                    iintro ⟨⟨%mv, Hpts, #Hc⟩, Hpool⟩
+                    ihave %hrel := concretizesResolvedTy_pureScalar_shareRel pc rty.ty v mv hps $$ Hc
+                    imodintro
+                    iexists v
+                    isplitr; · ipureintro; exact hrel
+                    isplitr [Hpool]; · iexists mv; iframe Hpts Hc
+                    · iexact Hpool
+                  · simp only [hps, Bool.false_eq_true, ↓reduceIte]
+                    iintro ⟨%hf, _⟩; cases hf
+            | Adt declId tArgs cArgs' trArgs' =>
+              dsimp only
+              cases hadt : findAdt? pc.bundle declId with
+              | error _ => iintro ⟨%hf, _⟩; cases hf
+              | ok adt =>
+                cases hct : resolveConstsAndTraitsLocal T pc.bundle
+                    { tyArgs := rTys, constArgs := cArgs, traitArgs := rTrs } cArgs' trArgs' 63 with
+                | error _ => iintro ⟨%hf, _⟩; cases hf
+                | ok cr =>
+                  rcases cr with ⟨mConsts', rTraits'⟩
+                  dsimp only
+                  let subApps := tArgs.map (fun tid => TyApp.poly tid tyApps cArgs trArgs)
+                  let subTrArgs := buildTraitArgs pc.bundle tyApps cArgs trArgs trArgs' rTraits'
+                  have boxRec :
+                      sem.adtEnv declId = none → adt.isBox = true →
+                      ∀ innerApp p' inner_v, subApps[0]? = some innerApp → v = .box p' inner_v →
+                        inner_v.hasNoLoans = true → inner_v.hasNoBot = true →
+                        evalOwnPlace κ (evalTyAppPreds κ) innerApp γt p' inner_v 64 ∗ NaPool γt F ⊢@{IProp GF}
+                          |={E}=> ∃ inner_v_sh, ⌜ShareRel inner_v inner_v_sh⌝ ∗
+                            evalShrPlace κ (evalTyAppPreds κ) innerApp γt 1 p' inner_v_sh 64 ∗ NaPool γt F :=
+                    fun hsem hbox innerApp p' inner_v hsub0 hv hno_in hbot_in => by
+                      have _hlt : sizeOf inner_v < sizeOf v := by
+                        rw [hv]; simp only [LLBCVal.box.sizeOf_spec]; omega
+                      have hstep := hShareable.step (.adtBox hgp hrl htrs hadt hct hsem hbox hsub0)
+                      exact evalOwnPlace_share_keyed κ hShareWf innerApp hstep γt p' inner_v E F 64 hno_in hbot_in
+                  cases hkind : adt.kind with
+                  | Alias inner =>
+                    cases haf : aliasFuel with
+                    | zero => dsimp only; iintro ⟨%hf, _⟩; cases hf
+                    | succ af' =>
+                      dsimp only
+                      have _ha : af' < aliasFuel := by rw [haf]; exact Nat.lt_succ_self af'
+                      have hstep := hShareable.step (.adtAlias hgp hrl htrs hadt hct hkind)
+                      exact evalOwnPlace_share_keyed κ hShareWf
+                        (.poly inner subApps mConsts' subTrArgs) hstep γt p v E F af' hno hbot
+                  | Struct fields =>
+                    dsimp only
+                    refine adtNonAlias_prefix_share κ hShareWf declId adt subApps mConsts' rTraits'
+                      rty γt p v E F _ _ hno hbot boxRec (fun hsem hbox_f huc_f => ?_)
+                    let fieldApps := fields.map (fun fid => TyApp.poly fid subApps mConsts' subTrArgs)
+                    cases hr : rty.ty with
+                    | Tuple sizedFields head tail =>
+                      cases tail with
+                      | some _ => dsimp only; iintro ⟨%hf, _⟩; cases hf
+                      | none =>
+                        cases hv : v with
+                        | tuple vs =>
+                          dsimp only
+                          by_cases hlen : (vs.length == sizedFields.length &&
+                              vs.length == fieldApps.length)
+                          · simp only [fieldApps, subApps, subTrArgs] at hlen
+                            simp only [hlen, ↓reduceIte]
+                            by_cases hal : tupleFieldsAligned T p sizedFields
+                            · simp only [hal, ↓reduceIte]
+                              have hno_l : vs.all LLBCVal.hasNoLoans = true := by simpa [hv] using hno
+                              have hbot_l : vs.all LLBCVal.hasNoBot = true := by simpa [hv] using hbot
+                              have hfl := evalOwnPlaceFieldList_share_keyed κ
+                                p γt E fieldApps sizedFields vs F hno_l hbot_l
+                                (fun ft hft f w hw F' E' hnow hbotw => by
+                                  have _hlt : sizeOf w < sizeOf v := by
+                                    rw [hv]; exact LLBCVal.mem_tuple_sizeOf_lt hw
+                                  simp only [fieldApps, List.mem_map] at hft
+                                  rcases hft with ⟨fid, hfid, rfl⟩
+                                  have hstep := hShareable.step
+                                    (.adtStruct hgp hrl htrs hadt hct hsem hbox_f huc_f hkind hfid)
+                                  exact evalOwnPlace_share_keyed κ hShareWf
+                                    (.poly fid subApps mConsts' subTrArgs) hstep γt
+                                    (placeOffset p f.1) w E' F' 64 hnow hbotw)
+                              iintro ⟨⟨%id, %off, #Hm, Hfs, Hgaps⟩, Hpool⟩
+                              imod hfl $$ [Hfs Hpool] with ⟨%vs', %hfa, Hfs', Hpool'⟩
+                              · iframe Hfs Hpool
+                              imodintro
+                              iexists (.tuple vs')
+                              isplitr; · ipureintro; exact .tuple hfa
+                              dsimp only
+                              have hlen_eq : (vs'.length == sizedFields.length &&
+                                  vs'.length == fieldApps.length) = true := by
+                                simp only [Bool.and_eq_true, beq_iff_eq] at hlen ⊢
+                                exact ⟨hfa.length_eq.symm.trans hlen.1, hfa.length_eq.symm.trans hlen.2⟩
+                              simp only [fieldApps, subApps, subTrArgs] at hlen_eq
+                              simp only [hlen_eq, hal, ↓reduceIte]
+                              isplitr [Hpool']
+                              · iexists id, off; iframe Hm Hfs' Hgaps
+                              · iexact Hpool'
+                            · simp only [hal, Bool.false_eq_true, ↓reduceIte]
+                              iintro ⟨⟨%mvs, _, Hpts, _⟩, _⟩
+                              iexfalso
+                              ihave %hpa := live_place_pts_tuple_aligned pc.env p (.own 1)
+                                (.Tuple mvs) sizedFields head $$ Hpts
+                              have hnode := hShareable.here rty hres
+                              rw [hgp] at hnode
+                              have hnp_rty := hnode adt hadt hsem hbox_f huc_f (Or.inl ⟨fields, hkind⟩)
+                              have hnp_tup : NonPackedTy T (.Tuple sizedFields head none) = true := by
+                                rw [← hr]; exact hnp_rty
+                              exact absurd (tupleFieldsAligned_of_nonPacked T p sizedFields head hnp_tup hpa)
+                                (by simp [hal])
+                          · simp only [fieldApps, subApps, subTrArgs] at hlen
+                            simp only [hlen, Bool.false_eq_true, ↓reduceIte]
+                            iintro ⟨%hf, _⟩; cases hf
+                        | _ => dsimp only; iintro ⟨%hf, _⟩; cases hf
+                    | _ => dsimp only; iintro ⟨%hf, _⟩; cases hf
+                  | Enum variants =>
+                    dsimp only
+                    refine adtNonAlias_prefix_share κ hShareWf declId adt subApps mConsts' rTraits'
+                      rty γt p v E F _ _ hno hbot boxRec (fun hsem hbox_f huc_f => ?_)
+                    cases hr : rty.ty with
+                    | Enum vmap dt disc size align =>
+                      cases hv : v with
+                      | variant d vs =>
+                        dsimp only
+                        cases hvf : variants.find? (fun (_, vd, _) => vd == d) with
+                        | none => iintro ⟨%hf, _⟩; cases hf
+                        | some vd =>
+                          rcases vd with ⟨vname, vd', vFields⟩
+                          cases hvm : vmap.get d with
+                          | none => iintro ⟨%hf, _⟩; cases hf
+                          | some var =>
+                            dsimp only
+                            let vFieldApps := vFields.map (fun fid => TyApp.poly fid subApps mConsts' subTrArgs)
+                            cases hvty : var.ty with
+                            | Tuple vSized vHead tail =>
+                              cases tail with
+                              | some _ => iintro ⟨%hf, _⟩; cases hf
+                              | none =>
+                                dsimp only
+                                by_cases hlen : (vs.length == vSized.length &&
+                                    vs.length == vFieldApps.length)
+                                · simp only [vFieldApps, subApps, subTrArgs] at hlen
+                                  simp only [hlen, ↓reduceIte]
+                                  by_cases hok : (intervalsDisjoint (tupleFieldIntervals T vSized)
+                                      (taggerIntervals var.tagger) && tupleFieldsAligned T p vSized)
+                                  · simp only [hok, ↓reduceIte]
+                                    have hno_l : vs.all LLBCVal.hasNoLoans = true := by simpa [hv] using hno
+                                    have hbot_l : vs.all LLBCVal.hasNoBot = true := by simpa [hv] using hbot
+                                    have hmem_var := List.mem_of_find?_eq_some hvf
+                                    have hfl := evalOwnPlaceFieldList_share_keyed κ
+                                      p γt E vFieldApps vSized vs F hno_l hbot_l
+                                      (fun ft hft f w hw F' E' hnow hbotw => by
+                                        have _hlt : sizeOf w < sizeOf v := by
+                                          rw [hv]; exact LLBCVal.mem_variant_sizeOf_lt hw
+                                        simp only [vFieldApps, List.mem_map] at hft
+                                        rcases hft with ⟨fid, hfid, rfl⟩
+                                        have hstep := hShareable.step
+                                          (.adtEnum hgp hrl htrs hadt hct hsem hbox_f huc_f hkind hmem_var hfid)
+                                        exact evalOwnPlace_share_keyed κ hShareWf
+                                          (.poly fid subApps mConsts' subTrArgs) hstep γt
+                                          (placeOffset p f.1) w E' F' 64 hnow hbotw)
+                                    iintro ⟨⟨%id, %off, #Hm, Hfs, Htags, Hgaps⟩, Hpool⟩
+                                    imod hfl $$ [Hfs Hpool] with ⟨%vs', %hfa, Hfs', Hpool'⟩
+                                    · iframe Hfs Hpool
+                                    imodintro
+                                    iexists (.variant d vs')
+                                    isplitr; · ipureintro; exact .variant hfa
+                                    dsimp only
+                                    have hlen_eq : (vs'.length == vSized.length &&
+                                        vs'.length == vFieldApps.length) = true := by
+                                      simp only [Bool.and_eq_true, beq_iff_eq] at hlen ⊢
+                                      exact ⟨hfa.length_eq.symm.trans hlen.1, hfa.length_eq.symm.trans hlen.2⟩
+                                    simp only [vFieldApps, subApps, subTrArgs] at hlen_eq
+                                    simp only [hvf, hvm, hvty, hlen_eq, hok, ↓reduceIte]
+                                    isplitr [Hpool']
+                                    · iexists id, off; iframe Hm Hfs' Htags Hgaps
+                                    · iexact Hpool'
+                                  · simp only [hok, Bool.false_eq_true, ↓reduceIte]
+                                    iintro ⟨⟨%mvs, _, Hpts, _⟩, _⟩
+                                    iexfalso
+                                    ihave %hpa := live_place_pts_enum_aligned pc.env p (.own 1)
+                                      (.Variant d (.Tuple mvs)) vmap dt disc size align $$ Hpts
+                                    have hnode := hShareable.here rty hres
+                                    rw [hgp] at hnode
+                                    have hnp_rty := hnode adt hadt hsem hbox_f huc_f (Or.inr ⟨variants, hkind⟩)
+                                    have hnp_enum : NonPackedTy T (.Enum vmap dt disc size align) = true := by
+                                      rw [← hr]; exact hnp_rty
+                                    exact absurd (enumVariant_splittable_of_nonPacked T p vmap dt disc size align
+                                      d var vSized vHead hnp_enum hpa hvm hvty) (by simp [hok])
+                                · simp only [vFieldApps, subApps, subTrArgs] at hlen
+                                  simp only [hlen, Bool.false_eq_true, ↓reduceIte]
+                                  iintro ⟨%hf, _⟩; cases hf
+                            | _ => dsimp only; iintro ⟨%hf, _⟩; cases hf
+                      | _ => dsimp only; iintro ⟨%hf, _⟩; cases hf
+                    | _ => dsimp only; iintro ⟨%hf, _⟩; cases hf
+                  | Union _ =>
+                    dsimp only
+                    refine adtNonAlias_prefix_share κ hShareWf declId adt subApps mConsts' rTraits'
+                      rty γt p v E F
+                      (iprop(∃ cs, ⌜v = LLBCVal.union cs⌝ ∗ live_place_pts T pc.env p (.own 1) (.Union cs) rty.ty))
+                      (fun v_sh => iprop(∃ cs, ⌜v_sh = LLBCVal.union cs⌝ ∗ live_place_pts T pc.env p (.own 1) (.Union cs) rty.ty))
+                      hno hbot boxRec (fun _ _ _ => ?_)
+                    iintro ⟨⟨%cs, %hv, Hpts⟩, Hpool⟩
+                    subst hv
+                    imodintro
+                    iexists (.union cs)
+                    isplitr; · ipureintro; exact .union cs
+                    isplitr [Hpool]
+                    · iexists cs; isplitr; · { ipureintro; rfl }; iexact Hpts
+                    · iexact Hpool
+                  | Opaque =>
+                    dsimp only
+                    exact adtNonAlias_prefix_share κ hShareWf declId adt subApps mConsts' rTraits'
+                      rty γt p v E F iprop(⌜False⌝) (fun _ => iprop(⌜False⌝))
+                      hno hbot boxRec (fun _ _ _ => by iintro ⟨%hf, _⟩; cases hf)
+termination_by (sizeOf v, aliasFuel, sizeOf t, 1)
+decreasing_by
+  all_goals
+    first
+    | (apply Prod.Lex.left; change _ < _; assumption)
+    | (apply Prod.Lex.right; apply Prod.Lex.left; change _ < _; assumption)
+    | (apply Prod.Lex.right; apply Prod.Lex.right; apply Prod.Lex.left; change _ < _;
+        first | assumption | (subst_vars; assumption))
+
+/-- Keyed sharing on `(evalTyAppPreds κ t).ownPlace` → `(evalTyAppPreds κ t).shrPlace`. -/
+theorem evalTyAppPreds_share_keyed
+    (κ : InstCtx T GF pc sem)
+    (hShareWf : SemCtxShareWf sem)
+    (t : TyApp) (hShareable : ShareableApp κ t)
+    (γt : LLBCThreadId) (p : MrPlace) (v : LLBCVal) (E F : CoPset)
+    (hno : v.hasNoLoans = true) (hbot : v.hasNoBot = true) :
+    (evalTyAppPreds κ t).ownPlace γt p v ∗ NaPool γt F ⊢@{IProp GF}
+      |={E}=> ∃ v_sh, ⌜ShareRel v v_sh⌝ ∗ (evalTyAppPreds κ t).shrPlace γt 1 p v_sh ∗ NaPool γt F := by
+  rw [evalTyAppPreds_ownPlace]
+  simp only [evalTyAppPreds_shrPlace]
+  exact evalOwnPlace_share_keyed κ hShareWf t hShareable γt p v E F 64 hno hbot
+
+/-- Top-level sharing theorem for `ownValPlace` → `shrValPlace`. -/
+theorem shareValPlace
+    (κ : InstCtx T GF pc sem)
+    (hShareWf : SemCtxShareWf sem)
+    (pty : PolyTyId) (hShareable : ShareablePoly κ pty)
+    (γt : LLBCThreadId) (p : MrPlace) (v : LLBCVal) (E F : CoPset)
+    (hno : v.hasNoLoans = true) (hbot : v.hasNoBot = true) :
+    ownValPlace κ γt p pty v ∗ NaPool γt F ⊢@{IProp GF}
+      |={E}=> ∃ v_sh, ⌜ShareRel v v_sh⌝ ∗ shrValPlace κ γt 1 p pty v_sh ∗ NaPool γt F := by
+  unfold ownValPlace shrValPlace
+  exact evalTyAppPreds_share_keyed κ hShareWf (TyApp.ofPoly κ pty) hShareable γt p v E F hno hbot
+
+/-! ### Section 3b: Keyed Unsharing (`unshareValPlace`) -/
+
+private theorem unsafeCell_unshare_helper
+    (γt : LLBCThreadId)
+    (p : MrPlace) (rtyTy : Ty) (sz : Size) (al : Align) (cid : CellId) (γ_sh : GName)
+    (hlay : rtyTy.layout? T = some (.Sized sz al)) (E F : CoPset)
+    (hsub : ↑(pcellN .@ cid) ⊆ E) :
+    iprop(∃ id off kind ba asz aal,
+      ⌜sz.bytesNat > 0 → Size.bytesNat asz > 0⌝ ∗
+      place_meta T p rtyTy id off ∗
+      alloc_info (T := T) id kind ba asz aal ∗
+      (if h : asz.bytesNat > 0 then
+        alloc_alive_nat T id kind asz (.own 1) (qp_nat_inv asz.bytesNat h) sz.bytesNat
+       else emp) ∗
+      pcellInv (hlc := hlc) T id off sz.bytesNat cid γ_sh ∗
+      CancelableInvariant.own γ_sh 1) ∗ NaPool γt F ⊢@{IProp GF}
+      |={E}=> ∃ v, ⌜ShareRel v (.unsafeCellShr cid γ_sh)⌝ ∗
+        (match v with
+         | LLBCVal.unsafeCell cid' bs =>
+           iprop(⌜bs.length = sz.bytesNat⌝ ∗
+             live_place_pts_raw T pc.env p (.own 1) bs rtyTy ∗
+             pcellAuth cid' (some bs) ∗
+             (∃ q_idle, pcellPark cid' 1 q_idle))
+         | _ => iprop(⌜False⌝)) ∗ NaPool γt F := by
+  iintro ⟨⟨%id, %off, %kind, %ba, %asz, %aal, %hpos_imp, Hpm, #Hinfo, Hal, #Hinv, Hown⟩, Hpool⟩
+  unfold place_meta
+  icases Hpm with ⟨%k', %ba', %asz', %aal', %sz', %al', %hp, #Hi'⟩
+  ihave %heq := alloc_info_agree (T := T) id kind k' ba ba' asz asz' aal aal' $$ Hinfo Hi'
+  obtain ⟨rfl, rfl, rfl, rfl⟩ := heq
+  have hsz_eq : sz' = sz := by have h1 := hp.2.2.2.1; rw [hlay] at h1; cases h1; rfl
+  have hal_eq : al' = al := by have h1 := hp.2.2.2.1; rw [hlay] at h1; cases h1; rfl
+  subst sz'; subst al'
+  imod pcell_unshare_at (T := T) (E := E) (id := id) (off := off) (len := sz.bytesNat)
+      (cid := cid) (γ_sh := γ_sh) hsub $$ Hinv Hown with ⟨%bs, %hlen, Hslice, Hauth, Hpark⟩
+  imodintro
+  iexists (LLBCVal.unsafeCell cid bs)
+  isplitr; · ipureintro; exact .unsafeCell cid bs γ_sh
+  dsimp only
+  isplitr [Hpool]
+  · isplitr; · ipureintro; exact hlen
+    isplitr [Hauth Hpark]
+    · by_cases hpos : sz.bytesNat > 0
+      · have hasz : asz.bytesNat > 0 := hpos_imp hpos
+        have hbs_pos : bs.length > 0 := by omega
+        irevert Hal
+        rw [dite_eq_left_of_eq_true (eq_true hasz)]
+        rw [(alloc_alive_nat_pos id kind asz (.own 1) (qp_nat_inv asz.bytesNat hasz) sz.bytesNat hpos).to_eq]
+        iintro Hal
+        have hq : qpMulNat sz.bytesNat hpos (qp_nat_inv asz.bytesNat hasz) =
+            qpMulNat bs.length hbs_pos (qp_nat_inv_default asz.bytesNat) := by
+          rw [qp_nat_inv_default_pos asz.bytesNat hasz]; ext; simp [qpMulNat_val, hlen]
+        unfold live_place_pts_raw
+        iexists id, kind, ba, asz, aal, off, sz, al
+        isplitr; · ipureintro; exact ⟨hp.1, hp.2.1, hp.2.2.1, hp.2.2.2.1, hp.2.2.2.2.1, hp.2.2.2.2.2, hlen⟩
+        isplitr; · iexact Hinfo
+        iapply (live_slice_pts_to_raw_and_alive id off (.own 1) bs hbs_pos).mpr
+        iexists kind, ba, asz, aal
+        isplitr; · ipureintro; exact hasz
+        isplitr; · iexact Hinfo
+        isplitl [Hslice]; · iexact Hslice
+        rw [← hq]; iexact Hal
+      · have hz : sz.bytesNat = 0 := by omega
+        have hbs_nil : bs = [] := List.length_eq_zero_iff.mp (hlen.trans hz)
+        subst hbs_nil
+        unfold live_place_pts_raw
+        iexists id, kind, ba, asz, aal, off, sz, al
+        isplitr; · ipureintro; exact ⟨hp.1, hp.2.1, hp.2.2.1, hp.2.2.2.1, hp.2.2.2.2.1, hp.2.2.2.2.2, hlen⟩
+        isplitr; · iexact Hinfo
+        iapply (live_slice_pts_nil id off (.own 1)).mpr
+        itrivial
+    · iframe Hauth Hpark
+  · iexact Hpool
+
+private theorem evalShrPlaceArrayElems_unshare_keyed
+    (κ : InstCtx T GF pc sem) (hShareWf : SemCtxShareWf sem)
+    (elemApp : TyApp) (p : MrPlace) (elemSz : Size) (γt : LLBCThreadId) (E : CoPset) :
+    ∀ (idx : Nat) (vs_sh : List LLBCVal) (F : CoPset),
+      unshareMaskArray κ hShareWf elemApp vs_sh 64 ⊆ E →
+      (∀ w_sh ∈ vs_sh, ∀ i F' E', unshareMaskApp κ hShareWf elemApp w_sh 64 ⊆ E' →
+        evalShrPlace κ (evalTyAppPreds κ) elemApp γt 1 (placeOffset p ⟨i * elemSz.raw⟩) w_sh 64 ∗
+          NaPool γt F' ⊢@{IProp GF}
+          |={E'}=> ∃ w, ⌜ShareRel w w_sh⌝ ∗
+            evalOwnPlace κ (evalTyAppPreds κ) elemApp γt (placeOffset p ⟨i * elemSz.raw⟩) w 64 ∗
+              NaPool γt F') →
+      evalShrPlaceArrayElems κ (evalTyAppPreds κ) elemApp 1 p elemSz idx γt vs_sh 64 ∗ NaPool γt F ⊢@{IProp GF}
+        |={E}=> ∃ vs : List LLBCVal, ⌜List.Forall₂ ShareRel vs vs_sh⌝ ∗
+          evalOwnPlaceArrayElems κ (evalTyAppPreds κ) elemApp p elemSz idx γt vs 64 ∗ NaPool γt F
+  | _, [], _, _, _ => by
+    unfold evalShrPlaceArrayElems evalOwnPlaceArrayElems
+    iintro ⟨_, Hpool⟩
+    imodintro
+    iexists []
+    isplitr; · ipureintro; exact .nil
+    isplitr; · itrivial
+    iexact Hpool
+  | idx, w_sh :: ws_sh, F, hmask, hrec => by
+    unfold unshareMaskArray at hmask
+    have hmask1 := copset_union_sub_left hmask
+    have hmask2 := copset_union_sub_right hmask
+    have hw := hrec w_sh (by simp) idx F E hmask1
+    have hws := evalShrPlaceArrayElems_unshare_keyed κ hShareWf elemApp p elemSz γt E
+      (idx + 1) ws_sh F hmask2 (fun u hu i F' E' => hrec u (List.mem_cons_of_mem _ hu) i F' E')
+    unfold evalShrPlaceArrayElems
+    iintro ⟨⟨Hw, Hws⟩, Hpool⟩
+    imod hw $$ [Hw Hpool] with ⟨%w, %hrel, Hw_own, Hpool1⟩
+    · iframe Hw Hpool
+    imod hws $$ [Hws Hpool1] with ⟨%ws, %hfa, Hws_own, Hpool2⟩
+    · iframe Hws Hpool1
+    imodintro
+    iexists (w :: ws)
+    isplitr; · ipureintro; exact .cons hrel hfa
+    have hunf : evalOwnPlaceArrayElems κ (evalTyAppPreds κ) elemApp p elemSz idx γt (w :: ws) 64 =
+        iprop(evalOwnPlace κ (evalTyAppPreds κ) elemApp γt (placeOffset p ⟨idx * elemSz.raw⟩) w 64 ∗
+          evalOwnPlaceArrayElems κ (evalTyAppPreds κ) elemApp p elemSz (idx + 1) γt ws 64) := by
+      conv => lhs; unfold evalOwnPlaceArrayElems
+    rw [hunf]
+    iframe Hw_own Hws_own Hpool2
+
+private theorem evalShrPlaceFieldList_unshare_keyed
+    (κ : InstCtx T GF pc sem) (hShareWf : SemCtxShareWf sem)
+    (p : MrPlace) (γt : LLBCThreadId) (E : CoPset) :
+    ∀ (ts : List TyApp) (fs : List (Offset × Ty)) (vs_sh : List LLBCVal) (F : CoPset),
+      unshareMaskFieldList κ hShareWf ts vs_sh 64 ⊆ E →
+      (∀ t ∈ ts, ∀ (f : Offset × Ty) (w_sh : LLBCVal), w_sh ∈ vs_sh → ∀ F' E',
+        unshareMaskApp κ hShareWf t w_sh 64 ⊆ E' →
+        evalShrPlace κ (evalTyAppPreds κ) t γt 1 (placeOffset p f.1) w_sh 64 ∗
+          NaPool γt F' ⊢@{IProp GF}
+          |={E'}=> ∃ w, ⌜ShareRel w w_sh⌝ ∗
+            evalOwnPlace κ (evalTyAppPreds κ) t γt (placeOffset p f.1) w 64 ∗
+              NaPool γt F') →
+      evalShrPlaceFieldList κ (evalTyAppPreds κ) ts 1 p fs γt vs_sh 64 ∗ NaPool γt F ⊢@{IProp GF}
+        |={E}=> ∃ vs : List LLBCVal, ⌜List.Forall₂ ShareRel vs vs_sh⌝ ∗
+          evalOwnPlaceFieldList κ (evalTyAppPreds κ) ts p fs γt vs 64 ∗ NaPool γt F
+  | [], [], [], _, _, _ => by
+    unfold evalShrPlaceFieldList evalOwnPlaceFieldList
+    iintro ⟨_, Hpool⟩
+    imodintro
+    iexists []
+    isplitr; · ipureintro; exact .nil
+    isplitr; · itrivial
+    iexact Hpool
+  | t :: ts, f :: fs, w_sh :: ws_sh, F, hmask, hrec => by
+    unfold unshareMaskFieldList at hmask
+    have hmask1 := copset_union_sub_left hmask
+    have hmask2 := copset_union_sub_right hmask
+    have hw := hrec t (by simp) f w_sh (by simp) F E hmask1
+    have hws := evalShrPlaceFieldList_unshare_keyed κ hShareWf p γt E ts fs ws_sh F
+      hmask2 (fun t' ht' f' w' hw' =>
+        hrec t' (List.mem_cons_of_mem _ ht') f' w' (List.mem_cons_of_mem _ hw'))
+    unfold evalShrPlaceFieldList
+    iintro ⟨⟨Hw, Hws⟩, Hpool⟩
+    imod hw $$ [Hw Hpool] with ⟨%w, %hrel, Hw_own, Hpool1⟩
+    · iframe Hw Hpool
+    imod hws $$ [Hws Hpool1] with ⟨%ws, %hfa, Hws_own, Hpool2⟩
+    · iframe Hws Hpool1
+    imodintro
+    iexists (w :: ws)
+    isplitr; · ipureintro; exact .cons hrel hfa
+    have hunf : evalOwnPlaceFieldList κ (evalTyAppPreds κ) (t :: ts) p (f :: fs) γt (w :: ws) 64 =
+        iprop(evalOwnPlace κ (evalTyAppPreds κ) t γt (placeOffset p f.1) w 64 ∗
+          evalOwnPlaceFieldList κ (evalTyAppPreds κ) ts p fs γt ws 64) := by
+      conv => lhs; unfold evalOwnPlaceFieldList
+    rw [hunf]
+    iframe Hw_own Hws_own Hpool2
+  | [], _ :: _, _, _, _, _ | _ :: _, [], _, _, _, _
+  | [], [], _ :: _, _, _, _ | _ :: _, _ :: _, [], _, _, _ => by
+    unfold evalShrPlaceFieldList; iintro ⟨%hf, _⟩; cases hf
+
+/-- Keyed unsharing on `evalShrPlace` → `evalOwnPlace` at fixed `Φ := evalTyAppPreds κ`. -/
+theorem evalShrPlace_unshare_keyed
+    (κ : InstCtx T GF pc sem)
+    (hShareWf : SemCtxShareWf sem)
+    (t : TyApp) (hShareable : ShareableApp κ t)
+    (γt : LLBCThreadId) (p : MrPlace) (v_sh : LLBCVal) (E F : CoPset)
+    (aliasFuel : Nat)
+    (hmask : unshareMaskApp κ hShareWf t v_sh aliasFuel ⊆ E) :
+    evalShrPlace κ (evalTyAppPreds κ) t γt 1 p v_sh aliasFuel ∗ NaPool γt F ⊢@{IProp GF}
+      |={E}=> ∃ v, ⌜ShareRel v v_sh⌝ ∗
+        evalOwnPlace κ (evalTyAppPreds κ) t γt p v aliasFuel ∗ NaPool γt F := by
+  cases t with
+  | base i =>
+    unfold evalShrPlace evalOwnPlace
+    unfold unshareMaskApp at hmask
+    cases hget : κ.tyArgs[i]? with
+    | none => iintro ⟨%hf, _⟩; cases hf
+    | some I =>
+      simp only [hget, Option.map_some, Option.getD_some] at hmask
+      exact I.unshare_keyed γt p v_sh E F hmask
+  | assoc c a =>
+    unfold evalShrPlace evalOwnPlace
+    unfold unshareMaskApp at hmask
+    cases hget : κ.traitArgs[c]?.bind (·.assocSem a) with
+    | none => iintro ⟨%hf, _⟩; cases hf
+    | some I =>
+      simp only [hget, Option.map_some, Option.getD_some] at hmask
+      exact I.unshare_keyed γt p v_sh E F hmask
+  | poly id tyApps cArgs trArgs =>
+    cases hres : TyApp.resolve? T pc κ (.poly id tyApps cArgs trArgs) false 64 with
+    | error _ => unfold evalShrPlace; rw [hres]; iintro ⟨%hf, _⟩; cases hf
+    | ok rty =>
+      cases hrl : TyApp.resolveList? T pc κ tyApps true 64 with
+      | error _ => unfold evalShrPlace; rw [hres, hrl]; iintro ⟨%hf, _⟩; cases hf
+      | ok rTys =>
+        cases htrs : TyApp.resolveTraitArgs? T pc κ trArgs with
+        | error _ => unfold evalShrPlace; rw [hres, hrl, htrs]; iintro ⟨%hf, _⟩; cases hf
+        | ok rTrs =>
+          cases hgp : getPolyTy? pc.bundle id with
+          | error _ => unfold evalShrPlace; rw [hres, hrl, htrs, hgp]; iintro ⟨%hf, _⟩; cases hf
+          | ok pty =>
+            unfold unshareMaskApp at hmask
+            rw [hres, hrl, htrs, hgp] at hmask
+            dsimp only at hmask
+            conv => lhs; arg 1; unfold evalShrPlace; rw [hres, hrl, htrs, hgp]
+            dsimp only
+            cases pty with
+            | Int it =>
+              iintro ⟨⟨%n, ⟨%hv, %hcan⟩, Hpts⟩, Hpool⟩
+              subst hv; imodintro; iexists (.int n)
+              isplitr; · ipureintro; exact .int n
+              unfold evalOwnPlace; rw [hres, hrl, htrs, hgp]; dsimp only
+              isplitr [Hpool]; · iexists n; isplitr; · { ipureintro; exact ⟨rfl, hcan⟩ }; iexact Hpts
+              · iexact Hpool
+            | Bool =>
+              iintro ⟨⟨%b, %hv, Hpts⟩, Hpool⟩
+              subst hv; imodintro; iexists (.bool b)
+              isplitr; · ipureintro; exact .bool b
+              unfold evalOwnPlace; rw [hres, hrl, htrs, hgp]; dsimp only
+              isplitr [Hpool]; · iexists b; isplitr; · { ipureintro; rfl }; iexact Hpts
+              · iexact Hpool
+            | Char =>
+              iintro ⟨⟨%c, ⟨%hv, %hch⟩, Hpts⟩, Hpool⟩
+              subst hv; imodintro; iexists (.char c)
+              isplitr; · ipureintro; exact .char c
+              unfold evalOwnPlace; rw [hres, hrl, htrs, hgp]; dsimp only
+              isplitr [Hpool]; · iexists c; isplitr; · { ipureintro; exact ⟨rfl, hch⟩ }; iexact Hpts
+              · iexact Hpool
+            | RawByte =>
+              iintro ⟨⟨%b, %hv, Hpts⟩, Hpool⟩
+              subst hv; imodintro; iexists (.rawByte b)
+              isplitr; · ipureintro; exact .rawByte b
+              unfold evalOwnPlace; rw [hres, hrl, htrs, hgp]; dsimp only
+              isplitr [Hpool]; · iexists b; isplitr; · { ipureintro; rfl }; iexact Hpts
+              · iexact Hpool
+            | FnDef =>
+              iintro ⟨⟨%hv, Hpts⟩, Hpool⟩
+              subst hv; imodintro; iexists .fnDef
+              isplitr; · ipureintro; exact .fnDef
+              unfold evalOwnPlace; rw [hres, hrl, htrs, hgp]; dsimp only
+              isplitr [Hpool]; · isplitr; · { ipureintro; rfl }; iexact Hpts
+              · iexact Hpool
+            | FnPtr =>
+              iintro ⟨⟨%ptr, %hv, Hpts⟩, Hpool⟩
+              subst hv; imodintro; iexists (.fnPtr ptr)
+              isplitr; · ipureintro; exact .fnPtr ptr
+              unfold evalOwnPlace; rw [hres, hrl, htrs, hgp]; dsimp only
+              isplitr [Hpool]; · iexists ptr; isplitr; · { ipureintro; rfl }; iexact Hpts
+              · iexact Hpool
+            | RawPtr _ | DynMetadata _ =>
+              iintro ⟨⟨%ptr, %hv, Hpts⟩, Hpool⟩
+              subst hv; imodintro; iexists (.rawPtr ptr)
+              isplitr; · ipureintro; exact .rawPtr ptr
+              unfold evalOwnPlace; rw [hres, hrl, htrs, hgp]; dsimp only
+              isplitr [Hpool]; · iexists ptr; isplitr; · { ipureintro; rfl }; iexact Hpts
+              · iexact Hpool
+            | Never | Slice _ | DynTrait _ _ _ _ | Unsupported _ =>
+              iintro ⟨%hf, _⟩; cases hf
+            | PtrMetadata pt =>
+              iintro ⟨⟨%mv, Hpts, #Hc⟩, Hpool⟩
+              ihave %hrel := concretizesApp_ptrMetadata_shareRel κ hres hrl htrs hgp v_sh mv $$ Hc
+              imodintro; iexists v_sh
+              isplitr; · ipureintro; exact hrel
+              unfold evalOwnPlace; rw [hres, hrl, htrs, hgp]; dsimp only
+              clean_outer_loan_rel hrel
+              isplitr [Hpool]; · iexists mv; iframe Hpts Hc
+              · iexact Hpool
+            | Ref rk inner =>
+              cases rk with
+              | Immutable =>
+                iintro ⟨⟨%ℓ, %p', %hv, Hpts, Htok⟩, Hpool⟩
+                subst hv
+                have hrel : ShareRel (.borrowShr ℓ) (.borrowShr ℓ) := .borrowShr ℓ
+                imodintro; iexists (.borrowShr ℓ)
+                isplitr; · ipureintro; exact hrel
+                unfold evalOwnPlace; rw [hres, hrl, htrs, hgp]; dsimp only
+                isplitr [Hpool]; · iexists ℓ, p'; isplitr; · { ipureintro; rfl }; iframe Hpts Htok
+                · iexact Hpool
+              | Mutable =>
+                cases hv : v_sh with
+                | borrowMut ℓ v_in =>
+                  rw [hv] at hmask
+                  dsimp only at hmask ⊢
+                  have _hlt : sizeOf v_in < sizeOf v_sh := by
+                    rw [hv]; simp only [LLBCVal.borrowMut.sizeOf_spec]; omega
+                  have hstep := hShareable.step (.refMut hgp)
+                  iintro ⟨⟨%p', Hpts, #Htok, Hin⟩, Hpool⟩
+                  imod evalShrPlace_unshare_keyed κ hShareWf
+                      (.poly inner tyApps cArgs trArgs) hstep γt p' v_in E F 64 hmask $$ [Hin Hpool]
+                    with ⟨%v_in', %hrel, Hin', Hpool'⟩
+                  · iframe Hin Hpool
+                  imodintro
+                  iexists (.borrowMut ℓ v_in')
+                  isplitr; · ipureintro; exact .borrowMut hrel
+                  conv => rhs; arg 1; unfold evalOwnPlace; rw [hres, hrl, htrs, hgp]
+                  dsimp only
+                  isplitr [Hpool']; · iexists p'; iframe Hpts Htok Hin'
+                  · iexact Hpool'
+                | borrowRes ℓ =>
+                  dsimp only
+                  iintro ⟨⟨%p', Hpts, Htok⟩, Hpool⟩
+                  imodintro; iexists (.borrowRes ℓ)
+                  isplitr; · ipureintro; exact .borrowRes ℓ
+                  conv => rhs; arg 1; unfold evalOwnPlace; rw [hres, hrl, htrs, hgp]
+                  dsimp only
+                  isplitr [Hpool]; · iexists p'; iframe Hpts Htok
+                  · iexact Hpool
+                | _ => dsimp only; iintro ⟨%hf, _⟩; cases hf
+            | Box inner alloc? =>
+              cases hv : v_sh with
+              | box p' inner_v_sh =>
+                rw [hv] at hmask
+                dsimp only at hmask ⊢
+                have _hlt : sizeOf inner_v_sh < sizeOf v_sh := by
+                  rw [hv]; simp only [LLBCVal.box.sizeOf_spec]; omega
+                have hstep := hShareable.step (.box hgp)
+                iintro ⟨⟨%id, %sz, %al, %hp, Hpts, #Hinfo, Hal, Hin_sh⟩, Hpool⟩
+                imod evalShrPlace_unshare_keyed κ hShareWf (.poly inner tyApps cArgs trArgs) hstep
+                    γt p' inner_v_sh E F 64 hmask $$ [Hin_sh Hpool] with
+                    ⟨%inner_v, %hrel, Hin, Hpool'⟩
+                · iframe Hin_sh Hpool
+                imodintro
+                iexists (.box p' inner_v)
+                isplitr; · ipureintro; exact .box hrel
+                conv => rhs; arg 1; unfold evalOwnPlace; rw [hres, hrl, htrs, hgp]; dsimp only
+                isplitr [Hpool']
+                · iexists id, sz, al
+                  isplitr; · ipureintro; exact hp
+                  isplitl [Hpts]; · iexact Hpts
+                  isplitl [Hal]
+                  · unfold stackSlotTok; iframe Hinfo Hal
+                  · iexact Hin
+                · iexact Hpool'
+              | _ => dsimp only; iintro ⟨%hf, _⟩; cases hf
+            | Array elem _ =>
+              cases hr : rty.ty with
+              | Array mElem mCount =>
+                cases hv : v_sh with
+                | array vs_sh =>
+                  rw [hr, hv] at hmask
+                  dsimp only at hmask ⊢
+                  cases hm : mElem.layout? T with
+                  | none => dsimp only; iintro ⟨%hf, _⟩; cases hf
+                  | some lay =>
+                    cases lay with
+                    | Sized elemSz _ =>
+                      rw [hm] at hmask
+                      dsimp only at hmask ⊢
+                      by_cases hlen : (vs_sh.length == mCount.toNat)
+                      · simp only [hlen, ↓reduceIte] at hmask ⊢
+                        have hstep := hShareable.step (.array hgp)
+                        have har := evalShrPlaceArrayElems_unshare_keyed κ hShareWf
+                          (.poly elem tyApps cArgs trArgs) p elemSz γt E 0 vs_sh F hmask
+                          (fun w_sh hw i F' E' hwmask => by
+                            have _hlt : sizeOf w_sh < sizeOf v_sh := by
+                              rw [hv]; exact LLBCVal.mem_array_sizeOf_lt hw
+                            exact evalShrPlace_unshare_keyed κ hShareWf
+                              (.poly elem tyApps cArgs trArgs) hstep γt (placeOffset p ⟨i * elemSz.raw⟩)
+                              w_sh E' F' 64 hwmask)
+                        iintro ⟨⟨%id, %off, #Hm, Helems⟩, Hpool⟩
+                        imod har $$ [Helems Hpool] with ⟨%vs, %hfa, Helems', Hpool'⟩
+                        · iframe Helems Hpool
+                        imodintro
+                        iexists (.array vs)
+                        isplitr; · ipureintro; exact .array hfa
+                        unfold evalOwnPlace; rw [hres, hrl, htrs, hgp]; dsimp only
+                        have hlen_eq : (vs.length == mCount.toNat) = true := by
+                          have h1 := beq_iff_eq.mp hlen
+                          exact beq_iff_eq.mpr (hfa.length_eq.trans h1)
+                        simp only [hr, hm, hlen_eq, ↓reduceIte]
+                        isplitr [Hpool']
+                        · iexists id, off; iframe Hm Helems'
+                        · iexact Hpool'
+                      · simp only [hlen, Bool.false_eq_true, ↓reduceIte]
+                        iintro ⟨%hf, _⟩; cases hf
+                    | _ => dsimp only; iintro ⟨%hf, _⟩; cases hf
+                | _ => dsimp only; iintro ⟨%hf, _⟩; cases hf
+              | _ => dsimp only; iintro ⟨%hf, _⟩; cases hf
+            | Pattern base patOpt =>
+              cases aliasFuel with
+              | zero => dsimp only; iintro ⟨%hf, _⟩; cases hf
+              | succ aliasFuel' =>
+                dsimp only
+                iintro ⟨⟨%mv, Hpts, #Hc⟩, Hpool⟩
+                have hnode := hShareable.here rty hres
+                rw [hgp] at hnode
+                rcases hnode with ⟨bpty, hgp_base, hprim⟩
+                have hcon_unf :
+                    concretizesApp κ (.poly id tyApps cArgs trArgs) v_sh mv (aliasFuel' + 1) =
+                    iprop(concretizesApp κ (.poly base tyApps cArgs trArgs) v_sh mv aliasFuel' ∗
+                      val_valid T pc.env mv rty.ty) := by
+                  conv => lhs; unfold concretizesApp; rw [hres, hrl, htrs, hgp]
+                have hbase_ent :
+                    concretizesApp κ (.poly id tyApps cArgs trArgs) v_sh mv (aliasFuel' + 1) ⊢@{IProp GF}
+                    concretizesApp κ (.poly base tyApps cArgs trArgs) v_sh mv aliasFuel' ∗
+                      val_valid T pc.env mv rty.ty := by
+                  rw [hcon_unf]
+                ihave ⟨Hc_base, _⟩ := hbase_ent $$ Hc
+                ihave ⟨%hrel, HnoAddr⟩ :=
+                  concretizesApp_to_evalOwnNoAddr_of_primBase κ (evalTyAppPreds κ) hprim hgp_base
+                    γt v_sh mv aliasFuel' $$ Hc_base
+                imodintro
+                iexists v_sh
+                isplitr; · ipureintro; exact hrel
+                unfold evalOwnPlace; rw [hres, hrl, htrs, hgp]; dsimp only
+                clean_outer_loan_rel hrel
+                isplitr [Hpool]
+                · iexists mv; iframe Hpts Hc HnoAddr
+                · iexact Hpool
+            | TypeVar depth vid =>
+              by_cases hd : depth == 0
+              · simp only [hd, ↓reduceIte] at hmask ⊢
+                cases harg : tyApps[vid]? with
+                | none => dsimp only; iintro ⟨%hf, _⟩; cases hf
+                | some a =>
+                  dsimp only at hmask ⊢
+                  rw [harg] at hmask
+                  have _hlt : sizeOf a < sizeOf (TyApp.poly id tyApps cArgs trArgs) := by
+                    have hm := List.sizeOf_lt_of_mem (List.mem_of_getElem? harg)
+                    simp only [TyApp.poly.sizeOf_spec]; omega
+                  have hgp0 : getPolyTy? pc.bundle id = .ok (.TypeVar 0 vid) := by
+                    simpa [beq_iff_eq.mp hd] using hgp
+                  have hstep := hShareable.step (.typeVar hgp0 harg)
+                  iintro ⟨Hsh, Hpool⟩
+                  imod evalShrPlace_unshare_keyed κ hShareWf a hstep γt p v_sh E F aliasFuel hmask $$
+                      [Hsh Hpool] with ⟨%v, %hrel, Hown, Hpool'⟩
+                  · iframe Hsh Hpool
+                  imodintro; iexists v
+                  isplitr; · ipureintro; exact hrel
+                  conv => rhs; arg 1; unfold evalOwnPlace; rw [hres, hrl, htrs, hgp]; dsimp only
+                  clean_outer_loan_rel hrel
+                  conv => rhs; arg 1; simp only [hd, ↓reduceIte]
+                  split
+                  · rename_i a' heq; rw [harg] at heq; injection heq with h_eq; subst h_eq
+                    iframe Hown Hpool'
+                  · rename_i heq; rw [harg] at heq; cases heq
+              · simp only [hd, Bool.false_eq_true, ↓reduceIte]
+                iintro ⟨%hf, _⟩; cases hf
+            | TraitType trId assocId extraTys extraConsts extraTrs =>
+              cases haf : aliasFuel with
+              | zero => dsimp only; iintro ⟨%hf, _⟩; cases hf
+              | succ af' =>
+                rw [haf] at hmask
+                dsimp only at hmask ⊢
+                cases hrt : resolveTraitTypeApp? T pc.bundle rTys tyApps cArgs rTrs trArgs
+                        trId assocId extraTys extraConsts extraTrs with
+                | some a =>
+                  rw [hrt] at hmask
+                  dsimp only at hmask ⊢
+                  have _ha : af' < aliasFuel := by rw [haf]; exact Nat.lt_succ_self af'
+                  have hstep := hShareable.step (.traitType hgp hrl htrs hrt)
+                  iintro ⟨⟨%ha_res, Hin⟩, Hpool⟩
+                  imod evalShrPlace_unshare_keyed κ hShareWf a hstep γt p v_sh E F af' hmask $$
+                      [Hin Hpool] with ⟨%v, %hrel, Hown, Hpool'⟩
+                  · iframe Hin Hpool
+                  imodintro; iexists v
+                  isplitr; · ipureintro; exact hrel
+                  conv => rhs; arg 1; unfold evalOwnPlace; rw [hres, hrl, htrs, hgp]; dsimp only
+                  clean_outer_loan_rel hrel
+                  conv => rhs; arg 1; rw [hrt]; dsimp only
+                  isplitr [Hpool']
+                  · isplitr; · { ipureintro; exact ha_res }
+                    iexact Hown
+                  · iexact Hpool'
+                | none =>
+                  dsimp only
+                  by_cases hps : isPureScalarTy rty.ty
+                  · simp only [hps, ↓reduceIte]
+                    iintro ⟨⟨%mv, Hpts, #Hc⟩, Hpool⟩
+                    ihave %hrel := concretizesResolvedTy_pureScalar_shareRel pc rty.ty v_sh mv hps $$ Hc
+                    imodintro; iexists v_sh
+                    isplitr; · ipureintro; exact hrel
+                    unfold evalOwnPlace; rw [hres, hrl, htrs, hgp]; dsimp only
+                    clean_outer_loan_rel hrel
+                    rw [hrt]; simp only [hps, ↓reduceIte]
+                    isplitr [Hpool]
+                    · iexists mv; iframe Hpts Hc
+                    · iexact Hpool
+                  · simp only [hps, Bool.false_eq_true, ↓reduceIte]
+                    iintro ⟨%hf, _⟩; cases hf
+            | Adt declId tArgs cArgs' trArgs' =>
+              dsimp only at hmask ⊢
+              cases hadt : findAdt? pc.bundle declId with
+              | error _ => iintro ⟨%hf, _⟩; cases hf
+              | ok adt =>
+                cases hct : resolveConstsAndTraitsLocal T pc.bundle
+                    { tyArgs := rTys, constArgs := cArgs, traitArgs := rTrs } cArgs' trArgs' 63 with
+                | error _ => iintro ⟨%hf, _⟩; cases hf
+                | ok cr =>
+                  rcases cr with ⟨mConsts', rTraits'⟩
+                  rw [hadt, hct] at hmask
+                  dsimp only at hmask ⊢
+                  let subApps := tArgs.map (fun tid => TyApp.poly tid tyApps cArgs trArgs)
+                  let subTrArgs := buildTraitArgs pc.bundle tyApps cArgs trArgs trArgs' rTraits'
+                  by_cases hal : ∃ inner, adt.kind = .Alias inner
+                  · rcases hal with ⟨inner, hkind⟩
+                    rw [hkind] at hmask
+                    cases haf : aliasFuel with
+                    | zero => rw [hkind]; dsimp only; iintro ⟨%hf, _⟩; cases hf
+                    | succ af' =>
+                      rw [haf] at hmask
+                      dsimp only at hmask ⊢
+                      have _ha : af' < aliasFuel := by rw [haf]; exact Nat.lt_succ_self af'
+                      have hstep := hShareable.step (.adtAlias hgp hrl htrs hadt hct hkind)
+                      have hmask_al : unshareMaskApp κ hShareWf
+                          (.poly inner subApps mConsts' subTrArgs) v_sh af' ⊆ E := by
+                        simpa only [subApps, subTrArgs] using hmask
+                      iintro ⟨Hsh, Hpool⟩
+                      imod evalShrPlace_unshare_keyed κ hShareWf
+                          (.poly inner subApps mConsts' subTrArgs) hstep γt p v_sh E F af' hmask_al $$
+                          [Hsh Hpool] with ⟨%v, %hrel, Hown, Hpool'⟩
+                      · rw [hkind]; dsimp only; iframe Hsh Hpool
+                      imodintro; iexists v
+                      isplitr; · ipureintro; exact hrel
+                      conv => rhs; arg 1; unfold evalOwnPlace; rw [hres, hrl, htrs, hgp]; dsimp only
+                      clean_outer_loan_rel hrel
+                      conv => rhs; arg 1; rw [hadt, hct]; dsimp only; rw [hkind]; dsimp only
+                      iframe Hown Hpool'
+                  · split at hmask
+                    · rename_i inner heq; exact absurd ⟨inner, heq⟩ hal
+                    split
+                    · rename_i inner heq; exact absurd ⟨inner, heq⟩ hal
+                    cases hsem : sem.adtEnv declId with
+                    | some entry =>
+                      split at hmask
+                      case h_2 => rename_i heq; rw [hsem] at heq; cases heq
+                      rename_i entry' heq
+                      rw [hsem] at heq; injection heq with h_eq; subst h_eq
+                      dsimp only
+                      cases hrsub : TyApp.resolveList? T pc κ subApps true 64 with
+                      | error _ => rw [hrsub] at hmask; dsimp only; iintro ⟨%hf, _⟩; cases hf
+                      | ok rSub =>
+                        rw [hrsub] at hmask
+                        dsimp only at hmask ⊢
+                        let hentWf := hShareWf declId entry hsem
+                        let args := (subApps.zip rSub).map fun (a, r) =>
+                          (r, { evalTyAppPreds κ a with concretizes := concretizesApp κ a })
+                        have hlen : subApps.length = rSub.length :=
+                          (resolveList?_length_local κ subApps true 64 rSub hrsub).symm
+                        have hfst : args.map (·.1) = rSub :=
+                          map_fst_zip_snd_of_length _ subApps rSub hlen
+                        have hmap :
+                          args.map (fun (r, P) => (r, if entry.isContractive then P else P.later)) =
+                          (subApps.zip rSub).map (fun (a, r) => (r,
+                            if entry.isContractive then
+                              { evalTyAppPreds κ a with concretizes := concretizesApp κ a }
+                            else
+                              { (evalTyAppPreds κ a).later with concretizes := concretizesApp κ a })) := by
+                          simp only [args, List.map_map]; congr 1
+                        rw [← hmap]
+                        have hstep := hentWf.mkPreds_unshare_keyed args mConsts' rty γt p v_sh E F
+                          (by rw [hfst]; exact hmask)
+                        iintro ⟨Hsh, Hpool⟩
+                        imod hstep $$ [Hsh Hpool] with ⟨%v, ⟨%hrel, _⟩, Hown, Hpool'⟩
+                        · iframe Hsh Hpool
+                        imodintro; iexists v
+                        isplitr; · ipureintro; exact hrel
+                        have hown_eq :
+                            evalOwnPlace κ (evalTyAppPreds κ) (.poly id tyApps cArgs trArgs) γt p v aliasFuel =
+                              (entry.mkPreds
+                                ((subApps.zip rSub).map fun (a, r) =>
+                                  (r,
+                                    if entry.isContractive then
+                                      { evalTyAppPreds κ a with concretizes := concretizesApp κ a }
+                                    else
+                                      { (evalTyAppPreds κ a).later with concretizes := concretizesApp κ a }))
+                                mConsts' rty).ownPlace γt p v := by
+                          unfold evalOwnPlace; rw [hres, hrl, htrs, hgp]; dsimp only
+                          clean_outer_loan_rel hrel
+                          rw [hadt, hct]; dsimp only
+                          split
+                          · rename_i inner heq; exact absurd ⟨inner, heq⟩ hal
+                          rw [hsem, hrsub]
+                        conv => rhs; arg 1; rw [hown_eq, ← hmap]
+                        iframe Hown Hpool'
+                    | none =>
+                      split at hmask
+                      · rename_i entry' heq; rw [hsem] at heq; cases heq
+                      dsimp only
+                      by_cases hbox : adt.isBox
+                      · simp only [hbox, ↓reduceIte] at hmask ⊢
+                        cases hsub0 : subApps[0]? with
+                        | none => dsimp only; iintro ⟨%hf, _⟩; cases hf
+                        | some innerApp =>
+                          rw [hsub0] at hmask
+                          cases hv : v_sh with
+                          | box p' inner_v_sh =>
+                            rw [hv] at hmask
+                            dsimp only at hmask ⊢
+                            have _hlt : sizeOf inner_v_sh < sizeOf v_sh := by
+                              rw [hv]; simp only [LLBCVal.box.sizeOf_spec]; omega
+                            have hstep := hShareable.step
+                              (.adtBox hgp hrl htrs hadt hct hsem hbox hsub0)
+                            iintro ⟨⟨%aid, %sz, %al, %hp, Hpts, #Hinfo, Hal, Hin_sh⟩, Hpool⟩
+                            imod evalShrPlace_unshare_keyed κ hShareWf innerApp hstep γt p' inner_v_sh
+                                E F 64 hmask $$ [Hin_sh Hpool] with ⟨%inner_v, %hrel, Hin, Hpool'⟩
+                            · iframe Hin_sh Hpool
+                            imodintro
+                            iexists (.box p' inner_v)
+                            isplitr; · ipureintro; exact .box hrel
+                            have hown_eq :
+                                evalOwnPlace κ (evalTyAppPreds κ) (.poly id tyApps cArgs trArgs)
+                                    γt p (.box p' inner_v) aliasFuel =
+                                  iprop(∃ (bid : AllocId) (sz : Size) (al : Align),
+                                    ⌜p'.ptr.thin_pointer.provenance = some (bid, ()) ∧
+                                      p'.ptr.metadata = none ∧
+                                      p'.aligned = true ∧
+                                      0 < p'.ptr.thin_pointer.addr ∧
+                                      al.isAligned p'.ptr.thin_pointer.addr = true ∧
+                                      (match TyApp.resolve? T pc κ innerApp false 64 with
+                                       | .ok irty => irty.ty.layout? T = some (LayoutStrategy.Sized sz al)
+                                       | .error _ => False)⌝ ∗
+                                    live_place_pts T pc.env p (.own 1) (.Ptr p'.ptr) rty.ty ∗
+                                    stackSlotTok T bid .Heap p'.ptr.thin_pointer.addr sz al ∗
+                                    evalOwnPlace κ (evalTyAppPreds κ) innerApp γt p' inner_v 64) := by
+                              conv => lhs; unfold evalOwnPlace
+                              rw [hres, hrl, htrs, hgp]; dsimp only
+                              rw [hadt, hct]; dsimp only
+                              split
+                              · rename_i inner heq; exact absurd ⟨inner, heq⟩ hal
+                              rw [hsem]; simp only [hbox, ↓reduceIte]
+                              have hsub0' : (tArgs.map (fun tid => TyApp.poly tid tyApps cArgs trArgs))[0]? =
+                                  some innerApp := hsub0
+                              rw [hsub0']; dsimp only; rfl
+                            conv => rhs; arg 1; rw [hown_eq]
+                            isplitr [Hpool']
+                            · iexists aid, sz, al
+                              isplitr; · ipureintro; exact hp
+                              isplitl [Hpts]; · iexact Hpts
+                              isplitl [Hal]
+                              · unfold stackSlotTok; iframe Hinfo Hal
+                              · iexact Hin
+                            · iexact Hpool'
+                          | _ => dsimp only; iintro ⟨%hf, _⟩; cases hf
+                      · simp only [hbox, Bool.false_eq_true, ↓reduceIte] at hmask ⊢
+                        by_cases huc : adt.isUnsafeCell
+                        · simp only [huc, ↓reduceIte] at hmask ⊢
+                          cases v_sh with
+                          | unsafeCellShr cid γ_sh =>
+                            cases hlay : rty.ty.layout? T with
+                            | none => dsimp only; iintro ⟨%hf, _⟩; cases hf
+                            | some lay =>
+                              cases lay with
+                              | Sized sz al =>
+                                rw [hlay] at hmask
+                                dsimp only at hmask ⊢
+                                iintro ⟨Huc, Hpool⟩
+                                have hstep := unsafeCell_unshare_helper (GF := GF) (pc := pc)
+                                  γt p rty.ty sz al cid γ_sh hlay E F hmask
+                                imod hstep $$ [Huc Hpool] with ⟨%v, %hrel, Hown, Hpool'⟩
+                                · iframe Huc Hpool
+                                imodintro; iexists v
+                                isplitr; · ipureintro; exact hrel
+                                cases hv : v with
+                                | unsafeCell cid' bs' =>
+                                  have hown_eq :
+                                      evalOwnPlace κ (evalTyAppPreds κ) (.poly id tyApps cArgs trArgs)
+                                          γt p (.unsafeCell cid' bs') aliasFuel =
+                                        iprop(⌜bs'.length = sz.bytesNat⌝ ∗
+                                          live_place_pts_raw T pc.env p (.own 1) bs' rty.ty ∗
+                                          pcellAuth cid' (some bs') ∗
+                                          (∃ q_idle, pcellPark cid' 1 q_idle)) := by
+                                    unfold evalOwnPlace; rw [hres, hrl, htrs, hgp]; dsimp only
+                                    rw [hadt, hct]; dsimp only
+                                    split
+                                    · rename_i inner heq; exact absurd ⟨inner, heq⟩ hal
+                                    rw [hsem]
+                                    simp only [hbox, huc, Bool.false_eq_true, ↓reduceIte, hlay]
+                                  conv => rhs; arg 1; rw [hown_eq]
+                                  iframe Hown Hpool'
+                                | _ => icases Hown with %hf; cases hf
+                              | _ => dsimp only; iintro ⟨%hf, _⟩; cases hf
+                          | _ => dsimp only; iintro ⟨%hf, _⟩; cases hf
+                        · simp only [huc, Bool.false_eq_true, ↓reduceIte] at hmask ⊢
+                          have hbox_f : adt.isBox = false := Bool.eq_false_iff.mpr hbox
+                          have huc_f : adt.isUnsafeCell = false := Bool.eq_false_iff.mpr huc
+                          cases hkind : adt.kind with
+                          | Alias inner => exfalso; exact hal ⟨inner, hkind⟩
+                          | Struct fields =>
+                            rw [hkind] at hmask
+                            dsimp only at hmask ⊢
+                            let fieldApps := fields.map (fun fid => TyApp.poly fid subApps mConsts' subTrArgs)
+                            cases hr : rty.ty with
+                            | Tuple sizedFields head tail =>
+                              cases tail with
+                              | some _ => dsimp only; iintro ⟨%hf, _⟩; cases hf
+                              | none =>
+                                cases hv : v_sh with
+                                | tuple vs_sh =>
+                                  rw [hr, hv] at hmask
+                                  dsimp only at hmask ⊢
+                                  by_cases hlen : (vs_sh.length == sizedFields.length &&
+                                      vs_sh.length == fieldApps.length)
+                                  · simp only [fieldApps, subApps, subTrArgs] at hlen
+                                    simp only [hlen, ↓reduceIte] at hmask ⊢
+                                    by_cases hal_f : tupleFieldsAligned T p sizedFields
+                                    · simp only [hal_f, ↓reduceIte]
+                                      have hfl := evalShrPlaceFieldList_unshare_keyed κ hShareWf
+                                        p γt E fieldApps sizedFields vs_sh F hmask
+                                        (fun ft hft f w_sh hw F' E' hwmask => by
+                                          have _hlt : sizeOf w_sh < sizeOf v_sh := by
+                                            rw [hv]; exact LLBCVal.mem_tuple_sizeOf_lt hw
+                                          simp only [fieldApps, List.mem_map] at hft
+                                          rcases hft with ⟨fid, hfid, rfl⟩
+                                          have hstep := hShareable.step
+                                            (.adtStruct hgp hrl htrs hadt hct hsem hbox_f huc_f hkind hfid)
+                                          exact evalShrPlace_unshare_keyed κ hShareWf
+                                            (.poly fid subApps mConsts' subTrArgs) hstep γt
+                                            (placeOffset p f.1) w_sh E' F' 64 hwmask)
+                                      iintro ⟨⟨%aid, %off, #Hm, Hfs, Hgaps⟩, Hpool⟩
+                                      imod hfl $$ [Hfs Hpool] with ⟨%vs, %hfa, Hfs', Hpool'⟩
+                                      · iframe Hfs Hpool
+                                      imodintro
+                                      iexists (.tuple vs)
+                                      isplitr; · ipureintro; exact .tuple hfa
+                                      conv => rhs; arg 1; unfold evalOwnPlace; rw [hres, hrl, htrs, hgp]; dsimp only
+                                      conv => rhs; arg 1; rw [hadt, hct]; dsimp only; rw [hkind]; dsimp only; rw [hsem]
+                                      conv => rhs; arg 1; simp only [hbox, huc, Bool.false_eq_true, ↓reduceIte, hr]
+                                      have hlen_eq : (vs.length == sizedFields.length &&
+                                          vs.length == fieldApps.length) = true := by
+                                        simp only [Bool.and_eq_true, beq_iff_eq] at hlen ⊢
+                                        exact ⟨hfa.length_eq.trans hlen.1, hfa.length_eq.trans hlen.2⟩
+                                      simp only [fieldApps, subApps, subTrArgs] at hlen_eq
+                                      conv => rhs; arg 1; simp only [hlen_eq, hal_f, ↓reduceIte]
+                                      isplitr [Hpool']
+                                      · iexists aid, off; iframe Hm Hfs' Hgaps
+                                      · iexact Hpool'
+                                    · simp only [hal_f, Bool.false_eq_true, ↓reduceIte]
+                                      iintro ⟨%hf, _⟩; cases hf
+                                  · simp only [fieldApps, subApps, subTrArgs] at hlen
+                                    simp only [hlen, Bool.false_eq_true, ↓reduceIte]
+                                    iintro ⟨%hf, _⟩; cases hf
+                                | _ => dsimp only; iintro ⟨%hf, _⟩; cases hf
+                            | _ => dsimp only; iintro ⟨%hf, _⟩; cases hf
+                          | Enum variants =>
+                            rw [hkind] at hmask
+                            dsimp only at hmask ⊢
+                            cases hr : rty.ty with
+                            | Enum vmap dt disc size align =>
+                              cases hv : v_sh with
+                              | variant d vs_sh =>
+                                rw [hr, hv] at hmask
+                                dsimp only at hmask ⊢
+                                cases hvf : variants.find? (fun (_, vd, _) => vd == d) with
+                                | none => dsimp only; iintro ⟨%hf, _⟩; cases hf
+                                | some vd =>
+                                  rcases vd with ⟨vname, vd', vFields⟩
+                                  rw [hvf] at hmask
+                                  cases hvm : vmap.get d with
+                                  | none => dsimp only; iintro ⟨%hf, _⟩; cases hf
+                                  | some var =>
+                                    rw [hvm] at hmask
+                                    dsimp only at hmask ⊢
+                                    let vFieldApps := vFields.map (fun fid => TyApp.poly fid subApps mConsts' subTrArgs)
+                                    cases hvty : var.ty with
+                                    | Tuple vSized vHead tail =>
+                                      cases tail with
+                                      | some _ => dsimp only; iintro ⟨%hf, _⟩; cases hf
+                                      | none =>
+                                        rw [hvty] at hmask
+                                        dsimp only at hmask ⊢
+                                        by_cases hlen : (vs_sh.length == vSized.length &&
+                                            vs_sh.length == vFieldApps.length)
+                                        · simp only [vFieldApps, subApps, subTrArgs] at hlen hmask
+                                          simp only [hlen, ↓reduceIte] at hmask ⊢
+                                          by_cases hok : (intervalsDisjoint (tupleFieldIntervals T vSized)
+                                              (taggerIntervals var.tagger) && tupleFieldsAligned T p vSized)
+                                          · simp only [hok, ↓reduceIte]
+                                            have hmem_var := List.mem_of_find?_eq_some hvf
+                                            have hfl := evalShrPlaceFieldList_unshare_keyed κ hShareWf
+                                              p γt E vFieldApps vSized vs_sh F hmask
+                                              (fun ft hft f w_sh hw F' E' hwmask => by
+                                                have _hlt : sizeOf w_sh < sizeOf v_sh := by
+                                                  rw [hv]; exact LLBCVal.mem_variant_sizeOf_lt hw
+                                                simp only [vFieldApps, List.mem_map] at hft
+                                                rcases hft with ⟨fid, hfid, rfl⟩
+                                                have hstep := hShareable.step
+                                                  (.adtEnum hgp hrl htrs hadt hct hsem hbox_f huc_f hkind hmem_var hfid)
+                                                exact evalShrPlace_unshare_keyed κ hShareWf
+                                                  (.poly fid subApps mConsts' subTrArgs) hstep γt
+                                                  (placeOffset p f.1) w_sh E' F' 64 hwmask)
+                                            iintro ⟨⟨%aid, %off, #Hm, Hfs, Htags, Hgaps⟩, Hpool⟩
+                                            imod hfl $$ [Hfs Hpool] with ⟨%vs, %hfa, Hfs', Hpool'⟩
+                                            · iframe Hfs Hpool
+                                            imodintro
+                                            iexists (.variant d vs)
+                                            isplitr; · ipureintro; exact .variant hfa
+                                            conv => rhs; arg 1; unfold evalOwnPlace; rw [hres, hrl, htrs, hgp]; dsimp only
+                                            conv => rhs; arg 1; rw [hadt, hct]; dsimp only; rw [hkind]; dsimp only; rw [hsem]
+                                            conv => rhs; arg 1; simp only [hbox, huc, Bool.false_eq_true, ↓reduceIte, hr]
+                                            have hlen_eq : (vs.length == vSized.length &&
+                                                vs.length == vFieldApps.length) = true := by
+                                              simp only [Bool.and_eq_true, beq_iff_eq] at hlen ⊢
+                                              exact ⟨hfa.length_eq.trans hlen.1, hfa.length_eq.trans hlen.2⟩
+                                            simp only [vFieldApps, subApps, subTrArgs] at hlen_eq
+                                            conv => rhs; arg 1; simp only [hvf, hvm, hvty, hlen_eq, hok, ↓reduceIte]
+                                            isplitr [Hpool']
+                                            · iexists aid, off; iframe Hm Hfs' Htags Hgaps
+                                            · iexact Hpool'
+                                          · simp only [hok, Bool.false_eq_true, ↓reduceIte]
+                                            iintro ⟨%hf, _⟩; cases hf
+                                        · simp only [vFieldApps, subApps, subTrArgs] at hlen
+                                          simp only [hlen, Bool.false_eq_true, ↓reduceIte]
+                                          iintro ⟨%hf, _⟩; cases hf
+                                    | _ => dsimp only; iintro ⟨%hf, _⟩; cases hf
+                              | _ => dsimp only; iintro ⟨%hf, _⟩; cases hf
+                            | _ => dsimp only; iintro ⟨%hf, _⟩; cases hf
+                          | Union _ =>
+                            dsimp only
+                            iintro ⟨⟨%cs, %hv, Hpts⟩, Hpool⟩
+                            subst hv
+                            imodintro; iexists (.union cs)
+                            isplitr; · ipureintro; exact .union cs
+                            conv => rhs; arg 1; unfold evalOwnPlace; rw [hres, hrl, htrs, hgp]; dsimp only
+                            conv => rhs; arg 1; rw [hadt, hct]; dsimp only; rw [hkind]; dsimp only; rw [hsem]
+                            conv => rhs; arg 1; simp only [hbox, huc, Bool.false_eq_true, ↓reduceIte]
+                            isplitr [Hpool]
+                            · iexists cs; isplitr; · { ipureintro; rfl }; iexact Hpts
+                            · iexact Hpool
+                          | Opaque =>
+                            dsimp only; iintro ⟨%hf, _⟩; cases hf
+termination_by (sizeOf v_sh, aliasFuel, sizeOf t, 1)
+decreasing_by
+  all_goals
+    first
+    | (apply Prod.Lex.left; change _ < _; assumption)
+    | (apply Prod.Lex.right; apply Prod.Lex.left; change _ < _; assumption)
+    | (apply Prod.Lex.right; apply Prod.Lex.right; apply Prod.Lex.left; change _ < _;
+        first | assumption | (subst_vars; assumption))
+
+/-- Keyed unsharing on `(evalTyAppPreds κ t).shrPlace` → `(evalTyAppPreds κ t).ownPlace`. -/
+theorem evalTyAppPreds_unshare_keyed
+    (κ : InstCtx T GF pc sem)
+    (hShareWf : SemCtxShareWf sem)
+    (t : TyApp) (hShareable : ShareableApp κ t)
+    (γt : LLBCThreadId) (p : MrPlace) (v_sh : LLBCVal) (E F : CoPset)
+    (hmask : unshareMaskApp κ hShareWf t v_sh ⊆ E) :
+    (evalTyAppPreds κ t).shrPlace γt 1 p v_sh ∗ NaPool γt F ⊢@{IProp GF}
+      |={E}=> ∃ v, ⌜ShareRel v v_sh⌝ ∗ (evalTyAppPreds κ t).ownPlace γt p v ∗ NaPool γt F := by
+  rw [evalTyAppPreds_shrPlace]
+  simp only [evalTyAppPreds_ownPlace]
+  exact evalShrPlace_unshare_keyed κ hShareWf t hShareable γt p v_sh E F 64 hmask
+
+/-- Top-level unsharing theorem for `shrValPlace` → `ownValPlace`. -/
+theorem unshareValPlace
+    (κ : InstCtx T GF pc sem)
+    (hShareWf : SemCtxShareWf sem)
+    (pty : PolyTyId) (hShareable : ShareablePoly κ pty)
+    (γt : LLBCThreadId) (p : MrPlace) (v_sh : LLBCVal) (E F : CoPset)
+    (hmask : unshareMaskPoly κ hShareWf pty v_sh ⊆ E) :
+    shrValPlace κ γt 1 p pty v_sh ∗ NaPool γt F ⊢@{IProp GF}
+      |={E}=> ∃ v, ⌜ShareRel v v_sh⌝ ∗ ownValPlace κ γt p pty v ∗ NaPool γt F := by
+  unfold shrValPlace ownValPlace
+  exact evalTyAppPreds_unshare_keyed κ hShareWf (TyApp.ofPoly κ pty) hShareable γt p v_sh E F hmask
+
+end ShareUnshareKeyed
+
+/-! ## Section 4: Full `SemTyInterp` Assembly (`evalTyAppSem`, `evalPolyTySem`) & Coherence -/
+
+section SemTyInterpAssembly
+
+variable {T : Type} [Target T] {GF : BundledGFunctors} {hlc : HasLC}
+  [InvGS_gen hlc GF] [BasicMemGS T GF] [LLBCBaseGS GF]
+  {pc : ProgCtx T} {sem : SemCtx T GF pc}
+
+private theorem except_bind_ok_valshare {ε α β : Type _} {x : Except ε α} {f : α → Except ε β} {b : β}
+    (h : (x >>= f) = .ok b) : ∃ a, x = .ok a ∧ f a = .ok b := by
+  cases hx : x with
+  | error _ => simp [hx, bind, Except.bind] at h
+  | ok a => simp [hx, bind, Except.bind] at h; exact ⟨a, rfl, h⟩
+
+private theorem resolve?_poly_parts (κ : InstCtx T GF pc sem)
+    {id : PolyTyId} {tyApps : List TyApp} {cArgs : List Int} {trArgs : List (TraitArg TyApp)}
+    {rty : ResolvedTy}
+    (hres : TyApp.resolve? T pc κ (.poly id tyApps cArgs trArgs) false 64 = .ok rty) :
+    ∃ (rTys : List ResolvedTy) (rTrs : List ResolvedTraitRef) (pty : PolyTyDef),
+      TyApp.resolveList? T pc κ tyApps true 64 = .ok rTys ∧
+      TyApp.resolveTraitArgs? T pc κ trArgs = .ok rTrs ∧
+      getPolyTy? pc.bundle id = .ok pty := by
+  unfold TyApp.resolve? at hres
+  obtain ⟨rTys, hrl, hrest⟩ := except_bind_ok_valshare hres
+  obtain ⟨rTrs, htrs, hpoly⟩ := except_bind_ok_valshare hrest
+  unfold MiniRust.Poly.resolvePoly? at hpoly
+  obtain ⟨pty, hgp, _⟩ := except_bind_ok_valshare hpoly
+  exact ⟨rTys, rTrs, pty, hrl, htrs, hgp⟩
+
+private theorem resolve?_base_inv (κ : InstCtx T GF pc sem) {i : Nat} {rty : ResolvedTy}
+    (hres : TyApp.resolve? T pc κ (.base i) false 64 = .ok rty) :
+    ∃ I : SemTyInterp T GF pc, κ.tyArgs[i]? = some I ∧ I.resolvedTy = rty := by
+  unfold TyApp.resolve? at hres
+  cases hget : κ.tyArgs[i]? with
+  | none => rw [hget] at hres; simp [throw, throwThe, MonadExceptOf.throw] at hres
+  | some I =>
+    rw [hget] at hres; dsimp only at hres
+    split at hres
+    · simp [throw, throwThe, MonadExceptOf.throw] at hres
+    · simp only [Pure.pure, Except.pure, Except.ok.injEq] at hres
+      exact ⟨I, rfl, hres⟩
+
+private theorem resolve?_assoc_inv (κ : InstCtx T GF pc sem) {c a : Nat} {rty : ResolvedTy}
+    (hres : TyApp.resolve? T pc κ (.assoc c a) false 64 = .ok rty) :
+    ∃ I : SemTyInterp T GF pc, κ.traitArgs[c]?.bind (·.assocSem a) = some I ∧ I.resolvedTy = rty := by
+  unfold TyApp.resolve? at hres
+  cases hget : κ.traitArgs[c]?.bind (·.assocSem a) with
+  | none => rw [hget] at hres; simp [throw, throwThe, MonadExceptOf.throw] at hres
+  | some I =>
+    rw [hget] at hres; dsimp only at hres
+    split at hres
+    · simp [throw, throwThe, MonadExceptOf.throw] at hres
+    · simp only [Pure.pure, Except.pure, Except.ok.injEq] at hres
+      exact ⟨I, rfl, hres⟩
+
+/-- Uniform `.bot` unfolding for `(evalTyAppPreds κ t).ownPlace` across `.base`, `.assoc`,
+    and `.poly`. -/
+theorem evalTyAppPreds_ownPlace_bot (κ : InstCtx T GF pc sem)
+    {t : TyApp} {rty : ResolvedTy}
+    (hres : TyApp.resolve? T pc κ t false 64 = .ok rty)
+    (γt : LLBCThreadId) (p : MrPlace) :
+    (evalTyAppPreds κ t).ownPlace γt p .bot ⊣⊢@{IProp GF}
+      live_place_pts_uninit T pc.env p (.own 1) rty.ty := by
+  cases t with
+  | base i =>
+    obtain ⟨I, hget, hr⟩ := resolve?_base_inv κ hres
+    rw [evalTyAppPreds_base_ownPlace κ hget, ← hr]
+    exact I.ownPlace_bot γt p
+  | assoc c a =>
+    obtain ⟨I, hget, hr⟩ := resolve?_assoc_inv κ hres
+    rw [evalTyAppPreds_assoc_ownPlace κ hget, ← hr]
+    exact I.ownPlace_bot γt p
+  | poly id tyApps cArgs trArgs =>
+    obtain ⟨rTys, rTrs, pty, hrl, htrs, hgp⟩ := resolve?_poly_parts κ hres
+    rw [evalTyAppPreds_poly_ownPlace_bot κ hres hrl htrs hgp γt p]
+    exact BIBase.BiEntails.rfl
+
+/-- Uniform `.loanMut` unfolding for `(evalTyAppPreds κ t).ownPlace` across `.base`, `.assoc`,
+    and `.poly`. -/
+theorem evalTyAppPreds_ownPlace_loanMut (κ : InstCtx T GF pc sem)
+    {t : TyApp} {rty : ResolvedTy}
+    (hres : TyApp.resolve? T pc κ t false 64 = .ok rty)
+    (γt : LLBCThreadId) (p : MrPlace) (ℓ : Loan) :
+    (evalTyAppPreds κ t).ownPlace γt p (.loanMut ℓ) ⊣⊢@{IProp GF} (ℓ ↦addr p) := by
+  cases t with
+  | base i =>
+    obtain ⟨I, hget, _⟩ := resolve?_base_inv κ hres
+    rw [evalTyAppPreds_base_ownPlace κ hget]
+    exact I.ownPlace_loanMut γt p ℓ
+  | assoc c a =>
+    obtain ⟨I, hget, _⟩ := resolve?_assoc_inv κ hres
+    rw [evalTyAppPreds_assoc_ownPlace κ hget]
+    exact I.ownPlace_loanMut γt p ℓ
+  | poly id tyApps cArgs trArgs =>
+    obtain ⟨rTys, rTrs, pty, hrl, htrs, hgp⟩ := resolve?_poly_parts κ hres
+    rw [evalTyAppPreds_poly_ownPlace_loanMut κ hres hrl htrs hgp γt p ℓ]
+    exact BIBase.BiEntails.rfl
+
+/-- Uniform `.loanShr` unfolding for `(evalTyAppPreds κ t).ownPlace` across `.base`, `.assoc`,
+    and `.poly`. -/
+theorem evalTyAppPreds_ownPlace_loanShr (κ : InstCtx T GF pc sem)
+    {t : TyApp} {rty : ResolvedTy}
+    (hres : TyApp.resolve? T pc κ t false 64 = .ok rty)
+    (γt : LLBCThreadId) (p : MrPlace) (ℓ : Loan) (snap : LLBCVal) :
+    (evalTyAppPreds κ t).ownPlace γt p (.loanShr ℓ snap) ⊣⊢@{IProp GF} (ℓ ↦addr p) := by
+  cases t with
+  | base i =>
+    obtain ⟨I, hget, _⟩ := resolve?_base_inv κ hres
+    rw [evalTyAppPreds_base_ownPlace κ hget]
+    exact I.ownPlace_loanShr γt p ℓ snap
+  | assoc c a =>
+    obtain ⟨I, hget, _⟩ := resolve?_assoc_inv κ hres
+    rw [evalTyAppPreds_assoc_ownPlace κ hget]
+    exact I.ownPlace_loanShr γt p ℓ snap
+  | poly id tyApps cArgs trArgs =>
+    obtain ⟨rTys, rTrs, pty, hrl, htrs, hgp⟩ := resolve?_poly_parts κ hres
+    rw [evalTyAppPreds_poly_ownPlace_loanShr κ hres hrl htrs hgp γt p ℓ snap]
+    exact BIBase.BiEntails.rfl
+
+/-- Assemble a full `SemTyInterp T GF pc` for any shareable type application `t : TyApp`
+    resolving to `rty`. -/
+noncomputable def evalTyAppSem
+    (hFuel : BundleFuelStable T pc.bundle)
+    (hSemPredsWf : SemCtxPredsWf sem)
+    (hSemOwnWf : SemCtxOwnValWf sem)
+    (hShareWf : SemCtxShareWf sem)
+    (κ : InstCtx T GF pc sem)
+    {t : TyApp} {rty : ResolvedTy}
+    (htr : TyApp.TraitRefsWf T pc.env.prog t)
+    (hres : TyApp.resolve? T pc κ t false 64 = .ok rty)
+    (hShareable : ShareableApp κ t) :
+    SemTyInterp T GF pc where
+  resolvedTy := rty
+  tyWf := TyApp.resolve?_wf pc κ htr hres
+  concretizes := (evalTyAppPreds κ t).concretizes
+  ownNoAddr := (evalTyAppPreds κ t).ownNoAddr
+  ownPlace := (evalTyAppPreds κ t).ownPlace
+  shrPlace := (evalTyAppPreds κ t).shrPlace
+  unshareMask := fun v => unshareMaskApp κ hShareWf t v 64
+  concretizes_persistent := fun v mv => by
+    rw [evalTyAppPreds_concretizes]
+    exact instPersistentConcretizesApp κ t v mv 64
+  concretizes_valid := fun v mv => by
+    rw [evalTyAppPreds_concretizes]
+    exact concretizesApp_valid hFuel κ t hres
+  ownPlace_bot := fun γt p => evalTyAppPreds_ownPlace_bot κ hres γt p
+  ownPlace_loanMut := fun γt p ℓ => evalTyAppPreds_ownPlace_loanMut κ hres γt p ℓ
+  ownPlace_loanShr := fun γt p ℓ snap => evalTyAppPreds_ownPlace_loanShr κ hres γt p ℓ snap
+  ownPlace_iff_ownVal := fun γt p v hno hbot huc => by
+    simpa [evalTyAppPreds_concretizes] using
+      evalTyAppPreds_ownPlace_iff_ownVal hFuel hSemOwnWf κ htr hres γt p v hno hbot huc
+  shrPlace_fractional := fun γt p v =>
+    evalTyAppPreds_shrPlace_fractional hSemPredsWf κ t γt p v
+  share_keyed := fun γt p v E F hno hbot =>
+    evalTyAppPreds_share_keyed κ hShareWf t hShareable γt p v E F hno hbot
+  unshare_keyed := fun γt p v_sh E F hmask =>
+    evalTyAppPreds_unshare_keyed κ hShareWf t hShareable γt p v_sh E F hmask
+
+section EvalTyAppSemCoherence
+
+variable
+  (hFuel : BundleFuelStable T pc.bundle)
+  (hSemPredsWf : SemCtxPredsWf sem)
+  (hSemOwnWf : SemCtxOwnValWf sem)
+  (hShareWf : SemCtxShareWf sem)
+  (κ : InstCtx T GF pc sem)
+  {t : TyApp} {rty : ResolvedTy}
+  (htr : TyApp.TraitRefsWf T pc.env.prog t)
+  (hres : TyApp.resolve? T pc κ t false 64 = .ok rty)
+  (hShareable : ShareableApp κ t)
+
+@[simp] theorem evalTyAppSem_resolvedTy :
+    (evalTyAppSem hFuel hSemPredsWf hSemOwnWf hShareWf κ htr hres hShareable).resolvedTy = rty := rfl
+
+@[simp] theorem evalTyAppSem_concretizes :
+    (evalTyAppSem hFuel hSemPredsWf hSemOwnWf hShareWf κ htr hres hShareable).concretizes =
+      concretizesApp κ t :=
+  evalTyAppPreds_concretizes κ t
+
+@[simp] theorem evalTyAppSem_ownNoAddr :
+    (evalTyAppSem hFuel hSemPredsWf hSemOwnWf hShareWf κ htr hres hShareable).ownNoAddr =
+      (evalTyAppPreds κ t).ownNoAddr := rfl
+
+@[simp] theorem evalTyAppSem_ownPlace :
+    (evalTyAppSem hFuel hSemPredsWf hSemOwnWf hShareWf κ htr hres hShareable).ownPlace =
+      (evalTyAppPreds κ t).ownPlace := rfl
+
+@[simp] theorem evalTyAppSem_shrPlace :
+    (evalTyAppSem hFuel hSemPredsWf hSemOwnWf hShareWf κ htr hres hShareable).shrPlace =
+      (evalTyAppPreds κ t).shrPlace := rfl
+
+@[simp] theorem evalTyAppSem_unshareMask :
+    (evalTyAppSem hFuel hSemPredsWf hSemOwnWf hShareWf κ htr hres hShareable).unshareMask =
+      fun v => unshareMaskApp κ hShareWf t v 64 := rfl
+
+@[simp] theorem evalTyAppSem_preds :
+    (evalTyAppSem hFuel hSemPredsWf hSemOwnWf hShareWf κ htr hres hShareable).preds =
+      evalTyAppPreds κ t := rfl
+
+end EvalTyAppSemCoherence
+
+/-- Assemble a full `SemTyInterp T GF pc` for any shareable polymorphic type `pty : PolyTyId`
+    resolving to `rty` under `κ`. -/
+noncomputable def evalPolyTySem
+    (hFuel : BundleFuelStable T pc.bundle)
+    (hSemPredsWf : SemCtxPredsWf sem)
+    (hSemOwnWf : SemCtxOwnValWf sem)
+    (hShareWf : SemCtxShareWf sem)
+    (κ : InstCtx T GF pc sem)
+    {pty : PolyTyId} {rty : ResolvedTy}
+    (hres : κ.resolvePoly? pty false 64 = .ok rty)
+    (hShareable : ShareablePoly κ pty) :
+    SemTyInterp T GF pc :=
+  evalTyAppSem hFuel hSemPredsWf hSemOwnWf hShareWf κ
+    (TyApp.traitRefsWf_ofPoly κ pty)
+    ((TyApp.resolve?_ofPoly pc κ pty false 64).trans hres)
+    hShareable
+
+section EvalPolyTySemCoherence
+
+variable
+  (hFuel : BundleFuelStable T pc.bundle)
+  (hSemPredsWf : SemCtxPredsWf sem)
+  (hSemOwnWf : SemCtxOwnValWf sem)
+  (hShareWf : SemCtxShareWf sem)
+  (κ : InstCtx T GF pc sem)
+  {pty : PolyTyId} {rty : ResolvedTy}
+  (hres : κ.resolvePoly? pty false 64 = .ok rty)
+  (hShareable : ShareablePoly κ pty)
+
+@[simp] theorem evalPolyTySem_resolvedTy :
+    (evalPolyTySem hFuel hSemPredsWf hSemOwnWf hShareWf κ hres hShareable).resolvedTy = rty := rfl
+
+@[simp] theorem evalPolyTySem_concretizes :
+    (evalPolyTySem hFuel hSemPredsWf hSemOwnWf hShareWf κ hres hShareable).concretizes =
+      concretizesPoly κ pty := by
+  unfold evalPolyTySem concretizesPoly
+  exact evalTyAppSem_concretizes hFuel hSemPredsWf hSemOwnWf hShareWf κ _ _ hShareable
+
+@[simp] theorem evalPolyTySem_ownNoAddr (γt : LLBCThreadId) (v : LLBCVal) :
+    (evalPolyTySem hFuel hSemPredsWf hSemOwnWf hShareWf κ hres hShareable).ownNoAddr γt v =
+      ownValNoAddr κ γt pty v := rfl
+
+@[simp] theorem evalPolyTySem_ownPlace (γt : LLBCThreadId) (p : MrPlace) (v : LLBCVal) :
+    (evalPolyTySem hFuel hSemPredsWf hSemOwnWf hShareWf κ hres hShareable).ownPlace γt p v =
+      ownValPlace κ γt p pty v := rfl
+
+@[simp] theorem evalPolyTySem_shrPlace (γt : LLBCThreadId) (q : Qp) (p : MrPlace) (v : LLBCVal) :
+    (evalPolyTySem hFuel hSemPredsWf hSemOwnWf hShareWf κ hres hShareable).shrPlace γt q p v =
+      shrValPlace κ γt q p pty v := rfl
+
+@[simp] theorem evalPolyTySem_unshareMask (v : LLBCVal) :
+    (evalPolyTySem hFuel hSemPredsWf hSemOwnWf hShareWf κ hres hShareable).unshareMask v =
+      unshareMaskPoly κ hShareWf pty v := rfl
+
+@[simp] theorem evalPolyTySem_preds :
+    (evalPolyTySem hFuel hSemPredsWf hSemOwnWf hShareWf κ hres hShareable).preds =
+      evalTyAppPreds κ (TyApp.ofPoly κ pty) := rfl
+
+end EvalPolyTySemCoherence
+
+end SemTyInterpAssembly
+
+end LLBC

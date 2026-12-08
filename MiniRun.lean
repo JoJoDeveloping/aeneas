@@ -1,4 +1,4 @@
-import MiniRust.Run
+import Proofs.MiniRust.Run
 
 open Specr MiniRust
 open Lean (Json fromJson?)

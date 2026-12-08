@@ -1,6 +1,6 @@
 name = "minirust-tcb"
 version = "0.1.0"
-defaultTargets = ["Specr", "MiniRustSpec"]
+defaultTargets = ["Specr", "MiniRustSpec", "PolyMiniRust", "LLBC"]
 
 [leanOptions]
 autoImplicit = false
@@ -11,3 +11,9 @@ name = "Specr"
 
 [[lean_lib]]
 name = "MiniRustSpec"
+
+[[lean_lib]]
+name = "PolyMiniRust"
+
+[[lean_lib]]
+name = "LLBC"

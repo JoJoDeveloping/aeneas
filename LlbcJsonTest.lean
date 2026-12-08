@@ -1,10 +1,10 @@
-import MiniRust.LLBC.Syntax
-import MiniRust.LLBC.Json
-import MiniRust.LLBC.Destructure
-import MiniRust.LLBC.Oracle
-import MiniRust.LLBC.Lower
-import MiniRust.Poly.HasRepr
-import MiniRust.Run
+import LLBC.Syntax
+import LLBC.Import.Json
+import LLBC.Import.Destructure
+import LLBC.Import.Oracle
+import LLBC.Import.Lower
+import PolyMiniRust.HasRepr
+import Proofs.MiniRust.Run
 
 open Specr MiniRust MiniRust.Poly MiniRust.LLBC
 open Lean (Json)
@@ -23,26 +23,277 @@ private partial def tyMentions (needle : MiniRust.Ty) (needlePi? : Option Pointe
       vmap.entries.any fun (_, v) => tyMentions needle needlePi? v.ty
     | _ => false
 
-/-- Build an alternative `HasRepr`-valid `LayoutOracle` by padding top-level sized unpacked
-    `repr(Rust)` structs (not referenced as a field, `&`-pointee, or type arg of another entry)
-    with an extra `align` bytes of trailing padding, leaving `repr(C)` and `repr(transparent)`
-    untouched. -/
+mutual
+  private def polyConstRefs : PolyConst → List PolyTyId × List TraitRefId
+    | .SizeOf ty | .AlignOf ty | .TypeId ty | .OffsetOf ty _ _ => ([ty], [])
+    | .FnPtr _ ts cs trs | .VTablePtr _ _ ts cs trs =>
+      let (cts, ctrs) := polyConstListRefs cs
+      (ts ++ cts, trs ++ ctrs)
+    | .TraitFnPtr tr _ ts cs trs selfTy? =>
+      let (cts, ctrs) := polyConstListRefs cs
+      let selfs := match selfTy? with | some s => [s] | none => []
+      (selfs ++ ts ++ cts, tr :: trs ++ ctrs)
+    | .GlobalRef _ ts cs =>
+      let (cts, ctrs) := polyConstListRefs cs
+      (ts ++ cts, ctrs)
+    | .TraitVTablePtr tr _ | .TraitConst tr _ => ([], [tr])
+    | _ => ([], [])
+
+  private def polyConstListRefs : List PolyConst → List PolyTyId × List TraitRefId
+    | [] => ([], [])
+    | c :: rest =>
+      let (ts1, trs1) := polyConstRefs c
+      let (ts2, trs2) := polyConstListRefs rest
+      (ts1 ++ ts2, trs1 ++ trs2)
+end
+
+private structure RefWalkState where
+  referenced : Std.HashSet Nat := {}
+  visitedTy : Std.HashSet PolyTyId := {}
+  tyStack : List PolyTyId := []
+  visitedTr : Std.HashSet TraitRefId := {}
+  trStack : List TraitRefId := []
+  visitedImpl : Std.HashSet Nat := {}
+  implStack : List Nat := []
+
+/-- Syntactically collect every ADT `declId` referenced inside any ADT declaration's fields/alias
+    body, inside any `.Adt`'s generic arguments (`typeArgs`, `constArgs`, `traitRefs`) anywhere
+    in `bundle.polyTypes`, or inside any concrete `OracleEntry`'s generic trait/type arguments
+    (`traitRefs`, `resolvedTraitArgs`, and nominal/`dyn` type-arg keys). Top-level `.Adt declId`
+    occurrences in `bundle.polyTypes` and each `OracleEntry`'s own `declId` are NOT inserted, so
+    standalone `#[repr(Rust)]` structs remain eligible for `--alt-repr-rust` padding while compound
+    non-ADT pointees (`&[Self]`, `&[Inner; 2]`, `Box<[Inner]>`, `Option<&[Node]>`, mutual reference
+    cycles, trait-projected fields including impls supplied only via generic helpers, etc.) are
+    always caught (`R28-M1`, `R29-M2`). -/
+private def collectReferencedAdts (bundle : PolyBundle) : Std.HashSet Nat :=
+  let implMap : Std.HashMap Nat PolyTraitImpl :=
+    bundle.traitImpls.foldl (fun m timpl => m.insert timpl.id timpl) {}
+  let pushTy (id : PolyTyId) : StateM RefWalkState Unit := do
+    if id < bundle.polyTypes.size then
+      let st ← get
+      if !st.visitedTy.contains id then
+        set { st with visitedTy := st.visitedTy.insert id, tyStack := id :: st.tyStack }
+  let pushTr (id : TraitRefId) : StateM RefWalkState Unit := do
+    if id < bundle.traitRefs.size then
+      let st ← get
+      if !st.visitedTr.contains id then
+        set { st with visitedTr := st.visitedTr.insert id, trStack := id :: st.trStack }
+  let pushImpl (implId : Nat) : StateM RefWalkState Unit := do
+    if implMap.contains implId then
+      let st ← get
+      if !st.visitedImpl.contains implId then
+        set { st with visitedImpl := st.visitedImpl.insert implId, implStack := implId :: st.implStack }
+  let pushConsts (cs : List PolyConst) : StateM RefWalkState Unit := do
+    let (cts, ctrs) := polyConstListRefs cs
+    for t in cts do pushTy t
+    for tr in ctrs do pushTr tr
+  let rec walkNominalKey (fuel : Nat) (k : NominalTyKey) : StateM RefWalkState Unit := do
+    match fuel with
+    | 0 => pure ()
+    | fuel + 1 =>
+      match k with
+      | .adt declId tyArgs _ =>
+        modify fun s => { s with referenced := s.referenced.insert declId }
+        for t in tyArgs do walkNominalKey fuel t
+      | .ref _ p | .nonNull p | .dynMetadata p | .array p _ | .slice p
+      | .pattern p _ | .ptrMetadata p =>
+        walkNominalKey fuel p
+      | .box p a? =>
+        walkNominalKey fuel p
+        if let some a := a? then walkNominalKey fuel a
+      | _ => pure ()
+  let walkAssocDestruct : AssocDestructInfo → StateM RefWalkState Unit
+    | .concreteImpl implId => pushImpl implId
+    | _ => pure ()
+  let walkDynArgKey (fuel : Nat) (dk? : Option DynTraitArgKey) : StateM RefWalkState Unit := do
+    if let some (ts, _) := dk? then
+      for t in ts do walkNominalKey fuel t
+  let rec walkResolvedTy (fuel : Nat) (r : ResolvedTy) : StateM RefWalkState Unit := do
+    match fuel with
+    | 0 => pure ()
+    | fuel + 1 =>
+      walkNominalKey fuel r.nominalKey
+      for (_, _, _, v?) in r.dynAssocs do
+        if let some v := v? then walkResolvedTy fuel v.toResolvedTy
+      for (_, _, _, ad) in r.dynAssocDestructs do
+        walkAssocDestruct ad
+      for ak? in r.dynAssocArgKeys do
+        walkDynArgKey fuel ak?
+      for vk in r.dynAssocValKeys do
+        walkNominalKey fuel vk
+  let rec walkResolvedTraitRef (fuel : Nat) (rtr : ResolvedTraitRef) : StateM RefWalkState Unit := do
+    match fuel with
+    | 0 => pure ()
+    | fuel + 1 =>
+      match rtr with
+      | .Impl (implId := implId) (tyArgs := tyArgs) (traitArgs := trs) .. =>
+        pushImpl implId
+        for t in tyArgs do walkResolvedTy fuel t
+        for tr in trs do walkResolvedTraitRef fuel tr
+      | .Builtin (assocTypes := assocTypes) .. =>
+        for (_, rty) in assocTypes do walkResolvedTy fuel rty
+      | .Dyn (typeArgs := typeArgs) (assocTypes := assocTypes)
+          (assocDestructs := assocDestructs) (assocArgKeys := assocArgKeys)
+          (assocValKeys := assocValKeys) (nonSelfArgKey? := nonSelfArgKey?) .. =>
+        for t in typeArgs do walkResolvedTy fuel t
+        for (_, _, _, rty?) in assocTypes do
+          if let some rty := rty? then walkResolvedTy fuel rty
+        for (_, _, _, ad) in assocDestructs do walkAssocDestruct ad
+        for ak? in assocArgKeys do walkDynArgKey fuel ak?
+        for vk in assocValKeys do walkNominalKey fuel vk
+        walkDynArgKey fuel nonSelfArgKey?
+      | _ => pure ()
+  let run : StateM RefWalkState (Std.HashSet Nat) := do
+    -- Seed (a): every field of every ADT in `bundle.adts` (including aliases).
+    for adt in bundle.adts do
+      match adt.kind with
+      | .Struct fs | .Union fs =>
+        for f in fs do pushTy f
+      | .Enum vs =>
+        for (_, _, fs) in vs do
+          for f in fs do pushTy f
+      | .Alias inner => pushTy inner
+      | .Opaque => pure ()
+    -- Seed (b): every generic argument of every `.Adt` in `bundle.polyTypes`
+    -- (without inserting the outer `.Adt`'s own `declId`).
+    for pdef in bundle.polyTypes do
+      if let .Adt _ tArgs cArgs trArgs := pdef then
+        for t in tArgs do pushTy t
+        pushConsts cArgs
+        for tr in trArgs do pushTr tr
+    -- Seed (c): every trait ref and resolved generic argument on each oracle entry
+    -- (without inserting `e.declId` itself), catching impls/args supplied only in generic
+    -- helpers (`R29-M2`).
+    for e in bundle.oracle.entries do
+      for tr in e.traitRefs do pushTr tr
+      for rtr in e.resolvedTraitArgs do walkResolvedTraitRef 64 rtr
+      for nk in e.typeArgNominalKeys do walkNominalKey 64 nk
+      for daList in e.typeArgDynAssocs do
+        for (_, _, _, v?) in daList do
+          if let some v := v? then walkResolvedTy 64 v.toResolvedTy
+      for akList in e.typeArgDynAssocArgKeys do
+        for ak? in akList do walkDynArgKey 64 ak?
+      for vkList in e.typeArgDynAssocValKeys do
+        for vk in vkList do walkNominalKey 64 vk
+    -- Bounded DFS over all reachable `PolyTyId`s, `TraitRefId`s, and `PolyTraitImpl` IDs
+    -- (each ID is pushed at most once).
+    let maxSteps :=
+      bundle.polyTypes.size + bundle.traitRefs.size + bundle.traitImpls.size +
+        bundle.oracle.entries.length + 16
+    for _ in [0:maxSteps] do
+      let st ← get
+      match st.tyStack with
+      | id :: rest =>
+        set { st with tyStack := rest }
+        if h : id < bundle.polyTypes.size then
+          match bundle.polyTypes[id] with
+          | .Adt declId tArgs cArgs trArgs =>
+            modify fun s => { s with referenced := s.referenced.insert declId }
+            for t in tArgs do pushTy t
+            pushConsts cArgs
+            for tr in trArgs do pushTr tr
+          | .Ref _ p | .RawPtr p | .Slice p | .PtrMetadata p | .DynMetadata p | .Pattern p _ =>
+            pushTy p
+          | .Array p count =>
+            pushTy p
+            pushConsts [count]
+          | .Box p alloc? =>
+            pushTy p
+            if let some a := alloc? then pushTy a
+          | .DynTrait _ assocs _ _ assocTraitArgs =>
+            for (_, _, _, pty?) in assocs do
+              if let some pty := pty? then pushTy pty
+            for entry? in assocTraitArgs do
+              if let some (ts, cs) := entry? then
+                for t in ts do pushTy t
+                pushConsts cs
+          | .TraitType trId _ tArgs cArgs trArgs =>
+            pushTr trId
+            for t in tArgs do pushTy t
+            pushConsts cArgs
+            for tr in trArgs do pushTr tr
+          | _ => pure ()
+      | [] =>
+        match st.trStack with
+        | trId :: rest =>
+          set { st with trStack := rest }
+          if h : trId < bundle.traitRefs.size then
+            match bundle.traitRefs[trId] with
+            | .TraitImpl implId _ tArgs cArgs trArgs =>
+              for t in tArgs do pushTy t
+              pushConsts cArgs
+              for tr in trArgs do pushTr tr
+              pushImpl implId
+            | .ParentClause base _ _ tArgs cArgs =>
+              pushTr base
+              for t in tArgs do pushTy t
+              pushConsts cArgs
+            | .BuiltinOrAuto _ _ parents assocs pointeeSelf? _ =>
+              for tr in parents do pushTr tr
+              for (_, pty) in assocs do pushTy pty
+              if let some pty := pointeeSelf? then pushTy pty
+            | .ItemClause base _ _ _ tArgs cArgs trArgs traitTys traitCs =>
+              pushTr base
+              for t in tArgs do pushTy t
+              pushConsts cArgs
+              for tr in trArgs do pushTr tr
+              for t in traitTys do pushTy t
+              pushConsts traitCs
+            | .Dyn _ tArgs cArgs =>
+              for t in tArgs do pushTy t
+              pushConsts cArgs
+            | _ => pure ()
+        | [] =>
+          match st.implStack with
+          | implId :: rest =>
+            set { st with implStack := rest }
+            if let some timpl := implMap[implId]? then
+              for t in timpl.implTypeArgs do pushTy t
+              for (_, assocTy) in timpl.types do pushTy assocTy
+              for tr in timpl.impliedTraitRefs do pushTr tr
+              for (_, clauses) in timpl.typeClauses do
+                for tr in clauses do pushTr tr
+              for (_, gref) in timpl.consts do
+                for t in gref.typeArgs do pushTy t
+                pushConsts gref.constArgs
+                for tr in gref.traitRefs do pushTr tr
+          | [] => break
+    return (← get).referenced
+  (run.run {}).1
+
+/-- Build an alternative `HasRepr`-valid `LayoutOracle` by padding top-level always-sized unpacked
+    `repr(Rust)` structs (not referenced inside any ADT field, compound pointee, or `.Adt` generic
+    arg, and not potentially unsized) with an extra `align` bytes of trailing padding, leaving
+    `repr(C)`, `repr(transparent)`, and DST structs untouched (`R28-M1`). -/
 private def padReprRustOracle (bundle : PolyBundle) : LayoutOracle :=
   let all := bundle.oracle.entries
+  let referencedDecls := collectReferencedAdts bundle
+  let unsizedDecls : Std.HashSet Nat :=
+    all.foldl (fun acc other =>
+      match other.monoTy with
+      | .Tuple _ _ (some _) => acc.insert other.declId
+      | _ => acc) {}
   let entries := all.map fun e =>
-    if e.pointeeOnly then e
+    if e.pointeeOnly || e.isCycleStub || e.isCycleScratch then e
+    else if referencedDecls.contains e.declId || unsizedDecls.contains e.declId then e
     else
       let usedByOther := all.any fun other =>
         (other.declId != e.declId || other.typeArgs != e.typeArgs || other.constArgs != e.constArgs) &&
           (other.typeArgs.any (tyMentions e.monoTy e.pointeeInfo) ||
            tyMentions e.monoTy e.pointeeInfo other.monoTy)
-      if usedByOther then e
+      let selfRef := match e.monoTy with
+        | .Tuple sf _ uf =>
+          sf.any (fun p => tyMentions e.monoTy e.pointeeInfo p.2) ||
+            (uf.map (tyMentions e.monoTy e.pointeeInfo) |>.getD false)
+        | _ => false
+      if usedByOther || selfRef then e
       else match bundle.adts.find? (·.id == e.declId) with
         | some adt =>
           let isPlainRustStruct :=
             match adt.kind with
             | .Struct (_ :: _) =>
-              !adt.isUnsafeCell && !adt.isBox && !adt.name.startsWith "Tuple" &&
+              !adt.isUnsafeCell && !adt.isBox && !adt.isTuple && !adt.name.startsWith "Tuple" &&
+              adt.ptrMetadata == some .None &&
               adt.repr.reprAlgo == .Rust && !adt.repr.transparent && adt.repr.alignModif.isNone
             | _ => false
           if !isPlainRustStruct then e
@@ -231,16 +482,20 @@ private def auditReportToJson (r : CrateAuditReport) : Json :=
       ("roots_total", Json.num r.monoAudit.rootsTotal),
       ("roots_monomorphized", Json.num r.monoAudit.rootsMonomorphized),
       ("roots_wf_ok", Json.num r.monoAudit.rootsWfOk),
+      ("roots_out_of_scope", Json.num r.monoAudit.rootsOutOfScope),
       ("roots_bodyless_callee", Json.num r.monoAudit.rootsBodylessCallee),
       ("roots_mono_err", Json.num r.monoAudit.rootsMonoErr),
       ("roots_wf_err", Json.num r.monoAudit.rootsWfErr),
+      ("warnings", Json.num r.monoAudit.warnings.size),
       ("prog_functions", Json.num r.monoAudit.progFunctions),
       ("prog_globals", Json.num r.monoAudit.progGlobals),
       ("prog_vtables", Json.num r.monoAudit.progVtables),
       ("final_program_wf_ok", Json.bool r.monoAudit.finalProgramWfOk),
       ("final_program_wf_error", match r.monoAudit.finalProgramWfError with | some s => Json.str s | none => Json.null),
+      ("out_of_scope_buckets", groupMonoEventsJson r.monoAudit.outOfScopeErrors),
       ("mono_error_buckets", groupMonoEventsJson r.monoAudit.monoErrors),
-      ("wf_error_buckets", groupMonoEventsJson r.monoAudit.wfErrors)
+      ("wf_error_buckets", groupMonoEventsJson r.monoAudit.wfErrors),
+      ("warning_buckets", groupMonoEventsJson r.monoAudit.warnings)
     ])
   ]
 
@@ -415,6 +670,7 @@ def main (args : List String) : IO UInt32 := do
   let mut dropRustcLayouts := false
   let mut layoutsOnly := false
   let mut statsMode := false
+  let mut allowCharonErrors := false
   let mut runTests := false
   let mut rustTestsOnly := false
   let mut streamMode := false
@@ -442,6 +698,8 @@ def main (args : List String) : IO UInt32 := do
       layoutsOnly := true
     else if arg == "--stats" then
       statsMode := true
+    else if arg == "--allow-charon-errors" then
+      allowCharonErrors := true
     else if arg == "--run-tests" then
       runTests := true
     else if arg == "--rust-tests" then
@@ -525,6 +783,11 @@ def main (args : List String) : IO UInt32 := do
     | .error err =>
       IO.eprintln s!"parseLlbcJson error: {err}"
       return 1
+  for w in krate.importWarnings do
+    IO.eprintln s!"warning: {w}"
+  if krate.hasErrors && !statsMode && !allowCharonErrors then
+    IO.eprintln s!"error: LLBC crate `{krate.crateName}` was extracted with `has_errors = true` (pass `--allow-charon-errors` to override)"
+    return 1
   let preferredTarget? : Option String :=
     (krate.targets.find? fun t => t.triple.startsWith "x86_64").map (·.triple)
     <|> (krate.targets.find? fun t => t.ptrSize == 8).map (·.triple)
