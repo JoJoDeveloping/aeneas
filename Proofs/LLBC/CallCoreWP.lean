@@ -185,8 +185,70 @@ theorem threadWP_to_cfg_region_wp (pc : ProgCtx T) (TermPost : TerminationInfo �
   iintro Hwp _
   iexact Hwp
 
+/-- Contextual version of `lfn_wp_of_LCfgWP`: verify a `lfn_wp` obligation under an arbitrary
+    Iris context `P : IProp GF` (e.g., `▷ LAllFnSpecs ...` from mutual Löb or invariants),
+    allocating a fresh empty `LLBCFrame κ γt γf` and entering `LCfgWP κ γt γf TermPost tid F`
+    with all 11 pure conjuncts of `live_fn_wp` (including `LLBC.IrisExt.specMapSorted callee_fr.locals`). -/
+theorem lfn_wp_of_LCfgWP_ctx {pc : ProgCtx T} {sem : SemCtx T GF pc} (κ : InstCtx T GF pc sem)
+    (TermPost : TerminationInfo → IProp GF) (func : Function) (spec : LFnSpec GF)
+    (P : IProp GF)
+    (hbody : ∀ (γt : LLBCThreadId) (γf : GName) (F : CoPset)
+      (tid : ThreadId) (callers : SpecList (StackFrame (BasicMem T)))
+      (caller_fr callee_fr : StackFrame (BasicMem T))
+      (nb : BbName) (ub : Option BbName)
+      (caller_ret_ptr ret_ptr : ThinPointer (BasicProvenance Unit))
+      (arg_ptrs : SpecList (ThinPointer (BasicProvenance Unit)))
+      (args : SpecList (MrValue × Ty)) (callee_ret_ty : Ty)
+      (st : ThreadState) (up : SpecList (ThinPointer (BasicProvenance Unit))),
+      P -∗
+      ⌜st = .Enabled ∧
+        func.locals.get func.ret = some callee_ret_ty ∧
+        callee_fr.func = func ∧
+        callee_fr.stack_pop_action = .BackToCaller (some nb) ub caller_ret_ptr ∧
+        callee_fr.next_block = func.start ∧
+        callee_fr.next_stmt = 0 ∧
+        callee_fr.extra = () ∧
+        List.Perm callee_fr.locals.entries ((func.ret, ret_ptr) :: func.args.zip arg_ptrs) ∧
+        func.args.length = args.length ∧
+        arg_ptrs.length = args.length ∧
+        LLBC.IrisExt.specMapSorted callee_fr.locals⌝ -∗
+      spec.Pre γt args -∗
+      live_frame_ret_pts T pc.env callee_fr ret_ptr callee_ret_ty -∗
+      live_frame_args_pts T pc.env callee_fr func.args arg_ptrs args -∗
+      live_place_pts_uninit T pc.env { ptr := caller_ret_ptr.widen none, aligned := true } (.own 1) callee_ret_ty -∗
+      (∀ ret_val caller_th',
+        ⌜({ stack := callers ++ [caller_fr], state := st, unwind_payloads := up } :
+          Thread (BasicMem T)).jumpToBlock nb = .ret caller_th'⌝ -∗
+        spec.Post γt ret_val -∗
+        NaPool γt F -∗
+        live_place_pts T pc.env { ptr := caller_ret_ptr.widen none, aligned := true } (.own 1) ret_val callee_ret_ty -∗
+        threadWP pc.env TermPost tid caller_th') -∗
+      LCfgWP κ γt γf TermPost tid F (fun _ _ => iprop(False))
+        { stack := callers ++ [caller_fr, callee_fr], state := st, unwind_payloads := up }) :
+    P ⊢@{IProp GF} lfn_wp pc TermPost func spec := by
+  unfold lfn_wp live_fn_wp
+  iintro HP %γt %F %tid %callers %caller_fr %nb %ub %caller_ret_ptr %st %up
+    %callee_fr %ret_ptr %arg_ptrs %args %callee_ret_ty %hp ⟨Hpre, Hpool⟩ Hret Hargs Hdst Hcont
+  iapply threadWP_fupd
+  imod (LLBCFrame.alloc_empty κ γt) with ⟨%γf, Hframe⟩
+  imodintro
+  iapply (LCfgWP_adequacy κ γt γf TermPost tid (fun _ _ => iprop(False)))
+  isplitl [HP Hpre Hret Hargs Hdst Hcont]
+  · iapply (hbody γt γf F tid callers caller_fr callee_fr nb ub caller_ret_ptr
+      ret_ptr arg_ptrs args callee_ret_ty st up) $$ HP [] Hpre Hret Hargs Hdst [Hcont]
+    · ipureintro; exact hp
+    · iintro %rv %cth %hjmp Hp Hpool' Hpts
+      iapply Hcont $$ [] [Hp Hpool'] Hpts
+      · ipureintro; exact hjmp
+      · isplitl [Hp]; · iexact Hp
+        iexact Hpool'
+  · iframe Hframe Hpool
+    iintro %bb %th' _ _ _ Hfalse
+    iexfalso; iexact Hfalse
+
 /-- Verify a `lfn_wp` obligation by allocating a fresh empty `LLBCFrame κ γt γf` and entering
-    `LCfgWP κ γt γf TermPost tid F (fun _ _ => False)` on the callee frame. -/
+    `LCfgWP κ γt γf TermPost tid F (fun _ _ => False)` on the callee frame, exposing all 11
+    pure conjuncts of `live_fn_wp` (including `LLBC.IrisExt.specMapSorted callee_fr.locals`). -/
 theorem lfn_wp_of_LCfgWP {pc : ProgCtx T} {sem : SemCtx T GF pc} (κ : InstCtx T GF pc sem)
     (TermPost : TerminationInfo → IProp GF) (func : Function) (spec : LFnSpec GF)
     (hbody : ∀ (γt : LLBCThreadId) (γf : GName) (F : CoPset)
@@ -206,7 +268,8 @@ theorem lfn_wp_of_LCfgWP {pc : ProgCtx T} {sem : SemCtx T GF pc} (κ : InstCtx T
         callee_fr.extra = () ∧
         List.Perm callee_fr.locals.entries ((func.ret, ret_ptr) :: func.args.zip arg_ptrs) ∧
         func.args.length = args.length ∧
-        arg_ptrs.length = args.length⌝ -∗
+        arg_ptrs.length = args.length ∧
+        LLBC.IrisExt.specMapSorted callee_fr.locals⌝ -∗
       spec.Pre γt args -∗
       live_frame_ret_pts T pc.env callee_fr ret_ptr callee_ret_ty -∗
       live_frame_args_pts T pc.env callee_fr func.args arg_ptrs args -∗
@@ -221,25 +284,13 @@ theorem lfn_wp_of_LCfgWP {pc : ProgCtx T} {sem : SemCtx T GF pc} (κ : InstCtx T
       LCfgWP κ γt γf TermPost tid F (fun _ _ => iprop(False))
         { stack := callers ++ [caller_fr, callee_fr], state := st, unwind_payloads := up }) :
     ⊢@{IProp GF} lfn_wp pc TermPost func spec := by
-  unfold lfn_wp live_fn_wp
-  iintro %γt %F %tid %callers %caller_fr %nb %ub %caller_ret_ptr %st %up
-    %callee_fr %ret_ptr %arg_ptrs %args %callee_ret_ty %hp ⟨Hpre, Hpool⟩ Hret Hargs Hdst Hcont
-  iapply threadWP_fupd
-  imod (LLBCFrame.alloc_empty κ γt) with ⟨%γf, Hframe⟩
-  imodintro
-  iapply (LCfgWP_adequacy κ γt γf TermPost tid (fun _ _ => iprop(False)))
-  isplitl [Hpre Hret Hargs Hdst Hcont]
-  · iapply (hbody γt γf F tid callers caller_fr callee_fr nb ub caller_ret_ptr
-      ret_ptr arg_ptrs args callee_ret_ty st up) $$ [] Hpre Hret Hargs Hdst [Hcont]
-    · ipureintro; exact hp
-    · iintro %rv %cth %hjmp Hp Hpool' Hpts
-      iapply Hcont $$ [] [Hp Hpool'] Hpts
-      · ipureintro; exact hjmp
-      · isplitl [Hp]; · iexact Hp
-        iexact Hpool'
-  · iframe Hframe Hpool
-    iintro %bb %th' _ _ _ Hfalse
-    iexfalso; iexact Hfalse
+  iapply (lfn_wp_of_LCfgWP_ctx κ TermPost func spec iprop(True))
+  · intro γt γf F tid callers caller_fr callee_fr nb ub caller_ret_ptr ret_ptr arg_ptrs args
+      callee_ret_ty st up
+    iintro _
+    iapply (hbody γt γf F tid callers caller_fr callee_fr nb ub caller_ret_ptr ret_ptr arg_ptrs args
+      callee_ret_ty st up)
+  · itrivial
 
 /-! ### Return Terminator Rules in `LCfgWP` -/
 
@@ -361,6 +412,24 @@ theorem LLBCFrame.take_stack_slot (κ : InstCtx T GF pc sem) (γt : LLBCThreadId
     iframe Hauth' Hrest
   · unfold locCells
     iexact Hcell
+
+omit [OutputGS GF] [ThreadStatusGS GF] [ParLockGS GF] in
+/-- Lift `LLBCFrame.take_stack_slot` into `LUpd1`, extracting a live stack slot `.alloc id`
+    from `LLBCFrame κ γt γf` into `stackSlotTok ∗ ownValPlace` so `LCfgWP` bodies tracking
+    return locals in `LLBCFrame` can transition directly into `lcfg_return_live` via `LCfgWP_lupd`. -/
+theorem lupd_take_stack_slot (κ : InstCtx T GF pc sem) (γt : LLBCThreadId) (γf : GName)
+    {E F : CoPset} (id : AllocId) (pty : PolyTyId) (v : LLBCVal) :
+    locOwn (GF := GF) γf (.alloc id) pty v ⊢@{IProp GF}
+      LUpd1 κ γt γf E F
+        iprop(∃ (baseAddr : Address) (sz : Size) (al : Align) (rty : ResolvedTy),
+          ⌜κ.resolvePoly? pty false 64 = .ok rty ∧
+            rty.ty.layout? T = some (.Sized sz al)⌝ ∗
+          stackSlotTok T id .Stack baseAddr sz al ∗
+          ownValPlace κ γt (stackPlace id baseAddr) pty v) := by
+  iintro Hfrag
+  iapply (LUpd_frame_only κ γt γf F)
+  iintro Hframe
+  iapply (LLBCFrame.take_stack_slot κ γt γf id pty v) $$ Hfrag Hframe
 
 end ReturnRules
 
@@ -1225,6 +1294,93 @@ theorem ldiverging_fn_spec_loeb (pc : ProgCtx T) (TermPost : TerminationInfo →
   imodintro
   iapply Hbody $$ Hlater
 
+/-- Contextual bridge from `LCfgWP` into `ldiverging_fn_wp` under an arbitrary Iris context
+    `P : IProp GF`, allocating a fresh empty `LLBCFrame κ γt γf` and exposing all 11 pure
+    conjuncts of `live_diverging_fn_wp` (including `LLBC.IrisExt.specMapSorted callee_fr.locals`). -/
+theorem ldiverging_fn_wp_of_LCfgWP_ctx {pc : ProgCtx T} {sem : SemCtx T GF pc}
+    (κ : InstCtx T GF pc sem) (TermPost : TerminationInfo → IProp GF)
+    (func : Function) (Pre : LLBCThreadId → SpecList (MrValue × Ty) → IProp GF)
+    (P : IProp GF)
+    (hbody : ∀ (γt : LLBCThreadId) (γf : GName) (F : CoPset)
+      (tid : ThreadId) (callers : SpecList (StackFrame (BasicMem T)))
+      (caller_fr callee_fr : StackFrame (BasicMem T))
+      (next_block ub : Option BbName)
+      (caller_ret_ptr ret_ptr : ThinPointer (BasicProvenance Unit))
+      (arg_ptrs : SpecList (ThinPointer (BasicProvenance Unit)))
+      (args : SpecList (MrValue × Ty)) (callee_ret_ty : Ty)
+      (st : ThreadState) (up : SpecList (ThinPointer (BasicProvenance Unit))),
+      P -∗
+      ⌜st = .Enabled ∧
+        func.locals.get func.ret = some callee_ret_ty ∧
+        callee_fr.func = func ∧
+        callee_fr.stack_pop_action = .BackToCaller next_block ub caller_ret_ptr ∧
+        callee_fr.next_block = func.start ∧
+        callee_fr.next_stmt = 0 ∧
+        callee_fr.extra = () ∧
+        List.Perm callee_fr.locals.entries ((func.ret, ret_ptr) :: func.args.zip arg_ptrs) ∧
+        func.args.length = args.length ∧
+        arg_ptrs.length = args.length ∧
+        LLBC.IrisExt.specMapSorted callee_fr.locals⌝ -∗
+      Pre γt args -∗
+      live_frame_ret_pts T pc.env callee_fr ret_ptr callee_ret_ty -∗
+      live_frame_args_pts T pc.env callee_fr func.args arg_ptrs args -∗
+      LCfgWP κ γt γf TermPost tid F (fun _ _ => iprop(False))
+        { stack := callers ++ [caller_fr, callee_fr], state := st, unwind_payloads := up }) :
+    P ⊢@{IProp GF} ldiverging_fn_wp pc TermPost func Pre := by
+  unfold ldiverging_fn_wp live_diverging_fn_wp
+  iintro HP %γt %F %tid %callers %caller_fr %next_block %ub %caller_ret_ptr %st %up
+    %callee_fr %ret_ptr %arg_ptrs %args %callee_ret_ty %hp ⟨Hpre, Hpool⟩ Hret Hargs
+  iapply threadWP_fupd
+  imod (LLBCFrame.alloc_empty κ γt) with ⟨%γf, Hframe⟩
+  imodintro
+  iapply (LCfgWP_adequacy κ γt γf TermPost tid (fun _ _ => iprop(False)))
+  isplitl [HP Hpre Hret Hargs]
+  · iapply (hbody γt γf F tid callers caller_fr callee_fr next_block ub caller_ret_ptr
+      ret_ptr arg_ptrs args callee_ret_ty st up) $$ HP [] Hpre Hret Hargs
+    ipureintro; exact hp
+  · iframe Hframe Hpool
+    iintro %bb %th' _ _ _ Hfalse
+    iexfalso; iexact Hfalse
+
+/-- Verify a `ldiverging_fn_wp` obligation by allocating a fresh empty `LLBCFrame κ γt γf`
+    and entering `LCfgWP κ γt γf TermPost tid F (fun _ _ => False)` on the callee frame,
+    exposing all 11 pure conjuncts of `live_diverging_fn_wp`. -/
+theorem ldiverging_fn_wp_of_LCfgWP {pc : ProgCtx T} {sem : SemCtx T GF pc}
+    (κ : InstCtx T GF pc sem) (TermPost : TerminationInfo → IProp GF)
+    (func : Function) (Pre : LLBCThreadId → SpecList (MrValue × Ty) → IProp GF)
+    (hbody : ∀ (γt : LLBCThreadId) (γf : GName) (F : CoPset)
+      (tid : ThreadId) (callers : SpecList (StackFrame (BasicMem T)))
+      (caller_fr callee_fr : StackFrame (BasicMem T))
+      (next_block ub : Option BbName)
+      (caller_ret_ptr ret_ptr : ThinPointer (BasicProvenance Unit))
+      (arg_ptrs : SpecList (ThinPointer (BasicProvenance Unit)))
+      (args : SpecList (MrValue × Ty)) (callee_ret_ty : Ty)
+      (st : ThreadState) (up : SpecList (ThinPointer (BasicProvenance Unit))),
+      ⌜st = .Enabled ∧
+        func.locals.get func.ret = some callee_ret_ty ∧
+        callee_fr.func = func ∧
+        callee_fr.stack_pop_action = .BackToCaller next_block ub caller_ret_ptr ∧
+        callee_fr.next_block = func.start ∧
+        callee_fr.next_stmt = 0 ∧
+        callee_fr.extra = () ∧
+        List.Perm callee_fr.locals.entries ((func.ret, ret_ptr) :: func.args.zip arg_ptrs) ∧
+        func.args.length = args.length ∧
+        arg_ptrs.length = args.length ∧
+        LLBC.IrisExt.specMapSorted callee_fr.locals⌝ -∗
+      Pre γt args -∗
+      live_frame_ret_pts T pc.env callee_fr ret_ptr callee_ret_ty -∗
+      live_frame_args_pts T pc.env callee_fr func.args arg_ptrs args -∗
+      LCfgWP κ γt γf TermPost tid F (fun _ _ => iprop(False))
+        { stack := callers ++ [caller_fr, callee_fr], state := st, unwind_payloads := up }) :
+    ⊢@{IProp GF} ldiverging_fn_wp pc TermPost func Pre := by
+  iapply (ldiverging_fn_wp_of_LCfgWP_ctx κ TermPost func Pre iprop(True))
+  · intro γt γf F tid callers caller_fr callee_fr next_block ub caller_ret_ptr ret_ptr arg_ptrs
+      args callee_ret_ty st up
+    iintro _
+    iapply (hbody γt γf F tid callers caller_fr callee_fr next_block ub caller_ret_ptr ret_ptr
+      arg_ptrs args callee_ret_ty st up)
+  · itrivial
+
 /-- Weaken `ldiverging_fn_spec` to `lfn_spec` with an arbitrary `Post` (including `False`). -/
 theorem ldiverging_fn_spec_to_lfn_spec (pc : ProgCtx T) (TermPost : TerminationInfo → IProp GF)
     (func : Function) (Pre : LLBCThreadId → SpecList (MrValue × Ty) → IProp GF)
@@ -1339,6 +1495,55 @@ theorem lcfg_call_diverging (hwide : Target.WidePtrWf T)
   · inext
     iframe HP Hframe Hpool
 
+/-- Dest-deinit-first `LCfgWP` rule for a diverging (`next_block = none`) call terminator via
+    `ldiverging_fn_spec`, deinitializing `ret_place` from `live_place_pts` to
+    `live_place_pts_uninit` before evaluating `callee_expr` and `arguments`. -/
+theorem lcfg_call_diverging_live (hwide : Target.WidePtrWf T)
+    (κ : InstCtx T GF pc sem) (γt : LLBCThreadId) (γf : GName) (TermPost : TerminationInfo → IProp GF)
+    (tid : ThreadId) {F : CoPset} (exits : BbName → Thread (BasicMem T) → IProp GF)
+    (callers : SpecList (StackFrame (BasicMem T))) (caller_fr : StackFrame (BasicMem T))
+    (up : SpecList (ThinPointer (BasicProvenance Unit))) (blk : BasicBlock)
+    (callee_expr : ValueExpr) (caller_conv : CallingConvention) (arguments : SpecList ArgumentExpr) (ret_expr : PlaceExpr)
+    (ub : Option BbName) (callee_fn : Function) (Pre : LLBCThreadId → SpecList (MrValue × Ty) → IProp GF) (P : IProp GF)
+    (hbb : caller_fr.func.blocks.get caller_fr.next_block = some blk)
+    (hlen_stmts : (caller_fr.next_stmt == blk.statements.len) = true)
+    (hterm : blk.terminator = .Call callee_expr caller_conv arguments ret_expr none ub)
+    (hstep : P ⊢@{IProp GF}
+      let self : Thread (BasicMem T) := { stack := callers ++ [caller_fr], state := .Enabled, unwind_payloads := up }
+      LPlaceWP κ γt γf (threadWP pc.env TermPost) NoErrPost tid ⊤ F F self ret_expr
+        (fun ret_place ret_ty => iprop(∃ v_old : MrValue,
+          live_place_pts T pc.env ret_place (.own 1) v_old ret_ty ∗
+          LValWP κ γt γf (threadWP pc.env TermPost) NoErrPost tid ⊤ F F self callee_expr
+            (fun callee_val _ => iprop(
+              ⌜(pc.env.fnFromPtr callee_val).run = .ret (.ok callee_fn)⌝ ∗
+              LArgListWP κ γt γf (threadWP pc.env TermPost) tid F F self arguments
+                (fun evalArgs => iprop(∃ callee_ret_ty,
+                  ⌜Function.Wf T callee_fn pc.env.prog ∧
+                    Function.localsValidSize T callee_fn = true ∧
+                    caller_conv = callee_fn.calling_convention ∧
+                    callee_fn.locals.get callee_fn.ret = some callee_ret_ty ∧
+                    checkAbiCompatibility ret_ty callee_ret_ty = .ret true ∧
+                    callee_fn.args.length = evalArgs.length ∧
+                    (∀ loc cval cty, (loc, cval, cty) ∈ callee_fn.args.zip evalArgs →
+                      ∃ aty, callee_fn.locals.get loc = some aty ∧
+                        checkAbiCompatibility cty aty = .ret true ∧
+                        cty.Wf T pc.env.prog)⌝ ∗
+                  listSep (fun (v, ty) => val_valid T pc.env v ty) evalArgs ∗
+                  ldiverging_fn_spec pc TermPost callee_fn Pre ∗
+                  Pre γt evalArgs))))))) :
+    ▷ P ⊢@{IProp GF}
+      LCfgWP κ γt γf TermPost tid F exits
+        { stack := callers ++ [caller_fr], state := .Enabled, unwind_payloads := up } := by
+  refine lcfg_call_diverging hwide κ γt γf TermPost tid exits callers caller_fr up
+    blk callee_expr caller_conv arguments ret_expr ub callee_fn Pre P hbb hlen_stmts hterm ?_
+  iintro HP
+  ihave H1 := hstep $$ HP
+  iapply (LPlaceWP_wand κ γt γf (threadWP pc.env TermPost) NoErrPost tid) $$ [] H1
+  iintro %ret_place %ret_ty ⟨%v_old, Hlive, Hcont⟩
+  isplitl [Hlive]
+  · iapply live_place_pts_to_uninit pc.env ret_place (.own 1) v_old ret_ty $$ Hlive
+  · iexact Hcont
+
 /-- `LCfgWP` rule for a call with `next_block = some nb` whose `lfn_spec` postcondition
     entails `False` (e.g., panic helpers lowered with a dummy `next_block`). -/
 theorem lcfg_call_false_post (hwide : Target.WidePtrWf T)
@@ -1400,6 +1605,58 @@ theorem lcfg_call_false_post (hwide : Target.WidePtrWf T)
   iintro %rv %_ %_ Hpost _
   ihave Hf := hfalse rv $$ Hpost
   iexfalso; iexact Hf
+
+/-- Dest-deinit-first `LCfgWP` rule for a call with `next_block = some nb` whose `lfn_spec`
+    postcondition entails `False`, deinitializing `ret_place` from `live_place_pts` to
+    `live_place_pts_uninit` before evaluating `callee_expr` and `arguments`. -/
+theorem lcfg_call_false_post_live (hwide : Target.WidePtrWf T)
+    (κ : InstCtx T GF pc sem) (γt : LLBCThreadId) (γf : GName) (TermPost : TerminationInfo → IProp GF)
+    (tid : ThreadId) {F : CoPset} (exits : BbName → Thread (BasicMem T) → IProp GF)
+    (callers : SpecList (StackFrame (BasicMem T))) (caller_fr : StackFrame (BasicMem T))
+    (up : SpecList (ThinPointer (BasicProvenance Unit))) (blk : BasicBlock)
+    (callee_expr : ValueExpr) (caller_conv : CallingConvention) (arguments : SpecList ArgumentExpr) (ret_expr : PlaceExpr)
+    (nb : BbName) (ub : Option BbName) (callee_fn : Function) (spec : LFnSpec GF)
+    (hfalse : ∀ rv, spec.Post γt rv ⊢@{IProp GF} iprop(False))
+    (P : IProp GF) (hbb : caller_fr.func.blocks.get caller_fr.next_block = some blk)
+    (hlen_stmts : (caller_fr.next_stmt == blk.statements.len) = true)
+    (hterm : blk.terminator = .Call callee_expr caller_conv arguments ret_expr (some nb) ub)
+    (hstep : P ⊢@{IProp GF}
+      let self : Thread (BasicMem T) := { stack := callers ++ [caller_fr], state := .Enabled, unwind_payloads := up }
+      LPlaceWP κ γt γf (threadWP pc.env TermPost) NoErrPost tid ⊤ F F self ret_expr
+        (fun ret_place ret_ty => iprop(∃ v_old : MrValue,
+          ⌜ret_place.aligned = true ∧ ret_place.ptr.metadata = none⌝ ∗
+          live_place_pts T pc.env ret_place (.own 1) v_old ret_ty ∗
+          LValWP κ γt γf (threadWP pc.env TermPost) NoErrPost tid ⊤ F F self callee_expr
+            (fun callee_val _ => iprop(
+              ⌜(pc.env.fnFromPtr callee_val).run = .ret (.ok callee_fn)⌝ ∗
+              LArgListWP κ γt γf (threadWP pc.env TermPost) tid F F self arguments
+                (fun evalArgs => iprop(∃ callee_ret_ty,
+                  ⌜Function.Wf T callee_fn pc.env.prog ∧
+                    Function.localsValidSize T callee_fn = true ∧
+                    caller_conv = callee_fn.calling_convention ∧
+                    callee_fn.locals.get callee_fn.ret = some callee_ret_ty ∧
+                    checkAbiCompatibility ret_ty callee_ret_ty = .ret true ∧
+                    callee_fn.args.length = evalArgs.length ∧
+                    (∀ loc cval cty, (loc, cval, cty) ∈ callee_fn.args.zip evalArgs →
+                      ∃ aty, callee_fn.locals.get loc = some aty ∧
+                        checkAbiCompatibility cty aty = .ret true ∧
+                        cty.Wf T pc.env.prog)⌝ ∗
+                  listSep (fun (v, ty) => val_valid T pc.env v ty) evalArgs ∗
+                  lfn_spec pc TermPost callee_fn spec ∗
+                  spec.Pre γt evalArgs))))))) :
+    ▷ P ⊢@{IProp GF}
+      LCfgWP κ γt γf TermPost tid F exits
+        { stack := callers ++ [caller_fr], state := .Enabled, unwind_payloads := up } := by
+  refine lcfg_call_false_post hwide κ γt γf TermPost tid exits callers caller_fr up
+    blk callee_expr caller_conv arguments ret_expr nb ub callee_fn spec hfalse P hbb hlen_stmts hterm ?_
+  iintro HP
+  ihave H1 := hstep $$ HP
+  iapply (LPlaceWP_wand κ γt γf (threadWP pc.env TermPost) NoErrPost tid) $$ [] H1
+  iintro %ret_place %ret_ty ⟨%v_old, %halm, Hlive, Hcont⟩
+  isplitr; · ipureintro; exact halm
+  isplitl [Hlive]
+  · iapply live_place_pts_to_uninit pc.env ret_place (.own 1) v_old ret_ty $$ Hlive
+  · iexact Hcont
 
 end CallAndDivergingRules
 
@@ -1556,6 +1813,82 @@ theorem lcfg_call_dyn_vtable (hwide : Target.WidePtrWf T)
   isplitl [Hlive]
   · iapply live_place_pts_to_uninit pc.env ret_place (.own 1) v_old ret_ty $$ Hlive
   · iexact Hcont
+
+/-- Uninitialized-destination `lcfg_call_dyn_vtable_uninit` variant driven directly by
+    `(pc.env.vtableFromPtr ptr.thin_pointer).run = .ret (.ok vt)`. -/
+theorem lcfg_call_dyn_vtable_of_vtableFromPtr_uninit (hwide : Target.WidePtrWf T)
+    (κ : InstCtx T GF pc sem) (γt : LLBCThreadId) (γf : GName) (TermPost : TerminationInfo → IProp GF)
+    (tid : ThreadId) {F : CoPset} (exits : BbName → Thread (BasicMem T) → IProp GF)
+    (callers : SpecList (StackFrame (BasicMem T))) (caller_fr : StackFrame (BasicMem T))
+    (up : SpecList (ThinPointer (BasicProvenance Unit))) (blk : BasicBlock)
+    (method : TraitMethodName) (vtable_operand : ValueExpr) (caller_conv : CallingConvention)
+    (arguments : SpecList ArgumentExpr) (ret_expr : PlaceExpr) (nb : BbName) (ub : Option BbName)
+    (specs : FnName → Option (LFnSpec GF)) (fnName : FnName) (callee_fn : Function) (spec : LFnSpec GF) (fnPtr : MrThinPtr)
+    (P : IProp GF) (hbb : caller_fr.func.blocks.get caller_fr.next_block = some blk)
+    (hlen_stmts : (caller_fr.next_stmt == blk.statements.len) = true)
+    (hterm : blk.terminator =
+      .Call (.UnOp (.VTableMethodLookup method) vtable_operand) caller_conv arguments ret_expr (some nb) ub)
+    (hfn_prog : pc.env.prog.functions.get fnName = some callee_fn) (hfn_spec : specs fnName = some spec)
+    (hfn_ptr : pc.env.fn_ptrs.get fnName = some fnPtr)
+    (hinj : ∀ name ptr', (name, ptr') ∈ pc.env.fn_ptrs.entries → ptr' = fnPtr → name = fnName)
+    (hstep : P ⊢@{IProp GF}
+      let self : Thread (BasicMem T) := { stack := callers ++ [caller_fr], state := .Enabled, unwind_payloads := up }
+      iprop(LAllFnSpecs pc TermPost specs ∗
+        LPlaceWP κ γt γf (threadWP pc.env TermPost) NoErrPost tid ⊤ F F self ret_expr
+          (fun ret_place ret_ty => iprop(
+            ⌜ret_place.aligned = true ∧ ret_place.ptr.metadata = none⌝ ∗
+            live_place_pts_uninit T pc.env ret_place (.own 1) ret_ty ∗
+            LValWP κ γt γf (threadWP pc.env TermPost) NoErrPost tid ⊤ F F self vtable_operand
+              (fun v op_ty => iprop(∃ ptr ptr_ty vt,
+                ⌜v = .Ptr ptr ∧
+                  op_ty = .Ptr ptr_ty ∧
+                  (pc.env.vtableFromPtr ptr.thin_pointer).run = .ret (.ok vt) ∧
+                  vt.methods.get method = some fnName ∧
+                  SpecInt.inBounds fnPtr.addr .Unsigned (Target.ptrSize T) = true ∧
+                  fnPtr.addr ≠ 0⌝ ∗
+                (val_valid T pc.env (.Ptr (fnPtr.widen none)) (.Ptr .FnPtr) -∗
+                  LArgListWP κ γt γf (threadWP pc.env TermPost) tid F F self arguments
+                    (fun evalArgs => iprop(∃ callee_ret_ty,
+                      ⌜Function.Wf T callee_fn pc.env.prog ∧
+                        Function.localsValidSize T callee_fn = true ∧
+                        caller_conv = callee_fn.calling_convention ∧
+                        callee_fn.locals.get callee_fn.ret = some callee_ret_ty ∧
+                        checkAbiCompatibility ret_ty callee_ret_ty = .ret true ∧
+                        callee_fn.args.length = evalArgs.length ∧
+                        (∀ loc cval cty, (loc, cval, cty) ∈ callee_fn.args.zip evalArgs →
+                          ∃ aty, callee_fn.locals.get loc = some aty ∧
+                            checkAbiCompatibility cty aty = .ret true ∧
+                            cty.Wf T pc.env.prog)⌝ ∗
+                      listSep (fun (v, ty) => val_valid T pc.env v ty) evalArgs ∗
+                      spec.Pre γt evalArgs ∗
+                      (∀ ret_val caller_th',
+                        ⌜self.jumpToBlock nb = .ret caller_th'⌝ -∗
+                        spec.Post γt ret_val -∗
+                        live_place_pts T pc.env ret_place (.own 1) ret_val callee_ret_ty -∗
+                        LCfgWP κ γt γf TermPost tid F exits caller_th')))))))))) :
+    ▷ P ⊢@{IProp GF}
+      LCfgWP κ γt γf TermPost tid F exits
+        { stack := callers ++ [caller_fr], state := .Enabled, unwind_payloads := up } := by
+  let self : Thread (BasicMem T) := { stack := callers ++ [caller_fr], state := .Enabled, unwind_payloads := up }
+  refine lcfg_call_fnPtr_uninit hwide κ γt γf TermPost tid exits callers caller_fr up
+    blk (.UnOp (.VTableMethodLookup method) vtable_operand) caller_conv arguments ret_expr nb ub
+    specs fnName callee_fn spec fnPtr P hbb hlen_stmts hterm hfn_prog hfn_spec hfn_ptr hinj ?_
+  iintro HP
+  icases hstep $$ HP with ⟨#Hall, Hpl⟩
+  isplitr; · iexact Hall
+  iapply (LPlaceWP_wand κ γt γf (threadWP pc.env TermPost) NoErrPost tid) $$ [] Hpl
+  iintro %ret_place %ret_ty ⟨%halm, Hun, Hop⟩
+  isplitr; · ipureintro; exact halm
+  isplitl [Hun]; · iexact Hun
+  iapply (lval_vtableMethodLookup_of_vtableFromPtr κ γt γf (threadWP pc.env TermPost) NoErrPost tid
+    self method vtable_operand _ _ BI.entails_refl)
+  iapply (LValWP_wand κ γt γf (threadWP pc.env TermPost) NoErrPost tid) $$ [] Hop
+  iintro %v %op_ty ⟨%ptr, %ptr_ty, %vt, %⟨hv, hop, hvt, hm, hinb, hnz⟩, Hargs⟩
+  iexists ptr, ptr_ty, vt, fnName, fnPtr
+  isplitr; · ipureintro; exact ⟨hv, hop, hvt, hm, hfn_ptr, hinb, hnz⟩
+  iintro Hvalid
+  isplitr; · ipureintro; rfl
+  iapply Hargs $$ Hvalid
 
 /-- `lcfg_call_dyn_vtable` variant driven directly by `(pc.env.vtableFromPtr ptr.thin_pointer).run = .ret (.ok vt)`. -/
 theorem lcfg_call_dyn_vtable_of_vtableFromPtr (hwide : Target.WidePtrWf T)
@@ -2059,24 +2392,6 @@ section AtomicRules
 variable {T : Type} [Target T] {hlc : HasLC} {GF : BundledGFunctors}
   [InvGS_gen hlc GF] [BasicMemGS T GF] [OutputGS GF] [ThreadStatusGS GF] [ParLockGS GF]
   [LLBCBaseGS GF] {pc : ProgCtx T} {sem : SemCtx T GF pc}
-
-private theorem LValTypedListWP_wand (κ : InstCtx T GF pc sem) (γt : LLBCThreadId) (γf : GName)
-    (SpawnOblig : ThreadId → Thread (BasicMem T) → IProp GF)
-    (TermPost : TerminationInfo → IProp GF) (tid : ThreadId) {E F₁ F₂ : CoPset}
-    {self : Thread (BasicMem T)} {args : SpecList ValueExpr}
-    {Φ Ψ : SpecList (MrValue × Ty) → IProp GF} :
-    ⊢@{IProp GF}
-      (∀ evalArgs, Φ evalArgs -∗ Ψ evalArgs) -∗
-      LValTypedListWP κ γt γf SpawnOblig TermPost tid E F₁ F₂ self args Φ -∗
-      LValTypedListWP κ γt γf SpawnOblig TermPost tid E F₁ F₂ self args Ψ := by
-  unfold LValTypedListWP
-  iintro Hwand Hwp Hf Hp
-  ihave H1 := Hwp $$ Hf Hp
-  iapply wpi_wand $$ H1
-  iintro %res ⟨%hth, Hf', Hp', HΦ⟩
-  isplitr; · ipureintro; exact hth
-  iframe Hf' Hp'
-  iapply Hwand $$ HΦ
 
 private theorem lcfg_atomic_lift_args (hwide : Target.WidePtrWf T)
     (κ : InstCtx T GF pc sem) (γt : LLBCThreadId) (γf : GName)
@@ -2723,8 +3038,10 @@ theorem lcfg_atomic_cas_ptr_usize (hwide : Target.WidePtrWf T)
   isplitr [Hcont]; · iclear Hvv; unfold val_valid IntType.canRepresent IntType.usizeTy; ipureintro; exact hinb
   iexact Hcont
 
-/-- Memory fence rule in `LCfgWP`: under SC-DRF semantics (`atomic:fence` is lowered as a unit
-    no-op), allows opening/closing an arbitrary invariant mask `E` around any continuation. -/
+/-- Logical SC-DRF ghost synchronization hook in `LCfgWP`: unlike the other rules in this
+    section, `lcfg_atomic_fence` does NOT step a MiniRust instruction or terminator (since
+    `atomic:fence` is lowered as a unit no-op in `PolyMiniRust`). Instead, it wraps `LCfgWP_fupd`
+    to open and close an arbitrary invariant mask `E` around any continuation `LCfgWP ... th`. -/
 theorem lcfg_atomic_fence (κ : InstCtx T GF pc sem) (γt : LLBCThreadId) (γf : GName)
     (TermPost : TerminationInfo → IProp GF) (tid : ThreadId) {F E : CoPset}
     (exits : BbName → Thread (BasicMem T) → IProp GF) (th : Thread (BasicMem T)) (R : IProp GF) :
@@ -2852,7 +3169,7 @@ theorem lcfg_spawn [TokenG GF] (hwide : Target.WidePtrWf T)
     (N : Namespace) (n : Nat) (Q : ThreadId → IProp GF)
     (fn_ptr : MrValue) (fn_ty : Ty) (func : Function) (argLoc : LocalName) (arg_ty : Ty)
     (data_ptr : MrValue) (data_ptr_ty : PtrType) (int_ty : IntType) (ptr_sz : Size) (ptr_al : Align)
-    (hfn : pc.env.fnFromPtr fn_ptr = .ret (.ok func))
+    (hfn : (pc.env.fnFromPtr fn_ptr).run = .ret (.ok func))
     (hconv : func.calling_convention = .C) (hargs : func.args = [argLoc]) (hne : func.ret ≠ argLoc)
     (hret : func.locals.get func.ret = some MiniRust.unitTy) (harg : func.locals.get argLoc = some arg_ty)
     (hcompat : checkAbiCompatibility (.Ptr data_ptr_ty) arg_ty = .ret true)
@@ -2961,7 +3278,7 @@ theorem lcfg_spawn_send [TokenG GF] (hwide : Target.WidePtrWf T)
     (N : Namespace) (n : Nat) (Q : ThreadId → IProp GF)
     (fn_ptr : MrValue) (fn_ty : Ty) (func : Function) (argLoc : LocalName) (arg_ty : Ty)
     (data_ptr : MrValue) (data_ptr_ty : PtrType) (int_ty : IntType) (ptr_sz : Size) (ptr_al : Align)
-    (payload_p : MrPlace) (payload_v : LLBCVal) (hfn : pc.env.fnFromPtr fn_ptr = .ret (.ok func))
+    (payload_p : MrPlace) (payload_v : LLBCVal) (hfn : (pc.env.fnFromPtr fn_ptr).run = .ret (.ok func))
     (hconv : func.calling_convention = .C) (hargs : func.args = [argLoc]) (hne : func.ret ≠ argLoc)
     (hret : func.locals.get func.ret = some MiniRust.unitTy) (harg : func.locals.get argLoc = some arg_ty)
     (hcompat : checkAbiCompatibility (.Ptr data_ptr_ty) arg_ty = .ret true)
@@ -3036,6 +3353,7 @@ theorem lcfg_spawn_send [TokenG GF] (hwide : Target.WidePtrWf T)
 theorem lcfg_spawn_child_return [TokenG GF]
     (κ : InstCtx T GF pc sem) (γt : LLBCThreadId) (γf : GName) (TermPost : TerminationInfo → IProp GF)
     (exits : BbName → Thread (BasicMem T) → IProp GF) (N : Namespace) (γ : GName × GName) (tid : ThreadId)
+    {F : CoPset}
     (fr : StackFrame (BasicMem T)) (up : SpecList (ThinPointer (BasicProvenance Unit)))
     (blk : BasicBlock) (argLoc : LocalName) (arg_ty : Ty) (retPtr argPtr : ThinPointer (BasicProvenance Unit))
     (retId argId : AllocId) (arg_sz : Size) (arg_al : Align) (Q_fin : IProp GF)
@@ -3054,7 +3372,7 @@ theorem lcfg_spawn_child_return [TokenG GF]
       finish_oblig N γ tid Q_fin ∗
       ▷ Q_fin ∗
       ▷ TermPost .Deadlock ⊢@{IProp GF}
-      LCfgWP κ γt γf TermPost tid ⊤ exits th := by
+      LCfgWP κ γt γf TermPost tid F exits th := by
   intro th
   unfold LCfgWP cfg_region_wp region_wp_of
   iintro ⟨Hrtok, Hrlive, Hatok, Halive, Hfin, HQ, Hdead⟩ _Hframe _Hpool HK
@@ -3109,7 +3427,6 @@ theorem lcfg_join [TokenG GF] (hwide : Target.WidePtrWf T)
     (arguments : SpecList ValueExpr) (ret_expr : PlaceExpr) (nb : BbName)
     (N : Namespace) (γ : GName × GName) (thread_id : Int) (arg_ty : Ty) (Q : IProp GF)
     (hwf_unit : MiniRust.unitTy.Wf T pc.env.prog)
-    (hdead : ⊢@{IProp GF} ▷ TermPost .Deadlock)
     (hblk : fr.func.blocks.get fr.next_block = some blk) (heq : (fr.next_stmt == blk.statements.len) = true)
     (hterm : blk.terminator = .Intrinsic .Join arguments ret_expr (some nb)) (P : IProp GF)
     (hstep : P ⊢@{IProp GF}
@@ -3123,26 +3440,26 @@ theorem lcfg_join [TokenG GF] (hwide : Target.WidePtrWf T)
               (▷ Q -∗ live_place_pts T pc.env ret_place (.own 1) unitValue MiniRust.unitTy -∗
                 LCfgWP κ γt γf TermPost tid F exits
                   { stack := callers ++ [fr.jumpToBlock nb], state := .Enabled, unwind_payloads := up })))))) :
-    ▷ P ⊢@{IProp GF}
+    ▷ P ∗ ▷ TermPost .Deadlock ⊢@{IProp GF}
       LCfgWP κ γt γf TermPost tid F exits { stack := callers ++ [fr], state := .Enabled, unwind_payloads := up } := by
   let self : Thread (BasicMem T) := { stack := callers ++ [fr], state := .Enabled, unwind_payloads := up }
   unfold LCfgWP cfg_region_wp region_wp_of
-  iintro HP Hframe Hpool HK
+  iintro ⟨HP, Hdead⟩ Hframe Hpool HK
   iapply (threadWP_step pc.env TermPost tid self)
   inext
   iapply (iwp_stepLang_terminator (threadWP pc.env TermPost) TermPost tid
     callers fr .Enabled up pc.env blk hblk heq _
-    iprop(P ∗ LLBCFrame κ γt γf ∗ NaPool γt F ∗
+    iprop(P ∗ TermPost .Deadlock ∗ LLBCFrame κ γt γf ∗ NaPool γt F ∗
       (∀ bb th', ⌜th'.curBlock? = some bb⌝ -∗
         LLBCFrame κ γt γf ∗ NaPool γt F ∗ exits bb th' -∗ threadWP pc.env TermPost tid th')))
-  · iintro ⟨HP, Hframe, Hpool, HK⟩
+  · iintro ⟨HP, Hdead, Hframe, Hpool, HK⟩
     rw [hterm]
     iapply (iwp_evalTerminator_intrinsic hwide (threadWP pc.env TermPost) TermPost tid
       self pc.env .Join arguments ret_expr nb _
-      iprop(P ∗ LLBCFrame κ γt γf ∗ NaPool γt F ∗
+      iprop(P ∗ TermPost .Deadlock ∗ LLBCFrame κ γt γf ∗ NaPool γt F ∗
         (∀ bb th', ⌜th'.curBlock? = some bb⌝ -∗
           LLBCFrame κ γt γf ∗ NaPool γt F ∗ exits bb th' -∗ threadWP pc.env TermPost tid th')))
-    · iintro ⟨HP, Hframe, Hpool, HK⟩
+    · iintro ⟨HP, Hdead, Hframe, Hpool, HK⟩
       ihave HstepPl := hstep $$ HP
       ihave Hpl := LPlaceWP_elim κ γt γf (threadWP pc.env TermPost) NoErrPost tid $$ HstepPl Hframe Hpool
       iapply wpi_wand $$ Hpl
@@ -3212,9 +3529,9 @@ theorem lcfg_join [TokenG GF] (hwide : Target.WidePtrWf T)
           iapply Hk1
           · ipureintro; exact hcur
           · iframe Hf4 Hp4 Hex
-        · iapply hdead
-    · iframe HP Hframe Hpool HK
-  · iframe HP Hframe Hpool HK
+        · iapply later_intro; iexact Hdead
+    · iframe HP Hdead Hframe Hpool HK
+  · iframe HP Hdead Hframe Hpool HK
 
 /-- Convenience `lcfg_join` wrapper transporting a `Send`-safe `ownValPlace` back from child
     `γt_child` to parent `γt` upon join via `LLBC.ownValPlace_send`. -/
@@ -3228,7 +3545,6 @@ theorem lcfg_join_send [TokenG GF] (hwide : Target.WidePtrWf T)
     (arguments : SpecList ValueExpr) (ret_expr : PlaceExpr) (nb : BbName)
     (N : Namespace) (γ : GName × GName) (thread_id : Int) (arg_ty : Ty)
     (res_p : MrPlace) (res_v : LLBCVal) (Q_extra : IProp GF) (hwf_unit : MiniRust.unitTy.Wf T pc.env.prog)
-    (hdead : ⊢@{IProp GF} ▷ TermPost .Deadlock)
     (hblk : fr.func.blocks.get fr.next_block = some blk) (heq : (fr.next_stmt == blk.statements.len) = true)
     (hterm : blk.terminator = .Intrinsic .Join arguments ret_expr (some nb)) (P : IProp GF)
     (hstep : P ⊢@{IProp GF}
@@ -3243,26 +3559,29 @@ theorem lcfg_join_send [TokenG GF] (hwide : Target.WidePtrWf T)
                 live_place_pts T pc.env ret_place (.own 1) unitValue MiniRust.unitTy -∗
                 LCfgWP κ γt γf TermPost tid F exits
                   { stack := callers ++ [fr.jumpToBlock nb], state := .Enabled, unwind_payloads := up })))))) :
-    ▷ P ⊢@{IProp GF}
+    ▷ P ∗ ▷ TermPost .Deadlock ⊢@{IProp GF}
       LCfgWP κ γt γf TermPost tid F exits { stack := callers ++ [fr], state := .Enabled, unwind_payloads := up } := by
-  refine lcfg_join hwide κ γt γf TermPost tid exits callers fr up blk arguments ret_expr nb
+  iintro ⟨HP, Hdead⟩
+  iapply (lcfg_join hwide κ γt γf TermPost tid exits callers fr up blk arguments ret_expr nb
     N γ thread_id arg_ty iprop(ownValPlace κ γt_child res_p pty res_v ∗ Q_extra)
-    hwf_unit hdead hblk heq hterm P ?_
-  iintro HP
-  ihave Hpl := hstep $$ HP
-  iapply (LPlaceWP_wand κ γt γf (threadWP pc.env TermPost) NoErrPost tid) $$ [] Hpl
-  iintro %ret_place %dst_ty ⟨%hdst, Hru, Hargs⟩
-  isplitr; · ipureintro; exact hdst
-  isplitl [Hru]; · iexact Hru
-  iapply (LValTypedListWP_wand κ γt γf (threadWP pc.env TermPost) NoErrPost tid) $$ [] Hargs
-  iintro %evalArgs ⟨%heargs, Hjh, Hcont⟩
-  isplitr; · ipureintro; exact heargs
-  isplitl [Hjh]; · iexact Hjh
-  iintro ⟨Hov_c, HQ⟩ Hlive
-  have htr : ownValPlace κ γt_child res_p pty res_v ⊢@{IProp GF} ownValPlace κ γt res_p pty res_v :=
-    ownValPlace_send κ hsem hs γt_child γt res_p res_v
-  iapply Hcont $$ [Hov_c] HQ Hlive
-  inext; iapply htr; iexact Hov_c
+    hwf_unit hblk heq hterm P ?_)
+  · iintro HP
+    ihave Hpl := hstep $$ HP
+    iapply (LPlaceWP_wand κ γt γf (threadWP pc.env TermPost) NoErrPost tid) $$ [] Hpl
+    iintro %ret_place %dst_ty ⟨%hdst, Hru, Hargs⟩
+    isplitr; · ipureintro; exact hdst
+    isplitl [Hru]; · iexact Hru
+    iapply (LValTypedListWP_wand κ γt γf (threadWP pc.env TermPost) NoErrPost tid) $$ [] Hargs
+    iintro %evalArgs ⟨%heargs, Hjh, Hcont⟩
+    isplitr; · ipureintro; exact heargs
+    isplitl [Hjh]; · iexact Hjh
+    iintro ⟨Hov_c, HQ⟩ Hlive
+    have htr : ownValPlace κ γt_child res_p pty res_v ⊢@{IProp GF} ownValPlace κ γt res_p pty res_v :=
+      ownValPlace_send κ hsem hs γt_child γt res_p res_v
+    iapply Hcont $$ [Hov_c] HQ Hlive
+    inext; iapply htr; iexact Hov_c
+  · isplitl [HP]; · iexact HP
+    iexact Hdead
 
 end ConcurrencyRules
 

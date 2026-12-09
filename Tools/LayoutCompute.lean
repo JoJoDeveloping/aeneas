@@ -1,19 +1,20 @@
 import PolyMiniRust.HasRepr
+import PolyMiniRust.Monomorphize
+import LLBC.Import.Lower
 
 /-!
-# 3-Tier ADT Layout Resolution & Import-Time Oracle Verification
+# Certified 3-Tier ADT Layout Solver (`Tools.LayoutCompute`)
+
+Non-TCB fallback layout solver moved out of `tcb/`: every synthesized `OracleEntry`
+is checked by `tcb/PolyMiniRust/HasRepr.lean` (`verifyFixedOracle` / `checkBundleOracle`),
+so soundness does not depend on this synthesizer.
 
 Implements the 3-tier layout finding policy:
-1. **Fixed by `rustc` (`bundle.oracle`):** use `rustc`'s recorded layout, verified against
-   `ReprOptions` / `HasRepr` at import time (`verifyFixedOracle`). Remains explicitly queryable
-   via `PolyBundle.rustcLayoutOf?` (e.g. for `rustc`-inlined constants).
-2. **Deterministic `#[repr(...)]` (`computeDeterministicLayout?`):** when absent from `rustc`'s
-   oracle, deterministically compute the exact Rust Reference layout for `repr(transparent)`,
-   `repr(C)` (with optional `packed(N)` / `align(N)` / `explicitDiscrType`), and `repr(prim)` enums
-   matching `HasRepr.lean` (plus opaque `UnsafeCell<T>`).
-3. **`repr(Rust)` fallback (`clientOracle` → `synthesizeFallbackLayout?`):** for non-deterministic
-   `repr(Rust)` types not fixed by `rustc`, accept a caller-supplied `clientOracle` entry (checked
-   against `HasRepr`) or synthesize a canonical `HasRepr`-valid layout on the fly.
+1. **Fixed by `rustc` (`bundle.oracle`):** keep `rustc`'s recorded layouts.
+2. **Deterministic `#[repr(...)]` (`computeDeterministicLayout?`):** compute exact
+   Rust Reference layouts for `repr(transparent)`, `repr(C)`, and `repr(prim)` enums.
+3. **`repr(Rust)` fallback (`clientOracle` → `synthesizeFallbackLayout?`):** accept
+   a `HasRepr`-checked `clientOracle` entry or synthesize a canonical `HasRepr`-valid layout.
 -/
 
 namespace MiniRust.Poly
@@ -21,60 +22,6 @@ namespace MiniRust.Poly
 open Specr
 open MiniRust (IntType LayoutStrategy UnsafeCellStrategy PointeeInfo Discriminator
   Variant Ty TupleHeadLayout Program TraitName TraitMethodName Offset Target)
-
-/-- Minimal `Program` stub containing only `bundle.traits`, sufficient for `Ty.checkWf` and
-    `PointeeInfo.checkWf` during import-time oracle verification before monomorphizing bodies. -/
-def traitsStubProgram (bundle : PolyBundle) : Program :=
-  Id.run do
-    let mut traitsMap : SpecMap TraitName (SpecSet TraitMethodName) := SpecMap.empty
-    for td in bundle.traits do
-      let mut mset : SpecSet TraitMethodName := SpecSet.empty
-      let slots := (td.vtableMethodSlots.getD (List.range td.methods.length)) ++
-        (td.vtableMethodMap.map Prod.snd) ++ (td.superTraitSlots.map (·.1))
-      for i in slots do
-        mset := mset.insert ⟨mkName i⟩
-      traitsMap := (traitsMap.insert ⟨mkName td.id⟩ mset).2
-    return {
-      functions := SpecMap.empty
-      start := ⟨mkName 0⟩
-      globals := SpecMap.empty
-      traits := traitsMap
-      vtables := SpecMap.empty
-    }
-
-/-- Query `rustc`'s fixed layout for an instantiation (useful when matching `rustc`-folded
-    constants such as `const { size_of::<T>() }`). -/
-def PolyBundle.rustcLayoutOf? (bundle : PolyBundle) (declId : Nat)
-    (typeArgs : List Ty) (constArgs : List Int)
-    (typeArgPointees : List PointeeInfo := [])
-    (traitArgs : List ResolvedTraitRef := [])
-    (typeArgPointeeOnly : List Bool := [])
-    (typeArgNicheTrees : List ReprCNicheTree := [])
-    (typeArgDynAssocs : List (List (Nat × Nat × List Nat × Option DynAssocVal)) := [])
-    (typeArgDynAssocArgKeys : List (List (Option DynTraitArgKey)) := [])
-    (typeArgDynAssocValKeys : List (List NominalTyKey) := [])
-    (typeArgNominalKeys : List NominalTyKey := [])
-    (typeArgRawMarkers : List (Option (Bool × Bool)) := []) : Option OracleEntry :=
-  bundle.oracle.lookup? declId typeArgs constArgs typeArgPointees traitArgs typeArgPointeeOnly typeArgNicheTrees typeArgDynAssocs typeArgDynAssocArgKeys typeArgDynAssocValKeys typeArgNominalKeys typeArgRawMarkers
-
-/-- Verify at import time that every `rustc`-fixed layout in `bundle.oracle` satisfies its
-    `ReprOptions` and `HasRepr` constraints; fails with a descriptive error otherwise. -/
-def verifyFixedOracle (T : Type) [Target T] (bundle : PolyBundle) : Except String Unit :=
-  checkBundleOracle T (traitsStubProgram bundle) bundle
-
-theorem verifyFixedOracle_sound (T : Type) [Target T] (bundle : PolyBundle)
-    (h : verifyFixedOracle T bundle = .ok ()) :
-    OracleValid T (traitsStubProgram bundle) bundle :=
-  checkBundleOracle_sound T (traitsStubProgram bundle) bundle h
-
-/-- Relational compatibility between `rustc`'s fixed oracle and an effective layout oracle:
-    every entry in `effectiveBundle.oracle` satisfies `AdtHasRepr`, and every `rustc`-fixed
-    instantiation keeps its exact `rustc` layout. -/
-def LayoutCompatible (T : Type) [Target T] (prog : Program)
-    (rustcOracle : LayoutOracle) (effectiveBundle : PolyBundle) : Prop :=
-  OracleValid T prog effectiveBundle ∧
-  ∀ e ∈ rustcOracle.entries,
-    effectiveBundle.oracle.lookup? e.declId e.typeArgs e.constArgs e.typeArgPointees e.resolvedTraitArgs e.typeArgPointeeOnly e.typeArgNicheTrees e.typeArgDynAssocs e.typeArgDynAssocArgKeys e.typeArgDynAssocValKeys e.typeArgNominalKeys e.typeArgRawMarkers = some e
 
 /-! ## Helpers for Computing `PointeeInfo` and `Align` -/
 
@@ -166,6 +113,8 @@ private def buildSequentialStruct? (T : Type) [Target T] (fields : List Resolved
         if !isValidReprAlign a then throw s!"repr(align({a})) must be a power of two in 1..=2^29"
         pure (none, a, none)
   let (specSized, specUnsized) := splitStructFields fields
+  if isSimd && specUnsized.isSome then
+    throw "repr(simd) struct cannot be unsized"
   let mut fieldSAs : List (Nat × Nat) := []
   for sf in specSized do
     let some sa := sizedLayoutOf? T sf.ty
@@ -413,10 +362,7 @@ def computeDeterministicLayout? (T : Type) [Target T] (spec : AdtReprSpec)
     else match reprOpts.reprAlgo with
     | .C =>
       return some (← buildSequentialStruct? T fields reprOpts.alignModif isUnsafeCell isPhantomPinned)
-    | .Simd =>
-      if (splitStructFields fields).2.isSome then
-        throw "repr(simd) struct cannot be unsized"
-      return some (← buildSequentialStruct? T fields reprOpts.alignModif isUnsafeCell isPhantomPinned (isSimd := true))
+    | .Simd => return none
     | .Rust => return none
   | .union fields reprOpts isPhantomPinned =>
     if reprOpts.explicitDiscrType.isSome then
@@ -424,7 +370,7 @@ def computeDeterministicLayout? (T : Type) [Target T] (spec : AdtReprSpec)
     if reprOpts.transparent || reprOpts.reprAlgo == .C then
       return some (← buildUnion? T fields reprOpts isPhantomPinned)
     else if reprOpts.reprAlgo == .Simd then
-      throw "repr(simd) union is not supported in MiniRust"
+      throw "out-of-scope: simd: repr(simd) union is not supported in MiniRust"
     else
       return none
   | .enum variants reprOpts isPhantomPinned _ =>
@@ -453,7 +399,7 @@ def computeDeterministicLayout? (T : Type) [Target T] (spec : AdtReprSpec)
           pure a
         | some (.Pack _) => throw "repr(packed) is invalid on enums"
       match reprOpts.reprAlgo with
-      | .Simd => throw "repr(simd) is not supported on enums"
+      | .Simd => throw "out-of-scope: simd: repr(simd) is not supported on enums"
       | .C =>
         if variants.isEmpty then
           throw "zero-variant enum cannot have repr(C)"
@@ -483,9 +429,14 @@ def synthesizeFallbackLayout? (T : Type) [Target T] (spec : AdtReprSpec)
     if reprOpts.explicitDiscrType.isSome then
       throw "primitive representation is only valid on enums"
     buildSequentialStruct? T fields reprOpts.alignModif isUnsafeCell isPhantomPinned
+      (isSimd := reprOpts.reprAlgo == .Simd)
   | .union fields reprOpts isPhantomPinned =>
+    if reprOpts.reprAlgo == .Simd then
+      throw "out-of-scope: simd: repr(simd) union is not supported in MiniRust"
     buildUnion? T fields reprOpts isPhantomPinned
   | .enum variants reprOpts isPhantomPinned _ =>
+    if reprOpts.reprAlgo == .Simd then
+      throw "out-of-scope: simd: repr(simd) is not supported on enums"
     let discTy := defaultEnumDiscTy T reprOpts discTyOpt
     let minAlign ← match reprOpts.alignModif with
       | none => pure 1
@@ -571,7 +522,7 @@ def resolveMissingAdt? (T : Type) [Target T] (prog : Program)
       pointee := { r.pointee with unpin := rawU && rawUU }
       rawUnpin? := some rawU
       rawUnsafeUnpin? := some rawUU }
-    checkAdtHasRepr T prog (.opaque true isPinnedLeaf) r' cEnumMinBytes
+    checkAdtHasRepr T prog (.struct [inner] { transparent := true } true isPinnedLeaf false) r' cEnumMinBytes
     return r'
   let env : MonoEnv := { tyArgs := rTys, constArgs := mConsts, traitArgs := rTraits }
   let spec : AdtReprSpec ← match adt.kind with
@@ -597,25 +548,9 @@ def resolveMissingAdt? (T : Type) [Target T] (prog : Program)
     | .opaque _ _ => !isPinnedLeaf
   let evalMarkerRule (rule : PolyUnpinRule) (structural : Bool)
       (getVar : ResolvedTy → Bool) (traitName : String) : Except String Bool :=
-    match rule with
-    | .Structural => return structural
-    | .Always u => return u
-    | .IfTypeVars markerVars sizedVars isNeg =>
-      let sizedOk := sizedVars.all fun v =>
-        match rTys[v]? with
-        | some rt => rt.pointee.layout.metaKind == .None
-        | none => false
-      let markerOk := markerVars.all fun v =>
-        match rTys[v]? with
-        | some rt => getVar rt
-        | none => false
-      if !isNeg then
-        return sizedOk && markerOk
-      else if sizedOk && markerOk then
-        return false
-      else
-        return structural
-    | .Unknown =>
+    match evalMarkerRule? rule rTys (some structural) getVar with
+    | some b => return b
+    | none =>
       throw s!"out-of-scope: complex-unpin-impl: cannot determine {traitName} for `{adt.name}` (#{adt.id}) without rustc oracle"
   let expectedRawUnpin? : Except String Bool :=
     evalMarkerRule adt.unpinRule structuralRawUnpin ResolvedTy.isRawUnpin "Unpin"
@@ -854,7 +789,10 @@ mutual
               let (cur', c1) ← ensureTraitRefResolved? T prog clientOracle activeAll activeDirect cur gEnv gtr fuel'
               cur := cur'; cyc := cyc || c1
             if let some g := cur.globals.find? (·.id == gref.declId) then
-              if !(g.bytes.isNone && !g.isLocal && g.name.startsWith "core::mem::SizedTypeProperties::") then
+              let hasInitBody := match g.initFun? with
+                | some fid => cur.functions.any (·.id == fid)
+                | none => false
+              if !(g.bytes.isNone && !hasInitBody && !g.isLocal && g.name.startsWith "core::mem::SizedTypeProperties::") then
                 let (cur', c2) ← ensureGlobalClosureResolved? T prog clientOracle activeAll activeDirect cur gref.declId fuel'
                 cur := cur'; cyc := cyc || c2
         | _ => pure ()
@@ -1457,6 +1395,8 @@ mutual
                 resolveMissingAdt? T prog clientOracle adt rTys mConsts rTraits
                   (fun e fid => resolvePoly? T pass1B e fid) pass1B.cEnumMinBytes
             if !fieldCyc then
+              let (ptEx, fEx?, uEx?, uuEx?) :=
+                computeSynthesizedEntryExactness T pass1B adt fieldEnv rPass1.isRawUnpin rPass1.isRawUnsafeUnpin
               let newEntry : OracleEntry := {
                 declId := adt.id
                 name := adt.name
@@ -1476,7 +1416,10 @@ mutual
                 pointeeInfo := some rPass1.pointee
                 rawUnpin? := rPass1.rawUnpin?
                 rawUnsafeUnpin? := rPass1.rawUnsafeUnpin?
-                markerTraitsExact := true
+                freezeExact? := fEx?
+                unpinExact? := uEx?
+                unsafeUnpinExact? := uuEx?
+                markerTraitsExact := ptEx
                 pointeeOnly := false
                 isCycleScratch := argCyc
               }
@@ -1486,6 +1429,8 @@ mutual
             else if !activeAll.isEmpty then
               -- Inside an outer active cycle: return Pass 1's exact `PointeeInfo` via scratch so
               -- the outermost cycle root computes its exact `PointeeInfo` before Pass 2 & 3.
+              let (ptEx, fEx?, uEx?, uuEx?) :=
+                computeSynthesizedEntryExactness T pass1B adt fieldEnv rPass1.isRawUnpin rPass1.isRawUnsafeUnpin
               let tempEntry : OracleEntry := {
                 declId := adt.id
                 name := adt.name
@@ -1505,7 +1450,10 @@ mutual
                 pointeeInfo := some rPass1.pointee
                 rawUnpin? := rPass1.rawUnpin?
                 rawUnsafeUnpin? := rPass1.rawUnsafeUnpin?
-                markerTraitsExact := true
+                freezeExact? := fEx?
+                unpinExact? := uEx?
+                unsafeUnpinExact? := uuEx?
+                markerTraitsExact := ptEx
                 pointeeOnly := false
                 isCycleScratch := true
               }
@@ -1519,6 +1467,8 @@ mutual
               let cleanBaseB : PolyBundle := {
                 pass1B with oracle := { entries := pass1B.oracle.entries.filter (!·.isCycleScratch) }
               }
+              let (seedPtEx, seedFEx?, seedUEx?, seedUuEx?) :=
+                computeSynthesizedEntryExactness T cleanBaseB adt fieldEnv rPass1.isRawUnpin rPass1.isRawUnsafeUnpin
               let seededEntry : OracleEntry := {
                 declId := adt.id
                 name := adt.name
@@ -1538,7 +1488,10 @@ mutual
                 pointeeInfo := some rPass1.pointee
                 rawUnpin? := rPass1.rawUnpin?
                 rawUnsafeUnpin? := rPass1.rawUnsafeUnpin?
-                markerTraitsExact := true
+                freezeExact? := seedFEx?
+                unpinExact? := seedUEx?
+                unsafeUnpinExact? := seedUuEx?
+                markerTraitsExact := seedPtEx
                 pointeeOnly := false
               }
               let seededB := upsertOracleEntry cleanBaseB seededEntry
@@ -1552,6 +1505,8 @@ mutual
                 throw s!"cyclic ADT `{adt.name}` (#{adt.id}) PointeeInfo did not reach a fixed point"
               -- Pass 3: discard Pass 2 scratch, commit `finalEntry` with the real `rFinal.ty`,
               -- and re-resolve all fields cleanly so every wrapper/mutual entry is keyed by `rFinal.ty`.
+              let (finalPtEx, finalFEx?, finalUEx?, finalUuEx?) :=
+                computeSynthesizedEntryExactness T pass2B adt fieldEnv rFinal.isRawUnpin rFinal.isRawUnsafeUnpin
               let finalEntry : OracleEntry := {
                 declId := adt.id
                 name := adt.name
@@ -1571,7 +1526,10 @@ mutual
                 pointeeInfo := some rFinal.pointee
                 rawUnpin? := rFinal.rawUnpin?
                 rawUnsafeUnpin? := rFinal.rawUnsafeUnpin?
-                markerTraitsExact := true
+                freezeExact? := finalFEx?
+                unpinExact? := finalUEx?
+                unsafeUnpinExact? := finalUuEx?
+                markerTraitsExact := finalPtEx
                 pointeeOnly := false
               }
               let committedB := upsertOracleEntry cleanBaseB finalEntry
@@ -1761,6 +1719,8 @@ private def collectBlockVTables (blk : PolyBasicBlock) : List PolyConst :=
       args.foldl (fun acc a => acc ++ collectValueVTables a) [] ++ collectPlaceVTables ret
     | .Call _ _ args ret _ _ | .CallIndirect _ _ args ret _ _ =>
       args.foldl (fun acc a => acc ++ fromArg a) [] ++ collectPlaceVTables ret
+    | .Drop p _ _ _ _ _ packedSub? _ =>
+      collectPlaceVTables p ++ (match packedSub? with | some (b, _, _) => collectPlaceVTables b | none => [])
     | _ => []
   fromStmts ++ fromTerm
 
@@ -1823,10 +1783,12 @@ private def ensureCalleeResolved? (T : Type) [Target T] (prog : Program)
               dynAssocValKeys := dynValKeys
             }]
           else dynTys
+        let dynSelfTr := .Dyn tid dynTys dynConsts dynAssocs dynAssocDestructs dynSuperPath dynArgKeys dynValKeys dynNonSelfKey?
         let dynEnv : MonoEnv := {
           tyArgs := dynSelfTys ++ rCallTys
           constArgs := dynConsts ++ mCallConsts
-          traitArgs := [.Dyn tid dynTys dynConsts dynAssocs dynAssocDestructs dynSuperPath dynArgKeys dynValKeys dynNonSelfKey?] ++ mCallTrs
+          traitArgs := mCallTrs
+          selfTraitRef? := some dynSelfTr
         }
         for t in msig.inputs do
           cur := (← ensureTyResolved? T prog clientOracle [] [] cur dynEnv t).1
@@ -1922,6 +1884,8 @@ private def collectBlockCallees (blk : PolyBasicBlock) : List PolyCallee :=
     | .CallIndirect fnVal _ args ret _ _ =>
       collectValueCallees fnVal ++
         args.foldl (fun acc a => acc ++ fromArg a) [] ++ collectPlaceCallees ret
+    | .Drop p _ callee _ _ _ packedSub? _ =>
+      callee :: (collectPlaceCallees p ++ (match packedSub? with | some (b, _, _) => collectPlaceCallees b | none => []))
     | _ => []
   fromStmts ++ fromTerm
 
@@ -1950,6 +1914,7 @@ def completeMissingDepsForEntry? (T : Type) [Target T] (prog : Program)
 def completeOracleEntries? (T : Type) [Target T] (bundle : PolyBundle)
     (clientOracle : LayoutOracle := { entries := [] }) :
     Except String PolyBundle := do
+  let bundle := bundle.withFreshClosures
   let stubProg := traitsStubProgram bundle
   let mut cur := bundle
   for e in bundle.oracle.entries do
@@ -1963,6 +1928,7 @@ def completeOracleEntries? (T : Type) [Target T] (bundle : PolyBundle)
         throw msg
   if cur.oracle.entries.any (fun e => e.isCycleStub || e.isCycleScratch) then
     throw "completeOracleEntries? internal error: leaked cycle stub/scratch oracle entry"
+  cur := cur.withFreshClosures
   verifyFixedOracle T cur
   return cur
 
@@ -2016,6 +1982,12 @@ private def ensureSingleFunOracle? (T : Type) [Target T] (traitsProg : Program)
         | .ByValue v => cur := tryEnsureBundle cur (ensureValueResolved? T traitsProg clientOracle cur env v)
         | .InPlace p => cur := tryEnsureBundle cur (ensurePlaceResolved? T traitsProg clientOracle cur env p)
       cur := tryEnsureBundle cur (ensurePlaceResolved? T traitsProg clientOracle cur env ret)
+    | .Drop p ty callee _ _ _ packedSub? _ =>
+      cur := tryEnsureBundle1 cur (ensureTyResolved? T traitsProg clientOracle [] [] cur env ty)
+      cur := tryEnsureBundle cur (ensureCalleeResolved? T traitsProg clientOracle cur env callee)
+      cur := tryEnsureBundle cur (ensurePlaceResolved? T traitsProg clientOracle cur env p)
+      if let some (b, _, _) := packedSub? then
+        cur := tryEnsureBundle cur (ensurePlaceResolved? T traitsProg clientOracle cur env b)
     | _ => pure ()
     for vtConst in collectBlockVTables blk do
       cur := tryEnsureBundle2 cur (ensureConstResolved? T traitsProg clientOracle [] [] cur env vtConst 64)
@@ -2024,10 +1996,11 @@ private def ensureSingleFunOracle? (T : Type) [Target T] (traitsProg : Program)
 /-- On-demand layout synthesis for a single polymorphic function + concrete `MonoEnv` (`MonoKey`). -/
 def completeFunKeyOracle? (T : Type) [Target T] (bundle : PolyBundle) (key : MonoKey)
     (clientOracle : LayoutOracle := { entries := [] }) : PolyBundle :=
+  let bundle := bundle.withFreshClosures
   match bundle.functions.find? (·.id == key.funId) with
   | some pfun =>
     let traitsProg := traitsStubProgram bundle
-    ensureSingleFunOracle? T traitsProg clientOracle bundle pfun key.env
+    (ensureSingleFunOracle? T traitsProg clientOracle bundle pfun key.env).withFreshClosures
   | none => bundle
 
 /-- Complete `bundle.oracle` across all reachable functions using the 3-tier policy:
@@ -2039,6 +2012,7 @@ def completeBundleOracle? (T : Type) [Target T] (bundle : PolyBundle)
     (clientOracle : LayoutOracle := { entries := [] }) (fuel : Nat := 1000)
     (skipInitialVerify : Bool := false) (bestEffort : Bool := false) :
     Except String PolyBundle := do
+  let bundle := bundle.withFreshClosures
   -- Tier 1 gate: reject any invalid rustc-fixed layout immediately.
   if !skipInitialVerify then
     verifyFixedOracle T bundle
@@ -2169,7 +2143,7 @@ def completeBundleOracle? (T : Type) [Target T] (bundle : PolyBundle)
     throw s!"completeBundleOracle? exceeded fuel {fuel}"
   if cur.oracle.entries.any (fun e => e.isCycleStub || e.isCycleScratch) then
     throw "completeBundleOracle? internal error: leaked cycle stub/scratch oracle entry"
-  return cur
+  return cur.withFreshClosures
 
 /-- End-to-end 3-tier monomorphization: verifies `rustc`'s fixed oracle, fills any missing
     instantiations deterministically (`repr(C)`/`repr(transparent)`/`repr(prim)`) or via
@@ -2178,9 +2152,63 @@ def completeBundleOracle? (T : Type) [Target T] (bundle : PolyBundle)
 def monomorphize3Tier? (T : Type) [Target T] (bundle : PolyBundle)
     (clientOracle : LayoutOracle := { entries := [] }) (fuel : Nat := 1000) :
     Except String (PolyBundle × Program) := do
+  let bundle := bundle.withFreshClosures
   let effectiveBundle ← completeBundleOracle? T bundle clientOracle fuel
   verifyFixedOracle T effectiveBundle
   let prog ← monomorphize? T effectiveBundle fuel
   return (effectiveBundle, prog)
 
 end MiniRust.Poly
+
+namespace MiniRust.LLBC
+
+open MiniRust (Target)
+open MiniRust.Poly (PolyBundle LayoutOracle)
+
+/-- Import a Charon `LLBC.Crate` into a `PolyBundle` and immediately verify that every
+    `rustc`-fixed layout in its oracle satisfies its `ReprOptions` / `HasRepr` rules. -/
+def importLlbc? (T : Type) [Target T] (krate : Crate)
+    (targetTriple? : Option String := none)
+    (allowHarnessIntrinsics : Bool := false) : Except String PolyBundle := do
+  let ti ← selectTarget krate targetTriple?
+  validateTargetInfo T krate ti
+  let bundle ← lowerCrateToPoly krate targetTriple? none allowHarnessIntrinsics
+  match MiniRust.Poly.completeOracleEntries? T bundle with
+  | .ok completed => return completed
+  | .error msg => throw s!"import layout verification failed: {msg}"
+
+/-- Verify every `rustc`-fixed layout in a Charon `LLBC.Crate` without lowering function bodies
+    (useful for auditing layouts on library crates or crates containing unsupported statements). -/
+def verifyCrateLayoutsOnly? (T : Type) [Target T] (krate : Crate)
+    (targetTriple? : Option String := none)
+    (allowHarnessIntrinsics : Bool := false) : Except String PolyBundle := do
+  let bodyless : Crate := { krate with funDecls := #[], entryPoint? := none }
+  importLlbc? T bodyless targetTriple? allowHarnessIntrinsics
+
+/-- Lower and monomorphize a Charon `LLBC.Crate` using the 3-tier policy:
+    1. Keep `rustc`-fixed layouts (verified at import time; preserved on the returned first bundle).
+    2. Compute exact layouts for missing deterministic `#[repr(...)]` types.
+    3. Use `clientOracle` (checked with `HasRepr`) or canonical `HasRepr`-valid synthesis for
+       missing `repr(Rust)` types. -/
+def monomorphizeLlbc? (T : Type) [Target T] (krate : Crate)
+    (clientOracle : LayoutOracle := { entries := [] })
+    (targetTriple? : Option String := none)
+    (allowHarnessIntrinsics : Bool := false) :
+    Except String (PolyBundle × MiniRust.Program) := do
+  let rustcBundle ← importLlbc? T krate targetTriple? allowHarnessIntrinsics
+  MiniRust.Poly.monomorphize3Tier? T rustcBundle clientOracle
+
+/-- Lower and monomorphize a Charon `LLBC.Crate` with an explicit oracle replacing `rustc`'s
+    recorded layouts (still verified with `verifyFixedOracle` and completed via Tiers 2 & 3). -/
+def monomorphizeLlbcWithOracle? (T : Type) [Target T] (krate : Crate) (oracle : LayoutOracle)
+    (clientOracle : LayoutOracle := { entries := [] })
+    (targetTriple? : Option String := none)
+    (allowHarnessIntrinsics : Bool := false) :
+    Except String (PolyBundle × MiniRust.Program) := do
+  let ti ← selectTarget krate targetTriple?
+  validateTargetInfo T krate ti
+  let bundle ← lowerCrateToPoly krate targetTriple? (some oracle) allowHarnessIntrinsics
+  MiniRust.Poly.monomorphize3Tier? T bundle clientOracle
+
+
+end MiniRust.LLBC

@@ -4,15 +4,17 @@ import LLBC.Import.Destructure
 import LLBC.Import.Oracle
 import LLBC.Import.Lower
 import PolyMiniRust.HasRepr
+import Tools.LayoutCompute
+import Tools.CorpusAudit
 import Proofs.MiniRust.Run
 
 open Specr MiniRust MiniRust.Poly MiniRust.LLBC
 open Lean (Json)
 
-private partial def tyMentions (needle : MiniRust.Ty) (needlePi? : Option PointeeInfo)
-    (hay : MiniRust.Ty) : Bool :=
-  if hay == needle then true
-  else match hay with
+mutual
+  private partial def tyStrictlyContains (needle : MiniRust.Ty) (needlePi? : Option PointeeInfo)
+      (hay : MiniRust.Ty) : Bool :=
+    match hay with
     | .Ptr (.Ref _ pi) | .Ptr (.Box pi) => needlePi? == some pi
     | .Tuple sf _ uf =>
       sf.any (fun p => tyMentions needle needlePi? p.2) ||
@@ -22,6 +24,11 @@ private partial def tyMentions (needle : MiniRust.Ty) (needlePi? : Option Pointe
     | .Enum vmap _ _ _ _ =>
       vmap.entries.any fun (_, v) => tyMentions needle needlePi? v.ty
     | _ => false
+
+  private partial def tyMentions (needle : MiniRust.Ty) (needlePi? : Option PointeeInfo)
+      (hay : MiniRust.Ty) : Bool :=
+    hay == needle || tyStrictlyContains needle needlePi? hay
+end
 
 mutual
   private def polyConstRefs : PolyConst → List PolyTyId × List TraitRefId
@@ -280,7 +287,7 @@ private def padReprRustOracle (bundle : PolyBundle) : LayoutOracle :=
       let usedByOther := all.any fun other =>
         (other.declId != e.declId || other.typeArgs != e.typeArgs || other.constArgs != e.constArgs) &&
           (other.typeArgs.any (tyMentions e.monoTy e.pointeeInfo) ||
-           tyMentions e.monoTy e.pointeeInfo other.monoTy)
+           tyStrictlyContains e.monoTy e.pointeeInfo other.monoTy)
       let selfRef := match e.monoTy with
         | .Tuple sf _ uf =>
           sf.any (fun p => tyMentions e.monoTy e.pointeeInfo p.2) ||
@@ -294,7 +301,8 @@ private def padReprRustOracle (bundle : PolyBundle) : LayoutOracle :=
             | .Struct (_ :: _) =>
               !adt.isUnsafeCell && !adt.isBox && !adt.isTuple && !adt.name.startsWith "Tuple" &&
               adt.ptrMetadata == some .None &&
-              adt.repr.reprAlgo == .Rust && !adt.repr.transparent && adt.repr.alignModif.isNone
+              ((adt.repr.reprAlgo == .Rust && adt.repr.alignModif.isNone) || adt.repr.reprAlgo == .Simd) &&
+              !adt.repr.transparent
             | _ => false
           if !isPlainRustStruct then e
           else match e.monoTy, e.pointeeInfo with
@@ -506,14 +514,45 @@ private def selectTestCands (krate : Crate) (preferredTarget? : Option String)
     (rustTestsOnly : Bool) (filterOpt : Option String)
     (onlyNames? : Option (List String)) (maxTests : Nat)
     (shardOpt : Option (Nat × Nat)) : Except String (PolyBundle × Array PolyFunction) := do
-  let (_, bundle, localFunIds) ← auditLlbcCrateWithBundle X86_64 krate preferredTarget? (runMonoAudit := false)
-  let emptyEnv : MonoEnv := { tyArgs := [], constArgs := [], traitArgs := [] }
+  let (report, bundle, localFunIds) ← auditLlbcCrateWithBundle X86_64 krate preferredTarget? (runMonoAudit := false)
+  let formatSample (evs : Array AuditEvent) : String :=
+    let msgs := (evs.toList.take 3).map fun ev => s!"{ev.itemName}: {ev.message}"
+    String.intercalate "; " msgs
+  if let some conflictErr := report.oracleConflictError then
+    throw s!"oracle conflict error: {conflictErr}"
+  if !report.hasReprErrors.isEmpty then
+    throw s!"oracle HasRepr validation failed ({report.hasReprErrors.size} errors): {formatSample report.hasReprErrors}"
+  if !report.oracleStats.errors.isEmpty then
+    throw s!"oracle build failed ({report.oracleStats.errors.size} errors): {formatSample report.oracleStats.errors}"
+  if !report.adtErrors.isEmpty then
+    throw s!"ADT lowering failed ({report.adtErrors.size} errors): {formatSample report.adtErrors}"
+  if !report.traitImplErrors.isEmpty then
+    throw s!"TraitImpl lowering failed ({report.traitImplErrors.size} errors): {formatSample report.traitImplErrors}"
+  if !report.globalErrors.isEmpty then
+    throw s!"global lowering failed ({report.globalErrors.size} errors): {formatSample report.globalErrors}"
+  if !report.layoutsOnlyOk then
+    throw "layout/import validation failed (layoutsOnlyOk = false)"
+  let rec isPolyUnitTy (tid : PolyTyId) (fuel : Nat := 16) : Bool :=
+    match fuel with
+    | 0 => false
+    | fuel' + 1 =>
+      match getPolyTy? bundle tid with
+      | .ok (.Adt declId [] [] []) =>
+        match findAdt? bundle declId with
+        | .ok adt =>
+          match adt.kind with
+          | .Alias inner =>
+            if adt.numTypeVars == 0 && adt.numConstVars == 0 && adt.numTraitClauses == 0 then
+              isPolyUnitTy inner fuel'
+            else
+              false
+          | .Struct [] => adt.isTuple
+          | _ => false
+        | .error _ => false
+      | _ => false
   let isUnitRet (pf : PolyFunction) : Bool :=
     match pf.locals.find? (fun p => p.1 == pf.ret) with
-    | some (_, retPolyId) =>
-      match resolvePolyTy? X86_64 bundle emptyEnv retPolyId with
-      | .ok rty => rty == MiniRust.Poly.unitTy
-      | .error _ => false
+    | some (_, retPolyId) => isPolyUnitTy retPolyId
     | none => false
   let mut rustTestNames : Std.HashSet String := {}
   if rustTestsOnly then
@@ -524,10 +563,10 @@ private def selectTestCands (krate : Crate) (preferredTarget? : Option String)
           if let some td := (krate.typeDecls[tref.id]?).join then
             if td.itemMeta.name.endsWith "::TestDescAndFn" then
               rustTestNames := rustTestNames.insert gd.itemMeta.name
-  let mainName := s!"{krate.crateName}::main"
   let allCands := bundle.functions.filter fun pf =>
     localFunIds.contains pf.id && pf.numTypeVars == 0 && pf.numConstVars == 0 &&
-    pf.numTraitClauses == 0 && pf.args.isEmpty && pf.name != mainName &&
+    pf.numTraitClauses == 0 && pf.args.isEmpty && pf.callingConvention == .Rust &&
+    some pf.id != bundle.startFn &&
     (!rustTestsOnly || rustTestNames.contains pf.name) &&
     (match filterOpt with | some sub => hasSubstr pf.name sub | none => true) &&
     isUnitRet pf
@@ -770,7 +809,7 @@ def main (args : List String) : IO UInt32 := do
     i := i + 1
   let some path := pathOpt
     | do
-      IO.eprintln "usage: llbc-json-test [--run] [--tree-borrows] [--fast-mem] [--alt-repr-rust] [--drop-rustc-layouts] [--check-layouts-only] [--stats] [--run-tests] [--rust-tests] [--stream] [--only-file <path>] [--filter <substr>] [--max-tests <N>] [--max-steps <N>] [--shard <k>/<n>] <crate.llbc>"
+      IO.eprintln "usage: llbc-json-test [--run] [--tree-borrows] [--fast-mem] [--alt-repr-rust] [--drop-rustc-layouts] [--check-layouts-only] [--stats] [--allow-charon-errors] [--run-tests] [--rust-tests] [--stream] [--only-file <path>] [--filter <substr>] [--max-tests <N>] [--max-steps <N>] [--shard <k>/<n>] <crate.llbc>"
       return 1
   let text ← IO.FS.readFile path
   let j ← match Json.parse text with
@@ -813,7 +852,7 @@ def main (args : List String) : IO UInt32 := do
       return 1
   -- Import gate: verifies every rustc-fixed layout against ReprOptions / HasRepr during import.
   let importedBundle ← match
-      (if layoutsOnly then verifyCrateLayoutsOnly? X86_64 krate preferredTarget?
+      (if layoutsOnly then verifyCrateLayoutsOnly? X86_64 { krate with entryPoint? := none } preferredTarget?
        else importLlbc? X86_64 krate preferredTarget?) with
     | .ok b => pure b
     | .error err =>
@@ -835,7 +874,7 @@ def main (args : List String) : IO UInt32 := do
         return 1
     else if altLayout then
       let altOracle := padReprRustOracle importedBundle
-      match monomorphize3Tier? X86_64 { importedBundle with oracle := altOracle } with
+      match monomorphize3Tier? X86_64 ({ importedBundle with oracle := altOracle }.withFreshClosures) with
       | .ok bp => pure bp
       | .error err =>
         IO.eprintln s!"monomorphize3Tier? error: {err}"

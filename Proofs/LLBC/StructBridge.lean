@@ -1,10 +1,10 @@
 /-
   LLBC Structured CFG WP Bridge (`LLBC/StructBridge.lean`).
 
-  Bridges the pure Layer-2 structured lowering & translation-validation specification
-  (`LLBC/StructLowering.lean`: `PolyStructured`, `PolyStructuredExits`, `LowersToBlock`,
-  `LowersToFun`, `checkPolyStructured_sound`, `checkLowersToFun_sound`) to our polymorphic
-  LLBC CFG program logic (`LLBC/StmtWP.lean`: `LCfgWP`, `LStmtWP`) and MiniRust's
+  Bridges the pure Layer-2 structured CFG decomposition
+  (`Proofs/LLBC/StructLowering.lean`: `PolyStructured`, `PolyStructuredExits`,
+  `checkPolyStructured_sound`) to our polymorphic LLBC CFG program logic
+  (`Proofs/LLBC/StmtWP.lean`: `LCfgWP`, `LStmtWP`) and MiniRust's
   `StructuredExits` / `cfg_region_wp`:
 
   - Section 1: `PolyStructuredExits` ↔ `StructuredExits`, `FunInst` / `BlockInst` Lookup,
@@ -16,7 +16,7 @@
        `lstruct_ite`, `lstruct_switch_enum_live`, `lstruct_loop`, `lstruct_loop_step`,
        `lstruct_abort`, `lstruct_abortGoto`, `lstruct_unreachable`, `lstruct_assert`,
        `lstruct_term_block`, `lstruct_call_block`)
-  - Section 4: `LowersToBlock`, `LowersToFun`, & Kernel-Checked Translation-Validator Bridges
+  - Section 4: `checkPolyStructured` Translation-Validator Bridge
 -/
 import Proofs.LLBC.StructLowering
 import Proofs.LLBC.StmtWP
@@ -86,7 +86,7 @@ theorem standardFunInst_lookupBlock? {T : Type} [Target T] {bundle : PolyBundle}
     {bbId : Nat} {pbb : PolyBasicBlock}
     (hlookup : lookupBlock? pf.blocks bbId = some pbb) :
     ∃ mbb, mfn.blocks.get (bbNameOfNat bbId) = some mbb ∧
-      BlockInst T bundle prog tbl env pbb mbb := by
+      BlockInst T bundle prog tbl env mfn.locals pbb mbb := by
   have hmem : (bbId, pbb) ∈ pf.blocks := lookupBlock?_some_mem hlookup
   exact hstd.blocks_ok bbId pbb hmem
 
@@ -100,7 +100,7 @@ theorem funInst_lookupBlock? {T : Type} [Target T] {bundle : PolyBundle} {prog :
     {bbId : Nat} {pbb : PolyBasicBlock}
     (hlookup : lookupBlock? pf.blocks bbId = some pbb) :
     ∃ mbb, mfn.blocks.get (bbNameOfNat bbId) = some mbb ∧
-      BlockInst T bundle prog tbl env pbb mbb :=
+      BlockInst T bundle prog tbl env mfn.locals pbb mbb :=
   standardFunInst_lookupBlock? (hfun.asStandard hsop hprom hcik) hlookup
 
 theorem standardFunInst_start_eq {T : Type} [Target T] {bundle : PolyBundle} {prog : Program}
@@ -110,9 +110,11 @@ theorem standardFunInst_start_eq {T : Type} [Target T] {bundle : PolyBundle} {pr
   hstd.start_eq
 
 theorem blockInst_goto {T : Type} [Target T] {bundle : PolyBundle} {prog : Program}
-    {tbl : MonoTables} {env : MonoEnv} {ss : List PolyStatement} {kind : BbKind}
+    {tbl : MonoTables} {env : MonoEnv} {fnLocals : SpecMap LocalName Ty}
+    {ss : List PolyStatement} {kind : BbKind}
     {target : Nat} {mbb : BasicBlock}
-    (hbi : BlockInst T bundle prog tbl env { statements := ss, terminator := .Goto target, kind } mbb) :
+    (hbi : BlockInst T bundle prog tbl env fnLocals
+      { statements := ss, terminator := .Goto target, kind } mbb) :
     mbb.terminator = .Goto (bbNameOfNat target) := by
   rcases hbi with ⟨_, hterm, _⟩
   rcases mbb with ⟨mss, mterm, mkind⟩
@@ -121,9 +123,10 @@ theorem blockInst_goto {T : Type} [Target T] {bundle : PolyBundle} {prog : Progr
   rfl
 
 theorem blockInst_switch {T : Type} [Target T] {bundle : PolyBundle} {prog : Program}
-    {tbl : MonoTables} {env : MonoEnv} {ss : List PolyStatement} {kind : BbKind}
+    {tbl : MonoTables} {env : MonoEnv} {fnLocals : SpecMap LocalName Ty}
+    {ss : List PolyStatement} {kind : BbKind}
     {scrut : PolyValueExpr} {cases : List (Int × Nat)} {fallback : Nat} {mbb : BasicBlock}
-    (hbi : BlockInst T bundle prog tbl env
+    (hbi : BlockInst T bundle prog tbl env fnLocals
       { statements := ss, terminator := .Switch scrut cases fallback, kind } mbb) :
     ∃ mScrut cmap,
       ValueInst T bundle prog tbl env scrut mScrut ∧
@@ -137,9 +140,11 @@ theorem blockInst_switch {T : Type} [Target T] {bundle : PolyBundle} {prog : Pro
     exact ⟨mVal, cmap, hval, hcmap, rfl⟩
 
 theorem blockInst_return {T : Type} [Target T] {bundle : PolyBundle} {prog : Program}
-    {tbl : MonoTables} {env : MonoEnv} {ss : List PolyStatement} {kind : BbKind}
+    {tbl : MonoTables} {env : MonoEnv} {fnLocals : SpecMap LocalName Ty}
+    {ss : List PolyStatement} {kind : BbKind}
     {mbb : BasicBlock}
-    (hbi : BlockInst T bundle prog tbl env { statements := ss, terminator := .Return, kind } mbb) :
+    (hbi : BlockInst T bundle prog tbl env fnLocals
+      { statements := ss, terminator := .Return, kind } mbb) :
     mbb.terminator = .Return := by
   rcases hbi with ⟨_, hterm, _⟩
   rcases mbb with ⟨mss, mterm, mkind⟩
@@ -148,9 +153,11 @@ theorem blockInst_return {T : Type} [Target T] {bundle : PolyBundle} {prog : Pro
   rfl
 
 theorem blockInst_unreachable {T : Type} [Target T] {bundle : PolyBundle} {prog : Program}
-    {tbl : MonoTables} {env : MonoEnv} {ss : List PolyStatement} {kind : BbKind}
+    {tbl : MonoTables} {env : MonoEnv} {fnLocals : SpecMap LocalName Ty}
+    {ss : List PolyStatement} {kind : BbKind}
     {mbb : BasicBlock}
-    (hbi : BlockInst T bundle prog tbl env { statements := ss, terminator := .Unreachable, kind } mbb) :
+    (hbi : BlockInst T bundle prog tbl env fnLocals
+      { statements := ss, terminator := .Unreachable, kind } mbb) :
     mbb.terminator = .Unreachable := by
   rcases hbi with ⟨_, hterm, _⟩
   rcases mbb with ⟨mss, mterm, mkind⟩
@@ -159,9 +166,11 @@ theorem blockInst_unreachable {T : Type} [Target T] {bundle : PolyBundle} {prog 
   rfl
 
 theorem blockInst_resumeUnwind {T : Type} [Target T] {bundle : PolyBundle} {prog : Program}
-    {tbl : MonoTables} {env : MonoEnv} {ss : List PolyStatement} {kind : BbKind}
+    {tbl : MonoTables} {env : MonoEnv} {fnLocals : SpecMap LocalName Ty}
+    {ss : List PolyStatement} {kind : BbKind}
     {mbb : BasicBlock}
-    (hbi : BlockInst T bundle prog tbl env { statements := ss, terminator := .ResumeUnwind, kind } mbb) :
+    (hbi : BlockInst T bundle prog tbl env fnLocals
+      { statements := ss, terminator := .ResumeUnwind, kind } mbb) :
     mbb.terminator = .ResumeUnwind := by
   rcases hbi with ⟨_, hterm, _⟩
   rcases mbb with ⟨mss, mterm, mkind⟩
@@ -170,10 +179,11 @@ theorem blockInst_resumeUnwind {T : Type} [Target T] {bundle : PolyBundle} {prog
   rfl
 
 theorem blockInst_intrinsic {T : Type} [Target T] {bundle : PolyBundle} {prog : Program}
-    {tbl : MonoTables} {env : MonoEnv} {ss : List PolyStatement} {kind : BbKind}
+    {tbl : MonoTables} {env : MonoEnv} {fnLocals : SpecMap LocalName Ty}
+    {ss : List PolyStatement} {kind : BbKind}
     {op : PolyIntrinsicOp} {args : List PolyValueExpr} {retPlace : PolyPlaceExpr}
     {nextOpt : Option Nat} {mbb : BasicBlock}
-    (hbi : BlockInst T bundle prog tbl env
+    (hbi : BlockInst T bundle prog tbl env fnLocals
       { statements := ss, terminator := .Intrinsic op args retPlace nextOpt, kind } mbb) :
     ∃ mArgs mRet,
       ListRel (ValueInst T bundle prog tbl env) args mArgs ∧
@@ -868,12 +878,9 @@ theorem LStructWP_naCInv_open (κ : InstCtx T GF pc sem) (γt : LLBCThreadId) (�
     ⊢@{IProp GF}
       NaCInv.na_cinv γt.naPool N γ P -∗
       NaCInv.own γ q -∗
-      (▷ P -∗ LStructWP κ γt γf TermPost tid (F \ ↑N) (exits.withNormal (exits.normal))
+      (▷ P -∗ LStructWP κ γt γf TermPost tid (F \ ↑N) exits
         (post.frameL (iprop(▷ P))) th) -∗
       LStructWP κ γt γf TermPost tid F exits (post.frameL (NaCInv.own γ q)) th := by
-  have hex_eq : exits.withNormal exits.normal = exits := by
-    cases exits; rfl
-  rw [hex_eq]
   unfold LStructWP
   iintro #Hinv Hown Hbody
   iapply (LCfgWP_mono κ γt γf TermPost tid _ _ th
@@ -1004,18 +1011,59 @@ theorem LStmtsWP_frame_r (κ : InstCtx T GF pc sem) (γt : LLBCThreadId) (γf : 
   iintro %th' Hk
   iframe Hk HR
 
-/-- Unpack one `PolyStatement` step from `LStmtsWP` using `ListRel (StmtInst ...)`,
-    exposing `StmtInst T pc.bundle pc.env.prog tbl κ.monoEnv ps ms` for `lstmt_poly_*`. -/
+/-- Unpack one `PolyStatement` step from `LStmtsWP` using `StmtListInst`, handling both
+    a lowered MiniRust statement (`StmtListInst.cons`) and a skipped non-entry local
+    `.Validate (.Local lid) false` (`StmtListInst.skipNoSafePtrValidate`, 0 MiniRust steps). -/
 theorem LStmtsWP_poly_step (κ : InstCtx T GF pc sem) (γt : LLBCThreadId) (γf : GName)
     (TermPost : TerminationInfo → IProp GF)
     (tid : ThreadId) (F : CoPset) (tbl : MonoTables) (mfn : Function) (bb : Nat)
     (ps : PolyStatement) (pRest : List PolyStatement) (mStmts : List Statement)
     (idx : Nat) (th : Thread (BasicMem T)) (K : Thread (BasicMem T) → IProp GF)
-    (hrel : ListRel (StmtInst T pc.bundle pc.env.prog tbl κ.monoEnv) (ps :: pRest) mStmts) :
-    (∃ ms mRest,
+    (hrel : StmtListInst T pc.bundle pc.env.prog tbl κ.monoEnv mfn.locals (ps :: pRest) mStmts) :
+    ((∀ ms mRest,
       ⌜mStmts = ms :: mRest ∧
         StmtInst T pc.bundle pc.env.prog tbl κ.monoEnv ps ms ∧
-        ListRel (StmtInst T pc.bundle pc.env.prog tbl κ.monoEnv) pRest mRest⌝ ∗
+        StmtListInst T pc.bundle pc.env.prog tbl κ.monoEnv mfn.locals pRest mRest⌝ -∗
+      ▷ LStmtWP κ γt γf (threadWP pc.env TermPost) NoErrPost tid ⊤ F F th ms
+        (fun th1 => iprop(∃ callers1 fr1 up1,
+          ⌜th1 = { stack := callers1 ++ [fr1], state := .Enabled, unwind_payloads := up1 } ∧
+            fr1.func = mfn ∧ fr1.next_block = bbNameOfNat bb ∧ fr1.next_stmt = (idx : Int)⌝ ∗
+          LStmtsWP κ γt γf TermPost tid F mfn bb mRest (idx + 1)
+            { stack := callers1 ++ [{ fr1 with next_stmt := (idx : Int) + 1 }],
+              state := .Enabled, unwind_payloads := up1 } K))) ∧
+     (∀ lid lty,
+      ⌜ps = .Validate (.Local lid) false ∧
+        mfn.locals.get ⟨mkName lid⟩ = some lty ∧
+        (!tyHasSafePtr lty) = true ∧
+        StmtListInst T pc.bundle pc.env.prog tbl κ.monoEnv mfn.locals pRest mStmts⌝ -∗
+      LStmtsWP κ γt γf TermPost tid F mfn bb mStmts idx th K)) ⊢@{IProp GF}
+      LStmtsWP κ γt γf TermPost tid F mfn bb mStmts idx th K := by
+  cases hrel with
+  | cons _ _ ms mRest hs htl =>
+    iintro H
+    ihave Hcons := BI.and_elim_l $$ H
+    dsimp only [LStmtsWP]
+    iapply Hcons $$ %ms %mRest []
+    ipureintro; exact ⟨rfl, hs, htl⟩
+  | skipNoSafePtrValidate lid lty _ _ hloc hno htl =>
+    iintro H
+    ihave Hskip := BI.and_elim_r $$ H
+    iapply Hskip $$ %lid %lty []
+    ipureintro; exact ⟨rfl, hloc, hno, htl⟩
+
+/-- Streamlined `LStmtsWP_poly_step` corollary when `ps` is not a local non-entry `.Validate`
+    (no `skipNoSafePtrValidate` case split). -/
+theorem LStmtsWP_poly_step_cons (κ : InstCtx T GF pc sem) (γt : LLBCThreadId) (γf : GName)
+    (TermPost : TerminationInfo → IProp GF)
+    (tid : ThreadId) (F : CoPset) (tbl : MonoTables) (mfn : Function) (bb : Nat)
+    (ps : PolyStatement) (pRest : List PolyStatement) (mStmts : List Statement)
+    (idx : Nat) (th : Thread (BasicMem T)) (K : Thread (BasicMem T) → IProp GF)
+    (hrel : StmtListInst T pc.bundle pc.env.prog tbl κ.monoEnv mfn.locals (ps :: pRest) mStmts)
+    (hnotVal : ∀ lid, ps ≠ .Validate (.Local lid) false) :
+    (∀ ms mRest,
+      ⌜mStmts = ms :: mRest ∧
+        StmtInst T pc.bundle pc.env.prog tbl κ.monoEnv ps ms ∧
+        StmtListInst T pc.bundle pc.env.prog tbl κ.monoEnv mfn.locals pRest mRest⌝ -∗
       ▷ LStmtWP κ γt γf (threadWP pc.env TermPost) NoErrPost tid ⊤ F F th ms
         (fun th1 => iprop(∃ callers1 fr1 up1,
           ⌜th1 = { stack := callers1 ++ [fr1], state := .Enabled, unwind_payloads := up1 } ∧
@@ -1024,12 +1072,25 @@ theorem LStmtsWP_poly_step (κ : InstCtx T GF pc sem) (γt : LLBCThreadId) (γf 
             { stack := callers1 ++ [{ fr1 with next_stmt := (idx : Int) + 1 }],
               state := .Enabled, unwind_payloads := up1 } K))) ⊢@{IProp GF}
       LStmtsWP κ γt γf TermPost tid F mfn bb mStmts idx th K := by
-  cases hrel with
-  | cons hs htl =>
-    iintro ⟨%ms', %mRest', %⟨heq, _, _⟩, Hstep⟩
-    cases heq
-    dsimp only [LStmtsWP]
-    iexact Hstep
+  iintro Hcons
+  iapply (LStmtsWP_poly_step κ γt γf TermPost tid F tbl mfn bb ps pRest mStmts idx th K hrel)
+  isplit
+  · iexact Hcons
+  · iintro %lid %lty %⟨hps, _⟩
+    exact absurd hps (hnotVal lid)
+
+/-- Finish an empty polymorphic statement list (`StmtListInst ... [] mStmts` implies `mStmts = []`),
+    yielding continuation `K th`. -/
+theorem LStmtsWP_poly_nil (κ : InstCtx T GF pc sem) (γt : LLBCThreadId) (γf : GName)
+    (TermPost : TerminationInfo → IProp GF)
+    (tid : ThreadId) (F : CoPset) (tbl : MonoTables) (mfn : Function) (bb : Nat)
+    (mStmts : List Statement)
+    (idx : Nat) (th : Thread (BasicMem T)) (K : Thread (BasicMem T) → IProp GF)
+    (hrel : StmtListInst T pc.bundle pc.env.prog tbl κ.monoEnv mfn.locals [] mStmts) :
+    K th ⊢@{IProp GF}
+      LStmtsWP κ γt γf TermPost tid F mfn bb mStmts idx th K := by
+  cases hrel
+  exact .rfl
 
 /-- Soundness of `LStmtsWP`: executing `mbb.statements.drop idx` from `ThreadAtStmt mfn bb idx th`
     and continuing with `LCfgWP` at `ThreadAtStmt mfn bb mbb.statements.length` proves `LCfgWP`. -/
@@ -1246,7 +1307,7 @@ theorem lstruct_term_block (κ : InstCtx T GF pc sem) (γt : LLBCThreadId) (γf 
     (th : Thread (BasicMem T)) (hat : ThreadAtBlock mfn entry th) :
     (∀ mbb,
       ⌜mfn.blocks.get (bbNameOfNat entry) = some mbb ∧
-        BlockInst T pc.bundle pc.env.prog tbl κ.monoEnv pbb mbb⌝ -∗
+        BlockInst T pc.bundle pc.env.prog tbl κ.monoEnv mfn.locals pbb mbb⌝ -∗
       LStmtsWP κ γt γf TermPost tid F mfn entry mbb.statements 0 th
         (fun th_end => iprop(⌜ThreadAtStmt mfn entry mbb.statements.length th_end⌝ -∗
           LStructWP κ γt γf TermPost tid F exits post th_end))) ⊢@{IProp GF}
@@ -1301,7 +1362,7 @@ theorem lstruct_stmts (κ : InstCtx T GF pc sem) (γt : LLBCThreadId) (γf : GNa
     (th : Thread (BasicMem T)) (hat : ThreadAtBlock mfn entry th) :
     (∀ mbb,
       ⌜mfn.blocks.get (bbNameOfNat entry) = some mbb ∧
-        ListRel (StmtInst T pc.bundle pc.env.prog tbl κ.monoEnv) ss mbb.statements ∧
+        StmtListInst T pc.bundle pc.env.prog tbl κ.monoEnv mfn.locals ss mbb.statements ∧
         mbb.terminator = .Goto (bbNameOfNat next)⌝ -∗
       LStmtsWP κ γt γf TermPost tid F mfn entry mbb.statements 0 th
         (fun th_end => iprop(▷ (∀ th',
@@ -1363,7 +1424,7 @@ theorem lstruct_goto (κ : InstCtx T GF pc sem) (γt : LLBCThreadId) (γf : GNam
     (th : Thread (BasicMem T)) (hat : ThreadAtBlock mfn entry th) :
     (∀ mbb,
       ⌜mfn.blocks.get (bbNameOfNat entry) = some mbb ∧
-        ListRel (StmtInst T pc.bundle pc.env.prog tbl κ.monoEnv) ss mbb.statements ∧
+        StmtListInst T pc.bundle pc.env.prog tbl κ.monoEnv mfn.locals ss mbb.statements ∧
         mbb.terminator = .Goto (bbNameOfNat target)⌝ -∗
       LStmtsWP κ γt γf TermPost tid F mfn entry mbb.statements 0 th
         (fun th_end => iprop(▷ (∀ th',
@@ -1400,7 +1461,7 @@ private theorem lstruct_goto_exit (κ : InstCtx T GF pc sem) (γt : LLBCThreadId
     (th : Thread (BasicMem T)) (hat : ThreadAtBlock mfn entry th) :
     (∀ mbb,
       ⌜mfn.blocks.get (bbNameOfNat entry) = some mbb ∧
-        ListRel (StmtInst T pc.bundle pc.env.prog tbl κ.monoEnv) ss mbb.statements ∧
+        StmtListInst T pc.bundle pc.env.prog tbl κ.monoEnv mfn.locals ss mbb.statements ∧
         mbb.terminator = .Goto (bbNameOfNat target)⌝ -∗
       LStmtsWP κ γt γf TermPost tid F mfn entry mbb.statements 0 th
         (fun th_end => iprop(▷ (∀ th',
@@ -1437,7 +1498,7 @@ theorem lstruct_brk (κ : InstCtx T GF pc sem) (γt : LLBCThreadId) (γf : GName
     (th : Thread (BasicMem T)) (hat : ThreadAtBlock mfn entry th) :
     (∀ mbb,
       ⌜mfn.blocks.get (bbNameOfNat entry) = some mbb ∧
-        ListRel (StmtInst T pc.bundle pc.env.prog tbl κ.monoEnv) ss mbb.statements ∧
+        StmtListInst T pc.bundle pc.env.prog tbl κ.monoEnv mfn.locals ss mbb.statements ∧
         mbb.terminator = .Goto (bbNameOfNat target)⌝ -∗
       LStmtsWP κ γt γf TermPost tid F mfn entry mbb.statements 0 th
         (fun th_end => iprop(▷ (∀ th',
@@ -1467,7 +1528,7 @@ theorem lstruct_brk_get (κ : InstCtx T GF pc sem) (γt : LLBCThreadId) (γf : G
     (th : Thread (BasicMem T)) (hat : ThreadAtBlock mfn entry th) :
     (∀ mbb,
       ⌜mfn.blocks.get (bbNameOfNat entry) = some mbb ∧
-        ListRel (StmtInst T pc.bundle pc.env.prog tbl κ.monoEnv) ss mbb.statements ∧
+        StmtListInst T pc.bundle pc.env.prog tbl κ.monoEnv mfn.locals ss mbb.statements ∧
         mbb.terminator = .Goto (bbNameOfNat target)⌝ -∗
       LStmtsWP κ γt γf TermPost tid F mfn entry mbb.statements 0 th
         (fun th_end => iprop(▷ (∀ th',
@@ -1491,7 +1552,7 @@ theorem lstruct_cont (κ : InstCtx T GF pc sem) (γt : LLBCThreadId) (γf : GNam
     (th : Thread (BasicMem T)) (hat : ThreadAtBlock mfn entry th) :
     (∀ mbb,
       ⌜mfn.blocks.get (bbNameOfNat entry) = some mbb ∧
-        ListRel (StmtInst T pc.bundle pc.env.prog tbl κ.monoEnv) ss mbb.statements ∧
+        StmtListInst T pc.bundle pc.env.prog tbl κ.monoEnv mfn.locals ss mbb.statements ∧
         mbb.terminator = .Goto (bbNameOfNat target)⌝ -∗
       LStmtsWP κ γt γf TermPost tid F mfn entry mbb.statements 0 th
         (fun th_end => iprop(▷ (∀ th',
@@ -1521,7 +1582,7 @@ theorem lstruct_cont_get (κ : InstCtx T GF pc sem) (γt : LLBCThreadId) (γf : 
     (th : Thread (BasicMem T)) (hat : ThreadAtBlock mfn entry th) :
     (∀ mbb,
       ⌜mfn.blocks.get (bbNameOfNat entry) = some mbb ∧
-        ListRel (StmtInst T pc.bundle pc.env.prog tbl κ.monoEnv) ss mbb.statements ∧
+        StmtListInst T pc.bundle pc.env.prog tbl κ.monoEnv mfn.locals ss mbb.statements ∧
         mbb.terminator = .Goto (bbNameOfNat target)⌝ -∗
       LStmtsWP κ γt γf TermPost tid F mfn entry mbb.statements 0 th
         (fun th_end => iprop(▷ (∀ th',
@@ -1545,7 +1606,7 @@ theorem lstruct_retGoto (κ : InstCtx T GF pc sem) (γt : LLBCThreadId) (γf : G
     (th : Thread (BasicMem T)) (hat : ThreadAtBlock mfn entry th) :
     (∀ mbb,
       ⌜mfn.blocks.get (bbNameOfNat entry) = some mbb ∧
-        ListRel (StmtInst T pc.bundle pc.env.prog tbl κ.monoEnv) ss mbb.statements ∧
+        StmtListInst T pc.bundle pc.env.prog tbl κ.monoEnv mfn.locals ss mbb.statements ∧
         mbb.terminator = .Goto (bbNameOfNat retBb)⌝ -∗
       LStmtsWP κ γt γf TermPost tid F mfn entry mbb.statements 0 th
         (fun th_end => iprop(▷ (∀ th',
@@ -1572,7 +1633,7 @@ theorem lstruct_abortGoto (κ : InstCtx T GF pc sem) (γt : LLBCThreadId) (γf :
     (th : Thread (BasicMem T)) (hat : ThreadAtBlock mfn entry th) :
     (∀ mbb,
       ⌜mfn.blocks.get (bbNameOfNat entry) = some mbb ∧
-        ListRel (StmtInst T pc.bundle pc.env.prog tbl κ.monoEnv) ss mbb.statements ∧
+        StmtListInst T pc.bundle pc.env.prog tbl κ.monoEnv mfn.locals ss mbb.statements ∧
         mbb.terminator = .Goto (bbNameOfNat abortBb)⌝ -∗
       LStmtsWP κ γt γf TermPost tid F mfn entry mbb.statements 0 th
         (fun th_end => iprop(▷ (∀ th',
@@ -1600,7 +1661,7 @@ theorem lstruct_ret (hwide : Target.WidePtrWf T)
     (th : Thread (BasicMem T)) (hat : ThreadAtBlock mfn entry th) :
     (∀ mbb,
       ⌜mfn.blocks.get (bbNameOfNat entry) = some mbb ∧
-        ListRel (StmtInst T pc.bundle pc.env.prog tbl κ.monoEnv) ss mbb.statements ∧
+        StmtListInst T pc.bundle pc.env.prog tbl κ.monoEnv mfn.locals ss mbb.statements ∧
         mbb.terminator = .Return⌝ -∗
       LStmtsWP κ γt γf TermPost tid F mfn entry mbb.statements 0 th
         (fun th_end => iprop(∃ callers caller_fr fr up nb ub
@@ -1615,7 +1676,7 @@ theorem lstruct_ret (hwide : Target.WidePtrWf T)
             callee_ty.Wf T pc.env.prog ∧
             (D ⊢ WPi (embedLangStep tid (pc.env.checkValueDerefLang ret_val callee_ty).run) @>
               langH T (threadWP pc.env TermPost) NoErrPost; ⊤ {{ fun () => D }})⌝ ∗
-          LLBCFrame κ γt γf ∗ NaPool γt F ∗ D ∗
+          D ∗
           (∃ ret_id ret_sz ret_al,
             ⌜ret_local_ptr.provenance = some (ret_id, ()) ∧
               callee_ty.layout? T = some (.Sized ret_sz ret_al)⌝ ∗
@@ -1626,7 +1687,6 @@ theorem lstruct_ret (hwide : Target.WidePtrWf T)
           place_pts_uninit T pc.env { ptr := caller_ret_ptr.widen none, aligned := true } (.own 1) callee_ty ∗
           (D -∗
             place_pts T pc.env { ptr := caller_ret_ptr.widen none, aligned := true } (.own 1) ret_val callee_ty -∗
-            LLBCFrame κ γt γf -∗ NaPool γt F -∗
             LStructWP κ γt γf TermPost tid F exits post
               { stack := callers ++ [caller_fr.jumpToBlock nb], state := .Enabled, unwind_payloads := up })))) ⊢@{IProp GF}
       LStructWP κ γt γf TermPost tid F exits post th := by
@@ -1641,7 +1701,7 @@ theorem lstruct_ret (hwide : Target.WidePtrWf T)
   icases Hret with ⟨%callers, %caller_fr, %fr, %up, %nb, %ub, %caller_ret_ptr, %ret_local_ptr,
     %callee_ty, %ret_val, %pref, %suff, %D,
     %⟨hth_eq, hfunc, hnb, hns, hpop, hretTy, hloc, hent, hwf, hDeref⟩,
-    Hframe, Hpool, HD, Hret_alloc, Hret_pts, Hother, Hdst, Hcont⟩
+    HD, Hret_alloc, Hret_pts, Hother, Hdst, Hcont⟩
   subst th_end
   have hblk' : fr.func.blocks.get fr.next_block = some mbb := by rw [hfunc, hnb, hblk]
   have heq' : (fr.next_stmt == mbb.statements.len) = true := by
@@ -1658,7 +1718,7 @@ theorem lstruct_ret (hwide : Target.WidePtrWf T)
   isplitl [Hother]; · iexact Hother
   isplitl [Hdst]; · iexact Hdst
   iintro HD' Hdst'
-  ihave Hwp := Hcont $$ HD' Hdst' Hframe Hpool
+  ihave Hwp := Hcont $$ HD' Hdst'
   iapply Hwp $$ Hfr_in Hp_in
 
 private theorem lvalTypedListWP_nil_post (κ : InstCtx T GF pc sem) (γt : LLBCThreadId) (γf : GName)
@@ -1688,7 +1748,7 @@ theorem lstruct_abort (κ : InstCtx T GF pc sem) (γt : LLBCThreadId) (γf : GNa
     (th : Thread (BasicMem T)) (hat : ThreadAtBlock mfn entry th) :
     (∀ mbb mRet,
       ⌜mfn.blocks.get (bbNameOfNat entry) = some mbb ∧
-        ListRel (StmtInst T pc.bundle pc.env.prog tbl κ.monoEnv) ss mbb.statements ∧
+        StmtListInst T pc.bundle pc.env.prog tbl κ.monoEnv mfn.locals ss mbb.statements ∧
         PlaceInst T pc.bundle pc.env.prog tbl κ.monoEnv retPlace mRet ∧
         mbb.terminator = .Intrinsic .Abort [] mRet none⌝ -∗
       LStmtsWP κ γt γf TermPost tid F mfn entry mbb.statements 0 th
@@ -1731,7 +1791,7 @@ theorem lstruct_unreachable (κ : InstCtx T GF pc sem) (γt : LLBCThreadId) (γf
     (th : Thread (BasicMem T)) (hat : ThreadAtBlock mfn entry th) :
     (∀ mbb,
       ⌜mfn.blocks.get (bbNameOfNat entry) = some mbb ∧
-        ListRel (StmtInst T pc.bundle pc.env.prog tbl κ.monoEnv) ss mbb.statements ∧
+        StmtListInst T pc.bundle pc.env.prog tbl κ.monoEnv mfn.locals ss mbb.statements ∧
         mbb.terminator = .Unreachable⌝ -∗
       LStmtsWP κ γt γf TermPost tid F mfn entry mbb.statements 0 th (fun _ => iprop(False))) ⊢@{IProp GF}
       LStructWP κ γt γf TermPost tid F exits post th := by
@@ -1791,7 +1851,7 @@ theorem lstruct_switch (κ : InstCtx T GF pc sem) (γt : LLBCThreadId) (γf : GN
     (th : Thread (BasicMem T)) (hat : ThreadAtBlock mfn entry th) :
     (∀ mbb mScrut cmap,
       ⌜mfn.blocks.get (bbNameOfNat entry) = some mbb ∧
-        ListRel (StmtInst T pc.bundle pc.env.prog tbl κ.monoEnv) ss mbb.statements ∧
+        StmtListInst T pc.bundle pc.env.prog tbl κ.monoEnv mfn.locals ss mbb.statements ∧
         ValueInst T pc.bundle pc.env.prog tbl κ.monoEnv scrut mScrut ∧
         cmap = cases.foldl (fun m (k, bid) => (m.insert k (bbNameOfNat bid)).2) SpecMap.empty ∧
         mbb.terminator = .Switch mScrut cmap (bbNameOfNat fallback)⌝ -∗
@@ -1852,7 +1912,7 @@ theorem lstruct_ite (κ : InstCtx T GF pc sem) (γt : LLBCThreadId) (γf : GName
     (th : Thread (BasicMem T)) (hat : ThreadAtBlock mfn entry th) :
     (∀ mbb mScrut cmap,
       ⌜mfn.blocks.get (bbNameOfNat entry) = some mbb ∧
-        ListRel (StmtInst T pc.bundle pc.env.prog tbl κ.monoEnv) ss mbb.statements ∧
+        StmtListInst T pc.bundle pc.env.prog tbl κ.monoEnv mfn.locals ss mbb.statements ∧
         ValueInst T pc.bundle pc.env.prog tbl κ.monoEnv scrut mScrut ∧
         cmap = cases.foldl (fun m (k, bid) => (m.insert k (bbNameOfNat bid)).2) SpecMap.empty ∧
         mbb.terminator = .Switch mScrut cmap (bbNameOfNat fallback)⌝ -∗
@@ -1894,14 +1954,17 @@ theorem lstruct_switch_enum_live (κ : InstCtx T GF pc sem) (γt : LLBCThreadId)
     {tbl : MonoTables} {pf : PolyFunction} {mfn : Function}
     (hstd : StandardFunInst T pc.bundle pc.env.prog tbl pf κ.monoEnv mfn)
     {entry : Nat} {ss : List PolyStatement} {kind : BbKind}
-    {placeExpr : PolyPlaceExpr} {cases : List (Int × Nat)} {fallback : Nat}
+    {placeExpr : PolyPlaceExpr} {placeTy? : Option PolyTyId}
+    {cases : List (Int × Nat)} {fallback : Nat}
     (hlookup : lookupBlock? pf.blocks entry =
-      some { statements := ss, terminator := .Switch (.GetDiscriminant placeExpr) cases fallback, kind })
+      some { statements := ss, terminator := .Switch (.GetDiscriminant placeExpr placeTy?) cases fallback, kind })
+    (hplaceTy : ∀ ptId, placeTy? = some ptId →
+      ∃ vs dt d sz al, resolvePolyTy? T pc.bundle κ.monoEnv ptId = .ok (.Enum vs dt d sz al))
     (exits : PolyStructuredExits) (post : LStructPost T GF)
     (th : Thread (BasicMem T)) (hat : ThreadAtBlock mfn entry th) :
     (∀ mbb mPlace cmap,
       ⌜mfn.blocks.get (bbNameOfNat entry) = some mbb ∧
-        ListRel (StmtInst T pc.bundle pc.env.prog tbl κ.monoEnv) ss mbb.statements ∧
+        StmtListInst T pc.bundle pc.env.prog tbl κ.monoEnv mfn.locals ss mbb.statements ∧
         PlaceInst T pc.bundle pc.env.prog tbl κ.monoEnv placeExpr mPlace ∧
         cmap = cases.foldl (fun m (k, bid) => (m.insert k (bbNameOfNat bid)).2) SpecMap.empty ∧
         mbb.terminator = .Switch (.GetDiscriminant mPlace) cmap (bbNameOfNat fallback)⌝ -∗
@@ -1926,7 +1989,12 @@ theorem lstruct_switch_enum_live (κ : InstCtx T GF pc sem) (γt : LLBCThreadId)
   iintro %mbb %⟨hblk, hbi⟩
   obtain ⟨mScrut, cmap, hval, hcmap, hterm⟩ := blockInst_switch hbi
   cases hval with
-  | getDiscriminant _ mPlace hpi =>
+  | getDiscriminantNonEnum _ ptId mPt mPlace _ hres hnot =>
+    obtain ⟨vs, dt, d, sz, al, hEnum⟩ := hplaceTy ptId rfl
+    rw [hres] at hEnum
+    cases hEnum
+    exact absurd rfl (hnot vs dt d sz al)
+  | getDiscriminant _ _ mPlace hpi _ =>
     ihave Hstmts := Hbody $$ %mbb %mPlace %cmap []
     · ipureintro; exact ⟨hblk, hbi.stmts_ok, hpi, hcmap, hterm⟩
     iapply (LStmtsWP_wand κ γt γf TermPost tid F mfn entry mbb.statements 0 th) $$ [] Hstmts
@@ -1974,7 +2042,7 @@ theorem lstruct_assert (κ : InstCtx T GF pc sem) (γt : LLBCThreadId) (γf : GN
     (th : Thread (BasicMem T)) (hat : ThreadAtBlock mfn entry th) :
     (∀ mbb mCond cmap,
       ⌜mfn.blocks.get (bbNameOfNat entry) = some mbb ∧
-        ListRel (StmtInst T pc.bundle pc.env.prog tbl κ.monoEnv) ss mbb.statements ∧
+        StmtListInst T pc.bundle pc.env.prog tbl κ.monoEnv mfn.locals ss mbb.statements ∧
         ValueInst T pc.bundle pc.env.prog tbl κ.monoEnv cond mCond ∧
         cmap = ([(if expected then 1 else 0, okBb)] : List (Int × Nat)).foldl
           (fun m (k, bid) => (m.insert k (bbNameOfNat bid)).2) SpecMap.empty ∧
@@ -2193,7 +2261,7 @@ theorem lstruct_loop_loeb (κ : InstCtx T GF pc sem) (γt : LLBCThreadId) (γf :
         LStructWP κ γt γf TermPost tid F exits post th :=
   LCfgWP_loop κ γt γf TermPost tid F (bbNameOfNat header) Inv _
 
-/-- Clean hook for single-block terminator steps (`Call`, `CallIndirect`, `Intrinsic`, `Drop`)
+/-- Clean hook for single-block terminator steps (`Call`, `CallIndirect`, `Intrinsic`)
     inside `LStructWP`: executes `mbb.statements` via `LStmtsWP` and delegates the terminator
     at `th_end` (with `ThreadAtStmt mfn entry mbb.statements.length th_end`) to `LCfgWP`,
     returning either to `nextOpt` (`exits`) or `uwOpt` (`exits.withNormal none`). -/
@@ -2209,7 +2277,7 @@ theorem lstruct_call_block (κ : InstCtx T GF pc sem) (γt : LLBCThreadId) (γf 
     (th : Thread (BasicMem T)) (hat : ThreadAtBlock mfn entry th) :
     (∀ mbb,
       ⌜mfn.blocks.get (bbNameOfNat entry) = some mbb ∧
-        BlockInst T pc.bundle pc.env.prog tbl κ.monoEnv pbb mbb⌝ -∗
+        BlockInst T pc.bundle pc.env.prog tbl κ.monoEnv mfn.locals pbb mbb⌝ -∗
       LStmtsWP κ γt γf TermPost tid F mfn entry mbb.statements 0 th
         (fun th_end => iprop(⌜ThreadAtStmt mfn entry mbb.statements.length th_end⌝ -∗
           LCfgWP κ γt γf TermPost tid F
@@ -2241,113 +2309,13 @@ theorem lstruct_call_block (κ : InstCtx T GF pc sem) (γt : LLBCThreadId) (γf 
 
 end PolyStructuredRules
 
-/-! ## Section 4: `LowersToBlock`, `LowersToFun`, & Translation-Validator Bridges -/
+/-! ## Section 4: `checkPolyStructured` Translation-Validator Bridge -/
 
-section LoweringAndValidatorBridge
+section ValidatorBridge
 
 variable {T : Type} [Target T] {hlc : HasLC} {GF : BundledGFunctors}
   [InvGS_gen hlc GF] [BasicMemGS T GF] [OutputGS GF] [ThreadStatusGS GF] [ParLockGS GF]
   [LLBCBaseGS GF] {pc : ProgCtx T} {sem : SemCtx T GF pc}
-
-/-- Lift a `LowersToBlock` lowering witness and `FunInst` instantiation into `LStructWP`
-    via `LowersToBlock.toPolyStructured`. -/
-theorem lowersToBlock_to_LStructWP {oracle : LoweringOracle}
-    (κ : InstCtx T GF pc sem) (γt : LLBCThreadId) (γf : GName)
-    (TermPost : TerminationInfo → IProp GF)
-    (tid : ThreadId) {F : CoPset}
-    {tbl : MonoTables} {pf : PolyFunction} {mfn : Function}
-    (hfun : FunInst T pc.bundle pc.env.prog tbl pf κ.monoEnv mfn)
-    (hsop : pf.specialOp? = none) (hprom : pf.promotedLocals = [])
-    (hcik : pf.constInitKind = .None)
-    {argCount : Nat} {kind : BbKind} {entryBb : Nat}
-    {exits : PolyStructuredExits} {ft : FallthroughKind} {blk : LLBCBlock}
-    (hlow : LowersToBlock oracle pf.blocks argCount kind entryBb exits ft blk)
-    (post : LStructPost T GF) (th : Thread (BasicMem T))
-    (P : IProp GF)
-    (hbody : StandardFunInst T pc.bundle pc.env.prog tbl pf κ.monoEnv mfn →
-      PolyStructured pf.blocks entryBb exits →
-      P ⊢@{IProp GF} LStructWP κ γt γf TermPost tid F exits post th) :
-    P ⊢@{IProp GF} LStructWP κ γt γf TermPost tid F exits post th :=
-  hbody (hfun.asStandard hsop hprom hcik) hlow.toPolyStructured
-
-/-- Bridge a top-level `LowersToFun` lowering witness and `FunInst` instantiation from
-    structured `LStructWP` verification at block `0` (`PolyStructuredExits.empty`) into `LCfgWP`. -/
-theorem lowersToFun_to_LCfgWP {oracle : LoweringOracle}
-    (κ : InstCtx T GF pc sem) (γt : LLBCThreadId) (γf : GName)
-    (TermPost : TerminationInfo → IProp GF)
-    (tid : ThreadId) {F : CoPset}
-    {tbl : MonoTables} {fd : LLBCFunDecl} {pf : PolyFunction} {mfn : Function}
-    (hfun : FunInst T pc.bundle pc.env.prog tbl pf κ.monoEnv mfn)
-    (hsop : pf.specialOp? = none) (hprom : pf.promotedLocals = [])
-    (hcik : pf.constInitKind = .None)
-    (hlow : LowersToFun oracle fd pf)
-    (outerExits : BbName → Thread (BasicMem T) → IProp GF)
-    (post : LStructPost T GF)
-    (callers : SpecList (StackFrame (BasicMem T))) (fr : StackFrame (BasicMem T))
-    (up : SpecList (ThinPointer (BasicProvenance Unit)))
-    (hfunc : fr.func = mfn) (hstart : fr.next_block = mfn.start) (hstmt : fr.next_stmt = 0)
-    (P : IProp GF)
-    (hbody : StandardFunInst T pc.bundle pc.env.prog tbl pf κ.monoEnv mfn →
-      PolyStructured pf.blocks 0 PolyStructuredExits.empty →
-      ThreadAtBlock mfn 0 { stack := callers ++ [fr], state := .Enabled, unwind_payloads := up } →
-      P ⊢@{IProp GF}
-        LStructWP κ γt γf TermPost tid F PolyStructuredExits.empty post
-          { stack := callers ++ [fr], state := .Enabled, unwind_payloads := up }) :
-    P ⊢@{IProp GF}
-      LCfgWP κ γt γf TermPost tid F outerExits
-        { stack := callers ++ [fr], state := .Enabled, unwind_payloads := up } := by
-  have hstd := hfun.asStandard hsop hprom hcik
-  have hstart0 : pf.start = 0 := by
-    rcases hlow with ⟨_, _, _, _, _, _, _, _, _, _, _, hpf0, _, _⟩
-    exact hpf0
-  have hat0 : ThreadAtBlock mfn 0
-      { stack := callers ++ [fr], state := .Enabled, unwind_payloads := up } := by
-    have hat := @ThreadAtBlock.of_start T _ pc.bundle pc.env.prog tbl κ.monoEnv pf mfn
-      hstd callers fr up hfunc hstart hstmt
-    rw [hstart0] at hat
-    exact hat
-  have hpoly0 : PolyStructured pf.blocks 0 PolyStructuredExits.empty := by
-    have hp := hlow.toPolyStructured
-    rw [hstart0] at hp
-    exact hp
-  iintro HP
-  iapply (LStructWP_empty_to_LCfgWP κ γt γf TermPost tid post outerExits)
-  iapply (hbody hstd hpoly0 hat0) $$ HP
-
-/-- Bridge a top-level `LowersToFun` lowering witness and `FunInst` instantiation directly
-    into `threadWP pc.env TermPost tid`, discharging `PolyStructuredExits.empty`. -/
-theorem lowersToFun_to_threadWP {oracle : LoweringOracle}
-    (κ : InstCtx T GF pc sem) (γt : LLBCThreadId) (γf : GName)
-    (TermPost : TerminationInfo → IProp GF)
-    (tid : ThreadId) {F : CoPset}
-    {tbl : MonoTables} {fd : LLBCFunDecl} {pf : PolyFunction} {mfn : Function}
-    (hfun : FunInst T pc.bundle pc.env.prog tbl pf κ.monoEnv mfn)
-    (hsop : pf.specialOp? = none) (hprom : pf.promotedLocals = [])
-    (hcik : pf.constInitKind = .None)
-    (hlow : LowersToFun oracle fd pf)
-    (post : LStructPost T GF)
-    (callers : SpecList (StackFrame (BasicMem T))) (fr : StackFrame (BasicMem T))
-    (up : SpecList (ThinPointer (BasicProvenance Unit)))
-    (hfunc : fr.func = mfn) (hstart : fr.next_block = mfn.start) (hstmt : fr.next_stmt = 0)
-    (P : IProp GF)
-    (hbody : StandardFunInst T pc.bundle pc.env.prog tbl pf κ.monoEnv mfn →
-      PolyStructured pf.blocks 0 PolyStructuredExits.empty →
-      ThreadAtBlock mfn 0 { stack := callers ++ [fr], state := .Enabled, unwind_payloads := up } →
-      P ⊢@{IProp GF}
-        LStructWP κ γt γf TermPost tid F PolyStructuredExits.empty post
-          { stack := callers ++ [fr], state := .Enabled, unwind_payloads := up }) :
-    P ∗ LLBCFrame κ γt γf ∗ NaPool γt F ⊢@{IProp GF}
-      threadWP pc.env TermPost tid
-        { stack := callers ++ [fr], state := .Enabled, unwind_payloads := up } := by
-  iintro ⟨HP, Hframe, Hpool⟩
-  iapply (LCfgWP_adequacy κ γt γf TermPost tid (fun _ _ => iprop(False)))
-  isplitl [HP]
-  · iapply (lowersToFun_to_LCfgWP κ γt γf TermPost tid hfun hsop hprom hcik hlow
-      (fun _ _ => iprop(False)) post callers fr up hfunc hstart hstmt P hbody) $$ HP
-  isplitl [Hframe]; · iexact Hframe
-  isplitl [Hpool]; · iexact Hpool
-  iintro %bb %th' _ _ _ Hfalse
-  iexfalso; iexact Hfalse
 
 /-- Kernel-checked translation-validator corollary using `checkPolyStructured_sound`:
     any validated `PolyStructCert` yields `PolyStructured` and `StandardFunInst` for `LStructWP`. -/
@@ -2370,90 +2338,371 @@ theorem checkPolyStructured_to_LStructWP
   hbody (hfun.asStandard hsop hprom hcik)
     (checkPolyStructured_sound pf.blocks entry exits cert hcheck)
 
-/-- Kernel-checked translation-validator corollary using `checkLowersToBlock_sound`. -/
-theorem checkLowersToBlock_to_LStructWP (dec : DecLoweringOracle)
-    (κ : InstCtx T GF pc sem) (γt : LLBCThreadId) (γf : GName)
-    (TermPost : TerminationInfo → IProp GF)
-    (tid : ThreadId) {F : CoPset}
-    {tbl : MonoTables} {pf : PolyFunction} {mfn : Function}
-    (hfun : FunInst T pc.bundle pc.env.prog tbl pf κ.monoEnv mfn)
-    (hsop : pf.specialOp? = none) (hprom : pf.promotedLocals = [])
-    (hcik : pf.constInitKind = .None)
-    {argCount : Nat} {kind : BbKind} {entryBb : Nat}
-    {exits : PolyStructuredExits} {ft : FallthroughKind} {blk : LLBCBlock}
-    (cert : LowerCert)
-    (hcheck : checkLowersToBlock dec pf.blocks argCount kind entryBb exits ft blk cert = true)
-    (post : LStructPost T GF) (th : Thread (BasicMem T))
-    (P : IProp GF)
-    (hbody : StandardFunInst T pc.bundle pc.env.prog tbl pf κ.monoEnv mfn →
-      PolyStructured pf.blocks entryBb exits →
-      P ⊢@{IProp GF} LStructWP κ γt γf TermPost tid F exits post th) :
-    P ⊢@{IProp GF} LStructWP κ γt γf TermPost tid F exits post th :=
-  lowersToBlock_to_LStructWP κ γt γf TermPost tid hfun hsop hprom hcik
-    (checkLowersToBlock_sound dec pf.blocks argCount kind entryBb exits ft blk cert hcheck)
-    post th P hbody
 
-/-- Kernel-checked translation-validator corollary using `checkLowersToFun_sound`:
-    a `decide`-validated `LowerCert` bridges directly to `LCfgWP`. -/
-theorem checkLowersToFun_to_LCfgWP (dec : DecLoweringOracle)
+end ValidatorBridge
+
+section SmokeTests
+
+private def smokeRetPolyFun : PolyFunction where
+  id := 0
+  name := "smoke_ret"
+  safety := .Safe
+  numTypeVars := 0
+  numConstVars := 0
+  numTraitClauses := 0
+  locals := [(0, 0), (1, 0)]
+  args := []
+  ret := 0
+  callingConvention := .C
+  implicitWrites := false
+  blocks := [(0, {
+    statements := [.Validate (.Local 1) false, .StorageDead 1]
+    terminator := .Return
+    kind := .Regular
+  })]
+  start := 0
+
+private def smokeLoopPolyFun : PolyFunction where
+  id := 1
+  name := "smoke_loop"
+  safety := .Safe
+  numTypeVars := 0
+  numConstVars := 0
+  numTraitClauses := 0
+  locals := [(0, 0)]
+  args := []
+  ret := 0
+  callingConvention := .C
+  implicitWrites := false
+  blocks := [
+    (0, { statements := [], terminator := .Switch (.Load (.Local 0)) [(1, 1)] 0, kind := .Regular }),
+    (1, { statements := [], terminator := .Goto 2, kind := .Regular })
+  ]
+  start := 0
+
+private def smokeLoopCert : PolyStructCert :=
+  .loop 0 2 (.switch [.brk 0 2] .empty)
+
+private def smokeContLoopPolyFun : PolyFunction where
+  id := 2
+  name := "smoke_cont_loop"
+  safety := .Safe
+  numTypeVars := 0
+  numConstVars := 0
+  numTraitClauses := 0
+  locals := [(0, 0)]
+  args := []
+  ret := 0
+  callingConvention := .C
+  implicitWrites := false
+  blocks := [
+    (0, { statements := [], terminator := .Goto 1, kind := .Regular }),
+    (1, { statements := [], terminator := .Goto 0, kind := .Regular })
+  ]
+  start := 0
+
+private def smokeContLoopCert : PolyStructCert :=
+  .loop 0 99 (.seq 1 (.stmts 1) (.cont 0 0))
+
+variable {T : Type} [Target T] {hlc : HasLC} {GF : BundledGFunctors}
+  [InvGS_gen hlc GF] [BasicMemGS T GF] [OutputGS GF] [ThreadStatusGS GF] [ParLockGS GF]
+  [LLBCBaseGS GF] {pc : ProgCtx T} {sem : SemCtx T GF pc}
+
+/-- Smoke test (a): straight-line block with `StmtListInst` (including a skipped
+    `.Validate (.Local 1) false` and a lowered `.StorageDead 1`) ending in `lstruct_ret`
+    composed with `LStructWP_empty_adequacy` (verifying zero duplicate `LLBCFrame`/`NaPool`). -/
+example (hwide : Target.WidePtrWf T)
     (κ : InstCtx T GF pc sem) (γt : LLBCThreadId) (γf : GName)
     (TermPost : TerminationInfo → IProp GF)
     (tid : ThreadId) {F : CoPset}
-    {tbl : MonoTables} {fd : LLBCFunDecl} {pf : PolyFunction} {mfn : Function}
-    (hfun : FunInst T pc.bundle pc.env.prog tbl pf κ.monoEnv mfn)
-    (hsop : pf.specialOp? = none) (hprom : pf.promotedLocals = [])
-    (hcik : pf.constInitKind = .None)
-    (cert : LowerCert)
-    (hcheck : checkLowersToFun dec fd pf cert = true)
-    (outerExits : BbName → Thread (BasicMem T) → IProp GF)
-    (post : LStructPost T GF)
-    (callers : SpecList (StackFrame (BasicMem T))) (fr : StackFrame (BasicMem T))
+    {tbl : MonoTables} {mfn : Function}
+    (hstd : StandardFunInst T pc.bundle pc.env.prog tbl smokeRetPolyFun κ.monoEnv mfn)
+    (hmbb : mfn.blocks.get (bbNameOfNat 0) =
+      some { statements := [.StorageDead ⟨mkName 1⟩], terminator := .Return, kind := .Regular })
+    (callers : SpecList (StackFrame (BasicMem T)))
+    (caller_fr fr : StackFrame (BasicMem T))
     (up : SpecList (ThinPointer (BasicProvenance Unit)))
-    (hfunc : fr.func = mfn) (hstart : fr.next_block = mfn.start) (hstmt : fr.next_stmt = 0)
-    (P : IProp GF)
-    (hbody : StandardFunInst T pc.bundle pc.env.prog tbl pf κ.monoEnv mfn →
-      PolyStructured pf.blocks 0 PolyStructuredExits.empty →
-      ThreadAtBlock mfn 0 { stack := callers ++ [fr], state := .Enabled, unwind_payloads := up } →
-      P ⊢@{IProp GF}
-        LStructWP κ γt γf TermPost tid F PolyStructuredExits.empty post
-          { stack := callers ++ [fr], state := .Enabled, unwind_payloads := up }) :
-    P ⊢@{IProp GF}
-      LCfgWP κ γt γf TermPost tid F outerExits
-        { stack := callers ++ [fr], state := .Enabled, unwind_payloads := up } :=
-  lowersToFun_to_LCfgWP κ γt γf TermPost tid hfun hsop hprom hcik
-    (checkLowersToFun_sound dec fd pf cert hcheck)
-    outerExits post callers fr up hfunc hstart hstmt P hbody
+    (nb : BbName) (ub : Option BbName)
+    (caller_ret_ptr ret_local_ptr : ThinPointer (BasicProvenance Unit))
+    (callee_ty ty1 : Ty) (sz1 : Size) (al1 : Align)
+    (ret_val : MrValue)
+    (pref suff : List (LocalName × ThinPointer (BasicProvenance Unit)))
+    (D : IProp GF)
+    (ret_id : AllocId) (ret_sz : Size) (ret_al : Align)
+    (hfunc : fr.func = mfn) (hnb : fr.next_block = bbNameOfNat 0) (hns : fr.next_stmt = 0)
+    (hpop : fr.stack_pop_action = .BackToCaller (some nb) ub caller_ret_ptr)
+    (hretTy : fr.func.locals.get fr.func.ret = some callee_ty)
+    (hloc : fr.locals.get fr.func.ret = some ret_local_ptr)
+    (hent : fr.locals.entries = pref ++ (fr.func.ret, ret_local_ptr) :: suff)
+    (hwf : callee_ty.Wf T pc.env.prog)
+    (hprov : ret_local_ptr.provenance = some (ret_id, ()))
+    (hlay_ret : callee_ty.layout? T = some (.Sized ret_sz ret_al))
+    (hfty1 : fr.func.locals.get ⟨mkName 1⟩ = some ty1)
+    (hlay1 : ty1.layout? T = some (.Sized sz1 al1))
+    (hloc1 : fr.locals.get ⟨mkName 1⟩ = none)
+    (hDeref : D ⊢ WPi (embedLangStep tid (pc.env.checkValueDerefLang ret_val callee_ty).run) @>
+      langH T (threadWP pc.env TermPost) NoErrPost; ⊤ {{ fun () => D }}) :
+    let th : Thread (BasicMem T) :=
+      { stack := callers ++ [caller_fr, fr], state := .Enabled, unwind_payloads := up }
+    LLBCFrame κ γt γf ∗ NaPool γt F ∗ D ∗
+      alloc_info (T := T) ret_id .Stack ret_local_ptr.addr ret_sz ret_al ∗
+      alloc_alive (T := T) ret_id .Stack ret_sz (.own 1) ∗
+      place_pts T pc.env { ptr := ret_local_ptr.widen none, aligned := true } (.own 1) ret_val callee_ty ∗
+      listSep (local_slot_res T pc.env fr.func) (pref ++ suff) ∗
+      place_pts_uninit T pc.env { ptr := caller_ret_ptr.widen none, aligned := true } (.own 1) callee_ty ∗
+      (D -∗
+        place_pts T pc.env { ptr := caller_ret_ptr.widen none, aligned := true } (.own 1) ret_val callee_ty -∗
+        LStructWP κ γt γf TermPost tid F PolyStructuredExits.empty LStructPost.empty
+          { stack := callers ++ [caller_fr.jumpToBlock nb], state := .Enabled, unwind_payloads := up }) ⊢@{IProp GF}
+      threadWP pc.env TermPost tid th := by
+  intro th
+  have hat : ThreadAtBlock mfn 0 th :=
+    ⟨callers ++ [caller_fr], fr, up, by simp [th, List.append_assoc], hfunc, hnb, hns⟩
+  have hlookup : lookupBlock? smokeRetPolyFun.blocks 0 =
+      some { statements := [.Validate (.Local 1) false, .StorageDead 1],
+             terminator := .Return, kind := .Regular } := rfl
+  iintro ⟨Hframe, Hpool, HD, Hinfo, Halive, Hret_pts, Hother, Hdst, Hcont⟩
+  iapply (LStructWP_empty_adequacy κ γt γf TermPost tid (F := F) LStructPost.empty th)
+  isplitl [HD Hinfo Halive Hret_pts Hother Hdst Hcont]
+  · iapply (lstruct_ret hwide κ γt γf TermPost tid hstd hlookup PolyStructuredExits.empty
+      LStructPost.empty th hat)
+    iintro %mbb %⟨hblk, hrel, _⟩
+    rw [hmbb] at hblk
+    cases hblk
+    iapply (LStmtsWP_poly_step κ γt γf TermPost tid F tbl mfn 0
+      (.Validate (.Local 1) false) [.StorageDead 1]
+      [.StorageDead ⟨mkName 1⟩] 0 th _ hrel)
+    isplit
+    · iintro %ms %mRest %⟨heq, hst, _⟩
+      cases heq
+      cases hst
+    · iintro %lid %lty %⟨_, _, _, hrel1⟩
+      iapply (LStmtsWP_poly_step_cons κ γt γf TermPost tid F tbl mfn 0
+        (.StorageDead 1) [] [.StorageDead ⟨mkName 1⟩] 0 th _ hrel1 (fun _ h => by cases h))
+      iintro %ms %mRest %⟨heq, hst, hrel2⟩
+      cases heq
+      inext
+      iapply (LStmtWP_wand κ γt γf (threadWP pc.env TermPost) NoErrPost tid
+        (Φ := fun th1 => iprop(⌜th1 = th⌝))) $$ [HD Hinfo Halive Hret_pts Hother Hdst Hcont] []
+      · iintro %th1 %hth1
+        subst th1
+        iexists (callers ++ [caller_fr]), fr, up
+        isplitr
+        · ipureintro; exact ⟨by simp [th, List.append_assoc], hfunc, hnb, hns⟩
+        · iapply (LStmtsWP_poly_nil κ γt γf TermPost tid F tbl mfn 0 [] 1 _ _ hrel2)
+          iexists callers, caller_fr, { fr with next_stmt := (0 : Int) + 1 }, up, nb, ub,
+            caller_ret_ptr, ret_local_ptr, callee_ty, ret_val, pref, suff, D
+          isplitr
+          · ipureintro
+            refine ⟨by simp [List.append_assoc], hfunc, hnb, rfl, hpop, hretTy, hloc, hent, hwf, hDeref⟩
+          · isplitl [HD]; · iexact HD
+            isplitl [Hinfo Halive]
+            · iexists ret_id, ret_sz, ret_al
+              isplitr; · ipureintro; exact ⟨hprov, hlay_ret⟩
+              iframe Hinfo Halive
+            isplitl [Hret_pts]; · iexact Hret_pts
+            isplitl [Hother]; · iexact Hother
+            isplitl [Hdst]; · iexact Hdst
+            iexact Hcont
+      · iapply (lstmt_poly_storageDead_none κ γt γf (threadWP pc.env TermPost) NoErrPost tid
+          th (callers ++ [caller_fr]) fr 1 ty1 sz1 al1 hst (by simp [th, List.append_assoc])
+          hfty1 hlay1 hloc1)
+        itrivial
+  · iframe Hframe Hpool
 
-/-- Kernel-checked translation-validator corollary using `checkLowersToFun_sound`:
-    a `decide`-validated `LowerCert` bridges directly to `threadWP`. -/
-theorem checkLowersToFun_to_threadWP (dec : DecLoweringOracle)
-    (κ : InstCtx T GF pc sem) (γt : LLBCThreadId) (γf : GName)
+/-- Smoke test (b): 2-block loop validated with `decide` via `checkPolyStructured_to_LStructWP`
+    and verified with `lstruct_loop` + `lstruct_switch` + `lstruct_brk` + `lstruct_empty_at`. -/
+example (κ : InstCtx T GF pc sem) (γt : LLBCThreadId) (γf : GName)
     (TermPost : TerminationInfo → IProp GF)
     (tid : ThreadId) {F : CoPset}
-    {tbl : MonoTables} {fd : LLBCFunDecl} {pf : PolyFunction} {mfn : Function}
-    (hfun : FunInst T pc.bundle pc.env.prog tbl pf κ.monoEnv mfn)
-    (hsop : pf.specialOp? = none) (hprom : pf.promotedLocals = [])
-    (hcik : pf.constInitKind = .None)
-    (cert : LowerCert)
-    (hcheck : checkLowersToFun dec fd pf cert = true)
+    {tbl : MonoTables} {mfn : Function}
+    (hfun : FunInst T pc.bundle pc.env.prog tbl smokeLoopPolyFun κ.monoEnv mfn)
     (post : LStructPost T GF)
-    (callers : SpecList (StackFrame (BasicMem T))) (fr : StackFrame (BasicMem T))
+    (id : AllocId) (ba : Int) (ty : Ty) (sz : Size) (al : Align)
+    (hwf : ty.Wf T pc.env.prog) (hno : ty.hasNoSafePtrs = true)
+    (callers : SpecList (StackFrame (BasicMem T)))
+    (fr : StackFrame (BasicMem T))
     (up : SpecList (ThinPointer (BasicProvenance Unit)))
-    (hfunc : fr.func = mfn) (hstart : fr.next_block = mfn.start) (hstmt : fr.next_stmt = 0)
-    (P : IProp GF)
-    (hbody : StandardFunInst T pc.bundle pc.env.prog tbl pf κ.monoEnv mfn →
-      PolyStructured pf.blocks 0 PolyStructuredExits.empty →
-      ThreadAtBlock mfn 0 { stack := callers ++ [fr], state := .Enabled, unwind_payloads := up } →
-      P ⊢@{IProp GF}
-        LStructWP κ γt γf TermPost tid F PolyStructuredExits.empty post
-          { stack := callers ++ [fr], state := .Enabled, unwind_payloads := up }) :
-    P ∗ LLBCFrame κ γt γf ∗ NaPool γt F ⊢@{IProp GF}
-      threadWP pc.env TermPost tid
-        { stack := callers ++ [fr], state := .Enabled, unwind_payloads := up } :=
-  lowersToFun_to_threadWP κ γt γf TermPost tid hfun hsop hprom hcik
-    (checkLowersToFun_sound dec fd pf cert hcheck)
-    post callers fr up hfunc hstart hstmt P hbody
+    (v0 : Int)
+    (hfunc : fr.func = mfn) (hnb : fr.next_block = bbNameOfNat 0) (hns : fr.next_stmt = 0) :
+    let th : Thread (BasicMem T) :=
+      { stack := callers ++ [fr], state := .Enabled, unwind_payloads := up }
+    localPlace T fr 0 id ba ty sz al ∗
+      live_place_pts T pc.env (stackPlace id ba) .discard (.Int v0) ty ∗
+      □ (∀ th_end, ⌜ThreadAtBlock mfn 2 th_end⌝ -∗ post.normal th_end) ⊢@{IProp GF}
+      LStructWP κ γt γf TermPost tid F (PolyStructuredExits.empty.withNormal (some 2)) post th := by
+  intro th
+  let Inv : Thread (BasicMem T) → IProp GF := fun th' =>
+    iprop(∃ (c' : SpecList (StackFrame (BasicMem T))) (fr' : StackFrame (BasicMem T))
+        (up' : SpecList (ThinPointer (BasicProvenance Unit))) (v : Int),
+      ⌜th' = { stack := c' ++ [fr'], state := .Enabled, unwind_payloads := up' } ∧
+        fr'.func = mfn ∧ fr'.next_block = bbNameOfNat 0 ∧ fr'.next_stmt = 0⌝ ∗
+      localPlace T fr' 0 id ba ty sz al ∗
+      live_place_pts T pc.env (stackPlace id ba) .discard (.Int v) ty)
+  refine checkPolyStructured_to_LStructWP κ γt γf TermPost tid hfun rfl rfl rfl
+    (entry := 0) smokeLoopCert (by decide) post th _ ?_
+  intro hstd _
+  have hlookup0 : lookupBlock? smokeLoopPolyFun.blocks 0 =
+      some { statements := [], terminator := .Switch (.Load (.Local 0)) [(1, 1)] 0,
+             kind := .Regular } := rfl
+  have hlookup1 : lookupBlock? smokeLoopPolyFun.blocks 1 =
+      some { statements := [], terminator := .Goto 2, kind := .Regular } := rfl
+  have hcur0 : th.curBlock? = some (bbNameOfNat 0) := by
+    rw [Thread.curBlock?_append_singleton, hnb]
+  iintro ⟨#Hloc0, #Hlive0, #Hpost⟩
+  iapply (lstruct_loop κ γt γf TermPost tid (F := F) (PolyStructuredExits.empty.withNormal (some 2))
+    post 0 2 (fun _ h => Option.some.inj h) Inv)
+  · imodintro
+    iintro %th_cur _ ⟨%c', %fr', %up', %v, %⟨hth', hfunc', hnb', hns'⟩, #Hloc', #Hlive'⟩ %cont Hback
+    have hat0 : ThreadAtBlock mfn 0 th_cur := ⟨c', fr', up', hth', hfunc', hnb', hns'⟩
+    have hjmp0 : th_cur.jumpToBlock (bbNameOfNat 0) = .ret th_cur := by
+      subst th_cur
+      rw [Thread.jumpToBlock_append_singleton]
+      congr 1; congr 1; congr 1
+      cases fr'; simp only [StackFrame.jumpToBlock] at *; subst hnb' hns'; rfl
+    have hcur_eq : th_cur.curBlock? = some (bbNameOfNat 0) := hat0.curBlock?
+    ihave Hcont_loop := Hback $$ %th_cur [] []
+    · ipureintro; exact hcur_eq
+    · iexists c', fr', up', v
+      isplitr; · ipureintro; exact ⟨hth', hfunc', hnb', hns'⟩
+      iframe Hloc' Hlive'
+    iapply (lstruct_switch κ γt γf TermPost tid hstd hlookup0
+      ((PolyStructuredExits.empty.withNormal (some 2)).enterLoop 2 0)
+      (LStructPost.enterLoopOpt (PolyStructuredExits.empty.withNormal (some 2)) post cont)
+      th_cur hat0)
+    iintro %mbb %mScrut %cmap %⟨_, hrel, hval, hcmap, _⟩
+    iapply (LStmtsWP_poly_nil κ γt γf TermPost tid F tbl mfn 0 mbb.statements 0 th_cur _ hrel)
+    cases hval with
+    | load _ _ hpi =>
+      cases hpi
+      inext
+      have hcur_fr : th_cur.curFrame = .ret fr' := by
+        rw [hth']; exact Thread.curFrame_append_singleton c' fr' .Enabled up'
+      ihave Hval := lval_load_local_noSafePtrs_live κ γt γf (threadWP pc.env TermPost) NoErrPost
+        tid th_cur fr' 0 id ba ty sz al .discard (.Int v) hcur_fr hwf hno $$ Hloc' Hlive'
+      iapply (LValWP_wand κ γt γf (threadWP pc.env TermPost) NoErrPost tid) $$ [Hcont_loop] Hval
+      iintro %val %_ ⟨⟨%hv, _⟩, _⟩
+      subst val
+      iexists v
+      isplitr; · ipureintro; rfl
+      by_cases hv1 : v = 1
+      · subst hv1
+        ileft
+        let th1 : Thread (BasicMem T) :=
+          { stack := c' ++ [fr'.jumpToBlock (bbNameOfNat 1)],
+            state := .Enabled, unwind_payloads := up' }
+        have hjmp1 : th_cur.jumpToBlock (bbNameOfNat 1) = .ret th1 := by
+          rw [hth', Thread.jumpToBlock_append_singleton]
+        have hat1 : ThreadAtBlock mfn 1 th1 :=
+          ⟨c', fr'.jumpToBlock (bbNameOfNat 1), up', rfl, hfunc', rfl, rfl⟩
+        have hget1 : cmap.get 1 = some (bbNameOfNat 1) := by
+          rw [hcmap]
+          refine switchCmap_get_unique [(1, 1)] 1 1 (List.mem_cons_self ..) ?_
+          intro b hb
+          rcases List.mem_cons.mp hb with h | h
+          · exact (Prod.mk.inj h).2
+          · cases h
+        iexists 1, th1
+        isplitr
+        · ipureintro; exact ⟨List.mem_cons_self .., hget1, hjmp1, hat1⟩
+        · iapply (lstruct_brk κ γt γf TermPost tid hstd hlookup1
+            ((PolyStructuredExits.empty.withNormal (some 2)).enterLoop 2 0)
+            (LStructPost.enterLoopOpt (PolyStructuredExits.empty.withNormal (some 2)) post cont)
+            (depth := 0) rfl _ hat1)
+          iintro %mbb1 %⟨_, hrel1, _⟩
+          iapply (LStmtsWP_poly_nil κ γt γf TermPost tid F tbl mfn 1 mbb1.statements 0 _ _ hrel1)
+          inext
+          iintro %th_exit %⟨_, hat2⟩
+          dsimp only [LStructPost.enterLoopOpt, LStructPost.brkAt, List.getElem?_cons_zero]
+          iapply Hpost
+          ipureintro; exact hat2
+      · iright
+        have hnot : ∀ tgt, (v, tgt) ∉ ([(1, 1)] : List (Int × Nat)) := by
+          intro tgt hmem
+          rcases List.mem_cons.mp hmem with h | h
+          · exact hv1 (Prod.mk.inj h).1
+          · cases h
+        have hnone : cmap.get v = none := by
+          rw [hcmap]
+          rcases switchCmap_get_cases_or_none [(1, 1)] v with ⟨b, hb, _⟩ | ⟨_, hnone⟩
+          · exact absurd hb (hnot b)
+          · exact hnone
+        iexists th_cur
+        isplitr
+        · ipureintro; exact ⟨hnot, hnone, hjmp0, hat0⟩
+        · iapply (lstruct_empty_at κ γt γf TermPost tid
+            ((PolyStructuredExits.empty.withNormal (some 2)).enterLoop 2 0)
+            (LStructPost.enterLoopOpt (PolyStructuredExits.empty.withNormal (some 2)) post cont)
+            mfn 0 th_cur rfl hat0)
+          iexact Hcont_loop
+  · ipureintro; exact hcur0
+  · iexists callers, fr, up, v0
+    isplitr; · ipureintro; exact ⟨rfl, hfunc, hnb, hns⟩
+    iframe Hloc0 Hlive0
 
-end LoweringAndValidatorBridge
+/-- Smoke test (c): 2-block diverging loop validated with `decide` via
+    `checkPolyStructured_to_LStructWP` and verified with `lstruct_loop` + `lstruct_seq_at` +
+    `lstruct_stmts` + `lstruct_cont`. -/
+example (κ : InstCtx T GF pc sem) (γt : LLBCThreadId) (γf : GName)
+    (TermPost : TerminationInfo → IProp GF)
+    (tid : ThreadId) {F : CoPset}
+    {tbl : MonoTables} {mfn : Function}
+    (hfun : FunInst T pc.bundle pc.env.prog tbl smokeContLoopPolyFun κ.monoEnv mfn)
+    (post : LStructPost T GF)
+    (th : Thread (BasicMem T)) (hat0 : ThreadAtBlock mfn 0 th) :
+    (emp : IProp GF) ⊢@{IProp GF}
+      LStructWP κ γt γf TermPost tid F PolyStructuredExits.empty post th := by
+  refine checkPolyStructured_to_LStructWP κ γt γf TermPost tid hfun rfl rfl rfl
+    (entry := 0) smokeContLoopCert (by decide) post th _ ?_
+  intro hstd _
+  have hlookup0 : lookupBlock? smokeContLoopPolyFun.blocks 0 =
+      some { statements := [], terminator := .Goto 1, kind := .Regular } := rfl
+  have hlookup1 : lookupBlock? smokeContLoopPolyFun.blocks 1 =
+      some { statements := [], terminator := .Goto 0, kind := .Regular } := rfl
+  let Inv : Thread (BasicMem T) → IProp GF := fun th' => iprop(⌜ThreadAtBlock mfn 0 th'⌝)
+  iintro _
+  iapply (lstruct_loop κ γt γf TermPost tid (F := F) PolyStructuredExits.empty post 0 99
+    (fun _ h => by cases h) Inv)
+  · imodintro
+    iintro %th0 _ %hat0' %cont Hback
+    let loopExits := PolyStructuredExits.empty.enterLoop 99 0
+    let loopPost := LStructPost.enterLoopOpt PolyStructuredExits.empty post cont
+    iapply (lstruct_seq_at κ γt γf TermPost tid loopExits loopPost mfn 1 (fun _ => iprop(emp)) th0)
+    isplitr
+    · iapply (lstruct_stmts κ γt γf TermPost tid hstd hlookup0 (loopExits.withNormal (some 1))
+        (loopPost.withNormal (fun th' => iprop(⌜ThreadAtBlock mfn 1 th'⌝ ∗ emp))) rfl th0 hat0')
+      iintro %mbb0 %⟨_, hrel0, _⟩
+      iapply (LStmtsWP_poly_nil κ γt γf TermPost tid F tbl mfn 0 mbb0.statements 0 th0 _ hrel0)
+      inext
+      iintro %th1 %⟨_, hat1⟩
+      isplitr
+      · ipureintro; exact hat1
+      · itrivial
+    · iintro %th1 %hat1 _
+      iapply (lstruct_cont κ γt γf TermPost tid hstd hlookup1 loopExits loopPost (depth := 0) rfl th1 hat1)
+      iintro %mbb1 %⟨_, hrel1, _⟩
+      iapply (LStmtsWP_poly_nil κ γt γf TermPost tid F tbl mfn 1 mbb1.statements 0 th1 _ hrel1)
+      rcases hat1 with ⟨c1, fr1, up1, rfl, hfunc1, _, _⟩
+      let th0_next : Thread (BasicMem T) :=
+        { stack := c1 ++ [fr1.jumpToBlock (bbNameOfNat 0)],
+          state := .Enabled, unwind_payloads := up1 }
+      have hjmp0 : ({ stack := c1 ++ [fr1], state := .Enabled, unwind_payloads := up1 } :
+          Thread (BasicMem T)).jumpToBlock (bbNameOfNat 0) = .ret th0_next := by
+        rw [Thread.jumpToBlock_append_singleton]
+      have hat0_next : ThreadAtBlock mfn 0 th0_next :=
+        ⟨c1, fr1.jumpToBlock (bbNameOfNat 0), up1, rfl, hfunc1, rfl, rfl⟩
+      ihave Hcont0 := Hback $$ %th0_next [] []
+      · ipureintro; exact hat0_next.curBlock?
+      · ipureintro; exact hat0_next
+      inext
+      iintro %th0' %⟨hjmp', _⟩
+      rw [hjmp0] at hjmp'
+      cases hjmp'
+      dsimp only [loopPost, LStructPost.enterLoopOpt, LStructPost.contAt, List.getElem?_cons_zero]
+      iexact Hcont0
+  · ipureintro; exact hat0.curBlock?
+  · ipureintro; exact hat0
+
+end SmokeTests
 
 end LLBC

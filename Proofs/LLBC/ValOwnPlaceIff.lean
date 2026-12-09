@@ -34,10 +34,6 @@ private theorem match_clean_val_noAddr (v : LLBCVal)
      | some P => P | none => D) = D := by
   cases v <;> simp_all
 
-omit [InvGS_gen hlc GF] [BasicMemGS T GF] [LLBCBaseGS GF] [Target T] in
-private theorem hne_of_hasNoBot {v : LLBCVal} (hbot : v.hasNoBot = true) : v ≠ .bot := by
-  intro h; subst h; simp at hbot
-
 local macro "clean_outer_loan" hno:ident hbot:ident : tactic =>
   `(tactic| (
     split
@@ -50,32 +46,56 @@ local macro "clean_outer_loan" hno:ident hbot:ident : tactic =>
     try dsimp only))
 
 omit [InvGS_gen hlc GF] [BasicMemGS T GF] [LLBCBaseGS GF] [Target T] in
-private theorem outerLoanPlace?_eq_none_laws (v : LLBCVal) (hne : v ≠ .bot)
-    (hno : v.hasOuterLoan = false) (fBot : Option (IProp GF)) (fMut fShr : Loan → Option (IProp GF)) :
-    (match v with | .bot => fBot | .loanMut ℓ => fMut ℓ | .loanShr ℓ _ => fShr ℓ | _ => none) =
-      none := by
-  cases v with
-  | bot => exact absurd rfl hne
-  | loanMut _ => simp [LLBCVal.hasOuterLoan] at hno
-  | loanShr _ _ => simp [LLBCVal.hasOuterLoan] at hno
-  | _ => rfl
-
-omit [InvGS_gen hlc GF] [BasicMemGS T GF] [LLBCBaseGS GF] [Target T] in
-private theorem outerLoanNoAddr?_eq_none_laws (v : LLBCVal) (hne : v ≠ .bot)
-    (hno : v.hasOuterLoan = false) (P : IProp GF) :
-    (match v with | .bot | .loanMut _ | .loanShr _ _ => some P | _ => none) = none := by
-  cases v with
-  | bot => exact absurd rfl hne
-  | loanMut _ => simp [LLBCVal.hasOuterLoan] at hno
-  | loanShr _ _ => simp [LLBCVal.hasOuterLoan] at hno
-  | _ => rfl
-
-omit [InvGS_gen hlc GF] [BasicMemGS T GF] [LLBCBaseGS GF] [Target T] in
 private theorem except_bind_ok_laws {ε α β : Type _} {x : Except ε α} {f : α → Except ε β} {b : β}
     (h : (x >>= f) = .ok b) : ∃ a, x = .ok a ∧ f a = .ok b := by
   cases hx : x with
   | error e => simp [hx, bind, Except.bind] at h
   | ok a => simp [hx, bind, Except.bind] at h; exact ⟨a, rfl, h⟩
+
+omit [InvGS_gen hlc GF] [BasicMemGS T GF] [LLBCBaseGS GF] [Target T] in
+private theorem except_ite_throw_ok_laws {α : Type _} {c : Bool} {msg : String}
+    {k : Except String α} {v : α}
+    (h : (if c = true then do let _ ← (throw msg : Except String Unit); k else k) = .ok v) : k = .ok v := by
+  cases hc : c
+  · simp only [hc, Bool.false_eq_true, ↓reduceIte] at h; exact h
+  · simp [hc, bind, Except.bind, throw, throwThe, MonadExceptOf.throw] at h
+
+private theorem forIn_zipIdx_resolvePoly_strip_err
+    {env : MonoEnv} (adt : PolyAdtDecl) (allowPo needSelfTrees needNiche : Bool)
+    (errHandler : String → List ResolvedTy → Except String (ForInStep (List ResolvedTy)))
+    (herr : ∀ e acc, ∃ e', errHandler e acc = .error e') :
+    ∀ (xs : List (PolyTyId × Nat)) (acc res : List ResolvedTy),
+      (forIn xs acc fun (t, idx) acc =>
+        match MiniRust.Poly.resolvePoly? T pc.bundle env t
+            (allowPo || !adtUsesTypeVarByValue pc.bundle adt idx) 63
+            (needSelfTrees && pc.bundle.hasPointeeOnly &&
+              adtUsesTypeVarByValue pc.bundle adt idx (includeZeroArray := true)) needNiche with
+        | .ok r => (Pure.pure r : Except String ResolvedTy) >>= fun v =>
+            Pure.pure (ForInStep.yield (acc ++ [v]))
+        | .error err => errHandler err acc) = Except.ok res →
+      (forIn xs acc fun (t, idx) acc => do
+        let rArg ← MiniRust.Poly.resolvePoly? T pc.bundle env t
+          (allowPo || !adtUsesTypeVarByValue pc.bundle adt idx) 63
+          (needSelfTrees && pc.bundle.hasPointeeOnly &&
+            adtUsesTypeVarByValue pc.bundle adt idx (includeZeroArray := true)) needNiche
+        return ForInStep.yield (acc ++ [rArg])) = Except.ok res
+  | [], acc, res, hfor => by
+    simp only [List.forIn_nil, Pure.pure, Except.pure, Except.ok.injEq] at hfor ⊢
+    exact hfor
+  | (t, idx) :: xs, acc, res, hfor => by
+    simp only [List.forIn_cons, bind, Except.bind, Pure.pure, Except.pure] at hfor ⊢
+    cases hr : MiniRust.Poly.resolvePoly? T pc.bundle env t
+        (allowPo || !adtUsesTypeVarByValue pc.bundle adt idx) 63
+        (needSelfTrees && pc.bundle.hasPointeeOnly &&
+          adtUsesTypeVarByValue pc.bundle adt idx (includeZeroArray := true)) needNiche with
+    | error err =>
+      simp only [hr] at hfor
+      obtain ⟨e', he'⟩ := herr err acc
+      simp only [he'] at hfor
+      cases hfor
+    | ok r1 =>
+      simp only [hr] at hfor ⊢
+      exact forIn_zipIdx_resolvePoly_strip_err adt allowPo needSelfTrees needNiche errHandler herr xs (acc ++ [r1]) res hfor
 
 private theorem forIn_zipIdx_to_resolveList_laws
     (hFuel : BundleFuelStable T pc.bundle)
@@ -84,14 +104,20 @@ private theorem forIn_zipIdx_to_resolveList_laws
     {rTys : List ResolvedTy} {rTrs : List ResolvedTraitRef}
     (hlist : TyApp.resolveList? T pc κ tyApps true 64 = .ok rTys)
     (htrs : TyApp.resolveTraitArgs? T pc κ trArgs = .ok rTrs)
-    (adt : PolyAdtDecl) :
+    (adt : PolyAdtDecl) (needSelfTrees : Bool) :
     ∀ (xs : List PolyTyId) (off : Nat) (acc res : List ResolvedTy),
       (forIn (xs.zipIdx off) acc fun (t, idx) acc => do
-        let argPo := false || !adtUsesTypeVarByValue pc.bundle adt idx
-        return ForInStep.yield (acc ++ [← MiniRust.Poly.resolvePoly? T pc.bundle
-          { tyArgs := rTys, constArgs := cArgs, traitArgs := rTrs } t argPo 63])) = .ok res →
+        let rArg ← MiniRust.Poly.resolvePoly? T pc.bundle
+          { tyArgs := rTys, constArgs := cArgs, traitArgs := rTrs } t
+          (false || !adtUsesTypeVarByValue pc.bundle adt idx) 63
+          (needSelfTrees && pc.bundle.hasPointeeOnly &&
+            adtUsesTypeVarByValue pc.bundle adt idx (includeZeroArray := true)) true
+        return ForInStep.yield (acc ++ [rArg])) = Except.ok res →
       ∃ ys, res = acc ++ ys ∧
-        TyApp.resolveList? T pc κ (xs.map (fun tid => TyApp.poly tid tyApps cArgs trArgs)) true 64 = .ok ys
+        TyApp.resolveList? T pc κ ((xs.zipIdx off).map (fun (tid, idx) =>
+          let nst := needSelfTrees && pc.bundle.hasPointeeOnly &&
+            adtUsesTypeVarByValue pc.bundle adt idx (includeZeroArray := true)
+          TyApp.polyWith nst tid tyApps cArgs trArgs)) true 64 = .ok ys
   | [], _off, acc, res, hfor => by
     simp only [List.zipIdx] at hfor
     have : acc = res := by simpa [Pure.pure, Except.pure] using hfor
@@ -100,59 +126,30 @@ private theorem forIn_zipIdx_to_resolveList_laws
     simp only [List.zipIdx_cons, List.forIn_cons, bind, Except.bind, Pure.pure, Except.pure] at hfor
     cases hr1 : MiniRust.Poly.resolvePoly? T pc.bundle
         { tyArgs := rTys, constArgs := cArgs, traitArgs := rTrs } t
-        (false || !adtUsesTypeVarByValue pc.bundle adt off) 63 with
-    | error _ => simp only [hr1] at hfor; contradiction
+        (false || !adtUsesTypeVarByValue pc.bundle adt off) 63
+        (needSelfTrees && pc.bundle.hasPointeeOnly &&
+          adtUsesTypeVarByValue pc.bundle adt off (includeZeroArray := true)) true with
+    | error err => simp only [hr1] at hfor; cases hfor
     | ok r1 =>
       simp only [hr1] at hfor
-      have hr1_po := resolvePoly?_allowPo_mono 63
+      have hr1_po := resolvePoly?_allowPo_mono_gen 63
         { tyArgs := rTys, constArgs := cArgs, traitArgs := rTrs } t
-        (false || !adtUsesTypeVarByValue pc.bundle adt off) r1 hr1
+        (false || !adtUsesTypeVarByValue pc.bundle adt off)
+        (needSelfTrees && pc.bundle.hasPointeeOnly &&
+          adtUsesTypeVarByValue pc.bundle adt off (includeZeroArray := true)) true r1 hr1
       have hr1_64 := hFuel.up63 hr1_po
-      have hhead : TyApp.resolve? T pc κ (.poly t tyApps cArgs trArgs) true 64 = .ok r1 := by
-        unfold TyApp.resolve?; rw [hlist]; dsimp only [bind, Except.bind]; rw [htrs]; exact hr1_64
-      obtain ⟨ys, hres, htail⟩ := forIn_zipIdx_to_resolveList_laws hFuel κ hlist htrs adt xs (off + 1) (acc ++ [r1]) res hfor
+      have hhead : TyApp.resolve? T pc κ
+          (TyApp.polyWith (needSelfTrees && pc.bundle.hasPointeeOnly &&
+            adtUsesTypeVarByValue pc.bundle adt off (includeZeroArray := true))
+            t tyApps cArgs trArgs) true 64 = .ok r1 := by
+        rw [TyApp.resolve?_polyWith pc κ _ t tyApps cArgs trArgs true 64, hlist]
+        dsimp only [bind, Except.bind]; rw [htrs]; exact hr1_64
+      obtain ⟨ys, hres, htail⟩ :=
+        forIn_zipIdx_to_resolveList_laws hFuel κ hlist htrs adt needSelfTrees xs (off + 1) (acc ++ [r1]) res hfor
       refine ⟨r1 :: ys, ?_, ?_⟩
       · simp [hres, List.append_assoc]
-      · simp only [List.map_cons, TyApp.resolveList?, bind, Except.bind, Pure.pure, Except.pure]
+      · simp only [List.zipIdx_cons, List.map_cons, TyApp.resolveList?, bind, Except.bind, Pure.pure, Except.pure]
         rw [hhead, htail]
-
-omit [InvGS_gen hlc GF] [BasicMemGS T GF] [LLBCBaseGS GF] in
-private theorem forIn_resolveTraitRef_wf_laws
-    (env : MonoEnv) (henv : LLBC.Poly.MonoEnvWf T pc.env.prog env) :
-    ∀ (trArgs : List TraitRefId) (acc res : List ResolvedTraitRef),
-      (∀ tr ∈ acc, LLBC.Poly.ResolvedTraitRefWf T pc.env.prog tr) →
-      (forIn trArgs acc fun tr acc => do
-        return ForInStep.yield (acc ++ [← resolveTraitRef? T pc.bundle env tr 63])) = .ok res →
-      ∀ tr ∈ res, LLBC.Poly.ResolvedTraitRefWf T pc.env.prog tr
-  | [], acc, res, hacc, hfor => by
-    simp only [List.forIn_nil, Pure.pure, Except.pure, Except.ok.injEq] at hfor
-    subst hfor; exact hacc
-  | tr :: trs, acc, res, hacc, hfor => by
-    simp only [List.forIn_cons, bind, Except.bind, Pure.pure, Except.pure] at hfor
-    cases hr : resolveTraitRef? T pc.bundle env tr 63 with
-    | error _ => simp only [hr] at hfor; contradiction
-    | ok r =>
-      simp only [hr] at hfor
-      refine forIn_resolveTraitRef_wf_laws env henv trs (acc ++ [r]) res ?_ hfor
-      intro x hx
-      simp only [List.mem_append, List.mem_singleton] at hx
-      rcases hx with hx | rfl
-      · exact hacc x hx
-      · exact LLBC.Poly.resolveTraitRef?_wf pc.oracleValid pc.polyTysWf henv hr
-
-omit [InvGS_gen hlc GF] [BasicMemGS T GF] [LLBCBaseGS GF] in
-private theorem resolveConstsAndTraitsLocal_traitsWf
-    (env : MonoEnv) (henv : LLBC.Poly.MonoEnvWf T pc.env.prog env)
-    (cArgs : List PolyConst) (trArgs : List TraitRefId)
-    (mConsts : List Int) (rTraits : List ResolvedTraitRef)
-    (h : resolveConstsAndTraitsLocal T pc.bundle env cArgs trArgs 63 = .ok (mConsts, rTraits)) :
-    ∀ tr ∈ rTraits, LLBC.Poly.ResolvedTraitRefWf T pc.env.prog tr := by
-  unfold resolveConstsAndTraitsLocal resolveConstsAndTraits at h
-  obtain ⟨_, _, hrest⟩ := except_bind_ok_laws h
-  obtain ⟨rt, hfor, hret⟩ := except_bind_ok_laws hrest
-  simp only [Pure.pure, Except.pure, Except.ok.injEq, Prod.mk.injEq] at hret
-  rw [← hret.2]
-  exact forIn_resolveTraitRef_wf_laws env henv trArgs [] rt (fun _ hx => by cases hx) hfor
 
 omit [InvGS_gen hlc GF] [BasicMemGS T GF] [LLBCBaseGS GF] in
 private theorem forIn_resolveTraitRef_length_laws
@@ -190,27 +187,43 @@ private theorem resolveConstsAndTraitsLocal_length
 
 omit [InvGS_gen hlc GF] [BasicMemGS T GF] [LLBCBaseGS GF] in
 private theorem resolvePoly?_adt_entry_direct
-    {env : MonoEnv} {id : PolyTyId} {declId : Nat} {tArgs : List PolyTyId}
+    {env : MonoEnv} (henv_nc : LLBC.Poly.MonoEnvAll (fun r => r.isCycleStub = false) env)
+    {id : PolyTyId} {declId : Nat} {tArgs : List PolyTyId}
     {cArgs' : List PolyConst} {trArgs' : List TraitRefId} {adt : PolyAdtDecl} {rty : ResolvedTy}
+    (needSelfTrees : Bool)
     (hget : getPolyTy? pc.bundle id = .ok (.Adt declId tArgs cArgs' trArgs'))
     (hadt : findAdt? pc.bundle declId = .ok adt)
     (hnotAlias : ∀ inner, adt.kind ≠ .Alias inner)
-    (hpoly : MiniRust.Poly.resolvePoly? T pc.bundle env id false 64 = .ok rty) :
+    (hpoly : MiniRust.Poly.resolvePoly? T pc.bundle env id false 64 needSelfTrees true = .ok rty) :
     ∃ (rTys63 : List ResolvedTy) (mConsts63 : List Int) (rTraits63 : List ResolvedTraitRef)
       (entry : OracleEntry) (spec : AdtReprSpec),
       (forIn tArgs.zipIdx ([] : List ResolvedTy) fun (t, idx) acc => do
-        let argPo := false || !adtUsesTypeVarByValue pc.bundle adt idx
-        return ForInStep.yield (acc ++ [← MiniRust.Poly.resolvePoly? T pc.bundle env t argPo 63])) = .ok rTys63 ∧
+        let rArg ← MiniRust.Poly.resolvePoly? T pc.bundle env t
+          (false || !adtUsesTypeVarByValue pc.bundle adt idx) 63
+          (needSelfTrees && pc.bundle.hasPointeeOnly &&
+            adtUsesTypeVarByValue pc.bundle adt idx (includeZeroArray := true)) true
+        return ForInStep.yield (acc ++ [rArg])) = Except.ok rTys63 ∧
+      (∀ r ∈ rTys63, r.isCycleStub = false) ∧
       resolveConstsAndTraitsLocal T pc.bundle env cArgs' trArgs' 63 = .ok (mConsts63, rTraits63) ∧
       entry ∈ pc.bundle.oracle.entries ∧
       entry.matchesKeyDestructCompat declId (rTys63.map (·.ty)) mConsts63 (rTys63.map (·.pointee))
-        rTraits63 (rTys63.map (·.isPointeeOnly)) = true ∧
+        rTraits63 (rTys63.map (·.isPointeeOnly))
+        (normNicheTrees (rTys63.map (·.nicheTree)))
+        (normDynAssocs (rTys63.map (·.dynAssocs)))
+        (normDynAssocArgKeysList (rTys63.map (·.dynAssocArgKeys)))
+        (rTys63.map (·.dynAssocValKeys)) (rTys63.map (·.nominalKey))
+        (normRawMarkers (rTys63.map ResolvedTy.rawMarkersOpt)) = true ∧
       entry.declId = declId ∧
       entry.pointeeOnly = false ∧
       entry.pointeeInfo = some rty.pointee ∧
       entry.monoTy = rty.ty ∧
-      buildEntrySpec? T pc.bundle entry = .ok (spec, { ty := rty.ty, pointee := rty.pointee }) ∧
-      AdtHasRepr T pc.env.prog spec { ty := rty.ty, pointee := rty.pointee } pc.bundle.cEnumMinBytes := by
+      buildEntrySpec? T pc.bundle entry = .ok (spec,
+        { ty := rty.ty, pointee := rty.pointee,
+          rawUnpin? := entry.rawUnpin?, rawUnsafeUnpin? := entry.rawUnsafeUnpin? }) ∧
+      AdtHasRepr T pc.env.prog spec
+        { ty := rty.ty, pointee := rty.pointee,
+          rawUnpin? := entry.rawUnpin?, rawUnsafeUnpin? := entry.rawUnsafeUnpin? }
+        pc.bundle.cEnumMinBytes := by
   unfold MiniRust.Poly.resolvePoly? at hpoly
   rw [hget] at hpoly
   dsimp only [bind, Except.bind] at hpoly
@@ -220,13 +233,65 @@ private theorem resolvePoly?_adt_entry_direct
   obtain ⟨rTys63, hforT, hrest2⟩ := except_bind_ok_laws hrest1
   obtain ⟨mConsts63, hmC, hrest3⟩ := except_bind_ok_laws hrest2
   obtain ⟨rTraits63, hforTr, hrest4⟩ := except_bind_ok_laws hrest3
+  have hforT' : (forIn tArgs.zipIdx ([] : List ResolvedTy) fun (t, idx) acc => do
+      let rArg ← MiniRust.Poly.resolvePoly? T pc.bundle env t
+        (false || !adtUsesTypeVarByValue pc.bundle adt idx) 63
+        (needSelfTrees && pc.bundle.hasPointeeOnly &&
+          adtUsesTypeVarByValue pc.bundle adt idx (includeZeroArray := true)) true
+      return ForInStep.yield (acc ++ [rArg])) = Except.ok rTys63 := by
+    refine forIn_zipIdx_resolvePoly_strip_err adt false needSelfTrees true _ ?_ tArgs.zipIdx [] rTys63 hforT
+    intro e _acc
+    by_cases hst : e.startsWith "LayoutOracle missing entry"
+    · simp only [hst, ↓reduceIte]
+      split
+      · exact ⟨_, rfl⟩
+      · exact ⟨e, rfl⟩
+    · simp only [hst, Bool.false_eq_true, ↓reduceIte]
+      exact ⟨e, rfl⟩
+  have hrTys_nc : ∀ r ∈ rTys63, r.isCycleStub = false := by
+    have hgen : ∀ (xs : List (PolyTyId × Nat)) (acc res : List ResolvedTy),
+        (∀ r ∈ acc, r.isCycleStub = false) →
+        (forIn xs acc fun (t, idx) acc => do
+          let rArg ← MiniRust.Poly.resolvePoly? T pc.bundle env t
+            (false || !adtUsesTypeVarByValue pc.bundle adt idx) 63
+            (needSelfTrees && pc.bundle.hasPointeeOnly &&
+              adtUsesTypeVarByValue pc.bundle adt idx (includeZeroArray := true)) true
+          return ForInStep.yield (acc ++ [rArg])) = Except.ok res →
+        ∀ r ∈ res, r.isCycleStub = false := by
+      intro xs; induction xs with
+      | nil =>
+        intro acc res hacc hf
+        simp only [List.forIn_nil, Pure.pure, Except.pure, Except.ok.injEq] at hf
+        subst hf; exact hacc
+      | cons p xs ih =>
+        rcases p with ⟨t, idx⟩
+        intro acc res hacc hf
+        simp only [List.forIn_cons, bind, Except.bind, Pure.pure, Except.pure] at hf
+        cases hr1 : MiniRust.Poly.resolvePoly? T pc.bundle env t
+            (false || !adtUsesTypeVarByValue pc.bundle adt idx) 63
+            (needSelfTrees && pc.bundle.hasPointeeOnly &&
+              adtUsesTypeVarByValue pc.bundle adt idx (includeZeroArray := true)) true with
+        | error err => simp only [hr1] at hf; cases hf
+        | ok r1 =>
+          simp only [hr1] at hf
+          refine ih (acc ++ [r1]) res (fun x hx => ?_) hf
+          simp only [List.mem_append, List.mem_singleton] at hx
+          rcases hx with hx | rfl
+          · exact hacc x hx
+          · exact LLBC.Poly.resolvePoly?_isCycleStub_false pc.noCycleStubs henv_nc hr1
+    exact hgen tArgs.zipIdx [] rTys63 (fun _ h => by cases h) hforT'
   have hct : resolveConstsAndTraitsLocal T pc.bundle env cArgs' trArgs' 63 = .ok (mConsts63, rTraits63) := by
     unfold resolveConstsAndTraitsLocal resolveConstsAndTraits
     simp only [bind, Except.bind, Pure.pure, Except.pure] at hmC hforTr ⊢
     rw [hmC]; dsimp only; rw [hforTr]
   have hOracleOk : ∃ entry,
       pc.bundle.oracle.lookup? declId (rTys63.map (·.ty)) mConsts63
-          (rTys63.map (·.pointee)) rTraits63 (rTys63.map (·.isPointeeOnly)) = some entry ∧
+          (rTys63.map (·.pointee)) rTraits63 (rTys63.map (·.isPointeeOnly))
+          (normNicheTrees (rTys63.map (·.nicheTree)))
+          (normDynAssocs (rTys63.map (·.dynAssocs)))
+          (normDynAssocArgKeysList (rTys63.map (·.dynAssocArgKeys)))
+          (rTys63.map (·.dynAssocValKeys)) (rTys63.map (·.nominalKey))
+          (normRawMarkers (rTys63.map ResolvedTy.rawMarkersOpt)) = some entry ∧
         entry.pointeeOnly = false ∧
         entry.pointeeInfo = some rty.pointee ∧
         entry.monoTy = rty.ty := by
@@ -236,11 +301,21 @@ private theorem resolvePoly?_adt_entry_direct
       rw [hk] at hrest4
       dsimp only at hrest4
       cases hlook : pc.bundle.oracle.lookup? declId (rTys63.map (·.ty)) mConsts63
-          (rTys63.map (·.pointee)) rTraits63 (rTys63.map (·.isPointeeOnly)) with
+          (rTys63.map (·.pointee)) rTraits63 (rTys63.map (·.isPointeeOnly))
+          (normNicheTrees (rTys63.map (·.nicheTree)))
+          (normDynAssocs (rTys63.map (·.dynAssocs)))
+          (normDynAssocArgKeysList (rTys63.map (·.dynAssocArgKeys)))
+          (rTys63.map (·.dynAssocValKeys)) (rTys63.map (·.nominalKey))
+          (normRawMarkers (rTys63.map ResolvedTy.rawMarkersOpt)) with
       | none =>
         rw [hlook] at hrest4; dsimp only at hrest4
-        by_cases hunpin : adt.unpinRule == .Unknown <;>
-          simp [hunpin, throw, throwThe, MonadExceptOf.throw] at hrest4
+        by_cases h_unp : ((adt.unpinRule == .Unknown) || (adt.unsafeUnpinRule == .Unknown)) = true
+        · simp [h_unp, throw, throwThe, MonadExceptOf.throw] at hrest4
+        · simp only [h_unp] at hrest4
+          obtain ⟨_, _, hrest5⟩ := except_bind_ok_laws hrest4
+          split at hrest5
+          · cases hrest5
+          · split at hrest5 <;> simp [throw, throwThe, MonadExceptOf.throw] at hrest5
       | some entry =>
         rw [hlook] at hrest4; dsimp only at hrest4
         cases hpo : entry.pointeeOnly with
@@ -251,13 +326,28 @@ private theorem resolvePoly?_adt_entry_direct
           cases hpi : entry.pointeeInfo with
           | none => simp [hpi, throw, throwThe, MonadExceptOf.throw] at hrest4
           | some pi =>
-            simp only [hpi, Pure.pure, Except.pure, Except.ok.injEq] at hrest4
-            exact ⟨entry, rfl, hpo, by rw [← hrest4]; exact hpi, by rw [← hrest4]⟩
+            simp only [hpi, Pure.pure, Except.pure] at hrest4
+            split at hrest4
+            · simp only [Except.ok.injEq] at hrest4
+              exact ⟨entry, rfl, hpo, by rw [← hrest4]; exact hpi, by rw [← hrest4]⟩
+            · split at hrest4
+              · split at hrest4
+                · cases h5 : rTys63.head? <;> simp only [h5, Except.ok.injEq] at hrest4 <;>
+                    exact ⟨entry, rfl, hpo, by rw [← hrest4]; exact hpi, by rw [← hrest4]⟩
+                · first
+                  | (simp only [Except.ok.injEq] at hrest4
+                     exact ⟨entry, rfl, hpo, by rw [← hrest4]; exact hpi, by rw [← hrest4]⟩)
+                  | (obtain ⟨_, _, h5⟩ := except_bind_ok_laws hrest4
+                     simp only [Except.ok.injEq] at h5
+                     exact ⟨entry, rfl, hpo, by rw [← h5]; exact hpi, by rw [← h5]⟩)
+              · simp only [Except.ok.injEq] at hrest4
+                exact ⟨entry, rfl, hpo, by rw [← hrest4]; exact hpi, by rw [← hrest4]⟩
   rcases hOracleOk with ⟨entry, hlook, hpo, hpiEq, htyEq⟩
   have hpi : entry.pointeeInfo = some rty.pointee := hpiEq
   obtain ⟨hmem, hcompat⟩ := LLBC.Poly.oracle_lookup?_mem hlook
   obtain ⟨spec, r0, hspec, hrepr⟩ := pc.oracleValid.2 entry hmem
-  have hr0 : r0 = { ty := entry.monoTy, pointee := rty.pointee } := by
+  have hr0 :
+      r0 = { ty := entry.monoTy, pointee := rty.pointee, rawUnpin? := entry.rawUnpin?, rawUnsafeUnpin? := entry.rawUnsafeUnpin? } := by
     unfold buildEntrySpec? at hspec
     cases hf : pc.bundle.adts.find? (·.id == entry.declId) with
     | none => simp [hf, throw, throwThe, MonadExceptOf.throw] at hspec
@@ -265,11 +355,16 @@ private theorem resolvePoly?_adt_entry_direct
       rw [hf, hpiEq] at hspec
       dsimp only [bind, Except.bind] at hspec
       cases hbox : a.isBox
-      · simp only [hbox, hpo, Bool.false_eq_true, ↓reduceIte] at hspec
+      · simp only [hbox, Bool.false_eq_true, ↓reduceIte] at hspec
+        replace hspec := except_ite_throw_ok_laws hspec
+        replace hspec := except_ite_throw_ok_laws hspec
+        replace hspec := except_ite_throw_ok_laws hspec
+        simp only [hpo, Bool.false_eq_true, ↓reduceIte] at hspec
         obtain ⟨_, _, hrest⟩ := except_bind_ok_laws hspec
         cases hk : a.kind <;> rw [hk] at hrest <;> dsimp only at hrest <;>
           first
           | (obtain ⟨_, _, hret⟩ := except_bind_ok_laws hrest
+             replace hret := except_ite_throw_ok_laws hret
              simp only [Pure.pure, Except.pure, Except.ok.injEq, Prod.mk.injEq] at hret
              exact hret.2.symm)
           | (simp only [Pure.pure, Except.pure, Except.ok.injEq, Prod.mk.injEq] at hrest
@@ -282,46 +377,53 @@ private theorem resolvePoly?_adt_entry_direct
   have hdeclId : entry.declId = declId := by
     unfold OracleEntry.matchesKeyDestructCompat at hcompat
     simp only [Bool.and_eq_true, beq_iff_eq] at hcompat
-    exact hcompat.1.1.1.1.1
-  refine ⟨rTys63, mConsts63, rTraits63, entry, spec, hforT, hct, hmem, hcompat,
+    exact hcompat.1.1.1.1.1.1.1.1.1.1.1
+  refine ⟨rTys63, mConsts63, rTraits63, entry, spec, hforT', hrTys_nc, hct, hmem, hcompat,
     hdeclId, hpo, hpiEq, htyEq, ?_, ?_⟩
   · simpa [htyEq] using hspec
   · simpa [htyEq] using hrepr
 
 omit [InvGS_gen hlc GF] [BasicMemGS T GF] [LLBCBaseGS GF] in
 private theorem resolvePoly?_struct_fields_direct
-    {env : MonoEnv} {id : PolyTyId} {declId : Nat} {tArgs : List PolyTyId}
+    {env : MonoEnv} (henv_nc : LLBC.Poly.MonoEnvAll (fun r => r.isCycleStub = false) env)
+    {id : PolyTyId} {declId : Nat} {tArgs : List PolyTyId}
     {cArgs' : List PolyConst} {trArgs' : List TraitRefId} {adt : PolyAdtDecl}
     {fields : List PolyTyId} {rty : ResolvedTy}
+    (needSelfTrees : Bool)
     (hget : getPolyTy? pc.bundle id = .ok (.Adt declId tArgs cArgs' trArgs'))
     (hadt : findAdt? pc.bundle declId = .ok adt)
     (hnotBox : adt.isBox = false)
     (hkind : adt.kind = .Struct fields)
-    (hpoly : MiniRust.Poly.resolvePoly? T pc.bundle env id false 64 = .ok rty) :
-    ∃ (rTys63 : List ResolvedTy) (mConsts63 : List Int) (rTraits63 entryTraits : List ResolvedTraitRef)
+    (hpoly : MiniRust.Poly.resolvePoly? T pc.bundle env id false 64 needSelfTrees true = .ok rty) :
+    ∃ (rTys63 entryTys : List ResolvedTy) (mConsts63 : List Int) (rTraits63 entryTraits : List ResolvedTraitRef)
       (rFields : List ResolvedTy) (sizedFields : List (Offset × Ty))
       (head : TupleHeadLayout) (unsizedField : Option Ty),
       (forIn tArgs.zipIdx ([] : List ResolvedTy) fun (t, idx) acc => do
-        let argPo := false || !adtUsesTypeVarByValue pc.bundle adt idx
-        return ForInStep.yield (acc ++ [← MiniRust.Poly.resolvePoly? T pc.bundle env t argPo 63])) = .ok rTys63 ∧
+        let rArg ← MiniRust.Poly.resolvePoly? T pc.bundle env t
+          (false || !adtUsesTypeVarByValue pc.bundle adt idx) 63
+          (needSelfTrees && pc.bundle.hasPointeeOnly &&
+            adtUsesTypeVarByValue pc.bundle adt idx (includeZeroArray := true)) true
+        return ForInStep.yield (acc ++ [rArg])) = Except.ok rTys63 ∧
       resolveConstsAndTraitsLocal T pc.bundle env cArgs' trArgs' 63 = .ok (mConsts63, rTraits63) ∧
       fields.mapM (MiniRust.Poly.resolvePoly? T pc.bundle
-        { tyArgs := rTys63, constArgs := mConsts63, traitArgs := entryTraits }) = .ok rFields ∧
+        { tyArgs := entryTys, constArgs := mConsts63, traitArgs := entryTraits }) = .ok rFields ∧
       (∀ fid ∈ fields, ∀ r₁ r₂,
         MiniRust.Poly.resolvePoly? T pc.bundle
-          { tyArgs := rTys63, constArgs := mConsts63, traitArgs := entryTraits } fid false 64 = .ok r₁ →
+          { tyArgs := entryTys, constArgs := mConsts63, traitArgs := entryTraits } fid false 64 = .ok r₁ →
         MiniRust.Poly.resolvePoly? T pc.bundle
           { tyArgs := rTys63, constArgs := mConsts63, traitArgs := rTraits63 } fid false 64 = .ok r₂ →
-        r₁ = r₂) ∧
+        r₁.ty = r₂.ty ∧ r₁.pointee = r₂.pointee) ∧
       rty.ty = .Tuple sizedFields head unsizedField ∧
       (unsizedField = none →
         sizedFields.length = rFields.length ∧
         ∀ i (hi : i < rFields.length) (hs : i < sizedFields.length),
-          (sizedFields[i]'hs).2 = (rFields[i]'hi).ty) := by
+          (sizedFields[i]'hs).2 = (rFields[i]'hi).ty) ∧
+      ((adt.isUnsafeCell || adt.isUnsafePinned) = true → rty.pointee.freeze = false) ∧
+      ((adt.isUnsafeCell || adt.isUnsafePinned) = false → rty.pointee.freeze = rFields.all (·.pointee.freeze)) := by
   have hnotAlias : ∀ inner, adt.kind ≠ .Alias inner := fun _ hk => by rw [hkind] at hk; cases hk
-  obtain ⟨rTys63, mConsts63, rTraits63, entry, spec, hforT, hct, hmem, hcompat,
+  obtain ⟨rTys63, mConsts63, rTraits63, entry, spec, hforT, hrTys_nc, hct, hmem, hcompat,
     hdeclId, hpo, hpiEq, _, hspec, hrepr⟩ :=
-    resolvePoly?_adt_entry_direct hget hadt hnotAlias hpoly
+    resolvePoly?_adt_entry_direct henv_nc needSelfTrees hget hadt hnotAlias hpoly
   have hfind : pc.bundle.adts.find? (·.id == entry.declId) = some adt := by
     have hadt' : findAdt? pc.bundle entry.declId = .ok adt := by rw [hdeclId]; exact hadt
     unfold findAdt? at hadt'
@@ -333,65 +435,78 @@ private theorem resolvePoly?_struct_fields_direct
   have hspec' := hspec
   unfold buildEntrySpec? at hspec'
   rw [hfind, hpiEq] at hspec'
-  simp only [hnotBox, hpo, Bool.false_eq_true, ↓reduceIte, bind, Except.bind] at hspec'
+  dsimp only [bind, Except.bind] at hspec'
+  simp only [hnotBox, Bool.false_eq_true, ↓reduceIte] at hspec'
+  replace hspec' := except_ite_throw_ok_laws hspec'
+  replace hspec' := except_ite_throw_ok_laws hspec'
+  replace hspec' := except_ite_throw_ok_laws hspec'
+  simp only [hpo, Bool.false_eq_true, ↓reduceIte] at hspec'
   obtain ⟨entryEnv, hbuild, hrest⟩ := except_bind_ok_laws hspec'
   rw [hkind] at hrest; dsimp only at hrest
   obtain ⟨rFields, hmap, hret⟩ := except_bind_ok_laws hrest
+  replace hret := except_ite_throw_ok_laws hret
   simp only [Pure.pure, Except.pure, Except.ok.injEq, Prod.mk.injEq] at hret
   obtain ⟨htrArgsLen, hEntries⟩ := pc.oracleExact declId adt hadt
   have htrArgsLen' : trArgs'.length = adt.numTraitClauses :=
     htrArgsLen tArgs cArgs' trArgs' (LLBC.Poly.getPolyTy?_mem_polyTypes hget)
   have hrTraitsLen : rTraits63.length = adt.numTraitClauses := by
     rw [resolveConstsAndTraitsLocal_length hct, htrArgsLen']
-  obtain ⟨hptsLen, hpoLen, _, htrNL, _, hcongr⟩ := hEntries entry hmem hdeclId
+  obtain ⟨hptsLen, hpoLen, _, htrNL, _, _, hcongr⟩ := hEntries entry hmem hdeclId
   have henvEq := LLBC.Poly.buildEntryEnv?_of_matchesKeyDestructCompat hcompat hptsLen hpoLen htrNL hbuild
   subst entryEnv
   rw [← hret.1] at hrepr
   obtain ⟨sizedFields, head, unsizedField, hinv⟩ := LLBC.Poly.AdtHasRepr.inv_struct hrepr
-  refine ⟨rTys63, mConsts63, rTraits63, entry.resolvedTraitArgs, rFields, sizedFields, head, unsizedField,
-    hforT, hct, hmap, ?_, hinv.1, fun hu => ⟨(hinv.2.2.2.2.1 hu).1, (hinv.2.2.2.2.1 hu).2⟩⟩
+  refine ⟨rTys63, _, mConsts63, rTraits63, entry.resolvedTraitArgs, rFields, sizedFields, head, unsizedField,
+    hforT, hct, hmap, ?_, hinv.1, fun hu => ⟨(hinv.2.2.2.2.1 hu).1, (hinv.2.2.2.2.1 hu).2⟩,
+    fun huc => (hinv.2.2.2.2.2.2.2.2.1 huc).1, hinv.2.2.2.2.2.2.2.2.2.1⟩
   intro fid hfid r₁ r₂ hr₁ hr₂
-  exact hcongr rTys63 mConsts63 rTraits63 hrTraitsLen hcompat fid r₁ r₂
+  exact hcongr rTys63 mConsts63 rTraits63 hrTraitsLen hrTys_nc hcompat fid r₁ r₂
     (by rw [hkind]; exact hfid) hr₁ hr₂
 
 omit [InvGS_gen hlc GF] [BasicMemGS T GF] [LLBCBaseGS GF] in
 private theorem resolvePoly?_enum_fields_direct
-    {env : MonoEnv} {id : PolyTyId} {declId : Nat} {tArgs : List PolyTyId}
+    {env : MonoEnv} (henv_nc : LLBC.Poly.MonoEnvAll (fun r => r.isCycleStub = false) env)
+    {id : PolyTyId} {declId : Nat} {tArgs : List PolyTyId}
     {cArgs' : List PolyConst} {trArgs' : List TraitRefId} {adt : PolyAdtDecl}
     {variants : List (String × Int × List PolyTyId)} {rty : ResolvedTy}
+    (needSelfTrees : Bool)
     (hget : getPolyTy? pc.bundle id = .ok (.Adt declId tArgs cArgs' trArgs'))
     (hadt : findAdt? pc.bundle declId = .ok adt)
     (hnotBox : adt.isBox = false)
     (hkind : adt.kind = .Enum variants)
-    (hpoly : MiniRust.Poly.resolvePoly? T pc.bundle env id false 64 = .ok rty) :
-    ∃ (rTys63 : List ResolvedTy) (mConsts63 : List Int) (rTraits63 entryTraits : List ResolvedTraitRef)
+    (hpoly : MiniRust.Poly.resolvePoly? T pc.bundle env id false 64 needSelfTrees true = .ok rty) :
+    ∃ (rTys63 entryTys : List ResolvedTy) (mConsts63 : List Int) (rTraits63 entryTraits : List ResolvedTraitRef)
       (rVariants : List (Int × List ResolvedTy)) (vmap : SpecMap Int Variant)
       (discTy : IntType) (disc : Discriminator) (size : Size) (align : Align),
       (forIn tArgs.zipIdx ([] : List ResolvedTy) fun (t, idx) acc => do
-        let argPo := false || !adtUsesTypeVarByValue pc.bundle adt idx
-        return ForInStep.yield (acc ++ [← MiniRust.Poly.resolvePoly? T pc.bundle env t argPo 63])) = .ok rTys63 ∧
+        let rArg ← MiniRust.Poly.resolvePoly? T pc.bundle env t
+          (false || !adtUsesTypeVarByValue pc.bundle adt idx) 63
+          (needSelfTrees && pc.bundle.hasPointeeOnly &&
+            adtUsesTypeVarByValue pc.bundle adt idx (includeZeroArray := true)) true
+        return ForInStep.yield (acc ++ [rArg])) = Except.ok rTys63 ∧
       resolveConstsAndTraitsLocal T pc.bundle env cArgs' trArgs' 63 = .ok (mConsts63, rTraits63) ∧
       variants.mapM (fun (_, disc, fs) => do
         let rFs ← fs.mapM (MiniRust.Poly.resolvePoly? T pc.bundle
-          { tyArgs := rTys63, constArgs := mConsts63, traitArgs := entryTraits })
+          { tyArgs := entryTys, constArgs := mConsts63, traitArgs := entryTraits })
         pure (disc, rFs)) = .ok rVariants ∧
       (∀ vn vd fs, (vn, vd, fs) ∈ variants → ∀ fid ∈ fs, ∀ r₁ r₂,
         MiniRust.Poly.resolvePoly? T pc.bundle
-          { tyArgs := rTys63, constArgs := mConsts63, traitArgs := entryTraits } fid false 64 = .ok r₁ →
+          { tyArgs := entryTys, constArgs := mConsts63, traitArgs := entryTraits } fid false 64 = .ok r₁ →
         MiniRust.Poly.resolvePoly? T pc.bundle
           { tyArgs := rTys63, constArgs := mConsts63, traitArgs := rTraits63 } fid false 64 = .ok r₂ →
-        r₁ = r₂) ∧
+        r₁.ty = r₂.ty ∧ r₁.pointee = r₂.pointee) ∧
       rty.ty = .Enum vmap discTy disc size align ∧
       (∀ d rFs, (d, rFs) ∈ rVariants →
         ∃ var vSized vHead,
           vmap.get d = some var ∧
           var.ty = .Tuple vSized vHead none ∧
           vSized.length = rFs.length ∧
-          ∀ i (hi : i < rFs.length) (hs : i < vSized.length), (vSized[i]'hs).2 = (rFs[i]'hi).ty) := by
+          ∀ i (hi : i < rFs.length) (hs : i < vSized.length), (vSized[i]'hs).2 = (rFs[i]'hi).ty) ∧
+      rty.pointee.freeze = rVariants.all (fun (_, fs) => fs.all (·.pointee.freeze)) := by
   have hnotAlias : ∀ inner, adt.kind ≠ .Alias inner := fun _ hk => by rw [hkind] at hk; cases hk
-  obtain ⟨rTys63, mConsts63, rTraits63, entry, spec, hforT, hct, hmem, hcompat,
+  obtain ⟨rTys63, mConsts63, rTraits63, entry, spec, hforT, hrTys_nc, hct, hmem, hcompat,
     hdeclId, hpo, hpiEq, _, hspec, hrepr⟩ :=
-    resolvePoly?_adt_entry_direct hget hadt hnotAlias hpoly
+    resolvePoly?_adt_entry_direct henv_nc needSelfTrees hget hadt hnotAlias hpoly
   have hfind : pc.bundle.adts.find? (·.id == entry.declId) = some adt := by
     have hadt' : findAdt? pc.bundle entry.declId = .ok adt := by rw [hdeclId]; exact hadt
     unfold findAdt? at hadt'
@@ -403,40 +518,48 @@ private theorem resolvePoly?_enum_fields_direct
   have hspec' := hspec
   unfold buildEntrySpec? at hspec'
   rw [hfind, hpiEq] at hspec'
-  simp only [hnotBox, hpo, Bool.false_eq_true, ↓reduceIte, bind, Except.bind] at hspec'
+  dsimp only [bind, Except.bind] at hspec'
+  simp only [hnotBox, Bool.false_eq_true, ↓reduceIte] at hspec'
+  replace hspec' := except_ite_throw_ok_laws hspec'
+  replace hspec' := except_ite_throw_ok_laws hspec'
+  replace hspec' := except_ite_throw_ok_laws hspec'
+  simp only [hpo, Bool.false_eq_true, ↓reduceIte] at hspec'
   obtain ⟨entryEnv, hbuild, hrest⟩ := except_bind_ok_laws hspec'
   rw [hkind] at hrest; dsimp only at hrest
   obtain ⟨rVariants, hmap, hret⟩ := except_bind_ok_laws hrest
+  replace hret := except_ite_throw_ok_laws hret
   simp only [Pure.pure, Except.pure, Except.ok.injEq, Prod.mk.injEq] at hret
   obtain ⟨htrArgsLen, hEntries⟩ := pc.oracleExact declId adt hadt
   have htrArgsLen' : trArgs'.length = adt.numTraitClauses :=
     htrArgsLen tArgs cArgs' trArgs' (LLBC.Poly.getPolyTy?_mem_polyTypes hget)
   have hrTraitsLen : rTraits63.length = adt.numTraitClauses := by
     rw [resolveConstsAndTraitsLocal_length hct, htrArgsLen']
-  obtain ⟨hptsLen, hpoLen, _, htrNL, _, hcongr⟩ := hEntries entry hmem hdeclId
+  obtain ⟨hptsLen, hpoLen, _, htrNL, _, _, hcongr⟩ := hEntries entry hmem hdeclId
   have henvEq := LLBC.Poly.buildEntryEnv?_of_matchesKeyDestructCompat hcompat hptsLen hpoLen htrNL hbuild
   subst entryEnv
   rw [← hret.1] at hrepr
   obtain ⟨vmap, discTy, disc, size, align, hinv⟩ := LLBC.Poly.AdtHasRepr.inv_enum hrepr
-  refine ⟨rTys63, mConsts63, rTraits63, entry.resolvedTraitArgs, rVariants, vmap, discTy, disc, size, align,
-    hforT, hct, hmap, ?_, hinv.1, fun d rFs hd => ?_⟩
+  refine ⟨rTys63, _, mConsts63, rTraits63, entry.resolvedTraitArgs, rVariants, vmap, discTy, disc, size, align,
+    hforT, hct, hmap, ?_, hinv.1, fun d rFs hd => ?_, hinv.2.2.2.2.2.2.2.2.1⟩
   · intro vn vd fs hmem_v fid hfid r₁ r₂ hr₁ hr₂
-    exact hcongr rTys63 mConsts63 rTraits63 hrTraitsLen hcompat fid r₁ r₂
+    exact hcongr rTys63 mConsts63 rTraits63 hrTraitsLen hrTys_nc hcompat fid r₁ r₂
       (by rw [hkind]; exact ⟨vn, vd, fs, hmem_v, hfid⟩) hr₁ hr₂
   · rcases hinv.2.2.2.2.2.2.1 d rFs hd with ⟨var, vSized, vHead, h1, h2, _, _, h5, h6, _⟩
     exact ⟨var, vSized, vHead, h1, h2, h5, h6⟩
 
 omit [InvGS_gen hlc GF] [BasicMemGS T GF] [LLBCBaseGS GF] [Target T] in
-private theorem mapM_eq_of_pointwise_agree {α β ε : Type _}
+private theorem mapM_rel_of_pointwise {α β ε : Type _} {R : β → β → Prop}
     {f g : α → Except ε β} :
     ∀ {xs : List α} {rs₁ rs₂ : List β},
       xs.mapM f = .ok rs₁ →
       xs.mapM g = .ok rs₂ →
-      (∀ x ∈ xs, ∀ a b, f x = .ok a → g x = .ok b → a = b) →
-      rs₁ = rs₂
+      (∀ x ∈ xs, ∀ a b, f x = .ok a → g x = .ok b → R a b) →
+      rs₁.length = rs₂.length ∧ ∀ (i : Nat) (h1 : i < rs₁.length) (h2 : i < rs₂.length),
+        R (rs₁[i]'h1) (rs₂[i]'h2)
   | [], rs₁, rs₂, h1, h2, _ => by
     simp only [List.mapM_nil, Pure.pure, Except.pure, Except.ok.injEq] at h1 h2
-    rw [← h1, ← h2]
+    subst h1; subst h2
+    exact ⟨rfl, fun i hi => False.elim (Nat.not_lt_zero i hi)⟩
   | x :: xs, rs₁, rs₂, h1, h2, hagree => by
     simp only [List.mapM_cons, bind, Except.bind, Pure.pure, Except.pure] at h1 h2
     obtain ⟨a, ha, hrest1⟩ := except_bind_ok_laws h1
@@ -445,9 +568,12 @@ private theorem mapM_eq_of_pointwise_agree {α β ε : Type _}
     obtain ⟨rs2', hbs, hret2⟩ := except_bind_ok_laws hrest2
     simp only [Except.ok.injEq] at hret1 hret2
     subst hret1; subst hret2
-    have hab : a = b := hagree x (by simp) a b ha hb
-    have hrest := mapM_eq_of_pointwise_agree has hbs (fun y hy => hagree y (by simp [hy]))
-    rw [hab, hrest]
+    have hab : R a b := hagree x (by simp) a b ha hb
+    have hrest := mapM_rel_of_pointwise (R := R) has hbs (fun y hy => hagree y (by simp [hy]))
+    refine ⟨by simp [hrest.1], fun i h1' h2' => ?_⟩
+    cases i with
+    | zero => exact hab
+    | succ j => exact hrest.2 j (Nat.lt_of_succ_lt_succ h1') (Nat.lt_of_succ_lt_succ h2')
 
 omit [InvGS_gen hlc GF] [BasicMemGS T GF] [LLBCBaseGS GF] [Target T] in
 private theorem exists_getElem_error_of_mapM_error {α β ε : Type _}
@@ -472,23 +598,25 @@ private theorem exists_getElem_error_of_mapM_error {α β ε : Type _}
 private theorem evalOwnPlace_poly_error
     (κ : InstCtx T GF pc sem) (Φ : TyApp → SemTyPreds GF)
     {id : PolyTyId} {tyApps : List TyApp} {cArgs : List Int} {trArgs : List (TraitArg TyApp)}
-    (γt : LLBCThreadId) (p : MrPlace) (v : LLBCVal) {e : String}
+    (γt : LLBCThreadId) (p : MrPlace) (v : LLBCVal) (aliasFuel : Nat) {e : String}
     (herr : TyApp.resolve? T pc κ (.poly id tyApps cArgs trArgs) false 64 = .error e) :
-    evalOwnPlace κ Φ (.poly id tyApps cArgs trArgs) γt p v 64 ⊢@{IProp GF} iprop(⌜False⌝) := by
-  unfold evalOwnPlace
-  rw [herr]
+    evalOwnPlace κ Φ (.poly id tyApps cArgs trArgs) γt p v aliasFuel ⊢@{IProp GF} iprop(⌜False⌝) := by
+  rw [evalOwnPlace_poly κ Φ id tyApps cArgs trArgs γt p v aliasFuel]; unfold evalOwnPlacePoly
+  simp only [TyApp.polyWith_true, herr]
+  iintro %h; cases h
 
 private theorem concretizesApp_poly_error
     (κ : InstCtx T GF pc sem)
     {id : PolyTyId} {tyApps : List TyApp} {cArgs : List Int} {trArgs : List (TraitArg TyApp)}
-    (v : LLBCVal) (mv : MrValue) {e : String}
+    (v : LLBCVal) (mv : MrValue) (aliasFuel : Nat) {e : String}
     (herr : TyApp.resolve? T pc κ (.poly id tyApps cArgs trArgs) false 64 = .error e) :
-    concretizesApp κ (.poly id tyApps cArgs trArgs) v mv 64 ⊢@{IProp GF} iprop(⌜False⌝) := by
-  unfold concretizesApp
-  rw [herr]
+    concretizesApp κ (.poly id tyApps cArgs trArgs) v mv aliasFuel ⊢@{IProp GF} iprop(⌜False⌝) := by
+  rw [concretizesApp_poly κ id tyApps cArgs trArgs v mv aliasFuel]; unfold concretizesPolyApp
+  simp only [TyApp.polyWith_true, herr]
+  iintro %h; cases h
 
 private theorem evalOwnPlaceFieldList_poly_error
-    (κ : InstCtx T GF pc sem) (Φ : TyApp → SemTyPreds GF) :
+    (κ : InstCtx T GF pc sem) (Φ : TyApp → SemTyPreds GF) (aliasFuel : Nat) :
     ∀ (fieldApps : List TyApp) (p : MrPlace) (sizedFields : List (Offset × Ty))
       (γt : LLBCThreadId) (vs : List LLBCVal) (i : Nat) (hi : i < fieldApps.length)
       {id : PolyTyId} {tyApps : List TyApp} {cArgs : List Int} {trArgs : List (TraitArg TyApp)}
@@ -497,7 +625,7 @@ private theorem evalOwnPlaceFieldList_poly_error
       sizedFields.length = fieldApps.length →
       fieldApps[i]'hi = .poly id tyApps cArgs trArgs →
       TyApp.resolve? T pc κ (.poly id tyApps cArgs trArgs) false 64 = .error e →
-      evalOwnPlaceFieldList κ Φ fieldApps p sizedFields γt vs 64 ⊢@{IProp GF} iprop(⌜False⌝)
+      evalOwnPlaceFieldList κ Φ fieldApps p sizedFields γt vs aliasFuel ⊢@{IProp GF} iprop(⌜False⌝)
   | [], _, _, _, _, _, hi, _, _, _, _, _, _, _, _, _ => False.elim (Nat.not_lt_zero _ hi)
   | _ :: _, _, [], _, _, _, _, _, _, _, _, _, _, hsf, _, _ => by simp at hsf
   | _ :: _, _, _ :: _, _, [], _, _, _, _, _, _, _, hvs, _, _, _ => by simp at hvs
@@ -506,18 +634,18 @@ private theorem evalOwnPlaceFieldList_poly_error
     subst hfa
     unfold evalOwnPlaceFieldList
     iintro ⟨Ht, _⟩
-    iapply (evalOwnPlace_poly_error κ Φ γt (placeOffset p sf.1) v herr)
+    iapply (evalOwnPlace_poly_error κ Φ γt (placeOffset p sf.1) v aliasFuel herr)
     iexact Ht
   | _ :: ts, p, _ :: sfs, γt, _ :: vs, j + 1, hi, id, tyApps, cArgs, trArgs, e, hvs, hsf, hfa, herr => by
     simp only [List.getElem_cons_succ] at hfa
     unfold evalOwnPlaceFieldList
     iintro ⟨_, Hrest⟩
-    iapply (evalOwnPlaceFieldList_poly_error κ Φ ts p sfs γt vs j (Nat.lt_of_succ_lt_succ hi)
+    iapply (evalOwnPlaceFieldList_poly_error κ Φ aliasFuel ts p sfs γt vs j (Nat.lt_of_succ_lt_succ hi)
       (by simpa using hvs) (by simpa using hsf) hfa herr)
     iexact Hrest
 
 private theorem concretizesList_poly_error
-    (κ : InstCtx T GF pc sem) :
+    (κ : InstCtx T GF pc sem) (aliasFuel : Nat) :
     ∀ (fieldApps : List TyApp) (vs : List LLBCVal) (mvs : List MrValue)
       (i : Nat) (hi : i < fieldApps.length)
       {id : PolyTyId} {tyApps : List TyApp} {cArgs : List Int} {trArgs : List (TraitArg TyApp)}
@@ -526,7 +654,7 @@ private theorem concretizesList_poly_error
       mvs.length = fieldApps.length →
       fieldApps[i]'hi = .poly id tyApps cArgs trArgs →
       TyApp.resolve? T pc κ (.poly id tyApps cArgs trArgs) false 64 = .error e →
-      concretizesList κ 64 fieldApps vs mvs ⊢@{IProp GF} iprop(⌜False⌝)
+      concretizesList κ aliasFuel fieldApps vs mvs ⊢@{IProp GF} iprop(⌜False⌝)
   | [], _, _, _, hi, _, _, _, _, _, _, _, _, _ => False.elim (Nat.not_lt_zero _ hi)
   | _ :: _, [], _, _, _, _, _, _, _, _, hvs, _, _, _ => by simp at hvs
   | _ :: _, _ :: _, [], _, _, _, _, _, _, _, _, hmvs, _, _ => by simp at hmvs
@@ -535,13 +663,13 @@ private theorem concretizesList_poly_error
     subst hfa
     unfold concretizesList
     iintro ⟨Ht, _⟩
-    iapply (concretizesApp_poly_error κ v mv herr)
+    iapply (concretizesApp_poly_error κ v mv aliasFuel herr)
     iexact Ht
   | _ :: ts, _ :: vs, _ :: mvs, j + 1, hi, id, tyApps, cArgs, trArgs, e, hvs, hmvs, hfa, herr => by
     simp only [List.getElem_cons_succ] at hfa
     unfold concretizesList
     iintro ⟨_, Hrest⟩
-    iapply (concretizesList_poly_error κ ts vs mvs j (Nat.lt_of_succ_lt_succ hi)
+    iapply (concretizesList_poly_error κ aliasFuel ts vs mvs j (Nat.lt_of_succ_lt_succ hi)
       (by simpa using hvs) (by simpa using hmvs) hfa herr)
     iexact Hrest
 
@@ -632,58 +760,39 @@ private theorem resolveList?_zip_mem_resolve?
         · exact ht
         · exact resolveList?_zip_mem_resolve? κ ts' rs' hts a r hm'
 
-private theorem resolveList?_length_laws
-    (κ : InstCtx T GF pc sem) :
-    ∀ (ts : List TyApp) (allowPo : Bool) (fuel : Nat) (rs : List ResolvedTy),
-      TyApp.resolveList? T pc κ ts allowPo fuel = .ok rs → rs.length = ts.length
-  | [], _, _, rs, h => by
-    simp only [TyApp.resolveList?, Pure.pure, Except.pure, Except.ok.injEq] at h
-    subst h; rfl
-  | t :: ts', allowPo, fuel, rs, h => by
-    simp only [TyApp.resolveList?, bind, Except.bind, Pure.pure, Except.pure] at h
-    cases ht : TyApp.resolve? T pc κ t allowPo fuel with
-    | error _ => simp [ht] at h
-    | ok r0 =>
-      simp only [ht] at h
-      cases hts : TyApp.resolveList? T pc κ ts' allowPo fuel with
-      | error _ => simp [hts] at h
-      | ok rs' =>
-        simp only [hts, Except.ok.injEq] at h
-        subst h
-        simp [resolveList?_length_laws κ ts' allowPo fuel rs' hts]
-
 private theorem evalOwnPlace_struct_iff_ownVal
     (κ : InstCtx T GF pc sem) (Φ : TyApp → SemTyPreds GF)
     (p : MrPlace) (γt : LLBCThreadId) (vs : List LLBCVal)
     (fieldApps : List TyApp) (sizedFields : List (Offset × Ty)) (head : TupleHeadLayout)
+    (aliasFuel : Nat)
     (hwf_ty : Ty.Wf T pc.env.prog (.Tuple sizedFields head none))
     (hlen_sf : vs.length = sizedFields.length)
     (hlen_fa : vs.length = fieldApps.length)
-    (hfields_iff : evalOwnPlaceFieldList κ Φ fieldApps p sizedFields γt vs 64 ⊣⊢@{IProp GF}
+    (hfields_iff : evalOwnPlaceFieldList κ Φ fieldApps p sizedFields γt vs aliasFuel ⊣⊢@{IProp GF}
       iprop(∃ mvs : List MrValue, ⌜mvs.length = vs.length⌝ ∗
         ([∗list] f;mv ∈ sizedFields;mvs,
           live_place_pts T pc.env (placeOffset p f.1) (.own 1) mv f.2) ∗
-        concretizesList κ 64 fieldApps vs mvs ∗
-        evalOwnNoAddrList κ Φ fieldApps γt vs 64)) :
+        concretizesList κ aliasFuel fieldApps vs mvs ∗
+        evalOwnNoAddrList κ Φ fieldApps γt vs aliasFuel)) :
     (if tupleFieldsAligned T p sizedFields then
       iprop(∃ id off, place_meta T p (.Tuple sizedFields head none) id off ∗
-        evalOwnPlaceFieldList κ Φ fieldApps p sizedFields γt vs 64 ∗
+        evalOwnPlaceFieldList κ Φ fieldApps p sizedFields γt vs aliasFuel ∗
         ([∗list] g ∈ tuplePaddingGaps T head sizedFields,
           ∃ padBs : List ByteVal, ⌜padBs.length = g.2.bytesNat⌝ ∗
             live_slice_pts (T := T) id ⟨off.bytesNat + g.1.bytesNat⟩ (.own 1) padBs))
      else
       iprop(∃ mvs : List MrValue, ⌜mvs.length = vs.length⌝ ∗
         live_place_pts T pc.env p (.own 1) (.Tuple mvs) (.Tuple sizedFields head none) ∗
-        concretizesList κ 64 fieldApps vs mvs ∗
-        evalOwnNoAddrList κ Φ fieldApps γt vs 64)) ⊣⊢@{IProp GF}
+        concretizesList κ aliasFuel fieldApps vs mvs ∗
+        evalOwnNoAddrList κ Φ fieldApps γt vs aliasFuel)) ⊣⊢@{IProp GF}
       iprop(∃ mv, live_place_pts T pc.env p (.own 1) mv (.Tuple sizedFields head none) ∗
         (match mv with
          | .Tuple mvs =>
            ⌜vs.length = fieldApps.length ∧ mvs.length = fieldApps.length⌝ ∗
-             concretizesList κ 64 fieldApps vs mvs ∗
+             concretizesList κ aliasFuel fieldApps vs mvs ∗
              val_valid T pc.env (.Tuple mvs) (.Tuple sizedFields head none)
          | _ => ⌜False⌝) ∗
-        (⌜vs.length = fieldApps.length⌝ ∗ evalOwnNoAddrList κ Φ fieldApps γt vs 64)) := by
+        (⌜vs.length = fieldApps.length⌝ ∗ evalOwnNoAddrList κ Φ fieldApps γt vs aliasFuel)) := by
   by_cases halign : tupleFieldsAligned T p sizedFields = true
   · simp only [halign, ↓reduceIte]
     have hsplit := fun mvs => live_place_pts_tuple_split (GF := GF) pc.env p (.own 1) mvs sizedFields head
@@ -750,21 +859,22 @@ private theorem evalOwnPlace_enum_iff_ownVal
     (vFieldApps : List TyApp) (vmap : SpecMap Int Variant)
     (dt : IntType) (disc : Discriminator) (size : Size) (align : Align)
     (var : Variant) (vSized : List (Offset × Ty)) (vHead : TupleHeadLayout)
+    (aliasFuel : Nat)
     (hwf_ty : Ty.Wf T pc.env.prog (.Enum vmap dt disc size align))
     (hvg : vmap.get d = some var)
     (hvt : var.ty = .Tuple vSized vHead none)
     (hlen_vs : vs.length = vSized.length)
     (hlen_fa : vs.length = vFieldApps.length)
-    (hfields_iff : evalOwnPlaceFieldList κ Φ vFieldApps p vSized γt vs 64 ⊣⊢@{IProp GF}
+    (hfields_iff : evalOwnPlaceFieldList κ Φ vFieldApps p vSized γt vs aliasFuel ⊣⊢@{IProp GF}
       iprop(∃ mvs : List MrValue, ⌜mvs.length = vs.length⌝ ∗
         ([∗list] f;mv ∈ vSized;mvs,
           live_place_pts T pc.env (placeOffset p f.1) (.own 1) mv f.2) ∗
-        concretizesList κ 64 vFieldApps vs mvs ∗
-        evalOwnNoAddrList κ Φ vFieldApps γt vs 64)) :
+        concretizesList κ aliasFuel vFieldApps vs mvs ∗
+        evalOwnNoAddrList κ Φ vFieldApps γt vs aliasFuel)) :
     (if intervalsDisjoint (tupleFieldIntervals T vSized) (taggerIntervals var.tagger) &&
         tupleFieldsAligned T p vSized then
       iprop(∃ id off, place_meta T p (.Enum vmap dt disc size align) id off ∗
-        evalOwnPlaceFieldList κ Φ vFieldApps p vSized γt vs 64 ∗
+        evalOwnPlaceFieldList κ Φ vFieldApps p vSized γt vs aliasFuel ∗
         ([∗list] e ∈ var.tagger.entries,
           ∃ tagBs : List ByteVal, ⌜tagBytesCheck T e tagBs⌝ ∗
             live_slice_pts (T := T) id ⟨off.bytesNat + e.1.bytesNat⟩ (.own 1) tagBs) ∗
@@ -774,18 +884,18 @@ private theorem evalOwnPlace_enum_iff_ownVal
      else
       iprop(∃ mvs : List MrValue, ⌜mvs.length = vs.length⌝ ∗
         live_place_pts T pc.env p (.own 1) (.Variant d (.Tuple mvs)) (.Enum vmap dt disc size align) ∗
-        concretizesList κ 64 vFieldApps vs mvs ∗
-        evalOwnNoAddrList κ Φ vFieldApps γt vs 64)) ⊣⊢@{IProp GF}
+        concretizesList κ aliasFuel vFieldApps vs mvs ∗
+        evalOwnNoAddrList κ Φ vFieldApps γt vs aliasFuel)) ⊣⊢@{IProp GF}
       iprop(∃ mv, live_place_pts T pc.env p (.own 1) mv (.Enum vmap dt disc size align) ∗
         (match mv with
          | .Variant d' (.Tuple mvs) =>
            if d == d' then
              ⌜vs.length = vFieldApps.length ∧ mvs.length = vFieldApps.length⌝ ∗
-               concretizesList κ 64 vFieldApps vs mvs ∗
+               concretizesList κ aliasFuel vFieldApps vs mvs ∗
                val_valid T pc.env (.Variant d' (.Tuple mvs)) (.Enum vmap dt disc size align)
            else ⌜False⌝
          | _ => ⌜False⌝) ∗
-        (⌜vs.length = vFieldApps.length⌝ ∗ evalOwnNoAddrList κ Φ vFieldApps γt vs 64)) := by
+        (⌜vs.length = vFieldApps.length⌝ ∗ evalOwnNoAddrList κ Φ vFieldApps γt vs aliasFuel)) := by
   have hif_elim : ∀ (d' : Int) (P : IProp GF),
       (if d == d' then P else iprop(⌜False⌝)) ⊢@{IProp GF} ⌜d = d'⌝ ∗ P := by
     intro d' P
@@ -886,12 +996,12 @@ private theorem map_snd_zip_of_length {α β : Type _} :
     congr 1; exact map_snd_zip_of_length xs ys (by simpa using h)
 
 private theorem evalOwnNoAddr_adt_nonAlias_eq
-    (κ : InstCtx T GF pc sem) (Φ : TyApp → SemTyPreds GF)
+    (κ : InstCtx T GF pc sem) (Φ : TyApp → SemTyPreds GF) (nst : Bool)
     {id : PolyTyId} {tyApps : List TyApp} {cArgs : List Int} {trArgs : List (TraitArg TyApp)}
     {rty' : ResolvedTy} {rTys : List ResolvedTy} {rTrs : List ResolvedTraitRef}
     {declId : Nat} {tArgs : List PolyTyId} {cArgs' : List PolyConst} {trArgs' : List TraitRefId}
     {adt : PolyAdtDecl} {mConsts' : List Int} {rTraits' : List ResolvedTraitRef}
-    (hres_f : TyApp.resolve? T pc κ (.poly id tyApps cArgs trArgs) false 64 = .ok rty')
+    (hres_f : TyApp.resolve? T pc κ (TyApp.polyWith nst id tyApps cArgs trArgs) false 64 = .ok rty')
     (hlist : TyApp.resolveList? T pc κ tyApps true 64 = .ok rTys)
     (htrs : TyApp.resolveTraitArgs? T pc κ trArgs = .ok rTrs)
     (hget_p : getPolyTy? pc.bundle id = .ok (.Adt declId tArgs cArgs' trArgs'))
@@ -902,9 +1012,9 @@ private theorem evalOwnNoAddr_adt_nonAlias_eq
     (hna : ∀ inner, adt.kind ≠ .Alias inner)
     (γt : LLBCThreadId) (v : LLBCVal) (aliasFuel : Nat) :
     v.hasOuterLoan = false → v.hasNoBot = true →
-    let subApps := tArgs.map (fun tid => TyApp.poly tid tyApps cArgs trArgs)
+    let subApps := mkAdtSubApps pc.bundle adt tArgs tyApps cArgs trArgs nst
     let subTrArgs := buildTraitArgs pc.bundle tyApps cArgs trArgs trArgs' rTraits'
-    evalOwnNoAddr κ Φ (.poly id tyApps cArgs trArgs) γt v aliasFuel =
+    evalOwnNoAddr κ Φ (TyApp.polyWith nst id tyApps cArgs trArgs) γt v aliasFuel =
       (match sem.adtEnv declId with
        | some entry =>
          match TyApp.resolveList? T pc κ subApps true 64 with
@@ -916,8 +1026,9 @@ private theorem evalOwnNoAddr_adt_nonAlias_eq
          | .error _ => iprop(⌜False⌝)
        | none =>
          if adt.isBox then
-           match subApps[0]? with
-           | some innerApp =>
+           match tArgs[0]? with
+           | some inner =>
+             let innerApp := TyApp.poly inner tyApps cArgs trArgs
              match v with
              | .box p' inner_v =>
                iprop(∃ (id : AllocId) (sz : Size) (al : Align),
@@ -933,7 +1044,7 @@ private theorem evalOwnNoAddr_adt_nonAlias_eq
                  evalOwnPlace κ Φ innerApp γt p' inner_v 64)
              | _ => iprop(⌜False⌝)
            | none => iprop(⌜False⌝)
-         else if adt.isUnsafeCell then
+         else if adt.isUnsafeCell || adt.isUnsafePinned then
            match v, rty'.ty.layout? T with
            | .unsafeCell cid bs, some (.Sized sz _) =>
              iprop(⌜bs.length = sz.bytesNat⌝ ∗ pcellAuth cid (some bs) ∗
@@ -946,7 +1057,7 @@ private theorem evalOwnNoAddr_adt_nonAlias_eq
              | .Tuple _ _ none, .tuple vs =>
                iprop(⌜vs.length = fields.length⌝ ∗
                  evalOwnNoAddrList κ Φ
-                   (fields.map (fun fid => .poly fid subApps mConsts' subTrArgs)) γt vs 64)
+                   (fields.map (fun fid => .poly fid subApps mConsts' subTrArgs)) γt vs aliasFuel)
              | _, _ => iprop(⌜False⌝)
            | .Enum variants =>
              match rty'.ty, v with
@@ -956,26 +1067,26 @@ private theorem evalOwnNoAddr_adt_nonAlias_eq
                  iprop(⌜vs.length = vFields.length⌝ ∗
                    evalOwnNoAddrList κ Φ
                      (vFields.map (fun fid => .poly fid subApps mConsts' subTrArgs))
-                     γt vs 64)
+                     γt vs aliasFuel)
                | _, _ => iprop(⌜False⌝)
              | _, _ => iprop(⌜False⌝)
            | .Union _ =>
              iprop(∃ cs : List (List ByteVal), ⌜v = LLBCVal.union cs⌝)
            | .Opaque | .Alias _ => iprop(⌜False⌝)) := by
   intro hno hbot
-  unfold evalOwnNoAddr
+  rw [evalOwnNoAddr_polyWith (aliasFuel := _)]; unfold evalOwnNoAddrPoly
   rw [hres_f, hlist, htrs, hget_p]; dsimp only
   clean_outer_loan hno hbot
   rw [hadt, hct]; dsimp only
   exact match_adtKind_nonAlias adt.kind _ _ hna
 
 private theorem evalOwnPlace_adt_nonAlias_eq
-    (κ : InstCtx T GF pc sem) (Φ : TyApp → SemTyPreds GF)
+    (κ : InstCtx T GF pc sem) (Φ : TyApp → SemTyPreds GF) (nst : Bool)
     {id : PolyTyId} {tyApps : List TyApp} {cArgs : List Int} {trArgs : List (TraitArg TyApp)}
     {rty' : ResolvedTy} {rTys : List ResolvedTy} {rTrs : List ResolvedTraitRef}
     {declId : Nat} {tArgs : List PolyTyId} {cArgs' : List PolyConst} {trArgs' : List TraitRefId}
     {adt : PolyAdtDecl} {mConsts' : List Int} {rTraits' : List ResolvedTraitRef}
-    (hres_f : TyApp.resolve? T pc κ (.poly id tyApps cArgs trArgs) false 64 = .ok rty')
+    (hres_f : TyApp.resolve? T pc κ (TyApp.polyWith nst id tyApps cArgs trArgs) false 64 = .ok rty')
     (hlist : TyApp.resolveList? T pc κ tyApps true 64 = .ok rTys)
     (htrs : TyApp.resolveTraitArgs? T pc κ trArgs = .ok rTrs)
     (hget_p : getPolyTy? pc.bundle id = .ok (.Adt declId tArgs cArgs' trArgs'))
@@ -986,9 +1097,9 @@ private theorem evalOwnPlace_adt_nonAlias_eq
     (hna : ∀ inner, adt.kind ≠ .Alias inner)
     (γt : LLBCThreadId) (p : MrPlace) (v : LLBCVal) (aliasFuel : Nat) :
     v.hasOuterLoan = false → v.hasNoBot = true →
-    let subApps := tArgs.map (fun tid => TyApp.poly tid tyApps cArgs trArgs)
+    let subApps := mkAdtSubApps pc.bundle adt tArgs tyApps cArgs trArgs nst
     let subTrArgs := buildTraitArgs pc.bundle tyApps cArgs trArgs trArgs' rTraits'
-    evalOwnPlace κ Φ (.poly id tyApps cArgs trArgs) γt p v aliasFuel =
+    evalOwnPlace κ Φ (TyApp.polyWith nst id tyApps cArgs trArgs) γt p v aliasFuel =
       (match sem.adtEnv declId with
        | some entry =>
          match TyApp.resolveList? T pc κ subApps true 64 with
@@ -1000,8 +1111,9 @@ private theorem evalOwnPlace_adt_nonAlias_eq
          | .error _ => iprop(⌜False⌝)
        | none =>
          if adt.isBox then
-           match subApps[0]? with
-           | some innerApp =>
+           match tArgs[0]? with
+           | some inner =>
+             let innerApp := TyApp.poly inner tyApps cArgs trArgs
              match v with
              | .box p' inner_v =>
                iprop(∃ (id : AllocId) (sz : Size) (al : Align),
@@ -1018,7 +1130,7 @@ private theorem evalOwnPlace_adt_nonAlias_eq
                  evalOwnPlace κ Φ innerApp γt p' inner_v 64)
              | _ => iprop(⌜False⌝)
            | none => iprop(⌜False⌝)
-         else if adt.isUnsafeCell then
+         else if adt.isUnsafeCell || adt.isUnsafePinned then
            match v, rty'.ty.layout? T with
            | .unsafeCell cid bs, some (.Sized sz _) =>
              iprop(⌜bs.length = sz.bytesNat⌝ ∗
@@ -1035,15 +1147,15 @@ private theorem evalOwnPlace_adt_nonAlias_eq
                if vs.length == sizedFields.length && vs.length == fieldApps.length then
                  if tupleFieldsAligned T p sizedFields then
                    iprop(∃ id off, place_meta T p rty'.ty id off ∗
-                     evalOwnPlaceFieldList κ Φ fieldApps p sizedFields γt vs 64 ∗
+                     evalOwnPlaceFieldList κ Φ fieldApps p sizedFields γt vs aliasFuel ∗
                      ([∗list] g ∈ tuplePaddingGaps T head sizedFields,
                        ∃ padBs : List ByteVal, ⌜padBs.length = g.2.bytesNat⌝ ∗
                          live_slice_pts (T := T) id ⟨off.bytesNat + g.1.bytesNat⟩ (.own 1) padBs))
                  else
                    iprop(∃ mvs : List MrValue, ⌜mvs.length = vs.length⌝ ∗
                      live_place_pts T pc.env p (.own 1) (.Tuple mvs) rty'.ty ∗
-                     concretizesList κ 64 fieldApps vs mvs ∗
-                     evalOwnNoAddrList κ Φ fieldApps γt vs 64)
+                     concretizesList κ aliasFuel fieldApps vs mvs ∗
+                     evalOwnNoAddrList κ Φ fieldApps γt vs aliasFuel)
                else iprop(⌜False⌝)
              | _, _ => iprop(⌜False⌝)
            | .Enum variants =>
@@ -1058,7 +1170,7 @@ private theorem evalOwnPlace_adt_nonAlias_eq
                      if intervalsDisjoint (tupleFieldIntervals T vSized) (taggerIntervals var.tagger) &&
                         tupleFieldsAligned T p vSized then
                        iprop(∃ id off, place_meta T p rty'.ty id off ∗
-                         evalOwnPlaceFieldList κ Φ vFieldApps p vSized γt vs 64 ∗
+                         evalOwnPlaceFieldList κ Φ vFieldApps p vSized γt vs aliasFuel ∗
                          ([∗list] e ∈ var.tagger.entries,
                            ∃ tagBs : List ByteVal, ⌜tagBytesCheck T e tagBs⌝ ∗
                              live_slice_pts (T := T) id ⟨off.bytesNat + e.1.bytesNat⟩ (.own 1) tagBs) ∗
@@ -1069,8 +1181,8 @@ private theorem evalOwnPlace_adt_nonAlias_eq
                      else
                        iprop(∃ mvs : List MrValue, ⌜mvs.length = vs.length⌝ ∗
                          live_place_pts T pc.env p (.own 1) (.Variant d (.Tuple mvs)) rty'.ty ∗
-                         concretizesList κ 64 vFieldApps vs mvs ∗
-                         evalOwnNoAddrList κ Φ vFieldApps γt vs 64)
+                         concretizesList κ aliasFuel vFieldApps vs mvs ∗
+                         evalOwnNoAddrList κ Φ vFieldApps γt vs aliasFuel)
                    else iprop(⌜False⌝)
                  | _ => iprop(⌜False⌝)
                | _, _ => iprop(⌜False⌝)
@@ -1081,7 +1193,7 @@ private theorem evalOwnPlace_adt_nonAlias_eq
            | .Opaque | .Alias _ => iprop(⌜False⌝)) := by
   intro hno hbot
   dsimp only
-  conv => lhs; unfold evalOwnPlace; rw [hres_f, hlist, htrs, hget_p]; dsimp only
+  conv => lhs; rw [evalOwnPlace_polyWith (aliasFuel := _)]; unfold evalOwnPlacePoly; rw [hres_f, hlist, htrs, hget_p]; dsimp only
   apply Eq.trans
   · exact match_clean_val_place v hno hbot p _ _
   rw [hadt, hct]; dsimp only
@@ -1090,12 +1202,12 @@ private theorem evalOwnPlace_adt_nonAlias_eq
   | Struct _ | Enum _ | Union _ | Opaque => dsimp only; rfl
 
 private theorem concretizesApp_adt_nonAlias_eq
-    (κ : InstCtx T GF pc sem)
+    (κ : InstCtx T GF pc sem) (nst : Bool)
     {id : PolyTyId} {tyApps : List TyApp} {cArgs : List Int} {trArgs : List (TraitArg TyApp)}
     {rty' : ResolvedTy} {rTys : List ResolvedTy} {rTrs : List ResolvedTraitRef}
     {declId : Nat} {tArgs : List PolyTyId} {cArgs' : List PolyConst} {trArgs' : List TraitRefId}
     {adt : PolyAdtDecl} {mConsts' : List Int} {rTraits' : List ResolvedTraitRef}
-    (hres_f : TyApp.resolve? T pc κ (.poly id tyApps cArgs trArgs) false 64 = .ok rty')
+    (hres_f : TyApp.resolve? T pc κ (TyApp.polyWith nst id tyApps cArgs trArgs) false 64 = .ok rty')
     (hlist : TyApp.resolveList? T pc κ tyApps true 64 = .ok rTys)
     (htrs : TyApp.resolveTraitArgs? T pc κ trArgs = .ok rTrs)
     (hget_p : getPolyTy? pc.bundle id = .ok (.Adt declId tArgs cArgs' trArgs'))
@@ -1105,21 +1217,29 @@ private theorem concretizesApp_adt_nonAlias_eq
       .ok (mConsts', rTraits'))
     (hna : ∀ inner, adt.kind ≠ .Alias inner)
     (v : LLBCVal) (mv : MrValue) (aliasFuel : Nat) :
-    let subApps := tArgs.map (fun tid => TyApp.poly tid tyApps cArgs trArgs)
+    let subApps := mkAdtSubApps pc.bundle adt tArgs tyApps cArgs trArgs nst
     let subTrArgs := buildTraitArgs pc.bundle tyApps cArgs trArgs trArgs' rTraits'
-    concretizesApp κ (.poly id tyApps cArgs trArgs) v mv aliasFuel =
+    concretizesApp κ (TyApp.polyWith nst id tyApps cArgs trArgs) v mv aliasFuel =
       (match sem.adtEnv declId with
        | some entry =>
          match TyApp.resolveList? T pc κ subApps true 64 with
          | .ok rSub =>
-           iprop(□ entry.concretizes rSub mConsts' rty' v mv ∗ val_valid T pc.env mv rty'.ty)
+           if entry.isContractive then
+             iprop(□ entry.concretizesOfTys rSub mConsts' rty' v mv ∗ val_valid T pc.env mv rty'.ty)
+           else
+             match aliasFuel with
+             | 0 => iprop(⌜False⌝)
+             | aliasFuel' + 1 =>
+               let argPairs := (rSub.zip subApps).map fun (r, s) =>
+                 (r, fun v' mv' => concretizesApp κ s v' mv' aliasFuel')
+               iprop(□ entry.concretizes argPairs mConsts' rty' v mv ∗ val_valid T pc.env mv rty'.ty)
          | .error _ => iprop(⌜False⌝)
        | none =>
          if adt.isBox then
            iprop(∃ (p' : MrPlace) (_inner_v : LLBCVal),
              ⌜v = .box p' _inner_v ∧ mv = .Ptr p'.ptr⌝ ∗
              val_valid T pc.env (.Ptr p'.ptr) rty'.ty)
-         else if adt.isUnsafeCell then
+         else if adt.isUnsafeCell || adt.isUnsafePinned then
            iprop(∃ (cid : CellId) (bs : List ByteVal) (sz : Size) (al : Align),
              ⌜rty'.ty.layout? T = some (.Sized sz al) ∧
                v = .unsafeCell cid bs ∧ bs.length = sz.bytesNat ∧
@@ -1131,7 +1251,7 @@ private theorem concretizesApp_adt_nonAlias_eq
              match rty'.ty, v, mv with
              | .Tuple _ _ none, .tuple vs, .Tuple mvs =>
                iprop(⌜vs.length = fields.length ∧ mvs.length = fields.length⌝ ∗
-                 concretizesList κ 64
+                 concretizesList κ aliasFuel
                    (fields.map (fun fid => .poly fid subApps mConsts' subTrArgs)) vs mvs ∗
                  val_valid T pc.env (.Tuple mvs) rty'.ty)
              | _, _, _ => iprop(⌜False⌝)
@@ -1142,7 +1262,7 @@ private theorem concretizesApp_adt_nonAlias_eq
                  match variants.find? (fun (_, vd, _) => vd == d), vmap.get d with
                  | some (_, _, vFields), some _ =>
                    iprop(⌜vs.length = vFields.length ∧ mvs.length = vFields.length⌝ ∗
-                     concretizesList κ 64
+                     concretizesList κ aliasFuel
                        (vFields.map (fun fid => .poly fid subApps mConsts' subTrArgs)) vs mvs ∗
                      val_valid T pc.env (.Variant d' (.Tuple mvs)) rty'.ty)
                  | _, _ => iprop(⌜False⌝)
@@ -1153,7 +1273,7 @@ private theorem concretizesApp_adt_nonAlias_eq
                val_valid T pc.env (.Union cs) rty'.ty)
            | .Opaque | .Alias _ => iprop(⌜False⌝)) := by
   intro subApps subTrArgs
-  unfold concretizesApp
+  rw [concretizesApp_polyWith]; unfold concretizesPolyApp
   rw [hres_f, hlist, htrs, hget_p]; dsimp only
   rw [hadt]
   split
@@ -1180,96 +1300,120 @@ private theorem evalOwnPlace_adt_nonAlias_iff_ownVal
     (Φ : TyApp → SemTyPreds GF)
     (hΦ : ∀ (t : TyApp) (rty : ResolvedTy),
       TyApp.TraitRefsWf T pc.env.prog t →
+      TyAppNoCycleStubs t →
       TyApp.resolve? T pc κ t true 64 = .ok rty →
+      rty.pointee.layout.isSized = true →
       ∀ γt p v, v.hasOuterLoan = false → v.hasNoBot = true → v.hasNoOuterUnsafeCell = true →
+        (rty.pointee.freeze = true ∨ v.hasNoOuterAdt = true) →
         (Φ t).ownPlace γt p v ⊣⊢@{IProp GF}
           iprop(∃ mv, live_place_pts T pc.env p (.own 1) mv rty.ty ∗
             concretizesApp κ t v mv 64 ∗
             (Φ t).ownNoAddr γt v))
+    (nst : Bool)
     {id : PolyTyId} {tyApps : List TyApp} {cArgs : List Int} {trArgs : List (TraitArg TyApp)}
     {rty' : ResolvedTy} {rTys : List ResolvedTy} {rTrs : List ResolvedTraitRef}
     {declId : Nat} {tArgs : List PolyTyId} {cArgs' : List PolyConst} {trArgs' : List TraitRefId}
     {adt : PolyAdtDecl} {mConsts' : List Int} {rTraits' : List ResolvedTraitRef}
-    (htr : TyApp.TraitRefsWf T pc.env.prog (.poly id tyApps cArgs trArgs))
-    (hres_f : TyApp.resolve? T pc κ (.poly id tyApps cArgs trArgs) false 64 = .ok rty')
+    (htr : TyApp.TraitRefsWf T pc.env.prog (TyApp.polyWith nst id tyApps cArgs trArgs))
+    (hnc : TyAppNoCycleStubs (TyApp.polyWith nst id tyApps cArgs trArgs))
+    (hres_f : TyApp.resolve? T pc κ (TyApp.polyWith nst id tyApps cArgs trArgs) false 64 = .ok rty')
     (hlist : TyApp.resolveList? T pc κ tyApps true 64 = .ok rTys)
     (htrs : TyApp.resolveTraitArgs? T pc κ trArgs = .ok rTrs)
     (hget_p : getPolyTy? pc.bundle id = .ok (.Adt declId tArgs cArgs' trArgs'))
     (hpoly : MiniRust.Poly.resolvePoly? T pc.bundle
-      { tyArgs := rTys, constArgs := cArgs, traitArgs := rTrs } id false 64 = .ok rty')
+      { tyArgs := rTys, constArgs := cArgs, traitArgs := rTrs } id false 64 nst true = .ok rty')
     (hadt : findAdt? pc.bundle declId = .ok adt)
     (hct : resolveConstsAndTraitsLocal T pc.bundle
       { tyArgs := rTys, constArgs := cArgs, traitArgs := rTrs } cArgs' trArgs' 63 =
       .ok (mConsts', rTraits'))
     (hna : ∀ inner, adt.kind ≠ .Alias inner)
+    (hsized : rty'.pointee.layout.isSized = true)
     (γt : LLBCThreadId) (p : MrPlace) (v : LLBCVal)
     (hno : v.hasOuterLoan = false) (hbot : v.hasNoBot = true)
-    (huc : v.hasNoOuterUnsafeCell = true) (aliasFuel : Nat)
-    (hstruct : ∀ (fields : List PolyTyId) (rTys63 rFields : List ResolvedTy)
+    (huc : v.hasNoOuterUnsafeCell = true)
+    (hadt_v : rty'.pointee.freeze = true ∨ v.hasNoOuterAdt = true)
+    (aliasFuel : Nat)
+    (hstruct : ∀ (fields : List PolyTyId) (rTys63 rFields' : List ResolvedTy)
         (sizedFields : List (Offset × Ty)) (head : TupleHeadLayout) (vs : List LLBCVal),
-        adt.isBox = false → adt.isUnsafeCell = false →
+        adt.isBox = false → (adt.isUnsafeCell || adt.isUnsafePinned) = false →
         adt.kind = .Struct fields →
-        TyApp.resolveList? T pc κ (tArgs.map fun tid => TyApp.poly tid tyApps cArgs trArgs) true 64 = .ok rTys63 →
+        TyApp.resolveList? T pc κ (mkAdtSubApps pc.bundle adt tArgs tyApps cArgs trArgs nst) true 64 = .ok rTys63 →
         fields.mapM (MiniRust.Poly.resolvePoly? T pc.bundle
-          { tyArgs := rTys63, constArgs := mConsts', traitArgs := rTraits' }) = .ok rFields →
+          { tyArgs := rTys63, constArgs := mConsts', traitArgs := rTraits' }) = .ok rFields' →
         rty'.ty = .Tuple sizedFields head none →
         v = .tuple vs →
-        sizedFields.length = rFields.length →
-        (∀ i (hi : i < rFields.length) (hs : i < sizedFields.length), (sizedFields[i]'hs).2 = (rFields[i]'hi).ty) →
+        sizedFields.length = rFields'.length →
+        (∀ i (hi : i < rFields'.length) (hs : i < sizedFields.length), (sizedFields[i]'hs).2 = (rFields'[i]'hi).ty) →
+        (∀ i (hi : i < rFields'.length), (rFields'[i]'hi).pointee.layout.isSized = true) →
+        (∀ i (hi : i < rFields'.length) (hvi : i < vs.length),
+          (rFields'[i]'hi).pointee.freeze = true ∨ (vs[i]'hvi).hasNoOuterAdt = true) →
         vs.length = fields.length →
+        let subApps := mkAdtSubApps pc.bundle adt tArgs tyApps cArgs trArgs nst
         let subTrArgs := buildTraitArgs pc.bundle tyApps cArgs trArgs trArgs' rTraits'
-        let fieldApps := fields.map (fun fid => TyApp.poly fid (tArgs.map fun tid => TyApp.poly tid tyApps cArgs trArgs) mConsts' subTrArgs)
-        evalOwnPlaceFieldList κ Φ fieldApps p sizedFields γt vs 64 ⊣⊢@{IProp GF}
+        let fieldApps := fields.map (fun fid => TyApp.poly fid subApps mConsts' subTrArgs)
+        evalOwnPlaceFieldList κ Φ fieldApps p sizedFields γt vs aliasFuel ⊣⊢@{IProp GF}
           iprop(∃ mvs : List MrValue, ⌜mvs.length = vs.length⌝ ∗
             ([∗list] f;mv ∈ sizedFields;mvs,
               live_place_pts T pc.env (placeOffset p f.1) (.own 1) mv f.2) ∗
-            concretizesList κ 64 fieldApps vs mvs ∗
-            evalOwnNoAddrList κ Φ fieldApps γt vs 64))
+            concretizesList κ aliasFuel fieldApps vs mvs ∗
+            evalOwnNoAddrList κ Φ fieldApps γt vs aliasFuel))
     (henum : ∀ (variants : List (String × Int × List PolyTyId)) (rTys63 : List ResolvedTy)
         (vmap : SpecMap Int Variant) (dt : IntType) (disc : Discriminator) (size : Size) (align : Align)
         (d : Int) (vs : List LLBCVal) (vn : String) (vd : Int) (vFields : List PolyTyId)
-        (var : Variant) (vSized : List (Offset × Ty)) (vHead : TupleHeadLayout) (rFs : List ResolvedTy),
-        adt.isBox = false → adt.isUnsafeCell = false →
+        (var : Variant) (vSized : List (Offset × Ty)) (vHead : TupleHeadLayout) (rFs' : List ResolvedTy),
+        adt.isBox = false → (adt.isUnsafeCell || adt.isUnsafePinned) = false →
         adt.kind = .Enum variants →
-        TyApp.resolveList? T pc κ (tArgs.map fun tid => TyApp.poly tid tyApps cArgs trArgs) true 64 = .ok rTys63 →
+        TyApp.resolveList? T pc κ (mkAdtSubApps pc.bundle adt tArgs tyApps cArgs trArgs nst) true 64 = .ok rTys63 →
         rty'.ty = .Enum vmap dt disc size align →
         v = .variant d vs →
         variants.find? (fun (_, vd, _) => vd == d) = some (vn, vd, vFields) →
         vmap.get d = some var →
         var.ty = .Tuple vSized vHead none →
         vFields.mapM (MiniRust.Poly.resolvePoly? T pc.bundle
-          { tyArgs := rTys63, constArgs := mConsts', traitArgs := rTraits' }) = .ok rFs →
-        vSized.length = rFs.length →
-        (∀ i (hi : i < rFs.length) (hs : i < vSized.length), (vSized[i]'hs).2 = (rFs[i]'hi).ty) →
+          { tyArgs := rTys63, constArgs := mConsts', traitArgs := rTraits' }) = .ok rFs' →
+        vSized.length = rFs'.length →
+        (∀ i (hi : i < rFs'.length) (hs : i < vSized.length), (vSized[i]'hs).2 = (rFs'[i]'hi).ty) →
+        (∀ i (hi : i < rFs'.length), (rFs'[i]'hi).pointee.layout.isSized = true) →
+        (∀ i (hi : i < rFs'.length) (hvi : i < vs.length),
+          (rFs'[i]'hi).pointee.freeze = true ∨ (vs[i]'hvi).hasNoOuterAdt = true) →
         vs.length = vFields.length →
+        let subApps := mkAdtSubApps pc.bundle adt tArgs tyApps cArgs trArgs nst
         let subTrArgs := buildTraitArgs pc.bundle tyApps cArgs trArgs trArgs' rTraits'
-        let vFieldApps := vFields.map (fun fid => TyApp.poly fid (tArgs.map fun tid => TyApp.poly tid tyApps cArgs trArgs) mConsts' subTrArgs)
-        evalOwnPlaceFieldList κ Φ vFieldApps p vSized γt vs 64 ⊣⊢@{IProp GF}
+        let vFieldApps := vFields.map (fun fid => TyApp.poly fid subApps mConsts' subTrArgs)
+        evalOwnPlaceFieldList κ Φ vFieldApps p vSized γt vs aliasFuel ⊣⊢@{IProp GF}
           iprop(∃ mvs : List MrValue, ⌜mvs.length = vs.length⌝ ∗
             ([∗list] f;mv ∈ vSized;mvs,
               live_place_pts T pc.env (placeOffset p f.1) (.own 1) mv f.2) ∗
-            concretizesList κ 64 vFieldApps vs mvs ∗
-            evalOwnNoAddrList κ Φ vFieldApps γt vs 64)) :
-    evalOwnPlace κ Φ (.poly id tyApps cArgs trArgs) γt p v aliasFuel ⊣⊢@{IProp GF}
+            concretizesList κ aliasFuel vFieldApps vs mvs ∗
+            evalOwnNoAddrList κ Φ vFieldApps γt vs aliasFuel)) :
+    evalOwnPlace κ Φ (TyApp.polyWith nst id tyApps cArgs trArgs) γt p v aliasFuel ⊣⊢@{IProp GF}
       iprop(∃ mv, live_place_pts T pc.env p (.own 1) mv rty'.ty ∗
-        concretizesApp κ (.poly id tyApps cArgs trArgs) v mv aliasFuel ∗
-        evalOwnNoAddr κ Φ (.poly id tyApps cArgs trArgs) γt v aliasFuel) := by
+        concretizesApp κ (TyApp.polyWith nst id tyApps cArgs trArgs) v mv aliasFuel ∗
+        evalOwnNoAddr κ Φ (TyApp.polyWith nst id tyApps cArgs trArgs) γt v aliasFuel) := by
   have hfalse : iprop(⌜False⌝) ⊣⊢@{IProp GF}
       iprop(∃ mv, live_place_pts T pc.env p (.own 1) mv rty'.ty ∗ ⌜False⌝ ∗ ⌜False⌝) := by
     isplit
     · iintro %hf; cases hf
     · iintro ⟨%mv, _, %hf, _⟩; cases hf
-  let subApps := tArgs.map (fun tid => TyApp.poly tid tyApps cArgs trArgs)
+  have htr_poly := TyApp.traitRefsWf_polyWith.mp htr
+  have hnc_poly := tyAppNoCycleStubs_polyWith.mp hnc
+  have henv_nc : LLBC.Poly.MonoEnvAll (fun r => r.isCycleStub = false)
+      { tyArgs := rTys, constArgs := cArgs, traitArgs := rTrs } :=
+    ⟨TyApp.resolveList?_isCycleStub_false κ hnc_poly.1 hlist,
+     TyApp.resolveTraitArgs?_noCycleStubs κ hnc_poly.2 htrs⟩
+  let subApps := mkAdtSubApps pc.bundle adt tArgs tyApps cArgs trArgs nst
   let subTrArgs := buildTraitArgs pc.bundle tyApps cArgs trArgs trArgs' rTraits'
   have hsubTrs : TyApp.resolveTraitArgs? T pc κ subTrArgs = .ok rTraits' :=
     resolveTraitArgs?_buildTraitArgs κ htrs hct
-  have htr_sub : ∀ s ∈ subApps, TyApp.TraitRefsWf T pc.env.prog s := by
-    intro s hs; simp only [subApps, List.mem_map] at hs; rcases hs with ⟨_, _, rfl⟩; exact htr
-  have hona_eq := evalOwnNoAddr_adt_nonAlias_eq κ Φ hres_f hlist htrs hget_p hadt hct hna γt v aliasFuel hno hbot
+  have htr_sub : ∀ s ∈ subApps, TyApp.TraitRefsWf T pc.env.prog s :=
+    mkAdtSubApps_traitRefsWf pc.bundle adt tArgs htr_poly.1 htr_poly.2 nst
+  have hnc_sub : ∀ s ∈ subApps, TyAppNoCycleStubs s :=
+    mkAdtSubApps_noCycleStubs pc.bundle adt tArgs hnc_poly.1 hnc_poly.2 nst
+  have hona_eq := evalOwnNoAddr_adt_nonAlias_eq κ Φ nst hres_f hlist htrs hget_p hadt hct hna γt v aliasFuel hno hbot
   dsimp only at hona_eq
-  have hcon_eq := fun mv => concretizesApp_adt_nonAlias_eq κ hres_f hlist htrs hget_p hadt hct hna v mv aliasFuel
+  have hcon_eq := fun mv => concretizesApp_adt_nonAlias_eq κ nst hres_f hlist htrs hget_p hadt hct hna v mv aliasFuel
   dsimp only at hcon_eq
-  have hopl_eq := evalOwnPlace_adt_nonAlias_eq κ Φ hres_f hlist htrs hget_p hadt hct hna γt p v aliasFuel hno hbot
+  have hopl_eq := evalOwnPlace_adt_nonAlias_eq κ Φ nst hres_f hlist htrs hget_p hadt hct hna γt p v aliasFuel hno hbot
   dsimp only at hopl_eq
   rw [hopl_eq, hona_eq]
   simp only [hcon_eq]
@@ -1295,38 +1439,71 @@ private theorem evalOwnPlace_adt_nonAlias_iff_ownVal
         congr 1
       have hmap1 : args.map (·.1) = rSub := by
         simp only [args, List.map_map, Function.comp_def]
-        exact map_snd_zip_of_length subApps rSub (resolveList?_length_laws κ subApps true 64 rSub hrsub).symm
-      have hargs : ∀ arg ∈ args, ∀ γt p w,
-          w.hasOuterLoan = false → w.hasNoBot = true → w.hasNoOuterUnsafeCell = true →
-          arg.2.ownPlace γt p w ⊣⊢@{IProp GF}
-            iprop(∃ mv, live_place_pts T pc.env p (.own 1) mv arg.1.ty ∗
-              arg.2.concretizes w mv ∗ arg.2.ownNoAddr γt w) := by
-        intro arg harg γt' p' w hw1 hw2 hw3
+        exact map_snd_zip_of_length subApps rSub (TyApp.resolveList?_length pc κ hrsub).symm
+      have hargs : ∀ arg ∈ args,
+          (∀ v' mv', Persistent (arg.2.concretizes v' mv')) ∧
+          (∀ γt p w,
+            arg.1.pointee.layout.isSized = true →
+            w.hasOuterLoan = false → w.hasNoBot = true → w.hasNoOuterUnsafeCell = true →
+            (arg.1.pointee.freeze = true ∨ w.hasNoOuterAdt = true) →
+            arg.2.ownPlace γt p w ⊣⊢@{IProp GF}
+              iprop(∃ mv, live_place_pts T pc.env p (.own 1) mv arg.1.ty ∗
+                arg.2.concretizes w mv ∗ arg.2.ownNoAddr γt w)) := by
+        intro arg harg
         simp only [args, List.mem_map] at harg
         rcases harg with ⟨⟨a, r⟩, hmem, rfl⟩
-        exact hΦ a r (htr_sub a (List.of_mem_zip hmem).1)
-          (resolveList?_zip_mem_resolve? κ subApps rSub hrsub a r hmem) γt' p' w hw1 hw2 hw3
-      have hbridge := (hSemWf declId entry hsem).mkPreds_ownPlace_iff_ownVal
-        args mConsts' rty' hargs γt p v hno hbot huc
-      rw [heff, hmap1] at hbridge
-      isplit
-      · iintro H
-        ihave H' := hbridge.mp $$ H
-        icases H' with ⟨%mv, Hpts, #Hc, #Hv, Hna⟩
-        iexists mv; iframe Hpts Hc Hv Hna
-      · iintro ⟨%mv, Hpts, ⟨#Hc, #Hv⟩, Hna⟩
-        iapply hbridge.mpr
-        iexists mv; iframe Hpts Hc Hv Hna
+        refine ⟨fun v' mv' => instPersistentConcretizesApp κ a v' mv' 64,
+          fun γt' p' w hsz_arg hw1 hw2 hw3 hadt_arg => ?_⟩
+        exact hΦ a r (htr_sub a (List.of_mem_zip hmem).1) (hnc_sub a (List.of_mem_zip hmem).1)
+          (resolveList?_zip_mem_resolve? κ subApps rSub hrsub a r hmem) hsz_arg
+          γt' p' w hw1 hw2 hw3 hadt_arg
+      by_cases hcontr : entry.isContractive = true
+      · have hbridge := (hSemWf declId entry hsem).mkPreds_ownPlace_iff_ownVal
+          args mConsts' rty' hargs γt p v hsized hno hbot huc hadt_v
+        rw [heff] at hbridge
+        simp only [hcontr, ↓reduceIte] at hbridge ⊢
+        have hconc_eq : ∀ mv,
+            entry.concretizes (args.map fun a => (a.1, a.2.concretizes)) mConsts' rty' v mv =
+            entry.concretizesOfTys rSub mConsts' rty' v mv := by
+          intro mv
+          rw [entry.concretizes_eq_concretizesOfTys hcontr, List.map_map]
+          change entry.concretizesOfTys (args.map (·.1)) mConsts' rty' v mv = _
+          rw [hmap1]
+        simp only [hconc_eq] at hbridge
+        isplit
+        · iintro H
+          ihave H' := hbridge.mp $$ H
+          icases H' with ⟨%mv, Hpts, #Hc, #Hv, Hna⟩
+          iexists mv; iframe Hpts Hc Hv Hna
+        · iintro ⟨%mv, Hpts, ⟨#Hc, #Hv⟩, Hna⟩
+          iapply hbridge.mpr
+          iexists mv; iframe Hpts Hc Hv Hna
+      · have hcontr_f : entry.isContractive = false := Bool.eq_false_iff.mpr hcontr
+        obtain ⟨hpl_f, hna_f⟩ := (hSemWf declId entry hsem).nonContractive_opaque hcontr_f
+          args mConsts' rty' γt p v hsized hno hbot huc hadt_v
+        have heff_f : (args.map fun (r, P) => (r, P.later)) =
+            ((subApps.zip rSub).map fun x =>
+              (x.2, if entry.isContractive then
+                  { concretizes := fun v mv => concretizesApp κ x.1 v mv,
+                    ownNoAddr := (Φ x.1).ownNoAddr, ownPlace := (Φ x.1).ownPlace, shrPlace := (Φ x.1).shrPlace }
+                else
+                  { concretizes := fun v mv => concretizesApp κ x.1 v mv,
+                    ownNoAddr := (Φ x.1).later.ownNoAddr, ownPlace := (Φ x.1).later.ownPlace, shrPlace := (Φ x.1).later.shrPlace })) := by
+          simpa [hcontr_f] using heff
+        rw [← heff_f]
+        isplit
+        · iintro H; ihave %hf := hpl_f.mp $$ H; cases hf
+        · iintro ⟨%mv, _, _, Hna⟩; ihave %hf := hna_f.mp $$ Hna; cases hf
   | none =>
     by_cases hbox : adt.isBox = true
     · simp only [hbox, ↓reduceIte]
-      cases subApps[0]? with
+      cases tArgs[0]? with
       | none =>
         dsimp only
         isplit
         · iintro %hf; cases hf
         · iintro ⟨%mv, _, _, %hf⟩; cases hf
-      | some innerApp =>
+      | some inner =>
         cases v with
         | box p' iv =>
           isplit
@@ -1349,7 +1526,7 @@ private theorem evalOwnPlace_adt_nonAlias_iff_ownVal
           · iintro ⟨%mv, _, _, %hf⟩; cases hf
     · have hbox_f : adt.isBox = false := Bool.eq_false_iff.mpr hbox
       simp only [hbox_f, Bool.false_eq_true, ↓reduceIte]
-      by_cases huc_adt : adt.isUnsafeCell = true
+      by_cases huc_adt : (adt.isUnsafeCell || adt.isUnsafePinned) = true
       · simp only [huc_adt, ↓reduceIte]
         cases v with
         | unsafeCell _ _ => simp [LLBCVal.hasNoOuterUnsafeCell] at huc
@@ -1358,7 +1535,7 @@ private theorem evalOwnPlace_adt_nonAlias_iff_ownVal
           isplit
           · iintro %hf; cases hf
           · iintro ⟨%mv, _, _, %hf⟩; cases hf
-      · have huc_f : adt.isUnsafeCell = false := Bool.eq_false_iff.mpr huc_adt
+      · have huc_f : (adt.isUnsafeCell || adt.isUnsafePinned) = false := Bool.eq_false_iff.mpr huc_adt
         simp only [huc_f, Bool.false_eq_true, ↓reduceIte]
         cases hkind : adt.kind with
         | Opaque => dsimp only; exact hfalse
@@ -1379,12 +1556,12 @@ private theorem evalOwnPlace_adt_nonAlias_iff_ownVal
             · iexact Hpts
         | Struct fields =>
           dsimp only
-          obtain ⟨rTys63, mConsts63, rTraits63, entryTraits, rFields, sizedFields, head, unsizedField,
-            hforT, hct63, hmap, hcongr, hr_ty, hu_none⟩ :=
-            resolvePoly?_struct_fields_direct hget_p hadt hbox_f hkind hpoly
+          obtain ⟨rTys63, entryTys, mConsts63, rTraits63, entryTraits, rFields, sizedFields, head, unsizedField,
+            hforT, hct63, hmap, hcongr, hr_ty, hu_none, _, hfrz_struct⟩ :=
+            resolvePoly?_struct_fields_direct henv_nc nst hget_p hadt hbox_f hkind hpoly
           rw [hct] at hct63; cases hct63
           have hsub_list : TyApp.resolveList? T pc κ subApps true 64 = .ok rTys63 := by
-            obtain ⟨rSub', hsubEq, hsubL⟩ := forIn_zipIdx_to_resolveList_laws hFuel κ hlist htrs adt tArgs 0 [] rTys63 hforT
+            obtain ⟨rSub', hsubEq, hsubL⟩ := forIn_zipIdx_to_resolveList_laws hFuel κ hlist htrs adt nst tArgs 0 [] rTys63 hforT
             simp only [List.nil_append] at hsubEq; subst hsubEq; exact hsubL
           rw [hr_ty] at hfalse ⊢
           cases unsizedField with
@@ -1393,14 +1570,14 @@ private theorem evalOwnPlace_adt_nonAlias_iff_ownVal
             obtain ⟨hlen_sf_rf, hfield_tys⟩ := hu_none rfl
             have hwf_ty : Ty.Wf T pc.env.prog (.Tuple sizedFields head none) := by
               rw [← hr_ty]
-              exact (TyApp.resolve?_wf pc κ htr hres_f).1
+              exact (TyApp.resolve?_wf pc κ htr hres_f).ty_wf
             cases v with
             | tuple vs =>
               dsimp only
               let fieldApps := fields.map (fun fid => TyApp.poly fid subApps mConsts' subTrArgs)
               have hlen_fa : fieldApps.length = sizedFields.length := by
                 have := (mapM_resolvePoly_getElem
-                  { tyArgs := rTys63, constArgs := mConsts', traitArgs := entryTraits } fields rFields hmap).1
+                  { tyArgs := entryTys, constArgs := mConsts', traitArgs := entryTraits } fields rFields hmap).1
                 simp only [fieldApps, List.length_map]; omega
               by_cases hlen_vs : vs.length = fieldApps.length
               · have hlen_sf : vs.length = sizedFields.length := by omega
@@ -1412,14 +1589,55 @@ private theorem evalOwnPlace_adt_nonAlias_iff_ownVal
                 cases hmap_adt : fields.mapM (MiniRust.Poly.resolvePoly? T pc.bundle
                     { tyArgs := rTys63, constArgs := mConsts', traitArgs := rTraits' }) with
                 | ok rFields' =>
-                  have hrf_eq : rFields' = rFields :=
-                    mapM_eq_of_pointwise_agree hmap_adt hmap
-                      (fun fid hfid a b ha hb => (hcongr fid hfid b a hb ha).symm)
-                  subst hrf_eq
+                  obtain ⟨hlen_rf, hrf_rel⟩ := mapM_rel_of_pointwise
+                    (R := fun a b => a.ty = b.ty ∧ a.pointee = b.pointee)
+                    hmap_adt hmap (fun fid hfid a b ha hb =>
+                      ⟨(hcongr fid hfid b a hb ha).1.symm, (hcongr fid hfid b a hb ha).2.symm⟩)
+                  have hlen_sf_rf' : sizedFields.length = rFields'.length := by omega
+                  have hfield_tys' : ∀ i (hi : i < rFields'.length) (hs : i < sizedFields.length),
+                      (sizedFields[i]'hs).2 = (rFields'[i]'hi).ty := fun i hi hs => by
+                    rw [(hrf_rel i hi (by omega)).1]
+                    exact hfield_tys i (by omega) hs
+                  have hfields_sz : ∀ i (hi : i < rFields'.length),
+                      (rFields'[i]'hi).pointee.layout.isSized = true := by
+                    intro i hi
+                    have hi_f : i < fields.length := by
+                      have := (mapM_resolvePoly_getElem
+                        { tyArgs := rTys63, constArgs := mConsts', traitArgs := rTraits' } fields rFields' hmap_adt).1
+                      omega
+                    have hres_i : TyApp.resolve? T pc κ
+                        (.poly (fields[i]'hi_f) subApps mConsts' subTrArgs) false 64 = .ok (rFields'[i]'hi) := by
+                      unfold TyApp.resolve?; rw [hsub_list]; dsimp only [bind, Except.bind]
+                      rw [hsubTrs]; exact (mapM_resolvePoly_getElem _ fields rFields' hmap_adt).2 i hi_f hi
+                    have htr_i : TyApp.TraitRefsWf T pc.env.prog (.poly (fields[i]'hi_f) subApps mConsts' subTrArgs) := by
+                      rw [TyApp.traitRefsWf_poly]
+                      exact ⟨htr_sub, buildTraitArgs_traitRefsWf htr_poly.1 htr_poly.2
+                        (resolveConstsAndTraitsLocal_traitsWf _ ⟨TyApp.resolveList?_wf pc κ htr_poly.1 hlist,
+                          TyApp.resolveTraitArgs?_wf pc κ htr_poly.2 htrs⟩ _ _ _ _ hct)⟩
+                    have hwf_i := TyApp.resolve?_wf pc κ htr_i hres_i
+                    have hs_i : i < sizedFields.length := by omega
+                    obtain ⟨_, sz, al, hlay, _⟩ := (Ty.wf_tuple_none T pc.env.prog sizedFields head hwf_ty).1
+                      (sizedFields[i]'hs_i) (List.getElem_mem hs_i)
+                    rw [hfield_tys' i hi hs_i, hwf_i.layout_eq] at hlay
+                    simp only [Option.some.injEq] at hlay
+                    rw [hlay]
+                    rfl
+                  have hfields_adt : ∀ i (hi : i < rFields'.length) (hvi : i < vs.length),
+                      (rFields'[i]'hi).pointee.freeze = true ∨ (vs[i]'hvi).hasNoOuterAdt = true := by
+                    intro i hi hvi
+                    rcases hadt_v with hfrz | hno_outer
+                    · left
+                      rw [hfrz_struct huc_f, List.all_eq_true] at hfrz
+                      have hi_r : i < rFields.length := by omega
+                      rw [(hrf_rel i hi hi_r).2]
+                      exact hfrz (rFields[i]'hi_r) (List.getElem_mem hi_r)
+                    · right
+                      simp only [LLBCVal.hasNoOuterAdt, List.all_eq_true] at hno_outer
+                      exact hno_outer ⟨vs[i]'hvi, List.getElem_mem hvi⟩ (List.mem_attach _ _)
                   have hfields_iff := hstruct fields rTys63 rFields' sizedFields head vs hbox_f huc_f hkind
-                    hsub_list hmap_adt hr_ty rfl hlen_sf_rf hfield_tys hlen_f
+                    hsub_list hmap_adt hr_ty rfl hlen_sf_rf' hfield_tys' hfields_sz hfields_adt hlen_f
                   have hres_s := evalOwnPlace_struct_iff_ownVal κ Φ p γt vs fieldApps sizedFields head
-                    hwf_ty hlen_sf hlen_vs hfields_iff
+                    aliasFuel hwf_ty hlen_sf hlen_vs hfields_iff
                   simp only [fieldApps, List.length_map] at hres_s
                   isplit
                   · iintro H
@@ -1447,10 +1665,10 @@ private theorem evalOwnPlace_adt_nonAlias_iff_ownVal
                       (.poly (fields[i]'hi_f) subApps mConsts' subTrArgs) false 64 = .error err' := by
                     unfold TyApp.resolve?; rw [hsub_list]; dsimp only [bind, Except.bind]
                     rw [hsubTrs]; exact herr_i
-                  have hfl_err := evalOwnPlaceFieldList_poly_error κ Φ fieldApps p sizedFields γt vs
+                  have hfl_err := evalOwnPlaceFieldList_poly_error κ Φ aliasFuel fieldApps p sizedFields γt vs
                     i hi_fa hlen_vs (by omega) hfa_i hres_err
                   have hcl_err := fun (mvs : List MrValue) (hmvs : mvs.length = fieldApps.length) =>
-                    concretizesList_poly_error κ fieldApps vs mvs i hi_fa hlen_vs hmvs hfa_i hres_err
+                    concretizesList_poly_error κ aliasFuel fieldApps vs mvs i hi_fa hlen_vs hmvs hfa_i hres_err
                   isplit
                   · by_cases halign : tupleFieldsAligned T p sizedFields = true
                     · simp only [halign, ↓reduceIte]
@@ -1481,17 +1699,17 @@ private theorem evalOwnPlace_adt_nonAlias_iff_ownVal
             | _ => dsimp only; exact hfalse
         | Enum variants =>
           dsimp only
-          obtain ⟨rTys63, mConsts63, rTraits63, entryTraits, rVariants, vmap, discTy, disc, size, align,
-            hforT, hct63, hmap, hcongr, hr_ty, hvar_inv⟩ :=
-            resolvePoly?_enum_fields_direct hget_p hadt hbox_f hkind hpoly
+          obtain ⟨rTys63, entryTys, mConsts63, rTraits63, entryTraits, rVariants, vmap, discTy, disc, size, align,
+            hforT, hct63, hmap, hcongr, hr_ty, hvar_inv, hfrz_enum⟩ :=
+            resolvePoly?_enum_fields_direct henv_nc nst hget_p hadt hbox_f hkind hpoly
           rw [hct] at hct63; cases hct63
           have hsub_list : TyApp.resolveList? T pc κ subApps true 64 = .ok rTys63 := by
-            obtain ⟨rSub', hsubEq, hsubL⟩ := forIn_zipIdx_to_resolveList_laws hFuel κ hlist htrs adt tArgs 0 [] rTys63 hforT
+            obtain ⟨rSub', hsubEq, hsubL⟩ := forIn_zipIdx_to_resolveList_laws hFuel κ hlist htrs adt nst tArgs 0 [] rTys63 hforT
             simp only [List.nil_append] at hsubEq; subst hsubEq; exact hsubL
           rw [hr_ty] at hfalse ⊢
           have hwf_ty : Ty.Wf T pc.env.prog (.Enum vmap discTy disc size align) := by
             rw [← hr_ty]
-            exact (TyApp.resolve?_wf pc κ htr hres_f).1
+            exact (TyApp.resolve?_wf pc κ htr hres_f).ty_wf
           cases v with
           | variant d vs =>
             dsimp only
@@ -1511,7 +1729,7 @@ private theorem evalOwnPlace_adt_nonAlias_iff_ownVal
                 · iintro ⟨%mv, _, _, %hf⟩; cases hf
               | some var =>
                 obtain ⟨rFs, hrFs_mem, hmap_rFs⟩ :=
-                  enum_variants_find_mapM { tyArgs := rTys63, constArgs := mConsts', traitArgs := entryTraits }
+                  enum_variants_find_mapM { tyArgs := entryTys, constArgs := mConsts', traitArgs := entryTraits }
                     d vn vd vFields variants rVariants hvf hmap
                 obtain ⟨var', vSized', vHead', hvg', hvt', hlen_vs_rf, hfield_tys⟩ :=
                   hvar_inv d rFs hrFs_mem
@@ -1520,7 +1738,7 @@ private theorem evalOwnPlace_adt_nonAlias_iff_ownVal
                 let vFieldApps := vFields.map (fun fid => TyApp.poly fid subApps mConsts' subTrArgs)
                 have hlen_fa : vFieldApps.length = vSized'.length := by
                   have := (mapM_resolvePoly_getElem
-                    { tyArgs := rTys63, constArgs := mConsts', traitArgs := entryTraits } vFields rFs hmap_rFs).1
+                    { tyArgs := entryTys, constArgs := mConsts', traitArgs := entryTraits } vFields rFs hmap_rFs).1
                   simp only [vFieldApps, List.length_map]; omega
                 by_cases hlen_vs : vs.length = vFieldApps.length
                 · have hlen_vs' : vs.length = vSized'.length := by omega
@@ -1533,29 +1751,76 @@ private theorem evalOwnPlace_adt_nonAlias_iff_ownVal
                       { tyArgs := rTys63, constArgs := mConsts', traitArgs := rTraits' }) with
                   | ok rFs' =>
                     have hvf_mem : (vn, vd, vFields) ∈ variants := List.mem_of_find?_eq_some hvf
-                    have hrfs_eq : rFs' = rFs :=
-                      mapM_eq_of_pointwise_agree hmap_adt hmap_rFs
-                        (fun fid hfid a b ha hb => (hcongr vn vd vFields hvf_mem fid hfid b a hb ha).symm)
-                    subst hrfs_eq
+                    obtain ⟨hlen_rfs, hrfs_rel⟩ := mapM_rel_of_pointwise
+                      (R := fun a b => a.ty = b.ty ∧ a.pointee = b.pointee)
+                      hmap_adt hmap_rFs
+                      (fun fid hfid a b ha hb =>
+                        ⟨(hcongr vn vd vFields hvf_mem fid hfid b a hb ha).1.symm,
+                         (hcongr vn vd vFields hvf_mem fid hfid b a hb ha).2.symm⟩)
+                    have hlen_vs_rf' : vSized'.length = rFs'.length := by omega
+                    have hfield_tys' : ∀ i (hi : i < rFs'.length) (hs : i < vSized'.length),
+                        (vSized'[i]'hs).2 = (rFs'[i]'hi).ty := fun i hi hs => by
+                      rw [(hrfs_rel i hi (by omega)).1]
+                      exact hfield_tys i (by omega) hs
+                    have hfields_sz : ∀ i (hi : i < rFs'.length),
+                        (rFs'[i]'hi).pointee.layout.isSized = true := by
+                      intro i hi
+                      have hi_f : i < vFields.length := by
+                        have := (mapM_resolvePoly_getElem
+                          { tyArgs := rTys63, constArgs := mConsts', traitArgs := rTraits' } vFields rFs' hmap_adt).1
+                        omega
+                      have hres_i : TyApp.resolve? T pc κ
+                          (.poly (vFields[i]'hi_f) subApps mConsts' subTrArgs) false 64 = .ok (rFs'[i]'hi) := by
+                        unfold TyApp.resolve?; rw [hsub_list]; dsimp only [bind, Except.bind]
+                        rw [hsubTrs]; exact (mapM_resolvePoly_getElem _ vFields rFs' hmap_adt).2 i hi_f hi
+                      have htr_i : TyApp.TraitRefsWf T pc.env.prog (.poly (vFields[i]'hi_f) subApps mConsts' subTrArgs) := by
+                        rw [TyApp.traitRefsWf_poly]
+                        exact ⟨htr_sub, buildTraitArgs_traitRefsWf htr_poly.1 htr_poly.2
+                          (resolveConstsAndTraitsLocal_traitsWf _ ⟨TyApp.resolveList?_wf pc κ htr_poly.1 hlist,
+                            TyApp.resolveTraitArgs?_wf pc κ htr_poly.2 htrs⟩ _ _ _ _ hct)⟩
+                      have hwf_i := TyApp.resolve?_wf pc κ htr_i hres_i
+                      obtain ⟨hvar_wf, _⟩ := enum_variant_wf_props T pc.env.prog vmap discTy disc size align hwf_ty d var hvg
+                      rw [hvt'] at hvar_wf
+                      have hs_i : i < vSized'.length := by omega
+                      obtain ⟨_, sz, al, hlay, _⟩ := (Ty.wf_tuple_none T pc.env.prog vSized' vHead' hvar_wf).1
+                        (vSized'[i]'hs_i) (List.getElem_mem hs_i)
+                      rw [hfield_tys' i hi hs_i, hwf_i.layout_eq] at hlay
+                      simp only [Option.some.injEq] at hlay
+                      rw [hlay]
+                      rfl
+                    have hfields_adt : ∀ i (hi : i < rFs'.length) (hvi : i < vs.length),
+                        (rFs'[i]'hi).pointee.freeze = true ∨ (vs[i]'hvi).hasNoOuterAdt = true := by
+                      intro i hi hvi
+                      rcases hadt_v with hfrz | hno_outer
+                      · left
+                        rw [hfrz_enum, List.all_eq_true] at hfrz
+                        have hrFs_frz := hfrz (d, rFs) hrFs_mem
+                        simp only [List.all_eq_true] at hrFs_frz
+                        have hi_r : i < rFs.length := by omega
+                        rw [(hrfs_rel i hi hi_r).2]
+                        exact hrFs_frz (rFs[i]'hi_r) (List.getElem_mem hi_r)
+                      · right
+                        simp only [LLBCVal.hasNoOuterAdt, List.all_eq_true] at hno_outer
+                        exact hno_outer ⟨vs[i]'hvi, List.getElem_mem hvi⟩ (List.mem_attach _ _)
                     have hfields_iff := henum variants rTys63 vmap discTy disc size align d vs vn vd vFields
                       var vSized' vHead' rFs' hbox_f huc_f hkind hsub_list hr_ty rfl hvf hvg hvt'
-                      hmap_adt hlen_vs_rf hfield_tys hlen_vf
+                      hmap_adt hlen_vs_rf' hfield_tys' hfields_sz hfields_adt hlen_vf
                     have hres_e := evalOwnPlace_enum_iff_ownVal κ Φ p γt d vs vFieldApps vmap discTy disc size align
-                      var vSized' vHead' hwf_ty hvg hvt' hlen_vs' hlen_vs hfields_iff
+                      var vSized' vHead' aliasFuel hwf_ty hvg hvt' hlen_vs' hlen_vs hfields_iff
                     simp only [vFieldApps, List.length_map] at hres_e
                     have hc_red : ∀ (d' : Int) (mvs : List MrValue),
                         (if d == d' then
                           match variants.find? (fun (_, vd, _) => vd == d), vmap.get d with
                           | some (_, _, vFields), some _ =>
                             iprop(⌜vs.length = vFields.length ∧ mvs.length = vFields.length⌝ ∗
-                              concretizesList κ 64
+                              concretizesList κ aliasFuel
                                 (vFields.map fun fid => TyApp.poly fid subApps mConsts' subTrArgs) vs mvs ∗
                               val_valid T pc.env (.Variant d' (.Tuple mvs)) (.Enum vmap discTy disc size align))
                           | _, _ => iprop(⌜False⌝)
                          else iprop(⌜False⌝)) =
                         (if d == d' then
                           iprop(⌜vs.length = vFields.length ∧ mvs.length = vFields.length⌝ ∗
-                            concretizesList κ 64
+                            concretizesList κ aliasFuel
                               (vFields.map fun fid => TyApp.poly fid subApps mConsts' subTrArgs) vs mvs ∗
                             val_valid T pc.env (.Variant d' (.Tuple mvs)) (.Enum vmap discTy disc size align))
                          else iprop(⌜False⌝)) := fun d' mvs => by rw [hvf, hvg]
@@ -1590,10 +1855,10 @@ private theorem evalOwnPlace_adt_nonAlias_iff_ownVal
                         (.poly (vFields[i]'hi_f) subApps mConsts' subTrArgs) false 64 = .error err' := by
                       unfold TyApp.resolve?; rw [hsub_list]; dsimp only [bind, Except.bind]
                       rw [hsubTrs]; exact herr_i
-                    have hfl_err := evalOwnPlaceFieldList_poly_error κ Φ vFieldApps p vSized' γt vs
+                    have hfl_err := evalOwnPlaceFieldList_poly_error κ Φ aliasFuel vFieldApps p vSized' γt vs
                       i hi_fa hlen_vs (by omega) hfa_i hres_err
                     have hcl_err := fun (mvs : List MrValue) (hmvs : mvs.length = vFieldApps.length) =>
-                      concretizesList_poly_error κ vFieldApps vs mvs i hi_fa hlen_vs hmvs hfa_i hres_err
+                      concretizesList_poly_error κ aliasFuel vFieldApps vs mvs i hi_fa hlen_vs hmvs hfa_i hres_err
                     isplit
                     · by_cases hcond : (intervalsDisjoint (tupleFieldIntervals T vSized') (taggerIntervals var.tagger) &&
                           tupleFieldsAligned T p vSized') = true
@@ -1634,16 +1899,16 @@ private theorem evalOwnPlace_adt_nonAlias_iff_ownVal
           | _ => dsimp only; exact hfalse
 
 private theorem evalOwnPlace_ref_mut_eq
-    (κ : InstCtx T GF pc sem) (Φ : TyApp → SemTyPreds GF)
+    (κ : InstCtx T GF pc sem) (Φ : TyApp → SemTyPreds GF) (nst : Bool)
     {id : PolyTyId} {tyApps : List TyApp} {cArgs : List Int} {trArgs : List (TraitArg TyApp)}
     {rty' : ResolvedTy} {rTys : List ResolvedTy} {rTrs : List ResolvedTraitRef} {inner : PolyTyId}
-    (hres_f : TyApp.resolve? T pc κ (.poly id tyApps cArgs trArgs) false 64 = .ok rty')
+    (hres_f : TyApp.resolve? T pc κ (TyApp.polyWith nst id tyApps cArgs trArgs) false 64 = .ok rty')
     (hlist : TyApp.resolveList? T pc κ tyApps true 64 = .ok rTys)
     (htrs : TyApp.resolveTraitArgs? T pc κ trArgs = .ok rTrs)
     (hget_p : getPolyTy? pc.bundle id = .ok (.Ref .Mutable inner))
     (γt : LLBCThreadId) (p : MrPlace) (v : LLBCVal) (aliasFuel : Nat) :
     v.hasOuterLoan = false → v.hasNoBot = true →
-    evalOwnPlace κ Φ (.poly id tyApps cArgs trArgs) γt p v aliasFuel =
+    evalOwnPlace κ Φ (TyApp.polyWith nst id tyApps cArgs trArgs) γt p v aliasFuel =
       (match v with
        | .borrowMut ℓ v_in =>
          iprop(∃ p' : MrPlace,
@@ -1655,20 +1920,20 @@ private theorem evalOwnPlace_ref_mut_eq
            live_place_pts T pc.env p (.own 1) (.Ptr p'.ptr) rty'.ty ∗ (ℓ ↦addr p'))
        | _ => iprop(⌜False⌝)) := by
   intro hno hbot
-  conv => lhs; unfold evalOwnPlace; rw [hres_f, hlist, htrs, hget_p]
+  conv => lhs; rw [evalOwnPlace_polyWith (aliasFuel := _)]; unfold evalOwnPlacePoly; rw [hres_f, hlist, htrs, hget_p]
   cases v <;> first | (simp at hbot; done) | (simp [LLBCVal.hasOuterLoan] at hno; done) | (dsimp only; try rfl)
 
 private theorem evalOwnNoAddr_ref_mut_eq
-    (κ : InstCtx T GF pc sem) (Φ : TyApp → SemTyPreds GF)
+    (κ : InstCtx T GF pc sem) (Φ : TyApp → SemTyPreds GF) (nst : Bool)
     {id : PolyTyId} {tyApps : List TyApp} {cArgs : List Int} {trArgs : List (TraitArg TyApp)}
     {rty' : ResolvedTy} {rTys : List ResolvedTy} {rTrs : List ResolvedTraitRef} {inner : PolyTyId}
-    (hres_f : TyApp.resolve? T pc κ (.poly id tyApps cArgs trArgs) false 64 = .ok rty')
+    (hres_f : TyApp.resolve? T pc κ (TyApp.polyWith nst id tyApps cArgs trArgs) false 64 = .ok rty')
     (hlist : TyApp.resolveList? T pc κ tyApps true 64 = .ok rTys)
     (htrs : TyApp.resolveTraitArgs? T pc κ trArgs = .ok rTrs)
     (hget_p : getPolyTy? pc.bundle id = .ok (.Ref .Mutable inner))
     (γt : LLBCThreadId) (v : LLBCVal) (aliasFuel : Nat) :
     v.hasOuterLoan = false → v.hasNoBot = true →
-    evalOwnNoAddr κ Φ (.poly id tyApps cArgs trArgs) γt v aliasFuel =
+    evalOwnNoAddr κ Φ (TyApp.polyWith nst id tyApps cArgs trArgs) γt v aliasFuel =
       (match v with
        | .borrowMut ℓ v_in =>
          iprop(∃ p' : MrPlace, (ℓ ↦addr p') ∗
@@ -1676,21 +1941,21 @@ private theorem evalOwnNoAddr_ref_mut_eq
        | .borrowRes _ => iprop(emp)
        | _ => iprop(⌜False⌝)) := by
   intro hno hbot
-  conv => lhs; unfold evalOwnNoAddr; rw [hres_f, hlist, htrs, hget_p]
+  conv => lhs; rw [evalOwnNoAddr_polyWith (aliasFuel := _)]; unfold evalOwnNoAddrPoly; rw [hres_f, hlist, htrs, hget_p]
   cases v <;> first | (simp at hbot; done) | (simp [LLBCVal.hasOuterLoan] at hno; done) | (dsimp only; try rfl)
 
 private theorem evalOwnPlace_box_eq
-    (κ : InstCtx T GF pc sem) (Φ : TyApp → SemTyPreds GF)
+    (κ : InstCtx T GF pc sem) (Φ : TyApp → SemTyPreds GF) (nst : Bool)
     {id : PolyTyId} {tyApps : List TyApp} {cArgs : List Int} {trArgs : List (TraitArg TyApp)}
     {rty' : ResolvedTy} {rTys : List ResolvedTy} {rTrs : List ResolvedTraitRef}
     {inner : PolyTyId} {alloc? : Option PolyTyId}
-    (hres_f : TyApp.resolve? T pc κ (.poly id tyApps cArgs trArgs) false 64 = .ok rty')
+    (hres_f : TyApp.resolve? T pc κ (TyApp.polyWith nst id tyApps cArgs trArgs) false 64 = .ok rty')
     (hlist : TyApp.resolveList? T pc κ tyApps true 64 = .ok rTys)
     (htrs : TyApp.resolveTraitArgs? T pc κ trArgs = .ok rTrs)
     (hget_p : getPolyTy? pc.bundle id = .ok (.Box inner alloc?))
     (γt : LLBCThreadId) (p : MrPlace) (v : LLBCVal) (aliasFuel : Nat) :
     v.hasOuterLoan = false → v.hasNoBot = true →
-    evalOwnPlace κ Φ (.poly id tyApps cArgs trArgs) γt p v aliasFuel =
+    evalOwnPlace κ Φ (TyApp.polyWith nst id tyApps cArgs trArgs) γt p v aliasFuel =
       (match v with
        | .box p' inner_v =>
          iprop(∃ (id : AllocId) (sz : Size) (al : Align),
@@ -1707,21 +1972,21 @@ private theorem evalOwnPlace_box_eq
            evalOwnPlace κ Φ (.poly inner tyApps cArgs trArgs) γt p' inner_v 64)
        | _ => iprop(⌜False⌝)) := by
   intro hno hbot
-  conv => lhs; unfold evalOwnPlace; rw [hres_f, hlist, htrs, hget_p]
+  conv => lhs; rw [evalOwnPlace_polyWith (aliasFuel := _)]; unfold evalOwnPlacePoly; rw [hres_f, hlist, htrs, hget_p]
   cases v <;> first | (simp at hbot; done) | (simp [LLBCVal.hasOuterLoan] at hno; done) | (dsimp only; try rfl)
 
 private theorem evalOwnNoAddr_box_eq
-    (κ : InstCtx T GF pc sem) (Φ : TyApp → SemTyPreds GF)
+    (κ : InstCtx T GF pc sem) (Φ : TyApp → SemTyPreds GF) (nst : Bool)
     {id : PolyTyId} {tyApps : List TyApp} {cArgs : List Int} {trArgs : List (TraitArg TyApp)}
     {rty' : ResolvedTy} {rTys : List ResolvedTy} {rTrs : List ResolvedTraitRef}
     {inner : PolyTyId} {alloc? : Option PolyTyId}
-    (hres_f : TyApp.resolve? T pc κ (.poly id tyApps cArgs trArgs) false 64 = .ok rty')
+    (hres_f : TyApp.resolve? T pc κ (TyApp.polyWith nst id tyApps cArgs trArgs) false 64 = .ok rty')
     (hlist : TyApp.resolveList? T pc κ tyApps true 64 = .ok rTys)
     (htrs : TyApp.resolveTraitArgs? T pc κ trArgs = .ok rTrs)
     (hget_p : getPolyTy? pc.bundle id = .ok (.Box inner alloc?))
     (γt : LLBCThreadId) (v : LLBCVal) (aliasFuel : Nat) :
     v.hasOuterLoan = false → v.hasNoBot = true →
-    evalOwnNoAddr κ Φ (.poly id tyApps cArgs trArgs) γt v aliasFuel =
+    evalOwnNoAddr κ Φ (TyApp.polyWith nst id tyApps cArgs trArgs) γt v aliasFuel =
       (match v with
        | .box p' inner_v =>
          iprop(∃ (id : AllocId) (sz : Size) (al : Align),
@@ -1737,111 +2002,111 @@ private theorem evalOwnNoAddr_box_eq
            evalOwnPlace κ Φ (.poly inner tyApps cArgs trArgs) γt p' inner_v 64)
        | _ => iprop(⌜False⌝)) := by
   intro hno hbot
-  conv => lhs; unfold evalOwnNoAddr; rw [hres_f, hlist, htrs, hget_p]
+  conv => lhs; rw [evalOwnNoAddr_polyWith (aliasFuel := _)]; unfold evalOwnNoAddrPoly; rw [hres_f, hlist, htrs, hget_p]
   cases v <;> first | (simp at hbot; done) | (simp [LLBCVal.hasOuterLoan] at hno; done) | (dsimp only; try rfl)
 
 private theorem evalOwnPlace_array_eq
-    (κ : InstCtx T GF pc sem) (Φ : TyApp → SemTyPreds GF)
+    (κ : InstCtx T GF pc sem) (Φ : TyApp → SemTyPreds GF) (nst : Bool)
     {id : PolyTyId} {tyApps : List TyApp} {cArgs : List Int} {trArgs : List (TraitArg TyApp)}
     {rty' : ResolvedTy} {rTys : List ResolvedTy} {rTrs : List ResolvedTraitRef}
     {elem : PolyTyId} {count : PolyConst}
-    (hres_f : TyApp.resolve? T pc κ (.poly id tyApps cArgs trArgs) false 64 = .ok rty')
+    (hres_f : TyApp.resolve? T pc κ (TyApp.polyWith nst id tyApps cArgs trArgs) false 64 = .ok rty')
     (hlist : TyApp.resolveList? T pc κ tyApps true 64 = .ok rTys)
     (htrs : TyApp.resolveTraitArgs? T pc κ trArgs = .ok rTrs)
     (hget_p : getPolyTy? pc.bundle id = .ok (.Array elem count))
     (γt : LLBCThreadId) (p : MrPlace) (v : LLBCVal) (aliasFuel : Nat) :
     v.hasOuterLoan = false → v.hasNoBot = true →
-    evalOwnPlace κ Φ (.poly id tyApps cArgs trArgs) γt p v aliasFuel =
+    evalOwnPlace κ Φ (TyApp.polyWith nst id tyApps cArgs trArgs) γt p v aliasFuel =
       (match rty'.ty, v with
        | .Array mElem mCount, .array vs =>
          match mElem.layout? T with
          | some (.Sized elemSz _) =>
            if vs.length == mCount.toNat then
              iprop(∃ id off, place_meta T p rty'.ty id off ∗
-               evalOwnPlaceArrayElems κ Φ (.poly elem tyApps cArgs trArgs) p elemSz 0 γt vs 64)
+               evalOwnPlaceArrayElems κ Φ (TyApp.polyWith nst elem tyApps cArgs trArgs) p elemSz 0 γt vs aliasFuel)
            else iprop(⌜False⌝)
          | _ => iprop(⌜False⌝)
        | _, _ => iprop(⌜False⌝)) := by
   intro hno hbot
-  conv => lhs; unfold evalOwnPlace; rw [hres_f, hlist, htrs, hget_p]
+  conv => lhs; rw [evalOwnPlace_polyWith (aliasFuel := _)]; unfold evalOwnPlacePoly; rw [hres_f, hlist, htrs, hget_p]
   cases v <;> first | (simp at hbot; done) | (simp [LLBCVal.hasOuterLoan] at hno; done) | (dsimp only; try rfl)
 
 private theorem evalOwnNoAddr_array_eq
-    (κ : InstCtx T GF pc sem) (Φ : TyApp → SemTyPreds GF)
+    (κ : InstCtx T GF pc sem) (Φ : TyApp → SemTyPreds GF) (nst : Bool)
     {id : PolyTyId} {tyApps : List TyApp} {cArgs : List Int} {trArgs : List (TraitArg TyApp)}
     {rty' : ResolvedTy} {rTys : List ResolvedTy} {rTrs : List ResolvedTraitRef}
     {elem : PolyTyId} {count : PolyConst}
-    (hres_f : TyApp.resolve? T pc κ (.poly id tyApps cArgs trArgs) false 64 = .ok rty')
+    (hres_f : TyApp.resolve? T pc κ (TyApp.polyWith nst id tyApps cArgs trArgs) false 64 = .ok rty')
     (hlist : TyApp.resolveList? T pc κ tyApps true 64 = .ok rTys)
     (htrs : TyApp.resolveTraitArgs? T pc κ trArgs = .ok rTrs)
     (hget_p : getPolyTy? pc.bundle id = .ok (.Array elem count))
     (γt : LLBCThreadId) (v : LLBCVal) (aliasFuel : Nat) :
     v.hasOuterLoan = false → v.hasNoBot = true →
-    evalOwnNoAddr κ Φ (.poly id tyApps cArgs trArgs) γt v aliasFuel =
+    evalOwnNoAddr κ Φ (TyApp.polyWith nst id tyApps cArgs trArgs) γt v aliasFuel =
       (match rty'.ty, v with
        | .Array _ mCount, .array vs =>
          iprop(⌜vs.length = mCount.toNat⌝ ∗
            evalOwnNoAddrList κ Φ
-             (List.replicate vs.length (.poly elem tyApps cArgs trArgs)) γt vs 64)
+             (List.replicate vs.length (TyApp.polyWith nst elem tyApps cArgs trArgs)) γt vs aliasFuel)
        | _, _ => iprop(⌜False⌝)) := by
   intro hno hbot
-  conv => lhs; unfold evalOwnNoAddr; rw [hres_f, hlist, htrs, hget_p]
+  conv => lhs; rw [evalOwnNoAddr_polyWith (aliasFuel := _)]; unfold evalOwnNoAddrPoly; rw [hres_f, hlist, htrs, hget_p]
   cases v <;> first | (simp at hbot; done) | (simp [LLBCVal.hasOuterLoan] at hno; done) | (dsimp only; try rfl)
 
 private theorem concretizesApp_array_eq
-    (κ : InstCtx T GF pc sem)
+    (κ : InstCtx T GF pc sem) (nst : Bool)
     {id : PolyTyId} {tyApps : List TyApp} {cArgs : List Int} {trArgs : List (TraitArg TyApp)}
     {rty' : ResolvedTy} {rTys : List ResolvedTy} {rTrs : List ResolvedTraitRef}
     {elem : PolyTyId} {count : PolyConst}
-    (hres_f : TyApp.resolve? T pc κ (.poly id tyApps cArgs trArgs) false 64 = .ok rty')
+    (hres_f : TyApp.resolve? T pc κ (TyApp.polyWith nst id tyApps cArgs trArgs) false 64 = .ok rty')
     (hlist : TyApp.resolveList? T pc κ tyApps true 64 = .ok rTys)
     (htrs : TyApp.resolveTraitArgs? T pc κ trArgs = .ok rTrs)
     (hget_p : getPolyTy? pc.bundle id = .ok (.Array elem count))
     (v : LLBCVal) (mv : MrValue) (aliasFuel : Nat) :
-    concretizesApp κ (.poly id tyApps cArgs trArgs) v mv aliasFuel =
+    concretizesApp κ (TyApp.polyWith nst id tyApps cArgs trArgs) v mv aliasFuel =
       (match rty'.ty with
        | .Array _ mCount =>
          match v, mv with
          | .array vs, .Tuple mvs =>
            iprop(⌜vs.length = mCount.toNat ∧ mvs.length = vs.length⌝ ∗
-             concretizesList κ 64
-               (List.replicate vs.length (.poly elem tyApps cArgs trArgs)) vs mvs)
+             concretizesList κ aliasFuel
+               (List.replicate vs.length (TyApp.polyWith nst elem tyApps cArgs trArgs)) vs mvs)
          | _, _ => iprop(⌜False⌝)
        | _ => iprop(⌜False⌝)) := by
-  unfold concretizesApp; rw [hres_f, hlist, htrs, hget_p]; dsimp only; rfl
+  rw [concretizesApp_polyWith]; unfold concretizesPolyApp; rw [hres_f, hlist, htrs, hget_p]; dsimp only; rfl
 
 private theorem evalOwnPlace_ref_iff_ownVal
-    (κ : InstCtx T GF pc sem) (Φ : TyApp → SemTyPreds GF)
+    (κ : InstCtx T GF pc sem) (Φ : TyApp → SemTyPreds GF) (nst : Bool)
     {id : PolyTyId} {tyApps : List TyApp} {cArgs : List Int} {trArgs : List (TraitArg TyApp)}
     {rty' : ResolvedTy} {rTys : List ResolvedTy} {rTrs : List ResolvedTraitRef}
     {mutbl : Mutability} {inner : PolyTyId}
-    (hres_f : TyApp.resolve? T pc κ (.poly id tyApps cArgs trArgs) false 64 = .ok rty')
+    (hres_f : TyApp.resolve? T pc κ (TyApp.polyWith nst id tyApps cArgs trArgs) false 64 = .ok rty')
     (hlist : TyApp.resolveList? T pc κ tyApps true 64 = .ok rTys)
     (htrs : TyApp.resolveTraitArgs? T pc κ trArgs = .ok rTrs)
     (hget_p : getPolyTy? pc.bundle id = .ok (.Ref mutbl inner))
     (γt : LLBCThreadId) (p : MrPlace) (v : LLBCVal)
     (hno : v.hasOuterLoan = false) (hbot : v.hasNoBot = true) (aliasFuel : Nat) :
-    evalOwnPlace κ Φ (.poly id tyApps cArgs trArgs) γt p v aliasFuel ⊣⊢@{IProp GF}
+    evalOwnPlace κ Φ (TyApp.polyWith nst id tyApps cArgs trArgs) γt p v aliasFuel ⊣⊢@{IProp GF}
       iprop(∃ mv, live_place_pts T pc.env p (.own 1) mv rty'.ty ∗
-        concretizesApp κ (.poly id tyApps cArgs trArgs) v mv aliasFuel ∗
-        evalOwnNoAddr κ Φ (.poly id tyApps cArgs trArgs) γt v aliasFuel) := by
+        concretizesApp κ (TyApp.polyWith nst id tyApps cArgs trArgs) v mv aliasFuel ∗
+        evalOwnNoAddr κ Φ (TyApp.polyWith nst id tyApps cArgs trArgs) γt v aliasFuel) := by
   cases mutbl with
   | Immutable =>
-    have hopl_eq : evalOwnPlace κ Φ (.poly id tyApps cArgs trArgs) γt p v aliasFuel =
+    have hopl_eq : evalOwnPlace κ Φ (TyApp.polyWith nst id tyApps cArgs trArgs) γt p v aliasFuel =
         iprop(∃ (ℓ : Loan) (p' : MrPlace),
           ⌜v = .borrowShr ℓ⌝ ∗
           live_place_pts T pc.env p (.own 1) (.Ptr p'.ptr) rty'.ty ∗ (ℓ ↦addr p')) := by
-      conv => lhs; unfold evalOwnPlace; rw [hres_f, hlist, htrs, hget_p]
+      conv => lhs; rw [evalOwnPlace_polyWith (aliasFuel := _)]; unfold evalOwnPlacePoly; rw [hres_f, hlist, htrs, hget_p]
       cases v <;> first | (simp at hbot; done) | (simp [LLBCVal.hasOuterLoan] at hno; done) | (dsimp only; try rfl)
-    have hona_eq : evalOwnNoAddr κ Φ (.poly id tyApps cArgs trArgs) γt v aliasFuel =
+    have hona_eq : evalOwnNoAddr κ Φ (TyApp.polyWith nst id tyApps cArgs trArgs) γt v aliasFuel =
         iprop(∃ (ℓ : Loan), ⌜v = .borrowShr ℓ⌝) := by
-      conv => lhs; unfold evalOwnNoAddr; rw [hres_f, hlist, htrs, hget_p]
+      conv => lhs; rw [evalOwnNoAddr_polyWith (aliasFuel := _)]; unfold evalOwnNoAddrPoly; rw [hres_f, hlist, htrs, hget_p]
       cases v <;> first | (simp at hbot; done) | (simp [LLBCVal.hasOuterLoan] at hno; done) | (dsimp only; try rfl)
-    have hcon_eq : ∀ mv, concretizesApp κ (.poly id tyApps cArgs trArgs) v mv aliasFuel =
+    have hcon_eq : ∀ mv, concretizesApp κ (TyApp.polyWith nst id tyApps cArgs trArgs) v mv aliasFuel =
         iprop(∃ (ℓ : Loan) (p' : MrPlace),
           ⌜v = .borrowShr ℓ ∧ mv = .Ptr p'.ptr⌝ ∗
           (ℓ ↦addr p') ∗ val_valid T pc.env (.Ptr p'.ptr) rty'.ty) := by
-      intro mv; unfold concretizesApp; rw [hres_f, hlist, htrs, hget_p]
+      intro mv; rw [concretizesApp_polyWith]; unfold concretizesPolyApp; rw [hres_f, hlist, htrs, hget_p]
     rw [hopl_eq, hona_eq]; simp only [hcon_eq]
     isplit
     · iintro ⟨%ℓ, %p', %hv, Hpts, #Htok⟩
@@ -1856,9 +2121,9 @@ private theorem evalOwnPlace_ref_iff_ownVal
       isplitr; · { ipureintro; exact hv }
       · iframe Hpts Htok
   | Mutable =>
-    have hopl_eq := evalOwnPlace_ref_mut_eq κ Φ hres_f hlist htrs hget_p γt p v aliasFuel hno hbot
-    have hona_eq := evalOwnNoAddr_ref_mut_eq κ Φ hres_f hlist htrs hget_p γt v aliasFuel hno hbot
-    have hcon_eq : ∀ mv, concretizesApp κ (.poly id tyApps cArgs trArgs) v mv aliasFuel =
+    have hopl_eq := evalOwnPlace_ref_mut_eq κ Φ nst hres_f hlist htrs hget_p γt p v aliasFuel hno hbot
+    have hona_eq := evalOwnNoAddr_ref_mut_eq κ Φ nst hres_f hlist htrs hget_p γt v aliasFuel hno hbot
+    have hcon_eq : ∀ mv, concretizesApp κ (TyApp.polyWith nst id tyApps cArgs trArgs) v mv aliasFuel =
         (match v with
          | .borrowMut ℓ _ =>
            iprop(∃ p' : MrPlace, ⌜mv = .Ptr p'.ptr⌝ ∗ (ℓ ↦addr p') ∗
@@ -1867,7 +2132,7 @@ private theorem evalOwnPlace_ref_iff_ownVal
            iprop(∃ p' : MrPlace, ⌜mv = .Ptr p'.ptr⌝ ∗ (ℓ ↦addr p') ∗
              val_valid T pc.env (.Ptr p'.ptr) rty'.ty)
          | _ => iprop(⌜False⌝)) := by
-      intro mv; unfold concretizesApp; rw [hres_f, hlist, htrs, hget_p]; cases v <;> rfl
+      intro mv; rw [concretizesApp_polyWith]; unfold concretizesPolyApp; rw [hres_f, hlist, htrs, hget_p]; cases v <;> rfl
     rw [hopl_eq, hona_eq]; simp only [hcon_eq]
     cases v with
     | borrowMut ℓ v_in =>
@@ -1902,27 +2167,27 @@ private theorem evalOwnPlace_ref_iff_ownVal
       · iintro ⟨%mv, _, _, %hf⟩; cases hf
 
 private theorem evalOwnPlace_box_iff_ownVal
-    (κ : InstCtx T GF pc sem) (Φ : TyApp → SemTyPreds GF)
+    (κ : InstCtx T GF pc sem) (Φ : TyApp → SemTyPreds GF) (nst : Bool)
     {id : PolyTyId} {tyApps : List TyApp} {cArgs : List Int} {trArgs : List (TraitArg TyApp)}
     {rty' : ResolvedTy} {rTys : List ResolvedTy} {rTrs : List ResolvedTraitRef}
     {inner : PolyTyId} {alloc? : Option PolyTyId}
-    (hres_f : TyApp.resolve? T pc κ (.poly id tyApps cArgs trArgs) false 64 = .ok rty')
+    (hres_f : TyApp.resolve? T pc κ (TyApp.polyWith nst id tyApps cArgs trArgs) false 64 = .ok rty')
     (hlist : TyApp.resolveList? T pc κ tyApps true 64 = .ok rTys)
     (htrs : TyApp.resolveTraitArgs? T pc κ trArgs = .ok rTrs)
     (hget_p : getPolyTy? pc.bundle id = .ok (.Box inner alloc?))
     (γt : LLBCThreadId) (p : MrPlace) (v : LLBCVal)
     (hno : v.hasOuterLoan = false) (hbot : v.hasNoBot = true) (aliasFuel : Nat) :
-    evalOwnPlace κ Φ (.poly id tyApps cArgs trArgs) γt p v aliasFuel ⊣⊢@{IProp GF}
+    evalOwnPlace κ Φ (TyApp.polyWith nst id tyApps cArgs trArgs) γt p v aliasFuel ⊣⊢@{IProp GF}
       iprop(∃ mv, live_place_pts T pc.env p (.own 1) mv rty'.ty ∗
-        concretizesApp κ (.poly id tyApps cArgs trArgs) v mv aliasFuel ∗
-        evalOwnNoAddr κ Φ (.poly id tyApps cArgs trArgs) γt v aliasFuel) := by
-  have hopl_eq := evalOwnPlace_box_eq κ Φ hres_f hlist htrs hget_p γt p v aliasFuel hno hbot
-  have hona_eq := evalOwnNoAddr_box_eq κ Φ hres_f hlist htrs hget_p γt v aliasFuel hno hbot
-  have hcon_eq : ∀ mv, concretizesApp κ (.poly id tyApps cArgs trArgs) v mv aliasFuel =
+        concretizesApp κ (TyApp.polyWith nst id tyApps cArgs trArgs) v mv aliasFuel ∗
+        evalOwnNoAddr κ Φ (TyApp.polyWith nst id tyApps cArgs trArgs) γt v aliasFuel) := by
+  have hopl_eq := evalOwnPlace_box_eq κ Φ nst hres_f hlist htrs hget_p γt p v aliasFuel hno hbot
+  have hona_eq := evalOwnNoAddr_box_eq κ Φ nst hres_f hlist htrs hget_p γt v aliasFuel hno hbot
+  have hcon_eq : ∀ mv, concretizesApp κ (TyApp.polyWith nst id tyApps cArgs trArgs) v mv aliasFuel =
       iprop(∃ (p' : MrPlace) (_inner_v : LLBCVal),
         ⌜v = .box p' _inner_v ∧ mv = .Ptr p'.ptr⌝ ∗
         val_valid T pc.env (.Ptr p'.ptr) rty'.ty) := by
-    intro mv; unfold concretizesApp; rw [hres_f, hlist, htrs, hget_p]
+    intro mv; rw [concretizesApp_polyWith]; unfold concretizesPolyApp; rw [hres_f, hlist, htrs, hget_p]
   rw [hopl_eq, hona_eq]; simp only [hcon_eq]
   cases v with
   | box p' iv =>
@@ -1963,23 +2228,26 @@ private theorem mem_zip_of_getElem?_laws {α β : Type _} (xs : List α) (ys : L
   simpa [List.getElem_zip] using hm
 
 private theorem evalOwnPlace_rawPtr_iff_ownVal
-    (κ : InstCtx T GF pc sem) (Φ : TyApp → SemTyPreds GF)
+    (κ : InstCtx T GF pc sem) (Φ : TyApp → SemTyPreds GF) (nst : Bool)
     {id : PolyTyId} {tyApps : List TyApp} {cArgs : List Int} {trArgs : List (TraitArg TyApp)}
     {rty' : ResolvedTy} {rTys : List ResolvedTy} {rTrs : List ResolvedTraitRef}
     {pty : PolyTyDef}
-    (hres_f : TyApp.resolve? T pc κ (.poly id tyApps cArgs trArgs) false 64 = .ok rty')
+    (hres_f : TyApp.resolve? T pc κ (TyApp.polyWith nst id tyApps cArgs trArgs) false 64 = .ok rty')
     (hlist : TyApp.resolveList? T pc κ tyApps true 64 = .ok rTys)
     (htrs : TyApp.resolveTraitArgs? T pc κ trArgs = .ok rTrs)
     (hget_p : getPolyTy? pc.bundle id = .ok pty)
-    (hptr : (∃ pointee, pty = .RawPtr pointee) ∨ (∃ pointee, pty = .DynMetadata pointee))
+    (hptr : (∃ pointee, pty = .RawPtr pointee) ∨ (∃ pointee, pty = .DynMetadata pointee) ∨
+      (∃ tid, pty = .VTablePtr tid))
     (γt : LLBCThreadId) (p : MrPlace) (v : LLBCVal)
     (hno : v.hasOuterLoan = false) (hbot : v.hasNoBot = true) (aliasFuel : Nat) :
-    evalOwnPlace κ Φ (.poly id tyApps cArgs trArgs) γt p v aliasFuel ⊣⊢@{IProp GF}
+    evalOwnPlace κ Φ (TyApp.polyWith nst id tyApps cArgs trArgs) γt p v aliasFuel ⊣⊢@{IProp GF}
       iprop(∃ mv, live_place_pts T pc.env p (.own 1) mv rty'.ty ∗
-        concretizesApp κ (.poly id tyApps cArgs trArgs) v mv aliasFuel ∗
-        evalOwnNoAddr κ Φ (.poly id tyApps cArgs trArgs) γt v aliasFuel) := by
-  rcases hptr with ⟨pointee, rfl⟩ | ⟨pointee, rfl⟩ <;>
-  · unfold evalOwnPlace evalOwnNoAddr concretizesApp
+        concretizesApp κ (TyApp.polyWith nst id tyApps cArgs trArgs) v mv aliasFuel ∗
+        evalOwnNoAddr κ Φ (TyApp.polyWith nst id tyApps cArgs trArgs) γt v aliasFuel) := by
+  rcases hptr with ⟨pointee, rfl⟩ | ⟨pointee, rfl⟩ | ⟨tid, rfl⟩ <;>
+  · rw [evalOwnPlace_polyWith (aliasFuel := _), evalOwnNoAddr_polyWith (aliasFuel := _)]
+    simp only [concretizesApp_polyWith]
+    unfold evalOwnPlacePoly evalOwnNoAddrPoly concretizesPolyApp
     rw [hres_f, hlist, htrs, hget_p]; dsimp only
     clean_outer_loan hno hbot; clean_outer_loan hno hbot
     isplit
@@ -1997,65 +2265,65 @@ private theorem evalOwnPlace_rawPtr_iff_ownVal
       · iexact Hpts
 
 private theorem evalOwnPlace_empty_iff_ownVal
-    (κ : InstCtx T GF pc sem) (Φ : TyApp → SemTyPreds GF)
+    (κ : InstCtx T GF pc sem) (Φ : TyApp → SemTyPreds GF) (nst : Bool)
     {id : PolyTyId} {tyApps : List TyApp} {cArgs : List Int} {trArgs : List (TraitArg TyApp)}
     {rty' : ResolvedTy} {rTys : List ResolvedTy} {rTrs : List ResolvedTraitRef} {pty : PolyTyDef}
-    (hres_f : TyApp.resolve? T pc κ (.poly id tyApps cArgs trArgs) false 64 = .ok rty')
+    (hres_f : TyApp.resolve? T pc κ (TyApp.polyWith nst id tyApps cArgs trArgs) false 64 = .ok rty')
     (hlist : TyApp.resolveList? T pc κ tyApps true 64 = .ok rTys)
     (htrs : TyApp.resolveTraitArgs? T pc κ trArgs = .ok rTrs)
     (hget_p : getPolyTy? pc.bundle id = .ok pty)
     (hempty : pty = .Never ∨ (∃ e, pty = .Slice e) ∨
-      (∃ trId assoc isF isU, pty = .DynTrait trId assoc isF isU) ∨
+      (∃ tn trId assoc isF isU, pty = .DynTrait tn trId assoc isF isU) ∨
       (∃ msg, pty = .Unsupported msg))
     (γt : LLBCThreadId) (p : MrPlace) (v : LLBCVal)
     (hno : v.hasOuterLoan = false) (hbot : v.hasNoBot = true) (aliasFuel : Nat) :
-    evalOwnPlace κ Φ (.poly id tyApps cArgs trArgs) γt p v aliasFuel ⊣⊢@{IProp GF}
+    evalOwnPlace κ Φ (TyApp.polyWith nst id tyApps cArgs trArgs) γt p v aliasFuel ⊣⊢@{IProp GF}
       iprop(∃ mv, live_place_pts T pc.env p (.own 1) mv rty'.ty ∗
-        concretizesApp κ (.poly id tyApps cArgs trArgs) v mv aliasFuel ∗
-        evalOwnNoAddr κ Φ (.poly id tyApps cArgs trArgs) γt v aliasFuel) := by
+        concretizesApp κ (TyApp.polyWith nst id tyApps cArgs trArgs) v mv aliasFuel ∗
+        evalOwnNoAddr κ Φ (TyApp.polyWith nst id tyApps cArgs trArgs) γt v aliasFuel) := by
   have hfalse : iprop(⌜False⌝) ⊣⊢@{IProp GF}
       iprop(∃ mv, live_place_pts T pc.env p (.own 1) mv rty'.ty ∗ ⌜False⌝ ∗ ⌜False⌝) := by
     isplit
     · iintro %hf; cases hf
     · iintro ⟨%mv, _, %hf, _⟩; cases hf
-  rcases hempty with rfl | ⟨e, rfl⟩ | ⟨trId, assoc, isF, isU, rfl⟩ | ⟨msg, rfl⟩ <;>
-  · have hopl_eq : evalOwnPlace κ Φ (.poly id tyApps cArgs trArgs) γt p v aliasFuel = iprop(⌜False⌝) := by
-      conv => lhs; unfold evalOwnPlace; rw [hres_f, hlist, htrs, hget_p]; dsimp only
+  rcases hempty with rfl | ⟨e, rfl⟩ | ⟨tn, trId, assoc, isF, isU, rfl⟩ | ⟨msg, rfl⟩ <;>
+  · have hopl_eq : evalOwnPlace κ Φ (TyApp.polyWith nst id tyApps cArgs trArgs) γt p v aliasFuel = iprop(⌜False⌝) := by
+      conv => lhs; rw [evalOwnPlace_polyWith (aliasFuel := _)]; unfold evalOwnPlacePoly; rw [hres_f, hlist, htrs, hget_p]; dsimp only
       exact match_clean_val_place v hno hbot p _ _
-    have hona_eq : evalOwnNoAddr κ Φ (.poly id tyApps cArgs trArgs) γt v aliasFuel = iprop(⌜False⌝) := by
-      conv => lhs; unfold evalOwnNoAddr; rw [hres_f, hlist, htrs, hget_p]; dsimp only
+    have hona_eq : evalOwnNoAddr κ Φ (TyApp.polyWith nst id tyApps cArgs trArgs) γt v aliasFuel = iprop(⌜False⌝) := by
+      conv => lhs; rw [evalOwnNoAddr_polyWith (aliasFuel := _)]; unfold evalOwnNoAddrPoly; rw [hres_f, hlist, htrs, hget_p]; dsimp only
       exact match_clean_val_noAddr v hno hbot (iprop(⌜False⌝) : IProp GF) _
-    have hcon_eq : ∀ mv, concretizesApp κ (.poly id tyApps cArgs trArgs) v mv aliasFuel = iprop(⌜False⌝) := by
-      intro mv; unfold concretizesApp; rw [hres_f, hlist, htrs, hget_p]
+    have hcon_eq : ∀ mv, concretizesApp κ (TyApp.polyWith nst id tyApps cArgs trArgs) v mv aliasFuel = iprop(⌜False⌝) := by
+      intro mv; rw [concretizesApp_polyWith]; unfold concretizesPolyApp; rw [hres_f, hlist, htrs, hget_p]
     rw [hopl_eq, hona_eq]; simp only [hcon_eq]; exact hfalse
 
 private theorem evalOwnPlace_ptrMetadata_iff_ownVal
-    (κ : InstCtx T GF pc sem) (Φ : TyApp → SemTyPreds GF)
+    (κ : InstCtx T GF pc sem) (Φ : TyApp → SemTyPreds GF) (nst : Bool)
     {id : PolyTyId} {tyApps : List TyApp} {cArgs : List Int} {trArgs : List (TraitArg TyApp)}
     {rty' : ResolvedTy} {rTys : List ResolvedTy} {rTrs : List ResolvedTraitRef}
     {pointee : PolyTyId}
-    (hres_f : TyApp.resolve? T pc κ (.poly id tyApps cArgs trArgs) false 64 = .ok rty')
+    (hres_f : TyApp.resolve? T pc κ (TyApp.polyWith nst id tyApps cArgs trArgs) false 64 = .ok rty')
     (hlist : TyApp.resolveList? T pc κ tyApps true 64 = .ok rTys)
     (htrs : TyApp.resolveTraitArgs? T pc κ trArgs = .ok rTrs)
     (hget_p : getPolyTy? pc.bundle id = .ok (.PtrMetadata pointee))
     (γt : LLBCThreadId) (p : MrPlace) (v : LLBCVal)
     (hno : v.hasOuterLoan = false) (hbot : v.hasNoBot = true) (aliasFuel : Nat) :
-    evalOwnPlace κ Φ (.poly id tyApps cArgs trArgs) γt p v aliasFuel ⊣⊢@{IProp GF}
+    evalOwnPlace κ Φ (TyApp.polyWith nst id tyApps cArgs trArgs) γt p v aliasFuel ⊣⊢@{IProp GF}
       iprop(∃ mv, live_place_pts T pc.env p (.own 1) mv rty'.ty ∗
-        concretizesApp κ (.poly id tyApps cArgs trArgs) v mv aliasFuel ∗
-        evalOwnNoAddr κ Φ (.poly id tyApps cArgs trArgs) γt v aliasFuel) := by
-  have hopl_eq : evalOwnPlace κ Φ (.poly id tyApps cArgs trArgs) γt p v aliasFuel =
+        concretizesApp κ (TyApp.polyWith nst id tyApps cArgs trArgs) v mv aliasFuel ∗
+        evalOwnNoAddr κ Φ (TyApp.polyWith nst id tyApps cArgs trArgs) γt v aliasFuel) := by
+  have hopl_eq : evalOwnPlace κ Φ (TyApp.polyWith nst id tyApps cArgs trArgs) γt p v aliasFuel =
       iprop(∃ mv, live_place_pts T pc.env p (.own 1) mv rty'.ty ∗
-        concretizesApp κ (.poly id tyApps cArgs trArgs) v mv 64) := by
-    conv => lhs; unfold evalOwnPlace; rw [hres_f, hlist, htrs, hget_p]; dsimp only
+        concretizesApp κ (TyApp.polyWith nst id tyApps cArgs trArgs) v mv 64) := by
+    conv => lhs; rw [evalOwnPlace_polyWith (aliasFuel := _)]; unfold evalOwnPlacePoly; rw [hres_f, hlist, htrs, hget_p]; dsimp only
     exact match_clean_val_place v hno hbot p _ _
-  have hona_eq : evalOwnNoAddr κ Φ (.poly id tyApps cArgs trArgs) γt v aliasFuel =
-      iprop(∃ mv, concretizesApp κ (.poly id tyApps cArgs trArgs) v mv 64) := by
-    conv => lhs; unfold evalOwnNoAddr; rw [hres_f, hlist, htrs, hget_p]; dsimp only
+  have hona_eq : evalOwnNoAddr κ Φ (TyApp.polyWith nst id tyApps cArgs trArgs) γt v aliasFuel =
+      iprop(∃ mv, concretizesApp κ (TyApp.polyWith nst id tyApps cArgs trArgs) v mv 64) := by
+    conv => lhs; rw [evalOwnNoAddr_polyWith (aliasFuel := _)]; unfold evalOwnNoAddrPoly; rw [hres_f, hlist, htrs, hget_p]; dsimp only
     exact match_clean_val_noAddr v hno hbot (iprop(⌜False⌝) : IProp GF) _
-  have hcon_eq : ∀ mv, concretizesApp κ (.poly id tyApps cArgs trArgs) v mv 64 =
-      concretizesApp κ (.poly id tyApps cArgs trArgs) v mv aliasFuel := by
-    intro mv; unfold concretizesApp; rw [hres_f, hlist, htrs, hget_p]
+  have hcon_eq : ∀ mv, concretizesApp κ (TyApp.polyWith nst id tyApps cArgs trArgs) v mv 64 =
+      concretizesApp κ (TyApp.polyWith nst id tyApps cArgs trArgs) v mv aliasFuel := by
+    intro mv; rw [concretizesApp_polyWith, concretizesApp_polyWith]; unfold concretizesPolyApp; rw [hres_f, hlist, htrs, hget_p]
   rw [hopl_eq, hona_eq]
   isplit
   · iintro ⟨%mv, Hpts, #Hc⟩
@@ -2068,40 +2336,40 @@ private theorem evalOwnPlace_ptrMetadata_iff_ownVal
     rw [hcon_eq mv]; iexact Hc
 
 private theorem evalOwnPlace_pattern_iff_ownVal
-    (κ : InstCtx T GF pc sem) (Φ : TyApp → SemTyPreds GF)
+    (κ : InstCtx T GF pc sem) (Φ : TyApp → SemTyPreds GF) (nst : Bool)
     {id : PolyTyId} {tyApps : List TyApp} {cArgs : List Int} {trArgs : List (TraitArg TyApp)}
     {rty' : ResolvedTy} {rTys : List ResolvedTy} {rTrs : List ResolvedTraitRef}
     {base : PolyTyId} {pred : Option PrimPattern}
-    (hres_f : TyApp.resolve? T pc κ (.poly id tyApps cArgs trArgs) false 64 = .ok rty')
+    (hres_f : TyApp.resolve? T pc κ (TyApp.polyWith nst id tyApps cArgs trArgs) false 64 = .ok rty')
     (hlist : TyApp.resolveList? T pc κ tyApps true 64 = .ok rTys)
     (htrs : TyApp.resolveTraitArgs? T pc κ trArgs = .ok rTrs)
     (hget_p : getPolyTy? pc.bundle id = .ok (.Pattern base pred))
     (γt : LLBCThreadId) (p : MrPlace) (v : LLBCVal)
     (hno : v.hasOuterLoan = false) (hbot : v.hasNoBot = true) (aliasFuel : Nat) :
-    evalOwnPlace κ Φ (.poly id tyApps cArgs trArgs) γt p v aliasFuel ⊣⊢@{IProp GF}
+    evalOwnPlace κ Φ (TyApp.polyWith nst id tyApps cArgs trArgs) γt p v aliasFuel ⊣⊢@{IProp GF}
       iprop(∃ mv, live_place_pts T pc.env p (.own 1) mv rty'.ty ∗
-        concretizesApp κ (.poly id tyApps cArgs trArgs) v mv aliasFuel ∗
-        evalOwnNoAddr κ Φ (.poly id tyApps cArgs trArgs) γt v aliasFuel) := by
+        concretizesApp κ (TyApp.polyWith nst id tyApps cArgs trArgs) v mv aliasFuel ∗
+        evalOwnNoAddr κ Φ (TyApp.polyWith nst id tyApps cArgs trArgs) γt v aliasFuel) := by
   have hfalse : iprop(⌜False⌝) ⊣⊢@{IProp GF}
       iprop(∃ mv, live_place_pts T pc.env p (.own 1) mv rty'.ty ∗ ⌜False⌝ ∗ ⌜False⌝) := by
     isplit
     · iintro %hf; cases hf
     · iintro ⟨%mv, _, %hf, _⟩; cases hf
-  have hopl_eq : evalOwnPlace κ Φ (.poly id tyApps cArgs trArgs) γt p v aliasFuel =
+  have hopl_eq : evalOwnPlace κ Φ (TyApp.polyWith nst id tyApps cArgs trArgs) γt p v aliasFuel =
       (match aliasFuel with
        | 0 => iprop(⌜False⌝)
        | aliasFuel' + 1 =>
          iprop(∃ mv, live_place_pts T pc.env p (.own 1) mv rty'.ty ∗
-           concretizesApp κ (.poly id tyApps cArgs trArgs) v mv (aliasFuel' + 1) ∗
-           evalOwnNoAddr κ Φ (.poly base tyApps cArgs trArgs) γt v aliasFuel')) := by
-    conv => lhs; unfold evalOwnPlace; rw [hres_f, hlist, htrs, hget_p]
+           concretizesApp κ (TyApp.polyWith nst id tyApps cArgs trArgs) v mv (aliasFuel' + 1) ∗
+           evalOwnNoAddr κ Φ (TyApp.polyWith nst base tyApps cArgs trArgs) γt v aliasFuel')) := by
+    conv => lhs; rw [evalOwnPlace_polyWith (aliasFuel := _)]; unfold evalOwnPlacePoly; rw [hres_f, hlist, htrs, hget_p]
     dsimp only
     exact match_clean_val_place v hno hbot p _ _
-  have hona_eq : evalOwnNoAddr κ Φ (.poly id tyApps cArgs trArgs) γt v aliasFuel =
+  have hona_eq : evalOwnNoAddr κ Φ (TyApp.polyWith nst id tyApps cArgs trArgs) γt v aliasFuel =
       (match aliasFuel with
        | 0 => iprop(⌜False⌝)
-       | aliasFuel' + 1 => evalOwnNoAddr κ Φ (.poly base tyApps cArgs trArgs) γt v aliasFuel') := by
-    conv => lhs; unfold evalOwnNoAddr; rw [hres_f, hlist, htrs, hget_p]
+       | aliasFuel' + 1 => evalOwnNoAddr κ Φ (TyApp.polyWith nst base tyApps cArgs trArgs) γt v aliasFuel') := by
+    conv => lhs; rw [evalOwnNoAddr_polyWith (aliasFuel := _)]; unfold evalOwnNoAddrPoly; rw [hres_f, hlist, htrs, hget_p]
     dsimp only
     apply Eq.trans
     · exact match_clean_val_noAddr v hno hbot (iprop(⌜False⌝) : IProp GF) _
@@ -2109,16 +2377,16 @@ private theorem evalOwnPlace_pattern_iff_ownVal
   rw [hopl_eq, hona_eq]
   cases aliasFuel with
   | zero =>
-    have hcon0 : ∀ mv, concretizesApp κ (.poly id tyApps cArgs trArgs) v mv 0 = iprop(⌜False⌝) := by
-      intro mv; unfold concretizesApp; rw [hres_f, hlist, htrs, hget_p]
+    have hcon0 : ∀ mv, concretizesApp κ (TyApp.polyWith nst id tyApps cArgs trArgs) v mv 0 = iprop(⌜False⌝) := by
+      intro mv; rw [concretizesApp_polyWith]; unfold concretizesPolyApp; rw [hres_f, hlist, htrs, hget_p]
     simp only [hcon0]; exact hfalse
   | succ af' => exact BIBase.BiEntails.rfl
 
 private theorem evalOwnPlace_prim_iff_ownVal
-    (κ : InstCtx T GF pc sem) (Φ : TyApp → SemTyPreds GF)
+    (κ : InstCtx T GF pc sem) (Φ : TyApp → SemTyPreds GF) (nst : Bool)
     {id : PolyTyId} {tyApps : List TyApp} {cArgs : List Int} {trArgs : List (TraitArg TyApp)}
     {rty' : ResolvedTy} {rTys : List ResolvedTy} {rTrs : List ResolvedTraitRef} {pty : PolyTyDef}
-    (hres_f : TyApp.resolve? T pc κ (.poly id tyApps cArgs trArgs) false 64 = .ok rty')
+    (hres_f : TyApp.resolve? T pc κ (TyApp.polyWith nst id tyApps cArgs trArgs) false 64 = .ok rty')
     (hlist : TyApp.resolveList? T pc κ tyApps true 64 = .ok rTys)
     (htrs : TyApp.resolveTraitArgs? T pc κ trArgs = .ok rTrs)
     (hget_p : getPolyTy? pc.bundle id = .ok pty)
@@ -2127,14 +2395,16 @@ private theorem evalOwnPlace_prim_iff_ownVal
     (hprim : match pty with
       | .Ref _ _ | .Box _ _ | .Array _ _ | .TypeVar _ _ | .TraitType _ _ _ _ _ | .Adt _ _ _ _ => False
       | _ => True) :
-    evalOwnPlace κ Φ (.poly id tyApps cArgs trArgs) γt p v aliasFuel ⊣⊢@{IProp GF}
+    evalOwnPlace κ Φ (TyApp.polyWith nst id tyApps cArgs trArgs) γt p v aliasFuel ⊣⊢@{IProp GF}
       iprop(∃ mv, live_place_pts T pc.env p (.own 1) mv rty'.ty ∗
-        concretizesApp κ (.poly id tyApps cArgs trArgs) v mv aliasFuel ∗
-        evalOwnNoAddr κ Φ (.poly id tyApps cArgs trArgs) γt v aliasFuel) := by
+        concretizesApp κ (TyApp.polyWith nst id tyApps cArgs trArgs) v mv aliasFuel ∗
+        evalOwnNoAddr κ Φ (TyApp.polyWith nst id tyApps cArgs trArgs) γt v aliasFuel) := by
   cases pty with
   | Ref _ _ | Box _ _ | Array _ _ | TypeVar _ _ | TraitType _ _ _ _ _ | Adt _ _ _ _ => exact False.elim hprim
   | Int it =>
-    unfold evalOwnPlace evalOwnNoAddr concretizesApp
+    rw [evalOwnPlace_polyWith (aliasFuel := _), evalOwnNoAddr_polyWith (aliasFuel := _)]
+    simp only [concretizesApp_polyWith]
+    unfold evalOwnPlacePoly evalOwnNoAddrPoly concretizesPolyApp
     rw [hres_f, hlist, htrs, hget_p]; dsimp only
     clean_outer_loan hno hbot; clean_outer_loan hno hbot
     isplit
@@ -2148,7 +2418,9 @@ private theorem evalOwnPlace_prim_iff_ownVal
       iexists n₁; isplitr; · { ipureintro; exact ⟨hv1, hrep⟩ }
       · iexact Hpts
   | Bool =>
-    unfold evalOwnPlace evalOwnNoAddr concretizesApp
+    rw [evalOwnPlace_polyWith (aliasFuel := _), evalOwnNoAddr_polyWith (aliasFuel := _)]
+    simp only [concretizesApp_polyWith]
+    unfold evalOwnPlacePoly evalOwnNoAddrPoly concretizesPolyApp
     rw [hres_f, hlist, htrs, hget_p]; dsimp only
     clean_outer_loan hno hbot; clean_outer_loan hno hbot
     isplit
@@ -2161,7 +2433,9 @@ private theorem evalOwnPlace_prim_iff_ownVal
       iexists b₁; isplitr; · { ipureintro; exact hv₁.1 }
       · iexact Hpts
   | Char =>
-    unfold evalOwnPlace evalOwnNoAddr concretizesApp
+    rw [evalOwnPlace_polyWith (aliasFuel := _), evalOwnNoAddr_polyWith (aliasFuel := _)]
+    simp only [concretizesApp_polyWith]
+    unfold evalOwnPlacePoly evalOwnNoAddrPoly concretizesPolyApp
     rw [hres_f, hlist, htrs, hget_p]; dsimp only
     clean_outer_loan hno hbot; clean_outer_loan hno hbot
     isplit
@@ -2175,7 +2449,9 @@ private theorem evalOwnPlace_prim_iff_ownVal
       iexists c₁; isplitr; · { ipureintro; exact ⟨hv1, hrep⟩ }
       · iexact Hpts
   | RawByte =>
-    unfold evalOwnPlace evalOwnNoAddr concretizesApp
+    rw [evalOwnPlace_polyWith (aliasFuel := _), evalOwnNoAddr_polyWith (aliasFuel := _)]
+    simp only [concretizesApp_polyWith]
+    unfold evalOwnPlacePoly evalOwnNoAddrPoly concretizesPolyApp
     rw [hres_f, hlist, htrs, hget_p]; dsimp only
     clean_outer_loan hno hbot; clean_outer_loan hno hbot
     isplit
@@ -2188,7 +2464,9 @@ private theorem evalOwnPlace_prim_iff_ownVal
       iexists b₁; isplitr; · { ipureintro; exact hv₁.1 }
       · iexact Hpts
   | FnDef =>
-    unfold evalOwnPlace evalOwnNoAddr concretizesApp
+    rw [evalOwnPlace_polyWith (aliasFuel := _), evalOwnNoAddr_polyWith (aliasFuel := _)]
+    simp only [concretizesApp_polyWith]
+    unfold evalOwnPlacePoly evalOwnNoAddrPoly concretizesPolyApp
     rw [hres_f, hlist, htrs, hget_p]; dsimp only
     clean_outer_loan hno hbot; clean_outer_loan hno hbot
     isplit
@@ -2200,7 +2478,9 @@ private theorem evalOwnPlace_prim_iff_ownVal
       subst hmv; isplitr; · { ipureintro; exact hv }
       · iexact Hpts
   | FnPtr =>
-    unfold evalOwnPlace evalOwnNoAddr concretizesApp
+    rw [evalOwnPlace_polyWith (aliasFuel := _), evalOwnNoAddr_polyWith (aliasFuel := _)]
+    simp only [concretizesApp_polyWith]
+    unfold evalOwnPlacePoly evalOwnNoAddrPoly concretizesPolyApp
     rw [hres_f, hlist, htrs, hget_p]; dsimp only
     clean_outer_loan hno hbot; clean_outer_loan hno hbot
     isplit
@@ -2217,31 +2497,33 @@ private theorem evalOwnPlace_prim_iff_ownVal
       iexists ptr₁; isplitr; · { ipureintro; exact hv }
       · iexact Hpts
   | RawPtr pointee =>
-    exact evalOwnPlace_rawPtr_iff_ownVal κ Φ hres_f hlist htrs hget_p (Or.inl ⟨pointee, rfl⟩) γt p v hno hbot aliasFuel
+    exact evalOwnPlace_rawPtr_iff_ownVal κ Φ nst hres_f hlist htrs hget_p (Or.inl ⟨pointee, rfl⟩) γt p v hno hbot aliasFuel
   | DynMetadata pointee =>
-    exact evalOwnPlace_rawPtr_iff_ownVal κ Φ hres_f hlist htrs hget_p (Or.inr ⟨pointee, rfl⟩) γt p v hno hbot aliasFuel
+    exact evalOwnPlace_rawPtr_iff_ownVal κ Φ nst hres_f hlist htrs hget_p (Or.inr (Or.inl ⟨pointee, rfl⟩)) γt p v hno hbot aliasFuel
+  | VTablePtr tid =>
+    exact evalOwnPlace_rawPtr_iff_ownVal κ Φ nst hres_f hlist htrs hget_p (Or.inr (Or.inr ⟨tid, rfl⟩)) γt p v hno hbot aliasFuel
   | Never =>
-    exact evalOwnPlace_empty_iff_ownVal κ Φ hres_f hlist htrs hget_p (Or.inl rfl) γt p v hno hbot aliasFuel
+    exact evalOwnPlace_empty_iff_ownVal κ Φ nst hres_f hlist htrs hget_p (Or.inl rfl) γt p v hno hbot aliasFuel
   | Slice e =>
-    exact evalOwnPlace_empty_iff_ownVal κ Φ hres_f hlist htrs hget_p (Or.inr (Or.inl ⟨e, rfl⟩)) γt p v hno hbot aliasFuel
-  | DynTrait trId assoc isF isU =>
-    exact evalOwnPlace_empty_iff_ownVal κ Φ hres_f hlist htrs hget_p
-      (Or.inr (Or.inr (Or.inl ⟨trId, assoc, isF, isU, rfl⟩))) γt p v hno hbot aliasFuel
+    exact evalOwnPlace_empty_iff_ownVal κ Φ nst hres_f hlist htrs hget_p (Or.inr (Or.inl ⟨e, rfl⟩)) γt p v hno hbot aliasFuel
+  | DynTrait tn trId assoc isF isU =>
+    exact evalOwnPlace_empty_iff_ownVal κ Φ nst hres_f hlist htrs hget_p
+      (Or.inr (Or.inr (Or.inl ⟨tn, trId, assoc, isF, isU, rfl⟩))) γt p v hno hbot aliasFuel
   | Unsupported msg =>
-    exact evalOwnPlace_empty_iff_ownVal κ Φ hres_f hlist htrs hget_p
+    exact evalOwnPlace_empty_iff_ownVal κ Φ nst hres_f hlist htrs hget_p
       (Or.inr (Or.inr (Or.inr ⟨msg, rfl⟩))) γt p v hno hbot aliasFuel
   | PtrMetadata _ =>
-    exact evalOwnPlace_ptrMetadata_iff_ownVal κ Φ hres_f hlist htrs hget_p γt p v hno hbot aliasFuel
+    exact evalOwnPlace_ptrMetadata_iff_ownVal κ Φ nst hres_f hlist htrs hget_p γt p v hno hbot aliasFuel
   | Pattern _ _ =>
-    exact evalOwnPlace_pattern_iff_ownVal κ Φ hres_f hlist htrs hget_p γt p v hno hbot aliasFuel
+    exact evalOwnPlace_pattern_iff_ownVal κ Φ nst hres_f hlist htrs hget_p γt p v hno hbot aliasFuel
 
 private theorem evalOwnPlace_array_iff_ownVal
-    (κ : InstCtx T GF pc sem) (Φ : TyApp → SemTyPreds GF)
+    (κ : InstCtx T GF pc sem) (Φ : TyApp → SemTyPreds GF) (nst : Bool)
     {id : PolyTyId} {tyApps : List TyApp} {cArgs : List Int} {trArgs : List (TraitArg TyApp)}
     {rty' : ResolvedTy} {rTys : List ResolvedTy} {rTrs : List ResolvedTraitRef}
     {elem : PolyTyId} {count : PolyConst}
     {rElem : ResolvedTy} {mCount : Int} {elemSz : Size} {elemAl : Align}
-    (hres_f : TyApp.resolve? T pc κ (.poly id tyApps cArgs trArgs) false 64 = .ok rty')
+    (hres_f : TyApp.resolve? T pc κ (TyApp.polyWith nst id tyApps cArgs trArgs) false 64 = .ok rty')
     (hlist : TyApp.resolveList? T pc κ tyApps true 64 = .ok rTys)
     (htrs : TyApp.resolveTraitArgs? T pc κ trArgs = .ok rTrs)
     (hget_p : getPolyTy? pc.bundle id = .ok (.Array elem count))
@@ -2250,23 +2532,24 @@ private theorem evalOwnPlace_array_iff_ownVal
     (hwf_arr : Ty.Wf T pc.env.prog (rElem.ty.Array mCount))
     (γt : LLBCThreadId) (p : MrPlace) (v : LLBCVal)
     (hno : v.hasOuterLoan = false) (hbot : v.hasNoBot = true) (aliasFuel : Nat)
-    (hstep_elem : ∀ vs, v = .array vs → ∀ k w, w ∈ vs →
-      evalOwnPlace κ Φ (.poly elem tyApps cArgs trArgs) γt (placeOffset p ⟨k * elemSz.raw⟩) w 64 ⊣⊢@{IProp GF}
+    (hstep_elem : ∀ vs, v = .array vs → vs.length = mCount.toNat → ∀ k w, w ∈ vs →
+      evalOwnPlace κ Φ (TyApp.polyWith nst elem tyApps cArgs trArgs) γt
+          (placeOffset p ⟨k * elemSz.raw⟩) w aliasFuel ⊣⊢@{IProp GF}
         iprop(∃ mv, live_place_pts T pc.env (placeOffset p ⟨k * elemSz.raw⟩) (.own 1) mv rElem.ty ∗
-          concretizesApp κ (.poly elem tyApps cArgs trArgs) w mv 64 ∗
-          evalOwnNoAddr κ Φ (.poly elem tyApps cArgs trArgs) γt w 64)) :
-    evalOwnPlace κ Φ (.poly id tyApps cArgs trArgs) γt p v aliasFuel ⊣⊢@{IProp GF}
+          concretizesApp κ (TyApp.polyWith nst elem tyApps cArgs trArgs) w mv aliasFuel ∗
+          evalOwnNoAddr κ Φ (TyApp.polyWith nst elem tyApps cArgs trArgs) γt w aliasFuel)) :
+    evalOwnPlace κ Φ (TyApp.polyWith nst id tyApps cArgs trArgs) γt p v aliasFuel ⊣⊢@{IProp GF}
       iprop(∃ mv, live_place_pts T pc.env p (.own 1) mv rty'.ty ∗
-        concretizesApp κ (.poly id tyApps cArgs trArgs) v mv aliasFuel ∗
-        evalOwnNoAddr κ Φ (.poly id tyApps cArgs trArgs) γt v aliasFuel) := by
+        concretizesApp κ (TyApp.polyWith nst id tyApps cArgs trArgs) v mv aliasFuel ∗
+        evalOwnNoAddr κ Φ (TyApp.polyWith nst id tyApps cArgs trArgs) γt v aliasFuel) := by
   have hfalse : iprop(⌜False⌝) ⊣⊢@{IProp GF}
       iprop(∃ mv, live_place_pts T pc.env p (.own 1) mv (rElem.ty.Array mCount) ∗ ⌜False⌝ ∗ ⌜False⌝) := by
     isplit
     · iintro %hf; cases hf
     · iintro ⟨%mv, _, %hf, _⟩; cases hf
-  have hopl_eq := evalOwnPlace_array_eq κ Φ hres_f hlist htrs hget_p γt p v aliasFuel hno hbot
-  have hona_eq := evalOwnNoAddr_array_eq κ Φ hres_f hlist htrs hget_p γt v aliasFuel hno hbot
-  have hcon_eq := concretizesApp_array_eq κ hres_f hlist htrs hget_p v
+  have hopl_eq := evalOwnPlace_array_eq κ Φ nst hres_f hlist htrs hget_p γt p v aliasFuel hno hbot
+  have hona_eq := evalOwnNoAddr_array_eq κ Φ nst hres_f hlist htrs hget_p γt v aliasFuel hno hbot
+  have hcon_eq := concretizesApp_array_eq κ nst hres_f hlist htrs hget_p v
   rw [hopl_eq, hona_eq]; simp only [hcon_eq _ aliasFuel]
   rw [hr_ty]
   cases v with
@@ -2276,8 +2559,9 @@ private theorem evalOwnPlace_array_iff_ownVal
     by_cases hlen : vs.length = mCount.toNat
     · have h_if : (vs.length == mCount.toNat) = true := beq_iff_eq.mpr hlen
       rw [h_if]; simp only [↓reduceIte]
-      have har_iff := evalOwnPlaceArrayElems_iff_ownVal κ Φ (.poly elem tyApps cArgs trArgs)
-        rElem.ty p elemSz 0 γt vs (hstep_elem vs rfl)
+      have har_iff := evalOwnPlaceArrayElems_iff_ownVal κ Φ
+        (TyApp.polyWith nst elem tyApps cArgs trArgs) rElem.ty p elemSz 0 γt vs
+        (hstep_elem vs rfl hlen)
       have hsplit := fun mvs => live_place_pts_array_split (GF := GF) pc.env p (.own 1)
         mvs rElem.ty mCount elemSz elemAl hwf_arr hlay_elem
       isplit
@@ -2314,12 +2598,12 @@ private theorem evalOwnPlace_array_iff_ownVal
   | _ => dsimp only; exact hfalse
 
 private theorem evalOwnPlace_adt_alias_iff_ownVal
-    (κ : InstCtx T GF pc sem) (Φ : TyApp → SemTyPreds GF)
+    (κ : InstCtx T GF pc sem) (Φ : TyApp → SemTyPreds GF) (nst : Bool)
     {id : PolyTyId} {tyApps : List TyApp} {cArgs : List Int} {trArgs : List (TraitArg TyApp)}
     {rty' : ResolvedTy} {rTys : List ResolvedTy} {rTrs : List ResolvedTraitRef}
     {declId : Nat} {tArgs : List PolyTyId} {cArgs' : List PolyConst} {trArgs' : List TraitRefId}
     {adt : PolyAdtDecl} {mConsts' : List Int} {rTraits' : List ResolvedTraitRef} {inner : PolyTyId}
-    (hres_f : TyApp.resolve? T pc κ (.poly id tyApps cArgs trArgs) false 64 = .ok rty')
+    (hres_f : TyApp.resolve? T pc κ (TyApp.polyWith nst id tyApps cArgs trArgs) false 64 = .ok rty')
     (hlist : TyApp.resolveList? T pc κ tyApps true 64 = .ok rTys)
     (htrs : TyApp.resolveTraitArgs? T pc κ trArgs = .ok rTrs)
     (hget_p : getPolyTy? pc.bundle id = .ok (.Adt declId tArgs cArgs' trArgs'))
@@ -2329,49 +2613,55 @@ private theorem evalOwnPlace_adt_alias_iff_ownVal
     (hkind : adt.kind = .Alias inner)
     (γt : LLBCThreadId) (p : MrPlace) (v : LLBCVal)
     (hno : v.hasOuterLoan = false) (hbot : v.hasNoBot = true) (aliasFuel : Nat)
-    (hrec : ∀ af', aliasFuel = af' + 1 →
-      let subApps := tArgs.map (fun tid => TyApp.poly tid tyApps cArgs trArgs)
+    (hinner_f : ∀ af', aliasFuel = af' + 1 →
+      let subApps := mkAdtSubApps pc.bundle adt tArgs tyApps cArgs trArgs nst
       let subTrArgs := buildTraitArgs pc.bundle tyApps cArgs trArgs trArgs' rTraits'
-      evalOwnPlace κ Φ (.poly inner subApps mConsts' subTrArgs) γt p v af' ⊣⊢@{IProp GF}
+      TyApp.resolve? T pc κ (TyApp.polyWith nst inner subApps mConsts' subTrArgs) false 64 = .ok rty')
+    (hrec : ∀ af', aliasFuel = af' + 1 →
+      let subApps := mkAdtSubApps pc.bundle adt tArgs tyApps cArgs trArgs nst
+      let subTrArgs := buildTraitArgs pc.bundle tyApps cArgs trArgs trArgs' rTraits'
+      evalOwnPlace κ Φ (TyApp.polyWith nst inner subApps mConsts' subTrArgs) γt p v af' ⊣⊢@{IProp GF}
         iprop(∃ mv, live_place_pts T pc.env p (.own 1) mv rty'.ty ∗
-          concretizesApp κ (.poly inner subApps mConsts' subTrArgs) v mv af' ∗
-          evalOwnNoAddr κ Φ (.poly inner subApps mConsts' subTrArgs) γt v af')) :
-    evalOwnPlace κ Φ (.poly id tyApps cArgs trArgs) γt p v aliasFuel ⊣⊢@{IProp GF}
+          concretizesApp κ (TyApp.polyWith nst inner subApps mConsts' subTrArgs) v mv af' ∗
+          evalOwnNoAddr κ Φ (TyApp.polyWith nst inner subApps mConsts' subTrArgs) γt v af')) :
+    evalOwnPlace κ Φ (TyApp.polyWith nst id tyApps cArgs trArgs) γt p v aliasFuel ⊣⊢@{IProp GF}
       iprop(∃ mv, live_place_pts T pc.env p (.own 1) mv rty'.ty ∗
-        concretizesApp κ (.poly id tyApps cArgs trArgs) v mv aliasFuel ∗
-        evalOwnNoAddr κ Φ (.poly id tyApps cArgs trArgs) γt v aliasFuel) := by
+        concretizesApp κ (TyApp.polyWith nst id tyApps cArgs trArgs) v mv aliasFuel ∗
+        evalOwnNoAddr κ Φ (TyApp.polyWith nst id tyApps cArgs trArgs) γt v aliasFuel) := by
   have hfalse : iprop(⌜False⌝) ⊣⊢@{IProp GF}
       iprop(∃ mv, live_place_pts T pc.env p (.own 1) mv rty'.ty ∗ ⌜False⌝ ∗ ⌜False⌝) := by
     isplit
     · iintro %hf; cases hf
     · iintro ⟨%mv, _, %hf, _⟩; cases hf
-  let subApps := tArgs.map (fun tid => TyApp.poly tid tyApps cArgs trArgs)
+  let subApps := mkAdtSubApps pc.bundle adt tArgs tyApps cArgs trArgs nst
   let subTrArgs := buildTraitArgs pc.bundle tyApps cArgs trArgs trArgs' rTraits'
-  have hopl_eq : evalOwnPlace κ Φ (.poly id tyApps cArgs trArgs) γt p v aliasFuel =
+  have hopl_eq : evalOwnPlace κ Φ (TyApp.polyWith nst id tyApps cArgs trArgs) γt p v aliasFuel =
       (match aliasFuel with
        | 0 => iprop(⌜False⌝)
-       | af' + 1 => evalOwnPlace κ Φ (.poly inner subApps mConsts' subTrArgs) γt p v af') := by
-    conv => lhs; unfold evalOwnPlace; rw [hres_f, hlist, htrs, hget_p]
+       | af' + 1 => evalOwnPlace κ Φ (TyApp.polyWith nst inner subApps mConsts' subTrArgs) γt p v af') := by
+    conv => lhs; rw [evalOwnPlace_polyWith (aliasFuel := _)]; unfold evalOwnPlacePoly; rw [hres_f, hlist, htrs, hget_p]
     dsimp only
     refine (match_clean_val_place v hno hbot p _ _).trans ?_
     rw [hadt, hct]; dsimp only; rw [hkind]
     cases aliasFuel <;> dsimp only
-  have hona_eq : evalOwnNoAddr κ Φ (.poly id tyApps cArgs trArgs) γt v aliasFuel =
+  have hona_eq : evalOwnNoAddr κ Φ (TyApp.polyWith nst id tyApps cArgs trArgs) γt v aliasFuel =
       (match aliasFuel with
        | 0 => iprop(⌜False⌝)
-       | af' + 1 => evalOwnNoAddr κ Φ (.poly inner subApps mConsts' subTrArgs) γt v af') := by
-    conv => lhs; unfold evalOwnNoAddr; rw [hres_f, hlist, htrs, hget_p]
+       | af' + 1 => evalOwnNoAddr κ Φ (TyApp.polyWith nst inner subApps mConsts' subTrArgs) γt v af') := by
+    conv => lhs; rw [evalOwnNoAddr_polyWith (aliasFuel := _)]; unfold evalOwnNoAddrPoly; rw [hres_f, hlist, htrs, hget_p]
     dsimp only
     apply Eq.trans
     · exact match_clean_val_noAddr v hno hbot (iprop(⌜False⌝) : IProp GF) _
     rw [hadt, hct]; dsimp only; rw [hkind]
     cases aliasFuel <;> dsimp only
-  have hcon_eq : ∀ mv, concretizesApp κ (.poly id tyApps cArgs trArgs) v mv aliasFuel =
+  have hcon_eq : ∀ mv, concretizesApp κ (TyApp.polyWith nst id tyApps cArgs trArgs) v mv aliasFuel =
       (match aliasFuel with
        | 0 => iprop(⌜False⌝)
-       | af' + 1 => concretizesApp κ (.poly inner subApps mConsts' subTrArgs) v mv af') := by
+       | af' + 1 =>
+         iprop(⌜TyApp.resolve? T pc κ (TyApp.polyWith nst inner subApps mConsts' subTrArgs) false 64 = .ok rty'⌝ ∗
+           concretizesApp κ (TyApp.polyWith nst inner subApps mConsts' subTrArgs) v mv af')) := by
     intro mv
-    conv => lhs; unfold concretizesApp; rw [hres_f, hlist, htrs, hget_p]
+    conv => lhs; rw [concretizesApp_polyWith]; unfold concretizesPolyApp; rw [hres_f, hlist, htrs, hget_p]
     dsimp only; rw [hadt]
     split
     · rename_i adt' mConsts'' rTraits'' hadt' hct'
@@ -2391,66 +2681,63 @@ private theorem evalOwnPlace_adt_alias_iff_ownVal
   rw [hopl_eq, hona_eq]; simp only [hcon_eq]
   cases aliasFuel with
   | zero => exact hfalse
-  | succ af' => exact hrec af' rfl
-
-private theorem evalOwnPlace_rec_ownPlace_iff_ownVal
-    (hFuel : BundleFuelStable T pc.bundle)
-    (hSemWf : SemCtxOwnValWf sem)
-    (κ : InstCtx T GF pc sem)
-    (Φ : TyApp → SemTyPreds GF)
-    (hΦ : ∀ (t : TyApp) (rty : ResolvedTy),
-      TyApp.TraitRefsWf T pc.env.prog t →
-      TyApp.resolve? T pc κ t true 64 = .ok rty →
-      ∀ γt p v, v.hasOuterLoan = false → v.hasNoBot = true → v.hasNoOuterUnsafeCell = true →
-        (Φ t).ownPlace γt p v ⊣⊢@{IProp GF}
-          iprop(∃ mv, live_place_pts T pc.env p (.own 1) mv rty.ty ∗
-            concretizesApp κ t v mv 64 ∗
-            (Φ t).ownNoAddr γt v))
-    (t : TyApp) (rty : ResolvedTy)
-    (htr : TyApp.TraitRefsWf T pc.env.prog t)
-    (hres : TyApp.resolve? T pc κ t true 64 = .ok rty)
-    (γt : LLBCThreadId) (p : MrPlace) (v : LLBCVal)
-    (hno : v.hasOuterLoan = false) (hbot : v.hasNoBot = true)
-    (huc : v.hasNoOuterUnsafeCell = true) (aliasFuel : Nat) :
-    evalOwnPlace κ Φ t γt p v aliasFuel ⊣⊢@{IProp GF}
-      iprop(∃ mv, live_place_pts T pc.env p (.own 1) mv rty.ty ∗
-        concretizesApp κ t v mv aliasFuel ∗
-        evalOwnNoAddr κ Φ t γt v aliasFuel) := by
-  have hfalse : iprop(⌜False⌝) ⊣⊢@{IProp GF}
-      iprop(∃ mv, live_place_pts T pc.env p (.own 1) mv rty.ty ∗ ⌜False⌝ ∗ ⌜False⌝) := by
+  | succ af' =>
+    have hf := hinner_f af' rfl
+    have hr := hrec af' rfl
     isplit
-    · iintro %hf; cases hf
-    · iintro ⟨%mv, _, %hf, _⟩; cases hf
-  cases ht_eq : t with
-  | base i =>
-    rw [ht_eq] at htr hres
-    unfold TyApp.resolve? at hres
-    unfold evalOwnPlace concretizesApp evalOwnNoAddr
-    cases hget : κ.tyArgs[i]? with
-    | none => rw [hget] at hres; simp [throw, throwThe, MonadExceptOf.throw] at hres
-    | some I =>
-      rw [hget] at hres; dsimp only at hres
-      simp only [Bool.not_true, Bool.and_false, Bool.false_eq_true, ↓reduceIte,
-        Pure.pure, Except.pure, Except.ok.injEq] at hres
-      subst hres
-      exact I.ownPlace_iff_ownVal γt p v hno hbot huc
-  | assoc c a =>
-    rw [ht_eq] at htr hres
-    unfold TyApp.resolve? at hres
-    unfold evalOwnPlace concretizesApp evalOwnNoAddr
-    cases hget : κ.traitArgs[c]?.bind (·.assocSem a) with
-    | none => rw [hget] at hres; simp [throw, throwThe, MonadExceptOf.throw] at hres
-    | some I =>
-      rw [hget] at hres; dsimp only at hres
-      simp only [Bool.not_true, Bool.and_false, Bool.false_eq_true, ↓reduceIte,
-        Pure.pure, Except.pure, Except.ok.injEq] at hres
-      subst hres
-      exact I.ownPlace_iff_ownVal γt p v hno hbot huc
-  | poly id tyApps cArgs trArgs =>
-    rw [ht_eq] at htr hres
-    cases hres_f : TyApp.resolve? T pc κ (.poly id tyApps cArgs trArgs) false 64 with
+    · iintro H
+      ihave ⟨%mv, Hpts, Hc, Hna⟩ := hr.mp $$ H
+      iexists mv; isplitl [Hpts]; · iexact Hpts
+      isplitr [Hna]
+      · isplitr; · { ipureintro; exact hf }
+        · iexact Hc
+      · iexact Hna
+    · iintro ⟨%mv, Hpts, ⟨_, Hc⟩, Hna⟩
+      iapply hr.mpr
+      iexists mv; iframe Hpts Hc Hna
+
+mutual
+  private theorem evalOwnPlacePoly_ownPlace_iff_ownVal
+      (hFuel : BundleFuelStable T pc.bundle)
+      (hSemWf : SemCtxOwnValWf sem)
+      (κ : InstCtx T GF pc sem)
+      (Φ : TyApp → SemTyPreds GF)
+      (hΦ : ∀ (t : TyApp) (rty : ResolvedTy),
+        TyApp.TraitRefsWf T pc.env.prog t →
+        TyAppNoCycleStubs t →
+        TyApp.resolve? T pc κ t true 64 = .ok rty →
+        rty.pointee.layout.isSized = true →
+        ∀ γt p v, v.hasOuterLoan = false → v.hasNoBot = true → v.hasNoOuterUnsafeCell = true →
+          (rty.pointee.freeze = true ∨ v.hasNoOuterAdt = true) →
+          (Φ t).ownPlace γt p v ⊣⊢@{IProp GF}
+            iprop(∃ mv, live_place_pts T pc.env p (.own 1) mv rty.ty ∗
+              concretizesApp κ t v mv 64 ∗
+              (Φ t).ownNoAddr γt v))
+      (nst : Bool) (id : PolyTyId) (tyApps : List TyApp) (cArgs : List Int) (trArgs : List (TraitArg TyApp))
+      (rty : ResolvedTy)
+      (htr : TyApp.TraitRefsWf T pc.env.prog (TyApp.polyWith nst id tyApps cArgs trArgs))
+      (hnc : TyAppNoCycleStubs (TyApp.polyWith nst id tyApps cArgs trArgs))
+      (hres : TyApp.resolve? T pc κ (TyApp.polyWith nst id tyApps cArgs trArgs) true 64 = .ok rty)
+      (hsized : rty.pointee.layout.isSized = true)
+      (γt : LLBCThreadId) (p : MrPlace) (v : LLBCVal)
+      (hno : v.hasOuterLoan = false) (hbot : v.hasNoBot = true)
+      (huc : v.hasNoOuterUnsafeCell = true)
+      (hadt_v : rty.pointee.freeze = true ∨ v.hasNoOuterAdt = true)
+      (aliasFuel : Nat) :
+      evalOwnPlace κ Φ (TyApp.polyWith nst id tyApps cArgs trArgs) γt p v aliasFuel ⊣⊢@{IProp GF}
+        iprop(∃ mv, live_place_pts T pc.env p (.own 1) mv rty.ty ∗
+          concretizesApp κ (TyApp.polyWith nst id tyApps cArgs trArgs) v mv aliasFuel ∗
+          evalOwnNoAddr κ Φ (TyApp.polyWith nst id tyApps cArgs trArgs) γt v aliasFuel) := by
+    have hfalse : iprop(⌜False⌝) ⊣⊢@{IProp GF}
+        iprop(∃ mv, live_place_pts T pc.env p (.own 1) mv rty.ty ∗ ⌜False⌝ ∗ ⌜False⌝) := by
+      isplit
+      · iintro %hf; cases hf
+      · iintro ⟨%mv, _, %hf, _⟩; cases hf
+    cases hres_f : TyApp.resolve? T pc κ (TyApp.polyWith nst id tyApps cArgs trArgs) false 64 with
     | error _ =>
-      unfold evalOwnPlace concretizesApp evalOwnNoAddr
+      rw [evalOwnPlace_polyWith (aliasFuel := _), evalOwnNoAddr_polyWith (aliasFuel := _)]
+      simp only [concretizesApp_polyWith]
+      unfold evalOwnPlacePoly evalOwnNoAddrPoly concretizesPolyApp
       rw [hres_f]; dsimp only; exact hfalse
     | ok rty' =>
       have hr_eq : rty' = rty := by
@@ -2458,13 +2745,14 @@ private theorem evalOwnPlace_rec_ownPlace_iff_ownVal
         rw [hres] at ht'; exact (Except.ok.inj ht').symm
       subst hr_eq
       have hres_f' := hres_f
-      unfold TyApp.resolve? at hres_f'
+      rw [TyApp.resolve?_polyWith pc κ nst id tyApps cArgs trArgs false 64] at hres_f'
       obtain ⟨rTys, hlist, hrest0⟩ := except_bind_ok_laws hres_f'
       obtain ⟨rTrs, htrs, hpoly⟩ := except_bind_ok_laws hrest0
       have hpoly' := hpoly
       unfold MiniRust.Poly.resolvePoly? at hpoly'
       obtain ⟨pty, hget_p, hrest⟩ := except_bind_ok_laws hpoly'
-      have htr_poly := TyApp.traitRefsWf_poly.mp htr
+      have htr_poly := TyApp.traitRefsWf_polyWith.mp htr
+      have hnc_poly := tyAppNoCycleStubs_polyWith.mp hnc
       have hrTys_wf : ∀ r ∈ rTys, LLBC.Poly.ResolvedTyWf T pc.env.prog r :=
         TyApp.resolveList?_wf pc κ htr_poly.1 hlist
       have hrTrs_wf : ∀ r ∈ rTrs, LLBC.Poly.ResolvedTraitRefWf T pc.env.prog r :=
@@ -2472,110 +2760,135 @@ private theorem evalOwnPlace_rec_ownPlace_iff_ownVal
       have hmonoWf : LLBC.Poly.MonoEnvWf T pc.env.prog
           { tyArgs := rTys, constArgs := cArgs, traitArgs := rTrs } :=
         ⟨hrTys_wf, hrTrs_wf⟩
+      have hrTys_nc : ∀ r ∈ rTys, r.isCycleStub = false :=
+        TyApp.resolveList?_isCycleStub_false κ hnc_poly.1 hlist
+      have hrTrs_nc : ∀ r ∈ rTrs, LLBC.Poly.ResolvedTraitRefAll (fun x => x.isCycleStub = false) r :=
+        TyApp.resolveTraitArgs?_noCycleStubs κ hnc_poly.2 htrs
+      have henv_nc : LLBC.Poly.MonoEnvAll (fun r => r.isCycleStub = false)
+          { tyArgs := rTys, constArgs := cArgs, traitArgs := rTrs } :=
+        ⟨hrTys_nc, hrTrs_nc⟩
       cases hpty : pty with
-      | Int _ | Bool | Char | RawByte | FnDef | FnPtr | RawPtr _ | DynMetadata _
-      | Never | Slice _ | DynTrait _ _ _ _ | Unsupported _
+      | Int _ | Bool | Char | RawByte | FnDef | FnPtr | RawPtr _ | DynMetadata _ | VTablePtr _
+      | Never | Slice _ | DynTrait _ _ _ _ _ | Unsupported _
       | PtrMetadata _ | Pattern _ _ =>
         rw [hpty] at hget_p
-        exact evalOwnPlace_prim_iff_ownVal κ Φ hres_f hlist htrs hget_p γt p v hno hbot aliasFuel trivial
+        exact evalOwnPlace_prim_iff_ownVal κ Φ nst hres_f hlist htrs hget_p γt p v hno hbot aliasFuel trivial
       | Ref mutbl inner =>
         rw [hpty] at hget_p
-        exact evalOwnPlace_ref_iff_ownVal κ Φ hres_f hlist htrs hget_p γt p v hno hbot aliasFuel
+        exact evalOwnPlace_ref_iff_ownVal κ Φ nst hres_f hlist htrs hget_p γt p v hno hbot aliasFuel
       | Box inner alloc? =>
         rw [hpty] at hget_p
-        exact evalOwnPlace_box_iff_ownVal κ Φ hres_f hlist htrs hget_p γt p v hno hbot aliasFuel
+        exact evalOwnPlace_box_iff_ownVal κ Φ nst hres_f hlist htrs hget_p γt p v hno hbot aliasFuel
       | Array elem count =>
         rw [hpty] at hget_p hrest
         dsimp only at hrest
-        obtain ⟨rElem, helem63, hrest1⟩ := except_bind_ok_laws hrest
-        obtain ⟨mCount, _, hrest2⟩ := except_bind_ok_laws hrest1
+        obtain ⟨mCount, _, hrest1⟩ := except_bind_ok_laws hrest
         by_cases hneg : mCount < 0
-        · simp [hneg, bind, Except.bind, throw, throwThe, MonadExceptOf.throw] at hrest2
-        · simp only [hneg, ↓reduceIte] at hrest2
+        · simp [hneg, bind, Except.bind, throw, throwThe, MonadExceptOf.throw] at hrest1
+        · simp only [hneg, ↓reduceIte] at hrest1
+          obtain ⟨rElem, helem63, hrest2⟩ := except_bind_ok_laws hrest1
           cases hl : Ty.layout? T (rElem.ty.Array mCount) with
           | none => rw [hl] at hrest2; simp [throw, throwThe, MonadExceptOf.throw] at hrest2
           | some lay =>
             rw [hl] at hrest2; dsimp only at hrest2
-            cases hpl : rElem.pointee.layout with
-            | Sized elemSz elemAl =>
-              rw [hpl] at hrest2; dsimp only at hrest2
-              cases huc_r : rElem.pointee.unsafe_cells with
-              | Sized _ =>
-                rw [huc_r] at hrest2
-                simp only [Pure.pure, Except.pure, Except.ok.injEq] at hrest2
-                have hr_ty : rty'.ty = rElem.ty.Array mCount := by rw [← hrest2]
-                have htr_elem : TyApp.TraitRefsWf T pc.env.prog (.poly elem tyApps cArgs trArgs) := by
-                  rw [TyApp.traitRefsWf_poly]; exact htr_poly
-                have helem_res : TyApp.resolve? T pc κ (.poly elem tyApps cArgs trArgs) false 64 = .ok rElem := by
-                  unfold TyApp.resolve?; rw [hlist]; dsimp only [bind, Except.bind]
-                  rw [htrs]; exact hFuel.up63 helem63
-                have helem_res_t : TyApp.resolve? T pc κ (.poly elem tyApps cArgs trArgs) true 64 = .ok rElem :=
-                  TyApp.resolve?_allowPo_mono pc κ helem_res
-                have hlay_elem : rElem.ty.layout? T = some (.Sized elemSz elemAl) := by
-                  have hwf_e := TyApp.resolve?_wf pc κ htr_elem helem_res
-                  rw [← hpl]; exact hwf_e.2
-                have hwf_arr : Ty.Wf T pc.env.prog (rElem.ty.Array mCount) := by
-                  rw [← hr_ty]; exact (TyApp.resolve?_wf pc κ htr hres_f).1
-                refine evalOwnPlace_array_iff_ownVal κ Φ hres_f hlist htrs hget_p hr_ty hlay_elem hwf_arr
-                  γt p v hno hbot aliasFuel ?_
-                intro vs hv_eq k w hw
-                have hlt : sizeOf w < sizeOf v := by
-                  rw [hv_eq]
-                  have hm := List.sizeOf_lt_of_mem hw
-                  simp only [LLBCVal.array.sizeOf_spec]; omega
-                have hno_vs : vs.any LLBCVal.hasOuterLoan = false := by
-                  rw [hv_eq] at hno; simpa using hno
-                have hbot_vs : vs.all LLBCVal.hasNoBot = true := by
-                  rw [hv_eq] at hbot; simpa using hbot
-                have huc_vs : vs.all LLBCVal.hasNoOuterUnsafeCell = true := by
-                  rw [hv_eq] at huc
-                  unfold LLBCVal.hasNoOuterUnsafeCell at huc
-                  exact all_hasNoOuterUnsafeCell_of_attach huc
-                exact evalOwnPlace_rec_ownPlace_iff_ownVal hFuel hSemWf κ Φ hΦ
-                  (.poly elem tyApps cArgs trArgs) rElem htr_elem helem_res_t γt
-                  (placeOffset p ⟨k * elemSz.raw⟩) w
-                  (hasOuterLoan_mem_of_list hw hno_vs)
-                  (hasNoBot_mem_of_list hw hbot_vs)
-                  (hasNoOuterUnsafeCell_mem_of_list hw huc_vs) 64
-              | _ => rw [huc_r] at hrest2; simp [throw, throwThe, MonadExceptOf.throw] at hrest2
-            | _ => rw [hpl] at hrest2; simp [throw, throwThe, MonadExceptOf.throw] at hrest2
+            cases hlay_arr : lay with
+            | Sized arrSz arrAl =>
+              rw [hlay_arr] at hrest2; dsimp only at hrest2
+              replace hrest2 := except_ite_throw_ok_laws hrest2
+              cases hpl : rElem.pointee.layout with
+              | Sized elemSz elemAl =>
+                rw [hpl] at hrest2; dsimp only at hrest2
+                cases huc_r : rElem.pointee.unsafe_cells with
+                | Sized _ =>
+                  rw [huc_r] at hrest2
+                  simp only [Pure.pure, Except.pure, Except.ok.injEq] at hrest2
+                  have hr_ty : rty'.ty = rElem.ty.Array mCount := by rw [← hrest2]
+                  have hfrz_eq : rty'.pointee.freeze = rElem.pointee.freeze := by rw [← hrest2]
+                  have htr_elem : TyApp.TraitRefsWf T pc.env.prog (TyApp.polyWith nst elem tyApps cArgs trArgs) := by
+                    rw [TyApp.traitRefsWf_polyWith]; exact htr_poly
+                  have hnc_elem : TyAppNoCycleStubs (TyApp.polyWith nst elem tyApps cArgs trArgs) := by
+                    rw [tyAppNoCycleStubs_polyWith]; exact hnc_poly
+                  have helem_res : TyApp.resolve? T pc κ
+                      (TyApp.polyWith nst elem tyApps cArgs trArgs) (false || mCount == 0) 64 = .ok rElem := by
+                    rw [TyApp.resolve?_polyWith pc κ nst elem tyApps cArgs trArgs (false || mCount == 0) 64, hlist]
+                    dsimp only [bind, Except.bind]; rw [htrs]; exact hFuel.up63 helem63
+                  have helem_res_t : TyApp.resolve? T pc κ
+                      (TyApp.polyWith nst elem tyApps cArgs trArgs) true 64 = .ok rElem :=
+                    TyApp.resolve?_allowPo_mono pc κ helem_res
+                  have hsz_elem : rElem.pointee.layout.isSized = true := by rw [hpl]; rfl
+                  have hlay_elem : rElem.ty.layout? T = some (.Sized elemSz elemAl) := by
+                    have hwf_e := TyApp.resolve?_wf pc κ htr_elem helem_res_t
+                    rw [← hpl]; exact hwf_e.layout_eq
+                  have hwf_arr : Ty.Wf T pc.env.prog (rElem.ty.Array mCount) := by
+                    rw [← hr_ty]; exact (TyApp.resolve?_wf pc κ htr hres_f).ty_wf
+                  refine evalOwnPlace_array_iff_ownVal κ Φ nst hres_f hlist htrs hget_p hr_ty hlay_elem hwf_arr
+                    γt p v hno hbot aliasFuel ?_
+                  intro vs hv_eq _hlen k w hw
+                  have hlt : sizeOf w < sizeOf v := by
+                    rw [hv_eq]
+                    have hm := List.sizeOf_lt_of_mem hw
+                    simp only [LLBCVal.array.sizeOf_spec]; omega
+                  have hno_vs : vs.any LLBCVal.hasOuterLoan = false := by
+                    rw [hv_eq] at hno; simpa using hno
+                  have hbot_vs : vs.all LLBCVal.hasNoBot = true := by
+                    rw [hv_eq] at hbot; simpa using hbot
+                  have huc_vs : vs.all LLBCVal.hasNoOuterUnsafeCell = true := by
+                    rw [hv_eq] at huc
+                    unfold LLBCVal.hasNoOuterUnsafeCell at huc
+                    exact all_hasNoOuterUnsafeCell_of_attach huc
+                  have hadt_w : rElem.pointee.freeze = true ∨ w.hasNoOuterAdt = true := by
+                    rcases hadt_v with hfrz | hno_outer
+                    · left; rw [← hfrz_eq]; exact hfrz
+                    · right
+                      rw [hv_eq] at hno_outer
+                      simp only [LLBCVal.hasNoOuterAdt, List.all_eq_true] at hno_outer
+                      exact hno_outer ⟨w, hw⟩ (List.mem_attach _ _)
+                  exact evalOwnPlace_rec_ownPlace_iff_ownVal hFuel hSemWf κ Φ hΦ
+                    (TyApp.polyWith nst elem tyApps cArgs trArgs) rElem htr_elem hnc_elem helem_res_t hsz_elem γt
+                    (placeOffset p ⟨k * elemSz.raw⟩) w
+                    (hasOuterLoan_mem_of_list hw hno_vs)
+                    (hasNoBot_mem_of_list hw hbot_vs)
+                    (hasNoOuterUnsafeCell_mem_of_list hw huc_vs) hadt_w aliasFuel
+                | _ => rw [huc_r] at hrest2; simp [throw, throwThe, MonadExceptOf.throw] at hrest2
+              | _ => rw [hpl] at hrest2; simp [throw, throwThe, MonadExceptOf.throw] at hrest2
+            | _ => rw [hlay_arr] at hrest2; simp [throw, throwThe, MonadExceptOf.throw] at hrest2
       | TypeVar depth vid =>
         rw [hpty] at hget_p hrest
         dsimp only at hrest
-        have hopl_eq : evalOwnPlace κ Φ (.poly id tyApps cArgs trArgs) γt p v aliasFuel =
+        have hopl_eq : evalOwnPlace κ Φ (TyApp.polyWith nst id tyApps cArgs trArgs) γt p v aliasFuel =
             (if depth == 0 then
               match tyApps[vid]? with
               | some a => evalOwnPlace κ Φ a γt p v aliasFuel
               | none => iprop(⌜False⌝)
              else iprop(⌜False⌝)) := by
-          conv => lhs; unfold evalOwnPlace; rw [hres_f, hlist, htrs, hget_p]
+          conv => lhs; rw [evalOwnPlace_polyWith (aliasFuel := _)]; unfold evalOwnPlacePoly; rw [hres_f, hlist, htrs, hget_p]
           dsimp only
           apply Eq.trans
           · exact match_clean_val_place v hno hbot p _ _
           by_cases hd : depth = 0
           · simp only [hd, beq_self_eq_true, ↓reduceIte]; cases tyApps[vid]? <;> rfl
           · simp [hd]
-        have hona_eq : evalOwnNoAddr κ Φ (.poly id tyApps cArgs trArgs) γt v aliasFuel =
+        have hona_eq : evalOwnNoAddr κ Φ (TyApp.polyWith nst id tyApps cArgs trArgs) γt v aliasFuel =
             (if depth == 0 then
               match tyApps[vid]? with
               | some a => evalOwnNoAddr κ Φ a γt v aliasFuel
               | none => iprop(⌜False⌝)
              else iprop(⌜False⌝)) := by
-          conv => lhs; unfold evalOwnNoAddr; rw [hres_f, hlist, htrs, hget_p]
+          conv => lhs; rw [evalOwnNoAddr_polyWith (aliasFuel := _)]; unfold evalOwnNoAddrPoly; rw [hres_f, hlist, htrs, hget_p]
           dsimp only
           apply Eq.trans
           · exact match_clean_val_noAddr v hno hbot (iprop(⌜False⌝) : IProp GF) _
           by_cases hd : depth = 0
           · simp only [hd, beq_self_eq_true, ↓reduceIte]; cases tyApps[vid]? <;> rfl
           · simp [hd]
-        have hcon_eq : ∀ mv, concretizesApp κ (.poly id tyApps cArgs trArgs) v mv aliasFuel =
+        have hcon_eq : ∀ mv, concretizesApp κ (TyApp.polyWith nst id tyApps cArgs trArgs) v mv aliasFuel =
             (if depth == 0 then
               match tyApps[vid]? with
               | some a => concretizesApp κ a v mv aliasFuel
               | none => iprop(⌜False⌝)
              else iprop(⌜False⌝)) := by
           intro mv
-          conv => lhs; unfold concretizesApp; rw [hres_f, hlist, htrs, hget_p]
+          conv => lhs; rw [concretizesApp_polyWith]; unfold concretizesPolyApp; rw [hres_f, hlist, htrs, hget_p]
           dsimp only
           by_cases hd : depth = 0
           · simp only [hd, beq_self_eq_true, ↓reduceIte]; cases tyApps[vid]? <;> rfl
@@ -2586,14 +2899,14 @@ private theorem evalOwnPlace_rec_ownPlace_iff_ownVal
           simp only [beq_self_eq_true, ↓reduceIte, bne_self_eq_false, Bool.false_eq_true] at hrest ⊢
           cases harg : tyApps[vid]? with
           | none =>
-            have hlen_r := resolveList?_length_laws κ tyApps true 64 rTys hlist
+            have hlen_r := TyApp.resolveList?_length pc κ hlist
             have hrn : rTys[vid]? = none :=
               List.getElem?_eq_none (by have := List.getElem?_eq_none_iff.mp harg; omega)
             rw [hrn] at hrest; simp [throw, throwThe, MonadExceptOf.throw] at hrest
           | some a =>
-            have _hlt : sizeOf a < sizeOf t := by
+            have _hlt : sizeOf a < sizeOf (TyApp.polyWith nst id tyApps cArgs trArgs) := by
               have hm := List.sizeOf_lt_of_mem (List.mem_of_getElem? harg)
-              rw [ht_eq]; simp only [TyApp.poly.sizeOf_spec]; omega
+              rw [TyApp.polyWith_sizeOf]; omega
             simp only
             cases hgetR : rTys[vid]? with
             | none => rw [hgetR] at hrest; simp [throw, throwThe, MonadExceptOf.throw] at hrest
@@ -2602,16 +2915,23 @@ private theorem evalOwnPlace_rec_ownPlace_iff_ownVal
               split at hrest
               · simp [Functor.map, Except.map, throw, throwThe, MonadExceptOf.throw] at hrest
               · rename_i hnotpo
-                simp only [Bool.not_false, Bool.and_true, Bool.not_eq_true] at hnotpo
                 simp only [Pure.pure, Except.pure, Except.ok.injEq] at hrest
-                cases hrest
-                have hatrue : TyApp.resolve? T pc κ a true 64 = .ok rty' :=
-                  resolveList?_zip_mem_resolve? κ tyApps rTys hlist a rty'
-                    (mem_zip_of_getElem?_laws tyApps rTys vid a rty' harg hgetR)
+                have hty_eq : r0.ty = rty'.ty := by rw [← hrest]
+                have hpt_eq : r0.pointee = rty'.pointee := by rw [← hrest]
+                have hatrue : TyApp.resolve? T pc κ a true 64 = .ok r0 :=
+                  resolveList?_zip_mem_resolve? κ tyApps rTys hlist a r0
+                    (mem_zip_of_getElem?_laws tyApps rTys vid a r0 harg hgetR)
                 have htr_a : TyApp.TraitRefsWf T pc.env.prog a :=
                   htr_poly.1 a (List.mem_of_getElem? harg)
-                exact evalOwnPlace_rec_ownPlace_iff_ownVal hFuel hSemWf κ Φ hΦ a rty' htr_a hatrue
-                  γt p v hno hbot huc aliasFuel
+                have hnc_a : TyAppNoCycleStubs a :=
+                  hnc_poly.1 a (List.mem_of_getElem? harg)
+                have hsz_a : r0.pointee.layout.isSized = true := by rw [hpt_eq]; exact hsized
+                have hadt_a : r0.pointee.freeze = true ∨ v.hasNoOuterAdt = true := by
+                  rw [hpt_eq]; exact hadt_v
+                have ih := evalOwnPlace_rec_ownPlace_iff_ownVal hFuel hSemWf κ Φ hΦ a r0 htr_a hnc_a
+                  hatrue hsz_a γt p v hno hbot huc hadt_a aliasFuel
+                rw [hty_eq] at ih
+                exact ih
         · have hne_d : (depth == 0) = false := by simp [hd]
           simp only [hne_d, Bool.false_eq_true, ↓reduceIte]
           exact hfalse
@@ -2619,41 +2939,40 @@ private theorem evalOwnPlace_rec_ownPlace_iff_ownVal
         rw [hpty] at hget_p
         cases aliasFuel with
         | zero =>
-          have hopl_eq : evalOwnPlace κ Φ (.poly id tyApps cArgs trArgs) γt p v 0 = iprop(⌜False⌝) := by
-            conv => lhs; unfold evalOwnPlace; rw [hres_f, hlist, htrs, hget_p]
+          have hopl_eq : evalOwnPlace κ Φ (TyApp.polyWith nst id tyApps cArgs trArgs) γt p v 0 = iprop(⌜False⌝) := by
+            conv => lhs; rw [evalOwnPlace_polyWith (aliasFuel := _)]; unfold evalOwnPlacePoly; rw [hres_f, hlist, htrs, hget_p]
             dsimp only; exact match_clean_val_place v hno hbot p _ _
-          have hona_eq : evalOwnNoAddr κ Φ (.poly id tyApps cArgs trArgs) γt v 0 = iprop(⌜False⌝) := by
-            conv => lhs; unfold evalOwnNoAddr; rw [hres_f, hlist, htrs, hget_p]
+          have hona_eq : evalOwnNoAddr κ Φ (TyApp.polyWith nst id tyApps cArgs trArgs) γt v 0 = iprop(⌜False⌝) := by
+            conv => lhs; rw [evalOwnNoAddr_polyWith (aliasFuel := _)]; unfold evalOwnNoAddrPoly; rw [hres_f, hlist, htrs, hget_p]
             dsimp only; exact match_clean_val_noAddr v hno hbot (iprop(⌜False⌝) : IProp GF) _
-          have hcon_eq : ∀ mv, concretizesApp κ (.poly id tyApps cArgs trArgs) v mv 0 = iprop(⌜False⌝) := by
-            intro mv; unfold concretizesApp; rw [hres_f, hlist, htrs, hget_p]
+          have hcon_eq : ∀ mv, concretizesApp κ (TyApp.polyWith nst id tyApps cArgs trArgs) v mv 0 = iprop(⌜False⌝) := by
+            intro mv; rw [concretizesApp_polyWith]; unfold concretizesPolyApp; rw [hres_f, hlist, htrs, hget_p]
           rw [hopl_eq, hona_eq]; simp only [hcon_eq]; exact hfalse
         | succ af' =>
-          have hlt_af : af' < af' + 1 := Nat.lt_succ_self af'
           cases hresTT : resolveTraitTypeApp? T pc.bundle rTys tyApps cArgs rTrs trArgs
-              trId assocId extraTys extraConsts extraTrs with
+              trId assocId extraTys extraConsts extraTrs nst with
           | none =>
-            have hopl_eq : evalOwnPlace κ Φ (.poly id tyApps cArgs trArgs) γt p v (af' + 1) =
+            have hopl_eq : evalOwnPlace κ Φ (TyApp.polyWith nst id tyApps cArgs trArgs) γt p v (af' + 1) =
                 (if isPureScalarTy rty'.ty then
                   iprop(∃ mv, live_place_pts T pc.env p (.own 1) mv rty'.ty ∗
                     concretizesResolvedTy T pc rty'.ty v mv)
                  else iprop(⌜False⌝)) := by
-              conv => lhs; unfold evalOwnPlace; rw [hres_f, hlist, htrs, hget_p]
+              conv => lhs; rw [evalOwnPlace_polyWith (aliasFuel := _)]; unfold evalOwnPlacePoly; rw [hres_f, hlist, htrs, hget_p]
               dsimp only
               refine (match_clean_val_place v hno hbot p _ _).trans ?_
               rw [hresTT]
-            have hona_eq : evalOwnNoAddr κ Φ (.poly id tyApps cArgs trArgs) γt v (af' + 1) =
+            have hona_eq : evalOwnNoAddr κ Φ (TyApp.polyWith nst id tyApps cArgs trArgs) γt v (af' + 1) =
                 (if isPureScalarTy rty'.ty then
                   iprop(∃ mv, concretizesResolvedTy T pc rty'.ty v mv)
                  else iprop(⌜False⌝)) := by
-              conv => lhs; unfold evalOwnNoAddr; rw [hres_f, hlist, htrs, hget_p]
+              conv => lhs; rw [evalOwnNoAddr_polyWith (aliasFuel := _)]; unfold evalOwnNoAddrPoly; rw [hres_f, hlist, htrs, hget_p]
               dsimp only
               refine (match_clean_val_noAddr v hno hbot (iprop(⌜False⌝) : IProp GF) _).trans ?_
               rw [hresTT]
-            have hcon_eq : ∀ mv, concretizesApp κ (.poly id tyApps cArgs trArgs) v mv (af' + 1) =
+            have hcon_eq : ∀ mv, concretizesApp κ (TyApp.polyWith nst id tyApps cArgs trArgs) v mv (af' + 1) =
                 (if isPureScalarTy rty'.ty then concretizesResolvedTy T pc rty'.ty v mv
                  else iprop(⌜False⌝)) := by
-              intro mv; unfold concretizesApp; rw [hres_f, hlist, htrs, hget_p]
+              intro mv; rw [concretizesApp_polyWith]; unfold concretizesPolyApp; rw [hres_f, hlist, htrs, hget_p]
               dsimp only; rw [hresTT]
             rw [hopl_eq, hona_eq]; simp only [hcon_eq]
             by_cases hpure : isPureScalarTy rty'.ty = true
@@ -2669,83 +2988,96 @@ private theorem evalOwnPlace_rec_ownPlace_iff_ownVal
               simp only [hpure_f, Bool.false_eq_true, ↓reduceIte]
               exact hfalse
           | some a =>
-            have hopl_eq : evalOwnPlace κ Φ (.poly id tyApps cArgs trArgs) γt p v (af' + 1) =
-                iprop(⌜TyApp.resolve? T pc κ a false 64 = .ok rty'⌝ ∗
+            have hopl_eq : evalOwnPlace κ Φ (TyApp.polyWith nst id tyApps cArgs trArgs) γt p v (af' + 1) =
+                iprop(⌜∃ r_a, TyApp.resolve? T pc κ a false 64 = .ok r_a ∧
+                        r_a.ty = rty'.ty ∧ r_a.pointee = rty'.pointee⌝ ∗
                   evalOwnPlace κ Φ a γt p v af') := by
-              conv => lhs; unfold evalOwnPlace; rw [hres_f, hlist, htrs, hget_p]
+              conv => lhs; rw [evalOwnPlace_polyWith (aliasFuel := _)]; unfold evalOwnPlacePoly; rw [hres_f, hlist, htrs, hget_p]
               dsimp only
               refine (match_clean_val_place v hno hbot p _ _).trans ?_
               rw [hresTT]
-            have hona_eq : evalOwnNoAddr κ Φ (.poly id tyApps cArgs trArgs) γt v (af' + 1) =
-                iprop(⌜TyApp.resolve? T pc κ a false 64 = .ok rty'⌝ ∗
+            have hona_eq : evalOwnNoAddr κ Φ (TyApp.polyWith nst id tyApps cArgs trArgs) γt v (af' + 1) =
+                iprop(⌜∃ r_a, TyApp.resolve? T pc κ a false 64 = .ok r_a ∧
+                        r_a.ty = rty'.ty ∧ r_a.pointee = rty'.pointee⌝ ∗
                   evalOwnNoAddr κ Φ a γt v af') := by
-              conv => lhs; unfold evalOwnNoAddr; rw [hres_f, hlist, htrs, hget_p]
+              conv => lhs; rw [evalOwnNoAddr_polyWith (aliasFuel := _)]; unfold evalOwnNoAddrPoly; rw [hres_f, hlist, htrs, hget_p]
               dsimp only
               refine (match_clean_val_noAddr v hno hbot (iprop(⌜False⌝) : IProp GF) _).trans ?_
               rw [hresTT]
-            have hcon_eq : ∀ mv, concretizesApp κ (.poly id tyApps cArgs trArgs) v mv (af' + 1) =
-                iprop(⌜TyApp.resolve? T pc κ a false 64 = .ok rty'⌝ ∗
+            have hcon_eq : ∀ mv, concretizesApp κ (TyApp.polyWith nst id tyApps cArgs trArgs) v mv (af' + 1) =
+                iprop(⌜∃ r_a, TyApp.resolve? T pc κ a false 64 = .ok r_a ∧
+                        r_a.ty = rty'.ty ∧ r_a.pointee = rty'.pointee⌝ ∗
                   concretizesApp κ a v mv af') := by
-              intro mv; conv => lhs; unfold concretizesApp; rw [hres_f, hlist, htrs, hget_p]
+              intro mv; conv => lhs; rw [concretizesApp_polyWith]; unfold concretizesPolyApp; rw [hres_f, hlist, htrs, hget_p]
               dsimp only; rw [hresTT]
             rw [hopl_eq, hona_eq]; simp only [hcon_eq]
             have htr_a : TyApp.TraitRefsWf T pc.env.prog a :=
               resolveTraitTypeApp?_traitRefsWf pc hrTys_wf hrTrs_wf htr_poly.1 htr_poly.2 hresTT
+            have hnc_a : TyAppNoCycleStubs a :=
+              resolveTraitTypeApp?_noCycleStubs pc hrTys_nc hrTrs_nc hnc_poly.1 hnc_poly.2 hresTT
             isplit
-            · iintro ⟨%ha, Hopl⟩
+            · iintro ⟨⟨%r_a, %ha, %hty_eq, %hpt_eq⟩, Hopl⟩
               have ha_t := TyApp.resolve?_allowPo_mono pc κ ha
-              have ih := evalOwnPlace_rec_ownPlace_iff_ownVal hFuel hSemWf κ Φ hΦ a rty' htr_a ha_t
-                γt p v hno hbot huc af'
+              have hsz_a : r_a.pointee.layout.isSized = true := by rw [hpt_eq]; exact hsized
+              have hadt_a : r_a.pointee.freeze = true ∨ v.hasNoOuterAdt = true := by
+                rw [hpt_eq]; exact hadt_v
+              have ih := evalOwnPlace_rec_ownPlace_iff_ownVal hFuel hSemWf κ Φ hΦ a r_a htr_a hnc_a ha_t
+                hsz_a γt p v hno hbot huc hadt_a af'
+              rw [hty_eq] at ih
               ihave ⟨%mv, Hpts, Hc, Hna⟩ := ih.mp $$ Hopl
               iexists mv; isplitl [Hpts]; · iexact Hpts
               isplitl [Hc]
-              · isplitr; · { ipureintro; exact ha }; iexact Hc
-              · isplitr; · { ipureintro; exact ha }; iexact Hna
-            · iintro ⟨%mv, Hpts, ⟨%ha, Hc⟩, ⟨_, Hna⟩⟩
+              · isplitr; · { ipureintro; exact ⟨r_a, ha, hty_eq, hpt_eq⟩ }; iexact Hc
+              · isplitr; · { ipureintro; exact ⟨r_a, ha, hty_eq, hpt_eq⟩ }; iexact Hna
+            · iintro ⟨%mv, Hpts, ⟨⟨%r_a, %ha, %hty_eq, %hpt_eq⟩, Hc⟩, ⟨_, Hna⟩⟩
               have ha_t := TyApp.resolve?_allowPo_mono pc κ ha
-              have ih := evalOwnPlace_rec_ownPlace_iff_ownVal hFuel hSemWf κ Φ hΦ a rty' htr_a ha_t
-                γt p v hno hbot huc af'
-              isplitr; · { ipureintro; exact ha }
+              have hsz_a : r_a.pointee.layout.isSized = true := by rw [hpt_eq]; exact hsized
+              have hadt_a : r_a.pointee.freeze = true ∨ v.hasNoOuterAdt = true := by
+                rw [hpt_eq]; exact hadt_v
+              have ih := evalOwnPlace_rec_ownPlace_iff_ownVal hFuel hSemWf κ Φ hΦ a r_a htr_a hnc_a ha_t
+                hsz_a γt p v hno hbot huc hadt_a af'
+              rw [hty_eq] at ih
+              isplitr; · { ipureintro; exact ⟨r_a, ha, hty_eq, hpt_eq⟩ }
               iapply ih.mpr
               iexists mv; iframe Hpts Hc Hna
       | Adt declId tArgs cArgs' trArgs' =>
         rw [hpty] at hget_p hrest
         cases hadt : findAdt? pc.bundle declId with
         | error _ =>
-          have hopl_eq : evalOwnPlace κ Φ (.poly id tyApps cArgs trArgs) γt p v aliasFuel = iprop(⌜False⌝) := by
-            conv => lhs; unfold evalOwnPlace; rw [hres_f, hlist, htrs, hget_p]
+          have hopl_eq : evalOwnPlace κ Φ (TyApp.polyWith nst id tyApps cArgs trArgs) γt p v aliasFuel = iprop(⌜False⌝) := by
+            conv => lhs; rw [evalOwnPlace_polyWith (aliasFuel := _)]; unfold evalOwnPlacePoly; rw [hres_f, hlist, htrs, hget_p]
             dsimp only
             apply Eq.trans
             · exact match_clean_val_place v hno hbot p _ _
             rw [hadt]
-          have hona_eq : evalOwnNoAddr κ Φ (.poly id tyApps cArgs trArgs) γt v aliasFuel = iprop(⌜False⌝) := by
-            conv => lhs; unfold evalOwnNoAddr; rw [hres_f, hlist, htrs, hget_p]
+          have hona_eq : evalOwnNoAddr κ Φ (TyApp.polyWith nst id tyApps cArgs trArgs) γt v aliasFuel = iprop(⌜False⌝) := by
+            conv => lhs; rw [evalOwnNoAddr_polyWith (aliasFuel := _)]; unfold evalOwnNoAddrPoly; rw [hres_f, hlist, htrs, hget_p]
             dsimp only
             apply Eq.trans
             · exact match_clean_val_noAddr v hno hbot (iprop(⌜False⌝) : IProp GF) _
             rw [hadt]
-          have hcon_eq : ∀ mv, concretizesApp κ (.poly id tyApps cArgs trArgs) v mv aliasFuel = iprop(⌜False⌝) := by
-            intro mv; unfold concretizesApp; rw [hres_f, hlist, htrs, hget_p]; dsimp only
+          have hcon_eq : ∀ mv, concretizesApp κ (TyApp.polyWith nst id tyApps cArgs trArgs) v mv aliasFuel = iprop(⌜False⌝) := by
+            intro mv; rw [concretizesApp_polyWith]; unfold concretizesPolyApp; rw [hres_f, hlist, htrs, hget_p]; dsimp only
             rw [hadt]
           rw [hopl_eq, hona_eq]; simp only [hcon_eq]; exact hfalse
         | ok adt =>
           cases hct : resolveConstsAndTraitsLocal T pc.bundle
               { tyArgs := rTys, constArgs := cArgs, traitArgs := rTrs } cArgs' trArgs' 63 with
           | error _ =>
-            have hopl_eq : evalOwnPlace κ Φ (.poly id tyApps cArgs trArgs) γt p v aliasFuel = iprop(⌜False⌝) := by
-              conv => lhs; unfold evalOwnPlace; rw [hres_f, hlist, htrs, hget_p]
+            have hopl_eq : evalOwnPlace κ Φ (TyApp.polyWith nst id tyApps cArgs trArgs) γt p v aliasFuel = iprop(⌜False⌝) := by
+              conv => lhs; rw [evalOwnPlace_polyWith (aliasFuel := _)]; unfold evalOwnPlacePoly; rw [hres_f, hlist, htrs, hget_p]
               dsimp only
               apply Eq.trans
               · exact match_clean_val_place v hno hbot p _ _
               rw [hadt, hct]
-            have hona_eq : evalOwnNoAddr κ Φ (.poly id tyApps cArgs trArgs) γt v aliasFuel = iprop(⌜False⌝) := by
-              conv => lhs; unfold evalOwnNoAddr; rw [hres_f, hlist, htrs, hget_p]
+            have hona_eq : evalOwnNoAddr κ Φ (TyApp.polyWith nst id tyApps cArgs trArgs) γt v aliasFuel = iprop(⌜False⌝) := by
+              conv => lhs; rw [evalOwnNoAddr_polyWith (aliasFuel := _)]; unfold evalOwnNoAddrPoly; rw [hres_f, hlist, htrs, hget_p]
               dsimp only
               apply Eq.trans
               · exact match_clean_val_noAddr v hno hbot (iprop(⌜False⌝) : IProp GF) _
               rw [hadt, hct]
-            have hcon_eq : ∀ mv, concretizesApp κ (.poly id tyApps cArgs trArgs) v mv aliasFuel = iprop(⌜False⌝) := by
-              intro mv; unfold concretizesApp; rw [hres_f, hlist, htrs, hget_p]; dsimp only
+            have hcon_eq : ∀ mv, concretizesApp κ (TyApp.polyWith nst id tyApps cArgs trArgs) v mv aliasFuel = iprop(⌜False⌝) := by
+              intro mv; rw [concretizesApp_polyWith]; unfold concretizesPolyApp; rw [hres_f, hlist, htrs, hget_p]; dsimp only
               rw [hadt]
               split
               · rename_i adt' mConsts'' rTraits'' hadt' hct'
@@ -2758,22 +3090,24 @@ private theorem evalOwnPlace_rec_ownPlace_iff_ownVal
             rw [hopl_eq, hona_eq]; simp only [hcon_eq]; exact hfalse
           | ok cr =>
             rcases cr with ⟨mConsts', rTraits'⟩
-            let subApps := tArgs.map (fun tid => TyApp.poly tid tyApps cArgs trArgs)
+            let subApps := mkAdtSubApps pc.bundle adt tArgs tyApps cArgs trArgs nst
             let subTrArgs := buildTraitArgs pc.bundle tyApps cArgs trArgs trArgs' rTraits'
-            have htr_sub : ∀ s ∈ subApps, TyApp.TraitRefsWf T pc.env.prog s := by
-              intro s hs; simp only [subApps, List.mem_map] at hs; rcases hs with ⟨_, _, rfl⟩; exact htr
+            have htr_sub : ∀ s ∈ subApps, TyApp.TraitRefsWf T pc.env.prog s :=
+              mkAdtSubApps_traitRefsWf pc.bundle adt tArgs htr_poly.1 htr_poly.2 nst
             have htr_rt : ∀ tr ∈ rTraits', LLBC.Poly.ResolvedTraitRefWf T pc.env.prog tr :=
               resolveConstsAndTraitsLocal_traitsWf _ hmonoWf cArgs' trArgs' mConsts' rTraits' hct
             have htr_subTrs : ∀ ta ∈ subTrArgs, TyApp.TraitRefsWf.TraitRefsWfTraitArg T pc.env.prog ta :=
               buildTraitArgs_traitRefsWf htr_poly.1 htr_poly.2 htr_rt
+            have hnc_rt : ∀ tr ∈ rTraits', LLBC.Poly.ResolvedTraitRefAll (fun x => x.isCycleStub = false) tr :=
+              resolveConstsAndTraitsLocal_traitsNoCycleStubs henv_nc hct
+            have hnc_sub : ∀ s ∈ subApps, TyAppNoCycleStubs s :=
+              mkAdtSubApps_noCycleStubs pc.bundle adt tArgs hnc_poly.1 hnc_poly.2 nst
+            have hnc_subTrs : ∀ ta ∈ subTrArgs, TyAppNoCycleStubs.TyAppNoCycleStubsTraitArg ta :=
+              buildTraitArgs_noCycleStubs hnc_poly.1 hnc_poly.2 hnc_rt
             have hsubTrs : TyApp.resolveTraitArgs? T pc κ subTrArgs = .ok rTraits' :=
               resolveTraitArgs?_buildTraitArgs κ htrs hct
             cases hkind : adt.kind with
             | Alias inner =>
-              refine evalOwnPlace_adt_alias_iff_ownVal κ Φ hres_f hlist htrs hget_p hadt hct hkind
-                γt p v hno hbot aliasFuel ?_
-              intro af' haf_eq
-              have hlt_af : af' < aliasFuel := by omega
               dsimp only at hrest
               obtain ⟨adt'', hadt'', hrest1⟩ := except_bind_ok_laws hrest
               have hadtEq : adt'' = adt := by rw [hadt] at hadt''; exact (Except.ok.inj hadt'').symm
@@ -2789,40 +3123,69 @@ private theorem evalOwnPlace_rec_ownPlace_iff_ownVal
                 simp only [bind, Except.bind, Pure.pure, Except.pure] at hmC hforTr ⊢
                 rw [hmC]; dsimp only; rw [hforTr]
               rw [hct] at hct63; cases hct63
-              obtain ⟨rSub, hsubEq, hsubList⟩ := forIn_zipIdx_to_resolveList_laws hFuel κ hlist htrs adt tArgs 0 [] rTys63 hforT
+              have hforT' : (forIn tArgs.zipIdx ([] : List ResolvedTy) fun (t, idx) acc => do
+                  let rArg ← MiniRust.Poly.resolvePoly? T pc.bundle
+                    { tyArgs := rTys, constArgs := cArgs, traitArgs := rTrs } t
+                    (false || !adtUsesTypeVarByValue pc.bundle adt idx) 63
+                    (nst && pc.bundle.hasPointeeOnly &&
+                      adtUsesTypeVarByValue pc.bundle adt idx (includeZeroArray := true)) true
+                  return ForInStep.yield (acc ++ [rArg])) = Except.ok rTys63 := by
+                refine forIn_zipIdx_resolvePoly_strip_err adt false nst true _ ?_ tArgs.zipIdx [] rTys63 hforT
+                intro e _acc
+                by_cases hst : e.startsWith "LayoutOracle missing entry"
+                · simp only [hst, ↓reduceIte]
+                  split
+                  · exact ⟨_, rfl⟩
+                  · exact ⟨e, rfl⟩
+                · simp only [hst, Bool.false_eq_true, ↓reduceIte]
+                  exact ⟨e, rfl⟩
+              obtain ⟨rSub, hsubEq, hsubList⟩ :=
+                forIn_zipIdx_to_resolveList_laws hFuel κ hlist htrs adt nst tArgs 0 [] rTys63 hforT'
               simp only [List.nil_append] at hsubEq; subst hsubEq
-              have hinner_f : TyApp.resolve? T pc κ (.poly inner subApps mConsts' subTrArgs) false 64 = .ok rty' := by
-                unfold TyApp.resolve?; rw [hsubList]; dsimp only [bind, Except.bind]
-                rw [hsubTrs]; exact hFuel.up63 hrest4
+              have hinner_f : TyApp.resolve? T pc κ
+                  (TyApp.polyWith nst inner subApps mConsts' subTrArgs) false 64 = .ok rty' := by
+                change TyApp.resolveList? T pc κ subApps true 64 = .ok rTys63 at hsubList
+                rw [TyApp.resolve?_polyWith pc κ nst inner subApps mConsts' subTrArgs false 64, hsubList]
+                dsimp only [bind, Except.bind]; rw [hsubTrs]; exact hFuel.up63 hrest4
               have hinner_t := TyApp.resolve?_allowPo_mono pc κ hinner_f
-              have htr_inner : TyApp.TraitRefsWf T pc.env.prog (.poly inner subApps mConsts' subTrArgs) := by
-                rw [TyApp.traitRefsWf_poly]; exact ⟨htr_sub, htr_subTrs⟩
+              have htr_inner : TyApp.TraitRefsWf T pc.env.prog
+                  (TyApp.polyWith nst inner subApps mConsts' subTrArgs) := by
+                rw [TyApp.traitRefsWf_polyWith]; exact ⟨htr_sub, htr_subTrs⟩
+              have hnc_inner : TyAppNoCycleStubs
+                  (TyApp.polyWith nst inner subApps mConsts' subTrArgs) := by
+                rw [tyAppNoCycleStubs_polyWith]; exact ⟨hnc_sub, hnc_subTrs⟩
+              refine evalOwnPlace_adt_alias_iff_ownVal κ Φ nst hres_f hlist htrs hget_p hadt hct hkind
+                γt p v hno hbot aliasFuel (fun _ _ => hinner_f) ?_
+              intro af' _haf_eq
               exact evalOwnPlace_rec_ownPlace_iff_ownVal hFuel hSemWf κ Φ hΦ
-                (.poly inner subApps mConsts' subTrArgs) rty' htr_inner hinner_t
-                γt p v hno hbot huc af'
+                (TyApp.polyWith nst inner subApps mConsts' subTrArgs) rty' htr_inner hnc_inner
+                hinner_t hsized γt p v hno hbot huc hadt_v af'
             | _ =>
               have hna : ∀ inner, adt.kind ≠ .Alias inner := by
                 intro inner hk; rw [hkind] at hk; cases hk
-              refine evalOwnPlace_adt_nonAlias_iff_ownVal hFuel hSemWf κ Φ hΦ
-                htr hres_f hlist htrs hget_p hpoly hadt hct hna γt p v hno hbot huc aliasFuel ?_ ?_
-              · intro fields rTys63 rFields sizedFields head vs hbox_f huc_f hkind_s
-                  hsub_list hmap hr_ty hv_eq hlen_sf_rf hfield_tys hlen_f
+              refine evalOwnPlace_adt_nonAlias_iff_ownVal hFuel hSemWf κ Φ hΦ nst
+                htr hnc hres_f hlist htrs hget_p hpoly hadt hct hna hsized
+                γt p v hno hbot huc hadt_v aliasFuel ?_ ?_
+              · intro fields rTys63 rFields' sizedFields head vs hbox_f huc_f hkind_s
+                  hsub_list hmap_adt hr_ty hv_eq hlen_sf_rf hfield_tys hfields_sz hfields_adt hlen_f
                 let fieldApps := fields.map (fun fid => TyApp.poly fid subApps mConsts' subTrArgs)
                 refine evalOwnPlaceFieldList_iff_ownVal κ Φ fieldApps p sizedFields γt vs ?_
                 intro i hi1 hi2 hi3
                 have hi_f : i < fields.length := by simpa [fieldApps] using hi1
-                have hi_r : i < rFields.length := by omega
+                have hi_r : i < rFields'.length := by omega
                 have hfa_i : fieldApps[i]'hi1 = .poly (fields[i]'hi_f) subApps mConsts' subTrArgs := by
                   simp [fieldApps]
                 have hm_res := mapM_resolvePoly_getElem
-                  { tyArgs := rTys63, constArgs := mConsts', traitArgs := rTraits' } fields rFields hmap
-                have hsf_eq : (sizedFields[i]'hi2).2 = (rFields[i]'hi_r).ty := hfield_tys i hi_r hi2
-                have hres_fi : TyApp.resolve? T pc κ (fieldApps[i]'hi1) false 64 = .ok (rFields[i]'hi_r) := by
+                  { tyArgs := rTys63, constArgs := mConsts', traitArgs := rTraits' } fields rFields' hmap_adt
+                have hsf_eq : (sizedFields[i]'hi2).2 = (rFields'[i]'hi_r).ty := hfield_tys i hi_r hi2
+                have hres_fi : TyApp.resolve? T pc κ (fieldApps[i]'hi1) false 64 = .ok (rFields'[i]'hi_r) := by
                   rw [hfa_i]; unfold TyApp.resolve?; rw [hsub_list]; dsimp only [bind, Except.bind]
                   rw [hsubTrs]; exact hm_res.2 i hi_f hi_r
                 have hres_fi_t := TyApp.resolve?_allowPo_mono pc κ hres_fi
                 have htr_fi : TyApp.TraitRefsWf T pc.env.prog (fieldApps[i]'hi1) := by
                   rw [hfa_i, TyApp.traitRefsWf_poly]; exact ⟨htr_sub, htr_subTrs⟩
+                have hnc_fi : TyAppNoCycleStubs (fieldApps[i]'hi1) := by
+                  rw [hfa_i, tyAppNoCycleStubs_poly]; exact ⟨hnc_sub, hnc_subTrs⟩
                 have hlt : sizeOf (vs[i]'hi3) < sizeOf v := by
                   rw [hv_eq]
                   have hm := List.sizeOf_lt_of_mem (List.getElem_mem hi3)
@@ -2837,31 +3200,35 @@ private theorem evalOwnPlace_rec_ownPlace_iff_ownVal
                   exact all_hasNoOuterUnsafeCell_of_attach huc
                 have hw_m := List.getElem_mem hi3
                 have ih := evalOwnPlace_rec_ownPlace_iff_ownVal hFuel hSemWf κ Φ hΦ
-                  (fieldApps[i]'hi1) (rFields[i]'hi_r) htr_fi hres_fi_t γt
+                  (fieldApps[i]'hi1) (rFields'[i]'hi_r) htr_fi hnc_fi hres_fi_t
+                  (hfields_sz i hi_r) γt
                   (placeOffset p (sizedFields[i]'hi2).1) (vs[i]'hi3)
                   (hasOuterLoan_mem_of_list hw_m hno_vs)
                   (hasNoBot_mem_of_list hw_m hbot_vs)
-                  (hasNoOuterUnsafeCell_mem_of_list hw_m huc_vs) 64
+                  (hasNoOuterUnsafeCell_mem_of_list hw_m huc_vs)
+                  (hfields_adt i hi_r hi3) aliasFuel
                 rw [hsf_eq]; exact ih
               · intro variants rTys63 vmap dt disc size align d vs vn vd vFields
-                  var vSized vHead rFs hbox_f huc_f hkind_e hsub_list hr_ty hv_eq
-                  hvf hvg hvt hmap_rFs hlen_vs_rf hfield_tys hlen_vf
+                  var vSized vHead rFs' hbox_f huc_f hkind_e hsub_list hr_ty hv_eq
+                  hvf hvg hvt hmap_adt hlen_vs_rf hfield_tys hfields_sz hfields_adt hlen_vf
                 let vFieldApps := vFields.map (fun fid => TyApp.poly fid subApps mConsts' subTrArgs)
                 refine evalOwnPlaceFieldList_iff_ownVal κ Φ vFieldApps p vSized γt vs ?_
                 intro i hi1 hi2 hi3
                 have hi_f : i < vFields.length := by simpa [vFieldApps] using hi1
-                have hi_r : i < rFs.length := by omega
+                have hi_r : i < rFs'.length := by omega
                 have hfa_i : vFieldApps[i]'hi1 = .poly (vFields[i]'hi_f) subApps mConsts' subTrArgs := by
                   simp [vFieldApps]
                 have hm_res := mapM_resolvePoly_getElem
-                  { tyArgs := rTys63, constArgs := mConsts', traitArgs := rTraits' } vFields rFs hmap_rFs
-                have hsf_eq : (vSized[i]'hi2).2 = (rFs[i]'hi_r).ty := hfield_tys i hi_r hi2
-                have hres_fi : TyApp.resolve? T pc κ (vFieldApps[i]'hi1) false 64 = .ok (rFs[i]'hi_r) := by
+                  { tyArgs := rTys63, constArgs := mConsts', traitArgs := rTraits' } vFields rFs' hmap_adt
+                have hsf_eq : (vSized[i]'hi2).2 = (rFs'[i]'hi_r).ty := hfield_tys i hi_r hi2
+                have hres_fi : TyApp.resolve? T pc κ (vFieldApps[i]'hi1) false 64 = .ok (rFs'[i]'hi_r) := by
                   rw [hfa_i]; unfold TyApp.resolve?; rw [hsub_list]; dsimp only [bind, Except.bind]
                   rw [hsubTrs]; exact hm_res.2 i hi_f hi_r
                 have hres_fi_t := TyApp.resolve?_allowPo_mono pc κ hres_fi
                 have htr_fi : TyApp.TraitRefsWf T pc.env.prog (vFieldApps[i]'hi1) := by
                   rw [hfa_i, TyApp.traitRefsWf_poly]; exact ⟨htr_sub, htr_subTrs⟩
+                have hnc_fi : TyAppNoCycleStubs (vFieldApps[i]'hi1) := by
+                  rw [hfa_i, tyAppNoCycleStubs_poly]; exact ⟨hnc_sub, hnc_subTrs⟩
                 have hlt : sizeOf (vs[i]'hi3) < sizeOf v := by
                   rw [hv_eq]
                   have hm := List.sizeOf_lt_of_mem (List.getElem_mem hi3)
@@ -2876,13 +3243,15 @@ private theorem evalOwnPlace_rec_ownPlace_iff_ownVal
                   exact all_hasNoOuterUnsafeCell_of_attach huc
                 have hw_m := List.getElem_mem hi3
                 have ih := evalOwnPlace_rec_ownPlace_iff_ownVal hFuel hSemWf κ Φ hΦ
-                  (vFieldApps[i]'hi1) (rFs[i]'hi_r) htr_fi hres_fi_t γt
+                  (vFieldApps[i]'hi1) (rFs'[i]'hi_r) htr_fi hnc_fi hres_fi_t
+                  (hfields_sz i hi_r) γt
                   (placeOffset p (vSized[i]'hi2).1) (vs[i]'hi3)
                   (hasOuterLoan_mem_of_list hw_m hno_vs)
                   (hasNoBot_mem_of_list hw_m hbot_vs)
-                  (hasNoOuterUnsafeCell_mem_of_list hw_m huc_vs) 64
+                  (hasNoOuterUnsafeCell_mem_of_list hw_m huc_vs)
+                  (hfields_adt i hi_r hi3) aliasFuel
                 rw [hsf_eq]; exact ih
-  termination_by (sizeOf v, aliasFuel, sizeOf t, 1)
+  termination_by (sizeOf v, aliasFuel, sizeOf (TyApp.polyWith nst id tyApps cArgs trArgs), 0)
   decreasing_by
     all_goals
       first
@@ -2890,23 +3259,95 @@ private theorem evalOwnPlace_rec_ownPlace_iff_ownVal
       | (apply Prod.Lex.right; apply Prod.Lex.left; omega)
       | (apply Prod.Lex.right; apply Prod.Lex.right; apply Prod.Lex.left; exact _hlt)
 
+  private theorem evalOwnPlace_rec_ownPlace_iff_ownVal
+      (hFuel : BundleFuelStable T pc.bundle)
+      (hSemWf : SemCtxOwnValWf sem)
+      (κ : InstCtx T GF pc sem)
+      (Φ : TyApp → SemTyPreds GF)
+      (hΦ : ∀ (t : TyApp) (rty : ResolvedTy),
+        TyApp.TraitRefsWf T pc.env.prog t →
+        TyAppNoCycleStubs t →
+        TyApp.resolve? T pc κ t true 64 = .ok rty →
+        rty.pointee.layout.isSized = true →
+        ∀ γt p v, v.hasOuterLoan = false → v.hasNoBot = true → v.hasNoOuterUnsafeCell = true →
+          (rty.pointee.freeze = true ∨ v.hasNoOuterAdt = true) →
+          (Φ t).ownPlace γt p v ⊣⊢@{IProp GF}
+            iprop(∃ mv, live_place_pts T pc.env p (.own 1) mv rty.ty ∗
+              concretizesApp κ t v mv 64 ∗
+              (Φ t).ownNoAddr γt v))
+      (t : TyApp) (rty : ResolvedTy)
+      (htr : TyApp.TraitRefsWf T pc.env.prog t)
+      (hnc : TyAppNoCycleStubs t)
+      (hres : TyApp.resolve? T pc κ t true 64 = .ok rty)
+      (hsized : rty.pointee.layout.isSized = true)
+      (γt : LLBCThreadId) (p : MrPlace) (v : LLBCVal)
+      (hno : v.hasOuterLoan = false) (hbot : v.hasNoBot = true)
+      (huc : v.hasNoOuterUnsafeCell = true)
+      (hadt_v : rty.pointee.freeze = true ∨ v.hasNoOuterAdt = true)
+      (aliasFuel : Nat) :
+      evalOwnPlace κ Φ t γt p v aliasFuel ⊣⊢@{IProp GF}
+        iprop(∃ mv, live_place_pts T pc.env p (.own 1) mv rty.ty ∗
+          concretizesApp κ t v mv aliasFuel ∗
+          evalOwnNoAddr κ Φ t γt v aliasFuel) := by
+    cases t with
+    | base i =>
+      unfold TyApp.resolve? at hres
+      unfold evalOwnPlace concretizesApp evalOwnNoAddr
+      cases hget : κ.tyArgs[i]? with
+      | none => rw [hget] at hres; simp [throw, throwThe, MonadExceptOf.throw] at hres
+      | some I =>
+        rw [hget] at hres; dsimp only at hres
+        simp only [Bool.not_true, Bool.and_false, Bool.false_eq_true, ↓reduceIte,
+          Pure.pure, Except.pure, Except.ok.injEq] at hres
+        subst hres
+        exact I.ownPlace_iff_ownVal γt p v hsized hno hbot huc hadt_v
+    | assoc c a =>
+      unfold TyApp.resolve? at hres
+      unfold evalOwnPlace concretizesApp evalOwnNoAddr
+      cases hget : κ.traitArgs[c]?.bind (·.assocSem a) with
+      | none => rw [hget] at hres; simp [throw, throwThe, MonadExceptOf.throw] at hres
+      | some I =>
+        rw [hget] at hres; dsimp only at hres
+        simp only [Bool.not_true, Bool.and_false, Bool.false_eq_true, ↓reduceIte,
+          Pure.pure, Except.pure, Except.ok.injEq] at hres
+        subst hres
+        exact I.ownPlace_iff_ownVal γt p v hsized hno hbot huc hadt_v
+    | poly id tyApps cArgs trArgs =>
+      exact evalOwnPlacePoly_ownPlace_iff_ownVal hFuel hSemWf κ Φ hΦ
+        true id tyApps cArgs trArgs rty htr hnc hres hsized γt p v hno hbot huc hadt_v aliasFuel
+    | polyNoTrees id tyApps cArgs trArgs =>
+      exact evalOwnPlacePoly_ownPlace_iff_ownVal hFuel hSemWf κ Φ hΦ
+        false id tyApps cArgs trArgs rty htr hnc hres hsized γt p v hno hbot huc hadt_v aliasFuel
+  termination_by (sizeOf v, aliasFuel, sizeOf t, 1)
+  decreasing_by
+    all_goals
+      (try rename_i ht_rw; try rw [ht_rw])
+      simp only [TyApp.polyWith, Bool.false_eq_true, ↓reduceIte]
+      apply Prod.Lex.right; apply Prod.Lex.right; apply Prod.Lex.right; omega
+end
+
 private theorem limitPreserving_ownPlace_iff_ownVal
     (κ : InstCtx T GF pc sem) :
     LimitPreserving (fun (Φ : TyApp → SemTyPreds GF) =>
       ∀ (t : TyApp) (rty : ResolvedTy),
         TyApp.TraitRefsWf T pc.env.prog t →
+        TyAppNoCycleStubs t →
         TyApp.resolve? T pc κ t true 64 = .ok rty →
+        rty.pointee.layout.isSized = true →
         ∀ (γt : LLBCThreadId) (p : MrPlace) (v : LLBCVal),
           v.hasOuterLoan = false → v.hasNoBot = true → v.hasNoOuterUnsafeCell = true →
+          (rty.pointee.freeze = true ∨ v.hasNoOuterAdt = true) →
           (Φ t).ownPlace γt p v ⊣⊢@{IProp GF}
             iprop(∃ mv, live_place_pts T pc.env p (.own 1) mv rty.ty ∗
               concretizesApp κ t v mv 64 ∗
               (Φ t).ownNoAddr γt v)) := by
   refine LimitPreserving.ext (P := fun (Φ : TyApp → SemTyPreds GF) =>
     ∀ (t : TyApp) (rty : ResolvedTy) (_ : TyApp.TraitRefsWf T pc.env.prog t)
-      (_ : TyApp.resolve? T pc κ t true 64 = .ok rty)
+      (_ : TyAppNoCycleStubs t) (_ : TyApp.resolve? T pc κ t true 64 = .ok rty)
+      (_ : rty.pointee.layout.isSized = true)
       (γt : LLBCThreadId) (p : MrPlace) (v : LLBCVal)
-      (_ : v.hasOuterLoan = false) (_ : v.hasNoBot = true) (_ : v.hasNoOuterUnsafeCell = true),
+      (_ : v.hasOuterLoan = false) (_ : v.hasNoBot = true) (_ : v.hasNoOuterUnsafeCell = true)
+      (_ : rty.pointee.freeze = true ∨ v.hasNoOuterAdt = true),
       ((Φ t).ownPlace γt p v ⊢@{IProp GF}
         iprop(∃ mv, live_place_pts T pc.env p (.own 1) mv rty.ty ∗
           concretizesApp κ t v mv 64 ∗
@@ -2917,17 +3358,22 @@ private theorem limitPreserving_ownPlace_iff_ownVal
         (Φ t).ownPlace γt p v)) ?_ ?_
   · intro Φ
     constructor
-    · intro h t rty htr hres γt p v hno hbot huc
-      exact ⟨(h t rty htr hres γt p v hno hbot huc).1, (h t rty htr hres γt p v hno hbot huc).2⟩
-    · intro h t rty htr hres γt p v hno hbot huc
-      exact ⟨(h t rty htr hres γt p v hno hbot huc).mp, (h t rty htr hres γt p v hno hbot huc).mpr⟩
+    · intro h t rty htr hnc hres hsz γt p v hno hbot huc hadt_v
+      exact ⟨(h t rty htr hnc hres hsz γt p v hno hbot huc hadt_v).1,
+             (h t rty htr hnc hres hsz γt p v hno hbot huc hadt_v).2⟩
+    · intro h t rty htr hnc hres hsz γt p v hno hbot huc hadt_v
+      exact ⟨(h t rty htr hnc hres hsz γt p v hno hbot huc hadt_v).mp,
+             (h t rty htr hnc hres hsz γt p v hno hbot huc hadt_v).mpr⟩
   · refine LimitPreserving.forall _ fun t =>
       LimitPreserving.forall _ fun rty =>
+      LimitPreserving.forall _ fun _ =>
+      LimitPreserving.forall _ fun _ =>
       LimitPreserving.forall _ fun _ =>
       LimitPreserving.forall _ fun _ =>
       LimitPreserving.forall _ fun γt =>
       LimitPreserving.forall _ fun p =>
       LimitPreserving.forall _ fun v =>
+      LimitPreserving.forall _ fun _ =>
       LimitPreserving.forall _ fun _ =>
       LimitPreserving.forall _ fun _ =>
       LimitPreserving.forall _ fun _ => ?_
@@ -2950,19 +3396,25 @@ theorem evalTyAppPreds_ownPlace_iff_ownVal_allowPo
     (κ : InstCtx T GF pc sem)
     {t : TyApp} {rty : ResolvedTy}
     (htr : TyApp.TraitRefsWf T pc.env.prog t)
+    (hnc : TyAppNoCycleStubs t)
     (hres : TyApp.resolve? T pc κ t true 64 = .ok rty)
+    (hsized : rty.pointee.layout.isSized = true)
     (γt : LLBCThreadId) (p : MrPlace) (v : LLBCVal)
     (hno : v.hasOuterLoan = false) (hbot : v.hasNoBot = true)
-    (huc : v.hasNoOuterUnsafeCell = true) :
+    (huc : v.hasNoOuterUnsafeCell = true)
+    (hadt_v : rty.pointee.freeze = true ∨ v.hasNoOuterAdt = true) :
     (evalTyAppPreds κ t).ownPlace γt p v ⊣⊢@{IProp GF}
       iprop(∃ mv, live_place_pts T pc.env p (.own 1) mv rty.ty ∗
         concretizesApp κ t v mv 64 ∗
         (evalTyAppPreds κ t).ownNoAddr γt v) := by
   have hall : ∀ (t : TyApp) (rty : ResolvedTy),
       TyApp.TraitRefsWf T pc.env.prog t →
+      TyAppNoCycleStubs t →
       TyApp.resolve? T pc κ t true 64 = .ok rty →
+      rty.pointee.layout.isSized = true →
       ∀ (γt : LLBCThreadId) (p : MrPlace) (v : LLBCVal),
         v.hasOuterLoan = false → v.hasNoBot = true → v.hasNoOuterUnsafeCell = true →
+        (rty.pointee.freeze = true ∨ v.hasNoOuterAdt = true) →
         (evalTyAppPreds κ t).ownPlace γt p v ⊣⊢@{IProp GF}
           iprop(∃ mv, live_place_pts T pc.env p (.own 1) mv rty.ty ∗
             concretizesApp κ t v mv 64 ∗
@@ -2970,21 +3422,24 @@ theorem evalTyAppPreds_ownPlace_iff_ownVal_allowPo
     refine OFE.ContractiveHom.fixpoint_ind (Function.toContractiveHom (evalStep κ))
       (fun Φ => ∀ (t : TyApp) (rty : ResolvedTy),
         TyApp.TraitRefsWf T pc.env.prog t →
+        TyAppNoCycleStubs t →
         TyApp.resolve? T pc κ t true 64 = .ok rty →
+        rty.pointee.layout.isSized = true →
         ∀ γt p v, v.hasOuterLoan = false → v.hasNoBot = true → v.hasNoOuterUnsafeCell = true →
+          (rty.pointee.freeze = true ∨ v.hasNoOuterAdt = true) →
           (Φ t).ownPlace γt p v ⊣⊢@{IProp GF}
             iprop(∃ mv, live_place_pts T pc.env p (.own 1) mv rty.ty ∗
               concretizesApp κ t v mv 64 ∗
               (Φ t).ownNoAddr γt v))
       (fun _ => default)
-      (fun _ _ _ _ _ _ _ _ _ _ => by
+      (fun _ _ _ _ _ _ _ _ _ _ _ _ _ => by
         isplit
         · iintro H; iexfalso; iexact H
         · iintro ⟨%mv, _, _, H⟩; iexact H)
-      (fun Φ hΦ t rty htr hres γt p v hno hbot huc =>
-        evalOwnPlace_rec_ownPlace_iff_ownVal hFuel hSemWf κ Φ hΦ t rty htr hres γt p v hno hbot huc 64)
+      (fun Φ hΦ t rty htr hnc hres hsz γt p v hno hbot huc hadt_v =>
+        evalOwnPlace_rec_ownPlace_iff_ownVal hFuel hSemWf κ Φ hΦ t rty htr hnc hres hsz γt p v hno hbot huc hadt_v 64)
       (limitPreserving_ownPlace_iff_ownVal κ)
-  exact hall t rty htr hres γt p v hno hbot huc
+  exact hall t rty htr hnc hres hsized γt p v hno hbot huc hadt_v
 
 theorem evalTyAppPreds_ownPlace_iff_ownVal
     (hFuel : BundleFuelStable T pc.bundle)
@@ -2992,16 +3447,19 @@ theorem evalTyAppPreds_ownPlace_iff_ownVal
     (κ : InstCtx T GF pc sem)
     {t : TyApp} {rty : ResolvedTy}
     (htr : TyApp.TraitRefsWf T pc.env.prog t)
+    (hnc : TyAppNoCycleStubs t)
     (hres : TyApp.resolve? T pc κ t false 64 = .ok rty)
+    (hsized : rty.pointee.layout.isSized = true)
     (γt : LLBCThreadId) (p : MrPlace) (v : LLBCVal)
     (hno : v.hasOuterLoan = false) (hbot : v.hasNoBot = true)
-    (huc : v.hasNoOuterUnsafeCell = true) :
+    (huc : v.hasNoOuterUnsafeCell = true)
+    (hadt_v : rty.pointee.freeze = true ∨ v.hasNoOuterAdt = true) :
     (evalTyAppPreds κ t).ownPlace γt p v ⊣⊢@{IProp GF}
       iprop(∃ mv, live_place_pts T pc.env p (.own 1) mv rty.ty ∗
         concretizesApp κ t v mv 64 ∗
         (evalTyAppPreds κ t).ownNoAddr γt v) :=
-  evalTyAppPreds_ownPlace_iff_ownVal_allowPo hFuel hSemWf κ htr
-    (TyApp.resolve?_allowPo_mono pc κ hres) γt p v hno hbot huc
+  evalTyAppPreds_ownPlace_iff_ownVal_allowPo hFuel hSemWf κ htr hnc
+    (TyApp.resolve?_allowPo_mono pc κ hres) hsized γt p v hno hbot huc hadt_v
 
 theorem ownValPlace_iff_ownVal
     (hFuel : BundleFuelStable T pc.bundle)
@@ -3009,15 +3467,17 @@ theorem ownValPlace_iff_ownVal
     (κ : InstCtx T GF pc sem)
     {pty : PolyTyId} {rty : ResolvedTy}
     (hres : κ.resolvePoly? pty false 64 = .ok rty)
+    (hsized : rty.pointee.layout.isSized = true)
     (γt : LLBCThreadId) (p : MrPlace) (v : LLBCVal)
     (hno : v.hasOuterLoan = false) (hbot : v.hasNoBot = true)
-    (huc : v.hasNoOuterUnsafeCell = true) :
+    (huc : v.hasNoOuterUnsafeCell = true)
+    (hadt_v : rty.pointee.freeze = true ∨ v.hasNoOuterAdt = true) :
     ownValPlace κ γt p pty v ⊣⊢@{IProp GF}
       iprop(∃ mv, live_place_pts T pc.env p (.own 1) mv rty.ty ∗
         concretizesPoly κ pty v mv ∗
         ownValNoAddr κ γt pty v) := by
   apply evalTyAppPreds_ownPlace_iff_ownVal hFuel hSemWf κ
-    (TyApp.traitRefsWf_ofPoly κ pty) _ γt p v hno hbot huc
+    (TyApp.traitRefsWf_ofPoly κ pty) (tyAppNoCycleStubs_ofPoly κ pty) _ hsized γt p v hno hbot huc hadt_v
   rw [TyApp.resolve?_ofPoly pc κ pty false 64]
   exact hres
 

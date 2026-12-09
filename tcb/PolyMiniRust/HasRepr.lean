@@ -150,6 +150,55 @@ def isEmptyNormCells : NormUnsafeCells → Bool
   | .tuple hc tc => hc.isEmpty && isEmptyNormCells tc
   | .traitObject => false
 
+def hasNoStaticUnsafeCells : NormUnsafeCells → Bool
+  | .sized cs | .slice cs => cs.isEmpty
+  | .tuple hc tc => hc.isEmpty && hasNoStaticUnsafeCells tc
+  | .traitObject => true
+
+private def insertNatUniqueSorted (x : Nat) : List Nat → List Nat
+  | [] => [x]
+  | y :: ys =>
+    if x < y then x :: y :: ys
+    else if x == y then y :: ys
+    else y :: insertNatUniqueSorted x ys
+
+private def cellsInBound (cells : List (Offset × Size)) (bound : Nat) : Bool :=
+  cells.all fun (off, sz) =>
+    off.bytes ≥ 0 && sz.bytes ≥ 0 && off.bytes.toNat + sz.bytes.toNat ≤ bound
+
+private def normCellsContain (normActual : List (Nat × Nat)) (lo hi : Nat) : Bool :=
+  if hi ≤ lo then true
+  else normActual.any fun (cOff, cSz) => cOff ≤ lo && hi ≤ cOff + cSz
+
+private def subtractNormCells (lo hi : Nat) (normSub : List (Nat × Nat)) : List (Nat × Nat) :=
+  if hi ≤ lo then []
+  else
+    let rec go (cur : Nat) : List (Nat × Nat) → List (Nat × Nat)
+      | [] => if cur < hi then [(cur, hi)] else []
+      | (cOff, cSz) :: rest =>
+        if cur ≥ hi then []
+        else if cSz == 0 || cOff + cSz ≤ cur then go cur rest
+        else if cOff ≥ hi then [(cur, hi)]
+        else
+          let before := if cur < cOff then [(cur, cOff)] else []
+          before ++ go (max cur (cOff + cSz)) rest
+    go lo normSub
+
+private def normCellsDisjointFrom (normActual : List (Nat × Nat))
+    (ranges : List (Nat × Nat)) : Bool :=
+  ranges.all fun (rLo, rHi) =>
+    if rHi ≤ rLo then true
+    else normActual.all fun (cOff, cSz) =>
+      cSz == 0 || cOff + cSz ≤ rLo || rHi ≤ cOff
+
+private def nonOverlappingFieldRanges (ranges : List (Nat × Nat)) : Bool :=
+  let nonEmpty := ranges.filter fun (lo, hi) => lo < hi
+  let sorted := nonEmpty.foldr insertCellSorted []
+  let rec check : List (Nat × Nat) → Bool
+    | [] | [_] => true
+    | (_, hi1) :: (lo2, hi2) :: rest => hi1 ≤ lo2 && check ((lo2, hi2) :: rest)
+  check sorted
+
 /-! ## Un-Laid-Out Machine Types (`MType` and Shallow `AdtReprSpec`) -/
 
 /-- Full non-dependent un-laid-out machine type covering all MiniRust type constructors. -/
@@ -399,12 +448,16 @@ def checkTupleRepr (T : Type) [Target T] (repr : ReprOptions)
         throw "repr(simd) struct cannot be unsized"
       checkTupleReasonablyAligned T sizedFields head.align.bytes.toNat
       let rawSize := sizedFields.foldl (fun acc (_, fty) =>
-        acc + ((sizedLayoutOf? T fty).map (·.1) |>.getD 0)) 0
+        acc + ((sizedLayoutOf? T fty).map Prod.fst |>.getD 0)) 0
       let minSimdAlign := match repr.alignModif with
         | some (.Pack _) => maxPow2Dividing rawSize
         | _ => nextPow2Nat rawSize
       if head.align.bytes.toNat < minSimdAlign then
-        throw s!"repr(simd) align {head.align.bytes} < required {minSimdAlign}"
+        throw s!"repr(simd) struct align {head.align.bytes} < {minSimdAlign}"
+      let allZst := sizedFields.all fun (_, fty) =>
+        (sizedLayoutOf? T fty).map (·.1 == 0) |>.getD false
+      if allZst && head.«end».bytes.toNat != 0 then
+        throw s!"all-ZST repr(simd) struct must have size 0, got {head.«end».bytes}"
     | .C => checkTupleReprC T repr.alignModif 0 sizedFields head unsizedField
 
 def normalizeOffsetSizeCells (cells : List (Offset × Size)) : List (Offset × Size) :=
@@ -537,7 +590,7 @@ def checkUnionRepr (T : Type) [Target T] (specFields : List ResolvedTy)
     | _ => throw "transparent union has multiple non-1-ZST fields"
   else
     match reprOpts.reprAlgo with
-    | .Simd => throw "repr(simd) union is not supported in MiniRust"
+    | .Simd => throw "out-of-scope: simd: repr(simd) union is not supported in MiniRust"
     | .Rust =>
       match reprOpts.alignModif with
       | none =>
@@ -800,7 +853,7 @@ def checkEnumRepr (T : Type) [Target T] (specVariants : List (Int × List Resolv
       if discTy != expDisc then
         throw s!"enum discriminant type {repr discTy} != explicit {repr expDisc}"
     match reprOpts.reprAlgo with
-    | .Simd => throw "repr(simd) is not supported on enums"
+    | .Simd => throw "out-of-scope: simd: repr(simd) is not supported on enums"
     | .Rust =>
       match reprOpts.explicitDiscrType with
       | none =>
@@ -947,7 +1000,7 @@ def checkPointeeRepr (T : Type) [Target T] (prog : Program) (spec : AdtReprSpec)
       if normalizeUnsafeCells pi.unsafe_cells != allNormCellsForLayout pi.layout then
         throw "UnsafeCell must cover entire layout"
     else
-      if pi.freeze && !isEmptyNormCells (normalizeUnsafeCells pi.unsafe_cells) then
+      if pi.freeze && !hasNoStaticUnsafeCells (normalizeUnsafeCells pi.unsafe_cells) then
         throw "opaque PointeeInfo cannot have freeze = true with non-empty unsafe_cells"
     if isPhantomPinned && pi.unpin then
       throw "PhantomPinned must have unpin = false"
@@ -1080,27 +1133,6 @@ structure AdtHasRepr (T : Type) [Target T] (prog : Program)
   kind_ok : checkAdtKindHasRepr T spec r.ty cEnumMinBytes = .ok ()
   pointee_ok : checkPointeeRepr T prog spec r.ty r.pointee = .ok ()
 
-theorem checkAdtHasRepr_sound (T : Type) [Target T] (prog : Program)
-    (spec : AdtReprSpec) (r : ResolvedTy) (cEnumMinBytes : Nat := 4)
-    (h : checkAdtHasRepr T prog spec r cEnumMinBytes = .ok ()) :
-    AdtHasRepr T prog spec r cEnumMinBytes := by
-  unfold checkAdtHasRepr at h
-  cases hwf : r.ty.checkWf T prog with
-  | error e =>
-    simp [hwf, bind, Except.bind, throw, throwThe, MonadExceptOf.throw] at h
-  | ok u =>
-    simp [hwf, bind, Except.bind] at h
-    cases hk : checkAdtKindHasRepr T spec r.ty cEnumMinBytes with
-    | error e =>
-      simp [hk] at h
-    | ok u2 =>
-      simp [hk] at h
-      exact {
-        ty_wf := by simp [Ty.Wf, hwf, Except.isOk, Except.toBool]
-        kind_ok := hk
-        pointee_ok := h
-      }
-
 mutual
 /-- Full recursive relational representation judgment over all `MType` constructors. -/
 inductive MType.HasRepr (T : Type) [Target T] (prog : Program) (cEnumMinBytes : Nat := 4) :
@@ -1214,79 +1246,2570 @@ private def fallbackPointeeInfo? (T : Type) [Target T] (bundle : PolyBundle) (ty
     | _ =>
       return { layout := lay, inhabited := true, unsafe_cells := .Sized [], freeze := true, unpin := true }
 
+private def traitRefUsesClause (bundle : PolyBundle) (clauseIdx : Nat)
+    (trId : TraitRefId) (fuel : Nat := 16) : Bool :=
+  match fuel with
+  | 0 => false
+  | fuel' + 1 =>
+    if h : trId < bundle.traitRefs.size then
+      match bundle.traitRefs[trId] with
+      | .Clause depth cid _ => depth == 0 && cid == clauseIdx
+      | .ParentClause base _ _ _ _ => traitRefUsesClause bundle clauseIdx base fuel'
+      | .ItemClause base _ _ _ _ _ _ _ _ => traitRefUsesClause bundle clauseIdx base fuel'
+      | _ => false
+    else false
+
+mutual
+  private def polyConstProjectsClause (bundle : PolyBundle) (clauseIdx : Nat)
+      (visited : List (Nat × Nat)) (c : PolyConst) (fuel : Nat) : Bool :=
+    match fuel with
+    | 0 => false
+    | fuel' + 1 =>
+      match c with
+      | .TraitConst trId _ => traitRefUsesClause bundle clauseIdx trId fuel'
+      | .SizeOf pty | .AlignOf pty | .TypeId pty | .OffsetOf pty _ _ =>
+        polyTyProjectsClause bundle clauseIdx visited pty fuel'
+      | .FnPtr _ tArgs cArgs trArgs =>
+        tArgs.any (polyTyProjectsClause bundle clauseIdx visited · fuel') ||
+        polyConstListProjectsClause bundle clauseIdx visited cArgs fuel' ||
+        trArgs.any (polyTraitRefProjectsClause bundle clauseIdx visited · fuel')
+      | .TraitFnPtr tr _ tArgs cArgs trArgs selfTy? =>
+        polyTraitRefProjectsClause bundle clauseIdx visited tr fuel' ||
+        (selfTy?.map (polyTyProjectsClause bundle clauseIdx visited · fuel') |>.getD false) ||
+        tArgs.any (polyTyProjectsClause bundle clauseIdx visited · fuel') ||
+        polyConstListProjectsClause bundle clauseIdx visited cArgs fuel' ||
+        trArgs.any (polyTraitRefProjectsClause bundle clauseIdx visited · fuel')
+      | .GlobalRef _ tArgs cArgs =>
+        tArgs.any (polyTyProjectsClause bundle clauseIdx visited · fuel') ||
+        polyConstListProjectsClause bundle clauseIdx visited cArgs fuel'
+      | .VTablePtr _ _ tArgs cArgs trArgs =>
+        tArgs.any (polyTyProjectsClause bundle clauseIdx visited · fuel') ||
+        polyConstListProjectsClause bundle clauseIdx visited cArgs fuel' ||
+        trArgs.any (polyTraitRefProjectsClause bundle clauseIdx visited · fuel')
+      | .TraitVTablePtr tr _ => polyTraitRefProjectsClause bundle clauseIdx visited tr fuel'
+      | _ => false
+  termination_by structural fuel
+
+  private def polyConstListProjectsClause (bundle : PolyBundle) (clauseIdx : Nat)
+      (visited : List (Nat × Nat)) (cs : List PolyConst) (fuel : Nat) : Bool :=
+    match fuel with
+    | 0 => false
+    | fuel' + 1 =>
+      cs.any (polyConstProjectsClause bundle clauseIdx visited · fuel')
+  termination_by structural fuel
+
+  private def polyTraitRefProjectsClause (bundle : PolyBundle) (clauseIdx : Nat)
+      (visited : List (Nat × Nat)) (trId : TraitRefId) (fuel : Nat) : Bool :=
+    match fuel with
+    | 0 => false
+    | fuel' + 1 =>
+      if h : trId < bundle.traitRefs.size then
+        match bundle.traitRefs[trId] with
+        | .TraitImpl _ _ tArgs cArgs trArgs =>
+          tArgs.any (polyTyProjectsClause bundle clauseIdx visited · fuel') ||
+          polyConstListProjectsClause bundle clauseIdx visited cArgs fuel' ||
+          trArgs.any (polyTraitRefProjectsClause bundle clauseIdx visited · fuel')
+        | .ParentClause base _ _ tArgs cArgs =>
+          polyTraitRefProjectsClause bundle clauseIdx visited base fuel' ||
+          tArgs.any (polyTyProjectsClause bundle clauseIdx visited · fuel') ||
+          polyConstListProjectsClause bundle clauseIdx visited cArgs fuel'
+        | .ItemClause base _ _ _ tArgs cArgs trArgs ttArgs tcArgs =>
+          polyTraitRefProjectsClause bundle clauseIdx visited base fuel' ||
+          tArgs.any (polyTyProjectsClause bundle clauseIdx visited · fuel') ||
+          polyConstListProjectsClause bundle clauseIdx visited cArgs fuel' ||
+          trArgs.any (polyTraitRefProjectsClause bundle clauseIdx visited · fuel') ||
+          ttArgs.any (polyTyProjectsClause bundle clauseIdx visited · fuel') ||
+          polyConstListProjectsClause bundle clauseIdx visited tcArgs fuel'
+        | .BuiltinOrAuto _ _ pTrs assocs selfTy? _ =>
+          pTrs.any (polyTraitRefProjectsClause bundle clauseIdx visited · fuel') ||
+          assocs.any (fun (_, pty) => polyTyProjectsClause bundle clauseIdx visited pty fuel') ||
+          (selfTy?.map (polyTyProjectsClause bundle clauseIdx visited · fuel') |>.getD false)
+        | .Dyn _ tArgs cArgs =>
+          tArgs.any (polyTyProjectsClause bundle clauseIdx visited · fuel') ||
+          polyConstListProjectsClause bundle clauseIdx visited cArgs fuel'
+        | _ => false
+      else false
+  termination_by structural fuel
+
+  private def polyTyProjectsClause (bundle : PolyBundle) (clauseIdx : Nat)
+      (visited : List (Nat × Nat)) (id : PolyTyId) (fuel : Nat) : Bool :=
+    match fuel with
+    | 0 => false
+    | fuel' + 1 =>
+      if h : id < bundle.polyTypes.size then
+        match bundle.polyTypes[id] with
+        | .TraitType trId _ tArgs cArgs trArgs =>
+          traitRefUsesClause bundle clauseIdx trId fuel' ||
+          polyTraitRefProjectsClause bundle clauseIdx visited trId fuel' ||
+          tArgs.any (polyTyProjectsClause bundle clauseIdx visited · fuel') ||
+          polyConstListProjectsClause bundle clauseIdx visited cArgs fuel' ||
+          trArgs.any (polyTraitRefProjectsClause bundle clauseIdx visited · fuel')
+        | .Ref _ pt | .RawPtr pt | .Slice pt | .PtrMetadata pt | .DynMetadata pt | .Pattern pt _ =>
+          polyTyProjectsClause bundle clauseIdx visited pt fuel'
+        | .Box pt alloc? =>
+          polyTyProjectsClause bundle clauseIdx visited pt fuel' ||
+          (alloc?.map (polyTyProjectsClause bundle clauseIdx visited · fuel') |>.getD false)
+        | .Array elem cnt =>
+          polyTyProjectsClause bundle clauseIdx visited elem fuel' ||
+          polyConstProjectsClause bundle clauseIdx visited cnt fuel'
+        | .DynTrait _ assocs _ _ aargs =>
+          assocs.any (fun (_, _, _, p?) => (p?.map (polyTyProjectsClause bundle clauseIdx visited · fuel')).getD false) ||
+          aargs.any (fun p? => match p? with
+            | some (ts, cs) =>
+              ts.any (polyTyProjectsClause bundle clauseIdx visited · fuel') ||
+              polyConstListProjectsClause bundle clauseIdx visited cs fuel'
+            | none => false)
+        | .Adt declId tArgs cArgs trArgs =>
+          tArgs.any (polyTyProjectsClause bundle clauseIdx visited · fuel') ||
+          polyConstListProjectsClause bundle clauseIdx visited cArgs fuel' ||
+          trArgs.any (polyTraitRefProjectsClause bundle clauseIdx visited · fuel') ||
+          (match bundle.adts.find? (·.id == declId) with
+           | some subAdt =>
+             (trArgs.zipIdx).any fun (subTr, subIdx) =>
+               traitRefUsesClause bundle clauseIdx subTr fuel' &&
+               !visited.contains (subAdt.id, subIdx) &&
+               adtClauseProjects bundle subAdt subIdx ((subAdt.id, subIdx) :: visited) fuel'
+           | none => false)
+        | _ => false
+      else false
+  termination_by structural fuel
+
+  private def adtClauseProjects (bundle : PolyBundle) (adt : PolyAdtDecl)
+      (clauseIdx : Nat) (visited : List (Nat × Nat)) (fuel : Nat) : Bool :=
+    match fuel with
+    | 0 => false
+    | fuel' + 1 =>
+      let metaUses := match adt.ptrMetadata with
+        | some (.InheritFrom inner) => polyTyProjectsClause bundle clauseIdx visited inner fuel'
+        | _ => false
+      let fieldsUse := match adt.kind with
+        | .Struct fs | .Union fs => fs.any (polyTyProjectsClause bundle clauseIdx visited · fuel')
+        | .Enum vs => vs.any fun (_, _, fs) => fs.any (polyTyProjectsClause bundle clauseIdx visited · fuel')
+        | .Alias inner => polyTyProjectsClause bundle clauseIdx visited inner fuel'
+        | .Opaque => false
+      metaUses || fieldsUse
+  termination_by structural fuel
+end
+
 def buildEntryEnv? (T : Type) [Target T] (bundle : PolyBundle) (entry : OracleEntry) :
     Except String MonoEnv := do
+  let some adt := bundle.adts.find? (·.id == entry.declId)
+    | throw s!"oracle entry references missing PolyAdtDecl #{entry.declId} ({entry.name})"
+  let nTy := adt.numTypeVars
+  if entry.typeArgs.length != nTy then
+    throw s!"oracle entry `{entry.name}` (#{entry.declId}) typeArgs length {entry.typeArgs.length} != numTypeVars {nTy}"
+  if entry.constArgs.length != adt.numConstVars then
+    throw s!"oracle entry `{entry.name}` (#{entry.declId}) constArgs length {entry.constArgs.length} != numConstVars {adt.numConstVars}"
+  if entry.typeArgNominalKeys.length != nTy then
+    throw s!"oracle entry `{entry.name}` (#{entry.declId}) typeArgNominalKeys length {entry.typeArgNominalKeys.length} != numTypeVars {nTy}"
+  let checkParallelLen (field : String) (len : Nat) : Except String Unit :=
+    if len != 0 && len != nTy then
+      throw s!"oracle entry `{entry.name}` (#{entry.declId}) {field} length {len} != numTypeVars {nTy}"
+    else pure ()
+  checkParallelLen "typeArgPointees" entry.typeArgPointees.length
+  checkParallelLen "typeArgPointeeOnly" entry.typeArgPointeeOnly.length
+  checkParallelLen "typeArgNicheTrees" entry.typeArgNicheTrees.length
+  checkParallelLen "typeArgDynAssocs" entry.typeArgDynAssocs.length
+  checkParallelLen "typeArgDynAssocArgKeys" entry.typeArgDynAssocArgKeys.length
+  checkParallelLen "typeArgDynAssocValKeys" entry.typeArgDynAssocValKeys.length
+  checkParallelLen "typeArgRawMarkers" entry.typeArgRawMarkers.length
+  let mkArg (t : Ty) (p : PointeeInfo) (idx : Nat) : Except String ResolvedTy := do
+    let (ru?, ruu?) ← match entry.typeArgRawMarkers.getD idx none with
+      | some (u, uu) =>
+        if p.unpin != (u && uu) then
+          throw s!"oracle entry `{entry.name}` (#{entry.declId}) type arg #{idx} PointeeInfo.unpin={p.unpin} disagrees with typeArgRawMarkers=({u}, {uu})"
+        pure (some u, some uu)
+      | none => pure (none, none)
+    pure { ty := t, pointee := p, isPointeeOnly := entry.typeArgPointeeOnly.getD idx false,
+           nicheTree := entry.typeArgNicheTrees.getD idx .none,
+           dynAssocs := entry.typeArgDynAssocs.getD idx [],
+           dynAssocArgKeys := entry.typeArgDynAssocArgKeys.getD idx [],
+           dynAssocValKeys := entry.typeArgDynAssocValKeys.getD idx [],
+           nominalKey := entry.typeArgNominalKeys.getD idx .unknown,
+           rawUnpin? := ru?, rawUnsafeUnpin? := ruu? }
   let rTypeArgs : List ResolvedTy ←
     if entry.typeArgPointees.length == entry.typeArgs.length then
-      pure (((entry.typeArgs.zip entry.typeArgPointees).zipIdx).map fun ((t, p), idx) =>
-        let (ru?, ruu?) := match entry.typeArgRawMarkers.getD idx none with
-          | some (u, uu) => (some u, some uu)
-          | none => (none, none)
-        { ty := t, pointee := p, isPointeeOnly := entry.typeArgPointeeOnly.getD idx false,
-          nicheTree := entry.typeArgNicheTrees.getD idx .none,
-          dynAssocs := entry.typeArgDynAssocs.getD idx [],
-          dynAssocArgKeys := entry.typeArgDynAssocArgKeys.getD idx [],
-          dynAssocValKeys := entry.typeArgDynAssocValKeys.getD idx [],
-          nominalKey := entry.typeArgNominalKeys.getD idx .unknown,
-          rawUnpin? := ru?, rawUnsafeUnpin? := ruu? })
+      ((entry.typeArgs.zip entry.typeArgPointees).zipIdx).mapM fun ((t, p), idx) =>
+        mkArg t p idx
     else
       (entry.typeArgs.zipIdx).mapM fun (t, idx) => do
         let p ← fallbackPointeeInfo? T bundle t
-        let (ru?, ruu?) := match entry.typeArgRawMarkers.getD idx none with
-          | some (u, uu) => (some u, some uu)
-          | none => (none, none)
-        pure { ty := t, pointee := p, isPointeeOnly := entry.typeArgPointeeOnly.getD idx false,
-               nicheTree := entry.typeArgNicheTrees.getD idx .none,
-               dynAssocs := entry.typeArgDynAssocs.getD idx [],
-               dynAssocArgKeys := entry.typeArgDynAssocArgKeys.getD idx [],
-               dynAssocValKeys := entry.typeArgDynAssocValKeys.getD idx [],
-               nominalKey := entry.typeArgNominalKeys.getD idx .unknown,
-               rawUnpin? := ru?, rawUnsafeUnpin? := ruu? }
+        mkArg t p idx
   let baseEnv : MonoEnv := { tyArgs := rTypeArgs, constArgs := entry.constArgs, traitArgs := [] }
   let rTraitArgs ←
     if !entry.resolvedTraitArgs.isEmpty then
-      if !entry.traitRefs.isEmpty && !entry.pointeeOnly then
-        let fromRefs ← entry.traitRefs.mapM (resolveTraitRef? T bundle baseEnv)
-        let compat := fromRefs.length == entry.resolvedTraitArgs.length &&
-          (fromRefs.zip entry.resolvedTraitArgs).all fun (a, b) => a.destructCompat b
-        if !compat then
+      if !entry.traitRefs.isEmpty then
+        if entry.traitRefs.length != entry.resolvedTraitArgs.length then
           throw s!"oracle entry `{entry.name}` (#{entry.declId}) traitRefs disagree with resolvedTraitArgs"
+        for (trId, expTr) in entry.traitRefs.zip entry.resolvedTraitArgs do
+          match resolveTraitRef? T bundle baseEnv trId with
+          | .ok fromTr =>
+            if !fromTr.destructCompat expTr then
+              throw s!"oracle entry `{entry.name}` (#{entry.declId}) traitRefs disagree with resolvedTraitArgs"
+          | .error err =>
+            throw err
       pure entry.resolvedTraitArgs
     else
       entry.traitRefs.mapM (resolveTraitRef? T bundle baseEnv)
+  if rTraitArgs.length != adt.numTraitClauses then
+    throw s!"oracle entry `{entry.name}` (#{entry.declId}) traitArgs length {rTraitArgs.length} != numTraitClauses {adt.numTraitClauses}"
+  for (tr, i) in rTraitArgs.zipIdx do
+    match tr with
+    | .NoopDestruct | .UnknownDestruct =>
+      let ok := match adt.destructClauseMask with
+        | some mask => mask.getD i false
+        | none => !adtClauseProjects bundle adt i [(adt.id, i)] 24
+      if !ok then
+        throw s!"oracle entry `{entry.name}` (#{entry.declId}) uses {repr tr} for non-Destruct trait clause #{i}"
+    | _ => pure ()
   return { baseEnv with traitArgs := rTraitArgs }
 
-def buildEntrySpec? (T : Type) [Target T] (bundle : PolyBundle) (entry : OracleEntry) :
+/-- Evaluate a `PolyUnpinRule` (`Unpin` or `UnsafeUnpin`) given resolved type arguments `rTys`,
+    an optional known structural marker value `structural?`, and a marker projection `getVar`.
+    Returns `none` when the rule is `.Unknown`, depends on an unknown `structural?`, or depends on
+    a type parameter `v` with `isVarKnown v = false`. -/
+def evalMarkerRule? (rule : PolyUnpinRule) (rTys : List ResolvedTy)
+    (structural? : Option Bool) (getVar : ResolvedTy → Bool)
+    (isVarKnown : Nat → Bool := fun _ => true) : Option Bool :=
+  match rule with
+  | .Structural => structural?
+  | .Always u => some u
+  | .IfTypeVars markerVars sizedVars isNeg =>
+    let sizedOk := sizedVars.all fun v =>
+      match rTys[v]? with
+      | some rt => rt.pointee.layout.metaKind == .None
+      | none => false
+    if !isNeg then
+      if !sizedOk then some false
+      else if markerVars.any (fun v => match rTys[v]? with | some rt => !getVar rt | none => true) then
+        some false
+      else if !markerVars.all isVarKnown then
+        none
+      else
+        some true
+    else
+      if !sizedOk then structural?
+      else if markerVars.all (fun v => isVarKnown v && (match rTys[v]? with | some rt => getVar rt | none => false)) then
+        some false
+      else if markerVars.any (fun v => isVarKnown v && (match rTys[v]? with | some rt => !getVar rt | none => true)) then
+        structural?
+      else if structural? == some false then
+        some false
+      else
+        none
+  | .Unknown => none
+
+/-- Strict-exact evaluation of a `PolyUnpinRule`: only returns `some false` on a `markerVar`
+    when `isVarKnown v = true`, used to reject forged `markerTraitsExact = true` (`R37C-M1`). -/
+private def evalMarkerRuleExact? (rule : PolyUnpinRule) (rTys : List ResolvedTy)
+    (structural? : Option Bool) (getVar : ResolvedTy → Bool)
+    (isVarKnown : Nat → Bool := fun _ => true) : Option Bool :=
+  match rule with
+  | .Structural => structural?
+  | .Always u => some u
+  | .IfTypeVars markerVars sizedVars isNeg =>
+    let sizedOk := sizedVars.all fun v =>
+      match rTys[v]? with
+      | some rt => rt.pointee.layout.metaKind == .None
+      | none => false
+    if !isNeg then
+      if !sizedOk then some false
+      else if markerVars.any (fun v => isVarKnown v && (match rTys[v]? with | some rt => !getVar rt | none => true)) then
+        some false
+      else if markerVars.all (fun v => isVarKnown v && (match rTys[v]? with | some rt => getVar rt | none => false)) then
+        some true
+      else
+        none
+    else
+      if !sizedOk then structural?
+      else if markerVars.all (fun v => isVarKnown v && (match rTys[v]? with | some rt => getVar rt | none => false)) then
+        some false
+      else if markerVars.any (fun v => isVarKnown v && (match rTys[v]? with | some rt => !getVar rt | none => true)) then
+        structural?
+      else if structural? == some false then
+        some false
+      else
+        none
+  | .Unknown => none
+
+private def tyIsConcreteMarkerExact : Ty → Bool
+  | .Int _ | .Bool | .Ptr _ | .TraitObject _ => true
+  | .Tuple [] head none =>
+    head.«end» == Size.ZERO && head.align == Align.ONE && head.packed_align.isNone
+  | .Array e _ | .Slice e | .PatternedPrim e _ => tyIsConcreteMarkerExact e
+  | _ => false
+
+private inductive MarkerTraitKind where
+  | freeze | unpin | unsafeUnpin
+  deriving BEq
+
+private structure MarkerExact where
+  freeze : Bool
+  unpin : Bool
+  unsafeUnpin : Bool
+  deriving BEq, Repr
+
+private def MarkerExact.allTrue : MarkerExact := ⟨true, true, true⟩
+private def MarkerExact.allFalse : MarkerExact := ⟨false, false, false⟩
+private def MarkerExact.and (a b : MarkerExact) : MarkerExact :=
+  ⟨a.freeze && b.freeze, a.unpin && b.unpin, a.unsafeUnpin && b.unsafeUnpin⟩
+private def MarkerExact.or (a b : MarkerExact) : MarkerExact :=
+  ⟨a.freeze || b.freeze, a.unpin || b.unpin, a.unsafeUnpin || b.unsafeUnpin⟩
+private def MarkerExact.get : MarkerExact → MarkerTraitKind → Bool
+  | me, .freeze => me.freeze
+  | me, .unpin => me.unpin
+  | me, .unsafeUnpin => me.unsafeUnpin
+
+private structure MarkerTri where
+  freeze : Option Bool
+  unpin : Option Bool
+  unsafeUnpin : Option Bool
+  deriving BEq, Repr
+
+private def MarkerTri.allTrue : MarkerTri := ⟨some true, some true, some true⟩
+private def MarkerTri.allNone : MarkerTri := ⟨none, none, none⟩
+
+private def conjTri : Option Bool → Option Bool → Option Bool
+  | some false, _ | _, some false => some false
+  | some true, x | x, some true => x
+  | none, none => none
+
+private def MarkerTri.conj (a b : MarkerTri) : MarkerTri :=
+  ⟨conjTri a.freeze b.freeze, conjTri a.unpin b.unpin, conjTri a.unsafeUnpin b.unsafeUnpin⟩
+
+private def MarkerTri.get : MarkerTri → MarkerTraitKind → Option Bool
+  | mt, .freeze => mt.freeze
+  | mt, .unpin => mt.unpin
+  | mt, .unsafeUnpin => mt.unsafeUnpin
+
+private def MarkerTri.toExact (mt : MarkerTri) : MarkerExact :=
+  ⟨mt.freeze.isSome, mt.unpin.isSome, mt.unsafeUnpin.isSome⟩
+
+private def disjTri : Option Bool → Option Bool → Option Bool
+  | some true, _ | _, some true => some true
+  | some false, x | x, some false => x
+  | none, none => none
+
+mutual
+  private def nominalKeySized? (bundle : PolyBundle) (k : NominalTyKey) (fuel : Nat) : Option Bool :=
+    match fuel with
+    | 0 => none
+    | fuel' + 1 =>
+      match k with
+      | .int _ | .bool | .char | .rawByte | .never
+      | .ref _ _ | .box _ _ | .nonNull _ | .dynMetadata _
+      | .array _ _ | .ptrMetadata _ => some true
+      | .slice _ => some false
+      | .pattern b _ => nominalKeySized? bundle b fuel'
+      | .unknown => none
+      | .adt declId nomArgs _ =>
+        match bundle.adts.find? (·.id == declId) with
+        | none => none
+        | some adt =>
+          if adt.isBox || adt.isPhantomData || adt.isPhantomPinned || adt.isGlobalAlloc then
+            some true
+          else
+            match adt.ptrMetadata with
+            | some .None => some true
+            | some .Length | some (.VTable _) => some false
+            | some (.InheritFrom inner) =>
+              polyTySized? bundle (nomArgs.map (nominalKeySized? bundle · fuel')) inner fuel'
+            | none =>
+              match adt.kind with
+              | .Union _ | .Enum _ => some true
+              | .Struct [] => some true
+              | .Struct fs =>
+                fs.getLast?.bind (polyTySized? bundle (nomArgs.map (nominalKeySized? bundle · fuel')) · fuel')
+              | .Alias inner =>
+                polyTySized? bundle (nomArgs.map (nominalKeySized? bundle · fuel')) inner fuel'
+              | .Opaque =>
+                if adt.isUnsafeCell || adt.isUnsafePinned then
+                  nomArgs[0]?.bind (nominalKeySized? bundle · fuel')
+                else none
+  termination_by structural fuel
+
+  private def polyTySized? (bundle : PolyBundle) (argSized? : List (Option Bool))
+      (id : PolyTyId) (fuel : Nat) : Option Bool :=
+    match fuel with
+    | 0 => none
+    | fuel' + 1 =>
+      if h : id < bundle.polyTypes.size then
+        match bundle.polyTypes[id] with
+        | .Int _ | .Bool | .Char | .RawByte | .Never | .FnDef | .FnPtr
+        | .Ref _ _ | .Box _ _ | .RawPtr _ | .Array _ _ | .PtrMetadata _
+        | .DynMetadata _ | .VTablePtr _ => some true
+        | .Slice _ | .DynTrait .. => some false
+        | .Pattern base _ => polyTySized? bundle argSized? base fuel'
+        | .TypeVar depth vid =>
+          if depth == 0 then argSized?.getD vid none else none
+        | .Unsupported msg =>
+          if msg.startsWith "out-of-scope: float:" ||
+              msg.startsWith "out-of-scope: abi:" ||
+              msg.startsWith "out-of-scope: c-variadic:" then
+            some true
+          else none
+        | .Adt declId subTArgs _ _ =>
+          match bundle.adts.find? (·.id == declId) with
+          | none => none
+          | some adt =>
+            if adt.isBox || adt.isPhantomData || adt.isPhantomPinned || adt.isGlobalAlloc then
+              some true
+            else
+              let subSized := subTArgs.map (polyTySized? bundle argSized? · fuel')
+              match adt.ptrMetadata with
+              | some .None => some true
+              | some .Length | some (.VTable _) => some false
+              | some (.InheritFrom inner) => polyTySized? bundle subSized inner fuel'
+              | none =>
+                match adt.kind with
+                | .Union _ | .Enum _ => some true
+                | .Struct [] => some true
+                | .Struct fs => fs.getLast?.bind (polyTySized? bundle subSized · fuel')
+                | .Alias inner => polyTySized? bundle subSized inner fuel'
+                | .Opaque =>
+                  if adt.isUnsafeCell || adt.isUnsafePinned then
+                    subTArgs[0]?.bind (polyTySized? bundle argSized? · fuel')
+                  else none
+        | .TraitType .. => none
+      else none
+  termination_by structural fuel
+end
+
+private def evalTriRule (rule : PolyUnpinRule) (argTris : List MarkerTri)
+    (argSized? : List (Option Bool)) (kind : MarkerTraitKind)
+    (structTri : Option Bool) : Option Bool :=
+  match rule with
+  | .Always b => some b
+  | .Structural => structTri
+  | .Unknown => none
+  | .IfTypeVars markerVars sizedVars isNeg =>
+    let sizedOk? : Option Bool :=
+      if sizedVars.any (fun v => argSized?.getD v none == some false) then some false
+      else if sizedVars.all (fun v => argSized?.getD v none == some true) then some true
+      else none
+    match sizedOk? with
+    | none => none
+    | some false =>
+      if !isNeg then some false else structTri
+    | some true =>
+      if !isNeg then
+        if markerVars.any (fun v => (argTris.getD v .allNone).get kind == some false) then
+          some false
+        else if markerVars.all (fun v => (argTris.getD v .allNone).get kind == some true) then
+          some true
+        else none
+      else
+        if markerVars.all (fun v => (argTris.getD v .allNone).get kind == some true) then
+          some false
+        else if markerVars.any (fun v => (argTris.getD v .allNone).get kind == some false) then
+          structTri
+        else if structTri == some false then
+          some false
+        else none
+
+private def PolyUnpinRule.isAlways : PolyUnpinRule → Bool
+  | .Always _ => true
+  | _ => false
+
+private def evalNominalRuleExact (rule : PolyUnpinRule) (argExacts : List MarkerExact)
+    (argSized? : List (Option Bool)) (kind : MarkerTraitKind) (structEx : Bool) : Bool :=
+  match rule with
+  | .Always _ => true
+  | .IfTypeVars mvs sizedVars isNeg =>
+    if sizedVars.any (fun v => argSized?.getD v none == some false) then
+      if isNeg then structEx else true
+    else if sizedVars.all (fun v => argSized?.getD v none == some true) then
+      let varsOk := mvs.all fun v => (argExacts.getD v .allFalse).get kind
+      if isNeg then varsOk && structEx else varsOk
+    else false
+  | .Structural => structEx
+  | .Unknown => false
+
+private def evalPolyNominalKeyWithNomArgs (bundle : PolyBundle) (nomArgs : List NominalTyKey)
+    (id : PolyTyId) (fuel : Nat) (argConsts : List Int := []) : NominalTyKey :=
+  match fuel with
+  | 0 => .unknown
+  | fuel' + 1 =>
+    match bundle.polyTypes[id]? with
+    | none => .unknown
+    | some d =>
+      match d with
+      | .Int it => .int it
+      | .Bool => .bool
+      | .Char => .char
+      | .RawByte => .rawByte
+      | .Never => .never
+      | .Ref m p => .ref m (evalPolyNominalKeyWithNomArgs bundle nomArgs p fuel' argConsts)
+      | .Box p none => .box (evalPolyNominalKeyWithNomArgs bundle nomArgs p fuel' argConsts) none
+      | .Box p (some a) =>
+        .box (evalPolyNominalKeyWithNomArgs bundle nomArgs p fuel' argConsts)
+          (some (evalPolyNominalKeyWithNomArgs bundle nomArgs a fuel' argConsts))
+      | .DynMetadata p => .dynMetadata (evalPolyNominalKeyWithNomArgs bundle nomArgs p fuel' argConsts)
+      | .Array elem (.Int n _) =>
+        .array (evalPolyNominalKeyWithNomArgs bundle nomArgs elem fuel' argConsts) n
+      | .Array elem (.Var 0 vid) =>
+        match argConsts[vid]? with
+        | some n => .array (evalPolyNominalKeyWithNomArgs bundle nomArgs elem fuel' argConsts) n
+        | none => .unknown
+      | .Slice elem => .slice (evalPolyNominalKeyWithNomArgs bundle nomArgs elem fuel' argConsts)
+      | .Pattern base patOpt =>
+        match patOpt with
+        | some .PatternedPtrNonNull =>
+          match bundle.polyTypes[base]? with
+          | some (.RawPtr pt) => .nonNull (evalPolyNominalKeyWithNomArgs bundle nomArgs pt fuel' argConsts)
+          | _ => .pattern (evalPolyNominalKeyWithNomArgs bundle nomArgs base fuel' argConsts) patOpt
+        | _ => .pattern (evalPolyNominalKeyWithNomArgs bundle nomArgs base fuel' argConsts) patOpt
+      | .TypeVar 0 vid => nomArgs.getD vid .unknown
+      | .Adt declId tArgs cArgs _ =>
+        match cArgs.mapM (fun | .Int v _ => some v | .Var 0 vid => argConsts[vid]? | _ => none) with
+        | some cs => .adt declId (tArgs.map (evalPolyNominalKeyWithNomArgs bundle nomArgs · fuel' argConsts)) cs
+        | none => .unknown
+      | _ => .unknown
+
+private abbrev SemMarkerVisitKey := Nat × List MarkerTri × List (Option Bool) × List Int
+
+/-- Explicit user `impl<T: Marker> [!]Marker for Adt<T>` rules are inductive in `rustc`
+    (matching `LLBC/Import/Oracle.lean:1732`), whereas built-in structural auto-trait derivation
+    (`PhantomData`, `UnsafeCell`, `Box`, `.Structural`) is coinductive. -/
+private def hasCustomMarkerVars (adt : PolyAdtDecl) : Bool :=
+  if adt.isPhantomData || adt.isUnsafeCell || adt.isBox || adt.isPhantomPinned || adt.isUnsafePinned then
+    false
+  else
+    let hasMvs : PolyUnpinRule → Bool
+      | .IfTypeVars mvs _ _ => !mvs.isEmpty
+      | _ => false
+    hasMvs adt.freezeRule || hasMvs adt.unpinRule || hasMvs adt.unsafeUnpinRule
+
+private def cycleRuleVal (rule : PolyUnpinRule) (argTris : List MarkerTri)
+    (argSized? : List (Option Bool)) (kind : MarkerTraitKind) (isOpaque : Bool) : Option Bool :=
+  evalTriRule rule argTris argSized? kind (if isOpaque then none else some true)
+
+mutual
+  private def nominalKeyStructuralMarkerTri (bundle : PolyBundle) (k : NominalTyKey)
+      (visited : List SemMarkerVisitKey) (fuel : Nat) : MarkerTri :=
+    match fuel with
+    | 0 => .allNone
+    | fuel' + 1 =>
+      match k with
+      | .int _ | .bool | .char | .rawByte | .never
+      | .ref _ _ | .box _ none | .nonNull _ | .dynMetadata _ | .ptrMetadata _ => .allTrue
+      | .box _ (some alloc) =>
+        nominalKeyStructuralMarkerTri bundle alloc visited fuel'
+      | .array elem _ | .slice elem | .pattern elem _ =>
+        nominalKeyStructuralMarkerTri bundle elem visited fuel'
+      | .adt declId nomArgs cArgs =>
+        match bundle.adts.find? (·.id == declId) with
+        | none => .allNone
+        | some fAdt =>
+          let argVis := if hasCustomMarkerVars fAdt then [] else visited
+          let argTris := nomArgs.map (nominalKeyStructuralMarkerTri bundle · argVis fuel')
+          let argSized? := nomArgs.map (nominalKeySized? bundle · 16)
+          adtStructuralMarkerTri bundle fAdt cArgs argTris argSized? visited true fuel'
+      | .unknown => .allNone
+
+  private def adtStructuralMarkerTri (bundle : PolyBundle) (fAdt : PolyAdtDecl)
+      (cArgs : List Int) (argTris : List MarkerTri) (argSized? : List (Option Bool))
+      (visited : List SemMarkerVisitKey) (allowVisit : Bool)
+      (fuel : Nat) : MarkerTri :=
+    match fuel with
+    | 0 => .allNone
+    | fuel' + 1 =>
+      if fAdt.isPhantomPinned then ⟨some true, some false, some false⟩
+      else if fAdt.isUnsafePinned then ⟨some false, some false, some false⟩
+      else if fAdt.isBox then
+        if argTris.length ≤ 1 then .allTrue
+        else argTris.getD 1 .allTrue
+      else if fAdt.isPhantomData then
+        let t0 := argTris.getD 0 .allTrue
+        ⟨some true, t0.unpin, some true⟩
+      else if fAdt.isUnsafeCell then
+        let t0 := argTris.getD 0 .allNone
+        ⟨some false, t0.unpin, t0.unsafeUnpin⟩
+      else
+        let isOpaque := fAdt.kind == .Opaque
+        let visitKey : SemMarkerVisitKey := (fAdt.id, argTris, argSized?, cArgs)
+        if allowVisit && visited.contains visitKey then
+          ⟨cycleRuleVal fAdt.freezeRule argTris argSized? .freeze isOpaque,
+           cycleRuleVal fAdt.unpinRule argTris argSized? .unpin isOpaque,
+           cycleRuleVal fAdt.unsafeUnpinRule argTris argSized? .unsafeUnpin isOpaque⟩
+        else
+          let visited' := if allowVisit then visitKey :: visited else visited
+          match fAdt.kind with
+          | .Alias inner =>
+            polyTyStructuralMarkerTri bundle cArgs argTris argSized? visited' inner fuel'
+          | _ =>
+            let structTri : MarkerTri := match fAdt.kind with
+              | .Struct fs | .Union fs =>
+                fs.foldl (fun acc fid =>
+                  acc.conj (polyTyStructuralMarkerTri bundle cArgs argTris argSized? visited' fid fuel')) .allTrue
+              | .Enum vs =>
+                vs.foldl (fun acc (_, _, fs) =>
+                  fs.foldl (fun a fid =>
+                    a.conj (polyTyStructuralMarkerTri bundle cArgs argTris argSized? visited' fid fuel')) acc) .allTrue
+              | .Opaque | .Alias _ => .allNone
+            ⟨evalTriRule fAdt.freezeRule argTris argSized? .freeze structTri.freeze,
+             evalTriRule fAdt.unpinRule argTris argSized? .unpin structTri.unpin,
+             evalTriRule fAdt.unsafeUnpinRule argTris argSized? .unsafeUnpin structTri.unsafeUnpin⟩
+
+  private def polyTyStructuralMarkerTri (bundle : PolyBundle)
+      (argConsts : List Int) (argTris : List MarkerTri) (argSized? : List (Option Bool))
+      (visited : List SemMarkerVisitKey)
+      (id : PolyTyId) (fuel : Nat) : MarkerTri :=
+    match fuel with
+    | 0 => .allNone
+    | fuel' + 1 =>
+      if h : id < bundle.polyTypes.size then
+        match bundle.polyTypes[id] with
+        | .Int _ | .Bool | .Char | .RawByte | .Never | .FnDef | .FnPtr
+        | .Ref _ _ | .Box _ none | .RawPtr _ | .PtrMetadata _ | .DynMetadata _
+        | .VTablePtr _ => .allTrue
+        | .DynTrait _ _ isFreeze isUnpin _ =>
+          let (rawU, rawUU) := match bundle.dynExtraMarkers.find? (·.1 == id) with
+            | some (_, u, uu) => (u, uu)
+            | none => (isUnpin, isUnpin)
+          ⟨some isFreeze, some rawU, some rawUU⟩
+        | .Box _ (some allocId) =>
+          polyTyStructuralMarkerTri bundle argConsts argTris argSized? visited allocId fuel'
+        | .Array elem _ | .Slice elem | .Pattern elem _ =>
+          polyTyStructuralMarkerTri bundle argConsts argTris argSized? visited elem fuel'
+        | .Unsupported msg =>
+          if msg.startsWith "out-of-scope: float:" ||
+              msg.startsWith "out-of-scope: abi:" ||
+              msg.startsWith "out-of-scope: c-variadic:" then
+            .allTrue
+          else .allNone
+        | .TraitType .. => .allNone
+        | .TypeVar depth vid =>
+          if depth != 0 then .allNone
+          else argTris.getD vid .allNone
+        | .Adt subId subTArgs subCArgs _ =>
+          match bundle.adts.find? (·.id == subId) with
+          | none => .allNone
+          | some subAdt =>
+            let argVis := if hasCustomMarkerVars subAdt then [] else visited
+            let subArgTris := subTArgs.map (polyTyStructuralMarkerTri bundle argConsts argTris argSized? argVis · fuel')
+            let subArgSized? := subTArgs.map (polyTySized? bundle argSized? · 16)
+            match subCArgs.mapM (fun | .Int v _ => some v | .Var 0 vid => argConsts[vid]? | _ => none) with
+            | some sc =>
+              adtStructuralMarkerTri bundle subAdt sc subArgTris subArgSized? visited true fuel'
+            | none =>
+              adtStructuralMarkerTri bundle subAdt [] subArgTris subArgSized? visited false fuel'
+      else .allNone
+end
+
+mutual
+  private def nominalKeyMarkerExactAux (bundle : PolyBundle) (k : NominalTyKey)
+      (rt? : Option ResolvedTy) (ty? : Option Ty) (allowPointeeOnly : Bool)
+      (visited : List (Nat × List NominalTyKey × List Int)) (fuel : Nat) : MarkerExact :=
+    match fuel with
+    | 0 => .allFalse
+    | fuel' + 1 =>
+      match k with
+      | .int _ | .bool | .char | .rawByte | .never
+      | .ref _ _ | .box _ none | .nonNull _ | .dynMetadata _ | .ptrMetadata _ => .allTrue
+      | .box _ (some alloc) =>
+        nominalKeyMarkerExactAux bundle alloc none none allowPointeeOnly visited fuel'
+      | .array elem _ =>
+        let elemTy? := match ty? with | some (.Array e _) => some e | _ => none
+        nominalKeyMarkerExactAux bundle elem none elemTy? allowPointeeOnly visited fuel'
+      | .slice elem =>
+        let elemTy? := match ty? with | some (.Slice e) => some e | _ => none
+        nominalKeyMarkerExactAux bundle elem none elemTy? allowPointeeOnly visited fuel'
+      | .pattern elem _ =>
+        let elemTy? := match ty? with
+          | some (.PatternedPrim e _) => some e
+          | some t => some t
+          | none => none
+        nominalKeyMarkerExactAux bundle elem none elemTy? allowPointeeOnly visited fuel'
+      | .adt declId nomArgs cArgs =>
+        match bundle.adts.find? (·.id == declId) with
+        | none => .allFalse
+        | some fAdt =>
+          if fAdt.isPhantomPinned || fAdt.isUnsafePinned then .allTrue
+          else if fAdt.isBox then
+            if nomArgs.length ≤ 1 then .allTrue
+            else match nomArgs[1]? with
+              | some alloc => nominalKeyMarkerExactAux bundle alloc none none allowPointeeOnly visited fuel'
+              | none => .allTrue
+          else if fAdt.isPhantomData then
+            let e0 := match nomArgs[0]? with
+              | some arg0 => nominalKeyMarkerExactAux bundle arg0 none none allowPointeeOnly visited fuel'
+              | none => .allTrue
+            ⟨true, e0.unpin, true⟩
+          else
+            let keyMatches := bundle.oracle.entries.filter fun e =>
+              e.declId == declId &&
+              e.constArgs == cArgs &&
+              (if nomArgs.isEmpty then e.typeArgNominalKeys.isEmpty else e.typeArgNominalKeys == nomArgs)
+            if !keyMatches.isEmpty then
+              match rt? with
+              | some rt =>
+                let rtMatches := keyMatches.filter fun e =>
+                  e.monoTy == rt.ty &&
+                  e.pointeeInfo == some rt.pointee &&
+                  e.rawUnpin?.getD rt.pointee.unpin == rt.isRawUnpin &&
+                  e.rawUnsafeUnpin?.getD rt.pointee.unpin == rt.isRawUnsafeUnpin
+                if rtMatches.isEmpty then .allFalse
+                else
+                  let oracleEx : MarkerExact := rtMatches.foldl (fun acc e => acc.and ⟨e.isFreezeExact, e.isUnpinExact, e.isUnsafeUnpinExact⟩) .allTrue
+                  let structEx := (nominalKeyStructuralMarkerTri bundle k [] (max 32 (fuel * 2))).toExact
+                  oracleEx.or structEx
+              | none =>
+                let oracleEx : MarkerExact := keyMatches.foldl (fun acc e => acc.and ⟨e.isFreezeExact, e.isUnpinExact, e.isUnsafeUnpinExact⟩) .allTrue
+                let structEx := (nominalKeyStructuralMarkerTri bundle k [] (max 32 (fuel * 2))).toExact
+                oracleEx.or structEx
+            else
+              let structEx := (nominalKeyStructuralMarkerTri bundle k [] (max 32 (fuel * 2))).toExact
+              let recEx : MarkerExact :=
+                if fAdt.kind == .Opaque && !fAdt.isUnsafeCell && !fAdt.isUnsafePinned then
+                  ⟨fAdt.freezeRule.isAlways, fAdt.unpinRule.isAlways, fAdt.unsafeUnpinRule.isAlways⟩
+                else if fAdt.isUnsafeCell && fAdt.kind == .Opaque then
+                  let e0 := match nomArgs[0]? with
+                    | some a => nominalKeyMarkerExactAux bundle a none none allowPointeeOnly visited fuel'
+                    | none => .allFalse
+                  ⟨true, e0.unpin, e0.unsafeUnpin⟩
+                else if nomArgs.all NominalTyKey.isConcrete &&
+                    visited.any (fun p => p.1 == declId && p.2.1 == nomArgs && p.2.2 == cArgs) then
+                  ⟨fAdt.freezeRule != .Unknown, fAdt.unpinRule != .Unknown, fAdt.unsafeUnpinRule != .Unknown⟩
+                else
+                  let visited' :=
+                    if nomArgs.all NominalTyKey.isConcrete then (declId, nomArgs, cArgs) :: visited
+                    else visited
+                  let argExacts := nomArgs.map (nominalKeyMarkerExactAux bundle · none none allowPointeeOnly visited' fuel')
+                  let argSized? := nomArgs.map (nominalKeySized? bundle · 16)
+                  let fieldEx : MarkerExact := match fAdt.kind with
+                    | .Struct fs | .Union fs =>
+                      fs.foldl (fun acc fid =>
+                        acc.and (polyTyStructuralMarkerExact bundle nomArgs cArgs argExacts argSized? allowPointeeOnly visited' fid fuel')) .allTrue
+                    | .Enum vs =>
+                      vs.foldl (fun acc (_, _, fs) =>
+                        fs.foldl (fun a fid =>
+                          a.and (polyTyStructuralMarkerExact bundle nomArgs cArgs argExacts argSized? allowPointeeOnly visited' fid fuel')) acc) .allTrue
+                    | .Alias inner =>
+                      polyTyStructuralMarkerExact bundle nomArgs cArgs argExacts argSized? allowPointeeOnly visited' inner fuel'
+                    | .Opaque => .allFalse
+                  ⟨evalNominalRuleExact fAdt.freezeRule argExacts argSized? .freeze fieldEx.freeze,
+                   evalNominalRuleExact fAdt.unpinRule argExacts argSized? .unpin fieldEx.unpin,
+                   evalNominalRuleExact fAdt.unsafeUnpinRule argExacts argSized? .unsafeUnpin fieldEx.unsafeUnpin⟩
+              recEx.or structEx
+      | .unknown =>
+        if (rt?.map (·.isPointeeOnly)).getD false then .allFalse
+        else match ty? with
+        | some t => if tyIsConcreteMarkerExact t then .allTrue else .allFalse
+        | none => .allFalse
+
+  private def polyTyStructuralMarkerExact (bundle : PolyBundle)
+      (argNomKeys : List NominalTyKey) (argConsts : List Int)
+      (argExacts : List MarkerExact) (argSized? : List (Option Bool))
+      (allowPointeeOnly : Bool) (visitedKeys : List (Nat × List NominalTyKey × List Int))
+      (id : PolyTyId) (fuel : Nat) : MarkerExact :=
+    match fuel with
+    | 0 => .allFalse
+    | fuel' + 1 =>
+      if h : id < bundle.polyTypes.size then
+        match bundle.polyTypes[id] with
+        | .Int _ | .Bool | .Char | .RawByte | .Never | .FnDef | .FnPtr
+        | .Ref _ _ | .Box _ none | .RawPtr _ | .PtrMetadata _ | .DynMetadata _
+        | .VTablePtr _ | .DynTrait .. => .allTrue
+        | .Box _ (some allocId) =>
+          polyTyStructuralMarkerExact bundle argNomKeys argConsts argExacts argSized? allowPointeeOnly visitedKeys allocId fuel'
+        | .Array elem _ | .Slice elem | .Pattern elem _ =>
+          polyTyStructuralMarkerExact bundle argNomKeys argConsts argExacts argSized? allowPointeeOnly visitedKeys elem fuel'
+        | .Unsupported msg =>
+          if msg.startsWith "out-of-scope: float:" ||
+              msg.startsWith "out-of-scope: abi:" ||
+              msg.startsWith "out-of-scope: c-variadic:" then
+            .allTrue
+          else .allFalse
+        | .TraitType .. => .allFalse
+        | .TypeVar depth vid =>
+          if depth != 0 then .allFalse
+          else argExacts.getD vid .allFalse
+        | .Adt subId subTArgs subCArgs _ =>
+          match bundle.adts.find? (·.id == subId) with
+          | none => .allFalse
+          | some subAdt =>
+            if subAdt.isPhantomPinned || subAdt.isUnsafePinned then .allTrue
+            else if subAdt.isBox then
+              if subTArgs.length ≤ 1 then .allTrue
+              else match subTArgs[1]? with
+                | some a => polyTyStructuralMarkerExact bundle argNomKeys argConsts argExacts argSized? allowPointeeOnly visitedKeys a fuel'
+                | none => .allTrue
+            else if subAdt.isPhantomData then
+              let e0 := match subTArgs[0]? with
+                | some a => polyTyStructuralMarkerExact bundle argNomKeys argConsts argExacts argSized? allowPointeeOnly visitedKeys a fuel'
+                | none => .allTrue
+              ⟨true, e0.unpin, true⟩
+            else
+              let subNomArgs := subTArgs.map (evalPolyNominalKeyWithNomArgs bundle argNomKeys · fuel' argConsts)
+              let subConstVals? : Option (List Int) :=
+                subCArgs.mapM (fun | .Int v _ => some v | .Var 0 vid => argConsts[vid]? | _ => none)
+              let structEx : MarkerExact := match subConstVals? with
+                | some sc => (nominalKeyStructuralMarkerTri bundle (.adt subId subNomArgs sc) [] (max 32 (fuel * 2))).toExact
+                | none => .allFalse
+              let keyMatches : List OracleEntry := match subConstVals? with
+                | some sc =>
+                  bundle.oracle.entries.filter fun e =>
+                    e.declId == subId &&
+                    e.constArgs == sc &&
+                    (if subNomArgs.isEmpty then e.typeArgNominalKeys.isEmpty else e.typeArgNominalKeys == subNomArgs)
+                | none => []
+              if !keyMatches.isEmpty then
+                let oracleEx : MarkerExact := keyMatches.foldl (fun acc e => acc.and ⟨e.isFreezeExact, e.isUnpinExact, e.isUnsafeUnpinExact⟩) .allTrue
+                oracleEx.or structEx
+              else
+                let recEx : MarkerExact :=
+                  if subAdt.kind == .Opaque && !subAdt.isUnsafeCell && !subAdt.isUnsafePinned then
+                    ⟨subAdt.freezeRule.isAlways, subAdt.unpinRule.isAlways, subAdt.unsafeUnpinRule.isAlways⟩
+                  else if subAdt.isUnsafeCell && subAdt.kind == .Opaque then
+                    let e0 := match subTArgs[0]? with
+                      | some a => polyTyStructuralMarkerExact bundle argNomKeys argConsts argExacts argSized? allowPointeeOnly visitedKeys a fuel'
+                      | none => .allFalse
+                    ⟨true, e0.unpin, e0.unsafeUnpin⟩
+                  else if (match subConstVals? with
+                      | some sc => subNomArgs.all NominalTyKey.isConcrete &&
+                          visitedKeys.any (fun p => p.1 == subId && p.2.1 == subNomArgs && p.2.2 == sc)
+                      | none => false) then
+                    ⟨subAdt.freezeRule != .Unknown, subAdt.unpinRule != .Unknown, subAdt.unsafeUnpinRule != .Unknown⟩
+                  else
+                    let subArgExacts := subTArgs.map (polyTyStructuralMarkerExact bundle argNomKeys argConsts argExacts argSized? allowPointeeOnly visitedKeys · fuel')
+                    let subArgSized? := subTArgs.map (polyTySized? bundle argSized? · 16)
+                    let (subConsts, visitedKeys') := match subConstVals? with
+                      | some sc =>
+                        (sc, if subNomArgs.all NominalTyKey.isConcrete then (subId, subNomArgs, sc) :: visitedKeys else visitedKeys)
+                      | none => ([], visitedKeys)
+                    let fieldEx : MarkerExact := match subAdt.kind with
+                      | .Struct fs | .Union fs =>
+                        fs.foldl (fun acc fid =>
+                          acc.and (polyTyStructuralMarkerExact bundle subNomArgs subConsts subArgExacts subArgSized? allowPointeeOnly visitedKeys' fid fuel')) .allTrue
+                      | .Enum vs =>
+                        vs.foldl (fun acc (_, _, fs) =>
+                          fs.foldl (fun a fid =>
+                            a.and (polyTyStructuralMarkerExact bundle subNomArgs subConsts subArgExacts subArgSized? allowPointeeOnly visitedKeys' fid fuel')) acc) .allTrue
+                      | .Alias inner =>
+                        polyTyStructuralMarkerExact bundle subNomArgs subConsts subArgExacts subArgSized? allowPointeeOnly visitedKeys' inner fuel'
+                      | .Opaque => .allFalse
+                    ⟨evalNominalRuleExact subAdt.freezeRule subArgExacts subArgSized? .freeze fieldEx.freeze,
+                     evalNominalRuleExact subAdt.unpinRule subArgExacts subArgSized? .unpin fieldEx.unpin,
+                     evalNominalRuleExact subAdt.unsafeUnpinRule subArgExacts subArgSized? .unsafeUnpin fieldEx.unsafeUnpin⟩
+                recEx.or structEx
+      else .allFalse
+end
+
+private def nominalKeyMarkerExact (bundle : PolyBundle) (k : NominalTyKey)
+    (rt? : Option ResolvedTy := none) (allowPointeeOnly : Bool := false) (fuel : Nat := 16) : MarkerExact :=
+  nominalKeyMarkerExactAux bundle k rt? (rt?.map (·.ty)) allowPointeeOnly [] fuel
+
+private def entryVarMarkerExact (bundle : PolyBundle) (env : MonoEnv) (vid : Nat)
+    (allowPointeeOnly : Bool := false) : MarkerExact :=
+  match env.tyArgs[vid]? with
+  | some rt => nominalKeyMarkerExact bundle rt.nominalKey (some rt) allowPointeeOnly
+  | none => .allFalse
+
+private def evalNicheConstIntLocal? (ne : NicheEnv) (c : PolyConst) (fuel : Nat := 16) : Option Int :=
+  match fuel with
+  | 0 => none
+  | fuel' + 1 =>
+    match c with
+    | .Bool b => some (if b then 1 else 0)
+    | .Int v _ => some v
+    | .Var 0 vid =>
+      match ne with
+      | .mk _ cVals _ _ =>
+        match cVals[vid]? with
+        | some (.resolved n) => some n
+        | some (.closure inner pEnv) => evalNicheConstIntLocal? pEnv inner fuel'
+        | none => none
+    | _ => none
+
+private def polyTyNicheSized? (bundle : PolyBundle) (ne : NicheEnv)
+    (id : PolyTyId) (fuel : Nat := 16) : Option Bool :=
+  match fuel with
+  | 0 => none
+  | fuel' + 1 =>
+    if h : id < bundle.polyTypes.size then
+      match bundle.polyTypes[id] with
+      | .Int _ | .Bool | .Char | .RawByte | .Never | .FnDef | .FnPtr
+      | .Ref _ _ | .Box _ _ | .RawPtr _ | .Array _ _ | .PtrMetadata _
+      | .DynMetadata _ | .VTablePtr _ => some true
+      | .Slice _ | .DynTrait .. => some false
+      | .Pattern base _ => polyTyNicheSized? bundle ne base fuel'
+      | .Unsupported msg =>
+        if msg.startsWith "out-of-scope: float:" ||
+            msg.startsWith "out-of-scope: abi:" ||
+            msg.startsWith "out-of-scope: c-variadic:" then
+          some true
+        else none
+      | .TypeVar depth vid =>
+        if depth != 0 then none
+        else match ne with
+        | .mk tys _ _ _ =>
+          match tys[vid]? with
+          | some (.resolved rt) => some (rt.pointee.layout.metaKind == .None)
+          | some (.closure subId subNe) => polyTyNicheSized? bundle subNe subId fuel'
+          | none => none
+      | .TraitType trId assocId extraTys extraConsts extraTrs =>
+        match resolveNicheTraitRef bundle ne trId fuel' with
+        | some (.polyImpl implId tArgs cArgs trArgs pEnv) =>
+          match bundle.traitImpls.find? (·.id == implId) with
+          | some timpl =>
+            match timpl.types.find? (fun p => p.1 == assocId) with
+            | some (_, assocPolyTy) =>
+              let subEnv : NicheEnv := .mk
+                (tArgs.map (.closure · pEnv) ++ extraTys.map (.closure · ne))
+                (cArgs.map (.closure · pEnv) ++ extraConsts.map (.closure · ne))
+                (trArgs.map (.closure · pEnv) ++ extraTrs.map (.closure · ne))
+                none
+              polyTyNicheSized? bundle subEnv assocPolyTy fuel'
+            | none => none
+          | none => none
+        | some (.polyBuiltin assocs _ pointeeSelfTy? pEnv) =>
+          match assocs.find? (fun p => p.1 == assocId) with
+          | some (_, assocPolyTy) => polyTyNicheSized? bundle pEnv assocPolyTy fuel'
+          | none => if assocId == 0 && pointeeSelfTy?.isSome then some true else none
+        | some (.resolved (.Impl implId implTys implConsts implTrs)) =>
+          match bundle.traitImpls.find? (·.id == implId) with
+          | some timpl =>
+            match timpl.types.find? (fun p => p.1 == assocId) with
+            | some (_, assocPolyTy) =>
+              let subEnv : NicheEnv := .mk
+                (implTys.map .resolved ++ extraTys.map (.closure · ne))
+                (implConsts.map .resolved ++ extraConsts.map (.closure · ne))
+                (implTrs.map .resolved ++ extraTrs.map (.closure · ne))
+                none
+              polyTyNicheSized? bundle subEnv assocPolyTy fuel'
+            | none => none
+          | none => none
+        | some (.resolved (.Builtin _ assocTypes _)) =>
+          match assocTypes.find? (fun p => p.1 == assocId) with
+          | some (_, r) => some (r.pointee.layout.metaKind == .None)
+          | none => none
+        | some (.resolved (.Dyn tid _ _ assocTypes _ superPath argKeys valKeys nonSelfArgKey?)) =>
+          match lookupDynAssocWithArgs? ResolvedTy.beqExact assocTypes argKeys valKeys tid assocId superPath nonSelfArgKey? with
+          | some r => some (r.pointee.layout.metaKind == .None)
+          | none => none
+        | _ => none
+      | .Adt declId tArgs cArgs trArgs =>
+        match bundle.adts.find? (·.id == declId) with
+        | none => none
+        | some adt =>
+          if adt.isBox || adt.isPhantomData || adt.isPhantomPinned || adt.isGlobalAlloc then
+            some true
+          else
+            let subNe := nicheEnvFromPoly tArgs cArgs trArgs ne
+            match adt.ptrMetadata with
+            | some .None => some true
+            | some .Length | some (.VTable _) => some false
+            | some (.InheritFrom inner) => polyTyNicheSized? bundle subNe inner fuel'
+            | none =>
+              match adt.kind with
+              | .Union _ | .Enum _ => some true
+              | .Struct [] => some true
+              | .Struct fs => fs.getLast?.bind (polyTyNicheSized? bundle subNe · fuel')
+              | .Alias inner => polyTyNicheSized? bundle subNe inner fuel'
+              | .Opaque =>
+                if adt.isUnsafeCell || adt.isUnsafePinned then
+                  tArgs[0]?.bind (polyTyNicheSized? bundle ne · fuel')
+                else none
+    else none
+
+private def polyTyNicheInhabited? (bundle : PolyBundle) (ne : NicheEnv)
+    (visited : List Nat) (id : PolyTyId) (fuel : Nat := 24) : Option Bool :=
+  match fuel with
+  | 0 => none
+  | fuel' + 1 =>
+    if h : id < bundle.polyTypes.size then
+      match bundle.polyTypes[id] with
+      | .Int _ | .Bool | .Char | .RawByte | .FnDef | .FnPtr | .RawPtr _
+      | .PtrMetadata _ | .DynMetadata _ | .VTablePtr _
+      | .Slice _ | .DynTrait .. => some true
+      | .Never => some false
+      | .Ref _ pt | .Box pt none =>
+        polyTyNicheInhabited? bundle ne visited pt fuel'
+      | .Box pt (some allocId) =>
+        conjTri (polyTyNicheInhabited? bundle ne visited pt fuel')
+          (polyTyNicheInhabited? bundle ne visited allocId fuel')
+      | .Array elem count =>
+        match evalNicheConstIntLocal? ne count 16 with
+        | some n =>
+          if n == 0 then some true
+          else if n > 0 then polyTyNicheInhabited? bundle ne visited elem fuel'
+          else none
+        | none =>
+          if polyTyNicheInhabited? bundle ne visited elem fuel' == some true then some true
+          else none
+      | .Pattern base pat? =>
+        match pat? with
+        | none => polyTyNicheInhabited? bundle ne visited base fuel'
+        | some .PatternedPtrNonNull => some true
+        | some (.PatternedInt niches) =>
+          match bundle.polyTypes[base]? with
+          | some (.Int it) => some ((Ty.PatternedPrim (.Int it) (.PatternedInt niches)).isInhabited)
+          | _ => none
+      | .Unsupported msg =>
+        if msg.startsWith "out-of-scope: float:" ||
+            msg.startsWith "out-of-scope: abi:" ||
+            msg.startsWith "out-of-scope: c-variadic:" then
+          some true
+        else none
+      | .TypeVar depth vid =>
+        if depth != 0 then none
+        else match ne with
+        | .mk tys _ _ _ =>
+          match tys[vid]? with
+          | some (.resolved rt) => some rt.pointee.inhabited
+          | some (.closure subId subNe) => polyTyNicheInhabited? bundle subNe visited subId fuel'
+          | none => none
+      | .TraitType trId assocId extraTys extraConsts extraTrs =>
+        match resolveNicheTraitRef bundle ne trId fuel' with
+        | some (.polyImpl implId tArgs cArgs trArgs pEnv) =>
+          match bundle.traitImpls.find? (·.id == implId) with
+          | some timpl =>
+            match timpl.types.find? (fun p => p.1 == assocId) with
+            | some (_, assocPolyTy) =>
+              let subEnv : NicheEnv := .mk
+                (tArgs.map (.closure · pEnv) ++ extraTys.map (.closure · ne))
+                (cArgs.map (.closure · pEnv) ++ extraConsts.map (.closure · ne))
+                (trArgs.map (.closure · pEnv) ++ extraTrs.map (.closure · ne))
+                none
+              polyTyNicheInhabited? bundle subEnv visited assocPolyTy fuel'
+            | none => none
+          | none => none
+        | some (.polyBuiltin assocs _ pointeeSelfTy? pEnv) =>
+          match assocs.find? (fun p => p.1 == assocId) with
+          | some (_, assocPolyTy) => polyTyNicheInhabited? bundle pEnv visited assocPolyTy fuel'
+          | none => if assocId == 0 && pointeeSelfTy?.isSome then some true else none
+        | some (.resolved (.Impl implId implTys implConsts implTrs)) =>
+          match bundle.traitImpls.find? (·.id == implId) with
+          | some timpl =>
+            match timpl.types.find? (fun p => p.1 == assocId) with
+            | some (_, assocPolyTy) =>
+              let subEnv : NicheEnv := .mk
+                (implTys.map .resolved ++ extraTys.map (.closure · ne))
+                (implConsts.map .resolved ++ extraConsts.map (.closure · ne))
+                (implTrs.map .resolved ++ extraTrs.map (.closure · ne))
+                none
+              polyTyNicheInhabited? bundle subEnv visited assocPolyTy fuel'
+            | none => none
+          | none => none
+        | some (.resolved (.Builtin _ assocTypes _)) =>
+          match assocTypes.find? (fun p => p.1 == assocId) with
+          | some (_, r) => some r.pointee.inhabited
+          | none => none
+        | some (.resolved (.Dyn tid _ _ assocTypes _ superPath argKeys valKeys nonSelfArgKey?)) =>
+          match lookupDynAssocWithArgs? ResolvedTy.beqExact assocTypes argKeys valKeys tid assocId superPath nonSelfArgKey? with
+          | some r => some r.pointee.inhabited
+          | none => none
+        | _ => none
+      | .Adt declId tArgs cArgs trArgs =>
+        match bundle.adts.find? (·.id == declId) with
+        | none => none
+        | some adt =>
+          if adt.isPhantomData || adt.isPhantomPinned || adt.isGlobalAlloc then
+            some true
+          else if adt.isBox then
+            let pInh := match tArgs[0]? with
+              | some p => polyTyNicheInhabited? bundle ne visited p fuel'
+              | none => none
+            let aInh :=
+              if tArgs.length ≤ 1 then some true
+              else match tArgs[1]? with
+                | some a => polyTyNicheInhabited? bundle ne visited a fuel'
+                | none => some true
+            conjTri pInh aInh
+          else if adt.isUnsafeCell || adt.isUnsafePinned then
+            match tArgs[0]? with
+            | some p => polyTyNicheInhabited? bundle ne visited p fuel'
+            | none => none
+          else if visited.contains declId then
+            none
+          else
+            let visited' := declId :: visited
+            let subNe := nicheEnvFromPoly tArgs cArgs trArgs ne
+            match adt.kind with
+            | .Union _ => some true
+            | .Struct fs =>
+              fs.foldl (fun acc fid => conjTri acc (polyTyNicheInhabited? bundle subNe visited' fid fuel')) (some true)
+            | .Enum vs =>
+              vs.foldl (fun acc (_, _, fs) =>
+                let vInh := fs.foldl (fun a fid => conjTri a (polyTyNicheInhabited? bundle subNe visited' fid fuel')) (some true)
+                disjTri acc vInh) (some false)
+            | .Alias inner => polyTyNicheInhabited? bundle subNe visited' inner fuel'
+            | .Opaque => none
+    else none
+
+private abbrev NicheMarkerVisitKey :=
+  Nat × List MarkerTri × List (Option Bool) × List Int × List NominalTyKey
+
+private def resolvedTyKnownMarkerTri (bundle : PolyBundle) (rt : ResolvedTy)
+    (allowPointeeOnly : Bool := true) : MarkerTri :=
+  let pureTri := nominalKeyStructuralMarkerTri bundle rt.nominalKey [] 32
+  let ex := nominalKeyMarkerExact bundle rt.nominalKey (some rt) allowPointeeOnly
+  ⟨pureTri.freeze <|> (if ex.freeze then some rt.pointee.freeze else none),
+   pureTri.unpin <|> (if ex.unpin then some rt.isRawUnpin else none),
+   pureTri.unsafeUnpin <|> (if ex.unsafeUnpin then some rt.isRawUnsafeUnpin else none)⟩
+
+private def polyTyNicheMarkerTri (bundle : PolyBundle) (ne : NicheEnv)
+    (visited : List NicheMarkerVisitKey) (id : PolyTyId) (fuel : Nat := 32) : MarkerTri :=
+  match fuel with
+  | 0 => .allNone
+  | fuel' + 1 =>
+    if h : id < bundle.polyTypes.size then
+      match bundle.polyTypes[id] with
+      | .Int _ | .Bool | .Char | .RawByte | .Never | .FnDef | .FnPtr
+      | .Ref _ _ | .Box _ none | .RawPtr _ | .PtrMetadata _ | .DynMetadata _
+      | .VTablePtr _ => .allTrue
+      | .Box _ (some allocId) =>
+        polyTyNicheMarkerTri bundle ne visited allocId fuel'
+      | .Array elem _ | .Slice elem | .Pattern elem _ =>
+        polyTyNicheMarkerTri bundle ne visited elem fuel'
+      | .DynTrait _ _ isFreeze isUnpin _ =>
+        let (rawU, rawUU) := match bundle.dynExtraMarkers.find? (·.1 == id) with
+          | some (_, u, uu) => (u, uu)
+          | none => (isUnpin, isUnpin)
+        ⟨some isFreeze, some rawU, some rawUU⟩
+      | .Unsupported msg =>
+        if msg.startsWith "out-of-scope: float:" ||
+            msg.startsWith "out-of-scope: abi:" ||
+            msg.startsWith "out-of-scope: c-variadic:" then
+          .allTrue
+        else .allNone
+      | .TypeVar depth vid =>
+        if depth != 0 then .allNone
+        else match ne with
+        | .mk tys _ _ _ =>
+          match tys[vid]? with
+          | some (.resolved rt) => resolvedTyKnownMarkerTri bundle rt true
+          | some (.closure subId subNe) =>
+            polyTyNicheMarkerTri bundle subNe visited subId fuel'
+          | none => .allNone
+      | .TraitType trId assocId extraTys extraConsts extraTrs =>
+        match resolveNicheTraitRef bundle ne trId fuel' with
+        | some (.polyImpl implId tArgs cArgs trArgs pEnv) =>
+          match bundle.traitImpls.find? (·.id == implId) with
+          | some timpl =>
+            match timpl.types.find? (fun p => p.1 == assocId) with
+            | some (_, assocPolyTy) =>
+              let subEnv : NicheEnv := .mk
+                (tArgs.map (.closure · pEnv) ++ extraTys.map (.closure · ne))
+                (cArgs.map (.closure · pEnv) ++ extraConsts.map (.closure · ne))
+                (trArgs.map (.closure · pEnv) ++ extraTrs.map (.closure · ne))
+                none
+              polyTyNicheMarkerTri bundle subEnv visited assocPolyTy fuel'
+            | none => .allNone
+          | none => .allNone
+        | some (.polyBuiltin assocs _ pointeeSelfTy? pEnv) =>
+          match assocs.find? (fun p => p.1 == assocId) with
+          | some (_, assocPolyTy) => polyTyNicheMarkerTri bundle pEnv visited assocPolyTy fuel'
+          | none => if assocId == 0 && pointeeSelfTy?.isSome then .allTrue else .allNone
+        | some (.resolved (.Impl implId implTys implConsts implTrs)) =>
+          match bundle.traitImpls.find? (·.id == implId) with
+          | some timpl =>
+            match timpl.types.find? (fun p => p.1 == assocId) with
+            | some (_, assocPolyTy) =>
+              let subEnv : NicheEnv := .mk
+                (implTys.map .resolved ++ extraTys.map (.closure · ne))
+                (implConsts.map .resolved ++ extraConsts.map (.closure · ne))
+                (implTrs.map .resolved ++ extraTrs.map (.closure · ne))
+                none
+              polyTyNicheMarkerTri bundle subEnv visited assocPolyTy fuel'
+            | none => .allNone
+          | none => .allNone
+        | some (.resolved (.Builtin _ assocTypes _)) =>
+          match assocTypes.find? (fun p => p.1 == assocId) with
+          | some (_, r) => resolvedTyKnownMarkerTri bundle r true
+          | none => .allNone
+        | some (.resolved (.Dyn tid _ _ assocTypes _ superPath argKeys valKeys nonSelfArgKey?)) =>
+          match lookupDynAssocWithArgs? ResolvedTy.beqExact assocTypes argKeys valKeys tid assocId superPath nonSelfArgKey? with
+          | some r => resolvedTyKnownMarkerTri bundle r true
+          | none => .allNone
+        | _ => .allNone
+      | .Adt declId tArgs cArgs trArgs =>
+        match bundle.adts.find? (·.id == declId) with
+        | none => .allNone
+        | some fAdt =>
+          if fAdt.isPhantomPinned then ⟨some true, some false, some false⟩
+          else if fAdt.isUnsafePinned then ⟨some false, some false, some false⟩
+          else if fAdt.isBox then
+            if tArgs.length ≤ 1 then .allTrue
+            else match tArgs[1]? with
+              | some a => polyTyNicheMarkerTri bundle ne visited a fuel'
+              | none => .allTrue
+          else if fAdt.isPhantomData then
+            let t0 := match tArgs[0]? with
+              | some a => polyTyNicheMarkerTri bundle ne visited a fuel'
+              | none => .allTrue
+            ⟨some true, t0.unpin, some true⟩
+          else if fAdt.isUnsafeCell then
+            let t0 := match tArgs[0]? with
+              | some a => polyTyNicheMarkerTri bundle ne visited a fuel'
+              | none => .allNone
+            ⟨some false, t0.unpin, t0.unsafeUnpin⟩
+          else
+            let argVis := if hasCustomMarkerVars fAdt then [] else visited
+            let argTris := tArgs.map (polyTyNicheMarkerTri bundle ne argVis · fuel')
+            let argSized? := tArgs.map (polyTyNicheSized? bundle ne · 16)
+            let cArgs? := cArgs.mapM (evalNicheConstIntLocal? ne · 16)
+            let projectsClause := (List.range fAdt.numTraitClauses).any fun i =>
+              adtClauseProjects bundle fAdt i [(fAdt.id, i)] 16
+            let nomArgs := if projectsClause then tArgs.map (evalNicheNominalTyKey bundle ne · 16) else []
+            let canVisit := cArgs?.isSome && (!projectsClause || nomArgs.all NominalTyKey.isConcrete)
+            let visitKey : NicheMarkerVisitKey := (fAdt.id, argTris, argSized?, cArgs?.getD [], nomArgs)
+            let isOpaque := fAdt.kind == .Opaque
+            if canVisit && visited.contains visitKey then
+              ⟨cycleRuleVal fAdt.freezeRule argTris argSized? .freeze isOpaque,
+               cycleRuleVal fAdt.unpinRule argTris argSized? .unpin isOpaque,
+               cycleRuleVal fAdt.unsafeUnpinRule argTris argSized? .unsafeUnpin isOpaque⟩
+            else
+              let visited' := if canVisit then visitKey :: visited else visited
+              let subNe := nicheEnvFromPoly tArgs cArgs trArgs ne
+              match fAdt.kind with
+              | .Alias inner =>
+                polyTyNicheMarkerTri bundle subNe visited' inner fuel'
+              | _ =>
+                let structTri : MarkerTri := match fAdt.kind with
+                  | .Struct fs | .Union fs =>
+                    fs.foldl (fun acc fid =>
+                      acc.conj (polyTyNicheMarkerTri bundle subNe visited' fid fuel')) .allTrue
+                  | .Enum vs =>
+                    vs.foldl (fun acc (_, _, fs) =>
+                      fs.foldl (fun a fid =>
+                        a.conj (polyTyNicheMarkerTri bundle subNe visited' fid fuel')) acc) .allTrue
+                  | .Opaque | .Alias _ => .allNone
+                ⟨evalTriRule fAdt.freezeRule argTris argSized? .freeze structTri.freeze,
+                 evalTriRule fAdt.unpinRule argTris argSized? .unpin structTri.unpin,
+                 evalTriRule fAdt.unsafeUnpinRule argTris argSized? .unsafeUnpin structTri.unsafeUnpin⟩
+    else .allNone
+
+/-- Coinductive (greatest-fixed-point) 3-valued marker evaluation of `adt` under `env`,
+    combining 100% oracle-free `adtStructuralMarkerTri` with `NicheEnv` `.TraitType`-aware
+    `polyTyNicheMarkerTri` (`R40C-H1`, `R40C-H5`). -/
+private def entryCoindMarkerTri (bundle : PolyBundle) (adt : PolyAdtDecl)
+    (env : MonoEnv) (pointeeOnly : Bool) : MarkerTri :=
+  if adt.isPhantomPinned then ⟨some true, some false, some false⟩
+  else if adt.isUnsafePinned then ⟨some false, some false, some false⟩
+  else if adt.isBox then
+    if env.tyArgs.length ≤ 1 then .allTrue
+    else match env.tyArgs[1]? with
+      | some ra => resolvedTyKnownMarkerTri bundle ra pointeeOnly
+      | none => .allTrue
+  else
+    let argTris : List MarkerTri := (List.range adt.numTypeVars).map fun vid =>
+      match env.tyArgs[vid]? with
+      | some rt => resolvedTyKnownMarkerTri bundle rt pointeeOnly
+      | none => .allNone
+    let argSized? : List (Option Bool) := (List.range adt.numTypeVars).map fun vid =>
+      env.tyArgs[vid]?.map fun rt => rt.pointee.layout.metaKind == .None
+    let pureAdtTri := adtStructuralMarkerTri bundle adt env.constArgs argTris argSized? [] true 32
+    let nicheAdtTri : MarkerTri :=
+      if adt.isPhantomData then
+        let t0 := argTris.getD 0 .allTrue
+        ⟨some true, t0.unpin, some true⟩
+      else if adt.isUnsafeCell then
+        let t0 := argTris.getD 0 .allNone
+        ⟨some false, t0.unpin, t0.unsafeUnpin⟩
+      else
+        let ne := nicheEnvOfMono env
+        let projectsClause := (List.range adt.numTraitClauses).any fun i =>
+          adtClauseProjects bundle adt i [(adt.id, i)] 16
+        let nomArgs := if projectsClause then env.tyArgs.map (·.nominalKey) else []
+        let canVisit := !projectsClause || nomArgs.all NominalTyKey.isConcrete
+        let initVis : List NicheMarkerVisitKey :=
+          if canVisit then [(adt.id, argTris, argSized?, env.constArgs, nomArgs)] else []
+        match adt.kind with
+        | .Alias inner => polyTyNicheMarkerTri bundle ne initVis inner 32
+        | _ =>
+          let structTri : MarkerTri := match adt.kind with
+            | .Struct fs | .Union fs =>
+              fs.foldl (fun acc fid => acc.conj (polyTyNicheMarkerTri bundle ne initVis fid 32)) .allTrue
+            | .Enum vs =>
+              vs.foldl (fun acc (_, _, fs) =>
+                fs.foldl (fun a fid => a.conj (polyTyNicheMarkerTri bundle ne initVis fid 32)) acc) .allTrue
+            | .Opaque | .Alias _ => .allNone
+          ⟨evalTriRule adt.freezeRule argTris argSized? .freeze structTri.freeze,
+           evalTriRule adt.unpinRule argTris argSized? .unpin structTri.unpin,
+           evalTriRule adt.unsafeUnpinRule argTris argSized? .unsafeUnpin structTri.unsafeUnpin⟩
+    ⟨pureAdtTri.freeze <|> nicheAdtTri.freeze,
+     pureAdtTri.unpin <|> nicheAdtTri.unpin,
+     pureAdtTri.unsafeUnpin <|> nicheAdtTri.unsafeUnpin⟩
+
+private def polyTyMarkerExact (T : Type) [Target T] (bundle : PolyBundle)
+    (env : MonoEnv) (id : PolyTyId) (rf : ResolvedTy)
+    (allowPointeeOnly : Bool := false) (fuel : Nat := 16) : MarkerExact :=
+  match fuel with
+  | 0 => .allFalse
+  | fuel' + 1 =>
+    if h : id < bundle.polyTypes.size then
+      match bundle.polyTypes[id] with
+      | .Int _ | .Bool | .Char | .RawByte | .Never | .FnDef | .FnPtr
+      | .Ref _ _ | .RawPtr _ | .PtrMetadata _ | .DynMetadata _ | .VTablePtr _
+      | .DynTrait .. | .Box _ none => .allTrue
+      | .Box _ (some allocId) =>
+        match resolvePoly? T bundle env allocId true with
+        | .ok rAlloc => polyTyMarkerExact T bundle env allocId rAlloc true fuel'
+        | .error _ =>
+          let tri := polyTyNicheMarkerTri bundle (nicheEnvOfMono env) [] allocId 32
+          ⟨tri.freeze == some rf.pointee.freeze,
+           tri.unpin == some rf.isRawUnpin,
+           tri.unsafeUnpin == some rf.isRawUnsafeUnpin⟩
+      | .Array elem count =>
+        let isZero := resolveConstInt? T bundle env count == .ok 0
+        match resolvePoly? T bundle env elem true with
+        | .ok rElem => polyTyMarkerExact T bundle env elem rElem (allowPointeeOnly || isZero) fuel'
+        | .error _ =>
+          let tri := polyTyNicheMarkerTri bundle (nicheEnvOfMono env) [] id 32
+          ⟨tri.freeze == some rf.pointee.freeze,
+           tri.unpin == some rf.isRawUnpin,
+           tri.unsafeUnpin == some rf.isRawUnsafeUnpin⟩
+      | .Slice elem | .Pattern elem _ =>
+        match resolvePoly? T bundle env elem true with
+        | .ok rElem => polyTyMarkerExact T bundle env elem rElem allowPointeeOnly fuel'
+        | .error _ =>
+          let tri := polyTyNicheMarkerTri bundle (nicheEnvOfMono env) [] id 32
+          ⟨tri.freeze == some rf.pointee.freeze,
+           tri.unpin == some rf.isRawUnpin,
+           tri.unsafeUnpin == some rf.isRawUnsafeUnpin⟩
+      | .TypeVar depth vid =>
+        if depth == 0 then entryVarMarkerExact bundle env vid allowPointeeOnly
+        else .allFalse
+      | .Adt declId tArgs cArgs trArgs =>
+        match bundle.adts.find? (·.id == declId) with
+        | some fAdt =>
+          if fAdt.isPhantomPinned || fAdt.isUnsafePinned then .allTrue
+          else if fAdt.isBox then
+            if tArgs.length ≤ 1 then .allTrue
+            else match tArgs[1]? with
+              | some a =>
+                match resolvePoly? T bundle env a true 64 false true with
+                | .ok ra => polyTyMarkerExact T bundle env a ra true fuel'
+                | .error _ => .allFalse
+              | none => .allTrue
+          else if fAdt.isPhantomData then
+            let e0 := match tArgs[0]? with
+              | some a =>
+                match resolvePoly? T bundle env a true 64 false true with
+                | .ok ra => polyTyMarkerExact T bundle env a ra true fuel'
+                | .error _ =>
+                  let tri := polyTyNicheMarkerTri bundle (nicheEnvOfMono env) [] a 32
+                  ⟨tri.freeze == some rf.pointee.freeze,
+                   tri.unpin == some rf.isRawUnpin,
+                   tri.unsafeUnpin == some rf.isRawUnsafeUnpin⟩
+              | none => .allTrue
+            ⟨true, e0.unpin, true⟩
+          else
+            let resolveArgs : Except String (List ResolvedTy × List Int × List ResolvedTraitRef) := do
+              let mut rTys : List ResolvedTy := []
+              for (t, idx) in tArgs.zipIdx do
+                let byVal := adtUsesTypeVarByValue bundle fAdt idx
+                let argPo := allowPointeeOnly || !byVal
+                let rArg ← resolvePoly? T bundle env t argPo 64 false true
+                rTys := rTys ++ [rArg]
+              let mConsts ← cArgs.mapM (resolveConstInt? T bundle env)
+              let rTraits ← trArgs.mapM (resolveTraitRef? T bundle env)
+              return (rTys, mConsts, rTraits)
+            match resolveArgs with
+            | .error _ =>
+              let tri := polyTyNicheMarkerTri bundle (nicheEnvOfMono env) [] id 32
+              ⟨tri.freeze == some rf.pointee.freeze,
+               tri.unpin == some rf.isRawUnpin,
+               tri.unsafeUnpin == some rf.isRawUnsafeUnpin⟩
+            | .ok (rTys, mConsts, rTraits) =>
+              match fAdt.kind with
+              | .Alias inner =>
+                let subEnv : MonoEnv := { tyArgs := rTys, constArgs := mConsts, traitArgs := rTraits }
+                polyTyMarkerExact T bundle subEnv inner rf allowPointeeOnly fuel'
+              | _ =>
+                  let mTys := rTys.map (·.ty)
+                  let mPts := rTys.map (·.pointee)
+                  let mPo := rTys.map (·.isPointeeOnly)
+                  let mNt := normNicheTrees (rTys.map (·.nicheTree))
+                  let mDa := normDynAssocs (rTys.map (·.dynAssocs))
+                  let mDaArgKeys := normDynAssocArgKeysList (rTys.map (·.dynAssocArgKeys))
+                  let mDaValKeys := rTys.map (·.dynAssocValKeys)
+                  let mNomKeys := rTys.map (·.nominalKey)
+                  let mRawMarkers := normRawMarkers (rTys.map ResolvedTy.rawMarkersOpt)
+                  let nicheTri := polyTyNicheMarkerTri bundle (nicheEnvOfMono env) [] id 32
+                  let nicheExact : MarkerExact :=
+                    ⟨nicheTri.freeze == some rf.pointee.freeze,
+                     nicheTri.unpin == some rf.isRawUnpin,
+                     nicheTri.unsafeUnpin == some rf.isRawUnsafeUnpin⟩
+                  match bundle.oracle.lookup? declId mTys mConsts mPts rTraits mPo mNt mDa mDaArgKeys mDaValKeys mNomKeys mRawMarkers with
+                  | some e =>
+                    let oracleExact : MarkerExact :=
+                      if e.matchesKey declId mTys mConsts mPts rTraits mPo mNt mDa mDaArgKeys mDaValKeys mNomKeys mRawMarkers then
+                        ⟨e.isFreezeExact, e.isUnpinExact, e.isUnsafeUnpinExact⟩
+                      else
+                        bundle.oracle.entries.foldl (fun acc o =>
+                          if o.matchesKeyDestructCompat declId mTys mConsts mPts rTraits mPo mNt mDa mDaArgKeys mDaValKeys mNomKeys mRawMarkers then
+                            acc.and ⟨o.isFreezeExact, o.isUnpinExact, o.isUnsafeUnpinExact⟩
+                          else acc) .allTrue
+                    let nomExact := nominalKeyMarkerExact bundle rf.nominalKey (some rf) allowPointeeOnly
+                    let structExact : MarkerExact :=
+                      if e.monoTy == rf.ty && e.pointeeInfo == some rf.pointee &&
+                         e.rawUnpin?.getD rf.pointee.unpin == rf.isRawUnpin &&
+                         e.rawUnsafeUnpin?.getD rf.pointee.unpin == rf.isRawUnsafeUnpin then
+                        let argTris := (tArgs.zip rTys).zipIdx.map fun ((t, ra), idx) =>
+                          let byVal := adtUsesTypeVarByValue bundle fAdt idx
+                          let argPo := allowPointeeOnly || !byVal
+                          let ex := polyTyMarkerExact T bundle env t ra argPo fuel'
+                          ⟨if ex.freeze then some ra.pointee.freeze else none,
+                           if ex.unpin then some ra.isRawUnpin else none,
+                           if ex.unsafeUnpin then some ra.isRawUnsafeUnpin else none⟩
+                        let argSized? := rTys.map fun ra => some (ra.pointee.layout.metaKind == .None)
+                        (adtStructuralMarkerTri bundle fAdt mConsts argTris argSized? [] true (max 32 (fuel * 2))).toExact
+                      else .allFalse
+                    oracleExact.or (nomExact.or (structExact.or nicheExact))
+                  | none =>
+                    ⟨fAdt.freezeRule.isAlways || nicheExact.freeze,
+                     fAdt.unpinRule.isAlways || nicheExact.unpin,
+                     fAdt.unsafeUnpinRule.isAlways || nicheExact.unsafeUnpin⟩
+        | none => .allFalse
+      | .TraitType .. =>
+        let tri := polyTyNicheMarkerTri bundle (nicheEnvOfMono env) [] id 32
+        let nicheEx : MarkerExact :=
+          ⟨tri.freeze == some rf.pointee.freeze,
+           tri.unpin == some rf.isRawUnpin,
+           tri.unsafeUnpin == some rf.isRawUnsafeUnpin⟩
+        (nominalKeyMarkerExact bundle rf.nominalKey (some rf) allowPointeeOnly).or nicheEx
+      | .Unsupported msg =>
+        if msg.startsWith "out-of-scope: float:" ||
+            msg.startsWith "out-of-scope: abi:" ||
+            msg.startsWith "out-of-scope: c-variadic:" then
+          .allTrue
+        else .allFalse
+    else .allFalse
+
+private def evalAdtExactness (bundle : PolyBundle) (adt : PolyAdtDecl) (env : MonoEnv)
+    (pointeeOnly : Bool) (rawU rawUU : Bool)
+    (fExactOpt : Option (List (ResolvedTy × MarkerExact))) (allResolved : MarkerExact) :
+    Option Bool × Option Bool × Option Bool × Bool × Bool × Bool :=
+  let isUnsafeWrapper := adt.isUnsafeCell || adt.isUnsafePinned
+  let isPinnedLeaf := adt.isPhantomPinned || adt.isUnsafePinned
+  let effFreezeRule : PolyUnpinRule :=
+    if isUnsafeWrapper then .Always false
+    else if isPinnedLeaf then .Always true
+    else if adt.isPhantomData then .Always true
+    else adt.freezeRule
+  let effUnpinRule : PolyUnpinRule :=
+    if isPinnedLeaf then .Always false
+    else if adt.isPhantomData && adt.unpinRule == .Structural then .IfTypeVars [0] [] false
+    else adt.unpinRule
+  let effUnsafeUnpinRule : PolyUnpinRule :=
+    if isPinnedLeaf then .Always false
+    else if adt.isPhantomData then .Always true
+    else adt.unsafeUnpinRule
+  let coindTri := entryCoindMarkerTri bundle adt env pointeeOnly
+  let varEx (kind : MarkerTraitKind) (vid : Nat) : Bool :=
+    (entryVarMarkerExact bundle env vid pointeeOnly).get kind
+  let exactStructuralOf (getM : ResolvedTy → Bool) (getEx : MarkerExact → Bool) (allRes : Bool) : Option Bool :=
+    match fExactOpt with
+    | none => none
+    | some fs =>
+      if fs.any (fun (rf, ex) => getEx ex && !getM rf) then some false
+      else if allRes && fs.all (fun (_, ex) => getEx ex) then some (fs.all fun (rf, _) => getM rf)
+      else none
+  let exactFreezeFromFields? : Option Bool :=
+    if isUnsafeWrapper then some false
+    else if isPinnedLeaf then some true
+    else evalMarkerRuleExact? effFreezeRule env.tyArgs
+      (exactStructuralOf (·.pointee.freeze) (·.freeze) allResolved.freeze)
+      (·.pointee.freeze) (varEx .freeze)
+  let exactRawUFromFields? : Option Bool :=
+    if isPinnedLeaf then some false
+    else evalMarkerRuleExact? effUnpinRule env.tyArgs
+      (exactStructuralOf ResolvedTy.isRawUnpin (·.unpin) allResolved.unpin)
+      ResolvedTy.isRawUnpin (varEx .unpin)
+  let exactRawUUFromFields? : Option Bool :=
+    if isPinnedLeaf then some false
+    else evalMarkerRuleExact? effUnsafeUnpinRule env.tyArgs
+      (exactStructuralOf ResolvedTy.isRawUnsafeUnpin (·.unsafeUnpin) allResolved.unsafeUnpin)
+      ResolvedTy.isRawUnsafeUnpin (varEx .unsafeUnpin)
+  let exactFreeze? := coindTri.freeze <|> exactFreezeFromFields?
+  let exactRawU? := coindTri.unpin <|> exactRawUFromFields?
+  let exactRawUU? := coindTri.unsafeUnpin <|> exactRawUUFromFields?
+  let ruleAllExact (kind : MarkerTraitKind) (rule : PolyUnpinRule) : Bool :=
+    match rule with
+    | .Always _ => true
+    | .Structural =>
+      allResolved.get kind && (fExactOpt.map (·.all fun (_, ex) => ex.get kind) |>.getD false)
+    | .IfTypeVars markerVars _ _ => markerVars.all (varEx kind)
+    | .Unknown => false
+  let freezeAllExact := isUnsafeWrapper || isPinnedLeaf || coindTri.freeze.isSome ||
+    (exactFreeze?.isSome && ruleAllExact .freeze effFreezeRule)
+  let unpinAllExact := isPinnedLeaf || coindTri.unpin.isSome ||
+    (exactRawU?.isSome && ruleAllExact .unpin effUnpinRule)
+  let unsafeUnpinAllExact := isPinnedLeaf || coindTri.unsafeUnpin.isSome ||
+    (exactRawUU?.isSome && ruleAllExact .unsafeUnpin effUnsafeUnpinRule)
+  let _ := (rawU, rawUU)
+  (exactFreeze?, exactRawU?, exactRawUU?, freezeAllExact, unpinAllExact, unsafeUnpinAllExact)
+
+/-- Compute exact per-trait marker flags `(markerTraitsExact, freezeExact?, unpinExact?, unsafeUnpinExact?)`
+    for a synthesized `OracleEntry` whose ADT fields (if any) have all been resolved under `env`. -/
+def computeSynthesizedEntryExactness (T : Type) [Target T] (bundle : PolyBundle)
+    (adt : PolyAdtDecl) (env : MonoEnv) (rawU rawUU : Bool) :
+    Bool × Option Bool × Option Bool × Option Bool :=
+  let (fExactOpt, allRes) : Option (List (ResolvedTy × MarkerExact)) × MarkerExact :=
+    if adt.isUnsafePinned || (adt.isPhantomPinned && adt.kind == .Opaque) then
+      (some [], .allTrue)
+    else if adt.isUnsafeCell && adt.kind == .Opaque then
+      (env.tyArgs[0]?.map fun inner => [(inner, entryVarMarkerExact bundle env 0 false)], .allTrue)
+    else
+      let fieldIdsOpt : Option (List PolyTyId) := match adt.kind with
+        | .Struct fs | .Union fs => some fs
+        | .Enum vs => some (vs.flatMap fun (_, _, fs) => fs)
+        | .Opaque | .Alias _ => none
+      match fieldIdsOpt with
+      | none => (none, .allTrue)
+      | some fids =>
+        let resolvedPairs := fids.filterMap fun fid =>
+          match resolvePoly? T bundle env fid false with
+          | .ok rf => some (rf, polyTyMarkerExact T bundle env fid rf false)
+          | .error _ => none
+        let okAll := resolvedPairs.length == fids.length
+        let resMask : MarkerExact := ⟨okAll, okAll, okAll⟩
+        (some resolvedPairs, resMask)
+  let (exactFreeze?, exactRawU?, exactRawUU?, _, _, _) :=
+    evalAdtExactness bundle adt env false rawU rawUU fExactOpt allRes
+  let fEx := exactFreeze?.isSome
+  let uEx := exactRawU?.isSome
+  let uuEx := exactRawUU?.isSome
+  let ptEx := fEx && ((uEx && uuEx) || (uEx && !rawU) || (uuEx && !rawUU))
+  (ptEx,
+   if fEx == ptEx then none else some fEx,
+   if uEx == ptEx then none else some uEx,
+   if uuEx == ptEx then none else some uuEx)
+
+private def checkEntryMarkerRules? (bundle : PolyBundle) (adt : PolyAdtDecl)
+    (entry : OracleEntry) (env : MonoEnv) (pi : PointeeInfo) (r : ResolvedTy)
+    (fExactOpt : Option (List (ResolvedTy × MarkerExact))) (allResolved : MarkerExact) :
+    Except String Unit := do
+  let isUnsafeWrapper := adt.isUnsafeCell || adt.isUnsafePinned
+  let isPinnedLeaf := adt.isPhantomPinned || adt.isUnsafePinned
+  let effFreezeRule : PolyUnpinRule :=
+    if isUnsafeWrapper then .Always false
+    else if isPinnedLeaf then .Always true
+    else if adt.isPhantomData then .Always true
+    else adt.freezeRule
+  let effUnpinRule : PolyUnpinRule :=
+    if isPinnedLeaf then .Always false
+    else if adt.isPhantomData && adt.unpinRule == .Structural then .IfTypeVars [0] [] false
+    else adt.unpinRule
+  let effUnsafeUnpinRule : PolyUnpinRule :=
+    if isPinnedLeaf then .Always false
+    else if adt.isPhantomData then .Always true
+    else adt.unsafeUnpinRule
+  let coindTri := entryCoindMarkerTri bundle adt env entry.pointeeOnly
+  if let some cf := coindTri.freeze then
+    if pi.freeze != cf then
+      throw s!"oracle entry `{entry.name}` (#{entry.declId}) PointeeInfo.freeze={pi.freeze} != expected {cf}"
+  if let some cu := coindTri.unpin then
+    if entry.rawUnpin?.getD pi.unpin != cu then
+      throw s!"oracle entry `{entry.name}` (#{entry.declId}) rawUnpin={entry.rawUnpin?.getD pi.unpin} != expected {cu}"
+    if !cu && pi.unpin then
+      throw s!"oracle entry `{entry.name}` (#{entry.declId}) has !Unpin expected but PointeeInfo.unpin=true"
+  if let some cuu := coindTri.unsafeUnpin then
+    if entry.rawUnsafeUnpin?.getD pi.unpin != cuu then
+      throw s!"oracle entry `{entry.name}` (#{entry.declId}) rawUnsafeUnpin={entry.rawUnsafeUnpin?.getD pi.unpin} != expected {cuu}"
+    if !cuu && pi.unpin then
+      throw s!"oracle entry `{entry.name}` (#{entry.declId}) has !UnsafeUnpin expected but PointeeInfo.unpin=true"
+  if let some fs := fExactOpt then
+    if effUnpinRule == .Structural && (pi.unpin || r.isRawUnpin) &&
+        fs.any (fun (sf, _) => !sf.isRawUnpin) then
+      throw s!"oracle entry `{entry.name}` (#{entry.declId}) containing !Unpin field without custom Unpin impl must have unpin = false and rawUnpin = false"
+    if effUnsafeUnpinRule == .Structural && (pi.unpin || r.isRawUnsafeUnpin) &&
+        fs.any (fun (sf, _) => !sf.isRawUnsafeUnpin) then
+      throw s!"oracle entry `{entry.name}` (#{entry.declId}) containing !UnsafeUnpin field without custom UnsafeUnpin impl must have unpin = false and rawUnsafeUnpin = false"
+  let structuralOf (getM : ResolvedTy → Bool) (getEx : MarkerExact → Bool) (allRes : Bool) : Option Bool :=
+    match fExactOpt with
+    | none => none
+    | some fs =>
+      if fs.any (fun (rf, _) => !getM rf) then some false
+      else if allRes && fs.all (fun (_, ex) => getEx ex) then some (fs.all fun (rf, _) => getM rf)
+      else none
+  let varEx (kind : MarkerTraitKind) (vid : Nat) : Bool :=
+    (entryVarMarkerExact bundle env vid entry.pointeeOnly).get kind
+  let expectedFreeze? : Option Bool :=
+    if isUnsafeWrapper then some false
+    else if isPinnedLeaf then some true
+    else evalMarkerRule? effFreezeRule env.tyArgs
+      (structuralOf (·.pointee.freeze) (·.freeze) allResolved.freeze)
+      (·.pointee.freeze) (varEx .freeze)
+  let expectedRawU? : Option Bool :=
+    if isPinnedLeaf then some false
+    else evalMarkerRule? effUnpinRule env.tyArgs
+      (structuralOf ResolvedTy.isRawUnpin (·.unpin) allResolved.unpin)
+      ResolvedTy.isRawUnpin (varEx .unpin)
+  let expectedRawUU? : Option Bool :=
+    if isPinnedLeaf then some false
+    else evalMarkerRule? effUnsafeUnpinRule env.tyArgs
+      (structuralOf ResolvedTy.isRawUnsafeUnpin (·.unsafeUnpin) allResolved.unsafeUnpin)
+      ResolvedTy.isRawUnsafeUnpin (varEx .unsafeUnpin)
+  if let some expF := expectedFreeze? then
+    if pi.freeze != expF then
+      throw s!"oracle entry `{entry.name}` (#{entry.declId}) PointeeInfo.freeze={pi.freeze} != expected {expF}"
+  if let some expU := expectedRawU? then
+    if entry.rawUnpin?.getD pi.unpin != expU then
+      throw s!"oracle entry `{entry.name}` (#{entry.declId}) rawUnpin={entry.rawUnpin?.getD pi.unpin} != expected {expU}"
+    if !expU && pi.unpin then
+      throw s!"oracle entry `{entry.name}` (#{entry.declId}) has !Unpin expected but PointeeInfo.unpin=true"
+  if let some expUU := expectedRawUU? then
+    if entry.rawUnsafeUnpin?.getD pi.unpin != expUU then
+      throw s!"oracle entry `{entry.name}` (#{entry.declId}) rawUnsafeUnpin={entry.rawUnsafeUnpin?.getD pi.unpin} != expected {expUU}"
+    if !expUU && pi.unpin then
+      throw s!"oracle entry `{entry.name}` (#{entry.declId}) has !UnsafeUnpin expected but PointeeInfo.unpin=true"
+  if let (some expU, some expUU) := (coindTri.unpin <|> expectedRawU?, coindTri.unsafeUnpin <|> expectedRawUU?) then
+    if pi.unpin != (expU && expUU) then
+      throw s!"oracle entry `{entry.name}` (#{entry.declId}) PointeeInfo.unpin={pi.unpin} != expected {expU && expUU}"
+  let (exactFreeze?, exactRawU?, exactRawUU?, freezeAllExact, unpinAllExact, unsafeUnpinAllExact) :=
+    evalAdtExactness bundle adt env entry.pointeeOnly r.isRawUnpin r.isRawUnsafeUnpin fExactOpt allResolved
+  if entry.isFreezeExact && exactFreeze?.isNone then
+    throw s!"oracle entry `{entry.name}` (#{entry.declId}) has forged freezeExact=true without exact Freeze rules/fields"
+  if entry.isUnpinExact && exactRawU?.isNone then
+    throw s!"oracle entry `{entry.name}` (#{entry.declId}) has forged unpinExact=true without exact Unpin rules/fields"
+  if entry.isUnsafeUnpinExact && exactRawUU?.isNone then
+    throw s!"oracle entry `{entry.name}` (#{entry.declId}) has forged unsafeUnpinExact=true without exact UnsafeUnpin rules/fields"
+  if !entry.isFreezeExact && exactFreeze?.isSome then
+    throw s!"oracle entry `{entry.name}` (#{entry.declId}) has freezeExact=false despite exact Freeze rule/fields"
+  if !entry.isUnpinExact && exactRawU?.isSome then
+    throw s!"oracle entry `{entry.name}` (#{entry.declId}) has unpinExact=false despite exact Unpin rule/fields"
+  if !entry.isUnsafeUnpinExact && exactRawUU?.isSome then
+    throw s!"oracle entry `{entry.name}` (#{entry.declId}) has unsafeUnpinExact=false despite exact UnsafeUnpin rule/fields"
+  let expPointeeExact : Bool :=
+    entry.isFreezeExact &&
+    ((entry.isUnpinExact && entry.isUnsafeUnpinExact) ||
+     (entry.isUnpinExact && !r.isRawUnpin) ||
+     (entry.isUnsafeUnpinExact && !r.isRawUnsafeUnpin))
+  if entry.markerTraitsExact != expPointeeExact then
+    throw s!"oracle entry `{entry.name}` (#{entry.declId}) markerTraitsExact={entry.markerTraitsExact} != expected {expPointeeExact}"
+  let effExpU? := coindTri.unpin <|> expectedRawU?
+  let effExpUU? := coindTri.unsafeUnpin <|> expectedRawUU?
+  let combinedAllExact :=
+    freezeAllExact &&
+    ((unpinAllExact && unsafeUnpinAllExact) ||
+     (unpinAllExact && effExpU? == some false) ||
+     (unsafeUnpinAllExact && effExpUU? == some false))
+  if !entry.markerTraitsExact && combinedAllExact then
+    throw s!"oracle entry `{entry.name}` (#{entry.declId}) has markerTraitsExact=false despite exact fields and marker rules"
+
+private def checkPointeeOnlyMetaKind? (T : Type) [Target T] (bundle : PolyBundle)
+    (adt : PolyAdtDecl) (env : MonoEnv) (pi : PointeeInfo) (isUnsafeWrapper : Bool) :
+    Except String Unit := do
+  let actualMk := pi.layout.metaKind
+  let checkEq (exp : PointerMetaKind) : Except String Unit :=
+    if actualMk != exp then
+      throw s!"frontier PointeeInfo layout metaKind {repr actualMk} != expected {repr exp}"
+    else pure ()
+  match adt.ptrMetadata with
+  | some .None => checkEq .None
+  | some .Length => checkEq .ElementCount
+  | some (.VTable tid) => checkEq (.VTablePointer ⟨mkName tid⟩)
+  | some (.InheritFrom inner) =>
+    if let .ok mk := resolveMetaKind? T bundle env inner then
+      checkEq mk
+  | none =>
+    match adt.kind with
+    | .Union _ | .Enum _ => checkEq .None
+    | .Struct fs =>
+      match fs.getLast? with
+      | none => checkEq .None
+      | some last =>
+        if let .ok mk := resolveMetaKind? T bundle env last then
+          checkEq mk
+    | .Opaque =>
+      if isUnsafeWrapper then
+        if let some inner := env.tyArgs[0]? then
+          checkEq inner.pointee.layout.metaKind
+    | .Alias _ => pure ()
+
+private def knownUnresolvedSizedLayout? (T : Type) [Target T] (bundle : PolyBundle)
+    (env : MonoEnv) (fid : PolyTyId) (fuel : Nat := 8) : Option (Nat × Nat) :=
+  match fuel with
+  | 0 => none
+  | fuel' + 1 =>
+    let ptrSz := (Target.PTR_SIZE T).bytes.toNat
+    let ptrAl := (Target.PTR_ALIGN T).bytes.toNat
+    let ptrLayoutOf (pt : PolyTyId) : Option (Nat × Nat) :=
+      match resolveMetaKind? T bundle env pt with
+      | .ok .None => some (ptrSz, ptrAl)
+      | .ok .ElementCount | .ok (.VTablePointer _) => some (2 * ptrSz, ptrAl)
+      | .error _ => none
+    match bundle.polyTypes[fid]? with
+    | some (.Ref _ pt) | some (.RawPtr pt) | some (.Box pt none) => ptrLayoutOf pt
+    | some (.Box pt (some allocId)) =>
+      match bundle.polyTypes[allocId]? with
+      | some (.Adt aId [] [] _) =>
+        if (bundle.adts.find? (·.id == aId)).map (·.isGlobalAlloc) == some true then
+          ptrLayoutOf pt
+        else none
+      | _ => none
+    | some .FnPtr | some (.VTablePtr _) | some (.DynMetadata _) => some (ptrSz, ptrAl)
+    | some .FnDef | some .Never => some (0, 1)
+    | some (.PtrMetadata pt) =>
+      match resolveMetaKind? T bundle env pt with
+      | .ok .None => some (0, 1)
+      | .ok .ElementCount | .ok (.VTablePointer _) => some (ptrSz, ptrAl)
+      | .error _ => none
+    | some (.Pattern base _) => knownUnresolvedSizedLayout? T bundle env base fuel'
+    | some (.Adt declId tArgs cArgs trArgs) =>
+      match bundle.adts.find? (·.id == declId) with
+      | some subAdt =>
+        if subAdt.isPhantomData || subAdt.isPhantomPinned || subAdt.isGlobalAlloc then
+          some (0, 1)
+        else match subAdt.kind with
+        | .Alias inner =>
+          if tArgs.isEmpty && cArgs.isEmpty && trArgs.isEmpty then
+            knownUnresolvedSizedLayout? T bundle env inner fuel'
+          else none
+        | _ => none
+      | none => none
+    | _ => none
+
+private structure PointeeFieldInfo where
+  fid : PolyTyId
+  rf? : Option ResolvedTy
+  knownSa? : Option (Nat × Nat)
+  knownCells? : Option (List (Nat × Nat))
+  knownFreeze : Bool
+  knownInhabited? : Option Bool
+
+private def mkPointeeFieldInfo (T : Type) [Target T] (bundle : PolyBundle)
+    (env : MonoEnv) (ne : NicheEnv) (fid : PolyTyId) : PointeeFieldInfo :=
+  match resolvePoly? T bundle env fid true with
+  | .ok rf =>
+    let knownSa? := match rf.pointee.layout with
+      | .Sized fsz fal => some (fsz.bytes.toNat, fal.bytes.toNat)
+      | _ => none
+    let knownCells? := match rf.pointee.unsafe_cells with
+      | .Sized fcells => some (normalizeCells fcells)
+      | _ => none
+    { fid
+      rf? := some rf
+      knownSa?
+      knownCells?
+      knownFreeze := rf.pointee.freeze
+      knownInhabited? := some rf.pointee.inhabited }
+  | .error _ =>
+    let tri := polyTyNicheMarkerTri bundle ne [] fid 32
+    let kSa? := knownUnresolvedSizedLayout? T bundle env fid
+    let kFreeze := tri.freeze == some true || kSa?.isSome
+    let knownCells? := if kFreeze then some [] else none
+    let kInh? := polyTyNicheInhabited? bundle ne [] fid 24
+    { fid
+      rf? := none
+      knownSa? := kSa?
+      knownCells?
+      knownFreeze := kFreeze
+      knownInhabited? := kInh? }
+
+private def checkPointeeStructHeadCells? (adt : PolyAdtDecl) (packed : Option Nat)
+    (pi : PointeeInfo) (isUnsafeWrapper isDst : Bool) (bound : Nat)
+    (actualHeadCells : List (Offset × Size)) (fieldInfos : List PointeeFieldInfo)
+    (pointeeFieldOffsets? : Option (List Nat)) (requireOffsetsIfCells : Bool) :
+    Except String Unit := do
+  let isSimd := adt.repr.reprAlgo == .Simd
+  let headInfos := if isDst then fieldInfos.dropLast else fieldInfos
+  let normActual := normalizeCells actualHeadCells
+  for info in headInfos do
+    if let some rf := info.rf? then
+      if !rf.pointee.layout.isSized then
+        throw s!"expected sized head field in pointeeOnly struct/enum, got {repr rf.pointee.layout}"
+  match pointeeFieldOffsets? with
+  | some offs =>
+    if offs.length != fieldInfos.length then
+      throw s!"pointeeOnly field offsets length {offs.length} != field count {fieldInfos.length}"
+    if isDst then
+      if fieldInfos.isEmpty || offs.getLast? != some bound then
+        throw s!"pointeeOnly DST struct tail offset {repr offs.getLast?} != head end {bound}"
+    let headOffs := if isDst then offs.dropLast else offs
+    let mut usedRanges : List (Nat × Nat) := []
+    for (off, info) in headOffs.zip headInfos do
+      if off > bound then
+        throw s!"pointeeOnly field offset {off} exceeds layout bound {bound}"
+      if let some (fsz, fal) := info.knownSa? then
+        let reqAl := if isSimd then fal else effAlign packed fal
+        if reqAl == 0 || off % reqAl != 0 then
+          throw s!"pointeeOnly field at offset {off} not aligned to {reqAl}"
+        if off + fsz > bound then
+          throw s!"pointeeOnly field [{off}, {off + fsz}) exceeds layout bound {bound}"
+        usedRanges := usedRanges ++ [(off, off + fsz)]
+    if !nonOverlappingFieldRanges usedRanges then
+      throw "pointeeOnly resolved/known head fields overlap"
+    let sortedOffs := headOffs.foldr insertNatUniqueSorted []
+    let intervalPairs := sortedOffs.zip (sortedOffs.drop 1 ++ [bound])
+    for (oLo, oHi) in intervalPairs do
+      for (off, info) in headOffs.zip headInfos do
+        if off == oLo then
+          if let some (fsz, _) := info.knownSa? then
+            if oLo + fsz > oHi then
+              throw s!"pointeeOnly field [{oLo}, {oLo + fsz}) overlaps next field offset {oHi}"
+    if !isUnsafeWrapper && !pi.freeze then
+      if headInfos.all (·.knownCells?.isSome) then
+        let mut expRaw : List (Offset × Size) := []
+        for (off, info) in headOffs.zip headInfos do
+          if let some cs := info.knownCells? then
+            for (co, cl) in cs do
+              expRaw := expRaw ++ [(⟨off + co⟩, ⟨cl⟩)]
+        let expNorm := normalizeCells expRaw
+        if normActual != expNorm then
+          throw s!"pointeeOnly head unsafe_cells {repr normActual} != expected {repr expNorm}"
+      else
+        for (off, info) in headOffs.zip headInfos do
+          if let some cNorm := info.knownCells? then
+            let fNorm := cNorm.map fun (co, cs) => (off + co, cs)
+            for (cOff, cSz) in fNorm do
+              if cSz > 0 && !normCellsContain normActual cOff (cOff + cSz) then
+                throw s!"pointeeOnly unsafe_cells missing resolved field cell [{cOff}, {cOff + cSz})"
+            if let some (fsz, _) := info.knownSa? then
+              let nonCellRanges := subtractNormCells off (off + fsz) fNorm
+              if !normCellsDisjointFrom normActual nonCellRanges then
+                throw s!"pointeeOnly unsafe_cells overlaps non-cell bytes of field at offset {off}"
+        let firstOff := sortedOffs.head?.getD bound
+        if !normCellsDisjointFrom normActual [(0, firstOff)] then
+          throw s!"pointeeOnly unsafe_cells overlaps leading padding [0, {firstOff})"
+        for (oLo, oHi) in intervalPairs do
+          let atLo := (headOffs.zip headInfos).filter fun (off, _) => off == oLo
+          let nonZstAtLo? := atLo.findSome? fun (_, info) =>
+            match info.knownSa? with
+            | some (fsz, _) => if fsz > 0 then some fsz else none
+            | none => none
+          match nonZstAtLo? with
+          | some fsz =>
+            if !normCellsDisjointFrom normActual [(oLo + fsz, oHi)] then
+              throw s!"pointeeOnly unsafe_cells overlaps trailing padding [{oLo + fsz}, {oHi})"
+          | none =>
+            if atLo.all (fun (_, info) => info.knownCells?.isSome) then
+              if !normCellsDisjointFrom normActual [(oLo, oHi)] then
+                throw s!"pointeeOnly unsafe_cells overlaps Freeze/padding interval [{oLo}, {oHi})"
+  | none =>
+    if requireOffsetsIfCells && !isUnsafeWrapper && !pi.freeze then
+      if !normActual.isEmpty then
+        throw "pointeeOnly !Freeze struct/enum with non-empty head unsafe_cells requires pointeeFieldOffsets?"
+      if headInfos.any (fun info => match info.knownCells? with | some cs => !cs.isEmpty | none => bound > 0) then
+        throw "pointeeOnly !Freeze struct/enum with interior-mutable head field requires pointeeFieldOffsets?"
+
+private def checkPartialReprCOffsets? (packed : Option Nat) (headInfos : List PointeeFieldInfo)
+    (expPrefixOffs : List Nat) (headOffs : List Nat) : Except String Unit := do
+  if headOffs.take expPrefixOffs.length != expPrefixOffs then
+    throw s!"repr(C) pointeeOnly struct field offsets prefix {headOffs.take expPrefixOffs.length} != expected {expPrefixOffs}"
+  if let some o0 := headOffs.head? then
+    if o0 != 0 then
+      throw s!"repr(C) pointeeOnly struct first field offset {o0} != 0"
+  for i in List.range (headOffs.length - 1) do
+    let offCur := headOffs.getD i 0
+    let offNext := headOffs.getD (i + 1) 0
+    match (headInfos[i]?).bind (·.knownSa?) with
+    | some (szCur, _) =>
+      if offCur + szCur > offNext then
+        throw s!"repr(C) pointeeOnly struct field #{i} [{offCur}, {offCur + szCur}) exceeds next offset {offNext}"
+      if let some (_, alNext) := (headInfos[i + 1]?).bind (·.knownSa?) then
+        let expNext := alignUp (offCur + szCur) (effAlign packed alNext)
+        if offNext != expNext then
+          throw s!"repr(C) pointeeOnly struct field #{i + 1} offset {offNext} != expected {expNext}"
+    | none =>
+      if offCur > offNext then
+        throw s!"repr(C) pointeeOnly struct field offsets not monotonic: {offCur} > {offNext}"
+
+private def checkPointeeOnlyStructLayout? (adt : PolyAdtDecl) (pi : PointeeInfo)
+    (isUnsafeWrapper isUnit : Bool) (fieldInfos : List PointeeFieldInfo)
+    (pointeeFieldOffsets? : Option (List Nat)) :
+    Except String Unit := do
+  if adt.repr.explicitDiscrType.isSome then
+    throw "primitive representation is only valid on enums"
+  if adt.repr.transparent then
+    checkTransparentExclusive adt.repr
+  let (packed, minAlign) ← match adt.repr.alignModif with
+    | none => pure (none, 1)
+    | some (.Pack p) =>
+      if !isValidReprAlign p then throw s!"repr(packed({p})) must be a power of two in 1..=2^29"
+      pure (some p, 1)
+    | some (.Align a) =>
+      if !isValidReprAlign a then throw s!"repr(align({a})) must be a power of two in 1..=2^29"
+      pure (none, a)
+  let actualHeadCells ← match pi.layout, pi.unsafe_cells with
+    | .Sized sz _, .Sized cells =>
+      if !cellsInBound cells sz.bytes.toNat then
+        throw s!"pointeeOnly struct unsafe_cells out of layout bounds (size {sz.bytes})"
+      pure cells
+    | .Tuple head tail, .Tuple headCells _ =>
+      if !cellsInBound headCells head.«end».bytes.toNat then
+        throw s!"pointeeOnly DST struct head unsafe_cells out of bounds (head end {head.«end».bytes})"
+      if let some tal := staticTailAlign? tail then
+        let effTal := effAlign packed tal
+        if effTal > 0 && head.«end».bytes.toNat % effTal != 0 then
+          throw s!"pointeeOnly DST struct head end {head.«end».bytes} not aligned to static tail align {effTal}"
+      pure headCells
+    | .Sized _ _, _ =>
+      throw "sized pointeeOnly struct expected Sized unsafe_cells"
+    | .Tuple _ _, _ =>
+      throw "DST pointeeOnly struct expected Tuple unsafe_cells"
+    | other, _ =>
+      throw s!"pointeeOnly struct expected Sized or Tuple layout, got {repr other}"
+  let resolvedFs := fieldInfos.map (·.rf?)
+  if resolvedFs.all Option.isSome then
+    let rFields := resolvedFs.filterMap id
+    let (specSized, specUnsized) := splitStructFields rFields
+    let mut sizedSAs : List (Nat × Nat) := []
+    for sf in specSized do
+      match sf.pointee.layout with
+      | .Sized fsz fal => sizedSAs := sizedSAs ++ [(fsz.bytes.toNat, fal.bytes.toNat)]
+      | other => throw s!"expected sized head field in pointeeOnly struct, got {repr other}"
+    if adt.repr.transparent then
+      let nonZsts := (specSized.zip sizedSAs).filter fun (_, (fsz, fal)) => !(fsz == 0 && fal == 1)
+      match specUnsized with
+      | none =>
+        match nonZsts with
+        | [] =>
+          if pi.layout != .Sized Size.ZERO Align.ONE then
+            throw s!"all-1-ZST repr(transparent) pointeeOnly struct must have layout (0, 1), got {repr pi.layout}"
+          if !isUnsafeWrapper && !isEmptyNormCells (normalizeUnsafeCells pi.unsafe_cells) then
+            throw "all-1-ZST repr(transparent) pointeeOnly struct must have empty unsafe_cells"
+        | [(sf, _)] =>
+          if pi.layout != sf.pointee.layout then
+            throw s!"repr(transparent) pointeeOnly struct layout {repr pi.layout} != field layout {repr sf.pointee.layout}"
+          if !isUnsafeWrapper && !pi.freeze &&
+              normalizeUnsafeCells pi.unsafe_cells != normalizeUnsafeCells sf.pointee.unsafe_cells then
+            throw "repr(transparent) pointeeOnly struct unsafe_cells mismatch with field"
+        | _ =>
+          throw s!"repr(transparent) pointeeOnly struct has {nonZsts.length} non-1-ZST fields"
+      | some u =>
+        if !nonZsts.isEmpty then
+          throw "unsized repr(transparent) pointeeOnly struct has non-1-ZST head field"
+        let expLay : LayoutStrategy := .Tuple { «end» := Size.ZERO, align := Align.ONE, packed_align := none } u.pointee.layout
+        if pi.layout != expLay then
+          throw s!"unsized repr(transparent) pointeeOnly struct layout {repr pi.layout} != expected {repr expLay}"
+        if !isUnsafeWrapper && !pi.freeze &&
+            normalizeUnsafeCells pi.unsafe_cells != .tuple [] (normalizeUnsafeCells u.pointee.unsafe_cells) then
+          throw "unsized repr(transparent) pointeeOnly struct unsafe_cells mismatch"
+    else match adt.repr.reprAlgo with
+    | .Simd =>
+      if specUnsized.isSome then
+        throw "repr(simd) pointeeOnly struct cannot be unsized"
+      let maxEffAl := sizedSAs.foldl (fun acc (_, fal) => max acc fal) 1
+      let sumSz := sizedSAs.foldl (fun acc (fsz, _) => acc + fsz) 0
+      let minSimdAlign := match adt.repr.alignModif with
+        | some (.Pack _) => maxPow2Dividing sumSz
+        | _ => nextPow2Nat sumSz
+      let reqAlign := max maxEffAl minSimdAlign
+      match pi.layout with
+      | .Sized sz al =>
+        let s := sz.bytes.toNat
+        let a := al.bytes.toNat
+        if a < reqAlign then
+          throw s!"repr(simd) pointeeOnly struct align {a} < {reqAlign}"
+        if s < sumSz then
+          throw s!"repr(simd) pointeeOnly struct size {s} < field size sum {sumSz}"
+        if sizedSAs.all (·.1 == 0) && s != 0 then
+          throw s!"all-ZST repr(simd) pointeeOnly struct must have size 0, got {s}"
+        checkPointeeStructHeadCells? adt packed pi isUnsafeWrapper false s actualHeadCells fieldInfos pointeeFieldOffsets? true
+      | other => throw s!"repr(simd) pointeeOnly struct expected Sized layout, got {repr other}"
+    | .C =>
+      let (expOffs, cursor, expAlign) := reprCFields packed 0 minAlign sizedSAs
+      let expHeadCells : List (Offset × Size) := Id.run do
+        let mut acc : List (Offset × Size) := []
+        for (off, sf) in expOffs.zip specSized do
+          if let .Sized fcells := sf.pointee.unsafe_cells then
+            acc := acc ++ shiftCells ⟨off⟩ fcells
+        return acc
+      match specUnsized with
+      | none =>
+        let expSize := alignUp cursor expAlign
+        match pi.layout with
+        | .Sized sz al =>
+          if sz.bytes.toNat != expSize || al.bytes.toNat != expAlign then
+            throw s!"repr(C) pointeeOnly struct layout (sz={sz.bytes}, al={al.bytes}) != expected (sz={expSize}, al={expAlign})"
+        | other => throw s!"sized repr(C) pointeeOnly struct expected Sized layout, got {repr other}"
+        if let some offs := pointeeFieldOffsets? then
+          if offs != expOffs then
+            throw s!"repr(C) pointeeOnly struct field offsets {offs} != expected {expOffs}"
+        if !isUnsafeWrapper && !pi.freeze then
+          if normalizeUnsafeCells pi.unsafe_cells != .sized (normalizeCells expHeadCells) then
+            throw "repr(C) pointeeOnly struct unsafe_cells mismatch"
+      | some u =>
+        let expEnd := match staticTailAlign? u.pointee.layout with
+          | some tal => alignUp cursor (effAlign packed tal)
+          | none => cursor
+        match pi.layout with
+        | .Tuple head tail =>
+          if head.«end».bytes.toNat != expEnd || head.align.bytes.toNat != expAlign ||
+              head.packed_align.map (·.bytes.toNat) != packed || tail != u.pointee.layout then
+            throw s!"repr(C) DST pointeeOnly struct layout mismatch"
+        | other => throw s!"unsized repr(C) pointeeOnly struct expected Tuple layout, got {repr other}"
+        if let some offs := pointeeFieldOffsets? then
+          if offs != expOffs ++ [expEnd] then
+            throw s!"repr(C) DST pointeeOnly struct field offsets {offs} != expected {expOffs ++ [expEnd]}"
+        if !isUnsafeWrapper && !pi.freeze then
+          if normalizeUnsafeCells pi.unsafe_cells !=
+              .tuple (normalizeCells expHeadCells) (normalizeUnsafeCells u.pointee.unsafe_cells) then
+            throw "repr(C) DST pointeeOnly struct unsafe_cells mismatch"
+    | .Rust =>
+      let maxEffAl := sizedSAs.foldl (fun acc (_, fal) => max acc (effAlign packed fal)) minAlign
+      let sumSz := sizedSAs.foldl (fun acc (fsz, _) => acc + fsz) 0
+      match specUnsized with
+      | none =>
+        match pi.layout with
+        | .Sized sz al =>
+          let s := sz.bytes.toNat
+          let a := al.bytes.toNat
+          if a < maxEffAl then
+            throw s!"repr(Rust) pointeeOnly struct align {a} < {maxEffAl}"
+          if let some p := packed then
+            if a > p then throw s!"packed({p}) pointeeOnly struct align {a} > {p}"
+          if s < sumSz then
+            throw s!"repr(Rust) pointeeOnly struct size {s} < field size sum {sumSz}"
+          if sizedSAs.all (·.1 == 0) && s != 0 then
+            throw s!"all-ZST repr(Rust) pointeeOnly struct must have size 0, got {s}"
+          if isUnit && (s != 0 || a != 1) then
+            throw s!"unit tuple pointeeOnly struct must have layout (0, 1), got ({s}, {a})"
+          checkPointeeStructHeadCells? adt packed pi isUnsafeWrapper false s actualHeadCells fieldInfos pointeeFieldOffsets? true
+        | other => throw s!"sized repr(Rust) pointeeOnly struct expected Sized layout, got {repr other}"
+      | some u =>
+        match pi.layout with
+        | .Tuple head tail =>
+          if head.align.bytes.toNat < maxEffAl then
+            throw s!"repr(Rust) DST pointeeOnly struct head align {head.align.bytes} < {maxEffAl}"
+          if let some p := packed then
+            if head.align.bytes.toNat > p then
+              throw s!"packed({p}) DST pointeeOnly struct head align {head.align.bytes} > {p}"
+          if head.«end».bytes.toNat < sumSz then
+            throw s!"repr(Rust) DST pointeeOnly struct head end {head.«end».bytes} < {sumSz}"
+          if head.packed_align.map (·.bytes.toNat) != packed then
+            throw s!"repr(Rust) DST pointeeOnly struct packed_align mismatch"
+          if tail != u.pointee.layout then
+            throw s!"repr(Rust) DST pointeeOnly struct tail layout mismatch"
+          if !isUnsafeWrapper && !pi.freeze then
+            match normalizeUnsafeCells pi.unsafe_cells with
+            | .tuple _ tailCells =>
+              if tailCells != normalizeUnsafeCells u.pointee.unsafe_cells then
+                throw "repr(Rust) DST pointeeOnly struct tail unsafe_cells mismatch"
+            | _ =>
+              throw "repr(Rust) DST pointeeOnly struct expected Tuple unsafe_cells"
+          checkPointeeStructHeadCells? adt packed pi isUnsafeWrapper true head.«end».bytes.toNat actualHeadCells fieldInfos pointeeFieldOffsets? true
+        | other => throw s!"unsized repr(Rust) pointeeOnly struct expected Tuple layout, got {repr other}"
+  else
+    -- Partial resolution (`R40C-H3`): enforce `repr(transparent)`, `repr(C)` prefix & monotonic offsets,
+    -- lower bounds, known pointer sizes, and exact/partitioned `unsafe_cells`.
+    if adt.repr.transparent then
+      let lastUnsized? : Option ResolvedTy :=
+        match fieldInfos.getLast? with
+        | some info =>
+          match info.rf? with
+          | some rf => if !rf.pointee.layout.isSized then some rf else none
+          | none => none
+        | none => none
+      match lastUnsized? with
+      | some u =>
+        for info in fieldInfos.dropLast do
+          if let some rf := info.rf? then
+            if !rf.pointee.layout.isSized then
+              throw "unsized repr(transparent) pointeeOnly struct has unsized head field"
+          if let some (fsz, fal) := info.knownSa? then
+            if !(fsz == 0 && fal == 1) then
+              throw "unsized repr(transparent) pointeeOnly struct has non-1-ZST head field"
+        let expLay : LayoutStrategy := .Tuple { «end» := Size.ZERO, align := Align.ONE, packed_align := none } u.pointee.layout
+        if pi.layout != expLay then
+          throw s!"unsized repr(transparent) pointeeOnly struct layout {repr pi.layout} != expected {repr expLay}"
+        if let some offs := pointeeFieldOffsets? then
+          if offs.length != fieldInfos.length || !offs.all (· == 0) then
+            throw s!"unsized repr(transparent) pointeeOnly struct offsets {offs} must all be 0"
+        if !isUnsafeWrapper && !pi.freeze &&
+            normalizeUnsafeCells pi.unsafe_cells != .tuple [] (normalizeUnsafeCells u.pointee.unsafe_cells) then
+          throw "unsized repr(transparent) pointeeOnly struct unsafe_cells mismatch"
+      | none =>
+        for info in fieldInfos.dropLast do
+          if let some rf := info.rf? then
+            if !rf.pointee.layout.isSized then
+              throw "repr(transparent) pointeeOnly struct has unsized non-last field"
+        let nonZsts : List (Nat × PointeeFieldInfo × Nat × Nat) :=
+          (fieldInfos.zipIdx).filterMap fun (info, idx) =>
+            match info.knownSa? with
+            | some (fsz, fal) => if !(fsz == 0 && fal == 1) then some (idx, info, fsz, fal) else none
+            | none => none
+        match nonZsts with
+        | [] =>
+          if pi.layout == .Sized Size.ZERO Align.ONE && !isUnsafeWrapper &&
+              !isEmptyNormCells (normalizeUnsafeCells pi.unsafe_cells) then
+            throw "zero-sized repr(transparent) pointeeOnly struct must have empty unsafe_cells"
+          if !isUnsafeWrapper && !pi.freeze && fieldInfos.all (·.knownFreeze) &&
+              !hasNoStaticUnsafeCells (normalizeUnsafeCells pi.unsafe_cells) then
+            throw "all-Freeze repr(transparent) pointeeOnly struct cannot have static unsafe_cells"
+          match pi.layout with
+          | .Sized sz _ =>
+            checkPointeeStructHeadCells? adt packed pi isUnsafeWrapper false sz.bytes.toNat actualHeadCells fieldInfos pointeeFieldOffsets? false
+          | .Tuple head _ =>
+            checkPointeeStructHeadCells? adt packed pi isUnsafeWrapper true head.«end».bytes.toNat actualHeadCells fieldInfos pointeeFieldOffsets? false
+          | _ => pure ()
+        | [(sfIdx, sfInfo, fsz, fal)] =>
+          match sfInfo.rf? with
+          | some sf =>
+            if pi.layout != sf.pointee.layout then
+              throw s!"repr(transparent) pointeeOnly struct layout {repr pi.layout} != field layout {repr sf.pointee.layout}"
+          | none =>
+            match pi.layout with
+            | .Sized sz al =>
+              if sz.bytes.toNat != fsz || al.bytes.toNat != fal then
+                throw s!"repr(transparent) pointeeOnly struct layout ({sz.bytes}, {al.bytes}) != field ({fsz}, {fal})"
+            | other =>
+              throw s!"sized repr(transparent) pointeeOnly struct expected Sized layout, got {repr other}"
+          if let some offs := pointeeFieldOffsets? then
+            if offs.length != fieldInfos.length || offs[sfIdx]? != some 0 then
+              throw s!"repr(transparent) pointeeOnly struct non-1-ZST field #{sfIdx} must have offset 0, got {repr offs}"
+          if !isUnsafeWrapper && !pi.freeze then
+            let expNorm : NormUnsafeCells := match sfInfo.rf? with
+              | some sf => normalizeUnsafeCells sf.pointee.unsafe_cells
+              | none => .sized (sfInfo.knownCells?.getD [])
+            if normalizeUnsafeCells pi.unsafe_cells != expNorm then
+              throw "repr(transparent) pointeeOnly struct unsafe_cells mismatch with unique non-1-ZST field"
+        | _ =>
+          throw s!"repr(transparent) pointeeOnly struct has {nonZsts.length} non-1-ZST fields"
+    else
+      match pi.layout with
+      | .Sized sz al =>
+        let mut sumSz := 0
+        let mut maxAl := if adt.repr.reprAlgo == .Simd then 1 else minAlign
+        for info in fieldInfos do
+          if let some rf := info.rf? then
+            if !rf.pointee.layout.isSized then
+              throw s!"sized pointeeOnly struct cannot have unsized field {repr rf.pointee.layout}"
+          if let some (fsz, fal) := info.knownSa? then
+            sumSz := sumSz + fsz
+            let fa := if adt.repr.reprAlgo == .Simd then fal else effAlign packed fal
+            maxAl := max maxAl fa
+        if al.bytes.toNat < maxAl then
+          throw s!"pointeeOnly struct align {al.bytes} < known field align {maxAl}"
+        if adt.repr.reprAlgo != .Simd then
+          if let some p := packed then
+            if al.bytes.toNat > p then
+              throw s!"packed({p}) pointeeOnly struct align {al.bytes} > {p}"
+        if sz.bytes.toNat < sumSz then
+          throw s!"pointeeOnly struct size {sz.bytes} < known field size sum {sumSz}"
+        if adt.repr.reprAlgo == .C then
+          let prefixSAs := (fieldInfos.takeWhile (·.knownSa?.isSome)).filterMap (·.knownSa?)
+          let (expPrefixOffs, prefixCursor, prefixAl) := reprCFields packed 0 minAlign prefixSAs
+          if al.bytes.toNat < prefixAl then
+            throw s!"repr(C) pointeeOnly struct align {al.bytes} < prefix align {prefixAl}"
+          if sz.bytes.toNat < alignUp prefixCursor al.bytes.toNat then
+            throw s!"repr(C) pointeeOnly struct size {sz.bytes} < prefix size {alignUp prefixCursor al.bytes.toNat}"
+          if fieldInfos.all (·.knownSa?.isSome) then
+            let expSize := alignUp prefixCursor prefixAl
+            if al.bytes.toNat != prefixAl || sz.bytes.toNat != expSize then
+              throw s!"repr(C) pointeeOnly struct layout (sz={sz.bytes}, al={al.bytes}) != expected (sz={expSize}, al={prefixAl})"
+            if let some offs := pointeeFieldOffsets? then
+              if offs != expPrefixOffs then
+                throw s!"repr(C) pointeeOnly struct offsets {offs} != expected {expPrefixOffs}"
+            if !isUnsafeWrapper && !pi.freeze && fieldInfos.all (·.knownCells?.isSome) then
+              let mut expRaw : List (Offset × Size) := []
+              for (off, info) in expPrefixOffs.zip fieldInfos do
+                if let some cs := info.knownCells? then
+                  for (co, cl) in cs do
+                    expRaw := expRaw ++ [(⟨off + co⟩, ⟨cl⟩)]
+              if normalizeCells actualHeadCells != normalizeCells expRaw then
+                throw "repr(C) pointeeOnly struct unsafe_cells mismatch"
+          else if let some offs := pointeeFieldOffsets? then
+            if offs.length != fieldInfos.length then
+              throw s!"repr(C) pointeeOnly struct offsets length {offs.length} != field count {fieldInfos.length}"
+            checkPartialReprCOffsets? packed fieldInfos expPrefixOffs offs
+        checkPointeeStructHeadCells? adt packed pi isUnsafeWrapper false sz.bytes.toNat actualHeadCells fieldInfos pointeeFieldOffsets?
+          !(adt.repr.reprAlgo == .C && fieldInfos.all (·.knownSa?.isSome) && fieldInfos.all (·.knownCells?.isSome))
+      | .Tuple head tail =>
+        if adt.repr.reprAlgo == .Simd then
+          throw "repr(simd) pointeeOnly struct cannot be unsized"
+        if fieldInfos.isEmpty then
+          throw "empty pointeeOnly struct cannot have DST Tuple layout"
+        let headInfos := fieldInfos.dropLast
+        let mut sumSz := 0
+        let mut maxAl := minAlign
+        for info in headInfos do
+          if let some rf := info.rf? then
+            if !rf.pointee.layout.isSized then
+              throw s!"unsized head field in pointeeOnly DST struct: {repr rf.pointee.layout}"
+          if let some (fsz, fal) := info.knownSa? then
+            sumSz := sumSz + fsz
+            maxAl := max maxAl (effAlign packed fal)
+        if head.align.bytes.toNat < maxAl then
+          throw s!"pointeeOnly DST struct head align {head.align.bytes} < known field align {maxAl}"
+        if let some p := packed then
+          if head.align.bytes.toNat > p then
+            throw s!"packed({p}) DST pointeeOnly struct head align {head.align.bytes} > {p}"
+        if head.«end».bytes.toNat < sumSz then
+          throw s!"pointeeOnly DST struct head end {head.«end».bytes} < known field size sum {sumSz}"
+        if head.packed_align.map (·.bytes.toNat) != packed then
+          throw "pointeeOnly DST struct packed_align mismatch"
+        if let some lastInfo := fieldInfos.getLast? then
+          if let some lastRf := lastInfo.rf? then
+            if !lastRf.pointee.layout.isSized then
+              if tail != lastRf.pointee.layout then
+                throw "pointeeOnly DST struct tail layout mismatch"
+              if !isUnsafeWrapper && !pi.freeze then
+                match normalizeUnsafeCells pi.unsafe_cells with
+                | .tuple _ tailCells =>
+                  if tailCells != normalizeUnsafeCells lastRf.pointee.unsafe_cells then
+                    throw "pointeeOnly DST struct tail unsafe_cells mismatch"
+                | _ =>
+                  throw "pointeeOnly DST struct expected Tuple unsafe_cells"
+            else
+              throw "pointeeOnly DST struct last field must be unsized"
+        if adt.repr.reprAlgo == .C then
+          let prefixSAs := (headInfos.takeWhile (·.knownSa?.isSome)).filterMap (·.knownSa?)
+          let (expPrefixOffs, prefixCursor, prefixAl) := reprCFields packed 0 minAlign prefixSAs
+          if head.align.bytes.toNat < prefixAl then
+            throw s!"repr(C) DST pointeeOnly struct head align {head.align.bytes} < prefix align {prefixAl}"
+          if head.«end».bytes.toNat < prefixCursor then
+            throw s!"repr(C) DST pointeeOnly struct head end {head.«end».bytes} < prefix end {prefixCursor}"
+          if headInfos.all (·.knownSa?.isSome) then
+            let expEnd := match staticTailAlign? tail with
+              | some tal => alignUp prefixCursor (effAlign packed tal)
+              | none => prefixCursor
+            if head.align.bytes.toNat != prefixAl || head.«end».bytes.toNat != expEnd then
+              throw s!"repr(C) DST pointeeOnly struct head (end={head.«end».bytes}, al={head.align.bytes}) != expected (end={expEnd}, al={prefixAl})"
+            if let some offs := pointeeFieldOffsets? then
+              if offs != expPrefixOffs ++ [expEnd] then
+                throw s!"repr(C) DST pointeeOnly struct offsets {offs} != expected {expPrefixOffs ++ [expEnd]}"
+            if !isUnsafeWrapper && !pi.freeze && headInfos.all (·.knownCells?.isSome) then
+              let mut expRaw : List (Offset × Size) := []
+              for (off, info) in expPrefixOffs.zip headInfos do
+                if let some cs := info.knownCells? then
+                  for (co, cl) in cs do
+                    expRaw := expRaw ++ [(⟨off + co⟩, ⟨cl⟩)]
+              if normalizeCells actualHeadCells != normalizeCells expRaw then
+                throw "repr(C) DST pointeeOnly struct head unsafe_cells mismatch"
+          else if let some offs := pointeeFieldOffsets? then
+            if offs.length != fieldInfos.length then
+              throw s!"repr(C) DST pointeeOnly struct offsets length {offs.length} != field count {fieldInfos.length}"
+            checkPartialReprCOffsets? packed headInfos expPrefixOffs offs.dropLast
+        checkPointeeStructHeadCells? adt packed pi isUnsafeWrapper true head.«end».bytes.toNat actualHeadCells fieldInfos pointeeFieldOffsets?
+          !(adt.repr.reprAlgo == .C && headInfos.all (·.knownSa?.isSome) && headInfos.all (·.knownCells?.isSome))
+      | other =>
+        throw s!"pointeeOnly struct expected Sized or Tuple layout, got {repr other}"
+
+private def checkPointeeOnlyUnionLayout? (adt : PolyAdtDecl) (pi : PointeeInfo)
+    (fieldInfos : List PointeeFieldInfo) : Except String Unit := do
+  if adt.repr.explicitDiscrType.isSome then
+    throw "primitive representation is only valid on enums"
+  let .Sized sz al := pi.layout
+    | throw s!"pointeeOnly union expected Sized layout, got {repr pi.layout}"
+  let s := sz.bytes.toNat
+  let a := al.bytes.toNat
+  if adt.repr.transparent then
+    checkTransparentExclusive adt.repr
+  else if adt.repr.reprAlgo == .Simd then
+    throw "out-of-scope: simd: repr(simd) union is not supported in MiniRust"
+  let (packed, minAlign) ← match adt.repr.alignModif with
+    | none => pure (none, 1)
+    | some (.Pack p) =>
+      if !isValidReprAlign p then throw s!"repr(packed({p})) must be a power of two in 1..=2^29"
+      pure (some p, 1)
+    | some (.Align na) =>
+      if !isValidReprAlign na then throw s!"repr(align({na})) must be a power of two in 1..=2^29"
+      pure (none, na)
+  if a < minAlign then
+    throw s!"pointeeOnly union align {a} < {minAlign}"
+  if let some p := packed then
+    if a > p then throw s!"packed({p}) pointeeOnly union align {a} > {p}"
+  if fieldInfos.all (·.knownSa?.isSome) then
+    let mut maxSz := 0
+    let mut maxNatAl := 1
+    let mut nonZsts : List (Nat × Nat) := []
+    for info in fieldInfos do
+      if let some rf := info.rf? then
+        if !rf.pointee.layout.isSized then
+          throw s!"expected sized union field in pointeeOnly union, got {repr rf.pointee.layout}"
+      if let some (fs, fa) := info.knownSa? then
+        maxSz := max maxSz fs
+        maxNatAl := max maxNatAl fa
+        if !(fs == 0 && fa == 1) then
+          nonZsts := nonZsts ++ [(fs, fa)]
+    if adt.repr.transparent then
+      match nonZsts with
+      | [] =>
+        if s != 0 || a != 1 then throw "all-1-ZST transparent pointeeOnly union must have layout (0, 1)"
+      | [(fs, fa)] =>
+        if s != fs || a != fa then throw "transparent pointeeOnly union size/align mismatch"
+      | _ => throw "transparent pointeeOnly union has multiple non-1-ZST fields"
+    else match adt.repr.reprAlgo with
+    | .Simd => throw "out-of-scope: simd: repr(simd) union is not supported in MiniRust"
+    | .C =>
+      let expAl := max minAlign (effAlign packed maxNatAl)
+      let expSz := alignUp maxSz expAl
+      if a != expAl || s != expSz then
+        throw s!"repr(C) pointeeOnly union (sz={s}, al={a}) != expected (sz={expSz}, al={expAl})"
+    | .Rust =>
+      let expMinAl := max minAlign (effAlign packed maxNatAl)
+      if a < expMinAl then throw s!"pointeeOnly union align {a} < {expMinAl}"
+      if s < maxSz then throw s!"pointeeOnly union size {s} < {maxSz}"
+  else
+    let mut nonZsts : List (Nat × Nat) := []
+    for info in fieldInfos do
+      if let some rf := info.rf? then
+        if !rf.pointee.layout.isSized then
+          throw s!"expected sized union field in pointeeOnly union, got {repr rf.pointee.layout}"
+      if let some (fs, fa) := info.knownSa? then
+        let expAl := max minAlign (effAlign packed fa)
+        if a < expAl then throw s!"pointeeOnly union align {a} < resolved field align {expAl}"
+        if s < fs then throw s!"pointeeOnly union size {s} < resolved field size {fs}"
+        if !(fs == 0 && fa == 1) then
+          nonZsts := nonZsts ++ [(fs, fa)]
+    if adt.repr.transparent then
+      match nonZsts with
+      | [] => pure ()
+      | [(fs, fa)] =>
+        if s != fs || a != fa then throw "transparent pointeeOnly union size/align mismatch"
+      | _ => throw "transparent pointeeOnly union has multiple non-1-ZST fields"
+
+private def checkPointeeOnlyEnumLayout? (T : Type) [Target T] (bundle : PolyBundle)
+    (adt : PolyAdtDecl) (pi : PointeeInfo)
+    (enumVars : List (Int × List PointeeFieldInfo))
+    (pointeeFieldOffsets? : Option (List Nat)) : Except String Unit := do
+  let .Sized sz al := pi.layout
+    | throw s!"pointeeOnly enum expected Sized layout, got {repr pi.layout}"
+  let s := sz.bytes.toNat
+  let a := al.bytes.toNat
+  let .Sized cells := pi.unsafe_cells
+    | throw "pointeeOnly enum expected Sized unsafe_cells"
+  if !cellsInBound cells s then
+    throw s!"pointeeOnly enum unsafe_cells out of layout bounds (size {s})"
+  for (_, vInfos) in enumVars do
+    for info in vInfos do
+      if let some rf := info.rf? then
+        if !rf.pointee.layout.isSized then
+          throw s!"expected sized variant field in pointeeOnly enum, got {repr rf.pointee.layout}"
+  if adt.repr.transparent then
+    checkTransparentExclusive adt.repr
+    match enumVars with
+    | [(_, vInfos)] =>
+      let nonZsts : List (PointeeFieldInfo × Nat × Nat) :=
+        vInfos.filterMap fun info =>
+          match info.knownSa? with
+          | some (fs, fa) => if !(fs == 0 && fa == 1) then some (info, fs, fa) else none
+          | none => none
+      match nonZsts with
+      | [] =>
+        if vInfos.all (·.knownSa?.isSome) then
+          if s != 0 || a != 1 then throw "all-1-ZST transparent pointeeOnly enum must have layout (0, 1)"
+          if !isEmptyNormCells (normalizeUnsafeCells pi.unsafe_cells) then
+            throw "all-1-ZST transparent pointeeOnly enum must have empty unsafe_cells"
+        else
+          if s == 0 then
+            if a != 1 then throw "zero-sized transparent pointeeOnly enum must have align 1"
+            if !isEmptyNormCells (normalizeUnsafeCells pi.unsafe_cells) then
+              throw "zero-sized transparent pointeeOnly enum must have empty unsafe_cells"
+          if !pi.freeze && vInfos.all (·.knownFreeze) then
+            if pi.inhabited && !isEmptyNormCells (normalizeUnsafeCells pi.unsafe_cells) then
+              throw "all-Freeze transparent pointeeOnly enum must have empty unsafe_cells"
+      | [(sfInfo, fs, fa)] =>
+        if s != fs || a != fa then
+          throw s!"transparent pointeeOnly enum layout (sz={s}, al={a}) != field (sz={fs}, al={fa})"
+        if !pi.freeze then
+          let actualNorm := normalizeUnsafeCells pi.unsafe_cells
+          let fieldNorm : NormUnsafeCells := match sfInfo.rf? with
+            | some sf => normalizeUnsafeCells sf.pointee.unsafe_cells
+            | none => .sized (sfInfo.knownCells?.getD [])
+          if pi.inhabited then
+            if actualNorm != fieldNorm then
+              throw "transparent pointeeOnly enum unsafe_cells mismatch with field"
+          else if actualNorm != fieldNorm && actualNorm != allNormCellsForLayout pi.layout then
+            throw "uninhabited transparent pointeeOnly enum unsafe_cells mismatch"
+      | _ => throw "transparent pointeeOnly enum has multiple non-1-ZST fields"
+    | _ => throw s!"repr(transparent) pointeeOnly enum must have 1 variant, got {enumVars.length}"
+  else
+    let minAlign ← match adt.repr.alignModif with
+      | none => pure 1
+      | some (.Align na) =>
+        if !isValidReprAlign na then throw s!"repr(align({na})) must be a power of two in 1..=2^29"
+        pure na
+      | some (.Pack _) => throw "repr(packed) is invalid on enums"
+    if a < minAlign then
+      throw s!"pointeeOnly enum align {a} < repr(align({minAlign}))"
+    let allKnownSa := enumVars.all fun (_, fs) => fs.all (·.knownSa?.isSome)
+    match adt.repr.reprAlgo with
+    | .Simd => throw "out-of-scope: simd: repr(simd) is not supported on enums"
+    | .C =>
+      if enumVars.isEmpty then throw "zero-variant enum cannot have repr(C)"
+      if allKnownSa then
+        let discs := enumVars.map Prod.fst
+        let tagTy ← match adt.repr.explicitDiscrType with
+          | some t => pure t
+          | none => cEnumTagTy? bundle.cEnumMinBytes discs
+        let some tagAl := tagTy.align? T
+          | throw s!"invalid repr(C) tag alignment for {repr tagTy}"
+        let tagSz := tagTy.size.bytes.toNat
+        let allFieldless := enumVars.all fun (_, fs) => fs.isEmpty
+        if allFieldless then
+          let expAl := max minAlign tagAl.bytes.toNat
+          let expSz := alignUp tagSz expAl
+          if a != expAl || s != expSz then
+            throw s!"fieldless repr(C) pointeeOnly enum (sz={s}, al={a}) != expected (sz={expSz}, al={expAl})"
+        else
+          let mut payloadAlign := 1
+          let mut maxPayloadSize := 0
+          for (_, vInfos) in enumVars do
+            let fsas := vInfos.filterMap (·.knownSa?)
+            let (_, cursor, varAl) := reprCFields none 0 1 fsas
+            payloadAlign := max payloadAlign varAl
+            maxPayloadSize := max maxPayloadSize (alignUp cursor varAl)
+          let payloadOff := alignUp tagSz payloadAlign
+          let expAl := max minAlign (max tagAl.bytes.toNat payloadAlign)
+          let expSz := alignUp (payloadOff + maxPayloadSize) expAl
+          if a != expAl || s != expSz then
+            throw s!"repr(C) pointeeOnly enum (sz={s}, al={a}) != expected (sz={expSz}, al={expAl})"
+    | .Rust =>
+      match adt.repr.explicitDiscrType with
+      | some tagTy =>
+        if enumVars.isEmpty then throw "zero-variant enum cannot have a primitive representation"
+        if allKnownSa then
+          let some tagAl := tagTy.align? T
+            | throw s!"invalid explicit discriminant alignment for {repr tagTy}"
+          let tagSz := tagTy.size.bytes.toNat
+          let mut accAl := max minAlign tagAl.bytes.toNat
+          let mut maxEnd := tagSz
+          for (_, vInfos) in enumVars do
+            let fsas := vInfos.filterMap (·.knownSa?)
+            let (_, cursor, varAl) := reprCFields none tagSz tagAl.bytes.toNat fsas
+            accAl := max accAl varAl
+            maxEnd := max maxEnd cursor
+          let expSz := alignUp maxEnd accAl
+          if a != accAl || s != expSz then
+            throw s!"repr(prim) pointeeOnly enum (sz={s}, al={a}) != expected (sz={expSz}, al={accAl})"
+      | none =>
+        if enumVars.isEmpty && s != 0 then
+          throw s!"zero-variant repr(Rust) pointeeOnly enum must have size 0, got {s}"
+        for (_, vInfos) in enumVars do
+          if vInfos.all (fun info => info.knownInhabited? == some true) then
+            let mut sumSz := 0
+            let mut maxAl := minAlign
+            for info in vInfos do
+              if let some (fsz, fal) := info.knownSa? then
+                sumSz := sumSz + fsz
+                maxAl := max maxAl fal
+            if a < maxAl then
+              throw s!"pointeeOnly enum align {a} < inhabited variant align {maxAl}"
+            if s < sumSz then
+              throw s!"pointeeOnly enum size {s} < inhabited variant size sum {sumSz}"
+    -- Validate `!Freeze` `unsafe_cells` on non-transparent `pointeeOnly` enums (`R40C-H4`):
+    if !pi.freeze then
+      let actualNorm := normalizeUnsafeCells pi.unsafe_cells
+      let fullNorm := allNormCellsForLayout pi.layout
+      if adt.repr.reprAlgo == .C || adt.repr.explicitDiscrType.isSome || !pi.inhabited || enumVars.isEmpty then
+        if actualNorm != fullNorm then
+          throw s!"pointeeOnly !Freeze tagged/uninhabited enum unsafe_cells {repr actualNorm} != expected {repr fullNorm}"
+      else
+        let isProvablyInhabited (v : Int × List PointeeFieldInfo) : Bool :=
+          v.2.all fun info => info.knownInhabited? == some true
+        let isPotentiallyInhabited (v : Int × List PointeeFieldInfo) : Bool :=
+          !(v.2.any fun info => info.knownInhabited? == some false)
+        let provVars := enumVars.filter isProvablyInhabited
+        let potVars := enumVars.filter isPotentiallyInhabited
+        if provVars.length ≥ 2 then
+          if actualNorm != fullNorm then
+            throw s!"multi-variant pointeeOnly !Freeze enum unsafe_cells {repr actualNorm} != expected {repr fullNorm}"
+        else match potVars with
+        | [] =>
+          throw "inhabited pointeeOnly enum has no potentially inhabited variants"
+        | [(_, vInfos)] =>
+          let mut sumSz := 0
+          let mut maxAl := minAlign
+          for info in vInfos do
+            if let some (fsz, fal) := info.knownSa? then
+              sumSz := sumSz + fsz
+              maxAl := max maxAl fal
+          if a < maxAl || s < sumSz then
+            throw s!"single-live-variant pointeeOnly enum layout ({s}, {a}) smaller than live variant ({sumSz}, {maxAl})"
+          if vInfos.all (fun info => match info.knownSa? with | some (0, _) => true | _ => false) && s != 0 then
+            throw s!"all-ZST single-live-variant pointeeOnly enum must have size 0, got {s}"
+          checkPointeeStructHeadCells? adt none pi false false s cells vInfos pointeeFieldOffsets? true
+        | _ =>
+          -- `potVars.length ≥ 2` and `provVars.length ≤ 1`:
+          match pointeeFieldOffsets? with
+          | some offs =>
+            let indexedPot := potVars.zipIdx
+            let validSingle := indexedPot.any fun ((_, vInfos), vIdx) =>
+              vInfos.length == offs.length &&
+              indexedPot.all (fun (w, wIdx) => wIdx == vIdx || !isProvablyInhabited w) &&
+              !(vInfos.all (fun info => match info.knownSa? with | some (0, _) => true | _ => false) && s != 0) &&
+              (checkPointeeStructHeadCells? adt none pi false false s cells vInfos (some offs) true).isOk
+            if !validSingle then
+              throw "pointeeOnly !Freeze enum unsafe_cells and offsets do not match any valid single active variant"
+          | none =>
+            if actualNorm != fullNorm then
+              throw s!"multi-variant pointeeOnly !Freeze enum unsafe_cells {repr actualNorm} != expected {repr fullNorm}"
+
+def buildEntrySpecFresh? (T : Type) [Target T] (bundle : PolyBundle) (entry : OracleEntry) :
     Except String (AdtReprSpec × ResolvedTy) := do
+  if entry.isCycleStub || entry.isCycleScratch then
+    throw s!"oracle entry `{entry.name}` (#{entry.declId}) cannot be a temporary cycle stub or scratch entry"
   let some adt := bundle.adts.find? (·.id == entry.declId)
     | throw s!"oracle entry references missing PolyAdtDecl #{entry.declId} ({entry.name})"
+  if adt.kind matches .Alias _ then
+    throw s!"oracle entry not permitted for type alias `{entry.name}` (#{entry.declId})"
   let some pi := entry.pointeeInfo
     | throw s!"oracle entry for {entry.name} (#{entry.declId}) missing pointee_info"
   let r : ResolvedTy := { ty := entry.monoTy, pointee := pi, rawUnpin? := entry.rawUnpin?, rawUnsafeUnpin? := entry.rawUnsafeUnpin? }
+  if pi.unpin != (r.isRawUnpin && r.isRawUnsafeUnpin) then
+    throw s!"oracle entry `{entry.name}` (#{entry.declId}) PointeeInfo.unpin={pi.unpin} disagrees with rawUnpin={r.isRawUnpin} && rawUnsafeUnpin={r.isRawUnsafeUnpin}"
   let isPhantomPinned := adt.isPhantomPinned
   let isUnit := adt.name == "Tuple0" || adt.name == "()"
   if adt.isBox then
-    match r.ty with
-    | .Ptr (.Box _) => return (.opaque false false, r)
-    | other => throw s!"Box oracle entry must have Ptr.Box layout, got {repr other}"
+    if entry.pointeeOnly then
+      throw s!"Box oracle entry `{entry.name}` (#{entry.declId}) cannot be pointeeOnly"
+    let env ← buildEntryEnv? T bundle entry
+    match r.ty, env.tyArgs[0]? with
+    | .Ptr (.Box innerPi), some rInner =>
+      if innerPi != rInner.pointee then
+        throw s!"Box oracle entry `{entry.name}` (#{entry.declId}) inner PointeeInfo disagrees with type arg 0"
+      if let some rAlloc := env.tyArgs[1]? then
+        let isGlobal : Bool := match rAlloc.nominalKey with
+          | .adt allocDeclId [] [] =>
+            match bundle.adts.find? (·.id == allocDeclId) with
+            | some aAdt => aAdt.isGlobalAlloc
+            | none => false
+          | _ => false
+        if !isGlobal then
+          throw s!"out-of-scope: custom-box-allocator: Box oracle entry `{entry.name}` (#{entry.declId}) allocator must be alloc::alloc::Global"
+        if !rAlloc.pointee.inhabited || !rAlloc.pointee.freeze || !rAlloc.pointee.unpin ||
+            rAlloc.pointee.layout != .Sized Size.ZERO Align.ONE ||
+            !isEmptyNormCells (normalizeUnsafeCells rAlloc.pointee.unsafe_cells) then
+          throw s!"Box oracle entry `{entry.name}` (#{entry.declId}) allocator must be an inhabited Freeze+Unpin 1-ZST"
+      if pi.inhabited != r.ty.isInhabited then
+        throw s!"Box oracle entry `{entry.name}` (#{entry.declId}) PointeeInfo.inhabited={pi.inhabited} != expected {r.ty.isInhabited}"
+      if !pi.freeze || !pi.unpin || !r.isRawUnpin || !r.isRawUnsafeUnpin ||
+           !entry.markerTraitsExact || !entry.isFreezeExact || !entry.isUnpinExact || !entry.isUnsafeUnpinExact ||
+           !isEmptyNormCells (normalizeUnsafeCells pi.unsafe_cells) then
+        throw s!"Box oracle entry `{entry.name}` (#{entry.declId}) must have freeze=true, unpin=true, rawUnpin=true, rawUnsafeUnpin=true, markerTraitsExact=true, and empty unsafe_cells"
+      return (.opaque false false, r)
+    | .Ptr (.Box _), none =>
+      throw s!"Box oracle entry `{entry.name}` (#{entry.declId}) missing pointee type arg 0"
+    | other, _ => throw s!"Box oracle entry must have Ptr.Box layout, got {repr other}"
   let isTrulyOpaqueOrUnion : Bool := match adt.kind with
     | .Opaque | .Union _ => true
     | _ => false
   let isUnsafePinned := adt.isUnsafePinned
   let isUnsafeWrapper := adt.isUnsafeCell || isUnsafePinned
   if isTrulyOpaqueOrUnion && !isUnsafeWrapper && !pi.freeze &&
-      !isEmptyNormCells (allNormCellsForLayout pi.layout) &&
-      isEmptyNormCells (normalizeUnsafeCells pi.unsafe_cells) then
-    throw "non-zero-sized !Freeze opaque/union PointeeInfo cannot have empty unsafe_cells"
-  if isUnsafePinned && pi.unpin then
-    throw "UnsafePinned must have unpin = false"
-  if (adt.unpinRule == .Always false || adt.unsafeUnpinRule == .Always false) && pi.unpin then
-    throw "ADT with unconditional !Unpin or !UnsafeUnpin rule must have unpin = false"
+      normalizeUnsafeCells pi.unsafe_cells != allNormCellsForLayout pi.layout then
+    throw "!Freeze opaque/union PointeeInfo must cover entire layout in unsafe_cells"
+  let isPinnedLeaf := isPhantomPinned || isUnsafePinned
+  if isPinnedLeaf && (pi.unpin || entry.rawUnpin?.getD pi.unpin || entry.rawUnsafeUnpin?.getD pi.unpin) then
+    throw "PhantomPinned/UnsafePinned must have unpin = false, rawUnpin = false, rawUnsafeUnpin = false"
+  if adt.unpinRule == .Always false && (pi.unpin || entry.rawUnpin?.getD pi.unpin) then
+    throw "ADT with unconditional !Unpin rule must have unpin = false and rawUnpin = false"
+  if adt.unsafeUnpinRule == .Always false && (pi.unpin || entry.rawUnsafeUnpin?.getD pi.unpin) then
+    throw "ADT with unconditional !UnsafeUnpin rule must have unpin = false and rawUnsafeUnpin = false"
   if entry.pointeeOnly then
     -- Frontier `&`/`Box` pointee (e.g. finite polymorphic recursion): verify `PointeeInfo`
-    -- well-formedness and marker flags (`freeze`, `UnsafeCell`, `PhantomPinned`) without
+    -- well-formedness, metadata, inhabitedness, layout bounds, and marker flags without
     -- demanding full `Ty` entries for deeper `&`-pointees past the recursion cutoff.
     let env ← buildEntryEnv? T bundle entry
+    let ne := nicheEnvOfMono env
+    checkPointeeOnlyMetaKind? T bundle adt env pi isUnsafeWrapper
+    if isUnsafeWrapper && adt.kind == .Opaque then
+      let some inner := env.tyArgs[0]?
+        | throw s!"UnsafeCell/UnsafePinned `{entry.name}` (#{entry.declId}) missing type argument 0"
+      if pi.inhabited != inner.pointee.inhabited then
+        throw s!"UnsafeCell/UnsafePinned pointeeOnly inhabited={pi.inhabited} != expected {inner.pointee.inhabited}"
+      let expLay :=
+        if inner.pointee.layout.isSized then inner.pointee.layout
+        else .Tuple { «end» := Size.ZERO, align := Align.ONE, packed_align := none } inner.pointee.layout
+      if pi.layout != expLay then
+        throw s!"UnsafeCell/UnsafePinned pointeeOnly layout {repr pi.layout} != expected {repr expLay}"
     let rec fieldFreezeStatus (fid : PolyTyId) (fuel : Nat := 16) : Bool × Bool :=
       match fuel with
       | 0 => (false, false)
@@ -1303,38 +3826,26 @@ def buildEntrySpec? (T : Type) [Target T] (bundle : PolyBundle) (entry : OracleE
             if depth == 0 then
               match env.tyArgs[vid]? with
               | some r =>
-                if r.isPointeeOnly then (false, false)
-                else (!r.pointee.freeze, r.pointee.freeze)
+                let exF := (entryVarMarkerExact bundle env vid true).freeze
+                if !r.pointee.freeze then (exF, false)
+                else if exF then (false, true)
+                else (false, false)
               | none => (false, false)
             else (false, false)
-          | .Adt declId _ _ _ =>
-            match resolvePoly? T bundle env fid true with
-            | .ok rf =>
-              let isNonUnsafeOpaque :=
-                match bundle.adts.find? (·.id == declId) with
-                | some fAdt => !fAdt.isUnsafeCell && !fAdt.isUnsafePinned && fAdt.kind == .Opaque
-                | none => false
-              let inexactMarker :=
-                bundle.oracle.entries.any fun e =>
-                  e.declId == declId && e.monoTy == rf.ty &&
-                  e.pointeeInfo == some rf.pointee && !e.markerTraitsExact
-              if !rf.pointee.freeze then
-                if isNonUnsafeOpaque || inexactMarker then (false, false)
-                else (true, false)
-              else
-                if isNonUnsafeOpaque || rf.isPointeeOnly || inexactMarker then
-                  (false, false)
-                else
-                  (false, true)
-            | .error _ => (false, false)
           | _ =>
             match resolvePoly? T bundle env fid true with
             | .ok rf =>
-              if rf.isPointeeOnly then (false, false)
-              else (!rf.pointee.freeze, rf.pointee.freeze)
-            | .error _ => (false, false)
+              let exF := (polyTyMarkerExact T bundle env fid rf true).freeze
+              if !rf.pointee.freeze then (exF, false)
+              else if exF then (false, true)
+              else (false, false)
+            | .error _ =>
+              match (polyTyNicheMarkerTri bundle ne [] fid 32).freeze with
+              | some false => (true, false)
+              | some true => (false, true)
+              | none => (false, false)
         else (false, false)
-    if !isUnsafeWrapper then
+    if !isUnsafeWrapper && adt.freezeRule == .Structural then
       let fieldIdsOpt : Option (List PolyTyId) := match adt.kind with
         | .Struct fs | .Union fs => some fs
         | .Enum vs => some (vs.flatMap fun (_, _, fs) => fs)
@@ -1347,48 +3858,172 @@ def buildEntrySpec? (T : Type) [Target T] (bundle : PolyBundle) (entry : OracleE
           throw "frontier PointeeInfo.freeze=true but field is !Freeze"
         if allExactFreeze && !pi.freeze then
           throw "frontier PointeeInfo.freeze=false != expected true"
+    match adt.kind with
+    | .Struct fs =>
+      let fInfos := fs.map (mkPointeeFieldInfo T bundle env ne)
+      let rResolved := fInfos.filterMap (·.rf?)
+      let allRes := fInfos.all (·.rf?.isSome)
+      if fInfos.any (fun info => info.knownInhabited? == some false) && pi.inhabited then
+        throw "frontier struct has uninhabited field but PointeeInfo.inhabited=true"
+      if fInfos.all (fun info => info.knownInhabited? == some true) && !pi.inhabited then
+        throw "frontier struct has all-inhabited fields but PointeeInfo.inhabited=false"
+      if allRes && pi.inhabited != rResolved.all (·.pointee.inhabited) then
+        throw s!"frontier struct PointeeInfo.inhabited={pi.inhabited} != expected {rResolved.all (·.pointee.inhabited)}"
+      if !isUnsafeWrapper then
+        if allRes && rResolved.all (·.pointee.freeze) && adt.freezeRule == .Structural then
+          if !pi.freeze || !hasNoStaticUnsafeCells (normalizeUnsafeCells pi.unsafe_cells) then
+            throw "frontier struct with all-Freeze resolved fields must have freeze=true and empty unsafe_cells"
+        if !pi.freeze && !isEmptyNormCells (allNormCellsForLayout pi.layout) &&
+            rResolved.any (fun rf => !isEmptyNormCells (normalizeUnsafeCells rf.pointee.unsafe_cells)) &&
+            isEmptyNormCells (normalizeUnsafeCells pi.unsafe_cells) then
+          throw "frontier !Freeze struct with non-empty field unsafe_cells cannot have empty unsafe_cells"
+      checkPointeeOnlyStructLayout? adt pi isUnsafeWrapper isUnit fInfos entry.pointeeFieldOffsets?
+    | .Union fs =>
+      let fInfos := fs.map (mkPointeeFieldInfo T bundle env ne)
+      let rResolved := fInfos.filterMap (·.rf?)
+      let allRes := fInfos.all (·.rf?.isSome)
+      if !pi.inhabited then
+        throw "frontier union PointeeInfo.inhabited=false != expected true"
+      if !isUnsafeWrapper then
+        if allRes && rResolved.all (·.pointee.freeze) && adt.freezeRule == .Structural then
+          if !pi.freeze || !isEmptyNormCells (normalizeUnsafeCells pi.unsafe_cells) then
+            throw "frontier union with all-Freeze resolved fields must have freeze=true and empty unsafe_cells"
+        if !pi.freeze && !isEmptyNormCells (allNormCellsForLayout pi.layout) &&
+            rResolved.any (fun rf => !isEmptyNormCells (normalizeUnsafeCells rf.pointee.unsafe_cells)) &&
+            isEmptyNormCells (normalizeUnsafeCells pi.unsafe_cells) then
+          throw "frontier !Freeze union with non-empty field unsafe_cells cannot have empty unsafe_cells"
+      checkPointeeOnlyUnionLayout? adt pi fInfos
+    | .Enum vs =>
+      let enumVars := vs.map fun (_, disc, fs) => (disc, fs.map (mkPointeeFieldInfo T bundle env ne))
+      let allVarsRes := enumVars.all fun (_, vInfos) => vInfos.all (·.rf?.isSome)
+      if allVarsRes then
+        let expInhab := enumVars.any fun (_, vInfos) => (vInfos.filterMap (·.rf?)).all (·.pointee.inhabited)
+        if pi.inhabited != expInhab then
+          throw s!"frontier enum PointeeInfo.inhabited={pi.inhabited} != expected {expInhab}"
+      else
+        if enumVars.any (fun (_, vInfos) => vInfos.all (fun info => info.knownInhabited? == some true)) && !pi.inhabited then
+          throw "frontier enum has inhabited variant but PointeeInfo.inhabited=false"
+        if enumVars.all (fun (_, vInfos) => vInfos.any (fun info => info.knownInhabited? == some false)) && pi.inhabited then
+          throw "frontier enum has no inhabited variants but PointeeInfo.inhabited=true"
+      if !isUnsafeWrapper then
+        let allResolvedFlat := enumVars.flatMap fun (_, vInfos) => vInfos.filterMap (·.rf?)
+        if allVarsRes && allResolvedFlat.all (·.pointee.freeze) && adt.freezeRule == .Structural then
+          if !pi.freeze || !isEmptyNormCells (normalizeUnsafeCells pi.unsafe_cells) then
+            throw "frontier enum with all-Freeze resolved variants must have freeze=true and empty unsafe_cells"
+        if !pi.freeze && !isEmptyNormCells (allNormCellsForLayout pi.layout) then
+          let hasLiveCellVar := enumVars.any fun (_, vInfos) =>
+            !(vInfos.any fun info => info.knownInhabited? == some false) &&
+            (vInfos.filterMap (·.rf?)).any (fun rf => !isEmptyNormCells (normalizeUnsafeCells rf.pointee.unsafe_cells))
+          if hasLiveCellVar && isEmptyNormCells (normalizeUnsafeCells pi.unsafe_cells) then
+            throw "frontier !Freeze enum with inhabited variant unsafe_cells cannot have empty unsafe_cells"
+      checkPointeeOnlyEnumLayout? T bundle adt pi enumVars entry.pointeeFieldOffsets?
+    | .Opaque | .Alias _ => pure ()
+    let (poFExactOpt, poAllResolved) : Option (List (ResolvedTy × MarkerExact)) × MarkerExact := Id.run do
+      if isUnsafePinned || (isPhantomPinned && adt.kind == .Opaque) then
+        return (some [], .allTrue)
+      else if adt.isUnsafeCell && adt.kind == .Opaque then
+        return (env.tyArgs[0]?.map fun inner => [(inner, entryVarMarkerExact bundle env 0 true)], .allTrue)
+      else
+        let fieldIdsOpt : Option (List PolyTyId) := match adt.kind with
+          | .Struct fs | .Union fs => some fs
+          | .Enum vs => some (vs.flatMap fun (_, _, fs) => fs)
+          | .Opaque | .Alias _ => none
+        match fieldIdsOpt with
+        | none => return (none, .allTrue)
+        | some fids =>
+          let mut acc : List (ResolvedTy × MarkerExact) := []
+          for fid in fids do
+            match resolvePoly? T bundle env fid true with
+            | .ok rf => acc := acc ++ [(rf, polyTyMarkerExact T bundle env fid rf true)]
+            | .error _ =>
+              let tri := polyTyNicheMarkerTri bundle ne [] fid 32
+              let fVal := tri.freeze.getD true
+              let uVal := tri.unpin.getD true
+              let uuVal := tri.unsafeUnpin.getD true
+              let synthPi : PointeeInfo := {
+                layout := .Sized Size.ZERO Align.ONE
+                inhabited := true
+                unsafe_cells := .Sized []
+                freeze := fVal
+                unpin := uVal && uuVal
+              }
+              let synthRf : ResolvedTy := {
+                ty := .Bool
+                pointee := synthPi
+                rawUnpin? := some uVal
+                rawUnsafeUnpin? := some uuVal
+              }
+              acc := acc ++ [(synthRf, tri.toExact)]
+          return (some acc, .allTrue)
+    checkEntryMarkerRules? bundle adt entry env pi r poFExactOpt poAllResolved
     return (.opaque isUnsafeWrapper isPhantomPinned, r)
   let env ← buildEntryEnv? T bundle entry
-  let spec ← match adt.kind with
+  let (spec, fExactOpt) ← match adt.kind with
     | .Struct fields =>
       let rFields ← fields.mapM (resolvePoly? T bundle env)
-      if adt.unsafeUnpinRule == .Structural && pi.unpin && rFields.any (fun sf => !sf.isRawUnsafeUnpin) then
-        throw "ADT containing !UnsafeUnpin field without custom UnsafeUnpin impl must have unpin = false"
-      pure (.struct rFields adt.repr isUnsafeWrapper isPhantomPinned isUnit)
+      let fExact := (fields.zip rFields).map fun (fid, rf) => (rf, polyTyMarkerExact T bundle env fid rf false)
+      pure (.struct rFields adt.repr isUnsafeWrapper isPhantomPinned isUnit, some fExact)
     | .Union fields =>
       let rFields ← fields.mapM (resolvePoly? T bundle env)
-      if adt.unsafeUnpinRule == .Structural && pi.unpin && rFields.any (fun sf => !sf.isRawUnsafeUnpin) then
-        throw "ADT containing !UnsafeUnpin field without custom UnsafeUnpin impl must have unpin = false"
-      pure (.union rFields adt.repr isPhantomPinned)
+      let fExact := (fields.zip rFields).map fun (fid, rf) => (rf, polyTyMarkerExact T bundle env fid rf false)
+      pure (.union rFields adt.repr isPhantomPinned, some fExact)
     | .Enum variants =>
-      let rVars ← variants.mapM fun (_, disc, fs) => do
+      let mut rVars : List (Int × List ResolvedTy) := []
+      let mut fExact : List (ResolvedTy × MarkerExact) := []
+      for (_, disc, fs) in variants do
         let rFs ← fs.mapM (resolvePoly? T bundle env)
-        pure (disc, rFs)
-      if adt.unsafeUnpinRule == .Structural && pi.unpin &&
-          rVars.any (fun (_, rFs) => rFs.any (fun sf => !sf.isRawUnsafeUnpin)) then
-        throw "ADT containing !UnsafeUnpin field without custom UnsafeUnpin impl must have unpin = false"
-      pure (.enum rVars adt.repr isPhantomPinned adt.enumDiscrTy)
+        rVars := rVars ++ [(disc, rFs)]
+        fExact := fExact ++ (fs.zip rFs).map fun (fid, rf) => (rf, polyTyMarkerExact T bundle env fid rf false)
+      pure (.enum rVars adt.repr isPhantomPinned adt.enumDiscrTy, some fExact)
     | .Opaque =>
-      pure (.opaque isUnsafeWrapper isPhantomPinned)
+      if isUnsafeWrapper then
+        let some inner := env.tyArgs[0]?
+          | throw s!"UnsafeCell/UnsafePinned `{entry.name}` (#{entry.declId}) missing type argument 0"
+        if inner.isPointeeOnly then
+          throw s!"non-pointeeOnly UnsafeCell/UnsafePinned `{entry.name}` (#{entry.declId}) cannot wrap pointeeOnly type argument"
+        let fExactOpt :=
+          if isUnsafePinned then some []
+          else some [(inner, entryVarMarkerExact bundle env 0 false)]
+        pure (.struct [inner] { transparent := true } true isPinnedLeaf false, fExactOpt)
+      else if isPhantomPinned then
+        pure (.struct [] {} false true false, some [])
+      else
+        throw s!"truly opaque ADT `{entry.name}` (#{entry.declId}) requires pointeeOnly=true"
     | .Alias _ =>
-      pure (.opaque isUnsafeWrapper isPhantomPinned)
+      throw s!"oracle entry not permitted for type alias `{entry.name}` (#{entry.declId})"
+  checkEntryMarkerRules? bundle adt entry env pi r fExactOpt .allTrue
   return (spec, r)
 
-def checkOracleEntryHasRepr (T : Type) [Target T] (prog : Program)
-    (bundle : PolyBundle) (entry : OracleEntry) : Except String Unit := do
-  let (spec, r) ← buildEntrySpec? T bundle entry
-  match checkAdtHasRepr T prog spec r bundle.cEnumMinBytes with
+def buildEntrySpec? (T : Type) [Target T] (bundle : PolyBundle) (entry : OracleEntry) :
+    Except String (AdtReprSpec × ResolvedTy) :=
+  buildEntrySpecFresh? T bundle.withFreshClosures entry
+
+def checkOracleEntryHasReprFresh (T : Type) [Target T] (prog : Program)
+    (fresh : PolyBundle) (entry : OracleEntry) : Except String Unit := do
+  let (spec, r) ← buildEntrySpecFresh? T fresh entry
+  match checkAdtHasRepr T prog spec r fresh.cEnumMinBytes with
   | .ok () => pure ()
   | .error msg => throw s!"oracle entry `{entry.name}` (#{entry.declId}): {msg}"
 
-def checkBundleOracleAux (T : Type) [Target T] (prog : Program) (bundle : PolyBundle) :
+def checkOracleEntryHasRepr (T : Type) [Target T] (prog : Program)
+    (bundle : PolyBundle) (entry : OracleEntry) : Except String Unit :=
+  checkOracleEntryHasReprFresh T prog bundle.withFreshClosures entry
+
+def checkBundleOracleAuxFresh (T : Type) [Target T] (prog : Program) (fresh : PolyBundle) :
     List OracleEntry → Except String Unit
   | [] => .ok ()
   | e :: rest => do
-    checkOracleEntryHasRepr T prog bundle e
-    checkBundleOracleAux T prog bundle rest
+    checkOracleEntryHasReprFresh T prog fresh e
+    checkBundleOracleAuxFresh T prog fresh rest
+
+def checkBundleOracleAux (T : Type) [Target T] (prog : Program) (bundle : PolyBundle) :
+    List OracleEntry → Except String Unit :=
+  checkBundleOracleAuxFresh T prog bundle.withFreshClosures
 
 def oracleEntryRawMarkersCompat (a b : OracleEntry) : Bool :=
+  a.isFreezeExact == b.isFreezeExact &&
+  a.isUnpinExact == b.isUnpinExact &&
+  a.isUnsafeUnpinExact == b.isUnsafeUnpinExact &&
   match a.pointeeInfo, b.pointeeInfo with
   | some pia, some pib =>
     a.rawUnpin?.getD pia.unpin == b.rawUnpin?.getD pib.unpin &&
@@ -1401,678 +4036,31 @@ def checkNoConflictingOracleEntries : List OracleEntry → Except String Unit
   | [] => .ok ()
   | e :: rest => do
     for other in rest do
-      if e.matchesKey other.declId other.typeArgs other.constArgs other.typeArgPointees other.resolvedTraitArgs other.typeArgPointeeOnly other.typeArgNicheTrees other.typeArgDynAssocs other.typeArgDynAssocArgKeys other.typeArgDynAssocValKeys other.typeArgNominalKeys other.typeArgRawMarkers then
-        if e.monoTy != other.monoTy || e.pointeeInfo != other.pointeeInfo || e.pointeeOnly != other.pointeeOnly || !oracleEntryRawMarkersCompat e other then
+      if e.matchesKey other.declId other.typeArgs other.constArgs other.typeArgPointees other.resolvedTraitArgs other.typeArgPointeeOnly other.typeArgNicheTrees other.typeArgDynAssocs other.typeArgDynAssocArgKeys other.typeArgDynAssocValKeys other.typeArgNominalKeys other.typeArgRawMarkers ||
+          e.matchesKeyDestructCompat other.declId other.typeArgs other.constArgs other.typeArgPointees other.resolvedTraitArgs other.typeArgPointeeOnly other.typeArgNicheTrees other.typeArgDynAssocs other.typeArgDynAssocArgKeys other.typeArgDynAssocValKeys other.typeArgNominalKeys other.typeArgRawMarkers then
+        if e.monoTy != other.monoTy || e.pointeeInfo != other.pointeeInfo || e.pointeeOnly != other.pointeeOnly || e.markerTraitsExact != other.markerTraitsExact || !oracleEntryRawMarkersCompat e other then
           throw s!"conflicting duplicate oracle entries for `{e.name}` (#{e.declId})"
     checkNoConflictingOracleEntries rest
 
 def checkBundleOracle (T : Type) [Target T] (prog : Program) (bundle : PolyBundle) :
     Except String Unit := do
   checkNoConflictingOracleEntries bundle.oracle.entries
-  checkBundleOracleAux T prog bundle bundle.oracle.entries
-
-section OracleNoConflictsHelpers
-
-private theorem size_beq_refl (s : Size) : (s == s) = true := by
-  cases s; simp [BEq.beq, instBEqSize.beq]
-
-private theorem size_eq_of_beq {a b : Size} (h : (a == b) = true) : a = b := by
-  cases a; cases b; exact congrArg Size.mk (Nat.eq_of_beq_eq_true h)
-
-private theorem align_beq_refl (a : Align) : (a == a) = true := by
-  cases a; simp [BEq.beq, instBEqAlign.beq]
-
-private theorem align_eq_of_beq {a b : Align} (h : (a == b) = true) : a = b := by
-  cases a; cases b; exact congrArg Align.mk (Nat.eq_of_beq_eq_true h)
-
-private theorem traitName_beq_refl (t : TraitName) : (t == t) = true := by
-  cases t with | mk r => cases r with | mk u =>
-  change (u == u) = true
-  exact beq_self_eq_true u
-
-private theorem traitName_eq_of_beq {a b : TraitName} (h : (a == b) = true) : a = b := by
-  cases a with | mk r1 => cases r1 with | mk u1 =>
-  cases b with | mk r2 => cases r2 with | mk u2 =>
-  have h' : (u1 == u2) = true := h
-  rw [beq_iff_eq] at h'
-  subst h'; rfl
-
-private theorem option_align_beq_refl (o : Option Align) : (o == o) = true := by
-  cases o with
-  | none => rfl
-  | some a => exact align_beq_refl a
-
-private theorem option_align_eq_of_beq {a b : Option Align} (h : (a == b) = true) : a = b := by
-  cases a with
-  | none =>
-    cases b with
-    | none => rfl
-    | some _ => change false = true at h; exact Bool.noConfusion h
-  | some x =>
-    cases b with
-    | none => change false = true at h; exact Bool.noConfusion h
-    | some y => exact congrArg some (align_eq_of_beq h)
-
-private theorem tupleHeadLayout_beq_refl (l : TupleHeadLayout) : (l == l) = true := by
-  cases l with | mk e a p =>
-  change instBEqTupleHeadLayout.beq ⟨e, a, p⟩ ⟨e, a, p⟩ = true
-  unfold instBEqTupleHeadLayout.beq
-  have he := size_beq_refl e
-  have ha := align_beq_refl a
-  have hp := option_align_beq_refl p
-  simp [he, ha, hp]
-
-private theorem tupleHeadLayout_eq_of_beq {a b : TupleHeadLayout} (h : (a == b) = true) : a = b := by
-  cases a with | mk e1 a1 p1 =>
-  cases b with | mk e2 a2 p2 =>
-  change instBEqTupleHeadLayout.beq ⟨e1, a1, p1⟩ ⟨e2, a2, p2⟩ = true at h
-  unfold instBEqTupleHeadLayout.beq at h
-  simp only [Bool.and_eq_true] at h
-  rcases h with ⟨he, ha, hp⟩
-  rw [size_eq_of_beq he, align_eq_of_beq ha, option_align_eq_of_beq hp]
-
-private theorem layoutStrategy_beq_refl (l : LayoutStrategy) : (l == l) = true := by
-  induction l with
-  | Sized s a =>
-    change (s == s && a == a) = true
-    rw [size_beq_refl s, align_beq_refl a]; rfl
-  | Slice s a =>
-    change (s == s && a == a) = true
-    rw [size_beq_refl s, align_beq_refl a]; rfl
-  | TraitObject tn => exact traitName_beq_refl tn
-  | Tuple h t ih =>
-    change (h == h && t == t) = true
-    rw [tupleHeadLayout_beq_refl h, ih]; rfl
-
-private theorem layoutStrategy_eq_of_beq {a b : LayoutStrategy} (h : (a == b) = true) : a = b := by
-  induction a generalizing b with
-  | Sized s1 a1 =>
-    cases b with
-    | Sized s2 a2 =>
-      change (s1 == s2 && a1 == a2) = true at h
-      simp only [Bool.and_eq_true] at h
-      rw [size_eq_of_beq h.1, align_eq_of_beq h.2]
-    | _ => simp [BEq.beq, instBEqLayoutStrategy.beq] at h
-  | Slice s1 a1 =>
-    cases b with
-    | Slice s2 a2 =>
-      change (s1 == s2 && a1 == a2) = true at h
-      simp only [Bool.and_eq_true] at h
-      rw [size_eq_of_beq h.1, align_eq_of_beq h.2]
-    | _ => simp [BEq.beq, instBEqLayoutStrategy.beq] at h
-  | TraitObject t1 =>
-    cases b with
-    | TraitObject t2 => exact congrArg LayoutStrategy.TraitObject (traitName_eq_of_beq h)
-    | _ => simp [BEq.beq, instBEqLayoutStrategy.beq] at h
-  | Tuple h1 t1 ih =>
-    cases b with
-    | Tuple h2 t2 =>
-      change (h1 == h2 && t1 == t2) = true at h
-      simp only [Bool.and_eq_true] at h
-      rw [tupleHeadLayout_eq_of_beq h.1, ih h.2]
-    | _ => simp [BEq.beq, instBEqLayoutStrategy.beq] at h
-
-private theorem offsetSizeList_beq_refl (xs : List (Offset × Size)) : (xs == xs) = true := by
-  induction xs with
-  | nil => rfl
-  | cons x xs ih =>
-    rcases x with ⟨o, s⟩
-    change ((o == o && s == s) && xs == xs) = true
-    rw [size_beq_refl o, size_beq_refl s, ih]; rfl
-
-private theorem offsetSizeList_eq_of_beq {xs ys : List (Offset × Size)} (h : (xs == ys) = true) : xs = ys := by
-  induction xs generalizing ys with
-  | nil =>
-    cases ys with
-    | nil => rfl
-    | cons _ _ => simp [BEq.beq] at h
-  | cons x xs ih =>
-    cases ys with
-    | nil => simp [BEq.beq] at h
-    | cons y ys =>
-      rcases x with ⟨o1, s1⟩; rcases y with ⟨o2, s2⟩
-      change ((o1 == o2 && s1 == s2) && xs == ys) = true at h
-      simp only [Bool.and_eq_true] at h
-      rw [size_eq_of_beq h.1.1, size_eq_of_beq h.1.2, ih h.2]
-
-private theorem unsafeCellStrategy_beq_refl (u : UnsafeCellStrategy) : (u == u) = true := by
-  induction u with
-  | Sized cs => exact offsetSizeList_beq_refl cs
-  | Slice cs => exact offsetSizeList_beq_refl cs
-  | TraitObject => rfl
-  | Tuple h t ih =>
-    change (h == h && t == t) = true
-    rw [offsetSizeList_beq_refl h, ih]; rfl
-
-private theorem unsafeCellStrategy_eq_of_beq {a b : UnsafeCellStrategy} (h : (a == b) = true) : a = b := by
-  induction a generalizing b with
-  | Sized c1 =>
-    cases b with
-    | Sized c2 => exact congrArg UnsafeCellStrategy.Sized (offsetSizeList_eq_of_beq h)
-    | _ => simp [BEq.beq, instBEqUnsafeCellStrategy.beq] at h
-  | Slice c1 =>
-    cases b with
-    | Slice c2 => exact congrArg UnsafeCellStrategy.Slice (offsetSizeList_eq_of_beq h)
-    | _ => simp [BEq.beq, instBEqUnsafeCellStrategy.beq] at h
-  | TraitObject =>
-    cases b with
-    | TraitObject => rfl
-    | _ => simp [BEq.beq, instBEqUnsafeCellStrategy.beq] at h
-  | Tuple h1 t1 ih =>
-    cases b with
-    | Tuple h2 t2 =>
-      change (h1 == h2 && t1 == t2) = true at h
-      simp only [Bool.and_eq_true] at h
-      rw [offsetSizeList_eq_of_beq h.1, ih h.2]
-    | _ => simp [BEq.beq, instBEqUnsafeCellStrategy.beq] at h
-
-private theorem pointeeInfo_beq_refl (p : PointeeInfo) : (p == p) = true := by
-  cases p with | mk lay inh uc fr un =>
-  change instBEqPointeeInfo.beq ⟨lay, inh, uc, fr, un⟩ ⟨lay, inh, uc, fr, un⟩ = true
-  unfold instBEqPointeeInfo.beq
-  simp [layoutStrategy_beq_refl lay, unsafeCellStrategy_beq_refl uc]
-
-private theorem pointeeInfo_eq_of_beq {a b : PointeeInfo} (h : (a == b) = true) : a = b := by
-  cases a with | mk lay1 inh1 uc1 fr1 un1 =>
-  cases b with | mk lay2 inh2 uc2 fr2 un2 =>
-  change instBEqPointeeInfo.beq ⟨lay1, inh1, uc1, fr1, un1⟩ ⟨lay2, inh2, uc2, fr2, un2⟩ = true at h
-  unfold instBEqPointeeInfo.beq at h
-  simp only [Bool.and_eq_true] at h
-  rcases h with ⟨h1, h2, h3, h4, h5⟩
-  have h2' : inh1 = inh2 := by
-    cases inh1 <;> cases inh2 <;> first | rfl | exact absurd h2 (by decide)
-  have h4' : fr1 = fr2 := by
-    cases fr1 <;> cases fr2 <;> first | rfl | exact absurd h4 (by decide)
-  have h5' : un1 = un2 := by
-    cases un1 <;> cases un2 <;> first | rfl | exact absurd h5 (by decide)
-  rw [layoutStrategy_eq_of_beq h1, h2', unsafeCellStrategy_eq_of_beq h3, h4', h5']
-
-private theorem option_pointeeInfo_eq_of_beq {a b : Option PointeeInfo} (h : (a == b) = true) : a = b := by
-  cases a with
-  | none =>
-    cases b with
-    | none => rfl
-    | some _ => change false = true at h; exact Bool.noConfusion h
-  | some x =>
-    cases b with
-    | none => change false = true at h; exact Bool.noConfusion h
-    | some y => exact congrArg some (pointeeInfo_eq_of_beq h)
-
-private theorem intType_beq_refl (it : IntType) : (it == it) = true := by
-  cases it with | mk s sz =>
-  change instBEqIntType.beq ⟨s, sz⟩ ⟨s, sz⟩ = true
-  unfold instBEqIntType.beq
-  have hs : (s == s) = true := by cases s <;> rfl
-  simp [hs, size_beq_refl sz]
-
-private theorem intType_eq_of_beq {a b : IntType} (h : (a == b) = true) : a = b := by
-  cases a with | mk s1 sz1 =>
-  cases b with | mk s2 sz2 =>
-  change instBEqIntType.beq ⟨s1, sz1⟩ ⟨s2, sz2⟩ = true at h
-  unfold instBEqIntType.beq at h
-  simp only [Bool.and_eq_true] at h
-  have hs1 := h.1
-  have hs : s1 = s2 := by cases s1 <;> cases s2 <;> first | rfl | exact absurd hs1 (by decide)
-  rw [hs, size_eq_of_beq h.2]
-
-private theorem primPattern_beq_refl (p : PrimPattern) : (p == p) = true := by
-  cases p with
-  | PatternedInt ns =>
-    change (ns == ns) = true
-    induction ns with
-    | nil => rfl
-    | cons x xs ih =>
-      rcases x with ⟨a, b⟩
-      change ((a == a && b == b) && xs == xs) = true
-      simp
-  | PatternedPtrNonNull => rfl
-
-private theorem primPattern_eq_of_beq {a b : PrimPattern} (h : (a == b) = true) : a = b := by
-  cases a with
-  | PatternedPtrNonNull =>
-    cases b with
-    | PatternedPtrNonNull => rfl
-    | PatternedInt _ => simp [BEq.beq, instBEqPrimPattern.beq] at h
-  | PatternedInt n1 =>
-    cases b with
-    | PatternedPtrNonNull => simp [BEq.beq, instBEqPrimPattern.beq] at h
-    | PatternedInt n2 =>
-      congr 1
-      change (n1 == n2) = true at h
-      induction n1 generalizing n2 with
-      | nil =>
-        cases n2 with
-        | nil => rfl
-        | cons _ _ => simp [BEq.beq] at h
-      | cons x xs ih =>
-        cases n2 with
-        | nil => simp [BEq.beq] at h
-        | cons y ys =>
-          rcases x with ⟨a1, b1⟩; rcases y with ⟨a2, b2⟩
-          change ((a1 == a2 && b1 == b2) && xs == ys) = true at h
-          simp only [Bool.and_eq_true, beq_iff_eq] at h
-          rw [h.1.1, h.1.2, h.2]
-
-private theorem ptrType_beq_refl (p : PtrType) : (p == p) = true := by
-  cases p with
-  | Ref m pt =>
-    have hm : (m == m) = true := by cases m <;> rfl
-    change (m == m && pt == pt) = true
-    rw [hm, pointeeInfo_beq_refl pt]; rfl
-  | Box pt => exact pointeeInfo_beq_refl pt
-  | Raw mk =>
-    cases mk with
-    | None | ElementCount => rfl
-    | VTablePointer tn => exact traitName_beq_refl tn
-  | FnPtr => rfl
-  | VTablePtr tn => exact traitName_beq_refl tn
-
-private theorem ptrType_eq_of_beq {a b : PtrType} (h : (a == b) = true) : a = b := by
-  cases a with
-  | Ref m1 p1 =>
-    cases b with
-    | Ref m2 p2 =>
-      change (m1 == m2 && p1 == p2) = true at h
-      simp only [Bool.and_eq_true] at h
-      have hm1 := h.1
-      have hm : m1 = m2 := by cases m1 <;> cases m2 <;> first | rfl | exact absurd hm1 (by decide)
-      rw [hm, pointeeInfo_eq_of_beq h.2]
-    | _ => simp [BEq.beq, instBEqPtrType.beq] at h
-  | Box p1 =>
-    cases b with
-    | Box p2 => exact congrArg PtrType.Box (pointeeInfo_eq_of_beq h)
-    | _ => simp [BEq.beq, instBEqPtrType.beq] at h
-  | Raw mk1 =>
-    cases b with
-    | Raw mk2 =>
-      congr 1
-      cases mk1 with
-      | None =>
-        cases mk2 with
-        | None => rfl
-        | _ => simp [BEq.beq, instBEqPtrType.beq, instBEqPointerMetaKind.beq] at h
-      | ElementCount =>
-        cases mk2 with
-        | ElementCount => rfl
-        | _ => simp [BEq.beq, instBEqPtrType.beq, instBEqPointerMetaKind.beq] at h
-      | VTablePointer t1 =>
-        cases mk2 with
-        | VTablePointer t2 => exact congrArg PointerMetaKind.VTablePointer (traitName_eq_of_beq h)
-        | _ => simp [BEq.beq, instBEqPtrType.beq, instBEqPointerMetaKind.beq] at h
-    | _ => simp [BEq.beq, instBEqPtrType.beq] at h
-  | FnPtr =>
-    cases b with
-    | FnPtr => rfl
-    | _ => simp [BEq.beq, instBEqPtrType.beq] at h
-  | VTablePtr t1 =>
-    cases b with
-    | VTablePtr t2 => exact congrArg PtrType.VTablePtr (traitName_eq_of_beq h)
-    | _ => simp [BEq.beq, instBEqPtrType.beq] at h
-
-mutual
-  private theorem discriminator_beq_refl (d : Discriminator) :
-      MiniRust.Discriminator.beq d d = true := by
-    match d with
-    | .Known i => simp [MiniRust.Discriminator.beq]
-    | .Invalid => rfl
-    | .Branch o t f ⟨children⟩ =>
-      unfold MiniRust.Discriminator.beq
-      simp only [Bool.and_eq_true]
-      exact ⟨⟨⟨size_beq_refl o, intType_beq_refl t⟩, discriminator_beq_refl f⟩,
-        discriminatorChildren_beq_refl children⟩
-  termination_by sizeOf d
-  decreasing_by
-    · simp_wf; omega
-    · simp_wf; omega
-
-  private theorem discriminatorChildren_beq_refl
-      (cs : List ((Int × Int) × Discriminator)) :
-      MiniRust.Discriminator.beqChildren cs cs = true := by
-    match cs with
-    | [] => rfl
-    | (k, d') :: rest =>
-      unfold MiniRust.Discriminator.beqChildren
-      simp only [Bool.and_eq_true, beq_self_eq_true, true_and]
-      exact ⟨discriminator_beq_refl d', discriminatorChildren_beq_refl rest⟩
-  termination_by sizeOf cs
-  decreasing_by
-    · simp_wf; omega
-    · simp_wf; omega
-end
-
-mutual
-  private theorem discriminator_eq_of_beq {a b : Discriminator}
-      (h : MiniRust.Discriminator.beq a b = true) : a = b := by
-    match a, b with
-    | .Known i1, .Known i2 =>
-      unfold MiniRust.Discriminator.beq at h
-      simp only [beq_iff_eq] at h
-      subst h; rfl
-    | .Invalid, .Invalid => rfl
-    | .Branch o1 t1 f1 ⟨c1⟩, .Branch o2 t2 f2 ⟨c2⟩ =>
-      unfold MiniRust.Discriminator.beq at h
-      simp only [Bool.and_eq_true] at h
-      rcases h with ⟨⟨⟨ho, ht⟩, hf⟩, hc⟩
-      rw [size_eq_of_beq ho, intType_eq_of_beq ht,
-        discriminator_eq_of_beq hf, discriminatorChildren_eq_of_beq hc]
-    | .Known _, .Invalid | .Known _, .Branch _ _ _ _
-    | .Invalid, .Known _ | .Invalid, .Branch _ _ _ _
-    | .Branch _ _ _ _, .Known _ | .Branch _ _ _ _, .Invalid =>
-      unfold MiniRust.Discriminator.beq at h; exact Bool.noConfusion h
-  termination_by sizeOf a
-  decreasing_by
-    · simp_wf; omega
-    · simp_wf; omega
-
-  private theorem discriminatorChildren_eq_of_beq
-      {c1 c2 : List ((Int × Int) × Discriminator)}
-      (h : MiniRust.Discriminator.beqChildren c1 c2 = true) : c1 = c2 := by
-    match c1, c2 with
-    | [], [] => rfl
-    | (k1, d1) :: r1, (k2, d2) :: r2 =>
-      unfold MiniRust.Discriminator.beqChildren at h
-      simp only [Bool.and_eq_true, beq_iff_eq] at h
-      rw [h.1.1, discriminator_eq_of_beq h.1.2, discriminatorChildren_eq_of_beq h.2]
-    | [], _ :: _ | _ :: _, [] =>
-      unfold MiniRust.Discriminator.beqChildren at h; exact Bool.noConfusion h
-  termination_by sizeOf c1
-  decreasing_by
-    · simp_wf; omega
-    · simp_wf; omega
-end
-
-private theorem specMapIntTypeInt_beq_refl (m : SpecMap Offset (IntType × Int)) : (m == m) = true := by
-  cases m with | mk es =>
-  change (es == es) = true
-  induction es with
-  | nil => rfl
-  | cons x xs ih =>
-    rcases x with ⟨o, it, i⟩
-    change ((o == o && (it == it && i == i)) && xs == xs) = true
-    simp [size_beq_refl o, intType_beq_refl it, ih]
-
-private theorem specMapIntTypeInt_eq_of_beq {a b : SpecMap Offset (IntType × Int)}
-    (h : (a == b) = true) : a = b := by
-  cases a with | mk e1 => cases b with | mk e2 =>
-  congr 1
-  change (e1 == e2) = true at h
-  induction e1 generalizing e2 with
-  | nil =>
-    cases e2 with
-    | nil => rfl
-    | cons _ _ => simp [BEq.beq] at h
-  | cons x xs ih =>
-    cases e2 with
-    | nil => simp [BEq.beq] at h
-    | cons y ys =>
-      rcases x with ⟨o1, it1, i1⟩; rcases y with ⟨o2, it2, i2⟩
-      change ((o1 == o2 && (it1 == it2 && i1 == i2)) && xs == ys) = true at h
-      simp only [Bool.and_eq_true, beq_iff_eq] at h
-      rw [size_eq_of_beq h.1.1, intType_eq_of_beq h.1.2.1, h.1.2.2, ih ys h.2]
-
-mutual
-  private theorem ty_eq_of_beq {a b : Ty} (h : MiniRust.Ty.beq a b = true) : a = b := by
-    match a, b with
-    | .Int it1, .Int it2 =>
-      unfold MiniRust.Ty.beq at h
-      exact congrArg Ty.Int (intType_eq_of_beq h)
-    | .Bool, .Bool => rfl
-    | .Ptr p1, .Ptr p2 =>
-      unfold MiniRust.Ty.beq at h
-      exact congrArg Ty.Ptr (ptrType_eq_of_beq h)
-    | .PatternedPrim b1 p1, .PatternedPrim b2 p2 =>
-      unfold MiniRust.Ty.beq at h
-      simp only [Bool.and_eq_true] at h
-      rw [ty_eq_of_beq h.1, primPattern_eq_of_beq h.2]
-    | .Tuple f1 l1 u1, .Tuple f2 l2 u2 =>
-      unfold MiniRust.Ty.beq at h
-      simp only [Bool.and_eq_true] at h
-      rw [tyFields_eq_of_beq h.1.1, tupleHeadLayout_eq_of_beq h.1.2, tyOpt_eq_of_beq h.2]
-    | .Array e1 c1, .Array e2 c2 =>
-      unfold MiniRust.Ty.beq at h
-      simp only [Bool.and_eq_true, beq_iff_eq] at h
-      rw [ty_eq_of_beq h.1, h.2]
-    | .Slice e1, .Slice e2 =>
-      unfold MiniRust.Ty.beq at h
-      exact congrArg Ty.Slice (ty_eq_of_beq h)
-    | .Union f1 c1 s1 a1, .Union f2 c2 s2 a2 =>
-      unfold MiniRust.Ty.beq at h
-      simp only [Bool.and_eq_true] at h
-      rw [tyFields_eq_of_beq h.1.1.1, offsetSizeList_eq_of_beq h.1.1.2,
-        size_eq_of_beq h.1.2, align_eq_of_beq h.2]
-    | .Enum ⟨v1⟩ dt1 d1 s1 a1, .Enum ⟨v2⟩ dt2 d2 s2 a2 =>
-      unfold MiniRust.Ty.beq at h
-      simp only [Bool.and_eq_true] at h
-      rw [tyVariantEntries_eq_of_beq h.1.1.1.1, intType_eq_of_beq h.1.1.1.2,
-        discriminator_eq_of_beq h.1.1.2, size_eq_of_beq h.1.2, align_eq_of_beq h.2]
-    | .TraitObject t1, .TraitObject t2 =>
-      unfold MiniRust.Ty.beq at h
-      exact congrArg Ty.TraitObject (traitName_eq_of_beq h)
-    | .Int _, .Bool | .Int _, .Ptr _ | .Int _, .PatternedPrim _ _ | .Int _, .Tuple _ _ _
-    | .Int _, .Array _ _ | .Int _, .Slice _ | .Int _, .Union _ _ _ _ | .Int _, .Enum _ _ _ _ _
-    | .Int _, .TraitObject _
-    | .Bool, .Int _ | .Bool, .Ptr _ | .Bool, .PatternedPrim _ _ | .Bool, .Tuple _ _ _
-    | .Bool, .Array _ _ | .Bool, .Slice _ | .Bool, .Union _ _ _ _ | .Bool, .Enum _ _ _ _ _
-    | .Bool, .TraitObject _
-    | .Ptr _, .Int _ | .Ptr _, .Bool | .Ptr _, .PatternedPrim _ _ | .Ptr _, .Tuple _ _ _
-    | .Ptr _, .Array _ _ | .Ptr _, .Slice _ | .Ptr _, .Union _ _ _ _ | .Ptr _, .Enum _ _ _ _ _
-    | .Ptr _, .TraitObject _
-    | .PatternedPrim _ _, .Int _ | .PatternedPrim _ _, .Bool | .PatternedPrim _ _, .Ptr _
-    | .PatternedPrim _ _, .Tuple _ _ _ | .PatternedPrim _ _, .Array _ _ | .PatternedPrim _ _, .Slice _
-    | .PatternedPrim _ _, .Union _ _ _ _ | .PatternedPrim _ _, .Enum _ _ _ _ _ | .PatternedPrim _ _, .TraitObject _
-    | .Tuple _ _ _, .Int _ | .Tuple _ _ _, .Bool | .Tuple _ _ _, .Ptr _ | .Tuple _ _ _, .PatternedPrim _ _
-    | .Tuple _ _ _, .Array _ _ | .Tuple _ _ _, .Slice _ | .Tuple _ _ _, .Union _ _ _ _
-    | .Tuple _ _ _, .Enum _ _ _ _ _ | .Tuple _ _ _, .TraitObject _
-    | .Array _ _, .Int _ | .Array _ _, .Bool | .Array _ _, .Ptr _ | .Array _ _, .PatternedPrim _ _
-    | .Array _ _, .Tuple _ _ _ | .Array _ _, .Slice _ | .Array _ _, .Union _ _ _ _
-    | .Array _ _, .Enum _ _ _ _ _ | .Array _ _, .TraitObject _
-    | .Slice _, .Int _ | .Slice _, .Bool | .Slice _, .Ptr _ | .Slice _, .PatternedPrim _ _
-    | .Slice _, .Tuple _ _ _ | .Slice _, .Array _ _ | .Slice _, .Union _ _ _ _
-    | .Slice _, .Enum _ _ _ _ _ | .Slice _, .TraitObject _
-    | .Union _ _ _ _, .Int _ | .Union _ _ _ _, .Bool | .Union _ _ _ _, .Ptr _
-    | .Union _ _ _ _, .PatternedPrim _ _ | .Union _ _ _ _, .Tuple _ _ _ | .Union _ _ _ _, .Array _ _
-    | .Union _ _ _ _, .Slice _ | .Union _ _ _ _, .Enum _ _ _ _ _ | .Union _ _ _ _, .TraitObject _
-    | .Enum _ _ _ _ _, .Int _ | .Enum _ _ _ _ _, .Bool | .Enum _ _ _ _ _, .Ptr _
-    | .Enum _ _ _ _ _, .PatternedPrim _ _ | .Enum _ _ _ _ _, .Tuple _ _ _ | .Enum _ _ _ _ _, .Array _ _
-    | .Enum _ _ _ _ _, .Slice _ | .Enum _ _ _ _ _, .Union _ _ _ _ | .Enum _ _ _ _ _, .TraitObject _
-    | .TraitObject _, .Int _ | .TraitObject _, .Bool | .TraitObject _, .Ptr _
-    | .TraitObject _, .PatternedPrim _ _ | .TraitObject _, .Tuple _ _ _ | .TraitObject _, .Array _ _
-    | .TraitObject _, .Slice _ | .TraitObject _, .Union _ _ _ _ | .TraitObject _, .Enum _ _ _ _ _ =>
-      unfold MiniRust.Ty.beq at h; exact Bool.noConfusion h
-  termination_by sizeOf a
-  decreasing_by
-    all_goals simp_wf
-    all_goals (try simp [SpecMap.mk.sizeOf_spec])
-    all_goals omega
-
-  private theorem variant_eq_of_beq {a b : Variant} (h : MiniRust.Variant.beq a b = true) : a = b := by
-    match a, b with
-    | ⟨t1, tag1⟩, ⟨t2, tag2⟩ =>
-      unfold MiniRust.Variant.beq at h
-      simp only [Bool.and_eq_true] at h
-      rw [ty_eq_of_beq h.1, specMapIntTypeInt_eq_of_beq h.2]
-  termination_by sizeOf a
-  decreasing_by
-    simp_wf; omega
-
-  private theorem tyFields_eq_of_beq {f1 f2 : List (Offset × Ty)}
-      (h : MiniRust.Ty.beqFields f1 f2 = true) : f1 = f2 := by
-    match f1, f2 with
-    | [], [] => rfl
-    | (o1, t1) :: r1, (o2, t2) :: r2 =>
-      unfold MiniRust.Ty.beqFields at h
-      simp only [Bool.and_eq_true] at h
-      rw [size_eq_of_beq h.1.1, ty_eq_of_beq h.1.2, tyFields_eq_of_beq h.2]
-    | [], _ :: _ | _ :: _, [] =>
-      unfold MiniRust.Ty.beqFields at h; exact Bool.noConfusion h
-  termination_by sizeOf f1
-  decreasing_by
-    all_goals simp_wf; omega
-
-  private theorem tyOpt_eq_of_beq {o1 o2 : Option Ty}
-      (h : MiniRust.Ty.beqOpt o1 o2 = true) : o1 = o2 := by
-    match o1, o2 with
-    | none, none => rfl
-    | some t1, some t2 =>
-      unfold MiniRust.Ty.beqOpt at h
-      exact congrArg some (ty_eq_of_beq h)
-    | none, some _ | some _, none =>
-      unfold MiniRust.Ty.beqOpt at h; exact Bool.noConfusion h
-  termination_by sizeOf o1
-  decreasing_by
-    simp_wf
-
-  private theorem tyVariantEntries_eq_of_beq {v1 v2 : List (Int × Variant)}
-      (h : MiniRust.Ty.beqVariantEntries v1 v2 = true) : v1 = v2 := by
-    match v1, v2 with
-    | [], [] => rfl
-    | (d1, va1) :: r1, (d2, va2) :: r2 =>
-      unfold MiniRust.Ty.beqVariantEntries at h
-      simp only [Bool.and_eq_true, beq_iff_eq] at h
-      rw [h.1.1, variant_eq_of_beq h.1.2, tyVariantEntries_eq_of_beq h.2]
-    | [], _ :: _ | _ :: _, [] =>
-      unfold MiniRust.Ty.beqVariantEntries at h; exact Bool.noConfusion h
-  termination_by sizeOf v1
-  decreasing_by
-    all_goals simp_wf; omega
-end
-
-end OracleNoConflictsHelpers
-
-private theorem oracleEntryRawMarkersCompat_refl (e : OracleEntry) :
-    oracleEntryRawMarkersCompat e e = true := by
-  unfold oracleEntryRawMarkersCompat
-  cases e.pointeeInfo <;> simp
+  let fresh := bundle.withFreshClosures
+  checkBundleOracleAuxFresh T prog fresh fresh.oracle.entries
 
 /-- Pairwise non-conflict invariant on oracle entries: any two entries whose lookup keys match
-    agree on `monoTy`, `pointeeInfo`, `pointeeOnly`, and effective raw `Unpin`/`UnsafeUnpin`
-    markers. -/
+    (either strictly or up to `destructCompat`) agree on `monoTy`, `pointeeInfo`, `pointeeOnly`,
+    `markerTraitsExact`, and effective raw `Unpin`/`UnsafeUnpin` markers. -/
 def OracleNoConflicts (entries : List OracleEntry) : Prop :=
   List.Pairwise (fun e other =>
-    e.matchesKey other.declId other.typeArgs other.constArgs
-      other.typeArgPointees other.resolvedTraitArgs other.typeArgPointeeOnly other.typeArgNicheTrees other.typeArgDynAssocs other.typeArgDynAssocArgKeys other.typeArgDynAssocValKeys other.typeArgNominalKeys other.typeArgRawMarkers = true →
+    (e.matchesKey other.declId other.typeArgs other.constArgs
+      other.typeArgPointees other.resolvedTraitArgs other.typeArgPointeeOnly other.typeArgNicheTrees other.typeArgDynAssocs other.typeArgDynAssocArgKeys other.typeArgDynAssocValKeys other.typeArgNominalKeys other.typeArgRawMarkers ||
+     e.matchesKeyDestructCompat other.declId other.typeArgs other.constArgs
+      other.typeArgPointees other.resolvedTraitArgs other.typeArgPointeeOnly other.typeArgNicheTrees other.typeArgDynAssocs other.typeArgDynAssocArgKeys other.typeArgDynAssocValKeys other.typeArgNominalKeys other.typeArgRawMarkers) = true →
     e.monoTy = other.monoTy ∧ e.pointeeInfo = other.pointeeInfo ∧
-      e.pointeeOnly = other.pointeeOnly ∧ oracleEntryRawMarkersCompat e other = true)
+      e.pointeeOnly = other.pointeeOnly ∧ e.markerTraitsExact = other.markerTraitsExact ∧
+      oracleEntryRawMarkersCompat e other = true)
     entries
-
-private theorem checkNoConflictingOracleEntries_loop_sound (e : OracleEntry)
-    (rest : List OracleEntry) (v : Unit)
-    (h : (forIn rest () (fun other _ =>
-      if e.matchesKey other.declId other.typeArgs other.constArgs
-          other.typeArgPointees other.resolvedTraitArgs other.typeArgPointeeOnly other.typeArgNicheTrees other.typeArgDynAssocs other.typeArgDynAssocArgKeys other.typeArgDynAssocValKeys other.typeArgNominalKeys other.typeArgRawMarkers then
-        if e.monoTy != other.monoTy || e.pointeeInfo != other.pointeeInfo ||
-            e.pointeeOnly != other.pointeeOnly || !oracleEntryRawMarkersCompat e other then
-          match (throw s!"conflicting duplicate oracle entries for `{e.name}` (#{e.declId})" : Except String Unit) with
-          | Except.error err => Except.error err
-          | Except.ok _ => pure (ForInStep.yield ())
-        else pure (ForInStep.yield ())
-      else pure (ForInStep.yield ())) : Except String Unit) = .ok v) :
-    ∀ other ∈ rest,
-      e.matchesKey other.declId other.typeArgs other.constArgs
-        other.typeArgPointees other.resolvedTraitArgs other.typeArgPointeeOnly other.typeArgNicheTrees other.typeArgDynAssocs other.typeArgDynAssocArgKeys other.typeArgDynAssocValKeys other.typeArgNominalKeys other.typeArgRawMarkers = true →
-      e.monoTy = other.monoTy ∧ e.pointeeInfo = other.pointeeInfo ∧
-        e.pointeeOnly = other.pointeeOnly ∧ oracleEntryRawMarkersCompat e other = true := by
-  induction rest with
-  | nil =>
-    intro other hmem
-    cases hmem
-  | cons hd tl ih =>
-    intro other hmem hkey
-    simp only [List.forIn_cons, bind, Except.bind] at h
-    cases hmatch : e.matchesKey hd.declId hd.typeArgs hd.constArgs
-        hd.typeArgPointees hd.resolvedTraitArgs hd.typeArgPointeeOnly hd.typeArgNicheTrees hd.typeArgDynAssocs hd.typeArgDynAssocArgKeys hd.typeArgDynAssocValKeys hd.typeArgNominalKeys hd.typeArgRawMarkers with
-    | false =>
-      simp only [hmatch, Bool.false_eq_true, ↓reduceIte, pure, Except.pure] at h
-      cases hmem with
-      | head => rw [hmatch] at hkey; exact Bool.noConfusion hkey
-      | tail _ htail => exact ih h other htail hkey
-    | true =>
-      simp only [hmatch, ↓reduceIte] at h
-      by_cases hdiff : (e.monoTy != hd.monoTy || e.pointeeInfo != hd.pointeeInfo ||
-          e.pointeeOnly != hd.pointeeOnly || !oracleEntryRawMarkersCompat e hd) = true
-      · simp [hdiff, throw, throwThe, MonadExceptOf.throw] at h
-      · simp only [hdiff, Bool.false_eq_true, ↓reduceIte, pure, Except.pure] at h
-        cases hmem with
-        | head =>
-          have hm1 : (e.monoTy == hd.monoTy) = true := by
-            cases hb : (e.monoTy == hd.monoTy)
-            · exfalso; apply hdiff; simp [bne, hb]
-            · rfl
-          have hm2 : (e.pointeeInfo == hd.pointeeInfo) = true := by
-            cases hb : (e.pointeeInfo == hd.pointeeInfo)
-            · exfalso; apply hdiff; simp [bne, hb]
-            · rfl
-          have hm3 : e.pointeeOnly = hd.pointeeOnly := by
-            cases h1 : e.pointeeOnly <;> cases h2 : hd.pointeeOnly <;> try rfl
-            all_goals (exfalso; apply hdiff; simp [h1, h2])
-          have hm4 : oracleEntryRawMarkersCompat e hd = true := by
-            cases hb : oracleEntryRawMarkersCompat e hd
-            · exfalso; apply hdiff; simp [hb]
-            · rfl
-          exact ⟨ty_eq_of_beq hm1, option_pointeeInfo_eq_of_beq hm2, hm3, hm4⟩
-        | tail _ htail =>
-          exact ih h other htail hkey
-
-theorem checkNoConflictingOracleEntries_sound (es : List OracleEntry)
-    (h : checkNoConflictingOracleEntries es = .ok ()) :
-    OracleNoConflicts es := by
-  induction es with
-  | nil => exact List.Pairwise.nil
-  | cons e rest ih =>
-    unfold checkNoConflictingOracleEntries at h
-    simp only [bind, Except.bind] at h
-    split at h
-    · simp at h
-    · rename_i v hloop
-      exact List.Pairwise.cons (checkNoConflictingOracleEntries_loop_sound e rest v hloop) (ih h)
-
-theorem OracleNoConflicts.lookup_eq_of_mem (oracle : LayoutOracle)
-    (hNoConf : OracleNoConflicts oracle.entries)
-    {e e' : OracleEntry} (hmem : e ∈ oracle.entries)
-    (hself : e.matchesKey e.declId e.typeArgs e.constArgs
-      e.typeArgPointees e.resolvedTraitArgs e.typeArgPointeeOnly e.typeArgNicheTrees e.typeArgDynAssocs e.typeArgDynAssocArgKeys e.typeArgDynAssocValKeys e.typeArgNominalKeys e.typeArgRawMarkers = true)
-    (hlookup : oracle.lookup? e.declId e.typeArgs e.constArgs
-      e.typeArgPointees e.resolvedTraitArgs e.typeArgPointeeOnly e.typeArgNicheTrees e.typeArgDynAssocs e.typeArgDynAssocArgKeys e.typeArgDynAssocValKeys e.typeArgNominalKeys e.typeArgRawMarkers = some e') :
-    e'.monoTy = e.monoTy ∧ e'.pointeeInfo = e.pointeeInfo ∧
-      e'.pointeeOnly = e.pointeeOnly ∧ oracleEntryRawMarkersCompat e' e = true := by
-  unfold LayoutOracle.lookup? at hlookup
-  suffices ∀ entries : List OracleEntry,
-      OracleNoConflicts entries →
-      e ∈ entries →
-      entries.find? (fun o => o.matchesKey e.declId e.typeArgs e.constArgs
-        e.typeArgPointees e.resolvedTraitArgs e.typeArgPointeeOnly e.typeArgNicheTrees e.typeArgDynAssocs e.typeArgDynAssocArgKeys e.typeArgDynAssocValKeys e.typeArgNominalKeys e.typeArgRawMarkers) = some e' →
-      e'.monoTy = e.monoTy ∧ e'.pointeeInfo = e.pointeeInfo ∧
-        e'.pointeeOnly = e.pointeeOnly ∧ oracleEntryRawMarkersCompat e' e = true by
-    cases hfind : oracle.entries.find? (fun o => o.matchesKey e.declId e.typeArgs e.constArgs
-        e.typeArgPointees e.resolvedTraitArgs e.typeArgPointeeOnly e.typeArgNicheTrees e.typeArgDynAssocs e.typeArgDynAssocArgKeys e.typeArgDynAssocValKeys e.typeArgNominalKeys e.typeArgRawMarkers) with
-    | some found =>
-      simp [hfind] at hlookup
-      subst hlookup
-      exact this oracle.entries hNoConf hmem hfind
-    | none =>
-      exfalso
-      have hnone := List.find?_eq_none.mp hfind e hmem
-      simp [hself] at hnone
-  intro entries hP hM hF
-  induction entries with
-  | nil => cases hM
-  | cons hd tl ih =>
-    simp only [List.find?] at hF
-    cases hm : hd.matchesKey e.declId e.typeArgs e.constArgs
-        e.typeArgPointees e.resolvedTraitArgs e.typeArgPointeeOnly e.typeArgNicheTrees e.typeArgDynAssocs e.typeArgDynAssocArgKeys e.typeArgDynAssocValKeys e.typeArgNominalKeys e.typeArgRawMarkers with
-    | true =>
-      simp [hm] at hF
-      subst hF
-      cases hM with
-      | head => exact ⟨rfl, rfl, rfl, oracleEntryRawMarkersCompat_refl e⟩
-      | tail _ htail =>
-        exact (List.pairwise_cons.mp hP).1 e htail hm
-    | false =>
-      simp [hm] at hF
-      cases hM with
-      | head => rw [hself] at hm; exact Bool.noConfusion hm
-      | tail _ htail =>
-        exact ih (List.pairwise_cons.mp hP).2 htail hF
 
 /-- Every entry in `bundle.oracle` resolves to a valid `AdtHasRepr` witness under `prog`,
     and no two entries have conflicting layouts for matching keys. -/
@@ -2082,66 +4070,53 @@ def OracleValid (T : Type) [Target T] (prog : Program) (bundle : PolyBundle) : P
     ∃ spec r, buildEntrySpec? T bundle entry = .ok (spec, r) ∧
       AdtHasRepr T prog spec r bundle.cEnumMinBytes
 
-private theorem checkBundleOracleAux_sound (T : Type) [Target T] (prog : Program)
-    (bundle : PolyBundle) (es : List OracleEntry)
-    (h : checkBundleOracleAux T prog bundle es = .ok ()) :
-    ∀ entry ∈ es,
-      ∃ spec r, buildEntrySpec? T bundle entry = .ok (spec, r) ∧
-        AdtHasRepr T prog spec r bundle.cEnumMinBytes := by
-  induction es with
-  | nil =>
-    intro entry hmem
-    cases hmem
-  | cons e rest ih =>
-    intro entry hmem
-    simp only [checkBundleOracleAux, bind, Except.bind] at h
-    cases he : checkOracleEntryHasRepr T prog bundle e with
-    | error err => simp [he] at h
-    | ok _ =>
-      simp [he] at h
-      cases hmem with
-      | head =>
-        unfold checkOracleEntryHasRepr at he
-        cases hb : buildEntrySpec? T bundle e with
-        | error err => simp [hb, bind, Except.bind] at he
-        | ok sr =>
-          rcases sr with ⟨spec, r⟩
-          simp only [hb, bind, Except.bind] at he
-          cases hc : checkAdtHasRepr T prog spec r bundle.cEnumMinBytes with
-          | error err =>
-            simp [hc, throw, throwThe, MonadExceptOf.throw] at he
-          | ok _ =>
-            exact ⟨spec, r, rfl, checkAdtHasRepr_sound T prog spec r bundle.cEnumMinBytes hc⟩
-      | tail _ htail =>
-        exact ih h entry htail
+/-- Minimal `Program` stub containing only `bundle.traits`, sufficient for `Ty.checkWf` and
+    `PointeeInfo.checkWf` during import-time oracle verification before monomorphizing bodies. -/
+def traitsStubProgram (bundle : PolyBundle) : Program :=
+  Id.run do
+    let mut traitsMap : SpecMap TraitName (SpecSet TraitMethodName) := SpecMap.empty
+    for td in bundle.traits do
+      let mut mset : SpecSet TraitMethodName := SpecSet.empty
+      let slots := (td.vtableMethodSlots.getD (List.range td.methods.length)) ++
+        (td.vtableMethodMap.map Prod.snd) ++ (td.superTraitSlots.map (·.1))
+      for i in slots do
+        mset := mset.insert ⟨mkName i⟩
+      traitsMap := (traitsMap.insert ⟨mkName td.id⟩ mset).2
+    return {
+      functions := SpecMap.empty
+      start := ⟨mkName 0⟩
+      globals := SpecMap.empty
+      traits := traitsMap
+      vtables := SpecMap.empty
+    }
 
-theorem checkBundleOracle_sound (T : Type) [Target T] (prog : Program)
-    (bundle : PolyBundle) (h : checkBundleOracle T prog bundle = .ok ()) :
-    OracleValid T prog bundle := by
-  unfold checkBundleOracle at h
-  cases hc : checkNoConflictingOracleEntries bundle.oracle.entries with
-  | error e => simp [hc, bind, Except.bind] at h
-  | ok _ =>
-    simp [hc, bind, Except.bind] at h
-    exact ⟨checkNoConflictingOracleEntries_sound bundle.oracle.entries hc,
-      checkBundleOracleAux_sound T prog bundle bundle.oracle.entries h⟩
+/-- Query `rustc`'s fixed layout for an instantiation (useful when matching `rustc`-folded
+    constants such as `const { size_of::<T>() }`). -/
+def PolyBundle.rustcLayoutOf? (bundle : PolyBundle) (declId : Nat)
+    (typeArgs : List Ty) (constArgs : List Int)
+    (typeArgPointees : List PointeeInfo := [])
+    (traitArgs : List ResolvedTraitRef := [])
+    (typeArgPointeeOnly : List Bool := [])
+    (typeArgNicheTrees : List ReprCNicheTree := [])
+    (typeArgDynAssocs : List (List (Nat × Nat × List Nat × Option DynAssocVal)) := [])
+    (typeArgDynAssocArgKeys : List (List (Option DynTraitArgKey)) := [])
+    (typeArgDynAssocValKeys : List (List NominalTyKey) := [])
+    (typeArgNominalKeys : List NominalTyKey := [])
+    (typeArgRawMarkers : List (Option (Bool × Bool)) := []) : Option OracleEntry :=
+  bundle.oracle.lookup? declId typeArgs constArgs typeArgPointees traitArgs typeArgPointeeOnly typeArgNicheTrees typeArgDynAssocs typeArgDynAssocArgKeys typeArgDynAssocValKeys typeArgNominalKeys typeArgRawMarkers
 
-/-- Non-vacuity helper: sequential `#[repr(C)]` layout satisfies `checkTupleReprC`
-    (and `checkTupleReasonablyAligned` when unpacked) on any sized field list. -/
-theorem reprCFields_length (packed : Option Nat) (initOff minAlign : Nat)
-    (fs : List (Nat × Nat)) :
-    (reprCFields packed initOff minAlign fs).1.length = fs.length := by
-  unfold reprCFields
-  suffices ∀ (cursor accAlign : Nat) (offsRev : List Nat) (xs : List (Nat × Nat)),
-      (reprCFields.go packed cursor accAlign offsRev xs).1.length = offsRev.length + xs.length by
-    simpa using this initOff minAlign [] fs
-  intro cursor accAlign offsRev xs
-  induction xs generalizing cursor accAlign offsRev with
-  | nil => simp [reprCFields.go]
-  | cons hd tl ih =>
-    rcases hd with ⟨sz, al⟩
-    simp only [reprCFields.go]
-    rw [ih]
-    simp; omega
+/-- Verify at import time that every `rustc`-fixed layout in `bundle.oracle` satisfies its
+    `ReprOptions` and `HasRepr` constraints; fails with a descriptive error otherwise. -/
+def verifyFixedOracle (T : Type) [Target T] (bundle : PolyBundle) : Except String Unit :=
+  checkBundleOracle T (traitsStubProgram bundle) bundle
+
+/-- Relational compatibility between `rustc`'s fixed oracle and an effective layout oracle:
+    every entry in `effectiveBundle.oracle` satisfies `AdtHasRepr`, and every `rustc`-fixed
+    instantiation keeps its exact `rustc` layout. -/
+def LayoutCompatible (T : Type) [Target T] (prog : Program)
+    (rustcOracle : LayoutOracle) (effectiveBundle : PolyBundle) : Prop :=
+  OracleValid T prog effectiveBundle ∧
+  ∀ e ∈ rustcOracle.entries,
+    effectiveBundle.oracle.lookup? e.declId e.typeArgs e.constArgs e.typeArgPointees e.resolvedTraitArgs e.typeArgPointeeOnly e.typeArgNicheTrees e.typeArgDynAssocs e.typeArgDynAssocArgKeys e.typeArgDynAssocValKeys e.typeArgNominalKeys e.typeArgRawMarkers = some e
 
 end MiniRust.Poly

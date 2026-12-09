@@ -218,9 +218,7 @@ private theorem pointee_lookup_shape {T : Type} [Target T]
     (bundle : PolyBundle) (tid baseTid : Nat) (assocTypes : List (Nat × ResolvedTy))
     {tr : ResolvedTraitRef}
     (hf : ((let isPointee := match bundle.traits.find? (fun (td : PolyTraitDecl) => td.id == baseTid) with
-            | some td =>
-              td.langItem == some "Pointee" ||
-              (!td.isLocal && td.name == "core::ptr::metadata::Pointee")
+            | some td => td.langItem == some "PointeeTrait"
             | none => false
           do
             let mut resolved? : Option ResolvedTraitRef := none
@@ -273,8 +271,7 @@ private theorem pointee_lookup_shape {T : Type} [Target T]
     exact Or.inl hf.symm
   | some td =>
     rw [hft] at hf; dsimp only at hf
-    cases hnm : (td.langItem == some "Pointee" ||
-        (!td.isLocal && td.name == "core::ptr::metadata::Pointee")) with
+    cases hnm : (td.langItem == some "PointeeTrait") with
     | false =>
       simp only [hnm, Bool.false_eq_true, ↓reduceIte, pure, Except.pure, Except.ok.injEq] at hf
       exact Or.inl hf.symm
@@ -327,7 +324,9 @@ private def TraitRefInv (P : ResolvedTy → Prop)
 
 private def EnvInv (P : ResolvedTy → Prop)
     (Q : List (Option DynTraitArgKey) → List NominalTyKey → Prop) (env : MonoEnv) : Prop :=
-  (∀ r ∈ env.tyArgs, P r) ∧ (∀ tr ∈ env.traitArgs, TraitRefInv P Q tr)
+  (∀ r ∈ env.tyArgs, P r) ∧
+  (∀ tr ∈ env.traitArgs, TraitRefInv P Q tr) ∧
+  (∀ tr, env.selfTraitRef? = some tr → TraitRefInv P Q tr)
 
 private theorem assocDestructInfo_toResolvedTraitRef_inv (P : ResolvedTy → Prop)
     (Q : List (Option DynTraitArgKey) → List NominalTyKey → Prop) (info : AssocDestructInfo) :
@@ -450,7 +449,7 @@ private theorem resolvePoly?_inv_aux (T : Type) [Target T] (bundle : PolyBundle)
           | none => simp [hget, throw, throwThe, MonadExceptOf.throw] at hdef
           | some tr0 =>
             simp only [hget, pure, Except.pure, Except.ok.injEq] at hdef; subst hdef
-            exact henv.2 tr0 (List.mem_of_getElem? hget)
+            exact henv.2.1 tr0 (List.mem_of_getElem? hget)
       | BuiltinOrAuto tid isNoop _ assocTypes pointeeSelfTy? isCopyClone =>
         dsimp only at hdef
         cases isNoop with
@@ -508,38 +507,55 @@ private theorem resolvePoly?_inv_aux (T : Type) [Target T] (bundle : PolyBundle)
               simp only [TraitRefInv]; exact hall1
       | SelfId tid =>
         dsimp only at hdef
-        cases hfs : env.traitArgs.findSome? _ with
-        | none =>
-          rw [hfs] at hdef; simp only [pure, Except.pure, Except.ok.injEq] at hdef; subst hdef
-          simp [TraitRefInv]
-        | some tr0 =>
-          rw [hfs] at hdef
-          obtain ⟨x, hxMem, hfx⟩ := findSome?_mem _ _ _ hfs
-          have hxAll := henv.2 x hxMem
+        let matchSelf : ResolvedTraitRef → Option ResolvedTraitRef
+          | tr@(.Dyn dynTid ..) => if dynTid == tid then some tr else none
+          | tr@(.Impl implId _ _ _) =>
+            match findTraitImpl? bundle implId with
+            | .ok timpl => if timpl.traitId == tid then some tr else none
+            | .error _ => none
+          | tr@(.Builtin bTid _ _) => if bTid == tid then some tr else none
+          | _ => none
+        have hmatchSelf : ∀ x tr0, TraitRefInv P Q x → matchSelf x = some tr0 → TraitRefInv P Q tr0 := by
+          intro x tr0 hxAll hfx
           cases x with
-          | Dyn _ _ _ _ _ _ _ _ _ =>
-            dsimp only at hfx; cases hfx
-            simp only [pure, Except.pure, Except.ok.injEq] at hdef; subst hdef
-            simp only [TraitRefInv] at hxAll ⊢; exact hxAll
+          | Dyn dynTid _ _ _ _ _ _ _ _ =>
+            dsimp only [matchSelf] at hfx
+            split at hfx
+            · simp only [Option.some.injEq] at hfx; subst hfx; exact hxAll
+            · cases hfx
           | Impl implId _ _ _ =>
-            dsimp only at hfx
+            dsimp only [matchSelf] at hfx
             cases htimpl : findTraitImpl? bundle implId with
             | error _ => rw [htimpl] at hfx; cases hfx
             | ok timpl =>
               rw [htimpl] at hfx; dsimp only at hfx
               split at hfx
-              · simp only [Option.some.injEq] at hfx; subst hfx
-                simp only [pure, Except.pure, Except.ok.injEq] at hdef; subst hdef
-                exact hxAll
+              · simp only [Option.some.injEq] at hfx; subst hfx; exact hxAll
               · cases hfx
           | Builtin bTid _ _ =>
-            dsimp only at hfx
+            dsimp only [matchSelf] at hfx
             split at hfx
-            · simp only [Option.some.injEq] at hfx; subst hfx
-              simp only [pure, Except.pure, Except.ok.injEq] at hdef; subst hdef
-              exact hxAll
+            · simp only [Option.some.injEq] at hfx; subst hfx; exact hxAll
             · cases hfx
           | NoopDestruct | UnknownDestruct | UnsupportedDynAssocBound _ => cases hfx
+        cases hself : env.selfTraitRef? with
+        | some selfTr =>
+          rw [hself] at hdef; dsimp only at hdef
+          split at hdef
+          · rename_i tr0 hms
+            simp only [pure, Except.pure, Except.ok.injEq] at hdef; subst hdef
+            exact hmatchSelf selfTr tr0 (henv.2.2 selfTr hself) hms
+          · simp only [pure, Except.pure, Except.ok.injEq] at hdef; subst hdef
+            simp [TraitRefInv]
+        | none =>
+          rw [hself] at hdef; dsimp only at hdef
+          split at hdef
+          · rename_i tr0 hfs
+            simp only [pure, Except.pure, Except.ok.injEq] at hdef; subst hdef
+            obtain ⟨x, hxMem, hfx⟩ := findSome?_mem _ _ _ hfs
+            exact hmatchSelf x tr0 (henv.2.1 x hxMem) hfx
+          · simp only [pure, Except.pure, Except.ok.injEq] at hdef; subst hdef
+            simp [TraitRefInv]
       | Dyn tid tArgs cArgs =>
         dsimp only at hdef
         obtain ⟨rTys, h1, hrest1⟩ := except_bind_ok hdef
@@ -568,7 +584,7 @@ private theorem resolvePoly?_inv_aux (T : Type) [Target T] (bundle : PolyBundle)
           split at hrest4
           · split at hrest4
             · rename_i clauseId _
-              refine ihT _ clauseId tr ⟨?_, ?_⟩ hrest4
+              refine ihT _ clauseId tr ⟨?_, ?_, fun _ h => by cases h⟩ hrest4
               · intro y hy
                 rcases List.mem_append.mp hy with hy | hy
                 · exact hbaseAll.1 y hy
@@ -577,12 +593,8 @@ private theorem resolvePoly?_inv_aux (T : Type) [Target T] (bundle : PolyBundle)
                 rcases List.mem_append.mp hy with hy | hy
                 · exact hbaseAll.2 y hy
                 · exact hforTrs env extraTrs rExtraTrs henv h3 y hy
-            · split at hrest4
-              · simp only [pure, Except.pure, Except.ok.injEq] at hrest4; subst hrest4; simp [TraitRefInv]
-              · simp [throw, throwThe, MonadExceptOf.throw] at hrest4
-          · split at hrest4
-            · simp only [pure, Except.pure, Except.ok.injEq] at hrest4; subst hrest4; simp [TraitRefInv]
             · simp [throw, throwThe, MonadExceptOf.throw] at hrest4
+          · simp [throw, throwThe, MonadExceptOf.throw] at hrest4
         | Builtin _ _ _ | NoopDestruct | UnknownDestruct =>
           simp only [pure, Except.pure, Except.ok.injEq] at hrest; subst hrest; simp [TraitRefInv]
         | UnsupportedDynAssocBound _ =>
@@ -681,10 +693,9 @@ private theorem resolvePoly?_inv_aux (T : Type) [Target T] (bundle : PolyBundle)
           obtain ⟨timpl, _, hrest1⟩ := except_bind_ok hrest
           split at hrest1
           · rename_i parentId _
-            exact ihT { tyArgs := implTys, constArgs := implConsts, traitArgs := implTrs } parentId tr hbaseAll hrest1
-          · split at hrest1
-            · simp only [pure, Except.pure, Except.ok.injEq] at hrest1; subst hrest1; simp [TraitRefInv]
-            · simp [throw, throwThe, MonadExceptOf.throw] at hrest1
+            exact ihT { tyArgs := implTys, constArgs := implConsts, traitArgs := implTrs } parentId tr
+              ⟨hbaseAll.1, hbaseAll.2, fun _ h => by cases h⟩ hrest1
+          · simp [throw, throwThe, MonadExceptOf.throw] at hrest1
         | Builtin baseTid assocTypes _ =>
           dsimp only at hrest
           obtain ⟨trDef0, _, hrest0⟩ := except_bind_ok hrest
@@ -1211,7 +1222,7 @@ private theorem resolvePoly?_inv_aux (T : Type) [Target T] (bundle : PolyBundle)
           · obtain ⟨rExtra, h1, hrest2⟩ := except_bind_ok hrest1
             obtain ⟨_, _, hrest3⟩ := except_bind_ok hrest2
             obtain ⟨rExtraTrs, h3, hrec⟩ := except_bind_ok hrest3
-            refine ihP _ _ allowPo needSelfTrees needNicheTree r ⟨?_, ?_⟩ hrec
+            refine ihP _ _ allowPo needSelfTrees needNicheTree r ⟨?_, ?_, fun _ h => by cases h⟩ hrec
             · intro y hy
               rcases List.mem_append.mp hy with hy | hy
               · exact htrAll.1 y hy
@@ -1276,7 +1287,7 @@ private theorem resolvePoly?_inv_aux (T : Type) [Target T] (bundle : PolyBundle)
         | Alias inner =>
           rw [hk] at hrest4; dsimp only at hrest4
           exact ihP { tyArgs := rTys, constArgs := mConsts, traitArgs := rTraits } inner
-            allowPo needSelfTrees needNicheTree r ⟨hrTysAll, hrTrAll⟩ hrest4
+            allowPo needSelfTrees needNicheTree r ⟨hrTysAll, hrTrAll, fun _ h => by cases h⟩ hrest4
         | Struct _ | Union _ | Enum _ | Opaque =>
           rw [hk] at hrest4; dsimp only at hrest4
           cases hlook : bundle.oracle.lookup? declId (rTys.map (·.ty)) mConsts (rTys.map (·.pointee))
@@ -1291,7 +1302,7 @@ private theorem resolvePoly?_inv_aux (T : Type) [Target T] (bundle : PolyBundle)
             · simp [throw, throwThe, MonadExceptOf.throw, bind, Except.bind] at hrest4
             · obtain ⟨_, _, hseq⟩ := except_bind_ok hrest4
               obtain ⟨_, _, herr⟩ := except_bind_ok hseq
-              simp [throw, throwThe, MonadExceptOf.throw] at herr
+              split at herr <;> simp [throw, throwThe, MonadExceptOf.throw, bind, Except.bind] at herr
           | some entry =>
             rw [hlook] at hrest4; dsimp only [bind, Except.bind] at hrest4
             have hentry := hC_entry entry (oracle_lookup?_mem hlook)
@@ -1344,10 +1355,11 @@ private theorem traitRefInv_true_iff (P : ResolvedTy → Prop) :
 
 private theorem envInv_true_of_noCycleStubs {env : MonoEnv} (h : EnvNoCycleStubs env) :
     EnvInv (fun r => r.isCycleStub = false) (fun _ _ => True) env :=
-  ⟨h.1, fun tr htr => (traitRefInv_true_iff _ tr).mpr (h.2 tr htr)⟩
+  ⟨h.1, fun tr htr => (traitRefInv_true_iff _ tr).mpr (h.2.1 tr htr),
+        fun tr htr => (traitRefInv_true_iff _ tr).mpr (h.2.2 tr htr)⟩
 
 theorem EnvNoCycleStubs.empty : EnvNoCycleStubs { tyArgs := [], constArgs := [], traitArgs := [] } :=
-  ⟨(fun _ h => nomatch h), (fun _ h => nomatch h)⟩
+  ⟨(fun _ h => nomatch h), (fun _ h => nomatch h), (fun _ h => nomatch h)⟩
 
 private theorem resolvePoly?_noCycleStubs_aux (T : Type) [Target T] (bundle : PolyBundle)
     (hOracle : OracleNoCycleStubs bundle) (fuel : Nat) :
@@ -1444,11 +1456,15 @@ private theorem envInv_dynKeysNorm_iff {env : MonoEnv} :
       (fun ak vk => normDynAssocArgKeys ak = ak ∧ normDynAssocValKeys vk = vk) env ↔
     EnvDynKeysNorm env := by
   simp only [EnvInv, EnvDynKeysNorm]
-  exact ⟨fun ⟨ht, htr⟩ => ⟨ht, fun tr h => (traitRefInv_dynKeysNorm_iff tr).mp (htr tr h)⟩,
-         fun ⟨ht, htr⟩ => ⟨ht, fun tr h => (traitRefInv_dynKeysNorm_iff tr).mpr (htr tr h)⟩⟩
+  exact ⟨fun ⟨ht, htr, hself⟩ =>
+           ⟨ht, fun tr h => (traitRefInv_dynKeysNorm_iff tr).mp (htr tr h),
+                fun tr h => (traitRefInv_dynKeysNorm_iff tr).mp (hself tr h)⟩,
+         fun ⟨ht, htr, hself⟩ =>
+           ⟨ht, fun tr h => (traitRefInv_dynKeysNorm_iff tr).mpr (htr tr h),
+                fun tr h => (traitRefInv_dynKeysNorm_iff tr).mpr (hself tr h)⟩⟩
 
 theorem EnvDynKeysNorm.empty : EnvDynKeysNorm { tyArgs := [], constArgs := [], traitArgs := [] } :=
-  ⟨(fun _ h => nomatch h), (fun _ h => nomatch h)⟩
+  ⟨(fun _ h => nomatch h), (fun _ h => nomatch h), (fun _ h => nomatch h)⟩
 
 private theorem resolvePoly?_dynKeysNorm_aux (T : Type) [Target T] (bundle : PolyBundle)
     (fuel : Nat) :
@@ -1719,7 +1735,7 @@ private theorem monoEnv_tyArgs_eq_of_beq_norm :
       ts1 = ts2
   | [], [], _, _, _, _, _ => rfl
   | t1 :: ts1, t2 :: ts2, hc1, hc2, hn1, hn2, h => by
-    change ((t1.beqExact t2 && _) && decide True) && true = true at h
+    change (((t1.beqExact t2 && _) && decide True) && true) && true = true at h
     simp only [Bool.and_true, decide_true, Bool.and_eq_true] at h
     rw [resolvedTy_eq_of_beqExact_noCycleStubs_norm
           (hc1 t1 (List.Mem.head _)) (hc2 t2 (List.Mem.head _))
@@ -1727,23 +1743,44 @@ private theorem monoEnv_tyArgs_eq_of_beq_norm :
         monoEnv_tyArgs_eq_of_beq_norm
           (fun r hr => hc1 r (List.Mem.tail _ hr)) (fun r hr => hc2 r (List.Mem.tail _ hr))
           (fun r hr => hn1 r (List.Mem.tail _ hr)) (fun r hr => hn2 r (List.Mem.tail _ hr))
-          (by change (_ && decide True) && true = true; simp [h.2])]
+          (by change ((_ && decide True) && true) && true = true; simp [h.2])]
   | [], _ :: _, _, _, _, _, h | _ :: _, [], _, _, _, _, h => by
-    change (false && decide True) && true = true at h; cases h
+    change ((false && decide True) && true) && true = true at h; cases h
+
+private theorem monoEnv_selfTraitRef_eq_of_beq_norm :
+    ∀ {s1 s2 : Option ResolvedTraitRef},
+      (∀ tr, s1 = some tr → TraitRefAllTy (fun r => r.isCycleStub = false) tr) →
+      (∀ tr, s2 = some tr → TraitRefAllTy (fun r => r.isCycleStub = false) tr) →
+      (∀ tr, s1 = some tr → TraitRefDynKeysNorm tr) →
+      (∀ tr, s2 = some tr → TraitRefDynKeysNorm tr) →
+      (({ tyArgs := [], constArgs := [], traitArgs := [], selfTraitRef? := s1 } : MonoEnv) ==
+        { tyArgs := [], constArgs := [], traitArgs := [], selfTraitRef? := s2 }) = true →
+      s1 = s2
+  | none, none, _, _, _, _, _ => rfl
+  | some a, some b, hca, hcb, hna, hnb, h => by
+    change ((true && decide True) && true) && a.beqExact b = true at h
+    simp only [Bool.true_and, decide_true] at h
+    exact congrArg some (resolvedTraitRef_eq_of_beqExact_noCycleStubs_norm
+      (hca a rfl) (hcb b rfl) (hna a rfl) (hnb b rfl) h)
+  | none, some _, _, _, _, _, h | some _, none, _, _, _, _, h => by
+    change ((true && decide True) && true) && false = true at h
+    cases h
 
 theorem monoEnv_eq_of_beq_noCycleStubs_norm {env1 env2 : MonoEnv}
     (hEnv1 : EnvNoCycleStubs env1) (hEnv2 : EnvNoCycleStubs env2)
     (hNorm1 : EnvDynKeysNorm env1) (hNorm2 : EnvDynKeysNorm env2)
     (hbeq : (env1 == env2) = true) : env1 = env2 := by
-  cases env1 with | mk ts1 cs1 trs1 =>
-  cases env2 with | mk ts2 cs2 trs2 =>
-  change (_ && (cs1 == cs2) && ResolvedTraitRef.beqListExact trs1 trs2) = true at hbeq
+  cases env1 with | mk ts1 cs1 trs1 self1 =>
+  cases env2 with | mk ts2 cs2 trs2 self2 =>
+  change (_ && (cs1 == cs2) && ResolvedTraitRef.beqListExact trs1 trs2 && _) = true at hbeq
   simp only [Bool.and_eq_true, beq_iff_eq] at hbeq
-  rcases hbeq with ⟨⟨hts, rfl⟩, htrs⟩
+  rcases hbeq with ⟨⟨⟨hts, rfl⟩, htrs⟩, hself⟩
   dsimp only [EnvNoCycleStubs, EnvDynKeysNorm] at hEnv1 hEnv2 hNorm1 hNorm2
   rw [monoEnv_tyArgs_eq_of_beq_norm hEnv1.1 hEnv2.1 hNorm1.1 hNorm2.1
-        (by change (_ && decide True) && true = true; simp [hts]),
-      resolvedTraitRefList_eq_of_beqExact_noCycleStubs_norm hEnv1.2 hEnv2.2 hNorm1.2 hNorm2.2 htrs]
+        (by change ((_ && decide True) && true) && true = true; simp [hts]),
+      resolvedTraitRefList_eq_of_beqExact_noCycleStubs_norm hEnv1.2.1 hEnv2.2.1 hNorm1.2.1 hNorm2.2.1 htrs,
+      monoEnv_selfTraitRef_eq_of_beq_norm hEnv1.2.2 hEnv2.2.2 hNorm1.2.2 hNorm2.2.2
+        (by change (((true && decide True) && true) && _) = true; simp [hself])]
 
 theorem resolvePolyTy?_eq_of_beq_noCycleStubs_norm (T : Type) [Target T] (bundle : PolyBundle)
     {env1 env2 : MonoEnv}

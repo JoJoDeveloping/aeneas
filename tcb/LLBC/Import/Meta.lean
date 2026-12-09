@@ -1,7 +1,7 @@
 import Lean
 import LLBC.Import.Json
 import LLBC.Import.Lower
-import PolyMiniRust.LayoutCompute
+import PolyMiniRust.HasRepr
 import PolyMiniRust.Monomorphize
 
 /-!
@@ -9,23 +9,28 @@ import PolyMiniRust.Monomorphize
 
 Imports a Charon `.llbc` JSON file directly at Lean elaboration time, runs:
 1. `Lean.Json.parse`
-2. `MiniRust.LLBC.parseLlbcJson` (failing closed if `krate.hasErrors = true`)
-3. `MiniRust.LLBC.importLlbc? MiniRust.X86_64` (runs `selectTarget`, `validateTargetInfo`,
-   `lowerCrateToPoly`, and `completeOracleEntries?`)
-4. `MiniRust.Poly.completeBundleOracle? MiniRust.X86_64`
-5. `MiniRust.Poly.monomorphize? MiniRust.X86_64`
+2. `MiniRust.LLBC.parseLlbcJson` (logging every `krate.importWarnings` entry via
+   `Lean.logWarning`, and failing closed if `krate.hasErrors = true`)
+3. `MiniRust.LLBC.importLlbcStrict? MiniRust.X86_64` (runs `selectTarget`, `validateTargetInfo`,
+   `lowerCrateToPoly`, and `verifyFixedOracle` — pure TCB, no fallback layout synthesis)
+4. `MiniRust.Poly.monomorphizeWithWarnings? MiniRust.X86_64` (logging every
+   `MonoState.warnings` entry via `Lean.logWarning`)
+5. `MiniRust.Program.checkWf MiniRust.X86_64`
+6. `MiniRust.Poly.checkBundleOracle MiniRust.X86_64`
 and reflects the resulting `Crate`, `PolyBundle`s, and `Program` into clean kernel definitions.
 
 ## Trust Boundary & Lake Build Trace Notes
 
 * **Elaboration-time trusted steps (TCB):** Reading the `.llbc` file from disk via
   `IO.FS.readFile`, `Lean.Json.parse`, `MiniRust.LLBC.parseLlbcJson`,
-  `MiniRust.LLBC.importLlbc?`, `MiniRust.Poly.completeBundleOracle?`, and
-  `MiniRust.Poly.monomorphize?`. None of these steps reduce inside the Lean kernel
-  (due to `IO`, `Std.HashMap`/`Std.HashSet` hashing via `USize` / `System.Platform.numBits`,
-  and `partial` helpers), so the emitted ground definitions (`<prefix>Crate`,
-  `<prefix>RustcBundle`, `<prefix>Bundle`, `<prefix>MonoProg`) are trusted to reflect
-  the imported `.llbc` artifact.
+  `MiniRust.LLBC.importLlbcStrict?`, `MiniRust.Poly.monomorphizeWithWarnings?`,
+  `MiniRust.Program.checkWf`, and `MiniRust.Poly.checkBundleOracle`. None of these steps
+  reduce inside the Lean kernel (due to `IO`, `Std.HashMap`/`Std.HashSet` hashing via `USize` /
+  `System.Platform.numBits`, and `partial` helpers), so the emitted ground definitions
+  (`<prefix>Crate`, `<prefix>RustcBundle`, `<prefix>Bundle`, `<prefix>MonoProg`) are
+  trusted to reflect the imported `.llbc` artifact, though `import_llbc` fails closed on
+  any `verifyFixedOracle`, `Program.checkWf`, or `checkBundleOracle` error and surfaces all
+  `krate.importWarnings` and `MonoState.warnings` as Lean compiler warnings.
 * **Kernel-proved artifacts:** Downstream properties established over the emitted
   definitions are fully checked by the Lean kernel, including `MiniRust.Program.Wf`,
   `MiniRust.Poly.OracleValid` (via `checkBundleOracle_sound`),
@@ -244,10 +249,10 @@ private def resolveLlbcPath (rawPath : String) : CommandElabM System.FilePath :=
   for _ in [:6] do
     let some dir := dir? | break
     candidates := candidates.push (dir / fp)
-    if (← (dir / "lakefile.toml").pathExists) || (← (dir / "lakefile.lean").pathExists) then
+    if dir.fileName != some "tcb" &&
+        ((← (dir / "lakefile.toml").pathExists) || (← (dir / "lakefile.lean").pathExists)) then
       break
     dir? := dir.parent
-  candidates := candidates.push (System.FilePath.mk "minirust-lean" / fp)
   candidates := candidates.push fp
   for c in candidates do
     if ← isRegularFile c then
@@ -279,14 +284,14 @@ private def addDefnFromExpr (stx : Syntax) (declName : Name) (typeExpr valueExpr
       addDocStringCore declName doc
 
 /-- Import a Charon `.llbc` file at elaboration time and emit `<prefix>Crate`,
-    `<prefix>RustcBundle`, `<prefix>Bundle`, and `<prefix>MonoProg`. -/
-syntax (name := importLlbcCmd) "import_llbc " str " as " ident : command
+    `<prefix>RustcBundle`, `<prefix>Bundle`, and `<prefix>MonoProg`.
+    Pass optional `(allowHarnessIntrinsics := true)` to opt into lowering harness shims
+    such as `minirust_print` (defaults strictly to `false`, `R32-L2`). -/
+syntax (name := importLlbcCmd)
+  "import_llbc " ("(" &"allowHarnessIntrinsics" " := " ident ") ")? str " as " ident : command
 
-@[command_elab importLlbcCmd]
-def elabImportLlbc : CommandElab := fun stx => do
-  match stx with
-  | `(command| import_llbc $pathStx:str as $id:ident) =>
-    let rawPath := pathStx.getString
+private def runImportLlbc (stx : Syntax) (rawPath : String) (id : Ident)
+    (allowHarnessIntrinsics : Bool) : CommandElabM Unit := do
     let resolved ← resolveLlbcPath rawPath
     let rawJson ← IO.FS.readFile resolved
     let json ← match Lean.Json.parse rawJson with
@@ -295,17 +300,25 @@ def elabImportLlbc : CommandElab := fun stx => do
     let krate ← match MiniRust.LLBC.parseLlbcJson json with
       | .ok c => pure c
       | .error err => throwError "import_llbc: parseLlbcJson error in `{resolved}`: {err}"
+    for w in krate.importWarnings do
+      Lean.logWarning m!"import_llbc: {w}"
+    if allowHarnessIntrinsics then
+      Lean.logWarning m!"import_llbc: `allowHarnessIntrinsics := true` enabled for `{rawPath}` (harness shims such as `minirust_print` are lowered)"
     if krate.hasErrors then
       throwError "import_llbc: Charon crate `{resolved}` has `hasErrors = true` (refusing to import incomplete/erroneous LLBC)"
-    let rustcBundle ← match MiniRust.LLBC.importLlbc? MiniRust.X86_64 krate with
+    let rustcBundle ← match MiniRust.LLBC.importLlbcStrict? MiniRust.X86_64 krate none allowHarnessIntrinsics with
       | .ok b => pure b
-      | .error err => throwError "import_llbc: importLlbc? error in `{resolved}`: {err}"
-    let effBundle ← match MiniRust.Poly.completeBundleOracle? MiniRust.X86_64 rustcBundle with
-      | .ok b => pure b
-      | .error err => throwError "import_llbc: completeBundleOracle? error in `{resolved}`: {err}"
-    let monoProg ← match MiniRust.Poly.monomorphize? MiniRust.X86_64 effBundle with
-      | .ok p => pure p
-      | .error err => throwError "import_llbc: monomorphize? error in `{resolved}`: {err}"
+      | .error err => throwError "import_llbc: importLlbcStrict? error in `{resolved}`: {err}"
+    let effBundle := rustcBundle
+    let (monoProg, monoWarnings) ← match MiniRust.Poly.monomorphizeWithWarnings? MiniRust.X86_64 effBundle with
+      | .ok res => pure res
+      | .error err => throwError "import_llbc: monomorphizeWithWarnings? error in `{resolved}`: {err}"
+    for w in monoWarnings do
+      Lean.logWarning m!"import_llbc: {w}"
+    if let .error err := monoProg.checkWf MiniRust.X86_64 then
+      throwError "import_llbc: Program.checkWf failed in `{resolved}`: {err}"
+    if let .error err := MiniRust.Poly.checkBundleOracle MiniRust.X86_64 monoProg effBundle then
+      throwError "import_llbc: checkBundleOracle failed in `{resolved}`: {err}"
 
     if effBundle.functions.isEmpty then
       throwError "import_llbc: `{resolved}` lowered to 0 functions"
@@ -327,13 +340,25 @@ def elabImportLlbc : CommandElab := fun stx => do
       (some s!"Parsed Charon LLBC crate imported from `{rawPath}`.")
     addDefnFromExpr stx rustcBundleName
       (mkConst ``MiniRust.Poly.PolyBundle) (toExpr rustcBundle)
-      (some s!"Lowered `PolyBundle` (via `importLlbc? X86_64`) imported from `{rawPath}`.")
+      (some s!"Lowered & verified `PolyBundle` (via `importLlbcStrict? X86_64`) imported from `{rawPath}`.")
     addDefnFromExpr stx bundleName
       (mkConst ``MiniRust.Poly.PolyBundle) (toExpr effBundle)
-      (some s!"Completed `PolyBundle` (via `completeBundleOracle? X86_64`) imported from `{rawPath}`.")
+      (some s!"Verified `PolyBundle` (via `importLlbcStrict? X86_64`) imported from `{rawPath}`.")
     addDefnFromExpr stx monoProgName
       (mkConst ``MiniRust.Program) (toExpr monoProg)
       (some s!"Monomorphized `MiniRust.Program` (via `monomorphize? X86_64`) imported from `{rawPath}`.")
+
+@[command_elab importLlbcCmd]
+def elabImportLlbc : CommandElab := fun stx => do
+  match stx with
+  | `(command| import_llbc $pathStx:str as $id:ident) =>
+    runImportLlbc stx pathStx.getString id false
+  | `(command| import_llbc (allowHarnessIntrinsics := $flagId:ident) $pathStx:str as $id:ident) =>
+    let allow ← match flagId.getId with
+      | `true => pure true
+      | `false => pure false
+      | other => throwErrorAt flagId "import_llbc: expected `true` or `false` for `allowHarnessIntrinsics`, got `{other}`"
+    runImportLlbc stx pathStx.getString id allow
   | _ => throwUnsupportedSyntax
 
 end LLBC.ImportMeta

@@ -19,6 +19,14 @@ namespace MiniRust.LLBC
 
 open Lean (Json)
 
+private inductive ParsedSizeExpr where
+  | constNat (n : Nat)
+  | alignOf
+  /-- `Max` whose branches are strictly `constNat`, `alignOf`, or nested `maxWithAlignOf`,
+      with at least one concrete `constNat` branch yielding `maxConst`. -/
+  | maxWithAlignOf (maxConst : Nat)
+  | other (desc : String)
+
 private structure ParseState where
   tys : Std.HashMap Nat Ty := {}
   tyJsons : Std.HashMap Nat Json := {}
@@ -33,8 +41,12 @@ private structure ParseState where
   traitRefsShifted : Std.HashMap (Nat × Nat) TraitRef := {}
   traitRefsMaxDepth : Std.HashMap Nat Nat := {}
   inhabited : Std.HashMap Nat InhabitedPred := {}
-  sizeExprs : Std.HashMap Nat (Option Nat) := {}
+  sizeExprs : Std.HashMap Nat ParsedSizeExpr := {}
   traitImplHeaders : Std.HashMap Nat Unit := {}
+  canonIntern : Std.HashMap String Nat := {}
+  canonTyIds : Std.HashMap Nat Nat := {}
+  canonConstIds : Std.HashMap Nat Nat := {}
+  canonTraitRefIds : Std.HashMap Nat Nat := {}
   unshiftDepth : Nat := 0
   maxRawDepth : Nat := 0
   ptrSize : Nat := 8
@@ -74,6 +86,11 @@ private def asNat (j : Json) : ParseM Nat :=
       | some n => return n
       | none => throw s!"expected Nat, got string `{s}`"
     | .error e => throw s!"expected Nat: {e}"
+
+private def optNat (j : Json) : Option Nat :=
+  match j.getNat? with
+  | .ok n => some n
+  | .error _ => j.getStr?.toOption.bind String.toNat?
 
 private def asInt (j : Json) : ParseM Int :=
   match j.getInt? with
@@ -368,10 +385,11 @@ private def parseBuiltinFunId (j : Json) : ParseM BuiltinFunId := do
 
 private def parseReprOptions (j : Json) : ParseM RawReprOptions := do
   let algoStr ← asStr (← getField j "repr_algo")
-  let reprAlgo : RawReprAlgorithm := match algoStr with
-    | "C" => .C
-    | "Simd" => .Simd
-    | _ => .Rust
+  let reprAlgo : RawReprAlgorithm ← match algoStr with
+    | "Rust" => pure .Rust
+    | "C" => pure .C
+    | "Simd" => pure .Simd
+    | other => throw s!"unknown ReprAlgorithm `{other}`"
   let alignModif ← asOpt (fun am => do
     let (tag, payload) ← parseTaggedVariant am
     let some v := payload | throw s!"expected payload for AlignmentModifier `{tag}`"
@@ -532,7 +550,14 @@ mutual
   private partial def parseRegion (j : Json) : ParseM Unit := do
     let (tag, payload) ← parseTaggedVariant j
     match tag, payload with
-    | "Lub", some v => let _ ← parseTy v
+    | "Lub", some v | "Llo", some v => let _ ← parseTy v
+    | "Intersection", some v =>
+      let pair ← asArr v
+      if h : pair.size = 2 then
+        parseRegion pair[0]
+        parseRegion pair[1]
+      else
+        throw "malformed Region::Intersection"
     | _, _ => pure ()
 
   private partial def parseRegionArgs (j : Json) : ParseM Unit := do
@@ -1240,59 +1265,103 @@ mutual
 end
 
 mutual
-  private partial def parseSizeExprRaw (j : Json) : ParseM (Option Nat) := do
+  private partial def parseSizeExprRaw (j : Json) : ParseM ParsedSizeExpr := do
     let (tag, payload) ← parseTaggedVariant j
     match tag, payload with
     | "Constant", some v =>
       let c ← parseConstExpr v
       match c.kind with
       | .Integer iv =>
-        if iv.value ≥ 0 then return some iv.value.toNat else return none
-      | _ => return none
-    | "FromMetadata", _ => return none
+        if iv.value ≥ 0 then
+          return .constNat iv.value.toNat
+        else
+          return .other "Constant(NegativeInteger)"
+      | .AlignOf _ => return .alignOf
+      | _ => return .other "Constant(NonConst)"
+    | "FromMetadata", _ => return .other "FromMetadata"
     | "Max", some v =>
-      for x in (← asArr v) do
-        let _ ← parseSizeExpr x
-      return none
+      let arr ← asArr v
+      let mut allConst := !arr.isEmpty
+      let mut onlyConstOrAlignOf := !arr.isEmpty
+      let mut hasConst := false
+      let mut maxVal := 0
+      let mut firstOther := "Max(Empty)"
+      for x in arr do
+        match ← parseSizeExpr x with
+        | .constNat n =>
+          hasConst := true
+          maxVal := max maxVal n
+        | .alignOf =>
+          allConst := false
+        | .maxWithAlignOf n =>
+          allConst := false
+          hasConst := true
+          maxVal := max maxVal n
+        | .other desc =>
+          allConst := false
+          if onlyConstOrAlignOf then
+            onlyConstOrAlignOf := false
+            firstOther := desc
+      if allConst then
+        return .constNat maxVal
+      else if onlyConstOrAlignOf then
+        if hasConst then return .maxWithAlignOf maxVal
+        else return .alignOf
+      else
+        return .other s!"Max({firstOther})"
     | "Min", some v =>
       for x in (← asArr v) do
         let _ ← parseSizeExpr x
-      return none
+      return .other "Min"
     | "Plus", some v =>
       let arr ← asArr v
       if h : arr.size = 2 then
         let _ ← parseSizeExpr arr[0]
         let _ ← parseSizeExpr arr[1]
-      return none
+        return .other "Plus"
+      else
+        throw "malformed SizeExpr::Plus"
     | "Scale", some v =>
       let arr ← asArr v
       if h : arr.size = 2 then
         let _ ← parseSizeExpr arr[0]
         let _ ← parseConstExpr arr[1]
-      return none
+        return .other "Scale"
+      else
+        throw "malformed SizeExpr::Scale"
     | "AtLeast", some v =>
       let _ ← parseSizeExpr v
-      return none
+      return .other "AtLeast"
     | "AlignTo", some v =>
       let _ ← parseSizeExpr (← getField v "base")
       let _ ← parseSizeExpr (← getField v "target_align")
-      return none
+      return .other "AlignTo"
     | "IfInhabited", some v =>
       let _ ← parseTy (← getField v "ty")
       let _ ← parseSizeExpr (← getField v "then_size")
       let _ ← parseSizeExpr (← getField v "else_size")
-      return none
-    | _, _ => return none
+      return .other "IfInhabited"
+    | _, _ => throw s!"unknown SizeExprKind `{tag}`"
 
-  private partial def parseSizeExpr (j : Json) : ParseM (Option Nat) :=
+  private partial def parseSizeExpr (j : Json) : ParseM ParsedSizeExpr :=
     parseDedup (·.sizeExprs) (fun st m => { st with sizeExprs := m }) "SizeExpr" parseSizeExprRaw j
 end
 
-private def parseSizeField (j : Json) : ParseM (Option Nat) := do
+private def parseSizeField (j : Json) (strictGlobalAlign : Bool := false) : ParseM (Option Nat) := do
   -- Rust field order: chosen, guarantee
   let chosen ← asOpt parseSizeExpr (← getField j "chosen")
   let _ ← asOpt parseSizeExpr (← getField j "guarantee")
-  return chosen.join
+  match chosen with
+  | none => return none
+  | some (.constNat n) => return some n
+  | some .alignOf => return none
+  | some (.maxWithAlignOf n) =>
+    return if strictGlobalAlign then some n else none
+  | some (.other desc) =>
+    if strictGlobalAlign then
+      throw s!"unsupported GlobalDecl.align SizeExpr `{desc}`"
+    else
+      return none
 
 private def parseOffsetExpr (j : Json) : ParseM (Option Nat) := do
   -- Rust field order: guarantee, chosen
@@ -1359,18 +1428,691 @@ private def parseTargetLayouts (j : Json) : ParseM (List (String × RawLayout)) 
 
 /-! ## Item Names & Metadata -/
 
-private partial def parseName (j : Json) : ParseM (String × String × Bool × Bool × Option String) := do
+private def canonAtom (s : String) : String :=
+  s!"[{s.length}:{s}]"
+
+private def canonList (tag : String) (items : List String) : String :=
+  canonAtom (canonAtom tag ++ String.join items)
+
+private def internCanon (s : String) : ParseM Nat := do
+  let st ← get
+  match st.canonIntern[s]? with
+  | some id => return id
+  | none =>
+    let id := st.canonIntern.size
+    modify fun st =>
+      let m := st.canonIntern
+      let st' := { st with canonIntern := {} }
+      { st' with canonIntern := m.insert s id }
+    return id
+
+private def canonDedupJson
+    (getJsons : ParseState → Std.HashMap Nat Json)
+    (getCache : ParseState → Std.HashMap Nat Nat)
+    (setCache : ParseState → Std.HashMap Nat Nat → ParseState)
+    (prefixTag : String)
+    (canonRaw : Nat → Json → ParseM String)
+    (fuel : Nat) (j : Json) : ParseM String := do
+  match fuel with
+  | 0 => throw s!"fuel exhausted while canonicalizing {prefixTag} JSON"
+  | fuel' + 1 =>
+    if let some inner := getField? j "Untagged" then
+      let s ← canonRaw fuel' inner
+      let cid ← internCanon (prefixTag ++ ":" ++ s)
+      return canonList prefixTag [canonAtom (toString cid)]
+    else if let some pair := getField? j "Value" then
+      let arr ← asArr pair
+      if h : arr.size = 2 then
+        let id ← asNat arr[0]
+        if let some cid := (getCache (← get))[id]? then
+          return canonList prefixTag [canonAtom (toString cid)]
+        let s ← canonRaw fuel' arr[1]
+        let cid ← internCanon (prefixTag ++ ":" ++ s)
+        modify fun st =>
+          let m := getCache st
+          let st' := setCache st {}
+          setCache st' (m.insert id cid)
+        return canonList prefixTag [canonAtom (toString cid)]
+      else
+        throw s!"malformed SerDedup::Value while canonicalizing {prefixTag}"
+    else if let some idJson := getField? j "Deduplicated" then
+      let id ← asNat idJson
+      if let some cid := (getCache (← get))[id]? then
+        return canonList prefixTag [canonAtom (toString cid)]
+      match (getJsons (← get))[id]? with
+      | some raw =>
+        let s ← canonRaw fuel' raw
+        let cid ← internCanon (prefixTag ++ ":" ++ s)
+        modify fun st =>
+          let m := getCache st
+          let st' := setCache st {}
+          setCache st' (m.insert id cid)
+        return canonList prefixTag [canonAtom (toString cid)]
+      | none => throw s!"missing deduplicated {prefixTag} #{id} while canonicalizing ImplElem::Ty"
+    else
+      let s ← canonRaw fuel' j
+      let cid ← internCanon (prefixTag ++ ":" ++ s)
+      return canonList prefixTag [canonAtom (toString cid)]
+
+private def canonOptJson (p : Nat → Json → ParseM String) (fuel : Nat) (j : Json) : ParseM String :=
+  if j.isNull then return canonList "Null" [] else p fuel j
+
+private def canonObjWith
+    (canonFallback : Nat → Json → ParseM String)
+    (fuel : Nat) (j : Json)
+    (override : Nat → String → Json → ParseM (Option String)) : ParseM String := do
+  match fuel with
+  | 0 => throw "fuel exhausted while canonicalizing ImplElem::Ty object"
+  | fuel' + 1 =>
+    match j with
+    | .obj m =>
+      let mut items : List String := []
+      for (k, v) in m.toList do
+        if k == "span" then continue
+        let vs ← match ← override fuel' k v with
+          | some s => pure s
+          | none => canonFallback fuel' v
+        items := items ++ [canonList "KV" [canonAtom k, vs]]
+      return canonList "Obj" items
+    | _ => canonFallback fuel' j
+
+mutual
+  private partial def canonPlainJson (fuel : Nat) (j : Json) : ParseM String := do
+    match fuel with
+    | 0 => throw "fuel exhausted while canonicalizing ImplElem::Ty"
+    | fuel' + 1 =>
+      match j with
+      | .null => return canonList "Null" []
+      | .bool b => return canonList "Bool" [canonAtom (if b then "1" else "0")]
+      | .num n => return canonList "Num" [canonAtom (Json.num n).compress]
+      | .str s => return canonList "Str" [canonAtom s]
+      | .arr xs =>
+        let items ← xs.toList.mapM (canonPlainJson fuel')
+        return canonList "Arr" items
+      | .obj m =>
+        if m.contains "Deduplicated" then
+          throw s!"unexpected Deduplicated wrapper in plain ImplElem::Ty JSON: {j.compress.take 120}"
+        let mut items : List String := []
+        for (k, v) in m.toList do
+          if k == "span" then continue
+          items := items ++ [canonList "KV" [canonAtom k, ← canonPlainJson fuel' v]]
+        return canonList "Obj" items
+
+  private partial def canonRegionJson (fuel : Nat) (j : Json) : ParseM String := do
+    match fuel with
+    | 0 => throw "fuel exhausted while canonicalizing Region"
+    | fuel' + 1 =>
+      let (tag, payload) ← parseTaggedVariant j
+      match tag, payload with
+      | "Lub", some v => return canonList "RegLub" [← canonTyJson fuel' v]
+      | "Llo", some v => return canonList "RegLlo" [← canonTyJson fuel' v]
+      | "Intersection", some v =>
+        let pair ← asArr v
+        if h : pair.size = 2 then
+          return canonList "RegInter" [← canonRegionJson fuel' pair[0], ← canonRegionJson fuel' pair[1]]
+        else
+          throw "malformed Region::Intersection while canonicalizing ImplElem::Ty"
+      | _, _ => canonPlainJson fuel' j
+
+  private partial def canonRegionArgsJson (fuel : Nat) (j : Json) : ParseM String :=
+    canonObjWith canonPlainJson fuel j fun f k v => do
+      if k == "regions" then
+        let items ← (← asArr v).toList.mapM (canonRegionJson f)
+        return some (canonList "Arr" items)
+      else return none
+
+  private partial def canonOutlivesPredJson (fuel : Nat) (j : Json) : ParseM String := do
+    match fuel with
+    | 0 => throw "fuel exhausted while canonicalizing OutlivesPred"
+    | fuel' + 1 =>
+      let pair ← asArr j
+      if h : pair.size = 2 then
+        return canonList "Arr" [← canonRegionJson fuel' pair[0], ← canonRegionJson fuel' pair[1]]
+      else
+        canonPlainJson fuel' j
+
+  private partial def canonOutlivesBinderJson (fuel : Nat) (j : Json) : ParseM String :=
+    canonObjWith canonPlainJson fuel j fun f k v => do
+      match k with
+      | "outlives" =>
+        let items ← (← asArr v).toList.mapM (canonOutlivesBinderJson f)
+        return some (canonList "Arr" items)
+      | "skip_binder" => return some (← canonOutlivesPredJson f v)
+      | _ => return none
+
+  private partial def canonGenericArgsJson (fuel : Nat) (j : Json) : ParseM String :=
+    canonObjWith canonPlainJson fuel j fun f k v => do
+      match k with
+      | "regions" =>
+        let items ← (← asArr v).toList.mapM (canonRegionJson f)
+        return some (canonList "Arr" items)
+      | "types" =>
+        let items ← (← asArr v).toList.mapM (canonTyJson f)
+        return some (canonList "Arr" items)
+      | "const_generics" =>
+        let items ← (← asArr v).toList.mapM (canonConstJson f)
+        return some (canonList "Arr" items)
+      | "trait_refs" =>
+        let items ← (← asArr v).toList.mapM (canonPolyTraitRefJson f)
+        return some (canonList "Arr" items)
+      | _ => return none
+
+  private partial def canonDeclRefJson (fuel : Nat) (j : Json) : ParseM String :=
+    canonObjWith canonPlainJson fuel j fun f k v => do
+      if k == "generics" then return some (← canonGenericArgsJson f v)
+      else return none
+
+  private partial def canonPolyDeclRefJson (fuel : Nat) (j : Json) : ParseM String :=
+    canonObjWith canonPlainJson fuel j fun f k v => do
+      match k with
+      | "outlives" =>
+        let items ← (← asArr v).toList.mapM (canonOutlivesBinderJson f)
+        return some (canonList "Arr" items)
+      | "skip_binder" => return some (← canonDeclRefJson f v)
+      | _ => return none
+
+  private partial def canonPolyTraitRefJson (fuel : Nat) (j : Json) : ParseM String :=
+    canonObjWith canonPlainJson fuel j fun f k v => do
+      match k with
+      | "outlives" =>
+        let items ← (← asArr v).toList.mapM (canonOutlivesBinderJson f)
+        return some (canonList "Arr" items)
+      | "skip_binder" => return some (← canonTraitRefJson f v)
+      | _ => return none
+
+  private partial def canonTraitTypeConstraintJson (fuel : Nat) (j : Json) : ParseM String :=
+    canonObjWith canonPlainJson fuel j fun f k v => do
+      match k with
+      | "outlives" =>
+        let items ← (← asArr v).toList.mapM (canonOutlivesBinderJson f)
+        return some (canonList "Arr" items)
+      | "skip_binder" =>
+        let sb ← canonObjWith canonPlainJson f v fun f2 ck cv => do
+          match ck with
+          | "trait_ref" => return some (← canonTraitRefJson f2 cv)
+          | "generics" => return some (← canonGenericArgsJson f2 cv)
+          | "ty" => return some (← canonTyJson f2 cv)
+          | _ => return none
+        return some sb
+      | _ => return none
+
+  private partial def canonGenericParamsJson (fuel : Nat) (j : Json) : ParseM String :=
+    canonObjWith canonPlainJson fuel j fun f k v => do
+      match k with
+      | "const_generics" =>
+        let items ← (← asArr v).toList.mapM fun cg =>
+          canonObjWith canonPlainJson f cg fun f2 ck cv => do
+            if ck == "ty" then return some (← canonTyJson f2 cv) else return none
+        return some (canonList "Arr" items)
+      | "trait_clauses" =>
+        let items ← (← asArr v).toList.mapM fun tc =>
+          canonObjWith canonPlainJson f tc fun f2 ck cv => do
+            if ck == "trait_" then return some (← canonPolyDeclRefJson f2 cv) else return none
+        return some (canonList "Arr" items)
+      | "outlives" =>
+        let items ← (← asArr v).toList.mapM (canonOutlivesBinderJson f)
+        return some (canonList "Arr" items)
+      | "trait_type_constraints" =>
+        let items ← (← asArr v).toList.mapM (canonTraitTypeConstraintJson f)
+        return some (canonList "Arr" items)
+      | _ => return none
+
+  private partial def canonBinderTyJson (fuel : Nat) (j : Json) : ParseM String :=
+    canonObjWith canonPlainJson fuel j fun f k v => do
+      match k with
+      | "params" => return some (← canonGenericParamsJson f v)
+      | "skip_binder" => return some (← canonTyJson f v)
+      | _ => return none
+
+  private partial def canonFunSigJson (fuel : Nat) (j : Json) : ParseM String :=
+    canonObjWith canonPlainJson fuel j fun f k v => do
+      match k with
+      | "inputs" =>
+        let items ← (← asArr v).toList.mapM (canonTyJson f)
+        return some (canonList "Arr" items)
+      | "output" => return some (← canonTyJson f v)
+      | _ => return none
+
+  private partial def canonPolyFunSigJson (fuel : Nat) (j : Json) : ParseM String :=
+    canonObjWith canonPlainJson fuel j fun f k v => do
+      match k with
+      | "outlives" =>
+        let items ← (← asArr v).toList.mapM (canonOutlivesBinderJson f)
+        return some (canonList "Arr" items)
+      | "skip_binder" => return some (← canonFunSigJson f v)
+      | _ => return none
+
+  private partial def canonFnIdJson (fuel : Nat) (j : Json) : ParseM String := do
+    match fuel with
+    | 0 => throw "fuel exhausted while canonicalizing FnId"
+    | fuel' + 1 =>
+      let (tag, payload) ← parseTaggedVariant j
+      match tag, payload with
+      | "Trait", some v =>
+        let arr ← asArr v
+        if h : arr.size = 2 then
+          return canonList "FnIdTrait" [← canonTraitRefJson fuel' arr[0], ← canonPlainJson fuel' arr[1]]
+        else
+          throw "malformed FnId::Trait while canonicalizing ImplElem::Ty"
+      | _, _ => canonPlainJson fuel' j
+
+  private partial def canonFnPtrJson (fuel : Nat) (j : Json) : ParseM String :=
+    canonObjWith canonPlainJson fuel j fun f k v => do
+      match k with
+      | "kind" => return some (← canonFnIdJson f v)
+      | "generics" => return some (← canonGenericArgsJson f v)
+      | _ => return none
+
+  private partial def canonPolyFnPtrJson (fuel : Nat) (j : Json) : ParseM String :=
+    canonObjWith canonPlainJson fuel j fun f k v => do
+      match k with
+      | "outlives" =>
+        let items ← (← asArr v).toList.mapM (canonOutlivesBinderJson f)
+        return some (canonList "Arr" items)
+      | "skip_binder" => return some (← canonFnPtrJson f v)
+      | _ => return none
+
+  private partial def canonTypePatternJson (fuel : Nat) (j : Json) : ParseM String := do
+    match fuel with
+    | 0 => throw "fuel exhausted while canonicalizing TypePattern"
+    | fuel' + 1 =>
+      let (tag, payload) ← parseTaggedVariant j
+      match tag, payload with
+      | "Range", some v =>
+        let arr ← asArr v
+        if h : arr.size = 2 then
+          return canonList "PatRange" [
+            ← canonOptJson canonConstJson fuel' arr[0],
+            ← canonOptJson canonConstJson fuel' arr[1]
+          ]
+        else
+          throw "malformed TypePattern::Range while canonicalizing ImplElem::Ty"
+      | "OrPattern", some v =>
+        let items ← (← asArr v).toList.mapM (canonTypePatternJson fuel')
+        return canonList "PatOr" items
+      | _, _ => canonPlainJson fuel' j
+
+  private partial def canonTyRawJson (fuel : Nat) (j : Json) : ParseM String := do
+    match fuel with
+    | 0 => throw "fuel exhausted while canonicalizing Ty"
+    | fuel' + 1 =>
+      let (tag, payload) ← parseTaggedVariant j
+      match tag, payload with
+      | "Array", some v =>
+        let arr ← asArr v
+        if h : arr.size = 3 then
+          return canonList "TyArray" [
+            ← canonTyJson fuel' arr[0],
+            ← canonConstJson fuel' arr[1],
+            ← canonOptJson canonTraitRefJson fuel' arr[2]
+          ]
+        else throw "malformed TyKind::Array while canonicalizing ImplElem::Ty"
+      | "Slice", some v =>
+        let arr ← asArr v
+        if h : arr.size = 2 then
+          return canonList "TySlice" [
+            ← canonTyJson fuel' arr[0],
+            ← canonOptJson canonTraitRefJson fuel' arr[1]
+          ]
+        else throw "malformed TyKind::Slice while canonicalizing ImplElem::Ty"
+      | "Adt", some v =>
+        return canonList "TyAdt" [← canonDeclRefJson fuel' v]
+      | "Ref", some v =>
+        let arr ← asArr v
+        if h : arr.size = 3 then
+          return canonList "TyRef" [
+            ← canonRegionJson fuel' arr[0],
+            ← canonTyJson fuel' arr[1],
+            ← canonPlainJson fuel' arr[2]
+          ]
+        else throw "malformed TyKind::Ref while canonicalizing ImplElem::Ty"
+      | "RawPtr", some v =>
+        let arr ← asArr v
+        if h : arr.size = 2 then
+          return canonList "TyRawPtr" [← canonTyJson fuel' arr[0], ← canonPlainJson fuel' arr[1]]
+        else throw "malformed TyKind::RawPtr while canonicalizing ImplElem::Ty"
+      | "FnDef", some v =>
+        return canonList "TyFnDef" [← canonPolyFnPtrJson fuel' v]
+      | "FnPtr", some v =>
+        return canonList "TyFnPtr" [← canonPolyFunSigJson fuel' v]
+      | "DynTrait", some v =>
+        let dp ← canonObjWith canonPlainJson fuel' v fun f k fv => do
+          if k == "binder" then return some (← canonBinderTyJson f fv) else return none
+        return canonList "TyDynTrait" [dp]
+      | "Pattern", some v =>
+        let arr ← asArr v
+        if h : arr.size = 2 then
+          return canonList "TyPattern" [← canonTyJson fuel' arr[0], ← canonTypePatternJson fuel' arr[1]]
+        else throw "malformed TyKind::Pattern while canonicalizing ImplElem::Ty"
+      | "TraitType", some v =>
+        let arr ← asArr v
+        if h : arr.size = 3 then
+          return canonList "TyTraitType" [
+            ← canonTraitRefJson fuel' arr[0],
+            ← canonPlainJson fuel' arr[1],
+            ← canonGenericArgsJson fuel' arr[2]
+          ]
+        else throw "malformed TyKind::TraitType while canonicalizing ImplElem::Ty"
+      | "PtrMetadata", some v =>
+        return canonList "TyPtrMetadata" [← canonTyJson fuel' v]
+      | _, _ => canonPlainJson fuel' j
+
+  private partial def canonTyJson (fuel : Nat) (j : Json) : ParseM String :=
+    canonDedupJson (·.tyJsons) (·.canonTyIds) (fun st m => { st with canonTyIds := m })
+      "Ty" canonTyRawJson fuel j
+
+  private partial def canonTraitAssocTyImplJson (fuel : Nat) (j : Json) : ParseM String :=
+    canonObjWith canonPlainJson fuel j fun f k v => do
+      match k with
+      | "value" => return some (← canonTyJson f v)
+      | "implied_trait_refs" =>
+        let items ← (← asArr v).toList.mapM (canonPolyTraitRefJson f)
+        return some (canonList "Arr" items)
+      | _ => return none
+
+  private partial def canonTraitRefKindJson (fuel : Nat) (j : Json) : ParseM String := do
+    match fuel with
+    | 0 => throw "fuel exhausted while canonicalizing TraitRefKind"
+    | fuel' + 1 =>
+      let (tag, payload) ← parseTaggedVariant j
+      match tag, payload with
+      | "TraitImpl", some v =>
+        return canonList "TRImpl" [← canonDeclRefJson fuel' v]
+      | "Clause", some v =>
+        let arr ← asArr v
+        if h : 0 < arr.size then
+          let db ← canonPlainJson fuel' arr[0]
+          let ra ← if h2 : 1 < arr.size then canonRegionArgsJson fuel' arr[1] else pure ""
+          return canonList "TRClause" [db, ra]
+        else throw "malformed TraitRefKind::Clause while canonicalizing ImplElem::Ty"
+      | "ParentClause", some v =>
+        let arr ← asArr v
+        if h : arr.size ≥ 2 then
+          let base ← canonTraitRefJson fuel' arr[0]
+          let cid ← canonPlainJson fuel' arr[1]
+          let ra ← if h2 : arr.size ≥ 3 then canonRegionArgsJson fuel' arr[2] else pure ""
+          return canonList "TRParentClause" [base, cid, ra]
+        else throw "malformed TraitRefKind::ParentClause while canonicalizing ImplElem::Ty"
+      | "ItemClause", some v =>
+        let ic ← canonObjWith canonPlainJson fuel' v fun f k fv => do
+          match k with
+          | "trait_ref" => return some (← canonTraitRefJson f fv)
+          | "generics" => return some (← canonGenericArgsJson f fv)
+          | "clause_args" => return some (← canonRegionArgsJson f fv)
+          | _ => return none
+        return canonList "TRItemClause" [ic]
+      | "BuiltinOrAuto", some v =>
+        let ba ← canonObjWith canonPlainJson fuel' v fun f k fv => do
+          match k with
+          | "parent_trait_refs" =>
+            let items ← (← asArr fv).toList.mapM (canonPolyTraitRefJson f)
+            return some (canonList "Arr" items)
+          | "types" =>
+            let items ← (← asArr fv).toList.mapM (canonOptJson (fun f2 tb => do
+              if (getField? tb "params").isSome then
+                canonObjWith canonPlainJson f2 tb fun f3 ck cv => do
+                  match ck with
+                  | "params" => return some (← canonGenericParamsJson f3 cv)
+                  | "skip_binder" => return some (← canonTraitAssocTyImplJson f3 cv)
+                  | _ => return none
+              else
+                canonTraitAssocTyImplJson f2 tb) f)
+            return some (canonList "Arr" items)
+          | "vtable" => return some (← canonOptJson canonDeclRefJson f fv)
+          | _ => return none
+        return canonList "TRBuiltinOrAuto" [ba]
+      | _, _ => canonPlainJson fuel' j
+
+  private partial def canonTraitRefRawJson (fuel : Nat) (j : Json) : ParseM String :=
+    canonObjWith canonPlainJson fuel j fun f k v => do
+      match k with
+      | "kind" => return some (← canonTraitRefKindJson f v)
+      | "trait_decl_ref" => return some (← canonDeclRefJson f v)
+      | _ => return none
+
+  private partial def canonTraitRefJson (fuel : Nat) (j : Json) : ParseM String :=
+    canonDedupJson (·.traitRefJsons) (·.canonTraitRefIds)
+      (fun st m => { st with canonTraitRefIds := m })
+      "TraitRef" canonTraitRefRawJson fuel j
+
+  private partial def canonUnsizingMetadataJson (fuel : Nat) (j : Json) : ParseM String := do
+    match fuel with
+    | 0 => throw "fuel exhausted while canonicalizing UnsizingMetadata"
+    | fuel' + 1 =>
+      let (tag, payload) ← parseTaggedVariant j
+      match tag, payload with
+      | "Length", some v => return canonList "UMLength" [← canonConstJson fuel' v]
+      | "VTable", some v =>
+        let arr ← asArr v
+        if h : arr.size = 2 then
+          return canonList "UMVTable" [← canonPolyTraitRefJson fuel' arr[0], ← canonConstJson fuel' arr[1]]
+        else throw "malformed UnsizingMetadata::VTable while canonicalizing ImplElem::Ty"
+      | "UnsizeClause", some v => return canonList "UMUnsize" [← canonTraitRefJson fuel' v]
+      | "CoerceUnsizedClause", some v => return canonList "UMCoerce" [← canonTraitRefJson fuel' v]
+      | _, _ => canonPlainJson fuel' j
+
+  private partial def canonCastKindJson (fuel : Nat) (j : Json) : ParseM String := do
+    match fuel with
+    | 0 => throw "fuel exhausted while canonicalizing CastKind"
+    | fuel' + 1 =>
+      let (tag, payload) ← parseTaggedVariant j
+      match tag, payload with
+      | "RawPtr", some v | "FnPtr", some v | "PtrWithExposedProvenance", some v
+      | "Subtype", some v | "Transmute", some v | "BoxDerefTransmute", some v =>
+        return canonList ("Cast" ++ tag) [← canonTyJson fuel' v]
+      | "Unsize", some v =>
+        let arr ← asArr v
+        if h : arr.size ≥ 1 then
+          let t ← canonTyJson fuel' arr[0]
+          let um ← if h2 : arr.size ≥ 2 then canonUnsizingMetadataJson fuel' arr[1] else pure ""
+          let p ← if h3 : arr.size ≥ 3 then canonPlainJson fuel' arr[2] else pure ""
+          return canonList "CastUnsize" [t, um, p]
+        else throw "malformed CastKind::Unsize while canonicalizing ImplElem::Ty"
+      | "Concretize", some v =>
+        if let .ok arr := v.getArr? then
+          if h : 0 < arr.size then
+            let t ← canonTyJson fuel' arr[0]
+            let p ← if h2 : arr.size ≥ 2 then canonPlainJson fuel' arr[1] else pure ""
+            return canonList "CastConcretize" [t, p]
+          else throw "malformed CastKind::Concretize while canonicalizing ImplElem::Ty"
+        else
+          return canonList "CastConcretize" [← canonTyJson fuel' v]
+      | _, some v =>
+        if isDedupWrapper v then return canonList ("Cast" ++ tag) [← canonTyJson fuel' v]
+        else canonPlainJson fuel' j
+      | _, none => canonPlainJson fuel' j
+
+  private partial def canonGlobalProvenanceJson (fuel : Nat) (j : Json) : ParseM String := do
+    match fuel with
+    | 0 => throw "fuel exhausted while canonicalizing GlobalProvenance"
+    | fuel' + 1 =>
+      let (tag, payload) ← parseTaggedVariant j
+      match tag, payload with
+      | "Global", some v => return canonList "GPGlobal" [← canonDeclRefJson fuel' v]
+      | "Function", some v =>
+        if let .ok arr := v.getArr? then
+          if h : arr.size = 2 then
+            return canonList "GPFn" [← canonFnPtrJson fuel' arr[0], ← canonTyJson fuel' arr[1]]
+          else throw "malformed GlobalProvenance::Function while canonicalizing ImplElem::Ty"
+        else
+          return canonList "GPFn" [← canonFnPtrJson fuel' v]
+      | "TypeId", some v => return canonList "GPTypeId" [← canonTyJson fuel' v]
+      | _, _ => canonPlainJson fuel' j
+
+  private partial def canonGlobalPlaceJson (fuel : Nat) (j : Json) : ParseM String :=
+    canonObjWith canonPlainJson fuel j fun f k v => do
+      match k with
+      | "ty" => return some (← canonTyJson f v)
+      | "kind" =>
+        let (tag, payload) ← parseTaggedVariant v
+        match tag, payload with
+        | "Global", some pv => return some (canonList "GPKGlobal" [← canonGlobalProvenanceJson f pv])
+        | "Value", some cv => return some (canonList "GPKValue" [← canonConstJson f cv])
+        | "Projection", some pv =>
+          let arr ← asArr pv
+          if h : arr.size = 2 then
+            let base ← canonGlobalPlaceJson f arr[0]
+            let (ptag, ppay) ← parseTaggedVariant arr[1]
+            let elem ← match ptag, ppay with
+              | "Offset", some ov =>
+                let o ← canonObjWith canonPlainJson f ov fun f2 ok ov2 => do
+                  match ok with
+                  | "ty" => return some (← canonOptJson canonTyJson f2 ov2)
+                  | "pointee_is_sized" => return some (← canonOptJson canonTraitRefJson f2 ov2)
+                  | _ => return none
+                pure (canonList "GPOffset" [o])
+              | _, _ => canonPlainJson f arr[1]
+            return some (canonList "GPKProj" [base, elem])
+          else throw "malformed GlobalPlace::Projection while canonicalizing ImplElem::Ty"
+        | _, _ => return some (← canonPlainJson f v)
+      | _ => return none
+
+  private partial def canonConstRawJson (fuel : Nat) (j : Json) : ParseM String := do
+    match fuel with
+    | 0 => throw "fuel exhausted while canonicalizing ConstantExpr"
+    | fuel' + 1 =>
+      let (kindJ, tyJ) ← match j with
+        | .arr arr =>
+          if h : arr.size = 2 then pure (arr[0], arr[1])
+          else throw "malformed array ConstantExpr while canonicalizing ImplElem::Ty"
+        | .obj _ => pure (← getField j "kind", ← getField j "ty")
+        | _ => throw "malformed ConstantExpr while canonicalizing ImplElem::Ty"
+      let (tag, payload) ← parseTaggedVariant kindJ
+      let kindCanon ← match tag, payload with
+        | "Adt", some v =>
+          let a ← asArr v
+          if h2 : a.size = 2 then
+            let vid ← canonPlainJson fuel' a[0]
+            let fs ← (← asArr a[1]).toList.mapM (canonConstJson fuel')
+            pure (canonList "CEAdt" [vid, canonList "Arr" fs])
+          else canonPlainJson fuel' kindJ
+        | "Array", some v =>
+          let es ← (← asArr v).toList.mapM (canonConstJson fuel')
+          pure (canonList "CEArray" es)
+        | "Ref", some v =>
+          let a ← asArr v
+          if h2 : a.size = 2 then
+            pure (canonList "CERef" [← canonGlobalPlaceJson fuel' a[0], ← canonOptJson canonUnsizingMetadataJson fuel' a[1]])
+          else canonPlainJson fuel' kindJ
+        | "Ptr", some v =>
+          let a ← asArr v
+          if h2 : a.size = 3 then
+            pure (canonList "CEPtr" [
+              ← canonPlainJson fuel' a[0],
+              ← canonGlobalPlaceJson fuel' a[1],
+              ← canonOptJson canonUnsizingMetadataJson fuel' a[2]
+            ])
+          else canonPlainJson fuel' kindJ
+        | "FnDef", some v => pure (canonList "CEFnDef" [← canonFnPtrJson fuel' v])
+        | "FnPtr", some v => pure (canonList "CEFnPtr" [← canonFnPtrJson fuel' v])
+        | "Cast", some v =>
+          let a ← asArr v
+          if h2 : a.size = 2 then
+            pure (canonList "CECast" [← canonConstJson fuel' a[0], ← canonCastKindJson fuel' a[1]])
+          else canonPlainJson fuel' kindJ
+        | "TypeId", some v | "SizeOf", some v | "AlignOf", some v =>
+          pure (canonList ("CE" ++ tag) [← canonTyJson fuel' v])
+        | "RawMemory", some v =>
+          let bs ← (← asArr v).toList.mapM fun bj => do
+            let (btag, bpay) ← parseTaggedVariant bj
+            match btag, bpay with
+            | "Provenance", some frag =>
+              let fr ← canonObjWith canonPlainJson fuel' frag fun f fk fv => do
+                if fk == "provenance" then return some (← canonGlobalProvenanceJson f fv) else return none
+              pure (canonList "RMProv" [fr])
+            | _, _ => canonPlainJson fuel' bj
+          pure (canonList "CERawMem" bs)
+        | "Global", some v => pure (canonList "CEGlobal" [← canonDeclRefJson fuel' v])
+        | "Call", some v =>
+          let a ← asArr v
+          if h2 : a.size = 2 then
+            let fp ← canonFnPtrJson fuel' a[0]
+            let args ← (← asArr a[1]).toList.mapM (canonConstJson fuel')
+            pure (canonList "CECall" [fp, canonList "Arr" args])
+          else canonPlainJson fuel' kindJ
+        | "TraitConst", some v =>
+          let a ← asArr v
+          if h2 : a.size ≥ 2 then
+            pure (canonList "CETraitConst" [← canonTraitRefJson fuel' a[0], ← canonPlainJson fuel' a[1]])
+          else canonPlainJson fuel' kindJ
+        | "VTableRef", some v => pure (canonList "CEVTableRef" [← canonPolyTraitRefJson fuel' v])
+        | "Discriminant", some v =>
+          let a ← asArr v
+          if h2 : a.size = 2 then
+            pure (canonList "CEDiscr" [← canonDeclRefJson fuel' a[0], ← canonPlainJson fuel' a[1]])
+          else canonPlainJson fuel' kindJ
+        | "Repeat", some v =>
+          let r ← canonObjWith canonPlainJson fuel' v fun f fk fv => do
+            match fk with
+            | "value" => return some (← canonConstJson f fv)
+            | "count" => return some (← canonConstJson f fv)
+            | "value_is_sized" => return some (← canonOptJson canonTraitRefJson f fv)
+            | _ => return none
+          pure (canonList "CERepeat" [r])
+        | "OffsetOf", some v =>
+          let a ← asArr v
+          if h2 : a.size = 3 then
+            pure (canonList "CEOffsetOf" [
+              ← canonDeclRefJson fuel' a[0],
+              ← canonPlainJson fuel' a[1],
+              ← canonPlainJson fuel' a[2]
+            ])
+          else canonPlainJson fuel' kindJ
+        | _, _ => canonPlainJson fuel' kindJ
+      let tyCanon ← canonTyJson fuel' tyJ
+      return canonList "ConstExpr" [kindCanon, tyCanon]
+
+  private partial def canonConstJson (fuel : Nat) (j : Json) : ParseM String :=
+    canonDedupJson (·.constJsons) (·.canonConstIds)
+      (fun st m => { st with canonConstIds := m })
+      "Const" canonConstRawJson fuel j
+end
+
+private inductive PathElemKind where
+  | ident (name : String)
+  | implTy
+  | implTrait
+  | closureOrCoro
+  | closureAsFn
+  | instantiation
+  | other
+  deriving BEq, Inhabited
+
+private structure ParsedPathElem where
+  kind : PathElemKind
+  pretty? : Option String
+  canon? : Option String
+  deriving Inhabited
+
+private structure ParsedName where
+  full : String
+  short : String
+  canonical : String
+  isPromoted : Bool
+  isBuiltinTuple : Bool
+  isClosureOrCoroutine : Bool
+
+private def isClosureOrCoroMethodName : String → Bool
+  | "call" | "call_mut" | "call_once"
+  | "async_call" | "async_call_mut" | "async_call_once"
+  | "poll" | "next" | "poll_next" | "resume" => true
+  | _ => false
+
+private partial def parseName (j : Json) (needCanon : Bool := true) : ParseM ParsedName := do
   let elems ← asArr j
-  let mut parts : List String := []
+  let mut entries : Array ParsedPathElem := #[]
   let mut isPromoted := false
   let mut isBuiltinTuple := false
-  let mut closureOwnerPath? : Option String := none
   for pe in elems do
     let (tag, payload) ← parseTaggedVariant pe
     match tag, payload with
     | "Ident", some v =>
       let arr ← asArr v
-      if h : 0 < arr.size then parts := parts ++ [← asStr arr[0]]
+      if h : 0 < arr.size then
+        let s ← asStr arr[0]
+        let disamb ← if h1 : 1 < arr.size then asNat arr[1] else pure 0
+        let canon := canonList "Ident" [canonAtom s, canonAtom (toString disamb)]
+        entries := entries.push { kind := .ident s, pretty? := some s, canon? := some canon }
     | "Impl", some v =>
       let (itag, ipay) ← parseTaggedVariant v
       match itag, ipay with
@@ -1378,67 +2120,128 @@ private partial def parseName (j : Json) : ParseM (String × String × Bool × B
         -- Rust Binder<Ty> field order: params, skip_binder, kind
         let _ ← parseGenericParams (← getField binder "params")
         let _ ← parseTy (← getField binder "skip_binder")
-        parts := parts ++ ["<impl>"]
+        let canon ←
+          if needCanon then
+            pure (canonList "ImplTy" [← canonBinderTyJson 256 binder])
+          else
+            pure ""
+        entries := entries.push { kind := .implTy, pretty? := some "<impl>", canon? := some canon }
       | "Trait", some tv =>
-        match tv.getNat? with
-        | .ok tid => parts := parts ++ [s!"<trait_impl#{tid}>"]
-        | .error _ =>
-          -- Charon 0.1.336: {"impl_id": TraitImplId, "impl_trait": HashConsed<Binder<TraitDeclRef>>, "is_negative": bool}
-          let implId ← asNat (← getField tv "impl_id")
-          let _ ← parseDedup (·.traitImplHeaders) (fun st m => { st with traitImplHeaders := m })
-            "TraitImplHeader"
-            (fun hb => do
-              -- Rust Binder<TraitDeclRef> field order: params, skip_binder, kind
-              let _ ← parseGenericParams (← getField hb "params")
-              let _ ← parseTraitDeclRef (← getField hb "skip_binder"))
-            (← getField tv "impl_trait")
-          let _ ← asBool (← getField tv "is_negative")
-          parts := parts ++ [s!"<trait_impl#{implId}>"]
-      | _, _ => parts := parts ++ ["<impl>"]
+        let (seg, canon) ← match tv.getNat? with
+          | .ok tid =>
+            pure (s!"<trait_impl#{tid}>", canonList "ImplTrait" [canonAtom (toString tid)])
+          | .error _ =>
+            -- Charon 0.1.336+: {"impl_id": TraitImplId, "impl_trait": HashConsed<Binder<TraitDeclRef>>, "is_negative": bool}
+            let implId ← asNat (← getField tv "impl_id")
+            let _ ← parseDedup (·.traitImplHeaders) (fun st m => { st with traitImplHeaders := m })
+              "TraitImplHeader"
+              (fun hb => do
+                -- Rust Binder<TraitDeclRef> field order: params, skip_binder, kind
+                let _ ← parseGenericParams (← getField hb "params")
+                let _ ← parseTraitDeclRef (← getField hb "skip_binder"))
+              (← getField tv "impl_trait")
+            let isNeg ← asBool (← getField tv "is_negative")
+            let c := canonList "ImplTrait" [canonAtom (toString implId), canonAtom (if isNeg then "neg" else "pos")]
+            pure (s!"<trait_impl#{implId}>", c)
+        entries := entries.push { kind := .implTrait, pretty? := some seg, canon? := some canon }
+      | _, _ =>
+        let c := canonList "ImplOther" [canonAtom itag, canonAtom (ipay.map Json.compress |>.getD "")]
+        entries := entries.push { kind := .other, pretty? := some "<impl>", canon? := some c }
     | "Builtin", some v =>
       let arr ← asArr v
       if h : 0 < arr.size then
+        let disamb ← if h1 : 1 < arr.size then asNat arr[1] else pure 0
+        let canon := canonList "Builtin" [canonAtom arr[0].compress, canonAtom (toString disamb)]
         match arr[0] with
         | .str s =>
           if s == "PromotedConst" then isPromoted := true
-          if s == "Closure" && closureOwnerPath?.isNone && !parts.isEmpty then
-            closureOwnerPath? := some (String.intercalate "::" parts)
-          parts := parts ++ [s]
+          let kind : PathElemKind :=
+            if s == "Closure" then .closureOrCoro
+            else if s == "ClosureAsFn" then .closureAsFn
+            else .other
+          entries := entries.push { kind, pretty? := some s, canon? := some canon }
         | .obj m =>
           match m.toList with
           | [("Tuple", n)] =>
-            if parts.isEmpty && n.getNat?.isOk then isBuiltinTuple := true
-            parts := parts ++ [s!"Tuple{n.compress}"]
-          | [(k, _)] => parts := parts ++ [k]
-          | _ => parts := parts ++ [arr[0].compress]
-        | _ => parts := parts ++ [arr[0].compress]
+            if entries.all (·.pretty?.isNone) && n.getNat?.isOk then isBuiltinTuple := true
+            entries := entries.push { kind := .other, pretty? := some s!"Tuple{n.compress}", canon? := some canon }
+          | [(k, _)] =>
+            let kind : PathElemKind := if k == "Coroutine" then .closureOrCoro else .other
+            entries := entries.push { kind, pretty? := some k, canon? := some canon }
+          | _ =>
+            entries := entries.push { kind := .other, pretty? := some arr[0].compress, canon? := some canon }
+        | _ =>
+          entries := entries.push { kind := .other, pretty? := some arr[0].compress, canon? := some canon }
     | "Instantiated", some binder =>
       -- Rust: Instantiated(Box<Binder<GenericArgs>>)
       isBuiltinTuple := false
       let _ ← parseGenericParams (← getField binder "params")
       let _ ← parseGenericArgs (← getField binder "skip_binder")
+      entries := entries.push { kind := .instantiation, pretty? := none, canon? := none }
     | "Monomorphized", some v =>
       isBuiltinTuple := false
       let _ ← parseGenericArgs v
-    | _, _ => parts := parts ++ [tag]
+      entries := entries.push { kind := .instantiation, pretty? := none, canon? := none }
+    | _, _ =>
+      let canon := canonList "Other" [canonAtom tag, canonAtom (payload.map Json.compress |>.getD "")]
+      entries := entries.push { kind := .other, pretty? := some tag, canon? := some canon }
+  let parts := entries.toList.filterMap (·.pretty?)
+  let canonParts := entries.toList.filterMap (·.canon?)
   if parts.length != 1 || elems.size != 1 then isBuiltinTuple := false
   let full := String.intercalate "::" parts
   let short := parts.getLast?.getD full
-  return (full, short, isPromoted, isBuiltinTuple, closureOwnerPath?)
+  let canonical := String.join canonParts
+  -- Structurally detect a trailing closure/coroutine run from the end of `entries`
+  -- (avoiding sticky flags when nested `fn`, `anon_const`, or `impl Trait` items sit inside an outer closure).
+  let mut probe := entries.size
+  while probe > 0 do
+    match entries[probe - 1]!.kind with
+    | .instantiation | .closureAsFn => probe := probe - 1
+    | _ => break
+  if probe > 0 then
+    match entries[probe - 1]!.kind with
+    | .ident m =>
+      if isClosureOrCoroMethodName m && probe ≥ 2 && entries[probe - 2]!.kind == .implTrait then
+        probe := probe - 2
+    | .implTrait =>
+      probe := probe - 1
+    | _ => pure ()
+  while probe > 0 do
+    match entries[probe - 1]!.kind with
+    | .closureAsFn | .instantiation => probe := probe - 1
+    | _ => break
+  let isClosureOrCoroutine :=
+    probe > 0 && entries[probe - 1]!.kind == .closureOrCoro
+  return { full, short, canonical, isPromoted, isBuiltinTuple, isClosureOrCoroutine }
 
 private def parseItemMeta (j : Json) : ParseM ItemMeta := do
-  -- Rust field order: name, span, source_text, attr_info, is_local, started_from, is_extern, opacity, lang_item, ...
-  let (name, shortName, isPromotedConst, isBuiltinTuple, closureOwnerPath?) ← parseName (← getField j "name")
+  -- Rust field order: name, span, source_text, attr_info, is_local, started_from, is_extern, opacity, lang_item, diagnostic_item, has_errors
+  let parsed ← parseName (← getField j "name")
   let attrInfo ← getField j "attr_info"
   let isLocal ← asBool (← getField j "is_local")
   let isExtern ← asBool (← getField j "is_extern")
   let langItem := parseLangItem (← getField j "lang_item")
+  let diagnosticItem? := (getField? j "diagnostic_item").bind parseLangItem
   let noWritable := parseAttrNoWritable attrInfo
   let rustcAlign? := parseAttrRustcAlign attrInfo
   let hasRustcAllocatorAttr := parseAttrRustcAllocator attrInfo
   let targetFeatures := parseAttrTargetFeatures attrInfo
-  return { name, shortName, langItem, isLocal, isExtern, noWritable, isPromotedConst, isBuiltinTuple,
-           rustcAlign?, hasRustcAllocatorAttr, targetFeatures, closureOwnerPath? }
+  return {
+    name := parsed.full
+    shortName := parsed.short
+    langItem
+    isLocal
+    isExtern
+    noWritable
+    isPromotedConst := parsed.isPromoted
+    isBuiltinTuple := parsed.isBuiltinTuple
+    rustcAlign?
+    hasRustcAllocatorAttr
+    targetFeatures
+    diagnosticItem?
+    canonicalName := parsed.canonical
+    isClosureOrCoroutine := parsed.isClosureOrCoroutine
+  }
 
 private def parsePtrMetadata (j : Json) : ParseM RawPtrMetadata := do
   let (tag, payload) ← parseTaggedVariant j
@@ -1479,12 +2282,20 @@ private def parseVTableField (j : Json) : ParseM String := do
     return s!"SuperTrait:{← asNat v}"
   | _, _ => return tag
 
-private def parseTypeSource (j : Json) : ParseM (List (String × Nat) × Option TraitDeclId × Bool) := do
+private def parseCoroutineInfo (j : Json) : ParseM Unit := do
+  -- Rust CoroutineInfo field order: kind (stateless), resume, trait_impl
+  let _ ← parseFunDeclRef (← getField j "resume")
+  let _ ← parseTraitImplRef (← getField j "trait_impl")
+
+private def parseTypeSource (j : Json) : ParseM (List (String × Nat) × Option TraitDeclId × Bool × Bool) := do
   let (tag, payload) ← parseTaggedVariant j
   match tag, payload with
   | "Closure", some v =>
     parseClosureInfo (← getField v "info")
-    return ([], none, true)
+    return ([], none, true, false)
+  | "Coroutine", some v =>
+    parseCoroutineInfo (← getField v "info")
+    return ([], none, false, true)
   | "VTable", some v =>
     -- Rust field order: dyn_predicate, field_map, supertrait_map
     let (vtTid, _) ← parseDynPredicate (← getField v "dyn_predicate")
@@ -1494,8 +2305,8 @@ private def parseTypeSource (j : Json) : ParseM (List (String × Nat) × Option 
       for i in [0:arr.size] do
         let key ← parseVTableField arr[i]!
         fields := fields ++ [(key, i)]
-    return (fields, vtTid, false)
-  | _, _ => return ([], none, false)
+    return (fields, vtTid, false, false)
+  | _, _ => return ([], none, false, false)
 
 private def parseFunSource (j : Json) : ParseM (Bool × Bool × Option TraitImplId × Option TraitDeclId) := do
   let (tag, payload) ← parseTaggedVariant j
@@ -1533,8 +2344,10 @@ private def parseGlobalSource (j : Json) : ParseM (Option (Ty × TraitDeclId)) :
     let _ ← parseTraitDeclRef (← getField v "trait_ref")
     return none
   | "VTableInstance", some v =>
-    -- Rust field order: self_ty, trait_ref, impl_ref (Option<TraitImplRef>)
+    -- Rust field order: self_ty, dyn_ty (Charon >= 0.1.339), trait_ref, impl_ref (Option<TraitImplRef>)
     let selfTy ← parseTy (← getField v "self_ty")
+    if let some dtJ := getField? v "dyn_ty" then
+      let _ ← parseDynPredicate dtJ
     let tr ← parseTraitDeclRef (← getField v "trait_ref")
     let _ ← asOpt parseTraitImplRef (← getField v "impl_ref")
     return some (selfTy, tr.id)
@@ -1932,8 +2745,14 @@ mutual
       return .Unsupported "DropEmptyBox"
     | "Assert", some v =>
       let data ← parseAssert (← getField v "assert")
+      let fj ← getField v "on_failure"
+      let (ftag, _) ← parseTaggedVariant fj
+      let onFailureIsUb ← match ftag with
+        | "UndefinedBehavior" => pure true
+        | "Panic" | "UnwindTerminate" => pure false
+        | other => throw s!"unknown AbortKind `{other}`"
       let onUnwind ← parseBlock (← getField v "on_unwind")
-      return .Assert data onUnwind
+      return .Assert { data with onFailureIsUb } onUnwind
     | "InlineAsm", some v =>
       -- Rust field order: asm, fallthrough, labels, on_unwind
       parseInlineAsm (← getField v "asm")
@@ -2006,8 +2825,9 @@ private def parseTypeDecl (j : Json) : ParseM TypeDecl := do
   -- Rust field order: def_id, item_meta, generics, src, kind, layout, monomorphic_layouts, ptr_metadata, marker_traits
   let id ← asNat (← getField j "def_id")
   let itemMeta ← parseItemMeta (← getField j "item_meta")
-  let generics ← parseGenericParams (← getField j "generics")
-  let (vtableFields, vtableTraitId, isClosure) ← parseTypeSource (← getField j "src")
+  let (generics, traitClauses, _) ← parseGenericParamsWithClauses (← getField j "generics")
+  let traitClauseTraitIds := traitClauses.map (·.id)
+  let (vtableFields, vtableTraitId, isClosure, isCoroutine) ← parseTypeSource (← getField j "src")
   let (ktag, kpay) ← parseTaggedVariant (← getField j "kind")
   let kind : TypeDeclKind ← match ktag, kpay with
     | "Struct", some v => pure (.Struct (← (← asArr v).toList.mapM parseFieldDecl))
@@ -2024,7 +2844,7 @@ private def parseTypeDecl (j : Json) : ParseM TypeDecl := do
     return (key, val)
   let ptrMetadata ← parsePtrMetadata (← getField j "ptr_metadata")
   let markerTraits ← asOpt parseMarkerTraits (← getField j "marker_traits")
-  return { id, itemMeta, generics, kind, layouts, monoLayouts, ptrMetadata, vtableTraitId, markerTraits, vtableFields, isClosure }
+  return { id, itemMeta, generics, kind, layouts, monoLayouts, ptrMetadata, vtableTraitId, markerTraits, vtableFields, isClosure, isCoroutine, traitClauseTraitIds }
 
 private def parseLocalDecl (j : Json) : ParseM LocalDecl := do
   -- Rust field order: index, name, span, ty, mutable, borrowck_constraints, drop_flag_for
@@ -2157,11 +2977,6 @@ private def intToBytes (isLittleEndian : Bool) (nBytes : Nat) (val : Int) : List
     some (UInt8.ofNat ((u >>> (8 * i)) &&& 0xff))
   if isLittleEndian then le else le.reverse
 
-private def optNat (j : Json) : Option Nat :=
-  match j.getNat? with
-  | .ok n => some n
-  | .error _ => j.getStr?.toOption.bind String.toNat?
-
 private def optInt (j : Json) : Option Int :=
   match j.getInt? with
   | .ok n => some n
@@ -2271,77 +3086,100 @@ private def substTySimple (tArgs : List Ty) (ty : Ty) (fuel : Nat := 16) : Ty :=
     | other => other
 
 private def tyIsWidePointee (triple : String) (typeDecls : Array (Option TypeDecl))
-    (ty : Ty) (fuel : Nat := 16) : Bool :=
+    (ty : Ty) (fuel : Nat := 16) : Option Bool :=
   match fuel with
-  | 0 => false
+  | 0 => none
   | fuel' + 1 =>
     match ty with
-    | .Slice _ | .DynTrait _ _ _ _ => true
+    | .Slice _ | .DynTrait _ _ _ _ => some true
+    | .Scalar _ | .Array _ _ | .Ref _ _ | .RawPtr _ _ | .FnDef _ | .FnPtr _ _ _
+    | .Never | .PtrMetadata _ => some false
     | .Pattern base _ => tyIsWidePointee triple typeDecls base fuel'
+    | .TypeVar _ | .TraitType _ _ _ | .Error _ => none
     | .Adt ref =>
-      if ref.builtin == some .Str then true
+      if ref.builtin == some .Str then some true
+      else if ref.builtin == some .Box || ref.builtin == some (.Tuple 0) then some false
       else match (typeDecls[ref.id]?).join with
         | some td =>
-          match td.ptrMetadata with
-          | .None => false
-          | .Length | .VTable _ => true
-          | .InheritFrom inner =>
+          match td.kind with
+          | .Alias inner =>
             tyIsWidePointee triple typeDecls (substTySimple ref.generics.types inner) fuel'
-        | none => false
-    | _ => false
+          | _ =>
+            match td.ptrMetadata with
+            | .None => some false
+            | .Length | .VTable _ => some true
+            | .InheritFrom inner =>
+              tyIsWidePointee triple typeDecls (substTySimple ref.generics.types inner) fuel'
+        | none => none
 
 private def tyJsonIsWidePointee (triple : String) (typeDecls : Array (Option TypeDecl))
-    (tys : Std.HashMap Nat Ty) (j : Json) (fuel : Nat := 16) : Bool :=
+    (tys : Std.HashMap Nat Ty) (j : Json) (fuel : Nat := 16) : Option Bool :=
   match fuel with
-  | 0 => false
+  | 0 => none
   | fuel' + 1 =>
     match unwrapTyOrJson tys j with
     | some (.inl ty) => tyIsWidePointee triple typeDecls ty fuel'
     | some (.inr raw) =>
       match optTagged raw with
-      | some ("Slice", _) | some ("DynTrait", _) => true
+      | some ("Slice", _) | some ("DynTrait", _) => some true
+      | some ("Scalar", _) | some ("Literal", _) | some ("Array", _)
+      | some ("Ref", _) | some ("RawPtr", _) | some ("FnDef", _)
+      | some ("FnPtr", _) | some ("Never", _) | some ("PtrMetadata", _) => some false
       | some ("Pattern", some v) =>
         match v.getArr?.toOption.bind (fun a => a[0]?) with
         | some baseJ => tyJsonIsWidePointee triple typeDecls tys baseJ fuel'
-        | none => false
+        | none => none
       | some ("Adt", some v) =>
         let isStr := match getField? v "builtin" with
           | some (.str "Str") => true
           | _ => false
-        if isStr then true
+        let isBox := match getField? v "builtin" with
+          | some (.str "Box") => true
+          | _ => false
+        let isUnitTuple := match getField? v "builtin" with
+          | some (.obj m) => m.toList == [("Tuple", .num 0)]
+          | some (.str "Tuple") =>
+            match (getField? v "generics").bind (fun g => getField? g "types") with
+            | some (.arr arr) => arr.isEmpty
+            | _ => false
+          | _ => false
+        if isStr then some true
+        else if isBox || isUnitTuple then some false
         else match (getField? v "id").bind optNat |>.bind (fun id => (typeDecls[id]?).join) with
           | some td =>
-            match findAdtLayout? td triple with
-            | some lay => lay.size.isNone
-            | none =>
-              match td.kind with
-              | .Struct fs =>
-                match fs.getLast? with
-                | some last => tyIsWidePointee triple typeDecls last.ty fuel'
-                | none => false
-              | .Alias inner => tyIsWidePointee triple typeDecls inner fuel'
-              | _ => false
-          | none => false
-      | _ => false
-    | none => false
+            let zeroGens := td.generics.numTypes == 0 && td.generics.numConsts == 0 &&
+              td.generics.numTraitClauses == 0
+            match td.kind with
+            | .Alias inner =>
+              if zeroGens then tyIsWidePointee triple typeDecls inner fuel' else none
+            | _ =>
+              match td.ptrMetadata with
+              | .None => some false
+              | .Length | .VTable _ => some true
+              | .InheritFrom inner =>
+                if zeroGens then tyIsWidePointee triple typeDecls inner fuel' else none
+          | none => none
+      | _ => none
+    | none => none
 
 private def tyJsonPtrIsWide (triple : String) (typeDecls : Array (Option TypeDecl))
-    (tys : Std.HashMap Nat Ty) (j : Json) : Bool :=
-  match unwrapTyOrJson tys j with
-  | some (.inl (.Ref pt _)) | some (.inl (.RawPtr pt _)) =>
+    (tys : Std.HashMap Nat Ty) (j : Json) : Option Bool := do
+  match ← unwrapTyOrJson tys j with
+  | .inl (.Ref pt _) | .inl (.RawPtr pt _) =>
     tyIsWidePointee triple typeDecls pt
-  | some (.inr raw) =>
-    match optTagged raw with
-    | some ("Ref", some v) =>
-      match v.getArr?.toOption.bind (fun a => a[1]?) with
-      | some ptJ => tyJsonIsWidePointee triple typeDecls tys ptJ
-      | none => false
-    | some ("RawPtr", some v) =>
-      match v.getArr?.toOption.bind (fun a => a[0]?) with
-      | some ptJ => tyJsonIsWidePointee triple typeDecls tys ptJ
-      | none => false
-    | _ => false
-  | _ => false
+  | .inl _ => none
+  | .inr raw =>
+    let (tag, payload) ← optTagged raw
+    match tag, payload with
+    | "Ref", some v =>
+      let arr ← v.getArr?.toOption
+      let ptJ ← arr[1]?
+      tyJsonIsWidePointee triple typeDecls tys ptJ
+    | "RawPtr", some v =>
+      let arr ← v.getArr?.toOption
+      let ptJ ← arr[0]?
+      tyJsonIsWidePointee triple typeDecls tys ptJ
+    | _, _ => none
 
 private def scalarJsonByteSize? (ptrSize : Nat) (j : Json) : Option Nat := do
   let (tag, payload) ← optTagged j
@@ -2374,7 +3212,8 @@ private def tyByteSize? (ptrSize : Nat) (triple : String) (typeDecls : Array (Op
     | .FnDef _ | .Never => some 0
     | .FnPtr _ _ _ => some ptrSize
     | .Ref pt _ | .RawPtr pt _ =>
-      some (if tyIsWidePointee triple typeDecls pt fuel' then 2 * ptrSize else ptrSize)
+      (tyIsWidePointee triple typeDecls pt fuel').map fun isWide =>
+        if isWide then 2 * ptrSize else ptrSize
     | .Pattern base _ => tyByteSize? ptrSize triple typeDecls base fuel'
     | .Array elem len => do
       let esz ← tyByteSize? ptrSize triple typeDecls elem fuel'
@@ -2411,11 +3250,13 @@ private def tyJsonByteSize? (ptrSize : Nat) (triple : String) (typeDecls : Array
       | "Ref", some v =>
         let arr ← v.getArr?.toOption
         let ptJ ← arr[1]?
-        some (if tyJsonIsWidePointee triple typeDecls tys ptJ fuel' then 2 * ptrSize else ptrSize)
+        let isWide ← tyJsonIsWidePointee triple typeDecls tys ptJ fuel'
+        some (if isWide then 2 * ptrSize else ptrSize)
       | "RawPtr", some v =>
         let arr ← v.getArr?.toOption
         let ptJ ← arr[0]?
-        some (if tyJsonIsWidePointee triple typeDecls tys ptJ fuel' then 2 * ptrSize else ptrSize)
+        let isWide ← tyJsonIsWidePointee triple typeDecls tys ptJ fuel'
+        some (if isWide then 2 * ptrSize else ptrSize)
       | "Pattern", some v =>
         let arr ← v.getArr?.toOption
         tyJsonByteSize? ptrSize triple typeDecls tys constJsons (← arr[0]?) fuel'
@@ -2634,7 +3475,8 @@ private def serializeConstBytes? (ptrSize : Nat) (isLittleEndian : Bool) (triple
           let thinBytes : List (Option UInt8) := List.replicate ptrSize none
           let reloc : GlobalReloc := { offset := 0, globalId := gid, targetOffset }
           if rarr[1].isNull then
-            if tyJsonPtrIsWide triple typeDecls tys tyJ then
+            let isWide ← tyJsonPtrIsWide triple typeDecls tys tyJ
+            if isWide then
               match subLen? with
               | some n => some (thinBytes ++ intToBytes isLittleEndian ptrSize (Int.ofNat n), [reloc])
               | none => none
@@ -2652,7 +3494,8 @@ private def serializeConstBytes? (ptrSize : Nat) (isLittleEndian : Bool) (triple
           let thinBytes : List (Option UInt8) := List.replicate ptrSize none
           let reloc : GlobalReloc := { offset := 0, globalId := gid, targetOffset }
           if parr[2].isNull then
-            if tyJsonPtrIsWide triple typeDecls tys tyJ then
+            let isWide ← tyJsonPtrIsWide triple typeDecls tys tyJ
+            if isWide then
               match subLen? with
               | some n => some (thinBytes ++ intToBytes isLittleEndian ptrSize (Int.ofNat n), [reloc])
               | none => none
@@ -2670,7 +3513,8 @@ private def serializeConstBytes? (ptrSize : Nat) (isLittleEndian : Bool) (triple
           match ctag, cpay with
           | "RawPtr", some targetTyJ =>
             let (ibs, irels) ← serializeConstBytes? ptrSize isLittleEndian triple typeDecls tys constJsons carr[0] fuel'
-            if ibs.length == 2 * ptrSize && !tyJsonPtrIsWide triple typeDecls tys targetTyJ then
+            let targetIsWide ← tyJsonPtrIsWide triple typeDecls tys targetTyJ
+            if ibs.length == 2 * ptrSize && !targetIsWide then
               some (ibs.take ptrSize, irels.filter fun r => r.offset + ptrSize ≤ ptrSize)
             else
               some (ibs, irels)
@@ -2798,7 +3642,12 @@ private def parseGlobalDecl (ptrSize : Nat) (isLittleEndian : Bool) (triple : St
   let generics ← parseGenericParams (← getField j "generics")
   let ty ← parseTy (← getField j "ty")
   let declSize ← parseSizeField (← getField j "size")
-  let alignRaw ← parseSizeField (← getField j "align")
+  let alignRaw ← match getField? j "align" with
+    | some aj =>
+      match ← asOpt (fun v => parseSizeField v (strictGlobalAlign := true)) aj with
+      | some opt => pure opt
+      | none => pure none
+    | none => pure none
   let align := match alignRaw, itemMeta.rustcAlign? with
     | some a, some b => some (max a b)
     | a, b => a <|> b
@@ -2886,7 +3735,7 @@ private def parseTraitDecl (typeDecls : Array (Option TypeDecl)) (j : Json) : Pa
     let (irTag, irPay) ← parseTaggedVariant ir
     if irTag == "Restricted" then
       if let some nm := irPay then
-        let _ ← parseName nm
+        let _ ← parseName nm (needCanon := false)
   let traitGen ← parseGenericParams (← getField j "generics")
   let mut impliedSelfClauses : List (Nat × TraitDeclId) := []
   let icArr ← asArr (← getField j "implied_clauses")
@@ -2995,7 +3844,9 @@ private partial def checkJsonTyRegionsUnconstrained (tyJsons : Std.HashMap Nat J
       | some (.arr arr) => if h : arr.size = 2 then some arr[1] else none
       | _ => match getField? j "Deduplicated" with
         | some idJ => (optNat idJ).bind (fun id => tyJsons.get? id)
-        | none => some j
+        | none => match getField? j "Untagged" with
+          | some inner => some inner
+          | none => some j
     let (tag, payload) ← optTagged raw
     match tag, payload with
     | "Adt", some v =>
@@ -3016,12 +3867,12 @@ private partial def checkJsonTyRegionsUnconstrained (tyJsons : Std.HashMap Nat J
         let s1 ← checkJsonRegionUnconstrained arr[0] seen
         checkJsonTyRegionsUnconstrained tyJsons arr[1] s1 fuel'
       else none
-    | "RawPtr", some v | "Array", some v | "Pattern", some v =>
+    | "RawPtr", some v | "Array", some v | "Slice", some v | "Pattern", some v =>
       let arr ← v.getArr?.toOption
       if h : 0 < arr.size then
         checkJsonTyRegionsUnconstrained tyJsons arr[0] seen fuel'
       else none
-    | "Slice", some v | "PtrMetadata", some v =>
+    | "PtrMetadata", some v =>
       checkJsonTyRegionsUnconstrained tyJsons v seen fuel'
     | "Scalar", _ | "Never", _ | "TypeVar", _ => some seen
     | _, _ => none
@@ -3146,22 +3997,26 @@ private def parseTargetInfo (j : Json) : ParseM TargetInfo := do
     cEnumSmallestBytes, primitiveAlignments
   }
 
+/-- Supported Charon crate versions matching this LLBC JSON importer. -/
+def supportedCharonVersions : List String := ["0.1.340"]
+
 /-- Expected Charon crate version matching this LLBC JSON importer. -/
-def expectedCharonVersion : String := "0.1.336"
+def expectedCharonVersion : String := "0.1.340"
 
 /-- Non-fatal import warnings for a parsed Charon `.llbc` `Crate`
     (`has_errors = true` or missing/mismatched `charon_version`). -/
 def Crate.importWarnings (krate : Crate)
-    (expectedVersion : String := expectedCharonVersion) : List String :=
+    (supportedVersions : List String := supportedCharonVersions) : List String :=
+  let expectedDesc := String.intercalate " or " supportedVersions
   let wErrors :=
     if krate.hasErrors then
       [s!"LLBC crate `{krate.crateName}` was extracted by Charon with `has_errors = true`; some items may be incomplete or skipped"]
     else []
   let wVersion :=
     if krate.charonVersion.isEmpty then
-      [s!"LLBC crate `{krate.crateName}` is missing `charon_version` (expected `{expectedVersion}`)"]
-    else if krate.charonVersion != expectedVersion then
-      [s!"LLBC crate `{krate.crateName}` has `charon_version = {krate.charonVersion}` (expected `{expectedVersion}`)"]
+      [s!"LLBC crate `{krate.crateName}` is missing `charon_version` (expected {expectedDesc})"]
+    else if !supportedVersions.contains krate.charonVersion then
+      [s!"LLBC crate `{krate.crateName}` has `charon_version = {krate.charonVersion}` (expected {expectedDesc})"]
     else []
   wErrors ++ wVersion
 
@@ -3197,20 +4052,7 @@ def parseLlbcJson (root : Json) : Except String Crate := do
       if let some imJ := getField? tdJ "item_meta" then
         let isOwnedBoxLang :=
           (getField? imJ "lang_item").bind parseLangItem == some "OwnedBox"
-        let isForeign :=
-          (getField? imJ "is_local").bind (fun bj => bj.getBool?.toOption) == some false
-        let isAllocBoxName :=
-          isForeign &&
-          match (getField? imJ "name").bind (fun nj => nj.getArr?.toOption) with
-          | some elems =>
-            let idents := elems.toList.filterMap fun ej =>
-              match optTagged ej with
-              | some ("Ident", some payload) =>
-                (payload.getArr?.toOption).bind fun a => a[0]?.bind (·.getStr?.toOption)
-              | _ => none
-            idents == ["alloc", "boxed", "Box"]
-          | none => false
-        if isOwnedBoxLang || isAllocBoxName then
+        if isOwnedBoxLang then
           if let some tid := (getField? tdJ "def_id").bind optNat then
             boxIds := boxIds.insert tid
     modify fun st => { st with boxAdtIds := boxIds }
@@ -3219,10 +4061,10 @@ def parseLlbcJson (root : Json) : Except String Crate := do
     -- Rust serialization order before `type_decls`.
     if let some itemNames := getField? translated "item_names" then
       for entry in (← asArr itemNames) do
-        let _ ← parseName (← getField entry "value")
+        let _ ← parseName (← getField entry "value") (needCanon := false)
     if let some shortNames := getField? translated "short_names" then
       for entry in (← asArr shortNames) do
-        let _ ← parseName (← getField entry "value")
+        let _ ← parseName (← getField entry "value") (needCanon := false)
     let typeDecls ← (← asArr (← getField translated "type_decls")).mapM (asOpt parseTypeDecl)
     let funDecls ← (← asArr (← getField translated "fun_decls")).mapM (asOpt parseFunDecl)
     let rawGlobalDecls ← (← asArr (← getField translated "global_decls")).mapM
@@ -3230,11 +4072,9 @@ def parseLlbcJson (root : Json) : Except String Crate := do
     let globalDecls := pruneBrokenSynthGlobals rawGlobalDecls
     let traitDecls ← (← asArr (← getField translated "trait_decls")).mapM (asOpt (parseTraitDecl typeDecls))
     let traitImpls ← (← asArr (← getField translated "trait_impls")).mapM (asOpt parseTraitImpl)
-    let isTraitMarker (tid : TraitDeclId) (langName coreName stdName : String) : Bool :=
+    let isTraitMarker (tid : TraitDeclId) (langName : String) : Bool :=
       match (traitDecls[tid]?).join with
-      | some td =>
-        td.itemMeta.langItem == some langName ||
-        (!td.itemMeta.isLocal && (td.itemMeta.name == coreName || td.itemMeta.name == stdName))
+      | some td => td.itemMeta.langItem == some langName
       | none => false
     let mut customUnpinImpls : List TraitImpl := []
     let mut customUnsafeUnpinImpls : List TraitImpl := []
@@ -3242,18 +4082,26 @@ def parseLlbcJson (root : Json) : Except String Crate := do
     for tiOpt in traitImpls do
       let some timpl := tiOpt | continue
       if timpl.isBuiltin then continue
-      if isTraitMarker timpl.traitId "Unpin" "core::marker::Unpin" "std::marker::Unpin" then
+      if isTraitMarker timpl.traitId "Unpin" then
         customUnpinImpls := timpl :: customUnpinImpls
-      else if isTraitMarker timpl.traitId "UnsafeUnpin" "core::marker::UnsafeUnpin" "std::marker::UnsafeUnpin" then
+      else if isTraitMarker timpl.traitId "UnsafeUnpin" then
         customUnsafeUnpinImpls := timpl :: customUnsafeUnpinImpls
-      else if isTraitMarker timpl.traitId "Freeze" "core::marker::Freeze" "std::marker::Freeze" then
+      else if isTraitMarker timpl.traitId "Freeze" then
         customFreezeImpls := timpl :: customFreezeImpls
-    if let some epJ := getField? translated "entry_point" then
-      let _ ← asOpt parseFunDeclRef epJ
+    let (hasEntryPointField, entryPoint?) ← match getField? translated "entry_point" with
+      | some epJ =>
+        match ← asOpt parseFunDeclRef epJ with
+        | some (fid, g) =>
+          if !g.types.isEmpty || !g.constGenerics.isEmpty || !g.traitRefs.isEmpty then
+            throw s!"out-of-scope: non-unit-main: entry_point FunDecl #{fid} carries generic arguments"
+          pure (true, some fid)
+        | none => pure (true, none)
+      | none => pure (false, none)
     return {
       crateName, charonVersion, hasErrors, runtimeChecks,
       targets, typeDecls, funDecls, globalDecls, traitDecls, traitImpls,
-      customUnpinImpls, customUnsafeUnpinImpls, customFreezeImpls
+      customUnpinImpls, customUnsafeUnpinImpls, customFreezeImpls,
+      hasEntryPointField, entryPoint?
     }
   let (krate, _) ← action.run {}
   return krate

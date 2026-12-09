@@ -88,7 +88,7 @@ theorem HasHoleTrace_no_last_downcast {κ : InstCtx T GF pc sem}
     ∀ d : Int, hole.getLast? ≠ some (.downcast d) := by
   induction ht with
   | nil => intro d; simp
-  | typeVar _ _ _ _ _ _ _ ih => exact ih
+  | typeVar _ _ _ _ _ _ _ _ ih => exact ih
   | adtAlias _ _ _ _ _ _ _ _ _ _ _ ih => exact ih
   | field _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ ih =>
     exact getLast?_cons_ne_downcast _ _ (fun _ h => by cases h) ih
@@ -126,8 +126,8 @@ theorem HasHoleTrace_setHole_disjoint {κ : InstCtx T GF pc sem}
     HasHoleTrace κ addrs t p v' h1 t1 p1 v1 := by
   induction ht1 generalizing h2 v' with
   | nil => cases hdisj
-  | typeVar h1 h2_rl h3_tr h4 h5 h6 _ ih =>
-    exact .typeVar h1 h2_rl h3_tr h4 h5 h6 (ih hdisj hset)
+  | typeVar h1 h2_rl h3_tr h4 h5 h6 h7 _ ih =>
+    exact .typeVar h1 h2_rl h3_tr h4 h5 h6 h7 (ih hdisj hset)
   | adtAlias h1 h2_rl h3_tr h4 h5 h6 h7 h8 h9 h10 _ ih =>
     exact .adtAlias h1 h2_rl h3_tr h4 h5 h6 h7 h8 h9 h10 (ih hdisj hset)
   | @field addrs id tyApps cArgs trArgs rty rTys rTrs declId tArgs cArgs' trArgs' adt fields
@@ -402,21 +402,34 @@ private theorem except_bind_ok_reorg {ε α β : Type} {x : Except ε α} {f : �
   | error e => simp [hx, bind, Except.bind] at h
   | ok a => simp [hx, bind, Except.bind] at h; exact ⟨a, rfl, h⟩
 
-private theorem resolve?_poly_parts (κ : InstCtx T GF pc sem)
-    {id : PolyTyId} {tyApps : List TyApp} {cArgs : List Int} {trArgs : List (TraitArg TyApp)}
-    {allowPo : Bool} {rty : ResolvedTy}
-    (hres : TyApp.resolve? T pc κ (.poly id tyApps cArgs trArgs) allowPo 64 = .ok rty) :
+private theorem resolve?_polyWith_parts (κ : InstCtx T GF pc sem)
+    {nst : Bool} {id : PolyTyId} {tyApps : List TyApp} {cArgs : List Int}
+    {trArgs : List (TraitArg TyApp)} {allowPo : Bool} {rty : ResolvedTy}
+    (hres : TyApp.resolve? T pc κ (TyApp.polyWith nst id tyApps cArgs trArgs) allowPo 64 = .ok rty) :
     ∃ (rTys : List ResolvedTy) (rTrs : List ResolvedTraitRef) (pty : PolyTyDef),
       TyApp.resolveList? T pc κ tyApps true 64 = .ok rTys ∧
       TyApp.resolveTraitArgs? T pc κ trArgs = .ok rTrs ∧
       getPolyTy? pc.bundle id = .ok pty := by
-  unfold TyApp.resolve? at hres
+  rw [TyApp.resolve?_polyWith pc κ nst id tyApps cArgs trArgs allowPo 64] at hres
   obtain ⟨rTys, hrl, hrest⟩ := except_bind_ok_reorg hres
   obtain ⟨rTrs, htrs, hpoly⟩ := except_bind_ok_reorg hrest
   unfold MiniRust.Poly.resolvePoly? at hpoly
   dsimp only at hpoly
   obtain ⟨pty, hgp, _⟩ := except_bind_ok_reorg hpoly
   exact ⟨rTys, rTrs, pty, hrl, htrs, hgp⟩
+
+private theorem evalOwnPlacePoly_loanMut_to_addr (κ : InstCtx T GF pc sem)
+    (nst : Bool) (id : PolyTyId) (tyApps : List TyApp) (cArgs : List Int)
+    (trArgs : List (TraitArg TyApp)) (γt : LLBCThreadId) (p : MrPlace) (ℓ : Loan) :
+    evalOwnPlacePoly κ (evalTyAppPreds κ) nst id tyApps cArgs trArgs γt p (.loanMut ℓ) 64 ⊢@{IProp GF}
+      ℓ ↦addr p := by
+  unfold evalOwnPlacePoly
+  cases TyApp.resolve? T pc κ (TyApp.polyWith nst id tyApps cArgs trArgs) false 64 <;>
+  cases TyApp.resolveList? T pc κ tyApps true 64 <;>
+  cases TyApp.resolveTraitArgs? T pc κ trArgs <;>
+  cases getPolyTy? pc.bundle id <;>
+  try (iintro %h; cases h)
+  exact BIBase.Entails.rfl
 
 theorem evalTyAppPreds_ownPlace_loanMut_to_addr (κ : InstCtx T GF pc sem)
     (t : TyApp) (γt : LLBCThreadId) (p : MrPlace) (ℓ : Loan) :
@@ -433,18 +446,26 @@ theorem evalTyAppPreds_ownPlace_loanMut_to_addr (κ : InstCtx T GF pc sem)
     cases κ.traitArgs[c]?.bind (·.assocSem a) with
     | none => iintro %h; cases h
     | some I => exact (I.ownPlace_loanMut γt p ℓ).mp
-  | stripTrees inner =>
-    unfold evalOwnPlace
-    rw [← evalTyAppPreds_ownPlace]
-    exact evalTyAppPreds_ownPlace_loanMut_to_addr κ inner γt p ℓ
+  | polyNoTrees id tyApps cArgs trArgs =>
+    rw [evalOwnPlace_polyNoTrees]
+    exact evalOwnPlacePoly_loanMut_to_addr κ false id tyApps cArgs trArgs γt p ℓ
   | poly id tyApps cArgs trArgs =>
-    unfold evalOwnPlace
-    cases TyApp.resolve? T pc κ (.poly id tyApps cArgs trArgs) false 64 <;>
-    cases TyApp.resolveList? T pc κ tyApps true 64 <;>
-    cases TyApp.resolveTraitArgs? T pc κ trArgs <;>
-    cases getPolyTy? pc.bundle id <;>
-    try (iintro %h; cases h)
-    exact BIBase.Entails.rfl
+    rw [evalOwnPlace_poly]
+    exact evalOwnPlacePoly_loanMut_to_addr κ true id tyApps cArgs trArgs γt p ℓ
+
+private theorem evalOwnPlacePoly_loanShr_to_addr (κ : InstCtx T GF pc sem)
+    (nst : Bool) (id : PolyTyId) (tyApps : List TyApp) (cArgs : List Int)
+    (trArgs : List (TraitArg TyApp)) (γt : LLBCThreadId) (p : MrPlace)
+    (ℓ : Loan) (snap : LLBCVal) :
+    evalOwnPlacePoly κ (evalTyAppPreds κ) nst id tyApps cArgs trArgs γt p (.loanShr ℓ snap) 64 ⊢@{IProp GF}
+      ℓ ↦addr p := by
+  unfold evalOwnPlacePoly
+  cases TyApp.resolve? T pc κ (TyApp.polyWith nst id tyApps cArgs trArgs) false 64 <;>
+  cases TyApp.resolveList? T pc κ tyApps true 64 <;>
+  cases TyApp.resolveTraitArgs? T pc κ trArgs <;>
+  cases getPolyTy? pc.bundle id <;>
+  try (iintro %h; cases h)
+  exact BIBase.Entails.rfl
 
 theorem evalTyAppPreds_ownPlace_loanShr_to_addr (κ : InstCtx T GF pc sem)
     (t : TyApp) (γt : LLBCThreadId) (p : MrPlace) (ℓ : Loan) (snap : LLBCVal) :
@@ -461,18 +482,25 @@ theorem evalTyAppPreds_ownPlace_loanShr_to_addr (κ : InstCtx T GF pc sem)
     cases κ.traitArgs[c]?.bind (·.assocSem a) with
     | none => iintro %h; cases h
     | some I => exact (I.ownPlace_loanShr γt p ℓ snap).mp
-  | stripTrees inner =>
-    unfold evalOwnPlace
-    rw [← evalTyAppPreds_ownPlace]
-    exact evalTyAppPreds_ownPlace_loanShr_to_addr κ inner γt p ℓ snap
+  | polyNoTrees id tyApps cArgs trArgs =>
+    rw [evalOwnPlace_polyNoTrees]
+    exact evalOwnPlacePoly_loanShr_to_addr κ false id tyApps cArgs trArgs γt p ℓ snap
   | poly id tyApps cArgs trArgs =>
-    unfold evalOwnPlace
-    cases TyApp.resolve? T pc κ (.poly id tyApps cArgs trArgs) false 64 <;>
-    cases TyApp.resolveList? T pc κ tyApps true 64 <;>
-    cases TyApp.resolveTraitArgs? T pc κ trArgs <;>
-    cases getPolyTy? pc.bundle id <;>
-    try (iintro %h; cases h)
-    exact BIBase.Entails.rfl
+    rw [evalOwnPlace_poly]
+    exact evalOwnPlacePoly_loanShr_to_addr κ true id tyApps cArgs trArgs γt p ℓ snap
+
+private theorem evalOwnPlacePoly_loanShr_swap (κ : InstCtx T GF pc sem)
+    (nst : Bool) (id : PolyTyId) (tyApps : List TyApp) (cArgs : List Int)
+    (trArgs : List (TraitArg TyApp)) (γt : LLBCThreadId) (p : MrPlace)
+    (ℓ : Loan) (snap snap' : LLBCVal) :
+    evalOwnPlacePoly κ (evalTyAppPreds κ) nst id tyApps cArgs trArgs γt p (.loanShr ℓ snap) 64 ⊢@{IProp GF}
+      evalOwnPlacePoly κ (evalTyAppPreds κ) nst id tyApps cArgs trArgs γt p (.loanShr ℓ snap') 64 := by
+  unfold evalOwnPlacePoly
+  cases TyApp.resolve? T pc κ (TyApp.polyWith nst id tyApps cArgs trArgs) false 64 <;>
+  cases TyApp.resolveList? T pc κ tyApps true 64 <;>
+  cases TyApp.resolveTraitArgs? T pc κ trArgs <;>
+  cases getPolyTy? pc.bundle id <;>
+  exact BIBase.Entails.rfl
 
 theorem evalTyAppPreds_ownPlace_loanShr_swap (κ : InstCtx T GF pc sem)
     (t : TyApp) (γt : LLBCThreadId) (p : MrPlace) (ℓ : Loan) (snap snap' : LLBCVal) :
@@ -498,17 +526,25 @@ theorem evalTyAppPreds_ownPlace_loanShr_swap (κ : InstCtx T GF pc sem)
       iapply (I.ownPlace_loanShr γt p ℓ snap').mpr
       iapply (I.ownPlace_loanShr γt p ℓ snap).mp
       iexact H
-  | stripTrees inner =>
-    unfold evalOwnPlace
-    rw [← evalTyAppPreds_ownPlace, ← evalTyAppPreds_ownPlace]
-    exact evalTyAppPreds_ownPlace_loanShr_swap κ inner γt p ℓ snap snap'
+  | polyNoTrees id tyApps cArgs trArgs =>
+    rw [evalOwnPlace_polyNoTrees, evalOwnPlace_polyNoTrees]
+    exact evalOwnPlacePoly_loanShr_swap κ false id tyApps cArgs trArgs γt p ℓ snap snap'
   | poly id tyApps cArgs trArgs =>
-    unfold evalOwnPlace
-    cases TyApp.resolve? T pc κ (.poly id tyApps cArgs trArgs) false 64 <;>
-    cases TyApp.resolveList? T pc κ tyApps true 64 <;>
-    cases TyApp.resolveTraitArgs? T pc κ trArgs <;>
-    cases getPolyTy? pc.bundle id <;>
-    exact BIBase.Entails.rfl
+    rw [evalOwnPlace_poly, evalOwnPlace_poly]
+    exact evalOwnPlacePoly_loanShr_swap κ true id tyApps cArgs trArgs γt p ℓ snap snap'
+
+private theorem evalOwnPlacePoly_loanShr_to_loanMut (κ : InstCtx T GF pc sem)
+    (nst : Bool) (id : PolyTyId) (tyApps : List TyApp) (cArgs : List Int)
+    (trArgs : List (TraitArg TyApp)) (γt : LLBCThreadId) (p : MrPlace)
+    (ℓ : Loan) (snap : LLBCVal) :
+    evalOwnPlacePoly κ (evalTyAppPreds κ) nst id tyApps cArgs trArgs γt p (.loanShr ℓ snap) 64 ⊢@{IProp GF}
+      evalOwnPlacePoly κ (evalTyAppPreds κ) nst id tyApps cArgs trArgs γt p (.loanMut ℓ) 64 := by
+  unfold evalOwnPlacePoly
+  cases TyApp.resolve? T pc κ (TyApp.polyWith nst id tyApps cArgs trArgs) false 64 <;>
+  cases TyApp.resolveList? T pc κ tyApps true 64 <;>
+  cases TyApp.resolveTraitArgs? T pc κ trArgs <;>
+  cases getPolyTy? pc.bundle id <;>
+  exact BIBase.Entails.rfl
 
 theorem evalTyAppPreds_ownPlace_loanShr_to_loanMut (κ : InstCtx T GF pc sem)
     (t : TyApp) (γt : LLBCThreadId) (p : MrPlace) (ℓ : Loan) (snap : LLBCVal) :
@@ -534,17 +570,38 @@ theorem evalTyAppPreds_ownPlace_loanShr_to_loanMut (κ : InstCtx T GF pc sem)
       iapply (I.ownPlace_loanMut γt p ℓ).mpr
       iapply (I.ownPlace_loanShr γt p ℓ snap).mp
       iexact H
-  | stripTrees inner =>
-    unfold evalOwnPlace
-    rw [← evalTyAppPreds_ownPlace, ← evalTyAppPreds_ownPlace]
-    exact evalTyAppPreds_ownPlace_loanShr_to_loanMut κ inner γt p ℓ snap
+  | polyNoTrees id tyApps cArgs trArgs =>
+    rw [evalOwnPlace_polyNoTrees, evalOwnPlace_polyNoTrees]
+    exact evalOwnPlacePoly_loanShr_to_loanMut κ false id tyApps cArgs trArgs γt p ℓ snap
   | poly id tyApps cArgs trArgs =>
-    unfold evalOwnPlace
-    cases TyApp.resolve? T pc κ (.poly id tyApps cArgs trArgs) false 64 <;>
-    cases TyApp.resolveList? T pc κ tyApps true 64 <;>
-    cases TyApp.resolveTraitArgs? T pc κ trArgs <;>
-    cases getPolyTy? pc.bundle id <;>
-    exact BIBase.Entails.rfl
+    rw [evalOwnPlace_poly, evalOwnPlace_poly]
+    exact evalOwnPlacePoly_loanShr_to_loanMut κ true id tyApps cArgs trArgs γt p ℓ snap
+
+private theorem evalOwnPlacePoly_fork_loanMut (κ : InstCtx T GF pc sem)
+    (nst : Bool) (id : PolyTyId) (tyApps : List TyApp) (cArgs : List Int)
+    (trArgs : List (TraitArg TyApp)) (γt : LLBCThreadId) (p : MrPlace)
+    (v : LLBCVal) (ℓ : Loan) :
+    (ℓ ↦addr p) -∗
+    evalOwnPlacePoly κ (evalTyAppPreds κ) nst id tyApps cArgs trArgs γt p v 64 -∗
+      evalOwnPlacePoly κ (evalTyAppPreds κ) nst id tyApps cArgs trArgs γt p (.loanMut ℓ) 64 ∗
+      evalOwnPlacePoly κ (evalTyAppPreds κ) nst id tyApps cArgs trArgs γt p v 64 := by
+  iintro #Haddr Hown
+  cases hres : TyApp.resolve? T pc κ (TyApp.polyWith nst id tyApps cArgs trArgs) false 64 with
+  | error _ =>
+    have hfalse : evalOwnPlacePoly κ (evalTyAppPreds κ) nst id tyApps cArgs trArgs γt p v 64 =
+        iprop(⌜False⌝) := by
+      unfold evalOwnPlacePoly; simp only [hres]
+    rw [hfalse]
+    icases Hown with %hf; cases hf
+  | ok rty =>
+    obtain ⟨rTys, rTrs, pty, hrl, htrs, hgp⟩ := resolve?_polyWith_parts κ hres
+    have hloan : evalOwnPlacePoly κ (evalTyAppPreds κ) nst id tyApps cArgs trArgs γt p
+        (.loanMut ℓ) 64 = iprop(ℓ ↦addr p) := by
+      unfold evalOwnPlacePoly; simp only [hres, hrl, htrs, hgp]
+    rw [hloan]
+    isplitr [Hown]
+    · iexact Haddr
+    · iexact Hown
 
 /-- Given any valid `(evalTyAppPreds κ t).ownPlace γt p v` and `ℓ ↦addr p`, produce
     `(evalTyAppPreds κ t).ownPlace γt p (.loanMut ℓ)` while retaining `(evalTyAppPreds κ t).ownPlace γt p v`. -/
@@ -574,28 +631,12 @@ theorem evalTyAppPreds_ownPlace_fork_loanMut (κ : InstCtx T GF pc sem)
       isplitr [Hown]
       · iapply (I.ownPlace_loanMut γt p ℓ).mpr; iexact Haddr
       · iexact Hown
-  | stripTrees inner =>
-    unfold evalOwnPlace
-    rw [← evalTyAppPreds_ownPlace (v := .loanMut ℓ), ← evalTyAppPreds_ownPlace (v := v)]
-    exact evalTyAppPreds_ownPlace_fork_loanMut κ inner γt p v ℓ
+  | polyNoTrees id tyApps cArgs trArgs =>
+    rw [evalOwnPlace_polyNoTrees (v := .loanMut ℓ), evalOwnPlace_polyNoTrees (v := v)]
+    exact evalOwnPlacePoly_fork_loanMut κ false id tyApps cArgs trArgs γt p v ℓ
   | poly id tyApps cArgs trArgs =>
-    iintro #Haddr Hown
-    cases hres : TyApp.resolve? T pc κ (.poly id tyApps cArgs trArgs) false 64 with
-    | error _ =>
-      have hfalse : evalOwnPlace κ (evalTyAppPreds κ) (.poly id tyApps cArgs trArgs) γt p v 64 =
-          iprop(⌜False⌝) := by
-        unfold evalOwnPlace; simp only [hres]
-      rw [hfalse]
-      icases Hown with %hf; cases hf
-    | ok rty =>
-      obtain ⟨rTys, rTrs, pty, hrl, htrs, hgp⟩ := resolve?_poly_parts κ hres
-      have hloan : evalOwnPlace κ (evalTyAppPreds κ) (.poly id tyApps cArgs trArgs) γt p
-          (.loanMut ℓ) 64 = iprop(ℓ ↦addr p) := by
-        unfold evalOwnPlace; simp only [hres, hrl, htrs, hgp]
-      rw [hloan]
-      isplitr [Hown]
-      · iexact Haddr
-      · iexact Hown
+    rw [evalOwnPlace_poly (v := .loanMut ℓ), evalOwnPlace_poly (v := v)]
+    exact evalOwnPlacePoly_fork_loanMut κ true id tyApps cArgs trArgs γt p v ℓ
 
 end HoleAndFrameHelpers
 
@@ -623,24 +664,89 @@ theorem ownValPlace_endMutBorrow_from_mut (κ : InstCtx T GF pc sem)
   ihave Hret := loanMutAppTok_at_place κ γt $$ Haddr Htok
   iapply Hclose $$ %v_ret %v' %hset Hret
 
+private theorem evalTyAppPreds_polyWith_ownPlace_bot (κ : InstCtx T GF pc sem)
+    {nst : Bool} {id : PolyTyId} {tyApps : List TyApp} {cArgs : List Int}
+    {trArgs : List (TraitArg TyApp)} {rty : ResolvedTy} {rTys : List ResolvedTy}
+    {rTrs : List ResolvedTraitRef} {pty : PolyTyDef}
+    (hres : TyApp.resolve? T pc κ (TyApp.polyWith nst id tyApps cArgs trArgs) false 64 = .ok rty)
+    (hrl : TyApp.resolveList? T pc κ tyApps true 64 = .ok rTys)
+    (htrs : TyApp.resolveTraitArgs? T pc κ trArgs = .ok rTrs)
+    (hgp : getPolyTy? pc.bundle id = .ok pty)
+    (γt : LLBCThreadId) (p : MrPlace) :
+    (evalTyAppPreds κ (TyApp.polyWith nst id tyApps cArgs trArgs)).ownPlace γt p .bot =
+      live_place_pts_uninit T pc.env p (.own 1) rty.ty := by
+  rw [evalTyAppPreds_ownPlace, evalOwnPlace_polyWith]; unfold evalOwnPlacePoly
+  simp only [hres, hrl, htrs, hgp]
+
+private theorem evalTyAppPreds_polyWith_ownPlace_refMut (κ : InstCtx T GF pc sem)
+    {nst : Bool} {id : PolyTyId} {tyApps : List TyApp} {cArgs : List Int}
+    {trArgs : List (TraitArg TyApp)} {rty : ResolvedTy} {rTys : List ResolvedTy}
+    {rTrs : List ResolvedTraitRef} {inner : PolyTyId}
+    (hres : TyApp.resolve? T pc κ (TyApp.polyWith nst id tyApps cArgs trArgs) false 64 = .ok rty)
+    (hrl : TyApp.resolveList? T pc κ tyApps true 64 = .ok rTys)
+    (htrs : TyApp.resolveTraitArgs? T pc κ trArgs = .ok rTrs)
+    (hgp : getPolyTy? pc.bundle id = .ok (.Ref .Mutable inner))
+    (γt : LLBCThreadId) (p : MrPlace) (ℓ : Loan) (v_in : LLBCVal) :
+    (evalTyAppPreds κ (TyApp.polyWith nst id tyApps cArgs trArgs)).ownPlace γt p
+        (.borrowMut ℓ v_in) =
+      iprop(∃ p' : MrPlace,
+        live_place_pts T pc.env p (.own 1) (.Ptr p'.ptr) rty.ty ∗
+        (ℓ ↦addr p') ∗
+        (evalTyAppPreds κ (.poly inner tyApps cArgs trArgs)).ownPlace γt p' v_in) := by
+  rw [evalTyAppPreds_ownPlace, evalOwnPlace_polyWith]; unfold evalOwnPlacePoly
+  simp only [hres, hrl, htrs, hgp, evalTyAppPreds_ownPlace]
+
+private theorem evalTyAppPreds_polyWith_ownPlace_refMut_borrowRes (κ : InstCtx T GF pc sem)
+    {nst : Bool} {id : PolyTyId} {tyApps : List TyApp} {cArgs : List Int}
+    {trArgs : List (TraitArg TyApp)} {rty : ResolvedTy} {rTys : List ResolvedTy}
+    {rTrs : List ResolvedTraitRef} {inner : PolyTyId}
+    (hres : TyApp.resolve? T pc κ (TyApp.polyWith nst id tyApps cArgs trArgs) false 64 = .ok rty)
+    (hrl : TyApp.resolveList? T pc κ tyApps true 64 = .ok rTys)
+    (htrs : TyApp.resolveTraitArgs? T pc κ trArgs = .ok rTrs)
+    (hgp : getPolyTy? pc.bundle id = .ok (.Ref .Mutable inner))
+    (γt : LLBCThreadId) (p : MrPlace) (ℓ : Loan) :
+    (evalTyAppPreds κ (TyApp.polyWith nst id tyApps cArgs trArgs)).ownPlace γt p (.borrowRes ℓ) =
+      iprop(∃ p' : MrPlace,
+        live_place_pts T pc.env p (.own 1) (.Ptr p'.ptr) rty.ty ∗ (ℓ ↦addr p')) := by
+  rw [evalTyAppPreds_ownPlace, evalOwnPlace_polyWith]; unfold evalOwnPlacePoly
+  simp only [hres, hrl, htrs, hgp]
+
+private theorem evalTyAppPreds_polyWith_ownPlace_refShr (κ : InstCtx T GF pc sem)
+    {nst : Bool} {id : PolyTyId} {tyApps : List TyApp} {cArgs : List Int}
+    {trArgs : List (TraitArg TyApp)} {rty : ResolvedTy} {rTys : List ResolvedTy}
+    {rTrs : List ResolvedTraitRef} {inner : PolyTyId}
+    (hres : TyApp.resolve? T pc κ (TyApp.polyWith nst id tyApps cArgs trArgs) false 64 = .ok rty)
+    (hrl : TyApp.resolveList? T pc κ tyApps true 64 = .ok rTys)
+    (htrs : TyApp.resolveTraitArgs? T pc κ trArgs = .ok rTrs)
+    (hgp : getPolyTy? pc.bundle id = .ok (.Ref .Immutable inner))
+    (γt : LLBCThreadId) (p : MrPlace) (ℓ : Loan) :
+    (evalTyAppPreds κ (TyApp.polyWith nst id tyApps cArgs trArgs)).ownPlace γt p (.borrowShr ℓ) =
+      iprop(∃ (ℓ' : Loan) (p' : MrPlace),
+        ⌜LLBCVal.borrowShr ℓ = .borrowShr ℓ'⌝ ∗
+        live_place_pts T pc.env p (.own 1) (.Ptr p'.ptr) rty.ty ∗ (ℓ' ↦addr p')) := by
+  rw [evalTyAppPreds_ownPlace, evalOwnPlace_polyWith]; unfold evalOwnPlacePoly
+  simp only [hres, hrl, htrs, hgp]
+
 private theorem evalTyAppPreds_poly_refMut_to_bot_and_tok (κ : InstCtx T GF pc sem)
-    {id : PolyTyId} {tyApps : List TyApp} {cArgs : List Int} {trArgs : List (TraitArg TyApp)}
-    {inner : PolyTyId} (hgp : getPolyTy? pc.bundle id = .ok (.Ref .Mutable inner))
+    {nst : Bool} {id : PolyTyId} {tyApps : List TyApp} {cArgs : List Int}
+    {trArgs : List (TraitArg TyApp)} {inner : PolyTyId}
+    (hgp : getPolyTy? pc.bundle id = .ok (.Ref .Mutable inner))
     (γt : LLBCThreadId) (p' : MrPlace) (ℓ : Loan) (v_in : LLBCVal) :
-    (evalTyAppPreds κ (.poly id tyApps cArgs trArgs)).ownPlace γt p' (.borrowMut ℓ v_in) ⊢@{IProp GF}
-      (evalTyAppPreds κ (.poly id tyApps cArgs trArgs)).ownPlace γt p' .bot ∗
+    (evalTyAppPreds κ (TyApp.polyWith nst id tyApps cArgs trArgs)).ownPlace γt p'
+        (.borrowMut ℓ v_in) ⊢@{IProp GF}
+      (evalTyAppPreds κ (TyApp.polyWith nst id tyApps cArgs trArgs)).ownPlace γt p' .bot ∗
       loanMutAppTok κ γt ℓ (.poly inner tyApps cArgs trArgs) v_in := by
-  cases hres : TyApp.resolve? T pc κ (.poly id tyApps cArgs trArgs) false 64 with
+  cases hres : TyApp.resolve? T pc κ (TyApp.polyWith nst id tyApps cArgs trArgs) false 64 with
   | error _ =>
     rw [evalTyAppPreds_ownPlace]
-    have hf : evalOwnPlace κ (evalTyAppPreds κ) (.poly id tyApps cArgs trArgs) γt p'
+    have hf : evalOwnPlace κ (evalTyAppPreds κ) (TyApp.polyWith nst id tyApps cArgs trArgs) γt p'
         (.borrowMut ℓ v_in) 64 = iprop(⌜False⌝) := by
-      unfold evalOwnPlace; simp only [hres]
+      rw [evalOwnPlace_polyWith]; unfold evalOwnPlacePoly; simp only [hres]
     rw [hf]; iintro %h; cases h
   | ok rty =>
-    obtain ⟨rTys, rTrs, _, hrl, htrs, _⟩ := resolve?_poly_parts κ hres
-    rw [evalTyAppPreds_poly_ownPlace_refMut κ hres hrl htrs hgp γt p' ℓ v_in,
-        evalTyAppPreds_poly_ownPlace_bot κ hres hrl htrs hgp γt p']
+    obtain ⟨rTys, rTrs, _, hrl, htrs, _⟩ := resolve?_polyWith_parts κ hres
+    rw [evalTyAppPreds_polyWith_ownPlace_refMut κ hres hrl htrs hgp γt p' ℓ v_in,
+        evalTyAppPreds_polyWith_ownPlace_bot κ hres hrl htrs hgp γt p']
     iintro ⟨%p_tgt, Hpts, #Haddr, Hin⟩
     isplitl [Hpts]
     · iapply live_place_pts_to_uninit pc.env p' (.own 1) (.Ptr p_tgt.ptr) rty.ty $$ Hpts
@@ -650,10 +756,11 @@ private theorem evalTyAppPreds_poly_refMut_to_bot_and_tok (κ : InstCtx T GF pc 
     replacing it with `.bot` and extracting `loanMutAppTok κ γt ℓ (.poly inner tyApps cArgs trArgs) v_in`. -/
 theorem ownValPlace_detachMutBorrow (κ : InstCtx T GF pc sem)
     {γt : LLBCThreadId} {t : TyApp} {p : MrPlace} {v v' : LLBCVal} {hole : ValHole}
-    {id : PolyTyId} {tyApps : List TyApp} {cArgs : List Int} {trArgs : List (TraitArg TyApp)}
-    {inner : PolyTyId} {p' : MrPlace} {ℓ : Loan} {v_in : LLBCVal}
+    {nst : Bool} {id : PolyTyId} {tyApps : List TyApp} {cArgs : List Int}
+    {trArgs : List (TraitArg TyApp)} {inner : PolyTyId} {p' : MrPlace} {ℓ : Loan} {v_in : LLBCVal}
     (hgp : getPolyTy? pc.bundle id = .ok (.Ref .Mutable inner)) :
-    HasHolePlace κ t p v hole (.poly id tyApps cArgs trArgs) p' (.borrowMut ℓ v_in) -∗
+    HasHolePlace κ t p v hole (TyApp.polyWith nst id tyApps cArgs trArgs) p'
+      (.borrowMut ℓ v_in) -∗
     ⌜setHole v hole .bot = some v'⌝ -∗
     (evalTyAppPreds κ t).ownPlace γt p v -∗
       (evalTyAppPreds κ t).ownPlace γt p v' ∗
@@ -713,42 +820,46 @@ theorem ownValPlace_createMutBorrow (κ : InstCtx T GF pc sem)
   iframe Haddr Hout Htok
 
 private theorem evalTyAppPreds_poly_refImm_to_bot (κ : InstCtx T GF pc sem)
-    {id : PolyTyId} {tyApps : List TyApp} {cArgs : List Int} {trArgs : List (TraitArg TyApp)}
-    {inner : PolyTyId} (hgp : getPolyTy? pc.bundle id = .ok (.Ref .Immutable inner))
+    {nst : Bool} {id : PolyTyId} {tyApps : List TyApp} {cArgs : List Int}
+    {trArgs : List (TraitArg TyApp)} {inner : PolyTyId}
+    (hgp : getPolyTy? pc.bundle id = .ok (.Ref .Immutable inner))
     (γt : LLBCThreadId) (p' : MrPlace) (ℓ : Loan) :
-    (evalTyAppPreds κ (.poly id tyApps cArgs trArgs)).ownPlace γt p' (.borrowShr ℓ) ⊢@{IProp GF}
-      (evalTyAppPreds κ (.poly id tyApps cArgs trArgs)).ownPlace γt p' .bot := by
-  cases hres : TyApp.resolve? T pc κ (.poly id tyApps cArgs trArgs) false 64 with
+    (evalTyAppPreds κ (TyApp.polyWith nst id tyApps cArgs trArgs)).ownPlace γt p'
+        (.borrowShr ℓ) ⊢@{IProp GF}
+      (evalTyAppPreds κ (TyApp.polyWith nst id tyApps cArgs trArgs)).ownPlace γt p' .bot := by
+  cases hres : TyApp.resolve? T pc κ (TyApp.polyWith nst id tyApps cArgs trArgs) false 64 with
   | error _ =>
     rw [evalTyAppPreds_ownPlace]
-    have hf : evalOwnPlace κ (evalTyAppPreds κ) (.poly id tyApps cArgs trArgs) γt p'
+    have hf : evalOwnPlace κ (evalTyAppPreds κ) (TyApp.polyWith nst id tyApps cArgs trArgs) γt p'
         (.borrowShr ℓ) 64 = iprop(⌜False⌝) := by
-      unfold evalOwnPlace; simp only [hres]
+      rw [evalOwnPlace_polyWith]; unfold evalOwnPlacePoly; simp only [hres]
     rw [hf]; iintro %h; cases h
   | ok rty =>
-    obtain ⟨rTys, rTrs, _, hrl, htrs, _⟩ := resolve?_poly_parts κ hres
-    rw [evalTyAppPreds_poly_ownPlace_refShr κ hres hrl htrs hgp γt p' (by simp) rfl,
-        evalTyAppPreds_poly_ownPlace_bot κ hres hrl htrs hgp γt p']
+    obtain ⟨rTys, rTrs, _, hrl, htrs, _⟩ := resolve?_polyWith_parts κ hres
+    rw [evalTyAppPreds_polyWith_ownPlace_refShr κ hres hrl htrs hgp γt p' ℓ,
+        evalTyAppPreds_polyWith_ownPlace_bot κ hres hrl htrs hgp γt p']
     iintro ⟨%ℓ', %p_tgt, _, Hpts, _⟩
     iapply live_place_pts_to_uninit pc.env p' (.own 1) (.Ptr p_tgt.ptr) rty.ty $$ Hpts
 
 private theorem evalTyAppPreds_poly_refMut_borrowRes_to_bot (κ : InstCtx T GF pc sem)
-    {id : PolyTyId} {tyApps : List TyApp} {cArgs : List Int} {trArgs : List (TraitArg TyApp)}
-    {inner : PolyTyId} (hgp : getPolyTy? pc.bundle id = .ok (.Ref .Mutable inner))
+    {nst : Bool} {id : PolyTyId} {tyApps : List TyApp} {cArgs : List Int}
+    {trArgs : List (TraitArg TyApp)} {inner : PolyTyId}
+    (hgp : getPolyTy? pc.bundle id = .ok (.Ref .Mutable inner))
     (γt : LLBCThreadId) (p' : MrPlace) (ℓ : Loan) :
-    (evalTyAppPreds κ (.poly id tyApps cArgs trArgs)).ownPlace γt p' (.borrowRes ℓ) ⊢@{IProp GF}
-      (evalTyAppPreds κ (.poly id tyApps cArgs trArgs)).ownPlace γt p' .bot := by
-  cases hres : TyApp.resolve? T pc κ (.poly id tyApps cArgs trArgs) false 64 with
+    (evalTyAppPreds κ (TyApp.polyWith nst id tyApps cArgs trArgs)).ownPlace γt p'
+        (.borrowRes ℓ) ⊢@{IProp GF}
+      (evalTyAppPreds κ (TyApp.polyWith nst id tyApps cArgs trArgs)).ownPlace γt p' .bot := by
+  cases hres : TyApp.resolve? T pc κ (TyApp.polyWith nst id tyApps cArgs trArgs) false 64 with
   | error _ =>
     rw [evalTyAppPreds_ownPlace]
-    have hf : evalOwnPlace κ (evalTyAppPreds κ) (.poly id tyApps cArgs trArgs) γt p'
+    have hf : evalOwnPlace κ (evalTyAppPreds κ) (TyApp.polyWith nst id tyApps cArgs trArgs) γt p'
         (.borrowRes ℓ) 64 = iprop(⌜False⌝) := by
-      unfold evalOwnPlace; simp only [hres]
+      rw [evalOwnPlace_polyWith]; unfold evalOwnPlacePoly; simp only [hres]
     rw [hf]; iintro %h; cases h
   | ok rty =>
-    obtain ⟨rTys, rTrs, _, hrl, htrs, _⟩ := resolve?_poly_parts κ hres
-    rw [evalTyAppPreds_poly_ownPlace_refMut_borrowRes κ hres hrl htrs hgp γt p' ℓ,
-        evalTyAppPreds_poly_ownPlace_bot κ hres hrl htrs hgp γt p']
+    obtain ⟨rTys, rTrs, _, hrl, htrs, _⟩ := resolve?_polyWith_parts κ hres
+    rw [evalTyAppPreds_polyWith_ownPlace_refMut_borrowRes κ hres hrl htrs hgp γt p' ℓ,
+        evalTyAppPreds_polyWith_ownPlace_bot κ hres hrl htrs hgp γt p']
     iintro ⟨%p_tgt, Hpts, _⟩
     iapply live_place_pts_to_uninit pc.env p' (.own 1) (.Ptr p_tgt.ptr) rty.ty $$ Hpts
 
@@ -756,10 +867,10 @@ private theorem evalTyAppPreds_poly_refMut_borrowRes_to_bot (κ : InstCtx T GF p
     replacing it with `.bot`. -/
 theorem ownValPlace_endSharedBorrow (κ : InstCtx T GF pc sem)
     {γt : LLBCThreadId} {t : TyApp} {p : MrPlace} {v v' : LLBCVal} {hole : ValHole}
-    {id : PolyTyId} {tyApps : List TyApp} {cArgs : List Int} {trArgs : List (TraitArg TyApp)}
-    {inner : PolyTyId} {p' : MrPlace} {ℓ : Loan}
+    {nst : Bool} {id : PolyTyId} {tyApps : List TyApp} {cArgs : List Int}
+    {trArgs : List (TraitArg TyApp)} {inner : PolyTyId} {p' : MrPlace} {ℓ : Loan}
     (hgp : getPolyTy? pc.bundle id = .ok (.Ref .Immutable inner)) :
-    HasHolePlace κ t p v hole (.poly id tyApps cArgs trArgs) p' (.borrowShr ℓ) -∗
+    HasHolePlace κ t p v hole (TyApp.polyWith nst id tyApps cArgs trArgs) p' (.borrowShr ℓ) -∗
     ⌜setHole v hole .bot = some v'⌝ -∗
     (evalTyAppPreds κ t).ownPlace γt p v -∗
       (evalTyAppPreds κ t).ownPlace γt p v' := by
@@ -772,10 +883,10 @@ theorem ownValPlace_endSharedBorrow (κ : InstCtx T GF pc sem)
     replacing it with `.bot`. -/
 theorem ownValPlace_endReservedBorrow (κ : InstCtx T GF pc sem)
     {γt : LLBCThreadId} {t : TyApp} {p : MrPlace} {v v' : LLBCVal} {hole : ValHole}
-    {id : PolyTyId} {tyApps : List TyApp} {cArgs : List Int} {trArgs : List (TraitArg TyApp)}
-    {inner : PolyTyId} {p' : MrPlace} {ℓ : Loan}
+    {nst : Bool} {id : PolyTyId} {tyApps : List TyApp} {cArgs : List Int}
+    {trArgs : List (TraitArg TyApp)} {inner : PolyTyId} {p' : MrPlace} {ℓ : Loan}
     (hgp : getPolyTy? pc.bundle id = .ok (.Ref .Mutable inner)) :
-    HasHolePlace κ t p v hole (.poly id tyApps cArgs trArgs) p' (.borrowRes ℓ) -∗
+    HasHolePlace κ t p v hole (TyApp.polyWith nst id tyApps cArgs trArgs) p' (.borrowRes ℓ) -∗
     ⌜setHole v hole .bot = some v'⌝ -∗
     (evalTyAppPreds κ t).ownPlace γt p v -∗
       (evalTyAppPreds κ t).ownPlace γt p v' := by
@@ -827,24 +938,26 @@ theorem ownValPlace_activateReserved_to_loanMut (κ : InstCtx T GF pc sem)
     borrow `.borrowMut ℓ v_ret` at the exact same `&mut inner` type, consuming
     `loanMutAppTok κ γt ℓ (.poly inner ...) v_ret`. -/
 theorem ownValPlace_borrowRes_to_borrowMut (κ : InstCtx T GF pc sem)
-    {id : PolyTyId} {tyApps : List TyApp} {cArgs : List Int}
+    {nst : Bool} {id : PolyTyId} {tyApps : List TyApp} {cArgs : List Int}
     {trArgs : List (TraitArg TyApp)} {inner : PolyTyId}
     (hgp : getPolyTy? pc.bundle id = .ok (.Ref .Mutable inner))
     (γt : LLBCThreadId) (p_b : MrPlace) (ℓ : Loan) (v_ret : LLBCVal) :
-    (evalTyAppPreds κ (.poly id tyApps cArgs trArgs)).ownPlace γt p_b (.borrowRes ℓ) -∗
+    (evalTyAppPreds κ (TyApp.polyWith nst id tyApps cArgs trArgs)).ownPlace γt p_b
+        (.borrowRes ℓ) -∗
     loanMutAppTok κ γt ℓ (.poly inner tyApps cArgs trArgs) v_ret -∗
-      (evalTyAppPreds κ (.poly id tyApps cArgs trArgs)).ownPlace γt p_b (.borrowMut ℓ v_ret) := by
-  cases hres : TyApp.resolve? T pc κ (.poly id tyApps cArgs trArgs) false 64 with
+      (evalTyAppPreds κ (TyApp.polyWith nst id tyApps cArgs trArgs)).ownPlace γt p_b
+        (.borrowMut ℓ v_ret) := by
+  cases hres : TyApp.resolve? T pc κ (TyApp.polyWith nst id tyApps cArgs trArgs) false 64 with
   | error _ =>
     rw [evalTyAppPreds_ownPlace]
-    have hf : evalOwnPlace κ (evalTyAppPreds κ) (.poly id tyApps cArgs trArgs) γt p_b
+    have hf : evalOwnPlace κ (evalTyAppPreds κ) (TyApp.polyWith nst id tyApps cArgs trArgs) γt p_b
         (.borrowRes ℓ) 64 = iprop(⌜False⌝) := by
-      unfold evalOwnPlace; simp only [hres]
+      rw [evalOwnPlace_polyWith]; unfold evalOwnPlacePoly; simp only [hres]
     rw [hf]; iintro %h; cases h
   | ok rty =>
-    obtain ⟨rTys, rTrs, _, hrl, htrs, _⟩ := resolve?_poly_parts κ hres
-    rw [evalTyAppPreds_poly_ownPlace_refMut_borrowRes κ hres hrl htrs hgp γt p_b ℓ,
-        evalTyAppPreds_poly_ownPlace_refMut κ hres hrl htrs hgp γt p_b ℓ v_ret]
+    obtain ⟨rTys, rTrs, _, hrl, htrs, _⟩ := resolve?_polyWith_parts κ hres
+    rw [evalTyAppPreds_polyWith_ownPlace_refMut_borrowRes κ hres hrl htrs hgp γt p_b ℓ,
+        evalTyAppPreds_polyWith_ownPlace_refMut κ hres hrl htrs hgp γt p_b ℓ v_ret]
     iintro ⟨%p', Hpts, #Haddr⟩ Htok
     ihave Hret := loanMutAppTok_at_place κ γt $$ Haddr Htok
     iexists p'
@@ -855,11 +968,11 @@ theorem ownValPlace_borrowRes_to_borrowMut (κ : InstCtx T GF pc sem)
     `loanMutAppTok κ γt ℓ (.poly inner tyApps cArgs trArgs) v_ret`. -/
 theorem ownValPlace_activateReserved_borrow (κ : InstCtx T GF pc sem)
     {γt : LLBCThreadId} {t : TyApp} {p : MrPlace} {v v' : LLBCVal} {hole : ValHole}
-    {id : PolyTyId} {tyApps : List TyApp} {cArgs : List Int}
+    {nst : Bool} {id : PolyTyId} {tyApps : List TyApp} {cArgs : List Int}
     {trArgs : List (TraitArg TyApp)} {inner : PolyTyId} {p_b : MrPlace}
     {ℓ : Loan} {v_ret : LLBCVal}
     (hgp : getPolyTy? pc.bundle id = .ok (.Ref .Mutable inner)) :
-    HasHolePlace κ t p v hole (.poly id tyApps cArgs trArgs) p_b (.borrowRes ℓ) -∗
+    HasHolePlace κ t p v hole (TyApp.polyWith nst id tyApps cArgs trArgs) p_b (.borrowRes ℓ) -∗
     ⌜setHole v hole (.borrowMut ℓ v_ret) = some v'⌝ -∗
     (evalTyAppPreds κ t).ownPlace γt p v -∗
     loanMutAppTok κ γt ℓ (.poly inner tyApps cArgs trArgs) v_ret -∗
@@ -943,7 +1056,8 @@ theorem shrValPlace_subborrow_shr (κ : InstCtx T GF pc sem)
   iframe Hp' Hsub Hwand
 
 /-- Fractional split variant of `shrValPlace_subborrow_shr_cofinite`: splits `(q₁ + q₂)` at `ℓ`
-    into `q₁` kept at `ℓ` and `q₂` sub-borrowed at fresh `ℓ' ∉ L`. -/
+    into `q₁` kept at `ℓ` and `q₂` sub-borrowed at fresh `ℓ' ∉ L`, preserving the closing wand
+    restoring `loanShrAppTok κ γt q₂ ℓ t v`. -/
 theorem shrValPlace_subborrow_shr_split_cofinite
     (κ : InstCtx T GF pc sem)
     {γt : LLBCThreadId} {q₁ q₂ : Qp} {ℓ : Loan} {p : MrPlace} {t : TyApp} {v : LLBCVal}
@@ -954,18 +1068,19 @@ theorem shrValPlace_subborrow_shr_split_cofinite
     loanShrAppTok κ γt (q₁ + q₂) ℓ t v ==∗
       ∃ ℓ' : Loan, ⌜ℓ' ∉ L⌝ ∗ (ℓ' ↦addr p') ∗
         loanShrAppTok κ γt q₁ ℓ t v ∗
-        loanShrAppTok κ γt q₂ ℓ' t' v' := by
+        loanShrAppTok κ γt q₂ ℓ' t' v' ∗
+        (loanShrAppTok κ γt q₂ ℓ' t' v' -∗ loanShrAppTok κ γt q₂ ℓ t v) := by
   iintro #Hp #Hhole Htok
   ihave Hshr := loanShrAppTok_at_place κ γt $$ Hp Htok
   icases (hfrac.fractional q₁ q₂).mp $$ Hshr with ⟨Hshr1, Hshr2⟩
   ihave Htok1 := loanShrAppTok_of_place κ γt $$ Hp Hshr1
   ihave Htok2 := loanShrAppTok_of_place κ γt $$ Hp Hshr2
   imod shrValPlace_subborrow_shr_cofinite κ L $$ Hp Hhole Htok2 with
-    ⟨%ℓ', %hnot, #Hp', Hsub, _⟩
+    ⟨%ℓ', %hnot, #Hp', Hsub, Hwand⟩
   imodintro
   iexists ℓ'
   isplitr; · ipureintro; exact hnot
-  iframe Hp' Htok1 Hsub
+  iframe Hp' Htok1 Hsub Hwand
 
 end PrimitiveReorgs
 
@@ -1020,17 +1135,66 @@ theorem reorg_endMutBorrow_from_mut_root (κ : InstCtx T GF pc sem) (γt : LLBCT
   unfold ownValPlace
   iexact Hret
 
+/-- Root-only variant of `reorg_detachMutBorrow` requiring no `alloc_info` witness. -/
+theorem reorg_detachMutBorrow_root (κ : InstCtx T GF pc sem) (γt : LLBCThreadId) (γf : GName)
+    {E F : CoPset} {id : AllocId} {pty_ref inner : PolyTyId} {ℓ : Loan} {v_in : LLBCVal}
+    (hgp : getPolyTy? pc.bundle pty_ref = .ok (.Ref .Mutable inner)) :
+    locOwn (GF := GF) γf (.alloc id) pty_ref (.borrowMut ℓ v_in) -∗
+      LUpd1 κ γt γf E F
+        (iprop(locOwn (GF := GF) γf (.alloc id) pty_ref .bot ∗
+          loanMutTok κ γt ℓ inner v_in)) := by
+  iintro Hown
+  iapply (lupd_loc_acc_fixed κ γt γf (.alloc id) pty_ref (.borrowMut ℓ v_in) .bot) $$ Hown
+  unfold locCells ownValPlace TyApp.ofPoly
+  dsimp only
+  iintro ⟨%ba, %sz, %al, %rty, %hmeta, Htok_s, Hval⟩ Hpool
+  have hbm := evalTyAppPreds_poly_refMut_to_bot_and_tok κ (nst := true)
+    (tyApps := (List.range κ.tyArgs.length).map .base) (cArgs := κ.constArgs)
+    (trArgs := (List.range κ.traitArgs.length).map .clause) hgp γt (stackPlace id ba) ℓ v_in
+  simp only [TyApp.polyWith_true] at hbm
+  icases hbm $$ Hval with ⟨Hbot, Htok⟩
+  imodintro
+  isplitl [Htok_s Hbot]
+  · iexists ba, sz, al, rty
+    isplitr; · ipureintro; exact hmeta
+    iframe Htok_s
+    iexact Hbot
+  · iframe Hpool
+    rw [loanMutTok_eq_app]
+    unfold TyApp.ofPoly
+    iexact Htok
+
+/-- Root-only variant of `reorg_endMutBorrow` requiring no `alloc_info` or `HasHolePlace`
+    witnesses. -/
+theorem reorg_endMutBorrow_root (κ : InstCtx T GF pc sem) (γt : LLBCThreadId) (γf : GName)
+    {E F : CoPset} {id₁ id₂ : AllocId} {inner pty_ref : PolyTyId} {ℓ : Loan} {v_ret : LLBCVal}
+    (hgp : getPolyTy? pc.bundle pty_ref = .ok (.Ref .Mutable inner)) :
+    locOwn (GF := GF) γf (.alloc id₁) inner (.loanMut ℓ) -∗
+    locOwn (GF := GF) γf (.alloc id₂) pty_ref (.borrowMut ℓ v_ret) -∗
+      LUpd1 κ γt γf E F
+        (iprop(locOwn (GF := GF) γf (.alloc id₁) inner v_ret ∗
+          locOwn (GF := GF) γf (.alloc id₂) pty_ref .bot)) := by
+  iintro Hown1 Hown2
+  ihave Hdet := reorg_detachMutBorrow_root κ γt γf (E := E) (F := F) hgp $$ Hown2
+  iapply (LUpd_bind κ γt γf) $$ Hdet
+  rw [loanMutTok_eq_app]
+  iintro ⟨Hbot, Htok⟩
+  ihave Hend := reorg_endMutBorrow_from_mut_root κ γt γf (E := E) (F := F) $$ Hown1 Htok
+  iapply (LUpd_mono κ γt γf) $$ [Hbot] Hend
+  iintro Hown1'
+  iframe Hown1' Hbot
+
 /-- Detach `.borrowMut ℓ v_in` at `hole` in stack slot `.alloc id`, replacing it with `.bot`
     and returning `loanMutAppTok κ γt ℓ (.poly inner tyApps cArgs trArgs) v_in`. -/
 theorem reorg_detachMutBorrow (κ : InstCtx T GF pc sem) (γt : LLBCThreadId) (γf : GName)
     {E F : CoPset} {id : AllocId} {pty : PolyTyId} {v v' : LLBCVal}
     {baseAddr : Address} {sz₀ : Size} {al₀ : Align} {hole : ValHole}
-    {id_ref : PolyTyId} {tyApps : List TyApp} {cArgs : List Int} {trArgs : List (TraitArg TyApp)}
-    {inner : PolyTyId} {p' : MrPlace} {ℓ : Loan} {v_in : LLBCVal}
+    {nst : Bool} {id_ref : PolyTyId} {tyApps : List TyApp} {cArgs : List Int}
+    {trArgs : List (TraitArg TyApp)} {inner : PolyTyId} {p' : MrPlace} {ℓ : Loan} {v_in : LLBCVal}
     (hgp : getPolyTy? pc.bundle id_ref = .ok (.Ref .Mutable inner)) :
     alloc_info (T := T) id .Stack baseAddr sz₀ al₀ -∗
     HasHolePlace κ (TyApp.ofPoly κ pty) (stackPlace id baseAddr) v hole
-      (.poly id_ref tyApps cArgs trArgs) p' (.borrowMut ℓ v_in) -∗
+      (TyApp.polyWith nst id_ref tyApps cArgs trArgs) p' (.borrowMut ℓ v_in) -∗
     ⌜setHole v hole .bot = some v'⌝ -∗
     locOwn (GF := GF) γf (.alloc id) pty v -∗
       LUpd1 κ γt γf E F
@@ -1051,15 +1215,15 @@ theorem reorg_endMutBorrow (κ : InstCtx T GF pc sem) (γt : LLBCThreadId) (γf 
     {E F : CoPset} {id₁ id₂ : AllocId} {pty₁ pty₂ : PolyTyId} {v₁ v₁' v₂ v₂' : LLBCVal}
     {ba₁ ba₂ : Address} {sz₁ sz₂ : Size} {al₁ al₂ : Align}
     {h₁ h₂ : ValHole} {p₁ p₂ : MrPlace}
-    {id_ref : PolyTyId} {tyApps : List TyApp} {cArgs : List Int} {trArgs : List (TraitArg TyApp)}
-    {inner : PolyTyId} {ℓ : Loan} {v_ret : LLBCVal}
+    {nst : Bool} {id_ref : PolyTyId} {tyApps : List TyApp} {cArgs : List Int}
+    {trArgs : List (TraitArg TyApp)} {inner : PolyTyId} {ℓ : Loan} {v_ret : LLBCVal}
     (hgp : getPolyTy? pc.bundle id_ref = .ok (.Ref .Mutable inner)) :
     alloc_info (T := T) id₁ .Stack ba₁ sz₁ al₁ -∗
     alloc_info (T := T) id₂ .Stack ba₂ sz₂ al₂ -∗
     HasHolePlace κ (TyApp.ofPoly κ pty₁) (stackPlace id₁ ba₁) v₁ h₁
       (.poly inner tyApps cArgs trArgs) p₁ (.loanMut ℓ) -∗
     HasHolePlace κ (TyApp.ofPoly κ pty₂) (stackPlace id₂ ba₂) v₂ h₂
-      (.poly id_ref tyApps cArgs trArgs) p₂ (.borrowMut ℓ v_ret) -∗
+      (TyApp.polyWith nst id_ref tyApps cArgs trArgs) p₂ (.borrowMut ℓ v_ret) -∗
     ⌜setHole v₁ h₁ v_ret = some v₁'⌝ -∗
     ⌜setHole v₂ h₂ .bot = some v₂'⌝ -∗
     locOwn (GF := GF) γf (.alloc id₁) pty₁ v₁ -∗
@@ -1095,15 +1259,15 @@ theorem reorg_endMutBorrow_same (κ : InstCtx T GF pc sem) (γt : LLBCThreadId) 
     {E F : CoPset} {id : AllocId} {pty : PolyTyId} {v v_mid v' : LLBCVal}
     {baseAddr : Address} {sz₀ : Size} {al₀ : Align}
     {h₁ h₂ : ValHole} {p₁ p₂ : MrPlace}
-    {id_ref : PolyTyId} {tyApps : List TyApp} {cArgs : List Int} {trArgs : List (TraitArg TyApp)}
-    {inner : PolyTyId} {ℓ : Loan} {v_ret : LLBCVal}
+    {nst : Bool} {id_ref : PolyTyId} {tyApps : List TyApp} {cArgs : List Int}
+    {trArgs : List (TraitArg TyApp)} {inner : PolyTyId} {ℓ : Loan} {v_ret : LLBCVal}
     (hdisj : ValHole.Disjoint h₁ h₂)
     (hgp : getPolyTy? pc.bundle id_ref = .ok (.Ref .Mutable inner)) :
     alloc_info (T := T) id .Stack baseAddr sz₀ al₀ -∗
     HasHolePlace κ (TyApp.ofPoly κ pty) (stackPlace id baseAddr) v h₁
       (.poly inner tyApps cArgs trArgs) p₁ (.loanMut ℓ) -∗
     HasHolePlace κ (TyApp.ofPoly κ pty) (stackPlace id baseAddr) v h₂
-      (.poly id_ref tyApps cArgs trArgs) p₂ (.borrowMut ℓ v_ret) -∗
+      (TyApp.polyWith nst id_ref tyApps cArgs trArgs) p₂ (.borrowMut ℓ v_ret) -∗
     ⌜setHole v h₂ .bot = some v_mid⌝ -∗
     ⌜setHole v_mid h₁ v_ret = some v'⌝ -∗
     locOwn (GF := GF) γf (.alloc id) pty v -∗
@@ -1215,12 +1379,12 @@ theorem reorg_createMutBorrow_root (κ : InstCtx T GF pc sem) (γt : LLBCThreadI
 theorem reorg_endSharedBorrow (κ : InstCtx T GF pc sem) (γt : LLBCThreadId) (γf : GName)
     {E F : CoPset} {id : AllocId} {pty : PolyTyId} {v v' : LLBCVal}
     {baseAddr : Address} {sz₀ : Size} {al₀ : Align} {hole : ValHole}
-    {id_ref : PolyTyId} {tyApps : List TyApp} {cArgs : List Int} {trArgs : List (TraitArg TyApp)}
-    {inner : PolyTyId} {p' : MrPlace} {ℓ : Loan}
+    {nst : Bool} {id_ref : PolyTyId} {tyApps : List TyApp} {cArgs : List Int}
+    {trArgs : List (TraitArg TyApp)} {inner : PolyTyId} {p' : MrPlace} {ℓ : Loan}
     (hgp : getPolyTy? pc.bundle id_ref = .ok (.Ref .Immutable inner)) :
     alloc_info (T := T) id .Stack baseAddr sz₀ al₀ -∗
     HasHolePlace κ (TyApp.ofPoly κ pty) (stackPlace id baseAddr) v hole
-      (.poly id_ref tyApps cArgs trArgs) p' (.borrowShr ℓ) -∗
+      (TyApp.polyWith nst id_ref tyApps cArgs trArgs) p' (.borrowShr ℓ) -∗
     ⌜setHole v hole .bot = some v'⌝ -∗
     locOwn (GF := GF) γf (.alloc id) pty v -∗
       LUpd1 κ γt γf E F (locOwn (GF := GF) γf (.alloc id) pty v') := by
@@ -1235,12 +1399,12 @@ theorem reorg_endSharedBorrow (κ : InstCtx T GF pc sem) (γt : LLBCThreadId) (�
 theorem reorg_endReservedBorrow (κ : InstCtx T GF pc sem) (γt : LLBCThreadId) (γf : GName)
     {E F : CoPset} {id : AllocId} {pty : PolyTyId} {v v' : LLBCVal}
     {baseAddr : Address} {sz₀ : Size} {al₀ : Align} {hole : ValHole}
-    {id_ref : PolyTyId} {tyApps : List TyApp} {cArgs : List Int} {trArgs : List (TraitArg TyApp)}
-    {inner : PolyTyId} {p' : MrPlace} {ℓ : Loan}
+    {nst : Bool} {id_ref : PolyTyId} {tyApps : List TyApp} {cArgs : List Int}
+    {trArgs : List (TraitArg TyApp)} {inner : PolyTyId} {p' : MrPlace} {ℓ : Loan}
     (hgp : getPolyTy? pc.bundle id_ref = .ok (.Ref .Mutable inner)) :
     alloc_info (T := T) id .Stack baseAddr sz₀ al₀ -∗
     HasHolePlace κ (TyApp.ofPoly κ pty) (stackPlace id baseAddr) v hole
-      (.poly id_ref tyApps cArgs trArgs) p' (.borrowRes ℓ) -∗
+      (TyApp.polyWith nst id_ref tyApps cArgs trArgs) p' (.borrowRes ℓ) -∗
     ⌜setHole v hole .bot = some v'⌝ -∗
     locOwn (GF := GF) γf (.alloc id) pty v -∗
       LUpd1 κ γt γf E F (locOwn (GF := GF) γf (.alloc id) pty v') := by
@@ -1294,13 +1458,13 @@ theorem reorg_loanShr_to_loanMut (κ : InstCtx T GF pc sem) (γt : LLBCThreadId)
 theorem reorg_activateReserved_from_mut (κ : InstCtx T GF pc sem) (γt : LLBCThreadId) (γf : GName)
     {E F : CoPset} {id_b : AllocId} {pty_b : PolyTyId} {v_b v_b' : LLBCVal}
     {ba_b : Address} {sz_b : Size} {al_b : Align} {hole_b : ValHole}
-    {id_ref : PolyTyId} {tyApps : List TyApp} {cArgs : List Int}
+    {nst : Bool} {id_ref : PolyTyId} {tyApps : List TyApp} {cArgs : List Int}
     {trArgs : List (TraitArg TyApp)} {inner : PolyTyId} {p_b : MrPlace}
     {ℓ : Loan} {v_ret : LLBCVal}
     (hgp : getPolyTy? pc.bundle id_ref = .ok (.Ref .Mutable inner)) :
     alloc_info (T := T) id_b .Stack ba_b sz_b al_b -∗
     HasHolePlace κ (TyApp.ofPoly κ pty_b) (stackPlace id_b ba_b) v_b hole_b
-      (.poly id_ref tyApps cArgs trArgs) p_b (.borrowRes ℓ) -∗
+      (TyApp.polyWith nst id_ref tyApps cArgs trArgs) p_b (.borrowRes ℓ) -∗
     ⌜setHole v_b hole_b (.borrowMut ℓ v_ret) = some v_b'⌝ -∗
     locOwn (GF := GF) γf (.alloc id_b) pty_b v_b -∗
     loanMutAppTok κ γt ℓ (.poly inner tyApps cArgs trArgs) v_ret -∗
@@ -1319,14 +1483,14 @@ theorem reorg_activateReserved_mut (κ : InstCtx T GF pc sem) (γt : LLBCThreadI
     {E F : CoPset} {id₁ id₂ : AllocId} {pty₁ pty₂ : PolyTyId} {v₁ v₁' v₂ v₂' : LLBCVal}
     {ba₁ ba₂ : Address} {sz₁ sz₂ : Size} {al₁ al₂ : Align}
     {h₁ h₂ : ValHole} {t₁ : TyApp} {p₁ p₂ : MrPlace}
-    {id_ref : PolyTyId} {tyApps : List TyApp} {cArgs : List Int}
+    {nst : Bool} {id_ref : PolyTyId} {tyApps : List TyApp} {cArgs : List Int}
     {trArgs : List (TraitArg TyApp)} {inner : PolyTyId} {ℓ : Loan} {snap v_ret : LLBCVal}
     (hgp : getPolyTy? pc.bundle id_ref = .ok (.Ref .Mutable inner)) :
     alloc_info (T := T) id₁ .Stack ba₁ sz₁ al₁ -∗
     alloc_info (T := T) id₂ .Stack ba₂ sz₂ al₂ -∗
     HasHolePlace κ (TyApp.ofPoly κ pty₁) (stackPlace id₁ ba₁) v₁ h₁ t₁ p₁ (.loanShr ℓ snap) -∗
     HasHolePlace κ (TyApp.ofPoly κ pty₂) (stackPlace id₂ ba₂) v₂ h₂
-      (.poly id_ref tyApps cArgs trArgs) p₂ (.borrowRes ℓ) -∗
+      (TyApp.polyWith nst id_ref tyApps cArgs trArgs) p₂ (.borrowRes ℓ) -∗
     ⌜setHole v₁ h₁ (.loanMut ℓ) = some v₁'⌝ -∗
     ⌜setHole v₂ h₂ (.borrowMut ℓ v_ret) = some v₂'⌝ -∗
     locOwn (GF := GF) γf (.alloc id₁) pty₁ v₁ -∗
@@ -1353,7 +1517,7 @@ theorem reorg_activateReserved_same_from_mut (κ : InstCtx T GF pc sem)
     {E F : CoPset} {id : AllocId} {pty : PolyTyId} {v v_mid v' : LLBCVal}
     {baseAddr : Address} {sz₀ : Size} {al₀ : Align}
     {hole_l hole_b : ValHole} {t_l : TyApp} {p_l p_b : MrPlace}
-    {id_ref : PolyTyId} {tyApps : List TyApp} {cArgs : List Int}
+    {nst : Bool} {id_ref : PolyTyId} {tyApps : List TyApp} {cArgs : List Int}
     {trArgs : List (TraitArg TyApp)} {inner : PolyTyId} {ℓ : Loan} {snap v_ret : LLBCVal}
     (hdisj : ValHole.Disjoint hole_l hole_b)
     (hgp : getPolyTy? pc.bundle id_ref = .ok (.Ref .Mutable inner)) :
@@ -1361,7 +1525,7 @@ theorem reorg_activateReserved_same_from_mut (κ : InstCtx T GF pc sem)
     HasHolePlace κ (TyApp.ofPoly κ pty) (stackPlace id baseAddr) v hole_l t_l p_l
       (.loanShr ℓ snap) -∗
     HasHolePlace κ (TyApp.ofPoly κ pty) (stackPlace id baseAddr) v hole_b
-      (.poly id_ref tyApps cArgs trArgs) p_b (.borrowRes ℓ) -∗
+      (TyApp.polyWith nst id_ref tyApps cArgs trArgs) p_b (.borrowRes ℓ) -∗
     ⌜setHole v hole_l (.loanMut ℓ) = some v_mid⌝ -∗
     ⌜setHole v_mid hole_b (.borrowMut ℓ v_ret) = some v'⌝ -∗
     locOwn (GF := GF) γf (.alloc id) pty v -∗
@@ -1448,7 +1612,8 @@ theorem reorg_subborrow_shr (κ : InstCtx T GF pc sem) (γt : LLBCThreadId) (γf
   iapply LUpd_bupd
   iapply shrValPlace_subborrow_shr κ $$ Hp Hhole Htok
 
-/-- Fractional split shared sub-borrow lifted into `LUpd1`. -/
+/-- Fractional split shared sub-borrow lifted into `LUpd1`, preserving the closing wand
+    restoring `loanShrAppTok κ γt q₂ ℓ t v`. -/
 theorem reorg_subborrow_shr_split_cofinite (κ : InstCtx T GF pc sem) (γt : LLBCThreadId) (γf : GName)
     {E F : CoPset} {q₁ q₂ : Qp} {ℓ : Loan} {p : MrPlace} {t : TyApp} {v : LLBCVal}
     {hole : ValHole} {t' : TyApp} {p' : MrPlace} {v' : LLBCVal} (L : List Loan)
@@ -1459,7 +1624,8 @@ theorem reorg_subborrow_shr_split_cofinite (κ : InstCtx T GF pc sem) (γt : LLB
       LUpd1 κ γt γf E F
         (iprop(∃ ℓ' : Loan, ⌜ℓ' ∉ L⌝ ∗ (ℓ' ↦addr p') ∗
           loanShrAppTok κ γt q₁ ℓ t v ∗
-          loanShrAppTok κ γt q₂ ℓ' t' v')) := by
+          loanShrAppTok κ γt q₂ ℓ' t' v' ∗
+          (loanShrAppTok κ γt q₂ ℓ' t' v' -∗ loanShrAppTok κ γt q₂ ℓ t v))) := by
   iintro #Hp #Hhole Htok
   iapply LUpd_bupd
   iapply shrValPlace_subborrow_shr_split_cofinite κ L hfrac $$ Hp Hhole Htok
@@ -1529,11 +1695,11 @@ theorem loanMutTok_endMutBorrow_from_mut (κ : InstCtx T GF pc sem) (γt : LLBCT
 theorem loanMutAppTok_detachMutBorrow (κ : InstCtx T GF pc sem) (γt : LLBCThreadId)
     {ℓ_root : Loan} {p_root : MrPlace} {t_root : TyApp} {v_root v_root' : LLBCVal}
     {hole : ValHole}
-    {id_ref : PolyTyId} {tyApps : List TyApp} {cArgs : List Int} {trArgs : List (TraitArg TyApp)}
-    {inner : PolyTyId} {p' : MrPlace} {ℓ : Loan} {v_in : LLBCVal}
+    {nst : Bool} {id_ref : PolyTyId} {tyApps : List TyApp} {cArgs : List Int}
+    {trArgs : List (TraitArg TyApp)} {inner : PolyTyId} {p' : MrPlace} {ℓ : Loan} {v_in : LLBCVal}
     (hgp : getPolyTy? pc.bundle id_ref = .ok (.Ref .Mutable inner)) :
     (ℓ_root ↦addr p_root) -∗
-    HasHolePlace κ t_root p_root v_root hole (.poly id_ref tyApps cArgs trArgs) p'
+    HasHolePlace κ t_root p_root v_root hole (TyApp.polyWith nst id_ref tyApps cArgs trArgs) p'
       (.borrowMut ℓ v_in) -∗
     ⌜setHole v_root hole .bot = some v_root'⌝ -∗
     loanMutAppTok κ γt ℓ_root t_root v_root -∗
@@ -1550,12 +1716,12 @@ theorem loanMutAppTok_detachMutBorrow (κ : InstCtx T GF pc sem) (γt : LLBCThre
 theorem loanMutTok_detachMutBorrow (κ : InstCtx T GF pc sem) (γt : LLBCThreadId)
     {ℓ_root : Loan} {p_root : MrPlace} {pty_root : PolyTyId} {v_root v_root' : LLBCVal}
     {hole : ValHole}
-    {id_ref : PolyTyId} {tyApps : List TyApp} {cArgs : List Int} {trArgs : List (TraitArg TyApp)}
-    {inner : PolyTyId} {p' : MrPlace} {ℓ : Loan} {v_in : LLBCVal}
+    {nst : Bool} {id_ref : PolyTyId} {tyApps : List TyApp} {cArgs : List Int}
+    {trArgs : List (TraitArg TyApp)} {inner : PolyTyId} {p' : MrPlace} {ℓ : Loan} {v_in : LLBCVal}
     (hgp : getPolyTy? pc.bundle id_ref = .ok (.Ref .Mutable inner)) :
     (ℓ_root ↦addr p_root) -∗
     HasHolePlace κ (TyApp.ofPoly κ pty_root) p_root v_root hole
-      (.poly id_ref tyApps cArgs trArgs) p' (.borrowMut ℓ v_in) -∗
+      (TyApp.polyWith nst id_ref tyApps cArgs trArgs) p' (.borrowMut ℓ v_in) -∗
     ⌜setHole v_root hole .bot = some v_root'⌝ -∗
     loanMutTok κ γt ℓ_root pty_root v_root -∗
       loanMutTok κ γt ℓ_root pty_root v_root' ∗
@@ -1586,7 +1752,7 @@ theorem loanMutAppTok_createMutBorrow_cofinite (κ : InstCtx T GF pc sem) (γt :
   · iapply loanMutAppTok_of_place κ γt $$ Hroot Hown'
   · iexact Hsub
 
-/-- Unconstrained cofinite reborrow inside a detached polymorphic `loanMutTok`. -/
+/-- Unconstrained fresh-loan reborrow inside a detached polymorphic `loanMutTok`. -/
 theorem loanMutTok_createMutBorrow (κ : InstCtx T GF pc sem) (γt : LLBCThreadId)
     {ℓ_root : Loan} {p_root : MrPlace} {pty_root : PolyTyId} {v_root : LLBCVal}
     {hole : ValHole} {t' : TyApp} {p' : MrPlace} {v' : LLBCVal} :
@@ -1611,11 +1777,11 @@ theorem loanMutTok_createMutBorrow (κ : InstCtx T GF pc sem) (γt : LLBCThreadI
 theorem loanMutAppTok_endSharedBorrow (κ : InstCtx T GF pc sem) (γt : LLBCThreadId)
     {ℓ_root : Loan} {p_root : MrPlace} {t_root : TyApp} {v_root v_root' : LLBCVal}
     {hole : ValHole}
-    {id_ref : PolyTyId} {tyApps : List TyApp} {cArgs : List Int} {trArgs : List (TraitArg TyApp)}
-    {inner : PolyTyId} {p' : MrPlace} {ℓ : Loan}
+    {nst : Bool} {id_ref : PolyTyId} {tyApps : List TyApp} {cArgs : List Int}
+    {trArgs : List (TraitArg TyApp)} {inner : PolyTyId} {p' : MrPlace} {ℓ : Loan}
     (hgp : getPolyTy? pc.bundle id_ref = .ok (.Ref .Immutable inner)) :
     (ℓ_root ↦addr p_root) -∗
-    HasHolePlace κ t_root p_root v_root hole (.poly id_ref tyApps cArgs trArgs) p'
+    HasHolePlace κ t_root p_root v_root hole (TyApp.polyWith nst id_ref tyApps cArgs trArgs) p'
       (.borrowShr ℓ) -∗
     ⌜setHole v_root hole .bot = some v_root'⌝ -∗
     loanMutAppTok κ γt ℓ_root t_root v_root -∗
@@ -1629,11 +1795,11 @@ theorem loanMutAppTok_endSharedBorrow (κ : InstCtx T GF pc sem) (γt : LLBCThre
 theorem loanMutAppTok_endReservedBorrow (κ : InstCtx T GF pc sem) (γt : LLBCThreadId)
     {ℓ_root : Loan} {p_root : MrPlace} {t_root : TyApp} {v_root v_root' : LLBCVal}
     {hole : ValHole}
-    {id_ref : PolyTyId} {tyApps : List TyApp} {cArgs : List Int} {trArgs : List (TraitArg TyApp)}
-    {inner : PolyTyId} {p' : MrPlace} {ℓ : Loan}
+    {nst : Bool} {id_ref : PolyTyId} {tyApps : List TyApp} {cArgs : List Int}
+    {trArgs : List (TraitArg TyApp)} {inner : PolyTyId} {p' : MrPlace} {ℓ : Loan}
     (hgp : getPolyTy? pc.bundle id_ref = .ok (.Ref .Mutable inner)) :
     (ℓ_root ↦addr p_root) -∗
-    HasHolePlace κ t_root p_root v_root hole (.poly id_ref tyApps cArgs trArgs) p'
+    HasHolePlace κ t_root p_root v_root hole (TyApp.polyWith nst id_ref tyApps cArgs trArgs) p'
       (.borrowRes ℓ) -∗
     ⌜setHole v_root hole .bot = some v_root'⌝ -∗
     loanMutAppTok κ γt ℓ_root t_root v_root -∗
@@ -1647,11 +1813,11 @@ theorem loanMutAppTok_endReservedBorrow (κ : InstCtx T GF pc sem) (γt : LLBCTh
 theorem loanMutAppTok_activateReserved_borrow (κ : InstCtx T GF pc sem) (γt : LLBCThreadId)
     {ℓ_root : Loan} {p_root : MrPlace} {t_root : TyApp} {v_root v_root' : LLBCVal}
     {hole : ValHole}
-    {id_ref : PolyTyId} {tyApps : List TyApp} {cArgs : List Int} {trArgs : List (TraitArg TyApp)}
-    {inner : PolyTyId} {p_b : MrPlace} {ℓ : Loan} {v_ret : LLBCVal}
+    {nst : Bool} {id_ref : PolyTyId} {tyApps : List TyApp} {cArgs : List Int}
+    {trArgs : List (TraitArg TyApp)} {inner : PolyTyId} {p_b : MrPlace} {ℓ : Loan} {v_ret : LLBCVal}
     (hgp : getPolyTy? pc.bundle id_ref = .ok (.Ref .Mutable inner)) :
     (ℓ_root ↦addr p_root) -∗
-    HasHolePlace κ t_root p_root v_root hole (.poly id_ref tyApps cArgs trArgs) p_b
+    HasHolePlace κ t_root p_root v_root hole (TyApp.polyWith nst id_ref tyApps cArgs trArgs) p_b
       (.borrowRes ℓ) -∗
     ⌜setHole v_root hole (.borrowMut ℓ v_ret) = some v_root'⌝ -∗
     loanMutAppTok κ γt ℓ_root t_root v_root -∗
@@ -1743,6 +1909,196 @@ theorem loanMutTok_ghost_update_inside_loanShr (κ : InstCtx T GF pc sem) (γt :
       loanMutTok κ γt ℓ_root pty_root v_root' :=
   loanMutAppTok_ghost_update_inside_loanShr κ γt
 
+/-- Transitivity / reborrow-collapse for detached `loanMutAppTok` at the same place & type:
+    collapses `ℓ₀ ↦mut (.loanMut ℓ₁)` and `ℓ₁ ↦mut v_ret` directly into `ℓ₀ ↦mut v_ret` with no
+    `ℓ₀ ↦addr p_root`, `HasHolePlace_nil`, or `setHole_nil` boilerplate. -/
+theorem loanMutAppTok_trans (κ : InstCtx T GF pc sem) (γt : LLBCThreadId)
+    {ℓ₀ ℓ₁ : Loan} {t : TyApp} {v_ret : LLBCVal} :
+    loanMutAppTok κ γt ℓ₀ t (.loanMut ℓ₁) -∗
+    loanMutAppTok κ γt ℓ₁ t v_ret -∗
+      loanMutAppTok κ γt ℓ₀ t v_ret := by
+  iintro H0 H1
+  icases loanMutAppTok_addr κ γt ℓ₀ t (.loanMut ℓ₁) $$ H0 with ⟨%p, #Hp0, H0'⟩
+  ihave Hloan := loanMutAppTok_at_place κ γt $$ Hp0 H0'
+  ihave #Hp1 := evalTyAppPreds_ownPlace_loanMut_to_addr κ t γt p ℓ₁ $$ Hloan
+  ihave Hret := loanMutAppTok_at_place κ γt $$ Hp1 H1
+  iapply loanMutAppTok_of_place κ γt $$ Hp0 Hret
+
+/-- Root-only end-borrow alias for `loanMutAppTok_trans`. -/
+theorem loanMutAppTok_endMutBorrow_root (κ : InstCtx T GF pc sem) (γt : LLBCThreadId)
+    {ℓ₀ ℓ₁ : Loan} {t : TyApp} {v_ret : LLBCVal} :
+    loanMutAppTok κ γt ℓ₀ t (.loanMut ℓ₁) -∗
+    loanMutAppTok κ γt ℓ₁ t v_ret -∗
+      loanMutAppTok κ γt ℓ₀ t v_ret :=
+  loanMutAppTok_trans κ γt
+
+/-- Polymorphic wand variant of `loanMutAppTok_trans` for collapsing a reborrow `ℓ_inner`
+    into an outer loan `ℓ_outer` at any return value `v_ret`. -/
+theorem loanMutAppTok_reborrow_collapse (κ : InstCtx T GF pc sem) (γt : LLBCThreadId)
+    {ℓ_outer ℓ_inner : Loan} {t : TyApp} :
+    loanMutAppTok κ γt ℓ_outer t (.loanMut ℓ_inner) -∗
+      ∀ v_ret : LLBCVal, loanMutAppTok κ γt ℓ_inner t v_ret -∗
+        loanMutAppTok κ γt ℓ_outer t v_ret := by
+  iintro H0 %v_ret H1
+  iapply loanMutAppTok_trans κ γt $$ H0 H1
+
+/-- Cofinite mutable sub-borrow on a detached `loanMutAppTok` with a restoring wand:
+    allocates `ℓ₁ ∉ L` at `hole_in`, returning `loanMutAppTok κ γt ℓ₁ t_sub v_sub` together with
+    a wand plugging any `v_sub'` back into `hole_in` to restore `loanMutAppTok κ γt ℓ₀ t_outer`. -/
+theorem loanMutAppTok_reborrow_wand_cofinite (κ : InstCtx T GF pc sem) (γt : LLBCThreadId)
+    {ℓ₀ : Loan} {p_root : MrPlace} {t_outer : TyApp} {v : LLBCVal}
+    {hole_in : ValHole} {t_sub : TyApp} {p_sub : MrPlace} {v_sub : LLBCVal} (L : List Loan) :
+    (ℓ₀ ↦addr p_root) -∗
+    HasHolePlace κ t_outer p_root v hole_in t_sub p_sub v_sub -∗
+    loanMutAppTok κ γt ℓ₀ t_outer v ==∗
+      ∃ ℓ₁ : Loan, ⌜ℓ₁ ∉ L⌝ ∗ (ℓ₁ ↦addr p_sub) ∗
+        loanMutAppTok κ γt ℓ₁ t_sub v_sub ∗
+        (∀ v_sub' v_out, ⌜setHole v hole_in v_sub' = some v_out⌝ -∗
+          loanMutAppTok κ γt ℓ₁ t_sub v_sub' -∗
+          loanMutAppTok κ γt ℓ₀ t_outer v_out) := by
+  iintro #Hroot #Hhole Htok
+  ihave Hown := loanMutAppTok_at_place κ γt $$ Hroot Htok
+  icases ownValPlace_hole_acc κ $$ Hhole Hown with ⟨Hsub, Hclose⟩
+  imod loanAddrTok_alloc_cofinite (GF := GF) L p_sub with ⟨%ℓ₁, %hnot, #Haddr1⟩
+  imodintro
+  iexists ℓ₁
+  isplitr; · ipureintro; exact hnot
+  isplitr; · iexact Haddr1
+  isplitl [Hsub]
+  · iapply loanMutAppTok_of_place κ γt $$ Haddr1 Hsub
+  · iintro %v_sub' %v_out %hset Htok1'
+    ihave Hsub' := loanMutAppTok_at_place κ γt $$ Haddr1 Htok1'
+    ihave Hout := Hclose $$ %v_sub' %v_out %hset Hsub'
+    iapply loanMutAppTok_of_place κ γt $$ Hroot Hout
+
+/-- Atomic two-slot reborrow + outer-borrow collapse for `p = &mut (*p).f` / `p = &mut *p`:
+    detaches `.borrowMut ℓ₀ v` from `.alloc id_p`, creates a fresh mutable sub-borrow `ℓ₁ ∉ L`
+    at subhole `hole_in` inside `(TyApp.ofPoly κ inner, p_outer, v)`, and collapses `ℓ₀` back
+    into `hole_x` of `.alloc id_x`. -/
+theorem reorg_reborrow_mut_cofinite (κ : InstCtx T GF pc sem) (γt : LLBCThreadId) (γf : GName)
+    {E F : CoPset} {id_x id_p : AllocId} {pty_x pty_p inner : PolyTyId} {v_x v : LLBCVal}
+    {ba_x : Address} {sz_x : Size} {al_x : Align}
+    {hole_x hole_in : ValHole} {p_outer p_sub : MrPlace} {t_sub : TyApp} {v_sub : LLBCVal}
+    {ℓ₀ : Loan} (L : List Loan)
+    (hgp : getPolyTy? pc.bundle pty_p = .ok (.Ref .Mutable inner)) :
+    alloc_info (T := T) id_x .Stack ba_x sz_x al_x -∗
+    HasHolePlace κ (TyApp.ofPoly κ pty_x) (stackPlace id_x ba_x) v_x hole_x
+      (TyApp.ofPoly κ inner) p_outer (.loanMut ℓ₀) -∗
+    HasHolePlace κ (TyApp.ofPoly κ inner) p_outer v hole_in t_sub p_sub v_sub -∗
+    locOwn (GF := GF) γf (.alloc id_x) pty_x v_x -∗
+    locOwn (GF := GF) γf (.alloc id_p) pty_p (.borrowMut ℓ₀ v) -∗
+      LUpd1 κ γt γf E F
+        (iprop(∃ (ℓ₁ : Loan) (v_in_loan v_x' : LLBCVal),
+          ⌜ℓ₁ ∉ L ∧ setHole v hole_in (.loanMut ℓ₁) = some v_in_loan ∧
+            setHole v_x hole_x v_in_loan = some v_x'⌝ ∗
+          (ℓ₁ ↦addr p_sub) ∗
+          locOwn (GF := GF) γf (.alloc id_x) pty_x v_x' ∗
+          locOwn (GF := GF) γf (.alloc id_p) pty_p .bot ∗
+          loanMutAppTok κ γt ℓ₁ t_sub v_sub)) := by
+  iintro #Hinfo_x #Hhole_x #Hhole_in Hown_x Hown_p
+  icases HasHolePlace_getHole κ (TyApp.ofPoly κ pty_x) (stackPlace id_x ba_x) v_x hole_x
+    (TyApp.ofPoly κ inner) p_outer (.loanMut ℓ₀) $$ Hhole_x with %hget_x
+  icases HasHolePlace_no_last_downcast κ (TyApp.ofPoly κ pty_x) (stackPlace id_x ba_x) v_x hole_x
+    (TyApp.ofPoly κ inner) p_outer (.loanMut ℓ₀) $$ Hhole_x with %hnd_x
+  ihave Hdet := reorg_detachMutBorrow_root κ γt γf (E := E) (F := F) hgp $$ Hown_p
+  iapply (LUpd_bind κ γt γf) $$ Hdet
+  rw [loanMutTok_eq_app]
+  iintro ⟨Hbot_p, Htok0⟩
+  ihave Hupd := lupd_loc_acc κ γt γf (E₁ := E) (E₂ := E) (F₁ := F) (F₂ := F)
+    (.alloc id_x) pty_x v_x
+    (Q := fun v_x' => iprop(∃ (ℓ₁ : Loan) (v_in_loan : LLBCVal),
+      ⌜ℓ₁ ∉ L ∧ setHole v hole_in (.loanMut ℓ₁) = some v_in_loan ∧
+        setHole v_x hole_x v_in_loan = some v_x'⌝ ∗
+      (ℓ₁ ↦addr p_sub) ∗ loanMutAppTok κ γt ℓ₁ t_sub v_sub)) $$ Hown_x
+    [Hinfo_x Hhole_x Hhole_in Htok0]
+  · iintro Hcell_x Hpool
+    icases locCells_stack_hole_acc κ γt $$ Hinfo_x Hhole_x Hcell_x with ⟨Hloan0, Hclose_x⟩
+    ihave #Haddr0 := evalTyAppPreds_ownPlace_loanMut_to_addr κ (TyApp.ofPoly κ inner)
+      γt p_outer ℓ₀ $$ Hloan0
+    imod loanMutAppTok_createMutBorrow_cofinite κ γt L $$ Haddr0 Hhole_in Htok0 with
+      ⟨%ℓ₁, %v_in_loan, ⟨%hnot, %hset_in⟩, #Haddr1, Htok0', Htok1⟩
+    obtain ⟨v_x', hset_x⟩ := setHole_some_of_getHole hnd_x hget_x v_in_loan
+    ihave Hown_in := loanMutAppTok_at_place κ γt $$ Haddr0 Htok0'
+    ihave Hcell_x' := Hclose_x $$ %v_in_loan %v_x' %hset_x Hown_in
+    imodintro
+    iexists v_x'
+    iframe Hcell_x' Hpool
+    iexists ℓ₁, v_in_loan
+    isplitr; · ipureintro; exact ⟨hnot, hset_in, hset_x⟩
+    iframe Haddr1 Htok1
+  iapply (LUpd_mono κ γt γf) $$ [Hbot_p] Hupd
+  iintro ⟨%v_x', Hown_x', %ℓ₁, %v_in_loan, ⟨%hnot, %hset_in, %hset_x⟩, #Haddr1, Htok1⟩
+  iexists ℓ₁, v_in_loan, v_x'
+  isplitr; · ipureintro; exact ⟨hnot, hset_in, hset_x⟩
+  iframe Haddr1 Hown_x' Hbot_p Htok1
+
+/-- Root specialization (`hole_x = []`, `hole_in = []`) of `reorg_reborrow_mut_cofinite` for
+    `p = &mut *p` on root slot `.alloc id_x`: requires no `alloc_info`, `HasHolePlace`, or
+    `setHole` witnesses and directly yields `locOwn γf (.alloc id_x) inner (.loanMut ℓ₁)`. -/
+theorem reorg_reborrow_mut_root_cofinite (κ : InstCtx T GF pc sem) (γt : LLBCThreadId) (γf : GName)
+    {E F : CoPset} {id_x id_p : AllocId} {inner pty_p : PolyTyId} {ℓ₀ : Loan} {v : LLBCVal}
+    (L : List Loan)
+    (hgp : getPolyTy? pc.bundle pty_p = .ok (.Ref .Mutable inner)) :
+    locOwn (GF := GF) γf (.alloc id_x) inner (.loanMut ℓ₀) -∗
+    locOwn (GF := GF) γf (.alloc id_p) pty_p (.borrowMut ℓ₀ v) -∗
+      LUpd1 κ γt γf E F
+        (iprop(∃ (ℓ₁ : Loan) (p_x : MrPlace),
+          ⌜ℓ₁ ∉ L⌝ ∗
+          (ℓ₁ ↦addr p_x) ∗
+          locOwn (GF := GF) γf (.alloc id_x) inner (.loanMut ℓ₁) ∗
+          locOwn (GF := GF) γf (.alloc id_p) pty_p .bot ∗
+          loanMutTok κ γt ℓ₁ inner v)) := by
+  iintro Hown_x Hown_p
+  ihave Hinfo_upd := lupd_loc_stack_info κ γt γf (E := E) (F := F) id_x inner (.loanMut ℓ₀) $$ Hown_x
+  iapply (LUpd_bind κ γt γf) $$ Hinfo_upd
+  iintro ⟨Hown_x', %ba_x, %sz_x, %al_x, %rty_x, _, #Hinfo_x⟩
+  ihave Hreb := reorg_reborrow_mut_cofinite κ γt γf (E := E) (F := F)
+    (hole_x := []) (hole_in := []) (p_outer := stackPlace id_x ba_x)
+    (p_sub := stackPlace id_x ba_x) (t_sub := TyApp.ofPoly κ inner) (v_sub := v) L hgp $$
+    Hinfo_x [] [] Hown_x' Hown_p
+  · iapply HasHolePlace_nil
+  · iapply HasHolePlace_nil
+  iapply (LUpd_mono κ γt γf) $$ [] Hreb
+  iintro ⟨%ℓ₁, %v_in_loan, %v_x', ⟨%hnot, %hset_in, %hset_x⟩, #Haddr1, Hown_x'', Hbot_p, Htok1⟩
+  simp only [setHole_nil, Option.some.injEq] at hset_in hset_x
+  subst hset_in; subst hset_x
+  iexists ℓ₁, (stackPlace id_x ba_x)
+  isplitr; · ipureintro; exact hnot
+  rw [loanMutTok_eq_app]
+  iframe Haddr1 Hown_x'' Hbot_p Htok1
+
+/-- Mutable dual of `reorg_subborrow_shr_cofinite` for parameter reborrows: detaches
+    `locOwn γf (.alloc id_p) pty_p (.borrowMut ℓ₀ v)` and sub-borrows at `hole_in`, returning
+    `ℓ₁ ∉ L`, `.alloc id_p` set to `.bot`, `loanMutAppTok κ γt ℓ₁ t_sub v_sub`, and a closing
+    wand restoring `loanMutAppTok κ γt ℓ₀ (TyApp.ofPoly κ inner) v_out`. -/
+theorem reorg_reborrow_mut_wand_cofinite (κ : InstCtx T GF pc sem) (γt : LLBCThreadId) (γf : GName)
+    {E F : CoPset} {id_p : AllocId} {pty_p inner : PolyTyId}
+    {ℓ₀ : Loan} {p_root : MrPlace} {v : LLBCVal}
+    {hole_in : ValHole} {t_sub : TyApp} {p_sub : MrPlace} {v_sub : LLBCVal} (L : List Loan)
+    (hgp : getPolyTy? pc.bundle pty_p = .ok (.Ref .Mutable inner)) :
+    (ℓ₀ ↦addr p_root) -∗
+    HasHolePlace κ (TyApp.ofPoly κ inner) p_root v hole_in t_sub p_sub v_sub -∗
+    locOwn (GF := GF) γf (.alloc id_p) pty_p (.borrowMut ℓ₀ v) -∗
+      LUpd1 κ γt γf E F
+        (iprop(∃ ℓ₁ : Loan, ⌜ℓ₁ ∉ L⌝ ∗ (ℓ₁ ↦addr p_sub) ∗
+          locOwn (GF := GF) γf (.alloc id_p) pty_p .bot ∗
+          loanMutAppTok κ γt ℓ₁ t_sub v_sub ∗
+          (∀ v_sub' v_out, ⌜setHole v hole_in v_sub' = some v_out⌝ -∗
+            loanMutAppTok κ γt ℓ₁ t_sub v_sub' -∗
+            loanMutAppTok κ γt ℓ₀ (TyApp.ofPoly κ inner) v_out))) := by
+  iintro #Hroot #Hhole Hown
+  ihave Hdet := reorg_detachMutBorrow_root κ γt γf (E := E) (F := F) hgp $$ Hown
+  iapply (LUpd_bind κ γt γf) $$ Hdet
+  rw [loanMutTok_eq_app]
+  iintro ⟨Hbot, Htok⟩
+  ihave Hreb0 := loanMutAppTok_reborrow_wand_cofinite κ γt L $$ Hroot Hhole Htok
+  ihave Hreb := LUpd_bupd (κ := κ) (γt := γt) (γf := γf) (E := E) (F := F) $$ Hreb0
+  iapply (LUpd_mono κ γt γf) $$ [Hbot] Hreb
+  iintro ⟨%ℓ₁, %hnot, #Haddr1, Htok1, Hwand⟩
+  iexists ℓ₁
+  isplitr; · ipureintro; exact hnot
+  iframe Haddr1 Hbot Htok1 Hwand
+
 /-! ### Anonymous Ghost Slot Rules (`.anon u`) -/
 
 /-- Detach a root `.borrowMut ℓ v_in` from an anonymous ghost slot `.anon u`, setting
@@ -1768,8 +2124,8 @@ theorem reorg_anon_detachMutBorrow (κ : InstCtx T GF pc sem) (γt : LLBCThreadI
       change evalOwnNoAddr κ (evalTyAppPreds κ) (TyApp.ofPoly κ pty) γt (.borrowMut ℓ v_in) 64 =
         iprop(⌜False⌝)
       unfold TyApp.ofPoly at h1 ⊢
-      unfold evalOwnNoAddr
-      simp only [h1]
+      rw [evalOwnNoAddr_poly]; unfold evalOwnNoAddrPoly
+      simp only [TyApp.polyWith_true, h1]
     rw [hf]
     icases Hna with %h; cases h
   | ok rty =>
@@ -1821,14 +2177,10 @@ theorem reorg_endMutBorrow_anon (κ : InstCtx T GF pc sem) (γt : LLBCThreadId) 
   iintro #Hinfo #Hhole %hset Hstack Hanon
   ihave Hdet := reorg_anon_detachMutBorrow κ γt γf (E := E) (F := F) hgp $$ Hanon
   iapply (LUpd_bind κ γt γf) $$ Hdet
+  rw [loanMutTok_eq_app]
   iintro ⟨Hanon_bot, Htok⟩
-  iunfold loanMutTok at Htok
-  icases Htok with ⟨%p_t, #Hp_t, Hin_t⟩
-  ihave Htok' : loanMutAppTok κ γt ℓ (TyApp.ofPoly κ inner) v_ret $$ [Hin_t]
-  · iapply loanMutAppTok_of_place κ γt $$ Hp_t [Hin_t]
-    iunfold ownValPlace at Hin_t; iexact Hin_t
   ihave Hend := reorg_endMutBorrow_from_mut κ γt γf (E := E) (F := F) $$
-    Hinfo Hhole %hset Hstack Htok'
+    Hinfo Hhole %hset Hstack Htok
   iapply (LUpd_mono κ γt γf) $$ [Hanon_bot] Hend
   iintro Hstack'
   iframe Hstack' Hanon_bot

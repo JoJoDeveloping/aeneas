@@ -21,7 +21,8 @@
   - Section 3: Multi-Step Path Focusing (`HasHoleTrace`, `HasPureHolePlace`,
       `HasHolePlace`, `HasHolePlace_getHole`, `HasHolePlace_append`,
       `ownValPlace_hole_acc`, `shrValPlace_hole_acc`, `ownPolyPlace_hole_acc`,
-      `shrPolyPlace_hole_acc`, `ownValPlace_pure_hole_acc`, `shrValPlace_pure_hole_acc`)
+      `shrPolyPlace_hole_acc`, `ownValPlace_pure_hole_acc`, `shrValPlace_pure_hole_acc`,
+      `HasStepTrace_noCycleStubs`, `HasHoleTrace_noCycleStubs`, `HasHolePlace_noCycleStubs`)
 -/
 import Proofs.LLBC.ValOwnFix
 import Proofs.LLBC.Holes
@@ -254,6 +255,22 @@ private theorem except_bind_ok_holes {ε α β : Type} {x : Except ε α} {f : �
   | error e => simp [hx, bind, Except.bind] at h
   | ok a => simp [hx, bind, Except.bind] at h; exact ⟨a, rfl, h⟩
 
+private theorem resolve?_polyWith_parts (κ : InstCtx T GF pc sem)
+    {nst : Bool} {id : PolyTyId} {tyApps : List TyApp} {cArgs : List Int} {trArgs : List (TraitArg TyApp)}
+    {allowPo : Bool} {rty : ResolvedTy}
+    (hres : TyApp.resolve? T pc κ (TyApp.polyWith nst id tyApps cArgs trArgs) allowPo 64 = .ok rty) :
+    ∃ (rTys : List ResolvedTy) (rTrs : List ResolvedTraitRef) (pty : PolyTyDef),
+      TyApp.resolveList? T pc κ tyApps true 64 = .ok rTys ∧
+      TyApp.resolveTraitArgs? T pc κ trArgs = .ok rTrs ∧
+      getPolyTy? pc.bundle id = .ok pty := by
+  rw [TyApp.resolve?_polyWith pc κ nst id tyApps cArgs trArgs allowPo 64] at hres
+  obtain ⟨rTys, hrl, hrest⟩ := except_bind_ok_holes hres
+  obtain ⟨rTrs, htrs, hpoly⟩ := except_bind_ok_holes hrest
+  unfold MiniRust.Poly.resolvePoly? at hpoly
+  dsimp only at hpoly
+  obtain ⟨pty, hgp, _⟩ := except_bind_ok_holes hpoly
+  exact ⟨rTys, rTrs, pty, hrl, htrs, hgp⟩
+
 private theorem resolve?_poly_parts (κ : InstCtx T GF pc sem)
     {id : PolyTyId} {tyApps : List TyApp} {cArgs : List Int} {trArgs : List (TraitArg TyApp)}
     {allowPo : Bool} {rty : ResolvedTy}
@@ -261,14 +278,8 @@ private theorem resolve?_poly_parts (κ : InstCtx T GF pc sem)
     ∃ (rTys : List ResolvedTy) (rTrs : List ResolvedTraitRef) (pty : PolyTyDef),
       TyApp.resolveList? T pc κ tyApps true 64 = .ok rTys ∧
       TyApp.resolveTraitArgs? T pc κ trArgs = .ok rTrs ∧
-      getPolyTy? pc.bundle id = .ok pty := by
-  unfold TyApp.resolve? at hres
-  obtain ⟨rTys, hrl, hrest⟩ := except_bind_ok_holes hres
-  obtain ⟨rTrs, htrs, hpoly⟩ := except_bind_ok_holes hrest
-  unfold MiniRust.Poly.resolvePoly? at hpoly
-  dsimp only at hpoly
-  obtain ⟨pty, hgp, _⟩ := except_bind_ok_holes hpoly
-  exact ⟨rTys, rTrs, pty, hrl, htrs, hgp⟩
+      getPolyTy? pc.bundle id = .ok pty :=
+  resolve?_polyWith_parts κ (nst := true) hres
 
 theorem evalTyAppPreds_poly_ownPlace_array (κ : InstCtx T GF pc sem)
     {id : PolyTyId} {tyApps : List TyApp} {cArgs : List Int} {trArgs : List (TraitArg TyApp)}
@@ -287,8 +298,8 @@ theorem evalTyAppPreds_poly_ownPlace_array (κ : InstCtx T GF pc sem)
       iprop(∃ id off, place_meta T p rty.ty id off ∗
         evalOwnPlaceArrayElems κ (evalTyAppPreds κ) (.poly elem tyApps cArgs trArgs)
           p elemSz 0 γt vs 64) := by
-  rw [evalTyAppPreds_ownPlace]; unfold evalOwnPlace
-  simp only [hres, hrl, htrs, hgp, harr, hlay, hlen, beq_self_eq_true, ↓reduceIte]
+  rw [evalTyAppPreds_ownPlace, evalOwnPlace_poly]; unfold evalOwnPlacePoly
+  simp only [TyApp.polyWith_true, hres, hrl, htrs, hgp, harr, hlay, hlen, beq_self_eq_true, ↓reduceIte]
 
 theorem evalTyAppPreds_poly_shrPlace_array (κ : InstCtx T GF pc sem)
     {id : PolyTyId} {tyApps : List TyApp} {cArgs : List Int} {trArgs : List (TraitArg TyApp)}
@@ -307,8 +318,8 @@ theorem evalTyAppPreds_poly_shrPlace_array (κ : InstCtx T GF pc sem)
       iprop(∃ id off, place_meta T p rty.ty id off ∗
         evalShrPlaceArrayElems κ (evalTyAppPreds κ) (.poly elem tyApps cArgs trArgs)
           q p elemSz 0 γt vs 64) := by
-  rw [evalTyAppPreds_shrPlace]; unfold evalShrPlace
-  simp only [hres, hrl, htrs, hgp, harr, hlay, hlen, beq_self_eq_true, ↓reduceIte]
+  rw [evalTyAppPreds_shrPlace, evalShrPlace_poly]; unfold evalShrPlacePoly
+  simp only [TyApp.polyWith_true, hres, hrl, htrs, hgp, harr, hlay, hlen, beq_self_eq_true, ↓reduceIte]
 
 theorem evalTyAppPreds_poly_shrPlace_adtAlias (κ : InstCtx T GF pc sem)
     {id : PolyTyId} {tyApps : List TyApp} {cArgs : List Int} {trArgs : List (TraitArg TyApp)}
@@ -325,18 +336,18 @@ theorem evalTyAppPreds_poly_shrPlace_adtAlias (κ : InstCtx T GF pc sem)
       { tyArgs := rTys, constArgs := cArgs, traitArgs := rTrs } cArgs' trArgs' 63 =
       .ok (mConsts', rTraits'))
     (γt : LLBCThreadId) (q : Qp) (p : MrPlace) (v : LLBCVal) :
-    let subApps := tArgs.map (fun tid => TyApp.poly tid tyApps cArgs trArgs)
+    let subApps := mkAdtSubApps pc.bundle adt tArgs tyApps cArgs trArgs
     let subTrArgs := buildTraitArgs pc.bundle tyApps cArgs trArgs trArgs' rTraits'
     (evalTyAppPreds κ (.poly id tyApps cArgs trArgs)).shrPlace γt q p v =
       evalShrPlace κ (evalTyAppPreds κ) (.poly inner subApps mConsts' subTrArgs) γt q p v 63 := by
-  rw [evalTyAppPreds_shrPlace]
+  rw [evalTyAppPreds_shrPlace, evalShrPlace_poly]
   let rhs : IProp GF := evalShrPlace κ (evalTyAppPreds κ)
-    (.poly inner (tArgs.map (fun tid => TyApp.poly tid tyApps cArgs trArgs)) mConsts'
+    (.poly inner (mkAdtSubApps pc.bundle adt tArgs tyApps cArgs trArgs) mConsts'
       (buildTraitArgs pc.bundle tyApps cArgs trArgs trArgs' rTraits'))
     γt q p v 63
-  change evalShrPlace κ (evalTyAppPreds κ) (.poly id tyApps cArgs trArgs) γt q p v 64 = rhs
-  unfold evalShrPlace
-  simp only [hres, hrl, htrs, hgp, hadt, hct, hkind]
+  change evalShrPlacePoly κ (evalTyAppPreds κ) true id tyApps cArgs trArgs γt q p v 64 = rhs
+  unfold evalShrPlacePoly
+  simp only [TyApp.polyWith_true, hres, hrl, htrs, hgp, hadt, hct, hkind]
   rfl
 
 private def isOuterOrBot : LLBCVal → Bool
@@ -354,9 +365,10 @@ private theorem evalOwnPlace_resolve_bot (κ : InstCtx T GF pc sem)
     (γt : LLBCThreadId) (p : MrPlace) :
     ∀ (a : TyApp) {rty : ResolvedTy},
       TyApp.resolve? T pc κ a false 64 = .ok rty →
+      rty.pointee.layout.isSized = true →
       live_place_pts_uninit T pc.env p (.own 1) rty.ty ⊣⊢@{IProp GF}
         (evalTyAppPreds κ a).ownPlace γt p .bot
-  | .base i, rty, hres_a => by
+  | .base i, rty, hres_a, hsized => by
     rw [evalTyAppPreds_ownPlace]; unfold evalOwnPlace; unfold TyApp.resolve? at hres_a
     cases hi : κ.tyArgs[i]? with
     | none => simp [hi, throw, throwThe, MonadExceptOf.throw] at hres_a
@@ -366,8 +378,8 @@ private theorem evalOwnPlace_resolve_bot (κ : InstCtx T GF pc sem)
       · simp [throw, throwThe, MonadExceptOf.throw] at hres_a
       · simp only [Pure.pure, Except.pure, Except.ok.injEq] at hres_a
         subst hres_a
-        exact I.ownPlace_bot γt p |>.symm
-  | .assoc c aid, rty, hres_a => by
+        exact (I.ownPlace_bot γt p hsized).symm
+  | .assoc c aid, rty, hres_a, hsized => by
     rw [evalTyAppPreds_ownPlace]; unfold evalOwnPlace; unfold TyApp.resolve? at hres_a
     cases ha : κ.traitArgs[c]?.bind (·.assocSem aid) with
     | none => simp [ha, throw, throwThe, MonadExceptOf.throw] at hres_a
@@ -377,23 +389,17 @@ private theorem evalOwnPlace_resolve_bot (κ : InstCtx T GF pc sem)
       · simp [throw, throwThe, MonadExceptOf.throw] at hres_a
       · simp only [Pure.pure, Except.pure, Except.ok.injEq] at hres_a
         subst hres_a
-        exact I.ownPlace_bot γt p |>.symm
-  | .poly id' ts' cs' trs', rty, hres_a => by
-    obtain ⟨rTys', rTrs', pty', hrl', htrs', hgp'⟩ := resolve?_poly_parts κ hres_a
-    rw [evalTyAppPreds_ownPlace]; unfold evalOwnPlace
-    simp only [hres_a, hrl', htrs', hgp']
+        exact (I.ownPlace_bot γt p hsized).symm
+  | .poly id' ts' cs' trs', rty, hres_a, _hsized => by
+    obtain ⟨rTys', rTrs', pty', hrl', htrs', hgp'⟩ := resolve?_polyWith_parts κ (nst := true) hres_a
+    rw [evalTyAppPreds_ownPlace, evalOwnPlace_poly]; unfold evalOwnPlacePoly
+    simp only [TyApp.polyWith_true, hres_a, hrl', htrs', hgp']
     exact BIBase.BiEntails.rfl
-  | .stripTrees inner, rty, hres_a => by
-    unfold TyApp.resolve? at hres_a
-    cases hri : TyApp.resolve? T pc κ inner false 64 with
-    | error e => simp [hri, Except.map] at hres_a
-    | ok rty' =>
-      simp only [hri, Except.map, Except.ok.injEq] at hres_a
-      have hty : rty.ty = rty'.ty := by rw [← hres_a]; rfl
-      rw [hty, evalTyAppPreds_ownPlace]
-      unfold evalOwnPlace
-      rw [← evalTyAppPreds_ownPlace]
-      exact evalOwnPlace_resolve_bot κ γt p inner hri
+  | .polyNoTrees id' ts' cs' trs', rty, hres_a, _hsized => by
+    obtain ⟨rTys', rTrs', pty', hrl', htrs', hgp'⟩ := resolve?_polyWith_parts κ (nst := false) hres_a
+    rw [evalTyAppPreds_ownPlace, evalOwnPlace_polyNoTrees]; unfold evalOwnPlacePoly
+    simp only [TyApp.polyWith_false, hres_a, hrl', htrs', hgp']
+    exact BIBase.BiEntails.rfl
 
 private theorem evalOwnPlace_resolve_loanMut (κ : InstCtx T GF pc sem)
     (γt : LLBCThreadId) (p : MrPlace) (ℓ : Loan) :
@@ -412,17 +418,15 @@ private theorem evalOwnPlace_resolve_loanMut (κ : InstCtx T GF pc sem)
     | none => simp [ha, throw, throwThe, MonadExceptOf.throw] at hres_a
     | some I => exact I.ownPlace_loanMut γt p ℓ |>.symm
   | .poly id' ts' cs' trs', rty, hres_a => by
-    obtain ⟨rTys', rTrs', pty', hrl', htrs', hgp'⟩ := resolve?_poly_parts κ hres_a
-    rw [evalTyAppPreds_ownPlace]; unfold evalOwnPlace
-    simp only [hres_a, hrl', htrs', hgp']
+    obtain ⟨rTys', rTrs', pty', hrl', htrs', hgp'⟩ := resolve?_polyWith_parts κ (nst := true) hres_a
+    rw [evalTyAppPreds_ownPlace, evalOwnPlace_poly]; unfold evalOwnPlacePoly
+    simp only [TyApp.polyWith_true, hres_a, hrl', htrs', hgp']
     exact BIBase.BiEntails.rfl
-  | .stripTrees inner, rty, hres_a => by
-    unfold TyApp.resolve? at hres_a
-    cases hri : TyApp.resolve? T pc κ inner false 64 with
-    | error e => simp [hri, Except.map] at hres_a
-    | ok rty' =>
-      rw [evalTyAppPreds_ownPlace]; unfold evalOwnPlace; rw [← evalTyAppPreds_ownPlace]
-      exact evalOwnPlace_resolve_loanMut κ γt p ℓ inner hri
+  | .polyNoTrees id' ts' cs' trs', rty, hres_a => by
+    obtain ⟨rTys', rTrs', pty', hrl', htrs', hgp'⟩ := resolve?_polyWith_parts κ (nst := false) hres_a
+    rw [evalTyAppPreds_ownPlace, evalOwnPlace_polyNoTrees]; unfold evalOwnPlacePoly
+    simp only [TyApp.polyWith_false, hres_a, hrl', htrs', hgp']
+    exact BIBase.BiEntails.rfl
 
 private theorem evalOwnPlace_resolve_loanShr (κ : InstCtx T GF pc sem)
     (γt : LLBCThreadId) (p : MrPlace) (ℓ : Loan) (snap : LLBCVal) :
@@ -441,17 +445,15 @@ private theorem evalOwnPlace_resolve_loanShr (κ : InstCtx T GF pc sem)
     | none => simp [ha, throw, throwThe, MonadExceptOf.throw] at hres_a
     | some I => exact I.ownPlace_loanShr γt p ℓ snap |>.symm
   | .poly id' ts' cs' trs', rty, hres_a => by
-    obtain ⟨rTys', rTrs', pty', hrl', htrs', hgp'⟩ := resolve?_poly_parts κ hres_a
-    rw [evalTyAppPreds_ownPlace]; unfold evalOwnPlace
-    simp only [hres_a, hrl', htrs', hgp']
+    obtain ⟨rTys', rTrs', pty', hrl', htrs', hgp'⟩ := resolve?_polyWith_parts κ (nst := true) hres_a
+    rw [evalTyAppPreds_ownPlace, evalOwnPlace_poly]; unfold evalOwnPlacePoly
+    simp only [TyApp.polyWith_true, hres_a, hrl', htrs', hgp']
     exact BIBase.BiEntails.rfl
-  | .stripTrees inner, rty, hres_a => by
-    unfold TyApp.resolve? at hres_a
-    cases hri : TyApp.resolve? T pc κ inner false 64 with
-    | error e => simp [hri, Except.map] at hres_a
-    | ok rty' =>
-      rw [evalTyAppPreds_ownPlace]; unfold evalOwnPlace; rw [← evalTyAppPreds_ownPlace]
-      exact evalOwnPlace_resolve_loanShr κ γt p ℓ snap inner hri
+  | .polyNoTrees id' ts' cs' trs', rty, hres_a => by
+    obtain ⟨rTys', rTrs', pty', hrl', htrs', hgp'⟩ := resolve?_polyWith_parts κ (nst := false) hres_a
+    rw [evalTyAppPreds_ownPlace, evalOwnPlace_polyNoTrees]; unfold evalOwnPlacePoly
+    simp only [TyApp.polyWith_false, hres_a, hrl', htrs', hgp']
+    exact BIBase.BiEntails.rfl
 
 theorem evalTyAppPreds_poly_ownPlace_typeVar_all (κ : InstCtx T GF pc sem)
     {id : PolyTyId} {tyApps : List TyApp} {cArgs : List Int} {trArgs : List (TraitArg TyApp)}
@@ -463,16 +465,17 @@ theorem evalTyAppPreds_poly_ownPlace_typeVar_all (κ : InstCtx T GF pc sem)
     (hgp : getPolyTy? pc.bundle id = .ok (.TypeVar 0 vid))
     (harg : tyApps[vid]? = some a)
     (hres_a : TyApp.resolve? T pc κ a false 64 = .ok rty)
+    (hsized : rty.pointee.layout.isSized = true)
     (γt : LLBCThreadId) (p : MrPlace) (v : LLBCVal) :
     (evalTyAppPreds κ (.poly id tyApps cArgs trArgs)).ownPlace γt p v ⊣⊢@{IProp GF}
       (evalTyAppPreds κ a).ownPlace γt p v := by
   cases hv : isOuterOrBot v with
   | false =>
-    rw [evalTyAppPreds_ownPlace, evalTyAppPreds_ownPlace]
+    rw [evalTyAppPreds_ownPlace, evalTyAppPreds_ownPlace, evalOwnPlace_poly]
     let rhs : IProp GF := evalOwnPlace κ (evalTyAppPreds κ) a γt p v 64
-    change evalOwnPlace κ (evalTyAppPreds κ) (.poly id tyApps cArgs trArgs) γt p v 64 ⊣⊢@{IProp GF} rhs
-    unfold evalOwnPlace
-    simp only [hres, hrl, htrs, hgp, beq_self_eq_true, ↓reduceIte]
+    change evalOwnPlacePoly κ (evalTyAppPreds κ) true id tyApps cArgs trArgs γt p v 64 ⊣⊢@{IProp GF} rhs
+    unfold evalOwnPlacePoly
+    simp only [TyApp.polyWith_true, hres, hrl, htrs, hgp, beq_self_eq_true, ↓reduceIte]
     cases v <;> simp [isOuterOrBot] at hv <;> dsimp only <;>
       · split
         · rename_i a' ha'; rw [harg] at ha'; cases ha'; exact BIBase.BiEntails.rfl
@@ -482,19 +485,22 @@ theorem evalTyAppPreds_poly_ownPlace_typeVar_all (κ : InstCtx T GF pc sem)
     · rw [evalTyAppPreds_ownPlace]
       have hlhs : evalOwnPlace κ (evalTyAppPreds κ) (.poly id tyApps cArgs trArgs) γt p .bot 64 =
           live_place_pts_uninit T pc.env p (.own 1) rty.ty := by
-        unfold evalOwnPlace; simp only [hres, hrl, htrs, hgp]
+        rw [evalOwnPlace_poly]; unfold evalOwnPlacePoly
+        simp only [TyApp.polyWith_true, hres, hrl, htrs, hgp]
       rw [hlhs]
-      exact evalOwnPlace_resolve_bot κ γt p a hres_a
+      exact evalOwnPlace_resolve_bot κ γt p a hres_a hsized
     · rw [evalTyAppPreds_ownPlace]
       have hlhs : evalOwnPlace κ (evalTyAppPreds κ) (.poly id tyApps cArgs trArgs) γt p (.loanMut ℓ) 64 =
           iprop(ℓ ↦addr p) := by
-        unfold evalOwnPlace; simp only [hres, hrl, htrs, hgp]
+        rw [evalOwnPlace_poly]; unfold evalOwnPlacePoly
+        simp only [TyApp.polyWith_true, hres, hrl, htrs, hgp]
       rw [hlhs]
       exact evalOwnPlace_resolve_loanMut κ γt p ℓ a hres_a
     · rw [evalTyAppPreds_ownPlace]
       have hlhs : evalOwnPlace κ (evalTyAppPreds κ) (.poly id tyApps cArgs trArgs) γt p (.loanShr ℓ snap) 64 =
           iprop(ℓ ↦addr p) := by
-        unfold evalOwnPlace; simp only [hres, hrl, htrs, hgp]
+        rw [evalOwnPlace_poly]; unfold evalOwnPlacePoly
+        simp only [TyApp.polyWith_true, hres, hrl, htrs, hgp]
       rw [hlhs]
       exact evalOwnPlace_resolve_loanShr κ γt p ℓ snap a hres_a
 
@@ -513,25 +519,25 @@ theorem evalTyAppPreds_poly_ownPlace_adtAlias_all (κ : InstCtx T GF pc sem)
       { tyArgs := rTys, constArgs := cArgs, traitArgs := rTrs } cArgs' trArgs' 63 =
       .ok (mConsts', rTraits'))
     (hres_mid : TyApp.resolve? T pc κ
-      (.poly inner (tArgs.map (fun tid => TyApp.poly tid tyApps cArgs trArgs)) mConsts'
+      (.poly inner (mkAdtSubApps pc.bundle adt tArgs tyApps cArgs trArgs) mConsts'
         (buildTraitArgs pc.bundle tyApps cArgs trArgs trArgs' rTraits'))
       false 64 = .ok rty)
     (γt : LLBCThreadId) (p : MrPlace) (v : LLBCVal) :
-    let subApps := tArgs.map (fun tid => TyApp.poly tid tyApps cArgs trArgs)
+    let subApps := mkAdtSubApps pc.bundle adt tArgs tyApps cArgs trArgs
     let subTrArgs := buildTraitArgs pc.bundle tyApps cArgs trArgs trArgs' rTraits'
     (evalTyAppPreds κ (.poly id tyApps cArgs trArgs)).ownPlace γt p v =
       evalOwnPlace κ (evalTyAppPreds κ) (.poly inner subApps mConsts' subTrArgs) γt p v 63 := by
   dsimp only
   cases hv : isOuterOrBot v with
   | false =>
-    rw [evalTyAppPreds_ownPlace]
+    rw [evalTyAppPreds_ownPlace, evalOwnPlace_poly]
     let rhs : IProp GF := evalOwnPlace κ (evalTyAppPreds κ)
-      (.poly inner (tArgs.map (fun tid => TyApp.poly tid tyApps cArgs trArgs)) mConsts'
+      (.poly inner (mkAdtSubApps pc.bundle adt tArgs tyApps cArgs trArgs) mConsts'
         (buildTraitArgs pc.bundle tyApps cArgs trArgs trArgs' rTraits'))
       γt p v 63
-    change evalOwnPlace κ (evalTyAppPreds κ) (.poly id tyApps cArgs trArgs) γt p v 64 = rhs
-    unfold evalOwnPlace
-    simp only [hres, hrl, htrs, hgp, hadt, hct, hkind]
+    change evalOwnPlacePoly κ (evalTyAppPreds κ) true id tyApps cArgs trArgs γt p v 64 = rhs
+    unfold evalOwnPlacePoly
+    simp only [TyApp.polyWith_true, hres, hrl, htrs, hgp, hadt, hct, hkind]
     cases v <;> simp [isOuterOrBot] at hv <;> rfl
   | true =>
     rcases eq_outer_of_isOuterOrBot hv with rfl | ⟨ℓ, rfl⟩ | ⟨ℓ, snap, rfl⟩
@@ -539,34 +545,40 @@ theorem evalTyAppPreds_poly_ownPlace_adtAlias_all (κ : InstCtx T GF pc sem)
       obtain ⟨rSub, rTrs', pty', hrl', htrs', hgp'⟩ := resolve?_poly_parts κ hres_mid
       have hlhs : evalOwnPlace κ (evalTyAppPreds κ) (.poly id tyApps cArgs trArgs) γt p .bot 64 =
           live_place_pts_uninit T pc.env p (.own 1) rty.ty := by
-        unfold evalOwnPlace; simp only [hres, hrl, htrs, hgp]
+        rw [evalOwnPlace_poly]; unfold evalOwnPlacePoly
+        simp only [TyApp.polyWith_true, hres, hrl, htrs, hgp]
       have hrhs : evalOwnPlace κ (evalTyAppPreds κ)
-          (.poly inner (tArgs.map (fun tid => TyApp.poly tid tyApps cArgs trArgs)) mConsts'
+          (.poly inner (mkAdtSubApps pc.bundle adt tArgs tyApps cArgs trArgs) mConsts'
             (buildTraitArgs pc.bundle tyApps cArgs trArgs trArgs' rTraits'))
           γt p .bot 63 = live_place_pts_uninit T pc.env p (.own 1) rty.ty := by
-        unfold evalOwnPlace; simp only [hres_mid, hrl', htrs', hgp']
+        rw [evalOwnPlace_poly (aliasFuel := 63)]; unfold evalOwnPlacePoly
+        simp only [TyApp.polyWith_true, hres_mid, hrl', htrs', hgp']
       rw [hlhs, hrhs]
     · rw [evalTyAppPreds_ownPlace]
       obtain ⟨rSub, rTrs', pty', hrl', htrs', hgp'⟩ := resolve?_poly_parts κ hres_mid
       have hlhs : evalOwnPlace κ (evalTyAppPreds κ) (.poly id tyApps cArgs trArgs) γt p (.loanMut ℓ) 64 =
           iprop(ℓ ↦addr p) := by
-        unfold evalOwnPlace; simp only [hres, hrl, htrs, hgp]
+        rw [evalOwnPlace_poly]; unfold evalOwnPlacePoly
+        simp only [TyApp.polyWith_true, hres, hrl, htrs, hgp]
       have hrhs : evalOwnPlace κ (evalTyAppPreds κ)
-          (.poly inner (tArgs.map (fun tid => TyApp.poly tid tyApps cArgs trArgs)) mConsts'
+          (.poly inner (mkAdtSubApps pc.bundle adt tArgs tyApps cArgs trArgs) mConsts'
             (buildTraitArgs pc.bundle tyApps cArgs trArgs trArgs' rTraits'))
           γt p (.loanMut ℓ) 63 = iprop(ℓ ↦addr p) := by
-        unfold evalOwnPlace; simp only [hres_mid, hrl', htrs', hgp']
+        rw [evalOwnPlace_poly (aliasFuel := 63)]; unfold evalOwnPlacePoly
+        simp only [TyApp.polyWith_true, hres_mid, hrl', htrs', hgp']
       rw [hlhs, hrhs]
     · rw [evalTyAppPreds_ownPlace]
       obtain ⟨rSub, rTrs', pty', hrl', htrs', hgp'⟩ := resolve?_poly_parts κ hres_mid
       have hlhs : evalOwnPlace κ (evalTyAppPreds κ) (.poly id tyApps cArgs trArgs) γt p (.loanShr ℓ snap) 64 =
           iprop(ℓ ↦addr p) := by
-        unfold evalOwnPlace; simp only [hres, hrl, htrs, hgp]
+        rw [evalOwnPlace_poly]; unfold evalOwnPlacePoly
+        simp only [TyApp.polyWith_true, hres, hrl, htrs, hgp]
       have hrhs : evalOwnPlace κ (evalTyAppPreds κ)
-          (.poly inner (tArgs.map (fun tid => TyApp.poly tid tyApps cArgs trArgs)) mConsts'
+          (.poly inner (mkAdtSubApps pc.bundle adt tArgs tyApps cArgs trArgs) mConsts'
             (buildTraitArgs pc.bundle tyApps cArgs trArgs trArgs' rTraits'))
           γt p (.loanShr ℓ snap) 63 = iprop(ℓ ↦addr p) := by
-        unfold evalOwnPlace; simp only [hres_mid, hrl', htrs', hgp']
+        rw [evalOwnPlace_poly (aliasFuel := 63)]; unfold evalOwnPlacePoly
+        simp only [TyApp.polyWith_true, hres_mid, hrl', htrs', hgp']
       rw [hlhs, hrhs]
 
 theorem evalOwnPlace_63_eq_64_base (κ : InstCtx T GF pc sem) (i : Nat)
@@ -593,54 +605,6 @@ theorem evalShrPlace_63_eq_64_assoc (κ : InstCtx T GF pc sem) (c a : Nat)
       (evalTyAppPreds κ (.assoc c a)).shrPlace γt q p v := by
   rw [evalTyAppPreds_shrPlace]; unfold evalShrPlace; rfl
 
-theorem evalOwnPlace_63_eq_64_nonAlias (κ : InstCtx T GF pc sem)
-    {id : PolyTyId} {tyApps : List TyApp} {cArgs : List Int} {trArgs : List (TraitArg TyApp)}
-    {rty : ResolvedTy} {rTys : List ResolvedTy} {rTrs : List ResolvedTraitRef} {pty : PolyTyDef}
-    (hres : TyApp.resolve? T pc κ (.poly id tyApps cArgs trArgs) false 64 = .ok rty)
-    (hrl : TyApp.resolveList? T pc κ tyApps true 64 = .ok rTys)
-    (htrs : TyApp.resolveTraitArgs? T pc κ trArgs = .ok rTrs)
-    (hgp : getPolyTy? pc.bundle id = .ok pty)
-    (hnoPat : ∀ base pat, pty ≠ .Pattern base pat)
-    (hnoTV : ∀ d vid, pty ≠ .TypeVar d vid)
-    (hnoTT : ∀ trId assocId extraTys extraConsts extraTrs,
-      pty ≠ .TraitType trId assocId extraTys extraConsts extraTrs)
-    (hnoAlias : ∀ declId tArgs cArgs' trArgs' adt inner,
-      pty = .Adt declId tArgs cArgs' trArgs' → findAdt? pc.bundle declId = .ok adt →
-      adt.kind ≠ .Alias inner)
-    (γt : LLBCThreadId) (p : MrPlace) (v : LLBCVal) :
-    evalOwnPlace κ (evalTyAppPreds κ) (.poly id tyApps cArgs trArgs) γt p v 63 =
-      (evalTyAppPreds κ (.poly id tyApps cArgs trArgs)).ownPlace γt p v := by
-  rw [evalTyAppPreds_ownPlace]
-  cases hv : isOuterOrBot v with
-  | true =>
-    rcases eq_outer_of_isOuterOrBot hv with rfl | ⟨ℓ, rfl⟩ | ⟨ℓ, snap, rfl⟩ <;>
-      · unfold evalOwnPlace; simp only [hres, hrl, htrs, hgp]
-  | false =>
-    cases pty with
-    | Pattern base pat => exact absurd rfl (hnoPat base pat)
-    | TypeVar d vid => exact absurd rfl (hnoTV d vid)
-    | TraitType trId assocId extraTys extraConsts extraTrs =>
-      exact absurd rfl (hnoTT trId assocId extraTys extraConsts extraTrs)
-    | Adt declId tArgs cArgs' trArgs' =>
-      cases hadt : findAdt? pc.bundle declId with
-      | error _ => unfold evalOwnPlace; simp only [hres, hrl, htrs, hgp, hadt]
-      | ok adt =>
-        cases hct : resolveConstsAndTraitsLocal T pc.bundle
-            { tyArgs := rTys, constArgs := cArgs, traitArgs := rTrs } cArgs' trArgs' 63 with
-        | error _ => unfold evalOwnPlace; simp only [hres, hrl, htrs, hgp, hadt, hct]
-        | ok pr =>
-          rcases pr with ⟨mConsts', rTraits'⟩
-          cases hkind : adt.kind with
-          | Alias inner => exact absurd hkind (hnoAlias declId tArgs cArgs' trArgs' adt inner rfl hadt)
-          | Struct _ | Enum _ | Union _ | Opaque =>
-            unfold evalOwnPlace
-            simp only [hres, hrl, htrs, hgp, hadt, hct, hkind]
-    | Ref mutbl _ =>
-      cases mutbl <;> unfold evalOwnPlace <;> simp only [hres, hrl, htrs, hgp]
-    | Int _ | Bool | Char | RawByte | FnDef | FnPtr | RawPtr _ | DynMetadata _ | VTablePtr _
-    | Never | PtrMetadata _ | Box _ _ | Array _ _ | Slice _ | DynTrait _ _ _ _ | Unsupported _ =>
-      unfold evalOwnPlace; simp only [hres, hrl, htrs, hgp]
-
 theorem evalShrPlace_63_eq_64_nonAlias (κ : InstCtx T GF pc sem)
     {id : PolyTyId} {tyApps : List TyApp} {cArgs : List Int} {trArgs : List (TraitArg TyApp)}
     {rty : ResolvedTy} {rTys : List ResolvedTy} {rTrs : List ResolvedTraitRef} {pty : PolyTyDef}
@@ -655,10 +619,17 @@ theorem evalShrPlace_63_eq_64_nonAlias (κ : InstCtx T GF pc sem)
     (hnoAlias : ∀ declId tArgs cArgs' trArgs' adt inner,
       pty = .Adt declId tArgs cArgs' trArgs' → findAdt? pc.bundle declId = .ok adt →
       adt.kind ≠ .Alias inner)
+    (hnoArr : ∀ elem count, pty ≠ .Array elem count)
+    (hnoStruct : ∀ declId tArgs cArgs' trArgs' adt fields,
+      pty = .Adt declId tArgs cArgs' trArgs' → findAdt? pc.bundle declId = .ok adt →
+      adt.kind ≠ .Struct fields)
+    (hnoEnum : ∀ declId tArgs cArgs' trArgs' adt variants,
+      pty = .Adt declId tArgs cArgs' trArgs' → findAdt? pc.bundle declId = .ok adt →
+      adt.kind ≠ .Enum variants)
     (γt : LLBCThreadId) (q : Qp) (p : MrPlace) (v : LLBCVal) :
     evalShrPlace κ (evalTyAppPreds κ) (.poly id tyApps cArgs trArgs) γt q p v 63 =
       (evalTyAppPreds κ (.poly id tyApps cArgs trArgs)).shrPlace γt q p v := by
-  rw [evalTyAppPreds_shrPlace]
+  rw [evalTyAppPreds_shrPlace, evalShrPlace_poly (aliasFuel := 63), evalShrPlace_poly]
   cases pty with
   | Pattern base pat => exact absurd rfl (hnoPat base pat)
   | TypeVar d vid => exact absurd rfl (hnoTV d vid)
@@ -666,23 +637,26 @@ theorem evalShrPlace_63_eq_64_nonAlias (κ : InstCtx T GF pc sem)
     exact absurd rfl (hnoTT trId assocId extraTys extraConsts extraTrs)
   | Adt declId tArgs cArgs' trArgs' =>
     cases hadt : findAdt? pc.bundle declId with
-    | error _ => unfold evalShrPlace; simp only [hres, hrl, htrs, hgp, hadt]
+    | error _ => unfold evalShrPlacePoly; simp only [TyApp.polyWith_true, hres, hrl, htrs, hgp, hadt]
     | ok adt =>
       cases hct : resolveConstsAndTraitsLocal T pc.bundle
           { tyArgs := rTys, constArgs := cArgs, traitArgs := rTrs } cArgs' trArgs' 63 with
-      | error _ => unfold evalShrPlace; simp only [hres, hrl, htrs, hgp, hadt, hct]
+      | error _ => unfold evalShrPlacePoly; simp only [TyApp.polyWith_true, hres, hrl, htrs, hgp, hadt, hct]
       | ok pr =>
         rcases pr with ⟨mConsts', rTraits'⟩
         cases hkind : adt.kind with
         | Alias inner => exact absurd hkind (hnoAlias declId tArgs cArgs' trArgs' adt inner rfl hadt)
-        | Struct _ | Enum _ | Union _ | Opaque =>
-          unfold evalShrPlace
-          simp only [hres, hrl, htrs, hgp, hadt, hct, hkind]
+        | Struct fields => exact absurd hkind (hnoStruct declId tArgs cArgs' trArgs' adt fields rfl hadt)
+        | Enum variants => exact absurd hkind (hnoEnum declId tArgs cArgs' trArgs' adt variants rfl hadt)
+        | Union _ | Opaque =>
+          unfold evalShrPlacePoly
+          simp only [TyApp.polyWith_true, hres, hrl, htrs, hgp, hadt, hct, hkind]
   | Ref mutbl _ =>
-    cases mutbl <;> unfold evalShrPlace <;> simp only [hres, hrl, htrs, hgp]
+    cases mutbl <;> unfold evalShrPlacePoly <;> simp only [TyApp.polyWith_true, hres, hrl, htrs, hgp]
+  | Array elem count => exact absurd rfl (hnoArr elem count)
   | Int _ | Bool | Char | RawByte | FnDef | FnPtr | RawPtr _ | DynMetadata _ | VTablePtr _
-  | Never | PtrMetadata _ | Box _ _ | Array _ _ | Slice _ | DynTrait _ _ _ _ | Unsupported _ =>
-    unfold evalShrPlace; simp only [hres, hrl, htrs, hgp]
+  | Never | PtrMetadata _ | Box _ _ | Slice _ | DynTrait _ _ _ _ | Unsupported _ =>
+    unfold evalShrPlacePoly; simp only [TyApp.polyWith_true, hres, hrl, htrs, hgp]
 
 end UnfoldingHelpers
 
@@ -710,14 +684,14 @@ theorem evalTyAppPreds_field_focus_own (κ : InstCtx T GF pc sem)
       { tyArgs := rTys, constArgs := cArgs, traitArgs := rTrs } cArgs' trArgs' 63 =
       .ok (mConsts', rTraits'))
     (hnone : sem.adtEnv declId = none)
-    (hnotBox : adt.isBox = false) (hnotUC : adt.isUnsafeCell = false)
+    (hnotBox : adt.isBox = false) (hnotUC : (adt.isUnsafeCell || adt.isUnsafePinned) = false)
     (htup : rty.ty = .Tuple sizedFields head none)
     (γt : LLBCThreadId) (p : MrPlace) (vs : List LLBCVal)
     (hlen : vs.length = sizedFields.length ∧ vs.length = fields.length)
     (hal : tupleFieldsAligned T p sizedFields = true)
     {i : Nat} {ti : TyApp} {off : Offset} {fty : Ty} {vi : LLBCVal}
     (hti : (fields.map (fun fid => TyApp.poly fid
-      (tArgs.map (fun tid => TyApp.poly tid tyApps cArgs trArgs)) mConsts'
+      (mkAdtSubApps pc.bundle adt tArgs tyApps cArgs trArgs) mConsts'
       (buildTraitArgs pc.bundle tyApps cArgs trArgs trArgs' rTraits')))[i]? = some ti)
     (hsfi : sizedFields[i]? = some (off, fty))
     (hvi : vs[i]? = some vi) :
@@ -727,7 +701,7 @@ theorem evalTyAppPreds_field_focus_own (κ : InstCtx T GF pc sem)
         (evalTyAppPreds κ (.poly id tyApps cArgs trArgs)).ownPlace γt p (.tuple (vs.set i u))) := by
   have hlt : i < vs.length := (List.getElem?_eq_some_iff.mp hvi).1
   have hts : (fields.map (fun fid => TyApp.poly fid
-      (tArgs.map (fun tid => TyApp.poly tid tyApps cArgs trArgs)) mConsts'
+      (mkAdtSubApps pc.bundle adt tArgs tyApps cArgs trArgs) mConsts'
       (buildTraitArgs pc.bundle tyApps cArgs trArgs trArgs' rTraits'))).length =
       vs.length := by
     simp [hlen.2]
@@ -770,14 +744,14 @@ theorem evalTyAppPreds_field_focus_shr (κ : InstCtx T GF pc sem)
       { tyArgs := rTys, constArgs := cArgs, traitArgs := rTrs } cArgs' trArgs' 63 =
       .ok (mConsts', rTraits'))
     (hnone : sem.adtEnv declId = none)
-    (hnotBox : adt.isBox = false) (hnotUC : adt.isUnsafeCell = false)
+    (hnotBox : adt.isBox = false) (hnotUC : (adt.isUnsafeCell || adt.isUnsafePinned) = false)
     (htup : rty.ty = .Tuple sizedFields head none)
     (γt : LLBCThreadId) (q : Qp) (p : MrPlace) (vs : List LLBCVal)
     (hlen : vs.length = sizedFields.length ∧ vs.length = fields.length)
     (hal : tupleFieldsAligned T p sizedFields = true)
     {i : Nat} {ti : TyApp} {off : Offset} {fty : Ty} {vi : LLBCVal}
     (hti : (fields.map (fun fid => TyApp.poly fid
-      (tArgs.map (fun tid => TyApp.poly tid tyApps cArgs trArgs)) mConsts'
+      (mkAdtSubApps pc.bundle adt tArgs tyApps cArgs trArgs) mConsts'
       (buildTraitArgs pc.bundle tyApps cArgs trArgs trArgs' rTraits')))[i]? = some ti)
     (hsfi : sizedFields[i]? = some (off, fty))
     (hvi : vs[i]? = some vi) :
@@ -787,7 +761,7 @@ theorem evalTyAppPreds_field_focus_shr (κ : InstCtx T GF pc sem)
         (evalTyAppPreds κ (.poly id tyApps cArgs trArgs)).shrPlace γt q p (.tuple vs)) := by
   have hlt : i < vs.length := (List.getElem?_eq_some_iff.mp hvi).1
   have hts : (fields.map (fun fid => TyApp.poly fid
-      (tArgs.map (fun tid => TyApp.poly tid tyApps cArgs trArgs)) mConsts'
+      (mkAdtSubApps pc.bundle adt tArgs tyApps cArgs trArgs) mConsts'
       (buildTraitArgs pc.bundle tyApps cArgs trArgs trArgs' rTraits'))).length =
       vs.length := by
     simp [hlen.2]
@@ -822,15 +796,15 @@ theorem ownValPlace_field_focus (κ : InstCtx T GF pc sem)
     (hct : resolveConstsAndTraitsLocal T pc.bundle κ.monoEnv cArgs' trArgs' 63 =
       .ok (mConsts', rTraits'))
     (hnone : sem.adtEnv declId = none)
-    (hnotBox : adt.isBox = false) (hnotUC : adt.isUnsafeCell = false)
+    (hnotBox : adt.isBox = false) (hnotUC : (adt.isUnsafeCell || adt.isUnsafePinned) = false)
     (htup : rty.ty = .Tuple sizedFields head none)
     (γt : LLBCThreadId) (p : MrPlace) (vs : List LLBCVal)
     (hlen : vs.length = sizedFields.length ∧ vs.length = fields.length)
     (hal : tupleFieldsAligned T p sizedFields = true)
     {i : Nat} {ti : TyApp} {off : Offset} {fty : Ty} {vi : LLBCVal}
     (hti : (fields.map (fun fid => TyApp.poly fid
-      (tArgs.map (fun tid => TyApp.poly tid ((List.range κ.tyArgs.length).map .base)
-        κ.constArgs ((List.range κ.traitArgs.length).map .clause))) mConsts'
+      (mkAdtSubApps pc.bundle adt tArgs ((List.range κ.tyArgs.length).map .base)
+        κ.constArgs ((List.range κ.traitArgs.length).map .clause)) mConsts'
       (buildTraitArgs pc.bundle ((List.range κ.tyArgs.length).map .base)
         κ.constArgs ((List.range κ.traitArgs.length).map .clause) trArgs' rTraits')))[i]? = some ti)
     (hsfi : sizedFields[i]? = some (off, fty))
@@ -858,15 +832,15 @@ theorem shrValPlace_field_focus (κ : InstCtx T GF pc sem)
     (hct : resolveConstsAndTraitsLocal T pc.bundle κ.monoEnv cArgs' trArgs' 63 =
       .ok (mConsts', rTraits'))
     (hnone : sem.adtEnv declId = none)
-    (hnotBox : adt.isBox = false) (hnotUC : adt.isUnsafeCell = false)
+    (hnotBox : adt.isBox = false) (hnotUC : (adt.isUnsafeCell || adt.isUnsafePinned) = false)
     (htup : rty.ty = .Tuple sizedFields head none)
     (γt : LLBCThreadId) (q : Qp) (p : MrPlace) (vs : List LLBCVal)
     (hlen : vs.length = sizedFields.length ∧ vs.length = fields.length)
     (hal : tupleFieldsAligned T p sizedFields = true)
     {i : Nat} {ti : TyApp} {off : Offset} {fty : Ty} {vi : LLBCVal}
     (hti : (fields.map (fun fid => TyApp.poly fid
-      (tArgs.map (fun tid => TyApp.poly tid ((List.range κ.tyArgs.length).map .base)
-        κ.constArgs ((List.range κ.traitArgs.length).map .clause))) mConsts'
+      (mkAdtSubApps pc.bundle adt tArgs ((List.range κ.tyArgs.length).map .base)
+        κ.constArgs ((List.range κ.traitArgs.length).map .clause)) mConsts'
       (buildTraitArgs pc.bundle ((List.range κ.tyArgs.length).map .base)
         κ.constArgs ((List.range κ.traitArgs.length).map .clause) trArgs' rTraits')))[i]? = some ti)
     (hsfi : sizedFields[i]? = some (off, fty))
@@ -902,7 +876,7 @@ theorem evalTyAppPreds_enumField_focus_own (κ : InstCtx T GF pc sem)
       { tyArgs := rTys, constArgs := cArgs, traitArgs := rTrs } cArgs' trArgs' 63 =
       .ok (mConsts', rTraits'))
     (hnone : sem.adtEnv declId = none)
-    (hnotBox : adt.isBox = false) (hnotUC : adt.isUnsafeCell = false)
+    (hnotBox : adt.isBox = false) (hnotUC : (adt.isUnsafeCell || adt.isUnsafePinned) = false)
     (henum : rty.ty = .Enum vmap dt disc size align)
     (hvf : variants.find? (fun (_, vd, _) => vd == d) = some (vName, d, vFields))
     (hvm : vmap.get d = some var)
@@ -913,7 +887,7 @@ theorem evalTyAppPreds_enumField_focus_own (κ : InstCtx T GF pc sem)
     (hal : tupleFieldsAligned T p vSized = true)
     {i : Nat} {ti : TyApp} {off : Offset} {fty : Ty} {vi : LLBCVal}
     (hti : (vFields.map (fun fid => TyApp.poly fid
-      (tArgs.map (fun tid => TyApp.poly tid tyApps cArgs trArgs)) mConsts'
+      (mkAdtSubApps pc.bundle adt tArgs tyApps cArgs trArgs) mConsts'
       (buildTraitArgs pc.bundle tyApps cArgs trArgs trArgs' rTraits')))[i]? = some ti)
     (hsfi : vSized[i]? = some (off, fty))
     (hvi : vs[i]? = some vi) :
@@ -923,7 +897,7 @@ theorem evalTyAppPreds_enumField_focus_own (κ : InstCtx T GF pc sem)
         (evalTyAppPreds κ (.poly id tyApps cArgs trArgs)).ownPlace γt p (.variant d (vs.set i u))) := by
   have hlt : i < vs.length := (List.getElem?_eq_some_iff.mp hvi).1
   have hts : (vFields.map (fun fid => TyApp.poly fid
-      (tArgs.map (fun tid => TyApp.poly tid tyApps cArgs trArgs)) mConsts'
+      (mkAdtSubApps pc.bundle adt tArgs tyApps cArgs trArgs) mConsts'
       (buildTraitArgs pc.bundle tyApps cArgs trArgs trArgs' rTraits'))).length =
       vs.length := by
     simp [hlen.2]
@@ -972,7 +946,7 @@ theorem evalTyAppPreds_enumField_focus_shr (κ : InstCtx T GF pc sem)
       { tyArgs := rTys, constArgs := cArgs, traitArgs := rTrs } cArgs' trArgs' 63 =
       .ok (mConsts', rTraits'))
     (hnone : sem.adtEnv declId = none)
-    (hnotBox : adt.isBox = false) (hnotUC : adt.isUnsafeCell = false)
+    (hnotBox : adt.isBox = false) (hnotUC : (adt.isUnsafeCell || adt.isUnsafePinned) = false)
     (henum : rty.ty = .Enum vmap dt disc size align)
     (hvf : variants.find? (fun (_, vd, _) => vd == d) = some (vName, d, vFields))
     (hvm : vmap.get d = some var)
@@ -983,7 +957,7 @@ theorem evalTyAppPreds_enumField_focus_shr (κ : InstCtx T GF pc sem)
     (hal : tupleFieldsAligned T p vSized = true)
     {i : Nat} {ti : TyApp} {off : Offset} {fty : Ty} {vi : LLBCVal}
     (hti : (vFields.map (fun fid => TyApp.poly fid
-      (tArgs.map (fun tid => TyApp.poly tid tyApps cArgs trArgs)) mConsts'
+      (mkAdtSubApps pc.bundle adt tArgs tyApps cArgs trArgs) mConsts'
       (buildTraitArgs pc.bundle tyApps cArgs trArgs trArgs' rTraits')))[i]? = some ti)
     (hsfi : vSized[i]? = some (off, fty))
     (hvi : vs[i]? = some vi) :
@@ -993,7 +967,7 @@ theorem evalTyAppPreds_enumField_focus_shr (κ : InstCtx T GF pc sem)
         (evalTyAppPreds κ (.poly id tyApps cArgs trArgs)).shrPlace γt q p (.variant d vs)) := by
   have hlt : i < vs.length := (List.getElem?_eq_some_iff.mp hvi).1
   have hts : (vFields.map (fun fid => TyApp.poly fid
-      (tArgs.map (fun tid => TyApp.poly tid tyApps cArgs trArgs)) mConsts'
+      (mkAdtSubApps pc.bundle adt tArgs tyApps cArgs trArgs) mConsts'
       (buildTraitArgs pc.bundle tyApps cArgs trArgs trArgs' rTraits'))).length =
       vs.length := by
     simp [hlen.2]
@@ -1034,7 +1008,7 @@ theorem ownValPlace_enumField_focus (κ : InstCtx T GF pc sem)
     (hct : resolveConstsAndTraitsLocal T pc.bundle κ.monoEnv cArgs' trArgs' 63 =
       .ok (mConsts', rTraits'))
     (hnone : sem.adtEnv declId = none)
-    (hnotBox : adt.isBox = false) (hnotUC : adt.isUnsafeCell = false)
+    (hnotBox : adt.isBox = false) (hnotUC : (adt.isUnsafeCell || adt.isUnsafePinned) = false)
     (henum : rty.ty = .Enum vmap dt disc size align)
     (hvf : variants.find? (fun (_, vd, _) => vd == d) = some (vName, d, vFields))
     (hvm : vmap.get d = some var)
@@ -1045,8 +1019,8 @@ theorem ownValPlace_enumField_focus (κ : InstCtx T GF pc sem)
     (hal : tupleFieldsAligned T p vSized = true)
     {i : Nat} {ti : TyApp} {off : Offset} {fty : Ty} {vi : LLBCVal}
     (hti : (vFields.map (fun fid => TyApp.poly fid
-      (tArgs.map (fun tid => TyApp.poly tid ((List.range κ.tyArgs.length).map .base)
-        κ.constArgs ((List.range κ.traitArgs.length).map .clause))) mConsts'
+      (mkAdtSubApps pc.bundle adt tArgs ((List.range κ.tyArgs.length).map .base)
+        κ.constArgs ((List.range κ.traitArgs.length).map .clause)) mConsts'
       (buildTraitArgs pc.bundle ((List.range κ.tyArgs.length).map .base)
         κ.constArgs ((List.range κ.traitArgs.length).map .clause) trArgs' rTraits')))[i]? = some ti)
     (hsfi : vSized[i]? = some (off, fty))
@@ -1078,7 +1052,7 @@ theorem shrValPlace_enumField_focus (κ : InstCtx T GF pc sem)
     (hct : resolveConstsAndTraitsLocal T pc.bundle κ.monoEnv cArgs' trArgs' 63 =
       .ok (mConsts', rTraits'))
     (hnone : sem.adtEnv declId = none)
-    (hnotBox : adt.isBox = false) (hnotUC : adt.isUnsafeCell = false)
+    (hnotBox : adt.isBox = false) (hnotUC : (adt.isUnsafeCell || adt.isUnsafePinned) = false)
     (henum : rty.ty = .Enum vmap dt disc size align)
     (hvf : variants.find? (fun (_, vd, _) => vd == d) = some (vName, d, vFields))
     (hvm : vmap.get d = some var)
@@ -1089,8 +1063,8 @@ theorem shrValPlace_enumField_focus (κ : InstCtx T GF pc sem)
     (hal : tupleFieldsAligned T p vSized = true)
     {i : Nat} {ti : TyApp} {off : Offset} {fty : Ty} {vi : LLBCVal}
     (hti : (vFields.map (fun fid => TyApp.poly fid
-      (tArgs.map (fun tid => TyApp.poly tid ((List.range κ.tyArgs.length).map .base)
-        κ.constArgs ((List.range κ.traitArgs.length).map .clause))) mConsts'
+      (mkAdtSubApps pc.bundle adt tArgs ((List.range κ.tyArgs.length).map .base)
+        κ.constArgs ((List.range κ.traitArgs.length).map .clause)) mConsts'
       (buildTraitArgs pc.bundle ((List.range κ.tyArgs.length).map .base)
         κ.constArgs ((List.range κ.traitArgs.length).map .clause) trArgs' rTraits')))[i]? = some ti)
     (hsfi : vSized[i]? = some (off, fty))
@@ -1425,11 +1399,11 @@ theorem shrValPlace_borrowMut_acc (κ : InstCtx T GF pc sem)
 theorem evalTyAppPreds_box_acc_own (κ : InstCtx T GF pc sem)
     {id : PolyTyId} {tyApps : List TyApp} {cArgs : List Int} {trArgs : List (TraitArg TyApp)}
     {rty : ResolvedTy} {rTys : List ResolvedTy} {rTrs : List ResolvedTraitRef}
-    {inner alloc : PolyTyId}
+    {inner : PolyTyId} {alloc? : Option PolyTyId}
     (hres : TyApp.resolve? T pc κ (.poly id tyApps cArgs trArgs) false 64 = .ok rty)
     (hrl : TyApp.resolveList? T pc κ tyApps true 64 = .ok rTys)
     (htrs : TyApp.resolveTraitArgs? T pc κ trArgs = .ok rTrs)
-    (hgp : getPolyTy? pc.bundle id = .ok (.Box inner alloc))
+    (hgp : getPolyTy? pc.bundle id = .ok (.Box inner alloc?))
     (γt : LLBCThreadId) (p p' : MrPlace) (inner_v : LLBCVal) :
     (evalTyAppPreds κ (.poly id tyApps cArgs trArgs)).ownPlace γt p (.box p' inner_v) ⊢@{IProp GF}
       (evalTyAppPreds κ (.poly inner tyApps cArgs trArgs)).ownPlace γt p' inner_v ∗
@@ -1449,11 +1423,11 @@ theorem evalTyAppPreds_box_acc_own (κ : InstCtx T GF pc sem)
 theorem evalTyAppPreds_box_acc_shr (κ : InstCtx T GF pc sem)
     {id : PolyTyId} {tyApps : List TyApp} {cArgs : List Int} {trArgs : List (TraitArg TyApp)}
     {rty : ResolvedTy} {rTys : List ResolvedTy} {rTrs : List ResolvedTraitRef}
-    {inner alloc : PolyTyId}
+    {inner : PolyTyId} {alloc? : Option PolyTyId}
     (hres : TyApp.resolve? T pc κ (.poly id tyApps cArgs trArgs) false 64 = .ok rty)
     (hrl : TyApp.resolveList? T pc κ tyApps true 64 = .ok rTys)
     (htrs : TyApp.resolveTraitArgs? T pc κ trArgs = .ok rTrs)
-    (hgp : getPolyTy? pc.bundle id = .ok (.Box inner alloc))
+    (hgp : getPolyTy? pc.bundle id = .ok (.Box inner alloc?))
     (γt : LLBCThreadId) (q : Qp) (p p' : MrPlace) (inner_v : LLBCVal) :
     (evalTyAppPreds κ (.poly id tyApps cArgs trArgs)).shrPlace γt q p (.box p' inner_v) ⊢@{IProp GF}
       (evalTyAppPreds κ (.poly inner tyApps cArgs trArgs)).shrPlace γt q p' inner_v ∗
@@ -1472,11 +1446,11 @@ theorem evalTyAppPreds_box_acc_shr (κ : InstCtx T GF pc sem)
 theorem evalTyAppPreds_box_focus_own (κ : InstCtx T GF pc sem)
     {id : PolyTyId} {tyApps : List TyApp} {cArgs : List Int} {trArgs : List (TraitArg TyApp)}
     {rty : ResolvedTy} {rTys : List ResolvedTy} {rTrs : List ResolvedTraitRef}
-    {inner alloc : PolyTyId}
+    {inner : PolyTyId} {alloc? : Option PolyTyId}
     (hres : TyApp.resolve? T pc κ (.poly id tyApps cArgs trArgs) false 64 = .ok rty)
     (hrl : TyApp.resolveList? T pc κ tyApps true 64 = .ok rTys)
     (htrs : TyApp.resolveTraitArgs? T pc κ trArgs = .ok rTrs)
-    (hgp : getPolyTy? pc.bundle id = .ok (.Box inner alloc))
+    (hgp : getPolyTy? pc.bundle id = .ok (.Box inner alloc?))
     (γt : LLBCThreadId) (p p' : MrPlace) (inner_v : LLBCVal) :
     (evalTyAppPreds κ (.poly id tyApps cArgs trArgs)).ownPlace γt p (.box p' inner_v) ⊢@{IProp GF}
       live_place_pts T pc.env p (.own 1) (.Ptr p'.ptr) rty.ty ∗
@@ -1500,11 +1474,11 @@ theorem evalTyAppPreds_box_focus_own (κ : InstCtx T GF pc sem)
 theorem evalTyAppPreds_box_focus_shr (κ : InstCtx T GF pc sem)
     {id : PolyTyId} {tyApps : List TyApp} {cArgs : List Int} {trArgs : List (TraitArg TyApp)}
     {rty : ResolvedTy} {rTys : List ResolvedTy} {rTrs : List ResolvedTraitRef}
-    {inner alloc : PolyTyId}
+    {inner : PolyTyId} {alloc? : Option PolyTyId}
     (hres : TyApp.resolve? T pc κ (.poly id tyApps cArgs trArgs) false 64 = .ok rty)
     (hrl : TyApp.resolveList? T pc κ tyApps true 64 = .ok rTys)
     (htrs : TyApp.resolveTraitArgs? T pc κ trArgs = .ok rTrs)
-    (hgp : getPolyTy? pc.bundle id = .ok (.Box inner alloc))
+    (hgp : getPolyTy? pc.bundle id = .ok (.Box inner alloc?))
     (γt : LLBCThreadId) (q : Qp) (p p' : MrPlace) (inner_v : LLBCVal) :
     (evalTyAppPreds κ (.poly id tyApps cArgs trArgs)).shrPlace γt q p (.box p' inner_v) ⊢@{IProp GF}
       live_place_pts T pc.env p (.own q) (.Ptr p'.ptr) rty.ty ∗
@@ -1525,9 +1499,9 @@ theorem evalTyAppPreds_box_focus_shr (κ : InstCtx T GF pc sem)
       · iframe Hpts' Hinfo Halive Hu
 
 theorem ownValPlace_box_focus (κ : InstCtx T GF pc sem)
-    {id : PolyTyId} {rty : ResolvedTy} {inner alloc : PolyTyId}
+    {id : PolyTyId} {rty : ResolvedTy} {inner : PolyTyId} {alloc? : Option PolyTyId}
     (hres : κ.resolvePoly? id false 64 = .ok rty)
-    (hgp : getPolyTy? pc.bundle id = .ok (.Box inner alloc))
+    (hgp : getPolyTy? pc.bundle id = .ok (.Box inner alloc?))
     (γt : LLBCThreadId) (p p' : MrPlace) (inner_v : LLBCVal) :
     ownValPlace κ γt p id (.box p' inner_v) ⊢@{IProp GF}
       live_place_pts T pc.env p (.own 1) (.Ptr p'.ptr) rty.ty ∗
@@ -1542,9 +1516,9 @@ theorem ownValPlace_box_focus (κ : InstCtx T GF pc sem)
     (resolveTraitArgs?_ofPoly_clause κ) hgp γt p p' inner_v
 
 theorem shrValPlace_box_focus (κ : InstCtx T GF pc sem)
-    {id : PolyTyId} {rty : ResolvedTy} {inner alloc : PolyTyId}
+    {id : PolyTyId} {rty : ResolvedTy} {inner : PolyTyId} {alloc? : Option PolyTyId}
     (hres : κ.resolvePoly? id false 64 = .ok rty)
-    (hgp : getPolyTy? pc.bundle id = .ok (.Box inner alloc))
+    (hgp : getPolyTy? pc.bundle id = .ok (.Box inner alloc?))
     (γt : LLBCThreadId) (q : Qp) (p p' : MrPlace) (inner_v : LLBCVal) :
     shrValPlace κ γt q p id (.box p' inner_v) ⊢@{IProp GF}
       live_place_pts T pc.env p (.own q) (.Ptr p'.ptr) rty.ty ∗
@@ -1559,9 +1533,9 @@ theorem shrValPlace_box_focus (κ : InstCtx T GF pc sem)
     (resolveTraitArgs?_ofPoly_clause κ) hgp γt q p p' inner_v
 
 theorem ownValPlace_box_acc (κ : InstCtx T GF pc sem)
-    {id : PolyTyId} {rty : ResolvedTy} {inner alloc : PolyTyId}
+    {id : PolyTyId} {rty : ResolvedTy} {inner : PolyTyId} {alloc? : Option PolyTyId}
     (hres : κ.resolvePoly? id false 64 = .ok rty)
-    (hgp : getPolyTy? pc.bundle id = .ok (.Box inner alloc))
+    (hgp : getPolyTy? pc.bundle id = .ok (.Box inner alloc?))
     (γt : LLBCThreadId) (p p' : MrPlace) (inner_v : LLBCVal) :
     ownValPlace κ γt p id (.box p' inner_v) ⊢@{IProp GF}
       ownValPlace κ γt p' inner inner_v ∗
@@ -1574,9 +1548,9 @@ theorem ownValPlace_box_acc (κ : InstCtx T GF pc sem)
     (resolveTraitArgs?_ofPoly_clause κ) hgp γt p p' inner_v
 
 theorem shrValPlace_box_acc (κ : InstCtx T GF pc sem)
-    {id : PolyTyId} {rty : ResolvedTy} {inner alloc : PolyTyId}
+    {id : PolyTyId} {rty : ResolvedTy} {inner : PolyTyId} {alloc? : Option PolyTyId}
     (hres : κ.resolvePoly? id false 64 = .ok rty)
-    (hgp : getPolyTy? pc.bundle id = .ok (.Box inner alloc))
+    (hgp : getPolyTy? pc.bundle id = .ok (.Box inner alloc?))
     (γt : LLBCThreadId) (q : Qp) (p p' : MrPlace) (inner_v : LLBCVal) :
     shrValPlace κ γt q p id (.box p' inner_v) ⊢@{IProp GF}
       shrValPlace κ γt q p' inner inner_v ∗
@@ -1861,13 +1835,13 @@ inductive HasStepTrace (κ : InstCtx T GF pc sem) :
         .ok (mConsts', rTraits') →
       sem.adtEnv declId = none →
       adt.isBox = false →
-      adt.isUnsafeCell = false →
+      (adt.isUnsafeCell || adt.isUnsafePinned) = false →
       rty.ty = .Tuple sizedFields head none →
       vs.length = sizedFields.length →
       vs.length = fields.length →
       tupleFieldsAligned T p sizedFields = true →
       (fields.map (fun fid => TyApp.poly fid
-        (tArgs.map (fun tid => TyApp.poly tid tyApps cArgs trArgs)) mConsts'
+        (mkAdtSubApps pc.bundle adt tArgs tyApps cArgs trArgs) mConsts'
         (buildTraitArgs pc.bundle tyApps cArgs trArgs trArgs' rTraits')))[i]? = some ti →
       sizedFields[i]? = some (off, fty) →
       vs[i]? = some vi →
@@ -1894,7 +1868,7 @@ inductive HasStepTrace (κ : InstCtx T GF pc sem) :
         .ok (mConsts', rTraits') →
       sem.adtEnv declId = none →
       adt.isBox = false →
-      adt.isUnsafeCell = false →
+      (adt.isUnsafeCell || adt.isUnsafePinned) = false →
       rty.ty = .Enum vmap dt disc size align →
       variants.find? (fun (_, vd, _) => vd == d) = some (vName, d, vFields) →
       vmap.get d = some var →
@@ -1904,7 +1878,7 @@ inductive HasStepTrace (κ : InstCtx T GF pc sem) :
       intervalsDisjoint (tupleFieldIntervals T vSized) (taggerIntervals var.tagger) = true →
       tupleFieldsAligned T p vSized = true →
       (vFields.map (fun fid => TyApp.poly fid
-        (tArgs.map (fun tid => TyApp.poly tid tyApps cArgs trArgs)) mConsts'
+        (mkAdtSubApps pc.bundle adt tArgs tyApps cArgs trArgs) mConsts'
         (buildTraitArgs pc.bundle tyApps cArgs trArgs trArgs' rTraits')))[i]? = some ti →
       vSized[i]? = some (off, fty) →
       vs[i]? = some vi →
@@ -1936,11 +1910,11 @@ inductive HasStepTrace (κ : InstCtx T GF pc sem) :
         [.borrowMut] (.poly inner tyApps cArgs trArgs) p_mid v_in
   | box {id : PolyTyId} {tyApps : List TyApp} {cArgs : List Int} {trArgs : List (TraitArg TyApp)}
       {rty : ResolvedTy} {rTys : List ResolvedTy} {rTrs : List ResolvedTraitRef}
-      {inner alloc : PolyTyId} {p p_box : MrPlace} {inner_v : LLBCVal} :
+      {inner : PolyTyId} {alloc? : Option PolyTyId} {p p_box : MrPlace} {inner_v : LLBCVal} :
       TyApp.resolve? T pc κ (.poly id tyApps cArgs trArgs) false 64 = .ok rty →
       TyApp.resolveList? T pc κ tyApps true 64 = .ok rTys →
       TyApp.resolveTraitArgs? T pc κ trArgs = .ok rTrs →
-      getPolyTy? pc.bundle id = .ok (.Box inner alloc) →
+      getPolyTy? pc.bundle id = .ok (.Box inner alloc?) →
       HasStepTrace κ none (.poly id tyApps cArgs trArgs) p (.box p_box inner_v)
         [.box] (.poly inner tyApps cArgs trArgs) p_box inner_v
   | adtBox {id : PolyTyId} {tyApps : List TyApp} {cArgs : List Int} {trArgs : List (TraitArg TyApp)}
@@ -1963,7 +1937,8 @@ inductive HasStepTrace (κ : InstCtx T GF pc sem) :
       HasStepTrace κ none (.poly id tyApps cArgs trArgs) p (.box p_box inner_v)
         [.box] (.poly inner tyApps cArgs trArgs) p_box inner_v
 
-private noncomputable def stepAddrTok (addr? : Option (Loan × MrPlace)) : IProp GF :=
+/-- Persistent address-token wrapper for optional `&mut` loan addresses traversed by a step. -/
+noncomputable def stepAddrTok (addr? : Option (Loan × MrPlace)) : IProp GF :=
   match addr? with
   | some (ℓ, p_mid) => iprop(ℓ ↦addr p_mid)
   | none => iprop(emp)
@@ -2014,11 +1989,11 @@ theorem HasStepPlace.borrowMut (κ : InstCtx T GF pc sem)
 theorem HasStepPlace.box (κ : InstCtx T GF pc sem)
     {id : PolyTyId} {tyApps : List TyApp} {cArgs : List Int} {trArgs : List (TraitArg TyApp)}
     {rty : ResolvedTy} {rTys : List ResolvedTy} {rTrs : List ResolvedTraitRef}
-    {inner alloc : PolyTyId} {p p_box : MrPlace} {inner_v : LLBCVal}
+    {inner : PolyTyId} {alloc? : Option PolyTyId} {p p_box : MrPlace} {inner_v : LLBCVal}
     (hres : TyApp.resolve? T pc κ (.poly id tyApps cArgs trArgs) false 64 = .ok rty)
     (hrl : TyApp.resolveList? T pc κ tyApps true 64 = .ok rTys)
     (htrs : TyApp.resolveTraitArgs? T pc κ trArgs = .ok rTrs)
-    (hgp : getPolyTy? pc.bundle id = .ok (.Box inner alloc)) :
+    (hgp : getPolyTy? pc.bundle id = .ok (.Box inner alloc?)) :
     ⊢@{IProp GF}
       HasStepPlace κ (.poly id tyApps cArgs trArgs) p (.box p_box inner_v)
         [.box] (.poly inner tyApps cArgs trArgs) p_box inner_v := by
@@ -2082,6 +2057,61 @@ theorem HasStepPlace_getHole (κ : InstCtx T GF pc sem)
   iintro ⟨%addr?, %htrace, _⟩
   ipureintro
   exact HasStepTrace_getHole htrace
+
+private theorem adtChild_noCycleStubs (κ : InstCtx T GF pc sem)
+    {id : PolyTyId} {tyApps : List TyApp} {cArgs : List Int} {trArgs : List (TraitArg TyApp)}
+    {rTys : List ResolvedTy} {rTrs : List ResolvedTraitRef}
+    {adt : PolyAdtDecl} {tArgs : List PolyTyId} {cArgs' : List PolyConst} {trArgs' : List TraitRefId}
+    {mConsts' : List Int} {rTraits' : List ResolvedTraitRef}
+    (hnc : TyAppNoCycleStubs (.poly id tyApps cArgs trArgs))
+    (hrl : TyApp.resolveList? T pc κ tyApps true 64 = .ok rTys)
+    (htrs : TyApp.resolveTraitArgs? T pc κ trArgs = .ok rTrs)
+    (hct : resolveConstsAndTraitsLocal T pc.bundle
+      { tyArgs := rTys, constArgs := cArgs, traitArgs := rTrs } cArgs' trArgs' 63 =
+      .ok (mConsts', rTraits'))
+    (fid : PolyTyId) :
+    TyAppNoCycleStubs (TyApp.poly fid
+      (mkAdtSubApps pc.bundle adt tArgs tyApps cArgs trArgs) mConsts'
+      (buildTraitArgs pc.bundle tyApps cArgs trArgs trArgs' rTraits')) := by
+  rw [tyAppNoCycleStubs_poly] at hnc ⊢
+  have henv_nc : LLBC.Poly.MonoEnvAll (fun r => r.isCycleStub = false)
+      { tyArgs := rTys, constArgs := cArgs, traitArgs := rTrs } :=
+    ⟨TyApp.resolveList?_isCycleStub_false κ hnc.1 hrl,
+     TyApp.resolveTraitArgs?_noCycleStubs κ hnc.2 htrs⟩
+  have hr_nc := resolveConstsAndTraitsLocal_traitsNoCycleStubs henv_nc hct
+  exact ⟨mkAdtSubApps_noCycleStubs pc.bundle adt tArgs hnc.1 hnc.2,
+    buildTraitArgs_noCycleStubs hnc.1 hnc.2 hr_nc⟩
+
+theorem HasStepTrace_noCycleStubs {κ : InstCtx T GF pc sem} {addr? : Option (Loan × MrPlace)}
+    {t : TyApp} {p : MrPlace} {v : LLBCVal} {stepHole : ValHole}
+    {t' : TyApp} {p' : MrPlace} {v' : LLBCVal}
+    (hnc : TyAppNoCycleStubs t)
+    (h : HasStepTrace κ addr? t p v stepHole t' p' v') :
+    TyAppNoCycleStubs t' := by
+  cases h with
+  | field _ hrl htrs _ _ _ hct _ _ _ _ _ _ _ hti =>
+    have hmem := List.mem_of_getElem? hti
+    simp only [List.mem_map] at hmem
+    rcases hmem with ⟨fid, _, rfl⟩
+    exact adtChild_noCycleStubs κ hnc hrl htrs hct fid
+  | enumField _ hrl htrs _ _ _ hct _ _ _ _ _ _ _ _ _ _ _ hti =>
+    have hmem := List.mem_of_getElem? hti
+    simp only [List.mem_map] at hmem
+    rcases hmem with ⟨fid, _, rfl⟩
+    exact adtChild_noCycleStubs κ hnc hrl htrs hct fid
+  | index | borrowMut | box | adtBox =>
+    rw [tyAppNoCycleStubs_poly] at hnc ⊢
+    exact hnc
+
+theorem HasStepPlace_noCycleStubs (κ : InstCtx T GF pc sem)
+    (t : TyApp) (p : MrPlace) (v : LLBCVal) (stepHole : ValHole)
+    (t' : TyApp) (p' : MrPlace) (v' : LLBCVal)
+    (hnc : TyAppNoCycleStubs t) :
+    HasStepPlace κ t p v stepHole t' p' v' ⊢@{IProp GF} ⌜TyAppNoCycleStubs t'⌝ := by
+  unfold HasStepPlace
+  iintro ⟨%addr?, %htrace, _⟩
+  ipureintro
+  exact HasStepTrace_noCycleStubs hnc htrace
 
 theorem ownValPlace_step_acc (κ : InstCtx T GF pc sem)
     {γt : LLBCThreadId} {t : TyApp} {p : MrPlace} {v : LLBCVal}
@@ -2249,7 +2279,9 @@ variable {T : Type} [Target T] {GF : BundledGFunctors} {hlc : HasLC}
     `(t', p', v')`, collecting the `(ℓ, p_mid)` pairs of any traversed `&mut` borrows.
     Supports `nil`, transparent `TypeVar 0` / `.Alias` unfoldings, aligned `Struct` fields,
     aligned `Enum` downcast+field pairs, fixed-size `Array` indexing, `&mut` derefs,
-    and `Box<T>` derefs. -/
+    and `Box<T>` derefs.
+    Note: constructors currently require `.poly` (not `.polyNoTrees`) parent nodes, so traces
+    stop at `.polyNoTrees` type arguments produced by `mkAdtSubApps` when `hasPointeeOnly = false`. -/
 inductive HasHoleTrace (κ : InstCtx T GF pc sem) :
     List (Loan × MrPlace) → TyApp → MrPlace → LLBCVal → ValHole →
     TyApp → MrPlace → LLBCVal → Prop where
@@ -2266,6 +2298,7 @@ inductive HasHoleTrace (κ : InstCtx T GF pc sem) :
       getPolyTy? pc.bundle id = .ok (.TypeVar 0 vid) →
       tyApps[vid]? = some a →
       TyApp.resolve? T pc κ a false 64 = .ok rty →
+      rty.pointee.layout.isSized = true →
       HasHoleTrace κ addrs a p v hole t' p' v' →
       HasHoleTrace κ addrs (.poly id tyApps cArgs trArgs) p v hole t' p' v'
   | adtAlias {addrs : List (Loan × MrPlace)}
@@ -2284,29 +2317,29 @@ inductive HasHoleTrace (κ : InstCtx T GF pc sem) :
         { tyArgs := rTys, constArgs := cArgs, traitArgs := rTrs } cArgs' trArgs' 63 =
         .ok (mConsts', rTraits') →
       TyApp.resolve? T pc κ
-        (.poly inner (tArgs.map (fun tid => TyApp.poly tid tyApps cArgs trArgs)) mConsts'
+        (.poly inner (mkAdtSubApps pc.bundle adt tArgs tyApps cArgs trArgs) mConsts'
           (buildTraitArgs pc.bundle tyApps cArgs trArgs trArgs' rTraits'))
         false 64 = .ok rty →
       (∀ γt' p_a u,
         evalOwnPlace κ (evalTyAppPreds κ)
-          (.poly inner (tArgs.map (fun tid => TyApp.poly tid tyApps cArgs trArgs)) mConsts'
+          (.poly inner (mkAdtSubApps pc.bundle adt tArgs tyApps cArgs trArgs) mConsts'
             (buildTraitArgs pc.bundle tyApps cArgs trArgs trArgs' rTraits'))
           γt' p_a u 63 ⊣⊢@{IProp GF}
           (evalTyAppPreds κ
-            (.poly inner (tArgs.map (fun tid => TyApp.poly tid tyApps cArgs trArgs)) mConsts'
+            (.poly inner (mkAdtSubApps pc.bundle adt tArgs tyApps cArgs trArgs) mConsts'
               (buildTraitArgs pc.bundle tyApps cArgs trArgs trArgs' rTraits'))).ownPlace
             γt' p_a u) →
       (∀ γt' q' p_a u,
         evalShrPlace κ (evalTyAppPreds κ)
-          (.poly inner (tArgs.map (fun tid => TyApp.poly tid tyApps cArgs trArgs)) mConsts'
+          (.poly inner (mkAdtSubApps pc.bundle adt tArgs tyApps cArgs trArgs) mConsts'
             (buildTraitArgs pc.bundle tyApps cArgs trArgs trArgs' rTraits'))
           γt' q' p_a u 63 ⊣⊢@{IProp GF}
           (evalTyAppPreds κ
-            (.poly inner (tArgs.map (fun tid => TyApp.poly tid tyApps cArgs trArgs)) mConsts'
+            (.poly inner (mkAdtSubApps pc.bundle adt tArgs tyApps cArgs trArgs) mConsts'
               (buildTraitArgs pc.bundle tyApps cArgs trArgs trArgs' rTraits'))).shrPlace
             γt' q' p_a u) →
       HasHoleTrace κ addrs
-        (.poly inner (tArgs.map (fun tid => TyApp.poly tid tyApps cArgs trArgs)) mConsts'
+        (.poly inner (mkAdtSubApps pc.bundle adt tArgs tyApps cArgs trArgs) mConsts'
           (buildTraitArgs pc.bundle tyApps cArgs trArgs trArgs' rTraits'))
         p v hole t' p' v' →
       HasHoleTrace κ addrs (.poly id tyApps cArgs trArgs) p v hole t' p' v'
@@ -2329,13 +2362,13 @@ inductive HasHoleTrace (κ : InstCtx T GF pc sem) :
         .ok (mConsts', rTraits') →
       sem.adtEnv declId = none →
       adt.isBox = false →
-      adt.isUnsafeCell = false →
+      (adt.isUnsafeCell || adt.isUnsafePinned) = false →
       rty.ty = .Tuple sizedFields head none →
       vs.length = sizedFields.length →
       vs.length = fields.length →
       tupleFieldsAligned T p sizedFields = true →
       (fields.map (fun fid => TyApp.poly fid
-        (tArgs.map (fun tid => TyApp.poly tid tyApps cArgs trArgs)) mConsts'
+        (mkAdtSubApps pc.bundle adt tArgs tyApps cArgs trArgs) mConsts'
         (buildTraitArgs pc.bundle tyApps cArgs trArgs trArgs' rTraits')))[i]? = some ti →
       sizedFields[i]? = some (off, fty) →
       vs[i]? = some vi →
@@ -2364,7 +2397,7 @@ inductive HasHoleTrace (κ : InstCtx T GF pc sem) :
         .ok (mConsts', rTraits') →
       sem.adtEnv declId = none →
       adt.isBox = false →
-      adt.isUnsafeCell = false →
+      (adt.isUnsafeCell || adt.isUnsafePinned) = false →
       rty.ty = .Enum vmap dt disc size align →
       variants.find? (fun (_, vd, _) => vd == d) = some (vName, d, vFields) →
       vmap.get d = some var →
@@ -2374,7 +2407,7 @@ inductive HasHoleTrace (κ : InstCtx T GF pc sem) :
       intervalsDisjoint (tupleFieldIntervals T vSized) (taggerIntervals var.tagger) = true →
       tupleFieldsAligned T p vSized = true →
       (vFields.map (fun fid => TyApp.poly fid
-        (tArgs.map (fun tid => TyApp.poly tid tyApps cArgs trArgs)) mConsts'
+        (mkAdtSubApps pc.bundle adt tArgs tyApps cArgs trArgs) mConsts'
         (buildTraitArgs pc.bundle tyApps cArgs trArgs trArgs' rTraits')))[i]? = some ti →
       vSized[i]? = some (off, fty) →
       vs[i]? = some vi →
@@ -2413,12 +2446,12 @@ inductive HasHoleTrace (κ : InstCtx T GF pc sem) :
   | box {addrs : List (Loan × MrPlace)}
       {id : PolyTyId} {tyApps : List TyApp} {cArgs : List Int} {trArgs : List (TraitArg TyApp)}
       {rty : ResolvedTy} {rTys : List ResolvedTy} {rTrs : List ResolvedTraitRef}
-      {inner alloc : PolyTyId} {p p_box : MrPlace} {inner_v : LLBCVal}
+      {inner : PolyTyId} {alloc? : Option PolyTyId} {p p_box : MrPlace} {inner_v : LLBCVal}
       {rest : ValHole} {t' : TyApp} {p' : MrPlace} {v' : LLBCVal} :
       TyApp.resolve? T pc κ (.poly id tyApps cArgs trArgs) false 64 = .ok rty →
       TyApp.resolveList? T pc κ tyApps true 64 = .ok rTys →
       TyApp.resolveTraitArgs? T pc κ trArgs = .ok rTrs →
-      getPolyTy? pc.bundle id = .ok (.Box inner alloc) →
+      getPolyTy? pc.bundle id = .ok (.Box inner alloc?) →
       HasHoleTrace κ addrs (.poly inner tyApps cArgs trArgs) p_box inner_v rest t' p' v' →
       HasHoleTrace κ addrs (.poly id tyApps cArgs trArgs) p
         (.box p_box inner_v) (.box :: rest) t' p' v'
@@ -2509,7 +2542,7 @@ theorem HasHoleTrace_getHole {κ : InstCtx T GF pc sem} {addrs : List (Loan × M
     getHole v hole = some v' := by
   induction h with
   | nil => rfl
-  | typeVar _ _ _ _ _ _ _ ih => exact ih
+  | typeVar _ _ _ _ _ _ _ _ ih => exact ih
   | adtAlias _ _ _ _ _ _ _ _ _ _ _ ih => exact ih
   | field _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ hvi _ ih =>
     simp only [getHole, listGet?, hvi]; exact ih
@@ -2540,6 +2573,54 @@ theorem HasHolePlace_getHole (κ : InstCtx T GF pc sem)
   ipureintro
   exact HasHoleTrace_getHole htrace
 
+theorem HasHoleTrace_noCycleStubs {κ : InstCtx T GF pc sem} {addrs : List (Loan × MrPlace)}
+    {t : TyApp} {p : MrPlace} {v : LLBCVal} {hole : ValHole}
+    {t' : TyApp} {p' : MrPlace} {v' : LLBCVal}
+    (hnc : TyAppNoCycleStubs t)
+    (h : HasHoleTrace κ addrs t p v hole t' p' v') :
+    TyAppNoCycleStubs t' := by
+  induction h with
+  | nil => exact hnc
+  | typeVar _ _ _ _ harg _ _ _ ih =>
+    rw [tyAppNoCycleStubs_poly] at hnc
+    exact ih (hnc.1 _ (List.mem_of_getElem? harg))
+  | adtAlias _ hrl htrs _ _ _ hct _ _ _ _ ih =>
+    exact ih (adtChild_noCycleStubs κ hnc hrl htrs hct _)
+  | field _ hrl htrs _ _ _ hct _ _ _ _ _ _ _ hti _ _ _ ih =>
+    have hmem := List.mem_of_getElem? hti
+    simp only [List.mem_map] at hmem
+    rcases hmem with ⟨fid, _, rfl⟩
+    exact ih (adtChild_noCycleStubs κ hnc hrl htrs hct fid)
+  | enumField _ hrl htrs _ _ _ hct _ _ _ _ _ _ _ _ _ _ _ hti _ _ _ ih =>
+    have hmem := List.mem_of_getElem? hti
+    simp only [List.mem_map] at hmem
+    rcases hmem with ⟨fid, _, rfl⟩
+    exact ih (adtChild_noCycleStubs κ hnc hrl htrs hct fid)
+  | index _ _ _ _ _ _ _ _ _ ih
+  | borrowMut _ _ _ _ _ ih
+  | box _ _ _ _ _ ih
+  | adtBox _ _ _ _ _ _ _ _ _ _ _ ih =>
+    rw [tyAppNoCycleStubs_poly] at hnc
+    exact ih (tyAppNoCycleStubs_poly.mpr hnc)
+
+theorem HasPureHolePlace_noCycleStubs {κ : InstCtx T GF pc sem}
+    {t : TyApp} {p : MrPlace} {v : LLBCVal} {hole : ValHole}
+    {t' : TyApp} {p' : MrPlace} {v' : LLBCVal}
+    (hnc : TyAppNoCycleStubs t)
+    (h : HasPureHolePlace κ t p v hole t' p' v') :
+    TyAppNoCycleStubs t' :=
+  HasHoleTrace_noCycleStubs hnc h.1
+
+theorem HasHolePlace_noCycleStubs (κ : InstCtx T GF pc sem)
+    (t : TyApp) (p : MrPlace) (v : LLBCVal) (hole : ValHole)
+    (t' : TyApp) (p' : MrPlace) (v' : LLBCVal)
+    (hnc : TyAppNoCycleStubs t) :
+    HasHolePlace κ t p v hole t' p' v' ⊢@{IProp GF} ⌜TyAppNoCycleStubs t'⌝ := by
+  unfold HasHolePlace
+  iintro ⟨%addrs, %htrace, _⟩
+  ipureintro
+  exact HasHoleTrace_noCycleStubs hnc htrace
+
 theorem HasPureHolePlace_isPureProj {κ : InstCtx T GF pc sem}
     {t : TyApp} {p : MrPlace} {v : LLBCVal} {hole : ValHole}
     {t' : TyApp} {p' : MrPlace} {v' : LLBCVal}
@@ -2555,8 +2636,8 @@ theorem HasHoleTrace_append {κ : InstCtx T GF pc sem}
     HasHoleTrace κ (addrs₁ ++ addrs₂) t₁ p₁ v₁ (h₁ ++ h₂) t₃ p₃ v₃ := by
   induction ht1 with
   | nil => simpa using ht2
-  | typeVar h1 h2 h3 h4 h5 h6 _ ih =>
-    exact .typeVar h1 h2 h3 h4 h5 h6 (ih ht2)
+  | typeVar h1 h2 h3 h4 h5 h6 h7 _ ih =>
+    exact .typeVar h1 h2 h3 h4 h5 h6 h7 (ih ht2)
   | adtAlias h1 h2 h3 h4 h5 h6 h7 h8 h9 h10 _ ih =>
     exact .adtAlias h1 h2 h3 h4 h5 h6 h7 h8 h9 h10 (ih ht2)
   | field h1 h2 h3 h4 h5 h6 h7 h8 h9 h10 h11 h12 h13 h14 h15 h16 h17 _ ih =>
@@ -2735,15 +2816,15 @@ private theorem ownValPlace_trace_acc (κ : InstCtx T GF pc sem) (γt : LLBCThre
         simp only [setHole_nil, Option.some.injEq] at hset
         subst hset
         iexact Hu
-    | typeVar hres hrl htrs hgp harg hres_a _ ih =>
+    | typeVar hres hrl htrs hgp harg hres_a hsized _ ih =>
       iintro Haddrs Hown
-      ihave Hown_a := (evalTyAppPreds_poly_ownPlace_typeVar_all κ hres hrl htrs hgp harg hres_a γt _ _).mp $$ Hown
+      ihave Hown_a := (evalTyAppPreds_poly_ownPlace_typeVar_all κ hres hrl htrs hgp harg hres_a hsized γt _ _).mp $$ Hown
       ihave Hih := ih $$ Haddrs
       icases Hih $$ Hown_a with ⟨Htarget, Hwand⟩
       isplitl [Htarget]
       · iexact Htarget
       · iintro %u %v_new %hset Hu
-        iapply (evalTyAppPreds_poly_ownPlace_typeVar_all κ hres hrl htrs hgp harg hres_a γt _ v_new).mpr
+        iapply (evalTyAppPreds_poly_ownPlace_typeVar_all κ hres hrl htrs hgp harg hres_a hsized γt _ v_new).mpr
         iapply Hwand
         · ipureintro; exact hset
         · iexact Hu
@@ -2870,7 +2951,7 @@ private theorem shrValPlace_trace_acc (κ : InstCtx T GF pc sem) (γt : LLBCThre
       isplitl [Hshr]
       · iexact Hshr
       · iintro Hu; iexact Hu
-    | typeVar hres hrl htrs hgp harg _ _ ih =>
+    | typeVar hres hrl htrs hgp harg _ _ _ ih =>
       iintro Haddrs Hshr
       rw [evalTyAppPreds_poly_shrPlace_typeVar κ hres hrl htrs hgp harg γt q _ _]
       ihave Hih := ih $$ Haddrs

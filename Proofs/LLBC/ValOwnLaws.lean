@@ -1,14 +1,14 @@
 import Proofs.LLBC.ValOwnFix
 
 /-!
-# Structural Laws for LLBC Value Ownership (`LLBC/ValOwnLaws.lean`)
+# Structural Laws & Ownership-Bridge Helpers (`LLBC/ValOwnLaws.lean`)
 
-Companion module to `LLBC/ValOwnFix.lean` proving the 3 core structural laws for
-`evalTyAppPreds`, `ownValPlace`, `ownValNoAddr`, and `shrValPlace`:
-1. **Section 1**: `shrValPlace_fractional` (and `Fractional` / `AsFractional` instances).
-2. **Section 2**: `ownValPlace_iff_ownVal` (place-to-value bridge).
-3. **Section 3**: 0-step `InstCtx` substitution (`evalTyAppPreds_subst`, `ownValPlace_subst`,
-   `ownValNoAddr_subst`, `shrValPlace_subst`).
+Companion module to `LLBC/ValOwnFix.lean` providing:
+1. **Section 1**: Fractional shared ownership (`evalTyAppPreds_shrPlace_fractional`,
+   `shrValPlace_fractional`, and `Fractional` / `AsFractional` instances).
+2. **Section 2**: `SemAdtEntryOwnValWf`, `SemCtxOwnValWf`, and list/array/tuple/enum
+   place-to-value splitting helpers consumed by `LLBC/ValOwnPlaceIff.lean` (while
+   0-step `InstCtx` substitution lives in `LLBC/ValOwnSubst.lean`).
 -/
 
 namespace LLBC
@@ -156,13 +156,14 @@ private theorem fractional_tagger_slices
 
 private theorem fractional_evalShrPlaceArrayElems
     (κ : InstCtx T GF pc sem) (Φ : TyApp → SemTyPreds GF)
-    (elemApp : TyApp) (p : MrPlace) (elemSz : Size) (γt : LLBCThreadId) :
+    (elemApp : TyApp) (p : MrPlace) (elemSz : Size) (γt : LLBCThreadId)
+    {aliasFuel : Nat} :
     ∀ (idx : Nat) (vs : List LLBCVal),
       (∀ w ∈ vs, ∀ i : Nat,
         Fractional (PROP := IProp GF)
-          (fun q => evalShrPlace κ Φ elemApp γt q (placeOffset p ⟨i * elemSz.raw⟩) w 64)) →
+          (fun q => evalShrPlace κ Φ elemApp γt q (placeOffset p ⟨i * elemSz.raw⟩) w aliasFuel)) →
       Fractional (PROP := IProp GF)
-        (fun q => evalShrPlaceArrayElems κ Φ elemApp q p elemSz idx γt vs 64)
+        (fun q => evalShrPlaceArrayElems κ Φ elemApp q p elemSz idx γt vs aliasFuel)
   | _, [], _ => by
     constructor; intro _ _; unfold evalShrPlaceArrayElems
     isplit <;> iintro _
@@ -190,13 +191,13 @@ private theorem fractional_evalShrPlaceArrayElems
 
 private theorem fractional_evalShrPlaceFieldList
     (κ : InstCtx T GF pc sem) (Φ : TyApp → SemTyPreds GF)
-    (p : MrPlace) (γt : LLBCThreadId) :
+    (p : MrPlace) (γt : LLBCThreadId) {aliasFuel : Nat} :
     ∀ (ts : List TyApp) (fs : List (Offset × Ty)) (vs : List LLBCVal),
       (∀ t ∈ ts, ∀ (f : Offset × Ty) (w : LLBCVal), w ∈ vs →
         Fractional (PROP := IProp GF)
-          (fun q => evalShrPlace κ Φ t γt q (placeOffset p f.1) w 64)) →
+          (fun q => evalShrPlace κ Φ t γt q (placeOffset p f.1) w aliasFuel)) →
       Fractional (PROP := IProp GF)
-        (fun q => evalShrPlaceFieldList κ Φ ts q p fs γt vs 64)
+        (fun q => evalShrPlaceFieldList κ Φ ts q p fs γt vs aliasFuel)
   | [], [], [], _ => by
     constructor; intro _ _; unfold evalShrPlaceFieldList
     isplit <;> iintro _
@@ -297,30 +298,19 @@ private theorem fractional_box_shrPlace
     · iapply (hinner.fractional q₁ q₂).mpr
       iframe Hin1 Hin2
 
-private theorem evalShrPlace_rec_fractional
-    (hSemWf : SemCtxPredsWf sem)
-    (κ : InstCtx T GF pc sem)
-    (Φ : TyApp → SemTyPreds GF)
-    (hΦ : ∀ t γt p v, Fractional (PROP := IProp GF) (fun q => (Φ t).shrPlace γt q p v))
-    (t : TyApp) (γt : LLBCThreadId) (p : MrPlace) (v : LLBCVal) (aliasFuel : Nat) :
-    Fractional (PROP := IProp GF) (fun q => evalShrPlace κ Φ t γt q p v aliasFuel) := by
-  cases t with
-  | base i =>
-    unfold evalShrPlace
-    cases κ.tyArgs[i]? with
-    | none => exact fractional_false
-    | some I => exact I.shrPlace_fractional γt p v
-  | assoc c a =>
-    unfold evalShrPlace
-    cases κ.traitArgs[c]?.bind (·.assocSem a) with
-    | none => exact fractional_false
-    | some I => exact I.shrPlace_fractional γt p v
-  | stripTrees inner =>
-    unfold evalShrPlace
-    exact evalShrPlace_rec_fractional hSemWf κ Φ hΦ inner γt p v aliasFuel
-  | poly id tyApps cArgs trArgs =>
-    unfold evalShrPlace
-    cases TyApp.resolve? T pc κ (.poly id tyApps cArgs trArgs) false 64 with
+mutual
+  private theorem evalShrPlacePoly_fractional
+      (hSemWf : SemCtxPredsWf sem)
+      (κ : InstCtx T GF pc sem)
+      (Φ : TyApp → SemTyPreds GF)
+      (hΦ : ∀ t γt p v, Fractional (PROP := IProp GF) (fun q => (Φ t).shrPlace γt q p v))
+      (nst : Bool) (id : PolyTyId) (tyApps : List TyApp) (cArgs : List Int)
+      (trArgs : List (TraitArg TyApp))
+      (γt : LLBCThreadId) (p : MrPlace) (v : LLBCVal) (aliasFuel : Nat) :
+      Fractional (PROP := IProp GF)
+        (fun q => evalShrPlacePoly κ Φ nst id tyApps cArgs trArgs γt q p v aliasFuel) := by
+    unfold evalShrPlacePoly
+    cases TyApp.resolve? T pc κ (TyApp.polyWith nst id tyApps cArgs trArgs) false 64 with
     | error _ => dsimp only; exact fractional_false
     | ok rty =>
       cases TyApp.resolveList? T pc κ tyApps true 64 with
@@ -445,14 +435,14 @@ private theorem evalShrPlace_rec_fractional
             exact fractional_false
           | PtrMetadata _ =>
             exact fractional_persistent_sep_live_place_pts_exists p rty.ty
-              (fun mv => concretizesApp κ (.poly id tyApps cArgs trArgs) v mv 64)
+              (fun mv => concretizesApp κ (TyApp.polyWith nst id tyApps cArgs trArgs) v mv 64)
           | TraitType trId assocId extraTys extraConsts extraTrs =>
             cases aliasFuel with
             | zero => exact fractional_false
             | succ af' =>
               dsimp only
               cases resolveTraitTypeApp? T pc.bundle rTys tyApps cArgs rTrs trArgs
-                      trId assocId extraTys extraConsts extraTrs with
+                      trId assocId extraTys extraConsts extraTrs nst with
               | some a =>
                 have hrec := evalShrPlace_rec_fractional hSemWf κ Φ hΦ a γt p v af'
                 constructor; intro q₁ q₂; isplit
@@ -476,7 +466,7 @@ private theorem evalShrPlace_rec_fractional
             | zero => exact fractional_false
             | succ af' =>
               exact fractional_persistent_sep_live_place_pts_exists p rty.ty
-                (fun mv => concretizesApp κ (.poly id tyApps cArgs trArgs) v mv (af' + 1))
+                (fun mv => concretizesApp κ (TyApp.polyWith nst id tyApps cArgs trArgs) v mv (af' + 1))
           | Ref mutbl inner =>
             cases mutbl with
             | Mutable =>
@@ -568,13 +558,15 @@ private theorem evalShrPlace_rec_fractional
                     by_cases hlen : (vs.length == mCount.toNat)
                     · simp only [hlen, ↓reduceIte]
                       have hfrac_elems : Fractional (PROP := IProp GF) (fun q =>
-                          evalShrPlaceArrayElems κ Φ (.poly elem tyApps cArgs trArgs) q p elemSz 0 γt vs 64) := by
-                        refine fractional_evalShrPlaceArrayElems κ Φ (.poly elem tyApps cArgs trArgs)
-                          p elemSz γt 0 vs ?_
+                          evalShrPlaceArrayElems κ Φ
+                            (TyApp.polyWith nst elem tyApps cArgs trArgs) q p elemSz 0 γt vs aliasFuel) := by
+                        refine fractional_evalShrPlaceArrayElems κ Φ
+                          (TyApp.polyWith nst elem tyApps cArgs trArgs) p elemSz γt 0 vs ?_
                         intro w hw i
                         have _hlt := List.sizeOf_lt_of_mem hw
                         exact evalShrPlace_rec_fractional hSemWf κ Φ hΦ
-                          (.poly elem tyApps cArgs trArgs) γt (placeOffset p ⟨i * elemSz.raw⟩) w 64
+                          (TyApp.polyWith nst elem tyApps cArgs trArgs)
+                          γt (placeOffset p ⟨i * elemSz.raw⟩) w aliasFuel
                       constructor; intro q₁ q₂; isplit
                       · iintro ⟨%id, %off, #Hm, Helems⟩
                         icases (hfrac_elems.fractional q₁ q₂).mp $$ Helems with ⟨He1, He2⟩
@@ -597,7 +589,9 @@ private theorem evalShrPlace_rec_fractional
               cases harg : tyApps[vid]? with
               | none => exact fractional_false
               | some a =>
-                have _hlt := List.sizeOf_lt_of_mem (List.mem_of_getElem? harg)
+                have _hlt : sizeOf a < sizeOf (TyApp.polyWith nst id tyApps cArgs trArgs) := by
+                  have h := List.sizeOf_lt_of_mem (List.mem_of_getElem? harg)
+                  rw [TyApp.polyWith_sizeOf]; omega
                 exact evalShrPlace_rec_fractional hSemWf κ Φ hΦ a γt p v aliasFuel
             · simp only [hd, Bool.false_eq_true, ↓reduceIte]; exact fractional_false
           | Adt declId tArgs cArgs' trArgs' =>
@@ -611,7 +605,7 @@ private theorem evalShrPlace_rec_fractional
               | ok pr =>
                 rcases pr with ⟨mConsts', rTraits'⟩
                 dsimp only
-                let subApps := tArgs.map (fun tid => TyApp.poly tid tyApps cArgs trArgs)
+                let subApps := mkAdtSubApps pc.bundle adt tArgs tyApps cArgs trArgs nst
                 let subTrArgs := buildTraitArgs pc.bundle tyApps cArgs trArgs trArgs' rTraits'
                 by_cases hAlias : ∃ inner, adt.kind = .Alias inner
                 · rcases hAlias with ⟨inner, hkind⟩
@@ -620,7 +614,7 @@ private theorem evalShrPlace_rec_fractional
                   | zero => dsimp only; exact fractional_false
                   | succ af' =>
                     exact evalShrPlace_rec_fractional hSemWf κ Φ hΦ
-                      (.poly inner subApps mConsts' subTrArgs) γt p v af'
+                      (TyApp.polyWith nst inner subApps mConsts' subTrArgs) γt p v af'
                 · have hna : ∀ inner, adt.kind ≠ .Alias inner := fun inner h => hAlias ⟨inner, h⟩
                   conv => arg 1; ext q; tactic => exact match_adtKind_nonAlias adt.kind _ _ hna
                   cases hsem : sem.adtEnv declId with
@@ -644,9 +638,10 @@ private theorem evalShrPlace_rec_fractional
                   | none =>
                     by_cases hbox : adt.isBox
                     · simp only [hbox, ↓reduceIte]
-                      cases subApps[0]? with
+                      cases tArgs[0]? with
                       | none => dsimp only; exact fractional_false
-                      | some innerApp =>
+                      | some inner =>
+                        let innerApp := TyApp.poly inner tyApps cArgs trArgs
                         cases v with
                         | box p' inner_v =>
                           dsimp only
@@ -654,7 +649,7 @@ private theorem evalShrPlace_rec_fractional
                           exact fractional_box_shrPlace κ Φ innerApp γt p p' inner_v rty.ty hinner
                         | _ => dsimp only; exact fractional_false
                     · simp only [hbox, Bool.false_eq_true, ↓reduceIte]
-                      by_cases huc : adt.isUnsafeCell
+                      by_cases huc : (adt.isUnsafeCell || adt.isUnsafePinned)
                       · simp only [huc, ↓reduceIte]
                         cases v with
                         | unsafeCellShr cid γ_sh =>
@@ -741,11 +736,11 @@ private theorem evalShrPlace_rec_fractional
                                   by_cases hal : tupleFieldsAligned T p sizedFields
                                   · simp only [hal, ↓reduceIte]
                                     have hfrac_fields : Fractional (PROP := IProp GF) (fun q =>
-                                        evalShrPlaceFieldList κ Φ fieldApps q p sizedFields γt vs 64) := by
+                                        evalShrPlaceFieldList κ Φ fieldApps q p sizedFields γt vs aliasFuel) := by
                                       refine fractional_evalShrPlaceFieldList κ Φ p γt fieldApps sizedFields vs ?_
                                       intro ft _ f w hw
                                       have _hlt := List.sizeOf_lt_of_mem hw
-                                      exact evalShrPlace_rec_fractional hSemWf κ Φ hΦ ft γt (placeOffset p f.1) w 64
+                                      exact evalShrPlace_rec_fractional hSemWf κ Φ hΦ ft γt (placeOffset p f.1) w aliasFuel
                                     constructor; intro q₁ q₂; isplit
                                     · iintro ⟨%id, %off, #Hm, Hfs, Hgaps⟩
                                       icases (hfrac_fields.fractional q₁ q₂).mp $$ Hfs with ⟨Hf1, Hf2⟩
@@ -797,11 +792,11 @@ private theorem evalShrPlace_rec_fractional
                                             (taggerIntervals var.tagger) && tupleFieldsAligned T p vSized)
                                         · simp only [hok, ↓reduceIte]
                                           have hfrac_fields : Fractional (PROP := IProp GF) (fun q =>
-                                              evalShrPlaceFieldList κ Φ vFieldApps q p vSized γt vs 64) := by
+                                              evalShrPlaceFieldList κ Φ vFieldApps q p vSized γt vs aliasFuel) := by
                                             refine fractional_evalShrPlaceFieldList κ Φ p γt vFieldApps vSized vs ?_
                                             intro ft _ f w hw
                                             have _hlt := List.sizeOf_lt_of_mem hw
-                                            exact evalShrPlace_rec_fractional hSemWf κ Φ hΦ ft γt (placeOffset p f.1) w 64
+                                            exact evalShrPlace_rec_fractional hSemWf κ Φ hΦ ft γt (placeOffset p f.1) w aliasFuel
                                           constructor; intro q₁ q₂; isplit
                                           · iintro ⟨%id, %off, #Hm, Hfs, Htags, Hgaps⟩
                                             icases (hfrac_fields.fractional q₁ q₂).mp $$ Hfs with ⟨Hf1, Hf2⟩
@@ -847,20 +842,50 @@ private theorem evalShrPlace_rec_fractional
                             iexists cs₁; isplitr; · { ipureintro; exact hv1 }
                             iapply (live_place_pts_split_iff pc.env p q₁ q₂ (.Union cs₁) rty.ty).mpr
                             iframe Hp1 Hp2
-termination_by (sizeOf v, aliasFuel, sizeOf t, 1)
-decreasing_by
-  all_goals
-    first
-    | (apply Prod.Lex.left; change _ < _; first
-        | assumption
-        | (simp only [LLBCVal.borrowMut.sizeOf_spec]; omega)
-        | (simp only [LLBCVal.box.sizeOf_spec]; omega)
-        | (simp only [LLBCVal.array.sizeOf_spec]; omega)
-        | (simp only [LLBCVal.tuple.sizeOf_spec]; omega)
-        | (simp only [LLBCVal.variant.sizeOf_spec]; omega))
-    | (apply Prod.Lex.right; apply Prod.Lex.left; change _ < _; omega)
-    | (apply Prod.Lex.right; apply Prod.Lex.right; apply Prod.Lex.left; change _ < _;
-        simp only [TyApp.poly.sizeOf_spec, TyApp.stripTrees.sizeOf_spec]; omega)
+  termination_by (sizeOf v, aliasFuel, sizeOf (TyApp.polyWith nst id tyApps cArgs trArgs), 0)
+  decreasing_by
+    all_goals
+      first
+      | (apply Prod.Lex.left; change _ < _; first
+          | assumption
+          | (simp only [LLBCVal.borrowMut.sizeOf_spec]; omega)
+          | (simp only [LLBCVal.box.sizeOf_spec]; omega)
+          | (simp only [LLBCVal.array.sizeOf_spec]; omega)
+          | (simp only [LLBCVal.tuple.sizeOf_spec]; omega)
+          | (simp only [LLBCVal.variant.sizeOf_spec]; omega))
+      | (apply Prod.Lex.right; apply Prod.Lex.left; change _ < _; omega)
+      | (apply Prod.Lex.right; apply Prod.Lex.right; apply Prod.Lex.left; exact _hlt)
+
+  private theorem evalShrPlace_rec_fractional
+      (hSemWf : SemCtxPredsWf sem)
+      (κ : InstCtx T GF pc sem)
+      (Φ : TyApp → SemTyPreds GF)
+      (hΦ : ∀ t γt p v, Fractional (PROP := IProp GF) (fun q => (Φ t).shrPlace γt q p v))
+      (t : TyApp) (γt : LLBCThreadId) (p : MrPlace) (v : LLBCVal) (aliasFuel : Nat) :
+      Fractional (PROP := IProp GF) (fun q => evalShrPlace κ Φ t γt q p v aliasFuel) := by
+    cases t with
+    | base i =>
+      unfold evalShrPlace
+      cases κ.tyArgs[i]? with
+      | none => exact fractional_false
+      | some I => exact I.shrPlace_fractional γt p v
+    | assoc c a =>
+      unfold evalShrPlace
+      cases κ.traitArgs[c]?.bind (·.assocSem a) with
+      | none => exact fractional_false
+      | some I => exact I.shrPlace_fractional γt p v
+    | poly id tyApps cArgs trArgs =>
+      unfold evalShrPlace
+      exact evalShrPlacePoly_fractional hSemWf κ Φ hΦ true id tyApps cArgs trArgs γt p v aliasFuel
+    | polyNoTrees id tyApps cArgs trArgs =>
+      unfold evalShrPlace
+      exact evalShrPlacePoly_fractional hSemWf κ Φ hΦ false id tyApps cArgs trArgs γt p v aliasFuel
+  termination_by (sizeOf v, aliasFuel, sizeOf t, 1)
+  decreasing_by
+    all_goals
+      simp only [TyApp.polyWith]
+      apply Prod.Lex.right; apply Prod.Lex.right; apply Prod.Lex.right; omega
+end
 
 omit [LLBCBaseGS GF] in
 private theorem limitPreserving_fractional_evalTyAppPreds :
@@ -970,22 +995,45 @@ variable {T : Type} [Target T] {GF : BundledGFunctors} {hlc : HasLC}
 /-- Semantic ADT entry well-formedness for the place-to-value ownership bridge,
     handling both `isContractive = true` and `isContractive = false` entries by
     quantifying over unlatered type-argument predicates `args` while calling
-    `e.mkPreds` with `effArgs := args.map fun (r, P) => (r, if e.isContractive then P else P.later)`. -/
+    `e.mkPreds` with `effArgs := args.map fun (r, P) => (r, if e.isContractive then P else P.later)`.
+    Note: `isContractive = false` entries in `SemCtxOwnValWf` are restricted to
+    non-`Freeze` `.adt`-inhabited types (e.g., `MyCell`, `Mutex`, `RefCell`) whose
+    `mkPreds` guard on `rty.pointee.freeze = false` (returning `⌜False⌝` when
+    `rty.pointee.freeze = true` or `v.hasNoOuterAdt = true`), discharging
+    `nonContractive_opaque`. Use `SemAdtEntryOwnValWf.of_nonContractive` for such
+    entries so `mkPreds_ownPlace_iff_ownVal` is derived automatically. -/
 structure SemAdtEntryOwnValWf (e : SemAdtEntry T GF pc) : Prop where
   mkPreds_ownPlace_iff_ownVal :
     ∀ (args : List (ResolvedTy × SemTyPreds GF)) (cs : List Int) (rty : ResolvedTy),
-      (∀ arg ∈ args, ∀ γt p v,
-        v.hasOuterLoan = false → v.hasNoBot = true → v.hasNoOuterUnsafeCell = true →
-        arg.2.ownPlace γt p v ⊣⊢@{IProp GF}
-          iprop(∃ mv, live_place_pts T pc.env p (.own 1) mv arg.1.ty ∗
-            arg.2.concretizes v mv ∗ arg.2.ownNoAddr γt v)) →
+      (∀ arg ∈ args,
+        (∀ v' mv', Persistent (arg.2.concretizes v' mv')) ∧
+        (∀ γt p v,
+          arg.1.pointee.layout.isSized = true →
+          v.hasOuterLoan = false → v.hasNoBot = true → v.hasNoOuterUnsafeCell = true →
+          (arg.1.pointee.freeze = true ∨ v.hasNoOuterAdt = true) →
+          arg.2.ownPlace γt p v ⊣⊢@{IProp GF}
+            iprop(∃ mv, live_place_pts T pc.env p (.own 1) mv arg.1.ty ∗
+              arg.2.concretizes v mv ∗ arg.2.ownNoAddr γt v))) →
       let effArgs := args.map fun (r, P) => (r, if e.isContractive then P else P.later)
-      ∀ γt p v, v.hasOuterLoan = false → v.hasNoBot = true → v.hasNoOuterUnsafeCell = true →
+      ∀ γt p v,
+        rty.pointee.layout.isSized = true →
+        v.hasOuterLoan = false → v.hasNoBot = true → v.hasNoOuterUnsafeCell = true →
+        (rty.pointee.freeze = true ∨ v.hasNoOuterAdt = true) →
         (e.mkPreds effArgs cs rty).ownPlace γt p v ⊣⊢@{IProp GF}
           iprop(∃ mv, live_place_pts T pc.env p (.own 1) mv rty.ty ∗
-            □ e.concretizes (args.map (·.1)) cs rty v mv ∗
+            □ e.concretizes (args.map fun a => (a.1, a.2.concretizes)) cs rty v mv ∗
             val_valid T pc.env mv rty.ty ∗
             (e.mkPreds effArgs cs rty).ownNoAddr γt v)
+  nonContractive_opaque :
+    e.isContractive = false →
+    ∀ (args : List (ResolvedTy × SemTyPreds GF)) (cs : List Int) (rty : ResolvedTy),
+      let effArgs := args.map fun (r, P) => (r, P.later)
+      ∀ γt p v,
+        rty.pointee.layout.isSized = true →
+        v.hasOuterLoan = false → v.hasNoBot = true → v.hasNoOuterUnsafeCell = true →
+        (rty.pointee.freeze = true ∨ v.hasNoOuterAdt = true) →
+        ((e.mkPreds effArgs cs rty).ownPlace γt p v ⊣⊢@{IProp GF} iprop(⌜False⌝)) ∧
+        ((e.mkPreds effArgs cs rty).ownNoAddr γt v ⊣⊢@{IProp GF} iprop(⌜False⌝))
 
 /-- All semantic ADT entries in `sem.adtEnv` satisfy `SemAdtEntryOwnValWf`. -/
 def SemCtxOwnValWf (sem : SemCtx T GF pc) : Prop :=
@@ -1000,11 +1048,35 @@ theorem SemCtxOwnValWf.empty :
 theorem SemAdtEntryOwnValWf.of_contractive (e : SemAdtEntry T GF pc)
     (hwf : SemAdtEntryPredsWf e) (hc : e.isContractive = true) :
     SemAdtEntryOwnValWf e where
-  mkPreds_ownPlace_iff_ownVal args cs rty hargs γt p v hno hbot huc := by
+  mkPreds_ownPlace_iff_ownVal args cs rty hargs γt p v hsized hno hbot huc hadt := by
     have heff : (args.map fun (r, P) => (r, if e.isContractive then P else P.later)) = args := by
       simp [hc]
     rw [heff]
-    exact hwf.mkPreds_ownPlace_iff_ownVal args cs rty hargs γt p v hno hbot huc
+    exact hwf.mkPreds_ownPlace_iff_ownVal args cs rty hargs γt p v hsized hno hbot huc hadt
+  nonContractive_opaque hnc := by simp [hc] at hnc
+
+theorem SemAdtEntryOwnValWf.of_nonContractive (e : SemAdtEntry T GF pc)
+    (hnc : e.isContractive = false)
+    (hopaque :
+      ∀ (args : List (ResolvedTy × SemTyPreds GF)) (cs : List Int) (rty : ResolvedTy),
+        let effArgs := args.map fun (r, P) => (r, P.later)
+        ∀ γt p v,
+          rty.pointee.layout.isSized = true →
+          v.hasOuterLoan = false → v.hasNoBot = true → v.hasNoOuterUnsafeCell = true →
+          (rty.pointee.freeze = true ∨ v.hasNoOuterAdt = true) →
+          ((e.mkPreds effArgs cs rty).ownPlace γt p v ⊣⊢@{IProp GF} iprop(⌜False⌝)) ∧
+          ((e.mkPreds effArgs cs rty).ownNoAddr γt v ⊣⊢@{IProp GF} iprop(⌜False⌝))) :
+    SemAdtEntryOwnValWf e where
+  mkPreds_ownPlace_iff_ownVal args cs rty _ γt p v hsized hno hbot huc hadt := by
+    have heff : (args.map fun (r, P) => (r, if e.isContractive then P else P.later)) =
+        args.map fun (r, P) => (r, P.later) := by
+      simp [hnc]
+    rw [heff]
+    obtain ⟨hpl, hna⟩ := hopaque args cs rty γt p v hsized hno hbot huc hadt
+    isplit
+    · iintro H; ihave %hf := hpl.mp $$ H; cases hf
+    · iintro ⟨%mv, _, _, _, Hna⟩; ihave %hf := hna.mp $$ Hna; cases hf
+  nonContractive_opaque _ := hopaque
 
 theorem SemCtxOwnValWf.of_contractive (sem : SemCtx T GF pc)
     (hwf : SemCtxPredsWf sem)
@@ -1051,18 +1123,18 @@ theorem hasNoOuterUnsafeCell_mem_of_list {vs : List LLBCVal} {w : LLBCVal} (hw :
 theorem evalOwnPlaceFieldList_iff_ownVal
     (κ : InstCtx T GF pc sem) (Φ : TyApp → SemTyPreds GF)
     (fieldApps : List TyApp) (p : MrPlace) (sizedFields : List (Offset × Ty))
-    (γt : LLBCThreadId) (vs : List LLBCVal)
+    (γt : LLBCThreadId) (vs : List LLBCVal) {aliasFuel : Nat}
     (hstep : ∀ (i : Nat) (hi1 : i < fieldApps.length) (hi2 : i < sizedFields.length) (hi3 : i < vs.length),
-      evalOwnPlace κ Φ (fieldApps[i]'hi1) γt (placeOffset p (sizedFields[i]'hi2).1) (vs[i]'hi3) 64 ⊣⊢@{IProp GF}
+      evalOwnPlace κ Φ (fieldApps[i]'hi1) γt (placeOffset p (sizedFields[i]'hi2).1) (vs[i]'hi3) aliasFuel ⊣⊢@{IProp GF}
         iprop(∃ mv, live_place_pts T pc.env (placeOffset p (sizedFields[i]'hi2).1) (.own 1) mv (sizedFields[i]'hi2).2 ∗
-          concretizesApp κ (fieldApps[i]'hi1) (vs[i]'hi3) mv 64 ∗
-          evalOwnNoAddr κ Φ (fieldApps[i]'hi1) γt (vs[i]'hi3) 64)) :
-    evalOwnPlaceFieldList κ Φ fieldApps p sizedFields γt vs 64 ⊣⊢@{IProp GF}
+          concretizesApp κ (fieldApps[i]'hi1) (vs[i]'hi3) mv aliasFuel ∗
+          evalOwnNoAddr κ Φ (fieldApps[i]'hi1) γt (vs[i]'hi3) aliasFuel)) :
+    evalOwnPlaceFieldList κ Φ fieldApps p sizedFields γt vs aliasFuel ⊣⊢@{IProp GF}
       iprop(∃ mvs : List MrValue, ⌜mvs.length = vs.length⌝ ∗
         ([∗list] f;mv ∈ sizedFields;mvs,
           live_place_pts T pc.env (placeOffset p f.1) (.own 1) mv f.2) ∗
-        concretizesList κ 64 fieldApps vs mvs ∗
-        evalOwnNoAddrList κ Φ fieldApps γt vs 64) := by
+        concretizesList κ aliasFuel fieldApps vs mvs ∗
+        evalOwnNoAddrList κ Φ fieldApps γt vs aliasFuel) := by
   induction fieldApps generalizing sizedFields vs with
   | nil =>
     cases sizedFields with
@@ -1158,18 +1230,18 @@ theorem evalOwnPlaceFieldList_iff_ownVal
 theorem evalOwnPlaceArrayElems_iff_ownVal
     (κ : InstCtx T GF pc sem) (Φ : TyApp → SemTyPreds GF)
     (elemApp : TyApp) (elem : Ty) (p : MrPlace) (elemSz : Size)
-    (idx : Nat) (γt : LLBCThreadId) (vs : List LLBCVal)
+    (idx : Nat) (γt : LLBCThreadId) (vs : List LLBCVal) {aliasFuel : Nat}
     (hstep : ∀ k w, w ∈ vs →
-      evalOwnPlace κ Φ elemApp γt (placeOffset p ⟨k * elemSz.raw⟩) w 64 ⊣⊢@{IProp GF}
+      evalOwnPlace κ Φ elemApp γt (placeOffset p ⟨k * elemSz.raw⟩) w aliasFuel ⊣⊢@{IProp GF}
         iprop(∃ mv, live_place_pts T pc.env (placeOffset p ⟨k * elemSz.raw⟩) (.own 1) mv elem ∗
-          concretizesApp κ elemApp w mv 64 ∗
-          evalOwnNoAddr κ Φ elemApp γt w 64)) :
-    evalOwnPlaceArrayElems κ Φ elemApp p elemSz idx γt vs 64 ⊣⊢@{IProp GF}
+          concretizesApp κ elemApp w mv aliasFuel ∗
+          evalOwnNoAddr κ Φ elemApp γt w aliasFuel)) :
+    evalOwnPlaceArrayElems κ Φ elemApp p elemSz idx γt vs aliasFuel ⊣⊢@{IProp GF}
       iprop(∃ mvs : List MrValue, ⌜mvs.length = vs.length⌝ ∗
         ([∗list] i ↦ mv ∈ mvs,
           live_place_pts T pc.env (placeOffset p ⟨(idx + i) * elemSz.raw⟩) (.own 1) mv elem) ∗
-        concretizesList κ 64 (List.replicate vs.length elemApp) vs mvs ∗
-        evalOwnNoAddrList κ Φ (List.replicate vs.length elemApp) γt vs 64) := by
+        concretizesList κ aliasFuel (List.replicate vs.length elemApp) vs mvs ∗
+        evalOwnNoAddrList κ Φ (List.replicate vs.length elemApp) γt vs aliasFuel) := by
   induction vs generalizing idx with
   | nil =>
     simp only [List.length_nil, List.replicate_zero]
@@ -2265,7 +2337,6 @@ theorem live_place_pts_enum_fields_split
   have hivs_pw : List.Pairwise (fun a b => a.1.raw + a.2.raw ≤ b.1.raw ∨ b.1.raw + b.2.raw ≤ a.1.raw) ivs :=
     pairwise_append_of_disjoint hfields_pw htag_iv_pw hdisj_all
   have hivs_all_pw := complementGaps_pairwise size ivs hivs_bound hivs_pw
-  have hpw_gaps_tag := complementGaps_pairwise size (taggerIntervals var.tagger) htag_iv_bounds htag_iv_pw
   isplit
   · iintro H
     ihave Hraw := (live_place_pts_enum_to_raw_tagger env p (.own 1) d (.Tuple mvs) vmap dt disc size align var hwf hget) $$ H

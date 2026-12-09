@@ -9,7 +9,10 @@
   - Section 1: `LValListWP` (definition, combinators, `nil`/`cons`) & Constant Evaluation Rules
   - Section 2: Operators, Casts, Wide Pointers, VTables, & Layout Queries
   - Section 3: Aggregates (`Tuple`, `Variant`, `Union`) & `GetDiscriminant`
-  - Section 4: `Load` (`live_place_pts`) & `AddrOf` (`&raw`, safe, `&mut`, existing `&`, subborrow `&`)
+  - Section 4: `Load` (`live_place_pts` & `locOwn` bridge) & `AddrOf` (`&raw`, safe, `&mut`, existing `&`, subborrow `&`)
+
+  Note: `locOwn`-level move/copy/fresh-borrow/assign/deinit rules and polymorphic `ConstInst` /
+  `ValueInst` wrappers live in `Proofs/LLBC/ExprValWP.lean`.
 -/
 import Proofs.LLBC.PlaceWP
 
@@ -436,19 +439,20 @@ theorem lval_const_fnPointer_init (κ : InstCtx T GF pc sem) (γt : LLBCThreadId
       LValWP κ γt γf SpawnOblig TermPost tid E F F self (.Constant (.FnPointer fnName) ty)
         (fun mv mty => iprop(∃ fnPtr id,
           ⌜pc.env.fn_ptrs.get fnName = some fnPtr ∧ fnPtr.provenance = some (id, ()) ∧
-            0 < fnPtr.addr ∧ mv = .Ptr (fnPtr.widen none) ∧ mty = ty⌝ ∗
+            0 < fnPtr.addr ∧ SpecInt.inBounds fnPtr.addr .Unsigned (Target.ptrSize T) = true ∧
+            mv = .Ptr (fnPtr.widen none) ∧ mty = ty⌝ ∗
           alloc_info (T := T) id .Function fnPtr.addr Size.ZERO Align.ONE ∗
           alloc_alive (T := T) id .Function Size.ZERO (.own 1))) := by
   unfold LValWP
   iintro Hinit Hframe Hpool
   ihave Hwp := iwp_evalValue_constant_fnPointer_init SpawnOblig TermPost tid (Ms := E) self pc.env fnName fn ty $$ Hinit
   iapply wpi_wand $$ Hwp
-  iintro %res ⟨%fnPtr, %id, ⟨%hget, %hprov, %hpos, %hres⟩, Hinfo, Halive⟩
+  iintro %res ⟨%fnPtr, %id, ⟨%hget, %hprov, %hpos, %hinb, %hres⟩, Hinfo, Halive⟩
   subst hres
   isplitr; · ipureintro; rfl
   iframe Hframe Hpool
   iexists fnPtr, id
-  isplitr; · ipureintro; exact ⟨hget, hprov, hpos, rfl, rfl⟩
+  isplitr; · ipureintro; exact ⟨hget, hprov, hpos, hinb, rfl, rfl⟩
   iframe Hinfo Halive
 
 theorem lval_const_globalPointer_wrapping (κ : InstCtx T GF pc sem) (γt : LLBCThreadId) (γf : GName)
@@ -1294,6 +1298,91 @@ theorem lval_cast_transmute_rawPtr (κ : InstCtx T GF pc sem) (γt : LLBCThreadI
   isplitr; · ipureintro; rfl
   iframe Hf' Hp' HΦ
 
+private theorem ptrType_eq_raw_of_metaKind_ne_none {p : PtrType} {mk : PointerMetaKind}
+    (hne : mk ≠ .None) (hmk : p.metaKind = mk) (hsafe : p.safePointee = none) :
+    p = .Raw mk := by
+  cases p with
+  | Raw mk' => simp [PtrType.metaKind] at hmk; subst hmk; rfl
+  | Ref _ _ | Box _ => simp [PtrType.safePointee] at hsafe
+  | FnPtr | VTablePtr _ => simp [PtrType.metaKind] at hmk; exact absurd hmk.symm hne
+
+private theorem ty_encode_ptr_eq_raw (T : Type) [Target T] {Prov : Type}
+    (pt : PtrType) (ptr : Pointer Prov) :
+    Ty.encode T (.Ptr pt) (.Ptr ptr) = Ty.encode T (.Ptr (.Raw pt.metaKind)) (.Ptr ptr) := by
+  unfold Ty.encode
+  have hwp : pt.asWidePair T = (PtrType.Raw pt.metaKind).asWidePair T := by
+    unfold PtrType.asWidePair; rfl
+  rw [hwp]; congr 1
+
+private theorem ptr_wide_layout (T : Type) [Target T] (p : PtrType) (hne : p.metaKind ≠ .None) :
+    (Ty.Ptr p).layout T = .ret (.Sized ((Target.ptrSize T).mulNat 2) (Target.ptrAlign T)) := by
+  have hmul2 : (Target.ptrSize T).mulM 2 = .ret ((Target.ptrSize T).mulNat 2) := by
+    unfold Size.mulM Size.fromBytes
+    have hnn : ¬ ((Target.ptrSize T).bytes * 2 < 0) :=
+      Int.not_lt.mpr (Int.mul_nonneg (Int.natCast_nonneg _) (by omega))
+    simp only [hnn, ↓reduceIte, Option.unwrapM, Pure.pure]
+    congr 1
+  unfold Ty.layout
+  have hbf : (p.metaKind == .None) = false := by
+    cases h : (p.metaKind == .None)
+    · rfl
+    · exact absurd (beq_iff_eq.mp h) hne
+  simp only [hbf, Bool.false_eq_true, ↓reduceIte]
+  change Specr.ITree.bind ((Target.ptrSize T).mulM 2) _ = _
+  rw [hmul2]; rfl
+
+private theorem thin_ptr_transmute_bytes (T : Type) [Target T]
+    (old_pt new_pt : PtrType) (hold_mk : old_pt.metaKind = .None) (hnew_mk : new_pt.metaKind = .None)
+    (thin_ptr : ThinPointer (BasicProvenance Unit))
+    (haddr : SpecInt.inBounds thin_ptr.addr .Unsigned (Target.ptrSize T) = true) :
+    ∃ bs : SpecList (AbstractByte (BasicProvenance Unit)),
+      Ty.encode T (.Ptr old_pt) (.Ptr (thin_ptr.widen none)) = .ret bs ∧
+      OptionT.run (@Ty.decode T _ (BasicProvenance Unit) instBEqProd (.Ptr new_pt) bs) =
+        .ret (some (.Ptr (thin_ptr.widen none))) := by
+  obtain ⟨bs_u8, _, henc_raw, _⟩ := encodePtr_eq_ret T thin_ptr haddr
+  let bs : SpecList (AbstractByte (BasicProvenance Unit)) :=
+    SpecList.mapWithIdx bs_u8 fun i b =>
+      AbstractByte.Init b (thin_ptr.provenance.map fun p => ⟨p, i⟩)
+  have henc_old : Ty.encode T (.Ptr old_pt) (.Ptr (thin_ptr.widen none)) = .ret bs := by
+    unfold Ty.encode
+    have hwp : old_pt.asWidePair T = .ret none := by simp [PtrType.asWidePair, hold_mk]; rfl
+    simp only [hwp, ThinPointer.widen, Option.isNone_none, assertM, ↓reduceIte, pure_bind]
+    exact henc_raw
+  haveI := instLawfulBEqBasicProvOps
+  have hdec_ptr : OptionT.run (decodePtr T bs) = .ret (some thin_ptr) :=
+    decodePtr_encodePtr_ret T thin_ptr bs ((runPanic_eq_ok_iff _ _).mpr henc_raw)
+  have hdec_new : OptionT.run (@Ty.decode T _ (BasicProvenance Unit) instBEqProd (.Ptr new_pt) bs) =
+      .ret (some (.Ptr (thin_ptr.widen none))) := by
+    unfold Ty.decode
+    have hwp : new_pt.asWidePair T = .ret none := by simp [PtrType.asWidePair, hnew_mk]; rfl
+    simp only [OptionT.run_bind, hwp]
+    change OptionT.run (do let ptr ← decodePtr T bs; return Value.Ptr (ptr.widen none)) = _
+    simp only [OptionT.run_bind, hdec_ptr, Pure.pure, Option.elimM]; rfl
+  exact ⟨bs, henc_old, hdec_new⟩
+
+private theorem wide_ptr_transmute_bytes (T : Type) [Target T] (hwide : Target.WidePtrWf T)
+    (prog : Program) (old_pt : PtrType) (mk : PointerMetaKind)
+    (hne : mk ≠ .None) (hold_mk : old_pt.metaKind = mk)
+    (hwf : (Ty.Ptr (.Raw mk)).Wf T prog) (wptr : MrPtr)
+    (hvv : ValueValid T prog (.Ptr wptr) (.Ptr (.Raw mk))) :
+    ∃ bs : SpecList (AbstractByte (BasicProvenance Unit)),
+      (Ty.Ptr old_pt).layout T = .ret (.Sized ((Target.ptrSize T).mulNat 2) (Target.ptrAlign T)) ∧
+      (Ty.Ptr (.Raw mk)).layout T = .ret (.Sized ((Target.ptrSize T).mulNat 2) (Target.ptrAlign T)) ∧
+      Ty.encode T (.Ptr old_pt) (.Ptr wptr) = .ret bs ∧
+      OptionT.run (@Ty.decode T _ (BasicProvenance Unit) instBEqProd (.Ptr (.Raw mk)) bs) =
+        .ret (some (.Ptr wptr)) := by
+  obtain ⟨bs, henc_raw⟩ := ty_encode_exists T hwide prog (.Ptr (.Raw mk)) (.Ptr wptr) hwf hvv
+  have henc_old : Ty.encode T (.Ptr old_pt) (.Ptr wptr) = .ret bs := by
+    rw [ty_encode_ptr_eq_raw T old_pt wptr, hold_mk]; exact henc_raw
+  haveI := instLawfulBEqBasicProvOps
+  have hdec_raw := Ty.decode_encode_roundtrip_ret (T := T) (Prov := BasicProvenance Unit)
+    prog (.Ptr (.Raw mk)) (.Ptr wptr) bs hwf hvv (by rw [henc_raw]; rfl)
+  exact ⟨bs, ptr_wide_layout T old_pt (by rw [hold_mk]; exact hne),
+    ptr_wide_layout T (.Raw mk) (by simpa [PtrType.metaKind] using hne), henc_old, hdec_raw⟩
+
+/-- Transmute any slice pointer (`&[T]`, `&mut [T]`, `Box<[T]>`, `*const [T]`, `*mut [T]`,
+    i.e. any `old_ptr_ty` with `old_ptr_ty.metaKind = .ElementCount`) to a raw slice pointer
+    (`new_ptr_ty.metaKind = .ElementCount`, `new_ptr_ty.safePointee = none`). -/
 theorem lval_cast_transmute_rawSlicePtr (κ : InstCtx T GF pc sem) (γt : LLBCThreadId) (γf : GName)
     (hwide : Target.WidePtrWf T)
     (SpawnOblig : ThreadId → Thread (BasicMem T) → IProp GF)
@@ -1310,20 +1399,268 @@ theorem lval_cast_transmute_rawSlicePtr (κ : InstCtx T GF pc sem) (γt : LLBCTh
           ⌜v = .Ptr (ThinPointer.widen thin_ptr (some (.ElementCount count))) ∧
             old_ty = .Ptr old_ptr_ty ∧
             old_ptr_ty.metaKind = .ElementCount ∧
-            old_ptr_ty.safePointee = none ∧
             SpecInt.inBounds thin_ptr.addr .Unsigned (Target.ptrSize T) = true ∧
             (IntType.usizeTy T).canRepresent count = true⌝ ∗
           Φ (.Ptr (ThinPointer.widen thin_ptr (some (.ElementCount count)))) (.Ptr new_ptr_ty)))) :
     P ⊢@{IProp GF}
       LValWP κ γt γf SpawnOblig TermPost tid E F₁ F₂ self
         (.UnOp (.Cast (.Transmute (.Ptr new_ptr_ty))) operand) Φ := by
-  refine lval_intro ?_
-  iapply (iwp_evalValue_unOp_cast_transmute_rawSlicePtr hwide SpawnOblig TermPost tid (Ms := E) self pc.env new_ptr_ty operand hwf hnew_mk hnew_safe _ _)
-  refine lval_wp_step_sub hop fun v old_ty => ?_
-  iintro ⟨Hf', Hp', %old_pt, %thin_ptr, %count, %hpure, HΦ⟩
-  iexists old_pt, thin_ptr, count; isplitr; · ipureintro; exact hpure
-  isplitr; · ipureintro; rfl
-  iframe Hf' Hp' HΦ
+  have hnew_eq : new_ptr_ty = .Raw .ElementCount :=
+    ptrType_eq_raw_of_metaKind_ne_none (by simp) hnew_mk hnew_safe
+  subst hnew_eq
+  have hno : (Ty.Ptr (.Raw .ElementCount)).hasNoSafePtrs = true := by
+    simp [Ty.hasNoSafePtrs, PtrType.safePointee]
+  refine lval_cast_transmute_noSafePtrs κ γt γf SpawnOblig TermPost tid self
+    (.Ptr (.Raw .ElementCount)) operand hno Φ P ?_
+  iintro HP; ihave H1 := hop $$ HP
+  iapply (LValWP_wand κ γt γf SpawnOblig NoErrPost tid) $$ [] H1
+  iintro %v %old_ty ⟨%old_ptr_ty, %thin_ptr, %count, ⟨%hv, %hold, %hold_mk, %haddr, %hcnt⟩, HΦ⟩
+  subst hv hold
+  let wptr : MrPtr := thin_ptr.widen (some (.ElementCount count))
+  obtain ⟨bs, hlay_old, hlay_new, henc_old, hdec_raw⟩ := wide_ptr_transmute_bytes T hwide
+    pc.env.prog old_ptr_ty .ElementCount (by simp) hold_mk hwf wptr (by unfold ValueValid; exact ⟨haddr, hcnt, trivial⟩)
+  iexists (Target.ptrAlign T), (Target.ptrAlign T), ((Target.ptrSize T).mulNat 2), bs, (.Ptr wptr)
+  isplitr [HΦ]; · ipureintro; exact ⟨hlay_old, hlay_new, henc_old, hdec_raw⟩
+  isplitr [HΦ]
+  · unfold val_valid ptr_valid
+    isplitr; · ipureintro; exact haddr
+    isplitr; · ipureintro; exact hcnt
+    dsimp only [PtrType.safePointee]; itrivial
+  iintro _; iexact HΦ
+
+/-- Transmute any `dyn Trait` pointer (`&dyn Tr`, `&mut dyn Tr`, `Box<dyn Tr>`, `*const dyn Tr`,
+    `*mut dyn Tr`, i.e. any `old_ptr_ty` with `old_ptr_ty.metaKind = .VTablePointer traitName`)
+    to a raw vtable wide pointer (`new_ptr_ty.metaKind = .VTablePointer traitName`,
+    `new_ptr_ty.safePointee = none`). -/
+theorem lval_cast_transmute_rawVtablePtr (κ : InstCtx T GF pc sem) (γt : LLBCThreadId) (γf : GName)
+    (hwide : Target.WidePtrWf T)
+    (SpawnOblig : ThreadId → Thread (BasicMem T) → IProp GF)
+    (TermPost : TerminationInfo → IProp GF)
+    (tid : ThreadId) {E F₁ F₂ : CoPset}
+    (self : Thread (BasicMem T)) (new_ptr_ty : PtrType) (traitName : TraitName) (operand : ValueExpr)
+    (hwf : (Ty.Ptr (.Raw (.VTablePointer traitName))).Wf T pc.env.prog)
+    (hnew_mk : new_ptr_ty.metaKind = .VTablePointer traitName)
+    (hnew_safe : new_ptr_ty.safePointee = none)
+    (Φ : MrValue → Ty → IProp GF) (P : IProp GF)
+    (hop : P ⊢@{IProp GF}
+      LValWP κ γt γf SpawnOblig NoErrPost tid E F₁ F₂ self operand
+        (fun v old_ty => iprop(∃ old_ptr_ty thin_ptr vtPtr vt,
+          ⌜v = .Ptr (ThinPointer.widen thin_ptr (some (.VTablePointer vtPtr))) ∧
+            old_ty = .Ptr old_ptr_ty ∧
+            old_ptr_ty.metaKind = .VTablePointer traitName ∧
+            SpecInt.inBounds thin_ptr.addr .Unsigned (Target.ptrSize T) = true ∧
+            SpecInt.inBounds vtPtr.addr .Unsigned (Target.ptrSize T) = true ∧
+            (pc.env.vtableFromPtr vtPtr).run = .ret (.ok vt) ∧
+            vt.trait_name = traitName⌝ ∗
+          Φ (.Ptr (ThinPointer.widen thin_ptr (some (.VTablePointer vtPtr)))) (.Ptr new_ptr_ty)))) :
+    P ⊢@{IProp GF}
+      LValWP κ γt γf SpawnOblig TermPost tid E F₁ F₂ self
+        (.UnOp (.Cast (.Transmute (.Ptr new_ptr_ty))) operand) Φ := by
+  have hnew_eq : new_ptr_ty = .Raw (.VTablePointer traitName) :=
+    ptrType_eq_raw_of_metaKind_ne_none (by simp) hnew_mk hnew_safe
+  subst hnew_eq
+  have hno : (Ty.Ptr (.Raw (.VTablePointer traitName))).hasNoSafePtrs = true := by
+    simp [Ty.hasNoSafePtrs, PtrType.safePointee]
+  refine lval_cast_transmute_noSafePtrs κ γt γf SpawnOblig TermPost tid self
+    (.Ptr (.Raw (.VTablePointer traitName))) operand hno Φ P ?_
+  iintro HP; ihave H1 := hop $$ HP
+  iapply (LValWP_wand κ γt γf SpawnOblig NoErrPost tid) $$ [] H1
+  iintro %v %old_ty ⟨%old_ptr_ty, %thin_ptr, %vtPtr, %vt,
+    ⟨%hv, %hold, %hold_mk, %haddr, %hvaddr, %hfrom, %htrait⟩, HΦ⟩
+  subst hv hold
+  let wptr : MrPtr := thin_ptr.widen (some (.VTablePointer vtPtr))
+  obtain ⟨bs, hlay_old, hlay_new, henc_old, hdec_raw⟩ := wide_ptr_transmute_bytes T hwide
+    pc.env.prog old_ptr_ty (.VTablePointer traitName) (by simp) hold_mk hwf wptr
+    (by unfold ValueValid; exact ⟨haddr, hvaddr, trivial⟩)
+  iexists (Target.ptrAlign T), (Target.ptrAlign T), ((Target.ptrSize T).mulNat 2), bs, (.Ptr wptr)
+  isplitr [HΦ]; · ipureintro; exact ⟨hlay_old, hlay_new, henc_old, hdec_raw⟩
+  isplitr [HΦ]
+  · unfold val_valid ptr_valid
+    isplitr; · ipureintro; exact haddr
+    isplitr; · ipureintro; exact ⟨hvaddr, ⟨vt, hfrom, htrait⟩⟩
+    dsimp only [PtrType.safePointee]; itrivial
+  iintro _; iexact HΦ
+
+/-- Transmute any thin pointer (`old_ptr_ty.metaKind = .None`, including `.VTablePtr traitName` and
+    `.Raw .None`) with non-zero address to `DynMetadata<_>` (`.PatternedPrim (.Ptr (.Raw .None)) .PatternedPtrNonNull`). -/
+theorem lval_cast_transmute_rawPtr_to_rawNonNull (κ : InstCtx T GF pc sem) (γt : LLBCThreadId) (γf : GName)
+    (SpawnOblig : ThreadId → Thread (BasicMem T) → IProp GF)
+    (TermPost : TerminationInfo → IProp GF)
+    (tid : ThreadId) {E F₁ F₂ : CoPset}
+    (self : Thread (BasicMem T)) (operand : ValueExpr)
+    (Φ : MrValue → Ty → IProp GF) (P : IProp GF)
+    (hop : P ⊢@{IProp GF}
+      LValWP κ γt γf SpawnOblig NoErrPost tid E F₁ F₂ self operand
+        (fun v old_ty => iprop(∃ old_ptr_ty thin_ptr,
+          ⌜v = .Ptr (ThinPointer.widen thin_ptr none) ∧
+            old_ty = .Ptr old_ptr_ty ∧
+            old_ptr_ty.metaKind = .None ∧
+            SpecInt.inBounds thin_ptr.addr .Unsigned (Target.ptrSize T) = true ∧
+            thin_ptr.addr ≠ 0⌝ ∗
+          Φ (.Ptr (ThinPointer.widen thin_ptr none))
+            (.PatternedPrim (.Ptr (.Raw .None)) .PatternedPtrNonNull)))) :
+    P ⊢@{IProp GF}
+      LValWP κ γt γf SpawnOblig TermPost tid E F₁ F₂ self
+        (.UnOp (.Cast (.Transmute (.PatternedPrim (.Ptr (.Raw .None)) .PatternedPtrNonNull))) operand) Φ := by
+  have hno : (Ty.PatternedPrim (.Ptr (.Raw .None)) .PatternedPtrNonNull).hasNoSafePtrs = true := by
+    simp [Ty.hasNoSafePtrs, PtrType.safePointee]
+  refine lval_cast_transmute_noSafePtrs κ γt γf SpawnOblig TermPost tid self
+    (.PatternedPrim (.Ptr (.Raw .None)) .PatternedPtrNonNull) operand hno Φ P ?_
+  iintro HP; ihave H1 := hop $$ HP
+  iapply (LValWP_wand κ γt γf SpawnOblig NoErrPost tid) $$ [] H1
+  iintro %v %old_ty ⟨%old_ptr_ty, %thin_ptr, ⟨%hv, %hold, %hold_mk, %haddr, %hnz⟩, HΦ⟩
+  subst hv hold
+  obtain ⟨bs, henc_old, hdec_raw⟩ := thin_ptr_transmute_bytes T old_ptr_ty (.Raw .None) hold_mk rfl thin_ptr haddr
+  have hlay_old : (Ty.Ptr old_ptr_ty).layout T = .ret (.Sized (Target.ptrSize T) (Target.ptrAlign T)) := by
+    simp [Ty.layout, hold_mk]; rfl
+  have hlay_new : (Ty.PatternedPrim (.Ptr (.Raw .None)) .PatternedPtrNonNull).layout T =
+      .ret (.Sized (Target.ptrSize T) (Target.ptrAlign T)) := by
+    simp [Ty.layout, PtrType.metaKind]; rfl
+  have hnz_b : ((thin_ptr.widen none).thin_pointer.addr == 0) = false := by
+    simp [ThinPointer.widen, hnz]
+  have hdec_new : OptionT.run (Ty.decode T (.PatternedPrim (.Ptr (.Raw .None)) .PatternedPtrNonNull) bs) =
+      .ret (some (.Ptr (thin_ptr.widen none))) := by
+    unfold Ty.decode; rw [OptionT.run_bind, hdec_raw]
+    simp only [Option.elimM, Option.elim, Bind.bind, Specr.ITree.bind, OptionT.run, OptionT.mk,
+      OptionT.pure, Pure.pure, Specr.ITree.pure, hnz_b, Bool.false_eq_true, ↓reduceIte]
+  iexists (Target.ptrAlign T), (Target.ptrAlign T), (Target.ptrSize T), bs, (.Ptr (thin_ptr.widen none))
+  isplitr [HΦ]; · ipureintro; exact ⟨hlay_old, hlay_new, henc_old, hdec_new⟩
+  isplitr [HΦ]
+  · unfold val_valid
+    isplitr
+    · unfold val_valid ptr_valid
+      isplitr; · ipureintro; exact haddr
+      isplitr; · ipureintro; trivial
+      dsimp only [PtrType.safePointee]; itrivial
+    · ipureintro; exact hnz
+  iintro _; iexact HΦ
+
+/-- Transmute a `VTablePtr traitName` to `DynMetadata<_>` (`.PatternedPrim (.Ptr (.Raw .None)) .PatternedPtrNonNull`). -/
+theorem lval_cast_transmute_vtablePtr_to_rawNonNull (κ : InstCtx T GF pc sem) (γt : LLBCThreadId) (γf : GName)
+    (SpawnOblig : ThreadId → Thread (BasicMem T) → IProp GF)
+    (TermPost : TerminationInfo → IProp GF)
+    (tid : ThreadId) {E F₁ F₂ : CoPset}
+    (self : Thread (BasicMem T)) (traitName : TraitName) (operand : ValueExpr)
+    (Φ : MrValue → Ty → IProp GF) (P : IProp GF)
+    (hop : P ⊢@{IProp GF}
+      LValWP κ γt γf SpawnOblig NoErrPost tid E F₁ F₂ self operand
+        (fun v old_ty => iprop(∃ vtPtr,
+          ⌜v = .Ptr (ThinPointer.widen vtPtr none) ∧
+            old_ty = .Ptr (.VTablePtr traitName) ∧
+            SpecInt.inBounds vtPtr.addr .Unsigned (Target.ptrSize T) = true ∧
+            vtPtr.addr ≠ 0⌝ ∗
+          Φ (.Ptr (ThinPointer.widen vtPtr none))
+            (.PatternedPrim (.Ptr (.Raw .None)) .PatternedPtrNonNull)))) :
+    P ⊢@{IProp GF}
+      LValWP κ γt γf SpawnOblig TermPost tid E F₁ F₂ self
+        (.UnOp (.Cast (.Transmute (.PatternedPrim (.Ptr (.Raw .None)) .PatternedPtrNonNull))) operand) Φ := by
+  refine lval_cast_transmute_rawPtr_to_rawNonNull κ γt γf SpawnOblig TermPost tid self operand Φ P ?_
+  iintro HP; ihave H1 := hop $$ HP
+  iapply (LValWP_wand κ γt γf SpawnOblig NoErrPost tid) $$ [] H1
+  iintro %v %old_ty ⟨%vtPtr, ⟨%hv, %hold, %haddr, %hnz⟩, HΦ⟩
+  iexists (.VTablePtr traitName), vtPtr
+  isplitr [HΦ]; · ipureintro; exact ⟨hv, hold, rfl, haddr, hnz⟩
+  iexact HΦ
+
+/-- Transmute `DynMetadata<_>` (`.PatternedPrim (.Ptr (.Raw .None)) .PatternedPtrNonNull`)
+    to `.Ptr (.VTablePtr traitName)` given a valid vtable lookup at `vtPtr`. -/
+theorem lval_cast_transmute_rawNonNull_to_vtablePtr (κ : InstCtx T GF pc sem) (γt : LLBCThreadId) (γf : GName)
+    (SpawnOblig : ThreadId → Thread (BasicMem T) → IProp GF)
+    (TermPost : TerminationInfo → IProp GF)
+    (tid : ThreadId) {E F₁ F₂ : CoPset}
+    (self : Thread (BasicMem T)) (traitName : TraitName) (operand : ValueExpr)
+    (Φ : MrValue → Ty → IProp GF) (P : IProp GF)
+    (hop : P ⊢@{IProp GF}
+      LValWP κ γt γf SpawnOblig NoErrPost tid E F₁ F₂ self operand
+        (fun v old_ty => iprop(∃ vtPtr vt,
+          ⌜v = .Ptr (ThinPointer.widen vtPtr none) ∧
+            old_ty = .PatternedPrim (.Ptr (.Raw .None)) .PatternedPtrNonNull ∧
+            SpecInt.inBounds vtPtr.addr .Unsigned (Target.ptrSize T) = true ∧
+            (pc.env.vtableFromPtr vtPtr).run = .ret (.ok vt) ∧
+            vt.trait_name = traitName⌝ ∗
+          Φ (.Ptr (ThinPointer.widen vtPtr none)) (.Ptr (.VTablePtr traitName))))) :
+    P ⊢@{IProp GF}
+      LValWP κ γt γf SpawnOblig TermPost tid E F₁ F₂ self
+        (.UnOp (.Cast (.Transmute (.Ptr (.VTablePtr traitName)))) operand) Φ := by
+  have hno : (Ty.Ptr (.VTablePtr traitName)).hasNoSafePtrs = true := by
+    simp [Ty.hasNoSafePtrs, PtrType.safePointee]
+  refine lval_cast_transmute_noSafePtrs κ γt γf SpawnOblig TermPost tid self
+    (.Ptr (.VTablePtr traitName)) operand hno Φ P ?_
+  iintro HP; ihave H1 := hop $$ HP
+  iapply (LValWP_wand κ γt γf SpawnOblig NoErrPost tid) $$ [] H1
+  iintro %v %old_ty ⟨%vtPtr, %vt, ⟨%hv, %hold, %haddr, %hfrom, %htrait⟩, HΦ⟩
+  subst hv hold
+  obtain ⟨bs, henc_raw, hdec_new⟩ :=
+    thin_ptr_transmute_bytes T (.Raw .None) (.VTablePtr traitName) rfl (by simp [PtrType.metaKind]) vtPtr haddr
+  have hlay_old : (Ty.PatternedPrim (.Ptr (.Raw .None)) .PatternedPtrNonNull).layout T =
+      .ret (.Sized (Target.ptrSize T) (Target.ptrAlign T)) := by
+    simp [Ty.layout, PtrType.metaKind]; rfl
+  have hlay_new : (Ty.Ptr (.VTablePtr traitName)).layout T =
+      .ret (.Sized (Target.ptrSize T) (Target.ptrAlign T)) := by
+    simp [Ty.layout, PtrType.metaKind]; rfl
+  have henc_old : Ty.encode T (.PatternedPrim (.Ptr (.Raw .None)) .PatternedPtrNonNull)
+      (.Ptr (vtPtr.widen none)) = .ret bs := by
+    unfold Ty.encode; exact henc_raw
+  iexists (Target.ptrAlign T), (Target.ptrAlign T), (Target.ptrSize T), bs, (.Ptr (vtPtr.widen none))
+  isplitr [HΦ]; · ipureintro; exact ⟨hlay_old, hlay_new, henc_old, hdec_new⟩
+  isplitr [HΦ]
+  · iapply (val_valid_vtablePtr pc.env vtPtr traitName vt haddr hfrom htrait); itrivial
+  iintro _; iexact HΦ
+
+/-- Transmute `DynMetadata<_>` (`.PatternedPrim (.Ptr (.Raw .None)) .PatternedPtrNonNull`)
+    to any thin raw pointer `.Ptr new_ptr_ty` (`metaKind = .None`, `safePointee = none`,
+    not `VTablePtr` or `FnPtr`). -/
+theorem lval_cast_transmute_rawNonNull_to_rawPtr (κ : InstCtx T GF pc sem) (γt : LLBCThreadId) (γf : GName)
+    (SpawnOblig : ThreadId → Thread (BasicMem T) → IProp GF)
+    (TermPost : TerminationInfo → IProp GF)
+    (tid : ThreadId) {E F₁ F₂ : CoPset}
+    (self : Thread (BasicMem T)) (new_ptr_ty : PtrType) (operand : ValueExpr)
+    (hnew_mk : new_ptr_ty.metaKind = .None)
+    (hnew_safe : new_ptr_ty.safePointee = none)
+    (hnot_vt : ∀ tn, new_ptr_ty ≠ .VTablePtr tn)
+    (hnot_fn : new_ptr_ty ≠ .FnPtr)
+    (Φ : MrValue → Ty → IProp GF) (P : IProp GF)
+    (hop : P ⊢@{IProp GF}
+      LValWP κ γt γf SpawnOblig NoErrPost tid E F₁ F₂ self operand
+        (fun v old_ty => iprop(∃ thin_ptr,
+          ⌜v = .Ptr (ThinPointer.widen thin_ptr none) ∧
+            old_ty = .PatternedPrim (.Ptr (.Raw .None)) .PatternedPtrNonNull ∧
+            SpecInt.inBounds thin_ptr.addr .Unsigned (Target.ptrSize T) = true⌝ ∗
+          Φ (.Ptr (ThinPointer.widen thin_ptr none)) (.Ptr new_ptr_ty)))) :
+    P ⊢@{IProp GF}
+      LValWP κ γt γf SpawnOblig TermPost tid E F₁ F₂ self
+        (.UnOp (.Cast (.Transmute (.Ptr new_ptr_ty))) operand) Φ := by
+  have hno : (Ty.Ptr new_ptr_ty).hasNoSafePtrs = true := by
+    simp [Ty.hasNoSafePtrs, hnew_safe]
+  refine lval_cast_transmute_noSafePtrs κ γt γf SpawnOblig TermPost tid self
+    (.Ptr new_ptr_ty) operand hno Φ P ?_
+  iintro HP; ihave H1 := hop $$ HP
+  iapply (LValWP_wand κ γt γf SpawnOblig NoErrPost tid) $$ [] H1
+  iintro %v %old_ty ⟨%thin_ptr, ⟨%hv, %hold, %haddr⟩, HΦ⟩
+  subst hv hold
+  obtain ⟨bs, henc_raw, hdec_new⟩ :=
+    thin_ptr_transmute_bytes T (.Raw .None) new_ptr_ty rfl hnew_mk thin_ptr haddr
+  have hlay_old : (Ty.PatternedPrim (.Ptr (.Raw .None)) .PatternedPtrNonNull).layout T =
+      .ret (.Sized (Target.ptrSize T) (Target.ptrAlign T)) := by
+    simp [Ty.layout, PtrType.metaKind]; rfl
+  have hlay_new : (Ty.Ptr new_ptr_ty).layout T =
+      .ret (.Sized (Target.ptrSize T) (Target.ptrAlign T)) := by
+    simp [Ty.layout, hnew_mk]; rfl
+  have henc_old : Ty.encode T (.PatternedPrim (.Ptr (.Raw .None)) .PatternedPtrNonNull)
+      (.Ptr (thin_ptr.widen none)) = .ret bs := by
+    unfold Ty.encode; exact henc_raw
+  iexists (Target.ptrAlign T), (Target.ptrAlign T), (Target.ptrSize T), bs, (.Ptr (thin_ptr.widen none))
+  isplitr [HΦ]; · ipureintro; exact ⟨hlay_old, hlay_new, henc_old, hdec_new⟩
+  isplitr [HΦ]
+  · unfold val_valid ptr_valid
+    isplitr; · ipureintro; exact haddr
+    isplitr; · ipureintro; rw [hnew_mk]; trivial
+    rw [hnew_safe]
+    cases new_ptr_ty with
+    | VTablePtr tn => exact absurd rfl (hnot_vt tn)
+    | FnPtr => exact absurd rfl hnot_fn
+    | _ => itrivial
+  iintro _; iexact HΦ
 
 /-! ### Wide Pointers & VTables -/
 
@@ -1542,6 +1879,64 @@ theorem lval_getThinPointer (κ : InstCtx T GF pc sem) (γt : LLBCThreadId) (γf
   refine lval_wp_step_sub hop fun v ty => ?_
   iintro ⟨Hf', Hp', %ptr, %ptr_ty, %hpure, HΦ⟩
   iexists ptr, ptr_ty; isplitr; · ipureintro; exact hpure
+  isplitr; · ipureintro; rfl
+  iframe Hf' Hp' HΦ
+
+theorem lval_getMetadata_thin (κ : InstCtx T GF pc sem) (γt : LLBCThreadId) (γf : GName)
+    (SpawnOblig : ThreadId → Thread (BasicMem T) → IProp GF)
+    (TermPost : TerminationInfo → IProp GF)
+    (tid : ThreadId) {E F₁ F₂ : CoPset}
+    (self : Thread (BasicMem T)) (operand : ValueExpr)
+    (Φ : MrValue → Ty → IProp GF) (P : IProp GF)
+    (hop : P ⊢@{IProp GF}
+      LValWP κ γt γf SpawnOblig NoErrPost tid E F₁ F₂ self operand
+        (fun v ty => iprop(∃ ptr ptr_ty,
+          ⌜v = .Ptr ptr ∧ ty = .Ptr ptr_ty ∧
+            ptr_ty.metaKind = .None ∧
+            ptr.metadata = none⌝ ∗
+          Φ (.Tuple []) MiniRust.unitTy))) :
+    P ⊢@{IProp GF}
+      LValWP κ γt γf SpawnOblig TermPost tid E F₁ F₂ self (.UnOp .GetMetadata operand) Φ := by
+  refine lval_intro ?_
+  iintro ⟨HP, Hf, Hp⟩
+  unfold Thread.evalValueLang
+  iapply (wpi_lang_noErr_bind SpawnOblig TermPost tid E E E)
+  have hop' := hop; unfold LValWP at hop'
+  ihave H1 := hop' $$ HP Hf Hp
+  iapply wpi_wand $$ H1
+  iintro %res1 ⟨%hth, Hf', Hp', %ptr, %ptr_ty, ⟨%hv, %hty, %hmk, %hmeta⟩, HΦ⟩
+  rcases res1 with ⟨⟨v, ty⟩, th1⟩; dsimp only at hth; subst hth hv hty
+  have hev : pc.env.evalUnOpLang .GetMetadata (.Ptr ptr, .Ptr ptr_ty) =
+      pure ((.Tuple [] : Value (BasicProvenance Unit)), MiniRust.unitTy) := by
+    unfold GlobalEnv.evalUnOpLang
+    dsimp only
+    have h1 : (liftM (ptr_ty.metaKind.encodeAsValue ptr.metadata) :
+        LangStepM (BasicMem T) (Value (BasicProvenance Unit))) = pure (.Tuple []) := by
+      change Specr.ITree.liftPanic (Functor.map Except.ok _) = _
+      rw [hmk, hmeta]; rfl
+    have h2 : ptr_ty.metaKind.ty (Memory.T (BasicMem T)) = MiniRust.unitTy := by
+      rw [hmk]; rfl
+    have hck_val : (pc.env.checkValue (.Tuple []) MiniRust.unitTy).run = .ret (.ok ()) := by
+      unfold GlobalEnv.checkValue MiniRust.unitTy ensureElseUb
+      simp only [liftM, monadLift, MonadLift.monadLift, ExceptT.lift, Functor.map,
+        Option.isNone_none, assertM, ↓reduceIte, SpecList.len, List.length_nil, beq_self_eq_true,
+        Bool.not_true, Bool.false_eq_true, GlobalEnv.checkTupleFields,
+        Bind.bind, ExceptT.bind, ExceptT.bindCont, ExceptT.run, ExceptT.mk,
+        Pure.pure, ExceptT.pure, Specr.ITree.pure, Specr.ITree.bind]
+      rfl
+    have hck : (ResultPanicM.unwrapM (pc.env.checkValue (.Tuple []) MiniRust.unitTy) :
+        PanicM Unit) = .ret () := by
+      unfold ResultPanicM.unwrapM
+      dsimp only [ExceptT.run] at hck_val
+      rw [hck_val]; rfl
+    have hck_lift : (liftM (ResultPanicM.unwrapM (pc.env.checkValue (.Tuple []) MiniRust.unitTy)) :
+        LangStepM (BasicMem T) Unit) = pure () := by
+      change Specr.ITree.liftPanic (Functor.map Except.ok _) = _
+      rw [hck]; rfl
+    rw [h1, pure_bind, h2, hck_lift, pure_bind]
+  dsimp only
+  rw [hev, pure_bind, embedLangStep_pure]
+  iapply wpi_pure
   isplitr; · ipureintro; rfl
   iframe Hf' Hp' HΦ
 
@@ -2102,6 +2497,121 @@ theorem lval_load_local_noSafePtrs_live (κ : InstCtx T GF pc sem) (γt : LLBCTh
   isplitr; · ipureintro; exact ⟨rfl, rfl⟩
   iexact Hlive'
 
+/-- Convenience `LValWP` rule for `.Load (.Local ⟨mkName x⟩)` backed by `localPlace` and
+    `locOwn γf (.alloc id) pty v_loc`, opening `LLBCFrame` via `LLBCFrame.stack_acc` across
+    the load using a reversible `live_place_pts` accessor on `ownValPlace` and restoring
+    `LLBCFrame ∗ locOwn`.
+    (Full move-to-`.bot` and `Copy` rules over `locOwn` / sub-holes live in `ExprValWP.lean`.) -/
+theorem lval_load_local_locOwn (κ : InstCtx T GF pc sem) (γt : LLBCThreadId) (γf : GName)
+    (SpawnOblig : ThreadId → Thread (BasicMem T) → IProp GF)
+    (TermPost : TerminationInfo → IProp GF)
+    (tid : ThreadId) {F : CoPset}
+    (self : Thread (BasicMem T)) (frame : StackFrame (BasicMem T))
+    (x : Nat) (id : AllocId) (ba : Int) (ty : Ty) (sz : Size) (al : Align)
+    (pty : PolyTyId) (v_loc : LLBCVal) (v : MrValue) (D : IProp GF)
+    (hcur : self.curFrame = .ret frame)
+    (hwf : ty.Wf T pc.env.prog)
+    (hDeref : D ⊢ WPi (embedLangStep tid (pc.env.checkValueDerefLang v ty).run) @>
+      langH T SpawnOblig NoErrPost; ⊤ {{ fun () => D }}) :
+    localPlace T frame x id ba ty sz al -∗
+    locOwn (GF := GF) γf (.alloc id) pty v_loc -∗
+    (ownValPlace κ γt (stackPlace id ba) pty v_loc -∗
+      ∃ dq, live_place_pts T pc.env (stackPlace id ba) dq v ty ∗
+        (live_place_pts T pc.env (stackPlace id ba) dq v ty -∗
+          ownValPlace κ γt (stackPlace id ba) pty v_loc)) -∗
+    D -∗
+    LValWP κ γt γf SpawnOblig TermPost tid ⊤ F F self (.Load (.Local ⟨mkName x⟩))
+      (fun mv mty => iprop(⌜mv = v ∧ mty = ty⌝ ∗
+        locOwn (GF := GF) γf (.alloc id) pty v_loc ∗ D)) := by
+  unfold LValWP
+  iintro #Hloc Hown Hacc HD Hframe Hpool
+  iapply fupd_wpi
+  imod LLBCFrame.stack_acc κ γt γf id pty v_loc $$ Hown Hframe with
+    ⟨%ba', %sz', %al', %rty, _, Htok, Hval, Hclose⟩
+  icases localPlace_agree_stackSlotTok $$ Hloc Htok with ⟨Htok', %heq⟩
+  obtain ⟨rfl, rfl, rfl⟩ := heq
+  icases Hacc $$ Hval with ⟨%dq, Hlive, Hback⟩
+  icases (show localPlace T frame x id ba' ty sz' al' ⊢@{IProp GF}
+      ⌜frame.func.locals.get ⟨mkName x⟩ = some ty ∧
+        frame.locals.get ⟨mkName x⟩ = some { addr := ba', provenance := some (id, ()) }⌝ from by
+      unfold localPlace; iintro ⟨%hp, _⟩; ipureintro; exact hp) $$ Hloc with ⟨%hfty, %hget⟩
+  imodintro
+  have hp_eq : (⟨ThinPointer.widen ⟨ba', some (id, ())⟩ none, true⟩ : MrPlace) = stackPlace id ba' := rfl
+  icases (by rw [hp_eq] :
+      live_place_pts T pc.env (stackPlace id ba') dq v ty ⊢@{IProp GF}
+      live_place_pts T pc.env ⟨ThinPointer.widen ⟨ba', some (id, ())⟩ none, true⟩ dq v ty) $$ Hlive with Hlive_p
+  ihave Hwp := iwp_evalValue_load_local_live SpawnOblig TermPost tid self pc.env frame ⟨mkName x⟩
+    ty { addr := ba', provenance := some (id, ()) } dq v D hcur hfty hget hwf hDeref $$ [Hlive_p HD]
+  · iframe Hlive_p HD
+  iapply wpi_fupd
+  iapply wpi_wand $$ Hwp
+  iintro %res ⟨%hres, Hlive', HD'⟩
+  subst hres
+  icases (by rw [hp_eq] :
+      live_place_pts T pc.env ⟨ThinPointer.widen ⟨ba', some (id, ())⟩ none, true⟩ dq v ty ⊢@{IProp GF}
+      live_place_pts T pc.env (stackPlace id ba') dq v ty) $$ Hlive' with Hlive''
+  ihave Hval' := Hback $$ Hlive''
+  imod Hclose $$ %v_loc Htok' Hval' with ⟨Hframe', Hown'⟩
+  imodintro
+  isplitr; · ipureintro; rfl
+  iframe Hframe' Hpool
+  isplitr; · ipureintro; exact ⟨rfl, rfl⟩
+  iframe Hown' HD'
+
+/-- `ty.hasNoSafePtrs = true` corollary of `lval_load_local_locOwn` (discharging
+    `checkValueDerefLang` automatically). -/
+theorem lval_load_local_locOwn_noSafePtrs (κ : InstCtx T GF pc sem) (γt : LLBCThreadId) (γf : GName)
+    (SpawnOblig : ThreadId → Thread (BasicMem T) → IProp GF)
+    (TermPost : TerminationInfo → IProp GF)
+    (tid : ThreadId) {F : CoPset}
+    (self : Thread (BasicMem T)) (frame : StackFrame (BasicMem T))
+    (x : Nat) (id : AllocId) (ba : Int) (ty : Ty) (sz : Size) (al : Align)
+    (pty : PolyTyId) (v_loc : LLBCVal) (v : MrValue)
+    (hcur : self.curFrame = .ret frame)
+    (hwf : ty.Wf T pc.env.prog) (hno : ty.hasNoSafePtrs = true) :
+    localPlace T frame x id ba ty sz al -∗
+    locOwn (GF := GF) γf (.alloc id) pty v_loc -∗
+    (ownValPlace κ γt (stackPlace id ba) pty v_loc -∗
+      ∃ dq, live_place_pts T pc.env (stackPlace id ba) dq v ty ∗
+        (live_place_pts T pc.env (stackPlace id ba) dq v ty -∗
+          ownValPlace κ γt (stackPlace id ba) pty v_loc)) -∗
+    LValWP κ γt γf SpawnOblig TermPost tid ⊤ F F self (.Load (.Local ⟨mkName x⟩))
+      (fun mv mty => iprop(⌜mv = v ∧ mty = ty⌝ ∗
+        locOwn (GF := GF) γf (.alloc id) pty v_loc)) := by
+  unfold LValWP
+  iintro #Hloc Hown Hacc Hframe Hpool
+  iapply fupd_wpi
+  imod LLBCFrame.stack_acc κ γt γf id pty v_loc $$ Hown Hframe with
+    ⟨%ba', %sz', %al', %rty, _, Htok, Hval, Hclose⟩
+  icases localPlace_agree_stackSlotTok $$ Hloc Htok with ⟨Htok', %heq⟩
+  obtain ⟨rfl, rfl, rfl⟩ := heq
+  icases Hacc $$ Hval with ⟨%dq, Hlive, Hback⟩
+  icases (show localPlace T frame x id ba' ty sz' al' ⊢@{IProp GF}
+      ⌜frame.func.locals.get ⟨mkName x⟩ = some ty ∧
+        frame.locals.get ⟨mkName x⟩ = some { addr := ba', provenance := some (id, ()) }⌝ from by
+      unfold localPlace; iintro ⟨%hp, _⟩; ipureintro; exact hp) $$ Hloc with ⟨%hfty, %hget⟩
+  imodintro
+  have hp_eq : (⟨ThinPointer.widen ⟨ba', some (id, ())⟩ none, true⟩ : MrPlace) = stackPlace id ba' := rfl
+  icases (by rw [hp_eq] :
+      live_place_pts T pc.env (stackPlace id ba') dq v ty ⊢@{IProp GF}
+      live_place_pts T pc.env ⟨ThinPointer.widen ⟨ba', some (id, ())⟩ none, true⟩ dq v ty) $$ Hlive with Hlive_p
+  ihave Hwp := iwp_evalValue_load_local_noSafePtrs_live SpawnOblig TermPost tid self pc.env frame ⟨mkName x⟩
+    ty { addr := ba', provenance := some (id, ()) } dq v hcur hfty hget hwf hno $$ Hlive_p
+  iapply wpi_fupd
+  iapply wpi_wand $$ Hwp
+  iintro %res ⟨%hres, Hlive'⟩
+  subst hres
+  icases (by rw [hp_eq] :
+      live_place_pts T pc.env ⟨ThinPointer.widen ⟨ba', some (id, ())⟩ none, true⟩ dq v ty ⊢@{IProp GF}
+      live_place_pts T pc.env (stackPlace id ba') dq v ty) $$ Hlive' with Hlive''
+  ihave Hval' := Hback $$ Hlive''
+  imod Hclose $$ %v_loc Htok' Hval' with ⟨Hframe', Hown'⟩
+  imodintro
+  isplitr; · ipureintro; rfl
+  iframe Hframe' Hpool
+  isplitr; · ipureintro; exact ⟨rfl, rfl⟩
+  iexact Hown'
+
 /-! ### `AddrOf` Rules (`&raw`, Safe, `&mut`, Existing `&`, Subborrow `&`) -/
 
 private theorem list_ne_nil_append_singleton {α : Type} :
@@ -2239,7 +2749,7 @@ theorem lval_addrOf_mut_borrow_cofinite (κ : InstCtx T GF pc sem) (γt : LLBCTh
     (Φ : MrValue → Ty → IProp GF) (P : IProp GF)
     (hplace : P ⊢@{IProp GF}
       LPlaceWP κ γt γf SpawnOblig NoErrPost tid E F₁ F₂ self target
-        (fun p_sub _ => iprop(∃ id pty v_loc ba sz₀ al₀ hole t_sub v_sub pSize pAlign dq,
+        (fun p_sub _ => iprop(∃ id pty v_loc ba sz₀ al₀ hole t_sub v_sub pSize pAlign,
           ⌜self.stack ≠ [] ∧
             SpecInt.inBounds p_sub.ptr.thin_pointer.addr .Unsigned (Target.ptrSize T) = true ∧
             (match pointee.layout.metaKind, p_sub.ptr.metadata with
@@ -2258,13 +2768,15 @@ theorem lval_addrOf_mut_borrow_cofinite (κ : InstCtx T GF pc sem) (γt : LLBCTh
           alloc_info (T := T) id .Stack ba sz₀ al₀ ∗
           HasHolePlace κ (TyApp.ofPoly κ pty) (stackPlace id ba) v_loc hole t_sub p_sub v_sub ∗
           locOwn (GF := GF) γf (.alloc id) pty v_loc ∗
-          ptr_inbounds_alive T p_sub.ptr.thin_pointer pSize.bytes dq ∗
+          ((evalTyAppPreds κ t_sub).ownPlace γt p_sub v_sub -∗
+            ∃ dq, ptr_inbounds_alive T p_sub.ptr.thin_pointer pSize.bytes dq ∗
+              (ptr_inbounds_alive T p_sub.ptr.thin_pointer pSize.bytes dq -∗
+                (evalTyAppPreds κ t_sub).ownPlace γt p_sub v_sub)) ∗
           (∀ (ℓ : Loan) (v_loan : LLBCVal),
             ⌜ℓ ∉ L ∧ setHole v_loc hole (.loanMut ℓ) = some v_loan⌝ -∗
             (ℓ ↦addr p_sub) -∗
             locOwn (GF := GF) γf (.alloc id) pty v_loan -∗
             loanMutAppTok κ γt ℓ t_sub v_sub -∗
-            ptr_inbounds_alive T p_sub.ptr.thin_pointer pSize.bytes dq -∗
             Φ (.Ptr p_sub.ptr) (.Ptr (.Ref .Mutable pointee)))))) :
     P ⊢@{IProp GF}
       LValWP κ γt γf SpawnOblig TermPost tid E F₁ F₂ self
@@ -2273,16 +2785,20 @@ theorem lval_addrOf_mut_borrow_cofinite (κ : InstCtx T GF pc sem) (γt : LLBCTh
   iintro HP
   ihave H1 := hplace $$ HP
   iapply (LPlaceWP_lupd_r κ γt γf SpawnOblig NoErrPost tid) $$ H1
-  iintro %p_sub %_ ⟨%id, %pty, %v_loc, %ba, %sz₀, %al₀, %hole, %t_sub, %v_sub, %pSize, %pAlign, %dq,
-    %hpure, #Hinfo, #Hhole, Hown, Hpi, Hwand⟩
+  iintro %p_sub %_ ⟨%id, %pty, %v_loc, %ba, %sz₀, %al₀, %hole, %t_sub, %v_sub, %pSize, %pAlign,
+    %hpure, #Hinfo, #Hhole, Hown, Hacc, Hwand⟩
   ihave Hreorg := reorg_createMutBorrow_cofinite κ γt γf (E := E) (F := F₂) L $$ Hinfo Hhole Hown
-  iapply (LUpd_mono κ γt γf) $$ [Hpi Hwand] Hreorg
+  iapply (LUpd_mono κ γt γf) $$ [Hacc Hwand] Hreorg
   iintro ⟨%ℓ, %v_loan, %hmeta, #Haddr, Hown', Htok⟩
+  icases loanMutAppTok_at_place κ γt $$ Haddr Htok with Hown_p
+  icases Hacc $$ Hown_p with ⟨%dq, Hpi, Hback⟩
   iexists pSize, pAlign, dq
-  isplitr [Hown' Htok Hpi Hwand]; · ipureintro; exact hpure
+  isplitr [Hown' Hpi Hback Hwand]; · ipureintro; exact hpure
   isplitl [Hpi]; · iexact Hpi
   iintro Hpi'
-  iapply Hwand $$ %ℓ %v_loan %hmeta Haddr Hown' Htok Hpi'
+  ihave Hown_p' := Hback $$ Hpi'
+  ihave Htok' := loanMutAppTok_of_place κ γt $$ Haddr Hown_p'
+  iapply Hwand $$ %ℓ %v_loan %hmeta Haddr Hown' Htok'
 
 theorem lval_addrOf_mut_borrow (κ : InstCtx T GF pc sem) (γt : LLBCThreadId) (γf : GName)
     (SpawnOblig : ThreadId → Thread (BasicMem T) → IProp GF)
@@ -2292,7 +2808,7 @@ theorem lval_addrOf_mut_borrow (κ : InstCtx T GF pc sem) (γt : LLBCThreadId) (
     (Φ : MrValue → Ty → IProp GF) (P : IProp GF)
     (hplace : P ⊢@{IProp GF}
       LPlaceWP κ γt γf SpawnOblig NoErrPost tid E F₁ F₂ self target
-        (fun p_sub _ => iprop(∃ id pty v_loc ba sz₀ al₀ hole t_sub v_sub pSize pAlign dq,
+        (fun p_sub _ => iprop(∃ id pty v_loc ba sz₀ al₀ hole t_sub v_sub pSize pAlign,
           ⌜self.stack ≠ [] ∧
             SpecInt.inBounds p_sub.ptr.thin_pointer.addr .Unsigned (Target.ptrSize T) = true ∧
             (match pointee.layout.metaKind, p_sub.ptr.metadata with
@@ -2311,13 +2827,15 @@ theorem lval_addrOf_mut_borrow (κ : InstCtx T GF pc sem) (γt : LLBCThreadId) (
           alloc_info (T := T) id .Stack ba sz₀ al₀ ∗
           HasHolePlace κ (TyApp.ofPoly κ pty) (stackPlace id ba) v_loc hole t_sub p_sub v_sub ∗
           locOwn (GF := GF) γf (.alloc id) pty v_loc ∗
-          ptr_inbounds_alive T p_sub.ptr.thin_pointer pSize.bytes dq ∗
+          ((evalTyAppPreds κ t_sub).ownPlace γt p_sub v_sub -∗
+            ∃ dq, ptr_inbounds_alive T p_sub.ptr.thin_pointer pSize.bytes dq ∗
+              (ptr_inbounds_alive T p_sub.ptr.thin_pointer pSize.bytes dq -∗
+                (evalTyAppPreds κ t_sub).ownPlace γt p_sub v_sub)) ∗
           (∀ (ℓ : Loan) (v_loan : LLBCVal),
             ⌜setHole v_loc hole (.loanMut ℓ) = some v_loan⌝ -∗
             (ℓ ↦addr p_sub) -∗
             locOwn (GF := GF) γf (.alloc id) pty v_loan -∗
             loanMutAppTok κ γt ℓ t_sub v_sub -∗
-            ptr_inbounds_alive T p_sub.ptr.thin_pointer pSize.bytes dq -∗
             Φ (.Ptr p_sub.ptr) (.Ptr (.Ref .Mutable pointee)))))) :
     P ⊢@{IProp GF}
       LValWP κ γt γf SpawnOblig TermPost tid E F₁ F₂ self
@@ -2326,15 +2844,15 @@ theorem lval_addrOf_mut_borrow (κ : InstCtx T GF pc sem) (γt : LLBCThreadId) (
   iintro HP
   ihave H1 := hplace $$ HP
   iapply (LPlaceWP_wand κ γt γf SpawnOblig NoErrPost tid) $$ [] H1
-  iintro %p_sub %_ ⟨%id, %pty, %v_loc, %ba, %sz₀, %al₀, %hole, %t_sub, %v_sub, %pSize, %pAlign, %dq,
-    %hpure, #Hinfo, #Hhole, Hown, Hpi, Hwand⟩
-  iexists id, pty, v_loc, ba, sz₀, al₀, hole, t_sub, v_sub, pSize, pAlign, dq
-  isplitr [Hown Hpi Hwand]; · ipureintro; exact hpure
-  isplitr [Hown Hpi Hwand]; · iexact Hinfo
-  isplitr [Hown Hpi Hwand]; · iexact Hhole
-  iframe Hown Hpi
-  iintro %ℓ %v_loan ⟨_, %hset⟩ Haddr Hown' Htok Hpi'
-  iapply Hwand $$ %ℓ %v_loan %hset Haddr Hown' Htok Hpi'
+  iintro %p_sub %_ ⟨%id, %pty, %v_loc, %ba, %sz₀, %al₀, %hole, %t_sub, %v_sub, %pSize, %pAlign,
+    %hpure, #Hinfo, #Hhole, Hown, Hacc, Hwand⟩
+  iexists id, pty, v_loc, ba, sz₀, al₀, hole, t_sub, v_sub, pSize, pAlign
+  isplitr [Hown Hacc Hwand]; · ipureintro; exact hpure
+  isplitr [Hown Hacc Hwand]; · iexact Hinfo
+  isplitr [Hown Hacc Hwand]; · iexact Hhole
+  iframe Hown Hacc
+  iintro %ℓ %v_loan ⟨_, %hset⟩ Haddr Hown' Htok
+  iapply Hwand $$ %ℓ %v_loan %hset Haddr Hown' Htok
 
 theorem lval_addrOf_shr_existing (κ : InstCtx T GF pc sem) (γt : LLBCThreadId) (γf : GName)
     (SpawnOblig : ThreadId → Thread (BasicMem T) → IProp GF)
@@ -2386,6 +2904,58 @@ theorem lval_addrOf_shr_existing (κ : InstCtx T GF pc sem) (γt : LLBCThreadId)
   iintro Hpi'
   iapply Hwand $$ Haddr Hown' Hpi'
 
+/-- Companion to `lval_addrOf_shr_existing` taking `loanShrAppTok κ γt q ℓ t_sub v_sub`
+    and a reversible `ptr_inbounds_alive` accessor on `shrPlace`, restoring `loanShrAppTok`. -/
+theorem lval_addrOf_shr_existing_tok (κ : InstCtx T GF pc sem) (γt : LLBCThreadId) (γf : GName)
+    (SpawnOblig : ThreadId → Thread (BasicMem T) → IProp GF)
+    (TermPost : TerminationInfo → IProp GF)
+    (tid : ThreadId) {E F₁ F₂ : CoPset}
+    (self : Thread (BasicMem T)) (target : PlaceExpr) (pointee : PointeeInfo)
+    (Φ : MrValue → Ty → IProp GF) (P : IProp GF)
+    (hplace : P ⊢@{IProp GF}
+      LPlaceWP κ γt γf SpawnOblig NoErrPost tid E F₁ F₂ self target
+        (fun p_sub _ => iprop(∃ q ℓ t_sub v_sub pSize pAlign,
+          ⌜self.stack ≠ [] ∧
+            SpecInt.inBounds p_sub.ptr.thin_pointer.addr .Unsigned (Target.ptrSize T) = true ∧
+            (match pointee.layout.metaKind, p_sub.ptr.metadata with
+             | .None, none => True
+             | .ElementCount, some (.ElementCount num) => (IntType.usizeTy T).canRepresent num = true
+             | .VTablePointer trait_name, some (.VTablePointer vptr) =>
+               SpecInt.inBounds vptr.addr .Unsigned (Target.ptrSize T) = true ∧
+               ∃ vt, (pc.env.vtableFromPtr vptr).run = .ret (.ok vt) ∧ vt.trait_name = trait_name
+             | _, _ => False) ∧
+            pc.env.computeSize pointee.layout p_sub.ptr.metadata = .ret pSize ∧
+            pc.env.computeAlign pointee.layout p_sub.ptr.metadata = .ret pAlign ∧
+            SpecInt.inBounds pSize.bytes .Signed (Target.ptrSize T) = true ∧
+            p_sub.ptr.thin_pointer.addr ≠ 0 ∧
+            pAlign.isAligned p_sub.ptr.thin_pointer.addr = true ∧
+            pointee.inhabited = true⌝ ∗
+          (ℓ ↦addr p_sub) ∗
+          loanShrAppTok κ γt q ℓ t_sub v_sub ∗
+          ((evalTyAppPreds κ t_sub).shrPlace γt q p_sub v_sub -∗
+            ∃ dq, ptr_inbounds_alive T p_sub.ptr.thin_pointer pSize.bytes dq ∗
+              (ptr_inbounds_alive T p_sub.ptr.thin_pointer pSize.bytes dq -∗
+                (evalTyAppPreds κ t_sub).shrPlace γt q p_sub v_sub)) ∗
+          (loanShrAppTok κ γt q ℓ t_sub v_sub -∗
+            Φ (.Ptr p_sub.ptr) (.Ptr (.Ref .Immutable pointee)))))) :
+    P ⊢@{IProp GF}
+      LValWP κ γt γf SpawnOblig TermPost tid E F₁ F₂ self
+        (.AddrOf target (.Ref .Immutable pointee)) Φ := by
+  refine lval_addrOf_safe κ γt γf SpawnOblig TermPost tid self target (.Ref .Immutable pointee) pointee rfl Φ P ?_
+  iintro HP
+  ihave H1 := hplace $$ HP
+  iapply (LPlaceWP_wand κ γt γf SpawnOblig NoErrPost tid) $$ [] H1
+  iintro %p_sub %_ ⟨%q, %ℓ, %t_sub, %v_sub, %pSize, %pAlign, %hpure, #Haddr, Htok, Hacc, Hwand⟩
+  icases loanShrAppTok_at_place κ γt $$ Haddr Htok with Hshr_p
+  icases Hacc $$ Hshr_p with ⟨%dq, Hpi, Hback⟩
+  iexists pSize, pAlign, dq
+  isplitr [Hpi Hback Hwand]; · ipureintro; exact hpure
+  isplitl [Hpi]; · iexact Hpi
+  iintro Hpi'
+  ihave Hshr_p' := Hback $$ Hpi'
+  ihave Htok' := loanShrAppTok_of_place κ γt $$ Haddr Hshr_p'
+  iapply Hwand $$ Htok'
+
 theorem lval_addrOf_shr_subborrow_cofinite (κ : InstCtx T GF pc sem) (γt : LLBCThreadId) (γf : GName)
     (SpawnOblig : ThreadId → Thread (BasicMem T) → IProp GF)
     (TermPost : TerminationInfo → IProp GF)
@@ -2394,7 +2964,7 @@ theorem lval_addrOf_shr_subborrow_cofinite (κ : InstCtx T GF pc sem) (γt : LLB
     (Φ : MrValue → Ty → IProp GF) (P : IProp GF)
     (hplace : P ⊢@{IProp GF}
       LPlaceWP κ γt γf SpawnOblig NoErrPost tid E F₁ F₂ self target
-        (fun p_sub _ => iprop(∃ q ℓ p_root pty v_root hole t_sub v_sub pSize pAlign dq,
+        (fun p_sub _ => iprop(∃ q ℓ p_root pty v_root hole t_sub v_sub pSize pAlign,
           ⌜self.stack ≠ [] ∧
             SpecInt.inBounds p_sub.ptr.thin_pointer.addr .Unsigned (Target.ptrSize T) = true ∧
             (match pointee.layout.metaKind, p_sub.ptr.metadata with
@@ -2413,12 +2983,14 @@ theorem lval_addrOf_shr_subborrow_cofinite (κ : InstCtx T GF pc sem) (γt : LLB
           (ℓ ↦addr p_root) ∗
           HasHolePlace κ (TyApp.ofPoly κ pty) p_root v_root hole t_sub p_sub v_sub ∗
           loanShrTok κ γt q ℓ pty v_root ∗
-          ptr_inbounds_alive T p_sub.ptr.thin_pointer pSize.bytes dq ∗
+          ((evalTyAppPreds κ t_sub).shrPlace γt q p_sub v_sub -∗
+            ∃ dq, ptr_inbounds_alive T p_sub.ptr.thin_pointer pSize.bytes dq ∗
+              (ptr_inbounds_alive T p_sub.ptr.thin_pointer pSize.bytes dq -∗
+                (evalTyAppPreds κ t_sub).shrPlace γt q p_sub v_sub)) ∗
           (∀ ℓ' : Loan, ⌜ℓ' ∉ L⌝ -∗
             (ℓ' ↦addr p_sub) -∗
             loanShrAppTok κ γt q ℓ' t_sub v_sub -∗
             (loanShrAppTok κ γt q ℓ' t_sub v_sub -∗ loanShrTok κ γt q ℓ pty v_root) -∗
-            ptr_inbounds_alive T p_sub.ptr.thin_pointer pSize.bytes dq -∗
             Φ (.Ptr p_sub.ptr) (.Ptr (.Ref .Immutable pointee)))))) :
     P ⊢@{IProp GF}
       LValWP κ γt γf SpawnOblig TermPost tid E F₁ F₂ self
@@ -2427,17 +2999,21 @@ theorem lval_addrOf_shr_subborrow_cofinite (κ : InstCtx T GF pc sem) (γt : LLB
   iintro HP
   ihave H1 := hplace $$ HP
   iapply (LPlaceWP_lupd_r κ γt γf SpawnOblig NoErrPost tid) $$ H1
-  iintro %p_sub %_ ⟨%q, %ℓ, %p_root, %pty, %v_root, %hole, %t_sub, %v_sub, %pSize, %pAlign, %dq,
-    %hpure, #Hroot, #Hhole, Htok, Hpi, Hwand⟩
+  iintro %p_sub %_ ⟨%q, %ℓ, %p_root, %pty, %v_root, %hole, %t_sub, %v_sub, %pSize, %pAlign,
+    %hpure, #Hroot, #Hhole, Htok, Hacc, Hwand⟩
   rw [loanShrTok_eq_app]
   ihave Hreorg := reorg_subborrow_shr_cofinite κ γt γf (E := E) (F := F₂) L $$ Hroot Hhole Htok
-  iapply (LUpd_mono κ γt γf) $$ [Hpi Hwand] Hreorg
+  iapply (LUpd_mono κ γt γf) $$ [Hacc Hwand] Hreorg
   iintro ⟨%ℓ', %hnot, #Hsub, HsubTok, Hclose⟩
+  icases loanShrAppTok_at_place κ γt $$ Hsub HsubTok with Hshr_p
+  icases Hacc $$ Hshr_p with ⟨%dq, Hpi, Hback⟩
   iexists pSize, pAlign, dq
-  isplitr [HsubTok Hclose Hpi Hwand]; · ipureintro; exact hpure
+  isplitr [Hpi Hback Hclose Hwand]; · ipureintro; exact hpure
   isplitl [Hpi]; · iexact Hpi
   iintro Hpi'
-  iapply Hwand $$ %ℓ' %hnot Hsub HsubTok Hclose Hpi'
+  ihave Hshr_p' := Hback $$ Hpi'
+  ihave HsubTok' := loanShrAppTok_of_place κ γt $$ Hsub Hshr_p'
+  iapply Hwand $$ %ℓ' %hnot Hsub HsubTok' Hclose
 
 theorem lval_addrOf_shr_subborrow (κ : InstCtx T GF pc sem) (γt : LLBCThreadId) (γf : GName)
     (SpawnOblig : ThreadId → Thread (BasicMem T) → IProp GF)
@@ -2447,7 +3023,7 @@ theorem lval_addrOf_shr_subborrow (κ : InstCtx T GF pc sem) (γt : LLBCThreadId
     (Φ : MrValue → Ty → IProp GF) (P : IProp GF)
     (hplace : P ⊢@{IProp GF}
       LPlaceWP κ γt γf SpawnOblig NoErrPost tid E F₁ F₂ self target
-        (fun p_sub _ => iprop(∃ q ℓ p_root pty v_root hole t_sub v_sub pSize pAlign dq,
+        (fun p_sub _ => iprop(∃ q ℓ p_root pty v_root hole t_sub v_sub pSize pAlign,
           ⌜self.stack ≠ [] ∧
             SpecInt.inBounds p_sub.ptr.thin_pointer.addr .Unsigned (Target.ptrSize T) = true ∧
             (match pointee.layout.metaKind, p_sub.ptr.metadata with
@@ -2466,12 +3042,14 @@ theorem lval_addrOf_shr_subborrow (κ : InstCtx T GF pc sem) (γt : LLBCThreadId
           (ℓ ↦addr p_root) ∗
           HasHolePlace κ (TyApp.ofPoly κ pty) p_root v_root hole t_sub p_sub v_sub ∗
           loanShrTok κ γt q ℓ pty v_root ∗
-          ptr_inbounds_alive T p_sub.ptr.thin_pointer pSize.bytes dq ∗
+          ((evalTyAppPreds κ t_sub).shrPlace γt q p_sub v_sub -∗
+            ∃ dq, ptr_inbounds_alive T p_sub.ptr.thin_pointer pSize.bytes dq ∗
+              (ptr_inbounds_alive T p_sub.ptr.thin_pointer pSize.bytes dq -∗
+                (evalTyAppPreds κ t_sub).shrPlace γt q p_sub v_sub)) ∗
           (∀ ℓ' : Loan,
             (ℓ' ↦addr p_sub) -∗
             loanShrAppTok κ γt q ℓ' t_sub v_sub -∗
             (loanShrAppTok κ γt q ℓ' t_sub v_sub -∗ loanShrTok κ γt q ℓ pty v_root) -∗
-            ptr_inbounds_alive T p_sub.ptr.thin_pointer pSize.bytes dq -∗
             Φ (.Ptr p_sub.ptr) (.Ptr (.Ref .Immutable pointee)))))) :
     P ⊢@{IProp GF}
       LValWP κ γt γf SpawnOblig TermPost tid E F₁ F₂ self
@@ -2480,15 +3058,15 @@ theorem lval_addrOf_shr_subborrow (κ : InstCtx T GF pc sem) (γt : LLBCThreadId
   iintro HP
   ihave H1 := hplace $$ HP
   iapply (LPlaceWP_wand κ γt γf SpawnOblig NoErrPost tid) $$ [] H1
-  iintro %p_sub %_ ⟨%q, %ℓ, %p_root, %pty, %v_root, %hole, %t_sub, %v_sub, %pSize, %pAlign, %dq,
-    %hpure, #Hroot, #Hhole, Htok, Hpi, Hwand⟩
-  iexists q, ℓ, p_root, pty, v_root, hole, t_sub, v_sub, pSize, pAlign, dq
-  isplitr [Htok Hpi Hwand]; · ipureintro; exact hpure
-  isplitr [Htok Hpi Hwand]; · iexact Hroot
-  isplitr [Htok Hpi Hwand]; · iexact Hhole
-  iframe Htok Hpi
-  iintro %ℓ' _ Hsub HsubTok Hclose Hpi'
-  iapply Hwand $$ %ℓ' Hsub HsubTok Hclose Hpi'
+  iintro %p_sub %_ ⟨%q, %ℓ, %p_root, %pty, %v_root, %hole, %t_sub, %v_sub, %pSize, %pAlign,
+    %hpure, #Hroot, #Hhole, Htok, Hacc, Hwand⟩
+  iexists q, ℓ, p_root, pty, v_root, hole, t_sub, v_sub, pSize, pAlign
+  isplitr [Htok Hacc Hwand]; · ipureintro; exact hpure
+  isplitr [Htok Hacc Hwand]; · iexact Hroot
+  isplitr [Htok Hacc Hwand]; · iexact Hhole
+  iframe Htok Hacc
+  iintro %ℓ' _ Hsub HsubTok Hclose
+  iapply Hwand $$ %ℓ' Hsub HsubTok Hclose
 
 end LoadAndAddrOf
 

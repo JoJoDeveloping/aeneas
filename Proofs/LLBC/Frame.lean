@@ -313,10 +313,20 @@ theorem locOwnQ_agree {γf : GName} {loc : RtLoc} {dq1 dq2 : DFrac}
   cases heq
   exact ⟨rfl, rfl⟩
 
-theorem locOwn_agree {γf : GName} {loc : RtLoc} {pty1 pty2 : PolyTyId} {v1 v2 : LLBCVal} :
-    ⊢@{IProp GF} locOwn γf loc pty1 v1 -∗ locOwn γf loc pty2 v2 -∗
-      ⌜pty1 = pty2 ∧ v1 = v2⌝ :=
-  locOwnQ_agree
+theorem locOwn_ne {γf : GName} {loc1 loc2 : RtLoc} {pty1 pty2 : PolyTyId} {v1 v2 : LLBCVal} :
+    ⊢@{IProp GF} locOwn γf loc1 pty1 v1 -∗ locOwn γf loc2 pty2 v2 -∗
+      ⌜loc1 ≠ loc2⌝ := by
+  unfold locOwn
+  iintro H1 H2
+  iapply (ghost_map_elem_ne (GF := GF) (H := RtLocMap) γf loc1 loc2 (.own 1)
+    ⟨pty1, v1⟩ ⟨pty2, v2⟩) $$ H1 H2
+
+theorem locOwn_excl {γf : GName} {loc : RtLoc} {pty1 pty2 : PolyTyId} {v1 v2 : LLBCVal} :
+    ⊢@{IProp GF} locOwn γf loc pty1 v1 -∗ locOwn γf loc pty2 v2 -∗ False := by
+  iintro H1 H2
+  icases locOwn_ne $$ H1 H2 with %hne
+  ipureintro
+  exact hne rfl
 
 theorem locOwnQ_split {γf : GName} {loc : RtLoc} {q1 q2 : Qp} {pty : PolyTyId} {v : LLBCVal} :
     locOwnQ (GF := GF) γf loc (.own (q1 + q2)) pty v ⊣⊢@{IProp GF}
@@ -428,59 +438,15 @@ theorem get?_nextAnonId_none (Ω : RtLocMap GhostSlotVal) :
       (LawfulFiniteMap.toList_get (m := Ω) (k := .anon (nextAnonId Ω)) (v := slot)).mpr h
     exact absurd (lt_foldl_nextAnonId_of_mem hmem) (Nat.lt_irrefl _)
 
-/-- Register a freshly allocated stack slot `.alloc id` into `LLBCFrame` given an exclusivity
-    witness proving `locCells κ γt (.alloc id) slot` cannot coexist with `R`. -/
-theorem LLBCFrame.register_stack_slot_of_loc_excl (κ : InstCtx T GF pc sem)
-    (γt : LLBCThreadId) (γf : GName)
-    {id : AllocId} {baseAddr : Address} {sz : Size} {al : Align}
-    {pty : PolyTyId} {rty : ResolvedTy} {R : IProp GF}
-    (hres : κ.resolvePoly? pty false 64 = .ok rty)
-    (hlay : rty.ty.layout? T = some (.Sized sz al))
-    (hexcl : ∀ slot : GhostSlotVal,
-      locCells κ γt (.alloc id) slot ∗ R ⊢@{IProp GF} False) :
-    ⊢@{IProp GF} R -∗
-      stackSlotTok T id .Stack baseAddr sz al -∗
-      live_place_pts_uninit T pc.env (stackPlace id baseAddr) (.own 1) rty.ty -∗
-      LLBCFrame κ γt γf ==∗
-        LLBCFrame κ γt γf ∗ locOwn (GF := GF) γf (.alloc id) pty .bot := by
-  obtain ⟨ptyDef, hgp⟩ := getPolyTy?_of_resolvePoly? κ hres
-  unfold LLBCFrame
-  iintro HR Htok Huninit ⟨%Ω, Hauth, Hcells⟩
-  cases hget : Iris.Std.get? Ω (.alloc id) with
-  | none =>
-    imod frameMap_insert (.alloc id) ⟨pty, .bot⟩ hget $$ Hauth with ⟨Hauth', Hfrag⟩
-    imodintro
-    isplitl [Hauth' Hcells Htok Huninit]
-    · iexists (Iris.Std.insert Ω (.alloc id) ⟨pty, .bot⟩)
-      iframe Hauth'
-      iapply (ownFrameCells_insert κ γt hget).mpr
-      isplitr [Hcells]
-      · unfold locCells
-        iexists baseAddr, sz, al, rty
-        isplitr; · ipureintro; exact ⟨hres, hlay⟩
-        isplitl [Htok]; · iexact Htok
-        rw [ownValPlace_bot κ hres hgp γt (stackPlace id baseAddr)]
-        iexact Huninit
-      · iexact Hcells
-    · unfold locOwn; iexact Hfrag
-  | some slot =>
-    icases (ownFrameCells_delete κ γt hget).mp $$ Hcells with ⟨Hslot, _⟩
-    iexfalso
-    iapply hexcl slot
-    iframe Hslot HR
-
-/-- Register a freshly allocated stack slot `.alloc id` into `LLBCFrame` given an exclusivity
-    witness over `locCells` and the incoming `stackSlotTok ∗ live_place_pts_uninit`. -/
-theorem LLBCFrame.register_stack_slot_of_excl (κ : InstCtx T GF pc sem)
+/-- Zero-assumption stack-slot registration for ZST allocations (`sz.bytesNat = 0`), where
+    `stackSlotTok` permanently owns `alloc_alive id .Stack sz (.own 1)`. -/
+theorem LLBCFrame.register_stack_slot_zst (κ : InstCtx T GF pc sem)
     (γt : LLBCThreadId) (γf : GName)
     {id : AllocId} {baseAddr : Address} {sz : Size} {al : Align}
     {pty : PolyTyId} {rty : ResolvedTy}
     (hres : κ.resolvePoly? pty false 64 = .ok rty)
     (hlay : rty.ty.layout? T = some (.Sized sz al))
-    (hexcl : ∀ slot : GhostSlotVal,
-      locCells κ γt (.alloc id) slot ∗
-      stackSlotTok T id .Stack baseAddr sz al ∗
-      live_place_pts_uninit T pc.env (stackPlace id baseAddr) (.own 1) rty.ty ⊢@{IProp GF} False) :
+    (hz : sz.bytesNat = 0) :
     ⊢@{IProp GF}
       stackSlotTok T id .Stack baseAddr sz al -∗
       live_place_pts_uninit T pc.env (stackPlace id baseAddr) (.own 1) rty.ty -∗
@@ -508,57 +474,18 @@ theorem LLBCFrame.register_stack_slot_of_excl (κ : InstCtx T GF pc sem)
     · unfold locOwn; iexact Hfrag
   | some slot =>
     icases (ownFrameCells_delete κ γt hget).mp $$ Hcells with ⟨Hslot, _⟩
+    unfold locCells stackSlotTok
+    icases Hslot with ⟨%ba', %sz', %al', %rty', _, ⟨#Hinfo', Hal'⟩, _⟩
+    icases Htok with ⟨#Hinfo, Hal⟩
+    icases alloc_info_agree (T := T) id .Stack .Stack ba' baseAddr sz' sz al' al $$
+      Hinfo' Hinfo with ⟨_, %hba, %hsz, _⟩
+    subst hsz
+    simp only [hz, ↓reduceIte]
+    icombine Hal' Hal gives %hv
     iexfalso
-    iapply hexcl slot
-    iframe Hslot Htok Huninit
-
-/-- Register a freshly allocated stack slot `.alloc id` into `LLBCFrame` using an `alloc_info`
-    contradiction witness `P`. -/
-theorem LLBCFrame.register_stack_slot_of_info_excl (κ : InstCtx T GF pc sem)
-    (γt : LLBCThreadId) (γf : GName)
-    {id : AllocId} {baseAddr : Address} {sz : Size} {al : Align}
-    {pty : PolyTyId} {rty : ResolvedTy} {P : IProp GF}
-    (hres : κ.resolvePoly? pty false 64 = .ok rty)
-    (hlay : rty.ty.layout? T = some (.Sized sz al))
-    (hexcl : ∀ ba' sz' al', alloc_info (T := T) id .Stack ba' sz' al' ∗ P ⊢@{IProp GF} False) :
-    ⊢@{IProp GF} P -∗
-      stackSlotTok T id .Stack baseAddr sz al -∗
-      live_place_pts_uninit T pc.env (stackPlace id baseAddr) (.own 1) rty.ty -∗
-      LLBCFrame κ γt γf ==∗
-        LLBCFrame κ γt γf ∗ locOwn (GF := GF) γf (.alloc id) pty .bot := by
-  refine LLBCFrame.register_stack_slot_of_loc_excl κ γt γf hres hlay ?_
-  intro slot
-  unfold locCells stackSlotTok
-  iintro ⟨⟨%ba', %sz', %al', %rty', _, ⟨#Hinfo', _⟩, _⟩, HP⟩
-  iapply (hexcl ba' sz' al')
-  iframe Hinfo' HP
-
-/-- Zero-assumption stack-slot registration for ZST allocations (`sz.bytesNat = 0`), where
-    `stackSlotTok` permanently owns `alloc_alive id .Stack sz (.own 1)`. -/
-theorem LLBCFrame.register_stack_slot_zst (κ : InstCtx T GF pc sem)
-    (γt : LLBCThreadId) (γf : GName)
-    {id : AllocId} {baseAddr : Address} {sz : Size} {al : Align}
-    {pty : PolyTyId} {rty : ResolvedTy}
-    (hres : κ.resolvePoly? pty false 64 = .ok rty)
-    (hlay : rty.ty.layout? T = some (.Sized sz al))
-    (hz : sz.bytesNat = 0) :
-    ⊢@{IProp GF}
-      stackSlotTok T id .Stack baseAddr sz al -∗
-      live_place_pts_uninit T pc.env (stackPlace id baseAddr) (.own 1) rty.ty -∗
-      LLBCFrame κ γt γf ==∗
-        LLBCFrame κ γt γf ∗ locOwn (GF := GF) γf (.alloc id) pty .bot := by
-  refine LLBCFrame.register_stack_slot_of_excl κ γt γf hres hlay ?_
-  intro slot
-  unfold locCells stackSlotTok
-  iintro ⟨⟨%ba', %sz', %al', %rty', _, ⟨#Hinfo', Hal'⟩, _⟩, ⟨#Hinfo, Hal⟩, _⟩
-  icases alloc_info_agree (T := T) id .Stack .Stack ba' baseAddr sz' sz al' al $$
-    Hinfo' Hinfo with ⟨_, %hba, %hsz, _⟩
-  subst hsz
-  simp only [hz, ↓reduceIte]
-  icombine Hal' Hal gives %hv
-  ipureintro
-  have hlt : (1 : Qp).val < 1 := DFrac.valid_own_op hv
-  exact (by decide : ¬ ((1 : Rat) < 1)) hlt
+    ipureintro
+    have hlt : (1 : Qp).val < 1 := DFrac.valid_own_op hv
+    exact (by decide : ¬ ((1 : Rat) < 1)) hlt
 
 /-- Extract all allocated stack IDs `.alloc id` present in `Ω`. -/
 def allocIdsOf (Ω : RtLocMap GhostSlotVal) : List AllocId :=
@@ -814,13 +741,13 @@ theorem LUpd_mask_mono (κ : InstCtx T GF pc sem) (γt : LLBCThreadId) (γf : GN
 
 theorem LUpd_mask_subseteq (κ : InstCtx T GF pc sem) (γt : LLBCThreadId) (γf : GName)
     {E₁ E₂ : CoPset} (F : CoPset) (hsub : E₂ ⊆ E₁) :
-    ⊢@{IProp GF} LUpd κ γt γf E₁ E₂ F F (LUpd κ γt γf E₂ E₁ F F emp) := by
+    ⊢@{IProp GF} LUpd κ γt γf E₁ E₂ F F iprop(∀ F' : CoPset, LUpd κ γt γf E₂ E₁ F' F' emp) := by
   unfold LUpd
   iintro Hframe Hpool
   iapply (fupd_mask_intro hsub)
   iintro Hclose
   iframe Hframe Hpool
-  iintro Hframe' Hpool'
+  iintro %F' Hframe' Hpool'
   imod Hclose
   imodintro
   iframe Hframe' Hpool'
@@ -1053,16 +980,28 @@ variable {T : Type} [Target T] {GF : BundledGFunctors} {hlc : HasLC}
   [InvGS_gen hlc GF] [BasicMemGS T GF] [LLBCBaseGS GF]
   {pc : ProgCtx T} {sem : SemCtx T GF pc}
 
-/-- Two `locOwnQ` tokens for the same `loc` agree on `(pty, v)`. -/
+/-- Two `locOwnQ` tokens for the same `loc` agree on `(pty, v)` while preserving both tokens. -/
 theorem lupd_loc_agree (κ : InstCtx T GF pc sem) (γt : LLBCThreadId) (γf : GName)
     {E F : CoPset} {loc : RtLoc} {dq1 dq2 : DFrac}
     {pty1 pty2 : PolyTyId} {v1 v2 : LLBCVal} :
     ⊢@{IProp GF} locOwnQ (GF := GF) γf loc dq1 pty1 v1 -∗
       locOwnQ (GF := GF) γf loc dq2 pty2 v2 -∗
-      LUpd1 κ γt γf E F iprop(⌜pty1 = pty2 ∧ v1 = v2⌝) := by
-  iintro H1 H2
-  iapply LUpd_intro
-  iapply locOwnQ_agree $$ H1 H2
+      LUpd1 κ γt γf E F
+        iprop(locOwnQ (GF := GF) γf loc dq1 pty1 v1 ∗
+          locOwnQ (GF := GF) γf loc dq2 pty2 v2 ∗ ⌜pty1 = pty2 ∧ v1 = v2⌝) := by
+  unfold LUpd1 LUpd LLBCFrame locOwnQ
+  iintro H1 H2 ⟨%Ω, Hauth, Hcells⟩ Hpool
+  icases frameMap_lookup $$ Hauth H1 with %hget1
+  icases frameMap_lookup $$ Hauth H2 with %hget2
+  imodintro
+  isplitl [Hauth Hcells]
+  · iexists Ω; iframe Hauth Hcells
+  · iframe Hpool H1 H2
+    ipureintro
+    have heq : GhostSlotVal.mk pty1 v1 = GhostSlotVal.mk pty2 v2 :=
+      Option.some.inj (hget1.symm.trans hget2)
+    cases heq
+    exact ⟨rfl, rfl⟩
 
 /-- Primitive frame-level checkout of `locCells κ γt loc ⟨pty, v⟩` from `LLBCFrame`,
     deleting `loc` temporarily so the closing wand can re-insert `⟨pty, v'⟩` unconditionally. -/
@@ -1192,10 +1131,11 @@ theorem lupd_loc_acc2 (κ : InstCtx T GF pc sem) (γt : LLBCThreadId) (γf : GNa
         iprop(∃ v₁' v₂' : LLBCVal,
           locOwn (GF := GF) γf loc₁ pty₁ v₁' ∗
           locOwn (GF := GF) γf loc₂ pty₂ v₂' ∗ Q v₁' v₂') := by
+  iintro Hown1 Hown2
+  icases locOwn_ne $$ Hown1 Hown2 with %hne
+  irevert Hown1 Hown2
   unfold LUpd LLBCFrame locOwn
   iintro Hown1 Hown2 Hbody ⟨%Ω, Hauth, Hcells⟩ Hpool
-  icases (ghost_map_elem_ne (GF := GF) (H := RtLocMap) γf loc₁ loc₂ (.own 1) ⟨pty₁, v₁⟩ ⟨pty₂, v₂⟩) $$
-    Hown1 Hown2 with %hne
   icases frameMap_lookup $$ Hauth Hown1 with %hget1
   icases frameMap_lookup $$ Hauth Hown2 with %hget2
   have hget2' : Iris.Std.get? (Iris.Std.delete Ω loc₁) loc₂ = some ⟨pty₂, v₂⟩ :=
@@ -1309,6 +1249,76 @@ theorem lupd_loc_stack_info (κ : InstCtx T GF pc sem) (γt : LLBCThreadId) (γf
   isplitr; · ipureintro; exact hmeta
   iexact Hinfo
 
+/-- Re-entrant `LUpd1` accessor for stack allocation slots `.alloc id`: parks `⟨pty, .loanMut ℓ⟩`
+    with fresh `ℓ ↦addr stackPlace id baseAddr` and `stackSlotTok` inside `LLBCFrame` uniformly for
+    both ZST and non-ZST, returning `(baseAddr, sz, al, rty, ⌜hres ∧ hlay⌝, alloc_info, ownValPlace)`
+    and a mask-polymorphic closing wand. -/
+theorem lupd_loc_stack_acc_reentrant (κ : InstCtx T GF pc sem) (γt : LLBCThreadId) (γf : GName)
+    {E F : CoPset} (id : AllocId) (pty : PolyTyId) (v : LLBCVal) :
+    locOwn (GF := GF) γf (.alloc id) pty v ⊢@{IProp GF}
+      LUpd1 κ γt γf E F
+        (iprop(∃ (baseAddr : Address) (sz : Size) (al : Align) (rty : ResolvedTy),
+          ⌜κ.resolvePoly? pty false 64 = .ok rty ∧
+            rty.ty.layout? T = some (.Sized sz al)⌝ ∗
+          alloc_info (T := T) id .Stack baseAddr sz al ∗
+          ownValPlace κ γt (stackPlace id baseAddr) pty v ∗
+          (∀ (v' : LLBCVal) (E' F' : CoPset),
+            ownValPlace κ γt (stackPlace id baseAddr) pty v' -∗
+            LUpd1 κ γt γf E' F' (locOwn (GF := GF) γf (.alloc id) pty v')))) := by
+  iintro Hown
+  ihave Hstep :
+      LUpd1 κ γt γf E F
+        iprop(∃ (baseAddr : Address) (sz : Size) (al : Align) (rty : ResolvedTy),
+          ⌜κ.resolvePoly? pty false 64 = .ok rty ∧
+            rty.ty.layout? T = some (.Sized sz al)⌝ ∗
+          alloc_info (T := T) id .Stack baseAddr sz al ∗
+          (∃ ℓ : Loan, locOwn (GF := GF) γf (.alloc id) pty (.loanMut ℓ)) ∗
+          ownValPlace κ γt (stackPlace id baseAddr) pty v) $$ [Hown]
+  · unfold LUpd1 LUpd LLBCFrame locOwn
+    iintro ⟨%Ω, Hauth, Hcells⟩ Hpool
+    icases frameMap_lookup $$ Hauth Hown with %hget
+    icases (ownFrameCells_update κ γt hget) $$ Hcells with ⟨Hcell, Hcells_upd⟩
+    unfold locCells
+    icases Hcell with ⟨%baseAddr, %sz, %al, %rty, ⟨%hres, %hlay⟩, Htok, Hval⟩
+    obtain ⟨ptyDef, hgp⟩ := getPolyTy?_of_resolvePoly? κ hres
+    icases stackSlotTok_extract_info id .Stack baseAddr sz al $$ Htok with ⟨Htok', #Hinfo⟩
+    imod loanAddrTok_alloc (GF := GF) (stackPlace id baseAddr) with ⟨%ℓ, #Haddr⟩
+    imod frameMap_update ⟨pty, .loanMut ℓ⟩ $$ Hauth Hown with ⟨Hauth', Hpark⟩
+    imodintro
+    isplitl [Hauth' Hcells_upd Htok']
+    · iexists (Iris.Std.insert Ω (.alloc id) ⟨pty, .loanMut ℓ⟩)
+      iframe Hauth'
+      iapply Hcells_upd
+      iexists baseAddr, sz, al, rty
+      isplitr; · ipureintro; exact ⟨hres, hlay⟩
+      isplitl [Htok']; · iexact Htok'
+      rw [ownValPlace_loanMut κ hres hgp γt (stackPlace id baseAddr) ℓ]
+      iexact Haddr
+    · iframe Hpool
+      iexists baseAddr, sz, al, rty
+      isplitr; · ipureintro; exact ⟨hres, hlay⟩
+      isplitr; · iexact Hinfo
+      isplitr [Hval]
+      · iexists ℓ; iexact Hpark
+      · iexact Hval
+  iapply (LUpd_mono κ γt γf) $$ [] Hstep
+  iintro ⟨%baseAddr, %sz, %al, %rty, %hmeta, #Hinfo, ⟨%ℓ, Hpark⟩, Hval⟩
+  iexists baseAddr, sz, al, rty
+  isplitr; · ipureintro; exact hmeta
+  isplitr; · iexact Hinfo
+  iframe Hval
+  iintro %v' %E' %F' Hval'
+  iapply (lupd_loc_update κ γt γf (.alloc id) pty (.loanMut ℓ) v') $$ Hpark
+  unfold locCells
+  iintro ⟨%ba2, %sz2, %al2, %rty2, %hmeta2, Htok2, _⟩
+  icases stackSlotTok_extract_info id .Stack ba2 sz2 al2 $$ Htok2 with ⟨Htok2', #Hinfo2⟩
+  icases alloc_info_agree (T := T) id .Stack .Stack ba2 baseAddr sz2 sz al2 al $$
+    Hinfo2 Hinfo with ⟨_, %hba, _, _⟩
+  subst hba
+  iexists ba2, sz2, al2, rty2
+  isplitr; · ipureintro; exact hmeta2
+  iframe Htok2' Hval'
+
 /-- Access an anonymous ghost slot `.anon u` in `LUpd`, exposing `ownValNoAddrOpt κ γt pty v`
     and allowing update to any `v'`. -/
 theorem lupd_loc_anon_acc (κ : InstCtx T GF pc sem) (γt : LLBCThreadId) (γf : GName)
@@ -1341,8 +1351,8 @@ theorem lupd_loc_anon_acc_reentrant (κ : InstCtx T GF pc sem) (γt : LLBCThread
     locOwn (GF := GF) γf (.anon u) pty v ⊢@{IProp GF}
       LUpd1 κ γt γf E F
         (iprop(ownValNoAddrOpt κ γt pty v ∗
-          (∀ v' : LLBCVal, ownValNoAddrOpt κ γt pty v' -∗
-            LUpd1 κ γt γf E F (locOwn (GF := GF) γf (.anon u) pty v')))) := by
+          (∀ (v' : LLBCVal) (E' F' : CoPset), ownValNoAddrOpt κ γt pty v' -∗
+            LUpd1 κ γt γf E' F' (locOwn (GF := GF) γf (.anon u) pty v')))) := by
   iintro Hown
   ihave Hstep :
       LUpd1 κ γt γf E F
@@ -1365,7 +1375,7 @@ theorem lupd_loc_anon_acc_reentrant (κ : InstCtx T GF pc sem) (γt : LLBCThread
   iapply (LUpd_mono κ γt γf) $$ [] Hstep
   iintro ⟨Hbot, Hval⟩
   iframe Hval
-  iintro %v' Hval'
+  iintro %v' %E' %F' Hval'
   iapply (lupd_loc_update κ γt γf (.anon u) pty .bot v') $$ Hbot
   iintro _
   simp only [locCells_anon]
@@ -1411,49 +1421,6 @@ theorem lupd_loc_free_anon (κ : InstCtx T GF pc sem) (γt : LLBCThreadId) (γf 
   · iframe Hpool
     simp only [locCells_anon]
     iexact Hcell
-
-/-- Register a freshly allocated stack slot `.alloc id` into `LLBCFrame` inside `LUpd`,
-    given an exclusivity witness over `locCells`. -/
-theorem lupd_loc_alloc_stack_of_excl (κ : InstCtx T GF pc sem) (γt : LLBCThreadId) (γf : GName)
-    {E F : CoPset} {id : AllocId} {baseAddr : Address} {sz : Size} {al : Align}
-    (pty : PolyTyId) {rty : ResolvedTy}
-    (hres : κ.resolvePoly? pty false 64 = .ok rty)
-    (hlay : rty.ty.layout? T = some (.Sized sz al))
-    (hexcl : ∀ slot : GhostSlotVal,
-      locCells κ γt (.alloc id) slot ∗
-      stackSlotTok T id .Stack baseAddr sz al ∗
-      live_place_pts_uninit T pc.env (stackPlace id baseAddr) (.own 1) rty.ty ⊢@{IProp GF} False) :
-    ⊢@{IProp GF}
-      stackSlotTok T id .Stack baseAddr sz al -∗
-      live_place_pts_uninit T pc.env (stackPlace id baseAddr) (.own 1) rty.ty -∗
-      LUpd1 κ γt γf E F (locOwn (GF := GF) γf (.alloc id) pty .bot) := by
-  iintro Htok Huninit
-  iapply (LUpd_frame_only κ γt γf F)
-  iintro Hframe
-  imod (LLBCFrame.register_stack_slot_of_excl κ γt γf hres hlay hexcl) $$ Htok Huninit Hframe
-    with ⟨Hframe', Hown⟩
-  imodintro
-  iframe Hframe' Hown
-
-/-- Register a freshly allocated stack slot `.alloc id` into `LLBCFrame` inside `LUpd`
-    using an `alloc_info` contradiction witness `P`. -/
-theorem lupd_loc_alloc_stack_of_info_excl (κ : InstCtx T GF pc sem) (γt : LLBCThreadId)
-    (γf : GName) {E F : CoPset} {id : AllocId} {baseAddr : Address} {sz : Size} {al : Align}
-    (pty : PolyTyId) {rty : ResolvedTy} {P : IProp GF}
-    (hres : κ.resolvePoly? pty false 64 = .ok rty)
-    (hlay : rty.ty.layout? T = some (.Sized sz al))
-    (hexcl : ∀ ba' sz' al', alloc_info (T := T) id .Stack ba' sz' al' ∗ P ⊢@{IProp GF} False) :
-    ⊢@{IProp GF} P -∗
-      stackSlotTok T id .Stack baseAddr sz al -∗
-      live_place_pts_uninit T pc.env (stackPlace id baseAddr) (.own 1) rty.ty -∗
-      LUpd1 κ γt γf E F (locOwn (GF := GF) γf (.alloc id) pty .bot) := by
-  iintro HP Htok Huninit
-  iapply (LUpd_frame_only κ γt γf F)
-  iintro Hframe
-  imod (LLBCFrame.register_stack_slot_of_info_excl κ γt γf hres hlay hexcl) $$
-    HP Htok Huninit Hframe with ⟨Hframe', Hown⟩
-  imodintro
-  iframe Hframe' Hown
 
 /-- Zero-assumption stack-slot registration inside `LUpd` for ZST allocations (`sz.bytesNat = 0`). -/
 theorem lupd_loc_alloc_stack_zst (κ : InstCtx T GF pc sem) (γt : LLBCThreadId) (γf : GName)

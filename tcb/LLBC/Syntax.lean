@@ -162,7 +162,9 @@ structure ItemMeta where
   rustcAlign? : Option Nat := none
   hasRustcAllocatorAttr : Bool := false
   targetFeatures : List String := []
-  closureOwnerPath? : Option String := none
+  diagnosticItem? : Option String := none
+  canonicalName : String := ""
+  isClosureOrCoroutine : Bool := false
   deriving Repr, BEq
 
 structure MarkerTraits where
@@ -397,6 +399,8 @@ structure TypeDecl where
   markerTraits : Option MarkerTraits := none
   vtableFields : List (String × Nat) := []
   isClosure : Bool := false
+  isCoroutine : Bool := false
+  traitClauseTraitIds : List TraitDeclId := []
   deriving Repr
 
 structure TraitMethodSig where
@@ -570,6 +574,7 @@ inductive DropKind where
 structure AssertData where
   cond : Operand
   expected : Bool
+  onFailureIsUb : Bool := false
   deriving Repr
 
 structure SwitchData where
@@ -666,6 +671,8 @@ structure Crate where
   customUnsafeUnpinImpls : List TraitImpl := []
   /-- Pre-filtered non-builtin `core::marker::Freeze` trait impls for O(1) marker checks. -/
   customFreezeImpls : List TraitImpl := []
+  hasEntryPointField : Bool := false
+  entryPoint? : Option FunDeclId := none
   deriving Repr
 
 /-! ## Structural Equality & De Bruijn Shifting Helpers on `Ty` / `ConstExpr` / `TraitRef` -/

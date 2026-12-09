@@ -28,7 +28,7 @@ exact `Function` / `BasicBlock` shapes emitted by `instantiateSpecialOp?`
 4. **Section 4 — Multi-Block Atomic SpecialOps:**
    `fn_spec_specialOp_atomicCompareExchange` (+ `*_direct`, both tuple orderings) and
    `fn_spec_specialOp_atomicCasLoop` (+ `*_direct`, Löb-inductive 5-block CAS loop for
-   `atomic:xchg`, `atomic:or`, `atomic:and`, `atomic:xor`).
+   `atomic:xadd`, `atomic:xsub`, `atomic:xchg`, `atomic:or`, `atomic:and`, `atomic:xor`).
 -/
 
 namespace LLBC.IrisExt
@@ -3186,6 +3186,8 @@ inductive CasLoopOp
   | BitOr
   | BitAnd
   | BitXor
+  | Add
+  | Sub
   deriving DecidableEq, Repr
 
 /-- RHS expression of `.Assign (.Local nextLoc) _` in `bb1` of the CAS loop. -/
@@ -3195,6 +3197,8 @@ def casLoopNextValExpr (op : CasLoopOp) (curLoc valLoc : LocalName) : ValueExpr 
   | .BitOr => .BinOp (.Int .BitOr) (.Load (.Local curLoc)) (.Load (.Local valLoc))
   | .BitAnd => .BinOp (.Int .BitAnd) (.Load (.Local curLoc)) (.Load (.Local valLoc))
   | .BitXor => .BinOp (.Int .BitXor) (.Load (.Local curLoc)) (.Load (.Local valLoc))
+  | .Add => .BinOp (.Int .Add) (.Load (.Local curLoc)) (.Load (.Local valLoc))
+  | .Sub => .BinOp (.Int .Sub) (.Load (.Local curLoc)) (.Load (.Local valLoc))
 
 /-- Pure integer result of one CAS loop operation step. -/
 def evalCasLoopOp (op : CasLoopOp) (curVal deltaVal : Int) (int_ty : IntType) : Int :=
@@ -3203,6 +3207,8 @@ def evalCasLoopOp (op : CasLoopOp) (curVal deltaVal : Int) (int_ty : IntType) : 
   | .BitOr => int_ty.bringInBounds (SpecInt.bitOr curVal deltaVal)
   | .BitAnd => int_ty.bringInBounds (SpecInt.bitAnd curVal deltaVal)
   | .BitXor => int_ty.bringInBounds (SpecInt.bitXor curVal deltaVal)
+  | .Add => int_ty.bringInBounds (curVal + deltaVal)
+  | .Sub => int_ty.bringInBounds (curVal - deltaVal)
 
 private theorem int_ty_size_pos_of_layout_align (T : Type) [Target T] (int_ty : IntType)
     (size : Size) (tyAlign atomicAlign : Align)
@@ -3425,7 +3431,7 @@ private theorem iwp_evalCasEqU8 {T : Type} [Target T]
   isplitl [Hprev']; · iexact Hprev'
   iexact Hcur'
 
-/-- Invariant-opening `fn_spec` for the 5-block CAS loop (`atomic:xchg`, `atomic:or`, `atomic:and`, `atomic:xor`).
+/-- Invariant-opening `fn_spec` for the 5-block CAS loop (`atomic:xadd`, `atomic:xsub`, `atomic:xchg`, `atomic:or`, `atomic:and`, `atomic:xor`).
     Uses Löb induction (`cfg_region_wp_loop`) on `bb1`, opening invariants on every load/CAS attempt. -/
 theorem fn_spec_specialOp_atomicCasLoop {T : Type} [Target T] (hwide : Target.WidePtrWf T)
     {hlc : HasLC} {GF : BundledGFunctors}

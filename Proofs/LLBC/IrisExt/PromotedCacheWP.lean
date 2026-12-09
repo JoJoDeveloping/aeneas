@@ -1263,6 +1263,52 @@ instance livePromotedCacheOuterPrePost_persistent (T : Type) [Target T]
       caches pubEntries otherCaches entry retLocal flagTmpLoc preStartBb pubStartBb) := by
   unfold livePromotedCacheOuterPrePost; infer_instance
 
+private def promotedCacheOuterPrePost_extra (T : Type) [Target T]
+    {hlc : HasLC} {GF : BundledGFunctors}
+    [InvGS_gen hlc GF] [BasicMemGS T GF] [OutputGS GF] [ThreadStatusGS GF] [ParLockGS GF]
+    (env : GlobalEnv (BasicMem T)) (TermPost : TerminationInfo → IProp GF)
+    (N : Namespace) (func : Function) (lockName : GlobalName)
+    (caches pubEntries otherCaches : List (PromotedCacheEntry GF))
+    (entry : PromotedCacheEntry GF) (retLocal flagTmpLoc : LocalName)
+    (preStartBb pubStartBb : BbName) (Extra : IProp GF) : IProp GF :=
+  iprop(□ ∀ tid (exits : BbName → Thread (BasicMem T) → IProp GF)
+    (callers : SpecList (StackFrame (BasicMem T))) (caller_fr fr : StackFrame (BasicMem T))
+    (nb : BbName) (ub : Option BbName)
+    (caller_ret_ptr ret_ptr flagTmpPtr : ThinPointer (BasicProvenance Unit))
+    (up : SpecList (ThinPointer (BasicProvenance Unit))),
+    ⌜fr.func = func ∧ fr.stack_pop_action = .BackToCaller (some nb) ub caller_ret_ptr ∧
+      fr.next_block = preStartBb ∧ fr.next_stmt = 0 ∧ fr.extra = () ∧
+      fr.locals = (SpecMap.mk [(retLocal, ret_ptr)]).insertOnly flagTmpLoc flagTmpPtr⌝ -∗
+    staticInitLockInv T N env lockName caches -∗
+    staticInitLockTok T env lockName -∗
+    ([∗list] e ∈ caches, ∃ f : Int, ⌜f = 0 ∨ f = 1 ∨ f = 2⌝ ∗ cacheEntryLockTok T env e f) -∗
+    place_pts_uninit T env (cachePlace flagTmpPtr) (.own 1) (.Int cacheU8IntTy) -∗
+    frame_ret_pts T env fr ret_ptr entry.retTy -∗
+    Extra -∗
+    (∀ fr',
+      ⌜fr'.func = func ∧ fr'.stack_pop_action = .BackToCaller (some nb) ub caller_ret_ptr ∧
+        fr'.next_block = pubStartBb ∧ fr'.next_stmt = 0 ∧ fr'.extra = () ∧
+        fr'.locals = (SpecMap.mk [(retLocal, ret_ptr)]).insertOnly flagTmpLoc flagTmpPtr⌝ ∗
+      staticInitLockTok T env lockName ∗
+      ([∗list] e ∈ pubEntries, cacheEntryReadyToPublish T env e) ∗
+      ([∗list] e ∈ otherCaches, ∃ f : Int, ⌜f = 0 ∨ f = 1 ∨ f = 2⌝ ∗ cacheEntryLockTok T env e f) ∗
+      place_pts_uninit T env (cachePlace flagTmpPtr) (.own 1) (.Int cacheU8IntTy) ∗
+      frame_ret_pts T env fr' ret_ptr entry.retTy ∗ Extra -∗
+      exits pubStartBb { stack := callers ++ [caller_fr, fr'], state := .Enabled, unwind_payloads := up }) -∗
+    cfg_region_wp env TermPost tid exits
+      { stack := callers ++ [caller_fr, fr], state := .Enabled, unwind_payloads := up })
+
+private instance promotedCacheOuterPrePost_extra_persistent (T : Type) [Target T]
+    {hlc : HasLC} {GF : BundledGFunctors}
+    [InvGS_gen hlc GF] [BasicMemGS T GF] [OutputGS GF] [ThreadStatusGS GF] [ParLockGS GF]
+    (env : GlobalEnv (BasicMem T)) (TermPost : TerminationInfo → IProp GF)
+    (N : Namespace) (func : Function) (lockName : GlobalName)
+    (caches pubEntries otherCaches : List (PromotedCacheEntry GF)) (entry : PromotedCacheEntry GF)
+    (retLocal flagTmpLoc : LocalName) (preStartBb pubStartBb : BbName) (Extra : IProp GF) :
+    Persistent (PROP := IProp GF) (promotedCacheOuterPrePost_extra T env TermPost N func lockName
+      caches pubEntries otherCaches entry retLocal flagTmpLoc preStartBb pubStartBb Extra) := by
+  unfold promotedCacheOuterPrePost_extra; infer_instance
+
 private theorem promotedCache_publishTail_wp {T : Type} [Target T] (hwide : Target.WidePtrWf T)
     {hlc : HasLC} {GF : BundledGFunctors}
     [InvGS_gen hlc GF] [BasicMemGS T GF] [OutputGS GF] [ThreadStatusGS GF] [ParLockGS GF]
@@ -1382,7 +1428,7 @@ private theorem promotedCache_publishTail_wp {T : Type} [Target T] (hwide : Targ
         isl Htok_2; iexact Hrest_2
       iexact Hu_end
 
-private theorem promotedCache_pub_to_slowRetBb {T : Type} [Target T] (hwide : Target.WidePtrWf T)
+private theorem promotedCache_pub_to_slowRetBb_extra {T : Type} [Target T] (hwide : Target.WidePtrWf T)
     {hlc : HasLC} {GF : BundledGFunctors}
     [InvGS_gen hlc GF] [BasicMemGS T GF] [OutputGS GF] [ThreadStatusGS GF] [ParLockGS GF]
     (env : GlobalEnv (BasicMem T)) (TermPost : TerminationInfo → IProp GF) (tid : ThreadId)
@@ -1394,6 +1440,7 @@ private theorem promotedCache_pub_to_slowRetBb {T : Type} [Target T] (hwide : Ta
     (caches pubEntries otherCaches : List (PromotedCacheEntry GF)) (entry : PromotedCacheEntry GF)
     (flagTmpId : AllocId) (flagTmpSz : Size) (flagTmpAl : Align)
     (retLocal flagTmpLoc unitTmpLoc : LocalName) (preStartBb pubStartBb unlockBb : BbName)
+    (Extra : IProp GF)
     (hwf : PromotedCacheOuterWf func lockName entry.flagName entry.retBufName entry.retTy
       retLocal flagTmpLoc unitTmpLoc preStartBb pubStartBb unlockBb (pubEntries.map (·.flagName)))
     (hmem_pub : entry ∈ pubEntries) (hperm_caches : caches.Perm (pubEntries ++ otherCaches))
@@ -1418,10 +1465,11 @@ private theorem promotedCache_pub_to_slowRetBb {T : Type} [Target T] (hwide : Ta
       place_pts_uninit T env (cachePlace flagTmpPtr) (.own 1) (.Int cacheU8IntTy) ∗
       frame_ret_pts T env fr ret_ptr entry.retTy ∗
       place_pts_uninit T env (cachePlace caller_ret_ptr) (.own 1) entry.retTy ∗
+      Extra ∗
       (∀ ret_val caller_th',
         ⌜({ stack := callers ++ [caller_fr], state := .Enabled, unwind_payloads := up } :
           Thread (BasicMem T)).jumpToBlock nb = .ret caller_th'⌝ -∗
-        entry.P ret_val -∗
+        entry.P ret_val -∗ Extra -∗
         place_pts T env (cachePlace caller_ret_ptr) (.own 1) ret_val entry.retTy -∗
         threadWP env TermPost tid caller_th') ⊢
       cfg_region_wp env TermPost tid exits
@@ -1437,7 +1485,7 @@ private theorem promotedCache_pub_to_slowRetBb {T : Type} [Target T] (hwide : Ta
       hperm_caches.mem_iff.mpr (List.mem_append.mpr (Or.inl (List.mem_cons_self ..)))
     have hsub_rest : ∀ e ∈ restEntries, e ∈ caches := fun e he =>
       hperm_caches.mem_iff.mpr (List.mem_append.mpr (Or.inl (List.mem_cons_of_mem _ he)))
-    iintro ⟨#Hinv, #Hderef, HL_tok, HpubList, HotherList, #Hfinfo, Hfalive, Hfuninit, Hret_pts, Hcret, Hcont⟩
+    iintro ⟨#Hinv, #Hderef, HL_tok, HpubList, HotherList, #Hfinfo, Hfalive, Hfuninit, Hret_pts, Hcret, Hextra, Hcont⟩
     ihave Hinv_u := Hinv
     ieval (unfold staticInitLockInv) at Hinv_u
     icases Hinv_u with ⟨%_, %⟨_, _, hentriesPtr⟩, _⟩
@@ -1503,7 +1551,7 @@ private theorem promotedCache_pub_to_slowRetBb {T : Type} [Target T] (hwide : Ta
     let K_cont : IProp GF := iprop(∀ ret_val caller_th',
       ⌜({ stack := callers ++ [caller_fr], state := .Enabled, unwind_payloads := up } :
         Thread (BasicMem T)).jumpToBlock nb = .ret caller_th'⌝ -∗
-      entry.P ret_val -∗ place_pts T env (cachePlace caller_ret_ptr) (.own 1) ret_val entry.retTy -∗
+      entry.P ret_val -∗ Extra -∗ place_pts T env (cachePlace caller_ret_ptr) (.own 1) ret_val entry.retTy -∗
       threadWP env TermPost tid caller_th')
     let R_p2 : IProp GF := iprop(
       staticInitLockInv T N env lockName caches ∗ cacheCheckDerefProp T env TermPost entry.retTy entry.P ∗
@@ -1513,7 +1561,7 @@ private theorem promotedCache_pub_to_slowRetBb {T : Type} [Target T] (hwide : Ta
       alloc_info (T := T) unitId .Stack unitPtr.addr Size.ZERO Align.ONE ∗
       alloc_alive (T := T) unitId .Stack Size.ZERO (.own 1) ∗
       frame_ret_pts T env fr_p2 ret_ptr entry.retTy ∗
-      place_pts_uninit T env (cachePlace caller_ret_ptr) (.own 1) entry.retTy ∗ K_cont)
+      place_pts_uninit T env (cachePlace caller_ret_ptr) (.own 1) entry.retTy ∗ Extra ∗ K_cont)
     iapply (cfg_region_wp_intrinsic_local hwide env TermPost tid exits (callers ++ [caller_fr]) fr_p2 up pubBlk
       .AtomicStore [cachePtrExpr e0.flagName, cacheConstU8 2] unitTmpLoc unitPtr unitTy nxtBb
       [(.Ptr (flagPtr_0.widen none), cacheRawPtrTy), (.Int 2, .Int cacheU8IntTy)]
@@ -1535,10 +1583,10 @@ private theorem promotedCache_pub_to_slowRetBb {T : Type} [Target T] (hwide : Ta
     ihave Hret_pts := (frame_ret_pts_congr env fr fr_p2 ret_ptr entry.retTy rfl hret_loc_eq) $$ Hret_pts
     isplitl [Hready_0]; · isr Hinv; iexact Hready_0
     isl Huuninit
-    isplitl [HL_tok HrestList HotherList Hualive Hret_pts Hcret Hcont]
+    isplitl [HL_tok HrestList HotherList Hualive Hret_pts Hcret Hextra Hcont]
     · isr Hinv; isr Hderef; isl HL_tok; isl HrestList; isl HotherList
-      isr Huinfo; isl Hualive; isl Hret_pts; isl Hcret; iexact Hcont
-    iintro %v_p2 Htok_0_2 Hu_pts ⟨#Hinv2, #Hderef2, HL_tok2, HrestList2, HotherList2, #Huinfo2, Hualive2, Hret_pts2, Hcret2, Hcont2⟩
+      isr Huinfo; isl Hualive; isl Hret_pts; isl Hcret; isl Hextra; iexact Hcont
+    iintro %v_p2 Htok_0_2 Hu_pts ⟨#Hinv2, #Hderef2, HL_tok2, HrestList2, HotherList2, #Huinfo2, Hualive2, Hret_pts2, Hcret2, Hextra2, Hcont2⟩
     ihave Hu_uninit2 := (place_pts_to_uninit (GF := GF) T env _ (.own 1) v_p2 unitTy) $$ Hu_pts
     let fr_nxt : StackFrame (BasicMem T) := fr_p2.jumpToBlock nxtBb
     iapply (promotedCache_publishTail_wp hwide env TermPost tid exits callers caller_fr
@@ -1575,7 +1623,7 @@ private theorem promotedCache_pub_to_slowRetBb {T : Type} [Target T] (hwide : Ta
       alloc_info (T := T) unitId .Stack unitPtr.addr Size.ZERO Align.ONE ∗
       alloc_alive (T := T) unitId .Stack Size.ZERO (.own 1) ∗
       frame_ret_pts T env fr_u ret_ptr entry.retTy ∗
-      place_pts_uninit T env (cachePlace caller_ret_ptr) (.own 1) entry.retTy ∗ K_cont)
+      place_pts_uninit T env (cachePlace caller_ret_ptr) (.own 1) entry.retTy ∗ Extra ∗ K_cont)
     iapply (cfg_region_wp_intrinsic_local hwide env TermPost tid exits (callers ++ [caller_fr]) fr_u up unlockBlk
       .AtomicStore [cachePtrExpr lockName, cacheConstU8 0] unitTmpLoc unitPtr unitTy (cacheBb 5)
       [(.Ptr (lockPtr.widen none), cacheRawPtrTy), (.Int 0, .Int cacheU8IntTy)]
@@ -1601,9 +1649,9 @@ private theorem promotedCache_pub_to_slowRetBb {T : Type} [Target T] (hwide : Ta
           rw [hfr_func, huf, hulocs])) $$ Hret_pts2
     isplitl [HL_tok2 Hfull_bundle]; · isr Hinv2; isl HL_tok2; iexact Hfull_bundle
     isl Hu_uninit3
-    isplitl [Hualive2 Hret_pts2 Hcret2 Hcont2]
-    · isr Hderef2; isr Huinfo2; isl Hualive2; isl Hret_pts2; isl Hcret2; iexact Hcont2
-    iintro %v_end _ Hu_pts2 ⟨#Hderef3, #Huinfo3, Hualive3, Hret_pts3, Hcret3, Hcont3⟩
+    isplitl [Hualive2 Hret_pts2 Hcret2 Hextra2 Hcont2]
+    · isr Hderef2; isr Huinfo2; isl Hualive2; isl Hret_pts2; isl Hcret2; isl Hextra2; iexact Hcont2
+    iintro %v_end _ Hu_pts2 ⟨#Hderef3, #Huinfo3, Hualive3, Hret_pts3, Hcret3, Hextra3, Hcont3⟩
     ihave Hu_uninit_end := (place_pts_to_uninit (GF := GF) T env _ (.own 1) v_end unitTy) $$ Hu_pts2
     let fr_5 : StackFrame (BasicMem T) := fr_u.jumpToBlock (cacheBb 5)
     have hrem_unit_5 : fr_5.locals.remove unitTmpLoc = (some unitPtr, ⟨[(retLocal, ret_ptr)]⟩) := by
@@ -1614,12 +1662,297 @@ private theorem promotedCache_pub_to_slowRetBb {T : Type} [Target T] (hwide : Ta
     ihave Hret_pts3 := (frame_ret_pts_congr env fr_u { fr_5 with locals := ⟨[(retLocal, ret_ptr)]⟩ } ret_ptr entry.retTy rfl
       (by change fr_u.locals.get fr_u.func.ret = (SpecMap.mk [(retLocal, ret_ptr)]).get fr_u.func.ret
           rw [huf, hwf.hret, hulocs, specMap_get_insertOnly_ne _ hwf.hdist_ru.symm])) $$ Hret_pts3
-    iapply (promotedCache_retBb_wp hwide env TermPost tid callers caller_fr fr_5 nb ub
+    iapply (promotedCache_retBb_wp_extra hwide env TermPost tid callers caller_fr fr_5 nb ub
       caller_ret_ptr ret_ptr retBufPtr_pub unitPtr up func entry.retBufName entry.retTy unitTy
-      Size.ZERO Align.ONE unitId retLocal unitTmpLoc (cacheBb 5) v_pub entry.P
+      Size.ZERO Align.ONE unitId retLocal unitTmpLoc (cacheBb 5) v_pub entry.P Extra
       hwf.hret hwf.hloc_ret hwf.hloc_unit (unitTy_layout?_pc T) hret_wf
       hwf.hbb5 huf hfr_spa_u rfl rfl hrem_unit_5 hprov_unit hgetB_pub hinbB_pub)
     pc_frame
+
+private theorem promotedCache_pub_to_slowRetBb {T : Type} [Target T] (hwide : Target.WidePtrWf T)
+    {hlc : HasLC} {GF : BundledGFunctors}
+    [InvGS_gen hlc GF] [BasicMemGS T GF] [OutputGS GF] [ThreadStatusGS GF] [ParLockGS GF]
+    (env : GlobalEnv (BasicMem T)) (TermPost : TerminationInfo → IProp GF) (tid : ThreadId)
+    (callers : SpecList (StackFrame (BasicMem T))) (caller_fr fr : StackFrame (BasicMem T))
+    (nb : BbName) (ub : Option BbName)
+    (caller_ret_ptr ret_ptr lockPtr flagTmpPtr : ThinPointer (BasicProvenance Unit))
+    (up : SpecList (ThinPointer (BasicProvenance Unit)))
+    (N : Namespace) (func : Function) (lockName : GlobalName)
+    (caches pubEntries otherCaches : List (PromotedCacheEntry GF)) (entry : PromotedCacheEntry GF)
+    (flagTmpId : AllocId) (flagTmpSz : Size) (flagTmpAl : Align)
+    (retLocal flagTmpLoc unitTmpLoc : LocalName) (preStartBb pubStartBb unlockBb : BbName)
+    (hwf : PromotedCacheOuterWf func lockName entry.flagName entry.retBufName entry.retTy
+      retLocal flagTmpLoc unitTmpLoc preStartBb pubStartBb unlockBb (pubEntries.map (·.flagName)))
+    (hmem_pub : entry ∈ pubEntries) (hperm_caches : caches.Perm (pubEntries ++ otherCaches))
+    (hret_wf : entry.retTy.Wf T env.prog) (hunit_wf : unitTy.Wf T env.prog)
+    (hval0 : Target.validSize T Size.ZERO = true)
+    (hmax1 : ¬ (Size.fromBytesConst 1 > Target.maxAtomicSize T))
+    (hgetL : env.global_ptrs.get lockName = some lockPtr)
+    (hinbL : SpecInt.inBounds lockPtr.addr .Unsigned (Target.ptrSize T) = true)
+    (hlay_flag : (Ty.Int cacheU8IntTy).layout? T = some (.Sized flagTmpSz flagTmpAl))
+    (hprov_flag : flagTmpPtr.provenance = some (flagTmpId, ()))
+    (hfr_func : fr.func = func) (hfr_spa : fr.stack_pop_action = .BackToCaller (some nb) ub caller_ret_ptr)
+    (hfr_bb : fr.next_block = pubStartBb) (hfr_stmt : fr.next_stmt = 0)
+    (hfr_locs : fr.locals = (SpecMap.mk [(retLocal, ret_ptr)]).insertOnly flagTmpLoc flagTmpPtr) :
+    let exits := fun (_ : BbName) (_ : Thread (BasicMem T)) => iprop(⌜False⌝)
+    staticInitLockInv T N env lockName caches ∗
+      cacheCheckDerefProp T env TermPost entry.retTy entry.P ∗
+      staticInitLockTok T env lockName ∗
+      ([∗list] e ∈ pubEntries, cacheEntryReadyToPublish T env e) ∗
+      ([∗list] e ∈ otherCaches, ∃ f : Int, ⌜f = 0 ∨ f = 1 ∨ f = 2⌝ ∗ cacheEntryLockTok T env e f) ∗
+      alloc_info (T := T) flagTmpId .Stack flagTmpPtr.addr flagTmpSz flagTmpAl ∗
+      alloc_alive (T := T) flagTmpId .Stack flagTmpSz (.own 1) ∗
+      place_pts_uninit T env (cachePlace flagTmpPtr) (.own 1) (.Int cacheU8IntTy) ∗
+      frame_ret_pts T env fr ret_ptr entry.retTy ∗
+      place_pts_uninit T env (cachePlace caller_ret_ptr) (.own 1) entry.retTy ∗
+      (∀ ret_val caller_th',
+        ⌜({ stack := callers ++ [caller_fr], state := .Enabled, unwind_payloads := up } :
+          Thread (BasicMem T)).jumpToBlock nb = .ret caller_th'⌝ -∗
+        entry.P ret_val -∗
+        place_pts T env (cachePlace caller_ret_ptr) (.own 1) ret_val entry.retTy -∗
+        threadWP env TermPost tid caller_th') ⊢
+      cfg_region_wp env TermPost tid exits
+        { stack := callers ++ [caller_fr, fr], state := .Enabled, unwind_payloads := up } := by
+  intro exits
+  iintro ⟨#Hinv, #Hderef, HL_tok, HpubList, HotherList, #Hfinfo, Hfalive, Hfuninit, Hret_pts, Hcret, Hcont⟩
+  iapply (promotedCache_pub_to_slowRetBb_extra hwide env TermPost tid callers caller_fr fr nb ub
+    caller_ret_ptr ret_ptr lockPtr flagTmpPtr up N func lockName caches pubEntries otherCaches entry
+    flagTmpId flagTmpSz flagTmpAl retLocal flagTmpLoc unitTmpLoc preStartBb pubStartBb unlockBb emp
+    hwf hmem_pub hperm_caches hret_wf hunit_wf hval0 hmax1 hgetL hinbL hlay_flag hprov_flag
+    hfr_func hfr_spa hfr_bb hfr_stmt hfr_locs)
+  isr Hinv; isr Hderef; isl HL_tok; isl HpubList; isl HotherList; isr Hfinfo
+  isl Hfalive; isl Hfuninit; isl Hret_pts; isl Hcret
+  isplitr; · itrivial
+  iintro %rv %cth %hj HP _ Hcr
+  iapply Hcont $$ [] HP Hcr; ipureintro; exact hj
+
+private theorem promotedCache_spinlock_extra {T : Type} [Target T] (hwide : Target.WidePtrWf T)
+    {hlc : HasLC} {GF : BundledGFunctors}
+    [InvGS_gen hlc GF] [BasicMemGS T GF] [OutputGS GF] [ThreadStatusGS GF] [ParLockGS GF]
+    (env : GlobalEnv (BasicMem T)) (TermPost : TerminationInfo → IProp GF) (tid : ThreadId)
+    (callers : SpecList (StackFrame (BasicMem T))) (caller_fr fr0 : StackFrame (BasicMem T))
+    (nb : BbName) (ub : Option BbName)
+    (caller_ret_ptr ret_ptr lockPtr flagTmpPtr : ThinPointer (BasicProvenance Unit))
+    (up : SpecList (ThinPointer (BasicProvenance Unit)))
+    (N : Namespace) (func : Function) (lockName : GlobalName)
+    (caches pubEntries otherCaches : List (PromotedCacheEntry GF)) (entry : PromotedCacheEntry GF)
+    (flagTmpId : AllocId) (retLocal flagTmpLoc unitTmpLoc : LocalName)
+    (preStartBb pubStartBb unlockBb : BbName) (Extra : IProp GF)
+    (hwf : PromotedCacheOuterWf func lockName entry.flagName entry.retBufName entry.retTy
+      retLocal flagTmpLoc unitTmpLoc preStartBb pubStartBb unlockBb (pubEntries.map (·.flagName)))
+    (hmem_pub : entry ∈ pubEntries) (hperm_caches : caches.Perm (pubEntries ++ otherCaches))
+    (hret_wf : entry.retTy.Wf T env.prog) (hu8_wf : (Ty.Int cacheU8IntTy).Wf T env.prog)
+    (hunit_wf : unitTy.Wf T env.prog) (hval0 : Target.validSize T Size.ZERO = true)
+    (hmax1 : ¬ (Size.fromBytesConst 1 > Target.maxAtomicSize T))
+    (hgetL : env.global_ptrs.get lockName = some lockPtr)
+    (hinbL : SpecInt.inBounds lockPtr.addr .Unsigned (Target.ptrSize T) = true)
+    (hprov_flag : flagTmpPtr.provenance = some (flagTmpId, ()))
+    (hfr_func : fr0.func = func) (hfr_spa : fr0.stack_pop_action = .BackToCaller (some nb) ub caller_ret_ptr)
+    (hfr_bb : fr0.next_block = cacheBb 2) (hfr_stmt : fr0.next_stmt = 0) (hfr_extra : fr0.extra = ())
+    (hfr_locs : fr0.locals = (SpecMap.mk [(retLocal, ret_ptr)]).insertOnly flagTmpLoc flagTmpPtr) :
+    let exits := fun (_ : BbName) (_ : Thread (BasicMem T)) => iprop(⌜False⌝)
+    staticInitLockInv T N env lockName caches ∗
+      cacheCheckDerefProp T env TermPost entry.retTy entry.P ∗
+      promotedCacheOuterPrePost_extra T env TermPost N func lockName caches pubEntries otherCaches
+        entry retLocal flagTmpLoc preStartBb pubStartBb Extra ∗
+      alloc_info (T := T) flagTmpId .Stack flagTmpPtr.addr (Size.fromBytesConst 1) Align.ONE ∗
+      alloc_alive (T := T) flagTmpId .Stack (Size.fromBytesConst 1) (.own 1) ∗
+      place_pts_uninit T env (cachePlace flagTmpPtr) (.own 1) (.Int cacheU8IntTy) ∗
+      frame_ret_pts T env fr0 ret_ptr entry.retTy ∗
+      place_pts_uninit T env (cachePlace caller_ret_ptr) (.own 1) entry.retTy ∗
+      Extra ∗
+      (∀ ret_val caller_th',
+        ⌜({ stack := callers ++ [caller_fr], state := .Enabled, unwind_payloads := up } :
+          Thread (BasicMem T)).jumpToBlock nb = .ret caller_th'⌝ -∗
+        entry.P ret_val -∗ Extra -∗ place_pts T env (cachePlace caller_ret_ptr) (.own 1) ret_val entry.retTy -∗
+        threadWP env TermPost tid caller_th') ⊢
+      cfg_region_wp env TermPost tid exits
+        { stack := (callers ++ [caller_fr]) ++ [fr0], state := .Enabled, unwind_payloads := up } := by
+  intro exits
+  let K : IProp GF := iprop(∀ ret_val caller_th',
+    ⌜({ stack := callers ++ [caller_fr], state := .Enabled, unwind_payloads := up } :
+      Thread (BasicMem T)).jumpToBlock nb = .ret caller_th'⌝ -∗
+    entry.P ret_val -∗ Extra -∗ place_pts T env (cachePlace caller_ret_ptr) (.own 1) ret_val entry.retTy -∗
+    threadWP env TermPost tid caller_th')
+  let Inv : Thread (BasicMem T) → IProp GF := fun th => iprop(∃ fr : StackFrame (BasicMem T),
+    ⌜th = { stack := (callers ++ [caller_fr]) ++ [fr], state := .Enabled, unwind_payloads := up } ∧
+      fr.func = func ∧ fr.stack_pop_action = .BackToCaller (some nb) ub caller_ret_ptr ∧
+      fr.next_block = cacheBb 2 ∧ fr.next_stmt = 0 ∧ fr.extra = () ∧
+      fr.locals = (SpecMap.mk [(retLocal, ret_ptr)]).insertOnly flagTmpLoc flagTmpPtr⌝ ∗
+    alloc_info (T := T) flagTmpId .Stack flagTmpPtr.addr (Size.fromBytesConst 1) Align.ONE ∗
+    alloc_alive (T := T) flagTmpId .Stack (Size.fromBytesConst 1) (.own 1) ∗
+    place_pts_uninit T env (cachePlace flagTmpPtr) (.own 1) (.Int cacheU8IntTy) ∗
+    frame_ret_pts T env fr ret_ptr entry.retTy ∗
+    place_pts_uninit T env (cachePlace caller_ret_ptr) (.own 1) entry.retTy ∗ Extra ∗ K)
+  iintro ⟨#Hinv, #Hderef, #HprePost, #Hfinfo, Hfalive, Hfuninit, Hret_pts, Hcret, Hextra, Hcont⟩
+  iapply (cfg_region_wp_loop env TermPost tid (cacheBb 2) Inv exits)
+  · imodintro
+    iintro %th %hcur_bb ⟨%fr, ⟨%hth_eq, %hff, %hfspa, %hfbb, %hfstmt, %hfex, %hflocs⟩,
+      #Hfinfo_l, Hfalive, Hfuninit, Hret_pts, Hcret, Hextra, Hcont⟩ HIH
+    subst th
+    let bb2Blk : BasicBlock := ⟨[], .Intrinsic .AtomicCompareExchange
+      [cachePtrExpr lockName, cacheConstU8 0, cacheConstU8 1] (.Local flagTmpLoc) (some (cacheBb 3)), .Regular⟩
+    let bb3Blk : BasicBlock := ⟨[],
+      .Switch (.Load (.Local flagTmpLoc)) (SpecMap.empty.insert 0 preStartBb).2 (cacheBb 2), .Regular⟩
+    have hblk2 : fr.func.blocks.get fr.next_block = some bb2Blk := by
+      rw [hff, hfbb]; exact hwf.hbb2
+    have heq2 : (fr.next_stmt == bb2Blk.statements.len) = true := by rw [hfstmt]; rfl
+    have hfty2 : fr.func.locals.get flagTmpLoc = some (.Int cacheU8IntTy) := by
+      rw [hff]; exact hwf.hloc_flag
+    have hloc2 : fr.locals.get flagTmpLoc = some flagTmpPtr := by
+      rw [hflocs]; exact specMap_get_insertOnly_self _ _ _
+    let th2 : Thread (BasicMem T) :=
+      { stack := (callers ++ [caller_fr]) ++ [fr], state := .Enabled, unwind_payloads := up }
+    let R_s2 : IProp GF := iprop(
+      (∀ th', ⌜th'.curBlock? = some (cacheBb 2)⌝ -∗ Inv th' -∗ cfg_region_wp env TermPost tid exits th') ∗
+      alloc_info (T := T) flagTmpId .Stack flagTmpPtr.addr (Size.fromBytesConst 1) Align.ONE ∗
+      alloc_alive (T := T) flagTmpId .Stack (Size.fromBytesConst 1) (.own 1) ∗
+      frame_ret_pts T env fr ret_ptr entry.retTy ∗
+      place_pts_uninit T env (cachePlace caller_ret_ptr) (.own 1) entry.retTy ∗ Extra ∗ K)
+    let Post_s2 : Value (BasicProvenance Unit) → IProp GF := fun v => iprop(
+      ∃ oldVal : Int, ⌜v = .Int oldVal ∧ (oldVal = 0 ∨ oldVal = 1)⌝ ∗
+        (⌜oldVal = 0⌝ -∗
+          staticInitLockTok T env lockName ∗
+          ▷ ([∗list] e ∈ caches, ∃ f : Int, ⌜f = 0 ∨ f = 1 ∨ f = 2⌝ ∗ cacheEntryLockTok T env e f)))
+    iapply (cfg_region_wp_intrinsic_local hwide env TermPost tid exits (callers ++ [caller_fr]) fr up bb2Blk
+      .AtomicCompareExchange [cachePtrExpr lockName, cacheConstU8 0, cacheConstU8 1]
+      flagTmpLoc flagTmpPtr (.Int cacheU8IntTy) (cacheBb 3)
+      [(.Ptr (lockPtr.widen none), cacheRawPtrTy), (.Int 0, .Int cacheU8IntTy), (.Int 1, .Int cacheU8IntTy)]
+      (staticInitLockInv T N env lockName caches) R_s2 Post_s2
+      hblk2 heq2 rfl hfty2 hloc2 hu8_wf
+      (iwp_evalArgs_ptr_u8_u8_pc (threadWP env TermPost) tid th2 env lockName lockPtr 0 1 hgetL hinbL)
+      (by
+        iintro #Hi
+        ihave Hcas := staticInitLock_tryAcquire (threadWP env TermPost) NoErrPost tid th2 env
+          N lockName caches lockPtr hmax1 hgetL $$ Hi
+        iapply wpi_wand $$ Hcas
+        iintro %r ⟨%oldVal, ⟨%hr, %hold⟩, Htok_l⟩
+        have hrf : r.2 = th2 := congrArg Prod.snd hr
+        have hvr : r.1 = .Int oldVal := congrArg Prod.fst hr
+        isplitr; · ipureintro; exact hrf
+        isplitr; · unfold val_valid; rw [hvr]; ipureintro; exact u8_canRepresent_of_cases (by rcases hold with rfl | rfl <;> simp)
+        iexists oldVal; isplitr; · ipureintro; exact ⟨hvr, hold⟩
+        iexact Htok_l))
+    inext
+    isr Hinv; isl Hfuninit
+    isplitl [HIH Hfalive Hret_pts Hcret Hextra Hcont]
+    · isl HIH; isr Hfinfo_l; isl Hfalive; isl Hret_pts; isl Hcret; isl Hextra; iexact Hcont
+    iintro %v2 ⟨%oldVal, ⟨%hv2, %hold⟩, Htok_later⟩ Hfpts ⟨HIH, #Hfinfo2c, Hfalive, Hret_pts, Hcret, Hextra, Hcont⟩
+    subst v2
+    let fr3 : StackFrame (BasicMem T) := fr.jumpToBlock (cacheBb 3)
+    have hblk3 : fr3.func.blocks.get fr3.next_block = some bb3Blk := by
+      change fr.func.blocks.get (cacheBb 3) = _; rw [hff]; exact hwf.hbb3
+    have heq3 : (fr3.next_stmt == bb3Blk.statements.len) = true := rfl
+    have hfty3 : fr3.func.locals.get flagTmpLoc = some (.Int cacheU8IntTy) := hfty2
+    have hloc3 : fr3.locals.get flagTmpLoc = some flagTmpPtr := hloc2
+    rcases hold with rfl | rfl
+    · -- CAS succeeded (`oldVal = 0`): jump to `preStartBb`
+      let R3 : IProp GF := iprop(
+        staticInitLockTok T env lockName ∗
+        ([∗list] e ∈ caches, ∃ f : Int, ⌜f = 0 ∨ f = 1 ∨ f = 2⌝ ∗ cacheEntryLockTok T env e f) ∗
+        alloc_info (T := T) flagTmpId .Stack flagTmpPtr.addr (Size.fromBytesConst 1) Align.ONE ∗
+        alloc_alive (T := T) flagTmpId .Stack (Size.fromBytesConst 1) (.own 1) ∗
+        frame_ret_pts T env fr3 ret_ptr entry.retTy ∗
+        place_pts_uninit T env (cachePlace caller_ret_ptr) (.own 1) entry.retTy ∗ Extra ∗ K)
+      iapply (cfg_region_wp_switch_u8 env TermPost tid exits (callers ++ [caller_fr]) fr3 up bb3Blk
+        flagTmpLoc flagTmpPtr (SpecMap.empty.insert 0 preStartBb).2 (cacheBb 2) 0
+        hblk3 heq3 rfl hfty3 hloc3 hu8_wf R3)
+      isl Hfpts
+      isplitl [Htok_later Hfalive Hret_pts Hcret Hextra Hcont]
+      · icases Htok_later $$ [] with ⟨HL_tok, Hbundle_later⟩
+        · ipureintro; rfl
+        inext
+        ihave Hret_pts := (frame_ret_pts_congr env fr fr3 ret_ptr entry.retTy rfl rfl) $$ Hret_pts
+        isl HL_tok; isl Hbundle_later; isr Hfinfo2c; isl Hfalive; isl Hret_pts; isl Hcret; isl Hextra; iexact Hcont
+      inext
+      iintro ⟨Hfpts, HL_tok, Hbundle, #Hfinfo3, Hfalive, Hret_pts, Hcret, Hextra, Hcont⟩
+      ihave Hfuninit3 := (place_pts_to_uninit (GF := GF) T env _ (.own 1) (.Int 0) (.Int cacheU8IntTy)) $$ Hfpts
+      have hsw0 : ((SpecMap.empty.insert (0 : Int) preStartBb).2.get 0).getD (cacheBb 2) = preStartBb := by
+        change Option.getD (((SpecMap.mk ([] : List (Int × BbName))).insertOnly 0 preStartBb).get 0) (cacheBb 2) = _
+        rw [specMap_get_insertOnly_self]; rfl
+      rw [hsw0]
+      let fr_pre : StackFrame (BasicMem T) := fr3.jumpToBlock preStartBb
+      have hth_pre :
+          ({ stack := (callers ++ [caller_fr]) ++ [fr_pre], state := .Enabled, unwind_payloads := up } :
+            Thread (BasicMem T)) =
+          { stack := callers ++ [caller_fr, fr_pre], state := .Enabled, unwind_payloads := up } := by simp
+      rw [hth_pre]
+      let exits_pre : BbName → Thread (BasicMem T) → IProp GF := fun bb th' => iprop(
+        ⌜bb = pubStartBb⌝ ∗
+        (∃ fr',
+          ⌜th' = { stack := callers ++ [caller_fr, fr'], state := .Enabled, unwind_payloads := up } ∧
+            fr'.func = func ∧
+            fr'.stack_pop_action = .BackToCaller (some nb) ub caller_ret_ptr ∧
+            fr'.next_block = pubStartBb ∧ fr'.next_stmt = 0 ∧ fr'.extra = () ∧
+            fr'.locals = (SpecMap.mk [(retLocal, ret_ptr)]).insertOnly flagTmpLoc flagTmpPtr⌝ ∗
+          staticInitLockTok T env lockName ∗
+          ([∗list] e ∈ pubEntries, cacheEntryReadyToPublish T env e) ∗
+          ([∗list] e ∈ otherCaches, ∃ f : Int, ⌜f = 0 ∨ f = 1 ∨ f = 2⌝ ∗ cacheEntryLockTok T env e f) ∗
+          place_pts_uninit T env (cachePlace flagTmpPtr) (.own 1) (.Int cacheU8IntTy) ∗
+          frame_ret_pts T env fr' ret_ptr entry.retTy ∗ Extra))
+      iapply (cfg_region_wp_seq env TermPost tid exits_pre exits
+        { stack := callers ++ [caller_fr, fr_pre], state := .Enabled, unwind_payloads := up })
+      isplitl [HL_tok Hbundle Hfuninit3 Hret_pts Hextra]
+      · ieval (unfold promotedCacheOuterPrePost_extra) at HprePost
+        ihave Hret_pts := (frame_ret_pts_congr env fr3 fr_pre ret_ptr entry.retTy rfl rfl) $$ Hret_pts
+        iapply HprePost $$ %tid %exits_pre %callers %caller_fr %fr_pre %nb %ub %caller_ret_ptr %ret_ptr %flagTmpPtr %up
+          [] [Hinv] [HL_tok] [Hbundle] [Hfuninit3] [Hret_pts] [Hextra]
+        · ipureintro; exact ⟨hff, hfspa, rfl, rfl, hfex, hflocs⟩
+        · iexact Hinv
+        · iexact HL_tok
+        · iexact Hbundle
+        · iexact Hfuninit3
+        · iexact Hret_pts
+        · iexact Hextra
+        · iintro %fr' ⟨⟨%h1, %h2, %h3, %h4, %h5, %h6⟩, HL', Hpub', Hoth', Hfun', Hret', Hextra'⟩
+          isplitr; · ipureintro; rfl
+          iexists fr'; isplitr; (· ipureintro; exact ⟨rfl, h1, h2, h3, h4, h5, h6⟩)
+          isl HL'; isl Hpub'; isl Hoth'; isl Hfun'; isl Hret'; iexact Hextra'
+      · iintro %bb %th_pub %_ ⟨%hbb_pub, %fr', ⟨%hth_pub, %h1, %h2, %h3, %h4, %h5, %h6⟩,
+          HL', Hpub', Hoth', Hfun', Hret', Hextra'⟩
+        subst th_pub
+        iapply (promotedCache_pub_to_slowRetBb_extra hwide env TermPost tid callers caller_fr fr' nb ub
+          caller_ret_ptr ret_ptr lockPtr flagTmpPtr up N func lockName caches pubEntries otherCaches entry
+          flagTmpId (Size.fromBytesConst 1) Align.ONE retLocal flagTmpLoc unitTmpLoc
+          preStartBb pubStartBb unlockBb Extra hwf hmem_pub hperm_caches hret_wf hunit_wf hval0 hmax1
+          hgetL hinbL (u8_layout?_pc T) hprov_flag h1 h2 h3 h4 h6)
+        isr Hinv; isr Hderef; isl HL'; isl Hpub'; isl Hoth'
+        isr Hfinfo3; isl Hfalive; isl Hfun'; isl Hret'; isl Hcret; isl Hextra'; iexact Hcont
+    · -- CAS failed (`oldVal = 1`): loop back to `bb2`
+      let R3 : IProp GF := iprop(
+        (∀ th', ⌜th'.curBlock? = some (cacheBb 2)⌝ -∗ Inv th' -∗ cfg_region_wp env TermPost tid exits th') ∗
+        alloc_info (T := T) flagTmpId .Stack flagTmpPtr.addr (Size.fromBytesConst 1) Align.ONE ∗
+        alloc_alive (T := T) flagTmpId .Stack (Size.fromBytesConst 1) (.own 1) ∗
+        frame_ret_pts T env fr3 ret_ptr entry.retTy ∗
+        place_pts_uninit T env (cachePlace caller_ret_ptr) (.own 1) entry.retTy ∗ Extra ∗ K)
+      iapply (cfg_region_wp_switch_u8 env TermPost tid exits (callers ++ [caller_fr]) fr3 up bb3Blk
+        flagTmpLoc flagTmpPtr (SpecMap.empty.insert 0 preStartBb).2 (cacheBb 2) 1
+        hblk3 heq3 rfl hfty3 hloc3 hu8_wf R3)
+      isl Hfpts
+      isplitl [HIH Hfalive Hret_pts Hcret Hextra Hcont]
+      · inext
+        ihave Hret_pts := (frame_ret_pts_congr env fr fr3 ret_ptr entry.retTy rfl rfl) $$ Hret_pts
+        isl HIH; isr Hfinfo2c; isl Hfalive; isl Hret_pts; isl Hcret; isl Hextra; iexact Hcont
+      inext
+      iintro ⟨Hfpts, HIH, #Hfinfo3, Hfalive, Hret_pts, Hcret, Hextra, Hcont⟩
+      ihave Hfuninit3 := (place_pts_to_uninit (GF := GF) T env _ (.own 1) (.Int 1) (.Int cacheU8IntTy)) $$ Hfpts
+      have hsw1 : ((SpecMap.empty.insert (0 : Int) preStartBb).2.get 1).getD (cacheBb 2) = cacheBb 2 := by
+        change Option.getD (((SpecMap.mk ([] : List (Int × BbName))).insertOnly 0 preStartBb).get 1) (cacheBb 2) = _
+        rw [specMap_get_insertOnly_ne _ (by decide)]; rfl
+      rw [hsw1]
+      let fr_loop : StackFrame (BasicMem T) := fr3.jumpToBlock (cacheBb 2)
+      iapply HIH
+      · ipureintro; exact Thread.curBlock?_append_singleton _ _ _ _
+      · iexists fr_loop
+        isplitr; · ipureintro; exact ⟨rfl, hff, hfspa, rfl, rfl, hfex, hflocs⟩
+        ihave Hret_pts := (frame_ret_pts_congr env fr3 fr_loop ret_ptr entry.retTy rfl rfl) $$ Hret_pts
+        pc_frame
+  · ipureintro
+    rw [← hfr_bb]
+    exact Thread.curBlock?_append_singleton _ _ _ _
+  · iexists fr0
+    isplitr; · ipureintro; exact ⟨rfl, hfr_func, hfr_spa, hfr_bb, hfr_stmt, hfr_extra, hfr_locs⟩
+    isr Hfinfo; isl Hfalive; isl Hfuninit; isl Hret_pts; isl Hcret; isl Hextra; iexact Hcont
 
 private theorem promotedCache_spinlock {T : Type} [Target T] (hwide : Target.WidePtrWf T)
     {hlc : HasLC} {GF : BundledGFunctors}
@@ -1663,201 +1996,41 @@ private theorem promotedCache_spinlock {T : Type} [Target T] (hwide : Target.Wid
       cfg_region_wp env TermPost tid exits
         { stack := (callers ++ [caller_fr]) ++ [fr0], state := .Enabled, unwind_payloads := up } := by
   intro exits
-  let K : IProp GF := iprop(∀ ret_val caller_th',
-    ⌜({ stack := callers ++ [caller_fr], state := .Enabled, unwind_payloads := up } :
-      Thread (BasicMem T)).jumpToBlock nb = .ret caller_th'⌝ -∗
-    entry.P ret_val -∗ place_pts T env (cachePlace caller_ret_ptr) (.own 1) ret_val entry.retTy -∗
-    threadWP env TermPost tid caller_th')
-  let Inv : Thread (BasicMem T) → IProp GF := fun th => iprop(∃ fr : StackFrame (BasicMem T),
-    ⌜th = { stack := (callers ++ [caller_fr]) ++ [fr], state := .Enabled, unwind_payloads := up } ∧
-      fr.func = func ∧ fr.stack_pop_action = .BackToCaller (some nb) ub caller_ret_ptr ∧
-      fr.next_block = cacheBb 2 ∧ fr.next_stmt = 0 ∧ fr.extra = () ∧
-      fr.locals = (SpecMap.mk [(retLocal, ret_ptr)]).insertOnly flagTmpLoc flagTmpPtr⌝ ∗
-    alloc_info (T := T) flagTmpId .Stack flagTmpPtr.addr (Size.fromBytesConst 1) Align.ONE ∗
-    alloc_alive (T := T) flagTmpId .Stack (Size.fromBytesConst 1) (.own 1) ∗
-    place_pts_uninit T env (cachePlace flagTmpPtr) (.own 1) (.Int cacheU8IntTy) ∗
-    frame_ret_pts T env fr ret_ptr entry.retTy ∗
-    place_pts_uninit T env (cachePlace caller_ret_ptr) (.own 1) entry.retTy ∗ K)
   iintro ⟨#Hinv, #Hderef, #HprePost, #Hfinfo, Hfalive, Hfuninit, Hret_pts, Hcret, Hcont⟩
-  iapply (cfg_region_wp_loop env TermPost tid (cacheBb 2) Inv exits)
-  · imodintro
-    iintro %th %hcur_bb ⟨%fr, ⟨%hth_eq, %hff, %hfspa, %hfbb, %hfstmt, %hfex, %hflocs⟩,
-      #Hfinfo_l, Hfalive, Hfuninit, Hret_pts, Hcret, Hcont⟩ HIH
-    subst th
-    let bb2Blk : BasicBlock := ⟨[], .Intrinsic .AtomicCompareExchange
-      [cachePtrExpr lockName, cacheConstU8 0, cacheConstU8 1] (.Local flagTmpLoc) (some (cacheBb 3)), .Regular⟩
-    let bb3Blk : BasicBlock := ⟨[],
-      .Switch (.Load (.Local flagTmpLoc)) (SpecMap.empty.insert 0 preStartBb).2 (cacheBb 2), .Regular⟩
-    have hblk2 : fr.func.blocks.get fr.next_block = some bb2Blk := by
-      rw [hff, hfbb]; exact hwf.hbb2
-    have heq2 : (fr.next_stmt == bb2Blk.statements.len) = true := by rw [hfstmt]; rfl
-    have hfty2 : fr.func.locals.get flagTmpLoc = some (.Int cacheU8IntTy) := by
-      rw [hff]; exact hwf.hloc_flag
-    have hloc2 : fr.locals.get flagTmpLoc = some flagTmpPtr := by
-      rw [hflocs]; exact specMap_get_insertOnly_self _ _ _
-    let th2 : Thread (BasicMem T) :=
-      { stack := (callers ++ [caller_fr]) ++ [fr], state := .Enabled, unwind_payloads := up }
-    let R_s2 : IProp GF := iprop(
-      (∀ th', ⌜th'.curBlock? = some (cacheBb 2)⌝ -∗ Inv th' -∗ cfg_region_wp env TermPost tid exits th') ∗
-      alloc_info (T := T) flagTmpId .Stack flagTmpPtr.addr (Size.fromBytesConst 1) Align.ONE ∗
-      alloc_alive (T := T) flagTmpId .Stack (Size.fromBytesConst 1) (.own 1) ∗
-      frame_ret_pts T env fr ret_ptr entry.retTy ∗
-      place_pts_uninit T env (cachePlace caller_ret_ptr) (.own 1) entry.retTy ∗ K)
-    let Post_s2 : Value (BasicProvenance Unit) → IProp GF := fun v => iprop(
-      ∃ oldVal : Int, ⌜v = .Int oldVal ∧ (oldVal = 0 ∨ oldVal = 1)⌝ ∗
-        (⌜oldVal = 0⌝ -∗
-          staticInitLockTok T env lockName ∗
-          ▷ ([∗list] e ∈ caches, ∃ f : Int, ⌜f = 0 ∨ f = 1 ∨ f = 2⌝ ∗ cacheEntryLockTok T env e f)))
-    iapply (cfg_region_wp_intrinsic_local hwide env TermPost tid exits (callers ++ [caller_fr]) fr up bb2Blk
-      .AtomicCompareExchange [cachePtrExpr lockName, cacheConstU8 0, cacheConstU8 1]
-      flagTmpLoc flagTmpPtr (.Int cacheU8IntTy) (cacheBb 3)
-      [(.Ptr (lockPtr.widen none), cacheRawPtrTy), (.Int 0, .Int cacheU8IntTy), (.Int 1, .Int cacheU8IntTy)]
-      (staticInitLockInv T N env lockName caches) R_s2 Post_s2
-      hblk2 heq2 rfl hfty2 hloc2 hu8_wf
-      (iwp_evalArgs_ptr_u8_u8_pc (threadWP env TermPost) tid th2 env lockName lockPtr 0 1 hgetL hinbL)
-      (by
-        iintro #Hi
-        ihave Hcas := staticInitLock_tryAcquire (threadWP env TermPost) NoErrPost tid th2 env
-          N lockName caches lockPtr hmax1 hgetL $$ Hi
-        iapply wpi_wand $$ Hcas
-        iintro %r ⟨%oldVal, ⟨%hr, %hold⟩, Htok_l⟩
-        have hrf : r.2 = th2 := congrArg Prod.snd hr
-        have hvr : r.1 = .Int oldVal := congrArg Prod.fst hr
-        isplitr; · ipureintro; exact hrf
-        isplitr; · unfold val_valid; rw [hvr]; ipureintro; exact u8_canRepresent_of_cases (by rcases hold with rfl | rfl <;> simp)
-        iexists oldVal; isplitr; · ipureintro; exact ⟨hvr, hold⟩
-        iexact Htok_l))
-    inext
-    isr Hinv; isl Hfuninit
-    isplitl [HIH Hfalive Hret_pts Hcret Hcont]
-    · isl HIH; isr Hfinfo_l; isl Hfalive; isl Hret_pts; isl Hcret; iexact Hcont
-    iintro %v2 ⟨%oldVal, ⟨%hv2, %hold⟩, Htok_later⟩ Hfpts ⟨HIH, #Hfinfo2c, Hfalive, Hret_pts, Hcret, Hcont⟩
-    subst v2
-    let fr3 : StackFrame (BasicMem T) := fr.jumpToBlock (cacheBb 3)
-    have hblk3 : fr3.func.blocks.get fr3.next_block = some bb3Blk := by
-      change fr.func.blocks.get (cacheBb 3) = _; rw [hff]; exact hwf.hbb3
-    have heq3 : (fr3.next_stmt == bb3Blk.statements.len) = true := rfl
-    have hfty3 : fr3.func.locals.get flagTmpLoc = some (.Int cacheU8IntTy) := hfty2
-    have hloc3 : fr3.locals.get flagTmpLoc = some flagTmpPtr := hloc2
-    rcases hold with rfl | rfl
-    · -- CAS succeeded (`oldVal = 0`): jump to `preStartBb`
-      let R3 : IProp GF := iprop(
-        staticInitLockTok T env lockName ∗
-        ([∗list] e ∈ caches, ∃ f : Int, ⌜f = 0 ∨ f = 1 ∨ f = 2⌝ ∗ cacheEntryLockTok T env e f) ∗
-        alloc_info (T := T) flagTmpId .Stack flagTmpPtr.addr (Size.fromBytesConst 1) Align.ONE ∗
-        alloc_alive (T := T) flagTmpId .Stack (Size.fromBytesConst 1) (.own 1) ∗
-        frame_ret_pts T env fr3 ret_ptr entry.retTy ∗
-        place_pts_uninit T env (cachePlace caller_ret_ptr) (.own 1) entry.retTy ∗ K)
-      iapply (cfg_region_wp_switch_u8 env TermPost tid exits (callers ++ [caller_fr]) fr3 up bb3Blk
-        flagTmpLoc flagTmpPtr (SpecMap.empty.insert 0 preStartBb).2 (cacheBb 2) 0
-        hblk3 heq3 rfl hfty3 hloc3 hu8_wf R3)
-      isl Hfpts
-      isplitl [Htok_later Hfalive Hret_pts Hcret Hcont]
-      · icases Htok_later $$ [] with ⟨HL_tok, Hbundle_later⟩
-        · ipureintro; rfl
-        inext
-        ihave Hret_pts := (frame_ret_pts_congr env fr fr3 ret_ptr entry.retTy rfl rfl) $$ Hret_pts
-        isl HL_tok; isl Hbundle_later; isr Hfinfo2c; isl Hfalive; isl Hret_pts; isl Hcret; iexact Hcont
-      inext
-      iintro ⟨Hfpts, HL_tok, Hbundle, #Hfinfo3, Hfalive, Hret_pts, Hcret, Hcont⟩
-      ihave Hfuninit3 := (place_pts_to_uninit (GF := GF) T env _ (.own 1) (.Int 0) (.Int cacheU8IntTy)) $$ Hfpts
-      have hsw0 : ((SpecMap.empty.insert (0 : Int) preStartBb).2.get 0).getD (cacheBb 2) = preStartBb := by
-        change Option.getD (((SpecMap.mk ([] : List (Int × BbName))).insertOnly 0 preStartBb).get 0) (cacheBb 2) = _
-        rw [specMap_get_insertOnly_self]; rfl
-      rw [hsw0]
-      let fr_pre : StackFrame (BasicMem T) := fr3.jumpToBlock preStartBb
-      have hth_pre :
-          ({ stack := (callers ++ [caller_fr]) ++ [fr_pre], state := .Enabled, unwind_payloads := up } :
-            Thread (BasicMem T)) =
-          { stack := callers ++ [caller_fr, fr_pre], state := .Enabled, unwind_payloads := up } := by simp
-      rw [hth_pre]
-      let exits_pre : BbName → Thread (BasicMem T) → IProp GF := fun bb th' => iprop(
-        ⌜bb = pubStartBb⌝ ∗
-        (∃ fr',
-          ⌜th' = { stack := callers ++ [caller_fr, fr'], state := .Enabled, unwind_payloads := up } ∧
-            fr'.func = func ∧
-            fr'.stack_pop_action = .BackToCaller (some nb) ub caller_ret_ptr ∧
-            fr'.next_block = pubStartBb ∧ fr'.next_stmt = 0 ∧ fr'.extra = () ∧
-            fr'.locals = (SpecMap.mk [(retLocal, ret_ptr)]).insertOnly flagTmpLoc flagTmpPtr⌝ ∗
-          staticInitLockTok T env lockName ∗
-          ([∗list] e ∈ pubEntries, cacheEntryReadyToPublish T env e) ∗
-          ([∗list] e ∈ otherCaches, ∃ f : Int, ⌜f = 0 ∨ f = 1 ∨ f = 2⌝ ∗ cacheEntryLockTok T env e f) ∗
-          place_pts_uninit T env (cachePlace flagTmpPtr) (.own 1) (.Int cacheU8IntTy) ∗
-          frame_ret_pts T env fr' ret_ptr entry.retTy))
-      iapply (cfg_region_wp_seq env TermPost tid exits_pre exits
-        { stack := callers ++ [caller_fr, fr_pre], state := .Enabled, unwind_payloads := up })
-      isplitl [HL_tok Hbundle Hfuninit3 Hret_pts]
-      · ieval (unfold promotedCacheOuterPrePost) at HprePost
-        ihave Hret_pts := (frame_ret_pts_congr env fr3 fr_pre ret_ptr entry.retTy rfl rfl) $$ Hret_pts
-        iapply HprePost $$ %tid %exits_pre %callers %caller_fr %fr_pre %nb %ub %caller_ret_ptr %ret_ptr %flagTmpPtr %up
-          [] [Hinv] [HL_tok] [Hbundle] [Hfuninit3] [Hret_pts]
-        · ipureintro; exact ⟨hff, hfspa, rfl, rfl, hfex, hflocs⟩
-        · iexact Hinv
-        · iexact HL_tok
-        · iexact Hbundle
-        · iexact Hfuninit3
-        · iexact Hret_pts
-        · iintro %fr' ⟨⟨%h1, %h2, %h3, %h4, %h5, %h6⟩, HL', Hpub', Hoth', Hfun', Hret'⟩
-          isplitr; · ipureintro; rfl
-          iexists fr'; isplitr; (· ipureintro; exact ⟨rfl, h1, h2, h3, h4, h5, h6⟩)
-          isl HL'; isl Hpub'; isl Hoth'; isl Hfun'; iexact Hret'
-      · iintro %bb %th_pub %_ ⟨%hbb_pub, %fr', ⟨%hth_pub, %h1, %h2, %h3, %h4, %h5, %h6⟩,
-          HL', Hpub', Hoth', Hfun', Hret'⟩
-        subst th_pub
-        iapply (promotedCache_pub_to_slowRetBb hwide env TermPost tid callers caller_fr fr' nb ub
-          caller_ret_ptr ret_ptr lockPtr flagTmpPtr up N func lockName caches pubEntries otherCaches entry
-          flagTmpId (Size.fromBytesConst 1) Align.ONE retLocal flagTmpLoc unitTmpLoc
-          preStartBb pubStartBb unlockBb hwf hmem_pub hperm_caches hret_wf hunit_wf hval0 hmax1
-          hgetL hinbL (u8_layout?_pc T) hprov_flag h1 h2 h3 h4 h6)
-        isr Hinv; isr Hderef; isl HL'; isl Hpub'; isl Hoth'
-        isr Hfinfo3; isl Hfalive; isl Hfun'; isl Hret'; isl Hcret; iexact Hcont
-    · -- CAS failed (`oldVal = 1`): loop back to `bb2`
-      let R3 : IProp GF := iprop(
-        (∀ th', ⌜th'.curBlock? = some (cacheBb 2)⌝ -∗ Inv th' -∗ cfg_region_wp env TermPost tid exits th') ∗
-        alloc_info (T := T) flagTmpId .Stack flagTmpPtr.addr (Size.fromBytesConst 1) Align.ONE ∗
-        alloc_alive (T := T) flagTmpId .Stack (Size.fromBytesConst 1) (.own 1) ∗
-        frame_ret_pts T env fr3 ret_ptr entry.retTy ∗
-        place_pts_uninit T env (cachePlace caller_ret_ptr) (.own 1) entry.retTy ∗ K)
-      iapply (cfg_region_wp_switch_u8 env TermPost tid exits (callers ++ [caller_fr]) fr3 up bb3Blk
-        flagTmpLoc flagTmpPtr (SpecMap.empty.insert 0 preStartBb).2 (cacheBb 2) 1
-        hblk3 heq3 rfl hfty3 hloc3 hu8_wf R3)
-      isl Hfpts
-      isplitl [HIH Hfalive Hret_pts Hcret Hcont]
-      · inext
-        ihave Hret_pts := (frame_ret_pts_congr env fr fr3 ret_ptr entry.retTy rfl rfl) $$ Hret_pts
-        isl HIH; isr Hfinfo2c; isl Hfalive; isl Hret_pts; isl Hcret; iexact Hcont
-      inext
-      iintro ⟨Hfpts, HIH, #Hfinfo3, Hfalive, Hret_pts, Hcret, Hcont⟩
-      ihave Hfuninit3 := (place_pts_to_uninit (GF := GF) T env _ (.own 1) (.Int 1) (.Int cacheU8IntTy)) $$ Hfpts
-      have hsw1 : ((SpecMap.empty.insert (0 : Int) preStartBb).2.get 1).getD (cacheBb 2) = cacheBb 2 := by
-        change Option.getD (((SpecMap.mk ([] : List (Int × BbName))).insertOnly 0 preStartBb).get 1) (cacheBb 2) = _
-        rw [specMap_get_insertOnly_ne _ (by decide)]; rfl
-      rw [hsw1]
-      let fr_loop : StackFrame (BasicMem T) := fr3.jumpToBlock (cacheBb 2)
-      iapply HIH
-      · ipureintro; exact Thread.curBlock?_append_singleton _ _ _ _
-      · iexists fr_loop
-        isplitr; · ipureintro; exact ⟨rfl, hff, hfspa, rfl, rfl, hfex, hflocs⟩
-        ihave Hret_pts := (frame_ret_pts_congr env fr3 fr_loop ret_ptr entry.retTy rfl rfl) $$ Hret_pts
-        pc_frame
-  · ipureintro
-    rw [← hfr_bb]
-    exact Thread.curBlock?_append_singleton _ _ _ _
-  · iexists fr0
-    isplitr; · ipureintro; exact ⟨rfl, hfr_func, hfr_spa, hfr_bb, hfr_stmt, hfr_extra, hfr_locs⟩
-    isr Hfinfo; isl Hfalive; isl Hfuninit; isl Hret_pts; isl Hcret; iexact Hcont
+  iapply (promotedCache_spinlock_extra hwide env TermPost tid callers caller_fr fr0 nb ub
+    caller_ret_ptr ret_ptr lockPtr flagTmpPtr up N func lockName caches pubEntries otherCaches entry
+    flagTmpId retLocal flagTmpLoc unitTmpLoc preStartBb pubStartBb unlockBb emp
+    hwf hmem_pub hperm_caches hret_wf hu8_wf hunit_wf hval0 hmax1 hgetL hinbL hprov_flag
+    hfr_func hfr_spa hfr_bb hfr_stmt hfr_extra hfr_locs)
+  isr Hinv; isr Hderef
+  isplitr
+  · unfold promotedCacheOuterPrePost_extra
+    ieval (unfold promotedCacheOuterPrePost) at HprePost
+    imodintro
+    iintro %t %ex %cs %cfr %fr %nb' %ub' %crp %rp %fp %up' %hp #Hi HL Hb Hf Hr _ HK
+    iapply HprePost $$ %t %ex %cs %cfr %fr %nb' %ub' %crp %rp %fp %up'
+      [] [Hi] [HL] [Hb] [Hf] [Hr]
+    · ipureintro; exact hp
+    · iexact Hi
+    · iexact HL
+    · iexact Hb
+    · iexact Hf
+    · iexact Hr
+    · iintro %fr' ⟨%hp', HL', Hpub', Hoth', Hfun', Hret'⟩
+      iapply HK; isplitr; (· ipureintro; exact hp'); isl HL'; isl Hpub'; isl Hoth'; isl Hfun'; isl Hret'; itrivial
+  isr Hfinfo; isl Hfalive; isl Hfuninit; isl Hret_pts; isl Hcret
+  isplitr; · itrivial
+  iintro %rv %cth %hj HP _ Hcr
+  iapply Hcont $$ [] HP Hcr; ipureintro; exact hj
 
-/-- Multi-cache `fn_spec` for a `ConstOrPromoted` outer wrapper (`constOuterHeaderBlks` in
-`LLBC/Poly/MonoSpecialSound.lean` + `appendPublishAndUnlock pubFlags` in
-`MiniRust/Poly/Monomorphize.lean`), supporting arbitrary `preStartBb .. pubStartBb`
-initialization chains (`hPrePost`) and Iris-level persistent premises (`□ (...)`). -/
-theorem fn_spec_promotedCacheOuter {T : Type} [Target T] (hwide : Target.WidePtrWf T)
+private theorem fn_spec_promotedCacheOuter_extra {T : Type} [Target T] (hwide : Target.WidePtrWf T)
     {hlc : HasLC} {GF : BundledGFunctors}
     [InvGS_gen hlc GF] [BasicMemGS T GF] [OutputGS GF] [ThreadStatusGS GF] [ParLockGS GF]
     (env : GlobalEnv (BasicMem T)) (TermPost : TerminationInfo → IProp GF)
     (N : Namespace) (func : Function) (lockName : GlobalName)
     (caches pubEntries otherCaches : List (PromotedCacheEntry GF)) (entry : PromotedCacheEntry GF)
     (retLocal flagTmpLoc unitTmpLoc : LocalName) (preStartBb pubStartBb unlockBb : BbName)
+    (Extra : IProp GF)
     (hwf : PromotedCacheOuterWf func lockName entry.flagName entry.retBufName entry.retTy
       retLocal flagTmpLoc unitTmpLoc preStartBb pubStartBb unlockBb (pubEntries.map (·.flagName)))
     (hmem_pub : entry ∈ pubEntries) (hperm_caches : caches.Perm (pubEntries ++ otherCaches))
@@ -1866,9 +2039,10 @@ theorem fn_spec_promotedCacheOuter {T : Type} [Target T] (hwide : Target.WidePtr
     (hmax1 : ¬ (Size.fromBytesConst 1 > Target.maxAtomicSize T)) :
     staticInitLockInv T N env lockName caches ∗
       cacheCheckDerefProp T env TermPost entry.retTy entry.P ∗
-      promotedCacheOuterPrePost T env TermPost N func lockName caches pubEntries otherCaches
-        entry retLocal flagTmpLoc preStartBb pubStartBb ⊢
-      fn_spec env TermPost func (fun args => iprop(⌜args = []⌝)) entry.P := by
+      promotedCacheOuterPrePost_extra T env TermPost N func lockName caches pubEntries otherCaches
+        entry retLocal flagTmpLoc preStartBb pubStartBb Extra ⊢
+      fn_spec env TermPost func (fun args => iprop(⌜args = []⌝ ∗ Extra))
+        (fun ret_val => iprop(entry.P ret_val ∗ Extra)) := by
   iintro ⟨#Hinv, #Hderef, #HprePost⟩
   have hmem_caches : entry ∈ caches :=
     hperm_caches.mem_iff.mpr (List.mem_append.mpr (Or.inl hmem_pub))
@@ -1881,7 +2055,7 @@ theorem fn_spec_promotedCacheOuter {T : Type} [Target T] (hwide : Target.WidePtr
   iintro %tid %callers %caller_fr %nb %ub %caller_ret_ptr %st %up
   iintro %callee_fr %ret_ptr %arg_ptrs %args %callee_ret_ty
   iintro ⟨%hst, %hfty_ret, %hfr_func, %hfr_spa, %hfr_bb, %hfr_stmt, %hfr_extra, %hperm, %hlen1, %hlen2⟩
-  iintro %_ Hret_pts _ Hcret Hcont
+  iintro ⟨%_, Hextra⟩ Hret_pts _ Hcret Hcont
   subst st
   rw [hwf.hargs] at hlen1 hperm
   simp only [List.length_nil] at hlen1 hlen2
@@ -1905,7 +2079,7 @@ theorem fn_spec_promotedCacheOuter {T : Type} [Target T] (hwide : Target.WidePtr
   let exits : BbName → Thread (BasicMem T) → IProp GF := fun _ _ => iprop(⌜False⌝)
   iapply (cfg_region_wp_adequacy env TermPost tid exits
     { stack := callers ++ [caller_fr, callee_fr], state := .Enabled, unwind_payloads := up })
-  isplitl [Hret_pts Hcret Hcont]
+  isplitl [Hextra Hret_pts Hcret Hcont]
   {
   rw [show (callers ++ [caller_fr, callee_fr] : SpecList (StackFrame (BasicMem T))) =
       (callers ++ [caller_fr]) ++ [callee_fr] by simp]
@@ -1950,8 +2124,18 @@ theorem fn_spec_promotedCacheOuter {T : Type} [Target T] (hwide : Target.WidePtr
   let K : IProp GF := iprop(∀ ret_val caller_th',
     ⌜({ stack := callers ++ [caller_fr], state := .Enabled, unwind_payloads := up } :
       Thread (BasicMem T)).jumpToBlock nb = .ret caller_th'⌝ -∗
-    entry.P ret_val -∗ place_pts T env (cachePlace caller_ret_ptr) (.own 1) ret_val entry.retTy -∗
+    entry.P ret_val -∗ Extra -∗ place_pts T env (cachePlace caller_ret_ptr) (.own 1) ret_val entry.retTy -∗
     threadWP env TermPost tid caller_th')
+  have hK : (∀ ret_val caller_th',
+      ⌜({ stack := callers ++ [caller_fr], state := .Enabled, unwind_payloads := up } :
+        Thread (BasicMem T)).jumpToBlock nb = .ret caller_th'⌝ -∗
+      entry.P ret_val ∗ Extra -∗ place_pts T env (cachePlace caller_ret_ptr) (.own 1) ret_val entry.retTy -∗
+      threadWP env TermPost tid caller_th') ⊢ K := by
+    iintro Hc %rv %cth %hj HP Hex Hcr
+    iapply Hc $$ [] [HP Hex] Hcr
+    · ipureintro; exact hj
+    · isl HP; iexact Hex
+  ihave Hcont' := hK $$ Hcont
   have hret_loc01 : callee_fr.locals.get callee_fr.func.ret = fr01.locals.get fr01.func.ret := by
     change callee_fr.locals.get callee_fr.func.ret =
       ((SpecMap.mk [(retLocal, ret_ptr)]).insertOnly flagTmpLoc flagTmpPtr).get callee_fr.func.ret
@@ -1960,7 +2144,7 @@ theorem fn_spec_promotedCacheOuter {T : Type} [Target T] (hwide : Target.WidePtr
     alloc_info (T := T) flagTmpId .Stack flagTmpPtr.addr (Size.fromBytesConst 1) Align.ONE ∗
     alloc_alive (T := T) flagTmpId .Stack (Size.fromBytesConst 1) (.own 1) ∗
     frame_ret_pts T env fr01 ret_ptr entry.retTy ∗
-    place_pts_uninit T env (cachePlace caller_ret_ptr) (.own 1) entry.retTy ∗ K)
+    place_pts_uninit T env (cachePlace caller_ret_ptr) (.own 1) entry.retTy ∗ Extra ∗ K)
   let Post01 : Value (BasicProvenance Unit) → IProp GF := fun v => iprop(
     ∃ f0 : Int, ⌜v = .Int f0 ∧ (f0 = 0 ∨ f0 = 1 ∨ f0 = 2)⌝ ∗
       (⌜f0 = 2⌝ -∗ ∃ retBufPtr' v0,
@@ -1994,8 +2178,8 @@ theorem fn_spec_promotedCacheOuter {T : Type} [Target T] (hwide : Target.WidePtr
   inext
   ihave Hret_pts := (frame_ret_pts_congr env callee_fr fr01 ret_ptr entry.retTy rfl hret_loc01) $$ Hret_pts
   isr Hinv; isl Hfuninit
-  isplitl [Hfalive Hret_pts Hcret Hcont]; · dsimp only [R01]; pc_frame
-  iintro %v0 ⟨%f0, ⟨%hv0_eq, %hf0_cases⟩, Hpub0⟩ Hfpts ⟨#Hfinfo3, Hfalive, Hret_pts, Hcret, Hcont⟩
+  isplitl [Hfalive Hret_pts Hcret Hextra Hcont']; · dsimp only [R01]; pc_frame
+  iintro %v0 ⟨%f0, ⟨%hv0_eq, %hf0_cases⟩, Hpub0⟩ Hfpts ⟨#Hfinfo3, Hfalive, Hret_pts, Hcret, Hextra, Hcont'⟩
   subst v0
   let fr1 : StackFrame (BasicMem T) := fr01.jumpToBlock (cacheBb 1)
   have hblk1 : fr1.func.blocks.get fr1.next_block = some bb1Blk := by
@@ -2009,23 +2193,23 @@ theorem fn_spec_promotedCacheOuter {T : Type} [Target T] (hwide : Target.WidePtr
       alloc_info (T := T) flagTmpId .Stack flagTmpPtr.addr (Size.fromBytesConst 1) Align.ONE ∗
       alloc_alive (T := T) flagTmpId .Stack (Size.fromBytesConst 1) (.own 1) ∗
       frame_ret_pts T env fr1 ret_ptr entry.retTy ∗
-      place_pts_uninit T env (cachePlace caller_ret_ptr) (.own 1) entry.retTy ∗ K)
+      place_pts_uninit T env (cachePlace caller_ret_ptr) (.own 1) entry.retTy ∗ Extra ∗ K)
     iapply (cfg_region_wp_switch_u8 env TermPost tid exits (callers ++ [caller_fr]) fr1 up bb1Blk
       flagTmpLoc flagTmpPtr (SpecMap.empty.insert 2 (cacheBb 4)).2 (cacheBb 2) f0 hblk1 heq1 rfl hfty1 hloc1 hu8_wf R1)
     isl Hfpts
-    isplitl [Hfalive Hret_pts Hcret Hcont]
+    isplitl [Hfalive Hret_pts Hcret Hextra Hcont']
     · inext; ihave Hret_pts := (frame_ret_pts_congr env fr01 fr1 ret_ptr entry.retTy rfl rfl) $$ Hret_pts; pc_frame
     inext
-    iintro ⟨Hfpts, #Hfinfo4, Hfalive, Hret_pts, Hcret, Hcont⟩
+    iintro ⟨Hfpts, #Hfinfo4, Hfalive, Hret_pts, Hcret, Hextra, Hcont'⟩
     ihave Hfuninit1 := (place_pts_to_uninit (GF := GF) T env _ (.own 1) (.Int f0) (.Int cacheU8IntTy)) $$ Hfpts
     have hsw01 : ((SpecMap.empty.insert (2 : Int) (cacheBb 4)).2.get f0).getD (cacheBb 2) = cacheBb 2 := by
       rcases hf01 with rfl | rfl <;> decide
     rw [hsw01]
     let fr2 : StackFrame (BasicMem T) := fr1.jumpToBlock (cacheBb 2)
     ihave Hret_pts := (frame_ret_pts_congr env fr1 fr2 ret_ptr entry.retTy rfl rfl) $$ Hret_pts
-    iapply (promotedCache_spinlock hwide env TermPost tid callers caller_fr fr2 nb ub
+    iapply (promotedCache_spinlock_extra hwide env TermPost tid callers caller_fr fr2 nb ub
       caller_ret_ptr ret_ptr lockPtr flagTmpPtr up N func lockName caches pubEntries otherCaches entry
-      flagTmpId retLocal flagTmpLoc unitTmpLoc preStartBb pubStartBb unlockBb
+      flagTmpId retLocal flagTmpLoc unitTmpLoc preStartBb pubStartBb unlockBb Extra
       hwf hmem_pub hperm_caches hret_wf hu8_wf hunit_wf hval0 hmax1 hgetL hinbL hprov_flag
       hfr_func hfr_spa rfl rfl hfr_extra rfl)
     pc_frame
@@ -2039,14 +2223,14 @@ theorem fn_spec_promotedCacheOuter {T : Type} [Target T] (hwide : Target.WidePtr
       frame_ret_pts T env fr1 ret_ptr entry.retTy ∗
       place_pts_uninit T env (cachePlace caller_ret_ptr) (.own 1) entry.retTy ∗
       global_ro_pts T env entry.retBufName (cachePlace retBufPtr') v_fast entry.retTy ∗
-      ▷ entry.P v_fast ∗ K)
+      ▷ entry.P v_fast ∗ Extra ∗ K)
     iapply (cfg_region_wp_switch_u8 env TermPost tid exits (callers ++ [caller_fr]) fr1 up bb1Blk
       flagTmpLoc flagTmpPtr (SpecMap.empty.insert 2 (cacheBb 4)).2 (cacheBb 2) 2 hblk1 heq1 rfl hfty1 hloc1 hu8_wf R1)
     isl Hfpts
-    isplitl [Hfalive Hret_pts Hcret Hcont]
+    isplitl [Hfalive Hret_pts Hcret Hextra Hcont']
     · inext; ihave Hret_pts := (frame_ret_pts_congr env fr01 fr1 ret_ptr entry.retTy rfl rfl) $$ Hret_pts; pc_frame
     inext
-    iintro ⟨Hfpts, #Hfinfo4, Hfalive, Hret_pts, Hcret, #Hro_fast4, HP_fast4, Hcont⟩
+    iintro ⟨Hfpts, #Hfinfo4, Hfalive, Hret_pts, Hcret, #Hro_fast4, HP_fast4, Hextra, Hcont'⟩
     ihave Hfuninit4 := (place_pts_to_uninit (GF := GF) T env _ (.own 1) (.Int 2) (.Int cacheU8IntTy)) $$ Hfpts
     rw [show ((SpecMap.empty.insert (2 : Int) (cacheBb 4)).2.get 2).getD (cacheBb 2) = cacheBb 4 by decide]
     let fr4 : StackFrame (BasicMem T) := fr1.jumpToBlock (cacheBb 4)
@@ -2058,14 +2242,68 @@ theorem fn_spec_promotedCacheOuter {T : Type} [Target T] (hwide : Target.WidePtr
       (by change ((SpecMap.mk [(retLocal, ret_ptr)]).insertOnly flagTmpLoc flagTmpPtr).get callee_fr.func.ret =
             (SpecMap.mk [(retLocal, ret_ptr)]).get callee_fr.func.ret
           rw [hfr_func, hwf.hret, specMap_get_insertOnly_ne _ hwf.hdist_rf.symm])) $$ Hret_pts
-    iapply (promotedCache_retBb_wp hwide env TermPost tid callers caller_fr fr4 nb ub
+    iapply (promotedCache_retBb_wp_extra hwide env TermPost tid callers caller_fr fr4 nb ub
       caller_ret_ptr ret_ptr retBufPtr' flagTmpPtr up func entry.retBufName entry.retTy (.Int cacheU8IntTy)
-      (Size.fromBytesConst 1) Align.ONE flagTmpId retLocal flagTmpLoc (cacheBb 4) v_fast entry.P
+      (Size.fromBytesConst 1) Align.ONE flagTmpId retLocal flagTmpLoc (cacheBb 4) v_fast entry.P Extra
       hwf.hret hwf.hloc_ret hwf.hloc_flag (u8_layout?_pc T) hret_wf
       hwf.hbb4 hfr_func hfr_spa rfl rfl hrem_f4 hprov_flag hgetB' hinbB')
     pc_frame
   }
   iintro %_ %_ %_ %hf; exfalso; exact hf
+
+/-- Multi-cache `fn_spec` for a `ConstOrPromoted` outer wrapper (`constOuterHeaderBlks` in
+`LLBC/Poly/MonoSpecialSound.lean` + `appendPublishAndUnlock pubFlags` in
+`MiniRust/Poly/Monomorphize.lean`), supporting arbitrary `preStartBb .. pubStartBb`
+initialization chains (`hPrePost`) and Iris-level persistent premises (`□ (...)`). -/
+theorem fn_spec_promotedCacheOuter {T : Type} [Target T] (hwide : Target.WidePtrWf T)
+    {hlc : HasLC} {GF : BundledGFunctors}
+    [InvGS_gen hlc GF] [BasicMemGS T GF] [OutputGS GF] [ThreadStatusGS GF] [ParLockGS GF]
+    (env : GlobalEnv (BasicMem T)) (TermPost : TerminationInfo → IProp GF)
+    (N : Namespace) (func : Function) (lockName : GlobalName)
+    (caches pubEntries otherCaches : List (PromotedCacheEntry GF)) (entry : PromotedCacheEntry GF)
+    (retLocal flagTmpLoc unitTmpLoc : LocalName) (preStartBb pubStartBb unlockBb : BbName)
+    (hwf : PromotedCacheOuterWf func lockName entry.flagName entry.retBufName entry.retTy
+      retLocal flagTmpLoc unitTmpLoc preStartBb pubStartBb unlockBb (pubEntries.map (·.flagName)))
+    (hmem_pub : entry ∈ pubEntries) (hperm_caches : caches.Perm (pubEntries ++ otherCaches))
+    (hret_wf : entry.retTy.Wf T env.prog) (hu8_wf : (Ty.Int cacheU8IntTy).Wf T env.prog)
+    (hunit_wf : unitTy.Wf T env.prog) (hLocalsValid : func.localsValidSize T = true)
+    (hmax1 : ¬ (Size.fromBytesConst 1 > Target.maxAtomicSize T)) :
+    staticInitLockInv T N env lockName caches ∗
+      cacheCheckDerefProp T env TermPost entry.retTy entry.P ∗
+      promotedCacheOuterPrePost T env TermPost N func lockName caches pubEntries otherCaches
+        entry retLocal flagTmpLoc preStartBb pubStartBb ⊢
+      fn_spec env TermPost func (fun args => iprop(⌜args = []⌝)) entry.P := by
+  iintro ⟨#Hinv, #Hderef, #HprePost⟩
+  ihave #Hspec := fn_spec_promotedCacheOuter_extra hwide env TermPost N func lockName caches pubEntries otherCaches
+    entry retLocal flagTmpLoc unitTmpLoc preStartBb pubStartBb unlockBb emp
+    hwf hmem_pub hperm_caches hret_wf hu8_wf hunit_wf hLocalsValid hmax1 $$ [HprePost]
+  · isr Hinv; isr Hderef
+    unfold promotedCacheOuterPrePost_extra
+    ieval (unfold promotedCacheOuterPrePost) at HprePost
+    imodintro
+    iintro %t %ex %cs %cfr %fr %nb' %ub' %crp %rp %fp %up' %hp #Hi HL Hb Hf Hr _ HK
+    iapply HprePost $$ %t %ex %cs %cfr %fr %nb' %ub' %crp %rp %fp %up'
+      [] [Hi] [HL] [Hb] [Hf] [Hr]
+    · ipureintro; exact hp
+    · iexact Hi
+    · iexact HL
+    · iexact Hb
+    · iexact Hf
+    · iexact Hr
+    · iintro %fr' ⟨%hp', HL', Hpub', Hoth', Hfun', Hret'⟩
+      iapply HK; isplitr; (· ipureintro; exact hp'); isl HL'; isl Hpub'; isl Hoth'; isl Hfun'; isl Hret'; itrivial
+  unfold fn_spec fn_wp; imodintro
+  iintro %tid %callers %caller_fr %nb %ub %caller_ret_ptr %st %up
+  iintro %callee_fr %ret_ptr %arg_ptrs %args %callee_ret_ty %hp Hpre Hret Hargs Hcret Hcont
+  iapply Hspec $$ %tid %callers %caller_fr %nb %ub %caller_ret_ptr %st %up
+    %callee_fr %ret_ptr %arg_ptrs %args %callee_ret_ty [] [Hpre] [Hret] [Hargs] [Hcret]
+  · ipureintro; exact hp
+  · isl Hpre; itrivial
+  · iexact Hret
+  · iexact Hargs
+  · iexact Hcret
+  · iintro %rv %cth %hj ⟨HP, _⟩ Hcr
+    iapply Hcont $$ [] HP Hcr; ipureintro; exact hj
 
 /-- `live_fn_spec` counterpart to `fn_spec_promotedCacheOuter` (with `live_frame_ret_pts` in
 `hPrePost`). -/
@@ -2166,10 +2404,7 @@ theorem live_fn_spec_promotedCacheOuter_noSafePtrs {T : Type} [Target T] (hwide 
   isplitr; · iapply cacheCheckDerefProp_of_noSafePtrs _ _ _ _ hNoSafe
   iexact HprePost
 
-/-- Specialization of `fn_spec_promotedCacheOuter` to the standard no-dependency initializer
-blocks (`bb6 -> bb7 -> (bb8 ->) postStartBb`, 1-flag publish chain), accepting an inner
-`live_fn_spec` directly (any `fn_spec` lifts via `fn_spec_to_live_fn_spec`). -/
-theorem fn_spec_promotedCacheOuter_noDeps_liveInner {T : Type} [Target T] (hwide : Target.WidePtrWf T)
+private theorem fn_spec_promotedCacheOuter_noDeps_liveInner_extra {T : Type} [Target T] (hwide : Target.WidePtrWf T)
     {hlc : HasLC} {GF : BundledGFunctors}
     [InvGS_gen hlc GF] [BasicMemGS T GF] [OutputGS GF] [ThreadStatusGS GF] [ParLockGS GF]
     (env : GlobalEnv (BasicMem T)) (TermPost : TerminationInfo → IProp GF)
@@ -2190,26 +2425,28 @@ theorem fn_spec_promotedCacheOuter_noDeps_liveInner {T : Type} [Target T] (hwide
     (hInnerFrom : (env.fnFromPtr (.Ptr (innerFnPtr.widen none))).run = .ret (.ok innerFn))
     (hInnerWf : Function.Wf T innerFn env.prog) (hInnerLocalsValid : innerFn.localsValidSize T = true)
     (hInnerConv : func.calling_convention = innerFn.calling_convention) (hInnerRet : innerFn.locals.get innerFn.ret = some entry.retTy)
-    (hAbi : checkAbiCompatibility entry.retTy entry.retTy = .ret true) (hInnerArgs : innerFn.args = []) :
+    (hAbi : checkAbiCompatibility entry.retTy entry.retTy = .ret true) (hInnerArgs : innerFn.args = [])
+    (Extra : IProp GF) :
     staticInitLockInv T N env lockName caches ∗
       cacheCheckDerefProp T env TermPost entry.retTy entry.P ∗
       live_fn_spec env TermPost innerFn
-        (fun args => iprop(⌜args = []⌝ ∗ cacheEntryLockTok T env entry 0))
+        (fun args => iprop(⌜args = []⌝ ∗ cacheEntryLockTok T env entry 0 ∗ Extra))
         (fun ret_val => iprop(entry.P ret_val ∗
-          ∃ fPub : Int, ⌜fPub = 1 ∨ fPub = 2⌝ ∗ cacheEntryLockTok T env entry fPub)) ⊢
-      fn_spec env TermPost func (fun args => iprop(⌜args = []⌝)) entry.P := by
+          (∃ fPub : Int, ⌜fPub = 1 ∨ fPub = 2⌝ ∗ cacheEntryLockTok T env entry fPub) ∗ Extra)) ⊢
+      fn_spec env TermPost func (fun args => iprop(⌜args = []⌝ ∗ Extra))
+        (fun ret_val => iprop(entry.P ret_val ∗ Extra)) := by
   obtain ⟨otherCaches, hperm⟩ := exists_perm_cons_of_mem hmem
   have hperm' : caches.Perm ([entry] ++ otherCaches) := by simpa using hperm
   iintro ⟨#Hinv, #Hderef, #HinnerSpec⟩
-  iapply (fn_spec_promotedCacheOuter hwide env TermPost N func lockName caches [entry] otherCaches
-    entry retLocal flagTmpLoc unitTmpLoc (cacheBb 6) postStartBb unlockBb
+  iapply (fn_spec_promotedCacheOuter_extra hwide env TermPost N func lockName caches [entry] otherCaches
+    entry retLocal flagTmpLoc unitTmpLoc (cacheBb 6) postStartBb unlockBb Extra
     hwf (List.mem_cons_self ..) hperm' hret_wf hu8_wf hunit_wf hLocalsValid hmax1)
   isplitr; · iexact Hinv
   isplitr; · iexact Hderef
-  unfold promotedCacheOuterPrePost
+  unfold promotedCacheOuterPrePost_extra
   imodintro
   iintro %tid %exits %callers %caller_fr %fr %nb %ub %caller_ret_ptr %ret_ptr %flagTmpPtr %up
-  iintro %hfr_eq #Hinv' HL_tok Hbundle Hfuninit Hret_pts Hpost
+  iintro %hfr_eq #Hinv' HL_tok Hbundle Hfuninit Hret_pts Hextra Hpost
   rcases hfr_eq with ⟨hff, hfspa, hfbb, hfstmt, hfex, hflocs⟩
   ihave Hinv_u := Hinv'
   ieval (unfold staticInitLockInv) at Hinv_u
@@ -2244,12 +2481,12 @@ theorem fn_spec_promotedCacheOuter_noDeps_liveInner {T : Type} [Target T] (hwide
     ([∗list] e ∈ [entry], cacheEntryReadyToPublish T env e) ∗
     ([∗list] e ∈ otherCaches, ∃ f : Int, ⌜f = 0 ∨ f = 1 ∨ f = 2⌝ ∗ cacheEntryLockTok T env e f) ∗
     place_pts_uninit T env (cachePlace flagTmpPtr) (.own 1) (.Int cacheU8IntTy) ∗
-    frame_ret_pts T env fr' ret_ptr entry.retTy -∗
+    frame_ret_pts T env fr' ret_ptr entry.retTy ∗ Extra -∗
     exits postStartBb { stack := callers ++ [caller_fr, fr'], state := .Enabled, unwind_payloads := up })
   let R6 : IProp GF := iprop(
     staticInitLockTok T env lockName ∗
     ([∗list] e ∈ otherCaches, ∃ f : Int, ⌜f = 0 ∨ f = 1 ∨ f = 2⌝ ∗ cacheEntryLockTok T env e f) ∗
-    frame_ret_pts T env fr ret_ptr entry.retTy ∗ K6)
+    frame_ret_pts T env fr ret_ptr entry.retTy ∗ Extra ∗ K6)
   let Post6 : Value (BasicProvenance Unit) → IProp GF := fun v => iprop(
     ⌜v = .Int fInit⌝ ∗ cacheEntryLockTok T env entry fInit)
   iapply (cfg_region_wp_intrinsic_local hwide env TermPost tid exits (callers ++ [caller_fr]) fr up bb6Blk
@@ -2274,9 +2511,9 @@ theorem fn_spec_promotedCacheOuter_noDeps_liveInner {T : Type} [Target T] (hwide
   inext
   isplitl [Htok]; · isr Hinv'; iexact Htok
   isl Hfuninit
-  isplitl [HL_tok Hother Hret_pts Hpost]
-  · isl HL_tok; isl Hother; isl Hret_pts; iexact Hpost
-  iintro %v6 ⟨%hv6, Htok6⟩ Hfpts7 ⟨HL_tok, Hother, Hret_pts, Hpost⟩
+  isplitl [HL_tok Hother Hret_pts Hextra Hpost]
+  · isl HL_tok; isl Hother; isl Hret_pts; isl Hextra; iexact Hpost
+  iintro %v6 ⟨%hv6, Htok6⟩ Hfpts7 ⟨HL_tok, Hother, Hret_pts, Hextra, Hpost⟩
   subst v6
   let fr7 : StackFrame (BasicMem T) := fr.jumpToBlock (cacheBb 7)
   have hblk7 : fr7.func.blocks.get fr7.next_block = some bb7Blk := by
@@ -2288,17 +2525,17 @@ theorem fn_spec_promotedCacheOuter_noDeps_liveInner {T : Type} [Target T] (hwide
     staticInitLockTok T env lockName ∗
     cacheEntryLockTok T env entry fInit ∗
     ([∗list] e ∈ otherCaches, ∃ f : Int, ⌜f = 0 ∨ f = 1 ∨ f = 2⌝ ∗ cacheEntryLockTok T env e f) ∗
-    frame_ret_pts T env fr7 ret_ptr entry.retTy ∗ K6)
+    frame_ret_pts T env fr7 ret_ptr entry.retTy ∗ Extra ∗ K6)
   iapply (cfg_region_wp_switch_u8 env TermPost tid exits (callers ++ [caller_fr]) fr7 up bb7Blk
     flagTmpLoc flagTmpPtr (SpecMap.empty.insert 0 (cacheBb 8)).2 postStartBb fInit
     hblk7 heq7 rfl hfty7 hloc7 hu8_wf R7)
   isl Hfpts7
-  isplitl [HL_tok Htok6 Hother Hret_pts Hpost]
+  isplitl [HL_tok Htok6 Hother Hret_pts Hextra Hpost]
   · inext
     ihave Hret_pts := (frame_ret_pts_congr env fr fr7 ret_ptr entry.retTy rfl rfl) $$ Hret_pts
-    isl HL_tok; isl Htok6; isl Hother; isl Hret_pts; iexact Hpost
+    isl HL_tok; isl Htok6; isl Hother; isl Hret_pts; isl Hextra; iexact Hpost
   inext
-  iintro ⟨Hfpts7, HL_tok7, Htok7, Hother7, Hret_pts, Hpost⟩
+  iintro ⟨Hfpts7, HL_tok7, Htok7, Hother7, Hret_pts, Hextra, Hpost⟩
   ihave Hfuninit7 := (place_pts_to_uninit (GF := GF) T env _ (.own 1) (.Int fInit) (.Int cacheU8IntTy)) $$ Hfpts7
   rcases hfInit with rfl | hf12
   · -- `fInit = 0`: switch to `bb8`, call `innerFn`, return to `postStartBb`
@@ -2321,40 +2558,38 @@ theorem fn_spec_promotedCacheOuter_noDeps_liveInner {T : Type} [Target T] (hwide
       change (SpecMap.mk [(retLocal, ret_ptr)]).get retLocal = some ret_ptr
       simp [SpecMap.get, Std.ReflOrd.compare_self]
     let Pre_in : SpecList (Value (BasicProvenance Unit) × Ty) → IProp GF := fun args =>
-      iprop(⌜args = []⌝ ∗ cacheEntryLockTok T env entry 0)
+      iprop(⌜args = []⌝ ∗ cacheEntryLockTok T env entry 0 ∗ Extra)
     let Post_in : Value (BasicProvenance Unit) → IProp GF := fun ret_val =>
-      iprop(entry.P ret_val ∗ ∃ fPub : Int, ⌜fPub = 1 ∨ fPub = 2⌝ ∗ cacheEntryLockTok T env entry fPub)
+      iprop(entry.P ret_val ∗
+        (∃ fPub : Int, ⌜fPub = 1 ∨ fPub = 2⌝ ∗ cacheEntryLockTok T env entry fPub) ∗ Extra)
     let P8 : IProp GF := iprop(
       live_fn_spec env TermPost innerFn Pre_in Post_in ∗
       staticInitLockTok T env lockName ∗
       cacheEntryLockTok T env entry 0 ∗
       ([∗list] e ∈ otherCaches, ∃ f : Int, ⌜f = 0 ∨ f = 1 ∨ f = 2⌝ ∗ cacheEntryLockTok T env e f) ∗
       place_pts_uninit T env (cachePlace flagTmpPtr) (.own 1) (.Int cacheU8IntTy) ∗
-      frame_ret_pts T env fr8 ret_ptr entry.retTy ∗ K6)
+      frame_ret_pts T env fr8 ret_ptr entry.retTy ∗ Extra ∗ K6)
     iapply (cfg_region_wp_call_live_pc hwide env TermPost tid exits (callers ++ [caller_fr]) fr8 up bb8Blk
       (.Constant (.FnPointer innerFnName) (.Ptr .FnPtr)) func.calling_convention [] (.Local retLocal)
       postStartBb none innerFn Pre_in Post_in P8 hblk8 heq8 rfl)
-    · iintro ⟨#Hinner8, HL_tok8, Htok8, Hother8, Hfuninit8, Hret_pts8, Hpost8⟩
+    · iintro ⟨#Hinner8, HL_tok8, Htok8, Hother8, Hfuninit8, Hret_pts8, Hextra8, Hpost8⟩
       ihave Hlive_ret := (live_frame_ret_pts_iff env fr8 ret_ptr entry.retTy).mpr $$ Hret_pts8
       ieval (unfold live_frame_ret_pts) at Hlive_ret
       icases Hlive_ret with ⟨%rid, %rsz, %ral, %⟨hloc_ret_8, hrprov, hrpos, hral, hrlay, hrinb⟩,
         Hrtok, Hrlive_uninit⟩
       let Q8 : IProp GF := iprop(
-        live_fn_spec env TermPost innerFn
-          (fun args => iprop(⌜args = []⌝ ∗ cacheEntryLockTok T env entry 0))
-          (fun ret_val => iprop(entry.P ret_val ∗
-            ∃ fPub : Int, ⌜fPub = 1 ∨ fPub = 2⌝ ∗ cacheEntryLockTok T env entry fPub)) ∗
+        live_fn_spec env TermPost innerFn Pre_in Post_in ∗
         staticInitLockTok T env lockName ∗
         cacheEntryLockTok T env entry 0 ∗
         ([∗list] e ∈ otherCaches, ∃ f : Int, ⌜f = 0 ∨ f = 1 ∨ f = 2⌝ ∗ cacheEntryLockTok T env e f) ∗
         place_pts_uninit T env (cachePlace flagTmpPtr) (.own 1) (.Int cacheU8IntTy) ∗
         stackSlotTok T rid .Stack ret_ptr.addr rsz ral ∗
-        live_place_pts_uninit T env (cachePlace ret_ptr) (.own 1) entry.retTy ∗ K6)
+        live_place_pts_uninit T env (cachePlace ret_ptr) (.own 1) entry.retTy ∗ Extra ∗ K6)
       iapply (wpi_apply_frame_emp Q8
         (iwp_evalPlace_local (threadWP env TermPost) NoErrPost tid (Ms := ⊤) th8 env
           retLocal fr8 entry.retTy ret_ptr hcur8 hfty_ret8 hloc_ret8))
       · intro ((rp8, rt8), th8a)
-        iintro ⟨%hp8, #Hinner8a, HL_tok8, Htok8, Hother8, Hfuninit8, Hrtok, Hrlive_uninit, Hpost8⟩
+        iintro ⟨%hp8, #Hinner8a, HL_tok8, Htok8, Hother8, Hfuninit8, Hrtok, Hrlive_uninit, Hextra8, Hpost8⟩
         rcases Prod.mk.inj hp8 with ⟨hpt8, rfl⟩
         rcases Prod.mk.inj hpt8 with ⟨rfl, hrt8⟩
         subst rt8
@@ -2364,7 +2599,7 @@ theorem fn_spec_promotedCacheOuter_noDeps_liveInner {T : Type} [Target T] (hwide
           (iwp_evalValue_constant_fnPointer (threadWP env TermPost) NoErrPost tid (Ms := ⊤) th8 env
             innerFnName (.Ptr .FnPtr) innerFnPtr hInnerPtr))
         · intro ((fv, ft), th8b)
-          iintro ⟨%hp8b, #Hinner8b, HL_tok8, Htok8, Hother8, Hfuninit8, Hrtok, Hrlive_uninit, Hpost8⟩
+          iintro ⟨%hp8b, #Hinner8b, HL_tok8, Htok8, Hother8, Hfuninit8, Hrtok, Hrlive_uninit, Hextra8, Hpost8⟩
           rcases Prod.mk.inj hp8b with ⟨hvt8, rfl⟩
           rcases Prod.mk.inj hvt8 with ⟨rfl, _⟩
           isplitr; · ipureintro; exact hInnerFrom
@@ -2376,9 +2611,9 @@ theorem fn_spec_promotedCacheOuter_noDeps_liveInner {T : Type} [Target T] (hwide
               fun _ _ _ hmem_a => by simp [hInnerArgs] at hmem_a, rfl, rfl⟩
           isplitr; · unfold listSep; itrivial
           isr Hinner8b
-          isplitl [Htok8]; · isplitr; (· ipureintro; rfl); iexact Htok8
+          isplitl [Htok8 Hextra8]; · isplitr; (· ipureintro; rfl); isl Htok8; iexact Hextra8
           isl Hrlive_uninit
-          iintro %ret_val %th_after %hjmp_after ⟨#_, %fPub, %hfPub, Htok_after⟩ Hret_val_live
+          iintro %ret_val %th_after %hjmp_after ⟨#_, ⟨%fPub, %hfPub, Htok_after⟩, Hextra_after⟩ Hret_val_live
           have hth_after_eq : th_after =
               { stack := callers ++ [caller_fr, fr8.jumpToBlock postStartBb],
                 state := .Enabled, unwind_payloads := up } := by
@@ -2401,22 +2636,24 @@ theorem fn_spec_promotedCacheOuter_noDeps_liveInner {T : Type} [Target T] (hwide
             iexists fPub; isplitr; · ipureintro; exact hfPub
             iexact Htok_after
           isl Hother8; isl Hfuninit8
-          iapply (live_frame_ret_pts_iff env fr_post ret_ptr entry.retTy).mp
-          unfold live_frame_ret_pts; iexists rid, rsz, ral
-          have hloc_in_ret : fr_post.locals.get fr_post.func.ret = some ret_ptr := by
-            change fr.locals.get fr.func.ret = some ret_ptr
-            rw [hff, hwf.hret, hflocs, specMap_get_insertOnly_ne _ hwf.hdist_rf.symm]
-            change (SpecMap.mk [(retLocal, ret_ptr)]).get retLocal = some ret_ptr
-            simp [SpecMap.get, Std.ReflOrd.compare_self]
-          isplitr; · ipureintro; exact ⟨hloc_in_ret, hrprov, hrpos, hral, hrlay, hrinb⟩
-          isl Hrtok; iexact Hrlive_uninit_after
+          isplitl [Hrtok Hrlive_uninit_after]
+          · iapply (live_frame_ret_pts_iff env fr_post ret_ptr entry.retTy).mp
+            unfold live_frame_ret_pts; iexists rid, rsz, ral
+            have hloc_in_ret : fr_post.locals.get fr_post.func.ret = some ret_ptr := by
+              change fr.locals.get fr.func.ret = some ret_ptr
+              rw [hff, hwf.hret, hflocs, specMap_get_insertOnly_ne _ hwf.hdist_rf.symm]
+              change (SpecMap.mk [(retLocal, ret_ptr)]).get retLocal = some ret_ptr
+              simp [SpecMap.get, Std.ReflOrd.compare_self]
+            isplitr; · ipureintro; exact ⟨hloc_in_ret, hrprov, hrpos, hral, hrlay, hrinb⟩
+            isl Hrtok; iexact Hrlive_uninit_after
+          iexact Hextra_after
         · isr Hinner8a; isl HL_tok8; isl Htok8; isl Hother8
-          isl Hfuninit8; isl Hrtok; isl Hrlive_uninit'; iexact Hpost8
+          isl Hfuninit8; isl Hrtok; isl Hrlive_uninit'; isl Hextra8; iexact Hpost8
       · isr Hinner8; isl HL_tok8; isl Htok8; isl Hother8
-        isl Hfuninit8; isl Hrtok; isl Hrlive_uninit; iexact Hpost8
+        isl Hfuninit8; isl Hrtok; isl Hrlive_uninit; isl Hextra8; iexact Hpost8
     · inext
       ihave Hret_pts := (frame_ret_pts_congr env fr7 fr8 ret_ptr entry.retTy rfl rfl) $$ Hret_pts
-      isr HinnerSpec; isl HL_tok7; isl Htok7; isl Hother7; isl Hfuninit7; isl Hret_pts; iexact Hpost
+      isr HinnerSpec; isl HL_tok7; isl Htok7; isl Hother7; isl Hfuninit7; isl Hret_pts; isl Hextra; iexact Hpost
   · -- `fInit = 1 ∨ fInit = 2`: switch directly to `postStartBb`
     have hsw712 : ((SpecMap.empty.insert (0 : Int) (cacheBb 8)).2.get fInit).getD postStartBb = postStartBb := by
       rcases hf12 with rfl | rfl <;>
@@ -2438,7 +2675,75 @@ theorem fn_spec_promotedCacheOuter_noDeps_liveInner {T : Type} [Target T] (hwide
       iexists fInit; isplitr; · ipureintro; exact hf12
       iexact Htok7
     isl Hother7; isl Hfuninit7
-    iapply (frame_ret_pts_congr env fr7 fr_post ret_ptr entry.retTy rfl rfl); iexact Hret_pts
+    isplitl [Hret_pts]
+    · iapply (frame_ret_pts_congr env fr7 fr_post ret_ptr entry.retTy rfl rfl); iexact Hret_pts
+    iexact Hextra
+
+/-- Specialization of `fn_spec_promotedCacheOuter` to the standard no-dependency initializer
+blocks (`bb6 -> bb7 -> (bb8 ->) postStartBb`, 1-flag publish chain), accepting an inner
+`live_fn_spec` directly (any `fn_spec` lifts via `fn_spec_to_live_fn_spec`). -/
+theorem fn_spec_promotedCacheOuter_noDeps_liveInner {T : Type} [Target T] (hwide : Target.WidePtrWf T)
+    {hlc : HasLC} {GF : BundledGFunctors}
+    [InvGS_gen hlc GF] [BasicMemGS T GF] [OutputGS GF] [ThreadStatusGS GF] [ParLockGS GF]
+    (env : GlobalEnv (BasicMem T)) (TermPost : TerminationInfo → IProp GF)
+    (N : Namespace) (func : Function) (lockName : GlobalName)
+    (caches : List (PromotedCacheEntry GF)) (entry : PromotedCacheEntry GF)
+    (innerFnName : FnName) (innerFn : Function)
+    (retLocal flagTmpLoc unitTmpLoc : LocalName) (postStartBb unlockBb : BbName)
+    (hwf : PromotedCacheOuterWf func lockName entry.flagName entry.retBufName entry.retTy
+      retLocal flagTmpLoc unitTmpLoc (cacheBb 6) postStartBb unlockBb [entry.flagName])
+    (hmem : entry ∈ caches)
+    (hbb6 : func.blocks.get (cacheBb 6) = some ⟨[], .Intrinsic .AtomicLoad [cachePtrExpr entry.flagName] (.Local flagTmpLoc) (some (cacheBb 7)), .Regular⟩)
+    (hbb7 : func.blocks.get (cacheBb 7) = some ⟨[], .Switch (.Load (.Local flagTmpLoc)) (SpecMap.empty.insert 0 (cacheBb 8)).2 postStartBb, .Regular⟩)
+    (hbb8 : func.blocks.get (cacheBb 8) = some ⟨[], .Call (.Constant (.FnPointer innerFnName) (.Ptr .FnPtr)) func.calling_convention [] (.Local retLocal) (some postStartBb) none, .Regular⟩)
+    (hret_wf : entry.retTy.Wf T env.prog) (hu8_wf : (Ty.Int cacheU8IntTy).Wf T env.prog)
+    (hunit_wf : unitTy.Wf T env.prog) (hLocalsValid : func.localsValidSize T = true)
+    (hmax1 : ¬ (Size.fromBytesConst 1 > Target.maxAtomicSize T))
+    (innerFnPtr : ThinPointer (BasicProvenance Unit)) (hInnerPtr : env.fn_ptrs.get innerFnName = some innerFnPtr)
+    (hInnerFrom : (env.fnFromPtr (.Ptr (innerFnPtr.widen none))).run = .ret (.ok innerFn))
+    (hInnerWf : Function.Wf T innerFn env.prog) (hInnerLocalsValid : innerFn.localsValidSize T = true)
+    (hInnerConv : func.calling_convention = innerFn.calling_convention) (hInnerRet : innerFn.locals.get innerFn.ret = some entry.retTy)
+    (hAbi : checkAbiCompatibility entry.retTy entry.retTy = .ret true) (hInnerArgs : innerFn.args = []) :
+    staticInitLockInv T N env lockName caches ∗
+      cacheCheckDerefProp T env TermPost entry.retTy entry.P ∗
+      live_fn_spec env TermPost innerFn
+        (fun args => iprop(⌜args = []⌝ ∗ cacheEntryLockTok T env entry 0))
+        (fun ret_val => iprop(entry.P ret_val ∗
+          ∃ fPub : Int, ⌜fPub = 1 ∨ fPub = 2⌝ ∗ cacheEntryLockTok T env entry fPub)) ⊢
+      fn_spec env TermPost func (fun args => iprop(⌜args = []⌝)) entry.P := by
+  iintro ⟨#Hinv, #Hderef, #Hinner⟩
+  ihave #Hspec := fn_spec_promotedCacheOuter_noDeps_liveInner_extra hwide env TermPost N func lockName
+    caches entry innerFnName innerFn retLocal flagTmpLoc unitTmpLoc postStartBb unlockBb
+    hwf hmem hbb6 hbb7 hbb8 hret_wf hu8_wf hunit_wf hLocalsValid hmax1
+    innerFnPtr hInnerPtr hInnerFrom hInnerWf hInnerLocalsValid hInnerConv hInnerRet hAbi hInnerArgs emp $$ []
+  · isr Hinv; isr Hderef
+    unfold live_fn_spec live_fn_wp; imodintro
+    iintro %tid %callers %caller_fr %nb %ub %caller_ret_ptr %st %up
+    iintro %callee_fr %ret_ptr %arg_ptrs %args %callee_ret_ty %hp ⟨%hargs_e, Htok, _⟩ Hret Hargs Hcret Hcont
+    iapply Hinner $$ %tid %callers %caller_fr %nb %ub %caller_ret_ptr %st %up
+      %callee_fr %ret_ptr %arg_ptrs %args %callee_ret_ty [] [Htok] [Hret] [Hargs] [Hcret]
+    · ipureintro; exact hp
+    · isplitr; · ipureintro; exact hargs_e
+      iexact Htok
+    · iexact Hret
+    · iexact Hargs
+    · iexact Hcret
+    · iintro %rv %cth %hj ⟨HP, Hpub⟩ Hcr
+      iapply Hcont $$ [] [HP Hpub] Hcr
+      · ipureintro; exact hj
+      · isl HP; isl Hpub; itrivial
+  unfold fn_spec fn_wp; imodintro
+  iintro %tid %callers %caller_fr %nb %ub %caller_ret_ptr %st %up
+  iintro %callee_fr %ret_ptr %arg_ptrs %args %callee_ret_ty %hp Hpre Hret Hargs Hcret Hcont
+  iapply Hspec $$ %tid %callers %caller_fr %nb %ub %caller_ret_ptr %st %up
+    %callee_fr %ret_ptr %arg_ptrs %args %callee_ret_ty [] [Hpre] [Hret] [Hargs] [Hcret]
+  · ipureintro; exact hp
+  · isl Hpre; itrivial
+  · iexact Hret
+  · iexact Hargs
+  · iexact Hcret
+  · iintro %rv %cth %hj ⟨HP, _⟩ Hcr
+    iapply Hcont $$ [] HP Hcr; ipureintro; exact hj
 
 /-- Specialization of `fn_spec_promotedCacheOuter_noDeps_liveInner` taking an inner `fn_spec`. -/
 theorem fn_spec_promotedCacheOuter_noDeps {T : Type} [Target T] (hwide : Target.WidePtrWf T)
@@ -2514,6 +2819,48 @@ theorem live_fn_spec_promotedCacheOuter_noDeps {T : Type} [Target T] (hwide : Ta
     innerFnName innerFn retLocal flagTmpLoc unitTmpLoc postStartBb unlockBb
     hwf hmem hbb6 hbb7 hbb8 hret_wf hu8_wf hunit_wf hLocalsValid hmax1
     innerFnPtr hInnerPtr hInnerFrom hInnerWf hInnerLocalsValid hInnerConv hInnerRet hAbi hInnerArgs)
+  iexact Hpre
+
+/-- `Extra`-threading variant of `live_fn_spec_promotedCacheOuter_noDeps`, forwarding an
+arbitrary affine resource `Extra : IProp GF` (such as `NaPool γt F`) into `innerFn` on the
+slow path and framing it straight through on the fast path. -/
+theorem live_fn_spec_promotedCacheOuter_noDeps_extra {T : Type} [Target T] (hwide : Target.WidePtrWf T)
+    {hlc : HasLC} {GF : BundledGFunctors}
+    [InvGS_gen hlc GF] [BasicMemGS T GF] [OutputGS GF] [ThreadStatusGS GF] [ParLockGS GF]
+    (env : GlobalEnv (BasicMem T)) (TermPost : TerminationInfo → IProp GF)
+    (N : Namespace) (func : Function) (lockName : GlobalName)
+    (caches : List (PromotedCacheEntry GF)) (entry : PromotedCacheEntry GF)
+    (innerFnName : FnName) (innerFn : Function)
+    (retLocal flagTmpLoc unitTmpLoc : LocalName) (postStartBb unlockBb : BbName)
+    (hwf : PromotedCacheOuterWf func lockName entry.flagName entry.retBufName entry.retTy
+      retLocal flagTmpLoc unitTmpLoc (cacheBb 6) postStartBb unlockBb [entry.flagName])
+    (hmem : entry ∈ caches)
+    (hbb6 : func.blocks.get (cacheBb 6) = some ⟨[], .Intrinsic .AtomicLoad [cachePtrExpr entry.flagName] (.Local flagTmpLoc) (some (cacheBb 7)), .Regular⟩)
+    (hbb7 : func.blocks.get (cacheBb 7) = some ⟨[], .Switch (.Load (.Local flagTmpLoc)) (SpecMap.empty.insert 0 (cacheBb 8)).2 postStartBb, .Regular⟩)
+    (hbb8 : func.blocks.get (cacheBb 8) = some ⟨[], .Call (.Constant (.FnPointer innerFnName) (.Ptr .FnPtr)) func.calling_convention [] (.Local retLocal) (some postStartBb) none, .Regular⟩)
+    (hret_wf : entry.retTy.Wf T env.prog) (hu8_wf : (Ty.Int cacheU8IntTy).Wf T env.prog)
+    (hunit_wf : unitTy.Wf T env.prog) (hLocalsValid : func.localsValidSize T = true)
+    (hmax1 : ¬ (Size.fromBytesConst 1 > Target.maxAtomicSize T))
+    (innerFnPtr : ThinPointer (BasicProvenance Unit)) (hInnerPtr : env.fn_ptrs.get innerFnName = some innerFnPtr)
+    (hInnerFrom : (env.fnFromPtr (.Ptr (innerFnPtr.widen none))).run = .ret (.ok innerFn))
+    (hInnerWf : Function.Wf T innerFn env.prog) (hInnerLocalsValid : innerFn.localsValidSize T = true)
+    (hInnerConv : func.calling_convention = innerFn.calling_convention) (hInnerRet : innerFn.locals.get innerFn.ret = some entry.retTy)
+    (hAbi : checkAbiCompatibility entry.retTy entry.retTy = .ret true) (hInnerArgs : innerFn.args = [])
+    (Extra : IProp GF) :
+    staticInitLockInv T N env lockName caches ∗
+      cacheCheckDerefProp T env TermPost entry.retTy entry.P ∗
+      live_fn_spec env TermPost innerFn
+        (fun args => iprop(⌜args = []⌝ ∗ cacheEntryLockTok T env entry 0 ∗ Extra))
+        (fun ret_val => iprop(entry.P ret_val ∗
+          (∃ fPub : Int, ⌜fPub = 1 ∨ fPub = 2⌝ ∗ cacheEntryLockTok T env entry fPub) ∗ Extra)) ⊢
+      live_fn_spec env TermPost func (fun args => iprop(⌜args = []⌝ ∗ Extra))
+        (fun ret_val => iprop(entry.P ret_val ∗ Extra)) := by
+  iintro Hpre
+  iapply fn_spec_to_live_fn_spec
+  iapply (fn_spec_promotedCacheOuter_noDeps_liveInner_extra hwide env TermPost N func lockName caches entry
+    innerFnName innerFn retLocal flagTmpLoc unitTmpLoc postStartBb unlockBb
+    hwf hmem hbb6 hbb7 hbb8 hret_wf hu8_wf hunit_wf hLocalsValid hmax1
+    innerFnPtr hInnerPtr hInnerFrom hInnerWf hInnerLocalsValid hInnerConv hInnerRet hAbi hInnerArgs Extra)
   iexact Hpre
 
 /-- Convenience specialization of `fn_spec_promotedCacheOuter_noDeps` when

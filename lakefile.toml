@@ -17,6 +17,9 @@ git.subDir = "IrisITree"
 rev = "b0640393044eb6e77c99993c96a6f3b341c9f6a0"
 
 [[lean_lib]]
+name = "Tools"
+
+[[lean_lib]]
 name = "Proofs"
 
 [[lean_exe]]

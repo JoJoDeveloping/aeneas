@@ -753,9 +753,7 @@ def TraitParentCoherent {T : Type} [Target T] (pc : ProgCtx T)
     (∀ implId implTys implConsts implTrs timpl,
       resolvedRef = ResolvedTraitRef.Impl implId implTys implConsts implTrs →
       findTraitImpl? pc.bundle implId = .ok timpl →
-      (timpl.impliedTraitRefs.isEmpty = true →
-        ∃ tid, pRef = ResolvedTraitRef.Builtin tid [] false) ∧
-      (timpl.impliedTraitRefs.isEmpty = false → cid < timpl.impliedTraitRefs.length) ∧
+      cid < timpl.impliedTraitRefs.length ∧
       (∀ parentId fuel rParent,
         60 ≤ fuel →
         timpl.impliedTraitRefs[cid]? = some parentId →

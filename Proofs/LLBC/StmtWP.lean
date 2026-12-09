@@ -10,9 +10,13 @@
   - Section 3: Terminator & Intrinsic Rules (`Goto`, `Switch`, `Enum` discriminant switch,
       `Abort`, `Unreachable`, `Intrinsic` step, `PrintStdout`, `PrintStderr`, `Assume`, `Exit`)
   - Section 4: `StmtInst` Polymorphic Statement Wrappers
+
+  Re-exports the public `SpecMapLocals` toolkit (`Proofs.LLBC.Lib.SpecMapLocals`) for
+  closing `fr.locals` across `StorageLive`/`StorageDead`, loops, and returns.
 -/
 import Proofs.LLBC.ExprOpsWP
 import Proofs.LLBC.IrisExt.StorageLiveReuse
+import Proofs.LLBC.Lib.SpecMapLocals
 import Proofs.MiniRust.Iris.CfgWP
 import Proofs.MiniRust.Iris.LangWP
 
@@ -407,6 +411,22 @@ theorem LCfgWP_lupd_exits (κ : InstCtx T GF pc sem) (γt : LLBCThreadId) (γf :
   · iintro %bb %th' _ ⟨Hframe', Hpool', Hupd⟩
     iapply Hupd $$ Hframe' Hpool'
 
+theorem LCfgWP_fupd_naPool (κ : InstCtx T GF pc sem) (γt : LLBCThreadId) (γf : GName)
+    (TermPost : TerminationInfo → IProp GF)
+    (tid : ThreadId) {F : CoPset}
+    {P : IProp GF} {exits : BbName → Thread (BasicMem T) → IProp GF}
+    {th : Thread (BasicMem T)} :
+    ⊢@{IProp GF}
+      (NaPool γt F -∗ |={⊤}=> NaPool γt F ∗ P) -∗
+      (P -∗ LCfgWP κ γt γf TermPost tid F exits th) -∗
+      LCfgWP κ γt γf TermPost tid F exits th := by
+  unfold LCfgWP
+  iintro Hupd Hcont Hframe Hpool
+  iapply cfg_region_wp_fupd
+  imod Hupd $$ Hpool with ⟨Hpool', HP⟩
+  imodintro
+  iapply Hcont $$ HP Hframe Hpool'
+
 theorem LCfgWP_naPool_frame (κ : InstCtx T GF pc sem) (γt : LLBCThreadId) (γf : GName)
     (TermPost : TerminationInfo → IProp GF)
     (tid : ThreadId) {F F_ext : CoPset}
@@ -489,6 +509,27 @@ theorem LCfgWP_seq (κ : InstCtx T GF pc sem) (γt : LLBCThreadId) (γf : GName)
   · iintro %bb %th' %hcur ⟨Hframe', Hpool', Hex1⟩
     iapply H2 $$ [] Hex1 Hframe' Hpool'
     ipureintro; exact hcur
+
+theorem LCfgWP_step (κ : InstCtx T GF pc sem) (γt : LLBCThreadId) (γf : GName)
+    (TermPost : TerminationInfo → IProp GF)
+    (tid : ThreadId) {F : CoPset}
+    (exits : BbName → Thread (BasicMem T) → IProp GF)
+    (th : Thread (BasicMem T)) :
+    (LLBCFrame κ γt γf -∗ NaPool γt F -∗
+      ▷ WPi (embedLangStep tid (th.stepLang pc.env).run) @>
+        langH T (threadWP pc.env TermPost) TermPost; ⊤
+        {{ th', ⌜th'.state = .Enabled⌝ ∗ LLBCFrame κ γt γf ∗ NaPool γt F ∗
+          LCfgWP κ γt γf TermPost tid F exits th' }}) ⊢@{IProp GF}
+      LCfgWP κ γt γf TermPost tid F exits th := by
+  unfold LCfgWP
+  iintro Hstep Hframe Hpool
+  iapply (cfg_region_wp_step pc.env TermPost tid _ th)
+  ihave Hwp := Hstep $$ Hframe Hpool
+  inext
+  iapply wpi_wand $$ Hwp
+  iintro %th' ⟨%hst, Hf', Hp', Hcont⟩
+  isplitr; · ipureintro; exact hst
+  iapply Hcont $$ Hf' Hp'
 
 theorem LCfgWP_stmt (κ : InstCtx T GF pc sem) (γt : LLBCThreadId) (γf : GName)
     (TermPost : TerminationInfo → IProp GF)
@@ -647,6 +688,208 @@ theorem LValTypedListWP_cons (κ : InstCtx T GF pc sem) (γt : LLBCThreadId) (γ
   isplitr; · ipureintro; rfl
   iframe Hf2 Hp2 HΦ
 
+theorem LValTypedListWP_elim (κ : InstCtx T GF pc sem) (γt : LLBCThreadId) (γf : GName)
+    (SpawnOblig : ThreadId → Thread (BasicMem T) → IProp GF)
+    (TermPost : TerminationInfo → IProp GF)
+    (tid : ThreadId) {E F₁ F₂ : CoPset}
+    {self : Thread (BasicMem T)} {ves : SpecList ValueExpr}
+    {Φ : SpecList (MrValue × Ty) → IProp GF} :
+    LValTypedListWP κ γt γf SpawnOblig TermPost tid E F₁ F₂ self ves Φ ⊢@{IProp GF}
+      LLBCFrame κ γt γf -∗ NaPool γt F₁ -∗
+        WPi (embedLangStep tid
+          (SpecList.mapStateM ves self fun arg th => th.evalValueLang pc.env arg).run) @>
+          langH T SpawnOblig TermPost; E
+          {{ fun (evalArgs, th1) =>
+            iprop(⌜th1 = self⌝ ∗ LLBCFrame κ γt γf ∗ NaPool γt F₂ ∗ Φ evalArgs) }} :=
+  .rfl
+
+theorem LValTypedListWP_wand (κ : InstCtx T GF pc sem) (γt : LLBCThreadId) (γf : GName)
+    (SpawnOblig : ThreadId → Thread (BasicMem T) → IProp GF)
+    (TermPost : TerminationInfo → IProp GF) (tid : ThreadId) {E F₁ F₂ : CoPset}
+    {self : Thread (BasicMem T)} {args : SpecList ValueExpr}
+    {Φ Ψ : SpecList (MrValue × Ty) → IProp GF} :
+    ⊢@{IProp GF}
+      (∀ evalArgs, Φ evalArgs -∗ Ψ evalArgs) -∗
+      LValTypedListWP κ γt γf SpawnOblig TermPost tid E F₁ F₂ self args Φ -∗
+      LValTypedListWP κ γt γf SpawnOblig TermPost tid E F₁ F₂ self args Ψ := by
+  unfold LValTypedListWP
+  iintro Hwand Hwp Hf Hp
+  ihave H1 := Hwp $$ Hf Hp
+  iapply wpi_wand $$ H1
+  iintro %res ⟨%hth, Hf', Hp', HΦ⟩
+  isplitr; · ipureintro; exact hth
+  iframe Hf' Hp'
+  iapply Hwand $$ HΦ
+
+theorem LValTypedListWP_mono (κ : InstCtx T GF pc sem) (γt : LLBCThreadId) (γf : GName)
+    (SpawnOblig : ThreadId → Thread (BasicMem T) → IProp GF)
+    (TermPost : TerminationInfo → IProp GF)
+    (tid : ThreadId) {E F₁ F₂ : CoPset}
+    {self : Thread (BasicMem T)} {ves : SpecList ValueExpr}
+    {Φ Ψ : SpecList (MrValue × Ty) → IProp GF}
+    (h : ∀ evalArgs, Φ evalArgs ⊢@{IProp GF} Ψ evalArgs) :
+    LValTypedListWP κ γt γf SpawnOblig TermPost tid E F₁ F₂ self ves Φ ⊢@{IProp GF}
+      LValTypedListWP κ γt γf SpawnOblig TermPost tid E F₁ F₂ self ves Ψ := by
+  iintro Hwp
+  iapply (LValTypedListWP_wand κ γt γf SpawnOblig TermPost tid) $$ [] Hwp
+  iintro %evalArgs HΦ; iapply h $$ HΦ
+
+theorem LValTypedListWP_frame_l (κ : InstCtx T GF pc sem) (γt : LLBCThreadId) (γf : GName)
+    (SpawnOblig : ThreadId → Thread (BasicMem T) → IProp GF)
+    (TermPost : TerminationInfo → IProp GF)
+    (tid : ThreadId) {E F₁ F₂ : CoPset}
+    {self : Thread (BasicMem T)} {ves : SpecList ValueExpr}
+    {R : IProp GF} {Φ : SpecList (MrValue × Ty) → IProp GF} :
+    ⊢@{IProp GF}
+      R ∗ LValTypedListWP κ γt γf SpawnOblig TermPost tid E F₁ F₂ self ves Φ -∗
+      LValTypedListWP κ γt γf SpawnOblig TermPost tid E F₁ F₂ self ves
+        (fun evalArgs => iprop(R ∗ Φ evalArgs)) := by
+  iintro ⟨HR, Hwp⟩
+  iapply (LValTypedListWP_wand κ γt γf SpawnOblig TermPost tid) $$ [HR] Hwp
+  iintro %evalArgs HΦ
+  iframe HR HΦ
+
+theorem LValTypedListWP_frame_r (κ : InstCtx T GF pc sem) (γt : LLBCThreadId) (γf : GName)
+    (SpawnOblig : ThreadId → Thread (BasicMem T) → IProp GF)
+    (TermPost : TerminationInfo → IProp GF)
+    (tid : ThreadId) {E F₁ F₂ : CoPset}
+    {self : Thread (BasicMem T)} {ves : SpecList ValueExpr}
+    {Φ : SpecList (MrValue × Ty) → IProp GF} {R : IProp GF} :
+    ⊢@{IProp GF}
+      LValTypedListWP κ γt γf SpawnOblig TermPost tid E F₁ F₂ self ves Φ ∗ R -∗
+      LValTypedListWP κ γt γf SpawnOblig TermPost tid E F₁ F₂ self ves
+        (fun evalArgs => iprop(Φ evalArgs ∗ R)) := by
+  iintro ⟨Hwp, HR⟩
+  iapply (LValTypedListWP_wand κ γt γf SpawnOblig TermPost tid) $$ [HR] Hwp
+  iintro %evalArgs HΦ
+  iframe HΦ HR
+
+theorem LValTypedListWP_fupd_l (κ : InstCtx T GF pc sem) (γt : LLBCThreadId) (γf : GName)
+    (SpawnOblig : ThreadId → Thread (BasicMem T) → IProp GF)
+    (TermPost : TerminationInfo → IProp GF)
+    (tid : ThreadId) {E F₁ F₂ : CoPset}
+    {self : Thread (BasicMem T)} {ves : SpecList ValueExpr}
+    {Φ : SpecList (MrValue × Ty) → IProp GF} :
+    (|={E}=> LValTypedListWP κ γt γf SpawnOblig TermPost tid E F₁ F₂ self ves Φ) ⊢@{IProp GF}
+      LValTypedListWP κ γt γf SpawnOblig TermPost tid E F₁ F₂ self ves Φ := by
+  unfold LValTypedListWP
+  iintro Hwp Hframe Hpool
+  imod Hwp
+  iapply Hwp $$ Hframe Hpool
+
+theorem LValTypedListWP_fupd_r (κ : InstCtx T GF pc sem) (γt : LLBCThreadId) (γf : GName)
+    (SpawnOblig : ThreadId → Thread (BasicMem T) → IProp GF)
+    (TermPost : TerminationInfo → IProp GF)
+    (tid : ThreadId) {E F₁ F₂ : CoPset}
+    {self : Thread (BasicMem T)} {ves : SpecList ValueExpr}
+    {Φ : SpecList (MrValue × Ty) → IProp GF} :
+    LValTypedListWP κ γt γf SpawnOblig TermPost tid E F₁ F₂ self ves
+      (fun evalArgs => iprop(|={E}=> Φ evalArgs)) ⊢@{IProp GF}
+      LValTypedListWP κ γt γf SpawnOblig TermPost tid E F₁ F₂ self ves Φ := by
+  unfold LValTypedListWP
+  iintro Hwp Hframe Hpool
+  iapply wpi_fupd
+  ihave H1 := Hwp $$ Hframe Hpool
+  iapply wpi_wand $$ H1
+  iintro %res ⟨%hth, Hframe', Hpool', >HΦ⟩
+  imodintro
+  isplitr; · ipureintro; exact hth
+  iframe Hframe' Hpool' HΦ
+
+theorem LValTypedListWP_lupd_l (κ : InstCtx T GF pc sem) (γt : LLBCThreadId) (γf : GName)
+    (SpawnOblig : ThreadId → Thread (BasicMem T) → IProp GF)
+    (TermPost : TerminationInfo → IProp GF)
+    (tid : ThreadId) {E F₁ F₁' F₂ : CoPset}
+    {self : Thread (BasicMem T)} {ves : SpecList ValueExpr}
+    {R : IProp GF} {Φ : SpecList (MrValue × Ty) → IProp GF} :
+    ⊢@{IProp GF}
+      LUpd κ γt γf E E F₁ F₁' R -∗
+      (R -∗ LValTypedListWP κ γt γf SpawnOblig TermPost tid E F₁' F₂ self ves Φ) -∗
+      LValTypedListWP κ γt γf SpawnOblig TermPost tid E F₁ F₂ self ves Φ := by
+  unfold LUpd LValTypedListWP
+  iintro Hupd Hcont Hframe Hpool
+  imod Hupd $$ Hframe Hpool with ⟨Hframe', Hpool', HR⟩
+  iapply Hcont $$ HR Hframe' Hpool'
+
+theorem LValTypedListWP_lupd_r (κ : InstCtx T GF pc sem) (γt : LLBCThreadId) (γf : GName)
+    (SpawnOblig : ThreadId → Thread (BasicMem T) → IProp GF)
+    (TermPost : TerminationInfo → IProp GF)
+    (tid : ThreadId) {E F₁ F₂ F₃ : CoPset}
+    {self : Thread (BasicMem T)} {ves : SpecList ValueExpr}
+    {Φ Ψ : SpecList (MrValue × Ty) → IProp GF} :
+    ⊢@{IProp GF}
+      LValTypedListWP κ γt γf SpawnOblig TermPost tid E F₁ F₂ self ves Φ -∗
+      (∀ evalArgs, Φ evalArgs -∗ LUpd κ γt γf E E F₂ F₃ (Ψ evalArgs)) -∗
+      LValTypedListWP κ γt γf SpawnOblig TermPost tid E F₁ F₃ self ves Ψ := by
+  unfold LUpd LValTypedListWP
+  iintro Hwp Hcont Hframe Hpool
+  iapply wpi_fupd
+  ihave H1 := Hwp $$ Hframe Hpool
+  iapply wpi_wand $$ H1
+  iintro %res ⟨%hth, Hframe', Hpool', HΦ⟩
+  imod Hcont $$ %res.1 HΦ Hframe' Hpool' with ⟨Hframe'', Hpool'', HΨ⟩
+  imodintro
+  isplitr; · ipureintro; exact hth
+  iframe Hframe'' Hpool'' HΨ
+
+theorem LValTypedListWP_naPool_frame (κ : InstCtx T GF pc sem) (γt : LLBCThreadId) (γf : GName)
+    (SpawnOblig : ThreadId → Thread (BasicMem T) → IProp GF)
+    (TermPost : TerminationInfo → IProp GF)
+    (tid : ThreadId) {E F₁ F₂ F_ext : CoPset}
+    {self : Thread (BasicMem T)} {ves : SpecList ValueExpr}
+    {Φ : SpecList (MrValue × Ty) → IProp GF} (hdisj : F₁ ## F_ext) :
+    LValTypedListWP κ γt γf SpawnOblig TermPost tid E F₁ F₂ self ves Φ ⊢@{IProp GF}
+      LValTypedListWP κ γt γf SpawnOblig TermPost tid E (F₁ ∪ F_ext) (F₂ ∪ F_ext) self ves Φ := by
+  unfold LValTypedListWP
+  iintro Hwp Hframe HpoolU
+  icases (NaPool_union hdisj).mp $$ HpoolU with ⟨Hpool1, HpoolExt⟩
+  ihave H1 := Hwp $$ Hframe Hpool1
+  iapply wpi_wand $$ H1
+  iintro %res ⟨%hth, Hframe', Hpool2, HΦ⟩
+  icases NaPool_disjoint $$ Hpool2 HpoolExt with %hdisj2
+  isplitr; · ipureintro; exact hth
+  iframe Hframe' HΦ
+  iapply (NaPool_union hdisj2).mpr
+  iframe Hpool2 HpoolExt
+
+theorem LValTypedListWP_naPool_mono (κ : InstCtx T GF pc sem) (γt : LLBCThreadId) (γf : GName)
+    (SpawnOblig : ThreadId → Thread (BasicMem T) → IProp GF)
+    (TermPost : TerminationInfo → IProp GF)
+    (tid : ThreadId) {E F₁ F₁' : CoPset}
+    {self : Thread (BasicMem T)} {ves : SpecList ValueExpr}
+    {Φ : SpecList (MrValue × Ty) → IProp GF} (hsub : F₁ ⊆ F₁') :
+    LValTypedListWP κ γt γf SpawnOblig TermPost tid E F₁ F₁ self ves Φ ⊢@{IProp GF}
+      LValTypedListWP κ γt γf SpawnOblig TermPost tid E F₁' F₁' self ves Φ := by
+  rw [← LawfulSet.subset_union_diff hsub]
+  exact LValTypedListWP_naPool_frame κ γt γf SpawnOblig TermPost tid LawfulSet.disjoint_diff_right
+
+theorem LValTypedListWP_noErr_weaken (κ : InstCtx T GF pc sem) (γt : LLBCThreadId) (γf : GName)
+    (SpawnOblig : ThreadId → Thread (BasicMem T) → IProp GF)
+    (TermPost : TerminationInfo → IProp GF)
+    (tid : ThreadId) {E F₁ F₂ : CoPset}
+    {self : Thread (BasicMem T)} {ves : SpecList ValueExpr}
+    {Φ : SpecList (MrValue × Ty) → IProp GF} :
+    LValTypedListWP κ γt γf SpawnOblig NoErrPost tid E F₁ F₂ self ves Φ ⊢@{IProp GF}
+      LValTypedListWP κ γt γf SpawnOblig TermPost tid E F₁ F₂ self ves Φ := by
+  unfold LValTypedListWP
+  iintro Hwp Hframe Hpool
+  iapply (wpi_lang_noErr_weaken SpawnOblig TermPost tid E E)
+  iapply Hwp $$ Hframe Hpool
+
+theorem LValTypedListWP_nil_post (κ : InstCtx T GF pc sem) (γt : LLBCThreadId) (γf : GName)
+    (SpawnOblig : ThreadId → Thread (BasicMem T) → IProp GF)
+    (TermPost : TerminationInfo → IProp GF)
+    (tid : ThreadId) {E F : CoPset} (self : Thread (BasicMem T))
+    (Φ : SpecList (MrValue × Ty) → IProp GF) :
+    Φ [] ⊢@{IProp GF} LValTypedListWP κ γt γf SpawnOblig TermPost tid E F F self [] Φ := by
+  iintro HΦ
+  ihave Hnil := LValTypedListWP_nil κ γt γf SpawnOblig TermPost tid (E := E) (F := F) self $$ []
+  · itrivial
+  iapply (LValTypedListWP_wand κ γt γf SpawnOblig TermPost tid) $$ [HΦ] Hnil
+  iintro %evalArgs %heq
+  subst heq
+  iexact HΦ
+
 theorem LCfgWP_abort (κ : InstCtx T GF pc sem) (γt : LLBCThreadId) (γf : GName)
     (TermPost : TerminationInfo → IProp GF)
     (tid : ThreadId) {F₁ F₂ F₃ : CoPset}
@@ -679,8 +922,8 @@ theorem LCfgWP_abort (κ : InstCtx T GF pc sem) (γt : LLBCThreadId) (γf : GNam
     rcases res1 with ⟨⟨p, ty⟩, th1⟩
     iintro ⟨%hth1, Hf2, Hp2, Hargs⟩
     subst th1
-    unfold LValTypedListWP
-    ihave H2 := Hargs $$ Hf2 Hp2
+    ihave H2 := LValTypedListWP_elim κ γt γf (threadWP pc.env TermPost) NoErrPost tid $$
+      Hargs Hf2 Hp2
     iapply wpi_wand $$ H2
     iintro %res2 ⟨_, _, _, Habort⟩
     iexact Habort
@@ -1015,6 +1258,47 @@ theorem lstmt_validate_live (κ : InstCtx T GF pc sem) (γt : LLBCThreadId) (γf
   iapply Hwand
   iframe Hlive' HD'
 
+/-- `Statement.Validate` rule in `LStmtWP` for `noSafePtrs` types (`ty.hasNoSafePtrs = true`),
+    discharging `checkValueDerefLang` automatically via `iwp_checkValueDerefLang_of_noSafePtrs`. -/
+theorem lstmt_validate_noSafePtrs_live (κ : InstCtx T GF pc sem) (γt : LLBCThreadId) (γf : GName)
+    (SpawnOblig : ThreadId → Thread (BasicMem T) → IProp GF)
+    (TermPost : TerminationInfo → IProp GF)
+    (tid : ThreadId) {F₁ F₂ : CoPset}
+    (self : Thread (BasicMem T)) (place : PlaceExpr) (fn_entry : Bool)
+    (Φ : Thread (BasicMem T) → IProp GF) (P : IProp GF)
+    (hplace : P ⊢@{IProp GF}
+      LPlaceWP κ γt γf SpawnOblig NoErrPost tid ⊤ F₁ F₂ self place
+        (fun p ty =>
+          iprop(∃ (v : MrValue),
+            ⌜ty.Wf T pc.env.prog ∧ Target.WidePtrWf T ∧ ty.hasNoSafePtrs = true ∧
+              (∃ init frame, self.stack = init ++ [frame])⌝ ∗
+            live_place_pts T pc.env p (.own 1) v ty ∗
+            (live_place_pts T pc.env p (.own 1) v ty -∗ Φ self)))) :
+    P ⊢@{IProp GF}
+      LStmtWP κ γt γf SpawnOblig TermPost tid ⊤ F₁ F₂ self (.Validate place fn_entry) Φ := by
+  refine lstmt_validate_live κ γt γf SpawnOblig TermPost tid self place fn_entry Φ P ?_
+  iintro HP
+  ihave H1 := hplace $$ HP
+  iapply (LPlaceWP_wand κ γt γf SpawnOblig NoErrPost tid) $$ [] H1
+  iintro %p %ty ⟨%v, %⟨hwf, hwide, hno, hstk⟩, Hlive, Hwand⟩
+  icases live_place_pts_decode pc.env p (.own 1) v ty $$ Hlive with ⟨%bs, %hdec, Hraw, #Hv⟩
+  iexists v, iprop(val_valid T pc.env v ty)
+  isplitr
+  · ipureintro
+    refine ⟨hwf, hwide, hstk, ?_⟩
+    iintro #Hv'
+    ihave Hdf := iwp_checkValueDerefLang_of_noSafePtrs SpawnOblig NoErrPost tid (Ms := ⊤)
+      pc.env v ty hno $$ Hv'
+    iapply wpi_wand $$ Hdf
+    iintro %u _; cases u; iexact Hv'
+  isplitl [Hraw]
+  · unfold live_place_pts
+    iexists bs; isplitr; · ipureintro; exact hdec
+    iframe Hraw Hv
+  isplitr [Hwand]; · iexact Hv
+  iintro ⟨Hlive', _⟩
+  iapply Hwand $$ Hlive'
+
 theorem lstmt_placeMention (κ : InstCtx T GF pc sem) (γt : LLBCThreadId) (γf : GName)
     (SpawnOblig : ThreadId → Thread (BasicMem T) → IProp GF)
     (TermPost : TerminationInfo → IProp GF)
@@ -1290,6 +1574,636 @@ theorem lstmt_storageDead_none (κ : InstCtx T GF pc sem) (γt : LLBCThreadId) (
       cases frame; rfl
     rw [hfr, ← hstack]
 
+/-! ### Raw / Untracked `StorageLive` & `StorageDead` Rules -/
+
+/-- Raw (untracked-slot) fresh `Statement.StorageLive` rule lifting
+    `iwp_evalStatement_storageLive_live` into `LStmtWP`. -/
+theorem lstmt_storageLive_raw_fresh (κ : InstCtx T GF pc sem) (γt : LLBCThreadId) (γf : GName)
+    (SpawnOblig : ThreadId → Thread (BasicMem T) → IProp GF)
+    (TermPost : TerminationInfo → IProp GF)
+    (tid : ThreadId) {E F : CoPset}
+    (self : Thread (BasicMem T)) (init : List (StackFrame (BasicMem T)))
+    (frame : StackFrame (BasicMem T)) (loc : LocalName) (ty : Ty)
+    (sz : Size) (al : Align)
+    (locals' : SpecMap LocalName (ThinPointer (BasicProvenance Unit)))
+    (hstack : self.stack = init ++ [frame])
+    (hfty : frame.func.locals.indexAtM loc = .ret ty)
+    (hlay_opt : ty.layout? T = some (.Sized sz al))
+    (hrem : frame.locals.remove loc = (none, locals'))
+    (hsz : Target.validSize T sz = true) :
+    (emp : IProp GF) ⊢@{IProp GF}
+      LStmtWP κ γt γf SpawnOblig TermPost tid E F F self (.StorageLive loc)
+        (fun th' => iprop(∃ (id : AllocId) (addr : Address),
+          ⌜addr > 0 ∧ al.isAligned addr = true ∧
+            SpecInt.inBounds (addr + sz.bytes) .Unsigned (Target.ptrSize T) = true ∧
+            th' = { self with
+              stack := init ++ [{ frame with
+                locals := locals'.insertOnly loc { addr := addr, provenance := some (id, ()) } }] }⌝ ∗
+          stackSlotTok T id .Stack addr sz al ∗
+          live_place_pts_uninit T pc.env
+            { ptr := ({ addr := addr, provenance := some (id, ()) } :
+                ThinPointer (BasicProvenance Unit)).widen none,
+              aligned := true }
+            (.own 1) ty)) := by
+  unfold LStmtWP
+  iintro _ Hframe Hpool
+  ihave Hsl := iwp_evalStatement_storageLive_live SpawnOblig TermPost tid (Ms := E)
+    self pc.env init frame loc ty sz al locals' hstack hfty hlay_opt hrem hsz $$ []
+  · itrivial
+  iapply wpi_wand $$ Hsl
+  iintro %th' Hpost
+  iframe Hframe Hpool Hpost
+
+/-- Raw (untracked-slot) reuse `Statement.StorageLive` rule consuming uninitialized
+    `stackSlotTok ∗ live_place_pts_uninit` (`iwp_evalStatement_storageLive_reuse_uninit_live`). -/
+theorem lstmt_storageLive_raw_reuse_uninit (κ : InstCtx T GF pc sem)
+    (γt : LLBCThreadId) (γf : GName)
+    (SpawnOblig : ThreadId → Thread (BasicMem T) → IProp GF)
+    (TermPost : TerminationInfo → IProp GF)
+    (tid : ThreadId) {E F : CoPset}
+    (self : Thread (BasicMem T)) (init : List (StackFrame (BasicMem T)))
+    (frame : StackFrame (BasicMem T)) (loc : LocalName) (ty : Ty) (sz : Size) (al : Align)
+    (old_ptr : ThinPointer (BasicProvenance Unit)) (old_id : AllocId)
+    (hstack : self.stack = init ++ [frame])
+    (hfty : frame.func.locals.get loc = some ty)
+    (hlay_opt : ty.layout? T = some (.Sized sz al))
+    (hwf : ty.Wf T pc.env.prog)
+    (hloc : frame.locals.get loc = some old_ptr)
+    (hprov : old_ptr.provenance = some (old_id, ())) :
+    stackSlotTok T old_id .Stack old_ptr.addr sz al ∗
+      live_place_pts_uninit T pc.env { ptr := old_ptr.widen none, aligned := true } (.own 1) ty ⊢@{IProp GF}
+      LStmtWP κ γt γf SpawnOblig TermPost tid E F F self (.StorageLive loc)
+        (fun th' => iprop(∃ (new_id : AllocId) (new_ptr : ThinPointer (BasicProvenance Unit)),
+          ⌜new_ptr.provenance = some (new_id, ()) ∧
+            0 < new_ptr.addr ∧ al.isAligned new_ptr.addr = true ∧
+            SpecInt.inBounds (new_ptr.addr + sz.bytes) .Unsigned (Target.ptrSize T) = true ∧
+            th' = { self with
+              stack := init ++ [{ frame with
+                locals := (frame.locals.remove loc).2.insertOnly loc new_ptr }] }⌝ ∗
+          stackSlotTok T new_id .Stack new_ptr.addr sz al ∗
+          live_place_pts_uninit T pc.env { ptr := new_ptr.widen none, aligned := true } (.own 1) ty)) := by
+  unfold LStmtWP
+  iintro Hpre Hframe Hpool
+  ihave Hsl := iwp_evalStatement_storageLive_reuse_uninit_live SpawnOblig TermPost tid (Ms := E)
+    self pc.env init frame loc ty sz al old_ptr old_id hstack hfty hlay_opt hwf hloc hprov $$ Hpre
+  iapply wpi_wand $$ Hsl
+  iintro %th' Hpost
+  iframe Hframe Hpool Hpost
+
+/-- Raw (untracked-slot) reuse `Statement.StorageLive` rule consuming initialized
+    `stackSlotTok ∗ live_place_pts` (`iwp_evalStatement_storageLive_reuse_pts_live`). -/
+theorem lstmt_storageLive_raw_reuse_live (κ : InstCtx T GF pc sem)
+    (γt : LLBCThreadId) (γf : GName)
+    (SpawnOblig : ThreadId → Thread (BasicMem T) → IProp GF)
+    (TermPost : TerminationInfo → IProp GF)
+    (tid : ThreadId) {E F : CoPset}
+    (self : Thread (BasicMem T)) (init : List (StackFrame (BasicMem T)))
+    (frame : StackFrame (BasicMem T)) (loc : LocalName) (ty : Ty) (sz : Size) (al : Align)
+    (old_ptr : ThinPointer (BasicProvenance Unit)) (old_id : AllocId) (v_old : MrValue)
+    (hstack : self.stack = init ++ [frame])
+    (hfty : frame.func.locals.get loc = some ty)
+    (hlay_opt : ty.layout? T = some (.Sized sz al))
+    (hwf : ty.Wf T pc.env.prog)
+    (hloc : frame.locals.get loc = some old_ptr)
+    (hprov : old_ptr.provenance = some (old_id, ())) :
+    stackSlotTok T old_id .Stack old_ptr.addr sz al ∗
+      live_place_pts T pc.env { ptr := old_ptr.widen none, aligned := true } (.own 1) v_old ty ⊢@{IProp GF}
+      LStmtWP κ γt γf SpawnOblig TermPost tid E F F self (.StorageLive loc)
+        (fun th' => iprop(∃ (new_id : AllocId) (new_ptr : ThinPointer (BasicProvenance Unit)),
+          ⌜new_ptr.provenance = some (new_id, ()) ∧
+            0 < new_ptr.addr ∧ al.isAligned new_ptr.addr = true ∧
+            SpecInt.inBounds (new_ptr.addr + sz.bytes) .Unsigned (Target.ptrSize T) = true ∧
+            th' = { self with
+              stack := init ++ [{ frame with
+                locals := (frame.locals.remove loc).2.insertOnly loc new_ptr }] }⌝ ∗
+          stackSlotTok T new_id .Stack new_ptr.addr sz al ∗
+          live_place_pts_uninit T pc.env { ptr := new_ptr.widen none, aligned := true } (.own 1) ty)) := by
+  unfold LStmtWP
+  iintro Hpre Hframe Hpool
+  ihave Hsl := iwp_evalStatement_storageLive_reuse_pts_live SpawnOblig TermPost tid (Ms := E)
+    self pc.env init frame loc ty sz al old_ptr old_id v_old hstack hfty hlay_opt hwf hloc hprov $$ Hpre
+  iapply wpi_wand $$ Hsl
+  iintro %th' Hpost
+  iframe Hframe Hpool Hpost
+
+/-- Unified raw (untracked-slot) `Statement.StorageLive` rule handling both `none` and `some old_ptr`
+    (`iwp_evalStatement_storageLive_any_live`). -/
+theorem lstmt_storageLive_raw_any (κ : InstCtx T GF pc sem)
+    (γt : LLBCThreadId) (γf : GName)
+    (SpawnOblig : ThreadId → Thread (BasicMem T) → IProp GF)
+    (TermPost : TerminationInfo → IProp GF)
+    (tid : ThreadId) {E F : CoPset}
+    (self : Thread (BasicMem T)) (init : List (StackFrame (BasicMem T)))
+    (frame : StackFrame (BasicMem T)) (loc : LocalName) (ty : Ty) (sz : Size) (al : Align)
+    (hstack : self.stack = init ++ [frame])
+    (hfty : frame.func.locals.get loc = some ty)
+    (hlay_opt : ty.layout? T = some (.Sized sz al))
+    (hwf : ty.Wf T pc.env.prog) :
+    (match frame.locals.get loc with
+      | none => emp
+      | some old_ptr =>
+        ∃ old_id, ⌜old_ptr.provenance = some (old_id, ())⌝ ∗
+          stackSlotTok T old_id .Stack old_ptr.addr sz al ∗
+          live_place_pts_uninit T pc.env { ptr := old_ptr.widen none, aligned := true } (.own 1) ty) ⊢@{IProp GF}
+      LStmtWP κ γt γf SpawnOblig TermPost tid E F F self (.StorageLive loc)
+        (fun th' => iprop(∃ (new_id : AllocId) (new_ptr : ThinPointer (BasicProvenance Unit)),
+          ⌜new_ptr.provenance = some (new_id, ()) ∧
+            0 < new_ptr.addr ∧ al.isAligned new_ptr.addr = true ∧
+            SpecInt.inBounds (new_ptr.addr + sz.bytes) .Unsigned (Target.ptrSize T) = true ∧
+            th' = { self with
+              stack := init ++ [{ frame with
+                locals := (frame.locals.remove loc).2.insertOnly loc new_ptr }] }⌝ ∗
+          stackSlotTok T new_id .Stack new_ptr.addr sz al ∗
+          live_place_pts_uninit T pc.env { ptr := new_ptr.widen none, aligned := true } (.own 1) ty)) := by
+  unfold LStmtWP
+  iintro Hpre Hframe Hpool
+  ihave Hsl := iwp_evalStatement_storageLive_any_live SpawnOblig TermPost tid (Ms := E)
+    self pc.env init frame loc ty sz al hstack hfty hlay_opt hwf $$ Hpre
+  iapply wpi_wand $$ Hsl
+  iintro %th' Hpost
+  iframe Hframe Hpool Hpost
+
+/-- Raw (untracked-slot) `Statement.StorageDead` rule consuming uninitialized
+    `stackSlotTok ∗ live_place_pts_uninit` (`iwp_evalStatement_storageDead_uninit_live`). -/
+theorem lstmt_storageDead_raw_uninit (κ : InstCtx T GF pc sem)
+    (γt : LLBCThreadId) (γf : GName)
+    (SpawnOblig : ThreadId → Thread (BasicMem T) → IProp GF)
+    (TermPost : TerminationInfo → IProp GF)
+    (tid : ThreadId) {E F : CoPset}
+    (self : Thread (BasicMem T)) (init : List (StackFrame (BasicMem T)))
+    (frame : StackFrame (BasicMem T)) (loc : LocalName) (ty : Ty)
+    (sz : Size) (al : Align) (ptr : ThinPointer (BasicProvenance Unit))
+    (locals' : SpecMap LocalName (ThinPointer (BasicProvenance Unit)))
+    (id : AllocId)
+    (hstack : self.stack = init ++ [frame])
+    (hfty : frame.func.locals.indexAtM loc = .ret ty)
+    (hlay_opt : ty.layout? T = some (.Sized sz al))
+    (hrem : frame.locals.remove loc = (some ptr, locals'))
+    (hprov : ptr.provenance = some (id, ())) :
+    stackSlotTok T id .Stack ptr.addr sz al ∗
+      live_place_pts_uninit T pc.env { ptr := ptr.widen none, aligned := true } (.own 1) ty ⊢@{IProp GF}
+      LStmtWP κ γt γf SpawnOblig TermPost tid E F F self (.StorageDead loc)
+        (fun th' => iprop(⌜th' = { self with stack := init ++ [{ frame with locals := locals' }] }⌝)) := by
+  unfold LStmtWP
+  iintro Hpre Hframe Hpool
+  ihave Hsd := iwp_evalStatement_storageDead_uninit_live SpawnOblig TermPost tid (Ms := E)
+    self pc.env init frame loc ty sz al ptr locals' id hstack hfty hlay_opt hrem hprov $$ Hpre
+  iapply wpi_wand $$ Hsd
+  iintro %th' %hth
+  iframe Hframe Hpool
+  ipureintro; exact hth
+
+/-- Raw (untracked-slot) `Statement.StorageDead` rule consuming initialized
+    `stackSlotTok ∗ live_place_pts` (`iwp_evalStatement_storageDead_live`). -/
+theorem lstmt_storageDead_raw_live (κ : InstCtx T GF pc sem)
+    (γt : LLBCThreadId) (γf : GName)
+    (SpawnOblig : ThreadId → Thread (BasicMem T) → IProp GF)
+    (TermPost : TerminationInfo → IProp GF)
+    (tid : ThreadId) {E F : CoPset}
+    (self : Thread (BasicMem T)) (init : List (StackFrame (BasicMem T)))
+    (frame : StackFrame (BasicMem T)) (loc : LocalName) (ty : Ty)
+    (sz : Size) (al : Align) (ptr : ThinPointer (BasicProvenance Unit))
+    (locals' : SpecMap LocalName (ThinPointer (BasicProvenance Unit)))
+    (id : AllocId) (v : MrValue)
+    (hstack : self.stack = init ++ [frame])
+    (hfty : frame.func.locals.indexAtM loc = .ret ty)
+    (hlay_opt : ty.layout? T = some (.Sized sz al))
+    (hrem : frame.locals.remove loc = (some ptr, locals'))
+    (hprov : ptr.provenance = some (id, ())) :
+    stackSlotTok T id .Stack ptr.addr sz al ∗
+      live_place_pts T pc.env { ptr := ptr.widen none, aligned := true } (.own 1) v ty ⊢@{IProp GF}
+      LStmtWP κ γt γf SpawnOblig TermPost tid E F F self (.StorageDead loc)
+        (fun th' => iprop(⌜th' = { self with stack := init ++ [{ frame with locals := locals' }] }⌝)) := by
+  unfold LStmtWP
+  iintro Hpre Hframe Hpool
+  ihave Hsd := iwp_evalStatement_storageDead_live SpawnOblig TermPost tid (Ms := E)
+    self pc.env init frame loc ty sz al ptr locals' id v hstack hfty hlay_opt hrem hprov $$ Hpre
+  iapply wpi_wand $$ Hsd
+  iintro %th' %hth
+  iframe Hframe Hpool
+  ipureintro; exact hth
+
+/-! ### `specMapSorted`-Preserving `StorageLive` & `StorageDead` Rules -/
+
+/-- `specMapSorted`-preserving `lstmt_storageLive_fresh`. -/
+theorem lstmt_storageLive_fresh_sorted (κ : InstCtx T GF pc sem)
+    (γt : LLBCThreadId) (γf : GName)
+    (SpawnOblig : ThreadId → Thread (BasicMem T) → IProp GF)
+    (TermPost : TerminationInfo → IProp GF)
+    (tid : ThreadId) {E F : CoPset}
+    (self : Thread (BasicMem T)) (init : List (StackFrame (BasicMem T)))
+    (frame : StackFrame (BasicMem T)) (x : Nat) (pty : PolyTyId)
+    {rty : ResolvedTy} {sz : Size} {al : Align}
+    (hstack : self.stack = init ++ [frame])
+    (hsorted : LLBC.IrisExt.specMapSorted frame.locals)
+    (hres : κ.resolvePoly? pty false 64 = .ok rty)
+    (hlay : rty.ty.layout? T = some (.Sized sz al))
+    (hwf : rty.ty.Wf T pc.env.prog)
+    (hfty : frame.func.locals.get ⟨mkName x⟩ = some rty.ty)
+    (hget : frame.locals.get ⟨mkName x⟩ = none) :
+    (emp : IProp GF) ⊢@{IProp GF}
+      LStmtWP κ γt γf SpawnOblig TermPost tid E F F self (.StorageLive ⟨mkName x⟩)
+        (fun th' => iprop(∃ (id : AllocId) (ba : Address),
+          ⌜0 < ba ∧ al.isAligned ba = true ∧
+            SpecInt.inBounds (ba + sz.bytes) .Unsigned (Target.ptrSize T) = true ∧
+            LLBC.IrisExt.specMapSorted (frame.locals.insertOnly ⟨mkName x⟩
+              { addr := ba, provenance := some (id, ()) }) ∧
+            (∀ y, y ≠ ⟨mkName x⟩ →
+              (frame.locals.insertOnly ⟨mkName x⟩
+                { addr := ba, provenance := some (id, ()) }).get y = frame.locals.get y) ∧
+            th' = { self with stack := init ++ [{ frame with
+              locals := frame.locals.insertOnly ⟨mkName x⟩
+                { addr := ba, provenance := some (id, ()) } }] }⌝ ∗
+          localPlace T { frame with
+            locals := frame.locals.insertOnly ⟨mkName x⟩
+              { addr := ba, provenance := some (id, ()) } } x id ba rty.ty sz al ∗
+          locOwn (GF := GF) γf (.alloc id) pty .bot)) := by
+  iintro Hemp
+  ihave Hsl := lstmt_storageLive_fresh κ γt γf SpawnOblig TermPost tid (E := E) (F := F)
+    self init frame x pty hstack hres hlay hwf hfty hget $$ Hemp
+  iapply (LStmtWP_wand κ γt γf SpawnOblig TermPost tid) $$ [] Hsl
+  iintro %th' ⟨%id, %ba, %⟨hgt, hal, hinb, hth⟩, Hloc, Hown⟩
+  iexists id, ba
+  isplitr
+  · ipureintro
+    refine ⟨hgt, hal, hinb,
+      LLBC.IrisExt.specMapSorted_insertOnly frame.locals ⟨mkName x⟩ _ hsorted,
+      fun y hy => LLBC.IrisExt.specMap_get_insertOnly_ne frame.locals hy.symm _,
+      hth⟩
+  iframe Hloc Hown
+
+/-- `specMapSorted`-preserving `lstmt_storageLive_reuse_uninit`, simplifying the updated locals
+    to `frame.locals.insertOnly ⟨mkName x⟩ new_ptr`. -/
+theorem lstmt_storageLive_reuse_uninit_sorted (κ : InstCtx T GF pc sem)
+    (γt : LLBCThreadId) (γf : GName)
+    (SpawnOblig : ThreadId → Thread (BasicMem T) → IProp GF)
+    (TermPost : TerminationInfo → IProp GF)
+    (tid : ThreadId) {E F : CoPset}
+    (self : Thread (BasicMem T)) (init : List (StackFrame (BasicMem T)))
+    (frame : StackFrame (BasicMem T)) (x : Nat) (pty : PolyTyId)
+    {rty : ResolvedTy} {sz : Size} {al : Align} (old_id : AllocId) (old_ba : Address)
+    (hstack : self.stack = init ++ [frame])
+    (hsorted : LLBC.IrisExt.specMapSorted frame.locals)
+    (hres : κ.resolvePoly? pty false 64 = .ok rty)
+    (hlay : rty.ty.layout? T = some (.Sized sz al))
+    (hwf : rty.ty.Wf T pc.env.prog) :
+    localPlace T frame x old_id old_ba rty.ty sz al -∗
+    locOwn (GF := GF) γf (.alloc old_id) pty .bot -∗
+    LStmtWP κ γt γf SpawnOblig TermPost tid E F F self (.StorageLive ⟨mkName x⟩)
+      (fun th' => iprop(∃ (new_id : AllocId) (new_ptr : ThinPointer (BasicProvenance Unit)),
+        ⌜new_ptr.provenance = some (new_id, ()) ∧
+          0 < new_ptr.addr ∧ al.isAligned new_ptr.addr = true ∧
+          SpecInt.inBounds (new_ptr.addr + sz.bytes) .Unsigned (Target.ptrSize T) = true ∧
+          LLBC.IrisExt.specMapSorted (frame.locals.insertOnly ⟨mkName x⟩ new_ptr) ∧
+          (∀ y, y ≠ ⟨mkName x⟩ →
+            (frame.locals.insertOnly ⟨mkName x⟩ new_ptr).get y = frame.locals.get y) ∧
+          th' = { self with stack := init ++ [{ frame with
+            locals := frame.locals.insertOnly ⟨mkName x⟩ new_ptr }] }⌝ ∗
+        localPlace T { frame with
+          locals := frame.locals.insertOnly ⟨mkName x⟩ new_ptr }
+          x new_id new_ptr.addr rty.ty sz al ∗
+        locOwn (GF := GF) γf (.alloc new_id) pty .bot)) := by
+  iintro Hloc Hown
+  ihave Hsl := lstmt_storageLive_reuse_uninit κ γt γf SpawnOblig TermPost tid (E := E) (F := F)
+    self init frame x pty old_id old_ba hstack hres hlay hwf $$ Hloc Hown
+  iapply (LStmtWP_wand κ γt γf SpawnOblig TermPost tid) $$ [] Hsl
+  iintro %th' ⟨%new_id, %new_ptr, %⟨hnp, hgt, hal, hinb, hth⟩, Hloc', Hown'⟩
+  have heq_map : (frame.locals.remove ⟨mkName x⟩).2.insertOnly ⟨mkName x⟩ new_ptr =
+      frame.locals.insertOnly ⟨mkName x⟩ new_ptr :=
+    LLBC.IrisExt.specMap_remove_insertOnly_eq_insert_of_sorted frame.locals ⟨mkName x⟩ new_ptr hsorted
+  rw [heq_map] at hth
+  iexists new_id, new_ptr
+  isplitr
+  · ipureintro
+    refine ⟨hnp, hgt, hal, hinb,
+      LLBC.IrisExt.specMapSorted_insertOnly frame.locals ⟨mkName x⟩ new_ptr hsorted,
+      fun y hy => LLBC.IrisExt.specMap_get_insertOnly_ne frame.locals hy.symm new_ptr,
+      hth⟩
+  rw [heq_map]
+  iframe Hloc' Hown'
+
+/-- `specMapSorted`-preserving `lstmt_storageDead_uninit`, discharging `hrem` internally from
+    `localPlace` and `hsorted` and exposing `specMapSorted` and `get` facts in the postcondition. -/
+theorem lstmt_storageDead_uninit_sorted (κ : InstCtx T GF pc sem)
+    (γt : LLBCThreadId) (γf : GName)
+    (SpawnOblig : ThreadId → Thread (BasicMem T) → IProp GF)
+    (TermPost : TerminationInfo → IProp GF)
+    (tid : ThreadId) {E F : CoPset}
+    (self : Thread (BasicMem T)) (init : List (StackFrame (BasicMem T)))
+    (frame : StackFrame (BasicMem T)) (x : Nat) (pty : PolyTyId)
+    {rty : ResolvedTy} {sz : Size} {al : Align} (id : AllocId) (ba : Address)
+    (hstack : self.stack = init ++ [frame])
+    (hsorted : LLBC.IrisExt.specMapSorted frame.locals)
+    (hres : κ.resolvePoly? pty false 64 = .ok rty) :
+    localPlace T frame x id ba rty.ty sz al -∗
+    locOwn (GF := GF) γf (.alloc id) pty .bot -∗
+    LStmtWP κ γt γf SpawnOblig TermPost tid E F F self (.StorageDead ⟨mkName x⟩)
+      (fun th' => iprop(∃ locals',
+        ⌜frame.locals.remove ⟨mkName x⟩ = (some { addr := ba, provenance := some (id, ()) }, locals') ∧
+          LLBC.IrisExt.specMapSorted locals' ∧
+          locals'.get ⟨mkName x⟩ = none ∧
+          (∀ y, y ≠ ⟨mkName x⟩ → locals'.get y = frame.locals.get y) ∧
+          th' = { self with stack := init ++ [{ frame with locals := locals' }] }⌝)) := by
+  iintro #Hloc Hown
+  have hget_extract : localPlace T frame x id ba rty.ty sz al ⊢@{IProp GF}
+      ⌜frame.func.locals.get ⟨mkName x⟩ = some rty.ty ∧
+        frame.locals.get ⟨mkName x⟩ = some { addr := ba, provenance := some (id, ()) }⌝ := by
+    unfold localPlace; iintro ⟨%h, _⟩; ipureintro; exact h
+  icases hget_extract $$ Hloc with %⟨_, hget⟩
+  obtain ⟨locals', hrem, hsorted', hnone, hne⟩ :=
+    LLBC.IrisExt.specMap_remove_of_sorted_get_some frame.locals ⟨mkName x⟩
+      { addr := ba, provenance := some (id, ()) } hsorted hget
+  ihave Hsd := lstmt_storageDead_uninit κ γt γf SpawnOblig TermPost tid (E := E) (F := F)
+    self init frame x pty id ba { addr := ba, provenance := some (id, ()) } locals'
+    hstack hres hrem $$ Hloc Hown
+  iapply (LStmtWP_wand κ γt γf SpawnOblig TermPost tid) $$ [] Hsd
+  iintro %th' %hth
+  iexists locals'
+  ipureintro
+  exact ⟨hrem, hsorted', hnone, hne, hth⟩
+
+/-- `specMapSorted`-preserving raw fresh `Statement.StorageLive` rule. -/
+theorem lstmt_storageLive_raw_fresh_sorted (κ : InstCtx T GF pc sem)
+    (γt : LLBCThreadId) (γf : GName)
+    (SpawnOblig : ThreadId → Thread (BasicMem T) → IProp GF)
+    (TermPost : TerminationInfo → IProp GF)
+    (tid : ThreadId) {E F : CoPset}
+    (self : Thread (BasicMem T)) (init : List (StackFrame (BasicMem T)))
+    (frame : StackFrame (BasicMem T)) (loc : LocalName) (ty : Ty)
+    (sz : Size) (al : Align)
+    (hstack : self.stack = init ++ [frame])
+    (hsorted : LLBC.IrisExt.specMapSorted frame.locals)
+    (hfty : frame.func.locals.get loc = some ty)
+    (hlay_opt : ty.layout? T = some (.Sized sz al))
+    (hwf : ty.Wf T pc.env.prog)
+    (hget : frame.locals.get loc = none) :
+    (emp : IProp GF) ⊢@{IProp GF}
+      LStmtWP κ γt γf SpawnOblig TermPost tid E F F self (.StorageLive loc)
+        (fun th' => iprop(∃ (id : AllocId) (addr : Address),
+          ⌜addr > 0 ∧ al.isAligned addr = true ∧
+            SpecInt.inBounds (addr + sz.bytes) .Unsigned (Target.ptrSize T) = true ∧
+            LLBC.IrisExt.specMapSorted (frame.locals.insertOnly loc
+              { addr := addr, provenance := some (id, ()) }) ∧
+            (frame.locals.insertOnly loc
+              { addr := addr, provenance := some (id, ()) }).get loc =
+              some { addr := addr, provenance := some (id, ()) } ∧
+            (∀ y, y ≠ loc →
+              (frame.locals.insertOnly loc
+                { addr := addr, provenance := some (id, ()) }).get y = frame.locals.get y) ∧
+            th' = { self with
+              stack := init ++ [{ frame with
+                locals := frame.locals.insertOnly loc
+                  { addr := addr, provenance := some (id, ()) } }] }⌝ ∗
+          stackSlotTok T id .Stack addr sz al ∗
+          live_place_pts_uninit T pc.env
+            { ptr := ({ addr := addr, provenance := some (id, ()) } :
+                ThinPointer (BasicProvenance Unit)).widen none,
+              aligned := true }
+            (.own 1) ty)) := by
+  have hidx : frame.func.locals.indexAtM loc = .ret ty := by
+    dsimp [SpecMap.indexAtM]; rw [hfty]; rfl
+  have hsz : Target.validSize T sz = true :=
+    ty_wf_layout_sized_validSize T pc.env.prog ty sz al hwf hlay_opt
+  have hrem : frame.locals.remove loc = (none, frame.locals) :=
+    specMap_remove_none_of_get_none frame.locals loc hget
+  iintro Hemp
+  ihave Hsl := lstmt_storageLive_raw_fresh κ γt γf SpawnOblig TermPost tid (E := E) (F := F)
+    self init frame loc ty sz al frame.locals hstack hidx hlay_opt hrem hsz $$ Hemp
+  iapply (LStmtWP_wand κ γt γf SpawnOblig TermPost tid) $$ [] Hsl
+  iintro %th' ⟨%id, %addr, %⟨hgt, hal, hinb, hth⟩, Htok, Huninit⟩
+  iexists id, addr
+  isplitr
+  · ipureintro
+    refine ⟨hgt, hal, hinb,
+      LLBC.IrisExt.specMapSorted_insertOnly frame.locals loc _ hsorted,
+      LLBC.IrisExt.specMap_get_insertOnly_self frame.locals loc _,
+      fun y hy => LLBC.IrisExt.specMap_get_insertOnly_ne frame.locals hy.symm _,
+      hth⟩
+  iframe Htok Huninit
+
+/-- `specMapSorted`-preserving raw reuse `Statement.StorageLive` rule (uninitialized slot). -/
+theorem lstmt_storageLive_raw_reuse_uninit_sorted (κ : InstCtx T GF pc sem)
+    (γt : LLBCThreadId) (γf : GName)
+    (SpawnOblig : ThreadId → Thread (BasicMem T) → IProp GF)
+    (TermPost : TerminationInfo → IProp GF)
+    (tid : ThreadId) {E F : CoPset}
+    (self : Thread (BasicMem T)) (init : List (StackFrame (BasicMem T)))
+    (frame : StackFrame (BasicMem T)) (loc : LocalName) (ty : Ty) (sz : Size) (al : Align)
+    (old_ptr : ThinPointer (BasicProvenance Unit)) (old_id : AllocId)
+    (hstack : self.stack = init ++ [frame])
+    (hsorted : LLBC.IrisExt.specMapSorted frame.locals)
+    (hfty : frame.func.locals.get loc = some ty)
+    (hlay_opt : ty.layout? T = some (.Sized sz al))
+    (hwf : ty.Wf T pc.env.prog)
+    (hloc : frame.locals.get loc = some old_ptr)
+    (hprov : old_ptr.provenance = some (old_id, ())) :
+    stackSlotTok T old_id .Stack old_ptr.addr sz al ∗
+      live_place_pts_uninit T pc.env { ptr := old_ptr.widen none, aligned := true } (.own 1) ty ⊢@{IProp GF}
+      LStmtWP κ γt γf SpawnOblig TermPost tid E F F self (.StorageLive loc)
+        (fun th' => iprop(∃ (new_id : AllocId) (new_ptr : ThinPointer (BasicProvenance Unit)),
+          ⌜new_ptr.provenance = some (new_id, ()) ∧
+            0 < new_ptr.addr ∧ al.isAligned new_ptr.addr = true ∧
+            SpecInt.inBounds (new_ptr.addr + sz.bytes) .Unsigned (Target.ptrSize T) = true ∧
+            LLBC.IrisExt.specMapSorted (frame.locals.insertOnly loc new_ptr) ∧
+            (frame.locals.insertOnly loc new_ptr).get loc = some new_ptr ∧
+            (∀ y, y ≠ loc →
+              (frame.locals.insertOnly loc new_ptr).get y = frame.locals.get y) ∧
+            th' = { self with
+              stack := init ++ [{ frame with
+                locals := frame.locals.insertOnly loc new_ptr }] }⌝ ∗
+          stackSlotTok T new_id .Stack new_ptr.addr sz al ∗
+          live_place_pts_uninit T pc.env { ptr := new_ptr.widen none, aligned := true } (.own 1) ty)) := by
+  unfold LStmtWP
+  iintro Hpre Hframe Hpool
+  ihave Hsl := iwp_evalStatement_storageLive_reuse_uninit_live_sorted SpawnOblig TermPost tid (Ms := E)
+    self pc.env init frame loc ty sz al old_ptr old_id hstack hsorted hfty hlay_opt hwf hloc hprov $$ Hpre
+  iapply wpi_wand $$ Hsl
+  iintro %th' ⟨%new_id, %new_ptr, %⟨hnp, hgt, hal, hinb, hsorted', hth⟩, Htok, Huninit⟩
+  iframe Hframe Hpool
+  iexists new_id, new_ptr
+  isplitr
+  · ipureintro
+    exact ⟨hnp, hgt, hal, hinb, hsorted',
+      LLBC.IrisExt.specMap_get_insertOnly_self frame.locals loc new_ptr,
+      fun y hy => LLBC.IrisExt.specMap_get_insertOnly_ne frame.locals hy.symm new_ptr,
+      hth⟩
+  iframe Htok Huninit
+
+/-- `specMapSorted`-preserving raw reuse `Statement.StorageLive` rule (initialized slot). -/
+theorem lstmt_storageLive_raw_reuse_live_sorted (κ : InstCtx T GF pc sem)
+    (γt : LLBCThreadId) (γf : GName)
+    (SpawnOblig : ThreadId → Thread (BasicMem T) → IProp GF)
+    (TermPost : TerminationInfo → IProp GF)
+    (tid : ThreadId) {E F : CoPset}
+    (self : Thread (BasicMem T)) (init : List (StackFrame (BasicMem T)))
+    (frame : StackFrame (BasicMem T)) (loc : LocalName) (ty : Ty) (sz : Size) (al : Align)
+    (old_ptr : ThinPointer (BasicProvenance Unit)) (old_id : AllocId) (v_old : MrValue)
+    (hstack : self.stack = init ++ [frame])
+    (hsorted : LLBC.IrisExt.specMapSorted frame.locals)
+    (hfty : frame.func.locals.get loc = some ty)
+    (hlay_opt : ty.layout? T = some (.Sized sz al))
+    (hwf : ty.Wf T pc.env.prog)
+    (hloc : frame.locals.get loc = some old_ptr)
+    (hprov : old_ptr.provenance = some (old_id, ())) :
+    stackSlotTok T old_id .Stack old_ptr.addr sz al ∗
+      live_place_pts T pc.env { ptr := old_ptr.widen none, aligned := true } (.own 1) v_old ty ⊢@{IProp GF}
+      LStmtWP κ γt γf SpawnOblig TermPost tid E F F self (.StorageLive loc)
+        (fun th' => iprop(∃ (new_id : AllocId) (new_ptr : ThinPointer (BasicProvenance Unit)),
+          ⌜new_ptr.provenance = some (new_id, ()) ∧
+            0 < new_ptr.addr ∧ al.isAligned new_ptr.addr = true ∧
+            SpecInt.inBounds (new_ptr.addr + sz.bytes) .Unsigned (Target.ptrSize T) = true ∧
+            LLBC.IrisExt.specMapSorted (frame.locals.insertOnly loc new_ptr) ∧
+            (frame.locals.insertOnly loc new_ptr).get loc = some new_ptr ∧
+            (∀ y, y ≠ loc →
+              (frame.locals.insertOnly loc new_ptr).get y = frame.locals.get y) ∧
+            th' = { self with
+              stack := init ++ [{ frame with
+                locals := frame.locals.insertOnly loc new_ptr }] }⌝ ∗
+          stackSlotTok T new_id .Stack new_ptr.addr sz al ∗
+          live_place_pts_uninit T pc.env { ptr := new_ptr.widen none, aligned := true } (.own 1) ty)) := by
+  unfold LStmtWP
+  iintro Hpre Hframe Hpool
+  ihave Hsl := iwp_evalStatement_storageLive_reuse_pts_live_sorted SpawnOblig TermPost tid (Ms := E)
+    self pc.env init frame loc ty sz al old_ptr old_id v_old hstack hsorted hfty hlay_opt hwf hloc hprov $$ Hpre
+  iapply wpi_wand $$ Hsl
+  iintro %th' ⟨%new_id, %new_ptr, %⟨hnp, hgt, hal, hinb, hsorted', hth⟩, Htok, Huninit⟩
+  iframe Hframe Hpool
+  iexists new_id, new_ptr
+  isplitr
+  · ipureintro
+    exact ⟨hnp, hgt, hal, hinb, hsorted',
+      LLBC.IrisExt.specMap_get_insertOnly_self frame.locals loc new_ptr,
+      fun y hy => LLBC.IrisExt.specMap_get_insertOnly_ne frame.locals hy.symm new_ptr,
+      hth⟩
+  iframe Htok Huninit
+
+/-- `specMapSorted`-preserving unified raw `Statement.StorageLive` rule. -/
+theorem lstmt_storageLive_raw_any_sorted (κ : InstCtx T GF pc sem)
+    (γt : LLBCThreadId) (γf : GName)
+    (SpawnOblig : ThreadId → Thread (BasicMem T) → IProp GF)
+    (TermPost : TerminationInfo → IProp GF)
+    (tid : ThreadId) {E F : CoPset}
+    (self : Thread (BasicMem T)) (init : List (StackFrame (BasicMem T)))
+    (frame : StackFrame (BasicMem T)) (loc : LocalName) (ty : Ty) (sz : Size) (al : Align)
+    (hstack : self.stack = init ++ [frame])
+    (hsorted : LLBC.IrisExt.specMapSorted frame.locals)
+    (hfty : frame.func.locals.get loc = some ty)
+    (hlay_opt : ty.layout? T = some (.Sized sz al))
+    (hwf : ty.Wf T pc.env.prog) :
+    (match frame.locals.get loc with
+      | none => emp
+      | some old_ptr =>
+        ∃ old_id, ⌜old_ptr.provenance = some (old_id, ())⌝ ∗
+          stackSlotTok T old_id .Stack old_ptr.addr sz al ∗
+          live_place_pts_uninit T pc.env { ptr := old_ptr.widen none, aligned := true } (.own 1) ty) ⊢@{IProp GF}
+      LStmtWP κ γt γf SpawnOblig TermPost tid E F F self (.StorageLive loc)
+        (fun th' => iprop(∃ (new_id : AllocId) (new_ptr : ThinPointer (BasicProvenance Unit)),
+          ⌜new_ptr.provenance = some (new_id, ()) ∧
+            0 < new_ptr.addr ∧ al.isAligned new_ptr.addr = true ∧
+            SpecInt.inBounds (new_ptr.addr + sz.bytes) .Unsigned (Target.ptrSize T) = true ∧
+            LLBC.IrisExt.specMapSorted (frame.locals.insertOnly loc new_ptr) ∧
+            (frame.locals.insertOnly loc new_ptr).get loc = some new_ptr ∧
+            (∀ y, y ≠ loc →
+              (frame.locals.insertOnly loc new_ptr).get y = frame.locals.get y) ∧
+            th' = { self with
+              stack := init ++ [{ frame with
+                locals := frame.locals.insertOnly loc new_ptr }] }⌝ ∗
+          stackSlotTok T new_id .Stack new_ptr.addr sz al ∗
+          live_place_pts_uninit T pc.env { ptr := new_ptr.widen none, aligned := true } (.own 1) ty)) := by
+  unfold LStmtWP
+  iintro Hpre Hframe Hpool
+  ihave Hsl := iwp_evalStatement_storageLive_any_live_sorted SpawnOblig TermPost tid (Ms := E)
+    self pc.env init frame loc ty sz al hstack hsorted hfty hlay_opt hwf $$ Hpre
+  iapply wpi_wand $$ Hsl
+  iintro %th' ⟨%new_id, %new_ptr, %⟨hnp, hgt, hal, hinb, hsorted', hth⟩, Htok, Huninit⟩
+  iframe Hframe Hpool
+  iexists new_id, new_ptr
+  isplitr
+  · ipureintro
+    exact ⟨hnp, hgt, hal, hinb, hsorted',
+      LLBC.IrisExt.specMap_get_insertOnly_self frame.locals loc new_ptr,
+      fun y hy => LLBC.IrisExt.specMap_get_insertOnly_ne frame.locals hy.symm new_ptr,
+      hth⟩
+  iframe Htok Huninit
+
+/-- `specMapSorted`-preserving raw `Statement.StorageDead` rule (uninitialized slot),
+    discharging `hrem` internally from `hloc` and `hsorted`. -/
+theorem lstmt_storageDead_raw_uninit_sorted (κ : InstCtx T GF pc sem)
+    (γt : LLBCThreadId) (γf : GName)
+    (SpawnOblig : ThreadId → Thread (BasicMem T) → IProp GF)
+    (TermPost : TerminationInfo → IProp GF)
+    (tid : ThreadId) {E F : CoPset}
+    (self : Thread (BasicMem T)) (init : List (StackFrame (BasicMem T)))
+    (frame : StackFrame (BasicMem T)) (loc : LocalName) (ty : Ty)
+    (sz : Size) (al : Align) (ptr : ThinPointer (BasicProvenance Unit))
+    (id : AllocId)
+    (hstack : self.stack = init ++ [frame])
+    (hsorted : LLBC.IrisExt.specMapSorted frame.locals)
+    (hfty : frame.func.locals.get loc = some ty)
+    (hlay_opt : ty.layout? T = some (.Sized sz al))
+    (hloc : frame.locals.get loc = some ptr)
+    (hprov : ptr.provenance = some (id, ())) :
+    stackSlotTok T id .Stack ptr.addr sz al ∗
+      live_place_pts_uninit T pc.env { ptr := ptr.widen none, aligned := true } (.own 1) ty ⊢@{IProp GF}
+      LStmtWP κ γt γf SpawnOblig TermPost tid E F F self (.StorageDead loc)
+        (fun th' => iprop(∃ locals',
+          ⌜frame.locals.remove loc = (some ptr, locals') ∧
+            LLBC.IrisExt.specMapSorted locals' ∧
+            locals'.get loc = none ∧
+            (∀ y, y ≠ loc → locals'.get y = frame.locals.get y) ∧
+            th' = { self with stack := init ++ [{ frame with locals := locals' }] }⌝)) := by
+  have hidx : frame.func.locals.indexAtM loc = .ret ty := by
+    dsimp [SpecMap.indexAtM]; rw [hfty]; rfl
+  obtain ⟨locals', hrem, hsorted', hnone, hne⟩ :=
+    LLBC.IrisExt.specMap_remove_of_sorted_get_some frame.locals loc ptr hsorted hloc
+  iintro Hpre
+  ihave Hsd := lstmt_storageDead_raw_uninit κ γt γf SpawnOblig TermPost tid (E := E) (F := F)
+    self init frame loc ty sz al ptr locals' id hstack hidx hlay_opt hrem hprov $$ Hpre
+  iapply (LStmtWP_wand κ γt γf SpawnOblig TermPost tid) $$ [] Hsd
+  iintro %th' %hth
+  iexists locals'
+  ipureintro
+  exact ⟨hrem, hsorted', hnone, hne, hth⟩
+
+/-- `specMapSorted`-preserving raw `Statement.StorageDead` rule (initialized slot),
+    discharging `hrem` internally from `hloc` and `hsorted`. -/
+theorem lstmt_storageDead_raw_live_sorted (κ : InstCtx T GF pc sem)
+    (γt : LLBCThreadId) (γf : GName)
+    (SpawnOblig : ThreadId → Thread (BasicMem T) → IProp GF)
+    (TermPost : TerminationInfo → IProp GF)
+    (tid : ThreadId) {E F : CoPset}
+    (self : Thread (BasicMem T)) (init : List (StackFrame (BasicMem T)))
+    (frame : StackFrame (BasicMem T)) (loc : LocalName) (ty : Ty)
+    (sz : Size) (al : Align) (ptr : ThinPointer (BasicProvenance Unit))
+    (id : AllocId) (v : MrValue)
+    (hstack : self.stack = init ++ [frame])
+    (hsorted : LLBC.IrisExt.specMapSorted frame.locals)
+    (hfty : frame.func.locals.get loc = some ty)
+    (hlay_opt : ty.layout? T = some (.Sized sz al))
+    (hloc : frame.locals.get loc = some ptr)
+    (hprov : ptr.provenance = some (id, ())) :
+    stackSlotTok T id .Stack ptr.addr sz al ∗
+      live_place_pts T pc.env { ptr := ptr.widen none, aligned := true } (.own 1) v ty ⊢@{IProp GF}
+      LStmtWP κ γt γf SpawnOblig TermPost tid E F F self (.StorageDead loc)
+        (fun th' => iprop(∃ locals',
+          ⌜frame.locals.remove loc = (some ptr, locals') ∧
+            LLBC.IrisExt.specMapSorted locals' ∧
+            locals'.get loc = none ∧
+            (∀ y, y ≠ loc → locals'.get y = frame.locals.get y) ∧
+            th' = { self with stack := init ++ [{ frame with locals := locals' }] }⌝)) := by
+  have hidx : frame.func.locals.indexAtM loc = .ret ty := by
+    dsimp [SpecMap.indexAtM]; rw [hfty]; rfl
+  obtain ⟨locals', hrem, hsorted', hnone, hne⟩ :=
+    LLBC.IrisExt.specMap_remove_of_sorted_get_some frame.locals loc ptr hsorted hloc
+  iintro Hpre
+  ihave Hsd := lstmt_storageDead_raw_live κ γt γf SpawnOblig TermPost tid (E := E) (F := F)
+    self init frame loc ty sz al ptr locals' id v hstack hidx hlay_opt hrem hprov $$ Hpre
+  iapply (LStmtWP_wand κ γt γf SpawnOblig TermPost tid) $$ [] Hsd
+  iintro %th' %hth
+  iexists locals'
+  ipureintro
+  exact ⟨hrem, hsorted', hnone, hne, hth⟩
+
 end StatementRules
 
 /-! ## Section 3: Terminator & Intrinsic Rules (`LCfgWP`) -/
@@ -1546,8 +2460,8 @@ theorem lcfg_intrinsic_step (hwide : Target.WidePtrWf T)
       rcases res1 with ⟨⟨ret_place, ret_ty⟩, th1⟩
       iintro ⟨%hth1, Hf2, Hp2, Hargs⟩
       subst th1
-      unfold LValTypedListWP
-      ihave H2 := Hargs $$ Hf2 Hp2
+      ihave H2 := LValTypedListWP_elim κ γt γf (threadWP pc.env TermPost) NoErrPost tid $$
+        Hargs Hf2 Hp2
       iapply wpi_wand $$ H2
       iintro %res2
       rcases res2 with ⟨evalArgs, th2⟩
@@ -1617,16 +2531,9 @@ theorem lcfg_intrinsic_printStdout (hwide : Target.WidePtrWf T)
   ihave H1 := hstep $$ HP'
   iapply (LPlaceWP_wand κ γt γf (threadWP pc.env TermPost) NoErrPost tid) $$ [] H1
   iintro %ret_place %ret_ty Hargs
-  unfold LValTypedListWP
-  iintro Hf2 Hp2
-  ihave H2 := Hargs $$ Hf2 Hp2
-  iapply wpi_wand $$ H2
-  iintro %res2 ⟨%hth2, Hf3, Hp3, ⟨%hret_ty, %hargs_ok⟩, Hout, Huninit, Hcont⟩
-  rcases res2 with ⟨evalArgs, th2⟩
-  dsimp only at hth2
+  iapply (LValTypedListWP_wand κ γt γf (threadWP pc.env TermPost) NoErrPost tid) $$ [] Hargs
+  iintro %evalArgs ⟨⟨%hret_ty, %hargs_ok⟩, Hout, Huninit, Hcont⟩
   subst hret_ty
-  isplitr; · ipureintro; exact hth2
-  iframe Hf3 Hp3
   ihave Hpr := iwp_evalIntrinsic_printStdout (threadWP pc.env TermPost) NoErrPost tid (Ms := ⊤)
     self pc.env evalArgs hargs_ok s $$ Hout
   iapply wpi_wand $$ Hpr
@@ -1686,16 +2593,9 @@ theorem lcfg_intrinsic_printStderr (hwide : Target.WidePtrWf T)
   ihave H1 := hstep $$ HP'
   iapply (LPlaceWP_wand κ γt γf (threadWP pc.env TermPost) NoErrPost tid) $$ [] H1
   iintro %ret_place %ret_ty Hargs
-  unfold LValTypedListWP
-  iintro Hf2 Hp2
-  ihave H2 := Hargs $$ Hf2 Hp2
-  iapply wpi_wand $$ H2
-  iintro %res2 ⟨%hth2, Hf3, Hp3, ⟨%hret_ty, %hargs_ok⟩, Hout, Huninit, Hcont⟩
-  rcases res2 with ⟨evalArgs, th2⟩
-  dsimp only at hth2
+  iapply (LValTypedListWP_wand κ γt γf (threadWP pc.env TermPost) NoErrPost tid) $$ [] Hargs
+  iintro %evalArgs ⟨⟨%hret_ty, %hargs_ok⟩, Hout, Huninit, Hcont⟩
   subst hret_ty
-  isplitr; · ipureintro; exact hth2
-  iframe Hf3 Hp3
   ihave Hpr := iwp_evalIntrinsic_printStderr (threadWP pc.env TermPost) NoErrPost tid (Ms := ⊤)
     self pc.env evalArgs hargs_ok s $$ Hout
   iapply wpi_wand $$ Hpr
@@ -1751,16 +2651,9 @@ theorem lcfg_intrinsic_assume (hwide : Target.WidePtrWf T)
   ihave H1 := hstep $$ HP'
   iapply (LPlaceWP_wand κ γt γf (threadWP pc.env TermPost) NoErrPost tid) $$ [] H1
   iintro %ret_place %ret_ty Hargs
-  unfold LValTypedListWP
-  iintro Hf2 Hp2
-  ihave H2 := Hargs $$ Hf2 Hp2
-  iapply wpi_wand $$ H2
-  iintro %res2 ⟨%hth2, Hf3, Hp3, %b, %argTy, ⟨%hret_ty, %heval, %hb⟩, Huninit, Hcont⟩
-  rcases res2 with ⟨evalArgs, th2⟩
-  dsimp only at hth2
+  iapply (LValTypedListWP_wand κ γt γf (threadWP pc.env TermPost) NoErrPost tid) $$ [] Hargs
+  iintro %evalArgs ⟨%b, %argTy, ⟨%hret_ty, %heval, %hb⟩, Huninit, Hcont⟩
   subst hret_ty heval
-  isplitr; · ipureintro; exact hth2
-  iframe Hf3 Hp3
   ihave Hass := iwp_evalIntrinsic_assume_bool (threadWP pc.env TermPost) NoErrPost tid (Ms := ⊤)
     self pc.env b argTy
   iapply wpi_wand $$ [Hass]
@@ -1823,8 +2716,8 @@ theorem lcfg_intrinsic_exit (κ : InstCtx T GF pc sem) (γt : LLBCThreadId) (γf
     iintro ⟨%hth1, Hf2, Hp2, Hargs⟩
     subst th1
     iapply (wpi_lang_noErr_bind (threadWP pc.env TermPost) TermPost tid ⊤ ⊤ ⊤)
-    unfold LValTypedListWP
-    ihave H2 := Hargs $$ Hf2 Hp2
+    ihave H2 := LValTypedListWP_elim κ γt γf (threadWP pc.env TermPost) NoErrPost tid $$
+      Hargs Hf2 Hp2
     iapply wpi_wand $$ H2
     iintro %res2
     rcases res2 with ⟨evalArgs, th2⟩
@@ -1931,28 +2824,28 @@ theorem lstmt_poly_setDiscriminant_live (κ : InstCtx T GF pc sem) (γt : LLBCTh
     (Φ : Thread (BasicMem T) → IProp GF) (P : IProp GF)
     (hinst : StmtInst T pc.bundle pc.env.prog tbl κ.monoEnv
       (.SetDiscriminant dst adtId variantIdx) mStmt)
-    (hdst : ∀ mDst disc,
+    (hdst : ∀ mDst value,
       PlaceInst T pc.bundle pc.env.prog tbl κ.monoEnv dst mDst →
-      variantDiscriminant? pc.bundle adtId variantIdx = .ok disc →
+      variantDiscriminant? pc.bundle adtId variantIdx = .ok value →
       P ⊢@{IProp GF}
         LPlaceWP κ γt γf SpawnOblig NoErrPost tid ⊤ F₁ F₂ self mDst
-          (fun p ty => iprop(∃ variants discr_ty disc_ty size align var data,
-            ⌜ty = .Enum variants discr_ty disc_ty size align ∧
+          (fun p ty => iprop(∃ variants discr_ty disc size align var data,
+            ⌜ty = .Enum variants discr_ty disc size align ∧
               ty.Wf T pc.env.prog ∧
-              variants.get disc = some var ∧
+              variants.get value = some var ∧
               align.isAligned p.ptr.thin_pointer.addr = true ∧
               SpecInt.inBounds size.bytes .Signed (Target.ptrSize T) = true ∧
               SpecInt.inBounds p.ptr.thin_pointer.addr .Unsigned (Target.ptrSize T) = true ∧
               SpecInt.inBounds (p.ptr.thin_pointer.addr + size.bytes) .Unsigned (Target.ptrSize T) = true⌝ ∗
             live_place_pts T pc.env p (.own 1) data var.ty ∗
             live_place_inbounds T p size ∗
-            (live_place_pts T pc.env p (.own 1) (.Variant disc data) ty -∗ Φ self)))) :
+            (live_place_pts T pc.env p (.own 1) (.Variant value data) ty -∗ Φ self)))) :
     P ⊢@{IProp GF}
       LStmtWP κ γt γf SpawnOblig TermPost tid ⊤ F₁ F₂ self mStmt Φ := by
   cases hinst with
-  | setDiscriminant _ _ _ mDst disc hpi hdisc =>
-    exact lstmt_setDiscriminant_live κ γt γf SpawnOblig TermPost tid self mDst disc Φ P
-      (hdst mDst disc hpi hdisc)
+  | setDiscriminant _ _ _ mDst value hpi hdisc =>
+    exact lstmt_setDiscriminant_live κ γt γf SpawnOblig TermPost tid self mDst value Φ P
+      (hdst mDst value hpi hdisc)
 
 /-- Polymorphic `StmtInst` wrapper for `.Validate p fnEntry`. -/
 theorem lstmt_poly_validate_live (κ : InstCtx T GF pc sem) (γt : LLBCThreadId) (γf : GName)
@@ -1980,6 +2873,32 @@ theorem lstmt_poly_validate_live (κ : InstCtx T GF pc sem) (γt : LLBCThreadId)
   cases hinst with
   | validate _ _ mP hpi =>
     exact lstmt_validate_live κ γt γf SpawnOblig TermPost tid self mP fnEntry Φ P (hplace mP hpi)
+
+/-- Polymorphic `StmtInst` wrapper for `.Validate p fnEntry` on `noSafePtrs` types. -/
+theorem lstmt_poly_validate_noSafePtrs_live (κ : InstCtx T GF pc sem) (γt : LLBCThreadId) (γf : GName)
+    (SpawnOblig : ThreadId → Thread (BasicMem T) → IProp GF)
+    (TermPost : TerminationInfo → IProp GF)
+    (tid : ThreadId) {F₁ F₂ : CoPset}
+    {tbl : MonoTables} {mStmt : Statement}
+    (self : Thread (BasicMem T)) (p : PolyPlaceExpr) (fnEntry : Bool)
+    (Φ : Thread (BasicMem T) → IProp GF) (P : IProp GF)
+    (hinst : StmtInst T pc.bundle pc.env.prog tbl κ.monoEnv (.Validate p fnEntry) mStmt)
+    (hplace : ∀ mP,
+      PlaceInst T pc.bundle pc.env.prog tbl κ.monoEnv p mP →
+      P ⊢@{IProp GF}
+        LPlaceWP κ γt γf SpawnOblig NoErrPost tid ⊤ F₁ F₂ self mP
+          (fun p ty =>
+            iprop(∃ (v : MrValue),
+              ⌜ty.Wf T pc.env.prog ∧ Target.WidePtrWf T ∧ ty.hasNoSafePtrs = true ∧
+                (∃ init frame, self.stack = init ++ [frame])⌝ ∗
+              live_place_pts T pc.env p (.own 1) v ty ∗
+              (live_place_pts T pc.env p (.own 1) v ty -∗ Φ self)))) :
+    P ⊢@{IProp GF}
+      LStmtWP κ γt γf SpawnOblig TermPost tid ⊤ F₁ F₂ self mStmt Φ := by
+  cases hinst with
+  | validate _ _ mP hpi =>
+    exact lstmt_validate_noSafePtrs_live κ γt γf SpawnOblig TermPost tid self mP fnEntry Φ P
+      (hplace mP hpi)
 
 /-- Polymorphic `StmtInst` wrapper for `.Deinit p` on uninitialized `live_place_pts_uninit`. -/
 theorem lstmt_poly_deinit_uninit_live (κ : InstCtx T GF pc sem) (γt : LLBCThreadId) (γf : GName)
@@ -2130,6 +3049,293 @@ theorem lstmt_poly_storageDead_none (κ : InstCtx T GF pc sem) (γt : LLBCThread
   cases hinst
   exact lstmt_storageDead_none κ γt γf SpawnOblig TermPost tid self init frame x ty sz al
     hstack hfty hlay_opt hget
+
+/-- Polymorphic `StmtInst` wrapper for raw fresh `.StorageLive x`. -/
+theorem lstmt_poly_storageLive_raw_fresh (κ : InstCtx T GF pc sem) (γt : LLBCThreadId) (γf : GName)
+    (SpawnOblig : ThreadId → Thread (BasicMem T) → IProp GF)
+    (TermPost : TerminationInfo → IProp GF)
+    (tid : ThreadId) {E F : CoPset}
+    {tbl : MonoTables} {mStmt : Statement}
+    (self : Thread (BasicMem T)) (init : List (StackFrame (BasicMem T)))
+    (frame : StackFrame (BasicMem T)) (x : Nat) (ty : Ty) (sz : Size) (al : Align)
+    (locals' : SpecMap LocalName (ThinPointer (BasicProvenance Unit)))
+    (hinst : StmtInst T pc.bundle pc.env.prog tbl κ.monoEnv (.StorageLive x) mStmt)
+    (hstack : self.stack = init ++ [frame])
+    (hfty : frame.func.locals.indexAtM ⟨mkName x⟩ = .ret ty)
+    (hlay_opt : ty.layout? T = some (.Sized sz al))
+    (hrem : frame.locals.remove ⟨mkName x⟩ = (none, locals'))
+    (hsz : Target.validSize T sz = true) :
+    (emp : IProp GF) ⊢@{IProp GF}
+      LStmtWP κ γt γf SpawnOblig TermPost tid E F F self mStmt
+        (fun th' => iprop(∃ (id : AllocId) (addr : Address),
+          ⌜addr > 0 ∧ al.isAligned addr = true ∧
+            SpecInt.inBounds (addr + sz.bytes) .Unsigned (Target.ptrSize T) = true ∧
+            th' = { self with
+              stack := init ++ [{ frame with
+                locals := locals'.insertOnly ⟨mkName x⟩ { addr := addr, provenance := some (id, ()) } }] }⌝ ∗
+          stackSlotTok T id .Stack addr sz al ∗
+          live_place_pts_uninit T pc.env
+            { ptr := ({ addr := addr, provenance := some (id, ()) } :
+                ThinPointer (BasicProvenance Unit)).widen none,
+              aligned := true }
+            (.own 1) ty)) := by
+  cases hinst
+  exact lstmt_storageLive_raw_fresh κ γt γf SpawnOblig TermPost tid self init frame ⟨mkName x⟩ ty
+    sz al locals' hstack hfty hlay_opt hrem hsz
+
+/-- Polymorphic `StmtInst` wrapper for raw reuse `.StorageLive x` (uninitialized slot). -/
+theorem lstmt_poly_storageLive_raw_reuse_uninit (κ : InstCtx T GF pc sem)
+    (γt : LLBCThreadId) (γf : GName)
+    (SpawnOblig : ThreadId → Thread (BasicMem T) → IProp GF)
+    (TermPost : TerminationInfo → IProp GF)
+    (tid : ThreadId) {E F : CoPset}
+    {tbl : MonoTables} {mStmt : Statement}
+    (self : Thread (BasicMem T)) (init : List (StackFrame (BasicMem T)))
+    (frame : StackFrame (BasicMem T)) (x : Nat) (ty : Ty) (sz : Size) (al : Align)
+    (old_ptr : ThinPointer (BasicProvenance Unit)) (old_id : AllocId)
+    (hinst : StmtInst T pc.bundle pc.env.prog tbl κ.monoEnv (.StorageLive x) mStmt)
+    (hstack : self.stack = init ++ [frame])
+    (hfty : frame.func.locals.get ⟨mkName x⟩ = some ty)
+    (hlay_opt : ty.layout? T = some (.Sized sz al))
+    (hwf : ty.Wf T pc.env.prog)
+    (hloc : frame.locals.get ⟨mkName x⟩ = some old_ptr)
+    (hprov : old_ptr.provenance = some (old_id, ())) :
+    stackSlotTok T old_id .Stack old_ptr.addr sz al ∗
+      live_place_pts_uninit T pc.env { ptr := old_ptr.widen none, aligned := true } (.own 1) ty ⊢@{IProp GF}
+      LStmtWP κ γt γf SpawnOblig TermPost tid E F F self mStmt
+        (fun th' => iprop(∃ (new_id : AllocId) (new_ptr : ThinPointer (BasicProvenance Unit)),
+          ⌜new_ptr.provenance = some (new_id, ()) ∧
+            0 < new_ptr.addr ∧ al.isAligned new_ptr.addr = true ∧
+            SpecInt.inBounds (new_ptr.addr + sz.bytes) .Unsigned (Target.ptrSize T) = true ∧
+            th' = { self with
+              stack := init ++ [{ frame with
+                locals := (frame.locals.remove ⟨mkName x⟩).2.insertOnly ⟨mkName x⟩ new_ptr }] }⌝ ∗
+          stackSlotTok T new_id .Stack new_ptr.addr sz al ∗
+          live_place_pts_uninit T pc.env { ptr := new_ptr.widen none, aligned := true } (.own 1) ty)) := by
+  cases hinst
+  exact lstmt_storageLive_raw_reuse_uninit κ γt γf SpawnOblig TermPost tid self init frame ⟨mkName x⟩
+    ty sz al old_ptr old_id hstack hfty hlay_opt hwf hloc hprov
+
+/-- Polymorphic `StmtInst` wrapper for raw reuse `.StorageLive x` (initialized slot). -/
+theorem lstmt_poly_storageLive_raw_reuse_live (κ : InstCtx T GF pc sem)
+    (γt : LLBCThreadId) (γf : GName)
+    (SpawnOblig : ThreadId → Thread (BasicMem T) → IProp GF)
+    (TermPost : TerminationInfo → IProp GF)
+    (tid : ThreadId) {E F : CoPset}
+    {tbl : MonoTables} {mStmt : Statement}
+    (self : Thread (BasicMem T)) (init : List (StackFrame (BasicMem T)))
+    (frame : StackFrame (BasicMem T)) (x : Nat) (ty : Ty) (sz : Size) (al : Align)
+    (old_ptr : ThinPointer (BasicProvenance Unit)) (old_id : AllocId) (v_old : MrValue)
+    (hinst : StmtInst T pc.bundle pc.env.prog tbl κ.monoEnv (.StorageLive x) mStmt)
+    (hstack : self.stack = init ++ [frame])
+    (hfty : frame.func.locals.get ⟨mkName x⟩ = some ty)
+    (hlay_opt : ty.layout? T = some (.Sized sz al))
+    (hwf : ty.Wf T pc.env.prog)
+    (hloc : frame.locals.get ⟨mkName x⟩ = some old_ptr)
+    (hprov : old_ptr.provenance = some (old_id, ())) :
+    stackSlotTok T old_id .Stack old_ptr.addr sz al ∗
+      live_place_pts T pc.env { ptr := old_ptr.widen none, aligned := true } (.own 1) v_old ty ⊢@{IProp GF}
+      LStmtWP κ γt γf SpawnOblig TermPost tid E F F self mStmt
+        (fun th' => iprop(∃ (new_id : AllocId) (new_ptr : ThinPointer (BasicProvenance Unit)),
+          ⌜new_ptr.provenance = some (new_id, ()) ∧
+            0 < new_ptr.addr ∧ al.isAligned new_ptr.addr = true ∧
+            SpecInt.inBounds (new_ptr.addr + sz.bytes) .Unsigned (Target.ptrSize T) = true ∧
+            th' = { self with
+              stack := init ++ [{ frame with
+                locals := (frame.locals.remove ⟨mkName x⟩).2.insertOnly ⟨mkName x⟩ new_ptr }] }⌝ ∗
+          stackSlotTok T new_id .Stack new_ptr.addr sz al ∗
+          live_place_pts_uninit T pc.env { ptr := new_ptr.widen none, aligned := true } (.own 1) ty)) := by
+  cases hinst
+  exact lstmt_storageLive_raw_reuse_live κ γt γf SpawnOblig TermPost tid self init frame ⟨mkName x⟩
+    ty sz al old_ptr old_id v_old hstack hfty hlay_opt hwf hloc hprov
+
+/-- Polymorphic `StmtInst` wrapper for unified raw `.StorageLive x`. -/
+theorem lstmt_poly_storageLive_raw_any (κ : InstCtx T GF pc sem)
+    (γt : LLBCThreadId) (γf : GName)
+    (SpawnOblig : ThreadId → Thread (BasicMem T) → IProp GF)
+    (TermPost : TerminationInfo → IProp GF)
+    (tid : ThreadId) {E F : CoPset}
+    {tbl : MonoTables} {mStmt : Statement}
+    (self : Thread (BasicMem T)) (init : List (StackFrame (BasicMem T)))
+    (frame : StackFrame (BasicMem T)) (x : Nat) (ty : Ty) (sz : Size) (al : Align)
+    (hinst : StmtInst T pc.bundle pc.env.prog tbl κ.monoEnv (.StorageLive x) mStmt)
+    (hstack : self.stack = init ++ [frame])
+    (hfty : frame.func.locals.get ⟨mkName x⟩ = some ty)
+    (hlay_opt : ty.layout? T = some (.Sized sz al))
+    (hwf : ty.Wf T pc.env.prog) :
+    (match frame.locals.get ⟨mkName x⟩ with
+      | none => emp
+      | some old_ptr =>
+        ∃ old_id, ⌜old_ptr.provenance = some (old_id, ())⌝ ∗
+          stackSlotTok T old_id .Stack old_ptr.addr sz al ∗
+          live_place_pts_uninit T pc.env { ptr := old_ptr.widen none, aligned := true } (.own 1) ty) ⊢@{IProp GF}
+      LStmtWP κ γt γf SpawnOblig TermPost tid E F F self mStmt
+        (fun th' => iprop(∃ (new_id : AllocId) (new_ptr : ThinPointer (BasicProvenance Unit)),
+          ⌜new_ptr.provenance = some (new_id, ()) ∧
+            0 < new_ptr.addr ∧ al.isAligned new_ptr.addr = true ∧
+            SpecInt.inBounds (new_ptr.addr + sz.bytes) .Unsigned (Target.ptrSize T) = true ∧
+            th' = { self with
+              stack := init ++ [{ frame with
+                locals := (frame.locals.remove ⟨mkName x⟩).2.insertOnly ⟨mkName x⟩ new_ptr }] }⌝ ∗
+          stackSlotTok T new_id .Stack new_ptr.addr sz al ∗
+          live_place_pts_uninit T pc.env { ptr := new_ptr.widen none, aligned := true } (.own 1) ty)) := by
+  cases hinst
+  exact lstmt_storageLive_raw_any κ γt γf SpawnOblig TermPost tid self init frame ⟨mkName x⟩
+    ty sz al hstack hfty hlay_opt hwf
+
+/-- Polymorphic `StmtInst` wrapper for raw `.StorageDead x` (uninitialized slot). -/
+theorem lstmt_poly_storageDead_raw_uninit (κ : InstCtx T GF pc sem)
+    (γt : LLBCThreadId) (γf : GName)
+    (SpawnOblig : ThreadId → Thread (BasicMem T) → IProp GF)
+    (TermPost : TerminationInfo → IProp GF)
+    (tid : ThreadId) {E F : CoPset}
+    {tbl : MonoTables} {mStmt : Statement}
+    (self : Thread (BasicMem T)) (init : List (StackFrame (BasicMem T)))
+    (frame : StackFrame (BasicMem T)) (x : Nat) (ty : Ty)
+    (sz : Size) (al : Align) (ptr : ThinPointer (BasicProvenance Unit))
+    (locals' : SpecMap LocalName (ThinPointer (BasicProvenance Unit)))
+    (id : AllocId)
+    (hinst : StmtInst T pc.bundle pc.env.prog tbl κ.monoEnv (.StorageDead x) mStmt)
+    (hstack : self.stack = init ++ [frame])
+    (hfty : frame.func.locals.indexAtM ⟨mkName x⟩ = .ret ty)
+    (hlay_opt : ty.layout? T = some (.Sized sz al))
+    (hrem : frame.locals.remove ⟨mkName x⟩ = (some ptr, locals'))
+    (hprov : ptr.provenance = some (id, ())) :
+    stackSlotTok T id .Stack ptr.addr sz al ∗
+      live_place_pts_uninit T pc.env { ptr := ptr.widen none, aligned := true } (.own 1) ty ⊢@{IProp GF}
+      LStmtWP κ γt γf SpawnOblig TermPost tid E F F self mStmt
+        (fun th' => iprop(⌜th' = { self with stack := init ++ [{ frame with locals := locals' }] }⌝)) := by
+  cases hinst
+  exact lstmt_storageDead_raw_uninit κ γt γf SpawnOblig TermPost tid self init frame ⟨mkName x⟩
+    ty sz al ptr locals' id hstack hfty hlay_opt hrem hprov
+
+/-- Polymorphic `StmtInst` wrapper for raw `.StorageDead x` (initialized slot). -/
+theorem lstmt_poly_storageDead_raw_live (κ : InstCtx T GF pc sem)
+    (γt : LLBCThreadId) (γf : GName)
+    (SpawnOblig : ThreadId → Thread (BasicMem T) → IProp GF)
+    (TermPost : TerminationInfo → IProp GF)
+    (tid : ThreadId) {E F : CoPset}
+    {tbl : MonoTables} {mStmt : Statement}
+    (self : Thread (BasicMem T)) (init : List (StackFrame (BasicMem T)))
+    (frame : StackFrame (BasicMem T)) (x : Nat) (ty : Ty)
+    (sz : Size) (al : Align) (ptr : ThinPointer (BasicProvenance Unit))
+    (locals' : SpecMap LocalName (ThinPointer (BasicProvenance Unit)))
+    (id : AllocId) (v : MrValue)
+    (hinst : StmtInst T pc.bundle pc.env.prog tbl κ.monoEnv (.StorageDead x) mStmt)
+    (hstack : self.stack = init ++ [frame])
+    (hfty : frame.func.locals.indexAtM ⟨mkName x⟩ = .ret ty)
+    (hlay_opt : ty.layout? T = some (.Sized sz al))
+    (hrem : frame.locals.remove ⟨mkName x⟩ = (some ptr, locals'))
+    (hprov : ptr.provenance = some (id, ())) :
+    stackSlotTok T id .Stack ptr.addr sz al ∗
+      live_place_pts T pc.env { ptr := ptr.widen none, aligned := true } (.own 1) v ty ⊢@{IProp GF}
+      LStmtWP κ γt γf SpawnOblig TermPost tid E F F self mStmt
+        (fun th' => iprop(⌜th' = { self with stack := init ++ [{ frame with locals := locals' }] }⌝)) := by
+  cases hinst
+  exact lstmt_storageDead_raw_live κ γt γf SpawnOblig TermPost tid self init frame ⟨mkName x⟩
+    ty sz al ptr locals' id v hstack hfty hlay_opt hrem hprov
+
+/-- Polymorphic `StmtInst` wrapper for `specMapSorted`-preserving fresh `.StorageLive x`. -/
+theorem lstmt_poly_storageLive_fresh_sorted (κ : InstCtx T GF pc sem)
+    (γt : LLBCThreadId) (γf : GName)
+    (SpawnOblig : ThreadId → Thread (BasicMem T) → IProp GF)
+    (TermPost : TerminationInfo → IProp GF)
+    (tid : ThreadId) {E F : CoPset}
+    {tbl : MonoTables} {mStmt : Statement}
+    (self : Thread (BasicMem T)) (init : List (StackFrame (BasicMem T)))
+    (frame : StackFrame (BasicMem T)) (x : Nat) (pty : PolyTyId)
+    {rty : ResolvedTy} {sz : Size} {al : Align}
+    (hinst : StmtInst T pc.bundle pc.env.prog tbl κ.monoEnv (.StorageLive x) mStmt)
+    (hstack : self.stack = init ++ [frame])
+    (hsorted : LLBC.IrisExt.specMapSorted frame.locals)
+    (hres : κ.resolvePoly? pty false 64 = .ok rty)
+    (hlay : rty.ty.layout? T = some (.Sized sz al))
+    (hwf : rty.ty.Wf T pc.env.prog)
+    (hfty : frame.func.locals.get ⟨mkName x⟩ = some rty.ty)
+    (hget : frame.locals.get ⟨mkName x⟩ = none) :
+    (emp : IProp GF) ⊢@{IProp GF}
+      LStmtWP κ γt γf SpawnOblig TermPost tid E F F self mStmt
+        (fun th' => iprop(∃ (id : AllocId) (ba : Address),
+          ⌜0 < ba ∧ al.isAligned ba = true ∧
+            SpecInt.inBounds (ba + sz.bytes) .Unsigned (Target.ptrSize T) = true ∧
+            LLBC.IrisExt.specMapSorted (frame.locals.insertOnly ⟨mkName x⟩
+              { addr := ba, provenance := some (id, ()) }) ∧
+            (∀ y, y ≠ ⟨mkName x⟩ →
+              (frame.locals.insertOnly ⟨mkName x⟩
+                { addr := ba, provenance := some (id, ()) }).get y = frame.locals.get y) ∧
+            th' = { self with stack := init ++ [{ frame with
+              locals := frame.locals.insertOnly ⟨mkName x⟩
+                { addr := ba, provenance := some (id, ()) } }] }⌝ ∗
+          localPlace T { frame with
+            locals := frame.locals.insertOnly ⟨mkName x⟩
+              { addr := ba, provenance := some (id, ()) } } x id ba rty.ty sz al ∗
+          locOwn (GF := GF) γf (.alloc id) pty .bot)) := by
+  cases hinst
+  exact lstmt_storageLive_fresh_sorted κ γt γf SpawnOblig TermPost tid self init frame x pty
+    hstack hsorted hres hlay hwf hfty hget
+
+/-- Polymorphic `StmtInst` wrapper for `specMapSorted`-preserving reuse `.StorageLive x`. -/
+theorem lstmt_poly_storageLive_reuse_uninit_sorted (κ : InstCtx T GF pc sem)
+    (γt : LLBCThreadId) (γf : GName)
+    (SpawnOblig : ThreadId → Thread (BasicMem T) → IProp GF)
+    (TermPost : TerminationInfo → IProp GF)
+    (tid : ThreadId) {E F : CoPset}
+    {tbl : MonoTables} {mStmt : Statement}
+    (self : Thread (BasicMem T)) (init : List (StackFrame (BasicMem T)))
+    (frame : StackFrame (BasicMem T)) (x : Nat) (pty : PolyTyId)
+    {rty : ResolvedTy} {sz : Size} {al : Align} (old_id : AllocId) (old_ba : Address)
+    (hinst : StmtInst T pc.bundle pc.env.prog tbl κ.monoEnv (.StorageLive x) mStmt)
+    (hstack : self.stack = init ++ [frame])
+    (hsorted : LLBC.IrisExt.specMapSorted frame.locals)
+    (hres : κ.resolvePoly? pty false 64 = .ok rty)
+    (hlay : rty.ty.layout? T = some (.Sized sz al))
+    (hwf : rty.ty.Wf T pc.env.prog) :
+    localPlace T frame x old_id old_ba rty.ty sz al -∗
+    locOwn (GF := GF) γf (.alloc old_id) pty .bot -∗
+    LStmtWP κ γt γf SpawnOblig TermPost tid E F F self mStmt
+      (fun th' => iprop(∃ (new_id : AllocId) (new_ptr : ThinPointer (BasicProvenance Unit)),
+        ⌜new_ptr.provenance = some (new_id, ()) ∧
+          0 < new_ptr.addr ∧ al.isAligned new_ptr.addr = true ∧
+          SpecInt.inBounds (new_ptr.addr + sz.bytes) .Unsigned (Target.ptrSize T) = true ∧
+          LLBC.IrisExt.specMapSorted (frame.locals.insertOnly ⟨mkName x⟩ new_ptr) ∧
+          (∀ y, y ≠ ⟨mkName x⟩ →
+            (frame.locals.insertOnly ⟨mkName x⟩ new_ptr).get y = frame.locals.get y) ∧
+          th' = { self with stack := init ++ [{ frame with
+            locals := frame.locals.insertOnly ⟨mkName x⟩ new_ptr }] }⌝ ∗
+        localPlace T { frame with
+          locals := frame.locals.insertOnly ⟨mkName x⟩ new_ptr }
+          x new_id new_ptr.addr rty.ty sz al ∗
+        locOwn (GF := GF) γf (.alloc new_id) pty .bot)) := by
+  cases hinst
+  exact lstmt_storageLive_reuse_uninit_sorted κ γt γf SpawnOblig TermPost tid self init frame x pty
+    old_id old_ba hstack hsorted hres hlay hwf
+
+/-- Polymorphic `StmtInst` wrapper for `specMapSorted`-preserving `.StorageDead x`. -/
+theorem lstmt_poly_storageDead_uninit_sorted (κ : InstCtx T GF pc sem)
+    (γt : LLBCThreadId) (γf : GName)
+    (SpawnOblig : ThreadId → Thread (BasicMem T) → IProp GF)
+    (TermPost : TerminationInfo → IProp GF)
+    (tid : ThreadId) {E F : CoPset}
+    {tbl : MonoTables} {mStmt : Statement}
+    (self : Thread (BasicMem T)) (init : List (StackFrame (BasicMem T)))
+    (frame : StackFrame (BasicMem T)) (x : Nat) (pty : PolyTyId)
+    {rty : ResolvedTy} {sz : Size} {al : Align} (id : AllocId) (ba : Address)
+    (hinst : StmtInst T pc.bundle pc.env.prog tbl κ.monoEnv (.StorageDead x) mStmt)
+    (hstack : self.stack = init ++ [frame])
+    (hsorted : LLBC.IrisExt.specMapSorted frame.locals)
+    (hres : κ.resolvePoly? pty false 64 = .ok rty) :
+    localPlace T frame x id ba rty.ty sz al -∗
+    locOwn (GF := GF) γf (.alloc id) pty .bot -∗
+    LStmtWP κ γt γf SpawnOblig TermPost tid E F F self mStmt
+      (fun th' => iprop(∃ locals',
+        ⌜frame.locals.remove ⟨mkName x⟩ = (some { addr := ba, provenance := some (id, ()) }, locals') ∧
+          LLBC.IrisExt.specMapSorted locals' ∧
+          locals'.get ⟨mkName x⟩ = none ∧
+          (∀ y, y ≠ ⟨mkName x⟩ → locals'.get y = frame.locals.get y) ∧
+          th' = { self with stack := init ++ [{ frame with locals := locals' }] }⌝)) := by
+  cases hinst
+  exact lstmt_storageDead_uninit_sorted κ γt γf SpawnOblig TermPost tid self init frame x pty
+    id ba hstack hsorted hres
 
 end PolyStmtWrappers
 

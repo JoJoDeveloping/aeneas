@@ -9,9 +9,9 @@ Closes existential witness holes left by `FunInst.specialOp`, `CalleeInst.dynDis
 `LLBC.Poly.MonoPromotedSound`):
 
 1. **Section 1: `SpecialOpFunInst` & `FunInst.asSpecialOp`** — relational body specs for every
-   `instantiateSpecialOp?` case (`needsDrop`, `assertZeroValid`, `assertInhabited`, `atomicFence`,
-   `atomicLoad`, `atomicStore`, `atomicCasLoop`, `atomicCompareExchange`),
-   plus `instantiateSpecialOp?_sound` and `FunInst.asSpecialOp`.
+   `instantiateSpecialOp?` case (`isValStaticallyKnown`, `needsDrop`, `assertZeroValid`,
+   `assertInhabited`, `atomicFence`, `atomicLoad`, `atomicStore`, `atomicCasLoop`,
+   `atomicCompareExchange`), plus `instantiateSpecialOp?_sound` and `FunInst.asSpecialOp`.
 2. **Section 2: `DynDispatchTrampolineInst`** — relational body spec for
    `internDynDispatchTrampoline?` (both direct dispatch with `superSlotPath = []` and supertrait
    vtable chain dispatch), plus `DynTrampolineCacheWf`, `DynTrampolineTableWf`, and extraction
@@ -47,6 +47,20 @@ private theorem except_bind_ok {α β : Type} {e : Except String α}
 private theorem except_pure_ok_eq {α : Type} {a b : α}
     (h : (pure a : Except String α) = .ok b) : a = b := by
   cases h; rfl
+
+private theorem ite_error_bind_elim {α : Type} {c1 c2 : Prop}
+    {hd1 : Decidable c1} {hd2 : Decidable c2}
+    {msg : String} {k : Unit → Except String α} {x : α}
+    (h : @ite (Except String α) c1 hd1
+      (@ite (Except String α) c2 hd2 (Except.bind (Except.error msg) k) (k ()))
+      (k ()) = .ok x) :
+    k () = .ok x := by
+  by_cases h1 : c1
+  · rw [ite_eq_left h1] at h
+    by_cases h2 : c2
+    · rw [ite_eq_left h2] at h; cases h
+    · rw [ite_eq_right h2] at h; exact h
+  · rw [ite_eq_right h1] at h; exact h
 
 private theorem mapM_list_rel {α β : Type} (f : α → Except String β)
     (xs : List α) (ys : List β) (h : xs.mapM f = .ok ys) :
@@ -226,6 +240,13 @@ section SpecialOpSection
 inductive SpecialOpBody (T : Type) [Target T] (bundle : PolyBundle) (pf : PolyFunction)
     (env : MonoEnv) (baseLocals : SpecMap LocalName Ty) (argTys : List Ty) (retTy : Ty)
     (valStmts : List Statement) : String → SpecMap LocalName Ty → SpecMap BbName BasicBlock → Prop where
+  | isValStaticallyKnown :
+      SpecialOpBody T bundle pf env baseLocals argTys retTy valStmts "is_val_statically_known" baseLocals
+        (SpecMap.empty.insert ⟨mkName 0⟩ {
+          statements := valStmts ++ [.Assign (.Local ⟨mkName pf.ret⟩) (.Constant (.Bool false) .Bool)]
+          terminator := .Return
+          kind := .Regular
+        }).2
   | needsDrop (sop : String) (tyArg : ResolvedTy) (needsDropVal : Bool) :
       (sop == "needs_drop" || sop.startsWith "needs_drop:") = true →
       env.tyArgs.head? = some tyArg →
@@ -807,9 +828,11 @@ private theorem instantiateSpecialOp?_cx_branch {T : Type} [Target T] {bundle : 
     (h : instantiateSpecialOp? T bundle pf key localsMap sop st = .ok (fn, st')) :
     SpecialOpFunInst T bundle pf key.env fn sop := by
   unfold instantiateSpecialOp? at h
+  try dsimp (config := { zeta := false }) only at h
+  have htmp1 := except_bind_ok h; clear h; obtain ⟨_, _, h⟩ := htmp1
+  have htmp2 := except_bind_ok h; clear h; obtain ⟨argTys, hargTys, h⟩ := htmp2
   simp only [bind, Except.bind, pure, Except.pure, throw, MonadExcept.throw,
     throwThe, MonadExceptOf.throw] at h
-  obtain ⟨argTys, hargTys, h⟩ := except_bind_ok h
   have hbaseArgs := specialOp_argLocs_rel hargTys
   cases hret : localsMap.get ⟨mkName pf.ret⟩ with
   | none => rw [hret] at h; cases h
@@ -824,6 +847,9 @@ private theorem instantiateSpecialOp?_cx_branch {T : Type} [Target T] {bundle : 
         (fun l => Statement.Validate (.Local l) true)
       rw [List.map_map] at hfm
       exact hfm
+    have hivsk : ¬((sop == "is_val_statically_known") = true) := by
+      rcases hsop with rfl | rfl <;> decide
+    rw [ite_eq_right_of_eq_false _ _ (eq_false hivsk)] at h
     rw [ite_eq_right_of_eq_false _ _ (eq_false hnd)] at h
     rcases hsop with hsop | hsop <;> subst hsop <;> try dsimp only at h
     · revert hbaseArgs hvalEq h; close_atomic_cx T, bundle, "atomic:cxchg", pf, key, fn, localsMap, hloc, retTy, hret
@@ -840,9 +866,11 @@ private theorem instantiateSpecialOp?_cas_branch {T : Type} [Target T] {bundle :
     (h : instantiateSpecialOp? T bundle pf key localsMap sop st = .ok (fn, st')) :
     SpecialOpFunInst T bundle pf key.env fn sop := by
   unfold instantiateSpecialOp? at h
+  try dsimp (config := { zeta := false }) only at h
+  have htmp1 := except_bind_ok h; clear h; obtain ⟨_, _, h⟩ := htmp1
+  have htmp2 := except_bind_ok h; clear h; obtain ⟨argTys, hargTys, h⟩ := htmp2
   simp only [bind, Except.bind, pure, Except.pure, throw, MonadExcept.throw,
     throwThe, MonadExceptOf.throw] at h
-  obtain ⟨argTys, hargTys, h⟩ := except_bind_ok h
   have hbaseArgs := specialOp_argLocs_rel hargTys
   cases hret : localsMap.get ⟨mkName pf.ret⟩ with
   | none => rw [hret] at h; cases h
@@ -857,6 +885,9 @@ private theorem instantiateSpecialOp?_cas_branch {T : Type} [Target T] {bundle :
         (fun l => Statement.Validate (.Local l) true)
       rw [List.map_map] at hfm
       exact hfm
+    have hivsk : ¬((sop == "is_val_statically_known") = true) := by
+      rcases hsop with rfl | rfl | rfl | rfl | rfl | rfl <;> decide
+    rw [ite_eq_right_of_eq_false _ _ (eq_false hivsk)] at h
     rw [ite_eq_right_of_eq_false _ _ (eq_false hnd)] at h
     rcases hsop with hsop | hsop | hsop | hsop | hsop | hsop <;> subst hsop <;> try dsimp only at h
     · revert hbaseArgs hvalEq h; close_atomic_cas T, bundle, "atomic:xadd", pf, key, fn, localsMap, hloc, retTy, hret
@@ -875,9 +906,11 @@ theorem instantiateSpecialOp?_sound {T : Type} [Target T] {bundle : PolyBundle}
     SpecialOpFunInst T bundle pf key.env fn sop := by
   have h0 := h
   unfold instantiateSpecialOp? at h
+  try dsimp (config := { zeta := false }) only at h
+  have htmp1 := except_bind_ok h; clear h; obtain ⟨_, _, h⟩ := htmp1
+  have htmp2 := except_bind_ok h; clear h; obtain ⟨argTys, hargTys, h⟩ := htmp2
   simp only [bind, Except.bind, pure, Except.pure, throw, MonadExcept.throw,
     throwThe, MonadExceptOf.throw] at h
-  obtain ⟨argTys, hargTys, h⟩ := except_bind_ok h
   have hbaseArgs := specialOp_argLocs_rel hargTys
   cases hret : localsMap.get ⟨mkName pf.ret⟩ with
   | none => rw [hret] at h; cases h
@@ -892,145 +925,154 @@ theorem instantiateSpecialOp?_sound {T : Type} [Target T] {bundle : PolyBundle}
         (fun l => Statement.Validate (.Local l) true)
       rw [List.map_map] at hfm
       exact hfm
-    by_cases hnd : (sop == "needs_drop" || sop.startsWith "needs_drop:") = true
-    · rw [ite_eq_left_of_eq_true _ _ (eq_true hnd)] at h
-      cases hhd : key.env.tyArgs.head? with
-      | none => rw [hhd] at h; cases h
-      | some tyArg =>
-        rw [hhd] at h; dsimp only at h
-        let destructIdx? : Option Nat :=
-          if sop.startsWith "needs_drop:" then (sop.drop 11).toNat? else none
-        have hndSpec : ∃ needsDropVal,
-            fn = {
-              locals := localsMap
-              args := pf.args.map (fun l => ⟨mkName l⟩)
-              ret := ⟨mkName pf.ret⟩
-              calling_convention := pf.callingConvention
-              blocks := (SpecMap.empty.insert ⟨mkName 0⟩ {
-                statements := (pf.args.map (fun l => Statement.Validate (.Local ⟨mkName l⟩) true)) ++
-                  [.Assign (.Local ⟨mkName pf.ret⟩) (.Constant (.Bool needsDropVal) .Bool)]
-                terminator := .Return
-                kind := .Regular
-              }).2
-              start := ⟨mkName 0⟩
-              implicit_writes := pf.implicitWrites
-            } ∧
-            (match destructIdx?.bind (key.env.traitArgs[·]?) with
-             | some dRef =>
-               destructRefNeedsDrop? T bundle dRef = .ok needsDropVal ∨
-               (∃ err tid assocs isCopyClone,
-                 destructRefNeedsDrop? T bundle dRef = .error err ∧
-                 dRef = .Builtin tid assocs isCopyClone ∧
-                 !tyArg.isPointeeOnly = true ∧ isKnownNoDropTy tyArg.ty = true ∧ needsDropVal = false)
-             | none =>
-               !tyArg.isPointeeOnly = true ∧ isKnownNoDropTy tyArg.ty = true ∧ needsDropVal = false) := by
-          cases hdest : destructIdx?.bind (key.env.traitArgs[·]?) with
-          | some dRef =>
-            rw [hdest] at h; dsimp only at h
-            cases hdr : destructRefNeedsDrop? T bundle dRef with
-            | ok b =>
-              rw [hdr] at h
-              have heq := except_pure_ok_eq h; cases heq
-              exact ⟨b, by rw [hvalEq], Or.inl hdr⟩
-            | error err =>
-              rw [hdr] at h
-              cases hd : dRef with
-              | Builtin tid assocs isCopyClone =>
-                rw [hd] at h hdr; dsimp only at h
-                by_cases hk : (!tyArg.isPointeeOnly && isKnownNoDropTy tyArg.ty) = true
-                · rw [ite_eq_left_of_eq_true _ _ (eq_true hk)] at h
-                  have heq := except_pure_ok_eq h; cases heq
-                  simp only [Bool.and_eq_true] at hk
-                  exact ⟨false, by rw [hvalEq], Or.inr ⟨err, tid, assocs, isCopyClone, hdr, rfl, hk.1, hk.2, rfl⟩⟩
-                · rw [ite_eq_right_of_eq_false _ _ (eq_false hk)] at h; cases h
-              | _ => rw [hd] at h; cases h
-          | none =>
-            rw [hdest] at h; dsimp only at h
-            by_cases hk : (!tyArg.isPointeeOnly && isKnownNoDropTy tyArg.ty) = true
-            · rw [ite_eq_left_of_eq_true _ _ (eq_true hk)] at h
-              have heq := except_pure_ok_eq h; cases heq
-              simp only [Bool.and_eq_true] at hk
-              exact ⟨false, by rw [hvalEq], hk.1, hk.2, rfl⟩
-            · rw [ite_eq_right_of_eq_false _ _ (eq_false hk)] at h; cases h
-        rcases hndSpec with ⟨needsDropVal, hfnEq, hndCond⟩
-        subst hfnEq
-        refine ⟨rfl, rfl, rfl, rfl, rfl, localsMap, argTys, retTy, hloc, hret, hbaseArgs, ?_⟩
-        exact SpecialOpBody.needsDrop sop tyArg needsDropVal hnd hhd hndCond
-    · rw [ite_eq_right_of_eq_false _ _ (eq_false hnd)] at h
-      by_cases hcx1 : sop = "atomic:cxchg"
-      · exact instantiateSpecialOp?_cx_branch hcyc hloc hnd (Or.inl hcx1) h0
-      by_cases hcx2 : sop = "atomic:cxchgweak"
-      · exact instantiateSpecialOp?_cx_branch hcyc hloc hnd (Or.inr hcx2) h0
-      by_cases hcas1 : sop = "atomic:xadd"
-      · exact instantiateSpecialOp?_cas_branch hcyc hloc hnd (Or.inl hcas1) h0
-      by_cases hcas2 : sop = "atomic:xsub"
-      · exact instantiateSpecialOp?_cas_branch hcyc hloc hnd (Or.inr (Or.inl hcas2)) h0
-      by_cases hcas3 : sop = "atomic:xchg"
-      · exact instantiateSpecialOp?_cas_branch hcyc hloc hnd (Or.inr (Or.inr (Or.inl hcas3))) h0
-      by_cases hcas4 : sop = "atomic:or"
-      · exact instantiateSpecialOp?_cas_branch hcyc hloc hnd (Or.inr (Or.inr (Or.inr (Or.inl hcas4)))) h0
-      by_cases hcas5 : sop = "atomic:and"
-      · exact instantiateSpecialOp?_cas_branch hcyc hloc hnd (Or.inr (Or.inr (Or.inr (Or.inr (Or.inl hcas5))))) h0
-      by_cases hcas6 : sop = "atomic:xor"
-      · exact instantiateSpecialOp?_cas_branch hcyc hloc hnd (Or.inr (Or.inr (Or.inr (Or.inr (Or.inr hcas6))))) h0
-      split at h
-      · -- assert_zero_valid
+    by_cases hivsk : (sop == "is_val_statically_known") = true
+    · rw [ite_eq_left_of_eq_true _ _ (eq_true hivsk)] at h
+      have hsopEq : sop = "is_val_statically_known" := beq_iff_eq.mp hivsk
+      subst hsopEq
+      cases h
+      refine ⟨rfl, rfl, rfl, rfl, rfl, localsMap, argTys, retTy, hloc, hret, hbaseArgs, ?_⟩
+      rw [hvalEq]
+      exact SpecialOpBody.isValStaticallyKnown
+    · rw [ite_eq_right_of_eq_false _ _ (eq_false hivsk)] at h
+      by_cases hnd : (sop == "needs_drop" || sop.startsWith "needs_drop:") = true
+      · rw [ite_eq_left_of_eq_true _ _ (eq_true hnd)] at h
         cases hhd : key.env.tyArgs.head? with
         | none => rw [hhd] at h; cases h
         | some tyArg =>
           rw [hhd] at h; dsimp only at h
-          by_cases hpo : tyArg.isPointeeOnly = true
-          · rw [ite_eq_left_of_eq_true _ _ (eq_true hpo)] at h; cases h
-          · rw [ite_eq_right_of_eq_false _ _ (eq_false hpo)] at h
-            have hpoF : tyArg.isPointeeOnly = false := Bool.eq_false_iff.mpr hpo
-            cases hzv : tyMightPermitZeroInitWithTree (Target.ptrSize T).bytes tyArg.ty tyArg.nicheTree with
-            | none => rw [hzv] at h; cases h
-            | some zeroValid =>
-              rw [hzv] at h; dsimp only at h
+          let destructIdx? : Option Nat :=
+            if sop.startsWith "needs_drop:" then (sop.drop 11).toNat? else none
+          have hndSpec : ∃ needsDropVal,
+              fn = {
+                locals := localsMap
+                args := pf.args.map (fun l => ⟨mkName l⟩)
+                ret := ⟨mkName pf.ret⟩
+                calling_convention := pf.callingConvention
+                blocks := (SpecMap.empty.insert ⟨mkName 0⟩ {
+                  statements := (pf.args.map (fun l => Statement.Validate (.Local ⟨mkName l⟩) true)) ++
+                    [.Assign (.Local ⟨mkName pf.ret⟩) (.Constant (.Bool needsDropVal) .Bool)]
+                  terminator := .Return
+                  kind := .Regular
+                }).2
+                start := ⟨mkName 0⟩
+                implicit_writes := pf.implicitWrites
+              } ∧
+              (match destructIdx?.bind (key.env.traitArgs[·]?) with
+               | some dRef =>
+                 destructRefNeedsDrop? T bundle dRef = .ok needsDropVal ∨
+                 (∃ err tid assocs isCopyClone,
+                   destructRefNeedsDrop? T bundle dRef = .error err ∧
+                   dRef = .Builtin tid assocs isCopyClone ∧
+                   !tyArg.isPointeeOnly = true ∧ isKnownNoDropTy tyArg.ty = true ∧ needsDropVal = false)
+               | none =>
+                 !tyArg.isPointeeOnly = true ∧ isKnownNoDropTy tyArg.ty = true ∧ needsDropVal = false) := by
+            cases hdest : destructIdx?.bind (key.env.traitArgs[·]?) with
+            | some dRef =>
+              rw [hdest] at h; dsimp only at h
+              cases hdr : destructRefNeedsDrop? T bundle dRef with
+              | ok b =>
+                rw [hdr] at h
+                have heq := except_pure_ok_eq h; cases heq
+                exact ⟨b, by rw [hvalEq], Or.inl hdr⟩
+              | error err =>
+                rw [hdr] at h
+                cases hd : dRef with
+                | Builtin tid assocs isCopyClone =>
+                  rw [hd] at h hdr; dsimp only at h
+                  by_cases hk : (!tyArg.isPointeeOnly && isKnownNoDropTy tyArg.ty) = true
+                  · rw [ite_eq_left_of_eq_true _ _ (eq_true hk)] at h
+                    have heq := except_pure_ok_eq h; cases heq
+                    simp only [Bool.and_eq_true] at hk
+                    exact ⟨false, by rw [hvalEq], Or.inr ⟨err, tid, assocs, isCopyClone, hdr, rfl, hk.1, hk.2, rfl⟩⟩
+                  · rw [ite_eq_right_of_eq_false _ _ (eq_false hk)] at h; cases h
+                | _ => rw [hd] at h; cases h
+            | none =>
+              rw [hdest] at h; dsimp only at h
+              by_cases hk : (!tyArg.isPointeeOnly && isKnownNoDropTy tyArg.ty) = true
+              · rw [ite_eq_left_of_eq_true _ _ (eq_true hk)] at h
+                have heq := except_pure_ok_eq h; cases heq
+                simp only [Bool.and_eq_true] at hk
+                exact ⟨false, by rw [hvalEq], hk.1, hk.2, rfl⟩
+              · rw [ite_eq_right_of_eq_false _ _ (eq_false hk)] at h; cases h
+          rcases hndSpec with ⟨needsDropVal, hfnEq, hndCond⟩
+          subst hfnEq
+          refine ⟨rfl, rfl, rfl, rfl, rfl, localsMap, argTys, retTy, hloc, hret, hbaseArgs, ?_⟩
+          exact SpecialOpBody.needsDrop sop tyArg needsDropVal hnd hhd hndCond
+      · rw [ite_eq_right_of_eq_false _ _ (eq_false hnd)] at h
+        by_cases hcx1 : sop = "atomic:cxchg"
+        · exact instantiateSpecialOp?_cx_branch hcyc hloc hnd (Or.inl hcx1) h0
+        by_cases hcx2 : sop = "atomic:cxchgweak"
+        · exact instantiateSpecialOp?_cx_branch hcyc hloc hnd (Or.inr hcx2) h0
+        by_cases hcas1 : sop = "atomic:xadd"
+        · exact instantiateSpecialOp?_cas_branch hcyc hloc hnd (Or.inl hcas1) h0
+        by_cases hcas2 : sop = "atomic:xsub"
+        · exact instantiateSpecialOp?_cas_branch hcyc hloc hnd (Or.inr (Or.inl hcas2)) h0
+        by_cases hcas3 : sop = "atomic:xchg"
+        · exact instantiateSpecialOp?_cas_branch hcyc hloc hnd (Or.inr (Or.inr (Or.inl hcas3))) h0
+        by_cases hcas4 : sop = "atomic:or"
+        · exact instantiateSpecialOp?_cas_branch hcyc hloc hnd (Or.inr (Or.inr (Or.inr (Or.inl hcas4)))) h0
+        by_cases hcas5 : sop = "atomic:and"
+        · exact instantiateSpecialOp?_cas_branch hcyc hloc hnd (Or.inr (Or.inr (Or.inr (Or.inr (Or.inl hcas5))))) h0
+        by_cases hcas6 : sop = "atomic:xor"
+        · exact instantiateSpecialOp?_cas_branch hcyc hloc hnd (Or.inr (Or.inr (Or.inr (Or.inr (Or.inr hcas6))))) h0
+        split at h
+        · -- assert_zero_valid
+          cases hhd : key.env.tyArgs.head? with
+          | none => rw [hhd] at h; cases h
+          | some tyArg =>
+            rw [hhd] at h; dsimp only at h
+            by_cases hpo : tyArg.isPointeeOnly = true
+            · rw [ite_eq_left_of_eq_true _ _ (eq_true hpo)] at h; cases h
+            · rw [ite_eq_right_of_eq_false _ _ (eq_false hpo)] at h
+              have hpoF : tyArg.isPointeeOnly = false := Bool.eq_false_iff.mpr hpo
+              cases hzv : tyMightPermitZeroInitWithTree (Target.ptrSize T).bytes tyArg.ty tyArg.nicheTree with
+              | none => rw [hzv] at h; cases h
+              | some zeroValid =>
+                rw [hzv] at h; dsimp only at h
+                have heq := except_pure_ok_eq h; cases heq
+                refine ⟨rfl, rfl, rfl, rfl, rfl, localsMap, argTys, retTy, hloc, hret, hbaseArgs, ?_⟩
+                rw [hvalEq]
+                exact SpecialOpBody.assertZeroValid tyArg zeroValid hhd hpoF hzv
+        · -- assert_inhabited
+          cases hhd : key.env.tyArgs.head? with
+          | none => rw [hhd] at h; cases h
+          | some tyArg =>
+            rw [hhd] at h; dsimp only at h
+            by_cases hpo : tyArg.isPointeeOnly = true
+            · rw [ite_eq_left_of_eq_true _ _ (eq_true hpo)] at h; cases h
+            · rw [ite_eq_right_of_eq_false _ _ (eq_false hpo)] at h
+              have hpoF : tyArg.isPointeeOnly = false := Bool.eq_false_iff.mpr hpo
               have heq := except_pure_ok_eq h; cases heq
               refine ⟨rfl, rfl, rfl, rfl, rfl, localsMap, argTys, retTy, hloc, hret, hbaseArgs, ?_⟩
               rw [hvalEq]
-              exact SpecialOpBody.assertZeroValid tyArg zeroValid hhd hpoF hzv
-      · -- assert_inhabited
-        cases hhd : key.env.tyArgs.head? with
-        | none => rw [hhd] at h; cases h
-        | some tyArg =>
-          rw [hhd] at h; dsimp only at h
-          by_cases hpo : tyArg.isPointeeOnly = true
-          · rw [ite_eq_left_of_eq_true _ _ (eq_true hpo)] at h; cases h
-          · rw [ite_eq_right_of_eq_false _ _ (eq_false hpo)] at h
-            have hpoF : tyArg.isPointeeOnly = false := Bool.eq_false_iff.mpr hpo
-            have heq := except_pure_ok_eq h; cases heq
+              exact SpecialOpBody.assertInhabited tyArg _ hhd hpoF rfl
+        · -- atomic:fence
+          rcases hc : key.env.constArgs with _ | ⟨ord, _ | _⟩ <;> rw [hc] at h <;> dsimp only at h
+          · have heq := except_pure_ok_eq h; cases heq
             refine ⟨rfl, rfl, rfl, rfl, rfl, localsMap, argTys, retTy, hloc, hret, hbaseArgs, ?_⟩
             rw [hvalEq]
-            exact SpecialOpBody.assertInhabited tyArg _ hhd hpoF rfl
-      · -- atomic:fence
-        rcases hc : key.env.constArgs with _ | ⟨ord, _ | _⟩ <;> rw [hc] at h <;> dsimp only at h
-        · have heq := except_pure_ok_eq h; cases heq
-          refine ⟨rfl, rfl, rfl, rfl, rfl, localsMap, argTys, retTy, hloc, hret, hbaseArgs, ?_⟩
-          rw [hvalEq]
-          exact SpecialOpBody.atomicFence (Or.inl hc)
-        · by_cases hbad : (!(ord == 1 || ord == 2 || ord == 3 || ord == 4)) = true
-          · rw [ite_eq_left_of_eq_true _ _ (eq_true hbad)] at h; cases h
-          · rw [ite_eq_right_of_eq_false _ _ (eq_false hbad)] at h
-            have heq := except_pure_ok_eq h; cases heq
-            simp only [Bool.not_eq_true, Bool.not_eq_false', Bool.or_eq_true, beq_iff_eq] at hbad
-            refine ⟨rfl, rfl, rfl, rfl, rfl, localsMap, argTys, retTy, hloc, hret, hbaseArgs, ?_⟩
-            rw [hvalEq]
-            exact SpecialOpBody.atomicFence (Or.inr ⟨ord, hc, by omega⟩)
-        · cases h
-      · revert hbaseArgs hvalEq h; close_atomic_load T, bundle, pf, key, fn, localsMap, hloc, retTy, hret
-      · revert hbaseArgs hvalEq h; close_atomic_store T, bundle, pf, key, fn, localsMap, hloc, retTy, hret
-      · exact absurd rfl hcas1
-      · exact absurd rfl hcas2
-      · exact absurd rfl hcas3
-      · exact absurd rfl hcas4
-      · exact absurd rfl hcas5
-      · exact absurd rfl hcas6
-      · exact absurd rfl hcx1
-      · exact absurd rfl hcx2
-      · -- default unsupported
-        cases h
+            exact SpecialOpBody.atomicFence (Or.inl hc)
+          · by_cases hbad : (!(ord == 1 || ord == 2 || ord == 3 || ord == 4)) = true
+            · rw [ite_eq_left_of_eq_true _ _ (eq_true hbad)] at h; cases h
+            · rw [ite_eq_right_of_eq_false _ _ (eq_false hbad)] at h
+              have heq := except_pure_ok_eq h; cases heq
+              simp only [Bool.not_eq_true, Bool.not_eq_false', Bool.or_eq_true, beq_iff_eq] at hbad
+              refine ⟨rfl, rfl, rfl, rfl, rfl, localsMap, argTys, retTy, hloc, hret, hbaseArgs, ?_⟩
+              rw [hvalEq]
+              exact SpecialOpBody.atomicFence (Or.inr ⟨ord, hc, by omega⟩)
+          · cases h
+        · revert hbaseArgs hvalEq h; close_atomic_load T, bundle, pf, key, fn, localsMap, hloc, retTy, hret
+        · revert hbaseArgs hvalEq h; close_atomic_store T, bundle, pf, key, fn, localsMap, hloc, retTy, hret
+        · exact absurd rfl hcas1
+        · exact absurd rfl hcas2
+        · exact absurd rfl hcas3
+        · exact absurd rfl hcas4
+        · exact absurd rfl hcas5
+        · exact absurd rfl hcas6
+        · exact absurd rfl hcx1
+        · exact absurd rfl hcx2
+        · -- default unsupported
+          cases h
 
 private theorem instantiatePolyLocals?_step_wf
     {T : Type} [Target T] {bundle : PolyBundle} {env : MonoEnv} {pf : PolyFunction} {st0 : MonoState}
@@ -1197,15 +1239,18 @@ theorem instantiatePolyFunction?_specialOp_sound {T : Type} [Target T] {bundle :
     (h : instantiatePolyFunction? T bundle pf { funId := pf.id, env } st = .ok (fn, st')) :
     SpecialOpFunInst T bundle pf env fn sop := by
   unfold instantiatePolyFunction? at h
-  simp only [bind, Except.bind, pure, Except.pure, throw, MonadExcept.throw,
+  simp only [bind, pure, Except.pure, throw, MonadExcept.throw,
     throwThe, MonadExceptOf.throw] at h
-  split at h <;> try (cases h; done)
-  rename_i resLocals hforLocals
+  replace h := ite_error_bind_elim h
+  rw [hsop] at h
+  dsimp only at h
+  have htmp1 := except_bind_ok h; clear h; obtain ⟨_, _, h⟩ := htmp1
+  have htmp2 := except_bind_ok h; clear h; obtain ⟨resLocals, hforLocals, h⟩ := htmp2
+  simp only [Except.bind] at hforLocals
   have hlocAll : PolyLocalsWf T bundle env pf resLocals.1 ∧
       PolyLocalTreesWf T bundle env pf resLocals.2.1 ∧
       SameNonWarn st resLocals.2.2 := by
     solve_instantiatePolyLocals?_step hforLocals
-  rw [hsop] at h
   exact instantiateSpecialOp?_sound rfl hlocAll.1 h
 
 /-- Extract a full `SpecialOpFunInst` relational body spec from `FunInst.specialOp`. -/
@@ -1244,9 +1289,7 @@ abbrev DynTrampolineCacheKey := Nat × Nat × Nat × List (Nat × Nat) × List T
 def DynDispatchSlotSpec (bundle : PolyBundle) (tid : Nat) (td : PolyTraitDecl)
     (dynTys : List ResolvedTy) (methodId : Nat) (dynSuperPath : List Nat)
     (vtableTraitId slotIdx : Nat) (superSlotPath : List (Nat × Nat)) : Prop :=
-  (((td.langItem == some "Destruct" ||
-      !td.isLocal && (td.name == "core::marker::Destruct" || td.name == "std::marker::Destruct")) &&
-      methodId == 0) = true ∧
+  ((td.langItem == some "Destruct" && methodId == 0) = true ∧
     ∃ dyn0 vtd tn,
       dynTys[0]? = some dyn0 ∧
       dyn0.pointee.layout = .TraitObject tn ∧
@@ -1258,9 +1301,7 @@ def DynDispatchSlotSpec (bundle : PolyBundle) (tid : Nat) (td : PolyTraitDecl)
        | none => (List.range vtd.methods.length).contains slotIdx = true) ∧
       vtableTraitId = vtd.id ∧
       superSlotPath = []) ∨
-  (((td.langItem == some "Destruct" ||
-      !td.isLocal && (td.name == "core::marker::Destruct" || td.name == "std::marker::Destruct")) &&
-      methodId == 0) = false ∧
+  ((td.langItem == some "Destruct" && methodId == 0) = false ∧
     td.vtableMethodMap.find? (fun p => p.1 == methodId) = some (methodId, slotIdx) ∧
     ((vtableTraitId = tid ∧ superSlotPath = [] ∧
       (match dynTys[0]? with
@@ -1295,7 +1336,7 @@ def DynDispatchTrampolineBody (vtableTraitId tid slotIdx : Nat) (superSlotPath :
     fn.ret = ⟨mkName 0⟩ ∧
     fn.calling_convention = abi ∧
     fn.start = ⟨mkName 0⟩ ∧
-    fn.implicit_writes = true ∧
+    fn.implicit_writes = false ∧
     ∃ (recvTy : Ty) (leafPath : List Nat) (leafTy : Ty),
       effArgTys[0]? = some recvTy ∧
       ((recvTy = .Ptr (.Raw (.VTablePointer ⟨mkName vtableTraitId⟩)) ∧ leafPath = [] ∧ leafTy = recvTy) ∨
@@ -1381,7 +1422,7 @@ theorem DynDispatchTrampolineBody.direct_blocks {vtableTraitId tid slotIdx : Nat
       fn.ret = ⟨mkName 0⟩ ∧
       fn.calling_convention = abi ∧
       fn.start = ⟨mkName 0⟩ ∧
-      fn.implicit_writes = true ∧
+      fn.implicit_writes = false ∧
       effArgTys[0]? = some recvTy ∧
       ((recvTy = .Ptr (.Raw (.VTablePointer ⟨mkName vtableTraitId⟩)) ∧ leafPath = [] ∧ leafTy = recvTy) ∨
        findMonoDynLeafPath? (.VTablePointer ⟨mkName vtableTraitId⟩) recvTy = some (leafPath, leafTy)) ∧
@@ -1433,7 +1474,7 @@ theorem DynDispatchTrampolineBody.chain_blocks {vtableTraitId tid slotIdx : Nat}
       fn.ret = ⟨mkName 0⟩ ∧
       fn.calling_convention = abi ∧
       fn.start = ⟨mkName 0⟩ ∧
-      fn.implicit_writes = true ∧
+      fn.implicit_writes = false ∧
       effArgTys[0]? = some recvTy ∧
       ((recvTy = .Ptr (.Raw (.VTablePointer ⟨mkName vtableTraitId⟩)) ∧ leafPath = [] ∧ leafTy = recvTy) ∨
        findMonoDynLeafPath? (.VTablePointer ⟨mkName vtableTraitId⟩) recvTy = some (leafPath, leafTy)) ∧
@@ -1525,8 +1566,9 @@ structure DynDispatchTrampolineInst (T : Type) [Target T] (bundle : PolyBundle)
       (let dynEnv : MonoEnv := {
         tyArgs := dynSelfTys ++ mCallTys
         constArgs := dynConsts ++ mCallConsts
-        traitArgs := [.Dyn tid dynTys dynConsts dynAssocs dynAssocDestructs dynSuperPath
-          dynAssocArgKeys dynAssocValKeys dynNonSelfArgKey?] ++ mCallTrs
+        traitArgs := mCallTrs
+        selfTraitRef? := some (.Dyn tid dynTys dynConsts dynAssocs dynAssocDestructs dynSuperPath
+          dynAssocArgKeys dynAssocValKeys dynNonSelfArgKey?)
       }
       msig.inputs.mapM (resolvePolyTy? T bundle dynEnv) = .ok argTys ∧
       resolvePolyTy? T bundle dynEnv msig.output = .ok retTy) ∧
@@ -1542,9 +1584,7 @@ structure DynDispatchTrampolineInst (T : Type) [Target T] (bundle : PolyBundle)
         ∃ methodId' msig',
           td.methodSigs[methodId']? = some (some msig') ∧
           msig'.abi = abi ∧
-          (((td.langItem == some "Destruct" ||
-              !td.isLocal && (td.name == "core::marker::Destruct" || td.name == "std::marker::Destruct")) &&
-              methodId' == 0) = true ∨
+          ((td.langItem == some "Destruct" && methodId' == 0) = true ∨
            td.vtableMethodMap.find? (fun p => p.1 == methodId') = some (methodId', slotIdx))) ∧
       DynDispatchTrampolineBody vtableTraitId tid slotIdx superSlotPath effArgTys retTy abi fn
 
@@ -1561,9 +1601,7 @@ def DynTrampolineCacheWf (T : Type) [Target T] (bundle : PolyBundle) (prog : Pro
         findTraitDecl? bundle tid = .ok td ∧
         td.methodSigs[methodId]? = some (some msig) ∧
         msig.abi = abi ∧
-        (((td.langItem == some "Destruct" ||
-            !td.isLocal && (td.name == "core::marker::Destruct" || td.name == "std::marker::Destruct")) &&
-            methodId == 0) = true ∨
+        ((td.langItem == some "Destruct" && methodId == 0) = true ∨
          td.vtableMethodMap.find? (fun p => p.1 == methodId) = some (methodId, slotIdx)))
 
 /-- Table-level well-formedness invariant on `tbl.dynTrampoline`: every cache key in
@@ -1579,9 +1617,7 @@ def DynTrampolineTableWf (T : Type) [Target T] (bundle : PolyBundle) (prog : Pro
         findTraitDecl? bundle tid = .ok td ∧
         td.methodSigs[methodId]? = some (some msig) ∧
         msig.abi = abi ∧
-        (((td.langItem == some "Destruct" ||
-            !td.isLocal && (td.name == "core::marker::Destruct" || td.name == "std::marker::Destruct")) &&
-            methodId == 0) = true ∨
+        ((td.langItem == some "Destruct" && methodId == 0) = true ∨
          td.vtableMethodMap.find? (fun p => p.1 == methodId) = some (methodId, slotIdx)))
 
 theorem DynTrampolineCacheWf.of_empty {T : Type} [Target T] {bundle : PolyBundle}
@@ -1656,8 +1692,9 @@ private def DynTrampolineStepResult (T : Type) [Target T] (bundle : PolyBundle)
     (let dynEnv : MonoEnv := {
       tyArgs := dynSelfTys ++ mCallTys
       constArgs := dynConsts ++ mCallConsts
-      traitArgs := [.Dyn tid dynTys dynConsts dynAssocs dynAssocDestructs dynSuperPath
-        dynAssocArgKeys dynAssocValKeys dynNonSelfArgKey?] ++ mCallTrs
+      traitArgs := mCallTrs
+      selfTraitRef? := some (.Dyn tid dynTys dynConsts dynAssocs dynAssocDestructs dynSuperPath
+        dynAssocArgKeys dynAssocValKeys dynNonSelfArgKey?)
     }
     msig.inputs.mapM (resolvePolyTy? T bundle dynEnv) = .ok argTys ∧
     resolvePolyTy? T bundle dynEnv msig.output = .ok retTy) ∧
@@ -1996,9 +2033,7 @@ private theorem internDynDispatchTrampoline?_destruct_cases (T : Type) [Target T
     (st0 st1 : MonoState) (fnName : FnName) (rawRecvTy? : Option PtrType)
     (td : PolyTraitDecl)
     (htd : findTraitDecl? bundle tid = .ok td)
-    (hcond : ((td.langItem == some "Destruct" ||
-      !td.isLocal && (td.name == "core::marker::Destruct" || td.name == "std::marker::Destruct")) &&
-      methodId == 0) = true)
+    (hcond : (td.langItem == some "Destruct" && methodId == 0) = true)
     (h : internDynDispatchTrampoline? T bundle tid dynTys dynConsts methodId
       mCallTys mCallConsts mCallTrs dynAssocs dynAssocDestructs dynSuperPath
       dynAssocArgKeys dynAssocValKeys dynNonSelfArgKey? st0 = .ok (fnName, rawRecvTy?, st1)) :
@@ -2007,10 +2042,11 @@ private theorem internDynDispatchTrampoline?_destruct_cases (T : Type) [Target T
       st0 st1 fnName rawRecvTy? := by
   unfold internDynDispatchTrampoline? at h
   rw [htd] at h
-  obtain ⟨td', htd', h⟩ := except_bind_ok h
+  have htmp := except_bind_ok h; clear h
+  obtain ⟨td', htd', h⟩ := htmp
   cases htd'
   dsimp (config := { zeta := false }) only at h
-  extract_lets _ _ _ _ _ jp at h
+  extract_lets _ _ _ _ _ _ jp at h
   simp (config := { zeta := false }) only [bind, Except.bind, pure, Except.pure,
     throw, MonadExcept.throw, throwThe, MonadExceptOf.throw, hcond, ↓reduceIte] at h
   cases h0 : dynTys[0]? with
@@ -2071,25 +2107,22 @@ private theorem internDynDispatchTrampoline?_method_cases (T : Type) [Target T] 
     (st0 st1 : MonoState) (fnName : FnName) (rawRecvTy? : Option PtrType)
     (td : PolyTraitDecl)
     (htd : findTraitDecl? bundle tid = .ok td)
-    (hcond : ¬((td.langItem == some "Destruct" ||
-      !td.isLocal && (td.name == "core::marker::Destruct" || td.name == "std::marker::Destruct")) &&
-      methodId == 0) = true)
+    (hcond : ¬(td.langItem == some "Destruct" && methodId == 0) = true)
     (h : internDynDispatchTrampoline? T bundle tid dynTys dynConsts methodId
       mCallTys mCallConsts mCallTrs dynAssocs dynAssocDestructs dynSuperPath
       dynAssocArgKeys dynAssocValKeys dynNonSelfArgKey? st0 = .ok (fnName, rawRecvTy?, st1)) :
     DynTrampolineStepResult T bundle tid dynTys dynConsts methodId mCallTys mCallConsts mCallTrs
       dynAssocs dynAssocDestructs dynSuperPath dynAssocArgKeys dynAssocValKeys dynNonSelfArgKey?
       st0 st1 fnName rawRecvTy? := by
-  have hcondF : ((td.langItem == some "Destruct" ||
-      !td.isLocal && (td.name == "core::marker::Destruct" || td.name == "std::marker::Destruct")) &&
-      methodId == 0) = false :=
+  have hcondF : (td.langItem == some "Destruct" && methodId == 0) = false :=
     Bool.eq_false_iff.mpr hcond
   unfold internDynDispatchTrampoline? at h
   rw [htd] at h
-  obtain ⟨td', htd', h⟩ := except_bind_ok h
+  have htmp := except_bind_ok h; clear h
+  obtain ⟨td', htd', h⟩ := htmp
   cases htd'
   dsimp (config := { zeta := false }) only at h
-  extract_lets _ _ _ _ _ jp at h
+  extract_lets _ _ _ _ _ _ jp at h
   simp (config := { zeta := false }) only [bind, Except.bind, pure, Except.pure,
     throw, MonadExcept.throw, throwThe, MonadExceptOf.throw, hcond, Bool.false_eq_true, ↓reduceIte] at h
   cases h0 : td.vtableMethodMap.find? (fun p => p.1 == methodId) with
@@ -2174,9 +2207,7 @@ private theorem internDynDispatchTrampoline?_cases (T : Type) [Target T] (bundle
     unfold internDynDispatchTrampoline? at h
     exact let ⟨td, htd, _⟩ := except_bind_ok h; ⟨td, htd⟩
   obtain ⟨td, htd⟩ := htd_ex
-  by_cases hcond : ((td.langItem == some "Destruct" ||
-      !td.isLocal && (td.name == "core::marker::Destruct" || td.name == "std::marker::Destruct")) &&
-      methodId == 0) = true
+  by_cases hcond : (td.langItem == some "Destruct" && methodId == 0) = true
   · exact internDynDispatchTrampoline?_destruct_cases T bundle tid dynTys dynConsts methodId
       mCallTys mCallConsts mCallTrs dynAssocs dynAssocDestructs dynSuperPath
       dynAssocArgKeys dynAssocValKeys dynNonSelfArgKey? st0 st1 fnName rawRecvTy? td htd hcond h
@@ -2332,8 +2363,9 @@ theorem internDynDispatchTrampoline?_mem_table {T : Type} [Target T] {bundle : P
       (let dynEnv : MonoEnv := {
         tyArgs := dynSelfTys ++ mCallTys
         constArgs := dynConsts ++ mCallConsts
-        traitArgs := [.Dyn tid dynTys dynConsts dynAssocs dynAssocDestructs dynSuperPath
-          dynAssocArgKeys dynAssocValKeys dynNonSelfArgKey?] ++ mCallTrs
+        traitArgs := mCallTrs
+        selfTraitRef? := some (.Dyn tid dynTys dynConsts dynAssocs dynAssocDestructs dynSuperPath
+          dynAssocArgKeys dynAssocValKeys dynNonSelfArgKey?)
       }
       msig.inputs.mapM (resolvePolyTy? T bundle dynEnv) = .ok argTys ∧
       resolvePolyTy? T bundle dynEnv msig.output = .ok retTy) ∧
@@ -2443,8 +2475,9 @@ theorem CalleeInst.dynDispatch_in_table {T : Type} [Target T] {bundle : PolyBund
       (let dynEnv : MonoEnv := {
         tyArgs := dynSelfTys ++ mCallTys
         constArgs := dynConsts ++ mCallConsts
-        traitArgs := [.Dyn tid dynTys dynConsts dynAssocs dynAssocDestructs dynSuperPath
-          dynAssocArgKeys dynAssocValKeys dynNonSelfArgKey?] ++ mCallTrs
+        traitArgs := mCallTrs
+        selfTraitRef? := some (.Dyn tid dynTys dynConsts dynAssocs dynAssocDestructs dynSuperPath
+          dynAssocArgKeys dynAssocValKeys dynNonSelfArgKey?)
       }
       msig.inputs.mapM (resolvePolyTy? T bundle dynEnv) = .ok argTys ∧
       resolvePolyTy? T bundle dynEnv msig.output = .ok retTy) ∧
@@ -2517,8 +2550,9 @@ theorem TermInst.callDynByVal_in_table {T : Type} [Target T] {bundle : PolyBundl
       (let dynEnv : MonoEnv := {
         tyArgs := dynSelfTys ++ mCallTys
         constArgs := dynConsts ++ mCallConsts
-        traitArgs := [.Dyn tid dynTys dynConsts dynAssocs dynAssocDestructs dynSuperPath
-          dynAssocArgKeys dynAssocValKeys dynNonSelfArgKey?] ++ mCallTrs
+        traitArgs := mCallTrs
+        selfTraitRef? := some (.Dyn tid dynTys dynConsts dynAssocs dynAssocDestructs dynSuperPath
+          dynAssocArgKeys dynAssocValKeys dynNonSelfArgKey?)
       }
       msig.inputs.mapM (resolvePolyTy? T bundle dynEnv) = .ok argTys ∧
       resolvePolyTy? T bundle dynEnv msig.output = .ok retTy) ∧
@@ -3008,7 +3042,7 @@ local macro "close_static_init_buf_vt" s0:term : tactic => `(tactic| (
     throwThe, MonadExceptOf.throw] at hBuf
   repeat' (split at hBuf <;> try (cases hBuf; done))
   · cases hBuf; exact SameVtCaches.refl $s0
-  · cases hBuf; dsimp only; exact ⟨rfl, rfl, rfl, rfl, rfl⟩))
+  all_goals (cases hBuf; dsimp only; exact ⟨rfl, rfl, rfl, rfl, rfl⟩)))
 
 local macro "close_static_init_entry_vt" s0:term : tactic => `(tactic| (
   intro hEntry

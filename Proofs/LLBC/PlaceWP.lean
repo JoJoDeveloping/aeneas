@@ -11,8 +11,8 @@
   - Section 3: Projection Place Rules (`Field`, `Downcast`, `Index` for arrays and slices)
   - Section 4: `Deref` Place Rules (`*const`/`*mut`, safe ptrs, `ptr_inbounds_alive` bridges,
       `&mut T`, `&T`, `.borrowRes`, `Box<T>`)
-  - Section 5: `PlaceInst` Polymorphic Wrappers & Chained Projections (`PlaceProjStep`,
-      `applyPlaceProjSteps`, `lplace_proj_chain`)
+  - Section 5: `PlaceInstCore` / `PlaceInst` Polymorphic Wrappers & Chained Projections
+      (`PlaceProjStep`, `applyPlaceProjSteps`, `lplace_proj_chain`)
 -/
 import Proofs.LLBC.ReorgMut
 import Proofs.LLBC.IrisExt.VTableWP
@@ -1181,12 +1181,53 @@ end ProjectionPlaces
 
 section DerefPlaces
 
-private instance instTimelessPtrInboundsAlive {T : Type} [Target T]
+instance instTimelessPtrInboundsAlive {T : Type} [Target T]
     {GF : BundledGFunctors} [BasicMemGS T GF]
     (ptr : MrThinPtr) (offset : Int) (dq : DFrac) :
     Timeless (PROP := IProp GF) (ptr_inbounds_alive T ptr offset dq) := by
   unfold ptr_inbounds_alive
   split <;> infer_instance
+
+/-- Shrink a non-negative `ptr_inbounds_alive T ptr n dq` witness to any sub-range `0 ≤ m ≤ n`,
+    returning a reversible accessor that restores the original `n`-byte witness. -/
+theorem ptr_inbounds_alive_shrink {T : Type} [Target T]
+    {GF : BundledGFunctors} [BasicMemGS T GF]
+    (ptr : MrThinPtr) (m n : Int) (dq : DFrac)
+    (hm : 0 ≤ m) (hle : m ≤ n) :
+    ptr_inbounds_alive T ptr n dq ⊢@{IProp GF}
+      ptr_inbounds_alive T ptr m dq ∗
+      (ptr_inbounds_alive T ptr m dq -∗ ptr_inbounds_alive T ptr n dq) := by
+  by_cases hm0 : m = 0
+  · subst hm0
+    unfold ptr_inbounds_alive
+    simp only [↓reduceIte]
+    iintro Hn
+    isplitr; · itrivial
+    iintro _; iexact Hn
+  · have hm_pos : m > 0 := by omega
+    have hn_ne : n ≠ 0 := by omega
+    have hn_pos : n > 0 := by omega
+    unfold ptr_inbounds_alive
+    simp only [hm0, ↓reduceIte, hm_pos, hn_ne, hn_pos]
+    iintro ⟨%id, %kind, %base_addr, %alloc_sz, %alloc_al, ⟨%hprov, %hge, %hle_sz⟩, #Hinfo, Halive⟩
+    isplitl [Halive]
+    · iexists id, kind, base_addr, alloc_sz, alloc_al
+      isplitr
+      · ipureintro
+        refine ⟨hprov, hge, ?_⟩
+        have hm_abs : (m.natAbs : Int) ≤ (n.natAbs : Int) := by omega
+        exact Int.le_trans (Int.add_le_add_left hm_abs _) hle_sz
+      isplitr; · iexact Hinfo
+      iexact Halive
+    · iintro ⟨%id', %kind', %ba', %asz', %aal', ⟨%hprov', %hge', %hle'⟩, #Hinfo', Halive'⟩
+      have hid : id' = id := by rw [hprov] at hprov'; cases hprov'; rfl
+      subst hid
+      ihave %hieq := alloc_info_agree (T := T) id' kind' kind ba' base_addr asz' alloc_sz aal' alloc_al $$ Hinfo' Hinfo
+      obtain ⟨rfl, rfl, rfl, rfl⟩ := hieq
+      iexists id', kind', ba', asz', aal'
+      isplitr; · ipureintro; exact ⟨hprov, hge, hle_sz⟩
+      isplitr; · iexact Hinfo
+      iexact Halive'
 
 /-- Zero-sized `ptr_inbounds_alive` holds unconditionally from `emp`. -/
 theorem ptr_inbounds_alive_of_zst {T : Type} [Target T]
@@ -1211,7 +1252,10 @@ theorem ptr_inbounds_alive_of_stackSlotTok_zst {T : Type} [Target T]
   iapply ptr_inbounds_alive_of_zst _ sz _ hz
   itrivial
 
-/-- Combine `stackSlotTok` + `alloc_alive` into a reversible `ptr_inbounds_alive` accessor. -/
+/-- Combine `stackSlotTok` + `alloc_alive` into a reversible `ptr_inbounds_alive` accessor.
+    Note: this consumes `alloc_alive` even at `sz.bytesNat = 0`; for ZSTs, prefer
+    `ptr_inbounds_alive_of_stackSlotTok_zst` (or `ptr_inbounds_alive_of_zst`), which keeps
+    `stackSlotTok` intact and needs no `alloc_alive`. -/
 theorem ptr_inbounds_alive_of_stackSlotTok_alive {T : Type} [Target T]
     {GF : BundledGFunctors} [BasicMemGS T GF]
     (id : AllocId) (kind : AllocationKind) (ba : Address) (sz : Size) (al : Align) (dq : DFrac) :
@@ -1513,8 +1557,84 @@ theorem lplace_deref_ref_live_pts_zst (κ : InstCtx T GF pc sem) (γt : LLBCThre
   · unfold live_place_inbounds; simp only [hz, ↓reduceIte]; itrivial
   · iexact Hwand
 
+/-- Safe slice pointer dereference (`&[T]` / `&mut [T]`) backed by
+    `live_typed_slice_pts T pc.env p' dq vals elem` plus `live_place_inbounds`
+    (uniform for ZST elements, empty slices, and non-empty slices). -/
+theorem lplace_deref_slice_live_pts (κ : InstCtx T GF pc sem) (γt : LLBCThreadId) (γf : GName)
+    (SpawnOblig : ThreadId → Thread (BasicMem T) → IProp GF)
+    (TermPost : TerminationInfo → IProp GF)
+    (tid : ThreadId) {E F₁ F₂ : CoPset}
+    (self : Thread (BasicMem T)) (operand : ValueExpr) (ty : Ty)
+    (Φ : MrPlace → Ty → IProp GF) (P : IProp GF)
+    (hval : P ⊢@{IProp GF}
+      LValWP κ γt γf SpawnOblig NoErrPost tid E F₁ F₂ self operand
+        (fun val opTy => iprop(∃ ptr_type pointee p' dq vals elem elemSz elemAl tyLay tyAlign,
+          ⌜val = .Ptr p'.ptr ∧ opTy = .Ptr ptr_type ∧ ptr_type.safePointee = some pointee ∧
+            pc.env.computeAlign pointee.layout p'.ptr.metadata = .ret elemAl ∧
+            pc.env.computeSize pointee.layout p'.ptr.metadata = .ret ⟨vals.length * elemSz.raw⟩ ∧
+            elem.layout? T = some (.Sized elemSz elemAl) ∧
+            ty.layout T = .ret tyLay ∧ pc.env.computeAlign tyLay p'.ptr.metadata = .ret tyAlign ∧
+            tyAlign.isAligned p'.ptr.thin_pointer.addr = true⌝ ∗
+          live_typed_slice_pts T pc.env p' dq vals elem ∗
+          live_place_inbounds T p' ⟨vals.length * elemSz.raw⟩ ∗
+          (live_typed_slice_pts T pc.env p' dq vals elem -∗ Φ p' ty)))) :
+    P ⊢@{IProp GF}
+      LPlaceWP κ γt γf SpawnOblig TermPost tid E F₁ F₂ self (.Deref operand ty) Φ := by
+  refine lplace_deref_safe κ γt γf SpawnOblig TermPost tid self operand ty Φ P ?_
+  iintro HP
+  ihave Hval := hval
+  ihave H1 := Hval $$ HP
+  iapply (LValWP_wand κ γt γf SpawnOblig NoErrPost tid) $$ [] H1
+  iintro %val %opTy ⟨%pt, %pe, %p', %dq, %vals, %elem, %esz, %eal, %tl, %tal,
+    ⟨%hv, %ho, %hsafe, %hpal, %hpsz, %helay, %htl, %htal, %htal_ok⟩, Hsl, #Hinb, Hwand⟩
+  icases (show live_typed_slice_pts T pc.env p' dq vals elem ⊢@{IProp GF}
+      ⌜p'.aligned = true ∧ eal.isAligned p'.ptr.thin_pointer.addr = true⌝ ∗
+        live_typed_slice_pts T pc.env p' dq vals elem from by
+      unfold live_typed_slice_pts
+      iintro ⟨%bs, %esz0, %eal0, ⟨%hm0, %hel0, %hdec0⟩, Hraw0, Hv0⟩
+      icases (show live_typed_slice_pts_raw T pc.env p' dq bs elem ⊢@{IProp GF}
+          ∃ aid off cnt esz1 eal1,
+            ⌜elem.layout? T = some (.Sized esz1 eal1) ∧ bs.length = cnt.toNat * esz1.raw⌝ ∗
+            slice_meta T p' elem cnt aid off ∗
+            live_slice_pts (T := T) aid off dq bs from by
+          unfold live_typed_slice_pts_raw; exact .rfl) $$ Hraw0 with
+        ⟨%aid, %off, %cnt, %esz1, %eal1, %hp_raw, #Hm, Hsl_raw⟩
+      icases (show slice_meta T p' elem cnt aid off ⊢@{IProp GF}
+          ⌜p'.aligned = true ∧ eal.isAligned p'.ptr.thin_pointer.addr = true⌝ from by
+          unfold slice_meta
+          iintro ⟨%_, %_, %_, %_, %esz2, %eal2, ⟨%hp_al, _, _, _, _, %hel2, _, %heal2⟩, _⟩
+          have heq2 : esz2 = esz ∧ eal2 = eal := by
+            rw [helay] at hel2; cases hel2; exact ⟨rfl, rfl⟩
+          obtain ⟨_, rfl⟩ := heq2
+          ipureintro; exact ⟨hp_al, heal2⟩) $$ Hm with ⟨%hp_al, %hpal_ok⟩
+      isplitr; · ipureintro; exact ⟨hp_al, hpal_ok⟩
+      iexists bs, esz0, eal0
+      isplitr; · ipureintro; exact ⟨hm0, hel0, hdec0⟩
+      isplitl [Hsl_raw]
+      · unfold live_typed_slice_pts_raw
+        iexists aid, off, cnt, esz1, eal1
+        isplitr; · ipureintro; exact hp_raw
+        iframe Hm Hsl_raw
+      · iexact Hv0) $$ Hsl with ⟨⟨%hp_al, %hpal_ok⟩, Hsl'⟩
+  have hp_eq : ({ ptr := p'.ptr, aligned := tal.isAligned p'.ptr.thin_pointer.addr } : MrPlace) = p' := by
+    rcases p' with ⟨ptr, b⟩
+    dsimp only at hp_al htal_ok
+    subst hp_al; rw [htal_ok]
+  icases live_typed_slice_pts_to_ptr_inbounds_acc pc.env p' dq vals elem esz eal helay $$ [Hsl' Hinb] with
+    ⟨%dq_al, Hraw, Hpi, Hclose⟩
+  · iframe Hsl' Hinb
+  iexists p'.ptr, pt, pe, eal, ⟨vals.length * esz.raw⟩, tl, tal, dq_al
+  isplitr
+  · ipureintro; exact ⟨hv, ho, hsafe, hpal, hpal_ok, hpsz, htl, htal⟩
+  isplitl [Hpi]; · iexact Hpi
+  iintro Hpi'
+  rw [hp_eq]
+  iapply Hwand
+  iapply Hclose $$ Hraw Hpi'
+
 /-- Dereference of `&mut T` backed by `loanMutTok κ γt ℓ inner v_in`, loan address `ℓ ↦addr p'`,
-    and `ptr_inbounds_alive` (preserving `loanMutTok` and `ptr_inbounds_alive`). -/
+    and a reversible `ptr_inbounds_alive` accessor on `ownValPlace κ γt p' inner v_in`
+    (pinning and restoring `ownValPlace κ γt p' inner v_in`). -/
 theorem lplace_deref_refMut_loan (κ : InstCtx T GF pc sem) (γt : LLBCThreadId) (γf : GName)
     (SpawnOblig : ThreadId → Thread (BasicMem T) → IProp GF)
     (TermPost : TerminationInfo → IProp GF)
@@ -1523,7 +1643,7 @@ theorem lplace_deref_refMut_loan (κ : InstCtx T GF pc sem) (γt : LLBCThreadId)
     (Φ : MrPlace → Ty → IProp GF) (P : IProp GF)
     (hval : P ⊢@{IProp GF}
       LValWP κ γt γf SpawnOblig NoErrPost tid E F₁ F₂ self operand
-        (fun val opTy => iprop(∃ ptr_type pointee p' ℓ inner v_in pAlign pSize tyLay tyAlign dq,
+        (fun val opTy => iprop(∃ ptr_type pointee p' ℓ inner v_in pAlign pSize tyLay tyAlign,
           ⌜val = .Ptr p'.ptr ∧ opTy = .Ptr ptr_type ∧ ptr_type.safePointee = some pointee ∧
             pc.env.computeAlign pointee.layout p'.ptr.metadata = .ret pAlign ∧
             pAlign.isAligned p'.ptr.thin_pointer.addr = true ∧
@@ -1532,10 +1652,11 @@ theorem lplace_deref_refMut_loan (κ : InstCtx T GF pc sem) (γt : LLBCThreadId)
             p'.aligned = true ∧ tyAlign.isAligned p'.ptr.thin_pointer.addr = true⌝ ∗
           (ℓ ↦addr p') ∗
           loanMutTok κ γt ℓ inner v_in ∗
-          ptr_inbounds_alive T p'.ptr.thin_pointer pSize.bytes dq ∗
           (ownValPlace κ γt p' inner v_in -∗
-            ptr_inbounds_alive T p'.ptr.thin_pointer pSize.bytes dq -∗
-            Φ p' ty)))) :
+            ∃ dq, ptr_inbounds_alive T p'.ptr.thin_pointer pSize.bytes dq ∗
+              (ptr_inbounds_alive T p'.ptr.thin_pointer pSize.bytes dq -∗
+                ownValPlace κ γt p' inner v_in)) ∗
+          (ownValPlace κ γt p' inner v_in -∗ Φ p' ty)))) :
     P ⊢@{IProp GF}
       LPlaceWP κ γt γf SpawnOblig TermPost tid E F₁ F₂ self (.Deref operand ty) Φ := by
   refine lplace_deref_safe κ γt γf SpawnOblig TermPost tid self operand ty Φ P ?_
@@ -1543,10 +1664,11 @@ theorem lplace_deref_refMut_loan (κ : InstCtx T GF pc sem) (γt : LLBCThreadId)
   ihave Hval := hval
   ihave H1 := Hval $$ HP
   iapply (LValWP_wand κ γt γf SpawnOblig NoErrPost tid) $$ [] H1
-  iintro %val %opTy ⟨%pt, %pe, %p', %ℓ, %inner, %v_in, %pal, %psz, %tl, %tal, %dq,
+  iintro %val %opTy ⟨%pt, %pe, %p', %ℓ, %inner, %v_in, %pal, %psz, %tl, %tal,
     ⟨%hv, %ho, %hsafe, %hpal, %hpal_ok, %hpsz, %htl, %htal, %hp_al, %htal_ok⟩,
-    #Haddr, Hloan, Hpi, Hwand⟩
+    #Haddr, Hloan, Hacc, Hwand⟩
   icases loanMutTok_at_place κ γt $$ Haddr Hloan with Hown
+  icases Hacc $$ Hown with ⟨%dq, Hpi, Hclose⟩
   have hp_eq : ({ ptr := p'.ptr, aligned := tal.isAligned p'.ptr.thin_pointer.addr } : MrPlace) = p' := by
     rcases p' with ⟨ptr, b⟩
     dsimp only at hp_al htal_ok
@@ -1557,10 +1679,12 @@ theorem lplace_deref_refMut_loan (κ : InstCtx T GF pc sem) (γt : LLBCThreadId)
   isplitl [Hpi]; · iexact Hpi
   iintro Hpi'
   rw [hp_eq]
-  iapply Hwand $$ Hown Hpi'
+  ihave Hown' := Hclose $$ Hpi'
+  iapply Hwand $$ Hown'
 
 /-- Dereference of `&T` backed by `loanShrTok κ γt q ℓ inner v_in`, loan address `ℓ ↦addr p'`,
-    and `ptr_inbounds_alive` (pinning `shrValPlace κ γt q p' inner v_in`). -/
+    and a reversible `ptr_inbounds_alive` accessor on `shrValPlace κ γt q p' inner v_in`
+    (pinning and restoring `shrValPlace κ γt q p' inner v_in`). -/
 theorem lplace_deref_refShr_loan (κ : InstCtx T GF pc sem) (γt : LLBCThreadId) (γf : GName)
     (SpawnOblig : ThreadId → Thread (BasicMem T) → IProp GF)
     (TermPost : TerminationInfo → IProp GF)
@@ -1569,7 +1693,7 @@ theorem lplace_deref_refShr_loan (κ : InstCtx T GF pc sem) (γt : LLBCThreadId)
     (Φ : MrPlace → Ty → IProp GF) (P : IProp GF)
     (hval : P ⊢@{IProp GF}
       LValWP κ γt γf SpawnOblig NoErrPost tid E F₁ F₂ self operand
-        (fun val opTy => iprop(∃ ptr_type pointee p' q ℓ inner v_in pAlign pSize tyLay tyAlign dq,
+        (fun val opTy => iprop(∃ ptr_type pointee p' q ℓ inner v_in pAlign pSize tyLay tyAlign,
           ⌜val = .Ptr p'.ptr ∧ opTy = .Ptr ptr_type ∧ ptr_type.safePointee = some pointee ∧
             pc.env.computeAlign pointee.layout p'.ptr.metadata = .ret pAlign ∧
             pAlign.isAligned p'.ptr.thin_pointer.addr = true ∧
@@ -1578,10 +1702,11 @@ theorem lplace_deref_refShr_loan (κ : InstCtx T GF pc sem) (γt : LLBCThreadId)
             p'.aligned = true ∧ tyAlign.isAligned p'.ptr.thin_pointer.addr = true⌝ ∗
           (ℓ ↦addr p') ∗
           loanShrTok κ γt q ℓ inner v_in ∗
-          ptr_inbounds_alive T p'.ptr.thin_pointer pSize.bytes dq ∗
           (shrValPlace κ γt q p' inner v_in -∗
-            ptr_inbounds_alive T p'.ptr.thin_pointer pSize.bytes dq -∗
-            Φ p' ty)))) :
+            ∃ dq, ptr_inbounds_alive T p'.ptr.thin_pointer pSize.bytes dq ∗
+              (ptr_inbounds_alive T p'.ptr.thin_pointer pSize.bytes dq -∗
+                shrValPlace κ γt q p' inner v_in)) ∗
+          (shrValPlace κ γt q p' inner v_in -∗ Φ p' ty)))) :
     P ⊢@{IProp GF}
       LPlaceWP κ γt γf SpawnOblig TermPost tid E F₁ F₂ self (.Deref operand ty) Φ := by
   refine lplace_deref_safe κ γt γf SpawnOblig TermPost tid self operand ty Φ P ?_
@@ -1589,10 +1714,11 @@ theorem lplace_deref_refShr_loan (κ : InstCtx T GF pc sem) (γt : LLBCThreadId)
   ihave Hval := hval
   ihave H1 := Hval $$ HP
   iapply (LValWP_wand κ γt γf SpawnOblig NoErrPost tid) $$ [] H1
-  iintro %val %opTy ⟨%pt, %pe, %p', %q, %ℓ, %inner, %v_in, %pal, %psz, %tl, %tal, %dq,
+  iintro %val %opTy ⟨%pt, %pe, %p', %q, %ℓ, %inner, %v_in, %pal, %psz, %tl, %tal,
     ⟨%hv, %ho, %hsafe, %hpal, %hpal_ok, %hpsz, %htl, %htal, %hp_al, %htal_ok⟩,
-    #Haddr, Hloan, Hpi, Hwand⟩
+    #Haddr, Hloan, Hacc, Hwand⟩
   icases loanShrTok_at_place κ γt $$ Haddr Hloan with Hshr
+  icases Hacc $$ Hshr with ⟨%dq, Hpi, Hclose⟩
   have hp_eq : ({ ptr := p'.ptr, aligned := tal.isAligned p'.ptr.thin_pointer.addr } : MrPlace) = p' := by
     rcases p' with ⟨ptr, b⟩
     dsimp only at hp_al htal_ok
@@ -1603,11 +1729,12 @@ theorem lplace_deref_refShr_loan (κ : InstCtx T GF pc sem) (γt : LLBCThreadId)
   isplitl [Hpi]; · iexact Hpi
   iintro Hpi'
   rw [hp_eq]
-  iapply Hwand $$ Hshr Hpi'
+  ihave Hshr' := Hclose $$ Hpi'
+  iapply Hwand $$ Hshr'
 
-/-- Dereference of a reserved/shared borrow `.borrowRes ℓ` (with `ℓ ↦addr p'`) whose
-    dereferenceability witness `ptr_inbounds_alive` is checked out from a thread-pinned
-    `NaCInv.na_cinv γt.naPool N γ R` across the `dereferenceable` step at masks `(E, F₂)`. -/
+/-- Dereference of a reserved/shared borrow at place `p'` whose dereferenceability witness
+    `ptr_inbounds_alive` is checked out from a thread-pinned `NaCInv.na_cinv γt.naPool N γ R`
+    across the `dereferenceable` step at masks `(E, F₂)`. -/
 theorem lplace_deref_borrowRes (κ : InstCtx T GF pc sem) (γt : LLBCThreadId) (γf : GName)
     (SpawnOblig : ThreadId → Thread (BasicMem T) → IProp GF)
     (TermPost : TerminationInfo → IProp GF)
@@ -1616,7 +1743,7 @@ theorem lplace_deref_borrowRes (κ : InstCtx T GF pc sem) (γt : LLBCThreadId) (
     (Φ : MrPlace → Ty → IProp GF) (P : IProp GF)
     (hval : P ⊢@{IProp GF}
       LValWP κ γt γf SpawnOblig NoErrPost tid E F₁ F₂ self operand
-        (fun val opTy => iprop(∃ ptr_type pointee p' ℓ N γ q R pAlign pSize tyLay tyAlign dq,
+        (fun val opTy => iprop(∃ ptr_type pointee p' N γ q R pAlign pSize tyLay tyAlign,
           ⌜val = .Ptr p'.ptr ∧ opTy = .Ptr ptr_type ∧ ptr_type.safePointee = some pointee ∧
             ↑N ⊆ E ∧ ↑N ⊆ F₂ ∧
             pc.env.computeAlign pointee.layout p'.ptr.metadata = .ret pAlign ∧
@@ -1624,11 +1751,10 @@ theorem lplace_deref_borrowRes (κ : InstCtx T GF pc sem) (γt : LLBCThreadId) (
             pc.env.computeSize pointee.layout p'.ptr.metadata = .ret pSize ∧
             ty.layout T = .ret tyLay ∧ pc.env.computeAlign tyLay p'.ptr.metadata = .ret tyAlign ∧
             p'.aligned = true ∧ tyAlign.isAligned p'.ptr.thin_pointer.addr = true⌝ ∗
-          (ℓ ↦addr p') ∗
           NaCInv.na_cinv γt.naPool N γ R ∗
           NaCInv.own γ q ∗
-          (▷ R -∗ ptr_inbounds_alive T p'.ptr.thin_pointer pSize.bytes dq ∗
-            (ptr_inbounds_alive T p'.ptr.thin_pointer pSize.bytes dq -∗ ▷ R)) ∗
+          (▷ R ={E}=∗ ∃ dq, ptr_inbounds_alive T p'.ptr.thin_pointer pSize.bytes dq ∗
+            (ptr_inbounds_alive T p'.ptr.thin_pointer pSize.bytes dq ={E}=∗ ▷ R)) ∗
           (NaCInv.own γ q -∗ Φ p' ty)))) :
     P ⊢@{IProp GF}
       LPlaceWP κ γt γf SpawnOblig TermPost tid E F₁ F₂ self (.Deref operand ty) Φ := by
@@ -1644,15 +1770,15 @@ theorem lplace_deref_borrowRes (κ : InstCtx T GF pc sem) (γt : LLBCThreadId) (
     unfold LValWP at hval'
     ihave H1 := hval' $$ HP' Hf Hp
     iapply wpi_wand $$ H1
-    iintro %res ⟨%hth, Hf', Hp', %pt, %pe, %p', %ℓ, %N, %γ, %q, %R, %pal, %psz, %tl, %tal, %dq,
+    iintro %res ⟨%hth, Hf', Hp', %pt, %pe, %p', %N, %γ, %q, %R, %pal, %psz, %tl, %tal,
       ⟨%hv, %ho, %hsafe, %hNE, %hNF, %hpal, %hpal_ok, %hpsz, %htl, %htal, %hp_al, %htal_ok⟩,
-      _, #Hcinv, Hown, Hsplit, Hwand⟩
+      #Hcinv, Hown, Hsplit, Hwand⟩
     rcases res with ⟨⟨val, opTy⟩, th1⟩
     dsimp only at hth
     subst hth
     imod (NaCInv.acc hNE hNF) $$ Hcinv Hown [Hp'] with ⟨HR, Hp_rem, Hclose⟩
     · unfold NaPool; iexact Hp'
-    icases Hsplit $$ HR with ⟨Hpi, Hback⟩
+    imod Hsplit $$ HR with ⟨%dq, Hpi, Hback⟩
     have hp_eq : ({ ptr := p'.ptr, aligned := tal.isAligned p'.ptr.thin_pointer.addr } : MrPlace) = p' := by
       rcases p' with ⟨ptr, b⟩
       dsimp only at hp_al htal_ok
@@ -1664,7 +1790,7 @@ theorem lplace_deref_borrowRes (κ : InstCtx T GF pc sem) (γt : LLBCThreadId) (
     isplitl [Hpi]; · iexact Hpi
     iintro Hpi'
     dsimp only
-    ihave HR' := Hback $$ Hpi'
+    imod Hback $$ Hpi' with HR'
     imod Hclose $$ [HR' Hp_rem] with ⟨Hown', Hp''⟩
     · iframe HR' Hp_rem
     imodintro
@@ -1784,7 +1910,7 @@ theorem lplace_deref_box_zst (κ : InstCtx T GF pc sem) (γt : LLBCThreadId) (γ
 
 end DerefPlaces
 
-/-! ## Section 5: `PlaceInst` Polymorphic Wrappers & Chained Projections -/
+/-! ## Section 5: `PlaceInstCore` / `PlaceInst` Polymorphic Wrappers & Chained Projections -/
 
 section PolyPlaceAndChains
 
@@ -1792,15 +1918,15 @@ variable {T : Type} [Target T] {hlc : HasLC} {GF : BundledGFunctors}
   [InvGS_gen hlc GF] [BasicMemGS T GF] [OutputGS GF] [ThreadStatusGS GF] [ParLockGS GF]
   [LLBCBaseGS GF] {pc : ProgCtx T} {sem : SemCtx T GF pc}
 
-/-- Polymorphic `PlaceInst` wrapper for `.Local x`. -/
+/-- Polymorphic `PlaceInstCore` wrapper for `.Local x`. -/
 theorem lplace_poly_local (κ : InstCtx T GF pc sem) (γt : LLBCThreadId) (γf : GName)
     (SpawnOblig : ThreadId → Thread (BasicMem T) → IProp GF)
     (TermPost : TerminationInfo → IProp GF)
     (tid : ThreadId) {E F : CoPset}
-    {tbl : MonoTables} {pe : PlaceExpr}
+    {tbl : MonoTables} {allowPo : Bool} {pe : PlaceExpr}
     (self : Thread (BasicMem T)) (frame : StackFrame (BasicMem T))
     (x : Nat) (id : AllocId) (ba : Int) (ty : Ty) (sz : Size) (al : Align)
-    (hinst : PlaceInst T pc.bundle pc.env.prog tbl κ.monoEnv (.Local x) pe)
+    (hinst : PlaceInstCore T pc.bundle pc.env.prog tbl κ.monoEnv allowPo (.Local x) pe)
     (hcur : self.curFrame = .ret frame) :
     localPlace T frame x id ba ty sz al ⊢@{IProp GF}
       LPlaceWP κ γt γf SpawnOblig TermPost tid E F F self pe
@@ -1808,15 +1934,16 @@ theorem lplace_poly_local (κ : InstCtx T GF pc sem) (γt : LLBCThreadId) (γf :
   cases hinst
   exact lplace_local κ γt γf SpawnOblig TermPost tid self frame x id ba ty sz al hcur
 
-/-- Polymorphic `PlaceInst` wrapper for `.Global declId tArgs cArgs` (using `global_ptrs.get`). -/
+/-- Polymorphic `PlaceInstCore` wrapper for sized `.Global declId tArgs cArgs`
+    (`PlaceInstCore.global`, using `global_ptrs.get`). -/
 theorem lplace_poly_global (κ : InstCtx T GF pc sem) (γt : LLBCThreadId) (γf : GName)
     (SpawnOblig : ThreadId → Thread (BasicMem T) → IProp GF)
     (TermPost : TerminationInfo → IProp GF)
     (tid : ThreadId) {E F : CoPset}
-    {tbl : MonoTables} {pe : PlaceExpr}
+    {tbl : MonoTables} {allowPo : Bool} {pe : PlaceExpr}
     (self : Thread (BasicMem T)) (declId : Nat) (tArgs : List PolyTyId) (cArgs : List PolyConst)
     (basePtr : ThinPointer (BasicProvenance Unit)) (tyLay : LayoutStrategy) (tyAlign : Align)
-    (hinst : PlaceInst T pc.bundle pc.env.prog tbl κ.monoEnv (.Global declId tArgs cArgs) pe)
+    (hinst : PlaceInstCore T pc.bundle pc.env.prog tbl κ.monoEnv allowPo (.Global declId tArgs cArgs) pe)
     (hptr : pc.env.global_ptrs.get ⟨mkName declId⟩ = some basePtr)
     (hinb : SpecInt.inBounds basePtr.addr .Unsigned (Target.ptrSize T) = true)
     (hlay : ∀ g gty, pc.bundle.globals.find? (·.id == declId) = some g →
@@ -1848,18 +1975,149 @@ theorem lplace_poly_global (κ : InstCtx T GF pc sem) (γt : LLBCThreadId) (γf 
   | globalWide _ _ _ g gty _ _ _ hg hres hne _ _ _ _ =>
     exact absurd (hmeta g gty hg hres) hne
 
-/-- Polymorphic `PlaceInst` wrapper for raw pointer `.Deref operand pty`. -/
+/-- Polymorphic `PlaceInstCore` wrapper for unsized `.Global declId tArgs cArgs`
+    (`PlaceInstCore.globalWide`, covering slice/`str` and `dyn Trait` statics). -/
+theorem lplace_poly_global_wide (κ : InstCtx T GF pc sem) (γt : LLBCThreadId) (γf : GName)
+    (SpawnOblig : ThreadId → Thread (BasicMem T) → IProp GF)
+    (TermPost : TerminationInfo → IProp GF)
+    (tid : ThreadId) {E F₁ F₂ : CoPset}
+    {tbl : MonoTables} {allowPo : Bool} {pe : PlaceExpr}
+    (self : Thread (BasicMem T)) (declId : Nat) (tArgs : List PolyTyId) (cArgs : List PolyConst)
+    (basePtr : ThinPointer (BasicProvenance Unit))
+    (Φ : MrPlace → Ty → IProp GF) (P : IProp GF)
+    (hinst : PlaceInstCore T pc.bundle pc.env.prog tbl κ.monoEnv allowPo (.Global declId tArgs cArgs) pe)
+    (hptr : pc.env.global_ptrs.get ⟨mkName declId⟩ = some basePtr)
+    (hinb : SpecInt.inBounds basePtr.addr .Unsigned (Target.ptrSize T) = true)
+    (hmeta : ∀ g gty, pc.bundle.globals.find? (·.id == declId) = some g →
+      resolvePolyTy? T pc.bundle { tyArgs := [], constArgs := [], traitArgs := [] } g.ty = .ok gty →
+      gty.metaKind ≠ .None)
+    (hmetaVal : ∀ g gty pm metaVal,
+      pc.bundle.globals.find? (·.id == declId) = some g →
+      resolvePolyTy? T pc.bundle { tyArgs := [], constArgs := [], traitArgs := [] } g.ty = .ok gty →
+      gty.metaKind ≠ .None →
+      g.ptrMetadata? = some pm →
+      ConstInst T pc.bundle pc.env.prog tbl { tyArgs := [], constArgs := [], traitArgs := [] }
+        pm (gty.metaKind.ty T) metaVal →
+      P ⊢@{IProp GF} LValWP κ γt γf SpawnOblig NoErrPost tid E F₁ F₂ self metaVal
+        (fun rv _ =>
+          match gty.metaKind with
+          | .None => iprop(⌜False⌝)
+          | .ElementCount => iprop(∃ count tyLay tyAlign,
+              ⌜rv = .Int count ∧ (IntType.usizeTy T).canRepresent count = true ∧
+                gty.layout T = .ret tyLay ∧
+                pc.env.computeAlign tyLay (some (.ElementCount count)) = .ret tyAlign⌝ ∗
+              Φ { ptr := basePtr.widen (some (.ElementCount count)),
+                  aligned := tyAlign.isAligned basePtr.addr } gty)
+          | .VTablePointer traitName => iprop(∃ vtPtr vt tyLay tyAlign,
+              ⌜rv = .Ptr (vtPtr.widen none) ∧
+                SpecInt.inBounds vtPtr.addr .Unsigned (Target.ptrSize T) = true ∧
+                (pc.env.vtableFromPtr vtPtr).run = .ret (.ok vt) ∧
+                vt.trait_name = traitName ∧
+                gty.layout T = .ret tyLay ∧
+                pc.env.computeAlign tyLay (some (.VTablePointer vtPtr)) = .ret tyAlign⌝ ∗
+              Φ { ptr := basePtr.widen (some (.VTablePointer vtPtr)),
+                  aligned := tyAlign.isAligned basePtr.addr } gty))) :
+    P ⊢@{IProp GF} LPlaceWP κ γt γf SpawnOblig TermPost tid E F₁ F₂ self pe Φ := by
+  cases hinst with
+  | global _ _ _ g gty gName hg hres hgm _ hgname =>
+    exact absurd hgm (hmeta g gty hg hres)
+  | globalWide _ _ _ g gty gName pm metaVal hg hres hne hpm hc _ hgname =>
+    subst hgname
+    have hinb0 : SpecInt.inBounds (basePtr.addr + Size.ZERO.bytes) .Unsigned (Target.ptrSize T) = true := by
+      simpa [Size.ZERO, Size.bytes] using hinb
+    have hptr_eq : ({ addr := basePtr.addr + Size.ZERO.bytes, provenance := basePtr.provenance } :
+        ThinPointer (BasicProvenance Unit)) = basePtr := by
+      rcases basePtr with ⟨addr, prov⟩
+      simp [Size.ZERO, Size.bytes]
+    cases hmk : gty.metaKind
+    · exact absurd hmk hne
+    · have hmv := hmetaVal g gty pm metaVal hg hres hne hpm hc
+      rw [hmk] at hmv
+      refine lplace_deref_raw κ γt γf SpawnOblig TermPost tid self _ gty Φ P ?_
+      unfold LValWP
+      iintro HP Hframe Hpool
+      iapply (iwp_evalValue_constructWidePointer_slice_raw SpawnOblig NoErrPost tid (Ms := E)
+        self pc.env (.Raw .ElementCount) _ metaVal rfl rfl _
+        iprop(P ∗ LLBCFrame κ γt γf ∗ NaPool γt F₁))
+      · iintro ⟨HP', Hf, Hp⟩
+        ihave Hleft := iwp_evalValue_constant_globalPointer SpawnOblig NoErrPost tid (Ms := E)
+          self pc.env { name := ⟨mkName declId⟩, offset := Size.ZERO } (.Ptr (.Raw .None))
+          basePtr hptr hinb0
+        iapply wpi_wand $$ [Hleft]
+        · iapply Hleft; itrivial
+        · iintro %res1 %hres1
+          subst hres1
+          rw [hptr_eq]
+          unfold LValWP at hmv
+          ihave Hright := hmv $$ HP' Hf Hp
+          iapply wpi_wand $$ Hright
+          iintro %res2 ⟨%hth2, Hf', Hp', Hpost⟩
+          rcases res2 with ⟨⟨rv, rty⟩, th2⟩
+          dsimp only at hth2
+          subst hth2
+          icases Hpost with ⟨%count, %tyLay, %tyAlign, ⟨%hrv, %hcan, %hlay, %hal⟩, HΦ⟩
+          iexists basePtr, count
+          isplitr; · ipureintro; exact ⟨rfl, hrv, hinb, hcan⟩
+          isplitr; · ipureintro; rfl
+          iframe Hf' Hp'
+          iexists (basePtr.widen (some (.ElementCount count))), (.Raw .ElementCount), tyLay, tyAlign
+          isplitr; · ipureintro; exact ⟨rfl, rfl, rfl, hlay, hal⟩
+          have h_al : (basePtr.widen (some (.ElementCount count))).thin_pointer.addr = basePtr.addr := rfl
+          rw [h_al]
+          iexact HΦ
+      · iframe HP Hframe Hpool
+    · rename_i traitName
+      have hmv := hmetaVal g gty pm metaVal hg hres hne hpm hc
+      rw [hmk] at hmv
+      refine lplace_deref_raw κ γt γf SpawnOblig TermPost tid self _ gty Φ P ?_
+      unfold LValWP
+      iintro HP Hframe Hpool
+      iapply (iwp_evalValue_constructWidePointer_vtable_raw SpawnOblig NoErrPost tid (Ms := E)
+        self pc.env (.Raw (.VTablePointer traitName)) traitName _ metaVal rfl rfl _
+        iprop(P ∗ LLBCFrame κ γt γf ∗ NaPool γt F₁))
+      · iintro ⟨HP', Hf, Hp⟩
+        ihave Hleft := iwp_evalValue_constant_globalPointer SpawnOblig NoErrPost tid (Ms := E)
+          self pc.env { name := ⟨mkName declId⟩, offset := Size.ZERO } (.Ptr (.Raw .None))
+          basePtr hptr hinb0
+        iapply wpi_wand $$ [Hleft]
+        · iapply Hleft; itrivial
+        · iintro %res1 %hres1
+          subst hres1
+          rw [hptr_eq]
+          unfold LValWP at hmv
+          ihave Hright := hmv $$ HP' Hf Hp
+          iapply wpi_wand $$ Hright
+          iintro %res2 ⟨%hth2, Hf', Hp', Hpost⟩
+          rcases res2 with ⟨⟨rv, rty⟩, th2⟩
+          dsimp only at hth2
+          subst hth2
+          icases Hpost with ⟨%vtPtr, %vt, %tyLay, %tyAlign,
+            ⟨%hrv, %hvinb, %hvfrom, %hvtrait, %hlay, %hal⟩, HΦ⟩
+          iexists basePtr, vtPtr, vt
+          isplitr; · ipureintro; exact ⟨rfl, hrv, hinb, hvinb, hvfrom, hvtrait⟩
+          isplitr; · ipureintro; rfl
+          iframe Hf' Hp'
+          iexists (basePtr.widen (some (.VTablePointer vtPtr))),
+            (.Raw (.VTablePointer traitName)), tyLay, tyAlign
+          isplitr; · ipureintro; exact ⟨rfl, rfl, rfl, hlay, hal⟩
+          have h_al : (basePtr.widen (some (.VTablePointer vtPtr))).thin_pointer.addr = basePtr.addr := rfl
+          rw [h_al]
+          iexact HΦ
+      · iframe HP Hframe Hpool
+
+/-- Polymorphic `PlaceInstCore` wrapper for raw pointer `.Deref operand pty`. -/
 theorem lplace_poly_deref_raw (κ : InstCtx T GF pc sem) (γt : LLBCThreadId) (γf : GName)
     (SpawnOblig : ThreadId → Thread (BasicMem T) → IProp GF)
     (TermPost : TerminationInfo → IProp GF)
     (tid : ThreadId) {E F₁ F₂ : CoPset}
-    {tbl : MonoTables} {pe : PlaceExpr}
+    {tbl : MonoTables} {allowPo : Bool} {pe : PlaceExpr}
     (self : Thread (BasicMem T)) (operand : PolyValueExpr) (pty : PolyTyId)
     (Φ : MrPlace → Ty → IProp GF) (P : IProp GF)
-    (hinst : PlaceInst T pc.bundle pc.env.prog tbl κ.monoEnv (.Deref operand pty) pe)
+    (hinst : PlaceInstCore T pc.bundle pc.env.prog tbl κ.monoEnv allowPo (.Deref operand pty) pe)
     (hval : ∀ mOperand mTy,
       ValueInst T pc.bundle pc.env.prog tbl κ.monoEnv operand mOperand →
-      resolvePolyTy? T pc.bundle κ.monoEnv pty = .ok mTy →
+      (if allowPo then (resolvePoly? T pc.bundle κ.monoEnv pty true).map (·.ty)
+       else resolvePolyTy? T pc.bundle κ.monoEnv pty) = .ok mTy →
       P ⊢@{IProp GF} LValWP κ γt γf SpawnOblig NoErrPost tid E F₁ F₂ self mOperand
         (fun val opTy => iprop(∃ ptr ptr_type tyLay tyAlign,
           ⌜val = .Ptr ptr ∧ opTy = .Ptr ptr_type ∧ ptr_type.safePointee = none ∧
@@ -1870,18 +2128,19 @@ theorem lplace_poly_deref_raw (κ : InstCtx T GF pc sem) (γt : LLBCThreadId) (�
   | deref _ _ mOperand mTy hvi hres =>
     exact lplace_deref_raw κ γt γf SpawnOblig TermPost tid self mOperand mTy Φ P (hval mOperand mTy hvi hres)
 
-/-- Polymorphic `PlaceInst` wrapper for safe pointer `.Deref operand pty`. -/
+/-- Polymorphic `PlaceInstCore` wrapper for safe pointer `.Deref operand pty`. -/
 theorem lplace_poly_deref_safe (κ : InstCtx T GF pc sem) (γt : LLBCThreadId) (γf : GName)
     (SpawnOblig : ThreadId → Thread (BasicMem T) → IProp GF)
     (TermPost : TerminationInfo → IProp GF)
     (tid : ThreadId) {E F₁ F₂ : CoPset}
-    {tbl : MonoTables} {pe : PlaceExpr}
+    {tbl : MonoTables} {allowPo : Bool} {pe : PlaceExpr}
     (self : Thread (BasicMem T)) (operand : PolyValueExpr) (pty : PolyTyId)
     (Φ : MrPlace → Ty → IProp GF) (P : IProp GF)
-    (hinst : PlaceInst T pc.bundle pc.env.prog tbl κ.monoEnv (.Deref operand pty) pe)
+    (hinst : PlaceInstCore T pc.bundle pc.env.prog tbl κ.monoEnv allowPo (.Deref operand pty) pe)
     (hval : ∀ mOperand mTy,
       ValueInst T pc.bundle pc.env.prog tbl κ.monoEnv operand mOperand →
-      resolvePolyTy? T pc.bundle κ.monoEnv pty = .ok mTy →
+      (if allowPo then (resolvePoly? T pc.bundle κ.monoEnv pty true).map (·.ty)
+       else resolvePolyTy? T pc.bundle κ.monoEnv pty) = .ok mTy →
       P ⊢@{IProp GF} LValWP κ γt γf SpawnOblig NoErrPost tid E F₁ F₂ self mOperand
         (fun val opTy => iprop(∃ ptr ptr_type pointee pAlign pSize tyLay tyAlign dq,
           ⌜val = .Ptr ptr ∧ opTy = .Ptr ptr_type ∧ ptr_type.safePointee = some pointee ∧
@@ -1897,17 +2156,17 @@ theorem lplace_poly_deref_safe (κ : InstCtx T GF pc sem) (γt : LLBCThreadId) (
   | deref _ _ mOperand mTy hvi hres =>
     exact lplace_deref_safe κ γt γf SpawnOblig TermPost tid self mOperand mTy Φ P (hval mOperand mTy hvi hres)
 
-/-- Polymorphic `PlaceInst` wrapper for sized tuple/struct `.Field root field`. -/
+/-- Polymorphic `PlaceInstCore` wrapper for sized tuple/struct `.Field root field`. -/
 theorem lplace_poly_field_sized (κ : InstCtx T GF pc sem) (γt : LLBCThreadId) (γf : GName)
     (SpawnOblig : ThreadId → Thread (BasicMem T) → IProp GF)
     (TermPost : TerminationInfo → IProp GF)
     (tid : ThreadId) {E F₁ F₂ : CoPset}
-    {tbl : MonoTables} {pe : PlaceExpr}
+    {tbl : MonoTables} {allowPo : Bool} {pe : PlaceExpr}
     (self : Thread (BasicMem T)) (root : PolyPlaceExpr) (field : Nat)
     (Φ : MrPlace → Ty → IProp GF) (P : IProp GF)
-    (hinst : PlaceInst T pc.bundle pc.env.prog tbl κ.monoEnv (.Field root field) pe)
+    (hinst : PlaceInstCore T pc.bundle pc.env.prog tbl κ.monoEnv allowPo (.Field root field) pe)
     (hroot : ∀ mRoot,
-      PlaceInst T pc.bundle pc.env.prog tbl κ.monoEnv root mRoot →
+      PlaceInstCore T pc.bundle pc.env.prog tbl κ.monoEnv allowPo root mRoot →
       P ⊢@{IProp GF} LPlaceWP κ γt γf SpawnOblig NoErrPost tid E F₁ F₂ self mRoot
         (fun r ty => iprop(∃ sized_fields headLay unsized offset field_ty tyLay totalSize fsz fal dq,
           ⌜ty = .Tuple sized_fields headLay unsized ∧
@@ -1925,17 +2184,17 @@ theorem lplace_poly_field_sized (κ : InstCtx T GF pc sem) (γt : LLBCThreadId) 
   | field _ _ mRoot hri =>
     exact lplace_field_sized κ γt γf SpawnOblig TermPost tid self mRoot (Int.ofNat field) Φ P (hroot mRoot hri)
 
-/-- Polymorphic `PlaceInst` wrapper for union `.Field root field`. -/
+/-- Polymorphic `PlaceInstCore` wrapper for union `.Field root field`. -/
 theorem lplace_poly_field_union (κ : InstCtx T GF pc sem) (γt : LLBCThreadId) (γf : GName)
     (SpawnOblig : ThreadId → Thread (BasicMem T) → IProp GF)
     (TermPost : TerminationInfo → IProp GF)
     (tid : ThreadId) {E F₁ F₂ : CoPset}
-    {tbl : MonoTables} {pe : PlaceExpr}
+    {tbl : MonoTables} {allowPo : Bool} {pe : PlaceExpr}
     (self : Thread (BasicMem T)) (root : PolyPlaceExpr) (field : Nat)
     (Φ : MrPlace → Ty → IProp GF) (P : IProp GF)
-    (hinst : PlaceInst T pc.bundle pc.env.prog tbl κ.monoEnv (.Field root field) pe)
+    (hinst : PlaceInstCore T pc.bundle pc.env.prog tbl κ.monoEnv allowPo (.Field root field) pe)
     (hroot : ∀ mRoot,
-      PlaceInst T pc.bundle pc.env.prog tbl κ.monoEnv root mRoot →
+      PlaceInstCore T pc.bundle pc.env.prog tbl κ.monoEnv allowPo root mRoot →
       P ⊢@{IProp GF} LPlaceWP κ γt γf SpawnOblig NoErrPost tid E F₁ F₂ self mRoot
         (fun r ty => iprop(∃ fields chunks size align offset field_ty dq,
           ⌜ty = .Union fields chunks size align ∧
@@ -1953,17 +2212,17 @@ theorem lplace_poly_field_union (κ : InstCtx T GF pc sem) (γt : LLBCThreadId) 
   | field _ _ mRoot hri =>
     exact lplace_field_union κ γt γf SpawnOblig TermPost tid self mRoot (Int.ofNat field) Φ P (hroot mRoot hri)
 
-/-- Polymorphic `PlaceInst` wrapper for unsized-tail `.Field root field`. -/
+/-- Polymorphic `PlaceInstCore` wrapper for unsized-tail `.Field root field`. -/
 theorem lplace_poly_field_unsizedTail (κ : InstCtx T GF pc sem) (γt : LLBCThreadId) (γf : GName)
     (SpawnOblig : ThreadId → Thread (BasicMem T) → IProp GF)
     (TermPost : TerminationInfo → IProp GF)
     (tid : ThreadId) {E F₁ F₂ : CoPset}
-    {tbl : MonoTables} {pe : PlaceExpr}
+    {tbl : MonoTables} {allowPo : Bool} {pe : PlaceExpr}
     (self : Thread (BasicMem T)) (root : PolyPlaceExpr) (field : Nat)
     (Φ : MrPlace → Ty → IProp GF) (P : IProp GF)
-    (hinst : PlaceInst T pc.bundle pc.env.prog tbl κ.monoEnv (.Field root field) pe)
+    (hinst : PlaceInstCore T pc.bundle pc.env.prog tbl κ.monoEnv allowPo (.Field root field) pe)
     (hroot : ∀ mRoot,
-      PlaceInst T pc.bundle pc.env.prog tbl κ.monoEnv root mRoot →
+      PlaceInstCore T pc.bundle pc.env.prog tbl κ.monoEnv allowPo root mRoot →
       P ⊢@{IProp GF} LPlaceWP κ γt γf SpawnOblig NoErrPost tid E F₁ F₂ self mRoot
         (fun r ty => iprop(∃ sizedFields head unsizedTy metaVal tailLay tailSize tailAlign dq,
           ⌜ty = .Tuple sizedFields head (some unsizedTy) ∧
@@ -1982,23 +2241,23 @@ theorem lplace_poly_field_unsizedTail (κ : InstCtx T GF pc sem) (γt : LLBCThre
   | field _ _ mRoot hri =>
     exact lplace_field_unsizedTail κ γt γf SpawnOblig TermPost tid self mRoot (Int.ofNat field) Φ P (hroot mRoot hri)
 
-/-- Polymorphic `PlaceInst` wrapper for `.Downcast root adtId variantIdx`. -/
+/-- Polymorphic `PlaceInstCore` wrapper for `.Downcast root adtId variantIdx`. -/
 theorem lplace_poly_downcast (κ : InstCtx T GF pc sem) (γt : LLBCThreadId) (γf : GName)
     (SpawnOblig : ThreadId → Thread (BasicMem T) → IProp GF)
     (TermPost : TerminationInfo → IProp GF)
     (tid : ThreadId) {E F₁ F₂ : CoPset}
-    {tbl : MonoTables} {pe : PlaceExpr}
+    {tbl : MonoTables} {allowPo : Bool} {pe : PlaceExpr}
     (self : Thread (BasicMem T)) (root : PolyPlaceExpr) (adtId variantIdx : Nat)
     (Φ : MrPlace → Ty → IProp GF) (P : IProp GF)
-    (hinst : PlaceInst T pc.bundle pc.env.prog tbl κ.monoEnv (.Downcast root adtId variantIdx) pe)
-    (hroot : ∀ mRoot disc,
-      PlaceInst T pc.bundle pc.env.prog tbl κ.monoEnv root mRoot →
-      variantDiscriminant? pc.bundle adtId variantIdx = .ok disc →
+    (hinst : PlaceInstCore T pc.bundle pc.env.prog tbl κ.monoEnv allowPo (.Downcast root adtId variantIdx) pe)
+    (hroot : ∀ mRoot discr,
+      PlaceInstCore T pc.bundle pc.env.prog tbl κ.monoEnv allowPo root mRoot →
+      variantDiscriminant? pc.bundle adtId variantIdx = .ok discr →
       P ⊢@{IProp GF} LPlaceWP κ γt γf SpawnOblig NoErrPost tid E F₁ F₂ self mRoot
-        (fun r ty => iprop(∃ variants discr_ty disc_ty size align var,
-          ⌜ty = .Enum variants discr_ty disc_ty size align ∧
+        (fun r ty => iprop(∃ variants discr_ty disc size align var,
+          ⌜ty = .Enum variants discr_ty disc size align ∧
             ty.Wf T pc.env.prog ∧
-            variants.get disc = some var⌝ ∗
+            variants.get discr = some var⌝ ∗
           (∀ var_al : Align,
             ⌜var.ty.Wf T pc.env.prog ∧
               var.ty.layout? T = some (.Sized size var_al) ∧
@@ -2008,20 +2267,20 @@ theorem lplace_poly_downcast (κ : InstCtx T GF pc sem) (γt : LLBCThreadId) (γ
             Φ r var.ty)))) :
     P ⊢@{IProp GF} LPlaceWP κ γt γf SpawnOblig TermPost tid E F₁ F₂ self pe Φ := by
   cases hinst with
-  | downcast _ _ _ mRoot disc hri hdisc =>
-    exact lplace_downcast κ γt γf SpawnOblig TermPost tid self mRoot disc Φ P (hroot mRoot disc hri hdisc)
+  | downcast _ _ _ mRoot discr hri hdisc =>
+    exact lplace_downcast κ γt γf SpawnOblig TermPost tid self mRoot discr Φ P (hroot mRoot discr hri hdisc)
 
-/-- Polymorphic `PlaceInst` wrapper for array `.Index root index`. -/
+/-- Polymorphic `PlaceInstCore` wrapper for array `.Index root index`. -/
 theorem lplace_poly_index_array (κ : InstCtx T GF pc sem) (γt : LLBCThreadId) (γf : GName)
     (SpawnOblig : ThreadId → Thread (BasicMem T) → IProp GF)
     (TermPost : TerminationInfo → IProp GF)
     (tid : ThreadId) {E F₁ F₂ F₃ : CoPset}
-    {tbl : MonoTables} {pe : PlaceExpr}
+    {tbl : MonoTables} {allowPo : Bool} {pe : PlaceExpr}
     (self : Thread (BasicMem T)) (root : PolyPlaceExpr) (index : PolyValueExpr)
     (Φ : MrPlace → Ty → IProp GF) (P : IProp GF)
-    (hinst : PlaceInst T pc.bundle pc.env.prog tbl κ.monoEnv (.Index root index) pe)
+    (hinst : PlaceInstCore T pc.bundle pc.env.prog tbl κ.monoEnv allowPo (.Index root index) pe)
     (hstep : ∀ mRoot mIdx,
-      PlaceInst T pc.bundle pc.env.prog tbl κ.monoEnv root mRoot →
+      PlaceInstCore T pc.bundle pc.env.prog tbl κ.monoEnv allowPo root mRoot →
       ValueInst T pc.bundle pc.env.prog tbl κ.monoEnv index mIdx →
       P ⊢@{IProp GF} LPlaceWP κ γt γf SpawnOblig NoErrPost tid E F₁ F₂ self mRoot
         (fun r ty =>
@@ -2043,17 +2302,17 @@ theorem lplace_poly_index_array (κ : InstCtx T GF pc sem) (γt : LLBCThreadId) 
   | index _ _ mRoot mIdx hri hvi =>
     exact lplace_index_array κ γt γf SpawnOblig TermPost tid self mRoot mIdx Φ P (hstep mRoot mIdx hri hvi)
 
-/-- Polymorphic `PlaceInst` wrapper for slice `.Index root index`. -/
+/-- Polymorphic `PlaceInstCore` wrapper for slice `.Index root index`. -/
 theorem lplace_poly_index_slice (κ : InstCtx T GF pc sem) (γt : LLBCThreadId) (γf : GName)
     (SpawnOblig : ThreadId → Thread (BasicMem T) → IProp GF)
     (TermPost : TerminationInfo → IProp GF)
     (tid : ThreadId) {E F₁ F₂ F₃ : CoPset}
-    {tbl : MonoTables} {pe : PlaceExpr}
+    {tbl : MonoTables} {allowPo : Bool} {pe : PlaceExpr}
     (self : Thread (BasicMem T)) (root : PolyPlaceExpr) (index : PolyValueExpr)
     (Φ : MrPlace → Ty → IProp GF) (P : IProp GF)
-    (hinst : PlaceInst T pc.bundle pc.env.prog tbl κ.monoEnv (.Index root index) pe)
+    (hinst : PlaceInstCore T pc.bundle pc.env.prog tbl κ.monoEnv allowPo (.Index root index) pe)
     (hstep : ∀ mRoot mIdx,
-      PlaceInst T pc.bundle pc.env.prog tbl κ.monoEnv root mRoot →
+      PlaceInstCore T pc.bundle pc.env.prog tbl κ.monoEnv allowPo root mRoot →
       ValueInst T pc.bundle pc.env.prog tbl κ.monoEnv index mIdx →
       P ⊢@{IProp GF} LPlaceWP κ γt γf SpawnOblig NoErrPost tid E F₁ F₂ self mRoot
         (fun r ty =>

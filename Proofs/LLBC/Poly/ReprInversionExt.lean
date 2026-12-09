@@ -1201,6 +1201,318 @@ private theorem strip_inhab_guard {c : Bool} {k : Except String Unit}
   | false => simp [throw, throwThe, MonadExceptOf.throw, bind, Except.bind] at h
   | true => exact h
 
+private theorem canRepresent_zero_of_align {T : Type} [Target T] {it : IntType} {al : Align}
+    (hal : it.align? T = some al) : it.canRepresent 0 = true := by
+  unfold IntType.align? Align.fromBytes at hal
+  split at hal
+  · rename_i hpow
+    unfold SpecInt.isPowerOfTwo at hpow
+    split at hpow
+    · simp at hpow
+    · rename_i hpos
+      have hraw : 0 < it.size.raw := by
+        simp only [Size.bytes, Int.ofNat_eq_natCast] at hpos
+        omega
+      have hnz : it.size.isZero = false := by
+        unfold Size.isZero
+        simp only [beq_eq_false_iff_ne, ne_eq]
+        omega
+      unfold IntType.canRepresent SpecInt.inBounds SpecInt.bringInBounds
+      simp only [hnz, Bool.not_false, Bool.true_and, beq_iff_eq]
+      have h0 : Int.emod 0 (Int.ofNat (2 ^ (it.size.raw * 8))) = 0 := by
+        change (0 : Int) % Int.ofNat (2 ^ (it.size.raw * 8)) = 0
+        exact Int.zero_emod _
+      cases it.signed with
+      | Unsigned => exact h0.symm
+      | Signed =>
+        have hhalf : (1 : Int) ≤ (2 : Int) ^ (it.size.raw * 8 - 1) := Int.pow_pos (by omega)
+        dsimp only
+        rw [h0]
+        simp
+        intro hle
+        omega
+  · simp at hal
+
+private theorem zeroNicheOf?_implies_singleNicheOf? {T : Type} [Target T]
+    {ty : Ty} {fuel nOff pSz pAl : Nat} {nIntTy : IntType}
+    (h : zeroNicheOf? T ty fuel = some (nOff, nIntTy, pSz, pAl)) :
+    singleNicheOf? T ty fuel = some (nOff, nIntTy, 0, pSz, pAl) := by
+  induction fuel generalizing ty nOff nIntTy pSz pAl with
+  | zero => simp [zeroNicheOf?] at h
+  | succ fuel' ih =>
+    unfold zeroNicheOf? at h
+    unfold singleNicheOf?
+    dsimp only at h ⊢
+    cases ty with
+    | Ptr pt =>
+      cases pt with
+      | Ref _ pi | Box pi =>
+        simp only [Option.some.injEq, Prod.mk.injEq] at h
+        rcases h with ⟨rfl, rfl, rfl, rfl⟩
+        rfl
+      | FnPtr =>
+        simp only [Option.some.injEq, Prod.mk.injEq] at h
+        rcases h with ⟨rfl, rfl, rfl, rfl⟩
+        rfl
+      | Raw _ | VTablePtr _ => simp at h
+    | PatternedPrim base pat =>
+      cases base with
+      | Ptr mk =>
+        cases mk with
+        | Raw rmk =>
+          cases pat with
+          | PatternedPtrNonNull =>
+            simp only [Option.some.injEq, Prod.mk.injEq] at h
+            rcases h with ⟨rfl, rfl, rfl, rfl⟩
+            rfl
+          | PatternedInt _ => simp at h
+        | _ => simp at h
+      | Int it =>
+        cases pat with
+        | PatternedPtrNonNull => simp at h
+        | PatternedInt niches =>
+          dsimp only at h ⊢
+          split at h
+          · rename_i hniches
+            have hneq : niches = [(0, 1)] := beq_iff_eq.mp hniches
+            subst hneq
+            cases hal : it.align? T with
+            | none => simp [hal] at h
+            | some al =>
+              have hrep := canRepresent_zero_of_align hal
+              simp only [hal, Option.some.injEq, Prod.mk.injEq] at h
+              rcases h with ⟨rfl, rfl, rfl, rfl⟩
+              simp [hrep]
+          · simp at h
+      | _ => simp at h
+    | Tuple fields head unsized =>
+      cases unsized with
+      | some _ => simp at h
+      | none =>
+        dsimp only at h ⊢
+        split at h
+        · simp at h
+        · rename_i hnp
+          simp only [hnp]
+          split at h
+          · rename_i off innerTy hnz
+            cases hrec : zeroNicheOf? T innerTy fuel' with
+            | none => simp [hrec] at h
+            | some p =>
+              rcases p with ⟨innerOff, it, isz, ial⟩
+              rw [hrec] at h
+              dsimp only at h
+              have hrec' := ih hrec
+              rw [hrec']
+              split at h
+              · rename_i hsz_al
+                simp only [Option.some.injEq, Prod.mk.injEq] at h
+                rcases h with ⟨rfl, rfl, rfl, rfl⟩
+                simp [hsz_al]
+              · simp at h
+          · simp at h
+    | Enum vmap discTy disc esz eal =>
+      rcases vmap with ⟨entries⟩
+      cases entries with
+      | nil => simp at h
+      | cons hd tl =>
+        cases tl with
+        | cons _ _ => simp at h
+        | nil =>
+          rcases hd with ⟨d, var⟩
+          dsimp only at h ⊢
+          split at h
+          · rename_i hemp
+            simp only [hemp, ↓reduceIte]
+            cases hrec : zeroNicheOf? T var.ty fuel' with
+            | none => simp [hrec] at h
+            | some p =>
+              rcases p with ⟨innerOff, it, isz, ial⟩
+              rw [hrec] at h
+              dsimp only at h
+              have hrec' := ih hrec
+              rw [hrec']
+              split at h
+              · rename_i hsz_al
+                simp only [Option.some.injEq, Prod.mk.injEq] at h
+                rcases h with ⟨rfl, rfl, rfl, rfl⟩
+                simp [hsz_al]
+              · simp at h
+          · simp at h
+    | _ => simp at h
+
+private theorem findNpoEnumPair?_implies_findSingleNicheNpoEnumPair? {T : Type} [Target T]
+    {variants : List (Int × List ResolvedTy)}
+    {uDisc : Int} {uFs : List ResolvedTy} {pDisc : Int} {pFs : List ResolvedTy}
+    {nOff : Nat} {nIntTy : IntType} {pSz pAl : Nat}
+    (h : findNpoEnumPair? T variants = some (uDisc, uFs, pDisc, pFs, nOff, nIntTy, pSz, pAl)) :
+    findSingleNicheNpoEnumPair? T variants = some (uDisc, uFs, pDisc, pFs, nOff, nIntTy, 0, pSz, pAl) := by
+  have hs := findNpoEnumPair?_spec h
+  rcases hs with ⟨hshape, hu, hp_inh, fMain, hfMain_mem, cells, hfMain_filt, hzn, huc, hfMain_nz, hdisj⟩
+  have hsn := zeroNicheOf?_implies_singleNicheOf? hzn
+  have hcond : (uFs.all (fun sf => tyLayoutInhabited sf.ty && (sizedLayoutOf? T sf.ty == some (0, 1))) &&
+      pFs.all (fun sf => tyLayoutInhabited sf.ty)) = true := by
+    simp only [Bool.and_eq_true, List.all_eq_true]
+    exact ⟨fun sf hsf => ⟨(hu sf hsf).1, beq_iff_eq.mpr (hu sf hsf).2⟩, hp_inh⟩
+  have hno_ov : (cells.any fun x =>
+      decide (x.2.bytes.toNat > 0) &&
+      decide (nOff < x.1.bytes.toNat + x.2.bytes.toNat) &&
+      decide (x.1.bytes.toNat < nOff + nIntTy.size.bytes.toNat)) = false := by
+    rw [Bool.eq_false_iff]
+    intro hov
+    rw [List.any_eq_true] at hov
+    rcases hov with ⟨⟨cOff, cSz⟩, hmem, hb⟩
+    simp only [Bool.and_eq_true, decide_eq_true_eq] at hb
+    exact hdisj cOff cSz hmem ⟨hb.1.1, hb.1.2, hb.2⟩
+  unfold findSingleNicheNpoEnumPair?
+  dsimp only
+  rcases hshape with rfl | rfl
+  · simp only [HOrElse.hOrElse, OrElse.orElse, Option.orElse, hcond, ↓reduceIte,
+      hfMain_filt, hsn, huc, hno_ov, Bool.false_eq_true]
+  · have hfalse : (pFs.all (fun sf => tyLayoutInhabited sf.ty && (sizedLayoutOf? T sf.ty == some (0, 1))) &&
+        uFs.all (fun sf => tyLayoutInhabited sf.ty)) = false := by
+      rw [Bool.eq_false_iff]
+      intro htrue
+      simp only [Bool.and_eq_true, List.all_eq_true] at htrue
+      have hf_eq := beq_iff_eq.mp (htrue.1 fMain hfMain_mem).2
+      exact hfMain_nz hf_eq
+    simp only [HOrElse.hOrElse, OrElse.orElse, Option.orElse, hfalse, Bool.false_eq_true,
+      ↓reduceIte, hcond, hfMain_filt, hsn, huc, hno_ov]
+
+private theorem enum_tagger_canRepresent {T : Type} [Target T] {prog : Program}
+    {vmap : SpecMap Int Variant} {discTy : IntType} {disc : Discriminator}
+    {size : Size} {align : Align} {d : Int} {var : Variant}
+    {off : Offset} {tagTy : IntType} {val : Int}
+    (hwf : (Ty.Enum vmap discTy disc size align).Wf T prog)
+    (hget : vmap.get d = some var)
+    (hmem : (off, (tagTy, val)) ∈ var.tagger.entries) :
+    tagTy.checkWf = .ok () ∧ tagTy.canRepresent val = true := by
+  rcases vmap with ⟨variantEntries⟩
+  have hmem_var : ∃ dk : Int, (dk, var) ∈ variantEntries := by
+    unfold SpecMap.get at hget
+    cases hfind : variantEntries.find? (fun (ek, _) => compare ek d == .eq) with
+    | none => simp [hfind] at hget
+    | some p =>
+      rw [hfind] at hget
+      dsimp only at hget
+      rcases p with ⟨dk, dv⟩
+      simp only [Option.some.injEq] at hget
+      subst hget
+      exact ⟨dk, List.mem_of_find?_eq_some hfind⟩
+  rcases hmem_var with ⟨dk, hdk⟩
+  have hck : (Ty.Enum ⟨variantEntries⟩ discTy disc size align).checkWf T prog = .ok () := by
+    unfold Ty.Wf at hwf
+    cases hc : (Ty.Enum ⟨variantEntries⟩ discTy disc size align).checkWf T prog with
+    | error _ => simp [hc, Except.isOk, Except.toBool] at hwf
+    | ok u => cases u; rfl
+  unfold Ty.checkWf at hck
+  obtain ⟨_, _, hck1⟩ := except_bind_ok hck
+  obtain ⟨_, hev, _⟩ := except_bind_ok hck1
+  have hvariants : ∀ (vs : List (Int × Variant)),
+      Ty.checkEnumVariantsWf T prog vs discTy size align = .ok () →
+      (dk, var) ∈ vs →
+      Ty.checkVariantWf T prog var size align = .ok () := by
+    intro vs hvs hm
+    induction vs with
+    | nil => cases hm
+    | cons hd tl ih =>
+      rcases hd with ⟨d0, v0⟩
+      unfold Ty.checkEnumVariantsWf at hvs
+      obtain ⟨_, _, hvs1⟩ := except_bind_ok hvs
+      obtain ⟨_, hvwf0, hvs2⟩ := except_bind_ok hvs1
+      cases hm with
+      | head => exact hvwf0
+      | tail _ htl => exact ih hvs2 htl
+  have hvwf := hvariants variantEntries hev hdk
+  unfold Ty.checkVariantWf at hvwf
+  rcases var with ⟨vty, vtagger⟩
+  dsimp only at hvwf hmem
+  obtain ⟨_, _, hvwf1⟩ := except_bind_ok hvwf
+  cases hlay : vty.layout? T with
+  | none => simp [hlay, throwWf] at hvwf1
+  | some lay =>
+    rw [hlay] at hvwf1
+    dsimp only at hvwf1
+    cases lay with
+    | Slice _ _ | TraitObject _ | Tuple _ _ =>
+      simp [throwWf, bind, Except.bind] at hvwf1
+    | Sized _ _ =>
+      obtain ⟨_, _, hvwf2⟩ := except_bind_ok hvwf1
+      obtain ⟨_, _, hvwf3⟩ := except_bind_ok hvwf2
+      obtain ⟨_, hfor_tag, _⟩ := except_bind_ok hvwf3
+      have htag_all : ∀ (es : List (Offset × (IntType × Int))) (u : PUnit),
+          forIn (m := Except String) es u (fun x _ => do
+            x.2.1.checkWf
+            MiniRust.ensureWfPure (x.2.1.canRepresent x.2.2) "Type::Enum: invalid tagger value"
+            MiniRust.ensureWfPure (x.1 + x.2.1.size ≤ size) "Type::Enum tagger type size too big for enum"
+            pure (.yield PUnit.unit)) = .ok () →
+          (off, (tagTy, val)) ∈ es →
+          tagTy.checkWf = .ok () ∧ tagTy.canRepresent val = true := by
+        intro es u hfor hm
+        induction es generalizing u with
+        | nil => cases hm
+        | cons hd tl ih =>
+          simp only [List.forIn_cons] at hfor
+          obtain ⟨st, hstep, hfor'⟩ := except_bind_ok hfor
+          obtain ⟨_, h1, h2⟩ := except_bind_ok hstep
+          obtain ⟨_, hrep, h3⟩ := except_bind_ok h2
+          obtain ⟨_, _, h4⟩ := except_bind_ok h3
+          simp only [pure, Except.pure, Except.ok.injEq] at h4
+          subst h4
+          dsimp only at hfor'
+          cases hm with
+          | head =>
+            refine ⟨h1, ?_⟩
+            unfold MiniRust.ensureWfPure at hrep
+            cases hb : tagTy.canRepresent val with
+            | true => rfl
+            | false => simp [hb] at hrep
+          | tail _ htl => exact ih PUnit.unit hfor' htl
+      exact htag_all vtagger.entries PUnit.unit hfor_tag hmem
+
+private theorem int_zero_of_mod_eq_zero {tagTy : IntType} {val : Int}
+    (hwf : tagTy.checkWf = .ok ())
+    (hrep : tagTy.canRepresent val = true)
+    (hmod0 : val % ((2 : Int) ^ (8 * tagTy.size.bytes.toNat)) = 0) :
+    val = 0 := by
+  have hpow : SpecInt.isPowerOfTwo tagTy.size.bytes = true := by
+    unfold IntType.checkWf MiniRust.ensureWfPure at hwf
+    cases hb : SpecInt.isPowerOfTwo tagTy.size.bytes with
+    | true => rfl
+    | false => simp [hb] at hwf
+  have hraw : 0 < tagTy.size.raw := by
+    unfold SpecInt.isPowerOfTwo at hpow
+    split at hpow
+    · simp at hpow
+    · rename_i hpos
+      simp only [Size.bytes, Int.ofNat_eq_natCast] at hpos
+      omega
+  have hnz : tagTy.size.isZero = false := by
+    unfold Size.isZero
+    simp only [beq_eq_false_iff_ne, ne_eq]
+    omega
+  have hm_eq : Int.ofNat (2 ^ (tagTy.size.raw * 8)) = (2 : Int) ^ (8 * tagTy.size.bytes.toNat) := by
+    simp only [Size.bytes, Int.ofNat_eq_natCast, Int.toNat_natCast]
+    rw [Nat.mul_comm]
+    push_cast
+    rfl
+  have hmod0' : val.emod ((2 : Int) ^ (8 * tagTy.size.bytes.toNat)) = 0 := hmod0
+  unfold IntType.canRepresent SpecInt.inBounds SpecInt.bringInBounds at hrep
+  simp only [hnz, Bool.not_false, Bool.true_and, beq_iff_eq] at hrep
+  rw [hm_eq, hmod0'] at hrep
+  cases hsgn : tagTy.signed with
+  | Unsigned =>
+    rw [hsgn] at hrep
+    exact hrep
+  | Signed =>
+    rw [hsgn] at hrep
+    dsimp only at hrep
+    have hhalf : (1 : Int) ≤ Int.ofNat (2 ^ (tagTy.size.raw * 8 - 1)) :=
+      Int.ofNat_le.mpr Nat.one_le_two_pow
+    have hnotge : ¬ ((0 : Int) ≥ Int.ofNat (2 ^ (tagTy.size.raw * 8 - 1))) := by omega
+    simp only [hnotge, ↓reduceIte] at hrep
+    exact hrep
+
 /-- Declarative inversion for Null-Pointer-Optimization (NPO) 2-variant `#[repr(Rust)]` enums:
     preserves exact outer size/align (`pSz`, `pAl`), distinctness `uDisc ≠ pDisc`, variant
     membership, and exact `tagger` niche encodings (`pVar.tagger.entries = []` for the payload
@@ -1233,6 +1545,7 @@ theorem AdtHasRepr.inv_enum_npo {T : Type} [Target T] {prog : Program}
         uVar.tagger.entries = [(⟨nOff⟩, (tagTy, 0))] ∧
         tagTy.size = nIntTy.size := by
   have hnpo_spec := findNpoEnumPair?_spec hnpo
+  have hnpo_single := findNpoEnumPair?_implies_findSingleNicheNpoEnumPair? hnpo
   have hrVars_shape := hnpo_spec.1
   have hu_mem : (uDisc, uFs) ∈ rVariants := by
     rcases hrVars_shape with heq | heq <;> rw [heq] <;> simp
@@ -1329,7 +1642,7 @@ theorem AdtHasRepr.inv_enum_npo {T : Type} [Target T] {prog : Program}
             · simp_all [throw, throwThe, MonadExceptOf.throw, bind, Except.bind]
             all_goals
               obtain ⟨_, _, hnpo_blk⟩ := except_bind_ok hbody
-              simp only [Option.isNone_none, ↓reduceIte, hnpo] at hnpo_blk
+              simp only [Option.isNone_none, ↓reduceIte, hnpo_single] at hnpo_blk
               cases hsz_al : (size.bytes.toNat != pSz || align.bytes.toNat != pAl) with
               | true => simp [hsz_al, throw, throwThe, MonadExceptOf.throw, bind, Except.bind] at hnpo_blk
               | false =>
@@ -1374,18 +1687,55 @@ theorem AdtHasRepr.inv_enum_npo {T : Type} [Target T] {prog : Program}
                         | nil =>
                           rcases e0 with ⟨off, ⟨tagTy, val⟩⟩
                           rw [hent_u] at hnpo_blk; dsimp only at hnpo_blk
-                          cases hchk_u : (off.bytes.toNat != nOff || tagTy.size != nIntTy.size || val != 0) with
-                          | true => simp [hchk_u, throw, throwThe, MonadExceptOf.throw] at hnpo_blk
-                          | false =>
-                            have hb_u := Bool.or_eq_false_iff.mp hchk_u
-                            have hb_u1 := Bool.or_eq_false_iff.mp hb_u.1
+                          split at hnpo_blk
+                          · simp at hnpo_blk
+                          · rename_i hchk_ok
+                            have hfalse : ((Size.bytes off).toNat != nOff || tagTy.size != nIntTy.size ||
+                                ((val % (2 : Int) ^ (8 * nIntTy.size.bytes.toNat) + (2 : Int) ^ (8 * nIntTy.size.bytes.toNat)) %
+                                  (2 : Int) ^ (8 * nIntTy.size.bytes.toNat) !=
+                                 (0 % (2 : Int) ^ (8 * nIntTy.size.bytes.toNat) + (2 : Int) ^ (8 * nIntTy.size.bytes.toNat)) %
+                                  (2 : Int) ^ (8 * nIntTy.size.bytes.toNat))) = false :=
+                              Bool.eq_false_iff.mpr hchk_ok
+                            have hb1 := Bool.or_eq_false_iff.mp hfalse
+                            have hb0 := Bool.or_eq_false_iff.mp hb1.1
                             have hoff_eq : off = ⟨nOff⟩ :=
                               size_eq_of_bytes_toNat (by
-                                simpa [Size.bytes] using Nat.eq_of_beq_eq_true (eq_of_bne_false _ _ hb_u1.1))
+                                simpa [Size.bytes] using Nat.eq_of_beq_eq_true (eq_of_bne_false _ _ hb0.1))
                             have hts_eq : tagTy.size = nIntTy.size :=
                               size_eq_of_bytes_toNat (by
-                                simpa [Size.bytes] using Nat.eq_of_beq_eq_true (eq_of_bne_false _ _ hb_u1.2))
-                            have hval_eq : val = 0 := beq_iff_eq.mp (eq_of_bne_false _ _ hb_u.2)
+                                simpa [Size.bytes] using Nat.eq_of_beq_eq_true (eq_of_bne_false _ _ hb0.2))
+                            have hnorm_eq : ((val % (2 : Int) ^ (8 * tagTy.size.bytes.toNat) +
+                                  (2 : Int) ^ (8 * tagTy.size.bytes.toNat)) %
+                                  (2 : Int) ^ (8 * tagTy.size.bytes.toNat)) =
+                                ((0 % (2 : Int) ^ (8 * tagTy.size.bytes.toNat) +
+                                  (2 : Int) ^ (8 * tagTy.size.bytes.toNat)) %
+                                  (2 : Int) ^ (8 * tagTy.size.bytes.toNat)) := by
+                              simpa [hts_eq] using beq_iff_eq.mp (eq_of_bne_false _ _ hb1.2)
+                            have hm_pos : (0 : Int) < (2 : Int) ^ (8 * tagTy.size.bytes.toNat) :=
+                              Int.pow_pos (by omega)
+                            have hr_nonneg : 0 ≤ val % (2 : Int) ^ (8 * tagTy.size.bytes.toNat) :=
+                              Int.emod_nonneg val (by omega)
+                            have hr_lt : val % (2 : Int) ^ (8 * tagTy.size.bytes.toNat) <
+                                (2 : Int) ^ (8 * tagTy.size.bytes.toNat) :=
+                              Int.emod_lt_of_pos val hm_pos
+                            have hnorm_lhs : (val % (2 : Int) ^ (8 * tagTy.size.bytes.toNat) +
+                                  (2 : Int) ^ (8 * tagTy.size.bytes.toNat)) %
+                                  (2 : Int) ^ (8 * tagTy.size.bytes.toNat) =
+                                val % (2 : Int) ^ (8 * tagTy.size.bytes.toNat) := by
+                              rw [Int.add_emod_right, Int.emod_eq_of_lt hr_nonneg hr_lt]
+                            have hnorm_rhs : (0 % (2 : Int) ^ (8 * tagTy.size.bytes.toNat) +
+                                  (2 : Int) ^ (8 * tagTy.size.bytes.toNat)) %
+                                  (2 : Int) ^ (8 * tagTy.size.bytes.toNat) = 0 := by
+                              simp [Int.zero_emod, Int.emod_self]
+                            have hmod0 : val % ((2 : Int) ^ (8 * tagTy.size.bytes.toNat)) = 0 := by
+                              rw [hnorm_lhs, hnorm_rhs] at hnorm_eq
+                              exact hnorm_eq
+                            have hwf_enum : (Ty.Enum vmap discTy disc size align).Wf T prog := by
+                              simpa [hty] using h.ty_wf
+                            obtain ⟨htag_wf, htag_rep⟩ := enum_tagger_canRepresent hwf_enum hu_get
+                              (by rw [hent_u]; exact List.Mem.head _)
+                            have hval_eq : val = 0 :=
+                              int_zero_of_mod_eq_zero htag_wf htag_rep hmod0
                             subst hoff_eq; subst hval_eq
                             have hne_disc : uDisc ≠ pDisc := by
                               intro heq; subst heq

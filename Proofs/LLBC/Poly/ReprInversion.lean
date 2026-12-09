@@ -1,5 +1,6 @@
 import PolyMiniRust.HasRepr
-import PolyMiniRust.LayoutCompute
+import Tools.LayoutCompute
+import Proofs.PolyMiniRust.Proofs
 
 /-!
 # Representation Inversion, Program Monotonicity, and `resolvePoly?` Well-Formedness
@@ -1648,7 +1649,7 @@ private theorem checkPointeeRepr_header {T : Type} [Target T] {prog : Program}
       (isUnsafeCell = true → pi.freeze = false ∧
         normalizeUnsafeCells pi.unsafe_cells = allNormCellsForLayout pi.layout) ∧
       (isUnsafeCell = false → pi.freeze = true →
-        isEmptyNormCells (normalizeUnsafeCells pi.unsafe_cells) = true) ∧
+        hasNoStaticUnsafeCells (normalizeUnsafeCells pi.unsafe_cells) = true) ∧
       (isPhantomPinned = true → pi.unpin = false)
     | .struct fields _ isUnsafeCell isPhantomPinned _ =>
       let (specSized, specUnsized) := splitStructFields fields
@@ -1716,7 +1717,7 @@ private theorem checkPointeeRepr_header {T : Type} [Target T] {prog : Program}
               exact ⟨fun hc => Bool.noConfusion hc, fun _ hc => Bool.noConfusion hc, hpp_of hp⟩
             | true =>
               simp only [hfr, Bool.true_and] at hp
-              cases hem : isEmptyNormCells (normalizeUnsafeCells pi.unsafe_cells) with
+              cases hem : hasNoStaticUnsafeCells (normalizeUnsafeCells pi.unsafe_cells) with
               | false => simp [hem, throw, throwThe, MonadExceptOf.throw] at hp
               | true =>
                 simp only [hem, Bool.not_true, Bool.false_eq_true, ↓reduceIte] at hp
@@ -1977,7 +1978,7 @@ theorem AdtHasRepr.inv_opaque {T : Type} [Target T] {prog : Program}
     (isUnsafeCell = true → r.pointee.freeze = false ∧
       normalizeUnsafeCells r.pointee.unsafe_cells = allNormCellsForLayout r.pointee.layout) ∧
     (isUnsafeCell = false → r.pointee.freeze = true →
-      isEmptyNormCells (normalizeUnsafeCells r.pointee.unsafe_cells) = true) ∧
+      hasNoStaticUnsafeCells (normalizeUnsafeCells r.pointee.unsafe_cells) = true) ∧
     (isPhantomPinned = true → r.pointee.unpin = false) := by
   have hh := checkPointeeRepr_header h.pointee_ok
   exact ⟨h.ty_wf, hh.1, hh.2.1, hh.2.2⟩
@@ -3293,7 +3294,7 @@ private theorem checkEnumRepr_non_trans_align {T : Type} [Target T]
         if discTy != expDisc then
           throw s!"enum discriminant type {repr discTy} != explicit {repr expDisc}"
       match reprOpts.reprAlgo with
-      | .Simd => throw "repr(simd) is not supported on enums"
+      | .Simd => throw "out-of-scope: simd: repr(simd) is not supported on enums"
       | .Rust =>
         match reprOpts.explicitDiscrType with
         | none =>

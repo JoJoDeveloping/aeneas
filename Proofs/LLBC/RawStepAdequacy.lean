@@ -1,11 +1,12 @@
 import LLBC.Import.Lower
 import LLBC.Import.Json
+import Tools.LayoutCompute
 
 /-!
 # Raw 1-Step MiniRust Execution Traces & Pure LLBC Import-Pipeline Bridges
 
-This module is **100% pure / Iris-free** (importing only `MiniRust.LLBC.Lower` and
-`MiniRust.LLBC.Json` — and *not* `LLBC.Adequacy` or any Iris module) and provides:
+This module is **100% pure / Iris-free** (importing only `LLBC.Import.Lower`,
+`LLBC.Import.Json`, and `Tools.LayoutCompute` — and *not* `LLBC.Adequacy` or any Iris module) and provides:
 
 1. **Part A — Elementary Raw 1-Step MiniRust Operational Traces (`BasicMem T`):**
    Connects the coinductive `SpecTree` safety predicate `SafeStepsIO` directly to
@@ -898,14 +899,29 @@ section LlbcPipelineBridges
     and lower + monomorphize via the 3-tier pipeline, returning `(crate, effectiveBundle, program)`. -/
 def parseAndMonomorphizeLlbc? (T : Type) [Target T] (rawJson : String)
     (clientOracle : LayoutOracle := { entries := [] })
-    (targetTriple? : Option String := none) :
+    (targetTriple? : Option String := none)
+    (allowHarnessIntrinsics : Bool := false) :
     Except String (MiniRust.LLBC.Crate × PolyBundle × Program) := do
   let json ← Lean.Json.parse rawJson
   let krate ← MiniRust.LLBC.parseLlbcJson json
   if krate.hasErrors then
     throw "parseAndMonomorphizeLlbc?: Charon crate has `hasErrors = true`"
-  let (effectiveBundle, prog) ← MiniRust.LLBC.monomorphizeLlbc? T krate clientOracle targetTriple?
+  let (effectiveBundle, prog) ←
+    MiniRust.LLBC.monomorphizeLlbc? T krate clientOracle targetTriple? allowHarnessIntrinsics
   return (krate, effectiveBundle, prog)
+
+private theorem withFreshClosures_idem (bundle : PolyBundle) :
+    bundle.withFreshClosures.withFreshClosures = bundle.withFreshClosures := by
+  simp [PolyBundle.withFreshClosures]
+
+private theorem completeBundleOracle?_withFreshClosures (T : Type) [Target T]
+    (bundle : PolyBundle) (clientOracle : LayoutOracle) (fuel : Nat)
+    (skipInitialVerify bestEffort : Bool) :
+    completeBundleOracle? T bundle.withFreshClosures clientOracle fuel skipInitialVerify bestEffort =
+      completeBundleOracle? T bundle clientOracle fuel skipInitialVerify bestEffort := by
+  conv => lhs; unfold completeBundleOracle?
+  conv => rhs; unfold completeBundleOracle?
+  rw [withFreshClosures_idem]
 
 /-- `monomorphize3Tier?` returns an `effectiveBundle` produced by `completeBundleOracle?`
     that passes `verifyFixedOracle` and whose `monomorphize?` produces `prog`. -/
@@ -917,6 +933,8 @@ theorem monomorphize3Tier?_to_monomorphize? (T : Type) [Target T]
     verifyFixedOracle T effectiveBundle = .ok () ∧
     monomorphize? T effectiveBundle fuel = .ok prog := by
   unfold monomorphize3Tier? at h
+  dsimp only at h
+  rw [completeBundleOracle?_withFreshClosures] at h
   cases hcomp : completeBundleOracle? T bundle clientOracle fuel with
   | error e =>
     rw [hcomp] at h; cases h
@@ -1037,6 +1055,151 @@ theorem parseAndMonomorphizeLlbc?_to_monomorphize? (T : Type) [Target T]
           cases h
           exact ⟨⟨json, rfl, hcrate, herr⟩,
             monomorphizeLlbc?_to_monomorphize? T krate clientOracle targetTriple? pair.1 pair.2 hmono⟩
+
+/-- `importLlbcStrict?` decomposes into `selectTarget`, `validateTargetInfo`,
+    `lowerCrateToPoly`, and `verifyFixedOracle`. -/
+theorem importLlbcStrict?_to_verifyFixedOracle (T : Type) [Target T]
+    (krate : MiniRust.LLBC.Crate)
+    (targetTriple? : Option String := none)
+    (allowHarnessIntrinsics : Bool := false)
+    (bundle : PolyBundle)
+    (h : importLlbcStrict? T krate targetTriple? allowHarnessIntrinsics = .ok bundle) :
+    ∃ ti,
+      selectTarget krate targetTriple? = .ok ti ∧
+      validateTargetInfo T krate ti = .ok () ∧
+      lowerCrateToPoly krate targetTriple? none allowHarnessIntrinsics = .ok bundle ∧
+      verifyFixedOracle T bundle = .ok () := by
+  unfold importLlbcStrict? at h
+  dsimp only [Bind.bind, Except.bind] at h
+  cases hti : selectTarget krate targetTriple? with
+  | error e => rw [hti] at h; cases h
+  | ok ti =>
+    rw [hti] at h
+    dsimp only at h
+    cases hval : validateTargetInfo T krate ti with
+    | error e => rw [hval] at h; cases h
+    | ok u =>
+      rw [hval] at h
+      dsimp only at h
+      cases hlow : lowerCrateToPoly krate targetTriple? none allowHarnessIntrinsics with
+      | error e => rw [hlow] at h; cases h
+      | ok b =>
+        rw [hlow] at h
+        dsimp only at h
+        cases hver : verifyFixedOracle T b with
+        | error e => rw [hver] at h; cases h
+        | ok u2 =>
+          rw [hver] at h
+          cases h
+          exact ⟨ti, rfl, by cases u; exact hval, rfl, by cases u2; exact hver⟩
+
+/-- `monomorphizeLlbc?` (parameterized by `allowHarnessIntrinsics`) decomposes into `importLlbc?`
+    followed by `completeBundleOracle?`, `verifyFixedOracle`, and `monomorphize?`. -/
+theorem monomorphizeLlbc?_to_monomorphize?_with_intrinsics (T : Type) [Target T]
+    (krate : MiniRust.LLBC.Crate)
+    (clientOracle : LayoutOracle := { entries := [] })
+    (targetTriple? : Option String := none)
+    (allowHarnessIntrinsics : Bool)
+    (effectiveBundle : PolyBundle) (prog : Program)
+    (h : monomorphizeLlbc? T krate clientOracle targetTriple? allowHarnessIntrinsics = .ok (effectiveBundle, prog)) :
+    ∃ rustcBundle : PolyBundle,
+      importLlbc? T krate targetTriple? allowHarnessIntrinsics = .ok rustcBundle ∧
+      completeBundleOracle? T rustcBundle clientOracle = .ok effectiveBundle ∧
+      verifyFixedOracle T effectiveBundle = .ok () ∧
+      monomorphize? T effectiveBundle = .ok prog := by
+  unfold monomorphizeLlbc? at h
+  cases himp : importLlbc? T krate targetTriple? allowHarnessIntrinsics with
+  | error e =>
+    rw [himp] at h; cases h
+  | ok rustcBundle =>
+    rw [himp] at h
+    dsimp only [Bind.bind, Except.bind] at h
+    obtain ⟨hcomp, hver, hmono⟩ :=
+      monomorphize3Tier?_to_monomorphize? T rustcBundle clientOracle 1000 effectiveBundle prog h
+    exact ⟨rustcBundle, rfl, hcomp, hver, hmono⟩
+
+/-- `monomorphizeLlbcWithOracle?` (parameterized by `allowHarnessIntrinsics`) decomposes into
+    `lowerCrateToPoly` with `some oracle`, followed by `completeBundleOracle?`,
+    `verifyFixedOracle`, and `monomorphize?`. -/
+theorem monomorphizeLlbcWithOracle?_to_monomorphize?_with_intrinsics (T : Type) [Target T]
+    (krate : MiniRust.LLBC.Crate) (oracle : LayoutOracle)
+    (clientOracle : LayoutOracle := { entries := [] })
+    (targetTriple? : Option String := none)
+    (allowHarnessIntrinsics : Bool)
+    (effectiveBundle : PolyBundle) (prog : Program)
+    (h : monomorphizeLlbcWithOracle? T krate oracle clientOracle targetTriple? allowHarnessIntrinsics =
+        .ok (effectiveBundle, prog)) :
+    ∃ loweredBundle : PolyBundle,
+      lowerCrateToPoly krate targetTriple? (some oracle) allowHarnessIntrinsics = .ok loweredBundle ∧
+      completeBundleOracle? T loweredBundle clientOracle = .ok effectiveBundle ∧
+      verifyFixedOracle T effectiveBundle = .ok () ∧
+      monomorphize? T effectiveBundle = .ok prog := by
+  unfold monomorphizeLlbcWithOracle? at h
+  dsimp only [Bind.bind, Except.bind] at h
+  split at h
+  · cases h
+  · split at h
+    · cases h
+    · cases hlow : lowerCrateToPoly krate targetTriple? (some oracle) allowHarnessIntrinsics with
+      | error e =>
+        rw [hlow] at h; cases h
+      | ok loweredBundle =>
+        rw [hlow] at h
+        dsimp only at h
+        obtain ⟨hcomp, hver, hmono⟩ :=
+          monomorphize3Tier?_to_monomorphize? T loweredBundle clientOracle 1000 effectiveBundle prog h
+        exact ⟨loweredBundle, rfl, hcomp, hver, hmono⟩
+
+/-- `parseAndMonomorphizeLlbc?` (parameterized by `allowHarnessIntrinsics`) decomposes into
+    `Lean.Json.parse`, `MiniRust.LLBC.parseLlbcJson`, `krate.hasErrors = false`, `importLlbc?`,
+    `completeBundleOracle?`, `verifyFixedOracle`, and `monomorphize?`. -/
+theorem parseAndMonomorphizeLlbc?_to_monomorphize?_with_intrinsics (T : Type) [Target T]
+    (rawJson : String)
+    (clientOracle : LayoutOracle := { entries := [] })
+    (targetTriple? : Option String := none)
+    (allowHarnessIntrinsics : Bool)
+    (krate : MiniRust.LLBC.Crate) (effectiveBundle : PolyBundle) (prog : Program)
+    (h : parseAndMonomorphizeLlbc? T rawJson clientOracle targetTriple? allowHarnessIntrinsics =
+        .ok (krate, effectiveBundle, prog)) :
+    (∃ json : Lean.Json,
+      Lean.Json.parse rawJson = .ok json ∧
+      MiniRust.LLBC.parseLlbcJson json = .ok krate ∧
+      krate.hasErrors = false) ∧
+    ∃ rustcBundle : PolyBundle,
+      importLlbc? T krate targetTriple? allowHarnessIntrinsics = .ok rustcBundle ∧
+      completeBundleOracle? T rustcBundle clientOracle = .ok effectiveBundle ∧
+      verifyFixedOracle T effectiveBundle = .ok () ∧
+      monomorphize? T effectiveBundle = .ok prog := by
+  unfold parseAndMonomorphizeLlbc? at h
+  cases hparse : Lean.Json.parse rawJson with
+  | error e =>
+    rw [hparse] at h; cases h
+  | ok json =>
+    rw [hparse] at h
+    dsimp only [Bind.bind, Except.bind] at h
+    cases hcrate : MiniRust.LLBC.parseLlbcJson json with
+    | error e =>
+      rw [hcrate] at h; cases h
+    | ok krate' =>
+      rw [hcrate] at h
+      dsimp only [Bind.bind, Except.bind] at h
+      cases herr : krate'.hasErrors with
+      | true =>
+        rw [herr] at h
+        simp [throw, MonadExcept.throw, throwThe, MonadExceptOf.throw] at h
+      | false =>
+        rw [herr] at h
+        dsimp only [ite_false, Pure.pure, Except.pure, Bind.bind, Except.bind] at h
+        cases hmono : MiniRust.LLBC.monomorphizeLlbc? T krate' clientOracle targetTriple? allowHarnessIntrinsics with
+        | error e =>
+          rw [hmono] at h; cases h
+        | ok pair =>
+          rw [hmono] at h
+          dsimp only [Pure.pure, Except.pure] at h
+          cases h
+          exact ⟨⟨json, rfl, hcrate, herr⟩,
+            monomorphizeLlbc?_to_monomorphize?_with_intrinsics T krate clientOracle targetTriple?
+              allowHarnessIntrinsics pair.1 pair.2 hmono⟩
 
 end LlbcPipelineBridges
 

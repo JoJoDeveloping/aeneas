@@ -192,6 +192,7 @@ structure PolyAdtDecl where
   isPhantomData : Bool := false
   unpinRule : PolyUnpinRule := .Structural
   unsafeUnpinRule : PolyUnpinRule := .Structural
+  freezeRule : PolyUnpinRule := .Structural
   ptrMetadata : Option PolyPtrMetadata := none
   repr : ReprOptions := {}
   enumDiscrTy : Option IntType := none
@@ -199,6 +200,10 @@ structure PolyAdtDecl where
       so `LLBC/Oracle.lean`, `Poly/Monomorphize.lean`, and `Poly/LayoutCompute.lean` always agree
       identically (`R22-H2`). `none` falls back to `PolyTyDef` traversal. -/
   paramByVal? : Option (List Bool) := none
+  /-- Per-trait-clause mask recording which positional trait clauses of this ADT are
+      `core::marker::Destruct` clauses (`R37C-M2`). `none` falls back to rejecting
+      `NoopDestruct`/`UnknownDestruct` on clauses projected via `.TraitType`/`.TraitConst`. -/
+  destructClauseMask : Option (List Bool) := none
   kind : PolyAdtKind
   deriving Repr, BEq
 
@@ -296,6 +301,7 @@ structure PolyGlobalDecl where
   initConstArgs : List PolyConst := []
   initTraitRefs : List TraitRefId := []
   isLocal : Bool := false
+  isStdSizedTypeProp : Bool := false
   deriving Repr, BEq
 
 inductive SafetyKind where
@@ -424,6 +430,14 @@ inductive PolyTerminator where
   | CallIndirect (fnVal : PolyValueExpr) (callingConvention : CallingConvention)
       (arguments : List PolyArgumentExpr) (ret : PolyPlaceExpr)
       (nextBlock : Option Nat) (unwindBlock : Option Nat)
+  /-- Precise drop terminator lowered at monomorphization time so polymorphic no-op drops
+      (`!destructRefNeedsDrop?`) elide to `PlaceMention` + `Goto` without invoking `drop_glue`
+      or staging packed-field loads/deinits (`OPEN-2`, `OPEN-3`, `OPEN-4`). -/
+  | Drop (place : PolyPlaceExpr) (ty : PolyTyId) (callee : PolyCallee)
+      (nextBlock : Nat) (unwindBlock : Option Nat)
+      (packAlign? : Option Nat := none)
+      (packedSub? : Option (PolyPlaceExpr × Nat × Nat) := none)
+      (placeDeads : List Nat := [])
   | Return
   | StartUnwind (unwindPayload : PolyValueExpr) (unwindBlock : Nat)
   | StopUnwind (nextBlock : Nat)
@@ -1151,7 +1165,7 @@ def ResolvedTy.isRawUnsafeUnpin (r : ResolvedTy) : Bool :=
 def ResolvedTy.rawMarkersOpt (r : ResolvedTy) : Option (Bool × Bool) :=
   let u := r.isRawUnpin
   let uu := r.isRawUnsafeUnpin
-  if u == uu then none else some (u, uu)
+  if u == r.pointee.unpin && uu == r.pointee.unpin then none else some (u, uu)
 
 def ResolvedTy.toDynAssocVal (r : ResolvedTy) : DynAssocVal :=
   .val r.ty r.pointee r.isPointeeOnly r.nicheTree r.poTree r.dynAssocs r.dynAssocDestructs
@@ -1404,8 +1418,15 @@ structure OracleEntry where
   rawUnpin? : Option Bool := none
   /-- Raw `core::marker::UnsafeUnpin` status when distinct from `pointeeInfo.unpin` (RFC 3467 `R28-H1`). -/
   rawUnsafeUnpin? : Option Bool := none
+  freezeExact? : Option Bool := none
+  unpinExact? : Option Bool := none
+  unsafeUnpinExact? : Option Bool := none
   markerTraitsExact : Bool
   pointeeOnly : Bool := false
+  /-- Concrete `rustc` field byte offsets for `pointeeOnly` structs (populated from
+      `RawLayout.variantLayouts[0].fieldOffsets` so `HasRepr` can validate exact/bounded
+      `unsafe_cells` on `#[repr(Rust)]`/`#[repr(simd)]` `pointeeOnly` structs, `R39C-H2`). -/
+  pointeeFieldOffsets? : Option (List Nat) := none
   /-- True ONLY for temporary Pass-1 cycle stubs inserted by `LayoutCompute.lean` (`R15-H1`). -/
   isCycleStub : Bool := false
   /-- True ONLY for Pass-1 cycle-tainted scratch entries in `LayoutCompute.lean`, so Pass 2/3 can
@@ -1413,6 +1434,10 @@ structure OracleEntry where
       (such as `#[repr(C)]` enum fields needed to compute cyclic `nicheTree` keys, `R22-H1`). -/
   isCycleScratch : Bool := false
   deriving Repr
+
+def OracleEntry.isFreezeExact (e : OracleEntry) : Bool := e.freezeExact?.getD e.markerTraitsExact
+def OracleEntry.isUnpinExact (e : OracleEntry) : Bool := e.unpinExact?.getD e.markerTraitsExact
+def OracleEntry.isUnsafeUnpinExact (e : OracleEntry) : Bool := e.unsafeUnpinExact?.getD e.markerTraitsExact
 
 mutual
   /-- Structural compatibility allowing `rustc`'s concrete `NoopDestruct` simplification to match
@@ -1574,6 +1599,9 @@ def LayoutOracle.lookup? (oracle : LayoutOracle) (declId : Nat)
     match compat with
     | e :: rest =>
       if rest.all (fun o => o.monoTy == e.monoTy && o.pointeeInfo == e.pointeeInfo &&
+          o.pointeeOnly == e.pointeeOnly && o.markerTraitsExact == e.markerTraitsExact &&
+          o.isFreezeExact == e.isFreezeExact && o.isUnpinExact == e.isUnpinExact &&
+          o.isUnsafeUnpinExact == e.isUnsafeUnpinExact &&
           (match e.pointeeInfo with
            | some pi => o.rawUnpin?.getD pi.unpin == e.rawUnpin?.getD pi.unpin &&
                o.rawUnsafeUnpin?.getD pi.unpin == e.rawUnsafeUnpin?.getD pi.unpin
@@ -1677,6 +1705,15 @@ def computePointeeOnlyClosure (polyTypes : Array PolyTyDef) (adts : Array PolyAd
           ids := ids.push a.id
           changed := true
   return ids
+
+def PolyBundle.withFreshClosures (bundle : PolyBundle) : PolyBundle :=
+  let poClosure := computePointeeOnlyClosure bundle.polyTypes bundle.adts bundle.oracle
+  let rcClosure := computeReprCEnumClosure bundle.polyTypes bundle.adts
+  { bundle with
+    hasPointeeOnly := !poClosure.isEmpty
+    pointeeOnlyClosure := poClosure
+    hasReprCEnum := !rcClosure.isEmpty
+    reprCEnumClosure := rcClosure }
 
 def PolyBundle.formatSkippedFun (name : String) (isBodyless : Bool) (reason : String) : String :=
   if reason.startsWith "out-of-scope: " then s!"{reason} (callee {name})"

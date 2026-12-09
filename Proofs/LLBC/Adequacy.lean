@@ -1,24 +1,21 @@
-/-
-  Open-`GF` Concurrent I/O LLBC Adequacy & Universal-Oracle Polymorphic Adequacy (`LLBC/Adequacy.lean`).
-
-  Wave 4B — End-to-End LLBC Adequacy Layer:
-  - Section 1: `ProgCtx` Builders, Initial Thread/Frame Allocation, Function-Pointer Extraction,
-      & `makeStartFunction` Bridge (`mkProgCtx`, `llbc_alloc_main_ctx`,
-      `threadWP_makeStartFunction_of_lfn_spec`, `threadWP_makeStartFunction_of_main_spec`).
-  - Section 2: Open-`GF` Multi-Threaded LLBC Adequacy (Direct `threadWP` & `MonoBundleSound`
-      Entry Points: `llbc_par_verify_io_step_lc`, `llbc_par_verify_io_step_gen`,
-      `llbc_par_verify_io_step`, `llbc_par_verify_step_gen`, `llbc_par_verify_step`,
-      `llbc_poly_main_verify_io_step_lc`, `llbc_poly_main_verify_io_step_gen`,
-      `llbc_poly_main_verify_io_step`).
-  - Section 3: Universal-Oracle Polymorphic Adequacy (`llbc_poly_verify_io_universal_oracle_lc`,
-      `llbc_poly_verify_io_universal_oracle`, `llbc_poly_verify_io_universal_oracle_closed`,
-      `llbc_poly_verify_universal_oracle`, `llbc_poly_verify_universal_oracle_closed`,
-      `llbc_poly_verify_io_monomorphize?`).
--/
 import Proofs.LLBC.CallWP
 import Proofs.LLBC.StructBridge
 import Proofs.LLBC.Poly.MonoComplete
 import Proofs.MiniRust.Iris.ParAdequacy
+
+/-!
+# Open-`GF` Concurrent I/O LLBC Adequacy & Universal-Oracle Polymorphic Adequacy (`LLBC/Adequacy.lean`)
+
+End-to-end Iris-to-`SafeStepsIO` LLBC adequacy layer:
+- **Section 1**: `ProgCtx` builders, initial thread/frame allocation, function-pointer extraction,
+  `MainFnAbiOk`, and `makeStartFunction` bridge (`mkProgCtx`, `llbc_alloc_main_ctx`,
+  `threadWP_makeStartFunction_of_lfn_spec`, `threadWP_makeStartFunction_of_main_spec`).
+- **Section 2**: Open-`GF` multi-threaded LLBC adequacy (direct `threadWP` and `MonoBundleSound`
+  entry points: `llbc_par_verify_io_step{_lc,_gen,}`, `llbc_par_verify_step{_gen,}`,
+  `llbc_poly_main_verify_io_step{_lc,_gen,}`).
+- **Section 3**: Universal-oracle polymorphic adequacy (`llbc_poly_verify_io_universal_oracle{_lc,,_closed}`,
+  `llbc_poly_verify_universal_oracle{,_closed}`, `llbc_poly_verify_io_monomorphize?{_lc,}`).
+-/
 
 local stepindex Nat
 
@@ -49,19 +46,22 @@ end LLBCGFInstances
 section ProgCtxAndStartBridge
 
 /-- Construct an instantiation-independent `ProgCtx T` from a polymorphic bundle,
-    a MiniRust `GlobalEnv` whose `prog` equals `prog`, and the three static/oracle witnesses. -/
+    a MiniRust `GlobalEnv` whose `prog` equals `prog`, and the four static/oracle witnesses
+    (including finalized-oracle freedom from Pass-1 cycle stubs). -/
 def mkProgCtx {T : Type} [Target T]
     (bundle : PolyBundle) (prog : Program) (env : GlobalEnv (BasicMem T))
     (hprog : env.prog = prog)
     (horacle : OracleValid T prog bundle)
     (hpolyWf : BundlePolyTysWf T prog bundle)
-    (hexact : ∀ declId, OracleDeclExactNonLegacy T prog bundle declId) :
+    (hexact : ∀ declId, OracleDeclExactNonLegacy T prog bundle declId)
+    (hnoCycleStubs : OracleNoCycleStubs bundle) :
     ProgCtx T where
   bundle := bundle
   env := env
   oracleValid := hprog ▸ horacle
   polyTysWf := hprog ▸ hpolyWf
   oracleExact := hprog ▸ hexact
+  noCycleStubs := hnoCycleStubs
 
 /-- Allocate the main LLBC thread identifier `γt` (`NaPool γt ⊤`) and an empty initial
     frame `γf` (`LLBCFrame κ γt γf`). -/
@@ -332,12 +332,12 @@ theorem fn_init_res_extract_fnFromPtr {T : Type} [Target T] {GF : BundledGFuncto
   iintro Hlist
   icases listSep_split_mem (fn_init_res T m₀.toGlobalEnv) hmem $$ Hlist with ⟨Hres, Hback⟩
   iunfold fn_init_res at Hres
-  icases Hres with ⟨%fnPtr, %fnId, ⟨%hget, %hprov, %hpos⟩, Hinfo, Hal⟩
+  icases Hres with ⟨%fnPtr, %fnId, ⟨%hget, %hprov, %hpos, %hinb⟩, Hinfo, Hal⟩
   ihave Hlist' : listSep (fn_init_res T m₀.toGlobalEnv) prog.functions.entries $$ [Hback Hinfo Hal]
   · iapply Hback
     iunfold fn_init_res
     iexists fnPtr, fnId
-    isplitr; · ipureintro; exact ⟨hget, hprov, hpos⟩
+    isplitr; · ipureintro; exact ⟨hget, hprov, hpos, hinb⟩
     iframe Hinfo Hal
   icases fn_init_res_list_ptr_inj hpost hfn hget hprov
       m₀.toGlobalEnv.fn_ptrs.entries (fun _ hp => hp) $$ Hlist' with ⟨Hlist'', %hinj⟩
@@ -372,27 +372,6 @@ private theorem makeStartFunction_blocks_1 (mainName : FnName) :
       kind := .Regular
     } := by
   rfl
-
-private theorem lvalTypedListWP_wand {T : Type} [Target T] {hlc : HasLC} {GF : BundledGFunctors}
-    [InvGS_gen hlc GF] [BasicMemGS T GF] [OutputGS GF] [ThreadStatusGS GF] [ParLockGS GF]
-    [LLBCBaseGS GF] {pc : ProgCtx T} {sem : SemCtx T GF pc}
-    (κ : InstCtx T GF pc sem) (γt : LLBCThreadId) (γf : GName)
-    (SpawnOblig : ThreadId → Thread (BasicMem T) → IProp GF)
-    (TermPost : TerminationInfo → IProp GF) (tid : ThreadId) {E F₁ F₂ : CoPset}
-    {self : Thread (BasicMem T)} {args : SpecList ValueExpr}
-    {Φ Ψ : SpecList (MrValue × Ty) → IProp GF} :
-    ⊢@{IProp GF}
-      (∀ evalArgs, Φ evalArgs -∗ Ψ evalArgs) -∗
-      LValTypedListWP κ γt γf SpawnOblig TermPost tid E F₁ F₂ self args Φ -∗
-      LValTypedListWP κ γt γf SpawnOblig TermPost tid E F₁ F₂ self args Ψ := by
-  unfold LValTypedListWP
-  iintro Hwand Hwp Hf Hp
-  ihave H1 := Hwp $$ Hf Hp
-  iapply wpi_wand $$ H1
-  iintro %res ⟨%hth, Hf', Hp', HΦ⟩
-  isplitr; · ipureintro; exact hth
-  iframe Hf' Hp'
-  iapply Hwand $$ HΦ
 
 /-- Step `makeStartFunction mainName` from `MachineNewPost` initial thread `t₀` through `bb0`
     (calling `mainFn` via a verified `lfn_spec`) and `bb1` (`Intrinsic .Exit`), using the
@@ -579,7 +558,7 @@ theorem threadWP_makeStartFunction_of_lfn_spec {T : Type} [Target T] {hlc : HasL
       ihave Hvals1 := LValTypedListWP_nil κ0 γt γf (threadWP pc.env TermPost) NoErrPost 0
         { stack := [] ++ [fr0.jumpToBlock ⟨mkName 1⟩], state := .Enabled, unwind_payloads := [] } (F := ⊤) $$ []
       · itrivial
-      iapply (lvalTypedListWP_wand κ0 γt γf (threadWP pc.env TermPost) NoErrPost 0) $$ [Hterm_pair] Hvals1
+      iapply (LValTypedListWP_wand κ0 γt γf (threadWP pc.env TermPost) NoErrPost 0) $$ [Hterm_pair] Hvals1
       iintro %_ _
       iexact Hterm_pair
     · inext
@@ -870,6 +849,7 @@ theorem llbc_poly_main_verify_io_step_lc {GF : BundledGFunctors}
     (horacle : OracleValid T prog bundle)
     (hpolyWf : BundlePolyTysWf T prog bundle)
     (hexact : ∀ declId, OracleDeclExactNonLegacy T prog bundle declId)
+    (hOracle : OracleNoCycleStubs bundle)
     (hwide : Target.WidePtrWf T)
     (numLC : Nat)
     (TermPost : ∀ [InvGS GF] [OutputGS GF]
@@ -886,6 +866,8 @@ theorem llbc_poly_main_verify_io_step_lc {GF : BundledGFunctors}
         (pf : PolyFunction) (mainFn : Function),
       pc.bundle = bundle →
       pc.env.prog = prog →
+      (hpc_stdout : pc.env.stdout = .Stdout) →
+      (hpc_stderr : pc.env.stderr = .Stderr) →
       MonoBundleSoundSpec T bundle prog tbl mainId mainName →
       findFun? bundle mainId = .ok pf →
       prog.functions.get mainName = some mainFn →
@@ -898,6 +880,8 @@ theorem llbc_poly_main_verify_io_step_lc {GF : BundledGFunctors}
           ⌜∀ fnName func, prog.functions.get fnName = some func →
             ∃ fnPtr : MrThinPtr, FnPtrDomValid pc.env fnName fnPtr⌝ -∗
           listSep (vtable_init_res T pc.env) prog.vtables.entries -∗
+          ⌜∀ vtName vt, prog.vtables.get vtName = some vt →
+            ∃ vtPtr : ThinPointer (BasicProvenance Unit), VTablePtrDomValid pc.env vtName vtPtr⌝ -∗
           thread_count 1 -∗
           par_lock_count 0 -∗
           output_is .Stdout "" -∗
@@ -915,14 +899,17 @@ theorem llbc_poly_main_verify_io_step_lc {GF : BundledGFunctors}
   refine llbc_par_verify_io_step_lc (GF := GF) prog hInit numLC TermPost TermOk hTerm ?_
   intro Hinv Hmem Hout Hts Hlk γt m₀ start_fn ret_ty t₀ retPtr retId
   iintro Hlc Hpool %hpost Hres Htc Hlk_cnt Hout0 Herr0
-  let pc : ProgCtx T := mkProgCtx bundle prog m₀.toGlobalEnv hpost.prog_eq horacle hpolyWf hexact
+  let pc : ProgCtx T := mkProgCtx bundle prog m₀.toGlobalEnv hpost.prog_eq horacle hpolyWf hexact hOracle
   have hstart : start_fn = makeStartFunction mainName := by
     have h1 := hpost.start_fn_eq
     rw [hspec.hstart_fn] at h1
     exact (Option.some.inj h1).symm
   have hpc_prog : pc.env.prog = prog := hpost.prog_eq
+  have hpc_stdout : pc.env.stdout = .Stdout := hpost.stdout_eq
+  have hpc_stderr : pc.env.stderr = .Stderr := hpost.stderr_eq
   obtain ⟨mainSpec, Hmain⟩ :=
-    @hWP Hinv Hmem Hout Hts Hlk γt pc tbl mainId mainName pf mainFn rfl hpc_prog hspec hpf hmain_get hinst
+    @hWP Hinv Hmem Hout Hts Hlk γt pc tbl mainId mainName pf mainFn
+      rfl hpc_prog hpc_stdout hpc_stderr hspec hpf hmain_get hinst
   iapply (threadWP_makeStartFunction_of_main_spec pc TermPost prog m₀ start_fn ret_ty t₀ retPtr retId
     mainName mainFn γt hInit hwide hpc_prog rfl hpost hstart hmain_get)
     $$ Hpool Hres [Hlc Htc Hlk_cnt Hout0 Herr0]
@@ -934,8 +921,16 @@ theorem llbc_poly_main_verify_io_step_lc {GF : BundledGFunctors}
         listSep (fn_init_res T pc.env) prog.functions.entries :=
     fn_init_res_extract_all_dom (GF := GF) hpost
   icases hextract $$ Hfuns with ⟨%hfn_ptrs, Hfuns'⟩
-  ihave Hmain' := Hmain $$ Hlc Hpool' Hglobs Hfuns' [] Hvts Htc Hlk_cnt Hout0 Herr0
+  have hextract_vt :
+      listSep (vtable_init_res T pc.env) prog.vtables.entries ⊢@{IProp GF}
+        ⌜∀ vtName vt, prog.vtables.get vtName = some vt →
+          ∃ vtPtr : ThinPointer (BasicProvenance Unit), VTablePtrDomValid pc.env vtName vtPtr⌝ ∗
+        listSep (vtable_init_res T pc.env) prog.vtables.entries :=
+    LLBC.IrisExt.vtable_init_res_extract_all_dom (GF := GF) hpost
+  icases hextract_vt $$ Hvts with ⟨%hvt_ptrs, Hvts'⟩
+  ihave Hmain' := Hmain $$ Hlc Hpool' Hglobs Hfuns' [] Hvts' [] Htc Hlk_cnt Hout0 Herr0
   · ipureintro; exact hfn_ptrs
+  · ipureintro; exact hvt_ptrs
   imod Hmain' with ⟨%hm_abi, Hpool'', Hfn_spec, Hpre, Hexit⟩
   imodintro
   iexists mainSpec
@@ -953,6 +948,7 @@ theorem llbc_poly_main_verify_io_step_gen {GF : BundledGFunctors}
     (horacle : OracleValid T prog bundle)
     (hpolyWf : BundlePolyTysWf T prog bundle)
     (hexact : ∀ declId, OracleDeclExactNonLegacy T prog bundle declId)
+    (hOracle : OracleNoCycleStubs bundle)
     (hwide : Target.WidePtrWf T)
     (TermPost : ∀ [InvGS GF] [OutputGS GF]
       [ThreadStatusGS GF] [ParLockGS GF], TerminationInfo → IProp GF)
@@ -968,6 +964,8 @@ theorem llbc_poly_main_verify_io_step_gen {GF : BundledGFunctors}
         (pf : PolyFunction) (mainFn : Function),
       pc.bundle = bundle →
       pc.env.prog = prog →
+      (hpc_stdout : pc.env.stdout = .Stdout) →
+      (hpc_stderr : pc.env.stderr = .Stderr) →
       MonoBundleSoundSpec T bundle prog tbl mainId mainName →
       findFun? bundle mainId = .ok pf →
       prog.functions.get mainName = some mainFn →
@@ -979,6 +977,8 @@ theorem llbc_poly_main_verify_io_step_gen {GF : BundledGFunctors}
           ⌜∀ fnName func, prog.functions.get fnName = some func →
             ∃ fnPtr : MrThinPtr, FnPtrDomValid pc.env fnName fnPtr⌝ -∗
           listSep (vtable_init_res T pc.env) prog.vtables.entries -∗
+          ⌜∀ vtName vt, prog.vtables.get vtName = some vt →
+            ∃ vtPtr : ThinPointer (BasicProvenance Unit), VTablePtrDomValid pc.env vtName vtPtr⌝ -∗
           thread_count 1 -∗
           par_lock_count 0 -∗
           output_is .Stdout "" -∗
@@ -991,14 +991,14 @@ theorem llbc_poly_main_verify_io_step_gen {GF : BundledGFunctors}
             (∀ rv, mainSpec.Post γt rv -∗ |={⊤}=> iprop(TermPost .MachineStop ∧ TermPost .MemoryLeak))) :
     SafeStepsIO (fun s => (Machine.step s).run) TermOk "" ""
       (Machine.new (BasicMem T) prog () .Stdout .Stderr).run :=
-  llbc_poly_main_verify_io_step_lc (GF := GF) bundle prog hInit hsound horacle hpolyWf hexact hwide 0
+  llbc_poly_main_verify_io_step_lc (GF := GF) bundle prog hInit hsound horacle hpolyWf hexact hOracle hwide 0
     TermPost TermOk hTerm
-    (fun {Hinv Hmem Hout Hts Hlk} γt pc tbl mainId mainName pf mainFn hbun hpr hsp hpf hget hinst =>
+    (fun {Hinv Hmem Hout Hts Hlk} γt pc tbl mainId mainName pf mainFn hbun hpr hst herr hsp hpf hget hinst =>
       let ⟨mainSpec, H⟩ :=
-        @hWP Hinv Hmem Hout Hts Hlk γt pc tbl mainId mainName pf mainFn hbun hpr hsp hpf hget hinst
+        @hWP Hinv Hmem Hout Hts Hlk γt pc tbl mainId mainName pf mainFn hbun hpr hst herr hsp hpf hget hinst
       ⟨mainSpec, by
-        iintro _ Hpool Hglobs Hfuns Hfn_ptrs Hvts Htc Hlk_cnt Hout0 Herr0
-        iapply H $$ Hpool Hglobs Hfuns Hfn_ptrs Hvts Htc Hlk_cnt Hout0 Herr0⟩)
+        iintro _ Hpool Hglobs Hfuns Hfn_ptrs Hvts Hvt_ptrs Htc Hlk_cnt Hout0 Herr0
+        iapply H $$ Hpool Hglobs Hfuns Hfn_ptrs Hvts Hvt_ptrs Htc Hlk_cnt Hout0 Herr0⟩)
 
 /-- Closed `LLBCGF` polymorphic `main` I/O adequacy. -/
 theorem llbc_poly_main_verify_io_step {T : Type} [Target T]
@@ -1008,6 +1008,7 @@ theorem llbc_poly_main_verify_io_step {T : Type} [Target T]
     (horacle : OracleValid T prog bundle)
     (hpolyWf : BundlePolyTysWf T prog bundle)
     (hexact : ∀ declId, OracleDeclExactNonLegacy T prog bundle declId)
+    (hOracle : OracleNoCycleStubs bundle)
     (hwide : Target.WidePtrWf T)
     (TermPost : ∀ [InvGS LLBCGF] [OutputGS LLBCGF]
       [ThreadStatusGS LLBCGF] [ParLockGS LLBCGF], TerminationInfo → IProp LLBCGF)
@@ -1023,6 +1024,8 @@ theorem llbc_poly_main_verify_io_step {T : Type} [Target T]
         (pf : PolyFunction) (mainFn : Function),
       pc.bundle = bundle →
       pc.env.prog = prog →
+      (hpc_stdout : pc.env.stdout = .Stdout) →
+      (hpc_stderr : pc.env.stderr = .Stderr) →
       MonoBundleSoundSpec T bundle prog tbl mainId mainName →
       findFun? bundle mainId = .ok pf →
       prog.functions.get mainName = some mainFn →
@@ -1034,6 +1037,8 @@ theorem llbc_poly_main_verify_io_step {T : Type} [Target T]
           ⌜∀ fnName func, prog.functions.get fnName = some func →
             ∃ fnPtr : MrThinPtr, FnPtrDomValid pc.env fnName fnPtr⌝ -∗
           listSep (vtable_init_res T pc.env) prog.vtables.entries -∗
+          ⌜∀ vtName vt, prog.vtables.get vtName = some vt →
+            ∃ vtPtr : ThinPointer (BasicProvenance Unit), VTablePtrDomValid pc.env vtName vtPtr⌝ -∗
           thread_count 1 -∗
           par_lock_count 0 -∗
           output_is .Stdout "" -∗
@@ -1046,7 +1051,7 @@ theorem llbc_poly_main_verify_io_step {T : Type} [Target T]
             (∀ rv, mainSpec.Post γt rv -∗ |={⊤}=> iprop(TermPost .MachineStop ∧ TermPost .MemoryLeak))) :
     SafeStepsIO (fun s => (Machine.step s).run) TermOk "" ""
       (Machine.new (BasicMem T) prog () .Stdout .Stderr).run :=
-  llbc_poly_main_verify_io_step_gen (GF := LLBCGF) bundle prog hInit hsound horacle hpolyWf hexact
+  llbc_poly_main_verify_io_step_gen (GF := LLBCGF) bundle prog hInit hsound horacle hpolyWf hexact hOracle
     hwide TermPost TermOk hTerm hWP
 
 end OpenParAdequacy
@@ -1056,9 +1061,11 @@ end OpenParAdequacy
 section UniversalOracleAdequacy
 
 /-- Universal-oracle polymorphic LLBC adequacy with full concurrent I/O tracking and `numLC`
-    later credits: for ANY `bundle` (`PolyBundle.IdsWf`) and ANY layout `oracle : LayoutOracle`
-    for which `monomorphizeWithOracle? T bundle oracle = .ok prog`, a single oracle-parametric
-    verification proof `hVerify` yields `SafeStepsIO` on the monomorphized MiniRust machine. -/
+    later credits: for ANY `bundle` (`PolyBundle.IdsWf`) and ANY finalized layout
+    `oracle : LayoutOracle` satisfying `OracleNoCycleStubs { bundle with oracle }` (true for
+    every finalized oracle and decidable concretely) for which
+    `monomorphizeWithOracle? T bundle oracle = .ok prog`, a single oracle-parametric verification
+    proof `hVerify` yields `SafeStepsIO` on the monomorphized MiniRust machine. -/
 theorem llbc_poly_verify_io_universal_oracle_lc {GF : BundledGFunctors}
     [InvGpreS GF] [BasicMemPreG GF] [OutputPreG GF]
     [ThreadStatusPreG GF] [ParLockPreG GF] [TokenG GF] [LLBCBasePreG GF]
@@ -1070,6 +1077,7 @@ theorem llbc_poly_verify_io_universal_oracle_lc {GF : BundledGFunctors}
     (horacle : OracleValid T (traitsStubProgram bundle) { bundle with oracle })
     (hpolyWf : BundlePolyTysWf T prog { bundle with oracle })
     (hexact : ∀ declId, OracleDeclExactNonLegacy T prog { bundle with oracle } declId)
+    (hOracle : OracleNoCycleStubs { bundle with oracle })
     (hfn_lt : prog.functions.entries.length < UInt32.size)
     (hvt_lt : prog.vtables.entries.length < UInt32.size)
     (hglob_lt : 1 + bundle.globals.foldl (fun m g => max m g.id) 0 + prog.globals.entries.length < UInt32.size)
@@ -1089,6 +1097,8 @@ theorem llbc_poly_verify_io_universal_oracle_lc {GF : BundledGFunctors}
         (pf : PolyFunction) (mainFn : Function),
       pc.bundle = { bundle with oracle } →
       pc.env.prog = prog →
+      (hpc_stdout : pc.env.stdout = .Stdout) →
+      (hpc_stderr : pc.env.stderr = .Stderr) →
       MonoBundleSoundSpec T { bundle with oracle } prog tbl mainId mainName →
       findFun? { bundle with oracle } mainId = .ok pf →
       prog.functions.get mainName = some mainFn →
@@ -1102,6 +1112,8 @@ theorem llbc_poly_verify_io_universal_oracle_lc {GF : BundledGFunctors}
           ⌜∀ fnName func, prog.functions.get fnName = some func →
             ∃ fnPtr : MrThinPtr, FnPtrDomValid pc.env fnName fnPtr⌝ -∗
           listSep (vtable_init_res T pc.env) prog.vtables.entries -∗
+          ⌜∀ vtName vt, prog.vtables.get vtName = some vt →
+            ∃ vtPtr : ThinPointer (BasicProvenance Unit), VTablePtrDomValid pc.env vtName vtPtr⌝ -∗
           thread_count 1 -∗
           par_lock_count 0 -∗
           output_is .Stdout "" -∗
@@ -1115,9 +1127,9 @@ theorem llbc_poly_verify_io_universal_oracle_lc {GF : BundledGFunctors}
     SafeStepsIO (fun s => (Machine.step s).run) TermOk "" ""
       (Machine.new (BasicMem T) prog () .Stdout .Stderr).run :=
   llbc_poly_main_verify_io_step_lc (GF := GF) { bundle with oracle } prog hInit
-    (monomorphizeWithOracle?_sound_full hmono hids hfn_lt hvt_lt hglob_lt)
+    (monomorphizeWithOracle?_sound_full hmono hids hOracle hfn_lt hvt_lt hglob_lt)
     (OracleValid.of_monomorphizeWithOracle? hmono horacle)
-    hpolyWf hexact hwide numLC TermPost TermOk hTerm hVerify
+    hpolyWf hexact hOracle hwide numLC TermPost TermOk hTerm hVerify
 
 /-- Universal-oracle polymorphic LLBC adequacy with full concurrent I/O tracking (`numLC := 0`,
     open `GF`). -/
@@ -1132,6 +1144,7 @@ theorem llbc_poly_verify_io_universal_oracle {GF : BundledGFunctors}
     (horacle : OracleValid T (traitsStubProgram bundle) { bundle with oracle })
     (hpolyWf : BundlePolyTysWf T prog { bundle with oracle })
     (hexact : ∀ declId, OracleDeclExactNonLegacy T prog { bundle with oracle } declId)
+    (hOracle : OracleNoCycleStubs { bundle with oracle })
     (hfn_lt : prog.functions.entries.length < UInt32.size)
     (hvt_lt : prog.vtables.entries.length < UInt32.size)
     (hglob_lt : 1 + bundle.globals.foldl (fun m g => max m g.id) 0 + prog.globals.entries.length < UInt32.size)
@@ -1150,6 +1163,8 @@ theorem llbc_poly_verify_io_universal_oracle {GF : BundledGFunctors}
         (pf : PolyFunction) (mainFn : Function),
       pc.bundle = { bundle with oracle } →
       pc.env.prog = prog →
+      (hpc_stdout : pc.env.stdout = .Stdout) →
+      (hpc_stderr : pc.env.stderr = .Stderr) →
       MonoBundleSoundSpec T { bundle with oracle } prog tbl mainId mainName →
       findFun? { bundle with oracle } mainId = .ok pf →
       prog.functions.get mainName = some mainFn →
@@ -1162,6 +1177,8 @@ theorem llbc_poly_verify_io_universal_oracle {GF : BundledGFunctors}
           ⌜∀ fnName func, prog.functions.get fnName = some func →
             ∃ fnPtr : MrThinPtr, FnPtrDomValid pc.env fnName fnPtr⌝ -∗
           listSep (vtable_init_res T pc.env) prog.vtables.entries -∗
+          ⌜∀ vtName vt, prog.vtables.get vtName = some vt →
+            ∃ vtPtr : ThinPointer (BasicProvenance Unit), VTablePtrDomValid pc.env vtName vtPtr⌝ -∗
           thread_count 1 -∗
           par_lock_count 0 -∗
           output_is .Stdout "" -∗
@@ -1175,13 +1192,13 @@ theorem llbc_poly_verify_io_universal_oracle {GF : BundledGFunctors}
     SafeStepsIO (fun s => (Machine.step s).run) TermOk "" ""
       (Machine.new (BasicMem T) prog () .Stdout .Stderr).run :=
   llbc_poly_verify_io_universal_oracle_lc (GF := GF) bundle hids oracle prog hmono hInit
-    horacle hpolyWf hexact hfn_lt hvt_lt hglob_lt hwide 0 TermPost TermOk hTerm
-    (fun {Hinv Hmem Hout Hts Hlk} γt pc tbl mainId mainName pf mainFn hbun hpr hsp hpf hget hinst =>
+    horacle hpolyWf hexact hOracle hfn_lt hvt_lt hglob_lt hwide 0 TermPost TermOk hTerm
+    (fun {Hinv Hmem Hout Hts Hlk} γt pc tbl mainId mainName pf mainFn hbun hpr hst herr hsp hpf hget hinst =>
       let ⟨mainSpec, H⟩ :=
-        @hVerify Hinv Hmem Hout Hts Hlk γt pc tbl mainId mainName pf mainFn hbun hpr hsp hpf hget hinst
+        @hVerify Hinv Hmem Hout Hts Hlk γt pc tbl mainId mainName pf mainFn hbun hpr hst herr hsp hpf hget hinst
       ⟨mainSpec, by
-        iintro _ Hpool Hglobs Hfuns Hfn_ptrs Hvts Htc Hlk_cnt Hout0 Herr0
-        iapply H $$ Hpool Hglobs Hfuns Hfn_ptrs Hvts Htc Hlk_cnt Hout0 Herr0⟩)
+        iintro _ Hpool Hglobs Hfuns Hfn_ptrs Hvts Hvt_ptrs Htc Hlk_cnt Hout0 Herr0
+        iapply H $$ Hpool Hglobs Hfuns Hfn_ptrs Hvts Hvt_ptrs Htc Hlk_cnt Hout0 Herr0⟩)
 
 /-- Closed `LLBCGF` specialization of `llbc_poly_verify_io_universal_oracle`. -/
 theorem llbc_poly_verify_io_universal_oracle_closed {T : Type} [Target T]
@@ -1192,6 +1209,7 @@ theorem llbc_poly_verify_io_universal_oracle_closed {T : Type} [Target T]
     (horacle : OracleValid T (traitsStubProgram bundle) { bundle with oracle })
     (hpolyWf : BundlePolyTysWf T prog { bundle with oracle })
     (hexact : ∀ declId, OracleDeclExactNonLegacy T prog { bundle with oracle } declId)
+    (hOracle : OracleNoCycleStubs { bundle with oracle })
     (hfn_lt : prog.functions.entries.length < UInt32.size)
     (hvt_lt : prog.vtables.entries.length < UInt32.size)
     (hglob_lt : 1 + bundle.globals.foldl (fun m g => max m g.id) 0 + prog.globals.entries.length < UInt32.size)
@@ -1210,6 +1228,8 @@ theorem llbc_poly_verify_io_universal_oracle_closed {T : Type} [Target T]
         (pf : PolyFunction) (mainFn : Function),
       pc.bundle = { bundle with oracle } →
       pc.env.prog = prog →
+      (hpc_stdout : pc.env.stdout = .Stdout) →
+      (hpc_stderr : pc.env.stderr = .Stderr) →
       MonoBundleSoundSpec T { bundle with oracle } prog tbl mainId mainName →
       findFun? { bundle with oracle } mainId = .ok pf →
       prog.functions.get mainName = some mainFn →
@@ -1222,6 +1242,8 @@ theorem llbc_poly_verify_io_universal_oracle_closed {T : Type} [Target T]
           ⌜∀ fnName func, prog.functions.get fnName = some func →
             ∃ fnPtr : MrThinPtr, FnPtrDomValid pc.env fnName fnPtr⌝ -∗
           listSep (vtable_init_res T pc.env) prog.vtables.entries -∗
+          ⌜∀ vtName vt, prog.vtables.get vtName = some vt →
+            ∃ vtPtr : ThinPointer (BasicProvenance Unit), VTablePtrDomValid pc.env vtName vtPtr⌝ -∗
           thread_count 1 -∗
           par_lock_count 0 -∗
           output_is .Stdout "" -∗
@@ -1235,7 +1257,7 @@ theorem llbc_poly_verify_io_universal_oracle_closed {T : Type} [Target T]
     SafeStepsIO (fun s => (Machine.step s).run) TermOk "" ""
       (Machine.new (BasicMem T) prog () .Stdout .Stderr).run :=
   llbc_poly_verify_io_universal_oracle (GF := LLBCGF) bundle hids oracle prog hmono hInit
-    horacle hpolyWf hexact hfn_lt hvt_lt hglob_lt hwide TermPost TermOk hTerm hVerify
+    horacle hpolyWf hexact hOracle hfn_lt hvt_lt hglob_lt hwide TermPost TermOk hTerm hVerify
 
 /-- Open-functor non-I/O universal-oracle polymorphic LLBC adequacy into
     `Machine.TermOkModLeakAndDeadlock`. -/
@@ -1250,6 +1272,7 @@ theorem llbc_poly_verify_universal_oracle {GF : BundledGFunctors}
     (horacle : OracleValid T (traitsStubProgram bundle) { bundle with oracle })
     (hpolyWf : BundlePolyTysWf T prog { bundle with oracle })
     (hexact : ∀ declId, OracleDeclExactNonLegacy T prog { bundle with oracle } declId)
+    (hOracle : OracleNoCycleStubs { bundle with oracle })
     (hfn_lt : prog.functions.entries.length < UInt32.size)
     (hvt_lt : prog.vtables.entries.length < UInt32.size)
     (hglob_lt : 1 + bundle.globals.foldl (fun m g => max m g.id) 0 + prog.globals.entries.length < UInt32.size)
@@ -1261,6 +1284,8 @@ theorem llbc_poly_verify_universal_oracle {GF : BundledGFunctors}
         (pf : PolyFunction) (mainFn : Function),
       pc.bundle = { bundle with oracle } →
       pc.env.prog = prog →
+      (hpc_stdout : pc.env.stdout = .Stdout) →
+      (hpc_stderr : pc.env.stderr = .Stderr) →
       MonoBundleSoundSpec T { bundle with oracle } prog tbl mainId mainName →
       findFun? { bundle with oracle } mainId = .ok pf →
       prog.functions.get mainName = some mainFn →
@@ -1273,6 +1298,8 @@ theorem llbc_poly_verify_universal_oracle {GF : BundledGFunctors}
           ⌜∀ fnName func, prog.functions.get fnName = some func →
             ∃ fnPtr : MrThinPtr, FnPtrDomValid pc.env fnName fnPtr⌝ -∗
           listSep (vtable_init_res T pc.env) prog.vtables.entries -∗
+          ⌜∀ vtName vt, prog.vtables.get vtName = some vt →
+            ∃ vtPtr : ThinPointer (BasicProvenance Unit), VTablePtrDomValid pc.env vtName vtPtr⌝ -∗
           thread_count 1 -∗
           par_lock_count 0 -∗
           |={⊤}=>
@@ -1287,18 +1314,18 @@ theorem llbc_poly_verify_universal_oracle {GF : BundledGFunctors}
       (Machine.new (BasicMem T) prog () .Stdout .Stderr).run :=
   SafeStepsIO.toSafeSteps <|
     llbc_poly_verify_io_universal_oracle (GF := GF) bundle hids oracle prog hmono hInit
-      horacle hpolyWf hexact hfn_lt hvt_lt hglob_lt hwide
+      horacle hpolyWf hexact hOracle hfn_lt hvt_lt hglob_lt hwide
       (fun {_ _ _ _} => TermOkModLeakAndDeadlockPost (GF := GF))
       (fun info _ _ => Machine.TermOkModLeakAndDeadlock info)
       (fun info _ _ => by
         unfold TermOkModLeakAndDeadlockPost
         iintro ⟨_, %h⟩; imodintro; ipureintro; exact h)
-      (fun {Hinv Hmem Hout Hts Hlk} γt pc tbl mainId mainName pf mainFn hbun hpr hsp hpf hget hinst =>
+      (fun {Hinv Hmem Hout Hts Hlk} γt pc tbl mainId mainName pf mainFn hbun hpr hst herr hsp hpf hget hinst =>
         let ⟨mainSpec, H⟩ :=
-          @hVerify Hinv Hmem Hout Hts Hlk γt pc tbl mainId mainName pf mainFn hbun hpr hsp hpf hget hinst
+          @hVerify Hinv Hmem Hout Hts Hlk γt pc tbl mainId mainName pf mainFn hbun hpr hst herr hsp hpf hget hinst
         ⟨mainSpec, by
-          iintro Hpool Hglobs Hfuns Hfn_ptrs Hvts Htc Hlk_cnt _ _
-          iapply H $$ Hpool Hglobs Hfuns Hfn_ptrs Hvts Htc Hlk_cnt⟩)
+          iintro Hpool Hglobs Hfuns Hfn_ptrs Hvts Hvt_ptrs Htc Hlk_cnt _ _
+          iapply H $$ Hpool Hglobs Hfuns Hfn_ptrs Hvts Hvt_ptrs Htc Hlk_cnt⟩)
 
 /-- Closed `LLBCGF` non-I/O universal-oracle polymorphic LLBC adequacy into
     `Machine.TermOkModLeakAndDeadlock`. -/
@@ -1310,6 +1337,7 @@ theorem llbc_poly_verify_universal_oracle_closed {T : Type} [Target T]
     (horacle : OracleValid T (traitsStubProgram bundle) { bundle with oracle })
     (hpolyWf : BundlePolyTysWf T prog { bundle with oracle })
     (hexact : ∀ declId, OracleDeclExactNonLegacy T prog { bundle with oracle } declId)
+    (hOracle : OracleNoCycleStubs { bundle with oracle })
     (hfn_lt : prog.functions.entries.length < UInt32.size)
     (hvt_lt : prog.vtables.entries.length < UInt32.size)
     (hglob_lt : 1 + bundle.globals.foldl (fun m g => max m g.id) 0 + prog.globals.entries.length < UInt32.size)
@@ -1321,6 +1349,8 @@ theorem llbc_poly_verify_universal_oracle_closed {T : Type} [Target T]
         (pf : PolyFunction) (mainFn : Function),
       pc.bundle = { bundle with oracle } →
       pc.env.prog = prog →
+      (hpc_stdout : pc.env.stdout = .Stdout) →
+      (hpc_stderr : pc.env.stderr = .Stderr) →
       MonoBundleSoundSpec T { bundle with oracle } prog tbl mainId mainName →
       findFun? { bundle with oracle } mainId = .ok pf →
       prog.functions.get mainName = some mainFn →
@@ -1333,6 +1363,8 @@ theorem llbc_poly_verify_universal_oracle_closed {T : Type} [Target T]
           ⌜∀ fnName func, prog.functions.get fnName = some func →
             ∃ fnPtr : MrThinPtr, FnPtrDomValid pc.env fnName fnPtr⌝ -∗
           listSep (vtable_init_res T pc.env) prog.vtables.entries -∗
+          ⌜∀ vtName vt, prog.vtables.get vtName = some vt →
+            ∃ vtPtr : ThinPointer (BasicProvenance Unit), VTablePtrDomValid pc.env vtName vtPtr⌝ -∗
           thread_count 1 -∗
           par_lock_count 0 -∗
           |={⊤}=>
@@ -1346,7 +1378,7 @@ theorem llbc_poly_verify_universal_oracle_closed {T : Type} [Target T]
     SafeSteps (fun s => (Machine.step s).run) Machine.TermOkModLeakAndDeadlock
       (Machine.new (BasicMem T) prog () .Stdout .Stderr).run :=
   llbc_poly_verify_universal_oracle (GF := LLBCGF) bundle hids oracle prog hmono hInit
-    horacle hpolyWf hexact hfn_lt hvt_lt hglob_lt hwide hVerify
+    horacle hpolyWf hexact hOracle hfn_lt hvt_lt hglob_lt hwide hVerify
 
 /-- Direct corollary for `monomorphize? T bundle fuel = .ok prog` with `numLC` later credits,
     discharging `MonoBundleSound` and `OracleValid` via `monomorphize?_sound_full` and
@@ -1362,6 +1394,7 @@ theorem llbc_poly_verify_io_monomorphize?_lc {GF : BundledGFunctors}
     (horacle : OracleValid T (traitsStubProgram bundle) bundle)
     (hpolyWf : BundlePolyTysWf T prog bundle)
     (hexact : ∀ declId, OracleDeclExactNonLegacy T prog bundle declId)
+    (hOracle : OracleNoCycleStubs bundle)
     (hfn_lt : prog.functions.entries.length < UInt32.size)
     (hvt_lt : prog.vtables.entries.length < UInt32.size)
     (hglob_lt : 1 + bundle.globals.foldl (fun m g => max m g.id) 0 + prog.globals.entries.length < UInt32.size)
@@ -1381,6 +1414,8 @@ theorem llbc_poly_verify_io_monomorphize?_lc {GF : BundledGFunctors}
         (pf : PolyFunction) (mainFn : Function),
       pc.bundle = bundle →
       pc.env.prog = prog →
+      (hpc_stdout : pc.env.stdout = .Stdout) →
+      (hpc_stderr : pc.env.stderr = .Stderr) →
       MonoBundleSoundSpec T bundle prog tbl mainId mainName →
       findFun? bundle mainId = .ok pf →
       prog.functions.get mainName = some mainFn →
@@ -1393,6 +1428,8 @@ theorem llbc_poly_verify_io_monomorphize?_lc {GF : BundledGFunctors}
           ⌜∀ fnName func, prog.functions.get fnName = some func →
             ∃ fnPtr : MrThinPtr, FnPtrDomValid pc.env fnName fnPtr⌝ -∗
           listSep (vtable_init_res T pc.env) prog.vtables.entries -∗
+          ⌜∀ vtName vt, prog.vtables.get vtName = some vt →
+            ∃ vtPtr : ThinPointer (BasicProvenance Unit), VTablePtrDomValid pc.env vtName vtPtr⌝ -∗
           thread_count 1 -∗
           par_lock_count 0 -∗
           output_is .Stdout "" -∗
@@ -1406,9 +1443,9 @@ theorem llbc_poly_verify_io_monomorphize?_lc {GF : BundledGFunctors}
     SafeStepsIO (fun s => (Machine.step s).run) TermOk "" ""
       (Machine.new (BasicMem T) prog () .Stdout .Stderr).run :=
   llbc_poly_main_verify_io_step_lc (GF := GF) bundle prog hInit
-    (monomorphize?_sound_full hmono hids hfn_lt hvt_lt hglob_lt)
+    (monomorphize?_sound_full hmono hids hOracle hfn_lt hvt_lt hglob_lt)
     (OracleValid.of_monomorphize? hmono horacle)
-    hpolyWf hexact hwide numLC TermPost TermOk hTerm hVerify
+    hpolyWf hexact hOracle hwide numLC TermPost TermOk hTerm hVerify
 
 /-- Direct corollary for `monomorphize? T bundle fuel = .ok prog` (`numLC := 0`, open `GF`). -/
 theorem llbc_poly_verify_io_monomorphize? {GF : BundledGFunctors}
@@ -1422,6 +1459,7 @@ theorem llbc_poly_verify_io_monomorphize? {GF : BundledGFunctors}
     (horacle : OracleValid T (traitsStubProgram bundle) bundle)
     (hpolyWf : BundlePolyTysWf T prog bundle)
     (hexact : ∀ declId, OracleDeclExactNonLegacy T prog bundle declId)
+    (hOracle : OracleNoCycleStubs bundle)
     (hfn_lt : prog.functions.entries.length < UInt32.size)
     (hvt_lt : prog.vtables.entries.length < UInt32.size)
     (hglob_lt : 1 + bundle.globals.foldl (fun m g => max m g.id) 0 + prog.globals.entries.length < UInt32.size)
@@ -1440,6 +1478,8 @@ theorem llbc_poly_verify_io_monomorphize? {GF : BundledGFunctors}
         (pf : PolyFunction) (mainFn : Function),
       pc.bundle = bundle →
       pc.env.prog = prog →
+      (hpc_stdout : pc.env.stdout = .Stdout) →
+      (hpc_stderr : pc.env.stderr = .Stderr) →
       MonoBundleSoundSpec T bundle prog tbl mainId mainName →
       findFun? bundle mainId = .ok pf →
       prog.functions.get mainName = some mainFn →
@@ -1451,6 +1491,8 @@ theorem llbc_poly_verify_io_monomorphize? {GF : BundledGFunctors}
           ⌜∀ fnName func, prog.functions.get fnName = some func →
             ∃ fnPtr : MrThinPtr, FnPtrDomValid pc.env fnName fnPtr⌝ -∗
           listSep (vtable_init_res T pc.env) prog.vtables.entries -∗
+          ⌜∀ vtName vt, prog.vtables.get vtName = some vt →
+            ∃ vtPtr : ThinPointer (BasicProvenance Unit), VTablePtrDomValid pc.env vtName vtPtr⌝ -∗
           thread_count 1 -∗
           par_lock_count 0 -∗
           output_is .Stdout "" -∗
@@ -1464,13 +1506,13 @@ theorem llbc_poly_verify_io_monomorphize? {GF : BundledGFunctors}
     SafeStepsIO (fun s => (Machine.step s).run) TermOk "" ""
       (Machine.new (BasicMem T) prog () .Stdout .Stderr).run :=
   llbc_poly_verify_io_monomorphize?_lc (GF := GF) bundle hids fuel prog hmono hInit
-    horacle hpolyWf hexact hfn_lt hvt_lt hglob_lt hwide 0 TermPost TermOk hTerm
-    (fun {Hinv Hmem Hout Hts Hlk} γt pc tbl mainId mainName pf mainFn hbun hpr hsp hpf hget hinst =>
+    horacle hpolyWf hexact hOracle hfn_lt hvt_lt hglob_lt hwide 0 TermPost TermOk hTerm
+    (fun {Hinv Hmem Hout Hts Hlk} γt pc tbl mainId mainName pf mainFn hbun hpr hst herr hsp hpf hget hinst =>
       let ⟨mainSpec, H⟩ :=
-        @hVerify Hinv Hmem Hout Hts Hlk γt pc tbl mainId mainName pf mainFn hbun hpr hsp hpf hget hinst
+        @hVerify Hinv Hmem Hout Hts Hlk γt pc tbl mainId mainName pf mainFn hbun hpr hst herr hsp hpf hget hinst
       ⟨mainSpec, by
-        iintro _ Hpool Hglobs Hfuns Hfn_ptrs Hvts Htc Hlk_cnt Hout0 Herr0
-        iapply H $$ Hpool Hglobs Hfuns Hfn_ptrs Hvts Htc Hlk_cnt Hout0 Herr0⟩)
+        iintro _ Hpool Hglobs Hfuns Hfn_ptrs Hvts Hvt_ptrs Htc Hlk_cnt Hout0 Herr0
+        iapply H $$ Hpool Hglobs Hfuns Hfn_ptrs Hvts Hvt_ptrs Htc Hlk_cnt Hout0 Herr0⟩)
 
 end UniversalOracleAdequacy
 

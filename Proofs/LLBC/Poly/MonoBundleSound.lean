@@ -650,8 +650,10 @@ private theorem resolveCalleeFull?_mono_noCycleStubs_norm (T : Type) [Target T] 
         obtain ⟨_, _, h⟩ := except_bind_ok h
         split at h <;> try (cases h; done)
         obtain ⟨_, _, h⟩ := except_bind_ok h
-        split at h <;> (try cases h) <;>
-          (obtain ⟨_, _, hret⟩ := except_map_ok h; cases hret)
+        split at h <;> try (cases h; done)
+        split at h
+        · split at h <;> cases h
+        · cases h
       · simp only [hcc, Bool.false_eq_true, ↓reduceIte] at h; cases h
     | Impl implId implTys implConsts implTrs =>
       dsimp only at h
@@ -2328,6 +2330,18 @@ private theorem list_foldl_sub_wf_step {T : Type} [Target T] {bundle : PolyBundl
   let h2 := list_foldl_sub_wf xs f hf init h1.2
   ⟨MonoState.Sub.trans h1.1 h2.1, h2.2⟩
 
+private theorem ite_error_bind_elim {α : Type} {P Q : Prop} [Decidable P] [Decidable Q]
+    {err : Except String Unit} {k : Except String α} {r : α}
+    (h : (if P then (if Q then (err >>= fun _ => k) else k) else k) = .ok r) :
+    k = .ok r := by
+  by_cases hp : P
+  · by_cases hq : Q
+    · simp only [hp, hq, ↓reduceIte] at h
+      obtain ⟨_, _, hk⟩ := except_bind_ok h
+      exact hk
+    · simp only [hp, hq, ↓reduceIte] at h; exact h
+  · simp only [hp, ↓reduceIte] at h; exact h
+
 theorem instantiatePolyFunction?_sound {T : Type} [Target T] {bundle : PolyBundle} {prog : Program}
     {tbl : MonoTables} {pf : PolyFunction} {env : MonoEnv}
     {st st' : MonoState} {fn : Function}
@@ -2343,6 +2357,8 @@ theorem instantiatePolyFunction?_sound {T : Type} [Target T] {bundle : PolyBundl
     (h : instantiatePolyFunction? T bundle pf { funId := pf.id, env } st = .ok (fn, st')) :
     StandardFunInst T bundle prog tbl pf env fn := by
   unfold instantiatePolyFunction? at h; try dsimp only at h
+  have h := ite_error_bind_elim h
+  rw [hsop] at h; dsimp only at h
   obtain ⟨resLocals, hlocFor, h⟩ := except_bind_ok h
   have hlocWf : MonoState.Sub st resLocals.2.2 ∧ MonoState.WfPending T bundle [] resLocals.2.2 :=
     list_forIn_except_inv _ _ resLocals _
@@ -2389,7 +2405,7 @@ theorem instantiatePolyFunction?_sound {T : Type} [Target T] {bundle : PolyBundl
                   · exact ⟨MonoState.Sub.refl s0, hpWf⟩
                 · exact ⟨MonoState.Sub.refl s0, hpWf⟩)
       hlocFor
-  rw [hsop, hcik] at h
+  rw [hcik] at h
   simp (config := { zeta := false }) only [List.isEmpty_nil, Bool.not_true, Bool.or_self,
     Bool.false_eq_true, ↓reduceIte, bind, Except.bind, pure, Except.pure] at h
   try dsimp only at h
@@ -3272,7 +3288,7 @@ private theorem dynTrampoline_tail_wl (T : Type) [Target T] (bundle : PolyBundle
           calling_convention := msig.abi
           blocks := blocksMap
           start := ⟨mkName 0⟩
-          implicit_writes := true
+          implicit_writes := false
         }
         return (fnName, byValRawRecvTy?, { st with
           functions := (st.functions.insert fnName fn).2
@@ -3398,7 +3414,7 @@ private theorem dynTrampoline_tail_wl (T : Type) [Target T] (bundle : PolyBundle
           calling_convention := msig.abi
           blocks := blocksMap
           start := ⟨mkName 0⟩
-          implicit_writes := true
+          implicit_writes := false
         }
         return (fnName, byValRawRecvTy?, { st0 with
           functions := (st0.functions.insert fnName fn).2
@@ -4932,6 +4948,10 @@ private theorem condAddWarning_wl {s0 s1 s1w : MonoState} (c : Bool) (msg : Stri
   · simp only [hc]; exact addWarning_wl_compose msg hd h
   · simp only [hc]; exact h
 
+private theorem except_bind_wl_congr {α β : Type} {P : Prop} {x : Except String α} {k : α → Except String β}
+    {a : α} {r : Except String β} (hx : x = .ok a) (hgoal : P ∧ k a = r) : P ∧ (x >>= k) = r :=
+  ⟨hgoal.1, by rw [hx]; exact hgoal.2⟩
+
 private theorem specialOp_needsDrop_wl (T : Type) [Target T]
     (bundle : PolyBundle) (pfun : PolyFunction) (key : MonoKey) (localsMap : SpecMap LocalName Ty) (sop : String)
     (st st' : MonoState) (fn : Function) (hd : MonoKey × FnName)
@@ -4940,6 +4960,8 @@ private theorem specialOp_needsDrop_wl (T : Type) [Target T]
     WorklistStepInv st st' ∧
     instantiateSpecialOp? T bundle pfun key localsMap sop (withWlHead hd st) = .ok (fn, withWlHead hd st') := by
   unfold instantiateSpecialOp? at h ⊢; dsimp only at h ⊢
+  obtain ⟨_, hchk, h⟩ := except_bind_ok h
+  apply except_bind_wl_congr hchk
   obtain ⟨argTys, hargs, h⟩ := except_bind_ok h
   rw [hargs]; simp only [bind, Except.bind] at h ⊢
   cases hret : localsMap.get { raw := mkName pfun.ret } with
@@ -4948,7 +4970,11 @@ private theorem specialOp_needsDrop_wl (T : Type) [Target T]
     try rw [hret] at h
     dsimp only at h ⊢
     simp only [pure, Except.pure, throw, MonadExcept.throw, throwThe, MonadExceptOf.throw] at h ⊢
-    simp only [hnd, ↓reduceIte] at h ⊢
+    by_cases hisv : (sop == "is_val_statically_known") = true
+    · simp only [hisv, ↓reduceIte] at h ⊢
+      exact wl_ok_pair h rfl (addWarning_wl_compose _ hd ⟨WorklistStepInv.refl st, rfl⟩)
+    have hisvF : (sop == "is_val_statically_known") = false := Bool.eq_false_iff.mpr hisv
+    simp only [hisvF, hnd, Bool.false_eq_true, ↓reduceIte] at h ⊢
     cases hta : key.env.tyArgs.head? with
     | none => (try rw [hta] at h); cases h
     | some tyArg =>
@@ -4982,6 +5008,8 @@ private theorem specialOp_zeroValid_wl (T : Type) [Target T]
     WorklistStepInv st st' ∧
     instantiateSpecialOp? T bundle pfun key localsMap "assert_zero_valid" (withWlHead hd st) = .ok (fn, withWlHead hd st') := by
   unfold instantiateSpecialOp? at h ⊢; dsimp only at h ⊢
+  obtain ⟨_, hchk, h⟩ := except_bind_ok h
+  apply except_bind_wl_congr hchk
   obtain ⟨argTys, hargs, h⟩ := except_bind_ok h
   rw [hargs]; simp only [bind, Except.bind] at h ⊢
   cases hret : localsMap.get { raw := mkName pfun.ret } with
@@ -4990,7 +5018,8 @@ private theorem specialOp_zeroValid_wl (T : Type) [Target T]
     try rw [hret] at h
     dsimp only at h ⊢
     simp only [pure, Except.pure, throw, MonadExcept.throw, throwThe, MonadExceptOf.throw] at h ⊢
-    simp only [hnd, Bool.false_eq_true, ↓reduceIte] at h ⊢
+    rw [hnd] at h ⊢
+    simp only [String.reduceBEq, Bool.false_eq_true, ↓reduceIte] at h ⊢
     cases hta : key.env.tyArgs.head? with
     | none => try rw [hta] at h; dsimp only at h; cases h
     | some tyArg =>
@@ -5015,6 +5044,8 @@ private theorem specialOp_inhabited_wl (T : Type) [Target T]
     WorklistStepInv st st' ∧
     instantiateSpecialOp? T bundle pfun key localsMap "assert_inhabited" (withWlHead hd st) = .ok (fn, withWlHead hd st') := by
   unfold instantiateSpecialOp? at h ⊢; dsimp only at h ⊢
+  obtain ⟨_, hchk, h⟩ := except_bind_ok h
+  apply except_bind_wl_congr hchk
   obtain ⟨argTys, hargs, h⟩ := except_bind_ok h
   rw [hargs]; simp only [bind, Except.bind] at h ⊢
   cases hret : localsMap.get { raw := mkName pfun.ret } with
@@ -5023,7 +5054,8 @@ private theorem specialOp_inhabited_wl (T : Type) [Target T]
     try rw [hret] at h
     dsimp only at h ⊢
     simp only [pure, Except.pure, throw, MonadExcept.throw, throwThe, MonadExceptOf.throw] at h ⊢
-    simp only [hnd, Bool.false_eq_true, ↓reduceIte] at h ⊢
+    rw [hnd] at h ⊢
+    simp only [String.reduceBEq, Bool.false_eq_true, ↓reduceIte] at h ⊢
     cases hta : key.env.tyArgs.head? with
     | none => try rw [hta] at h; dsimp only at h; cases h
     | some tyArg =>
@@ -5043,6 +5075,8 @@ private theorem specialOp_fence_wl (T : Type) [Target T]
     WorklistStepInv st st' ∧
     instantiateSpecialOp? T bundle pfun key localsMap "atomic:fence" (withWlHead hd st) = .ok (fn, withWlHead hd st') := by
   unfold instantiateSpecialOp? at h ⊢; dsimp only at h ⊢
+  obtain ⟨_, hchk, h⟩ := except_bind_ok h
+  apply except_bind_wl_congr hchk
   obtain ⟨argTys, hargs, h⟩ := except_bind_ok h
   rw [hargs]; simp only [bind, Except.bind] at h ⊢
   cases hret : localsMap.get { raw := mkName pfun.ret } with
@@ -5051,7 +5085,8 @@ private theorem specialOp_fence_wl (T : Type) [Target T]
     try rw [hret] at h
     dsimp only at h ⊢
     simp only [pure, Except.pure, throw, MonadExcept.throw, throwThe, MonadExceptOf.throw] at h ⊢
-    simp only [hnd, Bool.false_eq_true, ↓reduceIte] at h ⊢
+    rw [hnd] at h ⊢
+    simp only [String.reduceBEq, Bool.false_eq_true, ↓reduceIte] at h ⊢
     rcases hk : key.env.constArgs with _ | ⟨ord, _ | _⟩
     · try rw [hk] at h; try rw [hk]
       dsimp only at h ⊢
@@ -5065,23 +5100,12 @@ private theorem specialOp_fence_wl (T : Type) [Target T]
     · try rw [hk] at h
       dsimp only at h; cases h
 
-private theorem except_bind_wl_congr {α β : Type} {P : Prop} {x : Except String α} {k : α → Except String β}
-    {a : α} {r : Except String β} (hx : x = .ok a) (hgoal : P ∧ k a = r) : P ∧ (x >>= k) = r :=
-  ⟨hgoal.1, by rw [hx]; exact hgoal.2⟩
-
-private theorem except_not_ptr_bind_ok {α : Type} {ty : Ty} {err : String} {k : Unit → Except String α} {r : α}
-    (h : Except.bind (match ty with | Ty.Ptr _ => Except.error err | _ => Except.ok ()) k = Except.ok r) :
-    (∀ p, ty ≠ Ty.Ptr p) ∧ k () = Except.ok r := by
-  cases ty <;> simp only [Except.bind] at h <;>
-    first | cases h | exact ⟨(fun _ heq => nomatch heq), h⟩
-
-private theorem except_not_ptr_bind_wl {α : Type} {P : Prop} {ty : Ty} {err : String}
-    {k : Unit → Except String α} {r : Except String α}
-    (hnotPtr : ∀ p, ty ≠ Ty.Ptr p) (hgoal : P ∧ k () = r) :
-    P ∧ Except.bind (match ty with | Ty.Ptr _ => Except.error err | _ => Except.ok ()) k = r := by
+private theorem except_not_ptr_bind_ok {α : Type} {ty : Ty} {err : String} {k : Except String α} {r : α}
+    (h : (match ty with | Ty.Ptr _ => Except.error err | _ => k) = Except.ok r) :
+    (∀ p, ty ≠ Ty.Ptr p) ∧ k = Except.ok r := by
   cases ty
-  case Ptr p => exact absurd rfl (hnotPtr p)
-  all_goals exact hgoal
+  case Ptr => cases h
+  all_goals exact ⟨(fun _ heq => nomatch heq), h⟩
 
 private theorem specialOp_load_wl (T : Type) [Target T]
     (bundle : PolyBundle) (pfun : PolyFunction) (key : MonoKey) (localsMap : SpecMap LocalName Ty)
@@ -5091,6 +5115,8 @@ private theorem specialOp_load_wl (T : Type) [Target T]
     WorklistStepInv st st' ∧
     instantiateSpecialOp? T bundle pfun key localsMap "atomic:load" (withWlHead hd st) = .ok (fn, withWlHead hd st') := by
   unfold instantiateSpecialOp? at h ⊢; dsimp (config := { zeta := false }) only at h ⊢
+  obtain ⟨_, hchk, h⟩ := except_bind_ok h
+  apply except_bind_wl_congr hchk
   obtain ⟨argTys, hargs, h⟩ := except_bind_ok h
   apply except_bind_wl_congr hargs
   dsimp only at h ⊢
@@ -5099,7 +5125,8 @@ private theorem specialOp_load_wl (T : Type) [Target T]
   | some retTy =>
     (try rw [hret] at h); (try rw [hret])
     dsimp only at h ⊢
-    simp only [hnd, Bool.false_eq_true, ↓reduceIte] at h ⊢
+    rw [hnd] at h ⊢
+    simp only [String.reduceBEq, Bool.false_eq_true, ↓reduceIte] at h ⊢
     rcases hargsLen : pfun.args with _ | ⟨_, _ | _⟩
     all_goals (
       (try rw [hargsLen] at h)
@@ -5179,6 +5206,8 @@ private theorem specialOp_store_wl (T : Type) [Target T]
     WorklistStepInv st st' ∧
     instantiateSpecialOp? T bundle pfun key localsMap "atomic:store" (withWlHead hd st) = .ok (fn, withWlHead hd st') := by
   unfold instantiateSpecialOp? at h ⊢; dsimp (config := { zeta := false }) only at h ⊢
+  obtain ⟨_, hchk, h⟩ := except_bind_ok h
+  apply except_bind_wl_congr hchk
   obtain ⟨argTys, hargs, h⟩ := except_bind_ok h
   apply except_bind_wl_congr hargs
   dsimp only at h ⊢
@@ -5187,7 +5216,8 @@ private theorem specialOp_store_wl (T : Type) [Target T]
   | some retTy =>
     (try rw [hret] at h); (try rw [hret])
     dsimp only at h ⊢
-    simp only [hnd, Bool.false_eq_true, ↓reduceIte] at h ⊢
+    rw [hnd] at h ⊢
+    simp only [String.reduceBEq, Bool.false_eq_true, ↓reduceIte] at h ⊢
     rcases hargsLen : pfun.args with _ | ⟨_, _ | ⟨_, _ | _⟩⟩
     all_goals (
       (try rw [hargsLen] at h)
@@ -5265,6 +5295,109 @@ private theorem specialOp_store_wl (T : Type) [Target T]
       · simp only [throw, MonadExcept.throw, throwThe, MonadExceptOf.throw] at h; cases h
     · simp only [throw, MonadExcept.throw, throwThe, MonadExceptOf.throw] at h; cases h
 
+local macro "prove_atomic_rmw_wl" T:term "," pfun:term "," key:term "," localsMap:term "," st:term "," hd:term : tactic => `(tactic| (
+  intro hnd h
+  unfold instantiateSpecialOp? at h ⊢; dsimp (config := { zeta := false }) only at h ⊢
+  obtain ⟨_, hchk, h⟩ := except_bind_ok h
+  apply except_bind_wl_congr hchk
+  obtain ⟨argTys, hargs, h⟩ := except_bind_ok h
+  apply except_bind_wl_congr hargs
+  dsimp only at h ⊢
+  cases hret : ($localsMap).get { raw := mkName ($pfun).ret } with
+  | none => rw [hret] at h; cases h
+  | some retTy =>
+    (try rw [hret] at h); (try rw [hret])
+    dsimp only at h ⊢
+    rw [hnd] at h ⊢
+    simp only [String.reduceBEq, Bool.false_eq_true, ↓reduceIte] at h ⊢
+    rcases hargsLen : ($pfun).args with _ | ⟨_, _ | ⟨_, _ | _⟩⟩
+    all_goals (
+      (try rw [hargsLen] at h)
+      (try rw [hargsLen])
+      (try simp only [List.map_nil, List.map_cons] at h ⊢)
+      (try dsimp only at h ⊢))
+    · simp only [throw, MonadExcept.throw, throwThe, MonadExceptOf.throw] at h; cases h
+    · simp only [throw, MonadExcept.throw, throwThe, MonadExceptOf.throw] at h; cases h
+    · rcases hat : argTys with _ | ⟨_, _ | ⟨valTy, _ | _⟩⟩
+      all_goals ((try rw [hat] at h); (try dsimp only at h ⊢))
+      · simp only [throw, MonadExcept.throw, throwThe, MonadExceptOf.throw] at h; cases h
+      · simp only [throw, MonadExcept.throw, throwThe, MonadExceptOf.throw] at h; cases h
+      · rcases hk : ($key).env.constArgs with _ | ⟨ord, _ | _⟩
+        all_goals (
+          (try rw [hk] at h)
+          (try rw [hk])
+          (try simp only [bind, Except.bind, pure, Except.pure, throw, MonadExcept.throw, throwThe, MonadExceptOf.throw] at h ⊢)
+          (try dsimp only at h ⊢))
+        · obtain ⟨hnotPtr, hBody⟩ := except_not_ptr_bind_ok h
+          cases valTy with
+          | Int ity =>
+            cases hsz : checkAtomicSize? $T _ _ with
+            | error _ => rw [hsz] at hBody; cases hBody
+            | ok _ =>
+              (try rw [hsz] at hBody); (try rw [hsz]); dsimp only at hBody ⊢
+              by_cases hne : (retTy != Ty.Int ity) = true
+              · simp only [hne, ↓reduceIte] at hBody; cases hBody
+              · simp only [hne, Bool.false_eq_true, ↓reduceIte] at hBody ⊢
+                cases retTy
+                case Ptr p => exact absurd rfl (hnotPtr p)
+                all_goals exact wl_ok_pair hBody rfl (addWarning_wl_compose _ $hd ⟨WorklistStepInv.refl $st, rfl⟩)
+          | _ => all_goals cases hBody
+        · by_cases hord : (!(0 ≤ ord && ord ≤ 4)) = true
+          · simp only [hord, ↓reduceIte] at h; cases h
+          · simp only [hord, Bool.false_eq_true, ↓reduceIte] at h ⊢
+            by_cases hweak : (ord != 4) = true
+            · simp only [hweak, ↓reduceIte] at h ⊢
+              obtain ⟨hnotPtr, hBody⟩ := except_not_ptr_bind_ok h
+              cases valTy with
+              | Int ity =>
+                cases hsz : checkAtomicSize? $T _ _ with
+                | error _ => rw [hsz] at hBody; cases hBody
+                | ok _ =>
+                  (try rw [hsz] at hBody); (try rw [hsz]); dsimp only at hBody ⊢
+                  by_cases hne : (retTy != Ty.Int ity) = true
+                  · simp only [hne, ↓reduceIte] at hBody; cases hBody
+                  · simp only [hne, Bool.false_eq_true, ↓reduceIte] at hBody ⊢
+                    cases retTy
+                    case Ptr p => exact absurd rfl (hnotPtr p)
+                    all_goals exact wl_ok_pair hBody rfl (addWarning_wl_compose _ $hd (addWarning_wl_compose _ $hd ⟨WorklistStepInv.refl $st, rfl⟩))
+              | _ => all_goals cases hBody
+            · simp only [hweak, Bool.false_eq_true, ↓reduceIte] at h ⊢
+              obtain ⟨hnotPtr, hBody⟩ := except_not_ptr_bind_ok h
+              cases valTy with
+              | Int ity =>
+                cases hsz : checkAtomicSize? $T _ _ with
+                | error _ => rw [hsz] at hBody; cases hBody
+                | ok _ =>
+                  (try rw [hsz] at hBody); (try rw [hsz]); dsimp only at hBody ⊢
+                  by_cases hne : (retTy != Ty.Int ity) = true
+                  · simp only [hne, ↓reduceIte] at hBody; cases hBody
+                  · simp only [hne, Bool.false_eq_true, ↓reduceIte] at hBody ⊢
+                    cases retTy
+                    case Ptr p => exact absurd rfl (hnotPtr p)
+                    all_goals exact wl_ok_pair hBody rfl (addWarning_wl_compose _ $hd ⟨WorklistStepInv.refl $st, rfl⟩)
+              | _ => all_goals cases hBody
+        · cases h
+      · simp only [throw, MonadExcept.throw, throwThe, MonadExceptOf.throw] at h; cases h
+    · simp only [throw, MonadExcept.throw, throwThe, MonadExceptOf.throw] at h; cases h))
+
+private theorem specialOp_xadd_single_wl (T : Type) [Target T]
+    (bundle : PolyBundle) (pfun : PolyFunction) (key : MonoKey) (localsMap : SpecMap LocalName Ty)
+    (st st' : MonoState) (fn : Function) (hd : MonoKey × FnName)
+    (hnd : (("atomic:xadd" : String) == "needs_drop" || ("atomic:xadd" : String).startsWith "needs_drop:") = false)
+    (h : instantiateSpecialOp? T bundle pfun key localsMap "atomic:xadd" st = .ok (fn, st')) :
+    WorklistStepInv st st' ∧
+    instantiateSpecialOp? T bundle pfun key localsMap "atomic:xadd" (withWlHead hd st) = .ok (fn, withWlHead hd st') := by
+  revert hnd h; prove_atomic_rmw_wl T, pfun, key, localsMap, st, hd
+
+private theorem specialOp_xsub_single_wl (T : Type) [Target T]
+    (bundle : PolyBundle) (pfun : PolyFunction) (key : MonoKey) (localsMap : SpecMap LocalName Ty)
+    (st st' : MonoState) (fn : Function) (hd : MonoKey × FnName)
+    (hnd : (("atomic:xsub" : String) == "needs_drop" || ("atomic:xsub" : String).startsWith "needs_drop:") = false)
+    (h : instantiateSpecialOp? T bundle pfun key localsMap "atomic:xsub" st = .ok (fn, st')) :
+    WorklistStepInv st st' ∧
+    instantiateSpecialOp? T bundle pfun key localsMap "atomic:xsub" (withWlHead hd st) = .ok (fn, withWlHead hd st') := by
+  revert hnd h; prove_atomic_rmw_wl T, pfun, key, localsMap, st, hd
+
 private theorem specialOp_xadd_wl (T : Type) [Target T]
     (bundle : PolyBundle) (pfun : PolyFunction) (key : MonoKey) (localsMap : SpecMap LocalName Ty) (sop : String)
     (hsop : sop = "atomic:xadd" ∨ sop = "atomic:xsub")
@@ -5273,83 +5406,45 @@ private theorem specialOp_xadd_wl (T : Type) [Target T]
     (h : instantiateSpecialOp? T bundle pfun key localsMap sop st = .ok (fn, st')) :
     WorklistStepInv st st' ∧
     instantiateSpecialOp? T bundle pfun key localsMap sop (withWlHead hd st) = .ok (fn, withWlHead hd st') := by
-  rcases hsop with rfl | rfl <;> (
-    unfold instantiateSpecialOp? at h ⊢; dsimp (config := { zeta := false }) only at h ⊢
-    obtain ⟨argTys, hargs, h⟩ := except_bind_ok h
-    apply except_bind_wl_congr hargs
-    dsimp only at h ⊢
-    cases hret : localsMap.get { raw := mkName pfun.ret } with
-    | none => rw [hret] at h; cases h
-    | some retTy =>
-      (try rw [hret] at h); (try rw [hret])
-      dsimp only at h ⊢
-      simp only [hnd, Bool.false_eq_true, ↓reduceIte] at h ⊢
-      rcases hargsLen : pfun.args with _ | ⟨_, _ | ⟨_, _ | _⟩⟩
-      all_goals (
-        (try rw [hargsLen] at h)
-        (try rw [hargsLen])
-        (try simp only [List.map_nil, List.map_cons] at h ⊢)
-        (try dsimp only at h ⊢))
-      · simp only [throw, MonadExcept.throw, throwThe, MonadExceptOf.throw] at h; cases h
-      · simp only [throw, MonadExcept.throw, throwThe, MonadExceptOf.throw] at h; cases h
-      · rcases hat : argTys with _ | ⟨_, _ | ⟨valTy, _ | _⟩⟩
-        all_goals ((try rw [hat] at h); (try dsimp only at h ⊢))
-        · simp only [throw, MonadExcept.throw, throwThe, MonadExceptOf.throw] at h; cases h
-        · simp only [throw, MonadExcept.throw, throwThe, MonadExceptOf.throw] at h; cases h
-        · rcases hk : key.env.constArgs with _ | ⟨ord, _ | _⟩
-          all_goals (
-            (try rw [hk] at h)
-            (try rw [hk])
-            (try simp only [bind, Except.bind, pure, Except.pure, throw, MonadExcept.throw, throwThe, MonadExceptOf.throw] at h ⊢)
-            (try dsimp only at h ⊢))
-          · obtain ⟨hnotPtr, h⟩ := except_not_ptr_bind_ok h
-            apply except_not_ptr_bind_wl hnotPtr
-            cases valTy with
-            | Int _ =>
-              cases hsz : checkAtomicSize? T _ _ with
-              | error _ => rw [hsz] at h; cases h
-              | ok _ =>
-                (try rw [hsz] at h); (try rw [hsz]); dsimp only at h ⊢
-                by_cases hne : (_ != _) = true
-                · simp only [hne, ↓reduceIte] at h; cases h
-                · simp only [hne, Bool.false_eq_true, ↓reduceIte] at h ⊢
-                  exact wl_ok_pair h rfl (addWarning_wl_compose _ hd ⟨WorklistStepInv.refl st, rfl⟩)
-            | _ => all_goals cases h
-          · by_cases hord : (!(0 ≤ ord && ord ≤ 4)) = true
-            · simp only [hord, ↓reduceIte] at h; cases h
-            · simp only [hord, Bool.false_eq_true, ↓reduceIte] at h ⊢
-              by_cases hweak : (ord != 4) = true
-              · simp only [hweak, ↓reduceIte] at h ⊢
-                obtain ⟨hnotPtr, h⟩ := except_not_ptr_bind_ok h
-                apply except_not_ptr_bind_wl hnotPtr
-                cases valTy with
-                | Int _ =>
-                  cases hsz : checkAtomicSize? T _ _ with
-                  | error _ => rw [hsz] at h; cases h
-                  | ok _ =>
-                    (try rw [hsz] at h); (try rw [hsz]); dsimp only at h ⊢
-                    by_cases hne : (_ != _) = true
-                    · simp only [hne, ↓reduceIte] at h; cases h
-                    · simp only [hne, Bool.false_eq_true, ↓reduceIte] at h ⊢
-                      exact wl_ok_pair h rfl (addWarning_wl_compose _ hd (addWarning_wl_compose _ hd ⟨WorklistStepInv.refl st, rfl⟩))
-                | _ => all_goals cases h
-              · simp only [hweak, Bool.false_eq_true, ↓reduceIte] at h ⊢
-                obtain ⟨hnotPtr, h⟩ := except_not_ptr_bind_ok h
-                apply except_not_ptr_bind_wl hnotPtr
-                cases valTy with
-                | Int _ =>
-                  cases hsz : checkAtomicSize? T _ _ with
-                  | error _ => rw [hsz] at h; cases h
-                  | ok _ =>
-                    (try rw [hsz] at h); (try rw [hsz]); dsimp only at h ⊢
-                    by_cases hne : (_ != _) = true
-                    · simp only [hne, ↓reduceIte] at h; cases h
-                    · simp only [hne, Bool.false_eq_true, ↓reduceIte] at h ⊢
-                      exact wl_ok_pair h rfl (addWarning_wl_compose _ hd ⟨WorklistStepInv.refl st, rfl⟩)
-                | _ => all_goals cases h
-          · cases h
-        · simp only [throw, MonadExcept.throw, throwThe, MonadExceptOf.throw] at h; cases h
-      · simp only [throw, MonadExcept.throw, throwThe, MonadExceptOf.throw] at h; cases h)
+  rcases hsop with rfl | rfl
+  · exact specialOp_xadd_single_wl T bundle pfun key localsMap st st' fn hd hnd h
+  · exact specialOp_xsub_single_wl T bundle pfun key localsMap st st' fn hd hnd h
+
+private theorem specialOp_xchg_single_wl (T : Type) [Target T]
+    (bundle : PolyBundle) (pfun : PolyFunction) (key : MonoKey) (localsMap : SpecMap LocalName Ty)
+    (st st' : MonoState) (fn : Function) (hd : MonoKey × FnName)
+    (hnd : (("atomic:xchg" : String) == "needs_drop" || ("atomic:xchg" : String).startsWith "needs_drop:") = false)
+    (h : instantiateSpecialOp? T bundle pfun key localsMap "atomic:xchg" st = .ok (fn, st')) :
+    WorklistStepInv st st' ∧
+    instantiateSpecialOp? T bundle pfun key localsMap "atomic:xchg" (withWlHead hd st) = .ok (fn, withWlHead hd st') := by
+  revert hnd h; prove_atomic_rmw_wl T, pfun, key, localsMap, st, hd
+
+private theorem specialOp_or_single_wl (T : Type) [Target T]
+    (bundle : PolyBundle) (pfun : PolyFunction) (key : MonoKey) (localsMap : SpecMap LocalName Ty)
+    (st st' : MonoState) (fn : Function) (hd : MonoKey × FnName)
+    (hnd : (("atomic:or" : String) == "needs_drop" || ("atomic:or" : String).startsWith "needs_drop:") = false)
+    (h : instantiateSpecialOp? T bundle pfun key localsMap "atomic:or" st = .ok (fn, st')) :
+    WorklistStepInv st st' ∧
+    instantiateSpecialOp? T bundle pfun key localsMap "atomic:or" (withWlHead hd st) = .ok (fn, withWlHead hd st') := by
+  revert hnd h; prove_atomic_rmw_wl T, pfun, key, localsMap, st, hd
+
+private theorem specialOp_and_single_wl (T : Type) [Target T]
+    (bundle : PolyBundle) (pfun : PolyFunction) (key : MonoKey) (localsMap : SpecMap LocalName Ty)
+    (st st' : MonoState) (fn : Function) (hd : MonoKey × FnName)
+    (hnd : (("atomic:and" : String) == "needs_drop" || ("atomic:and" : String).startsWith "needs_drop:") = false)
+    (h : instantiateSpecialOp? T bundle pfun key localsMap "atomic:and" st = .ok (fn, st')) :
+    WorklistStepInv st st' ∧
+    instantiateSpecialOp? T bundle pfun key localsMap "atomic:and" (withWlHead hd st) = .ok (fn, withWlHead hd st') := by
+  revert hnd h; prove_atomic_rmw_wl T, pfun, key, localsMap, st, hd
+
+private theorem specialOp_xor_single_wl (T : Type) [Target T]
+    (bundle : PolyBundle) (pfun : PolyFunction) (key : MonoKey) (localsMap : SpecMap LocalName Ty)
+    (st st' : MonoState) (fn : Function) (hd : MonoKey × FnName)
+    (hnd : (("atomic:xor" : String) == "needs_drop" || ("atomic:xor" : String).startsWith "needs_drop:") = false)
+    (h : instantiateSpecialOp? T bundle pfun key localsMap "atomic:xor" st = .ok (fn, st')) :
+    WorklistStepInv st st' ∧
+    instantiateSpecialOp? T bundle pfun key localsMap "atomic:xor" (withWlHead hd st) = .ok (fn, withWlHead hd st') := by
+  revert hnd h; prove_atomic_rmw_wl T, pfun, key, localsMap, st, hd
 
 private theorem specialOp_xchg_wl (T : Type) [Target T]
     (bundle : PolyBundle) (pfun : PolyFunction) (key : MonoKey) (localsMap : SpecMap LocalName Ty) (sop : String)
@@ -5359,83 +5454,11 @@ private theorem specialOp_xchg_wl (T : Type) [Target T]
     (h : instantiateSpecialOp? T bundle pfun key localsMap sop st = .ok (fn, st')) :
     WorklistStepInv st st' ∧
     instantiateSpecialOp? T bundle pfun key localsMap sop (withWlHead hd st) = .ok (fn, withWlHead hd st') := by
-  rcases hsop with rfl | rfl | rfl | rfl <;> (
-    unfold instantiateSpecialOp? at h ⊢; dsimp (config := { zeta := false }) only at h ⊢
-    obtain ⟨argTys, hargs, h⟩ := except_bind_ok h
-    apply except_bind_wl_congr hargs
-    dsimp only at h ⊢
-    cases hret : localsMap.get { raw := mkName pfun.ret } with
-    | none => rw [hret] at h; cases h
-    | some retTy =>
-      (try rw [hret] at h); (try rw [hret])
-      dsimp only at h ⊢
-      simp only [hnd, Bool.false_eq_true, ↓reduceIte] at h ⊢
-      rcases hargsLen : pfun.args with _ | ⟨_, _ | ⟨_, _ | _⟩⟩
-      all_goals (
-        (try rw [hargsLen] at h)
-        (try rw [hargsLen])
-        (try simp only [List.map_nil, List.map_cons] at h ⊢)
-        (try dsimp only at h ⊢))
-      · simp only [throw, MonadExcept.throw, throwThe, MonadExceptOf.throw] at h; cases h
-      · simp only [throw, MonadExcept.throw, throwThe, MonadExceptOf.throw] at h; cases h
-      · rcases hat : argTys with _ | ⟨_, _ | ⟨valTy, _ | _⟩⟩
-        all_goals ((try rw [hat] at h); (try dsimp only at h ⊢))
-        · simp only [throw, MonadExcept.throw, throwThe, MonadExceptOf.throw] at h; cases h
-        · simp only [throw, MonadExcept.throw, throwThe, MonadExceptOf.throw] at h; cases h
-        · rcases hk : key.env.constArgs with _ | ⟨ord, _ | _⟩
-          all_goals (
-            (try rw [hk] at h)
-            (try rw [hk])
-            (try simp only [bind, Except.bind, pure, Except.pure, throw, MonadExcept.throw, throwThe, MonadExceptOf.throw] at h ⊢)
-            (try dsimp only at h ⊢))
-          · obtain ⟨hnotPtr, h⟩ := except_not_ptr_bind_ok h
-            apply except_not_ptr_bind_wl hnotPtr
-            cases valTy with
-            | Int _ =>
-              cases hsz : checkAtomicSize? T _ _ with
-              | error _ => rw [hsz] at h; cases h
-              | ok _ =>
-                (try rw [hsz] at h); (try rw [hsz]); dsimp only at h ⊢
-                by_cases hne : (_ != _) = true
-                · simp only [hne, ↓reduceIte] at h; cases h
-                · simp only [hne, Bool.false_eq_true, ↓reduceIte] at h ⊢
-                  exact wl_ok_pair h rfl (addWarning_wl_compose _ hd ⟨WorklistStepInv.refl st, rfl⟩)
-            | _ => all_goals cases h
-          · by_cases hord : (!(0 ≤ ord && ord ≤ 4)) = true
-            · simp only [hord, ↓reduceIte] at h; cases h
-            · simp only [hord, Bool.false_eq_true, ↓reduceIte] at h ⊢
-              by_cases hweak : (ord != 4) = true
-              · simp only [hweak, ↓reduceIte] at h ⊢
-                obtain ⟨hnotPtr, h⟩ := except_not_ptr_bind_ok h
-                apply except_not_ptr_bind_wl hnotPtr
-                cases valTy with
-                | Int _ =>
-                  cases hsz : checkAtomicSize? T _ _ with
-                  | error _ => rw [hsz] at h; cases h
-                  | ok _ =>
-                    (try rw [hsz] at h); (try rw [hsz]); dsimp only at h ⊢
-                    by_cases hne : (_ != _) = true
-                    · simp only [hne, ↓reduceIte] at h; cases h
-                    · simp only [hne, Bool.false_eq_true, ↓reduceIte] at h ⊢
-                      exact wl_ok_pair h rfl (addWarning_wl_compose _ hd (addWarning_wl_compose _ hd ⟨WorklistStepInv.refl st, rfl⟩))
-                | _ => all_goals cases h
-              · simp only [hweak, Bool.false_eq_true, ↓reduceIte] at h ⊢
-                obtain ⟨hnotPtr, h⟩ := except_not_ptr_bind_ok h
-                apply except_not_ptr_bind_wl hnotPtr
-                cases valTy with
-                | Int _ =>
-                  cases hsz : checkAtomicSize? T _ _ with
-                  | error _ => rw [hsz] at h; cases h
-                  | ok _ =>
-                    (try rw [hsz] at h); (try rw [hsz]); dsimp only at h ⊢
-                    by_cases hne : (_ != _) = true
-                    · simp only [hne, ↓reduceIte] at h; cases h
-                    · simp only [hne, Bool.false_eq_true, ↓reduceIte] at h ⊢
-                      exact wl_ok_pair h rfl (addWarning_wl_compose _ hd ⟨WorklistStepInv.refl st, rfl⟩)
-                | _ => all_goals cases h
-          · cases h
-        · simp only [throw, MonadExcept.throw, throwThe, MonadExceptOf.throw] at h; cases h
-      · simp only [throw, MonadExcept.throw, throwThe, MonadExceptOf.throw] at h; cases h)
+  rcases hsop with rfl | rfl | rfl | rfl
+  · exact specialOp_xchg_single_wl T bundle pfun key localsMap st st' fn hd hnd h
+  · exact specialOp_or_single_wl T bundle pfun key localsMap st st' fn hd hnd h
+  · exact specialOp_and_single_wl T bundle pfun key localsMap st st' fn hd hnd h
+  · exact specialOp_xor_single_wl T bundle pfun key localsMap st st' fn hd hnd h
 
 private theorem specialOp_cxchg_wl (T : Type) [Target T]
     (bundle : PolyBundle) (pfun : PolyFunction) (key : MonoKey) (localsMap : SpecMap LocalName Ty) (sop : String)
@@ -5447,6 +5470,8 @@ private theorem specialOp_cxchg_wl (T : Type) [Target T]
     instantiateSpecialOp? T bundle pfun key localsMap sop (withWlHead hd st) = .ok (fn, withWlHead hd st') := by
   rcases hsop with rfl | rfl <;> (
     unfold instantiateSpecialOp? at h ⊢; dsimp (config := { zeta := false }) only at h ⊢
+    obtain ⟨_, hchk, h⟩ := except_bind_ok h
+    apply except_bind_wl_congr hchk
     obtain ⟨argTys, hargs, h⟩ := except_bind_ok h
     apply except_bind_wl_congr hargs
     dsimp only at h ⊢
@@ -5455,7 +5480,8 @@ private theorem specialOp_cxchg_wl (T : Type) [Target T]
     | some retTy =>
       (try rw [hret] at h); (try rw [hret])
       dsimp only at h ⊢
-      simp only [hnd, Bool.false_eq_true, ↓reduceIte] at h ⊢
+      rw [hnd] at h ⊢
+      simp only [String.reduceBEq, Bool.false_eq_true, ↓reduceIte] at h ⊢
       (try simp only [String.reduceBEq, Bool.false_eq_true, ↓reduceIte] at h ⊢)
       rcases hargsLen : pfun.args with _ | ⟨_, _ | ⟨_, _ | ⟨_, _ | _⟩⟩⟩
       all_goals (
@@ -5483,7 +5509,9 @@ private theorem specialOp_cxchg_wl (T : Type) [Target T]
               | error _ => rw [hsz] at h; cases h
               | ok _ =>
                 (try rw [hsz] at h); (try rw [hsz]); dsimp only at h ⊢
-                exact wl_ok_pair h rfl (condAddWarning_wl _ _ hd ⟨WorklistStepInv.refl st, rfl⟩)
+                first
+                  | exact wl_ok_pair h rfl ⟨WorklistStepInv.refl st, rfl⟩
+                  | exact wl_ok_pair h rfl (addWarning_wl_compose _ hd ⟨WorklistStepInv.refl st, rfl⟩)
             | _ => all_goals cases h
           · cases h
           · by_cases hord : (!(0 ≤ succ && succ ≤ 4) || !(fail == 0 || fail == 2 || fail == 4)) = true
@@ -5497,8 +5525,9 @@ private theorem specialOp_cxchg_wl (T : Type) [Target T]
                   | error _ => rw [hsz] at h; cases h
                   | ok _ =>
                     (try rw [hsz] at h); (try rw [hsz]); dsimp only at h ⊢
-                    exact wl_ok_pair h rfl
-                      (condAddWarning_wl _ _ hd (addWarning_wl_compose _ hd ⟨WorklistStepInv.refl st, rfl⟩))
+                    first
+                      | exact wl_ok_pair h rfl (addWarning_wl_compose _ hd ⟨WorklistStepInv.refl st, rfl⟩)
+                      | exact wl_ok_pair h rfl (addWarning_wl_compose _ hd (addWarning_wl_compose _ hd ⟨WorklistStepInv.refl st, rfl⟩))
                 | _ => all_goals cases h
               · simp only [hweak, Bool.false_eq_true, ↓reduceIte] at h ⊢
                 cases valTy with
@@ -5507,12 +5536,36 @@ private theorem specialOp_cxchg_wl (T : Type) [Target T]
                   | error _ => rw [hsz] at h; cases h
                   | ok _ =>
                     (try rw [hsz] at h); (try rw [hsz]); dsimp only at h ⊢
-                    exact wl_ok_pair h rfl
-                      (condAddWarning_wl _ _ hd ⟨WorklistStepInv.refl st, rfl⟩)
+                    first
+                      | exact wl_ok_pair h rfl ⟨WorklistStepInv.refl st, rfl⟩
+                      | exact wl_ok_pair h rfl (addWarning_wl_compose _ hd ⟨WorklistStepInv.refl st, rfl⟩)
                 | _ => all_goals cases h
           · cases h
         · simp only [throw, MonadExcept.throw, throwThe, MonadExceptOf.throw] at h; cases h
       · simp only [throw, MonadExcept.throw, throwThe, MonadExceptOf.throw] at h; cases h)
+
+private theorem ite_false_eq_true {α : Type} {a b : α} :
+    (if (false = true) then a else b) = b := by
+  simp
+
+private theorem specialOp_isValStaticallyKnown_wl (T : Type) [Target T]
+    (bundle : PolyBundle) (pfun : PolyFunction) (key : MonoKey) (localsMap : SpecMap LocalName Ty)
+    (st st' : MonoState) (fn : Function) (hd : MonoKey × FnName)
+    (h : instantiateSpecialOp? T bundle pfun key localsMap "is_val_statically_known" st = .ok (fn, st')) :
+    WorklistStepInv st st' ∧
+    instantiateSpecialOp? T bundle pfun key localsMap "is_val_statically_known" (withWlHead hd st) = .ok (fn, withWlHead hd st') := by
+  unfold instantiateSpecialOp? at h ⊢; dsimp only at h ⊢
+  obtain ⟨_, hchk, h⟩ := except_bind_ok h
+  apply except_bind_wl_congr hchk
+  obtain ⟨argTys, hargs, h⟩ := except_bind_ok h
+  rw [hargs]; simp only [bind, Except.bind] at h ⊢
+  cases hret : localsMap.get { raw := mkName pfun.ret } with
+  | none => rw [hret] at h; simp only [throw, MonadExcept.throw, throwThe, MonadExceptOf.throw] at h; cases h
+  | some retTy =>
+    try rw [hret] at h
+    dsimp only at h ⊢
+    simp only [pure, Except.pure, String.reduceBEq, ↓reduceIte] at h ⊢
+    exact wl_ok_pair h rfl (addWarning_wl_compose _ hd ⟨WorklistStepInv.refl st, rfl⟩)
 
 private theorem instantiateSpecialOp?_worklist_step (T : Type) [Target T]
     (bundle : PolyBundle) (pfun : PolyFunction) (key : MonoKey) (localsMap : SpecMap LocalName Ty) (sop : String)
@@ -5520,47 +5573,53 @@ private theorem instantiateSpecialOp?_worklist_step (T : Type) [Target T]
     (h : instantiateSpecialOp? T bundle pfun key localsMap sop st = .ok (fn, st')) :
     WorklistStepInv st st' ∧
     instantiateSpecialOp? T bundle pfun key localsMap sop (withWlHead hd st) = .ok (fn, withWlHead hd st') := by
-  by_cases hnd : (sop == "needs_drop" || sop.startsWith "needs_drop:") = true
-  · exact specialOp_needsDrop_wl T bundle pfun key localsMap sop st st' fn hd hnd h
-  · have hndF : (sop == "needs_drop" || sop.startsWith "needs_drop:") = false := Bool.eq_false_iff.mpr hnd
-    by_cases hs1 : sop = "assert_zero_valid"
-    · subst hs1; exact specialOp_zeroValid_wl T bundle pfun key localsMap st st' fn hd hndF h
-    · by_cases hs2 : sop = "assert_inhabited"
-      · subst hs2; exact specialOp_inhabited_wl T bundle pfun key localsMap st st' fn hd hndF h
-      · by_cases hs3 : sop = "atomic:fence"
-        · subst hs3; exact specialOp_fence_wl T bundle pfun key localsMap st st' fn hd hndF h
-        · by_cases hs4 : sop = "atomic:load"
-          · subst hs4; exact specialOp_load_wl T bundle pfun key localsMap st st' fn hd hndF h
-          · by_cases hs5 : sop = "atomic:store"
-            · subst hs5; exact specialOp_store_wl T bundle pfun key localsMap st st' fn hd hndF h
-            · by_cases hs6 : sop = "atomic:xadd" ∨ sop = "atomic:xsub"
-              · exact specialOp_xadd_wl T bundle pfun key localsMap sop hs6 st st' fn hd hndF h
-              · by_cases hs7 : sop = "atomic:xchg" ∨ sop = "atomic:or" ∨ sop = "atomic:and" ∨ sop = "atomic:xor"
-                · exact specialOp_xchg_wl T bundle pfun key localsMap sop hs7 st st' fn hd hndF h
-                · by_cases hs8 : sop = "atomic:cxchg" ∨ sop = "atomic:cxchgweak"
-                  · exact specialOp_cxchg_wl T bundle pfun key localsMap sop hs8 st st' fn hd hndF h
-                  · unfold instantiateSpecialOp? at h; dsimp only at h
-                    obtain ⟨argTys, hargs, h⟩ := except_bind_ok h
-                    cases hret : localsMap.get { raw := mkName pfun.ret } with
-                    | none => rw [hret] at h; cases h
-                    | some retTy =>
-                      rw [hret] at h; dsimp only at h
-                      simp only [hndF, Bool.false_eq_true, ↓reduceIte] at h
-                      split at h <;> first
-                        | cases h
-                        | exact absurd rfl hs1
-                        | exact absurd rfl hs2
-                        | exact absurd rfl hs3
-                        | exact absurd rfl hs4
-                        | exact absurd rfl hs5
-                        | exact absurd (Or.inl rfl) hs6
-                        | exact absurd (Or.inr rfl) hs6
-                        | exact absurd (Or.inl rfl) hs7
-                        | exact absurd (Or.inr (Or.inl rfl)) hs7
-                        | exact absurd (Or.inr (Or.inr (Or.inl rfl))) hs7
-                        | exact absurd (Or.inr (Or.inr (Or.inr rfl))) hs7
-                        | exact absurd (Or.inl rfl) hs8
-                        | exact absurd (Or.inr rfl) hs8
+  by_cases hs0 : sop = "is_val_statically_known"
+  · subst hs0; exact specialOp_isValStaticallyKnown_wl T bundle pfun key localsMap st st' fn hd h
+  · have hisvF : (sop == "is_val_statically_known") = false :=
+      Bool.eq_false_iff.mpr (fun hbeq => hs0 (beq_iff_eq.mp hbeq))
+    by_cases hnd : (sop == "needs_drop" || sop.startsWith "needs_drop:") = true
+    · exact specialOp_needsDrop_wl T bundle pfun key localsMap sop st st' fn hd hnd h
+    · have hndF : (sop == "needs_drop" || sop.startsWith "needs_drop:") = false := Bool.eq_false_iff.mpr hnd
+      by_cases hs1 : sop = "assert_zero_valid"
+      · subst hs1; exact specialOp_zeroValid_wl T bundle pfun key localsMap st st' fn hd hndF h
+      · by_cases hs2 : sop = "assert_inhabited"
+        · subst hs2; exact specialOp_inhabited_wl T bundle pfun key localsMap st st' fn hd hndF h
+        · by_cases hs3 : sop = "atomic:fence"
+          · subst hs3; exact specialOp_fence_wl T bundle pfun key localsMap st st' fn hd hndF h
+          · by_cases hs4 : sop = "atomic:load"
+            · subst hs4; exact specialOp_load_wl T bundle pfun key localsMap st st' fn hd hndF h
+            · by_cases hs5 : sop = "atomic:store"
+              · subst hs5; exact specialOp_store_wl T bundle pfun key localsMap st st' fn hd hndF h
+              · by_cases hs6 : sop = "atomic:xadd" ∨ sop = "atomic:xsub"
+                · exact specialOp_xadd_wl T bundle pfun key localsMap sop hs6 st st' fn hd hndF h
+                · by_cases hs7 : sop = "atomic:xchg" ∨ sop = "atomic:or" ∨ sop = "atomic:and" ∨ sop = "atomic:xor"
+                  · exact specialOp_xchg_wl T bundle pfun key localsMap sop hs7 st st' fn hd hndF h
+                  · by_cases hs8 : sop = "atomic:cxchg" ∨ sop = "atomic:cxchgweak"
+                    · exact specialOp_cxchg_wl T bundle pfun key localsMap sop hs8 st st' fn hd hndF h
+                    · unfold instantiateSpecialOp? at h; dsimp only at h
+                      obtain ⟨_, _, h⟩ := except_bind_ok h
+                      obtain ⟨argTys, hargs, h⟩ := except_bind_ok h
+                      cases hret : localsMap.get { raw := mkName pfun.ret } with
+                      | none => rw [hret] at h; cases h
+                      | some retTy =>
+                        rw [hret] at h; dsimp only at h
+                        rw [hisvF, ite_false_eq_true, hndF, ite_false_eq_true] at h
+                        split at h <;> first
+                          | cases h
+                          | exact absurd rfl hs0
+                          | exact absurd rfl hs1
+                          | exact absurd rfl hs2
+                          | exact absurd rfl hs3
+                          | exact absurd rfl hs4
+                          | exact absurd rfl hs5
+                          | exact absurd (Or.inl rfl) hs6
+                          | exact absurd (Or.inr rfl) hs6
+                          | exact absurd (Or.inl rfl) hs7
+                          | exact absurd (Or.inr (Or.inl rfl)) hs7
+                          | exact absurd (Or.inr (Or.inr (Or.inl rfl))) hs7
+                          | exact absurd (Or.inr (Or.inr (Or.inr rfl))) hs7
+                          | exact absurd (Or.inl rfl) hs8
+                          | exact absurd (Or.inr rfl) hs8
 
 private theorem constInitCache_tail_wl (key : MonoKey) (sz : Size) (al : Align)
     (st st' : MonoState) (r1 r2 r3 : GlobalName) (hd : MonoKey × FnName)
@@ -5826,6 +5885,22 @@ private theorem poly_promoted_locals_wl (T : Type) [Target T] (bundle : PolyBund
         | _ => simp only [throw, MonadExcept.throw, throwThe, MonadExceptOf.throw] at hstp; cases hstp)
     st0 st1 [] subs hprom
 
+private theorem ite_error_bind_wl {α : Type} {W : Prop} {P Q : Prop} [Decidable P] [Decidable Q]
+    {err : Except String Unit} {k1 k2 : Except String α} {r1 r2 : α}
+    (h : (if P then (if Q then (err >>= fun _ => k1) else k1) else k1) = .ok r1)
+    (hk : k1 = .ok r1 → W ∧ k2 = .ok r2) :
+    W ∧ (if P then (if Q then (err >>= fun _ => k2) else k2) else k2) = .ok r2 := by
+  by_cases hp : P
+  · by_cases hq : Q
+    · simp only [hp, hq, ↓reduceIte] at h ⊢
+      obtain ⟨u, hu, hk1⟩ := except_bind_ok h
+      have hres := hk hk1
+      refine ⟨hres.1, ?_⟩
+      change (err >>= fun _ => k2) = .ok r2
+      rw [hu]; exact hres.2
+    · simp only [hp, hq, ↓reduceIte] at h ⊢; exact hk h
+  · simp only [hp, ↓reduceIte] at h ⊢; exact hk h
+
 private theorem instantiatePolyFunction?_normal_no_cg_no_nr_wl (T : Type) [Target T]
     (bundle : PolyBundle) (pfun : PolyFunction) (key : MonoKey)
     (hsp : pfun.specialOp? = none)
@@ -5838,12 +5913,13 @@ private theorem instantiatePolyFunction?_normal_no_cg_no_nr_wl (T : Type) [Targe
     WorklistStepInv st st' ∧
     instantiatePolyFunction? T bundle pfun key (withWlHead hd st) = .ok (fn, withWlHead hd st') := by
   unfold instantiatePolyFunction? at h ⊢; dsimp only at h ⊢
+  refine ite_error_bind_wl h fun h => ?_
+  rw [hsp] at h ⊢; dsimp only at h ⊢
   obtain ⟨⟨localsMap, localTrees, stMid⟩, hloc, h⟩ := except_bind_ok h
   have hlocW := prove_poly_locals_wl pfun, hd, hloc
   first | rw [hlocW.2] | erw [hlocW.2]
   simp only [bind, Except.bind] at h ⊢
   refine And.imp (WorklistStepInv.trans hlocW.1) id ?_
-  rw [hsp] at h ⊢; dsimp only at h ⊢
   simp only [hconst, hne, Bool.false_eq_true, ↓reduceIte] at h ⊢
   try simp only [hcg, Bool.false_eq_true, ↓reduceIte, pure, Except.pure, Bool.false_or] at h ⊢
   try simp only [hnr, Bool.false_eq_true, ↓reduceIte] at h ⊢
@@ -5864,12 +5940,13 @@ private theorem instantiatePolyFunction?_normal_no_cg_nr_wl (T : Type) [Target T
     WorklistStepInv st st' ∧
     instantiatePolyFunction? T bundle pfun key (withWlHead hd st) = .ok (fn, withWlHead hd st') := by
   unfold instantiatePolyFunction? at h ⊢; dsimp only at h ⊢
+  refine ite_error_bind_wl h fun h => ?_
+  rw [hsp] at h ⊢; dsimp only at h ⊢
   obtain ⟨⟨localsMap, localTrees, stMid⟩, hloc, h⟩ := except_bind_ok h
   have hlocW := prove_poly_locals_wl pfun, hd, hloc
   first | rw [hlocW.2] | erw [hlocW.2]
   simp only [bind, Except.bind] at h ⊢
   refine And.imp (WorklistStepInv.trans hlocW.1) id ?_
-  rw [hsp] at h ⊢; dsimp only at h ⊢
   simp only [hconst, hne, Bool.false_eq_true, ↓reduceIte] at h ⊢
   try simp only [hcg, Bool.false_eq_true, ↓reduceIte, pure, Except.pure, Bool.false_or] at h ⊢
   try simp only [hnr, ↓reduceIte] at h ⊢
@@ -5887,12 +5964,13 @@ private theorem instantiatePolyFunction?_normal_cg_wl (T : Type) [Target T]
     WorklistStepInv st st' ∧
     instantiatePolyFunction? T bundle pfun key (withWlHead hd st) = .ok (fn, withWlHead hd st') := by
   unfold instantiatePolyFunction? at h ⊢; dsimp only at h ⊢
+  refine ite_error_bind_wl h fun h => ?_
+  rw [hsp] at h ⊢; dsimp only at h ⊢
   obtain ⟨⟨localsMap, localTrees, stMid⟩, hloc, h⟩ := except_bind_ok h
   have hlocW := prove_poly_locals_wl pfun, hd, hloc
   first | rw [hlocW.2] | erw [hlocW.2]
   simp only [bind, Except.bind] at h ⊢
   refine And.imp (WorklistStepInv.trans hlocW.1) id ?_
-  rw [hsp] at h ⊢; dsimp only at h ⊢
   simp only [hconst, hne, Bool.false_eq_true, ↓reduceIte] at h ⊢
   try simp only [hcg, ↓reduceIte] at h ⊢
   obtain ⟨cyclicGraph?, hcgOk, h'⟩ := except_bind_ok h
@@ -5913,12 +5991,13 @@ private theorem instantiatePolyFunction?_promoted_no_cg_no_nr_wl (T : Type) [Tar
     WorklistStepInv st st' ∧
     instantiatePolyFunction? T bundle pfun key (withWlHead hd st) = .ok (fn, withWlHead hd st') := by
   unfold instantiatePolyFunction? at h ⊢; dsimp only at h ⊢
+  refine ite_error_bind_wl h fun h => ?_
+  rw [hsp] at h ⊢; dsimp only at h ⊢
   obtain ⟨⟨localsMap, localTrees, stMid⟩, hloc, h⟩ := except_bind_ok h
   have hlocW := prove_poly_locals_wl pfun, hd, hloc
   first | rw [hlocW.2] | erw [hlocW.2]
   simp only [bind, Except.bind] at h ⊢
   refine And.imp (WorklistStepInv.trans hlocW.1) id ?_
-  rw [hsp] at h ⊢; dsimp only at h ⊢
   simp only [hconst, hne, Bool.false_eq_true, ↓reduceIte] at h ⊢
   obtain ⟨⟨cur1, promotedSubs⟩, hprom, h⟩ := except_bind_ok h
   have hpromW := poly_promoted_locals_wl T bundle pfun key.env stMid cur1 promotedSubs hd hprom
@@ -5944,12 +6023,13 @@ private theorem instantiatePolyFunction?_promoted_no_cg_nr_wl (T : Type) [Target
     WorklistStepInv st st' ∧
     instantiatePolyFunction? T bundle pfun key (withWlHead hd st) = .ok (fn, withWlHead hd st') := by
   unfold instantiatePolyFunction? at h ⊢; dsimp only at h ⊢
+  refine ite_error_bind_wl h fun h => ?_
+  rw [hsp] at h ⊢; dsimp only at h ⊢
   obtain ⟨⟨localsMap, localTrees, stMid⟩, hloc, h⟩ := except_bind_ok h
   have hlocW := prove_poly_locals_wl pfun, hd, hloc
   first | rw [hlocW.2] | erw [hlocW.2]
   simp only [bind, Except.bind] at h ⊢
   refine And.imp (WorklistStepInv.trans hlocW.1) id ?_
-  rw [hsp] at h ⊢; dsimp only at h ⊢
   simp only [hconst, hne, Bool.false_eq_true, ↓reduceIte] at h ⊢
   obtain ⟨⟨cur1, promotedSubs⟩, hprom, h⟩ := except_bind_ok h
   have hpromW := poly_promoted_locals_wl T bundle pfun key.env stMid cur1 promotedSubs hd hprom
@@ -5972,12 +6052,13 @@ private theorem instantiatePolyFunction?_promoted_cg_wl (T : Type) [Target T]
     WorklistStepInv st st' ∧
     instantiatePolyFunction? T bundle pfun key (withWlHead hd st) = .ok (fn, withWlHead hd st') := by
   unfold instantiatePolyFunction? at h ⊢; dsimp only at h ⊢
+  refine ite_error_bind_wl h fun h => ?_
+  rw [hsp] at h ⊢; dsimp only at h ⊢
   obtain ⟨⟨localsMap, localTrees, stMid⟩, hloc, h⟩ := except_bind_ok h
   have hlocW := prove_poly_locals_wl pfun, hd, hloc
   first | rw [hlocW.2] | erw [hlocW.2]
   simp only [bind, Except.bind] at h ⊢
   refine And.imp (WorklistStepInv.trans hlocW.1) id ?_
-  rw [hsp] at h ⊢; dsimp only at h ⊢
   simp only [hconst, hne, Bool.false_eq_true, ↓reduceIte] at h ⊢
   obtain ⟨⟨cur1, promotedSubs⟩, hprom, h⟩ := except_bind_ok h
   have hpromW := poly_promoted_locals_wl T bundle pfun key.env stMid cur1 promotedSubs hd hprom
@@ -6000,12 +6081,13 @@ private theorem instantiatePolyFunction?_constInit_wl (T : Type) [Target T]
     WorklistStepInv st st' ∧
     instantiatePolyFunction? T bundle pfun key (withWlHead hd st) = .ok (fn, withWlHead hd st') := by
   unfold instantiatePolyFunction? at h ⊢; dsimp only at h ⊢
+  refine ite_error_bind_wl h fun h => ?_
+  rw [hsp] at h ⊢; dsimp only at h ⊢
   obtain ⟨⟨localsMap, localTrees, stMid⟩, hloc, h⟩ := except_bind_ok h
   have hlocW := prove_poly_locals_wl pfun, hd, hloc
   first | rw [hlocW.2] | erw [hlocW.2]
   simp only [bind, Except.bind] at h ⊢
   refine And.imp (WorklistStepInv.trans hlocW.1) id ?_
-  rw [hsp] at h ⊢; dsimp only at h ⊢
   simp only [hconst, ↓reduceIte] at h ⊢
   cases hret : localsMap.get { raw := mkName pfun.ret } with
   | none => rw [hret] at h; simp only [throw, MonadExcept.throw, throwThe, MonadExceptOf.throw] at h; cases h
@@ -6067,12 +6149,15 @@ theorem instantiateFunction?_worklist_step (T : Type) [Target T] (bundle : PolyB
   cases hsp : pfun.specialOp? with
   | some sop =>
     unfold instantiatePolyFunction? at h ⊢; dsimp only at h ⊢
+    refine ite_error_bind_wl h fun h => ?_
+    rw [hsp] at h ⊢; dsimp only at h ⊢
+    obtain ⟨_, hchk, h⟩ := except_bind_ok h
+    apply except_bind_wl_congr hchk
     obtain ⟨⟨localsMap, localTrees, stMid⟩, hloc, h⟩ := except_bind_ok h
     have hlocW := prove_poly_locals_wl pfun, hd, hloc
     first | rw [hlocW.2] | erw [hlocW.2]
     simp only [bind, Except.bind] at h ⊢
     refine And.imp (WorklistStepInv.trans hlocW.1) id ?_
-    rw [hsp] at h ⊢; dsimp only at h ⊢
     exact instantiateSpecialOp?_worklist_step T bundle pfun key localsMap sop stMid st' fn hd h
   | none =>
     cases hconst : (pfun.constInitKind == ConstInitKind.ConstOrPromoted && !key.inStaticInit)

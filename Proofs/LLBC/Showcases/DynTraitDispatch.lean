@@ -1,4 +1,5 @@
 import Proofs.LLBC.Adequacy
+import Proofs.LLBC.ImportedAdequacy
 import Proofs.LLBC.Reorg
 
 /-!
@@ -8,25 +9,30 @@ End-to-end validation of LLBC polymorphism, trait clauses, associated-type coher
 and `dyn Trait` vtable dispatch over MiniRust:
 
 1. **Part 1 — Trait-Bounded Generic Function & Associated-Type Coherence**:
-   - Concrete polymorphic bundle `polyTraitBundle` with trait `MyTrait` (method `get`,
+   - Hand-constructed polymorphic bundle `polyTraitBundle` with trait `MyTrait` (method `get`,
      associated type `Out`), `impl MyTrait for u32`, and generic `call_method<T: MyTrait>(x: &T) -> u32`.
    - Generic `PolyFnSpec` (`callMethodPolySpec`) parameterized over ANY `κ : InstCtx` carrying a
      `TraitClauseSpec` (including `assocSem` coherence via `TraitClauseSpec.assocSem_coherent`),
-     verified ONCE via `LAllPolyAndUnsafeSpecs_loeb` and `lcfg_call_poly_trait_static_uninit`.
-   - Concrete instantiation at `semTyInterp_int` via `buildCalleeInstCtx` +
-     `LAllPolyAndUnsafeSpecs_lookup_poly` + ownership transport
-     (`buildCalleeInstCtx_shrValPlace_transport_of_noAlias`) without re-verifying the generic body.
+     verified over the `u32`-instantiated `polyTraitTbl` via `LAllPolyAndUnsafeSpecs_loeb_split`,
+     `lcfg_call_poly_trait_static_uninit`, and `lcfg_call_poly_trait_static_live`.
+   - Concrete instantiation at `u32` (`evalPolyTySem`) via `buildCalleeInstCtx`,
+     `LAllPolyAndUnsafeSpecs_lookup_poly`, `callMethod_shrValPlace_transport_u32`
+     (`buildCalleeInstCtx_shrValPlace_transport_of_noAlias`), and `polyMain_call_callMethod_u32_step`
+     (`lcfg_call_poly_direct_uninit`) through the polymorphic `PolyFnSpec`/`shrValPlace` interface.
 2. **Part 2 — `dyn Trait` VTable Dispatch & By-Value `dyn` Wrapping (`R12-M3`)**:
-   - Concrete MiniRust `Program` `dynDispatchProg` with trait `MyTrait`, implementation
-     `impl_fn(self_ptr: *const (), arg: u32) -> u32`, vtable `vt0`, dispatcher
-     `dyn_dispatch(d: &dyn MyTrait, arg: u32) -> u32` using `GetMetadata`, `VTableMethodLookup`,
+   - Hand-constructed MiniRust `Program` `dynDispatchProg` with trait `MyTrait`, implementation
+     `impl_fn(self: *const ()) -> u32`, vtable `vt0`, dispatcher
+     `dyn_dispatch(d: &dyn MyTrait) -> u32` using `GetMetadata`, `VTableMethodLookup`,
      `GetThinPointer`, and `CallCoreWP.lcfg_call_dyn_vtable_of_vtableFromPtr`, plus `main`
      constructing the wide pointer (`ConstructWidePointer`), checking `res == 42`, printing `"42\n"`,
      and exiting cleanly.
-   - Demonstration of `CallWP.lcfg_call_poly_dyn_byval` on a `TermInst.callDynByVal` step.
-3. **Part 3 — Closed End-to-End `SafeStepsIO` Adequacy Theorem**:
-   - `dynDispatchProg_safe_io` connecting `dynDispatchProg` to `LLBC.Adequacy.llbc_par_verify_io_step`
-     with zero extra axioms (`[propext, Classical.choice, Quot.sound]`).
+   - Demonstration of `CallWP.lcfg_call_poly_dyn_byval_uninit` on a `TermInst.callDynByVal` step
+     against `dtDynByValProg` (populated with concrete `dtDynByValVTable` and non-vacuity witness).
+3. **Part 3 — Closed End-to-End `SafeStepsIO` & Raw Trace Adequacy Theorems**:
+   - `dynDispatchProg_safe_io` (via `LLBC.llbc_par_verify_io_step`) and closed Iris-free
+     `dynDispatchProg_no_ub_panic_abort` (via `LLBC.llbc_verified_program_no_ub_panic_abort_x86_64`),
+     proving partial correctness under `BasicMem X86_64` with strictly standard axioms
+     `[propext, Classical.choice, Quot.sound]`.
 -/
 
 local stepindex Nat
@@ -48,18 +54,6 @@ def dtSz4 : Size := Size.fromBytesConst 4
 def dtAl4 : Align := ⟨2⟩
 
 def dtTraitName : TraitName := ⟨mkName 0⟩
-def dtMethod0Name : TraitMethodName := ⟨mkName 0⟩
-
-def dtDynPointee : PointeeInfo := {
-  layout := .TraitObject dtTraitName
-  inhabited := true
-  unsafe_cells := .TraitObject
-  freeze := true
-  unpin := true
-}
-
-def dtDynRefPtrTy : PtrType := .Ref .Immutable dtDynPointee
-def dtDynRefTy : MiniRust.Ty := .Ptr dtDynRefPtrTy
 def dtU32RefPointee : PointeeInfo := (intResolvedTy dtU32Int dtAl4).pointee
 def dtU32RefPtrTy : PtrType := .Ref .Immutable dtU32RefPointee
 
@@ -340,9 +334,15 @@ def polyTraitTbl : MonoTables where
   synthVtOf _ _ := none
   builtinVtOf _ _ _ := none
   dropShim _ _ _ := none
-  dynTrampoline _ _ _ _ _ := none
+  vtableMethodShim _ _ _ _ _ := none
+  dynTrampoline _ _ _ _ _ _ := none
   superGetter _ _ := none
   staticGetter _ _ := none
+  builtinCopyClone _ _ := none
+  staticInitAddr _ _ := none
+  staticInitLock := none
+  constInitCache _ _ := none
+  staticInitData _ := none
   globalOfId _ := none
 
 theorem polyTraitProg_initOk : polyTraitProg.InitOk X86_64 = true := by
@@ -362,18 +362,21 @@ theorem polyTrait_bundlePolyTysWf :
     simp only [polyTraitBundle, List.mem_cons, List.not_mem_nil, _root_.or_false] at hit
     rcases hit with h | h | h | h | h | h | h | h <;> cases h
     decide
-  dyn_trait_wf tid _ _ _ hdyn := by
-    simp only [polyTraitBundle, List.mem_cons, List.not_mem_nil, _root_.or_false] at hdyn
+  dyn_trait_wf tid assocs isFreeze isUnpin {assocTraitArgs} hdyn := by
+    change PolyTyDef.DynTrait tid assocs isFreeze isUnpin assocTraitArgs ∈ [
+      .TypeVar 0 0, .Int dtU32Int, .Ref .Immutable 0, .TraitType 0 0 [] [] [],
+      .Ref .Immutable 1, .DynTrait 0 [] true true, .Ref .Immutable 5, .FnDef] at hdyn
+    simp only [List.mem_cons, List.not_mem_nil, _root_.or_false] at hdyn
     rcases hdyn with h | h | h | h | h | h | h | h <;> cases h
     have htr : polyTraitProg.traits.containsKey ⟨mkName 0⟩ = true := by cbv
     exact htr
+  vtable_ptr_wf tid hvt := by
+    simp only [polyTraitBundle, List.mem_cons, List.not_mem_nil, _root_.or_false] at hvt
+    rcases hvt with h | h | h | h | h | h | h | h <;> cases h
   adt_vtable_wf adt _ hadt := by simp [polyTraitBundle] at hadt
   pattern_wf base pat hpat := by
     simp only [polyTraitBundle, List.mem_cons, List.not_mem_nil, _root_.or_false] at hpat
     rcases hpat with h | h | h | h | h | h | h | h <;> cases h
-  array_wf elem count harr := by
-    simp only [polyTraitBundle, List.mem_cons, List.not_mem_nil, _root_.or_false] at harr
-    rcases harr with h | h | h | h | h | h | h | h <;> cases h
 
 theorem polyTrait_oracleExact :
     ∀ declId, OracleDeclExactNonLegacy X86_64 polyTraitProg polyTraitBundle declId :=
@@ -410,7 +413,7 @@ private theorem findTraitImpl?_succ (n : Nat) :
       .error s!"missing PolyTraitImpl {n + 1}" := rfl
 
 private theorem getPolyTy?_0 : getPolyTy? polyTraitBundle 0 = .ok (.TypeVar 0 0) := rfl
-private theorem getPolyTy?_1 : getPolyTy? polyTraitBundle 1 = .ok (.Int dtU32Int) := rfl
+theorem getPolyTy?_1 : getPolyTy? polyTraitBundle 1 = .ok (.Int dtU32Int) := rfl
 private theorem getPolyTy?_2 : getPolyTy? polyTraitBundle 2 = .ok (.Ref .Immutable 0) := rfl
 private theorem getPolyTy?_3 : getPolyTy? polyTraitBundle 3 = .ok (.TraitType 0 0 [] [] []) := rfl
 private theorem getPolyTy?_4 : getPolyTy? polyTraitBundle 4 = .ok (.Ref .Immutable 1) := rfl
@@ -435,15 +438,40 @@ private theorem resolveTraitRef?_polyTraitBundle_step (env : MonoEnv) (id m : Na
     simp only [bind, Except.bind, List.forIn_nil, Pure.pure, Except.pure]
   | 2 =>
     unfold MiniRust.Poly.resolveTraitRef?
-    rw [getTraitRefDef?_2]; rfl
+    rw [getTraitRefDef?_2]
+    dsimp only [bind, Except.bind, Pure.pure, Except.pure, List.forIn_nil]
+    rw [List.drop_nil]
+    have hk : ∀ k, MiniRust.Poly.evalPolyTraitArgKey? X86_64 polyTraitBundle env [] [] (k + 1) = some ([], []) := by
+      intro k
+      unfold MiniRust.Poly.evalPolyTraitArgKey?
+      rfl
+    rw [hk m, hk 0]
   | n + 3 =>
     unfold MiniRust.Poly.resolveTraitRef?
     rw [getTraitRefDef?_ge3 n]
     rfl
 
-private theorem resolvePoly?_3_step (env : MonoEnv) (allowPo : Bool) (m : Nat) :
-    MiniRust.Poly.resolvePoly? X86_64 polyTraitBundle env 3 allowPo (m + 4) =
-      MiniRust.Poly.resolvePoly? X86_64 polyTraitBundle env 3 allowPo 4 := by
+private theorem resolvePoly?_0_step (env : MonoEnv) (allowPo : Bool) (m : Nat) (nst nnt : Bool) :
+    MiniRust.Poly.resolvePoly? X86_64 polyTraitBundle env 0 allowPo (m + 1) nst nnt =
+      MiniRust.Poly.resolvePoly? X86_64 polyTraitBundle env 0 allowPo 1 nst nnt := by
+  unfold MiniRust.Poly.resolvePoly?; rw [getPolyTy?_0]; rfl
+
+private theorem resolvePoly?_1_step (env : MonoEnv) (allowPo : Bool) (m : Nat) (nst nnt : Bool) :
+    MiniRust.Poly.resolvePoly? X86_64 polyTraitBundle env 1 allowPo (m + 1) nst nnt =
+      MiniRust.Poly.resolvePoly? X86_64 polyTraitBundle env 1 allowPo 1 nst nnt := by
+  unfold MiniRust.Poly.resolvePoly?; rw [getPolyTy?_1]; rfl
+
+private theorem resolvePoly?_5_step (env : MonoEnv) (allowPo : Bool) (m : Nat) (nst nnt : Bool) :
+    MiniRust.Poly.resolvePoly? X86_64 polyTraitBundle env 5 allowPo (m + 1) nst nnt =
+      MiniRust.Poly.resolvePoly? X86_64 polyTraitBundle env 5 allowPo 1 nst nnt := by
+  unfold MiniRust.Poly.resolvePoly?; rw [getPolyTy?_5]
+  dsimp only [bind, Except.bind, Pure.pure, Except.pure]
+  simp only [List.forIn_nil]
+  rfl
+
+private theorem resolvePoly?_3_step (env : MonoEnv) (allowPo : Bool) (m : Nat) (nst nnt : Bool) :
+    MiniRust.Poly.resolvePoly? X86_64 polyTraitBundle env 3 allowPo (m + 4) nst nnt =
+      MiniRust.Poly.resolvePoly? X86_64 polyTraitBundle env 3 allowPo 4 nst nnt := by
   unfold MiniRust.Poly.resolvePoly?
   rw [getPolyTy?_3]
   dsimp only [bind, Except.bind]
@@ -458,59 +486,45 @@ private theorem resolvePoly?_3_step (env : MonoEnv) (allowPo : Bool) (m : Nat) :
       | zero =>
         dsimp only [bind, Except.bind]
         rw [findTraitImpl?_0]
-        dsimp only [bind, Except.bind, List.find?, resolveConstsAndTraits,
-          List.mapM, List.forIn_nil, Pure.pure, Except.pure]
+        dsimp only [bind, Except.bind, List.find?, List.forIn_nil, Pure.pure, Except.pure]
         rw [show ((0 : Nat) == 0) = true from rfl]
         dsimp only
-        unfold MiniRust.Poly.resolvePoly?
-        rw [getPolyTy?_1]
-        rfl
+        rw [resolvePoly?_1_step _ allowPo (m + 2) nst nnt, resolvePoly?_1_step _ allowPo 2 nst nnt]
       | succ n =>
         dsimp only [bind, Except.bind]
         rw [findTraitImpl?_succ n]
-    | Builtin _ _ | Dyn _ _ _ _ | NoopDestruct => rfl
+    | Builtin _ _ _ | Dyn _ _ _ _ _ _ _ _ _ | NoopDestruct | UnknownDestruct | UnsupportedDynAssocBound _ => rfl
 
-private theorem resolvePoly?_polyTraitBundle_step (env : MonoEnv) (allowPo : Bool) (id m : Nat) :
-    MiniRust.Poly.resolvePoly? X86_64 polyTraitBundle env id allowPo (m + 5) =
-      MiniRust.Poly.resolvePoly? X86_64 polyTraitBundle env id allowPo 5 := by
-  have hpo : ∀ pid k, pid ∈ [0, 1, 5] →
-      MiniRust.Poly.resolvePointee? X86_64 polyTraitBundle env pid (k + 2) =
-        MiniRust.Poly.resolvePointee? X86_64 polyTraitBundle env pid 2 := by
-    intro pid k hpid
-    unfold MiniRust.Poly.resolvePointee?
-    rcases List.mem_cons.mp hpid with rfl | hpid
-    · unfold MiniRust.Poly.resolvePoly?; rw [getPolyTy?_0]; rfl
-    · rcases List.mem_cons.mp hpid with rfl | hpid
-      · unfold MiniRust.Poly.resolvePoly?; rw [getPolyTy?_1]; rfl
-      · rcases List.mem_singleton.mp hpid with rfl
-        unfold MiniRust.Poly.resolvePoly?; rw [getPolyTy?_5]; rfl
+private theorem resolvePoly?_polyTraitBundle_step (env : MonoEnv) (allowPo : Bool) (id m : Nat) (nst nnt : Bool) :
+    MiniRust.Poly.resolvePoly? X86_64 polyTraitBundle env id allowPo (m + 5) nst nnt =
+      MiniRust.Poly.resolvePoly? X86_64 polyTraitBundle env id allowPo 5 nst nnt := by
   match id with
-  | 0 => unfold MiniRust.Poly.resolvePoly?; rw [getPolyTy?_0]; rfl
-  | 1 => unfold MiniRust.Poly.resolvePoly?; rw [getPolyTy?_1]; rfl
+  | 0 => exact (resolvePoly?_0_step env allowPo (m + 4) nst nnt).trans (resolvePoly?_0_step env allowPo 4 nst nnt).symm
+  | 1 => exact (resolvePoly?_1_step env allowPo (m + 4) nst nnt).trans (resolvePoly?_1_step env allowPo 4 nst nnt).symm
   | 2 =>
     unfold MiniRust.Poly.resolvePoly?; rw [getPolyTy?_2]
     dsimp only [bind, Except.bind]
-    rw [hpo 0 (m + 2) (by simp)]; rfl
-  | 3 => exact (resolvePoly?_3_step env allowPo (m + 1)).trans (resolvePoly?_3_step env allowPo 1).symm
+    rw [resolvePoly?_0_step env true (m + 3) false false, resolvePoly?_0_step env true 3 false false]
+  | 3 => exact (resolvePoly?_3_step env allowPo (m + 1) nst nnt).trans (resolvePoly?_3_step env allowPo 1 nst nnt).symm
   | 4 =>
     unfold MiniRust.Poly.resolvePoly?; rw [getPolyTy?_4]
     dsimp only [bind, Except.bind]
-    rw [hpo 1 (m + 2) (by simp)]; rfl
-  | 5 => unfold MiniRust.Poly.resolvePoly?; rw [getPolyTy?_5]; rfl
+    rw [resolvePoly?_1_step env true (m + 3) false false, resolvePoly?_1_step env true 3 false false]
+  | 5 => exact (resolvePoly?_5_step env allowPo (m + 4) nst nnt).trans (resolvePoly?_5_step env allowPo 4 nst nnt).symm
   | 6 =>
     unfold MiniRust.Poly.resolvePoly?; rw [getPolyTy?_6]
     dsimp only [bind, Except.bind]
-    rw [hpo 5 (m + 2) (by simp)]; rfl
+    rw [resolvePoly?_5_step env true (m + 3) false false, resolvePoly?_5_step env true 3 false false]
   | 7 => unfold MiniRust.Poly.resolvePoly?; rw [getPolyTy?_7]; rfl
   | n + 8 => unfold MiniRust.Poly.resolvePoly?; rw [getPolyTy?_ge8 n]; rfl
 
 theorem polyTrait_bundleFuelStable :
     BundleFuelStable X86_64 polyTraitBundle := by
-  intro env id allowPo fuel r hge hres
+  intro env id allowPo fuel needSelfTrees needNicheTree r hge hres
   obtain ⟨m, rfl⟩ : ∃ m, fuel = m + 5 := ⟨fuel - 5, by omega⟩
   rw [show m + 5 + 1 = (m + 1) + 5 from by omega,
-    resolvePoly?_polyTraitBundle_step env allowPo id (m + 1),
-    ← resolvePoly?_polyTraitBundle_step env allowPo id m]
+    resolvePoly?_polyTraitBundle_step env allowPo id (m + 1) needSelfTrees needNicheTree,
+    ← resolvePoly?_polyTraitBundle_step env allowPo id m needSelfTrees needNicheTree]
   exact hres
 
 end PolyTraitBundle
@@ -535,11 +549,13 @@ theorem dtU32RefPointee_wf (prog : Program) :
 
 theorem dtU32Resolved_wf (prog : Program) :
     LLBC.Poly.ResolvedTyWf X86_64 prog dtU32Resolved := by
-  refine ⟨dtU32Ty_wf prog, rfl, dtU32RefPointee_wf prog⟩
+  refine ⟨dtU32Ty_wf prog, rfl, dtU32RefPointee_wf prog, ?_⟩
+  simp [dtU32Resolved, intResolvedTy, LLBC.Poly.DynAssocListAll]
 
 theorem dtU32RefPtrTy_wf (prog : Program) :
     (Ty.Ptr dtU32RefPtrTy).Wf X86_64 prog := by
   unfold Ty.Wf Ty.checkWf dtU32RefPtrTy PtrType.checkWf
+  dsimp only
   rw [dtU32RefPointee_wf prog]
   rfl
 
@@ -547,51 +563,26 @@ theorem dtImpl0Ref_wf :
     LLBC.Poly.ResolvedTraitRefWf X86_64 polyTraitProg (.Impl 0 [] [] []) := by
   simp [LLBC.Poly.ResolvedTraitRefWf, LLBC.Poly.ResolvedTraitRefAll]
 
-theorem polyTrait_prog_functions_eq :
-    ∀ {fnName func}, polyTraitProg.functions.get fnName = some func →
-      (fnName = ⟨mkName 0⟩ ∧ func = dtPolyMainMonoFn) ∨
-      (fnName = ⟨mkName 1⟩ ∧ func = dtCallMethodU32MonoFn) ∨
-      (fnName = ⟨mkName 2⟩ ∧ func = dtImplGetU32MonoFn) ∨
-      (fnName = ⟨mkName 3⟩ ∧ func = makeStartFunction ⟨mkName 0⟩) := by
-  intro fnName func hget
-  unfold SpecMap.get at hget
-  dsimp only [polyTraitProg, List.find?] at hget
-  cases h0 : (compare (⟨mkName 0⟩ : FnName) fnName == .eq)
-  · rw [h0] at hget
-    cases h1 : (compare (⟨mkName 1⟩ : FnName) fnName == .eq)
-    · rw [h1] at hget
-      cases h2 : (compare (⟨mkName 2⟩ : FnName) fnName == .eq)
-      · rw [h2] at hget
-        cases h3 : (compare (⟨mkName 3⟩ : FnName) fnName == .eq)
-        · rw [h3] at hget; cases hget
-        · rw [h3] at hget; cases hget
-          have heq := Std.LawfulEqOrd.eq_of_compare (beq_iff_eq.mp h3)
-          exact Or.inr (Or.inr (Or.inr ⟨heq.symm, rfl⟩))
-      · rw [h2] at hget; cases hget
-        have heq := Std.LawfulEqOrd.eq_of_compare (beq_iff_eq.mp h2)
-        exact Or.inr (Or.inr (Or.inl ⟨heq.symm, rfl⟩))
-    · rw [h1] at hget; cases hget
-      have heq := Std.LawfulEqOrd.eq_of_compare (beq_iff_eq.mp h1)
-      exact Or.inr (Or.inl ⟨heq.symm, rfl⟩)
-  · rw [h0] at hget; cases hget
-    have heq := Std.LawfulEqOrd.eq_of_compare (beq_iff_eq.mp h0)
-    exact Or.inl ⟨heq.symm, rfl⟩
-
-private theorem resolvePoly?_polyTraitBundle_u32 (env : MonoEnv) :
-    MiniRust.Poly.resolvePoly? X86_64 polyTraitBundle env 1 false 64 = .ok dtU32Resolved := by
+private theorem resolvePoly?_polyTraitBundle_u32 (env : MonoEnv) (allowPo : Bool := false) :
+    MiniRust.Poly.resolvePoly? X86_64 polyTraitBundle env 1 allowPo 64 = .ok dtU32Resolved := by
   unfold MiniRust.Poly.resolvePoly?
   rw [getPolyTy?_1]
   rfl
 
 private theorem resolvePoly?_polyTraitBundle_u32_ref (env : MonoEnv) :
     MiniRust.Poly.resolvePoly? X86_64 polyTraitBundle env 4 false 64 =
-      .ok { ty := .Ptr dtU32RefPtrTy, pointee := {
-        layout := .Sized (Size.fromBytesConst 8) (Target.ptrAlign X86_64),
-        inhabited := true, unsafe_cells := .Sized [], freeze := true, unpin := true } } := by
+      .ok {
+        ty := .Ptr dtU32RefPtrTy,
+        pointee := {
+          layout := .Sized (Size.fromBytesConst 8) (Target.ptrAlign X86_64),
+          inhabited := true, unsafe_cells := .Sized [], freeze := true, unpin := true
+        },
+        nominalKey := .ref .Immutable (.int dtU32Int)
+      } := by
   unfold MiniRust.Poly.resolvePoly?
   rw [getPolyTy?_4]
   dsimp only [bind, Except.bind]
-  unfold MiniRust.Poly.resolvePointee? MiniRust.Poly.resolvePoly?
+  unfold MiniRust.Poly.resolvePoly?
   rw [getPolyTy?_1]
   rfl
 
@@ -613,13 +604,18 @@ private theorem resolvePoly?_polyTraitBundle_tv0 :
 private theorem resolvePoly?_polyTraitBundle_ref_tv0 :
     MiniRust.Poly.resolvePoly? X86_64 polyTraitBundle
       { tyArgs := [dtU32Resolved], constArgs := [], traitArgs := [.Impl 0 [] [] []] } 2 false 64 =
-      .ok { ty := .Ptr dtU32RefPtrTy, pointee := {
-        layout := .Sized (Size.fromBytesConst 8) (Target.ptrAlign X86_64),
-        inhabited := true, unsafe_cells := .Sized [], freeze := true, unpin := true } } := by
+      .ok {
+        ty := .Ptr dtU32RefPtrTy,
+        pointee := {
+          layout := .Sized (Size.fromBytesConst 8) (Target.ptrAlign X86_64),
+          inhabited := true, unsafe_cells := .Sized [], freeze := true, unpin := true
+        },
+        nominalKey := .ref .Immutable (.int dtU32Int)
+      } := by
   unfold MiniRust.Poly.resolvePoly?
   rw [getPolyTy?_2]
   dsimp only [bind, Except.bind]
-  unfold MiniRust.Poly.resolvePointee? MiniRust.Poly.resolvePoly?
+  unfold MiniRust.Poly.resolvePoly?
   rw [getPolyTy?_0]
   rfl
 
@@ -643,6 +639,391 @@ theorem resolveCalleeFull?_polyTrait_trait0 :
   rw [show ((0 : Nat) == 0) = true from rfl]
   rfl
 
+private def polyTraitKey3 : MonoKey :=
+  { funId := 3, env := { tyArgs := [], constArgs := [], traitArgs := [] } }
+
+private def polyTraitKey1 : MonoKey :=
+  { funId := 1, env := { tyArgs := [dtU32Resolved], constArgs := [], traitArgs := [.Impl 0 [] [] []] } }
+
+private def polyTraitKey0 : MonoKey :=
+  { funId := 0, env := { tyArgs := [], constArgs := [], traitArgs := [] } }
+
+private theorem polyTraitKey0_noCycle : EnvNoCycleStubs polyTraitKey0.env :=
+  ⟨(fun _ h => by cases h), (fun _ h => by cases h)⟩
+
+private theorem polyTraitKey0_dynNorm : EnvDynKeysNorm polyTraitKey0.env :=
+  ⟨(fun _ h => by cases h), (fun _ h => by cases h)⟩
+
+private theorem polyTraitKey3_noCycle : EnvNoCycleStubs polyTraitKey3.env :=
+  ⟨(fun _ h => by cases h), (fun _ h => by cases h)⟩
+
+private theorem polyTraitKey3_dynNorm : EnvDynKeysNorm polyTraitKey3.env :=
+  ⟨(fun _ h => by cases h), (fun _ h => by cases h)⟩
+
+private theorem polyTraitKey1_noCycle : EnvNoCycleStubs polyTraitKey1.env := by
+  refine ⟨fun r hr => ?_, fun tr htr => ?_⟩
+  · simp only [polyTraitKey1, List.mem_singleton] at hr; rw [hr]; rfl
+  · simp only [polyTraitKey1, List.mem_singleton] at htr; rw [htr]
+    simp [TraitRefAllTy]
+
+private theorem polyTraitKey1_dynNorm : EnvDynKeysNorm polyTraitKey1.env := by
+  refine ⟨fun r hr => ?_, fun tr htr => ?_⟩
+  · simp only [polyTraitKey1, List.mem_singleton] at hr; rw [hr]
+    simp [ResolvedTyDynKeysNorm, dtU32Resolved, intResolvedTy, normDynAssocArgKeys,
+      normDynAssocValKeys, DynAssocListDynKeysNorm]
+  · simp only [polyTraitKey1, List.mem_singleton] at htr; rw [htr]
+    simp [TraitRefDynKeysNorm]
+
+private theorem polyTraitKey_eq_of_beq {k1 k2 : MonoKey}
+    (hc1 : EnvNoCycleStubs k1.env) (hc2 : EnvNoCycleStubs k2.env)
+    (hn1 : EnvDynKeysNorm k1.env) (hn2 : EnvDynKeysNorm k2.env)
+    (hbeq : (k1 == k2) = true) : k1 = k2 := by
+  cases k1 with | mk fid1 env1 isi1 cg1 nr1 =>
+  cases k2 with | mk fid2 env2 isi2 cg2 nr2 =>
+  change (fid1 == fid2 && env1 == env2 && isi1 == isi2 && cg1 == cg2 && nr1 == nr2) = true at hbeq
+  simp only [Bool.and_eq_true, beq_iff_eq] at hbeq
+  rcases hbeq with ⟨⟨⟨⟨rfl, henv⟩, rfl⟩, rfl⟩, rfl⟩
+  have henv_eq := monoEnv_eq_of_beq_noCycleStubs_norm hc1 hc2 hn1 hn2 henv
+  dsimp only at henv_eq
+  rw [henv_eq]
+
+private def polyTraitInitSt : MonoState where
+  worklist := []
+  assigned := [
+    (polyTraitKey0, ⟨mkName 2⟩),
+    (polyTraitKey1, ⟨mkName 1⟩),
+    (polyTraitKey3, ⟨mkName 0⟩)
+  ]
+  assignedByFun :=
+    (({} : Std.HashMap Nat (List (MonoKey × FnName))).insert 3 [(polyTraitKey3, ⟨mkName 0⟩)]).insert 1 [(polyTraitKey1, ⟨mkName 1⟩)]
+      |>.insert 0 [(polyTraitKey0, ⟨mkName 2⟩)]
+  functions := SpecMap.mk [
+    (⟨mkName 0⟩, dtPolyMainMonoFn),
+    (⟨mkName 1⟩, dtCallMethodU32MonoFn),
+    (⟨mkName 2⟩, dtImplGetU32MonoFn)
+  ]
+  nextFnId := 3
+  nextPromotedGlobalId := bundleBasePromId polyTraitBundle
+
+private theorem polyTraitInitSt_wf :
+    MonoState.Wf X86_64 polyTraitBundle polyTraitInitSt where
+  assigned_nodup := by
+    simp only [polyTraitInitSt, List.map_cons, List.map_nil, List.nodup_cons, List.mem_cons,
+      List.not_mem_nil, _root_.or_false, not_or, not_false_eq_true, _root_.and_true, List.nodup_nil]
+    refine ⟨⟨?_, ?_⟩, ?_⟩
+    · intro h; cases h
+    · intro h; cases h
+    · intro h; cases h
+  assigned_beq_pw := by
+    simp only [polyTraitInitSt, List.pairwise_cons, List.mem_cons, List.not_mem_nil, _root_.or_false,
+      List.Pairwise.nil, _root_.and_true]
+    refine ⟨fun a ha => ?_, fun a ha => ?_, fun _ h => by cases h⟩
+    · rcases ha with rfl | rfl <;> rfl
+    · rcases ha with rfl; rfl
+  assigned_ids := by
+    intro p hp
+    simp only [polyTraitInitSt, List.mem_cons, List.not_mem_nil, _root_.or_false] at hp
+    rcases hp with rfl | rfl | rfl
+    · exact ⟨2, by decide, rfl⟩
+    · exact ⟨1, by decide, rfl⟩
+    · exact ⟨0, by decide, rfl⟩
+  assignedByFun_sub := by
+    intro fid p hp
+    rcases fid with _ | _ | _ | _ | fid'
+    · dsimp only [polyTraitInitSt] at hp
+      rw [Std.HashMap.getD_insert] at hp
+      simp only [beq_self_eq_true, ↓reduceIte, List.mem_singleton] at hp
+      subst hp; exact ⟨by simp [polyTraitInitSt], rfl⟩
+    · dsimp only [polyTraitInitSt] at hp
+      rw [Std.HashMap.getD_insert, Std.HashMap.getD_insert] at hp
+      simp only [show ((0 : Nat) == 1) = false from rfl, Bool.false_eq_true, ↓reduceIte,
+        beq_self_eq_true, List.mem_singleton] at hp
+      subst hp; exact ⟨by simp [polyTraitInitSt], rfl⟩
+    · dsimp only [polyTraitInitSt] at hp
+      rw [Std.HashMap.getD_insert, Std.HashMap.getD_insert, Std.HashMap.getD_insert] at hp
+      simp at hp
+    · dsimp only [polyTraitInitSt] at hp
+      rw [Std.HashMap.getD_insert, Std.HashMap.getD_insert, Std.HashMap.getD_insert] at hp
+      simp only [show ((0 : Nat) == 3) = false from rfl, show ((1 : Nat) == 3) = false from rfl,
+        Bool.false_eq_true, ↓reduceIte, beq_self_eq_true, List.mem_singleton] at hp
+      subst hp; exact ⟨by simp [polyTraitInitSt], rfl⟩
+    · dsimp only [polyTraitInitSt] at hp
+      have hne0 : ((0 : Nat) == fid' + 4) = false := beq_false_of_ne (by omega)
+      have hne1 : ((1 : Nat) == fid' + 4) = false := beq_false_of_ne (by omega)
+      have hne3 : ((3 : Nat) == fid' + 4) = false := beq_false_of_ne (by omega)
+      rw [Std.HashMap.getD_insert, hne0, Std.HashMap.getD_insert, hne1,
+        Std.HashMap.getD_insert, hne3] at hp
+      simp at hp
+  assignedByFun_compl := by
+    intro p hp
+    simp only [polyTraitInitSt, List.mem_cons, List.not_mem_nil, _root_.or_false] at hp
+    rcases hp with rfl | rfl | rfl
+    · dsimp only [polyTraitInitSt, polyTraitKey0]
+      rw [Std.HashMap.getD_insert]
+      simp
+    · dsimp only [polyTraitInitSt, polyTraitKey1]
+      rw [Std.HashMap.getD_insert, Std.HashMap.getD_insert]
+      simp [show ((0 : Nat) == 1) = false from rfl]
+    · dsimp only [polyTraitInitSt, polyTraitKey3]
+      rw [Std.HashMap.getD_insert, Std.HashMap.getD_insert, Std.HashMap.getD_insert]
+      simp [show ((0 : Nat) == 3) = false from rfl, show ((1 : Nat) == 3) = false from rfl]
+  worklist_sub _ h := by simp [polyTraitInitSt] at h
+  worklist_nodup := by simp [polyTraitInitSt]
+  worklist_notin_funs _ h := by simp [polyTraitInitSt] at h
+  funs_ids fnName fn hget := by
+    change SpecMap.get (SpecMap.mk [(⟨mkName 0⟩, dtPolyMainMonoFn), (⟨mkName 1⟩, dtCallMethodU32MonoFn), (⟨mkName 2⟩, dtImplGetU32MonoFn)]) fnName = some fn at hget
+    unfold SpecMap.get at hget; dsimp only [List.find?] at hget
+    cases h0 : (compare (⟨mkName 0⟩ : FnName) fnName == .eq)
+    · rw [h0] at hget
+      cases h1 : (compare (⟨mkName 1⟩ : FnName) fnName == .eq)
+      · rw [h1] at hget
+        cases h2 : (compare (⟨mkName 2⟩ : FnName) fnName == .eq)
+        · rw [h2] at hget; cases hget
+        · rw [h2] at hget; cases hget
+          exact ⟨2, by decide, (Std.LawfulEqOrd.eq_of_compare (beq_iff_eq.mp h2)).symm⟩
+      · rw [h1] at hget; cases hget
+        exact ⟨1, by decide, (Std.LawfulEqOrd.eq_of_compare (beq_iff_eq.mp h1)).symm⟩
+    · rw [h0] at hget; cases hget
+      exact ⟨0, by decide, (Std.LawfulEqOrd.eq_of_compare (beq_iff_eq.mp h0)).symm⟩
+  assigned_compl p hp := by
+    simp only [polyTraitInitSt, List.mem_cons, List.not_mem_nil, _root_.or_false] at hp
+    rcases hp with rfl | rfl | rfl
+    · exact Or.inr ⟨dtImplGetU32MonoFn, rfl⟩
+    · exact Or.inr ⟨dtCallMethodU32MonoFn, rfl⟩
+    · exact Or.inr ⟨dtPolyMainMonoFn, rfl⟩
+  dropShims_nodup := by simp [polyTraitInitSt]
+  dropShims_beq_pw := by simp [polyTraitInitSt]
+  dropShims_funs _ h := by simp [polyTraitInitSt] at h
+  vtableMethodShims_nodup := by simp [polyTraitInitSt]
+  vtableMethodShims_funs _ h := by simp [polyTraitInitSt] at h
+  superGetters_nodup := by simp [polyTraitInitSt]
+  superGetters_funs _ h := by simp [polyTraitInitSt] at h
+  dynTramp_nodup := by simp [polyTraitInitSt]
+  dynTramp_funs _ h := by simp [polyTraitInitSt] at h
+  staticGetters_nodup := by simp [polyTraitInitSt]
+  staticGetters_funs _ h := by simp [polyTraitInitSt] at h
+  staticGetters_globals _ h := by simp [polyTraitInitSt] at h
+  staticInitAddrs_funs _ h := by simp [polyTraitInitSt] at h
+  staticInitAddrs_nodup := by simp [polyTraitInitSt]
+  builtinCopyClones_funs _ h := by simp [polyTraitInitSt] at h
+  builtinCopyClones_beq_pw := by simp [polyTraitInitSt]
+  constInitCaches_beq_pw := by simp [polyTraitInitSt]
+  staticInitData_nodup := by simp [polyTraitInitSt]
+  promoted_ids _ h := by simp [polyTraitInitSt] at h
+  promoted_nodup := by simp [polyTraitInitSt]
+  staticInitLock_prom _ h := by simp [polyTraitInitSt] at h
+  staticInitData_prom _ _ _ h := by simp [polyTraitInitSt] at h
+  constInitCaches_prom _ _ _ _ h := by simp [polyTraitInitSt] at h
+  promoted_cache_disj := by simp [polyTraitInitSt]
+  assigned_env_noCycle p hp := by
+    simp only [polyTraitInitSt, List.mem_cons, List.not_mem_nil, _root_.or_false] at hp
+    rcases hp with rfl | rfl | rfl
+    · exact polyTraitKey0_noCycle
+    · exact polyTraitKey1_noCycle
+    · exact polyTraitKey3_noCycle
+  assigned_env_norm p hp := by
+    simp only [polyTraitInitSt, List.mem_cons, List.not_mem_nil, _root_.or_false] at hp
+    rcases hp with rfl | rfl | rfl
+    · exact polyTraitKey0_dynNorm
+    · exact polyTraitKey1_dynNorm
+    · exact polyTraitKey3_dynNorm
+  vtAssigned_nodup := by simp [polyTraitInitSt]
+  vtAssigned_beq_pw := by simp [polyTraitInitSt]
+  vtAssigned_ids _ h := by simp [polyTraitInitSt] at h
+  synthVt_nodup := by simp [polyTraitInitSt]
+  synthVt_beq_pw := by simp [polyTraitInitSt]
+  synthVt_ids _ h := by simp [polyTraitInitSt] at h
+  builtinVt_nodup := by simp [polyTraitInitSt]
+  builtinVt_beq_pw := by simp [polyTraitInitSt]
+  builtinVt_ids _ h := by simp [polyTraitInitSt] at h
+  vtables_ids _ _ h := by simp [polyTraitInitSt, SpecMap.get, SpecMap.empty] at h
+  pending_ids _ h := by cases h
+  vtAssigned_compl _ h := by simp [polyTraitInitSt] at h
+  synthVt_compl _ h := by simp [polyTraitInitSt] at h
+  builtinVt_compl _ h := by simp [polyTraitInitSt] at h
+
+private theorem polyTraitInitSt_embedded :
+    MonoTables.Embedded polyTraitInitSt polyTraitProg polyTraitTbl where
+  fn_sub k nm h := by
+    simp only [polyTraitInitSt, List.reverse_cons, List.reverse_nil, List.nil_append,
+      List.cons_append, List.find?] at h
+    cases hk3 : (polyTraitKey3 == k)
+    · rw [hk3] at h
+      cases hk1 : (polyTraitKey1 == k)
+      · rw [hk1] at h
+        cases hk0 : (polyTraitKey0 == k)
+        · rw [hk0] at h; cases h
+        · rw [hk0] at h; cases h
+          have hk0' : (k == polyTraitKey0) = true := BEq.symm hk0
+          have hk3' : (k == polyTraitKey3) = false := by
+            cases h3 : (k == polyTraitKey3)
+            · rfl
+            · exact absurd (BEq.symm h3) (by rw [hk3]; decide)
+          have hk1' : (k == polyTraitKey1) = false := by
+            cases h1 : (k == polyTraitKey1)
+            · rfl
+            · exact absurd (BEq.symm h1) (by rw [hk1]; decide)
+          dsimp [polyTraitTbl, polyTraitKey3, polyTraitKey1, polyTraitKey0] at hk3' hk1' hk0' ⊢
+          rw [hk3', hk1', hk0']; rfl
+      · rw [hk1] at h; cases h
+        have hk1' : (k == polyTraitKey1) = true := BEq.symm hk1
+        have hk3' : (k == polyTraitKey3) = false := by
+          cases h3 : (k == polyTraitKey3)
+          · rfl
+          · exact absurd (BEq.symm h3) (by rw [hk3]; decide)
+        dsimp [polyTraitTbl, polyTraitKey3, polyTraitKey1] at hk3' hk1' ⊢
+        rw [hk3', hk1']; rfl
+    · rw [hk3] at h; cases h
+      have hk3' : (k == polyTraitKey3) = true := BEq.symm hk3
+      dsimp [polyTraitTbl, polyTraitKey3] at hk3' ⊢
+      rw [hk3']; rfl
+  vt_sub _ _ h := by simp [polyTraitInitSt] at h
+  synth_sub _ _ _ h := by simp [polyTraitInitSt] at h
+  builtin_sub _ _ _ _ h := by simp [polyTraitInitSt] at h
+  dropShim_sub _ _ _ _ h := by simp [polyTraitInitSt] at h
+  vtableMethodShim_sub _ _ _ _ _ _ h := by simp [polyTraitInitSt] at h
+  dyn_sub _ _ _ _ _ _ _ h := by simp [polyTraitInitSt] at h
+  super_sub _ _ _ h := by simp [polyTraitInitSt] at h
+  static_sub _ _ _ h := by simp [polyTraitInitSt] at h
+  builtinCopyClone_sub _ _ _ h := by simp [polyTraitInitSt] at h
+  staticInitAddr_sub _ _ _ h := by simp [polyTraitInitSt] at h
+  staticInitLock_sub _ h := by simp [polyTraitInitSt] at h
+  constInitCaches_sub _ _ _ h := by simp [polyTraitInitSt] at h
+  staticInitData_sub _ _ h := by simp [polyTraitInitSt] at h
+  used_globals_sub _ h := by simp [polyTraitInitSt] at h
+  promoted_sub _ _ h := by simp [polyTraitInitSt] at h
+  funs_sub fnName fn hget := by
+    change SpecMap.get (SpecMap.mk [(⟨mkName 0⟩, dtPolyMainMonoFn), (⟨mkName 1⟩, dtCallMethodU32MonoFn), (⟨mkName 2⟩, dtImplGetU32MonoFn)]) fnName = some fn at hget
+    change SpecMap.get (SpecMap.mk [(⟨mkName 0⟩, dtPolyMainMonoFn), (⟨mkName 1⟩, dtCallMethodU32MonoFn), (⟨mkName 2⟩, dtImplGetU32MonoFn), (⟨mkName 3⟩, makeStartFunction ⟨mkName 0⟩)]) fnName = some fn
+    unfold SpecMap.get at hget ⊢; dsimp only [List.find?] at hget ⊢
+    cases h0 : (compare (⟨mkName 0⟩ : FnName) fnName == .eq)
+    · rw [h0] at hget
+      cases h1 : (compare (⟨mkName 1⟩ : FnName) fnName == .eq)
+      · rw [h1] at hget
+        cases h2 : (compare (⟨mkName 2⟩ : FnName) fnName == .eq)
+        · rw [h2] at hget; cases hget
+        · rw [h2] at hget; exact hget
+      · rw [h1] at hget; exact hget
+    · rw [h0] at hget; exact hget
+  vtables_sub _ _ h := by cases h
+
+private theorem instantiatePolyFunction?_key3 :
+    instantiatePolyFunction? X86_64 polyTraitBundle polyTraitBundle.functions[3] polyTraitKey3 polyTraitInitSt =
+      .ok (dtPolyMainMonoFn, polyTraitInitSt) := by
+  have hpf3 : polyTraitBundle.functions[3] = {
+      id := 3
+      name := "poly_main"
+      safety := .Safe
+      numTypeVars := 0
+      numConstVars := 0
+      numTraitClauses := 0
+      locals := [(0, 7), (1, 1), (2, 4), (3, 1)]
+      args := []
+      ret := 0
+      callingConvention := .Rust
+      implicitWrites := false
+      blocks := [
+        (0, {
+          statements := [
+            .StorageLive 1,
+            .Assign (.Local 1) (.Constant (.Int 42 dtU32Int) 1),
+            .StorageLive 2,
+            .Assign (.Local 2) (.AddrOf (.Local 1) 4),
+            .StorageLive 3
+          ]
+          terminator := .Call (.Fun { funId := 1, typeArgs := [1], constArgs := [], traitRefs := [1] })
+            .Rust [.ByValue (.Load (.Local 2))] (.Local 3) (some 1) none
+          kind := .Regular
+        }),
+        (1, {
+          statements := [
+            .StorageDead 3,
+            .StorageDead 2,
+            .StorageDead 1,
+            .Assign (.Local 0) (.Tuple [] 7)
+          ]
+          terminator := .Return
+          kind := .Regular
+        })
+      ]
+      start := 0
+    } := rfl
+  rw [hpf3]
+  unfold instantiatePolyFunction?
+  dsimp only [polyTraitKey3]
+  simp only [List.isEmpty_nil, Bool.not_true, Bool.false_eq_true, ↓reduceIte,
+    List.forIn_cons, List.forIn_nil, bind, Except.bind, Pure.pure, Except.pure]
+  rw [resolvePoly?_polyTraitBundle_unit, resolvePoly?_polyTraitBundle_u32,
+    resolvePoly?_polyTraitBundle_u32_ref]
+  have hpo0 : (unitResolvedTy.poTree != PointeeOnlyTree.plain) = false := rfl
+  have hpo1 : (dtU32Resolved.poTree != PointeeOnlyTree.plain) = false := rfl
+  have hpo_pl : (PointeeOnlyTree.plain != PointeeOnlyTree.plain) = false := rfl
+  have hcik : (ConstInitKind.None == ConstInitKind.ConstOrPromoted) = false := rfl
+  have hcn : (ConstInitKind.None != ConstInitKind.None) = false := rfl
+  have hne : (({} : Std.HashSet Nat).isEmpty) = true := Std.HashSet.isEmpty_emptyWithCapacity
+  simp only [hpo0, hpo1, hpo_pl, hcik, hcn, hne, Bool.not_true, Bool.false_and, Bool.false_or,
+    Bool.false_eq_true, ↓reduceIte, lowerStmt?, lowerValue?, lowerPlace?, lowerPlaceCore?,
+    lowerTerm?, lowerArgsAndRet?, lowerArg?]
+  simp only [List.any_nil, Bool.not_false, ↓reduceIte, List.forIn_cons, List.forIn_nil,
+    bind, Except.bind, Pure.pure, Except.pure]
+  cbv
+
+private theorem instantiatePolyFunction?_key1 :
+    instantiatePolyFunction? X86_64 polyTraitBundle polyTraitBundle.functions[1] polyTraitKey1 polyTraitInitSt =
+      .ok (dtCallMethodU32MonoFn, polyTraitInitSt) := by
+  have hpf1 : polyTraitBundle.functions[1] = {
+      id := 1
+      name := "call_method"
+      safety := .Safe
+      numTypeVars := 1
+      numConstVars := 0
+      numTraitClauses := 1
+      locals := [(0, 1), (1, 2)]
+      args := [1]
+      ret := 0
+      callingConvention := .Rust
+      implicitWrites := false
+      blocks := [
+        (0, {
+          statements := []
+          terminator := .Call (.Trait 0 0 [] [] []) .Rust [.ByValue (.Load (.Local 1))] (.Local 0) (some 1) none
+          kind := .Regular
+        }),
+        (1, {
+          statements := []
+          terminator := .Call (.Trait 0 0 [] [] []) .Rust [.ByValue (.Load (.Local 1))] (.Local 0) (some 2) none
+          kind := .Regular
+        }),
+        (2, {
+          statements := []
+          terminator := .Return
+          kind := .Regular
+        })
+      ]
+      start := 0
+    } := rfl
+  rw [hpf1]
+  unfold instantiatePolyFunction?
+  dsimp only [polyTraitKey1]
+  simp only [List.isEmpty_nil, Bool.not_true, Bool.false_eq_true, ↓reduceIte,
+    List.forIn_cons, List.forIn_nil, bind, Except.bind, Pure.pure, Except.pure]
+  rw [resolvePoly?_polyTraitBundle_u32, resolvePoly?_polyTraitBundle_ref_tv0]
+  have hpo1 : (dtU32Resolved.poTree != PointeeOnlyTree.plain) = false := rfl
+  have hpo_pl : (PointeeOnlyTree.plain != PointeeOnlyTree.plain) = false := rfl
+  have hcik : (ConstInitKind.None == ConstInitKind.ConstOrPromoted) = false := rfl
+  have hcn : (ConstInitKind.None != ConstInitKind.None) = false := rfl
+  simp only [hpo1, hpo_pl, hcik, hcn, Bool.false_and, Bool.false_or,
+    Bool.false_eq_true, ↓reduceIte, lowerTerm?, lowerArgsAndRet?, lowerArg?,
+    lowerPlace?, lowerPlaceCore?]
+  simp only [List.forIn_cons, List.forIn_nil, bind, Except.bind, Pure.pure, Except.pure,
+    resolveCalleeFull?_polyTrait_trait0]
+  cbv
+
+private theorem instantiatePolyFunction?_key0 :
+    instantiatePolyFunction? X86_64 polyTraitBundle polyTraitBundle.functions[0] polyTraitKey0 polyTraitInitSt =
+      .ok (dtImplGetU32MonoFn, polyTraitInitSt) := by
+  rfl
+
 /-- Concrete `MonoBundleSoundSpec` witnessing that `polyTraitProg` and `polyTraitTbl`
     faithfully monomorphize `polyTraitBundle`. -/
 theorem polyTraitSoundSpec :
@@ -659,10 +1040,12 @@ theorem polyTraitSoundSpec :
       · split at hkey
         · cases hkey; exact ⟨dtImplGetU32MonoFn, rfl⟩
         · cases hkey
-  hfun_inst key fname _ _ _ hkey := by
+  hfun_inst key fname _ _ _ hKeyCyc hKeyNorm hkey := by
     dsimp [polyTraitTbl] at hkey
     split at hkey
-    · rename_i heq; simp only [beq_iff_eq] at heq; subst key; cases hkey
+    · rename_i heq
+      have hkeq := polyTraitKey_eq_of_beq hKeyCyc polyTraitKey3_noCycle hKeyNorm polyTraitKey3_dynNorm heq
+      subst key; cases hkey
       refine ⟨polyTraitBundle.functions[3], dtPolyMainMonoFn, rfl, rfl, ?_⟩
       refine .standard rfl rfl rfl ?_
       refine ⟨rfl, rfl, rfl, rfl, rfl, ?_, ?_⟩
@@ -677,10 +1060,11 @@ theorem polyTraitSoundSpec :
       · intro bid pbb hmem
         cases hmem with
         | head =>
-          refine ⟨_, rfl, ⟨?_, ?_, rfl⟩⟩
+          refine ⟨_, rfl, ⟨StmtListInst.of_listRel ?_, ?_, rfl⟩⟩
           · refine .cons (.storageLive 1) (.cons (.assign _ _ _ _ (.local 1)
               (.constant _ _ _ _
                 (by unfold MiniRust.Poly.resolvePolyTy?; rw [resolvePoly?_polyTraitBundle_u32]; rfl)
+                (.inl ⟨(fun _ _ _ _ _ h => by cases h), (fun _ _ h => by cases h)⟩)
                 (.intPlain 42 dtU32Int dtU32Ty (by intro _ _ h; cases h))))
               (.cons (.storageLive 2) (.cons (.assign _ _ _ _ (.local 2)
                 (.addrOf _ _ _ _ (.local 1)
@@ -690,9 +1074,9 @@ theorem polyTraitSoundSpec :
             · refine .mono _ { funId := 1, env := { tyArgs := [dtU32Resolved], constArgs := [], traitArgs := [.Impl 0 [] [] []] } }
                 ⟨mkName 1⟩ dtCallMethodU32MonoFn ?_ (by cbv) rfl
               unfold resolveCalleeFull?
-              dsimp only [bind, Except.bind, resolveConstsAndTraits, List.mapM, List.mapM.loop,
+              dsimp only [polyTraitKey3, bind, Except.bind, resolveConstsAndTraits, List.mapM, List.mapM.loop,
                 List.forIn_nil, Pure.pure, Except.pure]
-              rw [resolvePoly?_polyTraitBundle_u32]
+              rw [resolvePoly?_polyTraitBundle_u32 _ true]
               dsimp only [List.reverse]
               rw [resolveTraitRef?_polyTraitBundle_step _ 1 62]
               unfold MiniRust.Poly.resolveTraitRef?; rw [getTraitRefDef?_1]
@@ -702,14 +1086,16 @@ theorem polyTraitSoundSpec :
         | tail _ hmem =>
           cases hmem with
           | head =>
-            refine ⟨_, rfl, ⟨?_, .«return», rfl⟩⟩
+            refine ⟨_, rfl, ⟨StmtListInst.of_listRel ?_, .«return», rfl⟩⟩
             exact .cons (.storageDead 3) (.cons (.storageDead 2) (.cons (.storageDead 1)
               (.cons (.assign _ _ _ _ (.local 0) (.tuple [] 7 [] MiniRust.Poly.unitTy
                 (by unfold MiniRust.Poly.resolvePolyTy?; rw [resolvePoly?_polyTraitBundle_unit]; rfl)
                 .nil)) .nil)))
           | tail _ hmem => cases hmem
     · split at hkey
-      · rename_i heq; simp only [beq_iff_eq] at heq; subst key; cases hkey
+      · rename_i heq
+        have hkeq := polyTraitKey_eq_of_beq hKeyCyc polyTraitKey1_noCycle hKeyNorm polyTraitKey1_dynNorm heq
+        subst key; cases hkey
         refine ⟨polyTraitBundle.functions[1], dtCallMethodU32MonoFn, rfl, rfl, ?_⟩
         refine .standard rfl rfl rfl ?_
         refine ⟨rfl, rfl, rfl, rfl, rfl, ?_, ?_⟩
@@ -738,7 +1124,9 @@ theorem polyTraitSoundSpec :
               | head => exact ⟨_, rfl, ⟨.nil, .«return», rfl⟩⟩
               | tail _ hmem => cases hmem
       · split at hkey
-        · rename_i heq; simp only [beq_iff_eq] at heq; subst key; cases hkey
+        · rename_i heq
+          have hkeq := polyTraitKey_eq_of_beq hKeyCyc polyTraitKey0_noCycle hKeyNorm polyTraitKey0_dynNorm heq
+          subst key; cases hkey
           refine ⟨polyTraitBundle.functions[0], dtImplGetU32MonoFn, rfl, rfl, ?_⟩
           refine .standard rfl rfl rfl ?_
           refine ⟨rfl, rfl, rfl, rfl, rfl, ?_, ?_⟩
@@ -751,41 +1139,73 @@ theorem polyTraitSoundSpec :
           · intro bid pbb hmem
             cases hmem with
             | head =>
-              refine ⟨_, rfl, ⟨?_, .«return», rfl⟩⟩
+              refine ⟨_, rfl, ⟨StmtListInst.of_listRel ?_, .«return», rfl⟩⟩
               exact .cons (.assign _ _ _ _ (.local 0) (.load _ _ (.deref _ _ _ _
                 (.load _ _ (.local 1))
                 (by unfold MiniRust.Poly.resolvePolyTy?; rw [resolvePoly?_polyTraitBundle_u32]; rfl)))) .nil
             | tail _ hmem => cases hmem
         · cases hkey
+  hfun_inst_raw key fname hKeyCyc hKeyNorm hkey := by
+    dsimp [polyTraitTbl] at hkey
+    split at hkey
+    · rename_i heq
+      have hkeq := polyTraitKey_eq_of_beq hKeyCyc polyTraitKey3_noCycle hKeyNorm polyTraitKey3_dynNorm heq
+      subst key; cases hkey
+      refine ⟨polyTraitBundle.functions[3], dtPolyMainMonoFn, polyTraitInitSt, polyTraitInitSt,
+        rfl, rfl, polyTraitInitSt_wf, ⟨Nat.le_refl _, fun _ h => by cases h⟩,
+        MonoState.Sub.refl _, ⟨by decide, by decide, by decide⟩, polyTraitInitSt_embedded,
+        instantiatePolyFunction?_key3⟩
+    · split at hkey
+      · rename_i heq
+        have hkeq := polyTraitKey_eq_of_beq hKeyCyc polyTraitKey1_noCycle hKeyNorm polyTraitKey1_dynNorm heq
+        subst key; cases hkey
+        refine ⟨polyTraitBundle.functions[1], dtCallMethodU32MonoFn, polyTraitInitSt, polyTraitInitSt,
+          rfl, rfl, polyTraitInitSt_wf, ⟨Nat.le_refl _, fun _ h => by cases h⟩,
+          MonoState.Sub.refl _, ⟨by decide, by decide, by decide⟩, polyTraitInitSt_embedded,
+          instantiatePolyFunction?_key1⟩
+      · split at hkey
+        · rename_i heq
+          have hkeq := polyTraitKey_eq_of_beq hKeyCyc polyTraitKey0_noCycle hKeyNorm polyTraitKey0_dynNorm heq
+          subst key; cases hkey
+          refine ⟨polyTraitBundle.functions[0], dtImplGetU32MonoFn, polyTraitInitSt, polyTraitInitSt,
+            rfl, rfl, polyTraitInitSt_wf, ⟨Nat.le_refl _, fun _ h => by cases h⟩,
+            MonoState.Sub.refl _, ⟨by decide, by decide, by decide⟩, polyTraitInitSt_embedded,
+            instantiatePolyFunction?_key0⟩
+        · cases hkey
   htraits := rfl
   hglobals_used _ _ h := by simp [polyTraitTbl] at h
+  hglobals_reloc_closed _ _ _ _ h := by simp [polyTraitTbl] at h
   hvtables_assigned _ _ h := by simp [polyTraitTbl] at h
   hvtables_synth _ _ _ h := by simp [polyTraitTbl] at h
   hvtables_builtin _ _ _ _ h := by simp [polyTraitTbl] at h
 
-/-- **Associated-type coherence from `TraitClauseSpec` (P1 #4)**:
+/-- **Associated-type coherence from `TraitClauseSpec`**:
     for ANY `tr0 : TraitClauseSpec` resolving to `impl_MyTrait_u32` (`.Impl 0 [] [] []`)
     and carrying a semantic witness `tr0.assocSem 0 = some assocI`, `TraitClauseSpec.assocSem_coherent`
-    guarantees `assocI.resolvedTy = dtU32Resolved`. -/
+    guarantees `assocI.resolvedTy.ty = dtU32Resolved.ty ∧ assocI.resolvedTy.pointee = dtU32Resolved.pointee`. -/
 theorem traitClause_assoc_u32_coherent {hlc : HasLC} {GF : BundledGFunctors}
     [InvGS_gen hlc GF] [BasicMemGS X86_64 GF] [LLBCBaseGS GF]
     {pc : ProgCtx X86_64} (hpc : pc.bundle = polyTraitBundle)
     (tr0 : TraitClauseSpec X86_64 GF pc) (assocI : SemTyInterp X86_64 GF pc)
     (href : tr0.resolvedRef = .Impl 0 [] [] [])
     (hassoc : tr0.assocSem 0 = some assocI) :
-    assocI.resolvedTy = dtU32Resolved := by
-  have hcoh := (tr0.assocSem_coherent 0 assocI hassoc).2.2 0 [] [] [] _ 1 false 64 dtU32Resolved
-    href (by rw [hpc]; exact findTraitImpl?_0) (by rfl) (by rw [hpc]; exact resolvePoly?_polyTraitBundle_u32 _)
-  exact hcoh
+    assocI.resolvedTy.ty = dtU32Resolved.ty ∧
+      assocI.resolvedTy.pointee = dtU32Resolved.pointee := by
+  exact (tr0.assocSem_coherent 0 assocI hassoc).2.2 0 [] [] [] _ 1 false 64 true true dtU32Resolved
+    (by decide) href (by rw [hpc]; exact findTraitImpl?_0) (by rfl)
+    (by rw [hpc]; exact resolvePoly?_polyTraitBundle_u32 _)
 
-/-- Polymorphic specification for `impl_get_u32(x: &u32) -> u32` (`funId = 0`). -/
+/-- Polymorphic specification for `impl_get_u32(x: &u32) -> u32` (`funId = 0`),
+    returning the borrowed half-ownership `live_place_pts X86_64 pc.env ⟨p, true⟩ (.own (1 : Qp).half) (.Int n) dtU32Ty`
+    in `Post` alongside `PostGuard γt p n`. -/
 noncomputable def implGetU32PolySpec {hlc : HasLC} {GF : BundledGFunctors}
     [InvGS_gen hlc GF] [BasicMemGS X86_64 GF] [LLBCBaseGS GF]
-    (pc : ProgCtx X86_64) (sem : SemCtx X86_64 GF pc) :
+    (pc : ProgCtx X86_64) (sem : SemCtx X86_64 GF pc)
+    (PostGuard : LLBCThreadId → MrPtr → Int → IProp GF := fun _ _ _ => iprop(emp)) :
     PolyFnSpec X86_64 GF pc sem where
   validInst κ := κ.tyArgs = [] ∧ κ.constArgs = [] ∧ κ.traitArgs = []
   spec _ _ := {
-    Pre := fun _ args =>
+    Pre := fun γt args =>
       match args with
       | [(mv, ty)] =>
         iprop(∃ (p : MrPtr) (n : Int),
@@ -793,25 +1213,34 @@ noncomputable def implGetU32PolySpec {hlc : HasLC} {GF : BundledGFunctors}
             SpecInt.inBounds p.thin_pointer.addr .Unsigned (Target.ptrSize X86_64) = true ∧
             dtU32Int.canRepresent n = true⌝ ∗
           live_place_pts X86_64 pc.env ⟨p, true⟩ (.own (1 : Qp).half) (.Int n) dtU32Ty ∗
-          live_place_inbounds X86_64 ⟨p, true⟩ (Size.fromBytesConst 4))
+          live_place_inbounds X86_64 ⟨p, true⟩ (Size.fromBytesConst 4) ∗
+          PostGuard γt p n)
       | _ => iprop(⌜False⌝)
-    Post := fun _ rv =>
-      iprop(∃ n : Int, ⌜rv = .Int n ∧ dtU32Int.canRepresent n = true⌝)
+    Post := fun γt rv =>
+      iprop(∃ (p : MrPtr) (n : Int),
+        ⌜rv = .Int n ∧ dtU32Int.canRepresent n = true⌝ ∗
+        live_place_pts X86_64 pc.env ⟨p, true⟩ (.own (1 : Qp).half) (.Int n) dtU32Ty ∗
+        PostGuard γt p n)
   }
 
 /-- Polymorphic specification for `call_method<T: MyTrait>(x: &T) -> u32` (`funId = 1`),
-    parameterized over ANY `κ : InstCtx` carrying a `SemTyInterp` `I0` (with empty unshare mask)
-    and a `TraitClauseSpec` `tr0` with associated-type witness `tr0.assocSem 0 = some assocI`. -/
+    expressed over the polymorphic `SemTyInterp` `I0` (with empty unshare mask and zero
+    share/unshare steps) and `TraitClauseSpec` `tr0` (`tr0.assocSem 0 = some assocI`),
+    and returning the shared borrow `shrValPlace κ γt 1 ⟨p, true⟩ 0 v` in `Post`. -/
 noncomputable def callMethodPolySpec {hlc : HasLC} {GF : BundledGFunctors}
     [InvGS_gen hlc GF] [BasicMemGS X86_64 GF] [LLBCBaseGS GF]
-    (pc : ProgCtx X86_64) (sem : SemCtx X86_64 GF pc) :
+    (pc : ProgCtx X86_64) (sem : SemCtx X86_64 GF pc)
+    (PostGuard : InstCtx X86_64 GF pc sem → LLBCThreadId → MrPtr → LLBCVal → IProp GF :=
+      fun _ _ _ _ => iprop(emp)) :
     PolyFnSpec X86_64 GF pc sem where
   validInst κ :=
     ∃ (I0 : SemTyInterp X86_64 GF pc) (tr0 : TraitClauseSpec X86_64 GF pc)
       (assocI : SemTyInterp X86_64 GF pc),
       κ.tyArgs = [I0] ∧ κ.constArgs = [] ∧ κ.traitArgs = [tr0] ∧
       tr0.assocSem 0 = some assocI ∧
-      (∀ v, I0.unshareMask v = ∅)
+      (∀ v, I0.unshareMask v = ∅) ∧
+      (∀ v, I0.unshareSteps v = 0) ∧
+      (∀ v, I0.shareSteps v = 0)
   spec κ _ := {
     Pre := fun γt args =>
       match args, κ.tyArgs with
@@ -824,19 +1253,26 @@ noncomputable def callMethodPolySpec {hlc : HasLC} {GF : BundledGFunctors}
             v.isDeepFreezeVal = true ∧ v.hasNoLoans = true ∧ v.hasNoBot = true ∧
             v.hasOuterLoan = false ∧ v.hasNoOuterUnsafeCell = true⌝ ∗
           shrValPlace κ γt 1 ⟨p, true⟩ 0 v ∗
-          live_place_inbounds X86_64 ⟨p, true⟩ sz)
+          live_place_inbounds X86_64 ⟨p, true⟩ sz ∗
+          PostGuard κ γt p v)
       | _, _ => iprop(⌜False⌝)
-    Post := fun _ rv =>
-      iprop(∃ n : Int, ⌜rv = .Int n ∧ dtU32Int.canRepresent n = true⌝)
+    Post := fun γt rv =>
+      iprop(∃ (n : Int) (p : MrPtr) (v : LLBCVal),
+        ⌜rv = .Int n ∧ dtU32Int.canRepresent n = true⌝ ∗
+        shrValPlace κ γt 1 ⟨p, true⟩ 0 v ∗
+        PostGuard κ γt p v)
   }
 
 /-- Polymorphic spec table for `polyTraitBundle`: maps `0 ↦ impl_get_u32` and `1 ↦ call_method`. -/
 noncomputable def polyTraitSpecs {hlc : HasLC} {GF : BundledGFunctors}
     [InvGS_gen hlc GF] [BasicMemGS X86_64 GF] [LLBCBaseGS GF]
-    (pc : ProgCtx X86_64) (sem : SemCtx X86_64 GF pc) :
+    (pc : ProgCtx X86_64) (sem : SemCtx X86_64 GF pc)
+    (ImplGuard : LLBCThreadId → MrPtr → Int → IProp GF := fun _ _ _ => iprop(emp))
+    (CallGuard : InstCtx X86_64 GF pc sem → LLBCThreadId → MrPtr → LLBCVal → IProp GF :=
+      fun _ _ _ _ => iprop(emp)) :
     PolySpecTable X86_64 GF pc sem
-  | 0 => some (implGetU32PolySpec pc sem)
-  | 1 => some (callMethodPolySpec pc sem)
+  | 0 => some (implGetU32PolySpec pc sem ImplGuard)
+  | 1 => some (callMethodPolySpec pc sem CallGuard)
   | _ => none
 
 private theorem perm_cons_extract_middle {α : Type _} {xs ys : List α} {x : α}
@@ -976,21 +1412,126 @@ theorem dt_return_u32_live {hlc : HasLC} {GF : BundledGFunctors}
   · ipureintro
     exact Thread.jumpToBlock_append_singleton callers caller_fr .Enabled up nb
 
+private theorem monoEnv_empty_of_beq {env : MonoEnv}
+    (h : (env == { tyArgs := [], constArgs := [], traitArgs := [] }) = true) :
+    env = { tyArgs := [], constArgs := [], traitArgs := [] } := by
+  rcases env with ⟨tys, cs, trs⟩
+  cases tys with
+  | cons => cases h
+  | nil =>
+    cases cs with
+    | cons => cases h
+    | nil =>
+      cases trs with
+      | cons => cases h
+      | nil => rfl
+
+private theorem monoEnv_u32_impl0_of_beq {env : MonoEnv}
+    (h : (env == { tyArgs := [dtU32Resolved], constArgs := [], traitArgs := [.Impl 0 [] [] []] }) = true) :
+    (∃ r0, env.tyArgs = [r0] ∧ r0.ty = dtU32Resolved.ty ∧
+        r0.pointee = dtU32Resolved.pointee ∧ r0.isPointeeOnly = false) ∧
+      env.constArgs = [] ∧ env.traitArgs = [.Impl 0 [] [] []] := by
+  rcases env with ⟨tys, cs, trs⟩
+  cases tys with
+  | nil => cases h
+  | cons r0 tys' =>
+    cases tys' with
+    | cons head tail =>
+      have hbot : ((ResolvedTy.beqExact r0 dtU32Resolved && false) &&
+          (cs == []) && ResolvedTraitRef.beqListExact trs [.Impl 0 [] [] []]) = true := h
+      simp at hbot
+    | nil =>
+      cases cs with
+      | cons hd tl =>
+        have hbot : ((ResolvedTy.beqExact r0 dtU32Resolved && true) &&
+            false && ResolvedTraitRef.beqListExact trs [.Impl 0 [] [] []]) = true := h
+        simp at hbot
+      | nil =>
+        cases trs with
+        | nil =>
+          have hbot : ((ResolvedTy.beqExact r0 dtU32Resolved && true) && true && false) = true := h
+          simp at hbot
+        | cons t0 trs' =>
+          cases trs' with
+          | cons hd tl =>
+            have hbot : ((ResolvedTy.beqExact r0 dtU32Resolved && true) && true &&
+                (ResolvedTraitRef.beqExact t0 (.Impl 0 [] [] []) && false)) = true := h
+            simp at hbot
+          | nil =>
+            cases t0 with
+            | Builtin _ _ _ | Dyn _ _ _ _ _ _ _ _ _ | NoopDestruct | UnknownDestruct | UnsupportedDynAssocBound _ =>
+              have hbot : ((ResolvedTy.beqExact r0 dtU32Resolved && true) && true &&
+                  (false && true)) = true := h
+              simp at hbot
+            | Impl id0 ts0 cs0 trs0 =>
+              cases ts0 with
+              | cons hd tl =>
+                have hbot : ((ResolvedTy.beqExact r0 dtU32Resolved && true) && true &&
+                    ((((id0 == 0 && false) && (cs0 == [])) &&
+                      ResolvedTraitRef.beqListExact trs0 []) && true)) = true := h
+                simp at hbot
+              | nil =>
+                cases cs0 with
+                | cons hd tl =>
+                  have hbot : ((ResolvedTy.beqExact r0 dtU32Resolved && true) && true &&
+                      ((((id0 == 0 && true) && false) &&
+                        ResolvedTraitRef.beqListExact trs0 []) && true)) = true := h
+                  simp at hbot
+                | nil =>
+                  cases trs0 with
+                  | cons hd tl =>
+                    have hbot : ((ResolvedTy.beqExact r0 dtU32Resolved && true) && true &&
+                        ((((id0 == 0 && true) && true) && false) && true)) = true := h
+                    simp at hbot
+                  | nil =>
+                    have hok : (ResolvedTy.beqExact r0 dtU32Resolved && (id0 == 0)) = true := by
+                      have h' : ((ResolvedTy.beqExact r0 dtU32Resolved && true) && true &&
+                          ((((id0 == 0 && true) && true) && true) && true)) = true := h
+                      simpa [Bool.and_true] using h'
+                    simp only [Bool.and_eq_true, beq_iff_eq] at hok
+                    rcases hok with ⟨hr0, rfl⟩
+                    simp only [ResolvedTy.beqExact, Bool.and_eq_true, beq_iff_eq] at hr0
+                    rcases hr0 with ⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨hr_ty, hr_pt⟩, hr_po⟩, _⟩, _⟩, _⟩, _⟩, _⟩, _⟩, _⟩, _⟩, _⟩
+                    exact ⟨⟨r0, rfl, hr_ty, hr_pt, hr_po⟩, rfl, rfl⟩
+
 private theorem polyTraitTbl_fnOfKey_inv {funId : Nat} {env : MonoEnv} {fnName : FnName}
     (h : polyTraitTbl.fnOfKey { funId, env } = some fnName) :
     (funId = 3 ∧ env = { tyArgs := [], constArgs := [], traitArgs := [] } ∧ fnName = ⟨mkName 0⟩) ∨
-    (funId = 1 ∧ env = { tyArgs := [dtU32Resolved], constArgs := [], traitArgs := [.Impl 0 [] [] []] } ∧ fnName = ⟨mkName 1⟩) ∨
+    (funId = 1 ∧ (∃ r0, env.tyArgs = [r0] ∧ r0.ty = dtU32Resolved.ty ∧
+        r0.pointee = dtU32Resolved.pointee ∧ r0.isPointeeOnly = false) ∧
+      env.constArgs = [] ∧ env.traitArgs = [.Impl 0 [] [] []] ∧ fnName = ⟨mkName 1⟩) ∨
     (funId = 0 ∧ env = { tyArgs := [], constArgs := [], traitArgs := [] } ∧ fnName = ⟨mkName 2⟩) := by
   dsimp [polyTraitTbl] at h
   split at h
-  · rename_i heq; simp only [beq_iff_eq, MonoKey.mk.injEq] at heq; cases h
-    exact Or.inl ⟨heq.1, heq.2.1, rfl⟩
+  · rename_i h3
+    cases h
+    change (funId == 3 && (env == { tyArgs := [], constArgs := [], traitArgs := [] }) &&
+      (false == false) && (([] : List Nat) == []) && (([] : List Nat) == [])) = true at h3
+    simp only [Bool.and_eq_true] at h3
+    have hfid : funId = 3 := by simpa [beq_iff_eq] using h3.1.1.1.1
+    have henv : env = { tyArgs := [], constArgs := [], traitArgs := [] } :=
+      monoEnv_empty_of_beq h3.1.1.1.2
+    exact Or.inl ⟨hfid, henv, rfl⟩
   · split at h
-    · rename_i heq; simp only [beq_iff_eq, MonoKey.mk.injEq] at heq; cases h
-      exact Or.inr (Or.inl ⟨heq.1, heq.2.1, rfl⟩)
+    · rename_i h1
+      cases h
+      change (funId == 1 &&
+        (env == { tyArgs := [dtU32Resolved], constArgs := [], traitArgs := [.Impl 0 [] [] []] }) &&
+        (false == false) && (([] : List Nat) == []) && (([] : List Nat) == [])) = true at h1
+      simp only [Bool.and_eq_true] at h1
+      have hfid : funId = 1 := by simpa [beq_iff_eq] using h1.1.1.1.1
+      have henv := monoEnv_u32_impl0_of_beq h1.1.1.1.2
+      exact Or.inr (Or.inl ⟨hfid, henv.1, henv.2.1, henv.2.2, rfl⟩)
     · split at h
-      · rename_i heq; simp only [beq_iff_eq, MonoKey.mk.injEq] at heq; cases h
-        exact Or.inr (Or.inr ⟨heq.1, heq.2.1, rfl⟩)
+      · rename_i h0
+        cases h
+        change (funId == 0 && (env == { tyArgs := [], constArgs := [], traitArgs := [] }) &&
+          (false == false) && (([] : List Nat) == []) && (([] : List Nat) == [])) = true at h0
+        simp only [Bool.and_eq_true] at h0
+        have hfid : funId = 0 := by simpa [beq_iff_eq] using h0.1.1.1.1
+        have henv : env = { tyArgs := [], constArgs := [], traitArgs := [] } :=
+          monoEnv_empty_of_beq h0.1.1.1.2
+        exact Or.inr (Or.inr ⟨hfid, henv, rfl⟩)
       · cases h
 
 private theorem val_valid_dtU32Ty_elim {T : Type} [Target T]
@@ -1117,79 +1658,33 @@ private theorem cfg_region_wp_of_LCfgWP {T : Type} [Target T] {hlc : HasLC} {GF 
   iintro Hframe Hpool Hwp
   iapply (LCfgWP_elim κ γt γf TermPost tid) $$ Hwp Hframe Hpool
 
-private theorem lfn_wp_of_LCfgWP_ctx {T : Type} [Target T] {hlc : HasLC} {GF : BundledGFunctors}
-    [InvGS_gen hlc GF] [BasicMemGS T GF] [OutputGS GF] [ThreadStatusGS GF] [ParLockGS GF]
-    [LLBCBaseGS GF] {pc : ProgCtx T} {sem : SemCtx T GF pc} (κ : InstCtx T GF pc sem)
-    (TermPost : TerminationInfo → IProp GF) (func : Function) (spec : LFnSpec GF)
-    (P : IProp GF) [Persistent P]
-    (hbody : ∀ (γt : LLBCThreadId) (γf : GName) (F : CoPset)
-      (tid : ThreadId) (callers : SpecList (StackFrame (BasicMem T)))
-      (caller_fr callee_fr : StackFrame (BasicMem T))
-      (nb : BbName) (ub : Option BbName)
-      (caller_ret_ptr ret_ptr : ThinPointer (BasicProvenance Unit))
-      (arg_ptrs : SpecList (ThinPointer (BasicProvenance Unit)))
-      (args : SpecList (MrValue × MiniRust.Ty)) (callee_ret_ty : MiniRust.Ty)
-      (st : ThreadState) (up : SpecList (ThinPointer (BasicProvenance Unit))),
-      P -∗
-      ⌜st = .Enabled ∧
-        func.locals.get func.ret = some callee_ret_ty ∧
-        callee_fr.func = func ∧
-        callee_fr.stack_pop_action = .BackToCaller (some nb) ub caller_ret_ptr ∧
-        callee_fr.next_block = func.start ∧
-        callee_fr.next_stmt = 0 ∧
-        callee_fr.extra = () ∧
-        List.Perm callee_fr.locals.entries ((func.ret, ret_ptr) :: func.args.zip arg_ptrs) ∧
-        func.args.length = args.length ∧
-        arg_ptrs.length = args.length⌝ -∗
-      spec.Pre γt args -∗
-      live_frame_ret_pts T pc.env callee_fr ret_ptr callee_ret_ty -∗
-      live_frame_args_pts T pc.env callee_fr func.args arg_ptrs args -∗
-      live_place_pts_uninit T pc.env { ptr := caller_ret_ptr.widen none, aligned := true } (.own 1) callee_ret_ty -∗
-      (∀ ret_val caller_th',
-        ⌜({ stack := callers ++ [caller_fr], state := st, unwind_payloads := up } :
-          Thread (BasicMem T)).jumpToBlock nb = .ret caller_th'⌝ -∗
-        spec.Post γt ret_val -∗
-        NaPool γt F -∗
-        live_place_pts T pc.env { ptr := caller_ret_ptr.widen none, aligned := true } (.own 1) ret_val callee_ret_ty -∗
-        threadWP pc.env TermPost tid caller_th') -∗
-      LCfgWP κ γt γf TermPost tid F (fun _ _ => iprop(False))
-        { stack := callers ++ [caller_fr, callee_fr], state := st, unwind_payloads := up }) :
-    P ⊢@{IProp GF} lfn_wp pc TermPost func spec := by
-  unfold lfn_wp live_fn_wp
-  iintro #HP %γt %F %tid %callers %caller_fr %nb %ub %caller_ret_ptr %st %up
-    %callee_fr %ret_ptr %arg_ptrs %args %callee_ret_ty %hp ⟨Hpre, Hpool⟩ Hret Hargs Hdst Hcont
-  iapply threadWP_fupd
-  imod (LLBCFrame.alloc_empty κ γt) with ⟨%γf, Hframe⟩
-  imodintro
-  iapply (LCfgWP_adequacy κ γt γf TermPost tid (fun _ _ => iprop(False)))
-  isplitl [Hpre Hret Hargs Hdst Hcont]
-  · iapply (hbody γt γf F tid callers caller_fr callee_fr nb ub caller_ret_ptr
-      ret_ptr arg_ptrs args callee_ret_ty st up) $$ HP [] Hpre Hret Hargs Hdst [Hcont]
-    · ipureintro; exact hp
-    · iintro %rv %cth %hjmp Hp Hpool' Hpts
-      iapply Hcont $$ [] [Hp Hpool'] Hpts
-      · ipureintro; exact hjmp
-      · isplitl [Hp]; · iexact Hp
-        iexact Hpool'
-  · iframe Hframe Hpool
-    iintro %bb %th' _ _ _ Hfalse
-    iexfalso; iexact Hfalse
-
-/-- **Part 1 Core Verification**: both `impl_get_u32` and the generic `call_method<T: MyTrait>`
-    (for ANY `κ` satisfying `callMethodPolySpec.validInst κ`) are verified ONCE inside
-    `LAllPolyAndUnsafeSpecs` via `LAllPolyAndUnsafeSpecs_loeb_split`, using
-    `lcfg_call_poly_trait_static_uninit` and `lcfg_call_poly_trait_static_live`. -/
+/-- **Part 1 Core Verification**: verifies both `impl_get_u32` and the `u32`-instantiated
+    `polyTraitTbl` entry for `call_method<T: MyTrait>` (for ANY `κ` matching `polyTraitTbl`'s
+    `u32` `MonoEnv` entry and satisfying `callMethodPolySpec.validInst κ`) through the
+    polymorphic `PolyFnSpec` / `shrValPlace` interface via `LAllPolyAndUnsafeSpecs_loeb_split`,
+    `lcfg_call_poly_trait_static_uninit`, and `lcfg_call_poly_trait_static_live`. -/
 theorem traitPolySpecs_verified {hlc : HasLC} {GF : BundledGFunctors}
     [InvGS_gen hlc GF] [BasicMemGS X86_64 GF] [OutputGS GF] [ThreadStatusGS GF] [ParLockGS GF]
     [LLBCBaseGS GF] (pc : ProgCtx X86_64) (sem : SemCtx X86_64 GF pc)
     (TermPost : TerminationInfo → IProp GF)
     (hpc_bundle : pc.bundle = polyTraitBundle)
     (hpc_prog : pc.env.prog = polyTraitProg)
-    (hfn_dom : ∃ fnPtr : MrThinPtr, FnPtrDomValid pc.env ⟨mkName 2⟩ fnPtr) :
+    (hfn_dom : ∃ fnPtr : MrThinPtr, FnPtrDomValid pc.env ⟨mkName 2⟩ fnPtr)
+    (p₀ : MrPtr)
+    (CallGuard : InstCtx X86_64 GF pc sem → LLBCThreadId → MrPtr → LLBCVal → IProp GF :=
+      fun _ _ _ _ => iprop(emp)) :
     ⊢@{IProp GF}
-      LAllPolyAndUnsafeSpecs pc sem polyTraitTbl TermPost (polyTraitSpecs pc sem) (fun _ => none) := by
+      LAllPolyAndUnsafeSpecs pc sem polyTraitTbl TermPost
+        (polyTraitSpecs pc sem
+          (fun _ p _ => iprop(⌜p = p₀⌝))
+          (fun κ γt p v => iprop(⌜p = p₀⌝ ∗ CallGuard κ γt p v)))
+        (fun _ => none) := by
   obtain ⟨fnPtr2, hfn_dom2⟩ := hfn_dom
-  iapply (LAllPolyAndUnsafeSpecs_loeb_split pc sem polyTraitTbl TermPost (polyTraitSpecs pc sem) (fun _ => none))
+  iapply (LAllPolyAndUnsafeSpecs_loeb_split pc sem polyTraitTbl TermPost
+    (polyTraitSpecs pc sem
+      (fun _ p _ => iprop(⌜p = p₀⌝))
+      (fun κ γt p v => iprop(⌜p = p₀⌝ ∗ CallGuard κ γt p v)))
+    (fun _ => none))
   imodintro
   iintro #Hlater
   isplit
@@ -1221,11 +1716,11 @@ theorem traitPolySpecs_verified {hlc : HasLC} {GF : BundledGFunctors}
           rcases a with ⟨mv, ty⟩
           dsimp only [implGetU32PolySpec]
           iintro %hp Hpre Hret Hargs Hdst Hcont
-          obtain ⟨rfl, hret_eq, hfr_eq, hpop, hstart, hstmt0, _, hperm, hlen1, hlen2⟩ := hp
+          obtain ⟨rfl, hret_eq, hfr_eq, hpop, hstart, hstmt0, _, hperm, hlen1, hlen2, _⟩ := hp
           have hcret : callee_ret_ty = dtU32Ty := by cases hret_eq; rfl
           subst hcret
-          icases Hpre with ⟨%p, %n, %⟨rmv, rty, hmeta, hinb_p, hcan⟩, Hpts_half, #Hinb_p⟩
-          subst rmv rty
+          icases Hpre with ⟨%p, %n, %⟨rmv, rty, hmeta, hinb_p, hcan⟩, Hpts_half, #Hinb_p, %hp_eq⟩
+          subst rmv rty p
           cases arg_ptrs with
           | nil => simp at hlen2
           | cons arg1_ptr arg_ptrs_tail =>
@@ -1233,7 +1728,7 @@ theorem traitPolySpecs_verified {hlc : HasLC} {GF : BundledGFunctors}
             | cons => simp at hlen2
             | nil =>
               iunfold live_frame_ret_pts at Hret
-              icases Hret with ⟨%ret_id, %ret_sz, %ret_al, %⟨_, hret_prov, _, _, hret_lay⟩, Hret_tok, Hret_uninit⟩
+              icases Hret with ⟨%ret_id, %ret_sz, %ret_al, %⟨_, hret_prov, _, _, hret_lay, _⟩, Hret_tok, Hret_uninit⟩
               irevert Hargs
               simp only [live_frame_args_pts, dtImplGetU32MonoFn, List.zip_cons_cons, List.zip_nil_right, listSep]
               iintro Hargs
@@ -1291,24 +1786,24 @@ theorem traitPolySpecs_verified {hlc : HasLC} {GF : BundledGFunctors}
                 _ _ _ _ .rfl)
               iapply (lplace_deref_ref_live_pts κ γt γf (threadWP pc.env TermPost) NoErrPost tid
                 _ _ _ _ _ .rfl)
-              icases live_place_pts_extract_layout pc.env ⟨p, true⟩ (.own (1 : Qp).half) (.Int n) dtU32Ty $$ Hpts_half with
+              icases live_place_pts_extract_layout pc.env ⟨p₀, true⟩ (.own (1 : Qp).half) (.Int n) dtU32Ty $$ Hpts_half with
                 ⟨%psz, %pal, ⟨%hplay, _, %hpal_ok, _⟩, Hp_p⟩
               have hsz_eq : psz = dtSz4 ∧ pal = dtAl4 := by
                 rw [dtU32Ty_layout] at hplay; cases hplay; exact ⟨rfl, rfl⟩
               obtain ⟨rfl, rfl⟩ := hsz_eq
               have hsp : dtU32RefPtrTy.safePointee = some dtU32RefPointee := rfl
-              have hsz : pc.env.computeSize dtU32RefPointee.layout p.metadata = .ret dtSz4 := by
+              have hsz : pc.env.computeSize dtU32RefPointee.layout p₀.metadata = .ret dtSz4 := by
                 rw [hmeta]; rfl
-              have hal_pt : pc.env.computeAlign dtU32RefPointee.layout p.metadata = .ret dtAl4 := by
+              have hal_pt : pc.env.computeAlign dtU32RefPointee.layout p₀.metadata = .ret dtAl4 := by
                 rw [hmeta]; rfl
               have hlay_u32 : dtU32Ty.layout X86_64 = .ret (.Sized dtSz4 dtAl4) := rfl
-              have hal_u32 : pc.env.computeAlign (.Sized dtSz4 dtAl4) p.metadata = .ret dtAl4 := by
+              have hal_u32 : pc.env.computeAlign (.Sized dtSz4 dtAl4) p₀.metadata = .ret dtAl4 := by
                 rw [hmeta]; rfl
               have hdt4 : Size.fromBytesConst 4 = dtSz4 := rfl
               irevert Hinb_p
               rw [hdt4]
               iintro #Hinb_p
-              have hderef_arg := iwp_checkValueDeref_u32_live TermPost tid pc.env p (1 : Qp).half n hmeta
+              have hderef_arg := iwp_checkValueDeref_u32_live TermPost tid pc.env p₀ (1 : Qp).half n hmeta
               have hstack0 : { ptr := ret_ptr.widen none, aligned := true } = stackPlace ret_id ret_ptr.addr := by
                 rw [hret_ptr_eq]; rfl
               have hstack1 : { ptr := arg1_ptr.widen none, aligned := true } = stackPlace arg1_id arg1_ptr.addr := by
@@ -1318,7 +1813,7 @@ theorem traitPolySpecs_verified {hlc : HasLC} {GF : BundledGFunctors}
               rw [hstack0, hstack1]
               iintro Hret_uninit Harg1_pts
               ihave Hld := lval_load_local_live κ γt γf (threadWP pc.env TermPost) NoErrPost tid (F := F)
-                _ callee_fr 1 arg1_id arg1_ptr.addr (.Ptr dtU32RefPtrTy) arg1_sz arg1_al (.own 1) (.Ptr p)
+                _ callee_fr 1 arg1_id arg1_ptr.addr (.Ptr dtU32RefPtrTy) arg1_sz arg1_al (.own 1) (.Ptr p₀)
                 _ hcur_fr (dtU32RefPtrTy_wf pc.env.prog) hderef_arg $$ Hlocal1 Harg1_pts [Hp_p]
               · isplitl [Hp_p]; · iexact Hp_p
                 iexact Hinb_p
@@ -1326,7 +1821,7 @@ theorem traitPolySpecs_verified {hlc : HasLC} {GF : BundledGFunctors}
                 [Hret_uninit Hret_tok Harg1_tok Hdst Hcont] Hld
               iintro %mv %mty ⟨%⟨rmv, rmty⟩, Harg1_p', Hp_p, _⟩
               subst rmv rmty
-              iexists dtU32RefPtrTy, dtU32RefPointee, ⟨p, true⟩, (.own (1 : Qp).half), (.Int n),
+              iexists dtU32RefPtrTy, dtU32RefPointee, ⟨p₀, true⟩, (.own (1 : Qp).half), (.Int n),
                 dtU32Ty, dtSz4, dtAl4, (.Sized dtSz4 dtAl4), dtAl4
               isplitr; · ipureintro; exact ⟨rfl, rfl, hsp, hal_pt, hsz, dtU32Ty_layout, hlay_u32, hal_u32, hpal_ok⟩
               isplitl [Hp_p]; · iexact Hp_p
@@ -1335,7 +1830,7 @@ theorem traitPolySpecs_verified {hlc : HasLC} {GF : BundledGFunctors}
               iexists (.own (1 : Qp).half), (.Int n)
               isplitr; · ipureintro; exact ⟨dtU32Ty_wf pc.env.prog, by unfold dtU32Ty Ty.hasNoSafePtrs; rfl⟩
               isplitl [Hp_p]; · iexact Hp_p
-              iintro _
+              iintro Hp_p_ret
               isplitr; · ipureintro; exact ⟨rfl, polyTrait_widePtrWf, dtU32Ty_wf pc.env.prog⟩
               isplitl [Hret_uninit]; · iexact Hret_uninit
               isplitr; · unfold val_valid dtU32Ty; ipureintro; exact hcan
@@ -1363,11 +1858,11 @@ theorem traitPolySpecs_verified {hlc : HasLC} {GF : BundledGFunctors}
               have hnodup1 : (((fr1.func.ret, ret_ptr) :: fr1.func.args.zip [arg1_ptr]).map Prod.fst).Nodup := by
                 change (((callee_fr.func.ret, ret_ptr) :: callee_fr.func.args.zip [arg1_ptr]).map Prod.fst).Nodup
                 rw [hfr_eq]; exact hnodup
-              have hlen1' : fr1.func.args.length = [(Value.Ptr p, MiniRust.Ty.Ptr dtU32RefPtrTy)].length := by
+              have hlen1' : fr1.func.args.length = [(Value.Ptr p₀, MiniRust.Ty.Ptr dtU32RefPtrTy)].length := by
                 change callee_fr.func.args.length = _; rw [hfr_eq]; exact hlen1
               irevert Hret_live; rw [← hstack0]; iintro Hret_live
               iapply (dt_return_u32_live κ γt γf TermPost tid _ caller_fr fr1 callers up blk0 nb ub
-                caller_ret_ptr ret_ptr [arg1_ptr] [(.Ptr p, .Ptr dtU32RefPtrTy)] n hbb0' hstmts1 rfl
+                caller_ret_ptr ret_ptr [arg1_ptr] [(.Ptr p₀, .Ptr dtU32RefPtrTy)] n hbb0' hstmts1 rfl
                 hpop hret1 hperm1 hnodup1 hlen1' hlen2 hcan ret_id ret_sz ret_al hret_prov hret_lay)
               isplitl [Hret_tok]; · iexact Hret_tok
               isplitl [Hret_live]; · iexact Hret_live
@@ -1383,28 +1878,41 @@ theorem traitPolySpecs_verified {hlc : HasLC} {GF : BundledGFunctors}
                 · itrivial
               isplitl [Hdst]; · iexact Hdst
               iintro %cth %hjmp Hpool_ret Hdst_ret
-              iapply Hcont $$ [] [] Hpool_ret Hdst_ret
+              iapply Hcont $$ [] [Hp_p_ret] Hpool_ret Hdst_ret
               · ipureintro; exact hjmp
-              · iexists n; ipureintro; exact ⟨rfl, hcan⟩
-    · -- Case `funId = 1`: `call_method<T: MyTrait>` (proved ONCE for ANY `κ` satisfying `callMethodPolySpec.validInst κ`)
+              · iexists p₀, n
+                isplitr; · ipureintro; exact ⟨rfl, hcan⟩
+                isplitl [Hp_p_ret]; · iexact Hp_p_ret
+                ipureintro; rfl
+    · -- Case `funId = 1`: `call_method<T: MyTrait>` (verified for ANY `κ` matching `polyTraitTbl`'s `u32` `MonoEnv` entry)
       subst funId
       simp only [polyTraitSpecs] at hps; cases hps
-      rcases hkey' with ⟨h, _⟩ | ⟨_, henv, rfl⟩ | ⟨h, _⟩
+      rcases hkey' with ⟨h, _⟩ | ⟨_, ⟨r0, hty0, hr0_ty, hr0_pt, hr0_po⟩, hcs0, htrs0, rfl⟩ | ⟨h, _⟩
       · cases h
       rotate_left; · cases h
       have hfn_eq : func = dtCallMethodU32MonoFn := by
         have h' : polyTraitProg.functions.get ⟨mkName 1⟩ = some func := by rw [← hpc_prog]; exact hfn
         cases h'; rfl
       subst hfn_eq
-      rcases hval with ⟨I0, tr0, assocI, htyArgs, hconstArgs, htraitArgs, hassoc, hmask⟩
-      have hI0_res : I0.resolvedTy = dtU32Resolved := by
-        have h' : [I0.resolvedTy] = [dtU32Resolved] := by
-          simpa [InstCtx.monoEnv, htyArgs] using congrArg MonoEnv.tyArgs henv
+      rcases hval with ⟨I0, tr0, assocI, htyArgs, hconstArgs, htraitArgs, hassoc, hmask, hunsteps, hshare_steps⟩
+      have hI0_eq_r0 : I0.resolvedTy = r0 := by
+        have h' : [I0.resolvedTy] = [r0] := by
+          simpa [InstCtx.monoEnv, htyArgs] using hty0
         exact List.cons.inj h' |>.1
-      have hI0_pt : I0.resolvedTy.pointee = dtU32RefPointee := by rw [hI0_res]; rfl
-      have hI0_ty : I0.resolvedTy.ty = dtU32Ty := by rw [hI0_res]; rfl
+      have hI0_pt : I0.resolvedTy.pointee = dtU32RefPointee := by
+        rw [hI0_eq_r0, hr0_pt]; rfl
+      have hI0_ty : I0.resolvedTy.ty = dtU32Ty := by
+        rw [hI0_eq_r0, hr0_ty]; rfl
+      have htr0_ref : tr0.resolvedRef = .Impl 0 [] [] [] := by
+        have h' : [tr0.resolvedRef] = [.Impl 0 [] [] []] := by
+          simpa [InstCtx.monoEnv, htraitArgs] using htrs0
+        exact List.cons.inj h' |>.1
       iapply (lfn_wp_of_LCfgWP_ctx κ TermPost dtCallMethodU32MonoFn _
-        (iprop(▷ LAllPolyAndUnsafeSpecs pc sem polyTraitTbl TermPost (polyTraitSpecs pc sem) (fun _ => none))) ?_) $$ Hlater
+        (iprop(▷ LAllPolyAndUnsafeSpecs pc sem polyTraitTbl TermPost
+          (polyTraitSpecs pc sem
+            (fun _ p _ => iprop(⌜p = p₀⌝))
+            (fun κ γt p v => iprop(⌜p = p₀⌝ ∗ CallGuard κ γt p v)))
+          (fun _ => none))) ?_) $$ Hlater
       intro γt γf F tid callers caller_fr callee_fr nb ub caller_ret_ptr ret_ptr arg_ptrs args callee_ret_ty st up
       cases args with
       | nil =>
@@ -1419,18 +1927,19 @@ theorem traitPolySpecs_verified {hlc : HasLC} {GF : BundledGFunctors}
           rcases a with ⟨mv, ty⟩
           simp only [callMethodPolySpec, htyArgs]
           iintro #Hlat %hp Hpre Hret Hargs Hdst Hcont
-          obtain ⟨rfl, hret_eq, hfr_eq, hpop, hstart, hstmt0, _, hperm, hlen1, hlen2⟩ := hp
+          obtain ⟨rfl, hret_eq, hfr_eq, hpop, hstart, hstmt0, _, hperm, hlen1, hlen2, _⟩ := hp
           have hcret : callee_ret_ty = dtU32Ty := by cases hret_eq; rfl
           subst hcret
           icases Hpre with ⟨%p, %v, %sz, %al,
-            %⟨rmv, rty, hmeta, hinb_p, hI0_lay, hdf, hnoloans, hnobot, hnoouter, hnocell⟩, Hshr, #Hinb_p⟩
-          subst rmv rty
+            %⟨rmv, rty, hmeta, hinb_p, hI0_lay, hdf, hnoloans, hnobot, hnoouter, hnocell⟩,
+            Hshr, #Hinb_p, %hp0_eq, Hcall_guard⟩
+          subst rmv rty p
           have hsz_al : sz = dtSz4 ∧ al = dtAl4 := by
             rw [hI0_pt] at hI0_lay; cases hI0_lay; exact ⟨rfl, rfl⟩
           obtain ⟨rfl, rfl⟩ := hsz_al
           have hty_eq : MiniRust.Ty.Ptr (.Ref .Immutable I0.resolvedTy.pointee) = .Ptr dtU32RefPtrTy := by
             rw [hI0_pt]; rfl
-          rw [hty_eq] at hlen1 ⊢
+          rw [hty_eq] at hlen1 hlen2 ⊢
           cases arg_ptrs with
           | nil => simp at hlen2
           | cons arg1_ptr arg_ptrs_tail =>
@@ -1438,7 +1947,7 @@ theorem traitPolySpecs_verified {hlc : HasLC} {GF : BundledGFunctors}
           | cons => simp at hlen2
           | nil =>
           iunfold live_frame_ret_pts at Hret
-          icases Hret with ⟨%ret_id, %ret_sz, %ret_al, %⟨_, hret_prov, _, _, hret_lay⟩, Hret_tok, Hret_uninit⟩
+          icases Hret with ⟨%ret_id, %ret_sz, %ret_al, %⟨_, hret_prov, _, _, hret_lay, _⟩, Hret_tok, Hret_uninit⟩
           irevert Hargs
           simp only [live_frame_args_pts, dtCallMethodU32MonoFn, List.zip_cons_cons, List.zip_nil_right, listSep]
           iintro Hargs
@@ -1474,20 +1983,27 @@ theorem traitPolySpecs_verified {hlc : HasLC} {GF : BundledGFunctors}
             (by rw [hfr_eq]; rfl) (harg1_ptr_eq ▸ hloc_arg1) $$ Harg1_info
           have hofpoly0 : TyApp.ofPoly κ 0 = .poly 0 [.base 0] [] [.clause 0] := by
             simp [TyApp.ofPoly, htyArgs, hconstArgs, htraitArgs]
-          have hres_base0 : TyApp.resolve? X86_64 pc κ (.poly 0 [.base 0] [] [.clause 0]) false 64 = .ok dtU32Resolved := by
+          have hres_base0 : TyApp.resolve? X86_64 pc κ (.poly 0 [.base 0] [] [.clause 0]) false 64 =
+              .ok r0 := by
             rw [← hofpoly0]
             refine (TyApp.resolve?_ofPoly pc κ 0 false 64).trans ?_
             simp only [InstCtx.resolvePoly?, hpc_bundle]
-            rw [henv]; unfold MiniRust.Poly.resolvePoly?; rw [getPolyTy?_0]; rfl
-          have hrl_base0 : TyApp.resolveList? X86_64 pc κ [.base 0] true 64 = .ok [dtU32Resolved] := by
-            simp [TyApp.resolveList?, TyApp.resolve?, htyArgs, hI0_res]; rfl
+            rw [resolvePoly?_0_step _ _ 63]
+            unfold MiniRust.Poly.resolvePoly?
+            rw [getPolyTy?_0]
+            dsimp only [bind, Except.bind, Pure.pure, Except.pure]
+            simp [InstCtx.monoEnv, htyArgs, hI0_eq_r0, hr0_po]
+            rw [← hr0_po]
+          have hrl_base0 : TyApp.resolveList? X86_64 pc κ [.base 0] true 64 = .ok [r0] := by
+            simp [TyApp.resolveList?, TyApp.resolve?, htyArgs, hI0_eq_r0,
+              bind, Except.bind, Pure.pure, Except.pure]
           have htrs_base0 : TyApp.resolveTraitArgs? X86_64 pc κ [.clause 0] = .ok [tr0.resolvedRef] := by
             simp [TyApp.resolveTraitArgs?, TraitArg.resolve?, htraitArgs]; rfl
-          have hshr_I0 : shrValPlace κ γt 1 ⟨p, true⟩ 0 v = I0.shrPlace γt 1 ⟨p, true⟩ v := by
+          have hshr_I0 : shrValPlace κ γt 1 ⟨p₀, true⟩ 0 v = I0.shrPlace γt 1 ⟨p₀, true⟩ v := by
             unfold shrValPlace
             rw [hofpoly0]
             rw [evalTyAppPreds_poly_shrPlace_typeVar κ hres_base0 hrl_base0 htrs_base0
-              (by rw [hpc_bundle]; exact getPolyTy?_0) rfl γt 1 ⟨p, true⟩ v]
+              (by rw [hpc_bundle]; exact getPolyTy?_0) rfl γt 1 ⟨p₀, true⟩ v]
             rw [evalTyAppPreds_shrPlace]; unfold evalShrPlace
             simp [htyArgs]
           rw [hshr_I0]
@@ -1496,23 +2012,24 @@ theorem traitPolySpecs_verified {hlc : HasLC} {GF : BundledGFunctors}
           unfold LCfgWP
           iintro Hframe Hpool
           iapply cfg_region_wp_fupd
-          imod (I0.unshare_keyed γt ⟨p, true⟩ v ⊤ F (by simp [hmask])) $$ [Hshr Hpool] with
+          imod (I0.unshare_keyed_zero γt ⟨p₀, true⟩ v ⊤ F (by simp [hmask]) (hunsteps v)) $$ [Hshr Hpool] with
             ⟨%v_own, %hrel, Hown, Hpool'⟩
           · iframe Hshr Hpool
           have hv_eq : v_own = v := ShareRel.eq_of_isDeepFreezeVal_right hrel hdf
           subst v_own
-          icases (I0.ownPlace_iff_ownVal γt ⟨p, true⟩ v hnoouter hnobot hnocell).mp $$ Hown with
-            ⟨%mv0, Hpts_full, Hconc, _⟩
+          icases (I0.ownPlace_iff_ownVal γt ⟨p₀, true⟩ v (by rw [hI0_pt]; rfl)
+            hnoouter hnobot hnocell (.inl (by rw [hI0_pt]; rfl))).mp $$ Hown with
+            ⟨%mv0, Hpts_full, Hconc, Hown_no⟩
           irevert Hpts_full; rw [hI0_ty]; iintro Hpts_full
-          icases dt_live_place_pts_u32_extract pc.env ⟨p, true⟩ (.own 1) mv0 $$ Hpts_full with
+          icases dt_live_place_pts_u32_extract pc.env ⟨p₀, true⟩ (.own 1) mv0 $$ Hpts_full with
             ⟨%n, %⟨rmv0, hcan⟩, Hpts_full'⟩
           subst rmv0
           have hqp_half : (.own 1 : DFrac) = .own ((1 : Qp).half + (1 : Qp).half) := by
             rw [Qp.half_add_half]
-          have hpts_split : live_place_pts X86_64 pc.env ⟨p, true⟩ (.own 1) (.Int n) dtU32Ty ⊢@{IProp GF}
-              live_place_pts X86_64 pc.env ⟨p, true⟩ (.own (1 : Qp).half) (.Int n) dtU32Ty ∗
-              live_place_pts X86_64 pc.env ⟨p, true⟩ (.own (1 : Qp).half) (.Int n) dtU32Ty := by
-            rw [hqp_half]; exact (live_place_pts_split_iff pc.env ⟨p, true⟩ (1 : Qp).half (1 : Qp).half
+          have hpts_split : live_place_pts X86_64 pc.env ⟨p₀, true⟩ (.own 1) (.Int n) dtU32Ty ⊢@{IProp GF}
+              live_place_pts X86_64 pc.env ⟨p₀, true⟩ (.own (1 : Qp).half) (.Int n) dtU32Ty ∗
+              live_place_pts X86_64 pc.env ⟨p₀, true⟩ (.own (1 : Qp).half) (.Int n) dtU32Ty := by
+            rw [hqp_half]; exact (live_place_pts_split_iff pc.env ⟨p₀, true⟩ (1 : Qp).half (1 : Qp).half
               (.Int n) dtU32Ty).mp
           icases hpts_split $$ Hpts_full' with ⟨Hpts_h1, Hpts_h2⟩
           imodintro
@@ -1535,10 +2052,28 @@ theorem traitPolySpecs_verified {hlc : HasLC} {GF : BundledGFunctors}
             rw [hfr_eq, hstart]; rfl
           have hres0 : resolveCalleeFull? X86_64 pc.bundle κ.monoEnv (.Trait 0 0 [] [] []) =
               .ok (.mono { funId := 0, env := (InstCtx.empty (T := X86_64) (GF := GF) (pc := pc) (sem := sem)).monoEnv }) := by
-            rw [hpc_bundle, henv]; exact resolveCalleeFull?_polyTrait_trait0
+            rw [hpc_bundle]
+            unfold resolveCalleeFull?
+            dsimp only [bind, Except.bind]
+            rw [resolveTraitRef?_polyTraitBundle_step _ 0 62]
+            unfold MiniRust.Poly.resolveTraitRef?
+            rw [getTraitRefDef?_0]
+            dsimp only [bind, Except.bind, Pure.pure, Except.pure]
+            rw [show ((0 : Nat) != 0) = false from rfl]
+            simp only [Bool.false_eq_true, ↓reduceIte]
+            have htr0_m : κ.monoEnv.traitArgs[0]? = some (.Impl 0 [] [] []) := by
+              simp [InstCtx.monoEnv, htraitArgs, htr0_ref]
+            rw [htr0_m]
+            dsimp only [bind, Except.bind]
+            rw [findTraitImpl?_0]
+            dsimp only [List.find?, resolveConstsAndTraits, List.mapM, List.mapM.loop,
+              List.forIn_nil, bind, Except.bind, Pure.pure, Except.pure]
+            rw [show ((0 : Nat) == 0) = true from rfl]
+            rfl
           have hci0 : CalleeInst X86_64 pc.bundle pc.env.prog polyTraitTbl κ.monoEnv (.Trait 0 0 [] [] []) (some ⟨mkName 2⟩) :=
             .mono _ _ ⟨mkName 2⟩ dtImplGetU32MonoFn hres0 rfl (by rw [hpc_prog]; rfl)
-          have hval_emp : (implGetU32PolySpec pc sem).validInst (InstCtx.empty (T := X86_64) (GF := GF) (pc := pc) (sem := sem)) :=
+          have hval_emp : (implGetU32PolySpec pc sem (fun _ p _ => iprop(⌜p = p₀⌝))).validInst
+              (InstCtx.empty (T := X86_64) (GF := GF) (pc := pc) (sem := sem)) :=
             ⟨rfl, rfl, rfl⟩
           have hwf_impl0 : Function.Wf X86_64 dtImplGetU32MonoFn pc.env.prog ∧
               Function.localsValidSize X86_64 dtImplGetU32MonoFn = true := by
@@ -1548,9 +2083,12 @@ theorem traitPolySpecs_verified {hlc : HasLC} {GF : BundledGFunctors}
             exact ⟨hok.1, hok.2⟩
           iapply (lcfg_call_poly_trait_static_uninit polyTrait_widePtrWf κ .empty γt γf TermPost tid
             (fun _ _ => iprop(False)) (callers ++ [caller_fr]) callee_fr up blk0 polyTraitTbl
-            (polyTraitSpecs pc sem) (fun _ => none) 0 0 [] [] [] 0 ⟨mkName 2⟩ .Rust
+            (polyTraitSpecs pc sem
+              (fun _ p _ => iprop(⌜p = p₀⌝))
+              (fun κ γt p v => iprop(⌜p = p₀⌝ ∗ CallGuard κ γt p v)))
+            (fun _ => none) 0 0 [] [] [] 0 ⟨mkName 2⟩ .Rust
             [.ByValue (.Load (.Local ⟨mkName 1⟩))] (.Local ⟨mkName 0⟩) ⟨mkName 1⟩ none
-            (implGetU32PolySpec pc sem) hval_emp fnPtr2 _
+            (implGetU32PolySpec pc sem (fun _ p _ => iprop(⌜p = p₀⌝))) hval_emp fnPtr2 _
             hbb0 (by rw [hstmt0]; rfl) rfl hci0 hres0 rfl hfn_dom2 .rfl)
           inext
           isplitr; · iexact Hlat
@@ -1560,7 +2098,7 @@ theorem traitPolySpecs_verified {hlc : HasLC} {GF : BundledGFunctors}
           ihave Hl0 := lplace_local κ γt γf (threadWP pc.env TermPost) NoErrPost tid
             _ callee_fr 0 ret_id ret_ptr.addr dtU32Ty ret_sz ret_al hcur0 $$ Hlocal0
           iapply (LPlaceWP_wand κ γt γf (threadWP pc.env TermPost) NoErrPost tid) $$
-            [Hret_uninit Harg1_pts Hpts_h1 Hpts_h2 Hret_tok Harg1_tok Hdst Hcont] Hl0
+            [Hret_uninit Harg1_pts Hpts_h1 Hpts_h2 Hconc Hown_no Hcall_guard Hret_tok Harg1_tok Hdst Hcont] Hl0
           iintro %pl0 %ty0 ⟨%hpl0, %hty0⟩
           subst hpl0 hty0
           have hstack0 : { ptr := ret_ptr.widen none, aligned := true } = stackPlace ret_id ret_ptr.addr := by
@@ -1572,15 +2110,15 @@ theorem traitPolySpecs_verified {hlc : HasLC} {GF : BundledGFunctors}
           rw [hstack0, hstack1]
           iintro Hret_uninit Harg1_pts
           icases live_place_pts_extract_valid pc.env (stackPlace arg1_id arg1_ptr.addr) (.own 1)
-            (.Ptr p) (.Ptr dtU32RefPtrTy) $$ Harg1_pts with ⟨Harg1_pts, #Hptr_v⟩
+            (.Ptr p₀) (.Ptr dtU32RefPtrTy) $$ Harg1_pts with ⟨Harg1_pts, #Hptr_v⟩
           isplitr; · ipureintro; exact ⟨rfl, rfl⟩
           isplitl [Hret_uninit]; · iexact Hret_uninit
           ihave Harg_w0 := dt_eval_load_ref_u32_arg κ γt γf TermPost tid
             { stack := callers ++ [caller_fr] ++ [callee_fr], state := .Enabled, unwind_payloads := up }
-            callee_fr 1 arg1_id arg1_ptr.addr arg1_sz arg1_al p (1 : Qp).half n hcur0 hmeta
+            callee_fr 1 arg1_id arg1_ptr.addr arg1_sz arg1_al p₀ (1 : Qp).half n hcur0 hmeta
             $$ Hlocal1 Harg1_pts Hpts_h1 Hinb_p
           iapply (LArgListWP_wand κ γt γf (threadWP pc.env TermPost) tid) $$
-            [Hpts_h2 Hret_tok Harg1_tok Hdst Hcont] Harg_w0
+            [Hpts_h2 Hconc Hown_no Hcall_guard Hret_tok Harg1_tok Hdst Hcont] Harg_w0
           iintro %evalArgs0 ⟨%heval0, Harg1_p', Hp_h1'⟩
           subst heval0
           iexists dtImplGetU32MonoFn, dtU32Ty
@@ -1600,12 +2138,20 @@ theorem traitPolySpecs_verified {hlc : HasLC} {GF : BundledGFunctors}
             itrivial
           isplitl [Hp_h1']
           · dsimp only [implGetU32PolySpec]
-            iexists p, n
+            iexists p₀, n
             isplitr; · ipureintro; exact ⟨rfl, rfl, hmeta, hinb_p, hcan⟩
             isplitl [Hp_h1']; · iexact Hp_h1'
-            have hdt4 : Size.fromBytesConst 4 = dtSz4 := rfl
-            rw [hdt4]; iexact Hinb_p
-          iintro %rv1 %th1 %hjmp1 _ Hret_live1
+            isplitr
+            · have hdt4 : Size.fromBytesConst 4 = dtSz4 := rfl
+              rw [hdt4]; iexact Hinb_p
+            · ipureintro; rfl
+          iintro %rv1 %th1 %hjmp1 Hpost1 Hret_live1
+          irevert Hpost1; dsimp only [implGetU32PolySpec]
+          iintro ⟨%p1, %n1, %⟨hrv1, _⟩, Hp_h1_ret, %hp1_eq⟩
+          subst p1
+          icases live_place_pts_agree pc.env ⟨p₀, true⟩ (.own (1 : Qp).half) (.own (1 : Qp).half)
+            (.Int n1) (.Int n) dtU32Ty $$ Hp_h1_ret Hpts_h2 with %heq_n1
+          cases heq_n1
           let fr1 : StackFrame (BasicMem X86_64) := callee_fr.jumpToBlock ⟨mkName 1⟩
           have hth1 : th1 = { stack := callers ++ [caller_fr] ++ [fr1], state := .Enabled, unwind_payloads := up } := by
             rw [Thread.jumpToBlock_append_singleton] at hjmp1
@@ -1615,9 +2161,12 @@ theorem traitPolySpecs_verified {hlc : HasLC} {GF : BundledGFunctors}
             dsimp [fr1, StackFrame.jumpToBlock]; rw [hfr_eq]; rfl
           iapply (lcfg_call_poly_trait_static_live polyTrait_widePtrWf κ .empty γt γf TermPost tid
             (fun _ _ => iprop(False)) (callers ++ [caller_fr]) fr1 up blk1 polyTraitTbl
-            (polyTraitSpecs pc sem) (fun _ => none) 0 0 [] [] [] 0 ⟨mkName 2⟩ .Rust
+            (polyTraitSpecs pc sem
+              (fun _ p _ => iprop(⌜p = p₀⌝))
+              (fun κ γt p v => iprop(⌜p = p₀⌝ ∗ CallGuard κ γt p v)))
+            (fun _ => none) 0 0 [] [] [] 0 ⟨mkName 2⟩ .Rust
             [.ByValue (.Load (.Local ⟨mkName 1⟩))] (.Local ⟨mkName 0⟩) ⟨mkName 2⟩ none
-            (implGetU32PolySpec pc sem) hval_emp fnPtr2 _
+            (implGetU32PolySpec pc sem (fun _ p _ => iprop(⌜p = p₀⌝))) hval_emp fnPtr2 _
             hbb1 (by dsimp [fr1, StackFrame.jumpToBlock, blk1]; rfl) rfl hci0 hres0 rfl hfn_dom2 .rfl)
           inext
           isplitr; · iexact Hlat
@@ -1635,7 +2184,7 @@ theorem traitPolySpecs_verified {hlc : HasLC} {GF : BundledGFunctors}
           ihave Hl0_1 := lplace_local κ γt γf (threadWP pc.env TermPost) NoErrPost tid
             _ fr1 0 ret_id ret_ptr.addr dtU32Ty ret_sz ret_al hcur1 $$ Hlocal0_fr1
           iapply (LPlaceWP_wand κ γt γf (threadWP pc.env TermPost) NoErrPost tid) $$
-            [Hret_live1 Harg1_p' Hpts_h2 Hret_tok Harg1_tok Hdst Hcont] Hl0_1
+            [Hret_live1 Harg1_p' Hpts_h2 Hp_h1_ret Hconc Hown_no Hcall_guard Hret_tok Harg1_tok Hdst Hcont] Hl0_1
           iintro %pl1 %ty1 ⟨%hpl1, %hty1⟩
           subst hpl1 hty1
           iexists rv1
@@ -1643,10 +2192,10 @@ theorem traitPolySpecs_verified {hlc : HasLC} {GF : BundledGFunctors}
           isplitl [Hret_live1]; · iexact Hret_live1
           ihave Harg_w1 := dt_eval_load_ref_u32_arg κ γt γf TermPost tid
             { stack := callers ++ [caller_fr] ++ [fr1], state := .Enabled, unwind_payloads := up }
-            fr1 1 arg1_id arg1_ptr.addr arg1_sz arg1_al p (1 : Qp).half n hcur1 hmeta
+            fr1 1 arg1_id arg1_ptr.addr arg1_sz arg1_al p₀ (1 : Qp).half n hcur1 hmeta
             $$ Hlocal1_fr1 Harg1_p' Hpts_h2 Hinb_p
           iapply (LArgListWP_wand κ γt γf (threadWP pc.env TermPost) tid) $$
-            [Hret_tok Harg1_tok Hdst Hcont] Harg_w1
+            [Hp_h1_ret Hconc Hown_no Hcall_guard Hret_tok Harg1_tok Hdst Hcont] Harg_w1
           iintro %evalArgs1 ⟨%heval1, Harg1_p'', Hp_h2'⟩
           subst heval1
           iexists dtImplGetU32MonoFn, dtU32Ty
@@ -1666,14 +2215,32 @@ theorem traitPolySpecs_verified {hlc : HasLC} {GF : BundledGFunctors}
             itrivial
           isplitl [Hp_h2']
           · dsimp only [implGetU32PolySpec]
-            iexists p, n
+            iexists p₀, n
             isplitr; · ipureintro; exact ⟨rfl, rfl, hmeta, hinb_p, hcan⟩
             isplitl [Hp_h2']; · iexact Hp_h2'
-            have hdt4 : Size.fromBytesConst 4 = dtSz4 := rfl
-            rw [hdt4]; iexact Hinb_p
+            isplitr
+            · have hdt4 : Size.fromBytesConst 4 = dtSz4 := rfl
+              rw [hdt4]; iexact Hinb_p
+            · ipureintro; rfl
           iintro %rv2 %th2 %hjmp2 Hpost2 Hret_live2
-          irevert Hpost2; dsimp only [implGetU32PolySpec]; iintro Hpost2
-          icases Hpost2 with ⟨%n2, %⟨rfl, hcan2⟩⟩
+          irevert Hpost2; dsimp only [implGetU32PolySpec]
+          iintro ⟨%p2, %n2, %⟨rfl, hcan2⟩, Hp_h2_ret, %hp2_eq⟩
+          subst p2
+          icases live_place_pts_combine pc.env ⟨p₀, true⟩ (.own (1 : Qp).half) (.own (1 : Qp).half)
+            (.Int n) (.Int n2) dtU32Ty $$ Hp_h1_ret Hp_h2_ret with ⟨Hpts_comb, %heq_n2⟩
+          cases heq_n2
+          have hqp_comb : DFrac.own (1 : Qp).half • DFrac.own (1 : Qp).half = DFrac.own 1 := by
+            change DFrac.own ((1 : Qp).half + (1 : Qp).half) = DFrac.own 1
+            rw [Qp.half_add_half]
+          have hpts_I0 : live_place_pts X86_64 pc.env ⟨p₀, true⟩
+                (DFrac.own (1 : Qp).half • DFrac.own (1 : Qp).half) (.Int n) dtU32Ty ⊢@{IProp GF}
+              live_place_pts X86_64 pc.env ⟨p₀, true⟩ (.own 1) (.Int n) I0.resolvedTy.ty := by
+            rw [hqp_comb, hI0_ty]
+          icases hpts_I0 $$ Hpts_comb with Hpts_comb'
+          ihave Hown' : I0.ownPlace γt ⟨p₀, true⟩ v $$ [Hpts_comb' Hconc Hown_no]
+          · iapply (I0.ownPlace_iff_ownVal γt ⟨p₀, true⟩ v (by rw [hI0_pt]; rfl)
+              hnoouter hnobot hnocell (.inl (by rw [hI0_pt]; rfl))).mpr
+            iexists (.Int n); iframe Hpts_comb' Hconc Hown_no
           let fr2 : StackFrame (BasicMem X86_64) := fr1.jumpToBlock ⟨mkName 2⟩
           have hth2 : th2 = { stack := callers ++ [caller_fr] ++ [fr2], state := .Enabled, unwind_payloads := up } := by
             rw [Thread.jumpToBlock_append_singleton] at hjmp2
@@ -1692,11 +2259,21 @@ theorem traitPolySpecs_verified {hlc : HasLC} {GF : BundledGFunctors}
           have hnodup2 : (((fr2.func.ret, ret_ptr) :: fr2.func.args.zip [arg1_ptr]).map Prod.fst).Nodup := by
             change (((callee_fr.func.ret, ret_ptr) :: callee_fr.func.args.zip [arg1_ptr]).map Prod.fst).Nodup
             rw [hfr_eq]; exact hnodup
-          have hlen1' : fr2.func.args.length = [(Value.Ptr p, MiniRust.Ty.Ptr dtU32RefPtrTy)].length := by
+          have hlen1' : fr2.func.args.length = [(Value.Ptr p₀, MiniRust.Ty.Ptr dtU32RefPtrTy)].length := by
             change callee_fr.func.args.length = _; rw [hfr_eq]; exact hlen1
+          unfold LCfgWP
+          iintro Hframe_end Hpool_end
+          iapply cfg_region_wp_fupd
+          imod (I0.share_keyed_zero γt ⟨p₀, true⟩ v ⊤ F hnoloans hnobot (hshare_steps v)) $$
+            [Hown' Hpool_end] with ⟨%v_sh, %hrel_sh, Hshr', Hpool_end'⟩
+          · iframe Hown' Hpool_end
+          have hv_sh_eq : v_sh = v := ShareRel.eq_of_isDeepFreezeVal_left hrel_sh hdf
+          subst v_sh
+          imodintro
+          iapply (cfg_region_wp_of_LCfgWP κ γt γf TermPost tid _ _) $$ Hframe_end Hpool_end'
           irevert Hret_live2; rw [← hstack0]; iintro Hret_live2
           iapply (dt_return_u32_live κ γt γf TermPost tid _ caller_fr fr2 callers up blk2 nb ub
-            caller_ret_ptr ret_ptr [arg1_ptr] [(.Ptr p, .Ptr dtU32RefPtrTy)] n2 hbb2
+            caller_ret_ptr ret_ptr [arg1_ptr] [(.Ptr p₀, .Ptr dtU32RefPtrTy)] n hbb2
             (by dsimp [fr2, fr1, StackFrame.jumpToBlock, blk2]; rfl) rfl hpop hret2 hperm2 hnodup2 hlen1' hlen2
             hcan2 ret_id ret_sz ret_al hret_prov hret_lay)
           isplitl [Hret_tok]; · iexact Hret_tok
@@ -1713,13 +2290,18 @@ theorem traitPolySpecs_verified {hlc : HasLC} {GF : BundledGFunctors}
             · itrivial
           isplitl [Hdst]; · iexact Hdst
           iintro %cth %hjmp Hpool_ret Hdst_ret
-          iapply Hcont $$ [] [] Hpool_ret Hdst_ret
+          iapply Hcont $$ [] [Hshr' Hcall_guard] Hpool_ret Hdst_ret
           · ipureintro; exact hjmp
-          · iexists n2; ipureintro; exact ⟨rfl, hcan2⟩
+          · iexists n, p₀, v
+            isplitr; · ipureintro; exact ⟨rfl, hcan2⟩
+            rw [hshr_I0]
+            isplitl [Hshr']; · iexact Hshr'
+            isplitr; · ipureintro; rfl
+            iexact Hcall_guard
     · subst funId; simp only [polyTraitSpecs] at hps; cases hps
   · iintro %fnName %func %s ⟨_, %huns⟩; cases huns
 
-private theorem polyTrait_shareable_u32 {hlc : HasLC} {GF : BundledGFunctors}
+theorem polyTrait_shareable_u32 {hlc : HasLC} {GF : BundledGFunctors}
     [InvGS_gen hlc GF] [BasicMemGS X86_64 GF] [LLBCBaseGS GF]
     {pc : ProgCtx X86_64} {sem : SemCtx X86_64 GF pc}
     (hpc_bundle : pc.bundle = polyTraitBundle) :
@@ -1736,8 +2318,13 @@ private theorem polyTrait_shareable_u32 {hlc : HasLC} {GF : BundledGFunctors}
     intro rty _
     rw [hpc_bundle, getPolyTy?_1]
     trivial
-  · intro t t' ht hs; subst ht
-    cases hs <;> simp_all [getPolyTy?_1]
+  · intro t t' ht hs
+    cases hs with
+    | refMut hgp | box hgp | array hgp | pattern hgp | typeVar hgp | traitType hgp
+    | adtAlias hgp | adtBox hgp | adtStruct hgp | adtEnum hgp =>
+      dsimp only [TyApp.polyWith] at ht
+      split at ht <;> cases ht
+      rw [hpc_bundle, getPolyTy?_1] at hgp; cases hgp
 
 private theorem polyTrait_unshareMask_u32 {hlc : HasLC} {GF : BundledGFunctors}
     [InvGS_gen hlc GF] [BasicMemGS X86_64 GF] [LLBCBaseGS GF]
@@ -1750,7 +2337,8 @@ private theorem polyTrait_unshareMask_u32 {hlc : HasLC} {GF : BundledGFunctors}
       .poly 1 [] [] [] := by
     simp [TyApp.ofPoly, InstCtx.empty]
   rw [hof1]
-  unfold unshareMaskApp
+  unfold unshareMaskApp unshareMaskPolyApp
+  simp only [TyApp.polyWith_true]
   have hres1 : TyApp.resolve? X86_64 pc
       (InstCtx.empty (T := X86_64) (GF := GF) (pc := pc) (sem := sem)) (.poly 1 [] [] []) false 64 =
       .ok dtU32Resolved := by
@@ -1765,30 +2353,18 @@ private theorem polyTrait_unshareMask_u32 {hlc : HasLC} {GF : BundledGFunctors}
       (InstCtx.empty (T := X86_64) (GF := GF) (pc := pc) (sem := sem)) [] = .ok [] := rfl
   rw [hres1, hrl, htrs, hpc_bundle, getPolyTy?_1]
 
-private theorem polyTrait_trSpecU32_coherent {hlc : HasLC} {GF : BundledGFunctors}
+theorem polyTrait_trSpecU32_coherent {hlc : HasLC} {GF : BundledGFunctors}
     [InvGS_gen hlc GF] [BasicMemGS X86_64 GF] [LLBCBaseGS GF]
     {pc : ProgCtx X86_64} (hpc_bundle : pc.bundle = polyTraitBundle)
     (semU32 : SemTyInterp X86_64 GF pc) (hres_ty : semU32.resolvedTy = dtU32Resolved) :
-    ∀ aid semI, (fun a => if a == 0 then some semU32 else none) aid = some semI →
-      (∀ tid assocs, ResolvedTraitRef.Impl 0 [] [] [] = .Builtin tid assocs →
-        ∃ r, List.find? (fun p => p.1 == tid) assocs = some (tid, r) ∧ semI.resolvedTy = r) ∧
-      (∀ tid tys cs dynAssocs, ResolvedTraitRef.Impl 0 [] [] [] = .Dyn tid tys cs dynAssocs →
-        ∃ r, List.find? (fun p => p.1 == tid && p.2.1 == aid) dynAssocs = some (tid, aid, r) ∧
-          semI.resolvedTy = r) ∧
-      (∀ implId implTys implConsts implTrs timpl assocPolyTy allowPo fuel r,
-        ResolvedTraitRef.Impl 0 [] [] [] = .Impl implId implTys implConsts implTrs →
-        findTraitImpl? pc.bundle implId = .ok timpl →
-        timpl.types.find? (fun p => p.1 == aid) = some (aid, assocPolyTy) →
-        MiniRust.Poly.resolvePoly? X86_64 pc.bundle
-          { tyArgs := implTys, constArgs := implConsts, traitArgs := implTrs }
-          assocPolyTy allowPo fuel = .ok r →
-        semI.resolvedTy = r) := by
+    TraitAssocCoherent pc (.Impl 0 [] [] []) (fun a => if a == 0 then some semU32 else none) := by
   intro aid semI hget
   dsimp only at hget
   split at hget
   · rename_i haid; simp only [beq_iff_eq] at haid; subst haid; cases hget
-    refine ⟨(fun _ _ h => by cases h), (fun _ _ _ _ h => by cases h), ?_⟩
-    intro implId implTys implConsts implTrs timpl assocPolyTy allowPo fuel r href htimpl hfind hres
+    refine ⟨(fun _ _ _ h => by cases h), (fun _ _ _ _ _ _ _ _ _ h => by cases h), ?_⟩
+    intro implId implTys implConsts implTrs timpl assocPolyTy allowPo fuel
+      needSelfTrees needNicheTree r hfuel href htimpl hfind hres
     cases href
     rw [hpc_bundle] at htimpl hres
     rw [findTraitImpl?_0] at htimpl; cases htimpl
@@ -1798,11 +2374,12 @@ private theorem polyTrait_trSpecU32_coherent {hlc : HasLC} {GF : BundledGFunctor
     subst hassoc_ty
     rw [hres_ty]
     have hpoly1 : MiniRust.Poly.resolvePoly? X86_64 polyTraitBundle
-        { tyArgs := [], constArgs := [], traitArgs := [] } 1 allowPo fuel = .ok dtU32Resolved := by
+        { tyArgs := [], constArgs := [], traitArgs := [] } 1 allowPo fuel
+        needSelfTrees needNicheTree = .ok dtU32Resolved := by
       cases fuel with
-      | zero => unfold MiniRust.Poly.resolvePoly? at hres; cases hres
+      | zero => omega
       | succ n => unfold MiniRust.Poly.resolvePoly?; rw [getPolyTy?_1]; rfl
-    rw [hpoly1] at hres; cases hres; rfl
+    rw [hpoly1] at hres; cases hres; exact ⟨rfl, rfl⟩
   · cases hget
 
 private theorem buildCalleeInstCtx_u32_tyArgs_aux {hlc : HasLC} {GF : BundledGFunctors}
@@ -1811,20 +2388,21 @@ private theorem buildCalleeInstCtx_u32_tyArgs_aux {hlc : HasLC} {GF : BundledGFu
     (h1 : MiniRust.Poly.OracleValid X86_64 env.prog polyTraitBundle)
     (h2 : LLBC.Poly.BundlePolyTysWf X86_64 env.prog polyTraitBundle)
     (h3 : ∀ declId, LLBC.Poly.OracleDeclExactNonLegacy X86_64 env.prog polyTraitBundle declId)
-    (sem : SemCtx X86_64 GF ⟨polyTraitBundle, env, h1, h2, h3⟩)
+    (h4 : LLBC.Poly.OracleNoCycleStubs polyTraitBundle)
+    (sem : SemCtx X86_64 GF ⟨polyTraitBundle, env, h1, h2, h3, h4⟩)
     (hFuel : BundleFuelStable X86_64 polyTraitBundle)
     (hSemPredsWf : SemCtxPredsWf sem) (hSemOwnWf : SemCtxOwnValWf sem)
     (hShareWf : SemCtxShareWf sem)
-    (hres : (InstCtx.empty (T := X86_64) (GF := GF) (pc := ⟨polyTraitBundle, env, h1, h2, h3⟩) (sem := sem)).resolvePoly? 1 false 64 = .ok dtU32Resolved)
-    (hSh : ShareablePoly (InstCtx.empty (T := X86_64) (GF := GF) (pc := ⟨polyTraitBundle, env, h1, h2, h3⟩) (sem := sem)) 1)
-    (hResTys : [1].mapM (fun pty => (InstCtx.empty (T := X86_64) (GF := GF) (pc := ⟨polyTraitBundle, env, h1, h2, h3⟩) (sem := sem)).resolvePoly? pty false 64) = .ok [dtU32Resolved])
-    (hShAll : ∀ pty ∈ ([1] : List PolyTyId), ShareablePoly (InstCtx.empty (T := X86_64) (GF := GF) (pc := ⟨polyTraitBundle, env, h1, h2, h3⟩) (sem := sem)) pty)
-    (trSpecs : List (TraitClauseSpec X86_64 GF ⟨polyTraitBundle, env, h1, h2, h3⟩)) :
+    (hres : (InstCtx.empty (T := X86_64) (GF := GF) (pc := ⟨polyTraitBundle, env, h1, h2, h3, h4⟩) (sem := sem)).resolvePoly? 1 false 64 = .ok dtU32Resolved)
+    (hSh : ShareablePoly (InstCtx.empty (T := X86_64) (GF := GF) (pc := ⟨polyTraitBundle, env, h1, h2, h3, h4⟩) (sem := sem)) 1)
+    (hResTys : [1].mapM (fun pty => (InstCtx.empty (T := X86_64) (GF := GF) (pc := ⟨polyTraitBundle, env, h1, h2, h3, h4⟩) (sem := sem)).resolvePoly? pty false 64) = .ok [dtU32Resolved])
+    (hShAll : ∀ pty ∈ ([1] : List PolyTyId), ShareablePoly (InstCtx.empty (T := X86_64) (GF := GF) (pc := ⟨polyTraitBundle, env, h1, h2, h3, h4⟩) (sem := sem)) pty)
+    (trSpecs : List (TraitClauseSpec X86_64 GF ⟨polyTraitBundle, env, h1, h2, h3, h4⟩)) :
     (buildCalleeInstCtx hFuel hSemPredsWf hSemOwnWf hShareWf
-      (InstCtx.empty (T := X86_64) (GF := GF) (pc := ⟨polyTraitBundle, env, h1, h2, h3⟩) (sem := sem))
+      (InstCtx.empty (T := X86_64) (GF := GF) (pc := ⟨polyTraitBundle, env, h1, h2, h3, h4⟩) (sem := sem))
       [1] [dtU32Resolved] hResTys hShAll [] trSpecs).tyArgs =
       [evalPolyTySem hFuel hSemPredsWf hSemOwnWf hShareWf
-        (InstCtx.empty (T := X86_64) (GF := GF) (pc := ⟨polyTraitBundle, env, h1, h2, h3⟩) (sem := sem))
+        (InstCtx.empty (T := X86_64) (GF := GF) (pc := ⟨polyTraitBundle, env, h1, h2, h3, h4⟩) (sem := sem))
         hres hSh] := rfl
 
 /-- **Part 1 Instantiation & Ownership Transport**: instantiate the polymorphic
@@ -1850,13 +2428,12 @@ theorem callMethod_instantiate_u32 {hlc : HasLC} {GF : BundledGFunctors}
     let hSh_u32 : ShareablePoly κ_caller 1 := polyTrait_shareable_u32 hpc_bundle
     let semU32 := evalPolyTySem hFuel hSemPredsWf hSemOwnWf hShareWf κ_caller hres_u32 hSh_u32
     let trSpecU32 : TraitClauseSpec X86_64 GF pc :=
-      .mk (.Impl 0 [] [] []) (hpc_prog ▸ dtImpl0Ref_wf)
+      TraitClauseSpec.build (.Impl 0 [] [] []) (hpc_prog ▸ dtImpl0Ref_wf)
+        (by simp [LLBC.Poly.TraitRefAllTy])
         (fun aid => if aid == 0 then some semU32 else none)
-        (by
-          intro aid semI hget
-          have hcoh := polyTrait_trSpecU32_coherent hpc_bundle semU32 rfl aid semI hget
-          exact ⟨(fun tid assocs h => by cases h), hcoh.2.1, hcoh.2.2⟩)
+        (polyTrait_trSpecU32_coherent hpc_bundle semU32 rfl)
         []
+        (fun _ _ h => by cases h)
     let hResTys : [1].mapM (fun pty => κ_caller.resolvePoly? pty false 64) = .ok [dtU32Resolved] := by
       simp only [List.mapM, List.mapM.loop, hres_u32, bind, Except.bind, Pure.pure, Except.pure]; rfl
     let hShAll : ∀ pty ∈ ([1] : List PolyTyId), ShareablePoly κ_caller pty := by
@@ -1869,15 +2446,22 @@ theorem callMethod_instantiate_u32 {hlc : HasLC} {GF : BundledGFunctors}
       (⊢@{IProp GF} lfn_spec pc TermPost dtCallMethodU32MonoFn ((callMethodPolySpec pc sem).spec κ_callee hval)) := by
   intro κ_caller hFuel hres_u32 hSh_u32 semU32 trSpecU32 hResTys hShAll κ_callee
   have htyArgs : κ_callee.tyArgs = [semU32] := by
-    rcases pc with ⟨bundle, env, h1, h2, h3⟩
+    rcases pc with ⟨bundle, env, h1, h2, h3, h4⟩
     dsimp only at hpc_bundle
     subst bundle
-    exact buildCalleeInstCtx_u32_tyArgs_aux env h1 h2 h3 sem hFuel hSemPredsWf hSemOwnWf hShareWf
+    exact buildCalleeInstCtx_u32_tyArgs_aux env h1 h2 h3 h4 sem hFuel hSemPredsWf hSemOwnWf hShareWf
       hres_u32 hSh_u32 hResTys hShAll [trSpecU32]
   have hval : (callMethodPolySpec pc sem).validInst κ_callee := by
-    refine ⟨semU32, trSpecU32, semU32, htyArgs, rfl, rfl, rfl, fun v => ?_⟩
-    rw [evalPolyTySem_unshareMask]
-    exact polyTrait_unshareMask_u32 hShareWf hpc_bundle v
+    refine ⟨semU32, trSpecU32, semU32, htyArgs, rfl, rfl, rfl, ?_, ?_, ?_⟩
+    · intro v
+      rw [evalPolyTySem_unshareMask]
+      exact polyTrait_unshareMask_u32 hShareWf hpc_bundle v
+    · intro v
+      rw [evalPolyTySem_unshareSteps]
+      exact unshareStepsPoly_eq_zero_of_shareStepsZero κ_caller InstCtx.empty_shareStepsZero 1 v
+    · intro v
+      rw [evalPolyTySem_shareSteps]
+      exact shareStepsPoly_eq_zero_of_shareStepsZero κ_caller InstCtx.empty_shareStepsZero 1 v
   refine ⟨hval, ⟨rfl, rfl⟩, ?_, ?_⟩
   · intro γt p v
     have hof0 : TyApp.ofPoly κ_callee 0 = .poly 0 [.base 0] [] [.clause 0] := by
@@ -1909,13 +2493,641 @@ theorem callMethod_instantiate_u32 {hlc : HasLC} {GF : BundledGFunctors}
       [1] [dtU32Resolved] hResTys hShAll [] [trSpecU32]
     have hkey : polyTraitTbl.fnOfKey { funId := 1, env := κ_callee.monoEnv } = some ⟨mkName 1⟩ := by
       rw [hmono]
-      simp only [trSpecU32, List.map, TraitClauseSpec.resolvedRef]
+      simp only [trSpecU32, List.map]
       cbv
     have hfn : pc.env.prog.functions.get ⟨mkName 1⟩ = some dtCallMethodU32MonoFn := by
       rw [hpc_prog]; rfl
-    exact BI.entails_trans (traitPolySpecs_verified pc sem TermPost hpc_bundle hpc_prog hfn_dom)
-      (LAllPolyAndUnsafeSpecs_lookup_poly pc sem polyTraitTbl TermPost (polyTraitSpecs pc sem)
-        (fun _ => none) hval (by rfl) hkey hfn)
+    unfold lfn_spec lfn_wp live_fn_wp
+    imodintro
+    iintro %γt %F %tid %callers %caller_fr %nb %ub %caller_ret_ptr %st %up
+    iintro %callee_fr %ret_ptr %arg_ptrs %args %callee_ret_ty
+    cases args with
+    | nil =>
+      simp only [callMethodPolySpec, htyArgs]
+      iintro %_ ⟨Hpre, _⟩ _ _ _ _; iexfalso; iexact Hpre
+    | cons a rest =>
+      cases rest with
+      | cons _ _ =>
+        simp only [callMethodPolySpec, htyArgs]
+        iintro %_ ⟨Hpre, _⟩ _ _ _ _; iexfalso; iexact Hpre
+      | nil =>
+        rcases a with ⟨mv, ty⟩
+        simp only [callMethodPolySpec, htyArgs]
+        iintro %hp ⟨Hpre, Hpool⟩ Hret Hargs Hdst Hcont
+        icases Hpre with ⟨%p, %v, %sz, %al, %hpre_pure, Hshr, #Hinb_p, _⟩
+        ihave Hall := traitPolySpecs_verified pc sem TermPost hpc_bundle hpc_prog hfn_dom p
+        ihave Hcall_spec := LAllPolyAndUnsafeSpecs_lookup_poly pc sem polyTraitTbl TermPost _
+          (fun _ => none) (pspec := callMethodPolySpec pc sem (fun _ _ p' _ => iprop(⌜p' = p⌝ ∗ emp)))
+          hval (funId := 1) rfl hkey hfn $$ Hall
+        iunfold lfn_spec at Hcall_spec
+        iunfold lfn_wp at Hcall_spec
+        iunfold live_fn_wp at Hcall_spec
+        iapply Hcall_spec $$ %γt %F %tid %callers %caller_fr %nb %ub
+          %caller_ret_ptr %st %up %callee_fr %ret_ptr %arg_ptrs %([(mv, ty)]) %callee_ret_ty %hp
+          [Hshr Hpool] Hret Hargs Hdst
+        · isplitr [Hpool]
+          · simp only [callMethodPolySpec, htyArgs]
+            iexists p, v, sz, al
+            isplitr; · ipureintro; exact hpre_pure
+            isplitl [Hshr]; · iexact Hshr
+            isplitr; · iexact Hinb_p
+            isplitr; · ipureintro; rfl
+            itrivial
+          · iexact Hpool
+        · iintro %rv %caller_th' %hjmp ⟨Hpost, Hpool'⟩ Hdst_ret
+          iapply Hcont $$ [] [Hpost Hpool'] Hdst_ret
+          · ipureintro; exact hjmp
+          · irevert Hpost
+            simp only [callMethodPolySpec, htyArgs]
+            iintro Hpost
+            isplitr [Hpool']
+            · icases Hpost with ⟨%rn, %p', %v', %hpost_pure, Hshr', _⟩
+              iexists rn, p', v'
+              isplitr; · ipureintro; exact hpost_pure
+              isplitl [Hshr']; · iexact Hshr'
+              itrivial
+            · iexact Hpool'
+
+private theorem resolve?_u32_ofPoly_withNst {hlc : HasLC} {GF : BundledGFunctors}
+    [InvGS_gen hlc GF] [BasicMemGS X86_64 GF] [LLBCBaseGS GF]
+    {pc : ProgCtx X86_64} {sem : SemCtx X86_64 GF pc}
+    (hpc_bundle : pc.bundle = polyTraitBundle) (nst allowPo : Bool) :
+    TyApp.resolve? X86_64 pc (InstCtx.empty (T := X86_64) (GF := GF) (pc := pc) (sem := sem))
+        ((TyApp.ofPoly (InstCtx.empty (T := X86_64) (GF := GF) (pc := pc) (sem := sem)) 1).withNst nst)
+        allowPo 64 =
+      .ok dtU32Resolved := by
+  have hof1 : TyApp.ofPoly (InstCtx.empty (T := X86_64) (GF := GF) (pc := pc) (sem := sem)) 1 =
+      .poly 1 [] [] [] := by
+    simp [TyApp.ofPoly, InstCtx.empty]
+  rw [hof1, TyApp.withNst_poly]
+  cases nst
+  · change TyApp.resolve? X86_64 pc InstCtx.empty (.polyNoTrees 1 [] [] []) allowPo 64 = .ok dtU32Resolved
+    unfold TyApp.resolve? TyApp.resolveList? TyApp.resolveTraitArgs?
+    dsimp only [bind, Except.bind, Pure.pure, Except.pure]
+    rw [hpc_bundle]
+    unfold MiniRust.Poly.resolvePoly?
+    rw [getPolyTy?_1]
+    rfl
+  · change TyApp.resolve? X86_64 pc InstCtx.empty (.poly 1 [] [] []) allowPo 64 = .ok dtU32Resolved
+    unfold TyApp.resolve? TyApp.resolveList? TyApp.resolveTraitArgs?
+    dsimp only [bind, Except.bind, Pure.pure, Except.pure]
+    rw [hpc_bundle]
+    unfold MiniRust.Poly.resolvePoly?
+    rw [getPolyTy?_1]
+    rfl
+
+private theorem shrValPlace_empty_u32_eq {hlc : HasLC} {GF : BundledGFunctors}
+    [InvGS_gen hlc GF] [BasicMemGS X86_64 GF] [LLBCBaseGS GF]
+    {pc : ProgCtx X86_64} {sem : SemCtx X86_64 GF pc}
+    (hpc_bundle : pc.bundle = polyTraitBundle)
+    (γt : LLBCThreadId) (q : Qp) (p : MrPlace) (v : LLBCVal) :
+    shrValPlace (InstCtx.empty (T := X86_64) (GF := GF) (pc := pc) (sem := sem)) γt q p 1 v =
+      iprop(∃ n : Int, ⌜v = .int n ∧ dtU32Int.canRepresent n = true⌝ ∗
+        live_place_pts X86_64 pc.env p (.own q) (.Int n) dtU32Ty) := by
+  let κ_caller := InstCtx.empty (T := X86_64) (GF := GF) (pc := pc) (sem := sem)
+  have hof1 : TyApp.ofPoly κ_caller 1 = .poly 1 [] [] [] := by
+    simp [TyApp.ofPoly, κ_caller, InstCtx.empty]
+  have hres1 : TyApp.resolve? X86_64 pc κ_caller (.poly 1 [] [] []) false 64 = .ok dtU32Resolved := by
+    have h := resolve?_u32_ofPoly_withNst (pc := pc) (sem := sem) hpc_bundle true false
+    simpa [κ_caller, hof1] using h
+  have hrl1 : TyApp.resolveList? X86_64 pc κ_caller [] true 64 = .ok [] := rfl
+  have htrs1 : TyApp.resolveTraitArgs? X86_64 pc κ_caller [] = .ok [] := rfl
+  unfold shrValPlace
+  change (evalTyAppPreds κ_caller (TyApp.ofPoly κ_caller 1)).shrPlace γt q p v = _
+  rw [hof1, evalTyAppPreds_shrPlace, evalShrPlace_poly]
+  unfold evalShrPlacePoly
+  simp only [TyApp.polyWith_true, hres1, hrl1, htrs1, hpc_bundle, getPolyTy?_1]
+  rfl
+
+/-- **Part 1 Transport via `buildCalleeInstCtx_shrValPlace_transport_of_noAlias`**:
+    bridges the callee's generic `shrValPlace κ_callee γt 1 p 0 v` (`T`) to the caller's
+    concrete `shrValPlace κ_caller γt 1 p 1 v` (`u32`) through a concrete `TraitArg.concrete`
+    substitution (`trSub`) and `assocSub`, discharging `hdepth` via `TyApp.evalAliasDepthLe_typeVar`
+    + `TyApp.evalAliasDepthLe_base` and bridging the `TypeVar` application via
+    `evalTyAppPreds_poly_shrPlace_typeVar`. -/
+theorem callMethod_shrValPlace_transport_u32 {hlc : HasLC} {GF : BundledGFunctors}
+    [InvGS_gen hlc GF] [BasicMemGS X86_64 GF] [LLBCBaseGS GF]
+    (pc : ProgCtx X86_64) (sem : SemCtx X86_64 GF pc)
+    (hpc_bundle : pc.bundle = polyTraitBundle)
+    (hpc_prog : pc.env.prog = polyTraitProg)
+    (hSemPredsWf : SemCtxPredsWf sem)
+    (hSemOwnWf : SemCtxOwnValWf sem)
+    (hShareWf : SemCtxShareWf sem)
+    (γt : LLBCThreadId) (p : MrPlace) (v : LLBCVal) :
+    let κ_caller := InstCtx.empty (T := X86_64) (GF := GF) (pc := pc) (sem := sem)
+    let hFuel : BundleFuelStable X86_64 pc.bundle := by rw [hpc_bundle]; exact polyTrait_bundleFuelStable
+    let hres_u32 : κ_caller.resolvePoly? 1 false 64 = .ok dtU32Resolved := by
+      simp only [InstCtx.resolvePoly?, κ_caller, hpc_bundle]
+      unfold MiniRust.Poly.resolvePoly?; rw [getPolyTy?_1]; rfl
+    let hSh_u32 : ShareablePoly κ_caller 1 := polyTrait_shareable_u32 hpc_bundle
+    let semU32 := evalPolyTySem hFuel hSemPredsWf hSemOwnWf hShareWf κ_caller hres_u32 hSh_u32
+    let trSpecU32 : TraitClauseSpec X86_64 GF pc :=
+      TraitClauseSpec.build (.Impl 0 [] [] []) (hpc_prog ▸ dtImpl0Ref_wf)
+        (by simp [LLBC.Poly.TraitRefAllTy])
+        (fun aid => if aid == 0 then some semU32 else none)
+        (polyTrait_trSpecU32_coherent hpc_bundle semU32 rfl)
+        []
+        (fun _ _ h => by cases h)
+    let hResTys : [1].mapM (fun pty => κ_caller.resolvePoly? pty false 64) = .ok [dtU32Resolved] := by
+      simp only [List.mapM, List.mapM.loop, hres_u32, bind, Except.bind, Pure.pure, Except.pure]; rfl
+    let hShAll : ∀ pty ∈ ([1] : List PolyTyId), ShareablePoly κ_caller pty := by
+      intro pty hp; simp only [List.mem_cons, List.not_mem_nil, _root_.or_false] at hp; rw [hp]; exact hSh_u32
+    let κ_callee := buildCalleeInstCtx hFuel hSemPredsWf hSemOwnWf hShareWf κ_caller
+      [1] [dtU32Resolved] hResTys hShAll [] [trSpecU32]
+    shrValPlace κ_callee γt 1 p 0 v ⊣⊢@{IProp GF} shrValPlace κ_caller γt 1 p 1 v := by
+  intro κ_caller hFuel hres_u32 hSh_u32 semU32 trSpecU32 hResTys hShAll κ_callee
+  let trSub : List (TraitArg TyApp) := [.concrete (.Impl 0 [] [] []) [(0, TyApp.ofPoly κ_caller 1)]]
+  let assocSub : Nat → Nat → Option TyApp :=
+    fun c a => if c == 0 && a == 0 then some (TyApp.ofPoly κ_caller 1) else none
+  have hof1 : TyApp.ofPoly κ_caller 1 = .poly 1 [] [] [] := by
+    simp [TyApp.ofPoly, κ_caller, InstCtx.empty]
+  have hrl1 : TyApp.resolveList? X86_64 pc κ_caller [] true 64 = .ok [] := rfl
+  have htrs1 : TyApp.resolveTraitArgs? X86_64 pc κ_caller [] = .ok [] := rfl
+  have htyNoAlias : ∀ pty ∈ ([1] : List PolyTyId),
+      TyApp.aliasDepthLe pc.bundle (TyApp.ofPoly κ_caller pty) 0
+        (fun id => (sem.adtEnv id).map (·.isContractive)) = true := by
+    intro pty hp
+    simp only [List.mem_cons, List.not_mem_nil, _root_.or_false] at hp
+    subst hp
+    rw [hof1, hpc_bundle]
+    unfold TyApp.aliasDepthLe
+    rw [getPolyTy?_1]
+  have htrLen : [trSpecU32].length = trSub.length := rfl
+  have htr : ∀ (c : Nat) (s : TraitClauseSpec X86_64 GF pc) (ta : TraitArg TyApp),
+      ([trSpecU32] : List (TraitClauseSpec X86_64 GF pc))[c]? = some s →
+      trSub[c]? = some ta →
+      TraitArg.resolve? κ_caller ta = Pure.pure s.resolvedRef := by
+    intro c s ta hs hta
+    cases c with
+    | zero =>
+      dsimp only [trSub] at hta
+      simp only [List.getElem?_cons_zero, Option.some.injEq] at hs hta
+      subst hs hta
+      rfl
+    | succ c' => simp at hs
+  have hassoc : ∀ (c aid : Nat), c < ([trSpecU32] : List (TraitClauseSpec X86_64 GF pc)).length →
+      match assocSub c aid with
+      | some a =>
+        ∃ I, ([trSpecU32] : List (TraitClauseSpec X86_64 GF pc))[c]?.bind (·.assocSem aid) = some I ∧
+          ∀ allowPo, (TyApp.resolve? X86_64 pc κ_caller a allowPo 64).toOption =
+            if I.resolvedTy.isPointeeOnly && !allowPo then none
+            else some I.resolvedTy
+      | none =>
+        match trSub[c]? with
+        | some (.clause c') =>
+          ([trSpecU32] : List (TraitClauseSpec X86_64 GF pc))[c]?.bind (·.assocSem aid) =
+            κ_caller.traitArgs[c']?.bind (·.assocSem aid)
+        | _ => True := by
+    intro c aid hc
+    have hc0 : c = 0 := by simp at hc; omega
+    subst hc0
+    cases aid with
+    | zero =>
+      dsimp only [assocSub, beq_self_eq_true, Bool.and_self, ↓reduceIte]
+      refine ⟨semU32, rfl, fun allowPo => ?_⟩
+      have hres_app : TyApp.resolve? X86_64 pc κ_caller (TyApp.ofPoly κ_caller 1) allowPo 64 =
+          .ok dtU32Resolved := by
+        have h := resolve?_u32_ofPoly_withNst (pc := pc) (sem := sem) hpc_bundle true allowPo
+        simpa [κ_caller, hof1] using h
+      rw [hres_app]
+      rfl
+    | succ aid' =>
+      dsimp only [assocSub]
+      have hne : ((0 == 0 && (aid' + 1 == 0)) = false) := by simp
+      rw [hne]
+      trivial
+  have hassocPreds : ∀ (c aid : Nat), c < ([trSpecU32] : List (TraitClauseSpec X86_64 GF pc)).length →
+      match assocSub c aid with
+      | some a =>
+        ∃ I, ([trSpecU32] : List (TraitClauseSpec X86_64 GF pc))[c]?.bind (·.assocSem aid) = some I ∧
+          I.preds = evalTyAppPreds κ_caller a
+      | none =>
+        match trSub[c]? with
+        | some (.clause c') =>
+          ([trSpecU32] : List (TraitClauseSpec X86_64 GF pc))[c]?.bind (·.assocSem aid) =
+            κ_caller.traitArgs[c']?.bind (·.assocSem aid)
+        | _ => True := by
+    intro c aid hc
+    have hc0 : c = 0 := by simp at hc; omega
+    subst hc0
+    cases aid with
+    | zero =>
+      dsimp only [assocSub, beq_self_eq_true, Bool.and_self, ↓reduceIte]
+      exact ⟨semU32, rfl, evalPolyTySem_preds hFuel hSemPredsWf hSemOwnWf hShareWf κ_caller hres_u32 hSh_u32⟩
+    | succ aid' =>
+      dsimp only [assocSub]
+      have hne : ((0 == 0 && (aid' + 1 == 0)) = false) := by simp
+      rw [hne]
+      trivial
+  have hassocNoAlias : ∀ c aid a, c < ([trSpecU32] : List (TraitClauseSpec X86_64 GF pc)).length →
+      assocSub c aid = some a →
+      TyApp.aliasDepthLe pc.bundle a 0
+        (fun id => (sem.adtEnv id).map (·.isContractive)) = true := by
+    intro c aid a hc ha
+    have hc0 : c = 0 := by simp at hc; omega
+    subst hc0
+    cases aid with
+    | zero =>
+      dsimp only [assocSub] at ha
+      simp only [beq_self_eq_true, Bool.and_self, ↓reduceIte, Option.some.injEq] at ha
+      subst ha
+      exact htyNoAlias 1 List.mem_cons_self
+    | succ aid' =>
+      dsimp only [assocSub] at ha
+      have hne : ((0 == 0 && (aid' + 1 == 0)) = false) := by simp
+      rw [hne] at ha
+      cases ha
+  have hassoc_err : ∀ (aid' : Nat),
+      TyApp.resolve? X86_64 pc κ_callee (.assoc 0 (aid' + 1)) false 64 =
+        .error s!"missing assoc type {aid' + 1} on trait clause 0" := by
+    intro aid'
+    unfold TyApp.resolve?
+    have htr0 : κ_callee.traitArgs[0]? = some trSpecU32 := rfl
+    rw [htr0]
+    dsimp only [Option.bind, trSpecU32, TraitClauseSpec.build, TraitClauseSpec.assocSem]
+    have hne : ((aid' + 1 == 0) = false) := rfl
+    simp only [hne, Bool.false_eq_true, ↓reduceIte, throw, throwThe, MonadExceptOf.throw, toString]
+    rw [show Nat.repr 0 = "0" from rfl]
+    simp only [String.append_assoc]
+    rfl
+  have hdepth : TyApp.evalAliasDepthLe pc.bundle
+      (.poly 0 ((List.range ([1] : List PolyTyId).length).map .base) []
+        ((List.range ([trSpecU32] : List (TraitClauseSpec X86_64 GF pc)).length).map .clause))
+      0 (fun id => (sem.adtEnv id).map (·.isContractive)) = true := by
+    rw [hpc_bundle]
+    rw [TyApp.evalAliasDepthLe_typeVar polyTraitBundle 0 _ [] _ 0 _ 64 0 0 getPolyTy?_0]
+    simp [TyApp.evalAliasDepthLe_base]
+  have htr_transport := buildCalleeInstCtx_shrValPlace_transport_of_noAlias
+    hFuel hSemPredsWf hSemOwnWf hShareWf κ_caller [1] [dtU32Resolved] hResTys hShAll
+    [] [trSpecU32] trSub assocSub htyNoAlias htrLen htr hassoc hassocPreds hassocNoAlias
+    ?_ ?_ 0 hdepth γt 1 p v
+  · have hres_u32_t : TyApp.resolve? X86_64 pc κ_caller (TyApp.ofPoly κ_caller 1) true 64 =
+        .ok dtU32Resolved := by
+      have h := resolve?_u32_ofPoly_withNst (pc := pc) (sem := sem) hpc_bundle true true
+      simpa [κ_caller, hof1] using h
+    have hrl_p : TyApp.resolveList? X86_64 pc κ_caller
+        ([1].map (TyApp.ofPoly κ_caller)) true 64 = .ok [dtU32Resolved] := by
+      simp only [List.map_cons, List.map_nil, TyApp.resolveList?]
+      rw [hres_u32_t]
+      rfl
+    have htrs_p : TyApp.resolveTraitArgs? X86_64 pc κ_caller trSub = .ok [.Impl 0 [] [] []] := by
+      simp [trSub, TyApp.resolveTraitArgs?, TraitArg.resolve?]; rfl
+    have hpoly0_res : TyApp.resolve? X86_64 pc κ_caller
+        (.poly 0 ([1].map (TyApp.ofPoly κ_caller)) [] trSub) false 64 = .ok dtU32Resolved := by
+      unfold TyApp.resolve?
+      dsimp only [bind, Except.bind]
+      rw [hrl_p, htrs_p]
+      dsimp only
+      rw [hpc_bundle]
+      rw [resolvePoly?_0_step _ _ 63]
+      unfold MiniRust.Poly.resolvePoly?
+      rw [getPolyTy?_0]
+      rfl
+    have htv := evalTyAppPreds_poly_shrPlace_typeVar κ_caller hpoly0_res hrl_p htrs_p
+      (by rw [hpc_bundle]; exact getPolyTy?_0) rfl γt 1 p v
+    rw [htv] at htr_transport
+    exact htr_transport
+  · intro _ c ta aid hc hta
+    have hc0 : c = 0 := by simp at hc; omega
+    subst hc0
+    dsimp only [trSub] at hta
+    simp only [List.getElem?_cons_zero, Option.some.injEq] at hta
+    subst hta
+    cases aid with
+    | zero =>
+      dsimp only
+      have hres_f : TyApp.resolve? X86_64 pc κ_caller (.polyNoTrees 1 [] [] []) false 64 =
+          .ok dtU32Resolved := by
+        have h := resolve?_u32_ofPoly_withNst (pc := pc) (sem := sem) hpc_bundle false false
+        simpa [κ_caller, hof1] using h
+      have hres_t : TyApp.resolve? X86_64 pc κ_caller (.poly 1 [] [] []) false 64 =
+          .ok dtU32Resolved := by
+        have h := resolve?_u32_ofPoly_withNst (pc := pc) (sem := sem) hpc_bundle true false
+        simpa [κ_caller, hof1] using h
+      refine ⟨rfl, ?_, ?_⟩
+      · intro nst
+        rw [hof1]
+        cases nst
+        · simp only [TyApp.withNst_poly, TyApp.polyWith_false, hres_f, hres_t]
+        · simp only [TyApp.withNst_poly, TyApp.polyWith_true]
+      · intro nst v' mv af _
+        rw [hof1]
+        cases nst
+        · have heq : concretizesApp κ_caller (.polyNoTrees 1 [] [] []) v' mv af =
+              concretizesApp κ_caller (.poly 1 [] [] []) v' mv af := by
+            unfold concretizesApp concretizesPolyApp
+            simp only [TyApp.polyWith_false, TyApp.polyWith_true, hres_f, hres_t, hrl1, htrs1,
+              hpc_bundle, getPolyTy?_1]
+          simp only [TyApp.withNst_poly, TyApp.polyWith_false]
+          rw [heq]
+          exact .rfl
+        · simp only [TyApp.withNst_poly, TyApp.polyWith_true]
+          exact .rfl
+    | succ aid' =>
+      have hnone : (([(0, TyApp.ofPoly κ_caller 1)] : List (Nat × TyApp)).find? (·.1 == aid' + 1)).map (·.2) = none := by
+        simp [List.find?]
+      dsimp only
+      rw [hnone]
+      refine ⟨?_, ?_⟩
+      · intro rty _ _ hok
+        rw [hassoc_err aid'] at hok
+        cases hok
+      · intro rty _ hdisj
+        rcases hdisj with ⟨_, _, _, _, h, _⟩ | ⟨_, _, _, _, _, _, _, _, _, _, h, _⟩ |
+          ⟨implId, _, _, _, timpl, assocPolyTy, _, _, _, _, _, h, htimpl, hfind, _⟩
+        · cases h
+        · cases h
+        · cases h
+          rw [hpc_bundle, findTraitImpl?_0] at htimpl
+          cases htimpl
+          simp [List.find?] at hfind
+  · intro _ c ta aid hc hta
+    have hc0 : c = 0 := by simp at hc; omega
+    subst hc0
+    dsimp only [trSub] at hta
+    simp only [List.getElem?_cons_zero, Option.some.injEq] at hta
+    subst hta
+    cases aid with
+    | zero =>
+      dsimp only
+      have hres_f : TyApp.resolve? X86_64 pc κ_caller (.polyNoTrees 1 [] [] []) false 64 =
+          .ok dtU32Resolved := by
+        have h := resolve?_u32_ofPoly_withNst (pc := pc) (sem := sem) hpc_bundle false false
+        simpa [κ_caller, hof1] using h
+      have hres_t : TyApp.resolve? X86_64 pc κ_caller (.poly 1 [] [] []) false 64 =
+          .ok dtU32Resolved := by
+        have h := resolve?_u32_ofPoly_withNst (pc := pc) (sem := sem) hpc_bundle true false
+        simpa [κ_caller, hof1] using h
+      refine ⟨?_, ?_, ?_⟩
+      · intro nst γt' v' af _
+        rw [hof1]
+        cases nst
+        · have heq : evalOwnNoAddr κ_caller (evalTyAppPreds κ_caller) (.polyNoTrees 1 [] [] []) γt' v' af =
+              evalOwnNoAddr κ_caller (evalTyAppPreds κ_caller) (.poly 1 [] [] []) γt' v' af := by
+            unfold evalOwnNoAddr evalOwnNoAddrPoly
+            simp only [TyApp.polyWith_false, TyApp.polyWith_true]
+            rw [hres_f, hres_t, hrl1, htrs1, hpc_bundle, getPolyTy?_1]
+          simp only [TyApp.withNst_poly, TyApp.polyWith_false]
+          rw [heq]
+          exact .rfl
+        · simp only [TyApp.withNst_poly, TyApp.polyWith_true]
+          exact .rfl
+      · intro nst γt' p' v' af _
+        rw [hof1]
+        cases nst
+        · have heq : evalOwnPlace κ_caller (evalTyAppPreds κ_caller) (.polyNoTrees 1 [] [] []) γt' p' v' af =
+              evalOwnPlace κ_caller (evalTyAppPreds κ_caller) (.poly 1 [] [] []) γt' p' v' af := by
+            unfold evalOwnPlace evalOwnPlacePoly
+            simp only [TyApp.polyWith_false, TyApp.polyWith_true]
+            rw [hres_f, hres_t, hrl1, htrs1, hpc_bundle, getPolyTy?_1]
+          simp only [TyApp.withNst_poly, TyApp.polyWith_false]
+          rw [heq]
+          exact .rfl
+        · simp only [TyApp.withNst_poly, TyApp.polyWith_true]
+          exact .rfl
+      · intro nst γt' q' p' v' af _
+        rw [hof1]
+        cases nst
+        · have heq : evalShrPlace κ_caller (evalTyAppPreds κ_caller) (.polyNoTrees 1 [] [] []) γt' q' p' v' af =
+              evalShrPlace κ_caller (evalTyAppPreds κ_caller) (.poly 1 [] [] []) γt' q' p' v' af := by
+            unfold evalShrPlace evalShrPlacePoly
+            simp only [TyApp.polyWith_false, TyApp.polyWith_true]
+            rw [hres_f, hres_t, hrl1, htrs1, hpc_bundle, getPolyTy?_1]
+          simp only [TyApp.withNst_poly, TyApp.polyWith_false]
+          rw [heq]
+          exact .rfl
+        · simp only [TyApp.withNst_poly, TyApp.polyWith_true]
+          exact .rfl
+    | succ aid' =>
+      have hnone : (([(0, TyApp.ofPoly κ_caller 1)] : List (Nat × TyApp)).find? (·.1 == aid' + 1)).map (·.2) = none := by
+        simp [List.find?]
+      dsimp only
+      rw [hnone]
+      refine ⟨?_, ?_, ?_⟩
+      · intro rty _ _ _ hok; rw [hassoc_err aid'] at hok; cases hok
+      · intro rty _ _ _ _ hok; rw [hassoc_err aid'] at hok; cases hok
+      · intro rty _ _ _ _ hok; rw [hassoc_err aid'] at hok; cases hok
+
+/-- **Part 1 Generic Direct Call Verification (`lcfg_call_poly_direct_uninit`)**:
+    verifies `dtPolyMainMonoFn` (`polyTraitBundle` funId 3 `poly_main`) bb0's polymorphic direct
+    call `.Call (.Fun { funId := 1, typeArgs := [1], constArgs := [], traitRefs := [1] }) ...`
+    explicitly against `κ_callee := buildCalleeInstCtx ...` using
+    `resolveCalleeFull?_fun_of_buildCalleeInstCtx`, `traitPolySpecs_verified`, and
+    `callMethod_shrValPlace_transport_u32`. -/
+theorem polyMain_call_callMethod_u32_step {hlc : HasLC} {GF : BundledGFunctors}
+    [InvGS_gen hlc GF] [BasicMemGS X86_64 GF] [OutputGS GF] [ThreadStatusGS GF] [ParLockGS GF]
+    [LLBCBaseGS GF] (pc : ProgCtx X86_64) (sem : SemCtx X86_64 GF pc)
+    (γt : LLBCThreadId) (γf : GName) (TermPost : TerminationInfo → IProp GF)
+    (tid : ThreadId) {F : CoPset} (exits : BbName → Thread (BasicMem X86_64) → IProp GF)
+    (callers : SpecList (StackFrame (BasicMem X86_64))) (caller_fr : StackFrame (BasicMem X86_64))
+    (up : SpecList (ThinPointer (BasicProvenance Unit)))
+    (arg_id ret_id : AllocId) (arg_ba ret_ba : Int) (arg_sz ret_sz : Size) (arg_al ret_al : Align)
+    (p : MrPtr) (v : LLBCVal)
+    (hpc_bundle : pc.bundle = polyTraitBundle)
+    (hpc_prog : pc.env.prog = polyTraitProg)
+    (hSemPredsWf : SemCtxPredsWf sem)
+    (hSemOwnWf : SemCtxOwnValWf sem)
+    (hShareWf : SemCtxShareWf sem)
+    (hfn_dom1 : ∃ fnPtr1 : MrThinPtr, FnPtrDomValid pc.env ⟨mkName 1⟩ fnPtr1)
+    (hfn_dom2 : ∃ fnPtr2 : MrThinPtr, FnPtrDomValid pc.env ⟨mkName 2⟩ fnPtr2)
+    (hfr_func : caller_fr.func = dtPolyMainMonoFn)
+    (hfr_nb : caller_fr.next_block = ⟨mkName 0⟩)
+    (hfr_ns : caller_fr.next_stmt = 5) :
+    let κ_caller := InstCtx.empty (T := X86_64) (GF := GF) (pc := pc) (sem := sem)
+    let self : Thread (BasicMem X86_64) :=
+      { stack := callers ++ [caller_fr], state := .Enabled, unwind_payloads := up }
+    localPlace X86_64 caller_fr 2 arg_id arg_ba (.Ptr dtU32RefPtrTy) arg_sz arg_al ∗
+    localPlace X86_64 caller_fr 3 ret_id ret_ba dtU32Ty ret_sz ret_al ∗
+    live_place_pts X86_64 pc.env (stackPlace arg_id arg_ba) (.own 1) (.Ptr p) (.Ptr dtU32RefPtrTy) ∗
+    live_place_pts_uninit X86_64 pc.env (stackPlace ret_id ret_ba) (.own 1) dtU32Ty ∗
+    shrValPlace κ_caller γt 1 ⟨p, true⟩ 1 v ∗
+    live_place_inbounds X86_64 ⟨p, true⟩ dtSz4 ∗
+      (∀ (n : Int) (caller_th' : Thread (BasicMem X86_64)),
+      ⌜self.jumpToBlock ⟨mkName 1⟩ = .ret caller_th'⌝ -∗
+      ⌜dtU32Int.canRepresent n = true⌝ -∗
+      live_place_pts X86_64 pc.env (stackPlace arg_id arg_ba) (.own 1) (.Ptr p) (.Ptr dtU32RefPtrTy) -∗
+      live_place_pts X86_64 pc.env (stackPlace ret_id ret_ba) (.own 1) (.Int n) dtU32Ty -∗
+      shrValPlace κ_caller γt 1 ⟨p, true⟩ 1 v -∗
+      LCfgWP κ_caller γt γf TermPost tid F exits caller_th') ⊢@{IProp GF}
+    LCfgWP κ_caller γt γf TermPost tid F exits self := by
+  intro κ_caller self
+  obtain ⟨fnPtr1, hfn_ptr1⟩ := hfn_dom1
+  let hFuel : BundleFuelStable X86_64 pc.bundle := by rw [hpc_bundle]; exact polyTrait_bundleFuelStable
+  let hres_u32 : κ_caller.resolvePoly? 1 false 64 = .ok dtU32Resolved := by
+    simp only [InstCtx.resolvePoly?, κ_caller, hpc_bundle]
+    unfold MiniRust.Poly.resolvePoly?; rw [getPolyTy?_1]; rfl
+  let hSh_u32 : ShareablePoly κ_caller 1 := polyTrait_shareable_u32 hpc_bundle
+  let semU32 := evalPolyTySem hFuel hSemPredsWf hSemOwnWf hShareWf κ_caller hres_u32 hSh_u32
+  let trSpecU32 : TraitClauseSpec X86_64 GF pc :=
+    TraitClauseSpec.build (.Impl 0 [] [] []) (hpc_prog ▸ dtImpl0Ref_wf)
+      (by simp [LLBC.Poly.TraitRefAllTy])
+      (fun aid => if aid == 0 then some semU32 else none)
+      (polyTrait_trSpecU32_coherent hpc_bundle semU32 rfl)
+      []
+      (fun _ _ h => by cases h)
+  let hResTys : [1].mapM (fun pty => κ_caller.resolvePoly? pty false 64) = .ok [dtU32Resolved] := by
+    simp only [List.mapM, List.mapM.loop, hres_u32, bind, Except.bind, Pure.pure, Except.pure]; rfl
+  let hShAll : ∀ pty ∈ ([1] : List PolyTyId), ShareablePoly κ_caller pty := by
+    intro pty hp; simp only [List.mem_cons, List.not_mem_nil, _root_.or_false] at hp; rw [hp]; exact hSh_u32
+  let κ_callee := buildCalleeInstCtx hFuel hSemPredsWf hSemOwnWf hShareWf κ_caller
+    [1] [dtU32Resolved] hResTys hShAll [] [trSpecU32]
+  have htyArgs : κ_callee.tyArgs = [semU32] := by
+    rcases pc with ⟨bundle, env, h1, h2, h3, h4⟩
+    dsimp only at hpc_bundle
+    subst bundle
+    exact buildCalleeInstCtx_u32_tyArgs_aux env h1 h2 h3 h4 sem hFuel hSemPredsWf hSemOwnWf hShareWf
+      hres_u32 hSh_u32 hResTys hShAll [trSpecU32]
+  let CallGuard : InstCtx X86_64 GF pc sem → LLBCThreadId → MrPtr → LLBCVal → IProp GF :=
+    fun _ _ _ v' => iprop(⌜v' = v⌝)
+  let pspecCall := callMethodPolySpec pc sem
+    (fun κ γt p' v' => iprop(⌜p' = p⌝ ∗ CallGuard κ γt p' v'))
+  have hval : pspecCall.validInst κ_callee := by
+    refine ⟨semU32, trSpecU32, semU32, htyArgs, rfl, rfl, rfl, ?_, ?_, ?_⟩
+    · intro v'
+      rw [evalPolyTySem_unshareMask]
+      exact polyTrait_unshareMask_u32 hShareWf hpc_bundle v'
+    · intro v'
+      rw [evalPolyTySem_unshareSteps]
+      exact unshareStepsPoly_eq_zero_of_shareStepsZero κ_caller InstCtx.empty_shareStepsZero 1 v'
+    · intro v'
+      rw [evalPolyTySem_shareSteps]
+      exact shareStepsPoly_eq_zero_of_shareStepsZero κ_caller InstCtx.empty_shareStepsZero 1 v'
+  have htr1 : resolveTraitRef? X86_64 pc.bundle κ_caller.monoEnv 1 = .ok (.Impl 0 [] [] []) := by
+    rw [hpc_bundle, resolveTraitRef?_polyTraitBundle_step _ 1 62]
+    unfold MiniRust.Poly.resolveTraitRef?
+    rw [getTraitRefDef?_1]
+    rfl
+  have htr_res : ([1] : List TraitRefId).mapM (resolveTraitRef? X86_64 pc.bundle κ_caller.monoEnv) =
+      .ok ([trSpecU32].map (·.resolvedRef)) := by
+    simp only [List.mapM, List.mapM.loop, List.map, htr1]
+    rfl
+  have hres_call : resolveCalleeFull? X86_64 pc.bundle κ_caller.monoEnv
+      (.Fun { funId := 1, typeArgs := [1], constArgs := [], traitRefs := [1] }) =
+      .ok (.mono { funId := 1, env := κ_callee.monoEnv }) :=
+    resolveCalleeFull?_fun_of_buildCalleeInstCtx hFuel hSemPredsWf hSemOwnWf hShareWf κ_caller
+      { funId := 1, typeArgs := [1], constArgs := [], traitRefs := [1] }
+      [dtU32Resolved] hResTys hShAll [] [trSpecU32] rfl htr_res
+  have hmono := buildCalleeInstCtx_monoEnv hFuel hSemPredsWf hSemOwnWf hShareWf κ_caller
+    [1] [dtU32Resolved] hResTys hShAll [] [trSpecU32]
+  have hkey : polyTraitTbl.fnOfKey { funId := 1, env := κ_callee.monoEnv } = some ⟨mkName 1⟩ := by
+    rw [hmono]
+    simp only [trSpecU32, List.map]
+    cbv
+  have hfn_call : pc.env.prog.functions.get ⟨mkName 1⟩ = some dtCallMethodU32MonoFn := by
+    rw [hpc_prog]; rfl
+  have hci : CalleeInst X86_64 pc.bundle pc.env.prog polyTraitTbl κ_caller.monoEnv
+      (.Fun { funId := 1, typeArgs := [1], constArgs := [], traitRefs := [1] }) (some ⟨mkName 1⟩) :=
+    .mono _ { funId := 1, env := κ_callee.monoEnv } ⟨mkName 1⟩ dtCallMethodU32MonoFn hres_call hkey hfn_call
+  let blk0 : BasicBlock := {
+    statements := [
+      .StorageLive ⟨mkName 1⟩,
+      .Assign (.Local ⟨mkName 1⟩) (.Constant (.Int 42) dtU32Ty),
+      .StorageLive ⟨mkName 2⟩,
+      .Assign (.Local ⟨mkName 2⟩) (.AddrOf (.Local ⟨mkName 1⟩) dtU32RefPtrTy),
+      .StorageLive ⟨mkName 3⟩
+    ]
+    terminator := .Call (.Constant (.FnPointer ⟨mkName 1⟩) (.Ptr .FnPtr)) .Rust
+      [.ByValue (.Load (.Local ⟨mkName 2⟩))] (.Local ⟨mkName 3⟩) (some ⟨mkName 1⟩) none
+    kind := .Regular
+  }
+  have hbb : caller_fr.func.blocks.get caller_fr.next_block = some blk0 := by
+    rw [hfr_func, hfr_nb]; rfl
+  have hstmts : (caller_fr.next_stmt == blk0.statements.len) = true := by
+    rw [hfr_ns]; rfl
+  have hwf_cm : Function.Wf X86_64 dtCallMethodU32MonoFn pc.env.prog ∧
+      Function.localsValidSize X86_64 dtCallMethodU32MonoFn = true := by
+    have hok := function_wf_of_initOk (by rw [hpc_prog]; exact polyTraitProg_initOk) hfn_call
+    exact ⟨hok.1, hok.2⟩
+  iintro ⟨#Hloc2, #Hloc3, Harg2_pts, Hret3_uninit, Hshr, #Hinb_p, Hcont⟩
+  iapply (lcfg_call_poly_direct_uninit polyTrait_widePtrWf κ_caller κ_callee γt γf TermPost tid exits
+    callers caller_fr up blk0 polyTraitTbl
+    (polyTraitSpecs pc sem
+      (fun _ p' _ => iprop(⌜p' = p⌝))
+      (fun κ γt p' v' => iprop(⌜p' = p⌝ ∗ CallGuard κ γt p' v')))
+    (fun _ => none)
+    1 [1] [] [1] ⟨mkName 1⟩ .Rust [.ByValue (.Load (.Local ⟨mkName 2⟩))] (.Local ⟨mkName 3⟩)
+    ⟨mkName 1⟩ none pspecCall hval fnPtr1 _
+    hbb hstmts rfl hci hres_call rfl hfn_ptr1 .rfl)
+  inext
+  isplitr
+  · iapply (traitPolySpecs_verified pc sem TermPost hpc_bundle hpc_prog hfn_dom2 p CallGuard)
+  have hcur : self.curFrame = .ret caller_fr := Thread.curFrame_append_singleton ..
+  ihave Hl3 := lplace_local κ_caller γt γf (threadWP pc.env TermPost) NoErrPost tid
+    self caller_fr 3 ret_id ret_ba dtU32Ty ret_sz ret_al hcur $$ Hloc3
+  iapply (LPlaceWP_wand κ_caller γt γf (threadWP pc.env TermPost) NoErrPost tid) $$
+    [Harg2_pts Hret3_uninit Hshr Hcont] Hl3
+  iintro %pl3 %ty3 ⟨%hpl3, %hty3⟩
+  subst hpl3 hty3
+  isplitr; · ipureintro; exact ⟨rfl, rfl⟩
+  isplitl [Hret3_uninit]; · iexact Hret3_uninit
+  icases live_place_pts_extract_valid pc.env (stackPlace arg_id arg_ba) (.own 1)
+    (.Ptr p) (.Ptr dtU32RefPtrTy) $$ Harg2_pts with ⟨Harg2_pts, #Hptr_valid⟩
+  have hptr_facts : iprop(val_valid X86_64 pc.env (.Ptr p) (.Ptr dtU32RefPtrTy)) ⊢@{IProp GF}
+      ⌜SpecInt.inBounds p.thin_pointer.addr .Unsigned (Target.ptrSize X86_64) = true ∧
+        p.metadata = none⌝ := by
+    iintro Hv
+    iunfold val_valid at Hv
+    iunfold ptr_valid at Hv
+    icases Hv with ⟨%hinb, %hmeta, _⟩
+    ipureintro
+    refine ⟨hinb, ?_⟩
+    cases hm : p.metadata
+    · rfl
+    · rw [hm] at hmeta; cases hmeta
+  icases hptr_facts $$ Hptr_valid with %⟨hinb_addr, hmeta_none⟩
+  irevert Hshr
+  rw [shrValPlace_empty_u32_eq hpc_bundle]
+  iintro ⟨%n, %⟨hv_eq, hcan⟩, Hp_pts⟩
+  subst hv_eq
+  ihave Harg_w := dt_eval_load_ref_u32_arg κ_caller γt γf TermPost tid
+    self caller_fr 2 arg_id arg_ba arg_sz arg_al p 1 n hcur hmeta_none
+    $$ Hloc2 Harg2_pts Hp_pts Hinb_p
+  iapply (LArgListWP_wand κ_caller γt γf (threadWP pc.env TermPost) tid) $$ [Hcont] Harg_w
+  iintro %evalArgs ⟨%heval, Harg2_pts', Hp_pts'⟩
+  subst heval
+  iexists dtCallMethodU32MonoFn, dtU32Ty
+  isplitr
+  · ipureintro
+    refine ⟨hfn_call, hwf_cm.1, hwf_cm.2, rfl, rfl, by cbv, rfl, ?_⟩
+    intro loc cval cty hmem
+    simp only [dtCallMethodU32MonoFn, List.zip_cons_cons, List.zip_nil_right,
+      List.mem_cons, List.not_mem_nil, _root_.or_false] at hmem
+    cases hmem
+    exact ⟨.Ptr dtU32RefPtrTy, rfl, by cbv, dtU32RefPtrTy_wf pc.env.prog⟩
+  isplitr
+  · simp only [listSep]
+    isplitr; · iexact Hptr_valid
+    itrivial
+  isplitl [Hp_pts']
+  · simp only [pspecCall, callMethodPolySpec, htyArgs, CallGuard]
+    iexists p, (.int n), dtSz4, dtAl4
+    isplitr
+    · ipureintro
+      refine ⟨rfl, rfl, hmeta_none, hinb_addr, rfl, ?_, ?_, ?_, ?_, ?_⟩ <;>
+        simp [LLBCVal.isDeepFreezeVal, LLBCVal.hasNoLoans, LLBCVal.hasNoBot,
+          LLBCVal.hasOuterLoan, LLBCVal.hasNoOuterUnsafeCell]
+    isplitl [Hp_pts']
+    · iapply (callMethod_shrValPlace_transport_u32 pc sem hpc_bundle hpc_prog
+        hSemPredsWf hSemOwnWf hShareWf γt ⟨p, true⟩ (.int n)).mpr
+      rw [shrValPlace_empty_u32_eq hpc_bundle]
+      iexists n
+      isplitr; · ipureintro; exact ⟨rfl, hcan⟩
+      iexact Hp_pts'
+    isplitr; · iexact Hinb_p
+    ipureintro; exact ⟨rfl, rfl⟩
+  iintro %ret_val %caller_th' %hjmp Hpost Hret3_live
+  irevert Hpost
+  simp only [pspecCall, callMethodPolySpec, htyArgs, CallGuard]
+  iintro ⟨%rn, %rp, %rv', %⟨rfl, hcan_ret⟩, Hshr_ret, %hrp_eq, %hrv_eq⟩
+  subst rp rv'
+  ihave Hshr_caller := (callMethod_shrValPlace_transport_u32 pc sem hpc_bundle hpc_prog
+    hSemPredsWf hSemOwnWf hShareWf γt ⟨p, true⟩ (.int n)).mp $$ Hshr_ret
+  irevert Hshr_caller
+  rw [shrValPlace_empty_u32_eq hpc_bundle]
+  iintro Hshr_caller
+  iapply Hcont $$ [] [] Harg2_pts' Hret3_live Hshr_caller
+  · ipureintro; exact hjmp
+  · ipureintro; exact hcan_ret
 
 end Part1PolyTraitStatic
 
@@ -2462,7 +3674,7 @@ theorem dynDispatchSpecs_verified {hlc : HasLC} {GF : BundledGFunctors}
           iintro _ %hp ⟨⟨%hmv, %hty, %hp0_m, %hp0_al, %hcan⟩, Hp0_pts, #Hp0_inb⟩
             Hret Hargs Hdst Hcont
           subst hmv hty
-          obtain ⟨rfl, hret_eq, hfr_eq, hpop, hstart, hstmt0, _, hperm, hlen1, hlen2⟩ := hp
+          obtain ⟨rfl, hret_eq, hfr_eq, hpop, hstart, hstmt0, _, hperm, hlen1, hlen2, _⟩ := hp
           have hcret : callee_ret_ty = dtU32Ty := by cases hret_eq; rfl
           subst hcret
           cases arg_ptrs with
@@ -2472,7 +3684,7 @@ theorem dynDispatchSpecs_verified {hlc : HasLC} {GF : BundledGFunctors}
           | cons => simp at hlen2
           | nil =>
           iunfold live_frame_ret_pts at Hret
-          icases Hret with ⟨%ret_id, %ret_sz, %ret_al, %⟨_, hret_prov, _, _, hret_lay⟩,
+          icases Hret with ⟨%ret_id, %ret_sz, %ret_al, %⟨_, hret_prov, _, _, hret_lay, _⟩,
             Hret_tok, Hret_uninit⟩
           irevert Hargs
           simp only [live_frame_args_pts, dtDynImplFn, List.zip_cons_cons, List.zip_nil_right, listSep]
@@ -2629,7 +3841,7 @@ theorem dynDispatchSpecs_verified {hlc : HasLC} {GF : BundledGFunctors}
               %⟨hmv, hty, hthin, hp0_m, hd_m, hp0_al, hp0_inb_addr, hvt_inb, hvtf, hcan⟩,
               Hp0_pts, #Hp0_inb⟩ Hret Hargs Hdst Hcont
             subst hmv hty
-            obtain ⟨rfl, hret_eq, hfr_eq, hpop, hstart, hstmt0, _, hperm, hlen1, hlen2⟩ := hp
+            obtain ⟨rfl, hret_eq, hfr_eq, hpop, hstart, hstmt0, _, hperm, hlen1, hlen2, _⟩ := hp
             have hcret : callee_ret_ty = dtU32Ty := by cases hret_eq; rfl
             subst hcret
             cases arg_ptrs with
@@ -2639,7 +3851,7 @@ theorem dynDispatchSpecs_verified {hlc : HasLC} {GF : BundledGFunctors}
             | cons => simp at hlen2
             | nil =>
             iunfold live_frame_ret_pts at Hret
-            icases Hret with ⟨%ret_id, %ret_sz, %ret_al, %⟨_, hret_prov, _, _, hret_lay⟩,
+            icases Hret with ⟨%ret_id, %ret_sz, %ret_al, %⟨_, hret_prov, _, _, hret_lay, _⟩,
               Hret_tok, Hret_uninit⟩
             irevert Hargs
             simp only [live_frame_args_pts, dtDynDispatchFn, List.zip_cons_cons, List.zip_nil_right, listSep]
@@ -3057,27 +4269,6 @@ private theorem dt_inBounds_u64_of_add4 (addr : Int) (hpos : addr > 0)
   change addr = addr % Int.ofNat (2 ^ (8 * 8))
   exact (Int.emod_eq_of_lt (by omega) (by omega)).symm
 
-private theorem dt_LValTypedListWP_wand {hlc : HasLC} {GF : BundledGFunctors}
-    [InvGS_gen hlc GF] [BasicMemGS X86_64 GF] [OutputGS GF] [ThreadStatusGS GF] [ParLockGS GF] [LLBCBaseGS GF]
-    {pc : ProgCtx X86_64} {sem : SemCtx X86_64 GF pc}
-    (κ : InstCtx X86_64 GF pc sem) (γt : LLBCThreadId) (γf : GName)
-    (SpawnOblig : ThreadId → Thread (BasicMem X86_64) → IProp GF)
-    (TermPost : TerminationInfo → IProp GF)
-    (tid : ThreadId) {E F₁ F₂ : CoPset}
-    (self : Thread (BasicMem X86_64)) (ves : List ValueExpr)
-    (Φ Ψ : List (MrValue × MiniRust.Ty) → IProp GF) :
-    (∀ vs, Φ vs -∗ Ψ vs) ⊢
-      LValTypedListWP κ γt γf SpawnOblig TermPost tid E F₁ F₂ self ves Φ -∗
-      LValTypedListWP κ γt γf SpawnOblig TermPost tid E F₁ F₂ self ves Ψ := by
-  unfold LValTypedListWP
-  iintro Hw Hwp Hf Hp
-  ihave H1 := Hwp $$ Hf Hp
-  iapply wpi_wand $$ H1
-  iintro %⟨vs, th1⟩ ⟨%hth1, Hf1, Hp1, Hphi⟩
-  isplitr; · ipureintro; exact hth1
-  iframe Hf1 Hp1
-  iapply Hw $$ Hphi
-
 /-- Spec for `dtDynMainFn` (`⟨mkName 3⟩`): starting with clean `stdout = ""`,
     allocates `42 : u32`, constructs `&dyn MyTrait` via `ConstructWidePointer`,
     calls `dyn_dispatch`, assumes `res == 42`, prints `"42\n"` via `PrintStdout`,
@@ -3145,14 +4336,14 @@ theorem dynDispatchMain_spec {hlc : HasLC} {GF : BundledGFunctors}
     | nil =>
       dsimp only [dtDynMainSpec]
       iintro _ %hp Hout Hret Hargs Hdst Hcont
-      obtain ⟨rfl, hret_eq, hfr_eq, hpop, hstart, hstmt0, _, hperm, hlen1, hlen2⟩ := hp
+      obtain ⟨rfl, hret_eq, hfr_eq, hpop, hstart, hstmt0, _, hperm, hlen1, hlen2, _⟩ := hp
       have hcret : callee_ret_ty = MiniRust.unitTy := by cases hret_eq; rfl
       subst hcret
       cases arg_ptrs with
       | cons _ _ => simp at hlen2
       | nil =>
       iunfold live_frame_ret_pts at Hret
-      icases Hret with ⟨%ret_id, %ret_sz, %ret_al, %⟨_, hret_prov, _, _, hret_lay⟩,
+      icases Hret with ⟨%ret_id, %ret_sz, %ret_al, %⟨_, hret_prov, _, _, hret_lay, _⟩,
         Hret_tok, Hret_uninit⟩
       have hret_sz_eq : ret_sz = Size.ZERO := by
         rw [dtUnitTy_layout] at hret_lay; cases hret_lay; rfl
@@ -3868,13 +5059,13 @@ theorem dynDispatchMain_spec {hlc : HasLC} {GF : BundledGFunctors}
               iintro H5p'
               ihave Hnil7 := LValTypedListWP_nil κ0 γt γf (threadWP pc.env TermPost) NoErrPost tid (F := F) th7 $$ []
               · itrivial
-              iapply (dt_LValTypedListWP_wand κ0 γt γf (threadWP pc.env TermPost) NoErrPost tid) $$ [H5p'] Hnil7
+              iapply (LValTypedListWP_wand κ0 γt γf (threadWP pc.env TermPost) NoErrPost tid) $$ [H5p'] Hnil7
               iintro %vs %hvs; subst hvs
               isplitl [H5p']; · iexact H5p'
               ipureintro; rfl
             · isplitl [H5p]; · iexact H5p
               iexact Hloc5_7p
-          iapply (dt_LValTypedListWP_wand κ0 γt γf (threadWP pc.env TermPost) NoErrPost tid) $$
+          iapply (LValTypedListWP_wand κ0 γt γf (threadWP pc.env TermPost) NoErrPost tid) $$
             [Hrun H4p Hout0 Htk5 Htk4 Htk3 H3p Htk2 H2p Htk1 H1p Hrtk Hdst Hcont] Hvt7
           iintro %evalArgs ⟨H5p', %heval⟩
           subst heval
@@ -3963,13 +5154,13 @@ theorem dynDispatchMain_spec {hlc : HasLC} {GF : BundledGFunctors}
                 iintro H4p'
                 ihave Hnil8 := LValTypedListWP_nil κ0 γt γf (threadWP pc.env TermPost) NoErrPost tid (F := F) th8 $$ []
                 · itrivial
-                iapply (dt_LValTypedListWP_wand κ0 γt γf (threadWP pc.env TermPost) NoErrPost tid) $$ [H4p'] Hnil8
+                iapply (LValTypedListWP_wand κ0 γt γf (threadWP pc.env TermPost) NoErrPost tid) $$ [H4p'] Hnil8
                 iintro %vs %hvs; subst hvs
                 isplitl [H4p']; · iexact H4p'
                 ipureintro; rfl
               · isplitl [H4p]; · iexact H4p
                 iexact Hloc4_8p
-            iapply (dt_LValTypedListWP_wand κ0 γt γf (threadWP pc.env TermPost) NoErrPost tid) $$
+            iapply (LValTypedListWP_wand κ0 γt γf (threadWP pc.env TermPost) NoErrPost tid) $$
               [Hout0 Hrun2 Htk5 H5p' Htk4 Htk3 H3p Htk2 H2p Htk1 H1p Hrtk Hdst Hcont] Hvt8
             iintro %evalArgs ⟨H4p', %heval⟩
             subst heval
@@ -4132,7 +5323,7 @@ theorem dynDispatchMain_spec {hlc : HasLC} {GF : BundledGFunctors}
         iframe H1_pts Htok1 H3_pts H4_uninit Hout Htok2 H2_pts Htok3 Htok4 Hret_tok Hret_uninit Hdst Hlocal4 Hlocal3_4 H1_inb Hcont
   · itrivial
 
-/-! ### By-Value `dyn` Receiver Wrapping (`TermInst.callDynByVal` & `CallWP.lcfg_call_poly_dyn_byval`) -/
+/-! ### By-Value `dyn` Receiver Wrapping (`TermInst.callDynByVal` & `CallWP.lcfg_call_poly_dyn_byval_uninit`) -/
 
 def dtCallDynByValInitSt : MonoState := {
   worklist := []
@@ -4142,7 +5333,8 @@ def dtCallDynByValInitSt : MonoState := {
 }
 
 def dtDynTrampOut : FnName × Option PtrType × MonoState :=
-  match internDynDispatchTrampoline? X86_64 polyTraitBundle 0 [] [] 1 [] [] [] [] dtCallDynByValInitSt with
+  match internDynDispatchTrampoline? X86_64 polyTraitBundle 0 [] [] 1 [] [] [] [] [] [] [] []
+      (some ([], [])) dtCallDynByValInitSt with
   | .ok res => res
   | .error _ => (⟨mkName 0⟩, none, dtCallDynByValInitSt)
 
@@ -4154,20 +5346,26 @@ def dtDynTrampFn : Function :=
   | none => dtImplGetU32MonoFn
 
 theorem dtDynTrampOut_ok :
-    internDynDispatchTrampoline? X86_64 polyTraitBundle 0 [] [] 1 [] [] [] [] dtCallDynByValInitSt =
+    internDynDispatchTrampoline? X86_64 polyTraitBundle 0 [] [] 1 [] [] [] [] [] [] [] []
+        (some ([], [])) dtCallDynByValInitSt =
       .ok (⟨mkName 4⟩, some (.Raw (.VTablePointer dtTraitName)), dtDynTrampSt1) := by
   rfl
 
-theorem dtDynTrampFn_get :
-    dtDynTrampSt1.functions.get ⟨mkName 4⟩ = some dtDynTrampFn := by
-  rfl
+/-- Concrete well-formed vtable for `dtTraitName` covering both methods (`⟨mkName 0⟩` and `⟨mkName 1⟩`)
+    in `dtDynByValProg`. -/
+def dtDynByValVTable : VTable where
+  trait_name := dtTraitName
+  size := dtSz4
+  align := dtAl4
+  cells := []
+  methods := SpecMap.mk [(⟨mkName 0⟩, ⟨mkName 2⟩), (⟨mkName 1⟩, ⟨mkName 4⟩)]
 
 def dtDynByValProg : Program where
-  functions := SpecMap.mk ((⟨mkName 4⟩, dtDynTrampFn) :: polyTraitProg.functions.entries)
+  functions := SpecMap.mk (polyTraitProg.functions.entries ++ [(⟨mkName 4⟩, dtDynTrampFn)])
   start := polyTraitProg.start
   globals := SpecMap.empty
   traits := polyTraitProg.traits
-  vtables := SpecMap.empty
+  vtables := SpecMap.mk [(dtVt0Name, dtDynByValVTable)]
 
 theorem dtDynByValProg_initOk : dtDynByValProg.InitOk X86_64 = true := by cbv
 
@@ -4179,9 +5377,9 @@ private theorem dtDynTrampFn_validSize : dtDynTrampFn.localsValidSize X86_64 = t
 
 def dtDynByValTbl : MonoTables :=
   { polyTraitTbl with
-    dynTrampoline := fun vtTid tid slotIdx argTys retTy =>
-      if (vtTid, tid, slotIdx, argTys, retTy) ==
-          (0, 0, 1, [MiniRust.Ty.Ptr (.Raw (.VTablePointer dtTraitName))], dtU32Ty)
+    dynTrampoline := fun vtTid tid slotIdx superSlotPath argTys retTy =>
+      if (vtTid, tid, slotIdx, superSlotPath, argTys, retTy) ==
+          (0, 0, 1, [], [MiniRust.Ty.Ptr (.Raw (.VTablePointer dtTraitName))], dtU32Ty)
       then some ⟨mkName 4⟩
       else none }
 
@@ -4202,19 +5400,22 @@ theorem dtDynByVal_embedded :
   dropShim_sub t s d nm h := by
     have h0 : dtDynTrampSt1.dropShims = [] := rfl
     rw [h0] at h; simp at h
-  dyn_sub vtTid tid slotIdx argTys retTy nm h := by
+  vtableMethodShim_sub tid concreteFn dynRecvTy shimAbi isByValueSelf nm h := by
+    have h0 : dtDynTrampSt1.vtableMethodShims = [] := rfl
+    rw [h0] at h; simp at h
+  dyn_sub vtTid tid slotIdx superSlotPath argTys retTy nm h := by
     have h0 : dtDynTrampSt1.dynTrampolines =
-        [((0, 0, 1, [MiniRust.Ty.Ptr (.Raw (.VTablePointer dtTraitName))], dtU32Ty), ⟨mkName 4⟩)] := rfl
+        [((0, 0, 1, [], [MiniRust.Ty.Ptr (.Raw (.VTablePointer dtTraitName))], dtU32Ty), ⟨mkName 4⟩)] := rfl
     rw [h0] at h
     simp only [List.reverse_cons, List.reverse_nil, List.nil_append, List.find?_cons,
       List.find?_nil] at h
-    cases hkey : ((0, 0, 1, [MiniRust.Ty.Ptr (.Raw (.VTablePointer dtTraitName))], dtU32Ty) ==
-        (vtTid, tid, slotIdx, argTys, retTy))
+    cases hkey : ((0, 0, 1, [], [MiniRust.Ty.Ptr (.Raw (.VTablePointer dtTraitName))], dtU32Ty) ==
+        (vtTid, tid, slotIdx, superSlotPath, argTys, retTy))
     · simp [hkey] at h
     · simp only [hkey, Option.map_some, Option.some.injEq] at h
       subst h
       simp only [beq_iff_eq, Prod.mk.injEq] at hkey
-      rcases hkey with ⟨rfl, rfl, rfl, rfl, rfl⟩
+      rcases hkey with ⟨rfl, rfl, rfl, rfl, rfl, rfl⟩
       simp [dtDynByValTbl]
   super_sub v s nm h := by
     have h0 : dtDynTrampSt1.superGetters = [] := rfl
@@ -4222,17 +5423,37 @@ theorem dtDynByVal_embedded :
   static_sub g t nm h := by
     have h0 : dtDynTrampSt1.staticGlobalGetters = [] := rfl
     rw [h0] at h; simp at h
+  builtinCopyClone_sub isCloneFrom rSelf nm h := by
+    have h0 : dtDynTrampSt1.builtinCopyClones = [] := rfl
+    rw [h0] at h; simp at h
+  staticInitAddr_sub gid inStaticInit nm h := by
+    have h0 : dtDynTrampSt1.staticInitAddrs = [] := rfl
+    rw [h0] at h; simp at h
+  staticInitLock_sub lockName h := by
+    have h0 : dtDynTrampSt1.staticInitLockGlobal? = none := rfl
+    rw [h0] at h; cases h
+  constInitCaches_sub funId env pair h := by
+    have h0 : dtDynTrampSt1.constInitCaches = [] := rfl
+    rw [h0] at h; simp at h
+  staticInitData_sub gid pair h := by
+    have h0 : dtDynTrampSt1.staticInitData = [] := rfl
+    rw [h0] at h; simp at h
   used_globals_sub g hg := by
     have h0 : dtDynTrampSt1.usedGlobals = [] := rfl
     rw [h0] at hg; simp at hg
+  promoted_sub gName g h := by
+    have h0 : dtDynTrampSt1.promotedGlobals = [] := rfl
+    rw [h0] at h; cases h
   funs_sub fnName fn h := by
     have h0 : dtDynTrampSt1.functions = SpecMap.mk [(⟨mkName 4⟩, dtDynTrampFn)] := rfl
     rw [h0] at h
     change SpecMap.get (SpecMap.mk [(⟨mkName 4⟩, dtDynTrampFn)]) fnName = some fn at h
-    change SpecMap.get (SpecMap.mk ((⟨mkName 4⟩, dtDynTrampFn) :: polyTraitProg.functions.entries)) fnName = some fn
     by_cases heq : (fnName == ⟨mkName 4⟩)
     · have hfn4 : fnName = ⟨mkName 4⟩ := beq_iff_eq.mp heq
-      subst hfn4; exact h
+      subst hfn4
+      have h' : dtDynTrampFn = fn := Option.some.inj h
+      subst h'
+      rfl
     · have hne : ({ raw := mkName 4 } : FnName) ≠ fnName :=
         fun he => heq (beq_iff_eq.mpr he.symm)
       have hget : SpecMap.get (SpecMap.mk [(⟨mkName 4⟩, dtDynTrampFn)]) fnName = none := by
@@ -4310,11 +5531,23 @@ theorem dynDispatch_callDynByVal_demo {hlc : HasLC} {GF : BundledGFunctors}
   have ht : TermInst X86_64 pc.bundle pc.env.prog dtDynByValTbl κ0.monoEnv
       (.Call (.Trait 2 1 [] [] []) .Rust [.InPlace (.Deref (.Load (.Local 1)) 5)] (.Local 0) (some 1) none)
       mTerm := by
+    have hres_dyn : resolveCalleeFull? X86_64 polyTraitBundle κ0.monoEnv (.Trait 2 1 [] [] []) =
+        .ok (.dynDispatch 0 [] [] 1 [] [] [] [] [] [] [] [] (some ([], []))) := by
+      unfold resolveCalleeFull?
+      dsimp only [bind, Except.bind, List.mapM, List.mapM.loop]
+      rw [resolveTraitRef?_polyTraitBundle_step _ 2 62]
+      unfold MiniRust.Poly.resolveTraitRef?
+      rw [getTraitRefDef?_2]
+      dsimp only [bind, Except.bind, Pure.pure, Except.pure, List.forIn_nil]
+      rw [List.drop_nil]
+      have hk0 : MiniRust.Poly.evalPolyTraitArgKey? X86_64 polyTraitBundle κ0.monoEnv [] [] 1 = some ([], []) := rfl
+      rw [hk0]
+      rfl
     rw [hbundle, hprog]
     refine TermInst.callDynByVal (.Trait 2 1 [] [] []) .Rust
       [.InPlace (.Deref (.Load (.Local 1)) 5)] (.Local 0) (some 1) none
-      0 [] [] 1 [] [] [] [] ⟨mkName 4⟩ rawRecvTy dtDynTrampFn recvPlace [] (.Local ⟨mkName 0⟩)
-      rfl ⟨dtCallDynByValInitSt, dtDynTrampSt1, dtDynTrampOut_ok, dtDynByVal_embedded⟩
+      0 [] [] 1 [] [] [] [] [] [] [] [] (some ([], [])) ⟨mkName 4⟩ rawRecvTy dtDynTrampFn recvPlace [] (.Local ⟨mkName 0⟩)
+      hres_dyn ⟨dtCallDynByValInitSt, dtDynTrampSt1, List.nodup_nil, dtDynTrampOut_ok, dtDynByVal_embedded⟩
       rfl
       (ListRel.cons
         (ArgInst.inPlace _ _
@@ -4431,6 +5664,84 @@ theorem dynDispatch_callDynByVal_demo {hlc : HasLC} {GF : BundledGFunctors}
     rw [harg_eq]; iexact Hpre
   iexact Hcont
 
+theorem dtDynByValProg_oracleValid :
+    OracleValid X86_64 dtDynByValProg polyTraitBundle :=
+  ⟨by simp [OracleNoConflicts, polyTraitBundle], fun _ h => by simp [polyTraitBundle] at h⟩
+
+theorem dtDynByValProg_polyTysWf :
+    BundlePolyTysWf X86_64 dtDynByValProg polyTraitBundle where
+  target_wf := by decide
+  int_wf it hit := by
+    simp only [polyTraitBundle, List.mem_cons, List.not_mem_nil, _root_.or_false] at hit
+    rcases hit with h | h | h | h | h | h | h | h <;> cases h
+    decide
+  dyn_trait_wf tid assocs isFreeze isUnpin {assocTraitArgs} hdyn := by
+    change PolyTyDef.DynTrait tid assocs isFreeze isUnpin assocTraitArgs ∈ [
+      .TypeVar 0 0, .Int dtU32Int, .Ref .Immutable 0, .TraitType 0 0 [] [] [],
+      .Ref .Immutable 1, .DynTrait 0 [] true true, .Ref .Immutable 5, .FnDef] at hdyn
+    simp only [List.mem_cons, List.not_mem_nil, _root_.or_false] at hdyn
+    rcases hdyn with h | h | h | h | h | h | h | h <;> cases h
+    have htr : dtDynByValProg.traits.containsKey ⟨mkName 0⟩ = true := by cbv
+    exact htr
+  vtable_ptr_wf tid hvt := by
+    simp only [polyTraitBundle, List.mem_cons, List.not_mem_nil, _root_.or_false] at hvt
+    rcases hvt with h | h | h | h | h | h | h | h <;> cases h
+  adt_vtable_wf adt _ hadt := by simp [polyTraitBundle] at hadt
+  pattern_wf base pat hpat := by
+    simp only [polyTraitBundle, List.mem_cons, List.not_mem_nil, _root_.or_false] at hpat
+    rcases hpat with h | h | h | h | h | h | h | h <;> cases h
+
+theorem dtDynByValProg_oracleExact :
+    ∀ declId, OracleDeclExactNonLegacy X86_64 dtDynByValProg polyTraitBundle declId :=
+  fun _ => OracleDeclExactNonLegacy.of_no_adt (fun _ hadt => by simp [findAdt?, polyTraitBundle] at hadt)
+
+/-- **Non-Vacuity Witness for `dynDispatch_callDynByVal_demo`**:
+    `dtDynByValProg` passes `InitOk X86_64`, contains `dtDynByValVTable` (`trait_name = dtTraitName`,
+    covering both methods `⟨mkName 0⟩` and `⟨mkName 1⟩` in `dtDynByValProg.functions`), and from
+    `MachineNewPost` + `prog_init_resources` (`vtable_init_res_extract_all_dom` +
+    `fn_init_res_extract_fnFromPtr`), the hypotheses `hbundle`, `hprog`, `hfn_ptr`, `hvt_lk`,
+    `hvt_inb`, and `hvt_trait` of `dynDispatch_callDynByVal_demo` are jointly satisfiable. -/
+theorem dtDynByValProg_nonvacuous_vtable {hlc : HasLC} {GF : BundledGFunctors}
+    [InvGS_gen hlc GF] [BasicMemGS X86_64 GF] [LLBCBaseGS GF]
+    {m₀ : Machine (BasicMem X86_64)} {start_fn : Function} {ret_ty : MiniRust.Ty}
+    {t₀ : Thread (BasicMem X86_64)} {retPtr : ThinPointer (BasicProvenance Unit)} {retId : AllocId}
+    (hpost : MachineNewPost X86_64 dtDynByValProg .Stdout .Stderr m₀ start_fn ret_ty t₀ retPtr retId) :
+    let pc : ProgCtx X86_64 :=
+      mkProgCtx polyTraitBundle dtDynByValProg m₀.toGlobalEnv hpost.prog_eq
+        dtDynByValProg_oracleValid dtDynByValProg_polyTysWf dtDynByValProg_oracleExact
+        (fun _ h => by simp [polyTraitBundle] at h)
+    dtDynByValProg.InitOk X86_64 = true ∧
+    dtDynByValProg.vtables.get dtVt0Name = some dtDynByValVTable ∧
+    dtDynByValVTable.trait_name = dtTraitName ∧
+    (prog_init_resources X86_64 m₀.toGlobalEnv ret_ty retPtr retId ⊢@{IProp GF}
+      ∃ (trampPtr vtPtr : MrThinPtr),
+        ⌜pc.bundle = polyTraitBundle ∧
+          pc.env.prog = dtDynByValProg ∧
+          FnPtrDomValid pc.env ⟨mkName 4⟩ trampPtr ∧
+          (pc.env.vtableFromPtr vtPtr).run = .ret (.ok dtDynByValVTable) ∧
+          SpecInt.inBounds vtPtr.addr .Unsigned (Target.ptrSize X86_64) = true ∧
+          dtDynByValVTable.trait_name = dtTraitName⌝ ∗
+        prog_init_resources X86_64 m₀.toGlobalEnv ret_ty retPtr retId) := by
+  intro pc
+  refine ⟨dtDynByValProg_initOk, rfl, rfl, ?_⟩
+  unfold prog_init_resources
+  iintro ⟨Hret_info, Hret_alive, Hret_u, Hglobs, Hfns, Hvt⟩
+  have hfn4_get : dtDynByValProg.functions.get ⟨mkName 4⟩ = some dtDynTrampFn := rfl
+  irevert Hfns Hvt
+  rw [show m₀.toGlobalEnv.prog = dtDynByValProg from hpost.prog_eq]
+  iintro Hfns Hvt
+  icases fn_init_res_extract_fnFromPtr hpost hfn4_get $$ Hfns with
+    ⟨%trampPtr, ⟨%htr_ptr, %_, %htr_inj, %_⟩, Hfns⟩
+  icases vtable_init_res_extract_all_dom hpost $$ Hvt with ⟨%hvt_all, Hvt⟩
+  obtain ⟨vtPtr, hvt_dom⟩ := hvt_all dtVt0Name dtDynByValVTable rfl
+  iexists trampPtr, vtPtr
+  isplitr
+  · ipureintro
+    exact ⟨rfl, hpost.prog_eq, ⟨htr_ptr, htr_inj⟩,
+      hvt_dom.2.2.2 dtDynByValVTable (by change m₀.prog.vtables.get _ = _; rw [hpost.prog_eq]; rfl),
+      hvt_dom.2.2.1, rfl⟩
+  · iframe Hret_info Hret_alive Hret_u Hglobs Hfns Hvt
+
 end Part2DynTraitVTable
 
 /-! ## Section 4 (Part 3): Closed End-to-End `SafeStepsIO` Adequacy Theorem -/
@@ -4464,10 +5775,10 @@ theorem dtClosedBundle_polyTysWf :
     BundlePolyTysWf X86_64 dynDispatchProg dtClosedBundle where
   target_wf := by decide
   int_wf _ hit := by simp [dtClosedBundle] at hit
-  dyn_trait_wf _ _ _ _ hdyn := by simp [dtClosedBundle] at hdyn
+  dyn_trait_wf := fun _ _ _ _ {_} hdyn => by simp [dtClosedBundle] at hdyn
+  vtable_ptr_wf _ hvt := by simp [dtClosedBundle] at hvt
   adt_vtable_wf _ _ hadt := by simp [dtClosedBundle] at hadt
   pattern_wf _ _ hpat := by simp [dtClosedBundle] at hpat
-  array_wf _ _ harr := by simp [dtClosedBundle] at harr
 
 theorem dtClosedBundle_oracleExact :
     ∀ declId, OracleDeclExactNonLegacy X86_64 dynDispatchProg dtClosedBundle declId :=
@@ -4498,347 +5809,86 @@ private theorem dtTermPost_agree {hlc : HasLC} [InvGS_gen hlc LLBCGF] [OutputGS 
   ipureintro
   exact ⟨hinfo, h1.symm, h2.symm⟩
 
-private theorem dt_alloc_alive_ne {GF : BundledGFunctors} [BasicMemGS X86_64 GF]
-    (p1 p2 : MrThinPtr) (id1 id2 : AllocId)
-    (k1 k2 : AllocationKind) (s1 s2 : Size)
-    (hp1 : p1.provenance = some (id1, ()))
-    (hp2 : p2.provenance = some (id2, ())) :
-    ⊢@{IProp GF}
-      alloc_alive (T := X86_64) id1 k1 s1 (.own 1) -∗
-      alloc_alive (T := X86_64) id2 k2 s2 (.own 1) -∗
-      ⌜p1 ≠ p2⌝ ∗ alloc_alive (T := X86_64) id1 k1 s1 (.own 1) ∗
-        alloc_alive (T := X86_64) id2 k2 s2 (.own 1) := by
-  iintro H1 H2
-  by_cases heq : p1 = p2
-  · subst heq
-    have hid : id1 = id2 := by
-      have : (some (id1, ()) : Option (AllocId × Unit)) = some (id2, ()) := by rw [← hp1, hp2]
-      exact (Prod.mk.inj (Option.some.inj this)).1
-    subst hid
-    unfold alloc_alive
-    icombine H1 H2 gives %hv
-    have h1 : (1 : Qp) + 1 ≤ 1 := hv.1
-    have h2 : ((1 : Qp) : Rat) + ((1 : Qp) : Rat) ≤ ((1 : Qp) : Rat) := h1
-    have hone : ((1 : Qp) : Rat) = 1 := by simp
-    rw [hone] at h2
-    have hf : ((1 : Rat) + 1 ≤ 1) = False := by cbv
-    rw [hf] at h2
-    exact False.elim h2
-  · isplitr; · ipureintro; exact heq
-    isplitl [H1]; · iexact H1
-    iexact H2
+private theorem dt_fn_init_res_extract_inBounds {T : Type} [Target T] {GF : BundledGFunctors}
+    [BasicMemGS T GF]
+    {prog : Program} {m₀ : Machine (BasicMem T)} {start_fn : Function} {ret_ty : MiniRust.Ty}
+    {t₀ : Thread (BasicMem T)} {retPtr : ThinPointer (BasicProvenance Unit)} {retId : AllocId}
+    (_hpost : MachineNewPost T prog .Stdout .Stderr m₀ start_fn ret_ty t₀ retPtr retId)
+    {fnName : FnName} {func : Function}
+    (hfn : prog.functions.get fnName = some func) :
+    listSep (fn_init_res T m₀.toGlobalEnv) prog.functions.entries ⊢@{IProp GF}
+      ∃ fnPtr : MrThinPtr,
+        ⌜m₀.toGlobalEnv.fn_ptrs.get fnName = some fnPtr ∧
+          SpecInt.inBounds fnPtr.addr .Unsigned (Target.ptrSize T) = true⌝ ∗
+        listSep (fn_init_res T m₀.toGlobalEnv) prog.functions.entries := by
+  have hmem : (fnName, func) ∈ prog.functions.entries :=
+    specMap_get_mem_entries prog.functions fnName func hfn
+  iintro Hlist
+  icases listSep_split_mem (fn_init_res T m₀.toGlobalEnv) hmem $$ Hlist with ⟨Hres, Hback⟩
+  iunfold fn_init_res at Hres
+  icases Hres with ⟨%fnPtr, %fnId, ⟨%hget, %hprov, %hpos, %hinb⟩, Hinfo, Hal⟩
+  ihave Hlist' : listSep (fn_init_res T m₀.toGlobalEnv) prog.functions.entries $$ [Hback Hinfo Hal]
+  · iapply Hback
+    iunfold fn_init_res
+    iexists fnPtr, fnId
+    isplitr; · ipureintro; exact ⟨hget, hprov, hpos, hinb⟩
+    iframe Hinfo Hal
+  iexists fnPtr
+  isplitr
+  · ipureintro; exact ⟨hget, hinb⟩
+  · iexact Hlist'
 
-private theorem dt_alloc_zero_bind {hlc : HasLC} {GF : BundledGFunctors}
-    [InvGS_gen hlc GF] [BasicMemGS X86_64 GF] [OutputGS GF]
-    (shared : SharedMem (BasicMem X86_64)) (kind : AllocationKind)
-    (TermPost : TerminationInfo → IProp GF) {α : Type}
-    (cont : MrThinPtr × ConcurrentMemory (BasicMem X86_64) → NdResultM (BasicProvenance Unit) α)
-    (Φ : α → IProp GF) :
-    (basicMemInterp X86_64 shared ∗
-      (∀ ptr mem' (id : AllocId),
-        ⌜ptr.provenance = some (id, ()) ∧ 0 < ptr.addr ∧ Align.ONE.isAligned ptr.addr = true ∧
-          SpecInt.inBounds ptr.addr .Unsigned (Target.ptrSize X86_64) = true⌝ -∗
-        basicMemInterp X86_64 { shared with mem := mem' } -∗
-        alloc_info (T := X86_64) id kind ptr.addr Size.ZERO Align.ONE -∗
-        alloc_alive (T := X86_64) id kind Size.ZERO (.own 1) -∗
-        alloc_slice_pts (T := X86_64) id ⟨0⟩ (.own 1) [] -∗
-        WPi (embedResultITree triggerMiniRustBase (cont (ptr, mem')).run) @>
-          baseTermH (BasicProvenance Unit) TermPost; ⊤ {{ Φ }})) ⊢@{IProp GF}
-      WPi (embedResultITree triggerMiniRustBase
-        (shared.mem.allocate kind Size.ZERO Align.ONE >>= cont).run) @>
-        baseTermH (BasicProvenance Unit) TermPost; ⊤ {{ Φ }} := by
-  have hsz0 : Target.validSize X86_64 Size.ZERO = true := by decide
-  iintro ⟨Hmem, HK⟩
-  rw [embedResultITree_bind]
-  iapply wpi_bind
-  ihave Halloc := iwp_basicMem_allocate_init X86_64 shared kind Size.ZERO Align.ONE TermPost hsz0 $$ Hmem
-  iapply wpi_wand $$ Halloc
-  iintro %⟨ptr, mem'⟩ ⟨Hmem', %hacc, Hinfo, Halive, Hslice⟩
-  dsimp only at hacc
-  have hinb : SpecInt.inBounds ptr.addr .Unsigned (Target.ptrSize X86_64) = true := by
-    have hz : Size.ZERO.bytes = 0 := rfl
-    simpa [hz] using hacc.2.2.2
-  have hrep : @List.replicate (AbstractByte (BasicProvenance Unit)) Size.ZERO.bytesNat .Uninit = [] := rfl
-  irevert Hslice; rw [hrep]; iintro Hslice
-  iapply HK $$ [] Hmem' Hinfo Halive Hslice
-  ipureintro
-  exact ⟨hacc.1, hacc.2.1, hacc.2.2.1, hinb⟩
-
-private theorem dt_checkWf : dynDispatchProg.checkWf X86_64 = .ok () := by cbv
-
-private theorem dt_exceptT_bind_assoc {α β γ : Type}
-    (t : NdResultM (BasicProvenance Unit) α)
-    (f : α → NdResultM (BasicProvenance Unit) β)
-    (g : β → NdResultM (BasicProvenance Unit) γ) :
-    (t >>= f) >>= g = t >>= fun a => f a >>= g := by
-  change ExceptT.mk (ITree.bind (ITree.bind t.run (ExceptT.bindCont f)) (ExceptT.bindCont g)) =
-    ExceptT.mk (ITree.bind t.run (ExceptT.bindCont fun a => f a >>= g))
-  congr 1; rw [Specr.ITree.bind_assoc]; congr 1; funext r; cases r <;> rfl
-
-private theorem dt_forIn_fns_eq (m0 : ConcurrentMemory (BasicMem X86_64)) :
-    (forIn' dynDispatchProg.functions.entries (m0, SpecMap.empty) fun (fn_name, _) _ r => do
-      let (alloc, mem') ← r.1.allocate .Function Size.ZERO Align.ONE
-      pure (ForInStep.yield (mem', r.2.insertOnly fn_name alloc))) =
-    (m0.allocate .Function Size.ZERO Align.ONE >>= fun (p0, m1) =>
-      m1.allocate .Function Size.ZERO Align.ONE >>= fun (p1, m2) =>
-      m2.allocate .Function Size.ZERO Align.ONE >>= fun (p2, m3) =>
-      m3.allocate .Function Size.ZERO Align.ONE >>= fun (p3, m4) =>
-      Pure.pure (m4, (((SpecMap.empty.insertOnly ⟨mkName 0⟩ p0).insertOnly ⟨mkName 1⟩ p1).insertOnly
-        ⟨mkName 2⟩ p2).insertOnly ⟨mkName 3⟩ p3)) := by
-  have hpure_bind : ∀ {α β : Type} (a : α) (f : α → NdResultM (BasicProvenance Unit) β),
-      (Pure.pure a >>= f) = f a := fun _ _ => rfl
-  dsimp only [dynDispatchProg]
-  simp only [List.forIn'_nil, List.forIn'_cons, dt_exceptT_bind_assoc, hpure_bind]
-
-private theorem dt_forIn_vts_eq (m4 : ConcurrentMemory (BasicMem X86_64)) :
-    (forIn' dynDispatchProg.vtables.entries (m4, SpecMap.empty) fun (vt_name, _) _ r => do
-      let (alloc, mem') ← r.1.allocate .VTable Size.ZERO Align.ONE
-      pure (ForInStep.yield (mem', r.2.insertOnly vt_name alloc))) =
-    (m4.allocate .VTable Size.ZERO Align.ONE >>= fun (pvt, m5) =>
-      Pure.pure (m5, SpecMap.empty.insertOnly dtVt0Name pvt)) := by
-  have hpure_bind : ∀ {α β : Type} (a : α) (f : α → NdResultM (BasicProvenance Unit) β),
-      (Pure.pure a >>= f) = f a := fun _ _ => rfl
-  dsimp only [dynDispatchProg]
-  simp only [List.forIn'_nil, List.forIn'_cons, dt_exceptT_bind_assoc, hpure_bind]
-
-private theorem dt_fn_ptrs_entries (p0 p1 p2 p3 : MrThinPtr) :
-    (((SpecMap.empty.insertOnly (⟨mkName 0⟩ : FnName) p0).insertOnly (⟨mkName 1⟩ : FnName) p1).insertOnly
-      (⟨mkName 2⟩ : FnName) p2).insertOnly (⟨mkName 3⟩ : FnName) p3 =
-      SpecMap.mk [((⟨mkName 0⟩ : FnName), p0), ((⟨mkName 1⟩ : FnName), p1),
-        ((⟨mkName 2⟩ : FnName), p2), ((⟨mkName 3⟩ : FnName), p3)] :=
-  rfl
-
-private theorem dt_vt_ptrs_entries (pvt : MrThinPtr) :
-    SpecMap.empty.insertOnly dtVt0Name pvt = SpecMap.mk [(dtVt0Name, pvt)] :=
-  rfl
-
-private theorem dt_machine_new_eq :
-    (Machine.new (BasicMem X86_64) dynDispatchProg () .Stdout .Stderr).run =
-      ((ConcurrentMemory.new () : ConcurrentMemory (BasicMem X86_64)).allocate .Function Size.ZERO Align.ONE >>= fun (p0, m1) =>
-        m1.allocate .Function Size.ZERO Align.ONE >>= fun (p1, m2) =>
-        m2.allocate .Function Size.ZERO Align.ONE >>= fun (p2, m3) =>
-        m3.allocate .Function Size.ZERO Align.ONE >>= fun (p3, m4) =>
-        m4.allocate .VTable Size.ZERO Align.ONE >>= fun (pvt, m5) =>
-        m5.allocate .Stack Size.ZERO Align.ONE >>= fun (retPtr, m6) =>
-        let fn_ptrs : SpecMap FnName MrThinPtr :=
-          (((SpecMap.empty.insertOnly ⟨mkName 0⟩ p0).insertOnly ⟨mkName 1⟩ p1).insertOnly
-            ⟨mkName 2⟩ p2).insertOnly ⟨mkName 3⟩ p3
-        let vt_ptrs : SpecMap VTableName MrThinPtr :=
-          SpecMap.empty.insertOnly dtVt0Name pvt
-        let fr0 : StackFrame (BasicMem X86_64) := {
-          func := makeStartFunction ⟨mkName 3⟩
-          locals := SpecMap.empty.insertOnly ⟨mkName 0⟩ retPtr
-          stack_pop_action := .BottomOfStack
-          next_block := ⟨mkName 0⟩
-          next_stmt := 0
-          extra := ()
-        }
-        let t₀ : Thread (BasicMem X86_64) := {
-          stack := [fr0]
-          state := .Enabled
-          unwind_payloads := []
-        }
-        let m₀ : Machine (BasicMem X86_64) := {
-          prog := dynDispatchProg
-          mem := m6
-          intptrcast := IntPtrCast.new
-          global_ptrs := SpecMap.empty
-          fn_ptrs := fn_ptrs
-          vtable_ptrs := vt_ptrs
-          threads := [t₀]
-          pending := [none]
-          locks := []
-          active_thread := 0
-          stdout := .Stdout
-          stderr := .Stderr
-        }
-        Pure.pure m₀).run := by
-  have hpure_bind : ∀ {α β : Type} (a : α) (f : α → NdResultM (BasicProvenance Unit) β),
-      (Pure.pure a >>= f) = f a := fun _ _ => rfl
-  have hgl : dynDispatchProg.globals.entries = [] := rfl
-  have hcheck : dynDispatchProg.checkWf X86_64 = .ok () := dt_checkWf
-  have hbody : Machine.new (BasicMem X86_64) dynDispatchProg () .Stdout .Stderr =
-      ((ConcurrentMemory.new () : ConcurrentMemory (BasicMem X86_64)).allocate .Function Size.ZERO Align.ONE >>= fun (p0, m1) =>
-        m1.allocate .Function Size.ZERO Align.ONE >>= fun (p1, m2) =>
-        m2.allocate .Function Size.ZERO Align.ONE >>= fun (p2, m3) =>
-        m3.allocate .Function Size.ZERO Align.ONE >>= fun (p3, m4) =>
-        m4.allocate .VTable Size.ZERO Align.ONE >>= fun (pvt, m5) =>
-        m5.allocate .Stack Size.ZERO Align.ONE >>= fun (retPtr, m6) =>
-        let fn_ptrs : SpecMap FnName MrThinPtr :=
-          (((SpecMap.empty.insertOnly ⟨mkName 0⟩ p0).insertOnly ⟨mkName 1⟩ p1).insertOnly
-            ⟨mkName 2⟩ p2).insertOnly ⟨mkName 3⟩ p3
-        let vt_ptrs : SpecMap VTableName MrThinPtr :=
-          SpecMap.empty.insertOnly dtVt0Name pvt
-        let fr0 : StackFrame (BasicMem X86_64) := {
-          func := makeStartFunction ⟨mkName 3⟩
-          locals := SpecMap.empty.insertOnly ⟨mkName 0⟩ retPtr
-          stack_pop_action := .BottomOfStack
-          next_block := ⟨mkName 0⟩
-          next_stmt := 0
-          extra := ()
-        }
-        let t₀ : Thread (BasicMem X86_64) := {
-          stack := [fr0]
-          state := .Enabled
-          unwind_payloads := []
-        }
-        let m₀ : Machine (BasicMem X86_64) := {
-          prog := dynDispatchProg
-          mem := m6
-          intptrcast := IntPtrCast.new
-          global_ptrs := SpecMap.empty
-          fn_ptrs := fn_ptrs
-          vtable_ptrs := vt_ptrs
-          threads := [t₀]
-          pending := [none]
-          locks := []
-          active_thread := 0
-          stdout := .Stdout
-          stderr := .Stderr
-        }
-        Pure.pure m₀) := by
-    unfold Machine.new
-    simp only [Memory.T, hcheck]
-    rw [hgl]
-    simp only [forIn, List.forIn'_nil]
-    rw [hpure_bind, hpure_bind]
-    dsimp only
-    rw [dt_forIn_fns_eq]
-    simp only [dt_exceptT_bind_assoc, hpure_bind]
-    refine congrArg (Bind.bind _) (funext fun x0 => ?_)
-    rcases x0 with ⟨p0, m1⟩
-    refine congrArg (Bind.bind _) (funext fun x1 => ?_)
-    rcases x1 with ⟨p1, m2⟩
-    refine congrArg (Bind.bind _) (funext fun x2 => ?_)
-    rcases x2 with ⟨p2, m3⟩
-    refine congrArg (Bind.bind _) (funext fun x3 => ?_)
-    rcases x3 with ⟨p3, m4⟩
-    rw [dt_forIn_vts_eq]
-    simp only [dt_exceptT_bind_assoc, hpure_bind]
-    refine congrArg (Bind.bind _) (funext fun xvt => ?_)
-    rcases xvt with ⟨pvt, m5⟩
-    have hidx_start : dynDispatchProg.functions.indexAtM dynDispatchProg.start =
-        .ret (makeStartFunction ⟨mkName 3⟩) := rfl
-    rw [show (liftM (dynDispatchProg.functions.indexAtM dynDispatchProg.start) : NdResultM _ Function) =
-      Pure.pure (makeStartFunction ⟨mkName 3⟩) from by rw [hidx_start]; rfl]
-    rw [hpure_bind]
-    unfold Machine.newThread Machine.createFrame GlobalEnv.createFrame
-    have hcc_eq : (CallingConvention.C != (makeStartFunction ⟨mkName 3⟩).calling_convention) = false := rfl
-    have hargs_eq : (makeStartFunction ⟨mkName 3⟩).args = [] := rfl
-    have hret_nm : (makeStartFunction ⟨mkName 3⟩).ret = ⟨mkName 0⟩ := rfl
-    have hslive : ({
-        func := makeStartFunction ⟨mkName 3⟩
-        locals := SpecMap.empty
-        stack_pop_action := StackPopAction.BottomOfStack
-        next_block := (makeStartFunction ⟨mkName 3⟩).start
-        next_stmt := 0
-        extra := Memory.new_call
-      } : StackFrame (BasicMem X86_64)).storageLive m5 (makeStartFunction ⟨mkName 3⟩).ret =
-        (m5.allocate .Stack Size.ZERO Align.ONE >>= fun (retPtr, m6) =>
-          Pure.pure (({
-            func := makeStartFunction ⟨mkName 3⟩
-            locals := SpecMap.empty.insertOnly ⟨mkName 0⟩ retPtr
-            stack_pop_action := StackPopAction.BottomOfStack
-            next_block := ⟨mkName 0⟩
-            next_stmt := 0
-            extra := Memory.new_call
-          } : StackFrame (BasicMem X86_64)), m6)) := by
-      unfold StackFrame.storageLive
-      have hsdead : ({
-          func := makeStartFunction ⟨mkName 3⟩
-          locals := SpecMap.empty
-          stack_pop_action := StackPopAction.BottomOfStack
-          next_block := (makeStartFunction ⟨mkName 3⟩).start
-          next_stmt := 0
-          extra := Memory.new_call
-        } : StackFrame (BasicMem X86_64)).storageDead m5 (makeStartFunction ⟨mkName 3⟩).ret =
-          .ret (.ok ({
-            func := makeStartFunction ⟨mkName 3⟩
-            locals := SpecMap.empty
-            stack_pop_action := StackPopAction.BottomOfStack
-            next_block := ⟨mkName 0⟩
-            next_stmt := 0
-            extra := Memory.new_call
-          }, m5)) := by
-        unfold StackFrame.storageDead; rfl
-      rw [show (liftM _ : NdResultM _ _) = Pure.pure _ from by rw [hsdead]; rfl]
-      rw [hpure_bind]
-      dsimp only
-      rw [show (liftM ((makeStartFunction ⟨mkName 3⟩).locals.indexAtM (makeStartFunction ⟨mkName 3⟩).ret) :
-          NdResultM _ MiniRust.Ty) = Pure.pure MiniRust.unitTy from rfl]
-      rw [hpure_bind]
-      rw [show (liftM (MiniRust.unitTy.layout (Memory.T (BasicMem X86_64))) :
-          NdResultM _ LayoutStrategy) = Pure.pure (.Sized Size.ZERO Align.ONE) from rfl]
-      rw [hpure_bind]
-      rw [show (liftM (LayoutStrategy.expectSize (.Sized Size.ZERO Align.ONE) _) :
-          NdResultM _ Size) = Pure.pure Size.ZERO from rfl]
-      rw [hpure_bind]
-      rw [show (liftM (LayoutStrategy.expectAlign (.Sized Size.ZERO Align.ONE) _) :
-          NdResultM _ Align) = Pure.pure Align.ONE from rfl]
-      rw [hpure_bind]
-      simp only [hret_nm]
-    dsimp only
-    rw [hslive]
-    simp only [hcc_eq, Bool.false_eq_true, ↓reduceIte, hargs_eq, forIn, List.forIn'_nil,
-      List.zip_nil_right, dt_exceptT_bind_assoc, hpure_bind]
-    refine congrArg (Bind.bind (m := NdResultM (BasicProvenance Unit)) _) (funext fun xret => ?_)
-    rcases xret with ⟨retPtr, m6⟩
-    have hidx_ret : (makeStartFunction ⟨mkName 3⟩).locals.indexAtM (makeStartFunction ⟨mkName 3⟩).ret =
-        .ret MiniRust.unitTy := rfl
-    have hcomp_ret : checkAbiCompatibility MiniRust.unitTy MiniRust.unitTy = .ret true := by cbv
-    rw [show (liftM ((makeStartFunction ⟨mkName 3⟩).locals.indexAtM (makeStartFunction ⟨mkName 3⟩).ret) :
-        NdResultM _ MiniRust.Ty) = Pure.pure MiniRust.unitTy from by rw [hidx_ret]; rfl]
-    rw [hpure_bind]
-    rw [show (liftM (checkAbiCompatibility MiniRust.unitTy MiniRust.unitTy) :
-        NdResultM _ Bool) = Pure.pure true from by rw [hcomp_ret]; rfl]
-    simp [SpecList.len, SpecList.push, Memory.new_call, hpure_bind]
-  exact congrArg ExceptT.run hbody
-
-/-- **Part 3 Closed Adequacy**: parameter-free coinductive `SafeStepsIO` theorem over the
-    whole-program execution `(Machine.new (BasicMem X86_64) dynDispatchProg () .Stdout .Stderr).run`,
-    proving that `dynDispatchProg` terminates cleanly (modulo static fn/vtable allocations)
-    with `"42\n"` on `Stdout` and `""` on `Stderr`, depending strictly on
-    `[propext, Classical.choice, Quot.sound]`. -/
-theorem dynDispatchProg_safe_io :
-    SafeStepsIO (fun s => (Machine.step s).run) dtTermOk "" ""
-      (Machine.new (BasicMem X86_64) dynDispatchProg () .Stdout .Stderr).run := by
-  refine minirust_iris_machine_adequacy_io_lc (GF := LLBCGF) dynDispatchProg 0
-    (fun {_ _ _ _} => dtTermPost) dtTermOk
-    (fun {Hinv Hout Hts Hlk} info out err => dtTermPost_agree info out err) ?_
-  intro Hinv Hout Hts Hlk
-  iintro ⟨_, Hout0, Herr0, _, _, _⟩
-  ihave HinitMem := basicMemInterp_init X86_64 (GF := LLBCGF)
-  imod (BIUpdateFUpdate.fupd_of_bupd (E := ⊤) (P := _)) $$ HinitMem with ⟨%Gmem, Hmem0⟩
-  ihave HallocNa := NaPool_alloc (GF := LLBCGF)
-  imod (BIUpdateFUpdate.fupd_of_bupd (E := ⊤) (P := _)) $$ HallocNa with ⟨%γt, Hpool⟩
-  imodintro
-  iexists Gmem
-  rw [dt_machine_new_eq]
-  iapply (dt_alloc_zero_bind ⟨ConcurrentMemory.new (), IntPtrCast.new⟩ .Function dtTermPost _ _)
-  isplitl [Hmem0]; · iexact Hmem0
-  iintro %p0 %m1 %id0 %⟨hprov0, _, _, _⟩ Hmem1 _ Hal0 _
-  iapply (dt_alloc_zero_bind ⟨m1, IntPtrCast.new⟩ .Function dtTermPost _ _)
-  isplitl [Hmem1]; · iexact Hmem1
-  iintro %p1 %m2 %id1 %⟨hprov1, hpos1, _, hinb1⟩ Hmem2 _ Hal1 _
-  iapply (dt_alloc_zero_bind ⟨m2, IntPtrCast.new⟩ .Function dtTermPost _ _)
-  isplitl [Hmem2]; · iexact Hmem2
-  iintro %p2 %m3 %id2 %⟨hprov2, _, _, _⟩ Hmem3 _ Hal2 _
-  iapply (dt_alloc_zero_bind ⟨m3, IntPtrCast.new⟩ .Function dtTermPost _ _)
-  isplitl [Hmem3]; · iexact Hmem3
-  iintro %p3 %m4 %id3 %⟨hprov3, _, _, _⟩ Hmem4 _ Hal3 _
-  iapply (dt_alloc_zero_bind ⟨m4, IntPtrCast.new⟩ .VTable dtTermPost _ _)
-  isplitl [Hmem4]; · iexact Hmem4
-  iintro %pvt %m5 %idvt %⟨_, _, _, hinb_vt⟩ Hmem5 _ _ _
-  iapply (dt_alloc_zero_bind ⟨m5, IntPtrCast.new⟩ .Stack dtTermPost _ _)
-  isplitl [Hmem5]; · iexact Hmem5
-  iintro %retPtr %m6 %retId %⟨hprov_ret, _, hret_al_ok, _⟩ Hmem6 #Hret_info _ Hret_slice
-  simp only [embedResultITree_pure]
-  iapply wpi_pure
-  let fn_ptrs : SpecMap FnName MrThinPtr :=
-    (((SpecMap.empty.insertOnly ⟨mkName 0⟩ p0).insertOnly ⟨mkName 1⟩ p1).insertOnly
-      ⟨mkName 2⟩ p2).insertOnly ⟨mkName 3⟩ p3
-  let vt_ptrs : SpecMap VTableName MrThinPtr :=
-    SpecMap.empty.insertOnly dtVt0Name pvt
+/-- Whole-program Iris `threadWP` proof for the hand-constructed `dynDispatchProg` under
+    `BasicMem X86_64`, connecting `MachineNewPost` and `prog_init_resources` via
+    `fn_init_res_extract_fnFromPtr` and `vtable_init_res_extract_all_dom`. -/
+private theorem dynDispatchProg_hWP :
+    ∀ [InvGS LLBCGF] [BasicMemGS X86_64 LLBCGF]
+      [OutputGS LLBCGF] [ThreadStatusGS LLBCGF] [ParLockGS LLBCGF]
+      (γt : LLBCThreadId) (m₀ : Machine (BasicMem X86_64)) (start_fn : Function) (ret_ty : MiniRust.Ty)
+      (t₀ : Thread (BasicMem X86_64)) (retPtr : ThinPointer (BasicProvenance Unit)) (retId : AllocId),
+    ⊢@{IProp LLBCGF} NaPool γt ⊤ -∗
+      ⌜MachineNewPost X86_64 dynDispatchProg .Stdout .Stderr m₀ start_fn ret_ty t₀ retPtr retId⌝ -∗
+      prog_init_resources X86_64 m₀.toGlobalEnv ret_ty retPtr retId -∗
+      thread_count 1 -∗
+      par_lock_count 0 -∗
+      output_is .Stdout "" -∗
+      output_is .Stderr "" -∗
+      threadWP m₀.toGlobalEnv dtTermPost 0 t₀ := by
+  intro Hinv Hmem Hout Hts Hlk γt m₀ start_fn ret_ty t₀ retPtr retId
+  iintro Hpool %hpost Hres _Htc1 _Hpar Hout0 Herr0
+  irevert Hres
+  unfold prog_init_resources
+  iintro ⟨Hret_info, Hret_alive, _Huninit_ret, _Hglobs, Hfns, Hvt⟩
+  let pc : ProgCtx X86_64 := mkProgCtx dtClosedBundle dynDispatchProg m₀.toGlobalEnv hpost.prog_eq
+    dtClosedBundle_oracleValid dtClosedBundle_polyTysWf dtClosedBundle_oracleExact
+    (fun _ h => by simp [dtClosedBundle] at h)
+  have hstart_get : dynDispatchProg.functions.get ⟨mkName 0⟩ = some (makeStartFunction ⟨mkName 3⟩) := rfl
+  have hfn1_get : dynDispatchProg.functions.get ⟨mkName 1⟩ = some dtDynImplFn := rfl
+  have hfn2_get : dynDispatchProg.functions.get ⟨mkName 2⟩ = some dtDynDispatchFn := rfl
+  have hfn3_get : dynDispatchProg.functions.get ⟨mkName 3⟩ = some dtDynMainFn := rfl
+  have hstart_eq : start_fn = makeStartFunction ⟨mkName 3⟩ :=
+    Option.some.inj (hpost.start_fn_eq.symm.trans hstart_get)
+  irevert Hfns Hvt
+  rw [show m₀.toGlobalEnv.prog = dynDispatchProg from hpost.prog_eq]
+  iintro Hfns Hvt
+  icases fn_init_res_extract_fnFromPtr hpost hfn1_get $$ Hfns with
+    ⟨%p1, ⟨%hfn1_ptr, %hpos1, %hfn1_inj, _⟩, Hfns⟩
+  icases dt_fn_init_res_extract_inBounds hpost hfn1_get $$ Hfns with
+    ⟨%p1', ⟨%hfn1_ptr', %hinb1'⟩, Hfns⟩
+  have hp1_eq : p1' = p1 := Option.some.inj (hfn1_ptr'.symm.trans hfn1_ptr)
+  have hinb1 : SpecInt.inBounds p1.addr .Unsigned (Target.ptrSize X86_64) = true := hp1_eq ▸ hinb1'
+  icases fn_init_res_extract_fnFromPtr hpost hfn2_get $$ Hfns with
+    ⟨%p2, ⟨%hfn2_ptr, _, %hfn2_inj, _⟩, Hfns⟩
+  icases fn_init_res_extract_fnFromPtr hpost hfn3_get $$ Hfns with
+    ⟨%p3, ⟨%hfn3_ptr, _, %hfn3_inj, %hfn3_from⟩, _Hfns⟩
+  icases vtable_init_res_extract_all_dom hpost $$ Hvt with ⟨%hvt_all, _Hvt⟩
+  obtain ⟨pvt, hpvt_dom⟩ := hvt_all dtVt0Name dtVTable0 rfl
+  have hfn1_dom : FnPtrDomValid pc.env ⟨mkName 1⟩ p1 := ⟨hfn1_ptr, hfn1_inj⟩
+  have hfn2_dom : FnPtrDomValid pc.env ⟨mkName 2⟩ p2 := ⟨hfn2_ptr, hfn2_inj⟩
+  have hfn3_get' : pc.env.fn_ptrs.get ⟨mkName 3⟩ = some p3 := hfn3_ptr
+  have hfn3_from' : (pc.env.fnFromPtr (.Ptr (p3.widen none))).run = .ret (.ok dtDynMainFn) := hfn3_from
+  have hvt_from : (pc.env.vtableFromPtr pvt).run = .ret (.ok dtVTable0) :=
+    hpvt_dom.2.2.2 dtVTable0 (by change m₀.prog.vtables.get _ = _; rw [hpost.prog_eq]; rfl)
   let fr0 : StackFrame (BasicMem X86_64) := {
     func := makeStartFunction ⟨mkName 3⟩
     locals := SpecMap.empty.insertOnly ⟨mkName 0⟩ retPtr
@@ -4847,110 +5897,42 @@ theorem dynDispatchProg_safe_io :
     next_stmt := 0
     extra := ()
   }
-  let t₀ : Thread (BasicMem X86_64) := {
-    stack := [fr0]
-    state := .Enabled
-    unwind_payloads := []
-  }
-  let m₀ : Machine (BasicMem X86_64) := {
-    prog := dynDispatchProg
-    mem := m6
-    intptrcast := IntPtrCast.new
-    global_ptrs := SpecMap.empty
-    fn_ptrs := fn_ptrs
-    vtable_ptrs := vt_ptrs
-    threads := [t₀]
-    pending := [none]
-    locks := []
-    active_thread := 0
-    stdout := .Stdout
-    stderr := .Stderr
-  }
-  icases dt_alloc_alive_ne p0 p1 id0 id1 .Function .Function Size.ZERO Size.ZERO hprov0 hprov1 $$
-    Hal0 Hal1 with ⟨%hne01, Hal0, Hal1⟩
-  icases dt_alloc_alive_ne p0 p2 id0 id2 .Function .Function Size.ZERO Size.ZERO hprov0 hprov2 $$
-    Hal0 Hal2 with ⟨%hne02, Hal0, Hal2⟩
-  icases dt_alloc_alive_ne p0 p3 id0 id3 .Function .Function Size.ZERO Size.ZERO hprov0 hprov3 $$
-    Hal0 Hal3 with ⟨%hne03, Hal0, Hal3⟩
-  icases dt_alloc_alive_ne p1 p2 id1 id2 .Function .Function Size.ZERO Size.ZERO hprov1 hprov2 $$
-    Hal1 Hal2 with ⟨%hne12, Hal1, Hal2⟩
-  icases dt_alloc_alive_ne p1 p3 id1 id3 .Function .Function Size.ZERO Size.ZERO hprov1 hprov3 $$
-    Hal1 Hal3 with ⟨%hne13, Hal1, Hal3⟩
-  icases dt_alloc_alive_ne p2 p3 id2 id3 .Function .Function Size.ZERO Size.ZERO hprov2 hprov3 $$
-    Hal2 Hal3 with ⟨%hne23, Hal2, Hal3⟩
-  iexists t₀
-  isplitr
-  · ipureintro
-    exact ⟨rfl, rfl, rfl, rfl, bottomOfStackOnlyAtZero_singleton fr0 .Enabled []⟩
-  isplitl [Hmem6]; · iexact Hmem6
-  let pc : ProgCtx X86_64 := mkProgCtx dtClosedBundle dynDispatchProg m₀.toGlobalEnv rfl
-    dtClosedBundle_oracleValid dtClosedBundle_polyTysWf dtClosedBundle_oracleExact
+  have ht0_eq : t₀ = { stack := [fr0], state := .Enabled, unwind_payloads := [] } := by
+    rcases t₀ with ⟨stk, st, up⟩
+    have h1 := hpost.t0_stack_eq
+    have h2 := hpost.t0_state_eq
+    have h3 := hpost.t0_unwind_eq
+    rw [hstart_eq] at h1
+    dsimp only at h1 h2 h3
+    subst h1 h2 h3
+    rfl
+  have hret_ty_unit : ret_ty = MiniRust.unitTy := by
+    have h1 := hpost.ret_ty_eq
+    rw [hstart_eq] at h1
+    exact Option.some.inj h1.symm
+  subst hret_ty_unit
+  iapply (threadWP_fupd m₀.toGlobalEnv dtTermPost 0 t₀)
   let κ0 : InstCtx X86_64 LLBCGF pc SemCtx.empty := InstCtx.empty
-  iapply threadWP_fupd
   imod (LLBCFrame.alloc_empty κ0 γt) with ⟨%γf, Hframe⟩
   imodintro
-  have ht0_eq : t₀ = { stack := [] ++ [fr0], state := .Enabled, unwind_payloads := [] } := rfl
   have hpc_env : pc.env = m₀.toGlobalEnv := rfl
-  rw [ht0_eq, ← hpc_env]
+  have hstk_fr0 : ([fr0] : SpecList (StackFrame (BasicMem X86_64))) = [] ++ [fr0] := rfl
+  rw [ht0_eq, hstk_fr0, ← hpc_env]
   iapply (LCfgWP_adequacy κ0 γt γf dtTermPost 0 (F := ⊤) (fun _ _ => iprop(False)))
   isplitr [Hframe Hpool]
-  · have hfn1_dom : FnPtrDomValid pc.env ⟨mkName 1⟩ p1 := by
-      refine ⟨by dsimp only [pc, mkProgCtx, m₀, fn_ptrs]; rw [dt_fn_ptrs_entries]; rfl, ?_⟩
-      intro name ptr' hmem hpeq
-      rcases hpeq with rfl
-      change (name, ptr') ∈ fn_ptrs.entries at hmem
-      dsimp only [fn_ptrs] at hmem
-      rw [dt_fn_ptrs_entries] at hmem
-      simp only [List.mem_cons, List.not_mem_nil, Prod.mk.injEq, _root_.or_false] at hmem
-      rcases hmem with ⟨rfl, hp⟩ | ⟨rfl, _⟩ | ⟨rfl, hp⟩ | ⟨rfl, hp⟩
-      · exact absurd hp.symm hne01
-      · rfl
-      · exact absurd hp hne12
-      · exact absurd hp hne13
-    have hfn2_dom : FnPtrDomValid pc.env ⟨mkName 2⟩ p2 := by
-      refine ⟨by dsimp only [pc, mkProgCtx, m₀, fn_ptrs]; rw [dt_fn_ptrs_entries]; rfl, ?_⟩
-      intro name ptr' hmem hpeq
-      rcases hpeq with rfl
-      change (name, ptr') ∈ fn_ptrs.entries at hmem
-      dsimp only [fn_ptrs] at hmem
-      rw [dt_fn_ptrs_entries] at hmem
-      simp only [List.mem_cons, List.not_mem_nil, Prod.mk.injEq, _root_.or_false] at hmem
-      rcases hmem with ⟨rfl, hp⟩ | ⟨rfl, hp⟩ | ⟨rfl, _⟩ | ⟨rfl, hp⟩
-      · exact absurd hp.symm hne02
-      · exact absurd hp.symm hne12
-      · rfl
-      · exact absurd hp hne23
-    have hfn3_get : pc.env.fn_ptrs.get ⟨mkName 3⟩ = some p3 := by
-      dsimp only [pc, mkProgCtx, m₀, fn_ptrs]; rw [dt_fn_ptrs_entries]; rfl
-    have hfn3_inj : ∀ name ptr', (name, ptr') ∈ pc.env.fn_ptrs.entries → ptr' = p3 → name = ⟨mkName 3⟩ := by
-      intro name ptr' hmem hpeq
-      rcases hpeq with rfl
-      change (name, ptr') ∈ fn_ptrs.entries at hmem
-      dsimp only [fn_ptrs] at hmem
-      rw [dt_fn_ptrs_entries] at hmem
-      simp only [List.mem_cons, List.not_mem_nil, Prod.mk.injEq, _root_.or_false] at hmem
-      rcases hmem with ⟨rfl, hp⟩ | ⟨rfl, hp⟩ | ⟨rfl, hp⟩ | ⟨rfl, _⟩
-      · exact absurd hp.symm hne03
-      · exact absurd hp.symm hne13
-      · exact absurd hp.symm hne23
-      · rfl
-    have hfn3_from : (pc.env.fnFromPtr (.Ptr (p3.widen none))).run = .ret (.ok dtDynMainFn) :=
-      fnFromPtr_of_fn_ptrs_dom_basicMem pc.env ⟨mkName 3⟩ dtDynMainFn p3 rfl hfn3_get hfn3_inj
-    have hvt_from : (pc.env.vtableFromPtr pvt).run = .ret (.ok dtVTable0) := by
-      refine vtableFromPtr_of_vtable_ptrs pc.env dtVt0Name dtVTable0 pvt rfl rfl
-        (fun p' => by
-          rcases p' with ⟨a1, pr1⟩
-          rcases pvt with ⟨a2, pr2⟩
-          change instBEqThinPointer.beq ⟨a1, pr1⟩ ⟨a2, pr2⟩ = true ↔ _
-          unfold instBEqThinPointer.beq
-          simp only [Bool.and_eq_true, beq_iff_eq, ThinPointer.mk.injEq]) ?_
-      intro name ptr' hmem _
-      change (name, ptr') ∈ vt_ptrs.entries at hmem
-      dsimp only [vt_ptrs] at hmem
-      rw [dt_vt_ptrs_entries] at hmem
-      simp only [List.mem_singleton, Prod.mk.injEq] at hmem
-      exact hmem.1
-    have hret_lay : MiniRust.unitTy.layout? X86_64 = some (.Sized Size.ZERO Align.ONE) := rfl
+  · ihave Hret_tok : stackSlotTok X86_64 retId .Stack retPtr.addr Size.ZERO Align.ONE $$ [Hret_info Hret_alive]
+    · unfold stackSlotTok
+      isplitl [Hret_info]; · iexact Hret_info
+      rw [show Size.ZERO.bytesNat = 0 from rfl]
+      simp only [↓reduceIte]
+      iexact Hret_alive
+    ihave Hret_uninit : live_place_pts_uninit X86_64 pc.env ⟨retPtr.widen none, true⟩ (.own 1) MiniRust.unitTy $$ [_Huninit_ret]
+    · iapply (live_place_pts_uninit_zst pc.env _ (.own 1) MiniRust.unitTy Size.ZERO Align.ONE
+        dtUnitTy_layout rfl).mpr
+      iexact _Huninit_ret
+    icases stackSlotTok_extract_info retId .Stack retPtr.addr Size.ZERO Align.ONE $$ Hret_tok with
+      ⟨_Hret_tok, #Hret_info_ex⟩
+    have hprov_ret : retPtr.provenance = some (retId, ()) := hpost.retPtr_prov
     have hret_ptr_eq : retPtr = { addr := retPtr.addr, provenance := some (retId, ()) } := by
       rcases retPtr with ⟨_, _⟩; dsimp only at hprov_ret; rw [hprov_ret]
     have hwf_unit : MiniRust.unitTy.Wf X86_64 pc.env.prog := dtUnitTy_wf pc.env.prog
@@ -4969,25 +5951,19 @@ theorem dynDispatchProg_safe_io :
     have hst0 : (fr0.next_stmt == blk0.statements.len) = true := rfl
     let specMap : FnName → Option (LFnSpec LLBCGF) := fun n =>
       if n == ⟨mkName 3⟩ then some (dtDynMainSpec pc) else none
-    ihave Hret_uninit : live_place_pts_uninit X86_64 pc.env ⟨retPtr.widen none, true⟩ (.own 1) MiniRust.unitTy $$ [Hret_slice]
-    · iapply (live_place_pts_uninit_zst pc.env ⟨retPtr.widen none, true⟩ (.own 1) MiniRust.unitTy
-        Size.ZERO Align.ONE hret_lay rfl).mpr
-      unfold place_pts_uninit place_pts_raw
-      iexists [], retId, .Stack, retPtr.addr, Size.ZERO, Align.ONE, ⟨0⟩, Size.ZERO, Align.ONE
-      isplitr
-      · ipureintro
-        exact ⟨rfl, by simp [ThinPointer.widen, hprov_ret], by simp [Size.bytes, ThinPointer.widen],
-          hret_lay, rfl, hret_al_ok, rfl⟩
-      · isplitr; · iexact Hret_info
-        iexact Hret_slice
+    have hpc_out : pc.env.stdout = .Stdout := hpost.stdout_eq
+    have hpc_err : pc.env.stderr = .Stderr := hpost.stderr_eq
+    have hfn3_prog : pc.env.prog.functions.get ⟨mkName 3⟩ = some dtDynMainFn := by
+      change m₀.prog.functions.get ⟨mkName 3⟩ = some dtDynMainFn
+      rw [hpost.prog_eq]; rfl
     iapply (lcfg_call_uninit_spec polyTrait_widePtrWf κ0 γt γf dtTermPost 0 (F := ⊤)
-      (fun _ _ => iprop(⌜False⌝)) [] fr0 [] blk0
+      (fun _ _ => iprop(False)) [] fr0 [] blk0
       (.Constant (.FnPointer ⟨mkName 3⟩) (.Ptr .FnPtr)) .Rust [] (.Local ⟨mkName 0⟩) ⟨mkName 1⟩ none
       specMap ⟨mkName 3⟩ dtDynMainFn (dtDynMainSpec pc)
       iprop(alloc_info (T := X86_64) retId .Stack retPtr.addr Size.ZERO Align.ONE ∗
         live_place_pts_uninit X86_64 pc.env ⟨retPtr.widen none, true⟩ (.own 1) MiniRust.unitTy ∗
         output_is .Stdout "" ∗ output_is .Stderr "")
-      hbb0 hst0 rfl rfl rfl)
+      hbb0 hst0 rfl hfn3_prog rfl)
     · iintro ⟨#Hri, Hru, Hout0_i, Herr0_i⟩
       let self0 : Thread (BasicMem X86_64) := { stack := [] ++ [fr0], state := .Enabled, unwind_payloads := [] }
       isplitr
@@ -5002,13 +5978,13 @@ theorem dynDispatchProg_safe_io :
           cases hsp
           have hfn3 : func = dtDynMainFn := by
             have h' : pc.env.prog.functions.get ⟨mkName 3⟩ = some func := hfn
-            change dynDispatchProg.functions.get ⟨mkName 3⟩ = some func at h'
+            rw [show pc.env.prog = dynDispatchProg from hpost.prog_eq] at h'
             have h3 : dynDispatchProg.functions.get ⟨mkName 3⟩ = some dtDynMainFn := rfl
             rw [h3] at h'; cases h'; rfl
           subst hfn3
           unfold lfn_spec
-          iapply (dynDispatchMain_spec pc dtTermPost rfl
-            ⟨p1, hfn1_dom, hinb1, Int.ne_of_gt hpos1⟩ ⟨p2, hfn2_dom⟩ ⟨pvt, rfl, hinb_vt, hvt_from⟩)
+          iapply (dynDispatchMain_spec pc dtTermPost hpost.prog_eq
+            ⟨p1, hfn1_dom, hinb1, Int.ne_of_gt hpos1⟩ ⟨p2, hfn2_dom⟩ ⟨pvt, hpvt_dom.1, hpvt_dom.2.2.1, hvt_from⟩)
         · cases hsp
       ihave #Hloc0 := mk_localPlace (frame := fr0) (x := 0) (id := retId) (ba := retPtr.addr)
         (ty := MiniRust.unitTy) (sz := Size.ZERO) (al := Align.ONE) rfl
@@ -5022,12 +5998,12 @@ theorem dynDispatchProg_safe_io :
       isplitr; · ipureintro; exact ⟨rfl, rfl⟩
       isplitl [Hru]; · iexact Hru
       ihave Hfn_vl := lval_const_fnPointer κ0 γt γf (threadWP pc.env dtTermPost) NoErrPost 0
-        self0 ⟨mkName 3⟩ (.Ptr .FnPtr) p3 hfn3_get $$ []
+        self0 ⟨mkName 3⟩ (.Ptr .FnPtr) p3 hfn3_get' $$ []
       · itrivial
       iapply (LValWP_wand κ0 γt γf (threadWP pc.env dtTermPost) NoErrPost 0) $$ [Hout0_i Herr0_i] Hfn_vl
       iintro %cv %ct ⟨%hcv, %hct⟩
       subst hcv hct
-      isplitr; · ipureintro; exact hfn3_from
+      isplitr; · ipureintro; exact hfn3_from'
       ihave Hargs_nil := LArgListWP_nil κ0 γt γf (threadWP pc.env dtTermPost) 0 (F := ⊤) self0 $$ []
       · itrivial
       iapply (LArgListWP_wand κ0 γt γf (threadWP pc.env dtTermPost) 0) $$ [Hout0_i Herr0_i] Hargs_nil
@@ -5036,10 +6012,10 @@ theorem dynDispatchProg_safe_io :
       iexists MiniRust.unitTy
       isplitr
       · ipureintro
-        refine ⟨dtDynMainFn_wf, dtDynMainFn_validSize, rfl, rfl, by cbv, rfl, ?_⟩
+        refine ⟨by rw [show pc.env.prog = dynDispatchProg from hpost.prog_eq]; exact dtDynMainFn_wf,
+          dtDynMainFn_validSize, rfl, rfl, by cbv, rfl, ?_⟩
         intro _ _ _ hmem; simp [dtDynMainFn] at hmem
       isplitr; · dsimp only [listSep]; itrivial
-      have hpc_out : pc.env.stdout = .Stdout := rfl
       isplitl [Hout0_i]; · dsimp only [dtDynMainSpec]; rw [hpc_out]; iexact Hout0_i
       dsimp only [dtDynMainSpec]
       iintro %rv %cth1 %hjmp1 ⟨%hrv, Hout42⟩ Hret_live
@@ -5053,19 +6029,20 @@ theorem dynDispatchProg_safe_io :
       have hbb1 : fr1.func.blocks.get fr1.next_block = some blk1 := rfl
       have hst1 : (fr1.next_stmt == blk1.statements.len) = true := rfl
       iapply (lcfg_intrinsic_exit κ0 γt γf dtTermPost 0 (F₁ := ⊤) (F₂ := ⊤) (F₃ := ⊤)
-        (fun _ _ => iprop(⌜False⌝)) [] fr1 [] blk1 [] (.Local ⟨mkName 0⟩) none hbb1 hst1 rfl)
+        (fun _ _ => iprop(False)) [] fr1 [] blk1 [] (.Local ⟨mkName 0⟩) none hbb1 hst1 rfl)
       inext
       let th1 : Thread (BasicMem X86_64) := { stack := [] ++ [fr1], state := .Enabled, unwind_payloads := [] }
       ihave #Hloc0_1 := mk_localPlace (frame := fr1) (x := 0) (id := retId) (ba := retPtr.addr)
         (ty := MiniRust.unitTy) (sz := Size.ZERO) (al := Align.ONE) rfl
         (by rw [← hret_ptr_eq]; rfl) $$ Hri
-      ihave Hpl1 := lplace_local κ0 γt γf (threadWP pc.env dtTermPost) NoErrPost 0 th1 fr1 0 retId retPtr.addr
-        MiniRust.unitTy Size.ZERO Align.ONE (Thread.curFrame_append_singleton [] fr1 .Enabled []) $$ Hloc0_1
+      ihave Hpl1 := lplace_local κ0 γt γf (threadWP pc.env dtTermPost) NoErrPost 0 (E := ⊤) (F := ⊤)
+        th1 fr1 0 retId retPtr.addr MiniRust.unitTy Size.ZERO Align.ONE
+        (Thread.curFrame_append_singleton [] fr1 .Enabled []) $$ Hloc0_1
       iapply (LPlaceWP_wand κ0 γt γf (threadWP pc.env dtTermPost) NoErrPost 0) $$ [Hout42 Herr0_i] Hpl1
       iintro %_ %_ _
       ihave Hnil1 := LValTypedListWP_nil κ0 γt γf (threadWP pc.env dtTermPost) NoErrPost 0 (F := ⊤) th1 $$ []
       · itrivial
-      iapply (dt_LValTypedListWP_wand κ0 γt γf (threadWP pc.env dtTermPost) NoErrPost 0) $$ [Hout42 Herr0_i] Hnil1
+      iapply (LValTypedListWP_wand κ0 γt γf (threadWP pc.env dtTermPost) NoErrPost 0) $$ [Hout42 Herr0_i] Hnil1
       iintro %_ _
       unfold dtTermPost
       isplit
@@ -5075,10 +6052,50 @@ theorem dynDispatchProg_safe_io :
       · isplitr; · ipureintro; exact Or.inr rfl
         isplitl [Hout42]; · iexact Hout42
         iexact Herr0_i
-    · inext; iframe Hret_info Hret_uninit Hout0 Herr0
+    · inext; iframe Hret_info_ex Hret_uninit Hout0 Herr0
   · isplitl [Hframe]; · iexact Hframe
     isplitl [Hpool]; · iexact Hpool
     iintro %_ %_ _ _ _ %hbot; exact False.elim hbot
+
+/-- **Part 3 Closed I/O Adequacy**: parameter-free coinductive `SafeStepsIO` theorem (partial
+    correctness under `BasicMem X86_64`) over the hand-constructed `dynDispatchProg`, routed
+    through `LLBC.llbc_par_verify_io_step` and depending strictly on
+    `[propext, Classical.choice, Quot.sound]`. -/
+theorem dynDispatchProg_safe_io :
+    SafeStepsIO (fun s => (Machine.step s).run) dtTermOk "" ""
+      (Machine.new (BasicMem X86_64) dynDispatchProg () .Stdout .Stderr).run :=
+  LLBC.llbc_par_verify_io_step dynDispatchProg dynDispatchProg_initOk
+    (fun {_ _ _ _} => dtTermPost) dtTermOk
+    (fun {_ _ _ _} info out err => dtTermPost_agree info out err) dynDispatchProg_hWP
+
+/-- **Part 3 Closed Iris-Free Raw Trace Safety**: parameter-free `RawMachineTrace` adequacy
+    theorem over `dynDispatchProg` via `LLBC.llbc_verified_program_no_ub_panic_abort_x86_64`
+    (partial correctness under `BasicMem X86_64`): `dynDispatchProg` never hits `.Ub`, `.Abort`,
+    `.IllFormed`, or Specr spec-panic, and any `.MachineStop` / `.MemoryLeak` termination prints
+    `"42\n"` to stdout and `""` to stderr. -/
+theorem dynDispatchProg_no_ub_panic_abort :
+    ∃ (angel : AngelicResolver (BasicProvenance Unit) (Machine (BasicMem X86_64)) TerminationInfo),
+      ∀ (k : Nat) (res : RawTraceResult (Machine (BasicMem X86_64)) TerminationInfo),
+        RawMachineTrace (fun s => (Machine.step s).run) angel k
+          (Machine.new (BasicMem X86_64) dynDispatchProg () .Stdout .Stderr).run res →
+        (∀ d msg, res ≠ .panicked d msg) ∧
+        (∀ d info out err, res = .terminated d info out err →
+          d ≤ k ∧
+          dtTermOk info out err ∧
+          (∀ msg, info ≠ .Ub msg) ∧ info ≠ .Abort ∧ (∀ msg, info ≠ .IllFormed msg)) ∧
+        (∀ d m_k out_k err_k, res = .running d m_k out_k err_k →
+          d = k ∧
+          ∀ res1, RawTreeStep angel out_k err_k (Machine.step m_k).run res1 →
+            (∀ msg, res1 ≠ .panic msg) ∧
+            (∀ info out' err', res1 = .terminated info out' err' →
+              dtTermOk info out' err' ∧
+              (∀ msg, info ≠ .Ub msg) ∧ info ≠ .Abort ∧ (∀ msg, info ≠ .IllFormed msg))) := by
+  refine LLBC.llbc_verified_program_no_ub_panic_abort_x86_64
+    dynDispatchProg dynDispatchProg_initOk
+    (fun {_ _ _ _} => dtTermPost) dtTermOk
+    (fun {Hinv Hout Hts Hlk} info out err => dtTermPost_agree info out err) ?_ dynDispatchProg_hWP
+  intro info out err h
+  cases info <;> simp [dtTermOk] at h ⊢
 
 end Part3ClosedAdequacy
 
