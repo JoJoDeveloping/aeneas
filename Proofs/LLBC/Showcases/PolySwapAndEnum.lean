@@ -376,6 +376,78 @@ private theorem resolvePoly?_3_succ (o : LayoutOracle) (env : MonoEnv) (a : Bool
   rw [getPolyTy?_swap_3]
   rfl
 
+private theorem forIn_list_one_unit {α : Type} {x : α}
+    {f : α → PUnit → Except String (ForInStep PUnit)}
+    (hx : f x PUnit.unit = Except.ok (ForInStep.yield PUnit.unit)) :
+    forIn [x] PUnit.unit f = Except.ok PUnit.unit := by
+  simp only [List.forIn_cons, List.forIn_nil, hx, bind, Except.bind, Pure.pure, Except.pure]
+
+private theorem forIn_list_two_unit {α : Type} {x y : α}
+    {f : α → PUnit → Except String (ForInStep PUnit)}
+    (hx : f x PUnit.unit = Except.ok (ForInStep.yield PUnit.unit))
+    (hy : f y PUnit.unit = Except.ok (ForInStep.yield PUnit.unit)) :
+    forIn [x, y] PUnit.unit f = Except.ok PUnit.unit := by
+  simp only [List.forIn_cons, List.forIn_nil, hx, hy, bind, Except.bind, Pure.pure, Except.pure]
+
+private theorem except_bind_ok_early {ε α β : Type} (a : α) (f : α → Except ε β) :
+    Except.bind (Except.ok a) f = f a := rfl
+
+private theorem sc_err_ne_ok {α : Type} {β : Prop} {e : String} {r : α}
+    (h : (Except.error e : Except String α) = Except.ok r) : β :=
+  nomatch h
+
+private theorem sc_match_ok_elim {α β : Type} {x : Except String α}
+    {k : α → Except String β} {r : β}
+    (h : (match x with | Except.error err => Except.error err | Except.ok v => k v) = Except.ok r) :
+    ∃ a, x = Except.ok a := by
+  cases x with
+  | error _ => dsimp only at h; exact sc_err_ne_ok h
+  | ok a => exact ⟨a, rfl⟩
+
+private theorem except_bind_eq_of_isError {α β : Type} {x : Except String α}
+    {k1 k2 : α → Except String β} (herr : ∀ v, x ≠ Except.ok v) :
+    Except.bind x k1 = Except.bind x k2 := by
+  cases x with
+  | error _ => rfl
+  | ok v => exact False.elim (herr v rfl)
+
+private theorem opt_eq_none_of_forall {α : Type} {o : Option α}
+    (h : ∀ a, o = some a → False) : o = none := by
+  cases o with
+  | none => rfl
+  | some a => exact False.elim (h a rfl)
+
+private theorem except_bind_pure_right {ε α : Type} (m : Except ε α) :
+    Except.bind m Except.ok = m := by
+  cases m <;> rfl
+
+private theorem forIn_opt_poTree (b : PolyBundle) (subEnv : MonoEnv) (k : Nat)
+    (h0 : MiniRust.Poly.resolvePoly? X86_64 b subEnv 0 false (k + 1) true false =
+          MiniRust.Poly.resolvePoly? X86_64 b subEnv 0 false 1 true false) :
+    (do
+      let mut vTrees : List (Int × List PointeeOnlyTree) := []
+      for (_, disc, vfs) in [(("None" : String), (0 : Int), ([] : List PolyTyId)), ("Some", 1, [tv0Id])] do
+        let mut fTrees : List PointeeOnlyTree := []
+        for f in vfs do
+          let ft := match MiniRust.Poly.resolvePoly? X86_64 b subEnv f false (k + 1) true false with
+            | .ok rf => rf.poTree
+            | .error _ => .pointeeOnly
+          fTrees := fTrees ++ [ft]
+        vTrees := vTrees ++ [(disc, fTrees)]
+      return vTrees : Except String (List (Int × List PointeeOnlyTree))) =
+    (do
+      let mut vTrees : List (Int × List PointeeOnlyTree) := []
+      for (_, disc, vfs) in [(("None" : String), (0 : Int), ([] : List PolyTyId)), ("Some", 1, [tv0Id])] do
+        let mut fTrees : List PointeeOnlyTree := []
+        for f in vfs do
+          let ft := match MiniRust.Poly.resolvePoly? X86_64 b subEnv f false 1 true false with
+            | .ok rf => rf.poTree
+            | .error _ => .pointeeOnly
+          fTrees := fTrees ++ [ft]
+        vTrees := vTrees ++ [(disc, fTrees)]
+      return vTrees) := by
+  simp only [List.forIn_cons, List.forIn_nil, tv0Id, h0]
+
 private theorem resolvePoly?_5_succ (o : LayoutOracle) (env : MonoEnv) (a : Bool) (k : Nat) (nst nnt : Bool) :
     MiniRust.Poly.resolvePoly? X86_64 { swapShowcaseBundle with oracle := o } env 5 a (k + 2) nst nnt =
       MiniRust.Poly.resolvePoly? X86_64 { swapShowcaseBundle with oracle := o } env 5 a 2 nst nnt := by
@@ -385,48 +457,202 @@ private theorem resolvePoly?_5_succ (o : LayoutOracle) (env : MonoEnv) (a : Bool
   rw [findAdt?_swap_0]
   dsimp only [bind, Except.bind, Pure.pure, Except.pure, pairAdtDecl]
   simp only [List.zipIdx_nil, List.forIn_nil]
+  dsimp only [bind, Except.bind, Pure.pure, Except.pure, List.map]
   have hpo : swapShowcaseBundle.hasPointeeOnly = false := rfl
   have hrc : swapShowcaseBundle.hasReprCEnum = false := rfl
   simp only [hpo, hrc, Bool.false_and, Bool.not_false, Bool.or_true, Bool.true_or, ↓reduceIte]
-  rfl
+  cases o.lookup? pairDeclId [] [] [] [] []
+      (normNicheTrees []) (normDynAssocs []) (normDynAssocArgKeysList []) [] [] (normRawMarkers []) with
+  | some _ => rfl
+  | none =>
+    have hu32 : (match MiniRust.Poly.resolvePoly? X86_64 { swapShowcaseBundle with oracle := o }
+        { tyArgs := [], constArgs := [], traitArgs := [], traitArgParents := normTraitArgParents [] }
+        u32Id false (k + 1) false false with
+        | .error err =>
+          if Bool.or (err.startsWith "out-of-scope: dyn-assoc-trait-bound:")
+              (err.startsWith "out-of-scope: custom-box-allocator:") = true then
+            do (throw err : Except String PUnit); Pure.pure (ForInStep.yield PUnit.unit)
+          else Pure.pure (ForInStep.yield PUnit.unit)
+        | _ => Except.ok (ForInStep.yield PUnit.unit)) = .ok (.yield ()) := by
+      unfold MiniRust.Poly.resolvePoly?; dsimp only [u32Id]; rw [getPolyTy?_swap_3]; rfl
+    dsimp only [bind, Except.bind, Pure.pure, Except.pure] at hu32 ⊢
+    rw [forIn_list_two_unit hu32 hu32]
+    dsimp only [bind, Except.bind, Pure.pure, Except.pure]
+    rw [ite_self]; rfl
 
 private theorem resolvePoly?_7_succ (o : LayoutOracle) (env : MonoEnv) (a : Bool) (k : Nat) (nst nnt : Bool) :
     MiniRust.Poly.resolvePoly? X86_64 { swapShowcaseBundle with oracle := o } env 7 a (k + 2) nst nnt =
       MiniRust.Poly.resolvePoly? X86_64 { swapShowcaseBundle with oracle := o } env 7 a 2 nst nnt := by
   unfold MiniRust.Poly.resolvePoly?
   rw [getPolyTy?_swap_7]
-  dsimp only [bind, Except.bind, Pure.pure, Except.pure]
+  dsimp only [bind, Pure.pure, Except.pure]
+  simp only [except_bind_ok_early]
   rw [findAdt?_swap_1]
-  dsimp only [bind, Except.bind, Pure.pure, Except.pure]
-  simp only [List.zipIdx_cons, List.zipIdx_nil, List.forIn_cons, List.forIn_nil]
-  dsimp only [bind, Except.bind, Pure.pure, Except.pure]
-  have hpo : swapShowcaseBundle.hasPointeeOnly = false := rfl
-  have hrc : swapShowcaseBundle.hasReprCEnum = false := rfl
-  cases nst <;> cases nnt <;>
-  · have h0_k (b c d : Bool) := resolvePoly?_0_succ o env b k c d
-    simp only [hpo, hrc, Bool.false_and, Bool.not_false, Bool.not_true,
-      Bool.or_true, Bool.true_or, Bool.false_or, ↓reduceIte] at h0_k ⊢
-    simp only [h0_k]
-    rfl
+  have hopt_def : optAdtDecl =
+      { id := optDeclId, name := "MyOption", numTypeVars := 1, numConstVars := 0, numTraitClauses := 0,
+        isUnsafeCell := false, isBox := false, kind := .Enum [("None", 0, []), ("Some", 1, [tv0Id])] } := rfl
+  simp only [except_bind_ok_early, List.zipIdx_cons, List.zipIdx_nil, List.forIn_cons, List.forIn_nil]
+  have h0_k (b c d : Bool) := resolvePoly?_0_succ o env b k c d
+  dsimp only [bind, Pure.pure, Except.pure] at h0_k
+  rw [h0_k]
+  cases MiniRust.Poly.resolvePoly? X86_64 { swapShowcaseBundle with oracle := o } env 0
+      (Bool.or a (!adtUsesTypeVarByValue { swapShowcaseBundle with oracle := o } optAdtDecl 0)) 1
+      (Bool.and (Bool.and nst ({ swapShowcaseBundle with oracle := o } : PolyBundle).hasPointeeOnly)
+        (adtUsesTypeVarByValue { swapShowcaseBundle with oracle := o } optAdtDecl 0 64 true)) true with
+  | error err =>
+    apply except_bind_eq_of_isError
+    intro v hv
+    dsimp only [bind, Except.bind, Pure.pure, Except.pure, throw, throwThe, MonadExceptOf.throw] at hv
+    split at hv
+    · exact sc_err_ne_ok hv
+    · rename_i step hstep
+      split at hstep
+      · split at hstep <;> exact sc_err_ne_ok hstep
+      · exact sc_err_ne_ok hstep
+  | ok r0 =>
+    rw [hopt_def]
+    dsimp only [bind, Pure.pure, Except.pure]
+    simp only [except_bind_ok_early]
+    dsimp only [List.nil_append, List.map]
+    cases hlook0 : o.lookup? optDeclId [r0.ty] [] [r0.pointee] [] [r0.isPointeeOnly]
+        (normNicheTrees [r0.nicheTree]) (normDynAssocs [r0.dynAssocs])
+        (normDynAssocArgKeysList [r0.dynAssocArgKeys]) [r0.dynAssocValKeys]
+        [r0.nominalKey] (normRawMarkers [r0.rawMarkersOpt]) with
+    | some entry =>
+      have hunp : (Bool.and (Bool.and (!false) (!false))
+          (Bool.or (Bool.or (PolyUnpinRule.Structural == .Unknown) (PolyUnpinRule.Structural == .Unknown))
+            (Bool.and (!false) (PolyUnpinRule.Structural == .Unknown))) = true) = False := by decide
+      simp only [hunp, ↓reduceIte]
+      cases Bool.and entry.pointeeOnly (!a)
+      · simp only [Bool.false_eq_true, ↓reduceIte]
+        cases entry.pointeeInfo
+        · rfl
+        · cases nst
+          · rfl
+          · cases entry.pointeeOnly
+            · simp only [Bool.not_true, Bool.false_eq_true, ↓reduceIte]
+              split
+              · have hnot_op : (Bool.and (Bool.or false false)
+                    (PolyAdtKind.Enum [("None", 0, []), ("Some", 1, [tv0Id])] == PolyAdtKind.Opaque) = true) = False := by
+                  decide
+                simp only [hnot_op, ↓reduceIte]
+                have htv_po := forIn_opt_poTree { swapShowcaseBundle with oracle := o }
+                  { tyArgs := [r0], constArgs := [], traitArgs := [],
+                    traitArgParents := if (!(normTraitArgParents []).isEmpty) = true then normTraitArgParents [] else entry.resolvedTraitArgWitnesses }
+                  k (resolvePoly?_0_succ o _ false k true false)
+                dsimp only [bind, Pure.pure, Except.pure] at htv_po ⊢
+                simp only [except_bind_pure_right] at htv_po
+                exact congrArg (fun res => Except.bind res _) htv_po
+              · rfl
+            · rfl
+      · rfl
+    | none =>
+      dsimp only [Except.bind]
+      have htv0 : (match MiniRust.Poly.resolvePoly? X86_64 { swapShowcaseBundle with oracle := o }
+          { tyArgs := [r0], constArgs := [], traitArgs := [], traitArgParents := normTraitArgParents [] }
+          tv0Id false (k + 1) false false with
+          | .error err =>
+            if Bool.or (err.startsWith "out-of-scope: dyn-assoc-trait-bound:")
+                (err.startsWith "out-of-scope: custom-box-allocator:") = true then
+              do (throw err : Except String PUnit); Pure.pure (ForInStep.yield PUnit.unit)
+            else Pure.pure (ForInStep.yield PUnit.unit)
+          | _ => Except.ok (ForInStep.yield PUnit.unit)) = .ok (.yield ()) := by
+        unfold MiniRust.Poly.resolvePoly?; dsimp only [tv0Id]; rw [getPolyTy?_swap_0]
+        dsimp only [bind, Except.bind, Pure.pure, Except.pure]
+        have hg0 : ([r0] : List ResolvedTy)[0]? = some r0 := rfl
+        rw [hg0]; dsimp only
+        cases r0.isPointeeOnly
+        · rfl
+        · simp only [Bool.and_true, Bool.not_false, ↓reduceIte]
+          dsimp only [throw, throwThe, MonadExceptOf.throw]; cbv
+      dsimp only [bind, Except.bind, Pure.pure, Except.pure,
+        List.foldl_cons, List.foldl_nil, List.nil_append] at htv0 ⊢
+      rw [forIn_list_one_unit htv0]
+      dsimp only [bind, Except.bind, Pure.pure, Except.pure]
+      rw [ite_self]; rfl
 
 private theorem resolvePoly?_9_succ (o : LayoutOracle) (env : MonoEnv) (a : Bool) (k : Nat) (nst nnt : Bool) :
     MiniRust.Poly.resolvePoly? X86_64 { swapShowcaseBundle with oracle := o } env 9 a (k + 2) nst nnt =
       MiniRust.Poly.resolvePoly? X86_64 { swapShowcaseBundle with oracle := o } env 9 a 2 nst nnt := by
   unfold MiniRust.Poly.resolvePoly?
   rw [getPolyTy?_swap_9]
-  dsimp only [bind, Except.bind, Pure.pure, Except.pure]
+  dsimp only [bind, Pure.pure, Except.pure]
+  simp only [except_bind_ok_early]
   rw [findAdt?_swap_1]
-  dsimp only [bind, Except.bind, Pure.pure, Except.pure]
-  simp only [List.zipIdx_cons, List.zipIdx_nil, List.forIn_cons, List.forIn_nil]
-  dsimp only [bind, Except.bind, Pure.pure, Except.pure]
-  have hpo : swapShowcaseBundle.hasPointeeOnly = false := rfl
-  have hrc : swapShowcaseBundle.hasReprCEnum = false := rfl
-  cases nst <;> cases nnt <;>
-  · have h3_k (b c d : Bool) := resolvePoly?_3_succ o env b k c d
-    simp only [hpo, hrc, Bool.false_and, Bool.not_false, Bool.not_true,
-      Bool.or_true, Bool.true_or, Bool.false_or, ↓reduceIte] at h3_k ⊢
-    simp only [h3_k]
-    rfl
+  have hopt_def : optAdtDecl =
+      { id := optDeclId, name := "MyOption", numTypeVars := 1, numConstVars := 0, numTraitClauses := 0,
+        isUnsafeCell := false, isBox := false, kind := .Enum [("None", 0, []), ("Some", 1, [tv0Id])] } := rfl
+  simp only [except_bind_ok_early, List.zipIdx_cons, List.zipIdx_nil, List.forIn_cons, List.forIn_nil]
+  have h3_k (b c d : Bool) := resolvePoly?_3_succ o env b k c d
+  dsimp only [bind, Pure.pure, Except.pure] at h3_k
+  rw [h3_k]
+  cases h3 : MiniRust.Poly.resolvePoly? X86_64 { swapShowcaseBundle with oracle := o } env 3
+      (Bool.or a (!adtUsesTypeVarByValue { swapShowcaseBundle with oracle := o } optAdtDecl 0)) 1
+      (Bool.and (Bool.and nst ({ swapShowcaseBundle with oracle := o } : PolyBundle).hasPointeeOnly)
+        (adtUsesTypeVarByValue { swapShowcaseBundle with oracle := o } optAdtDecl 0 64 true)) true with
+  | error err =>
+    exfalso; unfold MiniRust.Poly.resolvePoly? at h3; rw [getPolyTy?_swap_3] at h3; cases h3
+  | ok r3 =>
+    have hr3_po : r3.isPointeeOnly = false := by
+      unfold MiniRust.Poly.resolvePoly? at h3; rw [getPolyTy?_swap_3] at h3
+      cases h3; rfl
+    rw [hopt_def]
+    dsimp only [bind, Pure.pure, Except.pure]
+    simp only [except_bind_ok_early]
+    dsimp only [List.nil_append, List.map]
+    cases hlook3 : o.lookup? optDeclId [r3.ty] [] [r3.pointee] [] [r3.isPointeeOnly]
+        (normNicheTrees [r3.nicheTree]) (normDynAssocs [r3.dynAssocs])
+        (normDynAssocArgKeysList [r3.dynAssocArgKeys]) [r3.dynAssocValKeys]
+        [r3.nominalKey] (normRawMarkers [r3.rawMarkersOpt]) with
+    | some entry =>
+      have hunp : (Bool.and (Bool.and (!false) (!false))
+          (Bool.or (Bool.or (PolyUnpinRule.Structural == .Unknown) (PolyUnpinRule.Structural == .Unknown))
+            (Bool.and (!false) (PolyUnpinRule.Structural == .Unknown))) = true) = False := by decide
+      simp only [hunp, ↓reduceIte]
+      cases Bool.and entry.pointeeOnly (!a)
+      · simp only [Bool.false_eq_true, ↓reduceIte]
+        cases entry.pointeeInfo
+        · rfl
+        · cases nst
+          · rfl
+          · cases entry.pointeeOnly
+            · simp only [Bool.not_true, Bool.false_eq_true, ↓reduceIte]
+              split
+              · have hnot_op : (Bool.and (Bool.or false false)
+                    (PolyAdtKind.Enum [("None", 0, []), ("Some", 1, [tv0Id])] == PolyAdtKind.Opaque) = true) = False := by
+                  decide
+                simp only [hnot_op, ↓reduceIte]
+                have htv_po := forIn_opt_poTree { swapShowcaseBundle with oracle := o }
+                  { tyArgs := [r3], constArgs := [], traitArgs := [],
+                    traitArgParents := if (!(normTraitArgParents []).isEmpty) = true then normTraitArgParents [] else entry.resolvedTraitArgWitnesses }
+                  k (resolvePoly?_0_succ o _ false k true false)
+                dsimp only [bind, Pure.pure, Except.pure] at htv_po ⊢
+                simp only [except_bind_pure_right] at htv_po
+                exact congrArg (fun res => Except.bind res _) htv_po
+              · rfl
+            · rfl
+      · rfl
+    | none =>
+      dsimp only [Except.bind]
+      have htv0 : (match MiniRust.Poly.resolvePoly? X86_64 { swapShowcaseBundle with oracle := o }
+          { tyArgs := [r3], constArgs := [], traitArgs := [], traitArgParents := normTraitArgParents [] }
+          tv0Id false (k + 1) false false with
+          | .error err =>
+            if Bool.or (err.startsWith "out-of-scope: dyn-assoc-trait-bound:")
+                (err.startsWith "out-of-scope: custom-box-allocator:") = true then
+              do (throw err : Except String PUnit); Pure.pure (ForInStep.yield PUnit.unit)
+            else Pure.pure (ForInStep.yield PUnit.unit)
+          | _ => Except.ok (ForInStep.yield PUnit.unit)) = .ok (.yield ()) := by
+        unfold MiniRust.Poly.resolvePoly?; dsimp only [tv0Id]; rw [getPolyTy?_swap_0]
+        dsimp only [bind, Except.bind, Pure.pure, Except.pure]
+        have hg0 : ([r3] : List ResolvedTy)[0]? = some r3 := rfl
+        rw [hg0]; dsimp only
+        rw [hr3_po]; rfl
+      dsimp only [bind, Except.bind, Pure.pure, Except.pure,
+        List.foldl_cons, List.foldl_nil, List.nil_append] at htv0 ⊢
+      rw [forIn_list_one_unit htv0]
+      dsimp only [bind, Except.bind, Pure.pure, Except.pure]
+      rw [ite_self]; rfl
 
 private theorem resolvePoly?_step_oracle (oracle : LayoutOracle) (env : MonoEnv)
     (allowPo : Bool) (id m : Nat) (nst nnt : Bool) :
@@ -553,19 +779,20 @@ theorem resolvePoly?_pair_inv
   obtain ⟨rTys, mConsts, rTraits, rFields, sizedFields, head, unsizedField,
     _, hmap, hty, _, hlay, hwf, hnone, hsome, halign, _⟩ :=
     InstCtx.resolvePoly?_struct_inv κ hgp hadt rfl rfl hres
-  have hm3 : (resolvePoly? X86_64 pc.bundle { tyArgs := rTys, constArgs := mConsts, traitArgs := rTraits } u32Id).map (·.ty) =
+  have hm3 : (resolvePoly? X86_64 pc.bundle.withFreshClosures { tyArgs := rTys, constArgs := mConsts, traitArgs := rTraits } u32Id).map (·.ty) =
       .ok scU32Ty := by
     unfold resolvePoly? MiniRust.Poly.resolvePoly?
-    have hg3 : getPolyTy? pc.bundle u32Id = .ok (.Int scU32Int) := by
+    have hg3 : getPolyTy? pc.bundle.withFreshClosures u32Id = .ok (.Int scU32Int) := by
+      change getPolyTy? pc.bundle u32Id = _
       rw [getPolyTy?_eq_of_eq hpoly]; rfl
     rw [hg3]; rfl
-  rcases hmap' : List.mapM (fun id => resolvePoly? X86_64 pc.bundle { tyArgs := rTys, constArgs := mConsts, traitArgs := rTraits } id) [u32Id, u32Id] with _ | rFs
+  rcases hmap' : List.mapM (fun id => resolvePoly? X86_64 pc.bundle.withFreshClosures { tyArgs := rTys, constArgs := mConsts, traitArgs := rTraits } id) [u32Id, u32Id] with _ | rFs
   · rw [hmap'] at hmap; cases hmap
   · rw [hmap'] at hmap
     injection hmap with hrEq
     subst hrEq
     simp only [List.mapM_cons, List.mapM_nil, bind, Except.bind, Pure.pure, Except.pure] at hmap'
-    rcases hr0 : resolvePoly? X86_64 pc.bundle { tyArgs := rTys, constArgs := mConsts, traitArgs := rTraits } u32Id with _ | r0
+    rcases hr0 : resolvePoly? X86_64 pc.bundle.withFreshClosures { tyArgs := rTys, constArgs := mConsts, traitArgs := rTraits } u32Id with _ | r0
     · rw [hr0] at hmap'; cases hmap'
     · rw [hr0] at hmap'
       dsimp only at hmap'
@@ -723,7 +950,7 @@ theorem resolvePoly?_opt_enum_inv
       InstCtx.resolvePoly?_enum_inv κ hgp hadt rfl rfl hres
     have hrlen : rVariants.length = 2 := by
       simp only [List.mapM_cons, List.mapM_nil, bind, Except.bind, Pure.pure, Except.pure] at hmap
-      cases h0 : resolvePoly? X86_64 pc.bundle { tyArgs := _, constArgs := _, traitArgs := _ } tv0Id with
+      cases h0 : resolvePoly? X86_64 pc.bundle.withFreshClosures { tyArgs := _, constArgs := _, traitArgs := _ } tv0Id with
       | error _ => rw [h0] at hmap; cases hmap
       | ok r0 =>
         rw [h0] at hmap
@@ -737,7 +964,7 @@ theorem resolvePoly?_opt_enum_inv
       InstCtx.resolvePoly?_enum_inv κ hgp hadt rfl rfl hres
     have hrlen : rVariants.length = 2 := by
       simp only [List.mapM_cons, List.mapM_nil, bind, Except.bind, Pure.pure, Except.pure] at hmap
-      cases h0 : resolvePoly? X86_64 pc.bundle { tyArgs := _, constArgs := _, traitArgs := _ } tv0Id with
+      cases h0 : resolvePoly? X86_64 pc.bundle.withFreshClosures { tyArgs := _, constArgs := _, traitArgs := _ } tv0Id with
       | error _ => rw [h0] at hmap; cases hmap
       | ok r0 =>
         rw [h0] at hmap
@@ -1020,6 +1247,247 @@ private theorem resolvePoly?_swap_u32_trees
     unfold MiniRust.Poly.resolvePoly? at h ⊢
     rw [hgp] at h ⊢; exact h
 
+private theorem sc_if_throw_ok {α : Type} {c : Bool} {msg : String}
+    {k : Except String α} {r : α}
+    (h : (if c = true then
+            match (throw msg : Except String Unit) with
+            | Except.error err => Except.error err | Except.ok _ => k
+          else k) = Except.ok r) :
+    c = false ∧ k = Except.ok r := by
+  cases c with
+  | true =>
+    dsimp only [↓reduceIte, throw, throwThe, MonadExceptOf.throw] at h
+    exact sc_err_ne_ok h
+  | false => exact ⟨rfl, h⟩
+
+private theorem resolvePoly?_swap_false_false_refMut
+    {bundle : PolyBundle} {fuel' : Nat} {env1 env2 : MonoEnv} {id inner : PolyTyId}
+    {allowPo nst1 nnt1 : Bool} {r1 : ResolvedTy}
+    (hgp : getPolyTy? bundle id = .ok (.Ref .Mutable inner))
+    (hih : ∀ rPt1, MiniRust.Poly.resolvePoly? X86_64 bundle env1 inner true fuel' false false = .ok rPt1 →
+      ∃ rPt2, MiniRust.Poly.resolvePoly? X86_64 bundle env2 inner true fuel' false false = .ok rPt2 ∧
+        ScCoreEq rPt1 rPt2)
+    (h : MiniRust.Poly.resolvePoly? X86_64 bundle env1 id allowPo (fuel' + 1) nst1 nnt1 = .ok r1) :
+    ∃ r2, MiniRust.Poly.resolvePoly? X86_64 bundle env2 id allowPo (fuel' + 1) false false = .ok r2 ∧
+      ScCoreEq r1 r2 := by
+  unfold MiniRust.Poly.resolvePoly? at h ⊢; rw [hgp] at h ⊢; dsimp only [bind] at h ⊢
+  rw [sc_except_bind_ok_val] at h ⊢; dsimp only at h ⊢
+  obtain ⟨rPt1, hpt1, hrest1⟩ := sc_except_match_ok h
+  obtain ⟨rPt2, hpt2, hcore⟩ := hih rPt1 hpt1
+  rw [hpt2]; try dsimp only [bind]
+  rw [sc_except_bind_ok_val]
+  rcases hcore with ⟨_, hpt_eq, _, hcs_eq, _, _, _, hnk_eq, _, _⟩
+  rw [hpt_eq, hcs_eq, hnk_eq]
+  obtain ⟨rSc, hsc, hret⟩ := sc_except_match_ok hrest1
+  rw [hsc]; try dsimp only [bind] at hret ⊢
+  rw [sc_except_bind_ok_val]
+  change Except.ok _ = Except.ok r1 at hret
+  cases hret
+  exact ⟨_, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩
+
+private theorem resolvePoly?_swap_false_false_pair
+    {bundle : PolyBundle} (hpoly : bundle.polyTypes = swapShowcaseBundle.polyTypes)
+    {fuel' : Nat} {env1 env2 : MonoEnv} {allowPo nst1 nnt1 : Bool} {r1 : ResolvedTy}
+    (ih : ∀ (e1 e2 : MonoEnv) (id : PolyTyId) (a ns nn : Bool) (r : ResolvedTy),
+      ScEnvEq e1 e2 → MiniRust.Poly.resolvePoly? X86_64 bundle e1 id a fuel' ns nn = .ok r →
+      ∃ r2, MiniRust.Poly.resolvePoly? X86_64 bundle e2 id a fuel' false false = .ok r2 ∧ ScCoreEq r r2)
+    (h : MiniRust.Poly.resolvePoly? X86_64 bundle env1 5 allowPo (fuel' + 1) nst1 nnt1 = .ok r1) :
+    ∃ r2, MiniRust.Poly.resolvePoly? X86_64 bundle env2 5 allowPo (fuel' + 1) false false = .ok r2 ∧
+      ScCoreEq r1 r2 := by
+  have hgp : getPolyTy? bundle 5 = .ok (.Adt pairDeclId [] [] []) := by
+    rw [getPolyTy?_eq_of_eq hpoly]; rfl
+  unfold MiniRust.Poly.resolvePoly? at h ⊢; rw [hgp] at h ⊢
+  dsimp only [bind] at h ⊢
+  rw [sc_except_bind_ok_val] at h ⊢; try dsimp only at h ⊢
+  cases hadt : findAdt? bundle pairDeclId with
+  | error _ => simp [hadt, Except.bind] at h
+  | ok adt =>
+    rw [hadt] at h
+    try dsimp only [bind] at h ⊢
+    rw [sc_except_bind_ok_val] at h ⊢; try dsimp only at h ⊢
+    obtain ⟨rTys1, hforT1, hrest1⟩ := sc_except_match_ok h
+    have hr1 : rTys1 = [] := by
+      simp only [List.zipIdx_nil, List.forIn_nil, Pure.pure, Except.pure, Except.ok.injEq] at hforT1
+      exact hforT1.symm
+    subst hr1
+    obtain ⟨mConsts1, hforC1, hrest2⟩ := sc_except_match_ok hrest1
+    have hmc1 : mConsts1 = [] := by
+      simp only [List.forIn_nil, Pure.pure, Except.pure, Except.ok.injEq] at hforC1
+      exact hforC1.symm
+    subst hmc1
+    obtain ⟨rTr1, hforTr1, hrest3⟩ := sc_except_match_ok hrest2
+    have htr1 : rTr1 = ([], []) := by
+      simp only [List.forIn_nil, Pure.pure, Except.pure, Except.ok.injEq] at hforTr1
+      exact hforTr1.symm
+    subst htr1
+    simp only [List.zipIdx_nil, List.forIn_nil, Pure.pure, Except.pure]
+    rw [sc_except_bind_ok_val, sc_except_bind_ok_val, sc_except_bind_ok_val]
+    cases hk : adt.kind with
+    | Alias inner =>
+      rw [hk] at hrest3; dsimp only at hrest3 ⊢
+      exact ih _ _ inner allowPo nst1 nnt1 r1 sc_envEq_nil hrest3
+    | Struct _ | Union _ | Enum _ | Opaque =>
+      rw [hk] at hrest3; dsimp only [bind, Except.bind] at hrest3 ⊢
+      obtain ⟨hunp, hrest3⟩ := sc_if_throw_ok hrest3
+      rw [hunp]; simp only [Bool.false_eq_true, ↓reduceIte]
+      cases hlook : bundle.oracle.lookup? pairDeclId (([] : List ResolvedTy).map (·.ty)) []
+          (([] : List ResolvedTy).map (·.pointee)) [] (([] : List ResolvedTy).map (·.isPointeeOnly))
+          (normNicheTrees (([] : List ResolvedTy).map (·.nicheTree)))
+          (normDynAssocs (([] : List ResolvedTy).map (·.dynAssocs)))
+          (normDynAssocArgKeysList (([] : List ResolvedTy).map (·.dynAssocArgKeys)))
+          (([] : List ResolvedTy).map (·.dynAssocValKeys)) (([] : List ResolvedTy).map (·.nominalKey))
+          (normRawMarkers (([] : List ResolvedTy).map ResolvedTy.rawMarkersOpt)) with
+      | none =>
+        rw [hlook] at hrest3
+        dsimp only [bind, Except.bind] at hrest3
+        obtain ⟨_, hrest3⟩ := sc_if_throw_ok hrest3
+        dsimp only [forIn, forIn', List.forIn', List.forIn'.loop,
+          Pure.pure, Except.pure, throw, throwThe, MonadExceptOf.throw] at hrest3
+        by_cases hf61 : fuel' ≥ 61
+        · simp only [hf61, ↓reduceIte] at hrest3
+          split at hrest3 <;> first | exact sc_err_ne_ok hrest3 | (split at hrest3 <;> exact sc_err_ne_ok hrest3)
+        · simp only [hf61, ↓reduceIte] at hrest3
+          split at hrest3 <;> exact sc_err_ne_ok hrest3
+      | some entry =>
+        rw [hlook] at hrest3; dsimp only at hrest3 ⊢
+        by_cases hpo : (entry.pointeeOnly && !allowPo) = true
+        · simp [hpo, throw, throwThe, MonadExceptOf.throw] at hrest3
+        · simp only [hpo, Bool.false_eq_true, ↓reduceIte] at hrest3 ⊢
+          cases hpi : entry.pointeeInfo with
+          | none => simp [hpi, throw, throwThe, MonadExceptOf.throw] at hrest3
+          | some pi =>
+            rw [hpi] at hrest3; dsimp only [Pure.pure, Except.pure] at hrest3 ⊢
+            simp only [sc_forIn_list_except_ok_yield,
+              Bool.not_false, ↓reduceIte, List.zipIdx_nil, List.any_nil, List.head?_nil, Bool.or_false] at hrest3 ⊢
+            cases hnst : nst1 <;>
+              simp only [hnst, Bool.not_false, Bool.not_true, ↓reduceIte, Bool.false_eq_true] at hrest3
+            · change Except.ok _ = Except.ok r1 at hrest3; cases hrest3
+              exact ⟨_, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩
+            · cases hpo2 : entry.pointeeOnly <;>
+                simp only [hpo2, ↓reduceIte, Bool.false_eq_true] at hrest3
+              · cases hbc : (bundle.hasPointeeOnly && bundle.pointeeOnlyClosure.contains pairDeclId) <;>
+                  simp only [hbc, ↓reduceIte, Bool.false_eq_true] at hrest3
+                · change Except.ok _ = Except.ok r1 at hrest3; cases hrest3
+                  exact ⟨_, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩
+                · split at hrest3 <;> (try dsimp only at hrest3) <;>
+                    (try simp only [sc_except_bind_ok_val] at hrest3)
+                  all_goals
+                    change Except.ok _ = Except.ok r1 at hrest3; cases hrest3
+                    exact ⟨_, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩
+              · change Except.ok _ = Except.ok r1 at hrest3; cases hrest3
+                exact ⟨_, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩
+
+private theorem resolvePoly?_swap_false_false_opt1
+    {bundle : PolyBundle} {fuel' : Nat} {env1 env2 : MonoEnv} {id argId : PolyTyId}
+    {allowPo nst1 nnt1 : Bool} {r1 : ResolvedTy}
+    (hgp : getPolyTy? bundle id = .ok (.Adt optDeclId [argId] [] []))
+    (ih : ∀ (e1 e2 : MonoEnv) (id : PolyTyId) (a ns nn : Bool) (r : ResolvedTy),
+      ScEnvEq e1 e2 → MiniRust.Poly.resolvePoly? X86_64 bundle e1 id a fuel' ns nn = .ok r →
+      ∃ r2, MiniRust.Poly.resolvePoly? X86_64 bundle e2 id a fuel' false false = .ok r2 ∧ ScCoreEq r r2)
+    (harg : ∀ (argPo nstArg : Bool) (ra1 : ResolvedTy),
+      MiniRust.Poly.resolvePoly? X86_64 bundle env1 argId argPo fuel' nstArg true = .ok ra1 →
+      ∃ ra2, MiniRust.Poly.resolvePoly? X86_64 bundle env2 argId argPo fuel' false true = .ok ra2 ∧
+        ScCoreEq ra1 ra2 ∧ ra2.nicheTree = ra1.nicheTree)
+    (h : MiniRust.Poly.resolvePoly? X86_64 bundle env1 id allowPo (fuel' + 1) nst1 nnt1 = .ok r1) :
+    ∃ r2, MiniRust.Poly.resolvePoly? X86_64 bundle env2 id allowPo (fuel' + 1) false false = .ok r2 ∧
+      ScCoreEq r1 r2 := by
+  unfold MiniRust.Poly.resolvePoly? at h ⊢; rw [hgp] at h ⊢
+  dsimp only [bind] at h ⊢
+  rw [sc_except_bind_ok_val] at h ⊢; try dsimp only at h ⊢
+  cases hadt : findAdt? bundle optDeclId with
+  | error _ => simp [hadt, Except.bind] at h
+  | ok adt =>
+    rw [hadt] at h; try dsimp only [bind] at h ⊢
+    rw [sc_except_bind_ok_val] at h ⊢; try dsimp only at h ⊢
+    obtain ⟨rTys1, hforT1, hrest1⟩ := sc_except_match_ok h
+    obtain ⟨ra1, hra1, hr1⟩ := sc_forIn_single_ok (fun err => by
+      split
+      · split
+        · rename_i boxErr _
+          exact ⟨boxErr, by simp [Except.bind, throw, throwThe, MonadExceptOf.throw]⟩
+        · exact ⟨err, by simp [Except.bind, throw, throwThe, MonadExceptOf.throw]⟩
+      · exact ⟨err, rfl⟩) hforT1
+    subst hr1
+    obtain ⟨mConsts1, hforC1, hrest2⟩ := sc_except_match_ok hrest1
+    have hmc1 : mConsts1 = [] := by
+      simp only [List.forIn_nil, Pure.pure, Except.pure, Except.ok.injEq] at hforC1; exact hforC1.symm
+    subst hmc1
+    obtain ⟨rTr1, hforTr1, hrest3⟩ := sc_except_match_ok hrest2
+    have htr1 : rTr1 = ([], []) := by
+      simp only [List.forIn_nil, Pure.pure, Except.pure, Except.ok.injEq] at hforTr1; exact hforTr1.symm
+    subst htr1
+    obtain ⟨ra2, hra2, hcore_a, hnt_a⟩ := harg _ _ ra1 hra1
+    refine sc_forIn_single_apply (nst2 := false) hra2 ?_
+    simp only [List.forIn_nil, Pure.pure, Except.pure]
+    rw [sc_except_bind_ok_val, sc_except_bind_ok_val]
+    cases hk : adt.kind with
+    | Alias inner =>
+      rw [hk] at hrest3; dsimp only at hrest3 ⊢
+      exact ih { tyArgs := [ra1], constArgs := [], traitArgs := [] }
+        { tyArgs := [ra2], constArgs := [], traitArgs := [] }
+        inner allowPo nst1 nnt1 r1 ⟨.cons ⟨hcore_a, hnt_a⟩ .nil, rfl, rfl⟩ hrest3
+    | Struct _ | Union _ | Enum _ | Opaque =>
+      rw [hk] at hrest3; dsimp only [bind, Except.bind] at hrest3 ⊢
+      obtain ⟨hunp, hrest3⟩ := sc_if_throw_ok hrest3
+      rw [hunp]; simp only [Bool.false_eq_true, ↓reduceIte]
+      have hrm := sc_rawMarkersOpt_of_coreEq hcore_a
+      rcases hcore_a with ⟨hty_a, hpt_a, hpo_a, hcs_a, hda_a, hdak_a, hdvk_a, hnk_a, _, _⟩
+      have hm1 : ([ra2].map (·.ty)) = ([ra1].map (·.ty)) := by simp [hty_a]
+      have hm2 : ([ra2].map (·.pointee)) = ([ra1].map (·.pointee)) := by simp [hpt_a]
+      have hm3 : ([ra2].map (·.isPointeeOnly)) = ([ra1].map (·.isPointeeOnly)) := by simp [hpo_a]
+      have hm4 : ([ra2].map (·.nicheTree)) = ([ra1].map (·.nicheTree)) := by simp [hnt_a]
+      have hm5 : ([ra2].map (·.dynAssocs)) = ([ra1].map (·.dynAssocs)) := by simp [hda_a]
+      have hm6 : ([ra2].map (·.dynAssocArgKeys)) = ([ra1].map (·.dynAssocArgKeys)) := by simp [hdak_a]
+      have hm7 : ([ra2].map (·.dynAssocValKeys)) = ([ra1].map (·.dynAssocValKeys)) := by simp [hdvk_a]
+      have hm8 : ([ra2].map (·.nominalKey)) = ([ra1].map (·.nominalKey)) := by simp [hnk_a]
+      have hm9 : ([ra2].map ResolvedTy.rawMarkersOpt) = ([ra1].map ResolvedTy.rawMarkersOpt) := by simp [hrm]
+      rw [hm1, hm2, hm3, hm4, hm5, hm6, hm7, hm8, hm9]
+      cases hlook : bundle.oracle.lookup? optDeclId ([ra1].map (·.ty)) [] ([ra1].map (·.pointee)) [] ([ra1].map (·.isPointeeOnly))
+          (normNicheTrees ([ra1].map (·.nicheTree))) (normDynAssocs ([ra1].map (·.dynAssocs)))
+          (normDynAssocArgKeysList ([ra1].map (·.dynAssocArgKeys))) ([ra1].map (·.dynAssocValKeys)) ([ra1].map (·.nominalKey))
+          (normRawMarkers ([ra1].map ResolvedTy.rawMarkersOpt)) with
+      | none =>
+        rw [hlook] at hrest3
+        dsimp only [bind, Except.bind] at hrest3
+        obtain ⟨_, hrest3⟩ := sc_if_throw_ok hrest3
+        dsimp only [forIn, forIn', List.forIn', List.forIn'.loop,
+          Pure.pure, Except.pure, throw, throwThe, MonadExceptOf.throw] at hrest3
+        by_cases hf61 : fuel' ≥ 61
+        · simp only [hf61, ↓reduceIte] at hrest3
+          split at hrest3 <;> first | exact sc_err_ne_ok hrest3 | (split at hrest3 <;> exact sc_err_ne_ok hrest3)
+        · simp only [hf61, ↓reduceIte] at hrest3
+          split at hrest3 <;> exact sc_err_ne_ok hrest3
+      | some entry =>
+        rw [hlook] at hrest3; dsimp only at hrest3 ⊢
+        by_cases hpo : (entry.pointeeOnly && !allowPo) = true
+        · simp [hpo, throw, throwThe, MonadExceptOf.throw] at hrest3
+        · simp only [hpo, Bool.false_eq_true, ↓reduceIte] at hrest3 ⊢
+          cases hpi : entry.pointeeInfo with
+          | none => simp [hpi, throw, throwThe, MonadExceptOf.throw] at hrest3
+          | some pi =>
+            rw [hpi] at hrest3; dsimp only [Pure.pure, Except.pure] at hrest3 ⊢
+            simp only [sc_forIn_list_except_ok_yield,
+              Bool.not_false, ↓reduceIte, List.zipIdx_cons, List.zipIdx_nil, List.any_cons, List.any_nil,
+              List.head?_cons, Bool.or_false, hcs_a] at hrest3 ⊢
+            cases hnst : nst1 <;>
+              simp only [hnst, Bool.not_false, Bool.not_true, ↓reduceIte, Bool.false_eq_true] at hrest3
+            · change Except.ok _ = Except.ok r1 at hrest3; cases hrest3
+              exact ⟨_, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩
+            · cases hpo2 : entry.pointeeOnly <;>
+                simp only [hpo2, ↓reduceIte, Bool.false_eq_true] at hrest3
+              · cases hbc : ((bundle.hasPointeeOnly && bundle.pointeeOnlyClosure.contains optDeclId) ||
+                    (adtUsesTypeVarByValue bundle adt 0 (includeZeroArray := true) &&
+                      (ra1.isPointeeOnly || (ra1.poTree != PointeeOnlyTree.plain)))) <;>
+                  simp only [hbc, ↓reduceIte, Bool.false_eq_true] at hrest3
+                · change Except.ok _ = Except.ok r1 at hrest3; cases hrest3
+                  exact ⟨_, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩
+                · split at hrest3 <;> (try simp only [sc_except_bind_ok_val] at hrest3)
+                  all_goals
+                    change Except.ok _ = Except.ok r1 at hrest3; cases hrest3
+                    exact ⟨_, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩
+              · change Except.ok _ = Except.ok r1 at hrest3; cases hrest3
+                exact ⟨_, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩
+
 private theorem resolvePoly?_swap_false_false_aux
     {bundle : PolyBundle} (hpoly : bundle.polyTypes = swapShowcaseBundle.polyTypes) :
     ∀ (fuel : Nat) (env1 env2 : MonoEnv) (id : PolyTyId) (allowPo nst1 nnt1 : Bool) (r1 : ResolvedTy),
@@ -1063,22 +1531,8 @@ private theorem resolvePoly?_swap_false_false_aux
           cases h
           exact ⟨_, rfl, hty0, hpt0, rfl, hcs0, hda0, hdak0, hdvk0, hnk0, hru0, hruu0⟩
     · -- 1: refMutTv0Id = .Ref .Mutable 0
-      have hgp : getPolyTy? bundle 1 = .ok (.Ref .Mutable 0) := by
-        rw [getPolyTy?_eq_of_eq hpoly]; rfl
-      unfold MiniRust.Poly.resolvePoly? at h ⊢; rw [hgp] at h ⊢; dsimp only [bind] at h ⊢
-      rw [sc_except_bind_ok_val] at h ⊢; dsimp only at h ⊢
-      obtain ⟨rPt1, hpt1, hrest1⟩ := sc_except_match_ok h
-      obtain ⟨rPt2, hpt2, hcore⟩ := ih env1 env2 0 true false false rPt1 henv hpt1
-      rw [hpt2]; try dsimp only [bind]
-      rw [sc_except_bind_ok_val]
-      rcases hcore with ⟨_, hpt_eq, _, hcs_eq, _, _, _, hnk_eq, _, _⟩
-      rw [hpt_eq, hcs_eq, hnk_eq]
-      obtain ⟨rSc, hsc, hret⟩ := sc_except_match_ok hrest1
-      rw [hsc]; try dsimp only [bind] at hret ⊢
-      rw [sc_except_bind_ok_val]
-      change Except.ok _ = Except.ok r1 at hret
-      cases hret
-      exact ⟨_, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩
+      exact resolvePoly?_swap_false_false_refMut (by rw [getPolyTy?_eq_of_eq hpoly]; rfl)
+        (fun rPt1 => ih env1 env2 0 true false false rPt1 henv) h
     · -- 2: unitId = .FnDef
       have hgp : getPolyTy? bundle 2 = .ok .FnDef := by
         rw [getPolyTy?_eq_of_eq hpoly]; rfl
@@ -1090,339 +1544,27 @@ private theorem resolvePoly?_swap_false_false_aux
       unfold MiniRust.Poly.resolvePoly? at h ⊢; rw [hgp] at h ⊢
       exact ⟨r1, h, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩
     · -- 4: refMutUnitId = .Ref .Mutable 2
-      have hgp : getPolyTy? bundle 4 = .ok (.Ref .Mutable 2) := by
-        rw [getPolyTy?_eq_of_eq hpoly]; rfl
-      unfold MiniRust.Poly.resolvePoly? at h ⊢; rw [hgp] at h ⊢; dsimp only [bind] at h ⊢
-      rw [sc_except_bind_ok_val] at h ⊢; dsimp only at h ⊢
-      obtain ⟨rPt1, hpt1, hrest1⟩ := sc_except_match_ok h
-      obtain ⟨rPt2, hpt2, hcore⟩ := ih env1 env2 2 true false false rPt1 henv hpt1
-      rw [hpt2]; try dsimp only [bind]
-      rw [sc_except_bind_ok_val]
-      rcases hcore with ⟨_, hpt_eq, _, hcs_eq, _, _, _, hnk_eq, _, _⟩
-      rw [hpt_eq, hcs_eq, hnk_eq]
-      obtain ⟨rSc, hsc, hret⟩ := sc_except_match_ok hrest1
-      rw [hsc]; try dsimp only [bind] at hret ⊢
-      rw [sc_except_bind_ok_val]
-      change Except.ok _ = Except.ok r1 at hret
-      cases hret
-      exact ⟨_, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩
+      exact resolvePoly?_swap_false_false_refMut (by rw [getPolyTy?_eq_of_eq hpoly]; rfl)
+        (fun rPt1 => ih env1 env2 2 true false false rPt1 henv) h
     · -- 5: pairId = .Adt pairDeclId [] [] []
-      have hgp : getPolyTy? bundle 5 = .ok (.Adt pairDeclId [] [] []) := by
-        rw [getPolyTy?_eq_of_eq hpoly]; rfl
-      unfold MiniRust.Poly.resolvePoly? at h ⊢; rw [hgp] at h ⊢
-      dsimp only [bind] at h ⊢
-      rw [sc_except_bind_ok_val] at h ⊢; try dsimp only at h ⊢
-      cases hadt : findAdt? bundle pairDeclId with
-      | error _ => simp [hadt, Except.bind] at h
-      | ok adt =>
-        rw [hadt] at h
-        try dsimp only [bind] at h ⊢
-        rw [sc_except_bind_ok_val] at h ⊢; try dsimp only at h ⊢
-        obtain ⟨rTys1, hforT1, hrest1⟩ := sc_except_match_ok h
-        have hr1 : rTys1 = [] := by
-          simp only [List.zipIdx_nil, List.forIn_nil, Pure.pure, Except.pure, Except.ok.injEq] at hforT1
-          exact hforT1.symm
-        subst hr1
-        obtain ⟨mConsts1, hforC1, hrest2⟩ := sc_except_match_ok hrest1
-        have hmc1 : mConsts1 = [] := by
-          simp only [List.forIn_nil, Pure.pure, Except.pure, Except.ok.injEq] at hforC1
-          exact hforC1.symm
-        subst hmc1
-        obtain ⟨rTr1, hforTr1, hrest3⟩ := sc_except_match_ok hrest2
-        have htr1 : rTr1 = [] := by
-          simp only [List.forIn_nil, Pure.pure, Except.pure, Except.ok.injEq] at hforTr1
-          exact hforTr1.symm
-        subst htr1
-        simp only [List.zipIdx_nil, List.forIn_nil, Pure.pure, Except.pure]
-        rw [sc_except_bind_ok_val, sc_except_bind_ok_val, sc_except_bind_ok_val]
-        cases hk : adt.kind with
-        | Alias inner =>
-          rw [hk] at hrest3; dsimp only at hrest3 ⊢
-          exact ih _ _ inner allowPo nst1 nnt1 r1 sc_envEq_nil hrest3
-        | Struct _ | Union _ | Enum _ | Opaque =>
-          rw [hk] at hrest3; dsimp only at hrest3 ⊢
-          cases hlook : bundle.oracle.lookup? pairDeclId (([] : List ResolvedTy).map (·.ty)) []
-              (([] : List ResolvedTy).map (·.pointee)) [] (([] : List ResolvedTy).map (·.isPointeeOnly))
-              (normNicheTrees (([] : List ResolvedTy).map (·.nicheTree)))
-              (normDynAssocs (([] : List ResolvedTy).map (·.dynAssocs)))
-              (normDynAssocArgKeysList (([] : List ResolvedTy).map (·.dynAssocArgKeys)))
-              (([] : List ResolvedTy).map (·.dynAssocValKeys)) (([] : List ResolvedTy).map (·.nominalKey))
-              (normRawMarkers (([] : List ResolvedTy).map ResolvedTy.rawMarkersOpt)) with
-          | none =>
-            rw [hlook] at hrest3; dsimp only at hrest3
-            split at hrest3
-            · simp [Except.bind, throw, throwThe, MonadExceptOf.throw] at hrest3
-            · have hrest3' := sc_forIn_punit_throw_ok (fun tr u => by
-                cases tr <;> simp [Pure.pure, Except.pure, Except.bind, throw, throwThe, MonadExceptOf.throw]) hrest3
-              try dsimp only at hrest3'
-              have hrest3'' := sc_forIn_punit_throw_ok (fun fid u => by
-                cases hfa : MiniRust.Poly.resolvePoly? X86_64 bundle { tyArgs := [], constArgs := [], traitArgs := [] } fid false fuel' false false <;>
-                  simp [Pure.pure, Except.pure]
-                split <;> (simp [Except.bind, throw, throwThe, MonadExceptOf.throw]; try exact not_or.mp ‹_›)) hrest3'
-              try dsimp only at hrest3''
-              split at hrest3'' <;> simp [Except.bind, throw, throwThe, MonadExceptOf.throw] at hrest3''
-          | some entry =>
-            rw [hlook] at hrest3; dsimp only at hrest3 ⊢
-            by_cases hpo : (entry.pointeeOnly && !allowPo) = true
-            · simp [hpo, Except.bind, throw, throwThe, MonadExceptOf.throw] at hrest3
-            · simp only [hpo, Bool.false_eq_true, ↓reduceIte] at hrest3 ⊢
-              cases hpi : entry.pointeeInfo with
-              | none => simp [hpi, throw, throwThe, MonadExceptOf.throw] at hrest3
-              | some pi =>
-                rw [hpi] at hrest3; dsimp only [Pure.pure, Except.pure] at hrest3 ⊢
-                simp only [sc_except_bind_ok_val, sc_forIn_list_except_ok_yield,
-                  Bool.not_false, ↓reduceIte, List.zipIdx_nil, List.any_nil, List.head?_nil, Bool.or_false] at hrest3 ⊢
-                cases hnst : nst1 <;>
-                  simp only [hnst, Bool.not_false, Bool.not_true, ↓reduceIte, Bool.false_eq_true] at hrest3
-                · change Except.ok _ = Except.ok r1 at hrest3; cases hrest3
-                  exact ⟨_, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩
-                · cases hpo2 : entry.pointeeOnly <;>
-                    simp only [hpo2, ↓reduceIte, Bool.false_eq_true] at hrest3
-                  · cases hbc : (bundle.hasPointeeOnly && bundle.pointeeOnlyClosure.contains pairDeclId) <;>
-                      simp only [hbc, ↓reduceIte, Bool.false_eq_true] at hrest3
-                    · change Except.ok _ = Except.ok r1 at hrest3; cases hrest3
-                      exact ⟨_, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩
-                    · split at hrest3 <;> (try dsimp only at hrest3) <;>
-                        (try simp only [sc_except_bind_ok_val] at hrest3)
-                      all_goals
-                        change Except.ok _ = Except.ok r1 at hrest3; cases hrest3
-                        exact ⟨_, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩
-                  · change Except.ok _ = Except.ok r1 at hrest3; cases hrest3
-                    exact ⟨_, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩
+      exact resolvePoly?_swap_false_false_pair hpoly ih h
     · -- 6: refMutPairId = .Ref .Mutable 5
-      have hgp : getPolyTy? bundle 6 = .ok (.Ref .Mutable 5) := by
-        rw [getPolyTy?_eq_of_eq hpoly]; rfl
-      unfold MiniRust.Poly.resolvePoly? at h ⊢; rw [hgp] at h ⊢; dsimp only [bind] at h ⊢
-      rw [sc_except_bind_ok_val] at h ⊢; dsimp only at h ⊢
-      obtain ⟨rPt1, hpt1, hrest1⟩ := sc_except_match_ok h
-      obtain ⟨rPt2, hpt2, hcore⟩ := ih env1 env2 5 true false false rPt1 henv hpt1
-      rw [hpt2]; try dsimp only [bind]
-      rw [sc_except_bind_ok_val]
-      rcases hcore with ⟨_, hpt_eq, _, hcs_eq, _, _, _, hnk_eq, _, _⟩
-      rw [hpt_eq, hcs_eq, hnk_eq]
-      obtain ⟨rSc, hsc, hret⟩ := sc_except_match_ok hrest1
-      rw [hsc]; try dsimp only [bind] at hret ⊢
-      rw [sc_except_bind_ok_val]
-      change Except.ok _ = Except.ok r1 at hret; cases hret
-      exact ⟨_, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩
+      exact resolvePoly?_swap_false_false_refMut (by rw [getPolyTy?_eq_of_eq hpoly]; rfl)
+        (fun rPt1 => ih env1 env2 5 true false false rPt1 henv) h
     · -- 7: optTv0Id = .Adt optDeclId [tv0Id] [] []
-      have hgp : getPolyTy? bundle 7 = .ok (.Adt optDeclId [0] [] []) := by
-        rw [getPolyTy?_eq_of_eq hpoly]; rfl
-      unfold MiniRust.Poly.resolvePoly? at h ⊢; rw [hgp] at h ⊢
-      dsimp only [bind] at h ⊢
-      rw [sc_except_bind_ok_val] at h ⊢; try dsimp only at h ⊢
-      cases hadt : findAdt? bundle optDeclId with
-      | error _ => simp [hadt, Except.bind] at h
-      | ok adt =>
-        rw [hadt] at h; try dsimp only [bind] at h ⊢
-        rw [sc_except_bind_ok_val] at h ⊢; try dsimp only at h ⊢
-        obtain ⟨rTys1, hforT1, hrest1⟩ := sc_except_match_ok h
-        obtain ⟨ra1, hra1, hr1⟩ := sc_forIn_single_ok (fun err => by
-          split
-          · split
-            · rename_i boxErr _
-              exact ⟨boxErr, by simp [Except.bind, throw, throwThe, MonadExceptOf.throw]⟩
-            · exact ⟨err, by simp [Except.bind, throw, throwThe, MonadExceptOf.throw]⟩
-          · exact ⟨err, rfl⟩) hforT1
-        subst hr1
-        obtain ⟨mConsts1, hforC1, hrest2⟩ := sc_except_match_ok hrest1
-        have hmc1 : mConsts1 = [] := by
-          simp only [List.forIn_nil, Pure.pure, Except.pure, Except.ok.injEq] at hforC1; exact hforC1.symm
-        subst hmc1
-        obtain ⟨rTr1, hforTr1, hrest3⟩ := sc_except_match_ok hrest2
-        have htr1 : rTr1 = [] := by
-          simp only [List.forIn_nil, Pure.pure, Except.pure, Except.ok.injEq] at hforTr1; exact hforTr1.symm
-        subst htr1
-        obtain ⟨ra2, hra2, hcore_a, hnt_a⟩ := resolvePoly?_swap_tv0_trees hpoly henv _ fuel' _ _ ra1 hra1
-        refine sc_forIn_single_apply (nst2 := false) hra2 ?_
-        simp only [List.forIn_nil, Pure.pure, Except.pure]
-        rw [sc_except_bind_ok_val, sc_except_bind_ok_val]
-        cases hk : adt.kind with
-        | Alias inner =>
-          rw [hk] at hrest3; dsimp only at hrest3 ⊢
-          exact ih { tyArgs := [ra1], constArgs := [], traitArgs := [] }
-            { tyArgs := [ra2], constArgs := [], traitArgs := [] }
-            inner allowPo nst1 nnt1 r1 ⟨.cons ⟨hcore_a, hnt_a⟩ .nil, rfl, rfl⟩ hrest3
-        | Struct _ | Union _ | Enum _ | Opaque =>
-          rw [hk] at hrest3; dsimp only at hrest3 ⊢
-          have hrm := sc_rawMarkersOpt_of_coreEq hcore_a
-          rcases hcore_a with ⟨hty_a, hpt_a, hpo_a, hcs_a, hda_a, hdak_a, hdvk_a, hnk_a, _, _⟩
-          have hm1 : ([ra2].map (·.ty)) = ([ra1].map (·.ty)) := by simp [hty_a]
-          have hm2 : ([ra2].map (·.pointee)) = ([ra1].map (·.pointee)) := by simp [hpt_a]
-          have hm3 : ([ra2].map (·.isPointeeOnly)) = ([ra1].map (·.isPointeeOnly)) := by simp [hpo_a]
-          have hm4 : ([ra2].map (·.nicheTree)) = ([ra1].map (·.nicheTree)) := by simp [hnt_a]
-          have hm5 : ([ra2].map (·.dynAssocs)) = ([ra1].map (·.dynAssocs)) := by simp [hda_a]
-          have hm6 : ([ra2].map (·.dynAssocArgKeys)) = ([ra1].map (·.dynAssocArgKeys)) := by simp [hdak_a]
-          have hm7 : ([ra2].map (·.dynAssocValKeys)) = ([ra1].map (·.dynAssocValKeys)) := by simp [hdvk_a]
-          have hm8 : ([ra2].map (·.nominalKey)) = ([ra1].map (·.nominalKey)) := by simp [hnk_a]
-          have hm9 : ([ra2].map ResolvedTy.rawMarkersOpt) = ([ra1].map ResolvedTy.rawMarkersOpt) := by simp [hrm]
-          rw [hm1, hm2, hm3, hm4, hm5, hm6, hm7, hm8, hm9]
-          cases hlook : bundle.oracle.lookup? optDeclId ([ra1].map (·.ty)) [] ([ra1].map (·.pointee)) [] ([ra1].map (·.isPointeeOnly))
-              (normNicheTrees ([ra1].map (·.nicheTree))) (normDynAssocs ([ra1].map (·.dynAssocs)))
-              (normDynAssocArgKeysList ([ra1].map (·.dynAssocArgKeys))) ([ra1].map (·.dynAssocValKeys)) ([ra1].map (·.nominalKey))
-              (normRawMarkers ([ra1].map ResolvedTy.rawMarkersOpt)) with
-          | none =>
-            rw [hlook] at hrest3; dsimp only at hrest3
-            split at hrest3
-            · simp [Except.bind, throw, throwThe, MonadExceptOf.throw] at hrest3
-            · have hrest3' := sc_forIn_punit_throw_ok (fun tr u => by
-                cases tr <;> simp [Pure.pure, Except.pure, Except.bind, throw, throwThe, MonadExceptOf.throw]) hrest3
-              try dsimp only at hrest3'
-              have hrest3'' := sc_forIn_punit_throw_ok (fun fid u => by
-                cases hfa : MiniRust.Poly.resolvePoly? X86_64 bundle { tyArgs := [ra1], constArgs := [], traitArgs := [] } fid false fuel' false false <;>
-                  simp [Pure.pure, Except.pure]
-                split <;> (simp [Except.bind, throw, throwThe, MonadExceptOf.throw]; try exact not_or.mp ‹_›)) hrest3'
-              try dsimp only at hrest3''
-              split at hrest3'' <;> simp [Except.bind, throw, throwThe, MonadExceptOf.throw] at hrest3''
-          | some entry =>
-            rw [hlook] at hrest3; dsimp only at hrest3 ⊢
-            by_cases hpo : (entry.pointeeOnly && !allowPo) = true
-            · simp [hpo, Except.bind, throw, throwThe, MonadExceptOf.throw] at hrest3
-            · simp only [hpo, Bool.false_eq_true, ↓reduceIte] at hrest3 ⊢
-              cases hpi : entry.pointeeInfo with
-              | none => simp [hpi, throw, throwThe, MonadExceptOf.throw] at hrest3
-              | some pi =>
-                rw [hpi] at hrest3; dsimp only [Pure.pure, Except.pure] at hrest3 ⊢
-                simp only [sc_except_bind_ok_val, sc_forIn_list_except_ok_yield,
-                  Bool.not_false, ↓reduceIte, List.zipIdx_cons, List.zipIdx_nil, List.any_cons, List.any_nil,
-                  List.head?_cons, Bool.or_false, hcs_a] at hrest3 ⊢
-                cases hnst : nst1 <;>
-                  simp only [hnst, Bool.not_false, Bool.not_true, ↓reduceIte, Bool.false_eq_true] at hrest3
-                · change Except.ok _ = Except.ok r1 at hrest3; cases hrest3
-                  exact ⟨_, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩
-                · cases hpo2 : entry.pointeeOnly <;>
-                    simp only [hpo2, ↓reduceIte, Bool.false_eq_true] at hrest3
-                  · cases hbc : ((bundle.hasPointeeOnly && bundle.pointeeOnlyClosure.contains optDeclId) ||
-                        (adtUsesTypeVarByValue bundle adt 0 (includeZeroArray := true) &&
-                          (ra1.isPointeeOnly || (ra1.poTree != PointeeOnlyTree.plain)))) <;>
-                      simp only [hbc, ↓reduceIte, Bool.false_eq_true] at hrest3
-                    · change Except.ok _ = Except.ok r1 at hrest3; cases hrest3
-                      exact ⟨_, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩
-                    · split at hrest3 <;> (try simp only [sc_except_bind_ok_val] at hrest3)
-                      all_goals
-                        change Except.ok _ = Except.ok r1 at hrest3; cases hrest3
-                        exact ⟨_, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩
-                  · change Except.ok _ = Except.ok r1 at hrest3; cases hrest3
-                    exact ⟨_, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩
+      exact resolvePoly?_swap_false_false_opt1 (by rw [getPolyTy?_eq_of_eq hpoly]; rfl) ih
+        (fun argPo nstArg ra1 hra1 => resolvePoly?_swap_tv0_trees hpoly henv argPo fuel' nstArg false ra1 hra1) h
     · -- 8: refMutOptTv0Id = .Ref .Mutable 7
-      have hgp : getPolyTy? bundle 8 = .ok (.Ref .Mutable 7) := by
-        rw [getPolyTy?_eq_of_eq hpoly]; rfl
-      unfold MiniRust.Poly.resolvePoly? at h ⊢; rw [hgp] at h ⊢; dsimp only [bind] at h ⊢
-      rw [sc_except_bind_ok_val] at h ⊢; dsimp only at h ⊢
-      obtain ⟨rPt1, hpt1, hrest1⟩ := sc_except_match_ok h
-      obtain ⟨rPt2, hpt2, hcore⟩ := ih env1 env2 7 true false false rPt1 henv hpt1
-      rw [hpt2]; try dsimp only [bind]
-      rw [sc_except_bind_ok_val]
-      rcases hcore with ⟨_, hpt_eq, _, hcs_eq, _, _, _, hnk_eq, _, _⟩
-      rw [hpt_eq, hcs_eq, hnk_eq]
-      obtain ⟨rSc, hsc, hret⟩ := sc_except_match_ok hrest1
-      rw [hsc]; try dsimp only [bind] at hret ⊢
-      rw [sc_except_bind_ok_val]
-      change Except.ok _ = Except.ok r1 at hret; cases hret
-      exact ⟨_, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩
+      exact resolvePoly?_swap_false_false_refMut (by rw [getPolyTy?_eq_of_eq hpoly]; rfl)
+        (fun rPt1 => ih env1 env2 7 true false false rPt1 henv) h
     · -- 9: optU32Id = .Adt optDeclId [u32Id] [] []
-      have hgp : getPolyTy? bundle 9 = .ok (.Adt optDeclId [3] [] []) := by
-        rw [getPolyTy?_eq_of_eq hpoly]; rfl
-      unfold MiniRust.Poly.resolvePoly? at h ⊢; rw [hgp] at h ⊢
-      dsimp only [bind] at h ⊢
-      rw [sc_except_bind_ok_val] at h ⊢; try dsimp only at h ⊢
-      cases hadt : findAdt? bundle optDeclId with
-      | error _ => simp [hadt, Except.bind] at h
-      | ok adt =>
-        rw [hadt] at h; try dsimp only [bind] at h ⊢
-        rw [sc_except_bind_ok_val] at h ⊢; try dsimp only at h ⊢
-        obtain ⟨rTys1, hforT1, hrest1⟩ := sc_except_match_ok h
-        obtain ⟨ra1, hra1, hr1⟩ := sc_forIn_single_ok (fun err => by
-          split
-          · split
-            · rename_i boxErr _
-              exact ⟨boxErr, by simp [Except.bind, throw, throwThe, MonadExceptOf.throw]⟩
-            · exact ⟨err, by simp [Except.bind, throw, throwThe, MonadExceptOf.throw]⟩
-          · exact ⟨err, rfl⟩) hforT1
-        subst hr1
-        obtain ⟨mConsts1, hforC1, hrest2⟩ := sc_except_match_ok hrest1
-        have hmc1 : mConsts1 = [] := by
-          simp only [List.forIn_nil, Pure.pure, Except.pure, Except.ok.injEq] at hforC1; exact hforC1.symm
-        subst hmc1
-        obtain ⟨rTr1, hforTr1, hrest3⟩ := sc_except_match_ok hrest2
-        have htr1 : rTr1 = [] := by
-          simp only [List.forIn_nil, Pure.pure, Except.pure, Except.ok.injEq] at hforTr1; exact hforTr1.symm
-        subst htr1
-        have hra2 := resolvePoly?_swap_u32_trees hpoly env1 env2 _ fuel' _ false ra1 hra1
-        refine sc_forIn_single_apply (nst2 := false) hra2 ?_
-        simp only [List.forIn_nil, Pure.pure, Except.pure]
-        rw [sc_except_bind_ok_val, sc_except_bind_ok_val]
-        cases hk : adt.kind with
-        | Alias inner =>
-          rw [hk] at hrest3; dsimp only at hrest3 ⊢
-          exact ih { tyArgs := [ra1], constArgs := [], traitArgs := [] }
-            { tyArgs := [ra1], constArgs := [], traitArgs := [] }
-            inner allowPo nst1 nnt1 r1 (sc_envEq_refl _) hrest3
-        | Struct _ | Union _ | Enum _ | Opaque =>
-          rw [hk] at hrest3; dsimp only at hrest3 ⊢
-          cases hlook : bundle.oracle.lookup? optDeclId ([ra1].map (·.ty)) [] ([ra1].map (·.pointee)) [] ([ra1].map (·.isPointeeOnly))
-              (normNicheTrees ([ra1].map (·.nicheTree))) (normDynAssocs ([ra1].map (·.dynAssocs)))
-              (normDynAssocArgKeysList ([ra1].map (·.dynAssocArgKeys))) ([ra1].map (·.dynAssocValKeys)) ([ra1].map (·.nominalKey))
-              (normRawMarkers ([ra1].map ResolvedTy.rawMarkersOpt)) with
-          | none =>
-            rw [hlook] at hrest3; dsimp only at hrest3
-            split at hrest3
-            · simp [Except.bind, throw, throwThe, MonadExceptOf.throw] at hrest3
-            · have hrest3' := sc_forIn_punit_throw_ok (fun tr u => by
-                cases tr <;> simp [Pure.pure, Except.pure, Except.bind, throw, throwThe, MonadExceptOf.throw]) hrest3
-              try dsimp only at hrest3'
-              have hrest3'' := sc_forIn_punit_throw_ok (fun fid u => by
-                cases hfa : MiniRust.Poly.resolvePoly? X86_64 bundle { tyArgs := [ra1], constArgs := [], traitArgs := [] } fid false fuel' false false <;>
-                  simp [Pure.pure, Except.pure]
-                split <;> (simp [Except.bind, throw, throwThe, MonadExceptOf.throw]; try exact not_or.mp ‹_›)) hrest3'
-              try dsimp only at hrest3''
-              split at hrest3'' <;> simp [Except.bind, throw, throwThe, MonadExceptOf.throw] at hrest3''
-          | some entry =>
-            rw [hlook] at hrest3; dsimp only at hrest3 ⊢
-            by_cases hpo : (entry.pointeeOnly && !allowPo) = true
-            · simp [hpo, Except.bind, throw, throwThe, MonadExceptOf.throw] at hrest3
-            · simp only [hpo, Bool.false_eq_true, ↓reduceIte] at hrest3 ⊢
-              cases hpi : entry.pointeeInfo with
-              | none => simp [hpi, throw, throwThe, MonadExceptOf.throw] at hrest3
-              | some pi =>
-                rw [hpi] at hrest3; dsimp only [Pure.pure, Except.pure] at hrest3 ⊢
-                simp only [sc_except_bind_ok_val, sc_forIn_list_except_ok_yield,
-                  Bool.not_false, ↓reduceIte, List.zipIdx_cons, List.zipIdx_nil, List.any_cons, List.any_nil,
-                  List.head?_cons, Bool.or_false] at hrest3 ⊢
-                cases hnst : nst1 <;>
-                  simp only [hnst, Bool.not_false, Bool.not_true, ↓reduceIte, Bool.false_eq_true] at hrest3
-                · change Except.ok _ = Except.ok r1 at hrest3; cases hrest3
-                  exact ⟨_, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩
-                · cases hpo2 : entry.pointeeOnly <;>
-                    simp only [hpo2, ↓reduceIte, Bool.false_eq_true] at hrest3
-                  · cases hbc : ((bundle.hasPointeeOnly && bundle.pointeeOnlyClosure.contains optDeclId) ||
-                        (adtUsesTypeVarByValue bundle adt 0 (includeZeroArray := true) &&
-                          (ra1.isPointeeOnly || (ra1.poTree != PointeeOnlyTree.plain)))) <;>
-                      simp only [hbc, ↓reduceIte, Bool.false_eq_true] at hrest3
-                    · change Except.ok _ = Except.ok r1 at hrest3; cases hrest3
-                      exact ⟨_, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩
-                    · split at hrest3 <;> (try simp only [sc_except_bind_ok_val] at hrest3)
-                      all_goals
-                        change Except.ok _ = Except.ok r1 at hrest3; cases hrest3
-                        exact ⟨_, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩
-                  · change Except.ok _ = Except.ok r1 at hrest3; cases hrest3
-                    exact ⟨_, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩
+      exact resolvePoly?_swap_false_false_opt1 (by rw [getPolyTy?_eq_of_eq hpoly]; rfl) ih
+        (fun argPo nstArg ra1 hra1 =>
+          ⟨ra1, resolvePoly?_swap_u32_trees hpoly env1 env2 argPo fuel' nstArg false ra1 hra1,
+            ⟨rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩, rfl⟩) h
     · -- 10: refMutOptU32Id = .Ref .Mutable 9
-      have hgp : getPolyTy? bundle 10 = .ok (.Ref .Mutable 9) := by
-        rw [getPolyTy?_eq_of_eq hpoly]; rfl
-      unfold MiniRust.Poly.resolvePoly? at h ⊢; rw [hgp] at h ⊢; dsimp only [bind] at h ⊢
-      rw [sc_except_bind_ok_val] at h ⊢; dsimp only at h ⊢
-      obtain ⟨rPt1, hpt1, hrest1⟩ := sc_except_match_ok h
-      obtain ⟨rPt2, hpt2, hcore⟩ := ih env1 env2 9 true false false rPt1 henv hpt1
-      rw [hpt2]; try dsimp only [bind]
-      rw [sc_except_bind_ok_val]
-      rcases hcore with ⟨_, hpt_eq, _, hcs_eq, _, _, _, hnk_eq, _, _⟩
-      rw [hpt_eq, hcs_eq, hnk_eq]
-      obtain ⟨rSc, hsc, hret⟩ := sc_except_match_ok hrest1
-      rw [hsc]; try dsimp only [bind] at hret ⊢
-      rw [sc_except_bind_ok_val]
-      change Except.ok _ = Except.ok r1 at hret; cases hret
-      exact ⟨_, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩
+      exact resolvePoly?_swap_false_false_refMut (by rw [getPolyTy?_eq_of_eq hpoly]; rfl)
+        (fun rPt1 => ih env1 env2 9 true false false rPt1 henv) h
     · -- n + 11: out of bounds
       unfold MiniRust.Poly.resolvePoly? at h
       rw [hget_none n] at h

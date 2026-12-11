@@ -106,7 +106,9 @@ private theorem main_loanMutTok_unpack_live
     (κ : InstCtx X86_64 GF pc sem) (γt : LLBCThreadId)
     (p : MrPlace) (ℓ : Loan) (pty : PolyTyId) (v : LLBCVal) {rty : ResolvedTy}
     (hres : κ.resolvePoly? pty false 64 = .ok rty)
-    (hno : v.hasOuterLoan = false) (hbot : v.hasNoBot = true) (huc : v.hasNoOuterUnsafeCell = true) :
+    (hsized : rty.pointee.layout.isSized = true)
+    (hno : v.hasOuterLoan = false) (hbot : v.hasNoBot = true) (huc : v.hasNoOuterUnsafeCell = true)
+    (hadt_v : rty.pointee.freeze = true ∨ v.hasNoOuterAdt = true) :
     (ℓ ↦addr p) -∗
     (ℓ ↦mut[κ, γt, pty] v) -∗
       ∃ mv : MrValue, live_place_pts X86_64 pc.env p (.own 1) mv rty.ty := by
@@ -115,7 +117,7 @@ private theorem main_loanMutTok_unpack_live
   icases Htok with ⟨%p', #Haddr', Hplace⟩
   icases loanAddrTok_agree_wand (GF := GF) $$ Haddr Haddr' with %hp_eq
   subst hp_eq
-  icases (ownValPlace_iff_ownVal hFuel hSemWf κ hres γt p v hno hbot huc).mp $$ Hplace with
+  icases (ownValPlace_iff_ownVal hFuel hSemWf κ hres hsized γt p v hno hbot huc hadt_v).mp $$ Hplace with
     ⟨%mv, Hpts, _, _⟩
   iexists mv
   iexact Hpts
@@ -144,15 +146,17 @@ private theorem main_val_unit_facts
   refine ⟨?_, ?_, ?_⟩
   · rw [hunit_ty]
     exact swap_val_valid_unit pc.env
-  · unfold concretizesPoly concretizesApp
+  · unfold concretizesPoly concretizesApp concretizesPolyApp
+    simp only [TyApp.polyWith_true]
     dsimp only [TyApp.ofPoly] at hres_app ⊢
     rw [hres_app, hrl, htrs, hgp_unit]
-    ipureintro; exact ⟨rfl, rfl⟩
+    ipureintro; exact ⟨trivial, trivial⟩
   · rw [evalTyAppPreds_ownNoAddr]
-    unfold evalOwnNoAddr
+    unfold evalOwnNoAddr evalOwnNoAddrPoly
+    simp only [TyApp.polyWith_true]
     dsimp only [TyApp.ofPoly] at hres_app ⊢
     rw [hres_app, hrl, htrs, hgp_unit]
-    ipureintro; rfl
+    ipureintro; trivial
 
 omit [OutputGS GF] [ThreadStatusGS GF] [ParLockGS GF] in
 /-- Helper: `val_valid`, `concretizesPoly`, and `ownNoAddr` for `Pair` (`pairId`) over ANY
@@ -213,7 +217,8 @@ private theorem main_val_pair_facts
   have hc_u32 : ∀ {x : Int}, scU32Int.canRepresent x = true →
       ⊢@{IProp GF} concretizesApp κ0 (.poly u32Id [] [] []) (.int x) (.Int x) 64 := by
     intro x hx
-    unfold concretizesApp
+    unfold concretizesApp concretizesPolyApp
+    simp only [TyApp.polyWith_true]
     rw [hres_u32_app, hrl_nil, htrs_nil, hgp_u32]
     iexists x
     ipureintro
@@ -221,7 +226,8 @@ private theorem main_val_pair_facts
   have hna_u32 : ∀ {x : Int}, scU32Int.canRepresent x = true →
       ⊢@{IProp GF} evalOwnNoAddr κ0 (evalTyAppPreds κ0) (.poly u32Id [] [] []) γt (.int x) 64 := by
     intro x hx
-    unfold evalOwnNoAddr
+    unfold evalOwnNoAddr evalOwnNoAddrPoly
+    simp only [TyApp.polyWith_true]
     rw [hres_u32_app, hrl_nil, htrs_nil, hgp_u32]
     iexists x; ipureintro; exact ⟨rfl, hx⟩
   have hsem_pair : (SemCtx.empty (T := X86_64) (GF := GF) (pc := pc)).adtEnv pairDeclId = none := rfl
@@ -230,13 +236,14 @@ private theorem main_val_pair_facts
   have hrc_loc : resolveConstsAndTraitsLocal X86_64 pc.bundle { tyArgs := [], constArgs := [], traitArgs := [] } [] [] =
       Except.ok ([], []) := rfl
   refine ⟨hvv, ?_, ?_⟩
-  · unfold concretizesPoly concretizesApp
+  · unfold concretizesPoly concretizesApp concretizesPolyApp
+    simp only [TyApp.polyWith_true]
     dsimp only [TyApp.ofPoly] at hres_pair_app ⊢
     rw [hres_pair_app, hrl, htrs, hgp_pair]
     rw [harg_nil, hc_nil, htr_nil]
     dsimp only [List.range_zero, List.map_nil]
     rw [hadt_pair, hrc_nil]
-    simp only [hsem_pair, pairAdtDecl, Bool.false_eq_true, ↓reduceIte, List.map_nil]
+    simp only [hsem_pair, pairAdtDecl, Bool.or_self, Bool.false_eq_true, ↓reduceIte]
     rw [hpair_ty]
     rcases sizedFields with _ | ⟨⟨o0, t0⟩, _ | ⟨⟨o1, t1⟩, _ | _⟩⟩
     · simp at hlen2
@@ -254,13 +261,14 @@ private theorem main_val_pair_facts
       · rw [← hpair_ty]; exact hvv
     · simp at hlen2
   · rw [evalTyAppPreds_ownNoAddr]
-    unfold evalOwnNoAddr
+    unfold evalOwnNoAddr evalOwnNoAddrPoly
+    simp only [TyApp.polyWith_true]
     dsimp only [TyApp.ofPoly] at hres_pair_app ⊢
     rw [hres_pair_app, hrl, htrs, hgp_pair]
     rw [harg_nil, hc_nil, htr_nil]
     dsimp only [List.range_zero, List.map_nil]
     rw [hadt_pair, hrc_loc]
-    simp only [hsem_pair, pairAdtDecl, Bool.false_eq_true, ↓reduceIte, List.map_nil]
+    simp only [hsem_pair, pairAdtDecl, Bool.or_self, Bool.false_eq_true, ↓reduceIte]
     rw [hpair_ty]
     rcases sizedFields with _ | ⟨⟨o0, t0⟩, _ | ⟨⟨o1, t1⟩, _ | _⟩⟩
     · simp at hlen2
@@ -275,36 +283,98 @@ private theorem main_val_pair_facts
       exact @BIBase.Entails.rfl (IProp GF) _ _
     · simp at hlen2
 
+private theorem adeq_err_ne_ok {α : Type} {β : Prop} {e : String} {r : α}
+    (h : (Except.error e : Except String α) = Except.ok r) : β :=
+  nomatch h
+
+private theorem adeq_if_throw_ok {α : Type} {c : Bool} {msg : String}
+    {k : Except String α} {r : α}
+    (h : (if c = true then
+            match (throw msg : Except String Unit) with
+            | Except.error err => Except.error err | Except.ok _ => k
+          else k) = Except.ok r) :
+    c = false ∧ k = Except.ok r := by
+  cases c with
+  | true =>
+    dsimp only [↓reduceIte, throw, throwThe, MonadExceptOf.throw] at h
+    exact adeq_err_ne_ok h
+  | false => exact ⟨rfl, h⟩
+
 /-- Symbolic-fuel congruence for 1-arg non-alias `.Adt` `resolvePoly?` calls (avoids
     literal-`64` kernel reduction inside `MiniRust.Poly.resolvePoly?`). -/
 private theorem resolvePoly?_adt_one_congr
     (bundle : PolyBundle) (env1 env2 : MonoEnv)
     {id1 id2 : PolyTyId} {declId : Nat} {tArg1 tArg2 : PolyTyId} {adt : PolyAdtDecl}
-    (allowPo : Bool) (fuel' : Nat)
+    (allowPo : Bool) (fuel' : Nat) (needSelfTrees needNicheTree : Bool)
+    {rArg rRes : ResolvedTy}
     (hgp1 : getPolyTy? bundle id1 = .ok (.Adt declId [tArg1] [] []))
     (hgp2 : getPolyTy? bundle id2 = .ok (.Adt declId [tArg2] [] []))
     (hadt : findAdt? bundle declId = .ok adt)
     (hnotAlias : ∀ inner, adt.kind ≠ .Alias inner)
-    (hrEq : MiniRust.Poly.resolvePoly? X86_64 bundle env1 tArg1
-        (allowPo || !adtUsesTypeVarByValue bundle adt 0) fuel' =
-      MiniRust.Poly.resolvePoly? X86_64 bundle env2 tArg2
-        (allowPo || !adtUsesTypeVarByValue bundle adt 0) fuel') :
-    MiniRust.Poly.resolvePoly? X86_64 bundle env1 id1 allowPo (fuel' + 1) =
-      MiniRust.Poly.resolvePoly? X86_64 bundle env2 id2 allowPo (fuel' + 1) := by
-  unfold MiniRust.Poly.resolvePoly?
-  rw [hgp1, hgp2]
-  dsimp only [bind, Except.bind]
-  rw [hadt]
-  simp only [List.zipIdx_cons, List.zipIdx_nil, List.forIn_cons, List.forIn_nil]
-  dsimp only [bind, Except.bind, Pure.pure, Except.pure]
-  rw [hrEq]
+    (hr1 : MiniRust.Poly.resolvePoly? X86_64 bundle env1 tArg1
+        (allowPo || !adtUsesTypeVarByValue bundle adt 0) fuel'
+        (needSelfTrees && bundle.hasPointeeOnly && adtUsesTypeVarByValue bundle adt 0 64 true) true = .ok rArg)
+    (hr2 : MiniRust.Poly.resolvePoly? X86_64 bundle env2 tArg2
+        (allowPo || !adtUsesTypeVarByValue bundle adt 0) fuel'
+        (needSelfTrees && bundle.hasPointeeOnly && adtUsesTypeVarByValue bundle adt 0 64 true) true = .ok rArg)
+    (hres2 : MiniRust.Poly.resolvePoly? X86_64 bundle env2 id2 allowPo (fuel' + 1) needSelfTrees needNicheTree = .ok rRes) :
+    MiniRust.Poly.resolvePoly? X86_64 bundle env1 id1 allowPo (fuel' + 1) needSelfTrees needNicheTree = .ok rRes := by
+  unfold MiniRust.Poly.resolvePoly? at hres2 ⊢
+  rw [hgp1]
+  rw [hgp2] at hres2
+  dsimp only [bind, Except.bind] at hres2 ⊢
+  rw [hadt] at hres2 ⊢
+  simp only [List.zipIdx_cons, List.zipIdx_nil, List.forIn_cons, List.forIn_nil] at hres2 ⊢
+  dsimp only [bind, Except.bind, Pure.pure, Except.pure] at hres2 ⊢
+  rw [hr1]
+  rw [hr2] at hres2
+  cases hkind : adt.kind with
+  | Alias inner => exact absurd hkind (hnotAlias inner)
+  | Struct _ | Enum _ | Union _ | Opaque =>
+    rw [hkind] at hres2
+    dsimp only [bind, Except.bind] at hres2 ⊢
+    obtain ⟨hunp, hres2⟩ := adeq_if_throw_ok hres2
+    rw [hunp]; simp only [Bool.false_eq_true, ↓reduceIte]
+    cases hlook : bundle.oracle.lookup? declId (List.map (fun x => x.ty) ([] ++ [rArg])) []
+        (List.map (fun x => x.pointee) ([] ++ [rArg])) [] (List.map (fun x => x.isPointeeOnly) ([] ++ [rArg]))
+        (normNicheTrees (List.map (fun x => x.nicheTree) ([] ++ [rArg])))
+        (normDynAssocs (List.map (fun x => x.dynAssocs) ([] ++ [rArg])))
+        (normDynAssocArgKeysList (List.map (fun x => x.dynAssocArgKeys) ([] ++ [rArg])))
+        (List.map (fun x => x.dynAssocValKeys) ([] ++ [rArg])) (List.map (fun x => x.nominalKey) ([] ++ [rArg]))
+        (normRawMarkers (List.map ResolvedTy.rawMarkersOpt ([] ++ [rArg]))) with
+    | some entry =>
+      rw [hlook] at hres2
+      exact hres2
+    | none =>
+      rw [hlook] at hres2
+      dsimp only [bind, Except.bind] at hres2
+      obtain ⟨_, hres2⟩ := adeq_if_throw_ok hres2
+      dsimp only [forIn, forIn', List.forIn', List.forIn'.loop,
+        Pure.pure, Except.pure, throw, throwThe, MonadExceptOf.throw] at hres2
+      by_cases hf61 : fuel' ≥ 61
+      · simp only [hf61, ↓reduceIte] at hres2
+        split at hres2 <;> first | exact adeq_err_ne_ok hres2 | (split at hres2 <;> exact adeq_err_ne_ok hres2)
+      · simp only [hf61, ↓reduceIte] at hres2
+        split at hres2 <;> exact adeq_err_ne_ok hres2
 
-/-- Symbolic-fuel `u32Id` resolution independence from `allowPointeeOnly` and `fuel`. -/
+/-- Symbolic-fuel `u32Id` resolution independence from `allowPointeeOnly`, `fuel`, and tree flags. -/
 private theorem resolvePoly?_u32_any_fuel
     (bundle : PolyBundle) (env : MonoEnv) (allowPo1 allowPo2 : Bool) (fuel1 fuel2 : Nat)
+    (nst1 nnt1 nst2 nnt2 : Bool := true)
     (hgp : getPolyTy? bundle u32Id = .ok (.Int scU32Int)) :
-    MiniRust.Poly.resolvePoly? X86_64 bundle env u32Id allowPo1 (fuel1 + 1) =
-      MiniRust.Poly.resolvePoly? X86_64 bundle env u32Id allowPo2 (fuel2 + 1) := by
+    MiniRust.Poly.resolvePoly? X86_64 bundle env u32Id allowPo1 (fuel1 + 1) nst1 nnt1 =
+      MiniRust.Poly.resolvePoly? X86_64 bundle env u32Id allowPo2 (fuel2 + 1) nst2 nnt2 := by
+  unfold MiniRust.Poly.resolvePoly?
+  rw [hgp]
+  rfl
+
+/-- Symbolic-fuel `u32Id` resolution independence from `env`, `allowPointeeOnly`, `fuel`, and tree flags. -/
+private theorem resolvePoly?_u32_any_env
+    (bundle : PolyBundle) (env1 env2 : MonoEnv) (allowPo1 allowPo2 : Bool) (fuel1 fuel2 : Nat)
+    (nst1 nnt1 nst2 nnt2 : Bool := true)
+    (hgp : getPolyTy? bundle u32Id = .ok (.Int scU32Int)) :
+    MiniRust.Poly.resolvePoly? X86_64 bundle env1 u32Id allowPo1 (fuel1 + 1) nst1 nnt1 =
+      MiniRust.Poly.resolvePoly? X86_64 bundle env2 u32Id allowPo2 (fuel2 + 1) nst2 nnt2 := by
   unfold MiniRust.Poly.resolvePoly?
   rw [hgp]
   rfl
@@ -312,28 +382,36 @@ private theorem resolvePoly?_u32_any_fuel
 /-- Symbolic-fuel `tv0Id` resolution when `tyArgs = [r_u32]` and `r_u32.isPointeeOnly = false`. -/
 private theorem resolvePoly?_tv0_any_fuel
     (bundle : PolyBundle) (r_u32 : ResolvedTy) (hpo : r_u32.isPointeeOnly = false)
-    (allowPo : Bool) (fuel : Nat)
+    (hnt : r_u32.nicheTree = .none) (hpt : r_u32.poTree = .plain)
+    (allowPo : Bool) (fuel : Nat) (nst nnt : Bool := true)
     (hgp : getPolyTy? bundle tv0Id = .ok (.TypeVar 0 0)) :
     MiniRust.Poly.resolvePoly? X86_64 bundle { tyArgs := [r_u32], constArgs := [], traitArgs := [] }
-        tv0Id allowPo (fuel + 1) = .ok r_u32 := by
+        tv0Id allowPo (fuel + 1) nst nnt = .ok r_u32 := by
   unfold MiniRust.Poly.resolvePoly?
   rw [hgp]
   dsimp only [bind, Except.bind, Pure.pure, Except.pure]
-  cases allowPo <;> simp [hpo]
+  rcases r_u32
+  simp only at hpo hnt hpt ⊢
+  subst hnt hpt
+  cases allowPo <;> cases nst <;> cases nnt <;> simp [hpo]
 
 /-- Symbolic-fuel oracle lookup extraction for 1-arg non-alias `.Adt` `resolvePoly?`. -/
 private theorem resolvePoly?_adt_one_lookup
     (bundle : PolyBundle) (env : MonoEnv)
     {id : PolyTyId} {declId : Nat} {tArg : PolyTyId} {adt : PolyAdtDecl}
-    {rArg r : ResolvedTy} (fuel' : Nat)
+    {rArg r : ResolvedTy} (fuel' : Nat) (nst nnt : Bool := true)
     (hgp : getPolyTy? bundle id = .ok (.Adt declId [tArg] [] []))
     (hadt : findAdt? bundle declId = .ok adt)
     (hnotAlias : ∀ inner, adt.kind ≠ .Alias inner)
     (hrArg : MiniRust.Poly.resolvePoly? X86_64 bundle env tArg
-      (false || !adtUsesTypeVarByValue bundle adt 0) fuel' = .ok rArg)
-    (hres : MiniRust.Poly.resolvePoly? X86_64 bundle env id false (fuel' + 1) = .ok r) :
+      (false || !adtUsesTypeVarByValue bundle adt 0) fuel'
+      (nst && bundle.hasPointeeOnly && adtUsesTypeVarByValue bundle adt 0 64 true) true = .ok rArg)
+    (hres : MiniRust.Poly.resolvePoly? X86_64 bundle env id false (fuel' + 1) nst nnt = .ok r) :
     ∃ entry,
-      bundle.oracle.lookup? declId [rArg.ty] [] [rArg.pointee] [] [rArg.isPointeeOnly] = some entry ∧
+      bundle.oracle.lookup? declId [rArg.ty] [] [rArg.pointee] [] [rArg.isPointeeOnly]
+        (normNicheTrees [rArg.nicheTree]) (normDynAssocs [rArg.dynAssocs])
+        (normDynAssocArgKeysList [rArg.dynAssocArgKeys]) [rArg.dynAssocValKeys]
+        [rArg.nominalKey] (normRawMarkers [rArg.rawMarkersOpt]) = some entry ∧
         entry.pointeeOnly = false ∧ entry.monoTy = r.ty ∧
         entry.pointeeInfo = some r.pointee ∧ r.isPointeeOnly = false := by
   have h0 := hres
@@ -348,11 +426,24 @@ private theorem resolvePoly?_adt_one_lookup
   cases hkind : adt.kind with
   | Alias inner => exact absurd hkind (hnotAlias inner)
   | Struct _ | Enum _ | Union _ | Opaque =>
-    cases hlook : bundle.oracle.lookup? declId [rArg.ty] [] [rArg.pointee] [] [rArg.isPointeeOnly] with
+    rw [hkind] at h0
+    dsimp only [bind, Except.bind] at h0
+    obtain ⟨_, h0⟩ := adeq_if_throw_ok h0
+    cases hlook : bundle.oracle.lookup? declId [rArg.ty] [] [rArg.pointee] [] [rArg.isPointeeOnly]
+        (normNicheTrees [rArg.nicheTree]) (normDynAssocs [rArg.dynAssocs])
+        (normDynAssocArgKeysList [rArg.dynAssocArgKeys]) [rArg.dynAssocValKeys]
+        [rArg.nominalKey] (normRawMarkers [rArg.rawMarkersOpt]) with
     | none =>
       rw [hlook] at h0
-      dsimp only at h0
-      split at h0 <;> simp at h0
+      dsimp only [bind, Except.bind] at h0
+      obtain ⟨_, h0⟩ := adeq_if_throw_ok h0
+      dsimp only [forIn, forIn', List.forIn', List.forIn'.loop,
+        Pure.pure, Except.pure, throw, throwThe, MonadExceptOf.throw] at h0
+      by_cases hf61 : fuel' ≥ 61
+      · simp only [hf61, ↓reduceIte] at h0
+        split at h0 <;> first | exact adeq_err_ne_ok h0 | (split at h0 <;> exact adeq_err_ne_ok h0)
+      · simp only [hf61, ↓reduceIte] at h0
+        split at h0 <;> exact adeq_err_ne_ok h0
     | some entry =>
       rw [hlook] at h0
       dsimp only at h0
@@ -363,28 +454,47 @@ private theorem resolvePoly?_adt_one_lookup
         cases hpi : entry.pointeeInfo with
         | none => simp [hpi, throw, throwThe, MonadExceptOf.throw] at h0
         | some pi =>
-          simp only [hpi, Except.ok.injEq] at h0
-          refine ⟨entry, rfl, hpo, ?_, ?_, ?_⟩
-          · rw [← h0]
-          · rw [← h0, hpi]
-          · rw [← h0]
+          rw [hpi] at h0
+          dsimp only [List.head?] at h0
+          refine ⟨entry, rfl, hpo, ?_⟩
+          cases hnst : nst
+          · simp only [hnst, Bool.not_false, ↓reduceIte] at h0
+            injection h0 with hr; rw [← hr]; exact ⟨rfl, hpi, rfl⟩
+          · simp only [hnst, Bool.not_true, Bool.false_eq_true, ↓reduceIte] at h0
+            split at h0
+            · split at h0
+              · injection h0 with hr; rw [← hr]; exact ⟨rfl, hpi, rfl⟩
+              · all_goals
+                  try dsimp only at h0
+                  try split at h0
+                  all_goals (cases h0 <;> exact ⟨rfl, hpi, rfl⟩)
+            · injection h0 with hr; rw [← hr]; exact ⟨rfl, hpi, rfl⟩
 
 /-- Reverse of `resolvePoly?_adt_one_lookup`: re-evaluate a 1-arg non-alias `.Adt` at any fuel `fuel' + 1`. -/
 private theorem resolvePoly?_adt_one_of_lookup
     (bundle : PolyBundle) (env : MonoEnv)
     {id : PolyTyId} {declId : Nat} {tArg : PolyTyId} {adt : PolyAdtDecl}
-    {rArg r : ResolvedTy} {entry : OracleEntry} (fuel' : Nat)
+    {rArg : ResolvedTy} {entry : OracleEntry} (fuel' : Nat)
     (hgp : getPolyTy? bundle id = .ok (.Adt declId [tArg] [] []))
     (hadt : findAdt? bundle declId = .ok adt)
     (hnotAlias : ∀ inner, adt.kind ≠ .Alias inner)
     (hrArg : MiniRust.Poly.resolvePoly? X86_64 bundle env tArg
-      (false || !adtUsesTypeVarByValue bundle adt 0) fuel' = .ok rArg)
-    (hlook : bundle.oracle.lookup? declId [rArg.ty] [] [rArg.pointee] [] [rArg.isPointeeOnly] = some entry)
+      (false || !adtUsesTypeVarByValue bundle adt 0) fuel'
+      (false && bundle.hasPointeeOnly && adtUsesTypeVarByValue bundle adt 0 64 true) true = .ok rArg)
+    (hlook : bundle.oracle.lookup? declId [rArg.ty] [] [rArg.pointee] [] [rArg.isPointeeOnly]
+        (normNicheTrees [rArg.nicheTree]) (normDynAssocs [rArg.dynAssocs])
+        (normDynAssocArgKeysList [rArg.dynAssocArgKeys]) [rArg.dynAssocValKeys]
+        [rArg.nominalKey] (normRawMarkers [rArg.rawMarkersOpt]) = some entry)
     (hpo : entry.pointeeOnly = false)
-    (hty : entry.monoTy = r.ty)
-    (hpi : entry.pointeeInfo = some r.pointee)
-    (hrpo : r.isPointeeOnly = false) :
-    MiniRust.Poly.resolvePoly? X86_64 bundle env id false (fuel' + 1) = .ok r := by
+    {pi : PointeeInfo}
+    (hpi : entry.pointeeInfo = some pi)
+    (hunp : Bool.and (Bool.and (!adt.isPhantomPinned) (!adt.isUnsafePinned))
+      (Bool.or (Bool.or (adt.unpinRule == .Unknown) (adt.unsafeUnpinRule == .Unknown))
+        (Bool.and (!(match adt.kind with | .Opaque | .Alias _ => true | _ => false))
+          (adt.freezeRule == .Unknown))) = false := by rfl) :
+    ∃ r : ResolvedTy,
+      MiniRust.Poly.resolvePoly? X86_64 bundle env id false (fuel' + 1) false false = .ok r ∧
+      r.ty = entry.monoTy ∧ r.pointee = pi ∧ r.isPointeeOnly = false := by
   unfold MiniRust.Poly.resolvePoly?
   rw [hgp]
   dsimp only [bind, Except.bind]
@@ -393,15 +503,17 @@ private theorem resolvePoly?_adt_one_of_lookup
   dsimp only [bind, Except.bind, Pure.pure, Except.pure]
   rw [hrArg]
   simp only [List.map_cons, List.map_nil]
+  have hunp' := hunp
   cases hkind : adt.kind with
   | Alias inner => exact absurd hkind (hnotAlias inner)
   | Struct _ | Enum _ | Union _ | Opaque =>
+    rw [hkind] at hunp'
+    dsimp only [bind, Except.bind] at hunp' ⊢
+    rw [hunp']
+    simp only [Bool.false_eq_true, ↓reduceIte]
     rw [hlook]
-    simp only [hpo, Bool.false_and, Bool.false_eq_true, ↓reduceIte, hpi, Except.ok.injEq]
-    rcases r with ⟨ty, pointee, isPo⟩
-    dsimp at hty hpi hrpo
-    subst hty hrpo
-    simp
+    simp only [hpo, Bool.false_and, Bool.false_eq_true, ↓reduceIte, hpi, Bool.not_false]
+    exact ⟨_, rfl, rfl, rfl, rfl⟩
 
 omit [OutputGS GF] [ThreadStatusGS GF] [ParLockGS GF] in
 /-- Helper: `κ_opt.resolvePoly? optTv0Id false 64 = κ0.resolvePoly? optU32Id false 64`
@@ -410,10 +522,11 @@ private theorem main_resolve_opt_eq
     {pc : ProgCtx X86_64} {sem : SemCtx X86_64 GF pc}
     (hpoly : pc.bundle.polyTypes = swapShowcaseBundle.polyTypes)
     (hadts : pc.bundle.adts = swapShowcaseBundle.adts)
-    (κ0 κ_opt : InstCtx X86_64 GF pc sem) (r_u32 : ResolvedTy)
+    (κ0 κ_opt : InstCtx X86_64 GF pc sem) (r_u32 r_opt : ResolvedTy)
     (hres_u32 : κ0.resolvePoly? u32Id false 64 = .ok r_u32)
-    (hmono : κ_opt.monoEnv = { tyArgs := [r_u32], constArgs := [], traitArgs := [] }) :
-    κ_opt.resolvePoly? optTv0Id false 64 = κ0.resolvePoly? optU32Id false 64 := by
+    (hmono : κ_opt.monoEnv = { tyArgs := [r_u32], constArgs := [], traitArgs := [] })
+    (hres_opt : κ0.resolvePoly? optU32Id false 64 = .ok r_opt) :
+    κ_opt.resolvePoly? optTv0Id false 64 = .ok r_opt := by
   have hgp_7 : getPolyTy? pc.bundle optTv0Id = .ok (.Adt optDeclId [0] [] []) := by
     rw [getPolyTy?_eq_of_eq hpoly]; rfl
   have hgp_9 : getPolyTy? pc.bundle optU32Id = .ok (.Adt optDeclId [3] [] []) := by
@@ -424,30 +537,30 @@ private theorem main_resolve_opt_eq
     rw [getPolyTy?_eq_of_eq hpoly]; rfl
   have hgp_3 : getPolyTy? pc.bundle u32Id = .ok (.Int scU32Int) := by
     rw [getPolyTy?_eq_of_eq hpoly]; rfl
-  have hpo_u32 : r_u32.isPointeeOnly = false := by
+  have hpo_u32 : r_u32.isPointeeOnly = false ∧ r_u32.nicheTree = .none ∧ r_u32.poTree = .plain := by
     have h0 := hres_u32
     unfold InstCtx.resolvePoly? at h0
-    rw [resolvePoly?_u32_any_fuel pc.bundle κ0.monoEnv false false 63 0 hgp_3] at h0
+    rw [resolvePoly?_u32_any_fuel pc.bundle κ0.monoEnv false false 63 0 (hgp := hgp_3)] at h0
     unfold MiniRust.Poly.resolvePoly? at h0
     rw [hgp_3] at h0
     dsimp only [bind, Except.bind] at h0
-    injection h0 with hr; rw [← hr]
-  have h_u32_any : ∀ allowPo : Bool,
-      MiniRust.Poly.resolvePoly? X86_64 pc.bundle κ0.monoEnv 3 allowPo 63 = .ok r_u32 := by
-    intro allowPo
+    injection h0 with hr; rw [← hr]; exact ⟨rfl, rfl, rfl⟩
+  have h_u32_any : ∀ allowPo nst nnt : Bool,
+      MiniRust.Poly.resolvePoly? X86_64 pc.bundle κ0.monoEnv 3 allowPo 63 nst nnt = .ok r_u32 := by
+    intro allowPo nst nnt
     have h0 := hres_u32
     unfold InstCtx.resolvePoly? at h0
-    change MiniRust.Poly.resolvePoly? X86_64 pc.bundle κ0.monoEnv u32Id allowPo 63 = .ok r_u32
-    rw [resolvePoly?_u32_any_fuel pc.bundle κ0.monoEnv allowPo false 62 63 hgp_3]
+    change MiniRust.Poly.resolvePoly? X86_64 pc.bundle κ0.monoEnv u32Id allowPo 63 nst nnt = .ok r_u32
+    rw [resolvePoly?_u32_any_fuel pc.bundle κ0.monoEnv allowPo false 62 63 nst nnt true true hgp_3]
     exact h0
-  have h_tv0_any : ∀ allowPo : Bool,
-      MiniRust.Poly.resolvePoly? X86_64 pc.bundle κ_opt.monoEnv 0 allowPo 63 = .ok r_u32 := by
-    intro allowPo
+  have h_tv0_any : ∀ allowPo nst nnt : Bool,
+      MiniRust.Poly.resolvePoly? X86_64 pc.bundle κ_opt.monoEnv 0 allowPo 63 nst nnt = .ok r_u32 := by
+    intro allowPo nst nnt
     rw [hmono]
-    exact resolvePoly?_tv0_any_fuel pc.bundle r_u32 hpo_u32 allowPo 62 hgp_0
+    exact resolvePoly?_tv0_any_fuel pc.bundle r_u32 hpo_u32.1 hpo_u32.2.1 hpo_u32.2.2 allowPo 62 nst nnt hgp_0
   unfold InstCtx.resolvePoly?
-  exact resolvePoly?_adt_one_congr pc.bundle κ_opt.monoEnv κ0.monoEnv false 63 hgp_7 hgp_9
-    hadt_opt (by intro _ h; simp [optAdtDecl] at h) (by rw [h_tv0_any, h_u32_any])
+  exact resolvePoly?_adt_one_congr pc.bundle κ_opt.monoEnv κ0.monoEnv false 63 true true hgp_7 hgp_9
+    hadt_opt (by intro _ h; simp [optAdtDecl] at h) (h_tv0_any _ _ _) (h_u32_any _ _ _) hres_opt
 
 omit [OutputGS GF] [ThreadStatusGS GF] [ParLockGS GF] in
 /-- Exact `rTys := [r_u32]` enum inversion for `MyOption<u32>` (`optU32Id` in `κ0`, or
@@ -466,7 +579,8 @@ private theorem main_opt_enum_inv_rU32
       vmap.get 1 = some var ∧
       var.ty = .Tuple vSized vHead none ∧
       vSized.length = 1 ∧
-      ∃ o0, vSized = [(o0, r_u32.ty)] := by
+      (∃ o0, vSized = [(o0, r_u32.ty)]) ∧
+      r_opt.pointee.layout = .Sized size align := by
   have hgp_opt : getPolyTy? pc.bundle optU32Id = .ok (.Adt optDeclId [3] [] []) := by
     rw [getPolyTy?_eq_of_eq hpoly]; rfl
   have hadt_opt : findAdt? pc.bundle optDeclId = .ok optAdtDecl := by
@@ -475,82 +589,49 @@ private theorem main_opt_enum_inv_rU32
     rw [getPolyTy?_eq_of_eq hpoly]; rfl
   have hgp_3 : getPolyTy? pc.bundle u32Id = .ok (.Int scU32Int) := by
     rw [getPolyTy?_eq_of_eq hpoly]; rfl
-  have hpo_u32 : r_u32.isPointeeOnly = false := by
+  have h_u32_any : ∀ allowPo nst nnt : Bool,
+      MiniRust.Poly.resolvePoly? X86_64 pc.bundle κ0.monoEnv 3 allowPo 63 nst nnt = .ok r_u32 := by
+    intro allowPo nst nnt
     have h0 := hres_u32
     unfold InstCtx.resolvePoly? at h0
-    rw [resolvePoly?_u32_any_fuel pc.bundle κ0.monoEnv false false 63 0 hgp_3] at h0
-    unfold MiniRust.Poly.resolvePoly? at h0
-    rw [hgp_3] at h0; dsimp only [bind, Except.bind] at h0
-    injection h0 with hr; rw [← hr]
-  have h_u32_any : ∀ allowPo : Bool,
-      MiniRust.Poly.resolvePoly? X86_64 pc.bundle κ0.monoEnv 3 allowPo 63 = .ok r_u32 := by
-    intro allowPo
-    have h0 := hres_u32
-    unfold InstCtx.resolvePoly? at h0
-    change MiniRust.Poly.resolvePoly? X86_64 pc.bundle κ0.monoEnv u32Id allowPo 63 = .ok r_u32
-    rw [resolvePoly?_u32_any_fuel pc.bundle κ0.monoEnv allowPo false 62 63 hgp_3]
+    change MiniRust.Poly.resolvePoly? X86_64 pc.bundle κ0.monoEnv u32Id allowPo 63 nst nnt = .ok r_u32
+    rw [resolvePoly?_u32_any_fuel pc.bundle κ0.monoEnv allowPo false 62 63 nst nnt true true hgp_3]
     exact h0
-  obtain ⟨entry, hlook, hpo, htyEq, hpiEq, _⟩ :=
-    resolvePoly?_adt_one_lookup pc.bundle κ0.monoEnv 63 hgp_opt hadt_opt
-      (by intro _ h; simp [optAdtDecl] at h) (h_u32_any _) hres_opt
-  obtain ⟨hmem, hcompat⟩ := oracle_lookup?_mem hlook
-  obtain ⟨spec, r0, hspec, hrepr⟩ := pc.oracleValid.2 entry hmem
-  have hdeclId : entry.declId = optDeclId := by
-    unfold OracleEntry.matchesKeyDestructCompat at hcompat
-    simp only [Bool.and_eq_true, beq_iff_eq] at hcompat
-    exact hcompat.1.1.1.1.1
-  have hfind : pc.bundle.adts.find? (·.id == entry.declId) = some optAdtDecl := by
-    have := hadt_opt
-    unfold findAdt? at this
-    cases hf : pc.bundle.adts.find? (·.id == optDeclId) with
-    | none => simp [hf] at this
-    | some val =>
-      simp only [hf, Pure.pure, Except.pure, Except.ok.injEq] at this
-      rw [this] at hf
-      rw [hdeclId]; exact hf
-  obtain ⟨_, hEntries⟩ := pc.oracleExact optDeclId optAdtDecl hadt_opt
-  obtain ⟨hptsLen, hpoLen, htrLen, htrNL, _, _⟩ := hEntries entry hmem hdeclId
-  have h_res_enum : r0.ty = entry.monoTy ∧ r0.pointee = r_opt.pointee ∧ ∃ entryEnv,
-      buildEntryEnv? X86_64 pc.bundle entry = .ok entryEnv ∧
-      spec = .enum [(0, []), (1, [r_u32])] optAdtDecl.repr
-        (optAdtDecl.isPhantomPinned || optAdtDecl.name == "core::marker::PhantomPinned")
-        optAdtDecl.enumDiscrTy := by
-    unfold buildEntrySpec? at hspec
-    rw [hfind, hpiEq] at hspec
-    simp only [optAdtDecl, hpo, Bool.false_eq_true, ↓reduceIte, bind, Except.bind] at hspec
-    cases hbuild : buildEntryEnv? X86_64 pc.bundle entry with
-    | error _ => rw [hbuild] at hspec; simp at hspec
-    | ok entryEnv =>
-      rw [hbuild] at hspec
-      dsimp only at hspec
-      change entry.matchesKeyDestructCompat optDeclId
-        (List.map (·.ty) [r_u32]) [] (List.map (·.pointee) [r_u32]) []
-        (List.map (·.isPointeeOnly) [r_u32]) = true at hcompat
-      have henvEq := buildEntryEnv?_of_matchesKeyDestructCompat hcompat hptsLen hpoLen htrNL hbuild
-      subst entryEnv
-      have htr_nil_entry : entry.resolvedTraitArgs = [] := List.length_eq_zero_iff.mp htrLen
-      rw [htr_nil_entry] at hspec
-      have h_tv0_64 : MiniRust.Poly.resolvePoly? X86_64 pc.bundle
-          { tyArgs := [r_u32], constArgs := [], traitArgs := [] } tv0Id false 64 = .ok r_u32 :=
-        resolvePoly?_tv0_any_fuel pc.bundle r_u32 hpo_u32 false 63 hgp_0
-      simp only [List.mapM_cons, List.mapM_nil, bind, Except.bind, Pure.pure, Except.pure,
-        h_tv0_64, Except.ok.injEq, Prod.mk.injEq] at hspec
-      obtain ⟨hspec_eq, hr0_eq⟩ := hspec
-      exact ⟨hr0_eq ▸ rfl, hr0_eq ▸ rfl, _, rfl, hspec_eq.symm⟩
-  obtain ⟨hr0_ty, _, _, _, hspec_eq⟩ := h_res_enum
-  subst hspec_eq
-  obtain ⟨vmap, discTy, disc, size, align, hinv⟩ := AdtHasRepr.inv_enum hrepr
-  have hr0_eq_ty : r0.ty = r_opt.ty := hr0_ty.trans htyEq
-  rw [hr0_eq_ty] at hinv
-  have henum := hinv.1
-  have hvars := hinv.2.2.2.2.2.2.1
-  obtain ⟨var, vSized, vHead, hvget, hvty, _, _, hvlen, hvf, _⟩ := hvars 1 [r_u32] (by simp)
-  rcases vSized with _ | ⟨⟨o0, t0⟩, _ | _⟩
-  · simp at hvlen
-  · have ht0 : t0 = r_u32.ty := hvf 0 (by simp) (by simp)
-    subst ht0
-    exact ⟨vmap, discTy, disc, size, align, var, [(o0, r_u32.ty)], vHead, henum, hvget, hvty, rfl, o0, rfl⟩
-  · simp at hvlen
+  obtain ⟨rTys', mConsts', rTraits', rVariants, vmap, discTy, disc, size, align,
+      _, hmvars, hty, _, _, hpl, _, _, hvars, _, _, _, _, _, _,
+      rCallerTys, rCallerTraits, hrcTys, hlen_eq, hmap_ty, _⟩ :=
+    resolvePoly?_enum_inv pc.oracleValid pc.polyTysWf κ0.monoEnvWf hgp_opt hadt_opt
+      rfl rfl (pc.oracleExact optDeclId) hres_opt
+  simp only [List.zipIdx_cons, List.zipIdx_nil, List.mapM_cons, List.mapM_nil,
+    bind, Except.bind, Pure.pure, Except.pure, h_u32_any] at hrcTys
+  cases hrcTys
+  rcases rTys' with _ | ⟨r0, _ | _⟩
+  · simp at hlen_eq
+  · simp only [List.map_cons, List.map_nil, List.cons.injEq, and_true] at hmap_ty
+    simp only [List.mapM_cons, List.mapM_nil, bind, Except.bind, Pure.pure, Except.pure] at hmvars
+    cases hrv : MiniRust.Poly.resolvePoly? X86_64 pc.bundle.withFreshClosures
+        { tyArgs := [r0], constArgs := mConsts', traitArgs := rTraits' } tv0Id with
+    | error _ => rw [hrv] at hmvars; simp at hmvars
+    | ok rv =>
+      rw [hrv] at hmvars
+      simp only [Except.ok.injEq] at hmvars
+      have hrv_ty : rv.ty = r0.ty := by
+        unfold MiniRust.Poly.resolvePoly? at hrv
+        rw [show getPolyTy? pc.bundle.withFreshClosures tv0Id = .ok (.TypeVar 0 0) from hgp_0] at hrv
+        dsimp only [bind, Except.bind, Pure.pure, Except.pure] at hrv
+        simp only [List.getElem?_cons_zero, bne_self_eq_false, Bool.false_eq_true, ↓reduceIte] at hrv
+        split at hrv
+        · simp [throw, throwThe, MonadExceptOf.throw] at hrv
+        · injection hrv with hr; rw [← hr]
+      rw [← hmvars] at hvars
+      obtain ⟨var, vSized, vHead, hvget, hvty, _, _, hvlen, hvf, _⟩ := hvars 1 [rv] (by simp)
+      rcases vSized with _ | ⟨⟨o0, t0⟩, _ | _⟩
+      · simp at hvlen
+      · have ht0 : t0 = r_u32.ty := (hvf 0 (by simp) (by simp)).trans (hrv_ty.trans hmap_ty)
+        subst ht0
+        exact ⟨vmap, discTy, disc, size, align, var, [(o0, r_u32.ty)], vHead, hty, hvget, hvty, rfl, ⟨o0, rfl⟩, hpl⟩
+      · simp at hvlen
+  · simp at hlen_eq
 
 omit [OutputGS GF] [ThreadStatusGS GF] [ParLockGS GF] in
 /-- Helper: `val_valid`, `concretizesPoly`, and `ownNoAddr` for `MyOption<u32>` (`Some(42)` =
@@ -573,7 +654,7 @@ private theorem main_val_optU32_facts
   have hgp_u32 : getPolyTy? pc.bundle u32Id = .ok (.Int scU32Int) := by
     rw [getPolyTy?_eq_of_eq hpoly]; rfl
   obtain ⟨r_u32, hres_u32, hu32_ty⟩ := swap_resolvePoly?_u32Id hpoly κ0
-  obtain ⟨vmap, discTy, disc, size, align, var, vSized, vHead, hty, hvget, hvty, _, vo0, hvs⟩ :=
+  obtain ⟨vmap, discTy, disc, size, align, var, vSized, vHead, hty, hvget, hvty, _, ⟨vo0, hvs⟩, _⟩ :=
     main_opt_enum_inv_rU32 hpoly hadts κ0 hres_u32 hres_opt
   subst hvs; rw [hu32_ty] at hvty
   have h42 : scU32Int.canRepresent 42 = true := by decide
@@ -625,37 +706,81 @@ private theorem main_val_optU32_facts
     unfold MiniRust.Poly.resolvePoly?
     rw [hgp_tv0]
     dsimp only [bind, Except.bind, Pure.pure, Except.pure]
-    simp [hpo_u32]
+    rcases r_u32; simp only at hpo_u32 ⊢; simp [hpo_u32]
   have hsem_opt : (SemCtx.empty (T := X86_64) (GF := GF) (pc := pc)).adtEnv optDeclId = none := rfl
   have hrc_nil : resolveConstsAndTraits X86_64 pc.bundle { tyArgs := [], constArgs := [], traitArgs := [] } [] [] 63 =
       Except.ok ([], []) := rfl
   have hrc_loc : resolveConstsAndTraitsLocal X86_64 pc.bundle { tyArgs := [], constArgs := [], traitArgs := [] } [] [] =
       Except.ok ([], []) := rfl
   have hbt_nil0 : buildTraitArgs pc.bundle ([] : List TyApp) [] ([] : List (TraitArg TyApp)) [] [] = [] := rfl
+  have hres_u32_any : ∀ allowPo nst nnt : Bool,
+      MiniRust.Poly.resolvePoly? X86_64 pc.bundle κ0.monoEnv 3 allowPo 63 nst nnt = .ok r_u32 := by
+    intro allowPo nst nnt
+    have h0 := hres_u32
+    unfold InstCtx.resolvePoly? at h0
+    change MiniRust.Poly.resolvePoly? X86_64 pc.bundle κ0.monoEnv u32Id allowPo 63 nst nnt = .ok r_u32
+    rw [resolvePoly?_u32_any_fuel pc.bundle κ0.monoEnv allowPo false 62 63 nst nnt true true hgp_u32]
+    exact h0
+  have hres_sub_u32_b : ∀ b : Bool,
+      TyApp.resolve? X86_64 pc κ0 (.polyWith b u32Id [] [] []) false 64 = .ok r_u32 := by
+    intro b
+    rw [TyApp.resolve?_polyWith pc κ0 b u32Id [] [] [] false 64]
+    rw [show TyApp.resolveList? X86_64 pc κ0 ([] : List TyApp) true 64 = .ok [] from rfl,
+      show TyApp.resolveTraitArgs? X86_64 pc κ0 [] = .ok [] from rfl]
+    dsimp only [bind, Except.bind]
+    rw [resolvePoly?_u32_any_env pc.bundle _ κ0.monoEnv false false 63 63 b true true true hgp_u32]
+    exact hres_u32
+  have hres_u32_po_b : ∀ b : Bool,
+      TyApp.resolve? X86_64 pc κ0 (.polyWith b u32Id [] [] []) true 64 = .ok r_u32 := by
+    intro b
+    rw [TyApp.resolve?_polyWith pc κ0 b u32Id [] [] [] true 64]
+    rw [show TyApp.resolveList? X86_64 pc κ0 ([] : List TyApp) true 64 = .ok [] from rfl,
+      show TyApp.resolveTraitArgs? X86_64 pc κ0 [] = .ok [] from rfl]
+    dsimp only [bind, Except.bind]
+    rw [resolvePoly?_u32_any_env pc.bundle _ κ0.monoEnv true false 63 63 b true true true hgp_u32]
+    exact hres_u32
+  have hrl_1_b : ∀ b : Bool,
+      TyApp.resolveList? X86_64 pc κ0 [.polyWith b u32Id [] [] []] true 64 = .ok [r_u32] := by
+    intro b
+    simp [TyApp.resolveList?, hres_u32_po_b b]; rfl
+  have hres_tv0_sub_b : ∀ b : Bool,
+      TyApp.resolve? X86_64 pc κ0 (.poly tv0Id [.polyWith b u32Id [] [] []] [] []) false 64 = .ok r_u32 := by
+    intro b
+    unfold TyApp.resolve?
+    rw [hrl_1_b b, show TyApp.resolveTraitArgs? X86_64 pc κ0 [] = .ok [] from rfl]
+    simp only [bind, Except.bind]
+    unfold MiniRust.Poly.resolvePoly?
+    rw [hgp_tv0]
+    dsimp only [bind, Except.bind, Pure.pure, Except.pure]
+    rcases r_u32; simp only at hpo_u32 ⊢; simp [hpo_u32]
   refine ⟨hvv, ?_, ?_⟩
-  · unfold concretizesPoly concretizesApp
+  · unfold concretizesPoly concretizesApp concretizesPolyApp
+    simp only [TyApp.polyWith_true]
     dsimp only [TyApp.ofPoly] at hres_opt_app ⊢
     rw [hres_opt_app, hrl, htrs, hgp_opt]
     rw [harg_nil, hc_nil, htr_nil]
     dsimp only [List.range_zero, List.map_nil]
     rw [hadt_opt, hrc_nil]
-    simp only [hsem_opt, optAdtDecl, Bool.false_eq_true, ↓reduceIte]
+    simp only [hsem_opt, optAdtDecl, Bool.or_self, Bool.false_eq_true, ↓reduceIte]
     rw [hty]
     simp only [hvget, beq_self_eq_true, ↓reduceIte, List.find?]
     rw [show ((0 : Int) == 1) = false from rfl]
     dsimp only
-    simp only [List.map_cons, List.map_nil, List.length_nil, List.range_zero, hbt_nil0]
-    dsimp only [u32Id, tv0Id] at hres_tv0_sub hrl_1 hres_sub_u32 ⊢
+    simp only [mkAdtSubApps, List.zipIdx_cons, List.zipIdx_nil, List.map_cons, List.map_nil,
+      List.length_nil, List.range_zero, hbt_nil0]
+    dsimp only [u32Id, tv0Id] at hres_tv0_sub_b hrl_1_b hres_sub_u32_b ⊢
     isplitr; · ipureintro; exact ⟨rfl, rfl⟩
     isplitr
     · unfold concretizesList
       isplitr
-      · unfold concretizesApp
-        rw [hres_tv0_sub, hrl_1, show TyApp.resolveTraitArgs? X86_64 pc κ0 [] = .ok [] from rfl, hgp_0]
+      · unfold concretizesApp concretizesPolyApp
+        simp only [TyApp.polyWith_true]
+        rw [hres_tv0_sub_b _, hrl_1_b _, show TyApp.resolveTraitArgs? X86_64 pc κ0 [] = .ok [] from rfl, hgp_0]
         dsimp only [bind, Except.bind]
         simp only [beq_self_eq_true, ↓reduceIte, List.getElem?_cons_zero]
-        unfold concretizesApp
-        rw [hres_sub_u32, show TyApp.resolveList? X86_64 pc κ0 ([] : List TyApp) true 64 = .ok [] from rfl,
+        rw [concretizesApp_polyWith]
+        unfold concretizesPolyApp
+        rw [hres_sub_u32_b _, show TyApp.resolveList? X86_64 pc κ0 ([] : List TyApp) true 64 = .ok [] from rfl,
           show TyApp.resolveTraitArgs? X86_64 pc κ0 [] = .ok [] from rfl, hgp_3]
         iexists 42
         ipureintro; exact ⟨rfl, rfl, h42⟩
@@ -663,28 +788,32 @@ private theorem main_val_optU32_facts
         exact @BIBase.Entails.rfl (IProp GF) _ _
     · rw [← hty]; exact hvv
   · rw [evalTyAppPreds_ownNoAddr]
-    unfold evalOwnNoAddr
+    unfold evalOwnNoAddr evalOwnNoAddrPoly
+    simp only [TyApp.polyWith_true]
     dsimp only [TyApp.ofPoly] at hres_opt_app ⊢
     rw [hres_opt_app, hrl, htrs, hgp_opt]
     rw [harg_nil, hc_nil, htr_nil]
     dsimp only [List.range_zero, List.map_nil]
     rw [hadt_opt, hrc_loc]
-    simp only [hsem_opt, optAdtDecl, Bool.false_eq_true, ↓reduceIte]
+    simp only [hsem_opt, optAdtDecl, Bool.or_self, Bool.false_eq_true, ↓reduceIte]
     rw [hty]
     simp only [hvget, List.find?]
     rw [show ((0 : Int) == 1) = false from rfl, show ((1 : Int) == 1) = true from rfl]
     dsimp only
-    simp only [List.map_cons, List.map_nil, List.length_nil, List.range_zero, hbt_nil0]
-    dsimp only [u32Id, tv0Id] at hres_tv0_sub hrl_1 hres_sub_u32 ⊢
+    simp only [mkAdtSubApps, List.zipIdx_cons, List.zipIdx_nil, List.map_cons, List.map_nil,
+      List.length_nil, List.range_zero, hbt_nil0]
+    dsimp only [u32Id, tv0Id] at hres_tv0_sub_b hrl_1_b hres_sub_u32_b ⊢
     isplitr; · ipureintro; rfl
     unfold evalOwnNoAddrList
     isplitr
-    · unfold evalOwnNoAddr
-      rw [hres_tv0_sub, hrl_1, show TyApp.resolveTraitArgs? X86_64 pc κ0 [] = .ok [] from rfl, hgp_0]
+    · unfold evalOwnNoAddr evalOwnNoAddrPoly
+      simp only [TyApp.polyWith_true]
+      rw [hres_tv0_sub_b _, hrl_1_b _, show TyApp.resolveTraitArgs? X86_64 pc κ0 [] = .ok [] from rfl, hgp_0]
       dsimp only [bind, Except.bind]
       simp only [beq_self_eq_true, ↓reduceIte, List.getElem?_cons_zero]
-      unfold evalOwnNoAddr
-      rw [hres_sub_u32, show TyApp.resolveList? X86_64 pc κ0 ([] : List TyApp) true 64 = .ok [] from rfl,
+      rw [evalOwnNoAddr_polyWith]
+      unfold evalOwnNoAddrPoly
+      rw [hres_sub_u32_b _, show TyApp.resolveList? X86_64 pc κ0 ([] : List TyApp) true 64 = .ok [] from rfl,
         show TyApp.resolveTraitArgs? X86_64 pc κ0 [] = .ok [] from rfl, hgp_3]
       iexists 42; ipureintro; exact ⟨rfl, h42⟩
     · unfold evalOwnNoAddrList
@@ -724,14 +853,41 @@ private theorem main_optU32_to_optTv0_ownValPlace
   obtain ⟨r_u32', hres_u32', hu32_ty'⟩ := swap_resolvePoly?_u32Id hpoly κ0
   have hu32_ty : r_u32.ty = scU32Ty := by
     rw [hres_u32] at hres_u32'; cases hres_u32'; exact hu32_ty'
-  obtain ⟨vmap, discTy, disc, size, align, var, vSized, vHead, hty, hvget, _, _, _, _⟩ :=
+  obtain ⟨vmap, discTy, disc, size, align, var, vSized, vHead, hty, hvget, _, _, _, hopt_pt⟩ :=
     main_opt_enum_inv_rU32 hpoly hadts κ0 hres_u32 hres_opt
   have hnoAliasList : ∀ pty ∈ [u32Id], TyApp.aliasDepthLe pc.bundle (TyApp.ofPoly κ0 pty) 0 = true := by
     intro pty hp; simp only [List.mem_singleton] at hp; subst hp
     unfold TyApp.aliasDepthLe; dsimp only [TyApp.ofPoly]; rw [hgp_u32]
+  have hdepthOpt : TyApp.evalAliasDepthLe pc.bundle
+      (.poly optTv0Id ((List.range [u32Id].length).map .base) [] []) 0
+      (fun id => ((SemCtx.empty (T := X86_64) (GF := GF) (pc := pc)).adtEnv id).map (·.isContractive)) = true := by
+    unfold TyApp.evalAliasDepthLe
+    rw [hgp_opt7]
+    dsimp only
+    rw [hadt_opt]
+    rw [show ((SemCtx.empty (T := X86_64) (GF := GF) (pc := pc)).adtEnv optDeclId).map (·.isContractive) = none from rfl]
+    simp only [optAdtDecl, Bool.or_self, Bool.false_eq_true, ↓reduceIte,
+      List.all_cons, List.all_nil, Bool.and_true]
+    unfold TyApp.evalAliasDepthLe
+    rw [hgp_tv0]
+    simp only [beq_self_eq_true, ↓reduceIte]
+    split
+    · rename_i harg
+      injection harg with harg; rw [← harg]
+      unfold TyApp.evalAliasDepthLe
+      rw [hgp_0]
+      simp only [beq_self_eq_true, ↓reduceIte]
+      split
+      · rename_i harg2
+        injection harg2 with harg2; rw [← harg2]
+        unfold TyApp.evalAliasDepthLe; rfl
+      · rename_i harg2
+        simp [List.length_cons, List.length_nil, List.range_one] at harg2
+    · rename_i harg
+      simp [List.map_cons] at harg
   have h_tr := buildCalleeInstCtx_ownValPlace_transport_noTraits hFuel SemCtxPredsWf.empty
     SemCtxOwnValWf.empty SemCtxShareWf.empty κ0 [u32Id] [r_u32] hresList hshList [] hnoAliasList
-    optTv0Id γt p (.variant 1 [.int 42])
+    optTv0Id hdepthOpt γt p (.variant 1 [.int 42])
   have hof_u32 : TyApp.ofPoly κ0 u32Id = .poly u32Id [] [] [] := by
     simp [TyApp.ofPoly, harg_nil, hc_nil, htr_nil]
   have hres_u32_po :
@@ -740,20 +896,20 @@ private theorem main_optU32_to_optTv0_ownValPlace
     exact resolvePoly?_allowPo_mono 64 κ0.monoEnv u32Id false r_u32 hres_u32
   have hrl_sub : TyApp.resolveList? X86_64 pc κ0 [.poly u32Id [] [] []] true 64 = .ok [r_u32] := by
     simp [TyApp.resolveList?, hres_u32_po]; rfl
-  have hpo_u32 : r_u32.isPointeeOnly = false := by
+  have hpo_u32 : r_u32.isPointeeOnly = false ∧ r_u32.nicheTree = .none ∧ r_u32.poTree = .plain := by
     have h0 := hres_u32
     unfold InstCtx.resolvePoly? at h0
-    rw [resolvePoly?_u32_any_fuel pc.bundle κ0.monoEnv false false 63 0 hgp_u32] at h0
+    rw [resolvePoly?_u32_any_fuel pc.bundle κ0.monoEnv false false 63 0 (hgp := hgp_u32)] at h0
     unfold MiniRust.Poly.resolvePoly? at h0
     rw [hgp_u32] at h0; dsimp only [bind, Except.bind] at h0
-    injection h0 with hr; rw [← hr]
-  have hres_u32_any : ∀ allowPo : Bool,
-      MiniRust.Poly.resolvePoly? X86_64 pc.bundle κ0.monoEnv 3 allowPo 63 = .ok r_u32 := by
-    intro allowPo
+    injection h0 with hr; rw [← hr]; exact ⟨rfl, rfl, rfl⟩
+  have hres_u32_any : ∀ allowPo nst nnt : Bool,
+      MiniRust.Poly.resolvePoly? X86_64 pc.bundle κ0.monoEnv 3 allowPo 63 nst nnt = .ok r_u32 := by
+    intro allowPo nst nnt
     have h0 := hres_u32
     unfold InstCtx.resolvePoly? at h0
-    change MiniRust.Poly.resolvePoly? X86_64 pc.bundle κ0.monoEnv u32Id allowPo 63 = .ok r_u32
-    rw [resolvePoly?_u32_any_fuel pc.bundle κ0.monoEnv allowPo false 62 63 hgp_u32]
+    change MiniRust.Poly.resolvePoly? X86_64 pc.bundle κ0.monoEnv u32Id allowPo 63 nst nnt = .ok r_u32
+    rw [resolvePoly?_u32_any_fuel pc.bundle κ0.monoEnv allowPo false 62 63 nst nnt true true hgp_u32]
     exact h0
   have hres_sub_app : TyApp.resolve? X86_64 pc κ0 (.poly optTv0Id [.poly u32Id [] [] []] [] []) false 64 = .ok r_opt := by
     unfold TyApp.resolve?
@@ -761,32 +917,67 @@ private theorem main_optU32_to_optTv0_ownValPlace
     simp only [bind, Except.bind]
     have hgp_opt9 : getPolyTy? pc.bundle optU32Id = .ok (.Adt optDeclId [3] [] []) := by
       rw [getPolyTy?_eq_of_eq hpoly]; rfl
-    have h_tv0_any : ∀ allowPo : Bool,
+    have h_tv0_any : ∀ allowPo nst nnt : Bool,
         MiniRust.Poly.resolvePoly? X86_64 pc.bundle { tyArgs := [r_u32], constArgs := [], traitArgs := [] }
-          0 allowPo 63 = .ok r_u32 :=
-      fun allowPo => resolvePoly?_tv0_any_fuel pc.bundle r_u32 hpo_u32 allowPo 62 hgp_0
-    rw [resolvePoly?_adt_one_congr pc.bundle _ κ0.monoEnv false 63 hgp_opt7 hgp_opt9 hadt_opt
-      (by intro _ h; simp [optAdtDecl] at h) (by rw [h_tv0_any, hres_u32_any])]
-    exact hres_opt
-  have hrl_inner : TyApp.resolveList? X86_64 pc κ0 [TyApp.poly 0 [.poly u32Id [] [] []] [] []] true 64 = .ok [r_u32] := by
-    have hi : TyApp.resolve? X86_64 pc κ0 (TyApp.poly 0 [.poly u32Id [] [] []] [] []) true 64 = .ok r_u32 := by
-      unfold TyApp.resolve?
-      rw [hrl_sub, show TyApp.resolveTraitArgs? X86_64 pc κ0 [] = .ok [] from rfl]
+          0 allowPo 63 nst nnt = .ok r_u32 :=
+      fun allowPo nst nnt =>
+        resolvePoly?_tv0_any_fuel pc.bundle r_u32 hpo_u32.1 hpo_u32.2.1 hpo_u32.2.2 allowPo 62 nst nnt hgp_0
+    exact resolvePoly?_adt_one_congr pc.bundle _ κ0.monoEnv false 63 true true hgp_opt7 hgp_opt9 hadt_opt
+      (by intro _ h; simp [optAdtDecl] at h) (h_tv0_any _ _ _) (hres_u32_any _ _ _) hres_opt
+  have hrl_inner_b : ∀ b : Bool,
+      TyApp.resolveList? X86_64 pc κ0 [TyApp.polyWith b 0 [.poly u32Id [] [] []] [] []] true 64 = .ok [r_u32] := by
+    intro b
+    have hi : TyApp.resolve? X86_64 pc κ0 (TyApp.polyWith b 0 [.poly u32Id [] [] []] [] []) true 64 = .ok r_u32 := by
+      rw [TyApp.resolve?_polyWith pc κ0 b 0 [.poly u32Id [] [] []] [] [] true 64,
+        hrl_sub, show TyApp.resolveTraitArgs? X86_64 pc κ0 [] = .ok [] from rfl]
       simp only [bind, Except.bind]
-      exact resolvePoly?_tv0_any_fuel pc.bundle r_u32 hpo_u32 true 63 hgp_0
+      exact resolvePoly?_tv0_any_fuel pc.bundle r_u32 hpo_u32.1 hpo_u32.2.1 hpo_u32.2.2 true 63 b true hgp_0
     simp [TyApp.resolveList?, hi]; rfl
-  have hres_inner : TyApp.resolve? X86_64 pc κ0 (TyApp.poly 0 [TyApp.poly 0 [.poly u32Id [] [] []] [] []] [] []) false 64 = .ok r_u32 := by
+  have hres_inner_b : ∀ b : Bool,
+      TyApp.resolve? X86_64 pc κ0 (TyApp.poly 0 [TyApp.polyWith b 0 [.poly u32Id [] [] []] [] []] [] []) false 64 = .ok r_u32 := by
+    intro b
     unfold TyApp.resolve?
-    rw [hrl_inner, show TyApp.resolveTraitArgs? X86_64 pc κ0 [] = .ok [] from rfl]
+    rw [hrl_inner_b b, show TyApp.resolveTraitArgs? X86_64 pc κ0 [] = .ok [] from rfl]
     simp only [bind, Except.bind]
-    exact resolvePoly?_tv0_any_fuel pc.bundle r_u32 hpo_u32 false 63 hgp_0
-  have hres_inner1 : TyApp.resolve? X86_64 pc κ0 (TyApp.poly 0 [.poly u32Id [] [] []] [] []) false 64 = .ok r_u32 := by
-    unfold TyApp.resolve?
-    rw [hrl_sub, show TyApp.resolveTraitArgs? X86_64 pc κ0 [] = .ok [] from rfl]
+    exact resolvePoly?_tv0_any_fuel pc.bundle r_u32 hpo_u32.1 hpo_u32.2.1 hpo_u32.2.2 false 63 true true hgp_0
+  have hres_inner1_b : ∀ b : Bool,
+      TyApp.resolve? X86_64 pc κ0 (TyApp.polyWith b 0 [.poly u32Id [] [] []] [] []) false 64 = .ok r_u32 := by
+    intro b
+    rw [TyApp.resolve?_polyWith pc κ0 b 0 [.poly u32Id [] [] []] [] [] false 64,
+      hrl_sub, show TyApp.resolveTraitArgs? X86_64 pc κ0 [] = .ok [] from rfl]
     simp only [bind, Except.bind]
-    exact resolvePoly?_tv0_any_fuel pc.bundle r_u32 hpo_u32 false 63 hgp_0
+    exact resolvePoly?_tv0_any_fuel pc.bundle r_u32 hpo_u32.1 hpo_u32.2.1 hpo_u32.2.2 false 63 b true hgp_0
   have hres_u32_app : TyApp.resolve? X86_64 pc κ0 (.poly u32Id [] [] []) false 64 = .ok r_u32 := by
     rw [← hof_u32, TyApp.resolve?_ofPoly]; exact hres_u32
+  have hres_u32_po_b : ∀ b : Bool,
+      TyApp.resolve? X86_64 pc κ0 (.polyWith b u32Id [] [] []) true 64 = .ok r_u32 := by
+    intro b
+    rw [TyApp.resolve?_polyWith pc κ0 b u32Id [] [] [] true 64,
+      show TyApp.resolveList? X86_64 pc κ0 ([] : List TyApp) true 64 = .ok [] from rfl,
+      show TyApp.resolveTraitArgs? X86_64 pc κ0 [] = .ok [] from rfl]
+    dsimp only [bind, Except.bind]
+    rw [resolvePoly?_u32_any_env pc.bundle _ κ0.monoEnv true false 63 63 b true true true hgp_u32]
+    exact hres_u32
+  have hres_u32_app_b : ∀ b : Bool,
+      TyApp.resolve? X86_64 pc κ0 (.polyWith b u32Id [] [] []) false 64 = .ok r_u32 := by
+    intro b
+    rw [TyApp.resolve?_polyWith pc κ0 b u32Id [] [] [] false 64,
+      show TyApp.resolveList? X86_64 pc κ0 ([] : List TyApp) true 64 = .ok [] from rfl,
+      show TyApp.resolveTraitArgs? X86_64 pc κ0 [] = .ok [] from rfl]
+    dsimp only [bind, Except.bind]
+    rw [resolvePoly?_u32_any_env pc.bundle _ κ0.monoEnv false false 63 63 b true true true hgp_u32]
+    exact hres_u32
+  have hrl_sub_b : ∀ b : Bool,
+      TyApp.resolveList? X86_64 pc κ0 [.polyWith b u32Id [] [] []] true 64 = .ok [r_u32] := by
+    intro b
+    simp [TyApp.resolveList?, hres_u32_po_b b]; rfl
+  have hres_tv0_app_b : ∀ b : Bool,
+      TyApp.resolve? X86_64 pc κ0 (TyApp.poly 0 [.polyWith b u32Id [] [] []] [] []) false 64 = .ok r_u32 := by
+    intro b
+    unfold TyApp.resolve?
+    rw [hrl_sub_b b, show TyApp.resolveTraitArgs? X86_64 pc κ0 [] = .ok [] from rfl]
+    simp only [bind, Except.bind]
+    exact resolvePoly?_tv0_any_fuel pc.bundle r_u32 hpo_u32.1 hpo_u32.2.1 hpo_u32.2.2 false 63 true true hgp_0
   have h42 : scU32Int.canRepresent 42 = true := by decide
   have hsem_opt : (SemCtx.empty (T := X86_64) (GF := GF) (pc := pc)).adtEnv optDeclId = none := rfl
   have hrc_sub : resolveConstsAndTraits X86_64 pc.bundle { tyArgs := [r_u32], constArgs := [], traitArgs := [] } [] [] 63 =
@@ -800,29 +991,33 @@ private theorem main_optU32_to_optTv0_ownValPlace
   have h_sub_noAddr : ⊢@{IProp GF}
       (evalTyAppPreds κ0 (.poly optTv0Id [TyApp.ofPoly κ0 u32Id] [] [])).ownNoAddr γt (.variant 1 [.int 42]) := by
     rw [evalTyAppPreds_ownNoAddr]
-    unfold evalOwnNoAddr
+    unfold evalOwnNoAddr evalOwnNoAddrPoly
+    simp only [TyApp.polyWith_true]
     rw [hof_u32, hres_sub_app, hrl_sub, show TyApp.resolveTraitArgs? X86_64 pc κ0 [] = .ok [] from rfl, hgp_opt7]
     dsimp only
     rw [hadt_opt, hrc_sub_loc]
-    simp only [hsem_opt, optAdtDecl, Bool.false_eq_true, ↓reduceIte, List.map_singleton]
+    simp only [hsem_opt, optAdtDecl, Bool.or_self, Bool.false_eq_true, ↓reduceIte]
     rw [hty]
     simp only [hvget, List.find?]
     rw [show ((0 : Int) == 1) = false from rfl, show ((1 : Int) == 1) = true from rfl]
     dsimp only
-    simp only [List.map_cons, List.map_nil, hbt_nil]
+    simp only [mkAdtSubApps, List.zipIdx_cons, List.zipIdx_nil, List.map_cons, List.map_nil, hbt_nil]
     dsimp only [tv0Id]
     isplitr; · ipureintro; rfl
     unfold evalOwnNoAddrList
     isplitr
-    · unfold evalOwnNoAddr
-      rw [hres_inner, hrl_inner, show TyApp.resolveTraitArgs? X86_64 pc κ0 [] = .ok [] from rfl, hgp_0]
+    · unfold evalOwnNoAddr evalOwnNoAddrPoly
+      simp only [TyApp.polyWith_true]
+      rw [hres_inner_b _, hrl_inner_b _, show TyApp.resolveTraitArgs? X86_64 pc κ0 [] = .ok [] from rfl, hgp_0]
       dsimp only [bind, Except.bind]
       simp only [beq_self_eq_true, ↓reduceIte, List.getElem?_cons_zero]
-      unfold evalOwnNoAddr
-      rw [hres_inner1, hrl_sub, show TyApp.resolveTraitArgs? X86_64 pc κ0 [] = .ok [] from rfl, hgp_0]
+      rw [evalOwnNoAddr_polyWith]
+      unfold evalOwnNoAddrPoly
+      rw [hres_inner1_b _, hrl_sub, show TyApp.resolveTraitArgs? X86_64 pc κ0 [] = .ok [] from rfl, hgp_0]
       dsimp only [bind, Except.bind]
       simp only [beq_self_eq_true, ↓reduceIte, List.getElem?_cons_zero]
-      unfold evalOwnNoAddr
+      unfold evalOwnNoAddr evalOwnNoAddrPoly
+      simp only [TyApp.polyWith_true]
       rw [hres_u32_app, show TyApp.resolveList? X86_64 pc κ0 ([] : List TyApp) true 64 = .ok [] from rfl,
         show TyApp.resolveTraitArgs? X86_64 pc κ0 [] = .ok [] from rfl, hgp_u32]
       iexists 42; ipureintro; exact ⟨rfl, h42⟩
@@ -830,30 +1025,34 @@ private theorem main_optU32_to_optTv0_ownValPlace
   obtain ⟨hvv_opt, _, _⟩ := main_val_optU32_facts hpoly hadts κ0 γt hres_opt harg_nil hc_nil htr_nil
   have h_sub_conc : ⊢@{IProp GF}
       concretizesApp κ0 (.poly optTv0Id [TyApp.ofPoly κ0 u32Id] [] []) (.variant 1 [.int 42]) (.Variant 1 (.Tuple [.Int 42])) 64 := by
-    unfold concretizesApp
+    unfold concretizesApp concretizesPolyApp
+    simp only [TyApp.polyWith_true]
     rw [hof_u32, hres_sub_app, hrl_sub, show TyApp.resolveTraitArgs? X86_64 pc κ0 [] = .ok [] from rfl, hgp_opt7]
     dsimp only
     rw [hadt_opt, hrc_sub]
-    simp only [hsem_opt, optAdtDecl, Bool.false_eq_true, ↓reduceIte, List.map_singleton]
+    simp only [hsem_opt, optAdtDecl, Bool.or_self, Bool.false_eq_true, ↓reduceIte]
     rw [hty]
     simp only [hvget, beq_self_eq_true, ↓reduceIte, List.find?]
     rw [show ((0 : Int) == 1) = false from rfl]
     dsimp only
-    simp only [List.map_cons, List.map_nil, hbt_nil]
+    simp only [mkAdtSubApps, List.zipIdx_cons, List.zipIdx_nil, List.map_cons, List.map_nil, hbt_nil]
     dsimp only [tv0Id]
     isplitr; · ipureintro; exact ⟨rfl, rfl⟩
     isplitr
     · unfold concretizesList
       isplitr
-      · unfold concretizesApp
-        rw [hres_inner, hrl_inner, show TyApp.resolveTraitArgs? X86_64 pc κ0 [] = .ok [] from rfl, hgp_0]
+      · unfold concretizesApp concretizesPolyApp
+        simp only [TyApp.polyWith_true]
+        rw [hres_inner_b _, hrl_inner_b _, show TyApp.resolveTraitArgs? X86_64 pc κ0 [] = .ok [] from rfl, hgp_0]
         dsimp only [bind, Except.bind]
         simp only [beq_self_eq_true, ↓reduceIte, List.getElem?_cons_zero]
-        unfold concretizesApp
-        rw [hres_inner1, hrl_sub, show TyApp.resolveTraitArgs? X86_64 pc κ0 [] = .ok [] from rfl, hgp_0]
+        rw [concretizesApp_polyWith]
+        unfold concretizesPolyApp
+        rw [hres_inner1_b _, hrl_sub, show TyApp.resolveTraitArgs? X86_64 pc κ0 [] = .ok [] from rfl, hgp_0]
         dsimp only [bind, Except.bind]
         simp only [beq_self_eq_true, ↓reduceIte, List.getElem?_cons_zero]
-        unfold concretizesApp
+        unfold concretizesApp concretizesPolyApp
+        simp only [TyApp.polyWith_true]
         rw [hres_u32_app, show TyApp.resolveList? X86_64 pc κ0 ([] : List TyApp) true 64 = .ok [] from rfl,
           show TyApp.resolveTraitArgs? X86_64 pc κ0 [] = .ok [] from rfl, hgp_u32]
         iexists 42
@@ -862,9 +1061,12 @@ private theorem main_optU32_to_optTv0_ownValPlace
     · rw [← hty]; exact hvv_opt
   have huc42 : (LLBCVal.variant 1 [LLBCVal.int 42]).hasNoOuterUnsafeCell = true := by
     simp [LLBCVal.hasNoOuterUnsafeCell]
+  have hopt_sized : r_opt.pointee.layout.isSized = true := by rw [hopt_pt]; rfl
+  have hadt42 : r_opt.pointee.freeze = true ∨ (LLBCVal.variant 1 [LLBCVal.int 42]).hasNoOuterAdt = true :=
+    Or.inr (by simp [LLBCVal.hasNoOuterAdt])
   iintro Hplace0
-  icases (ownValPlace_iff_ownVal hFuel SemCtxOwnValWf.empty κ0 hres_opt γt p
-      (.variant 1 [.int 42]) rfl rfl huc42).mp $$ Hplace0 with
+  icases (ownValPlace_iff_ownVal hFuel SemCtxOwnValWf.empty κ0 hres_opt hopt_sized γt p
+      (.variant 1 [.int 42]) rfl rfl huc42 hadt42).mp $$ Hplace0 with
     ⟨%mv, Hpts, #Hconc, _⟩
   have hmv_eq : concretizesPoly κ0 optU32Id (.variant 1 [.int 42]) mv ⊢@{IProp GF}
       ⌜mv = .Variant 1 (.Tuple [.Int 42])⌝ := by
@@ -878,13 +1080,14 @@ private theorem main_optU32_to_optTv0_ownValPlace
     have htrs0 : TyApp.resolveTraitArgs? X86_64 pc κ0 ((List.range κ0.traitArgs.length).map .clause) = .ok [] := by
       simp [htr_nil, TyApp.resolveTraitArgs?]; rfl
     irevert Hc'
-    unfold concretizesPoly concretizesApp
+    unfold concretizesPoly concretizesApp concretizesPolyApp
+    simp only [TyApp.polyWith_true]
     dsimp only [TyApp.ofPoly] at hres_opt9 ⊢
     rw [hres_opt9, hrl0, htrs0, hgp_opt9]
     rw [harg_nil, hc_nil, htr_nil]
     dsimp only [List.range_zero, List.map_nil]
     rw [hadt_opt, hrc_nil]
-    simp only [hsem_opt, optAdtDecl, Bool.false_eq_true, ↓reduceIte]
+    simp only [hsem_opt, optAdtDecl, Bool.or_self, Bool.false_eq_true, ↓reduceIte]
     rw [hty]
     cases mv with
     | Variant d' data =>
@@ -898,7 +1101,8 @@ private theorem main_optU32_to_optTv0_ownValPlace
           simp only [↓reduceIte, hvget, List.find?]
           rw [show ((0 : Int) == 1) = false from rfl, show ((1 : Int) == 1) = true from rfl]
           dsimp only
-          simp only [List.map_cons, List.map_nil, List.length_nil, List.range_zero, hbt_nil0]
+          simp only [mkAdtSubApps, List.zipIdx_cons, List.zipIdx_nil, List.map_cons, List.map_nil,
+            List.length_nil, List.range_zero, hbt_nil0]
           iintro ⟨⟨_, %hlen⟩, Hlist, _⟩
           rcases mvs with _ | ⟨mv0, _ | _⟩
           · simp at hlen
@@ -906,15 +1110,17 @@ private theorem main_optU32_to_optTv0_ownValPlace
             unfold concretizesList
             iintro ⟨Hc0, _⟩
             irevert Hc0
-            unfold concretizesApp
-            dsimp only [u32Id, tv0Id] at hres_inner1 hrl_sub ⊢
-            rw [hres_inner1, hrl_sub, show TyApp.resolveTraitArgs? X86_64 pc κ0 [] = .ok [] from rfl, hgp_0]
+            unfold concretizesApp concretizesPolyApp
+            simp only [TyApp.polyWith_true]
+            dsimp only [u32Id, tv0Id] at hres_tv0_app_b hrl_sub_b ⊢
+            rw [hres_tv0_app_b _, hrl_sub_b _, show TyApp.resolveTraitArgs? X86_64 pc κ0 [] = .ok [] from rfl, hgp_0]
             dsimp only [bind, Except.bind]
             simp only [beq_self_eq_true, ↓reduceIte, List.getElem?_cons_zero]
-            unfold concretizesApp
-            dsimp only [u32Id] at hres_u32_app ⊢
+            rw [concretizesApp_polyWith]
+            unfold concretizesPolyApp
+            dsimp only [u32Id] at hres_u32_app_b ⊢
             have hgp_3_nat : getPolyTy? pc.bundle 3 = .ok (.Int scU32Int) := hgp_u32
-            rw [hres_u32_app, show TyApp.resolveList? X86_64 pc κ0 ([] : List TyApp) true 64 = .ok [] from rfl,
+            rw [hres_u32_app_b _, show TyApp.resolveList? X86_64 pc κ0 ([] : List TyApp) true 64 = .ok [] from rfl,
               show TyApp.resolveTraitArgs? X86_64 pc κ0 [] = .ok [] from rfl, hgp_3_nat]
             iintro ⟨%n, %hn1, %hmv0, _⟩
             injection hn1 with hn2
@@ -929,10 +1135,13 @@ private theorem main_optU32_to_optTv0_ownValPlace
   have htr_sub : TyApp.TraitRefsWf X86_64 pc.env.prog (.poly optTv0Id [TyApp.ofPoly κ0 u32Id] [] []) := by
     rw [hof_u32]
     simp [TyApp.TraitRefsWf, TyApp.TraitRefsWf.TraitRefsWfList, TyApp.TraitRefsWf.TraitRefsWfTraitArgs]
+  have hnc_sub : TyAppNoCycleStubs (.poly optTv0Id [TyApp.ofPoly κ0 u32Id] [] []) := by
+    rw [hof_u32]
+    exact ⟨⟨⟨trivial, trivial⟩, trivial⟩, trivial⟩
   have hres_sub_app' : TyApp.resolve? X86_64 pc κ0 (.poly optTv0Id [TyApp.ofPoly κ0 u32Id] [] []) false 64 = .ok r_opt := by
     rw [hof_u32]; exact hres_sub_app
-  ihave Hplace_sub := (evalTyAppPreds_ownPlace_iff_ownVal hFuel SemCtxOwnValWf.empty κ0 htr_sub
-    hres_sub_app' γt p (.variant 1 [.int 42]) rfl rfl huc42).mpr $$ [Hpts]
+  ihave Hplace_sub := (evalTyAppPreds_ownPlace_iff_ownVal hFuel SemCtxOwnValWf.empty κ0 htr_sub hnc_sub
+    hres_sub_app' hopt_sized γt p (.variant 1 [.int 42]) rfl rfl huc42 hadt42).mpr $$ [Hpts]
   · iexists (.Variant 1 (.Tuple [.Int 42]))
     isplitl [Hpts]; · iexact Hpts
     isplitr
@@ -975,7 +1184,7 @@ private theorem main_pair_wf_and_inhabited
   have hlen_f : rFields.length = 2 := by
     have h0 := hmap
     simp only [List.mapM_cons, List.mapM_nil, bind, Except.bind, Pure.pure, Except.pure] at h0
-    cases hru : MiniRust.Poly.resolvePoly? X86_64 pc.bundle
+    cases hru : MiniRust.Poly.resolvePoly? X86_64 pc.bundle.withFreshClosures
         { tyArgs := rTys, constArgs := mConsts, traitArgs := rTraits } u32Id with
     | error _ => rw [hru] at h0; simp at h0
     | ok r0 =>
@@ -986,9 +1195,10 @@ private theorem main_pair_wf_and_inhabited
     intro f hf
     have h0 := hmap
     simp only [List.mapM_cons, List.mapM_nil, bind, Except.bind, Pure.pure, Except.pure] at h0
-    have hres_f : MiniRust.Poly.resolvePoly? X86_64 pc.bundle { tyArgs := rTys, constArgs := mConsts, traitArgs := rTraits }
+    have hres_f : MiniRust.Poly.resolvePoly? X86_64 pc.bundle.withFreshClosures
+        { tyArgs := rTys, constArgs := mConsts, traitArgs := rTraits }
         u32Id false 64 = .ok f := by
-      cases hru : MiniRust.Poly.resolvePoly? X86_64 pc.bundle
+      cases hru : MiniRust.Poly.resolvePoly? X86_64 pc.bundle.withFreshClosures
           { tyArgs := rTys, constArgs := mConsts, traitArgs := rTraits } u32Id with
       | error _ => rw [hru] at h0; simp at h0
       | ok r0 =>
@@ -998,21 +1208,17 @@ private theorem main_pair_wf_and_inhabited
         rcases List.mem_cons.mp hf with rfl | hf'
         · rfl
         · rw [List.mem_singleton.mp hf']
-    have hr_const : ∀ env', MiniRust.Poly.resolvePoly? X86_64 pc.bundle env' u32Id false 64 =
-        .ok {
-          ty := scU32Ty,
-          pointee := {
-            layout := .Sized scU32Int.size ((Align.fromBytesConst 4).get (by decide)),
-            inhabited := true, unsafe_cells := .Sized [], freeze := true, unpin := true
-          }
-        } := by
+    have hr_const : ∀ env', ∃ ru,
+        MiniRust.Poly.resolvePoly? X86_64 pc.bundle.withFreshClosures env' u32Id false 64 = .ok ru ∧
+        ru.pointee.inhabited = true := by
       intro env'
       unfold MiniRust.Poly.resolvePoly?
-      rw [hgp_u32]
-      rfl
-    rw [hr_const] at hres_f
+      rw [show getPolyTy? pc.bundle.withFreshClosures u32Id = .ok (.Int scU32Int) from hgp_u32]
+      exact ⟨_, rfl, rfl⟩
+    obtain ⟨ru, hru_c, hru_inh⟩ := hr_const _
+    rw [hru_c] at hres_f
     cases hres_f
-    rfl
+    exact hru_inh
   have hinh_true : r_pair.pointee.inhabited = true := by
     rw [hinh, List.all_eq_true]
     exact fun f hf => hf_inh f hf
@@ -1053,7 +1259,7 @@ private theorem main_optU32_wf_and_inhabited
   have hinh_true : r_opt.pointee.inhabited = true := by
     rw [hinh, List.any_eq_true]
     simp only [List.mapM_cons, List.mapM_nil, bind, Except.bind, Pure.pure, Except.pure] at hmvars
-    cases hrv : MiniRust.Poly.resolvePoly? X86_64 pc.bundle
+    cases hrv : MiniRust.Poly.resolvePoly? X86_64 pc.bundle.withFreshClosures
         { tyArgs := rTys', constArgs := mConsts', traitArgs := rTraits' } tv0Id with
     | error _ => rw [hrv] at hmvars; simp at hmvars
     | ok rv =>
@@ -1087,7 +1293,8 @@ private theorem main_lval_addrOf_local_mut
     (hba_pos : 0 < ba) (hend_inb : SpecInt.inBounds (ba + sz.bytes) .Unsigned (Target.ptrSize X86_64) = true)
     (hal_ok : al.isAligned ba = true)
     (hsz_inb : SpecInt.inBounds sz.bytes .Signed (Target.ptrSize X86_64) = true)
-    (hno : v_x.hasOuterLoan = false) (hbot : v_x.hasNoBot = true) (huc : v_x.hasNoOuterUnsafeCell = true) :
+    (hno : v_x.hasOuterLoan = false) (hbot : v_x.hasNoBot = true) (huc : v_x.hasNoOuterUnsafeCell = true)
+    (hadt : rty.pointee.freeze = true ∨ v_x.hasNoOuterAdt = true) :
     localPlace X86_64 fr x id ba rty.ty sz al ∗
       locOwn (GF := GF) γf (.alloc id) pty v_x ⊢@{IProp GF}
       LValWP κ0 γt γf SpawnOblig TermPost tid ⊤ F F self
@@ -1153,7 +1360,8 @@ private theorem main_lval_addrOf_local_mut
     icases stackSlotTok_to_live_place_inbounds id .Stack ba sz al $$ Htok with ⟨Htok, #Hinb0⟩
     icases (by rw [hba'] : ownValPlace κ0 γt (stackPlace id ba') pty v_x ⊢
       ownValPlace κ0 γt (stackPlace id ba) pty v_x) $$ Hplace with Hplace
-    icases (ownValPlace_iff_ownVal hFuel hSemWf κ0 hres γt (stackPlace id ba) v_x hno hbot huc).mp $$ Hplace with
+    have hsized : rty.pointee.layout.isSized = true := by rw [hpt]; rfl
+    icases (ownValPlace_iff_ownVal hFuel hSemWf κ0 hres hsized γt (stackPlace id ba) v_x hno hbot huc hadt).mp $$ Hplace with
       ⟨%mv, Hpts, #Hconc, Hno⟩
     ihave Hchk := iwp_checkPtrDerefLang_live SpawnOblig NoErrPost tid (Ms := ⊤) pc.env
       (stackPlace id ba) (.own 1) mv rty.ty (.Ref .Mutable rty.pointee) rty.pointee sz al
@@ -1162,7 +1370,7 @@ private theorem main_lval_addrOf_local_mut
       dsimp only [stackPlace]; iexact Hinb0
     iapply wpi_wand $$ Hchk
     iintro %_ Hpts'
-    ihave Hplace' := (ownValPlace_iff_ownVal hFuel hSemWf κ0 hres γt (stackPlace id ba) v_x hno hbot huc).mpr $$
+    ihave Hplace' := (ownValPlace_iff_ownVal hFuel hSemWf κ0 hres hsized γt (stackPlace id ba) v_x hno hbot huc hadt).mpr $$
       [Hpts' Hconc Hno]
     · iexists mv; iframe Hpts' Hconc Hno
     ihave Hcell' : locCells κ0 γt (.alloc id) ⟨pty, v_x⟩ $$ [Htok Hplace']
@@ -1289,7 +1497,8 @@ private theorem main_lupd_unpack_loanMut
     {rty : ResolvedTy} {sz : Size} {al : Align}
     (hres : κ0.resolvePoly? pty false 64 = .ok rty)
     (hlay : rty.ty.layout? X86_64 = some (.Sized sz al))
-    (hres_cal : ∃ rc, κ_callee.resolvePoly? pty_callee false 64 = .ok rc ∧ rc.ty = rty.ty)
+    (hres_cal : ∃ rc, κ_callee.resolvePoly? pty_callee false 64 = .ok rc ∧ rc.ty = rty.ty ∧
+      rc.pointee.layout.isSized = true ∧ (rc.pointee.freeze = true ∨ v'.hasNoOuterAdt = true))
     (hno : v'.hasOuterLoan = false) (hbot : v'.hasNoBot = true) (huc : v'.hasNoOuterUnsafeCell = true) :
     alloc_info (T := X86_64) id .Stack ba sz al ∗
     locOwn (GF := GF) γf (.alloc id) pty (.loanMut ℓ) ∗
@@ -1298,7 +1507,7 @@ private theorem main_lupd_unpack_loanMut
         (iprop(stackSlotTok X86_64 id .Stack ba sz al ∗
           ∃ mv : MrValue, live_place_pts X86_64 pc.env (stackPlace id ba) (.own 1) mv rty.ty)) := by
   iintro ⟨#Hinfo, Hfrag, Hmut⟩
-  obtain ⟨rc, hrc, hrc_ty⟩ := hres_cal
+  obtain ⟨rc, hrc, hrc_ty, hrc_sized, hrc_adt⟩ := hres_cal
   ihave Hfree := main_free_stack_loanMut κ0 γt γf id pty ℓ $$ Hfrag
   iapply (LUpd_mono κ0 γt γf) $$ [Hmut] Hfree
   iintro ⟨%ba', %sz', %al', %rty', ⟨%hres', %hlay'⟩, Htok, #Haddr⟩
@@ -1312,7 +1521,7 @@ private theorem main_lupd_unpack_loanMut
   icases (by rw [hba_eq] : (ℓ ↦addr stackPlace id ba') ⊢ (ℓ ↦addr stackPlace id ba)) $$ Haddr with #Haddr'
   isplitl [Htok']; · iexact Htok'
   icases main_loanMutTok_unpack_live hFuel hSemWf κ_callee γt (stackPlace id ba) ℓ pty_callee v'
-    hrc hno hbot huc $$ Haddr' Hmut with ⟨%mv, Hpts⟩
+    hrc hrc_sized hno hbot huc hrc_adt $$ Haddr' Hmut with ⟨%mv, Hpts⟩
   rw [hrc_ty]
   iexists mv; iexact Hpts
 
@@ -1523,6 +1732,8 @@ private theorem main_polyStmtsWP_assign_loc_uninit
     (hwf : rty.ty.Wf X86_64 pc.env.prog)
     (v_new : LLBCVal) (mv_new : MrValue)
     (hno : v_new.hasOuterLoan = false) (hbot : v_new.hasNoBot = true) (huc : v_new.hasNoOuterUnsafeCell = true)
+    (hsized : rty.pointee.layout.isSized = true)
+    (hadt : rty.pointee.freeze = true ∨ v_new.hasNoOuterAdt = true)
     (hconc : ⊢@{IProp GF} concretizesPoly κ0 pty v_new mv_new)
     (hown : ⊢@{IProp GF} (evalTyAppPreds κ0 (TyApp.ofPoly κ0 pty)).ownNoAddr γt v_new)
     (hval : ∀ mSrc,
@@ -1565,7 +1776,8 @@ private theorem main_polyStmtsWP_assign_loc_uninit
                 TyApp.TraitRefsWf X86_64 pc.env.prog t_dst ∧
                 TyApp.resolve? X86_64 pc κ0 t_dst false 64 = .ok rty_dst ∧
                 rty_dst.ty.Wf X86_64 pc.env.prog ∧
-                v_new'.hasOuterLoan = false ∧ v_new'.hasNoBot = true ∧ v_new'.hasNoOuterUnsafeCell = true⌝ ∗
+                v_new'.hasOuterLoan = false ∧ v_new'.hasNoBot = true ∧ v_new'.hasNoOuterUnsafeCell = true ∧
+                rty_dst.pointee.layout.isSized = true ∧ (rty_dst.pointee.freeze = true ∨ v_new'.hasNoOuterAdt = true)⌝ ∗
               alloc_info (T := X86_64) id' .Stack ba' sz₀ al₀ ∗
               HasHolePlace κ0 (TyApp.ofPoly κ0 pty') (stackPlace id' ba') v_loc hole t_dst p_dst .bot ∗
               locOwn (GF := GF) γf (.alloc id') pty' v_loc ∗
@@ -1587,7 +1799,7 @@ private theorem main_polyStmtsWP_assign_loc_uninit
     subst hmv hmty
     iexists id, pty, .bot, ba, sz, al, [], TyApp.ofPoly κ0 pty, rty, v_new
     isplitr
-    · ipureintro; exact ⟨rfl, rfl, hwide, htr, hres_app, hwf, hno, hbot, huc⟩
+    · ipureintro; exact ⟨rfl, rfl, hwide, htr, hres_app, hwf, hno, hbot, huc, hsized, hadt⟩
     iunfold localPlace at Hloc'
     icases Hloc' with ⟨_, #Hinfo⟩
     isplitr; · iexact Hinfo
@@ -1639,6 +1851,7 @@ private theorem main_polyStmtsWP_assign_addrOf_mut
     (hal_ok : al_x.isAligned ba_x = true)
     (hsz_inb : SpecInt.inBounds sz_x.bytes .Signed (Target.ptrSize X86_64) = true)
     (hno : v_x.hasOuterLoan = false) (hbot : v_x.hasNoBot = true) (huc : v_x.hasNoOuterUnsafeCell = true)
+    (hadt_x : rty_x.pointee.freeze = true ∨ v_x.hasNoOuterAdt = true)
     (hfty_r : fr.func.locals.get ⟨mkName r⟩ = some rty_ref.ty)
     (hget_r : fr.locals.get ⟨mkName r⟩ = some { addr := ba_r, provenance := some (id_r, ()) })
     (TermCont : Thread (BasicMem X86_64) → IProp GF) :
@@ -1714,7 +1927,7 @@ private theorem main_polyStmtsWP_assign_addrOf_mut
     subst hp_r hty_r
     ihave Hval := main_lval_addrOf_local_mut hFuel hSemWf κ0 γt γf (threadWP pc.env TermPost) NoErrPost tid
       th0 fr x id_x ba_x pty v_x
-      hcur hres_x hlay_x hpt_x hinh_x hba_pos hend_inb hal_ok hsz_inb hno hbot huc $$ [Hfrag_x']
+      hcur hres_x hlay_x hpt_x hinh_x hba_pos hend_inb hal_ok hsz_inb hno hbot huc hadt_x $$ [Hfrag_x']
     · isplitr; · iexact Hloc_x'
       iexact Hfrag_x'
     iapply (LValWP_wand κ0 γt γf (threadWP pc.env TermPost) NoErrPost tid) $$ [Hpts_r'] Hval
@@ -2071,7 +2284,9 @@ private theorem main_lval_load_refMut
     (hres_c : κ_c.resolvePoly? pty_c false 64 = .ok rty_c)
     (hlay_c : rty_c.ty.layout? X86_64 = some (.Sized sz_x al_x))
     (hpt_c : pointee.layout = .Sized sz_x al_x)
-    (hno : v_x.hasOuterLoan = false) (hbot : v_x.hasNoBot = true) (huc : v_x.hasNoOuterUnsafeCell = true) :
+    (hno : v_x.hasOuterLoan = false) (hbot : v_x.hasNoBot = true) (huc : v_x.hasNoOuterUnsafeCell = true)
+    (hsized_c : rty_c.pointee.layout.isSized = true)
+    (hadt_c : rty_c.pointee.freeze = true ∨ v_x.hasNoOuterAdt = true) :
     localPlace X86_64 fr r id_r ba_r (.Ptr (.Ref .Mutable pointee)) sz_r al_r -∗
     live_place_pts X86_64 pc.env (stackPlace id_r ba_r) (.own 1)
       (.Ptr (stackPlace id_x ba_x).ptr) (.Ptr (.Ref .Mutable pointee)) -∗
@@ -2102,7 +2317,7 @@ private theorem main_lval_load_refMut
     icases Hmut with ⟨%p', #Haddr', Hplace⟩
     icases loanAddrTok_agree_wand (GF := GF) $$ Ha Haddr' with %hp_eq
     subst hp_eq
-    icases (ownValPlace_iff_ownVal hFuel hSemWf κ_c hres_c γt (stackPlace id_x ba_x) v_x hno hbot huc).mp $$
+    icases (ownValPlace_iff_ownVal hFuel hSemWf κ_c hres_c hsized_c γt (stackPlace id_x ba_x) v_x hno hbot huc hadt_c).mp $$
       Hplace with ⟨%mv_x, Hpts_x, #Hconc_x, Hno_x⟩
     ihave Hchk := iwp_checkValueDerefLang_ptr_live SpawnOblig NoErrPost tid (Ms := ⊤) pc.env
       (stackPlace id_x ba_x) (.own 1) mv_x rty_c.ty (.Ref .Mutable pointee) pointee sz_x al_x
@@ -2111,7 +2326,7 @@ private theorem main_lval_load_refMut
       iexact Hi
     iapply wpi_wand $$ Hchk
     iintro %_ Hpts_x'
-    ihave Hplace' := (ownValPlace_iff_ownVal hFuel hSemWf κ_c hres_c γt (stackPlace id_x ba_x) v_x hno hbot huc).mpr $$
+    ihave Hplace' := (ownValPlace_iff_ownVal hFuel hSemWf κ_c hres_c hsized_c γt (stackPlace id_x ba_x) v_x hno hbot huc hadt_c).mpr $$
       [Hpts_x' Hno_x]
     · iexists mv_x; isplitl [Hpts_x']; · iexact Hpts_x'
       isplitr; · iexact Hconc_x
@@ -2155,7 +2370,8 @@ private theorem main_refMut_arg_facts
   have hconc_rw : concretizesPoly κ_c refMutP (.borrowMut ℓ v_in) (.Ptr p.ptr) =
       iprop(∃ p' : MrPlace, ⌜(Value.Ptr p.ptr : MrValue) = .Ptr p'.ptr⌝ ∗ (ℓ ↦addr p') ∗
         val_valid X86_64 pc.env (.Ptr p'.ptr) r_ref.ty) := by
-    unfold concretizesPoly concretizesApp
+    unfold concretizesPoly concretizesApp concretizesPolyApp
+    simp only [TyApp.polyWith_true]
     dsimp only [TyApp.ofPoly] at hres_ref_app ⊢
     rw [hres_ref_app, hrl, htrs, hgp_ref]
   have hna_rw : ownValNoAddr κ_c γt refMutP (.borrowMut ℓ v_in) =
@@ -2173,11 +2389,33 @@ private theorem main_refMut_arg_facts
     isplitr; · iexact Haddr
     iexact Hplace
 
+omit [OutputGS GF] [ThreadStatusGS GF] [ParLockGS GF] in
+private theorem instCtx_monoEnv_dynKeysNorm_empty
+    {pc : ProgCtx X86_64} {sem : SemCtx X86_64 GF pc}
+    (κ : InstCtx X86_64 GF pc sem)
+    (htys : κ.tyArgs = []) (htrs : κ.traitArgs = []) :
+    EnvDynKeysNorm κ.monoEnv := by
+  refine EnvDynKeysNorm.of_empty_parents rfl (fun r hr => ?_) (fun tr htr => ?_) (fun _ h => by cases h)
+  · simp [InstCtx.monoEnv, htys] at hr
+  · simp [InstCtx.monoEnv, htrs] at htr
+
+omit [OutputGS GF] [ThreadStatusGS GF] [ParLockGS GF] in
+private theorem monoEnv_singleton_dynKeysNorm
+    {pc : ProgCtx X86_64} {sem : SemCtx X86_64 GF pc}
+    (κ0 : InstCtx X86_64 GF pc sem)
+    (harg_nil : κ0.tyArgs = []) (htr_nil : κ0.traitArgs = [])
+    (id : PolyTyId) (r : ResolvedTy) (hres : κ0.resolvePoly? id false 64 = .ok r) :
+    EnvDynKeysNorm { tyArgs := [r], constArgs := [], traitArgs := [] } := by
+  have hr := resolvePoly?_dynKeysNorm X86_64 pc.bundle κ0.monoEnv
+    (instCtx_monoEnv_dynKeysNorm_empty κ0 harg_nil htr_nil) id false 64 true true r hres
+  refine EnvDynKeysNorm.of_empty_parents rfl (fun r' hr' => ?_) (fun _ h => by simp at h) (fun _ h => by cases h)
+  simp only [List.mem_singleton] at hr'; subst hr'; exact hr
+
 /-- Instantiation helper for `match_option<u32>` matching `main_optU32_to_optTv0_ownValPlace`'s `κ_opt`. -/
 private theorem main_inst_matchOpt_u32
     {pc : ProgCtx X86_64} {sem : SemCtx X86_64 GF pc}
     (TermPost : TerminationInfo → IProp GF)
-    (SwapGuard : InstCtx X86_64 GF pc sem → LLBCThreadId → Loan → Loan → LLBCVal → LLBCVal → IProp GF)
+    (_SwapGuard : InstCtx X86_64 GF pc sem → LLBCThreadId → Loan → Loan → LLBCVal → LLBCVal → IProp GF)
     (OptGuard : InstCtx X86_64 GF pc sem → LLBCThreadId → Loan → LLBCVal → IProp GF)
     (tbl : MonoTables)
     (hpoly : pc.bundle.polyTypes = swapShowcaseBundle.polyTypes)
@@ -2188,15 +2426,18 @@ private theorem main_inst_matchOpt_u32
     (hSemOwnWf : SemCtxOwnValWf sem)
     (hShareWf : SemCtxShareWf sem)
     (κ0 : InstCtx X86_64 GF pc sem)
+    (harg_nil : κ0.tyArgs = []) (htr_nil : κ0.traitArgs = [])
     (r_u32 : ResolvedTy) (hres_u32 : κ0.resolvePoly? u32Id false 64 = .ok r_u32)
     (fnName : FnName) (func : Function)
     (hkey : tbl.fnOfKey { funId := matchOptFunId, env := { tyArgs := [r_u32], constArgs := [], traitArgs := [] } } = some fnName)
     (hfn : pc.env.prog.functions.get fnName = some func)
-    (hinst_swap : ∀ (κ : InstCtx X86_64 GF pc sem) (fnName : FnName) (func : Function),
+    (_hinst_swap : ∀ (κ : InstCtx X86_64 GF pc sem) (fnName : FnName) (func : Function),
+      EnvDynKeysNorm κ.monoEnv →
       tbl.fnOfKey { funId := swapFunId, env := κ.monoEnv } = some fnName →
       pc.env.prog.functions.get fnName = some func →
       StandardFunInst X86_64 pc.bundle pc.env.prog tbl swapPolyFun κ.monoEnv func)
     (hinst_opt : ∀ (κ : InstCtx X86_64 GF pc sem) (fnName : FnName) (func : Function),
+      EnvDynKeysNorm κ.monoEnv →
       tbl.fnOfKey { funId := matchOptFunId, env := κ.monoEnv } = some fnName →
       pc.env.prog.functions.get fnName = some func →
       StandardFunInst X86_64 pc.bundle pc.env.prog tbl matchOptPolyFun κ.monoEnv func) :
@@ -2218,9 +2459,11 @@ private theorem main_inst_matchOpt_u32
     simpa [InstCtx.monoEnv] using hm
   obtain ⟨I, hI⟩ := List.length_eq_one_iff.mp hlen
   refine ⟨I, hI, ?_⟩
-  exact showcase_poly_enum_match_oracle_parametric TermPost SwapGuard OptGuard tbl
-    hpoly hadts hwide hFuel hSemOwnWf hinst_swap hinst_opt κ_opt I hI rfl rfl fnName func
-    (hmono ▸ hkey) hfn
+  have hκ_norm : EnvDynKeysNorm κ_opt.monoEnv :=
+    hmono ▸ monoEnv_singleton_dynKeysNorm κ0 harg_nil htr_nil u32Id r_u32 hres_u32
+  have hstd := hinst_opt κ_opt fnName func hκ_norm (hmono ▸ hkey) hfn
+  iapply (matchOptionPolySpec_verified TermPost OptGuard hFuel hSemOwnWf κ_opt tbl func ⟨I, hI, rfl, rfl⟩ hstd)
+  ipureintro; exact ⟨hpoly, hadts, hwide⟩
 
 omit [OutputGS GF] [ThreadStatusGS GF] [ParLockGS GF] in
 /-- Symbolic-`fuel` resolution of `.Ref .Mutable inner` without unfolding `scalarResolved?`. -/
@@ -2229,16 +2472,17 @@ private theorem main_resolve_refMut
     (κ : InstCtx X86_64 GF pc sem)
     {refMutP inner : PolyTyId} {r_in : ResolvedTy} {sz : Size} {al : Align}
     (hgp : getPolyTy? pc.bundle refMutP = .ok (.Ref .Mutable inner))
-    (hres_in : κ.resolvePoly? inner false 62 = .ok r_in)
+    (hres_in : MiniRust.Poly.resolvePoly? X86_64 pc.bundle κ.monoEnv inner false 63 false false = .ok r_in)
     (hpt_lay : r_in.pointee.layout = .Sized sz al) :
-    κ.resolvePoly? refMutP false 64 = .ok
-      { ty := .Ptr (.Ref .Mutable r_in.pointee),
-        pointee := {
-          layout := .Sized (Target.ptrSize X86_64) (Target.ptrAlign X86_64),
-          inhabited := true, unsafe_cells := .Sized [], freeze := true, unpin := true
-        } } := by
-  have hres_po : MiniRust.Poly.resolvePoly? X86_64 pc.bundle κ.monoEnv inner true 62 = .ok r_in :=
-    resolvePoly?_allowPo_mono 62 κ.monoEnv inner false r_in hres_in
+    ∃ r_ref : ResolvedTy,
+      κ.resolvePoly? refMutP false 64 = .ok r_ref ∧
+      r_ref.ty = .Ptr (.Ref .Mutable r_in.pointee) ∧
+      r_ref.pointee = {
+        layout := .Sized (Target.ptrSize X86_64) (Target.ptrAlign X86_64),
+        inhabited := r_in.pointee.inhabited, unsafe_cells := .Sized [], freeze := true, unpin := true
+      } := by
+  have hres_po : MiniRust.Poly.resolvePoly? X86_64 pc.bundle κ.monoEnv inner true 63 false false = .ok r_in :=
+    resolvePoly?_allowPo_mono_gen 63 κ.monoEnv inner false false false r_in hres_in
   have hpt_eq : r_in.pointee =
       { layout := .Sized sz al,
         inhabited := r_in.pointee.inhabited,
@@ -2257,15 +2501,17 @@ private theorem main_resolve_refMut
             unpin := r_in.pointee.unpin }),
           pointee := {
             layout := .Sized (Target.ptrSize X86_64) (Target.ptrAlign X86_64),
-            inhabited := true, unsafe_cells := .Sized [], freeze := true, unpin := true
-          } } := by
-    unfold MiniRust.Poly.resolvePoly? resolvePointee?
+            inhabited := r_in.pointee.inhabited, unsafe_cells := .Sized [], freeze := true, unpin := true
+          },
+          isCycleStub := r_in.isCycleStub,
+          nominalKey := .ref .Mutable r_in.nominalKey } := by
+    unfold MiniRust.Poly.resolvePoly?
     rw [hgp]
     simp only [bind, Except.bind, Pure.pure, Except.pure, hres_po]
-    conv => lhs; arg 2; arg 1; arg 2; rw [hpt_eq]
+    rw [hpt_eq]
     rfl
   rw [← hpt_eq] at hsr
-  exact hsr
+  exact ⟨_, hsr, rfl, rfl⟩
 
 /-- Pure helper unpacking `mainPolyFun` block 3 (`StorageDead 13, 12, 11; _0 = (); Return`). -/
 private theorem main_bb3_stmts_inst
@@ -2295,7 +2541,8 @@ private theorem main_bb3_stmts_inst
   obtain ⟨mbb3, hmbb3_get, hbi3⟩ := hstd.blocks_ok 3 pbb3 (by simp [mainPolyFun, pbb3])
   rcases mbb3 with ⟨mStmts3, mTerm3, mKind3⟩
   rcases hbi3 with ⟨hstmts3, hterm3, _hkind3⟩
-  cases hstmts3 with
+  have hstmts3' := StmtListInst.to_listRel_of_no_local_nonEntry_validate hstmts3 (by simp [pbb3])
+  cases hstmts3' with
   | cons hst0 hrel1 =>
   cases hrel1 with
   | cons hst1 hrel2 =>
@@ -2353,7 +2600,6 @@ private theorem main_block3_wp
     (hu32_lay : r_u32.ty.layout? X86_64 = some (.Sized sz_u32 al_u32))
     (hres_opt : κ0.resolvePoly? optU32Id false 64 = .ok r_opt)
     (hopt_lay : r_opt.ty.layout? X86_64 = some (.Sized sz_opt al_opt))
-    (hres_opt_c : ∃ rc, κ_opt.resolvePoly? optTv0Id false 64 = .ok rc ∧ rc.ty = r_opt.ty)
     (hres_ref_opt : κ0.resolvePoly? refMutOptU32Id false 64 = .ok r_ref_opt)
     (href_opt_lay : r_ref_opt.ty.layout? X86_64 = some (.Sized sz_ref al_ref))
     (hfr3_locs : fr3.locals =
@@ -2362,7 +2608,9 @@ private theorem main_block3_wp
         ⟨mkName 13⟩ { addr := ba13, provenance := some (id13, ()) })
     (n : Int) (ℓ11 : Loan) (v_opt : LLBCVal)
     (hv_opt_no : v_opt.hasOuterLoan = false) (hv_opt_bot : v_opt.hasNoBot = true)
-    (hv_opt_uc : v_opt.hasNoOuterUnsafeCell = true) :
+    (hv_opt_uc : v_opt.hasNoOuterUnsafeCell = true)
+    (hres_opt_c : ∃ rc, κ_opt.resolvePoly? optTv0Id false 64 = .ok rc ∧ rc.ty = r_opt.ty ∧
+      rc.pointee.layout.isSized = true ∧ (rc.pointee.freeze = true ∨ v_opt.hasNoOuterAdt = true)) :
     stackSlotTok X86_64 id0 .Stack ret_ptr.addr sz0 al0 ∗
     live_place_pts_uninit X86_64 pc.env { ptr := ret_ptr.widen none, aligned := true } (.own 1) r_unit.ty ∗
     live_place_pts_uninit X86_64 pc.env { ptr := caller_ret_ptr.widen none, aligned := true } (.own 1) r_unit.ty ∗
@@ -2572,10 +2820,11 @@ private theorem main_valueInst_const_u32
   cases hv with
   | constantEnumInt _ _ _ _ _ _ _ _ _ h1 => rw [hres_ty] at h1; cases h1
   | constantUnitInt _ _ _ _ _ h1 => rw [hres_ty] at h1; cases h1
-  | constant _ _ mTy mv h1 hc =>
+  | constant _ _ mTy mv h1 _ hc =>
     rw [hres_ty] at h1; injection h1 with hty; subst hty
-    cases hc
-    rfl
+    dsimp [scU32Ty] at hc
+    cases hc with
+    | intPlain => rfl
 
 /-- Pure helper unpacking `ValueInst` for `MyOption<u32>::Some(42)`. -/
 private theorem main_valueInst_optU32_some42
@@ -2590,7 +2839,7 @@ private theorem main_valueInst_optU32_some42
     ∃ varTy : MiniRust.Ty,
       mSrc = .Variant 1 (.Tuple [.Constant (.Int 42) scU32Ty] varTy) r_opt.ty := by
   cases hv with
-  | variantOther _ _ _ _ _ _ _ _ hne => exact absurd rfl (hne [.Constant (.Int 42 scU32Int) u32Id] u32Id)
+  | variantOther _ _ _ _ _ _ _ hne => exact absurd rfl (hne [.Constant (.Int 42 scU32Int) u32Id] u32Id)
   | variantTuple _ _ _ _ _ mEnumTy variantTy disc mElems hres_en hdisc _ hvl =>
     have hres_opt_ty : MiniRust.Poly.resolvePolyTy? X86_64 pc.bundle monoEnv optU32Id = .ok r_opt.ty := by
       unfold MiniRust.Poly.resolvePolyTy?
@@ -2640,6 +2889,7 @@ private theorem main_termInst_call_oneArgFun
     {cc : CallingConvention} {args : List PolyArgumentExpr} {ret : PolyPlaceExpr} {nb : Nat}
     {mTerm : Terminator}
     (hres : MiniRust.Poly.resolvePoly? X86_64 pc.bundle monoEnv pty false 64 = .ok rty)
+    (hnot_addr : ∀ p ptrTy, args ≠ [.ByValue (.AddrOf p ptrTy)])
     (ht : TermInst X86_64 pc.bundle pc.env.prog tbl monoEnv
       (.Call (.Fun { funId, typeArgs := [pty], constArgs := [], traitRefs := [] }) cc args ret (some nb) none)
       mTerm) :
@@ -2649,16 +2899,23 @@ private theorem main_termInst_call_oneArgFun
       pc.env.prog.functions.get fnName = some fn ∧
       ListRel (ArgInst X86_64 pc.bundle pc.env.prog tbl monoEnv) args mArgs ∧
       PlaceInst X86_64 pc.bundle pc.env.prog tbl monoEnv ret mRet := by
+  have hres_po : MiniRust.Poly.resolvePoly? X86_64 pc.bundle monoEnv pty true 64 = .ok rty :=
+    resolvePoly?_allowPo_mono 64 monoEnv pty false rty hres
   have hrc_eq : resolveCalleeFull? X86_64 pc.bundle monoEnv
       (.Fun { funId, typeArgs := [pty], constArgs := [], traitRefs := [] }) =
       .ok (.mono { funId, env := { tyArgs := [rty], constArgs := [], traitArgs := [] } }) := by
-    unfold resolveCalleeFull?
-    simp only [List.mapM_cons, List.mapM_nil, bind, Except.bind, Pure.pure, Except.pure, hres]
+    unfold resolveCalleeFull? MiniRust.Poly.resolveTraitRefsWithParents?
+    simp only [List.mapM_cons, List.mapM_nil, bind, Except.bind, Pure.pure, Except.pure, hres_po]
+    rfl
   cases ht with
   | callNoopDestruct _ _ _ _ _ _ _ hci =>
     cases hci with
     | noopDestruct hrc => rw [hrc_eq] at hrc; cases hrc
-  | callDynByVal _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ hrc =>
+  | callElidedDestructGoto _ _ _ _ _ _ hex =>
+    rcases hex with ⟨p, ptrTy, _, hp, _⟩
+    exact absurd hp (hnot_addr p ptrTy)
+  | callDynByVal =>
+    rename_i hrc _ _
     rw [hrc_eq] at hrc; cases hrc
   | call _ _ _ _ _ _ fnName mArgs mRet hci hargs hret =>
     cases hci with
@@ -2719,12 +2976,13 @@ private theorem main_bb2_stmts_inst
   obtain ⟨mbb2, hmbb2_get, hbi2⟩ := hstd.blocks_ok 2 pbb2 (by simp [mainPolyFun, pbb2])
   rcases mbb2 with ⟨mStmts2, mTerm2, mKind2⟩
   rcases hbi2 with ⟨hstmts2, hterm2, _hkind2⟩
-  rcases hstmts2 with _ | ⟨hst0, hstmts2⟩; rcases hstmts2 with _ | ⟨hst1, hstmts2⟩
-  rcases hstmts2 with _ | ⟨hst2, hstmts2⟩; rcases hstmts2 with _ | ⟨hst3, hstmts2⟩
-  rcases hstmts2 with _ | ⟨hst4, hstmts2⟩; rcases hstmts2 with _ | ⟨hst5, hstmts2⟩
-  rcases hstmts2 with _ | ⟨hst6, hstmts2⟩; rcases hstmts2 with _ | ⟨hst7, hstmts2⟩
-  rcases hstmts2 with _ | ⟨hst8, hstmts2⟩; rcases hstmts2 with _ | ⟨hst9, hstmts2⟩
-  cases hstmts2
+  have hstmts2' := StmtListInst.to_listRel_of_no_local_nonEntry_validate hstmts2 (by simp [pbb2])
+  rcases hstmts2' with _ | ⟨hst0, hstmts2'⟩; rcases hstmts2' with _ | ⟨hst1, hstmts2'⟩
+  rcases hstmts2' with _ | ⟨hst2, hstmts2'⟩; rcases hstmts2' with _ | ⟨hst3, hstmts2'⟩
+  rcases hstmts2' with _ | ⟨hst4, hstmts2'⟩; rcases hstmts2' with _ | ⟨hst5, hstmts2'⟩
+  rcases hstmts2' with _ | ⟨hst6, hstmts2'⟩; rcases hstmts2' with _ | ⟨hst7, hstmts2'⟩
+  rcases hstmts2' with _ | ⟨hst8, hstmts2'⟩; rcases hstmts2' with _ | ⟨hst9, hstmts2'⟩
+  cases hstmts2'
   rename_i ms0 ms1 ms2 ms3 ms4 ms5 ms6 ms7 ms8 ms9
   have hst6_cp := hst6
   cases hst6 with | assign _ _ _ _ hd6 hs6 =>
@@ -2733,7 +2991,7 @@ private theorem main_bb2_stmts_inst
   subst hms6_eq
   have hterm2_cp := hterm2
   obtain ⟨fnName_opt, fn_opt, mArgs, mRet, hmTerm2, hkey_opt, hfn_opt, hargs, hret⟩ :=
-    main_termInst_call_oneArgFun hres_u32 hterm2
+    main_termInst_call_oneArgFun hres_u32 (fun _ _ h => by cases h) hterm2
   subst hmTerm2
   rcases hargs with _ | ⟨ha0, hargs⟩
   cases hargs
@@ -2805,10 +3063,12 @@ private theorem main_bb2_call_wp
     (hstd : StandardFunInst X86_64 pc.bundle pc.env.prog tbl mainPolyFun κ0.monoEnv mainFn)
     (harg_nil : κ0.tyArgs = []) (hc_nil : κ0.constArgs = []) (htr_nil : κ0.traitArgs = [])
     (hinst_swap : ∀ (κ : InstCtx X86_64 GF pc (SemCtx.empty (GF := GF))) (fnName : FnName) (func : Function),
+      EnvDynKeysNorm κ.monoEnv →
       tbl.fnOfKey { funId := swapFunId, env := κ.monoEnv } = some fnName →
       pc.env.prog.functions.get fnName = some func →
       StandardFunInst X86_64 pc.bundle pc.env.prog tbl swapPolyFun κ.monoEnv func)
     (hinst_opt : ∀ (κ : InstCtx X86_64 GF pc (SemCtx.empty (GF := GF))) (fnName : FnName) (func : Function),
+      EnvDynKeysNorm κ.monoEnv →
       tbl.fnOfKey { funId := matchOptFunId, env := κ.monoEnv } = some fnName →
       pc.env.prog.functions.get fnName = some func →
       StandardFunInst X86_64 pc.bundle pc.env.prog tbl matchOptPolyFun κ.monoEnv func)
@@ -2828,7 +3088,6 @@ private theorem main_bb2_call_wp
     (hres_u32 : κ0.resolvePoly? u32Id false 64 = .ok r_u32)
     (hu32_ty : r_u32.ty = scU32Ty)
     (hres_opt : κ0.resolvePoly? optU32Id false 64 = .ok r_opt)
-    (_hres_opt_62 : κ0.resolvePoly? optU32Id false 62 = .ok r_opt)
     (hopt_wf : r_opt.ty.Wf X86_64 pc.env.prog)
     (hopt_lay : r_opt.ty.layout? X86_64 = some (.Sized sz_opt al_opt))
     (hopt_pt : r_opt.pointee.layout = .Sized sz_opt al_opt)
@@ -2898,7 +3157,7 @@ private theorem main_bb2_call_wp
     fun _ _ ℓ v_opt => iprop(⌜ℓ = ℓ11 ∧ v_opt = .variant 1 [.int 42]⌝)
   obtain ⟨I, hI, hspec_opt⟩ := main_inst_matchOpt_u32 TermPost (fun _ _ _ _ _ _ => iprop(emp)) OptG tbl
     hpoly hadts hwide hFuel SemCtxPredsWf.empty SemCtxOwnValWf.empty SemCtxShareWf.empty
-    κ0 r_u32 hres_u32 fnName_opt fn_opt hkey_opt hfn_opt hinst_swap hinst_opt
+    κ0 harg_nil htr_nil r_u32 hres_u32 fnName_opt fn_opt hkey_opt hfn_opt hinst_swap hinst_opt
   let κ_opt := buildCalleeInstCtx hFuel SemCtxPredsWf.empty SemCtxOwnValWf.empty SemCtxShareWf.empty
     κ0 [u32Id] [r_u32] (by rw [List.mapM_cons, List.mapM_nil, hres_u32]; rfl)
     (fun pty hp => by simp only [List.mem_singleton] at hp; subst hp; exact u32Id_shareable hpoly κ0) [] []
@@ -2906,11 +3165,13 @@ private theorem main_bb2_call_wp
     simpa [κ_opt] using buildCalleeInstCtx_monoEnv hFuel SemCtxPredsWf.empty SemCtxOwnValWf.empty
       SemCtxShareWf.empty κ0 [u32Id] [r_u32] (by rw [List.mapM_cons, List.mapM_nil, hres_u32]; rfl)
       (fun pty hp => by simp only [List.mem_singleton] at hp; subst hp; exact u32Id_shareable hpoly κ0) [] []
-  have hres_opt_c : κ_opt.resolvePoly? optTv0Id false 64 = .ok r_opt := by
-    rw [main_resolve_opt_eq hpoly hadts κ0 κ_opt r_u32 hres_u32 hmono_opt]; exact hres_opt
+  have hres_opt_c : κ_opt.resolvePoly? optTv0Id false 64 = .ok r_opt :=
+    main_resolve_opt_eq hpoly hadts κ0 κ_opt r_u32 r_opt hres_u32 hmono_opt hres_opt
   have hgp_ref_opt_c : getPolyTy? pc.bundle refMutOptTv0Id = .ok (.Ref .Mutable optTv0Id) := by
     rw [getPolyTy?_eq_of_eq hpoly]; rfl
-  have hres_opt_c62 : κ_opt.resolvePoly? optTv0Id false 62 = .ok r_opt := by
+  have hres_opt_c63 : ∃ r_opt63,
+      MiniRust.Poly.resolvePoly? X86_64 pc.bundle κ_opt.monoEnv optTv0Id false 63 false false = .ok r_opt63 ∧
+      r_opt63.pointee = r_opt.pointee := by
     have hgp_7 : getPolyTy? pc.bundle optTv0Id = .ok (.Adt optDeclId [0] [] []) := by
       rw [getPolyTy?_eq_of_eq hpoly]; rfl
     have hadt_opt : findAdt? pc.bundle optDeclId = .ok optAdtDecl := by
@@ -2919,24 +3180,33 @@ private theorem main_bb2_call_wp
       rw [getPolyTy?_eq_of_eq hpoly]; rfl
     have hgp_u32 : getPolyTy? pc.bundle u32Id = .ok (.Int scU32Int) := by
       rw [getPolyTy?_eq_of_eq hpoly]; rfl
-    have hpo_u32 : r_u32.isPointeeOnly = false := by
+    have hpo_u32 : r_u32.isPointeeOnly = false ∧ r_u32.nicheTree = .none ∧ r_u32.poTree = .plain := by
       have h0 := hres_u32; unfold InstCtx.resolvePoly? at h0
-      rw [resolvePoly?_u32_any_fuel pc.bundle κ0.monoEnv false false 63 0 hgp_u32] at h0
+      rw [resolvePoly?_u32_any_env pc.bundle _ κ0.monoEnv false false 63 0 true true true true hgp_u32] at h0
       unfold MiniRust.Poly.resolvePoly? at h0; rw [hgp_u32] at h0
-      dsimp only [bind, Except.bind] at h0; injection h0 with hr; rw [← hr]
+      dsimp only [bind, Except.bind] at h0; injection h0 with hr; rw [← hr]; exact ⟨rfl, rfl, rfl⟩
     have htv0_63 : MiniRust.Poly.resolvePoly? X86_64 pc.bundle κ_opt.monoEnv tv0Id
-        (false || !adtUsesTypeVarByValue pc.bundle optAdtDecl 0) 63 = .ok r_u32 := by
-      rw [hmono_opt]; exact resolvePoly?_tv0_any_fuel pc.bundle r_u32 hpo_u32 _ 62 hgp_0
-    have htv0_61 : MiniRust.Poly.resolvePoly? X86_64 pc.bundle κ_opt.monoEnv tv0Id
-        (false || !adtUsesTypeVarByValue pc.bundle optAdtDecl 0) 61 = .ok r_u32 := by
-      rw [hmono_opt]; exact resolvePoly?_tv0_any_fuel pc.bundle r_u32 hpo_u32 _ 60 hgp_0
-    obtain ⟨entry, hlook, hpo, hty_e, hpi_e, hrpo⟩ :=
-      resolvePoly?_adt_one_lookup pc.bundle κ_opt.monoEnv 63 hgp_7 hadt_opt
+        (false || !adtUsesTypeVarByValue pc.bundle optAdtDecl 0) 63
+        (true && pc.bundle.hasPointeeOnly && adtUsesTypeVarByValue pc.bundle optAdtDecl 0 64 true) true = .ok r_u32 := by
+      rw [hmono_opt]; exact resolvePoly?_tv0_any_fuel pc.bundle r_u32 hpo_u32.1 hpo_u32.2.1 hpo_u32.2.2 _ 62 _ true hgp_0
+    have htv0_62 : MiniRust.Poly.resolvePoly? X86_64 pc.bundle κ_opt.monoEnv tv0Id
+        (false || !adtUsesTypeVarByValue pc.bundle optAdtDecl 0) 62
+        (false && pc.bundle.hasPointeeOnly && adtUsesTypeVarByValue pc.bundle optAdtDecl 0 64 true) true = .ok r_u32 := by
+      rw [hmono_opt]; exact resolvePoly?_tv0_any_fuel pc.bundle r_u32 hpo_u32.1 hpo_u32.2.1 hpo_u32.2.2 _ 61 _ true hgp_0
+    obtain ⟨entry, hlook, hpo, _hty_e, hpi_e, _hpo_r⟩ :=
+      resolvePoly?_adt_one_lookup pc.bundle κ_opt.monoEnv 63 true true hgp_7 hadt_opt
         (fun inner h => by simp [optAdtDecl] at h) htv0_63 hres_opt_c
-    exact resolvePoly?_adt_one_of_lookup pc.bundle κ_opt.monoEnv 61 hgp_7 hadt_opt
-      (fun inner h => by simp [optAdtDecl] at h) htv0_61 hlook hpo hty_e hpi_e hrpo
-  have hres_ref_opt_c := main_resolve_refMut κ_opt hgp_ref_opt_c hres_opt_c62 hopt_pt
-  have hstd_opt := hinst_opt κ_opt fnName_opt fn_opt (hmono_opt ▸ hkey_opt) hfn_opt
+    obtain ⟨r_opt63, hres63, _, hr63_pt, _⟩ :=
+      resolvePoly?_adt_one_of_lookup pc.bundle κ_opt.monoEnv 62 hgp_7 hadt_opt
+        (fun inner h => by simp [optAdtDecl] at h) htv0_62 hlook hpo hpi_e
+    exact ⟨r_opt63, hres63, hr63_pt⟩
+  obtain ⟨r_opt63, hres_opt_c63_eq, hopt63_pt⟩ := hres_opt_c63
+  obtain ⟨r_ref_opt_c, hres_ref_opt_c, hopt_arg_ref_eq_c, _hopt_arg_pt_eq_c⟩ :=
+    main_resolve_refMut κ_opt hgp_ref_opt_c hres_opt_c63_eq (hopt63_pt ▸ hopt_pt)
+  rw [hopt63_pt] at hopt_arg_ref_eq_c
+  have hκ_opt_norm : EnvDynKeysNorm κ_opt.monoEnv :=
+    hmono_opt ▸ monoEnv_singleton_dynKeysNorm κ0 harg_nil htr_nil u32Id r_u32 hres_u32
+  have hstd_opt := hinst_opt κ_opt fnName_opt fn_opt hκ_opt_norm (hmono_opt ▸ hkey_opt) hfn_opt
   obtain ⟨hwf_fn_opt, hlsz_fn_opt⟩ := function_wf_of_initOk hInit hfn_opt
   obtain ⟨r_opt_ret, hres_opt_ret, hfn_opt_ret⟩ := hstd_opt.locals_ok 0 u32Id (by simp [matchOptPolyFun])
   obtain ⟨r_opt_arg, hres_opt_arg, hfn_opt_arg⟩ := hstd_opt.locals_ok 1 refMutOptTv0Id (by simp [matchOptPolyFun])
@@ -2947,15 +3217,10 @@ private theorem main_bb2_call_wp
     rw [h1] at h0; cases h0
     rw [hstd_opt.ret_eq]; dsimp [matchOptPolyFun] at hfn_opt_ret ⊢
     rw [hu32_c_ty, ← hu32_ty] at hfn_opt_ret; exact hfn_opt_ret
-  have hopt_arg_eq : r_opt_arg = {
-      ty := .Ptr (.Ref .Mutable r_opt.pointee)
-      pointee := {
-        layout := .Sized (Target.ptrSize X86_64) (Target.ptrAlign X86_64),
-        inhabited := true, unsafe_cells := .Sized [], freeze := true, unpin := true
-      } } := by
+  have hopt_arg_eq : r_opt_arg.ty = .Ptr (.Ref .Mutable r_opt.pointee) := by
     have h0 : MiniRust.Poly.resolvePoly? X86_64 pc.bundle κ_opt.monoEnv refMutOptTv0Id false 64 = .ok r_opt_arg := hres_opt_arg
-    have h1 : MiniRust.Poly.resolvePoly? X86_64 pc.bundle κ_opt.monoEnv refMutOptTv0Id false 64 = _ := hres_ref_opt_c
-    rw [h1] at h0; cases h0; rfl
+    have h1 : MiniRust.Poly.resolvePoly? X86_64 pc.bundle κ_opt.monoEnv refMutOptTv0Id false 64 = .ok r_ref_opt_c := hres_ref_opt_c
+    rw [h1] at h0; cases h0; exact hopt_arg_ref_eq_c
   rw [hopt_arg_eq] at hfn_opt_arg
   let ptr11 : ThinPointer (BasicProvenance Unit) := { addr := ba11, provenance := some (id11, ()) }
   let ptr12 : ThinPointer (BasicProvenance Unit) := { addr := ba12, provenance := some (id12, ()) }
@@ -3024,7 +3289,8 @@ private theorem main_bb2_call_wp
     simp [LLBCVal.hasNoOuterUnsafeCell]
   ihave Hlv12 := main_lval_load_refMut hFuel SemCtxOwnValWf.empty κ0 κ0 γt γf (threadWP pc.env TermPost) NoErrPost tid
     th2 fr2_end 12 id12 ba12 r_opt.pointee (Target.ptrSize X86_64) (Target.ptrAlign X86_64)
-    id11 ba11 optU32Id ℓ11 (.variant 1 [.int 42]) hcur2 (hopt_ref_eq ▸ hwf_ref_opt) hres_opt hopt_lay hopt_pt h42_no h42_bot h42_uc $$
+    id11 ba11 optU32Id ℓ11 (.variant 1 [.int 42]) hcur2 (hopt_ref_eq ▸ hwf_ref_opt) hres_opt hopt_lay hopt_pt h42_no h42_bot h42_uc
+    (by rw [hopt_pt]; rfl) (Or.inr (by simp [LLBCVal.hasNoOuterAdt])) $$
     Hloc12' Hpts12_eq Haddr11' Hmut11' Hinb11'
   iapply (larg_byValue κ0 γt γf (threadWP pc.env TermPost) NoErrPost tid th2
     (.Load (.Local ⟨mkName 12⟩)))
@@ -3066,14 +3332,17 @@ private theorem main_bb2_call_wp
     iexists ℓ11, (.variant 1 [.int 42]), (stackPlace id11 ba11), sz_opt, al_opt, r_opt
     isplitr
     · ipureintro
-      exact ⟨hres_opt_c, hopt_pt, hopt_sz_inb, hba11_inb, hend11, h42_no, h42_bot, h42_uc⟩
+      exact ⟨hres_opt_c, hopt_pt, hopt_sz_inb, hba11_inb, hend11, h42_no, h42_bot, h42_uc, Or.inr (by simp [LLBCVal.hasNoOuterAdt])⟩
     iunfold loanMutTok at Hmut11''
     icases Hmut11'' with ⟨%p11', #Haddr11'', Hpl11''⟩
     icases loanAddrTok_agree_wand (GF := GF) $$ Haddr11' Haddr11'' with %hp11_eq
     subst hp11_eq
     ihave Hpl11_c := (main_optU32_to_optTv0_ownValPlace hpoly hadts hFuel κ0 γt (stackPlace id11 ba11)
       hres_u32 hres_opt harg_nil hc_nil htr_nil) $$ Hpl11''
-    ihave Hvv_ref_opt := hvv_ref_opt
+    have hvv_ref_opt_c : ⊢@{IProp GF}
+        val_valid X86_64 pc.env (.Ptr (stackPlace id11 ba11).ptr) r_ref_opt_c.ty := by
+      rw [hopt_arg_ref_eq_c]; exact hvv_ref_opt
+    ihave Hvv_ref_opt := hvv_ref_opt_c
     ihave ⟨Hconc_opt, Hna_opt⟩ := main_refMut_arg_facts κ_opt γt refMutOptTv0Id optTv0Id
       (stackPlace id11 ba11) ℓ11 (.variant 1 [.int 42]) hgp_ref_opt_c hres_ref_opt_c $$
       Haddr11' Hpl11_c Hvv_ref_opt
@@ -3088,7 +3357,8 @@ private theorem main_bb2_call_wp
     injection hjump' with hth_c'
     subst hth_c'
     iunfold matchOptionPolySpec at Hpost_opt
-    icases Hpost_opt with ⟨%n, %ℓ_out, %v_out, ⟨%hrv, %hcan, _⟩, Hmut11_out, %hopt_g⟩
+    icases Hpost_opt with ⟨%n, %d, %data, %ℓ_out, %v_out, ⟨%hrv, %hcan, _⟩, Hconc_out, Hmut11_out, %hopt_g⟩
+    iclear Hconc_out
     rcases hopt_g with ⟨hℓ_eq, hv_eq⟩
     rw [hℓ_eq, hv_eq]
     subst hrv
@@ -3106,8 +3376,9 @@ private theorem main_bb2_call_wp
       (by dsimp [StackFrame.jumpToBlock]; exact hfr2_pop)
       rfl rfl locals0 hloc0_entries id0 sz0 al0 hret_prov hret_pos hret_al
       id11 id12 id13 ba11 ba12 ba13 hres_unit hunit_ty hunit_lay hres_u32 hu32_lay
-      hres_opt hopt_lay ⟨r_opt, hres_opt_c, rfl⟩ hres_ref_opt href_opt_lay hfr3_loc
-      n ℓ11 (.variant 1 [.int 42]) h42_no h42_bot h42_uc)
+      hres_opt hopt_lay hres_ref_opt href_opt_lay hfr3_loc
+      n ℓ11 (.variant 1 [.int 42]) h42_no h42_bot h42_uc
+      ⟨r_opt, hres_opt_c, rfl, (by rw [hopt_pt]; rfl), Or.inr (by simp [LLBCVal.hasNoOuterAdt])⟩)
     iframe Htok0' Hpts0_u' Hcaller_u' Htok13' Hpts13_f Htok12' Hpts12''' Hfrag11' Hinfo11' Hmut11_out Hpost_ret
 
 /-- Verified Block 2 of `mainPolyFun`: unpack `ℓ7, ℓ6`, `StorageDead 10..6`, `StorageLive 11`,
@@ -3132,10 +3403,12 @@ private theorem main_block2_wp
     (hstd : StandardFunInst X86_64 pc.bundle pc.env.prog tbl mainPolyFun κ0.monoEnv mainFn)
     (harg_nil : κ0.tyArgs = []) (hc_nil : κ0.constArgs = []) (htr_nil : κ0.traitArgs = [])
     (hinst_swap : ∀ (κ : InstCtx X86_64 GF pc (SemCtx.empty (GF := GF))) (fnName : FnName) (func : Function),
+      EnvDynKeysNorm κ.monoEnv →
       tbl.fnOfKey { funId := swapFunId, env := κ.monoEnv } = some fnName →
       pc.env.prog.functions.get fnName = some func →
       StandardFunInst X86_64 pc.bundle pc.env.prog tbl swapPolyFun κ.monoEnv func)
     (hinst_opt : ∀ (κ : InstCtx X86_64 GF pc (SemCtx.empty (GF := GF))) (fnName : FnName) (func : Function),
+      EnvDynKeysNorm κ.monoEnv →
       tbl.fnOfKey { funId := matchOptFunId, env := κ.monoEnv } = some fnName →
       pc.env.prog.functions.get fnName = some func →
       StandardFunInst X86_64 pc.bundle pc.env.prog tbl matchOptPolyFun κ.monoEnv func)
@@ -3158,7 +3431,8 @@ private theorem main_block2_wp
     (hunit_lay : r_unit.ty.layout? X86_64 = some (.Sized sz0 al0))
     (hres_pair : κ0.resolvePoly? pairId false 64 = .ok r_pair)
     (hpair_lay : r_pair.ty.layout? X86_64 = some (.Sized sz_pair al_pair))
-    (hres_pair_c : ∃ rc, κ_pair.resolvePoly? tv0Id false 64 = .ok rc ∧ rc.ty = r_pair.ty)
+    (hres_pair_c : ∃ rc, κ_pair.resolvePoly? tv0Id false 64 = .ok rc ∧ rc.ty = r_pair.ty ∧
+      rc.pointee.layout.isSized = true ∧ rc.pointee.freeze = r_pair.pointee.freeze)
     (hres_ref_pair : κ0.resolvePoly? refMutPairId false 64 = .ok r_ref_pair)
     (href_pair_lay : r_ref_pair.ty.layout? X86_64 = some (.Sized sz_ref_pair al_ref_pair))
     (hfr2_locs : fr2.locals =
@@ -3169,7 +3443,9 @@ private theorem main_block2_wp
         ⟨mkName 10⟩ { addr := ba10, provenance := some (id10, ()) })
     (ℓ6 ℓ7 : Loan) (v6_a v7_a : LLBCVal)
     (hv6_no : v6_a.hasOuterLoan = false) (hv6_bot : v6_a.hasNoBot = true) (hv6_uc : v6_a.hasNoOuterUnsafeCell = true)
-    (hv7_no : v7_a.hasOuterLoan = false) (hv7_bot : v7_a.hasNoBot = true) (hv7_uc : v7_a.hasNoOuterUnsafeCell = true) :
+    (hv7_no : v7_a.hasOuterLoan = false) (hv7_bot : v7_a.hasNoBot = true) (hv7_uc : v7_a.hasNoOuterUnsafeCell = true)
+    (hv6_adt : r_pair.pointee.freeze = true ∨ v6_a.hasNoOuterAdt = true)
+    (hv7_adt : r_pair.pointee.freeze = true ∨ v7_a.hasNoOuterAdt = true) :
     stackSlotTok X86_64 id0 .Stack ret_ptr.addr sz0 al0 ∗
     live_place_pts_uninit X86_64 pc.env { ptr := ret_ptr.widen none, aligned := true } (.own 1) r_unit.ty ∗
     live_place_pts_uninit X86_64 pc.env { ptr := caller_ret_ptr.widen none, aligned := true } (.own 1) r_unit.ty ∗
@@ -3202,7 +3478,9 @@ private theorem main_block2_wp
     main_optU32_wf_and_inhabited hpoly hadts κ0 hres_opt
   have hgp_ref_opt : getPolyTy? pc.bundle refMutOptU32Id = .ok (.Ref .Mutable optU32Id) := by
     rw [getPolyTy?_eq_of_eq hpoly]; rfl
-  have hres_opt_62 : κ0.resolvePoly? optU32Id false 62 = .ok r_opt := by
+  have hres_opt_63 : ∃ r_opt63,
+      MiniRust.Poly.resolvePoly? X86_64 pc.bundle κ0.monoEnv optU32Id false 63 false false = .ok r_opt63 ∧
+      r_opt63.pointee = r_opt.pointee := by
     have hgp_opt : getPolyTy? pc.bundle optU32Id = .ok (.Adt optDeclId [3] [] []) := by
       rw [getPolyTy?_eq_of_eq hpoly]; rfl
     have hadt_opt : findAdt? pc.bundle optDeclId = .ok optAdtDecl := by
@@ -3210,30 +3488,31 @@ private theorem main_block2_wp
     have hgp_u32 : getPolyTy? pc.bundle u32Id = .ok (.Int scU32Int) := by
       rw [getPolyTy?_eq_of_eq hpoly]; rfl
     have hru_63 : MiniRust.Poly.resolvePoly? X86_64 pc.bundle κ0.monoEnv u32Id
-        (false || !adtUsesTypeVarByValue pc.bundle optAdtDecl 0) 63 = .ok r_u32 := by
-      rw [resolvePoly?_u32_any_fuel pc.bundle κ0.monoEnv _ false 62 63 hgp_u32]
+        (false || !adtUsesTypeVarByValue pc.bundle optAdtDecl 0) 63
+        (true && pc.bundle.hasPointeeOnly && adtUsesTypeVarByValue pc.bundle optAdtDecl 0 64 true) true = .ok r_u32 := by
+      rw [resolvePoly?_u32_any_env pc.bundle _ κ0.monoEnv _ false 62 63 _ true true true hgp_u32]
       exact hres_u32
-    have hru_61 : MiniRust.Poly.resolvePoly? X86_64 pc.bundle κ0.monoEnv u32Id
-        (false || !adtUsesTypeVarByValue pc.bundle optAdtDecl 0) 61 = .ok r_u32 := by
-      rw [resolvePoly?_u32_any_fuel pc.bundle κ0.monoEnv _ false 60 63 hgp_u32]
+    have hru_62 : MiniRust.Poly.resolvePoly? X86_64 pc.bundle κ0.monoEnv u32Id
+        (false || !adtUsesTypeVarByValue pc.bundle optAdtDecl 0) 62
+        (false && pc.bundle.hasPointeeOnly && adtUsesTypeVarByValue pc.bundle optAdtDecl 0 64 true) true = .ok r_u32 := by
+      rw [resolvePoly?_u32_any_env pc.bundle _ κ0.monoEnv _ false 61 63 _ true true true hgp_u32]
       exact hres_u32
-    obtain ⟨entry, hlook, hpo, hty_e, hpi_e, hrpo⟩ :=
-      resolvePoly?_adt_one_lookup pc.bundle κ0.monoEnv 63 hgp_opt hadt_opt
+    obtain ⟨entry, hlook, hpo, _hty_e, hpi_e, _hpo_r⟩ :=
+      resolvePoly?_adt_one_lookup pc.bundle κ0.monoEnv 63 true true hgp_opt hadt_opt
         (fun inner h => by simp [optAdtDecl] at h) hru_63 hres_opt
-    exact resolvePoly?_adt_one_of_lookup pc.bundle κ0.monoEnv 61 hgp_opt hadt_opt
-      (fun inner h => by simp [optAdtDecl] at h) hru_61 hlook hpo hty_e hpi_e hrpo
-  have hres_ref_opt := main_resolve_refMut κ0 hgp_ref_opt hres_opt_62 hopt_pt
-  let r_ref_opt : ResolvedTy := {
-    ty := .Ptr (.Ref .Mutable r_opt.pointee)
-    pointee := {
-      layout := .Sized (Target.ptrSize X86_64) (Target.ptrAlign X86_64)
-      inhabited := true, unsafe_cells := .Sized [], freeze := true, unpin := true
-    }
-  }
+    obtain ⟨r_opt63, hres63, _, hr63_pt, _⟩ :=
+      resolvePoly?_adt_one_of_lookup pc.bundle κ0.monoEnv 62 hgp_opt hadt_opt
+        (fun inner h => by simp [optAdtDecl] at h) hru_62 hlook hpo hpi_e
+    exact ⟨r_opt63, hres63, hr63_pt⟩
+  obtain ⟨r_opt63, hres_opt_63_eq, hopt63_pt⟩ := hres_opt_63
+  obtain ⟨r_ref_opt, hres_ref_opt, hopt_ref_eq, _hopt_ref_pt⟩ :=
+    main_resolve_refMut κ0 hgp_ref_opt hres_opt_63_eq (hopt63_pt ▸ hopt_pt)
+  rw [hopt63_pt] at hopt_ref_eq
   have href_opt_lay : r_ref_opt.ty.layout? X86_64 =
       some (.Sized (Target.ptrSize X86_64) (Target.ptrAlign X86_64)) := by
     have hmk : r_opt.pointee.layout.metaKind = .None := by rw [hopt_pt]; rfl
-    simp [r_ref_opt, Ty.layout?, PtrType.metaKind, hmk]
+    rw [hopt_ref_eq]
+    simp [Ty.layout?, PtrType.metaKind, hmk]
   have hwf_ref_opt : r_ref_opt.ty.Wf X86_64 pc.env.prog := κ0.resolvePoly?_ty_wf hres_ref_opt
   have hwf_u32 : r_u32.ty.Wf X86_64 pc.env.prog := κ0.resolvePoly?_ty_wf hres_u32
   have hwf_opt_ty : r_opt.ty.Wf X86_64 pc.env.prog := hopt_wf
@@ -3334,15 +3613,23 @@ private theorem main_block2_wp
   -- Unpack local 7 and local 6 before stepping
   iintro ⟨Htok0, Hpts0_u, Hcaller_u, Htok10, Hpts10, Htok9, Hpts9, Htok8, Hpts8,
     Hfrag7, #Hinfo7, Hmut7, Hfrag6, #Hinfo6, Hmut6, Hpost_ret⟩
+  have hres_pair_c7 : ∃ rc, κ_pair.resolvePoly? tv0Id false 64 = .ok rc ∧ rc.ty = r_pair.ty ∧
+      rc.pointee.layout.isSized = true ∧ (rc.pointee.freeze = true ∨ v7_a.hasNoOuterAdt = true) := by
+    obtain ⟨rc, hrc, hrc_ty, hrc_sz, hrc_fr⟩ := hres_pair_c
+    exact ⟨rc, hrc, hrc_ty, hrc_sz, hrc_fr ▸ hv7_adt⟩
+  have hres_pair_c6 : ∃ rc, κ_pair.resolvePoly? tv0Id false 64 = .ok rc ∧ rc.ty = r_pair.ty ∧
+      rc.pointee.layout.isSized = true ∧ (rc.pointee.freeze = true ∨ v6_a.hasNoOuterAdt = true) := by
+    obtain ⟨rc, hrc, hrc_ty, hrc_sz, hrc_fr⟩ := hres_pair_c
+    exact ⟨rc, hrc, hrc_ty, hrc_sz, hrc_fr ▸ hv6_adt⟩
   ihave Hup7 := main_lupd_unpack_loanMut hFuel SemCtxOwnValWf.empty κ0 κ_pair γt γf id7 ba7 pairId tv0Id ℓ7 v7_a
-    hres_pair hpair_lay hres_pair_c hv7_no hv7_bot hv7_uc $$ [Hfrag7 Hmut7]
+    hres_pair hpair_lay hres_pair_c7 hv7_no hv7_bot hv7_uc $$ [Hfrag7 Hmut7]
   · isplitr; · iexact Hinfo7
     iframe Hfrag7 Hmut7
   iapply (LCfgWP_lupd κ0 γt γf TermPost tid) $$ [Hup7]
   · iexact Hup7
   iintro ⟨Htok7, %mv7, Hpts7⟩
   ihave Hup6 := main_lupd_unpack_loanMut hFuel SemCtxOwnValWf.empty κ0 κ_pair γt γf id6 ba6 pairId tv0Id ℓ6 v6_a
-    hres_pair hpair_lay hres_pair_c hv6_no hv6_bot hv6_uc $$ [Hfrag6 Hmut6]
+    hres_pair hpair_lay hres_pair_c6 hv6_no hv6_bot hv6_uc $$ [Hfrag6 Hmut6]
   · isplitr; · iexact Hinfo6
     iframe Hfrag6 Hmut6
   iapply (LCfgWP_lupd κ0 γt γf TermPost tid) $$ [Hup6]
@@ -3431,7 +3718,7 @@ private theorem main_block2_wp
       up nb ub caller_ret_ptr ret_ptr mainFn hstd harg_nil hc_nil htr_nil hinst_swap hinst_opt
       hfr2_end_fn hfr2_end_pop locals0 hloc0_entries id0 sz0 al0 hret_prov hret_pos hret_al
       id11 id12 id13 ba11 ba12 ba13 ℓ11 hres_unit hunit_ty hunit_lay hres_u32 hu32_ty
-      hres_opt hres_opt_62 hopt_wf hopt_lay hopt_pt hopt_inh hopt_sz_inb hres_ref_opt rfl
+      hres_opt hopt_wf hopt_lay hopt_pt hopt_inh hopt_sz_inb hres_ref_opt hopt_ref_eq
       href_opt_lay hwf_ref_opt hpos11 hal11 hend11 rfl mbb2' fnName_opt fn_opt fnPtr_opt
       hfr2_end_bb hlen' hterm2 rfl hkey_opt hfn_opt hfnptr_opt)
     iframe Htok0' Hpts0_u' Hcaller_u' Htok13' Hpts13_u' Htok12' Hpts12'
@@ -3489,6 +3776,7 @@ private theorem main_block2_wp
   iapply (main_polyStmtsWP_assign_loc_uninit hFuel SemCtxOwnValWf.empty hwide κ0 γt γf TermPost tid
     (callers ++ [caller_fr]) fr2_6 up 11 optU32Id id11 ba11 hst6 hres_opt hopt_wf
     (.variant 1 [.int 42]) (.Variant 1 (.Tuple [.Int 42])) rfl rfl (by simp [LLBCVal.hasNoOuterUnsafeCell])
+    (by rw [hopt_pt]; rfl) (Or.inr (by simp [LLBCVal.hasNoOuterAdt]))
     hfacts_opt.2.1 hfacts_opt.2.2 hval_42) $$ Hloc11 Hfrag11
   iintro Hfrag11'
   -- 2.7: StorageLive 12
@@ -3527,8 +3815,9 @@ private theorem main_block2_wp
   ihave #Hloc11_28 := hloc11_mk $$ Hinfo11
   iapply (main_polyStmtsWP_assign_addrOf_mut hFuel SemCtxOwnValWf.empty hwide κ0 γt γf TermPost tid
     (callers ++ [caller_fr]) fr2_8 up 12 11 refMutOptU32Id optU32Id id12 ba12 r_ref_opt
-    id11 ba11 (.variant 1 [.int 42]) hst8 rfl hres_ref_opt hres_opt hwf_ref_opt hopt_lay hopt_pt hopt_inh
+    id11 ba11 (.variant 1 [.int 42]) hst8 hopt_ref_eq hres_ref_opt hres_opt hwf_ref_opt hopt_lay hopt_pt hopt_inh
     hpos11 hend11 hal11 hopt_sz_inb rfl rfl (by simp [LLBCVal.hasNoOuterUnsafeCell])
+    (Or.inr (by simp [LLBCVal.hasNoOuterAdt]))
     (by simpa [fr2_8, fr2_7, fr2_6, fr2_5, fr2_4, fr2_3, fr2_2, fr2_1, hfr2_fn] using hmfn_12)
     hget12_some) $$ Hinfo12 Hpts12_u Hloc11_28 Hfrag11'
   iintro %ℓ11 #Haddr11 Hfrag11'' Hmut11 #Hinb11 Hpts12
@@ -3682,6 +3971,8 @@ private theorem main_call_swap_wp
     (hwf_ref : r_ref.ty.Wf X86_64 pc.env.prog)
     (hv1_no : v1.hasOuterLoan = false) (hv1_bot : v1.hasNoBot = true) (hv1_uc : v1.hasNoOuterUnsafeCell = true)
     (hv2_no : v2.hasOuterLoan = false) (hv2_bot : v2.hasNoBot = true) (hv2_uc : v2.hasNoOuterUnsafeCell = true)
+    (hv1_adt : r_pty.pointee.freeze = true ∨ v1.hasNoOuterAdt = true)
+    (hv2_adt : r_pty.pointee.freeze = true ∨ v2.hasNoOuterAdt = true)
     (hv1_nbot : v1 ≠ .bot) (hv2_nbot : v2 ≠ .bot)
     (hmfn_r1 : mainFn.locals.get ⟨mkName r1⟩ = some r_ref.ty)
     (hmfn_r2 : mainFn.locals.get ⟨mkName r2⟩ = some r_ref.ty)
@@ -3764,20 +4055,27 @@ private theorem main_call_swap_wp
     rw [getPolyTy?_eq_of_eq hpoly]; rfl
   have hgp_ref_c : getPolyTy? pc.bundle refMutTv0Id = .ok (.Ref .Mutable tv0Id) := by
     rw [getPolyTy?_eq_of_eq hpoly]; rfl
-  have hres_tv0_62 : κ_sw.resolvePoly? tv0Id false 62 = .ok r_pty := by
-    unfold InstCtx.resolvePoly? MiniRust.Poly.resolvePoly?
+  have hres_tv0_63 : ∃ r_tv0,
+      MiniRust.Poly.resolvePoly? X86_64 pc.bundle κ_sw.monoEnv tv0Id false 63 false false = .ok r_tv0 ∧
+      r_tv0.pointee = r_pty.pointee := by
+    unfold MiniRust.Poly.resolvePoly?
     rw [hgp_tv0]
-    simp only [bind, Except.bind, Pure.pure, Except.pure, bne_self_eq_false, Bool.false_eq_true,
-      ↓reduceIte, InstCtx.monoEnv, hκ_sw_tys, List.map_cons, List.getElem?_cons_zero, hI_rty, hpty_po, Bool.false_and]
-  have hres_ref_c := main_resolve_refMut κ_sw hgp_ref_c hres_tv0_62 hpty_pt
+    dsimp only [bind, Except.bind, Pure.pure, Except.pure]
+    rw [hκ_sw_mono]
+    simp only [List.getElem?_cons_zero, bne_self_eq_false, hpty_po, Bool.false_and, Bool.false_eq_true, ↓reduceIte]
+    exact ⟨_, rfl, rfl⟩
+  obtain ⟨r_tv0, hres_tv0_63_eq, htv0_pt⟩ := hres_tv0_63
+  obtain ⟨r_ref_c, hres_ref_c, hsw_ref_eq_c, _hsw_pt_eq_c⟩ :=
+    main_resolve_refMut κ_sw hgp_ref_c hres_tv0_63_eq (htv0_pt ▸ hpty_pt)
+  rw [htv0_pt] at hsw_ref_eq_c
   have hsw_a1_ty : fn_sw.locals.get ⟨mkName 1⟩ = some (.Ptr (.Ref .Mutable r_pty.pointee)) := by
     have h0 : MiniRust.Poly.resolvePoly? X86_64 pc.bundle κ_sw.monoEnv refMutTv0Id false 64 = .ok r_sw_a1 := hres_sw_a1
-    have h1 : MiniRust.Poly.resolvePoly? X86_64 pc.bundle κ_sw.monoEnv refMutTv0Id false 64 = _ := hres_ref_c
-    rw [h1] at h0; cases h0; exact hfn_sw_a1
+    have h1 : MiniRust.Poly.resolvePoly? X86_64 pc.bundle κ_sw.monoEnv refMutTv0Id false 64 = .ok r_ref_c := hres_ref_c
+    rw [h1] at h0; cases h0; rw [hsw_ref_eq_c] at hfn_sw_a1; exact hfn_sw_a1
   have hsw_a2_ty : fn_sw.locals.get ⟨mkName 2⟩ = some (.Ptr (.Ref .Mutable r_pty.pointee)) := by
     have h0 : MiniRust.Poly.resolvePoly? X86_64 pc.bundle κ_sw.monoEnv refMutTv0Id false 64 = .ok r_sw_a2 := hres_sw_a2
-    have h1 : MiniRust.Poly.resolvePoly? X86_64 pc.bundle κ_sw.monoEnv refMutTv0Id false 64 = _ := hres_ref_c
-    rw [h1] at h0; cases h0; exact hfn_sw_a2
+    have h1 : MiniRust.Poly.resolvePoly? X86_64 pc.bundle κ_sw.monoEnv refMutTv0Id false 64 = .ok r_ref_c := hres_ref_c
+    rw [h1] at h0; cases h0; rw [hsw_ref_eq_c] at hfn_sw_a2; exact hfn_sw_a2
   refine entails_of_later_entails (lcfg_termInst_call_uninit hwide κ0 γt γf TermPost tid (fun _ _ => iprop(False))
     (callers ++ [caller_fr]) fr_end up mbb tbl
     (.Fun { funId := swapFunId, typeArgs := [pty], constArgs := [], traitRefs := [] })
@@ -3838,7 +4136,8 @@ private theorem main_call_swap_wp
     (.ByValue (.Load (.Local ⟨mkName r1⟩))) (.ByValue (.Load (.Local ⟨mkName r2⟩))))
   ihave Hlv1 := main_lval_load_refMut hFuel SemCtxOwnValWf.empty κ0 κ0 γt γf (threadWP pc.env TermPost) NoErrPost tid
     th0 fr_end r1 id_r1 ba_r1 r_pty.pointee (Target.ptrSize X86_64) (Target.ptrAlign X86_64)
-    id1 ba1 pty ℓ1 v1 hcur0 (href_eq ▸ hwf_ref) hres_pty hpty_lay hpty_pt hv1_no hv1_bot hv1_uc $$
+    id1 ba1 pty ℓ1 v1 hcur0 (href_eq ▸ hwf_ref) hres_pty hpty_lay hpty_pt hv1_no hv1_bot hv1_uc
+    (by rw [hpty_pt]; rfl) hv1_adt $$
     Hloc_r1 Hpts_r1_eq Haddr1 Hmut1 Hinb1
   iapply (larg_byValue κ0 γt γf (threadWP pc.env TermPost) NoErrPost tid th0 (.Load (.Local ⟨mkName r1⟩)))
   iapply (LValWP_wand κ0 γt γf (threadWP pc.env TermPost) NoErrPost tid) $$
@@ -3847,7 +4146,8 @@ private theorem main_call_swap_wp
   subst hmv1 hmty1
   ihave Hlv2 := main_lval_load_refMut hFuel SemCtxOwnValWf.empty κ0 κ0 γt γf (threadWP pc.env TermPost) NoErrPost tid
     th0 fr_end r2 id_r2 ba_r2 r_pty.pointee (Target.ptrSize X86_64) (Target.ptrAlign X86_64)
-    id2 ba2 pty ℓ2 v2 hcur0 (href_eq ▸ hwf_ref) hres_pty hpty_lay hpty_pt hv2_no hv2_bot hv2_uc $$
+    id2 ba2 pty ℓ2 v2 hcur0 (href_eq ▸ hwf_ref) hres_pty hpty_lay hpty_pt hv2_no hv2_bot hv2_uc
+    (by rw [hpty_pt]; rfl) hv2_adt $$
     Hloc_r2 Hpts_r2_eq Haddr2 Hmut2 Hinb2
   iapply (larg_byValue κ0 γt γf (threadWP pc.env TermPost) NoErrPost tid th0 (.Load (.Local ⟨mkName r2⟩)))
   iapply (LValWP_wand κ0 γt γf (threadWP pc.env TermPost) NoErrPost tid) $$
@@ -3896,13 +4196,15 @@ private theorem main_call_swap_wp
     iexists ℓ1, ℓ2, v1, v2, (stackPlace id1 ba1), (stackPlace id2 ba2), sz_p, al_p
     isplitr
     · ipureintro
-      exact ⟨hI_rty ▸ hpty_po, hI_rty ▸ hpty_nsp, hI_rty ▸ hpty_pt, hℓ_ne, hv1_no, hv1_bot, hv1_uc, hv2_no, hv2_bot, hv2_uc⟩
+      exact ⟨hI_rty ▸ hpty_po, hI_rty ▸ hpty_nsp, hI_rty ▸ hpty_pt, hℓ_ne, hv1_no, hv1_bot, hv1_uc, hI_rty ▸ hv1_adt, hv2_no, hv2_bot, hv2_uc, hI_rty ▸ hv2_adt⟩
     iunfold loanMutTok at Hmut1'
     icases Hmut1' with ⟨%p1', #Haddr1', Hpl1'⟩
     icases loanAddrTok_agree_wand (GF := GF) $$ Haddr1 Haddr1' with %hp1_eq
     subst hp1_eq
     ihave Hpl1_c := (htrans γt (stackPlace id1 ba1) v1 hv1_nbot hv1_no) $$ Hpl1'
-    ihave Hvv1 := hvv1
+    have hvv1_c : ⊢@{IProp GF} val_valid X86_64 pc.env (.Ptr (stackPlace id1 ba1).ptr) r_ref_c.ty := by
+      rw [hsw_ref_eq_c]; exact hvv1
+    ihave Hvv1 := hvv1_c
     ihave ⟨Hconc1, Hna1⟩ := main_refMut_arg_facts κ_sw γt refMutTv0Id tv0Id
       (stackPlace id1 ba1) ℓ1 v1 hgp_ref_c hres_ref_c $$ Haddr1 Hpl1_c Hvv1
     iunfold loanMutTok at Hmut2'
@@ -3910,7 +4212,9 @@ private theorem main_call_swap_wp
     icases loanAddrTok_agree_wand (GF := GF) $$ Haddr2 Haddr2' with %hp2_eq
     subst hp2_eq
     ihave Hpl2_c := (htrans γt (stackPlace id2 ba2) v2 hv2_nbot hv2_no) $$ Hpl2'
-    ihave Hvv2 := hvv2
+    have hvv2_c : ⊢@{IProp GF} val_valid X86_64 pc.env (.Ptr (stackPlace id2 ba2).ptr) r_ref_c.ty := by
+      rw [hsw_ref_eq_c]; exact hvv2
+    ihave Hvv2 := hvv2_c
     ihave ⟨Hconc2, Hna2⟩ := main_refMut_arg_facts κ_sw γt refMutTv0Id tv0Id
       (stackPlace id2 ba2) ℓ2 v2 hgp_ref_c hres_ref_c $$ Haddr2 Hpl2_c Hvv2
     isplitl [Hconc1]; · iexact Hconc1
@@ -3928,8 +4232,18 @@ private theorem main_call_swap_wp
     rw [Thread.jumpToBlock_append_singleton] at hjump'
     injection hjump' with hth_c'
     subst hth_c'
-    iunfold swapPolySpec at Hpost_sw
-    icases Hpost_sw with ⟨%ℓx_o, %ℓy_o, %vx_o, %vy_o, ⟨%hrv, _⟩, Hmut1_o, Hmut2_o, %hsw_g⟩
+    have hpost_sw_rw : ((swapPolySpec pc (SemCtx.empty (GF := GF)) SwapG).spec κ_sw hvalid).Post γt ret_val ⊢@{IProp GF}
+        iprop(∃ (ℓx ℓy : Loan) (vx vy : LLBCVal),
+          ⌜ret_val = .Tuple [] ∧
+            vx.hasOuterLoan = false ∧ vx.hasNoBot = true ∧ vx.hasNoOuterUnsafeCell = true ∧
+            (I.resolvedTy.pointee.freeze = true ∨ vx.hasNoOuterAdt = true) ∧
+            vy.hasOuterLoan = false ∧ vy.hasNoBot = true ∧ vy.hasNoOuterUnsafeCell = true ∧
+            (I.resolvedTy.pointee.freeze = true ∨ vy.hasNoOuterAdt = true)⌝ ∗
+          (ℓx ↦mut[κ_sw, γt, tv0Id] vy) ∗
+          (ℓy ↦mut[κ_sw, γt, tv0Id] vx) ∗
+          SwapG κ_sw γt ℓx ℓy vx vy) := by
+      dsimp only [swapPolySpec]; rw [hκ_sw_tys]
+    icases hpost_sw_rw $$ Hpost_sw with ⟨%ℓx_o, %ℓy_o, %vx_o, %vy_o, ⟨%hrv, _⟩, Hmut1_o, Hmut2_o, %hsw_g⟩
     rcases hsw_g with ⟨hℓ1_eq, hℓ2_eq, hv1_eq, hv2_eq⟩
     rw [hℓ1_eq, hℓ2_eq, hv1_eq, hv2_eq]
     subst hrv
@@ -3940,18 +4254,66 @@ private theorem main_call_swap_wp
 
 omit [InvGS_gen hlc GF] [BasicMemGS X86_64 GF] [OutputGS GF] [ThreadStatusGS GF] [ParLockGS GF] [LLBCBaseGS GF] in
 /-- Zero-arg non-alias `.Adt` resolution is independent of `fuel' + 1`. -/
-private theorem resolvePoly?_adt_zero_fuel_eq
+private theorem resolvePoly?_adt_zero_pt
     (bundle : PolyBundle) (env : MonoEnv)
     {id : PolyTyId} {declId : Nat} {adt : PolyAdtDecl}
     (fuel1 fuel2 : Nat)
     (hgp : getPolyTy? bundle id = .ok (.Adt declId [] [] []))
     (hadt : findAdt? bundle declId = .ok adt)
-    (_hnotAlias : ∀ inner, adt.kind ≠ .Alias inner) :
-    MiniRust.Poly.resolvePoly? X86_64 bundle env id false (fuel1 + 1) =
-      MiniRust.Poly.resolvePoly? X86_64 bundle env id false (fuel2 + 1) := by
-  unfold MiniRust.Poly.resolvePoly?
-  rw [hgp]; dsimp only [bind, Except.bind]; rw [hadt]
-  simp only [List.zipIdx_nil, List.forIn_nil, Pure.pure, Except.pure, List.map_nil]
+    (hnotAlias : ∀ inner, adt.kind ≠ .Alias inner)
+    {r1 : ResolvedTy}
+    (hres1 : MiniRust.Poly.resolvePoly? X86_64 bundle env id false (fuel1 + 1) true true = .ok r1) :
+    ∃ r2 : ResolvedTy,
+      MiniRust.Poly.resolvePoly? X86_64 bundle env id false (fuel2 + 1) false false = .ok r2 ∧
+      r2.pointee = r1.pointee := by
+  have h0 := hres1
+  unfold MiniRust.Poly.resolvePoly? at h0 ⊢
+  rw [hgp] at h0 ⊢; dsimp only [bind, Except.bind] at h0 ⊢; rw [hadt] at h0 ⊢
+  simp only [List.zipIdx_nil, List.forIn_nil, Pure.pure, Except.pure, List.map_nil,
+    normNicheTrees, normDynAssocs, normDynAssocArgKeysList, normRawMarkers, List.all_nil, ↓reduceIte] at h0 ⊢
+  cases hkind : adt.kind with
+  | Alias inner => exact absurd hkind (hnotAlias inner)
+  | Struct _ | Enum _ | Union _ | Opaque =>
+    rw [hkind] at h0
+    dsimp only [bind, Except.bind] at h0 ⊢
+    obtain ⟨hunp, h0⟩ := adeq_if_throw_ok h0
+    rw [hunp]; simp only [Bool.false_eq_true, ↓reduceIte]
+    cases hlook : bundle.oracle.lookup? declId [] [] [] [] [] [] [] [] [] [] [] with
+    | none =>
+      rw [hlook] at h0
+      dsimp only [bind, Except.bind] at h0
+      obtain ⟨_, h0⟩ := adeq_if_throw_ok h0
+      dsimp only [forIn, forIn', List.forIn', List.forIn'.loop,
+        Pure.pure, Except.pure, throw, throwThe, MonadExceptOf.throw] at h0
+      by_cases hf61 : fuel1 ≥ 61
+      · simp only [hf61, ↓reduceIte] at h0
+        split at h0 <;> first | exact adeq_err_ne_ok h0 | (split at h0 <;> exact adeq_err_ne_ok h0)
+      · simp only [hf61, ↓reduceIte] at h0
+        split at h0 <;> exact adeq_err_ne_ok h0
+    | some entry =>
+      rw [hlook] at h0; dsimp only at h0
+      cases hpo : entry.pointeeOnly with
+      | true => simp [hpo, throw, throwThe, MonadExceptOf.throw] at h0
+      | false =>
+        simp only [hpo, Bool.false_and, Bool.false_eq_true, ↓reduceIte] at h0 ⊢
+        cases hpi : entry.pointeeInfo with
+        | none => simp [hpi, throw, throwThe, MonadExceptOf.throw] at h0
+        | some pi =>
+          rw [hpi] at h0
+          dsimp only [List.head?] at h0 ⊢
+          have hpt : r1.pointee = pi := by
+            simp only [Bool.not_true, Bool.false_eq_true, ↓reduceIte] at h0
+            split at h0
+            · split at h0
+              · injection h0 with hr; rw [← hr]
+              · all_goals
+                  try dsimp only at h0
+                  try split at h0
+                  all_goals (cases h0 <;> rfl)
+            · injection h0 with hr; rw [← hr]
+          rw [hpt]
+          simp only [Bool.not_false, ↓reduceIte]
+          exact ⟨_, rfl, rfl⟩
 
 /-- Pure helper unpacking `mainPolyFun` block 1 (`StorageDead 5..1`, `StorageLive 6..10`,
     `Pair(10, 20)`, `Pair(30, 40)`, `&mut 6`, `&mut 7`, `Call swap<Pair>`). -/
@@ -4008,18 +4370,19 @@ private theorem main_bb1_stmts_inst
   obtain ⟨mbb1, hmbb1_get, hbi1⟩ := hstd.blocks_ok 1 pbb1 (by simp [mainPolyFun, pbb1])
   rcases mbb1 with ⟨mStmts1, mTerm1, mKind1⟩
   rcases hbi1 with ⟨hstmts1, hterm1, _hkind1⟩
-  rcases hstmts1 with _ | ⟨hst0, hstmts1⟩; rcases hstmts1 with _ | ⟨hst1, hstmts1⟩
-  rcases hstmts1 with _ | ⟨hst2, hstmts1⟩; rcases hstmts1 with _ | ⟨hst3, hstmts1⟩
-  rcases hstmts1 with _ | ⟨hst4, hstmts1⟩; rcases hstmts1 with _ | ⟨hst5, hstmts1⟩
-  rcases hstmts1 with _ | ⟨hst6, hstmts1⟩; rcases hstmts1 with _ | ⟨hst7, hstmts1⟩
-  rcases hstmts1 with _ | ⟨hst8, hstmts1⟩; rcases hstmts1 with _ | ⟨hst9, hstmts1⟩
-  rcases hstmts1 with _ | ⟨hst10, hstmts1⟩; rcases hstmts1 with _ | ⟨hst11, hstmts1⟩
-  rcases hstmts1 with _ | ⟨hst12, hstmts1⟩; rcases hstmts1 with _ | ⟨hst13, hstmts1⟩
-  cases hstmts1
+  have hstmts1' := StmtListInst.to_listRel_of_no_local_nonEntry_validate hstmts1 (by simp [pbb1])
+  rcases hstmts1' with _ | ⟨hst0, hstmts1'⟩; rcases hstmts1' with _ | ⟨hst1, hstmts1'⟩
+  rcases hstmts1' with _ | ⟨hst2, hstmts1'⟩; rcases hstmts1' with _ | ⟨hst3, hstmts1'⟩
+  rcases hstmts1' with _ | ⟨hst4, hstmts1'⟩; rcases hstmts1' with _ | ⟨hst5, hstmts1'⟩
+  rcases hstmts1' with _ | ⟨hst6, hstmts1'⟩; rcases hstmts1' with _ | ⟨hst7, hstmts1'⟩
+  rcases hstmts1' with _ | ⟨hst8, hstmts1'⟩; rcases hstmts1' with _ | ⟨hst9, hstmts1'⟩
+  rcases hstmts1' with _ | ⟨hst10, hstmts1'⟩; rcases hstmts1' with _ | ⟨hst11, hstmts1'⟩
+  rcases hstmts1' with _ | ⟨hst12, hstmts1'⟩; rcases hstmts1' with _ | ⟨hst13, hstmts1'⟩
+  cases hstmts1'
   rename_i ms0 ms1 ms2 ms3 ms4 ms5 ms6 ms7 ms8 ms9 ms10 ms11 ms12 ms13
   have hterm1_cp := hterm1
   obtain ⟨fnName_sw, fn_sw, mArgs, mRet, hmTerm1, hkey_sw, hfn_sw, hargs, hret⟩ :=
-    main_termInst_call_oneArgFun hres_pair hterm1
+    main_termInst_call_oneArgFun hres_pair (fun _ _ h => by cases h) hterm1
   subst hmTerm1
   rcases hargs with _ | ⟨ha0, hargs⟩
   rcases hargs with _ | ⟨ha1, hargs⟩
@@ -4053,10 +4416,12 @@ private theorem main_block1_wp
     (hstd : StandardFunInst X86_64 pc.bundle pc.env.prog tbl mainPolyFun κ0.monoEnv mainFn)
     (harg_nil : κ0.tyArgs = []) (hc_nil : κ0.constArgs = []) (htr_nil : κ0.traitArgs = [])
     (hinst_swap : ∀ (κ : InstCtx X86_64 GF pc (SemCtx.empty (GF := GF))) (fnName : FnName) (func : Function),
+      EnvDynKeysNorm κ.monoEnv →
       tbl.fnOfKey { funId := swapFunId, env := κ.monoEnv } = some fnName →
       pc.env.prog.functions.get fnName = some func →
       StandardFunInst X86_64 pc.bundle pc.env.prog tbl swapPolyFun κ.monoEnv func)
     (hinst_opt : ∀ (κ : InstCtx X86_64 GF pc (SemCtx.empty (GF := GF))) (fnName : FnName) (func : Function),
+      EnvDynKeysNorm κ.monoEnv →
       tbl.fnOfKey { funId := matchOptFunId, env := κ.monoEnv } = some fnName →
       pc.env.prog.functions.get fnName = some func →
       StandardFunInst X86_64 pc.bundle pc.env.prog tbl matchOptPolyFun κ.monoEnv func)
@@ -4077,7 +4442,8 @@ private theorem main_block1_wp
     (hres_unit : κ0.resolvePoly? unitId false 64 = .ok r_unit)
     (hunit_ty : r_unit.ty = MiniRust.unitTy)
     (hunit_lay : r_unit.ty.layout? X86_64 = some (.Sized sz0 al0))
-    (hres_unit_c : ∃ rc, κ_unit.resolvePoly? tv0Id false 64 = .ok rc ∧ rc.ty = r_unit.ty)
+    (hres_unit_c : ∃ rc, κ_unit.resolvePoly? tv0Id false 64 = .ok rc ∧ rc.ty = r_unit.ty ∧
+      rc.pointee.layout.isSized = true ∧ rc.pointee.freeze = r_unit.pointee.freeze)
     (hres_ref_unit : κ0.resolvePoly? refMutUnitId false 64 = .ok r_ref_unit)
     (href_unit_lay : r_ref_unit.ty.layout? X86_64 = some (.Sized sz_ref_unit al_ref_unit))
     (hfr1_locs : fr1.locals =
@@ -4088,7 +4454,9 @@ private theorem main_block1_wp
         ⟨mkName 5⟩ { addr := ba5, provenance := some (id5, ()) })
     (ℓ1 ℓ2 : Loan) (v1_a v2_a : LLBCVal)
     (hv1_no : v1_a.hasOuterLoan = false) (hv1_bot : v1_a.hasNoBot = true) (hv1_uc : v1_a.hasNoOuterUnsafeCell = true)
-    (hv2_no : v2_a.hasOuterLoan = false) (hv2_bot : v2_a.hasNoBot = true) (hv2_uc : v2_a.hasNoOuterUnsafeCell = true) :
+    (hv2_no : v2_a.hasOuterLoan = false) (hv2_bot : v2_a.hasNoBot = true) (hv2_uc : v2_a.hasNoOuterUnsafeCell = true)
+    (hv1_adt : r_unit.pointee.freeze = true ∨ v1_a.hasNoOuterAdt = true)
+    (hv2_adt : r_unit.pointee.freeze = true ∨ v2_a.hasNoOuterAdt = true) :
     stackSlotTok X86_64 id0 .Stack ret_ptr.addr sz0 al0 ∗
     live_place_pts_uninit X86_64 pc.env { ptr := ret_ptr.widen none, aligned := true } (.own 1) r_unit.ty ∗
     live_place_pts_uninit X86_64 pc.env { ptr := caller_ret_ptr.widen none, aligned := true } (.own 1) r_unit.ty ∗
@@ -4125,22 +4493,17 @@ private theorem main_block1_wp
     rw [findAdt?_eq_of_eq hadts]; rfl
   have hgp_ref_pair : getPolyTy? pc.bundle refMutPairId = .ok (.Ref .Mutable pairId) := by
     rw [getPolyTy?_eq_of_eq hpoly]; rfl
-  have hres_pair_62 : κ0.resolvePoly? pairId false 62 = .ok r_pair := by
-    change MiniRust.Poly.resolvePoly? X86_64 pc.bundle κ0.monoEnv pairId false 62 = .ok r_pair
-    rw [resolvePoly?_adt_zero_fuel_eq pc.bundle κ0.monoEnv 61 63 hgp_pair hadt_pair (fun inner h => by simp [pairAdtDecl] at h)]
-    exact hres_pair
-  have hres_ref_pair := main_resolve_refMut κ0 hgp_ref_pair hres_pair_62 hpair_pt
-  let r_ref_pair : ResolvedTy := {
-    ty := .Ptr (.Ref .Mutable r_pair.pointee)
-    pointee := {
-      layout := .Sized (Target.ptrSize X86_64) (Target.ptrAlign X86_64)
-      inhabited := true, unsafe_cells := .Sized [], freeze := true, unpin := true
-    }
-  }
+  obtain ⟨r_pair63, hres_pair_63, hpair63_pt⟩ :=
+    resolvePoly?_adt_zero_pt pc.bundle κ0.monoEnv 63 62 hgp_pair hadt_pair
+      (fun inner h => by simp [pairAdtDecl] at h) hres_pair
+  obtain ⟨r_ref_pair, hres_ref_pair, hpair_ref_eq, _hpair_ref_pt⟩ :=
+    main_resolve_refMut κ0 hgp_ref_pair hres_pair_63 (hpair63_pt ▸ hpair_pt)
+  rw [hpair63_pt] at hpair_ref_eq
   have href_pair_lay : r_ref_pair.ty.layout? X86_64 =
       some (.Sized (Target.ptrSize X86_64) (Target.ptrAlign X86_64)) := by
     have hmk : r_pair.pointee.layout.metaKind = .None := by rw [hpair_pt]; rfl
-    simp [r_ref_pair, Ty.layout?, PtrType.metaKind, hmk]
+    rw [hpair_ref_eq]
+    simp [Ty.layout?, PtrType.metaKind, hmk]
   have hwf_ref_pair : r_ref_pair.ty.Wf X86_64 pc.env.prog := κ0.resolvePoly?_ty_wf hres_ref_pair
   have hwf_unit : r_unit.ty.Wf X86_64 pc.env.prog := κ0.resolvePoly?_ty_wf hres_unit
   obtain ⟨ms0, ms1, ms2, ms3, ms4, ms5, ms6, ms7, ms8, ms9, ms10, ms11, ms12, ms13,
@@ -4247,15 +4610,23 @@ private theorem main_block1_wp
     main_specMap_remove_insertOnly_of_not_mem locals0 ⟨mkName 1⟩ ptr1 (hnot0 1 (by decide))
   iintro ⟨Htok0, Hpts0_u, Hcaller_u, Htok5, Hpts5, Htok4, Hpts4, Htok3, Hpts3,
     Hfrag2, #Hinfo2, Hmut2, Hfrag1, #Hinfo1, Hmut1, Hpost_ret⟩
+  have hres_unit_c2 : ∃ rc, κ_unit.resolvePoly? tv0Id false 64 = .ok rc ∧ rc.ty = r_unit.ty ∧
+      rc.pointee.layout.isSized = true ∧ (rc.pointee.freeze = true ∨ v2_a.hasNoOuterAdt = true) := by
+    obtain ⟨rc, hrc, hrc_ty, hrc_sz, hrc_fr⟩ := hres_unit_c
+    exact ⟨rc, hrc, hrc_ty, hrc_sz, hrc_fr ▸ hv2_adt⟩
+  have hres_unit_c1 : ∃ rc, κ_unit.resolvePoly? tv0Id false 64 = .ok rc ∧ rc.ty = r_unit.ty ∧
+      rc.pointee.layout.isSized = true ∧ (rc.pointee.freeze = true ∨ v1_a.hasNoOuterAdt = true) := by
+    obtain ⟨rc, hrc, hrc_ty, hrc_sz, hrc_fr⟩ := hres_unit_c
+    exact ⟨rc, hrc, hrc_ty, hrc_sz, hrc_fr ▸ hv1_adt⟩
   ihave Hup2 := main_lupd_unpack_loanMut hFuel SemCtxOwnValWf.empty κ0 κ_unit γt γf id2 ba2 unitId tv0Id ℓ2 v2_a
-    hres_unit hunit_lay hres_unit_c hv2_no hv2_bot hv2_uc $$ [Hfrag2 Hmut2]
+    hres_unit hunit_lay hres_unit_c2 hv2_no hv2_bot hv2_uc $$ [Hfrag2 Hmut2]
   · isplitr; · iexact Hinfo2
     iframe Hfrag2 Hmut2
   iapply (LCfgWP_lupd κ0 γt γf TermPost tid) $$ [Hup2]
   · iexact Hup2
   iintro ⟨Htok2, %mv2, Hpts2⟩
   ihave Hup1 := main_lupd_unpack_loanMut hFuel SemCtxOwnValWf.empty κ0 κ_unit γt γf id1 ba1 unitId tv0Id ℓ1 v1_a
-    hres_unit hunit_lay hres_unit_c hv1_no hv1_bot hv1_uc $$ [Hfrag1 Hmut1]
+    hres_unit hunit_lay hres_unit_c1 hv1_no hv1_bot hv1_uc $$ [Hfrag1 Hmut1]
   · isplitr; · iexact Hinfo1
     iframe Hfrag1 Hmut1
   iapply (LCfgWP_lupd κ0 γt γf TermPost tid) $$ [Hup1]
@@ -4396,16 +4767,14 @@ private theorem main_block1_wp
     obtain ⟨hvalid, hspec_wand, htrans⟩ := swap_inst_pair TermPost SwapG1 OptG1 tbl (fun _ => none)
       hpoly hadts hFuel SemCtxPredsWf.empty SemCtxOwnValWf.empty SemCtxShareWf.empty
       κ0 r_pair hres_pair fnName_sw fn_sw hkey_sw hfn_sw
+    have hκ_sw_norm : EnvDynKeysNorm κ_sw.monoEnv :=
+      hκ_sw_mono ▸ monoEnv_singleton_dynKeysNorm κ0 harg_nil htr_nil pairId r_pair hres_pair
     have hstd_sw : StandardFunInst X86_64 pc.bundle pc.env.prog tbl swapPolyFun κ_sw.monoEnv fn_sw :=
-      hinst_swap κ_sw fnName_sw fn_sw (hκ_sw_mono ▸ hkey_sw) hfn_sw
-    have hall_specs : ⊢@{IProp GF}
-        LAllPolyAndUnsafeSpecs pc (SemCtx.empty (GF := GF)) tbl TermPost
-          (swapShowcasePolySpecs pc (SemCtx.empty (GF := GF)) SwapG1 OptG1) (fun _ => none) :=
-      swapShowcasePolySpecs_verified TermPost SwapG1 OptG1 tbl hpoly hadts hwide hFuel
-        SemCtxOwnValWf.empty hinst_swap hinst_opt
+      hinst_swap κ_sw fnName_sw fn_sw hκ_sw_norm (hκ_sw_mono ▸ hkey_sw) hfn_sw
     have hspec_sw : ⊢@{IProp GF}
         lfn_spec pc TermPost fn_sw ((swapPolySpec pc (SemCtx.empty (GF := GF)) SwapG1).spec κ_sw hvalid) := by
-      iapply hspec_wand; iapply hall_specs
+      iapply (swapPolySpec_verified TermPost SwapG1 κ_sw tbl fn_sw hvalid hstd_sw)
+      ipureintro; exact ⟨hpoly, hwide⟩
     let R1 : IProp GF := iprop(
       stackSlotTok X86_64 id0 .Stack ret_ptr.addr sz0 al0 ∗
       live_place_pts_uninit X86_64 pc.env { ptr := ret_ptr.widen none, aligned := true } (.own 1) r_unit.ty ∗
@@ -4424,9 +4793,10 @@ private theorem main_block1_wp
       (.tuple [.int 10, .int 20]) (.tuple [.int 30, .int 40])
       (sz0 := sz0) (al0 := al0)
       I hvalid hκ_sw_tys hκ_sw_mono hI_rty hunit_ty hres_pair hpair_lay hpair_pt hpair_inh hpair_po hpair_nsp
-      hpair_sz_inb hpos6 hal6 hend6 hpos7 hal7 hend7 rfl hwf_ref_pair
+      hpair_sz_inb hpos6 hal6 hend6 hpos7 hal7 hend7 hpair_ref_eq hwf_ref_pair
       rfl rfl (by simp [LLBCVal.hasNoOuterUnsafeCell])
       rfl rfl (by simp [LLBCVal.hasNoOuterUnsafeCell])
+      (Or.inr (by simp [LLBCVal.hasNoOuterAdt])) (Or.inr (by simp [LLBCVal.hasNoOuterAdt]))
       (fun h => by cases h) (fun h => by cases h) hmfn_8 hmfn_9 hmfn_10 hfr1_end_fn hget8_end hget9_end hget10_end
       mbb1' fnName_sw fn_sw fnPtr_sw hfr1_end_bb hlen' hterm1 rfl hfn_sw hfnptr_sw hstd_sw hspec_sw
       (fun γt' p v h1 h2 => (htrans γt' p v h1 h2).mpr) R1 ?_)
@@ -4434,11 +4804,13 @@ private theorem main_block1_wp
         Htok10'', Hpts10'', Htok9'', Hpts9'', Htok8'', Hpts8'', Hfrag6''', Hfrag7''', Hmut6'', Hmut7''⟩
       have hgp_tv0 : getPolyTy? pc.bundle tv0Id = .ok (.TypeVar 0 0) := by
         rw [getPolyTy?_eq_of_eq hpoly]; rfl
-      have hres_pair_c : κ_sw.resolvePoly? tv0Id false 64 = .ok r_pair := by
+      have hres_pair_c : ∃ rc, κ_sw.resolvePoly? tv0Id false 64 = .ok rc ∧ rc.ty = r_pair.ty ∧
+          rc.pointee.layout.isSized = true ∧ rc.pointee.freeze = r_pair.pointee.freeze := by
         unfold InstCtx.resolvePoly? MiniRust.Poly.resolvePoly?
         rw [hgp_tv0]
         simp only [bind, Except.bind, Pure.pure, Except.pure, bne_self_eq_false, Bool.false_eq_true,
           ↓reduceIte, InstCtx.monoEnv, hκ_sw_tys, List.map_cons, List.getElem?_cons_zero, hI_rty, hpair_po, Bool.false_and]
+        exact ⟨_, rfl, rfl, (by rw [hpair_pt]; rfl), rfl⟩
       rw [show (callers ++ [caller_fr]) ++ [fr1_end.jumpToBlock ⟨mkName 2⟩] =
         callers ++ [caller_fr, fr1_end.jumpToBlock ⟨mkName 2⟩] by simp [List.append_assoc]]
       iapply (main_block2_wp hpoly hadts hwide hFuel hInit κ0 κ_sw γt γf TermPost tid callers caller_fr
@@ -4448,11 +4820,12 @@ private theorem main_block1_wp
         (by dsimp [StackFrame.jumpToBlock]; exact hfr1_end_pop)
         rfl rfl locals0 hloc0_entries id0 sz0 al0 hret_prov hret_pos hret_al
         id6 id7 id8 id9 id10 ba6 ba7 ba8 ba9 ba10
-        hres_unit hunit_ty hunit_lay hres_pair hpair_lay ⟨r_pair, hres_pair_c, rfl⟩ hres_ref_pair href_pair_lay
+        hres_unit hunit_ty hunit_lay hres_pair hpair_lay hres_pair_c hres_ref_pair href_pair_lay
         rfl
         ℓ6 ℓ7 (.tuple [.int 30, .int 40]) (.tuple [.int 10, .int 20])
         rfl rfl (by simp [LLBCVal.hasNoOuterUnsafeCell])
-        rfl rfl (by simp [LLBCVal.hasNoOuterUnsafeCell]))
+        rfl rfl (by simp [LLBCVal.hasNoOuterUnsafeCell])
+        (Or.inr (by simp [LLBCVal.hasNoOuterAdt])) (Or.inr (by simp [LLBCVal.hasNoOuterAdt])))
       iframe Htok0'' Hpts0_u'' Hcaller_u'' Htok10'' Hpts10'' Htok9'' Hpts9'' Htok8'' Hpts8''
         Hfrag7''' Hinfo7'' Hmut7'' Hfrag6''' Hinfo6'' Hmut6'' Hpost_ret''
     isplitl [Htok0' Hpts0_u' Hcaller_u' Hpost_ret']
@@ -4511,6 +4884,7 @@ private theorem main_block1_wp
   iapply (main_polyStmtsWP_assign_loc_uninit hFuel SemCtxOwnValWf.empty hwide κ0 γt γf TermPost tid
     (callers ++ [caller_fr]) fr1_6 up 6 pairId id6 ba6 hst6 hres_pair hpair_wf
     (.tuple [.int 10, .int 20]) (.Tuple [.Int 10, .Int 20]) rfl rfl (by simp [LLBCVal.hasNoOuterUnsafeCell])
+    (by rw [hpair_pt]; rfl) (Or.inr (by simp [LLBCVal.hasNoOuterAdt]))
     hfacts_10_20.2.1 hfacts_10_20.2.2 hval_10_20) $$ Hloc6 Hfrag6
   iintro Hfrag6'
   -- 1.7: StorageLive 7
@@ -4541,6 +4915,7 @@ private theorem main_block1_wp
   iapply (main_polyStmtsWP_assign_loc_uninit hFuel SemCtxOwnValWf.empty hwide κ0 γt γf TermPost tid
     (callers ++ [caller_fr]) fr1_8 up 7 pairId id7 ba7 hst8 hres_pair hpair_wf
     (.tuple [.int 30, .int 40]) (.Tuple [.Int 30, .Int 40]) rfl rfl (by simp [LLBCVal.hasNoOuterUnsafeCell])
+    (by rw [hpair_pt]; rfl) (Or.inr (by simp [LLBCVal.hasNoOuterAdt]))
     hfacts_30_40.2.1 hfacts_30_40.2.2 hval_30_40) $$ Hloc7 Hfrag7
   iintro Hfrag7'
   -- 1.9: StorageLive 8
@@ -4577,8 +4952,9 @@ private theorem main_block1_wp
   ihave #Hloc6_10 := hloc6_mk $$ Hinfo6
   iapply (main_polyStmtsWP_assign_addrOf_mut hFuel SemCtxOwnValWf.empty hwide κ0 γt γf TermPost tid
     (callers ++ [caller_fr]) fr1_10 up 8 6 refMutPairId pairId id8 ba8 r_ref_pair
-    id6 ba6 (.tuple [.int 10, .int 20]) hst10 rfl hres_ref_pair hres_pair hwf_ref_pair hpair_lay hpair_pt hpair_inh
+    id6 ba6 (.tuple [.int 10, .int 20]) hst10 hpair_ref_eq hres_ref_pair hres_pair hwf_ref_pair hpair_lay hpair_pt hpair_inh
     hpos6 hend6 hal6 hpair_sz_inb rfl rfl (by simp [LLBCVal.hasNoOuterUnsafeCell])
+    (Or.inr (by simp [LLBCVal.hasNoOuterAdt]))
     (by simpa [fr1_10, fr1_9, fr1_8, fr1_7, fr1_6, fr1_5, fr1_4, fr1_3, fr1_2, fr1_1, hfr1_fn] using hmfn_8)
     hget8_some) $$ Hinfo8 Hpts8_u Hloc6_10 Hfrag6'
   iintro %ℓ6 #Haddr6 Hfrag6'' Hmut6 #Hinb6 Hpts8
@@ -4617,8 +4993,9 @@ private theorem main_block1_wp
   ihave #Hloc7_12 := hloc7_mk $$ Hinfo7
   iapply (main_polyStmtsWP_assign_addrOf_mut hFuel SemCtxOwnValWf.empty hwide κ0 γt γf TermPost tid
     (callers ++ [caller_fr]) fr1_12 up 9 7 refMutPairId pairId id9 ba9 r_ref_pair
-    id7 ba7 (.tuple [.int 30, .int 40]) hst12 rfl hres_ref_pair hres_pair hwf_ref_pair hpair_lay hpair_pt hpair_inh
+    id7 ba7 (.tuple [.int 30, .int 40]) hst12 hpair_ref_eq hres_ref_pair hres_pair hwf_ref_pair hpair_lay hpair_pt hpair_inh
     hpos7 hend7 hal7 hpair_sz_inb rfl rfl (by simp [LLBCVal.hasNoOuterUnsafeCell])
+    (Or.inr (by simp [LLBCVal.hasNoOuterAdt]))
     (by simpa [fr1_12, fr1_11, fr1_10, fr1_9, fr1_8, fr1_7, fr1_6, fr1_5, fr1_4, fr1_3, fr1_2, fr1_1, hfr1_fn] using hmfn_9)
     hget9_some) $$ Hinfo9 Hpts9_u Hloc7_12 Hfrag7'
   iintro %ℓ7 #Haddr7 Hfrag7'' Hmut7 #Hinb7 Hpts9
@@ -4689,16 +5066,17 @@ private theorem main_bb0_stmts_inst
   obtain ⟨mbb0, hmbb0_get, hbi0⟩ := hstd.blocks_ok 0 pbb0 (by simp [mainPolyFun, pbb0])
   rcases mbb0 with ⟨mStmts0, mTerm0, mKind0⟩
   rcases hbi0 with ⟨hstmts0, hterm0, _hkind0⟩
-  rcases hstmts0 with _ | ⟨hst0, hstmts0⟩; rcases hstmts0 with _ | ⟨hst1, hstmts0⟩
-  rcases hstmts0 with _ | ⟨hst2, hstmts0⟩; rcases hstmts0 with _ | ⟨hst3, hstmts0⟩
-  rcases hstmts0 with _ | ⟨hst4, hstmts0⟩; rcases hstmts0 with _ | ⟨hst5, hstmts0⟩
-  rcases hstmts0 with _ | ⟨hst6, hstmts0⟩; rcases hstmts0 with _ | ⟨hst7, hstmts0⟩
-  rcases hstmts0 with _ | ⟨hst8, hstmts0⟩
-  cases hstmts0
+  have hstmts0' := StmtListInst.to_listRel_of_no_local_nonEntry_validate hstmts0 (by simp [pbb0])
+  rcases hstmts0' with _ | ⟨hst0, hstmts0'⟩; rcases hstmts0' with _ | ⟨hst1, hstmts0'⟩
+  rcases hstmts0' with _ | ⟨hst2, hstmts0'⟩; rcases hstmts0' with _ | ⟨hst3, hstmts0'⟩
+  rcases hstmts0' with _ | ⟨hst4, hstmts0'⟩; rcases hstmts0' with _ | ⟨hst5, hstmts0'⟩
+  rcases hstmts0' with _ | ⟨hst6, hstmts0'⟩; rcases hstmts0' with _ | ⟨hst7, hstmts0'⟩
+  rcases hstmts0' with _ | ⟨hst8, hstmts0'⟩
+  cases hstmts0'
   rename_i ms0 ms1 ms2 ms3 ms4 ms5 ms6 ms7 ms8
   have hterm0_cp := hterm0
   obtain ⟨fnName_sw, fn_sw, mArgs, mRet, hmTerm0, hkey_sw, hfn_sw, hargs, hret⟩ :=
-    main_termInst_call_oneArgFun hres_unit hterm0
+    main_termInst_call_oneArgFun hres_unit (fun _ _ h => by cases h) hterm0
   subst hmTerm0
   rcases hargs with _ | ⟨ha0, hargs⟩
   rcases hargs with _ | ⟨ha1, hargs⟩
@@ -4712,9 +5090,9 @@ private theorem main_bb0_stmts_inst
 omit [InvGS_gen hlc GF] [BasicMemGS X86_64 GF] [OutputGS GF] [ThreadStatusGS GF] [ParLockGS GF] [LLBCBaseGS GF] in
 /-- Symbolic-fuel `.FnDef` resolution in 0.01s. -/
 private theorem resolvePoly?_fnDef_succ (bundle : PolyBundle) (env : MonoEnv)
-    {id : PolyTyId} (allowPo : Bool) (fuel' : Nat)
+    {id : PolyTyId} (allowPo : Bool) (fuel' : Nat) (nst nnt : Bool := true)
     (hgp : getPolyTy? bundle id = .ok .FnDef) :
-    MiniRust.Poly.resolvePoly? X86_64 bundle env id allowPo (fuel' + 1) =
+    MiniRust.Poly.resolvePoly? X86_64 bundle env id allowPo (fuel' + 1) nst nnt =
       .ok {
         ty := MiniRust.unitTy,
         pointee := {
@@ -4746,10 +5124,12 @@ private theorem main_block0_wp
     (hstd : StandardFunInst X86_64 pc.bundle pc.env.prog tbl mainPolyFun κ0.monoEnv mainFn)
     (harg_nil : κ0.tyArgs = []) (hc_nil : κ0.constArgs = []) (htr_nil : κ0.traitArgs = [])
     (hinst_swap : ∀ (κ : InstCtx X86_64 GF pc (SemCtx.empty (GF := GF))) (fnName : FnName) (func : Function),
+      EnvDynKeysNorm κ.monoEnv →
       tbl.fnOfKey { funId := swapFunId, env := κ.monoEnv } = some fnName →
       pc.env.prog.functions.get fnName = some func →
       StandardFunInst X86_64 pc.bundle pc.env.prog tbl swapPolyFun κ.monoEnv func)
     (hinst_opt : ∀ (κ : InstCtx X86_64 GF pc (SemCtx.empty (GF := GF))) (fnName : FnName) (func : Function),
+      EnvDynKeysNorm κ.monoEnv →
       tbl.fnOfKey { funId := matchOptFunId, env := κ.monoEnv } = some fnName →
       pc.env.prog.functions.get fnName = some func →
       StandardFunInst X86_64 pc.bundle pc.env.prog tbl matchOptPolyFun κ.monoEnv func)
@@ -4793,7 +5173,7 @@ private theorem main_block0_wp
     rw [getPolyTy?_eq_of_eq hpoly]; rfl
   have hunit_inh : r_unit.pointee.inhabited = true := by
     have h0 : MiniRust.Poly.resolvePoly? X86_64 pc.bundle κ0.monoEnv unitId false 64 = .ok r_unit := hres_unit
-    rw [resolvePoly?_fnDef_succ pc.bundle κ0.monoEnv false 63 hgp_unit] at h0
+    rw [resolvePoly?_fnDef_succ pc.bundle κ0.monoEnv false 63 true true hgp_unit] at h0
     rw [← Except.ok.inj h0]
   have hunit_po : r_unit.isPointeeOnly = false :=
     resolvePoly?_not_pointeeOnly 64 κ0.monoEnv unitId r_unit hres_unit
@@ -4807,24 +5187,18 @@ private theorem main_block0_wp
   have hwf_unit : r_unit.ty.Wf X86_64 pc.env.prog := κ0.resolvePoly?_ty_wf hres_unit
   have hgp_ref_unit : getPolyTy? pc.bundle refMutUnitId = .ok (.Ref .Mutable unitId) := by
     rw [getPolyTy?_eq_of_eq hpoly]; rfl
-  have hres_unit_62 : κ0.resolvePoly? unitId false 62 = .ok r_unit := by
-    change MiniRust.Poly.resolvePoly? X86_64 pc.bundle κ0.monoEnv unitId false 62 = .ok r_unit
-    have h0 : MiniRust.Poly.resolvePoly? X86_64 pc.bundle κ0.monoEnv unitId false 64 = .ok r_unit := hres_unit
-    rw [resolvePoly?_fnDef_succ pc.bundle κ0.monoEnv false 61 hgp_unit]
-    rw [resolvePoly?_fnDef_succ pc.bundle κ0.monoEnv false 63 hgp_unit] at h0
+  have hres_unit_63 : MiniRust.Poly.resolvePoly? X86_64 pc.bundle κ0.monoEnv unitId false 63 false false = .ok r_unit := by
+    have h0 : MiniRust.Poly.resolvePoly? X86_64 pc.bundle κ0.monoEnv unitId false 64 true true = .ok r_unit := hres_unit
+    rw [resolvePoly?_fnDef_succ pc.bundle κ0.monoEnv false 62 false false hgp_unit]
+    rw [resolvePoly?_fnDef_succ pc.bundle κ0.monoEnv false 63 true true hgp_unit] at h0
     exact h0
-  have hres_ref_unit := main_resolve_refMut κ0 hgp_ref_unit hres_unit_62 hunit_pt
-  let r_ref_unit : ResolvedTy := {
-    ty := .Ptr (.Ref .Mutable r_unit.pointee)
-    pointee := {
-      layout := .Sized (Target.ptrSize X86_64) (Target.ptrAlign X86_64)
-      inhabited := true, unsafe_cells := .Sized [], freeze := true, unpin := true
-    }
-  }
+  obtain ⟨r_ref_unit, hres_ref_unit, hunit_ref_eq, _hunit_ref_pt⟩ :=
+    main_resolve_refMut κ0 hgp_ref_unit hres_unit_63 hunit_pt
   have href_unit_lay : r_ref_unit.ty.layout? X86_64 =
       some (.Sized (Target.ptrSize X86_64) (Target.ptrAlign X86_64)) := by
     have hmk : r_unit.pointee.layout.metaKind = .None := by rw [hunit_pt]; rfl
-    simp [r_ref_unit, Ty.layout?, PtrType.metaKind, hmk]
+    rw [hunit_ref_eq]
+    simp [Ty.layout?, PtrType.metaKind, hmk]
   have hwf_ref_unit : r_ref_unit.ty.Wf X86_64 pc.env.prog := κ0.resolvePoly?_ty_wf hres_ref_unit
   obtain ⟨ms0, ms1, ms2, ms3, ms4, ms5, ms6, ms7, ms8, fnName_sw, fn_sw, mKind0,
       hmbb0_get, hkey_sw, hfn_sw, hst0, hst1, hst2, hst3, hst4, hst5, hst6, hst7, hst8, hterm0⟩ :=
@@ -5011,16 +5385,14 @@ private theorem main_block0_wp
         have h1 : MiniRust.Poly.resolvePoly? X86_64 pc.bundle κ0.monoEnv unitId false 64 = .ok r_unit := hres_unit
         rw [h1] at h0; rw [← Except.ok.inj h0]; exact hkey_sw)
       hfn_sw
+    have hκ_sw_norm : EnvDynKeysNorm κ_sw.monoEnv :=
+      hκ_sw_mono ▸ monoEnv_singleton_dynKeysNorm κ0 harg_nil htr_nil unitId r_unit hres_unit
     have hstd_sw : StandardFunInst X86_64 pc.bundle pc.env.prog tbl swapPolyFun κ_sw.monoEnv fn_sw :=
-      hinst_swap κ_sw fnName_sw fn_sw (hκ_sw_mono ▸ hkey_sw) hfn_sw
-    have hall_specs : ⊢@{IProp GF}
-        LAllPolyAndUnsafeSpecs pc (SemCtx.empty (GF := GF)) tbl TermPost
-          (swapShowcasePolySpecs pc (SemCtx.empty (GF := GF)) SwapG0 OptG0) (fun _ => none) :=
-      swapShowcasePolySpecs_verified TermPost SwapG0 OptG0 tbl hpoly hadts hwide hFuel
-        SemCtxOwnValWf.empty hinst_swap hinst_opt
+      hinst_swap κ_sw fnName_sw fn_sw hκ_sw_norm (hκ_sw_mono ▸ hkey_sw) hfn_sw
     have hspec_sw : ⊢@{IProp GF}
         lfn_spec pc TermPost fn_sw ((swapPolySpec pc (SemCtx.empty (GF := GF)) SwapG0).spec κ_sw hvalid) := by
-      iapply hspec_wand; iapply hall_specs
+      iapply (swapPolySpec_verified TermPost SwapG0 κ_sw tbl fn_sw hvalid hstd_sw)
+      ipureintro; exact ⟨hpoly, hwide⟩
     let R0 : IProp GF := iprop(
       stackSlotTok X86_64 id0 .Stack ret_ptr.addr sz0 al0 ∗
       live_place_pts_uninit X86_64 pc.env { ptr := ret_ptr.widen none, aligned := true } (.own 1) r_unit.ty ∗
@@ -5038,9 +5410,10 @@ private theorem main_block0_wp
       mainFn unitId 1 2 3 4 5 1 id1 id2 id3 id4 id5 ba1 ba2 ba3 ba4 ba5 ℓ1 ℓ2 .fnDef .fnDef
       (sz0 := sz0) (al0 := al0)
       I hvalid hκ_sw_tys hκ_sw_mono hI_rty hunit_ty hres_unit hunit_lay hunit_pt hunit_inh hunit_po hunit_nsp
-      hunit_sz_inb hpos1 hal1 hend1 hpos2 hal2 hend2 rfl hwf_ref_unit
+      hunit_sz_inb hpos1 hal1 hend1 hpos2 hal2 hend2 hunit_ref_eq hwf_ref_unit
       rfl rfl (by simp [LLBCVal.hasNoOuterUnsafeCell])
       rfl rfl (by simp [LLBCVal.hasNoOuterUnsafeCell])
+      (Or.inr (by simp [LLBCVal.hasNoOuterAdt])) (Or.inr (by simp [LLBCVal.hasNoOuterAdt]))
       (fun h => by cases h) (fun h => by cases h) hmfn_3 hmfn_4 hmfn_5 hfr0_end_fn hget3_end hget4_end hget5_end
       mbb0' fnName_sw fn_sw fnPtr_sw hfr0_end_bb hlen' hterm0 rfl hfn_sw hfnptr_sw hstd_sw hspec_sw
       (fun γt' p v h1 h2 => (htrans γt' p v h1 h2).mpr) R0 ?_)
@@ -5048,11 +5421,13 @@ private theorem main_block0_wp
         Htok5'', Hpts5'', Htok4'', Hpts4'', Htok3'', Hpts3'', Hfrag1''', Hfrag2''', Hmut1'', Hmut2''⟩
       have hgp_tv0 : getPolyTy? pc.bundle tv0Id = .ok (.TypeVar 0 0) := by
         rw [getPolyTy?_eq_of_eq hpoly]; rfl
-      have hres_unit_c_tv0 : κ_sw.resolvePoly? tv0Id false 64 = .ok r_unit := by
+      have hres_unit_c_tv0 : ∃ rc, κ_sw.resolvePoly? tv0Id false 64 = .ok rc ∧ rc.ty = r_unit.ty ∧
+          rc.pointee.layout.isSized = true ∧ rc.pointee.freeze = r_unit.pointee.freeze := by
         unfold InstCtx.resolvePoly? MiniRust.Poly.resolvePoly?
         rw [hgp_tv0]
         simp only [bind, Except.bind, Pure.pure, Except.pure, bne_self_eq_false, Bool.false_eq_true,
           ↓reduceIte, InstCtx.monoEnv, hκ_sw_tys, List.map_cons, List.getElem?_cons_zero, hI_rty, hunit_po, Bool.false_and]
+        exact ⟨_, rfl, rfl, (by rw [hunit_pt]; rfl), rfl⟩
       rw [show (callers ++ [caller_fr]) ++ [fr0_end.jumpToBlock ⟨mkName 1⟩] =
         callers ++ [caller_fr, fr0_end.jumpToBlock ⟨mkName 1⟩] by simp [List.append_assoc]]
       iapply (main_block1_wp hpoly hadts hwide hFuel hInit κ0 κ_sw γt γf TermPost tid callers caller_fr
@@ -5062,10 +5437,11 @@ private theorem main_block0_wp
         (by dsimp [StackFrame.jumpToBlock]; exact hfr0_end_pop)
         rfl rfl locals0 hloc0_entries id0 sz0 al0 hret_prov hret_pos hret_al
         id1 id2 id3 id4 id5 ba1 ba2 ba3 ba4 ba5
-        hres_unit hunit_ty hunit_lay ⟨r_unit, hres_unit_c_tv0, rfl⟩ hres_ref_unit href_unit_lay
+        hres_unit hunit_ty hunit_lay hres_unit_c_tv0 hres_ref_unit href_unit_lay
         rfl ℓ1 ℓ2 .fnDef .fnDef
         rfl rfl (by simp [LLBCVal.hasNoOuterUnsafeCell])
-        rfl rfl (by simp [LLBCVal.hasNoOuterUnsafeCell]))
+        rfl rfl (by simp [LLBCVal.hasNoOuterUnsafeCell])
+        (Or.inr (by simp [LLBCVal.hasNoOuterAdt])) (Or.inr (by simp [LLBCVal.hasNoOuterAdt])))
       iframe Htok0'' Hpts0_u'' Hcaller_u'' Htok5'' Hpts5'' Htok4'' Hpts4'' Htok3'' Hpts3''
         Hfrag2''' Hinfo2'' Hmut2'' Hfrag1''' Hinfo1'' Hmut1'' Hpost_ret''
     isplitl [Htok0' Hpts0_u' Hcaller_u' Hpost_ret']
@@ -5107,6 +5483,7 @@ private theorem main_block0_wp
   iapply (main_polyStmtsWP_assign_loc_uninit hFuel SemCtxOwnValWf.empty hwide κ0 γt γf TermPost tid
     (callers ++ [caller_fr]) fr0_1 up 1 unitId id1 ba1 hst1 hres_unit hwf_unit
     .fnDef (.Tuple []) rfl rfl (by simp [LLBCVal.hasNoOuterUnsafeCell])
+    (by rw [hunit_pt]; rfl) (Or.inr (by simp [LLBCVal.hasNoOuterAdt]))
     hfacts_unit.2.1 hfacts_unit.2.2 hval_unit1) $$ Hloc1 Hfrag1
   iintro Hfrag1'
   -- 0.2: StorageLive 2
@@ -5142,6 +5519,7 @@ private theorem main_block0_wp
   iapply (main_polyStmtsWP_assign_loc_uninit hFuel SemCtxOwnValWf.empty hwide κ0 γt γf TermPost tid
     (callers ++ [caller_fr]) fr0_3 up 2 unitId id2 ba2 hst3 hres_unit hwf_unit
     .fnDef (.Tuple []) rfl rfl (by simp [LLBCVal.hasNoOuterUnsafeCell])
+    (by rw [hunit_pt]; rfl) (Or.inr (by simp [LLBCVal.hasNoOuterAdt]))
     hfacts_unit.2.1 hfacts_unit.2.2 hval_unit2) $$ Hloc2 Hfrag2
   iintro Hfrag2'
   -- 0.4: StorageLive 3
@@ -5183,8 +5561,9 @@ private theorem main_block0_wp
   ihave #Hloc1_5 := hloc1_mk $$ Hinfo1
   iapply (main_polyStmtsWP_assign_addrOf_mut hFuel SemCtxOwnValWf.empty hwide κ0 γt γf TermPost tid
     (callers ++ [caller_fr]) fr0_5 up 3 1 refMutUnitId unitId id3 ba3 r_ref_unit
-    id1 ba1 .fnDef hst5 rfl hres_ref_unit hres_unit hwf_ref_unit hunit_lay hunit_pt hunit_inh
+    id1 ba1 .fnDef hst5 hunit_ref_eq hres_ref_unit hres_unit hwf_ref_unit hunit_lay hunit_pt hunit_inh
     hpos1 hend1 hal1 hunit_sz_inb rfl rfl (by simp [LLBCVal.hasNoOuterUnsafeCell])
+    (Or.inr (by simp [LLBCVal.hasNoOuterAdt]))
     (by simpa [fr0_5, fr0_4, fr0_3, fr0_2, fr0_1, hfr0_fn] using hmfn_3) hget3_some) $$
     Hinfo3 Hpts3_u Hloc1_5 Hfrag1'
   iintro %ℓ1 #Haddr1 Hfrag1'' Hmut1 #Hinb1 Hpts3
@@ -5227,8 +5606,9 @@ private theorem main_block0_wp
   ihave #Hloc2_7 := hloc2_mk $$ Hinfo2
   iapply (main_polyStmtsWP_assign_addrOf_mut hFuel SemCtxOwnValWf.empty hwide κ0 γt γf TermPost tid
     (callers ++ [caller_fr]) fr0_7 up 4 2 refMutUnitId unitId id4 ba4 r_ref_unit
-    id2 ba2 .fnDef hst7 rfl hres_ref_unit hres_unit hwf_ref_unit hunit_lay hunit_pt hunit_inh
+    id2 ba2 .fnDef hst7 hunit_ref_eq hres_ref_unit hres_unit hwf_ref_unit hunit_lay hunit_pt hunit_inh
     hpos2 hend2 hal2 hunit_sz_inb rfl rfl (by simp [LLBCVal.hasNoOuterUnsafeCell])
+    (Or.inr (by simp [LLBCVal.hasNoOuterAdt]))
     (by simpa [fr0_7, fr0_6, fr0_5, fr0_4, fr0_3, fr0_2, fr0_1, hfr0_fn] using hmfn_4) hget4_some) $$
     Hinfo4 Hpts4_u Hloc2_7 Hfrag2'
   iintro %ℓ2 #Haddr2 Hfrag2'' Hmut2 #Hinb2 Hpts4
@@ -5274,10 +5654,12 @@ theorem main_spec_verified
     (hstd : StandardFunInst X86_64 pc.bundle pc.env.prog tbl mainPolyFun
       { tyArgs := [], constArgs := [], traitArgs := [] } mainFn)
     (hinst_swap : ∀ (κ : InstCtx X86_64 GF pc (SemCtx.empty (GF := GF))) (fnName : FnName) (func : Function),
+      EnvDynKeysNorm κ.monoEnv →
       tbl.fnOfKey { funId := swapFunId, env := κ.monoEnv } = some fnName →
       pc.env.prog.functions.get fnName = some func →
       StandardFunInst X86_64 pc.bundle pc.env.prog tbl swapPolyFun κ.monoEnv func)
     (hinst_opt : ∀ (κ : InstCtx X86_64 GF pc (SemCtx.empty (GF := GF))) (fnName : FnName) (func : Function),
+      EnvDynKeysNorm κ.monoEnv →
       tbl.fnOfKey { funId := matchOptFunId, env := κ.monoEnv } = some fnName →
       pc.env.prog.functions.get fnName = some func →
       StandardFunInst X86_64 pc.bundle pc.env.prog tbl matchOptPolyFun κ.monoEnv func)
@@ -5289,7 +5671,7 @@ theorem main_spec_verified
   iapply (lfn_spec_of_StandardFunInst κ0 TermPost tbl mainPolyFun mainFn mainSpec emp hstd0 ?_)
   · intro γt γf F tid callers caller_fr callee_fr nb ub caller_ret_ptr ret_ptr arg_ptrs args
       callee_ret_ty st up
-    iintro ⟨%hst, %hret_ty_get, %hfn_eq, %hpop_eq, %hblk_eq, %hstmt_eq, _, %hperm, %hlen_args, %hlen_aptrs⟩
+    iintro ⟨%hst, %hret_ty_get, %hfn_eq, %hpop_eq, %hblk_eq, %hstmt_eq, _, %hperm, %hlen_args, %hlen_aptrs, _⟩
       _ _ Hret _ Hcaller_u Hpost_ret
     subst hst
     dsimp [mainPolyFun] at hret_ty_get hblk_eq hperm hlen_args
@@ -5298,7 +5680,7 @@ theorem main_spec_verified
     subst hargs_nil haptrs_nil
     have hloc_entries : callee_fr.locals.entries = [(⟨mkName 0⟩, ret_ptr)] := List.perm_singleton.mp hperm
     iunfold live_frame_ret_pts at Hret
-    icases Hret with ⟨%id0, %sz0, %al0, %⟨_, hret_prov, hret_pos, hret_al, hret_lay⟩, Htok0, Hpts0_u⟩
+    icases Hret with ⟨%id0, %sz0, %al0, %⟨_, hret_prov, hret_pos, hret_al, hret_lay, _⟩, Htok0, Hpts0_u⟩
     obtain ⟨r_unit, hres_unit, hunit_ty, _⟩ := swap_resolvePoly?_unitId hpoly κ0
     obtain ⟨r_0, hres_0, hmfn_0⟩ := hstd0.locals_ok 0 unitId (by simp [mainPolyFun])
     have hr0_eq : r_0 = r_unit := by
@@ -5331,12 +5713,450 @@ section UniversalOracleAdequacyAndWitnesses
     Wired directly through `LLBC.llbc_poly_verify_io_universal_oracle_closed`, consuming the
     provided `∀ fnName func, prog.functions.get fnName = some func → ∃ fnPtr, FnPtrDomValid pc.env fnName fnPtr`
     hypothesis together with `main_spec_verified`. -/
+private theorem swapShowcase_bundlePolyTysWf_fresh (oracle : LayoutOracle) (prog : Program) :
+    BundlePolyTysWf X86_64 prog { swapShowcaseBundle with oracle }.withFreshClosures := by
+  have h := swapShowcase_bundlePolyTysWf oracle prog
+  refine ⟨h.target_wf, h.int_wf, h.dyn_trait_wf, h.vtable_ptr_wf, h.adt_vtable_wf, ?_⟩
+  intro base pat hpat
+  exact False.elim (by
+    change PolyTyDef.Pattern base (some pat) ∈ swapShowcaseBundle.polyTypes.toList at hpat
+    have hpat' : PolyTyDef.Pattern base (some pat) ∈ [
+        .TypeVar 0 0, .Ref .Mutable 0, .FnDef, .Int scU32Int, .Ref .Mutable 2,
+        .Adt pairDeclId [] [] [], .Ref .Mutable 5, .Adt optDeclId [0] [] [],
+        .Ref .Mutable 7, .Adt optDeclId [3] [] [], .Ref .Mutable 9] := hpat
+    simp only [List.mem_cons, List.not_mem_nil, _root_.or_false] at hpat'
+    rcases hpat' with h | h | h | h | h | h | h | h | h | h | h <;> cases h)
+
+private theorem resolvePoly?_fresh_ge11 (oracle : LayoutOracle) (env : MonoEnv)
+    (allowPo : Bool) (id m : Nat) (nst nnt : Bool) :
+    MiniRust.Poly.resolvePoly? X86_64 { swapShowcaseBundle with oracle }.withFreshClosures
+        env (id + 11) allowPo (m + 1) nst nnt =
+      .error s!"invalid PolyTyId {id + 11}" := by
+  unfold MiniRust.Poly.resolvePoly?
+  have hget : getPolyTy? { swapShowcaseBundle with oracle }.withFreshClosures (id + 11) =
+      Except.error s!"invalid PolyTyId {id + 11}" := by
+    unfold getPolyTy?
+    have hlt : ¬(id + 11 < ({ swapShowcaseBundle with oracle }.withFreshClosures : PolyBundle).polyTypes.size) := by
+      change ¬(id + 11 < 11); omega
+    simp [hlt]; rfl
+  rw [hget]; rfl
+
+private theorem resolvePoly?_fresh_0_succ (o : LayoutOracle) (env : MonoEnv) (a : Bool) (k : Nat) (nst nnt : Bool) :
+    MiniRust.Poly.resolvePoly? X86_64 { swapShowcaseBundle with oracle := o }.withFreshClosures env 0 a (k + 1) nst nnt =
+      MiniRust.Poly.resolvePoly? X86_64 { swapShowcaseBundle with oracle := o }.withFreshClosures env 0 a 1 nst nnt := by
+  unfold MiniRust.Poly.resolvePoly?
+  have hget : getPolyTy? { swapShowcaseBundle with oracle := o }.withFreshClosures 0 = Except.ok (.TypeVar 0 0) := rfl
+  rw [hget]; rfl
+
+private theorem resolvePoly?_fresh_2_succ (o : LayoutOracle) (env : MonoEnv) (a : Bool) (k : Nat) (nst nnt : Bool) :
+    MiniRust.Poly.resolvePoly? X86_64 { swapShowcaseBundle with oracle := o }.withFreshClosures env 2 a (k + 1) nst nnt =
+      MiniRust.Poly.resolvePoly? X86_64 { swapShowcaseBundle with oracle := o }.withFreshClosures env 2 a 1 nst nnt := by
+  unfold MiniRust.Poly.resolvePoly?
+  have hget : getPolyTy? { swapShowcaseBundle with oracle := o }.withFreshClosures 2 = Except.ok .FnDef := rfl
+  rw [hget]; rfl
+
+private theorem resolvePoly?_fresh_3_succ (o : LayoutOracle) (env : MonoEnv) (a : Bool) (k : Nat) (nst nnt : Bool) :
+    MiniRust.Poly.resolvePoly? X86_64 { swapShowcaseBundle with oracle := o }.withFreshClosures env 3 a (k + 1) nst nnt =
+      MiniRust.Poly.resolvePoly? X86_64 { swapShowcaseBundle with oracle := o }.withFreshClosures env 3 a 1 nst nnt := by
+  unfold MiniRust.Poly.resolvePoly?
+  have hget : getPolyTy? { swapShowcaseBundle with oracle := o }.withFreshClosures 3 = Except.ok (.Int scU32Int) := rfl
+  rw [hget]; rfl
+
+private theorem fresh_bind_ok_early {ε α β : Type} (a : α) (f : α → Except ε β) :
+    Except.bind (Except.ok a) f = f a := rfl
+
+private theorem fresh_err_ne_ok {α : Type} {β : Prop} {e : String} {r : α}
+    (h : (Except.error e : Except String α) = Except.ok r) : β :=
+  nomatch h
+
+private theorem fresh_opt_eq_none_of_forall {α : Type} {o : Option α}
+    (h : ∀ a, o = some a → False) : o = none := by
+  cases o with
+  | none => rfl
+  | some a => exact False.elim (h a rfl)
+
+private theorem fresh_match_ok_elim {α β : Type} {x : Except String α}
+    {k : α → Except String β} {r : β}
+    (h : (match x with | Except.error err => Except.error err | Except.ok v => k v) = Except.ok r) :
+    ∃ a, x = Except.ok a := by
+  cases x with
+  | error _ => dsimp only at h; exact fresh_err_ne_ok h
+  | ok a => exact ⟨a, rfl⟩
+
+private theorem fresh_except_bind_eq_of_isError {α β : Type} {x : Except String α}
+    {k1 k2 : α → Except String β} (herr : ∀ v, x ≠ Except.ok v) :
+    Except.bind x k1 = Except.bind x k2 := by
+  cases x with
+  | error _ => rfl
+  | ok v => exact False.elim (herr v rfl)
+
+private theorem fresh_forIn_one_unit {α : Type} {x : α}
+    {f : α → PUnit → Except String (ForInStep PUnit)}
+    (hx : f x PUnit.unit = Except.ok (ForInStep.yield PUnit.unit)) :
+    forIn [x] PUnit.unit f = Except.ok PUnit.unit := by
+  simp only [List.forIn_cons, List.forIn_nil, hx, bind, Except.bind, Pure.pure, Except.pure]
+
+private theorem fresh_forIn_two_unit {α : Type} {x y : α}
+    {f : α → PUnit → Except String (ForInStep PUnit)}
+    (hx : f x PUnit.unit = Except.ok (ForInStep.yield PUnit.unit))
+    (hy : f y PUnit.unit = Except.ok (ForInStep.yield PUnit.unit)) :
+    forIn [x, y] PUnit.unit f = Except.ok PUnit.unit := by
+  simp only [List.forIn_cons, List.forIn_nil, hx, hy, bind, Except.bind, Pure.pure, Except.pure]
+
+private theorem fresh_bind_pure_right {ε α : Type} (m : Except ε α) :
+    Except.bind m Except.ok = m := by
+  cases m <;> rfl
+
+private theorem fresh_forIn_pair_poTree (b : PolyBundle) (subEnv : MonoEnv) (k : Nat)
+    (h3 : MiniRust.Poly.resolvePoly? X86_64 b subEnv 3 false (k + 1) true false =
+          MiniRust.Poly.resolvePoly? X86_64 b subEnv 3 false 1 true false) :
+    (do
+      let mut fTrees : List PointeeOnlyTree := []
+      for f in [u32Id, u32Id] do
+        let ft := match MiniRust.Poly.resolvePoly? X86_64 b subEnv f false (k + 1) true false with
+          | .ok rf => rf.poTree
+          | .error _ => .pointeeOnly
+        fTrees := fTrees ++ [ft]
+      return fTrees : Except String (List PointeeOnlyTree)) =
+    (do
+      let mut fTrees : List PointeeOnlyTree := []
+      for f in [u32Id, u32Id] do
+        let ft := match MiniRust.Poly.resolvePoly? X86_64 b subEnv f false 1 true false with
+          | .ok rf => rf.poTree
+          | .error _ => .pointeeOnly
+        fTrees := fTrees ++ [ft]
+      return fTrees) := by
+  simp only [List.forIn_cons, List.forIn_nil, u32Id, h3]
+
+private theorem fresh_forIn_opt_poTree (b : PolyBundle) (subEnv : MonoEnv) (k : Nat)
+    (h0 : MiniRust.Poly.resolvePoly? X86_64 b subEnv 0 false (k + 1) true false =
+          MiniRust.Poly.resolvePoly? X86_64 b subEnv 0 false 1 true false) :
+    (do
+      let mut vTrees : List (Int × List PointeeOnlyTree) := []
+      for (_, disc, vfs) in [(("None" : String), (0 : Int), ([] : List PolyTyId)), ("Some", 1, [tv0Id])] do
+        let mut fTrees : List PointeeOnlyTree := []
+        for f in vfs do
+          let ft := match MiniRust.Poly.resolvePoly? X86_64 b subEnv f false (k + 1) true false with
+            | .ok rf => rf.poTree
+            | .error _ => .pointeeOnly
+          fTrees := fTrees ++ [ft]
+        vTrees := vTrees ++ [(disc, fTrees)]
+      return vTrees : Except String (List (Int × List PointeeOnlyTree))) =
+    (do
+      let mut vTrees : List (Int × List PointeeOnlyTree) := []
+      for (_, disc, vfs) in [(("None" : String), (0 : Int), ([] : List PolyTyId)), ("Some", 1, [tv0Id])] do
+        let mut fTrees : List PointeeOnlyTree := []
+        for f in vfs do
+          let ft := match MiniRust.Poly.resolvePoly? X86_64 b subEnv f false 1 true false with
+            | .ok rf => rf.poTree
+            | .error _ => .pointeeOnly
+          fTrees := fTrees ++ [ft]
+        vTrees := vTrees ++ [(disc, fTrees)]
+      return vTrees) := by
+  simp only [List.forIn_cons, List.forIn_nil, tv0Id, h0]
+
+private theorem resolvePoly?_fresh_5_succ (o : LayoutOracle) (env : MonoEnv) (a : Bool) (k : Nat) (nst nnt : Bool) :
+    MiniRust.Poly.resolvePoly? X86_64 { swapShowcaseBundle with oracle := o }.withFreshClosures env 5 a (k + 2) nst nnt =
+      MiniRust.Poly.resolvePoly? X86_64 { swapShowcaseBundle with oracle := o }.withFreshClosures env 5 a 2 nst nnt := by
+  let b := { swapShowcaseBundle with oracle := o }.withFreshClosures
+  unfold MiniRust.Poly.resolvePoly?
+  have hget : getPolyTy? b 5 = Except.ok (.Adt pairDeclId [] [] []) := rfl
+  have hadt : findAdt? b pairDeclId = Except.ok pairAdtDecl := rfl
+  have hpair_def : pairAdtDecl =
+      { id := pairDeclId, name := "Pair", numTypeVars := 0, numConstVars := 0, numTraitClauses := 0,
+        isUnsafeCell := false, isBox := false, kind := .Struct [u32Id, u32Id] } := rfl
+  rw [hget]; dsimp only [bind, Pure.pure, Except.pure]; simp only [fresh_bind_ok_early]
+  rw [hadt, hpair_def]
+  simp only [fresh_bind_ok_early, List.zipIdx_nil, List.forIn_nil]
+  dsimp only [bind, Pure.pure, Except.pure]
+  simp only [fresh_bind_ok_early]
+  dsimp only [List.map]
+  cases b.oracle.lookup? pairDeclId [] [] [] [] []
+      (normNicheTrees []) (normDynAssocs []) (normDynAssocArgKeysList []) [] [] (normRawMarkers []) with
+  | some entry =>
+    have hunp : (Bool.and (Bool.and (!false) (!false))
+        (Bool.or (Bool.or (PolyUnpinRule.Structural == .Unknown) (PolyUnpinRule.Structural == .Unknown))
+          (Bool.and (!false) (PolyUnpinRule.Structural == .Unknown))) = true) = False := by decide
+    simp only [hunp, ↓reduceIte]
+    cases Bool.and entry.pointeeOnly (!a)
+    · simp only [Bool.false_eq_true, ↓reduceIte]
+      cases entry.pointeeInfo
+      · rfl
+      · cases nst
+        · rfl
+        · cases entry.pointeeOnly
+          · simp only [Bool.not_true, Bool.false_eq_true, ↓reduceIte]
+            split
+            · have hnot_op : (Bool.and (Bool.or false false)
+                  (PolyAdtKind.Struct [u32Id, u32Id] == PolyAdtKind.Opaque) = true) = False := by decide
+              simp only [hnot_op, ↓reduceIte]
+              have hp_po := fresh_forIn_pair_poTree b
+                { tyArgs := [], constArgs := [], traitArgs := [],
+                  traitArgParents := if (!(normTraitArgParents []).isEmpty) = true then normTraitArgParents [] else entry.resolvedTraitArgWitnesses }
+                k (resolvePoly?_fresh_3_succ o _ false k true false)
+              dsimp only [bind, Pure.pure, Except.pure] at hp_po ⊢
+              simp only [fresh_bind_pure_right] at hp_po
+              exact congrArg (fun res => Except.bind res _) hp_po
+            · rfl
+          · rfl
+    · rfl
+  | none =>
+    dsimp only [Except.bind]
+    have hu32 : (match MiniRust.Poly.resolvePoly? X86_64 b
+        { tyArgs := [], constArgs := [], traitArgs := [], traitArgParents := normTraitArgParents [] }
+        u32Id false (k + 1) false false with
+        | .error err =>
+          if Bool.or (err.startsWith "out-of-scope: dyn-assoc-trait-bound:")
+              (err.startsWith "out-of-scope: custom-box-allocator:") = true then
+            do (throw err : Except String PUnit); Pure.pure (ForInStep.yield PUnit.unit)
+          else Pure.pure (ForInStep.yield PUnit.unit)
+        | _ => Except.ok (ForInStep.yield PUnit.unit)) = .ok (.yield ()) := by
+      unfold MiniRust.Poly.resolvePoly?
+      have hg3 : getPolyTy? b u32Id = Except.ok (.Int scU32Int) := rfl
+      rw [hg3]; rfl
+    dsimp only [bind, Except.bind, Pure.pure, Except.pure] at hu32 ⊢
+    rw [fresh_forIn_two_unit hu32 hu32]
+    dsimp only [bind, Except.bind, Pure.pure, Except.pure]
+    rw [ite_self]; rfl
+
+private theorem resolvePoly?_fresh_7_succ (o : LayoutOracle) (env : MonoEnv) (a : Bool) (k : Nat) (nst nnt : Bool) :
+    MiniRust.Poly.resolvePoly? X86_64 { swapShowcaseBundle with oracle := o }.withFreshClosures env 7 a (k + 2) nst nnt =
+      MiniRust.Poly.resolvePoly? X86_64 { swapShowcaseBundle with oracle := o }.withFreshClosures env 7 a 2 nst nnt := by
+  let b := { swapShowcaseBundle with oracle := o }.withFreshClosures
+  unfold MiniRust.Poly.resolvePoly?
+  have hget : getPolyTy? b 7 = Except.ok (.Adt optDeclId [0] [] []) := rfl
+  have hadt : findAdt? b optDeclId = Except.ok optAdtDecl := rfl
+  have hopt_def : optAdtDecl =
+      { id := optDeclId, name := "MyOption", numTypeVars := 1, numConstVars := 0, numTraitClauses := 0,
+        isUnsafeCell := false, isBox := false, kind := .Enum [("None", 0, []), ("Some", 1, [tv0Id])] } := rfl
+  rw [hget]; dsimp only [bind, Pure.pure, Except.pure]; simp only [fresh_bind_ok_early]
+  rw [hadt]
+  simp only [fresh_bind_ok_early, List.zipIdx_cons, List.zipIdx_nil, List.forIn_cons, List.forIn_nil]
+  have h0_k (c d e : Bool) := resolvePoly?_fresh_0_succ o env c k d e
+  dsimp only [bind, Pure.pure, Except.pure] at h0_k
+  rw [h0_k]
+  cases MiniRust.Poly.resolvePoly? X86_64 b env 0
+      (Bool.or a (!adtUsesTypeVarByValue b optAdtDecl 0)) 1
+      (Bool.and (Bool.and nst b.hasPointeeOnly)
+        (adtUsesTypeVarByValue b optAdtDecl 0 64 true)) true with
+  | error err =>
+    apply fresh_except_bind_eq_of_isError
+    intro v hv
+    dsimp only [bind, Except.bind, Pure.pure, Except.pure, throw, throwThe, MonadExceptOf.throw] at hv
+    split at hv
+    · exact fresh_err_ne_ok hv
+    · rename_i step hstep
+      split at hstep
+      · split at hstep <;> exact fresh_err_ne_ok hstep
+      · exact fresh_err_ne_ok hstep
+  | ok r0 =>
+    rw [hopt_def]
+    dsimp only [bind, Pure.pure, Except.pure]
+    simp only [fresh_bind_ok_early]
+    dsimp only [List.nil_append, List.map]
+    cases b.oracle.lookup? optDeclId [r0.ty] [] [r0.pointee] [] [r0.isPointeeOnly]
+        (normNicheTrees [r0.nicheTree]) (normDynAssocs [r0.dynAssocs])
+        (normDynAssocArgKeysList [r0.dynAssocArgKeys]) [r0.dynAssocValKeys]
+        [r0.nominalKey] (normRawMarkers [r0.rawMarkersOpt]) with
+    | some entry =>
+      have hunp : (Bool.and (Bool.and (!false) (!false))
+          (Bool.or (Bool.or (PolyUnpinRule.Structural == .Unknown) (PolyUnpinRule.Structural == .Unknown))
+            (Bool.and (!false) (PolyUnpinRule.Structural == .Unknown))) = true) = False := by decide
+      simp only [hunp, ↓reduceIte]
+      cases Bool.and entry.pointeeOnly (!a)
+      · simp only [Bool.false_eq_true, ↓reduceIte]
+        cases entry.pointeeInfo
+        · rfl
+        · cases nst
+          · rfl
+          · cases entry.pointeeOnly
+            · simp only [Bool.not_true, Bool.false_eq_true, ↓reduceIte]
+              split
+              · have hnot_op : (Bool.and (Bool.or false false)
+                    (PolyAdtKind.Enum [("None", 0, []), ("Some", 1, [tv0Id])] == PolyAdtKind.Opaque) = true) = False := by
+                  decide
+                simp only [hnot_op, ↓reduceIte]
+                have htv_po := fresh_forIn_opt_poTree b
+                  { tyArgs := [r0], constArgs := [], traitArgs := [],
+                    traitArgParents := if (!(normTraitArgParents []).isEmpty) = true then normTraitArgParents [] else entry.resolvedTraitArgWitnesses }
+                  k (resolvePoly?_fresh_0_succ o _ false k true false)
+                dsimp only [bind, Pure.pure, Except.pure] at htv_po ⊢
+                simp only [fresh_bind_pure_right] at htv_po
+                exact congrArg (fun res => Except.bind res _) htv_po
+              · rfl
+            · rfl
+      · rfl
+    | none =>
+      dsimp only [Except.bind]
+      have htv0 : (match MiniRust.Poly.resolvePoly? X86_64 b
+          { tyArgs := [r0], constArgs := [], traitArgs := [], traitArgParents := normTraitArgParents [] }
+          tv0Id false (k + 1) false false with
+          | .error err =>
+            if Bool.or (err.startsWith "out-of-scope: dyn-assoc-trait-bound:")
+                (err.startsWith "out-of-scope: custom-box-allocator:") = true then
+              do (throw err : Except String PUnit); Pure.pure (ForInStep.yield PUnit.unit)
+            else Pure.pure (ForInStep.yield PUnit.unit)
+          | _ => Except.ok (ForInStep.yield PUnit.unit)) = .ok (.yield ()) := by
+        unfold MiniRust.Poly.resolvePoly?
+        have hgtv : getPolyTy? b tv0Id = Except.ok (.TypeVar 0 0) := rfl
+        rw [hgtv]; dsimp only [bind, Except.bind, Pure.pure, Except.pure]
+        have hg0 : ([r0] : List ResolvedTy)[0]? = some r0 := rfl
+        rw [hg0]; dsimp only
+        cases r0.isPointeeOnly
+        · rfl
+        · simp only [Bool.and_true, Bool.not_false, ↓reduceIte]
+          dsimp only [throw, throwThe, MonadExceptOf.throw]; cbv
+      dsimp only [bind, Except.bind, Pure.pure, Except.pure,
+        List.foldl_cons, List.foldl_nil, List.nil_append] at htv0 ⊢
+      rw [fresh_forIn_one_unit htv0]
+      dsimp only [bind, Except.bind, Pure.pure, Except.pure]
+      rw [ite_self]; rfl
+
+private theorem resolvePoly?_fresh_9_succ (o : LayoutOracle) (env : MonoEnv) (a : Bool) (k : Nat) (nst nnt : Bool) :
+    MiniRust.Poly.resolvePoly? X86_64 { swapShowcaseBundle with oracle := o }.withFreshClosures env 9 a (k + 2) nst nnt =
+      MiniRust.Poly.resolvePoly? X86_64 { swapShowcaseBundle with oracle := o }.withFreshClosures env 9 a 2 nst nnt := by
+  let b := { swapShowcaseBundle with oracle := o }.withFreshClosures
+  unfold MiniRust.Poly.resolvePoly?
+  have hget : getPolyTy? b 9 = Except.ok (.Adt optDeclId [3] [] []) := rfl
+  have hadt : findAdt? b optDeclId = Except.ok optAdtDecl := rfl
+  have hopt_def : optAdtDecl =
+      { id := optDeclId, name := "MyOption", numTypeVars := 1, numConstVars := 0, numTraitClauses := 0,
+        isUnsafeCell := false, isBox := false, kind := .Enum [("None", 0, []), ("Some", 1, [tv0Id])] } := rfl
+  rw [hget]; dsimp only [bind, Pure.pure, Except.pure]; simp only [fresh_bind_ok_early]
+  rw [hadt]
+  simp only [fresh_bind_ok_early, List.zipIdx_cons, List.zipIdx_nil, List.forIn_cons, List.forIn_nil]
+  have h3_k (c d e : Bool) := resolvePoly?_fresh_3_succ o env c k d e
+  dsimp only [bind, Pure.pure, Except.pure] at h3_k
+  rw [h3_k]
+  cases h3 : MiniRust.Poly.resolvePoly? X86_64 b env 3
+      (Bool.or a (!adtUsesTypeVarByValue b optAdtDecl 0)) 1
+      (Bool.and (Bool.and nst b.hasPointeeOnly)
+        (adtUsesTypeVarByValue b optAdtDecl 0 64 true)) true with
+  | error err =>
+    exfalso; unfold MiniRust.Poly.resolvePoly? at h3
+    have hg3 : getPolyTy? b 3 = Except.ok (.Int scU32Int) := rfl
+    rw [hg3] at h3; cases h3
+  | ok r3 =>
+    have hr3_po : r3.isPointeeOnly = false := by
+      unfold MiniRust.Poly.resolvePoly? at h3
+      have hg3 : getPolyTy? b 3 = Except.ok (.Int scU32Int) := rfl
+      rw [hg3] at h3; cases h3; rfl
+    rw [hopt_def]
+    dsimp only [bind, Pure.pure, Except.pure]
+    simp only [fresh_bind_ok_early]
+    dsimp only [List.nil_append, List.map]
+    cases b.oracle.lookup? optDeclId [r3.ty] [] [r3.pointee] [] [r3.isPointeeOnly]
+        (normNicheTrees [r3.nicheTree]) (normDynAssocs [r3.dynAssocs])
+        (normDynAssocArgKeysList [r3.dynAssocArgKeys]) [r3.dynAssocValKeys]
+        [r3.nominalKey] (normRawMarkers [r3.rawMarkersOpt]) with
+    | some entry =>
+      have hunp : (Bool.and (Bool.and (!false) (!false))
+          (Bool.or (Bool.or (PolyUnpinRule.Structural == .Unknown) (PolyUnpinRule.Structural == .Unknown))
+            (Bool.and (!false) (PolyUnpinRule.Structural == .Unknown))) = true) = False := by decide
+      simp only [hunp, ↓reduceIte]
+      cases Bool.and entry.pointeeOnly (!a)
+      · simp only [Bool.false_eq_true, ↓reduceIte]
+        cases entry.pointeeInfo
+        · rfl
+        · cases nst
+          · rfl
+          · cases entry.pointeeOnly
+            · simp only [Bool.not_true, Bool.false_eq_true, ↓reduceIte]
+              split
+              · have hnot_op : (Bool.and (Bool.or false false)
+                    (PolyAdtKind.Enum [("None", 0, []), ("Some", 1, [tv0Id])] == PolyAdtKind.Opaque) = true) = False := by
+                  decide
+                simp only [hnot_op, ↓reduceIte]
+                have htv_po := fresh_forIn_opt_poTree b
+                  { tyArgs := [r3], constArgs := [], traitArgs := [],
+                    traitArgParents := if (!(normTraitArgParents []).isEmpty) = true then normTraitArgParents [] else entry.resolvedTraitArgWitnesses }
+                  k (resolvePoly?_fresh_0_succ o _ false k true false)
+                dsimp only [bind, Pure.pure, Except.pure] at htv_po ⊢
+                simp only [fresh_bind_pure_right] at htv_po
+                exact congrArg (fun res => Except.bind res _) htv_po
+              · rfl
+            · rfl
+      · rfl
+    | none =>
+      dsimp only [Except.bind]
+      have htv0 : (match MiniRust.Poly.resolvePoly? X86_64 b
+          { tyArgs := [r3], constArgs := [], traitArgs := [], traitArgParents := normTraitArgParents [] }
+          tv0Id false (k + 1) false false with
+          | .error err =>
+            if Bool.or (err.startsWith "out-of-scope: dyn-assoc-trait-bound:")
+                (err.startsWith "out-of-scope: custom-box-allocator:") = true then
+              do (throw err : Except String PUnit); Pure.pure (ForInStep.yield PUnit.unit)
+            else Pure.pure (ForInStep.yield PUnit.unit)
+          | _ => Except.ok (ForInStep.yield PUnit.unit)) = .ok (.yield ()) := by
+        unfold MiniRust.Poly.resolvePoly?
+        have hgtv : getPolyTy? b tv0Id = Except.ok (.TypeVar 0 0) := rfl
+        rw [hgtv]; dsimp only [bind, Except.bind, Pure.pure, Except.pure]
+        have hg0 : ([r3] : List ResolvedTy)[0]? = some r3 := rfl
+        rw [hg0]; dsimp only
+        rw [hr3_po]; rfl
+      dsimp only [bind, Except.bind, Pure.pure, Except.pure,
+        List.foldl_cons, List.foldl_nil, List.nil_append] at htv0 ⊢
+      rw [fresh_forIn_one_unit htv0]
+      dsimp only [bind, Except.bind, Pure.pure, Except.pure]
+      rw [ite_self]; rfl
+
+private theorem resolvePoly?_step_fresh_oracle (oracle : LayoutOracle) (env : MonoEnv)
+    (allowPo : Bool) (id m : Nat) (nst nnt : Bool) :
+    MiniRust.Poly.resolvePoly? X86_64 { swapShowcaseBundle with oracle }.withFreshClosures env id allowPo (m + 5) nst nnt =
+      MiniRust.Poly.resolvePoly? X86_64 { swapShowcaseBundle with oracle }.withFreshClosures env id allowPo 5 nst nnt := by
+  let b := { swapShowcaseBundle with oracle }.withFreshClosures
+  match id with
+  | 0 => exact (resolvePoly?_fresh_0_succ oracle env allowPo (m + 4) nst nnt).trans (resolvePoly?_fresh_0_succ oracle env allowPo 4 nst nnt).symm
+  | 2 => exact (resolvePoly?_fresh_2_succ oracle env allowPo (m + 4) nst nnt).trans (resolvePoly?_fresh_2_succ oracle env allowPo 4 nst nnt).symm
+  | 3 => exact (resolvePoly?_fresh_3_succ oracle env allowPo (m + 4) nst nnt).trans (resolvePoly?_fresh_3_succ oracle env allowPo 4 nst nnt).symm
+  | 5 => exact (resolvePoly?_fresh_5_succ oracle env allowPo (m + 3) nst nnt).trans (resolvePoly?_fresh_5_succ oracle env allowPo 3 nst nnt).symm
+  | 7 => exact (resolvePoly?_fresh_7_succ oracle env allowPo (m + 3) nst nnt).trans (resolvePoly?_fresh_7_succ oracle env allowPo 3 nst nnt).symm
+  | 9 => exact (resolvePoly?_fresh_9_succ oracle env allowPo (m + 3) nst nnt).trans (resolvePoly?_fresh_9_succ oracle env allowPo 3 nst nnt).symm
+  | 1 =>
+    unfold MiniRust.Poly.resolvePoly?
+    have hget : getPolyTy? b 1 = Except.ok (.Ref .Mutable 0) := rfl
+    rw [hget]; dsimp only [bind, Except.bind, Pure.pure, Except.pure]
+    rw [resolvePoly?_fresh_0_succ oracle env true (m + 3) false false, resolvePoly?_fresh_0_succ oracle env true 3 false false]
+  | 4 =>
+    unfold MiniRust.Poly.resolvePoly?
+    have hget : getPolyTy? b 4 = Except.ok (.Ref .Mutable 2) := rfl
+    rw [hget]; dsimp only [bind, Except.bind, Pure.pure, Except.pure]
+    rw [resolvePoly?_fresh_2_succ oracle env true (m + 3) false false, resolvePoly?_fresh_2_succ oracle env true 3 false false]
+  | 6 =>
+    unfold MiniRust.Poly.resolvePoly?
+    have hget : getPolyTy? b 6 = Except.ok (.Ref .Mutable 5) := rfl
+    rw [hget]; dsimp only [bind, Except.bind, Pure.pure, Except.pure]
+    rw [resolvePoly?_fresh_5_succ oracle env true (m + 2) false false, resolvePoly?_fresh_5_succ oracle env true 2 false false]
+  | 8 =>
+    unfold MiniRust.Poly.resolvePoly?
+    have hget : getPolyTy? b 8 = Except.ok (.Ref .Mutable 7) := rfl
+    rw [hget]; dsimp only [bind, Except.bind, Pure.pure, Except.pure]
+    rw [resolvePoly?_fresh_7_succ oracle env true (m + 2) false false, resolvePoly?_fresh_7_succ oracle env true 2 false false]
+  | 10 =>
+    unfold MiniRust.Poly.resolvePoly?
+    have hget : getPolyTy? b 10 = Except.ok (.Ref .Mutable 9) := rfl
+    rw [hget]; dsimp only [bind, Except.bind, Pure.pure, Except.pure]
+    rw [resolvePoly?_fresh_9_succ oracle env true (m + 2) false false, resolvePoly?_fresh_9_succ oracle env true 2 false false]
+  | n + 11 =>
+    rw [resolvePoly?_fresh_ge11 oracle env allowPo n (m + 4) nst nnt,
+      resolvePoly?_fresh_ge11 oracle env allowPo n 4 nst nnt]
+
+private theorem swapShowcase_bundleFuelStable_fresh (oracle : LayoutOracle) :
+    BundleFuelStable X86_64 { swapShowcaseBundle with oracle }.withFreshClosures := by
+  intro env id allowPo fuel nst nnt r hge hres
+  obtain ⟨m, rfl⟩ : ∃ m, fuel = m + 5 := ⟨fuel - 5, by omega⟩
+  rw [show m + 5 + 1 = (m + 1) + 5 from by omega,
+    resolvePoly?_step_fresh_oracle oracle env allowPo id (m + 1) nst nnt,
+    ← resolvePoly?_step_fresh_oracle oracle env allowPo id m nst nnt]
+  exact hres
+
 theorem swapShowcase_universal_oracle_safe_io
     (oracle : LayoutOracle) (prog : Program)
     (hmono : monomorphizeWithOracle? X86_64 swapShowcaseBundle oracle = .ok prog)
     (hInit : prog.InitOk X86_64 = true)
     (horacle : OracleValid X86_64 (traitsStubProgram swapShowcaseBundle) { swapShowcaseBundle with oracle })
-    (hexact : ∀ declId, OracleDeclExactNonLegacy X86_64 prog { swapShowcaseBundle with oracle } declId)
+    (hexact : ∀ declId, OracleDeclExactNonLegacy X86_64 prog { swapShowcaseBundle with oracle }.withFreshClosures declId)
+    (hOracle : OracleNoCycleStubs { swapShowcaseBundle with oracle })
     (hfn_lt : prog.functions.entries.length < UInt32.size)
     (hvt_lt : prog.vtables.entries.length < UInt32.size)
     (hglob_lt : 1 + swapShowcaseBundle.globals.foldl (fun m g => max m g.id) 0 +
@@ -5346,7 +6166,7 @@ theorem swapShowcase_universal_oracle_safe_io
       (Machine.new (BasicMem X86_64) prog () .Stdout .Stderr).run := by
   refine llbc_poly_verify_io_universal_oracle_closed (T := X86_64)
     swapShowcaseBundle swapShowcaseBundle_idsWf oracle prog hmono hInit horacle
-    (swapShowcase_bundlePolyTysWf oracle prog) hexact hfn_lt hvt_lt hglob_lt
+    (swapShowcase_bundlePolyTysWf_fresh oracle prog) hexact hOracle hfn_lt hvt_lt hglob_lt
     swapShowcase_widePtrWf
     (fun {_ _ _ _} => TermOkModLeakAndDeadlockPost (GF := LLBCGF))
     (fun info _ _ => Machine.TermOkModLeakAndDeadlock info)
@@ -5355,62 +6175,70 @@ theorem swapShowcase_universal_oracle_safe_io
       iintro ⟨_, %h⟩; imodintro; ipureintro; exact h)
     ?_
   intro _ _ _ _ _ γt pc tbl mainId mainName pf mainFn
-    hpc_bundle hpc_prog hspec hpf hmain_get hinst
+    hpc_bundle hpc_prog _hpc_stdout _hpc_stderr hspec hpf hmain_get hinst
   have hFuel : BundleFuelStable X86_64 pc.bundle :=
-    hpc_bundle ▸ swapShowcase_bundleFuelStable oracle
+    hpc_bundle ▸ swapShowcase_bundleFuelStable_fresh oracle
   have hmain_id : mainId = mainFunId := by
     have hs := hspec.hstart
     dsimp [swapShowcaseBundle] at hs
     exact Option.some.inj hs.symm
   subst hmain_id
   have hpf_eq : pf = mainPolyFun := by
-    have hf : findFun? { swapShowcaseBundle with oracle } mainFunId = .ok mainPolyFun := rfl
+    have hf : findFun? { swapShowcaseBundle with oracle }.withFreshClosures mainFunId = .ok mainPolyFun := rfl
     rw [hf] at hpf; exact (Except.ok.inj hpf).symm
   subst hpf_eq
   have hstd_main : StandardFunInst X86_64 pc.bundle pc.env.prog tbl mainPolyFun
       { tyArgs := [], constArgs := [], traitArgs := [] } mainFn := by
-    have h1 : FunInst X86_64 pc.bundle pc.env.prog tbl mainPolyFun
+    have h1 : FunInstFull X86_64 pc.bundle pc.env.prog tbl mainPolyFun
         { tyArgs := [], constArgs := [], traitArgs := [] } mainFn := by
       rw [hpc_bundle, hpc_prog]; exact hinst
-    exact h1.asStandard rfl rfl rfl
+    exact h1.asStandard rfl rfl rfl rfl
   have hinst_swap : ∀ (κ : InstCtx X86_64 LLBCGF pc (SemCtx.empty (GF := LLBCGF)))
       (fnName : FnName) (func : Function),
+      EnvDynKeysNorm κ.monoEnv →
       tbl.fnOfKey { funId := swapFunId, env := κ.monoEnv } = some fnName →
       pc.env.prog.functions.get fnName = some func →
       StandardFunInst X86_64 pc.bundle pc.env.prog tbl swapPolyFun κ.monoEnv func := by
-    intro κ fnName func hkey hfn
+    intro κ fnName func hNorm hkey hfn
     have hfn' : prog.functions.get fnName = some func := by simpa [hpc_prog] using hfn
-    obtain ⟨pf', fn', hpf', hget', hi'⟩ := hspec.lookup_funInst rfl rfl rfl hkey
-    have hpf_sw : pf' = swapPolyFun := by
-      have hf : findFun? { swapShowcaseBundle with oracle } swapFunId = .ok swapPolyFun := rfl
-      rw [hf] at hpf'; exact (Except.ok.inj hpf').symm
+    have hf : findFun? { swapShowcaseBundle with oracle }.withFreshClosures swapFunId = .ok swapPolyFun := rfl
+    obtain ⟨pf', fn', hpf', hget', hi'⟩ := hspec.lookup_standardFunInst rfl rfl rfl
+      κ.monoEnv_noCycleStubs.1 hNorm hkey
+      (fun pf'' h => by rw [hf] at h; rw [← Except.ok.inj h]; rfl)
+      (fun pf'' h => by rw [hf] at h; rw [← Except.ok.inj h]; rfl)
+      (fun pf'' h => by rw [hf] at h; rw [← Except.ok.inj h]; rfl)
+      (fun pf'' h => by rw [hf] at h; rw [← Except.ok.inj h]; rfl)
+    rw [hf] at hpf'
+    have hpf_sw : pf' = swapPolyFun := (Except.ok.inj hpf').symm
     subst hpf_sw
     rw [hfn'] at hget'
     have hfn_eq : fn' = func := (Option.some.inj hget').symm
     subst hfn_eq
-    have hi'' : FunInst X86_64 pc.bundle pc.env.prog tbl swapPolyFun κ.monoEnv fn' := by
-      rw [hpc_bundle, hpc_prog]; exact hi'
-    exact hi''.asStandard rfl rfl rfl
+    rw [hpc_bundle, hpc_prog]; exact hi'
   have hinst_opt : ∀ (κ : InstCtx X86_64 LLBCGF pc (SemCtx.empty (GF := LLBCGF)))
       (fnName : FnName) (func : Function),
+      EnvDynKeysNorm κ.monoEnv →
       tbl.fnOfKey { funId := matchOptFunId, env := κ.monoEnv } = some fnName →
       pc.env.prog.functions.get fnName = some func →
       StandardFunInst X86_64 pc.bundle pc.env.prog tbl matchOptPolyFun κ.monoEnv func := by
-    intro κ fnName func hkey hfn
+    intro κ fnName func hNorm hkey hfn
     have hfn' : prog.functions.get fnName = some func := by simpa [hpc_prog] using hfn
-    obtain ⟨pf', fn', hpf', hget', hi'⟩ := hspec.lookup_funInst rfl rfl rfl hkey
-    have hpf_opt : pf' = matchOptPolyFun := by
-      have hf : findFun? { swapShowcaseBundle with oracle } matchOptFunId = .ok matchOptPolyFun := rfl
-      rw [hf] at hpf'; exact (Except.ok.inj hpf').symm
+    have hf : findFun? { swapShowcaseBundle with oracle }.withFreshClosures matchOptFunId = .ok matchOptPolyFun := rfl
+    obtain ⟨pf', fn', hpf', hget', hi'⟩ := hspec.lookup_standardFunInst rfl rfl rfl
+      κ.monoEnv_noCycleStubs.1 hNorm hkey
+      (fun pf'' h => by rw [hf] at h; rw [← Except.ok.inj h]; rfl)
+      (fun pf'' h => by rw [hf] at h; rw [← Except.ok.inj h]; rfl)
+      (fun pf'' h => by rw [hf] at h; rw [← Except.ok.inj h]; rfl)
+      (fun pf'' h => by rw [hf] at h; rw [← Except.ok.inj h]; rfl)
+    rw [hf] at hpf'
+    have hpf_opt : pf' = matchOptPolyFun := (Except.ok.inj hpf').symm
     subst hpf_opt
     rw [hfn'] at hget'
     have hfn_eq : fn' = func := (Option.some.inj hget').symm
     subst hfn_eq
-    have hi'' : FunInst X86_64 pc.bundle pc.env.prog tbl matchOptPolyFun κ.monoEnv fn' := by
-      rw [hpc_bundle, hpc_prog]; exact hi'
-    exact hi''.asStandard rfl rfl rfl
-  have hpc_poly : pc.bundle.polyTypes = swapShowcaseBundle.polyTypes := by rw [hpc_bundle]
-  have hpc_adts : pc.bundle.adts = swapShowcaseBundle.adts := by rw [hpc_bundle]
+    rw [hpc_bundle, hpc_prog]; exact hi'
+  have hpc_poly : pc.bundle.polyTypes = swapShowcaseBundle.polyTypes := by rw [hpc_bundle]; rfl
+  have hpc_adts : pc.bundle.adts = swapShowcaseBundle.adts := by rw [hpc_bundle]; rfl
   have hmain_abi : MainFnAbiOk mainFn := by
     let κ0 : InstCtx X86_64 LLBCGF pc (SemCtx.empty (GF := LLBCGF)) := InstCtx.empty
     obtain ⟨r_unit, hres_unit, hunit_ty, _⟩ := swap_resolvePoly?_unitId (pc := pc) hpc_poly κ0
@@ -5424,7 +6252,7 @@ theorem swapShowcase_universal_oracle_safe_io
       (by simpa [mainPolyFun] using hstd_main.args_eq)
       (by simpa [mainPolyFun, hstd_main.ret_eq] using hmfn_0)
   refine ⟨mainSpec (GF := LLBCGF), ?_⟩
-  iintro Hpool _ _ %hfn_ptrs_prog _ _ _ _ _
+  iintro Hpool _ _ %hfn_ptrs_prog _ _ _ _ _ _
   have hfn_ptrs : ∀ {fnName func}, pc.env.prog.functions.get fnName = some func →
       ∃ fnPtr : MrThinPtr, FnPtrDomValid pc.env fnName fnPtr := by
     intro fnName func hfn
@@ -5442,47 +6270,150 @@ theorem swapShowcase_universal_oracle_safe_io
     · unfold TermOkModLeakAndDeadlockPost TermOkModLeakAndDeadlockPred
       ipureintro; trivial
 
-/-- Concrete non-vacuity helper for `OracleDeclExactNonLegacy` on `{ swapShowcaseBundle with oracle }`:
-    using `OracleDeclExactNonLegacy.of_zero_traitClauses` (`declId ∈ {0, 1}`) and
-    `OracleDeclExactNonLegacy.of_no_adt` (`declId ≥ 2`), ANY `LayoutOracle` whose entries
-    for `Pair` (0) and `MyOption` (1) have consistent `typeArgPointees`/`typeArgPointeeOnly` lengths
-    and empty trait arguments satisfies `∀ declId, OracleDeclExactNonLegacy ...`. -/
+private theorem resolvePoly?_int3_eq
+    (bundle1 bundle2 : PolyBundle) (env1 env2 : MonoEnv) (allowPo : Bool) (fuel' : Nat)
+    (nst nnt : Bool := true)
+    (hgp1 : getPolyTy? bundle1 3 = .ok (.Int scU32Int))
+    (hgp2 : getPolyTy? bundle2 3 = .ok (.Int scU32Int)) :
+    MiniRust.Poly.resolvePoly? X86_64 bundle1 env1 3 allowPo (fuel' + 1) nst nnt =
+      MiniRust.Poly.resolvePoly? X86_64 bundle2 env2 3 allowPo (fuel' + 1) nst nnt := by
+  unfold MiniRust.Poly.resolvePoly?
+  rw [hgp1, hgp2]
+  rfl
+
+private theorem resolvePoly?_tv0_eq_of_tyArgs_eq
+    (bundle : PolyBundle) (env1 env2 : MonoEnv) (allowPo : Bool) (fuel' : Nat)
+    (nst nnt : Bool := true)
+    (hgp : getPolyTy? bundle 0 = .ok (.TypeVar 0 0))
+    (hty : env1.tyArgs = env2.tyArgs) :
+    MiniRust.Poly.resolvePoly? X86_64 bundle env1 0 allowPo (fuel' + 1) nst nnt =
+      MiniRust.Poly.resolvePoly? X86_64 bundle env2 0 allowPo (fuel' + 1) nst nnt := by
+  unfold MiniRust.Poly.resolvePoly?
+  rw [hgp]
+  dsimp only [bind, Except.bind]
+  rw [hty]
+
+private theorem resolvePoly?_tv0_step
+    (bundle : PolyBundle) (env : MonoEnv) (allowPo : Bool) (fuel' : Nat)
+    (nst nnt : Bool := true)
+    (hgp : getPolyTy? bundle 0 = .ok (.TypeVar 0 0)) :
+    MiniRust.Poly.resolvePoly? X86_64 bundle env 0 allowPo (fuel' + 1) nst nnt =
+      match env.tyArgs[0]? with
+      | some r =>
+        if (r.isPointeeOnly && !allowPo) = true then
+          do
+            (throw "type variable 0 bound to pointee-only placeholder cannot be used by value" : Except String Unit)
+            Pure.pure { r with
+              nicheTree := if nnt then r.nicheTree else .none
+              poTree := if nst then r.poTree else .plain }
+        else
+          Pure.pure { r with
+            nicheTree := if nnt then r.nicheTree else .none
+            poTree := if nst then r.poTree else .plain }
+      | none => throw "missing TypeVar 0 in env" := by
+  unfold MiniRust.Poly.resolvePoly?
+  rw [hgp]
+  rfl
+
+/-- Concrete non-vacuity helper for `OracleDeclExactNonLegacy` on `{ swapShowcaseBundle with oracle }.withFreshClosures`:
+    for `Pair` (0) and `MyOption` (1), ANY `LayoutOracle` whose entries have consistent
+    `typeArgPointees`/`typeArgPointeeOnly` lengths and empty trait arguments satisfies
+    `∀ declId, OracleDeclExactNonLegacy ...`. -/
 theorem swapShowcase_oracleExact_of_entries (oracle : LayoutOracle) (prog : Program)
     (hentries : ∀ entry ∈ oracle.entries,
       entry.declId = pairDeclId ∨ entry.declId = optDeclId →
       entry.typeArgPointees.length = entry.typeArgs.length ∧
       entry.typeArgPointeeOnly.length = entry.typeArgs.length ∧
+      (entry.typeArgDynAssocValKeys = [] ∨ entry.typeArgDynAssocValKeys.length = entry.typeArgs.length) ∧
       entry.resolvedTraitArgs = [] ∧
-      entry.traitRefs = []) :
-    ∀ declId, OracleDeclExactNonLegacy X86_64 prog { swapShowcaseBundle with oracle } declId := by
+      entry.traitRefs = [] ∧
+      entry.typeArgDynAssocs.all List.isEmpty = true ∧
+      entry.typeArgDynAssocArgKeys.all (fun ys => ys.all Option.isNone) = true) :
+    ∀ declId, OracleDeclExactNonLegacy X86_64 prog { swapShowcaseBundle with oracle }.withFreshClosures declId := by
+  have hgp3a : getPolyTy? ({ swapShowcaseBundle with oracle }.withFreshClosures.withFreshClosures) 3 = .ok (.Int scU32Int) := rfl
+  have hgp3b : getPolyTy? ({ swapShowcaseBundle with oracle }.withFreshClosures) 3 = .ok (.Int scU32Int) := rfl
+  have hgp0a : getPolyTy? ({ swapShowcaseBundle with oracle }.withFreshClosures.withFreshClosures) 0 = .ok (.TypeVar 0 0) := rfl
+  have hgp0b : getPolyTy? ({ swapShowcaseBundle with oracle }.withFreshClosures) 0 = .ok (.TypeVar 0 0) := rfl
   intro declId
   rcases declId with _ | _ | d
-  · refine OracleDeclExactNonLegacy.of_zero_traitClauses (fun adt hadt => ?_) (fun adt hadt tArgs cArgs trArgs hmem => ?_)
-      (fun entry hmem hdecl => hentries entry hmem (Or.inl hdecl))
-    · change findAdt? swapShowcaseBundle 0 = .ok adt at hadt
-      have h0 : findAdt? swapShowcaseBundle 0 = .ok pairAdtDecl := rfl
-      rw [h0] at hadt; rw [← Except.ok.inj hadt]; rfl
-    · change PolyTyDef.Adt 0 tArgs cArgs trArgs ∈ swapShowcaseBundle.polyTypes.toList at hmem
+  · intro adt hadt
+    have h0 : findAdt? ({ swapShowcaseBundle with oracle }.withFreshClosures) 0 = .ok pairAdtDecl := rfl
+    rw [h0] at hadt; cases hadt
+    refine ⟨?_, ?_⟩
+    · intro tArgs cArgs trArgs hmem
       have hmem' : PolyTyDef.Adt 0 tArgs cArgs trArgs ∈ [
           .TypeVar 0 0, .Ref .Mutable 0, .FnDef, .Int scU32Int, .Ref .Mutable 2,
           .Adt pairDeclId [] [] [], .Ref .Mutable 5, .Adt optDeclId [0] [] [],
           .Ref .Mutable 7, .Adt optDeclId [3] [] [], .Ref .Mutable 9] := hmem
       simp only [List.mem_cons, List.not_mem_nil, _root_.or_false] at hmem'
       rcases hmem' with h | h | h | h | h | h | h | h | h | h | h <;> cases h; rfl
-  · refine OracleDeclExactNonLegacy.of_zero_traitClauses (fun adt hadt => ?_) (fun adt hadt tArgs cArgs trArgs hmem => ?_)
-      (fun entry hmem hdecl => hentries entry hmem (Or.inr hdecl))
-    · change findAdt? swapShowcaseBundle 1 = .ok adt at hadt
-      have h0 : findAdt? swapShowcaseBundle 1 = .ok optAdtDecl := rfl
-      rw [h0] at hadt; rw [← Except.ok.inj hadt]; rfl
-    · change PolyTyDef.Adt 1 tArgs cArgs trArgs ∈ swapShowcaseBundle.polyTypes.toList at hmem
+    · intro entry hmem hdecl
+      obtain ⟨h1, h2, _, h3, h4, hdaAllEmpty, _⟩ := hentries entry hmem (Or.inl hdecl)
+      refine ⟨h1, h2, by rw [h3]; rfl, ⟨by simp [h4], ?_⟩, ?_, ?_, ?_⟩
+      · intro eEnv _ fid hfid
+        simp only [pairAdtDecl, u32Id, List.mem_cons, List.not_mem_nil, _root_.or_false] at hfid
+        rcases hfid with rfl | rfl <;>
+          exact resolvePoly?_int3_eq _ _ _ _ false 63 true true hgp3a hgp3a
+      · intro tr htr; rw [h3] at htr; cases htr
+      · intro da hda
+        simp only [List.all_eq_true, List.isEmpty_iff] at hdaAllEmpty
+        rw [hdaAllEmpty da hda]; trivial
+      · intro rTys mConsts rTraits _ _ _ rTys' entryEnv adtEnv fid r₁ r₂ hfid hr₁ hr₂
+        simp only [pairAdtDecl, u32Id, List.mem_cons, List.not_mem_nil, _root_.or_false] at hfid
+        rcases hfid with rfl | rfl <;> {
+          have heq := resolvePoly?_int3_eq _ _ entryEnv adtEnv false 63 true true hgp3a hgp3b
+          rw [heq, hr₂] at hr₁
+          cases hr₁
+          exact ⟨rfl, rfl⟩
+        }
+  · intro adt hadt
+    have h0 : findAdt? ({ swapShowcaseBundle with oracle }.withFreshClosures) 1 = .ok optAdtDecl := rfl
+    rw [h0] at hadt; cases hadt
+    refine ⟨?_, ?_⟩
+    · intro tArgs cArgs trArgs hmem
       have hmem' : PolyTyDef.Adt 1 tArgs cArgs trArgs ∈ [
           .TypeVar 0 0, .Ref .Mutable 0, .FnDef, .Int scU32Int, .Ref .Mutable 2,
           .Adt pairDeclId [] [] [], .Ref .Mutable 5, .Adt optDeclId [0] [] [],
           .Ref .Mutable 7, .Adt optDeclId [3] [] [], .Ref .Mutable 9] := hmem
       simp only [List.mem_cons, List.not_mem_nil, _root_.or_false] at hmem'
       rcases hmem' with h | h | h | h | h | h | h | h | h | h | h <;> cases h <;> rfl
+    · intro entry hmem hdecl
+      obtain ⟨h1, h2, _, h3, h4, hdaAllEmpty, _⟩ := hentries entry hmem (Or.inr hdecl)
+      refine ⟨h1, h2, by rw [h3]; rfl, ⟨by simp [h4], ?_⟩, ?_, ?_, ?_⟩
+      · intro eEnv _ fid hfid
+        rcases hfid with ⟨vn, vd, fs, hvs, hfs⟩
+        simp only [tv0Id, List.mem_cons, List.not_mem_nil, _root_.or_false, Prod.mk.injEq] at hvs
+        rcases hvs with ⟨_, _, rfl⟩ | ⟨_, _, rfl⟩
+        · cases hfs
+        · simp only [List.mem_cons, List.not_mem_nil, _root_.or_false] at hfs
+          subst hfs
+          exact resolvePoly?_tv0_eq_of_tyArgs_eq _ _ _ false 63 true true hgp0a rfl
+      · intro tr htr; rw [h3] at htr; cases htr
+      · intro da hda
+        simp only [List.all_eq_true, List.isEmpty_iff] at hdaAllEmpty
+        rw [hdaAllEmpty da hda]; trivial
+      · intro rTys mConsts rTraits _ _ _ rTys' entryEnv adtEnv fid r₁ r₂ hfid hr₁ hr₂
+        rcases hfid with ⟨vn, vd, fs, hvs, hfs⟩
+        simp only [tv0Id, List.mem_cons, List.not_mem_nil, _root_.or_false, Prod.mk.injEq] at hvs
+        rcases hvs with ⟨_, _, rfl⟩ | ⟨_, _, rfl⟩
+        · cases hfs
+        · simp only [List.mem_cons, List.not_mem_nil, _root_.or_false] at hfs
+          subst hfs
+          rw [resolvePoly?_tv0_step _ _ false 63 true true hgp0a] at hr₁
+          rw [resolvePoly?_tv0_step _ _ false 63 true true hgp0b] at hr₂
+          cases rTys with
+          | nil =>
+            simp [adtEnv, throw, throwThe, MonadExceptOf.throw] at hr₂
+          | cons r0 rs =>
+            cases hpo : r0.isPointeeOnly with
+            | true =>
+              simp [adtEnv, hpo, bind, Except.bind, throw, throwThe, MonadExceptOf.throw] at hr₂
+            | false =>
+              simp [entryEnv, adtEnv, rTys', List.zipIdx_cons, hpo, Pure.pure, Except.pure] at hr₁ hr₂
+              rw [← hr₁, ← hr₂]
+              exact ⟨rfl, rfl⟩
   · refine OracleDeclExactNonLegacy.of_no_adt (fun adt hadt => ?_)
-    simp [findAdt?, swapShowcaseBundle, pairDeclId, optDeclId] at hadt
+    simp [findAdt?, PolyBundle.withFreshClosures, swapShowcaseBundle, pairDeclId, optDeclId] at hadt
 
 private def scU8Int : IntType := { signed := .Unsigned, size := Size.fromBytesConst 1 }
 private def scAlign4 : Align := (Align.fromBytesConst 4).get (by decide)
@@ -5496,6 +6427,7 @@ def concreteOptU32Entry : OracleEntry where
   typeArgs := [scU32Ty]
   typeArgPointees := [scU32Pointee]
   typeArgPointeeOnly := [false]
+  typeArgNominalKeys := [.int scU32Int]
   constArgs := []
   traitRefs := []
   resolvedTraitArgs := []
@@ -5554,35 +6486,51 @@ theorem swapShowcasePaddedOracle_nonempty : swapShowcasePaddedOracle.entries.len
 
 /-- Machine-checked non-vacuity of `OracleDeclExactNonLegacy` on the non-empty `swapShowcaseConcreteOracle`. -/
 theorem swapShowcaseConcreteOracle_exact (prog : Program) :
-    ∀ declId, OracleDeclExactNonLegacy X86_64 prog { swapShowcaseBundle with oracle := swapShowcaseConcreteOracle } declId :=
+    ∀ declId, OracleDeclExactNonLegacy X86_64 prog
+      { swapShowcaseBundle with oracle := swapShowcaseConcreteOracle }.withFreshClosures declId :=
   swapShowcase_oracleExact_of_entries swapShowcaseConcreteOracle prog (fun entry hmem _ => by
     change entry ∈ swapShowcaseConcreteOracle.entries at hmem
     simp only [swapShowcaseConcreteOracle, concreteOptU32Entry, List.mem_cons, List.not_mem_nil, _root_.or_false] at hmem
-    rcases hmem with rfl | rfl <;> exact ⟨rfl, rfl, rfl, rfl⟩)
+    rcases hmem with rfl | rfl <;> exact ⟨rfl, rfl, Or.inl rfl, rfl, rfl, rfl, rfl⟩)
 
 /-- Machine-checked non-vacuity of `OracleDeclExactNonLegacy` on the reordered/padded non-empty `swapShowcasePaddedOracle`. -/
 theorem swapShowcasePaddedOracle_exact (prog : Program) :
-    ∀ declId, OracleDeclExactNonLegacy X86_64 prog { swapShowcaseBundle with oracle := swapShowcasePaddedOracle } declId :=
+    ∀ declId, OracleDeclExactNonLegacy X86_64 prog
+      { swapShowcaseBundle with oracle := swapShowcasePaddedOracle }.withFreshClosures declId :=
   swapShowcase_oracleExact_of_entries swapShowcasePaddedOracle prog (fun entry hmem _ => by
     change entry ∈ swapShowcasePaddedOracle.entries at hmem
     simp only [swapShowcasePaddedOracle, concreteOptU32Entry, List.mem_cons, List.not_mem_nil, _root_.or_false] at hmem
-    rcases hmem with rfl | rfl <;> exact ⟨rfl, rfl, rfl, rfl⟩)
+    rcases hmem with rfl | rfl <;> exact ⟨rfl, rfl, Or.inl rfl, rfl, rfl, rfl, rfl⟩)
 
-/-- Machine-checked `OracleValid` for the standard non-empty `swapShowcaseConcreteOracle`. -/
+/-- `OracleNoCycleStubs` for the concrete non-empty `swapShowcaseConcreteOracle`. -/
+theorem swapShowcaseConcreteOracle_noCycleStubs :
+    OracleNoCycleStubs { swapShowcaseBundle with oracle := swapShowcaseConcreteOracle } := by
+  intro e he
+  simp only [swapShowcaseConcreteOracle, concreteOptU32Entry, List.mem_cons, List.not_mem_nil, _root_.or_false] at he
+  rcases he with rfl | rfl <;> exact ⟨rfl, rfl⟩
+
+/-- `OracleNoCycleStubs` for the padded non-empty `swapShowcasePaddedOracle`. -/
+theorem swapShowcasePaddedOracle_noCycleStubs :
+    OracleNoCycleStubs { swapShowcaseBundle with oracle := swapShowcasePaddedOracle } := by
+  intro e he
+  simp only [swapShowcasePaddedOracle, concreteOptU32Entry, List.mem_cons, List.not_mem_nil, _root_.or_false] at he
+  rcases he with rfl | rfl <;> exact ⟨rfl, rfl⟩
+
+/-- `OracleValid` for the standard non-empty `swapShowcaseConcreteOracle`,
+    discharged directly in the Lean kernel via `checkBundleOracle_sound` (`by cbv`). -/
 theorem swapShowcaseConcreteOracle_valid :
     OracleValid X86_64 (traitsStubProgram swapShowcaseBundle)
       { swapShowcaseBundle with oracle := swapShowcaseConcreteOracle } :=
   checkBundleOracle_sound X86_64 (traitsStubProgram swapShowcaseBundle)
-    { swapShowcaseBundle with oracle := swapShowcaseConcreteOracle }
-    (by cbv)
+    { swapShowcaseBundle with oracle := swapShowcaseConcreteOracle } (by cbv)
 
-/-- Machine-checked `OracleValid` for the reordered + padded non-empty `swapShowcasePaddedOracle`. -/
+/-- `OracleValid` for the reordered + padded non-empty `swapShowcasePaddedOracle`,
+    discharged directly in the Lean kernel via `checkBundleOracle_sound` (`by cbv`). -/
 theorem swapShowcasePaddedOracle_valid :
     OracleValid X86_64 (traitsStubProgram swapShowcaseBundle)
       { swapShowcaseBundle with oracle := swapShowcasePaddedOracle } :=
   checkBundleOracle_sound X86_64 (traitsStubProgram swapShowcaseBundle)
-    { swapShowcaseBundle with oracle := swapShowcasePaddedOracle }
-    (by cbv)
+    { swapShowcaseBundle with oracle := swapShowcasePaddedOracle } (by cbv)
 
 end UniversalOracleAdequacyAndWitnesses
 

@@ -613,8 +613,15 @@ mutual
                   cases aliasFuel with
                   | zero => dsimp only; exact fractional_false
                   | succ af' =>
-                    exact evalShrPlace_rec_fractional hSemWf κ Φ hΦ
-                      (TyApp.polyWith nst inner subApps mConsts' subTrArgs) γt p v af'
+                    by_cases hmid : TyApp.resolve? T pc κ
+                        (TyApp.polyWith nst inner subApps mConsts' subTrArgs) false 64 = .ok rty
+                    · dsimp only
+                      conv => arg 1; ext q; rw [guardAliasResolve_true hmid]
+                      exact evalShrPlace_rec_fractional hSemWf κ Φ hΦ
+                        (TyApp.polyWith nst inner subApps mConsts' subTrArgs) γt p v af'
+                    · dsimp only
+                      conv => arg 1; ext q; rw [guardAliasResolve_false hmid]
+                      exact fractional_false
                 · have hna : ∀ inner, adt.kind ≠ .Alias inner := fun inner h => hAlias ⟨inner, h⟩
                   conv => arg 1; ext q; tactic => exact match_adtKind_nonAlias adt.kind _ _ hna
                   cases hsem : sem.adtEnv declId with

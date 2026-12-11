@@ -60,6 +60,458 @@ private theorem except_ite_throw_ok_laws {α : Type _} {c : Bool} {msg : String}
   · simp only [hc, Bool.false_eq_true, ↓reduceIte] at h; exact h
   · simp [hc, bind, Except.bind, throw, throwThe, MonadExceptOf.throw] at h
 
+section BuildEntrySpecHelpers
+
+omit [InvGS_gen hlc GF] [BasicMemGS T GF] [LLBCBaseGS GF] [Target T] in
+private theorem except_ite_throw_ok {α : Type _} {c : Bool} {msg : String} {k : Except String α} {x : α}
+    (h : (if c = true then match (throw msg : Except String Unit) with
+            | .error err => .error err
+            | .ok _ => k
+          else k) = .ok x) : k = .ok x := by
+  cases c
+  · simpa using h
+  · simp [throw, throwThe, MonadExceptOf.throw] at h
+
+omit [InvGS_gen hlc GF] [BasicMemGS T GF] [LLBCBaseGS GF] [Target T] in
+private theorem except_letFun_ok {α β : Type _} {v : α} {f : α → Except String β} {res : β}
+    (h : (have x := v; f x) = .ok res) : f v = .ok res := h
+
+omit [InvGS_gen hlc GF] [BasicMemGS T GF] [LLBCBaseGS GF] [Target T] in
+private theorem except_app_unit_letFun_ok {α β : Type _} {v : α} {f : α → Except String β} {res : β}
+    (h : (fun _ : Unit => have x := v; f x) () = .ok res) : f v = .ok res := h
+
+omit [InvGS_gen hlc GF] [BasicMemGS T GF] [LLBCBaseGS GF] [Target T] in
+private theorem except_have_jp_ite_throw_ok {β : Type _} {c : Bool} {msg : String}
+    {k : Unit → Except String β} {res : β}
+    (h : (have __do_jp : Unit → Except String β := k
+          if c = true then (do let __r ← throw msg; __do_jp __r) else __do_jp ()) = .ok res) :
+    k () = .ok res := by
+  cases c
+  · exact h
+  · simp [throw, throwThe, MonadExceptOf.throw, bind, Except.bind] at h
+
+omit [InvGS_gen hlc GF] [BasicMemGS T GF] [LLBCBaseGS GF] [Target T] in
+private theorem except_app_unit_have_jp_ite_throw_ok {β : Type _} {c : Bool} {msg : String}
+    {k : Unit → Except String β} {res : β}
+    (h : (fun _ : Unit =>
+          have __do_jp : Unit → Except String β := k
+          if c = true then (do let __r ← throw msg; __do_jp __r) else __do_jp ()) () = .ok res) :
+    k () = .ok res := by
+  cases c
+  · exact h
+  · simp [throw, throwThe, MonadExceptOf.throw, bind, Except.bind] at h
+
+omit [InvGS_gen hlc GF] [BasicMemGS T GF] [LLBCBaseGS GF] [Target T] in
+private theorem except_ite_false_ok {β : Type _} {c : Bool} {t f : Except String β} {res : β}
+    (hc : c = false) (h : (if c = true then t else f) = .ok res) : f = .ok res := by
+  subst hc; exact h
+
+omit [InvGS_gen hlc GF] [BasicMemGS T GF] [LLBCBaseGS GF] [Target T] in
+private theorem except_ite_true_ok {β : Type _} {c : Bool} {t f : Except String β} {res : β}
+    (hc : c = true) (h : (if c = true then t else f) = .ok res) : t = .ok res := by
+  subst hc; exact h
+
+omit [InvGS_gen hlc GF] [BasicMemGS T GF] [LLBCBaseGS GF] [Target T] in
+private theorem except_app_unit_ite_false_ok {β : Type _} {c : Bool} {t f : Except String β} {res : β}
+    (hc : c = false) (h : (fun _ : Unit => if c = true then t else f) () = .ok res) : f = .ok res := by
+  subst hc; exact h
+
+omit [InvGS_gen hlc GF] [BasicMemGS T GF] [LLBCBaseGS GF] [Target T] in
+private theorem except_ite_split_ok {β : Type _} {c : Bool} {t f : Except String β} {res : β}
+    (h : (if c = true then t else f) = .ok res) :
+    (c = true ∧ t = .ok res) ∨ (c = false ∧ f = .ok res) := by
+  cases c
+  · exact Or.inr ⟨rfl, h⟩
+  · exact Or.inl ⟨rfl, h⟩
+
+omit [InvGS_gen hlc GF] [BasicMemGS T GF] [LLBCBaseGS GF] [Target T] in
+private theorem except_box_match_ok {β : Type _} {ty : Ty} {arg0? : Option ResolvedTy}
+    {f : PointeeInfo → ResolvedTy → Except String β} {m1 : String} {m2 : Ty → String} {res : β}
+    (h : (match ty, arg0? with
+          | .Ptr (.Box innerPi), some rInner => f innerPi rInner
+          | .Ptr (.Box _), none => throw m1
+          | other, _ => throw (m2 other)) = .ok res) :
+    ∃ innerPi rInner, ty = .Ptr (.Box innerPi) ∧ arg0? = some rInner ∧ f innerPi rInner = .ok res := by
+  cases ty with
+  | Ptr pt => cases pt with
+    | Box innerPi => cases arg0? with
+      | none => simp [throw, throwThe, MonadExceptOf.throw] at h
+      | some rInner => exact ⟨innerPi, rInner, rfl, rfl, h⟩
+    | _ => simp [throw, throwThe, MonadExceptOf.throw] at h
+  | _ => simp [throw, throwThe, MonadExceptOf.throw] at h
+
+omit [InvGS_gen hlc GF] [BasicMemGS T GF] [LLBCBaseGS GF] [Target T] in
+private theorem except_app_unit_ok {β : Type _} {x : Except String β} {res : β}
+    (h : (fun _ : Unit => x) () = .ok res) : x = .ok res := h
+
+omit [InvGS_gen hlc GF] [BasicMemGS T GF] [LLBCBaseGS GF] [Target T] in
+private theorem except_app_unit_bind_ok {ε α β : Type _} {x : Except ε α}
+    {f : α → Except ε β} {b : β}
+    (h : (fun _ : Unit => x >>= f) () = .ok b) :
+    ∃ a, x = .ok a ∧ f a = .ok b := by
+  cases hx : x with
+  | error e => simp [hx, bind, Except.bind] at h
+  | ok a => simp [hx, bind, Except.bind] at h; exact ⟨a, rfl, h⟩
+
+omit [InvGS_gen hlc GF] [BasicMemGS T GF] [LLBCBaseGS GF] [Target T] in
+private theorem except_bind_throw_jp_false {α β : Type _} {msg : String}
+    {jp : α → Except String β} {res : β}
+    (h : (do let r ← (throw msg : Except String α); jp r) = .ok res) : False := by
+  simp [throw, throwThe, MonadExceptOf.throw, bind, Except.bind] at h
+
+omit [InvGS_gen hlc GF] [BasicMemGS T GF] [LLBCBaseGS GF] in
+theorem buildEntrySpec?_r_eq_nonpo {bundle : PolyBundle}
+    {entry : OracleEntry} {spec : AdtReprSpec} {r : ResolvedTy} {pi : PointeeInfo}
+    (hpo : entry.pointeeOnly = false)
+    (hspec : buildEntrySpec? T bundle entry = .ok (spec, r))
+    (hpi : entry.pointeeInfo = some pi) :
+    r = { ty := entry.monoTy, pointee := pi, rawUnpin? := entry.rawUnpin?, rawUnsafeUnpin? := entry.rawUnsafeUnpin? } := by
+  unfold buildEntrySpec? buildEntrySpecFresh? at hspec
+  replace hspec := except_have_jp_ite_throw_ok hspec
+  obtain ⟨⟨⟩, _, hspec⟩ := except_app_unit_bind_ok hspec
+  cases hfind : (bundle.withFreshClosures).adts.find? (·.id == entry.declId) with
+  | none =>
+    rw [hfind] at hspec
+    simp [throw, throwThe, MonadExceptOf.throw] at hspec
+  | some adt =>
+    rw [hfind] at hspec
+    replace hspec := except_app_unit_ok (except_have_jp_ite_throw_ok hspec)
+    rw [hpi] at hspec
+    replace hspec := except_have_jp_ite_throw_ok hspec
+    replace hspec := except_app_unit_letFun_ok hspec
+    replace hspec := except_have_jp_ite_throw_ok hspec
+    replace hspec := except_app_unit_letFun_ok hspec
+    replace hspec := except_letFun_ok hspec
+    cases hbox : adt.isBox with
+    | true =>
+      replace hspec := except_ite_true_ok hbox hspec
+      replace hspec := except_have_jp_ite_throw_ok hspec
+      obtain ⟨env, _, hspec⟩ := except_app_unit_bind_ok hspec
+      obtain ⟨⟨⟩, _, hspec⟩ := except_bind_ok_laws hspec
+      cases hrty : entry.monoTy with
+      | Ptr pt =>
+        cases pt with
+        | Box innerPi =>
+          cases harg0 : env.tyArgs[0]? with
+          | none =>
+            rw [hrty, harg0] at hspec
+            exact False.elim (except_bind_throw_jp_false hspec)
+          | some rInner =>
+            rw [hrty, harg0] at hspec
+            replace hspec := except_have_jp_ite_throw_ok hspec
+            cases harg1 : env.tyArgs[1]? with
+            | none =>
+              rw [harg1] at hspec
+              replace hspec := except_app_unit_ok hspec
+              replace hspec := except_have_jp_ite_throw_ok hspec
+              replace hspec := except_app_unit_have_jp_ite_throw_ok hspec
+              simp only [Pure.pure, Except.pure, Except.ok.injEq, Prod.mk.injEq] at hspec
+              exact hspec.2.symm
+            | some rAlloc =>
+              rw [harg1] at hspec
+              replace hspec := except_app_unit_letFun_ok hspec
+              replace hspec := except_have_jp_ite_throw_ok hspec
+              replace hspec := except_app_unit_have_jp_ite_throw_ok hspec
+              replace hspec := except_app_unit_have_jp_ite_throw_ok hspec
+              replace hspec := except_app_unit_have_jp_ite_throw_ok hspec
+              simp only [Pure.pure, Except.pure, Except.ok.injEq, Prod.mk.injEq] at hspec
+              exact hspec.2.symm
+        | _ =>
+          rw [hrty] at hspec
+          exact False.elim (except_bind_throw_jp_false hspec)
+      | _ =>
+        rw [hrty] at hspec
+        exact False.elim (except_bind_throw_jp_false hspec)
+    | false =>
+      replace hspec := except_ite_false_ok hbox hspec
+      replace hspec := except_have_jp_ite_throw_ok hspec
+      replace hspec := except_app_unit_letFun_ok hspec
+      replace hspec := except_letFun_ok hspec
+      replace hspec := except_letFun_ok hspec
+      replace hspec := except_have_jp_ite_throw_ok hspec
+      replace hspec := except_app_unit_letFun_ok hspec
+      replace hspec := except_have_jp_ite_throw_ok hspec
+      replace hspec := except_app_unit_have_jp_ite_throw_ok hspec
+      replace hspec := except_app_unit_have_jp_ite_throw_ok hspec
+      replace hspec := except_app_unit_ite_false_ok hpo hspec
+      obtain ⟨env, _, hrest⟩ := except_bind_ok_laws hspec
+      obtain ⟨⟨⟩, _, hrest⟩ := except_bind_ok_laws hrest
+      cases hk : adt.kind with
+      | Struct fields =>
+        rw [hk] at hrest
+        replace hrest := except_letFun_ok hrest
+        obtain ⟨_, _, hrest⟩ := except_bind_ok_laws hrest
+        obtain ⟨w, hw, hret⟩ := except_bind_ok_laws hrest
+        replace hw := except_letFun_ok hw
+        simp only [Pure.pure, Except.pure, Except.ok.injEq] at hw
+        subst hw
+        obtain ⟨_, _, hret2⟩ := except_bind_ok_laws hret
+        simp only [Pure.pure, Except.pure, Except.ok.injEq, Prod.mk.injEq] at hret2
+        exact hret2.2.symm
+      | Union fields =>
+        rw [hk] at hrest
+        replace hrest := except_letFun_ok hrest
+        obtain ⟨_, _, hrest⟩ := except_bind_ok_laws hrest
+        obtain ⟨w, hw, hret⟩ := except_bind_ok_laws hrest
+        replace hw := except_letFun_ok hw
+        simp only [Pure.pure, Except.pure, Except.ok.injEq] at hw
+        subst hw
+        obtain ⟨_, _, hret2⟩ := except_bind_ok_laws hret
+        simp only [Pure.pure, Except.pure, Except.ok.injEq, Prod.mk.injEq] at hret2
+        exact hret2.2.symm
+      | Enum variants =>
+        rw [hk] at hrest
+        replace hrest := except_letFun_ok hrest
+        replace hrest := except_letFun_ok hrest
+        replace hrest := except_letFun_ok hrest
+        obtain ⟨_, _, hrest⟩ := except_bind_ok_laws hrest
+        obtain ⟨w, hw, hret⟩ := except_bind_ok_laws hrest
+        simp only [Pure.pure, Except.pure, Except.ok.injEq] at hw
+        subst hw
+        obtain ⟨_, _, hret2⟩ := except_bind_ok_laws hret
+        simp only [Pure.pure, Except.pure, Except.ok.injEq, Prod.mk.injEq] at hret2
+        exact hret2.2.symm
+      | Opaque =>
+        rw [hk] at hrest
+        replace hrest := except_letFun_ok hrest
+        rcases except_ite_split_ok hrest with ⟨_, hrest⟩ | ⟨_, hrest⟩
+        · cases harg0 : env.tyArgs[0]? with
+          | none =>
+            rw [harg0] at hrest
+            simp [throw, throwThe, MonadExceptOf.throw, bind, Except.bind] at hrest
+          | some inner =>
+            rw [harg0] at hrest
+            replace hrest := except_have_jp_ite_throw_ok hrest
+            replace hrest := except_app_unit_letFun_ok hrest
+            obtain ⟨w, hw, hret⟩ := except_bind_ok_laws hrest
+            simp only [Pure.pure, Except.pure, Except.ok.injEq] at hw
+            subst hw
+            obtain ⟨_, _, hret2⟩ := except_bind_ok_laws hret
+            simp only [Pure.pure, Except.pure, Except.ok.injEq, Prod.mk.injEq] at hret2
+            exact hret2.2.symm
+        · cases hpp : adt.isPhantomPinned with
+          | false =>
+            simp [hpp, throw, throwThe, MonadExceptOf.throw, bind, Except.bind] at hrest
+          | true =>
+            rw [hpp] at hrest
+            obtain ⟨w, hw, hret⟩ := except_bind_ok_laws hrest
+            simp only [Pure.pure, Except.pure, Except.ok.injEq] at hw
+            subst hw
+            obtain ⟨_, _, hret2⟩ := except_bind_ok_laws hret
+            simp only [Pure.pure, Except.pure, Except.ok.injEq, Prod.mk.injEq] at hret2
+            exact hret2.2.symm
+      | Alias inner =>
+        rw [hk] at hrest
+        replace hrest := except_letFun_ok hrest
+        simp [throw, throwThe, MonadExceptOf.throw, bind, Except.bind] at hrest
+
+omit [InvGS_gen hlc GF] [BasicMemGS T GF] [LLBCBaseGS GF] in
+private theorem enum_forIn_eq_mapM_laws {α : Type}
+    (bundle : PolyBundle) (env : MonoEnv)
+    (exFn : (String × Int × List PolyTyId) → List ResolvedTy → List α)
+    (variants : List (String × Int × List PolyTyId))
+    (accVars : List (Int × List ResolvedTy)) (accEx : List α)
+    (resVars : List (Int × List ResolvedTy)) (resEx : List α)
+    (h : forIn (m := Except String) variants (accVars, accEx)
+      (fun (x : String × Int × List PolyTyId)
+           (__s : List (Int × List ResolvedTy) × List α) => do
+        let rFs ← x.2.snd.mapM (resolvePoly? T bundle env)
+        Pure.pure (ForInStep.yield (__s.fst ++ [(x.2.fst, rFs)], __s.snd ++ exFn x rFs)))
+      = (.ok (resVars, resEx) : Except String _)) :
+    ∃ vs, variants.mapM (m := Except String)
+      (fun ((_, disc, fs) : String × Int × List PolyTyId) => do
+        let rFs ← fs.mapM (resolvePoly? T bundle env)
+        Pure.pure (disc, rFs)) = .ok vs ∧ resVars = accVars ++ vs := by
+  induction variants generalizing accVars accEx with
+  | nil =>
+    simp only [List.forIn_nil, Pure.pure, Except.pure, Except.ok.injEq, Prod.mk.injEq] at h
+    exact ⟨[], rfl, by simpa using h.1.symm⟩
+  | cons hd tl ih =>
+    rcases hd with ⟨vn, disc, fs⟩
+    simp only [List.forIn_cons, bind, Except.bind] at h
+    cases hmap : fs.mapM (resolvePoly? T bundle env) with
+    | error e => simp [hmap] at h
+    | ok rFs =>
+      simp only [hmap, Pure.pure, Except.pure] at h
+      obtain ⟨vs, hvs, hres⟩ := ih _ _ h
+      refine ⟨(disc, rFs) :: vs, ?_, by simpa [List.append_assoc] using hres⟩
+      simp only [List.mapM_cons, bind, Except.bind, hmap, Pure.pure, Except.pure] at hvs ⊢
+      rw [hvs]
+
+omit [InvGS_gen hlc GF] [BasicMemGS T GF] [LLBCBaseGS GF] in
+theorem buildEntrySpec?_struct_eq_laws {bundle : PolyBundle}
+    {entry : OracleEntry} {adt : PolyAdtDecl} {fields : List PolyTyId}
+    {spec : AdtReprSpec} {r0 : ResolvedTy}
+    (hadt : findAdt? bundle entry.declId = .ok adt)
+    (hnotBox : adt.isBox = false)
+    (hpo : entry.pointeeOnly = false)
+    (hkind : adt.kind = .Struct fields)
+    (hspec : buildEntrySpec? T bundle entry = .ok (spec, r0))
+    (hpi : entry.pointeeInfo = some r0.pointee) :
+    ∃ entryEnv rFields,
+      buildEntryEnv? T bundle.withFreshClosures entry = .ok entryEnv ∧
+      fields.mapM (resolvePoly? T bundle.withFreshClosures entryEnv) = .ok rFields ∧
+      spec = .struct rFields adt.repr (adt.isUnsafeCell || adt.isUnsafePinned)
+        adt.isPhantomPinned ((adt.name == "Tuple0") || (adt.name == "()")) := by
+  have hfind : (bundle.withFreshClosures).adts.find? (·.id == entry.declId) = some adt := by
+    unfold findAdt? at hadt
+    cases hf : bundle.adts.find? (·.id == entry.declId) with
+    | none => simp [hf, throw, throwThe, MonadExceptOf.throw] at hadt
+    | some a => simp only [hf, Pure.pure, Except.pure, Except.ok.injEq] at hadt; subst hadt; exact hf
+  unfold buildEntrySpec? buildEntrySpecFresh? at hspec
+  replace hspec := except_have_jp_ite_throw_ok hspec
+  obtain ⟨⟨⟩, _, hspec⟩ := except_app_unit_bind_ok hspec
+  rw [hfind] at hspec
+  replace hspec := except_app_unit_ok (except_have_jp_ite_throw_ok hspec)
+  rw [hpi] at hspec
+  replace hspec := except_have_jp_ite_throw_ok hspec
+  replace hspec := except_app_unit_letFun_ok hspec
+  replace hspec := except_have_jp_ite_throw_ok hspec
+  replace hspec := except_app_unit_letFun_ok hspec
+  replace hspec := except_letFun_ok hspec
+  replace hspec := except_ite_false_ok hnotBox hspec
+  replace hspec := except_have_jp_ite_throw_ok hspec
+  replace hspec := except_app_unit_letFun_ok hspec
+  replace hspec := except_letFun_ok hspec
+  replace hspec := except_letFun_ok hspec
+  replace hspec := except_have_jp_ite_throw_ok hspec
+  replace hspec := except_app_unit_letFun_ok hspec
+  replace hspec := except_have_jp_ite_throw_ok hspec
+  replace hspec := except_app_unit_have_jp_ite_throw_ok hspec
+  replace hspec := except_app_unit_have_jp_ite_throw_ok hspec
+  replace hspec := except_app_unit_ite_false_ok hpo hspec
+  obtain ⟨entryEnv, hbuild, hrest⟩ := except_bind_ok_laws hspec
+  obtain ⟨⟨⟩, _, hrest⟩ := except_bind_ok_laws hrest
+  rw [hkind] at hrest
+  replace hrest := except_letFun_ok hrest
+  obtain ⟨rFields, hmap, hret⟩ := except_bind_ok_laws hrest
+  obtain ⟨w, hw, hret2⟩ := except_bind_ok_laws hret
+  replace hw := except_letFun_ok hw
+  simp only [Pure.pure, Except.pure, Except.ok.injEq] at hw
+  obtain ⟨_, _, hret3⟩ := except_bind_ok_laws hret2
+  simp only [Pure.pure, Except.pure, Except.ok.injEq, Prod.mk.injEq] at hret3
+  refine ⟨entryEnv, rFields, hbuild, hmap, ?_⟩
+  rw [← hw] at hret3
+  exact hret3.1.symm
+
+omit [InvGS_gen hlc GF] [BasicMemGS T GF] [LLBCBaseGS GF] in
+theorem buildEntrySpec?_union_eq_laws {bundle : PolyBundle}
+    {entry : OracleEntry} {adt : PolyAdtDecl} {fields : List PolyTyId}
+    {spec : AdtReprSpec} {r0 : ResolvedTy}
+    (hadt : findAdt? bundle entry.declId = .ok adt)
+    (hnotBox : adt.isBox = false)
+    (hpo : entry.pointeeOnly = false)
+    (hkind : adt.kind = .Union fields)
+    (hspec : buildEntrySpec? T bundle entry = .ok (spec, r0))
+    (hpi : entry.pointeeInfo = some r0.pointee) :
+    ∃ entryEnv rFields,
+      buildEntryEnv? T bundle.withFreshClosures entry = .ok entryEnv ∧
+      fields.mapM (resolvePoly? T bundle.withFreshClosures entryEnv) = .ok rFields ∧
+      spec = .union rFields adt.repr adt.isPhantomPinned := by
+  have hfind : (bundle.withFreshClosures).adts.find? (·.id == entry.declId) = some adt := by
+    unfold findAdt? at hadt
+    cases hf : bundle.adts.find? (·.id == entry.declId) with
+    | none => simp [hf, throw, throwThe, MonadExceptOf.throw] at hadt
+    | some a => simp only [hf, Pure.pure, Except.pure, Except.ok.injEq] at hadt; subst hadt; exact hf
+  unfold buildEntrySpec? buildEntrySpecFresh? at hspec
+  replace hspec := except_have_jp_ite_throw_ok hspec
+  obtain ⟨⟨⟩, _, hspec⟩ := except_app_unit_bind_ok hspec
+  rw [hfind] at hspec
+  replace hspec := except_app_unit_ok (except_have_jp_ite_throw_ok hspec)
+  rw [hpi] at hspec
+  replace hspec := except_have_jp_ite_throw_ok hspec
+  replace hspec := except_app_unit_letFun_ok hspec
+  replace hspec := except_have_jp_ite_throw_ok hspec
+  replace hspec := except_app_unit_letFun_ok hspec
+  replace hspec := except_letFun_ok hspec
+  replace hspec := except_ite_false_ok hnotBox hspec
+  replace hspec := except_have_jp_ite_throw_ok hspec
+  replace hspec := except_app_unit_letFun_ok hspec
+  replace hspec := except_letFun_ok hspec
+  replace hspec := except_letFun_ok hspec
+  replace hspec := except_have_jp_ite_throw_ok hspec
+  replace hspec := except_app_unit_letFun_ok hspec
+  replace hspec := except_have_jp_ite_throw_ok hspec
+  replace hspec := except_app_unit_have_jp_ite_throw_ok hspec
+  replace hspec := except_app_unit_have_jp_ite_throw_ok hspec
+  replace hspec := except_app_unit_ite_false_ok hpo hspec
+  obtain ⟨entryEnv, hbuild, hrest⟩ := except_bind_ok_laws hspec
+  obtain ⟨⟨⟩, _, hrest⟩ := except_bind_ok_laws hrest
+  rw [hkind] at hrest
+  replace hrest := except_letFun_ok hrest
+  obtain ⟨rFields, hmap, hret⟩ := except_bind_ok_laws hrest
+  obtain ⟨w, hw, hret2⟩ := except_bind_ok_laws hret
+  replace hw := except_letFun_ok hw
+  simp only [Pure.pure, Except.pure, Except.ok.injEq] at hw
+  obtain ⟨_, _, hret3⟩ := except_bind_ok_laws hret2
+  simp only [Pure.pure, Except.pure, Except.ok.injEq, Prod.mk.injEq] at hret3
+  refine ⟨entryEnv, rFields, hbuild, hmap, ?_⟩
+  rw [← hw] at hret3
+  exact hret3.1.symm
+
+omit [InvGS_gen hlc GF] [BasicMemGS T GF] [LLBCBaseGS GF] in
+theorem buildEntrySpec?_enum_eq_laws {bundle : PolyBundle}
+    {entry : OracleEntry} {adt : PolyAdtDecl}
+    {variants : List (String × Int × List PolyTyId)}
+    {spec : AdtReprSpec} {r0 : ResolvedTy}
+    (hadt : findAdt? bundle entry.declId = .ok adt)
+    (hnotBox : adt.isBox = false)
+    (hpo : entry.pointeeOnly = false)
+    (hkind : adt.kind = .Enum variants)
+    (hspec : buildEntrySpec? T bundle entry = .ok (spec, r0))
+    (hpi : entry.pointeeInfo = some r0.pointee) :
+    ∃ entryEnv rVars,
+      buildEntryEnv? T bundle.withFreshClosures entry = .ok entryEnv ∧
+      variants.mapM (fun (_, disc, fs) => do
+        let rFs ← fs.mapM (resolvePoly? T bundle.withFreshClosures entryEnv)
+        Pure.pure (disc, rFs)) = .ok rVars ∧
+      spec = .enum rVars adt.repr adt.isPhantomPinned adt.enumDiscrTy := by
+  have hfind : (bundle.withFreshClosures).adts.find? (·.id == entry.declId) = some adt := by
+    unfold findAdt? at hadt
+    cases hf : bundle.adts.find? (·.id == entry.declId) with
+    | none => simp [hf, throw, throwThe, MonadExceptOf.throw] at hadt
+    | some a => simp only [hf, Pure.pure, Except.pure, Except.ok.injEq] at hadt; subst hadt; exact hf
+  unfold buildEntrySpec? buildEntrySpecFresh? at hspec
+  replace hspec := except_have_jp_ite_throw_ok hspec
+  obtain ⟨⟨⟩, _, hspec⟩ := except_app_unit_bind_ok hspec
+  rw [hfind] at hspec
+  replace hspec := except_app_unit_ok (except_have_jp_ite_throw_ok hspec)
+  rw [hpi] at hspec
+  replace hspec := except_have_jp_ite_throw_ok hspec
+  replace hspec := except_app_unit_letFun_ok hspec
+  replace hspec := except_have_jp_ite_throw_ok hspec
+  replace hspec := except_app_unit_letFun_ok hspec
+  replace hspec := except_letFun_ok hspec
+  replace hspec := except_ite_false_ok hnotBox hspec
+  replace hspec := except_have_jp_ite_throw_ok hspec
+  replace hspec := except_app_unit_letFun_ok hspec
+  replace hspec := except_letFun_ok hspec
+  replace hspec := except_letFun_ok hspec
+  replace hspec := except_have_jp_ite_throw_ok hspec
+  replace hspec := except_app_unit_letFun_ok hspec
+  replace hspec := except_have_jp_ite_throw_ok hspec
+  replace hspec := except_app_unit_have_jp_ite_throw_ok hspec
+  replace hspec := except_app_unit_have_jp_ite_throw_ok hspec
+  replace hspec := except_app_unit_ite_false_ok hpo hspec
+  obtain ⟨entryEnv, hbuild, hrest⟩ := except_bind_ok_laws hspec
+  obtain ⟨⟨⟩, _, hrest⟩ := except_bind_ok_laws hrest
+  rw [hkind] at hrest
+  replace hrest := except_letFun_ok hrest
+  replace hrest := except_letFun_ok hrest
+  replace hrest := except_letFun_ok hrest
+  obtain ⟨⟨rVars, _⟩, hfor, hret⟩ := except_bind_ok_laws hrest
+  obtain ⟨_, hmap, rfl⟩ :=
+    enum_forIn_eq_mapM_laws bundle.withFreshClosures entryEnv _ variants [] [] rVars _ hfor
+  obtain ⟨w, hw, hret2⟩ := except_bind_ok_laws hret
+  simp only [Pure.pure, Except.pure, Except.ok.injEq] at hw
+  obtain ⟨_, _, hret3⟩ := except_bind_ok_laws hret2
+  simp only [Pure.pure, Except.pure, Except.ok.injEq, Prod.mk.injEq] at hret3
+  refine ⟨entryEnv, rVars, hbuild, hmap, ?_⟩
+  rw [← hw] at hret3
+  exact hret3.1.symm
+
+end BuildEntrySpecHelpers
+
 private theorem forIn_zipIdx_resolvePoly_strip_err
     {env : MonoEnv} (adt : PolyAdtDecl) (allowPo needSelfTrees needNiche : Bool)
     (errHandler : String → List ResolvedTy → Except String (ForInStep (List ResolvedTy)))
@@ -151,39 +603,23 @@ private theorem forIn_zipIdx_to_resolveList_laws
       · simp only [List.zipIdx_cons, List.map_cons, TyApp.resolveList?, bind, Except.bind, Pure.pure, Except.pure]
         rw [hhead, htail]
 
-omit [InvGS_gen hlc GF] [BasicMemGS T GF] [LLBCBaseGS GF] in
-private theorem forIn_resolveTraitRef_length_laws
-    (env : MonoEnv) :
-    ∀ (trArgs : List TraitRefId) (acc res : List ResolvedTraitRef),
-      (forIn trArgs acc fun tr acc => do
-        return ForInStep.yield (acc ++ [← resolveTraitRef? T pc.bundle env tr 63])) = .ok res →
-      res.length = acc.length + trArgs.length
-  | [], acc, res, hfor => by
-    simp only [List.forIn_nil, Pure.pure, Except.pure, Except.ok.injEq] at hfor
-    subst hfor; simp
-  | tr :: trs, acc, res, hfor => by
-    simp only [List.forIn_cons, bind, Except.bind, Pure.pure, Except.pure] at hfor
-    cases hr : resolveTraitRef? T pc.bundle env tr 63 with
-    | error _ => simp only [hr] at hfor; contradiction
-    | ok r =>
-      simp only [hr] at hfor
-      have ih := forIn_resolveTraitRef_length_laws env trs (acc ++ [r]) res hfor
-      simp only [List.length_append, List.length_singleton] at ih
-      simp only [List.length_cons]; omega
+omit [Target T] [InvGS_gen hlc GF] [BasicMemGS T GF] [LLBCBaseGS GF] in
+private theorem ite_true_eq_laws {α : Type _} {c : Prop} [Decidable c] (h : c) (a b : α) :
+    (if c then a else b) = a := by
+  simp only [h, ↓reduceIte]
+
+omit [Target T] [InvGS_gen hlc GF] [BasicMemGS T GF] [LLBCBaseGS GF] in
+private theorem ite_false_eq_laws {α : Type _} {c : Prop} [Decidable c] (h : ¬ c) (a b : α) :
+    (if c then a else b) = b := by
+  simp only [h, ↓reduceIte]
 
 omit [InvGS_gen hlc GF] [BasicMemGS T GF] [LLBCBaseGS GF] in
 private theorem resolveConstsAndTraitsLocal_length
     {env : MonoEnv} {cArgs : List PolyConst} {trArgs : List TraitRefId}
     {mConsts : List Int} {rTraits : List ResolvedTraitRef}
     (h : resolveConstsAndTraitsLocal T pc.bundle env cArgs trArgs 63 = .ok (mConsts, rTraits)) :
-    rTraits.length = trArgs.length := by
-  unfold resolveConstsAndTraitsLocal resolveConstsAndTraits at h
-  obtain ⟨_, _, hrest⟩ := except_bind_ok_laws h
-  obtain ⟨rt, hfor, hret⟩ := except_bind_ok_laws hrest
-  simp only [Pure.pure, Except.pure, Except.ok.injEq, Prod.mk.injEq] at hret
-  rw [← hret.2]
-  have hlen := forIn_resolveTraitRef_length_laws env trArgs [] rt hfor
-  simpa using hlen
+    rTraits.length = trArgs.length :=
+  (resolveConstsAndTraits_traitRefs_inv h).1
 
 omit [InvGS_gen hlc GF] [BasicMemGS T GF] [LLBCBaseGS GF] in
 private theorem resolvePoly?_adt_entry_direct
@@ -232,7 +668,7 @@ private theorem resolvePoly?_adt_entry_direct
   cases hadtEq
   obtain ⟨rTys63, hforT, hrest2⟩ := except_bind_ok_laws hrest1
   obtain ⟨mConsts63, hmC, hrest3⟩ := except_bind_ok_laws hrest2
-  obtain ⟨rTraits63, hforTr, hrest4⟩ := except_bind_ok_laws hrest3
+  obtain ⟨⟨rTraits63, _⟩, hforTr, hrest4⟩ := except_bind_ok_laws hrest3
   have hforT' : (forIn tArgs.zipIdx ([] : List ResolvedTy) fun (t, idx) acc => do
       let rArg ← MiniRust.Poly.resolvePoly? T pc.bundle env t
         (false || !adtUsesTypeVarByValue pc.bundle adt idx) 63
@@ -241,7 +677,7 @@ private theorem resolvePoly?_adt_entry_direct
       return ForInStep.yield (acc ++ [rArg])) = Except.ok rTys63 := by
     refine forIn_zipIdx_resolvePoly_strip_err adt false needSelfTrees true _ ?_ tArgs.zipIdx [] rTys63 hforT
     intro e _acc
-    by_cases hst : e.startsWith "LayoutOracle missing entry"
+    by_cases hst : (e.startsWith "LayoutOracle missing entry" || e.startsWith "LayoutOracle entry for Adt ") = true
     · simp only [hst, ↓reduceIte]
       split
       · exact ⟨_, rfl⟩
@@ -297,82 +733,107 @@ private theorem resolvePoly?_adt_entry_direct
         entry.monoTy = rty.ty := by
     cases hk : adt.kind with
     | Alias inner => exact absurd hk (hnotAlias inner)
-    | Struct _ | Union _ | Enum _ | Opaque =>
-      rw [hk] at hrest4
-      dsimp only at hrest4
-      cases hlook : pc.bundle.oracle.lookup? declId (rTys63.map (·.ty)) mConsts63
-          (rTys63.map (·.pointee)) rTraits63 (rTys63.map (·.isPointeeOnly))
-          (normNicheTrees (rTys63.map (·.nicheTree)))
-          (normDynAssocs (rTys63.map (·.dynAssocs)))
-          (normDynAssocArgKeysList (rTys63.map (·.dynAssocArgKeys)))
-          (rTys63.map (·.dynAssocValKeys)) (rTys63.map (·.nominalKey))
-          (normRawMarkers (rTys63.map ResolvedTy.rawMarkersOpt)) with
-      | none =>
-        rw [hlook] at hrest4; dsimp only at hrest4
-        by_cases h_unp : ((adt.unpinRule == .Unknown) || (adt.unsafeUnpinRule == .Unknown)) = true
-        · simp [h_unp, throw, throwThe, MonadExceptOf.throw] at hrest4
-        · simp only [h_unp] at hrest4
+    | Struct _ | Union _ | Enum _ =>
+      rw [hk] at hrest4; dsimp only at hrest4
+      by_cases hunp : (((!adt.isPhantomPinned) && (!adt.isUnsafePinned)) &&
+          (((adt.unpinRule == .Unknown) || (adt.unsafeUnpinRule == .Unknown)) ||
+            ((!false) && (adt.freezeRule == .Unknown)))) = true
+      · rw [ite_true_eq_laws hunp] at hrest4; cases hrest4
+      · rw [ite_false_eq_laws hunp] at hrest4
+        cases hlook : pc.bundle.oracle.lookup? declId (rTys63.map (·.ty)) mConsts63
+            (rTys63.map (·.pointee)) rTraits63 (rTys63.map (·.isPointeeOnly))
+            (normNicheTrees (rTys63.map (·.nicheTree)))
+            (normDynAssocs (rTys63.map (·.dynAssocs)))
+            (normDynAssocArgKeysList (rTys63.map (·.dynAssocArgKeys)))
+            (rTys63.map (·.dynAssocValKeys)) (rTys63.map (·.nominalKey))
+            (normRawMarkers (rTys63.map ResolvedTy.rawMarkersOpt)) with
+        | none =>
+          rw [hlook] at hrest4; dsimp only at hrest4
+          rw [ite_false_eq_laws hunp] at hrest4
           obtain ⟨_, _, hrest5⟩ := except_bind_ok_laws hrest4
-          split at hrest5
-          · cases hrest5
-          · split at hrest5 <;> simp [throw, throwThe, MonadExceptOf.throw] at hrest5
-      | some entry =>
-        rw [hlook] at hrest4; dsimp only at hrest4
-        cases hpo : entry.pointeeOnly with
-        | true =>
-          simp [hpo, throw, throwThe, MonadExceptOf.throw] at hrest4
-        | false =>
-          simp only [hpo, Bool.false_and, Bool.false_eq_true, ↓reduceIte] at hrest4
-          cases hpi : entry.pointeeInfo with
-          | none => simp [hpi, throw, throwThe, MonadExceptOf.throw] at hrest4
-          | some pi =>
-            simp only [hpi, Pure.pure, Except.pure] at hrest4
-            split at hrest4
-            · simp only [Except.ok.injEq] at hrest4
-              exact ⟨entry, rfl, hpo, by rw [← hrest4]; exact hpi, by rw [← hrest4]⟩
-            · split at hrest4
-              · split at hrest4
-                · cases h5 : rTys63.head? <;> simp only [h5, Except.ok.injEq] at hrest4 <;>
-                    exact ⟨entry, rfl, hpo, by rw [← hrest4]; exact hpi, by rw [← hrest4]⟩
-                · first
-                  | (simp only [Except.ok.injEq] at hrest4
-                     exact ⟨entry, rfl, hpo, by rw [← hrest4]; exact hpi, by rw [← hrest4]⟩)
-                  | (obtain ⟨_, _, h5⟩ := except_bind_ok_laws hrest4
-                     simp only [Except.ok.injEq] at h5
-                     exact ⟨entry, rfl, hpo, by rw [← h5]; exact hpi, by rw [← h5]⟩)
+          have hf61 : ((63 : Nat) ≥ 61) := by decide
+          rw [ite_true_eq_laws hf61] at hrest5
+          obtain ⟨_, _, hrest6⟩ := except_bind_ok_laws hrest5
+          split at hrest6 <;> cases hrest6
+        | some entry =>
+          rw [hlook] at hrest4; dsimp only at hrest4
+          cases hpo : entry.pointeeOnly with
+          | true => rw [hpo] at hrest4; cases hrest4
+          | false =>
+            rw [hpo] at hrest4
+            rw [ite_false_eq_laws (c := (false && !false) = true) Bool.noConfusion] at hrest4
+            cases hpi : entry.pointeeInfo with
+            | none => rw [hpi] at hrest4; cases hrest4
+            | some pi =>
+              rw [hpi] at hrest4; dsimp only [Pure.pure, Except.pure] at hrest4
+              split at hrest4
               · simp only [Except.ok.injEq] at hrest4
                 exact ⟨entry, rfl, hpo, by rw [← hrest4]; exact hpi, by rw [← hrest4]⟩
+              · split at hrest4
+                · rename_i hfalse; cases hfalse
+                · split at hrest4
+                  · split at hrest4
+                    · cases h5 : rTys63.head? <;> rw [h5] at hrest4 <;> simp only [Except.ok.injEq] at hrest4 <;>
+                        exact ⟨entry, rfl, hpo, by rw [← hrest4]; exact hpi, by rw [← hrest4]⟩
+                    · obtain ⟨_, _, h5⟩ := except_bind_ok_laws hrest4
+                      simp only [Except.ok.injEq] at h5
+                      exact ⟨entry, rfl, hpo, by rw [← h5]; exact hpi, by rw [← h5]⟩
+                  · simp only [Except.ok.injEq] at hrest4
+                    exact ⟨entry, rfl, hpo, by rw [← hrest4]; exact hpi, by rw [← hrest4]⟩
+    | Opaque =>
+      rw [hk] at hrest4; dsimp only at hrest4
+      by_cases hunp : (((!adt.isPhantomPinned) && (!adt.isUnsafePinned)) &&
+          (((adt.unpinRule == .Unknown) || (adt.unsafeUnpinRule == .Unknown)) ||
+            ((!true) && (adt.freezeRule == .Unknown)))) = true
+      · rw [ite_true_eq_laws hunp] at hrest4; cases hrest4
+      · rw [ite_false_eq_laws hunp] at hrest4
+        cases hlook : pc.bundle.oracle.lookup? declId (rTys63.map (·.ty)) mConsts63
+            (rTys63.map (·.pointee)) rTraits63 (rTys63.map (·.isPointeeOnly))
+            (normNicheTrees (rTys63.map (·.nicheTree)))
+            (normDynAssocs (rTys63.map (·.dynAssocs)))
+            (normDynAssocArgKeysList (rTys63.map (·.dynAssocArgKeys)))
+            (rTys63.map (·.dynAssocValKeys)) (rTys63.map (·.nominalKey))
+            (normRawMarkers (rTys63.map ResolvedTy.rawMarkersOpt)) with
+        | none =>
+          rw [hlook] at hrest4; dsimp only at hrest4
+          rw [ite_false_eq_laws hunp] at hrest4
+          obtain ⟨_, _, hrest5⟩ := except_bind_ok_laws hrest4
+          have hf61 : ((63 : Nat) ≥ 61) := by decide
+          rw [ite_true_eq_laws hf61] at hrest5
+          rw [List.forIn_nil] at hrest5
+          dsimp only [Pure.pure, Except.pure] at hrest5
+          split at hrest5 <;> cases hrest5
+        | some entry =>
+          rw [hlook] at hrest4; dsimp only at hrest4
+          cases hpo : entry.pointeeOnly with
+          | true => rw [hpo] at hrest4; cases hrest4
+          | false =>
+            rw [hpo] at hrest4
+            rw [ite_false_eq_laws (c := (false && !false) = true) Bool.noConfusion] at hrest4
+            cases hpi : entry.pointeeInfo with
+            | none => rw [hpi] at hrest4; cases hrest4
+            | some pi =>
+              rw [hpi] at hrest4; dsimp only [Pure.pure, Except.pure] at hrest4
+              split at hrest4
+              · simp only [Except.ok.injEq] at hrest4
+                exact ⟨entry, rfl, hpo, by rw [← hrest4]; exact hpi, by rw [← hrest4]⟩
+              · split at hrest4
+                · rename_i hfalse; cases hfalse
+                · split at hrest4
+                  · split at hrest4
+                    · cases h5 : rTys63.head? <;> rw [h5] at hrest4 <;> simp only [Except.ok.injEq] at hrest4 <;>
+                        exact ⟨entry, rfl, hpo, by rw [← hrest4]; exact hpi, by rw [← hrest4]⟩
+                    · simp only [Except.ok.injEq] at hrest4
+                      exact ⟨entry, rfl, hpo, by rw [← hrest4]; exact hpi, by rw [← hrest4]⟩
+                  · simp only [Except.ok.injEq] at hrest4
+                    exact ⟨entry, rfl, hpo, by rw [← hrest4]; exact hpi, by rw [← hrest4]⟩
   rcases hOracleOk with ⟨entry, hlook, hpo, hpiEq, htyEq⟩
   have hpi : entry.pointeeInfo = some rty.pointee := hpiEq
   obtain ⟨hmem, hcompat⟩ := LLBC.Poly.oracle_lookup?_mem hlook
   obtain ⟨spec, r0, hspec, hrepr⟩ := pc.oracleValid.2 entry hmem
   have hr0 :
-      r0 = { ty := entry.monoTy, pointee := rty.pointee, rawUnpin? := entry.rawUnpin?, rawUnsafeUnpin? := entry.rawUnsafeUnpin? } := by
-    unfold buildEntrySpec? at hspec
-    cases hf : pc.bundle.adts.find? (·.id == entry.declId) with
-    | none => simp [hf, throw, throwThe, MonadExceptOf.throw] at hspec
-    | some a =>
-      rw [hf, hpiEq] at hspec
-      dsimp only [bind, Except.bind] at hspec
-      cases hbox : a.isBox
-      · simp only [hbox, Bool.false_eq_true, ↓reduceIte] at hspec
-        replace hspec := except_ite_throw_ok_laws hspec
-        replace hspec := except_ite_throw_ok_laws hspec
-        replace hspec := except_ite_throw_ok_laws hspec
-        simp only [hpo, Bool.false_eq_true, ↓reduceIte] at hspec
-        obtain ⟨_, _, hrest⟩ := except_bind_ok_laws hspec
-        cases hk : a.kind <;> rw [hk] at hrest <;> dsimp only at hrest <;>
-          first
-          | (obtain ⟨_, _, hret⟩ := except_bind_ok_laws hrest
-             replace hret := except_ite_throw_ok_laws hret
-             simp only [Pure.pure, Except.pure, Except.ok.injEq, Prod.mk.injEq] at hret
-             exact hret.2.symm)
-          | (simp only [Pure.pure, Except.pure, Except.ok.injEq, Prod.mk.injEq] at hrest
-             exact hrest.2.symm)
-      · simp only [hbox, ↓reduceIte, Pure.pure, Except.pure, throw, throwThe, MonadExceptOf.throw] at hspec
-        split at hspec
-        · cases hspec; rfl
-        · cases hspec
+      r0 = { ty := entry.monoTy, pointee := rty.pointee, rawUnpin? := entry.rawUnpin?, rawUnsafeUnpin? := entry.rawUnsafeUnpin? } :=
+    buildEntrySpec?_r_eq_nonpo hpo hspec hpiEq
   subst hr0
   have hdeclId : entry.declId = declId := by
     unfold OracleEntry.matchesKeyDestructCompat at hcompat
@@ -405,10 +866,10 @@ private theorem resolvePoly?_struct_fields_direct
             adtUsesTypeVarByValue pc.bundle adt idx (includeZeroArray := true)) true
         return ForInStep.yield (acc ++ [rArg])) = Except.ok rTys63 ∧
       resolveConstsAndTraitsLocal T pc.bundle env cArgs' trArgs' 63 = .ok (mConsts63, rTraits63) ∧
-      fields.mapM (MiniRust.Poly.resolvePoly? T pc.bundle
+      fields.mapM (MiniRust.Poly.resolvePoly? T pc.bundle.withFreshClosures
         { tyArgs := entryTys, constArgs := mConsts63, traitArgs := entryTraits }) = .ok rFields ∧
       (∀ fid ∈ fields, ∀ r₁ r₂,
-        MiniRust.Poly.resolvePoly? T pc.bundle
+        MiniRust.Poly.resolvePoly? T pc.bundle.withFreshClosures
           { tyArgs := entryTys, constArgs := mConsts63, traitArgs := entryTraits } fid false 64 = .ok r₁ →
         MiniRust.Poly.resolvePoly? T pc.bundle
           { tyArgs := rTys63, constArgs := mConsts63, traitArgs := rTraits63 } fid false 64 = .ok r₂ →
@@ -424,37 +885,22 @@ private theorem resolvePoly?_struct_fields_direct
   obtain ⟨rTys63, mConsts63, rTraits63, entry, spec, hforT, hrTys_nc, hct, hmem, hcompat,
     hdeclId, hpo, hpiEq, _, hspec, hrepr⟩ :=
     resolvePoly?_adt_entry_direct henv_nc needSelfTrees hget hadt hnotAlias hpoly
-  have hfind : pc.bundle.adts.find? (·.id == entry.declId) = some adt := by
-    have hadt' : findAdt? pc.bundle entry.declId = .ok adt := by rw [hdeclId]; exact hadt
-    unfold findAdt? at hadt'
-    cases hf : pc.bundle.adts.find? (·.id == entry.declId) with
-    | none => simp [hf, throw, throwThe, MonadExceptOf.throw] at hadt'
-    | some a =>
-      simp only [hf, Pure.pure, Except.pure, Except.ok.injEq] at hadt'
-      cases hadt'; rfl
-  have hspec' := hspec
-  unfold buildEntrySpec? at hspec'
-  rw [hfind, hpiEq] at hspec'
-  dsimp only [bind, Except.bind] at hspec'
-  simp only [hnotBox, Bool.false_eq_true, ↓reduceIte] at hspec'
-  replace hspec' := except_ite_throw_ok_laws hspec'
-  replace hspec' := except_ite_throw_ok_laws hspec'
-  replace hspec' := except_ite_throw_ok_laws hspec'
-  simp only [hpo, Bool.false_eq_true, ↓reduceIte] at hspec'
-  obtain ⟨entryEnv, hbuild, hrest⟩ := except_bind_ok_laws hspec'
-  rw [hkind] at hrest; dsimp only at hrest
-  obtain ⟨rFields, hmap, hret⟩ := except_bind_ok_laws hrest
-  replace hret := except_ite_throw_ok_laws hret
-  simp only [Pure.pure, Except.pure, Except.ok.injEq, Prod.mk.injEq] at hret
+  have hadtEntry : findAdt? pc.bundle entry.declId = .ok adt := by rw [hdeclId]; exact hadt
+  obtain ⟨entryEnv, rFields, hbuild, hmap, hspecEq⟩ :=
+    buildEntrySpec?_struct_eq_laws hadtEntry hnotBox hpo hkind hspec hpiEq
   obtain ⟨htrArgsLen, hEntries⟩ := pc.oracleExact declId adt hadt
   have htrArgsLen' : trArgs'.length = adt.numTraitClauses :=
     htrArgsLen tArgs cArgs' trArgs' (LLBC.Poly.getPolyTy?_mem_polyTypes hget)
   have hrTraitsLen : rTraits63.length = adt.numTraitClauses := by
     rw [resolveConstsAndTraitsLocal_length hct, htrArgsLen']
   obtain ⟨hptsLen, hpoLen, _, htrNL, _, _, hcongr⟩ := hEntries entry hmem hdeclId
-  have henvEq := LLBC.Poly.buildEntryEnv?_of_matchesKeyDestructCompat hcompat hptsLen hpoLen htrNL hbuild
+  have htrNL_weak : !entry.resolvedTraitArgs.isEmpty = true ∨ entry.traitRefs = [] :=
+    ((Bool.or_eq_true _ _).mp htrNL.1).imp_right List.isEmpty_iff.mp
+  obtain ⟨rWs, _, henvEq⟩ := LLBC.Poly.buildEntryEnv?_of_matchesKeyDestructCompat hcompat hptsLen hpoLen htrNL_weak hbuild
+  rw [LLBC.Poly.mapM_except_congr (fun fid hfid =>
+    htrNL.2 entryEnv hbuild fid (by rw [hkind]; exact hfid))] at hmap
   subst entryEnv
-  rw [← hret.1] at hrepr
+  rw [hspecEq] at hrepr
   obtain ⟨sizedFields, head, unsizedField, hinv⟩ := LLBC.Poly.AdtHasRepr.inv_struct hrepr
   refine ⟨rTys63, _, mConsts63, rTraits63, entry.resolvedTraitArgs, rFields, sizedFields, head, unsizedField,
     hforT, hct, hmap, ?_, hinv.1, fun hu => ⟨(hinv.2.2.2.2.1 hu).1, (hinv.2.2.2.2.1 hu).2⟩,
@@ -486,11 +932,11 @@ private theorem resolvePoly?_enum_fields_direct
         return ForInStep.yield (acc ++ [rArg])) = Except.ok rTys63 ∧
       resolveConstsAndTraitsLocal T pc.bundle env cArgs' trArgs' 63 = .ok (mConsts63, rTraits63) ∧
       variants.mapM (fun (_, disc, fs) => do
-        let rFs ← fs.mapM (MiniRust.Poly.resolvePoly? T pc.bundle
+        let rFs ← fs.mapM (MiniRust.Poly.resolvePoly? T pc.bundle.withFreshClosures
           { tyArgs := entryTys, constArgs := mConsts63, traitArgs := entryTraits })
         pure (disc, rFs)) = .ok rVariants ∧
       (∀ vn vd fs, (vn, vd, fs) ∈ variants → ∀ fid ∈ fs, ∀ r₁ r₂,
-        MiniRust.Poly.resolvePoly? T pc.bundle
+        MiniRust.Poly.resolvePoly? T pc.bundle.withFreshClosures
           { tyArgs := entryTys, constArgs := mConsts63, traitArgs := entryTraits } fid false 64 = .ok r₁ →
         MiniRust.Poly.resolvePoly? T pc.bundle
           { tyArgs := rTys63, constArgs := mConsts63, traitArgs := rTraits63 } fid false 64 = .ok r₂ →
@@ -507,37 +953,22 @@ private theorem resolvePoly?_enum_fields_direct
   obtain ⟨rTys63, mConsts63, rTraits63, entry, spec, hforT, hrTys_nc, hct, hmem, hcompat,
     hdeclId, hpo, hpiEq, _, hspec, hrepr⟩ :=
     resolvePoly?_adt_entry_direct henv_nc needSelfTrees hget hadt hnotAlias hpoly
-  have hfind : pc.bundle.adts.find? (·.id == entry.declId) = some adt := by
-    have hadt' : findAdt? pc.bundle entry.declId = .ok adt := by rw [hdeclId]; exact hadt
-    unfold findAdt? at hadt'
-    cases hf : pc.bundle.adts.find? (·.id == entry.declId) with
-    | none => simp [hf, throw, throwThe, MonadExceptOf.throw] at hadt'
-    | some a =>
-      simp only [hf, Pure.pure, Except.pure, Except.ok.injEq] at hadt'
-      cases hadt'; rfl
-  have hspec' := hspec
-  unfold buildEntrySpec? at hspec'
-  rw [hfind, hpiEq] at hspec'
-  dsimp only [bind, Except.bind] at hspec'
-  simp only [hnotBox, Bool.false_eq_true, ↓reduceIte] at hspec'
-  replace hspec' := except_ite_throw_ok_laws hspec'
-  replace hspec' := except_ite_throw_ok_laws hspec'
-  replace hspec' := except_ite_throw_ok_laws hspec'
-  simp only [hpo, Bool.false_eq_true, ↓reduceIte] at hspec'
-  obtain ⟨entryEnv, hbuild, hrest⟩ := except_bind_ok_laws hspec'
-  rw [hkind] at hrest; dsimp only at hrest
-  obtain ⟨rVariants, hmap, hret⟩ := except_bind_ok_laws hrest
-  replace hret := except_ite_throw_ok_laws hret
-  simp only [Pure.pure, Except.pure, Except.ok.injEq, Prod.mk.injEq] at hret
+  have hadtEntry : findAdt? pc.bundle entry.declId = .ok adt := by rw [hdeclId]; exact hadt
+  obtain ⟨entryEnv, rVariants, hbuild, hmap, hspecEq⟩ :=
+    buildEntrySpec?_enum_eq_laws hadtEntry hnotBox hpo hkind hspec hpiEq
   obtain ⟨htrArgsLen, hEntries⟩ := pc.oracleExact declId adt hadt
   have htrArgsLen' : trArgs'.length = adt.numTraitClauses :=
     htrArgsLen tArgs cArgs' trArgs' (LLBC.Poly.getPolyTy?_mem_polyTypes hget)
   have hrTraitsLen : rTraits63.length = adt.numTraitClauses := by
     rw [resolveConstsAndTraitsLocal_length hct, htrArgsLen']
   obtain ⟨hptsLen, hpoLen, _, htrNL, _, _, hcongr⟩ := hEntries entry hmem hdeclId
-  have henvEq := LLBC.Poly.buildEntryEnv?_of_matchesKeyDestructCompat hcompat hptsLen hpoLen htrNL hbuild
+  have htrNL_weak : !entry.resolvedTraitArgs.isEmpty = true ∨ entry.traitRefs = [] :=
+    ((Bool.or_eq_true _ _).mp htrNL.1).imp_right List.isEmpty_iff.mp
+  obtain ⟨rWs, _, henvEq⟩ := LLBC.Poly.buildEntryEnv?_of_matchesKeyDestructCompat hcompat hptsLen hpoLen htrNL_weak hbuild
+  rw [LLBC.Poly.enum_variants_mapM_except_congr (fun vn vd fs hv fid hfid =>
+    htrNL.2 entryEnv hbuild fid (by rw [hkind]; exact ⟨vn, vd, fs, hv, hfid⟩))] at hmap
   subst entryEnv
-  rw [← hret.1] at hrepr
+  rw [hspecEq] at hrepr
   obtain ⟨vmap, discTy, disc, size, align, hinv⟩ := LLBC.Poly.AdtHasRepr.inv_enum hrepr
   refine ⟨rTys63, _, mConsts63, rTraits63, entry.resolvedTraitArgs, rVariants, vmap, discTy, disc, size, align,
     hforT, hct, hmap, ?_, hinv.1, fun d rFs hd => ?_, hinv.2.2.2.2.2.2.2.2.1⟩
@@ -675,22 +1106,22 @@ private theorem concretizesList_poly_error
 
 omit [InvGS_gen hlc GF] [BasicMemGS T GF] [LLBCBaseGS GF] in
 private theorem mapM_resolvePoly_getElem
-    (env : MonoEnv) :
+    {bundle : PolyBundle} (env : MonoEnv) :
     ∀ (fids : List PolyTyId) (rs : List ResolvedTy),
-      fids.mapM (MiniRust.Poly.resolvePoly? T pc.bundle env) = .ok rs →
+      fids.mapM (MiniRust.Poly.resolvePoly? T bundle env) = .ok rs →
       rs.length = fids.length ∧
       ∀ (i : Nat) (hi1 : i < fids.length) (hi2 : i < rs.length),
-        MiniRust.Poly.resolvePoly? T pc.bundle env (fids[i]'hi1) false 64 = .ok (rs[i]'hi2)
+        MiniRust.Poly.resolvePoly? T bundle env (fids[i]'hi1) false 64 = .ok (rs[i]'hi2)
   | [], rs, h => by
     simp only [List.mapM_nil, Pure.pure, Except.pure, Except.ok.injEq] at h
     subst h; exact ⟨rfl, fun i hi => False.elim (Nat.not_lt_zero i hi)⟩
   | fid :: fids', rs, h => by
     simp only [List.mapM_cons, bind, Except.bind, Pure.pure, Except.pure] at h
-    cases hr0 : MiniRust.Poly.resolvePoly? T pc.bundle env fid false 64 with
+    cases hr0 : MiniRust.Poly.resolvePoly? T bundle env fid false 64 with
     | error _ => simp [hr0] at h
     | ok r0 =>
       simp only [hr0] at h
-      cases hrs : fids'.mapM (MiniRust.Poly.resolvePoly? T pc.bundle env) with
+      cases hrs : fids'.mapM (MiniRust.Poly.resolvePoly? T bundle env) with
       | error _ => simp [hrs] at h
       | ok rs' =>
         simp only [hrs, Except.ok.injEq] at h
@@ -703,17 +1134,17 @@ private theorem mapM_resolvePoly_getElem
 
 omit [InvGS_gen hlc GF] [BasicMemGS T GF] [LLBCBaseGS GF] in
 private theorem enum_variants_find_mapM
-    (env : MonoEnv) (d : Int) (vn : String) (vd : Int) (vFields : List PolyTyId) :
+    {bundle : PolyBundle} (env : MonoEnv) (d : Int) (vn : String) (vd : Int) (vFields : List PolyTyId) :
     ∀ (variants : List (String × Int × List PolyTyId)) (rVariants : List (Int × List ResolvedTy)),
       variants.find? (fun (_, d', _) => d' == d) = some (vn, vd, vFields) →
       variants.mapM (fun (_, disc, fs) => do
-        let rFs ← fs.mapM (MiniRust.Poly.resolvePoly? T pc.bundle env)
+        let rFs ← fs.mapM (MiniRust.Poly.resolvePoly? T bundle env)
         Pure.pure (disc, rFs)) = .ok rVariants →
-      ∃ rFs, (d, rFs) ∈ rVariants ∧ vFields.mapM (MiniRust.Poly.resolvePoly? T pc.bundle env) = .ok rFs
+      ∃ rFs, (d, rFs) ∈ rVariants ∧ vFields.mapM (MiniRust.Poly.resolvePoly? T bundle env) = .ok rFs
   | [], _, hf, _ => by simp at hf
   | (n, disc, fs) :: vs, rVariants, hf, hm => by
     simp only [List.mapM_cons, bind, Except.bind, Pure.pure, Except.pure] at hm
-    cases hfs : fs.mapM (MiniRust.Poly.resolvePoly? T pc.bundle env) with
+    cases hfs : fs.mapM (MiniRust.Poly.resolvePoly? T bundle env) with
     | error _ => simp [hfs] at hm
     | ok rFs =>
       simp only [hfs] at hm
@@ -732,7 +1163,7 @@ private theorem enum_variants_find_mapM
         | false =>
           simp only [heq] at hf
           have hrest' : vs.mapM (fun (_, disc, fs) => do
-              let rFs ← fs.mapM (MiniRust.Poly.resolvePoly? T pc.bundle env)
+              let rFs ← fs.mapM (MiniRust.Poly.resolvePoly? T bundle env)
               Pure.pure (disc, rFs)) = .ok rRest := by
             simpa only [bind, Except.bind, Pure.pure, Except.pure] using hrest
           obtain ⟨rFs', hmem, hmap'⟩ := enum_variants_find_mapM env d vn vd vFields vs rRest hf hrest'
@@ -1399,8 +1830,10 @@ private theorem evalOwnPlace_adt_nonAlias_iff_ownVal
   have hnc_poly := tyAppNoCycleStubs_polyWith.mp hnc
   have henv_nc : LLBC.Poly.MonoEnvAll (fun r => r.isCycleStub = false)
       { tyArgs := rTys, constArgs := cArgs, traitArgs := rTrs } :=
-    ⟨TyApp.resolveList?_isCycleStub_false κ hnc_poly.1 hlist,
-     TyApp.resolveTraitArgs?_noCycleStubs κ hnc_poly.2 htrs⟩
+    LLBC.Poly.MonoEnvAll.of_empty_parents rfl
+      (TyApp.resolveList?_isCycleStub_false κ hnc_poly.1 hlist)
+      (TyApp.resolveTraitArgs?_noCycleStubs κ hnc_poly.2 htrs)
+      (fun _ h => by cases h)
   let subApps := mkAdtSubApps pc.bundle adt tArgs tyApps cArgs trArgs nst
   let subTrArgs := buildTraitArgs pc.bundle tyApps cArgs trArgs trArgs' rTraits'
   have hsubTrs : TyApp.resolveTraitArgs? T pc κ subTrArgs = .ok rTraits' :=
@@ -1612,8 +2045,11 @@ private theorem evalOwnPlace_adt_nonAlias_iff_ownVal
                     have htr_i : TyApp.TraitRefsWf T pc.env.prog (.poly (fields[i]'hi_f) subApps mConsts' subTrArgs) := by
                       rw [TyApp.traitRefsWf_poly]
                       exact ⟨htr_sub, buildTraitArgs_traitRefsWf htr_poly.1 htr_poly.2
-                        (resolveConstsAndTraitsLocal_traitsWf _ ⟨TyApp.resolveList?_wf pc κ htr_poly.1 hlist,
-                          TyApp.resolveTraitArgs?_wf pc κ htr_poly.2 htrs⟩ _ _ _ _ hct)⟩
+                        (resolveConstsAndTraitsLocal_traitsWf _
+                          (LLBC.Poly.MonoEnvWf.of_empty_parents rfl
+                            (TyApp.resolveList?_wf pc κ htr_poly.1 hlist)
+                            (TyApp.resolveTraitArgs?_wf pc κ htr_poly.2 htrs)
+                            (fun _ h => by cases h)) _ _ _ _ hct)⟩
                     have hwf_i := TyApp.resolve?_wf pc κ htr_i hres_i
                     have hs_i : i < sizedFields.length := by omega
                     obtain ⟨_, sz, al, hlay, _⟩ := (Ty.wf_tuple_none T pc.env.prog sizedFields head hwf_ty).1
@@ -1776,8 +2212,11 @@ private theorem evalOwnPlace_adt_nonAlias_iff_ownVal
                       have htr_i : TyApp.TraitRefsWf T pc.env.prog (.poly (vFields[i]'hi_f) subApps mConsts' subTrArgs) := by
                         rw [TyApp.traitRefsWf_poly]
                         exact ⟨htr_sub, buildTraitArgs_traitRefsWf htr_poly.1 htr_poly.2
-                          (resolveConstsAndTraitsLocal_traitsWf _ ⟨TyApp.resolveList?_wf pc κ htr_poly.1 hlist,
-                            TyApp.resolveTraitArgs?_wf pc κ htr_poly.2 htrs⟩ _ _ _ _ hct)⟩
+                          (resolveConstsAndTraitsLocal_traitsWf _
+                            (LLBC.Poly.MonoEnvWf.of_empty_parents rfl
+                              (TyApp.resolveList?_wf pc κ htr_poly.1 hlist)
+                              (TyApp.resolveTraitArgs?_wf pc κ htr_poly.2 htrs)
+                              (fun _ h => by cases h)) _ _ _ _ hct)⟩
                       have hwf_i := TyApp.resolve?_wf pc κ htr_i hres_i
                       obtain ⟨hvar_wf, _⟩ := enum_variant_wf_props T pc.env.prog vmap discTy disc size align hwf_ty d var hvg
                       rw [hvt'] at hvar_wf
@@ -2613,17 +3052,15 @@ private theorem evalOwnPlace_adt_alias_iff_ownVal
     (hkind : adt.kind = .Alias inner)
     (γt : LLBCThreadId) (p : MrPlace) (v : LLBCVal)
     (hno : v.hasOuterLoan = false) (hbot : v.hasNoBot = true) (aliasFuel : Nat)
-    (hinner_f : ∀ af', aliasFuel = af' + 1 →
+    (hrec :
       let subApps := mkAdtSubApps pc.bundle adt tArgs tyApps cArgs trArgs nst
       let subTrArgs := buildTraitArgs pc.bundle tyApps cArgs trArgs trArgs' rTraits'
-      TyApp.resolve? T pc κ (TyApp.polyWith nst inner subApps mConsts' subTrArgs) false 64 = .ok rty')
-    (hrec : ∀ af', aliasFuel = af' + 1 →
-      let subApps := mkAdtSubApps pc.bundle adt tArgs tyApps cArgs trArgs nst
-      let subTrArgs := buildTraitArgs pc.bundle tyApps cArgs trArgs trArgs' rTraits'
-      evalOwnPlace κ Φ (TyApp.polyWith nst inner subApps mConsts' subTrArgs) γt p v af' ⊣⊢@{IProp GF}
-        iprop(∃ mv, live_place_pts T pc.env p (.own 1) mv rty'.ty ∗
-          concretizesApp κ (TyApp.polyWith nst inner subApps mConsts' subTrArgs) v mv af' ∗
-          evalOwnNoAddr κ Φ (TyApp.polyWith nst inner subApps mConsts' subTrArgs) γt v af')) :
+      ∀ af', aliasFuel = af' + 1 →
+        TyApp.resolve? T pc κ (TyApp.polyWith nst inner subApps mConsts' subTrArgs) false 64 = .ok rty' →
+        evalOwnPlace κ Φ (TyApp.polyWith nst inner subApps mConsts' subTrArgs) γt p v af' ⊣⊢@{IProp GF}
+          iprop(∃ mv, live_place_pts T pc.env p (.own 1) mv rty'.ty ∗
+            concretizesApp κ (TyApp.polyWith nst inner subApps mConsts' subTrArgs) v mv af' ∗
+            evalOwnNoAddr κ Φ (TyApp.polyWith nst inner subApps mConsts' subTrArgs) γt v af')) :
     evalOwnPlace κ Φ (TyApp.polyWith nst id tyApps cArgs trArgs) γt p v aliasFuel ⊣⊢@{IProp GF}
       iprop(∃ mv, live_place_pts T pc.env p (.own 1) mv rty'.ty ∗
         concretizesApp κ (TyApp.polyWith nst id tyApps cArgs trArgs) v mv aliasFuel ∗
@@ -2638,7 +3075,10 @@ private theorem evalOwnPlace_adt_alias_iff_ownVal
   have hopl_eq : evalOwnPlace κ Φ (TyApp.polyWith nst id tyApps cArgs trArgs) γt p v aliasFuel =
       (match aliasFuel with
        | 0 => iprop(⌜False⌝)
-       | af' + 1 => evalOwnPlace κ Φ (TyApp.polyWith nst inner subApps mConsts' subTrArgs) γt p v af') := by
+       | af' + 1 =>
+         guardAliasResolve
+           (TyApp.resolve? T pc κ (TyApp.polyWith nst inner subApps mConsts' subTrArgs) false 64 = .ok rty')
+           (evalOwnPlace κ Φ (TyApp.polyWith nst inner subApps mConsts' subTrArgs) γt p v af')) := by
     conv => lhs; rw [evalOwnPlace_polyWith (aliasFuel := _)]; unfold evalOwnPlacePoly; rw [hres_f, hlist, htrs, hget_p]
     dsimp only
     refine (match_clean_val_place v hno hbot p _ _).trans ?_
@@ -2647,7 +3087,10 @@ private theorem evalOwnPlace_adt_alias_iff_ownVal
   have hona_eq : evalOwnNoAddr κ Φ (TyApp.polyWith nst id tyApps cArgs trArgs) γt v aliasFuel =
       (match aliasFuel with
        | 0 => iprop(⌜False⌝)
-       | af' + 1 => evalOwnNoAddr κ Φ (TyApp.polyWith nst inner subApps mConsts' subTrArgs) γt v af') := by
+       | af' + 1 =>
+         guardAliasResolve
+           (TyApp.resolve? T pc κ (TyApp.polyWith nst inner subApps mConsts' subTrArgs) false 64 = .ok rty')
+           (evalOwnNoAddr κ Φ (TyApp.polyWith nst inner subApps mConsts' subTrArgs) γt v af')) := by
     conv => lhs; rw [evalOwnNoAddr_polyWith (aliasFuel := _)]; unfold evalOwnNoAddrPoly; rw [hres_f, hlist, htrs, hget_p]
     dsimp only
     apply Eq.trans
@@ -2682,19 +3125,25 @@ private theorem evalOwnPlace_adt_alias_iff_ownVal
   cases aliasFuel with
   | zero => exact hfalse
   | succ af' =>
-    have hf := hinner_f af' rfl
-    have hr := hrec af' rfl
-    isplit
-    · iintro H
-      ihave ⟨%mv, Hpts, Hc, Hna⟩ := hr.mp $$ H
-      iexists mv; isplitl [Hpts]; · iexact Hpts
-      isplitr [Hna]
-      · isplitr; · { ipureintro; exact hf }
-        · iexact Hc
-      · iexact Hna
-    · iintro ⟨%mv, Hpts, ⟨_, Hc⟩, Hna⟩
-      iapply hr.mpr
-      iexists mv; iframe Hpts Hc Hna
+    dsimp only
+    by_cases hf : TyApp.resolve? T pc κ (TyApp.polyWith nst inner subApps mConsts' subTrArgs) false 64 = .ok rty'
+    · rw [guardAliasResolve_true hf, guardAliasResolve_true hf]
+      have hr := hrec af' rfl hf
+      isplit
+      · iintro H
+        ihave ⟨%mv, Hpts, Hc, Hna⟩ := hr.mp $$ H
+        iexists mv; isplitl [Hpts]; · iexact Hpts
+        isplitr [Hna]
+        · isplitr; · { ipureintro; exact hf }
+          · iexact Hc
+        · iexact Hna
+      · iintro ⟨%mv, Hpts, ⟨_, Hc⟩, Hna⟩
+        iapply hr.mpr
+        iexists mv; iframe Hpts Hc Hna
+    · rw [guardAliasResolve_false hf, guardAliasResolve_false hf]
+      isplit
+      · iintro %h; cases h
+      · iintro ⟨%mv, _, ⟨%h, _⟩, _⟩; exact False.elim (hf h)
 
 mutual
   private theorem evalOwnPlacePoly_ownPlace_iff_ownVal
@@ -2759,14 +3208,14 @@ mutual
         TyApp.resolveTraitArgs?_wf pc κ htr_poly.2 htrs
       have hmonoWf : LLBC.Poly.MonoEnvWf T pc.env.prog
           { tyArgs := rTys, constArgs := cArgs, traitArgs := rTrs } :=
-        ⟨hrTys_wf, hrTrs_wf⟩
+        LLBC.Poly.MonoEnvWf.of_empty_parents rfl hrTys_wf hrTrs_wf (fun _ h => by cases h)
       have hrTys_nc : ∀ r ∈ rTys, r.isCycleStub = false :=
         TyApp.resolveList?_isCycleStub_false κ hnc_poly.1 hlist
       have hrTrs_nc : ∀ r ∈ rTrs, LLBC.Poly.ResolvedTraitRefAll (fun x => x.isCycleStub = false) r :=
         TyApp.resolveTraitArgs?_noCycleStubs κ hnc_poly.2 htrs
       have henv_nc : LLBC.Poly.MonoEnvAll (fun r => r.isCycleStub = false)
           { tyArgs := rTys, constArgs := cArgs, traitArgs := rTrs } :=
-        ⟨hrTys_nc, hrTrs_nc⟩
+        LLBC.Poly.MonoEnvAll.of_empty_parents rfl hrTys_nc hrTrs_nc (fun _ h => by cases h)
       cases hpty : pty with
       | Int _ | Bool | Char | RawByte | FnDef | FnPtr | RawPtr _ | DynMetadata _ | VTablePtr _
       | Never | Slice _ | DynTrait _ _ _ _ _ | Unsupported _
@@ -3108,46 +3557,6 @@ mutual
               resolveTraitArgs?_buildTraitArgs κ htrs hct
             cases hkind : adt.kind with
             | Alias inner =>
-              dsimp only at hrest
-              obtain ⟨adt'', hadt'', hrest1⟩ := except_bind_ok_laws hrest
-              have hadtEq : adt'' = adt := by rw [hadt] at hadt''; exact (Except.ok.inj hadt'').symm
-              cases hadtEq
-              obtain ⟨rTys63, hforT, hrest2⟩ := except_bind_ok_laws hrest1
-              obtain ⟨mConsts63, hmC, hrest3⟩ := except_bind_ok_laws hrest2
-              obtain ⟨rTraits63, hforTr, hrest4⟩ := except_bind_ok_laws hrest3
-              rw [hkind] at hrest4; dsimp only at hrest4
-              have hct63 : resolveConstsAndTraitsLocal T pc.bundle
-                  { tyArgs := rTys, constArgs := cArgs, traitArgs := rTrs } cArgs' trArgs' 63 =
-                  .ok (mConsts63, rTraits63) := by
-                unfold resolveConstsAndTraitsLocal resolveConstsAndTraits
-                simp only [bind, Except.bind, Pure.pure, Except.pure] at hmC hforTr ⊢
-                rw [hmC]; dsimp only; rw [hforTr]
-              rw [hct] at hct63; cases hct63
-              have hforT' : (forIn tArgs.zipIdx ([] : List ResolvedTy) fun (t, idx) acc => do
-                  let rArg ← MiniRust.Poly.resolvePoly? T pc.bundle
-                    { tyArgs := rTys, constArgs := cArgs, traitArgs := rTrs } t
-                    (false || !adtUsesTypeVarByValue pc.bundle adt idx) 63
-                    (nst && pc.bundle.hasPointeeOnly &&
-                      adtUsesTypeVarByValue pc.bundle adt idx (includeZeroArray := true)) true
-                  return ForInStep.yield (acc ++ [rArg])) = Except.ok rTys63 := by
-                refine forIn_zipIdx_resolvePoly_strip_err adt false nst true _ ?_ tArgs.zipIdx [] rTys63 hforT
-                intro e _acc
-                by_cases hst : e.startsWith "LayoutOracle missing entry"
-                · simp only [hst, ↓reduceIte]
-                  split
-                  · exact ⟨_, rfl⟩
-                  · exact ⟨e, rfl⟩
-                · simp only [hst, Bool.false_eq_true, ↓reduceIte]
-                  exact ⟨e, rfl⟩
-              obtain ⟨rSub, hsubEq, hsubList⟩ :=
-                forIn_zipIdx_to_resolveList_laws hFuel κ hlist htrs adt nst tArgs 0 [] rTys63 hforT'
-              simp only [List.nil_append] at hsubEq; subst hsubEq
-              have hinner_f : TyApp.resolve? T pc κ
-                  (TyApp.polyWith nst inner subApps mConsts' subTrArgs) false 64 = .ok rty' := by
-                change TyApp.resolveList? T pc κ subApps true 64 = .ok rTys63 at hsubList
-                rw [TyApp.resolve?_polyWith pc κ nst inner subApps mConsts' subTrArgs false 64, hsubList]
-                dsimp only [bind, Except.bind]; rw [hsubTrs]; exact hFuel.up63 hrest4
-              have hinner_t := TyApp.resolve?_allowPo_mono pc κ hinner_f
               have htr_inner : TyApp.TraitRefsWf T pc.env.prog
                   (TyApp.polyWith nst inner subApps mConsts' subTrArgs) := by
                 rw [TyApp.traitRefsWf_polyWith]; exact ⟨htr_sub, htr_subTrs⟩
@@ -3155,8 +3564,10 @@ mutual
                   (TyApp.polyWith nst inner subApps mConsts' subTrArgs) := by
                 rw [tyAppNoCycleStubs_polyWith]; exact ⟨hnc_sub, hnc_subTrs⟩
               refine evalOwnPlace_adt_alias_iff_ownVal κ Φ nst hres_f hlist htrs hget_p hadt hct hkind
-                γt p v hno hbot aliasFuel (fun _ _ => hinner_f) ?_
-              intro af' _haf_eq
+                γt p v hno hbot aliasFuel ?_
+              dsimp only
+              intro af' _haf_eq hinner_f
+              have hinner_t := TyApp.resolve?_allowPo_mono pc κ hinner_f
               exact evalOwnPlace_rec_ownPlace_iff_ownVal hFuel hSemWf κ Φ hΦ
                 (TyApp.polyWith nst inner subApps mConsts' subTrArgs) rty' htr_inner hnc_inner
                 hinner_t hsized γt p v hno hbot huc hadt_v af'

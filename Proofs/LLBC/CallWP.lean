@@ -683,8 +683,8 @@ theorem resolveCalleeFull?_fun_of_buildCalleeInstCtx
     (hShareable : ∀ pty ∈ fref.typeArgs, ShareablePoly κ_caller pty)
     (cArgs : List Int) (trSpecs : List (TraitClauseSpec T GF pc))
     (hc : fref.constArgs.mapM (resolveConstInt? T pc.bundle κ_caller.monoEnv) = .ok cArgs)
-    (htr : fref.traitRefs.mapM (resolveTraitRef? T pc.bundle κ_caller.monoEnv) =
-      .ok (trSpecs.map (·.resolvedRef))) :
+    (htr : resolveTraitRefsWithParents? T pc.bundle κ_caller.monoEnv fref.traitRefs =
+      .ok (trSpecs.map (·.resolvedRef), [])) :
     resolveCalleeFull? T pc.bundle κ_caller.monoEnv (.Fun fref) =
       .ok (.mono
         { funId := fref.funId,
@@ -2200,7 +2200,7 @@ theorem internDynDispatchTrampoline?_some_rawRecvTy (bundle : PolyBundle)
   unfold internDynDispatchTrampoline? at h
   have h1 := except_bind_eq_ok h; clear h; obtain ⟨td, _, h⟩ := h1
   dsimp (config := { zeta := false }) only at h
-  extract_lets _ _ _ _ _ jp at h
+  extract_lets _ _ _ _ _ _ jp at h
   have hjp : ∀ (x : Nat × Nat × List (Nat × Nat)),
       jp x = .ok (fnName, some rawRecvTy, st1) → ∃ tn, rawRecvTy = .Raw (.VTablePointer tn) := by
     intro x hx

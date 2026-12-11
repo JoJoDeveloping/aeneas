@@ -24,8 +24,8 @@ and total certificate/table synthesizers connecting `MiniRust.Poly.PolyFunction`
 4. **Section 4 (Total Table & Certificate Synthesizers)**:
    `buildMonoTablesForBundleProg` and `buildStandardFunInstCert?`.
 5. **Section 5 (Smoke Tests)**:
-   Non-trivial `decide +kernel` tests exercising `checkStandardFunInst_sound`, loops, switches,
-   calls, retagging, pointers, and `skipNoSafePtrValidate`.
+   Non-trivial `by cbv` kernel tests exercising `checkStandardFunInst_sound`, `checkAstFunInst_sound`,
+   loops, switches, calls, `.Drop` (`dropNoop` + `dropCall`), `dyn` vtables, and hint synthesis.
 -/
 
 namespace LLBC
@@ -42,83 +42,39 @@ open MiniRust (IntType PointerMetaKind LayoutStrategy UnsafeCellStrategy Pointee
 
 section MiniRustLawfulBEq
 
-private theorem bool_rec_false_eq_true {x y : Bool} (h : Bool.rec false y x = true) :
-    x = true ∧ y = true := by
-  cases x <;> simp_all
-
-private theorem bool_rec_false_self {x y : Bool} (hx : x = true) (hy : y = true) :
-    Bool.rec false y x = true := by
-  subst hx; subst hy; rfl
+private theorem bool_rec_false_eq_true {x y : Bool} (h : Bool.rec false y x = true) : x = true ∧ y = true := by cases x <;> simp_all
+private theorem bool_rec_false_self {x y : Bool} (hx : x = true) (hy : y = true) : Bool.rec false y x = true := by subst hx; subst hy; rfl
 
 instance : LawfulBEq Relocation where
-  eq_of_beq {a b} h := by
-    cases a with | mk n1 o1 => cases b with | mk n2 o2 =>
-    change Bool.rec false (o1 == o2) (n1 == n2) = true at h
-    rcases bool_rec_false_eq_true h with ⟨h1, h2⟩
-    rw [beq_iff_eq.mp h1, beq_iff_eq.mp h2]
-  rfl {a} := by
-    cases a with | mk n o =>
-    change Bool.rec false (o == o) (n == n) = true
-    exact bool_rec_false_self (beq_self_eq_true n) (beq_self_eq_true o)
+  eq_of_beq {a b} h := by cases a with | mk n1 o1 => cases b with | mk n2 o2 => change Bool.rec false (o1 == o2) (n1 == n2) = true at h; rcases bool_rec_false_eq_true h with ⟨h1, h2⟩; rw [beq_iff_eq.mp h1, beq_iff_eq.mp h2]
+  rfl {a} := by cases a with | mk n o => change Bool.rec false (o == o) (n == n) = true; exact bool_rec_false_self (beq_self_eq_true n) (beq_self_eq_true o)
 
 instance : LawfulBEq Constant where
-  eq_of_beq {a b} h := by
-    cases a <;> cases b <;> first
-      | cases h
-      | (rename_i x y; change (x == y) = true at h; rw [beq_iff_eq.mp h])
-  rfl {a} := by
-    cases a <;> (rename_i x; change (x == x) = true; exact beq_self_eq_true x)
-
-instance : LawfulBEq IntUnOp where
-  eq_of_beq {a b} h := by cases a <;> cases b <;> first | rfl | cases h
-  rfl {a} := by cases a <;> rfl
-
-instance : LawfulBEq IntBinOp where
-  eq_of_beq {a b} h := by cases a <;> cases b <;> first | rfl | cases h
-  rfl {a} := by cases a <;> rfl
-
-instance : LawfulBEq IntBinOpWithOverflow where
-  eq_of_beq {a b} h := by cases a <;> cases b <;> first | rfl | cases h
-  rfl {a} := by cases a <;> rfl
-
-instance : LawfulBEq RelOp where
-  eq_of_beq {a b} h := by cases a <;> cases b <;> first | rfl | cases h
-  rfl {a} := by cases a <;> rfl
-
-instance : LawfulBEq IntrinsicLockOp where
-  eq_of_beq {a b} h := by cases a <;> cases b <;> first | rfl | cases h
-  rfl {a} := by cases a <;> rfl
-
-instance : LawfulBEq IntrinsicOp where
-  eq_of_beq {a b} h := by
-    cases a <;> cases b <;> first
-      | rfl | cases h
-      | (rename_i x y; change (x == y) = true at h; rw [beq_iff_eq.mp h])
-  rfl {a} := by
-    cases a <;> first | rfl | (rename_i x; change (x == x) = true; exact beq_self_eq_true x)
-
-instance : LawfulBEq BbKind where
-  eq_of_beq {a b} h := by cases a <;> cases b <;> first | rfl | cases h
-  rfl {a} := by cases a <;> rfl
-
-instance : LawfulBEq CastOp where
   eq_of_beq {a b} h := by cases a <;> cases b <;> first | cases h | (rename_i x y; change (x == y) = true at h; rw [beq_iff_eq.mp h])
   rfl {a} := by cases a <;> (rename_i x; change (x == x) = true; exact beq_self_eq_true x)
 
+instance : LawfulBEq IntUnOp := { eq_of_beq := fun {a b} h => (by cases a <;> cases b <;> first | rfl | cases h), rfl := fun {a} => (by cases a <;> rfl) }
+instance : LawfulBEq IntBinOp := { eq_of_beq := fun {a b} h => (by cases a <;> cases b <;> first | rfl | cases h), rfl := fun {a} => (by cases a <;> rfl) }
+instance : LawfulBEq IntBinOpWithOverflow := { eq_of_beq := fun {a b} h => (by cases a <;> cases b <;> first | rfl | cases h), rfl := fun {a} => (by cases a <;> rfl) }
+instance : LawfulBEq RelOp := { eq_of_beq := fun {a b} h => (by cases a <;> cases b <;> first | rfl | cases h), rfl := fun {a} => (by cases a <;> rfl) }
+instance : LawfulBEq IntrinsicLockOp := { eq_of_beq := fun {a b} h => (by cases a <;> cases b <;> first | rfl | cases h), rfl := fun {a} => (by cases a <;> rfl) }
+instance : LawfulBEq BbKind := { eq_of_beq := fun {a b} h => (by cases a <;> cases b <;> first | rfl | cases h), rfl := fun {a} => (by cases a <;> rfl) }
+instance : LawfulBEq IntrinsicOp where
+  eq_of_beq {a b} h := by cases a <;> cases b <;> first | rfl | cases h | (rename_i x y; change (x == y) = true at h; rw [beq_iff_eq.mp h])
+  rfl {a} := by cases a <;> first | rfl | (rename_i x; change (x == x) = true; exact beq_self_eq_true x)
+instance : LawfulBEq CastOp where
+  eq_of_beq {a b} h := by cases a <;> cases b <;> first | cases h | (rename_i x y; change (x == y) = true at h; rw [beq_iff_eq.mp h])
+  rfl {a} := by cases a <;> (rename_i x; change (x == x) = true; exact beq_self_eq_true x)
 instance : LawfulBEq TraitMethodName where
   eq_of_beq {a b} h := by cases a with | mk r1 => cases b with | mk r2 => change (r1 == r2) = true at h; rw [beq_iff_eq.mp h]
   rfl {a} := by cases a with | mk r => change (r == r) = true; exact beq_self_eq_true r
-
 instance : LawfulBEq UnOp where
   eq_of_beq {a b} h := by cases a <;> cases b <;> first | rfl | cases h | (rename_i x y; change (x == y) = true at h; rw [beq_iff_eq.mp h])
   rfl {a} := by cases a <;> first | rfl | (rename_i x; change (x == x) = true; exact beq_self_eq_true x)
-
 instance : LawfulBEq BinOp where
   eq_of_beq {a b} h := by
     cases a <;> cases b
-    case PtrOffsetFrom.PtrOffsetFrom =>
-      rename_i i1 n1 i2 n2; change Bool.rec false (n1 == n2) (i1 == i2) = true at h
-      rcases bool_rec_false_eq_true h with ⟨h1, h2⟩; rw [beq_iff_eq.mp h1, beq_iff_eq.mp h2]
+    case PtrOffsetFrom.PtrOffsetFrom => rename_i i1 n1 i2 n2; change Bool.rec false (n1 == n2) (i1 == i2) = true at h; rcases bool_rec_false_eq_true h with ⟨h1, h2⟩; rw [beq_iff_eq.mp h1, beq_iff_eq.mp h2]
     all_goals first | cases h | (rename_i x y; change (x == y) = true at h; rw [beq_iff_eq.mp h])
   rfl {a} := by
     cases a
@@ -176,8 +132,7 @@ instance : LawfulBEq Statement where
   eq_of_beq {a b} h := by
     cases a <;> cases b
     case Assign.Assign | SetDiscriminant.SetDiscriminant | Validate.Validate =>
-      rename_i a1 b1 a2 b2; change Bool.rec false (b1 == b2) (a1 == a2) = true at h
-      rcases bool_rec_false_eq_true h with ⟨h1, h2⟩; rw [beq_iff_eq.mp h1, beq_iff_eq.mp h2]
+      rename_i a1 b1 a2 b2; change Bool.rec false (b1 == b2) (a1 == a2) = true at h; rcases bool_rec_false_eq_true h with ⟨h1, h2⟩; rw [beq_iff_eq.mp h1, beq_iff_eq.mp h2]
     all_goals first | cases h | (rename_i x y; change (x == y) = true at h; rw [beq_iff_eq.mp h])
   rfl {a} := by
     cases a
@@ -187,32 +142,12 @@ instance : LawfulBEq Statement where
 instance : LawfulBEq Terminator where
   eq_of_beq {a b} h := by
     cases a <;> cases b
-    case Goto.Goto | StopUnwind.StopUnwind =>
-      rename_i x y; change (x == y) = true at h; rw [beq_iff_eq.mp h]
+    case Goto.Goto | StopUnwind.StopUnwind => rename_i x y; change (x == y) = true at h; rw [beq_iff_eq.mp h]
     case Unreachable.Unreachable | Return.Return | ResumeUnwind.ResumeUnwind => rfl
-    case StartUnwind.StartUnwind =>
-      rename_i a1 b1 a2 b2
-      change Bool.rec false (b1 == b2) (a1 == a2) = true at h
-      rcases bool_rec_false_eq_true h with ⟨h1, h2⟩
-      rw [beq_iff_eq.mp h1, beq_iff_eq.mp h2]
-    case Switch.Switch =>
-      rename_i a1 b1 c1 a2 b2 c2
-      change Bool.rec false (Bool.rec false (c1 == c2) (b1 == b2)) (a1 == a2) = true at h
-      rcases bool_rec_false_eq_true h with ⟨h1, h23⟩; rcases bool_rec_false_eq_true h23 with ⟨h2, h3⟩
-      rw [beq_iff_eq.mp h1, beq_iff_eq.mp h2, beq_iff_eq.mp h3]
-    case Intrinsic.Intrinsic =>
-      rename_i a1 b1 c1 d1 a2 b2 c2 d2
-      change Bool.rec false (Bool.rec false (Bool.rec false (d1 == d2) (c1 == c2)) (b1 == b2)) (a1 == a2) = true at h
-      rcases bool_rec_false_eq_true h with ⟨h1, h234⟩; rcases bool_rec_false_eq_true h234 with ⟨h2, h34⟩
-      rcases bool_rec_false_eq_true h34 with ⟨h3, h4⟩
-      rw [beq_iff_eq.mp h1, beq_iff_eq.mp h2, beq_iff_eq.mp h3, beq_iff_eq.mp h4]
-    case Call.Call =>
-      rename_i a1 b1 c1 d1 e1 f1 a2 b2 c2 d2 e2 f2
-      change Bool.rec false (Bool.rec false (Bool.rec false (Bool.rec false (Bool.rec false (f1 == f2) (e1 == e2)) (d1 == d2)) (c1 == c2)) (b1 == b2)) (a1 == a2) = true at h
-      rcases bool_rec_false_eq_true h with ⟨h1, h23456⟩; rcases bool_rec_false_eq_true h23456 with ⟨h2, h3456⟩
-      rcases bool_rec_false_eq_true h3456 with ⟨h3, h456⟩; rcases bool_rec_false_eq_true h456 with ⟨h4, h56⟩
-      rcases bool_rec_false_eq_true h56 with ⟨h5, h6⟩
-      rw [beq_iff_eq.mp h1, beq_iff_eq.mp h2, beq_iff_eq.mp h3, beq_iff_eq.mp h4, beq_iff_eq.mp h5, beq_iff_eq.mp h6]
+    case StartUnwind.StartUnwind => rename_i a1 b1 a2 b2; change Bool.rec false (b1 == b2) (a1 == a2) = true at h; rcases bool_rec_false_eq_true h with ⟨h1, h2⟩; rw [beq_iff_eq.mp h1, beq_iff_eq.mp h2]
+    case Switch.Switch => rename_i a1 b1 c1 a2 b2 c2; change Bool.rec false (Bool.rec false (c1 == c2) (b1 == b2)) (a1 == a2) = true at h; rcases bool_rec_false_eq_true h with ⟨h1, h23⟩; rcases bool_rec_false_eq_true h23 with ⟨h2, h3⟩; rw [beq_iff_eq.mp h1, beq_iff_eq.mp h2, beq_iff_eq.mp h3]
+    case Intrinsic.Intrinsic => rename_i a1 b1 c1 d1 a2 b2 c2 d2; change Bool.rec false (Bool.rec false (Bool.rec false (d1 == d2) (c1 == c2)) (b1 == b2)) (a1 == a2) = true at h; rcases bool_rec_false_eq_true h with ⟨h1, h234⟩; rcases bool_rec_false_eq_true h234 with ⟨h2, h34⟩; rcases bool_rec_false_eq_true h34 with ⟨h3, h4⟩; rw [beq_iff_eq.mp h1, beq_iff_eq.mp h2, beq_iff_eq.mp h3, beq_iff_eq.mp h4]
+    case Call.Call => rename_i a1 b1 c1 d1 e1 f1 a2 b2 c2 d2 e2 f2; change Bool.rec false (Bool.rec false (Bool.rec false (Bool.rec false (Bool.rec false (f1 == f2) (e1 == e2)) (d1 == d2)) (c1 == c2)) (b1 == b2)) (a1 == a2) = true at h; rcases bool_rec_false_eq_true h with ⟨h1, h23456⟩; rcases bool_rec_false_eq_true h23456 with ⟨h2, h3456⟩; rcases bool_rec_false_eq_true h3456 with ⟨h3, h456⟩; rcases bool_rec_false_eq_true h456 with ⟨h4, h56⟩; rcases bool_rec_false_eq_true h56 with ⟨h5, h6⟩; rw [beq_iff_eq.mp h1, beq_iff_eq.mp h2, beq_iff_eq.mp h3, beq_iff_eq.mp h4, beq_iff_eq.mp h5, beq_iff_eq.mp h6]
     all_goals cases h
   rfl {a} := by
     cases a
@@ -269,6 +204,22 @@ private theorem except_beq_ok {α : Type} [BEq α] [LawfulBEq α] {x : Except St
   cases x with
   | error _ => simp [BEq.beq] at h
   | ok y => change (y == a) = true at h; rw [beq_iff_eq.mp h]
+
+/-- Total kernel-reducible alias for `MiniRust.Poly.dropCalleeNeedsDrop?` (`[P2-A1]`). -/
+abbrev dropCalleeNeedsDropTotal? := @MiniRust.Poly.dropCalleeNeedsDrop?
+
+def dropNeedsStage? (T : Type) [Target T] (bundle : PolyBundle) (env : MonoEnv)
+    (ty : PolyTyId) (packAlign? : Option Nat) : Except String Bool :=
+  match packAlign? with
+  | none => .ok false
+  | some packN => do
+    let r ← resolvePoly? T bundle env ty true
+    match r.pointee.layout with | .Sized _ al => .ok (al.bytes.toNat > packN) | _ => .error "out-of-scope: packed-unsized-drop"
+
+def dropUnwindBbKind (pf : PolyFunction) (blkKind : BbKind) (u : Nat) : BbKind :=
+  match pf.blocks.find? (·.1 == u) with
+  | some (_, ublk) => ublk.kind
+  | none => match blkKind with | .Regular => .Cleanup | _ => .Terminate
 
 /-- Check `CalleeInst T bundle prog tbl env callee resFn?`. -/
 def checkCalleeInst (T : Type) [Target T] (bundle : PolyBundle) (prog : Program)
@@ -511,9 +462,9 @@ def checkConstInst (T : Type) [Target T] (bundle : PolyBundle) (prog : Program)
       if ty' != ty then false else
       match tArgs.mapM (resolvePoly? T bundle env · true),
             cArgs.mapM (resolveConstInt? T bundle env),
-            trArgs.mapM (resolveTraitRef? T bundle env) with
-      | .ok rTys, .ok mConsts, .ok rTrs =>
-        let vtEnv : MonoEnv := { tyArgs := rTys, constArgs := mConsts, traitArgs := rTrs }
+            resolveTraitRefsWithParents? T bundle env trArgs with
+      | .ok rTys, .ok mConsts, .ok (rTrs, rTrParents) =>
+        let vtEnv : MonoEnv := { tyArgs := rTys, constArgs := mConsts, traitArgs := rTrs, traitArgParents := rTrParents }
         tbl.vtOfKey { globalId, env := vtEnv } == some vtName && (prog.vtables.get vtName).isSome
       | _, _, _ => false
     | _ => false
@@ -659,10 +610,7 @@ private theorem checkConstInst_int_sound (T : Type) [Target T]
   cases mv with
   | Constant k ty' =>
     cases k with
-    | Int v' =>
-      simp only [Bool.and_eq_true, Bool.not_eq_true', beq_iff_eq] at h
-      rcases h with ⟨⟨hpat, rfl⟩, rfl⟩
-      exact ConstInst.intPlain v it _ (isPatternedPrim_false_iff.mp hpat)
+    | Int v' => simp only [Bool.and_eq_true, Bool.not_eq_true', beq_iff_eq] at h; rcases h with ⟨⟨hpat, rfl⟩, rfl⟩; exact ConstInst.intPlain v it _ (isPatternedPrim_false_iff.mp hpat)
     | _ => cases h
   | UnOp uo opnd =>
     cases uo with
@@ -673,8 +621,7 @@ private theorem checkConstInst_int_sound (T : Type) [Target T]
             | Int v' => cases itTy with
               | Int innerTy' => cases ty with
                 | PatternedPrim baseTy pat =>
-                  simp only [Bool.and_eq_true, beq_iff_eq] at h
-                  rcases h with ⟨⟨⟨rfl, rfl⟩, rfl⟩, rfl⟩
+                  simp only [Bool.and_eq_true, beq_iff_eq] at h; rcases h with ⟨⟨⟨rfl, rfl⟩, rfl⟩, rfl⟩
                   exact ConstInst.intPatterned _ it _ _ (patternedInnerIntTy _) rfl
                 | _ => cases h
               | _ => cases h
@@ -697,17 +644,15 @@ private theorem checkConstInst_var_sound (T : Type) [Target T]
     cases mv with
     | Constant k t =>
       cases k with
-      | Bool b' => cases t with
-        | Bool => cases ty with
-          | Bool =>
-            cases hca : env.constArgs[vid]? with
-            | none => simp [hca] at h
-            | some n => simp only [hca, beq_iff_eq] at h; subst h; exact ConstInst.varBool vid n hca
+      | Bool b' =>
+        cases t with
+        | Bool =>
+          cases ty with
+          | Bool => (cases hca : env.constArgs[vid]? with | none => simp [hca] at h | some n => simp only [hca, beq_iff_eq] at h; subst h; exact ConstInst.varBool vid n hca)
           | _ => cases h
         | _ => cases h
       | Int n' =>
-        simp only [Bool.and_eq_true, Bool.not_eq_true', bne_iff_ne, ne_eq, beq_iff_eq] at h
-        rcases h with ⟨⟨⟨hpat, hne⟩, rfl⟩, hca⟩
+        simp only [Bool.and_eq_true, Bool.not_eq_true', bne_iff_ne, ne_eq, beq_iff_eq] at h; rcases h with ⟨⟨⟨hpat, hne⟩, rfl⟩, hca⟩
         exact ConstInst.varNonBool vid n' _ hne (isPatternedPrim_false_iff.mp hpat) hca
       | _ => cases h
     | UnOp uo opnd =>
@@ -721,10 +666,7 @@ private theorem checkConstInst_var_sound (T : Type) [Target T]
                   | PatternedPrim baseTy pat =>
                     cases hca : env.constArgs[vid]? with
                     | none => simp [hca] at h
-                    | some n =>
-                      simp only [hca, Bool.and_eq_true, beq_iff_eq] at h
-                      rcases h with ⟨⟨⟨rfl, rfl⟩, rfl⟩, rfl⟩
-                      exact ConstInst.varPatterned vid _ _ _ (patternedInnerIntTy _) rfl hca
+                    | some n => simp only [hca, Bool.and_eq_true, beq_iff_eq] at h; rcases h with ⟨⟨⟨rfl, rfl⟩, rfl⟩, rfl⟩; exact ConstInst.varPatterned vid _ _ _ (patternedInnerIntTy _) rfl hca
                   | _ => cases h
                 | _ => cases h
               | _ => cases h
@@ -741,69 +683,22 @@ theorem checkConstInst_sound (T : Type) [Target T]
       ConstInst T bundle prog tbl env c ty mv := by
   intro c ty mv h
   cases c with
-  | Bool b =>
-    dsimp only [checkConstInst] at h
-    cases mv with
-    | Constant k t => cases k with
-      | Bool b' => cases t with | Bool => simp only [beq_iff_eq] at h; subst h; exact ConstInst.bool b ty | _ => cases h
-      | _ => cases h
-    | _ => cases h
+  | Bool b => dsimp only [checkConstInst] at h; cases mv with | Constant k t => (cases k with | Bool b' => (cases t with | Bool => simp only [beq_iff_eq] at h; subst h; exact ConstInst.bool b ty | _ => cases h) | _ => cases h) | _ => cases h
   | Int v it => exact checkConstInst_int_sound T h
   | Var d vid => exact checkConstInst_var_sound T h
-  | SizeOf pty =>
-    dsimp only [checkConstInst] at h
-    cases mv with
-    | Constant k ty' => cases k with
-      | Int sz' => simp only [Bool.and_eq_true, beq_iff_eq] at h; rcases h with ⟨rfl, hres⟩; exact ConstInst.sizeOf pty sz' _ (except_beq_ok hres)
-      | _ => cases h
-    | _ => cases h
-  | AlignOf pty =>
-    dsimp only [checkConstInst] at h
-    cases mv with
-    | Constant k ty' => cases k with
-      | Int al' => simp only [Bool.and_eq_true, beq_iff_eq] at h; rcases h with ⟨rfl, hres⟩; exact ConstInst.alignOf pty al' _ (except_beq_ok hres)
-      | _ => cases h
-    | _ => cases h
-  | OffsetOf adtTy vIdx? fIdx =>
-    dsimp only [checkConstInst] at h
-    cases mv with
-    | Constant k ty' => cases k with
-      | Int off' => simp only [Bool.and_eq_true, beq_iff_eq] at h; rcases h with ⟨rfl, hres⟩; exact ConstInst.offsetOf adtTy vIdx? fIdx off' _ (except_beq_ok hres)
-      | _ => cases h
-    | _ => cases h
-  | FnPtr funId tArgs cArgs trArgs =>
-    dsimp only [checkConstInst] at h
-    cases mv with
-    | Constant k ty' => cases k with
-      | FnPointer fnName => simp only [Bool.and_eq_true, beq_iff_eq] at h; rcases h with ⟨rfl, hcal⟩; exact ConstInst.fnPtr funId tArgs cArgs trArgs _ fnName (checkCalleeInst_sound T hcal)
-      | _ => cases h
-    | _ => cases h
-  | TraitFnPtr tr mid tArgs cArgs trArgs selfTy? =>
-    dsimp only [checkConstInst] at h
-    cases mv with
-    | Constant k ty' => cases k with
-      | FnPointer fnName => simp only [Bool.and_eq_true, beq_iff_eq] at h; rcases h with ⟨rfl, hcal⟩; exact ConstInst.traitFnPtr tr mid tArgs cArgs trArgs selfTy? _ fnName (checkCalleeInst_sound T hcal)
-      | _ => cases h
-    | _ => cases h
-  | PtrNoProvenance addr =>
-    dsimp only [checkConstInst] at h
-    cases mv with
-    | Constant k ty' => cases k with
-      | PointerWithoutProvenance addr' => simp only [Bool.and_eq_true, beq_iff_eq] at h; rcases h with ⟨rfl, rfl⟩; exact ConstInst.ptrNoProv _ _
-      | _ => cases h
-    | _ => cases h
-  | GlobalRef declId tArgs cArgs =>
-    dsimp only [checkConstInst] at h
-    cases mv with
+  | SizeOf pty => dsimp only [checkConstInst] at h; cases mv with | Constant k ty' => (cases k with | Int sz' => simp only [Bool.and_eq_true, beq_iff_eq] at h; rcases h with ⟨rfl, hres⟩; exact ConstInst.sizeOf pty sz' _ (except_beq_ok hres) | _ => cases h) | _ => cases h
+  | AlignOf pty => dsimp only [checkConstInst] at h; cases mv with | Constant k ty' => (cases k with | Int al' => simp only [Bool.and_eq_true, beq_iff_eq] at h; rcases h with ⟨rfl, hres⟩; exact ConstInst.alignOf pty al' _ (except_beq_ok hres) | _ => cases h) | _ => cases h
+  | OffsetOf adtTy vIdx? fIdx => dsimp only [checkConstInst] at h; cases mv with | Constant k ty' => (cases k with | Int off' => simp only [Bool.and_eq_true, beq_iff_eq] at h; rcases h with ⟨rfl, hres⟩; exact ConstInst.offsetOf adtTy vIdx? fIdx off' _ (except_beq_ok hres) | _ => cases h) | _ => cases h
+  | FnPtr funId tArgs cArgs trArgs => dsimp only [checkConstInst] at h; cases mv with | Constant k ty' => (cases k with | FnPointer fnName => simp only [Bool.and_eq_true, beq_iff_eq] at h; rcases h with ⟨rfl, hcal⟩; exact ConstInst.fnPtr funId tArgs cArgs trArgs _ fnName (checkCalleeInst_sound T hcal) | _ => cases h) | _ => cases h
+  | TraitFnPtr tr mid tArgs cArgs trArgs selfTy? => dsimp only [checkConstInst] at h; cases mv with | Constant k ty' => (cases k with | FnPointer fnName => simp only [Bool.and_eq_true, beq_iff_eq] at h; rcases h with ⟨rfl, hcal⟩; exact ConstInst.traitFnPtr tr mid tArgs cArgs trArgs selfTy? _ fnName (checkCalleeInst_sound T hcal) | _ => cases h) | _ => cases h
+  | PtrNoProvenance addr => dsimp only [checkConstInst] at h; cases mv with | Constant k ty' => (cases k with | PointerWithoutProvenance addr' => simp only [Bool.and_eq_true, beq_iff_eq] at h; rcases h with ⟨rfl, rfl⟩; exact ConstInst.ptrNoProv _ _ | _ => cases h) | _ => cases h
+  | GlobalRef declId tArgs cArgs => dsimp only [checkConstInst] at h; cases mv with
     | Load pl => cases pl with
-      | Deref ptr ty' =>
-        cases hgp : asRawNoneGlobalPtr? ptr with
+      | Deref ptr ty' => cases hgp : asRawNoneGlobalPtr? ptr with
         | none => simp [hgp] at h
         | some gp =>
-          rcases gp with ⟨gName, off⟩
-          simp only [hgp, Bool.and_eq_true, beq_iff_eq] at h
-          rcases asRawNoneGlobalPtr?_some hgp with rfl
-          rcases h with ⟨⟨⟨⟨rfl, rfl⟩, hmk⟩, rfl⟩, hglob⟩
+          rcases gp with ⟨gName, off⟩; simp only [hgp, Bool.and_eq_true, beq_iff_eq] at h
+          rcases asRawNoneGlobalPtr?_some hgp with rfl; rcases h with ⟨⟨⟨⟨rfl, rfl⟩, hmk⟩, rfl⟩, hglob⟩
           exact ConstInst.globalRef declId tArgs cArgs _ ⟨mkName declId⟩ hmk hglob rfl
       | _ => cases h
     | _ => cases h
@@ -820,14 +715,15 @@ theorem checkConstInst_sound (T : Type) [Target T]
             cases hc : cArgs.mapM (resolveConstInt? T bundle env) with
             | error _ => simp [ht, hc] at h
             | ok mConsts =>
-              cases htr : trArgs.mapM (resolveTraitRef? T bundle env) with
+              cases htr : resolveTraitRefsWithParents? T bundle env trArgs with
               | error _ => simp [ht, hc, htr] at h
-              | ok rTrs =>
+              | ok pr =>
+                rcases pr with ⟨rTrs, rTrParents⟩
                 simp only [ht, hc, htr, Bool.and_eq_true, beq_iff_eq] at h
                 obtain ⟨vt, hprog⟩ := Option.isSome_iff_exists.mp h.2
                 exact ConstInst.vtablePtr globalId tid tArgs cArgs trArgs
-                  { tyArgs := rTys, constArgs := mConsts, traitArgs := rTrs } _ vtName vt
-                  ⟨rTys, mConsts, rTrs, ht, hc, htr, rfl⟩ h.1 hprog
+                  { tyArgs := rTys, constArgs := mConsts, traitArgs := rTrs, traitArgParents := rTrParents } _ vtName vt
+                  ⟨rTys, mConsts, rTrs, ht, hc, Or.inr ⟨rTrParents, htr⟩, rfl, rfl, rfl⟩ h.1 hprog
         · simp [bne_iff_ne.mpr hty] at h
       | _ => cases h
     | _ => cases h
@@ -2161,10 +2057,8 @@ theorem checkBlockInst_sound (T : Type) [Target T]
       kind_eq := hkind
     }
 
-/-- Kernel-decidable validator for `StandardFunInst T bundle prog tbl pf env mfn`. -/
-def checkStandardFunInst (T : Type) [Target T] (bundle : PolyBundle) (prog : Program)
-    (tbl : MonoTables) (pf : PolyFunction) (env : MonoEnv) (mfn : Function)
-    (cert : StandardFunInstCert) : Bool :=
+private def checkFunHeader (T : Type) [Target T] (bundle : PolyBundle)
+    (pf : PolyFunction) (env : MonoEnv) (mfn : Function) : Bool :=
   (mfn.args == pf.args.map (fun id => ⟨mkName id⟩)) &&
   (mfn.ret == ⟨mkName pf.ret⟩) &&
   (mfn.start == ⟨mkName pf.start⟩) &&
@@ -2173,7 +2067,33 @@ def checkStandardFunInst (T : Type) [Target T] (bundle : PolyBundle) (prog : Pro
   (pf.locals.all fun (lid, pty) =>
     match resolvePoly? T bundle env pty false with
     | .ok rty => mfn.locals.get ⟨mkName lid⟩ == some rty.ty
-    | .error _ => false) &&
+    | .error _ => false)
+
+private theorem checkFunHeader_sound (T : Type) [Target T]
+    {bundle : PolyBundle} {pf : PolyFunction} {env : MonoEnv} {mfn : Function}
+    (h : checkFunHeader T bundle pf env mfn = true) :
+    mfn.args = pf.args.map (fun id => ⟨mkName id⟩) ∧
+    mfn.ret = ⟨mkName pf.ret⟩ ∧
+    mfn.start = ⟨mkName pf.start⟩ ∧
+    mfn.calling_convention = pf.callingConvention ∧
+    mfn.implicit_writes = pf.implicitWrites ∧
+    ∀ lid pty, (lid, pty) ∈ pf.locals → ∃ rty,
+      resolvePoly? T bundle env pty false = .ok rty ∧ mfn.locals.get ⟨mkName lid⟩ = some rty.ty := by
+  unfold checkFunHeader at h
+  simp only [Bool.and_eq_true, beq_iff_eq, List.all_eq_true] at h
+  rcases h with ⟨⟨⟨⟨⟨h1, h2⟩, h3⟩, h4⟩, h5⟩, h6⟩
+  refine ⟨h1, h2, h3, h4, h5, fun lid pty hmem => ?_⟩
+  have hl := h6 (lid, pty) hmem
+  dsimp only at hl
+  cases hr : resolvePoly? T bundle env pty false with
+  | error _ => simp [hr] at hl
+  | ok rty => simp only [hr] at hl; exact ⟨rty, rfl, beq_iff_eq.mp hl⟩
+
+/-- Kernel-decidable validator for `StandardFunInst T bundle prog tbl pf env mfn`. -/
+def checkStandardFunInst (T : Type) [Target T] (bundle : PolyBundle) (prog : Program)
+    (tbl : MonoTables) (pf : PolyFunction) (env : MonoEnv) (mfn : Function)
+    (cert : StandardFunInstCert) : Bool :=
+  checkFunHeader T bundle pf env mfn &&
   (pf.blocks.all fun (bid, pbb) =>
     match mfn.blocks.get ⟨mkName bid⟩ with
     | some bb => checkBlockInst T bundle prog tbl env mfn.locals (cert.blockCert bid) pbb bb
@@ -2185,27 +2105,337 @@ theorem checkStandardFunInst_sound (T : Type) [Target T]
     (h : checkStandardFunInst T bundle prog tbl pf env mfn cert = true) :
     StandardFunInst T bundle prog tbl pf env mfn := by
   unfold checkStandardFunInst at h
-  simp only [Bool.and_eq_true, beq_iff_eq, List.all_eq_true] at h
-  rcases h with ⟨⟨⟨⟨⟨⟨hargs, hret⟩, hstart⟩, hcc⟩, hiw⟩, hlocs⟩, hblks⟩
-  refine {
-    args_eq := hargs
-    ret_eq := hret
-    start_eq := hstart
-    cc_eq := hcc
-    iw_eq := hiw
-    locals_ok := fun lid pty hmem => ?_
-    blocks_ok := fun bid pbb hmem => ?_
-  }
-  · have hl := hlocs (lid, pty) hmem
-    dsimp only at hl
-    cases hr : resolvePoly? T bundle env pty false with
-    | error _ => simp [hr] at hl
-    | ok rty => simp only [hr] at hl; exact ⟨rty, rfl, beq_iff_eq.mp hl⟩
-  · have hb := hblks (bid, pbb) hmem
-    dsimp only at hb
-    cases hget : mfn.blocks.get ⟨mkName bid⟩ with
-    | none => simp [hget] at hb
-    | some bb => simp only [hget] at hb; exact ⟨bb, rfl, checkBlockInst_sound T hb⟩
+  simp only [Bool.and_eq_true, List.all_eq_true] at h
+  rcases checkFunHeader_sound T h.1 with ⟨hargs, hret, hstart, hcc, hiw, hlocs⟩
+  have hblks := h.2
+  refine { args_eq := hargs, ret_eq := hret, start_eq := hstart, cc_eq := hcc, iw_eq := hiw,
+           locals_ok := hlocs, blocks_ok := fun bid pbb hmem => ?_ }
+  have hb := hblks (bid, pbb) hmem; dsimp only at hb
+  cases hget : mfn.blocks.get ⟨mkName bid⟩ with
+  | none => simp [hget] at hb
+  | some bb => simp only [hget] at hb; exact ⟨bb, rfl, checkBlockInst_sound T hb⟩
+
+def mkDropCleanupBlock (retLoc : LocalName) (placeDeads : List Nat) (target : Nat) (kind : BbKind) : BasicBlock :=
+  { statements := .StorageDead retLoc :: placeDeads.map (fun l => .StorageDead ⟨mkName l⟩)
+    terminator := .Goto ⟨mkName target⟩
+    kind := kind }
+
+private def checkDropCleanupBlock (mfn : Function) (bid : BbName) (retLoc : LocalName)
+    (placeDeads : List Nat) (target : Nat) (kind : BbKind) : Bool :=
+  match mfn.blocks.get bid with
+  | some blk =>
+    (blk.statements == (.StorageDead retLoc :: placeDeads.map (fun l => .StorageDead ⟨mkName l⟩))) &&
+    (blk.terminator == .Goto ⟨mkName target⟩) && (blk.kind == kind)
+  | none => false
+
+private theorem checkDropCleanupBlock_sound {mfn : Function} {bid : BbName} {retLoc : LocalName}
+    {placeDeads : List Nat} {target : Nat} {kind : BbKind}
+    (h : checkDropCleanupBlock mfn bid retLoc placeDeads target kind = true) :
+    mfn.blocks.get bid = some (mkDropCleanupBlock retLoc placeDeads target kind) := by
+  unfold checkDropCleanupBlock at h; unfold mkDropCleanupBlock
+  cases hget : mfn.blocks.get bid with
+  | none => simp [hget] at h
+  | some blk =>
+    simp only [hget, Bool.and_eq_true, beq_iff_eq] at h
+    cases blk; simp only at h; rw [h.1.1, h.1.2, h.2]
+
+def dropUnwindOk (pf : PolyFunction) (mfn : Function) (blkKind : BbKind)
+    (retLoc : LocalName) (placeDeads : List Nat) (unwindBlock : Option Nat) (uwBb? : Option BbName) : Prop :=
+  match unwindBlock, uwBb? with
+  | none, none => True
+  | some u, some uwBb => mfn.blocks.get uwBb = some (mkDropCleanupBlock retLoc placeDeads u (dropUnwindBbKind pf blkKind u))
+  | _, _ => False
+
+def isPolyDropTerm : PolyTerminator → Bool
+  | .Drop .. => true
+  | _ => false
+
+/-- `.Drop`-aware superset of `BlockInst` constraining synthetic `.StorageLive`/`.PlaceMention`/
+    `.StorageDead` statements and `afterBb` / `uwBb` blocks (`[P0-2]`, `[P1-1]`). -/
+inductive AstBlockInst (T : Type) [Target T] (bundle : PolyBundle) (prog : Program)
+    (tbl : MonoTables) (pf : PolyFunction) (env : MonoEnv) (mfn : Function)
+    (pbb : PolyBasicBlock) (bb : BasicBlock) : Prop where
+  | standard : isPolyDropTerm pbb.terminator = false →
+      BlockInst T bundle prog tbl env mfn.locals pbb bb →
+      AstBlockInst T bundle prog tbl pf env mfn pbb bb
+  | dropNoop (place : PolyPlaceExpr) (ty : PolyTyId) (callee : PolyCallee)
+      (nextBlock : Nat) (unwindBlock : Option Nat) (packAlign? : Option Nat)
+      (packedSub? : Option (PolyPlaceExpr × Nat × Nat)) (placeDeads : List Nat)
+      (stmtPrefix : List Statement) (mPlace : PlaceExpr) :
+      pbb.terminator = .Drop place ty callee nextBlock unwindBlock packAlign? packedSub? placeDeads →
+      (∃ resolvedCallee, resolveCalleeFull? T bundle env callee = .ok resolvedCallee ∧
+        dropCalleeNeedsDropTotal? T bundle env callee resolvedCallee = .ok false) →
+      PlaceInstCore T bundle prog tbl env true place mPlace →
+      StmtListInst T bundle prog tbl env mfn.locals pbb.statements stmtPrefix →
+      bb.statements = stmtPrefix ++ (.PlaceMention mPlace :: placeDeads.map (fun l => .StorageDead ⟨mkName l⟩)) →
+      bb.terminator = .Goto ⟨mkName nextBlock⟩ →
+      bb.kind = pbb.kind →
+      AstBlockInst T bundle prog tbl pf env mfn pbb bb
+  | dropCall (place : PolyPlaceExpr) (ty : PolyTyId) (callee : PolyCallee)
+      (nextBlock : Nat) (unwindBlock : Option Nat) (packAlign? : Option Nat)
+      (packedSub? : Option (PolyPlaceExpr × Nat × Nat)) (placeDeads : List Nat)
+      (fnName : FnName) (argPlace : PlaceExpr) (mk : PointerMetaKind)
+      (retLoc : LocalName) (afterBb : BbName) (uwBb? : Option BbName)
+      (stmtPrefix : List Statement) :
+      pbb.terminator = .Drop place ty callee nextBlock unwindBlock packAlign? packedSub? placeDeads →
+      (∃ resolvedCallee, resolveCalleeFull? T bundle env callee = .ok resolvedCallee ∧
+        dropCalleeNeedsDropTotal? T bundle env callee resolvedCallee = .ok true) →
+      dropNeedsStage? T bundle env ty packAlign? = .ok false →
+      CalleeInst T bundle prog tbl env callee (some fnName) →
+      PlaceInstCore T bundle prog tbl env true place argPlace →
+      resolveMetaKind? T bundle env ty = .ok mk →
+      StmtListInst T bundle prog tbl env mfn.locals pbb.statements stmtPrefix →
+      bb.statements = stmtPrefix ++ [.StorageLive retLoc] →
+      mfn.locals.get retLoc = some MiniRust.Poly.unitTy →
+      (∀ lid pty, (lid, pty) ∈ pf.locals → (⟨mkName lid⟩ : LocalName) ≠ retLoc) →
+      bb.terminator = .Call (.Constant (.FnPointer fnName) (.Ptr .FnPtr)) .Rust
+        [.ByValue (.AddrOf argPlace (.Raw mk))] (.Local retLoc) (some afterBb) uwBb? →
+      bb.kind = pbb.kind →
+      mfn.blocks.get afterBb = some (mkDropCleanupBlock retLoc placeDeads nextBlock pbb.kind) →
+      dropUnwindOk pf mfn pbb.kind retLoc placeDeads unwindBlock uwBb? →
+      AstBlockInst T bundle prog tbl pf env mfn pbb bb
+
+/-- `.Drop`-aware superset of `StandardFunInst` (`[P0-2]`, `[P1-1]`). -/
+structure AstFunInst (T : Type) [Target T] (bundle : PolyBundle) (prog : Program)
+    (tbl : MonoTables) (pf : PolyFunction) (env : MonoEnv) (fn : Function) : Prop where
+  args_eq   : fn.args = pf.args.map (fun id => ⟨mkName id⟩)
+  ret_eq    : fn.ret = ⟨mkName pf.ret⟩
+  start_eq  : fn.start = ⟨mkName pf.start⟩
+  cc_eq     : fn.calling_convention = pf.callingConvention
+  iw_eq     : fn.implicit_writes = pf.implicitWrites
+  locals_ok : ∀ (lid : Nat) (pty : PolyTyId), (lid, pty) ∈ pf.locals → ∃ rty,
+    resolvePoly? T bundle env pty false = .ok rty ∧ fn.locals.get ⟨mkName lid⟩ = some rty.ty
+  blocks_ok : ∀ (bid : Nat) (pbb : PolyBasicBlock), (bid, pbb) ∈ pf.blocks → ∃ bb,
+    fn.blocks.get ⟨mkName bid⟩ = some bb ∧ AstBlockInst T bundle prog tbl pf env fn pbb bb
+
+theorem Poly.BlockInst.toAstBlockInst {T : Type} [Target T] {bundle : PolyBundle} {prog : Program}
+    {tbl : MonoTables} {pf : PolyFunction} {env : MonoEnv} {mfn : Function}
+    {pbb : PolyBasicBlock} {bb : BasicBlock} (hno : isPolyDropTerm pbb.terminator = false)
+    (h : BlockInst T bundle prog tbl env mfn.locals pbb bb) :
+    AstBlockInst T bundle prog tbl pf env mfn pbb bb := AstBlockInst.standard hno h
+
+theorem Poly.StandardFunInst.toAstFunInst {T : Type} [Target T] {bundle : PolyBundle} {prog : Program}
+    {tbl : MonoTables} {pf : PolyFunction} {env : MonoEnv} {mfn : Function}
+    (hno : ∀ bid pbb, (bid, pbb) ∈ pf.blocks → isPolyDropTerm pbb.terminator = false)
+    (h : StandardFunInst T bundle prog tbl pf env mfn) : AstFunInst T bundle prog tbl pf env mfn :=
+  { args_eq := h.args_eq, ret_eq := h.ret_eq, start_eq := h.start_eq, cc_eq := h.cc_eq, iw_eq := h.iw_eq
+    locals_ok := h.locals_ok, blocks_ok := fun bid pbb hm =>
+      let ⟨bb, hget, hb⟩ := h.blocks_ok bid pbb hm; ⟨bb, hget, hb.toAstBlockInst (hno bid pbb hm)⟩ }
+
+theorem AstFunInst.toStandardFunInst_of_noDrop {T : Type} [Target T] {bundle : PolyBundle} {prog : Program}
+    {tbl : MonoTables} {pf : PolyFunction} {env : MonoEnv} {mfn : Function} (h : AstFunInst T bundle prog tbl pf env mfn)
+    (hno : ∀ bid pbb, (bid, pbb) ∈ pf.blocks → ∀ place ty callee nb uw pa ps pd,
+      pbb.terminator ≠ .Drop place ty callee nb uw pa ps pd) :
+    StandardFunInst T bundle prog tbl pf env mfn :=
+  { args_eq := h.args_eq, ret_eq := h.ret_eq, start_eq := h.start_eq, cc_eq := h.cc_eq, iw_eq := h.iw_eq
+    locals_ok := h.locals_ok
+    blocks_ok := fun bid pbb hm => let ⟨bb, hget, hb⟩ := h.blocks_ok bid pbb hm; ⟨bb, hget, match hb with
+      | .standard _ hblk => hblk
+      | .dropNoop _ _ _ _ _ _ _ _ _ _ ht .. => absurd ht (hno bid pbb hm _ _ _ _ _ _ _ _)
+      | .dropCall _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ ht .. => absurd ht (hno bid pbb hm _ _ _ _ _ _ _ _)⟩ }
+
+private def asDropCallTerm? : Terminator →
+    Option (FnName × PlaceExpr × PointerMetaKind × LocalName × BbName × Option BbName)
+  | .Call (.Constant (.FnPointer fnName) (.Ptr .FnPtr)) .Rust
+      [.ByValue (.AddrOf argPlace (.Raw mk))] (.Local retLoc) (some afterBb) uwBb? =>
+    some (fnName, argPlace, mk, retLoc, afterBb, uwBb?)
+  | _ => none
+
+private theorem asDropCallTerm?_some {t : Terminator} {fnName : FnName} {argPlace : PlaceExpr}
+    {mk : PointerMetaKind} {retLoc : LocalName} {afterBb : BbName} {uwBb? : Option BbName}
+    (h : asDropCallTerm? t = some (fnName, argPlace, mk, retLoc, afterBb, uwBb?)) :
+    t = .Call (.Constant (.FnPointer fnName) (.Ptr .FnPtr)) .Rust
+      [.ByValue (.AddrOf argPlace (.Raw mk))] (.Local retLoc) (some afterBb) uwBb? := by
+  cases t with
+  | Call fnVal cc args ret nextOpt uwBb? =>
+    cases fnVal with
+    | Constant k pt => cases k with
+      | FnPointer _ => cases pt with
+        | Ptr pty => cases pty with
+          | FnPtr => cases cc with
+            | Rust => cases args with
+              | cons a rest => cases rest with
+                | nil => cases a with
+                  | ByValue av => cases av with
+                    | AddrOf _ rpt => cases rpt with
+                      | Raw _ => cases ret with
+                        | Local _ => cases nextOpt with
+                          | some _ => simp only [asDropCallTerm?, Option.some.injEq, Prod.mk.injEq] at h; rcases h with ⟨rfl, rfl, rfl, rfl, rfl, rfl⟩; rfl
+                          | none => simp [asDropCallTerm?] at h
+                        | _ => simp [asDropCallTerm?] at h
+                      | _ => simp [asDropCallTerm?] at h
+                    | _ => simp [asDropCallTerm?] at h
+                  | _ => simp [asDropCallTerm?] at h
+                | _ => simp [asDropCallTerm?] at h
+              | _ => simp [asDropCallTerm?] at h
+            | _ => simp [asDropCallTerm?] at h
+          | _ => simp [asDropCallTerm?] at h
+        | _ => simp [asDropCallTerm?] at h
+      | _ => simp [asDropCallTerm?] at h
+    | _ => simp [asDropCallTerm?] at h
+  | _ => simp [asDropCallTerm?] at h
+
+/-- Check `AstBlockInst T bundle prog tbl pf env mfn pbb bb`. -/
+def checkAstBlockInst (T : Type) [Target T] (bundle : PolyBundle) (prog : Program)
+    (tbl : MonoTables) (pf : PolyFunction) (env : MonoEnv) (mfn : Function)
+    (bcert : BlockCert) (pbb : PolyBasicBlock) (bb : BasicBlock) : Bool :=
+  match pbb.terminator with
+  | .Drop place ty callee nextBlock unwindBlock packAlign? _ placeDeads =>
+    (bb.kind == pbb.kind) &&
+    let deadStmts := placeDeads.map (fun l => Statement.StorageDead ⟨mkName l⟩)
+    match resolveCalleeFull? T bundle env callee with
+    | .ok rc =>
+      match dropCalleeNeedsDropTotal? T bundle env callee rc with
+      | .ok false =>
+        (bb.terminator == .Goto ⟨mkName nextBlock⟩) &&
+        if bb.statements.length < deadStmts.length + 1 then false
+        else
+          let prefixLen := bb.statements.length - (deadStmts.length + 1)
+          match bb.statements.drop prefixLen with
+          | .PlaceMention mPlace :: actualDeads =>
+            (actualDeads == deadStmts) &&
+            match checkStmtListInst T bundle prog tbl env mfn.locals bcert.stmtList bcert.hints
+                pbb.statements (bb.statements.take prefixLen) with
+            | some hints' => (checkPlaceInstCore T bundle prog tbl env true hints' place mPlace).isSome
+            | none => false
+          | _ => false
+      | .ok true =>
+        (dropNeedsStage? T bundle env ty packAlign? == .ok false) &&
+        match asDropCallTerm? bb.terminator with
+        | some (fnName, argPlace, mk, retLoc, afterBb, uwBb?) =>
+          checkCalleeInst T bundle prog tbl env callee (some fnName) &&
+          (resolveMetaKind? T bundle env ty == .ok mk) &&
+          (mfn.locals.get retLoc == some MiniRust.Poly.unitTy) &&
+          (pf.locals.all fun (lid, _) => (⟨mkName lid⟩ : LocalName) != retLoc) &&
+          if bb.statements.length < 1 then false
+          else
+            let prefixLen := bb.statements.length - 1
+            (bb.statements.drop prefixLen == [.StorageLive retLoc]) &&
+            (match checkStmtListInst T bundle prog tbl env mfn.locals bcert.stmtList bcert.hints
+                pbb.statements (bb.statements.take prefixLen) with
+             | some hints' => (checkPlaceInstCore T bundle prog tbl env true hints' place argPlace).isSome
+             | none => false) &&
+            checkDropCleanupBlock mfn afterBb retLoc placeDeads nextBlock pbb.kind &&
+            (match unwindBlock, uwBb? with
+             | none, none => true
+             | some u, some uwBb => checkDropCleanupBlock mfn uwBb retLoc placeDeads u (dropUnwindBbKind pf pbb.kind u)
+             | _, _ => false)
+        | none => false
+      | .error _ => false
+    | .error _ => false
+  | _ => checkBlockInst T bundle prog tbl env mfn.locals bcert pbb bb
+
+private theorem checkAstBlockInst_drop_sound (T : Type) [Target T]
+    {bundle : PolyBundle} {prog : Program} {tbl : MonoTables} {pf : PolyFunction} {env : MonoEnv} {mfn : Function}
+    {bcert : BlockCert} {pbb : PolyBasicBlock} {bb : BasicBlock} {place : PolyPlaceExpr} {ty : PolyTyId}
+    {callee : PolyCallee} {nextBlock : Nat} {unwindBlock packAlign? : Option Nat}
+    {packedSub? : Option (PolyPlaceExpr × Nat × Nat)} {placeDeads : List Nat}
+    (hterm : pbb.terminator = .Drop place ty callee nextBlock unwindBlock packAlign? packedSub? placeDeads)
+    (h : checkAstBlockInst T bundle prog tbl pf env mfn bcert pbb bb = true) :
+    AstBlockInst T bundle prog tbl pf env mfn pbb bb := by
+  unfold checkAstBlockInst at h; rw [hterm] at h; dsimp only at h; simp only [Bool.and_eq_true] at h
+  rcases h with ⟨hkind, hrest⟩; have hkind' : bb.kind = pbb.kind := beq_iff_eq.mp hkind
+  cases hrc : resolveCalleeFull? T bundle env callee with
+  | error _ => simp [hrc] at hrest
+  | ok rc =>
+    simp only [hrc] at hrest
+    cases hnd : dropCalleeNeedsDropTotal? T bundle env callee rc with
+    | error _ => simp [hnd] at hrest
+    | ok b => cases b with
+      | false =>
+        simp only [hnd, List.length_map] at hrest
+        let deadStmts := placeDeads.map (fun l => Statement.StorageDead ⟨mkName l⟩)
+        by_cases hlen : bb.statements.length < placeDeads.length + 1
+        · simp only [hlen, ↓reduceIte, Bool.and_eq_true, Bool.false_eq_true, and_false] at hrest
+        · simp only [hlen, ↓reduceIte, Bool.and_eq_true, beq_iff_eq] at hrest
+          rcases hrest with ⟨hgoto, hdrop⟩
+          let prefixLen := bb.statements.length - (placeDeads.length + 1)
+          cases htail : bb.statements.drop prefixLen with
+          | nil => simp [prefixLen, htail] at hdrop
+          | cons hd tl => cases hd with
+            | PlaceMention mPlace =>
+              simp only [prefixLen] at htail; simp only [htail, Bool.and_eq_true, beq_iff_eq] at hdrop
+              rcases hdrop with ⟨htl, hst⟩
+              cases hss : checkStmtListInst T bundle prog tbl env mfn.locals bcert.stmtList bcert.hints pbb.statements (bb.statements.take prefixLen) with
+              | none => simp [prefixLen, hss] at hst
+              | some _ =>
+                simp only [prefixLen, hss] at hst; obtain ⟨_, hp⟩ := Option.isSome_iff_exists.mp hst
+                have hstmts : bb.statements = bb.statements.take prefixLen ++ (.PlaceMention mPlace :: deadStmts) := by
+                  dsimp only [deadStmts]; rw [← htl, ← htail]; exact (List.take_append_drop prefixLen bb.statements).symm
+                exact AstBlockInst.dropNoop place ty callee nextBlock unwindBlock packAlign? packedSub? placeDeads
+                  (bb.statements.take prefixLen) mPlace hterm ⟨rc, hrc, hnd⟩
+                  (checkPlaceInstCore_sound T hp) (checkStmtListInst_sound T hss) hstmts hgoto hkind'
+            | _ => simp [prefixLen, htail] at hdrop
+      | true =>
+        simp only [hnd] at hrest
+        cases hdc : asDropCallTerm? bb.terminator with
+        | none => simp [hdc] at hrest
+        | some dc =>
+          rcases dc with ⟨fnName, argPlace, mk, retLoc, afterBb, uwBb?⟩
+          simp only [hdc, Bool.and_eq_true] at hrest
+          rcases hrest with ⟨hns, ⟨⟨⟨⟨hcal, hmk⟩, hrloc⟩, hfresh⟩, hbody⟩⟩
+          by_cases hlen : bb.statements.length < 1
+          · simp [hlen] at hbody
+          · simp only [hlen, ↓reduceIte, Bool.and_eq_true] at hbody
+            rcases hbody with ⟨⟨⟨hdrop, hss⟩, hafter⟩, huw⟩
+            let prefixLen := bb.statements.length - 1
+            have hstmts : bb.statements = bb.statements.take prefixLen ++ [.StorageLive retLoc] := by
+              rw [← beq_iff_eq.mp hdrop]; exact (List.take_append_drop prefixLen bb.statements).symm
+            cases hsl : checkStmtListInst T bundle prog tbl env mfn.locals bcert.stmtList bcert.hints pbb.statements (bb.statements.take prefixLen) with
+            | none => simp [prefixLen, hsl] at hss
+            | some _ =>
+              simp only [prefixLen, hsl] at hss; obtain ⟨_, hp⟩ := Option.isSome_iff_exists.mp hss
+              have huw' : dropUnwindOk pf mfn pbb.kind retLoc placeDeads unwindBlock uwBb? := by
+                unfold dropUnwindOk; cases unwindBlock with
+                | none => cases uwBb? with | none => trivial | some _ => simp at huw
+                | some _ => cases uwBb? with | none => simp at huw | some _ => exact checkDropCleanupBlock_sound huw
+              have hfresh' : ∀ lid pty, (lid, pty) ∈ pf.locals → (⟨mkName lid⟩ : LocalName) ≠ retLoc :=
+                fun lid pty hm => bne_iff_ne.mp (List.all_eq_true.mp hfresh (lid, pty) hm)
+              exact AstBlockInst.dropCall place ty callee nextBlock unwindBlock packAlign? packedSub? placeDeads
+                fnName argPlace mk retLoc afterBb uwBb? (bb.statements.take prefixLen) hterm ⟨rc, hrc, hnd⟩
+                (except_beq_ok hns) (checkCalleeInst_sound T hcal) (checkPlaceInstCore_sound T hp) (except_beq_ok hmk)
+                (checkStmtListInst_sound T hsl) hstmts (beq_iff_eq.mp hrloc) hfresh'
+                (asDropCallTerm?_some hdc) hkind' (checkDropCleanupBlock_sound hafter) huw'
+
+theorem checkAstBlockInst_sound (T : Type) [Target T]
+    {bundle : PolyBundle} {prog : Program} {tbl : MonoTables}
+    {pf : PolyFunction} {env : MonoEnv} {mfn : Function} {bcert : BlockCert}
+    {pbb : PolyBasicBlock} {bb : BasicBlock}
+    (h : checkAstBlockInst T bundle prog tbl pf env mfn bcert pbb bb = true) :
+    AstBlockInst T bundle prog tbl pf env mfn pbb bb := by
+  cases ht : pbb.terminator with
+  | Drop place ty callee nextBlock unwindBlock packAlign? packedSub? placeDeads =>
+    exact checkAstBlockInst_drop_sound T ht h
+  | Goto _ | Switch _ _ _ | Unreachable | Intrinsic _ _ _ _ | Call _ _ _ _ _ _
+  | CallIndirect _ _ _ _ _ _ | Return | StartUnwind _ _ | StopUnwind _ | ResumeUnwind =>
+    unfold checkAstBlockInst at h; rw [ht] at h
+    exact AstBlockInst.standard (by rw [ht]; rfl) (checkBlockInst_sound T h)
+
+/-- Kernel-decidable `.Drop`-aware validator for `AstFunInst` (`[P0-2]`, `[P1-1]`). -/
+def checkAstFunInst (T : Type) [Target T] (bundle : PolyBundle) (prog : Program)
+    (tbl : MonoTables) (pf : PolyFunction) (env : MonoEnv) (mfn : Function)
+    (cert : StandardFunInstCert) : Bool :=
+  checkFunHeader T bundle pf env mfn &&
+  (pf.blocks.all fun (bid, pbb) =>
+    match mfn.blocks.get ⟨mkName bid⟩ with
+    | some bb => checkAstBlockInst T bundle prog tbl pf env mfn (cert.blockCert bid) pbb bb
+    | none => false)
+
+theorem checkAstFunInst_sound (T : Type) [Target T]
+    {bundle : PolyBundle} {prog : Program} {tbl : MonoTables}
+    {pf : PolyFunction} {env : MonoEnv} {mfn : Function} {cert : StandardFunInstCert}
+    (h : checkAstFunInst T bundle prog tbl pf env mfn cert = true) :
+    AstFunInst T bundle prog tbl pf env mfn := by
+  unfold checkAstFunInst at h
+  simp only [Bool.and_eq_true, List.all_eq_true] at h
+  rcases checkFunHeader_sound T h.1 with ⟨hargs, hret, hstart, hcc, hiw, hlocs⟩
+  have hblks := h.2
+  refine { args_eq := hargs, ret_eq := hret, start_eq := hstart, cc_eq := hcc, iw_eq := hiw,
+           locals_ok := hlocs, blocks_ok := fun bid pbb hmem => ?_ }
+  have hb := hblks (bid, pbb) hmem; dsimp only at hb
+  cases hget : mfn.blocks.get ⟨mkName bid⟩ with
+  | none => simp [hget] at hb
+  | some bb => simp only [hget] at hb; exact ⟨bb, rfl, checkAstBlockInst_sound T hb⟩
 
 end Checkers
 
@@ -2213,205 +2443,508 @@ end Checkers
 
 section Synthesizers
 
-private def polyPlaceShapeMatches : PolyPlaceExpr → PlaceExpr → Bool
-  | .Local id, .Local mId => mId == ⟨mkName id⟩
-  | .Global declId _ _, .Deref (.Constant (.GlobalPointer { name := gName, offset := off }) (.Ptr (.Raw .None))) _ =>
-    off == Size.ZERO && gName == ⟨mkName declId⟩
-  | .Global declId _ _,
-      .Deref (.BinOp (.ConstructWidePointer _)
-        (.Constant (.GlobalPointer { name := gName, offset := off }) (.Ptr (.Raw .None))) _) _ =>
-    off == Size.ZERO && gName == ⟨mkName declId⟩
-  | .Deref _ _, .Deref _ _ => true
-  | .Field root field, .Field mRoot mField =>
-    mField == Int.ofNat field && polyPlaceShapeMatches root mRoot
-  | .Index root _, .Index mRoot _ => polyPlaceShapeMatches root mRoot
-  | .Downcast root _ _, .Downcast mRoot _ => polyPlaceShapeMatches root mRoot
+private def traitConstGlobal? (T : Type) [Target T] (bundle : PolyBundle) (env : MonoEnv)
+    (trId : TraitRefId) (cid : Nat) : Option (List ResolvedTy × PolyGlobalDecl) := do
+  let .Impl implId implTys _ _ ← (resolveTraitRef? T bundle env trId).toOption | none
+  let timpl ← (findTraitImpl? bundle implId).toOption
+  let gref ← timpl.consts.find? (fun p => p.1 == cid)
+  let g ← bundle.globals.find? (·.id == gref.2.declId)
+  return (implTys, g)
+
+private def polyConstShapeMatches (T : Type) [Target T] (bundle : PolyBundle) (env : MonoEnv)
+    (c : PolyConst) (mv : ValueExpr) : Bool :=
+  match c, mv with
+  | .Bool b, .Constant (.Bool b') .Bool => b == b'
+  | .Int v _, .Constant (.Int v') _ | .Int v _, .UnOp (.Cast (.Transmute (.PatternedPrim _ _))) (.Constant (.Int v') (.Int _)) => v == v'
+  | .Var 0 vid, .Constant (.Bool b') .Bool => env.constArgs[vid]?.map (· != 0) == some b'
+  | .Var 0 vid, .Constant (.Int n') _ | .Var 0 vid, .UnOp (.Cast (.Transmute (.PatternedPrim _ _))) (.Constant (.Int n') (.Int _)) => env.constArgs[vid]? == some n'
+  | .SizeOf pty, .Constant (.Int sz') _ => resolveConstInt? T bundle env (.SizeOf pty) == .ok sz'
+  | .AlignOf pty, .Constant (.Int al') _ => resolveConstInt? T bundle env (.AlignOf pty) == .ok al'
+  | .OffsetOf a v f, .Constant (.Int off') _ => resolveConstInt? T bundle env (.OffsetOf a v f) == .ok off'
+  | .PtrNoProvenance addr, .Constant (.PointerWithoutProvenance addr') _ => addr == addr'
+  | .FnPtr .., .Constant (.FnPointer _) _ | .TraitFnPtr .., .Constant (.FnPointer _) _
+  | .VTablePtr .., .Constant (.VTablePointer _) _ | .TraitVTablePtr .., .Constant (.VTablePointer _) _ => true
+  | .GlobalRef declId _ _, .Load (.Deref ptr _) =>
+    match asRawNoneGlobalPtr? ptr with | some (gName, off) => off == Size.ZERO && gName == ⟨mkName declId⟩ | none => false
+  | .TraitConst trId cid, .Constant (.Bool b') .Bool =>
+    match traitConstGlobal? T bundle env trId cid with
+    | some (implTys, g) => (g.bytes == none) && !g.isLocal && g.isStdSizedTypeProp && (evalSizedTypePropInt? T g.name implTys .Bool).map (· != 0) == some b'
+    | none => false
+  | .TraitConst trId cid, .Constant (.Int n') ty' =>
+    match traitConstGlobal? T bundle env trId cid with
+    | some (implTys, g) => (g.bytes == none) && !g.isLocal && g.isStdSizedTypeProp && evalSizedTypePropInt? T g.name implTys ty' == some n'
+    | none => false
+  | .TraitConst trId cid, .Load (.Deref ptr _) =>
+    match asRawNoneGlobalPtr? ptr, traitConstGlobal? T bundle env trId cid with
+    | some (gName, off), some (_, g) => off == Size.ZERO && gName == ⟨mkName g.id⟩
+    | _, _ => false
   | _, _ => false
 
-private def polyStmtShapeMatches : PolyStatement → Statement → Bool
-  | .Assign d _, .Assign md _ => polyPlaceShapeMatches d md
-  | .PlaceMention p, .PlaceMention mp => polyPlaceShapeMatches p mp
-  | .SetDiscriminant d _ _, .SetDiscriminant md _ => polyPlaceShapeMatches d md
-  | .Validate p fe, .Validate mp fe' => fe == fe' && polyPlaceShapeMatches p mp
-  | .Deinit p, .Deinit mp => polyPlaceShapeMatches p mp
-  | .StorageLive l, .StorageLive ml => ml == ⟨mkName l⟩
-  | .StorageDead l, .StorageDead ml => ml == ⟨mkName l⟩
+private def polyUnOpShapeMatches (op : PolyUnOp) (mv : ValueExpr) : Bool :=
+  match op, mv with
+  | .Int iop, .UnOp (.Int miop) _ => iop == miop
+  | .BoolNot, .BinOp (.Rel .Eq) _ (.Constant (.Bool false) .Bool) => true
+  | .Cast (.IntToInt it), .UnOp (.Cast (.IntToInt mit)) _ => it == mit
+  | .Cast (.Transmute _), .UnOp (.Cast (.Transmute _)) _
+  | .Cast (.RawPtrCast _ _), .UnOp .GetThinPointer _ | .Cast (.RawPtrCast _ _), .UnOp (.Cast (.Transmute _)) _
+  | .GetThinPointer, .UnOp .GetThinPointer _ | .GetMetadata, .UnOp .GetMetadata _
+  | .GetUserMetadata _, .UnOp (.Cast (.Transmute _)) (.UnOp .GetMetadata _) | .GetUserMetadata _, .UnOp .GetMetadata _
+  | .ComputeSize _, .UnOp (.ComputeSize _) _ | .ComputeAlign _, .UnOp (.ComputeAlign _) _ => true
+  | .VTableMethodLookup mid, .UnOp (.VTableMethodLookup mmid) _ => mmid == ⟨mkName mid⟩
   | _, _ => false
 
-private def polyStmtsShapeMatches (fnLocals : SpecMap LocalName Ty) :
-    List PolyStatement → List Statement → Bool
+private def polyBinOpShapeMatches (op : PolyBinOp) (mv : ValueExpr) : Bool :=
+  match op, mv with
+  | .Int iop, .BinOp (.Int miop) _ _ => iop == miop
+  | .IntWithOverflow iop, .BinOp (.IntWithOverflow miop) _ _ => iop == miop
+  | .BoolXor, .BinOp (.Rel .Ne) _ _ | .BoolBitAnd, .UnOp (.Cast (.Transmute .Bool)) (.BinOp (.Int .BitAnd) _ _)
+  | .BoolBitOr, .UnOp (.Cast (.Transmute .Bool)) (.BinOp (.Int .BitOr) _ _) | .ConstructWidePointer _ _, .BinOp (.ConstructWidePointer _) _ _ => true
+  | .Rel rop, .BinOp (.Rel mrop) _ _ => rop == mrop
+  | .PtrOffset ib, .BinOp (.PtrOffset mib) _ _ => ib == mib
+  | .PtrOffsetFrom ib nn, .BinOp (.PtrOffsetFrom mib mnn) _ _ => ib == mib && nn == mnn
+  | _, _ => false
+
+mutual
+  private def polyPlaceShapeMatches (T : Type) [Target T] (bundle : PolyBundle) (env : MonoEnv)
+      (p : PolyPlaceExpr) (mp : PlaceExpr) : Bool :=
+    match p, mp with
+    | .Local id, .Local mId => mId == ⟨mkName id⟩
+    | .Global declId _ _, .Deref (.Constant (.GlobalPointer { name := gName, offset := off }) (.Ptr (.Raw .None))) _ => off == Size.ZERO && gName == ⟨mkName declId⟩
+    | .Global declId _ _, .Deref (.BinOp (.ConstructWidePointer _) (.Constant (.GlobalPointer { name := gName, offset := off }) (.Ptr (.Raw .None))) _) _ => off == Size.ZERO && gName == ⟨mkName declId⟩
+    | .Deref op _, .Deref mOp _ => polyValueShapeMatches T bundle env op mOp
+    | .Field root f, .Field mRoot mf => mf == Int.ofNat f && polyPlaceShapeMatches T bundle env root mRoot
+    | .Index root idx, .Index mRoot mIdx => polyPlaceShapeMatches T bundle env root mRoot && polyValueShapeMatches T bundle env idx mIdx
+    | .Downcast root adtId vIdx, .Downcast mRoot disc => variantDiscriminant? bundle adtId vIdx == .ok disc && polyPlaceShapeMatches T bundle env root mRoot
+    | _, _ => false
+  termination_by sizeOf p
+
+  private def polyValueListShapeMatches (T : Type) [Target T] (bundle : PolyBundle) (env : MonoEnv)
+      (vs : List PolyValueExpr) (mvs : List ValueExpr) : Bool :=
+    match vs, mvs with
+    | [], [] => true
+    | v :: vs', mv :: mvs' => polyValueShapeMatches T bundle env v mv && polyValueListShapeMatches T bundle env vs' mvs'
+    | _, _ => false
+  termination_by sizeOf vs
+
+  private def polyValueShapeMatches (T : Type) [Target T] (bundle : PolyBundle) (env : MonoEnv)
+      (v : PolyValueExpr) (mv : ValueExpr) : Bool :=
+    match v with
+    | .Constant c _ => match c, mv with
+      | .Int disc _, .Variant disc' (.Tuple [] _) (.Enum ..) => disc == disc'
+      | .Var 0 vid, .Variant disc (.Tuple [] _) (.Enum ..) => env.constArgs[vid]? == some disc
+      | .Int _ _, .Tuple [] (.Tuple [] _ _) | .Var _ _, .Tuple [] (.Tuple [] _ _) => true
+      | _, _ => polyConstShapeMatches T bundle env c mv
+    | .Tuple elems _ => match mv with | .Tuple mElems _ => polyValueListShapeMatches T bundle env elems mElems | _ => false
+    | .Repeat val count _ => match mv, resolveConstInt? T bundle env count with
+      | .Tuple mElems _, .ok n => if n < 0 then false else if n == 0 then mElems.isEmpty else match mElems with | mVal :: _ => mElems.length == n.toNat && polyValueShapeMatches T bundle env val mVal | [] => false
+      | _, _ => false
+    | .Union field expr _ => match mv with | .Union mf mExpr _ => mf == Int.ofNat field && polyValueShapeMatches T bundle env expr mExpr | _ => false
+    | .Variant adtId vIdx data _ => match mv with
+      | .Variant disc mData _ =>
+        if variantDiscriminant? bundle adtId vIdx != .ok disc then false
+        else match hdt : polyValAsTuple? data with
+          | some (elems, _) => match mData with
+            | .Tuple mElems _ => have : sizeOf elems < sizeOf data := polyValAsTuple?_sizeOf hdt; polyValueListShapeMatches T bundle env elems mElems
+            | _ => false
+          | none => polyValueShapeMatches T bundle env data mData
+      | _ => false
+    | .GetDiscriminant place placeTy? => match mv with
+      | .GetDiscriminant mPlace => polyPlaceShapeMatches T bundle env place mPlace
+      | .Constant (.Int 0) (.Int { signed := .Unsigned, size := ⟨1⟩ }) => placeTy?.isSome | _ => false
+    | .Load place => match mv with | .Load mp => polyPlaceShapeMatches T bundle env place mp | _ => false
+    | .AddrOf target _ => match mv with | .AddrOf mt _ => polyPlaceShapeMatches T bundle env target mt | _ => false
+    | .UnOp op operand => polyUnOpShapeMatches op mv && match extractUnOpOperand? op mv with | some mOp => polyValueShapeMatches T bundle env operand mOp | none => false
+    | .BinOp op left right => polyBinOpShapeMatches op mv && match extractBinOpOperands? T bundle env op mv with | some (mL, mR) => polyValueShapeMatches T bundle env left mL && polyValueShapeMatches T bundle env right mR | none => false
+    | .SizeOf pty => match mv with | .Constant (.Int sz) (.Int it) => it == IntType.usizeTy T && resolveConstInt? T bundle env (.SizeOf pty) == .ok sz | _ => false
+    | .AlignOf pty => match mv with | .Constant (.Int al) (.Int it) => it == IntType.usizeTy T && resolveConstInt? T bundle env (.AlignOf pty) == .ok al | _ => false
+  termination_by sizeOf v
+end
+
+private def polyArgListShapeMatches (T : Type) [Target T] (bundle : PolyBundle) (env : MonoEnv) :
+    List PolyArgumentExpr → List ArgumentExpr → Bool
+  | [], [] => true
+  | .ByValue v :: as', .ByValue mv :: mas' => polyValueShapeMatches T bundle env v mv && polyArgListShapeMatches T bundle env as' mas'
+  | .InPlace p :: as', .InPlace mp :: mas' => polyPlaceShapeMatches T bundle env p mp && polyArgListShapeMatches T bundle env as' mas'
+  | _, _ => false
+
+private def polyStmtShapeMatches (T : Type) [Target T] (bundle : PolyBundle) (env : MonoEnv) : PolyStatement → Statement → Bool
+  | .Assign d src, .Assign md mSrc => polyPlaceShapeMatches T bundle env d md && polyValueShapeMatches T bundle env src mSrc
+  | .PlaceMention p, .PlaceMention mp | .Deinit p, .Deinit mp => polyPlaceShapeMatches T bundle env p mp
+  | .Validate p fe, .Validate mp fe' => fe == fe' && polyPlaceShapeMatches T bundle env p mp
+  | .SetDiscriminant d adtId vIdx, .SetDiscriminant md disc => variantDiscriminant? bundle adtId vIdx == .ok disc && polyPlaceShapeMatches T bundle env d md
+  | .StorageLive l, .StorageLive ml | .StorageDead l, .StorageDead ml => ml == ⟨mkName l⟩
+  | _, _ => false
+
+private def polyStmtsShapeMatches (T : Type) [Target T] (bundle : PolyBundle) (env : MonoEnv)
+    (fnLocals : SpecMap LocalName Ty) : List PolyStatement → List Statement → Bool
   | [], [] => true
   | .Validate (.Local lid) false :: ss, mss =>
     if canSkipValidate fnLocals lid then
       match mss with
       | .Validate (.Local mLid) false :: mss' =>
-        if mLid == ⟨mkName lid⟩ then polyStmtsShapeMatches fnLocals ss mss'
-        else polyStmtsShapeMatches fnLocals ss mss
-      | _ => polyStmtsShapeMatches fnLocals ss mss
-    else
-      match mss with
-      | .Validate (.Local mLid) false :: mss' =>
-        mLid == ⟨mkName lid⟩ && polyStmtsShapeMatches fnLocals ss mss'
+        if mLid == ⟨mkName lid⟩ then polyStmtsShapeMatches T bundle env fnLocals ss mss'
+        else polyStmtsShapeMatches T bundle env fnLocals ss mss
+      | _ => polyStmtsShapeMatches T bundle env fnLocals ss mss
+    else match mss with
+      | .Validate (.Local mLid) false :: mss' => mLid == ⟨mkName lid⟩ && polyStmtsShapeMatches T bundle env fnLocals ss mss'
       | _ => false
-  | s :: ss, ms :: mss' =>
-    polyStmtShapeMatches s ms && polyStmtsShapeMatches fnLocals ss mss'
+  | s :: ss, ms :: mss' => polyStmtShapeMatches T bundle env s ms && polyStmtsShapeMatches T bundle env fnLocals ss mss'
   | _, _ => false
 
-private def polyTermShapeMatches : PolyTerminator → Terminator → Bool
-  | .Goto bid, .Goto mBid => mBid == ⟨mkName bid⟩
-  | .Switch _ cases fb, .Switch _ cmap mFb =>
-    let expectedCmap := cases.foldl (fun m (k, bid) => (m.insert k ⟨mkName bid⟩).2) SpecMap.empty
-    mFb == ⟨mkName fb⟩ && cmap == expectedCmap
-  | .Unreachable, .Unreachable => true
+private def polyTermShapeMatches (T : Type) [Target T] (bundle : PolyBundle) (env : MonoEnv) : PolyTerminator → Terminator → Bool
+  | .Goto bid, .Goto mBid | .StopUnwind bid, .StopUnwind mBid => mBid == ⟨mkName bid⟩
+  | .Switch val cases fb, .Switch mVal cmap mFb =>
+    mFb == ⟨mkName fb⟩ && cmap == cases.foldl (fun m (k, bid) => (m.insert k ⟨mkName bid⟩).2) SpecMap.empty && polyValueShapeMatches T bundle env val mVal
+  | .Unreachable, .Unreachable | .Return, .Return | .ResumeUnwind, .ResumeUnwind => true
   | .Intrinsic intr args ret nextOpt, .Intrinsic mIntr mArgs mRet mNextOpt =>
-    mIntr == intr.toMini && mArgs.length == args.length &&
-    polyPlaceShapeMatches ret mRet && mNextOpt == nextOpt.map (fun b => ⟨mkName b⟩)
+    mIntr == intr.toMini && polyValueListShapeMatches T bundle env args mArgs && polyPlaceShapeMatches T bundle env ret mRet && mNextOpt == nextOpt.map (fun b => ⟨mkName b⟩)
   | .Call _ _ _ _ (some nb) _, .Goto mNb => mNb == ⟨mkName nb⟩
   | .Call _ _ _ _ none _, .Unreachable => true
-  | .Call _ cc args ret nextOpt unwindOpt, .Call _ cc' mArgs mRet mNextOpt mUwOpt =>
-    cc' == cc && mArgs.length == args.length &&
-    polyPlaceShapeMatches ret mRet &&
-    mNextOpt == nextOpt.map (fun b => ⟨mkName b⟩) &&
-    mUwOpt == unwindOpt.map (fun b => ⟨mkName b⟩)
-  | .Drop _ _ _ nb _ _ _ _, .Goto mNb => mNb == ⟨mkName nb⟩
-  | .Drop _ _ _ _ _ _ _ _, .Call _ .Rust [_] (.Local _) (some _) _ => true
-  | .CallIndirect _ cc args ret nextOpt unwindOpt, .Call _ cc' mArgs mRet mNextOpt mUwOpt =>
-    cc' == cc && mArgs.length == args.length &&
-    polyPlaceShapeMatches ret mRet &&
-    mNextOpt == nextOpt.map (fun b => ⟨mkName b⟩) &&
-    mUwOpt == unwindOpt.map (fun b => ⟨mkName b⟩)
-  | .Return, .Return => true
-  | .StartUnwind _ ub, .StartUnwind _ mUb => mUb == ⟨mkName ub⟩
-  | .StopUnwind nb, .StopUnwind mNb => mNb == ⟨mkName nb⟩
-  | .ResumeUnwind, .ResumeUnwind => true
+  | .Call _ cc args ret nextOpt uwOpt, .Call _ cc' mArgs mRet mNextOpt mUwOpt =>
+    cc' == cc && polyArgListShapeMatches T bundle env args mArgs && polyPlaceShapeMatches T bundle env ret mRet &&
+    mNextOpt == nextOpt.map (fun b => ⟨mkName b⟩) && mUwOpt == uwOpt.map (fun b => ⟨mkName b⟩)
+  | .CallIndirect fnVal cc args ret nextOpt uwOpt, .Call mFnVal cc' mArgs mRet mNextOpt mUwOpt =>
+    cc' == cc && polyValueShapeMatches T bundle env fnVal mFnVal && polyArgListShapeMatches T bundle env args mArgs &&
+    polyPlaceShapeMatches T bundle env ret mRet && mNextOpt == nextOpt.map (fun b => ⟨mkName b⟩) && mUwOpt == uwOpt.map (fun b => ⟨mkName b⟩)
+  | .StartUnwind pay ub, .StartUnwind mPay mUb => mUb == ⟨mkName ub⟩ && polyValueShapeMatches T bundle env pay mPay
   | _, _ => false
 
-private def polyFunMatchesMonoFn (T : Type) [Target T] (bundle : PolyBundle) (env : MonoEnv)
-    (pf : PolyFunction) (mfn : Function) : Bool :=
-  (mfn.args == pf.args.map (fun id => ⟨mkName id⟩)) &&
-  (mfn.ret == ⟨mkName pf.ret⟩) &&
-  (mfn.calling_convention == pf.callingConvention) &&
-  (mfn.implicit_writes == pf.implicitWrites) &&
-  (pf.locals.all fun (lid, _) => (mfn.locals.get ⟨mkName lid⟩).isSome) &&
-  (pf.locals.all fun (lid, pty) =>
-    match resolvePoly? T bundle env pty false with
-    | .ok rty => mfn.locals.get ⟨mkName lid⟩ == some rty.ty
-    | .error _ => false) &&
+private def polyBlockMatchesMonoBlock (T : Type) [Target T] (bundle : PolyBundle) (env : MonoEnv)
+    (mfn : Function) (pbb : PolyBasicBlock) (bb : BasicBlock) : Bool :=
+  (bb.kind == pbb.kind) &&
+  match pbb.terminator with
+  | .Drop place _ _ nextBlock unwindBlock _ _ placeDeads =>
+    let deadStmts := placeDeads.map (fun l => Statement.StorageDead ⟨mkName l⟩)
+    match bb.terminator with
+    | .Goto mNb =>
+      (mNb == ⟨mkName nextBlock⟩) &&
+      if bb.statements.length < placeDeads.length + 1 then false
+      else let prefixLen := bb.statements.length - (placeDeads.length + 1)
+        match bb.statements.drop prefixLen with
+        | .PlaceMention mPlace :: actualDeads =>
+          (actualDeads == deadStmts) && polyPlaceShapeMatches T bundle env place mPlace &&
+          polyStmtsShapeMatches T bundle env mfn.locals pbb.statements (bb.statements.take prefixLen)
+        | _ => false
+    | .Call _ _ _ _ .. =>
+      match asDropCallTerm? bb.terminator with
+      | some (_, argPlace, _, retLoc, afterBb, uwBb?) =>
+        if bb.statements.length < 1 then false
+        else let prefixLen := bb.statements.length - 1
+          (bb.statements.drop prefixLen == [.StorageLive retLoc]) && (mfn.locals.get retLoc == some MiniRust.Poly.unitTy) &&
+          polyPlaceShapeMatches T bundle env place argPlace &&
+          polyStmtsShapeMatches T bundle env mfn.locals pbb.statements (bb.statements.take prefixLen) &&
+          checkDropCleanupBlock mfn afterBb retLoc placeDeads nextBlock pbb.kind && (unwindBlock.isSome == uwBb?.isSome)
+      | none => false
+    | _ => false
+  | _ => polyStmtsShapeMatches T bundle env mfn.locals pbb.statements bb.statements && polyTermShapeMatches T bundle env pbb.terminator bb.terminator
+
+private def polyFunMatchesMonoFn (T : Type) [Target T] (bundle : PolyBundle) (env : MonoEnv) (pf : PolyFunction) (mfn : Function) : Bool :=
+  (mfn.args == pf.args.map (fun id => ⟨mkName id⟩)) && (mfn.ret == ⟨mkName pf.ret⟩) &&
+  (mfn.calling_convention == pf.callingConvention) && (mfn.implicit_writes == pf.implicitWrites) &&
+  (pf.locals.all fun (lid, pty) => match resolvePoly? T bundle env pty false with | .ok rty => mfn.locals.get ⟨mkName lid⟩ == some rty.ty | .error _ => false) &&
   match pf.specialOp? with
-  | none =>
-    (mfn.start == ⟨mkName pf.start⟩) &&
-    (pf.blocks.all fun (bid, pbb) =>
-      match mfn.blocks.get ⟨mkName bid⟩ with
-      | some bb =>
-        bb.kind == pbb.kind &&
-        polyStmtsShapeMatches mfn.locals pbb.statements bb.statements &&
-        polyTermShapeMatches pbb.terminator bb.terminator
-      | none => false)
-  | some _ =>
-    mfn.start == ⟨mkName 0⟩
+  | none => (mfn.start == ⟨mkName pf.start⟩) && (pf.blocks.all fun (bid, pbb) =>
+    match mfn.blocks.get ⟨mkName bid⟩ with | some bb => polyBlockMatchesMonoBlock T bundle env mfn pbb bb | none => false)
+  | some _ => mfn.start == ⟨mkName 0⟩
 
 private def matchStaticGetterFn (gid : Nat) (gTy : Ty) (mfn : Function) : Bool :=
-  mfn.args.isEmpty &&
-  mfn.ret == ⟨mkName 0⟩ &&
-  mfn.start == ⟨mkName 0⟩ &&
-  mfn.calling_convention == .Rust &&
-  mfn.implicit_writes == true &&
-  mfn.locals.get ⟨mkName 0⟩ == some gTy &&
+  mfn.args.isEmpty && mfn.ret == ⟨mkName 0⟩ && mfn.start == ⟨mkName 0⟩ &&
+  mfn.calling_convention == .Rust && mfn.implicit_writes == true && mfn.locals.get ⟨mkName 0⟩ == some gTy &&
   match mfn.blocks.get ⟨mkName 0⟩ with
-  | some bb0 =>
-    bb0.kind == .Regular &&
-    bb0.terminator == .Return &&
-    bb0.statements ==
-      [.Assign (.Local ⟨mkName 0⟩)
-        (.Load (.Deref (.Constant (.GlobalPointer { name := ⟨mkName gid⟩, offset := Size.ZERO })
-          (.Ptr (.Raw gTy.metaKind))) gTy))]
+  | some bb0 => bb0.kind == .Regular && bb0.terminator == .Return &&
+    bb0.statements == [.Assign (.Local ⟨mkName 0⟩) (.Load (.Deref (.Constant (.GlobalPointer ⟨⟨mkName gid⟩, Size.ZERO⟩) (.Ptr (.Raw gTy.metaKind))) gTy))]
   | none => false
 
-/-- Total, `Std.HashMap`-free `MonoTables` builder matching `PolyBundle` items to `prog`
-    entries (checking explicit `extraFns`/`extraVTables` overrides first). -/
+/-- Total, `Std.HashMap`-free `MonoTables` builder (`[P2-1]`, `[P2-2]`). -/
 def buildMonoTablesForBundleProg (T : Type) [Target T] (bundle : PolyBundle) (prog : Program)
-    (extraFns : List (MonoKey × FnName) := [])
-    (extraVTables : List (VTableMonoKey × VTableName) := []) : MonoTables where
-  fnOfKey k :=
+    (extraFns : List (MonoKey × FnName) := []) (extraVTables : List (VTableMonoKey × VTableName) := [])
+    (extraSynthVTables : List ((Nat × MonoEnv) × VTableName) := []) : MonoTables :=
+  let fnOfKey (k : MonoKey) : Option FnName :=
     match (extraFns.find? (fun p => p.1 == k)).map Prod.snd with
     | some nm => some nm
-    | none =>
-      match findFun? bundle k.funId with
-      | .ok pf => (prog.functions.entries.find? (fun p => polyFunMatchesMonoFn T bundle k.env pf p.2)).map Prod.fst
-      | .error _ => none
-  vtOfKey k :=
-    match (extraVTables.find? (fun p => p.1 == k)).map Prod.snd with
-    | some nm => some nm
-    | none =>
-      match findVTableDecl? bundle k.globalId with
-      | .ok vtDecl =>
-        match resolvePoly? T bundle k.env vtDecl.selfTy true with
-        | .ok rSelf =>
-          match rSelf.pointee.layout, rSelf.pointee.unsafe_cells with
-          | .Sized sz al, .Sized cells =>
-            (prog.vtables.entries.find? fun (_, vt) =>
-              vt.trait_name == ⟨mkName vtDecl.traitId⟩ && vt.size == sz && vt.align == al &&
-              vt.cells == cells && vt.methods.entries.length == vtDecl.methods.length).map Prod.fst
-          | _, _ => none
+    | none => match findFun? bundle k.funId with
+      | .ok pf => (prog.functions.entries.find? (fun p => polyFunMatchesMonoFn T bundle k.env pf p.2)).map Prod.fst | .error _ => none
+  { fnOfKey := fnOfKey
+    vtOfKey := fun k => match (extraVTables.find? (fun p => p.1 == k)).map Prod.snd with
+      | some nm => some nm
+      | none => match findVTableDecl? bundle k.globalId with
+        | .ok vtDecl => match resolvePoly? T bundle k.env vtDecl.selfTy true with
+          | .ok rSelf => match rSelf.pointee.layout, rSelf.pointee.unsafe_cells with
+            | .Sized sz al, .Sized cells =>
+              let methodsOk (vt : VTable) : Bool := vtDecl.methods.all fun (slotIdx, mFun) =>
+                match mFun.typeArgs.mapM (resolvePoly? T bundle k.env · true),
+                      mFun.constArgs.mapM (resolveConstInt? T bundle k.env),
+                      resolveTraitRefsWithParents? T bundle k.env mFun.traitRefs with
+                | .ok fTys, .ok fConsts, .ok (fTrs, fTrParents) =>
+                  match vt.methods.get ⟨mkName slotIdx⟩, fnOfKey { funId := mFun.funId, env := { tyArgs := fTys, constArgs := fConsts, traitArgs := fTrs, traitArgParents := fTrParents } } with
+                  | some fn1, some fn2 => fn1 == fn2 | _, _ => false
+                | _, _, _ => false
+              (prog.vtables.entries.find? fun (_, vt) =>
+                vt.trait_name == ⟨mkName vtDecl.traitId⟩ && vt.size == sz && vt.align == al &&
+                vt.cells == cells && vt.methods.entries.length == vtDecl.methods.length + vtDecl.superSlots.length &&
+                methodsOk vt).map Prod.fst
+            | _, _ => none
+          | .error _ => none
         | .error _ => none
-      | .error _ => none
-  synthVtOf _ _ := none; builtinVtOf _ _ _ := none; dropShim _ _ _ := none
-  vtableMethodShim _ _ _ _ _ := none; dynTrampoline _ _ _ _ _ _ := none; superGetter _ _ := none
-  staticGetter gid gTy := (prog.functions.entries.find? (fun p => matchStaticGetterFn gid gTy p.2)).map Prod.fst
-  builtinCopyClone _ _ := none; staticInitAddr _ _ := none; staticInitLock := none
-  constInitCache _ _ := none; staticInitData _ := none
-  globalOfId gid := if (prog.globals.get ⟨mkName gid⟩).isSome then some ⟨mkName gid⟩ else none
+    synthVtOf := fun implId env => (extraSynthVTables.find? (fun p => p.1 == (implId, env))).map Prod.snd
+    builtinVtOf := fun _ _ _ => none
+    dropShim := fun _ _ _ => none
+    vtableMethodShim := fun _ _ _ _ _ => none
+    dynTrampoline := fun _ _ _ _ _ _ => none
+    superGetter := fun _ _ => none
+    staticGetter := fun gid gTy => (prog.functions.entries.find? (fun p => matchStaticGetterFn gid gTy p.2)).map Prod.fst
+    builtinCopyClone := fun _ _ => none
+    staticInitAddr := fun _ _ => none
+    staticInitLock := none
+    constInitCache := fun _ _ => none
+    staticInitData := fun _ => none
+    globalOfId := fun gid => if (prog.globals.get ⟨mkName gid⟩).isSome then some ⟨mkName gid⟩ else none }
 
-/-- Synthesize a backtracking `skipMask` for `StmtListCert.explicit` when `.auto` is ambiguous. -/
-private def buildSkipMask? (T : Type) [Target T] (bundle : PolyBundle) (prog : Program)
-    (tbl : MonoTables) (env : MonoEnv) (fnLocals : SpecMap LocalName Ty)
-    (hints : List InstHint) : List PolyStatement → List Statement → Option (List Bool)
-  | [], [] => some []
-  | .Validate (.Local lid) false :: ss, mss =>
-    let trySkip :=
-      if canSkipValidate fnLocals lid then
-        (buildSkipMask? T bundle prog tbl env fnLocals hints ss mss).map (true :: ·)
-      else none
-    match trySkip with
-    | some m => some m
-    | none =>
-      match mss with
-      | ms :: mss' =>
-        match checkStmtInst T bundle prog tbl env hints (.Validate (.Local lid) false) ms with
-        | some hints' =>
-          (buildSkipMask? T bundle prog tbl env fnLocals hints' ss mss').map (false :: ·)
-        | none => none
-      | [] => none
-  | s :: ss, ms :: mss' =>
-    match checkStmtInst T bundle prog tbl env hints s ms with
-    | some hints' => (buildSkipMask? T bundle prog tbl env fnLocals hints' ss mss').map (false :: ·)
-    | none => none
+private def synthCalleeFn? (T : Type) [Target T] (bundle : PolyBundle) (prog : Program)
+    (tbl : MonoTables) (env : MonoEnv) (callee : PolyCallee) : Option FnName :=
+  match resolveCalleeFull? T bundle env callee with
+  | .ok (.mono key) => match tbl.fnOfKey key with | some f => if (prog.functions.get f).isSome then some f else none | none => none
+  | .ok (.staticGlobalGetter gid gTy) => match tbl.staticGetter gid gTy with
+    | some f => if tbl.globalOfId gid == some ⟨mkName gid⟩ && (prog.functions.get f).isSome then some f else none | none => none
+  | _ => none
+
+private def synthConstExpr? (T : Type) [Target T] (bundle : PolyBundle) (prog : Program)
+    (tbl : MonoTables) (env : MonoEnv) (c : PolyConst) (ty : Ty) : Option ValueExpr :=
+  match c with
+  | .Bool b => match ty with | .Bool => some (.Constant (.Bool b) .Bool) | _ => none
+  | .Int v _ => match ty with
+    | .PatternedPrim bt pat => some (.UnOp (.Cast (.Transmute (.PatternedPrim bt pat))) (.Constant (.Int v) (.Int (patternedInnerIntTy bt))))
+    | _ => some (.Constant (.Int v) ty)
+  | .Var 0 vid => match ty, env.constArgs[vid]? with
+    | .Bool, some n => some (.Constant (.Bool (n != 0)) .Bool)
+    | .PatternedPrim bt pat, some n => some (.UnOp (.Cast (.Transmute (.PatternedPrim bt pat))) (.Constant (.Int n) (.Int (patternedInnerIntTy bt))))
+    | _, some n => some (.Constant (.Int n) ty) | _, none => none
+  | .SizeOf pty => (resolveConstInt? T bundle env (.SizeOf pty)).toOption.map (fun sz => .Constant (.Int sz) ty)
+  | .AlignOf pty => (resolveConstInt? T bundle env (.AlignOf pty)).toOption.map (fun al => .Constant (.Int al) ty)
+  | .OffsetOf a v f => (resolveConstInt? T bundle env (.OffsetOf a v f)).toOption.map (fun off => .Constant (.Int off) ty)
+  | .FnPtr fid ts cs trs => (synthCalleeFn? T bundle prog tbl env (.Fun { funId := fid, typeArgs := ts, constArgs := cs, traitRefs := trs })).map fun f => .Constant (.FnPointer f) ty
+  | .TraitFnPtr tr mid ts cs trs st? => (synthCalleeFn? T bundle prog tbl env (.Trait tr mid ts cs trs st?)).map fun f => .Constant (.FnPointer f) ty
+  | .PtrNoProvenance addr => some (.Constant (.PointerWithoutProvenance addr) ty)
+  | .GlobalRef declId _ _ => if ty.metaKind != .None || tbl.globalOfId declId != some ⟨mkName declId⟩ then none else some (.Load (.Deref (.Constant (.GlobalPointer ⟨⟨mkName declId⟩, Size.ZERO⟩) (.Ptr (.Raw .None))) ty))
+  | .VTablePtr gid _ ts cs trs => do
+    let rTys ← (ts.mapM (resolvePoly? T bundle env · true)).toOption
+    let mCs ← (cs.mapM (resolveConstInt? T bundle env)).toOption
+    let (rTrs, rTrParents) ← (resolveTraitRefsWithParents? T bundle env trs).toOption
+    return .Constant (.VTablePointer (← tbl.vtOfKey { globalId := gid, env := { tyArgs := rTys, constArgs := mCs, traitArgs := rTrs, traitArgParents := rTrParents } })) ty
+  | .TraitVTablePtr trId _ => do
+    let .Impl implId ts cs trs ← (resolveTraitRef? T bundle env trId).toOption | none
+    let timpl ← (findTraitImpl? bundle implId).toOption
+    let vtEnv : MonoEnv := { tyArgs := ts, constArgs := cs, traitArgs := trs }
+    return .Constant (.VTablePointer (← match timpl.vtableGlobalId with | some vg => tbl.vtOfKey { globalId := vg, env := vtEnv } | none => tbl.synthVtOf implId vtEnv)) ty
+  | .TraitConst trId cid => do
+    let (implTys, g) ← traitConstGlobal? T bundle env trId cid
+    if (g.bytes == none) && !g.isLocal && g.isStdSizedTypeProp then
+      let n ← evalSizedTypePropInt? T g.name implTys ty
+      return match ty with | .Bool => .Constant (.Bool (n != 0)) .Bool | _ => .Constant (.Int n) ty
+    else if g.bytes.isSome && ty.metaKind == .None && tbl.globalOfId g.id == some ⟨mkName g.id⟩ then
+      return .Load (.Deref (.Constant (.GlobalPointer ⟨⟨mkName g.id⟩, Size.ZERO⟩) (.Ptr (.Raw .None))) ty)
+    else none
+  | _ => none
+
+mutual
+  private def synthPlaceExpr? (T : Type) [Target T] (bundle : PolyBundle) (prog : Program)
+      (tbl : MonoTables) (env : MonoEnv) (allowPo : Bool) (p : PolyPlaceExpr) : Option (PlaceExpr × List InstHint) :=
+    match p with
+    | .Local id => some (.Local ⟨mkName id⟩, [])
+    | .Global declId _ _ => do
+      let gName : GlobalName := ⟨mkName declId⟩; if tbl.globalOfId declId != some gName then none
+      let g ← bundle.globals.find? (·.id == declId)
+      let gty ← (resolvePolyTy? T bundle { tyArgs := [], constArgs := [], traitArgs := [] } g.ty).toOption
+      let basePtr : ValueExpr := .Constant (.GlobalPointer ⟨gName, Size.ZERO⟩) (.Ptr (.Raw .None))
+      if gty.metaKind == .None then return (.Deref basePtr gty, [])
+      let mv ← synthConstExpr? T bundle prog tbl { tyArgs := [], constArgs := [], traitArgs := [] } (← g.ptrMetadata?) (gty.metaKind.ty T)
+      return (.Deref (.BinOp (.ConstructWidePointer (.Raw gty.metaKind)) basePtr mv) gty, [])
+    | .Deref op pty => do
+      let mTy ← (if allowPo then (resolvePoly? T bundle env pty true).map (·.ty) else resolvePolyTy? T bundle env pty).toOption
+      let (mOp, hs) ← synthValueExpr? T bundle prog tbl env op; return (.Deref mOp mTy, hs)
+    | .Field r f => (synthPlaceExpr? T bundle prog tbl env allowPo r).map fun (mr, hs) => (.Field mr (Int.ofNat f), hs)
+    | .Index r idx => do let (mr, h1) ← synthPlaceExpr? T bundle prog tbl env allowPo r; let (mi, h2) ← synthValueExpr? T bundle prog tbl env idx; return (.Index mr mi, h1 ++ h2)
+    | .Downcast r adtId vIdx => do let d ← (variantDiscriminant? bundle adtId vIdx).toOption; let (mr, hs) ← synthPlaceExpr? T bundle prog tbl env allowPo r; return (.Downcast mr d, hs)
+  termination_by sizeOf p
+
+  private def synthValueListExpr? (T : Type) [Target T] (bundle : PolyBundle) (prog : Program)
+      (tbl : MonoTables) (env : MonoEnv) (vs : List PolyValueExpr) : Option (List ValueExpr × List InstHint) :=
+    match vs with | [] => some ([], []) | v :: vs' => do
+      let (mv, h1) ← synthValueExpr? T bundle prog tbl env v; let (mvs, h2) ← synthValueListExpr? T bundle prog tbl env vs'; return (mv :: mvs, h1 ++ h2)
+  termination_by sizeOf vs
+
+  private def synthValueExpr? (T : Type) [Target T] (bundle : PolyBundle) (prog : Program)
+      (tbl : MonoTables) (env : MonoEnv) (v : PolyValueExpr) : Option (ValueExpr × List InstHint) :=
+    match v with
+    | .Constant c pty => do
+      let mTy ← (resolvePolyTy? T bundle env pty).toOption
+      match mTy with
+      | .Enum variants _ _ _ _ => match c with
+        | .Int disc _ => (variants.get disc).map fun var => (.Variant disc (.Tuple [] var.ty) mTy, [])
+        | .Var 0 vid => do let d ← env.constArgs[vid]?; let var ← variants.get d; return (.Variant d (.Tuple [] var.ty) mTy, [])
+        | _ => (synthConstExpr? T bundle prog tbl env c mTy).map (·, [])
+      | .Tuple [] _ _ => match c with | .Int _ _ | .Var _ _ => some (.Tuple [] mTy, []) | _ => (synthConstExpr? T bundle prog tbl env c mTy).map (·, [])
+      | _ => (synthConstExpr? T bundle prog tbl env c mTy).map (·, [])
+    | .Tuple es pty => do let mTy ← (resolvePolyTy? T bundle env pty).toOption; let (mes, hs) ← synthValueListExpr? T bundle prog tbl env es; return (.Tuple mes mTy, hs)
+    | .Repeat val cnt pty => do
+      let mTy ← (resolvePolyTy? T bundle env pty).toOption; let n ← (resolveConstInt? T bundle env cnt).toOption; if n < 0 then none
+      let (mv, hs) ← synthValueExpr? T bundle prog tbl env val
+      if n == 0 then return (.Tuple [] mTy, .val mv :: hs) else return (.Tuple (List.replicate n.toNat mv) mTy, hs)
+    | .Union f e uty => do let mTy ← (resolvePolyTy? T bundle env uty).toOption; let (me, hs) ← synthValueExpr? T bundle prog tbl env e; return (.Union (Int.ofNat f) me mTy, hs)
+    | .Variant adtId vIdx data ety => do
+      let .Enum vs dt d sz al ← (resolvePolyTy? T bundle env ety).toOption | none
+      let disc ← (variantDiscriminant? bundle adtId vIdx).toOption
+      let var ← vs.get disc
+      let mET := Ty.Enum vs dt d sz al
+      match hdt : polyValAsTuple? data with
+      | some (es, _) =>
+        have : sizeOf es < sizeOf data := polyValAsTuple?_sizeOf hdt
+        let (mes, hs) ← synthValueListExpr? T bundle prog tbl env es
+        return (.Variant disc (.Tuple mes var.ty) mET, hs)
+      | none =>
+        let (md, hs) ← synthValueExpr? T bundle prog tbl env data
+        return (.Variant disc md mET, hs)
+    | .GetDiscriminant place pt? => do
+      let (mp, hs) ← synthPlaceExpr? T bundle prog tbl env false place
+      match pt? with | none => return (.GetDiscriminant mp, hs) | some ptId => match ← (resolvePolyTy? T bundle env ptId).toOption with
+        | .Enum .. => return (.GetDiscriminant mp, hs)
+        | _ => return (.Constant (.Int 0) (.Int { signed := .Unsigned, size := ⟨1⟩ }), .place mp :: hs)
+    | .Load p => (synthPlaceExpr? T bundle prog tbl env false p).map fun (mp, hs) => (.Load mp, hs)
+    | .AddrOf t pty => do
+      let .Ptr pt ← (resolvePolyTy? T bundle env pty).toOption | none
+      let (mt, hs) ← synthPlaceExpr? T bundle prog tbl env true t
+      return (.AddrOf mt pt, hs)
+    | .UnOp op opnd => do let (mo, hs) ← synthValueExpr? T bundle prog tbl env opnd; return (← (lowerUnOpExpr? T bundle env op mo).toOption, hs)
+    | .BinOp op l r => do
+      let (ml, h1) ← synthValueExpr? T bundle prog tbl env l
+      let (mr, h2) ← synthValueExpr? T bundle prog tbl env r
+      return (← (lowerBinOpExpr? T bundle env op ml mr).toOption, h1 ++ h2)
+    | .SizeOf pty => (resolveConstInt? T bundle env (.SizeOf pty)).toOption.map fun sz => (.Constant (.Int sz) (.Int (IntType.usizeTy T)), [])
+    | .AlignOf pty => (resolveConstInt? T bundle env (.AlignOf pty)).toOption.map fun al => (.Constant (.Int al) (.Int (IntType.usizeTy T)), [])
+  termination_by sizeOf v
+end
+
+mutual
+  private def hasHintPlace : PolyPlaceExpr → Bool
+    | .Deref op _ => hasHintVal op | .Field r _ | .Downcast r _ _ => hasHintPlace r | .Index r i => hasHintPlace r || hasHintVal i | _ => false
+  termination_by p => sizeOf p
+  private def hasHintValList : List PolyValueExpr → Bool | [] => false | v :: vs => hasHintVal v || hasHintValList vs
+  termination_by vs => sizeOf vs
+  private def hasHintVal : PolyValueExpr → Bool
+    | .Tuple es _ => hasHintValList es | .Repeat _ _ _ | .GetDiscriminant _ _ => true | .Union _ e _ | .UnOp _ e => hasHintVal e
+    | .Variant _ _ d _ => match hdt : polyValAsTuple? d with | some (es, _) => have : sizeOf es < sizeOf d := polyValAsTuple?_sizeOf hdt; hasHintValList es | none => hasHintVal d
+    | .Load p | .AddrOf p _ => hasHintPlace p | .BinOp _ l r => hasHintVal l || hasHintVal r | _ => false
+  termination_by v => sizeOf v
+end
+
+private def synthPlaceHints? (T : Type) [Target T] (b : PolyBundle) (prog : Program) (tbl : MonoTables) (env : MonoEnv) (a : Bool) (p : PolyPlaceExpr) : Option (List InstHint) :=
+  if !hasHintPlace p then some [] else (synthPlaceExpr? T b prog tbl env a p).map Prod.snd
+private def synthValHints? (T : Type) [Target T] (b : PolyBundle) (prog : Program) (tbl : MonoTables) (env : MonoEnv) (v : PolyValueExpr) : Option (List InstHint) :=
+  if !hasHintVal v then some [] else (synthValueExpr? T b prog tbl env v).map Prod.snd
+private def synthValListHints? (T : Type) [Target T] (b : PolyBundle) (prog : Program) (tbl : MonoTables) (env : MonoEnv) : List PolyValueExpr → Option (List InstHint)
+  | [] => some [] | v :: vs => do return (← synthValHints? T b prog tbl env v) ++ (← synthValListHints? T b prog tbl env vs)
+private def synthArgListHints? (T : Type) [Target T] (b : PolyBundle) (prog : Program) (tbl : MonoTables) (env : MonoEnv) : List PolyArgumentExpr → Option (List InstHint)
+  | [] => some [] | .ByValue v :: as' => do return (← synthValHints? T b prog tbl env v) ++ (← synthArgListHints? T b prog tbl env as')
+  | .InPlace p :: as' => do return (← synthPlaceHints? T b prog tbl env false p) ++ (← synthArgListHints? T b prog tbl env as')
+private def synthStmtHints? (T : Type) [Target T] (b : PolyBundle) (prog : Program) (tbl : MonoTables) (env : MonoEnv) : PolyStatement → Option (List InstHint)
+  | .Assign d src => do return (← synthPlaceHints? T b prog tbl env false d) ++ (← synthValHints? T b prog tbl env src)
+  | .PlaceMention p | .SetDiscriminant p _ _ | .Validate p _ | .Deinit p => synthPlaceHints? T b prog tbl env false p
+  | .StorageLive _ | .StorageDead _ => some []
+private def synthTermHints? (T : Type) [Target T] (b : PolyBundle) (prog : Program) (tbl : MonoTables) (env : MonoEnv) : PolyTerminator → Terminator → Option (List InstHint)
+  | .Goto _, .Goto _ | .Unreachable, .Unreachable | .Return, .Return | .StopUnwind _, .StopUnwind _ | .ResumeUnwind, .ResumeUnwind
+  | .Call _ _ _ _ (some _) _, .Goto _ | .Call _ _ _ _ none _, .Unreachable => some []
+  | .Switch v _ _, .Switch .. | .StartUnwind v _, .StartUnwind .. => synthValHints? T b prog tbl env v
+  | .Intrinsic _ args ret _, .Intrinsic .. => do return (← synthValListHints? T b prog tbl env args) ++ (← synthPlaceHints? T b prog tbl env false ret)
+  | .Call _ _ args ret _ _, .Call .. => do return (← synthArgListHints? T b prog tbl env args) ++ (← synthPlaceHints? T b prog tbl env false ret)
+  | .CallIndirect fv _ args ret _ _, .Call .. => do return (← synthValHints? T b prog tbl env fv) ++ (← synthArgListHints? T b prog tbl env args) ++ (← synthPlaceHints? T b prog tbl env false ret)
   | _, _ => none
 
-/-- Total tactic-time certificate synthesizer for `StandardFunInst`. -/
-def buildStandardFunInstCert? (T : Type) [Target T] (bundle : PolyBundle) (prog : Program)
-    (tbl : MonoTables) (pf : PolyFunction) (env : MonoEnv) (mfn : Function) :
-    Option StandardFunInstCert := do
-  let mut blockCerts : List (Nat × BlockCert) := []
-  for (bid, pbb) in pf.blocks do
-    let bb ← mfn.blocks.get ⟨mkName bid⟩
-    if checkBlockInst T bundle prog tbl env mfn.locals {} pbb bb then
-      pure ()
+private def synthStmtListHints? (T : Type) [Target T] (b : PolyBundle) (prog : Program) (tbl : MonoTables) (env : MonoEnv) (fnLocals : SpecMap LocalName Ty) :
+    StmtListCert → List PolyStatement → List Statement → Option (List InstHint)
+  | .auto, [], [] => some []
+  | .auto, s :: ss, mss =>
+    let doSkip : Bool := match asLocalNonEntryValidate? s with
+      | some lid => canSkipValidate fnLocals lid && (match mss with | .Validate (.Local ml) false :: _ => ml != ⟨mkName lid⟩ | _ => true)
+      | none => false
+    if doSkip then synthStmtListHints? T b prog tbl env fnLocals .auto ss mss
+    else match mss with | _ :: mss' => do return (← synthStmtHints? T b prog tbl env s) ++ (← synthStmtListHints? T b prog tbl env fnLocals .auto ss mss') | [] => none
+  | .explicit [], [], [] => some []
+  | .explicit (true :: m'), s :: ss, mss => match asLocalNonEntryValidate? s with
+    | some lid => if canSkipValidate fnLocals lid then synthStmtListHints? T b prog tbl env fnLocals (.explicit m') ss mss else none | none => none
+  | .explicit (false :: m'), s :: ss, _ :: mss' => do return (← synthStmtHints? T b prog tbl env s) ++ (← synthStmtListHints? T b prog tbl env fnLocals (.explicit m') ss mss')
+  | _, _, _ => none
+
+private def splitBlockTermHints? (T : Type) [Target T] (b : PolyBundle) (prog : Program) (tbl : MonoTables) (env : MonoEnv)
+    (pbb : PolyBasicBlock) (bb : BasicBlock) : Option (List Statement × List InstHint) :=
+  match pbb.terminator with
+  | .Drop place _ callee _ _ _ _ placeDeads => do
+    let rc ← (resolveCalleeFull? T b env callee).toOption
+    if !(← (dropCalleeNeedsDropTotal? T b env callee rc).toOption) then
+      if bb.statements.length < placeDeads.length + 1 then none
+      return (bb.statements.take (bb.statements.length - (placeDeads.length + 1)), ← synthPlaceHints? T b prog tbl env true place)
     else
-      let mask ← buildSkipMask? T bundle prog tbl env mfn.locals [] pbb.statements bb.statements
-      let bc : BlockCert := { stmtList := .explicit mask, hints := [] }
-      if checkBlockInst T bundle prog tbl env mfn.locals bc pbb bb then
-        blockCerts := blockCerts ++ [(bid, bc)]
-      else
-        none
-  let cert : StandardFunInstCert := { blocks := blockCerts }
-  if checkStandardFunInst T bundle prog tbl pf env mfn cert then
-    some cert
-  else none
+      let some _ := asDropCallTerm? bb.terminator | none
+      if bb.statements.length < 1 then none
+      return (bb.statements.take (bb.statements.length - 1), ← synthPlaceHints? T b prog tbl env true place)
+  | _ => (synthTermHints? T b prog tbl env pbb.terminator bb.terminator).map (bb.statements, ·)
+
+/-- Synthesize `InstHint`s for zero-length `.Repeat` and non-enum `.GetDiscriminant` in a block (`[P2-3]`). -/
+def synthBlockHints? (T : Type) [Target T] (bundle : PolyBundle) (prog : Program) (tbl : MonoTables) (env : MonoEnv)
+    (fnLocals : SpecMap LocalName Ty) (stmtCert : StmtListCert) (pbb : PolyBasicBlock) (bb : BasicBlock) : Option (List InstHint) := do
+  let (stmtPrefix, termHints) ← splitBlockTermHints? T bundle prog tbl env pbb bb
+  return (← synthStmtListHints? T bundle prog tbl env fnLocals stmtCert pbb.statements stmtPrefix) ++ termHints
+
+private def buildSkipMaskAndHints? (T : Type) [Target T] (b : PolyBundle) (prog : Program) (tbl : MonoTables) (env : MonoEnv) (fnLocals : SpecMap LocalName Ty) :
+    List PolyStatement → List Statement → Option (List Bool × List InstHint)
+  | [], [] => some ([], [])
+  | .Validate (.Local lid) false :: ss, mss =>
+    match if canSkipValidate fnLocals lid then (buildSkipMaskAndHints? T b prog tbl env fnLocals ss mss).map fun (m, hs) => (true :: m, hs) else none with
+    | some r => some r
+    | none => match mss with
+      | ms :: mss' => do
+        let hs1 ← synthStmtHints? T b prog tbl env (.Validate (.Local lid) false)
+        let some [] := checkStmtInst T b prog tbl env hs1 (.Validate (.Local lid) false) ms | none
+        let (m, hs2) ← buildSkipMaskAndHints? T b prog tbl env fnLocals ss mss'; return (false :: m, hs1 ++ hs2)
+      | [] => none
+  | s :: ss, ms :: mss' => do
+    let hs1 ← synthStmtHints? T b prog tbl env s
+    let some [] := checkStmtInst T b prog tbl env hs1 s ms | none
+    let (m, hs2) ← buildSkipMaskAndHints? T b prog tbl env fnLocals ss mss'; return (false :: m, hs1 ++ hs2)
+  | _, _ => none
+
+private def buildBlockCertWith? (T : Type) [Target T] (b : PolyBundle) (prog : Program) (tbl : MonoTables) (env : MonoEnv) (mfn : Function)
+    (checkBlk : BlockCert → PolyBasicBlock → BasicBlock → Bool) (pbb : PolyBasicBlock) (bb : BasicBlock) : Option BlockCert := do
+  if checkBlk {} pbb bb then return {}
+  let bcAuto : BlockCert := { stmtList := .auto, hints := (synthBlockHints? T b prog tbl env mfn.locals .auto pbb bb).getD [] }
+  if checkBlk bcAuto pbb bb then return bcAuto
+  let (stmtPrefix, termHints) ← splitBlockTermHints? T b prog tbl env pbb bb
+  let (mask, stmtHints) ← buildSkipMaskAndHints? T b prog tbl env mfn.locals pbb.statements stmtPrefix
+  let bc : BlockCert := { stmtList := .explicit mask, hints := stmtHints ++ termHints }
+  if checkBlk bc pbb bb then return bc else none
+
+/-- Total tactic-time certificate synthesizer for `StandardFunInst` (with `[P2-3]` hints). -/
+def buildStandardFunInstCert? (T : Type) [Target T] (bundle : PolyBundle) (prog : Program)
+    (tbl : MonoTables) (pf : PolyFunction) (env : MonoEnv) (mfn : Function) : Option StandardFunInstCert := do
+  let mut bcs : List (Nat × BlockCert) := []
+  for (bid, pbb) in pf.blocks do
+    let bc ← buildBlockCertWith? T bundle prog tbl env mfn (checkBlockInst T bundle prog tbl env mfn.locals) pbb (← mfn.blocks.get ⟨mkName bid⟩)
+    if bc.stmtList != .auto || !bc.hints.isEmpty then bcs := bcs ++ [(bid, bc)]
+  let cert : StandardFunInstCert := { blocks := bcs }
+  if checkStandardFunInst T bundle prog tbl pf env mfn cert then some cert else none
+
+/-- Total tactic-time certificate synthesizer for `.Drop`-aware `AstFunInst` (`[P0-2]`, `[P2-3]`). -/
+def buildAstFunInstCert? (T : Type) [Target T] (bundle : PolyBundle) (prog : Program)
+    (tbl : MonoTables) (pf : PolyFunction) (env : MonoEnv) (mfn : Function) : Option StandardFunInstCert := do
+  let mut bcs : List (Nat × BlockCert) := []
+  for (bid, pbb) in pf.blocks do
+    let bc ← buildBlockCertWith? T bundle prog tbl env mfn (checkAstBlockInst T bundle prog tbl pf env mfn) pbb (← mfn.blocks.get ⟨mkName bid⟩)
+    if bc.stmtList != .auto || !bc.hints.isEmpty then bcs := bcs ++ [(bid, bc)]
+  let cert : StandardFunInstCert := { blocks := bcs }
+  if checkAstFunInst T bundle prog tbl pf env mfn cert then some cert else none
 
 end Synthesizers
 
-/-! ## Section 5: Kernel-Verified Smoke Tests (`decide +kernel`) -/
+/-! ## Section 5: Kernel-Verified Smoke Tests (`by cbv`) -/
 
 section SmokeTests
 
@@ -2429,64 +2962,117 @@ private def smokeBundle : PolyBundle := {
     { id := 0, name := "callee_id", safety := .Safe, numTypeVars := 0, numConstVars := 0, numTraitClauses := 0
       locals := [(0, 0), (1, 0)], args := [1], ret := 0, callingConvention := .Rust, start := 0, implicitWrites := false
       blocks := [(0, { statements := [.Validate (.Local 1) true, .Assign (.Local 0) (.Load (.Local 1))], terminator := .Return, kind := .Regular })] },
-    { id := 1, name := "gcd_loop_smoke", safety := .Safe, numTypeVars := 0, numConstVars := 0, numTraitClauses := 0
-      locals := [(0, 0), (1, 0), (2, 0), (3, 1), (4, 0), (5, 2)], args := [1, 2], ret := 0
-      callingConvention := .Rust, start := 0, implicitWrites := false
+    { id := 1, name := "gcd_loop_smoke", safety := .Safe, numTypeVars := 0, numConstVars := 0, numTraitClauses := 0, locals := [(0, 0), (1, 0), (2, 0), (3, 1), (4, 0), (5, 2)], args := [1, 2], ret := 0, callingConvention := .Rust, start := 0, implicitWrites := false,
       blocks := [
         (0, { statements := [.Validate (.Local 1) true, .Validate (.Local 2) true], terminator := .Goto 1, kind := .Regular }),
-        (1, { statements := [.StorageLive 3, .Assign (.Local 3) (.BinOp (.Rel .Ne) (.Load (.Local 2)) (.Constant (.Int 0 smokeIntType) 0)), .Validate (.Local 3) false]
-              terminator := .Switch (.UnOp (.Cast (.Transmute 0)) (.Load (.Local 3))) [(0, 3)] 2, kind := .Regular }),
-        (2, { statements := [.StorageLive 4, .Assign (.Local 4) (.BinOp (.Int .Rem) (.Load (.Local 1)) (.Load (.Local 2))), .Assign (.Local 1) (.Load (.Local 2)), .Assign (.Local 2) (.Load (.Local 4)), .StorageDead 4, .StorageDead 3]
-              terminator := .Goto 1, kind := .Regular }),
-        (3, { statements := [.StorageDead 3, .StorageLive 5, .Assign (.Local 5) (.AddrOf (.Local 1) 2), .Validate (.Local 5) false]
-              terminator := .Call (.Fun { funId := 0, typeArgs := [], constArgs := [], traitRefs := [] }) .Rust [.ByValue (.Load (.Local 1))] (.Local 0) (some 4) none, kind := .Regular }),
-        (4, { statements := [.Validate (.Local 0) false, .StorageDead 5], terminator := .Return, kind := .Regular })] }
-  ]
-  startFn := some 1
-}
-
-private def smokeCalleeFn : Function := {
-  locals := ((SpecMap.empty.insert ⟨mkName 0⟩ smokeU64Ty).2.insert ⟨mkName 1⟩ smokeU64Ty).2
-  args := [⟨mkName 1⟩], ret := ⟨mkName 0⟩, calling_convention := .Rust, start := ⟨mkName 0⟩, implicit_writes := false
-  blocks := (SpecMap.empty.insert ⟨mkName 0⟩ { statements := [.Validate (.Local ⟨mkName 1⟩) true, .Assign (.Local ⟨mkName 0⟩) (.Load (.Local ⟨mkName 1⟩))], terminator := .Return, kind := .Regular }).2
-}
+        (1, { statements := [.StorageLive 3, .Assign (.Local 3) (.BinOp (.Rel .Ne) (.Load (.Local 2)) (.Constant (.Int 0 smokeIntType) 0)), .Validate (.Local 3) false], terminator := .Switch (.UnOp (.Cast (.Transmute 0)) (.Load (.Local 3))) [(0, 3)] 2, kind := .Regular }),
+        (2, { statements := [.StorageLive 4, .Assign (.Local 4) (.BinOp (.Int .Rem) (.Load (.Local 1)) (.Load (.Local 2))), .Assign (.Local 1) (.Load (.Local 2)), .Assign (.Local 2) (.Load (.Local 4)), .StorageDead 4, .StorageDead 3], terminator := .Goto 1, kind := .Regular }),
+        (3, { statements := [.StorageDead 3, .StorageLive 5, .Assign (.Local 5) (.AddrOf (.Local 1) 2), .Validate (.Local 5) false], terminator := .Call (.Fun { funId := 0, typeArgs := [], constArgs := [], traitRefs := [] }) .Rust [.ByValue (.Load (.Local 1))] (.Local 0) (some 4) none, kind := .Regular }),
+        (4, { statements := [.Validate (.Local 0) false, .StorageDead 5], terminator := .Return, kind := .Regular })] }], startFn := some 1 }
+private def smokeCalleeFn : Function := { locals := ((SpecMap.empty.insert ⟨mkName 0⟩ smokeU64Ty).2.insert ⟨mkName 1⟩ smokeU64Ty).2, args := [⟨mkName 1⟩], ret := ⟨mkName 0⟩, calling_convention := .Rust, start := ⟨mkName 0⟩, implicit_writes := false, blocks := (SpecMap.empty.insert ⟨mkName 0⟩ { statements := [.Validate (.Local ⟨mkName 1⟩) true, .Assign (.Local ⟨mkName 0⟩) (.Load (.Local ⟨mkName 1⟩))], terminator := .Return, kind := .Regular }).2 }
 
 private def smokeGcdFn : Function :=
   let locs := ((((((SpecMap.empty.insert ⟨mkName 0⟩ smokeU64Ty).2.insert ⟨mkName 1⟩ smokeU64Ty).2.insert ⟨mkName 2⟩ smokeU64Ty).2.insert ⟨mkName 3⟩ .Bool).2.insert ⟨mkName 4⟩ smokeU64Ty).2.insert ⟨mkName 5⟩ smokeRefMutTy).2
-  let blks := (((((SpecMap.empty.insert ⟨mkName 0⟩ {
-      statements := [.Validate (.Local ⟨mkName 1⟩) true, .Validate (.Local ⟨mkName 2⟩) true], terminator := .Goto ⟨mkName 1⟩, kind := .Regular
-    }).2.insert ⟨mkName 1⟩ {
-      statements := [.StorageLive ⟨mkName 3⟩, .Assign (.Local ⟨mkName 3⟩) (.BinOp (.Rel .Ne) (.Load (.Local ⟨mkName 2⟩)) (.Constant (.Int 0) smokeU64Ty))]
-      terminator := .Switch (.UnOp (.Cast (.Transmute smokeU64Ty)) (.Load (.Local ⟨mkName 3⟩))) ((SpecMap.empty.insert 0 ⟨mkName 3⟩).2) ⟨mkName 2⟩, kind := .Regular
-    }).2.insert ⟨mkName 2⟩ {
-      statements := [.StorageLive ⟨mkName 4⟩, .Assign (.Local ⟨mkName 4⟩) (.BinOp (.Int .Rem) (.Load (.Local ⟨mkName 1⟩)) (.Load (.Local ⟨mkName 2⟩))), .Assign (.Local ⟨mkName 1⟩) (.Load (.Local ⟨mkName 2⟩)), .Assign (.Local ⟨mkName 2⟩) (.Load (.Local ⟨mkName 4⟩)), .StorageDead ⟨mkName 4⟩, .StorageDead ⟨mkName 3⟩]
-      terminator := .Goto ⟨mkName 1⟩, kind := .Regular
-    }).2.insert ⟨mkName 3⟩ {
-      statements := [.StorageDead ⟨mkName 3⟩, .StorageLive ⟨mkName 5⟩, .Assign (.Local ⟨mkName 5⟩) (.AddrOf (.Local ⟨mkName 1⟩) (.Ref .Mutable { layout := .Sized (Size.fromBytesConst 8) ⟨3⟩, inhabited := true, unsafe_cells := .Sized [], freeze := true, unpin := true })), .Validate (.Local ⟨mkName 5⟩) false]
-      terminator := .Call (.Constant (.FnPointer ⟨mkName 10⟩) (.Ptr .FnPtr)) .Rust [.ByValue (.Load (.Local ⟨mkName 1⟩))] (.Local ⟨mkName 0⟩) (some ⟨mkName 4⟩) none, kind := .Regular
-    }).2.insert ⟨mkName 4⟩ { statements := [.StorageDead ⟨mkName 5⟩], terminator := .Return, kind := .Regular }).2
+  let blks := (((((SpecMap.empty.insert ⟨mkName 0⟩ { statements := [.Validate (.Local ⟨mkName 1⟩) true, .Validate (.Local ⟨mkName 2⟩) true], terminator := .Goto ⟨mkName 1⟩, kind := .Regular }).2.insert
+    ⟨mkName 1⟩ { statements := [.StorageLive ⟨mkName 3⟩, .Assign (.Local ⟨mkName 3⟩) (.BinOp (.Rel .Ne) (.Load (.Local ⟨mkName 2⟩)) (.Constant (.Int 0) smokeU64Ty))], terminator := .Switch (.UnOp (.Cast (.Transmute smokeU64Ty)) (.Load (.Local ⟨mkName 3⟩))) ((SpecMap.empty.insert 0 ⟨mkName 3⟩).2) ⟨mkName 2⟩, kind := .Regular }).2.insert
+    ⟨mkName 2⟩ { statements := [.StorageLive ⟨mkName 4⟩, .Assign (.Local ⟨mkName 4⟩) (.BinOp (.Int .Rem) (.Load (.Local ⟨mkName 1⟩)) (.Load (.Local ⟨mkName 2⟩))), .Assign (.Local ⟨mkName 1⟩) (.Load (.Local ⟨mkName 2⟩)), .Assign (.Local ⟨mkName 2⟩) (.Load (.Local ⟨mkName 4⟩)), .StorageDead ⟨mkName 4⟩, .StorageDead ⟨mkName 3⟩], terminator := .Goto ⟨mkName 1⟩, kind := .Regular }).2.insert
+    ⟨mkName 3⟩ { statements := [.StorageDead ⟨mkName 3⟩, .StorageLive ⟨mkName 5⟩, .Assign (.Local ⟨mkName 5⟩) (.AddrOf (.Local ⟨mkName 1⟩) (.Ref .Mutable { layout := .Sized (Size.fromBytesConst 8) ⟨3⟩, inhabited := true, unsafe_cells := .Sized [], freeze := true, unpin := true })), .Validate (.Local ⟨mkName 5⟩) false], terminator := .Call (.Constant (.FnPointer ⟨mkName 10⟩) (.Ptr .FnPtr)) .Rust [.ByValue (.Load (.Local ⟨mkName 1⟩))] (.Local ⟨mkName 0⟩) (some ⟨mkName 4⟩) none, kind := .Regular }).2.insert
+    ⟨mkName 4⟩ { statements := [.StorageDead ⟨mkName 5⟩], terminator := .Return, kind := .Regular }).2
   { locals := locs, args := [⟨mkName 1⟩, ⟨mkName 2⟩], ret := ⟨mkName 0⟩, calling_convention := .Rust, blocks := blks, start := ⟨mkName 0⟩, implicit_writes := false }
-
-private def smokeProg : Program := {
-  functions := ((SpecMap.empty.insert ⟨mkName 10⟩ smokeCalleeFn).2.insert ⟨mkName 11⟩ smokeGcdFn).2
-  start := ⟨mkName 11⟩, globals := SpecMap.empty, traits := SpecMap.empty, vtables := SpecMap.empty
-}
-
+private def smokeProg : Program := { functions := ((SpecMap.empty.insert ⟨mkName 10⟩ smokeCalleeFn).2.insert ⟨mkName 11⟩ smokeGcdFn).2, start := ⟨mkName 11⟩, globals := SpecMap.empty, traits := SpecMap.empty, vtables := SpecMap.empty }
 private def smokeEnv : MonoEnv := { tyArgs := [], constArgs := [], traitArgs := [] }
+private def smokeTbl : MonoTables := buildMonoTablesForBundleProg MiniRust.X86_64 smokeBundle smokeProg (extraFns := [({ funId := 0, env := smokeEnv }, ⟨mkName 10⟩)])
+private theorem smoke_gcd_standardFunInst : StandardFunInst MiniRust.X86_64 smokeBundle smokeProg smokeTbl (smokeBundle.functions[1]' (by decide)) smokeEnv smokeGcdFn := checkStandardFunInst_sound MiniRust.X86_64 (cert := {}) (by cbv)
 
-private def smokeTbl : MonoTables :=
-  buildMonoTablesForBundleProg MiniRust.X86_64 smokeBundle smokeProg
-    (extraFns := [({ funId := 0, env := smokeEnv }, ⟨mkName 10⟩)])
+-- `[P3-3]` Smoke 1: `PolyTerminator.Drop` (`dropNoop` + `dropCall` via `Destruct` `TraitImpl` + `afterBb` + `uwBb`)
+private def dropSmokePt : PointeeInfo := { layout := .Sized (Size.fromBytesConst 8) ⟨3⟩, inhabited := true, unsafe_cells := .Sized [], freeze := true, unpin := true }
+private def dropSmokeStructTy : Ty := .Tuple [(Size.ZERO, smokeU64Ty)] { «end» := Size.fromBytesConst 8, align := ⟨3⟩, packed_align := none } none
+private def dropSmokeBundle : PolyBundle := {
+  crateName := "drop_smoke", targetTriple := "x86_64-unknown-linux-gnu", targetPtrBytes := 8
+  polyTypes := #[.Int smokeIntType, .Adt 0 [] [] [], .RawPtr 0, .RawPtr 1, .FnDef], monoTypes := #[], startFn := some 2, globals := #[], vtables := #[]
+  traitRefs := #[.BuiltinOrAuto 0 true [] [] none false, .TraitImpl 0 0 [] [] []]
+  adts := #[{ id := 0, name := "MyDrop", numTypeVars := 0, numConstVars := 0, numTraitClauses := 0, isUnsafeCell := false, isBox := false, kind := .Struct [0] }]
+  oracle := { entries := [{ declId := 0, name := "MyDrop", typeArgs := [], constArgs := [], monoTy := dropSmokeStructTy, pointeeInfo := some dropSmokePt, markerTraitsExact := true }] }
+  traits := #[{ id := 0, name := "Destruct", methods := ["drop_glue"], langItem := some "Destruct" }]
+  traitImpls := #[{ id := 0, name := "Destruct_MyDrop", traitId := 0, numTypeVars := 0, numConstVars := 0, numTraitClauses := 0, implTypeArgs := [1], methods := [(0, { funId := 1, typeArgs := [], constArgs := [], traitRefs := [] })] }]
+  functions := #[
+    { id := 0, name := "real_drop_helper", safety := .Safe, numTypeVars := 0, numConstVars := 0, numTraitClauses := 0, locals := [(0, 4), (1, 3)], args := [1], ret := 0, callingConvention := .Rust, start := 0, implicitWrites := false, blocks := [(0, { statements := [.Assign (.Local 0) (.Load (.Local 0))], terminator := .Return, kind := .Regular })] },
+    { id := 1, name := "MyDrop_drop_glue", safety := .Safe, numTypeVars := 0, numConstVars := 0, numTraitClauses := 0, locals := [(0, 4), (1, 3)], args := [1], ret := 0, callingConvention := .Rust, start := 0, implicitWrites := false, blocks := [(0, { statements := [], terminator := .Call (.Fun { funId := 0, typeArgs := [], constArgs := [], traitRefs := [] }) .Rust [.ByValue (.Load (.Local 1))] (.Local 0) (some 1) none, kind := .Regular }), (1, { statements := [], terminator := .Return, kind := .Regular })] },
+    { id := 2, name := "drop_caller", safety := .Safe, numTypeVars := 0, numConstVars := 0, numTraitClauses := 0, locals := [(0, 0), (1, 0), (2, 1)], args := [1, 2], ret := 0, callingConvention := .Rust, start := 0, implicitWrites := false,
+      blocks := [(0, { statements := [], terminator := .Drop (.Local 1) 0 (.Trait 0 0 [] [] [] none) 1 none none none [1], kind := .Regular }),
+                 (1, { statements := [], terminator := .Drop (.Local 2) 1 (.Fun { funId := 1, typeArgs := [], constArgs := [], traitRefs := [] }) 2 (some 3) none none [2], kind := .Regular }),
+                 (2, { statements := [.Assign (.Local 0) (.Load (.Local 1))], terminator := .Return, kind := .Regular }),
+                 (3, { statements := [], terminator := .ResumeUnwind, kind := .Cleanup })] }]}
+private def dropSmokeHelperFn : Function := { locals := ((SpecMap.empty.insert ⟨mkName 0⟩ MiniRust.Poly.unitTy).2.insert ⟨mkName 1⟩ (.Ptr (.Raw .None))).2, args := [⟨mkName 1⟩], ret := ⟨mkName 0⟩, calling_convention := .Rust, start := ⟨mkName 0⟩, implicit_writes := false, blocks := (SpecMap.empty.insert ⟨mkName 0⟩ { statements := [.Assign (.Local ⟨mkName 0⟩) (.Load (.Local ⟨mkName 0⟩))], terminator := .Return, kind := .Regular }).2 }
+private def dropSmokeGlueFn : Function := { locals := ((SpecMap.empty.insert ⟨mkName 0⟩ MiniRust.Poly.unitTy).2.insert ⟨mkName 1⟩ (.Ptr (.Raw .None))).2, args := [⟨mkName 1⟩], ret := ⟨mkName 0⟩, calling_convention := .Rust, start := ⟨mkName 0⟩, implicit_writes := false, blocks := ((SpecMap.empty.insert ⟨mkName 0⟩ { statements := [], terminator := .Call (.Constant (.FnPointer ⟨mkName 100⟩) (.Ptr .FnPtr)) .Rust [.ByValue (.Load (.Local ⟨mkName 1⟩))] (.Local ⟨mkName 0⟩) (some ⟨mkName 1⟩) none, kind := .Regular }).2.insert ⟨mkName 1⟩ { statements := [], terminator := .Return, kind := .Regular }).2 }
+private def dropSmokeCallerFn : Function :=
+  let locs := ((((SpecMap.empty.insert ⟨mkName 0⟩ smokeU64Ty).2.insert ⟨mkName 1⟩ smokeU64Ty).2.insert ⟨mkName 2⟩ dropSmokeStructTy).2.insert ⟨mkName 99⟩ MiniRust.Poly.unitTy).2
+  let blks := ((((((SpecMap.empty.insert ⟨mkName 0⟩ { statements := [.PlaceMention (.Local ⟨mkName 1⟩), .StorageDead ⟨mkName 1⟩], terminator := .Goto ⟨mkName 1⟩, kind := .Regular }).2.insert
+    ⟨mkName 1⟩ { statements := [.StorageLive ⟨mkName 99⟩], terminator := .Call (.Constant (.FnPointer ⟨mkName 101⟩) (.Ptr .FnPtr)) .Rust [.ByValue (.AddrOf (.Local ⟨mkName 2⟩) (.Raw .None))] (.Local ⟨mkName 99⟩) (some ⟨mkName 4⟩) (some ⟨mkName 5⟩), kind := .Regular }).2.insert
+    ⟨mkName 2⟩ { statements := [.Assign (.Local ⟨mkName 0⟩) (.Load (.Local ⟨mkName 1⟩))], terminator := .Return, kind := .Regular }).2.insert
+    ⟨mkName 3⟩ { statements := [], terminator := .ResumeUnwind, kind := .Cleanup }).2.insert
+    ⟨mkName 4⟩ (mkDropCleanupBlock ⟨mkName 99⟩ [2] 2 .Regular)).2.insert ⟨mkName 5⟩ (mkDropCleanupBlock ⟨mkName 99⟩ [2] 3 .Cleanup)).2
+  { locals := locs, args := [⟨mkName 1⟩, ⟨mkName 2⟩], ret := ⟨mkName 0⟩, calling_convention := .Rust, blocks := blks, start := ⟨mkName 0⟩, implicit_writes := false }
+private def dropSmokeProg : Program := { functions := (((SpecMap.empty.insert ⟨mkName 100⟩ dropSmokeHelperFn).2.insert ⟨mkName 101⟩ dropSmokeGlueFn).2.insert ⟨mkName 102⟩ dropSmokeCallerFn).2, start := ⟨mkName 102⟩, globals := SpecMap.empty, traits := SpecMap.empty, vtables := SpecMap.empty }
+private def dropSmokeTbl : MonoTables := buildMonoTablesForBundleProg MiniRust.X86_64 dropSmokeBundle dropSmokeProg
+private theorem smoke_drop_astFunInst : AstFunInst MiniRust.X86_64 dropSmokeBundle dropSmokeProg dropSmokeTbl (dropSmokeBundle.functions[2]' (by decide)) smokeEnv dropSmokeCallerFn := checkAstFunInst_sound MiniRust.X86_64 (cert := {}) (by cbv)
 
-theorem smoke_gcd_standardFunInst :
-    StandardFunInst MiniRust.X86_64 smokeBundle smokeProg smokeTbl
-      (smokeBundle.functions[1]' (by decide)) smokeEnv smokeGcdFn :=
-  checkStandardFunInst_sound MiniRust.X86_64 (cert := {}) (by cbv)
+-- `[P3-3]` Smoke 2: Two same-layout `(8B, align 8)` structs `ConstVal(u64)` / `DoubleVal(u64)` unsized to `&dyn Eval` (`[P2-1]`, `[P2-2]`)
+private def dynSmokeRefTy : Ty := .Ptr (.Ref .Immutable { layout := .TraitObject ⟨mkName 0⟩, inhabited := true, unsafe_cells := .TraitObject, freeze := true, unpin := true })
+private def dynSmokeBundle : PolyBundle := {
+  crateName := "dyn_smoke", targetTriple := "x86_64-unknown-linux-gnu", targetPtrBytes := 8
+  polyTypes := #[.Int smokeIntType, .Adt 0 [] [] [], .Adt 1 [] [] [], .RawPtr 1, .RawPtr 2, .DynTrait 0 [] true true, .Ref .Immutable 5, .VTablePtr 0]
+  monoTypes := #[], traitRefs := #[], startFn := some 2, globals := #[], traitImpls := #[], traits := #[{ id := 0, name := "Eval", methods := ["eval"] }]
+  adts := #[{ id := 0, name := "ConstVal", numTypeVars := 0, numConstVars := 0, numTraitClauses := 0, isUnsafeCell := false, isBox := false, kind := .Struct [0] },
+            { id := 1, name := "DoubleVal", numTypeVars := 0, numConstVars := 0, numTraitClauses := 0, isUnsafeCell := false, isBox := false, kind := .Struct [0] }]
+  oracle := { entries := [{ declId := 0, name := "ConstVal", typeArgs := [], constArgs := [], monoTy := dropSmokeStructTy, pointeeInfo := some dropSmokePt, markerTraitsExact := true },
+                          { declId := 1, name := "DoubleVal", typeArgs := [], constArgs := [], monoTy := dropSmokeStructTy, pointeeInfo := some dropSmokePt, markerTraitsExact := true }] }
+  vtables := #[{ id := 0, name := "vt_ConstVal", traitId := 0, numTypeVars := 0, numConstVars := 0, numTraitClauses := 0, selfTy := 1, methods := [(0, { funId := 0, typeArgs := [], constArgs := [], traitRefs := [] })] },
+               { id := 1, name := "vt_DoubleVal", traitId := 0, numTypeVars := 0, numConstVars := 0, numTraitClauses := 0, selfTy := 2, methods := [(0, { funId := 1, typeArgs := [], constArgs := [], traitRefs := [] })] }]
+  functions := #[
+    { id := 0, name := "ConstVal::eval", safety := .Safe, numTypeVars := 0, numConstVars := 0, numTraitClauses := 0, locals := [(0, 0), (1, 3)], args := [1], ret := 0, callingConvention := .Rust, start := 0, implicitWrites := false, blocks := [(0, { statements := [.Assign (.Local 0) (.Load (.Field (.Deref (.Load (.Local 1)) 1) 0))], terminator := .Return, kind := .Regular })] },
+    { id := 1, name := "DoubleVal::eval", safety := .Safe, numTypeVars := 0, numConstVars := 0, numTraitClauses := 0, locals := [(0, 0), (1, 4)], args := [1], ret := 0, callingConvention := .Rust, start := 0, implicitWrites := false, blocks := [(0, { statements := [.Assign (.Local 0) (.BinOp (.Int .Mul) (.Load (.Field (.Deref (.Load (.Local 1)) 2) 0)) (.Constant (.Int 2 smokeIntType) 0))], terminator := .Return, kind := .Regular })] },
+    { id := 2, name := "dyn_unsize", safety := .Safe, numTypeVars := 0, numConstVars := 0, numTraitClauses := 0, locals := [(0, 6), (1, 6), (2, 1), (3, 2)], args := [], ret := 0, callingConvention := .Rust, start := 0, implicitWrites := false,
+      blocks := [(0, { statements := [.Assign (.Local 0) (.BinOp (.ConstructWidePointer 6 false) (.AddrOf (.Local 2) 3) (.Constant (.VTablePtr 0 0 [] [] []) 7)), .Assign (.Local 1) (.BinOp (.ConstructWidePointer 6 false) (.AddrOf (.Local 3) 4) (.Constant (.VTablePtr 1 0 [] [] []) 7))], terminator := .Return, kind := .Regular })] }]}
+private def dynConstEvalFn : Function := { locals := ((SpecMap.empty.insert ⟨mkName 0⟩ smokeU64Ty).2.insert ⟨mkName 1⟩ (.Ptr (.Raw .None))).2, args := [⟨mkName 1⟩], ret := ⟨mkName 0⟩, calling_convention := .Rust, start := ⟨mkName 0⟩, implicit_writes := false, blocks := (SpecMap.empty.insert ⟨mkName 0⟩ { statements := [.Assign (.Local ⟨mkName 0⟩) (.Load (.Field (.Deref (.Load (.Local ⟨mkName 1⟩)) dropSmokeStructTy) 0))], terminator := .Return, kind := .Regular }).2 }
+private def dynDoubleEvalFn : Function := { locals := ((SpecMap.empty.insert ⟨mkName 0⟩ smokeU64Ty).2.insert ⟨mkName 1⟩ (.Ptr (.Raw .None))).2, args := [⟨mkName 1⟩], ret := ⟨mkName 0⟩, calling_convention := .Rust, start := ⟨mkName 0⟩, implicit_writes := false, blocks := (SpecMap.empty.insert ⟨mkName 0⟩ { statements := [.Assign (.Local ⟨mkName 0⟩) (.BinOp (.Int .Mul) (.Load (.Field (.Deref (.Load (.Local ⟨mkName 1⟩)) dropSmokeStructTy) 0)) (.Constant (.Int 2) smokeU64Ty))], terminator := .Return, kind := .Regular }).2 }
+private def dynUnsizeFn : Function :=
+  let locs := ((((SpecMap.empty.insert ⟨mkName 0⟩ dynSmokeRefTy).2.insert ⟨mkName 1⟩ dynSmokeRefTy).2.insert ⟨mkName 2⟩ dropSmokeStructTy).2.insert ⟨mkName 3⟩ dropSmokeStructTy).2
+  let pt : PtrType := .Ref .Immutable { layout := .TraitObject ⟨mkName 0⟩, inhabited := true, unsafe_cells := .TraitObject, freeze := true, unpin := true }
+  let blks := (SpecMap.empty.insert ⟨mkName 0⟩ { statements := [.Assign (.Local ⟨mkName 0⟩) (.BinOp (.ConstructWidePointer pt) (.AddrOf (.Local ⟨mkName 2⟩) (.Raw .None)) (.Constant (.VTablePointer ⟨mkName 300⟩) (.Ptr (.VTablePtr ⟨mkName 0⟩)))), .Assign (.Local ⟨mkName 1⟩) (.BinOp (.ConstructWidePointer pt) (.AddrOf (.Local ⟨mkName 3⟩) (.Raw .None)) (.Constant (.VTablePointer ⟨mkName 301⟩) (.Ptr (.VTablePtr ⟨mkName 0⟩))))], terminator := .Return, kind := .Regular }).2
+  { locals := locs, args := [], ret := ⟨mkName 0⟩, calling_convention := .Rust, blocks := blks, start := ⟨mkName 0⟩, implicit_writes := false }
+private def dynSmokeProg : Program := {
+  functions := (((SpecMap.empty.insert ⟨mkName 201⟩ dynDoubleEvalFn).2.insert ⟨mkName 200⟩ dynConstEvalFn).2.insert ⟨mkName 202⟩ dynUnsizeFn).2
+  start := ⟨mkName 202⟩, globals := SpecMap.empty, traits := SpecMap.empty
+  vtables := ((SpecMap.empty.insert ⟨mkName 301⟩ { trait_name := ⟨mkName 0⟩, size := Size.fromBytesConst 8, align := ⟨3⟩, cells := [], methods := (SpecMap.empty.insert ⟨mkName 0⟩ ⟨mkName 201⟩).2 }).2.insert ⟨mkName 300⟩ { trait_name := ⟨mkName 0⟩, size := Size.fromBytesConst 8, align := ⟨3⟩, cells := [], methods := (SpecMap.empty.insert ⟨mkName 0⟩ ⟨mkName 200⟩).2 }).2 }
+private def dynSmokeTbl : MonoTables := buildMonoTablesForBundleProg MiniRust.X86_64 dynSmokeBundle dynSmokeProg
+private theorem smoke_dyn_astFunInst : AstFunInst MiniRust.X86_64 dynSmokeBundle dynSmokeProg dynSmokeTbl (dynSmokeBundle.functions[2]' (by decide)) smokeEnv dynUnsizeFn := checkAstFunInst_sound MiniRust.X86_64 (cert := {}) (by cbv)
+
+-- `[P2-3]` Hint synthesis smoke: zero-length `.Repeat` + non-enum `.GetDiscriminant`
+private def hintSmokeBundle : PolyBundle := {
+  crateName := "hint_smoke", targetTriple := "x86_64-unknown-linux-gnu", targetPtrBytes := 8
+  polyTypes := #[.Int smokeIntType, .Array 0 (.Int 0 smokeIntType), .Int { signed := .Unsigned, size := ⟨1⟩ }]
+  monoTypes := #[], traitRefs := #[], oracle := { entries := [] }, adts := #[], traits := #[], traitImpls := #[], globals := #[], vtables := #[], startFn := some 0
+  functions := #[
+    { id := 0, name := "hint_fn", safety := .Safe, numTypeVars := 0, numConstVars := 0, numTraitClauses := 0, locals := [(0, 0), (1, 1), (2, 2)], args := [0], ret := 0, callingConvention := .Rust, start := 0, implicitWrites := false,
+      blocks := [(0, { statements := [.Assign (.Local 1) (.Repeat (.Constant (.Int 7 smokeIntType) 0) (.Int 0 smokeIntType) 1), .Assign (.Local 2) (.GetDiscriminant (.Local 0) (some 0))], terminator := .Return, kind := .Regular })] }] }
+private def hintSmokeFn : Function :=
+  let locs := (((SpecMap.empty.insert ⟨mkName 0⟩ smokeU64Ty).2.insert ⟨mkName 1⟩ (.Array smokeU64Ty 0)).2.insert ⟨mkName 2⟩ (.Int { signed := .Unsigned, size := ⟨1⟩ })).2
+  let blks := (SpecMap.empty.insert ⟨mkName 0⟩ { statements := [.Assign (.Local ⟨mkName 1⟩) (.Tuple [] (.Array smokeU64Ty 0)), .Assign (.Local ⟨mkName 2⟩) (.Constant (.Int 0) (.Int { signed := .Unsigned, size := ⟨1⟩ }))], terminator := .Return, kind := .Regular }).2
+  { locals := locs, args := [⟨mkName 0⟩], ret := ⟨mkName 0⟩, calling_convention := .Rust, blocks := blks, start := ⟨mkName 0⟩, implicit_writes := false }
+private def hintSmokeProg : Program := { functions := (SpecMap.empty.insert ⟨mkName 0⟩ hintSmokeFn).2, start := ⟨mkName 0⟩, globals := SpecMap.empty, traits := SpecMap.empty, vtables := SpecMap.empty }
+private def hintSmokeTbl : MonoTables := buildMonoTablesForBundleProg MiniRust.X86_64 hintSmokeBundle hintSmokeProg
+private theorem smoke_hint_astFunInst : AstFunInst MiniRust.X86_64 hintSmokeBundle hintSmokeProg hintSmokeTbl (hintSmokeBundle.functions[0]' (by decide)) smokeEnv hintSmokeFn :=
+  checkAstFunInst_sound MiniRust.X86_64 (cert := { blocks := [(0, { hints := [.val (.Constant (.Int 7) smokeU64Ty), .place (.Local ⟨mkName 0⟩)] })] }) (by cbv)
 
 example :
-    (buildStandardFunInstCert? MiniRust.X86_64 smokeBundle smokeProg smokeTbl
-      (smokeBundle.functions[0]' (by decide)) smokeEnv smokeCalleeFn).isSome = true := by
-  cbv
+    (dropCalleeNeedsDropTotal? MiniRust.X86_64 dropSmokeBundle smokeEnv (.Trait 0 0 [] [] [] none) .noopDestruct,
+     dropCalleeNeedsDropTotal? MiniRust.X86_64 dropSmokeBundle smokeEnv (.Trait 1 0 [] [] [] none) (.mono { funId := 1, env := smokeEnv }),
+     dropCalleeNeedsDropTotal? MiniRust.X86_64 dropSmokeBundle smokeEnv (.Fun { funId := 1, typeArgs := [], constArgs := [], traitRefs := [] }) (.mono { funId := 1, env := smokeEnv }),
+     dynSmokeTbl.vtOfKey { globalId := 0, env := smokeEnv },
+     dynSmokeTbl.vtOfKey { globalId := 1, env := smokeEnv },
+     (buildAstFunInstCert? MiniRust.X86_64 hintSmokeBundle hintSmokeProg hintSmokeTbl (hintSmokeBundle.functions[0]' (by decide)) smokeEnv hintSmokeFn).isSome) =
+    (.ok false, .ok true, .ok true, some ⟨mkName 300⟩, some ⟨mkName 301⟩, true) := by cbv
 
 end SmokeTests
 

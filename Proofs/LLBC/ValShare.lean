@@ -2344,11 +2344,15 @@ mutual
                     | zero => dsimp only [step_fupdN]; iintro ⟨%hf, _⟩; cases hf
                     | succ af' =>
                       dsimp only
-                      have _ha : af' < aliasFuel := by rw [haf]; exact Nat.lt_succ_self af'
-                      have hstep := hShareable.step (.adtAlias hgp hrl htrs hadt hct hkind)
-                      exact evalOwnPlace_share_keyed κ hShareWf
-                        (TyApp.polyWith nst inner subApps mConsts' subTrArgs)
-                        hstep γt p v E F af' hno hbot
+                      by_cases hmid : TyApp.resolve? T pc κ
+                          (TyApp.polyWith nst inner subApps mConsts' subTrArgs) false 64 = .ok rty
+                      · simp only [subApps, subTrArgs, guardAliasResolve_true hmid]
+                        have _ha : af' < aliasFuel := by rw [haf]; exact Nat.lt_succ_self af'
+                        have hstep := hShareable.step (.adtAlias hgp hrl htrs hadt hct hkind)
+                        exact evalOwnPlace_share_keyed κ hShareWf
+                          (TyApp.polyWith nst inner subApps mConsts' subTrArgs)
+                          hstep γt p v E F af' hno hbot
+                      · simp only [subApps, subTrArgs, guardAliasResolve_false hmid]; iintro ⟨%hf, _⟩; cases hf
                   | Struct fields =>
                     dsimp only
                     let fieldApps := fields.map (fun fid => TyApp.poly fid subApps mConsts' subTrArgs)
@@ -3154,24 +3158,31 @@ mutual
                     | succ af' =>
                       rw [haf] at hmask
                       dsimp only at hmask ⊢
-                      have _ha : af' < aliasFuel := by rw [haf]; exact Nat.lt_succ_self af'
-                      have hstep := hShareable.step (.adtAlias hgp hrl htrs hadt hct hkind)
-                      have hmask_al : unshareMaskApp κ hShareWf
-                          (TyApp.polyWith nst inner subApps mConsts' subTrArgs) v_sh af' ⊆ E := by
-                        simpa only [subApps, subTrArgs] using hmask
-                      have hrec := evalShrPlace_unshare_keyed κ hShareWf
-                        (TyApp.polyWith nst inner subApps mConsts' subTrArgs) hstep γt p v_sh E F af' hmask_al
-                      rw [hkind]; dsimp only
-                      iintro ⟨Hsh, Hpool⟩
-                      iapply (step_fupdN_fupd_apply_wand hrec)
-                      isplitl [Hsh Hpool]; · iframe Hsh Hpool
-                      iintro ⟨%v, %hrel, Hown, Hpool'⟩
-                      iexists v
-                      isplitr; · ipureintro; exact hrel
-                      unfold evalOwnPlacePoly; rw [hres, hrl, htrs, hgp]; dsimp only
-                      clean_outer_loan_rel hrel
-                      rw [hadt, hct]; dsimp only; rw [hkind]; dsimp only
-                      iframe Hown Hpool'
+                      by_cases hmid : TyApp.resolve? T pc κ
+                          (TyApp.polyWith nst inner subApps mConsts' subTrArgs) false 64 = .ok rty
+                      · have _ha : af' < aliasFuel := by rw [haf]; exact Nat.lt_succ_self af'
+                        have hstep := hShareable.step (.adtAlias hgp hrl htrs hadt hct hkind)
+                        have hmask_al : unshareMaskApp κ hShareWf
+                            (TyApp.polyWith nst inner subApps mConsts' subTrArgs) v_sh af' ⊆ E := by
+                          simpa only [subApps, subTrArgs] using hmask
+                        have hrec := evalShrPlace_unshare_keyed κ hShareWf
+                          (TyApp.polyWith nst inner subApps mConsts' subTrArgs) hstep γt p v_sh E F af' hmask_al
+                        rw [hkind]; dsimp only
+                        rw [guardAliasResolve_true hmid]
+                        iintro ⟨Hsh, Hpool⟩
+                        iapply (step_fupdN_fupd_apply_wand hrec)
+                        isplitl [Hsh Hpool]; · iframe Hsh Hpool
+                        iintro ⟨%v, %hrel, Hown, Hpool'⟩
+                        iexists v
+                        isplitr; · ipureintro; exact hrel
+                        unfold evalOwnPlacePoly; rw [hres, hrl, htrs, hgp]; dsimp only
+                        clean_outer_loan_rel hrel
+                        rw [hadt, hct]; dsimp only; rw [hkind]; dsimp only
+                        rw [guardAliasResolve_true hmid]
+                        iframe Hown Hpool'
+                      · rw [hkind]; dsimp only
+                        simp only [subApps, subTrArgs, guardAliasResolve_false hmid]
+                        iintro ⟨%hf, _⟩; cases hf
                   · split at hmask
                     · rename_i inner heq; exact absurd ⟨inner, heq⟩ hal
                     split

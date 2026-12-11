@@ -18,11 +18,10 @@ This module provides the final glue connecting verified LLBC function/program pr
      1. `IO.FS.readFile` reads the `.llbc` JSON artifact from disk.
      2. `Lean.Json.parse` and `MiniRust.LLBC.parseLlbcJson` parse the crate (failing closed
         if `krate.hasErrors = true`).
-     3. `MiniRust.LLBC.importLlbc? MiniRust.X86_64` lowers the LLBC crate to `fooRustcBundle`.
-     4. `MiniRust.Poly.completeBundleOracle? MiniRust.X86_64` completes layout oracle entries
-        into `fooBundle`.
-     5. `MiniRust.Poly.monomorphize? MiniRust.X86_64` monomorphizes `fooBundle` into
-        `fooMonoProg : MiniRust.Program`.
+     3. `MiniRust.LLBC.importLlbcStrict? MiniRust.X86_64` lowers the LLBC crate and verifies
+        its fixed layout oracle into `fooRustcBundle` (`fooBundle`).
+     4. `MiniRust.Poly.monomorphizeWithWarnings? MiniRust.X86_64` monomorphizes `fooBundle` into
+        `fooMonoProg : MiniRust.Program`, checking `Program.checkWf` and `checkBundleOracle`.
    * `import_llbc` defines `fooCrate`, `fooRustcBundle`, `fooBundle`, and `fooMonoProg` directly
      from the elaborator's compiled-code output; it does **not** emit a proof term or `#guard`
      equation for `monomorphize? X86_64 fooBundle = .ok fooMonoProg`. Because `monomorphize?`
@@ -496,8 +495,8 @@ theorem llbc_poly_verified_program_raw_1step_safety {GF : BundledGFunctors}
     (hmono : monomorphize? T bundle fuel = .ok prog)
     (hInit : prog.InitOk T = true)
     (horacle : OracleValid T (traitsStubProgram bundle) bundle)
-    (hpolyWf : BundlePolyTysWf T prog bundle)
-    (hexact : ∀ declId, OracleDeclExactNonLegacy T prog bundle declId)
+    (hpolyWf : BundlePolyTysWf T prog bundle.withFreshClosures)
+    (hexact : ∀ declId, OracleDeclExactNonLegacy T prog bundle.withFreshClosures declId)
     (hOracle : OracleNoCycleStubs bundle)
     (hfn_lt : prog.functions.entries.length < UInt32.size)
     (hvt_lt : prog.vtables.entries.length < UInt32.size)
@@ -515,14 +514,14 @@ theorem llbc_poly_verified_program_raw_1step_safety {GF : BundledGFunctors}
         (γt : LLBCThreadId) (pc : ProgCtx T)
         (tbl : MonoTables) (mainId : Nat) (mainName : FnName)
         (pf : PolyFunction) (mainFn : Function),
-      pc.bundle = bundle →
+      pc.bundle = bundle.withFreshClosures →
       pc.env.prog = prog →
       (hpc_stdout : pc.env.stdout = .Stdout) →
       (hpc_stderr : pc.env.stderr = .Stderr) →
-      MonoBundleSoundSpec T bundle prog tbl mainId mainName →
-      findFun? bundle mainId = .ok pf →
+      MonoBundleSoundSpec T bundle.withFreshClosures prog tbl mainId mainName →
+      findFun? bundle.withFreshClosures mainId = .ok pf →
       prog.functions.get mainName = some mainFn →
-      FunInst T bundle prog tbl pf { tyArgs := [], constArgs := [], traitArgs := [] } mainFn →
+      FunInstFull T bundle.withFreshClosures prog tbl pf { tyArgs := [], constArgs := [], traitArgs := [] } mainFn →
       ∃ (mainSpec : LFnSpec GF),
         ⊢ NaPool γt ⊤ -∗
           listSep (global_init_res T pc.env) prog.globals.entries -∗
@@ -572,8 +571,8 @@ theorem llbc_poly_verified_program_no_ub_panic_abort {GF : BundledGFunctors}
     (hmono : monomorphize? T bundle fuel = .ok prog)
     (hInit : prog.InitOk T = true)
     (horacle : OracleValid T (traitsStubProgram bundle) bundle)
-    (hpolyWf : BundlePolyTysWf T prog bundle)
-    (hexact : ∀ declId, OracleDeclExactNonLegacy T prog bundle declId)
+    (hpolyWf : BundlePolyTysWf T prog bundle.withFreshClosures)
+    (hexact : ∀ declId, OracleDeclExactNonLegacy T prog bundle.withFreshClosures declId)
     (hOracle : OracleNoCycleStubs bundle)
     (hfn_lt : prog.functions.entries.length < UInt32.size)
     (hvt_lt : prog.vtables.entries.length < UInt32.size)
@@ -593,14 +592,14 @@ theorem llbc_poly_verified_program_no_ub_panic_abort {GF : BundledGFunctors}
         (γt : LLBCThreadId) (pc : ProgCtx T)
         (tbl : MonoTables) (mainId : Nat) (mainName : FnName)
         (pf : PolyFunction) (mainFn : Function),
-      pc.bundle = bundle →
+      pc.bundle = bundle.withFreshClosures →
       pc.env.prog = prog →
       (hpc_stdout : pc.env.stdout = .Stdout) →
       (hpc_stderr : pc.env.stderr = .Stderr) →
-      MonoBundleSoundSpec T bundle prog tbl mainId mainName →
-      findFun? bundle mainId = .ok pf →
+      MonoBundleSoundSpec T bundle.withFreshClosures prog tbl mainId mainName →
+      findFun? bundle.withFreshClosures mainId = .ok pf →
       prog.functions.get mainName = some mainFn →
-      FunInst T bundle prog tbl pf { tyArgs := [], constArgs := [], traitArgs := [] } mainFn →
+      FunInstFull T bundle.withFreshClosures prog tbl pf { tyArgs := [], constArgs := [], traitArgs := [] } mainFn →
       ∃ (mainSpec : LFnSpec GF),
         ⊢ NaPool γt ⊤ -∗
           listSep (global_init_res T pc.env) prog.globals.entries -∗
@@ -651,8 +650,8 @@ theorem llbc_poly_verified_program_adv_1step_safety {GF : BundledGFunctors}
     (hmono : monomorphize? T bundle fuel = .ok prog)
     (hInit : prog.InitOk T = true)
     (horacle : OracleValid T (traitsStubProgram bundle) bundle)
-    (hpolyWf : BundlePolyTysWf T prog bundle)
-    (hexact : ∀ declId, OracleDeclExactNonLegacy T prog bundle declId)
+    (hpolyWf : BundlePolyTysWf T prog bundle.withFreshClosures)
+    (hexact : ∀ declId, OracleDeclExactNonLegacy T prog bundle.withFreshClosures declId)
     (hOracle : OracleNoCycleStubs bundle)
     (hfn_lt : prog.functions.entries.length < UInt32.size)
     (hvt_lt : prog.vtables.entries.length < UInt32.size)
@@ -670,14 +669,14 @@ theorem llbc_poly_verified_program_adv_1step_safety {GF : BundledGFunctors}
         (γt : LLBCThreadId) (pc : ProgCtx T)
         (tbl : MonoTables) (mainId : Nat) (mainName : FnName)
         (pf : PolyFunction) (mainFn : Function),
-      pc.bundle = bundle →
+      pc.bundle = bundle.withFreshClosures →
       pc.env.prog = prog →
       (hpc_stdout : pc.env.stdout = .Stdout) →
       (hpc_stderr : pc.env.stderr = .Stderr) →
-      MonoBundleSoundSpec T bundle prog tbl mainId mainName →
-      findFun? bundle mainId = .ok pf →
+      MonoBundleSoundSpec T bundle.withFreshClosures prog tbl mainId mainName →
+      findFun? bundle.withFreshClosures mainId = .ok pf →
       prog.functions.get mainName = some mainFn →
-      FunInst T bundle prog tbl pf { tyArgs := [], constArgs := [], traitArgs := [] } mainFn →
+      FunInstFull T bundle.withFreshClosures prog tbl pf { tyArgs := [], constArgs := [], traitArgs := [] } mainFn →
       ∃ (mainSpec : LFnSpec GF),
         ⊢ NaPool γt ⊤ -∗
           listSep (global_init_res T pc.env) prog.globals.entries -∗
@@ -748,7 +747,7 @@ theorem llbc_poly_main_verified_program_no_ub_panic_abort {T : Type} [Target T]
       MonoBundleSoundSpec T bundle prog tbl mainId mainName →
       findFun? bundle mainId = .ok pf →
       prog.functions.get mainName = some mainFn →
-      FunInst T bundle prog tbl pf { tyArgs := [], constArgs := [], traitArgs := [] } mainFn →
+      FunInstFull T bundle prog tbl pf { tyArgs := [], constArgs := [], traitArgs := [] } mainFn →
       ∃ (mainSpec : LFnSpec LLBCGF),
         ⊢ NaPool γt ⊤ -∗
           listSep (global_init_res T pc.env) prog.globals.entries -∗
@@ -818,7 +817,7 @@ theorem llbc_poly_main_verified_program_raw_1step_safety {T : Type} [Target T]
       MonoBundleSoundSpec T bundle prog tbl mainId mainName →
       findFun? bundle mainId = .ok pf →
       prog.functions.get mainName = some mainFn →
-      FunInst T bundle prog tbl pf { tyArgs := [], constArgs := [], traitArgs := [] } mainFn →
+      FunInstFull T bundle prog tbl pf { tyArgs := [], constArgs := [], traitArgs := [] } mainFn →
       ∃ (mainSpec : LFnSpec LLBCGF),
         ⊢ NaPool γt ⊤ -∗
           listSep (global_init_res T pc.env) prog.globals.entries -∗

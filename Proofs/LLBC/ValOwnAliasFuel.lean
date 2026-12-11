@@ -896,11 +896,11 @@ mutual
                               { tyArgs := rTys, constArgs := cArgs, traitArgs := rTrs }
                               adt inner tArgs tyApps cArgs trArgs cArgs' trArgs' mConsts' rTraits'
                               k' (fun id => (sem.adtEnv id).map (·.isContractive)) structFuel nst nst hct] at hdepth
-                            exact evalOwnNoAddr_aliasFuel_eq κ Φ
+                            exact congrArg (guardAliasResolve _) (evalOwnNoAddr_aliasFuel_eq κ Φ
                               (TyApp.polyWith nst inner (mkAdtSubApps pc.bundle adt tArgs tyApps cArgs trArgs nst)
                                 mConsts' (buildTraitArgs pc.bundle tyApps cArgs trArgs trArgs' rTraits'))
                               γt v (k := k') (structFuel := structFuel) (af₁ := af₁') (af₂ := af₂')
-                              hdepth (by omega) (by omega)
+                              hdepth (by omega) (by omega))
                     · have hnotAlias : ∀ inner, adt.kind ≠ .Alias inner := fun inner h => hal ⟨inner, h⟩
                       cases he : sem.adtEnv declId with
                       | some _ =>
@@ -1213,11 +1213,11 @@ mutual
                               { tyArgs := rTys, constArgs := cArgs, traitArgs := rTrs }
                               adt inner tArgs tyApps cArgs trArgs cArgs' trArgs' mConsts' rTraits'
                               k' (fun id => (sem.adtEnv id).map (·.isContractive)) structFuel nst nst hct] at hdepth
-                            exact evalOwnPlace_aliasFuel_eq κ Φ
+                            exact congrArg (guardAliasResolve _) (evalOwnPlace_aliasFuel_eq κ Φ
                               (TyApp.polyWith nst inner (mkAdtSubApps pc.bundle adt tArgs tyApps cArgs trArgs nst)
                                 mConsts' (buildTraitArgs pc.bundle tyApps cArgs trArgs trArgs' rTraits'))
                               γt p v (k := k') (structFuel := structFuel) (af₁ := af₁') (af₂ := af₂')
-                              hdepth (by omega) (by omega)
+                              hdepth (by omega) (by omega))
                     · have hnotAlias : ∀ inner, adt.kind ≠ .Alias inner := fun inner h => hal ⟨inner, h⟩
                       cases he : sem.adtEnv declId with
                       | some _ =>
@@ -1578,11 +1578,11 @@ mutual
                             { tyArgs := rTys, constArgs := cArgs, traitArgs := rTrs }
                             adt inner tArgs tyApps cArgs trArgs cArgs' trArgs' mConsts' rTraits'
                             k' (fun id => (sem.adtEnv id).map (·.isContractive)) structFuel nst nst hct] at hdepth
-                          exact evalShrPlace_aliasFuel_eq κ Φ
+                          exact congrArg (guardAliasResolve _) (evalShrPlace_aliasFuel_eq κ Φ
                             (TyApp.polyWith nst inner (mkAdtSubApps pc.bundle adt tArgs tyApps cArgs trArgs nst)
                               mConsts' (buildTraitArgs pc.bundle tyApps cArgs trArgs trArgs' rTraits'))
                             γt q p v (k := k') (structFuel := structFuel) (af₁ := af₁') (af₂ := af₂')
-                            hdepth (by omega) (by omega)
+                            hdepth (by omega) (by omega))
                   · have hnotAlias : ∀ inner, adt.kind ≠ .Alias inner := fun inner h => hal ⟨inner, h⟩
                     cases he : sem.adtEnv declId with
                     | some _ =>

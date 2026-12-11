@@ -30,7 +30,7 @@ cd tcb && lake build
    - `LLBC/Import/Destructure.lean` — structured LLBC (`Loop`, `Switch`, `Break`, `Continue`) → flat polymorphic CFG (`CfgBody`).
    - `LLBC/Import/Oracle.lean` — extracts a concrete `rustc` `LayoutOracle` (layouts, niches, `UnsafeCell` intervals, RFC 3467 `Freeze`/`Unpin`/`UnsafeUnpin` marker traits) from Charon's `TypeDecl` layouts.
    - `LLBC/Import/Lower.lean` — lowers `LLBC.Crate` into a `PolyBundle` (`lowerCrateToPoly`, `importLlbcStrict?`; Tree Borrows retags, intrinsics, ABI/attribute/target-feature checks, statics, vtables, drops).
-   - `LLBC/Import/Meta.lean` — elaboration-time `import_llbc "<path>.llbc" as <prefix>` macro (with optional `(allowHarnessIntrinsics := true)`, defaulting strictly to `false` and emitting a compiler warning when enabled) bridging an `.llbc` artifact on disk into Lean kernel definitions (`Crate`, `PolyBundle`, `Program`) using strictly TCB `rustc`-layout verification (zero fallback layout synthesis).
+   - `LLBC/Import/Meta.lean` — elaboration-time `import_llbc "<path>.llbc" as <prefix>` macro (with optional `(allowHarnessIntrinsics := true)` defaulting strictly to `false` and logged via `Lean.logInfo`, `(compile := true/false)` defaulting to `effBundle.functions.size <= 500`, and `(quietWarnings := true/false)` defaulting to `false` while `atomic:*` notes log via `Lean.logInfo` and remaining `importWarnings`/`MonoState.warnings` log via `Lean.logWarning`) bridging an `.llbc` artifact on disk into Lean kernel definitions (`Crate`, `PolyBundle`, `Program`) using strictly TCB `rustc`-layout verification (zero fallback layout synthesis).
 
 ## TCB Documentation & Audit Trail
 

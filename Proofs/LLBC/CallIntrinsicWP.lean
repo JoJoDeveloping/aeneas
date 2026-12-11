@@ -2193,12 +2193,57 @@ private theorem appendStaticInitChain_fst (entries : List StaticInitEntry) (flag
   | nil => rfl
   | cons _ _ => unfold appendStaticInitChain Id.run; rfl
 
+private theorem foldl_max_ge_ci (xs : List Nat) (a : Nat) : a ≤ xs.foldl max a := by
+  induction xs generalizing a with
+  | nil => exact Nat.le_refl _
+  | cons x rest ih => exact Nat.le_trans (Nat.le_max_left a x) (ih (max a x))
+
+private theorem foldl_max_fst_ge_ci {α : Type} (xs : List (Nat × α)) (a : Nat) :
+    a ≤ xs.foldl (fun m p => max m p.1) a := by
+  induction xs generalizing a with
+  | nil => exact Nat.le_refl _
+  | cons x rest ih => exact Nat.le_trans (Nat.le_max_left a x.1) (ih (max a x.1))
+
+private theorem promTermStep_nl_nb_bound {bundle : PolyBundle} {prog : Program} {tbl : MonoTables}
+    {env : MonoEnv} {promotedSubs : List (Nat × GlobalName × Ty)} {effInStaticInit : Bool}
+    {localTrees : List (Nat × PointeeOnlyTree)} {uwKindOf : Nat → BbKind → BbKind}
+    {term : PolyTerminator} {blkKind : BbKind}
+    {loc0 loc1 : SpecMap LocalName Ty} {nl0 nl1 nb0 nb1 : Nat}
+    {blks0 blks1 : SpecMap BbName BasicBlock} {s0 s1 : MonoState}
+    {termStmts : List Statement} {mTerm : Terminator}
+    (h : PromTermStep T bundle prog tbl env promotedSubs effInStaticInit localTrees uwKindOf
+      term blkKind loc0 nl0 nb0 blks0 s0 termStmts mTerm loc1 nl1 nb1 blks1 s1) :
+    nl1 ≤ nl0 + 2 ∧ nb1 ≤ nb0 + 2 := by
+  cases h with
+  | dropCallNoStage _ _ _ _ _ _ _ _ _ hbr =>
+    rcases hbr with ⟨_, _, hnb, _⟩ | ⟨_, _, hnb, _⟩ <;> omega
+  | dropCallStage _ _ _ _ _ _ _ _ _ _ _ _ hbr =>
+    rcases hbr with ⟨_, _, hnb, _⟩ | ⟨_, _, hnb, _⟩ <;> omega
+  | _ => omega
+
+private theorem promBlocksWf_nl_nb_bound {bundle : PolyBundle} {prog : Program} {tbl : MonoTables}
+    {env : MonoEnv} {promotedSubs : List (Nat × GlobalName × Ty)} {effInStaticInit : Bool}
+    {localTrees : List (Nat × PointeeOnlyTree)} {uwKindOf : Nat → BbKind → BbKind}
+    {blocks : List (Nat × PolyBasicBlock)}
+    {loc0 loc1 : SpecMap LocalName Ty} {nl0 nl1 nb0 nb1 : Nat}
+    {blks0 blks1 : SpecMap BbName BasicBlock}
+    (h : PromBlocksWf T bundle prog tbl env promotedSubs effInStaticInit localTrees uwKindOf
+      blocks loc0 nl0 nb0 blks0 loc1 nl1 nb1 blks1) :
+    nl1 ≤ nl0 + 2 * blocks.length ∧ nb1 ≤ nb0 + 2 * blocks.length := by
+  induction h with
+  | nil => simp
+  | cons hinst _ ih =>
+    obtain ⟨_, _, _, _, _, _, _, _, _, _, _, _, hstep, _⟩ := hinst.block_ok
+    have hb := promTermStep_nl_nb_bound hstep
+    simp only [List.length_cons]
+    omega
+
 private theorem promotedFunInst_outer_cases {bundle : PolyBundle} {prog : Program} {tbl : MonoTables}
     {pf : PolyFunction} {env : MonoEnv} {fn : Function}
     (h : PromotedFunInst T bundle prog tbl pf env fn)
     (hkind : pf.constInitKind = .ConstOrPromoted)
     (hstart : fn.start = ⟨mkName 0⟩)
-    (hmax_bid : pf.blocks.foldl (fun m p => max m p.1) 0 + 1 < UInt32.size) :
+    (hmax_bid : 1 + pf.blocks.foldl (fun m p => max m p.1) pf.start + 2 * pf.blocks.length < UInt32.size) :
     ∃ (retTy : Ty) (retBufName flagName lockName : GlobalName) (innerFnName : FnName)
       (innerCyclicGids : List Nat) (preEntries postEntries : List StaticInitEntry)
       (preStartBb postStartBb pubStartBb : BbName)
@@ -2226,12 +2271,14 @@ private theorem promotedFunInst_outer_cases {bundle : PolyBundle} {prog : Progra
       fn.blocks = (constOuterHeaderBlks pf retTy retBufName flagName lockName innerFnName preStartBb postStartBb ++
         extraBlks).foldl (fun acc p => (acc.insert p.1 p.2).2) SpecMap.empty := by
   cases h with
-  | regularPromoted _ _ _ hk => rw [hkind] at hk; cases hk
-  | staticInit _ _ _ hk => rw [hkind] at hk; cases hk
-  | constOrPromotedInner _ _ _ _ _ _ _ _ _ maxLid maxBid _ _ _ _ _ _ _ _ hmb hfn_start =>
+  | regularPromoted _ _ _ _ _ _ hk => rw [hkind] at hk; cases hk
+  | staticInit _ _ _ _ _ _ hk => rw [hkind] at hk; cases hk
+  | constOrPromotedInner _ _ _ _ _ _ _ _ _ _ nextLid nextBid
+      _ _ _ _ _ _ _ _ hmb hfn_start _ _ _ _ _ _ _ _ _ _ _ _ hbwf =>
     have hb0 : (0 : Nat) < UInt32.size := by decide
+    have hnb_hi := (promBlocksWf_nl_nb_bound hbwf).2
     rw [hstart] at hfn_start
-    have hcontra := mkName_inj hb0 (by rw [hmb]; exact hmax_bid) (BbName.mk.inj hfn_start)
+    have hcontra := mkName_inj hb0 (by omega) (BbName.mk.inj hfn_start)
     omega
   | constOrPromotedOuter _ _ _ retTy retBufName flagName lockName innerFnName
       innerCyclicGids preEntries postEntries preStartBb postStartBb pubStartBb
@@ -2249,36 +2296,39 @@ private theorem promotedFunInst_inner_cases {bundle : PolyBundle} {prog : Progra
     (h : PromotedFunInst T bundle prog tbl pf env fn)
     (hkind : pf.constInitKind = .ConstOrPromoted)
     (hstart_ne : fn.start ≠ ⟨mkName 0⟩) :
-    ∃ (baseLocals : SpecMap LocalName Ty) (baseBlocks : SpecMap BbName BasicBlock)
-      (retTy : Ty) (retBufName flagName lockName : GlobalName) (maxLid maxBid : Nat),
+    ∃ (postLocals : SpecMap LocalName Ty) (baseBlocks : SpecMap BbName BasicBlock)
+      (retTy : Ty) (retBufName flagName lockName : GlobalName) (nextLid nextBid : Nat),
       fn.args = [] ∧
       fn.ret = ⟨mkName pf.ret⟩ ∧
-      maxLid = pf.locals.foldl (fun m p => max m p.1) 0 ∧
-      maxBid = pf.blocks.foldl (fun m p => max m p.1) 0 ∧
-      fn.start = ⟨mkName (maxBid + 1)⟩ ∧
-      baseLocals.get ⟨mkName pf.ret⟩ = some retTy ∧
-      fn.locals = ((baseLocals.insert ⟨mkName (maxLid + 1)⟩ (.Int u8IntTy)).2.insert
-        ⟨mkName (maxLid + 2)⟩ _root_.MiniRust.unitTy).2 ∧
+      1 + pf.locals.foldl (fun m p => max m p.1) (pf.args.foldl max pf.ret) ≤ nextLid ∧
+      1 + pf.blocks.foldl (fun m p => max m p.1) pf.start ≤ nextBid ∧
+      nextLid ≤ 1 + pf.locals.foldl (fun m p => max m p.1) (pf.args.foldl max pf.ret) + 2 * pf.blocks.length ∧
+      nextBid ≤ 1 + pf.blocks.foldl (fun m p => max m p.1) pf.start + 2 * pf.blocks.length ∧
+      fn.start = ⟨mkName nextBid⟩ ∧
+      postLocals.get ⟨mkName pf.ret⟩ = some retTy ∧
+      fn.locals = ((postLocals.insert ⟨mkName nextLid⟩ (.Int u8IntTy)).2.insert
+        ⟨mkName (nextLid + 1)⟩ _root_.MiniRust.unitTy).2 ∧
       tbl.staticInitLock = some lockName ∧
       tbl.constInitCache pf.id env = some (retBufName, flagName) ∧
-      (let storeRetBb : BbName := ⟨mkName (maxBid + 4)⟩
+      (let storeRetBb : BbName := ⟨mkName (nextBid + 3)⟩
        let blocksRewritten := baseBlocks.entries.foldl (fun acc (bn, b) =>
          let b' := match b.terminator with
            | .Return => if b.kind == .Regular then { b with terminator := .Goto storeRetBb } else b
            | _ => b
          (acc.insert bn b').2) SpecMap.empty
-       fn.blocks = (constInnerExtraBlks pf retTy retBufName flagName maxLid maxBid).foldl
+       fn.blocks = (constInnerExtraBlks pf retTy retBufName flagName nextLid nextBid).foldl
          (fun acc p => (acc.insert p.1 p.2).2) blocksRewritten) := by
   cases h with
-  | regularPromoted _ _ _ hk => rw [hkind] at hk; cases hk
-  | staticInit _ _ _ hk => rw [hkind] at hk; cases hk
+  | regularPromoted _ _ _ _ _ _ hk => rw [hkind] at hk; cases hk
+  | staticInit _ _ _ _ _ _ hk => rw [hkind] at hk; cases hk
   | constOrPromotedOuter _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ hfn_start =>
     exact absurd hfn_start hstart_ne
-  | constOrPromotedInner _ _ _ baseLocals baseBlocks retTy retBufName flagName lockName maxLid maxBid
-      _ _ _ _ _ hfn_args hfn_ret hml hmb hfn_start _ _ _ _ hbl_ret hlocs _ _ _ _ _ _ _ hlock _ _ _
-      hcache _ hblks =>
-    exact ⟨baseLocals, baseBlocks, retTy, retBufName, flagName, lockName, maxLid, maxBid,
-      hfn_args, hfn_ret, hml, hmb, hfn_start, hbl_ret, hlocs, hlock, hcache, hblks⟩
+  | constOrPromotedInner _ _ _ _ postLocals baseBlocks retTy retBufName flagName lockName nextLid nextBid
+      _ _ _ _ _ hfn_args hfn_ret hnl_lo hnb_lo hfn_start _ _ _ _ hpl_ret _ hlocs _ _ _ _ _ hbwf
+      _ hlock _ _ _ hcache _ hblks =>
+    obtain ⟨hnl_hi, hnb_hi⟩ := promBlocksWf_nl_nb_bound hbwf
+    exact ⟨postLocals, baseBlocks, retTy, retBufName, flagName, lockName, nextLid, nextBid,
+      hfn_args, hfn_ret, hnl_lo, hnb_lo, hnl_hi, hnb_hi, hfn_start, hpl_ret, hlocs, hlock, hcache, hblks⟩
 
 /-- Bridge `PromotedFunInst.constOrPromotedOuter` directly to `lfn_spec` via
     `live_fn_spec_promotedCacheOuter`. Unpacks `PromotedFunInst` (`FunInst.asPromoted`) directly
@@ -2291,7 +2341,7 @@ theorem lfn_spec_promotedFunInst_constOrPromotedOuter (hwide : Target.WidePtrWf 
     (hprom : PromotedFunInst T pc.bundle pc.env.prog tbl pf env fn)
     (houter : pf.constInitKind = .ConstOrPromoted)
     (hstart : fn.start = ⟨mkName 0⟩)
-    (hmax_bid : pf.blocks.foldl (fun m p => max m p.1) 0 + 1 < UInt32.size)
+    (hmax_bid : 1 + pf.blocks.foldl (fun m p => max m p.1) pf.start + 2 * pf.blocks.length < UInt32.size)
     (hpf_ret_bd : pf.ret + 2 < UInt32.size)
     (hmax_id_bd : 9 + 4 * pc.bundle.globals.size + 2 < UInt32.size)
     (hlock : tbl.staticInitLock = some lockName)
@@ -2445,7 +2495,7 @@ theorem lfn_spec_promotedFunInst_constOrPromotedOuter_noDeps (hwide : Target.Wid
     (hsop : pf.specialOp? = none)
     (houter : pf.constInitKind = .ConstOrPromoted)
     (hstart : fn.start = ⟨mkName 0⟩)
-    (hmax_bid : pf.blocks.foldl (fun m p => max m p.1) 0 + 1 < UInt32.size)
+    (hmax_bid : 1 + pf.blocks.foldl (fun m p => max m p.1) pf.start + 2 * pf.blocks.length < UInt32.size)
     (hpf_ret_bd : pf.ret + 2 < UInt32.size)
     (hmax_id_bd : 9 + 4 * pc.bundle.globals.size + 2 < UInt32.size)
     (hlock : tbl.staticInitLock = some lockName)
@@ -2676,9 +2726,8 @@ theorem lfn_spec_promotedFunInst_constOrPromotedInner (hwide : Target.WidePtrWf 
     (hsop : pf.specialOp? = none)
     (houter : pf.constInitKind = .ConstOrPromoted)
     (hstart_ne : fn.start ≠ ⟨mkName 0⟩)
-    (hret_le : pf.ret ≤ pf.locals.foldl (fun m p => max m p.1) 0)
-    (hmax_lid : pf.locals.foldl (fun m p => max m p.1) 0 + 2 < UInt32.size)
-    (hmax_bid : pf.blocks.foldl (fun m p => max m p.1) 0 + 6 < UInt32.size)
+    (hmax_lid : 1 + pf.locals.foldl (fun m p => max m p.1) (pf.args.foldl max pf.ret) + 2 * pf.blocks.length + 1 < UInt32.size)
+    (hmax_bid : 1 + pf.blocks.foldl (fun m p => max m p.1) pf.start + 2 * pf.blocks.length + 5 < UInt32.size)
     (hlock : tbl.staticInitLock = some lockName)
     (hcache : tbl.constInitCache pf.id env = some (entry.retBufName, entry.flagName))
     (hret_ty : fn.locals.get fn.ret = some entry.retTy)
@@ -2687,11 +2736,10 @@ theorem lfn_spec_promotedFunInst_constOrPromotedInner (hwide : Target.WidePtrWf 
     (hunit_wf : _root_.MiniRust.unitTy.Wf T pc.env.prog) (hLocalsValid : fn.localsValidSize T = true)
     (hmax1 : ¬ (Size.fromBytesConst 1 > Target.maxAtomicSize T))
     (Extra : IProp GF := emp) :
-    let maxBid := pf.blocks.foldl (fun m p => max m p.1) 0
     staticInitLockInv T N pc.env lockName caches ∗
       cacheCheckDerefProp T pc.env TermPost entry.retTy entry.P ∗
       livePromotedCacheInnerBody T pc.env TermPost N fn lockName caches entry ⟨mkName pf.ret⟩
-        ⟨mkName pf.start⟩ ⟨mkName (maxBid + 4)⟩ Extra ⊢@{IProp GF}
+        ⟨mkName pf.start⟩ ⟨mkName (fn.start.raw.raw.toNat + 3)⟩ Extra ⊢@{IProp GF}
       lfn_spec pc TermPost fn
         ⟨fun _ args => iprop(⌜args = []⌝ ∗
           (∃ fIn : Int, ⌜fIn = 0 ∨ fIn = 1 ∨ fIn = 2⌝ ∗
@@ -2699,16 +2747,20 @@ theorem lfn_spec_promotedFunInst_constOrPromotedInner (hwide : Target.WidePtrWf 
          fun _ ret_val => iprop(entry.P ret_val ∗
           (∃ fPub : Int, ⌜fPub = 1 ∨ fPub = 2⌝ ∗
             cacheEntryLockTok T pc.env entry fPub) ∗ Extra)⟩ := by
-  intro maxBid
-  let maxLid := pf.locals.foldl (fun m p => max m p.1) 0
   have hprom : PromotedFunInst T pc.bundle pc.env.prog tbl pf env fn :=
     FunInst.asPromoted hinst hsop (Or.inr (by rw [houter]; intro h; cases h))
-  obtain ⟨baseLocals, baseBlocks, retTy, retBufName, flagName, lockName', maxLid', maxBid',
-      hfn_args, hfn_ret, hml_eq, hmb_eq, hfn_start, hbl_ret, hlocs, hlock', hcache', hblks⟩ :=
+  obtain ⟨postLocals, _baseBlocks, retTy, retBufName, flagName, lockName', nextLid, nextBid,
+      hfn_args, hfn_ret, hnl_lo, _hnb_lo, hnl_hi, hnb_hi, hfn_start, hpl_ret, hlocs, hlock', hcache', hblks⟩ :=
     promotedFunInst_inner_cases hprom houter hstart_ne
-  change maxLid' = maxLid at hml_eq
-  change maxBid' = maxBid at hmb_eq
-  subst hml_eq hmb_eq
+  have hnl_bd : nextLid + 1 < UInt32.size := by omega
+  have hnb_bd : nextBid + 5 < UInt32.size := by omega
+  have hret_lt_nl : pf.ret < nextLid := by
+    have h1 := foldl_max_ge_ci pf.args pf.ret
+    have h2 := foldl_max_fst_ge_ci pf.locals (pf.args.foldl max pf.ret)
+    omega
+  have hstart_nat : fn.start.raw.raw.toNat = nextBid := by
+    have hsz : (2 ^ 32 : Nat) = UInt32.size := rfl
+    rw [hfn_start]; exact Nat.mod_eq_of_lt (by omega)
   have hlock_eq : lockName' = lockName := Option.some.inj (hlock'.symm.trans hlock)
   subst lockName'
   have hcache_eq := Option.some.inj (hcache'.symm.trans hcache)
@@ -2717,18 +2769,18 @@ theorem lfn_spec_promotedFunInst_constOrPromotedInner (hwide : Target.WidePtrWf 
   have hret_eq : retTy = entry.retTy := by
     have h1 := hret_ty
     rw [hlocs, hfn_ret] at h1
-    change ((baseLocals.insert ⟨mkName (maxLid + 1)⟩ (.Int u8IntTy)).2.insert ⟨mkName (maxLid + 2)⟩
+    change ((postLocals.insert ⟨mkName nextLid⟩ (.Int u8IntTy)).2.insert ⟨mkName (nextLid + 1)⟩
       _root_.MiniRust.unitTy).2.get ⟨mkName pf.ret⟩ = some entry.retTy at h1
-    have hrf : (⟨mkName pf.ret⟩ : LocalName) ≠ ⟨mkName (maxLid + 1)⟩ := fun h =>
+    have hrf : (⟨mkName pf.ret⟩ : LocalName) ≠ ⟨mkName nextLid⟩ := fun h =>
       absurd (mkName_inj (by omega) (by omega) (LocalName.mk.inj h)) (by omega)
-    have hru : (⟨mkName pf.ret⟩ : LocalName) ≠ ⟨mkName (maxLid + 2)⟩ := fun h =>
+    have hru : (⟨mkName pf.ret⟩ : LocalName) ≠ ⟨mkName (nextLid + 1)⟩ := fun h =>
       absurd (mkName_inj (by omega) (by omega) (LocalName.mk.inj h)) (by omega)
     rw [specMap_get_insert_ne _ hru.symm, specMap_get_insert_ne _ hrf.symm] at h1
-    exact Option.some.inj (hbl_ret.symm.trans h1)
+    exact Option.some.inj (hpl_ret.symm.trans h1)
   subst hret_eq
   let retLocal : LocalName := ⟨mkName pf.ret⟩
-  let flagTmpLoc : LocalName := ⟨mkName (maxLid + 1)⟩
-  let unitTmpLoc : LocalName := ⟨mkName (maxLid + 2)⟩
+  let flagTmpLoc : LocalName := ⟨mkName nextLid⟩
+  let unitTmpLoc : LocalName := ⟨mkName (nextLid + 1)⟩
   have hdist_rf : retLocal ≠ flagTmpLoc := fun h => absurd (mkName_inj (by omega) (by omega) (LocalName.mk.inj h)) (by omega)
   have hdist_ru : retLocal ≠ unitTmpLoc := fun h => absurd (mkName_inj (by omega) (by omega) (LocalName.mk.inj h)) (by omega)
   have hdist_fu : flagTmpLoc ≠ unitTmpLoc := fun h => absurd (mkName_inj (by omega) (by omega) (LocalName.mk.inj h)) (by omega)
@@ -2737,21 +2789,21 @@ theorem lfn_spec_promotedFunInst_constOrPromotedInner (hwide : Target.WidePtrWf 
     rw [← hfn_ret]; exact hret_ty
   have hloc_flag : fn.locals.get flagTmpLoc = some (.Int cacheU8IntTy) := by
     rw [hlocs]
-    change ((baseLocals.insert flagTmpLoc (.Int u8IntTy)).2.insert unitTmpLoc _root_.MiniRust.unitTy).2.get flagTmpLoc =
+    change ((postLocals.insert flagTmpLoc (.Int u8IntTy)).2.insert unitTmpLoc _root_.MiniRust.unitTy).2.get flagTmpLoc =
       some (.Int cacheU8IntTy)
     rw [specMap_get_insert_ne _ hdist_fu.symm, specMap_get_insert_self]
   have hloc_unit : fn.locals.get unitTmpLoc = some _root_.MiniRust.unitTy := by
     rw [hlocs]
-    change ((baseLocals.insert flagTmpLoc (.Int u8IntTy)).2.insert unitTmpLoc _root_.MiniRust.unitTy).2.get unitTmpLoc =
+    change ((postLocals.insert flagTmpLoc (.Int u8IntTy)).2.insert unitTmpLoc _root_.MiniRust.unitTy).2.get unitTmpLoc =
       some _root_.MiniRust.unitTy
     rw [specMap_get_insert_self]
-  let entryBb : BbName := ⟨mkName (maxBid + 1)⟩
-  let checkBb : BbName := ⟨mkName (maxBid + 2)⟩
-  let goBb : BbName := ⟨mkName (maxBid + 3)⟩
-  let storeRetBb : BbName := ⟨mkName (maxBid + 4)⟩
-  let doneRetBb : BbName := ⟨mkName (maxBid + 5)⟩
-  let cachedBb : BbName := ⟨mkName (maxBid + 6)⟩
-  have hnd : ((constInnerExtraBlks pf entry.retTy entry.retBufName entry.flagName maxLid maxBid).map
+  let entryBb : BbName := ⟨mkName nextBid⟩
+  let checkBb : BbName := ⟨mkName (nextBid + 1)⟩
+  let goBb : BbName := ⟨mkName (nextBid + 2)⟩
+  let storeRetBb : BbName := ⟨mkName (nextBid + 3)⟩
+  let doneRetBb : BbName := ⟨mkName (nextBid + 4)⟩
+  let cachedBb : BbName := ⟨mkName (nextBid + 5)⟩
+  have hnd : ((constInnerExtraBlks pf entry.retTy entry.retBufName entry.flagName nextLid nextBid).map
       Prod.fst).Nodup := by
     unfold constInnerExtraBlks
     simp only [List.map_cons, List.map_nil, List.nodup_cons, List.mem_cons, List.not_mem_nil, _root_.or_false,
@@ -2791,6 +2843,7 @@ theorem lfn_spec_promotedFunInst_constOrPromotedInner (hwide : Target.WidePtrWf 
       retLocal flagTmpLoc unitTmpLoc entryBb checkBb goBb storeRetBb doneRetBb cachedBb ⟨mkName pf.start⟩ :=
     ⟨hfn_args, hfn_start, hfn_ret, hloc_ret, hloc_flag, hloc_unit, hdist_rf, hdist_ru, hdist_fu,
       hbb_entry, hbb_check, hbb_go, hbb_store, hbb_done, hbb_cached⟩
+  rw [hstart_nat]
   iintro Hpre
   iapply lfn_spec_of_live_fn_spec
   iapply (live_fn_spec_promotedCacheInner hwide pc.env TermPost N fn lockName caches entry
@@ -2810,9 +2863,8 @@ theorem lfn_spec_promotedFunInst_constOrPromotedInner_fresh_noExtra (hwide : Tar
     (hsop : pf.specialOp? = none)
     (houter : pf.constInitKind = .ConstOrPromoted)
     (hstart_ne : fn.start ≠ ⟨mkName 0⟩)
-    (hret_le : pf.ret ≤ pf.locals.foldl (fun m p => max m p.1) 0)
-    (hmax_lid : pf.locals.foldl (fun m p => max m p.1) 0 + 2 < UInt32.size)
-    (hmax_bid : pf.blocks.foldl (fun m p => max m p.1) 0 + 6 < UInt32.size)
+    (hmax_lid : 1 + pf.locals.foldl (fun m p => max m p.1) (pf.args.foldl max pf.ret) + 2 * pf.blocks.length + 1 < UInt32.size)
+    (hmax_bid : 1 + pf.blocks.foldl (fun m p => max m p.1) pf.start + 2 * pf.blocks.length + 5 < UInt32.size)
     (hlock : tbl.staticInitLock = some lockName)
     (hcache : tbl.constInitCache pf.id env = some (entry.retBufName, entry.flagName))
     (hret_ty : fn.locals.get fn.ret = some entry.retTy)
@@ -2820,19 +2872,17 @@ theorem lfn_spec_promotedFunInst_constOrPromotedInner_fresh_noExtra (hwide : Tar
     (hret_wf : entry.retTy.Wf T pc.env.prog) (hu8_wf : (Ty.Int cacheU8IntTy).Wf T pc.env.prog)
     (hunit_wf : _root_.MiniRust.unitTy.Wf T pc.env.prog) (hLocalsValid : fn.localsValidSize T = true)
     (hmax1 : ¬ (Size.fromBytesConst 1 > Target.maxAtomicSize T)) :
-    let maxBid := pf.blocks.foldl (fun m p => max m p.1) 0
     staticInitLockInv T N pc.env lockName caches ∗
       cacheCheckDerefProp T pc.env TermPost entry.retTy entry.P ∗
       livePromotedCacheInnerBody T pc.env TermPost N fn lockName caches entry ⟨mkName pf.ret⟩
-        ⟨mkName pf.start⟩ ⟨mkName (maxBid + 4)⟩ emp ⊢@{IProp GF}
+        ⟨mkName pf.start⟩ ⟨mkName (fn.start.raw.raw.toNat + 3)⟩ emp ⊢@{IProp GF}
       lfn_spec pc TermPost fn
         ⟨fun _ args => iprop(⌜args = []⌝ ∗ cacheEntryLockTok T pc.env entry 0),
          fun _ ret_val => iprop(entry.P ret_val ∗
            ∃ fPub : Int, ⌜fPub = 1 ∨ fPub = 2⌝ ∗ cacheEntryLockTok T pc.env entry fPub)⟩ := by
-  intro maxBid
   iintro Hpre
   ihave #Hinner := lfn_spec_promotedFunInst_constOrPromotedInner hwide pc TermPost N caches entry lockName
-    hinst hsop houter hstart_ne hret_le hmax_lid hmax_bid hlock hcache hret_ty hmem
+    hinst hsop houter hstart_ne hmax_lid hmax_bid hlock hcache hret_ty hmem
     hret_wf hu8_wf hunit_wf hLocalsValid hmax1 emp $$ Hpre
   iapply (lfn_spec_mono pc TermPost fn _ _ ?_ ?_) $$ Hinner
   · intro _γt args; iintro ⟨%ha, Htok⟩

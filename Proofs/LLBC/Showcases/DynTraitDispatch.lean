@@ -490,6 +490,7 @@ private theorem resolvePoly?_3_step (env : MonoEnv) (allowPo : Bool) (m : Nat) (
         rw [show ((0 : Nat) == 0) = true from rfl]
         dsimp only
         rw [resolvePoly?_1_step _ allowPo (m + 2) nst nnt, resolvePoly?_1_step _ allowPo 2 nst nnt]
+        unfold MiniRust.Poly.resolvePoly?; rw [getPolyTy?_1]; rfl
       | succ n =>
         dsimp only [bind, Except.bind]
         rw [findTraitImpl?_succ n]
@@ -649,25 +650,25 @@ private def polyTraitKey0 : MonoKey :=
   { funId := 0, env := { tyArgs := [], constArgs := [], traitArgs := [] } }
 
 private theorem polyTraitKey0_noCycle : EnvNoCycleStubs polyTraitKey0.env :=
-  ⟨(fun _ h => by cases h), (fun _ h => by cases h)⟩
+  EnvNoCycleStubs.of_empty_parents rfl (fun _ h => by cases h) (fun _ h => by cases h) (fun _ h => by cases h)
 
 private theorem polyTraitKey0_dynNorm : EnvDynKeysNorm polyTraitKey0.env :=
-  ⟨(fun _ h => by cases h), (fun _ h => by cases h)⟩
+  EnvDynKeysNorm.of_empty_parents rfl (fun _ h => by cases h) (fun _ h => by cases h) (fun _ h => by cases h)
 
 private theorem polyTraitKey3_noCycle : EnvNoCycleStubs polyTraitKey3.env :=
-  ⟨(fun _ h => by cases h), (fun _ h => by cases h)⟩
+  EnvNoCycleStubs.of_empty_parents rfl (fun _ h => by cases h) (fun _ h => by cases h) (fun _ h => by cases h)
 
 private theorem polyTraitKey3_dynNorm : EnvDynKeysNorm polyTraitKey3.env :=
-  ⟨(fun _ h => by cases h), (fun _ h => by cases h)⟩
+  EnvDynKeysNorm.of_empty_parents rfl (fun _ h => by cases h) (fun _ h => by cases h) (fun _ h => by cases h)
 
 private theorem polyTraitKey1_noCycle : EnvNoCycleStubs polyTraitKey1.env := by
-  refine ⟨fun r hr => ?_, fun tr htr => ?_⟩
+  refine EnvNoCycleStubs.of_empty_parents rfl (fun r hr => ?_) (fun tr htr => ?_) (fun _ h => by cases h)
   · simp only [polyTraitKey1, List.mem_singleton] at hr; rw [hr]; rfl
   · simp only [polyTraitKey1, List.mem_singleton] at htr; rw [htr]
     simp [TraitRefAllTy]
 
 private theorem polyTraitKey1_dynNorm : EnvDynKeysNorm polyTraitKey1.env := by
-  refine ⟨fun r hr => ?_, fun tr htr => ?_⟩
+  refine EnvDynKeysNorm.of_empty_parents rfl (fun r hr => ?_) (fun tr htr => ?_) (fun _ h => by cases h)
   · simp only [polyTraitKey1, List.mem_singleton] at hr; rw [hr]
     simp [ResolvedTyDynKeysNorm, dtU32Resolved, intResolvedTy, normDynAssocArgKeys,
       normDynAssocValKeys, DynAssocListDynKeysNorm]
@@ -1047,7 +1048,7 @@ theorem polyTraitSoundSpec :
       have hkeq := polyTraitKey_eq_of_beq hKeyCyc polyTraitKey3_noCycle hKeyNorm polyTraitKey3_dynNorm heq
       subst key; cases hkey
       refine ⟨polyTraitBundle.functions[3], dtPolyMainMonoFn, rfl, rfl, ?_⟩
-      refine .standard rfl rfl rfl ?_
+      refine .ofFunInst (.standard rfl rfl rfl ?_)
       refine ⟨rfl, rfl, rfl, rfl, rfl, ?_, ?_⟩
       · intro lid pty hmem
         change (lid, pty) ∈ [(0, 7), (1, 1), (2, 4), (3, 1)] at hmem
@@ -1078,8 +1079,10 @@ theorem polyTraitSoundSpec :
                 List.forIn_nil, Pure.pure, Except.pure]
               rw [resolvePoly?_polyTraitBundle_u32 _ true]
               dsimp only [List.reverse]
-              rw [resolveTraitRef?_polyTraitBundle_step _ 1 62]
-              unfold MiniRust.Poly.resolveTraitRef?; rw [getTraitRefDef?_1]
+              unfold MiniRust.Poly.resolveTraitRefsWithParents?
+              dsimp only [List.mapM, List.mapM.loop, bind, Except.bind, Pure.pure, Except.pure]
+              unfold MiniRust.Poly.resolveTraitRefWithParents?
+              rw [getTraitRefDef?_1]
               dsimp only [bind, Except.bind, List.forIn_nil, Pure.pure, Except.pure]
               rfl
             · exact .cons (.byValue _ _ (.load _ _ (.local 2))) .nil
@@ -1097,7 +1100,7 @@ theorem polyTraitSoundSpec :
         have hkeq := polyTraitKey_eq_of_beq hKeyCyc polyTraitKey1_noCycle hKeyNorm polyTraitKey1_dynNorm heq
         subst key; cases hkey
         refine ⟨polyTraitBundle.functions[1], dtCallMethodU32MonoFn, rfl, rfl, ?_⟩
-        refine .standard rfl rfl rfl ?_
+        refine .ofFunInst (.standard rfl rfl rfl ?_)
         refine ⟨rfl, rfl, rfl, rfl, rfl, ?_, ?_⟩
         · intro lid pty hmem
           change (lid, pty) ∈ [(0, 1), (1, 2)] at hmem
@@ -1128,7 +1131,7 @@ theorem polyTraitSoundSpec :
           have hkeq := polyTraitKey_eq_of_beq hKeyCyc polyTraitKey0_noCycle hKeyNorm polyTraitKey0_dynNorm heq
           subst key; cases hkey
           refine ⟨polyTraitBundle.functions[0], dtImplGetU32MonoFn, rfl, rfl, ?_⟩
-          refine .standard rfl rfl rfl ?_
+          refine .ofFunInst (.standard rfl rfl rfl ?_)
           refine ⟨rfl, rfl, rfl, rfl, rfl, ?_, ?_⟩
           · intro lid pty hmem
             change (lid, pty) ∈ [(0, 1), (1, 4)] at hmem
@@ -1412,95 +1415,62 @@ theorem dt_return_u32_live {hlc : HasLC} {GF : BundledGFunctors}
   · ipureintro
     exact Thread.jumpToBlock_append_singleton callers caller_fr .Enabled up nb
 
-private theorem monoEnv_empty_of_beq {env : MonoEnv}
+private theorem monoEnv_empty_tyArgs_of_beq {env : MonoEnv}
     (h : (env == { tyArgs := [], constArgs := [], traitArgs := [] }) = true) :
-    env = { tyArgs := [], constArgs := [], traitArgs := [] } := by
-  rcases env with ⟨tys, cs, trs⟩
+    env.tyArgs = [] := by
+  rcases env with ⟨tys, cs, trs, selfRef, ps⟩
   cases tys with
   | cons => cases h
-  | nil =>
-    cases cs with
-    | cons => cases h
-    | nil =>
-      cases trs with
-      | cons => cases h
-      | nil => rfl
+  | nil => rfl
 
 private theorem monoEnv_u32_impl0_of_beq {env : MonoEnv}
     (h : (env == { tyArgs := [dtU32Resolved], constArgs := [], traitArgs := [.Impl 0 [] [] []] }) = true) :
     (∃ r0, env.tyArgs = [r0] ∧ r0.ty = dtU32Resolved.ty ∧
         r0.pointee = dtU32Resolved.pointee ∧ r0.isPointeeOnly = false) ∧
       env.constArgs = [] ∧ env.traitArgs = [.Impl 0 [] [] []] := by
-  rcases env with ⟨tys, cs, trs⟩
+  rcases env with ⟨tys, cs, trs, selfRef, ps⟩
+  have h5 : (_ && (cs == ([] : List Int)) && ResolvedTraitRef.beqListExact trs [.Impl 0 [] [] []] &&
+      _ && _) = true := h
+  simp only [Bool.and_eq_true] at h5
+  rcases h5 with ⟨⟨⟨⟨htys, hcs⟩, htrs⟩, _⟩, _⟩
+  have hcsEq : cs = [] := beq_iff_eq.mp hcs
   cases tys with
-  | nil => cases h
-  | cons r0 tys' =>
-    cases tys' with
-    | cons head tail =>
-      have hbot : ((ResolvedTy.beqExact r0 dtU32Resolved && false) &&
-          (cs == []) && ResolvedTraitRef.beqListExact trs [.Impl 0 [] [] []]) = true := h
-      simp at hbot
+  | nil => cases htys
+  | cons r0 tysTail =>
+    cases tysTail with
+    | cons _ _ =>
+      change (_ && false) = true at htys
+      rw [Bool.and_false] at htys; cases htys
     | nil =>
-      cases cs with
-      | cons hd tl =>
-        have hbot : ((ResolvedTy.beqExact r0 dtU32Resolved && true) &&
-            false && ResolvedTraitRef.beqListExact trs [.Impl 0 [] [] []]) = true := h
-        simp at hbot
-      | nil =>
-        cases trs with
+      change (r0.beqExact dtU32Resolved && true) = true at htys
+      simp only [Bool.and_true, ResolvedTy.beqExact, Bool.and_eq_true, beq_iff_eq] at htys
+      rcases htys with ⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨hr_ty, hr_pt⟩, hr_po⟩, _⟩, _⟩, _⟩, _⟩, _⟩, _⟩, _⟩, _⟩, _⟩
+      cases trs with
+      | nil => cases htrs
+      | cons t0 trsTail =>
+        cases trsTail with
+        | cons _ _ =>
+          change (_ && false) = true at htrs
+          rw [Bool.and_false] at htrs; cases htrs
         | nil =>
-          have hbot : ((ResolvedTy.beqExact r0 dtU32Resolved && true) && true && false) = true := h
-          simp at hbot
-        | cons t0 trs' =>
-          cases trs' with
-          | cons hd tl =>
-            have hbot : ((ResolvedTy.beqExact r0 dtU32Resolved && true) && true &&
-                (ResolvedTraitRef.beqExact t0 (.Impl 0 [] [] []) && false)) = true := h
-            simp at hbot
-          | nil =>
-            cases t0 with
-            | Builtin _ _ _ | Dyn _ _ _ _ _ _ _ _ _ | NoopDestruct | UnknownDestruct | UnsupportedDynAssocBound _ =>
-              have hbot : ((ResolvedTy.beqExact r0 dtU32Resolved && true) && true &&
-                  (false && true)) = true := h
-              simp at hbot
-            | Impl id0 ts0 cs0 trs0 =>
-              cases ts0 with
-              | cons hd tl =>
-                have hbot : ((ResolvedTy.beqExact r0 dtU32Resolved && true) && true &&
-                    ((((id0 == 0 && false) && (cs0 == [])) &&
-                      ResolvedTraitRef.beqListExact trs0 []) && true)) = true := h
-                simp at hbot
-              | nil =>
-                cases cs0 with
-                | cons hd tl =>
-                  have hbot : ((ResolvedTy.beqExact r0 dtU32Resolved && true) && true &&
-                      ((((id0 == 0 && true) && false) &&
-                        ResolvedTraitRef.beqListExact trs0 []) && true)) = true := h
-                  simp at hbot
-                | nil =>
-                  cases trs0 with
-                  | cons hd tl =>
-                    have hbot : ((ResolvedTy.beqExact r0 dtU32Resolved && true) && true &&
-                        ((((id0 == 0 && true) && true) && false) && true)) = true := h
-                    simp at hbot
-                  | nil =>
-                    have hok : (ResolvedTy.beqExact r0 dtU32Resolved && (id0 == 0)) = true := by
-                      have h' : ((ResolvedTy.beqExact r0 dtU32Resolved && true) && true &&
-                          ((((id0 == 0 && true) && true) && true) && true)) = true := h
-                      simpa [Bool.and_true] using h'
-                    simp only [Bool.and_eq_true, beq_iff_eq] at hok
-                    rcases hok with ⟨hr0, rfl⟩
-                    simp only [ResolvedTy.beqExact, Bool.and_eq_true, beq_iff_eq] at hr0
-                    rcases hr0 with ⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨hr_ty, hr_pt⟩, hr_po⟩, _⟩, _⟩, _⟩, _⟩, _⟩, _⟩, _⟩, _⟩, _⟩
-                    exact ⟨⟨r0, rfl, hr_ty, hr_pt, hr_po⟩, rfl, rfl⟩
+          change (t0.beqExact (.Impl 0 [] [] []) && true) = true at htrs
+          rw [Bool.and_true] at htrs
+          cases t0 <;> try cases htrs
+          rename_i id0 ts0 cs0 trs0
+          dsimp only [ResolvedTraitRef.beqExact] at htrs
+          simp only [Bool.and_eq_true, beq_iff_eq] at htrs
+          rcases htrs with ⟨⟨⟨rfl, hts0⟩, rfl⟩, htrs0⟩
+          cases ts0 <;> try cases hts0
+          cases trs0 <;> try cases htrs0
+          exact ⟨⟨r0, rfl, hr_ty, hr_pt, hr_po⟩, hcsEq, rfl⟩
 
 private theorem polyTraitTbl_fnOfKey_inv {funId : Nat} {env : MonoEnv} {fnName : FnName}
     (h : polyTraitTbl.fnOfKey { funId, env } = some fnName) :
-    (funId = 3 ∧ env = { tyArgs := [], constArgs := [], traitArgs := [] } ∧ fnName = ⟨mkName 0⟩) ∨
+    (funId = 3 ∧ env.tyArgs = [] ∧ fnName = ⟨mkName 0⟩) ∨
     (funId = 1 ∧ (∃ r0, env.tyArgs = [r0] ∧ r0.ty = dtU32Resolved.ty ∧
         r0.pointee = dtU32Resolved.pointee ∧ r0.isPointeeOnly = false) ∧
       env.constArgs = [] ∧ env.traitArgs = [.Impl 0 [] [] []] ∧ fnName = ⟨mkName 1⟩) ∨
-    (funId = 0 ∧ env = { tyArgs := [], constArgs := [], traitArgs := [] } ∧ fnName = ⟨mkName 2⟩) := by
+    (funId = 0 ∧ env.tyArgs = [] ∧ fnName = ⟨mkName 2⟩) := by
   dsimp [polyTraitTbl] at h
   split at h
   · rename_i h3
@@ -1509,8 +1479,8 @@ private theorem polyTraitTbl_fnOfKey_inv {funId : Nat} {env : MonoEnv} {fnName :
       (false == false) && (([] : List Nat) == []) && (([] : List Nat) == [])) = true at h3
     simp only [Bool.and_eq_true] at h3
     have hfid : funId = 3 := by simpa [beq_iff_eq] using h3.1.1.1.1
-    have henv : env = { tyArgs := [], constArgs := [], traitArgs := [] } :=
-      monoEnv_empty_of_beq h3.1.1.1.2
+    have henv : env.tyArgs = [] :=
+      monoEnv_empty_tyArgs_of_beq h3.1.1.1.2
     exact Or.inl ⟨hfid, henv, rfl⟩
   · split at h
     · rename_i h1
@@ -1529,8 +1499,8 @@ private theorem polyTraitTbl_fnOfKey_inv {funId : Nat} {env : MonoEnv} {fnName :
           (false == false) && (([] : List Nat) == []) && (([] : List Nat) == [])) = true at h0
         simp only [Bool.and_eq_true] at h0
         have hfid : funId = 0 := by simpa [beq_iff_eq] using h0.1.1.1.1
-        have henv : env = { tyArgs := [], constArgs := [], traitArgs := [] } :=
-          monoEnv_empty_of_beq h0.1.1.1.2
+        have henv : env.tyArgs = [] :=
+          monoEnv_empty_tyArgs_of_beq h0.1.1.1.2
         exact Or.inr (Or.inr ⟨hfid, henv, rfl⟩)
       · cases h
 
@@ -2992,14 +2962,16 @@ theorem polyMain_call_callMethod_u32_step {hlc : HasLC} {GF : BundledGFunctors}
     · intro v'
       rw [evalPolyTySem_shareSteps]
       exact shareStepsPoly_eq_zero_of_shareStepsZero κ_caller InstCtx.empty_shareStepsZero 1 v'
-  have htr1 : resolveTraitRef? X86_64 pc.bundle κ_caller.monoEnv 1 = .ok (.Impl 0 [] [] []) := by
-    rw [hpc_bundle, resolveTraitRef?_polyTraitBundle_step _ 1 62]
-    unfold MiniRust.Poly.resolveTraitRef?
+  have htr1 : resolveTraitRefWithParents? X86_64 pc.bundle κ_caller.monoEnv 1 =
+      .ok (.Impl 0 [] [] [], .ofImpl []) := by
+    rw [hpc_bundle]
+    unfold MiniRust.Poly.resolveTraitRefWithParents?
     rw [getTraitRefDef?_1]
     rfl
-  have htr_res : ([1] : List TraitRefId).mapM (resolveTraitRef? X86_64 pc.bundle κ_caller.monoEnv) =
-      .ok ([trSpecU32].map (·.resolvedRef)) := by
-    simp only [List.mapM, List.mapM.loop, List.map, htr1]
+  have htr_res : resolveTraitRefsWithParents? X86_64 pc.bundle κ_caller.monoEnv [1] =
+      .ok ([trSpecU32].map (·.resolvedRef), []) := by
+    unfold MiniRust.Poly.resolveTraitRefsWithParents?
+    simp only [List.mapM, List.mapM.loop, List.map, htr1, bind, Except.bind, Pure.pure, Except.pure]
     rfl
   have hres_call : resolveCalleeFull? X86_64 pc.bundle κ_caller.monoEnv
       (.Fun { funId := 1, typeArgs := [1], constArgs := [], traitRefs := [1] }) =

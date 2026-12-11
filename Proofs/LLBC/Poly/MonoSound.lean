@@ -2003,14 +2003,177 @@ mutual
     | [], [], _ :: _, _, hyz | _ :: _, _ :: _, [], _, hyz => by cases hyz
 end
 
+mutual
+  private theorem traitParentWitness_beqExact_self :
+      ∀ (w : TraitParentWitness), w.beqExact w = true
+    | .empty => rfl
+    | .mk bp ia => by
+      simp only [TraitParentWitness.beqExact, Bool.and_eq_true]
+      exact ⟨traitParentWitness_beqBuiltinList_self bp, traitParentWitness_beqListExact_self ia⟩
+
+  private theorem traitParentWitness_beqBuiltinList_self :
+      ∀ (bp : List (ResolvedTraitRef × TraitParentWitness)),
+        TraitParentWitness.beqBuiltinList bp bp = true
+    | [] => rfl
+    | (r, w) :: rest => by
+      simp only [TraitParentWitness.beqBuiltinList, Bool.and_eq_true]
+      exact ⟨⟨resolvedTraitRef_beqExact_self r, traitParentWitness_beqExact_self w⟩,
+        traitParentWitness_beqBuiltinList_self rest⟩
+
+  private theorem traitParentWitness_beqListExact_self :
+      ∀ (ws : List TraitParentWitness), TraitParentWitness.beqListExact ws ws = true
+    | [] => rfl
+    | w :: ws => by
+      simp only [TraitParentWitness.beqListExact, Bool.and_eq_true]
+      exact ⟨traitParentWitness_beqExact_self w, traitParentWitness_beqListExact_self ws⟩
+end
+
+mutual
+  private theorem traitParentWitness_beqExact_symm :
+      ∀ (w1 w2 : TraitParentWitness), w1.beqExact w2 = true → w2.beqExact w1 = true
+    | .empty, .empty, _ => rfl
+    | .empty, .mk _ _, h => h
+    | .mk _ _, .empty, h => h
+    | .mk bp1 ia1, .mk bp2 ia2, h => by
+      simp only [TraitParentWitness.beqExact, Bool.and_eq_true] at h ⊢
+      exact ⟨traitParentWitness_beqBuiltinList_symm bp1 bp2 h.1,
+        traitParentWitness_beqListExact_symm ia1 ia2 h.2⟩
+
+  private theorem traitParentWitness_beqBuiltinList_symm :
+      ∀ (bp1 bp2 : List (ResolvedTraitRef × TraitParentWitness)),
+        TraitParentWitness.beqBuiltinList bp1 bp2 = true →
+        TraitParentWitness.beqBuiltinList bp2 bp1 = true
+    | [], [], _ => rfl
+    | (r1, w1) :: rest1, (r2, w2) :: rest2, h => by
+      simp only [TraitParentWitness.beqBuiltinList, Bool.and_eq_true] at h ⊢
+      exact ⟨⟨resolvedTraitRef_beqExact_symm r1 r2 h.1.1,
+        traitParentWitness_beqExact_symm w1 w2 h.1.2⟩,
+        traitParentWitness_beqBuiltinList_symm rest1 rest2 h.2⟩
+    | [], _ :: _, h | _ :: _, [], h => by cases h
+
+  private theorem traitParentWitness_beqListExact_symm :
+      ∀ (ws1 ws2 : List TraitParentWitness),
+        TraitParentWitness.beqListExact ws1 ws2 = true →
+        TraitParentWitness.beqListExact ws2 ws1 = true
+    | [], [], _ => rfl
+    | [], _ :: _, h => h
+    | _ :: _, [], h => h
+    | w1 :: ws1, w2 :: ws2, h => by
+      simp only [TraitParentWitness.beqListExact, Bool.and_eq_true] at h ⊢
+      exact ⟨traitParentWitness_beqExact_symm w1 w2 h.1,
+        traitParentWitness_beqListExact_symm ws1 ws2 h.2⟩
+end
+
+mutual
+  private theorem traitParentWitness_beqExact_of_isEmpty :
+      ∀ (w1 w2 : TraitParentWitness), w1.isEmpty = true → w2.isEmpty = true → w1.beqExact w2 = true
+    | .empty, _, _, h2 => h2
+    | .mk _ _, .empty, h1, _ => h1
+    | .mk bp1 ia1, .mk bp2 ia2, h1, h2 => by
+      simp only [TraitParentWitness.isEmpty, Bool.and_eq_true, List.isEmpty_iff] at h1 h2
+      rcases h1 with ⟨rfl, hia1⟩
+      rcases h2 with ⟨rfl, hia2⟩
+      simp only [TraitParentWitness.beqExact, TraitParentWitness.beqBuiltinList, Bool.true_and]
+      exact traitParentWitness_beqListExact_of_isEmpty ia1 ia2 hia1 hia2
+
+  private theorem traitParentWitness_beqListExact_of_isEmpty :
+      ∀ (ws1 ws2 : List TraitParentWitness),
+        TraitParentWitness.listIsEmpty ws1 = true →
+        TraitParentWitness.listIsEmpty ws2 = true →
+        TraitParentWitness.beqListExact ws1 ws2 = true
+    | [], _, _, h2 => h2
+    | _ :: _, [], h1, _ => h1
+    | w1 :: ws1, w2 :: ws2, h1, h2 => by
+      simp only [TraitParentWitness.listIsEmpty, TraitParentWitness.beqListExact, Bool.and_eq_true] at h1 h2 ⊢
+      exact ⟨traitParentWitness_beqExact_of_isEmpty w1 w2 h1.1 h2.1,
+        traitParentWitness_beqListExact_of_isEmpty ws1 ws2 h1.2 h2.2⟩
+end
+
+private theorem traitParentWitness_beqBuiltinList_isEmpty :
+    ∀ (bp1 bp2 : List (ResolvedTraitRef × TraitParentWitness)),
+      TraitParentWitness.beqBuiltinList bp1 bp2 = true → bp1.isEmpty = bp2.isEmpty
+  | [], [], _ => rfl
+  | _ :: _, _ :: _, _ => rfl
+  | [], _ :: _, h | _ :: _, [], h => by cases h
+
+mutual
+  private theorem traitParentWitness_beqExact_isEmpty :
+      ∀ (w1 w2 : TraitParentWitness), w1.beqExact w2 = true → w1.isEmpty = w2.isEmpty
+    | .empty, _, h => h.symm
+    | .mk _ _, .empty, h => h
+    | .mk bp1 ia1, .mk bp2 ia2, h => by
+      simp only [TraitParentWitness.beqExact, Bool.and_eq_true] at h
+      simp only [TraitParentWitness.isEmpty,
+        traitParentWitness_beqBuiltinList_isEmpty bp1 bp2 h.1,
+        traitParentWitness_beqListExact_isEmpty ia1 ia2 h.2]
+
+  private theorem traitParentWitness_beqListExact_isEmpty :
+      ∀ (ws1 ws2 : List TraitParentWitness),
+        TraitParentWitness.beqListExact ws1 ws2 = true →
+        TraitParentWitness.listIsEmpty ws1 = TraitParentWitness.listIsEmpty ws2
+    | [], _, h => h.symm
+    | _ :: _, [], h => h
+    | w1 :: ws1, w2 :: ws2, h => by
+      simp only [TraitParentWitness.beqListExact, Bool.and_eq_true] at h
+      simp only [TraitParentWitness.listIsEmpty,
+        traitParentWitness_beqExact_isEmpty w1 w2 h.1,
+        traitParentWitness_beqListExact_isEmpty ws1 ws2 h.2]
+end
+
+mutual
+  private theorem traitParentWitness_beqExact_trans :
+      ∀ (w1 w2 w3 : TraitParentWitness),
+        w1.beqExact w2 = true → w2.beqExact w3 = true → w1.beqExact w3 = true
+    | .empty, w2, w3, h12, h23 =>
+      (traitParentWitness_beqExact_isEmpty w2 w3 h23).symm.trans h12
+    | .mk bp1 ia1, .empty, w3, h12, h23 =>
+      traitParentWitness_beqExact_of_isEmpty (.mk bp1 ia1) w3 h12 h23
+    | .mk bp1 ia1, .mk bp2 ia2, .empty, h12, h23 =>
+      (traitParentWitness_beqExact_isEmpty (.mk bp1 ia1) (.mk bp2 ia2) h12).trans h23
+    | .mk bp1 ia1, .mk bp2 ia2, .mk bp3 ia3, h12, h23 => by
+      simp only [TraitParentWitness.beqExact, Bool.and_eq_true] at h12 h23 ⊢
+      exact ⟨traitParentWitness_beqBuiltinList_trans bp1 bp2 bp3 h12.1 h23.1,
+        traitParentWitness_beqListExact_trans ia1 ia2 ia3 h12.2 h23.2⟩
+
+  private theorem traitParentWitness_beqBuiltinList_trans :
+      ∀ (bp1 bp2 bp3 : List (ResolvedTraitRef × TraitParentWitness)),
+        TraitParentWitness.beqBuiltinList bp1 bp2 = true →
+        TraitParentWitness.beqBuiltinList bp2 bp3 = true →
+        TraitParentWitness.beqBuiltinList bp1 bp3 = true
+    | [], [], [], _, _ => rfl
+    | (r1, w1) :: rest1, (r2, w2) :: rest2, (r3, w3) :: rest3, h12, h23 => by
+      simp only [TraitParentWitness.beqBuiltinList, Bool.and_eq_true] at h12 h23 ⊢
+      exact ⟨⟨resolvedTraitRef_beqExact_trans r1 r2 r3 h12.1.1 h23.1.1,
+        traitParentWitness_beqExact_trans w1 w2 w3 h12.1.2 h23.1.2⟩,
+        traitParentWitness_beqBuiltinList_trans rest1 rest2 rest3 h12.2 h23.2⟩
+    | [], _ :: _, _, h12, _ | _ :: _, [], _, h12, _ => by cases h12
+    | [], [], _ :: _, _, h23 | _ :: _, _ :: _, [], _, h23 => by cases h23
+
+  private theorem traitParentWitness_beqListExact_trans :
+      ∀ (ws1 ws2 ws3 : List TraitParentWitness),
+        TraitParentWitness.beqListExact ws1 ws2 = true →
+        TraitParentWitness.beqListExact ws2 ws3 = true →
+        TraitParentWitness.beqListExact ws1 ws3 = true
+    | [], ws2, ws3, h12, h23 =>
+      (traitParentWitness_beqListExact_isEmpty ws2 ws3 h23).symm.trans h12
+    | w1 :: ws1, [], ws3, h12, h23 =>
+      traitParentWitness_beqListExact_of_isEmpty (w1 :: ws1) ws3 h12 h23
+    | w1 :: ws1, w2 :: ws2, [], h12, h23 =>
+      (traitParentWitness_beqListExact_isEmpty (w1 :: ws1) (w2 :: ws2) h12).trans h23
+    | w1 :: ws1, w2 :: ws2, w3 :: ws3, h12, h23 => by
+      simp only [TraitParentWitness.beqListExact, Bool.and_eq_true] at h12 h23 ⊢
+      exact ⟨traitParentWitness_beqExact_trans w1 w2 w3 h12.1 h23.1,
+        traitParentWitness_beqListExact_trans ws1 ws2 ws3 h12.2 h23.2⟩
+end
+
 private theorem monoEnv_tyArgs_beq_self :
     ∀ (ts : List ResolvedTy), ({ tyArgs := ts, constArgs := [], traitArgs := [] } : MonoEnv) ==
       { tyArgs := ts, constArgs := [], traitArgs := [] }
   | [] => rfl
   | t :: ts => by
     have ih := monoEnv_tyArgs_beq_self ts
-    change (((t.beqExact t && _) && decide True) && true) && true = true
-    change ((_ && decide True) && true) && true = true at ih
+    change ((((t.beqExact t && _) && decide True) && true) && true) && true = true
+    change (((_ && decide True) && true) && true) && true = true at ih
     simp only [Bool.and_true, decide_true] at ih ⊢
     simp [resolvedTy_beqExact_self t, ih]
 
@@ -2022,18 +2185,18 @@ private theorem monoEnv_tyArgs_beq_symm :
         { tyArgs := ts1, constArgs := [], traitArgs := [] }) = true
   | [], [], _ => rfl
   | t1 :: ts1, t2 :: ts2, h => by
-    change (((t1.beqExact t2 && _) && decide True) && true) && true = true at h
+    change ((((t1.beqExact t2 && _) && decide True) && true) && true) && true = true at h
     simp only [Bool.and_true, decide_true, Bool.and_eq_true] at h
     have ih := monoEnv_tyArgs_beq_symm ts1 ts2 (by
-      change ((_ && decide True) && true) && true = true
+      change (((_ && decide True) && true) && true) && true = true
       simp [h.2])
-    change ((_ && decide True) && true) && true = true at ih
+    change (((_ && decide True) && true) && true) && true = true at ih
     simp only [Bool.and_true, decide_true] at ih
-    change (((t2.beqExact t1 && _) && decide True) && true) && true = true
+    change ((((t2.beqExact t1 && _) && decide True) && true) && true) && true = true
     simp only [Bool.and_true, decide_true, Bool.and_eq_true]
     exact ⟨resolvedTy_beqExact_symm h.1, ih⟩
   | [], _ :: _, h | _ :: _, [], h => by
-    change ((false && decide True) && true) && true = true at h; cases h
+    change (((false && decide True) && true) && true) && true = true at h; cases h
 
 private theorem monoEnv_tyArgs_beq_trans :
     ∀ (ts1 ts2 ts3 : List ResolvedTy),
@@ -2045,21 +2208,21 @@ private theorem monoEnv_tyArgs_beq_trans :
         { tyArgs := ts3, constArgs := [], traitArgs := [] }) = true
   | [], [], [], _, _ => rfl
   | t1 :: ts1, t2 :: ts2, t3 :: ts3, h12, h23 => by
-    change (((t1.beqExact t2 && _) && decide True) && true) && true = true at h12
-    change (((t2.beqExact t3 && _) && decide True) && true) && true = true at h23
+    change ((((t1.beqExact t2 && _) && decide True) && true) && true) && true = true at h12
+    change ((((t2.beqExact t3 && _) && decide True) && true) && true) && true = true at h23
     simp only [Bool.and_true, decide_true, Bool.and_eq_true] at h12 h23
     have ih := monoEnv_tyArgs_beq_trans ts1 ts2 ts3
-      (by change ((_ && decide True) && true) && true = true; simp [h12.2])
-      (by change ((_ && decide True) && true) && true = true; simp [h23.2])
-    change ((_ && decide True) && true) && true = true at ih
+      (by change (((_ && decide True) && true) && true) && true = true; simp [h12.2])
+      (by change (((_ && decide True) && true) && true) && true = true; simp [h23.2])
+    change (((_ && decide True) && true) && true) && true = true at ih
     simp only [Bool.and_true, decide_true] at ih
-    change (((t1.beqExact t3 && _) && decide True) && true) && true = true
+    change ((((t1.beqExact t3 && _) && decide True) && true) && true) && true = true
     simp only [Bool.and_true, decide_true, Bool.and_eq_true]
     exact ⟨resolvedTy_beqExact_trans h12.1 h23.1, ih⟩
   | [], _ :: _, _, h12, _ | _ :: _, [], _, h12, _ => by
-    change ((false && decide True) && true) && true = true at h12; cases h12
+    change (((false && decide True) && true) && true) && true = true at h12; cases h12
   | [], [], _ :: _, _, h23 | _ :: _, _ :: _, [], _, h23 => by
-    change ((false && decide True) && true) && true = true at h23; cases h23
+    change (((false && decide True) && true) && true) && true = true at h23; cases h23
 
 private theorem monoEnv_selfTraitRef_beq_self :
     ∀ (s : Option ResolvedTraitRef),
@@ -2067,7 +2230,7 @@ private theorem monoEnv_selfTraitRef_beq_self :
         { tyArgs := [], constArgs := [], traitArgs := [], selfTraitRef? := s }) = true
   | none => rfl
   | some r => by
-    change (((true && decide True) && true) && r.beqExact r) = true
+    change ((((true && decide True) && true) && r.beqExact r) && true) = true
     simp [resolvedTraitRef_beqExact_self r]
 
 private theorem monoEnv_selfTraitRef_beq_symm :
@@ -2078,12 +2241,12 @@ private theorem monoEnv_selfTraitRef_beq_symm :
         { tyArgs := [], constArgs := [], traitArgs := [], selfTraitRef? := s1 }) = true
   | none, none, _ => rfl
   | some r1, some r2, h => by
-    change (((true && decide True) && true) && r1.beqExact r2) = true at h
-    simp only [Bool.true_and, decide_true] at h
-    change (((true && decide True) && true) && r2.beqExact r1) = true
+    change ((((true && decide True) && true) && r1.beqExact r2) && true) = true at h
+    simp only [Bool.true_and, Bool.and_true, decide_true] at h
+    change ((((true && decide True) && true) && r2.beqExact r1) && true) = true
     simp [resolvedTraitRef_beqExact_symm r1 r2 h]
   | none, some _, h | some _, none, h => by
-    change (((true && decide True) && true) && false) = true at h
+    change ((((true && decide True) && true) && false) && true) = true at h
     simp at h
 
 private theorem monoEnv_selfTraitRef_beq_trans :
@@ -2096,68 +2259,76 @@ private theorem monoEnv_selfTraitRef_beq_trans :
         { tyArgs := [], constArgs := [], traitArgs := [], selfTraitRef? := s3 }) = true
   | none, none, none, _, _ => rfl
   | some r1, some r2, some r3, h12, h23 => by
-    change (((true && decide True) && true) && r1.beqExact r2) = true at h12
-    change (((true && decide True) && true) && r2.beqExact r3) = true at h23
-    simp only [Bool.true_and, decide_true] at h12 h23
-    change (((true && decide True) && true) && r1.beqExact r3) = true
+    change ((((true && decide True) && true) && r1.beqExact r2) && true) = true at h12
+    change ((((true && decide True) && true) && r2.beqExact r3) && true) = true at h23
+    simp only [Bool.true_and, Bool.and_true, decide_true] at h12 h23
+    change ((((true && decide True) && true) && r1.beqExact r3) && true) = true
     simp [resolvedTraitRef_beqExact_trans r1 r2 r3 h12 h23]
   | none, some _, _, h12, _ | some _, none, _, h12, _ => by
-    change (((true && decide True) && true) && false) = true at h12; simp at h12
+    change ((((true && decide True) && true) && false) && true) = true at h12; simp at h12
   | none, none, some _, _, h23 | some _, some _, none, _, h23 => by
-    change (((true && decide True) && true) && false) = true at h23; simp at h23
+    change ((((true && decide True) && true) && false) && true) = true at h23; simp at h23
 
 instance : ReflBEq MonoEnv where
   rfl {a} := by
-    cases a with | mk ts cs trs str =>
+    cases a with | mk ts cs trs str ps =>
     have hts := monoEnv_tyArgs_beq_self ts
-    change (((_ && decide True) && true) && true) = true at hts
+    change ((((_ && decide True) && true) && true) && true) = true at hts
     simp only [Bool.and_true, decide_true] at hts
     have hstr := monoEnv_selfTraitRef_beq_self str
-    change (((true && decide True) && true) && _) = true at hstr
-    simp only [Bool.true_and, decide_true] at hstr
-    change (_ && (cs == cs) && ResolvedTraitRef.beqListExact trs trs && _) = true
-    simp [hts, resolvedTraitRef_beqListExact_self trs, hstr]
+    change ((((true && decide True) && true) && _) && true) = true at hstr
+    simp only [Bool.true_and, Bool.and_true, decide_true] at hstr
+    change (_ && (cs == cs) && ResolvedTraitRef.beqListExact trs trs && _ &&
+      TraitParentWitness.beqListExact ps ps) = true
+    simp [hts, resolvedTraitRef_beqListExact_self trs, hstr, traitParentWitness_beqListExact_self ps]
 
 instance : EquivBEq MonoEnv where
   symm {a b} h := by
-    cases a with | mk ts1 cs1 trs1 str1 =>
-    cases b with | mk ts2 cs2 trs2 str2 =>
-    change (_ && (cs1 == cs2) && ResolvedTraitRef.beqListExact trs1 trs2 && _) = true at h
+    cases a with | mk ts1 cs1 trs1 str1 ps1 =>
+    cases b with | mk ts2 cs2 trs2 str2 ps2 =>
+    change (_ && (cs1 == cs2) && ResolvedTraitRef.beqListExact trs1 trs2 && _ &&
+      TraitParentWitness.beqListExact ps1 ps2) = true at h
     simp only [Bool.and_eq_true] at h
     have hts := monoEnv_tyArgs_beq_symm ts1 ts2 (by
-      change (((_ && decide True) && true) && true) = true
-      simp [h.1.1.1])
-    change (((_ && decide True) && true) && true) = true at hts
+      change ((((_ && decide True) && true) && true) && true) = true
+      simp [h.1.1.1.1])
+    change ((((_ && decide True) && true) && true) && true) = true at hts
     simp only [Bool.and_true, decide_true] at hts
     have hstr := monoEnv_selfTraitRef_beq_symm str1 str2 (by
-      change (((true && decide True) && true) && _) = true
-      simp [h.2])
-    change (((true && decide True) && true) && _) = true at hstr
-    simp only [Bool.true_and, decide_true] at hstr
-    change (_ && (cs2 == cs1) && ResolvedTraitRef.beqListExact trs2 trs1 && _) = true
+      change ((((true && decide True) && true) && _) && true) = true
+      simp [h.1.2])
+    change ((((true && decide True) && true) && _) && true) = true at hstr
+    simp only [Bool.true_and, Bool.and_true, decide_true] at hstr
+    change (_ && (cs2 == cs1) && ResolvedTraitRef.beqListExact trs2 trs1 && _ &&
+      TraitParentWitness.beqListExact ps2 ps1) = true
     simp only [Bool.and_eq_true]
-    exact ⟨⟨⟨hts, BEq.symm h.1.1.2⟩, resolvedTraitRef_beqListExact_symm trs1 trs2 h.1.2⟩, hstr⟩
+    exact ⟨⟨⟨⟨hts, BEq.symm h.1.1.1.2⟩, resolvedTraitRef_beqListExact_symm trs1 trs2 h.1.1.2⟩, hstr⟩,
+      traitParentWitness_beqListExact_symm ps1 ps2 h.2⟩
   trans {a b c} hab hbc := by
-    cases a with | mk ts1 cs1 trs1 str1 =>
-    cases b with | mk ts2 cs2 trs2 str2 =>
-    cases c with | mk ts3 cs3 trs3 str3 =>
-    change (_ && (cs1 == cs2) && ResolvedTraitRef.beqListExact trs1 trs2 && _) = true at hab
-    change (_ && (cs2 == cs3) && ResolvedTraitRef.beqListExact trs2 trs3 && _) = true at hbc
+    cases a with | mk ts1 cs1 trs1 str1 ps1 =>
+    cases b with | mk ts2 cs2 trs2 str2 ps2 =>
+    cases c with | mk ts3 cs3 trs3 str3 ps3 =>
+    change (_ && (cs1 == cs2) && ResolvedTraitRef.beqListExact trs1 trs2 && _ &&
+      TraitParentWitness.beqListExact ps1 ps2) = true at hab
+    change (_ && (cs2 == cs3) && ResolvedTraitRef.beqListExact trs2 trs3 && _ &&
+      TraitParentWitness.beqListExact ps2 ps3) = true at hbc
     simp only [Bool.and_eq_true] at hab hbc
     have hts := monoEnv_tyArgs_beq_trans ts1 ts2 ts3
-      (by change (((_ && decide True) && true) && true) = true; simp [hab.1.1.1])
-      (by change (((_ && decide True) && true) && true) = true; simp [hbc.1.1.1])
-    change (((_ && decide True) && true) && true) = true at hts
+      (by change ((((_ && decide True) && true) && true) && true) = true; simp [hab.1.1.1.1])
+      (by change ((((_ && decide True) && true) && true) && true) = true; simp [hbc.1.1.1.1])
+    change ((((_ && decide True) && true) && true) && true) = true at hts
     simp only [Bool.and_true, decide_true] at hts
     have hstr := monoEnv_selfTraitRef_beq_trans str1 str2 str3
-      (by change (((true && decide True) && true) && _) = true; simp [hab.2])
-      (by change (((true && decide True) && true) && _) = true; simp [hbc.2])
-    change (((true && decide True) && true) && _) = true at hstr
-    simp only [Bool.true_and, decide_true] at hstr
-    change (_ && (cs1 == cs3) && ResolvedTraitRef.beqListExact trs1 trs3 && _) = true
+      (by change ((((true && decide True) && true) && _) && true) = true; simp [hab.1.2])
+      (by change ((((true && decide True) && true) && _) && true) = true; simp [hbc.1.2])
+    change ((((true && decide True) && true) && _) && true) = true at hstr
+    simp only [Bool.true_and, Bool.and_true, decide_true] at hstr
+    change (_ && (cs1 == cs3) && ResolvedTraitRef.beqListExact trs1 trs3 && _ &&
+      TraitParentWitness.beqListExact ps1 ps3) = true
     simp only [Bool.and_eq_true]
-    exact ⟨⟨⟨hts, BEq.trans hab.1.1.2 hbc.1.1.2⟩,
-      resolvedTraitRef_beqListExact_trans trs1 trs2 trs3 hab.1.2 hbc.1.2⟩, hstr⟩
+    exact ⟨⟨⟨⟨hts, BEq.trans hab.1.1.1.2 hbc.1.1.1.2⟩,
+      resolvedTraitRef_beqListExact_trans trs1 trs2 trs3 hab.1.1.2 hbc.1.1.2⟩, hstr⟩,
+      traitParentWitness_beqListExact_trans ps1 ps2 ps3 hab.2 hbc.2⟩
 
 instance : ReflBEq MonoKey where
   rfl {a} := by
@@ -2861,11 +3032,115 @@ def TraitRefAllTy (P : ResolvedTy → Prop) : ResolvedTraitRef → Prop
     (∀ r ∈ tArgs, P r) ∧ (∀ p ∈ assocs, ∀ r, p.2.2.2 = some r → P r)
   | .NoopDestruct | .UnknownDestruct | .UnsupportedDynAssocBound _ => True
 
+mutual
+  /-- Lift a `ResolvedTraitRef` predicate structurally across every `ResolvedTraitRef`
+      embedded inside a `TraitParentWitness`. -/
+  def TraitParentWitnessAll (P : ResolvedTraitRef → Prop) : TraitParentWitness → Prop
+    | .empty => True
+    | .mk bp ia => TraitParentBuiltinListAll P bp ∧ TraitParentListAll P ia
+
+  def TraitParentBuiltinListAll (P : ResolvedTraitRef → Prop) :
+      List (ResolvedTraitRef × TraitParentWitness) → Prop
+    | [] => True
+    | (tr, w) :: rest => P tr ∧ TraitParentWitnessAll P w ∧ TraitParentBuiltinListAll P rest
+
+  def TraitParentListAll (P : ResolvedTraitRef → Prop) :
+      List TraitParentWitness → Prop
+    | [] => True
+    | w :: rest => TraitParentWitnessAll P w ∧ TraitParentListAll P rest
+end
+
+theorem traitParentBuiltinListAll_iff {P : ResolvedTraitRef → Prop} :
+    ∀ {bp : List (ResolvedTraitRef × TraitParentWitness)},
+      TraitParentBuiltinListAll P bp ↔ ∀ p ∈ bp, P p.1 ∧ TraitParentWitnessAll P p.2
+  | [] => by simp [TraitParentBuiltinListAll]
+  | (tr, w) :: rest => by
+    simp only [TraitParentBuiltinListAll, List.mem_cons, forall_eq_or_imp,
+      traitParentBuiltinListAll_iff (bp := rest)]
+    exact ⟨fun ⟨h1, h2, h3⟩ => ⟨⟨h1, h2⟩, h3⟩, fun ⟨⟨h1, h2⟩, h3⟩ => ⟨h1, h2, h3⟩⟩
+
+theorem traitParentListAll_iff {P : ResolvedTraitRef → Prop} :
+    ∀ {ws : List TraitParentWitness},
+      TraitParentListAll P ws ↔ ∀ w ∈ ws, TraitParentWitnessAll P w
+  | [] => by simp [TraitParentListAll]
+  | w :: rest => by
+    simp only [TraitParentListAll, List.mem_cons, forall_eq_or_imp,
+      traitParentListAll_iff (ws := rest)]
+
+mutual
+  /-- Canonical structural shape linking a `ResolvedTraitRef` to its `TraitParentWitness`. -/
+  def TraitWitnessShape (tr : ResolvedTraitRef) : TraitParentWitness → Prop
+    | .empty => True
+    | .mk bp ia =>
+      (bp ≠ [] ∧ ia = [] ∧ (∃ tid assocs cc, tr = .Builtin tid assocs cc) ∧
+        TraitWitnessBuiltinListShape bp) ∨
+      (bp = [] ∧ TraitParentWitness.listIsEmpty ia = false ∧
+        ∃ implId ts cs trArgs, tr = .Impl implId ts cs trArgs ∧
+          TraitWitnessZipShape trArgs ia)
+
+  def TraitWitnessBuiltinListShape : List (ResolvedTraitRef × TraitParentWitness) → Prop
+    | [] => True
+    | (tr, w) :: rest => TraitWitnessShape tr w ∧ TraitWitnessBuiltinListShape rest
+
+  def TraitWitnessZipShape : List ResolvedTraitRef → List TraitParentWitness → Prop
+    | [], [] => True
+    | tr :: trs, w :: ws => TraitWitnessShape tr w ∧ TraitWitnessZipShape trs ws
+    | _, _ => False
+end
+
+theorem traitWitnessBuiltinListShape_iff :
+    ∀ {bp : List (ResolvedTraitRef × TraitParentWitness)},
+      TraitWitnessBuiltinListShape bp ↔ ∀ p ∈ bp, TraitWitnessShape p.1 p.2
+  | [] => by simp [TraitWitnessBuiltinListShape]
+  | (tr, w) :: rest => by
+    simp only [TraitWitnessBuiltinListShape, List.mem_cons, forall_eq_or_imp,
+      traitWitnessBuiltinListShape_iff (bp := rest)]
+
+theorem traitWitnessZipShape_iff :
+    ∀ {trs : List ResolvedTraitRef} {ws : List TraitParentWitness},
+      TraitWitnessZipShape trs ws ↔
+        ws.length = trs.length ∧ ∀ p ∈ trs.zip ws, TraitWitnessShape p.1 p.2
+  | [], [] => by simp [TraitWitnessZipShape]
+  | [], _ :: _ => by simp [TraitWitnessZipShape]
+  | _ :: _, [] => by simp [TraitWitnessZipShape]
+  | tr :: trs, w :: ws => by
+    simp only [TraitWitnessZipShape, List.length_cons, Nat.add_right_cancel_iff,
+      List.zip_cons_cons, List.mem_cons, forall_eq_or_imp,
+      traitWitnessZipShape_iff (trs := trs) (ws := ws)]
+    exact ⟨fun ⟨h1, h2, h3⟩ => ⟨h2, h1, h3⟩, fun ⟨h2, h1, h3⟩ => ⟨h1, h2, h3⟩⟩
+
+/-- Canonicality invariant on `(env.traitArgs, env.traitArgParents)`: either `ws = []` or
+    `ws` is non-empty-normalized (`listIsEmpty ws = false`), has length `trs.length`, and
+    matches `trs` entrywise under `TraitWitnessShape`. -/
+def EnvTraitParentsCanonical (trs : List ResolvedTraitRef) (ws : List TraitParentWitness) : Prop :=
+  ws = [] ∨
+    (TraitParentWitness.listIsEmpty ws = false ∧ ws.length = trs.length ∧
+      ∀ p ∈ trs.zip ws, TraitWitnessShape p.1 p.2)
+
+theorem EnvTraitParentsCanonical.nil (trs : List ResolvedTraitRef) :
+    EnvTraitParentsCanonical trs [] :=
+  Or.inl rfl
+
+theorem envTraitParentsCanonical_iff_zip {trs : List ResolvedTraitRef} {ws : List TraitParentWitness} :
+    EnvTraitParentsCanonical trs ws ↔
+      ws = [] ∨ (TraitParentWitness.listIsEmpty ws = false ∧ TraitWitnessZipShape trs ws) := by
+  simp only [EnvTraitParentsCanonical, traitWitnessZipShape_iff]
+
 /-- Every `ResolvedTy` reachable from `env` is finalized (`isCycleStub = false`). -/
 def EnvNoCycleStubs (env : MonoEnv) : Prop :=
   (∀ r ∈ env.tyArgs, r.isCycleStub = false) ∧
   (∀ tr ∈ env.traitArgs, TraitRefAllTy (fun r => r.isCycleStub = false) tr) ∧
-  (∀ tr, env.selfTraitRef? = some tr → TraitRefAllTy (fun r => r.isCycleStub = false) tr)
+  (∀ tr, env.selfTraitRef? = some tr → TraitRefAllTy (fun r => r.isCycleStub = false) tr) ∧
+  (∀ w ∈ env.traitArgParents,
+    TraitParentWitnessAll (TraitRefAllTy (fun r => r.isCycleStub = false)) w)
+
+theorem EnvNoCycleStubs.of_empty_parents {env : MonoEnv}
+    (hEmpty : env.traitArgParents = [])
+    (h1 : ∀ r ∈ env.tyArgs, r.isCycleStub = false)
+    (h2 : ∀ tr ∈ env.traitArgs, TraitRefAllTy (fun r => r.isCycleStub = false) tr)
+    (h3 : ∀ tr, env.selfTraitRef? = some tr → TraitRefAllTy (fun r => r.isCycleStub = false) tr) :
+    EnvNoCycleStubs env :=
+  ⟨h1, h2, h3, fun _ hw => by rw [hEmpty] at hw; cases hw⟩
 
 mutual
   /-- Every nested `dynAssocArgKeys` / `dynAssocValKeys` list and `rawUnpin?` / `rawUnsafeUnpin?`
@@ -2912,11 +3187,22 @@ def TraitRefDynKeysNorm : ResolvedTraitRef → Prop
   | .NoopDestruct | .UnknownDestruct | .UnsupportedDynAssocBound _ => True
 
 /-- Every `ResolvedTy` and `ResolvedTraitRef` reachable from `env` has canonical
-    `dynAssocArgKeys` and `dynAssocValKeys`. -/
+    `dynAssocArgKeys` and `dynAssocValKeys`, and `env.traitArgParents` has canonical
+    shape relative to `env.traitArgs`. -/
 def EnvDynKeysNorm (env : MonoEnv) : Prop :=
   (∀ r ∈ env.tyArgs, ResolvedTyDynKeysNorm r) ∧
   (∀ tr ∈ env.traitArgs, TraitRefDynKeysNorm tr) ∧
-  (∀ tr, env.selfTraitRef? = some tr → TraitRefDynKeysNorm tr)
+  (∀ tr, env.selfTraitRef? = some tr → TraitRefDynKeysNorm tr) ∧
+  (∀ w ∈ env.traitArgParents, TraitParentWitnessAll TraitRefDynKeysNorm w) ∧
+  EnvTraitParentsCanonical env.traitArgs env.traitArgParents
+
+theorem EnvDynKeysNorm.of_empty_parents {env : MonoEnv}
+    (hEmpty : env.traitArgParents = [])
+    (h1 : ∀ r ∈ env.tyArgs, ResolvedTyDynKeysNorm r)
+    (h2 : ∀ tr ∈ env.traitArgs, TraitRefDynKeysNorm tr)
+    (h3 : ∀ tr, env.selfTraitRef? = some tr → TraitRefDynKeysNorm tr) :
+    EnvDynKeysNorm env :=
+  ⟨h1, h2, h3, fun _ hw => (by rw [hEmpty] at hw; cases hw), Or.inl hEmpty⟩
 
 /-- Coherence, key-uniqueness, and promoted-global backing invariant across `MonoState` caches,
     matching exact lookup predicates in `Monomorphize.lean` and field shapes of `MonoState.WfPending`. -/
@@ -3090,8 +3376,9 @@ inductive ConstInst (T : Type) [Target T] (bundle : PolyBundle) (prog : Program)
       (∃ rTys mConsts rTrs,
         tArgs.mapM (resolvePoly? T bundle env · true) = .ok rTys ∧
         cArgs.mapM (resolveConstInt? T bundle env) = .ok mConsts ∧
-        trArgs.mapM (resolveTraitRef? T bundle env) = .ok rTrs ∧
-        vtEnv = { tyArgs := rTys, constArgs := mConsts, traitArgs := rTrs }) →
+        (trArgs.mapM (resolveTraitRef? T bundle env) = .ok rTrs ∨
+          ∃ rTrParents, resolveTraitRefsWithParents? T bundle env trArgs = .ok (rTrs, rTrParents)) ∧
+        vtEnv.tyArgs = rTys ∧ vtEnv.constArgs = mConsts ∧ vtEnv.traitArgs = rTrs) →
       tbl.vtOfKey { globalId, env := vtEnv } = some vtName →
       prog.vtables.get vtName = some vt →
       ConstInst T bundle prog tbl env (.VTablePtr globalId tid tArgs cArgs trArgs) ty
@@ -3882,12 +4169,15 @@ theorem internDropShimForDestruct?_rawSub (T : Type) [Target T] (bundle : PolyBu
             | error e => rw [hf2] at h; cases h
             | ok fConsts =>
               rw [hf2] at h; dsimp only at h
-              cases hf3 : p0.2.traitRefs.mapM (resolveTraitRef? T bundle { tyArgs := dTys, constArgs := dConsts, traitArgs := dTrs }) with
+              cases hf3 : resolveTraitRefsWithParents? T bundle { tyArgs := dTys, constArgs := dConsts, traitArgs := dTrs } p0.2.traitRefs with
               | error e => rw [hf3] at h; cases h
-              | ok fTrs =>
+              | ok fTrPair =>
                 rw [hf3] at h; dsimp only at h
                 cases h
-                let key : MonoKey := { funId := p0.2.funId, env := { tyArgs := fTys, constArgs := fConsts, traitArgs := fTrs } }
+                let key : MonoKey := {
+                  funId := p0.2.funId,
+                  env := { tyArgs := fTys, constArgs := fConsts, traitArgs := fTrPair.1, traitArgParents := fTrPair.2 }
+                }
                 refine MonoState.RawSub.trans (internInst_rawSub st key) ?_
                 exact {
                   MonoState.RawSub.refl _ with
@@ -3895,7 +4185,7 @@ theorem internDropShimForDestruct?_rawSub (T : Type) [Target T] (bundle : PolyBu
                   dropShims_ext := ⟨[((traitId, rSelf.ty, .Impl destructImplId dTys dConsts dTrs),
                     ⟨mkName (internInst st key).2.nextFnId⟩)], rfl⟩
                 }
-    | Builtin _ _ _ | Dyn _ _ _ _ _ _ =>
+    | Builtin _ _ _ | Dyn _ _ _ _ _ _ _ _ _ =>
       cases h
 
 private theorem except_match_ok {α β : Type} {e : Except String α} {k : α → Except String β} {b : β}
@@ -4402,8 +4692,8 @@ private def internVTableTail (T : Type) [Target T] (bundle : PolyBundle)
       | .Global gid tArgs cArgs trArgs =>
         let sTys ← tArgs.mapM (resolvePoly? T bundle vtEnv · true)
         let sConsts ← cArgs.mapM (resolveConstInt? T bundle vtEnv)
-        let sTrs ← trArgs.mapM (resolveTraitRef? T bundle vtEnv)
-        let subEnv : MonoEnv := { tyArgs := sTys, constArgs := sConsts, traitArgs := sTrs }
+        let (sTrs, sTrParents) ← resolveTraitRefsWithParents? T bundle vtEnv trArgs
+        let subEnv : MonoEnv := { tyArgs := sTys, constArgs := sConsts, traitArgs := sTrs, traitArgParents := sTrParents }
         internVTable? T bundle gid subEnv curSt fuel'
       | .TraitRef trId =>
         match ← resolveTraitRef? T bundle vtEnv trId with
@@ -5441,6 +5731,30 @@ local macro "poly_fn_elide_some_place" T:term "," bundle:term "," key:term "," s
   exact MonoState.RawSub.trans hDp
     (lowerPlaceCore?_rawSub $T $bundle ($key).env _ resDp.1 rCore.2.2 rCore.1 rCore.2.1 _ _ _ _ hlc)))
 
+local macro "poly_fn_elide_ret_tail" T:term "," bundle:term "," key:term "," st:term "," hCur:ident "," curSt:term "," hs:ident : tactic => `(tactic| (
+  revert $hs
+  intro hsRet
+  have hbRetD := except_bind_ok hsRet; clear hsRet; obtain ⟨_, _, hsRet⟩ := hbRetD
+  have hbRetDp := except_bind_ok hsRet; clear hsRet; obtain ⟨resRetDp, hforRetDp, hsRet⟩ := hbRetDp
+  have hRetDp : MonoState.RawSub $st resRetDp.1 := by
+    disc_places_rawSub $T, $bundle, ($key).env, $curSt, $hCur, hforRetDp
+  have hbRetP := except_bind_ok hsRet; clear hsRet; obtain ⟨rRet, hlpRet, hsRet⟩ := hbRetP
+  have hRet := MonoState.RawSub.trans hRetDp
+    (lowerPlace?_rawSub $T $bundle ($key).env _ resRetDp.1 rRet.2 rRet.1 _ _ _ hlpRet)
+  split at hsRet <;> cases hsRet <;> exact hRet))
+
+local macro "poly_fn_elide_call_some_place" T:term "," bundle:term "," key:term "," st:term "," hIn:ident "," curIn:term "," hstep:ident : tactic => `(tactic| (
+  revert $hstep
+  intro hs0
+  have hbD := except_bind_ok hs0; clear hs0; obtain ⟨_, _, hs0⟩ := hbD
+  have hbDp := except_bind_ok hs0; clear hs0; obtain ⟨resDp, hforDp, hs0⟩ := hbDp
+  have hDp : MonoState.RawSub $st resDp.1 := by
+    disc_places_rawSub $T, $bundle, ($key).env, $curIn, $hIn, hforDp
+  have hbCore := except_bind_ok hs0; clear hs0; obtain ⟨rCore, hlc, hs0⟩ := hbCore
+  have hCore := MonoState.RawSub.trans hDp
+    (lowerPlaceCore?_rawSub $T $bundle ($key).env _ resDp.1 rCore.2.2 rCore.1 rCore.2.1 _ _ _ _ hlc)
+  poly_fn_elide_ret_tail $T, $bundle, $key, $st, hCore, rCore.2.2, hs0))
+
 local macro "poly_fn_elide_none" T:term "," bundle:term "," key:term "," st:term "," hIn:ident "," curIn:term "," hstep:ident : tactic => `(tactic| (
   revert $hstep
   intro hs0
@@ -5476,10 +5790,26 @@ local macro "poly_fn_blk_loop" T:term "," bundle:term "," pfun:term "," key:term
                 · split at hs <;> try (cases hs; done)
                   split at hs
                   · split at hs <;> try (cases hs; done)
-                    rename_i v hls
-                    cases hs
-                    exact MonoState.RawSub.trans hDp
-                      (lowerStmt?_rawSub $T $bundle ($key).env _ resDp.1 v.2 v.1 _ _ _ hls)
+                    rename_i v1 hlp1
+                    have hDest := MonoState.RawSub.trans hDp
+                      (lowerPlace?_rawSub $T $bundle ($key).env _ resDp.1 v1.2 v1.1 _ _ _ hlp1)
+                    split at hs
+                    · split at hs
+                      · split at hs <;> try (cases hs; done)
+                        rename_i v2 hlp2
+                        cases hs
+                        exact MonoState.RawSub.trans hDest
+                          (lowerPlace?_rawSub $T $bundle ($key).env _ v1.2 v2.2 v2.1 _ _ _ hlp2)
+                      · split at hs <;> try (cases hs; done)
+                        rename_i v2 hls
+                        cases hs
+                        exact MonoState.RawSub.trans hDp
+                          (lowerStmt?_rawSub $T $bundle ($key).env _ resDp.1 v2.2 v2.1 _ _ _ hls)
+                    · split at hs <;> try (cases hs; done)
+                      rename_i v2 hls
+                      cases hs
+                      exact MonoState.RawSub.trans hDp
+                        (lowerStmt?_rawSub $T $bundle ($key).env _ resDp.1 v2.2 v2.1 _ _ _ hls)
                   · split at hs <;> try (cases hs; done)
                     rename_i v hls
                     split at hs <;> cases hs <;> exact MonoState.RawSub.trans hDp
@@ -5506,19 +5836,9 @@ local macro "poly_fn_blk_loop" T:term "," bundle:term "," pfun:term "," key:term
         · have hbRc := except_bind_ok hstep; clear hstep; obtain ⟨_, _, hstep⟩ := hbRc
           split at hstep
           · split at hstep
-            · poly_fn_elide_some_place $T, $bundle, $key, $st, hIn, resIn.1, hstep
-            · cases hstep; exact hIn
-          · split at hstep
-            · have hbTr := except_bind_ok hstep; clear hstep; obtain ⟨_, _, hstep⟩ := hbTr
-              rcases ite_except_elim hstep with hstep | hstep
-              · poly_fn_elide_some_place $T, $bundle, $key, $st, hIn, resIn.1, hstep
-              · poly_fn_elide_none $T, $bundle, $key, $st, hIn, resIn.1, hstep
-            · split at hstep
-              · rcases ite_except_elim hstep with hstep | hstep
-                · poly_fn_elide_some_place $T, $bundle, $key, $st, hIn, resIn.1, hstep
-                · poly_fn_elide_none $T, $bundle, $key, $st, hIn, resIn.1, hstep
-              · poly_fn_elide_none $T, $bundle, $key, $st, hIn, resIn.1, hstep
-            · poly_fn_elide_none $T, $bundle, $key, $st, hIn, resIn.1, hstep
+            · poly_fn_elide_call_some_place $T, $bundle, $key, $st, hIn, resIn.1, hstep
+            · poly_fn_elide_ret_tail $T, $bundle, $key, $st, hIn, resIn.1, hstep
+          · poly_fn_elide_none $T, $bundle, $key, $st, hIn, resIn.1, hstep
         · poly_fn_elide_none $T, $bundle, $key, $st, hIn, resIn.1, hstep)
       hforOuter
   by_cases hCop : (($pfun).constInitKind == .ConstOrPromoted) = true

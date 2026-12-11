@@ -1,4 +1,5 @@
 import Proofs.LLBC.Poly.MonoSoundMain
+import Proofs.LLBC.Poly.MonoPromotedSound
 import Proofs.LLBC.Poly.ReprInversion
 
 /-!
@@ -15,6 +16,73 @@ import Proofs.LLBC.Poly.ReprInversion
 4. **Section 4: `PolyBundle.IdsWf`, `MonoBundleSound`, `monomorphize?_sound_full`, and
    `OracleValid.of_monomorphize?`**.
 -/
+
+namespace MiniRust.Poly
+
+mutual
+  def PolyPlaceExpr.noTypedGetDisc : PolyPlaceExpr → Bool
+    | .Local _ | .Global _ _ _ => true
+    | .Deref operand _ => operand.noTypedGetDisc
+    | .Field root _ | .Downcast root _ _ => root.noTypedGetDisc
+    | .Index root index => root.noTypedGetDisc && index.noTypedGetDisc
+
+  def PolyValueExpr.listNoTypedGetDisc : List PolyValueExpr → Bool
+    | [] => true
+    | v :: vs => v.noTypedGetDisc && PolyValueExpr.listNoTypedGetDisc vs
+
+  def PolyValueExpr.noTypedGetDisc : PolyValueExpr → Bool
+    | .Constant _ _ | .SizeOf _ | .AlignOf _ => true
+    | .Tuple elems _ => PolyValueExpr.listNoTypedGetDisc elems
+    | .Repeat v _ _ | .Union _ v _ | .Variant _ _ v _ | .UnOp _ v => v.noTypedGetDisc
+    | .GetDiscriminant _ (some _) => false
+    | .GetDiscriminant place none | .Load place | .AddrOf place _ => place.noTypedGetDisc
+    | .BinOp _ l r => l.noTypedGetDisc && r.noTypedGetDisc
+end
+
+def PolyStatement.noTypedGetDisc : PolyStatement → Bool
+  | .Assign dest src => dest.noTypedGetDisc && src.noTypedGetDisc
+  | .PlaceMention p | .SetDiscriminant p _ _ | .Validate p _ | .Deinit p => p.noTypedGetDisc
+  | .StorageLive _ | .StorageDead _ => true
+
+def PolyStatement.isPureStandard : PolyStatement → Bool
+  | .Assign dest src => dest.noTypedGetDisc && src.noTypedGetDisc
+  | .PlaceMention p | .SetDiscriminant p _ _ | .Deinit p => p.noTypedGetDisc
+  | .Validate (.Local _) false => false
+  | .Validate p true => p.noTypedGetDisc
+  | .Validate p false => p.noTypedGetDisc
+  | .StorageLive _ | .StorageDead _ => true
+
+def PolyArgumentExpr.noTypedGetDisc : PolyArgumentExpr → Bool
+  | .ByValue v => v.noTypedGetDisc
+  | .InPlace p => p.noTypedGetDisc
+
+def PolyTerminator.noTypedGetDisc : PolyTerminator → Bool
+  | .Goto _ | .Unreachable | .Return | .StopUnwind _ | .ResumeUnwind => true
+  | .Switch val _ _ | .StartUnwind val _ => val.noTypedGetDisc
+  | .Intrinsic _ args ret _ => PolyValueExpr.listNoTypedGetDisc args && ret.noTypedGetDisc
+  | .Call _ _ args ret _ _ => args.all PolyArgumentExpr.noTypedGetDisc && ret.noTypedGetDisc
+  | .CallIndirect fnVal _ args ret _ _ =>
+    fnVal.noTypedGetDisc && args.all PolyArgumentExpr.noTypedGetDisc && ret.noTypedGetDisc
+  | .Drop place _ _ _ _ _ packedSub? _ =>
+    place.noTypedGetDisc && (match packedSub? with | some (b, _, _) => b.noTypedGetDisc | none => true)
+
+def PolyTerminator.isPureStandard : PolyTerminator → Bool
+  | .Goto _ | .Unreachable | .Return | .StopUnwind _ | .ResumeUnwind => true
+  | .Switch val _ _ | .StartUnwind val _ => val.noTypedGetDisc
+  | .Intrinsic _ args ret _ => PolyValueExpr.listNoTypedGetDisc args && ret.noTypedGetDisc
+  | .Call (.Trait _ _ _ _ _ _) _ _ _ _ _ => false
+  | .Call _ _ args ret _ _ => args.all PolyArgumentExpr.noTypedGetDisc && ret.noTypedGetDisc
+  | .CallIndirect fnVal _ args ret _ _ =>
+    fnVal.noTypedGetDisc && args.all PolyArgumentExpr.noTypedGetDisc && ret.noTypedGetDisc
+  | .Drop _ _ _ _ _ _ _ _ => false
+
+def PolyBasicBlock.isPureStandard (blk : PolyBasicBlock) : Bool :=
+  blk.statements.all PolyStatement.isPureStandard && blk.terminator.isPureStandard
+
+def PolyFunction.isPureStandard (pf : PolyFunction) : Bool :=
+  pf.blocks.all (fun p => p.2.isPureStandard)
+
+end MiniRust.Poly
 
 namespace LLBC.Poly
 
@@ -588,23 +656,67 @@ private theorem resolvePolyList?_dynKeysNorm (T : Type) [Target T] (bundle : Pol
     ResolvedTyDynKeysNorm
     (fun p r hr => resolvePoly?_dynKeysNorm T bundle env hEnv p allowPo 64 true true r hr) ps rs h
 
-private theorem resolveTraitRefList?_noCycleStubs (T : Type) [Target T] (bundle : PolyBundle)
-    (hOracle : OracleNoCycleStubs bundle) (env : MonoEnv) (hEnv : EnvNoCycleStubs env)
-    (trs : List TraitRefId) (rTrs : List ResolvedTraitRef)
-    (h : trs.mapM (fun id => resolveTraitRef? T bundle env id) = .ok rTrs) :
-    ∀ tr ∈ rTrs, TraitRefAllTy (fun r => r.isCycleStub = false) tr :=
-  list_mapM_except_all (fun id => resolveTraitRef? T bundle env id)
-    (TraitRefAllTy (fun r => r.isCycleStub = false))
-    (fun t tr htr => resolveTraitRef?_noCycleStubs T bundle hOracle env hEnv t 64 tr htr) trs rTrs h
+private theorem env_noCycle_norm_of_withParents (T : Type) [Target T] (bundle : PolyBundle)
+    (hOracle : OracleNoCycleStubs bundle) (env : MonoEnv)
+    (hEnvCyc : EnvNoCycleStubs env) (hEnvNorm : EnvDynKeysNorm env)
+    (mConsts : List Int)
+    {tArgs : List PolyTyId} {trArgs : List TraitRefId}
+    {rTys : List ResolvedTy}
+    {mTrs : List ResolvedTraitRef} {mTrParents : List TraitParentWitness}
+    (hTys : tArgs.mapM (resolvePoly? T bundle env · true) = .ok rTys)
+    (hTrs : resolveTraitRefsWithParents? T bundle env trArgs = .ok (mTrs, mTrParents)) :
+    EnvNoCycleStubs { tyArgs := rTys, constArgs := mConsts, traitArgs := mTrs, traitArgParents := mTrParents } ∧
+    EnvDynKeysNorm { tyArgs := rTys, constArgs := mConsts, traitArgs := mTrs, traitArgParents := mTrParents } := by
+  have ⟨hTrCyc, hPCyc⟩ := resolveTraitRefsWithParents?_noCycleStubs T bundle hOracle env hEnvCyc trArgs 64 mTrs mTrParents hTrs
+  have ⟨hTrNorm, hPNorm, hPCan⟩ := resolveTraitRefsWithParents?_dynKeysNorm T bundle env hEnvNorm trArgs 64 mTrs mTrParents hTrs
+  exact ⟨⟨resolvePolyList?_noCycleStubs T bundle hOracle env hEnvCyc true _ _ hTys,
+          hTrCyc, (fun _ h => nomatch h), hPCyc⟩,
+         ⟨resolvePolyList?_dynKeysNorm T bundle env hEnvNorm true _ _ hTys,
+          hTrNorm, (fun _ h => nomatch h), hPNorm, hPCan⟩⟩
 
-private theorem resolveTraitRefList?_dynKeysNorm (T : Type) [Target T] (bundle : PolyBundle)
-    (env : MonoEnv) (hEnv : EnvDynKeysNorm env)
-    (trs : List TraitRefId) (rTrs : List ResolvedTraitRef)
-    (h : trs.mapM (fun id => resolveTraitRef? T bundle env id) = .ok rTrs) :
-    ∀ tr ∈ rTrs, TraitRefDynKeysNorm tr :=
-  list_mapM_except_all (fun id => resolveTraitRef? T bundle env id)
-    TraitRefDynKeysNorm
-    (fun t tr htr => resolveTraitRef?_dynKeysNorm T bundle env hEnv t 64 tr htr) trs rTrs h
+private theorem extractDirectImplTrParents_noCycleStubs (T : Type) [Target T] (bundle : PolyBundle)
+    (hOracle : OracleNoCycleStubs bundle) (env : MonoEnv) (hEnvCyc : EnvNoCycleStubs env)
+    (trId : TraitRefId) (implId : Nat) (implTrs : List ResolvedTraitRef) (fuel : Nat) :
+    ∀ w ∈ extractDirectImplTrParents T bundle env trId implId implTrs fuel,
+      TraitParentWitnessAll (TraitRefAllTy (fun r => r.isCycleStub = false)) w := by
+  cases fuel with
+  | zero => intro _ hm; simp [extractDirectImplTrParents] at hm
+  | succ fuel' =>
+    unfold extractDirectImplTrParents
+    cases h : resolveTraitRefWithParents? T bundle env trId fuel' with
+    | error _ => intro _ hm; cases hm
+    | ok pr =>
+      rcases pr with ⟨tr', w'⟩
+      cases tr' with
+      | Impl _ _ _ _ =>
+        dsimp only
+        split
+        · exact implArgsList_all
+            (resolveTraitRefWithParents?_noCycleStubs T bundle hOracle env hEnvCyc trId fuel' _ w' h).2
+        · intro _ hm; cases hm
+      | _ => intro _ hm; cases hm
+
+private theorem extractDirectImplTrParents_dynKeysNorm_all (T : Type) [Target T] (bundle : PolyBundle)
+    (env : MonoEnv) (hEnvNorm : EnvDynKeysNorm env)
+    (trId : TraitRefId) (implId : Nat) (implTrs : List ResolvedTraitRef) (fuel : Nat) :
+    ∀ w ∈ extractDirectImplTrParents T bundle env trId implId implTrs fuel,
+      TraitParentWitnessAll TraitRefDynKeysNorm w := by
+  cases fuel with
+  | zero => intro _ hm; simp [extractDirectImplTrParents] at hm
+  | succ fuel' =>
+    unfold extractDirectImplTrParents
+    cases h : resolveTraitRefWithParents? T bundle env trId fuel' with
+    | error _ => intro _ hm; cases hm
+    | ok pr =>
+      rcases pr with ⟨tr', w'⟩
+      cases tr' with
+      | Impl _ _ _ _ =>
+        dsimp only
+        split
+        · exact implArgsList_all
+            (resolveTraitRefWithParents?_dynKeysNorm_and_shape T bundle env hEnvNorm trId fuel' _ w' h).2.1
+        · intro _ hm; cases hm
+      | _ => intro _ hm; cases hm
 
 private theorem resolveCalleeFull?_mono_noCycleStubs_norm (T : Type) [Target T] (bundle : PolyBundle)
     (hOracle : OracleNoCycleStubs bundle) (env : MonoEnv)
@@ -618,12 +730,9 @@ private theorem resolveCalleeFull?_mono_noCycleStubs_norm (T : Type) [Target T] 
     unfold resolveCalleeFull? at h; dsimp only at h
     obtain ⟨rTys, h1, h⟩ := except_bind_ok h
     obtain ⟨mConsts, _, h⟩ := except_bind_ok h
-    obtain ⟨mTrs, h3, hret⟩ := except_map_ok h
-    cases hret
-    exact ⟨⟨resolvePolyList?_noCycleStubs T bundle hOracle env hEnvCyc true _ _ h1,
-            resolveTraitRefList?_noCycleStubs T bundle hOracle env hEnvCyc _ _ h3⟩,
-           ⟨resolvePolyList?_dynKeysNorm T bundle env hEnvNorm true _ _ h1,
-            resolveTraitRefList?_dynKeysNorm T bundle env hEnvNorm _ _ h3⟩⟩
+    obtain ⟨⟨mTrs, mTrParents⟩, h3, hret⟩ := except_bind_ok h
+    have hret' := except_pure_ok_eq hret; cases hret'
+    exact env_noCycle_norm_of_withParents T bundle hOracle env hEnvCyc hEnvNorm mConsts h1 h3
   | Trait traitRef methodId mTysPoly mConstsPoly mTrsPoly selfTy? =>
     unfold resolveCalleeFull? at h; dsimp only at h
     obtain ⟨resolvedRef, htr, h⟩ := except_bind_ok h
@@ -650,10 +759,9 @@ private theorem resolveCalleeFull?_mono_noCycleStubs_norm (T : Type) [Target T] 
         obtain ⟨_, _, h⟩ := except_bind_ok h
         split at h <;> try (cases h; done)
         obtain ⟨_, _, h⟩ := except_bind_ok h
-        split at h <;> try (cases h; done)
-        split at h
-        · split at h <;> cases h
-        · cases h
+        simp only [bind, Except.bind, pure, Except.pure, throw, MonadExcept.throw,
+          throwThe, MonadExceptOf.throw] at h
+        repeat' (split at h <;> try (cases h; done))
       · simp only [hcc, Bool.false_eq_true, ↓reduceIte] at h; cases h
     | Impl implId implTys implConsts implTrs =>
       dsimp only at h
@@ -664,11 +772,17 @@ private theorem resolveCalleeFull?_mono_noCycleStubs_norm (T : Type) [Target T] 
       rename_i mp _
       obtain ⟨rCallTys, h1, h⟩ := except_bind_ok h
       obtain ⟨mCallConsts, _, h⟩ := except_bind_ok h
-      obtain ⟨mCallTrs, h3, h⟩ := except_bind_ok h
+      obtain ⟨⟨mCallTrs, mCallTrParents⟩, h3, h⟩ := except_bind_ok h
+      have ⟨hmCallTrCyc, hmCallPCyc⟩ :=
+        resolveTraitRefsWithParents?_noCycleStubs T bundle hOracle env hEnvCyc mTrsPoly 64 mCallTrs mCallTrParents h3
+      have ⟨hmCallTrNorm, hmCallPNorm, hmCallPCan⟩ :=
+        resolveTraitRefsWithParents?_dynKeysNorm T bundle env hEnvNorm mTrsPoly 64 mCallTrs mCallTrParents h3
+      let implTrParents := extractDirectImplTrParents T bundle env traitRef implId implTrs 64
       let combEnv : MonoEnv := {
         tyArgs := implTys ++ rCallTys
         constArgs := implConsts ++ mCallConsts
         traitArgs := implTrs ++ mCallTrs
+        traitArgParents := appendTraitArgParents implTrs.length implTrParents mCallTrs.length mCallTrParents
       }
       have hCombCyc : EnvNoCycleStubs combEnv :=
         ⟨fun r hr => by
@@ -678,7 +792,17 @@ private theorem resolveCalleeFull?_mono_noCycleStubs_norm (T : Type) [Target T] 
          fun tr htr' => by
           rcases List.mem_append.mp htr' with htr' | htr'
           · exact htrCyc.2 tr htr'
-          · exact resolveTraitRefList?_noCycleStubs T bundle hOracle env hEnvCyc _ _ h3 tr htr'⟩
+          · exact hmCallTrCyc tr htr',
+         (fun _ h0 => nomatch h0),
+         appendTraitArgParents_all _ _
+           (extractDirectImplTrParents_noCycleStubs T bundle hOracle env hEnvCyc traitRef implId implTrs 64)
+           hmCallPCyc⟩
+      obtain ⟨fTys, hf1, h⟩ := except_bind_ok h
+      obtain ⟨fConsts, _, h⟩ := except_bind_ok h
+      obtain ⟨⟨fTrs, fTrParents⟩, hf3, hret⟩ := except_bind_ok h
+      have hret' := except_pure_ok_eq hret; cases hret'
+      have hImplCan : EnvTraitParentsCanonical implTrs implTrParents :=
+        extractDirectImplTrParents_canonical T bundle env hEnvNorm.2.2.2.2 traitRef implId implTrs 64
       have hCombNorm : EnvDynKeysNorm combEnv :=
         ⟨fun r hr => by
           rcases List.mem_append.mp hr with hr | hr
@@ -687,15 +811,13 @@ private theorem resolveCalleeFull?_mono_noCycleStubs_norm (T : Type) [Target T] 
          fun tr htr' => by
           rcases List.mem_append.mp htr' with htr' | htr'
           · exact htrNorm.2 tr htr'
-          · exact resolveTraitRefList?_dynKeysNorm T bundle env hEnvNorm _ _ h3 tr htr'⟩
-      obtain ⟨fTys, hf1, h⟩ := except_bind_ok h
-      obtain ⟨fConsts, _, h⟩ := except_bind_ok h
-      obtain ⟨fTrs, hf3, hret⟩ := except_map_ok h
-      cases hret
-      exact ⟨⟨resolvePolyList?_noCycleStubs T bundle hOracle combEnv hCombCyc true _ _ hf1,
-              resolveTraitRefList?_noCycleStubs T bundle hOracle combEnv hCombCyc _ _ hf3⟩,
-             ⟨resolvePolyList?_dynKeysNorm T bundle combEnv hCombNorm true _ _ hf1,
-              resolveTraitRefList?_dynKeysNorm T bundle combEnv hCombNorm _ _ hf3⟩⟩
+          · exact hmCallTrNorm tr htr',
+         (fun _ h0 => nomatch h0),
+         appendTraitArgParents_all _ _
+           (extractDirectImplTrParents_dynKeysNorm_all T bundle env hEnvNorm traitRef implId implTrs 64)
+           hmCallPNorm,
+         appendTraitArgParents_canonical' hImplCan hmCallPCan⟩
+      exact env_noCycle_norm_of_withParents T bundle hOracle combEnv hCombCyc hCombNorm fConsts hf1 hf3
   | TraitConstInit trId cid =>
     unfold resolveCalleeFull? at h; dsimp only at h
     obtain ⟨resolvedRef, htr, h⟩ := except_bind_ok h
@@ -713,19 +835,28 @@ private theorem resolveCalleeFull?_mono_noCycleStubs_norm (T : Type) [Target T] 
       try dsimp only at h
       split at h <;> try (cases h; done)
       split at h <;> try (cases h; done)
-      let implEnv : MonoEnv := { tyArgs := implTys, constArgs := implConsts, traitArgs := implTrs }
-      have hImplCyc : EnvNoCycleStubs implEnv := ⟨htrCyc.1, htrCyc.2⟩
-      have hImplNorm : EnvDynKeysNorm implEnv := ⟨htrNorm.1, htrNorm.2⟩
+      let implTrParents := extractDirectImplTrParents T bundle env trId implId implTrs 64
+      let implEnv : MonoEnv := {
+        tyArgs := implTys, constArgs := implConsts, traitArgs := implTrs,
+        traitArgParents := implTrParents
+      }
+      have hImplCyc : EnvNoCycleStubs implEnv :=
+        ⟨htrCyc.1, htrCyc.2, (fun _ h0 => nomatch h0),
+         extractDirectImplTrParents_noCycleStubs T bundle hOracle env hEnvCyc trId implId implTrs 64⟩
+      have hImplCan : EnvTraitParentsCanonical implTrs implTrParents :=
+        extractDirectImplTrParents_canonical T bundle env hEnvNorm.2.2.2.2 trId implId implTrs 64
+      have hImplNorm : EnvDynKeysNorm implEnv :=
+        ⟨htrNorm.1, htrNorm.2, (fun _ h0 => nomatch h0),
+         extractDirectImplTrParents_dynKeysNorm_all T bundle env hEnvNorm trId implId implTrs 64,
+         hImplCan⟩
       obtain ⟨gTys, hg1, h⟩ := except_bind_ok h
       obtain ⟨gConsts, _, h⟩ := except_bind_ok h
-      obtain ⟨gTrs, hg3, h⟩ := except_bind_ok h
-      let gEnv : MonoEnv := { tyArgs := gTys, constArgs := gConsts, traitArgs := gTrs }
-      have hgCyc : EnvNoCycleStubs gEnv :=
-        ⟨resolvePolyList?_noCycleStubs T bundle hOracle implEnv hImplCyc true _ _ hg1,
-         resolveTraitRefList?_noCycleStubs T bundle hOracle implEnv hImplCyc _ _ hg3⟩
-      have hgNorm : EnvDynKeysNorm gEnv :=
-        ⟨resolvePolyList?_dynKeysNorm T bundle implEnv hImplNorm true _ _ hg1,
-         resolveTraitRefList?_dynKeysNorm T bundle implEnv hImplNorm _ _ hg3⟩
+      obtain ⟨⟨gTrs, gTrParents⟩, hg3, h⟩ := except_bind_ok h
+      let gEnv : MonoEnv := {
+        tyArgs := gTys, constArgs := gConsts, traitArgs := gTrs, traitArgParents := gTrParents
+      }
+      have ⟨hgCyc, hgNorm⟩ :=
+        env_noCycle_norm_of_withParents T bundle hOracle implEnv hImplCyc hImplNorm gConsts hg1 hg3
       try dsimp only at h
       split at h
       · split at h
@@ -735,14 +866,11 @@ private theorem resolveCalleeFull?_mono_noCycleStubs_norm (T : Type) [Target T] 
           exact ⟨hgCyc, hgNorm⟩
         · obtain ⟨iTys, hi1, h_1⟩ := except_bind_ok h
           obtain ⟨iConsts, _, h_2⟩ := except_bind_ok h_1
-          obtain ⟨iTrs, hi3, h_3⟩ := except_bind_ok h_2
+          obtain ⟨⟨iTrs, iTrParents⟩, hi3, h_3⟩ := except_bind_ok h_2
           obtain ⟨initEnv, hinitEnv, hret⟩ := except_bind_ok h_3
           have hinitEnv' := except_pure_ok_eq hinitEnv; cases hinitEnv'
           have hret' := except_pure_ok_eq hret; cases hret'
-          exact ⟨⟨resolvePolyList?_noCycleStubs T bundle hOracle gEnv hgCyc true _ _ hi1,
-                  resolveTraitRefList?_noCycleStubs T bundle hOracle gEnv hgCyc _ _ hi3⟩,
-                 ⟨resolvePolyList?_dynKeysNorm T bundle gEnv hgNorm true _ _ hi1,
-                  resolveTraitRefList?_dynKeysNorm T bundle gEnv hgNorm _ _ hi3⟩⟩
+          exact env_noCycle_norm_of_withParents T bundle hOracle gEnv hgCyc hgNorm iConsts hi1 hi3
       · split at h
         · obtain ⟨gTy, _, h⟩ := except_bind_ok h
           split at h <;> cases h
@@ -1052,29 +1180,26 @@ theorem lowerConst?_sound {T : Type} [Target T] {bundle : PolyBundle} {prog : Pr
     unfold lowerConst? at h; try dsimp only at h
     obtain ⟨rTys, hrTys, h⟩ := except_bind_ok h
     obtain ⟨mConsts, hmConsts, h⟩ := except_bind_ok h
-    obtain ⟨rTrs, hrTrs, h⟩ := except_bind_ok h
+    obtain ⟨⟨rTrs, rTrParents⟩, hrTrs, h⟩ := except_bind_ok h
     obtain ⟨⟨vtName, nxtSt⟩, hv, h⟩ := except_bind_ok h
     have h' := except_pure_ok_eq h; cases h'
-    have hVtCyc : EnvNoCycleStubs { tyArgs := rTys, constArgs := mConsts, traitArgs := rTrs } :=
-      ⟨resolvePolyList?_noCycleStubs T bundle hOracle env hEnvCyc true _ _ hrTys,
-       resolveTraitRefList?_noCycleStubs T bundle hOracle env hEnvCyc _ _ hrTrs⟩
-    have hVtNorm : EnvDynKeysNorm { tyArgs := rTys, constArgs := mConsts, traitArgs := rTrs } :=
-      ⟨resolvePolyList?_dynKeysNorm T bundle env hEnvNorm true _ _ hrTys,
-       resolveTraitRefList?_dynKeysNorm T bundle env hEnvNorm _ _ hrTrs⟩
-    rcases internVTable?_sub_wf T bundle globalId _ st nxtSt vtName 32 hwf hfit hOracle hVtCyc hVtNorm hv
+    let vtEnv : MonoEnv := { tyArgs := rTys, constArgs := mConsts, traitArgs := rTrs, traitArgParents := rTrParents }
+    have ⟨hVtCyc, hVtNorm⟩ :=
+      env_noCycle_norm_of_withParents T bundle hOracle env hEnvCyc hEnvNorm mConsts hrTys hrTrs
+    rcases internVTable?_sub_wf T bundle globalId vtEnv st nxtSt vtName 32 hwf hfit hOracle hVtCyc hVtNorm hv
       with ⟨_, hwf', hvCompl⟩
     rcases hvCompl with hmemP | ⟨vt, hvtSt⟩
     · cases hmemP
-    · obtain ⟨pk, hbeq, hmemAss⟩ := internVTable?_mem_assigned T bundle globalId _ st nxtSt vtName 32 hv
+    · obtain ⟨pk, hbeq, hmemAss⟩ := internVTable?_mem_assigned T bundle globalId vtEnv st nxtSt vtName 32 hv
       have hfindRev : (nxtSt.vtableAssigned.reverse.find?
-          (fun p => p.1 == ({ globalId, env := { tyArgs := rTys, constArgs := mConsts, traitArgs := rTrs } } : VTableMonoKey))).map Prod.snd = some vtName :=
+          (fun p => p.1 == ({ globalId, env := vtEnv } : VTableMonoKey))).map Prod.snd = some vtName :=
         list_find?_reverse_map_snd_of_beq_mem_eqv nxtSt.vtableAssigned _ pk vtName
           hwf'.vtAssigned_beq_pw hmemAss hbeq
       have hvtTbl := hemb.vt_sub _ vtName hfindRev
       have hvtProg := hemb.vtables_sub vtName vt hvtSt
       exact ConstInst.vtablePtr globalId tid tArgs cArgs trArgs
-        { tyArgs := rTys, constArgs := mConsts, traitArgs := rTrs } expectedTy vtName vt
-        ⟨rTys, mConsts, rTrs, hrTys, hmConsts, hrTrs, rfl⟩ hvtTbl hvtProg
+        vtEnv expectedTy vtName vt
+        ⟨rTys, mConsts, rTrs, hrTys, hmConsts, Or.inr ⟨rTrParents, hrTrs⟩, rfl, rfl, rfl⟩ hvtTbl hvtProg
   | TraitVTablePtr trId tid =>
     unfold lowerConst? at h; try dsimp only at h
     obtain ⟨resolvedRef, hrr, h⟩ := except_bind_ok h
@@ -1087,8 +1212,10 @@ theorem lowerConst?_sound {T : Type} [Target T] {bundle : PolyBundle} {prog : Pr
       obtain ⟨timpl, htimpl, h⟩ := except_bind_ok h
       try dsimp only at h
       let vtEnv : MonoEnv := { tyArgs := implTys, constArgs := implConsts, traitArgs := implTrs }
-      have hVtCyc : EnvNoCycleStubs vtEnv := ⟨htrCyc.1, htrCyc.2⟩
-      have hVtNorm : EnvDynKeysNorm vtEnv := ⟨htrNorm.1, htrNorm.2⟩
+      have hVtCyc : EnvNoCycleStubs vtEnv :=
+        EnvNoCycleStubs.of_empty_parents rfl htrCyc.1 htrCyc.2 (fun _ h => nomatch h)
+      have hVtNorm : EnvDynKeysNorm vtEnv :=
+        EnvDynKeysNorm.of_empty_parents rfl htrNorm.1 htrNorm.2 (fun _ h => nomatch h)
       cases hvgi : timpl.vtableGlobalId with
       | some vtGid =>
         rw [hvgi] at h
@@ -1160,26 +1287,29 @@ theorem lowerConst?_sound {T : Type} [Target T] {bundle : PolyBundle} {prog : Pr
             have hgn : g.bytes.isNone = true := by simp [hgb]
             simp only [hgn, ↓reduceIte] at h
             cases hgl : g.isLocal
-            · simp only [hgl, Bool.false_eq_true, ↓reduceIte] at h
-              cases hev : evalSizedTypePropInt? T g.name implTys with
-              | none => rw [hev] at h; simp only [throw, MonadExcept.throw, throwThe, MonadExceptOf.throw] at h; cases h
-              | some n =>
-                rw [hev] at h; dsimp only at h
-                cases hbool : (expectedTy == .Bool) with
-                | true =>
-                  simp only [hbool, ↓reduceIte] at h
-                  have h' := except_pure_ok_eq h; cases h'
-                  have hexp : expectedTy = .Bool := beq_iff_eq.mp hbool
-                  subst hexp
-                  exact ConstInst.traitConstEvalBool trId cid n
-                    ⟨implId, implTys, implConsts, implTrs, timpl, p, g, hrr, htimpl, hcf, hgf, hgb, hev⟩
-                | false =>
-                  simp only [hbool, Bool.false_eq_true, ↓reduceIte] at h
-                  have h' := except_pure_ok_eq h; cases h'
-                  have hne : expectedTy ≠ .Bool := fun heq => by subst heq; simp at hbool
-                  exact ConstInst.traitConstEvalNonBool trId cid expectedTy n hne
-                    ⟨implId, implTys, implConsts, implTrs, timpl, p, g, hrr, htimpl, hcf, hgf, hgb, hev⟩
-            · simp only [hgl, ↓reduceIte] at h
+            · cases hprop : g.isStdSizedTypeProp
+              · simp only [hgl, hprop, Bool.false_or, Bool.not_false, ↓reduceIte] at h
+                simp only [throw, MonadExcept.throw, throwThe, MonadExceptOf.throw] at h; cases h
+              · simp only [hgl, hprop, Bool.false_or, Bool.not_true, Bool.false_eq_true, ↓reduceIte] at h
+                cases hev : evalSizedTypePropInt? T g.name implTys expectedTy with
+                | none => rw [hev] at h; simp only [throw, MonadExcept.throw, throwThe, MonadExceptOf.throw] at h; cases h
+                | some n =>
+                  rw [hev] at h; dsimp only at h
+                  cases hbool : (expectedTy == .Bool) with
+                  | true =>
+                    simp only [hbool, ↓reduceIte] at h
+                    have h' := except_pure_ok_eq h; cases h'
+                    have hexp : expectedTy = .Bool := beq_iff_eq.mp hbool
+                    subst hexp
+                    exact ConstInst.traitConstEvalBool trId cid n
+                      ⟨implId, implTys, implConsts, implTrs, timpl, p, g, hrr, htimpl, hcf, hgf, hgb, hgl, hprop, hev⟩
+                  | false =>
+                    simp only [hbool, Bool.false_eq_true, ↓reduceIte] at h
+                    have h' := except_pure_ok_eq h; cases h'
+                    have hne : expectedTy ≠ .Bool := fun heq => by subst heq; simp at hbool
+                    exact ConstInst.traitConstEvalNonBool trId cid expectedTy n hne
+                      ⟨implId, implTys, implConsts, implTrs, timpl, p, g, hrr, htimpl, hcf, hgf, hgb, hgl, hprop, hev⟩
+            · simp only [hgl, Bool.true_or, ↓reduceIte] at h
               simp only [throw, MonadExcept.throw, throwThe, MonadExceptOf.throw] at h; cases h
           | some bs =>
             have hgn : g.bytes.isNone = false := by simp [hgb]
@@ -1807,6 +1937,106 @@ theorem lowerArgsAndRet?_sound {T : Type} [Target T] {bundle : PolyBundle} {prog
   subst hmeq
   exact ⟨hrel, lowerPlace?_sound hsubMid.2 hfit hemb hfns hOracle hEnvCyc hEnvNorm hPromMid hp⟩
 
+theorem lowerResolvedCall?_sound {T : Type} [Target T] {bundle : PolyBundle} {prog : Program}
+    {tbl : MonoTables} {env : MonoEnv} {callee : PolyCallee} {resolvedCallee : ResolvedCallee}
+    {cc : CallingConvention} {args : List PolyArgumentExpr} {ret : PolyPlaceExpr}
+    {mArgs0 : List ArgumentExpr} {mRet : PlaceExpr}
+    {nextOpt unwindOpt : Option Nat} {st st' : MonoState} {mt : Terminator}
+    (hwf : MonoState.Wf T bundle st) (hfit : MonoIdsFit st')
+    (hemb : MonoTables.Embedded st' prog tbl) (hfns : MonoTables.FnsDefined prog tbl)
+    (hOracle : OracleNoCycleStubs bundle)
+    (hEnvCyc : EnvNoCycleStubs env) (hEnvNorm : EnvDynKeysNorm env)
+    (hProm : PromGlobalsBounded (bundleBasePromId bundle) st)
+    (hrc : resolveCalleeFull? T bundle env callee = .ok resolvedCallee)
+    (hargs : ListRel (ArgInst T bundle prog tbl env) args mArgs0)
+    (hret : PlaceInst T bundle prog tbl env ret mRet)
+    (h : lowerResolvedCall? T bundle resolvedCallee cc mArgs0 mRet
+      (nextOpt.map (fun b => ⟨mkName b⟩)) (unwindOpt.map (fun b => ⟨mkName b⟩))
+      st false [] [] none = .ok (mt, st')) :
+    TermInst T bundle prog tbl env (.Call callee cc args ret nextOpt unwindOpt) mt := by
+  cases resolvedCallee with
+  | noopDestruct =>
+    unfold lowerResolvedCall? at h; dsimp only at h
+    have hc := CalleeInst.noopDestruct (prog := prog) (tbl := tbl) callee hrc
+    cases nextOpt with
+    | none =>
+      simp only [Option.map, pure, Except.pure] at h; cases h
+      exact TermInst.callNoopDestruct callee cc args ret none unwindOpt .Unreachable hc rfl
+    | some nb =>
+      simp only [Option.map, pure, Except.pure] at h; cases h
+      exact TermInst.callNoopDestruct callee cc args ret (some nb) unwindOpt (.Goto ⟨mkName nb⟩) hc rfl
+  | mono key =>
+    unfold lowerResolvedCall? at h
+    simp only [Bool.false_eq_true, ↓reduceIte, pure, Except.pure] at h
+    cases h
+    have ⟨hKeyCyc, hKeyNorm⟩ :=
+      resolveCalleeFull?_mono_noCycleStubs_norm T bundle hOracle env hEnvCyc hEnvNorm callee key hrc
+    have hcal := resolveCalleeFull?_sound_mono hwf hfit hemb hfns hKeyCyc hKeyNorm hrc rfl
+    exact TermInst.call callee cc args ret nextOpt unwindOpt _ mArgs0 mRet hcal hargs hret
+  | dynDispatch tid dynTys dynConsts methodId mCallTys mCallConsts mCallTrs
+      dynAssocs dynAssocDestructs dynSuperPath dynAssocArgKeys dynAssocValKeys dynNonSelfArgKey? =>
+    unfold lowerResolvedCall? at h; try dsimp only at h
+    obtain ⟨⟨calleeName, byValRawRecvTy?, st1⟩, hd, h⟩ := except_bind_ok h
+    cases byValRawRecvTy? with
+    | none =>
+      dsimp only at h
+      obtain ⟨mArgs, hm, h⟩ := except_bind_ok h
+      have hm' := except_pure_ok_eq hm; subst hm'
+      have h' := except_pure_ok_eq h; cases h'
+      have hcal := resolveCalleeFull?_sound_dyn hwf hfit hemb hrc hd
+      exact TermInst.call callee cc args ret nextOpt unwindOpt calleeName mArgs0 mRet hcal hargs hret
+    | some rawRecvTy =>
+      cases mArgs0 with
+      | nil =>
+        simp only [bind, Except.bind, throw, MonadExcept.throw, throwThe, MonadExceptOf.throw] at h
+        cases h
+      | cons a rest =>
+        cases a with
+        | ByValue _ =>
+          simp only [bind, Except.bind, throw, MonadExcept.throw, throwThe, MonadExceptOf.throw] at h
+          cases h
+        | InPlace recvPlace =>
+          dsimp only at h
+          obtain ⟨mArgs, hm, h⟩ := except_bind_ok h
+          have hm' := except_pure_ok_eq hm; subst hm'
+          have h' := except_pure_ok_eq h; cases h'
+          rcases internDynDispatchTrampoline?_sub_wf T bundle tid dynTys dynConsts methodId
+              mCallTys mCallConsts mCallTrs dynAssocs dynAssocDestructs dynSuperPath
+              dynAssocArgKeys dynAssocValKeys dynNonSelfArgKey?
+              st st' calleeName (some rawRecvTy) hwf hfit hd
+            with ⟨_, _, ⟨fn, hfnSt⟩⟩
+          have hfnProg : prog.functions.get calleeName = some fn := hemb.funs_sub calleeName fn hfnSt
+          exact TermInst.callDynByVal callee cc args ret nextOpt unwindOpt tid dynTys dynConsts
+            methodId mCallTys mCallConsts mCallTrs dynAssocs dynAssocDestructs dynSuperPath
+            dynAssocArgKeys dynAssocValKeys dynNonSelfArgKey?
+            calleeName rawRecvTy fn recvPlace rest mRet hrc
+            ⟨st, st', hwf.dynTramp_nodup, hd, hemb⟩ hfnProg hargs hret
+  | builtinCopyClone isCloneFrom rSelf =>
+    unfold lowerResolvedCall? at h
+    simp only [pure, Except.pure] at h
+    cases h
+    have htbl := internBuiltinCopyClone?_tbl isCloneFrom rSelf st hwf hfit hemb
+    obtain ⟨fn, hfnSt⟩ := internBuiltinCopyClone?_fn_defined isCloneFrom rSelf st hwf
+    have hfnProg : prog.functions.get (internBuiltinCopyClone? isCloneFrom rSelf st).1 = some fn :=
+      hemb.funs_sub _ fn hfnSt
+    have hcal : CalleeInst T bundle prog tbl env callee
+        (some (internBuiltinCopyClone? isCloneFrom rSelf st).1) :=
+      CalleeInst.builtinCopyClone callee isCloneFrom rSelf _ fn hrc htbl
+        ⟨st, (internBuiltinCopyClone? isCloneFrom rSelf st).2, hwf.builtinCopyClones_beq_pw, rfl, hemb⟩ hfnProg
+    exact TermInst.call callee cc args ret nextOpt unwindOpt _ mArgs0 mRet hcal hargs hret
+  | staticGlobalGetter gid gTy =>
+    unfold lowerResolvedCall? at h
+    simp only [pure, Except.pure] at h
+    cases h
+    have hcal := resolveCalleeFull?_sound_static hwf hfit hemb hrc rfl
+    exact TermInst.call callee cc args ret nextOpt unwindOpt _ mArgs0 mRet hcal hargs hret
+  | staticInitAddr gid =>
+    unfold lowerResolvedCall? at h; try dsimp only at h
+    obtain ⟨⟨calleeName, st1⟩, hi, h⟩ := except_bind_ok h
+    have h' := except_pure_ok_eq h; cases h'
+    have hcal := resolveCalleeFull?_sound_staticInitAddr hwf hfit hemb hOracle hProm hrc hi
+    exact TermInst.call callee cc args ret nextOpt unwindOpt calleeName mArgs0 mRet hcal hargs hret
+
 theorem lowerTerm?_sound {T : Type} [Target T] {bundle : PolyBundle} {prog : Program}
     {tbl : MonoTables} {env : MonoEnv} {term : PolyTerminator}
     {st st' : MonoState} {mt : Terminator}
@@ -1852,9 +2082,8 @@ theorem lowerTerm?_sound {T : Type} [Target T] {bundle : PolyBundle} {prog : Pro
     unfold lowerTerm? at h; try dsimp only at h
     obtain ⟨rc, hrc, h⟩ := except_bind_ok h
     try dsimp only at h
-    cases rc with
-    | noopDestruct =>
-      have hc := CalleeInst.noopDestruct (prog := prog) (tbl := tbl) callee hrc
+    split at h
+    · have hc := CalleeInst.noopDestruct (prog := prog) (tbl := tbl) callee hrc
       cases nextOpt with
       | none =>
         have h' := except_pure_ok_eq h; cases h'
@@ -1862,130 +2091,23 @@ theorem lowerTerm?_sound {T : Type} [Target T] {bundle : PolyBundle} {prog : Pro
       | some nb =>
         have h' := except_pure_ok_eq h; cases h'
         exact TermInst.callNoopDestruct callee cc args ret (some nb) unwindOpt (.Goto ⟨mkName nb⟩) hc rfl
-    | mono key =>
-      try dsimp only at h
-      obtain ⟨⟨mArgs, mRet, st2⟩, hl, h⟩ := except_bind_ok h
-      have h' := except_pure_ok_eq h; cases h'
-      have ⟨hKeyCyc, hKeyNorm⟩ :=
-        resolveCalleeFull?_mono_noCycleStubs_norm T bundle hOracle env hEnvCyc hEnvNorm callee key hrc
-      have hfit1 : MonoIdsFit (internInst st key).2 :=
-        MonoIdsFit.of_rawSub (lowerArgsAndRet?_rawSub T bundle env args ret (internInst st key).2 st2 mArgs mRet [] {} localTrees hl) hfit
-      rcases internInst_sub_wf st key hwf hfit1 hKeyCyc hKeyNorm with ⟨hs1, hwf1, _⟩
-      rcases lowerArgsAndRet?_sub_wf T bundle env args ret (internInst st key).2 st2 mArgs mRet [] {} localTrees
-          hwf1 hfit hOracle hEnvCyc hEnvNorm hl with ⟨hs2, _⟩
-      have hemb1 := MonoTables.Embedded.of_sub hs2 hemb
-      have hProm1 := promGlobalsBounded_mono hProm hs1.toRawSub
-      have hcal := resolveCalleeFull?_sound_mono hwf hfit1 hemb1 hfns hKeyCyc hKeyNorm hrc rfl
-      obtain ⟨hargs, hret⟩ := lowerArgsAndRet?_sound hwf1 hfit hemb hfns hOracle hEnvCyc hEnvNorm hProm1 hl
-      exact TermInst.call callee cc args ret nextOpt unwindOpt _ mArgs mRet hcal hargs hret
-    | dynDispatch tid dynTys dynConsts methodId mCallTys mCallConsts mCallTrs
-        dynAssocs dynAssocDestructs dynSuperPath dynAssocArgKeys dynAssocValKeys dynNonSelfArgKey? =>
-      obtain ⟨⟨calleeName, byValRawRecvTy?, st1⟩, hd, h⟩ := except_bind_ok h
-      obtain ⟨⟨mArgs0, mRet, st2⟩, hl, h⟩ := except_bind_ok h
-      cases byValRawRecvTy? with
-      | none =>
-        dsimp only at h
-        obtain ⟨mArgs, hm, h⟩ := except_bind_ok h
-        have hm' := except_pure_ok_eq hm; subst hm'
-        have h' := except_pure_ok_eq h; cases h'
-        have hfit1 : MonoIdsFit st1 :=
-          MonoIdsFit.of_rawSub (lowerArgsAndRet?_rawSub T bundle env args ret st1 st' mArgs0 mRet [] {} localTrees hl) hfit
-        rcases internDynDispatchTrampoline?_sub_wf T bundle tid dynTys dynConsts methodId
-            mCallTys mCallConsts mCallTrs dynAssocs dynAssocDestructs dynSuperPath
-            dynAssocArgKeys dynAssocValKeys dynNonSelfArgKey?
-            st st1 calleeName none hwf hfit1 hd
-          with ⟨hs1, hwf1, _⟩
-        rcases lowerArgsAndRet?_sub_wf T bundle env args ret st1 st' mArgs0 mRet [] {} localTrees
-            hwf1 hfit hOracle hEnvCyc hEnvNorm hl with ⟨hs2, _⟩
-        have hemb1 := MonoTables.Embedded.of_sub hs2 hemb
-        have hProm1 := promGlobalsBounded_mono hProm hs1.toRawSub
-        have hcal := resolveCalleeFull?_sound_dyn hwf hfit1 hemb1 hrc hd
-        obtain ⟨hargs, hret⟩ := lowerArgsAndRet?_sound hwf1 hfit hemb hfns hOracle hEnvCyc hEnvNorm hProm1 hl
-        exact TermInst.call callee cc args ret nextOpt unwindOpt calleeName mArgs0 mRet hcal hargs hret
-      | some rawRecvTy =>
-        cases mArgs0 with
-        | nil =>
-          simp only [bind, Except.bind, throw, MonadExcept.throw, throwThe, MonadExceptOf.throw] at h
-          cases h
-        | cons a rest =>
-          cases a with
-          | ByValue _ =>
-            simp only [bind, Except.bind, throw, MonadExcept.throw, throwThe, MonadExceptOf.throw] at h
-            cases h
-          | InPlace recvPlace =>
-            dsimp only at h
-            obtain ⟨mArgs, hm, h⟩ := except_bind_ok h
-            have hm' := except_pure_ok_eq hm; subst hm'
-            have h' := except_pure_ok_eq h; cases h'
-            have hfit1 : MonoIdsFit st1 :=
-              MonoIdsFit.of_rawSub (lowerArgsAndRet?_rawSub T bundle env args ret st1 st' (.InPlace recvPlace :: rest) mRet [] {} localTrees hl) hfit
-            rcases internDynDispatchTrampoline?_sub_wf T bundle tid dynTys dynConsts methodId
-                mCallTys mCallConsts mCallTrs dynAssocs dynAssocDestructs dynSuperPath
-                dynAssocArgKeys dynAssocValKeys dynNonSelfArgKey?
-                st st1 calleeName (some rawRecvTy) hwf hfit1 hd
-              with ⟨hs1, hwf1, ⟨fn, hfnSt⟩⟩
-            rcases lowerArgsAndRet?_sub_wf T bundle env args ret st1 st' (.InPlace recvPlace :: rest) mRet [] {} localTrees
-                hwf1 hfit hOracle hEnvCyc hEnvNorm hl with ⟨hs2, _⟩
-            have hemb1 := MonoTables.Embedded.of_sub hs2 hemb
-            have hProm1 := promGlobalsBounded_mono hProm hs1.toRawSub
-            obtain ⟨hargs, hret⟩ := lowerArgsAndRet?_sound hwf1 hfit hemb hfns hOracle hEnvCyc hEnvNorm hProm1 hl
-            have hfnProg : prog.functions.get calleeName = some fn := hemb1.funs_sub calleeName fn hfnSt
-            exact TermInst.callDynByVal callee cc args ret nextOpt unwindOpt tid dynTys dynConsts
-              methodId mCallTys mCallConsts mCallTrs dynAssocs dynAssocDestructs dynSuperPath
-              dynAssocArgKeys dynAssocValKeys dynNonSelfArgKey?
-              calleeName rawRecvTy fn recvPlace rest mRet hrc
-              ⟨st, st1, hwf.dynTramp_nodup, hd, hemb1⟩ hfnProg hargs hret
-    | builtinCopyClone isCloneFrom rSelf =>
-      try dsimp only at h
-      obtain ⟨⟨mArgs, mRet, st2⟩, hl, h⟩ := except_bind_ok h
-      have h' := except_pure_ok_eq h; cases h'
-      have hfit1 : MonoIdsFit (internBuiltinCopyClone? isCloneFrom rSelf st).2 :=
-        MonoIdsFit.of_rawSub (lowerArgsAndRet?_rawSub T bundle env args ret
-          (internBuiltinCopyClone? isCloneFrom rSelf st).2 st2 mArgs mRet [] {} localTrees hl) hfit
-      rcases internBuiltinCopyClone?_sub_wf isCloneFrom rSelf st hwf hfit1 with ⟨hs1, hwf1⟩
-      rcases lowerArgsAndRet?_sub_wf T bundle env args ret
-          (internBuiltinCopyClone? isCloneFrom rSelf st).2 st2 mArgs mRet [] {} localTrees
-          hwf1 hfit hOracle hEnvCyc hEnvNorm hl with ⟨hs2, _⟩
-      have hemb1 := MonoTables.Embedded.of_sub hs2 hemb
-      have hProm1 := promGlobalsBounded_mono hProm hs1.toRawSub
-      have htbl := internBuiltinCopyClone?_tbl isCloneFrom rSelf st hwf hfit1 hemb1
-      obtain ⟨fn, hfnSt⟩ := internBuiltinCopyClone?_fn_defined isCloneFrom rSelf st hwf
-      have hfnProg : prog.functions.get (internBuiltinCopyClone? isCloneFrom rSelf st).1 = some fn :=
-        hemb1.funs_sub _ fn hfnSt
-      have hcal : CalleeInst T bundle prog tbl env callee
-          (some (internBuiltinCopyClone? isCloneFrom rSelf st).1) :=
-        CalleeInst.builtinCopyClone callee isCloneFrom rSelf _ fn hrc htbl
-          ⟨st, (internBuiltinCopyClone? isCloneFrom rSelf st).2, hwf.builtinCopyClones_beq_pw, rfl, hemb1⟩ hfnProg
-      obtain ⟨hargs, hret⟩ := lowerArgsAndRet?_sound hwf1 hfit hemb hfns hOracle hEnvCyc hEnvNorm hProm1 hl
-      exact TermInst.call callee cc args ret nextOpt unwindOpt _ mArgs mRet hcal hargs hret
-    | staticGlobalGetter gid gTy =>
-      try dsimp only at h
-      obtain ⟨⟨mArgs, mRet, st2⟩, hl, h⟩ := except_bind_ok h
-      have h' := except_pure_ok_eq h; cases h'
-      have hfit1 : MonoIdsFit (internStaticGlobalGetter? gid gTy st).2 :=
-        MonoIdsFit.of_rawSub (lowerArgsAndRet?_rawSub T bundle env args ret (internStaticGlobalGetter? gid gTy st).2 st2 mArgs mRet [] {} localTrees hl) hfit
-      rcases internStaticGlobalGetter?_sub_wf gid gTy st hwf hfit1 with ⟨hs1, hwf1, _⟩
-      rcases lowerArgsAndRet?_sub_wf T bundle env args ret (internStaticGlobalGetter? gid gTy st).2 st2 mArgs mRet [] {} localTrees
-          hwf1 hfit hOracle hEnvCyc hEnvNorm hl with ⟨hs2, _⟩
-      have hemb1 := MonoTables.Embedded.of_sub hs2 hemb
-      have hProm1 := promGlobalsBounded_mono hProm hs1.toRawSub
-      have hcal := resolveCalleeFull?_sound_static hwf hfit1 hemb1 hrc rfl
-      obtain ⟨hargs, hret⟩ := lowerArgsAndRet?_sound hwf1 hfit hemb hfns hOracle hEnvCyc hEnvNorm hProm1 hl
-      exact TermInst.call callee cc args ret nextOpt unwindOpt _ mArgs mRet hcal hargs hret
-    | staticInitAddr gid =>
-      obtain ⟨⟨calleeName, st1⟩, hi, h⟩ := except_bind_ok h
-      obtain ⟨⟨mArgs, mRet, st2⟩, hl, h⟩ := except_bind_ok h
-      have h' := except_pure_ok_eq h; cases h'
+    · obtain ⟨⟨mArgs0, mRet, st1⟩, hl, h⟩ := except_bind_ok h
       have hfit1 : MonoIdsFit st1 :=
-        MonoIdsFit.of_rawSub (lowerArgsAndRet?_rawSub T bundle env args ret st1 st2 mArgs mRet [] {} localTrees hl) hfit
-      rcases internStaticInitAddr?_sub_wf T bundle gid false st st1 calleeName hwf hfit1 hOracle hi with ⟨hs1, hwf1⟩
-      rcases lowerArgsAndRet?_sub_wf T bundle env args ret st1 st2 mArgs mRet [] {} localTrees
-          hwf1 hfit hOracle hEnvCyc hEnvNorm hl with ⟨hs2, _⟩
+        MonoIdsFit.of_rawSub (lowerResolvedCall?_rawSub T bundle rc cc mArgs0 mRet _ _ st1 st' mt false _ [] none h) hfit
+      rcases lowerArgsAndRet?_sub_wf T bundle env args ret st st1 mArgs0 mRet [] {} localTrees
+          hwf hfit1 hOracle hEnvCyc hEnvNorm hl with ⟨hs1, hwf1⟩
+      have hRcCyc : ∀ key, rc = .mono key → EnvNoCycleStubs key.env := fun key heq =>
+        (resolveCalleeFull?_mono_noCycleStubs_norm T bundle hOracle env hEnvCyc hEnvNorm callee key (heq ▸ hrc)).1
+      have hRcNorm : ∀ key, rc = .mono key → EnvDynKeysNorm key.env := fun key heq =>
+        (resolveCalleeFull?_mono_noCycleStubs_norm T bundle hOracle env hEnvCyc hEnvNorm callee key (heq ▸ hrc)).2
+      rcases lowerResolvedCall?_sub_wf T bundle rc cc mArgs0 mRet _ _ st1 st' mt false _ [] none
+          hwf1 hfit hOracle hRcCyc hRcNorm h with ⟨hs2, _⟩
       have hemb1 := MonoTables.Embedded.of_sub hs2 hemb
       have hProm1 := promGlobalsBounded_mono hProm hs1.toRawSub
-      have hcal := resolveCalleeFull?_sound_staticInitAddr hwf hfit1 hemb1 hOracle hProm hrc hi
-      obtain ⟨hargs, hret⟩ := lowerArgsAndRet?_sound hwf1 hfit hemb hfns hOracle hEnvCyc hEnvNorm hProm1 hl
-      exact TermInst.call callee cc args ret nextOpt unwindOpt calleeName mArgs mRet hcal hargs hret
+      obtain ⟨hargs, hret⟩ := lowerArgsAndRet?_sound hwf hfit1 hemb1 hfns hOracle hEnvCyc hEnvNorm hProm hl
+      exact lowerResolvedCall?_sound hwf1 hfit hemb hfns hOracle hEnvCyc hEnvNorm hProm1 hrc hargs hret h
+  | Drop _ _ _ _ _ _ _ _ =>
+    unfold lowerTerm? at h; cases h
   | CallIndirect fnVal cc args ret nextOpt unwindOpt =>
     unfold lowerTerm? at h; try dsimp only at h
     obtain ⟨⟨mFnVal, st1⟩, hl1, h⟩ := except_bind_ok h
@@ -2015,43 +2137,311 @@ theorem lowerTerm?_sound {T : Type} [Target T] {bundle : PolyBundle} {prog : Pro
   | ResumeUnwind =>
     unfold lowerTerm? at h; cases h; exact TermInst.resumeUnwind
 
-private theorem skipStmt_step {T : Type} [Target T] {bundle : PolyBundle} {env : MonoEnv}
-    (skipPred : PolyStatement → Bool) (localTrees : List (Nat × PointeeOnlyTree))
-    {s : PolyStatement} {q : MonoState × List Statement} {step : ForInStep (MonoState × List Statement)}
-    (h : (if !(skipPred s) then do
-        let (ms, st') ← lowerStmt? T bundle env s q.1 [] ∅ localTrees
-        pure (ForInStep.yield (st', q.2 ++ [ms]))
-      else pure (ForInStep.yield q)) = .ok step) :
-    (skipPred s = false ∧ ∃ ms st1,
-      lowerStmt? T bundle env s q.1 [] ∅ localTrees = .ok (ms, st1) ∧
-      step = ForInStep.yield (st1, q.2 ++ [ms])) ∨
-    (skipPred s = true ∧ step = ForInStep.yield q) := by
-  cases hsk : skipPred s
-  · simp only [hsk, Bool.not_false, ↓reduceIte] at h
-    obtain ⟨⟨ms, st1⟩, hs, hst⟩ := except_bind_ok h
-    exact Or.inl ⟨rfl, ms, st1, hs, (except_pure_ok_eq hst).symm⟩
-  · simp only [hsk, Bool.not_true, Bool.false_eq_true, ↓reduceIte] at h
-    exact Or.inr ⟨rfl, (except_pure_ok_eq h).symm⟩
+private theorem PolyStatement.isPureStandard_noTypedGetDisc {s : PolyStatement}
+    (h : s.isPureStandard = true) : s.noTypedGetDisc = true := by
+  cases s with
+  | Validate p fnEntry =>
+    cases fnEntry
+    · cases p with
+      | Local _ => simp [PolyStatement.isPureStandard] at h
+      | _ => simpa [PolyStatement.isPureStandard, PolyStatement.noTypedGetDisc] using h
+    · simpa [PolyStatement.isPureStandard, PolyStatement.noTypedGetDisc] using h
+  | _ => exact h
+
+private theorem PolyTerminator.isPureStandard_noTypedGetDisc {t : PolyTerminator}
+    (h : t.isPureStandard = true) : t.noTypedGetDisc = true := by
+  cases t with
+  | Goto _ | Unreachable | Return | StopUnwind _ | ResumeUnwind
+  | Switch _ _ _ | StartUnwind _ _ | Intrinsic _ _ _ _ | CallIndirect _ _ _ _ _ _ => exact h
+  | Call callee _ _ _ _ _ =>
+    cases callee with
+    | Trait _ _ _ _ _ _ => simp [PolyTerminator.isPureStandard] at h
+    | _ => exact h
+  | Drop _ _ _ _ _ _ _ _ => simp [PolyTerminator.isPureStandard] at h
+
+private theorem pure_assign_match_elim {α : Type} {s : PolyStatement}
+    (hs : s.isPureStandard = true)
+    (kBad : PolyPlaceExpr → PolyTyId → Except String α)
+    (kGood : Except String α) :
+    (match s with
+    | .Assign dest (.GetDiscriminant _ (some ptId)) => kBad dest ptId
+    | _ => kGood) = kGood := by
+  cases s with
+  | Assign dest src =>
+    cases src with
+    | GetDiscriminant _ pty? =>
+      cases pty? with
+      | some _ =>
+        dsimp only [PolyStatement.isPureStandard, PolyValueExpr.noTypedGetDisc] at hs
+        simp at hs
+      | none => rfl
+    | _ => rfl
+  | _ => rfl
+
+private theorem mutual_noDisc_aux
+    (fp : PolyPlaceExpr → Except String (List PolyPlaceExpr))
+    (fvl : List PolyValueExpr → Except String (List PolyPlaceExpr))
+    (fv : PolyValueExpr → Except String (List PolyPlaceExpr))
+    (hfp : ∀ p, fp p = match p with
+      | .Local _ | .Global _ _ _ => pure []
+      | .Deref operand _ => fv operand
+      | .Field root _ | .Downcast root _ _ => fp root
+      | .Index root index => do
+        let ps1 ← fp root
+        let ps2 ← fv index
+        pure (ps1 ++ ps2))
+    (hfvl : ∀ vs, fvl vs = match vs with
+      | [] => pure []
+      | v :: rest => do
+        let ps1 ← fv v
+        let ps2 ← fvl rest
+        pure (ps1 ++ ps2))
+    (hfv : ∀ v, v.noTypedGetDisc = true → fv v = match v with
+      | .Constant _ _ | .SizeOf _ | .AlignOf _ => pure []
+      | .Tuple elems _ => fvl elems
+      | .Repeat val _ _ | .Union _ val _ | .Variant _ _ val _ | .UnOp _ val => fv val
+      | .GetDiscriminant place none => Except.bind (fp place) pure
+      | .Load place | .AddrOf place _ => fp place
+      | .GetDiscriminant _ (some _) => pure []
+      | .BinOp _ l r => do
+        let ps1 ← fv l
+        let ps2 ← fv r
+        pure (ps1 ++ ps2)) :
+    (∀ p : PolyPlaceExpr, p.noTypedGetDisc = true → fp p = .ok []) ∧
+    (∀ vs : List PolyValueExpr, PolyValueExpr.listNoTypedGetDisc vs = true → fvl vs = .ok []) ∧
+    (∀ v : PolyValueExpr, v.noTypedGetDisc = true → fv v = .ok []) := by
+  have hBound : ∀ (n : Nat),
+      (∀ p : PolyPlaceExpr, sizeOf p ≤ n → p.noTypedGetDisc = true → fp p = .ok []) ∧
+      (∀ vs : List PolyValueExpr, sizeOf vs ≤ n → PolyValueExpr.listNoTypedGetDisc vs = true → fvl vs = .ok []) ∧
+      (∀ v : PolyValueExpr, sizeOf v ≤ n → v.noTypedGetDisc = true → fv v = .ok []) := by
+    intro n
+    refine Nat.strongRecOn n fun n ih => by
+      have hp_fn : ∀ p : PolyPlaceExpr, sizeOf p ≤ n → p.noTypedGetDisc = true → fp p = .ok [] := by
+        intro p hsz hp
+        rw [hfp p]
+        cases p with
+        | Local _ | Global _ _ _ => rfl
+        | Deref op ty =>
+          dsimp only
+          have hlt : sizeOf op < n := Nat.lt_of_lt_of_le (by simp; omega) hsz
+          exact (ih (sizeOf op) hlt).2.2 op (Nat.le_refl _) hp
+        | Field root _ | Downcast root _ _ =>
+          dsimp only
+          have hlt : sizeOf root < n := Nat.lt_of_lt_of_le (by simp; omega) hsz
+          exact (ih (sizeOf root) hlt).1 root (Nat.le_refl _) hp
+        | Index root idx =>
+          dsimp only
+          simp only [PolyPlaceExpr.noTypedGetDisc, Bool.and_eq_true] at hp
+          have hlt1 : sizeOf root < n := Nat.lt_of_lt_of_le (by simp; omega) hsz
+          have hlt2 : sizeOf idx < n := Nat.lt_of_lt_of_le (by simp; omega) hsz
+          rw [(ih (sizeOf root) hlt1).1 root (Nat.le_refl _) hp.1,
+              (ih (sizeOf idx) hlt2).2.2 idx (Nat.le_refl _) hp.2]
+          rfl
+      have hvl_fn : ∀ vs : List PolyValueExpr, sizeOf vs ≤ n →
+          PolyValueExpr.listNoTypedGetDisc vs = true → fvl vs = .ok [] := by
+        intro vs hsz hvs
+        rw [hfvl vs]
+        cases vs with
+        | nil => rfl
+        | cons v rest =>
+          dsimp only
+          simp only [PolyValueExpr.listNoTypedGetDisc, Bool.and_eq_true] at hvs
+          have hlt1 : sizeOf v < n := Nat.lt_of_lt_of_le (by simp; omega) hsz
+          have hlt2 : sizeOf rest < n := Nat.lt_of_lt_of_le (by simp; omega) hsz
+          rw [(ih (sizeOf v) hlt1).2.2 v (Nat.le_refl _) hvs.1,
+              (ih (sizeOf rest) hlt2).2.1 rest (Nat.le_refl _) hvs.2]
+          rfl
+      have hv_fn : ∀ v : PolyValueExpr, sizeOf v ≤ n → v.noTypedGetDisc = true → fv v = .ok [] := by
+        intro v hsz hv
+        rw [hfv v hv]
+        cases v with
+        | Constant _ _ | SizeOf _ | AlignOf _ => rfl
+        | Tuple elems _ =>
+          dsimp only
+          dsimp only [PolyValueExpr.noTypedGetDisc] at hv
+          have hlt : sizeOf elems < n := Nat.lt_of_lt_of_le (by simp; omega) hsz
+          exact (ih (sizeOf elems) hlt).2.1 elems (Nat.le_refl _) hv
+        | Repeat val _ _ | Union _ val _ | Variant _ _ val _ | UnOp _ val =>
+          dsimp only
+          have hlt : sizeOf val < n := Nat.lt_of_lt_of_le (by simp; omega) hsz
+          exact (ih (sizeOf val) hlt).2.2 val (Nat.le_refl _) hv
+        | GetDiscriminant place pty? =>
+          cases pty? with
+          | some _ => contradiction
+          | none =>
+            dsimp only
+            have hlt : sizeOf place < n := Nat.lt_of_lt_of_le (by simp; omega) hsz
+            rw [(ih (sizeOf place) hlt).1 place (Nat.le_refl _) hv]
+            rfl
+        | Load place | AddrOf place _ =>
+          dsimp only
+          have hlt : sizeOf place < n := Nat.lt_of_lt_of_le (by simp; try omega) hsz
+          exact (ih (sizeOf place) hlt).1 place (Nat.le_refl _) hv
+        | BinOp _ l r =>
+          dsimp only
+          simp only [PolyValueExpr.noTypedGetDisc, Bool.and_eq_true] at hv
+          have hlt1 : sizeOf l < n := Nat.lt_of_lt_of_le (by simp; omega) hsz
+          have hlt2 : sizeOf r < n := Nat.lt_of_lt_of_le (by simp; omega) hsz
+          rw [(ih (sizeOf l) hlt1).2.2 l (Nat.le_refl _) hv.1,
+              (ih (sizeOf r) hlt2).2.2 r (Nat.le_refl _) hv.2]
+          rfl
+      exact ⟨hp_fn, hvl_fn, hv_fn⟩
+  exact ⟨fun p hp => (hBound (sizeOf p)).1 p (Nat.le_refl _) hp,
+         fun vs hvs => (hBound (sizeOf vs)).2.1 vs (Nat.le_refl _) hvs,
+         fun v hv => (hBound (sizeOf v)).2.2 v (Nat.le_refl _) hv⟩
+
+private theorem except_ite_true_elim {α : Type} {c : Bool}
+    {t e : Except String α} {r : α}
+    (hc : c = true) (h : (if c then t else e) = .ok r) : t = .ok r := by
+  rw [hc] at h; exact h
+
+private theorem mutual_noDisc_stmt_ok_nil
+    {colStmt : PolyStatement → Except String (List PolyPlaceExpr)}
+    {fp : PolyPlaceExpr → Except String (List PolyPlaceExpr)}
+    {fvl : List PolyValueExpr → Except String (List PolyPlaceExpr)}
+    {fv : PolyValueExpr → Except String (List PolyPlaceExpr)}
+    {s0 : PolyStatement} {dps : List PolyPlaceExpr}
+    (hobs : colStmt s0 = .ok dps)
+    (hs0 : s0.noTypedGetDisc = true)
+    (hcol : ∀ s, colStmt s = match s with
+      | .Assign d src => do let ps1 ← fp d; let ps2 ← fv src; pure (ps1 ++ ps2)
+      | .PlaceMention p | .SetDiscriminant p _ _ | .Validate p _ | .Deinit p => fp p
+      | .StorageLive _ | .StorageDead _ => pure [])
+    (hfv : ∀ v, v.noTypedGetDisc = true → fv v = match v with
+      | .Constant _ _ | .SizeOf _ | .AlignOf _ => pure []
+      | .Tuple elems _ => fvl elems
+      | .Repeat val _ _ | .Union _ val _ | .Variant _ _ val _ | .UnOp _ val => fv val
+      | .GetDiscriminant place none => Except.bind (fp place) pure
+      | .Load place | .AddrOf place _ => fp place
+      | .GetDiscriminant _ (some _) => pure []
+      | .BinOp _ l r => do let ps1 ← fv l; let ps2 ← fv r; pure (ps1 ++ ps2))
+    (hfp : ∀ p, fp p = match p with
+      | .Local _ | .Global _ _ _ => pure []
+      | .Deref operand _ => fv operand
+      | .Field root _ | .Downcast root _ _ => fp root
+      | .Index root index => do let ps1 ← fp root; let ps2 ← fv index; pure (ps1 ++ ps2))
+    (hfvl : ∀ vs, fvl vs = match vs with
+      | [] => pure []
+      | v :: rest => do let ps1 ← fv v; let ps2 ← fvl rest; pure (ps1 ++ ps2)) :
+    dps = [] := by
+  have ⟨hp, _, hv⟩ := mutual_noDisc_aux fp fvl fv hfp hfvl hfv
+  rw [hcol s0] at hobs
+  cases s0 with
+  | StorageLive _ | StorageDead _ => cases hobs; rfl
+  | Assign d src =>
+    simp only [PolyStatement.noTypedGetDisc, Bool.and_eq_true] at hs0
+    dsimp only at hobs
+    rw [hp d hs0.1, hv src hs0.2] at hobs
+    cases hobs; rfl
+  | PlaceMention pl | SetDiscriminant pl _ _ | Validate pl _ | Deinit pl =>
+    dsimp only at hobs
+    rw [hp pl hs0] at hobs
+    cases hobs; rfl
+
+private theorem argLoop_noDisc_aux
+    (farg : PolyArgumentExpr → Except String (List PolyPlaceExpr))
+    (args : List PolyArgumentExpr)
+    (hargs : args.all PolyArgumentExpr.noTypedGetDisc = true)
+    (hfarg : ∀ a, a.noTypedGetDisc = true → farg a = .ok [])
+    (acc : List PolyPlaceExpr) :
+    ForIn.forIn args acc (fun a ps => do
+      let dps ← farg a
+      pure (ForInStep.yield (ps ++ dps))) = .ok acc := by
+  induction args generalizing acc with
+  | nil => simp [List.forIn_nil, pure, Except.pure]
+  | cons a rest ih =>
+    simp only [List.all_cons, Bool.and_eq_true] at hargs
+    rw [List.forIn_cons, hfarg a hargs.1]
+    simp only [bind, Except.bind, pure, Except.pure, List.append_nil]
+    exact ih hargs.2 acc
+
+private theorem mutual_noDisc_term_ok_nil
+    (colTerm : PolyTerminator → Except String (List PolyPlaceExpr))
+    {fp : PolyPlaceExpr → Except String (List PolyPlaceExpr)}
+    {fvl : List PolyValueExpr → Except String (List PolyPlaceExpr)}
+    {fv : PolyValueExpr → Except String (List PolyPlaceExpr)}
+    {farg : PolyArgumentExpr → Except String (List PolyPlaceExpr)}
+    (t0 : PolyTerminator) (ht0 : t0.isPureStandard = true)
+    (hcol : ∀ t, t.isPureStandard = true → colTerm t = match t with
+      | .Goto _ | .Unreachable | .Return | .StopUnwind _ | .ResumeUnwind => pure []
+      | .Switch val _ _ | .StartUnwind val _ => fv val
+      | .Intrinsic _ args ret _ => do let ps1 ← fvl args; let ps2 ← fp ret; pure (ps1 ++ ps2)
+      | .Call _ _ args ret _ _ => do
+        let ps ← ForIn.forIn args ([] : List PolyPlaceExpr) (fun a ps => do
+          let dps ← farg a; pure (ForInStep.yield (ps ++ dps)))
+        let pr ← fp ret
+        pure (ps ++ pr)
+      | .CallIndirect fnVal _ args ret _ _ => do
+        let ps0 ← fv fnVal
+        let ps ← ForIn.forIn args ps0 (fun a ps => do
+          let dps ← farg a; pure (ForInStep.yield (ps ++ dps)))
+        let pr ← fp ret
+        pure (ps ++ pr)
+      | .Drop _ _ _ _ _ _ _ _ => pure [])
+    (hfarg : ∀ a, farg a = match a with | .ByValue v => fv v | .InPlace p => fp p)
+    (hfv : ∀ v, v.noTypedGetDisc = true → fv v = match v with
+      | .Constant _ _ | .SizeOf _ | .AlignOf _ => pure []
+      | .Tuple elems _ => fvl elems
+      | .Repeat val _ _ | .Union _ val _ | .Variant _ _ val _ | .UnOp _ val => fv val
+      | .GetDiscriminant place none => Except.bind (fp place) pure
+      | .Load place | .AddrOf place _ => fp place
+      | .GetDiscriminant _ (some _) => pure []
+      | .BinOp _ l r => do let ps1 ← fv l; let ps2 ← fv r; pure (ps1 ++ ps2))
+    (hfp : ∀ p, fp p = match p with
+      | .Local _ | .Global _ _ _ => pure []
+      | .Deref operand _ => fv operand
+      | .Field root _ | .Downcast root _ _ => fp root
+      | .Index root index => do let ps1 ← fp root; let ps2 ← fv index; pure (ps1 ++ ps2))
+    (hfvl : ∀ vs, fvl vs = match vs with
+      | [] => pure []
+      | v :: rest => do let ps1 ← fv v; let ps2 ← fvl rest; pure (ps1 ++ ps2)) :
+    colTerm t0 = .ok [] := by
+  have ⟨hp, hvl, hv⟩ := mutual_noDisc_aux fp fvl fv hfp hfvl hfv
+  have htNoDisc := PolyTerminator.isPureStandard_noTypedGetDisc ht0
+  rw [hcol t0 ht0]
+  cases t0 with
+  | Goto _ | Unreachable | Return | StopUnwind _ | ResumeUnwind => rfl
+  | Switch val _ _ | StartUnwind val _ =>
+    dsimp only; rw [hv val htNoDisc]
+  | Intrinsic _ args ret _ =>
+    simp only [PolyTerminator.noTypedGetDisc, Bool.and_eq_true] at htNoDisc
+    dsimp only; rw [hvl args htNoDisc.1, hp ret htNoDisc.2]; rfl
+  | Call _ _ args ret _ _ =>
+    simp only [PolyTerminator.noTypedGetDisc, Bool.and_eq_true] at htNoDisc
+    dsimp only
+    rw [argLoop_noDisc_aux farg args htNoDisc.1 (fun a ha => by
+      rw [hfarg a]; cases a with | ByValue v => exact hv v ha | InPlace p => exact hp p ha) []]
+    have hb1 : ∀ (k : List PolyPlaceExpr → Except String (List PolyPlaceExpr)),
+        (Except.ok ([] : List PolyPlaceExpr) >>= k) = k [] := fun _ => rfl
+    rw [hb1, hp ret htNoDisc.2]; rfl
+  | CallIndirect fnVal _ args ret _ _ =>
+    simp only [PolyTerminator.noTypedGetDisc, Bool.and_eq_true] at htNoDisc
+    dsimp only
+    rw [hv fnVal htNoDisc.1.1]
+    have hb1 : ∀ {γ} (x : γ) (k : γ → Except String (List PolyPlaceExpr)),
+        (Except.ok x >>= k) = k x := fun _ _ => rfl
+    rw [hb1]
+    rw [argLoop_noDisc_aux farg args htNoDisc.1.2 (fun a ha => by
+      rw [hfarg a]; cases a with | ByValue v => exact hv v ha | InPlace p => exact hp p ha) []]
+    rw [hb1, hp ret htNoDisc.2]; rfl
+  | Drop _ _ _ _ _ _ _ _ => simp [PolyTerminator.isPureStandard] at ht0
 
 private theorem stmts_loop_sound {T : Type} [Target T] {bundle : PolyBundle} {prog : Program}
     {tbl : MonoTables} {env : MonoEnv} (fnLocals : SpecMap LocalName Ty)
     (localTrees : List (Nat × PointeeOnlyTree)) (stmts : List PolyStatement)
-    (skipPred : PolyStatement → Bool)
-    (hskip : ∀ s, skipPred s = true → ∃ lid lty,
-      s = .Validate (.Local lid) false ∧
-      fnLocals.get ⟨mkName lid⟩ = some lty ∧
-      (!tyHasSafePtr lty) = true)
+    (hpure : ∀ s ∈ stmts, s.isPureStandard = true)
+    (stepStmt : PolyStatement → MonoState × List Statement →
+      Except String (ForInStep (MonoState × List Statement)))
+    (hstep : ∀ s q stp, s ∈ stmts → s.isPureStandard = true → stepStmt s q = .ok stp →
+      ∃ ms st1, stp = .yield (st1, q.2 ++ [ms]) ∧
+        lowerStmt? T bundle env s q.1 [] ∅ localTrees = .ok (ms, st1))
     (st stMid : MonoState) (acc mStmts : List Statement)
     (hwf : MonoState.Wf T bundle st) (hfit : MonoIdsFit stMid)
     (hemb : MonoTables.Embedded stMid prog tbl) (hfns : MonoTables.FnsDefined prog tbl)
     (hOracle : OracleNoCycleStubs bundle)
     (hEnvCyc : EnvNoCycleStubs env) (hEnvNorm : EnvDynKeysNorm env)
     (hProm : PromGlobalsBounded (bundleBasePromId bundle) st)
-    (hfor : ForIn.forIn stmts (st, acc) (fun (s : PolyStatement) b =>
-      if !(skipPred s) then do
-        let (ms, st') ← lowerStmt? T bundle env s b.1 [] ∅ localTrees
-        pure (ForInStep.yield (st', b.2 ++ [ms]))
-      else pure (ForInStep.yield b)) = .ok (stMid, mStmts)) :
+    (hfor : ForIn.forIn stmts (st, acc) stepStmt = .ok (stMid, mStmts)) :
     ∃ suffix, mStmts = acc ++ suffix ∧
       StmtListInst T bundle prog tbl env fnLocals stmts suffix := by
   induction stmts generalizing st stMid acc with
@@ -2061,64 +2451,67 @@ private theorem stmts_loop_sound {T : Type} [Target T] {bundle : PolyBundle} {pr
     exact ⟨[], by simp, StmtListInst.nil⟩
   | cons s rest ih =>
     rw [List.forIn_cons] at hfor
-    obtain ⟨step, hstep, hrest⟩ := except_bind_ok hfor
-    rcases skipStmt_step skipPred localTrees hstep with ⟨_, ms, st1, hs, rfl⟩ | ⟨hsk, rfl⟩
-    · have hrestRaw : MonoState.RawSub st1 stMid := by
-        refine list_forIn_except_rel rest (st1, acc ++ [ms]) (stMid, mStmts) _
-          (fun b1 b2 => MonoState.RawSub b1.1 b2.1)
-          (fun b => MonoState.RawSub.refl b.1)
-          (fun x y z h1 h2 => MonoState.RawSub.trans h1 h2)
-          (fun x _ b _ hs0 => by
-            rcases skipStmt_step skipPred localTrees hs0 with ⟨_, mx, nx, hx, hstEq⟩ | ⟨_, hstEq⟩
-            · cases hstEq; exact lowerStmt?_rawSub T bundle env x b.1 nx mx [] ∅ localTrees hx
-            · cases hstEq; exact MonoState.RawSub.refl b.1)
-          hrest
-      have hfit1 : MonoIdsFit st1 := MonoIdsFit.of_rawSub hrestRaw hfit
-      rcases lowerStmt?_sub_wf T bundle env s st st1 ms [] ∅ localTrees
-          hwf hfit1 hOracle hEnvCyc hEnvNorm hs with ⟨hs1, hwf1⟩
-      have hrestSub : MonoState.Sub st1 stMid := by
-        refine (list_forIn_except_inv_fit rest (st1, acc ++ [ms]) (stMid, mStmts) _
-          (fun b1 b2 => MonoState.RawSub b1.1 b2.1)
-          (fun b => MonoState.RawSub.refl b.1)
-          (fun x y z h1 h2 => MonoState.RawSub.trans h1 h2)
-          (fun b => MonoIdsFit b.1)
-          (fun b1 b2 hr hf => MonoIdsFit.of_rawSub hr hf)
-          (fun b => MonoState.Sub st1 b.1 ∧ MonoState.Wf T bundle b.1)
-          ⟨MonoState.Sub.refl st1, hwf1⟩
-          (fun x _ b _ hs0 => by
-            rcases skipStmt_step skipPred localTrees hs0 with ⟨_, mx, nx, hx, hstEq⟩ | ⟨_, hstEq⟩
-            · cases hstEq; exact lowerStmt?_rawSub T bundle env x b.1 nx mx [] ∅ localTrees hx
-            · cases hstEq; exact MonoState.RawSub.refl b.1)
-          (fun x _ b ⟨hsb, hwfb⟩ step hs0 => by
-            rcases skipStmt_step skipPred localTrees hs0 with ⟨_, mx, nx, hx, rfl⟩ | ⟨_, rfl⟩
-            · intro hfb
-              rcases lowerStmt?_sub_wf T bundle env x b.1 nx mx [] ∅ localTrees
-                  hwfb hfb hOracle hEnvCyc hEnvNorm hx with ⟨h1, h2⟩
-              exact ⟨MonoState.Sub.trans hsb h1, h2⟩
-            · intro _; exact ⟨hsb, hwfb⟩)
-          hfit hrest).1
-      have hemb1 := MonoTables.Embedded.of_sub hrestSub hemb
-      have hProm1 := promGlobalsBounded_mono hProm hs1.toRawSub
-      have hinstS := lowerStmt?_sound hwf hfit1 hemb1 hfns hOracle hEnvCyc hEnvNorm hProm hs
-      rcases ih st1 stMid (acc ++ [ms]) hwf1 hfit hemb hProm1 hrest with ⟨suf, hmEq, hrel⟩
-      exact ⟨ms :: suf, by rw [hmEq, List.append_assoc, List.singleton_append],
-        StmtListInst.cons s rest ms suf hinstS hrel⟩
-    · obtain ⟨lid, lty, rfl, hloc, hno⟩ := hskip s hsk
-      rcases ih st stMid acc hwf hfit hemb hProm hrest with ⟨suf, hmEq, hrel⟩
-      exact ⟨suf, hmEq, StmtListInst.skipNoSafePtrValidate lid lty rest suf hloc hno hrel⟩
+    obtain ⟨stp, hstp, hrest⟩ := except_bind_ok hfor
+    have hsPure := hpure s (List.mem_cons_self ..)
+    obtain ⟨ms, st1, rfl, hs⟩ := hstep s (st, acc) stp (List.mem_cons_self ..) hsPure hstp
+    dsimp only at hrest
+    have hhpRest : ∀ x ∈ rest, x.isPureStandard = true := fun x hx => hpure x (List.mem_cons_of_mem _ hx)
+    have hstepRest : ∀ x q stp', x ∈ rest → x.isPureStandard = true → stepStmt x q = .ok stp' →
+        ∃ mx nx, stp' = .yield (nx, q.2 ++ [mx]) ∧
+          lowerStmt? T bundle env x q.1 [] ∅ localTrees = .ok (mx, nx) :=
+      fun x q stp' hx => hstep x q stp' (List.mem_cons_of_mem _ hx)
+    have hrestRaw : MonoState.RawSub st1 stMid := by
+      refine list_forIn_except_rel rest (st1, acc ++ [ms]) (stMid, mStmts) _
+        (fun b1 b2 => MonoState.RawSub b1.1 b2.1)
+        (fun b => MonoState.RawSub.refl b.1)
+        (fun x y z h1 h2 => MonoState.RawSub.trans h1 h2)
+        (fun x hx b stp0 hs0 => by
+          obtain ⟨mx, nx, hstEq, hxOk⟩ := hstepRest x b stp0 hx (hhpRest x hx) hs0
+          cases hstEq; exact lowerStmt?_rawSub T bundle env x b.1 nx mx [] ∅ localTrees hxOk)
+        hrest
+    have hfit1 : MonoIdsFit st1 := MonoIdsFit.of_rawSub hrestRaw hfit
+    rcases lowerStmt?_sub_wf T bundle env s st st1 ms [] ∅ localTrees
+        hwf hfit1 hOracle hEnvCyc hEnvNorm hs with ⟨hs1, hwf1⟩
+    have hrestSub : MonoState.Sub st1 stMid := by
+      refine (list_forIn_except_inv_fit rest (st1, acc ++ [ms]) (stMid, mStmts) _
+        (fun b1 b2 => MonoState.RawSub b1.1 b2.1)
+        (fun b => MonoState.RawSub.refl b.1)
+        (fun x y z h1 h2 => MonoState.RawSub.trans h1 h2)
+        (fun b => MonoIdsFit b.1)
+        (fun b1 b2 hr hf => MonoIdsFit.of_rawSub hr hf)
+        (fun b => MonoState.Sub st1 b.1 ∧ MonoState.Wf T bundle b.1)
+        ⟨MonoState.Sub.refl st1, hwf1⟩
+        (fun x hx b stp0 hs0 => by
+          obtain ⟨mx, nx, hstEq, hxOk⟩ := hstepRest x b stp0 hx (hhpRest x hx) hs0
+          cases hstEq; exact lowerStmt?_rawSub T bundle env x b.1 nx mx [] ∅ localTrees hxOk)
+        (fun x hx b ⟨hsb, hwfb⟩ stp0 hs0 => by
+          obtain ⟨mx, nx, rfl, hxOk⟩ := hstepRest x b stp0 hx (hhpRest x hx) hs0
+          intro hfb
+          rcases lowerStmt?_sub_wf T bundle env x b.1 nx mx [] ∅ localTrees
+              hwfb hfb hOracle hEnvCyc hEnvNorm hxOk with ⟨h1, h2⟩
+          exact ⟨MonoState.Sub.trans hsb h1, h2⟩)
+        hfit hrest).1
+    have hemb1 := MonoTables.Embedded.of_sub hrestSub hemb
+    have hProm1 := promGlobalsBounded_mono hProm hs1.toRawSub
+    have hinstS := lowerStmt?_sound hwf hfit1 hemb1 hfns hOracle hEnvCyc hEnvNorm hProm hs
+    rcases ih hhpRest hstepRest st1 stMid (acc ++ [ms]) hwf1 hfit hemb hProm1 hrest
+      with ⟨suf, hmEq, hrel⟩
+    exact ⟨ms :: suf, by rw [hmEq, List.append_assoc, List.singleton_append],
+      StmtListInst.cons s rest ms suf hinstS hrel⟩
 
 private theorem stmts_loop_sub_wf {T : Type} [Target T] {bundle : PolyBundle} {env : MonoEnv}
-    (localTrees : List (Nat × PointeeOnlyTree))
-    (stmts : List PolyStatement) (skipPred : PolyStatement → Bool)
+    (localTrees : List (Nat × PointeeOnlyTree)) (stmts : List PolyStatement)
+    (hpure : ∀ s ∈ stmts, s.isPureStandard = true)
+    (stepStmt : PolyStatement → MonoState × List Statement →
+      Except String (ForInStep (MonoState × List Statement)))
+    (hstep : ∀ s q stp, s ∈ stmts → s.isPureStandard = true → stepStmt s q = .ok stp →
+      ∃ ms st1, stp = .yield (st1, q.2 ++ [ms]) ∧
+        lowerStmt? T bundle env s q.1 [] ∅ localTrees = .ok (ms, st1))
     (st stMid : MonoState) (acc mStmts : List Statement)
     (hwf : MonoState.Wf T bundle st) (hfit : MonoIdsFit stMid)
     (hOracle : OracleNoCycleStubs bundle)
     (hEnvCyc : EnvNoCycleStubs env) (hEnvNorm : EnvDynKeysNorm env)
-    (hfor : ForIn.forIn stmts (st, acc) (fun (s : PolyStatement) b =>
-      if !(skipPred s) then do
-        let (ms, st') ← lowerStmt? T bundle env s b.1 [] ∅ localTrees
-        pure (ForInStep.yield (st', b.2 ++ [ms]))
-      else pure (ForInStep.yield b)) = .ok (stMid, mStmts)) :
+    (hfor : ForIn.forIn stmts (st, acc) stepStmt = .ok (stMid, mStmts)) :
     MonoState.Sub st stMid ∧ MonoState.Wf T bundle stMid := by
   refine list_forIn_except_inv_fit stmts (st, acc) (stMid, mStmts) _
     (fun b1 b2 => MonoState.RawSub b1.1 b2.1)
@@ -2128,182 +2521,203 @@ private theorem stmts_loop_sub_wf {T : Type} [Target T] {bundle : PolyBundle} {e
     (fun b1 b2 hr hf => MonoIdsFit.of_rawSub hr hf)
     (fun b => MonoState.Sub st b.1 ∧ MonoState.Wf T bundle b.1)
     ⟨MonoState.Sub.refl st, hwf⟩
-    (fun x _ b _ hs0 => by
-      rcases skipStmt_step skipPred localTrees hs0 with ⟨_, mx, nx, hx, hstEq⟩ | ⟨_, hstEq⟩
-      · cases hstEq; exact lowerStmt?_rawSub T bundle env x b.1 nx mx [] ∅ localTrees hx
-      · cases hstEq; exact MonoState.RawSub.refl b.1)
-    (fun x _ b ⟨hsb, hwfb⟩ step hs0 => by
-      rcases skipStmt_step skipPred localTrees hs0 with ⟨_, mx, nx, hx, rfl⟩ | ⟨_, rfl⟩
-      · intro hfb
-        rcases lowerStmt?_sub_wf T bundle env x b.1 nx mx [] ∅ localTrees
-            hwfb hfb hOracle hEnvCyc hEnvNorm hx with ⟨h1, h2⟩
-        exact ⟨MonoState.Sub.trans hsb h1, h2⟩
-      · intro _; exact ⟨hsb, hwfb⟩)
+    (fun x hx b stp0 hs0 => by
+      obtain ⟨mx, nx, hstEq, hxOk⟩ := hstep x b stp0 hx (hpure x hx) hs0
+      cases hstEq; exact lowerStmt?_rawSub T bundle env x b.1 nx mx [] ∅ localTrees hxOk)
+    (fun x hx b ⟨hsb, hwfb⟩ stp0 hs0 => by
+      obtain ⟨mx, nx, rfl, hxOk⟩ := hstep x b stp0 hx (hpure x hx) hs0
+      intro hfb
+      rcases lowerStmt?_sub_wf T bundle env x b.1 nx mx [] ∅ localTrees
+          hwfb hfb hOracle hEnvCyc hEnvNorm hxOk with ⟨h1, h2⟩
+      exact ⟨MonoState.Sub.trans hsb h1, h2⟩)
     hfit hfor
 
-private theorem block_step_rawSub {T : Type} [Target T] {bundle : PolyBundle} {env : MonoEnv}
-    (localTrees : List (Nat × PointeeOnlyTree))
-    (blk : PolyBasicBlock) (skipPred : PolyStatement → Bool)
-    (cur stNext : MonoState) (mStmts : List Statement) (mTerm : Terminator)
-    (hforIn : ForIn.forIn blk.statements (cur, []) (fun (s : PolyStatement) b =>
-      if !(skipPred s) then do
-        let (ms, st') ← lowerStmt? T bundle env s b.1 [] ∅ localTrees
-        pure (ForInStep.yield (st', b.2 ++ [ms]))
-      else pure (ForInStep.yield b)) = .ok (stNext, mStmts))
-    (st'' : MonoState) (ht : lowerTerm? T bundle env blk.terminator stNext [] false ∅ [] none localTrees = .ok (mTerm, st'')) :
-    MonoState.RawSub cur st'' := by
-  have h1 : MonoState.RawSub cur stNext :=
-    list_forIn_except_inv blk.statements (cur, []) (stNext, mStmts) _
-      (fun q => MonoState.RawSub cur q.1) (MonoState.RawSub.refl cur)
-      (fun s _ q hq _ hs => by
-        rcases skipStmt_step skipPred localTrees hs with ⟨_, ms, st1, hls, hq'⟩ | ⟨_, hq'⟩
-        · cases hq'; exact MonoState.RawSub.trans hq (lowerStmt?_rawSub T bundle env s q.1 st1 ms [] ∅ localTrees hls)
-        · cases hq'; exact hq)
-      hforIn
-  exact MonoState.RawSub.trans h1 (lowerTerm?_rawSub T bundle env blk.terminator stNext st'' mTerm [] false ∅ [] localTrees ht)
+private theorem stmts_loop_all {T : Type} [Target T] {bundle : PolyBundle} {prog : Program}
+    {tbl : MonoTables} {env : MonoEnv} (fnLocals : SpecMap LocalName Ty)
+    (localTrees : List (Nat × PointeeOnlyTree)) (stmts : List PolyStatement)
+    (hpure : ∀ s ∈ stmts, s.isPureStandard = true)
+    (stepStmt : PolyStatement → MonoState × List Statement →
+      Except String (ForInStep (MonoState × List Statement)))
+    (st stMid : MonoState) (acc mStmts : List Statement)
+    (hfor : ForIn.forIn stmts (st, acc) stepStmt = .ok (stMid, mStmts))
+    (hstep : ∀ s q stp, s ∈ stmts → s.isPureStandard = true → stepStmt s q = .ok stp →
+      ∃ ms st1, stp = .yield (st1, q.2 ++ [ms]) ∧
+        lowerStmt? T bundle env s q.1 [] ∅ localTrees = .ok (ms, st1)) :
+    MonoState.RawSub st stMid ∧
+    (MonoState.Wf T bundle st → MonoIdsFit stMid →
+      OracleNoCycleStubs bundle → EnvNoCycleStubs env → EnvDynKeysNorm env →
+      MonoState.Sub st stMid ∧ MonoState.Wf T bundle stMid) ∧
+    (MonoState.Wf T bundle st → MonoIdsFit stMid →
+      MonoTables.Embedded stMid prog tbl → MonoTables.FnsDefined prog tbl →
+      OracleNoCycleStubs bundle → EnvNoCycleStubs env → EnvDynKeysNorm env →
+      PromGlobalsBounded (bundleBasePromId bundle) st →
+      ∃ suffix, mStmts = acc ++ suffix ∧
+        StmtListInst T bundle prog tbl env fnLocals stmts suffix) := by
+  refine ⟨?_, fun hwf hfit hOr hCyc hNorm => ?_, fun hwf hfit hemb hfns hOr hCyc hNorm hProm => ?_⟩
+  · exact list_forIn_except_rel stmts (st, acc) (stMid, mStmts) _
+      (fun b1 b2 => MonoState.RawSub b1.1 b2.1)
+      (fun b => MonoState.RawSub.refl b.1)
+      (fun x y z h1 h2 => MonoState.RawSub.trans h1 h2)
+      (fun x hx b stp0 hs0 => by
+        obtain ⟨mx, nx, hstEq, hxOk⟩ := hstep x b stp0 hx (hpure x hx) hs0
+        cases hstEq; exact lowerStmt?_rawSub T bundle env x b.1 nx mx [] ∅ localTrees hxOk)
+      hfor
+  · exact stmts_loop_sub_wf localTrees stmts hpure stepStmt hstep st stMid acc mStmts
+      hwf hfit hOr hCyc hNorm hfor
+  · exact stmts_loop_sound fnLocals localTrees stmts hpure stepStmt hstep st stMid acc mStmts
+      hwf hfit hemb hfns hOr hCyc hNorm hProm hfor
 
 private theorem blocks_loop_sound {T : Type} [Target T] {bundle : PolyBundle} {prog : Program}
     {tbl : MonoTables} {env : MonoEnv}
-    (fnLocals : SpecMap LocalName Ty) (localTrees : List (Nat × PointeeOnlyTree))
+    (fnLocals : SpecMap LocalName Ty)
     (blocks : List (Nat × PolyBasicBlock))
-    (skipPred : PolyStatement → Bool)
-    (hskip : ∀ s, skipPred s = true → ∃ lid lty,
-      s = .Validate (.Local lid) false ∧
-      fnLocals.get ⟨mkName lid⟩ = some lty ∧
-      (!tyHasSafePtr lty) = true)
+    (hpure : ∀ p ∈ blocks, p.2.isPureStandard = true)
     (hnodup : (blocks.map Prod.fst).Nodup) (hlt : ∀ p ∈ blocks, p.1 < UInt32.size)
-    (st stFinal : MonoState) (initMap blocksMap : SpecMap BbName BasicBlock)
+    (stepBlk : Nat × PolyBasicBlock →
+      SpecMap LocalName Ty × MonoState × Nat × Nat × SpecMap BbName BasicBlock →
+      Except String (ForInStep (SpecMap LocalName Ty × MonoState × Nat × Nat × SpecMap BbName BasicBlock)))
+    (hstep : ∀ p (b : SpecMap LocalName Ty × MonoState × Nat × Nat × SpecMap BbName BasicBlock) stp,
+      p ∈ blocks → p.2.isPureStandard = true → stepBlk p b = .ok stp →
+      ∃ cur2 mStmts mTerm,
+        stp = .yield (b.1, cur2, b.2.2.1, b.2.2.2.1,
+          (b.2.2.2.2.insert ⟨mkName p.1⟩ { statements := mStmts, terminator := mTerm, kind := p.2.kind }).2) ∧
+        MonoState.RawSub b.2.1 cur2 ∧
+        (MonoState.Wf T bundle b.2.1 → MonoIdsFit cur2 →
+          MonoState.Sub b.2.1 cur2 ∧ MonoState.Wf T bundle cur2) ∧
+        (MonoState.Wf T bundle b.2.1 → MonoIdsFit cur2 →
+          MonoTables.Embedded cur2 prog tbl → MonoTables.FnsDefined prog tbl →
+          OracleNoCycleStubs bundle → EnvNoCycleStubs env → EnvDynKeysNorm env →
+          PromGlobalsBounded (bundleBasePromId bundle) b.2.1 →
+          StmtListInst T bundle prog tbl env fnLocals p.2.statements mStmts ∧
+          TermInst T bundle prog tbl env p.2.terminator mTerm))
+    (st stFinal : MonoState) (nl0 nlFinal nb0 nbFinal : Nat)
+    (initMap blocksMap : SpecMap BbName BasicBlock) (locFinal : SpecMap LocalName Ty)
     (hwf : MonoState.Wf T bundle st) (hfit : MonoIdsFit stFinal)
     (hemb : MonoTables.Embedded stFinal prog tbl) (hfns : MonoTables.FnsDefined prog tbl)
     (hOracle : OracleNoCycleStubs bundle)
     (hEnvCyc : EnvNoCycleStubs env) (hEnvNorm : EnvDynKeysNorm env)
     (hProm : PromGlobalsBounded (bundleBasePromId bundle) st)
-    (hfor : ForIn.forIn blocks (st, initMap) (fun (p : Nat × PolyBasicBlock) (b : MonoState × SpecMap BbName BasicBlock) => do
-      let resIn ← ForIn.forIn p.2.statements (b.1, ([] : List Statement)) (fun (s : PolyStatement) (q : MonoState × List Statement) =>
-        if !(skipPred s) then do
-          let (ms, st') ← lowerStmt? T bundle env s q.1 [] ∅ localTrees
-          pure (ForInStep.yield (st', q.2 ++ [ms]))
-        else pure (ForInStep.yield q))
-      let (mTerm, st'') ← lowerTerm? T bundle env p.2.terminator resIn.1 [] false ∅ [] none localTrees
-      pure (ForInStep.yield (st'', (b.2.insert ⟨mkName p.1⟩ {
-        statements := resIn.2
-        terminator := mTerm
-        kind := p.2.kind
-      }).2))) = .ok (stFinal, blocksMap)) :
+    (hfor : ForIn.forIn blocks (fnLocals, st, nl0, nb0, initMap) stepBlk =
+      .ok (locFinal, stFinal, nlFinal, nbFinal, blocksMap)) :
+    locFinal = fnLocals ∧
     ∀ bid pbb, (bid, pbb) ∈ blocks → ∃ bb,
       blocksMap.get ⟨mkName bid⟩ = some bb ∧ BlockInst T bundle prog tbl env fnLocals pbb bb := by
-  have hPres : ∀ (ys : List (Nat × PolyBasicBlock)) (s0 s1 : MonoState)
-      (m0 m1 : SpecMap BbName BasicBlock) (k : BbName),
-      (∀ p ∈ ys, (⟨mkName p.1⟩ : BbName) ≠ k) →
-      ForIn.forIn ys (s0, m0) (fun (p : Nat × PolyBasicBlock) (b : MonoState × SpecMap BbName BasicBlock) => do
-        let resIn ← ForIn.forIn p.2.statements (b.1, ([] : List Statement)) (fun (s : PolyStatement) (q : MonoState × List Statement) =>
-          if !(skipPred s) then do
-            let (ms, st') ← lowerStmt? T bundle env s q.1 [] ∅ localTrees
-            pure (ForInStep.yield (st', q.2 ++ [ms]))
-          else pure (ForInStep.yield q))
-        let (mTerm, st'') ← lowerTerm? T bundle env p.2.terminator resIn.1 [] false ∅ [] none localTrees
-        pure (ForInStep.yield (st'', (b.2.insert ⟨mkName p.1⟩ {
-          statements := resIn.2
-          terminator := mTerm
-          kind := p.2.kind
-        }).2))) = .ok (s1, m1) →
-      m1.get k = m0.get k := by
+  have hPres : ∀ (ys : List (Nat × PolyBasicBlock))
+      (loc0 loc1 : SpecMap LocalName Ty) (s0 s1 : MonoState)
+      (nl0' nl1' nb0' nb1' : Nat) (m0 m1 : SpecMap BbName BasicBlock) (k : BbName),
+      (∀ p ∈ ys, p.2.isPureStandard = true) →
+      (∀ p (b : SpecMap LocalName Ty × MonoState × Nat × Nat × SpecMap BbName BasicBlock) stp,
+        p ∈ ys → p.2.isPureStandard = true → stepBlk p b = .ok stp →
+        ∃ cur2 mStmts mTerm,
+          stp = .yield (b.1, cur2, b.2.2.1, b.2.2.2.1,
+            (b.2.2.2.2.insert ⟨mkName p.1⟩ { statements := mStmts, terminator := mTerm, kind := p.2.kind }).2)) →
+      ForIn.forIn ys (loc0, s0, nl0', nb0', m0) stepBlk = .ok (loc1, s1, nl1', nb1', m1) →
+      loc1 = loc0 ∧ ((∀ p ∈ ys, (⟨mkName p.1⟩ : BbName) ≠ k) → m1.get k = m0.get k) := by
     intro ys
     induction ys with
     | nil =>
-      intro s0 s1 m0 m1 k _ hr
+      intro loc0 loc1 s0 s1 nl0' nl1' nb0' nb1' m0 m1 k _ _ hr
       simp only [List.forIn_nil, pure, Except.pure, Except.ok.injEq, Prod.mk.injEq] at hr
-      rcases hr with ⟨_, rfl⟩; rfl
+      rcases hr with ⟨rfl, _, _, _, rfl⟩
+      exact ⟨rfl, fun _ => rfl⟩
     | cons y ytl iy =>
-      intro s0 s1 m0 m1 k hne hr
-      rcases y with ⟨yid, yblk⟩
+      intro loc0 loc1 s0 s1 nl0' nl1' nb0' nb1' m0 m1 k hpy hsy hr
       rw [List.forIn_cons] at hr
-      obtain ⟨ys1, hys1, hrest1⟩ := except_bind_ok hr
-      obtain ⟨⟨yMid, ymStmts⟩, _, hys1'⟩ := except_bind_ok hys1
-      obtain ⟨⟨ymTerm, yst2⟩, _, hys1''⟩ := except_bind_ok hys1'
-      have hys1''' := except_pure_ok_eq hys1''
-      cases hys1'''
-      rw [iy yst2 s1 _ m1 k (fun p hp => hne p (List.mem_cons_of_mem _ hp)) hrest1]
-      exact specMap_get_insert_ne m0 (hne (yid, yblk) (List.mem_cons_self ..)) _
-  induction blocks generalizing st initMap with
-  | nil => intro _ _ hmem; cases hmem
+      obtain ⟨stp, hstp, hrest⟩ := except_bind_ok hr
+      obtain ⟨cur2, mStmts, mTerm, rfl⟩ := hsy y (loc0, s0, nl0', nb0', m0) stp
+        (List.mem_cons_self ..) (hpy y (List.mem_cons_self ..)) hstp
+      dsimp only at hrest
+      have ⟨hloc, hget⟩ := iy loc0 loc1 cur2 s1 nl0' nl1' nb0' nb1'
+        ((m0.insert ⟨mkName y.1⟩ { statements := mStmts, terminator := mTerm, kind := y.2.kind }).2) m1 k
+        (fun p hp => hpy p (List.mem_cons_of_mem _ hp))
+        (fun p b s hp => hsy p b s (List.mem_cons_of_mem _ hp))
+        hrest
+      refine ⟨hloc, fun hne => ?_⟩
+      rw [hget (fun p hp => hne p (List.mem_cons_of_mem _ hp))]
+      exact specMap_get_insert_ne m0 (hne y (List.mem_cons_self ..)) _
+  induction blocks generalizing st nl0 nb0 initMap with
+  | nil =>
+    have hLoc : locFinal = fnLocals :=
+      (hPres [] fnLocals locFinal st stFinal nl0 nlFinal nb0 nbFinal initMap blocksMap ⟨mkName 0⟩
+        hpure (fun p _ _ hp => nomatch hp) hfor).1
+    exact ⟨hLoc, fun _ _ hmem => by cases hmem⟩
   | cons hd tl ih =>
     rcases hd with ⟨bid0, blk0⟩
     rw [List.forIn_cons] at hfor
-    obtain ⟨step, hstep, hrest⟩ := except_bind_ok hfor
-    obtain ⟨⟨cur1, mStmts0⟩, hstmts0, hstep⟩ := except_bind_ok hstep
-    obtain ⟨⟨mTerm0, cur2⟩, hterm0, hstep⟩ := except_bind_ok hstep
-    have hstep' := except_pure_ok_eq hstep; cases hstep'
+    obtain ⟨stp, hstp, hrest⟩ := except_bind_ok hfor
+    have hPure0 := hpure (bid0, blk0) (List.mem_cons_self ..)
+    obtain ⟨cur2, mStmts0, mTerm0, rfl, hraw0, hsubwf0, hinst0⟩ :=
+      hstep (bid0, blk0) (fnLocals, st, nl0, nb0, initMap) stp (List.mem_cons_self ..) hPure0 hstp
+    dsimp only at hrest
     simp only [List.map_cons, List.nodup_cons] at hnodup
     have hlt0 : bid0 < UInt32.size := hlt (bid0, blk0) (List.mem_cons_self ..)
     have hltTl : ∀ p ∈ tl, p.1 < UInt32.size := fun p hp => hlt p (List.mem_cons_of_mem _ hp)
+    have hPureTl : ∀ p ∈ tl, p.2.isPureStandard = true := fun p hp => hpure p (List.mem_cons_of_mem _ hp)
+    have hstepTl : ∀ p (b : SpecMap LocalName Ty × MonoState × Nat × Nat × SpecMap BbName BasicBlock) stp0,
+        p ∈ tl → p.2.isPureStandard = true → stepBlk p b = .ok stp0 →
+        ∃ c2 ms mt,
+          stp0 = .yield (b.1, c2, b.2.2.1, b.2.2.2.1,
+            (b.2.2.2.2.insert ⟨mkName p.1⟩ { statements := ms, terminator := mt, kind := p.2.kind }).2) ∧
+          MonoState.RawSub b.2.1 c2 ∧
+          (MonoState.Wf T bundle b.2.1 → MonoIdsFit c2 →
+            MonoState.Sub b.2.1 c2 ∧ MonoState.Wf T bundle c2) ∧
+          (MonoState.Wf T bundle b.2.1 → MonoIdsFit c2 →
+            MonoTables.Embedded c2 prog tbl → MonoTables.FnsDefined prog tbl →
+            OracleNoCycleStubs bundle → EnvNoCycleStubs env → EnvDynKeysNorm env →
+            PromGlobalsBounded (bundleBasePromId bundle) b.2.1 →
+            StmtListInst T bundle prog tbl env fnLocals p.2.statements ms ∧
+            TermInst T bundle prog tbl env p.2.terminator mt) :=
+      fun p b stp0 hp => hstep p b stp0 (List.mem_cons_of_mem _ hp)
     have hrestRaw : MonoState.RawSub cur2 stFinal := by
-      refine list_forIn_except_rel tl (cur2, _) (stFinal, blocksMap) _
-        (fun b1 b2 => MonoState.RawSub b1.1 b2.1)
-        (fun b => MonoState.RawSub.refl b.1)
+      refine list_forIn_except_rel tl (fnLocals, cur2, nl0, nb0, _) (locFinal, stFinal, nlFinal, nbFinal, blocksMap) _
+        (fun b1 b2 => MonoState.RawSub b1.2.1 b2.2.1)
+        (fun b => MonoState.RawSub.refl b.2.1)
         (fun x y z h1 h2 => MonoState.RawSub.trans h1 h2)
-        (fun x _ b _ hs0 => by
-          obtain ⟨⟨xMid, xmStmts⟩, hxs, hs0'⟩ := except_bind_ok hs0
-          obtain ⟨⟨xmTerm, xst2⟩, hxt, hs0''⟩ := except_bind_ok hs0'
-          have hs0''' := except_pure_ok_eq hs0''; cases hs0'''
-          exact block_step_rawSub localTrees x.2 skipPred b.1 xMid xmStmts xmTerm hxs xst2 hxt)
+        (fun x hx b stp0 hs0 => by
+          obtain ⟨c2, _, _, rfl, hrawX, _, _⟩ := hstepTl x b stp0 hx (hPureTl x hx) hs0
+          exact hrawX)
         hrest
     have hfit2 : MonoIdsFit cur2 := MonoIdsFit.of_rawSub hrestRaw hfit
-    have hfit1 : MonoIdsFit cur1 :=
-      MonoIdsFit.of_rawSub (lowerTerm?_rawSub T bundle env blk0.terminator cur1 cur2 mTerm0 [] false ∅ [] localTrees hterm0) hfit2
-    rcases stmts_loop_sub_wf localTrees blk0.statements skipPred st cur1 [] mStmts0
-        hwf hfit1 hOracle hEnvCyc hEnvNorm hstmts0 with ⟨hs1, hwf1⟩
-    rcases lowerTerm?_sub_wf T bundle env blk0.terminator cur1 cur2 mTerm0 [] false ∅ [] localTrees
-        hwf1 hfit2 hOracle hEnvCyc hEnvNorm hterm0 with ⟨hs2, hwf2⟩
+    rcases hsubwf0 hwf hfit2 with ⟨hs2, hwf2⟩
     have hrestSub : MonoState.Sub cur2 stFinal := by
-      refine (list_forIn_except_inv_fit tl (cur2, _) (stFinal, blocksMap) _
-        (fun b1 b2 => MonoState.RawSub b1.1 b2.1)
-        (fun b => MonoState.RawSub.refl b.1)
+      refine (list_forIn_except_inv_fit tl (fnLocals, cur2, nl0, nb0, _) (locFinal, stFinal, nlFinal, nbFinal, blocksMap) _
+        (fun b1 b2 => MonoState.RawSub b1.2.1 b2.2.1)
+        (fun b => MonoState.RawSub.refl b.2.1)
         (fun x y z h1 h2 => MonoState.RawSub.trans h1 h2)
-        (fun b => MonoIdsFit b.1)
+        (fun b => MonoIdsFit b.2.1)
         (fun b1 b2 hr hf => MonoIdsFit.of_rawSub hr hf)
-        (fun b => MonoState.Sub cur2 b.1 ∧ MonoState.Wf T bundle b.1)
+        (fun b => MonoState.Sub cur2 b.2.1 ∧ MonoState.Wf T bundle b.2.1)
         ⟨MonoState.Sub.refl cur2, hwf2⟩
-        (fun x _ b _ hs0 => by
-          obtain ⟨⟨xMid, xmStmts⟩, hxs, hs0'⟩ := except_bind_ok hs0
-          obtain ⟨⟨xmTerm, xst2⟩, hxt, hs0''⟩ := except_bind_ok hs0'
-          have hs0''' := except_pure_ok_eq hs0''; cases hs0'''
-          exact block_step_rawSub localTrees x.2 skipPred b.1 xMid xmStmts xmTerm hxs xst2 hxt)
-        (fun x _ b ⟨hsb, hwfb⟩ _ hs0 => by
-          obtain ⟨⟨xMid, xmStmts⟩, hxs, hs0'⟩ := except_bind_ok hs0
-          obtain ⟨⟨xmTerm, xst2⟩, hxt, hs0''⟩ := except_bind_ok hs0'
-          have hs0''' := except_pure_ok_eq hs0''; cases hs0'''
+        (fun x hx b stp0 hs0 => by
+          obtain ⟨c2, _, _, rfl, hrawX, _, _⟩ := hstepTl x b stp0 hx (hPureTl x hx) hs0
+          exact hrawX)
+        (fun x hx b ⟨hsb, hwfb⟩ stp0 hs0 => by
+          obtain ⟨c2, _, _, rfl, _, hswX, _⟩ := hstepTl x b stp0 hx (hPureTl x hx) hs0
           intro hfb
-          have hfb1 : MonoIdsFit xMid :=
-            MonoIdsFit.of_rawSub (lowerTerm?_rawSub T bundle env x.2.terminator xMid xst2 xmTerm [] false ∅ [] localTrees hxt) hfb
-          rcases stmts_loop_sub_wf localTrees x.2.statements skipPred b.1 xMid [] xmStmts
-              hwfb hfb1 hOracle hEnvCyc hEnvNorm hxs with ⟨h1, hwfMid⟩
-          rcases lowerTerm?_sub_wf T bundle env x.2.terminator xMid xst2 xmTerm [] false ∅ [] localTrees
-              hwfMid hfb hOracle hEnvCyc hEnvNorm hxt with ⟨h2, hwfEnd⟩
-          exact ⟨MonoState.Sub.trans hsb (MonoState.Sub.trans h1 h2), hwfEnd⟩)
+          rcases hswX hwfb hfb with ⟨h1, hwfEnd⟩
+          exact ⟨MonoState.Sub.trans hsb h1, hwfEnd⟩)
         hfit hrest).1
     have hemb2 := MonoTables.Embedded.of_sub hrestSub hemb
-    have hemb1 := MonoTables.Embedded.of_sub hs2 hemb2
-    have hProm1 := promGlobalsBounded_mono hProm hs1.toRawSub
-    have hProm2 := promGlobalsBounded_mono hProm1 hs2.toRawSub
-    rcases stmts_loop_sound fnLocals localTrees blk0.statements skipPred hskip st cur1 [] mStmts0
-        hwf hfit1 hemb1 hfns hOracle hEnvCyc hEnvNorm hProm hstmts0
-      with ⟨suf, hmsEq, hstmtsRel⟩
-    have htermInst := lowerTerm?_sound hwf1 hfit2 hemb2 hfns hOracle hEnvCyc hEnvNorm hProm1 hterm0
-    intro bid pbb hmem
+    have hProm2 := promGlobalsBounded_mono hProm hs2.toRawSub
+    obtain ⟨hstmtsRel, htermInst⟩ := hinst0 hwf hfit2 hemb2 hfns hOracle hEnvCyc hEnvNorm hProm
+    have ihRes := ih hPureTl hnodup.2 hltTl hstepTl cur2 nl0 nb0 _ hwf2 hProm2 hrest
+    refine ⟨ihRes.1, fun bid pbb hmem => ?_⟩
     rcases List.mem_cons.mp hmem with heq | htl
     · cases heq
-      simp only [List.nil_append] at hmsEq
-      subst hmsEq
       let bb0 : BasicBlock := { statements := mStmts0, terminator := mTerm0, kind := blk0.kind }
       refine ⟨bb0, ?_, ⟨hstmtsRel, htermInst, rfl⟩⟩
-      rw [hPres tl cur2 stFinal (initMap.insert ⟨mkName bid0⟩ bb0).2 blocksMap ⟨mkName bid0⟩ _ hrest]
-      · exact specMap_get_insert_self initMap ⟨mkName bid0⟩ bb0
-      · intro p hp
-        have hne : p.1 ≠ bid0 := fun hpeq =>
-          hnodup.1 (by rw [← hpeq]; exact List.mem_map_of_mem (f := Prod.fst) hp)
-        exact bbName_mkName_ne (hltTl p hp) hlt0 hne
-    · exact ih hnodup.2 hltTl cur2 _ hwf2 hProm2 hrest bid pbb htl
+      have hGet := (hPres tl fnLocals locFinal cur2 stFinal nl0 nlFinal nb0 nbFinal
+        (initMap.insert ⟨mkName bid0⟩ bb0).2 blocksMap ⟨mkName bid0⟩ hPureTl
+        (fun p b stp0 hp hpP hs0 => by
+          obtain ⟨c2, ms, mt, heqS, _, _, _⟩ := hstepTl p b stp0 hp hpP hs0
+          exact ⟨c2, ms, mt, heqS⟩)
+        hrest).2 (fun p hp hpeq =>
+          have hne : p.1 ≠ bid0 := fun hpeq' =>
+            hnodup.1 (by rw [← hpeq']; exact List.mem_map_of_mem (f := Prod.fst) hp)
+          bbName_mkName_ne (hltTl p hp) hlt0 hne hpeq)
+      rw [hGet]
+      exact specMap_get_insert_self initMap ⟨mkName bid0⟩ bb0
+    · exact ihRes.2 bid pbb htl
 
 private theorem list_foldl_sub_wf {T : Type} [Target T] {bundle : PolyBundle}
     {pending : List VTableName} {α : Type} (xs : List α)
@@ -2354,7 +2768,8 @@ theorem instantiatePolyFunction?_sound {T : Type} [Target T] {bundle : PolyBundl
     (hOracle : OracleNoCycleStubs bundle)
     (hEnvCyc : EnvNoCycleStubs env) (hEnvNorm : EnvDynKeysNorm env)
     (hProm : PromGlobalsBounded (bundleBasePromId bundle) st)
-    (h : instantiatePolyFunction? T bundle pf { funId := pf.id, env } st = .ok (fn, st')) :
+    (h : instantiatePolyFunction? T bundle pf { funId := pf.id, env } st = .ok (fn, st'))
+    (hpure : pf.isPureStandard = true := by rfl) :
     StandardFunInst T bundle prog tbl pf env fn := by
   unfold instantiatePolyFunction? at h; try dsimp only at h
   have h := ite_error_bind_elim h
@@ -2409,8 +2824,8 @@ theorem instantiatePolyFunction?_sound {T : Type} [Target T] {bundle : PolyBundl
   simp (config := { zeta := false }) only [List.isEmpty_nil, Bool.not_true, Bool.or_self,
     Bool.false_eq_true, ↓reduceIte, bind, Except.bind, pure, Except.pure] at h
   try dsimp only at h
-  obtain ⟨⟨stFinal, blocksMap⟩, hblkFor, h⟩ := except_bind_ok h
-  dsimp only at h
+  obtain ⟨⟨locFinal, stFinal, nlFinal, nbFinal, blocksMap⟩, hblkFor, h⟩ := except_bind_ok h
+  try dsimp only at h
   have h' := except_pure_ok_eq h; cases h'
   have hlocLookup : ∀ lid pty, (lid, pty) ∈ pf.locals →
       ∃ mTy, resolvePolyTy? T bundle env pty = .ok mTy ∧ resLocals.1.get ⟨mkName lid⟩ = some mTy :=
@@ -2424,27 +2839,200 @@ theorem instantiatePolyFunction?_sound {T : Type} [Target T] {bundle : PolyBundl
           simp [resolvePolyTy?, Functor.map, Except.map, hr]
         split at hstp' <;> exact ⟨r.ty, _, hty, (except_pure_ok_eq hstp').symm⟩)
       SpecMap.empty ([], st) resLocals hlocFor
-  have hblkLookup := blocks_loop_sound resLocals.1 resLocals.2.1 pf.blocks _
-    (fun s hs => by
-      cases s with
-      | StorageLive _ | StorageDead _ => simp [List.any] at hs
-      | Assign _ _ | PlaceMention _ | SetDiscriminant _ _ _ | Deinit _ => cases hs
-      | Validate p fnEntry =>
-        have hEmpty : (∅ : Std.HashSet Nat).isEmpty = true := rfl
-        simp only [hEmpty, Bool.not_true, Bool.false_and, Bool.false_or] at hs
-        cases fnEntry
-        · cases p with
-          | Local lid =>
-            dsimp only at hs
-            cases hget : resLocals.1.get ⟨mkName lid⟩ with
-            | none => simp [hget] at hs
-            | some lty =>
-              simp only [hget] at hs
-              exact ⟨lid, lty, rfl, hget, hs⟩
-          | _ => simp at hs
-        · simp at hs)
-    hblkNodup hblkLt resLocals.2.2 st' SpecMap.empty blocksMap hlocWf.2 hfit hemb hfns
+  have hpureBlks : ∀ p ∈ pf.blocks, p.2.isPureStandard = true :=
+    fun p hp => List.all_eq_true.mp hpure p hp
+  have hblkRes := blocks_loop_sound resLocals.1 pf.blocks hpureBlks hblkNodup hblkLt _
+    (fun p b stp hp hpPure hstepBlk => by
+      rcases p with ⟨bid, blk⟩
+      simp only [PolyBasicBlock.isPureStandard, Bool.and_eq_true] at hpPure
+      have hpStmts : ∀ s ∈ blk.statements, s.isPureStandard = true :=
+        fun s hs => List.all_eq_true.mp hpPure.1 s hs
+      have hpTerm : blk.terminator.isPureStandard = true := hpPure.2
+      try dsimp only at hstepBlk
+      obtain ⟨resIn, hstmts, hstepBlk⟩ := except_bind_ok hstepBlk
+      have hStmtsAll := stmts_loop_all (T := T) (bundle := bundle) (prog := prog) (tbl := tbl) (env := env)
+        resLocals.1 resLocals.2.1 blk.statements hpStmts _
+        b.2.1 resIn.1 [] resIn.2 hstmts
+        (fun s q stp0 hsMem hsPure hs0 => by
+          try dsimp only at hs0
+          have hEmpty : (∅ : Std.HashSet Nat).isEmpty = true := rfl
+          have hs0' := except_ite_true_elim (by
+            cases s with
+            | Validate vp fnEntry =>
+              simp only [hEmpty, Bool.not_true, Bool.false_and, Bool.false_or]
+              cases fnEntry
+              · cases vp with
+                | Local _ => simp [PolyStatement.isPureStandard] at hsPure
+                | Global _ _ _ | Deref _ _ | Field _ _ | Index _ _ | Downcast _ _ _ => rfl
+              · rfl
+            | StorageLive _ | StorageDead _ | Assign _ _ | PlaceMention _ | SetDiscriminant _ _ _ | Deinit _ => rfl) hs0
+          obtain ⟨dps, hdps, hs0''⟩ := except_bind_ok hs0'
+          have hdpsNil : dps = [] := mutual_noDisc_stmt_ok_nil hdps (PolyStatement.isPureStandard_noTypedGetDisc hsPure)
+            (fun s' => by cases s' <;> (conv => lhs; whnf) <;> rfl)
+            (fun v hv => by
+              cases v with
+              | GetDiscriminant pl pty? =>
+                cases pty? with
+                | some _ => contradiction
+                | none => (conv => lhs; whnf); try rfl
+              | _ => (conv => lhs; whnf); try rfl)
+            (fun p => by cases p <;> (conv => lhs; whnf) <;> try rfl)
+            (fun vs => by cases vs <;> (conv => lhs; whnf) <;> try rfl)
+          subst hdpsNil
+          simp only [List.forIn_nil, pure, Except.pure] at hs0''
+          have hs0''' : (do
+              let (ms, st') ← lowerStmt? T bundle env s q.1 [] ∅ resLocals.2.1
+              pure (ForInStep.yield (st', q.2 ++ [ms]))) = .ok stp0 := by
+            cases s with
+            | Assign dest src =>
+              cases src with
+              | GetDiscriminant _ pty? =>
+                cases pty? with
+                | some _ =>
+                  dsimp only [PolyStatement.isPureStandard, PolyValueExpr.noTypedGetDisc] at hsPure
+                  simp at hsPure
+                | none => exact hs0''
+              | _ => exact hs0''
+            | _ => exact hs0''
+          obtain ⟨⟨ms, st1⟩, hls, hs0'''⟩ := except_bind_ok hs0'''
+          exact ⟨ms, st1, (except_pure_ok_eq hs0''').symm, hls⟩)
+      have finishLowerTerm :
+          ∀ (colTerm : PolyTerminator → Except String (List PolyPlaceExpr)),
+          (do
+            let discPlaces ← colTerm blk.terminator
+            let rDp ← ForIn.forIn discPlaces (resIn.1, resIn.2) (fun dp r => do
+              let (mDp, stD) ← lowerPlace? T bundle env dp r.1 [] ∅ resLocals.2.1
+              pure (ForInStep.yield (stD, r.2 ++ [Statement.PlaceMention mDp])))
+            let (mt, st'') ← lowerTerm? T bundle env blk.terminator rDp.1 [] false ∅ [] none resLocals.2.1
+            pure (ForInStep.yield (b.1, st'', b.2.2.1, b.2.2.2.1,
+              (b.2.2.2.2.insert ⟨mkName bid⟩ { statements := rDp.2, terminator := mt, kind := blk.kind }).2))) = .ok stp →
+          colTerm blk.terminator = .ok [] →
+          ∃ cur2 mStmts mTerm,
+            stp = .yield (b.1, cur2, b.2.2.1, b.2.2.2.1,
+              (b.2.2.2.2.insert ⟨mkName bid⟩ { statements := mStmts, terminator := mTerm, kind := blk.kind }).2) ∧
+            MonoState.RawSub b.2.1 cur2 ∧
+            (MonoState.Wf T bundle b.2.1 → MonoIdsFit cur2 →
+              MonoState.Sub b.2.1 cur2 ∧ MonoState.Wf T bundle cur2) ∧
+            (MonoState.Wf T bundle b.2.1 → MonoIdsFit cur2 →
+              MonoTables.Embedded cur2 prog tbl → MonoTables.FnsDefined prog tbl →
+              OracleNoCycleStubs bundle → EnvNoCycleStubs env → EnvDynKeysNorm env →
+              PromGlobalsBounded (bundleBasePromId bundle) b.2.1 →
+              StmtListInst T bundle prog tbl env resLocals.1 blk.statements mStmts ∧
+              TermInst T bundle prog tbl env blk.terminator mTerm) := by
+        intro colTerm hRest hColTermNil
+        obtain ⟨dpsT, hdpsT, hRest⟩ := except_bind_ok hRest
+        rw [hColTermNil] at hdpsT
+        cases hdpsT
+        simp only [List.forIn_nil, pure, Except.pure, bind, Except.bind] at hRest
+        obtain ⟨⟨mt, cur2⟩, hlt, hRest⟩ := except_bind_ok hRest
+        have hStpEq := (except_pure_ok_eq hRest).symm
+        refine ⟨cur2, resIn.2, mt, hStpEq,
+          MonoState.RawSub.trans hStmtsAll.1 (lowerTerm?_rawSub T bundle env blk.terminator resIn.1 cur2 mt [] false ∅ [] resLocals.2.1 hlt),
+          fun hwf0 hfit2 => ?_, fun hwf0 hfit2 hemb2 hfns0 hOr0 hCyc0 hNorm0 hProm0 => ?_⟩
+        · have hfit1 : MonoIdsFit resIn.1 :=
+            MonoIdsFit.of_rawSub (lowerTerm?_rawSub T bundle env blk.terminator resIn.1 cur2 mt [] false ∅ [] resLocals.2.1 hlt) hfit2
+          rcases hStmtsAll.2.1 hwf0 hfit1 hOracle hEnvCyc hEnvNorm with ⟨hs1, hwf1⟩
+          rcases lowerTerm?_sub_wf T bundle env blk.terminator resIn.1 cur2 mt [] false ∅ [] resLocals.2.1
+              hwf1 hfit2 hOracle hEnvCyc hEnvNorm hlt with ⟨hs2, hwf2⟩
+          exact ⟨MonoState.Sub.trans hs1 hs2, hwf2⟩
+        · have hfit1 : MonoIdsFit resIn.1 :=
+            MonoIdsFit.of_rawSub (lowerTerm?_rawSub T bundle env blk.terminator resIn.1 cur2 mt [] false ∅ [] resLocals.2.1 hlt) hfit2
+          have hwf1 := (hStmtsAll.2.1 hwf0 hfit1 hOr0 hCyc0 hNorm0).2
+          have hs1 := (hStmtsAll.2.1 hwf0 hfit1 hOr0 hCyc0 hNorm0).1
+          rcases lowerTerm?_sub_wf T bundle env blk.terminator resIn.1 cur2 mt [] false ∅ [] resLocals.2.1
+              hwf1 hfit2 hOr0 hCyc0 hNorm0 hlt with ⟨hs2, _⟩
+          have hemb1 := MonoTables.Embedded.of_sub hs2 hemb2
+          have hProm1 := promGlobalsBounded_mono hProm0 hs1.toRawSub
+          rcases hStmtsAll.2.2 hwf0 hfit1 hemb1 hfns0 hOr0 hCyc0 hNorm0 hProm0
+            with ⟨suf, hsuf, hstmtsRel⟩
+          simp only [List.nil_append] at hsuf; subst hsuf
+          exact ⟨hstmtsRel, lowerTerm?_sound hwf1 hfit2 hemb2 hfns0 hOr0 hCyc0 hNorm0 hProm1 hlt⟩
+      by_cases hCall : ∃ callee cc args ret nextOpt unwindOpt,
+          blk.terminator = .Call callee cc args ret nextOpt unwindOpt
+      · rcases hCall with ⟨callee, cc, args, ret, nextOpt, unwindOpt, htermCase⟩
+        rw [htermCase] at hstepBlk hpTerm
+        dsimp only at hstepBlk
+        obtain ⟨rc, hrc, hstepBlk⟩ := except_bind_ok hstepBlk
+        have hneNoop : rc ≠ .noopDestruct := by
+          cases callee with
+          | Trait _ _ _ _ _ _ => simp [PolyTerminator.isPureStandard] at hpTerm
+          | StaticInitAddr _ => unfold resolveCalleeFull? at hrc; cases hrc; intro h0; cases h0
+          | Fun _ =>
+            unfold resolveCalleeFull? at hrc; dsimp only at hrc
+            obtain ⟨_, _, hrc⟩ := except_bind_ok hrc
+            obtain ⟨_, _, hrc⟩ := except_bind_ok hrc
+            obtain ⟨_, _, hrc⟩ := except_bind_ok hrc
+            cases except_pure_ok_eq hrc; intro h0; cases h0
+          | TraitConstInit _ _ =>
+            unfold resolveCalleeFull? at hrc; dsimp only at hrc
+            obtain ⟨rr, _, hrc⟩ := except_bind_ok hrc
+            cases rr <;> try (cases hrc; done)
+            dsimp only at hrc
+            obtain ⟨_, _, hrc⟩ := except_bind_ok hrc
+            split at hrc <;> try (cases hrc; done)
+            split at hrc <;> try (cases hrc; done)
+            obtain ⟨_, _, hrc⟩ := except_bind_ok hrc
+            obtain ⟨_, _, hrc⟩ := except_bind_ok hrc
+            obtain ⟨_, _, hrc⟩ := except_bind_ok hrc
+            split at hrc
+            · split at hrc
+              · obtain ⟨_, _, hrc⟩ := except_bind_ok hrc
+                cases except_pure_ok_eq hrc; intro h0; cases h0
+              · obtain ⟨_, _, hrc⟩ := except_bind_ok hrc
+                obtain ⟨_, _, hrc⟩ := except_bind_ok hrc
+                obtain ⟨_, _, hrc⟩ := except_bind_ok hrc
+                obtain ⟨_, _, hrc⟩ := except_bind_ok hrc
+                cases except_pure_ok_eq hrc; intro h0; cases h0
+            · split at hrc <;> try (cases hrc; done)
+              obtain ⟨_, _, hrc⟩ := except_bind_ok hrc
+              split at hrc <;> (cases hrc; try (intro h0; cases h0))
+        rw [← htermCase] at hstepBlk hpTerm
+        refine finishLowerTerm _ (by
+          cases rc with
+          | noopDestruct => exact absurd rfl hneNoop
+          | _ => exact hstepBlk) (mutual_noDisc_term_ok_nil _ blk.terminator hpTerm
+          (fun t ht => by
+            cases t with
+            | Drop _ _ _ _ _ _ _ _ => simp [PolyTerminator.isPureStandard] at ht
+            | _ => (conv => lhs; whnf); try rfl)
+          (fun a => by cases a <;> (conv => lhs; whnf) <;> try rfl)
+          (fun v hv => by
+            cases v with
+            | GetDiscriminant pl pty? =>
+              cases pty? with
+              | some _ => contradiction
+              | none => (conv => lhs; whnf); try rfl
+            | _ => (conv => lhs; whnf); try rfl)
+          (fun p => by cases p <;> (conv => lhs; whnf) <;> try rfl)
+          (fun vs => by cases vs <;> (conv => lhs; whnf) <;> try rfl))
+      · have hnc : ∀ c cc a r n u, blk.terminator ≠ .Call c cc a r n u :=
+          fun c cc a r n u heq => hCall ⟨c, cc, a, r, n, u, heq⟩
+        split at hstepBlk
+        · have heq : ∃ p t c n u a s d, blk.terminator = .Drop p t c n u a s d :=
+            ⟨_, _, _, _, _, _, _, _, by assumption⟩
+          rcases heq with ⟨p, t, c, n, u, a, s, d, heq⟩
+          rw [heq] at hpTerm
+          simp [PolyTerminator.isPureStandard] at hpTerm
+        · exfalso; apply hCall; exact ⟨_, _, _, _, _, _, by assumption⟩
+        · refine finishLowerTerm _ hstepBlk (mutual_noDisc_term_ok_nil _ blk.terminator hpTerm
+            (fun t ht => by
+              cases t with
+              | Drop _ _ _ _ _ _ _ _ => simp [PolyTerminator.isPureStandard] at ht
+              | _ => (conv => lhs; whnf); try rfl)
+            (fun a => by cases a <;> (conv => lhs; whnf) <;> try rfl)
+            (fun v hv => by
+              cases v with
+              | GetDiscriminant pl pty? =>
+                cases pty? with
+                | some _ => contradiction
+                | none => (conv => lhs; whnf); try rfl
+              | _ => (conv => lhs; whnf); try rfl)
+            (fun p => by cases p <;> (conv => lhs; whnf) <;> try rfl)
+            (fun vs => by cases vs <;> (conv => lhs; whnf) <;> try rfl)))
+    resLocals.2.2 st' _ _ _ _ SpecMap.empty blocksMap _ hlocWf.2 hfit hemb hfns
     hOracle hEnvCyc hEnvNorm (promGlobalsBounded_mono hProm hlocWf.1.toRawSub) hblkFor
+  have hResOuterLoc := hblkRes.1
+  subst hResOuterLoc
   refine
     { args_eq := rfl
       ret_eq := rfl
@@ -2460,7 +3048,61 @@ theorem instantiatePolyFunction?_sound {T : Type} [Target T] {bundle : PolyBundl
         | ok rty =>
           rw [hr] at hmTy; cases hmTy
           exact ⟨rty, rfl, hget⟩
-      blocks_ok := hblkLookup }
+      blocks_ok := hblkRes.2 }
+
+inductive FunInstFull (T : Type) [Target T] (bundle : PolyBundle) (prog : Program)
+    (tbl : MonoTables) (pf : PolyFunction) (env : MonoEnv) (fn : Function) : Prop where
+  | ofFunInst : FunInst T bundle prog tbl pf env fn → FunInstFull T bundle prog tbl pf env fn
+  | extendedBody (st1 : MonoState) (localTrees : List (Nat × PointeeOnlyTree))
+      (baseLocals : SpecMap LocalName Ty) (nextLid nextBid : Nat) :
+      pf.specialOp? = none →
+      pf.promotedLocals = [] →
+      pf.constInitKind = .None →
+      pf.isPureStandard = false →
+      MonoTables.Embedded st1 prog tbl →
+      PromGlobalsBounded (bundleBasePromId bundle) st1 →
+      st1.nextPromotedGlobalId < UInt32.size →
+      fn.args = pf.args.map (fun id => ⟨mkName id⟩) →
+      fn.ret = ⟨mkName pf.ret⟩ →
+      fn.start = ⟨mkName pf.start⟩ →
+      fn.calling_convention = pf.callingConvention →
+      fn.implicit_writes = pf.implicitWrites →
+      PromPolyLocalsWf T bundle env pf baseLocals →
+      PromPolyLocalTreesWf T bundle env pf localTrees →
+      PromBlocksWf T bundle prog tbl env [] false localTrees (specUwKindOf pf.blocks) pf.blocks
+        baseLocals (1 + pf.locals.foldl (fun m p => max m p.1) (pf.args.foldl max pf.ret))
+        (1 + pf.blocks.foldl (fun m p => max m p.1) pf.start) SpecMap.empty
+        fn.locals nextLid nextBid fn.blocks →
+      FunInstFull T bundle prog tbl pf env fn
+
+theorem FunInstFull.toFunInst {T : Type} [Target T] {bundle : PolyBundle} {prog : Program}
+    {tbl : MonoTables} {pf : PolyFunction} {env : MonoEnv} {fn : Function}
+    (h : FunInstFull T bundle prog tbl pf env fn)
+    (hpure : pf.promotedLocals ≠ [] ∨ pf.constInitKind ≠ .None ∨ pf.specialOp?.isSome ∨ pf.isPureStandard = true) :
+    FunInst T bundle prog tbl pf env fn := by
+  cases h with
+  | ofFunInst hf => exact hf
+  | extendedBody _ _ _ _ _ hsop hprom hcik hnp =>
+    rcases hpure with hne | hnc | hs | hp
+    · exact absurd hprom hne
+    · exact absurd hcik hnc
+    · simp [hsop] at hs
+    · rw [hp] at hnp; cases hnp
+
+theorem FunInstFull.asStandard {T : Type} [Target T] {bundle : PolyBundle} {prog : Program}
+    {tbl : MonoTables} {pf : PolyFunction} {env : MonoEnv} {fn : Function}
+    (h : FunInstFull T bundle prog tbl pf env fn)
+    (hsop : pf.specialOp? = none) (hprom : pf.promotedLocals = [])
+    (hcik : pf.constInitKind = .None) (hpure : pf.isPureStandard = true := by rfl) :
+    StandardFunInst T bundle prog tbl pf env fn := by
+  have hf := h.toFunInst (Or.inr (Or.inr (Or.inr hpure)))
+  cases hf with
+  | standard _ _ _ hstd => exact hstd
+  | specialOp sop hs => rw [hsop] at hs; cases hs
+  | promoted hsop' hne =>
+    rcases hne with hne1 | hne2
+    · exact absurd hprom hne1
+    · exact absurd hcik hne2
 
 theorem instantiatePolyFunction?_funInst {T : Type} [Target T] {bundle : PolyBundle} {prog : Program}
     {tbl : MonoTables} {pf : PolyFunction} {env : MonoEnv}
@@ -2474,27 +3116,60 @@ theorem instantiatePolyFunction?_funInst {T : Type} [Target T] {bundle : PolyBun
     (hEnvCyc : EnvNoCycleStubs env) (hEnvNorm : EnvDynKeysNorm env)
     (hProm : PromGlobalsBounded (bundleBasePromId bundle) st)
     (h : instantiatePolyFunction? T bundle pf { funId := pf.id, env } st = .ok (fn, st')) :
-    FunInst T bundle prog tbl pf env fn := by
+    FunInstFull T bundle prog tbl pf env fn := by
   cases hsop : pf.specialOp? with
   | some sop =>
-    exact FunInst.specialOp sop hsop ⟨st, st', h, hemb⟩
+    exact .ofFunInst (FunInst.specialOp sop hsop ⟨st, st', h, hemb⟩)
   | none =>
     cases hprom : pf.promotedLocals with
     | cons _ _ =>
-      exact FunInst.promoted hsop (Or.inl (by simp [hprom])) hfunIn hOracle hEnvCyc hEnvNorm
-        ⟨st, st', false, hwf.toCachesCoherent, hProm, hfit.prom_lt, h, hemb⟩
+      exact .ofFunInst (FunInst.promoted hsop (Or.inl (by simp [hprom])) hfunIn hOracle hEnvCyc hEnvNorm
+        ⟨st, st', false, hwf.toCachesCoherent, hProm, hfit.prom_lt, h, hemb⟩)
     | nil =>
       cases hcik : pf.constInitKind with
       | None =>
-        exact FunInst.standard hsop hprom hcik
-          (instantiatePolyFunction?_sound hsop hprom hcik hlocNodup hlocLt hblkNodup hblkLt
-            hwf hfit hemb hfns hOracle hEnvCyc hEnvNorm hProm h)
+        cases hpure : pf.isPureStandard with
+        | true =>
+          exact .ofFunInst (FunInst.standard hsop hprom hcik
+            (instantiatePolyFunction?_sound hsop hprom hcik hlocNodup hlocLt hblkNodup hblkLt
+              hwf hfit hemb hfns hOracle hEnvCyc hEnvNorm hProm h hpure))
+        | false =>
+          obtain ⟨hraw, localTrees, baseLocals, nextLid, nextBid,
+              hargs, hret, hstart, hcc, hiw, hlocsWf, htreesWf, hblksWf⟩ :=
+            instantiatePolyFunction?_regularBody_blocksWf hsop hwf.toCachesCoherent hcik h hemb
+          have hblksWf' : PromBlocksWf T bundle prog tbl env [] false localTrees (specUwKindOf pf.blocks) pf.blocks
+              baseLocals (1 + pf.locals.foldl (fun m p => max m p.1) (pf.args.foldl max pf.ret))
+              (1 + pf.blocks.foldl (fun m p => max m p.1) pf.start) SpecMap.empty
+              fn.locals nextLid nextBid fn.blocks := by
+            have hb : (false || (pf.constInitKind != .None)) = false := by rw [hcik]; rfl
+            exact hb ▸ hblksWf
+          exact .extendedBody st' localTrees baseLocals nextLid nextBid hsop hprom hcik hpure
+            hemb (promGlobalsBounded_mono hProm hraw) hfit.prom_lt
+            hargs hret hstart hcc hiw hlocsWf htreesWf hblksWf'
       | ConstOrPromoted =>
-        exact FunInst.promoted hsop (Or.inr (by simp [hcik])) hfunIn hOracle hEnvCyc hEnvNorm
-          ⟨st, st', false, hwf.toCachesCoherent, hProm, hfit.prom_lt, h, hemb⟩
+        exact .ofFunInst (FunInst.promoted hsop (Or.inr (by simp [hcik])) hfunIn hOracle hEnvCyc hEnvNorm
+          ⟨st, st', false, hwf.toCachesCoherent, hProm, hfit.prom_lt, h, hemb⟩)
       | StaticInit =>
-        exact FunInst.promoted hsop (Or.inr (by simp [hcik])) hfunIn hOracle hEnvCyc hEnvNorm
-          ⟨st, st', false, hwf.toCachesCoherent, hProm, hfit.prom_lt, h, hemb⟩
+        exact .ofFunInst (FunInst.promoted hsop (Or.inr (by simp [hcik])) hfunIn hOracle hEnvCyc hEnvNorm
+          ⟨st, st', false, hwf.toCachesCoherent, hProm, hfit.prom_lt, h, hemb⟩)
+
+theorem instantiatePolyFunction?_funInst_pure {T : Type} [Target T] {bundle : PolyBundle} {prog : Program}
+    {tbl : MonoTables} {pf : PolyFunction} {env : MonoEnv}
+    {st st' : MonoState} {fn : Function}
+    (hfunIn : findFun? bundle pf.id = .ok pf)
+    (hlocNodup : (pf.locals.map Prod.fst).Nodup) (hlocLt : ∀ p ∈ pf.locals, p.1 < UInt32.size)
+    (hblkNodup : (pf.blocks.map Prod.fst).Nodup) (hblkLt : ∀ p ∈ pf.blocks, p.1 < UInt32.size)
+    (hwf : MonoState.Wf T bundle st) (hfit : MonoIdsFit st')
+    (hemb : MonoTables.Embedded st' prog tbl) (hfns : MonoTables.FnsDefined prog tbl)
+    (hOracle : OracleNoCycleStubs bundle)
+    (hEnvCyc : EnvNoCycleStubs env) (hEnvNorm : EnvDynKeysNorm env)
+    (hProm : PromGlobalsBounded (bundleBasePromId bundle) st)
+    (h : instantiatePolyFunction? T bundle pf { funId := pf.id, env } st = .ok (fn, st'))
+    (hpure : pf.isPureStandard = true := by rfl) :
+    FunInst T bundle prog tbl pf env fn :=
+  (instantiatePolyFunction?_funInst hfunIn hlocNodup hlocLt hblkNodup hblkLt
+    hwf hfit hemb hfns hOracle hEnvCyc hEnvNorm hProm h).toFunInst
+    (Or.inr (Or.inr (Or.inr hpure)))
 
 end LoweringSound
 
@@ -2989,16 +3664,19 @@ private theorem internDropShimForDestruct?_worklist_step (T : Type) [Target T] (
         rw [hmf] at h; dsimp only at h ⊢
         obtain ⟨fTys, hf1, h⟩ := except_bind_ok h
         obtain ⟨fConsts, hf2, h⟩ := except_bind_ok h
-        obtain ⟨fTrs, hf3, h⟩ := except_bind_ok h
+        obtain ⟨⟨fTrs, fTrParents⟩, hf3, h⟩ := except_bind_ok h
         rw [hf1, hf2, hf3]; dsimp only at h ⊢
         have h' := except_pure_ok_eq h; cases h'
-        let key : MonoKey := { funId := p0.2.funId, env := { tyArgs := fTys, constArgs := fConsts, traitArgs := fTrs } }
+        let key : MonoKey := {
+          funId := p0.2.funId,
+          env := { tyArgs := fTys, constArgs := fConsts, traitArgs := fTrs, traitArgParents := fTrParents }
+        }
         have hint := internInst_worklist_step st key hd
         refine ⟨WorklistStepInv.trans hint.1 ⟨fun _ h => h, fun _ h => Or.inl h⟩, ?_⟩
         rw [show (internInst (withWlHead hd st) key).1 = (internInst st key).1 by rw [hint.2]]
         rw [show (internInst (withWlHead hd st) key).2 = withWlHead hd (internInst st key).2 by rw [hint.2]]
         rfl
-    | UnknownDestruct | UnsupportedDynAssocBound _ | Builtin _ _ _ | Dyn _ _ _ _ _ _ =>
+    | UnknownDestruct | UnsupportedDynAssocBound _ | Builtin _ _ _ | Dyn _ _ _ _ _ _ _ _ _ =>
       simp only [throw, MonadExcept.throw, throwThe, MonadExceptOf.throw] at h; cases h
 
 local macro "close_vtable_shim_tail" hi:term : tactic => `(tactic| (
@@ -3189,11 +3867,14 @@ private theorem dynTrampoline_tail_wl (T : Type) [Target T] (bundle : PolyBundle
           }]
         else
           pure dynTys
+      let dynSelfTr : ResolvedTraitRef :=
+        .Dyn tid dynTys dynConsts dynAssocs dynAssocDestructs dynSuperPath
+          dynAssocArgKeys dynAssocValKeys dynNonSelfArgKey?
       let dynEnv : MonoEnv := {
         tyArgs := dynSelfTys ++ mCallTys
         constArgs := dynConsts ++ mCallConsts
-        traitArgs := [.Dyn tid dynTys dynConsts dynAssocs dynAssocDestructs dynSuperPath
-          dynAssocArgKeys dynAssocValKeys dynNonSelfArgKey?] ++ mCallTrs
+        traitArgs := mCallTrs
+        selfTraitRef? := some dynSelfTr
       }
       let argTys ← msig.inputs.mapM (resolvePolyTy? T bundle dynEnv)
       let retTy ← resolvePolyTy? T bundle dynEnv msig.output
@@ -3315,11 +3996,14 @@ private theorem dynTrampoline_tail_wl (T : Type) [Target T] (bundle : PolyBundle
           }]
         else
           pure dynTys
+      let dynSelfTr : ResolvedTraitRef :=
+        .Dyn tid dynTys dynConsts dynAssocs dynAssocDestructs dynSuperPath
+          dynAssocArgKeys dynAssocValKeys dynNonSelfArgKey?
       let dynEnv : MonoEnv := {
         tyArgs := dynSelfTys ++ mCallTys
         constArgs := dynConsts ++ mCallConsts
-        traitArgs := [.Dyn tid dynTys dynConsts dynAssocs dynAssocDestructs dynSuperPath
-          dynAssocArgKeys dynAssocValKeys dynNonSelfArgKey?] ++ mCallTrs
+        traitArgs := mCallTrs
+        selfTraitRef? := some dynSelfTr
       }
       let argTys ← msig.inputs.mapM (resolvePolyTy? T bundle dynEnv)
       let retTy ← resolvePolyTy? T bundle dynEnv msig.output
@@ -3477,9 +4161,7 @@ private theorem internDynDispatchTrampoline?_worklist_step (T : Type) [Target T]
   obtain ⟨td, htd, h1⟩ := except_bind_ok h
   rw [htd]; simp only [bind, Except.bind] at h1 ⊢
   clear h
-  cases hcond : ((td.langItem == some "Destruct" ||
-      (!td.isLocal && (td.name == "core::marker::Destruct" || td.name == "std::marker::Destruct"))) &&
-      methodId == 0)
+  cases hcond : (td.langItem == some "Destruct" && methodId == 0)
   · simp only [hcond, Bool.false_eq_true, ↓reduceIte] at h1 ⊢
     cases hvm : td.vtableMethodMap.find? (fun p => p.1 == methodId)
     · rw [hvm] at h1; simp only [throw, MonadExcept.throw, throwThe, MonadExceptOf.throw] at h1; cases h1
@@ -3714,8 +4396,8 @@ private theorem internVTable?_loop_wl (T : Type) [Target T] (bundle : PolyBundle
           | .Global gid tArgs cArgs trArgs => do
             let sTys ← tArgs.mapM (resolvePoly? T bundle vtEnv · true)
             let sConsts ← cArgs.mapM (resolveConstInt? T bundle vtEnv)
-            let sTrs ← trArgs.mapM (resolveTraitRef? T bundle vtEnv)
-            let subEnv : MonoEnv := { tyArgs := sTys, constArgs := sConsts, traitArgs := sTrs }
+            let (sTrs, sTrParents) ← resolveTraitRefsWithParents? T bundle vtEnv trArgs
+            let subEnv : MonoEnv := { tyArgs := sTys, constArgs := sConsts, traitArgs := sTrs, traitArgParents := sTrParents }
             internVTable? T bundle gid subEnv curSt fuel'
           | .TraitRef trId => do
             match ← resolveTraitRef? T bundle vtEnv trId with
@@ -3760,8 +4442,8 @@ private theorem internVTable?_loop_wl (T : Type) [Target T] (bundle : PolyBundle
           | .Global gid tArgs cArgs trArgs => do
             let sTys ← tArgs.mapM (resolvePoly? T bundle vtEnv · true)
             let sConsts ← cArgs.mapM (resolveConstInt? T bundle vtEnv)
-            let sTrs ← trArgs.mapM (resolveTraitRef? T bundle vtEnv)
-            let subEnv : MonoEnv := { tyArgs := sTys, constArgs := sConsts, traitArgs := sTrs }
+            let (sTrs, sTrParents) ← resolveTraitRefsWithParents? T bundle vtEnv trArgs
+            let subEnv : MonoEnv := { tyArgs := sTys, constArgs := sConsts, traitArgs := sTrs, traitArgParents := sTrParents }
             internVTable? T bundle gid subEnv curSt fuel'
           | .TraitRef trId => do
             match ← resolveTraitRef? T bundle vtEnv trId with
@@ -4347,15 +5029,18 @@ private theorem lowerConst?_worklist_step (T : Type) [Target T] (bundle : PolyBu
               rw [hm.2]
             · simp only [hmk, ↓reduceIte, throw, MonadExcept.throw, throwThe, MonadExceptOf.throw] at h; cases h
           · cases hgl : g.isLocal
-            · simp only [hgl, Bool.false_eq_true, ↓reduceIte] at h ⊢
-              cases hev : evalSizedTypePropInt? T g.name _ with
-              | none => rw [hev] at h; simp only [throw, MonadExcept.throw, throwThe, MonadExceptOf.throw] at h; cases h
-              | some n =>
-                rw [hev] at h; dsimp only at h ⊢
-                by_cases hbool : (expectedTy == Ty.Bool) = true <;>
-                  simp only [hbool, Bool.false_eq_true, ↓reduceIte] at h ⊢ <;>
-                  (cases h; exact ⟨WorklistStepInv.refl st, rfl⟩)
-            · simp only [hgl, ↓reduceIte] at h
+            · cases hprop : g.isStdSizedTypeProp
+              · simp only [hgl, hprop, Bool.false_or, Bool.not_false, ↓reduceIte] at h ⊢
+                simp only [throw, MonadExcept.throw, throwThe, MonadExceptOf.throw] at h; cases h
+              · simp only [hgl, hprop, Bool.false_or, Bool.not_true, Bool.false_eq_true, ↓reduceIte] at h ⊢
+                cases hev : evalSizedTypePropInt? T g.name _ expectedTy with
+                | none => rw [hev] at h; simp only [throw, MonadExcept.throw, throwThe, MonadExceptOf.throw] at h; cases h
+                | some n =>
+                  rw [hev] at h; dsimp only at h ⊢
+                  by_cases hbool : (expectedTy == Ty.Bool) = true <;>
+                    simp only [hbool, Bool.false_eq_true, ↓reduceIte] at h ⊢ <;>
+                    (cases h; exact ⟨WorklistStepInv.refl st, rfl⟩)
+            · simp only [hgl, Bool.true_or, ↓reduceIte] at h ⊢
               simp only [throw, MonadExcept.throw, throwThe, MonadExceptOf.throw] at h; cases h
     | _ => simp only [throw, MonadExcept.throw, throwThe, MonadExceptOf.throw] at h; cases h
 
@@ -4774,31 +5459,81 @@ private theorem lowerArgsAndRet?_worklist_step (T : Type) [Target T] (bundle : P
   dsimp only [bind, Except.bind]
   rw [hpW.2]; rfl
 
-private theorem call_mono_wl (T : Type) [Target T] (bundle : PolyBundle) (env : MonoEnv)
-    (args : List PolyArgumentExpr) (ret : PolyPlaceExpr)
-    (promotedSubs : List (Nat × GlobalName × Ty)) (noRetagLocals : Std.HashSet Nat)
-    (localTrees : List (Nat × PointeeOnlyTree))
-    (hd : MonoKey × FnName) (st st2 : MonoState) (effKey : MonoKey)
-    (cc : CallingConvention) (nextOpt unwindOpt : Option Nat)
-    (mArgs : List ArgumentExpr) (mRet : PlaceExpr)
-    (hl : lowerArgsAndRet? T bundle env args ret (internInst st effKey).2 promotedSubs noRetagLocals localTrees =
-      .ok (mArgs, mRet, st2)) :
-    WorklistStepInv st st2 ∧
-    (do
-      let res ← lowerArgsAndRet? T bundle env args ret
-        (internInst (withWlHead hd st) effKey).2 promotedSubs noRetagLocals localTrees
-      pure (Terminator.Call (.Constant (.FnPointer (internInst (withWlHead hd st) effKey).1) (.Ptr .FnPtr))
-        cc res.1 res.2.1 (nextOpt.map fun b => ⟨mkName b⟩) (unwindOpt.map fun b => ⟨mkName b⟩), res.2.2)) =
-    .ok (Terminator.Call (.Constant (.FnPointer (internInst st effKey).1) (.Ptr .FnPtr))
-      cc mArgs mRet (nextOpt.map fun b => ⟨mkName b⟩) (unwindOpt.map fun b => ⟨mkName b⟩), withWlHead hd st2) := by
-  have hi := internInst_worklist_step st effKey hd
-  have hlW := lowerArgsAndRet?_worklist_step T bundle env args ret (internInst st effKey).2 st2 mArgs mRet
-    promotedSubs noRetagLocals localTrees hd hl
-  refine ⟨WorklistStepInv.trans hi.1 hlW.1, ?_⟩
-  rw [show (internInst (withWlHead hd st) effKey).1 = (internInst st effKey).1 by rw [hi.2]]
-  rw [show (internInst (withWlHead hd st) effKey).2 = withWlHead hd (internInst st effKey).2 by rw [hi.2]]
-  dsimp only [bind, Except.bind]
-  rw [hlW.2]; rfl
+private theorem lowerResolvedCall?_worklist_step (T : Type) [Target T] (bundle : PolyBundle)
+    (resolvedCallee : ResolvedCallee) (cc : CallingConvention)
+    (mArgs0 : List ArgumentExpr) (mRet : PlaceExpr)
+    (nextOpt unwindOpt : Option BbName) (st st' : MonoState) (mt : Terminator)
+    (inStaticInit : Bool) (calleeCyclicArgs cyclicGids : List Nat) {cyclicGraph?}
+    (hd : MonoKey × FnName)
+    (h : lowerResolvedCall? T bundle resolvedCallee cc mArgs0 mRet nextOpt unwindOpt st
+      inStaticInit calleeCyclicArgs cyclicGids cyclicGraph? = .ok (mt, st')) :
+    WorklistStepInv st st' ∧
+    lowerResolvedCall? T bundle resolvedCallee cc mArgs0 mRet nextOpt unwindOpt (withWlHead hd st)
+      inStaticInit calleeCyclicArgs cyclicGids cyclicGraph? = .ok (mt, withWlHead hd st') := by
+  cases resolvedCallee with
+  | noopDestruct =>
+    unfold lowerResolvedCall? at h ⊢; dsimp only at h ⊢
+    cases nextOpt <;> (cases h; exact ⟨WorklistStepInv.refl st, rfl⟩)
+  | mono key =>
+    unfold lowerResolvedCall? at h ⊢
+    simp only [pure, Except.pure] at h ⊢
+    cases h
+    refine ⟨(internInst_worklist_step st _ hd).1, ?_⟩
+    rw [(internInst_worklist_step st _ hd).2]
+  | dynDispatch tid dynTys dynConsts methodId mCallTys mCallConsts mCallTrs
+      dynAssocs dynAssocDestructs dynSuperPath dynAssocArgKeys dynAssocValKeys dynNonSelfArgKey? =>
+    unfold lowerResolvedCall? at h ⊢; dsimp only at h ⊢
+    obtain ⟨⟨calleeName, byValRawRecvTy?, st1⟩, hdyn, h⟩ := except_bind_ok h
+    have hdW := internDynDispatchTrampoline?_worklist_step T bundle tid dynTys dynConsts methodId
+      mCallTys mCallConsts mCallTrs dynAssocs dynAssocDestructs dynSuperPath
+      dynAssocArgKeys dynAssocValKeys dynNonSelfArgKey? st st1 calleeName byValRawRecvTy? hd hdyn
+    rw [hdW.2]; dsimp only [bind, Except.bind]
+    cases byValRawRecvTy? with
+    | none =>
+      dsimp only [bind, Except.bind, pure, Except.pure] at h ⊢
+      have h' := except_pure_ok_eq h; cases h'
+      exact ⟨hdW.1, rfl⟩
+    | some rawRecvTy =>
+      cases mArgs0 with
+      | nil =>
+        simp only [throw, MonadExcept.throw, throwThe, MonadExceptOf.throw] at h
+        cases h
+      | cons a rest =>
+        cases a with
+        | ByValue _ =>
+          simp only [throw, MonadExcept.throw, throwThe, MonadExceptOf.throw] at h
+          cases h
+        | InPlace recvPlace =>
+          dsimp only [bind, Except.bind, pure, Except.pure] at h ⊢
+          have h' := except_pure_ok_eq h; cases h'
+          exact ⟨hdW.1, rfl⟩
+  | builtinCopyClone isCloneFrom rSelf =>
+    unfold lowerResolvedCall? at h ⊢; dsimp only at h ⊢
+    cases h
+    have hbW := internBuiltinCopyClone?_worklist_step isCloneFrom rSelf st hd
+    refine ⟨hbW.1, ?_⟩
+    rw [show (internBuiltinCopyClone? isCloneFrom rSelf (withWlHead hd st)).1 =
+      (internBuiltinCopyClone? isCloneFrom rSelf st).1 by rw [hbW.2]]
+    rw [show (internBuiltinCopyClone? isCloneFrom rSelf (withWlHead hd st)).2 =
+      withWlHead hd (internBuiltinCopyClone? isCloneFrom rSelf st).2 by rw [hbW.2]]
+    rfl
+  | staticGlobalGetter gid gTy =>
+    unfold lowerResolvedCall? at h ⊢; dsimp only at h ⊢
+    cases h
+    have hsW := internStaticGlobalGetter?_worklist_step gid gTy st hd
+    refine ⟨hsW.1, ?_⟩
+    rw [show (internStaticGlobalGetter? gid gTy (withWlHead hd st)).1 =
+      (internStaticGlobalGetter? gid gTy st).1 by rw [hsW.2]]
+    rw [show (internStaticGlobalGetter? gid gTy (withWlHead hd st)).2 =
+      withWlHead hd (internStaticGlobalGetter? gid gTy st).2 by rw [hsW.2]]
+    rfl
+  | staticInitAddr gid =>
+    unfold lowerResolvedCall? at h ⊢; dsimp only at h ⊢
+    obtain ⟨⟨calleeName, st1⟩, hi, h⟩ := except_bind_ok h
+    have h' := except_pure_ok_eq h; cases h'
+    have hiW := internStaticInitAddr?_worklist_step T bundle gid inStaticInit st st1 calleeName hd hi
+    refine ⟨hiW.1, ?_⟩
+    rw [hiW.2]; rfl
 
 private theorem lowerTerm?_worklist_step (T : Type) [Target T] (bundle : PolyBundle) (env : MonoEnv)
     (term : PolyTerminator) (st st' : MonoState) (mt : Terminator)
@@ -4813,6 +5548,8 @@ private theorem lowerTerm?_worklist_step (T : Type) [Target T] (bundle : PolyBun
   cases term with
   | Goto _ | Unreachable | Return | StopUnwind _ | ResumeUnwind =>
     unfold lowerTerm? at h ⊢; cases h; exact ⟨WorklistStepInv.refl st, rfl⟩
+  | Drop _ _ _ _ _ _ _ _ =>
+    unfold lowerTerm? at h; cases h
   | Switch val _ _ =>
     unfold lowerTerm? at h ⊢; dsimp only at h ⊢
     obtain ⟨⟨mVal, st1⟩, hl, h⟩ := except_bind_ok h
@@ -4832,86 +5569,26 @@ private theorem lowerTerm?_worklist_step (T : Type) [Target T] (bundle : PolyBun
     refine ⟨WorklistStepInv.trans hw1.1 hw2.1, ?_⟩
     rw [hw1.2]; dsimp only [bind, Except.bind]
     rw [hw2.2]; rfl
-  | Call callee _ args ret nextOpt _ =>
+  | Call callee cc args ret nextOpt unwindOpt =>
     unfold lowerTerm? at h ⊢; dsimp only at h ⊢
     obtain ⟨rc, hrc, h⟩ := except_bind_ok h
     rw [hrc]; simp only [bind, Except.bind] at h ⊢
     cases rc with
     | noopDestruct =>
       cases nextOpt <;> (cases h; exact ⟨WorklistStepInv.refl st, rfl⟩)
-    | mono key =>
-      dsimp only at h ⊢
-      obtain ⟨⟨mArgs, mRet, st2⟩, hl, h⟩ := except_bind_ok h
-      have h' := except_pure_ok_eq h; cases h'
-      exact call_mono_wl T bundle env args ret promotedSubs noRetagLocals localTrees hd st st2 _ _ _ _ mArgs mRet hl
-    | dynDispatch tid dynTys dynConsts methodId mCallTys mCallConsts mCallTrs
-        dynAssocs dynAssocDestructs dynSuperPath dynAssocArgKeys dynAssocValKeys dynNonSelfArgKey? =>
-      dsimp only at h ⊢
-      obtain ⟨⟨calleeName, byValRawRecvTy?, st1⟩, hdyn, h⟩ := except_bind_ok h
-      obtain ⟨⟨mArgs0, mRet, st2⟩, hl, h⟩ := except_bind_ok h
-      have hdW := internDynDispatchTrampoline?_worklist_step T bundle tid dynTys dynConsts methodId
-        mCallTys mCallConsts mCallTrs dynAssocs dynAssocDestructs dynSuperPath
-        dynAssocArgKeys dynAssocValKeys dynNonSelfArgKey? st st1 calleeName byValRawRecvTy? hd hdyn
-      have hlW := lowerArgsAndRet?_worklist_step T bundle env args ret st1 st2 mArgs0 mRet
-        promotedSubs noRetagLocals localTrees hd hl
-      rw [hdW.2]; dsimp only [bind, Except.bind]
-      rw [hlW.2]; dsimp only [bind, Except.bind]
-      cases byValRawRecvTy? with
-      | none =>
-        dsimp only [bind, Except.bind, pure, Except.pure] at h ⊢
-        have h' := except_pure_ok_eq h; cases h'
-        exact ⟨WorklistStepInv.trans hdW.1 hlW.1, rfl⟩
-      | some rawRecvTy =>
-        cases mArgs0 with
-        | nil =>
-          simp only [throw, MonadExcept.throw, throwThe, MonadExceptOf.throw] at h
-          cases h
-        | cons a rest =>
-          cases a with
-          | ByValue _ =>
-            simp only [throw, MonadExcept.throw, throwThe, MonadExceptOf.throw] at h
-            cases h
-          | InPlace recvPlace =>
-            dsimp only [bind, Except.bind, pure, Except.pure] at h ⊢
-            have h' := except_pure_ok_eq h; cases h'
-            exact ⟨WorklistStepInv.trans hdW.1 hlW.1, rfl⟩
-    | builtinCopyClone isCloneFrom rSelf =>
-      dsimp only at h ⊢
-      obtain ⟨⟨mArgs, mRet, st2⟩, hl, h⟩ := except_bind_ok h
-      have h' := except_pure_ok_eq h; cases h'
-      have hbW := internBuiltinCopyClone?_worklist_step isCloneFrom rSelf st hd
-      have hlW := lowerArgsAndRet?_worklist_step T bundle env args ret
-        (internBuiltinCopyClone? isCloneFrom rSelf st).2 st2 mArgs mRet promotedSubs noRetagLocals localTrees hd hl
-      refine ⟨WorklistStepInv.trans hbW.1 hlW.1, ?_⟩
-      rw [show (internBuiltinCopyClone? isCloneFrom rSelf (withWlHead hd st)).1 =
-        (internBuiltinCopyClone? isCloneFrom rSelf st).1 by rw [hbW.2]]
-      rw [show (internBuiltinCopyClone? isCloneFrom rSelf (withWlHead hd st)).2 =
-        withWlHead hd (internBuiltinCopyClone? isCloneFrom rSelf st).2 by rw [hbW.2]]
-      dsimp only
-      rw [hlW.2]; rfl
-    | staticGlobalGetter gid gTy =>
-      dsimp only at h ⊢
-      obtain ⟨⟨mArgs, mRet, st2⟩, hl, h⟩ := except_bind_ok h
-      have h' := except_pure_ok_eq h; cases h'
-      have hsW := internStaticGlobalGetter?_worklist_step gid gTy st hd
-      have hlW := lowerArgsAndRet?_worklist_step T bundle env args ret (internStaticGlobalGetter? gid gTy st).2 st2
-        mArgs mRet promotedSubs noRetagLocals localTrees hd hl
-      refine ⟨WorklistStepInv.trans hsW.1 hlW.1, ?_⟩
-      rw [show (internStaticGlobalGetter? gid gTy (withWlHead hd st)).1 = (internStaticGlobalGetter? gid gTy st).1 by rw [hsW.2]]
-      rw [show (internStaticGlobalGetter? gid gTy (withWlHead hd st)).2 = withWlHead hd (internStaticGlobalGetter? gid gTy st).2 by rw [hsW.2]]
-      dsimp only
-      rw [hlW.2]; rfl
-    | staticInitAddr gid =>
-      dsimp only at h ⊢
-      obtain ⟨⟨calleeName, st1⟩, hi, h⟩ := except_bind_ok h
-      obtain ⟨⟨mArgs, mRet, st2⟩, hl, h⟩ := except_bind_ok h
-      have h' := except_pure_ok_eq h; cases h'
-      have hiW := internStaticInitAddr?_worklist_step T bundle gid inStaticInit st st1 calleeName hd hi
-      have hlW := lowerArgsAndRet?_worklist_step T bundle env args ret st1 st2 mArgs mRet
-        promotedSubs noRetagLocals localTrees hd hl
-      refine ⟨WorklistStepInv.trans hiW.1 hlW.1, ?_⟩
-      rw [hiW.2]; dsimp only [bind, Except.bind]
-      rw [hlW.2]; rfl
+    | mono _ | dynDispatch _ _ _ _ _ _ _ _ _ _ _ _ _ | builtinCopyClone _ _
+    | staticGlobalGetter _ _ | staticInitAddr _ =>
+      all_goals
+        (dsimp only at h ⊢
+         obtain ⟨⟨mArgs0, mRet, st1⟩, hl, h⟩ := except_bind_ok h
+         have hlW := lowerArgsAndRet?_worklist_step T bundle env args ret st st1 mArgs0 mRet
+           promotedSubs noRetagLocals localTrees hd hl
+         have hrcW := lowerResolvedCall?_worklist_step T bundle _ cc mArgs0 mRet
+           (nextOpt.map (fun b => ⟨mkName b⟩)) (unwindOpt.map (fun b => ⟨mkName b⟩))
+           st1 st' mt inStaticInit _ cyclicGids (cyclicGraph? := cyclicGraph?) hd h
+         refine ⟨WorklistStepInv.trans hlW.1 hrcW.1, ?_⟩
+         rw [hlW.2]; dsimp only [bind, Except.bind]
+         exact hrcW.2)
   | CallIndirect fnVal _ args ret _ _ =>
     unfold lowerTerm? at h ⊢; dsimp only at h ⊢
     obtain ⟨⟨mFnVal, st1⟩, hl1, h⟩ := except_bind_ok h
@@ -5544,6 +6221,9 @@ private theorem specialOp_cxchg_wl (T : Type) [Target T]
         · simp only [throw, MonadExcept.throw, throwThe, MonadExceptOf.throw] at h; cases h
       · simp only [throw, MonadExcept.throw, throwThe, MonadExceptOf.throw] at h; cases h)
 
+private theorem ite_true_eq_true {α : Type} {a b : α} :
+    (if (true = true) then a else b) = a := by simp
+
 private theorem ite_false_eq_true {α : Type} {a b : α} :
     (if (false = true) then a else b) = b := by
   simp
@@ -5714,82 +6394,2183 @@ private theorem if_bool_cases {α : Type} {c : Bool} {a b : Except String α} {r
   · exact Or.inr ⟨rfl, h⟩
   · exact Or.inl ⟨rfl, h⟩
 
-local macro "close_poly_fn_blk_wl" T:term "," bundle:term "," pfun:term "," localsMap:term "," key:term "," cur0:term "," psub:term "," eff:term "," nr:term "," cgids:term "," ltrees:term "," hd:ident "," h:ident : tactic => `(tactic| (
-  try dsimp only at $h ⊢
-  obtain ⟨resOuter, hforOuter, hret⟩ := except_bind_ok $h
-  have hforW := list_forIn_worklist_step _ _ $hd (fun x _ s b stp hstp => by
+private def forInStepWlGoal {Q : Type} (getSt : Q → MonoState) (withHead : Q → Q)
+    (s0 : MonoState) (res : Except String (ForInStep Q)) (stp : ForInStep Q) : Prop :=
+  match stp with
+  | .done q' => WorklistStepInv s0 (getSt q') ∧ res = .ok (.done (withHead q'))
+  | .yield q' => WorklistStepInv s0 (getSt q') ∧ res = .ok (.yield (withHead q'))
+
+private theorem list_forIn_wl_gen {α σ : Type} (xs : List α)
+    (getSt : σ → MonoState) (withHead : σ → σ)
+    (step : α → σ → Except String (ForInStep σ))
+    (hStep : ∀ a ∈ xs, ∀ q stp, step a q = .ok stp →
+      forInStepWlGoal getSt withHead (getSt q) (step a (withHead q)) stp)
+    (q0 qFinal : σ)
+    (hRun : ForIn.forIn xs q0 step = .ok qFinal) :
+    WorklistStepInv (getSt q0) (getSt qFinal) ∧
+    ForIn.forIn xs (withHead q0) step = .ok (withHead qFinal) := by
+  induction xs generalizing q0 with
+  | nil =>
+    simp only [List.forIn_nil, pure, Except.pure, Except.ok.injEq] at hRun ⊢
+    subst hRun
+    exact ⟨WorklistStepInv.refl _, rfl⟩
+  | cons x rest ih =>
+    rw [List.forIn_cons] at hRun ⊢
+    obtain ⟨stp, hstp, hrest⟩ := except_bind_ok hRun
+    have hxs := hStep x (List.mem_cons_self ..) q0 stp hstp
+    cases stp with
+    | done q1 =>
+      dsimp only [forInStepWlGoal] at hxs
+      rcases hxs with ⟨hinv, hw⟩
+      rw [hw]
+      simp only [bind, Except.bind, pure, Except.pure, Except.ok.injEq] at hrest ⊢
+      subst hrest
+      exact ⟨hinv, rfl⟩
+    | yield q1 =>
+      dsimp only [forInStepWlGoal] at hxs
+      rcases hxs with ⟨hinv, hw⟩
+      rw [hw]
+      simp only [bind, Except.bind]
+      rcases ih (fun a ha => hStep a (List.mem_cons_of_mem _ ha)) q1 hrest with ⟨hinv2, hw2⟩
+      exact ⟨WorklistStepInv.trans hinv hinv2, hw2⟩
+
+private theorem disc_places_wl (T : Type) [Target T] (bundle : PolyBundle) (env : MonoEnv)
+    (promotedSubs : List (Nat × GlobalName × Ty)) (noRetagLocals : Std.HashSet Nat)
+    (localTrees : List (Nat × PointeeOnlyTree)) (discPlaces : List PolyPlaceExpr)
+    (st0 st1 : MonoState) (mStmts0 mStmts1 : List Statement) (hd : MonoKey × FnName)
+    (h : ForIn.forIn discPlaces (st0, mStmts0) (fun dp __s => do
+      let (mDp, stD) ← lowerPlace? T bundle env dp __s.1 promotedSubs noRetagLocals localTrees
+      return ForInStep.yield (stD, __s.2 ++ [Statement.PlaceMention mDp])) = .ok (st1, mStmts1)) :
+    WorklistStepInv st0 st1 ∧
+    ForIn.forIn discPlaces (withWlHead hd st0, mStmts0) (fun dp __s => do
+      let (mDp, stD) ← lowerPlace? T bundle env dp __s.1 promotedSubs noRetagLocals localTrees
+      return ForInStep.yield (stD, __s.2 ++ [Statement.PlaceMention mDp])) = .ok (withWlHead hd st1, mStmts1) :=
+  list_forIn_worklist_step discPlaces _ hd (fun dp _ q _ stp hstp => by
+    dsimp only at hstp ⊢
+    obtain ⟨⟨mDp, stD⟩, hlp, hfin⟩ := except_bind_ok hstp
+    cases except_pure_ok_eq hfin
+    have hlpW := lowerPlace?_worklist_step T bundle env dp q stD mDp promotedSubs noRetagLocals localTrees hd hlp
+    refine ⟨hlpW.1, ?_⟩
+    rw [hlpW.2]; rfl) st0 st1 mStmts0 mStmts1 h
+
+private theorem except_ok_bind_eq {α β : Type} (x : α) (f : α → Except String β) :
+    (Except.bind (Except.ok x) f) = f x := rfl
+
+private theorem bind_except_ok_eq {α β : Type} (x : α) (f : α → Except String β) :
+    (Except.ok x >>= f) = f x := rfl
+
+private theorem disc_places_bind_wl {R : Type} (T : Type) [Target T] (bundle : PolyBundle)
+    (env : MonoEnv) (psub : List (Nat × GlobalName × Ty)) (nr : Std.HashSet Nat)
+    (ltrees : List (Nat × PointeeOnlyTree)) (hd : MonoKey × FnName)
+    (col : Except String (List PolyPlaceExpr)) (st0 sOut : MonoState) (m0 : List Statement)
+    (k1 k2 : MonoState × List Statement → Except String R) (out1 out2 : R)
+    (h : (do
+      let discPlaces ← col
+      let resDp ← ForIn.forIn discPlaces (st0, m0) (fun dp __s => do
+        let (mDp, stD) ← lowerPlace? T bundle env dp __s.1 psub nr ltrees
+        return ForInStep.yield (stD, __s.2 ++ [Statement.PlaceMention mDp]))
+      k1 resDp) = .ok out1)
+    (hk : ∀ resDp, WorklistStepInv st0 resDp.1 → k1 resDp = .ok out1 →
+      WorklistStepInv resDp.1 sOut ∧ k2 (withWlHead hd resDp.1, resDp.2) = .ok out2) :
+    WorklistStepInv st0 sOut ∧
+    (do
+      let discPlaces ← col
+      let resDp ← ForIn.forIn discPlaces (withWlHead hd st0, m0) (fun dp __s => do
+        let (mDp, stD) ← lowerPlace? T bundle env dp __s.1 psub nr ltrees
+        return ForInStep.yield (stD, __s.2 ++ [Statement.PlaceMention mDp]))
+      k2 resDp) = .ok out2 := by
+  obtain ⟨discPlaces, hdisc, h⟩ := except_bind_ok h
+  rw [hdisc]; first | rw [except_ok_bind_eq] | rw [bind_except_ok_eq]
+  obtain ⟨resDp, hforDp, h⟩ := except_bind_ok h
+  have hDpW := disc_places_wl T bundle env psub nr ltrees discPlaces st0 resDp.1 m0 resDp.2 hd hforDp
+  rw [hDpW.2]; first | rw [except_ok_bind_eq] | rw [bind_except_ok_eq]
+  obtain ⟨hkW, hkEq⟩ := hk resDp hDpW.1 h
+  exact ⟨WorklistStepInv.trans hDpW.1 hkW, hkEq⟩
+
+private theorem match_stp_and_imp {Q : Type} {getSt : Q → MonoState} {withHead : Q → Q}
+    {s0 s1 : MonoState} {res : Except String (ForInStep Q)} {stp : ForInStep Q}
+    (hs : WorklistStepInv s0 s1)
+    (h : forInStepWlGoal getSt withHead s1 res stp) :
+    forInStepWlGoal getSt withHead s0 res stp := by
+  cases stp <;> exact ⟨WorklistStepInv.trans hs h.1, h.2⟩
+
+private theorem disc_places_bind_stp_wl {Q : Type} (T : Type) [Target T] (bundle : PolyBundle)
+    (env : MonoEnv) (psub : List (Nat × GlobalName × Ty)) (nr : Std.HashSet Nat)
+    (ltrees : List (Nat × PointeeOnlyTree)) (hd : MonoKey × FnName)
+    (getSt : Q → MonoState) (withHead : Q → Q) (stp : ForInStep Q)
+    (col : Except String (List PolyPlaceExpr)) (st0 : MonoState) (m0 : List Statement)
+    (k1 k2 : MonoState × List Statement → Except String (ForInStep Q))
+    (h : (do
+      let discPlaces ← col
+      let resDp ← ForIn.forIn discPlaces (st0, m0) (fun dp __s => do
+        let (mDp, stD) ← lowerPlace? T bundle env dp __s.1 psub nr ltrees
+        return ForInStep.yield (stD, __s.2 ++ [Statement.PlaceMention mDp]))
+      k1 resDp) = .ok stp)
+    (hk : ∀ resDp, WorklistStepInv st0 resDp.1 → k1 resDp = .ok stp →
+      forInStepWlGoal getSt withHead resDp.1 (k2 (withWlHead hd resDp.1, resDp.2)) stp) :
+    forInStepWlGoal getSt withHead st0 (do
+      let discPlaces ← col
+      let resDp ← ForIn.forIn discPlaces (withWlHead hd st0, m0) (fun dp __s => do
+        let (mDp, stD) ← lowerPlace? T bundle env dp __s.1 psub nr ltrees
+        return ForInStep.yield (stD, __s.2 ++ [Statement.PlaceMention mDp]))
+      k2 resDp) stp := by
+  cases stp with
+  | done q' => exact disc_places_bind_wl T bundle env psub nr ltrees hd col st0 (getSt q') m0 k1 k2 (.done q') (.done (withHead q')) h hk
+  | yield q' => exact disc_places_bind_wl T bundle env psub nr ltrees hd col st0 (getSt q') m0 k1 k2 (.yield q') (.yield (withHead q')) h hk
+
+private theorem destruct_fun_match_stp_wl {α Q : Type}
+    (getSt : Q → MonoState) (withHead : Q → Q) (stp : ForInStep Q) (s0 : MonoState)
+    (res : Except String (Option α)) (cond : α → Bool)
+    (kE1 kL1 kE2 kL2 : Except String (ForInStep Q))
+    (h : (match res with | .ok (some dRef) => if cond dRef then kE1 else kL1 | _ => kL1) = .ok stp)
+    (hElide : kE1 = .ok stp → forInStepWlGoal getSt withHead s0 kE2 stp)
+    (hLower : kL1 = .ok stp → forInStepWlGoal getSt withHead s0 kL2 stp) :
+    forInStepWlGoal getSt withHead s0
+      (match res with | .ok (some dRef) => if cond dRef then kE2 else kL2 | _ => kL2) stp := by
+  cases stp <;> (
+    dsimp only [forInStepWlGoal] at hElide hLower ⊢
+    cases res with
+    | error _ => exact hLower h
+    | ok opt => cases opt with
+      | none => exact hLower h
+      | some dRef =>
+        cases hcd : cond dRef <;> simp only [hcd, Bool.false_eq_true, ↓reduceIte] at h ⊢
+        · exact hLower h
+        · exact hElide h)
+
+private theorem option_eq_none_or_some {α : Type} (o : Option α) :
+    o = none ∨ ∃ a, o = some a := by
+  cases o with
+  | none => exact Or.inl rfl
+  | some a => exact Or.inr ⟨a, rfl⟩
+
+local macro "close_drop_uw_call_wl" T:term "," bundle:term "," rc:term "," eff:term "," cgids:term "," stPrev:term "," hPlW:ident "," hd:ident "," unwindBlock:term "," hterm:ident : tactic => `(tactic| (
+  have hterm_uw := $hterm
+  rcases option_eq_none_or_some $unwindBlock with huw | ⟨_u, hu⟩
+  · try rw [huw] at hterm_uw
+    try rw [huw]
+    try dsimp only at hterm_uw ⊢
+    try simp only [pure, Except.pure] at hterm_uw ⊢
+    try rw [except_pure_bind_eq] at hterm_uw ⊢
+    obtain ⟨⟨dropTerm, st2⟩, hrc2, htmp⟩ := except_bind_ok hterm_uw
+    have hrcW := lowerResolvedCall?_worklist_step $T $bundle $rc CallingConvention.Rust _ _ _ _ $stPrev st2 dropTerm $eff _ $cgids (cyclicGraph? := _) $hd hrc2
+    rw [hrcW.2]
+    try dsimp only
+    try (first | rw [except_ok_bind_eq] | rw [bind_except_ok_eq])
+    try simp only [pure, Except.pure] at htmp ⊢
+    try rw [except_pure_bind_eq] at htmp ⊢
+    cases except_pure_ok_eq htmp
+    dsimp only [forInStepWlGoal]
+    exact ⟨WorklistStepInv.trans $hPlW hrcW.1, rfl⟩
+  · try rw [hu] at hterm_uw
+    try rw [hu]
+    try dsimp only at hterm_uw ⊢
+    try simp only [pure, Except.pure] at hterm_uw ⊢
+    try rw [except_pure_bind_eq] at hterm_uw ⊢
+    obtain ⟨⟨dropTerm, st2⟩, hrc2, htmp⟩ := except_bind_ok hterm_uw
+    have hrcW := lowerResolvedCall?_worklist_step $T $bundle $rc CallingConvention.Rust _ _ _ _ $stPrev st2 dropTerm $eff _ $cgids (cyclicGraph? := _) $hd hrc2
+    rw [hrcW.2]
+    try dsimp only
+    try (first | rw [except_ok_bind_eq] | rw [bind_except_ok_eq])
+    try simp only [pure, Except.pure] at htmp ⊢
+    try rw [except_pure_bind_eq] at htmp ⊢
+    cases except_pure_ok_eq htmp
+    dsimp only [forInStepWlGoal]
+    exact ⟨WorklistStepInv.trans $hPlW hrcW.1, rfl⟩))
+
+local macro "close_drop_no_stage_wl" T:term "," bundle:term "," key:term "," place:term "," rc:term "," psub:term "," eff:term "," nr:term "," cgids:term "," ltrees:term "," hInW:ident "," hd:ident "," stp:ident "," unwindBlock:term "," hterm:ident : tactic => `(tactic| (
+  refine match_stp_and_imp $hInW.1 ?_
+  apply disc_places_bind_stp_wl $T $bundle ($key).env $psub $nr $ltrees $hd (fun q => q.2.1) (fun q => (q.1, withWlHead $hd q.2.1, q.2.2)) $stp (h := $hterm)
+  intro resDp hDpW hterm0
+  obtain ⟨mk, hmk, hterm1⟩ := except_bind_ok hterm0
+  rw [hmk]
+  try dsimp only [bind, Except.bind] at hterm1 ⊢
+  try (first | rw [except_ok_bind_eq] | rw [bind_except_ok_eq])
+  obtain ⟨⟨mPlace, poTree, st1⟩, hlc, hterm2⟩ := except_bind_ok hterm1
+  have hlcW := lowerPlaceCore?_worklist_step $T $bundle ($key).env $place resDp.1 st1 mPlace poTree $psub $nr true $ltrees $hd hlc
+  rw [hlcW.2]
+  try dsimp only
+  try (first | rw [except_ok_bind_eq] | rw [bind_except_ok_eq])
+  have hlcW1 := hlcW.1
+  close_drop_uw_call_wl $T, $bundle, $rc, $eff, $cgids, st1, hlcW1, $hd, $unwindBlock, hterm2))
+
+local macro "close_call_elide_p_wl" T:term "," bundle:term "," key:term "," p:term "," psub:term "," nr:term "," ltrees:term "," hInW:ident "," hd:ident "," stp:ident "," hterm:ident : tactic => `(tactic| (
+  try dsimp only [pure, Except.pure, bind, Except.bind] at $hterm ⊢
+  refine match_stp_and_imp $hInW.1 ?_
+  apply disc_places_bind_stp_wl $T $bundle ($key).env $psub $nr $ltrees $hd (fun q => q.2.1) (fun q => (q.1, withWlHead $hd q.2.1, q.2.2)) $stp (h := $hterm)
+  intro resDp hDpW hterm0
+  obtain ⟨⟨mP, poTree, st1⟩, hlc, hterm1⟩ := except_bind_ok hterm0
+  have hlcW := lowerPlaceCore?_worklist_step $T $bundle ($key).env $p resDp.1 st1 mP poTree $psub $nr true $ltrees $hd hlc
+  rw [hlcW.2]
+  try dsimp only [pure, Except.pure]
+  try (first | rw [except_ok_bind_eq] | rw [bind_except_ok_eq])
+  try simp only [pure, Except.pure] at hterm1 ⊢
+  try rw [except_pure_bind_eq] at hterm1 ⊢
+  cases except_pure_ok_eq hterm1
+  dsimp only [forInStepWlGoal]
+  exact ⟨hlcW.1, rfl⟩))
+
+private theorem close_call_lowerTerm_thm {Q : Type} (T : Type) [Target T] (bundle : PolyBundle)
+    (env : MonoEnv) (t : PolyTerminator)
+    (psub : List (Nat × GlobalName × Ty)) (eff : Bool) (nr : Std.HashSet Nat)
+    (cgids : List Nat) (cyclicGraph? : Option StaticDepGraph)
+    (ltrees : List (Nat × PointeeOnlyTree)) (hd : MonoKey × FnName)
+    (getSt : Q → MonoState) (withHead : Q → Q) (stp : ForInStep Q)
+    (sOuter sIn : MonoState) (m0 : List Statement)
+    (mkQ : List Statement → Terminator → MonoState → Q)
+    (col : Except String (List PolyPlaceExpr))
+    (hInW : WorklistStepInv sOuter sIn)
+    (hMk : ∀ stmts mt st'', getSt (mkQ stmts mt st'') = st'' ∧ withHead (mkQ stmts mt st'') = mkQ stmts mt (withWlHead hd st'')) :
+    (do
+      let discPlaces ← col
+      let resDp ← ForIn.forIn discPlaces (sIn, m0) (fun dp __s => do
+        let (mDp, stD) ← lowerPlace? T bundle env dp __s.1 psub nr ltrees
+        return ForInStep.yield (stD, __s.2 ++ [Statement.PlaceMention mDp]))
+      let (mt, st'') ← lowerTerm? T bundle env t resDp.1 psub eff nr cgids cyclicGraph? ltrees
+      return ForInStep.yield (mkQ resDp.2 mt st'')) = .ok stp →
+    forInStepWlGoal getSt withHead sOuter (do
+      let discPlaces ← col
+      let resDp ← ForIn.forIn discPlaces (withWlHead hd sIn, m0) (fun dp __s => do
+        let (mDp, stD) ← lowerPlace? T bundle env dp __s.1 psub nr ltrees
+        return ForInStep.yield (stD, __s.2 ++ [Statement.PlaceMention mDp]))
+      let (mt, st'') ← lowerTerm? T bundle env t resDp.1 psub eff nr cgids cyclicGraph? ltrees
+      return ForInStep.yield (mkQ resDp.2 mt st'')) stp := by
+  intro hTerm
+  refine match_stp_and_imp hInW ?_
+  obtain ⟨discPlaces, hcol, hTerm⟩ := except_bind_ok hTerm
+  rw [hcol]; dsimp only [pure, Except.pure, bind, Except.bind]
+  obtain ⟨resDp, hfor, hTerm⟩ := except_bind_ok hTerm
+  have hDpW := disc_places_wl T bundle env psub nr ltrees discPlaces sIn resDp.1 m0 resDp.2 hd hfor
+  erw [hDpW.2]; dsimp only [pure, Except.pure, bind, Except.bind]
+  obtain ⟨⟨mt, st''⟩, hlt, hTerm⟩ := except_bind_ok hTerm
+  have hltW := lowerTerm?_worklist_step T bundle env t resDp.1 st'' mt psub eff nr cgids ltrees (cyclicGraph? := cyclicGraph?) hd hlt
+  erw [hltW.2]; dsimp only [pure, Except.pure, bind, Except.bind]
+  cases except_pure_ok_eq hTerm
+  dsimp only [forInStepWlGoal]
+  rcases hMk resDp.2 mt st'' with ⟨hG, hW⟩
+  exact ⟨by rw [hG]; exact WorklistStepInv.trans hDpW.1 hltW.1, by rw [hW]⟩
+
+local macro "close_call_lowerTerm_wl" T:term "," bundle:term "," key:term "," psub:term "," eff:term "," nr:term "," cgids:term "," ltrees:term "," hInW:ident "," hd:ident "," stp:ident "," hterm:ident : tactic => `(tactic| (
+  try dsimp only [pure, Except.pure, bind, Except.bind] at $hterm ⊢
+  refine close_call_lowerTerm_thm $T $bundle ($key).env _ $psub $eff $nr $cgids _ $ltrees $hd
+    (fun q => q.2.1) (fun q => (q.1, withWlHead $hd q.2.1, q.2.2)) $stp
+    _ _ _ _ _ $hInW.1 (fun _ _ _ => ⟨rfl, rfl⟩) ?_
+  exact $hterm))
+
+private theorem list_forIn_worklist_step_goal {α B : Type} (xs : List α)
+    (step : α → MonoState × B → Except String (ForInStep (MonoState × B)))
+    (hd : MonoKey × FnName)
+    (hStep : ∀ a ∈ xs, ∀ s b stp, step a (s, b) = .ok stp →
+      forInStepWlGoal Prod.fst (fun p => (withWlHead hd p.1, p.2)) s (step a (withWlHead hd s, b)) stp)
+    (s0 sFinal : MonoState) (b0 bFinal : B)
+    (hRun : ForIn.forIn xs (s0, b0) step = .ok (sFinal, bFinal)) :
+    WorklistStepInv s0 sFinal ∧
+    ForIn.forIn xs (withWlHead hd s0, b0) step = .ok (withWlHead hd sFinal, bFinal) :=
+  list_forIn_worklist_step xs step hd (fun a ha s b stp h => by
+    have hs := hStep a ha s b stp h
+    cases stp with
+    | done sb => exact hs
+    | yield sb => exact hs) s0 sFinal b0 bFinal hRun
+
+private theorem poly_fn_stmt_step_wl (T : Type) [Target T] (bundle : PolyBundle)
+    (env : MonoEnv) (psub : List (Nat × GlobalName × Ty)) (nr : Std.HashSet Nat)
+    (ltrees : List (Nat × PointeeOnlyTree)) (hd : MonoKey × FnName)
+    (peTyFn : PlaceExpr → Option Ty)
+    (colStmt : PolyStatement → Except String (List PolyPlaceExpr))
+    (st_s : PolyStatement) (qS : MonoState) (mQ : List Statement)
+    (sstep : ForInStep (MonoState × List Statement))
+    (hsstep : (do
+      let discPlaces ← colStmt st_s
+      let resDp ← ForIn.forIn discPlaces (qS, mQ) (fun dp __s => do
+        let (mDp, stD) ← lowerPlace? T bundle env dp __s.1 psub nr ltrees
+        return ForInStep.yield (stD, __s.2 ++ [Statement.PlaceMention mDp]))
+      let (ms, st') : Statement × MonoState ← match st_s with
+        | .Assign dest (.GetDiscriminant place (some ptId)) => do
+          let mPt ← resolvePolyTy? T bundle env ptId
+          match mPt with
+          | .Enum _ enumDiscTy _ _ _ =>
+            let (mDest, st1) ← lowerPlace? T bundle env dest resDp.1 psub nr ltrees
+            match peTyFn mDest with
+            | some (.Int destIt) =>
+              if destIt != enumDiscTy then
+                let (mPlace, st2) ← lowerPlace? T bundle env place st1 psub nr ltrees
+                pure (Statement.Assign mDest (.UnOp (.Cast (.IntToInt destIt)) (.GetDiscriminant mPlace)), st2)
+              else
+                lowerStmt? T bundle env st_s resDp.1 psub nr ltrees
+            | _ =>
+              lowerStmt? T bundle env st_s resDp.1 psub nr ltrees
+          | _ =>
+            let (mDest, st1) ← lowerPlace? T bundle env dest resDp.1 psub nr ltrees
+            if peTyFn mDest == some unitTy then
+              pure (Statement.Assign mDest (.Tuple [] unitTy), st1)
+            else
+              let destIntTy := match peTyFn mDest with
+                | some (.Int it) => it
+                | _ => u8IntTy
+              pure (Statement.Assign mDest (.Constant (.Int 0) (.Int destIntTy)), st1)
+        | _ => lowerStmt? T bundle env st_s resDp.1 psub nr ltrees
+      return ForInStep.yield (st', resDp.2 ++ [ms])) = .ok sstep) :
+    forInStepWlGoal Prod.fst (fun p => (withWlHead hd p.1, p.2)) qS (do
+      let discPlaces ← colStmt st_s
+      let resDp ← ForIn.forIn discPlaces (withWlHead hd qS, mQ) (fun dp __s => do
+        let (mDp, stD) ← lowerPlace? T bundle env dp __s.1 psub nr ltrees
+        return ForInStep.yield (stD, __s.2 ++ [Statement.PlaceMention mDp]))
+      let (ms, st') : Statement × MonoState ← match st_s with
+        | .Assign dest (.GetDiscriminant place (some ptId)) => do
+          let mPt ← resolvePolyTy? T bundle env ptId
+          match mPt with
+          | .Enum _ enumDiscTy _ _ _ =>
+            let (mDest, st1) ← lowerPlace? T bundle env dest resDp.1 psub nr ltrees
+            match peTyFn mDest with
+            | some (.Int destIt) =>
+              if destIt != enumDiscTy then
+                let (mPlace, st2) ← lowerPlace? T bundle env place st1 psub nr ltrees
+                pure (Statement.Assign mDest (.UnOp (.Cast (.IntToInt destIt)) (.GetDiscriminant mPlace)), st2)
+              else
+                lowerStmt? T bundle env st_s resDp.1 psub nr ltrees
+            | _ =>
+              lowerStmt? T bundle env st_s resDp.1 psub nr ltrees
+          | _ =>
+            let (mDest, st1) ← lowerPlace? T bundle env dest resDp.1 psub nr ltrees
+            if peTyFn mDest == some unitTy then
+              pure (Statement.Assign mDest (.Tuple [] unitTy), st1)
+            else
+              let destIntTy := match peTyFn mDest with
+                | some (.Int it) => it
+                | _ => u8IntTy
+              pure (Statement.Assign mDest (.Constant (.Int 0) (.Int destIntTy)), st1)
+        | _ => lowerStmt? T bundle env st_s resDp.1 psub nr ltrees
+      return ForInStep.yield (st', resDp.2 ++ [ms])) sstep := by
+  apply disc_places_bind_stp_wl T bundle env psub nr ltrees hd Prod.fst (fun p => (withWlHead hd p.1, p.2)) sstep (h := hsstep)
+  intro resDp _ hsstep
+  cases st_s with
+  | Assign dest src =>
+    cases src with
+    | GetDiscriminant pl pt? =>
+      cases pt? with
+      | none =>
+        obtain ⟨⟨ms, st'⟩, hls, hsstep⟩ := except_bind_ok hsstep
+        cases except_pure_ok_eq hsstep
+        have hlsW := lowerStmt?_worklist_step T bundle env _ resDp.1 st' ms psub nr ltrees hd hls
+        rw [hlsW.2]
+        try dsimp only [pure, Except.pure, bind, Except.bind]
+        try (first | rw [except_ok_bind_eq] | rw [bind_except_ok_eq])
+        dsimp only [forInStepWlGoal]
+        exact ⟨hlsW.1, rfl⟩
+      | some ptId =>
+        dsimp only at hsstep ⊢
+        obtain ⟨mPt, hmPt, hsstep⟩ := except_bind_ok hsstep
+        rw [hmPt]
+        try dsimp only [bind, Except.bind]
+        try (first | rw [except_ok_bind_eq] | rw [bind_except_ok_eq])
+        cases mPt with
+        | Enum _ enumDiscTy _ _ _ =>
+          dsimp only at hsstep ⊢
+          obtain ⟨⟨mDest, st1⟩, hlp1, hsstep⟩ := except_bind_ok hsstep
+          have hlp1W := lowerPlace?_worklist_step T bundle env dest resDp.1 st1 mDest psub nr ltrees hd hlp1
+          rw [hlp1W.2]
+          try dsimp only [bind, Except.bind]
+          try (first | rw [except_ok_bind_eq] | rw [bind_except_ok_eq])
+          cases hpe : peTyFn mDest with
+          | none =>
+            simp only [hpe] at hsstep ⊢
+            obtain ⟨⟨ms, st'⟩, hls, hsstep⟩ := except_bind_ok hsstep
+            cases except_pure_ok_eq hsstep
+            have hlsW := lowerStmt?_worklist_step T bundle env _ resDp.1 st' ms psub nr ltrees hd hls
+            rw [hlsW.2]
+            try dsimp only [pure, Except.pure, bind, Except.bind]
+            try (first | rw [except_ok_bind_eq] | rw [bind_except_ok_eq])
+            dsimp only [forInStepWlGoal]
+            exact ⟨hlsW.1, rfl⟩
+          | some dTy =>
+            cases dTy with
+            | Int destIt =>
+              simp only [hpe] at hsstep ⊢
+              rcases if_bool_cases hsstep with ⟨hne, hsstep⟩ | ⟨hne, hsstep⟩
+              · simp only [hne, ↓reduceIte, pure, Except.pure, bind, Except.bind] at hsstep ⊢
+                obtain ⟨⟨mPlace, st2⟩, hlp2, hsstep⟩ := except_bind_ok hsstep
+                have hlp2W := lowerPlace?_worklist_step T bundle env pl st1 st2 mPlace psub nr ltrees hd hlp2
+                rw [hlp2W.2]
+                dsimp only [pure, Except.pure, bind, Except.bind] at hsstep ⊢
+                cases except_pure_ok_eq hsstep
+                dsimp only [forInStepWlGoal]
+                exact ⟨WorklistStepInv.trans hlp1W.1 hlp2W.1, rfl⟩
+              · simp only [hne, Bool.false_eq_true, ↓reduceIte] at hsstep ⊢
+                obtain ⟨⟨ms, st'⟩, hls, hsstep⟩ := except_bind_ok hsstep
+                cases except_pure_ok_eq hsstep
+                have hlsW := lowerStmt?_worklist_step T bundle env _ resDp.1 st' ms psub nr ltrees hd hls
+                rw [hlsW.2]
+                try dsimp only [pure, Except.pure, bind, Except.bind]
+                try (first | rw [except_ok_bind_eq] | rw [bind_except_ok_eq])
+                dsimp only [forInStepWlGoal]
+                exact ⟨hlsW.1, rfl⟩
+            | _ =>
+              all_goals (
+                simp only [hpe] at hsstep ⊢
+                obtain ⟨⟨ms, st'⟩, hls, hsstep⟩ := except_bind_ok hsstep
+                cases except_pure_ok_eq hsstep
+                have hlsW := lowerStmt?_worklist_step T bundle env _ resDp.1 st' ms psub nr ltrees hd hls
+                rw [hlsW.2]
+                try dsimp only [pure, Except.pure, bind, Except.bind]
+                try (first | rw [except_ok_bind_eq] | rw [bind_except_ok_eq])
+                dsimp only [forInStepWlGoal]
+                exact ⟨hlsW.1, rfl⟩)
+        | _ =>
+          all_goals (
+            dsimp only at hsstep ⊢
+            obtain ⟨⟨mDest, st1⟩, hlp, hsstep⟩ := except_bind_ok hsstep
+            have hlpW := lowerPlace?_worklist_step T bundle env dest resDp.1 st1 mDest psub nr ltrees hd hlp
+            rw [hlpW.2]
+            try dsimp only [bind, Except.bind]
+            try (first | rw [except_ok_bind_eq] | rw [bind_except_ok_eq])
+            rcases if_bool_cases hsstep with ⟨hunit, hsstep⟩ | ⟨hunit, hsstep⟩
+            · simp only [hunit, ↓reduceIte, pure, Except.pure, bind, Except.bind] at hsstep ⊢
+              cases except_pure_ok_eq hsstep
+              dsimp only [forInStepWlGoal]
+              exact ⟨hlpW.1, rfl⟩
+            · simp only [hunit, Bool.false_eq_true, ↓reduceIte, pure, Except.pure, bind, Except.bind] at hsstep ⊢
+              cases except_pure_ok_eq hsstep
+              dsimp only [forInStepWlGoal]
+              exact ⟨hlpW.1, rfl⟩)
+    | _ =>
+      all_goals (
+        obtain ⟨⟨ms, st'⟩, hls, hsstep⟩ := except_bind_ok hsstep
+        cases except_pure_ok_eq hsstep
+        have hlsW := lowerStmt?_worklist_step T bundle env _ resDp.1 st' ms psub nr ltrees hd hls
+        rw [hlsW.2]
+        try dsimp only [pure, Except.pure, bind, Except.bind]
+        try (first | rw [except_ok_bind_eq] | rw [bind_except_ok_eq])
+        dsimp only [forInStepWlGoal]
+        exact ⟨hlsW.1, rfl⟩)
+  | _ =>
+    all_goals (
+      obtain ⟨⟨ms, st'⟩, hls, hsstep⟩ := except_bind_ok hsstep
+      cases except_pure_ok_eq hsstep
+      have hlsW := lowerStmt?_worklist_step T bundle env _ resDp.1 st' ms psub nr ltrees hd hls
+      rw [hlsW.2]
+      try dsimp only [pure, Except.pure, bind, Except.bind]
+      try (first | rw [except_ok_bind_eq] | rw [bind_except_ok_eq])
+      dsimp only [forInStepWlGoal]
+      exact ⟨hlsW.1, rfl⟩)
+
+local macro "close_noop_ret_tail_wl" T:term "," bundle:term "," env:term "," ret:term "," psub:term "," nr:term "," ltrees:term "," q:ident "," peTyFn:ident "," hCurW:term "," hd:ident "," stp:ident "," hterm:ident : tactic => `(tactic| (
+  dsimp only [pure, Except.pure, bind, Except.bind] at $hterm ⊢
+  refine match_stp_and_imp $hCurW ?_
+  apply disc_places_bind_stp_wl $T $bundle $env $psub $nr $ltrees $hd (fun q => q.2.1) (fun q => (q.1, withWlHead $hd q.2.1, q.2.2)) $stp (h := $hterm)
+  intro resRetDp _ htermR0
+  obtain ⟨⟨mRet, stR⟩, hlr, htermR1⟩ := except_bind_ok htermR0
+  have hlrW := lowerPlace?_worklist_step $T $bundle $env $ret resRetDp.1 stR mRet $psub $nr $ltrees $hd hlr
+  rw [hlrW.2]
+  dsimp only [pure, Except.pure, bind, Except.bind] at htermR1 ⊢
+  cases hpe : ($peTyFn ($q).1 mRet == some unitTy)
+  · simp only [hpe, Bool.false_eq_true, ↓reduceIte, pure, Except.pure, bind, Except.bind] at htermR1 ⊢
+    cases except_pure_ok_eq htermR1
+    dsimp only [forInStepWlGoal]
+    exact ⟨hlrW.1, rfl⟩
+  · simp only [hpe, ↓reduceIte, pure, Except.pure, bind, Except.bind] at htermR1 ⊢
+    cases except_pure_ok_eq htermR1
+    dsimp only [forInStepWlGoal]
+    exact ⟨hlrW.1, rfl⟩))
+
+private theorem poly_fn_drop_step_wl (T : Type) [Target T] (bundle : PolyBundle)
+    (env : MonoEnv) (blocks : List (Nat × PolyBasicBlock))
+    (psub : List (Nat × GlobalName × Ty)) (eff : Bool) (nr : Std.HashSet Nat)
+    (cgids : List Nat) (cyclicGraph? : Option StaticDepGraph)
+    (ltrees : List (Nat × PointeeOnlyTree)) (hd : MonoKey × FnName)
+    (stp : ForInStep (SpecMap LocalName Ty × MonoState × Nat × Nat × SpecMap BbName BasicBlock))
+    (bid : Nat) (blkKind : BbKind)
+    (q : SpecMap LocalName Ty × MonoState × Nat × Nat × SpecMap BbName BasicBlock)
+    (sIn : MonoState) (m0 : List Statement)
+    (place : PolyPlaceExpr) (ty : PolyTyId) (callee : PolyCallee)
+    (nextBlock : Nat) (unwindBlock packAlign? : Option Nat)
+    (packedSub? : Option (PolyPlaceExpr × Nat × Nat)) (placeDeads : List Nat)
+    (colPlace : PolyPlaceExpr → Except String (List PolyPlaceExpr))
+    (mentionsNr : PolyPlaceExpr → Bool)
+    (hInW : WorklistStepInv q.2.1 sIn) :
+    ((do
+      let mut localsMap := q.1
+      let mut cur := sIn
+      let mut nextLid := q.2.2.1
+      let mut nextBid := q.2.2.2.1
+      let mut blocksMap := q.2.2.2.2
+      let mut mStmts : List Statement := m0
+      let mTerm : Terminator ← do
+        let resolvedCallee ← resolveCalleeFull? T bundle env callee
+        let needsDrop ← dropCalleeNeedsDrop? T bundle env callee resolvedCallee
+        let placeDeadStmts : List Statement :=
+          (placeDeads.filter fun l => !psub.any (·.1 == l)).map fun l => .StorageDead ⟨mkName l⟩
+        if !needsDrop then
+          let discPlaces ← colPlace place
+          for dp in discPlaces do
+            let (mDp, stD) ← lowerPlace? T bundle env dp cur psub nr ltrees
+            mStmts := mStmts ++ [Statement.PlaceMention mDp]
+            cur := stD
+          let (mPlace, _, st1) ← lowerPlaceCore? T bundle env place cur psub nr true ltrees
+          cur := st1
+          mStmts := mStmts ++ (Statement.PlaceMention mPlace :: placeDeadStmts)
+          pure (.Goto ⟨mkName nextBlock⟩)
+        else
+          let needStage : Bool ← match packAlign? with
+            | some packN =>
+              let r ← resolvePoly? T bundle env ty true
+              match r.pointee.layout with
+              | .Sized _ al => pure (al.bytes.toNat > packN)
+              | _ => throw "out-of-scope: packed-unsized-drop: dropping unsized field of #[repr(packed)] struct"
+            | none => pure false
+          let retLocId := nextLid
+          nextLid := nextLid + 1
+          let retLoc : LocalName := ⟨mkName retLocId⟩
+          localsMap := (localsMap.insert retLoc unitTy).2
+          let afterBbId := nextBid
+          nextBid := nextBid + 1
+          let afterBb : BbName := ⟨mkName afterBbId⟩
+          let dropMentionsCyclic : Bool :=
+            !nr.isEmpty &&
+            (mentionsNr place ||
+              match packedSub? with
+              | some (base, _, _) => mentionsNr base
+              | none => false)
+          let calleeCyclicArgs : List Nat := if dropMentionsCyclic then [0] else []
+          if needStage then
+            let mTy ← resolvePolyTy? T bundle env ty
+            let some (.Sized _ _) := mTy.layout? T
+              | throw "out-of-scope: packed-unsized-drop: dropping unsized field of #[repr(packed)] struct"
+            let rawPtrTy : PtrType := .Raw (match mTy.layout? T with | some lay => lay.metaKind | none => mTy.metaKind)
+            let tmpLocId := nextLid
+            nextLid := nextLid + 1
+            let tmpLoc : LocalName := ⟨mkName tmpLocId⟩
+            localsMap := (localsMap.insert tmpLoc mTy).2
+            let stageLoadExpr : ValueExpr ← match packedSub? with
+              | some (base, fromIdx, count) =>
+                let discPlaces ← colPlace base
+                for dp in discPlaces do
+                  let (mDp, stD) ← lowerPlace? T bundle env dp cur psub nr ltrees
+                  mStmts := mStmts ++ [Statement.PlaceMention mDp]
+                  cur := stD
+                let (mBase, st1) ← lowerPlace? T bundle env base cur psub nr ltrees
+                cur := st1
+                let usizeTy : Ty := .Int (IntType.usizeTy T)
+                let elemLoads := (List.range count).map fun i =>
+                  ValueExpr.Load (.Index mBase (.Constant (.Int (Int.ofNat (fromIdx + i))) usizeTy))
+                pure (ValueExpr.Tuple elemLoads mTy)
+              | none =>
+                let discPlaces ← colPlace place
+                for dp in discPlaces do
+                  let (mDp, stD) ← lowerPlace? T bundle env dp cur psub nr ltrees
+                  mStmts := mStmts ++ [Statement.PlaceMention mDp]
+                  cur := stD
+                let (mPlace, st1) ← lowerPlace? T bundle env place cur psub nr ltrees
+                cur := st1
+                pure (ValueExpr.Load mPlace)
+            let doValidate := tyNeedsValidate mTy && !dropMentionsCyclic
+            mStmts := mStmts ++
+              [Statement.StorageLive tmpLoc, Statement.Assign (.Local tmpLoc) stageLoadExpr] ++
+              (if doValidate then [Statement.Validate (.Local tmpLoc) false] else []) ++
+              [Statement.StorageLive retLoc]
+            let deadStmts : List Statement := .StorageDead tmpLoc :: .StorageDead retLoc :: placeDeadStmts
+            blocksMap := (blocksMap.insert afterBb {
+              statements := deadStmts
+              terminator := .Goto ⟨mkName nextBlock⟩
+              kind := blkKind
+            }).2
+            let uwBb? ← match unwindBlock with
+              | none => pure none
+              | some u =>
+                let uwBbId := nextBid
+                nextBid := nextBid + 1
+                let uwBb : BbName := ⟨mkName uwBbId⟩
+                let uwKind : BbKind :=
+                  match blocks.find? (fun (p : Nat × PolyBasicBlock) => p.1 == u) with
+                  | some (_, ublk) => ublk.kind
+                  | none => match blkKind with | .Regular => .Cleanup | _ => .Terminate
+                blocksMap := (blocksMap.insert uwBb {
+                  statements := deadStmts
+                  terminator := .Goto ⟨mkName u⟩
+                  kind := uwKind
+                }).2
+                pure (some uwBb)
+            let (dropTerm, st2) ← lowerResolvedCall? T bundle resolvedCallee .Rust
+              [.ByValue (.AddrOf (.Local tmpLoc) rawPtrTy)] (.Local retLoc)
+              (some afterBb) uwBb? cur eff calleeCyclicArgs cgids cyclicGraph?
+            cur := st2
+            pure dropTerm
+          else
+            let discPlaces ← colPlace place
+            for dp in discPlaces do
+              let (mDp, stD) ← lowerPlace? T bundle env dp cur psub nr ltrees
+              mStmts := mStmts ++ [Statement.PlaceMention mDp]
+              cur := stD
+            let mk ← resolveMetaKind? T bundle env ty
+            let rawPtrTy : PtrType := .Raw mk
+            let (mPlace, _, st1) ← lowerPlaceCore? T bundle env place cur psub nr true ltrees
+            cur := st1
+            mStmts := mStmts ++ [Statement.StorageLive retLoc]
+            let deadStmts : List Statement := .StorageDead retLoc :: placeDeadStmts
+            blocksMap := (blocksMap.insert afterBb {
+              statements := deadStmts
+              terminator := .Goto ⟨mkName nextBlock⟩
+              kind := blkKind
+            }).2
+            let uwBb? ← match unwindBlock with
+              | none => pure none
+              | some u =>
+                let uwBbId := nextBid
+                nextBid := nextBid + 1
+                let uwBb : BbName := ⟨mkName uwBbId⟩
+                let uwKind : BbKind :=
+                  match blocks.find? (fun (p : Nat × PolyBasicBlock) => p.1 == u) with
+                  | some (_, ublk) => ublk.kind
+                  | none => match blkKind with | .Regular => .Cleanup | _ => .Terminate
+                blocksMap := (blocksMap.insert uwBb {
+                  statements := deadStmts
+                  terminator := .Goto ⟨mkName u⟩
+                  kind := uwKind
+                }).2
+                pure (some uwBb)
+            let (dropTerm, st2) ← lowerResolvedCall? T bundle resolvedCallee .Rust
+              [.ByValue (.AddrOf mPlace rawPtrTy)] (.Local retLoc)
+              (some afterBb) uwBb? cur eff calleeCyclicArgs cgids cyclicGraph?
+            cur := st2
+            pure dropTerm
+      return ForInStep.yield (localsMap, cur, nextLid, nextBid, (blocksMap.insert ⟨mkName bid⟩ { statements := mStmts, terminator := mTerm, kind := blkKind }).2)) :
+      Except String (ForInStep (SpecMap LocalName Ty × MonoState × Nat × Nat × SpecMap BbName BasicBlock))) = .ok stp →
+    forInStepWlGoal (fun q => q.2.1) (fun q => (q.1, withWlHead hd q.2.1, q.2.2)) q.2.1
+      (do
+        let mut localsMap := q.1
+        let mut cur := withWlHead hd sIn
+        let mut nextLid := q.2.2.1
+        let mut nextBid := q.2.2.2.1
+        let mut blocksMap := q.2.2.2.2
+        let mut mStmts : List Statement := m0
+        let mTerm : Terminator ← do
+          let resolvedCallee ← resolveCalleeFull? T bundle env callee
+          let needsDrop ← dropCalleeNeedsDrop? T bundle env callee resolvedCallee
+          let placeDeadStmts : List Statement :=
+            (placeDeads.filter fun l => !psub.any (·.1 == l)).map fun l => .StorageDead ⟨mkName l⟩
+          if !needsDrop then
+            let discPlaces ← colPlace place
+            for dp in discPlaces do
+              let (mDp, stD) ← lowerPlace? T bundle env dp cur psub nr ltrees
+              mStmts := mStmts ++ [Statement.PlaceMention mDp]
+              cur := stD
+            let (mPlace, _, st1) ← lowerPlaceCore? T bundle env place cur psub nr true ltrees
+            cur := st1
+            mStmts := mStmts ++ (Statement.PlaceMention mPlace :: placeDeadStmts)
+            pure (.Goto ⟨mkName nextBlock⟩)
+          else
+            let needStage : Bool ← match packAlign? with
+              | some packN =>
+                let r ← resolvePoly? T bundle env ty true
+                match r.pointee.layout with
+                | .Sized _ al => pure (al.bytes.toNat > packN)
+                | _ => throw "out-of-scope: packed-unsized-drop: dropping unsized field of #[repr(packed)] struct"
+              | none => pure false
+            let retLocId := nextLid
+            nextLid := nextLid + 1
+            let retLoc : LocalName := ⟨mkName retLocId⟩
+            localsMap := (localsMap.insert retLoc unitTy).2
+            let afterBbId := nextBid
+            nextBid := nextBid + 1
+            let afterBb : BbName := ⟨mkName afterBbId⟩
+            let dropMentionsCyclic : Bool :=
+              !nr.isEmpty &&
+              (mentionsNr place ||
+                match packedSub? with
+                | some (base, _, _) => mentionsNr base
+                | none => false)
+            let calleeCyclicArgs : List Nat := if dropMentionsCyclic then [0] else []
+            if needStage then
+              let mTy ← resolvePolyTy? T bundle env ty
+              let some (.Sized _ _) := mTy.layout? T
+                | throw "out-of-scope: packed-unsized-drop: dropping unsized field of #[repr(packed)] struct"
+              let rawPtrTy : PtrType := .Raw (match mTy.layout? T with | some lay => lay.metaKind | none => mTy.metaKind)
+              let tmpLocId := nextLid
+              nextLid := nextLid + 1
+              let tmpLoc : LocalName := ⟨mkName tmpLocId⟩
+              localsMap := (localsMap.insert tmpLoc mTy).2
+              let stageLoadExpr : ValueExpr ← match packedSub? with
+                | some (base, fromIdx, count) =>
+                  let discPlaces ← colPlace base
+                  for dp in discPlaces do
+                    let (mDp, stD) ← lowerPlace? T bundle env dp cur psub nr ltrees
+                    mStmts := mStmts ++ [Statement.PlaceMention mDp]
+                    cur := stD
+                  let (mBase, st1) ← lowerPlace? T bundle env base cur psub nr ltrees
+                  cur := st1
+                  let usizeTy : Ty := .Int (IntType.usizeTy T)
+                  let elemLoads := (List.range count).map fun i =>
+                    ValueExpr.Load (.Index mBase (.Constant (.Int (Int.ofNat (fromIdx + i))) usizeTy))
+                  pure (ValueExpr.Tuple elemLoads mTy)
+                | none =>
+                  let discPlaces ← colPlace place
+                  for dp in discPlaces do
+                    let (mDp, stD) ← lowerPlace? T bundle env dp cur psub nr ltrees
+                    mStmts := mStmts ++ [Statement.PlaceMention mDp]
+                    cur := stD
+                  let (mPlace, st1) ← lowerPlace? T bundle env place cur psub nr ltrees
+                  cur := st1
+                  pure (ValueExpr.Load mPlace)
+              let doValidate := tyNeedsValidate mTy && !dropMentionsCyclic
+              mStmts := mStmts ++
+                [Statement.StorageLive tmpLoc, Statement.Assign (.Local tmpLoc) stageLoadExpr] ++
+                (if doValidate then [Statement.Validate (.Local tmpLoc) false] else []) ++
+                [Statement.StorageLive retLoc]
+              let deadStmts : List Statement := .StorageDead tmpLoc :: .StorageDead retLoc :: placeDeadStmts
+              blocksMap := (blocksMap.insert afterBb {
+                statements := deadStmts
+                terminator := .Goto ⟨mkName nextBlock⟩
+                kind := blkKind
+              }).2
+              let uwBb? ← match unwindBlock with
+                | none => pure none
+                | some u =>
+                  let uwBbId := nextBid
+                  nextBid := nextBid + 1
+                  let uwBb : BbName := ⟨mkName uwBbId⟩
+                  let uwKind : BbKind :=
+                    match blocks.find? (fun (p : Nat × PolyBasicBlock) => p.1 == u) with
+                    | some (_, ublk) => ublk.kind
+                    | none => match blkKind with | .Regular => .Cleanup | _ => .Terminate
+                  blocksMap := (blocksMap.insert uwBb {
+                    statements := deadStmts
+                    terminator := .Goto ⟨mkName u⟩
+                    kind := uwKind
+                  }).2
+                  pure (some uwBb)
+              let (dropTerm, st2) ← lowerResolvedCall? T bundle resolvedCallee .Rust
+                [.ByValue (.AddrOf (.Local tmpLoc) rawPtrTy)] (.Local retLoc)
+                (some afterBb) uwBb? cur eff calleeCyclicArgs cgids cyclicGraph?
+              cur := st2
+              pure dropTerm
+            else
+              let discPlaces ← colPlace place
+              for dp in discPlaces do
+                let (mDp, stD) ← lowerPlace? T bundle env dp cur psub nr ltrees
+                mStmts := mStmts ++ [Statement.PlaceMention mDp]
+                cur := stD
+              let mk ← resolveMetaKind? T bundle env ty
+              let rawPtrTy : PtrType := .Raw mk
+              let (mPlace, _, st1) ← lowerPlaceCore? T bundle env place cur psub nr true ltrees
+              cur := st1
+              mStmts := mStmts ++ [Statement.StorageLive retLoc]
+              let deadStmts : List Statement := .StorageDead retLoc :: placeDeadStmts
+              blocksMap := (blocksMap.insert afterBb {
+                statements := deadStmts
+                terminator := .Goto ⟨mkName nextBlock⟩
+                kind := blkKind
+              }).2
+              let uwBb? ← match unwindBlock with
+                | none => pure none
+                | some u =>
+                  let uwBbId := nextBid
+                  nextBid := nextBid + 1
+                  let uwBb : BbName := ⟨mkName uwBbId⟩
+                  let uwKind : BbKind :=
+                    match blocks.find? (fun (p : Nat × PolyBasicBlock) => p.1 == u) with
+                    | some (_, ublk) => ublk.kind
+                    | none => match blkKind with | .Regular => .Cleanup | _ => .Terminate
+                  blocksMap := (blocksMap.insert uwBb {
+                    statements := deadStmts
+                    terminator := .Goto ⟨mkName u⟩
+                    kind := uwKind
+                  }).2
+                  pure (some uwBb)
+              let (dropTerm, st2) ← lowerResolvedCall? T bundle resolvedCallee .Rust
+                [.ByValue (.AddrOf mPlace rawPtrTy)] (.Local retLoc)
+                (some afterBb) uwBb? cur eff calleeCyclicArgs cgids cyclicGraph?
+              cur := st2
+              pure dropTerm
+        return ForInStep.yield (localsMap, cur, nextLid, nextBid, (blocksMap.insert ⟨mkName bid⟩ { statements := mStmts, terminator := mTerm, kind := blkKind }).2)) stp := by
+  intro hterm
+  dsimp only at hterm ⊢
+  obtain ⟨rc, hrc, hterm⟩ := except_bind_ok hterm
+  rw [hrc]
+  dsimp only [bind, Except.bind] at hterm ⊢
+  try (first | rw [except_ok_bind_eq] | rw [bind_except_ok_eq])
+  obtain ⟨needsDrop, hnd, hterm⟩ := except_bind_ok hterm
+  rw [hnd]
+  dsimp only [bind, Except.bind] at hterm ⊢
+  try (first | rw [except_ok_bind_eq] | rw [bind_except_ok_eq])
+  cases hndB : !needsDrop <;> simp only [hndB, Bool.false_eq_true, ↓reduceIte] at hterm ⊢
+  · cases packAlign? with
+    | none =>
+      simp only [pure, Except.pure, Bool.false_eq_true, ↓reduceIte] at hterm ⊢
+      refine match_stp_and_imp hInW ?_
+      apply disc_places_bind_stp_wl T bundle env psub nr ltrees hd (fun q => q.2.1) (fun q => (q.1, withWlHead hd q.2.1, q.2.2)) stp (h := hterm)
+      intro resDp _ hterm0
+      obtain ⟨mk, hmk, hterm1⟩ := except_bind_ok hterm0
+      rw [hmk]
+      try dsimp only [bind, Except.bind] at hterm1 ⊢
+      try (first | rw [except_ok_bind_eq] | rw [bind_except_ok_eq])
+      obtain ⟨⟨mPlace, poTree, st1⟩, hlc, hterm2⟩ := except_bind_ok hterm1
+      have hlcW := lowerPlaceCore?_worklist_step T bundle env place resDp.1 st1 mPlace poTree psub nr true ltrees hd hlc
+      rw [hlcW.2]
+      try dsimp only
+      try (first | rw [except_ok_bind_eq] | rw [bind_except_ok_eq])
+      have hlcW1 := hlcW.1
+      close_drop_uw_call_wl T, bundle, rc, eff, cgids, st1, hlcW1, hd, unwindBlock, hterm2
+    | some packN =>
+      dsimp only at hterm ⊢
+      obtain ⟨r, hr, hterm⟩ := except_bind_ok hterm
+      rw [hr]
+      dsimp only [bind, Except.bind] at hterm ⊢
+      try (first | rw [except_ok_bind_eq] | rw [bind_except_ok_eq])
+      cases hrl : r.pointee.layout with
+      | Tuple _ _ | Slice _ _ | TraitObject _ =>
+        try rw [hrl] at hterm
+        dsimp only at hterm; cases hterm
+      | Sized _ al =>
+        try rw [hrl] at hterm
+        try rw [hrl]
+        simp only [pure, Except.pure] at hterm ⊢
+        cases hnsB : decide (al.bytes.toNat > packN) <;>
+          simp only [hnsB, Bool.false_eq_true, ↓reduceIte] at hterm ⊢
+        · refine match_stp_and_imp hInW ?_
+          apply disc_places_bind_stp_wl T bundle env psub nr ltrees hd (fun q => q.2.1) (fun q => (q.1, withWlHead hd q.2.1, q.2.2)) stp (h := hterm)
+          intro resDp _ hterm0
+          obtain ⟨mk, hmk, hterm1⟩ := except_bind_ok hterm0
+          rw [hmk]
+          try dsimp only [bind, Except.bind] at hterm1 ⊢
+          try (first | rw [except_ok_bind_eq] | rw [bind_except_ok_eq])
+          obtain ⟨⟨mPlace, poTree, st1⟩, hlc, hterm2⟩ := except_bind_ok hterm1
+          have hlcW := lowerPlaceCore?_worklist_step T bundle env place resDp.1 st1 mPlace poTree psub nr true ltrees hd hlc
+          rw [hlcW.2]
+          try dsimp only
+          try (first | rw [except_ok_bind_eq] | rw [bind_except_ok_eq])
+          have hlcW1 := hlcW.1
+          close_drop_uw_call_wl T, bundle, rc, eff, cgids, st1, hlcW1, hd, unwindBlock, hterm2
+        · obtain ⟨mTy, hmTy, hterm⟩ := except_bind_ok hterm
+          rw [hmTy]
+          dsimp only [bind, Except.bind] at hterm ⊢
+          try (first | rw [except_ok_bind_eq] | rw [bind_except_ok_eq])
+          cases hlay : mTy.layout? T with
+          | none =>
+            try rw [hlay] at hterm
+            dsimp only at hterm; cases hterm
+          | some lay =>
+            cases lay with
+            | Slice _ _ | TraitObject _ | Tuple _ _ =>
+              try rw [hlay] at hterm
+              dsimp only at hterm; cases hterm
+            | Sized _ _ =>
+              try rw [hlay] at hterm
+              try rw [hlay]
+              dsimp only at hterm ⊢
+              cases packedSub? with
+              | none =>
+                dsimp only at hterm ⊢
+                refine match_stp_and_imp hInW ?_
+                apply disc_places_bind_stp_wl T bundle env psub nr ltrees hd (fun q => q.2.1) (fun q => (q.1, withWlHead hd q.2.1, q.2.2)) stp (h := hterm)
+                intro resDp _ hterm
+                obtain ⟨⟨mPlace, st1⟩, hlp, hterm⟩ := except_bind_ok hterm
+                have hlpW := lowerPlace?_worklist_step T bundle env place resDp.1 st1 mPlace psub nr ltrees hd hlp
+                rw [hlpW.2]
+                dsimp only
+                try (first | rw [except_ok_bind_eq] | rw [bind_except_ok_eq])
+                have hlpW1 := hlpW.1
+                close_drop_uw_call_wl T, bundle, rc, eff, cgids, st1, hlpW1, hd, unwindBlock, hterm
+              | some ps3 =>
+                dsimp only at hterm ⊢
+                refine match_stp_and_imp hInW ?_
+                apply disc_places_bind_stp_wl T bundle env psub nr ltrees hd (fun q => q.2.1) (fun q => (q.1, withWlHead hd q.2.1, q.2.2)) stp (h := hterm)
+                intro resDp _ hterm
+                obtain ⟨⟨mBase, st1⟩, hlp, hterm⟩ := except_bind_ok hterm
+                have hlpW := lowerPlace?_worklist_step T bundle env ps3.1 resDp.1 st1 mBase psub nr ltrees hd hlp
+                rw [hlpW.2]
+                dsimp only
+                try (first | rw [except_ok_bind_eq] | rw [bind_except_ok_eq])
+                have hlpW1 := hlpW.1
+                close_drop_uw_call_wl T, bundle, rc, eff, cgids, st1, hlpW1, hd, unwindBlock, hterm
+  · refine match_stp_and_imp hInW ?_
+    apply disc_places_bind_stp_wl T bundle env psub nr ltrees hd (fun q => q.2.1) (fun q => (q.1, withWlHead hd q.2.1, q.2.2)) stp (h := hterm)
+    intro resDp _ hterm
+    obtain ⟨⟨mPlace, poTree, st1⟩, hlc, hterm⟩ := except_bind_ok hterm
+    have hlcW := lowerPlaceCore?_worklist_step T bundle env place resDp.1 st1 mPlace poTree psub nr true ltrees hd hlc
+    rw [hlcW.2]
+    dsimp only [pure, Except.pure]
+    try (first | rw [except_ok_bind_eq] | rw [bind_except_ok_eq])
+    cases except_pure_ok_eq hterm
+    dsimp only [forInStepWlGoal]
+    exact ⟨hlcW.1, rfl⟩
+
+private theorem poly_fn_blk_term_wl (T : Type) [Target T] (bundle : PolyBundle)
+    (env : MonoEnv) (blocks : List (Nat × PolyBasicBlock))
+    (psub : List (Nat × GlobalName × Ty)) (eff : Bool) (nr : Std.HashSet Nat)
+    (cgids : List Nat) (cyclicGraph? : Option StaticDepGraph)
+    (ltrees : List (Nat × PointeeOnlyTree)) (hd : MonoKey × FnName)
+    (stp : ForInStep (SpecMap LocalName Ty × MonoState × Nat × Nat × SpecMap BbName BasicBlock))
+    (bid : Nat) (blkKind : BbKind) (term : PolyTerminator)
+    (q : SpecMap LocalName Ty × MonoState × Nat × Nat × SpecMap BbName BasicBlock)
+    (sIn : MonoState) (m0 : List Statement)
+    (colPlace : PolyPlaceExpr → Except String (List PolyPlaceExpr))
+    (colTerm : PolyTerminator → Except String (List PolyPlaceExpr))
+    (peTyFn : SpecMap LocalName Ty → PlaceExpr → Option Ty)
+    (mentionsNr : PolyPlaceExpr → Bool)
+    (hInW : WorklistStepInv q.2.1 sIn) :
+    ((do
+      let mut localsMap := q.1
+      let mut cur := sIn
+      let mut nextLid := q.2.2.1
+      let mut nextBid := q.2.2.2.1
+      let mut blocksMap := q.2.2.2.2
+      let mut mStmts : List Statement := m0
+      let mTerm : Terminator ← match term with
+        | .Drop place ty callee nextBlock unwindBlock packAlign? packedSub? placeDeads => do
+          let resolvedCallee ← resolveCalleeFull? T bundle env callee
+          let needsDrop ← dropCalleeNeedsDrop? T bundle env callee resolvedCallee
+          let placeDeadStmts : List Statement :=
+            (placeDeads.filter fun l => !psub.any (·.1 == l)).map fun l => .StorageDead ⟨mkName l⟩
+          if !needsDrop then
+            let discPlaces ← colPlace place
+            for dp in discPlaces do
+              let (mDp, stD) ← lowerPlace? T bundle env dp cur psub nr ltrees
+              mStmts := mStmts ++ [Statement.PlaceMention mDp]
+              cur := stD
+            let (mPlace, _, st1) ← lowerPlaceCore? T bundle env place cur psub nr true ltrees
+            cur := st1
+            mStmts := mStmts ++ (Statement.PlaceMention mPlace :: placeDeadStmts)
+            pure (.Goto ⟨mkName nextBlock⟩)
+          else
+            let needStage : Bool ← match packAlign? with
+              | some packN =>
+                let r ← resolvePoly? T bundle env ty true
+                match r.pointee.layout with
+                | .Sized _ al => pure (al.bytes.toNat > packN)
+                | _ => throw "out-of-scope: packed-unsized-drop: dropping unsized field of #[repr(packed)] struct"
+              | none => pure false
+            let retLocId := nextLid
+            nextLid := nextLid + 1
+            let retLoc : LocalName := ⟨mkName retLocId⟩
+            localsMap := (localsMap.insert retLoc unitTy).2
+            let afterBbId := nextBid
+            nextBid := nextBid + 1
+            let afterBb : BbName := ⟨mkName afterBbId⟩
+            let dropMentionsCyclic : Bool :=
+              !nr.isEmpty &&
+              (mentionsNr place ||
+                match packedSub? with
+                | some (base, _, _) => mentionsNr base
+                | none => false)
+            let calleeCyclicArgs : List Nat := if dropMentionsCyclic then [0] else []
+            if needStage then
+              let mTy ← resolvePolyTy? T bundle env ty
+              let some (.Sized _ _) := mTy.layout? T
+                | throw "out-of-scope: packed-unsized-drop: dropping unsized field of #[repr(packed)] struct"
+              let rawPtrTy : PtrType := .Raw (match mTy.layout? T with | some lay => lay.metaKind | none => mTy.metaKind)
+              let tmpLocId := nextLid
+              nextLid := nextLid + 1
+              let tmpLoc : LocalName := ⟨mkName tmpLocId⟩
+              localsMap := (localsMap.insert tmpLoc mTy).2
+              let stageLoadExpr : ValueExpr ← match packedSub? with
+                | some (base, fromIdx, count) =>
+                  let discPlaces ← colPlace base
+                  for dp in discPlaces do
+                    let (mDp, stD) ← lowerPlace? T bundle env dp cur psub nr ltrees
+                    mStmts := mStmts ++ [Statement.PlaceMention mDp]
+                    cur := stD
+                  let (mBase, st1) ← lowerPlace? T bundle env base cur psub nr ltrees
+                  cur := st1
+                  let usizeTy : Ty := .Int (IntType.usizeTy T)
+                  let elemLoads := (List.range count).map fun i =>
+                    ValueExpr.Load (.Index mBase (.Constant (.Int (Int.ofNat (fromIdx + i))) usizeTy))
+                  pure (ValueExpr.Tuple elemLoads mTy)
+                | none =>
+                  let discPlaces ← colPlace place
+                  for dp in discPlaces do
+                    let (mDp, stD) ← lowerPlace? T bundle env dp cur psub nr ltrees
+                    mStmts := mStmts ++ [Statement.PlaceMention mDp]
+                    cur := stD
+                  let (mPlace, st1) ← lowerPlace? T bundle env place cur psub nr ltrees
+                  cur := st1
+                  pure (ValueExpr.Load mPlace)
+              let doValidate := tyNeedsValidate mTy && !dropMentionsCyclic
+              mStmts := mStmts ++
+                [Statement.StorageLive tmpLoc, Statement.Assign (.Local tmpLoc) stageLoadExpr] ++
+                (if doValidate then [Statement.Validate (.Local tmpLoc) false] else []) ++
+                [Statement.StorageLive retLoc]
+              let deadStmts : List Statement := .StorageDead tmpLoc :: .StorageDead retLoc :: placeDeadStmts
+              blocksMap := (blocksMap.insert afterBb {
+                statements := deadStmts
+                terminator := .Goto ⟨mkName nextBlock⟩
+                kind := blkKind
+              }).2
+              let uwBb? ← match unwindBlock with
+                | none => pure none
+                | some u =>
+                  let uwBbId := nextBid
+                  nextBid := nextBid + 1
+                  let uwBb : BbName := ⟨mkName uwBbId⟩
+                  let uwKind : BbKind :=
+                    match blocks.find? (fun (p : Nat × PolyBasicBlock) => p.1 == u) with
+                    | some (_, ublk) => ublk.kind
+                    | none => match blkKind with | .Regular => .Cleanup | _ => .Terminate
+                  blocksMap := (blocksMap.insert uwBb {
+                    statements := deadStmts
+                    terminator := .Goto ⟨mkName u⟩
+                    kind := uwKind
+                  }).2
+                  pure (some uwBb)
+              let (dropTerm, st2) ← lowerResolvedCall? T bundle resolvedCallee .Rust
+                [.ByValue (.AddrOf (.Local tmpLoc) rawPtrTy)] (.Local retLoc)
+                (some afterBb) uwBb? cur eff calleeCyclicArgs cgids cyclicGraph?
+              cur := st2
+              pure dropTerm
+            else
+              let discPlaces ← colPlace place
+              for dp in discPlaces do
+                let (mDp, stD) ← lowerPlace? T bundle env dp cur psub nr ltrees
+                mStmts := mStmts ++ [Statement.PlaceMention mDp]
+                cur := stD
+              let mk ← resolveMetaKind? T bundle env ty
+              let rawPtrTy : PtrType := .Raw mk
+              let (mPlace, _, st1) ← lowerPlaceCore? T bundle env place cur psub nr true ltrees
+              cur := st1
+              mStmts := mStmts ++ [Statement.StorageLive retLoc]
+              let deadStmts : List Statement := .StorageDead retLoc :: placeDeadStmts
+              blocksMap := (blocksMap.insert afterBb {
+                statements := deadStmts
+                terminator := .Goto ⟨mkName nextBlock⟩
+                kind := blkKind
+              }).2
+              let uwBb? ← match unwindBlock with
+                | none => pure none
+                | some u =>
+                  let uwBbId := nextBid
+                  nextBid := nextBid + 1
+                  let uwBb : BbName := ⟨mkName uwBbId⟩
+                  let uwKind : BbKind :=
+                    match blocks.find? (fun (p : Nat × PolyBasicBlock) => p.1 == u) with
+                    | some (_, ublk) => ublk.kind
+                    | none => match blkKind with | .Regular => .Cleanup | _ => .Terminate
+                  blocksMap := (blocksMap.insert uwBb {
+                    statements := deadStmts
+                    terminator := .Goto ⟨mkName u⟩
+                    kind := uwKind
+                  }).2
+                  pure (some uwBb)
+              let (dropTerm, st2) ← lowerResolvedCall? T bundle resolvedCallee .Rust
+                [.ByValue (.AddrOf mPlace rawPtrTy)] (.Local retLoc)
+                (some afterBb) uwBb? cur eff calleeCyclicArgs cgids cyclicGraph?
+              cur := st2
+              pure dropTerm
+        | .Call callee _ args ret nextOpt _ => do
+          let rc ← resolveCalleeFull? T bundle env callee
+          match rc with
+          | .noopDestruct =>
+            match args with
+            | [.ByValue (.AddrOf p _)] =>
+              let discPlaces ← colPlace p
+              for dp in discPlaces do
+                let (mDp, stD) ← lowerPlace? T bundle env dp cur psub nr ltrees
+                mStmts := mStmts ++ [Statement.PlaceMention mDp]
+                cur := stD
+              let (mP, _, st1) ← lowerPlaceCore? T bundle env p cur psub nr true ltrees
+              cur := st1
+              mStmts := mStmts ++ [Statement.PlaceMention mP]
+            | _ => pure ()
+            let retDiscPlaces ← colPlace ret
+            for dp in retDiscPlaces do
+              let (mDp, stD) ← lowerPlace? T bundle env dp cur psub nr ltrees
+              mStmts := mStmts ++ [Statement.PlaceMention mDp]
+              cur := stD
+            let (mRet, stR) ← lowerPlace? T bundle env ret cur psub nr ltrees
+            cur := stR
+            if peTyFn localsMap mRet == some unitTy then
+              mStmts := mStmts ++ [Statement.Assign mRet (ValueExpr.Tuple [] unitTy)]
+            pure (match nextOpt with | some nb => .Goto ⟨mkName nb⟩ | none => .Unreachable)
+          | _ =>
+            let discPlaces ← colTerm term
+            for dp in discPlaces do
+              let (mDp, stD) ← lowerPlace? T bundle env dp cur psub nr ltrees
+              mStmts := mStmts ++ [Statement.PlaceMention mDp]
+              cur := stD
+            let (mt, st'') ← lowerTerm? T bundle env term cur psub eff nr cgids cyclicGraph? ltrees
+            cur := st''
+            pure mt
+        | _ => do
+          let discPlaces ← colTerm term
+          for dp in discPlaces do
+            let (mDp, stD) ← lowerPlace? T bundle env dp cur psub nr ltrees
+            mStmts := mStmts ++ [Statement.PlaceMention mDp]
+            cur := stD
+          let (mt, st'') ← lowerTerm? T bundle env term cur psub eff nr cgids cyclicGraph? ltrees
+          cur := st''
+          pure mt
+      return ForInStep.yield (localsMap, cur, nextLid, nextBid, (blocksMap.insert ⟨mkName bid⟩ { statements := mStmts, terminator := mTerm, kind := blkKind }).2)) :
+      Except String (ForInStep (SpecMap LocalName Ty × MonoState × Nat × Nat × SpecMap BbName BasicBlock))) = .ok stp →
+    forInStepWlGoal (fun q => q.2.1) (fun q => (q.1, withWlHead hd q.2.1, q.2.2)) q.2.1
+      (do
+        let mut localsMap := q.1
+        let mut cur := withWlHead hd sIn
+        let mut nextLid := q.2.2.1
+        let mut nextBid := q.2.2.2.1
+        let mut blocksMap := q.2.2.2.2
+        let mut mStmts : List Statement := m0
+        let mTerm : Terminator ← match term with
+          | .Drop place ty callee nextBlock unwindBlock packAlign? packedSub? placeDeads => do
+            let resolvedCallee ← resolveCalleeFull? T bundle env callee
+            let needsDrop ← dropCalleeNeedsDrop? T bundle env callee resolvedCallee
+            let placeDeadStmts : List Statement :=
+              (placeDeads.filter fun l => !psub.any (·.1 == l)).map fun l => .StorageDead ⟨mkName l⟩
+            if !needsDrop then
+              let discPlaces ← colPlace place
+              for dp in discPlaces do
+                let (mDp, stD) ← lowerPlace? T bundle env dp cur psub nr ltrees
+                mStmts := mStmts ++ [Statement.PlaceMention mDp]
+                cur := stD
+              let (mPlace, _, st1) ← lowerPlaceCore? T bundle env place cur psub nr true ltrees
+              cur := st1
+              mStmts := mStmts ++ (Statement.PlaceMention mPlace :: placeDeadStmts)
+              pure (.Goto ⟨mkName nextBlock⟩)
+            else
+              let needStage : Bool ← match packAlign? with
+                | some packN =>
+                  let r ← resolvePoly? T bundle env ty true
+                  match r.pointee.layout with
+                  | .Sized _ al => pure (al.bytes.toNat > packN)
+                  | _ => throw "out-of-scope: packed-unsized-drop: dropping unsized field of #[repr(packed)] struct"
+                | none => pure false
+              let retLocId := nextLid
+              nextLid := nextLid + 1
+              let retLoc : LocalName := ⟨mkName retLocId⟩
+              localsMap := (localsMap.insert retLoc unitTy).2
+              let afterBbId := nextBid
+              nextBid := nextBid + 1
+              let afterBb : BbName := ⟨mkName afterBbId⟩
+              let dropMentionsCyclic : Bool :=
+                !nr.isEmpty &&
+                (mentionsNr place ||
+                  match packedSub? with
+                  | some (base, _, _) => mentionsNr base
+                  | none => false)
+              let calleeCyclicArgs : List Nat := if dropMentionsCyclic then [0] else []
+              if needStage then
+                let mTy ← resolvePolyTy? T bundle env ty
+                let some (.Sized _ _) := mTy.layout? T
+                  | throw "out-of-scope: packed-unsized-drop: dropping unsized field of #[repr(packed)] struct"
+                let rawPtrTy : PtrType := .Raw (match mTy.layout? T with | some lay => lay.metaKind | none => mTy.metaKind)
+                let tmpLocId := nextLid
+                nextLid := nextLid + 1
+                let tmpLoc : LocalName := ⟨mkName tmpLocId⟩
+                localsMap := (localsMap.insert tmpLoc mTy).2
+                let stageLoadExpr : ValueExpr ← match packedSub? with
+                  | some (base, fromIdx, count) =>
+                    let discPlaces ← colPlace base
+                    for dp in discPlaces do
+                      let (mDp, stD) ← lowerPlace? T bundle env dp cur psub nr ltrees
+                      mStmts := mStmts ++ [Statement.PlaceMention mDp]
+                      cur := stD
+                    let (mBase, st1) ← lowerPlace? T bundle env base cur psub nr ltrees
+                    cur := st1
+                    let usizeTy : Ty := .Int (IntType.usizeTy T)
+                    let elemLoads := (List.range count).map fun i =>
+                      ValueExpr.Load (.Index mBase (.Constant (.Int (Int.ofNat (fromIdx + i))) usizeTy))
+                    pure (ValueExpr.Tuple elemLoads mTy)
+                  | none =>
+                    let discPlaces ← colPlace place
+                    for dp in discPlaces do
+                      let (mDp, stD) ← lowerPlace? T bundle env dp cur psub nr ltrees
+                      mStmts := mStmts ++ [Statement.PlaceMention mDp]
+                      cur := stD
+                    let (mPlace, st1) ← lowerPlace? T bundle env place cur psub nr ltrees
+                    cur := st1
+                    pure (ValueExpr.Load mPlace)
+                let doValidate := tyNeedsValidate mTy && !dropMentionsCyclic
+                mStmts := mStmts ++
+                  [Statement.StorageLive tmpLoc, Statement.Assign (.Local tmpLoc) stageLoadExpr] ++
+                  (if doValidate then [Statement.Validate (.Local tmpLoc) false] else []) ++
+                  [Statement.StorageLive retLoc]
+                let deadStmts : List Statement := .StorageDead tmpLoc :: .StorageDead retLoc :: placeDeadStmts
+                blocksMap := (blocksMap.insert afterBb {
+                  statements := deadStmts
+                  terminator := .Goto ⟨mkName nextBlock⟩
+                  kind := blkKind
+                }).2
+                let uwBb? ← match unwindBlock with
+                  | none => pure none
+                  | some u =>
+                    let uwBbId := nextBid
+                    nextBid := nextBid + 1
+                    let uwBb : BbName := ⟨mkName uwBbId⟩
+                    let uwKind : BbKind :=
+                      match blocks.find? (fun (p : Nat × PolyBasicBlock) => p.1 == u) with
+                      | some (_, ublk) => ublk.kind
+                      | none => match blkKind with | .Regular => .Cleanup | _ => .Terminate
+                    blocksMap := (blocksMap.insert uwBb {
+                      statements := deadStmts
+                      terminator := .Goto ⟨mkName u⟩
+                      kind := uwKind
+                    }).2
+                    pure (some uwBb)
+                let (dropTerm, st2) ← lowerResolvedCall? T bundle resolvedCallee .Rust
+                  [.ByValue (.AddrOf (.Local tmpLoc) rawPtrTy)] (.Local retLoc)
+                  (some afterBb) uwBb? cur eff calleeCyclicArgs cgids cyclicGraph?
+                cur := st2
+                pure dropTerm
+              else
+                let discPlaces ← colPlace place
+                for dp in discPlaces do
+                  let (mDp, stD) ← lowerPlace? T bundle env dp cur psub nr ltrees
+                  mStmts := mStmts ++ [Statement.PlaceMention mDp]
+                  cur := stD
+                let mk ← resolveMetaKind? T bundle env ty
+                let rawPtrTy : PtrType := .Raw mk
+                let (mPlace, _, st1) ← lowerPlaceCore? T bundle env place cur psub nr true ltrees
+                cur := st1
+                mStmts := mStmts ++ [Statement.StorageLive retLoc]
+                let deadStmts : List Statement := .StorageDead retLoc :: placeDeadStmts
+                blocksMap := (blocksMap.insert afterBb {
+                  statements := deadStmts
+                  terminator := .Goto ⟨mkName nextBlock⟩
+                  kind := blkKind
+                }).2
+                let uwBb? ← match unwindBlock with
+                  | none => pure none
+                  | some u =>
+                    let uwBbId := nextBid
+                    nextBid := nextBid + 1
+                    let uwBb : BbName := ⟨mkName uwBbId⟩
+                    let uwKind : BbKind :=
+                      match blocks.find? (fun (p : Nat × PolyBasicBlock) => p.1 == u) with
+                      | some (_, ublk) => ublk.kind
+                      | none => match blkKind with | .Regular => .Cleanup | _ => .Terminate
+                    blocksMap := (blocksMap.insert uwBb {
+                      statements := deadStmts
+                      terminator := .Goto ⟨mkName u⟩
+                      kind := uwKind
+                    }).2
+                    pure (some uwBb)
+                let (dropTerm, st2) ← lowerResolvedCall? T bundle resolvedCallee .Rust
+                  [.ByValue (.AddrOf mPlace rawPtrTy)] (.Local retLoc)
+                  (some afterBb) uwBb? cur eff calleeCyclicArgs cgids cyclicGraph?
+                cur := st2
+                pure dropTerm
+          | .Call callee _ args ret nextOpt _ => do
+            let rc ← resolveCalleeFull? T bundle env callee
+            match rc with
+            | .noopDestruct =>
+              match args with
+              | [.ByValue (.AddrOf p _)] =>
+                let discPlaces ← colPlace p
+                for dp in discPlaces do
+                  let (mDp, stD) ← lowerPlace? T bundle env dp cur psub nr ltrees
+                  mStmts := mStmts ++ [Statement.PlaceMention mDp]
+                  cur := stD
+                let (mP, _, st1) ← lowerPlaceCore? T bundle env p cur psub nr true ltrees
+                cur := st1
+                mStmts := mStmts ++ [Statement.PlaceMention mP]
+              | _ => pure ()
+              let retDiscPlaces ← colPlace ret
+              for dp in retDiscPlaces do
+                let (mDp, stD) ← lowerPlace? T bundle env dp cur psub nr ltrees
+                mStmts := mStmts ++ [Statement.PlaceMention mDp]
+                cur := stD
+              let (mRet, stR) ← lowerPlace? T bundle env ret cur psub nr ltrees
+              cur := stR
+              if peTyFn localsMap mRet == some unitTy then
+                mStmts := mStmts ++ [Statement.Assign mRet (ValueExpr.Tuple [] unitTy)]
+              pure (match nextOpt with | some nb => .Goto ⟨mkName nb⟩ | none => .Unreachable)
+            | _ =>
+              let discPlaces ← colTerm term
+              for dp in discPlaces do
+                let (mDp, stD) ← lowerPlace? T bundle env dp cur psub nr ltrees
+                mStmts := mStmts ++ [Statement.PlaceMention mDp]
+                cur := stD
+              let (mt, st'') ← lowerTerm? T bundle env term cur psub eff nr cgids cyclicGraph? ltrees
+              cur := st''
+              pure mt
+          | _ => do
+            let discPlaces ← colTerm term
+            for dp in discPlaces do
+              let (mDp, stD) ← lowerPlace? T bundle env dp cur psub nr ltrees
+              mStmts := mStmts ++ [Statement.PlaceMention mDp]
+              cur := stD
+            let (mt, st'') ← lowerTerm? T bundle env term cur psub eff nr cgids cyclicGraph? ltrees
+            cur := st''
+            pure mt
+        return ForInStep.yield (localsMap, cur, nextLid, nextBid, (blocksMap.insert ⟨mkName bid⟩ { statements := mStmts, terminator := mTerm, kind := blkKind }).2)) stp := by
+  intro hterm
+  cases term with
+  | Drop place ty callee nextBlock unwindBlock packAlign? packedSub? placeDeads =>
+    dsimp only at hterm ⊢
+    refine poly_fn_drop_step_wl T bundle env blocks psub eff nr cgids cyclicGraph? ltrees hd
+      stp bid blkKind q sIn m0 place ty callee nextBlock unwindBlock packAlign? packedSub? placeDeads
+      colPlace mentionsNr hInW ?_
+    exact hterm
+  | Call callee cc args ret nextOpt uwOpt =>
+    dsimp only at hterm ⊢
+    obtain ⟨rc, hrc, hterm⟩ := except_bind_ok hterm
+    rw [hrc]
+    dsimp only [bind, Except.bind] at hterm ⊢
+    try (first | rw [except_ok_bind_eq] | rw [bind_except_ok_eq])
+    cases rc with
+    | noopDestruct =>
+      cases args with
+      | nil => close_noop_ret_tail_wl T, bundle, env, ret, psub, nr, ltrees, q, peTyFn, hInW, hd, stp, hterm
+      | cons a rest =>
+        cases a with
+        | InPlace _ => close_noop_ret_tail_wl T, bundle, env, ret, psub, nr, ltrees, q, peTyFn, hInW, hd, stp, hterm
+        | ByValue v =>
+          cases v with
+          | AddrOf p _ =>
+            cases rest with
+            | nil =>
+              dsimp only [pure, Except.pure, bind, Except.bind] at hterm ⊢
+              refine match_stp_and_imp hInW ?_
+              apply disc_places_bind_stp_wl T bundle env psub nr ltrees hd (fun q => q.2.1) (fun q => (q.1, withWlHead hd q.2.1, q.2.2)) stp (h := hterm)
+              intro resDp _ htermP0
+              obtain ⟨⟨mP, poTree, st1⟩, hlc, htermP1⟩ := except_bind_ok htermP0
+              have hlcW := lowerPlaceCore?_worklist_step T bundle env p resDp.1 st1 mP poTree psub nr true ltrees hd hlc
+              rw [hlcW.2]
+              close_noop_ret_tail_wl T, bundle, env, ret, psub, nr, ltrees, q, peTyFn, hlcW.1, hd, stp, htermP1
+            | cons _ _ => close_noop_ret_tail_wl T, bundle, env, ret, psub, nr, ltrees, q, peTyFn, hInW, hd, stp, hterm
+          | _ =>
+            all_goals (close_noop_ret_tail_wl T, bundle, env, ret, psub, nr, ltrees, q, peTyFn, hInW, hd, stp, hterm)
+    | _ =>
+      all_goals (
+        dsimp only [pure, Except.pure, bind, Except.bind] at hterm ⊢
+        refine close_call_lowerTerm_thm T bundle env (PolyTerminator.Call callee cc args ret nextOpt uwOpt)
+          psub eff nr cgids cyclicGraph? ltrees hd
+          (fun q => q.2.1) (fun q => (q.1, withWlHead hd q.2.1, q.2.2)) stp q.2.1 sIn m0
+          (fun stmts mt st'' => (q.1, st'', q.2.2.1, q.2.2.2.1, (q.2.2.2.2.insert ⟨mkName bid⟩ { statements := stmts, terminator := mt, kind := blkKind }).2))
+          _ hInW (fun _ _ _ => ⟨rfl, rfl⟩) ?_
+        exact hterm)
+  | _ =>
+    all_goals (
+      dsimp only [pure, Except.pure, bind, Except.bind] at hterm ⊢
+      split at hterm
+      · cases hterm
+      · rename_i discPlaces hcol
+        try rw [hcol]
+        try dsimp only at hterm ⊢
+        split at hterm
+        · cases hterm
+        · rename_i resDp hfor
+          have hDpW := disc_places_wl T bundle env psub nr ltrees discPlaces sIn resDp.1 m0 resDp.2 hd hfor
+          erw [hDpW.2]
+          try dsimp only at hterm ⊢
+          split at hterm
+          · cases hterm
+          · rename_i mtSt hlt
+            have hltW := lowerTerm?_worklist_step T bundle env _ resDp.1 mtSt.2 mtSt.1 psub eff nr cgids ltrees (cyclicGraph? := cyclicGraph?) hd hlt
+            erw [hltW.2]
+            try dsimp only at hterm ⊢
+            cases except_pure_ok_eq hterm
+            dsimp only [forInStepWlGoal]
+            exact ⟨WorklistStepInv.trans hInW (WorklistStepInv.trans hDpW.1 hltW.1), rfl⟩)
+
+private theorem poly_fn_stmt_if_step_wl (T : Type) [Target T] (bundle : PolyBundle)
+    (env : MonoEnv) (psub : List (Nat × GlobalName × Ty)) (nr : Std.HashSet Nat)
+    (ltrees : List (Nat × PointeeOnlyTree)) (hd : MonoKey × FnName)
+    (skipStmt : Bool) (colStmt : PolyStatement → Except String (List PolyPlaceExpr))
+    (peTy : PlaceExpr → Option Ty) (s : PolyStatement)
+    (qS : MonoState) (mQ : List Statement) (stp : ForInStep (MonoState × List Statement))
+    (h : (if !skipStmt then do
+        let discPlaces ← colStmt s
+        let resDp ← ForIn.forIn discPlaces (qS, mQ) (fun dp __s => do
+          let (mDp, stD) ← lowerPlace? T bundle env dp __s.1 psub nr ltrees
+          return ForInStep.yield (stD, __s.2 ++ [Statement.PlaceMention mDp]))
+        let (ms, st') : Statement × MonoState ← match s with
+          | .Assign dest (.GetDiscriminant place (some ptId)) => do
+            let mPt ← resolvePolyTy? T bundle env ptId
+            match mPt with
+            | .Enum _ enumDiscTy _ _ _ =>
+              let (mDest, st1) ← lowerPlace? T bundle env dest resDp.1 psub nr ltrees
+              match peTy mDest with
+              | some (.Int destIt) =>
+                if destIt != enumDiscTy then
+                  let (mPlace, st2) ← lowerPlace? T bundle env place st1 psub nr ltrees
+                  pure (Statement.Assign mDest (.UnOp (.Cast (.IntToInt destIt)) (.GetDiscriminant mPlace)), st2)
+                else
+                  lowerStmt? T bundle env s resDp.1 psub nr ltrees
+              | _ =>
+                lowerStmt? T bundle env s resDp.1 psub nr ltrees
+            | _ =>
+              let (mDest, st1) ← lowerPlace? T bundle env dest resDp.1 psub nr ltrees
+              if peTy mDest == some unitTy then
+                pure (Statement.Assign mDest (.Tuple [] unitTy), st1)
+              else
+                let destIntTy := match peTy mDest with
+                  | some (.Int it) => it
+                  | _ => u8IntTy
+                pure (Statement.Assign mDest (.Constant (.Int 0) (.Int destIntTy)), st1)
+          | _ => lowerStmt? T bundle env s resDp.1 psub nr ltrees
+        return ForInStep.yield (st', resDp.2 ++ [ms])
+      else
+        pure (ForInStep.yield (qS, mQ))) = .ok stp) :
+    forInStepWlGoal Prod.fst (fun p => (withWlHead hd p.1, p.2)) qS
+      (if !skipStmt then do
+        let discPlaces ← colStmt s
+        let resDp ← ForIn.forIn discPlaces (withWlHead hd qS, mQ) (fun dp __s => do
+          let (mDp, stD) ← lowerPlace? T bundle env dp __s.1 psub nr ltrees
+          return ForInStep.yield (stD, __s.2 ++ [Statement.PlaceMention mDp]))
+        let (ms, st') : Statement × MonoState ← match s with
+          | .Assign dest (.GetDiscriminant place (some ptId)) => do
+            let mPt ← resolvePolyTy? T bundle env ptId
+            match mPt with
+            | .Enum _ enumDiscTy _ _ _ =>
+              let (mDest, st1) ← lowerPlace? T bundle env dest resDp.1 psub nr ltrees
+              match peTy mDest with
+              | some (.Int destIt) =>
+                if destIt != enumDiscTy then
+                  let (mPlace, st2) ← lowerPlace? T bundle env place st1 psub nr ltrees
+                  pure (Statement.Assign mDest (.UnOp (.Cast (.IntToInt destIt)) (.GetDiscriminant mPlace)), st2)
+                else
+                  lowerStmt? T bundle env s resDp.1 psub nr ltrees
+              | _ =>
+                lowerStmt? T bundle env s resDp.1 psub nr ltrees
+            | _ =>
+              let (mDest, st1) ← lowerPlace? T bundle env dest resDp.1 psub nr ltrees
+              if peTy mDest == some unitTy then
+                pure (Statement.Assign mDest (.Tuple [] unitTy), st1)
+              else
+                let destIntTy := match peTy mDest with
+                  | some (.Int it) => it
+                  | _ => u8IntTy
+                pure (Statement.Assign mDest (.Constant (.Int 0) (.Int destIntTy)), st1)
+          | _ => lowerStmt? T bundle env s resDp.1 psub nr ltrees
+        return ForInStep.yield (st', resDp.2 ++ [ms])
+      else
+        pure (ForInStep.yield (withWlHead hd qS, mQ))) stp := by
+  cases hsk : !skipStmt
+  · simp only [hsk, Bool.false_eq_true, ↓reduceIte] at h ⊢
+    cases h
+    dsimp only [forInStepWlGoal]
+    exact ⟨WorklistStepInv.refl qS, rfl⟩
+  · simp only [hsk, ↓reduceIte] at h ⊢
+    exact poly_fn_stmt_step_wl T bundle env psub nr ltrees hd peTy colStmt s qS mQ stp h
+
+private theorem poly_fn_blocks_loop_wl (T : Type) [Target T] (bundle : PolyBundle)
+    (pfun : PolyFunction) (key : MonoKey)
+    (localsMap0 : SpecMap LocalName Ty) (cur0 : MonoState)
+    (psub : List (Nat × GlobalName × Ty)) (eff : Bool) (nr : Std.HashSet Nat)
+    (cyclicGraph? : Option StaticDepGraph) (ltrees : List (Nat × PointeeOnlyTree))
+    (colStmt : PolyStatement → Except String (List PolyPlaceExpr))
+    (colPlace : PolyPlaceExpr → Except String (List PolyPlaceExpr))
+    (colTerm : PolyTerminator → Except String (List PolyPlaceExpr))
+    (peTyFn : SpecMap LocalName Ty → PlaceExpr → Option Ty)
+    (mentionsNr : PolyPlaceExpr → Bool)
+    (fn : Function) (st' : MonoState) (hd : MonoKey × FnName)
+    (h : ((do
+      let mut localsMap := localsMap0
+      let mut cur := cur0
+      let maxArgRet := pfun.args.foldl max pfun.ret
+      let mut nextLid := 1 + pfun.locals.foldl (fun m p => max m p.1) maxArgRet
+      let mut nextBid := 1 + pfun.blocks.foldl (fun m p => max m p.1) pfun.start
+      let mut blocksMap : SpecMap BbName BasicBlock := SpecMap.empty
+      for (bid, blk) in pfun.blocks do
+        let mut mStmts : List Statement := []
+        for s in blk.statements do
+          let skipStmt := match s with
+            | .StorageLive loc | .StorageDead loc => psub.any (·.1 == loc)
+            | .Validate p fnEntry =>
+              (!nr.isEmpty && mentionsNr p) ||
+              (!fnEntry && match p with
+                | .Local lid =>
+                  match localsMap.get ⟨mkName lid⟩ with
+                  | some lty => !tyNeedsValidate lty
+                  | none => false
+                | _ => false)
+            | _ => false
+          if !skipStmt then
+            let discPlaces ← colStmt s
+            for dp in discPlaces do
+              let (mDp, stD) ← lowerPlace? T bundle key.env dp cur psub nr ltrees
+              mStmts := mStmts ++ [.PlaceMention mDp]
+              cur := stD
+            let (ms, st') ← match s with
+              | .Assign dest (.GetDiscriminant place (some ptId)) => do
+                let mPt ← resolvePolyTy? T bundle key.env ptId
+                match mPt with
+                | .Enum _ enumDiscTy _ _ _ =>
+                  let (mDest, st1) ← lowerPlace? T bundle key.env dest cur psub nr ltrees
+                  match peTyFn localsMap mDest with
+                  | some (.Int destIt) =>
+                    if destIt != enumDiscTy then
+                      let (mPlace, st2) ← lowerPlace? T bundle key.env place st1 psub nr ltrees
+                      pure (.Assign mDest (.UnOp (.Cast (.IntToInt destIt)) (.GetDiscriminant mPlace)), st2)
+                    else
+                      lowerStmt? T bundle key.env s cur psub nr ltrees
+                  | _ =>
+                    lowerStmt? T bundle key.env s cur psub nr ltrees
+                | _ =>
+                  let (mDest, st1) ← lowerPlace? T bundle key.env dest cur psub nr ltrees
+                  if peTyFn localsMap mDest == some unitTy then
+                    pure (.Assign mDest (.Tuple [] unitTy), st1)
+                  else
+                    let destIntTy := match peTyFn localsMap mDest with
+                      | some (.Int it) => it
+                      | _ => u8IntTy
+                    pure (.Assign mDest (.Constant (.Int 0) (.Int destIntTy)), st1)
+              | _ => lowerStmt? T bundle key.env s cur psub nr ltrees
+            mStmts := mStmts ++ [ms]
+            cur := st'
+        let mTerm : Terminator ← match blk.terminator with
+          | .Drop place ty callee nextBlock unwindBlock packAlign? packedSub? placeDeads => do
+            let resolvedCallee ← resolveCalleeFull? T bundle key.env callee
+            let needsDrop ← dropCalleeNeedsDrop? T bundle key.env callee resolvedCallee
+            let placeDeadStmts : List Statement :=
+              (placeDeads.filter fun l => !psub.any (·.1 == l)).map fun l => .StorageDead ⟨mkName l⟩
+            if !needsDrop then
+              let discPlaces ← colPlace place
+              for dp in discPlaces do
+                let (mDp, stD) ← lowerPlace? T bundle key.env dp cur psub nr ltrees
+                mStmts := mStmts ++ [.PlaceMention mDp]
+                cur := stD
+              let (mPlace, _, st1) ← lowerPlaceCore? T bundle key.env place cur psub nr true ltrees
+              cur := st1
+              mStmts := mStmts ++ (.PlaceMention mPlace :: placeDeadStmts)
+              pure (.Goto ⟨mkName nextBlock⟩)
+            else
+              let needStage : Bool ← match packAlign? with
+                | some packN =>
+                  let r ← resolvePoly? T bundle key.env ty true
+                  match r.pointee.layout with
+                  | .Sized _ al => pure (al.bytes.toNat > packN)
+                  | _ => throw "out-of-scope: packed-unsized-drop: dropping unsized field of #[repr(packed)] struct"
+                | none => pure false
+              let retLocId := nextLid
+              nextLid := nextLid + 1
+              let retLoc : LocalName := ⟨mkName retLocId⟩
+              localsMap := (localsMap.insert retLoc unitTy).2
+              let afterBbId := nextBid
+              nextBid := nextBid + 1
+              let afterBb : BbName := ⟨mkName afterBbId⟩
+              let dropMentionsCyclic : Bool :=
+                !nr.isEmpty &&
+                (mentionsNr place ||
+                  match packedSub? with
+                  | some (base, _, _) => mentionsNr base
+                  | none => false)
+              let calleeCyclicArgs : List Nat := if dropMentionsCyclic then [0] else []
+              if needStage then
+                let mTy ← resolvePolyTy? T bundle key.env ty
+                let some (.Sized _ _) := mTy.layout? T
+                  | throw "out-of-scope: packed-unsized-drop: dropping unsized field of #[repr(packed)] struct"
+                let rawPtrTy : PtrType := .Raw (match mTy.layout? T with | some lay => lay.metaKind | none => mTy.metaKind)
+                let tmpLocId := nextLid
+                nextLid := nextLid + 1
+                let tmpLoc : LocalName := ⟨mkName tmpLocId⟩
+                localsMap := (localsMap.insert tmpLoc mTy).2
+                let stageLoadExpr : ValueExpr ← match packedSub? with
+                  | some (base, fromIdx, count) =>
+                    let discPlaces ← colPlace base
+                    for dp in discPlaces do
+                      let (mDp, stD) ← lowerPlace? T bundle key.env dp cur psub nr ltrees
+                      mStmts := mStmts ++ [.PlaceMention mDp]
+                      cur := stD
+                    let (mBase, st1) ← lowerPlace? T bundle key.env base cur psub nr ltrees
+                    cur := st1
+                    let usizeTy : Ty := .Int (IntType.usizeTy T)
+                    let elemLoads := (List.range count).map fun i =>
+                      ValueExpr.Load (.Index mBase (.Constant (.Int (Int.ofNat (fromIdx + i))) usizeTy))
+                    pure (ValueExpr.Tuple elemLoads mTy)
+                  | none =>
+                    let discPlaces ← colPlace place
+                    for dp in discPlaces do
+                      let (mDp, stD) ← lowerPlace? T bundle key.env dp cur psub nr ltrees
+                      mStmts := mStmts ++ [.PlaceMention mDp]
+                      cur := stD
+                    let (mPlace, st1) ← lowerPlace? T bundle key.env place cur psub nr ltrees
+                    cur := st1
+                    pure (ValueExpr.Load mPlace)
+                let doValidate := tyNeedsValidate mTy && !dropMentionsCyclic
+                mStmts := mStmts ++
+                  [Statement.StorageLive tmpLoc, Statement.Assign (.Local tmpLoc) stageLoadExpr] ++
+                  (if doValidate then [Statement.Validate (.Local tmpLoc) false] else []) ++
+                  [Statement.StorageLive retLoc]
+                let deadStmts : List Statement := .StorageDead tmpLoc :: .StorageDead retLoc :: placeDeadStmts
+                blocksMap := (blocksMap.insert afterBb {
+                  statements := deadStmts
+                  terminator := .Goto ⟨mkName nextBlock⟩
+                  kind := blk.kind
+                }).2
+                let uwBb? ← match unwindBlock with
+                  | none => pure none
+                  | some u =>
+                    let uwBbId := nextBid
+                    nextBid := nextBid + 1
+                    let uwBb : BbName := ⟨mkName uwBbId⟩
+                    let uwKind : BbKind :=
+                      match pfun.blocks.find? (fun (p : Nat × PolyBasicBlock) => p.1 == u) with
+                      | some (_, ublk) => ublk.kind
+                      | none => match blk.kind with | .Regular => .Cleanup | _ => .Terminate
+                    blocksMap := (blocksMap.insert uwBb {
+                      statements := deadStmts
+                      terminator := .Goto ⟨mkName u⟩
+                      kind := uwKind
+                    }).2
+                    pure (some uwBb)
+                let (dropTerm, st2) ← lowerResolvedCall? T bundle resolvedCallee .Rust
+                  [.ByValue (.AddrOf (.Local tmpLoc) rawPtrTy)] (.Local retLoc)
+                  (some afterBb) uwBb? cur eff calleeCyclicArgs key.cyclicGids cyclicGraph?
+                cur := st2
+                pure dropTerm
+              else
+                let discPlaces ← colPlace place
+                for dp in discPlaces do
+                  let (mDp, stD) ← lowerPlace? T bundle key.env dp cur psub nr ltrees
+                  mStmts := mStmts ++ [.PlaceMention mDp]
+                  cur := stD
+                let mk ← resolveMetaKind? T bundle key.env ty
+                let rawPtrTy : PtrType := .Raw mk
+                let (mPlace, _, st1) ← lowerPlaceCore? T bundle key.env place cur psub nr true ltrees
+                cur := st1
+                mStmts := mStmts ++ [Statement.StorageLive retLoc]
+                let deadStmts : List Statement := .StorageDead retLoc :: placeDeadStmts
+                blocksMap := (blocksMap.insert afterBb {
+                  statements := deadStmts
+                  terminator := .Goto ⟨mkName nextBlock⟩
+                  kind := blk.kind
+                }).2
+                let uwBb? ← match unwindBlock with
+                  | none => pure none
+                  | some u =>
+                    let uwBbId := nextBid
+                    nextBid := nextBid + 1
+                    let uwBb : BbName := ⟨mkName uwBbId⟩
+                    let uwKind : BbKind :=
+                      match pfun.blocks.find? (fun (p : Nat × PolyBasicBlock) => p.1 == u) with
+                      | some (_, ublk) => ublk.kind
+                      | none => match blk.kind with | .Regular => .Cleanup | _ => .Terminate
+                    blocksMap := (blocksMap.insert uwBb {
+                      statements := deadStmts
+                      terminator := .Goto ⟨mkName u⟩
+                      kind := uwKind
+                    }).2
+                    pure (some uwBb)
+                let (dropTerm, st2) ← lowerResolvedCall? T bundle resolvedCallee .Rust
+                  [.ByValue (.AddrOf mPlace rawPtrTy)] (.Local retLoc)
+                  (some afterBb) uwBb? cur eff calleeCyclicArgs key.cyclicGids cyclicGraph?
+                cur := st2
+                pure dropTerm
+          | .Call callee _ args ret nextOpt _ => do
+            let rc ← resolveCalleeFull? T bundle key.env callee
+            match rc with
+            | .noopDestruct =>
+              match args with
+              | [.ByValue (.AddrOf p _)] =>
+                let discPlaces ← colPlace p
+                for dp in discPlaces do
+                  let (mDp, stD) ← lowerPlace? T bundle key.env dp cur psub nr ltrees
+                  mStmts := mStmts ++ [.PlaceMention mDp]
+                  cur := stD
+                let (mP, _, st1) ← lowerPlaceCore? T bundle key.env p cur psub nr true ltrees
+                cur := st1
+                mStmts := mStmts ++ [.PlaceMention mP]
+              | _ => pure ()
+              let retDiscPlaces ← colPlace ret
+              for dp in retDiscPlaces do
+                let (mDp, stD) ← lowerPlace? T bundle key.env dp cur psub nr ltrees
+                mStmts := mStmts ++ [.PlaceMention mDp]
+                cur := stD
+              let (mRet, stR) ← lowerPlace? T bundle key.env ret cur psub nr ltrees
+              cur := stR
+              if peTyFn localsMap mRet == some unitTy then
+                mStmts := mStmts ++ [.Assign mRet (.Tuple [] unitTy)]
+              pure (match nextOpt with | some nb => .Goto ⟨mkName nb⟩ | none => .Unreachable)
+            | _ =>
+              let discPlaces ← colTerm blk.terminator
+              for dp in discPlaces do
+                let (mDp, stD) ← lowerPlace? T bundle key.env dp cur psub nr ltrees
+                mStmts := mStmts ++ [.PlaceMention mDp]
+                cur := stD
+              let (mt, st'') ← lowerTerm? T bundle key.env blk.terminator cur psub
+                eff nr key.cyclicGids cyclicGraph? ltrees
+              cur := st''
+              pure mt
+          | _ => do
+            let discPlaces ← colTerm blk.terminator
+            for dp in discPlaces do
+              let (mDp, stD) ← lowerPlace? T bundle key.env dp cur psub nr ltrees
+              mStmts := mStmts ++ [.PlaceMention mDp]
+              cur := stD
+            let (mt, st'') ← lowerTerm? T bundle key.env blk.terminator cur psub
+              eff nr key.cyclicGids cyclicGraph? ltrees
+            cur := st''
+            pure mt
+        blocksMap := (blocksMap.insert ⟨mkName bid⟩ {
+          statements := mStmts
+          terminator := mTerm
+          kind := blk.kind
+        }).2
+      let mut startBb : BbName := ⟨mkName pfun.start⟩
+      if pfun.constInitKind == .ConstOrPromoted then
+        let retLocal : LocalName := ⟨mkName pfun.ret⟩
+        let some retTy := localsMap.get retLocal
+          | throw s!"const/promoted initializer `{pfun.name}` missing return local #{pfun.ret}"
+        let (retBufName, flagName, _, cur1) ← ensureConstInitCache? T pfun key retTy cur
+        cur := cur1
+        let flagTmpLoc : LocalName := ⟨mkName nextLid⟩
+        let unitTmpLoc : LocalName := ⟨mkName (nextLid + 1)⟩
+        nextLid := nextLid + 2
+        let entryBb : BbName := ⟨mkName nextBid⟩
+        let checkBb : BbName := ⟨mkName (nextBid + 1)⟩
+        let goBb : BbName := ⟨mkName (nextBid + 2)⟩
+        let storeRetBb : BbName := ⟨mkName (nextBid + 3)⟩
+        let doneRetBb : BbName := ⟨mkName (nextBid + 4)⟩
+        let cachedBb : BbName := ⟨mkName (nextBid + 5)⟩
+        nextBid := nextBid + 6
+        localsMap := ((localsMap.insert flagTmpLoc (.Int u8IntTy)).2.insert unitTmpLoc unitTy).2
+        let rawPtrTy : Ty := .Ptr (.Raw .None)
+        let retBufPtrExpr : ValueExpr :=
+          .Constant (.GlobalPointer { name := retBufName, offset := Size.ZERO }) rawPtrTy
+        let flagPtrExpr : ValueExpr :=
+          .Constant (.GlobalPointer { name := flagName, offset := Size.ZERO }) rawPtrTy
+        let retBufPlace : PlaceExpr := .Deref retBufPtrExpr retTy
+        let constU8 := fun (v : Int) => ValueExpr.Constant (.Int v) (.Int u8IntTy)
+        let blocksRewritten := blocksMap.entries.foldl (fun acc (bn, b) =>
+          let b' := match b.terminator with
+            | .Return => if b.kind == .Regular then { b with terminator := .Goto storeRetBb } else b
+            | _ => b
+          (acc.insert bn b').2) SpecMap.empty
+        let extraBlks : List (BbName × BasicBlock) := [
+          (entryBb, {
+            statements := [.StorageLive flagTmpLoc]
+            terminator := .Intrinsic .AtomicLoad [flagPtrExpr] (.Local flagTmpLoc) (some checkBb)
+            kind := .Regular
+          }),
+          (checkBb, {
+            statements := []
+            terminator := .Switch (.Load (.Local flagTmpLoc))
+              ((SpecMap.empty.insert 0 goBb).2) cachedBb
+            kind := .Regular
+          }),
+          (goBb, {
+            statements := [.StorageDead flagTmpLoc]
+            terminator := .Goto ⟨mkName pfun.start⟩
+            kind := .Regular
+          }),
+          (storeRetBb, {
+            statements := [.Assign retBufPlace (.Load (.Local retLocal)), .StorageLive unitTmpLoc]
+            terminator := .Intrinsic .AtomicStore [flagPtrExpr, constU8 1] (.Local unitTmpLoc) (some doneRetBb)
+            kind := .Regular
+          }),
+          (doneRetBb, {
+            statements := [.StorageDead unitTmpLoc]
+            terminator := .Return
+            kind := .Regular
+          }),
+          (cachedBb, {
+            statements := [.StorageDead flagTmpLoc, .Assign (.Local retLocal) (.Load retBufPlace)]
+            terminator := .Return
+            kind := .Regular
+          })
+        ]
+        blocksMap := extraBlks.foldl (fun acc (bn, b) => (acc.insert bn b).2) blocksRewritten
+        startBb := entryBb
+      return ({
+        locals := localsMap
+        args := pfun.args.map (fun l => ⟨mkName l⟩)
+        ret := ⟨mkName pfun.ret⟩
+        calling_convention := pfun.callingConvention
+        blocks := blocksMap
+        start := startBb
+        implicit_writes := pfun.implicitWrites
+      }, cur)) : Except String (Function × MonoState)) = .ok (fn, st')) :
+    WorklistStepInv cur0 st' ∧
+    ((do
+      let mut localsMap := localsMap0
+      let mut cur := withWlHead hd cur0
+      let maxArgRet := pfun.args.foldl max pfun.ret
+      let mut nextLid := 1 + pfun.locals.foldl (fun m p => max m p.1) maxArgRet
+      let mut nextBid := 1 + pfun.blocks.foldl (fun m p => max m p.1) pfun.start
+      let mut blocksMap : SpecMap BbName BasicBlock := SpecMap.empty
+      for (bid, blk) in pfun.blocks do
+        let mut mStmts : List Statement := []
+        for s in blk.statements do
+          let skipStmt := match s with
+            | .StorageLive loc | .StorageDead loc => psub.any (·.1 == loc)
+            | .Validate p fnEntry =>
+              (!nr.isEmpty && mentionsNr p) ||
+              (!fnEntry && match p with
+                | .Local lid =>
+                  match localsMap.get ⟨mkName lid⟩ with
+                  | some lty => !tyNeedsValidate lty
+                  | none => false
+                | _ => false)
+            | _ => false
+          if !skipStmt then
+            let discPlaces ← colStmt s
+            for dp in discPlaces do
+              let (mDp, stD) ← lowerPlace? T bundle key.env dp cur psub nr ltrees
+              mStmts := mStmts ++ [.PlaceMention mDp]
+              cur := stD
+            let (ms, st') ← match s with
+              | .Assign dest (.GetDiscriminant place (some ptId)) => do
+                let mPt ← resolvePolyTy? T bundle key.env ptId
+                match mPt with
+                | .Enum _ enumDiscTy _ _ _ =>
+                  let (mDest, st1) ← lowerPlace? T bundle key.env dest cur psub nr ltrees
+                  match peTyFn localsMap mDest with
+                  | some (.Int destIt) =>
+                    if destIt != enumDiscTy then
+                      let (mPlace, st2) ← lowerPlace? T bundle key.env place st1 psub nr ltrees
+                      pure (.Assign mDest (.UnOp (.Cast (.IntToInt destIt)) (.GetDiscriminant mPlace)), st2)
+                    else
+                      lowerStmt? T bundle key.env s cur psub nr ltrees
+                  | _ =>
+                    lowerStmt? T bundle key.env s cur psub nr ltrees
+                | _ =>
+                  let (mDest, st1) ← lowerPlace? T bundle key.env dest cur psub nr ltrees
+                  if peTyFn localsMap mDest == some unitTy then
+                    pure (.Assign mDest (.Tuple [] unitTy), st1)
+                  else
+                    let destIntTy := match peTyFn localsMap mDest with
+                      | some (.Int it) => it
+                      | _ => u8IntTy
+                    pure (.Assign mDest (.Constant (.Int 0) (.Int destIntTy)), st1)
+              | _ => lowerStmt? T bundle key.env s cur psub nr ltrees
+            mStmts := mStmts ++ [ms]
+            cur := st'
+        let mTerm : Terminator ← match blk.terminator with
+          | .Drop place ty callee nextBlock unwindBlock packAlign? packedSub? placeDeads => do
+            let resolvedCallee ← resolveCalleeFull? T bundle key.env callee
+            let needsDrop ← dropCalleeNeedsDrop? T bundle key.env callee resolvedCallee
+            let placeDeadStmts : List Statement :=
+              (placeDeads.filter fun l => !psub.any (·.1 == l)).map fun l => .StorageDead ⟨mkName l⟩
+            if !needsDrop then
+              let discPlaces ← colPlace place
+              for dp in discPlaces do
+                let (mDp, stD) ← lowerPlace? T bundle key.env dp cur psub nr ltrees
+                mStmts := mStmts ++ [.PlaceMention mDp]
+                cur := stD
+              let (mPlace, _, st1) ← lowerPlaceCore? T bundle key.env place cur psub nr true ltrees
+              cur := st1
+              mStmts := mStmts ++ (.PlaceMention mPlace :: placeDeadStmts)
+              pure (.Goto ⟨mkName nextBlock⟩)
+            else
+              let needStage : Bool ← match packAlign? with
+                | some packN =>
+                  let r ← resolvePoly? T bundle key.env ty true
+                  match r.pointee.layout with
+                  | .Sized _ al => pure (al.bytes.toNat > packN)
+                  | _ => throw "out-of-scope: packed-unsized-drop: dropping unsized field of #[repr(packed)] struct"
+                | none => pure false
+              let retLocId := nextLid
+              nextLid := nextLid + 1
+              let retLoc : LocalName := ⟨mkName retLocId⟩
+              localsMap := (localsMap.insert retLoc unitTy).2
+              let afterBbId := nextBid
+              nextBid := nextBid + 1
+              let afterBb : BbName := ⟨mkName afterBbId⟩
+              let dropMentionsCyclic : Bool :=
+                !nr.isEmpty &&
+                (mentionsNr place ||
+                  match packedSub? with
+                  | some (base, _, _) => mentionsNr base
+                  | none => false)
+              let calleeCyclicArgs : List Nat := if dropMentionsCyclic then [0] else []
+              if needStage then
+                let mTy ← resolvePolyTy? T bundle key.env ty
+                let some (.Sized _ _) := mTy.layout? T
+                  | throw "out-of-scope: packed-unsized-drop: dropping unsized field of #[repr(packed)] struct"
+                let rawPtrTy : PtrType := .Raw (match mTy.layout? T with | some lay => lay.metaKind | none => mTy.metaKind)
+                let tmpLocId := nextLid
+                nextLid := nextLid + 1
+                let tmpLoc : LocalName := ⟨mkName tmpLocId⟩
+                localsMap := (localsMap.insert tmpLoc mTy).2
+                let stageLoadExpr : ValueExpr ← match packedSub? with
+                  | some (base, fromIdx, count) =>
+                    let discPlaces ← colPlace base
+                    for dp in discPlaces do
+                      let (mDp, stD) ← lowerPlace? T bundle key.env dp cur psub nr ltrees
+                      mStmts := mStmts ++ [.PlaceMention mDp]
+                      cur := stD
+                    let (mBase, st1) ← lowerPlace? T bundle key.env base cur psub nr ltrees
+                    cur := st1
+                    let usizeTy : Ty := .Int (IntType.usizeTy T)
+                    let elemLoads := (List.range count).map fun i =>
+                      ValueExpr.Load (.Index mBase (.Constant (.Int (Int.ofNat (fromIdx + i))) usizeTy))
+                    pure (ValueExpr.Tuple elemLoads mTy)
+                  | none =>
+                    let discPlaces ← colPlace place
+                    for dp in discPlaces do
+                      let (mDp, stD) ← lowerPlace? T bundle key.env dp cur psub nr ltrees
+                      mStmts := mStmts ++ [.PlaceMention mDp]
+                      cur := stD
+                    let (mPlace, st1) ← lowerPlace? T bundle key.env place cur psub nr ltrees
+                    cur := st1
+                    pure (ValueExpr.Load mPlace)
+                let doValidate := tyNeedsValidate mTy && !dropMentionsCyclic
+                mStmts := mStmts ++
+                  [Statement.StorageLive tmpLoc, Statement.Assign (.Local tmpLoc) stageLoadExpr] ++
+                  (if doValidate then [Statement.Validate (.Local tmpLoc) false] else []) ++
+                  [Statement.StorageLive retLoc]
+                let deadStmts : List Statement := .StorageDead tmpLoc :: .StorageDead retLoc :: placeDeadStmts
+                blocksMap := (blocksMap.insert afterBb {
+                  statements := deadStmts
+                  terminator := .Goto ⟨mkName nextBlock⟩
+                  kind := blk.kind
+                }).2
+                let uwBb? ← match unwindBlock with
+                  | none => pure none
+                  | some u =>
+                    let uwBbId := nextBid
+                    nextBid := nextBid + 1
+                    let uwBb : BbName := ⟨mkName uwBbId⟩
+                    let uwKind : BbKind :=
+                      match pfun.blocks.find? (fun (p : Nat × PolyBasicBlock) => p.1 == u) with
+                      | some (_, ublk) => ublk.kind
+                      | none => match blk.kind with | .Regular => .Cleanup | _ => .Terminate
+                    blocksMap := (blocksMap.insert uwBb {
+                      statements := deadStmts
+                      terminator := .Goto ⟨mkName u⟩
+                      kind := uwKind
+                    }).2
+                    pure (some uwBb)
+                let (dropTerm, st2) ← lowerResolvedCall? T bundle resolvedCallee .Rust
+                  [.ByValue (.AddrOf (.Local tmpLoc) rawPtrTy)] (.Local retLoc)
+                  (some afterBb) uwBb? cur eff calleeCyclicArgs key.cyclicGids cyclicGraph?
+                cur := st2
+                pure dropTerm
+              else
+                let discPlaces ← colPlace place
+                for dp in discPlaces do
+                  let (mDp, stD) ← lowerPlace? T bundle key.env dp cur psub nr ltrees
+                  mStmts := mStmts ++ [.PlaceMention mDp]
+                  cur := stD
+                let mk ← resolveMetaKind? T bundle key.env ty
+                let rawPtrTy : PtrType := .Raw mk
+                let (mPlace, _, st1) ← lowerPlaceCore? T bundle key.env place cur psub nr true ltrees
+                cur := st1
+                mStmts := mStmts ++ [Statement.StorageLive retLoc]
+                let deadStmts : List Statement := .StorageDead retLoc :: placeDeadStmts
+                blocksMap := (blocksMap.insert afterBb {
+                  statements := deadStmts
+                  terminator := .Goto ⟨mkName nextBlock⟩
+                  kind := blk.kind
+                }).2
+                let uwBb? ← match unwindBlock with
+                  | none => pure none
+                  | some u =>
+                    let uwBbId := nextBid
+                    nextBid := nextBid + 1
+                    let uwBb : BbName := ⟨mkName uwBbId⟩
+                    let uwKind : BbKind :=
+                      match pfun.blocks.find? (fun (p : Nat × PolyBasicBlock) => p.1 == u) with
+                      | some (_, ublk) => ublk.kind
+                      | none => match blk.kind with | .Regular => .Cleanup | _ => .Terminate
+                    blocksMap := (blocksMap.insert uwBb {
+                      statements := deadStmts
+                      terminator := .Goto ⟨mkName u⟩
+                      kind := uwKind
+                    }).2
+                    pure (some uwBb)
+                let (dropTerm, st2) ← lowerResolvedCall? T bundle resolvedCallee .Rust
+                  [.ByValue (.AddrOf mPlace rawPtrTy)] (.Local retLoc)
+                  (some afterBb) uwBb? cur eff calleeCyclicArgs key.cyclicGids cyclicGraph?
+                cur := st2
+                pure dropTerm
+          | .Call callee _ args ret nextOpt _ => do
+            let rc ← resolveCalleeFull? T bundle key.env callee
+            match rc with
+            | .noopDestruct =>
+              match args with
+              | [.ByValue (.AddrOf p _)] =>
+                let discPlaces ← colPlace p
+                for dp in discPlaces do
+                  let (mDp, stD) ← lowerPlace? T bundle key.env dp cur psub nr ltrees
+                  mStmts := mStmts ++ [.PlaceMention mDp]
+                  cur := stD
+                let (mP, _, st1) ← lowerPlaceCore? T bundle key.env p cur psub nr true ltrees
+                cur := st1
+                mStmts := mStmts ++ [.PlaceMention mP]
+              | _ => pure ()
+              let retDiscPlaces ← colPlace ret
+              for dp in retDiscPlaces do
+                let (mDp, stD) ← lowerPlace? T bundle key.env dp cur psub nr ltrees
+                mStmts := mStmts ++ [.PlaceMention mDp]
+                cur := stD
+              let (mRet, stR) ← lowerPlace? T bundle key.env ret cur psub nr ltrees
+              cur := stR
+              if peTyFn localsMap mRet == some unitTy then
+                mStmts := mStmts ++ [.Assign mRet (.Tuple [] unitTy)]
+              pure (match nextOpt with | some nb => .Goto ⟨mkName nb⟩ | none => .Unreachable)
+            | _ =>
+              let discPlaces ← colTerm blk.terminator
+              for dp in discPlaces do
+                let (mDp, stD) ← lowerPlace? T bundle key.env dp cur psub nr ltrees
+                mStmts := mStmts ++ [.PlaceMention mDp]
+                cur := stD
+              let (mt, st'') ← lowerTerm? T bundle key.env blk.terminator cur psub
+                eff nr key.cyclicGids cyclicGraph? ltrees
+              cur := st''
+              pure mt
+          | _ => do
+            let discPlaces ← colTerm blk.terminator
+            for dp in discPlaces do
+              let (mDp, stD) ← lowerPlace? T bundle key.env dp cur psub nr ltrees
+              mStmts := mStmts ++ [.PlaceMention mDp]
+              cur := stD
+            let (mt, st'') ← lowerTerm? T bundle key.env blk.terminator cur psub
+              eff nr key.cyclicGids cyclicGraph? ltrees
+            cur := st''
+            pure mt
+        blocksMap := (blocksMap.insert ⟨mkName bid⟩ {
+          statements := mStmts
+          terminator := mTerm
+          kind := blk.kind
+        }).2
+      let mut startBb : BbName := ⟨mkName pfun.start⟩
+      if pfun.constInitKind == .ConstOrPromoted then
+        let retLocal : LocalName := ⟨mkName pfun.ret⟩
+        let some retTy := localsMap.get retLocal
+          | throw s!"const/promoted initializer `{pfun.name}` missing return local #{pfun.ret}"
+        let (retBufName, flagName, _, cur1) ← ensureConstInitCache? T pfun key retTy cur
+        cur := cur1
+        let flagTmpLoc : LocalName := ⟨mkName nextLid⟩
+        let unitTmpLoc : LocalName := ⟨mkName (nextLid + 1)⟩
+        nextLid := nextLid + 2
+        let entryBb : BbName := ⟨mkName nextBid⟩
+        let checkBb : BbName := ⟨mkName (nextBid + 1)⟩
+        let goBb : BbName := ⟨mkName (nextBid + 2)⟩
+        let storeRetBb : BbName := ⟨mkName (nextBid + 3)⟩
+        let doneRetBb : BbName := ⟨mkName (nextBid + 4)⟩
+        let cachedBb : BbName := ⟨mkName (nextBid + 5)⟩
+        nextBid := nextBid + 6
+        localsMap := ((localsMap.insert flagTmpLoc (.Int u8IntTy)).2.insert unitTmpLoc unitTy).2
+        let rawPtrTy : Ty := .Ptr (.Raw .None)
+        let retBufPtrExpr : ValueExpr :=
+          .Constant (.GlobalPointer { name := retBufName, offset := Size.ZERO }) rawPtrTy
+        let flagPtrExpr : ValueExpr :=
+          .Constant (.GlobalPointer { name := flagName, offset := Size.ZERO }) rawPtrTy
+        let retBufPlace : PlaceExpr := .Deref retBufPtrExpr retTy
+        let constU8 := fun (v : Int) => ValueExpr.Constant (.Int v) (.Int u8IntTy)
+        let blocksRewritten := blocksMap.entries.foldl (fun acc (bn, b) =>
+          let b' := match b.terminator with
+            | .Return => if b.kind == .Regular then { b with terminator := .Goto storeRetBb } else b
+            | _ => b
+          (acc.insert bn b').2) SpecMap.empty
+        let extraBlks : List (BbName × BasicBlock) := [
+          (entryBb, {
+            statements := [.StorageLive flagTmpLoc]
+            terminator := .Intrinsic .AtomicLoad [flagPtrExpr] (.Local flagTmpLoc) (some checkBb)
+            kind := .Regular
+          }),
+          (checkBb, {
+            statements := []
+            terminator := .Switch (.Load (.Local flagTmpLoc))
+              ((SpecMap.empty.insert 0 goBb).2) cachedBb
+            kind := .Regular
+          }),
+          (goBb, {
+            statements := [.StorageDead flagTmpLoc]
+            terminator := .Goto ⟨mkName pfun.start⟩
+            kind := .Regular
+          }),
+          (storeRetBb, {
+            statements := [.Assign retBufPlace (.Load (.Local retLocal)), .StorageLive unitTmpLoc]
+            terminator := .Intrinsic .AtomicStore [flagPtrExpr, constU8 1] (.Local unitTmpLoc) (some doneRetBb)
+            kind := .Regular
+          }),
+          (doneRetBb, {
+            statements := [.StorageDead unitTmpLoc]
+            terminator := .Return
+            kind := .Regular
+          }),
+          (cachedBb, {
+            statements := [.StorageDead flagTmpLoc, .Assign (.Local retLocal) (.Load retBufPlace)]
+            terminator := .Return
+            kind := .Regular
+          })
+        ]
+        blocksMap := extraBlks.foldl (fun acc (bn, b) => (acc.insert bn b).2) blocksRewritten
+        startBb := entryBb
+      return ({
+        locals := localsMap
+        args := pfun.args.map (fun l => ⟨mkName l⟩)
+        ret := ⟨mkName pfun.ret⟩
+        calling_convention := pfun.callingConvention
+        blocks := blocksMap
+        start := startBb
+        implicit_writes := pfun.implicitWrites
+      }, cur)) : Except String (Function × MonoState)) = .ok (fn, withWlHead hd st') := by
+  dsimp only at h ⊢
+  obtain ⟨resOuter, hforOuter, hret⟩ := except_bind_ok h
+  have hforW := list_forIn_wl_gen pfun.blocks
+    (fun q => q.2.1) (fun q => (q.1, withWlHead hd q.2.1, q.2.2)) _
+    (fun x _ q stp hstp => by
       try dsimp only at hstp ⊢
       obtain ⟨resIn, hforIn, hterm⟩ := except_bind_ok hstp
-      obtain ⟨⟨mTerm, st''⟩, ht, hfin⟩ := except_bind_ok hterm
-      have hfin' := except_pure_ok_eq hfin; cases hfin'
-      have hInW := list_forIn_worklist_step _ _ $hd (fun st_s _ q mQ sstep hsstep => by
+      have hInW := list_forIn_worklist_step_goal x.2.statements _ hd (fun st_s _ qS mQ sstep hsstep => by
           try dsimp only at hsstep ⊢
-          rcases if_bool_cases hsstep with ⟨hcond, hsstep⟩ | ⟨hcond, hsstep⟩
-          · simp only [hcond, ↓reduceIte]
-            cases hls : lowerStmt? $T $bundle ($key).env st_s q $psub $nr $ltrees with
-            | error _ => rw [hls] at hsstep; cases hsstep
-            | ok p =>
-              rw [hls] at hsstep; dsimp only at hsstep
-              cases hsstep
-              have hlsW := lowerStmt?_worklist_step $T $bundle ($key).env st_s q p.2 p.1 $psub $nr $ltrees $hd hls
-              refine ⟨hlsW.1, ?_⟩
-              simp only [hlsW.2, pure, Except.pure]
-          · simp only [hcond, Bool.false_eq_true, ↓reduceIte]
-            cases hsstep
-            exact ⟨WorklistStepInv.refl q, rfl⟩)
-          s resIn.1 [] resIn.2 hforIn
-      have htW := lowerTerm?_worklist_step $T $bundle ($key).env x.2.terminator resIn.1 st'' mTerm $psub $eff $nr $cgids $ltrees $hd ht
-      refine ⟨WorklistStepInv.trans hInW.1 htW.1, ?_⟩
+          exact poly_fn_stmt_if_step_wl T bundle key.env psub nr ltrees hd _ _ _ st_s qS mQ sstep hsstep)
+          q.2.1 resIn.1 [] resIn.2 hforIn
       first | rw [hInW.2] | erw [hInW.2]
-      simp only [bind, Except.bind, htW.2, pure, Except.pure])
-      $cur0 resOuter.1 SpecMap.empty resOuter.2 hforOuter
-  rw [hforW.2]
-  dsimp only [bind, Except.bind]
-  cases hci : (($pfun).constInitKind == ConstInitKind.ConstOrPromoted)
+      try dsimp only
+      try (first | rw [except_ok_bind_eq] | rw [bind_except_ok_eq])
+      refine poly_fn_blk_term_wl T bundle key.env pfun.blocks psub eff nr key.cyclicGids _ ltrees hd
+        stp x.1 x.2.kind x.2.terminator q resIn.1 resIn.2 colPlace colTerm peTyFn mentionsNr hInW.1 ?_
+      exact hterm)
+      (localsMap0, cur0, _, _, SpecMap.empty) resOuter hforOuter
+  dsimp only at hforW
+  first | rw [hforW.2] | erw [hforW.2]
+  try dsimp only
+  try (first | rw [except_ok_bind_eq] | rw [bind_except_ok_eq])
+  cases hci : (pfun.constInitKind == ConstInitKind.ConstOrPromoted)
   · simp only [hci, Bool.false_eq_true, ↓reduceIte, pure, Except.pure] at hret ⊢
     cases hret
     exact ⟨hforW.1, rfl⟩
   · simp only [hci, ↓reduceIte, bind, Except.bind] at hret ⊢
-    cases hretL : ($localsMap).get { raw := mkName ($pfun).ret } with
+    cases hretL : resOuter.1.get { raw := mkName pfun.ret } with
     | none =>
       rw [hretL] at hret; simp only [throw, MonadExcept.throw, throwThe, MonadExceptOf.throw] at hret; cases hret
     | some retTy =>
       rw [hretL] at hret; dsimp only at hret ⊢
       obtain ⟨⟨retBufName, flagName, lockName, cur3⟩, hec, hret⟩ := except_bind_ok hret
-      have hecW := ensureConstInitCache?_worklist_step $T $pfun $key retTy resOuter.1 cur3
-        retBufName flagName lockName $hd hec
+      have hecW := ensureConstInitCache?_worklist_step T pfun key retTy resOuter.2.1 cur3
+        retBufName flagName lockName hd hec
       rw [hecW.2]
       dsimp only at hret ⊢
       have hret' := except_pure_ok_eq hret; cases hret'
-      exact ⟨WorklistStepInv.trans hforW.1 hecW.1, rfl⟩))
+      exact ⟨WorklistStepInv.trans hforW.1 hecW.1, rfl⟩
+
+local macro "close_poly_fn_blk_wl" T:term "," bundle:term "," pfun:term "," localsMap:term "," key:term "," cur0:term "," psub:term "," eff:term "," nr:term "," _cgids:term "," ltrees:term "," hd:ident "," h:ident : tactic => `(tactic| (
+  exact poly_fn_blocks_loop_wl $T $bundle $pfun $key $localsMap $cur0 $psub $eff $nr _ $ltrees _ _ _ _ _ _ _ $hd $h))
+
+private theorem ite_not_throw_wl {α : Type} {P : Bool} {W : Prop}
+    {msg : String} {k1 k2 : Except String α} {r1 r2 : α}
+    (h : (if (!P) = true then (throw msg : Except String α) else k1) = .ok r1)
+    (hk : k1 = .ok r1 → W ∧ k2 = .ok r2) :
+    W ∧ (if (!P) = true then (throw msg : Except String α) else k2) = .ok r2 := by
+  cases hp : P
+  · simp only [hp, Bool.not_false, ↓reduceIte, throw, MonadExcept.throw, throwThe, MonadExceptOf.throw] at h
+    cases h
+  · simp only [hp, Bool.not_true, Bool.false_eq_true, ↓reduceIte] at h ⊢
+    exact hk h
+
+private theorem ite_branch_wl {W : Prop} {P : Bool} {α : Type}
+    {t1 f1 t2 f2 : Except String α} {r1 r2 : α}
+    (h : (if P = true then t1 else f1) = .ok r1)
+    (hf : f1 = .ok r1 → W ∧ f2 = .ok r2)
+    (ht : t1 = .ok r1 → W ∧ t2 = .ok r2) :
+    W ∧ (if P = true then t2 else f2) = .ok r2 := by
+  cases hp : P
+  · simp only [hp, Bool.false_eq_true, ↓reduceIte] at h ⊢; exact hf h
+  · simp only [hp, ↓reduceIte] at h ⊢; exact ht h
 
 local macro "close_nr_true_wl" T:term "," bundle:term "," pfun:term "," localsMap:term "," key:term "," cur1:term "," psub:term "," eff:term "," ltrees:term "," hd:ident "," h:ident : tactic => `(tactic| (
   obtain ⟨nr1, hnr1, h'⟩ := except_bind_ok $h
   obtain ⟨⟨noRetagLocals, locConv⟩, hnr2, h'⟩ := except_bind_ok h'
-  rw [hnr1]; dsimp only at h' ⊢
-  rw [hnr2]; dsimp only [bind, Except.bind] at h' ⊢
-  cases hlc : locConv
-  · rw [hlc] at h'
-    simp only [Bool.not_false, ↓reduceIte, throw, MonadExcept.throw, throwThe, MonadExceptOf.throw] at h'
-    cases h'
-  · rw [hlc] at h'
-    simp only [Bool.not_true, Bool.false_eq_true, ↓reduceIte] at h' ⊢
-    try dsimp only [bind, Except.bind] at h' ⊢
-    cases hne_nr : !noRetagLocals.isEmpty
-    · rw [hne_nr] at h'
-      simp only [Bool.false_eq_true, ↓reduceIte] at h' ⊢
-      close_poly_fn_blk_wl $T, $bundle, $pfun, $localsMap, $key, $cur1, $psub, $eff,
-        noRetagLocals, ($key).cyclicGids, $ltrees, $hd, h'
-    · rw [hne_nr] at h'
-      simp only [↓reduceIte] at h' ⊢
-      have hwarn := addWarning_worklist_step $cur1
-        s!"cyclic static reference initializer `{($pfun).name}` skips Tree Borrows retag on unwritten cyclic-static back-edge pointer"
-        $hd
-      refine And.imp (WorklistStepInv.trans hwarn.1) id ?_
-      rw [hwarn.2]
-      close_poly_fn_blk_wl $T, $bundle, $pfun, $localsMap, $key,
-        (addWarning $cur1 s!"cyclic static reference initializer `{($pfun).name}` skips Tree Borrows retag on unwritten cyclic-static back-edge pointer"),
-        $psub, $eff, noRetagLocals, ($key).cyclicGids, $ltrees, $hd, h'))
+  rw [hnr1]
+  try (first | rw [except_ok_bind_eq] | erw [bind_except_ok_eq])
+  rw [hnr2]
+  try (first | rw [except_ok_bind_eq] | erw [bind_except_ok_eq])
+  dsimp only at h' ⊢
+  refine ite_not_throw_wl h' fun h' => ?_
+  try dsimp only [bind, Except.bind] at h' ⊢
+  refine ite_branch_wl h' (fun h' => ?_) (fun h' => ?_)
+  · close_poly_fn_blk_wl $T, $bundle, $pfun, $localsMap, $key, $cur1, $psub, $eff,
+      noRetagLocals, ($key).cyclicGids, $ltrees, $hd, h'
+  · have hwarn := addWarning_worklist_step $cur1
+      s!"cyclic static reference initializer `{($pfun).name}` skips Tree Borrows retag on unwritten cyclic-static back-edge pointer"
+      $hd
+    refine And.imp (WorklistStepInv.trans hwarn.1) id ?_
+    rw [hwarn.2]
+    close_poly_fn_blk_wl $T, $bundle, $pfun, $localsMap, $key,
+      (addWarning $cur1 s!"cyclic static reference initializer `{($pfun).name}` skips Tree Borrows retag on unwritten cyclic-static back-edge pointer"),
+      $psub, $eff, noRetagLocals, ($key).cyclicGids, $ltrees, $hd, h'))
 
 local macro "prove_poly_locals_wl" pfun:term "," hd:ident "," hloc:ident : term => `(
   list_forIn_trd_worklist_step ($pfun).locals _ $hd
@@ -5918,12 +8699,14 @@ private theorem instantiatePolyFunction?_normal_no_cg_no_nr_wl (T : Type) [Targe
   obtain ⟨⟨localsMap, localTrees, stMid⟩, hloc, h⟩ := except_bind_ok h
   have hlocW := prove_poly_locals_wl pfun, hd, hloc
   first | rw [hlocW.2] | erw [hlocW.2]
-  simp only [bind, Except.bind] at h ⊢
+  first | rw [except_ok_bind_eq] | rw [bind_except_ok_eq]
   refine And.imp (WorklistStepInv.trans hlocW.1) id ?_
-  simp only [hconst, hne, Bool.false_eq_true, ↓reduceIte] at h ⊢
-  try simp only [hcg, Bool.false_eq_true, ↓reduceIte, pure, Except.pure, Bool.false_or] at h ⊢
-  try simp only [hnr, Bool.false_eq_true, ↓reduceIte] at h ⊢
-  try dsimp only at h ⊢
+  rw [hconst, ite_false_eq_true, hne, ite_false_eq_true] at h ⊢
+  rw [hcg, ite_false_eq_true] at h ⊢
+  try rw [except_pure_bind_eq] at h ⊢
+  try rw [except_ok_bind_eq] at h ⊢
+  try rw [bind_except_ok_eq] at h ⊢
+  rw [Bool.false_or, hnr, ite_false_eq_true] at h ⊢
   close_poly_fn_blk_wl T, bundle, pfun, localsMap, key, stMid, ([] : List (Nat × GlobalName × Ty)),
     (key.inStaticInit || false),
     ({} : Std.HashSet Nat), key.cyclicGids, localTrees, hd, h
@@ -5945,11 +8728,14 @@ private theorem instantiatePolyFunction?_normal_no_cg_nr_wl (T : Type) [Target T
   obtain ⟨⟨localsMap, localTrees, stMid⟩, hloc, h⟩ := except_bind_ok h
   have hlocW := prove_poly_locals_wl pfun, hd, hloc
   first | rw [hlocW.2] | erw [hlocW.2]
-  simp only [bind, Except.bind] at h ⊢
+  first | rw [except_ok_bind_eq] | rw [bind_except_ok_eq]
   refine And.imp (WorklistStepInv.trans hlocW.1) id ?_
-  simp only [hconst, hne, Bool.false_eq_true, ↓reduceIte] at h ⊢
-  try simp only [hcg, Bool.false_eq_true, ↓reduceIte, pure, Except.pure, Bool.false_or] at h ⊢
-  try simp only [hnr, ↓reduceIte] at h ⊢
+  rw [hconst, ite_false_eq_true, hne, ite_false_eq_true] at h ⊢
+  rw [hcg, ite_false_eq_true] at h ⊢
+  try rw [except_pure_bind_eq] at h ⊢
+  try rw [except_ok_bind_eq] at h ⊢
+  try rw [bind_except_ok_eq] at h ⊢
+  rw [Bool.false_or, hnr, ite_true_eq_true] at h ⊢
   close_nr_true_wl T, bundle, pfun, localsMap, key, stMid, ([] : List (Nat × GlobalName × Ty)),
     (key.inStaticInit || false), localTrees, hd, h
 
@@ -5969,13 +8755,14 @@ private theorem instantiatePolyFunction?_normal_cg_wl (T : Type) [Target T]
   obtain ⟨⟨localsMap, localTrees, stMid⟩, hloc, h⟩ := except_bind_ok h
   have hlocW := prove_poly_locals_wl pfun, hd, hloc
   first | rw [hlocW.2] | erw [hlocW.2]
-  simp only [bind, Except.bind] at h ⊢
+  first | rw [except_ok_bind_eq] | rw [bind_except_ok_eq]
   refine And.imp (WorklistStepInv.trans hlocW.1) id ?_
-  simp only [hconst, hne, Bool.false_eq_true, ↓reduceIte] at h ⊢
-  try simp only [hcg, ↓reduceIte] at h ⊢
+  rw [hconst, ite_false_eq_true, hne, ite_false_eq_true] at h ⊢
+  rw [hcg, ite_true_eq_true] at h ⊢
   obtain ⟨cyclicGraph?, hcgOk, h'⟩ := except_bind_ok h
-  rw [hcgOk]; dsimp only [bind, Except.bind] at h' ⊢
-  try simp only [Bool.true_or, ↓reduceIte] at h' ⊢
+  rw [hcgOk]
+  first | rw [except_ok_bind_eq] | rw [bind_except_ok_eq]
+  rw [Bool.true_or, ite_true_eq_true] at h' ⊢
   close_nr_true_wl T, bundle, pfun, localsMap, key, stMid, ([] : List (Nat × GlobalName × Ty)),
     (key.inStaticInit || false), localTrees, hd, h'
 
@@ -5996,17 +8783,19 @@ private theorem instantiatePolyFunction?_promoted_no_cg_no_nr_wl (T : Type) [Tar
   obtain ⟨⟨localsMap, localTrees, stMid⟩, hloc, h⟩ := except_bind_ok h
   have hlocW := prove_poly_locals_wl pfun, hd, hloc
   first | rw [hlocW.2] | erw [hlocW.2]
-  simp only [bind, Except.bind] at h ⊢
+  first | rw [except_ok_bind_eq] | rw [bind_except_ok_eq]
   refine And.imp (WorklistStepInv.trans hlocW.1) id ?_
-  simp only [hconst, hne, Bool.false_eq_true, ↓reduceIte] at h ⊢
+  rw [hconst, ite_false_eq_true, hne, ite_true_eq_true] at h ⊢
   obtain ⟨⟨cur1, promotedSubs⟩, hprom, h⟩ := except_bind_ok h
   have hpromW := poly_promoted_locals_wl T bundle pfun key.env stMid cur1 promotedSubs hd hprom
   first | rw [hpromW.2] | erw [hpromW.2]
-  try dsimp only [bind, Except.bind] at h ⊢
+  first | rw [except_ok_bind_eq] | rw [bind_except_ok_eq]
   refine And.imp (WorklistStepInv.trans hpromW.1) id ?_
-  try simp only [hcg, Bool.false_eq_true, ↓reduceIte, pure, Except.pure, Bool.false_or] at h ⊢
-  try simp only [hnr, Bool.false_eq_true, ↓reduceIte] at h ⊢
-  try dsimp only at h ⊢
+  rw [hcg, ite_false_eq_true] at h ⊢
+  try rw [except_pure_bind_eq] at h ⊢
+  try rw [except_ok_bind_eq] at h ⊢
+  try rw [bind_except_ok_eq] at h ⊢
+  rw [Bool.false_or, hnr, ite_false_eq_true] at h ⊢
   close_poly_fn_blk_wl T, bundle, pfun, localsMap, key, cur1, promotedSubs,
     (key.inStaticInit || true),
     ({} : Std.HashSet Nat), key.cyclicGids, localTrees, hd, h
@@ -6028,16 +8817,19 @@ private theorem instantiatePolyFunction?_promoted_no_cg_nr_wl (T : Type) [Target
   obtain ⟨⟨localsMap, localTrees, stMid⟩, hloc, h⟩ := except_bind_ok h
   have hlocW := prove_poly_locals_wl pfun, hd, hloc
   first | rw [hlocW.2] | erw [hlocW.2]
-  simp only [bind, Except.bind] at h ⊢
+  first | rw [except_ok_bind_eq] | rw [bind_except_ok_eq]
   refine And.imp (WorklistStepInv.trans hlocW.1) id ?_
-  simp only [hconst, hne, Bool.false_eq_true, ↓reduceIte] at h ⊢
+  rw [hconst, ite_false_eq_true, hne, ite_true_eq_true] at h ⊢
   obtain ⟨⟨cur1, promotedSubs⟩, hprom, h⟩ := except_bind_ok h
   have hpromW := poly_promoted_locals_wl T bundle pfun key.env stMid cur1 promotedSubs hd hprom
   first | rw [hpromW.2] | erw [hpromW.2]
-  try dsimp only [bind, Except.bind] at h ⊢
+  first | rw [except_ok_bind_eq] | rw [bind_except_ok_eq]
   refine And.imp (WorklistStepInv.trans hpromW.1) id ?_
-  try simp only [hcg, Bool.false_eq_true, ↓reduceIte, pure, Except.pure, Bool.false_or] at h ⊢
-  try simp only [hnr, ↓reduceIte] at h ⊢
+  rw [hcg, ite_false_eq_true] at h ⊢
+  try rw [except_pure_bind_eq] at h ⊢
+  try rw [except_ok_bind_eq] at h ⊢
+  try rw [bind_except_ok_eq] at h ⊢
+  rw [Bool.false_or, hnr, ite_true_eq_true] at h ⊢
   close_nr_true_wl T, bundle, pfun, localsMap, key, cur1, promotedSubs,
     (key.inStaticInit || true), localTrees, hd, h
 
@@ -6057,20 +8849,66 @@ private theorem instantiatePolyFunction?_promoted_cg_wl (T : Type) [Target T]
   obtain ⟨⟨localsMap, localTrees, stMid⟩, hloc, h⟩ := except_bind_ok h
   have hlocW := prove_poly_locals_wl pfun, hd, hloc
   first | rw [hlocW.2] | erw [hlocW.2]
-  simp only [bind, Except.bind] at h ⊢
+  first | rw [except_ok_bind_eq] | rw [bind_except_ok_eq]
   refine And.imp (WorklistStepInv.trans hlocW.1) id ?_
-  simp only [hconst, hne, Bool.false_eq_true, ↓reduceIte] at h ⊢
+  rw [hconst, ite_false_eq_true, hne, ite_true_eq_true] at h ⊢
   obtain ⟨⟨cur1, promotedSubs⟩, hprom, h⟩ := except_bind_ok h
   have hpromW := poly_promoted_locals_wl T bundle pfun key.env stMid cur1 promotedSubs hd hprom
   first | rw [hpromW.2] | erw [hpromW.2]
-  try dsimp only [bind, Except.bind] at h ⊢
+  first | rw [except_ok_bind_eq] | rw [bind_except_ok_eq]
   refine And.imp (WorklistStepInv.trans hpromW.1) id ?_
-  try simp only [hcg, ↓reduceIte] at h ⊢
+  rw [hcg, ite_true_eq_true] at h ⊢
   obtain ⟨cyclicGraph?, hcgOk, h'⟩ := except_bind_ok h
-  rw [hcgOk]; dsimp only [bind, Except.bind] at h' ⊢
-  try simp only [Bool.true_or, ↓reduceIte] at h' ⊢
+  rw [hcgOk]
+  first | rw [except_ok_bind_eq] | rw [bind_except_ok_eq]
+  rw [Bool.true_or, ite_true_eq_true] at h' ⊢
   close_nr_true_wl T, bundle, pfun, localsMap, key, cur1, promotedSubs,
     (key.inStaticInit || true), localTrees, hd, h'
+
+private theorem static_init_entries_loop_wl
+    (entryFn : Nat → MonoState → List Nat → Except String (StaticInitEntry × MonoState))
+    (gids : List (Nat × Nat)) (unwrittenFn : Nat × Nat → List Nat)
+    (s0 s1 : MonoState) (es0 es1 : List StaticInitEntry) (hd : MonoKey × FnName)
+    (hFor : ForIn.forIn gids (s0, es0) (fun (x : Nat × Nat) __s => do
+      let (e, curSt') ← entryFn x.1 __s.1 (unwrittenFn x)
+      return ForInStep.yield (curSt', __s.2 ++ [e])) = .ok (s1, es1))
+    (hEntryWl : ∀ sgid s0 unw e s1, entryFn sgid s0 unw = .ok (e, s1) →
+      WorklistStepInv s0 s1 ∧ entryFn sgid (withWlHead hd s0) unw = .ok (e, withWlHead hd s1)) :
+    WorklistStepInv s0 s1 ∧
+    ForIn.forIn gids (withWlHead hd s0, es0) (fun (x : Nat × Nat) __s => do
+      let (e, curSt') ← entryFn x.1 __s.1 (unwrittenFn x)
+      return ForInStep.yield (curSt', __s.2 ++ [e])) = .ok (withWlHead hd s1, es1) := by
+  refine list_forIn_worklist_step gids _ hd (fun x _ s b stp hstp => ?_) s0 s1 es0 es1 hFor
+  dsimp only at hstp ⊢
+  obtain ⟨⟨e, curSt'⟩, hEntry, hs⟩ := except_bind_ok hstp
+  have hs' := except_pure_ok_eq hs; cases hs'
+  exact except_bind_step_wl (s1 := curSt') (e, withWlHead hd curSt')
+    (hEntryWl x.1 s (unwrittenFn x) e curSt' hEntry)
+    (WorklistStepInv.refl curSt') rfl
+
+private theorem static_init_two_loops_wl
+    (entryFn : Nat → MonoState → List Nat → Except String (StaticInitEntry × MonoState))
+    (gids1 gids2 : List (Nat × Nat))
+    (unw1 unw2 : Nat × Nat → List Nat)
+    (s0 s1 s2 : MonoState) (es1 es2 : List StaticInitEntry) (hd : MonoKey × FnName)
+    (hFor1 : ForIn.forIn gids1 (s0, []) (fun (x : Nat × Nat) __s => do
+      let (e, curSt') ← entryFn x.1 __s.1 (unw1 x)
+      return ForInStep.yield (curSt', __s.2 ++ [e])) = .ok (s1, es1))
+    (hFor2 : ForIn.forIn gids2 (s1, []) (fun (x : Nat × Nat) __s => do
+      let (e, curSt') ← entryFn x.1 __s.1 (unw2 x)
+      return ForInStep.yield (curSt', __s.2 ++ [e])) = .ok (s2, es2))
+    (hEntryWl : ∀ sgid s0 unw e s1, entryFn sgid s0 unw = .ok (e, s1) →
+      WorklistStepInv s0 s1 ∧ entryFn sgid (withWlHead hd s0) unw = .ok (e, withWlHead hd s1)) :
+    (WorklistStepInv s0 s1 ∧
+      ForIn.forIn gids1 (withWlHead hd s0, []) (fun (x : Nat × Nat) __s => do
+        let (e, curSt') ← entryFn x.1 __s.1 (unw1 x)
+        return ForInStep.yield (curSt', __s.2 ++ [e])) = .ok (withWlHead hd s1, es1)) ∧
+    (WorklistStepInv s1 s2 ∧
+      ForIn.forIn gids2 (withWlHead hd s1, []) (fun (x : Nat × Nat) __s => do
+        let (e, curSt') ← entryFn x.1 __s.1 (unw2 x)
+        return ForInStep.yield (curSt', __s.2 ++ [e])) = .ok (withWlHead hd s2, es2)) :=
+  ⟨static_init_entries_loop_wl entryFn gids1 unw1 s0 s1 [] es1 hd hFor1 hEntryWl,
+   static_init_entries_loop_wl entryFn gids2 unw2 s1 s2 [] es2 hd hFor2 hEntryWl⟩
 
 private theorem instantiatePolyFunction?_constInit_wl (T : Type) [Target T]
     (bundle : PolyBundle) (pfun : PolyFunction) (key : MonoKey)
@@ -6086,44 +8924,27 @@ private theorem instantiatePolyFunction?_constInit_wl (T : Type) [Target T]
   obtain ⟨⟨localsMap, localTrees, stMid⟩, hloc, h⟩ := except_bind_ok h
   have hlocW := prove_poly_locals_wl pfun, hd, hloc
   first | rw [hlocW.2] | erw [hlocW.2]
-  simp only [bind, Except.bind] at h ⊢
+  first | rw [except_ok_bind_eq] | rw [bind_except_ok_eq]
   refine And.imp (WorklistStepInv.trans hlocW.1) id ?_
-  simp only [hconst, ↓reduceIte] at h ⊢
+  rw [hconst, ite_true_eq_true] at h ⊢
   cases hret : localsMap.get { raw := mkName pfun.ret } with
-  | none => rw [hret] at h; simp only [throw, MonadExcept.throw, throwThe, MonadExceptOf.throw] at h; cases h
+  | none => rw [hret] at h; cases h
   | some retTy =>
     rw [hret] at h; dsimp only at h ⊢
     obtain ⟨⟨retBufName, flagName, lockName, cur1⟩, hec, h⟩ := except_bind_ok h
     have hecW := ensureConstInitCache?_worklist_step T pfun key retTy stMid cur1 retBufName flagName lockName hd hec
     rw [hecW.2]; dsimp only [bind, Except.bind] at h ⊢
     obtain ⟨graph, hgr, h⟩ := except_bind_ok h
+    rw [hgr]; dsimp only [bind, Except.bind] at h ⊢
     obtain ⟨orderedAll, hord, h⟩ := except_bind_ok h
+    rw [hord]; dsimp only [bind, Except.bind] at h ⊢
     obtain ⟨resPre, hforPre, h⟩ := except_bind_ok h
     obtain ⟨resPost, hforPost, h⟩ := except_bind_ok h
-    rw [hgr]; dsimp only [bind, Except.bind] at h ⊢
-    rw [hord]; dsimp only [bind, Except.bind] at h ⊢
-    have hPreW := list_forIn_worklist_step _ _ hd
-      (fun x _ s b stp hstp => by
-        dsimp only at hstp ⊢
-        obtain ⟨⟨e, curSt'⟩, hEntry, hs⟩ := except_bind_ok hstp
-        have hs' := except_pure_ok_eq hs; cases hs'
-        dsimp only
-        apply except_bind_step_wl (s1 := curSt') (e, withWlHead hd curSt')
-        · revert hEntry; close_static_init_entry_wl T, bundle, x.1, s, hd
-        · exact WorklistStepInv.refl curSt'
-        · rfl)
-      cur1 resPre.1 [] resPre.2 hforPre
-    have hPostW := list_forIn_worklist_step _ _ hd
-      (fun x _ s b stp hstp => by
-        dsimp only at hstp ⊢
-        obtain ⟨⟨e, curSt'⟩, hEntry, hs⟩ := except_bind_ok hstp
-        have hs' := except_pure_ok_eq hs; cases hs'
-        dsimp only
-        apply except_bind_step_wl (s1 := curSt') (e, withWlHead hd curSt')
-        · revert hEntry; close_static_init_entry_wl T, bundle, x.1, s, hd
-        · exact WorklistStepInv.refl curSt'
-        · rfl)
-      resPre.1 resPost.1 [] resPost.2 hforPost
+    have hTwo := static_init_two_loops_wl _ _ _ _ _ cur1 resPre.1 resPost.1 resPre.2 resPost.2 hd hforPre hforPost
+      (fun sgid s0 unw e s1 hEntry => by
+        revert hEntry; close_static_init_entry_wl T, bundle, sgid, s0, hd)
+    have hPreW := hTwo.1
+    have hPostW := hTwo.2
     first | rw [hPreW.2] | erw [hPreW.2]
     dsimp only [bind, Except.bind] at h ⊢
     first | rw [hPostW.2] | erw [hPostW.2]
@@ -6156,7 +8977,7 @@ theorem instantiateFunction?_worklist_step (T : Type) [Target T] (bundle : PolyB
     obtain ⟨⟨localsMap, localTrees, stMid⟩, hloc, h⟩ := except_bind_ok h
     have hlocW := prove_poly_locals_wl pfun, hd, hloc
     first | rw [hlocW.2] | erw [hlocW.2]
-    simp only [bind, Except.bind] at h ⊢
+    first | rw [except_ok_bind_eq] | rw [bind_except_ok_eq]
     refine And.imp (WorklistStepInv.trans hlocW.1) id ?_
     exact instantiateSpecialOp?_worklist_step T bundle pfun key localsMap sop stMid st' fn hd h
   | none =>

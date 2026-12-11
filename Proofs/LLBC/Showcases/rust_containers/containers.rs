@@ -62,7 +62,8 @@ fn main() {
     let nz1 = NonZeroU64::new(7).unwrap();
     let nz2 = NonZeroU64::new(9).unwrap();
     let s_nz = first_of_two([nz1, nz2]).get();
-    let s_slice = slice_sum(&arr[..]);
+    let xs: &[u64] = &arr;
+    let s_slice = slice_sum(xs);
     let s_box = box_add(Box::new(3), Box::new(4));
     let c = ConstVal(5);
     let d = DoubleVal(6);

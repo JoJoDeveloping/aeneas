@@ -1235,7 +1235,8 @@ mutual
       rw [traitRefsWf_poly] at htr
       have hrTys := resolveList?_wf pc κ htr.1 hlist
       have hrTrs := resolveTraitArgs?_wf pc κ htr.2 htrArgs
-      exact LLBC.Poly.resolvePoly?_wf pc.oracleValid pc.polyTysWf ⟨hrTys, hrTrs⟩ hres
+      exact LLBC.Poly.resolvePoly?_wf pc.oracleValid pc.polyTysWf
+        (LLBC.Poly.MonoEnvWf.of_empty_parents rfl hrTys hrTrs (fun _ h => by cases h)) hres
     | polyNoTrees id tyApps cArgs trArgs =>
       unfold resolve? at h
       obtain ⟨rTys, hlist, hrest⟩ := except_bind_ok h
@@ -1243,7 +1244,8 @@ mutual
       rw [traitRefsWf_polyNoTrees] at htr
       have hrTys := resolveList?_wf pc κ htr.1 hlist
       have hrTrs := resolveTraitArgs?_wf pc κ htr.2 htrArgs
-      exact LLBC.Poly.resolvePoly?_wf pc.oracleValid pc.polyTysWf ⟨hrTys, hrTrs⟩ hres
+      exact LLBC.Poly.resolvePoly?_wf pc.oracleValid pc.polyTysWf
+        (LLBC.Poly.MonoEnvWf.of_empty_parents rfl hrTys hrTrs (fun _ h => by cases h)) hres
 
   theorem resolveList?_wf {T : Type} [Target T] {GF : BundledGFunctors} {hlc : HasLC}
       [InvGS_gen hlc GF] [BasicMemGS T GF] [LLBCBaseGS GF]
@@ -1341,7 +1343,8 @@ mutual
       rw [tyAppNoCycleStubs_poly] at hnc
       have hrTys := resolveList?_isCycleStub_false κ hnc.1 hlist
       have hrTrs := resolveTraitArgs?_noCycleStubs κ hnc.2 htrArgs
-      exact LLBC.Poly.resolvePoly?_isCycleStub_false pc.noCycleStubs ⟨hrTys, hrTrs⟩ hres
+      exact LLBC.Poly.resolvePoly?_isCycleStub_false pc.noCycleStubs
+        (LLBC.Poly.MonoEnvAll.of_empty_parents rfl hrTys hrTrs (fun _ h => by cases h)) hres
     | polyNoTrees id tyApps cArgs trArgs =>
       unfold resolve? at h
       obtain ⟨rTys, hlist, hrest⟩ := except_bind_ok h
@@ -1349,7 +1352,8 @@ mutual
       rw [tyAppNoCycleStubs_polyNoTrees] at hnc
       have hrTys := resolveList?_isCycleStub_false κ hnc.1 hlist
       have hrTrs := resolveTraitArgs?_noCycleStubs κ hnc.2 htrArgs
-      exact LLBC.Poly.resolvePoly?_isCycleStub_false pc.noCycleStubs ⟨hrTys, hrTrs⟩ hres
+      exact LLBC.Poly.resolvePoly?_isCycleStub_false pc.noCycleStubs
+        (LLBC.Poly.MonoEnvAll.of_empty_parents rfl hrTys hrTrs (fun _ h => by cases h)) hres
 
   theorem resolveList?_isCycleStub_false {T : Type} [Target T] {GF : BundledGFunctors} {hlc : HasLC}
       [InvGS_gen hlc GF] [BasicMemGS T GF] [LLBCBaseGS GF]
@@ -1590,8 +1594,9 @@ def resolveConstsAndTraits (T : Type) [Target T] (bundle : PolyBundle) (env : Mo
     Except String (List Int × List ResolvedTraitRef) := do
   let mConsts ← forIn cArgs ([] : List Int) fun c acc =>
     return ForInStep.yield (acc ++ [← resolveConstInt? T bundle env c fuel])
-  let rTraits ← forIn trArgs ([] : List ResolvedTraitRef) fun tr acc =>
-    return ForInStep.yield (acc ++ [← resolveTraitRef? T bundle env tr fuel])
+  let (rTraits, _) ← forIn trArgs (([] : List ResolvedTraitRef), ([] : List TraitParentWitness)) fun tr acc => do
+    let (rtr, rps) ← resolveTraitRefWithParents? T bundle env tr fuel
+    return ForInStep.yield (acc.1 ++ [rtr], acc.2 ++ [rps])
   Pure.pure (mConsts, rTraits)
 
 /-- Bounded-fuel helper for `buildTraitArg`, recursively preserving `assocTys` for nested
@@ -1774,24 +1779,26 @@ theorem resolveTraitArgs?_buildTraitArgs_of_forIn {T : Type} [Target T] {GF : Bu
     {rTys : List ResolvedTy} (tyApps : List TyApp) {cArgs : List Int}
     {rTrs0 : List ResolvedTraitRef} {trArgs : List (TraitArg TyApp)}
     (htrArgs : TyApp.resolveTraitArgs? T pc κ trArgs = .ok rTrs0) (fuel : Nat) :
-    ∀ (trIds : List TraitRefId) (acc res : List ResolvedTraitRef),
+    ∀ (trIds : List TraitRefId) (acc res : List ResolvedTraitRef × List TraitParentWitness),
       (forIn trIds acc fun tr acc => do
-        return ForInStep.yield (acc ++ [← resolveTraitRef? T pc.bundle
-          { tyArgs := rTys, constArgs := cArgs, traitArgs := rTrs0 } tr fuel])) = .ok res →
-      ∃ ys, res = acc ++ ys ∧
+        let (rtr, rps) ← resolveTraitRefWithParents? T pc.bundle
+          { tyArgs := rTys, constArgs := cArgs, traitArgs := rTrs0 } tr fuel
+        return ForInStep.yield (acc.1 ++ [rtr], acc.2 ++ [rps])) = .ok res →
+      ∃ ys, res.1 = acc.1 ++ ys ∧
         TyApp.resolveTraitArgs? T pc κ (buildTraitArgs pc.bundle tyApps cArgs trArgs trIds ys) = .ok ys
   | [], acc, res, hfor => by
     simp only [List.forIn_nil, Pure.pure, Except.pure, Except.ok.injEq] at hfor
-    exact ⟨[], by simp [hfor], rfl⟩
+    exact ⟨[], by simp [← hfor], rfl⟩
   | trId :: trIds, acc, res, hfor => by
     simp only [List.forIn_cons, bind, Except.bind, Pure.pure, Except.pure] at hfor
-    cases hr : resolveTraitRef? T pc.bundle
+    cases hr : resolveTraitRefWithParents? T pc.bundle
         { tyArgs := rTys, constArgs := cArgs, traitArgs := rTrs0 } trId fuel with
     | error _ => simp only [hr] at hfor; contradiction
-    | ok rTr =>
+    | ok pr =>
+      rcases pr with ⟨rTr, wTr⟩
       simp only [hr] at hfor
       obtain ⟨ys, hres, htail⟩ :=
-        resolveTraitArgs?_buildTraitArgs_of_forIn κ tyApps htrArgs fuel trIds (acc ++ [rTr]) res hfor
+        resolveTraitArgs?_buildTraitArgs_of_forIn κ tyApps htrArgs fuel trIds (acc.1 ++ [rTr], acc.2 ++ [wTr]) res hfor
       have hhead : TraitArg.resolve? κ (buildTraitArg pc.bundle tyApps cArgs trArgs trId rTr) = .ok rTr := by
         unfold buildTraitArg buildTraitArgAux
         cases hdef : getTraitRefDef? pc.bundle trId with
@@ -1805,15 +1812,16 @@ theorem resolveTraitArgs?_buildTraitArgs_of_forIn {T : Type} [Target T] {GF : Bu
               | some ta =>
                 simp only [hta]
                 cases fuel with
-                | zero => simp [resolveTraitRef?, throw, throwThe, MonadExceptOf.throw] at hr
+                | zero => simp [resolveTraitRefWithParents?, throw, throwThe, MonadExceptOf.throw] at hr
                 | succ fuel' =>
-                  unfold resolveTraitRef? at hr
+                  unfold resolveTraitRefWithParents? at hr
                   rw [hdef] at hr
                   simp only [bind, Except.bind, bne_self_eq_false, Bool.false_eq_true, ↓reduceIte] at hr
                   cases hgetr : rTrs0[c]? with
                   | none => rw [hgetr] at hr; simp [throw, throwThe, MonadExceptOf.throw] at hr
                   | some r0 =>
-                    rw [hgetr] at hr; simp only [Pure.pure, Except.pure, Except.ok.injEq] at hr; subst hr
+                    rw [hgetr] at hr; simp only [Pure.pure, Except.pure, Except.ok.injEq, Prod.mk.injEq] at hr
+                    obtain ⟨hr0, _⟩ := hr; subst hr0
                     exact resolveTraitArgs?_getElem? pc κ htrArgs c ta r0 hta hgetr
             · simp [hd, TraitArg.resolve?]; rfl
           | TraitImpl implId _ _ _ _ =>
@@ -1844,10 +1852,10 @@ theorem resolveTraitArgs?_buildTraitArgs {T : Type} [Target T] {GF : BundledGFun
     TyApp.resolveTraitArgs? T pc κ (buildTraitArgs pc.bundle tyApps cArgs trArgs trIds rTrs) = .ok rTrs := by
   unfold resolveConstsAndTraits at hct
   obtain ⟨_, _, h1⟩ := except_bind_ok hct
-  obtain ⟨rTrs', hfor, h2⟩ := except_bind_ok h1
+  obtain ⟨⟨rTrs', wTrs'⟩, hfor, h2⟩ := except_bind_ok h1
   simp only [Pure.pure, Except.pure, Except.ok.injEq, Prod.mk.injEq] at h2
   obtain ⟨_, hrTrs⟩ := h2; subst hrTrs
-  obtain ⟨ys, hys, hres⟩ := resolveTraitArgs?_buildTraitArgs_of_forIn κ tyApps htrArgs fuel trIds [] rTrs' hfor
+  obtain ⟨ys, hys, hres⟩ := resolveTraitArgs?_buildTraitArgs_of_forIn κ tyApps htrArgs fuel trIds ([], []) (rTrs', wTrs') hfor
   simp only [List.nil_append] at hys; subst hys; exact hres
 
 theorem buildTraitArgAux_traitRefsWf {T : Type} [Target T] {prog : Program}
@@ -2298,28 +2306,30 @@ theorem resolveConstsAndTraits_wf {T : Type} [Target T] {prog : Program}
     ∀ r ∈ rTrs, LLBC.Poly.ResolvedTraitRefWf T prog r := by
   unfold resolveConstsAndTraits at hct
   obtain ⟨_, _, h1⟩ := except_bind_ok hct
-  obtain ⟨rTrs', hfor, h2⟩ := except_bind_ok h1
+  obtain ⟨⟨rTrs', wTrs'⟩, hfor, h2⟩ := except_bind_ok h1
   simp only [Pure.pure, Except.pure, Except.ok.injEq, Prod.mk.injEq] at h2; obtain ⟨_, hr⟩ := h2; subst hr
-  have hgen : ∀ (xs : List TraitRefId) (acc res : List ResolvedTraitRef),
-      (∀ r ∈ acc, LLBC.Poly.ResolvedTraitRefWf T prog r) →
+  have hgen : ∀ (xs : List TraitRefId) (acc res : List ResolvedTraitRef × List TraitParentWitness),
+      (∀ r ∈ acc.1, LLBC.Poly.ResolvedTraitRefWf T prog r) →
       (forIn xs acc fun tr acc => do
-        return ForInStep.yield (acc ++ [← resolveTraitRef? T bundle env tr fuel])) = .ok res →
-      ∀ r ∈ res, LLBC.Poly.ResolvedTraitRefWf T prog r := by
+        let (rtr, rps) ← resolveTraitRefWithParents? T bundle env tr fuel
+        return ForInStep.yield (acc.1 ++ [rtr], acc.2 ++ [rps])) = .ok res →
+      ∀ r ∈ res.1, LLBC.Poly.ResolvedTraitRefWf T prog r := by
     intro xs; induction xs with
     | nil => intro acc res hacc hf; simp only [List.forIn_nil, Pure.pure, Except.pure, Except.ok.injEq] at hf; subst hf; exact hacc
     | cons tr xs ih =>
       intro acc res hacc hf
       simp only [List.forIn_cons, bind, Except.bind, Pure.pure, Except.pure] at hf
-      cases hr1 : resolveTraitRef? T bundle env tr fuel with
+      cases hr1 : resolveTraitRefWithParents? T bundle env tr fuel with
       | error _ => simp only [hr1] at hf; contradiction
-      | ok r1 =>
+      | ok pr1 =>
+        rcases pr1 with ⟨r1, w1⟩
         simp only [hr1] at hf
-        refine ih (acc ++ [r1]) res (fun r hr0 => ?_) hf
+        refine ih (acc.1 ++ [r1], acc.2 ++ [w1]) res (fun r hr0 => ?_) hf
         simp only [List.mem_append, List.mem_singleton] at hr0
         rcases hr0 with hr0 | rfl
         · exact hacc r hr0
-        · exact LLBC.Poly.resolveTraitRef?_wf hOracle hBundle henv hr1
-  exact hgen trIds [] rTrs' (fun _ h0 => by cases h0) hfor
+        · exact (LLBC.Poly.resolveTraitRefWithParents?_wf hOracle hBundle henv hr1).1
+  exact hgen trIds ([], []) (rTrs', wTrs') (fun _ h0 => by cases h0) hfor
 
 theorem resolveConstsAndTraits_traitRefs_inv {T : Type} [Target T]
     {bundle : PolyBundle} {env : MonoEnv} {cArgs : List PolyConst} {trIds : List TraitRefId}
@@ -2328,37 +2338,39 @@ theorem resolveConstsAndTraits_traitRefs_inv {T : Type} [Target T]
     rTrs.length = trIds.length ∧
     ∀ (i : Nat) (trId : TraitRefId) (rTr : ResolvedTraitRef),
       trIds[i]? = some trId → rTrs[i]? = some rTr →
-      resolveTraitRef? T bundle env trId fuel = .ok rTr := by
+      ∃ w, resolveTraitRefWithParents? T bundle env trId fuel = .ok (rTr, w) := by
   unfold resolveConstsAndTraits at hct
   obtain ⟨_, _, h1⟩ := except_bind_ok hct
-  obtain ⟨rTrs', hfor, h2⟩ := except_bind_ok h1
+  obtain ⟨⟨rTrs', wTrs'⟩, hfor, h2⟩ := except_bind_ok h1
   simp only [Pure.pure, Except.pure, Except.ok.injEq, Prod.mk.injEq] at h2
   obtain ⟨_, hr⟩ := h2; subst hr
-  have hgen : ∀ (xs : List TraitRefId) (acc res : List ResolvedTraitRef),
+  have hgen : ∀ (xs : List TraitRefId) (acc res : List ResolvedTraitRef × List TraitParentWitness),
       (forIn xs acc fun tr acc => do
-        return ForInStep.yield (acc ++ [← resolveTraitRef? T bundle env tr fuel])) = .ok res →
-      ∃ ys, res = acc ++ ys ∧ ys.length = xs.length ∧
+        let (rtr, rps) ← resolveTraitRefWithParents? T bundle env tr fuel
+        return ForInStep.yield (acc.1 ++ [rtr], acc.2 ++ [rps])) = .ok res →
+      ∃ ys, res.1 = acc.1 ++ ys ∧ ys.length = xs.length ∧
         ∀ (i : Nat) (trId : TraitRefId) (rTr : ResolvedTraitRef),
           xs[i]? = some trId → ys[i]? = some rTr →
-          resolveTraitRef? T bundle env trId fuel = .ok rTr := by
+          ∃ w, resolveTraitRefWithParents? T bundle env trId fuel = .ok (rTr, w) := by
     intro xs; induction xs with
     | nil =>
       intro acc res hf; simp only [List.forIn_nil, Pure.pure, Except.pure, Except.ok.injEq] at hf
-      exact ⟨[], by simp [hf], rfl, fun i _ _ h => by cases h⟩
+      exact ⟨[], by simp [← hf], rfl, fun i _ _ h => by cases h⟩
     | cons tr xs ih =>
       intro acc res hf
       simp only [List.forIn_cons, bind, Except.bind, Pure.pure, Except.pure] at hf
-      cases hr1 : resolveTraitRef? T bundle env tr fuel with
+      cases hr1 : resolveTraitRefWithParents? T bundle env tr fuel with
       | error _ => simp only [hr1] at hf; contradiction
-      | ok r1 =>
+      | ok pr1 =>
+        rcases pr1 with ⟨r1, w1⟩
         simp only [hr1] at hf
-        obtain ⟨ys, hres', hlen, hsub⟩ := ih (acc ++ [r1]) res hf
+        obtain ⟨ys, hres', hlen, hsub⟩ := ih (acc.1 ++ [r1], acc.2 ++ [w1]) res hf
         refine ⟨r1 :: ys, by simp [hres', List.append_assoc], by simp [hlen], ?_⟩
         intro i trId rTr hxs hys
         cases i with
-        | zero => simp only [List.getElem?_cons_zero, Option.some.injEq] at hxs hys; subst hxs hys; exact hr1
+        | zero => simp only [List.getElem?_cons_zero, Option.some.injEq] at hxs hys; subst hxs hys; exact ⟨w1, hr1⟩
         | succ i' => exact hsub i' trId rTr hxs hys
-  obtain ⟨ys, hys, hlen, hsub⟩ := hgen trIds [] rTrs' hfor
+  obtain ⟨ys, hys, hlen, hsub⟩ := hgen trIds ([], []) (rTrs', wTrs') hfor
   simp only [List.nil_append] at hys; subst hys
   exact ⟨hlen, hsub⟩
 
@@ -2371,30 +2383,32 @@ theorem resolveConstsAndTraits_noCycleStubs {T : Type} [Target T]
     ∀ r ∈ rTrs, LLBC.Poly.ResolvedTraitRefAll (fun x => x.isCycleStub = false) r := by
   unfold resolveConstsAndTraits at hct
   obtain ⟨_, _, h1⟩ := except_bind_ok hct
-  obtain ⟨rTrs', hfor, h2⟩ := except_bind_ok h1
+  obtain ⟨⟨rTrs', wTrs'⟩, hfor, h2⟩ := except_bind_ok h1
   simp only [Pure.pure, Except.pure, Except.ok.injEq, Prod.mk.injEq] at h2; obtain ⟨_, hr⟩ := h2; subst hr
-  have hgen : ∀ (xs : List TraitRefId) (acc res : List ResolvedTraitRef),
-      (∀ r ∈ acc, LLBC.Poly.ResolvedTraitRefAll (fun x => x.isCycleStub = false) r) →
+  have hgen : ∀ (xs : List TraitRefId) (acc res : List ResolvedTraitRef × List TraitParentWitness),
+      (∀ r ∈ acc.1, LLBC.Poly.ResolvedTraitRefAll (fun x => x.isCycleStub = false) r) →
       (forIn xs acc fun tr acc => do
-        return ForInStep.yield (acc ++ [← resolveTraitRef? T pc.bundle env tr fuel])) = .ok res →
-      ∀ r ∈ res, LLBC.Poly.ResolvedTraitRefAll (fun x => x.isCycleStub = false) r := by
+        let (rtr, rps) ← resolveTraitRefWithParents? T pc.bundle env tr fuel
+        return ForInStep.yield (acc.1 ++ [rtr], acc.2 ++ [rps])) = .ok res →
+      ∀ r ∈ res.1, LLBC.Poly.ResolvedTraitRefAll (fun x => x.isCycleStub = false) r := by
     intro xs; induction xs with
     | nil => intro acc res hacc hf; simp only [List.forIn_nil, Pure.pure, Except.pure, Except.ok.injEq] at hf; subst hf; exact hacc
     | cons tr xs ih =>
       intro acc res hacc hf
       simp only [List.forIn_cons, bind, Except.bind, Pure.pure, Except.pure] at hf
-      cases hr1 : resolveTraitRef? T pc.bundle env tr fuel with
+      cases hr1 : resolveTraitRefWithParents? T pc.bundle env tr fuel with
       | error _ => simp only [hr1] at hf; contradiction
-      | ok r1 =>
+      | ok pr1 =>
+        rcases pr1 with ⟨r1, w1⟩
         simp only [hr1] at hf
-        refine ih (acc ++ [r1]) res (fun r hr0 => ?_) hf
+        refine ih (acc.1 ++ [r1], acc.2 ++ [w1]) res (fun r hr0 => ?_) hf
         simp only [List.mem_append, List.mem_singleton] at hr0
         rcases hr0 with hr0 | hrfl
         · exact hacc r hr0
         · subst hrfl
           exact traitRefAllTy_to_resolvedTraitRefAll_local
-            (LLBC.Poly.resolveTraitRef?_noCycleStubs T pc.bundle pc.noCycleStubs env henv tr fuel r hr1)
-  exact hgen trIds [] rTrs' (fun _ h0 => by cases h0) hfor
+            (LLBC.Poly.resolveTraitRefWithParents?_noCycleStubs T pc.bundle pc.noCycleStubs env henv tr fuel r w1 hr1).1
+  exact hgen trIds ([], []) (rTrs', wTrs') (fun _ h0 => by cases h0) hfor
 
 theorem resolveTraitTypeApp?_traitRefsWf {T : Type} [Target T] (pc : ProgCtx T)
     {rTys : List ResolvedTy} {tyApps : List TyApp} {cArgs : List Int}
@@ -2444,7 +2458,8 @@ theorem resolveTraitTypeApp?_traitRefsWf {T : Type} [Target T] (pc : ProgCtx T)
             rw [hf] at h; simp only [Option.some.injEq] at h; subst h
             rw [TyApp.traitRefsWf_polyWith]
             refine ⟨fun t ht => ?_, buildTraitArgs_traitRefsWf hty htr
-              (resolveConstsAndTraits_wf pc.oracleValid pc.polyTysWf ⟨hrTys, hrTrs⟩ hct)⟩
+              (resolveConstsAndTraits_wf pc.oracleValid pc.polyTysWf
+                (LLBC.Poly.MonoEnvWf.of_empty_parents rfl hrTys hrTrs (fun _ h => by cases h)) hct)⟩
             simp only [List.mem_map] at ht; rcases ht with ⟨tid, _, rfl⟩
             rw [TyApp.traitRefsWf_poly]; exact ⟨hty, htr⟩
     | _ => simp at h
@@ -2497,7 +2512,9 @@ theorem resolveTraitTypeApp?_noCycleStubs {T : Type} [Target T] (pc : ProgCtx T)
             rw [hf] at h; simp only [Option.some.injEq] at h; subst h
             rw [tyAppNoCycleStubs_polyWith]
             have henv_nc : LLBC.Poly.EnvNoCycleStubs { tyArgs := rTys, constArgs := cArgs, traitArgs := rTrs } :=
-              ⟨hrTys, fun tr htr => resolvedTraitRefAll_to_traitRefAllTy (hrTrs tr htr)⟩
+              LLBC.Poly.EnvNoCycleStubs.of_empty_parents rfl hrTys
+                (fun tr htr => resolvedTraitRefAll_to_traitRefAllTy (hrTrs tr htr))
+                (fun _ h => by cases h)
             refine ⟨fun t ht => ?_, buildTraitArgs_noCycleStubs hty htr
               (resolveConstsAndTraits_noCycleStubs (pc := pc) henv_nc hct)⟩
             simp only [List.mem_map] at ht; rcases ht with ⟨tid, _, rfl⟩
@@ -3359,68 +3376,70 @@ theorem TyApp.aliasDepthLe_congr_shape (bundle : PolyBundle)
   rw [TyApp.aliasDepthLe_stripMeta, h, ← TyApp.aliasDepthLe_stripMeta]
 
 private theorem resolveTraitRef?_impl_inv {T : Type} [Target T] (bundle : PolyBundle)
-    (env : MonoEnv) (trId : TraitRefId) (fuel : Nat) (rTr : ResolvedTraitRef)
+    (env : MonoEnv) (trId : TraitRefId) (fuel : Nat) (rTr : ResolvedTraitRef) (wTr : TraitParentWitness)
     (implId traitId : Nat) (tArgs : List PolyTyId) (cArgs : List PolyConst) (trRefs : List TraitRefId)
     (hdef : getTraitRefDef? bundle trId = .ok (.TraitImpl implId traitId tArgs cArgs trRefs))
-    (hres : resolveTraitRef? T bundle env trId fuel = .ok rTr) :
+    (hres : resolveTraitRefWithParents? T bundle env trId fuel = .ok (rTr, wTr)) :
     ∃ implTys implConsts implTrs,
       rTr = .Impl implId implTys implConsts implTrs ∧
       implTrs.length = trRefs.length ∧
       ∀ (i : Nat) (subId : TraitRefId) (subR : ResolvedTraitRef),
         trRefs[i]? = some subId → implTrs[i]? = some subR →
-        ∃ fuel', resolveTraitRef? T bundle env subId fuel' = .ok subR := by
+        ∃ fuel' subW, resolveTraitRefWithParents? T bundle env subId fuel' = .ok (subR, subW) := by
   cases fuel with
-  | zero => simp [resolveTraitRef?, throw, throwThe, MonadExceptOf.throw] at hres
+  | zero => simp [resolveTraitRefWithParents?, throw, throwThe, MonadExceptOf.throw] at hres
   | succ fuel' =>
-    unfold resolveTraitRef? at hres
+    unfold resolveTraitRefWithParents? at hres
     rw [hdef] at hres
     dsimp only [bind, Except.bind] at hres
     obtain ⟨rTys, _, h1⟩ := except_bind_ok hres
     obtain ⟨mConsts, _, h2⟩ := except_bind_ok h1
-    obtain ⟨mTrs, hmTrs, h3⟩ := except_bind_ok h2
-    simp only [Pure.pure, Except.pure, Except.ok.injEq] at h3
-    subst h3
-    have hfor : ∀ (xs : List TraitRefId) (acc res : List ResolvedTraitRef),
+    obtain ⟨⟨mTrs, mWs⟩, hmTrs, h3⟩ := except_bind_ok h2
+    simp only [Pure.pure, Except.pure, Except.ok.injEq, Prod.mk.injEq] at h3
+    obtain ⟨hrTr, _⟩ := h3; subst hrTr
+    have hfor : ∀ (xs : List TraitRefId) (acc res : List ResolvedTraitRef × List TraitParentWitness),
         (forIn xs acc fun tr acc => do
-          return ForInStep.yield (acc ++ [← resolveTraitRef? T bundle env tr fuel'])) = .ok res →
-        ∃ ys, res = acc ++ ys ∧ ys.length = xs.length ∧
+          let (rtr, rw) ← resolveTraitRefWithParents? T bundle env tr fuel'
+          return ForInStep.yield (acc.1 ++ [rtr], acc.2 ++ [rw])) = .ok res →
+        ∃ ys, res.1 = acc.1 ++ ys ∧ ys.length = xs.length ∧
           ∀ (i : Nat) (subId : TraitRefId) (subR : ResolvedTraitRef),
             xs[i]? = some subId → ys[i]? = some subR →
-            resolveTraitRef? T bundle env subId fuel' = .ok subR := by
+            ∃ subW, resolveTraitRefWithParents? T bundle env subId fuel' = .ok (subR, subW) := by
       intro xs
       induction xs with
       | nil =>
         intro acc res hfor
         simp only [List.forIn_nil, Pure.pure, Except.pure, Except.ok.injEq] at hfor
-        exact ⟨[], by simp [hfor], rfl, fun i _ _ h => by cases h⟩
+        exact ⟨[], by simp [← hfor], rfl, fun i _ _ h => by cases h⟩
       | cons x xs ih =>
         intro acc res hfor
         simp only [List.forIn_cons, bind, Except.bind, Pure.pure, Except.pure] at hfor
-        cases hr : resolveTraitRef? T bundle env x fuel' with
+        cases hr : resolveTraitRefWithParents? T bundle env x fuel' with
         | error _ => simp only [hr] at hfor; contradiction
-        | ok r1 =>
+        | ok pr1 =>
+          rcases pr1 with ⟨r1, w1⟩
           simp only [hr] at hfor
-          obtain ⟨ys, hres', hlen, hsub⟩ := ih (acc ++ [r1]) res hfor
+          obtain ⟨ys, hres', hlen, hsub⟩ := ih (acc.1 ++ [r1], acc.2 ++ [w1]) res hfor
           refine ⟨r1 :: ys, by simp [hres', List.append_assoc], by simp [hlen], ?_⟩
           intro i subId subR hxs hys
           cases i with
           | zero =>
             simp only [List.getElem?_cons_zero, Option.some.injEq] at hxs hys
-            subst hxs hys; exact hr
+            subst hxs hys; exact ⟨w1, hr⟩
           | succ i' => exact hsub i' subId subR hxs hys
-    obtain ⟨ys, hys, hlen, hsub⟩ := hfor trRefs [] mTrs hmTrs
+    obtain ⟨ys, hys, hlen, hsub⟩ := hfor trRefs ([], []) (mTrs, mWs) hmTrs
     simp only [List.nil_append] at hys
     exact ⟨rTys, mConsts, ys, by simp [hys], hlen, fun i s r hs hr' => ⟨fuel', hsub i s r hs hr'⟩⟩
 
 private theorem buildTraitArgAux_stripMeta_eq_synth {T : Type} [Target T] (bundle : PolyBundle)
     (env : MonoEnv) (tyApps : List TyApp) (cArgs : List Int) (trArgs : List (TraitArg TyApp)) :
     ∀ (bFuel : Nat) (trId : TraitRefId) (rTr : ResolvedTraitRef) (rFuel : Nat),
-      resolveTraitRef? T bundle env trId rFuel = .ok rTr →
+      (∃ wTr, resolveTraitRefWithParents? T bundle env trId rFuel = .ok (rTr, wTr)) →
       TyApp.stripMeta.stripMetaTraitArg
           (buildTraitArgAux bFuel bundle tyApps cArgs trArgs trId rTr) =
         TyApp.stripMeta.stripMetaTraitArg
           (synthTraitArgForDepth bFuel bundle tyApps cArgs trArgs trId)
-  | bFuel, trId, rTr, rFuel, hres => by
+  | bFuel, trId, rTr, rFuel, ⟨wTr, hres⟩ => by
     unfold buildTraitArgAux synthTraitArgForDepth
     cases hdef : getTraitRefDef? bundle trId with
     | error _ => rfl
@@ -3436,7 +3455,7 @@ private theorem buildTraitArgAux_stripMeta_eq_synth {T : Type} [Target T] (bundl
         · simp [hd]
       | TraitImpl implId tid tArgs cArgs' trRefs =>
         obtain ⟨implTys, implConsts, implTrs, rfl, hlen, hsub⟩ :=
-          resolveTraitRef?_impl_inv bundle env trId rFuel rTr implId tid tArgs cArgs' trRefs hdef hres
+          resolveTraitRef?_impl_inv bundle env trId rFuel rTr wTr implId tid tArgs cArgs' trRefs hdef hres
         simp only [beq_self_eq_true, ↓reduceIte]
         cases findTraitImpl? bundle implId with
         | error _ => rfl
@@ -3463,9 +3482,9 @@ private theorem buildTraitArgAux_stripMeta_eq_synth {T : Type} [Target T] (bundl
               simp only [List.getElem_map, List.getElem_zip]
               have hsub1 : trRefs[i]? = some trRefs[i] := List.getElem?_eq_getElem h1
               have hsub2 : implTrs[i]? = some implTrs[i] := List.getElem?_eq_getElem (by omega)
-              obtain ⟨f', hf'⟩ := hsub i trRefs[i] implTrs[i] hsub1 hsub2
+              obtain ⟨f', subW, hf'⟩ := hsub i trRefs[i] implTrs[i] hsub1 hsub2
               exact buildTraitArgAux_stripMeta_eq_synth bundle env tyApps cArgs trArgs
-                bFuel' trRefs[i] implTrs[i] f' hf'
+                bFuel' trRefs[i] implTrs[i] f' ⟨subW, hf'⟩
       | _ => rfl
 
 theorem buildTraitArgs_stripMeta_eq_synth {T : Type} [Target T] (bundle : PolyBundle)
@@ -3474,7 +3493,7 @@ theorem buildTraitArgs_stripMeta_eq_synth {T : Type} [Target T] (bundle : PolyBu
     (hlen : rTrs.length = trIds.length)
     (hres : ∀ (i : Nat) (trId : TraitRefId) (rTr : ResolvedTraitRef),
       trIds[i]? = some trId → rTrs[i]? = some rTr →
-      resolveTraitRef? T bundle env trId rFuel = .ok rTr) :
+      ∃ wTr, resolveTraitRefWithParents? T bundle env trId rFuel = .ok (rTr, wTr)) :
     (buildTraitArgs bundle tyApps cArgs trArgs trIds rTrs).map TyApp.stripMeta.stripMetaTraitArg =
       (trIds.map (synthTraitArgForDepth 16 bundle tyApps cArgs trArgs)).map
         TyApp.stripMeta.stripMetaTraitArg := by
@@ -4768,6 +4787,18 @@ private theorem except_box_alloc_step
     rw [hx1] at h; rw [hx rAlloc hx1]
     exact h
 
+private theorem ite_true_eq {α : Type _} {c : Prop} [Decidable c] (h : c) (a b : α) :
+    (if c then a else b) = a := by
+  split
+  · rfl
+  · rename_i hn; exact absurd h hn
+
+private theorem ite_false_eq {α : Type _} {c : Prop} [Decidable c] (h : ¬ c) (a b : α) :
+    (if c then a else b) = b := by
+  split
+  · rename_i hp; exact absurd hp h
+  · rfl
+
 /-- Monotonicity of `resolvePoly?` from `allowPo = false` to `allowPo = true` at the same fuel,
     generalized over `needSelfTrees` and `needNicheTree`. -/
 theorem resolvePoly?_allowPo_mono_gen {T : Type} [Target T] {bundle : PolyBundle} :
@@ -4877,15 +4908,11 @@ theorem resolvePoly?_allowPo_mono_gen {T : Type} [Target T] {bundle : PolyBundle
           split at hrest2
           · obtain ⟨rExtra, hex, hrest3⟩ := except_bind_ok hrest2
             obtain ⟨mExtraConsts, hmc, hrest4⟩ := except_bind_ok hrest3
-            obtain ⟨rExtraTrs, hrtr, hrec⟩ := except_bind_ok hrest4
+            obtain ⟨⟨rExtraTrs, rExtraParents⟩, hrtr, hrec⟩ := except_bind_ok hrest4
             rw [hex]; dsimp only
             rw [hmc]; dsimp only
             rw [hrtr]; dsimp only
-            exact resolvePoly?_allowPo_mono_gen fuel'
-              { tyArgs := implTys ++ rExtra
-                constArgs := implConsts ++ mExtraConsts
-                traitArgs := implTrs ++ rExtraTrs }
-              _ false needSelfTrees needNicheTree r hrec
+            exact resolvePoly?_allowPo_mono_gen fuel' _ _ false needSelfTrees needNicheTree r hrec
           · exact hrest2
         | Builtin tid assocs _ =>
           dsimp only at hrest1 ⊢
@@ -4911,7 +4938,7 @@ theorem resolvePoly?_allowPo_mono_gen {T : Type} [Target T] {bundle : PolyBundle
         dsimp only; rw [hadt]
         obtain ⟨rTys, hforT, hrest2⟩ := except_bind_ok hrest1
         obtain ⟨mConsts, hmConsts, hrest3⟩ := except_bind_ok hrest2
-        obtain ⟨rTraits, hrTraits, hrest4⟩ := except_bind_ok hrest3
+        obtain ⟨⟨rTraits, rTrParents⟩, hrTraits, hrest4⟩ := except_bind_ok hrest3
         dsimp only [bind, Except.bind]
         refine except_bind_eq_ok (a := rTys) ?_ ?_
         · refine forIn_list_congr_ok tArgs.zipIdx [] rTys _ _ ?_ hforT
@@ -4940,26 +4967,55 @@ theorem resolvePoly?_allowPo_mono_gen {T : Type} [Target T] {bundle : PolyBundle
         cases hkind : adt.kind with
         | Alias inner =>
           rw [hkind] at hrest4; dsimp only at hrest4 ⊢
-          exact resolvePoly?_allowPo_mono_gen fuel'
-            { tyArgs := rTys, constArgs := mConsts, traitArgs := rTraits } inner false needSelfTrees needNicheTree r hrest4
-        | Struct _ | Union _ | Enum _ | Opaque =>
+          exact resolvePoly?_allowPo_mono_gen fuel' _ inner false needSelfTrees needNicheTree r hrest4
+        | Struct _ | Union _ | Enum _ =>
           rw [hkind] at hrest4; dsimp only at hrest4 ⊢
-          cases hl : bundle.oracle.lookup? declId (rTys.map (·.ty)) mConsts (rTys.map (·.pointee)) rTraits
-              (rTys.map (·.isPointeeOnly)) (normNicheTrees (rTys.map (·.nicheTree)))
-              (normDynAssocs (rTys.map (·.dynAssocs)))
-              (normDynAssocArgKeysList (rTys.map (·.dynAssocArgKeys)))
-              (rTys.map (·.dynAssocValKeys)) (rTys.map (·.nominalKey))
-              (normRawMarkers (rTys.map ResolvedTy.rawMarkersOpt)) with
-          | none => rw [hl] at hrest4; dsimp only at hrest4 ⊢; exact hrest4
-          | some entry =>
-            rw [hl] at hrest4; dsimp only at hrest4 ⊢
-            cases hpo : entry.pointeeOnly with
-            | true =>
-              rw [hpo] at hrest4
-              simp [throw, throwThe, MonadExceptOf.throw] at hrest4
-            | false =>
-              rw [hpo] at hrest4
-              simpa only [Bool.false_and, Bool.false_eq_true, ↓reduceIte] using hrest4
+          by_cases hunp : (((!adt.isPhantomPinned) && (!adt.isUnsafePinned)) &&
+              (((adt.unpinRule == .Unknown) || (adt.unsafeUnpinRule == .Unknown)) ||
+                ((!false) && (adt.freezeRule == .Unknown)))) = true
+          · rw [ite_true_eq hunp] at hrest4; cases hrest4
+          · rw [ite_false_eq hunp] at hrest4 ⊢
+            cases hl : bundle.oracle.lookup? declId (rTys.map (·.ty)) mConsts (rTys.map (·.pointee)) rTraits
+                (rTys.map (·.isPointeeOnly)) (normNicheTrees (rTys.map (·.nicheTree)))
+                (normDynAssocs (rTys.map (·.dynAssocs)))
+                (normDynAssocArgKeysList (rTys.map (·.dynAssocArgKeys)))
+                (rTys.map (·.dynAssocValKeys)) (rTys.map (·.nominalKey))
+                (normRawMarkers (rTys.map ResolvedTy.rawMarkersOpt)) with
+            | none => rw [hl] at hrest4; exact hrest4
+            | some entry =>
+              rw [hl] at hrest4; dsimp only at hrest4 ⊢
+              by_cases hpo : entry.pointeeOnly = true
+              · have hpo1 : (entry.pointeeOnly && !false) = true := by simp [hpo]
+                rw [ite_true_eq hpo1] at hrest4; cases hrest4
+              · have hpoF : ¬ ((entry.pointeeOnly && !false) = true) := by simpa using hpo
+                have hpoT : ¬ ((entry.pointeeOnly && !true) = true) := by simp
+                rw [ite_false_eq hpoF] at hrest4
+                rw [ite_false_eq hpoT]
+                exact hrest4
+        | Opaque =>
+          rw [hkind] at hrest4; dsimp only at hrest4 ⊢
+          by_cases hunp : (((!adt.isPhantomPinned) && (!adt.isUnsafePinned)) &&
+              (((adt.unpinRule == .Unknown) || (adt.unsafeUnpinRule == .Unknown)) ||
+                ((!true) && (adt.freezeRule == .Unknown)))) = true
+          · rw [ite_true_eq hunp] at hrest4; cases hrest4
+          · rw [ite_false_eq hunp] at hrest4 ⊢
+            cases hl : bundle.oracle.lookup? declId (rTys.map (·.ty)) mConsts (rTys.map (·.pointee)) rTraits
+                (rTys.map (·.isPointeeOnly)) (normNicheTrees (rTys.map (·.nicheTree)))
+                (normDynAssocs (rTys.map (·.dynAssocs)))
+                (normDynAssocArgKeysList (rTys.map (·.dynAssocArgKeys)))
+                (rTys.map (·.dynAssocValKeys)) (rTys.map (·.nominalKey))
+                (normRawMarkers (rTys.map ResolvedTy.rawMarkersOpt)) with
+            | none => rw [hl] at hrest4; exact hrest4
+            | some entry =>
+              rw [hl] at hrest4; dsimp only at hrest4 ⊢
+              by_cases hpo : entry.pointeeOnly = true
+              · have hpo1 : (entry.pointeeOnly && !false) = true := by simp [hpo]
+                rw [ite_true_eq hpo1] at hrest4; cases hrest4
+              · have hpoF : ¬ ((entry.pointeeOnly && !false) = true) := by simpa using hpo
+                have hpoT : ¬ ((entry.pointeeOnly && !true) = true) := by simp
+                rw [ite_false_eq hpoF] at hrest4
+                rw [ite_false_eq hpoT]
+                exact hrest4
     · exact h
 
 /-- Monotonicity of `resolvePoly?` from `allowPo = false` to `allowPo = true` at the same fuel. -/
@@ -4973,13 +5029,15 @@ theorem resolvePoly?_allowPo_mono {T : Type} [Target T] {bundle : PolyBundle} :
 
 private theorem resolvePoly?_adt_consts_traits {T : Type} [Target T] {bundle : PolyBundle}
     {env : MonoEnv} {cArgs : List PolyConst} {trArgs : List TraitRefId}
-    {mConsts : List Int} {rTraits : List ResolvedTraitRef} {fuel : Nat}
+    {mConsts : List Int} {rTraits : List ResolvedTraitRef}
+    {rTrParents : List TraitParentWitness} {fuel : Nat}
     (hforC :
       (forIn cArgs ([] : List Int) fun c acc => do
         return ForInStep.yield (acc ++ [← resolveConstInt? T bundle env c fuel])) = .ok mConsts)
     (hforTr :
-      (forIn trArgs ([] : List ResolvedTraitRef) fun tr acc => do
-        return ForInStep.yield (acc ++ [← resolveTraitRef? T bundle env tr fuel])) = .ok rTraits) :
+      (forIn trArgs (([] : List ResolvedTraitRef), ([] : List TraitParentWitness)) fun tr acc => do
+        let (rtr, rps) ← resolveTraitRefWithParents? T bundle env tr fuel
+        return ForInStep.yield (acc.1 ++ [rtr], acc.2 ++ [rps])) = .ok (rTraits, rTrParents)) :
     resolveConstsAndTraits T bundle env cArgs trArgs fuel = .ok (mConsts, rTraits) := by
   unfold resolveConstsAndTraits
   simp only [bind, Except.bind, Pure.pure, Except.pure] at hforC hforTr ⊢
@@ -6006,7 +6064,7 @@ mutual
       obtain ⟨adt, hadt, hrest1⟩ := except_bind_ok hrest
       obtain ⟨rTys63, hforT, hrest2⟩ := except_bind_ok hrest1
       obtain ⟨mConsts63, hmConsts, hrest3⟩ := except_bind_ok hrest2
-      obtain ⟨rTraits63, hrTraits, hrest4⟩ := except_bind_ok hrest3
+      obtain ⟨⟨rTraits63, _⟩, hrTraits, hrest4⟩ := except_bind_ok hrest3
       have hct := resolvePoly?_adt_consts_traits hmConsts hrTraits
       rw [hadt, hct]; dsimp only
       cases hkind : adt.kind with
@@ -6310,6 +6368,45 @@ private theorem htrAssoc_mono {T : Type} [Target T] {GF : BundledGFunctors} {hlc
       simp only [hm] at h1 ⊢
       exact ⟨h1.1, h1.2.1, fun nst v mv af hlo hhi => h1.2.2 nst v mv af hlo (Nat.le_trans hhi hle)⟩
 
+private theorem extractDirectImplTrParents_of_clause0 {T : Type} [Target T] (bundle : PolyBundle)
+    (rTys : List ResolvedTy) (cArgs : List Int) (rTrs : List ResolvedTraitRef)
+    (trId : TraitRefId) (c traitId implId : Nat) (implTrs : List ResolvedTraitRef)
+    (r : ResolvedTraitRef) (fuel : Nat)
+    (hdef : getTraitRefDef? bundle trId = .ok (.Clause 0 c traitId))
+    (hrTr : rTrs[c]? = some r) :
+    appendTraitArgParents implTrs.length
+      (extractDirectImplTrParents T bundle
+        { tyArgs := rTys, constArgs := cArgs, traitArgs := rTrs } trId implId implTrs fuel)
+      (([] : List ResolvedTraitRef).length) [] = [] := by
+  have himplPs : extractDirectImplTrParents T bundle
+      { tyArgs := rTys, constArgs := cArgs, traitArgs := rTrs } trId implId implTrs fuel = [] := by
+    unfold extractDirectImplTrParents
+    cases fuel with
+    | zero => rfl
+    | succ fuel' =>
+      dsimp only
+      cases fuel' with
+      | zero =>
+        have h0 : resolveTraitRefWithParents? T bundle
+            { tyArgs := rTys, constArgs := cArgs, traitArgs := rTrs } trId 0 =
+            .error s!"resolveTraitRefWithParents? fuel exhausted on TraitRefId #{trId}" := rfl
+        rw [h0]
+      | succ f =>
+        have hrp : resolveTraitRefWithParents? T bundle
+            { tyArgs := rTys, constArgs := cArgs, traitArgs := rTrs } trId (f + 1) =
+            .ok (r, .empty) := by
+          unfold resolveTraitRefWithParents?
+          dsimp only [bind, Except.bind]
+          rw [hdef]
+          dsimp only [bind, Except.bind]
+          simp only [bne_self_eq_false, Bool.false_eq_true, ↓reduceIte, hrTr, List.getD_nil,
+            Pure.pure, Except.pure]
+        rw [hrp]
+        cases r <;> try rfl
+        dsimp only
+        split <;> rfl
+  rw [himplPs]; rfl
+
 theorem resolvePoly?_traitType_clause_inv {T : Type} [Target T] (bundle : PolyBundle)
     {rTys : List ResolvedTy} {cArgs : List Int} {rTrs : List ResolvedTraitRef}
     {id : PolyTyId} {trId : TraitRefId} {assocId c traitId : Nat}
@@ -6337,10 +6434,33 @@ theorem resolvePoly?_traitType_clause_inv {T : Type} [Target T] (bundle : PolyBu
          { tyArgs := implTys, constArgs := implConsts, traitArgs := implTrs }
          assocPolyTy false fuel needSelfTrees needNicheTree = .ok r0 ∧
        r0.ty = rty.ty ∧ r0.pointee = rty.pointee) := by
+  suffices hgen : ∀ (f0 : Nat), 60 ≤ f0 + 1 →
+      MiniRust.Poly.resolvePoly? T bundle
+        { tyArgs := rTys, constArgs := cArgs, traitArgs := rTrs } id false (f0 + 2) nst true = .ok rty →
+      (∃ tid assocs isCC r0, r = .Builtin tid assocs isCC ∧
+         (assocs.find? (·.1 == assocId)).map (·.2) = some r0 ∧
+         r0.isPointeeOnly = false ∧ r0.ty = rty.ty ∧ r0.pointee = rty.pointee) ∨
+      (∃ tid tys cs dynAssocs assocDestructs superPath assocArgKeys assocValKeys nonSelfArgKey? r0,
+         r = .Dyn tid tys cs dynAssocs assocDestructs superPath assocArgKeys assocValKeys nonSelfArgKey? ∧
+         (lookupDynAssocWithArgsKey? ResolvedTy.beqExact dynAssocs assocArgKeys assocValKeys
+            tid assocId superPath nonSelfArgKey?).map (·.1) = some r0 ∧
+         r0.isPointeeOnly = false ∧ r0.ty = rty.ty ∧ r0.pointee = rty.pointee) ∨
+      (∃ implId implTys implConsts implTrs timpl assocPolyTy fuel
+         needSelfTrees needNicheTree r0,
+         60 ≤ fuel ∧
+         r = .Impl implId implTys implConsts implTrs ∧
+         findTraitImpl? bundle implId = .ok timpl ∧
+         timpl.types.find? (·.1 == assocId) = some (assocId, assocPolyTy) ∧
+         MiniRust.Poly.resolvePoly? T bundle
+           { tyArgs := implTys, constArgs := implConsts, traitArgs := implTrs }
+           assocPolyTy false fuel needSelfTrees needNicheTree = .ok r0 ∧
+         r0.ty = rty.ty ∧ r0.pointee = rty.pointee) from hgen 62 (by omega) hpoly
+  clear hpoly
+  intro f0 hf0 hpoly
   unfold MiniRust.Poly.resolvePoly? at hpoly
   rw [hpty] at hpoly
   dsimp only [bind, Except.bind] at hpoly
-  have href : resolveTraitRef? T bundle { tyArgs := rTys, constArgs := cArgs, traitArgs := rTrs } trId 63 = .ok r := by
+  have href : resolveTraitRef? T bundle { tyArgs := rTys, constArgs := cArgs, traitArgs := rTrs } trId (f0 + 1) = .ok r := by
     unfold resolveTraitRef?; dsimp only [bind, Except.bind]
     rw [hdef]; dsimp only [bind, Except.bind]
     simp only [bne_self_eq_false, Bool.false_eq_true, ↓reduceIte, hrTr, Pure.pure, Except.pure]
@@ -6395,10 +6515,14 @@ theorem resolvePoly?_traitType_clause_inv {T : Type} [Target T] (bundle : PolyBu
         exact haux timpl.types hf
       have hp : p = (assocId, p.2) := Prod.ext hpeq rfl
       rw [hp] at hf
-      simp only [List.forIn_nil, Pure.pure, Except.pure, List.append_nil] at hrest
+      rw [List.forIn_nil, List.forIn_nil, List.forIn_nil] at hrest
+      dsimp only [Pure.pure, Except.pure] at hrest
+      rw [List.append_nil, List.append_nil, List.append_nil,
+        extractDirectImplTrParents_of_clause0 bundle rTys cArgs rTrs trId c traitId implId implTrs _ (f0 + 1) hdef hrTr]
+        at hrest
       right; right
-      exact ⟨implId, implTys, implConsts, implTrs, timpl, p.2, 63, nst, true, rty,
-        by omega, rfl, hti, hf, hrest, rfl, rfl⟩
+      exact ⟨implId, implTys, implConsts, implTrs, timpl, p.2, f0 + 1, nst, true, rty,
+        hf0, rfl, hti, hf, hrest, rfl, rfl⟩
   | NoopDestruct | UnknownDestruct | UnsupportedDynAssocBound _ =>
     simp [throw, throwThe, MonadExceptOf.throw] at hpoly
 

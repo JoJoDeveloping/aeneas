@@ -864,27 +864,29 @@ def main (args : List String) : IO UInt32 := do
     IO.println s!"OK {path} [{tag}]: oracle={importedBundle.oracle.entries.length} (rustc={importedBundle.oracle.entries.length}, frontier={frontierCount}) oracle_wf=ok"
     return 0
   let rustcCount := if dropRustcLayouts then 0 else importedBundle.oracle.entries.length
-  let (bundle, monoProg) ←
+  let (bundle, monoProg, monoWarnings) ←
     if dropRustcLayouts then
       let clientOracle := if altLayout then padReprRustOracle importedBundle else { entries := [] }
-      match monomorphizeLlbcWithOracle? X86_64 krate { entries := [] } clientOracle preferredTarget? with
-      | .ok bp => pure bp
+      match monomorphizeLlbcWithOracleWarnings? X86_64 krate { entries := [] } clientOracle preferredTarget? with
+      | .ok bpw => pure bpw
       | .error err =>
-        IO.eprintln s!"monomorphizeLlbcWithOracle? error: {err}"
+        IO.eprintln s!"monomorphizeLlbcWithOracleWarnings? error: {err}"
         return 1
     else if altLayout then
       let altOracle := padReprRustOracle importedBundle
-      match monomorphize3Tier? X86_64 ({ importedBundle with oracle := altOracle }.withFreshClosures) with
-      | .ok bp => pure bp
+      match monomorphize3TierWithWarnings? X86_64 ({ importedBundle with oracle := altOracle }.withFreshClosures) with
+      | .ok bpw => pure bpw
       | .error err =>
-        IO.eprintln s!"monomorphize3Tier? error: {err}"
+        IO.eprintln s!"monomorphize3TierWithWarnings? error: {err}"
         return 1
     else
-      match monomorphize3Tier? X86_64 importedBundle with
-      | .ok bp => pure bp
+      match monomorphize3TierWithWarnings? X86_64 importedBundle with
+      | .ok bpw => pure bpw
       | .error err =>
-        IO.eprintln s!"monomorphize3Tier? error: {err}"
+        IO.eprintln s!"monomorphize3TierWithWarnings? error: {err}"
         return 1
+  for w in monoWarnings.reverse do
+    IO.eprintln s!"warning: {w}"
   match monoProg.checkWf X86_64 with
   | .error msg =>
     IO.eprintln s!"checkWf ill-formed: {msg}"

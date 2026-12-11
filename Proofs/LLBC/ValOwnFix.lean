@@ -71,26 +71,28 @@ decreasing_by
 
 private theorem forIn_resolveTraitRef_wf_fix {T : Type} [Target T] (pc : ProgCtx T)
     (env : MonoEnv) (henv : LLBC.Poly.MonoEnvWf T pc.env.prog env) :
-    ∀ (trArgs : List TraitRefId) (acc res : List ResolvedTraitRef),
-      (∀ tr ∈ acc, LLBC.Poly.ResolvedTraitRefWf T pc.env.prog tr) →
+    ∀ (trArgs : List TraitRefId) (acc res : List ResolvedTraitRef × List TraitParentWitness),
+      (∀ tr ∈ acc.1, LLBC.Poly.ResolvedTraitRefWf T pc.env.prog tr) →
       (forIn trArgs acc fun tr acc => do
-        return ForInStep.yield (acc ++ [← resolveTraitRef? T pc.bundle env tr 63])) = .ok res →
-      ∀ tr ∈ res, LLBC.Poly.ResolvedTraitRefWf T pc.env.prog tr
+        let (rtr, rps) ← resolveTraitRefWithParents? T pc.bundle env tr 63
+        return ForInStep.yield (acc.1 ++ [rtr], acc.2 ++ [rps])) = .ok res →
+      ∀ tr ∈ res.1, LLBC.Poly.ResolvedTraitRefWf T pc.env.prog tr
   | [], acc, res, hacc, hfor => by
     simp only [List.forIn_nil, Pure.pure, Except.pure, Except.ok.injEq] at hfor
     subst hfor; exact hacc
   | tr :: trs, acc, res, hacc, hfor => by
     simp only [List.forIn_cons, bind, Except.bind, Pure.pure, Except.pure] at hfor
-    cases hr : resolveTraitRef? T pc.bundle env tr 63 with
+    cases hr : resolveTraitRefWithParents? T pc.bundle env tr 63 with
     | error _ => simp only [hr] at hfor; contradiction
-    | ok r =>
+    | ok pr =>
+      rcases pr with ⟨r, w⟩
       simp only [hr] at hfor
-      refine forIn_resolveTraitRef_wf_fix pc env henv trs (acc ++ [r]) res ?_ hfor
+      refine forIn_resolveTraitRef_wf_fix pc env henv trs (acc.1 ++ [r], acc.2 ++ [w]) res ?_ hfor
       intro x hx
       simp only [List.mem_append, List.mem_singleton] at hx
       rcases hx with hx | rfl
       · exact hacc x hx
-      · exact LLBC.Poly.resolveTraitRef?_wf pc.oracleValid pc.polyTysWf henv hr
+      · exact (LLBC.Poly.resolveTraitRefWithParents?_wf pc.oracleValid pc.polyTysWf henv hr).1
 
 theorem resolveConstsAndTraitsLocal_traitsWf {T : Type} [Target T] {pc : ProgCtx T}
     (env : MonoEnv) (henv : LLBC.Poly.MonoEnvWf T pc.env.prog env)
@@ -100,10 +102,10 @@ theorem resolveConstsAndTraitsLocal_traitsWf {T : Type} [Target T] {pc : ProgCtx
     ∀ tr ∈ rTraits, LLBC.Poly.ResolvedTraitRefWf T pc.env.prog tr := by
   unfold resolveConstsAndTraitsLocal resolveConstsAndTraits at h
   obtain ⟨_, _, hrest⟩ := except_bind_ok_fix h
-  obtain ⟨rt, hfor, hret⟩ := except_bind_ok_fix hrest
+  obtain ⟨⟨rt, rw_list⟩, hfor, hret⟩ := except_bind_ok_fix hrest
   simp only [Pure.pure, Except.pure, Except.ok.injEq, Prod.mk.injEq] at hret
   rw [← hret.2]
-  exact forIn_resolveTraitRef_wf_fix pc env henv trArgs [] rt (fun _ hx => by cases hx) hfor
+  exact forIn_resolveTraitRef_wf_fix pc env henv trArgs ([], []) (rt, rw_list) (fun _ hx => by cases hx) hfor
 
 theorem resolveConstsAndTraitsLocal_traitsNoCycleStubs {T : Type} [Target T] {pc : ProgCtx T}
     {env : MonoEnv} (henv : LLBC.Poly.MonoEnvAll (fun r => r.isCycleStub = false) env)
@@ -113,16 +115,20 @@ theorem resolveConstsAndTraitsLocal_traitsNoCycleStubs {T : Type} [Target T] {pc
     ∀ tr ∈ rTraits, LLBC.Poly.ResolvedTraitRefAll (fun x => x.isCycleStub = false) tr := by
   unfold resolveConstsAndTraitsLocal resolveConstsAndTraits at h
   obtain ⟨_, _, hrest⟩ := except_bind_ok_fix h
-  obtain ⟨rt, hfor, hret⟩ := except_bind_ok_fix hrest
+  obtain ⟨⟨rt, rw_list⟩, hfor, hret⟩ := except_bind_ok_fix hrest
   simp only [Pure.pure, Except.pure, Except.ok.injEq, Prod.mk.injEq] at hret
   rw [← hret.2]
   have henv' : LLBC.Poly.EnvNoCycleStubs env :=
-    ⟨henv.1, fun tr htr => resolvedTraitRefAll_to_traitRefAllTy_fix (henv.2 tr htr)⟩
-  have hgen : ∀ (xs : List TraitRefId) (acc res : List ResolvedTraitRef),
-      (∀ tr ∈ acc, LLBC.Poly.ResolvedTraitRefAll (fun x => x.isCycleStub = false) tr) →
+    ⟨henv.1, fun tr htr => resolvedTraitRefAll_to_traitRefAllTy_fix (henv.2.1 tr htr),
+     fun tr htr => resolvedTraitRefAll_to_traitRefAllTy_fix (henv.2.2.1 tr htr),
+     fun w hw => LLBC.Poly.TraitParentWitnessAll.mono
+       (fun _ => resolvedTraitRefAll_to_traitRefAllTy_fix) (henv.2.2.2 w hw)⟩
+  have hgen : ∀ (xs : List TraitRefId) (acc res : List ResolvedTraitRef × List TraitParentWitness),
+      (∀ tr ∈ acc.1, LLBC.Poly.ResolvedTraitRefAll (fun x => x.isCycleStub = false) tr) →
       (forIn xs acc fun tr acc => do
-        return ForInStep.yield (acc ++ [← resolveTraitRef? T pc.bundle env tr 63])) = .ok res →
-      ∀ tr ∈ res, LLBC.Poly.ResolvedTraitRefAll (fun x => x.isCycleStub = false) tr := by
+        let (rtr, rps) ← resolveTraitRefWithParents? T pc.bundle env tr 63
+        return ForInStep.yield (acc.1 ++ [rtr], acc.2 ++ [rps])) = .ok res →
+      ∀ tr ∈ res.1, LLBC.Poly.ResolvedTraitRefAll (fun x => x.isCycleStub = false) tr := by
     intro xs; induction xs with
     | nil =>
       intro acc res hacc hf
@@ -131,17 +137,44 @@ theorem resolveConstsAndTraitsLocal_traitsNoCycleStubs {T : Type} [Target T] {pc
     | cons tr xs ih =>
       intro acc res hacc hf
       simp only [List.forIn_cons, bind, Except.bind, Pure.pure, Except.pure] at hf
-      cases hr : resolveTraitRef? T pc.bundle env tr 63 with
+      cases hr : resolveTraitRefWithParents? T pc.bundle env tr 63 with
       | error _ => simp only [hr] at hf; contradiction
-      | ok r =>
+      | ok pr =>
+        rcases pr with ⟨r, w⟩
         simp only [hr] at hf
-        refine ih (acc ++ [r]) res (fun x hx => ?_) hf
+        refine ih (acc.1 ++ [r], acc.2 ++ [w]) res (fun x hx => ?_) hf
         simp only [List.mem_append, List.mem_singleton] at hx
         rcases hx with hx | rfl
         · exact hacc x hx
         · exact traitRefAllTy_to_resolvedTraitRefAll_fix
-            (LLBC.Poly.resolveTraitRef?_noCycleStubs T pc.bundle pc.noCycleStubs env henv' tr 63 x hr)
-  exact hgen trArgs [] rt (fun _ hx => by cases hx) hfor
+            (LLBC.Poly.resolveTraitRefWithParents?_noCycleStubs T pc.bundle pc.noCycleStubs env henv' tr 63 x w hr).1
+  exact hgen trArgs ([], []) (rt, rw_list) (fun _ hx => by cases hx) hfor
+
+/-- Pure resolution-agreement guard for `.Alias` ADT expansion in `evalOwn*` / `evalShrPlace`,
+    matching `concretizesPolyApp`'s pure resolution side-condition while reducing definitionally
+    to `P` under `guardAliasResolve_true` when `ok` holds. -/
+noncomputable def guardAliasResolve {GF : BundledGFunctors} (ok : Prop) (P : IProp GF) : IProp GF := by
+  classical exact if ok then P else iprop(⌜False⌝)
+
+theorem guardAliasResolve_true {GF : BundledGFunctors} {ok : Prop} (h : ok) (P : IProp GF) :
+    guardAliasResolve ok P = P := by
+  simp only [guardAliasResolve, h, ↓reduceIte]
+
+theorem guardAliasResolve_false {GF : BundledGFunctors} {ok : Prop} (h : ¬ ok) (P : IProp GF) :
+    guardAliasResolve ok P = iprop(⌜False⌝) := by
+  simp only [guardAliasResolve, h, ↓reduceIte]
+
+theorem guardAliasResolve_dist {GF : BundledGFunctors} {n : Nat} (ok : Prop) {P₁ P₂ : IProp GF}
+    (h : P₁ ≡{n}≡ P₂) :
+    guardAliasResolve ok P₁ ≡{n}≡ guardAliasResolve ok P₂ := by
+  by_cases hok : ok
+  · rw [guardAliasResolve_true hok, guardAliasResolve_true hok]; exact h
+  · rw [guardAliasResolve_false hok, guardAliasResolve_false hok]
+
+theorem guardAliasResolve_dist_congr {GF : BundledGFunctors} {n : Nat} {ok₁ ok₂ : Prop}
+    (hok : ok₁ = ok₂) {P₁ P₂ : IProp GF} (h : P₁ ≡{n}≡ P₂) :
+    guardAliasResolve ok₁ P₁ ≡{n}≡ guardAliasResolve ok₂ P₂ := by
+  subst hok; exact guardAliasResolve_dist ok₁ h
 
 /-- Alignment predicate matching `live_place_pts_tuple_split` for all sized struct/enum fields. -/
 def tupleFieldsAligned (T : Type) [Target T] (p : MrPlace)
@@ -339,8 +372,10 @@ mutual
               match aliasFuel with
               | 0 => iprop(⌜False⌝)
               | aliasFuel' + 1 =>
-                evalOwnNoAddr κ Φ (TyApp.polyWith nst inner subApps mConsts' subTrArgs)
-                  γt v aliasFuel'
+                guardAliasResolve
+                  (TyApp.resolve? T pc κ (TyApp.polyWith nst inner subApps mConsts' subTrArgs) false 64 = .ok rty)
+                  (evalOwnNoAddr κ Φ (TyApp.polyWith nst inner subApps mConsts' subTrArgs)
+                    γt v aliasFuel')
             | _ =>
               match sem.adtEnv declId with
               | some entry =>
@@ -582,8 +617,10 @@ mutual
               match aliasFuel with
               | 0 => iprop(⌜False⌝)
               | aliasFuel' + 1 =>
-                evalOwnPlace κ Φ (TyApp.polyWith nst inner subApps mConsts' subTrArgs)
-                  γt p v aliasFuel'
+                guardAliasResolve
+                  (TyApp.resolve? T pc κ (TyApp.polyWith nst inner subApps mConsts' subTrArgs) false 64 = .ok rty)
+                  (evalOwnPlace κ Φ (TyApp.polyWith nst inner subApps mConsts' subTrArgs)
+                    γt p v aliasFuel')
             | _ =>
               match sem.adtEnv declId with
               | some entry =>
@@ -851,8 +888,10 @@ mutual
             match aliasFuel with
             | 0 => iprop(⌜False⌝)
             | aliasFuel' + 1 =>
-              evalShrPlace κ Φ (TyApp.polyWith nst inner subApps mConsts' subTrArgs)
-                γt q p v aliasFuel'
+              guardAliasResolve
+                (TyApp.resolve? T pc κ (TyApp.polyWith nst inner subApps mConsts' subTrArgs) false 64 = .ok rty)
+                (evalShrPlace κ Φ (TyApp.polyWith nst inner subApps mConsts' subTrArgs)
+                  γt q p v aliasFuel')
           | _ =>
             match sem.adtEnv declId with
             | some entry =>
@@ -1200,7 +1239,10 @@ private noncomputable def evalOwnNoAddrAdtBody (κ : InstCtx T GF pc sem)
     | .Alias inner =>
       match aliasFuel with
       | 0 => iprop(⌜False⌝)
-      | aliasFuel' + 1 => fAlias inner subApps mConsts' subTrArgs aliasFuel'
+      | aliasFuel' + 1 =>
+        guardAliasResolve
+          (TyApp.resolve? T pc κ (TyApp.polyWith nst inner subApps mConsts' subTrArgs) false 64 = .ok rty)
+          (fAlias inner subApps mConsts' subTrArgs aliasFuel')
     | _ =>
       match sem.adtEnv declId with
       | some entry =>
@@ -1296,8 +1338,9 @@ private theorem evalOwnNoAddr_adt_ne {n : Nat} (κ : InstCtx T GF pc sem)
         cases aliasFuel with
         | zero => exact .rfl
         | succ aliasFuel' =>
-          exact hAlias inner (mkAdtSubApps pc.bundle adt tArgs tyApps cArgs trArgs nst) mConsts'
-            (buildTraitArgs pc.bundle tyApps cArgs trArgs trArgs' rTraits') aliasFuel' rfl
+          exact guardAliasResolve_dist _ (hAlias inner
+            (mkAdtSubApps pc.bundle adt tArgs tyApps cArgs trArgs nst) mConsts'
+            (buildTraitArgs pc.bundle tyApps cArgs trArgs trArgs' rTraits') aliasFuel' rfl)
       | _ =>
         dsimp only
         cases sem.adtEnv declId with
@@ -1378,7 +1421,10 @@ private noncomputable def evalOwnPlaceAdtBody (κ : InstCtx T GF pc sem)
     | .Alias inner =>
       match aliasFuel with
       | 0 => iprop(⌜False⌝)
-      | aliasFuel' + 1 => fAlias inner subApps mConsts' subTrArgs aliasFuel'
+      | aliasFuel' + 1 =>
+        guardAliasResolve
+          (TyApp.resolve? T pc κ (TyApp.polyWith nst inner subApps mConsts' subTrArgs) false 64 = .ok rty)
+          (fAlias inner subApps mConsts' subTrArgs aliasFuel')
     | _ =>
       match sem.adtEnv declId with
       | some entry =>
@@ -1513,8 +1559,9 @@ private theorem evalOwnPlace_adt_ne {n : Nat} (κ : InstCtx T GF pc sem)
         cases aliasFuel with
         | zero => exact .rfl
         | succ aliasFuel' =>
-          exact hAlias inner (mkAdtSubApps pc.bundle adt tArgs tyApps cArgs trArgs nst) mConsts'
-            (buildTraitArgs pc.bundle tyApps cArgs trArgs trArgs' rTraits') aliasFuel' rfl
+          exact guardAliasResolve_dist _ (hAlias inner
+            (mkAdtSubApps pc.bundle adt tArgs tyApps cArgs trArgs nst) mConsts'
+            (buildTraitArgs pc.bundle tyApps cArgs trArgs trArgs' rTraits') aliasFuel' rfl)
       | _ =>
         dsimp only
         cases sem.adtEnv declId with
@@ -1635,7 +1682,10 @@ private noncomputable def evalShrPlaceAdtBody (κ : InstCtx T GF pc sem)
     | .Alias inner =>
       match aliasFuel with
       | 0 => iprop(⌜False⌝)
-      | aliasFuel' + 1 => fAlias inner subApps mConsts' subTrArgs aliasFuel'
+      | aliasFuel' + 1 =>
+        guardAliasResolve
+          (TyApp.resolve? T pc κ (TyApp.polyWith nst inner subApps mConsts' subTrArgs) false 64 = .ok rty)
+          (fAlias inner subApps mConsts' subTrArgs aliasFuel')
     | _ =>
       match sem.adtEnv declId with
       | some entry =>
@@ -1768,8 +1818,9 @@ private theorem evalShrPlace_adt_ne {n : Nat} (κ : InstCtx T GF pc sem)
         cases aliasFuel with
         | zero => exact .rfl
         | succ aliasFuel' =>
-          exact hAlias inner (mkAdtSubApps pc.bundle adt tArgs tyApps cArgs trArgs nst) mConsts'
-            (buildTraitArgs pc.bundle tyApps cArgs trArgs trArgs' rTraits') aliasFuel' rfl
+          exact guardAliasResolve_dist _ (hAlias inner
+            (mkAdtSubApps pc.bundle adt tArgs tyApps cArgs trArgs nst) mConsts'
+            (buildTraitArgs pc.bundle tyApps cArgs trArgs trArgs' rTraits') aliasFuel' rfl)
       | _ =>
         dsimp only
         cases sem.adtEnv declId with
@@ -3590,6 +3641,10 @@ theorem evalTyAppPreds_poly_ownPlace_adtAlias (κ : InstCtx T GF pc sem)
     (hct : resolveConstsAndTraitsLocal T pc.bundle
       { tyArgs := rTys, constArgs := cArgs, traitArgs := rTrs } cArgs' trArgs' 63 =
       .ok (mConsts', rTraits'))
+    (hres_mid : TyApp.resolve? T pc κ
+      (.poly inner (mkAdtSubApps pc.bundle adt tArgs tyApps cArgs trArgs) mConsts'
+        (buildTraitArgs pc.bundle tyApps cArgs trArgs trArgs' rTraits'))
+      false 64 = .ok rty)
     (γt : LLBCThreadId) (p : MrPlace) {v : LLBCVal} (hne : v ≠ .bot) (hno : v.hasOuterLoan = false) :
     let subApps := mkAdtSubApps pc.bundle adt tArgs tyApps cArgs trArgs
     let subTrArgs := buildTraitArgs pc.bundle tyApps cArgs trArgs trArgs' rTraits'
@@ -3604,7 +3659,7 @@ theorem evalTyAppPreds_poly_ownPlace_adtAlias (κ : InstCtx T GF pc sem)
   rw [evalOwnPlace_poly]; unfold evalOwnPlacePoly
   simp only [TyApp.polyWith_true, hres, hrl, htrs, hgp, outerLoanPlace?_eq_none v hne hno,
     hadt, hct, hkind]
-  rfl
+  exact guardAliasResolve_true hres_mid _
 
 /-! ### User-facing `ownValPlace` & `shrValPlace` wrappers -/
 

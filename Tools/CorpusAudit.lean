@@ -18,10 +18,11 @@ open Specr
 open MiniRust (IntType PointerMetaKind LayoutStrategy UnsafeCellStrategy PointeeInfo
   PtrType PrimPattern Discriminator Variant Ty TupleHeadLayout Offset)
 open MiniRust.Poly (OracleEntry LayoutOracle ReprOptions TraitRefId ResolvedTy ResolvedTraitRef
-  DynAssocVal normDynAssocs ReprCNicheTree normNicheTrees tySizeBytes? tyLayoutInhabited tyHasEnum
+  TraitParentWitness DynAssocVal normDynAssocs ReprCNicheTree normNicheTrees tySizeBytes? tyLayoutInhabited tyHasEnum
   computeReprCEnumNicheTree computeMultiNicheEnumTree
   NominalTyKey DynTraitArgKey normDynAssocArgKeys normDynAssocValKeys
-  normDynAssocArgKeysList normDynAssocValKeysList lookupDynAssocWithArgs? normRawMarkers)
+  normDynAssocArgKeysList normDynAssocValKeysList lookupDynAssocWithArgs? normRawMarkers
+  cutoffStubPointeeInfo opaqueWitnessTy)
 
 structure AuditEvent where
   isLocal : Bool
@@ -46,6 +47,54 @@ structure OracleAuditStats where
   errors : Array AuditEvent := #[]
   deriving Repr
 
+private def synthSizedTupleRawLayoutAudit? (krate : Crate) (ti : TargetInfo) (td : TypeDecl)
+    (g : GenericArgs) (fuel : Nat := 32) (allowFloat : Bool := false) : Option RawLayout :=
+  match td.kind with
+  | .Struct fs =>
+    match (do
+      let mut off : Nat := 0
+      let mut maxAl : Nat := 1
+      let mut fieldOffsets : List (Option Nat) := []
+      for f in fs do
+        let fty := substTy g f.ty
+        match ← monoLayoutStrategy? krate ti fty fuel (allowFloat := allowFloat) with
+        | .Sized fsz fal =>
+          let al := fal.bytes.toNat
+          let fOff := if al == 0 then off else ((off + al - 1) / al) * al
+          fieldOffsets := fieldOffsets ++ [some fOff]
+          off := fOff + fsz.bytes.toNat
+          maxAl := max maxAl al
+        | _ => throw "unsized"
+      let totalSz := if maxAl == 0 then off else ((off + maxAl - 1) / maxAl) * maxAl
+      return {
+        size := some totalSz
+        align := some maxAl
+        discriminator := none
+        inhabited := .True
+        variantLayouts := [some { fieldOffsets, inhabited := .True, tagger := [] }]
+        unionChunks := none
+        repr := {}
+      } : Except String RawLayout) with
+    | .ok lay => some lay
+    | .error _ => none
+  | _ => none
+
+private def collectRefTuplesTyAudit (krate : Crate) (ty : Ty) (fuel : Nat := 10) :
+    List (TypeDeclId × GenericArgs) :=
+  match fuel with
+  | 0 => []
+  | fuel' + 1 =>
+    match ty with
+    | .Adt ref =>
+      let sub := ref.generics.types.flatMap (collectRefTuplesTyAudit krate · fuel')
+      if (getTypeDecl? krate ref.id).map (·.itemMeta.isBuiltinTuple) == some true &&
+          !ref.generics.types.isEmpty then
+        (ref.id, ref.generics) :: sub
+      else sub
+    | .Ref p _ _ | .RawPtr p _ | .Slice p | .Array p _ | .Pattern p _ | .PtrMetadata p =>
+      collectRefTuplesTyAudit krate p fuel'
+    | _ => []
+
 /-- Non-fail-fast variant of `buildConcreteOracle` that records every verified, frontier,
     skipped (`isSkippableMonoErr`), and hard-error instantiation for corpus auditing. -/
 def buildConcreteOracleAudit {m : Type → Type} [Monad m]
@@ -53,6 +102,15 @@ def buildConcreteOracleAudit {m : Type → Type} [Monad m]
     (internTraitRef : TraitRef → m (Except String TraitRefId)) :
     m (LayoutOracle × OracleAuditStats) := do
   let hasReprC := krateHasReprCEnum krate
+  let mut extraTupleMap : Std.HashMap TypeDeclId (List GenericArgs) := {}
+  for tdOpt in krate.typeDecls do
+    let some td := tdOpt | continue
+    for (g, _) in td.monoLayouts do
+      for t in g.types do
+        for (tupId, tupG) in collectRefTuplesTyAudit krate t do
+          let prev := extraTupleMap.getD tupId []
+          if !prev.any (fun pg => pg.types == tupG.types) then
+            extraTupleMap := extraTupleMap.insert tupId (prev ++ [tupG])
   let mut entriesRev : List OracleEntry := []
   let mut stats : OracleAuditStats := {}
   let insertEntry (isLoc : Bool) (nm : String) (e : OracleEntry)
@@ -89,19 +147,31 @@ def buildConcreteOracleAudit {m : Type → Type} [Monad m]
     let isSkippableKind := match td.kind with
       | .Alias _ | .Error _ => true
       | _ => false
-    if (td.isBox || td.isNonNull || td.isDynMetadata) && td.generics.numTypes > 0 then
+    let isDirectBuiltinPtr :=
+      (td.isBox || td.isNonNull || td.isDynMetadata) &&
+      (td.generics.numTypes > 0 ||
+        (effectiveTypeDeclGenerics td { types := [], constGenerics := [], traitRefs := [] }).types.head?.isSome)
+    if isDirectBuiltinPtr then
       stats := { stats with skippedTypeDeclsBox := stats.skippedTypeDeclsBox + 1 }
       continue
     if isSkippableKind then
       stats := { stats with skippedTypeDeclsAliasOrErr := stats.skippedTypeDeclsAliasOrErr + 1 }
       continue
+    if typeDeclHasComplexCustomMarkerImpl krate td then
+      stats := { stats with skipped := stats.skipped.push {
+        isLocal := isLoc
+        itemName := nm
+        message := s!"out-of-scope: complex-marker-impl: unsupported custom marker trait impl on `{nm}` (#{td.id})"
+      } }
+      continue
     let isNonCellOpaque := match td.kind with
       | .Opaque => !td.isUnsafeWrapper
       | _ => false
     let allowPointeeFrontier := match td.kind with
-      | .Struct _ | .Union _ => true
+      | .Struct _ | .Union _ | .Enum _ => true
+      | .Opaque => !td.isUnsafeWrapper
       | _ => false
-    let instances : List (GenericArgs × RawLayout) :=
+    let baseInstances : List (GenericArgs × RawLayout) :=
       if !td.hasNonLtParams then
         match td.layouts.find? (fun p => p.1 == ti.triple) with
         | some (_, lay) => [({ types := [], constGenerics := [], traitRefs := [] }, lay)]
@@ -109,6 +179,13 @@ def buildConcreteOracleAudit {m : Type → Type} [Monad m]
       else
         td.monoLayouts.filterMap fun (g, ls) =>
           (ls.find? (fun p => p.1 == ti.triple)).map fun (_, lay) => (g, lay)
+    let instances : List (GenericArgs × RawLayout) :=
+      if td.itemMeta.isBuiltinTuple then
+        let extras := (extraTupleMap.getD td.id []).filterMap fun eg =>
+          if baseInstances.any (fun (bg, _) => bg.types == eg.types) then none
+          else (synthSizedTupleRawLayoutAudit? krate ti td eg).map (eg, ·)
+        baseInstances ++ extras
+      else baseInstances
     if instances.isEmpty then
       stats := { stats with
         skippedTypeDeclsNoLayout := stats.skippedTypeDeclsNoLayout + 1
@@ -156,8 +233,10 @@ def buildConcreteOracleAudit {m : Type → Type} [Monad m]
           else
             stats := { stats with errors := stats.errors.push { isLocal := isLoc, itemName := nm, message := s!"failed to lower const args for `{nm}` (#{td.id}): {err}" } }
           continue
-      let resolvedTraitArgs ← match g.traitRefs.mapM (monoResolvedTraitRef? krate ti) with
-        | .ok v => pure v
+      let (resolvedTraitArgs, resolvedTraitWitnesses) ←
+        match g.traitRefs.mapM (monoResolvedTraitRefWithWitness? krate ti) with
+        | .ok pairs =>
+          pure (pairs.map Prod.fst, TraitParentWitness.normList (pairs.map Prod.snd))
         | .error err =>
           if isSkippableMonoErr err || err.startsWith "frontier pointee: " ||
              err.startsWith "unsupported ItemClause" || err.startsWith "unsupported TraitRef:" then
@@ -179,7 +258,7 @@ def buildConcreteOracleAudit {m : Type → Type} [Monad m]
       if isNonCellOpaque then
         match monoPointeeInfoWithStatus? krate ti selfTy (overrideLay? := some rawLay) with
         | .ok (pi, ms) =>
-          let placeholder := placeholderTyForLayout pi.layout
+          let witnessTy := opaqueWitnessTy pi
           let (rev', st') := insertEntry isLoc nm {
             declId := td.id
             name := nm
@@ -195,7 +274,8 @@ def buildConcreteOracleAudit {m : Type → Type} [Monad m]
             constArgs
             traitRefs := trIds
             resolvedTraitArgs
-            monoTy := placeholder
+            resolvedTraitArgWitnesses := resolvedTraitWitnesses
+            monoTy := witnessTy
             pointeeInfo := some pi
             rawUnpin? := some ms.unpin
             rawUnsafeUnpin? := some ms.unsafeUnpin
@@ -211,14 +291,14 @@ def buildConcreteOracleAudit {m : Type → Type} [Monad m]
             opaqueFrontierEntries := st'.opaqueFrontierEntries + 1
             localOpaqueFrontierEntries := st'.localOpaqueFrontierEntries + (if isLoc then 1 else 0) }
         | .error err =>
-          if isSkippableMonoErr err then
+          if isSkippableMonoErr err || err.startsWith "frontier pointee: " then
             stats := { stats with skipped := stats.skipped.push { isLocal := isLoc, itemName := nm, message := s!"opaque PointeeInfo: {err}" } }
           else
             stats := { stats with errors := stats.errors.push { isLocal := isLoc, itemName := nm, message := s!"failed to compute PointeeInfo for opaque `{nm}` (#{td.id}): {err}" } }
       else if let some err := forcedErr? then
-        match monoPointeeInfoWithStatus? krate ti selfTy (overrideLay? := some rawLay) with
-        | .ok (pi, ms) =>
-          let placeholder := placeholderTyForLayout pi.layout
+        match monoWitnessTy? krate ti selfTy (overrideLay? := some rawLay),
+              monoPointeeInfoWithStatus? krate ti selfTy (overrideLay? := some rawLay) (allowFloat := true) with
+        | .ok witnessTy, .ok (pi, ms) =>
           let (rev', st') := insertEntry isLoc nm {
             declId := td.id
             name := nm
@@ -234,7 +314,8 @@ def buildConcreteOracleAudit {m : Type → Type} [Monad m]
             constArgs
             traitRefs := trIds
             resolvedTraitArgs
-            monoTy := placeholder
+            resolvedTraitArgWitnesses := resolvedTraitWitnesses
+            monoTy := witnessTy
             pointeeInfo := some pi
             rawUnpin? := some ms.unpin
             rawUnsafeUnpin? := some ms.unsafeUnpin
@@ -254,11 +335,11 @@ def buildConcreteOracleAudit {m : Type → Type} [Monad m]
             stats := { st' with
               opaqueFrontierEntries := st'.opaqueFrontierEntries + 1
               localOpaqueFrontierEntries := st'.localOpaqueFrontierEntries + (if isLoc then 1 else 0) }
-        | .error piErr =>
-          if isSkippableMonoErr piErr then
+        | .error piErr, _ | _, .error piErr =>
+          if isSkippableMonoErr piErr || piErr.startsWith "frontier pointee: " then
             stats := { stats with skipped := stats.skipped.push { isLocal := isLoc, itemName := nm, message := s!"PointeeInfo: {piErr}" } }
           else
-            stats := { stats with errors := stats.errors.push { isLocal := isLoc, itemName := nm, message := s!"failed to compute PointeeInfo for `{nm}` (#{td.id}): {piErr}" } }
+            stats := { stats with errors := stats.errors.push { isLocal := isLoc, itemName := nm, message := s!"failed to compute witness/PointeeInfo for `{nm}` (#{td.id}): {piErr}" } }
       else
         match monoTy? krate ti selfTy (overrideLay? := some rawLay),
               monoPointeeInfoWithStatus? krate ti selfTy (overrideLay? := some rawLay) with
@@ -278,6 +359,7 @@ def buildConcreteOracleAudit {m : Type → Type} [Monad m]
             constArgs
             traitRefs := trIds
             resolvedTraitArgs
+            resolvedTraitArgWitnesses := resolvedTraitWitnesses
             monoTy := mty
             pointeeInfo := some pi
             rawUnpin? := some ms.unpin
@@ -294,50 +376,97 @@ def buildConcreteOracleAudit {m : Type → Type} [Monad m]
             localFullEntries := st'.localFullEntries + (if isLoc then 1 else 0) }
         | .error err, .ok (pi, ms) =>
           if err.startsWith "frontier pointee: " || isSkippableMonoErr err then
-            let placeholder := placeholderTyForLayout pi.layout
-            let (rev', st') := insertEntry isLoc nm {
-              declId := td.id
-              name := nm
-              typeArgs
-              typeArgPointees
-              typeArgPointeeOnly := typeArgPo
-              typeArgNicheTrees := typeArgNt
-              typeArgDynAssocs := typeArgDa
-              typeArgDynAssocArgKeys := typeArgDaArgKeys
-              typeArgDynAssocValKeys := typeArgDaValKeys
-              typeArgNominalKeys := typeArgNomKeys
-              typeArgRawMarkers
-              constArgs
-              traitRefs := trIds
-              resolvedTraitArgs
-              monoTy := placeholder
-              pointeeInfo := some pi
-              rawUnpin? := some ms.unpin
-              rawUnsafeUnpin? := some ms.unsafeUnpin
-              markerTraitsExact := ms.pointeeExact
-              freezeExact? := if ms.freezeExact == ms.pointeeExact then none else some ms.freezeExact
-              unpinExact? := if ms.unpinExact == ms.pointeeExact then none else some ms.unpinExact
-              unsafeUnpinExact? := if ms.unsafeUnpinExact == ms.pointeeExact then none else some ms.unsafeUnpinExact
-              pointeeOnly := true
-              pointeeFieldOffsets? := rawStructFieldOffsets? td rawLay
-            } entriesRev stats
-            entriesRev := rev'
-            if err.startsWith "frontier pointee: " then
-              stats := { st' with
-                recursionFrontierEntries := st'.recursionFrontierEntries + 1
-                localRecursionFrontierEntries := st'.localRecursionFrontierEntries + (if isLoc then 1 else 0) }
-            else
-              stats := { st' with
-                opaqueFrontierEntries := st'.opaqueFrontierEntries + 1
-                localOpaqueFrontierEntries := st'.localOpaqueFrontierEntries + (if isLoc then 1 else 0) }
+            match monoWitnessTy? krate ti selfTy (overrideLay? := some rawLay) with
+            | .ok witnessTy =>
+              let (rev', st') := insertEntry isLoc nm {
+                declId := td.id
+                name := nm
+                typeArgs
+                typeArgPointees
+                typeArgPointeeOnly := typeArgPo
+                typeArgNicheTrees := typeArgNt
+                typeArgDynAssocs := typeArgDa
+                typeArgDynAssocArgKeys := typeArgDaArgKeys
+                typeArgDynAssocValKeys := typeArgDaValKeys
+                typeArgNominalKeys := typeArgNomKeys
+                typeArgRawMarkers
+                constArgs
+                traitRefs := trIds
+                resolvedTraitArgs
+                resolvedTraitArgWitnesses := resolvedTraitWitnesses
+                monoTy := witnessTy
+                pointeeInfo := some pi
+                rawUnpin? := some ms.unpin
+                rawUnsafeUnpin? := some ms.unsafeUnpin
+                markerTraitsExact := ms.pointeeExact
+                freezeExact? := if ms.freezeExact == ms.pointeeExact then none else some ms.freezeExact
+                unpinExact? := if ms.unpinExact == ms.pointeeExact then none else some ms.unpinExact
+                unsafeUnpinExact? := if ms.unsafeUnpinExact == ms.pointeeExact then none else some ms.unsafeUnpinExact
+                pointeeOnly := true
+                pointeeFieldOffsets? := rawStructFieldOffsets? td rawLay
+              } entriesRev stats
+              entriesRev := rev'
+              if err.startsWith "frontier pointee: " then
+                stats := { st' with
+                  recursionFrontierEntries := st'.recursionFrontierEntries + 1
+                  localRecursionFrontierEntries := st'.localRecursionFrontierEntries + (if isLoc then 1 else 0) }
+              else
+                stats := { st' with
+                  opaqueFrontierEntries := st'.opaqueFrontierEntries + 1
+                  localOpaqueFrontierEntries := st'.localOpaqueFrontierEntries + (if isLoc then 1 else 0) }
+            | .error wErr =>
+              if isSkippableMonoErr wErr || wErr.startsWith "frontier pointee: " then
+                stats := { stats with skipped := stats.skipped.push { isLocal := isLoc, itemName := nm, message := s!"witness: {wErr}" } }
+              else
+                stats := { stats with errors := stats.errors.push { isLocal := isLoc, itemName := nm, message := s!"failed to lower witness layout for `{nm}` (#{td.id}): {wErr}" } }
           else
             stats := { stats with errors := stats.errors.push { isLocal := isLoc, itemName := nm, message := s!"failed to lower layout for `{nm}` (#{td.id}): {err}" } }
         | _, .error err =>
-          if isSkippableMonoErr err then
-            stats := { stats with skipped := stats.skipped.push { isLocal := isLoc, itemName := nm, message := s!"PointeeInfo: {err}" } }
+          if isSkippableMonoErr err || err.startsWith "frontier pointee: " then
+            match monoWitnessTy? krate ti selfTy (overrideLay? := some rawLay),
+                  monoPointeeInfoWithStatus? krate ti selfTy (overrideLay? := some rawLay) (allowFloat := true) with
+            | .ok witnessTy, .ok (pi, ms) =>
+              let (rev', st') := insertEntry isLoc nm {
+                declId := td.id
+                name := nm
+                typeArgs
+                typeArgPointees
+                typeArgPointeeOnly := typeArgPo
+                typeArgNicheTrees := typeArgNt
+                typeArgDynAssocs := typeArgDa
+                typeArgDynAssocArgKeys := typeArgDaArgKeys
+                typeArgDynAssocValKeys := typeArgDaValKeys
+                typeArgNominalKeys := typeArgNomKeys
+                typeArgRawMarkers
+                constArgs
+                traitRefs := trIds
+                resolvedTraitArgs
+                resolvedTraitArgWitnesses := resolvedTraitWitnesses
+                monoTy := witnessTy
+                pointeeInfo := some pi
+                rawUnpin? := some ms.unpin
+                rawUnsafeUnpin? := some ms.unsafeUnpin
+                markerTraitsExact := ms.pointeeExact
+                freezeExact? := if ms.freezeExact == ms.pointeeExact then none else some ms.freezeExact
+                unpinExact? := if ms.unpinExact == ms.pointeeExact then none else some ms.unpinExact
+                unsafeUnpinExact? := if ms.unsafeUnpinExact == ms.pointeeExact then none else some ms.unsafeUnpinExact
+                pointeeOnly := true
+                pointeeFieldOffsets? := rawStructFieldOffsets? td rawLay
+              } entriesRev stats
+              entriesRev := rev'
+              if err.startsWith "frontier pointee: " then
+                stats := { st' with
+                  recursionFrontierEntries := st'.recursionFrontierEntries + 1
+                  localRecursionFrontierEntries := st'.localRecursionFrontierEntries + (if isLoc then 1 else 0) }
+              else
+                stats := { st' with
+                  opaqueFrontierEntries := st'.opaqueFrontierEntries + 1
+                  localOpaqueFrontierEntries := st'.localOpaqueFrontierEntries + (if isLoc then 1 else 0) }
+            | _, _ =>
+              stats := { stats with skipped := stats.skipped.push { isLocal := isLoc, itemName := nm, message := s!"PointeeInfo: {err}" } }
           else
             stats := { stats with errors := stats.errors.push { isLocal := isLoc, itemName := nm, message := s!"failed to compute PointeeInfo for `{nm}` (#{td.id}): {err}" } }
-  return ({ entries := entriesRev.reverse }, stats)
+  return ({ entries := normalizeOmittedPointeeTypeArgs krate entriesRev.reverse }, stats)
 
 
 end MiniRust.LLBC
@@ -650,6 +779,7 @@ def auditMonoRoots (T : Type) [Target T] (bundle : PolyBundle)
           }
           match checkDeltaWf? T candProg allDeltaFns deltaGlobals goodNextVTableId st.nextVTableId with
           | .ok () =>
+            let deltaAssigned := (st.assigned.take (st.assigned.length - goodAssigned.length)).reverse
             goodFunctions := candFunctions
             goodGlobals := candGlobals
             for gid in deltaGlobalIds do
@@ -675,6 +805,13 @@ def auditMonoRoots (T : Type) [Target T] (bundle : PolyBundle)
             goodNextPromotedGlobalId := st.nextPromotedGlobalId
             for w in st.warnings.reverse do
               warnings := warnings.push { itemName := pf.name, message := w }
+            let mut rootSynthWarns : List String := st.warnings
+            for (k, _) in deltaAssigned do
+              if let some pfun := funMap.get? k.funId then
+                if let some sw := pfun.synthWarning? then
+                  if !rootSynthWarns.contains sw then
+                    rootSynthWarns := sw :: rootSynthWarns
+                    warnings := warnings.push { itemName := pf.name, message := sw }
             rootsWfOk := rootsWfOk + 1
           | .error wfErr =>
             rootsWfErr := rootsWfErr + 1
@@ -797,10 +934,100 @@ private def computeUnsupportedTyFlags (polyTypes : Array PolyTyDef) : Array Bool
       flags := flags.push u
     return flags
 
+private def sameOracleEntry (a b : MiniRust.Poly.OracleEntry) : Bool :=
+  a.matchesKey b.declId b.typeArgs b.constArgs b.typeArgPointees b.resolvedTraitArgs
+    b.typeArgPointeeOnly b.typeArgNicheTrees b.typeArgDynAssocs b.typeArgDynAssocArgKeys
+    b.typeArgDynAssocValKeys b.typeArgNominalKeys b.typeArgRawMarkers &&
+  a.monoTy == b.monoTy &&
+  a.pointeeInfo == b.pointeeInfo &&
+  a.pointeeOnly == b.pointeeOnly &&
+  (!a.pointeeOnly || a.pointeeFieldOffsets? == b.pointeeFieldOffsets?) &&
+  a.rawUnpin? == b.rawUnpin? &&
+  a.rawUnsafeUnpin? == b.rawUnsafeUnpin? &&
+  a.freezeExact? == b.freezeExact? &&
+  a.unpinExact? == b.unpinExact? &&
+  a.unsafeUnpinExact? == b.unsafeUnpinExact? &&
+  a.markerTraitsExact == b.markerTraitsExact &&
+  a.isCycleStub == b.isCycleStub &&
+  a.isCycleScratch == b.isCycleScratch
+
+@[nospecialize] private def completeAndVerifyAuditOracle (T : Type) [Target T]
+    (krate : Crate) (bundle : PolyBundle) :
+    PolyBundle × Nat × Nat × Nat × Nat × Nat × Array AuditEvent × Option String := Id.run do
+  let stubProg := MiniRust.Poly.traitsStubProgram bundle
+  let origEntries := bundle.oracle.entries
+  let mut curBundle := bundle
+  let mut synthesizedOracleEntries : Nat := 0
+  let mut hasReprOk : Nat := 0
+  let mut localHasReprOk : Nat := 0
+  let mut hasReprFrontierOk : Nat := 0
+  let mut localHasReprFrontierOk : Nat := 0
+  let mut hasReprErrors : Array AuditEvent := #[]
+  let mut erroredOrig : List MiniRust.Poly.OracleEntry := []
+  for e in origEntries do
+    let isLoc := ((getTypeDecl? krate e.declId).map (·.itemMeta.isLocal)).getD false
+    match MiniRust.Poly.checkOracleEntryHasRepr T stubProg curBundle e with
+    | .ok () => pure ()
+    | .error msg =>
+      if msg.startsWith "LayoutOracle missing entry for Adt " then
+        match MiniRust.Poly.completeMissingDepsForEntry? T stubProg curBundle e with
+        | .ok (b', _) =>
+          match MiniRust.Poly.checkOracleEntryHasRepr T stubProg b' e with
+          | .ok () =>
+            curBundle := b'
+          | .error msg2 =>
+            erroredOrig := e :: erroredOrig
+            hasReprErrors := hasReprErrors.push { isLocal := isLoc, itemName := e.name, message := msg2 }
+        | .error synthErr =>
+          erroredOrig := e :: erroredOrig
+          hasReprErrors := hasReprErrors.push { isLocal := isLoc, itemName := e.name, message := s!"{msg} (synthesis failed: {synthErr})" }
+      else
+        erroredOrig := e :: erroredOrig
+        hasReprErrors := hasReprErrors.push { isLocal := isLoc, itemName := e.name, message := msg }
+  curBundle := curBundle.withFreshClosures
+  for se in curBundle.oracle.entries do
+    let isLoc := ((getTypeDecl? krate se.declId).map (·.itemMeta.isLocal)).getD false
+    if se.isCycleStub || se.isCycleScratch then
+      hasReprErrors := hasReprErrors.push {
+        isLocal := isLoc
+        itemName := se.name
+        message := "completeOracleEntries? internal error: leaked cycle stub/scratch oracle entry"
+      }
+    else if !origEntries.any (sameOracleEntry · se) then
+      synthesizedOracleEntries := synthesizedOracleEntries + 1
+      match MiniRust.Poly.checkOracleEntryHasRepr T stubProg curBundle se with
+      | .ok () =>
+        if se.pointeeOnly then
+          hasReprFrontierOk := hasReprFrontierOk + 1
+          if isLoc then localHasReprFrontierOk := localHasReprFrontierOk + 1
+        else
+          hasReprOk := hasReprOk + 1
+          if isLoc then localHasReprOk := localHasReprOk + 1
+      | .error msg =>
+        hasReprErrors := hasReprErrors.push { isLocal := isLoc, itemName := se.name, message := msg }
+    else if !erroredOrig.any (sameOracleEntry · se) then
+      if se.pointeeOnly then
+        hasReprFrontierOk := hasReprFrontierOk + 1
+        if isLoc then localHasReprFrontierOk := localHasReprFrontierOk + 1
+      else
+        hasReprOk := hasReprOk + 1
+        if isLoc then localHasReprOk := localHasReprOk + 1
+  let oracleConflictError : Option String :=
+    match MiniRust.Poly.checkNoConflictingOracleEntries curBundle.oracle.entries with
+    | .ok () =>
+      if hasReprErrors.isEmpty then
+        match MiniRust.Poly.verifyFixedOracle T curBundle with
+        | .ok () => none
+        | .error msg => some msg
+      else none
+    | .error msg => some msg
+  return (curBundle, synthesizedOracleEntries, hasReprOk, localHasReprOk,
+    hasReprFrontierOk, localHasReprFrontierOk, hasReprErrors, oracleConflictError)
+
 /-- Non-fail-fast corpus audit of a parsed Charon `LLBC.Crate`: lowers every ADT, trait impl,
     global, and function independently, builds the concrete oracle tracking skipped/frontier
     instantiations, and checks `HasRepr` on every emitted oracle entry. -/
-def auditLlbcCrateWithBundle (T : Type) [Target T] (krate : Crate)
+@[nospecialize] def auditLlbcCrateWithBundle (T : Type) [Target T] (krate : Crate)
     (targetTriple? : Option String := none) (runMonoAudit : Bool := true) :
     Except String (CrateAuditReport × PolyBundle × Std.HashSet Nat) := do
   let ti ← selectTarget krate targetTriple?
@@ -818,19 +1045,42 @@ def auditLlbcCrateWithBundle (T : Type) [Target T] (krate : Crate)
     totalTypeDecls := totalTypeDecls + 1
     if isLoc then localTypeDecls := localTypeDecls + 1
     let act : LowerM PolyAdtDecl := do
-      let kind : PolyAdtKind ← match td.kind with
-        | .Struct fs => pure (.Struct (← fs.mapM fun f => lowerPolyTy krate ti.ptrSize f.ty))
-        | .Union fs => pure (.Union (← fs.mapM fun f => lowerPolyTy krate ti.ptrSize f.ty))
-        | .Enum vs =>
-          let mvs ← vs.mapM fun v => do
-            let mfs ← v.fields.mapM fun f => lowerPolyTy krate ti.ptrSize f.ty
-            return (v.name, v.discriminant.value, mfs)
-          pure (.Enum mvs)
-        | .Alias inner => pure (.Alias (← lowerPolyTy krate ti.ptrSize inner))
-        | .Opaque | .Error _ => pure .Opaque
+      if td.isPhantomData && td.generics.numTypes == 0 && td.generics.numConsts == 0 then
+        let stCur ← get
+        if !stCur.noopDestructAdtSet.contains td.id then
+          set { stCur with
+            noopDestructAdtIds := stCur.noopDestructAdtIds.push td.id
+            noopDestructAdtSet := stCur.noopDestructAdtSet.insert td.id
+          }
+      let emptyGen : GenericArgs := { types := [], constGenerics := [], traitRefs := [] }
+      let monoWrapperInner? : Option LLBC.Ty :=
+        if td.isUnsafeWrapper && td.generics.numTypes == 0 &&
+           (match td.kind with | .Opaque => true | _ => false) then
+          (effectiveTypeDeclGenerics td emptyGen).types.head?
+        else none
+      let kind : PolyAdtKind ← match monoWrapperInner? with
+        | some innerLlbcTy => pure (.Struct [← lowerPolyTy krate ti.ptrSize innerLlbcTy])
+        | none =>
+          match td.kind with
+          | .Struct fs => pure (.Struct (← fs.mapM fun f => lowerPolyTy krate ti.ptrSize f.ty))
+          | .Union fs => pure (.Union (← fs.mapM fun f => lowerPolyTy krate ti.ptrSize f.ty))
+          | .Enum vs =>
+            let mvs ← vs.mapM fun v => do
+              let mfs ← v.fields.mapM fun f => lowerPolyTy krate ti.ptrSize f.ty
+              return (v.name, v.discriminant.value, mfs)
+            pure (.Enum mvs)
+          | .Alias inner => pure (.Alias (← lowerPolyTy krate ti.ptrSize inner))
+          | .Opaque | .Error _ => pure .Opaque
       let enumDiscrTy : Option IntType := match td.kind with
         | .Enum (v :: _) => some (v.discriminant.ty.toMini ti.ptrSize)
         | _ => none
+      let enumDiscrIsPtrSized : Bool := match td.kind with
+        | .Enum [] =>
+          match (td.rawReprOptions ti.triple).explicitDiscrType with
+          | some ety => ety == .Signed .Isize || ety == .Unsigned .Usize
+          | none => true
+        | .Enum (v :: _) => v.discriminant.ty == .Signed .Isize || v.discriminant.ty == .Unsigned .Usize
+        | _ => false
       let ptrMetadata : Option PolyPtrMetadata ← match td.ptrMetadata with
         | .None => pure (some .None)
         | .Length => pure (some .Length)
@@ -840,6 +1090,9 @@ def auditLlbcCrateWithBundle (T : Type) [Target T] (krate : Crate)
           | none => pure none
         | .InheritFrom inner =>
           pure (some (.InheritFrom (← lowerPolyTy krate ti.ptrSize inner)))
+      let repr : MiniRust.Poly.ReprOptions :=
+        if monoWrapperInner?.isSome then { transparent := true }
+        else td.reprOptions ti.triple ti.ptrSize
       return {
         id := td.id
         name := td.itemMeta.name
@@ -852,15 +1105,18 @@ def auditLlbcCrateWithBundle (T : Type) [Target T] (krate : Crate)
         isTuple := td.itemMeta.isBuiltinTuple
         isPhantomPinned := td.isPhantomPinned
         isUnsafePinned := td.isUnsafePinned
-        isPhantomData := td.isPhantomData
+        isPhantomData := td.isPhantomData && td.generics.numTypes > 0
+        isCoroutine := td.isCoroutine
         unpinRule := computePolyUnpinRule krate td
         unsafeUnpinRule := computePolyUnsafeUnpinRule krate td
         freezeRule := computePolyFreezeRule krate td
         paramByVal? := some ((List.range td.generics.numTypes).map (llbcAdtUsesTypeVarByValue krate td))
         destructClauseMask := some (td.traitClauseTraitIds.map fun tid => isMarkerTraitId krate tid "Destruct")
+        vtableTraitId? := td.vtableTraitId
         ptrMetadata
-        repr := td.reprOptions ti.triple ti.ptrSize
+        repr
         enumDiscrTy
+        enumDiscrIsPtrSized
         kind
       }
     match runIsolated st act with
@@ -947,6 +1203,7 @@ def auditLlbcCrateWithBundle (T : Type) [Target T] (krate : Crate)
   let mut funOkSafe : Nat := 0
   let mut funOkUnsafe : Nat := 0
   let mut funErrors : Array AuditEvent := #[]
+  let mut failedFunIds : Std.HashSet Nat := {}
   let hasCustomGlobalAlloc := crateHasCustomGlobalAllocator krate
   let hasCustomAllocErr := crateHasCustomAllocErrorHandler krate
   for fOpt in krate.funDecls do
@@ -956,7 +1213,7 @@ def auditLlbcCrateWithBundle (T : Type) [Target T] (krate : Crate)
     if isLoc then localFunDecls := localFunDecls + 1
     if !krate.hasEntryPointField && isLoc && fd.itemMeta.name == s!"{krate.crateName}::main" && startFn.isNone then
       startFn := some fd.id
-    let isSynth := (recognizeSynth fd hasCustomGlobalAlloc hasCustomAllocErr).isSome
+    let isSynth := (recognizeSynth fd hasCustomGlobalAlloc hasCustomAllocErr false (some krate)).isSome
     match runIsolated st (lowerFunction krate ti.ptrSize fd hasCustomGlobalAlloc hasCustomAllocErr) with
     | .ok (some pf, st') =>
       st := st'
@@ -1010,8 +1267,35 @@ def auditLlbcCrateWithBundle (T : Type) [Target T] (krate : Crate)
           "no MIR body (missing Charon extraction)"
       skippedFns := skippedFns.push (fd.id, fd.itemMeta.name, true, reason)
     | .error err =>
+      failedFunIds := failedFunIds.insert fd.id
       funErrors := funErrors.push { isLocal := isLoc, itemName := fd.itemMeta.name, message := err }
       skippedFns := skippedFns.push (fd.id, fd.itemMeta.name, false, err)
+
+  if krate.hasEntryPointField then
+    if let some epId := krate.entryPoint? then
+      if !functions.any (fun (_, pf) => pf.id == epId) then
+        startFn := none
+        if !failedFunIds.contains epId then
+          let epFd? := (krate.funDecls[epId]?).join
+          let epName := (epFd?.map (·.itemMeta.name)).getD s!"<entry_point#{epId}>"
+          let epLoc := (epFd?.map (·.itemMeta.isLocal)).getD true
+          funErrors := funErrors.push {
+            isLocal := epLoc
+            itemName := epName
+            message := s!"out-of-scope: non-unit-main: crate entry_point FunDecl #{epId} is missing or bodyless"
+          }
+  else
+    if let some epId := startFn then
+      if !functions.any (fun (_, pf) => pf.id == epId) then
+        startFn := none
+
+  let maxFid := Nat.max krate.funDecls.size (functions.foldl (fun m (_, pf) => Nat.max m pf.id) 0)
+  match runIsolated st (synthesizeDiscriminantIntTraitImpls krate ti.ptrSize traits traitImpls maxFid (functions.map Prod.snd)) with
+  | .ok ((traitImpls', extraDiscFns), stSynth) =>
+    st := stSynth
+    traitImpls := traitImpls'
+    functions := functions ++ extraDiscFns.map (false, ·)
+  | .error _ => pure ()
 
   -- Mirror `lowerCrateToPoly`: collect rustc-certified `NoopDestruct` witnesses from
   -- `TypeDecl.monoLayouts` before oracle filtering (`R18-L1`).
@@ -1078,61 +1362,9 @@ def auditLlbcCrateWithBundle (T : Type) [Target T] (krate : Crate)
     noopDestructAdtIds := st.noopDestructAdtIds
     dynExtraMarkers := st.dynExtraMarkers.toList
   }
-  let stubProg := MiniRust.Poly.traitsStubProgram bundle
-  let origEntries := bundle.oracle.entries
-  let mut curBundle := bundle
-  let mut synthesizedOracleEntries : Nat := 0
-  let mut hasReprOk : Nat := 0
-  let mut localHasReprOk : Nat := 0
-  let mut hasReprFrontierOk : Nat := 0
-  let mut localHasReprFrontierOk : Nat := 0
-  let mut hasReprErrors : Array AuditEvent := #[]
-  for e in origEntries do
-    let isLoc := ((getTypeDecl? krate e.declId).map (·.itemMeta.isLocal)).getD false
-    match MiniRust.Poly.checkOracleEntryHasRepr T stubProg curBundle e with
-    | .ok () =>
-      if e.pointeeOnly then
-        hasReprFrontierOk := hasReprFrontierOk + 1
-        if isLoc then localHasReprFrontierOk := localHasReprFrontierOk + 1
-      else
-        hasReprOk := hasReprOk + 1
-        if isLoc then localHasReprOk := localHasReprOk + 1
-    | .error msg =>
-      if msg.startsWith "LayoutOracle missing entry for Adt " then
-        match MiniRust.Poly.completeMissingDepsForEntry? T stubProg curBundle e with
-        | .ok (b', added) =>
-          match MiniRust.Poly.checkOracleEntryHasRepr T stubProg b' e with
-          | .ok () =>
-            curBundle := b'
-            synthesizedOracleEntries := synthesizedOracleEntries + added
-            if e.pointeeOnly then
-              hasReprFrontierOk := hasReprFrontierOk + 1
-              if isLoc then localHasReprFrontierOk := localHasReprFrontierOk + 1
-            else
-              hasReprOk := hasReprOk + 1
-              if isLoc then localHasReprOk := localHasReprOk + 1
-          | .error msg2 =>
-            hasReprErrors := hasReprErrors.push { isLocal := isLoc, itemName := e.name, message := msg2 }
-        | .error synthErr =>
-          hasReprErrors := hasReprErrors.push { isLocal := isLoc, itemName := e.name, message := s!"{msg} (synthesis failed: {synthErr})" }
-      else
-        hasReprErrors := hasReprErrors.push { isLocal := isLoc, itemName := e.name, message := msg }
-  for se in curBundle.oracle.entries.drop origEntries.length do
-    let isLoc := ((getTypeDecl? krate se.declId).map (·.itemMeta.isLocal)).getD false
-    match MiniRust.Poly.checkOracleEntryHasRepr T stubProg curBundle se with
-    | .ok () =>
-      if se.pointeeOnly then
-        hasReprFrontierOk := hasReprFrontierOk + 1
-        if isLoc then localHasReprFrontierOk := localHasReprFrontierOk + 1
-      else
-        hasReprOk := hasReprOk + 1
-        if isLoc then localHasReprOk := localHasReprOk + 1
-    | .error msg =>
-      hasReprErrors := hasReprErrors.push { isLocal := isLoc, itemName := se.name, message := msg }
-  let oracleConflictError : Option String :=
-    match MiniRust.Poly.checkNoConflictingOracleEntries curBundle.oracle.entries with
-    | .ok () => none
-    | .error msg => some msg
+  let (curBundle, synthesizedOracleEntries, hasReprOk, localHasReprOk,
+      hasReprFrontierOk, localHasReprFrontierOk, hasReprErrors, oracleConflictError) :=
+    completeAndVerifyAuditOracle T krate bundle
 
   let mut localFunIds : Std.HashSet Nat := {}
   for (isLoc, pf) in functions do
@@ -1208,7 +1440,7 @@ def auditLlbcCrateWithBundle (T : Type) [Target T] (krate : Crate)
 /-- Non-fail-fast corpus audit of a parsed Charon `LLBC.Crate`: lowers every ADT, trait impl,
     global, and function independently, builds the concrete oracle tracking skipped/frontier
     instantiations, and checks `HasRepr` on every emitted oracle entry. -/
-def auditLlbcCrate (T : Type) [Target T] (krate : Crate)
+@[nospecialize] def auditLlbcCrate (T : Type) [Target T] (krate : Crate)
     (targetTriple? : Option String := none) : Except String CrateAuditReport := do
   let (report, _, _) ← auditLlbcCrateWithBundle T krate targetTriple? true
   return report

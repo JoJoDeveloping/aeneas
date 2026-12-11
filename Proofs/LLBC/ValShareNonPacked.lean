@@ -743,7 +743,7 @@ theorem nonPackedTy_of_resolvePoly?_enum_dense {T : Type} [Target T] {GF : Bundl
       rTys.map (·.ty) = rCallerTys.map (·.ty) →
       cArgs.mapM (fun c => resolveConstInt? T pc.bundle κ.monoEnv c fuel) = .ok mConsts →
       ∀ vn vd fs fid rf, (vn, vd, fs) ∈ variants → fid ∈ fs →
-        MiniRust.Poly.resolvePoly? T pc.bundle adtEnv fid false 64 = .ok rf →
+        MiniRust.Poly.resolvePoly? T pc.bundle.withFreshClosures adtEnv fid false 64 = .ok rf →
         DenseNonZstTy T rf.ty) :
     NonPackedTy T rty.ty = true := by
   obtain ⟨rTys, mConsts, rTraits, rVariants, vmap, discTy, disc, size, align,
@@ -791,7 +791,7 @@ theorem nonPackedTy_of_tyApp_resolve?_enum_dense {T : Type} [Target T] {GF : Bun
       rTys.map (·.ty) = rCallerTys.map (·.ty) →
       cArgs'.mapM (fun c => resolveConstInt? T pc.bundle callerEnv c 63) = .ok mConsts →
       ∀ vn vd fs fid rf, (vn, vd, fs) ∈ variants → fid ∈ fs →
-        MiniRust.Poly.resolvePoly? T pc.bundle adtEnv fid false 64 = .ok rf →
+        MiniRust.Poly.resolvePoly? T pc.bundle.withFreshClosures adtEnv fid false 64 = .ok rf →
         DenseNonZstTy T rf.ty) :
     NonPackedTy T rty.ty = true := by
   unfold TyApp.resolve? at hres
@@ -801,7 +801,7 @@ theorem nonPackedTy_of_tyApp_resolve?_enum_dense {T : Type} [Target T] {GF : Bun
   have hrTrArgs_wf := TyApp.resolveTraitArgs?_wf pc κ htr_tr htrs
   have hcaller_wf : LLBC.Poly.MonoEnvWf T pc.env.prog
       { tyArgs := rTyApps, constArgs := cArgs, traitArgs := rTrArgs } :=
-    ⟨hrTyApps_wf, hrTrArgs_wf⟩
+    LLBC.Poly.MonoEnvWf.of_empty_parents rfl hrTyApps_wf hrTrArgs_wf (fun _ h => by cases h)
   obtain ⟨rTys, mConsts, rTraits, rVariants, vmap, discTy, disc, size, align,
     hadtEnv_wf, hmap, hty, hwf, _, _, _, hlen, hfwd, _, _, _, _, hcMap, _,
     rCallerTys, _, htMap, _, hty_eq, _⟩ :=
@@ -983,7 +983,8 @@ theorem nonPackedTy_option_of_dense {T : Type} [Target T] {GF : BundledGFunctors
     cases hv_mem2 with
     | head =>
       simp only [List.mem_singleton] at hfid_mem; subst hfid_mem
-      obtain ⟨r0, hr0, hrf_ty⟩ := resolvePoly?_typeVar0_ty htv0 hrf_res
+      have htv0' : getPolyTy? pc.bundle.withFreshClosures fid = .ok (.TypeVar 0 0) := htv0
+      obtain ⟨r0, hr0, hrf_ty⟩ := resolvePoly?_typeVar0_ty htv0' hrf_res
       change ([ (argId, 0) ]).mapM (fun (p : PolyTyId × Nat) =>
         MiniRust.Poly.resolvePoly? T pc.bundle κ.monoEnv p.1 (!adtUsesTypeVarByValue pc.bundle optAdt p.2) fuel
           (pc.bundle.hasPointeeOnly &&

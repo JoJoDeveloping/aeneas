@@ -2266,11 +2266,20 @@ mutual
                       cases aliasFuel with
                       | zero => exact EntailsAt.rfl
                       | succ aliasFuel' =>
-                        exact evalOwnNoAddr_sendAt κ hsem hcl ih_send ih_sync
-                          (TyApp.polyWith nst inner
-                            (mkAdtSubApps pc.bundle adt tArgs tyApps cArgs trArgs nst)
-                            mConsts' (buildTraitArgs pc.bundle tyApps cArgs trArgs trArgs' rTraits'))
-                          v aliasFuel' γt₁ γt₂ hstep
+                        dsimp only
+                        by_cases hmid : TyApp.resolve? T pc κ
+                            (TyApp.polyWith nst inner
+                              (mkAdtSubApps pc.bundle adt tArgs tyApps cArgs trArgs nst)
+                              mConsts' (buildTraitArgs pc.bundle tyApps cArgs trArgs trArgs' rTraits'))
+                            false 64 = .ok rty
+                        · rw [guardAliasResolve_true hmid, guardAliasResolve_true hmid]
+                          exact evalOwnNoAddr_sendAt κ hsem hcl ih_send ih_sync
+                            (TyApp.polyWith nst inner
+                              (mkAdtSubApps pc.bundle adt tArgs tyApps cArgs trArgs nst)
+                              mConsts' (buildTraitArgs pc.bundle tyApps cArgs trArgs trArgs' rTraits'))
+                            v aliasFuel' γt₁ γt₂ hstep
+                        · rw [guardAliasResolve_false hmid, guardAliasResolve_false hmid]
+                          exact EntailsAt.rfl
                     | _ =>
                       all_goals
                         simp only [hk] at hstep ⊢
@@ -2534,11 +2543,20 @@ mutual
                       cases aliasFuel with
                       | zero => exact EntailsAt.rfl
                       | succ aliasFuel' =>
-                        exact evalOwnPlace_sendAt κ hsem hcl ih_send ih_sync
-                          (TyApp.polyWith nst inner
-                            (mkAdtSubApps pc.bundle adt tArgs tyApps cArgs trArgs nst)
-                            mConsts' (buildTraitArgs pc.bundle tyApps cArgs trArgs trArgs' rTraits'))
-                          p v aliasFuel' γt₁ γt₂ hstep
+                        dsimp only
+                        by_cases hmid : TyApp.resolve? T pc κ
+                            (TyApp.polyWith nst inner
+                              (mkAdtSubApps pc.bundle adt tArgs tyApps cArgs trArgs nst)
+                              mConsts' (buildTraitArgs pc.bundle tyApps cArgs trArgs trArgs' rTraits'))
+                            false 64 = .ok rty
+                        · rw [guardAliasResolve_true hmid, guardAliasResolve_true hmid]
+                          exact evalOwnPlace_sendAt κ hsem hcl ih_send ih_sync
+                            (TyApp.polyWith nst inner
+                              (mkAdtSubApps pc.bundle adt tArgs tyApps cArgs trArgs nst)
+                              mConsts' (buildTraitArgs pc.bundle tyApps cArgs trArgs trArgs' rTraits'))
+                            p v aliasFuel' γt₁ γt₂ hstep
+                        · rw [guardAliasResolve_false hmid, guardAliasResolve_false hmid]
+                          exact EntailsAt.rfl
                     | _ =>
                       all_goals
                         simp only [hk] at hstep ⊢
@@ -2891,11 +2909,20 @@ mutual
                     cases aliasFuel with
                     | zero => exact EntailsAt.rfl
                     | succ aliasFuel' =>
-                      exact evalShrPlace_syncAt κ hsem hcl ih_send ih_sync
-                        (TyApp.polyWith nst inner
-                          (mkAdtSubApps pc.bundle adt tArgs tyApps cArgs trArgs nst)
-                          mConsts' (buildTraitArgs pc.bundle tyApps cArgs trArgs trArgs' rTraits'))
-                        q p v aliasFuel' γt₁ γt₂ hstep
+                      dsimp only
+                      by_cases hmid : TyApp.resolve? T pc κ
+                          (TyApp.polyWith nst inner
+                            (mkAdtSubApps pc.bundle adt tArgs tyApps cArgs trArgs nst)
+                            mConsts' (buildTraitArgs pc.bundle tyApps cArgs trArgs trArgs' rTraits'))
+                          false 64 = .ok rty
+                      · rw [guardAliasResolve_true hmid, guardAliasResolve_true hmid]
+                        exact evalShrPlace_syncAt κ hsem hcl ih_send ih_sync
+                          (TyApp.polyWith nst inner
+                            (mkAdtSubApps pc.bundle adt tArgs tyApps cArgs trArgs nst)
+                            mConsts' (buildTraitArgs pc.bundle tyApps cArgs trArgs trArgs' rTraits'))
+                          q p v aliasFuel' γt₁ γt₂ hstep
+                      · rw [guardAliasResolve_false hmid, guardAliasResolve_false hmid]
+                        exact EntailsAt.rfl
                   | _ =>
                     all_goals
                       simp only [hk] at hstep ⊢

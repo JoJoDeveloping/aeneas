@@ -995,7 +995,7 @@ def monoEnv (κ : InstCtx T GF pc sem) : MiniRust.Poly.MonoEnv where
 /-- Well-formedness of `κ.monoEnv` under `pc.env.prog`. -/
 theorem monoEnvWf (κ : InstCtx T GF pc sem) :
     LLBC.Poly.MonoEnvWf T pc.env.prog κ.monoEnv := by
-  refine ⟨?_, ?_⟩
+  refine LLBC.Poly.MonoEnvWf.of_empty_parents rfl ?_ ?_ (fun _ h => by cases h)
   · intro r hr
     simp only [monoEnv, List.mem_map] at hr
     rcases hr with ⟨I, _, rfl⟩
@@ -1039,7 +1039,9 @@ theorem monoEnv_noCycleStubs (κ : InstCtx T GF pc sem) :
     simp only [monoEnv, List.mem_map] at htr
     rcases htr with ⟨s, _, rfl⟩
     exact s.noCycleStubs
-  exact ⟨⟨hty, htr⟩, ⟨hty, fun tr h => traitRefAllTy_to_resolvedTraitRefAll (htr tr h)⟩⟩
+  exact ⟨LLBC.Poly.EnvNoCycleStubs.of_empty_parents rfl hty htr (fun _ h => by cases h),
+    LLBC.Poly.MonoEnvAll.of_empty_parents rfl hty
+      (fun tr h => traitRefAllTy_to_resolvedTraitRefAll (htr tr h)) (fun _ h => by cases h)⟩
 
 private theorem mem_of_mapM_ok {ε α β : Type} {f : α → Except ε β} {xs : List α} {ys : List β}
     (h : xs.mapM f = .ok ys) {y : β} (hy : y ∈ ys) :
@@ -1158,7 +1160,7 @@ theorem resolvePoly?_struct_inv (κ : InstCtx T GF pc sem)
       (head : TupleHeadLayout) (unsizedField : Option Ty),
       let adtEnv : MonoEnv := { tyArgs := rTys, constArgs := mConsts, traitArgs := rTraits }
       LLBC.Poly.MonoEnvWf T pc.env.prog adtEnv ∧
-      fields.mapM (MiniRust.Poly.resolvePoly? T pc.bundle adtEnv) = Except.ok rFields ∧
+      fields.mapM (MiniRust.Poly.resolvePoly? T pc.bundle.withFreshClosures adtEnv) = Except.ok rFields ∧
       r.ty = .Tuple sizedFields head unsizedField ∧
       r.ty.Wf T pc.env.prog ∧
       r.ty.layout? T = some r.pointee.layout ∧
@@ -1203,11 +1205,11 @@ theorem resolvePoly?_struct_inv (κ : InstCtx T GF pc sem)
         rTys.map (·.pointee) = rCallerTys.map (·.pointee) ∧
         rTys.map (·.isPointeeOnly) = rCallerTys.map (·.isPointeeOnly) ∧
         rTys.map (·.nicheTree) = rCallerTys.map (·.nicheTree) ∧
-        trArgs.mapM (fun trId => MiniRust.Poly.resolveTraitRef? T pc.bundle κ.monoEnv trId fuel) = .ok rCallerTraits ∧
+        trArgs.mapM (fun trId => Prod.fst <$> MiniRust.Poly.resolveTraitRefWithParents? T pc.bundle κ.monoEnv trId fuel) = .ok rCallerTraits ∧
         rTraits.length = rCallerTraits.length ∧
         ResolvedTraitRef.destructCompatList rTraits rCallerTraits = true ∧
         (∀ fid r₁ r₂, fid ∈ fields →
-          MiniRust.Poly.resolvePoly? T pc.bundle adtEnv fid false 64 = .ok r₁ →
+          MiniRust.Poly.resolvePoly? T pc.bundle.withFreshClosures adtEnv fid false 64 = .ok r₁ →
           MiniRust.Poly.resolvePoly? T pc.bundle
             { tyArgs := rCallerTys, constArgs := mConsts, traitArgs := rCallerTraits } fid false 64 = .ok r₂ →
           r₁.ty = r₂.ty ∧ r₁.pointee = r₂.pointee) := by
@@ -1237,7 +1239,7 @@ theorem resolvePoly?_union_inv (κ : InstCtx T GF pc sem)
       (chunks : List (Offset × Size)) (size : Size) (align : Align),
       let adtEnv : MonoEnv := { tyArgs := rTys, constArgs := mConsts, traitArgs := rTraits }
       LLBC.Poly.MonoEnvWf T pc.env.prog adtEnv ∧
-      fields.mapM (MiniRust.Poly.resolvePoly? T pc.bundle adtEnv) = Except.ok rFields ∧
+      fields.mapM (MiniRust.Poly.resolvePoly? T pc.bundle.withFreshClosures adtEnv) = Except.ok rFields ∧
       r.ty = .Union uFields chunks size align ∧
       r.ty.Wf T pc.env.prog ∧
       r.ty.layout? T = some r.pointee.layout ∧
@@ -1264,11 +1266,11 @@ theorem resolvePoly?_union_inv (κ : InstCtx T GF pc sem)
         rTys.map (·.pointee) = rCallerTys.map (·.pointee) ∧
         rTys.map (·.isPointeeOnly) = rCallerTys.map (·.isPointeeOnly) ∧
         rTys.map (·.nicheTree) = rCallerTys.map (·.nicheTree) ∧
-        trArgs.mapM (fun trId => MiniRust.Poly.resolveTraitRef? T pc.bundle κ.monoEnv trId fuel) = .ok rCallerTraits ∧
+        trArgs.mapM (fun trId => Prod.fst <$> MiniRust.Poly.resolveTraitRefWithParents? T pc.bundle κ.monoEnv trId fuel) = .ok rCallerTraits ∧
         rTraits.length = rCallerTraits.length ∧
         ResolvedTraitRef.destructCompatList rTraits rCallerTraits = true ∧
         (∀ fid r₁ r₂, fid ∈ fields →
-          MiniRust.Poly.resolvePoly? T pc.bundle adtEnv fid false 64 = .ok r₁ →
+          MiniRust.Poly.resolvePoly? T pc.bundle.withFreshClosures adtEnv fid false 64 = .ok r₁ →
           MiniRust.Poly.resolvePoly? T pc.bundle
             { tyArgs := rCallerTys, constArgs := mConsts, traitArgs := rCallerTraits } fid false 64 = .ok r₂ →
           r₁.ty = r₂.ty ∧ r₁.pointee = r₂.pointee) := by
@@ -1300,7 +1302,7 @@ theorem resolvePoly?_enum_inv (κ : InstCtx T GF pc sem)
       let adtEnv : MonoEnv := { tyArgs := rTys, constArgs := mConsts, traitArgs := rTraits }
       LLBC.Poly.MonoEnvWf T pc.env.prog adtEnv ∧
       variants.mapM (fun (_, disc, fs) => do
-        let rFs ← fs.mapM (MiniRust.Poly.resolvePoly? T pc.bundle adtEnv)
+        let rFs ← fs.mapM (MiniRust.Poly.resolvePoly? T pc.bundle.withFreshClosures adtEnv)
         pure (disc, rFs)) = Except.ok rVariants ∧
       r.ty = .Enum vmap discTy disc size align ∧
       r.ty.Wf T pc.env.prog ∧
@@ -1336,11 +1338,11 @@ theorem resolvePoly?_enum_inv (κ : InstCtx T GF pc sem)
         rTys.map (·.pointee) = rCallerTys.map (·.pointee) ∧
         rTys.map (·.isPointeeOnly) = rCallerTys.map (·.isPointeeOnly) ∧
         rTys.map (·.nicheTree) = rCallerTys.map (·.nicheTree) ∧
-        trArgs.mapM (fun trId => MiniRust.Poly.resolveTraitRef? T pc.bundle κ.monoEnv trId fuel) = .ok rCallerTraits ∧
+        trArgs.mapM (fun trId => Prod.fst <$> MiniRust.Poly.resolveTraitRefWithParents? T pc.bundle κ.monoEnv trId fuel) = .ok rCallerTraits ∧
         rTraits.length = rCallerTraits.length ∧
         ResolvedTraitRef.destructCompatList rTraits rCallerTraits = true ∧
         (∀ vn vd fs fid r₁ r₂, (vn, vd, fs) ∈ variants → fid ∈ fs →
-          MiniRust.Poly.resolvePoly? T pc.bundle adtEnv fid false 64 = .ok r₁ →
+          MiniRust.Poly.resolvePoly? T pc.bundle.withFreshClosures adtEnv fid false 64 = .ok r₁ →
           MiniRust.Poly.resolvePoly? T pc.bundle
             { tyArgs := rCallerTys, constArgs := mConsts, traitArgs := rCallerTraits } fid false 64 = .ok r₂ →
           r₁.ty = r₂.ty ∧ r₁.pointee = r₂.pointee) := by

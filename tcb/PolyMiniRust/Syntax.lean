@@ -190,12 +190,16 @@ structure PolyAdtDecl where
   isPhantomPinned : Bool := false
   isUnsafePinned : Bool := false
   isPhantomData : Bool := false
+  isCoroutine : Bool := false
   unpinRule : PolyUnpinRule := .Structural
   unsafeUnpinRule : PolyUnpinRule := .Structural
   freezeRule : PolyUnpinRule := .Structural
   ptrMetadata : Option PolyPtrMetadata := none
   repr : ReprOptions := {}
   enumDiscrTy : Option IntType := none
+  /-- `true` when this enum's `DiscriminantKind::Discriminant` is pointer-sized (`isize`/`usize`)
+      rather than fixed-width (`i64`/`u64` on 64-bit, `i32`/`u32` on 32-bit, `R43-C1-1`). -/
+  enumDiscrIsPtrSized : Bool := false
   /-- Per-type-parameter by-value usage flags precomputed from LLBC (`llbcAdtUsesTypeVarByValue`)
       so `LLBC/Oracle.lean`, `Poly/Monomorphize.lean`, and `Poly/LayoutCompute.lean` always agree
       identically (`R22-H2`). `none` falls back to `PolyTyDef` traversal. -/
@@ -204,7 +208,9 @@ structure PolyAdtDecl where
       `core::marker::Destruct` clauses (`R37C-M2`). `none` falls back to rejecting
       `NoopDestruct`/`UnknownDestruct` on clauses projected via `.TraitType`/`.TraitConst`. -/
   destructClauseMask : Option (List Bool) := none
+  vtableTraitId? : Option Nat := none
   kind : PolyAdtKind
+  traitClauseSpecs : List (Nat × List PolyTyId × List PolyConst) := []
   deriving Repr, BEq
 
 structure PolyTraitMethodSig where
@@ -239,6 +245,7 @@ structure PolyTraitDecl where
   impliedUnpin : Bool := false
   isLocal : Bool := false
   langItem : Option String := none
+  isSysrootCore : Bool := false
   deriving Repr, BEq
 
 /-- Nominal tag identifying concrete 0-arg `TraitImpl` self types that match `Pointee::Metadata`
@@ -246,6 +253,14 @@ structure PolyTraitDecl where
 inductive PointeeSelfKind where
   | unit
   | usize
+  deriving Repr, BEq
+
+/-- Nominal tag distinguishing pointer-sized (`isize`/`usize`) from fixed-width integer
+    0-arg `TraitImpl`s before width erasure (`R43-C1-1`). -/
+inductive DiscSelfKind where
+  | isize
+  | usize
+  | fixed
   deriving Repr, BEq
 
 structure PolyTraitImpl where
@@ -256,6 +271,8 @@ structure PolyTraitImpl where
   numConstVars : Nat
   numTraitClauses : Nat
   implTypeArgs : List PolyTyId
+  /-- Per-`where`-clause target type arguments (`depth 0` bound to this impl's params, `R43-C3-1`). -/
+  clauseTypeArgs : List (List PolyTyId) := []
   impliedTraitRefs : List TraitRefId := []
   types : List (Nat × PolyTyId) := []
   typeClauses : List (Nat × List TraitRefId) := []
@@ -264,6 +281,7 @@ structure PolyTraitImpl where
   vtableGlobalId : Option Nat := none
   isNegative : Bool := false
   pointeeSelfKind? : Option PointeeSelfKind := none
+  discSelfKind? : Option DiscSelfKind := none
   deriving Repr, BEq
 
 structure PolyVTableDecl where
@@ -474,6 +492,7 @@ structure PolyFunction where
   promotedLocals : List (Nat × PolyTyId) := []
   specialOp? : Option String := none
   targetFeatures : List String := []
+  synthWarning? : Option String := none
   deriving Repr
 
 /-- Structural tree tracking `pointeeOnly` placeholder positions through zero-length arrays,
@@ -582,32 +601,31 @@ def tySizeBytes? (ptrBytes : Int) : Ty → Option Int
   | .Enum _ _ _ sz _ => some sz.bytes
   | _ => none
 
-partial def evalDiscZero (d : Discriminator) (fuel : Nat := 64) : Option Int :=
-  if fuel == 0 then none
-  else match d with
-  | .Known v => some v
-  | .Invalid => none
-  | .Branch _ _ fallback children =>
-    match children.entries.find? (fun ((lo, hi), _) => lo ≤ 0 && 0 < hi) with
-    | some (_, child) => evalDiscZero child (fuel - 1)
-    | none => evalDiscZero fallback (fuel - 1)
+def evalDiscZero (d : Discriminator) (fuel : Nat := 64) : Option Int :=
+  match fuel with
+  | 0 => none
+  | fuel' + 1 =>
+    match d with
+    | .Known v => some v
+    | .Invalid => none
+    | .Branch _ _ fallback children =>
+      match children.entries.find? (fun ((lo, hi), _) => lo ≤ 0 && 0 < hi) with
+      | some (_, child) => evalDiscZero child fuel'
+      | none => evalDiscZero fallback fuel'
 
-partial def tyLayoutInhabited (ty : Ty) (fuel : Nat := 64) : Bool :=
-  if fuel == 0 then true
-  else match ty with
-  | .Int _ | .Bool | .Ptr _ | .Union _ _ _ _ => true
-  | .PatternedPrim inner pat =>
-    tyLayoutInhabited inner (fuel - 1) &&
-    match inner, pat with
-    | .Int _, .PatternedInt _ => ty.isInhabited
-    | .Ptr _, .PatternedPtrNonNull => true
-    | _, _ => true
-  | .Array elem cnt => cnt == 0 || tyLayoutInhabited elem (fuel - 1)
-  | .Tuple flds _ unsized =>
-    unsized.isNone && flds.all fun (_, fty) => tyLayoutInhabited fty (fuel - 1)
-  | .Enum variants _ _ _ _ =>
-    variants.entries.any fun (_, v) => tyLayoutInhabited v.ty (fuel - 1)
-  | .Slice _ | .TraitObject _ => false
+/-- Fuel-distinguishing variant of `evalDiscZero`: returns `none` iff fuel is exhausted,
+    `some none` on `.Invalid`, and `some (some d)` on `.Known d`. -/
+def evalDiscZeroFuel? (d : Discriminator) (fuel : Nat := 64) : Option (Option Int) :=
+  match fuel with
+  | 0 => none
+  | fuel' + 1 =>
+    match d with
+    | .Known v => some (some v)
+    | .Invalid => some none
+    | .Branch _ _ fallback children =>
+      match children.entries.find? (fun ((lo, hi), _) => lo ≤ 0 && 0 < hi) with
+      | some (_, child) => evalDiscZeroFuel? child fuel'
+      | none => evalDiscZeroFuel? fallback fuel'
 
 /-- Normalize a signed half-open integer interval `[lo, hi)` into unsigned half-open
     intervals in `[0, modVal)`. -/
@@ -619,9 +637,15 @@ def normSignedRange (modVal lo hi : Int) : List (Int × Int) :=
   else if lo < 0 && hi > 0 then [(0, min hi modVal), (lo + modVal, modVal)]
   else [(lo, modVal), (0, min (hi - modVal) modVal)]
 
+private def insertIntervalSorted (iv : Int × Int) : List (Int × Int) → List (Int × Int)
+  | [] => [iv]
+  | x :: xs =>
+    if iv.1 < x.1 || (iv.1 == x.1 && iv.2 ≤ x.2) then iv :: x :: xs
+    else x :: insertIntervalSorted iv xs
+
 def mergeIntervals (ivs : List (Int × Int)) : List (Int × Int) :=
   let valid := ivs.filter fun (lo, hi) => lo < hi
-  let sorted := (valid.toArray.qsort fun a b => if a.1 == b.1 then a.2 < b.2 else a.1 < b.1).toList
+  let sorted := valid.foldr insertIntervalSorted []
   let rev := sorted.foldl (fun acc (lo, hi) =>
     match acc with
     | (l1, h1) :: rest =>
@@ -637,6 +661,81 @@ def subtractInterval (ivs : List (Int × Int)) (cutLo cutHi : Int) : List (Int �
     else
       let acc1 := if lo < cutLo then acc ++ [(lo, cutLo)] else acc
       if cutHi < hi then acc1 ++ [(cutHi, hi)] else acc1) []
+
+/-- Non-recursive pattern-only inhabitedness step matching `MiniRust.Ty.isInhabited`
+    on `.PatternedPrim inner pat` without invoking `WellFounded.fix`. -/
+def patternedPrimStepInhabited (inner : Ty) (pat : PrimPattern) : Bool :=
+  match inner, pat with
+  | .Int int_ty, .PatternedInt niches =>
+    let rem := niches.foldl (fun acc (lo, hi) => subtractInterval acc lo hi) [MiniRust.intTypeBounds int_ty]
+    !(mergeIntervals rem).isEmpty
+  | .Ptr _, .PatternedPtrNonNull => true
+  | .PatternedPrim _ _, _ => true
+  | _, _ => false
+
+def tyLayoutInhabited (ty : Ty) (fuel : Nat := 64) : Bool :=
+  match fuel with
+  | 0 => true
+  | fuel' + 1 =>
+    match ty with
+    | .Int _ | .Bool | .Ptr _ | .Union _ _ _ _ => true
+    | .PatternedPrim inner pat =>
+      tyLayoutInhabited inner fuel' &&
+      match inner, pat with
+      | .Int int_ty, .PatternedInt niches =>
+        let rem := niches.foldl (fun acc (lo, hi) => subtractInterval acc lo hi) [MiniRust.intTypeBounds int_ty]
+        !(mergeIntervals rem).isEmpty
+      | .Ptr _, .PatternedPtrNonNull => true
+      | _, _ => true
+    | .Array elem cnt => cnt == 0 || tyLayoutInhabited elem fuel'
+    | .Tuple flds _ unsized =>
+      unsized.isNone && flds.all fun (_, fty) => tyLayoutInhabited fty fuel'
+    | .Enum variants _ _ _ _ =>
+      variants.entries.any fun (_, v) => tyLayoutInhabited v.ty fuel'
+    | .Slice _ | .TraitObject _ => false
+
+/-- Fuel-checked companion to `tyLayoutInhabited`: returns `none` on fuel exhaustion
+    instead of silently defaulting to `true`. -/
+def tyLayoutInhabited? (ty : Ty) (fuel : Nat := 64) : Option Bool :=
+  match fuel with
+  | 0 => none
+  | fuel' + 1 =>
+    match ty with
+    | .Int _ | .Bool | .Ptr _ | .Union _ _ _ _ => some true
+    | .PatternedPrim inner pat =>
+      match tyLayoutInhabited? inner fuel' with
+      | none => none
+      | some false => some false
+      | some true =>
+        some (match inner, pat with
+          | .Int int_ty, .PatternedInt niches =>
+            let rem := niches.foldl (fun acc (lo, hi) => subtractInterval acc lo hi) [MiniRust.intTypeBounds int_ty]
+            !(mergeIntervals rem).isEmpty
+          | .Ptr _, .PatternedPtrNonNull => true
+          | _, _ => true)
+    | .Array elem cnt =>
+      if cnt == 0 then some true else tyLayoutInhabited? elem fuel'
+    | .Tuple flds _ unsized =>
+      if unsized.isSome then some false
+      else
+        flds.foldl (fun acc (_, fty) =>
+          match acc with
+          | some false => some false
+          | none =>
+            match tyLayoutInhabited? fty fuel' with
+            | some false => some false
+            | _ => none
+          | some true => tyLayoutInhabited? fty fuel') (some true)
+    | .Enum variants _ _ _ _ =>
+      variants.entries.foldl (fun acc (_, v) =>
+        match acc with
+        | some true => some true
+        | none =>
+          match tyLayoutInhabited? v.ty fuel' with
+          | some true => some true
+          | _ => none
+        | some false => tyLayoutInhabited? v.ty fuel') (some false)
+    | .Slice _ | .TraitObject _ => some false
 
 /-- Compute `rustc`'s shortest covering `WrappingRange` (as 1 or 2 normalized unsigned
     half-open intervals in `[0, modVal)`) for a union of unsigned intervals `ivs`.
@@ -668,129 +767,211 @@ def wrappingRangeIntervalsPermitsZero (tagIntTy : IntType) (ivs : List (Int × I
     let modVal : Int := (2 : Int) ^ bits
     (wrappingRangeIntervals modVal ivs).any fun (lo, hi) => lo == 0 && 0 < hi
 
-partial def discTargetInhabited (variants : SpecMap Int Variant) (d : Discriminator)
+def discTargetInhabited (variants : SpecMap Int Variant) (d : Discriminator)
     (fuel : Nat := 32) : Bool :=
-  if fuel == 0 then true
-  else match d with
-  | .Invalid => false
-  | .Known disc =>
-    match variants.get disc with
-    | some v => tyLayoutInhabited v.ty (fuel - 1)
-    | none => false
-  | .Branch _ _ fb children =>
-    discTargetInhabited variants fb (fuel - 1) ||
-    children.entries.any fun (_, c) => discTargetInhabited variants c (fuel - 1)
+  match fuel with
+  | 0 => true
+  | fuel' + 1 =>
+    match d with
+    | .Invalid => false
+    | .Known disc =>
+      match variants.get disc with
+      | some v => tyLayoutInhabited v.ty fuel'
+      | none => false
+    | .Branch _ _ fb children =>
+      discTargetInhabited variants fb fuel' ||
+      children.entries.any fun (_, c) => discTargetInhabited variants c fuel'
+
+/-- Fuel-checked companion to `discTargetInhabited`: returns `none` on fuel exhaustion
+    instead of silently defaulting to `true`. -/
+def discTargetInhabited? (variants : SpecMap Int Variant) (d : Discriminator)
+    (fuel : Nat := 32) : Option Bool :=
+  match fuel with
+  | 0 => none
+  | fuel' + 1 =>
+    match d with
+    | .Invalid => some false
+    | .Known disc =>
+      match variants.get disc with
+      | some v => tyLayoutInhabited? v.ty fuel'
+      | none => some false
+    | .Branch _ _ fb children =>
+      let init := discTargetInhabited? variants fb fuel'
+      children.entries.foldl (fun acc (_, c) =>
+        match acc with
+        | some true => some true
+        | none =>
+          match discTargetInhabited? variants c fuel' with
+          | some true => some true
+          | _ => none
+        | some false => discTargetInhabited? variants c fuel') init
 
 /-- Compute `rustc`'s `Scalar` `WrappingRange` (as normalized unsigned `[lo, hi)` intervals
     in `[0, 2^(8*size))`) for the scalar occupying byte range `[off, off + size)` inside `ty`,
-    honoring any `ReprCNicheTree` overrides from `#[repr(C)]` enums with uninhabited variants
-    (`R15-M2`, `R16-H2`). -/
-partial def scalarRangeAtOffsetWithTree? (ptrBytes : Int) (ty : Ty) (tree : ReprCNicheTree)
+    honoring any `ReprCNicheTree` overrides from `#[repr(C)]` / niche enums with uninhabited variants
+    (`R15-M2`, `R16-H2`, `C2-3`). -/
+def scalarRangeAtOffsetWithTree? (ptrBytes : Int) (ty : Ty) (tree : ReprCNicheTree)
     (off size : Int) (fuel : Nat := 64) : Option (List (Int × Int)) :=
-  if fuel == 0 || size ≤ 0 || size > 16 then none
-  else
-    let bits : Nat := (8 * size).toNat
-    let modVal : Int := (2 : Int) ^ bits
-    match tree with
-    | .enumTag tOff tSz ivs | .nicheEnum tOff tSz ivs =>
-      if tOff == off && tSz == size then some ivs
-      else scalarRangeAtOffsetWithTree? ptrBytes ty .none off size (fuel - 1)
-    | _ =>
-      match ty with
-      | .Int it =>
-        if off == 0 && it.size.bytes == size then some [(0, modVal)] else none
-      | .Bool =>
-        if off == 0 && size == 1 then some [(0, 2)] else none
-      | .Ptr pt =>
-        if off == 0 && size == ptrBytes then
-          match pt with
-          | .Raw .None | .Raw .ElementCount | .Raw (.VTablePointer _) => some [(0, modVal)]
-          | .Ref _ _ | .Box _ | .FnPtr | .VTablePtr _ => some [(1, modVal)]
-        else if off == ptrBytes && size == ptrBytes then
-          match pt with
-          | .Raw (.VTablePointer _)
-          | .Ref _ { layout := .TraitObject _, .. }
-          | .Box { layout := .TraitObject _, .. } => some [(1, modVal)]
-          | .Raw .ElementCount | .Ref _ _ | .Box _ => some [(0, modVal)]
-          | _ => none
-        else none
-      | .PatternedPrim inner pat =>
-        match scalarRangeAtOffsetWithTree? ptrBytes inner tree off size (fuel - 1) with
-        | none => none
-        | some baseIvs =>
-          let after := match pat with
-            | .PatternedPtrNonNull =>
-              if off == 0 && size == ptrBytes then subtractInterval baseIvs 0 1 else baseIvs
-            | .PatternedInt niches =>
-              niches.foldl (fun acc (lo, hi) =>
-                (normSignedRange modVal lo hi).foldl (fun a (nlo, nhi) => subtractInterval a nlo nhi) acc) baseIvs
-          some (wrappingRangeIntervals modVal after)
-      | .Union _ _ sz _ =>
-        if 0 ≤ off && off + size ≤ sz.bytes then some [(0, modVal)] else none
-      | .Tuple flds _ none =>
-        let fieldTrees? : Option (List (Int × Int × ReprCNicheTree)) := match tree with
-          | .fields fs => if fs.length == flds.length then some fs else none
-          | _ => none
-        (flds.zipIdx).findSome? fun ((foff, fty), idx) =>
-          match tySizeBytes? ptrBytes fty with
-          | some fsz =>
-            if foff.bytes ≤ off && off + size ≤ foff.bytes + fsz then
-              let fTree := match fieldTrees? with
-                | some fs => (fs[idx]?).map (·.2.2) |>.getD .none
-                | none => .none
-              scalarRangeAtOffsetWithTree? ptrBytes fty fTree (off - foff.bytes) size (fuel - 1)
+  match fuel with
+  | 0 => none
+  | fuel' + 1 =>
+    if size ≤ 0 || size > 16 then none
+    else
+      let bits : Nat := (8 * size).toNat
+      let modVal : Int := (2 : Int) ^ bits
+      match tree with
+      | .enumTag tOff tSz ivs | .nicheEnum tOff tSz ivs =>
+        if tOff == off && tSz == size then some ivs
+        else scalarRangeAtOffsetWithTree? ptrBytes ty .none off size fuel'
+      | _ =>
+        match ty with
+        | .Int it =>
+          if off == 0 && it.size.bytes == size then some [(0, modVal)] else none
+        | .Bool =>
+          if off == 0 && size == 1 then some [(0, 2)] else none
+        | .Ptr pt =>
+          if off == 0 && size == ptrBytes then
+            match pt with
+            | .Raw .None | .Raw .ElementCount | .Raw (.VTablePointer _) => some [(0, modVal)]
+            | .Ref _ _ | .Box _ | .FnPtr | .VTablePtr _ => some [(1, modVal)]
+          else if off == ptrBytes && size == ptrBytes then
+            match pt with
+            | .Raw (.VTablePointer _)
+            | .Ref _ { layout := .TraitObject _, .. }
+            | .Box { layout := .TraitObject _, .. } => some [(1, modVal)]
+            | .Raw .ElementCount | .Ref _ _ | .Box _ => some [(0, modVal)]
+            | _ => none
+          else none
+        | .PatternedPrim inner pat =>
+          match scalarRangeAtOffsetWithTree? ptrBytes inner tree off size fuel' with
+          | none => none
+          | some baseIvs =>
+            let after := match pat with
+              | .PatternedPtrNonNull =>
+                if off == 0 && size == ptrBytes then subtractInterval baseIvs 0 1 else baseIvs
+              | .PatternedInt niches =>
+                niches.foldl (fun acc (lo, hi) =>
+                  (normSignedRange modVal lo hi).foldl (fun a (nlo, nhi) => subtractInterval a nlo nhi) acc) baseIvs
+            some (wrappingRangeIntervals modVal after)
+        | .Union _ _ sz _ =>
+          if 0 ≤ off && off + size ≤ sz.bytes then some [(0, modVal)] else none
+        | .Tuple flds _ none =>
+          let fieldTrees? : Option (List (Int × Int × ReprCNicheTree)) := match tree with
+            | .fields fs => if fs.length == flds.length then some fs else none
+            | _ => none
+          (flds.zipIdx).findSome? fun ((foff, fty), idx) =>
+            match tySizeBytes? ptrBytes fty with
+            | some fsz =>
+              if foff.bytes ≤ off && off + size ≤ foff.bytes + fsz then
+                let fTree := match fieldTrees? with
+                  | some fs => (fs[idx]?).map (·.2.2) |>.getD .none
+                  | none => .none
+                scalarRangeAtOffsetWithTree? ptrBytes fty fTree (off - foff.bytes) size fuel'
+              else none
+            | none => none
+        | .Array elem cnt =>
+          match tySizeBytes? ptrBytes elem with
+          | some esz =>
+            if cnt > 0 && esz > 0 then
+              let idx := off / esz
+              let rem := off % esz
+              if 0 ≤ off && idx < cnt && rem + size ≤ esz then
+                let eTree := match tree with | .array et => et | _ => .none
+                scalarRangeAtOffsetWithTree? ptrBytes elem eTree rem size fuel'
+              else none
             else none
           | none => none
-      | .Array elem cnt =>
-        match tySizeBytes? ptrBytes elem with
-        | some esz =>
-          if cnt > 0 && esz > 0 then
-            let idx := off / esz
-            let rem := off % esz
-            if 0 ≤ off && idx < cnt && rem + size ≤ esz then
-              let eTree := match tree with | .array et => et | _ => .none
-              scalarRangeAtOffsetWithTree? ptrBytes elem eTree rem size (fuel - 1)
-            else none
-          else none
-        | none => none
-      | .Enum vmap _ disc _ _ =>
-        let inhabVars := vmap.entries.filter fun (_, v) => tyLayoutInhabited v.ty (fuel - 1)
-        match inhabVars with
-        | [] => some []
-        | [(_, v)] =>
-          if v.tagger.entries.isEmpty then
-            let innerTree := match tree with | .singlePayload it => it | _ => .none
-            scalarRangeAtOffsetWithTree? ptrBytes v.ty innerTree off size (fuel - 1)
-          else
-            match v.tagger.entries.find? fun (toff, (ity, _)) => toff.bytes == off && ity.size.bytes == size with
-            | some (_, (_, tv)) =>
-              let u := ((tv % modVal) + modVal) % modVal
-              some [(u, u + 1)]
-            | none => scalarRangeAtOffsetWithTree? ptrBytes v.ty .none off size (fuel - 1)
-        | _ =>
-          match disc with
-          | .Branch dOff dTy fb children =>
-            if dOff.bytes == off && dTy.size.bytes == size then
-              let childIvs := children.entries.foldl (fun acc ((lo, hi), child) =>
-                if discTargetInhabited vmap child (fuel - 1) then
-                  acc ++ normSignedRange modVal lo hi
-                else acc) []
-              match fb with
-              | .Invalid => some (wrappingRangeIntervals modVal childIvs)
-              | .Known ud =>
-                match vmap.get ud with
-                | some uvar =>
-                  if !tyLayoutInhabited uvar.ty (fuel - 1) then
-                    some (wrappingRangeIntervals modVal childIvs)
-                  else
-                    match scalarRangeAtOffsetWithTree? ptrBytes uvar.ty .none off size (fuel - 1) with
-                    | some uIvs => some (wrappingRangeIntervals modVal (uIvs ++ childIvs))
-                    | none => none
-                | none => some (wrappingRangeIntervals modVal childIvs)
+        | .Enum vmap _ disc _ _ =>
+          let inhabVars? := vmap.entries.foldr (fun entry acc =>
+            match acc, tyLayoutInhabited? entry.2.ty fuel' with
+            | some rest, some true => some (entry :: rest)
+            | some rest, some false => some rest
+            | _, _ => none) (some [])
+          match inhabVars? with
+          | none => none
+          | some inhabVars =>
+            if inhabVars.isEmpty then
+              match disc with
+              | .Branch dOff dTy .Invalid _ =>
+                if dOff.bytes == off && dTy.size.bytes == size then some [(0, 1)] else some []
+              | _ => some []
+            else if inhabVars.length == 1 && (disc matches .Known _) then
+              match inhabVars with
+              | [(_, v)] =>
+                if v.tagger.entries.isEmpty then
+                  let innerTree := match tree with | .singlePayload it => it | _ => .none
+                  scalarRangeAtOffsetWithTree? ptrBytes v.ty innerTree off size fuel'
+                else
+                  match v.tagger.entries.find? fun (toff, (ity, _)) => toff.bytes == off && ity.size.bytes == size with
+                  | some (_, (_, tv)) =>
+                    let u := ((tv % modVal) + modVal) % modVal
+                    some [(u, u + 1)]
+                  | none => scalarRangeAtOffsetWithTree? ptrBytes v.ty .none off size fuel'
               | _ => none
-            else none
-          | _ => none
-      | _ => none
+            else
+              match inhabVars, disc with
+              | [(_, v)], _ =>
+                if !v.tagger.entries.isEmpty then
+                  match v.tagger.entries.find? fun (toff, (ity, _)) => toff.bytes == off && ity.size.bytes == size with
+                  | some (_, (_, tv)) =>
+                    let u := ((tv % modVal) + modVal) % modVal
+                    some [(u, u + 1)]
+                  | none => scalarRangeAtOffsetWithTree? ptrBytes v.ty .none off size fuel'
+                else
+                  match disc with
+                  | .Branch dOff dTy fb children =>
+                    if dOff.bytes == off && dTy.size.bytes == size then
+                      let childIvs? := children.entries.foldlM (fun acc ((lo, hi), child) =>
+                        match discTargetInhabited? vmap child fuel' with
+                        | some true => some (acc ++ normSignedRange modVal lo hi)
+                        | some false => some acc
+                        | none => none) []
+                      match childIvs? with
+                      | none => none
+                      | some childIvs =>
+                        match fb with
+                        | .Invalid => some (wrappingRangeIntervals modVal childIvs)
+                        | .Known ud =>
+                          match vmap.get ud with
+                          | some uvar =>
+                            match tyLayoutInhabited? uvar.ty fuel' with
+                            | none => none
+                            | some false => some (wrappingRangeIntervals modVal childIvs)
+                            | some true =>
+                              match scalarRangeAtOffsetWithTree? ptrBytes uvar.ty .none off size fuel' with
+                              | some uIvs => some (wrappingRangeIntervals modVal (uIvs ++ childIvs))
+                              | none => none
+                          | none => some (wrappingRangeIntervals modVal childIvs)
+                        | _ => none
+                    else none
+                  | _ => none
+              | _, .Branch dOff dTy fb children =>
+                if dOff.bytes == off && dTy.size.bytes == size then
+                  let childIvs? := children.entries.foldlM (fun acc ((lo, hi), child) =>
+                    match discTargetInhabited? vmap child fuel' with
+                    | some true => some (acc ++ normSignedRange modVal lo hi)
+                    | some false => some acc
+                    | none => none) []
+                  match childIvs? with
+                  | none => none
+                  | some childIvs =>
+                    match fb with
+                    | .Invalid => some (wrappingRangeIntervals modVal childIvs)
+                    | .Known ud =>
+                      match vmap.get ud with
+                      | some uvar =>
+                        match tyLayoutInhabited? uvar.ty fuel' with
+                        | none => none
+                        | some false => some (wrappingRangeIntervals modVal childIvs)
+                        | some true =>
+                          match scalarRangeAtOffsetWithTree? ptrBytes uvar.ty .none off size fuel' with
+                          | some uIvs => some (wrappingRangeIntervals modVal (uIvs ++ childIvs))
+                          | none => none
+                      | none => some (wrappingRangeIntervals modVal childIvs)
+                    | _ => none
+                else none
+              | _, _ => none
+        | _ => none
 
 /-- Compute the `ReprCNicheTree` for a `#[repr(C)]` enum from its `MiniRust.Ty` and ALL
     declared discriminants (including uninhabited variants). Collapses to `.none` when the
@@ -863,97 +1044,132 @@ def computeMultiNicheEnumTree (ptrBytes : Int) (monoTy : Ty)
     `TyAndLayout::might_permit_raw_init(InitKind::Zero)` (`R13-H3`, `R14-H1`, `R15-M2`, `R16-H2`),
     using `ReprCNicheTree` for exact `#[repr(C)]` uninhabited-variant `WrappingRange` semantics
     across arbitrary struct/array/tuple/single-enum/nested-niche-enum compositions. -/
-partial def tyMightPermitZeroInitWithTree (ptrBytes : Int) (ty : Ty) (tree : ReprCNicheTree)
+def tyMightPermitZeroInitWithTree (ptrBytes : Int) (ty : Ty) (tree : ReprCNicheTree)
     (fuel : Nat := 64) : Option Bool :=
-  if fuel == 0 then none
-  else if !tyLayoutInhabited ty then some false
-  else match tree with
-  | .enumTag _ _ ivs | .nicheEnum _ _ ivs =>
-    some (ivs.any fun (lo, hi) => lo == 0 && 0 < hi)
-  | _ =>
-    match ty with
-    | .Int _ | .Bool | .Union _ _ _ _ => some true
-    | .Ptr pt =>
-      match pt with
-      | .Raw .None | .Raw .ElementCount => some true
-      | .Raw (.VTablePointer _) | .Ref _ _ | .Box _ | .FnPtr | .VTablePtr _ => some false
-    | .PatternedPrim inner pat =>
-      match tyMightPermitZeroInitWithTree ptrBytes inner tree (fuel - 1) with
-      | some false => some false
-      | none => none
-      | some true =>
-        match pat with
-        | .PatternedPtrNonNull => some false
-        | .PatternedInt niches => some (!(niches.any fun (lo, hi) => lo ≤ 0 && 0 < hi))
-    | .Array _ _ => some true
-    | .Tuple fields _ unsized =>
-      if unsized.isSome then none
-      else
-        let fieldTrees? : Option (List (Int × Int × ReprCNicheTree)) := match tree with
-          | .fields fs => if fs.length == fields.length then some fs else none
-          | _ => none
-        (fields.zipIdx).foldl (fun acc ((_, fty), idx) =>
-          match acc with
+  match fuel with
+  | 0 => none
+  | fuel' + 1 =>
+    match tyLayoutInhabited? ty fuel with
+    | none => none
+    | some false => some false
+    | some true =>
+      match tree with
+      | .enumTag _ _ ivs | .nicheEnum _ _ ivs =>
+        some (ivs.any fun (lo, hi) => lo == 0 && 0 < hi)
+      | _ =>
+        match ty with
+        | .Int _ | .Bool | .Union _ _ _ _ => some true
+        | .Ptr pt =>
+          match pt with
+          | .Raw .None | .Raw .ElementCount => some true
+          | .Raw (.VTablePointer _) | .Ref _ _ | .Box _ | .FnPtr | .VTablePtr _ => some false
+        | .PatternedPrim inner pat =>
+          match tyMightPermitZeroInitWithTree ptrBytes inner tree fuel' with
           | some false => some false
           | none => none
           | some true =>
-            let fTree := match fieldTrees? with
-              | some fs => (fs[idx]?).map (·.2.2) |>.getD .none
-              | none => .none
-            tyMightPermitZeroInitWithTree ptrBytes fty fTree (fuel - 1)) (some true)
-    | .Enum variants _ disc _ _ =>
-      let inhabVars := variants.entries.filter fun (_, v) => tyLayoutInhabited v.ty (fuel - 1)
-      match inhabVars with
-      | [] => some false
-      | [(_, v)] =>
-        if v.tagger.entries.isEmpty then
-          let innerTree := match tree with | .singlePayload it => it | _ => .none
-          tyMightPermitZeroInitWithTree ptrBytes v.ty innerTree (fuel - 1)
-        else
-          some (v.tagger.entries.all fun (_, (_, tv)) => tv == 0)
-      | _ =>
-        match disc with
-        | .Branch tagOff tagIntTy fb children =>
-          let explicitZeroInhab : Bool := match children.entries.find? (fun ((lo, hi), _) => lo ≤ 0 && 0 < hi) with
-            | some (_, child) =>
-              match evalDiscZero child (fuel - 1) with
-              | some d =>
-                match variants.get d with
-                | some v => tyLayoutInhabited v.ty (fuel - 1)
-                | none => false
-              | none => false
-            | none => false
-          if explicitZeroInhab == true then some true
+            match pat with
+            | .PatternedPtrNonNull => some false
+            | .PatternedInt niches => some (!(niches.any fun (lo, hi) => lo ≤ 0 && 0 < hi))
+        | .Array _ _ => some true
+        | .Tuple fields _ unsized =>
+          if unsized.isSome then none
           else
-            let bits := 8 * tagIntTy.size.bytes.toNat
-            if bits == 0 || bits > 128 then some true
+            let fieldTrees? : Option (List (Int × Int × ReprCNicheTree)) := match tree with
+              | .fields fs => if fs.length == fields.length then some fs else none
+              | _ => none
+            (fields.zipIdx).foldl (fun acc ((_, fty), idx) =>
+              match acc with
+              | some false => some false
+              | none => none
+              | some true =>
+                let fTree := match fieldTrees? with
+                  | some fs => (fs[idx]?).map (·.2.2) |>.getD .none
+                  | none => .none
+                tyMightPermitZeroInitWithTree ptrBytes fty fTree fuel') (some true)
+        | .Enum variants _ disc _ _ =>
+          let inhabVars? := variants.entries.foldr (fun entry acc =>
+            match acc, tyLayoutInhabited? entry.2.ty fuel' with
+            | some rest, some true => some (entry :: rest)
+            | some rest, some false => some rest
+            | _, _ => none) (some [])
+          match inhabVars? with
+          | none => none
+          | some inhabVars =>
+            if inhabVars.isEmpty then
+              some false
+            else if inhabVars.length == 1 && (disc matches .Known _) then
+              match inhabVars with
+              | [(_, v)] =>
+                if v.tagger.entries.isEmpty then
+                  let innerTree := match tree with | .singlePayload it => it | _ => .none
+                  tyMightPermitZeroInitWithTree ptrBytes v.ty innerTree fuel'
+                else
+                  some (v.tagger.entries.all fun (_, (_, tv)) => tv == 0)
+              | _ => some false
             else
-              let modVal : Int := (2 : Int) ^ bits
-              let childIvs := children.entries.foldl (fun acc ((lo, hi), child) =>
-                if discTargetInhabited variants child (fuel - 1) then
-                  acc ++ normSignedRange modVal lo hi
-                else acc) []
-              match fb with
-              | .Invalid => some (wrappingRangeIntervalsPermitsZero tagIntTy childIvs)
-              | .Known untaggedDisc =>
-                match variants.get untaggedDisc with
-                | some uvar =>
-                  if !tyLayoutInhabited uvar.ty (fuel - 1) then
-                    some (wrappingRangeIntervalsPermitsZero tagIntTy childIvs)
+              let evalBranch (tagOff : Offset) (tagIntTy : IntType) (fb : Discriminator)
+                  (children : SpecMap (Int × Int) Discriminator) : Option Bool :=
+                let explicitZeroInhab? : Option Bool :=
+                  match children.entries.find? (fun ((lo, hi), _) => lo ≤ 0 && 0 < hi) with
+                  | some (_, child) =>
+                    match evalDiscZeroFuel? child fuel' with
+                    | none => none
+                    | some none => some false
+                    | some (some d) =>
+                      match variants.get d with
+                      | some v => tyLayoutInhabited? v.ty fuel'
+                      | none => some false
+                  | none => some false
+                match explicitZeroInhab? with
+                | none => none
+                | some true => some true
+                | some false =>
+                  let bits := 8 * tagIntTy.size.bytes.toNat
+                  if bits == 0 || bits > 128 then some true
                   else
-                    match scalarRangeAtOffsetWithTree? ptrBytes uvar.ty .none tagOff.bytes tagIntTy.size.bytes (fuel - 1) with
-                    | some uIvs => some (wrappingRangeIntervalsPermitsZero tagIntTy (uIvs ++ childIvs))
-                    | none => some true
-                | none => some (wrappingRangeIntervalsPermitsZero tagIntTy childIvs)
-              | _ => some true
-        | _ =>
-          match evalDiscZero disc with
-          | some d =>
-            match variants.get d with
-            | some v => some (tyLayoutInhabited v.ty (fuel - 1))
-            | none => some false
-          | none => some false
-    | .Slice _ | .TraitObject _ => none
+                    let modVal : Int := (2 : Int) ^ bits
+                    let childIvs? := children.entries.foldlM (fun acc ((lo, hi), child) =>
+                      match discTargetInhabited? variants child fuel' with
+                      | some true => some (acc ++ normSignedRange modVal lo hi)
+                      | some false => some acc
+                      | none => none) []
+                    match childIvs? with
+                    | none => none
+                    | some childIvs =>
+                      match fb with
+                      | .Invalid => some (wrappingRangeIntervalsPermitsZero tagIntTy childIvs)
+                      | .Known untaggedDisc =>
+                        match variants.get untaggedDisc with
+                        | some uvar =>
+                          match tyLayoutInhabited? uvar.ty fuel' with
+                          | none => none
+                          | some false => some (wrappingRangeIntervalsPermitsZero tagIntTy childIvs)
+                          | some true =>
+                            match scalarRangeAtOffsetWithTree? ptrBytes uvar.ty .none tagOff.bytes tagIntTy.size.bytes fuel' with
+                            | some uIvs => some (wrappingRangeIntervalsPermitsZero tagIntTy (uIvs ++ childIvs))
+                            | none => some true
+                        | none => some (wrappingRangeIntervalsPermitsZero tagIntTy childIvs)
+                      | _ => some true
+              let evalZeroDisc : Option Bool :=
+                match evalDiscZeroFuel? disc fuel' with
+                | none => none
+                | some none => some false
+                | some (some d) =>
+                  match variants.get d with
+                  | some v => tyLayoutInhabited? v.ty fuel'
+                  | none => some false
+              match inhabVars, disc with
+              | [(_, v)], _ =>
+                if !v.tagger.entries.isEmpty then
+                  some (v.tagger.entries.all fun (_, (_, tv)) => tv == 0)
+                else
+                  match disc with
+                  | .Branch tagOff tagIntTy fb children => evalBranch tagOff tagIntTy fb children
+                  | _ => evalZeroDisc
+              | _, .Branch tagOff tagIntTy fb children => evalBranch tagOff tagIntTy fb children
+              | _, _ => evalZeroDisc
+        | .Slice _ | .TraitObject _ => none
 
 /-- Statically certified `core::marker::Destruct` witness for an associated type binding
     `Trait::Assoc = ConcreteTy` inside a `dyn Trait<Assoc = ConcreteTy>` trait object. -/
@@ -1385,7 +1601,89 @@ mutual
     | _, _ => false
 end
 
+mutual
+  def ResolvedTraitRef.sameWitnessSkeleton : ResolvedTraitRef → ResolvedTraitRef → Bool
+    | .Impl id1 _ _ trs1, .Impl id2 _ _ trs2 =>
+      id1 == id2 && ResolvedTraitRef.sameWitnessSkeletonList trs1 trs2
+    | .Builtin tid1 _ _, .Builtin tid2 _ _ => tid1 == tid2
+    | .Dyn tid1 _ _ _ _ _ _ _ _, .Dyn tid2 _ _ _ _ _ _ _ _ => tid1 == tid2
+    | .NoopDestruct, .NoopDestruct => true
+    | .UnknownDestruct, .UnknownDestruct => true
+    | .UnsupportedDynAssocBound t1, .UnsupportedDynAssocBound t2 => t1 == t2
+    | _, _ => false
+
+  def ResolvedTraitRef.sameWitnessSkeletonList : List ResolvedTraitRef → List ResolvedTraitRef → Bool
+    | [], [] => true
+    | a :: as, b :: bs => a.sameWitnessSkeleton b && ResolvedTraitRef.sameWitnessSkeletonList as bs
+    | _, _ => false
+end
+
 instance : BEq ResolvedTraitRef := ⟨ResolvedTraitRef.beq⟩
+
+/-- Recursive witness tree preserving `BuiltinOrAuto.parentTraitRefs` across `TraitImpl`
+    arguments, `.Clause`, `.ParentClause`, `.ItemClause`, and `OracleEntry` boundaries
+    without altering `ResolvedTraitRef` constructor arities (`R44-C3-1`, `R44C2-3`). -/
+inductive TraitParentWitness where
+  | empty
+  | mk (builtinParents : List (ResolvedTraitRef × TraitParentWitness))
+       (implArgs : List TraitParentWitness)
+  deriving Repr
+
+namespace TraitParentWitness
+
+mutual
+  def isEmpty : TraitParentWitness → Bool
+    | .empty => true
+    | .mk bp ia => bp.isEmpty && listIsEmpty ia
+
+  def listIsEmpty : List TraitParentWitness → Bool
+    | [] => true
+    | w :: ws => isEmpty w && listIsEmpty ws
+end
+
+def builtinParentsList : TraitParentWitness → List (ResolvedTraitRef × TraitParentWitness)
+  | .empty => []
+  | .mk bp _ => bp
+
+def implArgsList : TraitParentWitness → List TraitParentWitness
+  | .empty => []
+  | .mk _ ia => ia
+
+def normList (ws : List TraitParentWitness) : List TraitParentWitness :=
+  if listIsEmpty ws then [] else ws
+
+def ofBuiltin (bp : List (ResolvedTraitRef × TraitParentWitness)) : TraitParentWitness :=
+  if bp.isEmpty then .empty else .mk bp []
+
+def ofImpl (ia : List TraitParentWitness) : TraitParentWitness :=
+  let ia' := normList ia
+  if ia'.isEmpty then .empty else .mk [] ia'
+
+mutual
+  def beqExact : TraitParentWitness → TraitParentWitness → Bool
+    | .empty, w2 => isEmpty w2
+    | .mk bp1 ia1, .empty => bp1.isEmpty && listIsEmpty ia1
+    | .mk bp1 ia1, .mk bp2 ia2 =>
+      beqBuiltinList bp1 bp2 && beqListExact ia1 ia2
+
+  def beqBuiltinList :
+      List (ResolvedTraitRef × TraitParentWitness) →
+      List (ResolvedTraitRef × TraitParentWitness) → Bool
+    | [], [] => true
+    | (r1, w1) :: rest1, (r2, w2) :: rest2 =>
+      r1.beqExact r2 && beqExact w1 w2 && beqBuiltinList rest1 rest2
+    | _, _ => false
+
+  def beqListExact : List TraitParentWitness → List TraitParentWitness → Bool
+    | [], ys => listIsEmpty ys
+    | xs, [] => listIsEmpty xs
+    | x :: xs, y :: ys => beqExact x y && beqListExact xs ys
+end
+
+end TraitParentWitness
+
+instance : BEq TraitParentWitness := ⟨TraitParentWitness.beqExact⟩
+instance : Inhabited TraitParentWitness := ⟨.empty⟩
 
 structure OracleEntry where
   declId : Nat
@@ -1412,6 +1710,7 @@ structure OracleEntry where
   constArgs : List Int
   traitRefs : List TraitRefId := []
   resolvedTraitArgs : List ResolvedTraitRef := []
+  resolvedTraitArgWitnesses : List TraitParentWitness := []
   monoTy : Ty
   pointeeInfo : Option PointeeInfo
   /-- Raw `core::marker::Unpin` status when distinct from `pointeeInfo.unpin` (RFC 3467 `R28-H1`). -/
@@ -1659,25 +1958,24 @@ private def polyTyMentionsAdtInSet (polyTypes : Array PolyTyDef) (targets : Arra
 def computeReprCEnumClosure (polyTypes : Array PolyTyDef) (adts : Array PolyAdtDecl) : Array Nat := Id.run do
   let mut ids : Array Nat := #[]
   for a in adts do
-    if a.repr.reprAlgo == .C then
-      if let .Enum _ := a.kind then
+    if let .Enum vs := a.kind then
+      if a.repr.reprAlgo == .C || a.repr.explicitDiscrType.isSome || vs.length ≥ 2 then
         ids := ids.push a.id
   if ids.isEmpty then return #[]
   let mut changed := true
-  let mut iter := 0
-  while changed && iter ≤ adts.size do
-    changed := false
-    iter := iter + 1
-    for a in adts do
-      if !ids.contains a.id then
-        let touches := match a.kind with
-          | .Struct fs => fs.any fun f => polyTyMentionsAdtInSet polyTypes ids f
-          | .Enum vs => vs.any fun (_, _, fs) => fs.any fun f => polyTyMentionsAdtInSet polyTypes ids f
-          | .Alias inner => polyTyMentionsAdtInSet polyTypes ids inner
-          | _ => false
-        if touches then
-          ids := ids.push a.id
-          changed := true
+  for _ in [:adts.size + 1] do
+    if changed then
+      changed := false
+      for a in adts do
+        if !ids.contains a.id then
+          let touches := match a.kind with
+            | .Struct fs => fs.any fun f => polyTyMentionsAdtInSet polyTypes ids f
+            | .Enum vs => vs.any fun (_, _, fs) => fs.any fun f => polyTyMentionsAdtInSet polyTypes ids f
+            | .Alias inner => polyTyMentionsAdtInSet polyTypes ids inner
+            | _ => false
+          if touches then
+            ids := ids.push a.id
+            changed := true
   return ids
 
 /-- Compute all ADT IDs that have a real `pointeeOnly` oracle entry or transitively contain
@@ -1690,20 +1988,19 @@ def computePointeeOnlyClosure (polyTypes : Array PolyTyDef) (adts : Array PolyAd
       ids := ids.push e.declId
   if ids.isEmpty then return #[]
   let mut changed := true
-  let mut iter := 0
-  while changed && iter ≤ adts.size do
-    changed := false
-    iter := iter + 1
-    for a in adts do
-      if !ids.contains a.id then
-        let touches := match a.kind with
-          | .Struct fs | .Union fs => fs.any fun f => polyTyMentionsAdtInSet polyTypes ids f
-          | .Enum vs => vs.any fun (_, _, fs) => fs.any fun f => polyTyMentionsAdtInSet polyTypes ids f
-          | .Alias inner => polyTyMentionsAdtInSet polyTypes ids inner
-          | _ => false
-        if touches then
-          ids := ids.push a.id
-          changed := true
+  for _ in [:adts.size + 1] do
+    if changed then
+      changed := false
+      for a in adts do
+        if !ids.contains a.id then
+          let touches := match a.kind with
+            | .Struct fs | .Union fs => fs.any fun f => polyTyMentionsAdtInSet polyTypes ids f
+            | .Enum vs => vs.any fun (_, _, fs) => fs.any fun f => polyTyMentionsAdtInSet polyTypes ids f
+            | .Alias inner => polyTyMentionsAdtInSet polyTypes ids inner
+            | _ => false
+          if touches then
+            ids := ids.push a.id
+            changed := true
   return ids
 
 def PolyBundle.withFreshClosures (bundle : PolyBundle) : PolyBundle :=
@@ -2102,11 +2399,47 @@ end
 /-- True iff `ty` contains any by-value `.Enum` node (non-empty arrays, tuples, patterned prims).
     Any `MiniRust.Ty` with `tyHasEnum ty = false` is guaranteed to have `ReprCNicheTree.none`,
     breaking `nicheTree` recursion at pointer wrappers (`NonNull`, `&Option`, `Box<Option>`, `R22-H1`). -/
-partial def tyHasEnum : Ty → Bool
-  | .Enum .. => true
-  | .Tuple fs _ uf => fs.any (fun p => tyHasEnum p.2) || (uf.map tyHasEnum |>.getD false)
-  | .Array e n => n != 0 && tyHasEnum e
-  | .PatternedPrim b _ => tyHasEnum b
-  | _ => false
+def tyHasEnum (ty : Ty) (fuel : Nat := 64) : Bool :=
+  match fuel with
+  | 0 => true
+  | fuel' + 1 =>
+    match ty with
+    | .Enum .. => true
+    | .Tuple fs _ uf => fs.any (fun p => tyHasEnum p.2 fuel') || (uf.map (tyHasEnum · fuel') |>.getD false)
+    | .Array e n => n != 0 && tyHasEnum e fuel'
+    | .PatternedPrim b _ => tyHasEnum b fuel'
+    | _ => false
+
+/-- Minimal well-formed `PointeeInfo` for a pointer-cutoff stub (`&T` / `Box<T>`),
+    carrying exact `(metaKind, inhabited)` plus marker flags. -/
+def cutoffStubPointeeInfo (mk : PointerMetaKind) (inhabited : Bool)
+    (freeze : Bool := true) (unpin : Bool := true) : PointeeInfo :=
+  match mk with
+  | .None =>
+    { layout := .Sized Size.ZERO Align.ONE, inhabited, unsafe_cells := .Sized [], freeze, unpin }
+  | .ElementCount =>
+    { layout := .Slice Size.ZERO Align.ONE, inhabited, unsafe_cells := .Slice [], freeze, unpin }
+  | .VTablePointer tn =>
+    { layout := .TraitObject tn, inhabited, unsafe_cells := .TraitObject, freeze, unpin }
+
+private def opaqueWitnessTyAux (inhabited : Bool) : LayoutStrategy → Ty
+  | .Sized sz al =>
+    let emptyNever : Ty := .Enum SpecMap.empty { signed := .Unsigned, size := ⟨1⟩ } .Invalid Size.ZERO Align.ONE
+    let zstFields : List (Offset × Ty) := if inhabited then [] else [(Size.ZERO, emptyNever)]
+    .Tuple zstFields { «end» := sz, align := al, packed_align := none } none
+  | .Slice esz eal =>
+    .Slice (.Tuple [] { «end» := esz, align := eal, packed_align := none } none)
+  | .TraitObject tn =>
+    .TraitObject tn
+  | .Tuple head tailLay =>
+    let emptyNever : Ty := .Enum SpecMap.empty { signed := .Unsigned, size := ⟨1⟩ } .Invalid Size.ZERO Align.ONE
+    let zstFields : List (Offset × Ty) := if inhabited then [] else [(Size.ZERO, emptyNever)]
+    .Tuple zstFields head (some (opaqueWitnessTyAux true tailLay))
+
+/-- Well-formed witness `Ty` for a genuinely `.Opaque` external type (or pointer-cutoff stub)
+    with known `PointeeInfo`. Preserves `layout? T == some pi.layout` and (when sized)
+    `isInhabited == pi.inhabited`. -/
+def opaqueWitnessTy (pi : PointeeInfo) : Ty :=
+  opaqueWitnessTyAux pi.inhabited pi.layout
 
 end MiniRust.Poly

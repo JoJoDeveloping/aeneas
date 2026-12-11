@@ -442,11 +442,11 @@ private theorem internDropShimForDestruct?_coversStep (T : Type) [Target T]
         rw [hmf] at h; try dsimp only at h
         obtain ⟨fTys, _, h⟩ := except_bind_ok h
         obtain ⟨fConsts, _, h⟩ := except_bind_ok h
-        obtain ⟨fTrs, _, h⟩ := except_bind_ok h
+        obtain ⟨⟨fTrs, fTrParents⟩, _, h⟩ := except_bind_ok h
         try dsimp only at h
         have h' := except_pure_ok_eq h
         cases h'
-        let key : MonoKey := { funId := p0.2.funId, env := { tyArgs := fTys, constArgs := fConsts, traitArgs := fTrs } }
+        let key : MonoKey := { funId := p0.2.funId, env := { tyArgs := fTys, constArgs := fConsts, traitArgs := fTrs, traitArgParents := fTrParents } }
         refine CoversStep.trans (internInst_coversStep st key) ?_
         exact { coversStep_insert_fn (internInst st key).2 (internInst st key).2 _ rfl rfl rfl rfl rfl rfl rfl with }
     | UnknownDestruct | UnsupportedDynAssocBound _ | Builtin _ _ _ | Dyn _ _ _ _ _ _ _ _ _ => cases h
@@ -566,7 +566,7 @@ private theorem internDynDispatchTrampoline?_coversStep (T : Type) [Target T]
   obtain ⟨td, _, h1⟩ := except_bind_ok h
   clear h
   dsimp (config := { zeta := false }) only at h1
-  extract_lets _ _ _ _ _ jp at h1
+  extract_lets _ _ _ _ _ _ jp at h1
   have hjp : ∀ (x : Nat × Nat × List (Nat × Nat)),
       jp x = .ok (fnName, byValRawRecvTy?, st') → CoversStep st st' := by
     intro x hx
@@ -618,9 +618,7 @@ private theorem internDynDispatchTrampoline?_coversStep (T : Type) [Target T]
         · rw [hfind] at hx
           have hst := (congrArg (fun p => p.2.2) (Except.ok.inj hx)).symm
           dsimp only at hst; rw [hst]; exact CoversStep.refl st
-  by_cases hcond : ((td.langItem == some "Destruct" ||
-      (!td.isLocal && (td.name == "core::marker::Destruct" || td.name == "std::marker::Destruct"))) &&
-      methodId == 0) = true
+  by_cases hcond : (td.langItem == some "Destruct" && methodId == 0) = true
   · simp (config := { zeta := false }) only [bind, Except.bind, pure, Except.pure,
       throw, MonadExcept.throw, throwThe, MonadExceptOf.throw, hcond, ↓reduceIte] at h1
     cases h0 : dynTys[0]? with
@@ -824,8 +822,8 @@ private theorem internVTable_tail_coversStep (T : Type) [Target T] (bundle : Pol
           | .Global gid tArgs cArgs trArgs =>
             let sTys ← tArgs.mapM (resolvePoly? T bundle vtEnv · true)
             let sConsts ← cArgs.mapM (resolveConstInt? T bundle vtEnv)
-            let sTrs ← trArgs.mapM (resolveTraitRef? T bundle vtEnv)
-            let subEnv : MonoEnv := { tyArgs := sTys, constArgs := sConsts, traitArgs := sTrs }
+            let (sTrs, sTrParents) ← resolveTraitRefsWithParents? T bundle vtEnv trArgs
+            let subEnv : MonoEnv := { tyArgs := sTys, constArgs := sConsts, traitArgs := sTrs, traitArgParents := sTrParents }
             internVTable? T bundle gid subEnv curSt fuel'
           | .TraitRef trId =>
             match ← resolveTraitRef? T bundle vtEnv trId with
@@ -883,7 +881,7 @@ private theorem internVTable_tail_coversStep (T : Type) [Target T] (bundle : Pol
           rw [htgt] at hstep; try dsimp only at hstep
           obtain ⟨sTys, _, hstep⟩ := except_bind_ok hstep
           obtain ⟨sConsts, _, hstep⟩ := except_bind_ok hstep
-          obtain ⟨sTrs, _, hstep⟩ := except_bind_ok hstep
+          obtain ⟨⟨sTrs, sTrParents⟩, _, hstep⟩ := except_bind_ok hstep
           obtain ⟨⟨superVtName, nxtSt⟩, hs1, hs2⟩ := except_bind_ok hstep
           try dsimp only at hs2
           have hs2' := except_pure_ok_eq hs2; cases hs2'
@@ -1516,6 +1514,48 @@ private theorem lowerArgsAndRet?_coversStep (T : Type) [Target T] (bundle : Poly
       hfor
   exact CoversStep.trans h1 (lowerPlace?_coversStep T bundle env ret res.1 st1 mR promotedSubs noRetagLocals localTrees hl)
 
+private theorem lowerResolvedCall?_coversStep (T : Type) [Target T] (bundle : PolyBundle)
+    (rc : ResolvedCallee) (cc : CallingConvention) (mArgs0 : List ArgumentExpr) (mRet : PlaceExpr)
+    (nextOpt unwindOpt : Option BbName) (st st' : MonoState)
+    (inStaticInit : Bool) (calleeCyclicArgs cyclicGids : List Nat) (cyclicGraph? : Option StaticDepGraph)
+    (mt : Terminator)
+    (h : lowerResolvedCall? T bundle rc cc mArgs0 mRet nextOpt unwindOpt st inStaticInit calleeCyclicArgs cyclicGids cyclicGraph? = .ok (mt, st')) :
+    CoversStep st st' := by
+  unfold lowerResolvedCall? at h
+  cases rc with
+  | noopDestruct =>
+    dsimp only at h
+    cases nextOpt <;> (cases h; exact CoversStep.refl st)
+  | mono key =>
+    dsimp only at h
+    cases h; exact internInst_coversStep st _
+  | dynDispatch tid dynTys dynConsts methodId mCallTys mCallConsts mCallTrs
+      dynAssocs dynAssocDestructs dynSuperPath dynAssocArgKeys dynAssocValKeys dynNonSelfArgKey? =>
+    dsimp only at h
+    obtain ⟨⟨calleeName, byValRawRecvTy?, st1⟩, hd, h⟩ := except_bind_ok h
+    split at h
+    · have h' := except_pure_ok_eq h; cases h'
+      exact internDynDispatchTrampoline?_coversStep T bundle tid dynTys dynConsts
+        methodId mCallTys mCallConsts mCallTrs dynAssocs dynAssocDestructs dynSuperPath
+        dynAssocArgKeys dynAssocValKeys dynNonSelfArgKey? st st1 calleeName byValRawRecvTy? hd
+    · split at h
+      · have h' := except_pure_ok_eq h; cases h'
+        exact internDynDispatchTrampoline?_coversStep T bundle tid dynTys dynConsts
+          methodId mCallTys mCallConsts mCallTrs dynAssocs dynAssocDestructs dynSuperPath
+          dynAssocArgKeys dynAssocValKeys dynNonSelfArgKey? st st1 calleeName byValRawRecvTy? hd
+      · cases h
+  | builtinCopyClone isCloneFrom rSelf =>
+    dsimp only at h; cases h
+    exact internBuiltinCopyClone?_coversStep isCloneFrom rSelf st
+  | staticGlobalGetter gid gTy =>
+    dsimp only at h; cases h
+    exact internStaticGlobalGetter?_coversStep gid gTy st
+  | staticInitAddr gid =>
+    dsimp only at h
+    obtain ⟨⟨calleeName, st1⟩, hi, h⟩ := except_bind_ok h
+    have h' := except_pure_ok_eq h; cases h'
+    exact internStaticInitAddr?_coversStep T bundle gid inStaticInit st st1 calleeName hi
+
 private theorem lowerTerm?_coversStep (T : Type) [Target T] (bundle : PolyBundle) (env : MonoEnv)
     (term : PolyTerminator) (st st' : MonoState) (mt : Terminator)
     (promotedSubs : List (Nat × GlobalName × Ty)) (inStaticInit : Bool)
@@ -1526,6 +1566,8 @@ private theorem lowerTerm?_coversStep (T : Type) [Target T] (bundle : PolyBundle
   cases term with
   | Goto _ | Return | Unreachable | StopUnwind _ | ResumeUnwind =>
     unfold lowerTerm? at h; cases h; exact CoversStep.refl st
+  | Drop _ _ _ _ _ _ _ _ =>
+    unfold lowerTerm? at h; cases h
   | Switch val _ _ =>
     unfold lowerTerm? at h; simp only [bind, Except.bind, pure, Except.pure] at h
     obtain ⟨⟨mVal, st1⟩, hl, h⟩ := except_bind_ok h
@@ -1541,66 +1583,47 @@ private theorem lowerTerm?_coversStep (T : Type) [Target T] (bundle : PolyBundle
     exact CoversStep.trans
       (lowerValueList?_coversStep T bundle env args st st1 mArgs promotedSubs noRetagLocals localTrees hl1)
       (lowerPlace?_coversStep T bundle env ret st1 st2 mRet promotedSubs noRetagLocals localTrees hl2)
-  | Call callee _ args ret nextOpt _ =>
+  | Call callee cc args ret nextOpt unwindOpt =>
     unfold lowerTerm? at h; simp only [bind, Except.bind, pure, Except.pure] at h
     obtain ⟨rc, _, h⟩ := except_bind_ok h
     cases rc with
     | noopDestruct =>
-      try dsimp only at h
+      dsimp only at h
       cases nextOpt <;> (cases h; exact CoversStep.refl st)
     | mono key =>
-      try dsimp only at h
-      obtain ⟨⟨mArgs, mRet, st2⟩, hl, h⟩ := except_bind_ok h
-      have h' := except_pure_ok_eq h
-      cases h'
-      exact CoversStep.trans (internInst_coversStep st _)
-        (lowerArgsAndRet?_coversStep T bundle env args ret (internInst st _).2 st2 mArgs mRet promotedSubs noRetagLocals localTrees hl)
+      dsimp only at h
+      obtain ⟨⟨mArgs0, mRet, st1⟩, hl, h⟩ := except_bind_ok h
+      exact CoversStep.trans
+        (lowerArgsAndRet?_coversStep T bundle env args ret st st1 mArgs0 mRet promotedSubs noRetagLocals localTrees hl)
+        (lowerResolvedCall?_coversStep T bundle (.mono key) cc mArgs0 mRet _ _ st1 st' _ _ _ _ mt h)
     | dynDispatch tid dynTys dynConsts methodId mCallTys mCallConsts mCallTrs
         dynAssocs dynAssocDestructs dynSuperPath dynAssocArgKeys dynAssocValKeys dynNonSelfArgKey? =>
-      try dsimp only at h
-      obtain ⟨⟨calleeName, byValRawRecvTy?, st1⟩, hd, h⟩ := except_bind_ok h
-      obtain ⟨⟨mArgs0, mRet, st2⟩, hl, h⟩ := except_bind_ok h
-      split at h
-      · have h' := except_pure_ok_eq h
-        cases h'
-        exact CoversStep.trans
-          (internDynDispatchTrampoline?_coversStep T bundle tid dynTys dynConsts
-            methodId mCallTys mCallConsts mCallTrs dynAssocs dynAssocDestructs dynSuperPath
-            dynAssocArgKeys dynAssocValKeys dynNonSelfArgKey? st st1 calleeName byValRawRecvTy? hd)
-          (lowerArgsAndRet?_coversStep T bundle env args ret st1 st2 mArgs0 mRet promotedSubs noRetagLocals localTrees hl)
-      · split at h
-        · have h' := except_pure_ok_eq h
-          cases h'
-          exact CoversStep.trans
-            (internDynDispatchTrampoline?_coversStep T bundle tid dynTys dynConsts
-              methodId mCallTys mCallConsts mCallTrs dynAssocs dynAssocDestructs dynSuperPath
-              dynAssocArgKeys dynAssocValKeys dynNonSelfArgKey? st st1 calleeName byValRawRecvTy? hd)
-            (lowerArgsAndRet?_coversStep T bundle env args ret st1 st2 mArgs0 mRet promotedSubs noRetagLocals localTrees hl)
-        · simp only [throw, MonadExcept.throw, throwThe, MonadExceptOf.throw] at h
-          cases h
-    | builtinCopyClone isCloneFrom rSelf =>
-      try dsimp only at h
-      obtain ⟨⟨mArgs, mRet, st2⟩, hl, h⟩ := except_bind_ok h
-      have h' := except_pure_ok_eq h
-      cases h'
-      exact CoversStep.trans (internBuiltinCopyClone?_coversStep isCloneFrom rSelf st)
-        (lowerArgsAndRet?_coversStep T bundle env args ret (internBuiltinCopyClone? isCloneFrom rSelf st).2 st2 mArgs mRet promotedSubs noRetagLocals localTrees hl)
-    | staticGlobalGetter gid gTy =>
-      try dsimp only at h
-      obtain ⟨⟨mArgs, mRet, st2⟩, hl, h⟩ := except_bind_ok h
-      have h' := except_pure_ok_eq h
-      cases h'
-      exact CoversStep.trans (internStaticGlobalGetter?_coversStep gid gTy st)
-        (lowerArgsAndRet?_coversStep T bundle env args ret (internStaticGlobalGetter? gid gTy st).2 st2 mArgs mRet promotedSubs noRetagLocals localTrees hl)
-    | staticInitAddr gid =>
-      try dsimp only at h
-      obtain ⟨⟨calleeName, st1⟩, hi, h⟩ := except_bind_ok h
-      obtain ⟨⟨mArgs, mRet, st2⟩, hl, h⟩ := except_bind_ok h
-      have h' := except_pure_ok_eq h
-      cases h'
+      dsimp only at h
+      obtain ⟨⟨mArgs0, mRet, st1⟩, hl, h⟩ := except_bind_ok h
       exact CoversStep.trans
-        (internStaticInitAddr?_coversStep T bundle gid inStaticInit st st1 calleeName hi)
-        (lowerArgsAndRet?_coversStep T bundle env args ret st1 st2 mArgs mRet promotedSubs noRetagLocals localTrees hl)
+        (lowerArgsAndRet?_coversStep T bundle env args ret st st1 mArgs0 mRet promotedSubs noRetagLocals localTrees hl)
+        (lowerResolvedCall?_coversStep T bundle
+          (.dynDispatch tid dynTys dynConsts methodId mCallTys mCallConsts mCallTrs
+            dynAssocs dynAssocDestructs dynSuperPath dynAssocArgKeys dynAssocValKeys dynNonSelfArgKey?)
+          cc mArgs0 mRet _ _ st1 st' _ _ _ _ mt h)
+    | builtinCopyClone isCloneFrom rSelf =>
+      dsimp only at h
+      obtain ⟨⟨mArgs0, mRet, st1⟩, hl, h⟩ := except_bind_ok h
+      exact CoversStep.trans
+        (lowerArgsAndRet?_coversStep T bundle env args ret st st1 mArgs0 mRet promotedSubs noRetagLocals localTrees hl)
+        (lowerResolvedCall?_coversStep T bundle (.builtinCopyClone isCloneFrom rSelf) cc mArgs0 mRet _ _ st1 st' _ _ _ _ mt h)
+    | staticGlobalGetter gid gTy =>
+      dsimp only at h
+      obtain ⟨⟨mArgs0, mRet, st1⟩, hl, h⟩ := except_bind_ok h
+      exact CoversStep.trans
+        (lowerArgsAndRet?_coversStep T bundle env args ret st st1 mArgs0 mRet promotedSubs noRetagLocals localTrees hl)
+        (lowerResolvedCall?_coversStep T bundle (.staticGlobalGetter gid gTy) cc mArgs0 mRet _ _ st1 st' _ _ _ _ mt h)
+    | staticInitAddr gid =>
+      dsimp only at h
+      obtain ⟨⟨mArgs0, mRet, st1⟩, hl, h⟩ := except_bind_ok h
+      exact CoversStep.trans
+        (lowerArgsAndRet?_coversStep T bundle env args ret st st1 mArgs0 mRet promotedSubs noRetagLocals localTrees hl)
+        (lowerResolvedCall?_coversStep T bundle (.staticInitAddr gid) cc mArgs0 mRet _ _ st1 st' _ _ _ _ mt h)
   | CallIndirect fnVal _ args ret _ _ =>
     unfold lowerTerm? at h; simp only [bind, Except.bind, pure, Except.pure] at h
     obtain ⟨⟨mFnVal, st1⟩, hl1, h⟩ := except_bind_ok h
@@ -1774,77 +1797,270 @@ local macro "prove_poly_fn_locals_coversStep" st:term "," resLocals:term "," hfo
               · exact CoversStep.refl s0)
     $hforLocals))
 
-local macro "poly_fn_blk_loop_coversStep" T:term "," bundle:term "," pfun:term "," key:term "," localsMap:term "," localTrees:term "," st:term "," hcur0:term : tactic => `(tactic| (
+private theorem coversStep_dp_loop {T : Type} [Target T] {bundle : PolyBundle} {env : MonoEnv}
+    {promotedSubs : List (Nat × GlobalName × Ty)} {noRetagLocals : Std.HashSet Nat}
+    {localTrees : List (Nat × PointeeOnlyTree)}
+    {dps : List PolyPlaceExpr} {st st0 : MonoState} {stmts0 : List Statement}
+    {resDp : MonoState × List Statement}
+    (hbase : CoversStep st st0)
+    (hforDp : forIn dps (st0, stmts0) (fun dp __s => do
+      let __x ← lowerPlace? T bundle env dp __s.1 promotedSubs noRetagLocals localTrees
+      pure (ForInStep.yield (__x.2, __s.2 ++ [Statement.PlaceMention __x.1]))) = .ok resDp) :
+    CoversStep st resDp.1 :=
+  list_forIn_except_inv dps (st0, stmts0) resDp _ (fun q => CoversStep st q.1) hbase
+    (fun dp _ q hq step hs => by
+      obtain ⟨⟨mDp, stD⟩, hlp, hs'⟩ := except_bind_ok hs
+      have hs'' := except_pure_ok_eq hs'; cases hs''
+      exact CoversStep.trans hq (lowerPlace?_coversStep T bundle env dp q.1 stD mDp promotedSubs noRetagLocals localTrees hlp))
+    hforDp
+
+local macro "poly_fn_blk_loop_coversStep" T:term "," bundle:term "," pfun:term "," key:term "," _localsMap:term "," localTrees:term "," st:term "," hcur0:term : tactic => `(tactic| (
   intro h
-  try dsimp only at h
   obtain ⟨resOuter, hforOuter, hret⟩ := except_bind_ok h
-  have hloop : CoversStep $st resOuter.1 :=
+  have hloop : CoversStep $st resOuter.2.1 :=
     list_forIn_except_inv ($pfun).blocks _ resOuter _
-      (fun b => CoversStep $st b.1) $hcur0
+      (fun b => CoversStep $st b.2.1) $hcur0
       (fun x _ b hb step hstep => by
-        try dsimp only at hstep
         obtain ⟨resIn, hforIn, hterm⟩ := except_bind_ok hstep
-        obtain ⟨⟨mTerm, st''⟩, ht, hfin⟩ := except_bind_ok hterm
-        have hfin' := except_pure_ok_eq hfin; cases hfin'
         have hIn : CoversStep $st resIn.1 :=
-          list_forIn_except_inv x.2.statements (b.1, []) resIn _
+          list_forIn_except_inv x.2.statements (b.2.1, []) resIn _
             (fun q => CoversStep $st q.1) hb
             (fun _ _ q hq sstep hsstep => by
               rcases ite_except_elim hsstep with hs | hs
-              · obtain ⟨⟨ms, st1⟩, hls, hs⟩ := except_bind_ok hs
-                have hs' := except_pure_ok_eq hs; cases hs'
-                exact CoversStep.trans hq (lowerStmt?_coversStep $T $bundle ($key).env _ q.1 st1 ms _ _ $localTrees hls)
+              · obtain ⟨_, _, hs⟩ := except_bind_ok hs
+                obtain ⟨resDp, hforDp, hs⟩ := except_bind_ok hs
+                have hdp : CoversStep $st resDp.1 := coversStep_dp_loop hq hforDp
+                split at hs
+                · obtain ⟨mPt, _, hs⟩ := except_bind_ok hs
+                  split at hs
+                  · obtain ⟨⟨mDest, st1⟩, hlp1, hs⟩ := except_bind_ok hs
+                    split at hs
+                    · rcases ite_except_elim hs with hs | hs
+                      · obtain ⟨⟨mPlace, st2⟩, hlp2, hs⟩ := except_bind_ok hs
+                        have hs' := except_pure_ok_eq hs; cases hs'
+                        exact CoversStep.trans (CoversStep.trans hdp
+                          (lowerPlace?_coversStep $T $bundle ($key).env _ resDp.1 st1 mDest _ _ $localTrees hlp1))
+                          (lowerPlace?_coversStep $T $bundle ($key).env _ st1 st2 mPlace _ _ $localTrees hlp2)
+                      · obtain ⟨⟨ms, st'⟩, hls, hs⟩ := except_bind_ok hs
+                        cases hs
+                        exact CoversStep.trans hdp (lowerStmt?_coversStep $T $bundle ($key).env _ resDp.1 st' ms _ _ $localTrees hls)
+                    · obtain ⟨⟨ms, st'⟩, hls, hs⟩ := except_bind_ok hs
+                      cases hs
+                      exact CoversStep.trans hdp (lowerStmt?_coversStep $T $bundle ($key).env _ resDp.1 st' ms _ _ $localTrees hls)
+                  · obtain ⟨⟨mDest, st1⟩, hlp, hs⟩ := except_bind_ok hs
+                    split at hs <;> ·
+                      have hs' := except_pure_ok_eq hs; cases hs'
+                      exact CoversStep.trans hdp (lowerPlace?_coversStep $T $bundle ($key).env _ resDp.1 st1 mDest _ _ $localTrees hlp)
+                · obtain ⟨⟨ms, st1⟩, hls, hs⟩ := except_bind_ok hs
+                  cases hs
+                  exact CoversStep.trans hdp (lowerStmt?_coversStep $T $bundle ($key).env _ resDp.1 st1 ms _ _ $localTrees hls)
               · cases hs; exact hq)
             hforIn
-        exact CoversStep.trans hIn
-          (lowerTerm?_coversStep $T $bundle ($key).env x.2.terminator resIn.1 st'' mTerm _ _ _ _ $localTrees ht))
+        cases hxt : x.2.terminator with
+        | Drop place ty callee nextBlock unwindBlock packAlign? packedSub? placeDeads =>
+          rw [hxt] at hterm; try dsimp only at hterm
+          obtain ⟨rc, _, hterm⟩ := except_bind_ok hterm
+          obtain ⟨needsDrop, _, hterm⟩ := except_bind_ok hterm
+          rcases ite_except_elim hterm with hdropNoop | hdrop
+          · obtain ⟨_, _, hdn1⟩ := except_bind_ok hdropNoop
+            obtain ⟨resDp, hforDp, hdn2⟩ := except_bind_ok hdn1
+            obtain ⟨⟨mPlace, tree, st1⟩, hlp, hdn3⟩ := except_bind_ok hdn2
+            have hfin := except_pure_ok_eq hdn3
+            rw [← hfin]
+            exact CoversStep.trans (coversStep_dp_loop hIn hforDp)
+              (lowerPlaceCore?_coversStep $T $bundle ($key).env place resDp.1 st1 mPlace tree _ _ true $localTrees hlp)
+          · cases hpa : packAlign? with
+            | none =>
+              rw [hpa] at hdrop; try dsimp only at hdrop
+              obtain ⟨needStage, hns, hdrop⟩ := except_bind_ok hdrop
+              have hns' := except_pure_ok_eq hns; cases hns'
+              rw [ite_eq_right (by decide)] at hdrop
+              obtain ⟨_, _, hdrop⟩ := except_bind_ok hdrop
+              obtain ⟨resDp, hforDp, hdrop⟩ := except_bind_ok hdrop
+              obtain ⟨mk, _, hdrop⟩ := except_bind_ok hdrop
+              obtain ⟨⟨mPlace, tree, st1⟩, hlp, hdrop⟩ := except_bind_ok hdrop
+              split at hdrop <;>
+                (obtain ⟨uwBb?, _, hd1⟩ := except_bind_ok hdrop
+                 obtain ⟨⟨dropTerm, st2⟩, hlrc, hd2⟩ := except_bind_ok hd1
+                 obtain ⟨mTerm, _, hd3⟩ := except_bind_ok hd2
+                 have hfin := except_pure_ok_eq hd3
+                 rw [← hfin]
+                 exact CoversStep.trans (CoversStep.trans (coversStep_dp_loop hIn hforDp)
+                   (lowerPlaceCore?_coversStep $T $bundle ($key).env place resDp.1 st1 mPlace tree _ _ true $localTrees hlp))
+                   (lowerResolvedCall?_coversStep $T $bundle rc .Rust _ _ _ uwBb? st1 st2 _ _ _ _ dropTerm hlrc))
+            | some packN =>
+              rw [hpa] at hdrop; try dsimp only at hdrop
+              obtain ⟨r, _, hdrop⟩ := except_bind_ok hdrop
+              cases hrl : r.pointee.layout with
+              | Slice _ | TraitObject _ | Tuple _ _ =>
+                rw [hrl] at hdrop; (conv at hdrop => lhs; whnf); cases hdrop
+              | Sized _ al =>
+                rw [hrl] at hdrop; try dsimp only at hdrop
+                obtain ⟨needStage, hns, hdrop⟩ := except_bind_ok hdrop
+                cases hns
+                rcases ite_except_elim hdrop with hdropStage | hdropNoStage
+                · obtain ⟨mTy, _, hdropStage⟩ := except_bind_ok hdropStage
+                  cases hml : mTy.layout? $T with
+                  | none => rw [hml] at hdropStage; (conv at hdropStage => lhs; whnf); cases hdropStage
+                  | some lay =>
+                    cases lay with
+                    | Slice _ | TraitObject _ | Tuple _ _ =>
+                      rw [hml] at hdropStage; (conv at hdropStage => lhs; whnf); cases hdropStage
+                    | Sized _ _ =>
+                      rw [hml] at hdropStage; try dsimp only at hdropStage
+                      cases hpsub : packedSub? with
+                      | none =>
+                        rw [hpsub] at hdropStage; try dsimp only at hdropStage
+                        obtain ⟨_, _, hdropStage⟩ := except_bind_ok hdropStage
+                        obtain ⟨resDp, hforDp, hdropStage⟩ := except_bind_ok hdropStage
+                        obtain ⟨⟨mPlace, st1⟩, hlp, hdropStage⟩ := except_bind_ok hdropStage
+                        obtain ⟨_, _, hdropStage⟩ := except_bind_ok hdropStage
+                        split at hdropStage <;>
+                          (obtain ⟨uwBb?, _, hs1⟩ := except_bind_ok hdropStage
+                           obtain ⟨⟨dropTerm, st2⟩, hlrc, hs2⟩ := except_bind_ok hs1
+                           obtain ⟨mTerm, _, hs3⟩ := except_bind_ok hs2
+                           have hfin := except_pure_ok_eq hs3
+                           rw [← hfin]
+                           exact CoversStep.trans (CoversStep.trans (coversStep_dp_loop hIn hforDp)
+                             (lowerPlace?_coversStep $T $bundle ($key).env place resDp.1 st1 mPlace _ _ $localTrees hlp))
+                             (lowerResolvedCall?_coversStep $T $bundle rc .Rust _ _ _ uwBb? st1 st2 _ _ _ _ dropTerm hlrc))
+                      | some psub3 =>
+                        rcases psub3 with ⟨base, fromIdx, count⟩
+                        rw [hpsub] at hdropStage; try dsimp only at hdropStage
+                        obtain ⟨_, _, hdropStage⟩ := except_bind_ok hdropStage
+                        obtain ⟨resDp, hforDp, hdropStage⟩ := except_bind_ok hdropStage
+                        obtain ⟨⟨mBase, st1⟩, hlp, hdropStage⟩ := except_bind_ok hdropStage
+                        obtain ⟨_, _, hdropStage⟩ := except_bind_ok hdropStage
+                        split at hdropStage <;>
+                          (obtain ⟨uwBb?, _, hs1⟩ := except_bind_ok hdropStage
+                           obtain ⟨⟨dropTerm, st2⟩, hlrc, hs2⟩ := except_bind_ok hs1
+                           obtain ⟨mTerm, _, hs3⟩ := except_bind_ok hs2
+                           have hfin := except_pure_ok_eq hs3
+                           rw [← hfin]
+                           exact CoversStep.trans (CoversStep.trans (coversStep_dp_loop hIn hforDp)
+                             (lowerPlace?_coversStep $T $bundle ($key).env base resDp.1 st1 mBase _ _ $localTrees hlp))
+                             (lowerResolvedCall?_coversStep $T $bundle rc .Rust _ _ _ uwBb? st1 st2 _ _ _ _ dropTerm hlrc))
+                · obtain ⟨_, _, hdropNoStage⟩ := except_bind_ok hdropNoStage
+                  obtain ⟨resDp, hforDp, hdropNoStage⟩ := except_bind_ok hdropNoStage
+                  obtain ⟨mk, _, hdropNoStage⟩ := except_bind_ok hdropNoStage
+                  obtain ⟨⟨mPlace, tree, st1⟩, hlp, hdropNoStage⟩ := except_bind_ok hdropNoStage
+                  split at hdropNoStage <;>
+                    (obtain ⟨uwBb?, _, hn1⟩ := except_bind_ok hdropNoStage
+                     obtain ⟨⟨dropTerm, st2⟩, hlrc, hn2⟩ := except_bind_ok hn1
+                     obtain ⟨mTerm, _, hn3⟩ := except_bind_ok hn2
+                     have hfin := except_pure_ok_eq hn3
+                     rw [← hfin]
+                     exact CoversStep.trans (CoversStep.trans (coversStep_dp_loop hIn hforDp)
+                       (lowerPlaceCore?_coversStep $T $bundle ($key).env place resDp.1 st1 mPlace tree _ _ true $localTrees hlp))
+                       (lowerResolvedCall?_coversStep $T $bundle rc .Rust _ _ _ uwBb? st1 st2 _ _ _ _ dropTerm hlrc))
+        | Call callee cc args ret nextOpt unwindOpt =>
+          rw [hxt] at hterm; try dsimp only at hterm
+          obtain ⟨rc, _, hterm⟩ := except_bind_ok hterm
+          split at hterm
+          · split at hterm
+            · obtain ⟨_, _, hterm⟩ := except_bind_ok hterm
+              obtain ⟨resDp, hforDp, hterm⟩ := except_bind_ok hterm
+              obtain ⟨⟨mP, tree, st1⟩, hlp, hterm⟩ := except_bind_ok hterm
+              obtain ⟨_, _, hterm⟩ := except_bind_ok hterm
+              obtain ⟨resRetDp, hforRetDp, hterm⟩ := except_bind_ok hterm
+              obtain ⟨⟨mRet, stR⟩, hlpR, hterm⟩ := except_bind_ok hterm
+              have hSt1 := CoversStep.trans (coversStep_dp_loop hIn hforDp)
+                (lowerPlaceCore?_coversStep $T $bundle ($key).env _ resDp.1 st1 mP tree _ _ true $localTrees hlp)
+              have hStR := CoversStep.trans (coversStep_dp_loop hSt1 hforRetDp)
+                (lowerPlace?_coversStep $T $bundle ($key).env _ resRetDp.1 stR mRet _ _ $localTrees hlpR)
+              split at hterm <;> ·
+                try dsimp only [pure, Except.pure, bind, Except.bind] at hterm
+                have hfin := except_pure_ok_eq hterm; rw [← hfin]; exact hStR
+            · obtain ⟨_, _, hterm⟩ := except_bind_ok hterm
+              obtain ⟨resRetDp, hforRetDp, hterm⟩ := except_bind_ok hterm
+              obtain ⟨⟨mRet, stR⟩, hlpR, hterm⟩ := except_bind_ok hterm
+              have hStR := CoversStep.trans (coversStep_dp_loop hIn hforRetDp)
+                (lowerPlace?_coversStep $T $bundle ($key).env _ resRetDp.1 stR mRet _ _ $localTrees hlpR)
+              split at hterm <;> ·
+                try dsimp only [pure, Except.pure, bind, Except.bind] at hterm
+                have hfin := except_pure_ok_eq hterm; rw [← hfin]; exact hStR
+          · obtain ⟨_, _, hterm⟩ := except_bind_ok hterm
+            obtain ⟨resDp, hforDp, hterm⟩ := except_bind_ok hterm
+            obtain ⟨⟨mt, st''⟩, hlt, hterm⟩ := except_bind_ok hterm
+            have hfin := except_pure_ok_eq hterm; cases hfin
+            exact CoversStep.trans (coversStep_dp_loop hIn hforDp)
+              (lowerTerm?_coversStep $T $bundle ($key).env _ resDp.1 st'' mt _ _ _ _ $localTrees hlt)
+        | Goto _ | Switch _ _ _ | Unreachable | Intrinsic _ _ _ _ | CallIndirect _ _ _ _ _ _ | Return | StartUnwind _ _ | StopUnwind _ | ResumeUnwind =>
+          rw [hxt] at hterm; try dsimp only at hterm
+          obtain ⟨_, _, hterm⟩ := except_bind_ok hterm
+          obtain ⟨resDp, hforDp, hterm⟩ := except_bind_ok hterm
+          obtain ⟨⟨mt, st''⟩, hlt, hterm⟩ := except_bind_ok hterm
+          have hfin := except_pure_ok_eq hterm; cases hfin
+          exact CoversStep.trans (coversStep_dp_loop hIn hforDp)
+            (lowerTerm?_coversStep $T $bundle ($key).env _ resDp.1 st'' mt _ _ _ _ $localTrees hlt))
       hforOuter
-  try dsimp only at hret
   cases hck : (($pfun).constInitKind == .ConstOrPromoted)
-  · simp only [hck, Bool.false_eq_true, ↓reduceIte, pure, Except.pure] at hret
-    cases hret; exact hloop
-  · simp only [hck, ↓reduceIte] at hret
-    cases hget : ($localsMap).get ⟨mkName ($pfun).ret⟩
-    · rw [hget] at hret; simp only [throw, MonadExcept.throw, throwThe, MonadExceptOf.throw] at hret; cases hret
-    · rw [hget] at hret; try dsimp only at hret
+  · rw [ite_eq_right (Bool.eq_false_iff.mp hck)] at hret
+    have hret' := except_pure_ok_eq hret
+    exact Eq.mp (congrArg (CoversStep $st) (congrArg Prod.snd hret')) hloop
+  · rw [ite_eq_left hck] at hret
+    (conv at hret => lhs; whnf)
+    cases hget : resOuter.1.get ⟨mkName ($pfun).ret⟩ with
+    | none =>
+      rw [hget] at hret; (conv at hret => lhs; whnf); cases hret
+    | some retTy =>
+      rw [hget] at hret; (conv at hret => lhs; whnf)
       obtain ⟨⟨retBufName, flagName, lockName, cur1⟩, hc, hfin⟩ := except_bind_ok hret
-      have hfin' := except_pure_ok_eq hfin; cases hfin'
-      exact CoversStep.trans hloop
-        (ensureConstInitCache?_coversStep $T $pfun $key _ resOuter.1 cur1 retBufName flagName lockName hc)))
+      have hfin' := except_pure_ok_eq hfin
+      exact Eq.mp (congrArg (CoversStep $st) (congrArg Prod.snd hfin'))
+        (CoversStep.trans hloop
+          (ensureConstInitCache?_coversStep $T $pfun $key _ resOuter.2.1 cur1 retBufName flagName lockName hc))))
 
 local macro "poly_fn_taint_body_coversStep" T:term "," bundle:term "," pfun:term "," key:term "," localsMap:term "," localTrees:term "," st:term "," hcur0:term : tactic => `(tactic| (
   intro h
-  by_cases hCyc : (!($key).cyclicGids.isEmpty || !($key).cyclicNoRetagArgs.isEmpty) = true
-  · rw [ite_eq_left_of_eq_true _ _ (eq_true hCyc)] at h
+  cases hCyc : (!($key).cyclicGids.isEmpty || !($key).cyclicNoRetagArgs.isEmpty) with
+  | true =>
+    rw [hCyc] at h
+    (conv at h => lhs; whnf)
     obtain ⟨_, _, h⟩ := except_bind_ok h
-    obtain ⟨_, _, h⟩ := except_bind_ok h
-    try dsimp only at h
-    split at h
-    · obtain ⟨_, hth, _⟩ := except_bind_ok h
-      simp only [throw, MonadExcept.throw, throwThe, MonadExceptOf.throw] at hth
-      cases hth
-    · try dsimp only at h
-      split at h
-      · revert h
+    obtain ⟨resLoc, _, h⟩ := except_bind_ok h
+    cases hlc : resLoc.2 with
+    | false =>
+      rw [hlc] at h; (conv at h => lhs; whnf); cases h
+    | true =>
+      rw [hlc] at h
+      try dsimp +zetaHave (config := { iota := false, proj := false }) only at h
+      cases hne : resLoc.1.isEmpty with
+      | false =>
+        rw [hne, Bool.not_false, ite_eq_left rfl] at h
+        try dsimp +zetaHave (config := { iota := false, proj := false }) only at h
+        revert h
         poly_fn_blk_loop_coversStep $T, $bundle, $pfun, $key, $localsMap, $localTrees, $st, addWarning_coversStep_step _ $hcur0
-      · revert h
+      | true =>
+        rw [hne, Bool.not_true, ite_eq_right Bool.false_ne_true] at h
+        try dsimp +zetaHave (config := { iota := false, proj := false }) only at h
+        revert h
         poly_fn_blk_loop_coversStep $T, $bundle, $pfun, $key, $localsMap, $localTrees, $st, $hcur0
-  · rw [ite_eq_right_of_eq_false _ _ (eq_false hCyc)] at h
-    try dsimp only at h
+  | false =>
+    rw [hCyc] at h
+    try dsimp +zetaHave (config := { iota := false, proj := false }) only at h
+    rw [ite_eq_right Bool.false_ne_true] at h
+    try dsimp +zetaHave (config := { iota := false, proj := false }) only at h
     revert h
     poly_fn_blk_loop_coversStep $T, $bundle, $pfun, $key, $localsMap, $localTrees, $st, $hcur0))
 
+private theorem ite_bind_elim_single {α β : Type} {c : Bool}
+    {eTrue eFalse : Except String α} {k : α → Except String β} {res : β}
+    (h : (if (c = true) then (do let cg ← eTrue; k cg) else (do let cg ← eFalse; k cg)) = .ok res) :
+    ∃ cg, k cg = .ok res := by
+  cases c
+  · rw [ite_eq_right (by decide)] at h
+    obtain ⟨cg, _, hk⟩ := except_bind_ok h; exact ⟨cg, hk⟩
+  · rw [ite_eq_left (by decide)] at h
+    obtain ⟨cg, _, hk⟩ := except_bind_ok h; exact ⟨cg, hk⟩
+
 local macro "poly_fn_taint_and_blk_loop_coversStep" T:term "," bundle:term "," pfun:term "," key:term "," localsMap:term "," localTrees:term "," st:term "," hcur0:term : tactic => `(tactic| (
   intro h
-  by_cases hCG : (!($key).cyclicGids.isEmpty) = true
-  · rw [ite_eq_left_of_eq_true _ _ (eq_true hCG)] at h
-    obtain ⟨cyclicGraph?, _, h⟩ := except_bind_ok h
-    revert h
-    poly_fn_taint_body_coversStep $T, $bundle, $pfun, $key, $localsMap, $localTrees, $st, $hcur0
-  · rw [ite_eq_right_of_eq_false _ _ (eq_false hCG)] at h
-    obtain ⟨cyclicGraph?, _, h⟩ := except_bind_ok h
-    revert h
-    poly_fn_taint_body_coversStep $T, $bundle, $pfun, $key, $localsMap, $localTrees, $st, $hcur0))
+  try dsimp +zetaHave (config := { iota := false, proj := false }) only at h
+  obtain ⟨cyclicGraph?, h⟩ := ite_bind_elim_single h
+  try dsimp +zetaHave (config := { iota := false, proj := false }) only at h
+  revert h
+  poly_fn_taint_body_coversStep $T, $bundle, $pfun, $key, $localsMap, $localTrees, $st, $hcur0))
 
 private theorem instantiatePolyFunction?_const_outer_coversStep (T : Type) [Target T]
     (bundle : PolyBundle) (pfun : PolyFunction) (key : MonoKey)
@@ -1909,8 +2125,9 @@ private theorem instantiatePolyFunction?_none_body_coversStep (T : Type) [Target
   have hloc : CoversStep st resLocals.2.2 := by
     prove_poly_fn_locals_coversStep st, resLocals, hforLocals
   try dsimp (config := { zeta := false }) only at h
-  simp only [houter, Bool.false_eq_true, ↓reduceIte] at h
-  simp only [hprom, Bool.false_eq_true, ↓reduceIte] at h
+  rw [ite_eq_right (Bool.eq_false_iff.mp houter)] at h
+  rw [ite_eq_right (Bool.eq_false_iff.mp hprom)] at h
+  try dsimp (config := { zeta := false }) only at h
   revert h
   poly_fn_taint_and_blk_loop_coversStep T, bundle, pfun, key, resLocals.fst, resLocals.2.1, st, hloc
 
@@ -1929,8 +2146,9 @@ private theorem instantiatePolyFunction?_prom_body_coversStep (T : Type) [Target
   have hloc : CoversStep st resLocals.2.2 := by
     prove_poly_fn_locals_coversStep st, resLocals, hforLocals
   try dsimp (config := { zeta := false }) only at h
-  simp only [houter, Bool.false_eq_true, ↓reduceIte] at h
-  simp only [hprom, ↓reduceIte] at h
+  rw [ite_eq_right (Bool.eq_false_iff.mp houter)] at h
+  rw [ite_eq_left hprom] at h
+  try dsimp (config := { zeta := false }) only at h
   obtain ⟨resProm, hforProm, h⟩ := except_bind_ok h
   have hcurProm : CoversStep st resProm.1 :=
     list_forIn_except_inv pfun.promotedLocals (resLocals.2.2, []) resProm _
@@ -2138,6 +2356,17 @@ structure PolyBundle.IdsWf (bundle : PolyBundle) : Prop where
   blocks_lt     : ∀ pf ∈ bundle.functions.toList, ∀ p ∈ pf.blocks, p.1 < UInt32.size
   globals_lt    : ∀ g ∈ bundle.globals.toList, g.id < UInt32.size
   globals_nodup : (bundle.globals.toList.map (·.id)).Nodup
+  localIds_fit  : BundleLocalIdsFit bundle := by unfold BundleLocalIdsFit; decide
+
+theorem PolyBundle.IdsWf.withFreshClosures {bundle : PolyBundle} (h : PolyBundle.IdsWf bundle) :
+    PolyBundle.IdsWf bundle.withFreshClosures where
+  locals_nodup := h.locals_nodup
+  locals_lt := h.locals_lt
+  blocks_nodup := h.blocks_nodup
+  blocks_lt := h.blocks_lt
+  globals_lt := h.globals_lt
+  globals_nodup := h.globals_nodup
+  localIds_fit := h.localIds_fit
 
 /-- Soundness certificate structure for a monomorphized `(bundle, prog)` pair
     with explicit `(tbl, mainId, mainName)` witnesses so downstream Wave 3/4 modules
@@ -2154,7 +2383,7 @@ structure MonoBundleSoundSpec (T : Type) [Target T] (bundle : PolyBundle) (prog 
     tbl.fnOfKey key = some fname →
     ∃ pf fn, findFun? bundle key.funId = .ok pf ∧
       prog.functions.get fname = some fn ∧
-      FunInst T bundle prog tbl pf key.env fn
+      FunInstFull T bundle prog tbl pf key.env fn
   hfun_inst_raw     : ∀ key fname,
     EnvNoCycleStubs key.env →
     EnvDynKeysNorm key.env →
@@ -2430,6 +2659,7 @@ private theorem wf_insert_popped_fn {T : Type} [Target T] {bundle : PolyBundle}
 private theorem worklist_loop_step_inv {T : Type} [Target T] {bundle : PolyBundle}
     {basePromId : Nat} {st : MonoState} {step : ForInStep MonoState}
     (hOracle : OracleNoCycleStubs bundle)
+    (hLocFit : BundleLocalIdsFit bundle)
     (hinv : LoopInv T bundle basePromId st)
     (hstep : (match st.worklist with
       | [] => pure (ForInStep.done st)
@@ -2472,7 +2702,7 @@ private theorem worklist_loop_step_inv {T : Type} [Target T] {bundle : PolyBundl
     have hEnvCyc : EnvNoCycleStubs key.env := hinv.wf.assigned_env_noCycle (key, fname) hhd_mem
     have hEnvNorm : EnvDynKeysNorm key.env := hinv.wf.assigned_env_norm (key, fname) hhd_mem
     obtain ⟨hsub, hwfWith⟩ := instantiateFunction?_sub_wf T bundle key st (withWlHead (key, fname) st') fn
-      hinv.wf hfitWith hOracle hEnvCyc hEnvNorm hwith
+      hinv.wf hfitWith hOracle hEnvCyc hEnvNorm hwith hLocFit
     have hsubNext := sub_insert_popped_fn (st' := st') (stNext := stNext) (hd := (key, fname)) (fn := fn) hwfWith rfl
     have hsubFull := MonoState.Sub.trans hsub hsubNext
     have hwfNext := wf_insert_popped_fn (st' := st') (stNext := stNext) (hd := (key, fname)) (fn := fn) hsub hwfWith hhd_mem rfl
@@ -3037,33 +3267,46 @@ theorem monomorphize?_traits_eq {T : Type} [Target T]
     (hmono : monomorphize? T bundle fuel = .ok prog) :
     prog.traits = buildTraitsMap bundle := by
   unfold monomorphize? at hmono
-  cases hstart : bundle.startFn with
-  | none => rw [hstart] at hmono; cases hmono
+  obtain ⟨⟨prog', warns⟩, hmonoW, hret⟩ := except_bind_ok hmono
+  have hret' := except_pure_ok_eq hret
+  dsimp only at hret'
+  rw [hret'] at hmonoW
+  clear hmono hret hret' prog'
+  have hmono := hmonoW; clear hmonoW
+  unfold monomorphizeWithWarnings? at hmono
+  extract_lets bFresh at hmono
+  dsimp (config := { zeta := false }) only at hmono
+  cases hstart : bFresh.startFn with
+  | none => rw [hstart] at hmono; (conv at hmono => lhs; whnf); cases hmono
   | some mainId =>
-    rw [hstart] at hmono; dsimp only at hmono
+    rw [hstart] at hmono; dsimp (config := { zeta := false }) only at hmono
+    obtain ⟨mainPfun, _, hmono⟩ := except_bind_ok hmono
+    repeat' (split at hmono <;> try ((conv at hmono => lhs; whnf); cases hmono; done))
     obtain ⟨stFinal, _, hmono⟩ := except_bind_ok hmono
+    dsimp +zetaHave only at hmono
     cases hne : stFinal.worklist.isEmpty with
     | false =>
       rw [hne] at hmono
-      simp only [Bool.not_false, ↓reduceIte, bind, Except.bind, throw,
-        MonadExcept.throw, throwThe, MonadExceptOf.throw] at hmono
-      cases hmono
+      (conv at hmono => lhs; whnf); cases hmono
     | true =>
       rw [hne] at hmono
-      simp only [Bool.not_true, Bool.false_eq_true, ↓reduceIte] at hmono
+      try dsimp (config := { zeta := false }) only at hmono
+      repeat' (split at hmono <;> try ((conv at hmono => lhs; whnf); cases hmono; done))
       obtain ⟨_, _, hmono⟩ := except_bind_ok hmono
       obtain ⟨_, _, hmono⟩ := except_bind_ok hmono
       obtain ⟨_, _, hmono⟩ := except_bind_ok hmono
       obtain ⟨_, _, hmono⟩ := except_bind_ok hmono
       obtain ⟨_, _, hmono⟩ := except_bind_ok hmono
-      have hprog := except_pure_ok_eq hmono
-      subst hprog; rfl
+      obtain ⟨_, _, hmono⟩ := except_bind_ok hmono
+      have hfst := congrArg Prod.fst (except_pure_ok_eq hmono)
+      dsimp only at hfst
+      rw [← hfst]; rfl
 
 /-- Complete bundle-level soundness theorem for `monomorphize?`:
     under identifier well-formedness (`PolyBundle.IdsWf`), cycle-stub freedom
     (`OracleNoCycleStubs`), table-size fit in `UInt32`, and the fuel-free bound
     on output globals, any successful `monomorphize?` run yields
-    `MonoBundleSound T bundle prog`. -/
+    `MonoBundleSound T bundle.withFreshClosures prog`. -/
 theorem monomorphize?_sound_full {T : Type} [Target T]
     {bundle : PolyBundle} {fuel : Nat} {prog : Program}
     (hmono : monomorphize? T bundle fuel = .ok prog)
@@ -3072,15 +3315,30 @@ theorem monomorphize?_sound_full {T : Type} [Target T]
     (hfn_lt : prog.functions.entries.length < UInt32.size)
     (hvt_lt : prog.vtables.entries.length < UInt32.size)
     (hglob_lt : 1 + bundle.globals.foldl (fun m g => max m g.id) 0 + prog.globals.entries.length < UInt32.size) :
-    MonoBundleSound T bundle prog := by
+    MonoBundleSound T bundle.withFreshClosures prog := by
+  have hidsFresh : PolyBundle.IdsWf bundle.withFreshClosures := hids.withFreshClosures
+  have hOracleFresh : OracleNoCycleStubs bundle.withFreshClosures := hOracle
+  have hglob_lt' : 1 + bundle.withFreshClosures.globals.foldl (fun m g => max m g.id) 0 + prog.globals.entries.length < UInt32.size :=
+    hglob_lt
   unfold monomorphize? at hmono
-  cases hstart : bundle.startFn with
-  | none => rw [hstart] at hmono; cases hmono
+  obtain ⟨⟨prog', warns⟩, hmonoW, hret⟩ := except_bind_ok hmono
+  have hret' := except_pure_ok_eq hret
+  dsimp only at hret'
+  rw [hret'] at hmonoW
+  clear hmono hret hret' prog'
+  have hmono := hmonoW; clear hmonoW
+  unfold monomorphizeWithWarnings? at hmono
+  extract_lets bFresh at hmono
+  dsimp (config := { zeta := false }) only at hmono
+  cases hstart : bFresh.startFn with
+  | none => rw [hstart] at hmono; (conv at hmono => lhs; whnf); cases hmono
   | some mainId =>
-    rw [hstart] at hmono; dsimp only at hmono
+    rw [hstart] at hmono; dsimp (config := { zeta := false }) only at hmono
+    obtain ⟨mainPfun, _, hmono⟩ := except_bind_ok hmono
+    repeat' (split at hmono <;> try ((conv at hmono => lhs; whnf); cases hmono; done))
     let mainKey : MonoKey := { funId := mainId, env := { tyArgs := [], constArgs := [], traitArgs := [] } }
     let mainName : FnName := ⟨mkName 0⟩
-    let basePromId : Nat := 1 + bundle.globals.foldl (fun m g => max m g.id) 0
+    let basePromId : Nat := 1 + bFresh.globals.foldl (fun m g => max m g.id) 0
     let stInit : MonoState := {
       worklist := [(mainKey, mainName)]
       assigned := [(mainKey, mainName)]
@@ -3094,19 +3352,19 @@ theorem monomorphize?_sound_full {T : Type} [Target T]
       | [] => return ForInStep.done st
       | (key, fname) :: rest =>
         let st := { st with worklist := rest }
-        let (fn, st') ← instantiateFunction? T bundle key st
+        let (fn, st') ← instantiateFunction? T bFresh key st
         return ForInStep.yield { st' with functions := (st'.functions.insert fname fn).2 }
     obtain ⟨stFinal, hforWl, hmono⟩ := except_bind_ok hmono
+    dsimp +zetaHave only at hmono
     cases hne : stFinal.worklist.isEmpty with
     | false =>
       rw [hne] at hmono
-      simp only [Bool.not_false, ↓reduceIte, bind, Except.bind, throw,
-        MonadExcept.throw, throwThe, MonadExceptOf.throw] at hmono
-      cases hmono
+      (conv at hmono => lhs; whnf); cases hmono
     | true =>
       have hwlEmpty : stFinal.worklist = [] := List.isEmpty_iff.mp hne
       rw [hne] at hmono
-      simp only [Bool.not_true, Bool.false_eq_true, ↓reduceIte] at hmono
+      try dsimp (config := { zeta := false }) only at hmono
+      repeat' (split at hmono <;> try ((conv at hmono => lhs; whnf); cases hmono; done))
       let startName : FnName := ⟨mkName stFinal.nextFnId⟩
       let startFn := makeStartFunction mainName
       let functions := (stFinal.functions.insert startName startFn).2
@@ -3116,7 +3374,27 @@ theorem monomorphize?_sound_full {T : Type} [Target T]
       let reachGlobals : List Nat := reach1.2.1
       obtain ⟨globalsMap0, hforGlob, hmono⟩ := except_bind_ok hmono
       obtain ⟨globalsMap, hforProm, hmono⟩ := except_bind_ok hmono
+      obtain ⟨stWarn, hforWarn, hmono⟩ := except_bind_ok hmono
+      have hwarnVts : stWarn.vtables = stFinal.vtables :=
+        list_forIn_except_inv stFinal.assigned.reverse stFinal stWarn _
+          (fun s => s.vtables = stFinal.vtables) rfl
+          (fun _ _ s hs step hstep => by
+            try dsimp only at hstep
+            split at hstep
+            · split at hstep
+              · have hs' := except_pure_ok_eq hstep; cases hs'; dsimp [addWarning]; split <;> exact hs
+              · have hs' := except_pure_ok_eq hstep; cases hs'; exact hs
+            · have hs' := except_pure_ok_eq hstep; cases hs'; exact hs)
+          hforWarn
       have hprog := except_pure_ok_eq hmono
+      have hprog' : ({
+        functions := functions
+        start := startName
+        globals := globalsMap
+        traits := buildTraitsMap bFresh
+        vtables := stWarn.vtables
+      } : Program) = prog := congrArg Prod.fst hprog
+      clear hprog
       -- 1. Derive CoversIds basePromId stFinal and MonoIdsFit stFinal
       have hcovInit : CoversIds basePromId stInit :=
         ⟨fun n hn => Or.inl ⟨(mainKey, mainName), List.mem_cons_self .., by
@@ -3139,16 +3417,16 @@ theorem monomorphize?_sound_full {T : Type} [Target T]
               have hs' := except_pure_ok_eq hs; cases hs'
               exact coversIds_worklist_step hcov hwl hinst rfl)
           hforWl
-      have hprogFnsEq : prog.functions = functions := by rw [← hprog]
-      have hprogVtsEq : prog.vtables = stFinal.vtables := by rw [← hprog]
-      have hprogGlobsEq : prog.globals = globalsMap := by rw [← hprog]
+      have hprogFnsEq : prog.functions = functions := by rw [← hprog']
+      have hprogVtsEq : prog.vtables = stFinal.vtables := by rw [← hprog']; exact hwarnVts
+      have hprogGlobsEq : prog.globals = globalsMap := by rw [← hprog']
       have hprom_in_prog : ∀ p ∈ stFinal.promotedGlobals, (prog.globals.get p.1).isSome = true := by
         rw [hprogGlobsEq]
         exact (promGlobals_forIn_isSome stFinal.promotedGlobals globalsMap0 globalsMap hforProm).2
       have hfitFinal : MonoIdsFit stFinal := {
         fn_lt := nextFnId_lt_of_coversIds hcovFinal hwlEmpty hprogFnsEq hfn_lt
         vt_lt := nextVtId_lt_of_coversIds hcovFinal (hprogVtsEq ▸ hvt_lt)
-        prom_lt := nextPromId_lt_of_coversIds hcovFinal hprom_in_prog (by simpa [basePromId] using hglob_lt)
+        prom_lt := nextPromId_lt_of_coversIds hcovFinal hprom_in_prog (by simpa [basePromId] using hglob_lt')
       }
       -- 2. LoopInv & RawSub stInit stFinal
       have hrawMono : ∀ i ∈ [0:fuel], ∀ b step, loopFn i b = .ok step →
@@ -3164,7 +3442,7 @@ theorem monomorphize?_sound_full {T : Type} [Target T]
           obtain ⟨⟨fn, st'⟩, hinst, hs⟩ := except_bind_ok hstep
           have hs' := except_pure_ok_eq hs; cases hs'
           have hrawPop : MonoState.RawSub b { b with worklist := rest } := { MonoState.RawSub.refl b with }
-          have hrawInst := instantiateFunction?_rawSub T bundle key { b with worklist := rest } st' fn hinst
+          have hrawInst := instantiateFunction?_rawSub T bFresh key { b with worklist := rest } st' fn hinst
           have hrawIns : MonoState.RawSub st' { st' with functions := (st'.functions.insert fname fn).2 } :=
             { MonoState.RawSub.refl st' with }
           exact MonoState.RawSub.trans hrawPop (MonoState.RawSub.trans hrawInst hrawIns)
@@ -3176,19 +3454,19 @@ theorem monomorphize?_sound_full {T : Type} [Target T]
           (fun i hi b step hstep => by
             have hr := hrawMono i (Std.Legacy.Range.mem_of_mem_range' hi) b step hstep
             cases step <;> exact hr) hforWl'
-      have hinvFinal : LoopInv T bundle basePromId stFinal :=
+      have hinvFinal : LoopInv T bFresh basePromId stFinal :=
         range_forIn_except_inv_fit [0:fuel] stInit stFinal loopFn
           MonoState.RawSub MonoState.RawSub.refl (fun _ _ _ => MonoState.RawSub.trans)
           MonoIdsFit (fun _ _ hsub hfit => MonoIdsFit.of_rawSub hsub hfit)
-          (LoopInv T bundle basePromId) (init_loopInv T bundle mainId)
+          (LoopInv T bFresh basePromId) (init_loopInv T bFresh mainId)
           (fun i hi b step hstep => by
             have hr := hrawMono i hi b step hstep
             cases step <;> exact hr)
           (fun _ _ st hinv step hstep => by
             dsimp only [loopFn] at hstep
             cases step with
-            | done b' => exact (worklist_loop_step_inv hOracle hinv hstep).2
-            | yield b' => exact (worklist_loop_step_inv hOracle hinv hstep).2)
+            | done b' => exact (worklist_loop_step_inv hOracleFresh hidsFresh.localIds_fit hinv hstep).2
+            | yield b' => exact (worklist_loop_step_inv hOracleFresh hidsFresh.localIds_fit hinv hstep).2)
           hfitFinal hforWl
       -- 3. Post-loop properties
       have hfun_pres : ∀ fnName fn, stFinal.functions.get fnName = some fn →
@@ -3199,9 +3477,9 @@ theorem monomorphize?_sound_full {T : Type} [Target T]
           fnName_mkName_ne hfitFinal.fn_lt (Nat.lt_trans hn hfitFinal.fn_lt) (by omega)
         rw [hprogFnsEq]
         exact (specMap_get_insert_ne stFinal.functions hne_fn startFn).trans hget
-      have hgm_wf := globalMap_forIn_wf bundle globalMap hforGm
-      have hgm_mem := globalMap_forIn_mem bundle globalMap hforGm
-      have hglob0 := globalsMap_forIn_get bundle globalMap hgm_wf hids reachGlobals SpecMap.empty globalsMap0 hforGlob
+      have hgm_wf := globalMap_forIn_wf bFresh globalMap hforGm
+      have hgm_mem := globalMap_forIn_mem bFresh globalMap hforGm
+      have hglob0 := globalsMap_forIn_get bFresh globalMap hgm_wf hidsFresh reachGlobals SpecMap.empty globalsMap0 hforGlob
       have hbfsReach : ReachBfsInv globalMap reach1 ∧ reach1.2.2 = [] := by
         have hr0_inv := reachSet_used_loop_bfs stFinal.usedGlobals ({}, [], []) reach0
           (fun _ h => by simp at h) (fun _ h => by cases h) List.nodup_nil rfl (fun _ h => by cases h) hforR0
@@ -3212,13 +3490,13 @@ theorem monomorphize?_sound_full {T : Type} [Target T]
           queue_le := by omega
           reloc_closed := fun gid hmem hnot => absurd (hr0_inv.2.2.2.2 gid hmem) hnot
         }
-        have hbfs := reachGlobals_bfs_closed (bundle.globals.size + stFinal.usedGlobals.length + 1)
+        have hbfs := reachGlobals_bfs_closed (bFresh.globals.size + stFinal.usedGlobals.length + 1)
           globalMap reach0 reach1 hinit_inv hforR1
         refine ⟨hbfs.1, ?_⟩
         rcases hbfs.2 with hnil | hge
         · exact hnil
         · exfalso
-          have hsub_gids : ∀ x ∈ reachGlobals, x ∈ bundle.globals.toList.map (·.id) := by
+          have hsub_gids : ∀ x ∈ reachGlobals, x ∈ bFresh.globals.toList.map (·.id) := by
             intro x hx
             obtain ⟨g, _, _, hg_mem, hg_id, _, _⟩ := hglob0.1 x hx
             exact hg_id ▸ List.mem_map_of_mem (f := PolyGlobalDecl.id) hg_mem
@@ -3230,7 +3508,7 @@ theorem monomorphize?_sound_full {T : Type} [Target T]
         have hgm0 := reachSet_used_loop stFinal.usedGlobals ({}, [], []) reach0
           (fun _ h => by simp at h) hforR0
         have hr0 : gid ∈ reach0.2.1 := hgm0.1 gid (hgm0.2.2 gid hgid)
-        exact reachGlobals_mono_loop3 (bundle.globals.size + stFinal.usedGlobals.length + 1)
+        exact reachGlobals_mono_loop3 (bFresh.globals.size + stFinal.usedGlobals.length + 1)
           globalMap reach0 reach1 hforR1 gid hr0
       let tbl : MonoTables := MonoTables.ofState stFinal reachGlobals
       have hembFinal : MonoTables.Embedded stFinal prog tbl := {
@@ -3280,14 +3558,14 @@ theorem monomorphize?_sound_full {T : Type} [Target T]
           EnvNoCycleStubs key.env → EnvDynKeysNorm key.env →
           tbl.fnOfKey key = some fname →
           ∃ pf fn s0 s1,
-            findFun? bundle key.funId = .ok pf ∧
+            findFun? bFresh key.funId = .ok pf ∧
             prog.functions.get fname = some fn ∧
-            MonoState.Wf T bundle s0 ∧
+            MonoState.Wf T bFresh s0 ∧
             PromGlobalsBounded basePromId s0 ∧
             MonoState.Sub s0 s1 ∧
             MonoIdsFit s1 ∧
             MonoTables.Embedded s1 prog tbl ∧
-            instantiatePolyFunction? T bundle pf key s0 = .ok (fn, s1) := by
+            instantiatePolyFunction? T bFresh pf key s0 = .ok (fn, s1) := by
         intro key fname hKeyCyc hKeyNorm hkey
         dsimp only [tbl, MonoTables.ofState] at hkey
         cases hfind : stFinal.assigned.reverse.find? (fun p => p.1 == key) with
@@ -3322,28 +3600,28 @@ theorem monomorphize?_sound_full {T : Type} [Target T]
         hstart := hstart
         hmain_assigned := hmain_ass
         hstart_fn := by
-          rw [← hprog]
+          rw [← hprog']
           exact specMap_get_insert_self stFinal.functions startName startFn
         hfns_defined := hfns_def
         hfun_inst := fun key fname hIn hCg hNr hKeyCyc hKeyNorm hkey => by
           obtain ⟨pf, fn, s0, s1, hpf, hprogGet, hs0wf, hsprom, _, hfit1, hemb1, hpoly⟩ :=
             hfun_lookup key fname hKeyCyc hKeyNorm hkey
           obtain ⟨hpf_mem, hpf_id⟩ := findFun?_mem hpf
-          have hfunIn : findFun? bundle pf.id = .ok pf := by rw [hpf_id]; exact hpf
+          have hfunIn : findFun? bFresh pf.id = .ok pf := by rw [hpf_id]; exact hpf
           have hkey_eq : key = { funId := pf.id, env := key.env } := by
             cases key; simp only at hpf_id hIn hCg hNr; simp [hpf_id, hIn, hCg, hNr]
-          have hpoly' : instantiatePolyFunction? T bundle pf { funId := pf.id, env := key.env } s0 = .ok (fn, s1) := by
+          have hpoly' : instantiatePolyFunction? T bFresh pf { funId := pf.id, env := key.env } s0 = .ok (fn, s1) := by
             simpa [← hkey_eq] using hpoly
           exact ⟨pf, fn, hpf, hprogGet,
             instantiatePolyFunction?_funInst hfunIn
-              (hids.locals_nodup pf hpf_mem) (hids.locals_lt pf hpf_mem)
-              (hids.blocks_nodup pf hpf_mem) (hids.blocks_lt pf hpf_mem)
-              hs0wf hfit1 hemb1 hfns_def hOracle hKeyCyc hKeyNorm hsprom hpoly'⟩
+              (hidsFresh.locals_nodup pf hpf_mem) (hidsFresh.locals_lt pf hpf_mem)
+              (hidsFresh.blocks_nodup pf hpf_mem) (hidsFresh.blocks_lt pf hpf_mem)
+              hs0wf hfit1 hemb1 hfns_def hOracleFresh hKeyCyc hKeyNorm hsprom hpoly'⟩
         hfun_inst_raw := fun key fname hKeyCyc hKeyNorm hkey => by
           obtain ⟨pf, fn, s0, s1, hpf, hprogGet, hs0wf, hsprom, hs01, hfit1, hemb1, hpoly⟩ :=
             hfun_lookup key fname hKeyCyc hKeyNorm hkey
           exact ⟨pf, fn, s0, s1, hpf, hprogGet, hs0wf, hsprom, hs01, hfit1, hemb1, hpoly⟩
-        htraits := by rw [← hprog]
+        htraits := by rw [← hprog']
         hglobals_used := fun gid gName hg => by
           dsimp [tbl, MonoTables.ofState] at hg
           split at hg
@@ -3356,12 +3634,12 @@ theorem monomorphize?_sound_full {T : Type} [Target T]
             refine promGlobals_insert_pres stFinal.promotedGlobals globalsMap0 globalsMap ⟨mkName gid⟩ mg hm0 ?_ hforProm
             intro p hp heq
             obtain ⟨pid, hlo, hhi, hp_eq⟩ := hinvFinal.prom_bd.2 p hp
-            have hgid_le : gid ≤ bundle.globals.toList.foldl (fun m g => max m g.id) 0 :=
-              hg_id ▸ (foldl_max_le bundle.globals.toList (·.id) 0).2 g hg_mem
-            have hbase_eq : basePromId = 1 + bundle.globals.toList.foldl (fun m g => max m g.id) 0 := by
+            have hgid_le : gid ≤ bFresh.globals.toList.foldl (fun m g => max m g.id) 0 :=
+              hg_id ▸ (foldl_max_le bFresh.globals.toList (·.id) 0).2 g hg_mem
+            have hbase_eq : basePromId = 1 + bFresh.globals.toList.foldl (fun m g => max m g.id) 0 := by
               simp [basePromId, ← Array.foldl_toList]
             have hne_pid : pid ≠ gid := by omega
-            have hlt_gid : gid < UInt32.size := hg_id ▸ hids.globals_lt g hg_mem
+            have hlt_gid : gid < UInt32.size := hg_id ▸ hidsFresh.globals_lt g hg_mem
             have hlt_pid : pid < UInt32.size := Nat.lt_trans hhi hfitFinal.prom_lt
             exact globalName_mkName_ne hlt_pid hlt_gid hne_pid (hp_eq.symm.trans heq)
           · cases hg
@@ -3377,7 +3655,7 @@ theorem monomorphize?_sound_full {T : Type} [Target T]
             | some g' =>
               obtain ⟨hg'_mem, hg'_id⟩ := hgm_wf gid g' hgm_gid
               have hg_eq : g' = g :=
-                list_nodup_map_eq_of_mem hids.globals_nodup hg'_mem hg_mem (hg'_id.trans hg_id.symm)
+                list_nodup_map_eq_of_mem hidsFresh.globals_nodup hg'_mem hg_mem (hg'_id.trans hg_id.symm)
               subst hg_eq
               have hseen := hbfsReach.1.reloc_closed gid hmem hnot_q g' hgm_gid rel hrel
               have htgt_mem : rel.globalId ∈ reachGlobals := hbfsReach.1.seen_to_reach rel.globalId hseen
@@ -3420,6 +3698,26 @@ theorem monomorphize?_sound_full {T : Type} [Target T]
             · rw [← hvn]; exact ⟨vt, hprogVtsEq ▸ hget⟩
       }⟩
 
+/-- Transfer `OracleValid` from `bundle` to `bundle.withFreshClosures` (definitional, since
+    `buildEntrySpec?` already evaluates under `bundle.withFreshClosures`). -/
+theorem OracleValid.withFreshClosures {T : Type} [Target T] {prog : Program} {bundle : PolyBundle}
+    (h : OracleValid T prog bundle) :
+    OracleValid T prog bundle.withFreshClosures :=
+  h
+
+/-- Specialization of `monomorphize?_sound_full` when `bundle` already has fresh closures. -/
+theorem monomorphize?_sound_full_of_fresh {T : Type} [Target T]
+    {bundle : PolyBundle} {fuel : Nat} {prog : Program}
+    (hf : bundle.withFreshClosures = bundle)
+    (hmono : monomorphize? T bundle fuel = .ok prog)
+    (hids : PolyBundle.IdsWf bundle)
+    (hOracle : OracleNoCycleStubs bundle)
+    (hfn_lt : prog.functions.entries.length < UInt32.size)
+    (hvt_lt : prog.vtables.entries.length < UInt32.size)
+    (hglob_lt : 1 + bundle.globals.foldl (fun m g => max m g.id) 0 + prog.globals.entries.length < UInt32.size) :
+    MonoBundleSound T bundle prog :=
+  hf ▸ monomorphize?_sound_full hmono hids hOracle hfn_lt hvt_lt hglob_lt
+
 /-- Transfer `OracleValid` from `traitsStubProgram bundle` to any program produced by `monomorphize?`. -/
 theorem OracleValid.of_monomorphize? {T : Type} [Target T]
     {bundle : PolyBundle} {fuel : Nat} {prog : Program}
@@ -3440,7 +3738,7 @@ theorem monomorphizeWithOracle?_sound_full {T : Type} [Target T]
     (hfn_lt : prog.functions.entries.length < UInt32.size)
     (hvt_lt : prog.vtables.entries.length < UInt32.size)
     (hglob_lt : 1 + bundle.globals.foldl (fun m g => max m g.id) 0 + prog.globals.entries.length < UInt32.size) :
-    MonoBundleSound T { bundle with oracle } prog :=
+    MonoBundleSound T { bundle with oracle }.withFreshClosures prog :=
   monomorphize?_sound_full (bundle := { bundle with oracle }) (fuel := 1000)
     hmono { hids with } hOracle hfn_lt hvt_lt hglob_lt
 
@@ -3454,7 +3752,7 @@ theorem OracleValid.of_monomorphizeWithOracle? {T : Type} [Target T]
 
 /-! ### Downstream Helper Corollaries for Wave 3 (`CallWP`) & Wave 4 (`Adequacy`) -/
 
-theorem MonoBundleSoundSpec.lookup_funInst {T : Type} [Target T]
+theorem MonoBundleSoundSpec.lookup_funInstFull {T : Type} [Target T]
     {bundle : PolyBundle} {prog : Program} {tbl : MonoTables} {mainId : Nat} {mainName : FnName}
     (hs : MonoBundleSoundSpec T bundle prog tbl mainId mainName)
     {key : MonoKey} {fname : FnName}
@@ -3463,19 +3761,62 @@ theorem MonoBundleSoundSpec.lookup_funInst {T : Type} [Target T]
     (hkey : tbl.fnOfKey key = some fname) :
     ∃ pf fn, findFun? bundle key.funId = .ok pf ∧
       prog.functions.get fname = some fn ∧
-      FunInst T bundle prog tbl pf key.env fn :=
+      FunInstFull T bundle prog tbl pf key.env fn :=
   hs.hfun_inst key fname hIn hCg hNr hKeyCyc hKeyNorm hkey
 
-theorem MonoBundleSoundSpec.main_funInst {T : Type} [Target T]
+theorem MonoBundleSoundSpec.main_funInstFull {T : Type} [Target T]
     {bundle : PolyBundle} {prog : Program} {tbl : MonoTables} {mainId : Nat} {mainName : FnName}
     (hs : MonoBundleSoundSpec T bundle prog tbl mainId mainName) :
     ∃ pf fn, findFun? bundle mainId = .ok pf ∧
       prog.functions.get mainName = some fn ∧
-      FunInst T bundle prog tbl pf { tyArgs := [], constArgs := [], traitArgs := [] } fn :=
+      FunInstFull T bundle prog tbl pf { tyArgs := [], constArgs := [], traitArgs := [] } fn :=
   hs.hfun_inst { funId := mainId, env := { tyArgs := [], constArgs := [], traitArgs := [] } }
     mainName rfl rfl rfl EnvNoCycleStubs.empty EnvDynKeysNorm.empty hs.hmain_assigned
 
-theorem MonoBundleSound.lookup_funInst {T : Type} [Target T]
+theorem MonoBundleSoundSpec.lookup_funInst {T : Type} [Target T]
+    {bundle : PolyBundle} {prog : Program} {tbl : MonoTables} {mainId : Nat} {mainName : FnName}
+    (hs : MonoBundleSoundSpec T bundle prog tbl mainId mainName)
+    {key : MonoKey} {fname : FnName}
+    (hIn : key.inStaticInit = false) (hCg : key.cyclicGids = []) (hNr : key.cyclicNoRetagArgs = [])
+    (hKeyCyc : EnvNoCycleStubs key.env) (hKeyNorm : EnvDynKeysNorm key.env)
+    (hkey : tbl.fnOfKey key = some fname)
+    (hpure : ∀ pf, findFun? bundle key.funId = .ok pf →
+      pf.promotedLocals ≠ [] ∨ pf.constInitKind ≠ .None ∨ pf.specialOp?.isSome ∨ pf.isPureStandard = true) :
+    ∃ pf fn, findFun? bundle key.funId = .ok pf ∧
+      prog.functions.get fname = some fn ∧
+      FunInst T bundle prog tbl pf key.env fn := by
+  obtain ⟨pf, fn, hpf, hget, hf⟩ := hs.hfun_inst key fname hIn hCg hNr hKeyCyc hKeyNorm hkey
+  exact ⟨pf, fn, hpf, hget, hf.toFunInst (hpure pf hpf)⟩
+
+theorem MonoBundleSoundSpec.lookup_standardFunInst {T : Type} [Target T]
+    {bundle : PolyBundle} {prog : Program} {tbl : MonoTables} {mainId : Nat} {mainName : FnName}
+    (hs : MonoBundleSoundSpec T bundle prog tbl mainId mainName)
+    {key : MonoKey} {fname : FnName}
+    (hIn : key.inStaticInit = false) (hCg : key.cyclicGids = []) (hNr : key.cyclicNoRetagArgs = [])
+    (hKeyCyc : EnvNoCycleStubs key.env) (hKeyNorm : EnvDynKeysNorm key.env)
+    (hkey : tbl.fnOfKey key = some fname)
+    (hsop : ∀ pf, findFun? bundle key.funId = .ok pf → pf.specialOp? = none)
+    (hprom : ∀ pf, findFun? bundle key.funId = .ok pf → pf.promotedLocals = [])
+    (hcik : ∀ pf, findFun? bundle key.funId = .ok pf → pf.constInitKind = .None)
+    (hpure : ∀ pf, findFun? bundle key.funId = .ok pf → pf.isPureStandard = true) :
+    ∃ pf fn, findFun? bundle key.funId = .ok pf ∧
+      prog.functions.get fname = some fn ∧
+      StandardFunInst T bundle prog tbl pf key.env fn := by
+  obtain ⟨pf, fn, hpf, hget, hf⟩ := hs.hfun_inst key fname hIn hCg hNr hKeyCyc hKeyNorm hkey
+  exact ⟨pf, fn, hpf, hget, hf.asStandard (hsop pf hpf) (hprom pf hpf) (hcik pf hpf) (hpure pf hpf)⟩
+
+theorem MonoBundleSoundSpec.main_funInst {T : Type} [Target T]
+    {bundle : PolyBundle} {prog : Program} {tbl : MonoTables} {mainId : Nat} {mainName : FnName}
+    (hs : MonoBundleSoundSpec T bundle prog tbl mainId mainName)
+    (hpure : ∀ pf, findFun? bundle mainId = .ok pf →
+      pf.promotedLocals ≠ [] ∨ pf.constInitKind ≠ .None ∨ pf.specialOp?.isSome ∨ pf.isPureStandard = true) :
+    ∃ pf fn, findFun? bundle mainId = .ok pf ∧
+      prog.functions.get mainName = some fn ∧
+      FunInst T bundle prog tbl pf { tyArgs := [], constArgs := [], traitArgs := [] } fn := by
+  obtain ⟨pf, fn, hpf, hget, hf⟩ := hs.main_funInstFull
+  exact ⟨pf, fn, hpf, hget, hf.toFunInst (hpure pf hpf)⟩
+
+theorem MonoBundleSound.lookup_funInstFull {T : Type} [Target T]
     {bundle : PolyBundle} {prog : Program} (hs : MonoBundleSound T bundle prog)
     {tbl : MonoTables} {mainId : Nat} {mainName : FnName}
     (hspec : MonoBundleSoundSpec T bundle prog tbl mainId mainName)
@@ -3485,12 +3826,43 @@ theorem MonoBundleSound.lookup_funInst {T : Type} [Target T]
     (hkey : tbl.fnOfKey key = some fname) :
     ∃ pf fn, findFun? bundle key.funId = .ok pf ∧
       prog.functions.get fname = some fn ∧
+      FunInstFull T bundle prog tbl pf key.env fn :=
+  let _ := hs
+  hspec.lookup_funInstFull hIn hCg hNr hKeyCyc hKeyNorm hkey
+
+theorem MonoBundleSound.main_funInstFull {T : Type} [Target T]
+    {bundle : PolyBundle} {prog : Program} (hs : MonoBundleSound T bundle prog) :
+    ∃ tbl mainId mainName pf fn,
+      bundle.startFn = some mainId ∧
+      tbl.fnOfKey { funId := mainId, env := { tyArgs := [], constArgs := [], traitArgs := [] } } = some mainName ∧
+      prog.functions.get prog.start = some (makeStartFunction mainName) ∧
+      findFun? bundle mainId = .ok pf ∧
+      prog.functions.get mainName = some fn ∧
+      FunInstFull T bundle prog tbl pf { tyArgs := [], constArgs := [], traitArgs := [] } fn := by
+  rcases hs with ⟨tbl, mainId, mainName, hspec⟩
+  obtain ⟨pf, fn, hpf, hget, hinst⟩ := hspec.main_funInstFull
+  exact ⟨tbl, mainId, mainName, pf, fn, hspec.hstart, hspec.hmain_assigned, hspec.hstart_fn, hpf, hget, hinst⟩
+
+theorem MonoBundleSound.lookup_funInst {T : Type} [Target T]
+    {bundle : PolyBundle} {prog : Program} (hs : MonoBundleSound T bundle prog)
+    {tbl : MonoTables} {mainId : Nat} {mainName : FnName}
+    (hspec : MonoBundleSoundSpec T bundle prog tbl mainId mainName)
+    {key : MonoKey} {fname : FnName}
+    (hIn : key.inStaticInit = false) (hCg : key.cyclicGids = []) (hNr : key.cyclicNoRetagArgs = [])
+    (hKeyCyc : EnvNoCycleStubs key.env) (hKeyNorm : EnvDynKeysNorm key.env)
+    (hkey : tbl.fnOfKey key = some fname)
+    (hpure : ∀ pf, findFun? bundle key.funId = .ok pf →
+      pf.promotedLocals ≠ [] ∨ pf.constInitKind ≠ .None ∨ pf.specialOp?.isSome ∨ pf.isPureStandard = true) :
+    ∃ pf fn, findFun? bundle key.funId = .ok pf ∧
+      prog.functions.get fname = some fn ∧
       FunInst T bundle prog tbl pf key.env fn :=
   let _ := hs
-  hspec.lookup_funInst hIn hCg hNr hKeyCyc hKeyNorm hkey
+  hspec.lookup_funInst hIn hCg hNr hKeyCyc hKeyNorm hkey hpure
 
 theorem MonoBundleSound.main_funInst {T : Type} [Target T]
-    {bundle : PolyBundle} {prog : Program} (hs : MonoBundleSound T bundle prog) :
+    {bundle : PolyBundle} {prog : Program} (hs : MonoBundleSound T bundle prog)
+    (hpure : ∀ pf, ∀ mainId, bundle.startFn = some mainId → findFun? bundle mainId = .ok pf →
+      pf.promotedLocals ≠ [] ∨ pf.constInitKind ≠ .None ∨ pf.specialOp?.isSome ∨ pf.isPureStandard = true) :
     ∃ tbl mainId mainName pf fn,
       bundle.startFn = some mainId ∧
       tbl.fnOfKey { funId := mainId, env := { tyArgs := [], constArgs := [], traitArgs := [] } } = some mainName ∧
@@ -3499,7 +3871,7 @@ theorem MonoBundleSound.main_funInst {T : Type} [Target T]
       prog.functions.get mainName = some fn ∧
       FunInst T bundle prog tbl pf { tyArgs := [], constArgs := [], traitArgs := [] } fn := by
   rcases hs with ⟨tbl, mainId, mainName, hspec⟩
-  obtain ⟨pf, fn, hpf, hget, hinst⟩ := hspec.main_funInst
+  obtain ⟨pf, fn, hpf, hget, hinst⟩ := hspec.main_funInst (fun pf' hpf' => hpure pf' mainId hspec.hstart hpf')
   exact ⟨tbl, mainId, mainName, pf, fn, hspec.hstart, hspec.hmain_assigned, hspec.hstart_fn, hpf, hget, hinst⟩
 
 end WorklistAndComplete

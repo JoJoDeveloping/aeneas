@@ -38,10 +38,10 @@ mutual
     | unwindResumeStmt
     | unwindTerminateStmt
     | panicStmt
-    | assertStmt (okTgt abortBb nextOut : Nat) (hasOkWrap : Bool)
+    | assertStmt (abortBb nextOut : Nat)
     | loopStmt (headerBb : Nat) (afterBb? : Option Nat) (bodyCert : AstBlockCert)
-    | switchStmt (cases : List (Nat × Option Nat × AstBlockCert))
-        (fallback : Nat × Option Nat × AstBlockCert) (joinBb? : Option Nat)
+    | switchStmt (cases : List (Nat × AstBlockCert))
+        (fallback : Nat × AstBlockCert) (joinBb? : Option Nat)
     | callStmt (nextW nextOut : Nat) (uwW? uwOut? : Option Nat)
         (isPackedDest : Bool) (uwCert? : Option AstBlockCert)
     | dropConditional (nextOut : Nat)
@@ -69,53 +69,6 @@ structure AstFunCert where
   bodyCert : AstBlockCert
   fuel : Nat := 1024
   deriving Repr, Inhabited
-
-/-- Specification of a switch target `tgtBb`: either `tgtBb = branchEntry` directly, or `tgtBb` is
-    a synth-temp `StorageDead`-only wrapper block of kind `expectedKind` jumping `.Goto branchEntry`. -/
-inductive AstSwitchTarget (blocks : PolyBlockMap) (userLocals : List Nat) (expectedKind : BbKind) :
-    Nat → Nat → Option Nat → Prop where
-  | direct (branchEntry : Nat) :
-      AstSwitchTarget blocks userLocals expectedKind branchEntry branchEntry none
-  | wrapped (branchEntry wrapBb : Nat) (deadStmts : List PolyStatement) :
-      allTempStorageDeads userLocals deadStmts = true →
-      lookupBlock? blocks wrapBb =
-        some { statements := deadStmts, terminator := .Goto branchEntry, kind := expectedKind } →
-      AstSwitchTarget blocks userLocals expectedKind wrapBb branchEntry (some wrapBb)
-
-def checkAstSwitchTarget (blocks : PolyBlockMap) (userLocals : List Nat) (expectedKind : BbKind)
-    (tgtBb branchEntry : Nat) : Option Nat → Bool
-  | none => tgtBb == branchEntry
-  | some wrapBb =>
-    tgtBb == wrapBb &&
-    match lookupBlock? blocks wrapBb with
-    | some { statements := ds, terminator := .Goto br, kind } =>
-      (kind == expectedKind) && allTempStorageDeads userLocals ds && br == branchEntry
-    | _ => false
-
-theorem checkAstSwitchTarget_sound {blocks : PolyBlockMap} {userLocals : List Nat}
-    {expectedKind : BbKind} {tgtBb branchEntry : Nat} {wrap? : Option Nat}
-    (h : checkAstSwitchTarget blocks userLocals expectedKind tgtBb branchEntry wrap? = true) :
-    AstSwitchTarget blocks userLocals expectedKind tgtBb branchEntry wrap? := by
-  cases wrap? with
-  | none =>
-    simp only [checkAstSwitchTarget, beq_iff_eq] at h
-    subst h
-    exact .direct tgtBb
-  | some wrapBb =>
-    simp only [checkAstSwitchTarget, Bool.and_eq_true, beq_iff_eq] at h
-    rcases h with ⟨rfl, hblk_match⟩
-    cases hblk : lookupBlock? blocks tgtBb with
-    | none => rw [hblk] at hblk_match; simp at hblk_match
-    | some blk =>
-      rw [hblk] at hblk_match
-      rcases blk with ⟨ds, term, kind⟩
-      cases term <;> simp only [Bool.and_eq_true, beq_iff_eq] at hblk_match
-      case Goto br =>
-        rcases hblk_match with ⟨⟨hk, hds⟩, rfl⟩
-        have hkeq : kind = expectedKind := by cases kind <;> cases expectedKind <;> first | rfl | cases hk
-        subst hkeq
-        exact .wrapped _ tgtBb ds hds hblk
-      all_goals cases hblk_match
 
 /-- Exact statement-prefix judgment for `Box` ADT aggregate operand temporaries (`Lower.lean:3983-3998`). -/
 inductive AstBoxAdtOpsLower (krate : MiniRust.LLBC.Crate) (ptrSize : Nat)
@@ -160,12 +113,12 @@ def checkCallIndirectAbi (argCount : Nat)
       | .Local lid => lid > argCount
       | _ => false
     match place.ty with
-    | .FnPtr abi _ isVar =>
+    | .FnPtr abi _ isVar _ _ _ _ =>
       !isVar && lowerAbiToCallingConv? abi allowRc == some cc
     | _ => cc == .Rust
   | .Const c =>
     match c.ty with
-    | .FnPtr abi _ isVar =>
+    | .FnPtr abi _ isVar _ _ _ _ =>
       !isVar && lowerAbiToCallingConv? abi false == some cc
     | _ => cc == .Rust
   | .Regular _ => false
@@ -197,17 +150,17 @@ mutual
         lookupBlock? pf.blocks curBb = some { statements := fullSs, terminator := .Goto retBb, kind := .Regular } →
         stmtIdx ≤ fullSs.length → fullSs.drop stmtIdx = [] → exits.ret = some retBb →
         AstStmtsLower krate ptrSize bundle pf argCount userLocals allowEmpty false true .Regular disabledBrks curBb stmtIdx exits []
-    | nilResumeUnwind (allowEmpty canReturn : Bool) (disabledBrks : List Nat) (curBb stmtIdx : Nat) (fullSs : List PolyStatement) (exits : PolyStructuredExits) :
+    | nilResumeUnwind (allowEmpty : Bool) (disabledBrks : List Nat) (curBb stmtIdx : Nat) (fullSs : List PolyStatement) (exits : PolyStructuredExits) :
         exits.normal = none →
         lookupBlock? pf.blocks curBb = some { statements := fullSs, terminator := .ResumeUnwind, kind := .Cleanup } →
         stmtIdx ≤ fullSs.length → fullSs.drop stmtIdx = [] →
-        AstStmtsLower krate ptrSize bundle pf argCount userLocals allowEmpty true canReturn .Cleanup disabledBrks curBb stmtIdx exits []
-    | nilAbort (allowEmpty canReturn : Bool) (expectedKind : BbKind) (disabledBrks : List Nat) (curBb stmtIdx : Nat)
-        (fullSs : List PolyStatement) (retPlace : PolyPlaceExpr) (exits : PolyStructuredExits) :
+        AstStmtsLower krate ptrSize bundle pf argCount userLocals allowEmpty true true .Cleanup disabledBrks curBb stmtIdx exits []
+    | nilAbort (allowEmpty : Bool) (expectedKind : BbKind) (disabledBrks : List Nat) (curBb stmtIdx : Nat)
+        (fullSs : List PolyStatement) (exits : PolyStructuredExits) :
         exits.normal = none → expectedKind ≠ .Cleanup →
-        lookupBlock? pf.blocks curBb = some { statements := fullSs, terminator := .Intrinsic .Abort [] retPlace none, kind := expectedKind } →
+        lookupBlock? pf.blocks curBb = some { statements := fullSs, terminator := .Intrinsic .Abort [] (.Local 0) none, kind := expectedKind } →
         stmtIdx ≤ fullSs.length → fullSs.drop stmtIdx = [] →
-        AstStmtsLower krate ptrSize bundle pf argCount userLocals allowEmpty true canReturn expectedKind disabledBrks curBb stmtIdx exits []
+        AstStmtsLower krate ptrSize bundle pf argCount userLocals allowEmpty true true expectedKind disabledBrks curBb stmtIdx exits []
     | nop (allowEmpty inCleanup canReturn : Bool) (expectedKind : BbKind) (disabledBrks : List Nat) (curBb stmtIdx : Nat)
         (exits : PolyStructuredExits) (rest : List MiniRust.LLBC.Statement) :
         AstStmtsLower krate ptrSize bundle pf argCount userLocals allowEmpty inCleanup canReturn expectedKind disabledBrks curBb stmtIdx exits rest →
@@ -220,6 +173,7 @@ mutual
     | storageLiveEmit (allowEmpty inCleanup canReturn : Bool) (expectedKind : BbKind) (disabledBrks : List Nat)
         (curBb stmtIdx loc : Nat) (exits : PolyStructuredExits) (rest : List MiniRust.LLBC.Statement) :
         (loc == 0 || loc ≤ argCount) = false →
+        loc ∈ userLocals →
         polyBlockStmtAtKind? pf.blocks curBb stmtIdx expectedKind = some (.StorageLive loc) →
         AstStmtsLower krate ptrSize bundle pf argCount userLocals allowEmpty inCleanup canReturn expectedKind disabledBrks curBb (stmtIdx + 1) exits rest →
         AstStmtsLower krate ptrSize bundle pf argCount userLocals allowEmpty inCleanup canReturn expectedKind disabledBrks curBb stmtIdx exits (.StorageLive loc :: rest)
@@ -231,6 +185,7 @@ mutual
     | storageDeadEmit (allowEmpty inCleanup canReturn : Bool) (expectedKind : BbKind) (disabledBrks : List Nat)
         (curBb stmtIdx loc : Nat) (exits : PolyStructuredExits) (rest : List MiniRust.LLBC.Statement) :
         (loc == 0 || loc ≤ argCount) = false →
+        loc ∈ userLocals →
         polyBlockStmtAtKind? pf.blocks curBb stmtIdx expectedKind = some (.StorageDead loc) →
         AstStmtsLower krate ptrSize bundle pf argCount userLocals allowEmpty inCleanup canReturn expectedKind disabledBrks curBb (stmtIdx + 1) exits rest →
         AstStmtsLower krate ptrSize bundle pf argCount userLocals allowEmpty inCleanup canReturn expectedKind disabledBrks curBb stmtIdx exits (.StorageDead loc :: rest)
@@ -289,8 +244,9 @@ mutual
         (fullSs : List PolyStatement) (term : PolyTerminator) (exits : PolyStructuredExits) (rest : List MiniRust.LLBC.Statement) :
         lookupBlock? pf.blocks curBb = some { statements := fullSs, terminator := term, kind := expectedKind } →
         stmtIdx ≤ fullSs.length → fullSs.drop stmtIdx = [] →
-        ((expectedKind = .Regular ∧ term = .Return) ∨ (expectedKind ≠ .Regular ∧ ∃ rp, term = .Intrinsic .Abort [] rp none) ∨
-         (∃ retBb, term = .Goto retBb ∧ exits.ret = some retBb)) →
+        ((expectedKind = .Regular ∧ term = .Return) ∨
+         (expectedKind ≠ .Regular ∧ term = .Intrinsic .Abort [] (.Local 0) none) ∨
+         (expectedKind = .Regular ∧ ∃ retBb, term = .Goto retBb ∧ exits.ret = some retBb)) →
         AstStmtsLower krate ptrSize bundle pf argCount userLocals allowEmpty inCleanup canReturn expectedKind disabledBrks curBb stmtIdx exits (.Return :: rest)
     | breakStmt (allowEmpty inCleanup canReturn : Bool) (expectedKind : BbKind) (disabledBrks : List Nat) (curBb stmtIdx depth target : Nat)
         (fullSs : List PolyStatement) (exits : PolyStructuredExits) (rest : List MiniRust.LLBC.Statement) :
@@ -313,30 +269,29 @@ mutual
         (fullSs : List PolyStatement) (term : PolyTerminator) (exits : PolyStructuredExits) (rest : List MiniRust.LLBC.Statement) :
         lookupBlock? pf.blocks curBb = some { statements := fullSs, terminator := term, kind := expectedKind } →
         stmtIdx ≤ fullSs.length → fullSs.drop stmtIdx = [] →
-        ((expectedKind = .Cleanup ∧ term = .ResumeUnwind) ∨ (expectedKind ≠ .Cleanup ∧ ∃ rp, term = .Intrinsic .Abort [] rp none)) →
+        ((expectedKind = .Cleanup ∧ term = .ResumeUnwind) ∨
+         (expectedKind ≠ .Cleanup ∧ term = .Intrinsic .Abort [] (.Local 0) none)) →
         AstStmtsLower krate ptrSize bundle pf argCount userLocals allowEmpty inCleanup canReturn expectedKind disabledBrks curBb stmtIdx exits (.UnwindResume :: rest)
     | unwindTerminateStmt (allowEmpty inCleanup canReturn : Bool) (expectedKind : BbKind) (disabledBrks : List Nat) (curBb stmtIdx : Nat)
-        (funId : MiniRust.LLBC.FunDeclId) (fullSs : List PolyStatement) (retPlace : PolyPlaceExpr)
+        (funId : MiniRust.LLBC.FunDeclId) (fullSs : List PolyStatement)
         (exits : PolyStructuredExits) (rest : List MiniRust.LLBC.Statement) :
-        lookupBlock? pf.blocks curBb = some { statements := fullSs, terminator := .Intrinsic .Abort [] retPlace none, kind := expectedKind } →
+        lookupBlock? pf.blocks curBb = some { statements := fullSs, terminator := .Intrinsic .Abort [] (.Local 0) none, kind := expectedKind } →
         stmtIdx ≤ fullSs.length → fullSs.drop stmtIdx = [] →
         AstStmtsLower krate ptrSize bundle pf argCount userLocals allowEmpty inCleanup canReturn expectedKind disabledBrks curBb stmtIdx exits (.UnwindTerminate funId :: rest)
     | panicStmt (allowEmpty inCleanup canReturn : Bool) (expectedKind : BbKind) (disabledBrks : List Nat) (curBb stmtIdx : Nat)
-        (call : MiniRust.LLBC.Call) (onUnwind : MiniRust.LLBC.Block) (fullSs : List PolyStatement) (retPlace : PolyPlaceExpr)
+        (call : MiniRust.LLBC.Call) (onUnwind : MiniRust.LLBC.Block) (fullSs : List PolyStatement)
         (exits : PolyStructuredExits) (rest : List MiniRust.LLBC.Statement) :
-        lookupBlock? pf.blocks curBb = some { statements := fullSs, terminator := .Intrinsic .Abort [] retPlace none, kind := expectedKind } →
+        lookupBlock? pf.blocks curBb = some { statements := fullSs, terminator := .Intrinsic .Abort [] (.Local 0) none, kind := expectedKind } →
         stmtIdx ≤ fullSs.length → fullSs.drop stmtIdx = [] →
         AstStmtsLower krate ptrSize bundle pf argCount userLocals allowEmpty inCleanup canReturn expectedKind disabledBrks curBb stmtIdx exits (.Panic call onUnwind :: rest)
     | assertStmt (allowEmpty inCleanup canReturn : Bool) (expectedKind : BbKind) (disabledBrks : List Nat) (curBb stmtIdx : Nat)
-        (okTgt abortBb nextOut : Nat) (hasOkWrap : Bool) (data : MiniRust.LLBC.AssertData) (onUnwind : MiniRust.LLBC.Block)
-        (fullSs failSs : List PolyStatement) (u8Id : PolyTyId) (mCond : PolyValueExpr) (exits : PolyStructuredExits) (rest : List MiniRust.LLBC.Statement) :
-        lookupBlock? pf.blocks curBb = some { statements := fullSs, terminator := .Switch (.UnOp (.Cast (.Transmute u8Id)) mCond) [(if data.expected then 1 else 0, okTgt)] abortBb, kind := expectedKind } →
+        (abortBb nextOut : Nat) (data : MiniRust.LLBC.AssertData) (onUnwind : MiniRust.LLBC.Block)
+        (fullSs : List PolyStatement) (u8Id : PolyTyId) (mCond : PolyValueExpr) (exits : PolyStructuredExits) (rest : List MiniRust.LLBC.Statement) :
+        lookupBlock? pf.blocks curBb = some { statements := fullSs, terminator := .Switch (.UnOp (.Cast (.Transmute u8Id)) mCond) [(if data.expected then 1 else 0, nextOut)] abortBb, kind := expectedKind } →
         stmtIdx ≤ fullSs.length → fullSs.drop stmtIdx = [] →
-        OperandLowers krate ptrSize bundle data.cond mCond → bundle.polyTypes[u8Id]? = some (.Int u8IntTy) →
-        allTempStorageDeads userLocals failSs = true →
-        lookupBlock? pf.blocks abortBb = some { statements := failSs, terminator := if data.onFailureIsUb then .Unreachable else .Intrinsic .Abort [] (.Local 0) none, kind := expectedKind } →
-        ((hasOkWrap = false ∧ okTgt = nextOut) ∨
-         (hasOkWrap = true ∧ ∃ wSs, allTempStorageDeads userLocals wSs = true ∧ lookupBlock? pf.blocks okTgt = some { statements := wSs, terminator := .Goto nextOut, kind := expectedKind })) →
+        operandTy data.cond = .Scalar .Bool →
+        OperandLowers krate ptrSize bundle data.cond mCond → bundle.polyTypes[u8Id]? = some (.Int astU8IntTy) →
+        lookupBlock? pf.blocks abortBb = some { statements := [], terminator := if data.onFailureIsUb then .Unreachable else .Intrinsic .Abort [] (.Local 0) none, kind := expectedKind } →
         AstStmtsLower krate ptrSize bundle pf argCount userLocals true inCleanup canReturn expectedKind disabledBrks nextOut 0 exits rest →
         AstStmtsLower krate ptrSize bundle pf argCount userLocals allowEmpty inCleanup canReturn expectedKind disabledBrks curBb stmtIdx exits (.Assert data onUnwind :: rest)
     | loopStmtCont (allowEmpty inCleanup canReturn : Bool) (expectedKind : BbKind) (disabledBrks : List Nat) (curBb stmtIdx : Nat)
@@ -373,39 +328,42 @@ mutual
         AstStmtsLower krate ptrSize bundle pf argCount userLocals allowEmpty inCleanup canReturn expectedKind disabledBrks curBb stmtIdx exits (.Switch data branches :: rest)
     | dropConditional (allowEmpty inCleanup canReturn : Bool) (expectedKind : BbKind) (disabledBrks : List Nat) (curBb stmtIdx : Nat)
         (nextOut : Nat) (place : MiniRust.LLBC.Place) (fnPtr : MiniRust.LLBC.FnPtr) (onUnwind : MiniRust.LLBC.Block)
-        (fullSs deads : List PolyStatement) (mPlace : PolyPlaceExpr) (exits : PolyStructuredExits) (rest : List MiniRust.LLBC.Statement) :
-        isNoopDestructFnPtr fnPtr = true → PlaceLowers krate ptrSize bundle place mPlace → allTempStorageDeads userLocals deads = true →
+        (fullSs : List PolyStatement) (mPlace : PolyPlaceExpr) (exits : PolyStructuredExits) (rest : List MiniRust.LLBC.Statement) :
+        isNoopDestructFnPtr fnPtr = true → PlaceLowers krate ptrSize bundle place mPlace →
         lookupBlock? pf.blocks curBb = some { statements := fullSs, terminator := .Goto nextOut, kind := expectedKind } →
-        stmtIdx ≤ fullSs.length → fullSs.drop stmtIdx = .PlaceMention mPlace :: deads →
+        stmtIdx ≤ fullSs.length → fullSs.drop stmtIdx = [.PlaceMention mPlace] →
         AstStmtsLower krate ptrSize bundle pf argCount userLocals true inCleanup canReturn expectedKind disabledBrks nextOut 0 exits rest →
         AstStmtsLower krate ptrSize bundle pf argCount userLocals allowEmpty inCleanup canReturn expectedKind disabledBrks curBb stmtIdx exits (.Drop place fnPtr .Conditional onUnwind :: rest)
     | callStmt (allowEmpty inCleanup canReturn : Bool) (expectedKind : BbKind) (disabledBrks : List Nat) (curBb stmtIdx : Nat)
-        (nextW nextOut : Nat) (uwTgt? : Option Nat) (isPackedDest : Bool) (call : MiniRust.LLBC.Call) (dest : MiniRust.LLBC.Place)
-        (onUnwind : MiniRust.LLBC.Block) (fullSs nextStmts deads : List PolyStatement) (term : PolyTerminator)
+        (nextW nextOut : Nat) (uwTgt? : Option Nat) (isPackedDest : Bool) (retTmp? : Option Nat)
+        (call : MiniRust.LLBC.Call) (dest : MiniRust.LLBC.Place)
+        (onUnwind : MiniRust.LLBC.Block) (fullSs nextStmts : List PolyStatement) (term : PolyTerminator)
         (mDest callDest : PolyPlaceExpr) (exits : PolyStructuredExits) (rest : List MiniRust.LLBC.Statement) :
         lookupBlock? pf.blocks curBb = some { statements := fullSs, terminator := term, kind := expectedKind } →
-        stmtIdx ≤ fullSs.length → fullSs.drop stmtIdx = [] → PlaceLowers krate ptrSize bundle dest mDest →
+        stmtIdx ≤ fullSs.length → PlaceLowers krate ptrSize bundle dest mDest →
+        isPackedDest = (placePackedMinAlignAny? krate dest).isSome →
         ((∃ callee cc cargs fp, term = .Call callee cc cargs callDest (some nextW) uwTgt? ∧ call.func = .Regular fp ∧
             FnPtrLowers krate ptrSize bundle fp callee ∧ checkCallRegularAbi krate fp cc = true ∧ CallArgsLowers krate ptrSize bundle call.args cargs) ∨
          (∃ fnVal cc cargs, term = .CallIndirect fnVal cc cargs callDest (some nextW) uwTgt? ∧
             ((∃ p mp, call.func = .Move p ∧ PlaceLowers krate ptrSize bundle p mp ∧ fnVal = .Load mp) ∨
              (∃ c, call.func = .Const c ∧ OperandLowers krate ptrSize bundle (.Const c) fnVal)) ∧
             checkCallIndirectAbi argCount call.func cc = true ∧ CallArgsLowers krate ptrSize bundle call.args cargs)) →
-        allTempStorageDeads userLocals deads = true →
-        ((isPackedDest = false ∧ callDest = mDest ∧ nextStmts = .Validate mDest false :: deads) ∨
-         (isPackedDest = true ∧ ∃ retTmp ptyId, retTmp ∉ userLocals ∧ lookupLocal? pf.locals retTmp = some ptyId ∧
-            TyLowers krate ptrSize bundle dest.ty ptyId ∧ callDest = .Local retTmp ∧
-            nextStmts = .Validate (.Local retTmp) false :: .Assign mDest (.Load (.Local retTmp)) :: .StorageDead retTmp :: deads)) →
+        ((isPackedDest = false ∧ retTmp? = none ∧ fullSs.drop stmtIdx = [] ∧ callDest = mDest ∧
+            nextStmts = [.Validate mDest false]) ∨
+         (isPackedDest = true ∧ ∃ retTmp ptyId, retTmp? = some retTmp ∧ retTmp ∉ userLocals ∧
+            lookupLocal? pf.locals retTmp = some ptyId ∧ TyLowers krate ptrSize bundle dest.ty ptyId ∧
+            fullSs.drop stmtIdx = [.StorageLive retTmp] ∧ callDest = .Local retTmp ∧
+            nextStmts = [.Validate (.Local retTmp) false, .Assign mDest (.Load (.Local retTmp)), .StorageDead retTmp])) →
         lookupBlock? pf.blocks nextW = some { statements := nextStmts, terminator := .Goto nextOut, kind := expectedKind } →
-        AstUnwindLower krate ptrSize bundle pf argCount userLocals expectedKind disabledBrks exits uwTgt? onUnwind →
+        AstUnwindLower krate ptrSize bundle pf argCount userLocals expectedKind disabledBrks exits retTmp? uwTgt? onUnwind →
         AstStmtsLower krate ptrSize bundle pf argCount userLocals true inCleanup canReturn expectedKind disabledBrks nextOut 0 exits rest →
         AstStmtsLower krate ptrSize bundle pf argCount userLocals allowEmpty inCleanup canReturn expectedKind disabledBrks curBb stmtIdx exits (.Call call dest onUnwind :: rest)
     | dropPrecise (allowEmpty inCleanup canReturn : Bool) (expectedKind : BbKind) (disabledBrks : List Nat) (curBb stmtIdx : Nat)
         (nextOut : Nat) (uwOpt : Option Nat) (place : MiniRust.LLBC.Place) (fnPtr : MiniRust.LLBC.FnPtr)
         (onUnwind : MiniRust.LLBC.Block) (fullSs : List PolyStatement) (mPlace : PolyPlaceExpr) (pt : PolyTyId)
         (callee : PolyCallee) (packAlign? : Option Nat) (packedSub? : Option (PolyPlaceExpr × Nat × Nat))
-        (placeDeads : List Nat) (exits : PolyStructuredExits) (rest : List MiniRust.LLBC.Statement) :
-        lookupBlock? pf.blocks curBb = some { statements := fullSs, terminator := .Drop mPlace pt callee nextOut uwOpt packAlign? packedSub? placeDeads, kind := expectedKind } →
+        (exits : PolyStructuredExits) (rest : List MiniRust.LLBC.Statement) :
+        lookupBlock? pf.blocks curBb = some { statements := fullSs, terminator := .Drop mPlace pt callee nextOut uwOpt packAlign? packedSub? [], kind := expectedKind } →
         stmtIdx ≤ fullSs.length → fullSs.drop stmtIdx = [] → PlaceLowers krate ptrSize bundle place mPlace →
         TyLowers krate ptrSize bundle place.ty pt → FnPtrLowers krate ptrSize bundle fnPtr callee →
         packAlign? = placePackedMinAlignAny? krate place →
@@ -414,35 +372,37 @@ mutual
           ((packedSubsliceInfoAny? krate place = none ∧ packedSub? = none) ∨
            (∃ base fromIdx count mBase, packedSubsliceInfoAny? krate place = some (base, fromIdx, count) ∧
               PlaceLowers krate ptrSize bundle base mBase ∧ packedSub? = some (mBase, fromIdx, count)))) →
-        (∀ loc ∈ placeDeads, loc ∉ userLocals) →
-        AstUnwindLower krate ptrSize bundle pf argCount userLocals expectedKind disabledBrks exits uwOpt onUnwind →
+        AstUnwindLower krate ptrSize bundle pf argCount userLocals expectedKind disabledBrks exits none uwOpt onUnwind →
         AstStmtsLower krate ptrSize bundle pf argCount userLocals true inCleanup canReturn expectedKind disabledBrks nextOut 0 exits rest →
         AstStmtsLower krate ptrSize bundle pf argCount userLocals allowEmpty inCleanup canReturn expectedKind disabledBrks curBb stmtIdx exits (.Drop place fnPtr .Precise onUnwind :: rest)
 
   inductive AstUnwindLower (krate : MiniRust.LLBC.Crate) (ptrSize : Nat)
       (bundle : PolyBundle) (pf : PolyFunction) (argCount : Nat) (userLocals : List Nat) :
-      BbKind → List Nat → PolyStructuredExits → Option Nat → MiniRust.LLBC.Block → Prop where
-    | empty (callerKind : BbKind) (disabledBrks : List Nat) (exits : PolyStructuredExits) (onUnwind : MiniRust.LLBC.Block) :
+      BbKind → List Nat → PolyStructuredExits → Option Nat → Option Nat → MiniRust.LLBC.Block → Prop where
+    | empty (callerKind : BbKind) (disabledBrks : List Nat) (exits : PolyStructuredExits)
+        (reqDead? : Option Nat) (onUnwind : MiniRust.LLBC.Block) :
         onUnwind.statements.isEmpty = true →
-        AstUnwindLower krate ptrSize bundle pf argCount userLocals callerKind disabledBrks exits none onUnwind
+        AstUnwindLower krate ptrSize bundle pf argCount userLocals callerKind disabledBrks exits reqDead? none onUnwind
     | direct (callerKind : BbKind) (disabledBrks : List Nat) (exits : PolyStructuredExits) (uwBb : Nat) (onUnwind : MiniRust.LLBC.Block) :
         onUnwind.statements.isEmpty = false →
-        AstStmtsLower krate ptrSize bundle pf argCount userLocals true true false (uwKind callerKind) disabledBrks uwBb 0 (exits.withNormal none) onUnwind.statements →
-        AstUnwindLower krate ptrSize bundle pf argCount userLocals callerKind disabledBrks exits (some uwBb) onUnwind
+        AstStmtsLower krate ptrSize bundle pf argCount userLocals true true true (uwKind callerKind) [] uwBb 0 PolyStructuredExits.empty onUnwind.statements →
+        AstUnwindLower krate ptrSize bundle pf argCount userLocals callerKind disabledBrks exits none (some uwBb) onUnwind
     | wrapped (callerKind : BbKind) (disabledBrks : List Nat) (exits : PolyStructuredExits)
-        (uwBb uOut : Nat) (uSs : List PolyStatement) (onUnwind : MiniRust.LLBC.Block) :
-        onUnwind.statements.isEmpty = false → allTempStorageDeads userLocals uSs = true →
+        (reqDead? : Option Nat) (uwBb uOut : Nat) (uSs : List PolyStatement) (onUnwind : MiniRust.LLBC.Block) :
+        onUnwind.statements.isEmpty = false →
+        ((reqDead? = none ∧ uSs = []) ∨
+         (∃ retTmp, reqDead? = some retTmp ∧ uSs = [.StorageDead retTmp])) →
         lookupBlock? pf.blocks uwBb = some { statements := uSs, terminator := .Goto uOut, kind := uwKind callerKind } →
-        AstStmtsLower krate ptrSize bundle pf argCount userLocals true true false (uwKind callerKind) disabledBrks uOut 0 (exits.withNormal none) onUnwind.statements →
-        AstUnwindLower krate ptrSize bundle pf argCount userLocals callerKind disabledBrks exits (some uwBb) onUnwind
+        AstStmtsLower krate ptrSize bundle pf argCount userLocals true true true (uwKind callerKind) [] uOut 0 PolyStructuredExits.empty onUnwind.statements →
+        AstUnwindLower krate ptrSize bundle pf argCount userLocals callerKind disabledBrks exits reqDead? (some uwBb) onUnwind
 
   inductive AstSwitchBranchLower (krate : MiniRust.LLBC.Crate) (ptrSize : Nat)
       (bundle : PolyBundle) (pf : PolyFunction) (argCount : Nat) (userLocals : List Nat) :
       Bool → Bool → BbKind → List Nat → PolyStructuredExits → List MiniRust.LLBC.Block → Nat → Nat → Prop where
     | mk (inCleanup canReturn : Bool) (expectedKind : BbKind) (disabledBrks : List Nat) (exits : PolyStructuredExits)
-        (branches : List MiniRust.LLBC.Block) (idx tgtBb branchEntry : Nat) (wrap? : Option Nat) (br : MiniRust.LLBC.Block) :
-        branches[idx]? = some br → AstSwitchTarget pf.blocks userLocals expectedKind tgtBb branchEntry wrap? →
-        AstStmtsLower krate ptrSize bundle pf argCount userLocals true inCleanup canReturn expectedKind disabledBrks branchEntry 0 exits br.statements →
+        (branches : List MiniRust.LLBC.Block) (idx tgtBb : Nat) (br : MiniRust.LLBC.Block) :
+        branches[idx]? = some br →
+        AstStmtsLower krate ptrSize bundle pf argCount userLocals true inCleanup canReturn expectedKind disabledBrks tgtBb 0 exits br.statements →
         AstSwitchBranchLower krate ptrSize bundle pf argCount userLocals inCleanup canReturn expectedKind disabledBrks exits branches idx tgtBb
 
   inductive AstSwitchCasesLower (krate : MiniRust.LLBC.Crate) (ptrSize : Nat)
@@ -478,18 +438,19 @@ theorem blockIdsHalfValid_sound {blocks : PolyBlockMap} (h : blockIdsHalfValid b
 def localIdsHalfValid (locals : List (Nat × PolyTyId)) (blocks : PolyBlockMap) : Bool :=
   (locals.all fun p => Nat.blt p.1 (UInt32.size / 2)) &&
   natListNodup (locals.map Prod.fst) &&
-  ((polyBlocksLocalIds blocks).all fun lid => Nat.blt lid (UInt32.size / 2))
+  ((polyBlocksLocalIds blocks).all fun lid =>
+    Nat.blt lid (UInt32.size / 2) && (lookupLocal? locals lid).isSome)
 
 theorem localIdsHalfValid_sound {locals : List (Nat × PolyTyId)} {blocks : PolyBlockMap}
     (h : localIdsHalfValid locals blocks = true) :
     localIdsValid locals blocks = true ∧
     (∀ p ∈ locals, p.1 < UInt32.size / 2) ∧ (locals.map Prod.fst).Nodup ∧
-    (∀ lid ∈ polyBlocksLocalIds blocks, lid < UInt32.size / 2) := by
+    (∀ lid ∈ polyBlocksLocalIds blocks, lid < UInt32.size / 2 ∧ (lookupLocal? locals lid).isSome) := by
   simp only [localIdsHalfValid, Bool.and_eq_true, List.all_eq_true, Nat.blt_eq] at h
   have hl : localIdsValid locals blocks = true := by
     simp only [localIdsValid, Bool.and_eq_true, List.all_eq_true, Nat.blt_eq]
     exact ⟨⟨fun p hp => Nat.lt_trans (h.1.1 p hp) (by decide), h.1.2⟩,
-      fun lid hlid => Nat.lt_trans (h.2 lid hlid) (by decide)⟩
+      fun lid hlid => Nat.lt_trans (h.2 lid hlid).1 (by decide)⟩
   exact ⟨hl, h.1.1, natListNodup_sound h.1.2, h.2⟩
 
 /-- Check that every `ld ∈ sbLocals` has a lowering in `pfLocals` (`P0-6`). -/
@@ -521,7 +482,7 @@ def checkSigInputsMatchLocals (sbLocals : List MiniRust.LLBC.LocalDecl)
   | [] => true
   | argTy :: rest =>
     (match sbLocals.find? (·.index == idx) with
-     | some ld => llbcTyEq ld.ty argTy
+     | some ld => llbcTyEqModRegions ld.ty argTy
      | none => false) &&
     checkSigInputsMatchLocals sbLocals rest (idx + 1)
 
@@ -530,7 +491,7 @@ theorem checkSigInputsMatchLocals_sound :
       {argTy : MiniRust.LLBC.Ty},
       checkSigInputsMatchLocals sbLocals inputs idx = true →
       inputs[i]? = some argTy →
-      ∃ ldi ∈ sbLocals, ldi.index = idx + i ∧ LLBCTyEq ldi.ty argTy
+      ∃ ldi ∈ sbLocals, ldi.index = idx + i ∧ ldi.ty.eraseRegions = argTy.eraseRegions
   | _, [], _, _, _, _, hget => by simp at hget
   | sbLocals, a :: rest, idx, 0, argTy, h, hget => by
     simp only [List.getElem?_cons_zero, Option.some.injEq] at hget
@@ -542,7 +503,7 @@ theorem checkSigInputsMatchLocals_sound :
       rw [hf] at h
       have hmem := List.mem_of_find?_eq_some hf
       have heq : ldi.index = idx := beq_iff_eq.mp (by simpa using List.find?_some hf)
-      exact ⟨ldi, hmem, heq, h.1⟩
+      exact ⟨ldi, hmem, heq, llbcTyEqModRegions_sound h.1⟩
   | sbLocals, _ :: rest, idx, i + 1, argTy, h, hget => by
     simp only [List.getElem?_cons_succ] at hget
     simp only [checkSigInputsMatchLocals, Bool.and_eq_true] at h
@@ -573,14 +534,14 @@ structure AstFunLowered (krate : MiniRust.LLBC.Crate) (ptrSize : Nat)
     (∀ p ∈ pf.blocks, p.1 < UInt32.size / 2) ∧
     localIdsValid pf.locals pf.blocks = true ∧
     (∀ p ∈ pf.locals, p.1 < UInt32.size / 2) ∧
-    (∀ lid ∈ polyBlocksLocalIds pf.blocks, lid < UInt32.size / 2) ∧
+    (∀ lid ∈ polyBlocksLocalIds pf.blocks, lid < UInt32.size / 2 ∧ (lookupLocal? pf.locals lid).isSome) ∧
     fd.signature.inputs.length = sb.argCount ∧
     (sb.locals.map (·.index)).Nodup ∧
     (∀ ld ∈ sb.locals, ∃ pty, lookupLocal? pf.locals ld.index = some pty ∧
       TyLowers krate ptrSize bundle ld.ty pty) ∧
-    (∃ ld0 ∈ sb.locals, ld0.index = 0 ∧ LLBCTyEq ld0.ty fd.signature.output) ∧
+    (∃ ld0 ∈ sb.locals, ld0.index = 0 ∧ ld0.ty.eraseRegions = fd.signature.output.eraseRegions) ∧
     (∀ (i : Nat) (argTy : MiniRust.LLBC.Ty), fd.signature.inputs[i]? = some argTy →
-      ∃ ldi ∈ sb.locals, ldi.index = i + 1 ∧ LLBCTyEq ldi.ty argTy) ∧
+      ∃ ldi ∈ sb.locals, ldi.index = i + 1 ∧ ldi.ty.eraseRegions = argTy.eraseRegions) ∧
     lookupBlock? pf.blocks 0 = some blk0 ∧
     blk0.kind = .Regular ∧
     blk0.statements.take sb.argCount = pf.args.map (fun lid => .Validate (.Local lid) true) ∧
@@ -597,30 +558,29 @@ def checkCallNextWrapper (krate : MiniRust.LLBC.Crate) (ptrSize : Nat) (bundle :
     (blocks : PolyBlockMap) (locals : List (Nat × PolyTyId)) (userLocals : List Nat)
     (expectedKind : BbKind) (dest : MiniRust.LLBC.Place) (callDest : PolyPlaceExpr)
     (nextW nextOut : Nat) (isPackedDest : Bool) : Bool :=
+  (isPackedDest == (placePackedMinAlignAny? krate dest).isSome) &&
   match lookupBlock? blocks nextW with
   | some { statements := nextStmts, terminator := .Goto tgt, kind } =>
     (kind == expectedKind) &&
     (tgt == nextOut) &&
     if !isPackedDest then
       match nextStmts with
-      | .Validate d false :: deads =>
+      | [.Validate d false] =>
         polyPlaceEq d callDest &&
-        checkPlaceLowers krate ptrSize bundle dest d &&
-        allTempStorageDeads userLocals deads
+        checkPlaceLowers krate ptrSize bundle dest d
       | _ => false
     else
       match nextStmts with
-      | .Validate (.Local retTmp1) false ::
-        .Assign d (.Load (.Local retTmp2)) ::
-        .StorageDead retTmp3 :: deads =>
+      | [.Validate (.Local retTmp1) false,
+         .Assign d (.Load (.Local retTmp2)),
+         .StorageDead retTmp3] =>
         (retTmp1 == retTmp2) && (retTmp2 == retTmp3) &&
         !userLocals.contains retTmp1 &&
         (match lookupLocal? locals retTmp1 with
          | some ptyId => checkTyLowers krate ptrSize bundle dest.ty ptyId
          | none => false) &&
         polyPlaceEq callDest (.Local retTmp1) &&
-        checkPlaceLowers krate ptrSize bundle dest d &&
-        allTempStorageDeads userLocals deads
+        checkPlaceLowers krate ptrSize bundle dest d
       | _ => false
   | _ => false
 
@@ -630,29 +590,31 @@ theorem checkCallNextWrapper_sound {krate : MiniRust.LLBC.Crate} {ptrSize : Nat}
     {callDest : PolyPlaceExpr} {nextW nextOut : Nat} {isPackedDest : Bool}
     (h : checkCallNextWrapper krate ptrSize bundle blocks locals userLocals
       expectedKind dest callDest nextW nextOut isPackedDest = true) :
-    ∃ nextStmts deads mDest,
+    isPackedDest = (placePackedMinAlignAny? krate dest).isSome ∧
+    ∃ nextStmts mDest,
       lookupBlock? blocks nextW =
         some { statements := nextStmts, terminator := .Goto nextOut, kind := expectedKind } ∧
       PlaceLowers krate ptrSize bundle dest mDest ∧
-      allTempStorageDeads userLocals deads = true ∧
       ((isPackedDest = false ∧ callDest = mDest ∧
-          nextStmts = .Validate mDest false :: deads) ∨
+          nextStmts = [.Validate mDest false]) ∨
        (isPackedDest = true ∧ ∃ retTmp ptyId,
           retTmp ∉ userLocals ∧
           lookupLocal? locals retTmp = some ptyId ∧
           TyLowers krate ptrSize bundle dest.ty ptyId ∧
           callDest = .Local retTmp ∧
-          nextStmts = .Validate (.Local retTmp) false ::
-            .Assign mDest (.Load (.Local retTmp)) :: .StorageDead retTmp :: deads)) := by
-  simp only [checkCallNextWrapper] at h
+          nextStmts = [.Validate (.Local retTmp) false,
+            .Assign mDest (.Load (.Local retTmp)), .StorageDead retTmp])) := by
+  simp only [checkCallNextWrapper, Bool.and_eq_true, beq_iff_eq] at h
+  rcases h with ⟨hpd, hblk_m⟩
+  refine ⟨hpd, ?_⟩
   cases hblk : lookupBlock? blocks nextW with
-  | none => rw [hblk] at h; simp at h
+  | none => rw [hblk] at hblk_m; simp at hblk_m
   | some blk =>
-    rw [hblk] at h
+    rw [hblk] at hblk_m
     rcases blk with ⟨nextStmts, term, kind⟩
-    cases term <;> simp only [Bool.and_eq_true, beq_iff_eq] at h
+    cases term <;> simp only [Bool.and_eq_true, beq_iff_eq] at hblk_m
     case Goto tgt =>
-      rcases h with ⟨⟨hk, rfl⟩, hrest⟩
+      rcases hblk_m with ⟨⟨hk, rfl⟩, hrest⟩
       have hkeq : kind = expectedKind := by cases kind <;> cases expectedKind <;> first | rfl | cases hk
       subst hkeq
       cases isPackedDest with
@@ -660,55 +622,55 @@ theorem checkCallNextWrapper_sound {krate : MiniRust.LLBC.Crate} {ptrSize : Nat}
         simp only [Bool.not_false, ↓reduceIte] at hrest
         cases nextStmts with
         | nil => simp at hrest
-        | cons s deads =>
-          cases s with
-          | Validate d fnE =>
-            cases fnE with
-            | true => simp at hrest
-            | false =>
-              simp only [Bool.and_eq_true] at hrest
-              rcases hrest with ⟨⟨hd, hpl⟩, hdeads⟩
-              exact ⟨_, deads, d, rfl, hpl, hdeads, Or.inl ⟨rfl, (polyPlaceEq_sound hd).symm, rfl⟩⟩
-          | _ => simp at hrest
+        | cons s tl =>
+          cases tl with
+          | cons => simp at hrest
+          | nil =>
+            cases s with
+            | Validate d fnE =>
+              cases fnE with
+              | true => simp at hrest
+              | false =>
+                simp only [Bool.and_eq_true] at hrest
+                exact ⟨_, d, rfl, hrest.2, Or.inl ⟨rfl, (polyPlaceEq_sound hrest.1).symm, rfl⟩⟩
+            | _ => simp at hrest
       | true =>
         simp only [Bool.not_true, Bool.false_eq_true, ↓reduceIte] at hrest
         cases nextStmts with
         | nil => simp at hrest
-        | cons s0 ss0 =>
-          cases s0 with
-          | Validate p0 b0 =>
-            cases p0 <;> try simp at hrest
-            case Local retTmp1 =>
-              cases b0 <;> try simp at hrest
-              cases ss0 with
-              | nil => simp at hrest
-              | cons s1 ss1 =>
-                cases s1 with
-                | Assign d1 v1 =>
-                  cases v1 with
-                  | Load pv1 =>
-                    cases pv1 with
-                    | Local retTmp2 =>
-                      cases ss1 with
-                      | nil => simp at hrest
-                      | cons s2 deads =>
-                        cases s2 with
-                        | StorageDead retTmp3 =>
-                          simp only [Bool.and_eq_true, beq_iff_eq, Bool.not_eq_true'] at hrest
-                          rcases hrest with ⟨⟨⟨⟨⟨⟨rfl, rfl⟩, hnu⟩, hty⟩, hcd⟩, hpl⟩, hdeads⟩
-                          have hnot : retTmp1 ∉ userLocals := fun hm => absurd hm (of_decide_eq_false hnu)
-                          cases hlk : lookupLocal? locals retTmp1 with
-                          | none => rw [hlk] at hty; simp at hty
-                          | some ptyId =>
-                            rw [hlk] at hty
-                            exact ⟨_, deads, d1, rfl, hpl, hdeads,
-                              Or.inr ⟨rfl, retTmp1, ptyId, hnot, hlk, hty, polyPlaceEq_sound hcd, rfl⟩⟩
-                        | _ => simp at hrest
-                    | _ => simp at hrest
-                  | _ => simp at hrest
-                | _ => simp at hrest
-          | _ => simp at hrest
-    all_goals cases h
+        | cons s0 rest1 =>
+          cases rest1 with
+          | nil => simp at hrest
+          | cons s1 rest2 =>
+            cases rest2 with
+            | nil => simp at hrest
+            | cons s2 rest3 =>
+              cases rest3 with
+              | cons => simp at hrest
+              | nil =>
+                cases s0 <;> try (simp at hrest; done)
+                case Validate vp fnE =>
+                  cases fnE <;> try (simp at hrest; done)
+                  cases vp <;> try (simp at hrest; done)
+                  case Local retTmp1 =>
+                    cases s1 <;> try (simp at hrest; done)
+                    case Assign d rv =>
+                      cases rv <;> try (simp at hrest; done)
+                      case Load lp =>
+                        cases lp <;> try (simp at hrest; done)
+                        case Local retTmp2 =>
+                          cases s2 <;> try (simp at hrest; done)
+                          case StorageDead retTmp3 =>
+                            simp only [Bool.and_eq_true, beq_iff_eq, Bool.not_eq_true'] at hrest
+                            rcases hrest with ⟨⟨⟨⟨⟨rfl, rfl⟩, hnu⟩, hty⟩, hcd⟩, hpl⟩
+                            have hnot : retTmp1 ∉ userLocals := fun hm => absurd hm (of_decide_eq_false hnu)
+                            cases hlk : lookupLocal? locals retTmp1 with
+                            | none => rw [hlk] at hty; simp at hty
+                            | some ptyId =>
+                              rw [hlk] at hty
+                              exact ⟨_, d, rfl, hpl,
+                                Or.inr ⟨rfl, retTmp1, ptyId, hnot, hlk, hty, polyPlaceEq_sound hcd, rfl⟩⟩
+    all_goals cases hblk_m
 
 def checkBoxAdtOps (krate : MiniRust.LLBC.Crate) (ptrSize : Nat) (bundle : PolyBundle)
     (locals : List (Nat × PolyTyId)) (userLocals : List Nat) :
@@ -853,6 +815,38 @@ theorem checkDropPrecisePacked_sound {krate : MiniRust.LLBC.Crate} {ptrSize : Na
         rcases ps with ⟨mBase, mFrom, mCount⟩; simp only [Bool.and_eq_true, beq_iff_eq] at hps
         rcases hps with ⟨⟨rfl, rfl⟩, hpl⟩; exact Or.inr ⟨base, fromIdx, count, mBase, rfl, hpl, rfl⟩
 
+def checkCallPrefixOk (ss : List PolyStatement) (callDest : PolyPlaceExpr) (isPackedDest : Bool) : Bool :=
+  if !isPackedDest then ss.isEmpty
+  else match ss, callDest with
+    | [.StorageLive stTmp], .Local cdTmp => stTmp == cdTmp
+    | _, _ => false
+
+def checkCallUnwindWrapperOk (blocks : PolyBlockMap)
+    (expectedKind : BbKind) (isPackedDest : Bool) (callDest : PolyPlaceExpr)
+    (uwBb uOut : Nat) : Bool :=
+  if !isPackedDest then
+    if uwBb == uOut then true
+    else match lookupBlock? blocks uwBb with
+      | some { statements := [], terminator := .Goto gt, kind := uKind } =>
+        (uKind == uwKind expectedKind) && gt == uOut
+      | _ => false
+  else
+    match lookupBlock? blocks uwBb, callDest with
+    | some { statements := [.StorageDead uTmp], terminator := .Goto gt, kind := uKind }, .Local cdTmp =>
+      (uTmp == cdTmp) && (uKind == uwKind expectedKind) && gt == uOut
+    | _, _ => false
+
+def checkCallUnwindOptOk (blocks : PolyBlockMap)
+    (expectedKind : BbKind) (isPackedDest : Bool) (callDest : PolyPlaceExpr)
+    (onUnwindEmpty : Bool) (uwW? uwOut? : Option Nat) (uwCert? : Option AstBlockCert)
+    (checkBlk : Nat → AstBlockCert → Bool) : Bool :=
+  if onUnwindEmpty then uwW?.isNone && uwOut?.isNone && uwCert?.isNone
+  else match uwW?, uwOut?, uwCert? with
+    | some uwBb, some uOut, some uc =>
+      checkCallUnwindWrapperOk blocks expectedKind isPackedDest callDest uwBb uOut &&
+      checkBlk uOut uc
+    | _, _, _ => false
+
 mutual
   /-- Kernel-reducible validator checking that `stmts` lowers to `pf.blocks` at `(curBb, stmtIdx)`
       under `(allowEmpty, inCleanup, canReturn, expectedKind, disabledBrks, exits)`. -/
@@ -882,14 +876,14 @@ mutual
         | some ([], .Goto tgt, kind) => (kind == .Regular) && (tgt == retBb) && (exits.ret == some retBb)
         | _ => false
       | [], .nilResumeUnwind =>
-        inCleanup && (expectedKind == .Cleanup) && (exits.normal.isNone) &&
+        inCleanup && canReturn && (expectedKind == .Cleanup) && (exits.normal.isNone) &&
         match polyBlockDrop? pf.blocks curBb stmtIdx with
         | some ([], .ResumeUnwind, kind) => kind == .Cleanup
         | _ => false
       | [], .nilAbort =>
-        inCleanup && (expectedKind != .Cleanup) && (exits.normal.isNone) &&
+        inCleanup && canReturn && (expectedKind != .Cleanup) && (exits.normal.isNone) &&
         match polyBlockDrop? pf.blocks curBb stmtIdx with
-        | some ([], .Intrinsic .Abort [] _ none, kind) => kind == expectedKind
+        | some ([], .Intrinsic .Abort [] (.Local 0) none, kind) => kind == expectedKind
         | _ => false
       | stmt :: rest, .step scert rcert =>
         checkAstStepCont krate ptrSize bundle pf argCount userLocals
@@ -921,6 +915,7 @@ mutual
             allowEmpty inCleanup canReturn expectedKind disabledBrks curBb stmtIdx exits rest rcert fuel'
         else
           !(loc == 0 || loc ≤ argCount) &&
+          userLocals.contains loc &&
           (match polyBlockStmtAtKind? pf.blocks curBb stmtIdx expectedKind with
            | some (.StorageLive l) => l == loc
            | _ => false) &&
@@ -933,6 +928,7 @@ mutual
             allowEmpty inCleanup canReturn expectedKind disabledBrks curBb stmtIdx exits rest rcert fuel'
         else
           !(loc == 0 || loc ≤ argCount) &&
+          userLocals.contains loc &&
           (match polyBlockStmtAtKind? pf.blocks curBb stmtIdx expectedKind with
            | some (.StorageDead l) => l == loc
            | _ => false) &&
@@ -1020,27 +1016,22 @@ mutual
               (stmtIdx + boxLen) exits rest rcert fuel'
           | _ => false
         | none => false
-      | .Assert data _, .assertStmt okTgt abortBb nextOut hasOkWrap =>
+      | .Assert data _, .assertStmt abortBb nextOut =>
         match polyBlockDrop? pf.blocks curBb stmtIdx with
         | some ([], .Switch (.UnOp (.Cast (.Transmute u8Id)) mCond) [(okTag, tgt)] fb, kind) =>
           (kind == expectedKind) &&
+          (match operandTy data.cond with | .Scalar .Bool => true | _ => false) &&
           checkOperandLowers krate ptrSize bundle data.cond mCond &&
           isU8PolyTy bundle u8Id &&
           (okTag == (if data.expected then 1 else 0)) &&
-          (tgt == okTgt) &&
+          (tgt == nextOut) &&
           (fb == abortBb) &&
           (match lookupBlock? pf.blocks abortBb with
-           | some { statements := failSs, terminator := fterm, kind := fkind } =>
+           | some { statements := [], terminator := fterm, kind := fkind } =>
              (fkind == expectedKind) &&
-             allTempStorageDeads userLocals failSs &&
              (if data.onFailureIsUb then match fterm with | .Unreachable => true | _ => false
               else match fterm with | .Intrinsic .Abort [] (.Local 0) none => true | _ => false)
-           | none => false) &&
-          (if !hasOkWrap then okTgt == nextOut
-           else match lookupBlock? pf.blocks okTgt with
-             | some { statements := wSs, terminator := .Goto wOut, kind := wKind } =>
-               (wKind == expectedKind) && allTempStorageDeads userLocals wSs && wOut == nextOut
-             | _ => false) &&
+           | _ => false) &&
           checkAstBlockLowers krate ptrSize bundle pf argCount userLocals
             true inCleanup canReturn expectedKind disabledBrks nextOut 0 exits rest rcert fuel'
         | _ => false
@@ -1072,46 +1063,36 @@ mutual
         | _ => false
       | .Call call dest onUnwind, .callStmt nextW nextOut uwW? uwOut? isPackedDest uwCert? =>
         match polyBlockDrop? pf.blocks curBb stmtIdx with
-        | some ([], term, kind) =>
+        | some (ss, term, kind) =>
           (kind == expectedKind) &&
-          let callDestOpt : Option PolyPlaceExpr := match term with
-            | .Call _ _ _ cd _ _ | .CallIndirect _ _ _ cd _ _ => some cd
-            | _ => none
-          (match callDestOpt with
+          (match (match term with | .Call _ _ _ cd _ _ | .CallIndirect _ _ _ cd _ _ => some cd | _ => none) with
            | some callDest =>
+             checkCallPrefixOk ss callDest isPackedDest &&
              checkCallFuncAndArgs krate ptrSize bundle argCount call term nextW uwW? callDest &&
              checkCallNextWrapper krate ptrSize bundle pf.blocks pf.locals userLocals
-               expectedKind dest callDest nextW nextOut isPackedDest
+               expectedKind dest callDest nextW nextOut isPackedDest &&
+             checkCallUnwindOptOk pf.blocks expectedKind isPackedDest callDest
+               onUnwind.statements.isEmpty uwW? uwOut? uwCert?
+               (fun uOut uc => checkAstBlockLowers krate ptrSize bundle pf argCount userLocals
+                 true true true (uwKind expectedKind) [] uOut 0
+                 PolyStructuredExits.empty onUnwind.statements uc fuel')
            | none => false) &&
-          (if onUnwind.statements.isEmpty then uwW?.isNone && uwOut?.isNone && uwCert?.isNone
-           else match uwW?, uwOut?, uwCert? with
-             | some uwBb, some uOut, some uc =>
-               (if uwBb == uOut then true
-                else match lookupBlock? pf.blocks uwBb with
-                  | some { statements := uSs, terminator := .Goto gt, kind := uKind } =>
-                    (uKind == uwKind expectedKind) && allTempStorageDeads userLocals uSs && gt == uOut
-                  | _ => false) &&
-               checkAstBlockLowers krate ptrSize bundle pf argCount userLocals
-                 true true false (uwKind expectedKind) disabledBrks uOut 0
-                 (exits.withNormal none) onUnwind.statements uc fuel'
-             | _, _, _ => false) &&
           checkAstBlockLowers krate ptrSize bundle pf argCount userLocals
             true inCleanup canReturn expectedKind disabledBrks nextOut 0 exits rest rcert fuel'
         | _ => false
       | .Drop place fnPtr .Conditional _, .dropConditional nextOut =>
         isNoopDestructFnPtr fnPtr &&
         match polyBlockDrop? pf.blocks curBb stmtIdx with
-        | some (.PlaceMention mPlace :: deads, .Goto tgt, kind) =>
+        | some ([.PlaceMention mPlace], .Goto tgt, kind) =>
           (kind == expectedKind) &&
           (tgt == nextOut) &&
           checkPlaceLowers krate ptrSize bundle place mPlace &&
-          allTempStorageDeads userLocals deads &&
           checkAstBlockLowers krate ptrSize bundle pf argCount userLocals
             true inCleanup canReturn expectedKind disabledBrks nextOut 0 exits rest rcert fuel'
         | _ => false
       | .Drop place fnPtr .Precise onUnwind, .dropPrecise nextOut uwOut? uwCert? =>
         match polyBlockDrop? pf.blocks curBb stmtIdx with
-        | some ([], .Drop mPlace pt callee nOut uwOpt packAlign? packedSub? placeDeads, kind) =>
+        | some ([], .Drop mPlace pt callee nOut uwOpt packAlign? packedSub? [], kind) =>
           (kind == expectedKind) &&
           (nOut == nextOut) &&
           (uwOpt == uwOut?) &&
@@ -1119,13 +1100,12 @@ mutual
           checkTyLowers krate ptrSize bundle place.ty pt &&
           checkFnPtrLowers krate ptrSize bundle fnPtr callee &&
           checkDropPrecisePacked krate ptrSize bundle place packAlign? packedSub? &&
-          (placeDeads.all fun loc => !userLocals.contains loc) &&
           (if onUnwind.statements.isEmpty then uwOut?.isNone && uwCert?.isNone
            else match uwOut?, uwCert? with
              | some uwBb, some uc =>
                checkAstBlockLowers krate ptrSize bundle pf argCount userLocals
-                 true true false (uwKind expectedKind) disabledBrks uwBb 0
-                 (exits.withNormal none) onUnwind.statements uc fuel'
+                 true true true (uwKind expectedKind) [] uwBb 0
+                 PolyStructuredExits.empty onUnwind.statements uc fuel'
              | _, _ => false) &&
           checkAstBlockLowers krate ptrSize bundle pf argCount userLocals
             true inCleanup canReturn expectedKind disabledBrks nextOut 0 exits rest rcert fuel'
@@ -1145,9 +1125,10 @@ mutual
       | .Return, .returnStmt =>
         match polyBlockDrop? pf.blocks curBb stmtIdx with
         | some ([], .Return, kind) => (kind == expectedKind) && (expectedKind == .Regular)
-        | some ([], .Intrinsic .Abort [] _ none, kind) =>
+        | some ([], .Intrinsic .Abort [] (.Local 0) none, kind) =>
           (kind == expectedKind) && (expectedKind != .Regular)
-        | some ([], .Goto retBb, kind) => (kind == expectedKind) && (exits.ret == some retBb)
+        | some ([], .Goto retBb, kind) =>
+          (kind == expectedKind) && (expectedKind == .Regular) && (exits.ret == some retBb)
         | _ => false
       | .Break depth, .breakStmt d tgt =>
         (depth == d) && !(disabledBrks.contains depth) && (exits.brk[depth]? == some tgt) &&
@@ -1166,16 +1147,16 @@ mutual
       | .UnwindResume, .unwindResumeStmt =>
         match polyBlockDrop? pf.blocks curBb stmtIdx with
         | some ([], .ResumeUnwind, kind) => (kind == expectedKind) && (expectedKind == .Cleanup)
-        | some ([], .Intrinsic .Abort [] _ none, kind) =>
+        | some ([], .Intrinsic .Abort [] (.Local 0) none, kind) =>
           (kind == expectedKind) && (expectedKind != .Cleanup)
         | _ => false
       | .UnwindTerminate _, .unwindTerminateStmt =>
         match polyBlockDrop? pf.blocks curBb stmtIdx with
-        | some ([], .Intrinsic .Abort [] _ none, kind) => kind == expectedKind
+        | some ([], .Intrinsic .Abort [] (.Local 0) none, kind) => kind == expectedKind
         | _ => false
       | .Panic _ _, .panicStmt =>
         match polyBlockDrop? pf.blocks curBb stmtIdx with
-        | some ([], .Intrinsic .Abort [] _ none, kind) => kind == expectedKind
+        | some ([], .Intrinsic .Abort [] (.Local 0) none, kind) => kind == expectedKind
         | _ => false
       | .Loop body, .loopStmt headerBb none bodyCert =>
         match polyBlockDrop? pf.blocks curBb stmtIdx with
@@ -1208,14 +1189,14 @@ mutual
       (inCleanup canReturn : Bool) (expectedKind : BbKind)
       (disabledBrks : List Nat) (exits : PolyStructuredExits)
       (branches : List MiniRust.LLBC.Block) (idx tgtBb : Nat)
-      (info : Nat × Option Nat × AstBlockCert) : Nat → Bool
+      (info : Nat × AstBlockCert) : Nat → Bool
     | 0 => false
     | fuel' + 1 =>
-      let (branchEntry, wrap?, brCert) := info
+      let (branchEntry, brCert) := info
       match branches[idx]? with
       | none => false
       | some br =>
-        checkAstSwitchTarget pf.blocks userLocals expectedKind tgtBb branchEntry wrap? &&
+        (tgtBb == branchEntry) &&
         checkAstBlockLowers krate ptrSize bundle pf argCount userLocals
           true inCleanup canReturn expectedKind disabledBrks branchEntry 0 exits br.statements brCert fuel'
   termination_by structural fuel => fuel
@@ -1226,7 +1207,7 @@ mutual
       (disabledBrks : List Nat) (exits : PolyStructuredExits)
       (branches : List MiniRust.LLBC.Block)
       (cs : List (MiniRust.LLBC.ConstExpr × Nat)) (mcs : List (Int × Nat))
-      (infos : List (Nat × Option Nat × AstBlockCert)) : Nat → Bool
+      (infos : List (Nat × AstBlockCert)) : Nat → Bool
     | 0 => false
     | fuel' + 1 =>
       match cs, mcs, infos with
@@ -1273,7 +1254,7 @@ def checkAstFunLowers (krate : MiniRust.LLBC.Crate) (ptrSize : Nat)
     natListNodup (sb.locals.map (·.index)) &&
     checkSbLocalsLower krate ptrSize bundle sb.locals pf.locals &&
     (match sb.locals.find? (·.index == 0) with
-     | some ld0 => llbcTyEq ld0.ty fd.signature.output
+     | some ld0 => llbcTyEqModRegions ld0.ty fd.signature.output
      | none => false) &&
     checkSigInputsMatchLocals sb.locals fd.signature.inputs &&
     match lookupBlock? pf.blocks 0 with
@@ -1420,10 +1401,10 @@ private theorem checkAssertStmtStep_sound {krate : MiniRust.LLBC.Crate} {ptrSize
     {pf : PolyFunction} {argCount : Nat} {userLocals : List Nat} {allowEmpty inCleanup canReturn : Bool}
     {expectedKind : BbKind} {disabledBrks : List Nat} {curBb stmtIdx : Nat} {exits : PolyStructuredExits}
     {data : MiniRust.LLBC.AssertData} {onUnwind : MiniRust.LLBC.Block} {rest : List MiniRust.LLBC.Statement}
-    {okTgt abortBb nextOut : Nat} {hasOkWrap : Bool} {rcert : AstBlockCert} {fuel' : Nat}
+    {abortBb nextOut : Nat} {rcert : AstBlockCert} {fuel' : Nat}
     (h : checkAstStepCont krate ptrSize bundle pf argCount userLocals allowEmpty inCleanup canReturn
       expectedKind disabledBrks curBb stmtIdx exits (.Assert data onUnwind) rest
-      (.assertStmt okTgt abortBb nextOut hasOkWrap) rcert (fuel' + 1) = true)
+      (.assertStmt abortBb nextOut) rcert (fuel' + 1) = true)
     (hcontSound : checkAstBlockLowers krate ptrSize bundle pf argCount userLocals true inCleanup canReturn
       expectedKind disabledBrks nextOut 0 exits rest rcert fuel' = true →
       AstStmtsLower krate ptrSize bundle pf argCount userLocals true inCleanup canReturn expectedKind disabledBrks nextOut 0 exits rest) :
@@ -1452,51 +1433,156 @@ private theorem checkAssertStmtStep_sound {krate : MiniRust.LLBC.Crate} {ptrSize
                 | nil =>
                   rcases p0 with ⟨okTag, tgt⟩
                   simp only [Bool.and_eq_true, beq_iff_eq] at h
-                  rcases h with ⟨⟨⟨⟨⟨⟨⟨⟨hk, hcond⟩, hu8⟩, rfl⟩, rfl⟩, rfl⟩, hfb⟩, hwrap⟩, hcont⟩
+                  rcases h with ⟨⟨⟨⟨⟨⟨⟨⟨hk, hcondTy⟩, hcond⟩, hu8⟩, rfl⟩, rfl⟩, rfl⟩, hfb⟩, hcont⟩
+                  have hcondTy' : operandTy data.cond = .Scalar .Bool := by
+                    cases hct : operandTy data.cond with
+                    | Scalar s =>
+                      cases s with
+                      | Bool => rfl
+                      | Integer _ | Char | Float _ => rw [hct] at hcondTy; simp at hcondTy
+                    | Array _ _ | Slice _ | Adt _ | Ref _ _ _ | RawPtr _ _ | FnDef _ | FnPtr _ _ _ _ _ _ _
+                    | DynTrait _ _ _ _ | Pattern _ _ | Never | TypeVar _ | TraitType _ _ _
+                    | PtrMetadata _ | Error _ => rw [hct] at hcondTy; simp at hcondTy
                   obtain rfl : expectedKind = kind := (bbKind_eq_of_beq' hk).symm
                   obtain ⟨fullSs, hblk, hle, hfd⟩ := polyBlockDrop?_eq_fullSs hdrop
                   cases hfbBlk : lookupBlock? pf.blocks fb with
                   | none => rw [hfbBlk] at hfb; simp at hfb
                   | some fblk =>
                     rw [hfbBlk] at hfb; rcases fblk with ⟨failSs, fterm, failKind⟩
-                    simp only [Bool.and_eq_true] at hfb; rcases hfb with ⟨⟨hfk, hfailDs⟩, hft⟩
-                    obtain rfl : expectedKind = failKind := (bbKind_eq_of_beq' hfk).symm
-                    have hfailTerm : fterm = if data.onFailureIsUb then .Unreachable else .Intrinsic .Abort [] (.Local 0) none := by
-                      cases hob : data.onFailureIsUb
-                      · rw [hob] at hft; simp at hft
-                        cases fterm with
-                        | Intrinsic op args ret nxt =>
-                          cases op <;> try simp at hft
-                          cases args <;> try simp at hft
-                          cases ret with
-                          | Local rp =>
-                            cases rp with
-                            | succ _ => simp at hft
-                            | zero => cases nxt with | none => rfl | some _ => simp at hft
+                    cases failSs with
+                    | cons => simp at hfb
+                    | nil =>
+                      simp only [Bool.and_eq_true] at hfb; rcases hfb with ⟨hfk, hft⟩
+                      obtain rfl : expectedKind = failKind := (bbKind_eq_of_beq' hfk).symm
+                      have hfailTerm : fterm = if data.onFailureIsUb then .Unreachable else .Intrinsic .Abort [] (.Local 0) none := by
+                        cases hob : data.onFailureIsUb
+                        · rw [hob] at hft; simp at hft
+                          cases fterm with
+                          | Intrinsic op args ret nxt =>
+                            cases op <;> try simp at hft
+                            cases args <;> try simp at hft
+                            cases ret with
+                            | Local rp =>
+                              cases rp with
+                              | succ _ => simp at hft
+                              | zero => cases nxt with | none => rfl | some _ => simp at hft
+                            | _ => simp at hft
                           | _ => simp at hft
-                        | _ => simp at hft
-                      · rw [hob] at hft; simp at hft; cases fterm <;> simp at hft; rfl
-                    subst hfailTerm
-                    refine .assertStmt allowEmpty inCleanup canReturn expectedKind disabledBrks curBb stmtIdx tgt fb nextOut hasOkWrap data onUnwind fullSs failSs u8Id mCond exits rest hblk hle hfd hcond (isU8PolyTy_sound hu8) hfailDs hfbBlk ?_ (hcontSound hcont)
-                    cases hasOkWrap with
-                    | false => simp only [Bool.not_false, ↓reduceIte, beq_iff_eq] at hwrap; exact Or.inl ⟨rfl, hwrap⟩
-                    | true =>
-                      simp only [Bool.not_true, Bool.false_eq_true, ↓reduceIte] at hwrap
-                      cases hwBlk : lookupBlock? pf.blocks tgt with
-                      | none => rw [hwBlk] at hwrap; simp at hwrap
-                      | some wblk =>
-                        rw [hwBlk] at hwrap; rcases wblk with ⟨wSs, wTerm, wKind⟩
-                        cases wTerm with
-                        | Goto wOut =>
-                          simp only [Bool.and_eq_true, beq_iff_eq] at hwrap
-                          rcases hwrap with ⟨⟨hwk, hwDs⟩, rfl⟩
-                          obtain rfl : expectedKind = wKind := (bbKind_eq_of_beq' hwk).symm
-                          exact Or.inr ⟨rfl, wSs, hwDs, rfl⟩
-                        | _ => simp at hwrap
+                        · rw [hob] at hft; simp at hft; cases fterm <;> simp at hft; rfl
+                      subst hfailTerm
+                      exact .assertStmt allowEmpty inCleanup canReturn expectedKind disabledBrks curBb stmtIdx fb tgt data onUnwind fullSs u8Id mCond exits rest hblk hle hfd hcondTy' hcond (isU8PolyTy_sound hu8) hfbBlk (hcontSound hcont)
             | _ => simp at h
           | _ => simp at h
         | _ => simp at h
       | _ => simp at h
+
+private theorem checkCallUnwind_sound {krate : MiniRust.LLBC.Crate} {ptrSize : Nat} {bundle : PolyBundle}
+    {pf : PolyFunction} {argCount : Nat} {userLocals : List Nat} {expectedKind : BbKind}
+    {disabledBrks : List Nat} {exits : PolyStructuredExits} {onUnwind : MiniRust.LLBC.Block}
+    {uwW? uwOut? : Option Nat} {uwCert? : Option AstBlockCert} {isPackedDest : Bool}
+    {callDest : PolyPlaceExpr} {retTmp? : Option Nat} {fuel' : Nat}
+    (hreq : (isPackedDest = false ∧ retTmp? = none) ∨ (isPackedDest = true ∧ ∃ rt, retTmp? = some rt ∧ callDest = .Local rt))
+    (huwOk : checkCallUnwindOptOk pf.blocks expectedKind isPackedDest callDest
+      onUnwind.statements.isEmpty uwW? uwOut? uwCert?
+      (fun uOut uc => checkAstBlockLowers krate ptrSize bundle pf argCount userLocals true true true (uwKind expectedKind)
+        [] uOut 0 PolyStructuredExits.empty onUnwind.statements uc fuel') = true)
+    (huwSound : ∀ uOut uc, uwOut? = some uOut → uwCert? = some uc →
+      checkAstBlockLowers krate ptrSize bundle pf argCount userLocals true true true (uwKind expectedKind)
+        [] uOut 0 PolyStructuredExits.empty onUnwind.statements uc fuel' = true →
+      AstStmtsLower krate ptrSize bundle pf argCount userLocals true true true (uwKind expectedKind) [] uOut 0 PolyStructuredExits.empty onUnwind.statements) :
+    AstUnwindLower krate ptrSize bundle pf argCount userLocals expectedKind disabledBrks exits retTmp? uwW? onUnwind := by
+  simp only [checkCallUnwindOptOk] at huwOk
+  cases he : onUnwind.statements.isEmpty with
+  | true =>
+    rw [he] at huwOk; simp only [↓reduceIte, Bool.and_eq_true, Option.isNone_iff_eq_none] at huwOk
+    rw [huwOk.1.1]; exact .empty expectedKind disabledBrks exits retTmp? onUnwind he
+  | false =>
+    rw [he] at huwOk; simp only [Bool.false_eq_true, ↓reduceIte] at huwOk
+    cases huwW : uwW? with | none => rw [huwW] at huwOk; simp at huwOk | some uwBb =>
+    rw [huwW] at huwOk
+    cases huwOut : uwOut? with | none => rw [huwOut] at huwOk; simp at huwOk | some uOut =>
+    rw [huwOut] at huwOk
+    cases huwC : uwCert? with | none => rw [huwC] at huwOk; simp at huwOk | some uc =>
+    rw [huwC] at huwOk; simp only [Bool.and_eq_true] at huwOk; rcases huwOk with ⟨hwrap, huc⟩
+    have hucSound := huwSound uOut uc huwOut huwC huc
+    rcases hreq with ⟨rfl, rfl⟩ | ⟨rfl, rt, rfl, rfl⟩
+    · simp only [checkCallUnwindWrapperOk, Bool.not_false, ↓reduceIte] at hwrap
+      by_cases heq : uwBb == uOut
+      · have heq' := beq_iff_eq.mp heq; subst heq'; exact .direct expectedKind disabledBrks exits uwBb onUnwind he hucSound
+      · simp only [heq, Bool.false_eq_true, ↓reduceIte] at hwrap
+        cases hblkU : lookupBlock? pf.blocks uwBb with
+        | none => rw [hblkU] at hwrap; simp at hwrap
+        | some ublk =>
+          rw [hblkU] at hwrap; rcases ublk with ⟨uSs, uTerm, uKind⟩
+          cases uSs with
+          | cons => simp at hwrap
+          | nil =>
+            cases uTerm <;> simp only [Bool.and_eq_true, beq_iff_eq] at hwrap
+            case Goto gt =>
+              rcases hwrap with ⟨huk, rfl⟩; obtain rfl : uKind = uwKind expectedKind := bbKind_eq_of_beq' huk
+              exact .wrapped expectedKind disabledBrks exits none uwBb gt [] onUnwind he (Or.inl ⟨rfl, rfl⟩) hblkU hucSound
+            all_goals cases hwrap
+    · simp only [checkCallUnwindWrapperOk, Bool.not_true, Bool.false_eq_true, ↓reduceIte] at hwrap
+      cases hblkU : lookupBlock? pf.blocks uwBb with
+      | none => rw [hblkU] at hwrap; simp at hwrap
+      | some ublk =>
+        rw [hblkU] at hwrap; rcases ublk with ⟨uSs, uTerm, uKind⟩
+        cases uSs with | nil => simp at hwrap | cons us0 uDeads =>
+        cases uDeads with | cons => simp at hwrap | nil =>
+        cases us0 <;> try simp at hwrap
+        case StorageDead uTmp =>
+          cases uTerm <;> simp only [Bool.and_eq_true, beq_iff_eq] at hwrap
+          case Goto gt =>
+            rcases hwrap with ⟨⟨rfl, huk⟩, rfl⟩; obtain rfl : uKind = uwKind expectedKind := bbKind_eq_of_beq' huk
+            exact .wrapped expectedKind disabledBrks exits (some uTmp) uwBb gt [.StorageDead uTmp] onUnwind he (Or.inr ⟨uTmp, rfl, rfl⟩) hblkU hucSound
+          all_goals cases hwrap
+
+private theorem checkCallStmtStep_aux {krate : MiniRust.LLBC.Crate} {ptrSize : Nat} {bundle : PolyBundle}
+    {pf : PolyFunction} {argCount : Nat} {userLocals : List Nat} {allowEmpty inCleanup canReturn : Bool}
+    {expectedKind : BbKind} {disabledBrks : List Nat} {curBb stmtIdx : Nat} {exits : PolyStructuredExits}
+    {call : MiniRust.LLBC.Call} {dest : MiniRust.LLBC.Place} {onUnwind : MiniRust.LLBC.Block}
+    {rest : List MiniRust.LLBC.Statement} {nextW nextOut : Nat} {uwW? uwOut? : Option Nat}
+    {isPackedDest : Bool} {uwCert? : Option AstBlockCert} {rcert : AstBlockCert} {fuel' : Nat}
+    {ss : List PolyStatement} {term : PolyTerminator} {kind : BbKind} (cdest : PolyPlaceExpr)
+    (hdrop : polyBlockDrop? pf.blocks curBb stmtIdx = some (ss, term, kind))
+    (hk : (kind == expectedKind) = true) (hss : checkCallPrefixOk ss cdest isPackedDest = true)
+    (hfn : checkCallFuncAndArgs krate ptrSize bundle argCount call term nextW uwW? cdest = true)
+    (hnw : checkCallNextWrapper krate ptrSize bundle pf.blocks pf.locals userLocals expectedKind dest cdest nextW nextOut isPackedDest = true)
+    (huwOk : checkCallUnwindOptOk pf.blocks expectedKind isPackedDest cdest
+      onUnwind.statements.isEmpty uwW? uwOut? uwCert?
+      (fun uOut uc => checkAstBlockLowers krate ptrSize bundle pf argCount userLocals true true true (uwKind expectedKind)
+        [] uOut 0 PolyStructuredExits.empty onUnwind.statements uc fuel') = true)
+    (hcont : checkAstBlockLowers krate ptrSize bundle pf argCount userLocals true inCleanup canReturn expectedKind disabledBrks nextOut 0 exits rest rcert fuel' = true)
+    (huwSound : ∀ uOut uc, uwOut? = some uOut → uwCert? = some uc →
+      checkAstBlockLowers krate ptrSize bundle pf argCount userLocals true true true (uwKind expectedKind)
+        [] uOut 0 PolyStructuredExits.empty onUnwind.statements uc fuel' = true →
+      AstStmtsLower krate ptrSize bundle pf argCount userLocals true true true (uwKind expectedKind) [] uOut 0 PolyStructuredExits.empty onUnwind.statements)
+    (hcontSound : checkAstBlockLowers krate ptrSize bundle pf argCount userLocals true inCleanup canReturn
+      expectedKind disabledBrks nextOut 0 exits rest rcert fuel' = true →
+      AstStmtsLower krate ptrSize bundle pf argCount userLocals true inCleanup canReturn expectedKind disabledBrks nextOut 0 exits rest) :
+    AstStmtsLower krate ptrSize bundle pf argCount userLocals allowEmpty inCleanup canReturn expectedKind disabledBrks curBb stmtIdx exits (.Call call dest onUnwind :: rest) := by
+  obtain rfl : expectedKind = kind := (bbKind_eq_of_beq' hk).symm
+  obtain ⟨hpd, nextStmts, mDest, hnextW, hmDest, hpack⟩ := checkCallNextWrapper_sound hnw
+  have hfn' := checkCallFuncAndArgs_sound hfn
+  have hrest := hcontSound hcont
+  obtain ⟨fullSs, hblk, hle, hfd⟩ := polyBlockDrop?_eq_fullSs hdrop
+  cases isPackedDest with
+  | false =>
+    rcases hpack with ⟨_, rfl, hns⟩ | ⟨habs, _⟩
+    · simp only [checkCallPrefixOk, Bool.not_false, ↓reduceIte, List.isEmpty_iff] at hss; subst hss
+      exact .callStmt allowEmpty inCleanup canReturn expectedKind disabledBrks curBb stmtIdx nextW nextOut uwW? false none call dest onUnwind fullSs nextStmts term cdest cdest exits rest hblk hle hmDest hpd hfn' (Or.inl ⟨rfl, rfl, hfd, rfl, hns⟩) hnextW (checkCallUnwind_sound (Or.inl ⟨rfl, rfl⟩) huwOk huwSound) hrest
+    · cases habs
+  | true =>
+    rcases hpack with ⟨habs, _⟩ | ⟨_, retTmp, ptyId, hnu, hlk, hty, rfl, hns⟩
+    · cases habs
+    · simp only [checkCallPrefixOk, Bool.not_true, Bool.false_eq_true, ↓reduceIte] at hss
+      cases ss with | nil => simp at hss | cons st0 stRest =>
+      cases stRest with | cons => simp at hss | nil =>
+      cases st0 with
+      | StorageLive stTmp =>
+        simp only [beq_iff_eq] at hss; subst hss
+        exact .callStmt allowEmpty inCleanup canReturn expectedKind disabledBrks curBb stmtIdx nextW nextOut uwW? true (some stTmp) call dest onUnwind fullSs nextStmts term mDest (.Local stTmp) exits rest hblk hle hmDest hpd hfn' (Or.inr ⟨rfl, stTmp, ptyId, rfl, hnu, hlk, hty, hfd, rfl, hns⟩) hnextW (checkCallUnwind_sound (Or.inr ⟨rfl, stTmp, rfl, rfl⟩) huwOk huwSound) hrest
+      | _ => simp at hss
 
 private theorem checkCallStmtStep_sound {krate : MiniRust.LLBC.Crate} {ptrSize : Nat} {bundle : PolyBundle}
     {pf : PolyFunction} {argCount : Nat} {userLocals : List Nat} {allowEmpty inCleanup canReturn : Bool}
@@ -1508,9 +1594,9 @@ private theorem checkCallStmtStep_sound {krate : MiniRust.LLBC.Crate} {ptrSize :
       expectedKind disabledBrks curBb stmtIdx exits (.Call call dest onUnwind) rest
       (.callStmt nextW nextOut uwW? uwOut? isPackedDest uwCert?) rcert (fuel' + 1) = true)
     (huwSound : ∀ uOut uc, uwOut? = some uOut → uwCert? = some uc →
-      checkAstBlockLowers krate ptrSize bundle pf argCount userLocals true true false (uwKind expectedKind)
-        disabledBrks uOut 0 (exits.withNormal none) onUnwind.statements uc fuel' = true →
-      AstStmtsLower krate ptrSize bundle pf argCount userLocals true true false (uwKind expectedKind) disabledBrks uOut 0 (exits.withNormal none) onUnwind.statements)
+      checkAstBlockLowers krate ptrSize bundle pf argCount userLocals true true true (uwKind expectedKind)
+        [] uOut 0 PolyStructuredExits.empty onUnwind.statements uc fuel' = true →
+      AstStmtsLower krate ptrSize bundle pf argCount userLocals true true true (uwKind expectedKind) [] uOut 0 PolyStructuredExits.empty onUnwind.statements)
     (hcontSound : checkAstBlockLowers krate ptrSize bundle pf argCount userLocals true inCleanup canReturn
       expectedKind disabledBrks nextOut 0 exits rest rcert fuel' = true →
       AstStmtsLower krate ptrSize bundle pf argCount userLocals true inCleanup canReturn expectedKind disabledBrks nextOut 0 exits rest) :
@@ -1520,56 +1606,15 @@ private theorem checkCallStmtStep_sound {krate : MiniRust.LLBC.Crate} {ptrSize :
   | none => rw [hdrop] at h; simp at h
   | some res =>
     rw [hdrop] at h; rcases res with ⟨ss, term, kind⟩
-    cases ss with
-    | cons => simp at h
-    | nil =>
-      dsimp only at h; simp only [Bool.and_eq_true] at h; rcases h with ⟨hk, ⟨hcallM, huwOk⟩, hcont⟩
-      obtain rfl : expectedKind = kind := (bbKind_eq_of_beq' hk).symm
-      obtain ⟨fullSs, hblk, hle, hfd⟩ := polyBlockDrop?_eq_fullSs hdrop
-      have hrest := hcontSound hcont
-      have huwSpec : AstUnwindLower krate ptrSize bundle pf argCount userLocals expectedKind disabledBrks exits uwW? onUnwind := by
-        cases he : onUnwind.statements.isEmpty with
-        | true =>
-          rw [he] at huwOk; simp only [↓reduceIte, Bool.and_eq_true, Option.isNone_iff_eq_none] at huwOk
-          rw [huwOk.1.1]; exact .empty expectedKind disabledBrks exits onUnwind he
-        | false =>
-          rw [he] at huwOk; simp only [Bool.false_eq_true, ↓reduceIte] at huwOk
-          cases huwW : uwW? with
-          | none => rw [huwW] at huwOk; simp at huwOk
-          | some uwBb =>
-            rw [huwW] at huwOk
-            cases huwOut : uwOut? with
-            | none => rw [huwOut] at huwOk; simp at huwOk
-            | some uOut =>
-              rw [huwOut] at huwOk
-              cases huwC : uwCert? with
-              | none => rw [huwC] at huwOk; simp at huwOk
-              | some uc =>
-                rw [huwC] at huwOk; simp only [Bool.and_eq_true] at huwOk; rcases huwOk with ⟨hwrap, huc⟩
-                have hucSound := huwSound uOut uc huwOut huwC huc
-                by_cases heq : uwBb == uOut
-                · have heq' := beq_iff_eq.mp heq; subst heq'; exact .direct expectedKind disabledBrks exits uwBb onUnwind he hucSound
-                · simp only [heq, Bool.false_eq_true, ↓reduceIte] at hwrap
-                  cases hblkU : lookupBlock? pf.blocks uwBb with
-                  | none => rw [hblkU] at hwrap; simp at hwrap
-                  | some ublk =>
-                    rw [hblkU] at hwrap; rcases ublk with ⟨uSs, uTerm, uKind⟩
-                    cases uTerm with
-                    | Goto gt =>
-                      simp only [Bool.and_eq_true, beq_iff_eq] at hwrap; rcases hwrap with ⟨⟨huk, huDs⟩, rfl⟩
-                      obtain rfl : uKind = uwKind expectedKind := bbKind_eq_of_beq' huk
-                      exact .wrapped expectedKind disabledBrks exits uwBb gt uSs onUnwind he huDs hblkU hucSound
-                    | _ => simp at hwrap
-      cases term with
-      | Call callee cc cargs cdest nextOpt uwOpt =>
-        dsimp only at hcallM; simp only [Bool.and_eq_true] at hcallM
-        obtain ⟨nextStmts, deads, mDest, hnextW, hmDest, hdeads, hpack⟩ := checkCallNextWrapper_sound hcallM.2
-        exact .callStmt allowEmpty inCleanup canReturn expectedKind disabledBrks curBb stmtIdx nextW nextOut uwW? isPackedDest call dest onUnwind fullSs nextStmts deads (.Call callee cc cargs cdest nextOpt uwOpt) mDest cdest exits rest hblk hle hfd hmDest (checkCallFuncAndArgs_sound hcallM.1) hdeads hpack hnextW huwSpec hrest
-      | CallIndirect fnVal cc cargs cdest nextOpt uwOpt =>
-        dsimp only at hcallM; simp only [Bool.and_eq_true] at hcallM
-        obtain ⟨nextStmts, deads, mDest, hnextW, hmDest, hdeads, hpack⟩ := checkCallNextWrapper_sound hcallM.2
-        exact .callStmt allowEmpty inCleanup canReturn expectedKind disabledBrks curBb stmtIdx nextW nextOut uwW? isPackedDest call dest onUnwind fullSs nextStmts deads (.CallIndirect fnVal cc cargs cdest nextOpt uwOpt) mDest cdest exits rest hblk hle hfd hmDest (checkCallFuncAndArgs_sound hcallM.1) hdeads hpack hnextW huwSpec hrest
-      | _ => simp at hcallM
+    cases term with
+    | Call _ _ _ cdest _ _ =>
+      dsimp only at h; simp only [Bool.and_eq_true] at h
+      exact checkCallStmtStep_aux cdest hdrop h.1.1 h.1.2.1.1.1 h.1.2.1.1.2 h.1.2.1.2 h.1.2.2 h.2 huwSound hcontSound
+    | CallIndirect _ _ _ cdest _ _ =>
+      dsimp only at h; simp only [Bool.and_eq_true] at h
+      exact checkCallStmtStep_aux cdest hdrop h.1.1 h.1.2.1.1.1 h.1.2.1.1.2 h.1.2.1.2 h.1.2.2 h.2 huwSound hcontSound
+    | Goto _ | Unreachable | Return | StopUnwind _ | ResumeUnwind | Switch _ _ _
+    | Intrinsic _ _ _ _ | Drop _ _ _ _ _ _ _ _ | StartUnwind _ _ => simp at h
 
 private theorem checkDropPreciseStep_sound {krate : MiniRust.LLBC.Crate} {ptrSize : Nat} {bundle : PolyBundle}
     {pf : PolyFunction} {argCount : Nat} {userLocals : List Nat} {allowEmpty inCleanup canReturn : Bool}
@@ -1581,9 +1626,9 @@ private theorem checkDropPreciseStep_sound {krate : MiniRust.LLBC.Crate} {ptrSiz
       expectedKind disabledBrks curBb stmtIdx exits (.Drop place fnPtr .Precise onUnwind) rest
       (.dropPrecise nextOut uwOut? uwCert?) rcert (fuel' + 1) = true)
     (huwSound : ∀ uwBb uc, uwOut? = some uwBb → uwCert? = some uc →
-      checkAstBlockLowers krate ptrSize bundle pf argCount userLocals true true false (uwKind expectedKind)
-        disabledBrks uwBb 0 (exits.withNormal none) onUnwind.statements uc fuel' = true →
-      AstStmtsLower krate ptrSize bundle pf argCount userLocals true true false (uwKind expectedKind) disabledBrks uwBb 0 (exits.withNormal none) onUnwind.statements)
+      checkAstBlockLowers krate ptrSize bundle pf argCount userLocals true true true (uwKind expectedKind)
+        [] uwBb 0 PolyStructuredExits.empty onUnwind.statements uc fuel' = true →
+      AstStmtsLower krate ptrSize bundle pf argCount userLocals true true true (uwKind expectedKind) [] uwBb 0 PolyStructuredExits.empty onUnwind.statements)
     (hcontSound : checkAstBlockLowers krate ptrSize bundle pf argCount userLocals true inCleanup canReturn
       expectedKind disabledBrks nextOut 0 exits rest rcert fuel' = true →
       AstStmtsLower krate ptrSize bundle pf argCount userLocals true inCleanup canReturn expectedKind disabledBrks nextOut 0 exits rest) :
@@ -1598,24 +1643,26 @@ private theorem checkDropPreciseStep_sound {krate : MiniRust.LLBC.Crate} {ptrSiz
     | nil =>
       cases term with
       | Drop mPlace pt callee nOut uwOpt packAlign? packedSub? placeDeads =>
-        simp only [Bool.and_eq_true, beq_iff_eq, List.all_eq_true, Bool.not_eq_true'] at h
-        rcases h with ⟨⟨⟨⟨⟨⟨⟨⟨⟨hk, rfl⟩, rfl⟩, hpl⟩, hty⟩, hfp⟩, hpk⟩, hpds⟩, huwOk⟩, hcont⟩
-        obtain rfl : expectedKind = kind := (bbKind_eq_of_beq' hk).symm
-        obtain ⟨fullSs, hblk, hle, hfd⟩ := polyBlockDrop?_eq_fullSs hdrop
-        obtain ⟨hpa, hps⟩ := checkDropPrecisePacked_sound hpk
-        have hpds' : ∀ loc ∈ placeDeads, loc ∉ userLocals := fun loc hmem hm => absurd hm (of_decide_eq_false (hpds loc hmem))
-        refine .dropPrecise allowEmpty inCleanup canReturn expectedKind disabledBrks curBb stmtIdx nOut uwOpt place fnPtr onUnwind fullSs mPlace pt callee packAlign? packedSub? placeDeads exits rest hblk hle hfd hpl hty hfp hpa hps hpds' ?_ (hcontSound hcont)
-        cases he : onUnwind.statements.isEmpty with
-        | true => rw [he] at huwOk; simp only [↓reduceIte, Bool.and_eq_true, Option.isNone_iff_eq_none] at huwOk; rw [huwOk.1]; exact .empty expectedKind disabledBrks exits onUnwind he
-        | false =>
-          rw [he] at huwOk; simp only [Bool.false_eq_true, ↓reduceIte] at huwOk
-          cases huwO : uwOpt with
-          | none => rw [huwO] at huwOk; simp at huwOk
-          | some uwBb =>
-            rw [huwO] at huwOk
-            cases huwC : uwCert? with
-            | none => rw [huwC] at huwOk; simp at huwOk
-            | some uc => rw [huwC] at huwOk; dsimp only at huwOk; exact .direct expectedKind disabledBrks exits uwBb onUnwind he (huwSound uwBb uc huwO huwC huwOk)
+        cases placeDeads with
+        | cons => simp at h
+        | nil =>
+          simp only [Bool.and_eq_true, beq_iff_eq] at h
+          rcases h with ⟨⟨⟨⟨⟨⟨⟨⟨hk, rfl⟩, rfl⟩, hpl⟩, hty⟩, hfp⟩, hpk⟩, huwOk⟩, hcont⟩
+          obtain rfl : expectedKind = kind := (bbKind_eq_of_beq' hk).symm
+          obtain ⟨fullSs, hblk, hle, hfd⟩ := polyBlockDrop?_eq_fullSs hdrop
+          obtain ⟨hpa, hps⟩ := checkDropPrecisePacked_sound hpk
+          refine .dropPrecise allowEmpty inCleanup canReturn expectedKind disabledBrks curBb stmtIdx nOut uwOpt place fnPtr onUnwind fullSs mPlace pt callee packAlign? packedSub? exits rest hblk hle hfd hpl hty hfp hpa hps ?_ (hcontSound hcont)
+          cases he : onUnwind.statements.isEmpty with
+          | true => rw [he] at huwOk; simp only [↓reduceIte, Bool.and_eq_true, Option.isNone_iff_eq_none] at huwOk; rw [huwOk.1]; exact .empty expectedKind disabledBrks exits none onUnwind he
+          | false =>
+            rw [he] at huwOk; simp only [Bool.false_eq_true, ↓reduceIte] at huwOk
+            cases huwO : uwOpt with
+            | none => rw [huwO] at huwOk; simp at huwOk
+            | some uwBb =>
+              rw [huwO] at huwOk
+              cases huwC : uwCert? with
+              | none => rw [huwC] at huwOk; simp at huwOk
+              | some uc => rw [huwC] at huwOk; dsimp only at huwOk; exact .direct expectedKind disabledBrks exits uwBb onUnwind he (huwSound uwBb uc huwO huwC huwOk)
       | _ => simp at h
 
 private theorem checkBoxDerefTransmuteStep_sound {krate : MiniRust.LLBC.Crate} {ptrSize : Nat}
@@ -1751,7 +1798,7 @@ mutual
             | _ => simp at hdropM
         | nilResumeUnwind =>
           simp only [checkAstBlockLowers, Bool.and_eq_true, Option.isNone_iff_eq_none] at h
-          rcases h with ⟨⟨⟨hinC, hke⟩, hnorm⟩, hdropM⟩; subst hinC
+          rcases h with ⟨⟨⟨⟨hinC, hcanR⟩, hke⟩, hnorm⟩, hdropM⟩; subst hinC; subst hcanR
           have hkeq := bbKind_eq_of_beq' hke; subst hkeq
           cases hdrop : polyBlockDrop? pf.blocks curBb stmtIdx with
           | none => rw [hdrop] at hdropM; simp at hdropM
@@ -1762,11 +1809,11 @@ mutual
             | ResumeUnwind =>
               have hkeq2 := bbKind_eq_of_beq' hdropM; subst hkeq2
               obtain ⟨fullSs, hblk, hle, hfd⟩ := polyBlockDrop?_eq_fullSs hdrop
-              exact .nilResumeUnwind allowEmpty canReturn disabledBrks curBb stmtIdx fullSs exits hnorm hblk hle hfd
+              exact .nilResumeUnwind allowEmpty disabledBrks curBb stmtIdx fullSs exits hnorm hblk hle hfd
             | _ => simp at hdropM
         | nilAbort =>
           simp only [checkAstBlockLowers, Bool.and_eq_true, Option.isNone_iff_eq_none] at h
-          rcases h with ⟨⟨⟨hinC, hne⟩, hnorm⟩, hdropM⟩; subst hinC
+          rcases h with ⟨⟨⟨⟨hinC, hcanR⟩, hne⟩, hnorm⟩, hdropM⟩; subst hinC; subst hcanR
           have hne' := bbKind_ne_of_bne hne
           cases hdrop : polyBlockDrop? pf.blocks curBb stmtIdx with
           | none => rw [hdrop] at hdropM; simp at hdropM
@@ -1777,9 +1824,15 @@ mutual
             case Intrinsic op args rp nxt =>
               cases op <;> try simp at hdropM
               cases args <;> cases nxt <;> try simp at hdropM
-              have hkeq2 := bbKind_eq_of_beq' hdropM; subst hkeq2
-              obtain ⟨fullSs, hblk, hle, hfd⟩ := polyBlockDrop?_eq_fullSs hdrop
-              exact .nilAbort allowEmpty canReturn kind disabledBrks curBb stmtIdx fullSs rp exits hnorm hne' hblk hle hfd
+              cases rp with
+              | Local rpid =>
+                cases rpid with
+                | succ _ => simp at hdropM
+                | zero =>
+                  have hkeq2 := bbKind_eq_of_beq' hdropM; subst hkeq2
+                  obtain ⟨fullSs, hblk, hle, hfd⟩ := polyBlockDrop?_eq_fullSs hdrop
+                  exact .nilAbort allowEmpty kind disabledBrks curBb stmtIdx fullSs exits hnorm hne' hblk hle hfd
+              | _ => simp at hdropM
         | step _ _ | deadTerm _ => simp [checkAstBlockLowers] at h
       | cons stmt rest =>
         cases cert with
@@ -1816,12 +1869,12 @@ mutual
             simp only [↓reduceIte, Bool.and_eq_true] at h
             exact .storageLiveSkip allowEmpty inCleanup canReturn expectedKind disabledBrks curBb stmtIdx loc exits rest h.1 (checkAstBlockLowers_sound krate ptrSize bundle pf argCount userLocals allowEmpty inCleanup canReturn expectedKind disabledBrks curBb stmtIdx exits rest rcert fuel' h.2)
           | false =>
-            simp only [Bool.false_eq_true, ↓reduceIte, Bool.and_eq_true, Bool.not_eq_true'] at h; rcases h with ⟨⟨hskip, hst⟩, hrest⟩
+            simp only [Bool.false_eq_true, ↓reduceIte, Bool.and_eq_true, Bool.not_eq_true'] at h; rcases h with ⟨⟨⟨hskip, hmem⟩, hst⟩, hrest⟩
             cases hblk : polyBlockStmtAtKind? pf.blocks curBb stmtIdx expectedKind with
             | none => rw [hblk] at hst; simp at hst
             | some s =>
               rw [hblk] at hst; cases s <;> simp at hst; subst hst
-              exact .storageLiveEmit allowEmpty inCleanup canReturn expectedKind disabledBrks curBb stmtIdx _ exits rest hskip hblk (checkAstBlockLowers_sound krate ptrSize bundle pf argCount userLocals allowEmpty inCleanup canReturn expectedKind disabledBrks curBb (stmtIdx + 1) exits rest rcert fuel' hrest)
+              exact .storageLiveEmit allowEmpty inCleanup canReturn expectedKind disabledBrks curBb stmtIdx _ exits rest hskip (List.contains_iff_mem.mp hmem) hblk (checkAstBlockLowers_sound krate ptrSize bundle pf argCount userLocals allowEmpty inCleanup canReturn expectedKind disabledBrks curBb (stmtIdx + 1) exits rest rcert fuel' hrest)
         | _ => simp [checkAstStepCont] at h
       | StorageDead loc =>
         cases scert with
@@ -1832,12 +1885,12 @@ mutual
             simp only [↓reduceIte, Bool.and_eq_true] at h
             exact .storageDeadSkip allowEmpty inCleanup canReturn expectedKind disabledBrks curBb stmtIdx loc exits rest h.1 (checkAstBlockLowers_sound krate ptrSize bundle pf argCount userLocals allowEmpty inCleanup canReturn expectedKind disabledBrks curBb stmtIdx exits rest rcert fuel' h.2)
           | false =>
-            simp only [Bool.false_eq_true, ↓reduceIte, Bool.and_eq_true, Bool.not_eq_true'] at h; rcases h with ⟨⟨hskip, hst⟩, hrest⟩
+            simp only [Bool.false_eq_true, ↓reduceIte, Bool.and_eq_true, Bool.not_eq_true'] at h; rcases h with ⟨⟨⟨hskip, hmem⟩, hst⟩, hrest⟩
             cases hblk : polyBlockStmtAtKind? pf.blocks curBb stmtIdx expectedKind with
             | none => rw [hblk] at hst; simp at hst
             | some s =>
               rw [hblk] at hst; cases s <;> simp at hst; subst hst
-              exact .storageDeadEmit allowEmpty inCleanup canReturn expectedKind disabledBrks curBb stmtIdx _ exits rest hskip hblk (checkAstBlockLowers_sound krate ptrSize bundle pf argCount userLocals allowEmpty inCleanup canReturn expectedKind disabledBrks curBb (stmtIdx + 1) exits rest rcert fuel' hrest)
+              exact .storageDeadEmit allowEmpty inCleanup canReturn expectedKind disabledBrks curBb stmtIdx _ exits rest hskip (List.contains_iff_mem.mp hmem) hblk (checkAstBlockLowers_sound krate ptrSize bundle pf argCount userLocals allowEmpty inCleanup canReturn expectedKind disabledBrks curBb (stmtIdx + 1) exits rest rcert fuel' hrest)
         | _ => simp [checkAstStepCont] at h
       | PlaceMention place =>
         cases scert with
@@ -1925,7 +1978,7 @@ mutual
         | _ => simp [checkAstStepCont] at h
       | Assert data onUnwind =>
         cases scert with
-        | assertStmt okTgt abortBb nextOut hasOkWrap => exact checkAssertStmtStep_sound h (fun hc => checkAstBlockLowers_sound krate ptrSize bundle pf argCount userLocals true inCleanup canReturn expectedKind disabledBrks nextOut 0 exits rest rcert fuel' hc)
+        | assertStmt abortBb nextOut => exact checkAssertStmtStep_sound h (fun hc => checkAstBlockLowers_sound krate ptrSize bundle pf argCount userLocals true inCleanup canReturn expectedKind disabledBrks nextOut 0 exits rest rcert fuel' hc)
         | _ => simp [checkAstStepCont] at h
       | Loop body =>
         cases scert with
@@ -1977,7 +2030,7 @@ mutual
       | Call call dest onUnwind =>
         cases scert with
         | callStmt nextW nextOut uwW? uwOut? isPackedDest uwCert? =>
-          exact checkCallStmtStep_sound h (fun uOut uc _ _ hc => checkAstBlockLowers_sound krate ptrSize bundle pf argCount userLocals true true false (uwKind expectedKind) disabledBrks uOut 0 (exits.withNormal none) onUnwind.statements uc fuel' hc) (fun hc => checkAstBlockLowers_sound krate ptrSize bundle pf argCount userLocals true inCleanup canReturn expectedKind disabledBrks nextOut 0 exits rest rcert fuel' hc)
+          exact checkCallStmtStep_sound h (fun uOut uc _ _ hc => checkAstBlockLowers_sound krate ptrSize bundle pf argCount userLocals true true true (uwKind expectedKind) [] uOut 0 PolyStructuredExits.empty onUnwind.statements uc fuel' hc) (fun hc => checkAstBlockLowers_sound krate ptrSize bundle pf argCount userLocals true inCleanup canReturn expectedKind disabledBrks nextOut 0 exits rest rcert fuel' hc)
         | _ => simp [checkAstStepCont] at h
       | Drop place fnPtr dropKind onUnwind =>
         cases dropKind with
@@ -1992,21 +2045,24 @@ mutual
               cases ss with
               | nil => simp at hdropM
               | cons s0 deads =>
-                cases s0 with
-                | PlaceMention mPlace =>
-                  cases term with
-                  | Goto tgt =>
-                    simp only [Bool.and_eq_true, beq_iff_eq] at hdropM; rcases hdropM with ⟨⟨⟨⟨hk, rfl⟩, hpl⟩, hdeads⟩, hcont⟩
-                    have hkeq := bbKind_eq_of_beq' hk; subst hkeq; obtain ⟨fullSs, hblk, hle, hfd⟩ := polyBlockDrop?_eq_fullSs hdrop
-                    have hrest' := checkAstBlockLowers_sound krate ptrSize bundle pf argCount userLocals true inCleanup canReturn kind disabledBrks tgt 0 exits rest rcert fuel' hcont
-                    exact .dropConditional allowEmpty inCleanup canReturn kind disabledBrks curBb stmtIdx tgt place fnPtr onUnwind fullSs deads mPlace exits rest hnoop hpl hdeads hblk hle hfd hrest'
+                cases deads with
+                | cons => simp at hdropM
+                | nil =>
+                  cases s0 with
+                  | PlaceMention mPlace =>
+                    cases term with
+                    | Goto tgt =>
+                      simp only [Bool.and_eq_true, beq_iff_eq] at hdropM; rcases hdropM with ⟨⟨⟨hk, rfl⟩, hpl⟩, hcont⟩
+                      have hkeq := bbKind_eq_of_beq' hk; subst hkeq; obtain ⟨fullSs, hblk, hle, hfd⟩ := polyBlockDrop?_eq_fullSs hdrop
+                      have hrest' := checkAstBlockLowers_sound krate ptrSize bundle pf argCount userLocals true inCleanup canReturn kind disabledBrks tgt 0 exits rest rcert fuel' hcont
+                      exact .dropConditional allowEmpty inCleanup canReturn kind disabledBrks curBb stmtIdx tgt place fnPtr onUnwind fullSs mPlace exits rest hnoop hpl hblk hle hfd hrest'
+                    | _ => simp at hdropM
                   | _ => simp at hdropM
-                | _ => simp at hdropM
           | _ => simp [checkAstStepCont] at h
         | Precise =>
           cases scert with
           | dropPrecise nextOut uwOut? uwCert? =>
-            exact checkDropPreciseStep_sound h (fun uwBb uc _ _ hc => checkAstBlockLowers_sound krate ptrSize bundle pf argCount userLocals true true false (uwKind expectedKind) disabledBrks uwBb 0 (exits.withNormal none) onUnwind.statements uc fuel' hc) (fun hc => checkAstBlockLowers_sound krate ptrSize bundle pf argCount userLocals true inCleanup canReturn expectedKind disabledBrks nextOut 0 exits rest rcert fuel' hc)
+            exact checkDropPreciseStep_sound h (fun uwBb uc _ _ hc => checkAstBlockLowers_sound krate ptrSize bundle pf argCount userLocals true true true (uwKind expectedKind) [] uwBb 0 PolyStructuredExits.empty onUnwind.statements uc fuel' hc) (fun hc => checkAstBlockLowers_sound krate ptrSize bundle pf argCount userLocals true inCleanup canReturn expectedKind disabledBrks nextOut 0 exits rest rcert fuel' hc)
           | _ => simp [checkAstStepCont] at h
       | _ => cases scert <;> simp [checkAstStepCont] at h
   termination_by fuel
@@ -2041,11 +2097,19 @@ mutual
               | Intrinsic op args rp nxt =>
                 cases op <;> try simp at h
                 cases args <;> cases nxt <;> try simp at h
-                have hkeq := bbKind_eq_of_beq' h.1; subst hkeq
-                exact .returnStmt allowEmpty inCleanup canReturn kind disabledBrks curBb stmtIdx fullSs (.Intrinsic .Abort [] rp none) exits rest hblk hle hfd (Or.inr (Or.inl ⟨bbKind_ne_of_bne h.2, rp, rfl⟩))
+                cases rp with
+                | Local rpid =>
+                  cases rpid with
+                  | succ _ => simp at h
+                  | zero =>
+                    simp only [Bool.and_eq_true] at h
+                    have hkeq := bbKind_eq_of_beq' h.1; subst hkeq
+                    exact .returnStmt allowEmpty inCleanup canReturn kind disabledBrks curBb stmtIdx fullSs (.Intrinsic .Abort [] (.Local 0) none) exits rest hblk hle hfd (Or.inr (Or.inl ⟨bbKind_ne_of_bne h.2, rfl⟩))
+                | _ => simp at h
               | Goto retBb =>
-                simp only [Bool.and_eq_true, beq_iff_eq] at h; have hkeq := bbKind_eq_of_beq' h.1; subst hkeq
-                exact .returnStmt allowEmpty inCleanup canReturn kind disabledBrks curBb stmtIdx fullSs (.Goto retBb) exits rest hblk hle hfd (Or.inr (Or.inr ⟨retBb, rfl, h.2⟩))
+                simp only [Bool.and_eq_true, beq_iff_eq] at h
+                have hkeq := bbKind_eq_of_beq' h.1.1; have hreg := bbKind_eq_of_beq' h.1.2; subst hkeq; subst hreg
+                exact .returnStmt allowEmpty inCleanup canReturn .Regular disabledBrks curBb stmtIdx fullSs (.Goto retBb) exits rest hblk hle hfd (Or.inr (Or.inr ⟨rfl, retBb, rfl, h.2⟩))
               | _ => simp at h
         | _ => simp [checkAstStepDead] at h
       | Break depth =>
@@ -2121,8 +2185,15 @@ mutual
               | Intrinsic op args rp nxt =>
                 cases op <;> try simp at h
                 cases args <;> cases nxt <;> try simp at h
-                have hkeq := bbKind_eq_of_beq' h.1; subst hkeq
-                exact .unwindResumeStmt allowEmpty inCleanup canReturn kind disabledBrks curBb stmtIdx fullSs (.Intrinsic .Abort [] rp none) exits rest hblk hle hfd (Or.inr ⟨bbKind_ne_of_bne h.2, rp, rfl⟩)
+                cases rp with
+                | Local rpid =>
+                  cases rpid with
+                  | succ _ => simp at h
+                  | zero =>
+                    simp only [Bool.and_eq_true] at h
+                    have hkeq := bbKind_eq_of_beq' h.1; subst hkeq
+                    exact .unwindResumeStmt allowEmpty inCleanup canReturn kind disabledBrks curBb stmtIdx fullSs (.Intrinsic .Abort [] (.Local 0) none) exits rest hblk hle hfd (Or.inr ⟨bbKind_ne_of_bne h.2, rfl⟩)
+                | _ => simp at h
               | _ => simp at h
         | _ => simp [checkAstStepDead] at h
       | UnwindTerminate funId =>
@@ -2133,16 +2204,20 @@ mutual
           | none => rw [hdrop] at h; simp at h
           | some res =>
             rw [hdrop] at h; rcases res with ⟨ss, term, kind⟩
-            cases ss with
-            | cons => simp at h
-            | nil =>
-              cases term with
-              | Intrinsic op args rp nxt =>
-                cases op <;> try simp at h
-                cases args <;> cases nxt <;> try simp at h
-                have hkeq := bbKind_eq_of_beq' h; subst hkeq; obtain ⟨fullSs, hblk, hle, hfd⟩ := polyBlockDrop?_eq_fullSs hdrop
-                exact .unwindTerminateStmt allowEmpty inCleanup canReturn kind disabledBrks curBb stmtIdx funId fullSs rp exits rest hblk hle hfd
+            cases ss with | cons => simp at h | nil =>
+            cases term with
+            | Intrinsic op args rp nxt =>
+              cases op <;> try simp at h
+              cases args <;> cases nxt <;> try simp at h
+              cases rp with
+              | Local rpid =>
+                cases rpid with
+                | succ _ => simp at h
+                | zero =>
+                  have hkeq := bbKind_eq_of_beq' h; subst hkeq; obtain ⟨fullSs, hblk, hle, hfd⟩ := polyBlockDrop?_eq_fullSs hdrop
+                  exact .unwindTerminateStmt allowEmpty inCleanup canReturn kind disabledBrks curBb stmtIdx funId fullSs exits rest hblk hle hfd
               | _ => simp at h
+            | _ => simp at h
         | _ => simp [checkAstStepDead] at h
       | Panic call onUnwind =>
         cases scert with
@@ -2152,16 +2227,20 @@ mutual
           | none => rw [hdrop] at h; simp at h
           | some res =>
             rw [hdrop] at h; rcases res with ⟨ss, term, kind⟩
-            cases ss with
-            | cons => simp at h
-            | nil =>
-              cases term with
-              | Intrinsic op args rp nxt =>
-                cases op <;> try simp at h
-                cases args <;> cases nxt <;> try simp at h
-                have hkeq := bbKind_eq_of_beq' h; subst hkeq; obtain ⟨fullSs, hblk, hle, hfd⟩ := polyBlockDrop?_eq_fullSs hdrop
-                exact .panicStmt allowEmpty inCleanup canReturn kind disabledBrks curBb stmtIdx call onUnwind fullSs rp exits rest hblk hle hfd
+            cases ss with | cons => simp at h | nil =>
+            cases term with
+            | Intrinsic op args rp nxt =>
+              cases op <;> try simp at h
+              cases args <;> cases nxt <;> try simp at h
+              cases rp with
+              | Local rpid =>
+                cases rpid with
+                | succ _ => simp at h
+                | zero =>
+                  have hkeq := bbKind_eq_of_beq' h; subst hkeq; obtain ⟨fullSs, hblk, hle, hfd⟩ := polyBlockDrop?_eq_fullSs hdrop
+                  exact .panicStmt allowEmpty inCleanup canReturn kind disabledBrks curBb stmtIdx call onUnwind fullSs exits rest hblk hle hfd
               | _ => simp at h
+            | _ => simp at h
         | _ => simp [checkAstStepDead] at h
       | Loop body =>
         cases scert with
@@ -2214,21 +2293,21 @@ mutual
   theorem checkAstSwitchBranch_sound (krate : MiniRust.LLBC.Crate) (ptrSize : Nat) (bundle : PolyBundle) (pf : PolyFunction)
       (argCount : Nat) (userLocals : List Nat) (inCleanup canReturn : Bool) (expectedKind : BbKind)
       (disabledBrks : List Nat) (exits : PolyStructuredExits) (branches : List MiniRust.LLBC.Block)
-      (idx tgtBb : Nat) (info : Nat × Option Nat × AstBlockCert) (fuel : Nat)
+      (idx tgtBb : Nat) (info : Nat × AstBlockCert) (fuel : Nat)
       (h : checkAstSwitchBranch krate ptrSize bundle pf argCount userLocals inCleanup canReturn expectedKind disabledBrks exits branches idx tgtBb info fuel = true) :
       AstSwitchBranchLower krate ptrSize bundle pf argCount userLocals inCleanup canReturn expectedKind disabledBrks exits branches idx tgtBb := by
     cases fuel with
     | zero => simp [checkAstSwitchBranch] at h
     | succ fuel' =>
-      rcases info with ⟨branchEntry, wrap?, brCert⟩; simp only [checkAstSwitchBranch] at h
+      rcases info with ⟨branchEntry, brCert⟩; simp only [checkAstSwitchBranch] at h
       cases hbr : branches[idx]? with
       | none => rw [hbr] at h; simp at h
       | some br =>
-        rw [hbr] at h; simp only [Bool.and_eq_true] at h
-        exact .mk inCleanup canReturn expectedKind disabledBrks exits branches idx tgtBb branchEntry wrap? br hbr
-          (checkAstSwitchTarget_sound h.1)
+        rw [hbr] at h; simp only [Bool.and_eq_true, beq_iff_eq] at h
+        rcases h with ⟨rfl, hbrSound⟩
+        exact .mk inCleanup canReturn expectedKind disabledBrks exits branches idx tgtBb br hbr
           (checkAstBlockLowers_sound krate ptrSize bundle pf argCount userLocals
-            true inCleanup canReturn expectedKind disabledBrks branchEntry 0 exits br.statements brCert fuel' h.2)
+            true inCleanup canReturn expectedKind disabledBrks tgtBb 0 exits br.statements brCert fuel' hbrSound)
   termination_by fuel
 
   theorem checkAstSwitchCases_sound (krate : MiniRust.LLBC.Crate) (ptrSize : Nat)
@@ -2237,7 +2316,7 @@ mutual
       (disabledBrks : List Nat) (exits : PolyStructuredExits)
       (branches : List MiniRust.LLBC.Block)
       (cs : List (MiniRust.LLBC.ConstExpr × Nat)) (mcs : List (Int × Nat))
-      (infos : List (Nat × Option Nat × AstBlockCert)) (fuel : Nat)
+      (infos : List (Nat × AstBlockCert)) (fuel : Nat)
       (h : checkAstSwitchCases krate ptrSize bundle pf argCount userLocals
         inCleanup canReturn expectedKind disabledBrks exits branches cs mcs infos fuel = true) :
       AstSwitchCasesLower krate ptrSize bundle pf argCount userLocals
@@ -2294,14 +2373,14 @@ theorem checkAstFunLowers_sound {krate : MiniRust.LLBC.Crate} {ptrSize : Nat}
     obtain ⟨hbids', hblt, _⟩ := blockIdsHalfValid_sound hbids
     obtain ⟨hlids', hllt, _, hblt2⟩ := localIdsHalfValid_sound hlids
     have hsbtys' := checkSbLocalsLower_sound hsbtys
-    have hld0' : ∃ ld0 ∈ sb.locals, ld0.index = 0 ∧ LLBCTyEq ld0.ty fd.signature.output := by
+    have hld0' : ∃ ld0 ∈ sb.locals, ld0.index = 0 ∧ ld0.ty.eraseRegions = fd.signature.output.eraseRegions := by
       cases hf : sb.locals.find? (·.index == 0) with
       | none => rw [hf] at hld0; simp at hld0
       | some ld0 =>
         rw [hf] at hld0
-        exact ⟨ld0, List.mem_of_find?_eq_some hf, beq_iff_eq.mp (by simpa using List.find?_some hf), hld0⟩
+        exact ⟨ld0, List.mem_of_find?_eq_some hf, beq_iff_eq.mp (by simpa using List.find?_some hf), llbcTyEqModRegions_sound hld0⟩
     have hinputs' : ∀ (i : Nat) (argTy : MiniRust.LLBC.Ty), fd.signature.inputs[i]? = some argTy →
-        ∃ ldi ∈ sb.locals, ldi.index = i + 1 ∧ LLBCTyEq ldi.ty argTy :=
+        ∃ ldi ∈ sb.locals, ldi.index = i + 1 ∧ ldi.ty.eraseRegions = argTy.eraseRegions :=
       fun i argTy hget => by
         simpa [Nat.add_comm] using checkSigInputsMatchLocals_sound hinputs hget
     cases hblk0 : lookupBlock? pf.blocks 0 with
@@ -2449,18 +2528,63 @@ theorem polyStructuredAux_of_withNormal_none {blocks : PolyBlockMap} {a : Bool}
     subst hex
     exact .assert a db e ok fb ss k cond exp fss fk fret exits hblk hfb (ih rfl)
 
-theorem AstSwitchTarget.toPolyStructuredAux {blocks : PolyBlockMap} {userLocals : List Nat}
-    {expectedKind : BbKind} {disabledBrks : List Nat} {tgtBb branchEntry : Nat}
-    {wrap? : Option Nat} {exits : PolyStructuredExits}
-    (htgt : AstSwitchTarget blocks userLocals expectedKind tgtBb branchEntry wrap?)
-    (hbr : PolyStructuredAux blocks true disabledBrks branchEntry exits) :
-    PolyStructuredAux blocks true disabledBrks tgtBb exits := by
-  cases htgt with
-  | direct => exact hbr
-  | wrapped _ _ ds _ hblk =>
-    exact .seq true disabledBrks tgtBb branchEntry exits
-      (.stmts true disabledBrks tgtBb branchEntry ds expectedKind (exits.withNormal (some branchEntry)) hblk rfl)
-      hbr
+theorem polyStructuredAux_weaken_exits_sub {blocks : PolyBlockMap} {a : Bool}
+    {db1 db2 : List Nat} {entry : Nat} {ex1 ex2 : PolyStructuredExits}
+    (h : PolyStructuredAux blocks a db1 entry ex1)
+    (hnorm : ex1.normal = ex2.normal)
+    (hret : ∀ r, ex1.ret = some r → ex2.ret = some r)
+    (habort : ∀ ab, ex1.abort = some ab → ex2.abort = some ab)
+    (hcont : ∀ (i t : Nat), ex1.cont[i]? = some t → ex2.cont[i]? = some t)
+    (hbrk : ∀ (i t : Nat), i ∉ db1 → ex1.brk[i]? = some t → i ∉ db2 ∧ ex2.brk[i]? = some t) :
+    PolyStructuredAux blocks a db2 entry ex2 := by
+  induction h generalizing db2 ex2 with
+  | empty _ bb _ hn => exact .empty db2 bb ex2 (hnorm ▸ hn)
+  | stmts a _ e nxt ss k _ hblk hn => exact .stmts a db2 e nxt ss k ex2 hblk (hnorm ▸ hn)
+  | seq a _ e m _ _ _ ih1 ih2 => exact .seq a db2 e m ex2 (ih1 rfl hret habort hcont hbrk) (ih2 hnorm hret habort hcont hbrk)
+  | switch a _ e ss k sc cs fb _ hblk _ _ ihcs ihfb =>
+    exact .switch a db2 e ss k sc cs fb ex2 hblk (fun p hp => ihcs p hp hnorm hret habort hcont hbrk) (ihfb hnorm hret habort hcont hbrk)
+  | loop a db1_loop hd brkBb ex1_loop hnorm1 _ ih =>
+    refine .loop a db2 hd brkBb ex2 (fun n hn => hnorm1 n (hnorm.trans hn)) (ih rfl hret habort (fun i t ht => by cases i with | zero => exact ht | succ k => exact hcont k t ht) ?_)
+    intro i t hi ht; cases i with
+    | zero =>
+      have hnn2 : ex2.normal.isNone = false := by
+        cases hno : ex1_loop.normal.isNone
+        · rw [← hnorm]; exact hno
+        · exfalso; apply hi; simp [hno]
+      refine ⟨fun hm => ?_, ht⟩; simp only [hnn2, Bool.false_eq_true, ↓reduceIte, List.nil_append, List.mem_map] at hm; rcases hm with ⟨_, _, hs⟩; cases hs
+    | succ k =>
+      obtain ⟨hk2, hb2⟩ := hbrk k t (fun hm => hi (by simp [hm])) ht
+      refine ⟨fun hm => ?_, hb2⟩
+      simp only [List.mem_append, List.mem_map] at hm
+      rcases hm with hm0 | ⟨y, hy, hyEq⟩
+      · cases hnn : ex2.normal.isNone <;> rw [hnn] at hm0 <;> simp at hm0
+      · exact hk2 (by cases hyEq; exact hy)
+  | brk a _ e ss k d tgt _ hnd hblk hg => obtain ⟨hnd2, hg2⟩ := hbrk d tgt hnd hg; exact .brk a db2 e ss k d tgt ex2 hnd2 hblk hg2
+  | cont a _ e ss k d tgt _ hblk hg => exact .cont a db2 e ss k d tgt ex2 hblk (hcont d tgt hg)
+  | ret a _ e ss k _ hblk => exact .ret a db2 e ss k ex2 hblk
+  | retGoto a _ e rbb ss k _ hblk hr => exact .retGoto a db2 e rbb ss k ex2 hblk (hret rbb hr)
+  | abort a _ e ss k rp _ hblk => exact .abort a db2 e ss k rp ex2 hblk
+  | abortGoto a _ e abb ss k _ hblk ha => exact .abortGoto a db2 e abb ss k ex2 hblk (habort abb ha)
+  | unreachable a _ e ss k _ hblk => exact .unreachable a db2 e ss k ex2 hblk
+  | resumeUnwind a _ e ss k _ hblk => exact .resumeUnwind a db2 e ss k ex2 hblk
+  | call a _ e ss k cal cc args rp no uo _ hblk _ _ ihn ihu =>
+    exact .call a db2 e ss k cal cc args rp no uo ex2 hblk (fun b hb => ihn b hb hnorm hret habort hcont hbrk) (fun b hb => ihu b hb rfl hret habort hcont hbrk)
+  | callIndirect a _ e ss k fv cc args rp no uo _ hblk _ _ ihn ihu =>
+    exact .callIndirect a db2 e ss k fv cc args rp no uo ex2 hblk (fun b hb => ihn b hb hnorm hret habort hcont hbrk) (fun b hb => ihu b hb rfl hret habort hcont hbrk)
+  | intrinsic a _ e ss k op args rp no _ hblk _ ihn =>
+    exact .intrinsic a db2 e ss k op args rp no ex2 hblk (fun b hb => ihn b hb hnorm hret habort hcont hbrk)
+  | drop a _ e ss k pl ty cal nb uo pa ps pds _ hblk _ _ ihn ihu =>
+    exact .drop a db2 e ss k pl ty cal nb uo pa ps pds ex2 hblk (ihn hnorm hret habort hcont hbrk) (fun b hb => ihu b hb rfl hret habort hcont hbrk)
+  | assert a _ e ok fb ss k cond exp fss fk fret _ hblk hfb _ ih =>
+    exact .assert a db2 e ok fb ss k cond exp fss fk fret ex2 hblk hfb (ih hnorm hret habort hcont hbrk)
+
+theorem polyStructuredAux_weaken_empty {blocks : PolyBlockMap} {a : Bool}
+    {db : List Nat} {entry : Nat} {exits : PolyStructuredExits}
+    (h : PolyStructuredAux blocks a [] entry PolyStructuredExits.empty) :
+    PolyStructuredAux blocks a db entry (exits.withNormal none) :=
+  polyStructuredAux_weaken_exits_sub h rfl
+    (fun _ hr => by cases hr) (fun _ ha => by cases ha)
+    (fun _ _ hc => by simp at hc) (fun _ _ _ hb => by simp at hb)
 
 /-- Bridge from `AstStmtsLower` at ANY `(curBb, stmtIdx)` to `StructLowering.PolyStructuredAux`. -/
 theorem AstStmtsLower_to_PolyStructuredAux {krate : MiniRust.LLBC.Crate} {ptrSize : Nat}
@@ -2474,7 +2598,7 @@ theorem AstStmtsLower_to_PolyStructuredAux {krate : MiniRust.LLBC.Crate} {ptrSiz
   @AstStmtsLower.rec krate ptrSize bundle pf argCount userLocals
     (fun allowEmpty _ _ _ disabledBrks curBb _ exits _ _ =>
       PolyStructuredAux pf.blocks allowEmpty disabledBrks curBb exits)
-    (fun _ disabledBrks exits uwOpt _ _ =>
+    (fun _ disabledBrks exits _ uwOpt _ _ =>
       ∀ uwBb, uwOpt = some uwBb → PolyStructuredAux pf.blocks true disabledBrks uwBb (exits.withNormal none))
     (fun _ _ _ disabledBrks exits _ _ tgtBb _ =>
       PolyStructuredAux pf.blocks true disabledBrks tgtBb exits)
@@ -2486,23 +2610,23 @@ theorem AstStmtsLower_to_PolyStructuredAux {krate : MiniRust.LLBC.Crate} {ptrSiz
     (fun a db curBb _ fullSs exits _ hblk _ _ => .ret a db curBb fullSs .Regular exits hblk)
     (fun a db curBb _ retBb fullSs exits _ hblk _ _ hr =>
       .retGoto a db curBb retBb fullSs .Regular exits hblk hr)
-    (fun a _ db curBb _ fullSs exits _ hblk _ _ => .resumeUnwind a db curBb fullSs .Cleanup exits hblk)
-    (fun a _ kind db curBb _ fullSs rp exits _ _ hblk _ _ => .abort a db curBb fullSs kind rp exits hblk)
+    (fun a db curBb _ fullSs exits _ hblk _ _ => .resumeUnwind a db curBb fullSs .Cleanup exits hblk)
+    (fun a kind db curBb _ fullSs exits _ _ hblk _ _ => .abort a db curBb fullSs kind (.Local 0) exits hblk)
     (fun _ _ _ _ _ _ _ _ _ _ ih => ih)
     (fun _ _ _ _ _ _ _ _ _ _ _ _ ih => ih)
-    (fun _ _ _ _ _ _ _ _ _ _ _ _ _ ih => ih)
+    (fun _ _ _ _ _ _ _ _ _ _ _ _ _ _ ih => ih)
     (fun _ _ _ _ _ _ _ _ _ _ _ _ ih => ih)
-    (fun _ _ _ _ _ _ _ _ _ _ _ _ _ ih => ih)
+    (fun _ _ _ _ _ _ _ _ _ _ _ _ _ _ ih => ih)
     (fun _ _ _ _ _ _ _ _ _ _ _ _ _ _ ih => ih)
     (fun _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ ih => ih)
     (fun _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ ih => ih)
     (fun _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ ih => ih)
     (fun _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ ih => ih)
     (fun a _ _ kind db curBb _ fullSs term exits _ hblk _ _ hterm => by
-      rcases hterm with ⟨rfl, rfl⟩ | ⟨_, rp, rfl⟩ | ⟨retBb, rfl, hret⟩
+      rcases hterm with ⟨rfl, rfl⟩ | ⟨_, rfl⟩ | ⟨rfl, retBb, rfl, hret⟩
       · exact .ret a db curBb fullSs .Regular exits hblk
-      · exact .abort a db curBb fullSs kind rp exits hblk
-      · exact .retGoto a db curBb retBb fullSs kind exits hblk hret)
+      · exact .abort a db curBb fullSs kind (.Local 0) exits hblk
+      · exact .retGoto a db curBb retBb fullSs .Regular exits hblk hret)
     (fun a _ _ kind db curBb _ depth target fullSs exits _ hnd hbrk hblk _ _ =>
       .brk a db curBb fullSs kind depth target exits hnd hblk hbrk)
     (fun a _ _ kind db curBb _ depth target fullSs exits _ hcont hblk _ _ =>
@@ -2510,24 +2634,20 @@ theorem AstStmtsLower_to_PolyStructuredAux {krate : MiniRust.LLBC.Crate} {ptrSiz
     (fun a _ _ kind db curBb _ fullSs exits _ hblk _ _ =>
       .unreachable a db curBb fullSs kind exits hblk)
     (fun a _ _ kind db curBb _ fullSs term exits _ hblk _ _ hterm => by
-      rcases hterm with ⟨rfl, rfl⟩ | ⟨_, rp, rfl⟩
+      rcases hterm with ⟨rfl, rfl⟩ | ⟨_, rfl⟩
       · exact .resumeUnwind a db curBb fullSs .Cleanup exits hblk
-      · exact .abort a db curBb fullSs kind rp exits hblk)
-    (fun a _ _ kind db curBb _ _ fullSs rp exits _ hblk _ _ =>
-      .abort a db curBb fullSs kind rp exits hblk)
-    (fun a _ _ kind db curBb _ _ _ fullSs rp exits _ hblk _ _ =>
-      .abort a db curBb fullSs kind rp exits hblk)
-    (fun a _ _ kind db curBb _ okTgt abortBb nextOut hasOkWrap data _ fullSs failSs u8Id mCond
-        exits _ hblk _ _ _ _ _ hfb hwrap _ hrestPoly => by
-      have hokPoly : PolyStructuredAux pf.blocks true db okTgt exits := by
-        rcases hwrap with ⟨_, rfl⟩ | ⟨_, wSs, _, hwBlk⟩
-        · exact hrestPoly
-        · exact .seq true db okTgt nextOut exits (.stmts true db okTgt nextOut wSs kind (exits.withNormal (some nextOut)) hwBlk rfl) hrestPoly
-      refine .switch a db curBb fullSs kind (.UnOp (.Cast (.Transmute u8Id)) mCond) [(if data.expected then 1 else 0, okTgt)] abortBb exits hblk ?_ ?_
-      · intro p hp; rcases List.mem_singleton.mp hp with rfl; exact hokPoly
+      · exact .abort a db curBb fullSs kind (.Local 0) exits hblk)
+    (fun a _ _ kind db curBb _ _ fullSs exits _ hblk _ _ =>
+      .abort a db curBb fullSs kind (.Local 0) exits hblk)
+    (fun a _ _ kind db curBb _ _ _ fullSs exits _ hblk _ _ =>
+      .abort a db curBb fullSs kind (.Local 0) exits hblk)
+    (fun a _ _ kind db curBb _ abortBb nextOut data _ fullSs u8Id mCond
+        exits _ hblk _ _ _ _ _ hfb _ hrestPoly => by
+      refine .switch a db curBb fullSs kind (.UnOp (.Cast (.Transmute u8Id)) mCond) [(if data.expected then 1 else 0, nextOut)] abortBb exits hblk ?_ ?_
+      · intro p hp; rcases List.mem_singleton.mp hp with rfl; exact hrestPoly
       · cases hob : data.onFailureIsUb <;> rw [hob] at hfb <;> simp at hfb
-        · exact .abort true db abortBb failSs kind (.Local 0) exits hfb
-        · exact .unreachable true db abortBb failSs kind exits hfb)
+        · exact .abort true db abortBb [] kind (.Local 0) exits hfb
+        · exact .unreachable true db abortBb [] kind exits hfb)
     (fun a _ _ kind db curBb _ headerBb afterBb fullSs _ exits _ hblk _ _ _ _ hbodyPoly hrestPoly =>
       have hloop : PolyStructuredAux pf.blocks true db headerBb (exits.withNormal (some afterBb)) :=
         .loop true db headerBb afterBb (exits.withNormal (some afterBb)) (fun _ hn => by cases hn; rfl) (by simpa [enterLoop_withNormal] using hbodyPoly)
@@ -2540,23 +2660,23 @@ theorem AstStmtsLower_to_PolyStructuredAux {krate : MiniRust.LLBC.Crate} {ptrSiz
       .seq a db curBb joinBb exits (.switch a db curBb fullSs kind mScrut mCases mFb (exits.withNormal (some joinBb)) hblk hcsPoly hfbPoly) hrestPoly)
     (fun a _ _ kind db curBb _ _ _ fullSs mScrut mCases mFb exits _ hblk _ _ _ _ _ _ hcsPoly hfbPoly =>
       polyStructuredAux_of_withNormal_none (.switch a db curBb fullSs kind mScrut mCases mFb (exits.withNormal none) hblk hcsPoly hfbPoly))
-    (fun a _ _ kind db curBb _ nextOut _ _ _ fullSs _ _ exits _ _ _ _ hblk _ _ _ hrestPoly =>
+    (fun a _ _ kind db curBb _ nextOut _ _ _ fullSs _ exits _ _ _ hblk _ _ _ hrestPoly =>
       .seq a db curBb nextOut exits (.stmts a db curBb nextOut fullSs kind (exits.withNormal (some nextOut)) hblk rfl) hrestPoly)
-    (fun a _ _ kind db curBb _ nextW nextOut uwTgt? _ _ _ _ fullSs nextStmts _ term _ callDest
-        exits _ hblk _ _ _ hterm _ _ hnextW _ _ huwPoly hrestPoly => by
+    (fun a _ _ kind db curBb _ nextW nextOut uwTgt? _ _ _ _ _ fullSs nextStmts term _ callDest
+        exits _ hblk _ _ _ hterm _ hnextW _ _ huwPoly hrestPoly => by
       have hnextWPoly : PolyStructuredAux pf.blocks true db nextW exits :=
         .seq true db nextW nextOut exits (.stmts true db nextW nextOut nextStmts kind (exits.withNormal (some nextOut)) hnextW rfl) hrestPoly
       rcases hterm with ⟨callee, cc, cargs, _, rfl, _⟩ | ⟨fnVal, cc, cargs, rfl, _⟩
       · exact .call a db curBb fullSs kind callee cc cargs callDest (some nextW) uwTgt? exits hblk (fun _ hb => by cases hb; exact hnextWPoly) huwPoly
       · exact .callIndirect a db curBb fullSs kind fnVal cc cargs callDest (some nextW) uwTgt? exits hblk (fun _ hb => by cases hb; exact hnextWPoly) huwPoly)
     (fun a _ _ kind db curBb _ nextOut uwOpt _ _ _ fullSs mPlace pt callee packAlign? packedSub?
-        placeDeads exits _ hblk _ _ _ _ _ _ _ _ _ _ huwPoly hrestPoly =>
-      .drop a db curBb fullSs kind mPlace pt callee nextOut uwOpt packAlign? packedSub? placeDeads exits hblk hrestPoly huwPoly)
-    (fun _ _ _ _ _ _ huw => by cases huw)
-    (fun _ _ _ _ _ _ _ hbodyPoly _ huw => by cases huw; exact hbodyPoly)
-    (fun callerKind db exits uwBb uOut uSs _ _ _ huBlk _ hbodyPoly _ huw => by
-      cases huw; exact .seq true db uwBb uOut (exits.withNormal none) (.stmts true db uwBb uOut uSs (uwKind callerKind) ((exits.withNormal none).withNormal (some uOut)) huBlk rfl) hbodyPoly)
-    (fun _ _ _ _ _ _ _ _ _ _ _ _ htgt _ hbrPoly => AstSwitchTarget.toPolyStructuredAux htgt hbrPoly)
+        exits _ hblk _ _ _ _ _ _ _ _ _ huwPoly hrestPoly =>
+      .drop a db curBb fullSs kind mPlace pt callee nextOut uwOpt packAlign? packedSub? [] exits hblk hrestPoly huwPoly)
+    (fun _ _ _ _ _ _ _ huw => by cases huw)
+    (fun _ _ _ _ _ _ _ hbodyPoly _ huw => by cases huw; exact polyStructuredAux_weaken_empty hbodyPoly)
+    (fun callerKind db exits _ uwBb uOut uSs _ _ _ huBlk _ hbodyPoly _ huw => by
+      cases huw; exact .seq true db uwBb uOut (exits.withNormal none) (.stmts true db uwBb uOut uSs (uwKind callerKind) ((exits.withNormal none).withNormal (some uOut)) huBlk rfl) (polyStructuredAux_weaken_empty hbodyPoly))
+    (fun _ _ _ _ _ _ _ _ _ _ _ hbrPoly => hbrPoly)
     (fun _ _ _ _ _ _ _ hp => by cases hp)
     (fun _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ hbrPoly hrestPoly p hp => by cases hp with | head => exact hbrPoly | tail _ hp' => exact hrestPoly p hp')
     allowEmpty inCleanup canReturn expectedKind disabledBrks curBb stmtIdx exits stmts h
@@ -2589,162 +2709,155 @@ def buildBoxAdtTmps? (blocks : PolyBlockMap) (curBb stmtIdx opCount : Nat) : Opt
       | _, _ => none
     extractTmps opCount ss
 
-def isTempWrapperBlock (blocks : PolyBlockMap) (userLocals : List Nat) (bb : Nat) : Option Nat :=
-  match lookupBlock? blocks bb with
-  | some { statements := ds, terminator := .Goto next, .. } => if !ds.isEmpty && allTempStorageDeads userLocals ds then some next else none
-  | _ => none
-
 mutual
   /-- Walk `stmts` through `blocks` to discover the `afterBb` target of a `Break` at `depth` (`P2-2`). -/
   def discoverLoopBreakBb? (krate : MiniRust.LLBC.Crate) (blocks : PolyBlockMap) (argCount : Nat)
-      (userLocals : List Nat) (curBb stmtIdx depth : Nat) (stmts : List MiniRust.LLBC.Statement) : Nat → Option Nat
+      (curBb stmtIdx depth : Nat) (stmts : List MiniRust.LLBC.Statement) : Nat → Option Nat
     | 0 => none
     | fuel' + 1 =>
       match stmts with
       | [] => none
       | stmt :: rest =>
         match stmt with
-        | .Nop => discoverLoopBreakBb? krate blocks argCount userLocals curBb stmtIdx depth rest fuel'
+        | .Nop => discoverLoopBreakBb? krate blocks argCount curBb stmtIdx depth rest fuel'
         | .StorageLive loc | .StorageDead loc =>
           let nextIdx := if loc == 0 || loc ≤ argCount then stmtIdx else stmtIdx + 1
-          discoverLoopBreakBb? krate blocks argCount userLocals curBb nextIdx depth rest fuel'
+          discoverLoopBreakBb? krate blocks argCount curBb nextIdx depth rest fuel'
         | .PlaceMention _ | .SetDiscriminant _ _ =>
-          discoverLoopBreakBb? krate blocks argCount userLocals curBb (stmtIdx + 1) depth rest fuel'
+          discoverLoopBreakBb? krate blocks argCount curBb (stmtIdx + 1) depth rest fuel'
         | .Assign dest rval =>
           match rval with
           | .UnaryOp (.Cast (.Other "BoxDerefTransmute")) _ =>
-            discoverLoopBreakBb? krate blocks argCount userLocals curBb (stmtIdx + 1) depth rest fuel'
+            discoverLoopBreakBb? krate blocks argCount curBb (stmtIdx + 1) depth rest fuel'
           | .Aggregate (.Adt _ none none) ops =>
             let nextIdx := if isLoweredBoxTy krate dest.ty then stmtIdx + 3 * ops.length + 1 + (if !tyDefinitelyNoRetag krate dest.ty then 1 else 0)
               else stmtIdx + (if rvalueNeedsRetag rval && !tyDefinitelyNoRetag krate dest.ty then 2 else 1)
-            discoverLoopBreakBb? krate blocks argCount userLocals curBb nextIdx depth rest fuel'
+            discoverLoopBreakBb? krate blocks argCount curBb nextIdx depth rest fuel'
           | _ =>
             let nextIdx := stmtIdx + (if rvalueNeedsRetag rval && !tyDefinitelyNoRetag krate dest.ty then 2 else 1)
-            discoverLoopBreakBb? krate blocks argCount userLocals curBb nextIdx depth rest fuel'
+            discoverLoopBreakBb? krate blocks argCount curBb nextIdx depth rest fuel'
         | .Break d => if d == depth then match polyBlockDrop? blocks curBb stmtIdx with | some ([], .Goto tgt, _) => some tgt | _ => none else none
         | .Continue _ | .Return | .UndefinedBehavior | .UnwindResume | .UnwindTerminate _ | .Panic _ _ | .Unsupported _ => none
         | .Assert _ _ =>
           match lookupBlock? blocks curBb with
-          | some { terminator := .Switch _ [(_, okTgt)] _, .. } =>
-            discoverLoopBreakBb? krate blocks argCount userLocals ((isTempWrapperBlock blocks userLocals okTgt).getD okTgt) 0 depth rest fuel'
+          | some { terminator := .Switch _ [(_, nextOut)] _, .. } =>
+            discoverLoopBreakBb? krate blocks argCount nextOut 0 depth rest fuel'
           | _ => none
         | .Call _ _ _ =>
           match lookupBlock? blocks curBb with
           | some { terminator := .Call _ _ _ _ (some nw) _, .. } | some { terminator := .CallIndirect _ _ _ _ (some nw) _, .. } =>
             match lookupBlock? blocks nw with
-            | some { terminator := .Goto nextOut, .. } => discoverLoopBreakBb? krate blocks argCount userLocals nextOut 0 depth rest fuel'
+            | some { terminator := .Goto nextOut, .. } => discoverLoopBreakBb? krate blocks argCount nextOut 0 depth rest fuel'
             | _ => none
           | _ => none
         | .Drop _ _ .Conditional _ =>
           match lookupBlock? blocks curBb with
-          | some { terminator := .Goto nextOut, .. } => discoverLoopBreakBb? krate blocks argCount userLocals nextOut 0 depth rest fuel'
+          | some { terminator := .Goto nextOut, .. } => discoverLoopBreakBb? krate blocks argCount nextOut 0 depth rest fuel'
           | _ => none
         | .Drop _ _ .Precise _ =>
           match lookupBlock? blocks curBb with
-          | some { terminator := .Drop _ _ _ nextOut _ _ _ _, .. } => discoverLoopBreakBb? krate blocks argCount userLocals nextOut 0 depth rest fuel'
+          | some { terminator := .Drop _ _ _ nextOut _ _ _ _, .. } => discoverLoopBreakBb? krate blocks argCount nextOut 0 depth rest fuel'
           | _ => none
         | .Loop innerBody =>
           match polyBlockDrop? blocks curBb stmtIdx with
           | some ([], .Goto hdr, _) =>
-            match discoverLoopBreakBb? krate blocks argCount userLocals hdr 0 (depth + 1) innerBody.statements fuel' with
+            match discoverLoopBreakBb? krate blocks argCount hdr 0 (depth + 1) innerBody.statements fuel' with
             | some tgt => some tgt
             | none =>
-              match discoverLoopBreakBb? krate blocks argCount userLocals hdr 0 0 innerBody.statements fuel' with
-              | some afterInner => discoverLoopBreakBb? krate blocks argCount userLocals afterInner 0 depth rest fuel'
+              match discoverLoopBreakBb? krate blocks argCount hdr 0 0 innerBody.statements fuel' with
+              | some afterInner => discoverLoopBreakBb? krate blocks argCount afterInner 0 depth rest fuel'
               | none => none
           | _ => none
         | .Switch data branches =>
           match lookupBlock? blocks curBb with
           | some { terminator := .Switch _ mCases mFb, .. } =>
-            let unwrap (tgtBb : Nat) : Nat := (isTempWrapperBlock blocks userLocals tgtBb).getD tgtBb
-            let targets := (data.fallback, unwrap mFb) :: (data.branches.zip mCases).map (fun ((_, idx), (_, tgt)) => (idx, unwrap tgt))
+            let targets := (data.fallback, mFb) :: (data.branches.zip mCases).map (fun ((_, idx), (_, tgt)) => (idx, tgt))
             let fromBranches := targets.findSome? fun (idx, brBb) =>
               match branches[idx]? with
-              | some br => discoverLoopBreakBb? krate blocks argCount userLocals brBb 0 depth br.statements fuel'
+              | some br => discoverLoopBreakBb? krate blocks argCount brBb 0 depth br.statements fuel'
               | none => none
             match fromBranches with
             | some tgt => some tgt
             | none =>
-              match discoverSwitchJoinBb? krate blocks argCount userLocals curBb stmtIdx data branches fuel' with
-              | some joinBb => discoverLoopBreakBb? krate blocks argCount userLocals joinBb 0 depth rest fuel'
+              match discoverSwitchJoinBb? krate blocks argCount curBb stmtIdx data branches fuel' with
+              | some joinBb => discoverLoopBreakBb? krate blocks argCount joinBb 0 depth rest fuel'
               | none => none
           | _ => none
   termination_by structural fuel => fuel
 
   /-- Walk `Switch` branches through `blocks` to discover the `joinBb` target where a branch falls through (`P2-2`). -/
   def discoverSwitchJoinBb? (krate : MiniRust.LLBC.Crate) (blocks : PolyBlockMap) (argCount : Nat)
-      (userLocals : List Nat) (curBb _stmtIdx : Nat) (data : MiniRust.LLBC.SwitchData)
+      (curBb _stmtIdx : Nat) (data : MiniRust.LLBC.SwitchData)
       (branches : List MiniRust.LLBC.Block) : Nat → Option Nat
     | 0 => none
     | fuel' + 1 =>
       match lookupBlock? blocks curBb with
       | some { terminator := .Switch _ mCases mFb, .. } =>
-        let unwrap (tgtBb : Nat) : Nat := (isTempWrapperBlock blocks userLocals tgtBb).getD tgtBb
-        let targets := (data.fallback, unwrap mFb) :: (data.branches.zip mCases).map (fun ((_, idx), (_, tgt)) => (idx, unwrap tgt))
+        let targets := (data.fallback, mFb) :: (data.branches.zip mCases).map (fun ((_, idx), (_, tgt)) => (idx, tgt))
         targets.findSome? fun (idx, brBb) =>
           match branches[idx]? with
-          | some br => discoverBranchFallthrough? krate blocks argCount userLocals brBb 0 br.statements fuel'
+          | some br => discoverBranchFallthrough? krate blocks argCount brBb 0 br.statements fuel'
           | none => none
       | _ => none
   termination_by structural fuel => fuel
 
   /-- Walk a single `Switch` branch to its end `[]` and read `.Goto joinBb` (`P2-2`). -/
   def discoverBranchFallthrough? (krate : MiniRust.LLBC.Crate) (blocks : PolyBlockMap) (argCount : Nat)
-      (userLocals : List Nat) (curBb stmtIdx : Nat) (stmts : List MiniRust.LLBC.Statement) : Nat → Option Nat
+      (curBb stmtIdx : Nat) (stmts : List MiniRust.LLBC.Statement) : Nat → Option Nat
     | 0 => none
     | fuel' + 1 =>
       match stmts with
       | [] => match polyBlockDrop? blocks curBb stmtIdx with | some ([], .Goto joinBb, _) => some joinBb | _ => none
       | stmt :: rest =>
         match stmt with
-        | .Nop => discoverBranchFallthrough? krate blocks argCount userLocals curBb stmtIdx rest fuel'
+        | .Nop => discoverBranchFallthrough? krate blocks argCount curBb stmtIdx rest fuel'
         | .StorageLive loc | .StorageDead loc =>
-          discoverBranchFallthrough? krate blocks argCount userLocals curBb (if loc == 0 || loc ≤ argCount then stmtIdx else stmtIdx + 1) rest fuel'
+          discoverBranchFallthrough? krate blocks argCount curBb (if loc == 0 || loc ≤ argCount then stmtIdx else stmtIdx + 1) rest fuel'
         | .PlaceMention _ | .SetDiscriminant _ _ =>
-          discoverBranchFallthrough? krate blocks argCount userLocals curBb (stmtIdx + 1) rest fuel'
+          discoverBranchFallthrough? krate blocks argCount curBb (stmtIdx + 1) rest fuel'
         | .Assign dest rval =>
           match rval with
           | .UnaryOp (.Cast (.Other "BoxDerefTransmute")) _ =>
-            discoverBranchFallthrough? krate blocks argCount userLocals curBb (stmtIdx + 1) rest fuel'
+            discoverBranchFallthrough? krate blocks argCount curBb (stmtIdx + 1) rest fuel'
           | .Aggregate (.Adt _ none none) ops =>
             let nextIdx := if isLoweredBoxTy krate dest.ty then stmtIdx + 3 * ops.length + 1 + (if !tyDefinitelyNoRetag krate dest.ty then 1 else 0)
               else stmtIdx + (if rvalueNeedsRetag rval && !tyDefinitelyNoRetag krate dest.ty then 2 else 1)
-            discoverBranchFallthrough? krate blocks argCount userLocals curBb nextIdx rest fuel'
+            discoverBranchFallthrough? krate blocks argCount curBb nextIdx rest fuel'
           | _ =>
             let nextIdx := stmtIdx + (if rvalueNeedsRetag rval && !tyDefinitelyNoRetag krate dest.ty then 2 else 1)
-            discoverBranchFallthrough? krate blocks argCount userLocals curBb nextIdx rest fuel'
+            discoverBranchFallthrough? krate blocks argCount curBb nextIdx rest fuel'
         | .Break _ | .Continue _ | .Return | .UndefinedBehavior | .UnwindResume
         | .UnwindTerminate _ | .Panic _ _ | .Unsupported _ => none
         | .Assert _ _ =>
           match lookupBlock? blocks curBb with
-          | some { terminator := .Switch _ [(_, okTgt)] _, .. } =>
-            discoverBranchFallthrough? krate blocks argCount userLocals ((isTempWrapperBlock blocks userLocals okTgt).getD okTgt) 0 rest fuel'
+          | some { terminator := .Switch _ [(_, nextOut)] _, .. } =>
+            discoverBranchFallthrough? krate blocks argCount nextOut 0 rest fuel'
           | _ => none
         | .Call _ _ _ =>
           match lookupBlock? blocks curBb with
           | some { terminator := .Call _ _ _ _ (some nw) _, .. } | some { terminator := .CallIndirect _ _ _ _ (some nw) _, .. } =>
             match lookupBlock? blocks nw with
-            | some { terminator := .Goto nextOut, .. } => discoverBranchFallthrough? krate blocks argCount userLocals nextOut 0 rest fuel'
+            | some { terminator := .Goto nextOut, .. } => discoverBranchFallthrough? krate blocks argCount nextOut 0 rest fuel'
             | _ => none
           | _ => none
         | .Drop _ _ .Conditional _ =>
           match lookupBlock? blocks curBb with
-          | some { terminator := .Goto nextOut, .. } => discoverBranchFallthrough? krate blocks argCount userLocals nextOut 0 rest fuel'
+          | some { terminator := .Goto nextOut, .. } => discoverBranchFallthrough? krate blocks argCount nextOut 0 rest fuel'
           | _ => none
         | .Drop _ _ .Precise _ =>
           match lookupBlock? blocks curBb with
-          | some { terminator := .Drop _ _ _ nextOut _ _ _ _, .. } => discoverBranchFallthrough? krate blocks argCount userLocals nextOut 0 rest fuel'
+          | some { terminator := .Drop _ _ _ nextOut _ _ _ _, .. } => discoverBranchFallthrough? krate blocks argCount nextOut 0 rest fuel'
           | _ => none
         | .Loop innerBody =>
           match polyBlockDrop? blocks curBb stmtIdx with
           | some ([], .Goto hdr, _) =>
-            match discoverLoopBreakBb? krate blocks argCount userLocals hdr 0 0 innerBody.statements fuel' with
-            | some afterBb => discoverBranchFallthrough? krate blocks argCount userLocals afterBb 0 rest fuel'
+            match discoverLoopBreakBb? krate blocks argCount hdr 0 0 innerBody.statements fuel' with
+            | some afterBb => discoverBranchFallthrough? krate blocks argCount afterBb 0 rest fuel'
             | none => none
           | _ => none
         | .Switch data branches =>
-          match discoverSwitchJoinBb? krate blocks argCount userLocals curBb stmtIdx data branches fuel' with
-          | some innerJoin => discoverBranchFallthrough? krate blocks argCount userLocals innerJoin 0 rest fuel'
+          match discoverSwitchJoinBb? krate blocks argCount curBb stmtIdx data branches fuel' with
+          | some innerJoin => discoverBranchFallthrough? krate blocks argCount innerJoin 0 rest fuel'
           | none => none
   termination_by structural fuel => fuel
 end
@@ -2764,8 +2877,8 @@ def buildAstBlockCert? (krate : MiniRust.LLBC.Crate) (ptrSize : Nat) (bundle : P
           else if !inCleanup && canReturn && exits.ret == some next then some (.nilRetGoto next)
           else none
         | some ([], .Return, _) => if !inCleanup && canReturn then some .nilReturn else none
-        | some ([], .ResumeUnwind, _) => if inCleanup then some .nilResumeUnwind else none
-        | some ([], .Intrinsic .Abort [] _ none, _) => if inCleanup then some .nilAbort else none
+        | some ([], .ResumeUnwind, _) => if inCleanup && canReturn then some .nilResumeUnwind else none
+        | some ([], .Intrinsic .Abort [] (.Local 0) none, _) => if inCleanup && canReturn then some .nilAbort else none
         | _ => none
     | stmt :: rest =>
       match stmt with
@@ -2804,14 +2917,13 @@ def buildAstBlockCert? (krate : MiniRust.LLBC.Crate) (ptrSize : Nat) (bundle : P
           (buildAstBlockCert? krate ptrSize bundle pf argCount userLocals allowEmpty inCleanup canReturn disabledBrks curBb (stmtIdx + (if withRetag then 2 else 1)) exits rest fuel').map (.step (.assignSimple withRetag))
       | .Assert _ _ =>
         match polyBlockDrop? pf.blocks curBb stmtIdx with
-        | some ([], .Switch _ [(_, okTgt)] abortBb, _) =>
-          let (hasOkWrap, nextOut) := match isTempWrapperBlock pf.blocks userLocals okTgt with | some gOut => (true, gOut) | none => (false, okTgt)
-          (buildAstBlockCert? krate ptrSize bundle pf argCount userLocals true inCleanup canReturn disabledBrks nextOut 0 exits rest fuel').map (.step (.assertStmt okTgt abortBb nextOut hasOkWrap))
+        | some ([], .Switch _ [(_, nextOut)] abortBb, _) =>
+          (buildAstBlockCert? krate ptrSize bundle pf argCount userLocals true inCleanup canReturn disabledBrks nextOut 0 exits rest fuel').map (.step (.assertStmt abortBb nextOut))
         | _ => none
       | .Loop body =>
         match polyBlockDrop? pf.blocks curBb stmtIdx with
         | some ([], .Goto headerBb, _) =>
-          match discoverLoopBreakBb? krate pf.blocks argCount userLocals headerBb 0 0 body.statements fuel' with
+          match discoverLoopBreakBb? krate pf.blocks argCount headerBb 0 0 body.statements fuel' with
           | some afterBb =>
             match buildAstBlockCert? krate ptrSize bundle pf argCount userLocals false inCleanup false (disabledBrks.map (· + 1)) headerBb 0 (exits.enterLoop afterBb headerBb) body.statements fuel',
               buildAstBlockCert? krate ptrSize bundle pf argCount userLocals true inCleanup canReturn disabledBrks afterBb 0 exits rest fuel' with
@@ -2823,45 +2935,58 @@ def buildAstBlockCert? (krate : MiniRust.LLBC.Crate) (ptrSize : Nat) (bundle : P
       | .Switch data branches =>
         match polyBlockDrop? pf.blocks curBb stmtIdx with
         | some ([], .Switch _ mCases mFb, _) =>
-          let joinBb? := discoverSwitchJoinBb? krate pf.blocks argCount userLocals curBb stmtIdx data branches fuel'
+          let joinBb? := discoverSwitchJoinBb? krate pf.blocks argCount curBb stmtIdx data branches fuel'
           let brExits := exits.withNormal joinBb?
-          let buildTarget (idx tgtBb : Nat) : Option (Nat × Option Nat × AstBlockCert) := do
+          let buildTarget (idx tgtBb : Nat) : Option (Nat × AstBlockCert) := do
             let br ← branches[idx]?
-            let (branchEntry, wrap?) := match isTempWrapperBlock pf.blocks userLocals tgtBb with | some brEntry => (brEntry, some tgtBb) | none => (tgtBb, none)
-            let brCert ← buildAstBlockCert? krate ptrSize bundle pf argCount userLocals true inCleanup false disabledBrks branchEntry 0 brExits br.statements fuel'
-            return (branchEntry, wrap?, brCert)
+            let brCert ← buildAstBlockCert? krate ptrSize bundle pf argCount userLocals true inCleanup false disabledBrks tgtBb 0 brExits br.statements fuel'
+            return (tgtBb, brCert)
           match (data.branches.zip mCases).mapM (fun ((_, idx), (_, tgtBb)) => buildTarget idx tgtBb), buildTarget data.fallback mFb, joinBb? with
           | some caseCerts, some fbInfo, some joinBb =>
             (buildAstBlockCert? krate ptrSize bundle pf argCount userLocals true inCleanup canReturn disabledBrks joinBb 0 exits rest fuel').map (.step (.switchStmt caseCerts fbInfo (some joinBb)))
           | some caseCerts, some fbInfo, none => some (.deadTerm (.switchStmt caseCerts fbInfo none))
           | _, _, _ => none
         | _ => none
-      | .Call _ _ onUnwind =>
+      | .Call _ dest onUnwind =>
         match polyBlockDrop? pf.blocks curBb stmtIdx with
-        | some ([], term, _) =>
-          let nextInfo? := match term with | .Call _ _ _ _ (some nw) uw | .CallIndirect _ _ _ _ (some nw) uw => some (nw, uw) | _ => none
+        | some (ss, term, _) =>
+          let nextInfo? := match term with
+            | .Call _ _ _ cd (some nw) uw | .CallIndirect _ _ _ cd (some nw) uw => some (cd, nw, uw)
+            | _ => none
           match nextInfo? with
           | none => none
-          | some (nextW, uwW?) =>
+          | some (callDest, nextW, uwW?) =>
             match lookupBlock? pf.blocks nextW with
-            | some { statements := nextStmts, terminator := .Goto nextOut, .. } =>
-              let isPackedDest := match nextStmts with | .Validate (.Local _) false :: .Assign _ (.Load (.Local _)) :: .StorageDead _ :: _ => true | _ => false
-              let uwRes? : Option (Option Nat × Option AstBlockCert) :=
-                if onUnwind.statements.isEmpty then if uwW?.isNone then some (none, none) else none
-                else match uwW? with
-                  | none => none
-                  | some uwBb =>
-                    let uOut := (isTempWrapperBlock pf.blocks userLocals uwBb).getD uwBb
-                    (buildAstBlockCert? krate ptrSize bundle pf argCount userLocals true true false disabledBrks uOut 0 (exits.withNormal none) onUnwind.statements fuel').map fun uc => (some uOut, some uc)
-              match uwRes? with
-              | some (uwOut?, uwCert?) =>
-                (buildAstBlockCert? krate ptrSize bundle pf argCount userLocals true inCleanup canReturn disabledBrks nextOut 0 exits rest fuel').map (.step (.callStmt nextW nextOut uwW? uwOut? isPackedDest uwCert?))
-              | none => none
+            | some { terminator := .Goto nextOut, .. } =>
+              let isPackedDest := (placePackedMinAlignAny? krate dest).isSome
+              let ssOk := if !isPackedDest then ss.isEmpty
+                else match ss, callDest with
+                  | [.StorageLive stTmp], .Local cdTmp => stTmp == cdTmp
+                  | _, _ => false
+              if !ssOk then none
+              else
+                let uwRes? : Option (Option Nat × Option AstBlockCert) :=
+                  if onUnwind.statements.isEmpty then if uwW?.isNone then some (none, none) else none
+                  else match uwW? with
+                    | none => none
+                    | some uwBb =>
+                      let uOut := if isPackedDest then
+                          match lookupBlock? pf.blocks uwBb with
+                          | some { statements := [.StorageDead _], terminator := .Goto gt, .. } => gt
+                          | _ => uwBb
+                        else match lookupBlock? pf.blocks uwBb with
+                          | some { statements := [], terminator := .Goto gt, .. } => gt
+                          | _ => uwBb
+                      (buildAstBlockCert? krate ptrSize bundle pf argCount userLocals true true true [] uOut 0 PolyStructuredExits.empty onUnwind.statements fuel').map fun uc => (some uOut, some uc)
+                match uwRes? with
+                | some (uwOut?, uwCert?) =>
+                  (buildAstBlockCert? krate ptrSize bundle pf argCount userLocals true inCleanup canReturn disabledBrks nextOut 0 exits rest fuel').map (.step (.callStmt nextW nextOut uwW? uwOut? isPackedDest uwCert?))
+                | none => none
             | _ => none
         | _ => none
       | .Drop _ _ .Conditional _ =>
         match polyBlockDrop? pf.blocks curBb stmtIdx with
-        | some (.PlaceMention _ :: _, .Goto nextOut, _) =>
+        | some ([.PlaceMention _], .Goto nextOut, _) =>
           (buildAstBlockCert? krate ptrSize bundle pf argCount userLocals true inCleanup canReturn disabledBrks nextOut 0 exits rest fuel').map (.step (.dropConditional nextOut))
         | _ => none
       | .Drop _ _ .Precise onUnwind =>
@@ -2871,7 +2996,7 @@ def buildAstBlockCert? (krate : MiniRust.LLBC.Crate) (ptrSize : Nat) (bundle : P
             if onUnwind.statements.isEmpty then if uwOpt.isNone then some none else none
             else match uwOpt with
               | none => none
-              | some uwBb => (buildAstBlockCert? krate ptrSize bundle pf argCount userLocals true true false disabledBrks uwBb 0 (exits.withNormal none) onUnwind.statements fuel').map some
+              | some uwBb => (buildAstBlockCert? krate ptrSize bundle pf argCount userLocals true true true [] uwBb 0 PolyStructuredExits.empty onUnwind.statements fuel').map some
           match uwCert? with
           | some uc? => (buildAstBlockCert? krate ptrSize bundle pf argCount userLocals true inCleanup canReturn disabledBrks nextOut 0 exits rest fuel').map (.step (.dropPrecise nextOut uwOpt uc?))
           | none => none
@@ -2929,92 +3054,82 @@ private def testGcdFunDecl : MiniRust.LLBC.FunDecl :=
     signature := { inputs := [u64LLBCTy, u64LLBCTy], output := u64LLBCTy },
     body := some {
       argCount := 2,
-      locals := [{ index := 0, ty := u64LLBCTy }, { index := 1, name := some "a", ty := u64LLBCTy },
-                 { index := 2, name := some "b", ty := u64LLBCTy }, { index := 3, ty := boolLLBCTy },
-                 { index := 4, ty := u64LLBCTy }, { index := 5, ty := boolLLBCTy }],
+      locals := [{ index := 0, ty := u64LLBCTy }, { index := 1, name := some "a", ty := u64LLBCTy }, { index := 2, name := some "b", ty := u64LLBCTy },
+                 { index := 3, ty := boolLLBCTy }, { index := 4, ty := u64LLBCTy }, { index := 5, ty := boolLLBCTy }],
       body := { statements := [
         .StorageLive 3, .StorageLive 4,
         .Loop { statements := [
           .StorageLive 0,
           .Assign (mkLocalPlace 3 boolLLBCTy) (.BinaryOp .Ne (.Copy (mkLocalPlace 2 u64LLBCTy)) (.Const { kind := .Integer { ty := .Unsigned .U64, value := 0 }, ty := u64LLBCTy })),
           .Switch { scrutinee := .Move (mkLocalPlace 3 boolLLBCTy), branches := [({ kind := .Bool false, ty := boolLLBCTy }, 1)], fallback := 0 }
-            [ { statements := [
-                  .StorageLive 5,
+            [ { statements := [.StorageLive 5,
                   .Assign (mkLocalPlace 5 boolLLBCTy) (.BinaryOp .Ne (.Copy (mkLocalPlace 2 u64LLBCTy)) (.Const { kind := .Integer { ty := .Unsigned .U64, value := 0 }, ty := u64LLBCTy })),
-                  .Assert { cond := .Move (mkLocalPlace 5 boolLLBCTy), expected := true } { statements := [] },
-                  .StorageDead 5,
+                  .Assert { cond := .Move (mkLocalPlace 5 boolLLBCTy), expected := true } { statements := [] }, .StorageDead 5,
                   .Assign (mkLocalPlace 4 u64LLBCTy) (.BinaryOp (.Rem .UB) (.Copy (mkLocalPlace 1 u64LLBCTy)) (.Copy (mkLocalPlace 2 u64LLBCTy))),
                   .Assign (mkLocalPlace 1 u64LLBCTy) (.Use (.Copy (mkLocalPlace 2 u64LLBCTy))),
-                  .Assign (mkLocalPlace 2 u64LLBCTy) (.Use (.Move (mkLocalPlace 4 u64LLBCTy))),
-                  .Continue 0 ] },
+                  .Assign (mkLocalPlace 2 u64LLBCTy) (.Use (.Move (mkLocalPlace 4 u64LLBCTy))), .Continue 0 ] },
               { statements := [.Break 0] } ] ] },
-        .Assign (mkLocalPlace 0 u64LLBCTy) (.Use (.Copy (mkLocalPlace 1 u64LLBCTy))),
-        .StorageDead 4, .StorageDead 3, .Return ] } } }
+        .Assign (mkLocalPlace 0 u64LLBCTy) (.Use (.Copy (mkLocalPlace 1 u64LLBCTy))), .StorageDead 4, .StorageDead 3, .Return ] } } }
 
 private def testGcdPolyFun : PolyFunction := mkFun 0 "gcd" [(0, 0), (1, 0), (2, 0), (3, 1), (4, 0), (5, 1)] [1, 2]
   [ (0, mkB [.Validate (.Local 1) true, .Validate (.Local 2) true, .StorageLive 3, .StorageLive 4] (.Goto 1)),
-    (1, mkB [.Assign (.Local 3) (.BinOp (.Rel .Ne) (.Load (.Local 2)) (.Constant (.Int 0 u64IntType) 0))]
-            (.Switch (.UnOp (.Cast (.Transmute 2)) (.Load (.Local 3))) [(0, 3)] 2)),
-    (2, mkB [.StorageLive 5, .Assign (.Local 5) (.BinOp (.Rel .Ne) (.Load (.Local 2)) (.Constant (.Int 0 u64IntType) 0))]
-            (.Switch (.UnOp (.Cast (.Transmute 2)) (.Load (.Local 5))) [(1, 4)] 5)),
-    (3, mkB [] (.Goto 6)),
-    (4, mkB [.StorageDead 5, .Assign (.Local 4) (.BinOp (.Int .Rem) (.Load (.Local 1)) (.Load (.Local 2))),
-             .Assign (.Local 1) (.Load (.Local 2)), .Assign (.Local 2) (.Load (.Local 4))] (.Goto 1)),
-    (5, mkB [] (.Intrinsic .Abort [] (.Local 0) none)),
-    (6, mkB [.Assign (.Local 0) (.Load (.Local 1)), .StorageDead 4, .StorageDead 3] .Return) ]
+    (1, mkB [.Assign (.Local 3) (.BinOp (.Rel .Ne) (.Load (.Local 2)) (.Constant (.Int 0 u64IntType) 0))] (.Switch (.UnOp (.Cast (.Transmute 2)) (.Load (.Local 3))) [(0, 3)] 2)),
+    (2, mkB [.StorageLive 5, .Assign (.Local 5) (.BinOp (.Rel .Ne) (.Load (.Local 2)) (.Constant (.Int 0 u64IntType) 0))] (.Switch (.UnOp (.Cast (.Transmute 2)) (.Load (.Local 5))) [(1, 4)] 5)),
+    (3, mkB [] (.Goto 6)), (4, mkB [.StorageDead 5, .Assign (.Local 4) (.BinOp (.Int .Rem) (.Load (.Local 1)) (.Load (.Local 2))), .Assign (.Local 1) (.Load (.Local 2)), .Assign (.Local 2) (.Load (.Local 4))] (.Goto 1)),
+    (5, mkB [] (.Intrinsic .Abort [] (.Local 0) none)), (6, mkB [.Assign (.Local 0) (.Load (.Local 1)), .StorageDead 4, .StorageDead 3] .Return) ]
 
 private def testCallMainFunDecl : MiniRust.LLBC.FunDecl :=
   { id := 1, itemMeta := { name := "main", shortName := "main", isLocal := true }, generics := {},
     signature := { inputs := [], output := unitLLBCTy },
     body := some {
       argCount := 0, locals := [{ index := 0, ty := unitLLBCTy }, { index := 1, ty := u64LLBCTy }],
-      body := { statements := [
-        .StorageLive 1,
-        .Call { func := .Regular { kind := .Fun 0, generics := emptyGA },
-                args := [.Const { kind := .Integer { ty := .Unsigned .U64, value := 48 }, ty := u64LLBCTy },
-                         .Const { kind := .Integer { ty := .Unsigned .U64, value := 18 }, ty := u64LLBCTy }] }
-          (mkLocalPlace 1 u64LLBCTy) { statements := [.UndefinedBehavior] },
-        .StorageDead 1,
-        .Assign (mkLocalPlace 0 unitLLBCTy) (.Aggregate (.Adt { id := 0, generics := emptyGA, builtin := some (.Tuple 0) } none none) []),
-        .Return ] } } }
+      body := { statements := [.StorageLive 1,
+        .Call { func := .Regular { kind := .Fun 0, generics := emptyGA }, args := [.Const { kind := .Integer { ty := .Unsigned .U64, value := 48 }, ty := u64LLBCTy }, .Const { kind := .Integer { ty := .Unsigned .U64, value := 18 }, ty := u64LLBCTy }] } (mkLocalPlace 1 u64LLBCTy) { statements := [.UndefinedBehavior] },
+        .StorageDead 1, .Assign (mkLocalPlace 0 unitLLBCTy) (.Aggregate (.Adt { id := 0, generics := emptyGA, builtin := some (.Tuple 0) } none none) []), .Return ] } } }
 
 private def testCallMainPolyFun : PolyFunction := mkFun 1 "main" [(0, 3), (1, 0)] []
-  [ (0, mkB [.StorageLive 1] (.Call (.Fun { funId := 0, typeArgs := [], constArgs := [], traitRefs := [] }) .Rust
-          [.ByValue (.Constant (.Int 48 u64IntType) 0), .ByValue (.Constant (.Int 18 u64IntType) 0)] (.Local 1) (some 1) (some 2))),
-    (1, mkB [.Validate (.Local 1) false] (.Goto 3)),
-    (2, mkB [] .Unreachable .Cleanup),
-    (3, mkB [.StorageDead 1, .Assign (.Local 0) (.Tuple [] 3)] .Return) ]
+  [ (0, mkB [.StorageLive 1] (.Call (.Fun { funId := 0, typeArgs := [], constArgs := [], traitRefs := [] }) .Rust [.ByValue (.Constant (.Int 48 u64IntType) 0), .ByValue (.Constant (.Int 18 u64IntType) 0)] (.Local 1) (some 1) (some 2))),
+    (1, mkB [.Validate (.Local 1) false] (.Goto 3)), (2, mkB [] .Unreachable .Cleanup), (3, mkB [.StorageDead 1, .Assign (.Local 0) (.Tuple [] 3)] .Return) ]
 
 theorem testGcd_cert_valid :
-    (match buildAstFunCert? testGcdCrate 8 testGcdBundle testGcdFunDecl testGcdPolyFun 12 with
+    (match buildAstFunCert? testGcdCrate 8 testGcdBundle testGcdFunDecl testGcdPolyFun 16 with
      | some c => checkAstFunLowers testGcdCrate 8 testGcdBundle testGcdFunDecl testGcdPolyFun c | none => false) = true := by decide
 
 theorem testGcd_astLowered : AstFunLowered testGcdCrate 8 testGcdBundle testGcdFunDecl testGcdPolyFun :=
-  match h : buildAstFunCert? testGcdCrate 8 testGcdBundle testGcdFunDecl testGcdPolyFun 12 with
+  match h : buildAstFunCert? testGcdCrate 8 testGcdBundle testGcdFunDecl testGcdPolyFun 16 with
   | some c => checkAstFunLowers_sound (by have := testGcd_cert_valid; rw [h] at this; exact this)
   | none => by have := testGcd_cert_valid; rw [h] at this; cases this
 
 theorem testGcd_polyStructured : PolyStructured testGcdPolyFun.blocks 0 PolyStructuredExits.empty :=
   AstFunLowered_to_PolyStructured testGcd_astLowered
 
-theorem testCallMain_cert_valid :
-    (match buildAstFunCert? testGcdCrate 8 testGcdBundle testCallMainFunDecl testCallMainPolyFun 12 with
-     | some c => checkAstFunLowers testGcdCrate 8 testGcdBundle testCallMainFunDecl testCallMainPolyFun c | none => false) = true := by decide
+private def astCertOk (krate : MiniRust.LLBC.Crate) (ptrSize : Nat)
+    (bundle : PolyBundle) (fd : MiniRust.LLBC.FunDecl) (pf : PolyFunction) (fuel : Nat) : Bool :=
+  match buildAstFunCert? krate ptrSize bundle fd pf fuel with
+  | some c => checkAstFunLowers krate ptrSize bundle fd pf c | none => false
 
-theorem testCallMain_polyStructured : PolyStructured testCallMainPolyFun.blocks 0 PolyStructuredExits.empty := by
-  have hv := testCallMain_cert_valid
-  cases hc : buildAstFunCert? testGcdCrate 8 testGcdBundle testCallMainFunDecl testCallMainPolyFun 12 with
+private theorem polyStructured_of_cert_ok (krate : MiniRust.LLBC.Crate) (ptrSize : Nat)
+    (bundle : PolyBundle) (fd : MiniRust.LLBC.FunDecl) (pf : PolyFunction) (fuel : Nat)
+    (hv : astCertOk krate ptrSize bundle fd pf fuel = true) :
+    PolyStructured pf.blocks 0 PolyStructuredExits.empty := by
+  simp only [astCertOk] at hv
+  cases hc : buildAstFunCert? krate ptrSize bundle fd pf fuel with
   | none => rw [hc] at hv; cases hv
   | some c => rw [hc] at hv; exact AstFunLowered_to_PolyStructured (checkAstFunLowers_sound hv)
 
-/-- Negative control: mismatched binary operation (`Add` vs `Rem`) is rejected. -/
+theorem testCallMain_cert_valid :
+    astCertOk testGcdCrate 8 testGcdBundle testCallMainFunDecl testCallMainPolyFun 12 = true := by decide
+
+theorem testCallMain_polyStructured : PolyStructured testCallMainPolyFun.blocks 0 PolyStructuredExits.empty :=
+  polyStructured_of_cert_ok _ _ _ _ _ _ testCallMain_cert_valid
+
 private def evilGcdPolyFun : PolyFunction :=
   { testGcdPolyFun with blocks := testGcdPolyFun.blocks.map fun (bid, blk) =>
       if bid == 4 then (bid, { blk with statements :=
         [.StorageDead 5, .Assign (.Local 4) (.BinOp (.Int .Add) (.Load (.Local 1)) (.Load (.Local 2))),
          .Assign (.Local 1) (.Load (.Local 2)), .Assign (.Local 2) (.Load (.Local 4))] }) else (bid, blk) }
 
-example : buildAstFunCert? testGcdCrate 8 testGcdBundle testGcdFunDecl evilGcdPolyFun 12 = none := by decide
+example : buildAstFunCert? testGcdCrate 8 testGcdBundle testGcdFunDecl evilGcdPolyFun 16 = none := by decide
 
 private def boxU64LLBCTy : MiniRust.LLBC.Ty := .Adt { id := 1, generics := { types := [u64LLBCTy], constGenerics := [], traitRefs := [] }, builtin := some .Box }
 private def rawU64LLBCTy : MiniRust.LLBC.Ty := .RawPtr u64LLBCTy .Mut
@@ -3034,11 +3149,9 @@ private def testPatternsFunDecl : MiniRust.LLBC.FunDecl :=
     body := some {
       argCount := 2,
       locals := [{ index := 0, ty := unitLLBCTy }, { index := 1, ty := boxU64LLBCTy }, { index := 2, ty := fnPtrLLBCTy },
-                 { index := 3, ty := rawU64LLBCTy }, { index := 4, ty := rawDynLLBCTy }, { index := 5, ty := ptrMetaDynLLBCTy },
-                 { index := 6, ty := unitLLBCTy }],
+                 { index := 3, ty := rawU64LLBCTy }, { index := 4, ty := rawDynLLBCTy }, { index := 5, ty := ptrMetaDynLLBCTy }, { index := 6, ty := unitLLBCTy }],
       body := { statements := [
-        .Assign (mkLocalPlace 3 rawU64LLBCTy) (.UnaryOp (.Cast (.Other "BoxDerefTransmute"))
-          (.Move { kind := .Projection (mkLocalPlace 1 boxU64LLBCTy) (.Field none 0), ty := rawU64LLBCTy })),
+        .Assign (mkLocalPlace 3 rawU64LLBCTy) (.UnaryOp (.Cast (.Other "BoxDerefTransmute")) (.Move { kind := .Projection (mkLocalPlace 1 boxU64LLBCTy) (.Field none 0), ty := rawU64LLBCTy })),
         .Assign (mkLocalPlace 4 rawDynLLBCTy) (.UnaryOp (.Cast (.Unsize rawDynLLBCTy (.VTable { kind := .TraitImpl { id := 0, generics := emptyGA }, traitDeclId := 0, traitGenerics := emptyGA } { kind := .RefGlobal 0 emptyGA, ty := boolLLBCTy }) [])) (.Copy (mkLocalPlace 3 rawU64LLBCTy))),
         .Assign (mkLocalPlace 5 ptrMetaDynLLBCTy) (.Use (.Copy { kind := .Projection (mkLocalPlace 4 rawDynLLBCTy) .PtrMetadata, ty := ptrMetaDynLLBCTy }) false),
         .Call { func := .Move (mkLocalPlace 2 fnPtrLLBCTy), args := [] } (mkLocalPlace 6 unitLLBCTy) { statements := [] },
@@ -3049,32 +3162,24 @@ private def testPatternsFunDecl : MiniRust.LLBC.FunDecl :=
 private def testPatternsPolyFun : PolyFunction := mkFun 2 "patterns" [(0, 3), (1, 4), (2, 10), (3, 5), (4, 7), (5, 8), (6, 3)] [1, 2]
   [ (0, mkB [.Validate (.Local 1) true, .Validate (.Local 2) true, .Assign (.Local 3) (.UnOp (.Cast (.Transmute 5)) (.Load (.Local 1))),
              .Assign (.Local 4) (.BinOp (.ConstructWidePointer 7 false) (.UnOp .GetThinPointer (.Load (.Local 3))) (.Constant (.VTablePtr 0 0 [] [] []) 9)),
-             .Assign (.Local 5) (.UnOp (.GetUserMetadata 8) (.Load (.Local 4)))]
-            (.CallIndirect (.Load (.Local 2)) .Rust [] (.Local 6) (some 1) none)),
+             .Assign (.Local 5) (.UnOp (.GetUserMetadata 8) (.Load (.Local 4)))] (.CallIndirect (.Load (.Local 2)) .Rust [] (.Local 6) (some 1) none)),
     (1, mkB [.Validate (.Local 6) false] (.Goto 2)),
     (2, mkB [] (.Drop (.Local 1) 4 (.Fun { funId := 0, typeArgs := [], constArgs := [], traitRefs := [] }) 3 none none none [])),
     (3, mkB [.Assign (.Local 0) (.Tuple [] 3)] .Return) ]
 
 theorem testPatterns_cert_valid :
-    (match buildAstFunCert? testGcdCrate 8 testPatternsBundle testPatternsFunDecl testPatternsPolyFun 12 with
-     | some c => checkAstFunLowers testGcdCrate 8 testPatternsBundle testPatternsFunDecl testPatternsPolyFun c | none => false) = true := by decide
+    astCertOk testGcdCrate 8 testPatternsBundle testPatternsFunDecl testPatternsPolyFun 12 = true := by decide
 
-theorem testPatterns_polyStructured : PolyStructured testPatternsPolyFun.blocks 0 PolyStructuredExits.empty := by
-  have hv := testPatterns_cert_valid
-  cases hc : buildAstFunCert? testGcdCrate 8 testPatternsBundle testPatternsFunDecl testPatternsPolyFun 12 with
-  | none => rw [hc] at hv; cases hv
-  | some c => rw [hc] at hv; exact AstFunLowered_to_PolyStructured (checkAstFunLowers_sound hv)
+theorem testPatterns_polyStructured : PolyStructured testPatternsPolyFun.blocks 0 PolyStructuredExits.empty :=
+  polyStructured_of_cert_ok _ _ _ _ _ _ testPatterns_cert_valid
 
-/-- Positive test (`P1-1`, `P1-2`): enum `Switch` lowering with `.GetDiscriminant mp none`. -/
 private def optU64LLBCTy : MiniRust.LLBC.Ty := .Adt { id := 1, generics := emptyGA }
-
 private def testEnumSwitchCrate : MiniRust.LLBC.Crate :=
   { crateName := "test_enum_switch", targets := [{ triple := "x86_64-unknown-linux-gnu", ptrSize := 8 }],
-    typeDecls := #[
-      some { id := 0, itemMeta := { name := "()", shortName := "()", isBuiltinTuple := true }, generics := {}, kind := .Struct [], layouts := [], monoLayouts := [] },
+    typeDecls := #[some { id := 0, itemMeta := { name := "()", shortName := "()", isBuiltinTuple := true }, generics := {}, kind := .Struct [], layouts := [], monoLayouts := [] },
       some { id := 1, itemMeta := { name := "OptU64", shortName := "OptU64" }, generics := {}, layouts := [], monoLayouts := [],
              kind := .Enum [{ name := "None", fields := [], discriminant := { ty := .Unsigned .U8, value := 0 } },
-                            { name := "Some", fields := [{ name := "v", ty := u64LLBCTy }], discriminant := { ty := .Unsigned .U8, value := 1 } }] } ],
+                            { name := "Some", fields := [{ name := "v", ty := u64LLBCTy }], discriminant := { ty := .Unsigned .U8, value := 1 } }] }],
     funDecls := #[], globalDecls := #[], traitDecls := #[], traitImpls := #[] }
 
 private def testEnumSwitchBundle : PolyBundle :=
@@ -3084,29 +3189,23 @@ private def testEnumSwitchFunDecl : MiniRust.LLBC.FunDecl :=
   { id := 3, itemMeta := { name := "unwrap_or_zero", shortName := "unwrap_or_zero", isLocal := true }, generics := {},
     signature := { inputs := [optU64LLBCTy], output := u64LLBCTy },
     body := some {
-      argCount := 1, locals := [{ index := 0, ty := u64LLBCTy }, { index := 1, ty := optU64LLBCTy }],
+      argCount := 1,
+      locals := [{ index := 0, ty := u64LLBCTy }, { index := 1, ty := optU64LLBCTy }],
       body := { statements := [
-        .Switch { scrutinee := .Copy (mkLocalPlace 1 optU64LLBCTy),
-                  branches := [({ kind := .Integer { ty := .Unsigned .U8, value := 0 }, ty := .Scalar (.Integer (.Unsigned .U8)) }, 0)], fallback := 1 }
+        .Switch { scrutinee := .Copy (mkLocalPlace 1 optU64LLBCTy), branches := [({ kind := .Integer { ty := .Unsigned .U8, value := 0 }, ty := .Scalar (.Integer (.Unsigned .U8)) }, 0)], fallback := 1 }
           [ { statements := [.Assign (mkLocalPlace 0 u64LLBCTy) (.Use (.Const { kind := .Integer { ty := .Unsigned .U64, value := 0 }, ty := u64LLBCTy }) false)] },
-            { statements := [.Assign (mkLocalPlace 0 u64LLBCTy) (.Use (.Copy { kind := .Projection (mkLocalPlace 1 optU64LLBCTy) (.Field (some 1) 0), ty := u64LLBCTy }) false)] } ],
-        .Return ] } } }
+            { statements := [.Assign (mkLocalPlace 0 u64LLBCTy) (.Use (.Copy { kind := .Projection (mkLocalPlace 1 optU64LLBCTy) (.Field (some 1) 0), ty := u64LLBCTy }) false)] } ], .Return ] } } }
 
 private def testEnumSwitchPolyFun : PolyFunction := mkFun 3 "unwrap_or_zero" [(0, 0), (1, 4)] [1]
   [ (0, mkB [.Validate (.Local 1) true] (.Switch (.GetDiscriminant (.Local 1) none) [(0, 1)] 2)),
     (1, mkB [.Assign (.Local 0) (.Constant (.Int 0 u64IntType) 0)] (.Goto 3)),
-    (2, mkB [.Assign (.Local 0) (.Load (.Field (.Downcast (.Local 1) 1 1) 0))] (.Goto 3)),
-    (3, mkB [] .Return) ]
+    (2, mkB [.Assign (.Local 0) (.Load (.Field (.Downcast (.Local 1) 1 1) 0))] (.Goto 3)), (3, mkB [] .Return) ]
 
 theorem testEnumSwitch_cert_valid :
-    (match buildAstFunCert? testEnumSwitchCrate 8 testEnumSwitchBundle testEnumSwitchFunDecl testEnumSwitchPolyFun 12 with
-     | some c => checkAstFunLowers testEnumSwitchCrate 8 testEnumSwitchBundle testEnumSwitchFunDecl testEnumSwitchPolyFun c | none => false) = true := by decide
+    astCertOk testEnumSwitchCrate 8 testEnumSwitchBundle testEnumSwitchFunDecl testEnumSwitchPolyFun 12 = true := by decide
 
-theorem testEnumSwitch_polyStructured : PolyStructured testEnumSwitchPolyFun.blocks 0 PolyStructuredExits.empty := by
-  have hv := testEnumSwitch_cert_valid
-  cases hc : buildAstFunCert? testEnumSwitchCrate 8 testEnumSwitchBundle testEnumSwitchFunDecl testEnumSwitchPolyFun 12 with
-  | none => rw [hc] at hv; cases hv
-  | some c => rw [hc] at hv; exact AstFunLowered_to_PolyStructured (checkAstFunLowers_sound hv)
+theorem testEnumSwitch_polyStructured : PolyStructured testEnumSwitchPolyFun.blocks 0 PolyStructuredExits.empty :=
+  polyStructured_of_cert_ok _ _ _ _ _ _ testEnumSwitch_cert_valid
 
 /-- Positive test (`P0-3`): `Box` ADT aggregate assignment with synth-temp locals and retag. -/
 private def testBoxAdtFunDecl : MiniRust.LLBC.FunDecl :=
@@ -3127,14 +3226,10 @@ private def testBoxAdtPolyFun : PolyFunction := mkFun 4 "mk_box" [(0, 4), (1, 5)
              .StorageDead 2, .StorageDead 3, .Validate (.Local 0) false] .Return) ]
 
 theorem testBoxAdt_cert_valid :
-    (match buildAstFunCert? testGcdCrate 8 testPatternsBundle testBoxAdtFunDecl testBoxAdtPolyFun 12 with
-     | some c => checkAstFunLowers testGcdCrate 8 testPatternsBundle testBoxAdtFunDecl testBoxAdtPolyFun c | none => false) = true := by decide
+    astCertOk testGcdCrate 8 testPatternsBundle testBoxAdtFunDecl testBoxAdtPolyFun 12 = true := by decide
 
-theorem testBoxAdt_polyStructured : PolyStructured testBoxAdtPolyFun.blocks 0 PolyStructuredExits.empty := by
-  have hv := testBoxAdt_cert_valid
-  cases hc : buildAstFunCert? testGcdCrate 8 testPatternsBundle testBoxAdtFunDecl testBoxAdtPolyFun 12 with
-  | none => rw [hc] at hv; cases hv
-  | some c => rw [hc] at hv; exact AstFunLowered_to_PolyStructured (checkAstFunLowers_sound hv)
+theorem testBoxAdt_polyStructured : PolyStructured testBoxAdtPolyFun.blocks 0 PolyStructuredExits.empty :=
+  polyStructured_of_cert_ok _ _ _ _ _ _ testBoxAdt_cert_valid
 
 /-- Negative control (`P0-1`): trailing unconstrained statement before `.Switch` is rejected. -/
 private def evilTrailingSwitchPolyFun : PolyFunction :=
@@ -3142,7 +3237,7 @@ private def evilTrailingSwitchPolyFun : PolyFunction :=
       if bid == 1 then (bid, { blk with statements := blk.statements ++ [.Assign (.Local 1) (.Constant (.Int 99 u64IntType) 0)] })
       else (bid, blk) }
 
-example : buildAstFunCert? testGcdCrate 8 testGcdBundle testGcdFunDecl evilTrailingSwitchPolyFun 12 = none := by decide
+example : buildAstFunCert? testGcdCrate 8 testGcdBundle testGcdFunDecl evilTrailingSwitchPolyFun 16 = none := by decide
 
 /-- Negative control (`P0-5`): empty branch inside diverging `Switch` falling through to `.Return` is rejected. -/
 private def evilDivSwitchFunDecl : MiniRust.LLBC.FunDecl :=
@@ -3159,13 +3254,125 @@ private def evilDivSwitchPolyFun : PolyFunction := mkFun 5 "div_switch" [(0, 0),
     (1, mkB [] .Return), (2, mkB [] .Return) ]
 
 example : checkAstFunLowers testGcdCrate 8 testGcdBundle evilDivSwitchFunDecl evilDivSwitchPolyFun
-    { bodyCert := .deadTerm (.switchStmt [(1, none, .deadTerm .returnStmt)] (2, none, .nilReturn) none), fuel := 12 } = false := by decide
+    { bodyCert := .deadTerm (.switchStmt [(1, .deadTerm .returnStmt)] (2, .nilReturn) none), fuel := 12 } = false := by decide
 
 /-- Negative control (`P0-6`): mismatched `pf.locals` type for a user local is rejected. -/
 private def evilBadLocalTyPolyFun : PolyFunction :=
   { testGcdPolyFun with locals := [(0, 0), (1, 0), (2, 0), (3, 1), (4, 1), (5, 1)] }
 
-example : buildAstFunCert? testGcdCrate 8 testGcdBundle testGcdFunDecl evilBadLocalTyPolyFun 12 = none := by decide
+example : buildAstFunCert? testGcdCrate 8 testGcdBundle testGcdFunDecl evilBadLocalTyPolyFun 16 = none := by decide
+
+/-- Negative control (`P1-1`): untransmuted `Bool` `.Load` in `.Switch` is rejected. -/
+private def evilUntransmutedBoolSwitchPolyFun : PolyFunction :=
+  { testGcdPolyFun with blocks := testGcdPolyFun.blocks.map fun (bid, blk) =>
+      if bid == 1 then (bid, { blk with terminator := .Switch (.Load (.Local 3)) [(0, 3)] 2 })
+      else (bid, blk) }
+
+example : buildAstFunCert? testGcdCrate 8 testGcdBundle testGcdFunDecl evilUntransmutedBoolSwitchPolyFun 16 = none := by decide
+
+/-- Negative control (`P1-2`): non-`(.Local 0)` `retPlace` in `.Panic` `.Intrinsic .Abort` is rejected. -/
+private def evilPanicFunDecl : MiniRust.LLBC.FunDecl :=
+  { id := 6, itemMeta := { name := "bad_panic", shortName := "bad_panic", isLocal := true }, generics := {},
+    signature := { inputs := [], output := u64LLBCTy },
+    body := some {
+      argCount := 0, locals := [{ index := 0, ty := u64LLBCTy }, { index := 1, ty := u64LLBCTy }],
+      body := { statements := [.Panic { func := .Regular { kind := .Fun 0, generics := emptyGA }, args := [] } { statements := [] }] } } }
+
+private def evilPanicPolyFun : PolyFunction := mkFun 6 "bad_panic" [(0, 0), (1, 0)] []
+  [ (0, mkB [] (.Intrinsic .Abort [] (.Local 1) none)) ]
+
+example : checkAstFunLowers testGcdCrate 8 testGcdBundle evilPanicFunDecl evilPanicPolyFun
+    { bodyCert := .deadTerm .panicStmt, fuel := 12 } = false := by decide
+
+/-- Positive test (`P1-3`, `P1-4`): packed-dest `Call` with `[.StorageLive retTmp]` and non-empty `onUnwind`. -/
+private def u8LLBCTy : MiniRust.LLBC.Ty := .Scalar (.Integer (.Unsigned .U8))
+private def packedPairLLBCTy : MiniRust.LLBC.Ty := .Adt { id := 1, generics := emptyGA }
+private def testPackedCallCrate : MiniRust.LLBC.Crate :=
+  { crateName := "test_packed_call", targets := [{ triple := "x86_64-unknown-linux-gnu", ptrSize := 8 }],
+    typeDecls := #[some { id := 0, itemMeta := { name := "()", shortName := "()", isBuiltinTuple := true }, generics := {}, kind := .Struct [], layouts := [], monoLayouts := [] },
+      some { id := 1, itemMeta := { name := "PackedPair", shortName := "PackedPair" }, generics := {},
+             kind := .Struct [{ name := "a", ty := u8LLBCTy }, { name := "b", ty := u64LLBCTy }],
+             layouts := [("x86_64-unknown-linux-gnu", { size := some 9, align := some 1, discriminator := none, inhabited := .True, variantLayouts := [], unionChunks := none, repr := { alignModif := some (.Pack 1) } })], monoLayouts := [] }],
+    funDecls := #[], globalDecls := #[], traitDecls := #[], traitImpls := #[] }
+private def testPackedCallBundle : PolyBundle :=
+  { testGcdBundle with polyTypes := #[.Int u64IntType, .Bool, .Int u8IntType, .Adt 0 [] [] [], .Adt 1 [] [] []] }
+
+private def testPackedCallFunDecl : MiniRust.LLBC.FunDecl :=
+  { id := 7, itemMeta := { name := "packed_call", shortName := "packed_call", isLocal := true }, generics := {},
+    signature := { inputs := [], output := u64LLBCTy },
+    body := some {
+      argCount := 0,
+      locals := [{ index := 0, ty := u64LLBCTy }, { index := 1, ty := packedPairLLBCTy }, { index := 2, ty := u8LLBCTy }],
+      body := { statements := [
+        .StorageLive 1, .StorageLive 2,
+        .Call { func := .Regular { kind := .Fun 0, generics := emptyGA },
+                args := [.Const { kind := .Integer { ty := .Unsigned .U64, value := 48 }, ty := u64LLBCTy },
+                         .Const { kind := .Integer { ty := .Unsigned .U64, value := 18 }, ty := u64LLBCTy }] }
+          { kind := .Projection (mkLocalPlace 1 packedPairLLBCTy) (.Field none 1), ty := u64LLBCTy }
+          { statements := [.StorageDead 2, .UnwindResume] },
+        .Assign (mkLocalPlace 0 u64LLBCTy) (.Use (.Copy { kind := .Projection (mkLocalPlace 1 packedPairLLBCTy) (.Field none 1), ty := u64LLBCTy }) false),
+        .StorageDead 2, .StorageDead 1, .Return ] } } }
+
+private def testPackedCallPolyFun : PolyFunction := mkFun 7 "packed_call" [(0, 0), (1, 4), (2, 2), (3, 0)] []
+  [ (0, mkB [.StorageLive 1, .StorageLive 2, .StorageLive 3]
+          (.Call (.Fun { funId := 0, typeArgs := [], constArgs := [], traitRefs := [] }) .Rust
+            [.ByValue (.Constant (.Int 48 u64IntType) 0), .ByValue (.Constant (.Int 18 u64IntType) 0)] (.Local 3) (some 1) (some 2))),
+    (1, mkB [.Validate (.Local 3) false, .Assign (.Field (.Local 1) 1) (.Load (.Local 3)), .StorageDead 3] (.Goto 3)),
+    (2, mkB [.StorageDead 3] (.Goto 4) .Cleanup),
+    (4, mkB [.StorageDead 2] .ResumeUnwind .Cleanup),
+    (3, mkB [.Assign (.Local 0) (.Load (.Field (.Local 1) 1)), .StorageDead 2, .StorageDead 1] .Return) ]
+
+theorem testPackedCall_cert_valid :
+    astCertOk testPackedCallCrate 8 testPackedCallBundle testPackedCallFunDecl testPackedCallPolyFun 16 = true := by decide
+
+theorem testPackedCall_polyStructured : PolyStructured testPackedCallPolyFun.blocks 0 PolyStructuredExits.empty :=
+  polyStructured_of_cert_ok _ _ _ _ _ _ testPackedCall_cert_valid
+
+/-- Negative controls (`P1-1`..`P1-4`): undeclared local, packed call bypass/in-place arg,
+    untransmuted `Char` relop, and `Rvalue.Discriminant` with `none` pointee type. -/
+example : localIdsHalfValid [(0, 0)] [(0, mkB [.StorageLive 99] .Return)] = false := by decide
+
+example : checkCallNextWrapper testPackedCallCrate 8 testPackedCallBundle
+    [(1, mkB [.Validate (.Field (.Local 1) 1) false] (.Goto 3))] [(0, 0), (1, 4), (2, 2)] [0, 1, 2]
+    .Regular { kind := .Projection (mkLocalPlace 1 packedPairLLBCTy) (.Field none 1), ty := u64LLBCTy }
+    (.Field (.Local 1) 1) 1 3 false = false := by decide
+
+example : checkCallArgLowers testPackedCallCrate 8 testPackedCallBundle
+    (.Move { kind := .Projection (mkLocalPlace 1 packedPairLLBCTy) (.Field none 1), ty := u64LLBCTy })
+    (.InPlace (.Field (.Local 1) 1)) = false := by decide
+
+example : checkRvalueLowers testGcdCrate 8 testGcdBundle
+    (.BinaryOp .Eq (.Copy (mkLocalPlace 1 (.Scalar .Char))) (.Copy (mkLocalPlace 2 (.Scalar .Char))))
+    boolLLBCTy (.BinOp (.Rel .Eq) (.Load (.Local 1)) (.Load (.Local 2))) = false := by decide
+
+example : checkRvalueLowers testEnumSwitchCrate 8 testEnumSwitchBundle
+    (.Discriminant (mkLocalPlace 1 optU64LLBCTy)) u8LLBCTy
+    (.UnOp (.Cast (.IntToInt u8IntType)) (.GetDiscriminant (.Local 1) none)) = false := by decide
+
+/-- `[P1-A1]` Regression test: `fd.signature` uses signature-bound `Region.Var ⟨0, 0, false⟩`
+    while `sb.locals` uses body-scoped `Region.Body 1`. -/
+private def testRegionSigBundle : PolyBundle :=
+  { testGcdBundle with polyTypes := #[.Int u64IntType, .Ref .Mutable 0] }
+
+private def testRegionSigFunDecl : MiniRust.LLBC.FunDecl :=
+  let sigRefTy : MiniRust.LLBC.Ty := .Ref u64LLBCTy .Mut (.Var ⟨0, 0, false⟩)
+  let bodyRefTy : MiniRust.LLBC.Ty := .Ref u64LLBCTy .Mut (.Body 1)
+  { id := 8, itemMeta := { name := "id_mut", shortName := "id_mut", isLocal := true },
+    generics := { numRegions := 1 },
+    signature := { inputs := [sigRefTy], output := sigRefTy },
+    body := some {
+      argCount := 1,
+      locals := [{ index := 0, ty := bodyRefTy }, { index := 1, ty := bodyRefTy }],
+      body := { statements := [
+        .Assign (mkLocalPlace 0 bodyRefTy) (.Use (.Move (mkLocalPlace 1 bodyRefTy)) true),
+        .Return ] } } }
+
+private def testRegionSigPolyFun : PolyFunction := mkFun 8 "id_mut" [(0, 1), (1, 1)] [1]
+  [ (0, mkB [.Validate (.Local 1) true, .Assign (.Local 0) (.Load (.Local 1)), .Validate (.Local 0) false] .Return) ]
+
+theorem testRegionSig_lowers :
+    checkAstFunLowers testGcdCrate 8 testRegionSigBundle testRegionSigFunDecl testRegionSigPolyFun
+      { bodyCert := .step (.assignSimple true) (.deadTerm .returnStmt), fuel := 16 } = true := by decide
 
 end UnitTests
 

@@ -335,6 +335,10 @@ theorem evalTyAppPreds_poly_shrPlace_adtAlias (κ : InstCtx T GF pc sem)
     (hct : resolveConstsAndTraitsLocal T pc.bundle
       { tyArgs := rTys, constArgs := cArgs, traitArgs := rTrs } cArgs' trArgs' 63 =
       .ok (mConsts', rTraits'))
+    (hres_mid : TyApp.resolve? T pc κ
+      (.poly inner (mkAdtSubApps pc.bundle adt tArgs tyApps cArgs trArgs) mConsts'
+        (buildTraitArgs pc.bundle tyApps cArgs trArgs trArgs' rTraits'))
+      false 64 = .ok rty)
     (γt : LLBCThreadId) (q : Qp) (p : MrPlace) (v : LLBCVal) :
     let subApps := mkAdtSubApps pc.bundle adt tArgs tyApps cArgs trArgs
     let subTrArgs := buildTraitArgs pc.bundle tyApps cArgs trArgs trArgs' rTraits'
@@ -348,7 +352,7 @@ theorem evalTyAppPreds_poly_shrPlace_adtAlias (κ : InstCtx T GF pc sem)
   change evalShrPlacePoly κ (evalTyAppPreds κ) true id tyApps cArgs trArgs γt q p v 64 = rhs
   unfold evalShrPlacePoly
   simp only [TyApp.polyWith_true, hres, hrl, htrs, hgp, hadt, hct, hkind]
-  rfl
+  exact guardAliasResolve_true hres_mid _
 
 private def isOuterOrBot : LLBCVal → Bool
   | .bot | .loanMut _ | .loanShr _ _ => true
@@ -538,7 +542,7 @@ theorem evalTyAppPreds_poly_ownPlace_adtAlias_all (κ : InstCtx T GF pc sem)
     change evalOwnPlacePoly κ (evalTyAppPreds κ) true id tyApps cArgs trArgs γt p v 64 = rhs
     unfold evalOwnPlacePoly
     simp only [TyApp.polyWith_true, hres, hrl, htrs, hgp, hadt, hct, hkind]
-    cases v <;> simp [isOuterOrBot] at hv <;> rfl
+    cases v <;> simp [isOuterOrBot] at hv <;> exact guardAliasResolve_true hres_mid _
   | true =>
     rcases eq_outer_of_isOuterOrBot hv with rfl | ⟨ℓ, rfl⟩ | ⟨ℓ, snap, rfl⟩
     · rw [evalTyAppPreds_ownPlace]
@@ -2076,8 +2080,10 @@ private theorem adtChild_noCycleStubs (κ : InstCtx T GF pc sem)
   rw [tyAppNoCycleStubs_poly] at hnc ⊢
   have henv_nc : LLBC.Poly.MonoEnvAll (fun r => r.isCycleStub = false)
       { tyArgs := rTys, constArgs := cArgs, traitArgs := rTrs } :=
-    ⟨TyApp.resolveList?_isCycleStub_false κ hnc.1 hrl,
-     TyApp.resolveTraitArgs?_noCycleStubs κ hnc.2 htrs⟩
+    LLBC.Poly.MonoEnvAll.of_empty_parents rfl
+      (TyApp.resolveList?_isCycleStub_false κ hnc.1 hrl)
+      (TyApp.resolveTraitArgs?_noCycleStubs κ hnc.2 htrs)
+      (fun _ h => by cases h)
   have hr_nc := resolveConstsAndTraitsLocal_traitsNoCycleStubs henv_nc hct
   exact ⟨mkAdtSubApps_noCycleStubs pc.bundle adt tArgs hnc.1 hnc.2,
     buildTraitArgs_noCycleStubs hnc.1 hnc.2 hr_nc⟩
@@ -2960,9 +2966,9 @@ private theorem shrValPlace_trace_acc (κ : InstCtx T GF pc sem) (γt : LLBCThre
       · iexact Htarget
       · iintro Hu
         iapply Hwand; iexact Hu
-    | adtAlias hres hrl htrs hgp hadt hkind hct _ _ hfuelShr _ ih =>
+    | adtAlias hres hrl htrs hgp hadt hkind hct hres_mid _ hfuelShr _ ih =>
       iintro Haddrs Hshr
-      rw [evalTyAppPreds_poly_shrPlace_adtAlias κ hres hrl htrs hgp hadt hkind hct γt q _ _]
+      rw [evalTyAppPreds_poly_shrPlace_adtAlias κ hres hrl htrs hgp hadt hkind hct hres_mid γt q _ _]
       ihave Hshr_mid := (hfuelShr γt q _ _).mp $$ Hshr
       ihave Hih := ih $$ Haddrs
       icases Hih $$ Hshr_mid with ⟨Htarget, Hwand⟩

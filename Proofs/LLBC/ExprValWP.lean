@@ -362,8 +362,9 @@ theorem lval_constInst_vtablePtr (κ : InstCtx T GF pc sem) (γt : LLBCThreadId)
           ⌜(∃ rTys mConsts rTrs,
               tArgs.mapM (resolvePoly? T pc.bundle κ.monoEnv · true) = .ok rTys ∧
               cArgs.mapM (resolveConstInt? T pc.bundle κ.monoEnv) = .ok mConsts ∧
-              trArgs.mapM (resolveTraitRef? T pc.bundle κ.monoEnv) = .ok rTrs ∧
-              vtEnv = { tyArgs := rTys, constArgs := mConsts, traitArgs := rTrs }) ∧
+              (trArgs.mapM (resolveTraitRef? T pc.bundle κ.monoEnv) = .ok rTrs ∨
+                ∃ rTrParents, resolveTraitRefsWithParents? T pc.bundle κ.monoEnv trArgs = .ok (rTrs, rTrParents)) ∧
+              vtEnv.tyArgs = rTys ∧ vtEnv.constArgs = mConsts ∧ vtEnv.traitArgs = rTrs) ∧
             tbl.vtOfKey { globalId, env := vtEnv } = some vtName ∧
             pc.env.prog.vtables.get vtName = some vt ∧
             pc.env.vtable_ptrs.get vtName = some vtPtr ∧
@@ -518,7 +519,7 @@ theorem lval_constInst_traitConstEvalBool (κ : InstCtx T GF pc sem) (γt : LLBC
       timpl.consts.find? (fun p => p.1 == cid) = some gref ∧
       pc.bundle.globals.find? (·.id == gref.2.declId) = some g ∧
       g.bytes = none ∧
-      evalSizedTypePropInt? T g.name implTys = some n) :
+      evalSizedTypePropInt? T g.name implTys .Bool = some n) :
     (emp : IProp GF) ⊢@{IProp GF}
       LValWP κ γt γf SpawnOblig TermPost tid E F F self mvExpr
         (fun mv mty => iprop(⌜mv = .Bool (n != 0) ∧ mty = .Bool⌝)) := by
@@ -531,7 +532,8 @@ theorem lval_constInst_traitConstEvalBool (κ : InstCtx T GF pc sem) (γt : LLBC
     rw [hfind] at hfind'; injection hfind' with htimpl; subst htimpl
     rw [hcfind] at hcfind'; injection hcfind' with hgref; subst hgref
     rw [hgfind] at hgfind'; injection hgfind' with hg; subst hg
-    rw [hev] at hev'; injection hev' with hn; subst hn
+    rcases hev' with ⟨_, _, hev''⟩
+    rw [hev] at hev''; injection hev'' with hn; subst hn
     exact lval_const_bool κ γt γf SpawnOblig TermPost tid self (n != 0) .Bool
   | traitConstEvalNonBool _ _ _ _ hne => exact absurd rfl hne
   | traitConstGlobal _ _ _ _ _ hex =>
@@ -556,7 +558,7 @@ theorem lval_constInst_traitConstEvalNonBool (κ : InstCtx T GF pc sem) (γt : L
       timpl.consts.find? (fun p => p.1 == cid) = some gref ∧
       pc.bundle.globals.find? (·.id == gref.2.declId) = some g ∧
       g.bytes = none ∧
-      evalSizedTypePropInt? T g.name implTys = some n) :
+      evalSizedTypePropInt? T g.name implTys ty = some n) :
     (emp : IProp GF) ⊢@{IProp GF}
       LValWP κ γt γf SpawnOblig TermPost tid E F F self mvExpr
         (fun mv mty => iprop(⌜mv = .Int n ∧ mty = ty⌝)) := by
@@ -570,7 +572,8 @@ theorem lval_constInst_traitConstEvalNonBool (κ : InstCtx T GF pc sem) (γt : L
     rw [hfind] at hfind'; injection hfind' with htimpl; subst htimpl
     rw [hcfind] at hcfind'; injection hcfind' with hgref; subst hgref
     rw [hgfind] at hgfind'; injection hgfind' with hg; subst hg
-    rw [hev] at hev'; injection hev' with hn; subst hn
+    rcases hev' with ⟨_, _, hev''⟩
+    rw [hev] at hev''; injection hev'' with hn; subst hn
     exact lval_const_int κ γt γf SpawnOblig TermPost tid self n ty
   | traitConstGlobal _ _ _ _ _ hex =>
     obtain ⟨implId', implTys', implConsts', implTrs', timpl', gref', g',

@@ -523,7 +523,10 @@ private noncomputable def evalOwnNoAddrAdtBody
     | .Alias inner =>
       match aliasFuel with
       | 0 => iprop(⌜False⌝)
-      | af' + 1 => fAlias inner subApps mConsts' subTrArgs af'
+      | af' + 1 =>
+        guardAliasResolve
+          (TyApp.resolve? T pc κ (TyApp.polyWith nst inner subApps mConsts' subTrArgs) false 64 = .ok rty)
+          (fAlias inner subApps mConsts' subTrArgs af')
     | _ =>
       match sem.adtEnv declId with
       | some entry =>
@@ -693,11 +696,50 @@ private theorem evalOwnNoAddr_adt_subst_dist {n kArg : Nat}
               { tyArgs := rTys, constArgs := cArgs, traitArgs := rTrs }
               adt inner tArgs tyApps cArgs trArgs cArgs' trArgs' mConsts' rTraits'
               kC' (fun id => (sem.adtEnv id).map (·.isContractive)) structFuel nst nst hct'] at hdepth
+            have hbodyBd : (TyApp.polyWith nst inner
+                (mkAdtSubApps pc.bundle adt tArgs tyApps cArgs trArgs nst) mConsts'
+                (buildTraitArgs pc.bundle tyApps cArgs trArgs trArgs' rTraits')).inBounds
+                ctx.κ_callee.tyArgs.length ctx.κ_callee.traitArgs.length = true := by
+              rw [TyApp.inBounds_polyWith, Bool.and_eq_true, List.all_eq_true, List.all_eq_true]
+              exact ⟨hsubBd, hsubTrBd⟩
+            have hbodyCov : (TyApp.polyWith nst inner
+                (mkAdtSubApps pc.bundle adt tArgs tyApps cArgs trArgs nst) mConsts'
+                (buildTraitArgs pc.bundle tyApps cArgs trArgs trArgs' rTraits')).AssocCovered
+                ctx.trSub ctx.assocSub := by
+              rw [TyApp.assocCovered_polyWith]; exact ⟨hsubCov, hsubTrCov⟩
+            have hresInner := TyApp.resolve?_subst pc ctx.κ_caller ctx.κ_callee
+              ctx.tySub ctx.cSub ctx.trSub ctx.assocSub 64
+              ctx.htyLen ctx.hty ctx.htrLen ctx.htr ctx.hassoc
+              (TyApp.polyWith nst inner (mkAdtSubApps pc.bundle adt tArgs tyApps cArgs trArgs nst)
+                mConsts' (buildTraitArgs pc.bundle tyApps cArgs trArgs trArgs' rTraits'))
+              false hbodyBd hbodyCov
+            simp only [TyApp.subst_polyWith] at hresInner
             rw [← mkAdtSubApps_subst ctx.tySub ctx.cSub ctx.trSub ctx.assocSub pc.bundle adt tArgs tyApps cArgs trArgs nst,
               ← buildTraitArgs_subst ctx.tySub ctx.cSub ctx.trSub ctx.assocSub pc.bundle tyApps cArgs trArgs trArgs' rTraits']
-            exact hAlias inner (mkAdtSubApps pc.bundle adt tArgs tyApps cArgs trArgs nst) mConsts'
-              (buildTraitArgs pc.bundle tyApps cArgs trArgs trArgs' rTraits') af' kC'
-              haf hkC hsubBd hsubTrBd hsubCov hsubTrCov hsubConc hsubTrConc hdepth
+            have hpureEq :
+                (TyApp.resolve? T pc ctx.κ_callee (TyApp.polyWith nst inner
+                  (mkAdtSubApps pc.bundle adt tArgs tyApps cArgs trArgs nst) mConsts'
+                  (buildTraitArgs pc.bundle tyApps cArgs trArgs trArgs' rTraits')) false 64 = .ok rty) =
+                (TyApp.resolve? T pc ctx.κ_caller (TyApp.polyWith nst inner
+                  ((mkAdtSubApps pc.bundle adt tArgs tyApps cArgs trArgs nst).map
+                    (TyApp.subst ctx.tySub ctx.cSub ctx.trSub ctx.assocSub)) mConsts'
+                  ((buildTraitArgs pc.bundle tyApps cArgs trArgs trArgs' rTraits').map
+                    (TyApp.subst.substTraitArg ctx.tySub ctx.cSub ctx.trSub ctx.assocSub))) false 64 = .ok rty) := by
+              apply propext
+              cases hL1 : TyApp.resolve? T pc ctx.κ_callee (TyApp.polyWith nst inner
+                  (mkAdtSubApps pc.bundle adt tArgs tyApps cArgs trArgs nst) mConsts'
+                  (buildTraitArgs pc.bundle tyApps cArgs trArgs trArgs' rTraits')) false 64 <;>
+              cases hR1 : TyApp.resolve? T pc ctx.κ_caller (TyApp.polyWith nst inner
+                  ((mkAdtSubApps pc.bundle adt tArgs tyApps cArgs trArgs nst).map
+                    (TyApp.subst ctx.tySub ctx.cSub ctx.trSub ctx.assocSub)) mConsts'
+                  ((buildTraitArgs pc.bundle tyApps cArgs trArgs trArgs' rTraits').map
+                    (TyApp.subst.substTraitArg ctx.tySub ctx.cSub ctx.trSub ctx.assocSub))) false 64 <;>
+              simp [hL1, hR1, Except.toOption] at hresInner ⊢
+              · simp [hresInner]
+            exact guardAliasResolve_dist_congr hpureEq
+              (hAlias inner (mkAdtSubApps pc.bundle adt tArgs tyApps cArgs trArgs nst) mConsts'
+                (buildTraitArgs pc.bundle tyApps cArgs trArgs trArgs' rTraits') af' kC'
+                haf hkC hsubBd hsubTrBd hsubCov hsubTrCov hsubConc hsubTrConc hdepth)
       · have hnotAlias : ∀ inner, adt.kind ≠ .Alias inner := fun inner h => hal ⟨inner, h⟩
         have hmatch : ∀ {α : Type _} (x : PolyTyId → α) (y : α),
             (match adt.kind with | .Alias inner => x inner | _ => y) = y := by
@@ -912,7 +954,10 @@ private noncomputable def evalOwnPlaceAdtBody
     | .Alias inner =>
       match aliasFuel with
       | 0 => iprop(⌜False⌝)
-      | af' + 1 => fAlias inner subApps mConsts' subTrArgs af'
+      | af' + 1 =>
+        guardAliasResolve
+          (TyApp.resolve? T pc κ (TyApp.polyWith nst inner subApps mConsts' subTrArgs) false 64 = .ok rty)
+          (fAlias inner subApps mConsts' subTrArgs af')
     | _ =>
       match sem.adtEnv declId with
       | some entry =>
@@ -1129,11 +1174,50 @@ private theorem evalOwnPlace_adt_subst_dist {n kArg : Nat}
               { tyArgs := rTys, constArgs := cArgs, traitArgs := rTrs }
               adt inner tArgs tyApps cArgs trArgs cArgs' trArgs' mConsts' rTraits'
               kC' (fun id => (sem.adtEnv id).map (·.isContractive)) structFuel nst nst hct'] at hdepth
+            have hbodyBd : (TyApp.polyWith nst inner
+                (mkAdtSubApps pc.bundle adt tArgs tyApps cArgs trArgs nst) mConsts'
+                (buildTraitArgs pc.bundle tyApps cArgs trArgs trArgs' rTraits')).inBounds
+                ctx.κ_callee.tyArgs.length ctx.κ_callee.traitArgs.length = true := by
+              rw [TyApp.inBounds_polyWith, Bool.and_eq_true, List.all_eq_true, List.all_eq_true]
+              exact ⟨hsubBd, hsubTrBd⟩
+            have hbodyCov : (TyApp.polyWith nst inner
+                (mkAdtSubApps pc.bundle adt tArgs tyApps cArgs trArgs nst) mConsts'
+                (buildTraitArgs pc.bundle tyApps cArgs trArgs trArgs' rTraits')).AssocCovered
+                ctx.trSub ctx.assocSub := by
+              rw [TyApp.assocCovered_polyWith]; exact ⟨hsubCov, hsubTrCov⟩
+            have hresInner := TyApp.resolve?_subst pc ctx.κ_caller ctx.κ_callee
+              ctx.tySub ctx.cSub ctx.trSub ctx.assocSub 64
+              ctx.htyLen ctx.hty ctx.htrLen ctx.htr ctx.hassoc
+              (TyApp.polyWith nst inner (mkAdtSubApps pc.bundle adt tArgs tyApps cArgs trArgs nst)
+                mConsts' (buildTraitArgs pc.bundle tyApps cArgs trArgs trArgs' rTraits'))
+              false hbodyBd hbodyCov
+            simp only [TyApp.subst_polyWith] at hresInner
             rw [← mkAdtSubApps_subst ctx.tySub ctx.cSub ctx.trSub ctx.assocSub pc.bundle adt tArgs tyApps cArgs trArgs nst,
               ← buildTraitArgs_subst ctx.tySub ctx.cSub ctx.trSub ctx.assocSub pc.bundle tyApps cArgs trArgs trArgs' rTraits']
-            exact hAlias inner (mkAdtSubApps pc.bundle adt tArgs tyApps cArgs trArgs nst) mConsts'
-              (buildTraitArgs pc.bundle tyApps cArgs trArgs trArgs' rTraits') af' kC'
-              haf hkC hsubBd hsubTrBd hsubCov hsubTrCov hsubConc hsubTrConc hdepth
+            have hpureEq :
+                (TyApp.resolve? T pc ctx.κ_callee (TyApp.polyWith nst inner
+                  (mkAdtSubApps pc.bundle adt tArgs tyApps cArgs trArgs nst) mConsts'
+                  (buildTraitArgs pc.bundle tyApps cArgs trArgs trArgs' rTraits')) false 64 = .ok rty) =
+                (TyApp.resolve? T pc ctx.κ_caller (TyApp.polyWith nst inner
+                  ((mkAdtSubApps pc.bundle adt tArgs tyApps cArgs trArgs nst).map
+                    (TyApp.subst ctx.tySub ctx.cSub ctx.trSub ctx.assocSub)) mConsts'
+                  ((buildTraitArgs pc.bundle tyApps cArgs trArgs trArgs' rTraits').map
+                    (TyApp.subst.substTraitArg ctx.tySub ctx.cSub ctx.trSub ctx.assocSub))) false 64 = .ok rty) := by
+              apply propext
+              cases hL1 : TyApp.resolve? T pc ctx.κ_callee (TyApp.polyWith nst inner
+                  (mkAdtSubApps pc.bundle adt tArgs tyApps cArgs trArgs nst) mConsts'
+                  (buildTraitArgs pc.bundle tyApps cArgs trArgs trArgs' rTraits')) false 64 <;>
+              cases hR1 : TyApp.resolve? T pc ctx.κ_caller (TyApp.polyWith nst inner
+                  ((mkAdtSubApps pc.bundle adt tArgs tyApps cArgs trArgs nst).map
+                    (TyApp.subst ctx.tySub ctx.cSub ctx.trSub ctx.assocSub)) mConsts'
+                  ((buildTraitArgs pc.bundle tyApps cArgs trArgs trArgs' rTraits').map
+                    (TyApp.subst.substTraitArg ctx.tySub ctx.cSub ctx.trSub ctx.assocSub))) false 64 <;>
+              simp [hL1, hR1, Except.toOption] at hresInner ⊢
+              · simp [hresInner]
+            exact guardAliasResolve_dist_congr hpureEq
+              (hAlias inner (mkAdtSubApps pc.bundle adt tArgs tyApps cArgs trArgs nst) mConsts'
+                (buildTraitArgs pc.bundle tyApps cArgs trArgs trArgs' rTraits') af' kC'
+                haf hkC hsubBd hsubTrBd hsubCov hsubTrCov hsubConc hsubTrConc hdepth)
       · have hnotAlias : ∀ inner, adt.kind ≠ .Alias inner := fun inner h => hal ⟨inner, h⟩
         have hmatch : ∀ {α : Type _} (x : PolyTyId → α) (y : α),
             (match adt.kind with | .Alias inner => x inner | _ => y) = y := by
@@ -1417,7 +1501,10 @@ private noncomputable def evalShrPlaceAdtBody
     | .Alias inner =>
       match aliasFuel with
       | 0 => iprop(⌜False⌝)
-      | af' + 1 => fAlias inner subApps mConsts' subTrArgs af'
+      | af' + 1 =>
+        guardAliasResolve
+          (TyApp.resolve? T pc κ (TyApp.polyWith nst inner subApps mConsts' subTrArgs) false 64 = .ok rty)
+          (fAlias inner subApps mConsts' subTrArgs af')
     | _ =>
       match sem.adtEnv declId with
       | some entry =>
@@ -1624,11 +1711,50 @@ private theorem evalShrPlace_adt_subst_dist {n kArg : Nat}
               { tyArgs := rTys, constArgs := cArgs, traitArgs := rTrs }
               adt inner tArgs tyApps cArgs trArgs cArgs' trArgs' mConsts' rTraits'
               kC' (fun id => (sem.adtEnv id).map (·.isContractive)) structFuel nst nst hct'] at hdepth
+            have hbodyBd : (TyApp.polyWith nst inner
+                (mkAdtSubApps pc.bundle adt tArgs tyApps cArgs trArgs nst) mConsts'
+                (buildTraitArgs pc.bundle tyApps cArgs trArgs trArgs' rTraits')).inBounds
+                ctx.κ_callee.tyArgs.length ctx.κ_callee.traitArgs.length = true := by
+              rw [TyApp.inBounds_polyWith, Bool.and_eq_true, List.all_eq_true, List.all_eq_true]
+              exact ⟨hsubBd, hsubTrBd⟩
+            have hbodyCov : (TyApp.polyWith nst inner
+                (mkAdtSubApps pc.bundle adt tArgs tyApps cArgs trArgs nst) mConsts'
+                (buildTraitArgs pc.bundle tyApps cArgs trArgs trArgs' rTraits')).AssocCovered
+                ctx.trSub ctx.assocSub := by
+              rw [TyApp.assocCovered_polyWith]; exact ⟨hsubCov, hsubTrCov⟩
+            have hresInner := TyApp.resolve?_subst pc ctx.κ_caller ctx.κ_callee
+              ctx.tySub ctx.cSub ctx.trSub ctx.assocSub 64
+              ctx.htyLen ctx.hty ctx.htrLen ctx.htr ctx.hassoc
+              (TyApp.polyWith nst inner (mkAdtSubApps pc.bundle adt tArgs tyApps cArgs trArgs nst)
+                mConsts' (buildTraitArgs pc.bundle tyApps cArgs trArgs trArgs' rTraits'))
+              false hbodyBd hbodyCov
+            simp only [TyApp.subst_polyWith] at hresInner
             rw [← mkAdtSubApps_subst ctx.tySub ctx.cSub ctx.trSub ctx.assocSub pc.bundle adt tArgs tyApps cArgs trArgs nst,
               ← buildTraitArgs_subst ctx.tySub ctx.cSub ctx.trSub ctx.assocSub pc.bundle tyApps cArgs trArgs trArgs' rTraits']
-            exact hAlias inner (mkAdtSubApps pc.bundle adt tArgs tyApps cArgs trArgs nst) mConsts'
-              (buildTraitArgs pc.bundle tyApps cArgs trArgs trArgs' rTraits') af' kC'
-              haf hkC hsubBd hsubTrBd hsubCov hsubTrCov hsubConc hsubTrConc hdepth
+            have hpureEq :
+                (TyApp.resolve? T pc ctx.κ_callee (TyApp.polyWith nst inner
+                  (mkAdtSubApps pc.bundle adt tArgs tyApps cArgs trArgs nst) mConsts'
+                  (buildTraitArgs pc.bundle tyApps cArgs trArgs trArgs' rTraits')) false 64 = .ok rty) =
+                (TyApp.resolve? T pc ctx.κ_caller (TyApp.polyWith nst inner
+                  ((mkAdtSubApps pc.bundle adt tArgs tyApps cArgs trArgs nst).map
+                    (TyApp.subst ctx.tySub ctx.cSub ctx.trSub ctx.assocSub)) mConsts'
+                  ((buildTraitArgs pc.bundle tyApps cArgs trArgs trArgs' rTraits').map
+                    (TyApp.subst.substTraitArg ctx.tySub ctx.cSub ctx.trSub ctx.assocSub))) false 64 = .ok rty) := by
+              apply propext
+              cases hL1 : TyApp.resolve? T pc ctx.κ_callee (TyApp.polyWith nst inner
+                  (mkAdtSubApps pc.bundle adt tArgs tyApps cArgs trArgs nst) mConsts'
+                  (buildTraitArgs pc.bundle tyApps cArgs trArgs trArgs' rTraits')) false 64 <;>
+              cases hR1 : TyApp.resolve? T pc ctx.κ_caller (TyApp.polyWith nst inner
+                  ((mkAdtSubApps pc.bundle adt tArgs tyApps cArgs trArgs nst).map
+                    (TyApp.subst ctx.tySub ctx.cSub ctx.trSub ctx.assocSub)) mConsts'
+                  ((buildTraitArgs pc.bundle tyApps cArgs trArgs trArgs' rTraits').map
+                    (TyApp.subst.substTraitArg ctx.tySub ctx.cSub ctx.trSub ctx.assocSub))) false 64 <;>
+              simp [hL1, hR1, Except.toOption] at hresInner ⊢
+              · simp [hresInner]
+            exact guardAliasResolve_dist_congr hpureEq
+              (hAlias inner (mkAdtSubApps pc.bundle adt tArgs tyApps cArgs trArgs nst) mConsts'
+                (buildTraitArgs pc.bundle tyApps cArgs trArgs trArgs' rTraits') af' kC'
+                haf hkC hsubBd hsubTrBd hsubCov hsubTrCov hsubConc hsubTrConc hdepth)
       · have hnotAlias : ∀ inner, adt.kind ≠ .Alias inner := fun inner h => hal ⟨inner, h⟩
         have hmatch : ∀ {α : Type _} (x : PolyTyId → α) (y : α),
             (match adt.kind with | .Alias inner => x inner | _ => y) = y := by

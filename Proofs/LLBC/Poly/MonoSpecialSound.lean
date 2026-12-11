@@ -3859,12 +3859,13 @@ def SuperSlotTargetVTableRawStep (T : Type) [Target T] (bundle : PolyBundle)
     (target : PolyVTableSuperTarget) (sPre sPost : MonoState) (superVtName : VTableName) : Prop :=
   match target with
   | .Global gid tArgs cArgs trArgs =>
-    ∃ sTys sConsts sTrs fuel',
+    ∃ sTys sConsts sTrs sTrParents fuel',
       tArgs.mapM (resolvePoly? T bundle vtEnv · true) = .ok sTys ∧
       cArgs.mapM (resolveConstInt? T bundle vtEnv) = .ok sConsts ∧
-      trArgs.mapM (resolveTraitRef? T bundle vtEnv) = .ok sTrs ∧
-      internVTable? T bundle gid { tyArgs := sTys, constArgs := sConsts, traitArgs := sTrs } sPre fuel' =
-        .ok (superVtName, sPost)
+      resolveTraitRefsWithParents? T bundle vtEnv trArgs = .ok (sTrs, sTrParents) ∧
+      internVTable? T bundle gid
+        { tyArgs := sTys, constArgs := sConsts, traitArgs := sTrs, traitArgParents := sTrParents }
+        sPre fuel' = .ok (superVtName, sPost)
   | .TraitRef trId =>
     SuperTraitRefVTableRawStep T bundle vtEnv rSelf selfDestructRef? trId sPre sPost superVtName
 
@@ -3896,11 +3897,11 @@ def SuperSlotTargetVTableStep (T : Type) [Target T] (bundle : PolyBundle)
     (target : PolyVTableSuperTarget) (superVtName : VTableName) : Prop :=
   match target with
   | .Global gid tArgs cArgs trArgs =>
-    ∃ sTys sConsts sTrs superVt,
+    ∃ sTys sConsts sTrs sTrParents superVt,
       tArgs.mapM (resolvePoly? T bundle vtEnv · true) = .ok sTys ∧
       cArgs.mapM (resolveConstInt? T bundle vtEnv) = .ok sConsts ∧
-      trArgs.mapM (resolveTraitRef? T bundle vtEnv) = .ok sTrs ∧
-      tbl.vtOfKey { globalId := gid, env := { tyArgs := sTys, constArgs := sConsts, traitArgs := sTrs } } =
+      resolveTraitRefsWithParents? T bundle vtEnv trArgs = .ok (sTrs, sTrParents) ∧
+      tbl.vtOfKey { globalId := gid, env := { tyArgs := sTys, constArgs := sConsts, traitArgs := sTrs, traitArgParents := sTrParents } } =
         some superVtName ∧
       prog.vtables.get superVtName = some superVt
   | .TraitRef trId =>
@@ -4889,8 +4890,11 @@ private theorem internVTable?_cases {T : Type} [Target T] {bundle : PolyBundle}
           | .Global gid tArgs cArgs trArgs =>
             let sTys ← tArgs.mapM (resolvePoly? T bundle vtEnv · true)
             let sConsts ← cArgs.mapM (resolveConstInt? T bundle vtEnv)
-            let sTrs ← trArgs.mapM (resolveTraitRef? T bundle vtEnv)
-            internVTable? T bundle gid { tyArgs := sTys, constArgs := sConsts, traitArgs := sTrs } __s.1 fuel'
+            let (sTrs, sTrParents) ← resolveTraitRefsWithParents? T bundle vtEnv trArgs
+            let subEnv : MonoEnv := {
+              tyArgs := sTys, constArgs := sConsts, traitArgs := sTrs, traitArgParents := sTrParents
+            }
+            internVTable? T bundle gid subEnv __s.1 fuel'
           | .TraitRef trId =>
             match ← resolveTraitRef? T bundle vtEnv trId with
             | .Impl sImplId sImplTys sImplConsts sImplTrs =>
@@ -4955,8 +4959,11 @@ private theorem internVTable?_cases {T : Type} [Target T] {bundle : PolyBundle}
                         | .Global gid tArgs cArgs trArgs =>
                           let sTys ← tArgs.mapM (resolvePoly? T bundle vtEnv · true)
                           let sConsts ← cArgs.mapM (resolveConstInt? T bundle vtEnv)
-                          let sTrs ← trArgs.mapM (resolveTraitRef? T bundle vtEnv)
-                          internVTable? T bundle gid { tyArgs := sTys, constArgs := sConsts, traitArgs := sTrs } __s.1 fuel'
+                          let (sTrs, sTrParents) ← resolveTraitRefsWithParents? T bundle vtEnv trArgs
+                          let subEnv : MonoEnv := {
+                            tyArgs := sTys, constArgs := sConsts, traitArgs := sTrs, traitArgParents := sTrParents
+                          }
+                          internVTable? T bundle gid subEnv __s.1 fuel'
                         | .TraitRef trId =>
                           match ← resolveTraitRef? T bundle vtEnv trId with
                           | .Impl sImplId sImplTys sImplConsts sImplTrs =>
@@ -5167,8 +5174,11 @@ private theorem vtableSuperSlot_step_cases {T : Type} [Target T] {bundle : PolyB
         | .Global gid tArgs cArgs trArgs =>
           let sTys ← tArgs.mapM (resolvePoly? T bundle vtEnv · true)
           let sConsts ← cArgs.mapM (resolveConstInt? T bundle vtEnv)
-          let sTrs ← trArgs.mapM (resolveTraitRef? T bundle vtEnv)
-          internVTable? T bundle gid { tyArgs := sTys, constArgs := sConsts, traitArgs := sTrs } p.1 fuel'
+          let (sTrs, sTrParents) ← resolveTraitRefsWithParents? T bundle vtEnv trArgs
+          let subEnv : MonoEnv := {
+            tyArgs := sTys, constArgs := sConsts, traitArgs := sTrs, traitArgParents := sTrParents
+          }
+          internVTable? T bundle gid subEnv p.1 fuel'
         | .TraitRef trId =>
           match ← resolveTraitRef? T bundle vtEnv trId with
           | .Impl sImplId sImplTys sImplConsts sImplTrs =>
@@ -5195,11 +5205,11 @@ private theorem vtableSuperSlot_step_cases {T : Type} [Target T] {bundle : PolyB
     rw [htar] at hstep; dsimp only at hstep
     obtain ⟨sTys, hsTys, hstep⟩ := except_bind_ok hstep
     obtain ⟨sConsts, hsConsts, hstep⟩ := except_bind_ok hstep
-    obtain ⟨sTrs, hsTrs, hstep⟩ := except_bind_ok hstep
+    obtain ⟨⟨sTrs, sTrParents⟩, hsTrs, hstep⟩ := except_bind_ok hstep
     obtain ⟨rSup, hsup, hstep⟩ := except_bind_ok hstep
     cases hstep
     refine ⟨rSup.1, rSup.2, rfl, Or.inl ⟨gid, _, hsup⟩, ?_⟩
-    exact ⟨sTys, sConsts, sTrs, fuel', hsTys, hsConsts, hsTrs, hsup⟩
+    exact ⟨sTys, sConsts, sTrs, sTrParents, fuel', hsTys, hsConsts, hsTrs, hsup⟩
   | TraitRef trId =>
     rw [htar] at hstep; dsimp only at hstep
     obtain ⟨rt, hrt, hstep⟩ := except_bind_ok hstep
@@ -5542,8 +5552,11 @@ private theorem vtableSuperSlots_forIn_elim {T : Type} [Target T] {bundle : Poly
         | .Global gid tArgs cArgs trArgs =>
           let sTys ← tArgs.mapM (resolvePoly? T bundle vtEnv · true)
           let sConsts ← cArgs.mapM (resolveConstInt? T bundle vtEnv)
-          let sTrs ← trArgs.mapM (resolveTraitRef? T bundle vtEnv)
-          internVTable? T bundle gid { tyArgs := sTys, constArgs := sConsts, traitArgs := sTrs } __s.1 fuel'
+          let (sTrs, sTrParents) ← resolveTraitRefsWithParents? T bundle vtEnv trArgs
+          let subEnv : MonoEnv := {
+            tyArgs := sTys, constArgs := sConsts, traitArgs := sTrs, traitArgParents := sTrParents
+          }
+          internVTable? T bundle gid subEnv __s.1 fuel'
         | .TraitRef trId =>
           match ← resolveTraitRef? T bundle vtEnv trId with
           | .Impl sImplId sImplTys sImplConsts sImplTrs =>
@@ -6130,14 +6143,14 @@ private theorem superSlotTargetVTableRawStep_to_step {T : Type} [Target T] {bund
     SuperSlotTargetVTableStep T bundle prog tbl vtEnv rSelf selfDestructRef? target superVtName := by
   cases target with
   | Global gid tArgs cArgs trArgs =>
-    rcases hstep with ⟨sTys, sConsts, sTrs, fuel', h1, h2, h3, hvt⟩
+    rcases hstep with ⟨sTys, sConsts, sTrs, sTrParents, fuel', h1, h2, h3, hvt⟩
     rcases (internVTable_and_Synth_mem_cache T bundle fuel').1 gid _ sPre sMid superVtName hvt with
       ⟨env', henv', hmem⟩
     have htbl := vtAssigned_mem_to_tbl hembEnd hcohEnd (MonoState.RawSub.trans hs1 hrawEnd) hmem henv'
     rcases hs1.vt_ext with ⟨pref, hpref⟩
     rcases hvts_prog superVtName (Or.inl ⟨_, by rw [hpref]; exact List.mem_append_right pref hmem⟩) with
       ⟨superVt, hsuperVt⟩
-    exact ⟨sTys, sConsts, sTrs, superVt, h1, h2, h3, htbl, hsuperVt⟩
+    exact ⟨sTys, sConsts, sTrs, sTrParents, superVt, h1, h2, h3, htbl, hsuperVt⟩
   | TraitRef trId =>
     exact superTraitRefVTableRawStep_to_step hembEnd hcohEnd hstep hs1 hrawEnd hvts_prog
 

@@ -15,7 +15,19 @@ structure MonoEnv where
   constArgs : List Int
   traitArgs : List ResolvedTraitRef
   selfTraitRef? : Option ResolvedTraitRef := none
+  /-- Per-`traitArgs` recursive `BuiltinOrAuto` supertrait witness trees (`R43-C3-1`, `R43C2-1`,
+      `R44-C3-1`, `R44C2-3`), preserving `rustc`/Charon's exact supertrait witnesses across
+      `.TraitImpl`, `.Clause`, `.ParentClause`, and `.ItemClause` boundaries. -/
+  traitArgParents : List TraitParentWitness := []
   deriving Repr
+
+def normTraitArgParents (ps : List TraitParentWitness) : List TraitParentWitness :=
+  TraitParentWitness.normList ps
+
+def appendTraitArgParents (n1 : Nat) (p1 : List TraitParentWitness)
+    (n2 : Nat) (p2 : List TraitParentWitness) : List TraitParentWitness :=
+  if p1.isEmpty && p2.isEmpty then []
+  else normTraitArgParents (((List.range n1).map (p1.getD · .empty)) ++ ((List.range n2).map (p2.getD · .empty)))
 
 private def resolvedTyListBeqExact : List ResolvedTy → List ResolvedTy → Bool
   | [], [] => true
@@ -27,15 +39,16 @@ private def optResolvedTraitRefBeqExact : Option ResolvedTraitRef → Option Res
   | some a, some b => a.beqExact b
   | _, _ => false
 
-/-- Exact equality on `MonoEnv` including `ResolvedTy.nicheTree` and `poTree`
-    (`R15-H2`, `R16-H1`, `R16-H3`), preventing cache collisions across `MonoKey`,
-    `VTableMonoKey`, `synthVTables`, `constInitCaches`, and static dependency graphs. -/
+/-- Exact equality on `MonoEnv` including `ResolvedTy.nicheTree`, `poTree`, and
+    `traitArgParents` (`R15-H2`, `R16-H1`, `R16-H3`, `R43-C3-1`, `R44-C3-1`), preventing cache collisions
+    across `MonoKey`, `VTableMonoKey`, `synthVTables`, `constInitCaches`, and static dependency graphs. -/
 instance : BEq MonoEnv where
   beq a b :=
     resolvedTyListBeqExact a.tyArgs b.tyArgs &&
     a.constArgs == b.constArgs &&
     ResolvedTraitRef.beqListExact a.traitArgs b.traitArgs &&
-    optResolvedTraitRefBeqExact a.selfTraitRef? b.selfTraitRef?
+    optResolvedTraitRefBeqExact a.selfTraitRef? b.selfTraitRef? &&
+    TraitParentWitness.beqListExact a.traitArgParents b.traitArgParents
 
 def mkName (n : Nat) : Specr.Name := ⟨UInt32.ofNat n⟩
 
@@ -228,9 +241,55 @@ private def isPrimNoDropTy : Ty → Bool
   | .Array e n => n == 0 || isPrimNoDropTy e
   | _ => false
 
+/-- True iff a `PolyTyId` (whose free `TypeVar`s are checked separately via `tArgs`) may
+    syntactically contain a `PolyAdtDecl` with `isCoroutine == true` by value (`R41D-C1`,
+    including `Copy` coroutines or structs/enums wrapping them under `#![feature(coroutine_clone)]`). -/
+private def polyTyMayContainCoroutine (bundle : PolyBundle) (id : PolyTyId) (fuel : Nat := 16) : Bool :=
+  match fuel with
+  | 0 => true
+  | fuel' + 1 =>
+    match getPolyTy? bundle id with
+    | .ok (.Int _) | .ok .Bool | .ok .Char | .ok .RawByte | .ok (.Ref _ _) | .ok (.RawPtr _)
+    | .ok .FnDef | .ok .FnPtr | .ok .Never | .ok (.PtrMetadata _)
+    | .ok (.DynMetadata _) | .ok (.VTablePtr _) | .ok (.TypeVar _ _) => false
+    | .ok (.Pattern base _) | .ok (.Slice base) => polyTyMayContainCoroutine bundle base fuel'
+    | .ok (.Array elem count) =>
+      match count with
+      | .Int 0 _ => false
+      | _ => polyTyMayContainCoroutine bundle elem fuel'
+    | .ok (.Adt declId tArgs _ _) =>
+      match findAdt? bundle declId with
+      | .ok adt =>
+        if adt.isCoroutine then true
+        else if adt.isPhantomData then false
+        else
+          tArgs.any (fun t => polyTyMayContainCoroutine bundle t fuel') ||
+          match adt.kind with
+          | .Alias inner => polyTyMayContainCoroutine bundle inner fuel'
+          | .Struct fs => fs.any (fun f => polyTyMayContainCoroutine bundle f fuel')
+          | .Enum vs => vs.any (fun (_, _, fs) => fs.any (fun f => polyTyMayContainCoroutine bundle f fuel'))
+          | .Union _ | .Opaque => false
+      | .error _ => true
+    | _ => true
+
+private def adtMayContainCoroutine (bundle : PolyBundle) (declId : Nat) : Bool :=
+  match findAdt? bundle declId with
+  | .ok adt =>
+    if adt.isCoroutine then true
+    else if adt.isPhantomData then false
+    else
+      match adt.kind with
+      | .Alias inner => polyTyMayContainCoroutine bundle inner
+      | .Struct fs => fs.any (fun f => polyTyMayContainCoroutine bundle f)
+      | .Enum vs => vs.any (fun (_, _, fs) => fs.any (fun f => polyTyMayContainCoroutine bundle f))
+      | .Union _ | .Opaque => false
+  | .error _ => true
+
 /-- Look up a statically certified `core::marker::Destruct` witness for a 0-arg ADT by nominal
     `declId` (never by structural `ResolvedTy`): concrete 0-arg `Destruct` `TraitImpl`, rustc-emitted
-    `NoopDestruct` witness (`bundle.noopDestructAdtIds`), or positive 0-arg `Copy` impl.
+    `NoopDestruct` witness (`bundle.noopDestructAdtIds`), or positive 0-arg `Copy` impl (excluding
+    coroutines / coroutine-containing ADTs, which unconditionally require drop in `rustc` even when
+    `Copy`, `R41D-C1`).
     Returns `.unknown` (fail-closed if dropped/queried) whenever no positive witness exists. -/
 private def resolveConcreteAdt0Destruct (bundle : PolyBundle) (declId : Nat) : AssocDestructInfo :=
   let matchesDecl (cand : PolyTraitImpl) : Bool :=
@@ -245,7 +304,8 @@ private def resolveConcreteAdt0Destruct (bundle : PolyBundle) (declId : Nat) : A
   | some cand => .concreteImpl cand.id
   | none =>
     if bundle.noopDestructAdtIds.contains declId then .noop
-    else if bundle.traitImpls.any (fun c => isCopyTraitDecl bundle c.traitId && matchesDecl c) then .noop
+    else if !adtMayContainCoroutine bundle declId &&
+        bundle.traitImpls.any (fun c => isCopyTraitDecl bundle c.traitId && matchesDecl c) then .noop
     else .unknown
 
 def normRawMarker? (unpin : Bool) : Option Bool → Option Bool
@@ -670,6 +730,118 @@ private def mergeNicheDynAssocs?
       some (allAssocs, allArgKeys, allValKeys)
     else none
 
+/-- True iff `ty` is a 1-ZST (`size == 0 && align == 1`), used to determine `rustc_abi`'s
+    `absent` enum variants (`!inhabited && all fields are 1-ZSTs`, `C2-3`). -/
+private def is1ZstMiniTy (ptrBytes : Int) (ty : Ty) (fuel : Nat := 32) : Bool :=
+  match fuel with
+  | 0 => false
+  | fuel' + 1 =>
+    match ty with
+    | .Int _ | .Bool | .Ptr _ | .Slice _ | .TraitObject _ => false
+    | .PatternedPrim inner _ => is1ZstMiniTy ptrBytes inner fuel'
+    | .Tuple _ head none => head.«end».bytes == 0 && head.align.bytes == 1
+    | .Tuple _ _ (some _) => false
+    | .Union _ _ sz al => sz.bytes == 0 && al.bytes == 1
+    | .Enum _ _ _ sz al => sz.bytes == 0 && al.bytes == 1
+    | .Array elem cnt =>
+      let rec elemAlign1 (e : Ty) (af : Nat) : Bool :=
+        match af with
+        | 0 => false
+        | af' + 1 =>
+          match e with
+          | .Bool => true
+          | .Int it => it.size.bytes == 1
+          | .Ptr _ => ptrBytes == 1
+          | .PatternedPrim b _ => elemAlign1 b af'
+          | .Tuple _ h none => h.align.bytes == 1
+          | .Union _ _ _ al | .Enum _ _ _ _ al => al.bytes == 1
+          | .Array inner _ => elemAlign1 inner af'
+          | _ => false
+      if cnt == 0 then elemAlign1 elem fuel'
+      else is1ZstMiniTy ptrBytes elem fuel'
+
+private def isAbsentVariantMiniTy (ptrBytes : Int) (vty : Ty) : Bool :=
+  !tyLayoutInhabited vty &&
+  match vty with
+  | .Tuple flds _ none => flds.all fun (_, fty) => is1ZstMiniTy ptrBytes fty
+  | _ => false
+
+/-- Exact `rustc_abi::Niche::reserve` (`rustc_abi/src/lib.rs:2129-2195`) + `enum_layout.rs:604-615`
+    computation of `tag.valid_range` for a niche-encoded enum, including `!absent` uninhabited
+    niche variants (`C2-3`) as well as nested `untaggedPayloadTree` overrides, mirroring
+    `LLBC/Import/Oracle.lean:computeNicheEnumTreeWithUninhab` bit-for-bit. -/
+private def computeNicheEnumTreeWithUninhab (ptrBytes : Int) (monoTy : Ty)
+    (orderedDiscs : List Int) (untaggedDisc : Int) (untaggedPayloadTree : ReprCNicheTree) :
+    ReprCNicheTree :=
+  if !tyLayoutInhabited monoTy then .none
+  else match monoTy with
+  | .Enum vmap _ (.Branch tagOff tagIntTy _ _) _ _ =>
+    let tagBytes := tagIntTy.size.bytes
+    let bits := 8 * tagBytes.toNat
+    if bits == 0 || bits > 128 then .none
+    else
+      match vmap.get untaggedDisc with
+      | none => .none
+      | some uvar =>
+        let modVal : Int := (2 : Int) ^ bits
+        let maxVal : Int := modVal - 1
+        match scalarRangeAtOffsetWithTree? ptrBytes uvar.ty untaggedPayloadTree tagOff.bytes tagBytes with
+        | none => .none
+        | some uWith =>
+          let bounds? : Option (Int × Int) := match uWith with
+            | [(lo, hi)] =>
+              if 0 ≤ lo && lo < hi && hi ≤ modVal then some (lo, hi - 1) else none
+            | [(0, end1), (start2, hi2)] =>
+              if hi2 == modVal && 0 < end1 && end1 < start2 && start2 < modVal then
+                some (start2, end1 - 1)
+              else none
+            | _ => none
+          match bounds? with
+          | none => .none
+          | some (vStart, vEnd) =>
+            let uIdx? := (orderedDiscs.zipIdx).findSome? fun (d, i) =>
+              if d == untaggedDisc then some i else none
+            match uIdx? with
+            | none => .none
+            | some uIdx =>
+              let nicheIdxs := (orderedDiscs.zipIdx).filterMap fun (d, i) =>
+                if i == uIdx then none
+                else match vmap.get d with
+                  | some var => if isAbsentVariantMiniTy ptrBytes var.ty then none else some i
+                  | none => none
+              match nicheIdxs.head?, nicheIdxs.getLast? with
+              | some firstIdx, some lastIdx =>
+                let count : Int := Int.ofNat (lastIdx - firstIdx + 1)
+                let available : Int := (((vStart - vEnd - 1) % modVal) + modVal) % modVal
+                if count ≤ 0 || count > available then .none
+                else
+                  let moveStart : Int × Int := ((((vStart - count) % modVal) + modVal) % modVal, vEnd)
+                  let moveEnd : Int × Int := (vStart, (vEnd + count) % modVal)
+                  let halfMod : Int := modVal / 2
+                  let signedAbs (u : Int) : Int :=
+                    let u' := ((u % modVal) + modVal) % modVal
+                    if u' ≥ halfMod then modVal - u' else u'
+                  let (newStart, newEnd) :=
+                    if count == 1 && !(vStart == 0 && vEnd == 1) then
+                      let nextUp := signedAbs (vEnd + 1)
+                      let nextDown := signedAbs (vStart - 1)
+                      if nextDown ≤ nextUp then moveStart else moveEnd
+                    else if vStart > vEnd then
+                      moveEnd
+                    else if vStart ≤ maxVal - vEnd then
+                      if count ≤ vStart then moveStart else moveEnd
+                    else
+                      let end' := (vEnd + count) % modVal
+                      if 1 ≤ end' && end' ≤ vEnd then moveStart else moveEnd
+                  let combWith : List (Int × Int) :=
+                    if newStart ≤ newEnd then [(newStart, newEnd + 1)]
+                    else mergeIntervals [(0, newEnd + 1), (newStart, modVal)]
+                  let mIvs := scalarRangeAtOffsetWithTree? ptrBytes monoTy .none tagOff.bytes tagBytes
+                  if some combWith == mIvs then .none
+                  else .nicheEnum tagOff.bytes tagBytes combWith
+              | _, _ => .none
+  | _ => .none
+
 mutual
   /-- Evaluate a `PolyConst` integer value under `NicheEnv` with zero oracle lookups (`R25-H3`). -/
   private def evalNicheConstInt? (bundle : PolyBundle) (ne : NicheEnv) (c : PolyConst)
@@ -973,6 +1145,131 @@ mutual
       | _ => none
   termination_by structural fuel
 
+  private def evalNicheDiscriminantIntTy? (bundle : PolyBundle) (ne : NicheEnv) (ptyId : PolyTyId)
+      (fuel : Nat) : Option IntType :=
+    match fuel with
+    | 0 => none
+    | fuel' + 1 =>
+      let u8It : IntType := { signed := .Unsigned, size := ⟨1⟩ }
+      let isizeIt : IntType := { signed := .Signed, size := ⟨bundle.targetPtrBytes⟩ }
+      match bundle.polyTypes[unwrapPolyAlias0 bundle ptyId]? with
+      | none => none
+      | some d =>
+        match d with
+        | .Never => some u8It
+        | .Int _ | .Bool | .Char | .RawByte | .Ref _ _ | .Box _ _ | .RawPtr _ | .FnDef | .FnPtr
+        | .Array _ _ | .Slice _ | .DynTrait .. | .PtrMetadata _ | .DynMetadata _ | .VTablePtr _ =>
+          some u8It
+        | .Pattern base _ => evalNicheDiscriminantIntTy? bundle ne base fuel'
+        | .TypeVar 0 vid =>
+          match ne with
+          | .mk tyVals _ _ _ =>
+            match tyVals[vid]? with
+            | some (.resolved rSelf) =>
+              if rSelf.nominalKey == .never then some u8It
+              else if !rSelf.isPointeeOnly then
+                match rSelf.ty with
+                | .Enum _ discTy _ _ _ => some discTy
+                | _ => some u8It
+              else
+                match rSelf.nominalKey with
+                | .adt dId _ _ =>
+                  match bundle.adts.find? (·.id == dId) with
+                  | some adt =>
+                    match adt.kind with
+                    | .Enum vs => some (if vs.isEmpty then isizeIt else adt.enumDiscrTy.getD isizeIt)
+                    | _ => some u8It
+                  | none => some u8It
+                | _ => some u8It
+            | some (.closure pid pEnv) => evalNicheDiscriminantIntTy? bundle pEnv pid fuel'
+            | none => none
+        | .Adt declId tArgs cArgs trArgs =>
+          match bundle.adts.find? (·.id == declId) with
+          | some adt =>
+            match adt.kind with
+            | .Alias inner =>
+              evalNicheDiscriminantIntTy? bundle (nicheEnvFromPoly tArgs cArgs trArgs ne) inner fuel'
+            | .Enum vs => some (if vs.isEmpty then isizeIt else adt.enumDiscrTy.getD isizeIt)
+            | _ => some u8It
+          | none => none
+        | .TraitType trId assocId extraTys extraConsts extraTrs =>
+          match resolveNicheTraitRef bundle ne trId fuel' with
+          | some (.polyImpl implId tArgs cArgs trArgs pEnv) =>
+            match bundle.traitImpls.find? (·.id == implId) with
+            | some timpl =>
+              match timpl.types.find? (fun p => p.1 == assocId) with
+              | some (_, assocPolyTy) =>
+                let subEnv : NicheEnv := .mk
+                  (tArgs.map (.closure · pEnv) ++ extraTys.map (.closure · ne))
+                  (cArgs.map (.closure · pEnv) ++ extraConsts.map (.closure · ne))
+                  (trArgs.map (.closure · pEnv) ++ extraTrs.map (.closure · ne))
+                  none
+                evalNicheDiscriminantIntTy? bundle subEnv assocPolyTy fuel'
+              | none => none
+            | none => none
+          | some (.polyBuiltin assocs _ pointeeSelfTy? pEnv) =>
+            match assocs.find? (fun p => p.1 == assocId) with
+            | some (_, assocPolyTy) => evalNicheDiscriminantIntTy? bundle pEnv assocPolyTy fuel'
+            | none =>
+              if assocId == 0 && pointeeSelfTy?.isSome then some u8It else none
+          | some (.nicheDyn tid assocs superPath argKeys valKeys nonSelfArgKey?) =>
+            match lookupNicheDynAssocCandidatesWithArgs? assocs argKeys valKeys tid assocId superPath nonSelfArgKey? with
+            | some (first :: rest) =>
+              let evalVal : NicheTyVal → Option IntType
+                | .resolved r =>
+                  if r.nominalKey == .never then some u8It
+                  else if !r.isPointeeOnly then
+                    match r.ty with
+                    | .Enum _ discTy _ _ _ => some discTy
+                    | _ => some u8It
+                  else
+                    match r.nominalKey with
+                    | .adt dId _ _ =>
+                      match bundle.adts.find? (·.id == dId) with
+                      | some adt =>
+                        match adt.kind with
+                        | .Enum vs => some (if vs.isEmpty then isizeIt else adt.enumDiscrTy.getD isizeIt)
+                        | _ => some u8It
+                      | none => some u8It
+                    | _ => some u8It
+                | .closure pid pEnv => evalNicheDiscriminantIntTy? bundle pEnv pid fuel'
+              match evalVal first with
+              | some it0 => if rest.all (fun v => evalVal v == some it0) then some it0 else none
+              | none => none
+            | _ => none
+          | some (.resolved (.Impl implId implTys implConsts implTrs)) =>
+            match bundle.traitImpls.find? (·.id == implId) with
+            | some timpl =>
+              match timpl.types.find? (fun p => p.1 == assocId) with
+              | some (_, assocPolyTy) =>
+                let subEnv : NicheEnv := .mk
+                  (implTys.map .resolved ++ extraTys.map (.closure · ne))
+                  (implConsts.map .resolved ++ extraConsts.map (.closure · ne))
+                  (implTrs.map .resolved ++ extraTrs.map (.closure · ne))
+                  none
+                evalNicheDiscriminantIntTy? bundle subEnv assocPolyTy fuel'
+              | none => none
+            | none => none
+          | some (.resolved (.Builtin _ assocTypes _)) =>
+            match assocTypes.find? (fun p => p.1 == assocId) with
+            | some (_, r) =>
+              if r.nominalKey == .never then some u8It
+              else match r.ty with
+                | .Enum _ discTy _ _ _ => some discTy
+                | _ => some u8It
+            | none => none
+          | some (.resolved (.Dyn tid _ _ assocTypes _ superPath argKeys valKeys nonSelfArgKey?)) =>
+            match lookupDynAssocWithArgs? ResolvedTy.beqExact assocTypes argKeys valKeys tid assocId superPath nonSelfArgKey? with
+            | some r =>
+              if r.nominalKey == .never then some u8It
+              else match r.ty with
+                | .Enum _ discTy _ _ _ => some discTy
+                | _ => some u8It
+            | none => none
+          | _ => none
+        | _ => none
+  termination_by structural fuel
+
   /-- Lazily reduce a `TraitRefId` under `NicheEnv` without touching `LayoutOracle` (`R23-H1`). -/
   def resolveNicheTraitRef (bundle : PolyBundle) (ne : NicheEnv) (trId : TraitRefId)
       (fuel : Nat) : Option NicheTraitRef :=
@@ -989,8 +1286,34 @@ mutual
           | none => none
       | some (.TraitImpl implId _ tArgs cArgs trArgs) =>
         some (.polyImpl implId tArgs cArgs trArgs ne)
-      | some (.BuiltinOrAuto _ _ parents assocs pointeeSelfTy? _) =>
-        some (.polyBuiltin assocs parents pointeeSelfTy? ne)
+      | some (.BuiltinOrAuto tid isNoop parents assocs pointeeSelfTy? isCopyClone) =>
+        if isNoop then
+          some (.resolved .NoopDestruct)
+        else if ((bundle.traits.find? (·.id == tid)).bind (·.langItem)) == some "DiscriminantKind" then
+          if assocs.any (·.1 == 0) then
+            some (.polyBuiltin assocs parents none ne)
+          else
+            match pointeeSelfTy? with
+            | some selfPolyTy =>
+              match evalNicheDiscriminantIntTy? bundle ne selfPolyTy fuel' with
+              | some discIt =>
+                let al := (Align.fromBytes discIt.size.bytes.toNat).getD Align.ONE
+                let rDisc : ResolvedTy := {
+                  ty := .Int discIt
+                  pointee := {
+                    layout := .Sized discIt.size al
+                    inhabited := true
+                    unsafe_cells := .Sized []
+                    freeze := true
+                    unpin := true
+                  }
+                  nominalKey := .int discIt
+                }
+                some (.resolved (.Builtin tid [(0, rDisc)] isCopyClone))
+              | none => none
+            | none => some (.polyBuiltin assocs parents none ne)
+        else
+          some (.polyBuiltin assocs parents pointeeSelfTy? ne)
       | some (.SelfId tid) =>
         match ne with
         | .mk _ _ trVals selfTr? =>
@@ -1084,6 +1407,13 @@ mutual
               (evalNicheDynAssocs? bundle ne sp fuel').map fun (innerAssocs, innerArgKeys, innerValKeys) =>
                 .nicheDyn tid innerAssocs [] innerArgKeys innerValKeys nonSelfArgKey?
             | none => none
+        | some (.resolved (.Builtin _ _ _)) =>
+          match bundle.traitRefs[baseId]? with
+          | some (.BuiltinOrAuto _ _ parents _ _ _) =>
+            match parents[cid]? with
+            | some parentId => resolveNicheTraitRef bundle ne parentId fuel'
+            | none => none
+          | _ => none
         | _ => none
       | some (.ItemClause baseId assocId clauseIdx tid extraTys extraConsts extraTrs traitTypeArgs traitConstArgs) =>
         let nonSelfArgKey? := evalNicheTraitArgKey? bundle ne (traitTypeArgs.drop 1) traitConstArgs fuel'
@@ -1184,44 +1514,76 @@ mutual
             ReprCNicheTree.mkFields fts
         | _ => .none
       | .Enum vs =>
+        let orderedDiscs := vs.map fun (_, d, _) => d
         if adt.repr.reprAlgo == .C then
-          computeReprCEnumNicheTree ptrBytes monoTy (vs.map fun (_, d, _) => d)
+          computeReprCEnumNicheTree ptrBytes monoTy orderedDiscs
             (adt.repr.explicitDiscrType <|> adt.enumDiscrTy)
         else match monoTy with
         | .Enum vmap _ disc _ _ =>
-          let inhabVars := vmap.entries.filter fun (_, v) => tyLayoutInhabited v.ty
-          match inhabVars with
-          | [(liveDisc, liveVar)] =>
-            if liveVar.tagger.entries.isEmpty then
-              match vs.find? (fun (_, d, _) => d == liveDisc), liveVar.ty with
-              | some (_, _, vFields), .Tuple tFields _ none =>
-                if tFields.length != vFields.length then .none
-                else
-                  let fts := (tFields.zip vFields).map fun ((foff, fty), f) =>
-                    (foff.bytes, (tySizeBytes? ptrBytes fty).getD 0,
-                      if !tyHasEnum fty then .none
-                      else polyReprCNicheTree ptrBytes bundle subEnv f fty fuel')
-                  ReprCNicheTree.mkSinglePayload (ReprCNicheTree.mkFields fts)
-              | _, _ => .none
-            else .none
-          | _ :: _ :: _ =>
-            match disc with
-            | .Branch _ _ (.Known untaggedDisc) _ =>
-              match vmap.get untaggedDisc, vs.find? (fun (_, d, _) => d == untaggedDisc) with
-              | some uvar, some (_, _, vFields) =>
-                match uvar.ty with
-                | .Tuple tFields _ none =>
+          let inhabVars := vmap.entries.filter fun (_, v) => tyLayoutInhabited v.ty fuel'
+          if inhabVars.length == 1 && (disc matches .Known _) then
+            match inhabVars with
+            | [(liveDisc, liveVar)] =>
+              if liveVar.tagger.entries.isEmpty then
+                match vs.find? (fun (_, d, _) => d == liveDisc), liveVar.ty with
+                | some (_, _, vFields), .Tuple tFields _ none =>
                   if tFields.length != vFields.length then .none
                   else
                     let fts := (tFields.zip vFields).map fun ((foff, fty), f) =>
                       (foff.bytes, (tySizeBytes? ptrBytes fty).getD 0,
                         if !tyHasEnum fty then .none
                         else polyReprCNicheTree ptrBytes bundle subEnv f fty fuel')
-                    computeMultiNicheEnumTree ptrBytes monoTy (ReprCNicheTree.mkFields fts)
-                | _ => .none
-              | _, _ => .none
+                    ReprCNicheTree.mkSinglePayload (ReprCNicheTree.mkFields fts)
+                | _, _ => .none
+              else .none
             | _ => .none
-          | _ => .none
+          else
+            match disc with
+            | .Branch tagOff tagIntTy fb children =>
+              let tagBytes := tagIntTy.size.bytes
+              let bits := 8 * tagBytes.toNat
+              let modVal : Int := (2 : Int) ^ bits
+              let untaggedDisc? : Option Int := match fb with
+                | .Known ud => some ud
+                | .Invalid =>
+                  if bits == 0 || bits > 128 || !(children.entries.any fun (_, c) => c == .Invalid) then none
+                  else
+                    let cands : List (Int × Int) := orderedDiscs.filterMap fun d =>
+                      match vmap.get d with
+                      | some var =>
+                        if var.tagger.entries.isEmpty && !isAbsentVariantMiniTy ptrBytes var.ty then
+                          match scalarRangeAtOffsetWithTree? ptrBytes var.ty .none tagOff.bytes tagBytes with
+                          | some ivs =>
+                            let validCnt := ivs.foldl (fun acc (lo, hi) => acc + (hi - lo)) (0 : Int)
+                            if !ivs.isEmpty && ivs != [(0, modVal)] && 0 < validCnt && validCnt < modVal then
+                              some (d, validCnt)
+                            else none
+                          | none => none
+                        else none
+                      | none => none
+                    match cands with
+                    | [] => none
+                    | first :: rest =>
+                      some ((rest.foldl (fun (bestD, bestCnt) (d, cnt) =>
+                        if cnt < bestCnt then (d, cnt) else (bestD, bestCnt)) first).1)
+                | _ => none
+              match untaggedDisc? with
+              | none => .none
+              | some untaggedDisc =>
+                match vmap.get untaggedDisc, vs.find? (fun (_, d, _) => d == untaggedDisc) with
+                | some uvar, some (_, _, vFields) =>
+                  match uvar.ty with
+                  | .Tuple tFields _ none =>
+                    if tFields.length != vFields.length then .none
+                    else
+                      let fts := (tFields.zip vFields).map fun ((foff, fty), f) =>
+                        (foff.bytes, (tySizeBytes? ptrBytes fty).getD 0,
+                          if !tyHasEnum fty then .none
+                          else polyReprCNicheTree ptrBytes bundle subEnv f fty fuel')
+                      computeNicheEnumTreeWithUninhab ptrBytes monoTy orderedDiscs untaggedDisc (ReprCNicheTree.mkFields fts)
+                  | _ => .none
+                | _, _ => .none
+            | _ => .none
         | _ => .none
       | .Union _ | .Opaque => .none
   termination_by structural fuel
@@ -1328,6 +1690,685 @@ private def nominalStubResolvedTy (nominalKey : NominalTyKey) : ResolvedTy := {
   nominalKey
 }
 
+private def nominalKeyMayContainCoroutine (bundle : PolyBundle) : NominalTyKey → Nat → Bool
+  | _, 0 => true
+  | nk, fuel' + 1 =>
+    match nk with
+    | .int _ | .bool | .char | .rawByte | .never
+    | .ref _ _ | .nonNull _ | .dynMetadata _ | .ptrMetadata _ => false
+    | .box p a? =>
+      nominalKeyMayContainCoroutine bundle p fuel' ||
+      (a?.map (nominalKeyMayContainCoroutine bundle · fuel') |>.getD false)
+    | .array e len => len != 0 && nominalKeyMayContainCoroutine bundle e fuel'
+    | .slice e | .pattern e _ => nominalKeyMayContainCoroutine bundle e fuel'
+    | .adt dId subNoms _ =>
+      adtMayContainCoroutine bundle dId ||
+      subNoms.any (nominalKeyMayContainCoroutine bundle · fuel')
+    | .unknown => true
+
+mutual
+  private def isProvablyBitwiseClonePair (bundle : PolyBundle) (nk : NominalTyKey) (ty : Ty)
+      (fuel : Nat) : Bool :=
+    match fuel with
+    | 0 => false
+    | fuel' + 1 =>
+      match ty with
+      | .Ptr (.Box _) | .Ptr (.Ref .Mutable _) | .Slice _ | .TraitObject _ => false
+      | _ =>
+        match nk with
+        | .int _ | .bool | .char | .rawByte | .never
+        | .ref .Immutable _ | .nonNull _ | .dynMetadata _ | .ptrMetadata _ => true
+        | .ref .Mutable _ | .box _ _ | .slice _ => false
+        | .pattern base _ =>
+          let innerTy := match ty with | .PatternedPrim inner _ => inner | t => t
+          isProvablyBitwiseClonePair bundle base innerTy fuel'
+        | .array elem len =>
+          len == 0 || match ty with
+            | .Array elemTy _ => isProvablyBitwiseClonePair bundle elem elemTy fuel'
+            | _ => false
+        | .adt dId subNoms _ =>
+          match bundle.adts.find? (·.id == dId) with
+          | none => false
+          | some adt =>
+            if adt.isBox || adt.isCoroutine then false
+            else if adt.isPhantomData then true
+            else if adt.isTuple then
+              match ty with
+              | .Tuple fields _ none =>
+                fields.length == subNoms.length &&
+                isProvablyBitwiseCloneTupleFields bundle subNoms fields fuel'
+              | _ => false
+            else if adt.name.endsWith "::Closure" then
+              let hasCloneImpl := bundle.traitImpls.any fun c =>
+                !c.isNegative &&
+                ((bundle.traits.find? (·.id == c.traitId)).bind (·.langItem)) == some "Clone" &&
+                match c.implTypeArgs[0]? with
+                | some p =>
+                  match getPolyTy? bundle (unwrapPolyAlias0 bundle p) with
+                  | .ok (.Adt cid _ _ _) => cid == dId
+                  | _ => false
+                | none => false
+              if hasCloneImpl then false
+              else
+                match adt.kind, ty with
+                | .Struct fs, .Tuple fields _ none =>
+                  fs.length == fields.length &&
+                  isProvablyBitwiseCloneClosureFields bundle subNoms fs fields fuel'
+                | _, _ => false
+            else false
+        | .unknown =>
+          isProvablyBitwiseCloneUnknownTy ty fuel'
+  termination_by structural fuel
+
+  private def isProvablyBitwiseCloneTupleFields (bundle : PolyBundle)
+      (subNoms : List NominalTyKey) (fields : List (Offset × Ty)) (fuel : Nat) : Bool :=
+    match fuel with
+    | 0 => false
+    | fuel' + 1 =>
+      match subNoms, fields with
+      | [], [] => true
+      | sn :: sns, (_, fty) :: fs =>
+        isProvablyBitwiseClonePair bundle sn fty fuel' &&
+        isProvablyBitwiseCloneTupleFields bundle sns fs fuel'
+      | _, _ => false
+  termination_by structural fuel
+
+  private def isProvablyBitwiseCloneClosureFields (bundle : PolyBundle)
+      (argNoms : List NominalTyKey) (fPolys : List PolyTyId) (fields : List (Offset × Ty))
+      (fuel : Nat) : Bool :=
+    match fuel with
+    | 0 => false
+    | fuel' + 1 =>
+      match fPolys, fields with
+      | [], [] => true
+      | fp :: fps, (_, fty) :: fs =>
+        let fNom? : Option NominalTyKey :=
+          match getPolyTy? bundle (unwrapPolyAlias0 bundle fp) with
+          | .ok (.TypeVar 0 vid) => argNoms[vid]?
+          | .ok (.Int it) => some (.int it)
+          | .ok .Bool => some .bool
+          | .ok .Char => some .char
+          | .ok .RawByte => some .rawByte
+          | .ok .Never => some .never
+          | .ok (.Ref mutbl _) => some (.ref mutbl .unknown)
+          | .ok (.RawPtr _) | .ok .FnDef | .ok .FnPtr | .ok (.VTablePtr _) => some .unknown
+          | .ok (.PtrMetadata _) => some (.ptrMetadata .unknown)
+          | .ok (.DynMetadata _) => some (.dynMetadata .unknown)
+          | _ => none
+        (match fNom? with
+         | some fnk => isProvablyBitwiseClonePair bundle fnk fty fuel'
+         | none => false) &&
+        isProvablyBitwiseCloneClosureFields bundle argNoms fps fs fuel'
+      | _, _ => false
+  termination_by structural fuel
+
+  private def isProvablyBitwiseCloneUnknownTy (ty : Ty) (fuel : Nat) : Bool :=
+    match fuel with
+    | 0 => false
+    | fuel' + 1 =>
+      match ty with
+      | .Int _ | .Bool => true
+      | .Ptr (.Ref .Immutable _) | .Ptr (.Raw _) | .Ptr .FnPtr | .Ptr (.VTablePtr _) => true
+      | .PatternedPrim inner _ => isProvablyBitwiseCloneUnknownTy inner fuel'
+      | .Array elem cnt => cnt == 0 || isProvablyBitwiseCloneUnknownTy elem fuel'
+      | _ => ty == unitTy
+  termination_by structural fuel
+end
+
+/-- True iff `r` is structurally guaranteed to use compiler-builtin bitwise `Clone`
+    (primitives, shared refs, raw/fn/vtable pointers, `FnDef`s, `PhantomData`/`NonNull`/`DynMetadata`,
+    arrays thereof, or tuples/closures whose elements are all recursively bitwise-`Clone`),
+    NEVER a user struct/enum/union/`Box`/`&mut` that could define custom `Clone` (`R43-C3-1`, `R43C2-1`). -/
+def isProvablyBitwiseCloneResolvedTy (bundle : PolyBundle) (r : ResolvedTy) (fuel : Nat := 16) : Bool :=
+  !r.isPointeeOnly && isProvablyBitwiseClonePair bundle r.nominalKey r.ty fuel
+
+mutual
+  private def isClosedPolyConst (bundle : PolyBundle) (c : PolyConst) (fuel : Nat) : Bool :=
+    match fuel with
+    | 0 => false
+    | fuel' + 1 =>
+      match c with
+      | .Bool _ | .Int _ _ | .PtrNoProvenance _ => true
+      | .Var _ _ | .Unsupported _ => false
+      | .SizeOf t | .AlignOf t | .TypeId t | .OffsetOf t _ _ => isClosedPolyTy bundle t fuel'
+      | .FnPtr _ ts cs trs | .VTablePtr _ _ ts cs trs =>
+        isClosedPolyTyList bundle ts fuel' &&
+        isClosedPolyConstList bundle cs fuel' &&
+        isClosedPolyTraitRefList bundle trs fuel'
+      | .TraitFnPtr tr _ ts cs trs st? =>
+        isClosedPolyTraitRef bundle tr fuel' &&
+        isClosedPolyTyList bundle ts fuel' &&
+        isClosedPolyConstList bundle cs fuel' &&
+        isClosedPolyTraitRefList bundle trs fuel' &&
+        match st? with | some st => isClosedPolyTy bundle st fuel' | none => true
+      | .GlobalRef _ ts cs =>
+        isClosedPolyTyList bundle ts fuel' && isClosedPolyConstList bundle cs fuel'
+      | .TraitVTablePtr tr _ | .TraitConst tr _ => isClosedPolyTraitRef bundle tr fuel'
+  termination_by structural fuel
+
+  private def isClosedPolyConstList (bundle : PolyBundle) (cs : List PolyConst) (fuel : Nat) : Bool :=
+    match fuel with
+    | 0 => false
+    | fuel' + 1 =>
+      match cs with
+      | [] => true
+      | c :: rest => isClosedPolyConst bundle c fuel' && isClosedPolyConstList bundle rest fuel'
+  termination_by structural fuel
+
+  private def isClosedPolyTy (bundle : PolyBundle) (id : PolyTyId) (fuel : Nat) : Bool :=
+    match fuel with
+    | 0 => false
+    | fuel' + 1 =>
+      match bundle.polyTypes[id]? with
+      | none => false
+      | some d =>
+        match d with
+        | .Int _ | .Bool | .Char | .RawByte | .FnDef | .FnPtr | .Never | .VTablePtr _ => true
+        | .TypeVar _ _ | .Unsupported _ => false
+        | .Ref _ p | .RawPtr p | .Slice p | .PtrMetadata p | .DynMetadata p | .Pattern p _ =>
+          isClosedPolyTy bundle p fuel'
+        | .Box p a? =>
+          isClosedPolyTy bundle p fuel' &&
+          match a? with | some a => isClosedPolyTy bundle a fuel' | none => true
+        | .Array e cnt => isClosedPolyTy bundle e fuel' && isClosedPolyConst bundle cnt fuel'
+        | .Adt _ ts cs trs =>
+          isClosedPolyTyList bundle ts fuel' &&
+          isClosedPolyConstList bundle cs fuel' &&
+          isClosedPolyTraitRefList bundle trs fuel'
+        | .DynTrait _ assocs _ _ aargs =>
+          assocs.all (fun (_, _, _, p?) => match p? with | some p => isClosedPolyTy bundle p fuel' | none => true) &&
+          aargs.all (fun a? => match a? with
+            | some (ts, cs) => isClosedPolyTyList bundle ts fuel' && isClosedPolyConstList bundle cs fuel'
+            | none => true)
+        | .TraitType tr _ ts cs trs =>
+          isClosedPolyTraitRef bundle tr fuel' &&
+          isClosedPolyTyList bundle ts fuel' &&
+          isClosedPolyConstList bundle cs fuel' &&
+          isClosedPolyTraitRefList bundle trs fuel'
+  termination_by structural fuel
+
+  private def isClosedPolyTyList (bundle : PolyBundle) (ids : List PolyTyId) (fuel : Nat) : Bool :=
+    match fuel with
+    | 0 => false
+    | fuel' + 1 =>
+      match ids with
+      | [] => true
+      | i :: rest => isClosedPolyTy bundle i fuel' && isClosedPolyTyList bundle rest fuel'
+  termination_by structural fuel
+
+  private def isClosedPolyTraitRef (bundle : PolyBundle) (id : TraitRefId) (fuel : Nat := 32) : Bool :=
+    match fuel with
+    | 0 => false
+    | fuel' + 1 =>
+      match bundle.traitRefs[id]? with
+      | none => false
+      | some d =>
+        match d with
+        | .Clause _ _ _ | .SelfId _ | .Unsupported _ => false
+        | .TraitImpl _ _ ts cs trs =>
+          isClosedPolyTyList bundle ts fuel' &&
+          isClosedPolyConstList bundle cs fuel' &&
+          isClosedPolyTraitRefList bundle trs fuel'
+        | .ParentClause base _ _ ts cs =>
+          isClosedPolyTraitRef bundle base fuel' &&
+          isClosedPolyTyList bundle ts fuel' &&
+          isClosedPolyConstList bundle cs fuel'
+        | .BuiltinOrAuto _ _ parents assocs self? _ =>
+          isClosedPolyTraitRefList bundle parents fuel' &&
+          assocs.all (fun (_, p) => isClosedPolyTy bundle p fuel') &&
+          match self? with | some s => isClosedPolyTy bundle s fuel' | none => true
+        | .ItemClause base _ _ _ ts cs trs tts tcs =>
+          isClosedPolyTraitRef bundle base fuel' &&
+          isClosedPolyTyList bundle ts fuel' &&
+          isClosedPolyConstList bundle cs fuel' &&
+          isClosedPolyTraitRefList bundle trs fuel' &&
+          isClosedPolyTyList bundle tts fuel' &&
+          isClosedPolyConstList bundle tcs fuel'
+        | .Dyn _ ts cs =>
+          isClosedPolyTyList bundle ts fuel' && isClosedPolyConstList bundle cs fuel'
+  termination_by structural fuel
+
+  private def isClosedPolyTraitRefList (bundle : PolyBundle) (ids : List TraitRefId) (fuel : Nat) : Bool :=
+    match fuel with
+    | 0 => false
+    | fuel' + 1 =>
+      match ids with
+      | [] => true
+      | i :: rest => isClosedPolyTraitRef bundle i fuel' && isClosedPolyTraitRefList bundle rest fuel'
+  termination_by structural fuel
+end
+
+mutual
+  private def extractClauseVisitTr (bundle : PolyBundle) (trId : TraitRefId) (f : Nat)
+      (arr : Array (Option Nat)) : Array (Option Nat) :=
+    match f with
+    | 0 => arr
+    | f' + 1 =>
+      match bundle.traitRefs[trId]? with
+      | some (.Clause 0 cid cTid) =>
+        if cid < arr.size && arr[cid]!.isNone then arr.set! cid (some cTid) else arr
+      | some (.TraitImpl _ _ ts _ trs) =>
+        let arr1 := ts.foldl (fun a t => extractClauseVisitTy bundle t f' a) arr
+        trs.foldl (fun a tr => extractClauseVisitTr bundle tr f' a) arr1
+      | some (.ParentClause base _ _ ts _) =>
+        let arr1 := extractClauseVisitTr bundle base f' arr
+        ts.foldl (fun a t => extractClauseVisitTy bundle t f' a) arr1
+      | some (.BuiltinOrAuto _ _ ps as_ self? _) =>
+        let arr1 := ps.foldl (fun a tr => extractClauseVisitTr bundle tr f' a) arr
+        let arr2 := as_.foldl (fun a (_, t) => extractClauseVisitTy bundle t f' a) arr1
+        match self? with | some s => extractClauseVisitTy bundle s f' arr2 | none => arr2
+      | some (.ItemClause base _ _ _ ts _ trs tts _) =>
+        let arr1 := extractClauseVisitTr bundle base f' arr
+        let arr2 := ts.foldl (fun a t => extractClauseVisitTy bundle t f' a) arr1
+        let arr3 := trs.foldl (fun a tr => extractClauseVisitTr bundle tr f' a) arr2
+        tts.foldl (fun a t => extractClauseVisitTy bundle t f' a) arr3
+      | some (.Dyn _ ts _) =>
+        ts.foldl (fun a t => extractClauseVisitTy bundle t f' a) arr
+      | _ => arr
+  termination_by structural f
+
+  private def extractClauseVisitTy (bundle : PolyBundle) (tyId : PolyTyId) (f : Nat)
+      (arr : Array (Option Nat)) : Array (Option Nat) :=
+    match f with
+    | 0 => arr
+    | f' + 1 =>
+      match bundle.polyTypes[tyId]? with
+      | some (.Ref _ p) | some (.RawPtr p) | some (.Slice p) | some (.Array p _)
+      | some (.PtrMetadata p) | some (.DynMetadata p) | some (.Pattern p _) =>
+        extractClauseVisitTy bundle p f' arr
+      | some (.Box p a?) =>
+        let arr1 := extractClauseVisitTy bundle p f' arr
+        match a? with | some a => extractClauseVisitTy bundle a f' arr1 | none => arr1
+      | some (.Adt _ ts _ trs) =>
+        let arr1 := ts.foldl (fun a t => extractClauseVisitTy bundle t f' a) arr
+        trs.foldl (fun a tr => extractClauseVisitTr bundle tr f' a) arr1
+      | some (.TraitType tr _ ts _ trs) =>
+        let arr1 := extractClauseVisitTr bundle tr f' arr
+        let arr2 := ts.foldl (fun a t => extractClauseVisitTy bundle t f' a) arr1
+        trs.foldl (fun a tr => extractClauseVisitTr bundle tr f' a) arr2
+      | _ => arr
+  termination_by structural f
+end
+
+/-- Extract positional clause `traitId`s (`0 .. cand.numTraitClauses - 1`) for a generic
+    `PolyTraitImpl` from `Clause 0 cid cTid` occurrences across its methods, `implTypeArgs`,
+    `impliedTraitRefs`, `types`, and `typeClauses`. -/
+private def extractImplClauseTraitIds (bundle : PolyBundle) (cand : PolyTraitImpl) :
+    Array (Option Nat) := Id.run do
+  let mut out : Array (Option Nat) := Array.replicate cand.numTraitClauses none
+  for (_, mf) in cand.methods do
+    for tr in mf.traitRefs do
+      out := extractClauseVisitTr bundle tr 16 out
+  for t in cand.implTypeArgs do
+    out := extractClauseVisitTy bundle t 16 out
+  for tr in cand.impliedTraitRefs do
+    out := extractClauseVisitTr bundle tr 16 out
+  for (_, t) in cand.types do
+    out := extractClauseVisitTy bundle t 16 out
+  for (_, trs) in cand.typeClauses do
+    for tr in trs do
+      out := extractClauseVisitTr bundle tr 16 out
+  return out
+
+/-- Lightweight `Program` stub whose `traits` map witnesses every `TraitName` appearing in
+    `bundle.polyTypes` (`.DynTrait` / `.VTablePtr`) or `bundle.adts` (`.VTable`). Depends
+    strictly on `bundle.polyTypes` and `bundle.adts` so `withFreshClosures` preserves it
+    definitionally. -/
+def bundleWitnessedProg (bundle : PolyBundle) : Program :=
+  Id.run do
+    let mut traitsMap : SpecMap TraitName (SpecSet TraitMethodName) := SpecMap.empty
+    for pty in bundle.polyTypes do
+      match pty with
+      | .DynTrait tid .. | .VTablePtr tid =>
+        traitsMap := (traitsMap.insert ⟨mkName tid⟩ SpecSet.empty).2
+      | _ => pure ()
+    for adt in bundle.adts do
+      match adt.ptrMetadata with
+      | some (.VTable tid) =>
+        traitsMap := (traitsMap.insert ⟨mkName tid⟩ SpecSet.empty).2
+      | _ => pure ()
+    return {
+      functions := SpecMap.empty
+      start := ⟨mkName 0⟩
+      globals := SpecMap.empty
+      traits := traitsMap
+      vtables := SpecMap.empty
+    }
+
+private def checkMonoTyIsInhabited? : Nat → Ty → Option Bool
+  | 0, _ => none
+  | fuel + 1, ty =>
+    match ty with
+    | .Bool | .Int _ | .Union _ _ _ _ => some true
+    | .Ptr p =>
+      some (match p.safePointee with | some pi => pi.inhabited | none => true)
+    | .PatternedPrim inner pat =>
+      match checkMonoTyIsInhabited? fuel inner with
+      | none => none
+      | some false => some false
+      | some true =>
+        some (match inner, pat with
+          | .Int int_ty, .PatternedInt niches =>
+            !(MiniRust.subtractIvs [MiniRust.intTypeBounds int_ty] niches).isEmpty
+          | .Ptr _, .PatternedPtrNonNull => true
+          | .PatternedPrim _ _, _ => true
+          | _, _ => false)
+    | .Tuple flds _ unsized =>
+      if unsized.isNone then
+        flds.foldr (fun (_, t) acc =>
+          match checkMonoTyIsInhabited? fuel t with
+          | none => none
+          | some false => some false
+          | some true => acc) (some true)
+      else some false
+    | .Array elem cnt =>
+      if cnt == 0 then some true else checkMonoTyIsInhabited? fuel elem
+    | .Enum ⟨entries⟩ _ _ _ _ =>
+      entries.foldr (fun (_, ⟨vty, _⟩) acc =>
+        match checkMonoTyIsInhabited? fuel vty with
+        | none => none
+        | some true => some true
+        | some false => acc) (some false)
+    | .Slice _ | .TraitObject _ => some false
+
+private def checkMonoTyUsedBytes? (T : Type) [Target T] : Nat → Ty → Option (List (Offset × Size))
+  | 0, _ => none
+  | fuel + 1, ty =>
+    match ty with
+    | .Bool => some [(Size.ZERO, Size.fromBytesConst 1)]
+    | .Int ity => some (if 0 < ity.size.raw then [(Size.ZERO, ity.size)] else [])
+    | .Ptr ptr_type =>
+      let psz := Target.ptrSize T
+      some (if 0 < psz.raw then
+        if ptr_type.metaKind == .None then [(Size.ZERO, psz)]
+        else [(Size.ZERO, psz), (psz, psz)]
+      else [])
+    | .PatternedPrim inner _ => checkMonoTyUsedBytes? T fuel inner
+    | .Tuple flds _ unsized =>
+      if unsized.isNone then
+        flds.foldr (fun (off, fty) acc =>
+          match checkMonoTyUsedBytes? T fuel fty, acc with
+          | some fb, some rb => some (MiniRust.shiftUsedBytes off fb ++ rb)
+          | _, _ => none) (some [])
+      else some []
+    | .Array elem count =>
+      match checkMonoTyUsedBytes? T fuel elem with
+      | none => none
+      | some ebytes =>
+        some (if ebytes.isEmpty || count ≤ 0 then []
+          else match elem.layout? T with
+            | some (.Sized esz _) =>
+              (List.range count.toNat).flatMap (fun i => MiniRust.shiftUsedBytes ⟨i * esz.raw⟩ ebytes)
+            | _ => [])
+    | .Union _ chunks _ _ => some (chunks.filter (fun (_, csz) => 0 < csz.raw))
+    | .Enum ⟨entries⟩ _ _ _ _ =>
+      entries.foldr (fun (_, ⟨vty, vtagger⟩) acc =>
+        match checkMonoTyIsInhabited? fuel vty with
+        | none => none
+        | some false => acc
+        | some true =>
+          match checkMonoTyUsedBytes? T fuel vty, acc with
+          | some vb, some rb =>
+            some ((vb ++
+              (vtagger.entries.filter (fun (_, (ity, _)) => 0 < ity.size.raw)).map
+                (fun (off, (ity, _)) => (off, ity.size))) ++ rb)
+          | _, _ => none) (some [])
+    | .Slice _ | .TraitObject _ => some []
+
+private def checkMonoTyValidScalars? (T : Type) [Target T] : Nat → Ty → Option MiniRust.ScalarEnv
+  | 0, _ => none
+  | fuel + 1, ty =>
+    match ty with
+    | .Bool => some [((Size.ZERO, Size.fromBytesConst 1), [(0, 2)])]
+    | .Int ity =>
+      some (if 0 < ity.size.raw then [((Size.ZERO, ity.size), [(0, MiniRust.intMod ity.size)])] else [])
+    | .Ptr ptr_type =>
+      let psz := Target.ptrSize T
+      some (if 0 < psz.raw then
+        let thinIvs :=
+          if ptr_type.safePointee.isSome || ptr_type == .FnPtr then [(1, MiniRust.intMod psz)]
+          else [(0, MiniRust.intMod psz)]
+        if ptr_type.metaKind == .None then [((Size.ZERO, psz), thinIvs)]
+        else [((Size.ZERO, psz), thinIvs), ((psz, psz), [(0, MiniRust.intMod psz)])]
+      else [])
+    | .PatternedPrim inner pat =>
+      match inner, pat with
+      | .Int ity, .PatternedInt niches =>
+        some (if 0 < ity.size.raw then
+          [((Size.ZERO, ity.size),
+            MiniRust.toUnsignedIvs ity (MiniRust.subtractIvs [MiniRust.intTypeBounds ity] niches))]
+        else [])
+      | .Ptr a, .PatternedPtrNonNull =>
+        let psz := Target.ptrSize T
+        if 0 < psz.raw then
+          match checkMonoTyValidScalars? T fuel (.Ptr a) with
+          | none => none
+          | some ptrScalars =>
+            some (((Size.ZERO, psz), [(1, MiniRust.intMod psz)]) ::
+              ptrScalars.filter (fun (k, _) => k != (Size.ZERO, psz)))
+        else some []
+      | inner', _ => checkMonoTyValidScalars? T fuel inner'
+    | .Tuple flds _ unsized =>
+      if unsized.isNone then
+        flds.foldr (fun (off, fty) acc =>
+          match checkMonoTyValidScalars? T fuel fty, acc with
+          | some fs1, some fs2 => some (MiniRust.shiftScalars off fs1 ++ fs2)
+          | _, _ => none) (some [])
+      else some []
+    | .Array elem count =>
+      match checkMonoTyValidScalars? T fuel elem with
+      | none => none
+      | some escalars =>
+        some (if escalars.isEmpty || count ≤ 0 then []
+          else match elem.layout? T with
+            | some (.Sized esz _) =>
+              (List.range count.toNat).flatMap (fun i => MiniRust.shiftScalars ⟨i * esz.raw⟩ escalars)
+            | _ => [])
+    | .Union _ _ _ _ | .Slice _ | .TraitObject _ => some []
+    | .Enum ⟨entries⟩ _ _ _ _ =>
+      let envs? := entries.foldr (fun (_, ⟨vty, vtagger⟩) acc =>
+        match checkMonoTyIsInhabited? fuel vty with
+        | none => none
+        | some false => acc
+        | some true =>
+          match checkMonoTyValidScalars? T fuel vty, acc with
+          | some vs1, some rest => some (MiniRust.variantValidScalars vs1 vtagger :: rest)
+          | _, _ => none) (some [])
+      envs?.map MiniRust.mergeScalarEnvList
+
+private def checkMonoDiscrComplete : Nat → Int → MiniRust.ScalarEnv → Discriminator → Bool
+  | 0, _, _, _ => false
+  | fuel + 1, expected, env, disc =>
+    match disc with
+    | .Known val => val == expected
+    | .Invalid => false
+    | .Branch off vty fb ⟨entries⟩ =>
+      match MiniRust.lookupScalar env (off, vty.size) with
+      | none => false
+      | some uivs =>
+        (entries.all fun ((s, e), child) =>
+          let brUivs := MiniRust.interIvs uivs (MiniRust.toUnsignedIvs vty [(s, e)])
+          if !brUivs.isEmpty then checkMonoDiscrComplete fuel expected (MiniRust.setScalar env (off, vty.size) brUivs) child
+          else true) &&
+        let fbUivs := MiniRust.subtractIvs uivs (MiniRust.toUnsignedIvs vty (entries.map Prod.fst))
+        if !fbUivs.isEmpty then
+          checkMonoDiscrComplete fuel expected (MiniRust.setScalar env (off, vty.size) fbUivs) fb
+        else true
+termination_by fuel => fuel
+
+private def checkMonoDiscrTagsLeDefined : Nat → SpecMap Int Variant → MiniRust.ScalarEnv → Discriminator → Bool
+  | 0, _, _, _ => false
+  | fuel + 1, variants, env, disc =>
+    match disc with
+    | .Known val =>
+      match variants.get val with
+      | none => false
+      | some var =>
+        var.tagger.entries.all fun (off, (ity, v)) =>
+          match MiniRust.lookupScalar env (off, ity.size) with
+          | none => false
+          | some uivs => MiniRust.ivsSubset uivs (MiniRust.toUnsignedIvs ity [(v, v + 1)])
+    | .Invalid => true
+    | .Branch off vty fb ⟨entries⟩ =>
+      let uivs := (MiniRust.lookupScalar env (off, vty.size)).getD (MiniRust.fullUnsignedIvs vty.size)
+      (entries.all fun ((s, e), child) =>
+        let brUivs := MiniRust.interIvs uivs (MiniRust.toUnsignedIvs vty [(s, e)])
+        if !brUivs.isEmpty then checkMonoDiscrTagsLeDefined fuel variants (MiniRust.setScalar env (off, vty.size) brUivs) child
+        else true) &&
+      let fbUivs := MiniRust.subtractIvs uivs (MiniRust.toUnsignedIvs vty (entries.map Prod.fst))
+      if !fbUivs.isEmpty then
+        checkMonoDiscrTagsLeDefined fuel variants (MiniRust.setScalar env (off, vty.size) fbUivs) fb
+      else true
+termination_by fuel => fuel
+
+private def checkMonoEnumVariantsLocalGaloisWf (T : Type) [Target T] (fuel : Nat) (disc : Discriminator) :
+    List (Int × Variant) → Bool
+  | [] => true
+  | (d, ⟨vty, vtagger⟩) :: rest =>
+    match checkMonoTyUsedBytes? T fuel vty, checkMonoTyIsInhabited? fuel vty with
+    | some ubytes, some inh =>
+      (MiniRust.checkTaggerDisjointAux vtagger.entries ubytes).isOk &&
+      (if inh then
+        match checkMonoTyValidScalars? T fuel vty with
+        | none => false
+        | some vscalars =>
+          checkMonoDiscrComplete fuel d (MiniRust.variantValidScalars vscalars vtagger) disc
+      else true) &&
+      checkMonoEnumVariantsLocalGaloisWf T fuel disc rest
+    | _, _ => false
+
+private def checkMonoDiscrWfFuel (size : Size) (variants : SpecMap Int Variant)
+    (d : Discriminator) (fuel : Nat := 64) : Bool :=
+  match fuel with
+  | 0 => false
+  | fuel' + 1 =>
+    match d with
+    | .Known disc => (variants.get disc).isSome
+    | .Invalid => true
+    | .Branch offset vty fallback children =>
+      vty.checkWf.isOk &&
+      decide (offset + vty.size ≤ size) &&
+      checkMonoDiscrWfFuel size variants fallback fuel' &&
+      let entries := children.entries
+      (entries.zipIdx).all fun (((start, «end»), sub), idx) =>
+        vty.canRepresent start &&
+        vty.canRepresent («end» - 1) &&
+        decide (start < «end») &&
+        ((entries.zipIdx).all fun (((os, oe), _), oidx) =>
+          decide (oe ≤ start) || decide (os ≥ «end») || idx == oidx) &&
+        checkMonoDiscrWfFuel size variants sub fuel'
+termination_by structural fuel
+
+@[nospecialize] private def checkMonoTyLayoutWfBool (T : Type) [Target T] (prog : Program) (ty : Ty) : Bool :=
+  match ty.layout? T with
+  | none => false
+  | some lay =>
+    (lay.checkWf T prog).isOk &&
+    lay.checkAligned.isOk &&
+    lay.metaKind == ty.metaKind
+
+/-- Fuel-bounded structural `Ty.checkWf` mirror (`0` non-`Nat` `WellFounded.fix`), returning
+    `false` on fuel exhaustion. -/
+@[nospecialize] def checkMonoTyWfFuel (T : Type) [Target T] (prog : Program)
+    (ty : Ty) (fuel : Nat := 64) : Bool :=
+  match fuel with
+  | 0 => false
+  | fuel' + 1 =>
+    if !checkMonoTyLayoutWfBool T prog ty then false
+    else match ty with
+    | .Int it => it.checkWf.isOk
+    | .Bool => true
+    | .Ptr pt => (pt.checkWf T prog).isOk
+    | .PatternedPrim bt pat =>
+      if !checkMonoTyWfFuel T prog bt fuel' then false
+      else match bt, pat with
+        | .Int it, .PatternedInt niches =>
+          niches.all fun (s, e) => decide (s < e) && it.canRepresent s && it.canRepresent (e - 1)
+        | .Ptr (.Raw _), .PatternedPtrNonNull => true
+        | _, _ => false
+    | .Tuple sfs head uf? =>
+      let withSz := sfs.map fun (off, fty) =>
+        let sz := match fty.layout? T with | some (.Sized sz _) => sz | _ => Size.ZERO
+        (off, fty, sz)
+      let sorted := SpecList.sortByKey withSz fun (off, _, sz) => (off, sz)
+      let headOk : Bool := Id.run do
+        let mut lastEnd := Size.ZERO
+        for (off, fty, _) in sorted do
+          if !checkMonoTyWfFuel T prog fty fuel' then return false
+          if off < lastEnd then return false
+          match fty.layout? T with
+          | some (.Sized sz _) => lastEnd := off + sz
+          | _ => return false
+        return decide (head.«end» ≥ lastEnd)
+      let tailOk := match uf? with
+        | none => true
+        | some u =>
+          checkMonoTyWfFuel T prog u fuel' &&
+          match u.layout? T with | some ulay => !ulay.isSized | none => false
+      headOk && tailOk && (head.checkWf T).isOk &&
+      (head.packed_align.isNone || uf?.isSome)
+    | .Array elem cnt =>
+      decide (cnt ≥ 0) && checkMonoTyWfFuel T prog elem fuel' &&
+      (match elem.layout? T with | some (.Sized _ _) => true | _ => false)
+    | .Slice elem =>
+      checkMonoTyWfFuel T prog elem fuel' &&
+      (match elem.layout? T with | some (.Sized _ _) => true | _ => false)
+    | .Union fs chunks sz _ =>
+      let fsOk := fs.all fun (off, fty) =>
+        checkMonoTyWfFuel T prog fty fuel' &&
+        match fty.layout? T with
+        | some (.Sized fsz _) => decide (sz ≥ off + fsz)
+        | _ => false
+      let chunksOk : Bool := Id.run do
+        let mut lastEnd := Size.ZERO
+        for (off, csz) in chunks do
+          if off < lastEnd then return false
+          lastEnd := off + csz
+        return decide (sz ≥ lastEnd)
+      fsOk && chunksOk
+    | .Enum ⟨variants⟩ dty discr sz al =>
+      dty.checkWf.isOk &&
+      variants.all (fun (d, v) =>
+        dty.canRepresent d &&
+        checkMonoTyWfFuel T prog v.ty fuel' &&
+        (match v.ty.layout? T with
+         | some (.Sized vsz val) => vsz == sz && decide (val ≤ al)
+         | _ => false) &&
+        v.tagger.entries.all (fun (off, (vt, val)) =>
+          vt.checkWf.isOk && vt.canRepresent val && decide (off + vt.size ≤ sz))) &&
+      checkMonoDiscrWfFuel sz ⟨variants⟩ discr fuel' &&
+      checkMonoEnumVariantsLocalGaloisWf T fuel' discr variants &&
+      checkMonoDiscrTagsLeDefined fuel' ⟨variants⟩ [] discr
+    | .TraitObject tname => prog.traits.containsKey tname
+termination_by structural fuel
+
+private def reconstructOracleSubTy (T : Type) [Target T] (bundle : PolyBundle)
+    (oe : OracleEntry) (i : Nat) : Option ResolvedTy := do
+  if oe.typeArgPointeeOnly.getD i false || !(oe.typeArgDynAssocs.getD i []).isEmpty then none
+  else
+    let tySub ← oe.typeArgs[i]?
+    let piSub ← oe.typeArgPointees[i]?
+    let wProg := bundleWitnessedProg bundle
+    if !checkMonoTyWfFuel T wProg tySub 64 ||
+       tySub.layout? T != some piSub.layout ||
+       !(piSub.checkWf T wProg).isOk then none
+    else
+      let (ru?, ruu?) := match oe.typeArgRawMarkers.getD i none with
+        | some (ru, ruu) => (normRawMarker? piSub.unpin (some ru), normRawMarker? piSub.unpin (some ruu))
+        | none => (none, none)
+      return {
+        ty := tySub
+        pointee := piSub
+        isPointeeOnly := oe.typeArgPointeeOnly.getD i false
+        nicheTree := oe.typeArgNicheTrees.getD i .none
+        dynAssocs := oe.typeArgDynAssocs.getD i []
+        dynAssocArgKeys := normDynAssocArgKeys (oe.typeArgDynAssocArgKeys.getD i [])
+        dynAssocValKeys := normDynAssocValKeys (oe.typeArgDynAssocValKeys.getD i [])
+        nominalKey := oe.typeArgNominalKeys.getD i .unknown
+        rawUnpin? := ru?
+        rawUnsafeUnpin? := ruu?
+      }
+
 mutual
   /-- Compute the nominal type key of a `PolyTyId` under `MonoEnv` (`R25-H3`), matching
       `LLBC/Oracle.lean:llbcNominalTyKey` bit-for-bit. -/
@@ -1386,11 +2427,15 @@ mutual
                 match resolvePoly? T bundle env t true fuel' false false with
                 | .ok r => r
                 | .error _ => nominalStubResolvedTy (evalPolyNominalTyKey T bundle env t fuel')
-              let rTrs := trArgs.map fun tr =>
-                match resolveTraitRef? T bundle env tr fuel' with
-                | .ok r => r
-                | .error _ => .Builtin 0
-              evalPolyNominalTyKey T bundle { tyArgs := rTys, constArgs := mConsts, traitArgs := rTrs } inner fuel'
+              let rTrPairs := trArgs.map fun tr =>
+                match resolveTraitRefWithParents? T bundle env tr fuel' with
+                | .ok p => p
+                | .error _ => (.Builtin 0, .empty)
+              let rTrs := rTrPairs.map Prod.fst
+              let rTrParents := normTraitArgParents (rTrPairs.map Prod.snd)
+              evalPolyNominalTyKey T bundle
+                { tyArgs := rTys, constArgs := mConsts, traitArgs := rTrs, traitArgParents := rTrParents }
+                inner fuel'
             | none => evalNicheNominalTyKey bundle (nicheEnvOfMono env) id fuel'
           | none =>
             match cArgs.mapM (fun c => (resolveConstInt? T bundle env c fuel').toOption) with
@@ -1409,29 +2454,38 @@ mutual
                     match resolvePoly? T bundle env t true fuel' false false with
                     | .ok r => r
                     | .error _ => nominalStubResolvedTy (evalPolyNominalTyKey T bundle env t fuel')
-                  let rExtraTrs := extraTrs.map fun tr =>
-                    match resolveTraitRef? T bundle env tr fuel' with
-                    | .ok r => r
-                    | .error _ => .Builtin 0
+                  let rExtraPairs := extraTrs.map fun tr =>
+                    match resolveTraitRefWithParents? T bundle env tr fuel' with
+                    | .ok p => p
+                    | .error _ => (.Builtin 0, .empty)
+                  let rExtraTrs := rExtraPairs.map Prod.fst
+                  let implTrParents := extractDirectImplTrParents T bundle env trId implId implTrs fuel'
                   let implEnv : MonoEnv := {
                     tyArgs := implTys ++ rExtra
                     constArgs := implConsts ++ mExtraConsts
                     traitArgs := implTrs ++ rExtraTrs
+                    traitArgParents := appendTraitArgParents implTrs.length implTrParents
+                      rExtraTrs.length (rExtraPairs.map Prod.snd)
                   }
                   evalPolyNominalTyKey T bundle implEnv assocPolyTy fuel'
                 | none => .unknown
               | none => .unknown
             | none => .unknown
-          | .ok (.Builtin _ assocTypes _) =>
+          | .ok (.Builtin bTid assocTypes _) =>
             match assocTypes.find? (fun p => p.1 == assocId) with
             | some (_, r) => r.nominalKey
             | none =>
               if assocId == 0 then
                 match bundle.traitRefs[trId]? with
                 | some (.BuiltinOrAuto _ _ _ _ (some selfPolyTy) _) =>
-                  match resolveMetaKind? T bundle env selfPolyTy fuel' with
-                  | .ok mk => ptrMetadataNominalKey bundle mk (evalPolyNominalTyKey T bundle env selfPolyTy fuel')
-                  | .error _ => .ptrMetadata (evalPolyNominalTyKey T bundle env selfPolyTy fuel')
+                  if ((bundle.traits.find? (·.id == bTid)).bind (·.langItem)) == some "DiscriminantKind" then
+                    match resolveDiscriminantIntTy? T bundle env selfPolyTy fuel' with
+                    | .ok discIt => .int discIt
+                    | .error _ => .unknown
+                  else
+                    match resolveMetaKind? T bundle env selfPolyTy fuel' with
+                    | .ok mk => ptrMetadataNominalKey bundle mk (evalPolyNominalTyKey T bundle env selfPolyTy fuel')
+                    | .error _ => .ptrMetadata (evalPolyNominalTyKey T bundle env selfPolyTy fuel')
                 | _ => .unknown
               else .unknown
           | .ok (.Dyn tid _ _ assocTypes _ superPath assocArgKeys assocValKeys nonSelfArgKey?) =>
@@ -1518,7 +2572,11 @@ mutual
             | throw s!"TraitImpl {timpl.name} missing associated const {cid}"
           let some g := bundle.globals.find? (·.id == gref.declId)
             | throw s!"missing TraitConst global {gref.declId}"
-          let implEnv : MonoEnv := { tyArgs := implTys, constArgs := implConsts, traitArgs := implTrs }
+          let implTrParents := extractDirectImplTrParents T bundle env trId implId implTrs fuel'
+          let implEnv : MonoEnv := {
+            tyArgs := implTys, constArgs := implConsts, traitArgs := implTrs,
+            traitArgParents := implTrParents
+          }
           let mut gTys : List ResolvedTy := []
           for t in gref.typeArgs do
             gTys := gTys ++ [← resolvePoly? T bundle implEnv t true fuel']
@@ -1526,9 +2584,15 @@ mutual
           for c in gref.constArgs do
             gConsts := gConsts ++ [← resolveConstInt? T bundle implEnv c fuel']
           let mut gTrs : List ResolvedTraitRef := []
+          let mut gTrParents : List TraitParentWitness := []
           for tr in gref.traitRefs do
-            gTrs := gTrs ++ [← resolveTraitRef? T bundle implEnv tr fuel']
-          let gEnv : MonoEnv := { tyArgs := gTys, constArgs := gConsts, traitArgs := gTrs }
+            let (rtr, rps) ← resolveTraitRefWithParents? T bundle implEnv tr fuel'
+            gTrs := gTrs ++ [rtr]
+            gTrParents := gTrParents ++ [rps]
+          let gEnv : MonoEnv := {
+            tyArgs := gTys, constArgs := gConsts, traitArgs := gTrs,
+            traitArgParents := normTraitArgParents gTrParents
+          }
           match g.bytes with
           | some bytes =>
             if !g.relocations.isEmpty then
@@ -1547,6 +2611,737 @@ mutual
           throw s!"out-of-scope: dyn-assoc-trait-bound: Charon DynPredicate omits concrete TraitImpl witness for trait #{tid} on concrete associated type"
         | other => throw s!"cannot resolve TraitConst for non-concrete TraitRef {repr other}"
       | other => throw s!"non-integer PolyConst {repr other}"
+  termination_by structural fuel
+
+  def resolveDiscriminantIntTyAndKind? (T : Type) [Target T] (bundle : PolyBundle) (env : MonoEnv)
+      (selfPolyTy : PolyTyId) (fuel : Nat := 64) : Except String (IntType × DiscSelfKind) :=
+    match fuel with
+    | 0 => throw "resolveDiscriminantIntTyAndKind? fuel exhausted"
+    | fuel' + 1 => do
+      let u8It : IntType := { signed := .Unsigned, size := ⟨1⟩ }
+      let isizeIt : IntType := { signed := .Signed, size := Target.ptrSize T }
+      match ← getPolyTy? bundle (unwrapPolyAlias0 bundle selfPolyTy) with
+      | .Never => return (u8It, .fixed)
+      | _ =>
+        let rSelf ← resolvePoly? T bundle env selfPolyTy true fuel'
+        if rSelf.nominalKey == .never then
+          return (u8It, .fixed)
+        else
+          match rSelf.nominalKey with
+          | .adt dId _ _ =>
+            match findAdt? bundle dId with
+            | .ok adt =>
+              match adt.kind with
+              | .Enum vs =>
+                let discIt : IntType :=
+                  if !rSelf.isPointeeOnly then
+                    match rSelf.ty with
+                    | .Enum _ dt _ _ _ => dt
+                    | _ => if vs.isEmpty then isizeIt else adt.enumDiscrTy.getD isizeIt
+                  else
+                    if vs.isEmpty then isizeIt else adt.enumDiscrTy.getD isizeIt
+                let dsk : DiscSelfKind :=
+                  if adt.enumDiscrIsPtrSized || vs.isEmpty then
+                    if discIt.signed == .Signed then .isize else .usize
+                  else .fixed
+                return (discIt, dsk)
+              | _ => return (u8It, .fixed)
+            | .error _ => return (u8It, .fixed)
+          | _ =>
+            if !rSelf.isPointeeOnly then
+              match rSelf.ty with
+              | .Enum _ discTy _ _ _ =>
+                let dsk : DiscSelfKind :=
+                  if discTy.size == Target.ptrSize T then
+                    if discTy.signed == .Signed then .isize else .usize
+                  else .fixed
+                return (discTy, dsk)
+              | _ => return (u8It, .fixed)
+            else
+              return (u8It, .fixed)
+  termination_by structural fuel
+
+  def resolveDiscriminantIntTy? (T : Type) [Target T] (bundle : PolyBundle) (env : MonoEnv)
+      (selfPolyTy : PolyTyId) (fuel : Nat := 64) : Except String IntType :=
+    match fuel with
+    | 0 => throw "resolveDiscriminantIntTy? fuel exhausted"
+    | fuel' + 1 => (·.1) <$> resolveDiscriminantIntTyAndKind? T bundle env selfPolyTy fuel'
+  termination_by structural fuel
+
+  /-- Reconstruct a concrete `ResolvedTy` from a concrete `NominalTyKey` (`C2-1`), used to bind
+      element type variables of generic `TraitImpl`s (such as `impl<A, B> Clone for (A, B)`). -/
+  def resolveNominalTyKey? (T : Type) [Target T] (bundle : PolyBundle)
+      (nk : NominalTyKey) (fuel : Nat) : Option ResolvedTy :=
+    match fuel with
+    | 0 => none
+    | fuel' + 1 =>
+      match nk with
+      | .int it =>
+        if Target.validSize T it.size then
+          (scalarResolved? T (.Int it)).toOption.map fun r => { r with nominalKey := .int it }
+        else none
+      | .bool =>
+        (scalarResolved? T .Bool).toOption.map fun r => { r with nominalKey := .bool }
+      | .char =>
+        (scalarResolved? T IntType.charType).toOption.map fun r => { r with nominalKey := .char }
+      | .rawByte =>
+        (scalarResolved? T rawByteTy).toOption.map fun r => { r with nominalKey := .rawByte }
+      | .never =>
+        (scalarResolved? T neverTy (inhabited := false)).toOption.map fun r => { r with nominalKey := .never }
+      | .ref mutbl pKey => do
+        let rPt ← resolveNominalTyKey? T bundle pKey fuel'
+        let r ← (scalarResolved? T (.Ptr (.Ref mutbl rPt.pointee)) (inhabited := rPt.pointee.inhabited)).toOption
+        return { r with nominalKey := .ref mutbl rPt.nominalKey }
+      | .box pKey allocKey? => do
+        if allocKey?.isSome then none
+        else
+          let rPt ← resolveNominalTyKey? T bundle pKey fuel'
+          let r ← (scalarResolved? T (.Ptr (.Box rPt.pointee)) (inhabited := rPt.pointee.inhabited)).toOption
+          return { r with nominalKey := .box rPt.nominalKey none }
+      | .nonNull pKey => do
+        let rPt ← resolveNominalTyKey? T bundle pKey fuel'
+        let mk := rPt.pointee.layout.metaKind
+        let r ← (scalarResolved? T (.PatternedPrim (.Ptr (.Raw mk)) .PatternedPtrNonNull)).toOption
+        return { r with nominalKey := .nonNull rPt.nominalKey }
+      | .dynMetadata pKey =>
+        (scalarResolved? T (.PatternedPrim (.Ptr (.Raw .None)) .PatternedPtrNonNull)).toOption.map
+          fun r => { r with nominalKey := .dynMetadata pKey }
+      | .ptrMetadata pKey => do
+        let rPt ← resolveNominalTyKey? T bundle pKey fuel'
+        let mk := rPt.pointee.layout.metaKind
+        let ty : Ty := match mk with
+          | .None => unitTy
+          | .ElementCount => .Int (IntType.usizeTy T)
+          | .VTablePointer _ => .PatternedPrim (.Ptr (.Raw .None)) .PatternedPtrNonNull
+        let sizeOk : Bool := match ty with
+          | .Int it => Target.validSize T it.size
+          | _ => true
+        if !sizeOk then none
+        else
+          let r ← (scalarResolved? T ty).toOption
+          return { r with nominalKey := ptrMetadataNominalKey bundle mk pKey }
+      | .array elemKey mCount => do
+        if mCount < 0 then none
+        else
+          let rElem ← resolveNominalTyKey? T bundle elemKey fuel'
+          if rElem.isPointeeOnly && mCount != 0 then none
+          else
+            let ty := Ty.Array rElem.ty mCount
+            let layout ← ty.layout? T
+            let .Sized arrSz _ := layout | none
+            if !Target.validSize T arrSz then none
+            else
+              let .Sized esz _ := rElem.pointee.layout | none
+              let .Sized ecells := rElem.pointee.unsafe_cells | none
+              let poTree := if mCount == 0 then PointeeOnlyTree.mkArray rElem.poTree else rElem.poTree
+              let nicheTree := if mCount == 0 then .none else ReprCNicheTree.mkArray rElem.nicheTree
+              return {
+                ty
+                pointee := {
+                  layout
+                  inhabited := rElem.pointee.inhabited || mCount == 0
+                  unsafe_cells := .Sized (arrayUnsafeCells esz mCount.toNat ecells)
+                  freeze := rElem.pointee.freeze
+                  unpin := rElem.pointee.unpin
+                }
+                isPointeeOnly := false
+                isCycleStub := false
+                nicheTree
+                poTree
+                nominalKey := .array rElem.nominalKey mCount
+                rawUnpin? := rElem.rawUnpin?
+                rawUnsafeUnpin? := rElem.rawUnsafeUnpin?
+              }
+      | .slice elemKey => do
+        let rElem ← resolveNominalTyKey? T bundle elemKey fuel'
+        if rElem.isPointeeOnly then none
+        else
+          let ty := Ty.Slice rElem.ty
+          let layout ← ty.layout? T
+          let .Sized ecells := rElem.pointee.unsafe_cells | none
+          return {
+            ty
+            pointee := {
+              layout
+              inhabited := true
+              unsafe_cells := .Slice ecells
+              freeze := rElem.pointee.freeze
+              unpin := rElem.pointee.unpin
+            }
+            poTree := PointeeOnlyTree.mkArray rElem.poTree
+            nominalKey := .slice rElem.nominalKey
+            rawUnpin? := rElem.rawUnpin?
+            rawUnsafeUnpin? := rElem.rawUnsafeUnpin?
+          }
+      | .pattern baseKey patOpt => do
+        let rBase ← resolveNominalTyKey? T bundle baseKey fuel'
+        match patOpt with
+        | none => return { rBase with nominalKey := .pattern rBase.nominalKey none }
+        | some pat =>
+          let patCompat : Bool := match rBase.ty, pat with
+            | .Int int_ty, .PatternedInt niches =>
+              niches.all fun (start, «end») =>
+                decide (start < «end») && int_ty.canRepresent start && int_ty.canRepresent («end» - 1)
+            | .Ptr (.Raw _), .PatternedPtrNonNull => true
+            | _, _ => false
+          if !patCompat then none
+          else
+            let pty := Ty.PatternedPrim rBase.ty pat
+            return { rBase with
+              ty := pty
+              pointee := { rBase.pointee with inhabited := rBase.pointee.inhabited && patternedPrimStepInhabited rBase.ty pat }
+              nominalKey := .pattern rBase.nominalKey (some pat) }
+      | .adt declId subNoms subConsts => do
+        let adt ← (findAdt? bundle declId).toOption
+        let mut rTys : List ResolvedTy := []
+        for sn in subNoms do
+          let sr ← resolveNominalTyKey? T bundle sn fuel'
+          rTys := rTys ++ [sr]
+        let mTys := rTys.map (·.ty)
+        let mPts := rTys.map (·.pointee)
+        let mPo := rTys.map (·.isPointeeOnly)
+        let mNt := normNicheTrees (rTys.map (·.nicheTree))
+        let mRawMarkers := normRawMarkers (rTys.map ResolvedTy.rawMarkersOpt)
+        let matchesAdt (e : OracleEntry) : Bool :=
+          !e.isCycleStub && !e.isCycleScratch &&
+          e.declId == declId &&
+          e.typeArgs == mTys &&
+          e.constArgs == subConsts &&
+          e.typeArgPointees == mPts &&
+          (if e.typeArgPointeeOnly.isEmpty then mPo.all (!·) else e.typeArgPointeeOnly == mPo) &&
+          (if e.typeArgNicheTrees.isEmpty then mNt.isEmpty else e.typeArgNicheTrees == mNt) &&
+          e.typeArgDynAssocs.all List.isEmpty &&
+          e.typeArgNominalKeys == subNoms &&
+          normRawMarkers e.typeArgRawMarkers == mRawMarkers
+        match bundle.oracle.entries.filter matchesAdt with
+        | [] => none
+        | entry :: rest =>
+          let some pi := entry.pointeeInfo | none
+          let agrees := rest.all fun o =>
+            o.monoTy == entry.monoTy && o.pointeeInfo == entry.pointeeInfo &&
+            o.pointeeOnly == entry.pointeeOnly &&
+            o.rawUnpin?.getD pi.unpin == entry.rawUnpin?.getD pi.unpin &&
+            o.rawUnsafeUnpin?.getD pi.unpin == entry.rawUnsafeUnpin?.getD pi.unpin
+          if !agrees then none
+          else
+            let nicheTree : ReprCNicheTree :=
+              if entry.pointeeOnly || !bundle.hasReprCEnum || !tyHasEnum entry.monoTy ||
+                  !(bundle.reprCEnumClosure.contains declId || rTys.any (·.nicheTree != .none)) then
+                .none
+              else
+                polyReprCNicheTreeAdt (Target.ptrSize T).bytes bundle
+                  (.mk (rTys.map .resolved) (subConsts.map .resolved) (entry.resolvedTraitArgs.map .resolved) none)
+                  adt entry.monoTy 64
+            let poTree : PointeeOnlyTree := if entry.pointeeOnly then .pointeeOnly else .plain
+            return {
+              ty := entry.monoTy
+              pointee := pi
+              isPointeeOnly := entry.pointeeOnly
+              nicheTree
+              isCycleStub := false
+              poTree
+              nominalKey := .adt declId subNoms subConsts
+              rawUnpin? := normRawMarker? pi.unpin entry.rawUnpin?
+              rawUnsafeUnpin? := normRawMarker? pi.unpin entry.rawUnsafeUnpin?
+            }
+      | .unknown => none
+  termination_by structural fuel
+
+  /-- Structurally match a `PolyTraitImpl`'s `implTypeArgs` pattern `patId` against a concrete
+      `ResolvedTy` `rArg`, binding `TypeVar 0 vid` and `PolyConst.Var 0 cid` (`C2-1`). -/
+  def unifyImplPolyPattern? (T : Type) [Target T] (bundle : PolyBundle)
+      (patId : PolyTyId) (rArg : ResolvedTy)
+      (tyBinds : Array (Option ResolvedTy)) (constBinds : Array (Option Int))
+      (fuel : Nat) : Option (Array (Option ResolvedTy) × Array (Option Int)) :=
+    match fuel with
+    | 0 => none
+    | fuel' + 1 =>
+      let bindConst (cb : Array (Option Int)) (cPat : PolyConst) (val : Int) :
+          Option (Array (Option Int)) :=
+        match cPat with
+        | .Var 0 cid =>
+          if cid < cb.size then
+            match cb[cid]! with
+            | none => some (cb.set! cid (some val))
+            | some prev => if prev == val then some cb else none
+          else none
+        | .Int n _ => if n == val then some cb else none
+        | .Bool b => if (if b then 1 else 0) == val then some cb else none
+        | _ => none
+      let patId' := unwrapPolyAlias0 bundle patId
+      match getPolyTy? bundle patId' with
+      | .error _ => none
+      | .ok d =>
+        match d with
+        | .TypeVar 0 vid =>
+          if vid < tyBinds.size then
+            match tyBinds[vid]! with
+            | none => some (tyBinds.set! vid (some rArg), constBinds)
+            | some prev => if prev == rArg then some (tyBinds, constBinds) else none
+          else none
+        | .Int it =>
+          if rArg.nominalKey == .int it && rArg.ty == .Int it then some (tyBinds, constBinds) else none
+        | .Bool =>
+          if rArg.nominalKey == .bool && rArg.ty == .Bool then some (tyBinds, constBinds) else none
+        | .Char =>
+          if rArg.nominalKey == .char && rArg.ty == IntType.charType then some (tyBinds, constBinds) else none
+        | .RawByte =>
+          if rArg.nominalKey == .rawByte && rArg.ty == rawByteTy then some (tyBinds, constBinds) else none
+        | .Never =>
+          if rArg.nominalKey == .never then some (tyBinds, constBinds) else none
+        | .Ref mutbl ptPat =>
+          match rArg.nominalKey with
+          | .ref m2 ptNom =>
+            if mutbl != m2 then none
+            else
+              match resolveNominalTyKey? T bundle ptNom fuel' with
+              | some rPt => unifyImplPolyPattern? T bundle ptPat rPt tyBinds constBinds fuel'
+              | none => none
+          | _ => none
+        | .Array elemPat countPat =>
+          match rArg.nominalKey with
+          | .array elemNom len =>
+            let hintElemTy? : Option Ty :=
+              if rArg.isPointeeOnly then none
+              else match rArg.ty with
+              | .Array ety _ => some ety
+              | _ => none
+            match bindConst constBinds countPat len,
+                recoverSubResolvedTy? T bundle elemNom hintElemTy? fuel' with
+            | some cb', some rElem => unifyImplPolyPattern? T bundle elemPat rElem tyBinds cb' fuel'
+            | _, _ => none
+          | _ => none
+        | .Slice elemPat =>
+          match rArg.nominalKey with
+          | .slice elemNom =>
+            match resolveNominalTyKey? T bundle elemNom fuel' with
+            | some rElem => unifyImplPolyPattern? T bundle elemPat rElem tyBinds constBinds fuel'
+            | none => none
+          | _ => none
+        | .Pattern basePat patOpt =>
+          match rArg.nominalKey with
+          | .nonNull ptNom =>
+            if patOpt != some .PatternedPtrNonNull then none
+            else
+              match getPolyTy? bundle basePat, resolveNominalTyKey? T bundle ptNom fuel' with
+              | .ok (.RawPtr ptPat), some rPt =>
+                unifyImplPolyPattern? T bundle ptPat rPt tyBinds constBinds fuel'
+              | _, _ => none
+          | .pattern baseNom patOpt2 =>
+            if patOpt != patOpt2 then none
+            else
+              match resolveNominalTyKey? T bundle baseNom fuel' with
+              | some rBase => unifyImplPolyPattern? T bundle basePat rBase tyBinds constBinds fuel'
+              | none => none
+          | _ => none
+        | .Adt declId patTys patConsts _ =>
+          match rArg.nominalKey with
+          | .adt d2 subNoms subConsts =>
+            if declId != d2 || patTys.length != subNoms.length || patConsts.length != subConsts.length then
+              none
+            else do
+              let mut cb := constBinds
+              for (cPat, cVal) in patConsts.zip subConsts do
+                cb ← bindConst cb cPat cVal
+              let matchingOes := bundle.oracle.entries.filter fun oe =>
+                !oe.isCycleStub && !oe.isCycleScratch && !oe.pointeeOnly &&
+                oe.declId == declId &&
+                oe.constArgs == subConsts &&
+                oe.monoTy == rArg.ty &&
+                oe.pointeeInfo == some rArg.pointee &&
+                (if subNoms.isEmpty then oe.typeArgNominalKeys.isEmpty else oe.typeArgNominalKeys == subNoms)
+              let adt? := (findAdt? bundle declId).toOption
+              let isTupleAdt := (adt?.map (·.isTuple)).getD false
+              let mut tb := tyBinds
+              for ((tPat, sNom), i) in (patTys.zip subNoms).zipIdx do
+                let fromOracle? : Option ResolvedTy :=
+                  match matchingOes with
+                  | oe0 :: restOes =>
+                    match reconstructOracleSubTy T bundle oe0 i with
+                    | some r0 =>
+                      if restOes.all (fun o => reconstructOracleSubTy T bundle o i == some r0) then some r0
+                      else none
+                    | none => none
+                  | [] => none
+                let hintFieldTy? : Option Ty :=
+                  if isTupleAdt && !rArg.isPointeeOnly then
+                    match rArg.ty with
+                    | .Tuple fields _ none =>
+                      if fields.length == subNoms.length then (fields[i]?).map Prod.snd else none
+                    | _ => none
+                  else none
+                let rSub ←
+                  resolveNominalTyKey? T bundle sNom fuel' <|>
+                  fromOracle? <|>
+                  recoverSubResolvedTy? T bundle sNom hintFieldTy? fuel'
+                let (tb', cb') ← unifyImplPolyPattern? T bundle tPat rSub tb cb fuel'
+                tb := tb'; cb := cb'
+              return (tb, cb)
+          | _ => none
+        | _ => none
+  termination_by structural fuel
+
+  /-- Recover a concrete `ResolvedTy` when `NominalTyKey` contains `.unknown` (`R43-C3-1`, `R43C2-1`),
+      using `bundle.oracle.entries` or an exact scalar/tuple/array `hintTy?` from an enclosing type. -/
+  def recoverSubResolvedTy? (T : Type) [Target T] (bundle : PolyBundle)
+      (nk : NominalTyKey) (hintTy? : Option Ty) (fuel : Nat) : Option ResolvedTy :=
+    match fuel with
+    | 0 => none
+    | fuel' + 1 =>
+      match resolveNominalTyKey? T bundle nk fuel' with
+      | some r => some r
+      | none =>
+        match hintTy? with
+        | none => none
+        | some hty =>
+          let wProg := bundleWitnessedProg bundle
+          if !checkMonoTyWfFuel T wProg hty 64 then none
+          else
+            match nk with
+            | .unknown =>
+              match hty with
+              | .Ptr (.Raw _) | .Ptr .FnPtr | .Ptr (.VTablePtr _) =>
+                (scalarResolved? T hty).toOption
+              | _ =>
+                if hty == unitTy then (scalarResolved? T unitTy).toOption else none
+            | .array elemKey mCount => do
+              if mCount < 0 then none
+              else
+                let .Array elemTy cnt := hty | none
+                if cnt != mCount then none
+                else
+                  let rElem ← recoverSubResolvedTy? T bundle elemKey (some elemTy) fuel'
+                  if rElem.isPointeeOnly && mCount != 0 then none
+                  else
+                    let layout ← hty.layout? T
+                    let .Sized arrSz _ := layout | none
+                    if !Target.validSize T arrSz then none
+                    else
+                      let .Sized esz _ := rElem.pointee.layout | none
+                      let .Sized ecells := rElem.pointee.unsafe_cells | none
+                      let piArr : PointeeInfo := {
+                        layout
+                        inhabited := rElem.pointee.inhabited || mCount == 0
+                        unsafe_cells := .Sized (arrayUnsafeCells esz mCount.toNat ecells)
+                        freeze := rElem.pointee.freeze
+                        unpin := rElem.pointee.unpin
+                      }
+                      if !(piArr.checkWf T wProg).isOk then none
+                      else
+                        let poTree := if mCount == 0 then PointeeOnlyTree.mkArray rElem.poTree else rElem.poTree
+                        let nicheTree := if mCount == 0 then .none else ReprCNicheTree.mkArray rElem.nicheTree
+                        return {
+                          ty := hty
+                          pointee := piArr
+                          nicheTree
+                          poTree
+                          nominalKey := .array rElem.nominalKey mCount
+                          rawUnpin? := rElem.rawUnpin?
+                          rawUnsafeUnpin? := rElem.rawUnsafeUnpin?
+                        }
+            | .adt dId subNoms subConsts =>
+              let matchingOes := bundle.oracle.entries.filter fun oe =>
+                !oe.isCycleStub && !oe.isCycleScratch && !oe.pointeeOnly &&
+                oe.declId == dId &&
+                oe.constArgs == subConsts &&
+                oe.monoTy == hty &&
+                (if subNoms.isEmpty then oe.typeArgNominalKeys.isEmpty else oe.typeArgNominalKeys == subNoms)
+              match matchingOes with
+              | entry :: rest =>
+                match entry.pointeeInfo with
+                | some pi =>
+                  let agrees := rest.all fun o =>
+                    o.pointeeInfo == entry.pointeeInfo &&
+                    o.rawUnpin?.getD pi.unpin == entry.rawUnpin?.getD pi.unpin &&
+                    o.rawUnsafeUnpin?.getD pi.unpin == entry.rawUnsafeUnpin?.getD pi.unpin
+                  if agrees && (pi.checkWf T wProg).isOk && entry.monoTy.layout? T == some pi.layout then
+                    some {
+                      ty := entry.monoTy
+                      pointee := pi
+                      isPointeeOnly := false
+                      nominalKey := nk
+                      rawUnpin? := normRawMarker? pi.unpin entry.rawUnpin?
+                      rawUnsafeUnpin? := normRawMarker? pi.unpin entry.rawUnsafeUnpin?
+                    }
+                  else none
+                | none => none
+              | [] => do
+                let adt ← (findAdt? bundle dId).toOption
+                if !adt.isTuple || !subConsts.isEmpty then none
+                else
+                  let .Tuple tFields _ none := hty | none
+                  if tFields.length != subNoms.length then none
+                  else
+                    let mut rSubs : List ResolvedTy := []
+                    for (sn, (_, fty)) in subNoms.zip tFields do
+                      let rSub ← recoverSubResolvedTy? T bundle sn (some fty) fuel'
+                      rSubs := rSubs ++ [rSub]
+                    if !rSubs.all (·.pointee.freeze) then none
+                    else
+                      let layout ← hty.layout? T
+                      let piTup : PointeeInfo := {
+                        layout
+                        inhabited := rSubs.all (·.pointee.inhabited)
+                        unsafe_cells := .Sized []
+                        freeze := true
+                        unpin := rSubs.all (·.pointee.unpin)
+                      }
+                      if !(piTup.checkWf T wProg).isOk then none
+                      else
+                        return {
+                          ty := hty
+                          pointee := piTup
+                          nicheTree := ReprCNicheTree.mkFields <|
+                            (tFields.zip rSubs).map fun ((foff, fty), rs) =>
+                              (foff.bytes, (tySizeBytes? (Target.ptrSize T).bytes fty).getD 0, rs.nicheTree)
+                          poTree := PointeeOnlyTree.mkFields (rSubs.map (·.poTree))
+                          nominalKey := nk
+                        }
+            | _ => none
+  termination_by structural fuel
+
+  /-- Synthesize the concrete supertrait `ResolvedTraitRef` witness for `ParentClause` over a
+      `.Builtin` trait reference when `fromParents?` and `baseParents[cid]?` are `none`
+      (`C2-1`, `C1-1`, `C3-M2`, `R43-C1-1`, `R43-C3-1`, `R43C2-1`). -/
+  def resolveBuiltinParentForTys? (T : Type) [Target T] (bundle : PolyBundle)
+      (baseTid : Nat) (cid? : Option Nat) (tid : Nat)
+      (rTargetTys : List ResolvedTy) (mTargetConsts : List Int)
+      (wantPointeeKind? : Option PointeeSelfKind) (fuel : Nat)
+      (wantDiscKind? : Option DiscSelfKind := none)
+      (isDirectBaseSelf : Bool := true) : Option ResolvedTraitRef :=
+    match fuel with
+    | 0 => none
+    | fuel' + 1 => Id.run do
+      if rTargetTys.isEmpty then return none
+      let baseLang? := (bundle.traits.find? (·.id == baseTid)).bind (·.langItem)
+      let wantLang? := (bundle.traits.find? (·.id == tid)).bind (·.langItem)
+      -- 1. Builtin / auto marker traits without `TraitImpl` witnesses on concrete types.
+      if (isDynBuiltinMarkerTrait bundle tid && !isCopyTraitDecl bundle tid) ||
+          wantLang? == some "Tuple" || wantLang? == some "StructuralPeq" then
+        return some (.Builtin tid [] false)
+      -- 2. `core::marker::Destruct` witness synthesis.
+      if isDestructTraitDecl bundle tid then
+        if let [rSelf] := rTargetTys then
+          let isPrimScalarOrPtr : Bool :=
+            (match rSelf.nominalKey with
+              | .int _ | .bool | .char | .rawByte | .never | .ref _ _ | .nonNull _
+              | .dynMetadata _ | .ptrMetadata _ => true
+              | _ => false) ||
+            (match rSelf.ty with
+              | .Ptr (.Raw _) | .Ptr .FnPtr | .Ptr (.VTablePtr _) => true
+              | _ => rSelf.ty == unitTy && rSelf.nominalKey == .unknown)
+          if isPrimScalarOrPtr then return some .NoopDestruct
+          match rSelf.nominalKey with
+          | .array elemKey len =>
+            if len == 0 then return some .NoopDestruct
+            let hintElemTy? := match rSelf.ty with | .Array ety _ => some ety | _ => none
+            if let some rElem := recoverSubResolvedTy? T bundle elemKey hintElemTy? fuel' then
+              if resolveBuiltinParentForTys? T bundle baseTid none tid [rElem] [] none fuel' none false == some .NoopDestruct then
+                return some .NoopDestruct
+          | .pattern baseKey _ =>
+            if let some rBase := resolveNominalTyKey? T bundle baseKey fuel' then
+              if let some res := resolveBuiltinParentForTys? T bundle baseTid none tid [rBase] [] none fuel' none false then
+                return some res
+          | .adt dId subNoms subConsts =>
+            if bundle.noopDestructAdtIds.contains dId then
+              return some .NoopDestruct
+            if subNoms.isEmpty && subConsts.isEmpty then
+              let matchesDecl0 (c : PolyTraitImpl) : Bool :=
+                !c.isNegative && c.numTypeVars == 0 && c.numConstVars == 0 && c.numTraitClauses == 0 &&
+                match c.implTypeArgs[0]? with
+                | some p =>
+                  match getPolyTy? bundle (unwrapPolyAlias0 bundle p) with
+                  | .ok (.Adt cid [] [] _) => cid == dId
+                  | _ => false
+                | none => false
+              if let some cand := bundle.traitImpls.find? (fun c => c.traitId == tid && matchesDecl0 c) then
+                return some (.Impl cand.id [] [] [])
+              let hasCopy0 := (isDirectBaseSelf && isCopyTraitDecl bundle baseTid) ||
+                bundle.traitImpls.any (fun c => isCopyTraitDecl bundle c.traitId && matchesDecl0 c)
+              if !adtMayContainCoroutine bundle dId && hasCopy0 then
+                return some .NoopDestruct
+            else if isDirectBaseSelf && isCopyTraitDecl bundle baseTid &&
+                !nominalKeyMayContainCoroutine bundle rSelf.nominalKey 16 then
+              return some .NoopDestruct
+          | _ => pure ()
+      let emptyEnv : MonoEnv := { tyArgs := [], constArgs := [], traitArgs := [] }
+      -- 3. Tier 1: Exact closed `BuiltinOrAuto(baseTid, parents)` witness in `bundle.traitRefs`.
+      if let some cid := cid? then
+        let mut closedMatches : List ResolvedTraitRef := []
+        for trDef in bundle.traitRefs do
+          if let .BuiltinOrAuto bTid false parents _ _ _ := trDef then
+            if bTid == baseTid then
+              if let some pTrId := parents[cid]? then
+                if isClosedPolyTraitRef bundle pTrId 24 then
+                  if let .ok candRef := resolveTraitRef? T bundle emptyEnv pTrId fuel' then
+                    match candRef with
+                    | .Impl implId iTys iConsts iTrs =>
+                      if let .ok timpl := findTraitImpl? bundle implId then
+                        let kindOk := match wantPointeeKind? with
+                          | some wk => timpl.pointeeSelfKind? == some wk
+                          | none => true
+                        let discKindOk := match wantDiscKind? with
+                          | some wd => timpl.discSelfKind? == some wd
+                          | none => true
+                        if !timpl.isNegative && timpl.traitId == tid && kindOk && discKindOk &&
+                            timpl.implTypeArgs.length == rTargetTys.length && mTargetConsts.isEmpty then
+                          let iEnv : MonoEnv := { tyArgs := iTys, constArgs := iConsts, traitArgs := iTrs }
+                          let mut resolvedArgs : List ResolvedTy := []
+                          let mut okArgs := true
+                          for pArg in timpl.implTypeArgs do
+                            match resolvePoly? T bundle iEnv pArg true fuel' with
+                            | .ok rA => resolvedArgs := resolvedArgs ++ [rA]
+                            | .error _ => okArgs := false
+                          if okArgs && resolvedArgs == rTargetTys then
+                            if !closedMatches.any (· == candRef) then
+                              closedMatches := closedMatches ++ [candRef]
+                    | _ => pure ()
+        if let [only] := closedMatches then
+          return some only
+      -- 4. Tier 2A: Concrete 0-parameter `PolyTraitImpl` in `bundle.traitImpls`.
+      if mTargetConsts.isEmpty then
+        let mut zeroCands : List PolyTraitImpl := []
+        for cand in bundle.traitImpls do
+          if !cand.isNegative && cand.traitId == tid &&
+              cand.numTypeVars == 0 && cand.numConstVars == 0 && cand.numTraitClauses == 0 &&
+              cand.implTypeArgs.length == rTargetTys.length then
+            match if wantDiscKind?.isSome then none else wantPointeeKind? with
+            | some wk =>
+              if cand.pointeeSelfKind? == some wk then
+                zeroCands := zeroCands ++ [cand]
+            | none =>
+              let mut resolvedArgs : List ResolvedTy := []
+              let mut okArgs := true
+              for pArg in cand.implTypeArgs do
+                match resolvePoly? T bundle emptyEnv pArg true fuel' with
+                | .ok rA => resolvedArgs := resolvedArgs ++ [rA]
+                | .error _ => okArgs := false
+              if okArgs && resolvedArgs == rTargetTys then
+                zeroCands := zeroCands ++ [cand]
+        let refUsed (c : PolyTraitImpl) : Bool :=
+          bundle.traitRefs.any fun td => match td with | .TraitImpl id _ _ _ _ => id == c.id | _ => false
+        match wantDiscKind? with
+        | some wantDsk =>
+          let exactDisc := zeroCands.filter (fun c => c.discSelfKind? == some wantDsk)
+          match exactDisc with
+          | [only] => return some (.Impl only.id [] [] [])
+          | first :: _ =>
+            let pref := (exactDisc.filter refUsed).head?.getD first
+            return some (.Impl pref.id [] [] [])
+          | [] =>
+            let compatDisc := zeroCands.filter (fun c => c.discSelfKind?.isNone)
+            match compatDisc with
+            | [only] => return some (.Impl only.id [] [] [])
+            | _ :: _ =>
+              let pref? :=
+                if wantDsk == .usize && rTargetTys.length == 1 then
+                  (compatDisc.filter (·.pointeeSelfKind? == some .usize)).head? <|>
+                  (compatDisc.filter refUsed).head? <|>
+                  compatDisc.head?
+                else
+                  (compatDisc.filter refUsed).head? <|>
+                  (compatDisc.filter (·.pointeeSelfKind?.isNone)).head? <|>
+                  compatDisc.head?
+              if let some pref := pref? then
+                return some (.Impl pref.id [] [] [])
+            | [] => pure ()
+        | none =>
+          match zeroCands with
+          | [only] => return some (.Impl only.id [] [] [])
+          | _ :: _ =>
+            let usedCands := zeroCands.filter refUsed
+            if let [onlyUsed] := usedCands then
+              return some (.Impl onlyUsed.id [] [] [])
+            let nonPointee := zeroCands.filter (·.pointeeSelfKind?.isNone)
+            if let some pref := nonPointee.head? <|> zeroCands.head? then
+              return some (.Impl pref.id [] [] [])
+          | [] => pure ()
+      -- 5. Tier 2B: Generic `PolyTraitImpl` in `bundle.traitImpls` (tuples, `&T`, `[T; N]`, ADTs).
+      if mTargetConsts.isEmpty then
+        for cand in bundle.traitImpls do
+          if !cand.isNegative && cand.traitId == tid &&
+              (cand.numTypeVars > 0 || cand.numConstVars > 0) &&
+              cand.implTypeArgs.length == rTargetTys.length then
+            let isBlanketVar := cand.implTypeArgs.all fun p =>
+              match getPolyTy? bundle (unwrapPolyAlias0 bundle p) with
+              | .ok (.TypeVar 0 _) => true
+              | _ => false
+            if !isBlanketVar then
+              let mut tb : Array (Option ResolvedTy) := Array.replicate cand.numTypeVars none
+              let mut cb : Array (Option Int) := Array.replicate cand.numConstVars none
+              let mut unifyOk := true
+              for (pPat, rArg) in cand.implTypeArgs.zip rTargetTys do
+                if unifyOk then
+                  match unifyImplPolyPattern? T bundle pPat rArg tb cb fuel' with
+                  | some (tb', cb') => tb := tb'; cb := cb'
+                  | none => unifyOk := false
+              if unifyOk && tb.toList.all Option.isSome && cb.toList.all Option.isSome then
+                let elemRTys : List ResolvedTy := tb.toList.filterMap id
+                let elemConsts : List Int := cb.toList.filterMap id
+                let clauseTids := extractImplClauseTraitIds bundle cand
+                let mut clauseTrs : List ResolvedTraitRef := []
+                let mut clausesOk := true
+                for ci in [0:cand.numTraitClauses] do
+                  if clausesOk then
+                    match clauseTids[ci]?.join with
+                    | none => clausesOk := false
+                    | some cTid =>
+                      let cTargetTys? : Option (List ResolvedTy) :=
+                        match cand.clauseTypeArgs[ci]? with
+                        | some cPolyTys =>
+                          let partEnv : MonoEnv := { tyArgs := elemRTys, constArgs := elemConsts, traitArgs := clauseTrs }
+                          cPolyTys.mapM fun pt => (resolvePoly? T bundle partEnv pt true fuel').toOption
+                        | none =>
+                          if cand.clauseTypeArgs.isEmpty && cand.numTypeVars == 1 then
+                            elemRTys[0]?.map (fun r0 => [r0])
+                          else
+                            none
+                      match cTargetTys? with
+                      | some cTargetTys =>
+                        if cTargetTys.isEmpty then
+                          clausesOk := false
+                        else
+                          match resolveBuiltinParentForTys? T bundle baseTid none cTid cTargetTys [] none fuel' none false with
+                          | some ctr => clauseTrs := clauseTrs ++ [ctr]
+                          | none => clausesOk := false
+                      | none => clausesOk := false
+                if clausesOk then
+                  let candEnv : MonoEnv := { tyArgs := elemRTys, constArgs := elemConsts, traitArgs := clauseTrs }
+                  let mut checkArgs : List ResolvedTy := []
+                  let mut checkOk := true
+                  for pArg in cand.implTypeArgs do
+                    match resolvePoly? T bundle candEnv pArg true fuel' with
+                    | .ok rA => checkArgs := checkArgs ++ [rA]
+                    | .error _ => checkOk := false
+                  if checkOk && checkArgs == rTargetTys then
+                    return some (.Impl cand.id elemRTys elemConsts clauseTrs)
+      -- 6. Tier 2C: Strict bitwise-`Clone` / `Copy` fallback (`R43-C3-1`, `R43C2-1`, `R44-C3-1`).
+      if isDirectBaseSelf && wantLang? == some "Clone" &&
+          (isCopyTraitDecl bundle baseTid || baseLang? == some "PointeeTrait" ||
+           baseLang? == some "DiscriminantKind" || baseLang? == some "FnPtr") then
+        if rTargetTys.all (isProvablyBitwiseCloneResolvedTy bundle ·) then
+          return some (.Builtin tid [] true)
+        else
+          return none
+      if isDirectBaseSelf && isCopyTraitDecl bundle tid &&
+          (isCopyTraitDecl bundle baseTid || baseLang? == some "PointeeTrait" ||
+           baseLang? == some "DiscriminantKind" || baseLang? == some "FnPtr") then
+        return some (.Builtin tid [] false)
+      return none
+  termination_by structural fuel
+
+  def extractDirectImplTrParents (T : Type) [Target T] (bundle : PolyBundle) (env : MonoEnv)
+      (trId : TraitRefId) (implId : Nat) (implTrs : List ResolvedTraitRef) (fuel : Nat) :
+      List TraitParentWitness :=
+    match fuel with
+    | 0 => []
+    | fuel' + 1 =>
+      match resolveTraitRefWithParents? T bundle env trId fuel' with
+      | .ok (.Impl id' _ _ trs', w) =>
+        if id' == implId && ResolvedTraitRef.sameWitnessSkeletonList trs' implTrs then
+          normTraitArgParents w.implArgsList
+        else []
+      | _ => []
   termination_by structural fuel
 
   def resolveTraitRef? (T : Type) [Target T] (bundle : PolyBundle) (env : MonoEnv)
@@ -1583,16 +3378,22 @@ mutual
               | .error _ => none
           if let some selfPolyTy := pointeeSelfTy? then
             if !(resolvedAssoc.any (·.1 == 0)) then
-              match resolveMetaKind? T bundle env selfPolyTy fuel' with
-              | .ok mk =>
-                let metaTy : Ty := match mk with
-                  | .None => unitTy
-                  | .ElementCount => .Int (IntType.usizeTy T)
-                  | .VTablePointer _ => .PatternedPrim (.Ptr (.Raw .None)) .PatternedPtrNonNull
-                if let .ok r := scalarResolved? T metaTy then
-                  let nk := ptrMetadataNominalKey bundle mk (evalPolyNominalTyKey T bundle env selfPolyTy fuel')
-                  resolvedAssoc := (0, { r with nominalKey := nk }) :: resolvedAssoc
-              | .error _ => pure ()
+              if ((bundle.traits.find? (·.id == tid)).bind (·.langItem)) == some "DiscriminantKind" then
+                if let .ok discIt := resolveDiscriminantIntTy? T bundle env selfPolyTy fuel' then
+                  if Target.validSize T discIt.size then
+                    if let .ok r := scalarResolved? T (.Int discIt) then
+                      resolvedAssoc := (0, { r with nominalKey := .int discIt }) :: resolvedAssoc
+              else
+                match resolveMetaKind? T bundle env selfPolyTy fuel' with
+                | .ok mk =>
+                  let metaTy : Ty := match mk with
+                    | .None => unitTy
+                    | .ElementCount => .Int (IntType.usizeTy T)
+                    | .VTablePointer _ => .PatternedPrim (.Ptr (.Raw .None)) .PatternedPtrNonNull
+                  if let .ok r := scalarResolved? T metaTy then
+                    let nk := ptrMetadataNominalKey bundle mk (evalPolyNominalTyKey T bundle env selfPolyTy fuel')
+                    resolvedAssoc := (0, { r with nominalKey := nk }) :: resolvedAssoc
+                | .error _ => pure ()
           return .Builtin tid resolvedAssoc isCopyClone
       | .SelfId tid =>
         let matchSelf : ResolvedTraitRef → Option ResolvedTraitRef
@@ -1632,7 +3433,8 @@ mutual
         return .Dyn tid rTys mConsts dynAssocs dynAssocDestructs [] dynAssocArgKeys dynAssocValKeys nonSelfArgKey?
       | .ItemClause baseId assocId cid tid extraTys extraConsts extraTrs traitTypeArgs traitConstArgs =>
         let selfTy? := traitTypeArgs[0]?
-        match ← resolveTraitRef? T bundle env baseId fuel' with
+        let (baseTr, baseW) ← resolveTraitRefWithParents? T bundle env baseId fuel'
+        match baseTr with
         | .Impl implId implTys implConsts implTrs =>
           let timpl ← findTraitImpl? bundle implId
           let mut rExtra : List ResolvedTy := []
@@ -1642,14 +3444,20 @@ mutual
           for c in extraConsts do
             mExtraConsts := mExtraConsts ++ [← resolveConstInt? T bundle env c fuel']
           let mut rExtraTrs : List ResolvedTraitRef := []
+          let mut rExtraParents : List TraitParentWitness := []
           for tr in extraTrs do
-            rExtraTrs := rExtraTrs ++ [← resolveTraitRef? T bundle env tr fuel']
+            let (rtr, rps) ← resolveTraitRefWithParents? T bundle env tr fuel'
+            rExtraTrs := rExtraTrs ++ [rtr]
+            rExtraParents := rExtraParents ++ [rps]
+          let implTrParents := normTraitArgParents baseW.implArgsList
           match timpl.typeClauses.find? (fun p => p.1 == assocId) with
           | some (_, clauses) =>
             match clauses[cid]? with
             | some clauseId =>
               resolveTraitRef? T bundle
-                { tyArgs := implTys ++ rExtra, constArgs := implConsts ++ mExtraConsts, traitArgs := implTrs ++ rExtraTrs }
+                { tyArgs := implTys ++ rExtra, constArgs := implConsts ++ mExtraConsts,
+                  traitArgs := implTrs ++ rExtraTrs,
+                  traitArgParents := appendTraitArgParents implTrs.length implTrParents rExtraTrs.length rExtraParents }
                 clauseId fuel'
             | none =>
               throw s!"TraitImpl {timpl.name} assoc #{assocId} missing type_clause {cid}"
@@ -1726,13 +3534,16 @@ mutual
         | .NoopDestruct | .UnknownDestruct => return .Builtin tid
       | .ParentClause baseId cid tid pTypeArgs pConstArgs =>
         let selfTy? := pTypeArgs[0]?
-        match ← resolveTraitRef? T bundle env baseId fuel' with
+        let (baseTr, baseW) ← resolveTraitRefWithParents? T bundle env baseId fuel'
+        match baseTr with
         | .Impl implId implTys implConsts implTrs =>
           let timpl ← findTraitImpl? bundle implId
+          let implTrParents := normTraitArgParents baseW.implArgsList
           match timpl.impliedTraitRefs[cid]? with
           | some parentId =>
             resolveTraitRef? T bundle
-              { tyArgs := implTys, constArgs := implConsts, traitArgs := implTrs }
+              { tyArgs := implTys, constArgs := implConsts, traitArgs := implTrs,
+                traitArgParents := implTrParents }
               parentId fuel'
           | none =>
             throw s!"TraitImpl {timpl.name} missing implied_trait_ref {cid}"
@@ -1743,27 +3554,76 @@ mutual
           match fromParents? with
           | some parentId => resolveTraitRef? T bundle env parentId fuel'
           | none =>
-            let isPointee := match bundle.traits.find? (·.id == baseTid) with
-              | some td => td.langItem == some "PointeeTrait"
-              | none => false
-            let mut resolved? : Option ResolvedTraitRef := none
-            if isPointee then
-              if let some (_, rMeta) := assocTypes.find? (fun p => p.1 == 0) then
-                -- Match `Pointee::Metadata` (`()` or `usize`) via nominal `pointeeSelfKind?`
-                -- recorded in `LLBC/Lower.lean` before `usize`/`u64` and `()`/unit-struct erasure (`R18-H4`).
-                let wantKind? : Option PointeeSelfKind :=
-                  if rMeta.ty == unitTy then some .unit
-                  else if rMeta.ty == .Int (IntType.usizeTy T) then some .usize
+            match baseW.builtinParentsList[cid]? with
+            | some (p, _) => return p
+            | none =>
+              let baseLang? := (bundle.traits.find? (·.id == baseTid)).bind (·.langItem)
+              let isPointee := baseLang? == some "PointeeTrait"
+              let isDiscKind := baseLang? == some "DiscriminantKind"
+              let mut rTargetTys : List ResolvedTy := []
+              let mut tysOk := true
+              for pt in pTypeArgs do
+                match resolvePoly? T bundle env pt true fuel' with
+                | .ok rt => rTargetTys := rTargetTys ++ [rt]
+                | .error _ => tysOk := false
+              let mut mTargetConsts : List Int := []
+              let mut constsOk := true
+              for pc in pConstArgs do
+                match resolveConstInt? T bundle env pc fuel' with
+                | .ok mc => mTargetConsts := mTargetConsts ++ [mc]
+                | .error _ => constsOk := false
+              if (!tysOk || rTargetTys.isEmpty) && (isPointee || isDiscKind) then
+                if let some (_, rAssoc) := assocTypes.find? (fun p => p.1 == 0) then
+                  rTargetTys := [rAssoc]
+                  tysOk := true
+              let discSelfPolyTy? : Option PolyTyId :=
+                let fromBase? : Option PolyTyId :=
+                  if isDiscKind then
+                    match bundle.traitRefs[baseId]? with
+                    | some (.BuiltinOrAuto _ _ _ _ (some sp) _) => some sp
+                    | _ => none
                   else none
-                if let some wantKind := wantKind? then
-                  for cand in bundle.traitImpls do
-                    if resolved?.isNone && !cand.isNegative && cand.traitId == tid &&
-                       cand.numTypeVars == 0 && cand.numConstVars == 0 && cand.numTraitClauses == 0 &&
-                       cand.implTypeArgs.length == 1 && cand.pointeeSelfKind? == some wantKind then
-                      resolved? := some (.Impl cand.id [] [] [])
-            match resolved? with
-            | some r => return r
-            | none => return .Builtin tid
+                match fromBase? with
+                | some sp => some sp
+                | none =>
+                  match selfTy? with
+                  | some pt =>
+                    match bundle.polyTypes[unwrapPolyAlias0 bundle pt]? with
+                    | some (.TraitType subTr 0 [] [] []) =>
+                      match bundle.traitRefs[subTr]? with
+                      | some (.BuiltinOrAuto subTid false _ _ (some sp) _) =>
+                        if ((bundle.traits.find? (·.id == subTid)).bind (·.langItem)) == some "DiscriminantKind" then
+                          some sp
+                        else none
+                      | _ => none
+                    | _ => none
+                  | none => none
+              let wantDiscKind? : Option DiscSelfKind :=
+                match discSelfPolyTy? with
+                | some sp =>
+                  match resolveDiscriminantIntTyAndKind? T bundle env sp fuel' with
+                  | .ok (_, dsk) => some dsk
+                  | .error _ => none
+                | none => none
+              let wantPointeeKind? : Option PointeeSelfKind :=
+                if isPointee then
+                  match assocTypes.find? (fun p => p.1 == 0) with
+                  | some (_, rMeta) =>
+                    if rMeta.ty == unitTy then some .unit
+                    else if rMeta.ty == .Int (IntType.usizeTy T) then some .usize
+                    else none
+                  | none => none
+                else if wantDiscKind? == some .usize && rTargetTys.length == 1 then
+                  some .usize
+                else none
+              let resolved? : Option ResolvedTraitRef :=
+                if tysOk && constsOk && !rTargetTys.isEmpty then
+                  resolveBuiltinParentForTys? T bundle baseTid (some cid) tid
+                    rTargetTys mTargetConsts wantPointeeKind? fuel' wantDiscKind?
+                else none
+              match resolved? with
+              | some r => return r
+              | none => return .Builtin tid
         | .Dyn baseTid dynTys dynConsts dynAssocs dynAssocDestructs dynSuperPath dynAssocArgKeys dynAssocValKeys _ =>
           let nextPath := dynSuperPath ++ [cid]
           let nonSelfArgKey? := evalPolyTraitArgKey? T bundle env (pTypeArgs.drop 1) pConstArgs fuel'
@@ -1863,6 +3723,132 @@ mutual
       | .Unsupported msg => throw s!"unsupported TraitRef: {msg}"
   termination_by structural fuel
 
+  /-- Resolve a `TraitRefId` together with its recursive `TraitParentWitness` tree
+      (`R43-C3-1`, `R43C2-1`, `R44-C3-1`, `R44C2-3`), preserving `rustc`/Charon's exact
+      supertrait witnesses across `.TraitImpl`, `.Clause`, `.ParentClause`, and `.ItemClause`. -/
+  def resolveTraitRefWithParents? (T : Type) [Target T] (bundle : PolyBundle) (env : MonoEnv)
+      (id : TraitRefId) (fuel : Nat := 64) :
+      Except String (ResolvedTraitRef × TraitParentWitness) :=
+    match fuel with
+    | 0 => throw s!"resolveTraitRefWithParents? fuel exhausted on TraitRefId #{id}"
+    | fuel' + 1 => do
+      match ← getTraitRefDef? bundle id with
+      | .Clause depth cid _ =>
+        if depth != 0 then throw s!"unsupported non-zero DeBruijn depth {depth} for TraitClause"
+        else match env.traitArgs[cid]? with
+        | some tr => return (tr, env.traitArgParents.getD cid .empty)
+        | none => throw s!"missing TraitClause {cid} in env"
+      | .BuiltinOrAuto tid isNoop parents assocTypes pointeeSelfTy? isCopyClone =>
+        if isNoop then return (.NoopDestruct, .empty)
+        else
+          let mut resolvedAssoc := assocTypes.filterMap fun (aid, pty) =>
+            match resolvePoly? T bundle env pty false fuel' with
+            | .ok r => some (aid, r)
+            | .error _ =>
+              match resolvePoly? T bundle env pty true fuel' with
+              | .ok r => some (aid, r)
+              | .error _ => none
+          if let some selfPolyTy := pointeeSelfTy? then
+            if !(resolvedAssoc.any (·.1 == 0)) then
+              if ((bundle.traits.find? (·.id == tid)).bind (·.langItem)) == some "DiscriminantKind" then
+                if let .ok discIt := resolveDiscriminantIntTy? T bundle env selfPolyTy fuel' then
+                  if Target.validSize T discIt.size then
+                    if let .ok r := scalarResolved? T (.Int discIt) then
+                      resolvedAssoc := (0, { r with nominalKey := .int discIt }) :: resolvedAssoc
+              else
+                match resolveMetaKind? T bundle env selfPolyTy fuel' with
+                | .ok mk =>
+                  let metaTy : Ty := match mk with
+                    | .None => unitTy
+                    | .ElementCount => .Int (IntType.usizeTy T)
+                    | .VTablePointer _ => .PatternedPrim (.Ptr (.Raw .None)) .PatternedPtrNonNull
+                  if let .ok r := scalarResolved? T metaTy then
+                    let nk := ptrMetadataNominalKey bundle mk (evalPolyNominalTyKey T bundle env selfPolyTy fuel')
+                    resolvedAssoc := (0, { r with nominalKey := nk }) :: resolvedAssoc
+                | .error _ => pure ()
+          let rParents : List (ResolvedTraitRef × TraitParentWitness) :=
+            match parents.mapM (resolveTraitRefWithParents? T bundle env · fuel') with
+            | .ok ps => ps
+            | .error _ => []
+          return (.Builtin tid resolvedAssoc isCopyClone, TraitParentWitness.ofBuiltin rParents)
+      | .ParentClause baseId cid _ _ _ =>
+        let (baseTr, baseW) ← resolveTraitRefWithParents? T bundle env baseId fuel'
+        match baseTr with
+        | .Impl implId implTys implConsts implTrs =>
+          let timpl ← findTraitImpl? bundle implId
+          let implTrParents := normTraitArgParents baseW.implArgsList
+          match timpl.impliedTraitRefs[cid]? with
+          | some parentId =>
+            resolveTraitRefWithParents? T bundle
+              { tyArgs := implTys, constArgs := implConsts, traitArgs := implTrs,
+                traitArgParents := implTrParents }
+              parentId fuel'
+          | none =>
+            throw s!"TraitImpl {timpl.name} missing implied_trait_ref {cid}"
+        | .Builtin _ _ _ =>
+          let fromParents? ← match ← getTraitRefDef? bundle baseId with
+            | .BuiltinOrAuto _ _ parents _ _ _ => pure parents[cid]?
+            | _ => pure none
+          match fromParents? with
+          | some parentId => resolveTraitRefWithParents? T bundle env parentId fuel'
+          | none =>
+            match baseW.builtinParentsList[cid]? with
+            | some pw => return pw
+            | none => return (← resolveTraitRef? T bundle env id fuel', .empty)
+        | _ =>
+          return (← resolveTraitRef? T bundle env id fuel', .empty)
+      | .ItemClause baseId assocId cid _ extraTys extraConsts extraTrs _ _ =>
+        let (baseTr, baseW) ← resolveTraitRefWithParents? T bundle env baseId fuel'
+        match baseTr with
+        | .Impl implId implTys implConsts implTrs =>
+          let timpl ← findTraitImpl? bundle implId
+          let mut rExtra : List ResolvedTy := []
+          for t in extraTys do
+            rExtra := rExtra ++ [← resolvePoly? T bundle env t true fuel']
+          let mut mExtraConsts : List Int := []
+          for c in extraConsts do
+            mExtraConsts := mExtraConsts ++ [← resolveConstInt? T bundle env c fuel']
+          let mut rExtraTrs : List ResolvedTraitRef := []
+          let mut rExtraParents : List TraitParentWitness := []
+          for tr in extraTrs do
+            let (rtr, rps) ← resolveTraitRefWithParents? T bundle env tr fuel'
+            rExtraTrs := rExtraTrs ++ [rtr]
+            rExtraParents := rExtraParents ++ [rps]
+          let implTrParents := normTraitArgParents baseW.implArgsList
+          match timpl.typeClauses.find? (fun p => p.1 == assocId) with
+          | some (_, clauses) =>
+            match clauses[cid]? with
+            | some clauseId =>
+              resolveTraitRefWithParents? T bundle
+                { tyArgs := implTys ++ rExtra, constArgs := implConsts ++ mExtraConsts,
+                  traitArgs := implTrs ++ rExtraTrs,
+                  traitArgParents := appendTraitArgParents implTrs.length implTrParents rExtraTrs.length rExtraParents }
+                clauseId fuel'
+            | none =>
+              throw s!"TraitImpl {timpl.name} assoc #{assocId} missing type_clause {cid}"
+          | none =>
+            throw s!"TraitImpl {timpl.name} missing type_clauses for assoc #{assocId}"
+        | _ =>
+          return (← resolveTraitRef? T bundle env id fuel', .empty)
+      | .TraitImpl implId _ tArgs cArgs trArgs =>
+        let mut rTys : List ResolvedTy := []
+        for t in tArgs do
+          rTys := rTys ++ [← resolvePoly? T bundle env t true fuel']
+        let mut mConsts : List Int := []
+        for c in cArgs do
+          mConsts := mConsts ++ [← resolveConstInt? T bundle env c fuel']
+        let mut mTrs : List ResolvedTraitRef := []
+        let mut mTrWitnesses : List TraitParentWitness := []
+        for tr in trArgs do
+          let (rtr, rw) ← resolveTraitRefWithParents? T bundle env tr fuel'
+          mTrs := mTrs ++ [rtr]
+          mTrWitnesses := mTrWitnesses ++ [rw]
+        return (.Impl implId rTys mConsts mTrs, TraitParentWitness.ofImpl mTrWitnesses)
+      | .Unsupported msg => throw s!"unsupported TraitRef: {msg}"
+      | _ =>
+        return (← resolveTraitRef? T bundle env id fuel', .empty)
+  termination_by structural fuel
+
   def resolvePolyTyAssocDestruct (T : Type) [Target T] (bundle : PolyBundle) (env : MonoEnv)
       (pty : PolyTyId) (rSelf? : Option ResolvedTy := none) (fuel : Nat := 32) : AssocDestructInfo :=
     match fuel with
@@ -1898,18 +3884,19 @@ mutual
           else .unknown
         | .error _ => .unknown
       | .ok (.TraitType ttTrId ttAid [] [] []) =>
-        match resolveTraitRef? T bundle env ttTrId fuel' with
-        | .ok (.Dyn dtid _ _ _ dDestructs dSuperPath dArgKeys dValKeys dNonSelfArgKey?) =>
+        match resolveTraitRefWithParents? T bundle env ttTrId fuel' with
+        | .ok (.Dyn dtid _ _ _ dDestructs dSuperPath dArgKeys dValKeys dNonSelfArgKey?, _) =>
           match lookupDynAssocDestructWithArgs? dDestructs dArgKeys dValKeys dtid ttAid dSuperPath dNonSelfArgKey? with
           | some info => info
           | none => .unknown
-        | .ok (.Impl implId implTys implConsts implTrs) =>
+        | .ok (.Impl implId implTys implConsts implTrs, ttW) =>
           match findTraitImpl? bundle implId with
           | .ok timpl =>
             match timpl.types.find? (fun p => p.1 == ttAid) with
             | some (_, assocPolyTy) =>
               resolvePolyTyAssocDestruct T bundle
-                { tyArgs := implTys, constArgs := implConsts, traitArgs := implTrs }
+                { tyArgs := implTys, constArgs := implConsts, traitArgs := implTrs,
+                  traitArgParents := normTraitArgParents ttW.implArgsList }
                 assocPolyTy none fuel'
             | none => .unknown
           | .error _ => .unknown
@@ -1971,9 +3958,15 @@ mutual
           for c in cArgs do
             mConsts := mConsts ++ [← resolveConstInt? T bundle env c fuel']
           let mut rTraits : List ResolvedTraitRef := []
+          let mut rTrParents : List TraitParentWitness := []
           for tr in trArgs do
-            rTraits := rTraits ++ [← resolveTraitRef? T bundle env tr fuel']
-          resolveMetaKind? T bundle { tyArgs := rTys, constArgs := mConsts, traitArgs := rTraits } inner fuel'
+            let (rtr, rps) ← resolveTraitRefWithParents? T bundle env tr fuel'
+            rTraits := rTraits ++ [rtr]
+            rTrParents := rTrParents ++ [rps]
+          resolveMetaKind? T bundle
+            { tyArgs := rTys, constArgs := mConsts, traitArgs := rTraits,
+              traitArgParents := normTraitArgParents rTrParents }
+            inner fuel'
       match ← getPolyTy? bundle id with
       | .Slice _ => return .ElementCount
       | .DynTrait tid _ _ _ _ => return .VTablePointer ⟨mkName tid⟩
@@ -1996,12 +3989,17 @@ mutual
           for c in extraConsts do
             mExtraConsts := mExtraConsts ++ [← resolveConstInt? T bundle env c fuel']
           let mut rExtraTrs : List ResolvedTraitRef := []
+          let mut rExtraParents : List TraitParentWitness := []
           for tr in extraTrs do
-            rExtraTrs := rExtraTrs ++ [← resolveTraitRef? T bundle env tr fuel']
+            let (rtr, rps) ← resolveTraitRefWithParents? T bundle env tr fuel'
+            rExtraTrs := rExtraTrs ++ [rtr]
+            rExtraParents := rExtraParents ++ [rps]
+          let implTrParents := extractDirectImplTrParents T bundle env trId implId implTrs fuel'
           let implEnv : MonoEnv := {
             tyArgs := implTys ++ rExtra
             constArgs := implConsts ++ mExtraConsts
             traitArgs := implTrs ++ rExtraTrs
+            traitArgParents := appendTraitArgParents implTrs.length implTrParents rExtraTrs.length rExtraParents
           }
           resolveMetaKind? T bundle implEnv assocPolyTy fuel'
         | .Builtin tid assocTypes _ =>
@@ -2208,13 +4206,22 @@ mutual
         for c in cArgs do
           mConsts := mConsts ++ [← resolveConstInt? T bundle env c fuel']
         let mut rTraits : List ResolvedTraitRef := []
+        let mut rTrParents : List TraitParentWitness := []
         for tr in trArgs do
-          rTraits := rTraits ++ [← resolveTraitRef? T bundle env tr fuel']
+          let (rtr, rps) ← resolveTraitRefWithParents? T bundle env tr fuel'
+          rTraits := rTraits ++ [rtr]
+          rTrParents := rTrParents ++ [rps]
+        let trArgParents := normTraitArgParents rTrParents
         match adt.kind with
         | .Alias inner =>
-          resolvePoly? T bundle { tyArgs := rTys, constArgs := mConsts, traitArgs := rTraits }
+          resolvePoly? T bundle
+            { tyArgs := rTys, constArgs := mConsts, traitArgs := rTraits, traitArgParents := trArgParents }
             inner allowPointeeOnly fuel' needSelfTrees needNicheTree
         | _ =>
+          if !adt.isPhantomPinned && !adt.isUnsafePinned &&
+              (adt.unpinRule == .Unknown || adt.unsafeUnpinRule == .Unknown ||
+               (!(adt.kind matches .Opaque | .Alias _) && adt.freezeRule == .Unknown)) then
+            throw s!"out-of-scope: complex-unpin-impl: Adt `{adt.name}` (#{declId}) has complex/region-constrained/specialized manual Unpin/UnsafeUnpin/Freeze impl"
           let mTys := rTys.map (·.ty)
           let mPts := rTys.map (·.pointee)
           let mPo := rTys.map (·.isPointeeOnly)
@@ -2230,7 +4237,11 @@ mutual
               throw s!"LayoutOracle entry for Adt {adt.name} (#{declId}) is pointee-only (cannot use by value)"
             match entry.pointeeInfo with
             | some pi =>
-              let subEnv : MonoEnv := { tyArgs := rTys, constArgs := mConsts, traitArgs := rTraits }
+              let effParents := if !trArgParents.isEmpty then trArgParents else entry.resolvedTraitArgWitnesses
+              let subEnv : MonoEnv := {
+                tyArgs := rTys, constArgs := mConsts, traitArgs := rTraits,
+                traitArgParents := effParents
+              }
               let poTree : PointeeOnlyTree ←
                 if !needSelfTrees then pure .plain
                 else if entry.pointeeOnly then pure .pointeeOnly
@@ -2278,8 +4289,10 @@ mutual
             | none =>
               throw s!"LayoutOracle missing pointee_info for Adt {adt.name} (#{declId})"
           | none =>
-            if adt.unpinRule == .Unknown || adt.unsafeUnpinRule == .Unknown then
-              throw s!"out-of-scope: complex-unpin-impl: Adt `{adt.name}` (#{declId}) has complex/region-constrained manual Unpin/UnsafeUnpin/Freeze impl"
+            if !adt.isPhantomPinned && !adt.isUnsafePinned &&
+                (adt.unpinRule == .Unknown || adt.unsafeUnpinRule == .Unknown ||
+                 (!(adt.kind matches .Opaque | .Alias _) && adt.freezeRule == .Unknown)) then
+              throw s!"out-of-scope: complex-unpin-impl: Adt `{adt.name}` (#{declId}) has complex/region-constrained/specialized manual Unpin/UnsafeUnpin/Freeze impl"
             for tr in rTraits do
               if let .UnsupportedDynAssocBound tid := tr then
                 throw s!"out-of-scope: dyn-assoc-trait-bound: Charon DynPredicate omits concrete TraitImpl witness for trait #{tid} on concrete associated type"
@@ -2287,12 +4300,16 @@ mutual
               | .Struct fs | .Union fs => fs
               | .Enum vs => vs.foldl (fun acc (_, _, fs) => acc ++ fs) []
               | .Opaque | .Alias _ => []
-            let fieldEnv : MonoEnv := { tyArgs := rTys, constArgs := mConsts, traitArgs := rTraits }
-            for fid in fieldIds do
-              if let .error err := resolvePoly? T bundle fieldEnv fid false fuel' false false then
-                if err.startsWith "out-of-scope: dyn-assoc-trait-bound:" ||
-                    err.startsWith "out-of-scope: custom-box-allocator:" then
-                  throw err
+            let fieldEnv : MonoEnv := {
+              tyArgs := rTys, constArgs := mConsts, traitArgs := rTraits,
+              traitArgParents := trArgParents
+            }
+            if fuel' >= 61 then
+              for fid in fieldIds do
+                if let .error err := resolvePoly? T bundle fieldEnv fid false fuel' false false then
+                  if err.startsWith "out-of-scope: dyn-assoc-trait-bound:" ||
+                      err.startsWith "out-of-scope: custom-box-allocator:" then
+                    throw err
             let cl : SyntacticTyClosure := .mk (env.tyArgs.map .resolved) (env.traitArgs.map .resolved) id
             if let some boxErr := findCustomBoxAllocInClosure bundle 24 cl then
               throw boxErr
@@ -2382,7 +4399,7 @@ mutual
           let pty := Ty.PatternedPrim r.ty pat
           return { r with
             ty := pty
-            pointee := { r.pointee with inhabited := r.pointee.inhabited && pty.isInhabited }
+            pointee := { r.pointee with inhabited := r.pointee.inhabited && patternedPrimStepInhabited r.ty pat }
             nominalKey := nomKey }
       | .TypeVar depth vid =>
         if depth != 0 then throw s!"unsupported non-zero DeBruijn depth {depth} for TypeVar"
@@ -2408,12 +4425,17 @@ mutual
           for c in extraConsts do
             mExtraConsts := mExtraConsts ++ [← resolveConstInt? T bundle env c fuel']
           let mut rExtraTrs : List ResolvedTraitRef := []
+          let mut rExtraParents : List TraitParentWitness := []
           for tr in extraTrs do
-            rExtraTrs := rExtraTrs ++ [← resolveTraitRef? T bundle env tr fuel']
+            let (rtr, rps) ← resolveTraitRefWithParents? T bundle env tr fuel'
+            rExtraTrs := rExtraTrs ++ [rtr]
+            rExtraParents := rExtraParents ++ [rps]
+          let implTrParents := extractDirectImplTrParents T bundle env trId implId implTrs fuel'
           let implEnv : MonoEnv := {
             tyArgs := implTys ++ rExtra
             constArgs := implConsts ++ mExtraConsts
             traitArgs := implTrs ++ rExtraTrs
+            traitArgParents := appendTraitArgParents implTrs.length implTrParents rExtraTrs.length rExtraParents
           }
           resolvePoly? T bundle implEnv assocPolyTy allowPointeeOnly fuel' needSelfTrees needNicheTree
         | .Builtin tid assocTypes _ =>
@@ -2443,6 +4465,17 @@ mutual
       | .Unsupported msg => throw s!"unsupported PolyTy: {msg}"
   termination_by structural fuel
 end
+
+def resolveTraitRefsWithParents? (T : Type) [Target T] (bundle : PolyBundle) (env : MonoEnv)
+    (ids : List TraitRefId) (fuel : Nat := 64) :
+    Except String (List ResolvedTraitRef × List TraitParentWitness) := do
+  let pairs ← ids.mapM (resolveTraitRefWithParents? T bundle env · fuel)
+  return (pairs.map Prod.fst, normTraitArgParents (pairs.map Prod.snd))
+
+def resolveBuiltinParentForSelf? (T : Type) [Target T] (bundle : PolyBundle)
+    (baseTid : Nat) (rSelf : ResolvedTy) (tid : Nat) (fuel : Nat := 64) :
+    Option ResolvedTraitRef :=
+  resolveBuiltinParentForTys? T bundle baseTid none tid [rSelf] [] none fuel
 
 def resolvePointee? (T : Type) [Target T] (bundle : PolyBundle) (env : MonoEnv)
     (id : PolyTyId) (fuel : Nat := 64) : Except String PointeeInfo :=
@@ -2566,8 +4599,11 @@ def resolveCalleeFull? (T : Type) [Target T] (bundle : PolyBundle) (env : MonoEn
   | .Fun fref =>
     let rTys ← fref.typeArgs.mapM (resolvePoly? T bundle env · true)
     let mConsts ← fref.constArgs.mapM (resolveConstInt? T bundle env)
-    let mTrs ← fref.traitRefs.mapM (resolveTraitRef? T bundle env)
-    return .mono { funId := fref.funId, env := { tyArgs := rTys, constArgs := mConsts, traitArgs := mTrs } }
+    let (mTrs, mTrParents) ← resolveTraitRefsWithParents? T bundle env fref.traitRefs
+    return .mono {
+      funId := fref.funId
+      env := { tyArgs := rTys, constArgs := mConsts, traitArgs := mTrs, traitArgParents := mTrParents }
+    }
   | .Trait traitRef methodId mTysPoly mConstsPoly mTrsPoly selfTy? =>
     let resolvedRef ← resolveTraitRef? T bundle env traitRef
     match resolvedRef with
@@ -2582,18 +4618,20 @@ def resolveCalleeFull? (T : Type) [Target T] (bundle : PolyBundle) (env : MonoEn
         | throw s!"TraitImpl {timpl.name} missing method {methodId}"
       let rCallTys ← mTysPoly.mapM (resolvePoly? T bundle env · true)
       let mCallConsts ← mConstsPoly.mapM (resolveConstInt? T bundle env)
-      let mCallTrs ← mTrsPoly.mapM (resolveTraitRef? T bundle env)
+      let (mCallTrs, mCallTrParents) ← resolveTraitRefsWithParents? T bundle env mTrsPoly
+      let implTrParents := extractDirectImplTrParents T bundle env traitRef implId implTrs 64
       let combinedEnv : MonoEnv := {
         tyArgs := implTys ++ rCallTys
         constArgs := implConsts ++ mCallConsts
         traitArgs := implTrs ++ mCallTrs
+        traitArgParents := appendTraitArgParents implTrs.length implTrParents mCallTrs.length mCallTrParents
       }
       let fTys ← methodFun.typeArgs.mapM (resolvePoly? T bundle combinedEnv · true)
       let fConsts ← methodFun.constArgs.mapM (resolveConstInt? T bundle combinedEnv)
-      let fTrs ← methodFun.traitRefs.mapM (resolveTraitRef? T bundle combinedEnv)
+      let (fTrs, fTrParents) ← resolveTraitRefsWithParents? T bundle combinedEnv methodFun.traitRefs
       return .mono {
         funId := methodFun.funId
-        env := { tyArgs := fTys, constArgs := fConsts, traitArgs := fTrs }
+        env := { tyArgs := fTys, constArgs := fConsts, traitArgs := fTrs, traitArgParents := fTrParents }
       }
     | .Dyn tid dynTys dynConsts dynAssocs dynAssocDestructs dynSuperPath dynAssocArgKeys dynAssocValKeys dynNonSelfArgKey? =>
       let rCallTys ← mTysPoly.mapM (resolvePoly? T bundle env · true)
@@ -2634,11 +4672,17 @@ def resolveCalleeFull? (T : Type) [Target T] (bundle : PolyBundle) (env : MonoEn
         | throw s!"TraitImpl `{timpl.name}` (#{implId}) missing associated const {cid}"
       let some g := bundle.globals.find? (·.id == gref.declId)
         | throw s!"missing TraitConst global {gref.declId}"
-      let implEnv : MonoEnv := { tyArgs := implTys, constArgs := implConsts, traitArgs := implTrs }
+      let implTrParents := extractDirectImplTrParents T bundle env trId implId implTrs 64
+      let implEnv : MonoEnv := {
+        tyArgs := implTys, constArgs := implConsts, traitArgs := implTrs,
+        traitArgParents := implTrParents
+      }
       let gTys ← gref.typeArgs.mapM (resolvePoly? T bundle implEnv · true)
       let gConsts ← gref.constArgs.mapM (resolveConstInt? T bundle implEnv)
-      let gTrs ← gref.traitRefs.mapM (resolveTraitRef? T bundle implEnv)
-      let gEnv : MonoEnv := { tyArgs := gTys, constArgs := gConsts, traitArgs := gTrs }
+      let (gTrs, gTrParents) ← resolveTraitRefsWithParents? T bundle implEnv gref.traitRefs
+      let gEnv : MonoEnv := {
+        tyArgs := gTys, constArgs := gConsts, traitArgs := gTrs, traitArgParents := gTrParents
+      }
       match g.initFun? with
       | some initFid =>
         let initEnv ←
@@ -2647,8 +4691,8 @@ def resolveCalleeFull? (T : Type) [Target T] (bundle : PolyBundle) (env : MonoEn
           else
             let iTys ← g.initTypeArgs.mapM (resolvePoly? T bundle gEnv · true)
             let iConsts ← g.initConstArgs.mapM (resolveConstInt? T bundle gEnv)
-            let iTrs ← g.initTraitRefs.mapM (resolveTraitRef? T bundle gEnv)
-            pure { tyArgs := iTys, constArgs := iConsts, traitArgs := iTrs }
+            let (iTrs, iTrParents) ← resolveTraitRefsWithParents? T bundle gEnv g.initTraitRefs
+            pure { tyArgs := iTys, constArgs := iConsts, traitArgs := iTrs, traitArgParents := iTrParents }
         return .mono { funId := initFid, env := initEnv }
       | none =>
         if g.bytes.isSome then
@@ -2682,8 +4726,11 @@ def resolveCalleeTarget? (T : Type) [Target T] (bundle : PolyBundle) (env : Mono
       let emptyEnv : MonoEnv := { tyArgs := [], constArgs := [], traitArgs := [] }
       let iTys ← g.initTypeArgs.mapM (resolvePoly? T bundle emptyEnv · true)
       let iConsts ← g.initConstArgs.mapM (resolveConstInt? T bundle emptyEnv)
-      let iTrs ← g.initTraitRefs.mapM (resolveTraitRef? T bundle emptyEnv)
-      return some { funId := initFid, env := { tyArgs := iTys, constArgs := iConsts, traitArgs := iTrs } }
+      let (iTrs, iTrParents) ← resolveTraitRefsWithParents? T bundle emptyEnv g.initTraitRefs
+      return some {
+        funId := initFid
+        env := { tyArgs := iTys, constArgs := iConsts, traitArgs := iTrs, traitArgParents := iTrParents }
+      }
     | none => return none
   | .noopDestruct | .dynDispatch .. | .builtinCopyClone .. | .staticGlobalGetter .. => return none
 
@@ -2731,96 +4778,112 @@ private def resolveDestructFunAsRef? (T : Type) [Target T] (bundle : PolyBundle)
   let fTrs ← fref.traitRefs.mapM (resolveTraitRef? T bundle env)
   return some (.Impl timpl.id fTys fConsts fTrs)
 
-partial def destructRefNeedsDrop? (T : Type) [Target T] (bundle : PolyBundle)
-    (dRef : ResolvedTraitRef) (fuel : Nat := 32) : Except String Bool := do
-  if fuel == 0 then
+def destructRefNeedsDrop? (T : Type) [Target T] (bundle : PolyBundle)
+    (dRef : ResolvedTraitRef) (fuel : Nat := 32) : Except String Bool :=
+  match fuel with
+  | 0 =>
     throw "out-of-scope: unmodelled-intrinsic: core::mem::needs_drop fuel exhausted"
-  match dRef with
-  | .NoopDestruct => return false
-  | .UnknownDestruct =>
-    throw "out-of-scope: unmodelled-intrinsic: core::mem::needs_drop on unknown Destruct ref for dyn associated type"
-  | .UnsupportedDynAssocBound tid =>
-    throw s!"out-of-scope: dyn-assoc-trait-bound: Charon DynPredicate omits concrete TraitImpl witness for trait #{tid} on concrete associated type"
-  | .Dyn _ _ _ _ _ _ _ _ _ => return true
-  | .Builtin tid _ _ =>
-    throw s!"out-of-scope: unmodelled-intrinsic: core::mem::needs_drop on untracked Destruct ref (trait #{tid})"
-  | .Impl implId implTys implConsts implTrs =>
-    let timpl ← findTraitImpl? bundle implId
-    let implEnv : MonoEnv := { tyArgs := implTys, constArgs := implConsts, traitArgs := implTrs }
-    let destructClauses := implTrs.filter fun tr =>
-      match tr with
-      | .NoopDestruct | .UnknownDestruct => true
-      | _ => traitRefDeclId? bundle tr == some timpl.traitId
-    let checkClausesAny (clauses : List ResolvedTraitRef) : Except String Bool := do
-      for c in clauses do
-        if ← destructRefNeedsDrop? T bundle c (fuel - 1) then
-          return true
-      return false
-    -- Check Array/Slice first so zero-length arrays (`[Box<u32>; 0]`) always return `false`.
-    if let some selfPolyId := timpl.implTypeArgs[0]? then
-      match ← getPolyTy? bundle selfPolyId with
-      | .Array _ countPoly =>
-        let n ← resolveConstInt? T bundle implEnv countPoly
-        if n == 0 then return false
-        if destructClauses.isEmpty then
-          throw s!"out-of-scope: unmodelled-intrinsic: needs_drop array impl `{timpl.name}` missing Destruct clause"
-        return (← checkClausesAny destructClauses)
-      | .Slice _ =>
-        if destructClauses.isEmpty then
-          throw s!"out-of-scope: unmodelled-intrinsic: needs_drop slice impl `{timpl.name}` missing Destruct clause"
-        return (← checkClausesAny destructClauses)
-      | _ => pure ()
-    match timpl.methods.head? with
-    | some (_, methodFun) =>
-      match findFun? bundle methodFun.funId with
-      | .ok dropFun =>
-        if dropFun.specialOp?.isSome then
-          return true
-        let fTys ← methodFun.typeArgs.mapM (resolvePoly? T bundle implEnv · true)
-        let fConsts ← methodFun.constArgs.mapM (resolveConstInt? T bundle implEnv)
-        let fTrs ← methodFun.traitRefs.mapM (resolveTraitRef? T bundle implEnv)
-        let fEnv : MonoEnv := { tyArgs := fTys, constArgs := fConsts, traitArgs := fTrs }
-        let mut subDestructs : List ResolvedTraitRef := []
-        for (_, blk) in dropFun.blocks do
-          match blk.terminator with
-          | .Call callee _ _ _ _ _ | .Drop _ _ callee _ _ _ _ _ =>
-            match callee with
-            | .Trait trId _ _ _ _ _ =>
-              let subRef ← resolveTraitRef? T bundle fEnv trId
-              let isSubDestruct := match subRef with
-                | .NoopDestruct | .UnknownDestruct => true
-                | _ =>
-                  match traitRefDeclId? bundle subRef with
-                  | some stid => stid == timpl.traitId || isDestructTraitDecl bundle stid
-                  | none => false
-              if isSubDestruct then
-                subDestructs := subDestructs ++ [subRef]
-              else
-                return true
-            | .Fun fref =>
-              match ← resolveDestructFunAsRef? T bundle fEnv fref with
-              | some subRef => subDestructs := subDestructs ++ [subRef]
-              | none => return true
-            | _ => return true
-          | .CallIndirect .. | .Intrinsic .. | .StartUnwind .. => return true
-          | _ => pure ()
-        for subRef in subDestructs do
-          if ← destructRefNeedsDrop? T bundle subRef (fuel - 1) then
+  | fuel' + 1 => do
+    match dRef with
+    | .NoopDestruct => return false
+    | .UnknownDestruct =>
+      throw "out-of-scope: unmodelled-intrinsic: core::mem::needs_drop on unknown Destruct ref for dyn associated type"
+    | .UnsupportedDynAssocBound tid =>
+      throw s!"out-of-scope: dyn-assoc-trait-bound: Charon DynPredicate omits concrete TraitImpl witness for trait #{tid} on concrete associated type"
+    | .Dyn _ _ _ _ _ _ _ _ _ => return true
+    | .Builtin tid _ _ =>
+      throw s!"out-of-scope: unmodelled-intrinsic: core::mem::needs_drop on untracked Destruct ref (trait #{tid})"
+    | .Impl implId implTys implConsts implTrs =>
+      let timpl ← findTraitImpl? bundle implId
+      let implEnv : MonoEnv := { tyArgs := implTys, constArgs := implConsts, traitArgs := implTrs }
+      let destructClauses := implTrs.filter fun tr =>
+        match tr with
+        | .NoopDestruct | .UnknownDestruct => true
+        | _ => traitRefDeclId? bundle tr == some timpl.traitId
+      -- Check Array/Slice first so zero-length arrays (`[Box<u32>; 0]`) always return `false`.
+      if let some selfPolyId := timpl.implTypeArgs[0]? then
+        match ← getPolyTy? bundle (unwrapPolyAlias0 bundle selfPolyId) with
+        | .Array _ countPoly =>
+          let n ← resolveConstInt? T bundle implEnv countPoly
+          if n == 0 then return false
+          if destructClauses.isEmpty then
+            throw s!"out-of-scope: unmodelled-intrinsic: needs_drop array impl `{timpl.name}` missing Destruct clause"
+          for c in destructClauses do
+            if ← destructRefNeedsDrop? T bundle c fuel' then
+              return true
+          return false
+        | .Slice _ =>
+          if destructClauses.isEmpty then
+            throw s!"out-of-scope: unmodelled-intrinsic: needs_drop slice impl `{timpl.name}` missing Destruct clause"
+          for c in destructClauses do
+            if ← destructRefNeedsDrop? T bundle c fuel' then
+              return true
+          return false
+        | .Adt declId _ _ _ =>
+          let adt ← findAdt? bundle declId
+          -- In `rustc`'s `NeedsDropTypes`, every `ty::Coroutine` unconditionally has `needs_drop == true`,
+          -- and a 0-variant enum with a `Destruct` `.Impl` (`impl Drop`) has `needs_drop == true` even
+          -- though `build_drop_shim` short-circuits to `Unreachable` without calling `Drop::drop` (`R41D-C1`).
+          if adt.isCoroutine || adt.kind == .Enum [] then
             return true
-        return false
-      | .error _ =>
-        -- Bodyless Tuple drop glue in Charon (`translate_drops.rs`): verify every field's `Destruct` clause.
-        if let some selfPolyId := timpl.implTypeArgs[0]? then
-          if let .ok (.Adt declId _ _ _) := getPolyTy? bundle selfPolyId then
-            if let .ok adt := findAdt? bundle declId then
-              let isParamTuple := match adt.kind with
-                | .Struct fs => fs.length == adt.numTypeVars
-                | _ => false
-              if adt.isTuple && isParamTuple && adt.numTypeVars == timpl.numTypeVars && destructClauses.length == timpl.numTypeVars then
-                return (← checkClausesAny destructClauses)
-        throw s!"out-of-scope: unmodelled-intrinsic: needs_drop missing drop_glue body for `{timpl.name}`"
-    | none =>
-      throw s!"out-of-scope: unmodelled-intrinsic: needs_drop Destruct impl `{timpl.name}` has no drop_glue method"
+        | _ => pure ()
+      match timpl.methods.head? with
+      | some (_, methodFun) =>
+        match findFun? bundle methodFun.funId with
+        | .ok dropFun =>
+          if dropFun.specialOp?.isSome then
+            return true
+          let fTys ← methodFun.typeArgs.mapM (resolvePoly? T bundle implEnv · true)
+          let fConsts ← methodFun.constArgs.mapM (resolveConstInt? T bundle implEnv)
+          let (fTrs, fTrParents) ← resolveTraitRefsWithParents? T bundle implEnv methodFun.traitRefs
+          let fEnv : MonoEnv := {
+            tyArgs := fTys, constArgs := fConsts, traitArgs := fTrs, traitArgParents := fTrParents
+          }
+          let mut subDestructs : List ResolvedTraitRef := []
+          for (_, blk) in dropFun.blocks do
+            match blk.terminator with
+            | .Call callee _ _ _ _ _ | .Drop _ _ callee _ _ _ _ _ =>
+              match callee with
+              | .Trait trId _ _ _ _ _ =>
+                let subRef ← resolveTraitRef? T bundle fEnv trId
+                let isSubDestruct := match subRef with
+                  | .NoopDestruct | .UnknownDestruct => true
+                  | _ =>
+                    match traitRefDeclId? bundle subRef with
+                    | some stid => stid == timpl.traitId || isDestructTraitDecl bundle stid
+                    | none => false
+                if isSubDestruct then
+                  subDestructs := subDestructs ++ [subRef]
+                else
+                  return true
+              | .Fun fref =>
+                match ← resolveDestructFunAsRef? T bundle fEnv fref with
+                | some subRef => subDestructs := subDestructs ++ [subRef]
+                | none => return true
+              | _ => return true
+            | .CallIndirect .. | .Intrinsic .. | .StartUnwind .. => return true
+            | _ => pure ()
+          for subRef in subDestructs do
+            if ← destructRefNeedsDrop? T bundle subRef fuel' then
+              return true
+          return false
+        | .error _ =>
+          -- Bodyless Tuple drop glue in Charon (`translate_drops.rs`): verify every field's `Destruct` clause.
+          if let some selfPolyId := timpl.implTypeArgs[0]? then
+            if let .ok (.Adt declId _ _ _) := getPolyTy? bundle selfPolyId then
+              if let .ok adt := findAdt? bundle declId then
+                let isParamTuple := match adt.kind with
+                  | .Struct fs => fs.length == adt.numTypeVars
+                  | _ => false
+                if adt.isTuple && isParamTuple && adt.numTypeVars == timpl.numTypeVars && destructClauses.length == timpl.numTypeVars then
+                  for c in destructClauses do
+                    if ← destructRefNeedsDrop? T bundle c fuel' then
+                      return true
+                  return false
+          throw s!"out-of-scope: unmodelled-intrinsic: needs_drop missing drop_glue body for `{timpl.name}`"
+      | none =>
+        throw s!"out-of-scope: unmodelled-intrinsic: needs_drop Destruct impl `{timpl.name}` has no drop_glue method"
+termination_by structural fuel
 
 def dropCalleeNeedsDrop? (T : Type) [Target T] (bundle : PolyBundle) (env : MonoEnv)
     (callee : PolyCallee) (resolvedCallee : ResolvedCallee) : Except String Bool := do
@@ -2906,23 +4969,32 @@ private def upcastPtrType? (targetTn : TraitName) : PtrType → Option PtrType
   | .Raw (.VTablePointer _) => some (.Raw (.VTablePointer targetTn))
   | _ => none
 
-/-- Locate a unique leaf wide pointer carrying `expectedMk` inside `ty` (directly or nested inside
-    sized `Ty.Tuple` smart-pointer wrappers like `Pin<&mut T>`, `Pin<Box<T>>`, `Rc<T>`, `Arc<T>`,
-    or custom `DispatchFromDyn` structs, `R11-M3`). -/
-partial def findMonoDynLeafPath? (expectedMk : PointerMetaKind) (ty : Ty) :
-    Option (List Nat × Ty) :=
-  match ty with
-  | .Ptr pt =>
-    if pt.metaKind == expectedMk then some ([], ty) else none
-  | .PatternedPrim (.Ptr pt) _ =>
-    if pt.metaKind == expectedMk then some ([], ty) else none
-  | .Tuple fields _ none =>
-    let hits := fields.zipIdx.filterMap fun ((_, fty), idx) =>
-      (findMonoDynLeafPath? expectedMk fty).map fun (rest, leafTy) => (idx :: rest, leafTy)
-    match hits with
-    | [only] => some only
+mutual
+  private def findMonoDynLeafPathsInFields (expectedMk : PointerMetaKind) (idx : Nat) :
+      List (Offset × Ty) → List (List Nat × Ty)
+    | [] => []
+    | (_, fty) :: rest =>
+      let tail := findMonoDynLeafPathsInFields expectedMk (idx + 1) rest
+      match findMonoDynLeafPath? expectedMk fty with
+      | some (subPath, leafTy) => (idx :: subPath, leafTy) :: tail
+      | none => tail
+
+  /-- Locate a unique leaf wide pointer carrying `expectedMk` inside `ty` (directly or nested inside
+      sized `Ty.Tuple` smart-pointer wrappers like `Pin<&mut T>`, `Pin<Box<T>>`, `Rc<T>`, `Arc<T>`,
+      or custom `DispatchFromDyn` structs, `R11-M3`). -/
+  def findMonoDynLeafPath? (expectedMk : PointerMetaKind) (ty : Ty) :
+      Option (List Nat × Ty) :=
+    match ty with
+    | .Ptr pt =>
+      if pt.metaKind == expectedMk then some ([], ty) else none
+    | .PatternedPrim (.Ptr pt) _ =>
+      if pt.metaKind == expectedMk then some ([], ty) else none
+    | .Tuple fields _ none =>
+      match findMonoDynLeafPathsInFields expectedMk 0 fields with
+      | [only] => some only
+      | _ => none
     | _ => none
-  | _ => none
+end
 
 def upcastLeafDynTy? (targetTn : TraitName) : Ty → Option Ty
   | .Ptr pt => (upcastPtrType? targetTn pt).map Ty.Ptr
@@ -3236,6 +5308,17 @@ private def monoPlaceRootLocal? : PolyPlaceExpr → Option Nat
   | .Field base _ | .Index base _ | .Downcast base _ _ => monoPlaceRootLocal? base
   | .Deref _ _ | .Global _ _ _ => none
 
+private def derefOperandLocal? : PolyValueExpr → Option Nat
+  | .Load (.Local id) => some id
+  | .UnOp (.Cast _) inner => derefOperandLocal? inner
+  | _ => none
+
+/-- If `p` is a 1-deref projection of a pointer local `(*ptrLoc).field...`, return `some ptrLoc`. -/
+private def monoPlaceDerefRootLocal? : PolyPlaceExpr → Option Nat
+  | .Deref v _ => derefOperandLocal? v
+  | .Field base _ | .Index base _ | .Downcast base _ _ => monoPlaceDerefRootLocal? base
+  | .Local _ | .Global _ _ _ => none
+
 mutual
   private def polyPlaceMentionsAny (tainted : Std.HashSet Nat) : PolyPlaceExpr → Bool
     | .Local id => tainted.contains id
@@ -3270,132 +5353,420 @@ private def sortNatsAsc (xs : List Nat) : List Nat :=
       | y :: ys => if x < y then x :: y :: ys else if x == y then y :: ys else y :: ins ys
     ins acc) []
 
-/-- 2-level interprocedural parameter summary:
+mutual
+  private def polyPlaceLocalIds : PolyPlaceExpr → List Nat
+    | .Local id => [id]
+    | .Global _ _ _ => []
+    | .Deref v _ => polyValueLocalIds v
+    | .Field b _ | .Downcast b _ _ => polyPlaceLocalIds b
+    | .Index b i => listUnionNat (polyPlaceLocalIds b) (polyValueLocalIds i)
+
+  private def polyValueListLocalIds : List PolyValueExpr → List Nat
+    | [] => []
+    | v :: rest => listUnionNat (polyValueLocalIds v) (polyValueListLocalIds rest)
+
+  private def polyValueLocalIds : PolyValueExpr → List Nat
+    | .Constant _ _ | .SizeOf _ | .AlignOf _ => []
+    | .Tuple es _ => polyValueListLocalIds es
+    | .Repeat v _ _ | .Union _ v _ | .Variant _ _ v _ | .UnOp _ v => polyValueLocalIds v
+    | .GetDiscriminant p _ | .Load p | .AddrOf p _ => polyPlaceLocalIds p
+    | .BinOp _ l r => listUnionNat (polyValueLocalIds l) (polyValueLocalIds r)
+end
+
+private def polyArgLocalIds : PolyArgumentExpr → List Nat
+  | .ByValue v => polyValueLocalIds v
+  | .InPlace p => polyPlaceLocalIds p
+
+/-- Pure intra-procedural local out-pointer target map for `noRetagLocals` propagation (`R41D`, `C3-M1`):
+    maps each pointer local `ptrLoc` (`_tmp = &mut s`, reborrow `&mut *ptrLoc`, or copy/cast) to
+    candidate stack locals `s` whose contents may be written through `*ptrLoc`. -/
+private def computeLocalOutPtrTargets (pfun : PolyFunction) : Std.HashMap Nat (List Nat) := Id.run do
+  let mut targets : Std.HashMap Nat (List Nat) := {}
+  let addTargets (m : Std.HashMap Nat (List Nat)) (dst : Nat) (ts : List Nat) :
+      Std.HashMap Nat (List Nat) :=
+    if ts.isEmpty then m else m.insert dst (listUnionNat (m.getD dst []) ts)
+  let rec rhsTargets (m : Std.HashMap Nat (List Nat)) : PolyValueExpr → List Nat
+    | .AddrOf p _ =>
+      match monoPlaceRootLocal? p with
+      | some rootLoc => [rootLoc]
+      | none =>
+        match monoPlaceDerefRootLocal? p with
+        | some basePtr => m.getD basePtr []
+        | none => []
+    | .Load (.Local src) => m.getD src []
+    | .UnOp _ inner => rhsTargets m inner
+    | _ => []
+  let maxIter := pfun.locals.length + 4
+  for _ in [0:maxIter] do
+    let prevSum := targets.fold (fun acc _ ts => acc + ts.length) 0
+    for (_, blk) in pfun.blocks do
+      for s in blk.statements do
+        if let .Assign (.Local dst) src := s then
+          targets := addTargets targets dst (rhsTargets targets src)
+    let curSum := targets.fold (fun acc _ ts => acc + ts.length) 0
+    if curSum == prevSum then break
+  return targets
+
+/-- Monotone points-to summary for a local pointer variable inside `analyzeStaticDepGraph?`:
+    `locs` = stack locals in the current function, `params` = parameter indices `0 .. args.length - 1`
+    whose pointees `*param_k` are aliased, `unknown = true` if the pointer may alias anything else
+    (globals, heap, call return values, aggregate-escaped pointers), in which case writes fail closed. -/
+private structure LocalPtsSet where
+  locs : List Nat := []
+  params : List Nat := []
+  unknown : Bool := false
+  deriving BEq, Inhabited
+
+private def LocalPtsSet.union (a b : LocalPtsSet) : LocalPtsSet :=
+  { locs := sortNatsAsc (listUnionNat a.locs b.locs)
+    params := sortNatsAsc (listUnionNat a.params b.params)
+    unknown := a.unknown || b.unknown }
+
+private def evalValuePts (pts : Std.HashMap Nat LocalPtsSet) : PolyValueExpr → LocalPtsSet
+  | .AddrOf p _ =>
+    match monoPlaceRootLocal? p with
+    | some dloc => { locs := [dloc] }
+    | none =>
+      match monoPlaceDerefRootLocal? p with
+      | some basePtr => pts.getD basePtr { unknown := true }
+      | none => { unknown := true }
+  | .Load (.Local src) => pts.getD src { unknown := true }
+  | .UnOp (.Cast _) inner => evalValuePts pts inner
+  | _ => { unknown := true }
+
+private def evalArgPts (pts : Std.HashMap Nat LocalPtsSet) : PolyArgumentExpr → LocalPtsSet
+  | .ByValue v => evalValuePts pts v
+  | .InPlace p => evalValuePts pts (.Load p)
+
+mutual
+  private def collectPlaceEscapedAddrLocs : PolyPlaceExpr → List Nat
+    | .Local _ | .Global _ _ _ => []
+    | .Deref v _ => collectNestedEscapedAddrLocs v
+    | .Field b _ | .Downcast b _ _ => collectPlaceEscapedAddrLocs b
+    | .Index b i => listUnionNat (collectPlaceEscapedAddrLocs b) (collectNestedEscapedAddrLocs i)
+
+  private def collectValueListEscapedAddrLocs : List PolyValueExpr → List Nat
+    | [] => []
+    | v :: rest => listUnionNat (collectNestedEscapedAddrLocs v) (collectValueListEscapedAddrLocs rest)
+
+  /-- Collect stack locals whose `&loc` appears nested inside aggregates / binary ops rather than as
+      a top-level scalar pointer value, poisoning them as `.unknown` for out-pointer tracking. -/
+  private def collectNestedEscapedAddrLocs : PolyValueExpr → List Nat
+    | .Constant _ _ | .SizeOf _ | .AlignOf _ => []
+    | .AddrOf p _ =>
+      let sub := collectPlaceEscapedAddrLocs p
+      match monoPlaceRootLocal? p with
+      | some dloc => listUnionNat [dloc] sub
+      | none => sub
+    | .Tuple es _ => collectValueListEscapedAddrLocs es
+    | .Repeat v _ _ | .Union _ v _ | .Variant _ _ v _ | .UnOp _ v => collectNestedEscapedAddrLocs v
+    | .GetDiscriminant p _ | .Load p => collectPlaceEscapedAddrLocs p
+    | .BinOp _ l r => listUnionNat (collectNestedEscapedAddrLocs l) (collectNestedEscapedAddrLocs r)
+end
+
+private def collectTopValueEscapedAddrLocs : PolyValueExpr → List Nat
+  | .AddrOf p _ => collectPlaceEscapedAddrLocs p
+  | .UnOp (.Cast _) inner => collectTopValueEscapedAddrLocs inner
+  | other => collectNestedEscapedAddrLocs other
+
+private def computeFnLocalPts (pf : PolyFunction) : Std.HashMap Nat LocalPtsSet := Id.run do
+  let mut pts : Std.HashMap Nat LocalPtsSet := {}
+  for (argLoc, idx) in pf.args.zipIdx do
+    pts := pts.insert argLoc { params := [idx] }
+  let poisonLoc (m : Std.HashMap Nat LocalPtsSet) (l : Nat) : Std.HashMap Nat LocalPtsSet :=
+    m.insert l ((m.getD l {}).union { unknown := true })
+  let mut addrTaken : List Nat := []
+  for (_, blk) in pf.blocks do
+    for st in blk.statements do
+      match st with
+      | .Assign _ src =>
+        for el in collectTopValueEscapedAddrLocs src do
+          pts := poisonLoc pts el
+        if let .AddrOf p _ := src then
+          if let some dloc := monoPlaceRootLocal? p then
+            addrTaken := listUnionNat addrTaken [dloc]
+      | _ => pure ()
+    match blk.terminator with
+    | .Call _ _ args _ _ _ | .CallIndirect _ _ args _ _ _ =>
+      for a in args do
+        match a with
+        | .ByValue v =>
+          for el in collectTopValueEscapedAddrLocs v do
+            pts := poisonLoc pts el
+          if let .AddrOf p _ := v then
+            if let some dloc := monoPlaceRootLocal? p then
+              addrTaken := listUnionNat addrTaken [dloc]
+        | .InPlace p =>
+          for el in collectPlaceEscapedAddrLocs p do
+            pts := poisonLoc pts el
+          if let some dloc := monoPlaceRootLocal? p then
+            addrTaken := listUnionNat addrTaken [dloc]
+    | .Intrinsic _ args _ _ =>
+      for v in args do
+        for el in collectNestedEscapedAddrLocs v do
+          pts := poisonLoc pts el
+    | .Switch v _ _ | .StartUnwind v _ =>
+      for el in collectNestedEscapedAddrLocs v do
+        pts := poisonLoc pts el
+    | _ => pure ()
+  let maxIter := 2 * (pf.locals.length + pf.args.length) + 6
+  let mut conv := false
+  for _ in [0:maxIter] do
+    let prev := pts
+    for (_, blk) in pf.blocks do
+      for st in blk.statements do
+        match st with
+        | .Assign dest src =>
+          match dest with
+          | .Local l =>
+            let sp := evalValuePts pts src
+            pts := pts.insert l ((pts.getD l {}).union sp)
+          | _ =>
+            match monoPlaceRootLocal? dest with
+            | some l => pts := poisonLoc pts l
+            | none =>
+              match monoPlaceDerefRootLocal? dest with
+              | some ptrLoc =>
+                let p := pts.getD ptrLoc { unknown := true }
+                if p.unknown then
+                  for al in addrTaken do pts := poisonLoc pts al
+                else
+                  for tl in p.locs do pts := poisonLoc pts tl
+              | none =>
+                for al in addrTaken do pts := poisonLoc pts al
+        | _ => pure ()
+      match blk.terminator with
+      | .Call _ _ args ret _ _ | .CallIndirect _ _ args ret _ _ =>
+        match monoPlaceRootLocal? ret with
+        | some rloc => pts := poisonLoc pts rloc
+        | none =>
+          for al in addrTaken do pts := poisonLoc pts al
+        for a in args do
+          let ap := evalArgPts pts a
+          for tl in ap.locs do pts := poisonLoc pts tl
+      | .Intrinsic _ _ ret _ =>
+        match monoPlaceRootLocal? ret with
+        | some rloc => pts := poisonLoc pts rloc
+        | none =>
+          for al in addrTaken do pts := poisonLoc pts al
+      | .Drop place _ _ _ _ _ packedSub? _ =>
+        if let some l := monoPlaceRootLocal? place then pts := poisonLoc pts l
+        if let some (subBase, _, _) := packedSub? then
+          if let some l := monoPlaceRootLocal? subBase then pts := poisonLoc pts l
+      | _ => pure ()
+    let same :=
+      pts.size == prev.size &&
+      pts.fold (fun ok k v => ok && prev.get? k == some v) true
+    if same then
+      conv := true
+      break
+  if !conv then return {}
+  return pts
+
+/-- 2-level interprocedural parameter summary (`R8-H2`, `C3-M1`):
     - `d1`: function may directly dereference arg (1 hop, reading `*arg`).
     - `dDeep`: function may dereference a value loaded through `arg` (≥2 hops, e.g. `arg.next.val`).
     - `retDir`: `arg` (or an address-only projection of `arg`) may flow directly to return local.
-    - `retLoad`: a value loaded through ≥1 deref of `arg` may flow to return local. -/
+    - `retLoad`: a value loaded through ≥1 deref of `arg` may flow to return local.
+    - `outDir`: parameter indices `k` into whose `*arg_k` this `arg` may be stored without deref.
+    - `outLoad`: parameter indices `k` into whose `*arg_k` a value loaded through `arg` may be stored. -/
 private structure ArgDerefSummary where
   d1 : Bool := false
   dDeep : Bool := false
   retDir : Bool := false
   retLoad : Bool := false
+  outDir : List Nat := []
+  outLoad : List Nat := []
   deriving BEq, Inhabited
 
-/-- Result of evaluating a place/value under 2-level taint sets `(t0, t1)`:
-    `(has0, has1, d1, dDeep)`. -/
+/-- Result of evaluating a place/value under taint sets `(t0, t1, tInd)` (`C3-M1`):
+    - `has0`: carries `arg` directly (depth 1).
+    - `has1`: carries a value loaded by dereferencing `arg` (≥1 deref).
+    - `hasInd`: carries the address of a stack local that holds `arg` (`&r`, depth 2). -/
 private structure TaintEval2 where
   has0 : Bool := false
   has1 : Bool := false
+  hasInd : Bool := false
   d1 : Bool := false
   dDeep : Bool := false
 
 private def TaintEval2.or (a b : TaintEval2) : TaintEval2 :=
   { has0 := a.has0 || b.has0
     has1 := a.has1 || b.has1
+    hasInd := a.hasInd || b.hasInd
     d1 := a.d1 || b.d1
     dDeep := a.dDeep || b.dDeep }
 
 mutual
-  private def evalPlaceTaint2 (t0 t1 : Std.HashSet Nat) : PolyPlaceExpr → TaintEval2
-    | .Local id => { has0 := t0.contains id, has1 := t1.contains id }
+  private def evalPlaceTaint2 (pts : Std.HashMap Nat LocalPtsSet)
+      (t0 t1 tInd pOut0 pOut1 : Std.HashSet Nat) : PolyPlaceExpr → TaintEval2
+    | .Local id => { has0 := t0.contains id, has1 := t1.contains id, hasInd := tInd.contains id }
     | .Global _ _ _ => {}
     | .Deref v _ =>
-      let vr := evalValueTaint2 t0 t1 v
-      { has0 := false
-        has1 := vr.has0 || vr.has1
+      let vr := evalValueTaint2 pts t0 t1 tInd pOut0 pOut1 v
+      let (extra0, extra1) : Bool × Bool :=
+        match derefOperandLocal? v with
+        | some ptrLoc =>
+          let ps := pts.getD ptrLoc { unknown := true }
+          (ps.locs.any t0.contains || ps.params.any pOut0.contains,
+           ps.locs.any t1.contains || ps.params.any pOut1.contains)
+        | none => (false, false)
+      { has0 := vr.hasInd || extra0
+        has1 := vr.has0 || vr.has1 || extra1
+        hasInd := false
         d1 := vr.d1 || vr.has0
         dDeep := vr.dDeep || vr.has1 }
-    | .Field b _ | .Downcast b _ _ => evalPlaceTaint2 t0 t1 b
+    | .Field b _ | .Downcast b _ _ => evalPlaceTaint2 pts t0 t1 tInd pOut0 pOut1 b
     | .Index b i =>
-      let br := evalPlaceTaint2 t0 t1 b
-      let ir := evalValueTaint2 t0 t1 i
-      { has0 := br.has0, has1 := br.has1, d1 := br.d1 || ir.d1, dDeep := br.dDeep || ir.dDeep }
+      let br := evalPlaceTaint2 pts t0 t1 tInd pOut0 pOut1 b
+      let ir := evalValueTaint2 pts t0 t1 tInd pOut0 pOut1 i
+      { has0 := br.has0, has1 := br.has1, hasInd := br.hasInd,
+        d1 := br.d1 || ir.d1, dDeep := br.dDeep || ir.dDeep }
 
-  private def evalAddrTargetTaint2 (t0 t1 : Std.HashSet Nat) : PolyPlaceExpr → TaintEval2
-    | .Local id => { has0 := t0.contains id, has1 := t1.contains id }
+  /-- Evaluate `target` in `AddrOf target _`:
+      - If `target` is a direct stack local projection (`&r`, no `.Deref`), shift `has0` up to
+        `hasInd` (depth 2) without dereferencing `r` (`C3-M1`).
+      - If `target` is a reborrow (`&*v` / `&(*v).field`), strip the outermost `.Deref` without
+        counting it as a memory read. -/
+  private def evalAddrTargetTaint2 (pts : Std.HashMap Nat LocalPtsSet)
+      (t0 t1 tInd pOut0 pOut1 : Std.HashSet Nat) (p : PolyPlaceExpr) : TaintEval2 :=
+    if (monoPlaceRootLocal? p).isSome then
+      let pr := evalPlaceTaint2 pts t0 t1 tInd pOut0 pOut1 p
+      { has0 := false, has1 := pr.has1, hasInd := pr.has0 || pr.hasInd, d1 := pr.d1, dDeep := pr.dDeep }
+    else
+      evalReborrowTargetTaint2 pts t0 t1 tInd pOut0 pOut1 p
+
+  private def evalReborrowTargetTaint2 (pts : Std.HashMap Nat LocalPtsSet)
+      (t0 t1 tInd pOut0 pOut1 : Std.HashSet Nat) : PolyPlaceExpr → TaintEval2
+    | .Local id => { has0 := t0.contains id, has1 := t1.contains id, hasInd := tInd.contains id }
     | .Global _ _ _ => {}
-    | .Deref v _ => evalValueTaint2 t0 t1 v
-    | .Field b _ | .Downcast b _ _ => evalAddrTargetTaint2 t0 t1 b
+    | .Deref v _ => evalValueTaint2 pts t0 t1 tInd pOut0 pOut1 v
+    | .Field b _ | .Downcast b _ _ => evalReborrowTargetTaint2 pts t0 t1 tInd pOut0 pOut1 b
     | .Index b i =>
-      let br := evalAddrTargetTaint2 t0 t1 b
-      let ir := evalValueTaint2 t0 t1 i
-      { has0 := br.has0, has1 := br.has1, d1 := br.d1 || ir.d1, dDeep := br.dDeep || ir.dDeep }
+      let br := evalReborrowTargetTaint2 pts t0 t1 tInd pOut0 pOut1 b
+      let ir := evalValueTaint2 pts t0 t1 tInd pOut0 pOut1 i
+      { has0 := br.has0, has1 := br.has1, hasInd := br.hasInd,
+        d1 := br.d1 || ir.d1, dDeep := br.dDeep || ir.dDeep }
 
-  private def evalValueListTaint2 (t0 t1 : Std.HashSet Nat) : List PolyValueExpr → TaintEval2
+  private def evalValueListTaint2 (pts : Std.HashMap Nat LocalPtsSet)
+      (t0 t1 tInd pOut0 pOut1 : Std.HashSet Nat) : List PolyValueExpr → TaintEval2
     | [] => {}
-    | v :: rest => (evalValueTaint2 t0 t1 v).or (evalValueListTaint2 t0 t1 rest)
+    | v :: rest =>
+      (evalValueTaint2 pts t0 t1 tInd pOut0 pOut1 v).or
+        (evalValueListTaint2 pts t0 t1 tInd pOut0 pOut1 rest)
 
-  private def evalValueTaint2 (t0 t1 : Std.HashSet Nat) : PolyValueExpr → TaintEval2
+  private def evalValueTaint2 (pts : Std.HashMap Nat LocalPtsSet)
+      (t0 t1 tInd pOut0 pOut1 : Std.HashSet Nat) : PolyValueExpr → TaintEval2
     | .Constant _ _ | .SizeOf _ | .AlignOf _ => {}
-    | .Tuple es _ => evalValueListTaint2 t0 t1 es
-    | .Repeat v _ _ | .Union _ v _ | .Variant _ _ v _ | .UnOp _ v => evalValueTaint2 t0 t1 v
-    | .GetDiscriminant p _ | .Load p => evalPlaceTaint2 t0 t1 p
-    | .AddrOf p _ => evalAddrTargetTaint2 t0 t1 p
-    | .BinOp _ l r => (evalValueTaint2 t0 t1 l).or (evalValueTaint2 t0 t1 r)
+    | .Tuple es _ => evalValueListTaint2 pts t0 t1 tInd pOut0 pOut1 es
+    | .Repeat v _ _ | .Union _ v _ | .Variant _ _ v _ | .UnOp _ v =>
+      evalValueTaint2 pts t0 t1 tInd pOut0 pOut1 v
+    | .GetDiscriminant p _ | .Load p => evalPlaceTaint2 pts t0 t1 tInd pOut0 pOut1 p
+    | .AddrOf p _ => evalAddrTargetTaint2 pts t0 t1 tInd pOut0 pOut1 p
+    | .BinOp _ l r =>
+      (evalValueTaint2 pts t0 t1 tInd pOut0 pOut1 l).or
+        (evalValueTaint2 pts t0 t1 tInd pOut0 pOut1 r)
 end
 
-private def evalArgTaint2 (t0 t1 : Std.HashSet Nat) : PolyArgumentExpr → TaintEval2
-  | .ByValue v => evalValueTaint2 t0 t1 v
-  | .InPlace p => evalPlaceTaint2 t0 t1 p
+private def evalArgTaint2 (pts : Std.HashMap Nat LocalPtsSet)
+  (t0 t1 tInd pOut0 pOut1 : Std.HashSet Nat) : PolyArgumentExpr → TaintEval2
+  | .ByValue v => evalValueTaint2 pts t0 t1 tInd pOut0 pOut1 v
+  | .InPlace p => evalPlaceTaint2 pts t0 t1 tInd pOut0 pOut1 p
+
+/-- Static GID evaluation result with 2-level local indirection tracking (`C3-M1`):
+    - `d1`: static GIDs whose address is carried directly at depth 1 (`&B`).
+    - `d2`: static GIDs behind one extra stack-local address-of (`&r` where `r` holds `&B`).
+    - `read`: static GIDs actually dereferenced / value-read. -/
+private structure GidEval2 where
+  d1 : List Nat := []
+  d2 : List Nat := []
+  read : List Nat := []
+
+private def GidEval2.union (a b : GidEval2) : GidEval2 :=
+  { d1 := listUnionNat a.d1 b.d1
+    d2 := listUnionNat a.d2 b.d2
+    read := listUnionNat a.read b.read }
 
 mutual
-  /-- Evaluate `(valGids, readGids)` for a place accessed by load/store, propagating static
-      addresses stored inside any dereferenced static via `storedOf`. -/
-  private def evalPlaceGids (locTaint : Std.HashMap Nat (List Nat)) (storedOf : Nat → List Nat) :
-      PolyPlaceExpr → List Nat × List Nat
-    | .Local id => (locTaint.getD id [], [])
-    | .Global _ _ _ => ([], [])
+  private def evalPlaceGids2 (pts : Std.HashMap Nat LocalPtsSet)
+      (locTaint locIndirectTaint paramOutTaint : Std.HashMap Nat (List Nat))
+      (storedOf : Nat → List Nat) : PolyPlaceExpr → GidEval2
+    | .Local id =>
+      { d1 := locTaint.getD id [], d2 := locIndirectTaint.getD id [], read := [] }
+    | .Global _ _ _ => {}
     | .Deref v _ =>
-      let (ptrGids, r1) := evalValueGids locTaint storedOf v
-      let readGids := listUnionNat r1 ptrGids
-      let loadedGids := ptrGids.foldl (fun acc g => listUnionNat acc (storedOf g)) []
-      (loadedGids, readGids)
-    | .Field b _ | .Downcast b _ _ => evalPlaceGids locTaint storedOf b
+      let vr := evalValueGids2 pts locTaint locIndirectTaint paramOutTaint storedOf v
+      let readGids := listUnionNat vr.read vr.d1
+      let loadedFromStatic := vr.d1.foldl (fun acc g => listUnionNat acc (storedOf g)) []
+      let extraFromAlias : List Nat :=
+        match derefOperandLocal? v with
+        | some ptrLoc =>
+          let ps := pts.getD ptrLoc { unknown := true }
+          let fromLocs := ps.locs.foldl (fun acc l => listUnionNat acc (locTaint.getD l [])) []
+          ps.params.foldl (fun acc pi => listUnionNat acc (paramOutTaint.getD pi [])) fromLocs
+        | none => []
+      { d1 := listUnionNat (listUnionNat loadedFromStatic vr.d2) extraFromAlias
+        d2 := []
+        read := readGids }
+    | .Field b _ | .Downcast b _ _ =>
+      evalPlaceGids2 pts locTaint locIndirectTaint paramOutTaint storedOf b
     | .Index b i =>
-      let (bg, br) := evalPlaceGids locTaint storedOf b
-      let (_, ir) := evalValueGids locTaint storedOf i
-      (bg, listUnionNat br ir)
+      let br := evalPlaceGids2 pts locTaint locIndirectTaint paramOutTaint storedOf b
+      let ir := evalValueGids2 pts locTaint locIndirectTaint paramOutTaint storedOf i
+      { d1 := br.d1, d2 := br.d2, read := listUnionNat br.read ir.read }
 
-  /-- Evaluate `(addrGids, readGids)` for `target` in `AddrOf target ptrTy`, stripping a single
-      outermost `.Deref`/`.Field`/`.Index`/`.Downcast` chain without counting it as a memory read. -/
-  private def evalAddrTargetGids (locTaint : Std.HashMap Nat (List Nat)) (storedOf : Nat → List Nat) :
-      PolyPlaceExpr → List Nat × List Nat
-    | .Local id => (locTaint.getD id [], [])
-    | .Global _ _ _ => ([], [])
-    | .Deref v _ => evalValueGids locTaint storedOf v
-    | .Field b _ | .Downcast b _ _ => evalAddrTargetGids locTaint storedOf b
+  private def evalAddrTargetGids2 (pts : Std.HashMap Nat LocalPtsSet)
+      (locTaint locIndirectTaint paramOutTaint : Std.HashMap Nat (List Nat))
+      (storedOf : Nat → List Nat) (p : PolyPlaceExpr) : GidEval2 :=
+    if (monoPlaceRootLocal? p).isSome then
+      let pr := evalPlaceGids2 pts locTaint locIndirectTaint paramOutTaint storedOf p
+      { d1 := [], d2 := listUnionNat pr.d1 pr.d2, read := pr.read }
+    else
+      evalReborrowTargetGids2 pts locTaint locIndirectTaint paramOutTaint storedOf p
+
+  private def evalReborrowTargetGids2 (pts : Std.HashMap Nat LocalPtsSet)
+      (locTaint locIndirectTaint paramOutTaint : Std.HashMap Nat (List Nat))
+      (storedOf : Nat → List Nat) : PolyPlaceExpr → GidEval2
+    | .Local id =>
+      { d1 := locTaint.getD id [], d2 := locIndirectTaint.getD id [], read := [] }
+    | .Global _ _ _ => {}
+    | .Deref v _ => evalValueGids2 pts locTaint locIndirectTaint paramOutTaint storedOf v
+    | .Field b _ | .Downcast b _ _ =>
+      evalReborrowTargetGids2 pts locTaint locIndirectTaint paramOutTaint storedOf b
     | .Index b i =>
-      let (bg, br) := evalAddrTargetGids locTaint storedOf b
-      let (_, ir) := evalValueGids locTaint storedOf i
-      (bg, listUnionNat br ir)
+      let br := evalReborrowTargetGids2 pts locTaint locIndirectTaint paramOutTaint storedOf b
+      let ir := evalValueGids2 pts locTaint locIndirectTaint paramOutTaint storedOf i
+      { d1 := br.d1, d2 := br.d2, read := listUnionNat br.read ir.read }
 
-  private def evalValueListGids (locTaint : Std.HashMap Nat (List Nat)) (storedOf : Nat → List Nat) :
-      List PolyValueExpr → List Nat × List Nat
-    | [] => ([], [])
+  private def evalValueListGids2 (pts : Std.HashMap Nat LocalPtsSet)
+      (locTaint locIndirectTaint paramOutTaint : Std.HashMap Nat (List Nat))
+      (storedOf : Nat → List Nat) : List PolyValueExpr → GidEval2
+    | [] => {}
     | v :: rest =>
-      let (vg, vr) := evalValueGids locTaint storedOf v
-      let (rg, rr) := evalValueListGids locTaint storedOf rest
-      (listUnionNat vg rg, listUnionNat vr rr)
+      (evalValueGids2 pts locTaint locIndirectTaint paramOutTaint storedOf v).union
+        (evalValueListGids2 pts locTaint locIndirectTaint paramOutTaint storedOf rest)
 
-  private def evalValueGids (locTaint : Std.HashMap Nat (List Nat)) (storedOf : Nat → List Nat) :
-      PolyValueExpr → List Nat × List Nat
-    | .Constant _ _ | .SizeOf _ | .AlignOf _ => ([], [])
-    | .Tuple es _ => evalValueListGids locTaint storedOf es
+  private def evalValueGids2 (pts : Std.HashMap Nat LocalPtsSet)
+      (locTaint locIndirectTaint paramOutTaint : Std.HashMap Nat (List Nat))
+      (storedOf : Nat → List Nat) : PolyValueExpr → GidEval2
+    | .Constant _ _ | .SizeOf _ | .AlignOf _ => {}
+    | .Tuple es _ => evalValueListGids2 pts locTaint locIndirectTaint paramOutTaint storedOf es
     | .Repeat v _ _ | .Union _ v _ | .Variant _ _ v _ | .UnOp _ v =>
-      evalValueGids locTaint storedOf v
-    | .GetDiscriminant p _ | .Load p => evalPlaceGids locTaint storedOf p
-    | .AddrOf p _ => evalAddrTargetGids locTaint storedOf p
+      evalValueGids2 pts locTaint locIndirectTaint paramOutTaint storedOf v
+    | .GetDiscriminant p _ | .Load p =>
+      evalPlaceGids2 pts locTaint locIndirectTaint paramOutTaint storedOf p
+    | .AddrOf p _ =>
+      evalAddrTargetGids2 pts locTaint locIndirectTaint paramOutTaint storedOf p
     | .BinOp _ l r =>
-      let (lg, lr) := evalValueGids locTaint storedOf l
-      let (rg, rr) := evalValueGids locTaint storedOf r
-      (listUnionNat lg rg, listUnionNat lr rr)
+      (evalValueGids2 pts locTaint locIndirectTaint paramOutTaint storedOf l).union
+        (evalValueGids2 pts locTaint locIndirectTaint paramOutTaint storedOf r)
 end
 
-private def evalArgGids (locTaint : Std.HashMap Nat (List Nat)) (storedOf : Nat → List Nat) :
-    PolyArgumentExpr → List Nat × List Nat
-  | .ByValue v => evalValueGids locTaint storedOf v
-  | .InPlace p => evalPlaceGids locTaint storedOf p
+private def evalArgGids2 (pts : Std.HashMap Nat LocalPtsSet)
+    (locTaint locIndirectTaint paramOutTaint : Std.HashMap Nat (List Nat))
+    (storedOf : Nat → List Nat) : PolyArgumentExpr → GidEval2
+  | .ByValue v => evalValueGids2 pts locTaint locIndirectTaint paramOutTaint storedOf v
+  | .InPlace p => evalPlaceGids2 pts locTaint locIndirectTaint paramOutTaint storedOf p
 
 structure StaticDepGraph where
   fns : Array (Nat × MonoEnv × PolyFunction)
@@ -3420,8 +5791,10 @@ private def resolveStaticInitFun? (T : Type) [Target T] (bundle : PolyBundle) (g
     throw s!"static `{g.name}` (#{g.id}) initializer `{initPf.name}` expects {initPf.args.length} arguments"
   let iTys ← g.initTypeArgs.mapM (resolvePoly? T bundle emptyEnv · true)
   let iConsts ← g.initConstArgs.mapM (resolveConstInt? T bundle emptyEnv)
-  let iTrs ← g.initTraitRefs.mapM (resolveTraitRef? T bundle emptyEnv)
-  let initEnv : MonoEnv := { tyArgs := iTys, constArgs := iConsts, traitArgs := iTrs }
+  let (iTrs, iTrParents) ← resolveTraitRefsWithParents? T bundle emptyEnv g.initTraitRefs
+  let initEnv : MonoEnv := {
+    tyArgs := iTys, constArgs := iConsts, traitArgs := iTrs, traitArgParents := iTrParents
+  }
   return (initFid, initEnv, initPf)
 
 /-- Discover all lazy statics and concrete `inStaticInit` functions reachable from
@@ -3498,16 +5871,22 @@ private def analyzeStaticDepGraph? (T : Type) [Target T] (bundle : PolyBundle)
   if !gidQueue.isEmpty || !fnQueue.isEmpty then
     throw "static initializer dependency graph exceeded analysis limit"
 
-  -- Pass 1: 2-level interprocedural fixed point for `argSum[(fnIdx, argIdx)]`.
+  -- Precompute intra-procedural points-to summaries for out-pointer tracking (`C3-M1`).
+  let fnPts : Array (Std.HashMap Nat LocalPtsSet) :=
+    fns.map fun (_, _, pf) => computeFnLocalPts pf
+
+  -- Pass 1: 2-level interprocedural fixed point for `argSum[(fnIdx, argIdx)]` (`R8-H2`, `C3-M1`).
   let nFns := fns.size
   let totalArgs : Nat := fns.foldl (fun acc (_, _, pf) => acc + pf.args.length) 0
-  let maxArgOuter := 4 * totalArgs + 2
+  let maxParams : Nat := fns.foldl (fun acc (_, _, pf) => max acc pf.args.length) 0
+  let maxArgOuter := (2 * maxParams + 4) * totalArgs + 4
   let mut argSum : Std.HashMap (Nat × Nat) ArgDerefSummary := {}
   let mut pass1Conv := false
   for _ in [0:maxArgOuter] do
     let mut changed := false
     for fnIdx in [0:nFns] do
       let some (_, env, pf) := fns[fnIdx]? | continue
+      let pts := fnPts[fnIdx]!
       for (argLoc, argIdx) in pf.args.zipIdx do
         let prevSum := argSum.getD (fnIdx, argIdx) {}
         let newSum : ArgDerefSummary ←
@@ -3516,57 +5895,80 @@ private def analyzeStaticDepGraph? (T : Type) [Target T] (bundle : PolyBundle)
           else do
             let mut t0 : Std.HashSet Nat := ({} : Std.HashSet Nat).insert argLoc
             let mut t1 : Std.HashSet Nat := {}
+            let mut tInd : Std.HashSet Nat := {}
+            let mut pOut0 : Std.HashSet Nat := {}
+            let mut pOut1 : Std.HashSet Nat := {}
+            for op in prevSum.outDir do pOut0 := pOut0.insert op
+            for op in prevSum.outLoad do pOut1 := pOut1.insert op
             let mut d1 := prevSum.d1
             let mut dDeep := prevSum.dDeep
-            let maxLocalIter := 2 * pf.locals.length + 4
+            let maxLocalIter := 3 * (pf.locals.length + pf.args.length) + 8
             let mut innerConv := false
             for _ in [0:maxLocalIter] do
-              let prevKey := (t0.size, t1.size, d1, dDeep)
+              let prevKey := (t0.size, t1.size, tInd.size, pOut0.size, pOut1.size, d1, dDeep)
               for (_, blk) in pf.blocks do
                 for st in blk.statements do
                   match st with
                   | .Assign dest src =>
-                    let sr := evalValueTaint2 t0 t1 src
-                    let dr := evalPlaceTaint2 t0 t1 dest
+                    let sr := evalValueTaint2 pts t0 t1 tInd pOut0 pOut1 src
+                    let dr := evalPlaceTaint2 pts t0 t1 tInd pOut0 pOut1 dest
                     if sr.d1 || dr.d1 then d1 := true
                     if sr.dDeep || dr.dDeep then dDeep := true
-                    if sr.has0 || sr.has1 then
+                    if sr.has0 || sr.has1 || sr.hasInd then
                       match monoPlaceRootLocal? dest with
                       | some dloc =>
                         if sr.has0 then t0 := t0.insert dloc
                         if sr.has1 then t1 := t1.insert dloc
+                        if sr.hasInd then tInd := tInd.insert dloc
                       | none =>
-                        if sr.has0 then d1 := true; dDeep := true
-                        if sr.has1 then dDeep := true
+                        match monoPlaceDerefRootLocal? dest with
+                        | some ptrLoc =>
+                          let ps := pts.getD ptrLoc { unknown := true }
+                          if !ps.unknown && (!ps.locs.isEmpty || !ps.params.isEmpty) && !sr.hasInd then
+                            for tl in ps.locs do
+                              if sr.has0 then t0 := t0.insert tl
+                              if sr.has1 then t1 := t1.insert tl
+                            for pi in ps.params do
+                              if sr.has0 then pOut0 := pOut0.insert pi
+                              if sr.has1 then pOut1 := pOut1.insert pi
+                          else
+                            if sr.has0 || sr.hasInd then d1 := true; dDeep := true
+                            if sr.has1 then dDeep := true
+                        | none =>
+                          if sr.has0 || sr.hasInd then d1 := true; dDeep := true
+                          if sr.has1 then dDeep := true
                   | .PlaceMention p | .SetDiscriminant p _ _ | .Deinit p | .Validate p _ =>
-                    let pr := evalPlaceTaint2 t0 t1 p
+                    let pr := evalPlaceTaint2 pts t0 t1 tInd pOut0 pOut1 p
                     if pr.d1 then d1 := true
                     if pr.dDeep then dDeep := true
                   | .StorageLive _ | .StorageDead _ => pure ()
                 match blk.terminator with
                 | .Switch v _ _ | .StartUnwind v _ =>
-                  let vr := evalValueTaint2 t0 t1 v
+                  let vr := evalValueTaint2 pts t0 t1 tInd pOut0 pOut1 v
                   if vr.d1 then d1 := true
                   if vr.dDeep then dDeep := true
                 | .Intrinsic _ args ret _ =>
-                  let rr := evalPlaceTaint2 t0 t1 ret
+                  let rr := evalPlaceTaint2 pts t0 t1 tInd pOut0 pOut1 ret
                   if rr.d1 then d1 := true
                   if rr.dDeep then dDeep := true
                   for a in args do
-                    let ar := evalValueTaint2 t0 t1 a
-                    if ar.d1 || ar.has0 then d1 := true
-                    if ar.dDeep || ar.has0 || ar.has1 then dDeep := true
+                    let ar := evalValueTaint2 pts t0 t1 tInd pOut0 pOut1 a
+                    if ar.d1 || ar.has0 || ar.hasInd then d1 := true
+                    if ar.dDeep || ar.has0 || ar.has1 || ar.hasInd then dDeep := true
                 | .Call callee _ args ret _ _ =>
-                  let rr := evalPlaceTaint2 t0 t1 ret
+                  let rr := evalPlaceTaint2 pts t0 t1 tInd pOut0 pOut1 ret
                   if rr.d1 then d1 := true
                   if rr.dDeep then dDeep := true
                   let mut ret0 := false
                   let mut ret1 := false
+                  let mut retInd := false
+                  let mut pendingOut0 : List Nat := []
+                  let mut pendingOut1 : List Nat := []
                   for (a, ci) in args.zipIdx do
-                    let ar := evalArgTaint2 t0 t1 a
+                    let ar := evalArgTaint2 pts t0 t1 tInd pOut0 pOut1 a
                     if ar.d1 then d1 := true
                     if ar.dDeep then dDeep := true
-                    if ar.has0 || ar.has1 then
+                    if ar.has0 || ar.has1 || ar.hasInd then
                       match resolveCalleeFull? T bundle env callee with
                       | .ok (.mono ck) =>
                         match fns.findIdx? (fun (f, e, _) => f == ck.funId && e == ck.env) with
@@ -3577,39 +5979,89 @@ private def analyzeStaticDepGraph? (T : Type) [Target T] (bundle : PolyBundle)
                             if cs.dDeep then dDeep := true
                             if cs.retDir then ret0 := true
                             if cs.retLoad then ret1 := true
+                            pendingOut0 := listUnionNat pendingOut0 cs.outDir
+                            pendingOut1 := listUnionNat pendingOut1 cs.outLoad
                           if ar.has1 then
                             if cs.d1 || cs.dDeep then dDeep := true
                             if cs.retDir || cs.retLoad then ret1 := true
+                            pendingOut1 := listUnionNat pendingOut1 (listUnionNat cs.outDir cs.outLoad)
+                          if ar.hasInd then
+                            if cs.dDeep then d1 := true; dDeep := true
+                            if cs.retDir then retInd := true
+                            if cs.retLoad then ret0 := true
+                            if !cs.outDir.isEmpty then d1 := true; dDeep := true
+                            pendingOut0 := listUnionNat pendingOut0 cs.outLoad
                         | none =>
-                          if ar.has0 then d1 := true
+                          if ar.has0 || ar.hasInd then d1 := true
                           dDeep := true; ret1 := true
                       | .ok .noopDestruct => pure ()
                       | _ =>
-                        if ar.has0 then d1 := true
+                        if ar.has0 || ar.hasInd then d1 := true
                         dDeep := true; ret1 := true
-                  if ret0 || ret1 then
+                  for outIdx in pendingOut0 do
+                    match args[outIdx]? with
+                    | some outArg =>
+                      let outPts := evalArgPts pts outArg
+                      let outT := evalArgTaint2 pts t0 t1 tInd pOut0 pOut1 outArg
+                      if !outPts.unknown && (!outPts.locs.isEmpty || !outPts.params.isEmpty) &&
+                          !outT.has0 && !outT.has1 then
+                        for tl in outPts.locs do t0 := t0.insert tl
+                        for pi in outPts.params do pOut0 := pOut0.insert pi
+                      else
+                        d1 := true; dDeep := true
+                    | none =>
+                      d1 := true; dDeep := true
+                  for outIdx in pendingOut1 do
+                    match args[outIdx]? with
+                    | some outArg =>
+                      let outPts := evalArgPts pts outArg
+                      let outT := evalArgTaint2 pts t0 t1 tInd pOut0 pOut1 outArg
+                      if !outPts.unknown && (!outPts.locs.isEmpty || !outPts.params.isEmpty) &&
+                          !outT.has0 && !outT.has1 then
+                        for tl in outPts.locs do t1 := t1.insert tl
+                        for pi in outPts.params do pOut1 := pOut1.insert pi
+                      else
+                        dDeep := true
+                    | none =>
+                      dDeep := true
+                  if ret0 || ret1 || retInd then
                     match monoPlaceRootLocal? ret with
                     | some rloc =>
                       if ret0 then t0 := t0.insert rloc
                       if ret1 then t1 := t1.insert rloc
+                      if retInd then tInd := tInd.insert rloc
                     | none =>
-                      if ret0 then d1 := true
-                      dDeep := true
+                      match monoPlaceDerefRootLocal? ret with
+                      | some ptrLoc =>
+                        let ps := pts.getD ptrLoc { unknown := true }
+                        if !ps.unknown && (!ps.locs.isEmpty || !ps.params.isEmpty) && !retInd then
+                          for tl in ps.locs do
+                            if ret0 then t0 := t0.insert tl
+                            if ret1 then t1 := t1.insert tl
+                          for pi in ps.params do
+                            if ret0 then pOut0 := pOut0.insert pi
+                            if ret1 then pOut1 := pOut1.insert pi
+                        else
+                          if ret0 || retInd then d1 := true
+                          dDeep := true
+                      | none =>
+                        if ret0 || retInd then d1 := true
+                        dDeep := true
                 | .CallIndirect fnVal _ args ret _ _ =>
-                  let fr := evalValueTaint2 t0 t1 fnVal
-                  let rr := evalPlaceTaint2 t0 t1 ret
-                  if fr.d1 || rr.d1 || fr.has0 then d1 := true
-                  if fr.dDeep || rr.dDeep || fr.has0 || fr.has1 then dDeep := true
+                  let fr := evalValueTaint2 pts t0 t1 tInd pOut0 pOut1 fnVal
+                  let rr := evalPlaceTaint2 pts t0 t1 tInd pOut0 pOut1 ret
+                  if fr.d1 || rr.d1 || fr.has0 || fr.hasInd then d1 := true
+                  if fr.dDeep || rr.dDeep || fr.has0 || fr.has1 || fr.hasInd then dDeep := true
                   for a in args do
-                    let ar := evalArgTaint2 t0 t1 a
-                    if ar.d1 || ar.has0 then d1 := true
-                    if ar.dDeep || ar.has0 || ar.has1 then dDeep := true
+                    let ar := evalArgTaint2 pts t0 t1 tInd pOut0 pOut1 a
+                    if ar.d1 || ar.has0 || ar.hasInd then d1 := true
+                    if ar.dDeep || ar.has0 || ar.has1 || ar.hasInd then dDeep := true
                 | .Drop place _ callee _ _ _ packedSub? _ =>
-                  let pr := evalPlaceTaint2 t0 t1 place
+                  let pr := evalPlaceTaint2 pts t0 t1 tInd pOut0 pOut1 place
                   if pr.d1 then d1 := true
                   if pr.dDeep then dDeep := true
                   if let some (subBase, _, _) := packedSub? then
-                    let sr := evalPlaceTaint2 t0 t1 subBase
+                    let sr := evalPlaceTaint2 pts t0 t1 tInd pOut0 pOut1 subBase
                     if sr.d1 then d1 := true
                     if sr.dDeep then dDeep := true
                   match resolveCalleeFull? T bundle env callee with
@@ -3617,11 +6069,13 @@ private def analyzeStaticDepGraph? (T : Type) [Target T] (bundle : PolyBundle)
                   | .ok rc =>
                     if (dropCalleeNeedsDrop? T bundle env callee rc).toOption.getD true then
                       let ar := match packedSub? with
-                        | some (subBase, _, _) => (evalAddrTargetTaint2 t0 t1 place).or (evalPlaceTaint2 t0 t1 subBase)
-                        | none => evalAddrTargetTaint2 t0 t1 place
+                        | some (subBase, _, _) =>
+                          (evalAddrTargetTaint2 pts t0 t1 tInd pOut0 pOut1 place).or
+                            (evalPlaceTaint2 pts t0 t1 tInd pOut0 pOut1 subBase)
+                        | none => evalAddrTargetTaint2 pts t0 t1 tInd pOut0 pOut1 place
                       if ar.d1 then d1 := true
                       if ar.dDeep then dDeep := true
-                      if ar.has0 || ar.has1 then
+                      if ar.has0 || ar.has1 || ar.hasInd then
                         match rc with
                         | .mono ck =>
                           match fns.findIdx? (fun (f, e, _) => f == ck.funId && e == ck.env) with
@@ -3632,26 +6086,30 @@ private def analyzeStaticDepGraph? (T : Type) [Target T] (bundle : PolyBundle)
                               if cs.dDeep then dDeep := true
                             if ar.has1 then
                               if cs.d1 || cs.dDeep then dDeep := true
+                            if ar.hasInd then
+                              if cs.dDeep then d1 := true; dDeep := true
                           | none =>
-                            if ar.has0 then d1 := true
+                            if ar.has0 || ar.hasInd then d1 := true
                             dDeep := true
                         | _ =>
-                          if ar.has0 then d1 := true
+                          if ar.has0 || ar.hasInd then d1 := true
                           dDeep := true
                   | .error _ =>
-                    let ar := evalAddrTargetTaint2 t0 t1 place
+                    let ar := evalAddrTargetTaint2 pts t0 t1 tInd pOut0 pOut1 place
                     if ar.d1 then d1 := true
                     if ar.dDeep then dDeep := true
-                    if ar.has0 || ar.has1 then
-                      if ar.has0 then d1 := true
+                    if ar.has0 || ar.has1 || ar.hasInd then
+                      if ar.has0 || ar.hasInd then d1 := true
                       dDeep := true
                 | _ => pure ()
-              if (t0.size, t1.size, d1, dDeep) == prevKey then
+              if (t0.size, t1.size, tInd.size, pOut0.size, pOut1.size, d1, dDeep) == prevKey then
                 innerConv := true
                 break
             if !innerConv then
               throw s!"static initializer mayDeref inner analysis failed to converge in `{pf.name}`"
-            pure { d1, dDeep, retDir := t0.contains pf.ret, retLoad := t1.contains pf.ret }
+            let outDir := sortNatsAsc (pOut0.fold (fun acc k => k :: acc) [])
+            let outLoad := sortNatsAsc (pOut1.fold (fun acc k => k :: acc) [])
+            pure { d1, dDeep, retDir := t0.contains pf.ret, retLoad := t1.contains pf.ret || tInd.contains pf.ret, outDir, outLoad }
         if newSum != prevSum then
           argSum := argSum.insert (fnIdx, argIdx) newSum
           changed := true
@@ -3662,12 +6120,14 @@ private def analyzeStaticDepGraph? (T : Type) [Target T] (bundle : PolyBundle)
     throw "static initializer mayDeref analysis failed to converge"
 
   -- Pass 2: Interprocedural fixed point for `(addrStatics, readStatics, retStatics)` with
-  -- indirect-deref propagation through pointers stored in other statics (`R8-H2`).
+  -- indirect-deref propagation through pointers stored in other statics (`R8-H2`) and
+  -- precise 2-level local `&r` / out-pointer `*out = ...` tracking (`C3-M1`).
   let nStatics := max 1 staticInitFn.length
-  let maxOuter2 := min 20000 (3 * nFns * nStatics + 2)
+  let maxOuter2 := min 20000 ((3 * nFns + totalArgs) * nStatics + 4)
   let mut fnAddrStatics : Array (List Nat) := Array.replicate nFns []
   let mut fnReadStatics : Array (List Nat) := Array.replicate nFns []
   let mut fnRetStatics : Array (List Nat) := Array.replicate nFns []
+  let mut fnOutStatics : Array (List (Nat × List Nat)) := Array.replicate nFns []
   let mut pass2Conv := false
   for _ in [0:maxOuter2] do
     let mut changed := false
@@ -3690,124 +6150,222 @@ private def analyzeStaticDepGraph? (T : Type) [Target T] (bundle : PolyBundle)
       return closure
     for fnIdx in [0:nFns] do
       let some (_, env, pf) := fns[fnIdx]? | continue
+      let pts := fnPts[fnIdx]!
       let mut addrS := fnAddrStatics[fnIdx]!
       let mut readS := fnReadStatics[fnIdx]!
       let mut locTaint : Std.HashMap Nat (List Nat) := {}
+      let mut locIndirectTaint : Std.HashMap Nat (List Nat) := {}
+      let mut paramOutTaint : Std.HashMap Nat (List Nat) := {}
       let addLocTaint (m : Std.HashMap Nat (List Nat)) (loc : Nat) (gs : List Nat) :
           Std.HashMap Nat (List Nat) :=
         if gs.isEmpty then m else m.insert loc (listUnionNat (m.getD loc []) gs)
+      for (pi, gs) in fnOutStatics[fnIdx]! do
+        paramOutTaint := addLocTaint paramOutTaint pi gs
 
-      let maxIter := (pf.locals.length + 2) * nStatics + 4
+      let maxIter := 2 * (pf.locals.length + pf.args.length + 2) * nStatics + 6
       let mut innerConv := false
       for _ in [0:maxIter] do
         let prevAddrLen := addrS.length
         let prevReadLen := readS.length
-        let prevTaintSum := locTaint.fold (fun acc _ (gs : List Nat) => acc + gs.length) 0
+        let prevTaintSum :=
+          locTaint.fold (fun acc _ (gs : List Nat) => acc + gs.length) 0 +
+          locIndirectTaint.fold (fun acc _ (gs : List Nat) => acc + gs.length) 0 +
+          paramOutTaint.fold (fun acc _ (gs : List Nat) => acc + gs.length) 0
         for (_, blk) in pf.blocks do
           for st in blk.statements do
             match st with
             | .Assign dest src =>
-              let (sVal, sRead) := evalValueGids locTaint storedOf src
-              let (_, dRead) := evalPlaceGids locTaint storedOf dest
-              readS := listUnionNat readS (listUnionNat sRead dRead)
-              addrS := listUnionNat addrS sVal
+              let sr := evalValueGids2 pts locTaint locIndirectTaint paramOutTaint storedOf src
+              let dr := evalPlaceGids2 pts locTaint locIndirectTaint paramOutTaint storedOf dest
+              let sAll := listUnionNat sr.d1 sr.d2
+              readS := listUnionNat readS (listUnionNat sr.read dr.read)
+              addrS := listUnionNat addrS sAll
               match monoPlaceRootLocal? dest with
-              | some dloc => locTaint := addLocTaint locTaint dloc sVal
+              | some dloc =>
+                locTaint := addLocTaint locTaint dloc sr.d1
+                locIndirectTaint := addLocTaint locIndirectTaint dloc sr.d2
               | none =>
-                let esc := listUnionNat sVal (storedClosureOf sVal)
-                readS := listUnionNat readS esc
-                addrS := listUnionNat addrS esc
+                match monoPlaceDerefRootLocal? dest with
+                | some ptrLoc =>
+                  let ps := pts.getD ptrLoc { unknown := true }
+                  if !ps.unknown && (!ps.locs.isEmpty || !ps.params.isEmpty) && sr.d2.isEmpty then
+                    for tl in ps.locs do
+                      locTaint := addLocTaint locTaint tl sr.d1
+                    for pi in ps.params do
+                      paramOutTaint := addLocTaint paramOutTaint pi sr.d1
+                  else
+                    let esc := listUnionNat sAll (storedClosureOf sAll)
+                    readS := listUnionNat readS esc
+                    addrS := listUnionNat addrS esc
+                | none =>
+                  let esc := listUnionNat sAll (storedClosureOf sAll)
+                  readS := listUnionNat readS esc
+                  addrS := listUnionNat addrS esc
             | .PlaceMention p | .SetDiscriminant p _ _ | .Deinit p | .Validate p _ =>
-              let (_, pRead) := evalPlaceGids locTaint storedOf p
-              readS := listUnionNat readS pRead
+              let pr := evalPlaceGids2 pts locTaint locIndirectTaint paramOutTaint storedOf p
+              readS := listUnionNat readS pr.read
             | .StorageLive _ | .StorageDead _ => pure ()
           match blk.terminator with
           | .Switch v _ _ | .StartUnwind v _ =>
-            let (_, vRead) := evalValueGids locTaint storedOf v
-            readS := listUnionNat readS vRead
+            let vr := evalValueGids2 pts locTaint locIndirectTaint paramOutTaint storedOf v
+            readS := listUnionNat readS vr.read
           | .Intrinsic _ args ret _ =>
-            let (_, rRead) := evalPlaceGids locTaint storedOf ret
-            readS := listUnionNat readS rRead
+            let rr := evalPlaceGids2 pts locTaint locIndirectTaint paramOutTaint storedOf ret
+            readS := listUnionNat readS rr.read
             for a in args do
-              let (aVal, aRead) := evalValueGids locTaint storedOf a
-              let deep := listUnionNat aVal (storedClosureOf aVal)
-              readS := listUnionNat readS (listUnionNat aRead deep)
+              let ar := evalValueGids2 pts locTaint locIndirectTaint paramOutTaint storedOf a
+              let aAll := listUnionNat ar.d1 ar.d2
+              let deep := listUnionNat aAll (storedClosureOf aAll)
+              readS := listUnionNat readS (listUnionNat ar.read deep)
               addrS := listUnionNat addrS deep
           | .Call callee _ args ret _ _ =>
-            let (_, rRead) := evalPlaceGids locTaint storedOf ret
-            readS := listUnionNat readS rRead
+            let rr := evalPlaceGids2 pts locTaint locIndirectTaint paramOutTaint storedOf ret
+            readS := listUnionNat readS rr.read
             match resolveCalleeFull? T bundle env callee with
             | .ok (.staticInitAddr gid) =>
               addrS := listUnionNat addrS [gid]
               match monoPlaceRootLocal? ret with
               | some rloc => locTaint := addLocTaint locTaint rloc [gid]
-              | none => readS := listUnionNat readS [gid]
+              | none =>
+                match monoPlaceDerefRootLocal? ret with
+                | some ptrLoc =>
+                  let ps := pts.getD ptrLoc { unknown := true }
+                  if !ps.unknown && (!ps.locs.isEmpty || !ps.params.isEmpty) then
+                    for tl in ps.locs do locTaint := addLocTaint locTaint tl [gid]
+                    for pi in ps.params do paramOutTaint := addLocTaint paramOutTaint pi [gid]
+                  else
+                    readS := listUnionNat readS [gid]
+                | none => readS := listUnionNat readS [gid]
             | .ok (.mono ck) =>
               match fns.findIdx? (fun (f, e, _) => f == ck.funId && e == ck.env) with
               | some cIdx =>
                 addrS := listUnionNat addrS fnAddrStatics[cIdx]!
                 readS := listUnionNat readS fnReadStatics[cIdx]!
-                let mut retAdd := fnRetStatics[cIdx]!
+                let mut retAddD1 := fnRetStatics[cIdx]!
+                let mut retAddD2 : List Nat := []
+                let mut outWrites : List (Nat × List Nat) := fnOutStatics[cIdx]!
+                let recordOutWrite (ows : List (Nat × List Nat)) (idx : Nat) (gs : List Nat) :
+                    List (Nat × List Nat) :=
+                  if gs.isEmpty then ows else (idx, gs) :: ows
                 for (a, ci) in args.zipIdx do
-                  let (aVal, aRead) := evalArgGids locTaint storedOf a
-                  readS := listUnionNat readS aRead
+                  let ar := evalArgGids2 pts locTaint locIndirectTaint paramOutTaint storedOf a
+                  readS := listUnionNat readS ar.read
                   let cs := argSum.getD (cIdx, ci) {}
-                  if cs.d1 then
-                    readS := listUnionNat readS aVal
-                  if cs.dDeep then
-                    let deep := storedClosureOf aVal
-                    readS := listUnionNat readS deep
-                    addrS := listUnionNat addrS deep
-                  if cs.retDir then
-                    retAdd := listUnionNat retAdd aVal
-                  if cs.retLoad then
-                    let loaded := storedClosureOf aVal
-                    retAdd := listUnionNat retAdd loaded
+                  if !ar.d1.isEmpty then
+                    if cs.d1 then
+                      readS := listUnionNat readS ar.d1
+                    if cs.dDeep then
+                      let deep := storedClosureOf ar.d1
+                      readS := listUnionNat readS deep
+                      addrS := listUnionNat addrS deep
+                    if cs.retDir then
+                      retAddD1 := listUnionNat retAddD1 ar.d1
+                    if cs.retLoad then
+                      retAddD1 := listUnionNat retAddD1 (storedClosureOf ar.d1)
+                    for outIdx in cs.outDir do
+                      outWrites := recordOutWrite outWrites outIdx ar.d1
+                    if !cs.outLoad.isEmpty then
+                      let loaded := storedClosureOf ar.d1
+                      for outIdx in cs.outLoad do
+                        outWrites := recordOutWrite outWrites outIdx loaded
+                  if !ar.d2.isEmpty then
+                    let loadedD2 := if cs.dDeep then listUnionNat ar.d2 (storedClosureOf ar.d2) else ar.d2
+                    if cs.dDeep then
+                      readS := listUnionNat readS loadedD2
+                      addrS := listUnionNat addrS loadedD2
+                    if cs.retDir then
+                      retAddD2 := listUnionNat retAddD2 ar.d2
+                    if cs.retLoad then
+                      retAddD1 := listUnionNat retAddD1 loadedD2
+                    for outIdx in cs.outLoad do
+                      outWrites := recordOutWrite outWrites outIdx loadedD2
+                    if !cs.outDir.isEmpty then
+                      let esc := listUnionNat ar.d2 (storedClosureOf ar.d2)
+                      readS := listUnionNat readS esc
+                      addrS := listUnionNat addrS esc
+                for (outIdx, ogs) in outWrites do
+                  addrS := listUnionNat addrS ogs
+                  match args[outIdx]? with
+                  | some outArg =>
+                    let outPts := evalArgPts pts outArg
+                    let outEval := evalArgGids2 pts locTaint locIndirectTaint paramOutTaint storedOf outArg
+                    if !outPts.unknown && (!outPts.locs.isEmpty || !outPts.params.isEmpty) &&
+                        outEval.d1.isEmpty then
+                      for tl in outPts.locs do
+                        locTaint := addLocTaint locTaint tl ogs
+                      for pi in outPts.params do
+                        paramOutTaint := addLocTaint paramOutTaint pi ogs
+                    else
+                      let esc := listUnionNat ogs (storedClosureOf ogs)
+                      readS := listUnionNat readS esc
+                      addrS := listUnionNat addrS esc
+                  | none =>
+                    let esc := listUnionNat ogs (storedClosureOf ogs)
+                    readS := listUnionNat readS esc
+                    addrS := listUnionNat addrS esc
                 match monoPlaceRootLocal? ret with
-                | some rloc => locTaint := addLocTaint locTaint rloc retAdd
+                | some rloc =>
+                  locTaint := addLocTaint locTaint rloc retAddD1
+                  locIndirectTaint := addLocTaint locIndirectTaint rloc retAddD2
                 | none =>
-                  let esc := listUnionNat retAdd (storedClosureOf retAdd)
-                  readS := listUnionNat readS esc
-                  addrS := listUnionNat addrS esc
+                  match monoPlaceDerefRootLocal? ret with
+                  | some ptrLoc =>
+                    let ps := pts.getD ptrLoc { unknown := true }
+                    if !ps.unknown && (!ps.locs.isEmpty || !ps.params.isEmpty) && retAddD2.isEmpty then
+                      for tl in ps.locs do locTaint := addLocTaint locTaint tl retAddD1
+                      for pi in ps.params do paramOutTaint := addLocTaint paramOutTaint pi retAddD1
+                    else
+                      let rAll := listUnionNat retAddD1 retAddD2
+                      let esc := listUnionNat rAll (storedClosureOf rAll)
+                      readS := listUnionNat readS esc
+                      addrS := listUnionNat addrS esc
+                  | none =>
+                    let rAll := listUnionNat retAddD1 retAddD2
+                    let esc := listUnionNat rAll (storedClosureOf rAll)
+                    readS := listUnionNat readS esc
+                    addrS := listUnionNat addrS esc
               | none =>
                 for a in args do
-                  let (aVal, aRead) := evalArgGids locTaint storedOf a
-                  let deep := listUnionNat aVal (storedClosureOf aVal)
-                  readS := listUnionNat readS (listUnionNat aRead deep)
+                  let ar := evalArgGids2 pts locTaint locIndirectTaint paramOutTaint storedOf a
+                  let aAll := listUnionNat ar.d1 ar.d2
+                  let deep := listUnionNat aAll (storedClosureOf aAll)
+                  readS := listUnionNat readS (listUnionNat ar.read deep)
                   addrS := listUnionNat addrS deep
             | .ok .noopDestruct => pure ()
             | _ =>
               for a in args do
-                let (aVal, aRead) := evalArgGids locTaint storedOf a
-                let deep := listUnionNat aVal (storedClosureOf aVal)
-                readS := listUnionNat readS (listUnionNat aRead deep)
+                let ar := evalArgGids2 pts locTaint locIndirectTaint paramOutTaint storedOf a
+                let aAll := listUnionNat ar.d1 ar.d2
+                let deep := listUnionNat aAll (storedClosureOf aAll)
+                readS := listUnionNat readS (listUnionNat ar.read deep)
                 addrS := listUnionNat addrS deep
           | .CallIndirect fnVal _ args ret _ _ =>
-            let (fVal, fRead) := evalValueGids locTaint storedOf fnVal
-            let (_, rRead) := evalPlaceGids locTaint storedOf ret
-            readS := listUnionNat readS (listUnionNat fRead (listUnionNat rRead (listUnionNat fVal (storedClosureOf fVal))))
+            let fr := evalValueGids2 pts locTaint locIndirectTaint paramOutTaint storedOf fnVal
+            let rr := evalPlaceGids2 pts locTaint locIndirectTaint paramOutTaint storedOf ret
+            let fAll := listUnionNat fr.d1 fr.d2
+            readS := listUnionNat readS (listUnionNat fr.read (listUnionNat rr.read (listUnionNat fAll (storedClosureOf fAll))))
             for a in args do
-              let (aVal, aRead) := evalArgGids locTaint storedOf a
-              let deep := listUnionNat aVal (storedClosureOf aVal)
-              readS := listUnionNat readS (listUnionNat aRead deep)
+              let ar := evalArgGids2 pts locTaint locIndirectTaint paramOutTaint storedOf a
+              let aAll := listUnionNat ar.d1 ar.d2
+              let deep := listUnionNat aAll (storedClosureOf aAll)
+              readS := listUnionNat readS (listUnionNat ar.read deep)
               addrS := listUnionNat addrS deep
           | .Drop place _ callee _ _ _ packedSub? _ =>
-            let (_, pRead) := evalPlaceGids locTaint storedOf place
-            readS := listUnionNat readS pRead
+            let pr := evalPlaceGids2 pts locTaint locIndirectTaint paramOutTaint storedOf place
+            readS := listUnionNat readS pr.read
             if let some (subBase, _, _) := packedSub? then
-              let (_, sRead) := evalPlaceGids locTaint storedOf subBase
-              readS := listUnionNat readS sRead
+              let sr := evalPlaceGids2 pts locTaint locIndirectTaint paramOutTaint storedOf subBase
+              readS := listUnionNat readS sr.read
             match resolveCalleeFull? T bundle env callee with
             | .ok .noopDestruct => pure ()
             | .ok rc =>
               if (dropCalleeNeedsDrop? T bundle env callee rc).toOption.getD true then
-                let (aVal0, aRead0) := evalAddrTargetGids locTaint storedOf place
-                let (aVal, aRead) := match packedSub? with
+                let ar0 := evalAddrTargetGids2 pts locTaint locIndirectTaint paramOutTaint storedOf place
+                let ar := match packedSub? with
                   | some (subBase, _, _) =>
-                    let (sVal, sRead) := evalPlaceGids locTaint storedOf subBase
-                    (listUnionNat aVal0 sVal, listUnionNat aRead0 sRead)
-                  | none => (aVal0, aRead0)
-                readS := listUnionNat readS aRead
+                    ar0.union (evalPlaceGids2 pts locTaint locIndirectTaint paramOutTaint storedOf subBase)
+                  | none => ar0
+                readS := listUnionNat readS ar.read
                 match rc with
                 | .staticInitAddr gid =>
                   addrS := listUnionNat addrS [gid]
@@ -3818,38 +6376,54 @@ private def analyzeStaticDepGraph? (T : Type) [Target T] (bundle : PolyBundle)
                     readS := listUnionNat readS fnReadStatics[cIdx]!
                     let cs := argSum.getD (cIdx, 0) {}
                     if cs.d1 then
-                      readS := listUnionNat readS aVal
+                      readS := listUnionNat readS ar.d1
                     if cs.dDeep then
-                      let deep := storedClosureOf aVal
+                      let deep1 := storedClosureOf ar.d1
+                      let deep2 := listUnionNat ar.d2 (storedClosureOf ar.d2)
+                      let deep := listUnionNat deep1 deep2
                       readS := listUnionNat readS deep
                       addrS := listUnionNat addrS deep
                   | none =>
-                    let deep := listUnionNat aVal (storedClosureOf aVal)
+                    let aAll := listUnionNat ar.d1 ar.d2
+                    let deep := listUnionNat aAll (storedClosureOf aAll)
                     readS := listUnionNat readS deep
                     addrS := listUnionNat addrS deep
                 | _ =>
-                  let deep := listUnionNat aVal (storedClosureOf aVal)
+                  let aAll := listUnionNat ar.d1 ar.d2
+                  let deep := listUnionNat aAll (storedClosureOf aAll)
                   readS := listUnionNat readS deep
                   addrS := listUnionNat addrS deep
             | .error _ =>
-              let (aVal, aRead) := evalAddrTargetGids locTaint storedOf place
-              let deep := listUnionNat aVal (storedClosureOf aVal)
-              readS := listUnionNat readS (listUnionNat aRead deep)
+              let ar := evalAddrTargetGids2 pts locTaint locIndirectTaint paramOutTaint storedOf place
+              let aAll := listUnionNat ar.d1 ar.d2
+              let deep := listUnionNat aAll (storedClosureOf aAll)
+              readS := listUnionNat readS (listUnionNat ar.read deep)
               addrS := listUnionNat addrS deep
           | _ => pure ()
-        let curTaintSum := locTaint.fold (fun acc _ (gs : List Nat) => acc + gs.length) 0
+        let curTaintSum :=
+          locTaint.fold (fun acc _ (gs : List Nat) => acc + gs.length) 0 +
+          locIndirectTaint.fold (fun acc _ (gs : List Nat) => acc + gs.length) 0 +
+          paramOutTaint.fold (fun acc _ (gs : List Nat) => acc + gs.length) 0
         if addrS.length == prevAddrLen && readS.length == prevReadLen && curTaintSum == prevTaintSum then
           innerConv := true
           break
       if !innerConv then
         throw s!"static initializer dependency inner analysis failed to converge in `{pf.name}`"
-      let retS := locTaint.getD pf.ret []
+      let retS := listUnionNat (locTaint.getD pf.ret []) (locIndirectTaint.getD pf.ret [])
+      let outS : List (Nat × List Nat) :=
+        (List.range pf.args.length).filterMap fun pi =>
+          let gs := paramOutTaint.getD pi []
+          if gs.isEmpty then none else some (pi, gs)
+      let prevOutSum := fnOutStatics[fnIdx]!.foldl (fun acc (_, gs) => acc + gs.length) 0
+      let curOutSum := outS.foldl (fun acc (_, gs) => acc + gs.length) 0
       if addrS.length != fnAddrStatics[fnIdx]!.length ||
           readS.length != fnReadStatics[fnIdx]!.length ||
-          retS.length != fnRetStatics[fnIdx]!.length then
+          retS.length != fnRetStatics[fnIdx]!.length ||
+          curOutSum != prevOutSum then
         fnAddrStatics := fnAddrStatics.set! fnIdx addrS
         fnReadStatics := fnReadStatics.set! fnIdx readS
         fnRetStatics := fnRetStatics.set! fnIdx retS
+        fnOutStatics := fnOutStatics.set! fnIdx outS
         changed := true
     if !changed then
       pass2Conv := true
@@ -3931,8 +6505,10 @@ private def ensureStaticInitBuf? (T : Type) [Target T] (bundle : PolyBundle) (gi
     throw s!"static `{g.name}` (#{g.id}) initializer `{initPf.name}` expects {initPf.args.length} arguments"
   let iTys ← g.initTypeArgs.mapM (resolvePoly? T bundle emptyEnv · true)
   let iConsts ← g.initConstArgs.mapM (resolveConstInt? T bundle emptyEnv)
-  let iTrs ← g.initTraitRefs.mapM (resolveTraitRef? T bundle emptyEnv)
-  let initEnv : MonoEnv := { tyArgs := iTys, constArgs := iConsts, traitArgs := iTrs }
+  let (iTrs, iTrParents) ← resolveTraitRefsWithParents? T bundle emptyEnv g.initTraitRefs
+  let initEnv : MonoEnv := {
+    tyArgs := iTys, constArgs := iConsts, traitArgs := iTrs, traitArgParents := iTrParents
+  }
   let initRetPoly ← match initPf.locals.find? (fun p => p.1 == initPf.ret) with
     | some (_, pty) => pure pty
     | none => throw s!"static initializer `{initPf.name}` missing return local #{initPf.ret}"
@@ -4264,10 +6840,10 @@ def internDropShimForDestruct? (T : Type) [Target T] (bundle : PolyBundle)
       let dEnv : MonoEnv := { tyArgs := dTys, constArgs := dConsts, traitArgs := dTrs }
       let fTys ← methodFun.typeArgs.mapM (resolvePoly? T bundle dEnv · true)
       let fConsts ← methodFun.constArgs.mapM (resolveConstInt? T bundle dEnv)
-      let fTrs ← methodFun.traitRefs.mapM (resolveTraitRef? T bundle dEnv)
+      let (fTrs, fTrParents) ← resolveTraitRefsWithParents? T bundle dEnv methodFun.traitRefs
       let (dropGlueFn, curSt) := internInst st {
         funId := methodFun.funId
-        env := { tyArgs := fTys, constArgs := fConsts, traitArgs := fTrs }
+        env := { tyArgs := fTys, constArgs := fConsts, traitArgs := fTrs, traitArgParents := fTrParents }
       }
       let fnName : FnName := ⟨mkName curSt.nextFnId⟩
       let selfRawPtrTy : Ty := .Ptr (.Raw .None)
@@ -4511,8 +7087,10 @@ mutual
             | .Global gid tArgs cArgs trArgs =>
               let sTys ← tArgs.mapM (resolvePoly? T bundle vtEnv · true)
               let sConsts ← cArgs.mapM (resolveConstInt? T bundle vtEnv)
-              let sTrs ← trArgs.mapM (resolveTraitRef? T bundle vtEnv)
-              let subEnv : MonoEnv := { tyArgs := sTys, constArgs := sConsts, traitArgs := sTrs }
+              let (sTrs, sTrParents) ← resolveTraitRefsWithParents? T bundle vtEnv trArgs
+              let subEnv : MonoEnv := {
+                tyArgs := sTys, constArgs := sConsts, traitArgs := sTrs, traitArgParents := sTrParents
+              }
               internVTable? T bundle gid subEnv curSt fuel'
             | .TraitRef trId =>
               match ← resolveTraitRef? T bundle vtEnv trId with
@@ -4753,8 +7331,10 @@ def lowerConst? (T : Type) [Target T] (bundle : PolyBundle) (env : MonoEnv)
   | .VTablePtr globalId _ tArgs cArgs trArgs =>
     let rTys ← tArgs.mapM (resolvePoly? T bundle env · true)
     let mConsts ← cArgs.mapM (resolveConstInt? T bundle env)
-    let rTrs ← trArgs.mapM (resolveTraitRef? T bundle env)
-    let vtEnv : MonoEnv := { tyArgs := rTys, constArgs := mConsts, traitArgs := rTrs }
+    let (rTrs, rTrParents) ← resolveTraitRefsWithParents? T bundle env trArgs
+    let vtEnv : MonoEnv := {
+      tyArgs := rTys, constArgs := mConsts, traitArgs := rTrs, traitArgParents := rTrParents
+    }
     let (vtName, st') ← internVTable? T bundle globalId vtEnv st
     return (.Constant (.VTablePointer vtName) expectedTy, st')
   | .TraitVTablePtr trId _ =>
@@ -5941,6 +8521,7 @@ def instantiatePolyFunction? (T : Type) [Target T] (bundle : PolyBundle)
       pure none
   let mut noRetagLocals : Std.HashSet Nat := {}
   if !key.cyclicGids.isEmpty || !key.cyclicNoRetagArgs.isEmpty then
+    let outPtrTargets := computeLocalOutPtrTargets pfun
     for (argLoc, idx) in pfun.args.zipIdx do
       if key.cyclicNoRetagArgs.contains idx then
         noRetagLocals := noRetagLocals.insert argLoc
@@ -5954,6 +8535,8 @@ def instantiatePolyFunction? (T : Type) [Target T] (bundle : PolyBundle)
             if polyValueMentionsAny noRetagLocals src then
               if let some dloc := monoPlaceRootLocal? dest then
                 noRetagLocals := noRetagLocals.insert dloc
+              else if let some ptrLoc := monoPlaceDerefRootLocal? dest then
+                noRetagLocals := (outPtrTargets.getD ptrLoc []).foldl (·.insert ·) noRetagLocals
         if let .Call callee _ args ret _ _ := blk.terminator then
           match resolveCalleeFull? T bundle key.env callee with
           | .ok (.staticInitAddr gid) =>
@@ -5962,15 +8545,27 @@ def instantiatePolyFunction? (T : Type) [Target T] (bundle : PolyBundle)
                 noRetagLocals := noRetagLocals.insert rloc
           | .ok (.mono ck) =>
             let argTainted := args.any (polyArgMentionsAny noRetagLocals)
-            let retFromCyclicGid := match cyclicGraph? with
-              | some gr =>
-                match gr.fns.findIdx? (fun (f, e, _) => f == ck.funId && e == ck.env) with
-                | some cIdx => gr.fnRetStatics[cIdx]!.any (key.cyclicGids.contains ·)
-                | none => false
-              | none => false
+            let cIdx? := cyclicGraph?.bind fun gr =>
+              gr.fns.findIdx? (fun (f, e, _) => f == ck.funId && e == ck.env)
+            let retFromCyclicGid := match cyclicGraph?, cIdx? with
+              | some gr, some cIdx => gr.fnRetStatics[cIdx]!.any (key.cyclicGids.contains ·)
+              | _, _ => false
+            let addrFromCyclicGid := match cyclicGraph?, cIdx? with
+              | some gr, some cIdx => gr.fnAddrStatics[cIdx]!.any (key.cyclicGids.contains ·)
+              | _, _ => false
             if argTainted || retFromCyclicGid then
               if let some rloc := monoPlaceRootLocal? ret then
                 noRetagLocals := noRetagLocals.insert rloc
+            if argTainted || addrFromCyclicGid then
+              noRetagLocals := args.foldl (fun acc a =>
+                let acc1 := match a with
+                  | .ByValue (.AddrOf p _) | .InPlace p =>
+                    match monoPlaceRootLocal? p with
+                    | some tloc => acc.insert tloc
+                    | none => acc
+                  | _ => acc
+                (polyArgLocalIds a).foldl (fun acc2 lid =>
+                  (outPtrTargets.getD lid []).foldl (·.insert ·) acc2) acc1) noRetagLocals
           | _ => pure ()
       if noRetagLocals.size == prevSz then
         locConv := true
@@ -6005,16 +8600,29 @@ def instantiatePolyFunction? (T : Type) [Target T] (bundle : PolyBundle)
           mStmts := mStmts ++ [.PlaceMention mDp]
           cur := stD
         let (ms, st') ← match s with
-          | .Assign dest (.GetDiscriminant _ (some ptId)) => do
+          | .Assign dest (.GetDiscriminant place (some ptId)) => do
             let mPt ← resolvePolyTy? T bundle key.env ptId
             match mPt with
-            | .Enum .. => lowerStmt? T bundle key.env s cur promotedSubs noRetagLocals localTrees
+            | .Enum _ enumDiscTy _ _ _ =>
+              let (mDest, st1) ← lowerPlace? T bundle key.env dest cur promotedSubs noRetagLocals localTrees
+              match placeExprTy? localsMap mDest with
+              | some (.Int destIt) =>
+                if destIt != enumDiscTy then
+                  let (mPlace, st2) ← lowerPlace? T bundle key.env place st1 promotedSubs noRetagLocals localTrees
+                  pure (.Assign mDest (.UnOp (.Cast (.IntToInt destIt)) (.GetDiscriminant mPlace)), st2)
+                else
+                  lowerStmt? T bundle key.env s cur promotedSubs noRetagLocals localTrees
+              | _ =>
+                lowerStmt? T bundle key.env s cur promotedSubs noRetagLocals localTrees
             | _ =>
               let (mDest, st1) ← lowerPlace? T bundle key.env dest cur promotedSubs noRetagLocals localTrees
               if placeExprTy? localsMap mDest == some unitTy then
                 pure (.Assign mDest (.Tuple [] unitTy), st1)
               else
-                pure (.Assign mDest (.Constant (.Int 0) (.Int u8IntTy)), st1)
+                let destIntTy := match placeExprTy? localsMap mDest with
+                  | some (.Int it) => it
+                  | _ => u8IntTy
+                pure (.Assign mDest (.Constant (.Int 0) (.Int destIntTy)), st1)
           | _ => lowerStmt? T bundle key.env s cur promotedSubs noRetagLocals localTrees
         mStmts := mStmts ++ [ms]
         cur := st'
@@ -6157,47 +8765,32 @@ def instantiatePolyFunction? (T : Type) [Target T] (bundle : PolyBundle)
               (some afterBb) uwBb? cur effInStaticInit calleeCyclicArgs key.cyclicGids cyclicGraph?
             cur := st2
             pure dropTerm
-      | .Call callee _ args _ nextOpt _ => do
+      | .Call callee _ args ret nextOpt _ => do
         let rc ← resolveCalleeFull? T bundle key.env callee
-        let elidePlace? : Option (Option PolyPlaceExpr) ← match rc with
-          | .noopDestruct =>
-            match args with
-            | [.ByValue (.AddrOf p _)] => pure (some (some p))
-            | _ => pure (some none)
-          | _ =>
-            match callee, args with
-            | .Trait trId _ _ _ _ _, [.ByValue (.AddrOf p _)] =>
-              let dRef ← resolveTraitRef? T bundle key.env trId
-              let isDestruct := match traitRefDeclId? bundle dRef with
-                | some tid => isDestructTraitDecl bundle tid
-                | none => false
-              if isDestruct && (destructRefNeedsDrop? T bundle dRef).toOption == some false then
-                pure (some (some p))
-              else
-                pure none
-            | .Fun fref, [.ByValue (.AddrOf p _)] =>
-              match resolveDestructFunAsRef? T bundle key.env fref with
-              | .ok (some dRef) =>
-                if (destructRefNeedsDrop? T bundle dRef).toOption == some false then
-                  pure (some (some p))
-                else
-                  pure none
-              | _ => pure none
-            | _, _ => pure none
-        match elidePlace? with
-        | some (some p) =>
-          let discPlaces ← collectPlaceNonEnumDiscPlaces? T bundle key.env p
-          for dp in discPlaces do
+        match rc with
+        | .noopDestruct =>
+          match args with
+          | [.ByValue (.AddrOf p _)] =>
+            let discPlaces ← collectPlaceNonEnumDiscPlaces? T bundle key.env p
+            for dp in discPlaces do
+              let (mDp, stD) ← lowerPlace? T bundle key.env dp cur promotedSubs noRetagLocals localTrees
+              mStmts := mStmts ++ [.PlaceMention mDp]
+              cur := stD
+            let (mP, _, st1) ← lowerPlaceCore? T bundle key.env p cur promotedSubs noRetagLocals true localTrees
+            cur := st1
+            mStmts := mStmts ++ [.PlaceMention mP]
+          | _ => pure ()
+          let retDiscPlaces ← collectPlaceNonEnumDiscPlaces? T bundle key.env ret
+          for dp in retDiscPlaces do
             let (mDp, stD) ← lowerPlace? T bundle key.env dp cur promotedSubs noRetagLocals localTrees
             mStmts := mStmts ++ [.PlaceMention mDp]
             cur := stD
-          let (mP, _, st1) ← lowerPlaceCore? T bundle key.env p cur promotedSubs noRetagLocals true localTrees
-          cur := st1
-          mStmts := mStmts ++ [.PlaceMention mP]
+          let (mRet, stR) ← lowerPlace? T bundle key.env ret cur promotedSubs noRetagLocals localTrees
+          cur := stR
+          if placeExprTy? localsMap mRet == some unitTy then
+            mStmts := mStmts ++ [.Assign mRet (.Tuple [] unitTy)]
           pure (match nextOpt with | some nb => .Goto ⟨mkName nb⟩ | none => .Unreachable)
-        | some none =>
-          pure (match nextOpt with | some nb => .Goto ⟨mkName nb⟩ | none => .Unreachable)
-        | none =>
+        | _ =>
           let discPlaces ← collectTermNonEnumDiscPlaces? T bundle key.env blk.terminator
           for dp in discPlaces do
             let (mDp, stD) ← lowerPlace? T bundle key.env dp cur promotedSubs noRetagLocals localTrees
@@ -6531,6 +9124,11 @@ def monomorphizeWithWarnings? (T : Type) [Target T] (bundle : PolyBundle) (fuel 
       throw s!"missing bytes for global `{g.name}` (#{g.id})"
   for (gname, mg) in st.promotedGlobals do
     globalsMap := (globalsMap.insert gname mg).2
+
+  for (key, _) in st.assigned.reverse do
+    if let .ok pfun := findFun? bundle key.funId then
+      if let some w := pfun.synthWarning? then
+        st := addWarning st w
 
   return ({
     functions
