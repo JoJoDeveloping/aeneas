@@ -624,49 +624,60 @@ def HiInstCtx.toInstCtx (hκ : HiInstCtx T GF Eff pc) : InstCtx T GF pc SemCtx.e
 ```
 In `Proofs/Aeneas/HiRel/ValSubstByVal.lean` (~150 lines), `ownValPlace_subst_of_val` / `shrValPlace_subst_of_val` induct on `(sizeOf v, aliasFuel)` over `SemCtx.empty`, supporting transparent `Box`-recursive ADTs (`enum List<T> { Nil, Cons(T, Box<List<T>>) }`) across generic call boundaries (`P1-5`).
 
-#### 5.2.2 Linear & `ShrWit`-Fractional Resource Accounting in `CharonStateInterp` (`P0-1`, `P1-4`)
-- **Unique Symbolic Variables (`v_sym = .sym σ τ`)**: By `PartialStateWF.uniqueSym`, each `σ` occurs at most once in `Ω`, holding linear `H_τ.ownRel γt a v_llbc` (`Move` transfers it; `CopyVal` duplicates it via `[HiCopy H_τ]`; overwriting/forgetting drops it via `BI.affine`).
-- **Combined Layer 2+3 Detached Loan Tokens (`hiLoanMutTok` & `hiLoanShrTok`)**:
-  - `hiLoanMutTok hκ γt ℓ τ a := ∃ p v, (ℓ ↦addr p) ∗ H_τ.ownHiPlace γt p a v` (covering both sized types and DST `[T]` via `ValOwnDst.ownSlicePlace`, with `&mut [T]` stored in `LLBCFrame` as `.borrowRes ℓ`, `P1-4`!).
-  - `hiLoanShrTok hκ γt q ℓ τ a w u := ∃ p, (ℓ ↦addr p) ∗ H_τ.shrHiPlace γt q p a w u` (where `(u : LLBCVal, w : H_τ.ShrWit, a : H_τ.HiTy)` is pinned in `S : ShrCtx` at shared-loan creation via `H_τ.hi_share`, and splits/recombines cleanly at fraction `q` via `H_τ.shrRel_fractional`!).
+#### 5.2.2 Linear, Physical-Loan `ShrLoanPool`, & `LLBCFrame`-Coherent Resource Accounting in `CharonStateInterp` (`P0-1`, `P1-4`, `RV1-P0-1..5`, `RV2-P0-1..4`, `RV2-P1-1`)
+- **Unique Symbolic Variables, Uniform Erased-ADT Give-Back Slots, & `HiCarrierBridge` (`RV1-P0-5a`, `RV2-P1-1`)**:
+  - `HiCarrierBridge (env : HiTypeEnv T GF Eff pc) (ctx : PolyTyCtx Eff krate fd)` bridges `ctx.carrier τ` (`evalHiCarrier`: `UScalar 64`, `List` arrays, `rightProdType` tuples, `adtCodec`) and `(env.resolve? τ).HiTy` (`((Target.ptrSize T).bytesNat * 8) = 64`, length-subtyped arrays, `FieldHiList.HiTy`, `structHiTyRel`/`enumHiTyRel`) via `rel : ∀ τ H, env.resolve? τ = some H → ctx.carrier τ → H.HiTy → Prop`.
+  - **Uniform Erased-ADT Give-Back Slot Type (`RV2-P1-1`, `RV3-P1-1`)**: Both `SymTy.giveBackSlotTy?` (`InferRemSlots.lean:414`) and `combineTupleBackTy` (`SubstInitFinalDagFanout.lean:106`, plus `reconstructFlatBackVal?` at `:484`) return the erased ADT carrier `some (.adt id (rs.map fun _ => .erased) (ts.map SymTy.eraseSlotTy) cs (trs.map SymTraitRef.eraseSlotRegions))` whenever `rs.any (R.contains ·) || !ts'.isEmpty` (and `mergeGiveBackSlot?`, `extractGiveBackSlotFromCarrier?`, `prePackAdtBacks`, and `relayValToSymBAtSlot` all test `(ty.giveBackSlotTy? [r]).isSome` and pack/unpack via `adtCodec`), so borrow-bearing generic ADTs with `rs = []` (`Option<&'a mut T>` including the `None` arm, `Result<&'a mut A, &'b mut B>`, `Pair<&'a mut T>`) have exact give-back slot agreement while preserving `.isSome` / `= none` across all Mode-2 `Sym/Gen/*` theorems.
+  - `SymEnvCoherence` ties every `.sym σ τ` in `Ω` (`PartialStateWF.uniqueSym`) to `Γ.Binds σ H a_hi`, `env_exec.vals σ τ = some a_l1`, and `bridge.rel τ H hres a_l1 a_hi`; ties every `.symB σ τ` to `Γ_symB.get? σ = some e` (`EvalSymVal ... e.valSym e.origTy a_l1`); and ties every pinned `S.Pins ℓ_phys H a_hi w u` to its snapshot, yielding total **`CharonStateInterp_evalSymVal_total`**.
+- **Combined Layer 2+3 Detached Loan Tokens, Wide-Pointer Slice Unsizing, & `RootLoanMapInj` (`RV1-P0-5b`, `RV2-P0-1`, `RV2-P0-3`)**:
+  - `hiLoanMutTok H γt ℓ_phys a := ∃ p v, (ℓ_phys ↦addr p) ∗ H.ownHiPlace γt p a v` and `hiLoanShrTok H γt q ℓ_phys a w u := ∃ p, (ℓ_phys ↦addr p) ∗ H.shrHiPlace γt q p a w u`.
+  - **Derived Wide-Loan Slice Unsizing (`RV2-P0-3`, `RV3-P0-3`)**: Because MiniRust `ConstructWidePointer` widens thin `[T; N]` pointer `p_thin` (`L ℓ ↦addr p_thin`, `metadata = none`) to `p_wide` (`metadata = some (.ElementCount N)`) while `EvalRval.unsizeArray{Mut,Shr}` keeps symbolic loan `ℓ`, `OwnValLoanFrac` (`OwnValCore.lean`) at `.ref _ (.slice elemTy) .Shared` and `.Mut` permits a **derived wide physical loan `ℓ_w`** (`ℓ_w = L ℓ` for native slices, or `(ℓ_w ↦addr p_wide)` widening `L ℓ`'s thin `[T; N]` place with 0-step `ValOwnDst` array↔slice reinterpretation), paired with `coerceEndedMutVal` (`(.array elemTy len, .slice _ es)` ↦ `(.array elemTy es)` when `es.length == len`) in `ReorgOne.endMutLoan` and `EvalSymVal.arrayAsSlice` in `SemanticsITreeCore` / `DagOutlivesPrepExpr` so ending `&mut [T]` and copying/returning `&[T]` preserve exact symbolic typing.
+  - **`RootLoanMapInj` (Allowing 0-Step Virtual Loan Aliases, `RV2-P0-1`)**: Because 0-step `expandSymRefMut`, `expandSymRefShr`, `reborrowMutBorAbs`, and `reborrowMutLoanAbs` allocate fresh symbolic loans `ℓ_fresh` aliasing the unchanged physical `LLBCVal` loan (`L' ℓ_fresh = L ℓ₀`), `L` is NOT globally injective on all symbolic loans; instead **`RootLoanMapInj`** enforces injectivity of `L` on **physical root loans** (the distinguished root symbolic loans `ℓ_root` of `LocalShrLoanLedger`, `Ω.staticLoans` where `L = id`, and concrete owner-place `.loanMut` roots, plus `ExtMutInNonEndAbs` for external loans). Fresh physical root loans allocate via `loanAddrTok_alloc_cofinite` outside all mapped physical loans.
+- **Physical-Loan-Indexed `Qp` Ledger (`InterpAbsEntriesF` + `SymBShrReachableShadowed` + `AliasLoanShadowed`, `RV1-P0-1..2`, `RV2-P0-1..2`)**:
+  - **Explicit `AbsEntryFrac` (`RV1-P0-1`)**: `InterpAbsEntriesF env L Γ Γ_symB S γt es (qs : List (Option Qp))` assigns explicit `some q` to every `.borrowShr ℓ _` entry.
+  - **`SymHole`-Only `LocalShrLoanLedger`, `RootShrShadowed`, & `StateRelStepWithEnv.splitProjAdt` (`RV2-P0-2c,d`, `RV3-P0-1a`)**: Because `InterpAbsEntry` (`OwnValSplitAbs.lean:885–892`) on an `absHole` `.loanShr ℓ snap` holds only `OwnValLoanFrac ... snap` (never a physical `OwnValPlace`), `endShrLoan` on `absHole` and `absEndSharedLoanDrop` need **zero** physical `LUpd` (`0` `q_ret = 1` obligation), whereas `LocalShrLoanLedger` tracks **only** `SymHole`-hosted physical shared loans (`h.read? Ω = some (.loanShr ℓ_root snap)`). By `CountingWF` (`AtMostOneLoan`), `.loanShr ℓ_root` never appears in `Ω.abs`, so `MergeAbs.shrCancel` stays **100% unrestricted** (preserving `JoinCollapse.lean` Canary 3 `Some(&'0 x)` vs `None`!) while `.borrowShr ℓ_root` in `A_anc` anchors the entire projector/alias DAG (`RootShrShadowed`: every active `.symB σ`, `.projBorrows σ`, and virtual alias `ℓ_v` holding fraction of `L ℓ_root` implies `Ω.containsBorrowShr ℓ_root = true`). Meanwhile, `StateRelStepWithEnv.splitProjAdt` wraps `env.backs A.id` (packing `(.proj σ r)` from `fieldSlotTy` to `adtSlotTy` via `adtCodec` + `mergeGiveBackSlot?` on `.projLoans`, and unpacking `adtSlotTy` to `fieldSlotTy` via `extractGiveBackSlotFromCarrier?` on `.projBorrows`), keeping `splitProjAdtEntry?` unrestricted as well.
+  - **Physical-Loan `LocalShrLoanLedger` & `StaticShrLoanReserve` (`RV2-P0-1`, `RV3-P0-1b`)**:
+    - *Local physical shared loans `ℓ_phys` (with root symbolic `.loanShr ℓ_root snap`, `L ℓ_root = ℓ_phys`)*: `LocalShrLoanLedger` holds `S.get? ℓ_phys = some e`, return bucket `q_ret : Option Qp`, stored 0-step `.compound` unshare wand, **`optQpVal q_ret + stateShrFracSumPhys Ω Γ_symB L F_loc F_anon F_abs ℓ_phys = 1`** (summing over **all** symbolic loans `ℓ` with `L ℓ = ℓ_phys`), and **`AliasLoanShadowed`** (`∀ ℓ_v ≠ ℓ_root, L ℓ_v = ℓ_phys → stateShrFracSumSym ... ℓ_v = 0 ∨ Ω.containsBorrowShr ℓ_root = true`, excluding `.borrowRes`!). Thus `endShrLoan` (`¬ Ω.containsBorrowShrRes ℓ_root`) gives `q_ret = 1` and `activateResBor` (`¬ Ω.containsBorrowShr ℓ_root`) gives `optQpVal q_ret + q_resBor = 1` to physically unshare `ℓ_phys`, while `endShrLoan` on a virtual alias `ℓ_v` (from `expandSymRefShr`) is a 0-step ghost step!
+    - *Static `ℓ ∈ Ω.staticLoans`*: `StaticShrLoanReserve` pins `(w_e, u_e)` once on first materialization and halves `q_res : Qp` on subsequent reads.
+- **`LLBCFrame` (`locOwn γf`) Non-Duplication, `SymEval.call` Destination-First Deinit, & `BoxDerefPtrCoherence` (`RV1-P0-4`, `RV2-P0-4`)**:
+  - `CharonStateInterp` stores `localPlace ∗ locOwn γf (.alloc id) pty v_llbc ∗ OwnValLoanFrac ...` for `.live v_sym` (opened to `OwnValPlace` via **`lupd_local_ownValPlace_acc`**, with an optional `DropGlueRootSlot` override on local `1` in `M65` pairing `locOwn γf (.alloc id_1) (.RawPtr) (.rawPtr p_target.ptr)` with `(L ptrLoan ↦addr p_target) ∗ H_ty.ownPlace γt p_target v_in_llbc ∗ OwnValLoanFrac ... v_in ty v_in_llbc`, `RV3-P1-2`), `localPlace ∗ locOwn γf (.alloc id) pty .bot` for `.dead` `x = 0 ∨ x ≤ argCount`, `⌜fr.locals.get ⟨mkName x⟩ = none⌝` for `.dead` `x > argCount`, `locOwn γf (.anon u) pty v_llbc ∗ OwnValLoanFrac ...` for `Ω.anons`, and **`BoxDerefPtrCoherence`**.
+  - **Destination-First `SymEval.call` Matching MiniRust `prepareForInplacePassingLang` (`RV2-P0-4`)**: In MiniRust (`LangWP.lean:1073, 1173`), `Terminator.Call` evaluates `ret_expr` FIRST and **deinitializes `ret_place` (`deinitLang`) BEFORE `evalArgumentsLang`**. Therefore `SymEval.call` (and `dagPrep_checkStraightStep?` `.Call`) evaluates `dest` first (`let env₀ ← it_dest env`), checks `v_old.hasNoLoansOrBorrows`, and writes `.bot τ_dest` into `h_dest` (`Ω_preArgs`) **before** `EvalOperands ... Ω_preArgs c.args`, matching `AstWPCall.last_call_lfn_{live,uninit}` 1-for-1 with `0` `Proofs/LLBC/` edits!
 
-#### 5.2.3 Associated-Type-Aware `PolyFnITreeModel`, `aeneasPolyFnSpec`, & `InterpAbsDag` (`P1-1`, `P1-4`, `P1-6`)
+#### 5.2.3 Associated-Type-Aware `PolyFnITreeModel`, `aeneasPolyFnSpec`, & Partial-Input-Safe `InterpAbsBack` / `InterpAbsDag` (`P1-1`, `P1-4`, `P1-6`, `RV1-P0-3`, `RV2-P0-2`)
 
-Notice (`P1-6`) that `TraitDictTuple` receives `layouts` (so trait methods like `Vec`-building `FromIterator::from_iter` can depend on `RustLayout`), and **`ParamTuple` and `ReturnAndBackTuple` depend on `dicts`** (because Rust parameter and return types frequently project associated types such as `I::Item` or `<T as Deref>::Target` from `dicts`!):
+On disk (`M21`), backward closures execute as `SlotValMap ctx` transformers (`env.backs`), with `applySlotClosureToMap` guarding **strictly on `if (m firedKey).isSome then pure m`**, stamping `firedKey : BackSlotKey`, and **preserving `inKeys` without erasing them when `outKeys = []`** (`RV2-P0-2a`, `RV3-P0-2`), while `packActiveProjTuple`, `prePackAdtBacks`, and `execEndAbsBack` `childPreStep` **never fabricate missing active sub-slots from stale `a_orig`** (`RV3-P0-2`, writing `(.proj σ r)` / `(.loanInner ℓ r)` iff all active sub-slots are present!) and `CharonStateInterp` tracks `AllFiredInSlots : firedKeysAll ⊆ dom(env_exec.slots)`:
 
 ```lean
-/-- Polymorphic Layer-1 `ITree` model of `fd`, supporting associated types (`I::Item`) in
-    parameter and return signatures via dependent `dicts` (`P1-6`): -/
-def PolyFnITreeModel (Eff : _root_.ITree.Effect.{0})
-    (krate : MiniRust.LLBC.Crate) (fd : MiniRust.LLBC.FunDecl) : Type 1 :=
-  ∀ (tyCarriers : Fin fd.generics.numTypes → Type)
-    (constVals  : Fin fd.generics.numConsts → Int)
-    (layouts    : Fin fd.generics.numTypes → RustLayout)
-    (dicts      : TraitDictTuple Eff krate fd tyCarriers constVals layouts),
-    ParamTuple krate fd tyCarriers constVals dicts →
-    _root_.ITree.ITree (termE ⊕ₑ Eff)
-      (ReturnAndBackTuple Eff krate fd tyCarriers constVals dicts)
-
-/-- `NaPool γt (↑unsyncN)`-threading DAG region abstraction (`P1-1`, `P1-4`; quantifies universally over
-    `TermPost'` so 0-step ghost backward closures `v_back` cannot trigger machine termination `termE`
-    yet compose directly with `wpWith_bind` under any ambient `TermPost`!): -/
-def InterpAbsDag ... (A : RegionAbs) (v_back : InTuple → _root_.ITree.ITree (termE ⊕ₑ Eff) OutTuple) :
-    IProp GF :=
+/-- `SlotValMap`-indexed backward-closure specification (`InterpAbsBack`) with:
+    (1) explicit `qs : List (Option Qp)` (`InterpAbsEntriesF`),
+    (2) partial-input purity & monotonicity (for stage-1 `f₁ m_in` inside `composeBacks` = `f₁; f₂; f₁` when `A₁`
+        waits on `A₂`'s cancelled output key `k`, `RV2-P0-2b`), and
+    (3) total-input single-fire `wpWith` wand stamping `firedSet` with `PureRelayEq` post-firing idempotency: -/
+noncomputable def InterpAbsBack ...
+    (A : RegionAbs) (qs : List (Option Qp))
+    (back : SlotValMap ctx → _root_.ITree.ITree (termE ⊕ₑ Eff) (SlotValMap ctx)) : IProp GF :=
   iprop(
-    (NaPool γt (↑unsyncN) -∗
-      HiShrLoanInputs hκ γt L S A -∗ ProjShrInputs A ={⊤}=∗
-      NaPool γt (↑unsyncN) ∗ HiShrBorrowOutputs hκ γt L S A ∗ ProjShrOutputs A) ∧
-    (∀ (a_in : InTuple) (TermPost' : TerminationInfo → IProp GF) (Ψ : OutTuple → IProp GF),
-      wpWith (MSpecs γt) ⊤ TermPost' (v_back a_in) Ψ -∗
-      NaPool γt (↑unsyncN) -∗
-      HiMutLoanInputs hκ γt L A a_in -∗
-      HiShrLoanInputs hκ γt L S A -∗ ProjInputs A ={⊤}=∗
-        ∃ (a_out : OutTuple),
-          NaPool γt (↑unsyncN) ∗ Ψ a_out ∗
-          HiMutBorrowOutputs hκ γt L A a_out ∗
-          HiShrBorrowOutputs hκ γt L S A ∗ ProjOutputs A))
+    InterpAbsEntriesF env L Γ Γ_symB S γt A.entries qs ∗
+    ∃ (firedSet : List BackSlotKey) (wireIn wireOut : List (BackSlotKey × SymTy)),
+      ⌜(∀ m, SlotMapDisjoint m firedSet → ¬ SlotMapHasKeys m (absInKeys A ++ wireIn) →
+          ∃ m', PureRelayEq (back m) m' ∧ SlotMapExtends m m' ∧ SlotMapDisjoint m' firedSet)⌝ ∗
+      (∀ (m_in : SlotValMap ctx) (TermPost' : TerminationInfo → IProp GF),
+        ⌜SlotMapDisjoint m_in firedSet ∧ SlotMapHasKeys m_in (absInKeys A ++ wireIn)⌝ -∗
+        NaPool γt (↑unsyncN) -∗
+        InterpAbsInEntries env ctx bridge L γt m_in A.entries -∗
+        WireInRes env ctx bridge L γt wireIn m_in -∗
+        wpWith (MSpecs γt) ⊤ TermPost' (back m_in) (fun m_out =>
+          ⌜SlotMapExtends m_in m_out ∧ SlotMapAllFired m_out firedSet ∧
+            (∀ m_ext, SlotMapExtends m_out m_ext → PureRelayEq (back m_ext) m_ext)⌝ ∗
+          NaPool γt (↑unsyncN) ∗
+          InterpAbsOutEntries env ctx bridge L Γ Γ_symB S γt m_out A.entries qs ∗
+          WireOutRes env ctx bridge L γt wireOut m_out)))
 ```
-And **`aeneasPolyFnSpec MSpecs TermPost krate fd fModel hκ hvalid : LFnSpec GF`** includes **`NaPool γt (↑unsyncN)`** + parameter `hiOwnVal` / `hiShrTokBag` + `wpWith ... TermPost (fModel ... a_args) Ψ_ret` in `Pre`, and returns **`NaPool γt (↑unsyncN)`** + `ret_mv` (`hiOwnVal`) + `Ψ_ret (a_ret, backs)` + `InterpAbsDag` wands in `Post`!
+- **Whole-DAG `InterpAbsDag`**: Pairs `([∗list] i ↦ A ∈ Ω.abs, InterpAbsBack ... A (F_abs i) (env_exec.backs A.id))` with **`WireSlotBag`** and `AllFiredInSlots`.
+- **Upfront 3-File `M47` Decomposition (`OwnStateCore.lean` + `OwnStateAbs.lean` + `OwnState.lean`)**:
+  1. `M47a` `IrisWP/OwnStateCore.lean`: `HiCarrierBridge`, `RootLoanMapInj`, `SymBShrReachableShadowed`, `AliasLoanShadowed`, physical-loan `LocalShrLoanLedger` + `StaticShrLoanReserve`, `BoxDerefPtrCoherence`, `OwnLocalSlot`/`OwnAnonSlot`, and `lupd_local_ownValPlace_acc`.
+  2. `M47b` `IrisWP/OwnStateAbs.lean`: `InterpAbsInEntry`, `InterpAbsOutEntry`, `WireSlotBag`, partial-input-safe `InterpAbsBack`, `InterpAbsDag`, `InterpAbsBack_composeBacks`, `InterpAbsBack_of_applySlotClosureToMap`, and `InterpAbsDag_endAbs_fire`.
+  3. `M47` `IrisWP/OwnState.lean`: `@[irreducible] CharonStateInterp` (+ single-local / single-anon / single-abs / `shrPool` focus lemmas + `CharonStateInterp_evalSymVal_total`) and `LLBC.lfn_spec`-targeted `aeneasPolyFnSpec`, `dropGlueFnSpec`, `shallowBoxDropFnSpec`, and `CalleeSpecsSound`.
 
 #### 5.2.4 Dedicated `DropGlueSpec`, `ShallowBoxDropSpec`, & `FinalSymDropGlue` (`P0-E`, `P1-1`, `P1-6`, `R3-P1-2`, `R4-P3-1`)
 - `dropGlueFnSpec pc MSpecs H mk : LFnSpec GF` takes raw pointer `[(.Ptr p.ptr, .Ptr (.Raw mk))]` + `NaPool γt (↑unsyncN)` + `H.ownHiPlace γt p a v` + `wpWith ... (H.dropItree a) Ψ` in `Pre`, and returns `NaPool γt (↑unsyncN)` + `H.deinitPlace p` (`live_place_pts_uninit` for sized `H`, `live_typed_slice_pts_uninit` for unsized `[T]` under `Box<[T]>`, `R4-P3-1`) + `Ψ ()` in `Post`!
@@ -693,16 +704,16 @@ theorem fn_sound_charon_poly ...
         (fnName : FnName) (mfn : MiniRust.Function),
         ⌜tbl.fnOfKey { funId := fd.id, env := hκ.toInstCtx.monoEnv } = some fnName ∧
           pc.env.prog.functions.get fnName = some mfn ∧
-          StandardFunInst T pc.bundle pc.env.prog tbl pf hκ.toInstCtx.monoEnv mfn⌝ -∗
+          LLBC.Poly.AstFunInst T pc.bundle pc.env.prog tbl pf hκ.toInstCtx.monoEnv mfn⌝ -∗
         lfn_wp pc TermPost mfn
           (aeneasPolyFnSpec MSpecs TermPost krate fd f_poly_itree hκ hvalid)
 ```
 
-### 5.4 Dual-Mode Generic Instantiation (`Mode 1: Region-Free {α : Type}` vs `Mode 2: Full Borrow-Bearing Matrix`, `P0-C`, `D4`, `[AU-3]`)
+### 5.4 Dual-Mode Generic Instantiation (`Mode 1: Region-Free {α : Type}` vs `Mode 2: Full Borrow-Bearing Matrix`, `P0-C`, `D4`, `[AU-3]`, `RV2-P1-2`)
 
 From **one single polymorphic certificate `BorrowChecksCharonGen`**:
-- **Mode 1 (`hasNoRegions = true`)**: Instantiates the single polymorphic `{α₀ ... : Type}` Lean `ITree` function `f_poly_itree` via `HiInstCtx` (supporting associated types `I::Item` via dependent `dicts`).
-- **Mode 2 (Borrow-Bearing Generic Instantiation Matrix — Porting `aeneas-unsafe` Stages 3, 3b-1..3, 4 & `673ce6a..442334a`)**: Decomposed across `Proofs/Aeneas/Sym/Gen/*` (`9` modular `< 2,400`-LOC companion files) so a single generic derivation lowers without re-borrow-checking the body across:
+- **Mode 1 (`hasNoRegions = true`)**: Proved directly in **`M66` (`IrisWP/FnSoundTop.lean`)**, instantiating the single polymorphic `{α₀ ... : Type}` Lean `ITree` function `f_poly_itree` via `HiInstCtx` (`BorrowChecksCharonGen → lfn_wp mfn (aeneasPolyFnSpec ...)`, supporting associated types `I::Item` via dependent `dicts`).
+- **Mode 2 (Borrow-Bearing Generic Instantiation Matrix — Porting `aeneas-unsafe` Stages 3, 3b-1..3, 4 & `673ce6a..442334a`; Soundness Separation `RV2-P1-2`)**: Because instantiating a type parameter `T` with a borrow-bearing type (`T = &'2 mut U`) **changes the Layer-1 Lean `ITree` return type** from `fd`'s region-free signature to the region-expanded `substGSymFunSig` (adding backward closures for `'2`), Mode-2 soundness does NOT cram into `fd`'s fixed-signature `aeneasPolyFnSpec`. Instead, `Proofs/Aeneas/Sym/Gen/*` (`M27..M35`) lowers the symbolic borrow-checking derivation to the region-expanded signature `substGSymFunSig`, and `FnSoundTop` (`M66` / `M66b` `FnSoundMode2`) applies `M64`'s `fn_sound_charon_sig` to the lowered `substGSymFunSig`-typed `aeneasMode2FnSpec` (`lfn_wp mfn (aeneasMode2FnSpec ...)`), covering:
   1. **Single- & Multi-Lifetime Fan-Out + Repeated Lifetimes Inside `T` (`ValidTySubstMulti` without `allRegions.Nodup`)**: Supports `T = &'2 mut U`, `(&'2 mut U, &'3 mut V)`, same-lifetime mutable pairs `(&'2 mut U, &'2 mut V)`, mixed `(&'2 mut U, &'2 V)`, shared pairs `(&'2 U, &'2 V)` (0-`HiTy` `.symProj` links under `hasMutSignature = true`), and 3-leaf mixed `((&'2 mut U, &'3 mut V), &'2 mut W)` via `mapRegionDedup`, `substGAbsProjDedup?`, `combineTupleBackTy`, and grouped leaf-abstraction merging (`GenExpandFanoutMerge.lean`).
   2. **Shared-Borrow `&'a U` Lift Under `&'0 mut T` (`Stage 3b-1`)**: Transfers concrete `.borrowShr` leaves linearly into `A_pipe` while conserving `borLeavesFrac` across `splitPendingMutBorrow{,Multi}` (`swap<'0, &'2 U>`, `choose<'0, &'2 U>`, `f_mut2<'0, '1, &'2 U>`).
   3. **Expand-Mode Generic-Calling-Generic Composition (`GenExpandCall.lean`)**: Supports `expandRefMut = true` across `.callSymbolic` and `.mergeAbs` (`MergeAbsGen.projCancel` → `MergeAbs.mutCancel`), verifying compositions like `apply_id_twice<&'2 mut U>`.
@@ -766,7 +777,7 @@ structure CrateLoweringAndMonoCerts (T : Type) [Target T]
     ∀ env fnName mfn,
       tbl.fnOfKey { funId := fid, env } = some fnName →
       prog.functions.get fnName = some mfn →
-      LLBC.Poly.StandardFunInst T bundle prog tbl pf env mfn
+      LLBC.Poly.AstFunInst T bundle prog tbl pf env mfn
 
 def GlobalAndFnInitResources (T : Type) [Target T] {GF : BundledGFunctors} [BasicMemGS T GF]
     (env : GlobalEnv (BasicMem T)) (prog : MiniRust.Program) : IProp GF :=
