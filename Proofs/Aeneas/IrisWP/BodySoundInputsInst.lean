@@ -2126,6 +2126,7 @@ noncomputable def mkBodySoundLinkInputs
   hstmtToCallAst c dest uw h := mkStmtToCallFdAstWf c dest uw h.1
   hstmtToRval _ _ hnb h := mkStmtToRvalWf _ _ hnb h.1
   hstmtToSwitchOp _ _ h := mkStmtToSwitchOpWf _ _ h.1
+  hstmtToAssertOp a uw h := (mkStmtToAssertOpWf a uw h.1).2
   hdropArg := hdropArg
   hrefId := mkHrefId_of_bundleEnumsAlign halign
   reorgLeaves := reorgLeaves
@@ -2201,6 +2202,7 @@ noncomputable def mkBodySoundLinkInputs_allCopyEnums
   hstmtToCallAst c dest uw h := mkStmtToCallFdAstWf c dest uw h.1
   hstmtToRval _ _ hnb h := mkStmtToRvalWf _ _ hnb h.1
   hstmtToSwitchOp _ _ h := mkStmtToSwitchOpWf _ _ h.1
+  hstmtToAssertOp a uw h := (mkStmtToAssertOpWf a uw h.1).2
   hdropArg := hdropArg
   hrefId := mkHrefId_of_bundleEnumsAlign halign
   reorgLeaves := reorgLeaves
@@ -2284,6 +2286,7 @@ noncomputable def mkBodySoundLinkInputs_noEnumSwitches
   hstmtToCallAst c dest uw h := mkStmtToCallFdAstWf c dest uw h.1.1
   hstmtToRval _ _ hnb h := mkStmtToRvalWf _ _ hnb h.1.1
   hstmtToSwitchOp _ _ h := mkStmtToSwitchOpWf _ _ h.1.1
+  hstmtToAssertOp a uw h := (mkStmtToAssertOpWf a uw h.1.1).2
   hdropArg := hdropArg
   hrefId := mkHrefId_of_bundleEnumsAlign halign
   reorgLeaves := reorgLeaves

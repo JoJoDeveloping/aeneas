@@ -421,6 +421,11 @@ theorem mkEvalBoolScrutSound
     {ci : AstCallerInfo T ac} {TermPost : TerminationInfo → IProp GF}
     {extHook : CharonExtPinHook T GF sc}
     (hstab : CharonExtPinExprStable sc extHook)
+    {stmtWf : MiniRust.LLBC.Reg.Statement → Prop}
+    (hstmtToSwitchOp : ∀ d brs, stmtWf (.Switch d brs) →
+      checkOperandAstWf krate fd sc.ctx.aliasFuel d.scrutinee = true)
+    (hstmtToAssertOp : ∀ a uw, stmtWf (.Assert a uw) →
+      fdOperandAstWf krate fd sc.ctx.aliasFuel a.cond = true)
     (fr : StackFrame (BasicMem T)) (th : Thread (BasicMem T))
     (hth : th = { stack := (ci.callers ++ [ci.caller_fr]) ++ [fr],
                   state := .Enabled, unwind_payloads := ci.up })
@@ -430,6 +435,8 @@ theorem mkEvalBoolScrutSound
       (SymExecEnv sc.ctx × sc.ctx.carrier (.scalar .Bool)))
     (mOp : PolyValueExpr) (mmOp : ValueExpr)
     (hcond : EvalOperand krate sc.opaqueAdts sc.ctx sc.sglobSig Ω op v_s (.scalar .Bool) Ω₁ it_s)
+    (hstmtOp : (∃ d brs, stmtWf (.Switch d brs) ∧ op = d.scrutinee) ∨
+      (∃ a uw, stmtWf (.Assert a uw) ∧ op = a.cond))
     (hop : OperandLowers ac.krate ac.ptrSize pc.bundle op.erase mOp)
     (hvi : ValueInst T pc.bundle pc.env.prog ac.tbl ac.κ.monoEnv mOp mmOp)
     (Φ : MrValue → _root_.MiniRust.Ty → IProp GF)
@@ -444,9 +451,13 @@ theorem mkEvalBoolScrutSound
     LValWP ac.κ ci.γt ci.γf (threadWP pc.env TermPost) _root_.MiniRust.Iris.NoErrPost ci.tid
       ⊤ ci.entryMask ci.entryMask th mmOp Φ := by
   obtain ⟨s₀, s₁, hs₀, hrange⟩ := hcond
+  have hop_ast : fdOperandAstWf krate fd sc.ctx.aliasFuel op = true := by
+    rcases hstmtOp with ⟨d, brs, hs, rfl⟩ | ⟨a, uw, ha, rfl⟩
+    · exact checkOperandAstWf_to_fd (hstmtToSwitchOp d brs hs)
+    · exact hstmtToAssertOp a uw ha
   iintro Hctrl Hwp Hk
   icases bsl_simInvCtrl_to_simInv_empty $$ Hctrl with ⟨%hdom, Hsim⟩
-  iapply (evalOperand_bool_shape_sound hwf hstab fr th hth env_exec ⟨s₀, s₁, hs₀, hrange⟩ hop hvi Φ Ψ)
+  iapply (evalOperand_bool_shape_sound hwf hstab fr th hth env_exec ⟨s₀, s₁, hs₀, hrange⟩ hop_ast hop hvi Φ Ψ)
     $$ Hsim Hwp
   iintro %env₁ %a_b %b %⟨hb_eq, hshape⟩ Hψ Hsim₁
   subst hb_eq
@@ -625,7 +636,8 @@ theorem evalOperand_int_scrut_sound
     bsl_switchScrutLowers_int_direct hrwf.base.hkrate
       (fun h => hrwf.evalOperandRange_scalar_ty hrange hopWf h) hrange hscrut
   iintro Hsim Hwp Hk
-  iapply (evalOperand_sound hrwf.base hstab fr th hth env_exec ⟨s₀, s₁, hs₀, hrange⟩ hopLow hvi Φ Ψ)
+  iapply (evalOperand_sound hrwf.base hstab fr th hth env_exec ⟨s₀, s₁, hs₀, hrange⟩
+    (checkOperandAstWf_to_fd hopWf) hopLow hvi Φ Ψ)
     $$ Hsim Hwp
   iintro %env₁ %a_i %mv %ty_mr %⟨_, hsc⟩ Hψ HsimP #_
   obtain ⟨sv, n, hcar, hint, rfl⟩ :=
@@ -1271,6 +1283,8 @@ structure BodySoundLinkInputs
     ∃ pty, LLBC.TyLowers krate.erase 8 pc.bundle dest.ty.erase pty
   hstmtToSwitchOp : ∀ d brs, stmtWf (.Switch d brs) →
     checkOperandAstWf krate fd sc.ctx.aliasFuel d.scrutinee = true
+  hstmtToAssertOp : ∀ a uw, stmtWf (.Assert a uw) →
+    fdOperandAstWf krate fd sc.ctx.aliasFuel a.cond = true
   hdropArg        : ∀ cfg, sc.dropRoot? = some cfg →
     1 ≤ ac.sb.argCount ∧ (∃ τ₁, sc.localTy? 1 = some τ₁) ∧
     ac.mfn.locals.get ⟨mkName 1⟩ = some cfg.rawPtrRty.ty
@@ -1393,9 +1407,9 @@ noncomputable def mkBodySoundLinkBundle
       inp.hstab inp.hunsizeStab inp.reorgLeaves inp.relLeaves
       (fun fr _ _ _ hrel env_exec => inp.hrelStaticOk.traceSideCond ci.γt ci.γf fr hrel env_exec)
       inp.hstmtToRval fr rest st laPost Φ_s hbasic hstmtWf hth hsym
-  evalBool_scrut_sound fr th hth Ω Ω₁ env_exec op v_s it_s mOp mmOp hcond hop hvi Φ Ψ :=
-    mkEvalBoolScrutSound inp.hrwf.base inp.hstab fr th hth Ω Ω₁ env_exec op v_s it_s
-      mOp mmOp hcond hop hvi Φ Ψ
+  evalBool_scrut_sound fr th hth Ω Ω₁ env_exec op v_s it_s mOp mmOp hcond hstmtOp hop hvi Φ Ψ :=
+    mkEvalBoolScrutSound inp.hrwf.base inp.hstab inp.hstmtToSwitchOp inp.hstmtToAssertOp
+      fr th hth Ω Ω₁ env_exec op v_s it_s mOp mmOp hcond hstmtOp hop hvi Φ Ψ
   evalIntOrChar_scrut_sound fr th hth Ω Ω₁ env_exec op v_s ity it_s mScrut mmScrut hcond hsw hscrut hvi Φ Ψ :=
     mkEvalIntOrCharScrutSound inp.hrwf inp.hstab inp.hstmtToSwitchOp fr th hth Ω Ω₁ env_exec op v_s ity it_s
       mScrut mmScrut hcond hsw hscrut hvi Φ Ψ

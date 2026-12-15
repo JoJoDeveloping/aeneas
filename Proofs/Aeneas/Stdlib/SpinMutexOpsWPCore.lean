@@ -599,22 +599,7 @@ theorem hlay_opt {T : Type} [Target T] (m : SpinMutexAtomicMode T) :
     m.innerTy.layout? T = some (.Sized m.sz m.al) := by
   cases m with
   | int intTy s a aa hl _ _ _ _ =>
-    dsimp only [innerTy, sz, al]
-    unfold Ty.layout? IntType.align?
-    cases hab : Align.fromBytes intTy.size.bytes with
-    | none =>
-      unfold Ty.layout IntType.align at hl
-      rw [hab] at hl
-      cases hl
-    | some nat_al =>
-      have halign : intTy.align T = .ret (min nat_al (Target.intMaxAlign T)) :=
-        IntType.align_eq_ret_of_align? T intTy (min nat_al (Target.intMaxAlign T)) (by
-          unfold IntType.align?; rw [hab])
-      unfold Ty.layout at hl
-      rw [halign] at hl
-      simp only [Bind.bind, Specr.ITree.bind, Pure.pure, Specr.ITree.pure] at hl
-      injection hl with hs; injection hs with hs ha
-      subst hs; subst ha; rfl
+    exact (Ty.layout_eq_ret_iff_layout? T (.Int intTy) (.Sized s a)).mp hl
   | bool _ => rfl
 
 theorem hval_inj {T : Type} [Target T] (m : SpinMutexAtomicMode T) {b₁ b₂ : Bool}
@@ -1827,7 +1812,7 @@ theorem sm_lcfg_assign_load_guard_lock_uninit (hwide : Target.WidePtrWf T) {sem 
         LCfgWP κ γt γf TermPost tid F exits { stack := callers ++ [{ fr with next_stmt := fr.next_stmt + 1 }], state := .Enabled, unwind_payloads := up })) ⊢@{IProp GF}
       LCfgWP κ γt γf TermPost tid F exits { stack := callers ++ [fr], state := .Enabled, unwind_payloads := up } := by
   have hlay_ret_g := Ty.layout_eq_ret_of_layout? T gcfg.guardTy _ gcfg.hguard_lay
-  have hf0_ret : (Ty.Ptr (.Ref .Immutable gcfg.mtxPointee)).layout T = .ret (.Sized (Target.ptrSize T) (Target.ptrAlign T)) := by rw [Ty.layout]; simp [PtrType.metaKind, LayoutStrategy.metaKind, gcfg.hmtx_pt_lay]; rfl
+  have hf0_ret : (Ty.Ptr (.Ref .Immutable gcfg.mtxPointee)).layout T = .ret (.Sized (Target.ptrSize T) (Target.ptrAlign T)) := Ty.layout_eq_ret_of_layout? T _ _ (by unfold Ty.layout?; simp [PtrType.metaKind, LayoutStrategy.metaKind, gcfg.hmtx_pt_lay])
   have hpi_zero : ⊢@{IProp GF} ptr_inbounds_alive T p_guard.ptr.thin_pointer Size.ZERO.bytes .discard := by unfold ptr_inbounds_alive; simp [Size.ZERO, Size.bytes]; itrivial
   have hpf0_eq : ({ p_guard with ptr := ThinPointer.widen (ThinPointer.mk (p_guard.ptr.thin_pointer.addr + Size.ZERO.bytes) p_guard.ptr.thin_pointer.provenance) none } : MrPlace) = p_guard := by rcases p_guard with ⟨⟨⟨_, _⟩, _⟩, _⟩; dsimp only at hg_meta ⊢; cases hg_meta; simp [Size.ZERO, Size.bytes, ThinPointer.widen]
   have hpm_eq : placeOffset p_guard Size.ZERO = p_guard := by rcases p_guard with ⟨⟨⟨_, _⟩, _⟩, _⟩; dsimp only at hg_meta hgd_al ⊢; cases hg_meta; cases hgd_al; simp [placeOffset, Size.ZERO, Size.bytes, ThinPointer.widen]

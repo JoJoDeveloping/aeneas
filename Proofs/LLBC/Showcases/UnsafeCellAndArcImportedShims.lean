@@ -2585,7 +2585,7 @@ private theorem arc_addOverflowOut_live_fn_spec {hlc : HasLC} {GF : BundledGFunc
       have hwo : u64IntTy.withOverflow (Memory.T (BasicMem X86_64)) = .ret arcTupleU64BoolTy := by
         change u64IntTy.withOverflow X86_64 = .ret arcTupleU64BoolTy
         have h : u64IntTy.withOverflow? X86_64 = some arcTupleU64BoolTy := rfl
-        simp [IntType.withOverflow, h, Option.unwrapM, pure, Specr.ITree.pure]
+        simp only [IntType.withOverflow, h, Option.unwrapM]; rfl
       have hrep : u64IntTy.canRepresent (9223372036854775807 + 1) = true := by dc
       have hb : u64IntTy.bringInBounds (9223372036854775807 + 1) = 9223372036854775808 := by dc
       rw [hrep, hb, hwo]; rfl)

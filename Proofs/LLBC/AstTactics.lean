@@ -2991,7 +2991,7 @@ private theorem smoke_oracleValid : OracleValid X86_64 smokeEnv.prog smokeBundle
 
 private theorem smoke_bundlePolyTysWf : BundlePolyTysWf X86_64 smokeEnv.prog smokeBundle := by
   refine ⟨by decide, ?_, ?_, ?_, ?_, ?_⟩
-  · intro it hit; simp [smokeBundle] at hit; rcases hit with rfl | rfl <;> decide
+  · intro it _ hit; simp [smokeBundle] at hit; rcases hit with ⟨rfl, _⟩ | ⟨rfl, _⟩ <;> decide
   all_goals (intro; intros; simp [smokeBundle] at *)
 
 private theorem smoke_oracleDeclExact : ∀ declId, OracleDeclExactNonLegacy X86_64 smokeEnv.prog smokeBundle declId := fun _ => by

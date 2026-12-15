@@ -22,7 +22,14 @@ namespace Aeneas.IrisWP
 
 open _root_.Iris _root_.Iris.Std _root_.Iris.Algebra _root_.Iris.BI _root_.Iris.ProofMode
 open _root_.IrisITree
-open _root_.Specr _root_.MiniRust _root_.MiniRust.Poly _root_.MiniRust.Iris _root_.MiniRust.LLBC
+open _root_.Specr _root_.MiniRust _root_.MiniRust.Iris
+open _root_.MiniRust.Poly hiding CalleeInst ConstInst PlaceInstCore ValueListInst ValueInst PlaceInst ArgInst StmtInst StmtListInst TermInst BlockInst StandardFunInst FunInst GlobalInst
+open _root_.MiniRust.LLBC (TypeDeclId FunDeclId GlobalDeclId TraitDeclId TraitImplId VariantId
+  FieldId LocalId BbId TypeVarId ConstVarId TraitClauseId AssocTypeId AssocConstId MethodId IntTy
+  UIntTy IntegerTy IntegerValue ScalarTy TargetInfo RefKind BuiltinTy DbVar OverflowMode BinOp
+  BorrowKind BuiltinFunId NullOp DropKind ItemMeta MarkerTraits GlobalReloc RawDiscriminator
+  RawReprOptions RuntimeChecks FnPtr TypePattern)
+open _root_.MiniRust.LLBC.Reg (Crate FunDecl)
 open _root_.LLBC _root_.LLBC.Poly _root_.LLBC.IrisExt _root_.LLBC.Showcases
 open _root_.Aeneas.HiRel _root_.Aeneas.Stdlib _root_.Aeneas.Sym _root_.Aeneas.ITree
 
@@ -404,38 +411,48 @@ private theorem ers_inst_not_slice_of_sized
   intro τ t rty hcomp
   have hκ := hwf.hκ
   induction hcomp with
-  | @typeVar _ _ _ _ _ _ _ rty_w _ _ hr_w _ _ _ _ hr_a _ _ ih =>
+  | @typeVar _ _ _ _ _ _ _ rty_w _ _ hr_w _ _ _ _ hr_a _ _ _ ih =>
     intro hr hsz s
     rw [hκ] at hr_w hr_a; rw [hr_w] at hr; cases hr
     exact ih hr_a hsz s
-  | @adtAlias _ _ _ _ _ rty_w _ _ _ _ _ _ _ _ _ _ hr_w _ _ _ _ _ _ hr_a _ _ _ _ ih =>
+  | @adtAlias _ _ _ _ _ rty_w _ _ _ _ _ _ _ _ _ _ hr_w _ _ _ _ _ _ hr_a _ _ _ _ _ ih =>
     intro hr hsz s
     rw [hκ] at hr_w hr_a; rw [hr_w] at hr; cases hr
     exact ih hr_a hsz s
-  | @patternPoly _ _ _ _ _ _ _ rty_w rty_b _ _ hr_w _ _ _ hr_b _ hlay_eq _ _ _ ih =>
+  | @patternPoly _ _ _ _ _ _ _ rty_w rty_b _ _ hr_w _ _ _ hr_b _ _ _ _ _ hpt_eq _ ih =>
     intro hr hsz s
     rw [hκ] at hr_w hr_b; rw [hr_w] at hr; cases hr
-    exact ih hr_b (by rw [← hlay_eq]; exact hsz) s
-  | @slice elemTy id tyApps cArgs trArgs rty_w _ _ elem hr_w _ _ hgp _ _ =>
+    exact ih hr_b (by rw [hpt_eq]; exact hsz) s
+  | @slice elemTy id tyApps cArgs trArgs rty_w rTys rTrs elem hr_w hrl_w htrs_w hgp _ _ htwf _ =>
     intro hr hsz s _
-    rw [hκ] at hr_w; rw [hr_w] at hr; cases hr
-    have hr_wf := TyApp.resolve?_wf pc ctx.κ
-      (by obtain ⟨_, htr, _, hres, _⟩ := hwf.exprWf.compat_resolves_wf _ _
-            (.slice (by rw [hκ]; exact hr_w) (by rw [hκ]; exact ‹_›) (by rw [hκ]; exact ‹_›) hgp ‹_› ‹_›);
-          rw [hr_w] at hres; exact htr) hr_w
-    -- Note: from `getPolyTy? = .Slice` and `resolve? = .ok rty`, `rty.ty = .Slice _` and `rty.pointee.layout = .Unsized _`
+    rw [hκ] at hr_w hrl_w htrs_w; rw [hr_w] at hr; cases hr
+    have hr_wf := TyApp.resolve?_wf pc ctx.κ htwf.1 hr_w
     have hsl : ∃ mEl, rty.ty = .Slice mEl := by
-      rw [TyApp.resolve?] at hr_w; unfold MiniRust.Poly.resolvePolyApp? at hr_w
-      simp [hgp] at hr_w; split at hr_w <;> simp at hr_w
-      rcases hr_w with rfl; exact ⟨_, rfl⟩
+      have hr0 := hr_w
+      unfold TyApp.resolve? at hr0
+      simp only [hrl_w, htrs_w, bind, Except.bind] at hr0
+      unfold MiniRust.Poly.resolvePoly? at hr0
+      rw [hgp] at hr0; dsimp only [bind, Except.bind] at hr0
+      cases hre : MiniRust.Poly.resolvePoly? T pc.bundle
+          { tyArgs := rTys, constArgs := cArgs, traitArgs := rTrs } elem false 63 with
+      | error _ => rw [hre] at hr0; cases hr0
+      | ok rEl =>
+        rw [hre] at hr0; dsimp only at hr0
+        cases hlay : (_root_.MiniRust.Ty.Slice rEl.ty).layout? T with
+        | none => simp [hlay, throw, throwThe, MonadExceptOf.throw] at hr0
+        | some lay =>
+          rw [hlay] at hr0; dsimp only at hr0
+          cases huc : rEl.pointee.unsafe_cells <;>
+            simp [huc, Pure.pure, Except.pure, throw, throwThe, MonadExceptOf.throw] at hr0
+          rw [← hr0]; exact ⟨rEl.ty, rfl⟩
     rcases hsl with ⟨mEl, hmEl⟩
     have hl := hr_wf.layout_eq
     rw [hmEl] at hl
     have huns : (Ty.Slice mEl).layout? T = some (.Unsized mEl) := rfl
     rw [huns, Option.some.injEq] at hl
     rw [← hl] at hsz; simp [LayoutStrategy.isSized] at hsz
-  | @hiResolved τ₀ _ _ H rty_hi hleaf hsh hresH _ hr_hi _ hlay_hi _ _ _ =>
-    intro hr hsz s heq; subst heq
+  | @hiResolved τ₀ _ _ H rty_hi hleaf hsh hresH hszH hr_hi _ _ _ _ _ _ =>
+    intro hr _ s heq; subst heq
     have hsl : ∃ s₀, τ₀ = .slice s₀ := by
       cases τ₀ <;> unfold RegionShapeEq at hsh <;> simp only [ophShapeErase_scalar, ophShapeErase_tuple,
         ophShapeErase_array, ophShapeErase_slice, ophShapeErase_adt, ophShapeErase_box,
@@ -445,8 +462,7 @@ private theorem ers_inst_not_slice_of_sized
       exact ⟨_, rfl⟩
     rcases hsl with ⟨s₀, rfl⟩
     have huf := resolveSymHiTyRel?_slice_unsized hresH
-    rw [hκ] at hr_hi; rw [hr_hi] at hr; cases hr
-    rw [← hlay_hi, huf] at hsz; cases hsz
+    rw [huf] at hszH; cases hszH
   | _ => intro _ _ s h; cases h
 
 private theorem ers_inst_split_pending_Ps :
@@ -534,8 +550,8 @@ private theorem ers_inst_unit_struct_modeB_emp
 
 private theorem ers_inst_enum_variantShapeOk
     {sc : CharonStateCtx T GF Eff pc krate fd}
-    {tref : TypeDeclRef} {rs : List RegionVar} {ts : List SymTy} {cs : List Int} {trs : List SymTraitRef}
-    {vid : VariantId} {vd : VariantDecl} {fieldTys : List SymTy} {len : Nat}
+    {tref : MiniRust.LLBC.Reg.TypeDeclRef} {rs : List RegionVar} {ts : List SymTy} {cs : List Int} {trs : List SymTraitRef}
+    {vid : VariantId} {vd : MiniRust.LLBC.Reg.VariantDecl} {fieldTys : List SymTy} {len : Nat}
     (hlen : fieldTys.length = len)
     (henum : enumAdtVariantFields? krate sc.opaqueAdts tref.id rs ts cs trs vid none sc.ctx.aliasFuel =
       some (vd, fieldTys)) :
@@ -556,7 +572,7 @@ private theorem ers_inst_enum_variantShapeOk
       | some vd' =>
         simp only [hvd, Option.bind_some, Option.bind_eq_some_iff, pure, Option.some.injEq, Prod.mk.injEq] at henum
         rcases henum with ⟨rawTys, hrawTys, hveq, rfl⟩; cases hveq
-        have hlen2 := symTy_ofLLBCTyList?_length hrawTys
+        have hlen2 := SymTy.ofLLBCTyList?_length hrawTys
         simp only [List.length_map] at hlen2
         simp only [variantShapeOk, htd, hkind, hvd, beq_self_eq_true, Bool.true_and, beq_iff_eq]
         omega
@@ -581,22 +597,23 @@ private theorem pushPendingAnons_getAnon?_at_idx :
 theorem ers_inst_aggregateTupleLike_repack_p2
     {sc : CharonStateCtx T GF Eff pc krate fd} {ctx : AstFunCtx T GF pc SemCtx.empty}
     (hwf : CharonFunStaticWf sc ctx)
-    (_hcompat : CrateBundleCompat krate sc.opaqueAdts ctx.ptrSize pc.bundle)
+    (_hcompat : CrateBundleCompat krate.erase sc.opaqueAdts ctx.ptrSize pc.bundle)
     (hno : NoAliasDecls krate)
     {ci : AstCallerInfo T ctx} {TermPost : TerminationInfo → IProp GF}
     {extPin : CharonExtPinInv GF} {extHook : CharonExtPinHook T GF sc}
-    {s₀ s₁ : SymId} {Ω : SymState} {tref : TypeDeclRef}
-    {ops : List MiniRust.LLBC.Operand} {τs : List SymTy}
+    {s₀ s₁ : SymId} {Ω : SymState} {tref : MiniRust.LLBC.Reg.TypeDeclRef}
+    {ops : List MiniRust.LLBC.Reg.Operand} {τs : List SymTy}
     {it_ops : SymExecEnv sc.ctx → _root_.ITree.ITree (termE ⊕ₑ Eff)
       (SymExecEnv sc.ctx × rightProdType (τs.map sc.ctx.carrier))}
-    {destTy : MiniRust.LLBC.Ty} {vals : List PolyValueExpr}
+    {destTy : MiniRust.LLBC.Reg.Ty} {vals : List PolyValueExpr}
     (fr : StackFrame (BasicMem T)) (Ω' : SymState) (env' : SymExecEnv sc.ctx)
     (triples : List (PendingEntry T)) (vs : List SymVal) (τ_agg : SymTy)
     (tyId : PolyTyId) (mTy : _root_.MiniRust.Ty)
     (hstab : CharonExtPinExprStable sc extHook)
     (hops : EvalOperandsRange krate sc.opaqueAdts sc.ctx sc.sglobSig s₀ s₁ Ω ops vs τs Ω' it_ops)
-    (hrv : RvalueLowers ctx.krate ctx.ptrSize pc.bundle (.Aggregate (.Adt tref none none) ops) destTy (.Tuple vals tyId))
-    (hty : TyLowers ctx.krate ctx.ptrSize pc.bundle destTy tyId)
+    (hrv : RvalueLowers ctx.krate ctx.ptrSize pc.bundle
+      ((MiniRust.LLBC.Reg.Rvalue.Aggregate (.Adt tref none none) ops).erase) destTy.erase (.Tuple vals tyId))
+    (hty : TyLowers ctx.krate ctx.ptrSize pc.bundle destTy.erase tyId)
     (hdest : RvalDestTyMatches krate sc.ctx.aliasFuel destTy τ_agg)
     (hmap_v : triples.map Prod.fst = vs) (hmap_τ : triples.map (fun e => e.2.1) = τs)
     (hres : resolvePolyTy? T pc.bundle ctx.κ.monoEnv tyId = .ok mTy)
@@ -931,7 +948,8 @@ theorem ers_inst_aggregateTupleLike_repack_p2
         have hres_eq_u : sc.env.resolve? (.tuple []) = some (unitHiTyRel pc) := by
           change resolveSymHiTyRel? sc.env .unit = some (unitHiTyRel pc); exact resolveSymHiTyRel?_unit
         rw [hres_eq_u, Option.some.injEq] at hres_u; subst hres_u
-        obtain ⟨hr_hi, hown_hi, _, hna_hi, hc_hi⟩ := hwf.exprWf.compat_hiSem_eq hc_dest hres_eq_u
+        obtain ⟨⟨rty_hi, hr_hi, _, _⟩, hpreds_hi⟩ := hwf.exprWf.compat_hiSem_eq hc_dest hres_eq_u
+        obtain ⟨hown_hi, _, hna_hi, hc_hi⟩ := hpreds_hi hsz_u
         rw [hr_hi] at hr_dest; cases hr_dest
         have hwp0 : ([∗list] P ∈ Ps, P) ⊢@{IProp GF}
             WPi (embedLangStep ci.tid (pc.env.checkValueDerefLang (.Tuple []) mTy).run) @>
@@ -1193,13 +1211,8 @@ theorem ers_inst_aggregateTupleLike_repack_p2
       injection hsh with hid _ hts_m hcs_m htrs_m
       subst hid hcs_m
       rename_i rs_d ts_d trs_d
-      obtain ⟨fTys_d, hst_d, hmap_f⟩ := ers_inst_structFieldSymTys_eqUpToRegions hts_m htrs_m hst_orig
-      have hlen_fd : fTys_d.length = τs.length := by
-        have := congrArg List.length hmap_f; simp only [List.length_map] at this; exact this.symm
-      refine ⟨rs_d, ts_d, trs_d, fTys_d, rfl, hst_d, hlen_fd, fun k τ₁ τ₂ h1 h2 => ?_⟩
-      have hm := congrArg (·[k]?) hmap_f
-      simp only [List.getElem?_map, h1, h2, Option.map_some, Option.some.injEq] at hm
-      exact symTy_eqUpToRegions_iff_regionShapeEq.mpr hm
+      obtain ⟨fTys_d, hst_d, hlen_fd', hreg_fd⟩ := ers_inst_structFieldSymTys_eqUpToRegions hts_m htrs_m hst_orig
+      exact ⟨rs_d, ts_d, trs_d, fTys_d, rfl, hst_d, hlen_fd'.symm, hreg_fd⟩
     rcases hτ_dest_ex with ⟨rs_d, ts_d, trs_d, fTys_d, rfl, hst_d, hlen_fd, hf_eq⟩
     obtain ⟨id_s, tyApps_s, cArgs_s, trArgs_s, rty_core, rTys_s, rTrs_s, declId_s, tArgs_s, cArgs_s', trArgs_s',
         adt_s, fields_s, mConsts_s', rTraits_s', sizedFields, head_s,
@@ -1375,18 +1388,18 @@ theorem ers_inst_aggregateTupleLike_repack_p2
 theorem ers_inst_aggregateEnum_repack_p2
     {sc : CharonStateCtx T GF Eff pc krate fd} {ctx : AstFunCtx T GF pc SemCtx.empty}
     (hwf : CharonFunStaticWf sc ctx)
-    (hcompat : CrateBundleCompat krate sc.opaqueAdts ctx.ptrSize pc.bundle)
+    (hcompat : CrateBundleCompat krate.erase sc.opaqueAdts ctx.ptrSize pc.bundle)
     (hno : NoAliasDecls krate)
     {ci : AstCallerInfo T ctx} {TermPost : TerminationInfo → IProp GF}
     {extPin : CharonExtPinInv GF} {extHook : CharonExtPinHook T GF sc}
-    {s₀ s₁ : SymId} {Ω : SymState} {ops : List MiniRust.LLBC.Operand}
-    (vd : VariantDecl) (fieldTys : List SymTy)
+    {s₀ s₁ : SymId} {Ω : SymState} {ops : List MiniRust.LLBC.Reg.Operand}
+    (vd : MiniRust.LLBC.Reg.VariantDecl) (fieldTys : List SymTy)
     {it_ops : SymExecEnv sc.ctx → _root_.ITree.ITree (termE ⊕ₑ Eff)
       (SymExecEnv sc.ctx × rightProdType (fieldTys.map sc.ctx.carrier))}
-    {destTy : MiniRust.LLBC.Ty} {vals : List PolyValueExpr} {tyId1 : PolyTyId}
+    {destTy : MiniRust.LLBC.Reg.Ty} {vals : List PolyValueExpr} {tyId1 : PolyTyId}
     (fr : StackFrame (BasicMem T)) (Ω' : SymState) (env' : SymExecEnv sc.ctx)
     (triples : List (PendingEntry T)) (vs : List SymVal)
-    (tref : TypeDeclRef) (vid : VariantId)
+    (tref : MiniRust.LLBC.Reg.TypeDeclRef) (vid : VariantId)
     (rs : List RegionVar) (ts : List SymTy) (cs : List Int) (trs : List SymTraitRef)
     (tyId2 : PolyTyId) (disc : Int) (mEnumTy : _root_.MiniRust.Ty)
     (hstab : CharonExtPinExprStable sc extHook)
@@ -1394,9 +1407,10 @@ theorem ers_inst_aggregateEnum_repack_p2
     (hadt_ty : (SymTy.ofLLBCTy? krate sc.ctx.aliasFuel (.Adt tref) 0).map (·.substRegion RegionVar.normalizeSig) =
       some (.adt tref.id rs ts cs trs))
     (hops : EvalOperandsRange krate sc.opaqueAdts sc.ctx sc.sglobSig s₀ s₁ Ω ops vs fieldTys Ω' it_ops)
-    (hrv : RvalueLowers ctx.krate ctx.ptrSize pc.bundle (.Aggregate (.Adt tref (some vid) none) ops) destTy
+    (hrv : RvalueLowers ctx.krate ctx.ptrSize pc.bundle
+      ((MiniRust.LLBC.Reg.Rvalue.Aggregate (.Adt tref (some vid) none) ops).erase) destTy.erase
       (.Variant tref.id vid (.Tuple vals tyId1) tyId2))
-    (hty : TyLowers ctx.krate ctx.ptrSize pc.bundle destTy tyId2)
+    (hty : TyLowers ctx.krate ctx.ptrSize pc.bundle destTy.erase tyId2)
     (hdest : RvalDestTyMatches krate sc.ctx.aliasFuel destTy (.adt tref.id rs ts cs trs))
     (hmap_v : triples.map Prod.fst = vs) (hmap_τ : triples.map (fun e => e.2.1) = fieldTys)
     (henum : enumAdtVariantFields? krate sc.opaqueAdts tref.id rs ts cs trs vid none sc.ctx.aliasFuel =
@@ -1432,13 +1446,8 @@ theorem ers_inst_aggregateEnum_repack_p2
     injection hsh with hid _ hts_m hcs_m htrs_m
     subst hid hcs_m
     rename_i rs_d ts_d trs_d
-    obtain ⟨vTys_d, he_d, hmap_f⟩ := ers_inst_enumVariantFieldSymTys_eqUpToRegions hts_m htrs_m henum_orig
-    have hlen_vd : vTys_d.length = fieldTys.length := by
-      have := congrArg List.length hmap_f; simp only [List.length_map] at this; exact this.symm
-    refine ⟨rs_d, ts_d, trs_d, vTys_d, rfl, he_d, hlen_vd, fun k τ₁ τ₂ h1 h2 => ?_⟩
-    have hm := congrArg (·[k]?) hmap_f
-    simp only [List.getElem?_map, h1, h2, Option.map_some, Option.some.injEq] at hm
-    exact symTy_eqUpToRegions_iff_regionShapeEq.mpr hm
+    obtain ⟨vTys_d, he_d, hlen_vd', hreg_vd⟩ := ers_inst_enumVariantFieldSymTys_eqUpToRegions hts_m htrs_m henum_orig
+    exact ⟨rs_d, ts_d, trs_d, vTys_d, rfl, he_d, hlen_vd'.symm, hreg_vd⟩
   rcases hτ_dest_ex with ⟨rs_d, ts_d, trs_d, vTys_d, rfl, henum_d, hlen_vd, hv_eq⟩
   obtain ⟨id_s, tyApps_s, cArgs_s, trArgs_s, rty_core, rTys_s, rTrs_s, declId_s, tArgs_s, cArgs_s', trArgs_s',
       adt_s, variants_s, mConsts_s', rTraits_s', vmap_s, dt_s, disc_m, size_s, align_s,
@@ -1760,21 +1769,22 @@ theorem ers_inst_aggregateArray_repack_p2
     {ci : AstCallerInfo T ctx} {TermPost : TerminationInfo → IProp GF}
     {extPin : CharonExtPinInv GF} {extHook : CharonExtPinHook T GF sc}
     {s₀ s₁ : SymId} {Ω : SymState}
-    {llbcElem : MiniRust.LLBC.Ty} {lenConst : MiniRust.LLBC.ConstExpr}
-    {ops : List MiniRust.LLBC.Operand}
+    {llbcElem : MiniRust.LLBC.Reg.Ty} {lenConst : MiniRust.LLBC.Reg.ConstExpr}
+    {ops : List MiniRust.LLBC.Reg.Operand}
     (elemTy : SymTy) (len : Nat)
     {it_ops : SymExecEnv sc.ctx → _root_.ITree.ITree (termE ⊕ₑ Eff)
       (SymExecEnv sc.ctx × rightProdType ((List.replicate len elemTy).map sc.ctx.carrier))}
-    {destTy : MiniRust.LLBC.Ty} {vals : List PolyValueExpr}
+    {destTy : MiniRust.LLBC.Reg.Ty} {vals : List PolyValueExpr}
     (fr : StackFrame (BasicMem T)) (Ω' : SymState) (env' : SymExecEnv sc.ctx)
     (triples : List (PendingEntry T)) (vs : List SymVal)
     (tyId : PolyTyId) (elemMr : _root_.MiniRust.Ty)
     (hstab : CharonExtPinExprStable sc extHook)
     (hops : EvalOperandsRange krate sc.opaqueAdts sc.ctx sc.sglobSig s₀ s₁ Ω ops vs
       (List.replicate len elemTy) Ω' it_ops)
-    (hrv : RvalueLowers ctx.krate ctx.ptrSize pc.bundle (.Aggregate (.Array llbcElem lenConst) ops) destTy
+    (hrv : RvalueLowers ctx.krate ctx.ptrSize pc.bundle
+      ((MiniRust.LLBC.Reg.Rvalue.Aggregate (.Array llbcElem lenConst) ops).erase) destTy.erase
       (.Tuple vals tyId))
-    (hty : TyLowers ctx.krate ctx.ptrSize pc.bundle destTy tyId)
+    (hty : TyLowers ctx.krate ctx.ptrSize pc.bundle destTy.erase tyId)
     (hdest : RvalDestTyMatches krate sc.ctx.aliasFuel destTy (.array elemTy len))
     (hmap_v : triples.map Prod.fst = vs)
     (hmap_τ : triples.map (fun e => e.2.1) = List.replicate len elemTy)
@@ -1788,23 +1798,7 @@ theorem ers_inst_aggregateArray_repack_p2
       env' extHook := by
   obtain ⟨τ_dest, rty_dest, heq_agg_dest, hc_dest, htr_dest, hnc_dest, hr_dest, hmty_dest, hwf_dest⟩ :=
     ers_inst_destTy_compat hwf hty hres hdest
-  obtain ⟨elemTy_d, n_d, rfl, hel_eq, hn_eq⟩ : ∃ elemTy_d n_d, τ_dest = .array elemTy_d n_d ∧
-      elemTy.eqUpToRegions elemTy_d = true ∧ len = n_d := by
-    cases τ_dest with
-    | array e' n' =>
-      have hsh := symTy_eqUpToRegions_iff_regionShapeEq.mp heq_agg_dest
-      unfold RegionShapeEq at hsh
-      simp only [ophShapeErase_array, SymTy.ophShape.injEq] at hsh
-      exact ⟨e', n', rfl, symTy_eqUpToRegions_iff_regionShapeEq.mpr hsh.1, hsh.2⟩
-    | _ =>
-      have hsh := symTy_eqUpToRegions_iff_regionShapeEq.mp heq_agg_dest
-      unfold RegionShapeEq at hsh
-      simp only [ophShapeErase_scalar, ophShapeErase_tuple, ophShapeErase_array, ophShapeErase_slice,
-        ophShapeErase_adt, ophShapeErase_box, ophShapeErase_ref, ophShapeErase_rawPtr,
-        ophShapeErase_pattern, ophShapeErase_fnDef, ophShapeErase_fnPtr, ophShapeErase_typeVar,
-        ophShapeErase_traitType, ophShapeErase_never] at hsh
-      cases hsh
-  subst hn_eq
+  obtain ⟨elemTy_d, rfl, hel_eq⟩ := symTy_eqUpToRegions_array_right heq_agg_dest
   obtain ⟨id_a, tyApps_a, cArgs_a, trArgs_a, rty_core, rty_el, rTys_a, rTrs_a,
       elem_a, count_a, mElem, mCount, arrSz, elemSz, elemAl,
       hc_core, htr_core, hnc_core, hr_core, hr_eq_ty, hrl_a, htrs_a, hgp_a,
@@ -2102,11 +2096,11 @@ theorem ers_inst_repeatArray_repack_p2
     {ci : AstCallerInfo T ctx} {TermPost : TerminationInfo → IProp GF}
     {extPin : CharonExtPinInv GF} {extHook : CharonExtPinHook T GF sc}
     {s₀ s_op s₁ : SymId} {Ω Ω' : SymState}
-    {op : MiniRust.LLBC.Operand} {llbcElem : MiniRust.LLBC.Ty} {cnt : MiniRust.LLBC.ConstExpr}
+    {op : MiniRust.LLBC.Reg.Operand} {llbcElem : MiniRust.LLBC.Reg.Ty} {cnt : MiniRust.LLBC.Reg.ConstExpr}
     {v : SymVal} {elemTy : SymTy} {n : Nat}
     {it_op : SymExecEnv sc.ctx → _root_.ITree.ITree (termE ⊕ₑ Eff)
       (SymExecEnv sc.ctx × sc.ctx.carrier elemTy)}
-    {destTy : MiniRust.LLBC.Ty} {mRval : PolyValueExpr}
+    {destTy : MiniRust.LLBC.Reg.Ty} {mRval : PolyValueExpr}
     (fr : StackFrame (BasicMem T)) (env_fin env_out : SymExecEnv sc.ctx)
     (triples : List (PendingEntry T)) (vs : List SymVal)
     (upd : SymValEnv sc.ctx → SymValEnv sc.ctx)
@@ -2117,8 +2111,9 @@ theorem ers_inst_repeatArray_repack_p2
     (hrep : (n = 1 ∧ vs = [v] ∧ upd = id ∧ s_op ≤ s₁) ∨
       (elemTy.isCopyable krate sc.opaqueAdts sc.ctx = true ∧ op.isNonMoving = true ∧
         ∃ newSyms, RefreshCopyValListRange krate sc.ctx Ω' s_op s₁ (List.replicate n v) vs newSyms upd))
-    (hrv : RvalueLowers ctx.krate ctx.ptrSize pc.bundle (.Repeat op llbcElem cnt) destTy mRval)
-    (hty : TyLowers ctx.krate ctx.ptrSize pc.bundle destTy tyId)
+    (hrv : RvalueLowers ctx.krate ctx.ptrSize pc.bundle
+      ((MiniRust.LLBC.Reg.Rvalue.Repeat op llbcElem cnt).erase) destTy.erase mRval)
+    (hty : TyLowers ctx.krate ctx.ptrSize pc.bundle destTy.erase tyId)
     (hdest : RvalDestTyMatches krate sc.ctx.aliasFuel destTy (.array elemTy n))
     (hmap_v : triples.map Prod.fst = vs)
     (hmap_τ : triples.map (fun e => e.2.1) = List.replicate n elemTy)
@@ -2142,23 +2137,7 @@ theorem ers_inst_repeatArray_repack_p2
       env_out extHook := by
   obtain ⟨τ_dest, rty_dest, heq_agg_dest, hc_dest, htr_dest, hnc_dest, hr_dest, hmty_dest, hwf_dest⟩ :=
     ers_inst_destTy_compat hwf hty hres hdest
-  obtain ⟨elemTy_d, n_d, rfl, hel_eq, hn_eq⟩ : ∃ elemTy_d n_d, τ_dest = .array elemTy_d n_d ∧
-      elemTy.eqUpToRegions elemTy_d = true ∧ n = n_d := by
-    cases τ_dest with
-    | array e' n' =>
-      have hsh := symTy_eqUpToRegions_iff_regionShapeEq.mp heq_agg_dest
-      unfold RegionShapeEq at hsh
-      simp only [ophShapeErase_array, SymTy.ophShape.injEq] at hsh
-      exact ⟨e', n', rfl, symTy_eqUpToRegions_iff_regionShapeEq.mpr hsh.1, hsh.2⟩
-    | _ =>
-      have hsh := symTy_eqUpToRegions_iff_regionShapeEq.mp heq_agg_dest
-      unfold RegionShapeEq at hsh
-      simp only [ophShapeErase_scalar, ophShapeErase_tuple, ophShapeErase_array, ophShapeErase_slice,
-        ophShapeErase_adt, ophShapeErase_box, ophShapeErase_ref, ophShapeErase_rawPtr,
-        ophShapeErase_pattern, ophShapeErase_fnDef, ophShapeErase_fnPtr, ophShapeErase_typeVar,
-        ophShapeErase_traitType, ophShapeErase_never] at hsh
-      cases hsh
-  subst hn_eq
+  obtain ⟨elemTy_d, rfl, hel_eq⟩ := symTy_eqUpToRegions_array_right heq_agg_dest
   obtain ⟨id_a, tyApps_a, cArgs_a, trArgs_a, rty_core, rty_el, rTys_a, rTrs_a,
       elem_a, count_a, mElem, mCount, arrSz, elemSz, elemAl,
       hc_core, htr_core, hnc_core, hr_core, hr_eq_ty, hrl_a, htrs_a, hgp_a,

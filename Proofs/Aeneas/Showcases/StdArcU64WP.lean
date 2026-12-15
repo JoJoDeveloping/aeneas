@@ -21,7 +21,15 @@ namespace Aeneas.Showcases
 open _root_.Iris _root_.Iris.Std _root_.Iris.Algebra _root_.Iris.BI _root_.Iris.COFE _root_.Iris.ORA
 open _root_.Iris.ProofMode
 open _root_.IrisITree
-open _root_.Specr _root_.MiniRust _root_.MiniRust.Poly _root_.MiniRust.Iris _root_.MiniRust.LLBC
+open _root_.Specr _root_.MiniRust _root_.MiniRust.Poly _root_.MiniRust.Iris
+open _root_.MiniRust.LLBC (
+  TypeDeclId FunDeclId GlobalDeclId TraitDeclId TraitImplId VariantId FieldId
+  LocalId BbId TypeVarId ConstVarId TraitClauseId AssocTypeId AssocConstId MethodId
+  IntTy UIntTy IntegerTy IntegerValue ScalarTy TargetInfo RefKind BuiltinTy DbVar
+  OverflowMode BinOp BorrowKind BuiltinFunId NullOp DropKind ItemMeta MarkerTraits
+  GlobalReloc RawDiscriminator RawReprOptions RuntimeChecks
+)
+open _root_.MiniRust.LLBC.Reg
 open _root_.LLBC _root_.LLBC.Poly _root_.LLBC.IrisExt _root_.LLBC.Lib _root_.LLBC.Showcases
 open _root_.Aeneas.Std _root_.Aeneas.HiRel _root_.Aeneas.Stdlib _root_.Aeneas.IrisWP
 open _root_.Aeneas.ITree hiding NoErrPost
@@ -1720,9 +1728,8 @@ theorem StaticGlobalEnv.alloc_withExtraInv
     (vaultN : Namespace := staticLitN extraGid)
     (hNotMem : ∀ e ∈ sglob₀.entries, e.gid ≠ extraGid)
     (hNodup₀ : sglob₀.LoansNodup)
-    (hAnchor : pc.env.global_ptrs.get anchorGlob = some anchorPtr)
-    (hInb : SpecInt.inBounds anchorPtr.addr .Unsigned (Target.ptrSize T) = true)
-    (hAnchorSz : anchorSz.bytesNat ≠ 0) :
+    (hAnchor : pc.env.global_ptrs.get anchorGlob = some anchorPtr) (hPos : 0 < anchorPtr.addr)
+    (hInb : SpecInt.inBounds anchorPtr.addr .Unsigned (Target.ptrSize T) = true) (hAnchorSz : anchorSz.bytesNat ≠ 0) :
     live_place_inbounds T (cachePlace anchorPtr) anchorSz ∗ sglob₀.inv ∗ P ⊢@{IProp GF}
       |={⊤}=> ∃ (sglob : StaticGlobalEnv T GF Eff pc),
         ⌜(∀ gid, gid ≠ extraGid → sglob.lookup? gid = sglob₀.lookup? gid) ∧
@@ -1822,7 +1829,14 @@ theorem StaticGlobalEnv.alloc_withExtraInv
     · dsimp only [sglob]; iapply (BigSepL.bigSepL_append (PROP := IProp GF)).mpr
       isplitr; { iexact Hentries₀ }; iapply (BigSepL.bigSepL_singleton (PROP := IProp GF)).mpr
       unfold StaticGlobalEntry.entryInv; dsimp only [eExtra]
-      isplitr; { iexact Haddr }; isplitr; { ipureintro; exact ⟨hAnchor, rfl, rfl, hInb⟩ }; iexact Hpay
+      isplitr; { iexact Haddr }; isplitr; { ipureintro; exact ⟨hAnchor, rfl, rfl, hInb⟩ }; isplitr
+      · unfold StaticPlaceInboundsFor StaticPlaceInboundsForTy
+        dsimp only [extraInvHiTyRel, mkPrimHiTyRel, mkPrimHiTyRelOfSpec, mkPureLeafHiTyRel, mkNoSafePtrHiTyRel, mkPrimSemTyInterp, unitResolvedTy]
+        rw [show MiniRust.Poly.unitTy.layout? T = some (.Sized Size.ZERO Align.ONE) from rfl]; dsimp only; isplitr
+        · ipureintro; refine ⟨hPos, ?_, by simpa [cachePlace, ThinPointer.widen, Size.ZERO, Size.bytes] using hInb⟩
+          simp only [ThinPointer.widen, Align.ONE, Align.isAligned, Align.bytes, Align.bytesNat, beq_iff_eq]; exact Int.emod_eq_zero_of_dvd (Int.one_dvd _)
+        · unfold live_place_inbounds; dsimp only [Size.ZERO, Size.bytesNat]; simp only [↓reduceIte]; itrivial
+      · iexact Hpay
     · have hprom_eq : sglob.allPromEntries = sglob₀.allPromEntries := by
         simp [sglob, eExtra, StaticGlobalEnv.allPromEntries, StaticGlobalEnv.prom4Entries,
           StaticGlobalEnv.lazyEntries, List.filterMap_append, StaticGlobalEntry.toPromotedEntryHi?]
@@ -1860,10 +1874,12 @@ theorem stdArcU64GlobalInv_embed_into_sglob {GF : BundledGFunctors} {hlc : HasLC
       roGlobalPts pc.env cfg.maxRefcountGlob (.Int stdIsizeMax) u64Ty (Size.fromBytesConst 8) from by
     unfold stdArcU64GlobalInv; iintro ⟨_, #Hmax, _⟩; iexact Hmax) $$ Hg
   iunfold roGlobalPts at Hanch
-  icases Hanch with ⟨%anchorPtr, %⟨hAnchor, _, hInb⟩, _, #Hinb_anch⟩
+  icases Hanch with ⟨%anchorPtr, %⟨hAnchor, hNz, hInb⟩, _, #Hinb_anch⟩
+  have hPos : 0 < anchorPtr.addr :=
+    Or.elim (Int.lt_or_eq_of_le ((u64_canRepresent_iff anchorPtr.addr).mp hInb).1) id (fun h => False.elim (hNz h.symm))
   iapply (StaticGlobalEnv.alloc_withExtraInv sglob₀ γt₀
     (stdArcU64GlobalInv γ_ov N_lock pc.env cfg) extraGid cfg.maxRefcountGlob anchorPtr
-    (Size.fromBytesConst 8) (staticLitN extraGid) hNotMem hNodup₀ hAnchor hInb (by decide))
+    (Size.fromBytesConst 8) (staticLitN extraGid) hNotMem hNodup₀ hAnchor hPos hInb (by decide))
   iframe Hinb_anch Hinv₀ Hg
 
 end StdArcU64GlobalsAndExtraInv
@@ -2282,9 +2298,9 @@ abbrev stdArcU64DropCasInv (env : GlobalEnv (BasicMem X86_64))
   iprop(stdArcU64Inv env γ_ov ptr id γ x ∗ arcHiFrag (GF := GF) γ q ∗
     live_place_pts X86_64 env (stdArcDataPlace ptr) (.own q) (.Int x.val) u64Ty)
 
+omit [LLBCBaseGS GF] in
 /-- Persistent read + CAS view-shifts for `Arc<u64>::drop`'s 5-block `atomic_xsub(1)` loop (`FN[95]`
     on `strong @ 0`), plugging directly into `live_fn_spec_specialOp_atomicCasLoop`. -/
-omit [LLBCBaseGS GF] in
 theorem stdArcU64_drop_casLoop_vs (env : GlobalEnv (BasicMem X86_64))
     (γ_ov : GName) (ptr : MrThinPtr) (id : AllocId) (γ : GName) (q : Qp) (x : StdU64) :
     ⊢@{IProp GF}
@@ -2708,7 +2724,7 @@ theorem stdArcNew_aeneasPolyFnSpec_of_core (γ_ov : GName)
   icases (cell_ownCallArgs_1 hvalid.env hvalid.ctx hvalid.bridge opaqueSpec binds γt args elemTy hsigIn) $$ HownArgs with
     ⟨%mv_in, %ty_in, %hargs_eq, %_, Harg_hd⟩; subst hargs_eq
   irevert Harg_hd
-  rw [cell_ownCallValCore_borrowFree hvalid.env hvalid.ctx hvalid.bridge opaqueSpec γt false false elemTy _ mv_in ty_in binds.toCursor helem_nb]
+  rw [cell_ownCallValCore_borrowFree hvalid.env hvalid.ctx hvalid.bridge opaqueSpec γt false elemTy _ mv_in ty_in binds.toCursor helem_nb]
   iintro Harg_hd
   icases (cell_ownBorrowFreeArg_elim hvalid.env hvalid.ctx hvalid.bridge γt elemTy _ mv_in ty_in hres_T) $$ Harg_hd with
     ⟨%a_hi, %⟨hty_in, hrel_x⟩, Hval_x⟩
@@ -2811,7 +2827,7 @@ noncomputable def mkStdArcNewExternFunCharon (γ_ov : GName)
       evalHiCarrier krate fd tyCarriers constVals dicts elemTy adtMap 64)
     (hCore :
       sglob.inv ∗ □ ▷ CrateFnSpecsCharon pc tbl TermPost MSpecs krate fnEnv ⊢@{IProp GF}
-        ∀ (hvalid : ValidHiInst X86_64 GF Eff pc krate fd adtMap aliasFuel l1Env)
+        ∀ (hvalid : ValidHiInst X86_64 GF Eff pc krate fd adtMap aliasFuel l1Env) (_hinst : fnEnv.instValid hvalid)
           (hadt : hvalid.ctx.adtMap = adtMap) (fnName : FnName) (mfn : MiniRust.Function)
           (rw : StdArcU64InstResolved γ_ov elemTy arcTy harc_elem_car hvalid hadt),
           ⌜tbl.fnOfKey { funId := funId, env := hvalid.hκ.monoEnv } = some fnName ∧
@@ -2819,7 +2835,7 @@ noncomputable def mkStdArcNewExternFunCharon (γ_ov : GName)
           ∀ (x : StdU64) (Φ : StdU64 → IProp GF),
             lfn_wp pc TermPost mfn (stdArcNewWpSpec (Eff := Eff) γ_ov rw.arcSem rw.br Φ x))
     (hResolved :
-      ∀ (hvalid : ValidHiInst X86_64 GF Eff pc krate fd adtMap aliasFuel l1Env)
+      ∀ (hvalid : ValidHiInst X86_64 GF Eff pc krate fd adtMap aliasFuel l1Env) (_hinst : fnEnv.instValid hvalid)
         (hadt : hvalid.ctx.adtMap = adtMap) (fnName : FnName) (mfn : MiniRust.Function),
         tbl.fnOfKey { funId := funId, env := hvalid.hκ.monoEnv } = some fnName →
         pc.env.prog.functions.get fnName = some mfn →
@@ -2829,12 +2845,12 @@ noncomputable def mkStdArcNewExternFunCharon (γ_ov : GName)
   l1Env := l1Env; info := info; hinf := hinf; pureShrOk := true
   fModel := stdArcNewPolyITreeModel info hinf elemTy arcTy hsigIn hsigOut hnoMut harc_elem_car
   hSound := by
-    iintro ⟨#Hsglob, #Hspecs⟩ %hvalid %hadt %fnName %mfn %binds ⟨%hkey, %hfn⟩
-    let rw := hResolved hvalid hadt fnName mfn hkey hfn
+    iintro ⟨#Hsglob, #Hspecs⟩ %hvalid %hinst %hadt %fnName %mfn %binds ⟨%hkey, %hfn⟩
+    let rw := hResolved hvalid hinst hadt fnName mfn hkey hfn
     iapply (stdArcNew_aeneasPolyFnSpec_of_core γ_ov MSpecs TermPost hvalid info hinf
       elemTy arcTy hsigIn hsigOut hnoMut hact helem_nb harc_nb hadt harc_elem_car
       rw binds mfn fnEnv.opaqueSpec)
-    iapply hCore $$ [Hsglob Hspecs] %hvalid %hadt %fnName %mfn %rw []
+    iapply hCore $$ [Hsglob Hspecs] %hvalid %hinst %hadt %fnName %mfn %rw []
     · isplitr; · iexact Hsglob
       iexact Hspecs
     · ipureintro; exact ⟨hkey, hfn⟩
@@ -3048,7 +3064,7 @@ noncomputable def mkStdArcCloneExternFunCharon [sub : ArcCloneCreditE -< Eff]
       evalHiCarrier krate fd tyCarriers constVals dicts elemTy adtMap 64)
     (hCore :
       sglob.inv ∗ □ ▷ CrateFnSpecsCharon pc tbl TermPost MSpecs krate fnEnv ⊢@{IProp GF}
-        ∀ (hvalid : ValidHiInst X86_64 GF Eff pc krate fd adtMap aliasFuel l1Env)
+        ∀ (hvalid : ValidHiInst X86_64 GF Eff pc krate fd adtMap aliasFuel l1Env) (_hinst : fnEnv.instValid hvalid)
           (hadt : hvalid.ctx.adtMap = adtMap) (fnName : FnName) (mfn : MiniRust.Function)
           (rw : StdArcU64InstResolved γ_ov elemTy arcTy harc_elem_car hvalid hadt),
           ⌜tbl.fnOfKey { funId := funId, env := hvalid.hκ.monoEnv } = some fnName ∧
@@ -3057,7 +3073,7 @@ noncomputable def mkStdArcCloneExternFunCharon [sub : ArcCloneCreditE -< Eff]
             lfn_wp pc TermPost mfn
               (stdArcCloneWpSpec (Eff := Eff) γ_ov rw.arcSem rw.br rw.arcSem.resolvedTy.pointee TermPost p q x w u))
     (hResolved :
-      ∀ (hvalid : ValidHiInst X86_64 GF Eff pc krate fd adtMap aliasFuel l1Env)
+      ∀ (hvalid : ValidHiInst X86_64 GF Eff pc krate fd adtMap aliasFuel l1Env) (_hinst : fnEnv.instValid hvalid)
         (hadt : hvalid.ctx.adtMap = adtMap) (fnName : FnName) (mfn : MiniRust.Function),
         tbl.fnOfKey { funId := funId, env := hvalid.hκ.monoEnv } = some fnName →
         pc.env.prog.functions.get fnName = some mfn →
@@ -3068,12 +3084,12 @@ noncomputable def mkStdArcCloneExternFunCharon [sub : ArcCloneCreditE -< Eff]
   l1Env := l1Env; info := info; hinf := hinf; pureShrOk := true
   fModel := stdArcClonePolyITreeModel info hinf ρ arcTy hsigIn hsigOut hnoMut
   hSound := by
-    iintro ⟨#Hsglob, #Hspecs⟩ %hvalid %hadt %fnName %mfn %binds ⟨%hkey, %hfn⟩
-    obtain ⟨rw, ⟨argLoc, hargs_fn⟩⟩ := hResolved hvalid hadt fnName mfn hkey hfn
+    iintro ⟨#Hsglob, #Hspecs⟩ %hvalid %hinst %hadt %fnName %mfn %binds ⟨%hkey, %hfn⟩
+    obtain ⟨rw, ⟨argLoc, hargs_fn⟩⟩ := hResolved hvalid hinst hadt fnName mfn hkey hfn
     iapply (stdArcClone_aeneasPolyFnSpec_of_core γ_ov MSpecs TermPost hallow hCloneElim hvalid info hinf
       ρ arcTy hsigIn hsigOut hnoMut hact harc_nb hadt rw.hres_arc rw.arcSem rw.br rw.hH_arc rw.harc_lay
       binds mfn ⟨argLoc, hargs_fn⟩ fnEnv.opaqueSpec)
-    iapply hCore $$ [Hsglob Hspecs] %hvalid %hadt %fnName %mfn %rw []
+    iapply hCore $$ [Hsglob Hspecs] %hvalid %hinst %hadt %fnName %mfn %rw []
     · isplitr; · iexact Hsglob
       iexact Hspecs
     · ipureintro; exact ⟨hkey, hfn⟩
@@ -3304,7 +3320,7 @@ noncomputable def mkStdArcDerefExternFunCharon (γ_ov : GName)
       evalHiCarrier krate fd tyCarriers constVals dicts elemTy adtMap 64)
     (hCore :
       sglob.inv ∗ □ ▷ CrateFnSpecsCharon pc tbl TermPost MSpecs krate fnEnv ⊢@{IProp GF}
-        ∀ (hvalid : ValidHiInst X86_64 GF Eff pc krate fd adtMap aliasFuel l1Env)
+        ∀ (hvalid : ValidHiInst X86_64 GF Eff pc krate fd adtMap aliasFuel l1Env) (_hinst : fnEnv.instValid hvalid)
           (hadt : hvalid.ctx.adtMap = adtMap) (fnName : FnName) (mfn : MiniRust.Function)
           (rw : StdArcU64InstResolved γ_ov elemTy arcTy harc_elem_car hvalid hadt),
           ⌜tbl.fnOfKey { funId := funId, env := hvalid.hκ.monoEnv } = some fnName ∧
@@ -3313,7 +3329,7 @@ noncomputable def mkStdArcDerefExternFunCharon (γ_ov : GName)
             lfn_wp pc TermPost mfn
               (stdArcDerefWpSpec (Eff := Eff) γ_ov rw.arcSem rw.br rw.arcSem.resolvedTy.pointee p q x w u))
     (hResolved :
-      ∀ (hvalid : ValidHiInst X86_64 GF Eff pc krate fd adtMap aliasFuel l1Env)
+      ∀ (hvalid : ValidHiInst X86_64 GF Eff pc krate fd adtMap aliasFuel l1Env) (_hinst : fnEnv.instValid hvalid)
         (hadt : hvalid.ctx.adtMap = adtMap) (fnName : FnName) (mfn : MiniRust.Function),
         tbl.fnOfKey { funId := funId, env := hvalid.hκ.monoEnv } = some fnName →
         pc.env.prog.functions.get fnName = some mfn →
@@ -3324,12 +3340,12 @@ noncomputable def mkStdArcDerefExternFunCharon (γ_ov : GName)
   l1Env := l1Env; info := info; hinf := hinf; pureShrOk := true
   fModel := arcDerefPolyITreeModel info hinf ρ elemTy arcTy hsigIn hsigOut hnoMut harc_elem_car
   hSound := by
-    iintro ⟨#Hsglob, #Hspecs⟩ %hvalid %hadt %fnName %mfn %binds ⟨%hkey, %hfn⟩
-    obtain ⟨rw, ⟨argLoc, hargs_fn⟩⟩ := hResolved hvalid hadt fnName mfn hkey hfn
+    iintro ⟨#Hsglob, #Hspecs⟩ %hvalid %hinst %hadt %fnName %mfn %binds ⟨%hkey, %hfn⟩
+    obtain ⟨rw, ⟨argLoc, hargs_fn⟩⟩ := hResolved hvalid hinst hadt fnName mfn hkey hfn
     iapply (stdArcDeref_aeneasPolyFnSpec_of_core γ_ov MSpecs TermPost hvalid info hinf ρ
       elemTy arcTy hsigIn hsigOut hnoMut hact helem_nb harc_nb hadt harc_elem_car
       rw binds mfn ⟨argLoc, hargs_fn⟩ fnEnv.opaqueSpec)
-    iapply hCore $$ [Hsglob Hspecs] %hvalid %hadt %fnName %mfn %rw []
+    iapply hCore $$ [Hsglob Hspecs] %hvalid %hinst %hadt %fnName %mfn %rw []
     · isplitr; · iexact Hsglob
       iexact Hspecs
     · ipureintro; exact ⟨hkey, hfn⟩
@@ -3358,23 +3374,14 @@ theorem stdArcDropGlue_dropGlueFnSpec_of_core (γ_ov : GName)
     %callee_fr %ret_ptr %arg_ptrs %args %callee_ret_ty [] [Hown Hpool_u Hwp_it Hpool] Hret Hargs Hdst [Hcont]
   · ipureintro; exact hp
   · isplitr [Hpool]
-    · unfold stdArcDropGlueWpSpec arcUnsyncLFnSpec
-      isplitr [Hpool_u]
-      · iexists v
-        isplitr; · ipureintro; exact ⟨ha, hmeta', hal, hnz⟩
-        iframe Hown Hinb' Hwp_it
+    · unfold stdArcDropGlueWpSpec arcUnsyncLFnSpec; isplitr [Hpool_u]
+      · iexists v; isplitr; { ipureintro; exact ⟨ha, hmeta', hal, hnz⟩ }; iframe Hown Hinb' Hwp_it
       · iexact Hpool_u
     · iexact Hpool
   · iintro %rv %cth %hjmp ⟨Hpost, Hpool'⟩ Hpts
-    iunfold stdArcDropGlueWpSpec at Hpost; iunfold arcUnsyncLFnSpec at Hpost
-    icases Hpost with ⟨⟨%hrv, Hde, Hψ⟩, Hpool_u'⟩
-    iapply Hcont $$ %rv %cth [] [Hde Hpool_u' Hψ Hpool'] Hpts
-    · ipureintro; exact hjmp
-    · isplitr [Hpool']
-      · iunfold dropGlueFnSpec
-        isplitr; · ipureintro; exact hrv
-        iframe Hde Hpool_u' Hψ
-      · iexact Hpool'
+    iunfold stdArcDropGlueWpSpec at Hpost; iunfold arcUnsyncLFnSpec at Hpost; icases Hpost with ⟨⟨%hrv, Hde, Hψ⟩, Hpool_u'⟩
+    iapply Hcont $$ %rv %cth [] [Hde Hpool_u' Hψ Hpool'] Hpts; { ipureintro; exact hjmp }
+    isplitr [Hpool']; { iunfold dropGlueFnSpec; isplitr; { ipureintro; exact hrv }; iframe Hde Hpool_u' Hψ }; iexact Hpool'
 
 /-- Specialization of `stdArcDropGlue_dropGlueFnSpec_of_core` directly to `stdArcU64HiTyRel γ_ov pc`
     and un-coupled `stdArcDropGlueSpec`. -/

@@ -24,7 +24,15 @@ namespace Aeneas.IrisWP
 
 open _root_.Iris _root_.Iris.Std _root_.Iris.Algebra _root_.Iris.BI _root_.Iris.ProofMode
 open _root_.IrisITree
-open _root_.Specr _root_.MiniRust _root_.MiniRust.Poly _root_.MiniRust.Iris _root_.MiniRust.LLBC
+open _root_.Specr _root_.MiniRust _root_.MiniRust.Poly _root_.MiniRust.Iris
+open _root_.MiniRust.LLBC (
+  TypeDeclId FunDeclId GlobalDeclId TraitDeclId TraitImplId VariantId FieldId
+  LocalId BbId TypeVarId ConstVarId TraitClauseId AssocTypeId AssocConstId MethodId
+  IntTy UIntTy IntegerTy IntegerValue ScalarTy TargetInfo RefKind BuiltinTy DbVar
+  OverflowMode BinOp BorrowKind BuiltinFunId NullOp DropKind ItemMeta MarkerTraits
+  GlobalReloc RawDiscriminator RawReprOptions RuntimeChecks
+)
+open _root_.MiniRust.LLBC.Reg
 open _root_.LLBC _root_.LLBC.Poly _root_.LLBC.IrisExt _root_.LLBC.Showcases
 open _root_.Aeneas.HiRel _root_.Aeneas.Stdlib _root_.Aeneas.Sym _root_.Aeneas.ITree
 
@@ -1779,7 +1787,7 @@ theorem mkExecCallCore_regular_unpacked
     {extPin : CharonExtPinHook T GF sc}
     (fr : StackFrame (BasicMem T))
     {Ω Ω_destPre Ω_preArgs Ω_args Ω_mid Ω_dest : SymState}
-    {c : MiniRust.LLBC.Call} {dest : MiniRust.LLBC.Place} {uw : MiniRust.LLBC.Block}
+    {c : MiniRust.LLBC.Reg.Call} {dest : MiniRust.LLBC.Reg.Place} {uw : MiniRust.LLBC.Reg.Block}
     {entry : CallSpecEntry Eff krate sc.ctx}
     {sp_dest : SymPlace}
     {it_dest : SymExecEnv sc.ctx → _root_.ITree.ITree (termE ⊕ₑ Eff) (SymExecEnv sc.ctx)}
@@ -1788,20 +1796,20 @@ theorem mkExecCallCore_regular_unpacked
     {it_args : SymExecEnv sc.ctx →
       _root_.ITree.ITree (termE ⊕ₑ Eff) (SymExecEnv sc.ctx × rightProdType (entry.inputTys.map sc.ctx.carrier))}
     (matchAbs : CallSiteAbsMatch krate sc.opaqueAdts fd Ω_args Ω_mid entry.info argVals v_ret)
-    {rest : List MiniRust.LLBC.Statement} {post : LAstPost T GF}
-    (st : AstState T ctx ci (.Call c dest uw :: rest))
+    {rest : List _root_.MiniRust.LLBC.Statement} {post : LAstPost T GF}
+    (st : AstState T ctx ci (.Call c.erase dest.erase uw.erase :: rest))
     (hsc_ctx : sc.ctx = hvalid.ctx)
     (_hth : st.th = { stack := (ci.callers ++ [ci.caller_fr]) ++ [fr],
                       state := .Enabled, unwind_payloads := ci.up })
-    (hnot_packed : placePackedMinAlignAny? ctx.krate dest = none)
-    (fp : MiniRust.LLBC.FnPtr) (hfunc_eq : c.func = .Regular fp)
-    (hdir : RegularDirectCall ctx fp)
+    (hnot_packed : placePackedMinAlignAny? ctx.krate dest.erase = none)
+    (fp : MiniRust.LLBC.Reg.FnPtr) (hfunc_eq : c.func = .Regular fp)
+    (hdir : RegularDirectCall ctx fp.erase)
     (hfn_dom : ∀ callee fnName,
-      FnPtrLowers ctx.krate ctx.ptrSize pc.bundle fp callee →
+      FnPtrLowers ctx.krate ctx.ptrSize pc.bundle fp.erase callee →
       CalleeInst T pc.bundle pc.env.prog ctx.tbl ctx.κ.monoEnv callee (some fnName) →
       ∃ fnPtr, FnPtrDomValid pc.env fnName fnPtr)
     (hlower_res : ∀ callee fnName,
-      FnPtrLowers ctx.krate ctx.ptrSize pc.bundle fp callee →
+      FnPtrLowers ctx.krate ctx.ptrSize pc.bundle fp.erase callee →
       CalleeInst T pc.bundle pc.env.prog ctx.tbl ctx.κ.monoEnv callee (some fnName) →
       hcallees.callResolvesTo c.func fnName)
     (_hexpr : EvalPlaceExpr krate sc.opaqueAdts sc.ctx sc.sglobSig Ω dest sp_dest Ω_destPre it_dest)
@@ -1826,10 +1834,10 @@ theorem mkExecCallCore_regular_unpacked
         (fnName : FnName) (callee_fn : Function)
         (mArgs : List ArgumentExpr) (mmDest : PlaceExpr)
         (env_exec : SymExecEnv sc.ctx),
-        FnPtrLowers ctx.krate ctx.ptrSize pc.bundle fp callee ∧
-          checkCallRegularAbi ctx.krate fp cc = true ∧
-          CallArgsLowers ctx.krate ctx.ptrSize pc.bundle c.args cargs ∧
-          PlaceLowers ctx.krate ctx.ptrSize pc.bundle dest mDest ∧
+        FnPtrLowers ctx.krate ctx.ptrSize pc.bundle fp.erase callee ∧
+          checkCallRegularAbi ctx.krate fp.erase cc = true ∧
+          CallArgsLowers ctx.krate ctx.ptrSize pc.bundle c.erase.args cargs ∧
+          PlaceLowers ctx.krate ctx.ptrSize pc.bundle dest.erase mDest ∧
           CalleeInst T pc.bundle pc.env.prog ctx.tbl ctx.κ.monoEnv callee (some fnName) ∧
           pc.env.prog.functions.get fnName = some callee_fn ∧
           ListRel (ArgInst T pc.bundle pc.env.prog ctx.tbl ctx.κ.monoEnv) cargs mArgs ∧
@@ -1872,9 +1880,9 @@ theorem mkExecCallCore_regular_unpacked
                   (∀ (ret_val : MrValue) (mDest' : PolyPlaceExpr) (callee_ret_ty' : _root_.MiniRust.Ty),
                     (aeneasSigFnSpec hvalid.env hvalid.stdCtx (hcallees.hstd ▸ hvalid.bridge)
                       sc.MSpecs TermPost e_std.info f_std binds fnEnv.opaqueSpec).Post ci.γt ret_val -∗
-                    ⌜PlaceLowers ctx.krate ctx.ptrSize pc.bundle dest mDest' ∧
+                    ⌜PlaceLowers ctx.krate ctx.ptrSize pc.bundle dest.erase mDest' ∧
                       ∃ callee' fnName' callee_fn',
-                        FnPtrLowers ctx.krate ctx.ptrSize pc.bundle fp callee' ∧
+                        FnPtrLowers ctx.krate ctx.ptrSize pc.bundle fp.erase callee' ∧
                         CalleeInst T pc.bundle pc.env.prog ctx.tbl ctx.κ.monoEnv callee' (some fnName') ∧
                         pc.env.prog.functions.get fnName' = some callee_fn' ∧
                         Function.Wf T callee_fn' pc.env.prog ∧
@@ -1921,8 +1929,10 @@ theorem mkExecCallCore_regular_unpacked
           Ψ_call env_call -∗
           CharonSimInvCall sc ci TermPost fr_post Ω_dest env_call extPin -∗
           LAstWP ctx ci TermPost ci.entryMask rest post st')) -∗
-    LAstWP ctx ci TermPost ci.entryMask (.Call c dest uw :: rest) post st := by
+    LAstWP ctx ci TermPost ci.entryMask (.Call c.erase dest.erase uw.erase :: rest) post st := by
   intro hc e_std f_std
+  have hfunc_er : c.erase.func = .Regular fp.erase := by
+    simp [MiniRust.LLBC.Reg.Call.erase, hfunc_eq, MiniRust.LLBC.Reg.FnOperand.erase]
   iintro #Hspec_fam Hlu
   iapply (last_fupd (ctx := ctx) (ci := ci) (TermPost := TermPost) (F := ci.entryMask))
   imod (pcell_alloc (GF := GF) ([] : List _root_.LLBC.ByteVal)) with ⟨%cid, _, _, Hpark0⟩
@@ -1932,9 +1942,9 @@ theorem mkExecCallCore_regular_unpacked
       pcellPark cid (1 : Qp).half (callDag_qpOfLoan ℓ_tag) ∗
       (∀ (mDest' : PolyPlaceExpr) (ret_place' : MrPlace) (callee_ret_ty' : _root_.MiniRust.Ty),
         (ℓ_tag ↦addr ret_place') -∗
-        ⌜PlaceLowers ctx.krate ctx.ptrSize pc.bundle dest mDest' ∧
+        ⌜PlaceLowers ctx.krate ctx.ptrSize pc.bundle dest.erase mDest' ∧
           ∃ callee' fnName' callee_fn',
-            FnPtrLowers ctx.krate ctx.ptrSize pc.bundle fp callee' ∧
+            FnPtrLowers ctx.krate ctx.ptrSize pc.bundle fp.erase callee' ∧
             CalleeInst T pc.bundle pc.env.prog ctx.tbl ctx.κ.monoEnv callee' (some fnName') ∧
             pc.env.prog.functions.get fnName' = some callee_fn' ∧
             Function.Wf T callee_fn' pc.env.prog ∧
@@ -1957,7 +1967,7 @@ theorem mkExecCallCore_regular_unpacked
     aeneasCallContFnSpec hvalid.env hvalid.stdCtx (hcallees.hstd ▸ hvalid.bridge)
       sc.MSpecs TermPost e_std.info f_std fnEnv.opaqueSpec Q_post
   iapply (last_call_lfn_uninit (ctx := ctx) (ci := ci) (TermPost := TermPost) (F := ci.entryMask)
-    hnot_packed fp hfunc_eq hdir hfn_dom contSpec
+    hnot_packed fp.erase hfunc_er hdir hfn_dom contSpec
     iprop((∀ (fnName : FnName) (mfn : Function)
         (binds : AeneasCallBinds T GF Eff pc hvalid.stdCtx e_std.info),
       ⌜hcallees.callResolvesTo c.func fnName ∧
@@ -2088,8 +2098,8 @@ private theorem callDag_wpWith_split3
 
 /-- Pure computable AST well-formedness check for a `.Call c dest uw` statement (`dest` place AST
     well-formedness + `c.args` operand AST well-formedness). -/
-def fdCallAstWf (krate : MiniRust.LLBC.Crate) (fd : MiniRust.LLBC.FunDecl) (aliasFuel : Nat)
-    (c : MiniRust.LLBC.Call) (dest : MiniRust.LLBC.Place) : Bool :=
+def fdCallAstWf (krate : Crate) (fd : FunDecl) (aliasFuel : Nat)
+    (c : MiniRust.LLBC.Reg.Call) (dest : MiniRust.LLBC.Reg.Place) : Bool :=
   fdPlaceAstWf krate fd aliasFuel dest && c.args.all (fdOperandAstWf krate fd aliasFuel)
 
 /-- Decomposed Stage 1–8 `SymEval.call` operational soundness bundle (`[P1-Dag-1]`, `[P2-A2]`):
@@ -2133,7 +2143,7 @@ structure CallDagStageOps
   exec_call_core :
     ∀ (fr : StackFrame (BasicMem T))
       {Ω Ω_destPre Ω_preArgs Ω_args Ω_mid Ω_dest : SymState}
-      {c : MiniRust.LLBC.Call} {dest : MiniRust.LLBC.Place} {uw : MiniRust.LLBC.Block}
+      {c : MiniRust.LLBC.Reg.Call} {dest : MiniRust.LLBC.Reg.Place} {uw : MiniRust.LLBC.Reg.Block}
       {entry : CallSpecEntry Eff krate sc.ctx}
       {sp_dest : SymPlace}
       {it_dest : SymExecEnv sc.ctx → _root_.ITree.ITree (termE ⊕ₑ Eff) (SymExecEnv sc.ctx)}
@@ -2142,8 +2152,8 @@ structure CallDagStageOps
       {it_args : SymExecEnv sc.ctx →
         _root_.ITree.ITree (termE ⊕ₑ Eff) (SymExecEnv sc.ctx × rightProdType (entry.inputTys.map sc.ctx.carrier))}
       (matchAbs : CallSiteAbsMatch krate sc.opaqueAdts fd Ω_args Ω_mid entry.info argVals v_ret)
-      {rest : List MiniRust.LLBC.Statement} {post : LAstPost T GF}
-      (st : AstState T ctx ci (.Call c dest uw :: rest))
+      {rest : List _root_.MiniRust.LLBC.Statement} {post : LAstPost T GF}
+      (st : AstState T ctx ci (.Call c.erase dest.erase uw.erase :: rest))
       (hsc_ctx : sc.ctx = hvalid.ctx),
       st.th = { stack := (ci.callers ++ [ci.caller_fr]) ++ [fr],
                 state := .Enabled, unwind_payloads := ci.up } →
@@ -2194,7 +2204,7 @@ structure CallDagStageOps
               Ψ_call env_call -∗
               CharonSimInvCall sc ci TermPost fr_post Ω_dest env_call extPin -∗
               LAstWP ctx ci TermPost ci.entryMask rest post st')) -∗
-        LAstWP ctx ci TermPost ci.entryMask (.Call c dest uw :: rest) post st
+        LAstWP ctx ci TermPost ci.entryMask (.Call c.erase dest.erase uw.erase :: rest) post st
 
 /-- Loop-header / Löb-guarded (`□ ▷ CrateFnSpecsCharon` + `▷ LUpd1`) full outlives-DAG
     `SymEval.call` soundness theorem (`[P1-Dag-1]`, `[P2-A2]`):
@@ -2219,7 +2229,7 @@ theorem stmtSound_call_dag_hdr
     (stageOps : CallDagStageOps sc ctx ci TermPost tbl fnEnv hvalid callees hcallees extPin)
     (fr : StackFrame (BasicMem T))
     {Ω Ω_destPre Ω_preArgs Ω_args Ω_mid Ω_dest Ω_fin : SymState}
-    {c : MiniRust.LLBC.Call} {dest : MiniRust.LLBC.Place} {uw : MiniRust.LLBC.Block}
+    {c : MiniRust.LLBC.Reg.Call} {dest : MiniRust.LLBC.Reg.Place} {uw : MiniRust.LLBC.Reg.Block}
     {entry : CallSpecEntry Eff krate sc.ctx}
     {sp_dest : SymPlace}
     {it_dest : SymExecEnv sc.ctx → _root_.ITree.ITree (termE ⊕ₑ Eff) (SymExecEnv sc.ctx)}
@@ -2229,8 +2239,8 @@ theorem stmtSound_call_dag_hdr
       _root_.ITree.ITree (termE ⊕ₑ Eff) (SymExecEnv sc.ctx × rightProdType (entry.inputTys.map sc.ctx.carrier))}
     (matchAbs : CallSiteAbsMatch krate sc.opaqueAdts fd Ω_args Ω_mid entry.info argVals v_ret)
     {xf_rel : SymExecEnv sc.ctx → _root_.ITree.ITree (termE ⊕ₑ Eff) (SymExecEnv sc.ctx)}
-    {rest : List MiniRust.LLBC.Statement} {post : LAstPost T GF}
-    (st : AstState T ctx ci (.Call c dest uw :: rest))
+    {rest : List _root_.MiniRust.LLBC.Statement} {post : LAstPost T GF}
+    (st : AstState T ctx ci (.Call c.erase dest.erase uw.erase :: rest))
     (hsc_ctx : sc.ctx = hvalid.ctx)
     (hth : st.th = { stack := (ci.callers ++ [ci.caller_fr]) ++ [fr],
                      state := .Enabled, unwind_payloads := ci.up })
@@ -2290,7 +2300,7 @@ theorem stmtSound_call_dag_hdr
           Φ (.normal env₂) -∗
           CharonSimInvCall sc ci TermPost fr' Ω_fin env₂ extPin -∗
           LAstWP ctx ci TermPost ci.entryMask rest post st')) -∗
-    LAstWP ctx ci TermPost ci.entryMask (.Call c dest uw :: rest) post st := by
+    LAstWP ctx ci TermPost ci.entryMask (.Call c.erase dest.erase uw.erase :: rest) post st := by
   let hc : sc.ctx = hvalid.stdCtx := hsc_ctx.trans hcallees.hstd
   let e_std : CallSpecEntry Eff krate hvalid.stdCtx := callSpecEntryToStd hc entry
   have horacle_std :
@@ -2355,7 +2365,7 @@ theorem stmtSound_call_dag
     (stageOps : CallDagStageOps sc ctx ci TermPost tbl fnEnv hvalid callees hcallees extPin)
     (fr : StackFrame (BasicMem T))
     {Ω Ω_destPre Ω_preArgs Ω_args Ω_mid Ω_dest Ω_fin : SymState}
-    {c : MiniRust.LLBC.Call} {dest : MiniRust.LLBC.Place} {uw : MiniRust.LLBC.Block}
+    {c : MiniRust.LLBC.Reg.Call} {dest : MiniRust.LLBC.Reg.Place} {uw : MiniRust.LLBC.Reg.Block}
     {entry : CallSpecEntry Eff krate sc.ctx}
     {sp_dest : SymPlace}
     {it_dest : SymExecEnv sc.ctx → _root_.ITree.ITree (termE ⊕ₑ Eff) (SymExecEnv sc.ctx)}
@@ -2365,8 +2375,8 @@ theorem stmtSound_call_dag
       _root_.ITree.ITree (termE ⊕ₑ Eff) (SymExecEnv sc.ctx × rightProdType (entry.inputTys.map sc.ctx.carrier))}
     (matchAbs : CallSiteAbsMatch krate sc.opaqueAdts fd Ω_args Ω_mid entry.info argVals v_ret)
     {xf_rel : SymExecEnv sc.ctx → _root_.ITree.ITree (termE ⊕ₑ Eff) (SymExecEnv sc.ctx)}
-    {rest : List MiniRust.LLBC.Statement} {post : LAstPost T GF}
-    (st : AstState T ctx ci (.Call c dest uw :: rest))
+    {rest : List _root_.MiniRust.LLBC.Statement} {post : LAstPost T GF}
+    (st : AstState T ctx ci (.Call c.erase dest.erase uw.erase :: rest))
     (hsc_ctx : sc.ctx = hvalid.ctx)
     (hth : st.th = { stack := (ci.callers ++ [ci.caller_fr]) ++ [fr],
                      state := .Enabled, unwind_payloads := ci.up })
@@ -2424,7 +2434,7 @@ theorem stmtSound_call_dag
       Φ (.normal env₂) -∗
       CharonSimInvCall sc ci TermPost fr' Ω_fin env₂ extPin -∗
       LAstWP ctx ci TermPost ci.entryMask rest post st') -∗
-    LAstWP ctx ci TermPost ci.entryMask (.Call c dest uw :: rest) post st := by
+    LAstWP ctx ci TermPost ci.entryMask (.Call c.erase dest.erase uw.erase :: rest) post st := by
   iintro #Hcrate Hsim Hwp Hk
   iapply (stmtSound_call_dag_hdr sc ctx ci TermPost tbl fnEnv hvalid callees hcallees stageOps
     fr matchAbs st hsc_ctx hth hspec hexpr hbounds hresPre hbox hnotInShrPre hread hnoLB htyDest
@@ -2507,13 +2517,13 @@ private theorem cdg_symHole_write?_localKeys_eq {Ω Ω' : SymState} {h : SymHole
 
 private theorem cdg_evalPlaceExprAtRange_localKeys_eq {krate : Crate} {fd : FunDecl}
     {ctx : PolyTyCtx Eff krate fd} {sglob : StaticGlobalSig Eff krate fd ctx} {opaqueAdts : List TypeDeclId} :
-    ∀ (n : Nat) {s₀ s₁ : SymId} {Ω : SymState} {pl : MiniRust.LLBC.Place} {sp : SymPlace}
+    ∀ (n : Nat) {s₀ s₁ : SymId} {Ω : SymState} {pl : MiniRust.LLBC.Reg.Place} {sp : SymPlace}
       {Ω' : SymState} {it : SymExecEnv ctx → _root_.ITree.ITree (termE ⊕ₑ Eff) (SymExecEnv ctx)},
       EvalPlaceExprAtRange krate ctx sglob opaqueAdts n s₀ s₁ Ω pl sp Ω' it →
       ∀ x, (Ω'.getLocal? x).isSome = (Ω.getLocal? x).isSome
   | 0, _, _, _, _, _, _, _, h => False.elim h
   | n + 1, _, _, _, _, _, _, _, h => by
-    have hOp : ∀ {a b : SymId} {Ω₁ : SymState} {op : MiniRust.LLBC.Operand} {v : SymVal} {τ : SymTy} {Ω₂ : SymState}
+    have hOp : ∀ {a b : SymId} {Ω₁ : SymState} {op : MiniRust.LLBC.Reg.Operand} {v : SymVal} {τ : SymTy} {Ω₂ : SymState}
         {it' : SymExecEnv ctx → _root_.ITree.ITree (termE ⊕ₑ Eff) (SymExecEnv ctx × ctx.carrier τ)},
         EvalOperandWithRange krate opaqueAdts ctx sglob
           (EvalPlaceExprAtRange krate ctx sglob opaqueAdts n) a b Ω₁ op v τ Ω₂ it' →
@@ -2532,7 +2542,7 @@ private theorem cdg_evalPlaceExprAtRange_localKeys_eq {krate : Crate} {fd : FunD
 
 private theorem cdg_evalPlaceExpr_localKeys_eq {krate : Crate} {fd : FunDecl} {opaqueAdts : List TypeDeclId}
     {ctx : PolyTyCtx Eff krate fd} {sglob : StaticGlobalSig Eff krate fd ctx} {Ω Ω' : SymState}
-    {pl : MiniRust.LLBC.Place} {sp : SymPlace} {it : SymExecEnv ctx → _root_.ITree.ITree (termE ⊕ₑ Eff) (SymExecEnv ctx)}
+    {pl : MiniRust.LLBC.Reg.Place} {sp : SymPlace} {it : SymExecEnv ctx → _root_.ITree.ITree (termE ⊕ₑ Eff) (SymExecEnv ctx)}
     (h : EvalPlaceExpr krate opaqueAdts ctx sglob Ω pl sp Ω' it) (x : LocalId) :
     (Ω'.getLocal? x).isSome = (Ω.getLocal? x).isSome := by
   rcases h with ⟨_, _, _, n, hn⟩; exact cdg_evalPlaceExprAtRange_localKeys_eq n hn x
@@ -2562,7 +2572,7 @@ private theorem cdg_stateRelWithEnv_localKeys_eq {krate : Crate} {fd : FunDecl} 
   | cons hs _ ih => exact ih.trans (cdg_stateRelStepRel_localKeys_eq hs.to_stepRel x)
 
 private theorem cdg_astState_frame_props {sem : SemCtx T GF pc} {ctx : AstFunCtx T GF pc sem} {ci : AstCallerInfo T ctx}
-    {ss : List MiniRust.LLBC.Statement} (st : AstState T ctx ci ss) (fr : StackFrame (BasicMem T))
+    {ss : List _root_.MiniRust.LLBC.Statement} (st : AstState T ctx ci ss) (fr : StackFrame (BasicMem T))
     (hth : st.th = { stack := (ci.callers ++ [ci.caller_fr]) ++ [fr], state := .Enabled, unwind_payloads := ci.up }) :
     fr.func = ctx.mfn ∧ LLBC.IrisExt.specMapSorted fr.locals := by
   obtain ⟨fr_s, hst_s, hfn_s, _, _, hsort_s, _⟩ := st.exists_frame
@@ -2711,12 +2721,12 @@ theorem call_stmt_sound_of_stageOps
           iprop(∃ env', Φ env' ∗ CharonSimInvCtrl sc ci TermPost fr Ω' env' extPin))
     (stageOps : CallDagStageOps sc ctx ci TermPost tbl fnEnv hvalid callees hcallees extPin)
     (dropOracle : DropSpecOracle Eff krate sc.ctx)
-    {Ω : SymState} {c : MiniRust.LLBC.Call} {dest : MiniRust.LLBC.Place}
-    {uw : MiniRust.LLBC.Block} {post : SymPost}
+    {Ω : SymState} {c : MiniRust.LLBC.Reg.Call} {dest : MiniRust.LLBC.Reg.Place}
+    {uw : MiniRust.LLBC.Reg.Block} {post : SymPost}
     {it_s : SymExecEnv sc.ctx → _root_.ITree.ITree (termE ⊕ₑ Eff) (SymExitVal (SymExecEnv sc.ctx))}
     (fr : StackFrame (BasicMem T))
-    (rest : List MiniRust.LLBC.Statement)
-    (st : AstState T ctx ci (.Call c dest uw :: rest)) (laPost : LAstPost T GF)
+    (rest : List _root_.MiniRust.LLBC.Statement)
+    (st : AstState T ctx ci (.Call c.erase dest.erase uw.erase :: rest)) (laPost : LAstPost T GF)
     (Φ_s : SymExitVal (SymExecEnv sc.ctx) → IProp GF)
     (hcallAst : fdCallAstWf krate fd sc.ctx.aliasFuel c dest = true)
     (hth : st.th = { stack := (ci.callers ++ [ci.caller_fr]) ++ [fr],
@@ -2738,7 +2748,7 @@ theorem call_stmt_sound_of_stageOps
           ⌜Thread.SameRuntime th' st_rest.th⌝ -∗
           (charonCtrlAstPost sc ctx ci TermPost post Φ_s extPin).normal th' -∗
           LAstWP ctx ci TermPost ci.entryMask rest laPost st_rest)) -∗
-    LAstWP ctx ci TermPost ci.entryMask (.Call c dest uw :: rest) laPost st := by
+    LAstWP ctx ci TermPost ci.entryMask (.Call c.erase dest.erase uw.erase :: rest) laPost st := by
   generalize ht_eq : SymEvalTarget.stmt (.Call c dest uw) = tgt at hsym
   induction hsym generalizing fr st laPost Φ_s with
   | @call _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ matchAbs _ _
@@ -2850,12 +2860,12 @@ theorem drop_stmt_sound_of_dropHyp
         LUpd1 ctx.κ ci.γt ci.γf ⊤ ci.entryMask
           iprop(∃ env', Φ env' ∗ CharonSimInvCtrl sc ci TermPost fr Ω' env' extPin))
     (dropHyp : StmtSoundDropHyp sc ctx ci TermPost tbl fnEnv dropOracle extPin)
-    {Ω : SymState} {pl : MiniRust.LLBC.Place} {fnPtr : MiniRust.LLBC.FnPtr}
-    {kind : DropKind} {uw : MiniRust.LLBC.Block} {post : SymPost}
+    {Ω : SymState} {pl : MiniRust.LLBC.Reg.Place} {fnPtr : MiniRust.LLBC.Reg.FnPtr}
+    {kind : DropKind} {uw : MiniRust.LLBC.Reg.Block} {post : SymPost}
     {it_s : SymExecEnv sc.ctx → _root_.ITree.ITree (termE ⊕ₑ Eff) (SymExitVal (SymExecEnv sc.ctx))}
     (fr : StackFrame (BasicMem T))
-    (rest : List MiniRust.LLBC.Statement)
-    (st : AstState T ctx ci (.Drop pl fnPtr kind uw :: rest)) (laPost : LAstPost T GF)
+    (rest : List _root_.MiniRust.LLBC.Statement)
+    (st : AstState T ctx ci (.Drop pl.erase fnPtr.erase kind uw.erase :: rest)) (laPost : LAstPost T GF)
     (Φ_s : SymExitVal (SymExecEnv sc.ctx) → IProp GF)
     (hpl_ast : fdPlaceAstWf krate fd sc.ctx.aliasFuel pl = true)
     (hth : st.th = { stack := (ci.callers ++ [ci.caller_fr]) ++ [fr],
@@ -2871,7 +2881,7 @@ theorem drop_stmt_sound_of_dropHyp
           ⌜Thread.SameRuntime th' st_rest.th⌝ -∗
           (charonCtrlAstPost sc ctx ci TermPost post Φ_s extPin).normal th' -∗
           LAstWP ctx ci TermPost ci.entryMask rest laPost st_rest)) -∗
-    LAstWP ctx ci TermPost ci.entryMask (.Drop pl fnPtr kind uw :: rest) laPost st := by
+    LAstWP ctx ci TermPost ci.entryMask (.Drop pl.erase fnPtr.erase kind uw.erase :: rest) laPost st := by
   generalize ht_eq : SymEvalTarget.stmt (.Drop pl fnPtr kind uw) = tgt at hsym
   induction hsym generalizing fr st laPost Φ_s with
   | dropConditionalBot hexpr hbounds hres hbox hbot hpost =>
@@ -3023,9 +3033,9 @@ theorem shallowBoxDrop_sound_of_dropHyp
     (dropHyp : StmtSoundDropHyp sc ctx ci TermPost tbl fnEnv dropOracle extPin)
     (fr : StackFrame (BasicMem T))
     {Ω Ω_b Ω_tmp Ω₁ Ω₂ Ω_destPre Ω₃ : SymState}
-    {tmpPl bPl destPl : MiniRust.LLBC.Place} {c : MiniRust.LLBC.Call} {uw : MiniRust.LLBC.Block}
-    {rest : List MiniRust.LLBC.Statement} {laPost : LAstPost T GF}
-    (st : AstState T ctx ci (.Assign tmpPl (.Ref bPl .Mut) :: .Call c destPl uw :: rest))
+    {tmpPl bPl destPl : MiniRust.LLBC.Reg.Place} {c : MiniRust.LLBC.Reg.Call} {uw : MiniRust.LLBC.Reg.Block}
+    {rest : List _root_.MiniRust.LLBC.Statement} {laPost : LAstPost T GF}
+    (st : AstState T ctx ci (.Assign tmpPl.erase (.Ref bPl.erase .Mut) :: .Call c.erase destPl.erase uw.erase :: rest))
     {sp_b sp_dest : SymPlace} {tmpLoc : LocalId}
     {it_b it_tmp it_dest : SymExecEnv sc.ctx → _root_.ITree.ITree (termE ⊕ₑ Eff) (SymExecEnv sc.ctx)}
     {h_b h_tmp h_dest : SymHole} {innerTy : SymTy} {v_tmp_old v_dest_old : SymVal}
@@ -3072,7 +3082,7 @@ theorem shallowBoxDrop_sound_of_dropHyp
           CharonSimInvCtrl sc ci TermPost fr' Ω₃ env₃ extPin -∗
           LAstWP ctx ci TermPost ci.entryMask rest laPost st')) -∗
     LAstWP ctx ci TermPost ci.entryMask
-      (.Assign tmpPl (.Ref bPl .Mut) :: .Call c destPl uw :: rest) laPost st := by
+      (.Assign tmpPl.erase (.Ref bPl.erase .Mut) :: .Call c.erase destPl.erase uw.erase :: rest) laPost st := by
   iintro #Hcrate Hlu
   iapply (dropHyp.shallowBoxDrop_sound fr st hth hdropCall hargs hb_expr hb_bounds hb_res hb_box
     hb_notInShr hb_ty hb_read htmp_expr htmp_bounds htmp_res htmp_box htmp_notInShr htmp_ty
@@ -3128,9 +3138,9 @@ structure BodySoundLinkBundle
     (hcallees : CalleeSpecsSound pc tbl TermPost sc.MSpecs hvalid fnEnv callees)
     (hsc_ctx : sc.ctx = hvalid.ctx)
     (extPin : CharonExtPinHook T GF sc := fun _ _ _ _ _ _ _ _ _ _ => True)
-    (stmtWf : MiniRust.LLBC.Statement → Prop := fun _ => True) : Type 2 where
+    (stmtWf : MiniRust.LLBC.Reg.Statement → Prop := fun _ => True) : Type 2 where
   hclosed : StmtPredClosed stmtWf
-  hbodyWf : ∀ s ∈ ctx.sb.body.statements, stmtWf s
+  hbodyWf : ∀ s ∈ (fd.body.map (fun sb => sb.body.statements)).getD [], stmtWf s
   hstmtToDropAst :
     ∀ pl fnPtr kind uw, stmtWf (.Drop pl fnPtr kind uw) →
       fdPlaceAstWf krate fd sc.ctx.aliasFuel pl = true
@@ -3147,11 +3157,11 @@ structure BodySoundLinkBundle
       LUpd1 ctx.κ ci.γt ci.γf ⊤ ci.entryMask
         iprop(∃ env', Φ env' ∗ CharonSimInvCtrl sc ci TermPost fr Ω' env' extPin)
   basic_stmt_sound :
-    ∀ {Ω : SymState} {s : MiniRust.LLBC.Statement} {post : SymPost}
+    ∀ {Ω : SymState} {s : MiniRust.LLBC.Reg.Statement} {post : SymPost}
       {it_s : SymExecEnv sc.ctx → _root_.ITree.ITree (termE ⊕ₑ Eff) (SymExitVal (SymExecEnv sc.ctx))}
       (fr : StackFrame (BasicMem T))
-      (rest : List MiniRust.LLBC.Statement)
-      (st : AstState T ctx ci (s :: rest)) (laPost : LAstPost T GF)
+      (rest : List _root_.MiniRust.LLBC.Statement)
+      (st : AstState T ctx ci (s.erase :: rest)) (laPost : LAstPost T GF)
       (Φ_s : SymExitVal (SymExecEnv sc.ctx) → IProp GF),
       isBasicCharonStmt ctx.sb.argCount s →
       stmtWf s →
@@ -3179,17 +3189,19 @@ structure BodySoundLinkBundle
             ⌜Thread.SameRuntime th' st_rest.th⌝ -∗
             (charonCtrlAstPost sc ctx ci TermPost post Φ_s extPin).normal th' -∗
             LAstWP ctx ci TermPost ci.entryMask rest laPost st_rest)) -∗
-      LAstWP ctx ci TermPost ci.entryMask (s :: rest) laPost st
+      LAstWP ctx ci TermPost ci.entryMask (s.erase :: rest) laPost st
   evalBool_scrut_sound :
     ∀ (fr : StackFrame (BasicMem T)) (th : Thread (BasicMem T)),
       th = { stack := (ci.callers ++ [ci.caller_fr]) ++ [fr],
              state := .Enabled, unwind_payloads := ci.up } →
       ∀ (Ω Ω₁ : SymState) (env_exec : SymExecEnv sc.ctx)
-        (op : MiniRust.LLBC.Operand) (v_s : SymVal)
+        (op : MiniRust.LLBC.Reg.Operand) (v_s : SymVal)
         (it_s : SymExecEnv sc.ctx → _root_.ITree.ITree (termE ⊕ₑ Eff) (SymExecEnv sc.ctx × sc.ctx.carrier (.scalar .Bool)))
         (mOp : PolyValueExpr) (mmOp : ValueExpr),
         EvalOperand krate sc.opaqueAdts sc.ctx sc.sglobSig Ω op v_s (.scalar .Bool) Ω₁ it_s →
-        OperandLowers ctx.krate ctx.ptrSize pc.bundle op mOp →
+        ((∃ d brs, stmtWf (.Switch d brs) ∧ op = d.scrutinee) ∨
+          (∃ a uw, stmtWf (.Assert a uw) ∧ op = a.cond)) →
+        OperandLowers ctx.krate ctx.ptrSize pc.bundle op.erase mOp →
         ValueInst T pc.bundle pc.env.prog ctx.tbl ctx.κ.monoEnv mOp mmOp →
         ∀ (Φ : MrValue → _root_.MiniRust.Ty → IProp GF)
           (Ψ : (SymExecEnv sc.ctx × sc.ctx.carrier (.scalar .Bool)) → IProp GF),
@@ -3207,12 +3219,12 @@ structure BodySoundLinkBundle
       th = { stack := (ci.callers ++ [ci.caller_fr]) ++ [fr],
              state := .Enabled, unwind_payloads := ci.up } →
       ∀ (Ω Ω₁ : SymState) (env_exec : SymExecEnv sc.ctx)
-        (op : MiniRust.LLBC.Operand) (v_s : SymVal) (ity : IntegerTy)
+        (op : MiniRust.LLBC.Reg.Operand) (v_s : SymVal) (ity : IntegerTy)
         (it_s : SymExecEnv sc.ctx → _root_.ITree.ITree (termE ⊕ₑ Eff) (SymExecEnv sc.ctx × sc.ctx.carrier (.scalar (.Integer ity))))
         (mScrut : PolyValueExpr) (mmScrut : ValueExpr),
         EvalOperand krate sc.opaqueAdts sc.ctx sc.sglobSig Ω op v_s (.scalar (.Integer ity)) Ω₁ it_s →
         (∃ d brs, stmtWf (.Switch d brs) ∧ op = d.scrutinee) →
-        SwitchScrutLowers ctx.krate ctx.ptrSize pc.bundle op mScrut →
+        SwitchScrutLowers ctx.krate ctx.ptrSize pc.bundle op.erase mScrut →
         ValueInst T pc.bundle pc.env.prog ctx.tbl ctx.κ.monoEnv mScrut mmScrut →
         ∀ (Φ : MrValue → _root_.MiniRust.Ty → IProp GF)
           (Ψ : (SymExecEnv sc.ctx × sc.ctx.carrier (.scalar (.Integer ity))) → IProp GF),
@@ -3230,7 +3242,7 @@ structure BodySoundLinkBundle
     ∀ (fr : StackFrame (BasicMem T)) (th : Thread (BasicMem T)),
       th = { stack := (ci.callers ++ [ci.caller_fr]) ++ [fr], state := .Enabled, unwind_payloads := ci.up } →
       ∀ (Ω Ω₁ : SymState) (env_exec : SymExecEnv sc.ctx)
-        (pl : MiniRust.LLBC.Place) (sp : SymPlace) (t : SymReadTarget)
+        (pl : MiniRust.LLBC.Reg.Place) (sp : SymPlace) (t : SymReadTarget)
         (tyId : TypeDeclId) (vid : VariantId) (disc : Int) (fs : List SymVal) (adtTy : SymTy)
         (it_pl : SymExecEnv sc.ctx → _root_.ITree.ITree (termE ⊕ₑ Eff) (SymExecEnv sc.ctx))
         (mPlace : PolyPlaceExpr) (mmPlace : PlaceExpr),
@@ -3238,8 +3250,8 @@ structure BodySoundLinkBundle
         PlaceBoundsOk Ω₁ sp → ResolvePlaceRead Ω₁ sp t →
         ReadTargetVal krate sc.opaqueAdts sc.ctx sc.sglobSig Ω₁ t (.variant tyId vid disc fs) adtTy →
         (∃ d brs, stmtWf (.Switch d brs) ∧ d.scrutinee = .Copy pl) →
-        isEnumPlaceTy ctx.krate pl.ty = true →
-        PlaceLowers ctx.krate ctx.ptrSize pc.bundle pl mPlace →
+        isEnumPlaceTy ctx.krate pl.ty.erase = true →
+        PlaceLowers ctx.krate ctx.ptrSize pc.bundle pl.erase mPlace →
         PlaceInstCore T pc.bundle pc.env.prog ctx.tbl ctx.κ.monoEnv false mPlace mmPlace →
         ∀ (Φ : MrValue → _root_.MiniRust.Ty → IProp GF) (Ψ : SymExecEnv sc.ctx → IProp GF),
           CharonSimInvCtrl sc ci TermPost fr Ω env_exec extPin -∗
@@ -3251,7 +3263,7 @@ structure BodySoundLinkBundle
     ∀ (fr : StackFrame (BasicMem T)) (th : Thread (BasicMem T)),
       th = { stack := (ci.callers ++ [ci.caller_fr]) ++ [fr], state := .Enabled, unwind_payloads := ci.up } →
       ∀ (Ω Ω₁ : SymState) (env_exec : SymExecEnv sc.ctx)
-        (pl : MiniRust.LLBC.Place) (sp : SymPlace) (h_scrut : SymHole)
+        (pl : MiniRust.LLBC.Reg.Place) (sp : SymPlace) (h_scrut : SymHole)
         (tyId : TypeDeclId) (σ : SymId) (rs : List RegionVar) (ts : List SymTy)
         (cs : List Int) (trs : List SymTraitRef) (enumBranches : List ExpandEnumBranch)
         (it_pl : SymExecEnv sc.ctx → _root_.ITree.ITree (termE ⊕ₑ Eff) (SymExecEnv sc.ctx))
@@ -3262,8 +3274,8 @@ structure BodySoundLinkBundle
           h_scrut.read? Ω₁ = some (.symB σ (.adt tyId rs ts cs trs))) →
         ExpandSymEnum krate sc.opaqueAdts Ω₁ (.symHole h_scrut) tyId enumBranches →
         (∃ d brs, stmtWf (.Switch d brs) ∧ d.scrutinee = .Copy pl) →
-        isEnumPlaceTy ctx.krate pl.ty = true →
-        PlaceLowers ctx.krate ctx.ptrSize pc.bundle pl mPlace →
+        isEnumPlaceTy ctx.krate pl.ty.erase = true →
+        PlaceLowers ctx.krate ctx.ptrSize pc.bundle pl.erase mPlace →
         PlaceInstCore T pc.bundle pc.env.prog ctx.tbl ctx.κ.monoEnv false mPlace mmPlace →
         ∀ (Φ : MrValue → _root_.MiniRust.Ty → IProp GF) (Ψ : SymExecEnv sc.ctx → IProp GF),
           (∀ env₁,
@@ -3315,12 +3327,12 @@ structure BodySoundLinkBundle
   hswitch_enum_m : CharonSwitchEnumMHyp ctx ci stmtWf
 
 /-- Package the 3 crate-equality switch hypotheses (`hswitch_bool_ty`, `hswitch_bool_tgt`,
-    `hswitch_int_tgt`) for `BodySoundLinkBundle` directly from `hkrate : ctx.krate = krate`. -/
+    `hswitch_int_tgt`) for `BodySoundLinkBundle` directly from `hkrate : ctx.krate = krate.erase`. -/
 theorem charonSwitchTriplet_of_krate_eq
     {sem : SemCtx T GF pc} {krate : Crate} {fd : FunDecl}
     (sc : CharonStateCtx T GF Eff pc krate fd)
     (ctx : AstFunCtx T GF pc sem) (ci : AstCallerInfo T ctx)
-    (hkrate : ctx.krate = krate) :
+    (hkrate : ctx.krate = krate.erase) :
     CharonSwitchBoolTyHyp sc ctx ci ∧
     CharonSwitchBoolTgtHyp ctx ci krate ∧
     CharonSwitchIntTgtHyp ctx ci krate :=
@@ -3344,7 +3356,7 @@ noncomputable def mkControlLeafHyps
     (hcallees : CalleeSpecsSound pc tbl TermPost sc.MSpecs hvalid fnEnv callees)
     (hsc_ctx : sc.ctx = hvalid.ctx)
     {extPin : CharonExtPinHook T GF sc}
-    {stmtWf : MiniRust.LLBC.Statement → Prop}
+    {stmtWf : MiniRust.LLBC.Reg.Statement → Prop}
     (bundle : BodySoundLinkBundle sc ctx ci TermPost tbl fnEnv hvalid callees hcallees hsc_ctx extPin stmtWf) :
     ControlLeafHyps sc ctx ci TermPost
       (@Eq.rec (PolyTyCtx Eff krate fd) hvalid.stdCtx (fun c_ctx _ => DropSpecOracle Eff krate c_ctx)
@@ -3402,13 +3414,13 @@ theorem mkSymEvalStmtsSound
     (hvalid : ValidHiInst T GF Eff pc krate fd adtMap aliasFuel l1Env)
     (callees : CalleeSpecTable Eff krate fd adtMap aliasFuel)
     (extHook : CharonExtPinHook T GF sc := fun _ _ _ _ _ _ _ _ _ _ => True)
-    {stmtWf : MiniRust.LLBC.Statement → Prop}
+    {stmtWf : MiniRust.LLBC.Reg.Statement → Prop}
     (bundleOf :
       ∀ (ci : AstCallerInfo T ac)
         (hsc_ctx : sc.ctx = hvalid.ctx)
         (hcallees_sc : CalleeSpecsSound pc tbl TermPost sc.MSpecs hvalid fnEnv callees)
-        (_hac_krate : ac.krate = krate)
-        (_hac_fd : ac.fd = fd)
+        (_hac_krate : ac.krate = krate.erase)
+        (_hac_fd : ac.fd = fd.erase)
         (_hκ : sc.env.hκ.toInstCtx = ac.κ)
         (_hmsp : sc.MSpecs = MSpecs)
         (_hNoUb : ∀ msg, TermPost (.Ub msg) ⊢@{IProp GF} ⌜False⌝),
@@ -3435,13 +3447,48 @@ theorem mkSymEvalStmtsSound
             (layouts := hvalid.layouts) (dicts := hvalid.dicts)
             (adtCodec := l1Env.adtCodecOf hvalid.tyCarriers hvalid.constVals hvalid.layouts hvalid.dicts)
             (copyOracle := l1Env.copyOracleOf hvalid.tyCarriers hvalid.constVals hvalid.layouts hvalid.dicts))
-        ac.sb.argCount Ω₀ ac.sb.body.statements (SymPost.ofRet Ω_end) it := by
+        ac.sb.argCount Ω₀ ((fd.body.map (fun sb => sb.body.statements)).getD []) (SymPost.ofRet Ω_end) it := by
     rw [heq_cal]; exact hsym
+  have hbody_map : fd.body.map StructuredBody.erase = some ac.sb := by
+    have h0 : (fd.erase).body = some ac.sb := hac_fd ▸ ac.hsb
+    exact h0
+  obtain ⟨sb_r, hfd_b, hsb_er⟩ := Option.map_eq_some_iff.mp hbody_map
+  have herase_ss : eraseStatementList ((fd.body.map (fun sb => sb.body.statements)).getD []) =
+      ac.sb.body.statements := by
+    rw [hfd_b]; dsimp only [Option.map_some, Option.getD_some]
+    rw [← hsb_er]
+    rcases sb_r with ⟨_, _, ⟨_⟩⟩
+    rfl
+  suffices hmain : ∀ (ss_tcb : List _root_.MiniRust.LLBC.Statement),
+      eraseStatementList ((fd.body.map (fun sb => sb.body.statements)).getD []) = ss_tcb →
+      ∀ (st_tcb : AstState T ac ci ss_tcb),
+      st_tcb.th = { stack := (ci.callers ++ [ci.caller_fr]) ++ [fr₀],
+                    state := .Enabled, unwind_payloads := ci.up } →
+      (□ ▷ CrateFnSpecsCharon pc tbl TermPost sc.MSpecs krate fnEnv -∗
+        CharonStateInterp sc ci.γt ci.γf fr₀ Ω₀ env₀ extHook -∗
+        NaPool ci.γt (↑unsyncN) -∗
+        wpWith (sc.MSpecs ci.γt) ⊤ TermPost (it env₀) Φ_ex -∗
+        (∀ (fr_end : StackFrame (BasicMem T)) (deadRest : List _root_.MiniRust.LLBC.Statement)
+           (st_ret : AstState T ac ci (.Return :: deadRest)) (env_end : SymExecEnv sc.ctx)
+           (laPost_r : LAstPost T GF),
+          ⌜st_ret.th = { stack := (ci.callers ++ [ci.caller_fr]) ++ [fr_end],
+                         state := .Enabled, unwind_payloads := ci.up } ∧
+            fr_end.func = ac.mfn ∧ LLBC.IrisExt.specMapSorted fr_end.locals ∧
+            (∀ x s, Ω_end.getLocal? x = some s → x < UInt32.size) ∧
+            (∀ l ptr, fr_end.locals.get l = some ptr →
+              ∃ x s, Ω_end.getLocal? x = some s ∧ l = ⟨mkName x⟩)⌝ -∗
+          CharonStateInterp sc ci.γt ci.γf fr_end Ω_end env_end extHook -∗
+          NaPool ci.γt (↑unsyncN) -∗
+          Φ_ex (.ret env_end) -∗
+          LAstWP ac ci TermPost ci.entryMask (.Return :: deadRest) laPost_r st_ret) -∗
+        LAstWP ac ci TermPost ci.entryMask ss_tcb LAstPost.empty st_tcb) by
+    exact hmain ac.sb.body.statements herase_ss st₀ hth₀
+  rintro _ rfl st_tcb hth_tcb
   iintro #Hcrate Hcsi Hpool Hwp Hret
   iapply (symEvalStmtsCharon_sound_4conj sc ac ci TermPost iprop(emp) _ _ extHook
     iprop(▷ CrateFnSpecsCharon pc tbl TermPost sc.MSpecs krate fnEnv) leafHyps bundle.hclosed
     bundle.hswitch_bool_ty bundle.hswitch_bool_tgt bundle.hswitch_int_tgt
-    bundle.hswitch_enum_ty bundle.hswitch_enum_m hsym_sc bundle.hbodyWf fr₀ env₀ st₀ Φ_ex hth₀)
+    bundle.hswitch_enum_ty bundle.hswitch_enum_m hsym_sc bundle.hbodyWf fr₀ env₀ st_tcb Φ_ex hth_tcb)
     $$ Hcrate [Hcsi Hpool] Hwp [Hret]
   · isplitr; · ipureintro; exact hNoUb
     isplitr; · ipureintro; exact ⟨hdom_bound₀, hdom_align₀, hfr0_ret0⟩

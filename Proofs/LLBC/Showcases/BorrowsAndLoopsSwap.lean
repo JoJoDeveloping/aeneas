@@ -227,68 +227,68 @@ theorem borrows_iwp_checkValueDeref_ptr_u64 {hlc : HasLC} {GF : BundledGFunctors
   iintro %_ Hpts'
   iframe Hpts' Hinb
 
+private theorem checkTyTraitConstLowersAux_congr {krate : MiniRust.LLBC.Crate} {ptrSize : Nat}
+    {b₁ b₂ : PolyBundle}
+    (hpoly : b₁.polyTypes = b₂.polyTypes)
+    (htr : b₁.traitRefs = b₂.traitRefs) :
+    ∀ (fuel : Nat),
+      (∀ ty pty, checkTyLowersAux krate ptrSize b₁ ty pty fuel = checkTyLowersAux krate ptrSize b₂ ty pty fuel) ∧
+      (∀ tr trId, checkTraitRefLowersAux krate ptrSize b₁ tr trId fuel = checkTraitRefLowersAux krate ptrSize b₂ tr trId fuel) ∧
+      (∀ c pc, checkConstLowersAux krate ptrSize b₁ c pc fuel = checkConstLowersAux krate ptrSize b₂ c pc fuel)
+  | 0 => ⟨fun _ _ => rfl, fun _ _ => rfl, fun _ _ => rfl⟩
+  | fuel' + 1 => by
+    obtain ⟨ihTy, ihTr, ihC⟩ :=
+      checkTyTraitConstLowersAux_congr (krate := krate) (ptrSize := ptrSize) hpoly htr fuel'
+    refine ⟨fun ty pty => ?_, fun tr trId => ?_, fun c pc => ?_⟩
+    · conv => lhs; unfold checkTyLowersAux
+      conv => rhs; unfold checkTyLowersAux
+      simp only [hpoly, isU8PolyTy, ihTy, ihTr, ihC]
+    · conv => lhs; unfold checkTraitRefLowersAux
+      conv => rhs; unfold checkTraitRefLowersAux
+      simp only [htr, ihTy, ihTr, ihC]
+    · conv => lhs; unfold checkConstLowersAux
+      conv => rhs; unfold checkConstLowersAux
+      simp only [ihTy, ihTr, ihC]
+
+private theorem borrows_tyLowers_mem_filter {bundle : PolyBundle}
+    {ty : MiniRust.LLBC.Ty} {pt : PolyTyId}
+    (h : TyLowers borrowsCrate 8 bundle ty pt) :
+    pt ∈ (List.range bundle.polyTypes.size).filter (checkTyLowers borrowsCrate 8 bundle ty) := by
+  have hlt : pt < bundle.polyTypes.size := by
+    cases Nat.lt_or_ge pt bundle.polyTypes.size with
+    | inl hl => exact hl
+    | inr hge =>
+      dsimp only [TyLowers, checkTyLowers] at h
+      rw [checkTyLowersAux.eq_def] at h
+      simp [Array.getElem?_eq_none hge] at h
+  exact List.mem_filter.mpr ⟨List.mem_range.mpr hlt, h⟩
+
+private theorem borrows_tyLowers_unique_of_filter {ty : MiniRust.LLBC.Ty} {expectedPt pt : PolyTyId}
+    (hchk : ((List.range borrowsBundle.polyTypes.size).filter (checkTyLowers borrowsCrate 8 borrowsBundle ty)).all (· == expectedPt) = true)
+    (h : TyLowers borrowsCrate 8 borrowsBundle ty pt) :
+    pt = expectedPt :=
+  beq_iff_eq.mp (List.all_eq_true.mp hchk pt (borrows_tyLowers_mem_filter h))
+
+private theorem borrows_tyLowers_withOracle_iff {o : LayoutOracle} {ty : MiniRust.LLBC.Ty} {pt : PolyTyId} :
+    TyLowers borrowsCrate 8 { borrowsBundle with oracle := o } ty pt ↔
+      TyLowers borrowsCrate 8 borrowsBundle ty pt := by
+  dsimp only [TyLowers, checkTyLowers]
+  rw [(checkTyTraitConstLowersAux_congr (krate := borrowsCrate) (ptrSize := 8)
+    (b₁ := { borrowsBundle with oracle := o }) (b₂ := borrowsBundle) rfl rfl 64).1]
+
 theorem borrows_tyLowers_unit {o : LayoutOracle} {pt : PolyTyId}
     (h : TyLowers borrowsCrate 8 { borrowsBundle with oracle := o } (.Adt llbcUnitRef) pt) :
-    pt = 3 := by
-  dsimp only [TyLowers, checkTyLowers] at h
-  unfold checkTyLowersAux at h
-  rcases pt with _ | _ | _ | _ | _ | _ | _ | _ | _ | _ | _ | _ | _ | _ | _ | _ | _ | _ | _ | _ | _ | _ | k
-  · cases h
-  · cases h
-  · cases h
-  · rfl
-  · cases h
-  · cases h
-  · cases h
-  · cases h
-  · cases h
-  · cases h
-  · cases h
-  · cases h
-  · cases h
-  · cases h
-  · cases h
-  · cases h
-  · cases h
-  · cases h
-  · cases h
-  · cases h
-  · cases h
-  · cases h
-  · have hnone : ({ borrowsBundle with oracle := o } : PolyBundle).polyTypes[k + 22]? = none :=
-      Array.getElem?_eq_none (by change 22 ≤ k + 22; omega)
-    rw [hnone] at h; cases h
+    pt = 3 :=
+  borrows_tyLowers_unique_of_filter (by decide) (borrows_tyLowers_withOracle_iff.mp h)
 
 theorem borrows_tyLowers_u64 {pt : PolyTyId}
     (h : TyLowers borrowsCrate 8 borrowsBundle (.Scalar (.Integer (.Unsigned .U64))) pt) :
-    pt = 5 := by
-  dsimp only [TyLowers, checkTyLowers] at h
-  unfold checkTyLowersAux at h
-  rcases pt with _ | _ | _ | _ | _ | _ | _ | _ | _ | _ | _ | _ | _ | _ | _ | _ | _ | _ | _ | _ | _ | _ | k
-  · cases h
-  · cases h
-  · cases h
-  · cases h
-  · cases h
-  · rfl
-  · cases h
-  · cases h
-  · cases h
-  · cases h
-  · cases h
-  · cases h
-  · cases h
-  · cases h
-  · cases h
-  · cases h
-  · cases h
-  · cases h
-  · cases h
-  · cases h
-  · cases h
-  · cases h
-  · have hnone : borrowsBundle.polyTypes[k + 22]? = none := Array.getElem?_eq_none (by change 22 ≤ k + 22; omega)
-    rw [hnone] at h; cases h
+    pt = 5 ∨ pt = 19 := by
+  have hchk : ((List.range borrowsBundle.polyTypes.size).filter
+      (checkTyLowers borrowsCrate 8 borrowsBundle (.Scalar (.Integer (.Unsigned .U64))))).all
+      (fun x => Bool.or (x == 5) (x == 19)) = true := by decide
+  have hm := List.all_eq_true.mp hchk pt (borrows_tyLowers_mem_filter h)
+  simpa only [Bool.or_eq_true, beq_iff_eq] using hm
 
 theorem borrows_resolvePolyTy_unit (monoEnv : MonoEnv) :
     resolvePolyTy? X86_64 borrowsBundle monoEnv 3 = .ok unitTy := by
@@ -297,6 +297,11 @@ theorem borrows_resolvePolyTy_unit (monoEnv : MonoEnv) :
 theorem borrows_resolvePolyTy_u64 (monoEnv : MonoEnv) :
     resolvePolyTy? X86_64 borrowsBundle monoEnv 5 = .ok u64Ty := by
   rfl
+
+theorem borrows_resolvePolyTy_of_tyLowers_u64 (monoEnv : MonoEnv) {pt : PolyTyId}
+    (h : TyLowers borrowsCrate 8 borrowsBundle (.Scalar (.Integer (.Unsigned .U64))) pt) :
+    resolvePolyTy? X86_64 borrowsBundle monoEnv pt = .ok u64Ty := by
+  rcases borrows_tyLowers_u64 h with rfl | rfl <;> rfl
 
 theorem borrows_resolvePolyTy_refMutU64 (monoEnv : MonoEnv) :
     resolvePolyTy? X86_64 borrowsBundle monoEnv 7 = .ok refMutU64Ty := by
@@ -309,34 +314,8 @@ theorem borrows_resolvePolyTy_refShrU64 (monoEnv : MonoEnv) :
 theorem borrows_tyLowers_refMutU64 {pt : PolyTyId}
     (h : TyLowers borrowsCrate 8 borrowsBundle
       (.Ref (.Scalar (.Integer (.Unsigned .U64))) .Mut) pt) :
-    pt = 7 := by
-  dsimp only [TyLowers, checkTyLowers] at h
-  unfold checkTyLowersAux at h
-  rcases pt with _ | _ | _ | _ | _ | _ | _ | _ | _ | _ | _ | _ | _ | _ | _ | _ | _ | _ | _ | _ | _ | _ | k
-  · cases h
-  · cases h
-  · cases h
-  · cases h
-  · cases h
-  · cases h
-  · cases h
-  · rfl
-  · cases h
-  · cases h
-  · cases h
-  · cases h
-  · cases h
-  · cases h
-  · cases h
-  · cases h
-  · cases h
-  · cases h
-  · cases h
-  · cases h
-  · cases h
-  · cases h
-  · have hnone : borrowsBundle.polyTypes[k + 22]? = none := Array.getElem?_eq_none (by change 22 ≤ k + 22; omega)
-    rw [hnone] at h; cases h
+    pt = 7 :=
+  borrows_tyLowers_unique_of_filter (by decide) h
 
 theorem borrows_stackPlace_widen_eq (id : AllocId) (ba : Address) :
     ({ ptr := ({ addr := ba, provenance := some (id, ()) } : ThinPointer (BasicProvenance Unit)).widen none,
@@ -393,8 +372,7 @@ theorem borrows_step_copyDeref_u64 {hlc : HasLC} {GF : BundledGFunctors}
   have hmD_eq : mD = .Local dst := borrows_placeLowers_local hpl
   subst hmD_eq; cases hpi
   obtain ⟨pt, hmR_eq, hpty⟩ := borrows_opLowers_copyDerefLocal (borrows_rvalueLowers_use hrl)
-  have hpt_eq : pt = 5 := borrows_tyLowers_u64 hpty
-  subst hmR_eq hpt_eq
+  subst hmR_eq
   ihave Hpl_d := lplace_local ctx.κ ci.γt ci.γf (threadWP pc.env TermPost) NoErrPost ci.tid st.th fr dst id_dst ba_dst
     u64Ty sz_dst al_dst hcur $$ Hlp_d
   iapply (LPlaceWP_wand ctx.κ ci.γt ci.γf (threadWP pc.env TermPost) NoErrPost ci.tid) $$
@@ -403,7 +381,7 @@ theorem borrows_step_copyDeref_u64 {hlc : HasLC} {GF : BundledGFunctors}
   cases hvi with
   | load _ mmP hplP =>
     obtain ⟨mmOp, mTy, rfl, hvi_op, hres_u64⟩ := borrows_placeInst_deref hplP
-    rw [borrows_resolvePolyTy_u64] at hres_u64
+    rw [borrows_resolvePolyTy_of_tyLowers_u64 _ hpty] at hres_u64
     cases hres_u64
     have hmmOp_eq : mmOp = .Load (.Local ⟨mkName r⟩) := borrows_valueInst_loadLocal hvi_op
     subst hmmOp_eq
@@ -530,10 +508,9 @@ theorem borrows_step_derefStore_u64 {hlc : HasLC} {GF : BundledGFunctors}
   rw [hk, hp, hbundle] at hpl hrl
   rw [hbundle, hprog] at hpi hvi
   obtain ⟨pt, hmD_eq, hpty⟩ := borrows_placeLowers_derefLocal hpl
-  have hpt_eq : pt = 5 := borrows_tyLowers_u64 hpty
-  subst hmD_eq hpt_eq
+  subst hmD_eq
   obtain ⟨mmOp, mTy, rfl, hvi_op, hres_u64⟩ := borrows_placeInst_deref hpi
-  rw [borrows_resolvePolyTy_u64] at hres_u64
+  rw [borrows_resolvePolyTy_of_tyLowers_u64 _ hpty] at hres_u64
   cases hres_u64
   have hmmOp_eq : mmOp = .Load (.Local ⟨mkName r⟩) := borrows_valueInst_loadLocal hvi_op
   subst hmmOp_eq
@@ -1387,41 +1364,16 @@ end SwapU64
 
 section SwapPairByVal
 
-private theorem checkTyTraitConstLowersAux_congr {krate : MiniRust.LLBC.Crate} {ptrSize : Nat}
-    {b₁ b₂ : PolyBundle}
-    (hpoly : b₁.polyTypes = b₂.polyTypes)
-    (htr : b₁.traitRefs = b₂.traitRefs)
-    (hdyn : b₁.dynExtraMarkers = b₂.dynExtraMarkers) :
-    ∀ (fuel : Nat),
-      (∀ ty pty, checkTyLowersAux krate ptrSize b₁ ty pty fuel = checkTyLowersAux krate ptrSize b₂ ty pty fuel) ∧
-      (∀ tr trId, checkTraitRefLowersAux krate ptrSize b₁ tr trId fuel = checkTraitRefLowersAux krate ptrSize b₂ tr trId fuel) ∧
-      (∀ c pc, checkConstLowersAux krate ptrSize b₁ c pc fuel = checkConstLowersAux krate ptrSize b₂ c pc fuel)
-  | 0 => ⟨fun _ _ => rfl, fun _ _ => rfl, fun _ _ => rfl⟩
-  | fuel' + 1 => by
-    obtain ⟨ihTy, ihTr, ihC⟩ :=
-      checkTyTraitConstLowersAux_congr (krate := krate) (ptrSize := ptrSize) hpoly htr hdyn fuel'
-    refine ⟨fun ty pty => ?_, fun tr trId => ?_, fun c pc => ?_⟩
-    · conv => lhs; unfold checkTyLowersAux
-      conv => rhs; unfold checkTyLowersAux
-      simp only [hpoly, hdyn, isU8PolyTy, ihTy, ihTr, ihC]
-    · conv => lhs; unfold checkTraitRefLowersAux
-      conv => rhs; unfold checkTraitRefLowersAux
-      simp only [htr, ihTy, ihTr, ihC]
-    · conv => lhs; unfold checkConstLowersAux
-      conv => rhs; unfold checkConstLowersAux
-      simp only [ihTy, ihTr, ihC]
-
 private theorem checkPlaceOpLowersAux_congr {krate : MiniRust.LLBC.Crate} {ptrSize : Nat}
     {b₁ b₂ : PolyBundle}
     (hpoly : b₁.polyTypes = b₂.polyTypes)
     (htr : b₁.traitRefs = b₂.traitRefs)
-    (hglob : b₁.globals = b₂.globals)
-    (hdyn : b₁.dynExtraMarkers = b₂.dynExtraMarkers) :
+    (hglob : b₁.globals = b₂.globals) :
     ∀ (fuel : Nat),
       (∀ p mp, checkPlaceLowersAux krate ptrSize b₁ p mp fuel = checkPlaceLowersAux krate ptrSize b₂ p mp fuel) ∧
       (∀ op expr, checkOperandLowersAux krate ptrSize b₁ op expr fuel = checkOperandLowersAux krate ptrSize b₂ op expr fuel) ∧
       (∀ c expr, checkConstOperandLowers krate ptrSize b₁ c expr fuel = checkConstOperandLowers krate ptrSize b₂ c expr fuel) := by
-  obtain ⟨hTy64, hTr64, hC64⟩ := checkTyTraitConstLowersAux_congr (krate := krate) (ptrSize := ptrSize) hpoly htr hdyn 64
+  obtain ⟨hTy64, hTr64, hC64⟩ := checkTyTraitConstLowersAux_congr (krate := krate) (ptrSize := ptrSize) hpoly htr 64
   have hTy : checkTyLowers krate ptrSize b₁ = checkTyLowers krate ptrSize b₂ := by
     funext ty pty; exact hTy64 ty pty
   have hC : checkConstLowers krate ptrSize b₁ = checkConstLowers krate ptrSize b₂ := by
@@ -1429,11 +1381,11 @@ private theorem checkPlaceOpLowersAux_congr {krate : MiniRust.LLBC.Crate} {ptrSi
   have hTyL : checkTyListLowersAux krate ptrSize b₁ = checkTyListLowersAux krate ptrSize b₂ := by
     funext tys ptys f
     unfold checkTyListLowersAux
-    simp only [(checkTyTraitConstLowersAux_congr (krate := krate) (ptrSize := ptrSize) hpoly htr hdyn f).1]
+    simp only [(checkTyTraitConstLowersAux_congr (krate := krate) (ptrSize := ptrSize) hpoly htr f).1]
   have hCL : checkConstListLowersAux krate ptrSize b₁ = checkConstListLowersAux krate ptrSize b₂ := by
     funext cs pcs f
     unfold checkConstListLowersAux
-    simp only [(checkTyTraitConstLowersAux_congr (krate := krate) (ptrSize := ptrSize) hpoly htr hdyn f).2.2]
+    simp only [(checkTyTraitConstLowersAux_congr (krate := krate) (ptrSize := ptrSize) hpoly htr f).2.2]
   have hCoerce : checkCoerceMetadataPtr krate ptrSize b₁ = checkCoerceMetadataPtr krate ptrSize b₂ := by
     funext ty inner expected
     unfold checkCoerceMetadataPtr
@@ -1459,12 +1411,11 @@ private theorem checkRvalueLowers_congr {krate : MiniRust.LLBC.Crate} {ptrSize :
     (hpoly : b₁.polyTypes = b₂.polyTypes)
     (htr : b₁.traitRefs = b₂.traitRefs)
     (hglob : b₁.globals = b₂.globals)
-    (hdyn : b₁.dynExtraMarkers = b₂.dynExtraMarkers)
     (rval : MiniRust.LLBC.Rvalue) (destTy : MiniRust.LLBC.Ty) (expr : PolyValueExpr) :
     checkRvalueLowers krate ptrSize b₁ rval destTy expr =
       checkRvalueLowers krate ptrSize b₂ rval destTy expr := by
-  obtain ⟨hTy64, hTr64, hC64⟩ := checkTyTraitConstLowersAux_congr (krate := krate) (ptrSize := ptrSize) hpoly htr hdyn 64
-  obtain ⟨hP64, hO64, _⟩ := checkPlaceOpLowersAux_congr (krate := krate) (ptrSize := ptrSize) hpoly htr hglob hdyn 64
+  obtain ⟨hTy64, hTr64, hC64⟩ := checkTyTraitConstLowersAux_congr (krate := krate) (ptrSize := ptrSize) hpoly htr 64
+  obtain ⟨hP64, hO64, _⟩ := checkPlaceOpLowersAux_congr (krate := krate) (ptrSize := ptrSize) hpoly htr hglob 64
   have hTy : checkTyLowers krate ptrSize b₁ = checkTyLowers krate ptrSize b₂ := by funext t p; exact hTy64 t p
   have hTr : checkTraitRefLowers krate ptrSize b₁ = checkTraitRefLowers krate ptrSize b₂ := by funext t p; exact hTr64 t p
   have hC : checkConstLowers krate ptrSize b₁ = checkConstLowers krate ptrSize b₂ := by funext c p; exact hC64 c p
@@ -1478,13 +1429,13 @@ private theorem checkRvalueLowers_congr {krate : MiniRust.LLBC.Crate} {ptrSize :
       | cons e es' => simp only [checkOperandListLowers, hO, ih es']
   have hTyL : checkTyListLowersAux krate ptrSize b₁ = checkTyListLowersAux krate ptrSize b₂ := by
     funext tys ptys f; unfold checkTyListLowersAux
-    simp only [(checkTyTraitConstLowersAux_congr (krate := krate) (ptrSize := ptrSize) hpoly htr hdyn f).1]
+    simp only [(checkTyTraitConstLowersAux_congr (krate := krate) (ptrSize := ptrSize) hpoly htr f).1]
   have hTrL : checkTraitRefListLowersAux krate ptrSize b₁ = checkTraitRefListLowersAux krate ptrSize b₂ := by
     funext trs ptrs f; unfold checkTraitRefListLowersAux
-    simp only [(checkTyTraitConstLowersAux_congr (krate := krate) (ptrSize := ptrSize) hpoly htr hdyn f).2.1]
+    simp only [(checkTyTraitConstLowersAux_congr (krate := krate) (ptrSize := ptrSize) hpoly htr f).2.1]
   have hCL : checkConstListLowersAux krate ptrSize b₁ = checkConstListLowersAux krate ptrSize b₂ := by
     funext cs pcs f; unfold checkConstListLowersAux
-    simp only [(checkTyTraitConstLowersAux_congr (krate := krate) (ptrSize := ptrSize) hpoly htr hdyn f).2.2]
+    simp only [(checkTyTraitConstLowersAux_congr (krate := krate) (ptrSize := ptrSize) hpoly htr f).2.2]
   have hFP : checkFnPtrLowers krate ptrSize b₁ = checkFnPtrLowers krate ptrSize b₂ := by
     funext fp cal; unfold checkFnPtrLowers; simp only [hTy, hTr, hTyL, hTrL, hCL]
   have hUL : checkUnsizeLeafLowers krate ptrSize b₁ = checkUnsizeLeafLowers krate ptrSize b₂ := by
@@ -1511,7 +1462,6 @@ private theorem checkAstBlockLowers_simple_congr {krate : MiniRust.LLBC.Crate} {
     (hpoly : b₁.polyTypes = b₂.polyTypes)
     (htr : b₁.traitRefs = b₂.traitRefs)
     (hglob : b₁.globals = b₂.globals)
-    (hdyn : b₁.dynExtraMarkers = b₂.dynExtraMarkers)
     (pf : PolyFunction) (argCount : Nat) (userLocals : List Nat)
     (allowEmpty inCleanup canReturn : Bool) (expectedKind : BbKind)
     (disabledBrks : List Nat) :
@@ -1531,8 +1481,8 @@ private theorem checkAstBlockLowers_simple_congr {krate : MiniRust.LLBC.Crate} {
       cases stmts <;> simp only [checkAstBlockLowers, checkAstStepDead]
     | _ => cases hsimple
   | f'' + 2, cert, curBb, stmtIdx, exits, stmts, hsimple => by
-    have hP := (checkPlaceOpLowersAux_congr (krate := krate) (ptrSize := ptrSize) hpoly htr hglob hdyn 64).1
-    have hRv := checkRvalueLowers_congr (krate := krate) (ptrSize := ptrSize) hpoly htr hglob hdyn
+    have hP := (checkPlaceOpLowersAux_congr (krate := krate) (ptrSize := ptrSize) hpoly htr hglob 64).1
+    have hRv := checkRvalueLowers_congr (krate := krate) (ptrSize := ptrSize) hpoly htr hglob
     cases cert with
     | step scert rcert =>
       cases scert with
@@ -1543,7 +1493,7 @@ private theorem checkAstBlockLowers_simple_congr {krate : MiniRust.LLBC.Crate} {
         | cons stmt rest =>
           cases stmt <;> simp only [checkAstBlockLowers, checkAstStepCont,
             checkAstBlockLowers_simple_congr (krate := krate) (ptrSize := ptrSize)
-              hpoly htr hglob hdyn pf argCount userLocals allowEmpty inCleanup canReturn expectedKind
+              hpoly htr hglob pf argCount userLocals allowEmpty inCleanup canReturn expectedKind
               disabledBrks f'' rcert _ _ _ _ hsimple]
       | storageDead _ =>
         simp only [isSimpleFlatCert] at hsimple
@@ -1552,7 +1502,7 @@ private theorem checkAstBlockLowers_simple_congr {krate : MiniRust.LLBC.Crate} {
         | cons stmt rest =>
           cases stmt <;> simp only [checkAstBlockLowers, checkAstStepCont,
             checkAstBlockLowers_simple_congr (krate := krate) (ptrSize := ptrSize)
-              hpoly htr hglob hdyn pf argCount userLocals allowEmpty inCleanup canReturn expectedKind
+              hpoly htr hglob pf argCount userLocals allowEmpty inCleanup canReturn expectedKind
               disabledBrks f'' rcert _ _ _ _ hsimple]
       | assignSimple _ =>
         simp only [isSimpleFlatCert] at hsimple
@@ -1561,7 +1511,7 @@ private theorem checkAstBlockLowers_simple_congr {krate : MiniRust.LLBC.Crate} {
         | cons stmt rest =>
           cases stmt <;> simp only [checkAstBlockLowers, checkAstStepCont, checkPlaceLowers, hP, hRv,
             checkAstBlockLowers_simple_congr (krate := krate) (ptrSize := ptrSize)
-              hpoly htr hglob hdyn pf argCount userLocals allowEmpty inCleanup canReturn expectedKind
+              hpoly htr hglob pf argCount userLocals allowEmpty inCleanup canReturn expectedKind
               disabledBrks f'' rcert _ _ _ _ hsimple]
       | _ => cases hsimple
     | deadTerm scert =>
@@ -1579,18 +1529,17 @@ private theorem checkAstFunLowers_simple_congr {krate : MiniRust.LLBC.Crate} {pt
     (hpoly : b₁.polyTypes = b₂.polyTypes)
     (htr : b₁.traitRefs = b₂.traitRefs)
     (hglob : b₁.globals = b₂.globals)
-    (hdyn : b₁.dynExtraMarkers = b₂.dynExtraMarkers)
     (hsimple : isSimpleFlatCert cert.bodyCert = true) :
     checkAstFunLowers krate ptrSize b₁ fd pf cert =
       checkAstFunLowers krate ptrSize b₂ fd pf cert := by
-  have hTy64 := (checkTyTraitConstLowersAux_congr (krate := krate) (ptrSize := ptrSize) hpoly htr hdyn 64).1
+  have hTy64 := (checkTyTraitConstLowersAux_congr (krate := krate) (ptrSize := ptrSize) hpoly htr 64).1
   have hSb : ∀ sbl pfl, checkSbLocalsLower krate ptrSize b₁ sbl pfl = checkSbLocalsLower krate ptrSize b₂ sbl pfl := by
     intro sbl pfl; unfold checkSbLocalsLower; simp only [checkTyLowers, hTy64]
   unfold checkAstFunLowers
   cases fd.body with
   | none => rfl
   | some sb =>
-    simp only [hSb, checkAstBlockLowers_simple_congr hpoly htr hglob hdyn pf sb.argCount
+    simp only [hSb, checkAstBlockLowers_simple_congr hpoly htr hglob pf sb.argCount
       (sb.locals.map (·.index)) true false true .Regular [] cert.fuel cert.bodyCert 0 sb.argCount
       PolyStructuredExits.empty sb.body.statements hsimple]
 
@@ -1637,13 +1586,13 @@ theorem swapPairByVal_lowered (o : LayoutOracle) :
     AstFunLowered borrowsCrate 8 { borrowsBundle with oracle := o } swapPairByValFd swapPairByValPf :=
   checkAstFunLowers_sound (cert := swapPairByValCert)
     ((checkAstFunLowers_simple_congr (b₁ := { borrowsBundle with oracle := o }) (b₂ := borrowsBundle)
-      rfl rfl rfl rfl rfl).trans swapPairByVal_cert_ok)
+      rfl rfl rfl rfl).trans swapPairByVal_cert_ok)
 
 theorem swapPair_lowered (o : LayoutOracle) :
     AstFunLowered borrowsCrate 8 { borrowsBundle with oracle := o } swapPairFd swapPairPf :=
   checkAstFunLowers_sound (cert := swapPairCert)
     ((checkAstFunLowers_simple_congr (b₁ := { borrowsBundle with oracle := o }) (b₂ := borrowsBundle)
-      rfl rfl rfl rfl rfl).trans swapPair_cert_ok)
+      rfl rfl rfl rfl).trans swapPair_cert_ok)
 
 theorem swapPairByVal_noDrop :
     ∀ bid pbb, (bid, pbb) ∈ swapPairByValPf.blocks → isPolyDropTerm pbb.terminator = false := by
@@ -1850,99 +1799,18 @@ theorem borrows_rvalueLowers_adt2 {bundle : PolyBundle} {ref : MiniRust.LLBC.Typ
 
 theorem borrows_tyLowers_pairByVal {o : LayoutOracle} {pt : PolyTyId}
     (h : TyLowers borrowsCrate 8 { borrowsBundle with oracle := o } (.Adt llbcPairByValRef) pt) :
-    pt = 8 := by
-  dsimp only [TyLowers, checkTyLowers] at h
-  unfold checkTyLowersAux at h
-  rcases pt with _ | _ | _ | _ | _ | _ | _ | _ | _ | _ | _ | _ | _ | _ | _ | _ | _ | _ | _ | _ | _ | _ | k
-  · cases h
-  · cases h
-  · cases h
-  · cases h
-  · cases h
-  · cases h
-  · cases h
-  · cases h
-  · rfl
-  · cases h
-  · cases h
-  · cases h
-  · cases h
-  · cases h
-  · cases h
-  · cases h
-  · cases h
-  · cases h
-  · cases h
-  · cases h
-  · cases h
-  · cases h
-  · have hnone : ({ borrowsBundle with oracle := o } : PolyBundle).polyTypes[k + 22]? = none :=
-      Array.getElem?_eq_none (by change 22 ≤ k + 22; omega)
-    rw [hnone] at h; cases h
+    pt = 8 :=
+  borrows_tyLowers_unique_of_filter (by decide) (borrows_tyLowers_withOracle_iff.mp h)
 
 theorem borrows_tyLowers_pairCopy {o : LayoutOracle} {pt : PolyTyId}
     (h : TyLowers borrowsCrate 8 { borrowsBundle with oracle := o } (.Adt llbcPairCopyRef) pt) :
-    pt = 9 := by
-  dsimp only [TyLowers, checkTyLowers] at h
-  unfold checkTyLowersAux at h
-  rcases pt with _ | _ | _ | _ | _ | _ | _ | _ | _ | _ | _ | _ | _ | _ | _ | _ | _ | _ | _ | _ | _ | _ | k
-  · cases h
-  · cases h
-  · cases h
-  · cases h
-  · cases h
-  · cases h
-  · cases h
-  · cases h
-  · cases h
-  · rfl
-  · cases h
-  · cases h
-  · cases h
-  · cases h
-  · cases h
-  · cases h
-  · cases h
-  · cases h
-  · cases h
-  · cases h
-  · cases h
-  · cases h
-  · have hnone : ({ borrowsBundle with oracle := o } : PolyBundle).polyTypes[k + 22]? = none :=
-      Array.getElem?_eq_none (by change 22 ≤ k + 22; omega)
-    rw [hnone] at h; cases h
+    pt = 9 :=
+  borrows_tyLowers_unique_of_filter (by decide) (borrows_tyLowers_withOracle_iff.mp h)
 
 theorem borrows_tyLowers_var0 {o : LayoutOracle} {pt : PolyTyId}
     (h : TyLowers borrowsCrate 8 { borrowsBundle with oracle := o } (.TypeVar { depth := 0, id := 0 }) pt) :
-    pt = 0 := by
-  dsimp only [TyLowers, checkTyLowers] at h
-  unfold checkTyLowersAux at h
-  rcases pt with _ | _ | _ | _ | _ | _ | _ | _ | _ | _ | _ | _ | _ | _ | _ | _ | _ | _ | _ | _ | _ | _ | k
-  · rfl
-  · cases h
-  · cases h
-  · cases h
-  · cases h
-  · cases h
-  · cases h
-  · cases h
-  · cases h
-  · cases h
-  · cases h
-  · cases h
-  · cases h
-  · cases h
-  · cases h
-  · cases h
-  · cases h
-  · cases h
-  · cases h
-  · cases h
-  · cases h
-  · cases h
-  · have hnone : ({ borrowsBundle with oracle := o } : PolyBundle).polyTypes[k + 22]? = none :=
-      Array.getElem?_eq_none (by change 22 ≤ k + 22; omega)
-    rw [hnone] at h; cases h
+    pt = 0 :=
+  borrows_tyLowers_unique_of_filter (by decide) (borrows_tyLowers_withOracle_iff.mp h)
 
 private theorem borrows_getPolyTy0 (o : LayoutOracle) :
     getPolyTy? { borrowsBundle with oracle := o } 0 = .ok (.TypeVar 0 0) := rfl

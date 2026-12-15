@@ -1286,9 +1286,14 @@ structure ReorgExtPinStable
       (_hwf : StateWF krate sc.opaqueAdts sc.ext Ω)
       L S slotRes U edges ectx F_abs shrReqs extRet L' S' slotRes' U' edges' ectx' F_abs' shrReqs' extRet',
       (∀ ℓ₀, Ω.containsLoan ℓ₀ → L' ℓ₀ = L ℓ₀) →
-      (∀ ℓ_s, (S.get? ℓ_s).isSome = true →
-        (S.ownsSnapFn ℓ_s = true ∨ ∀ ℓ_e, Ω.containsLoanShr ℓ_e = true → L ℓ_e ≠ ℓ_s) →
-        S'.get? ℓ_s = S.get? ℓ_s) →
+      (((match Ω'.abs.reverse with | A :: _ => !A.entries.any AbsProjEntry.isLoanShr | [] => false) = true → S' = S) ∧
+        ∀ ℓ_s, (S.get? ℓ_s).isSome = true →
+          (S.ownsSnapFn ℓ_s = true ∨
+            (∀ ℓ_e, Ω.containsLoanShr ℓ_e = true → L ℓ_e ≠ ℓ_s) ∨
+            (∃ B ∈ Ω.abs, B.canEnd = false ∧ ∃ ℓ_b ty, .borrowShr ℓ_b ty ∈ B.entries ∧ L ℓ_b = ℓ_s) ∨
+            (∃ A ∈ Ω.abs, A.canEnd = false ∧ ∃ ℓ_now sn, .loanShr ℓ_now sn ∈ A.entries ∧ L ℓ_now = ℓ_s) ∨
+            (∃ r ∈ extRet, r.2.1 = ℓ_s)) →
+          S'.get? ℓ_s = S.get? ℓ_s) →
       (∀ ℓ₀, slotRes' (.loan ℓ₀) = slotRes (.loan ℓ₀)) →
       (∀ (p : SymId × RegionVar), (∃ B ∈ Ω.abs, B.canEnd = false ∧ (.proj p.1 p.2) ∈ (absInKeys B ++ absOutKeys B).map Prod.fst) →
         slotRes' (.proj p.1 p.2) = slotRes (.proj p.1 p.2)) →

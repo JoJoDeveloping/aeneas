@@ -18,51 +18,37 @@ open MiniRust.LLBC (
   OverflowMode BinOp BorrowKind BuiltinFunId NullOp DropKind ItemMeta MarkerTraits
   GlobalReloc RawDiscriminator RawReprOptions RuntimeChecks
 )
-open MiniRust.LLBC.Reg
-open Lean Meta Aeneas.Std Aeneas.Sym Aeneas.Sym.Checker Aeneas.ITree
+open MiniRust.LLBC.Reg Lean Meta Aeneas.Std Aeneas.Sym Aeneas.Sym.Checker Aeneas.ITree
 open _root_.ITree (Effect Subeffect ITree ITreeF)
 open _root_.MiniRust (TerminationInfo)
 open _root_.MiniRust.Iris (termE)
 
-/-! ## Section 1: Pure Kernel Helper Theorems for Relational Ops & `SlotValMap` Canonicalization -/
-
 section PureNormHelpers
-
 deriving instance Lean.ToExpr for Aeneas.Sym.RegionVar
 deriving instance Lean.ToExpr for Aeneas.Sym.SymTraitRef, Aeneas.Sym.SymTy
 deriving instance Lean.ToExpr for Aeneas.Sym.BackSlotKey
 
 theorem eq_ndrec_to_cast {F : Type → Type} {A B : Type} (h : A = B) (x : F A) :
     @Eq.ndrec Type A F x B h = cast (congrArg F h) x := by subst h; rfl
-
 theorem eq_ndrec_cont_to_cast {R : Type → Type} {W : Type} {A B : Type} (h : A = B) (k : R A → W) (r : R B) :
     (@Eq.ndrec Type A (fun X => R X → W) k B h) r = k (cast (congrArg R h.symm) r) := by subst h; rfl
 
 /-- Sanitizes a Charon/Rust short identifier into a clean Lean identifier. -/
 def sanitizeShallowIdent (fallback s : String) : String :=
-  let chars := s.toList.filter fun c => c.isAlphanum || c == '_'
-  let cleaned := String.ofList chars
-  let reserved : List String :=
-    [ "def", "theorem", "lemma", "abbrev", "structure", "inductive", "class", "instance"
-    , "where", "match", "with", "do", "let", "mut", "if", "then", "else", "for", "in"
-    , "return", "fun", "by", "end", "namespace", "section", "open", "import", "variable"
-    , "Type", "Prop", "Sort", "true", "false" ]
+  let cleaned := String.ofList (s.toList.filter fun c => c.isAlphanum || c == '_')
+  let reserved := ["def", "theorem", "lemma", "abbrev", "structure", "inductive", "class", "instance",
+    "where", "match", "with", "do", "let", "mut", "if", "then", "else", "for", "in", "return", "fun",
+    "by", "end", "namespace", "section", "open", "import", "variable", "Type", "Prop", "Sort", "true", "false"]
   if cleaned.isEmpty then fallback
   else if (cleaned.toList.headD '_').isDigit then "_" ++ cleaned
   else if reserved.contains cleaned then cleaned ++ "_"
   else cleaned
 
-/-- Canonical concrete single-output backward-closure relation (`ExactSingleBackRel`),
-    avoiding opaque `SlotValMap` existentials so `composeBacks` / `mergeEdgeOut` / `union`
-    reduce directly by `whnf` + `slotValMap_mergeEdgeOut_single_right_empty`! -/
-def ExactBackMapRel {Eff : Effect.{0}} {krate : Crate} {fd : FunDecl}
-    (ctx : PolyTyCtx Eff krate fd)
-    (inKeys : List BackSlotKey) (inTys : List SymTy)
-    (outKeys : List BackSlotKey) (outTys : List SymTy)
-    {CleanIn CleanOut : Type}
-    (ofRawIn : rightProdType (inTys.map ctx.carrier) → CleanIn)
-    (toRawOut : CleanOut → rightProdType (outTys.map ctx.carrier))
-    (rawBack : LocalBackClosure ctx)
+/-- Canonical concrete single-output backward-closure relation (`ExactSingleBackRel`). -/
+def ExactBackMapRel {Eff : Effect.{0}} {krate : Crate} {fd : FunDecl} (ctx : PolyTyCtx Eff krate fd)
+    (inKeys : List BackSlotKey) (inTys : List SymTy) (outKeys : List BackSlotKey) (outTys : List SymTy)
+    {CleanIn CleanOut : Type} (ofRawIn : rightProdType (inTys.map ctx.carrier) → CleanIn)
+    (toRawOut : CleanOut → rightProdType (outTys.map ctx.carrier)) (rawBack : LocalBackClosure ctx)
     (cleanBack : CleanIn → ITree (termE ⊕ₑ Eff) CleanOut) : Prop :=
   ∀ (m : SlotValMap ctx) (vIn : rightProdType (inTys.map ctx.carrier)),
     readSlotKeysRightProd? ctx m inKeys inTys = some vIn →
@@ -78,6 +64,16 @@ private theorem eq_rec_same.{u₁, u₂} {α : Sort u₂} {a : α}
 theorem dep_match_congr.{u, v} {D : Sort u} {R : Sort v} {d d' : D}
     (F : (x : D) → d = x → R) (h₀ : d = d) (hd : d = d') :
     F d h₀ = F d' hd := by cases hd; rfl
+
+theorem poly_call_type_transport_fam {E : Effect.{0}} (Out : Type → Type) {T₀ T₁ : Type} (h : T₀ = T₁)
+    (G : (T : Type) → T₀ = T → ITree E (Out T)) :
+    G T₀ rfl = (G T₁ h >>= fun r : Out T₁ => pure (cast (congrArg Out h.symm) r)) := by
+  subst h; simp
+
+theorem poly_call_type_transport_const {E : Effect.{0}} {R T₀ T₁ : Type} (h : T₀ = T₁)
+    (G : (T : Type) → T₀ = T → ITree E R) :
+    G T₀ rfl = G T₁ h := by
+  subst h; rfl
 
 end PureNormHelpers
 
@@ -443,23 +439,34 @@ private partial def tryStepDepMatch? (opqSet : Std.HashSet Name)
                       let baseArgs := args.extract 0 info.arity
                       let sub0 := mkAppN fn baseArgs
                       let unfolded := (mdi.value.instantiateLevelParams mdi.levelParams lvls).beta baseArgs
-                      if unfolded.isApp && unfolded.appFn!.isApp then
+                      if unfolded.isApp then
                         let h₀ := unfolded.appArg!
-                        let G := unfolded.appFn!.appFn!
-                        let D ← inferType d; let R ← inferType sub0
-                        let u ← getLevel D; let v ← getLevel R
-                        let F ← withLocalDeclD `_dx D fun dx => do
-                          withLocalDeclD `_dh (← mkEq d dx) fun dh =>
-                            mkLambdaFVars #[dx, dh] (mkApp2 G dx dh).headBeta
-                        let pSub := mkAppN (mkConst ``dep_match_congr [u, v]) #[D, R, d, d', F, h₀, hd]
-                        let rhsRed ← reduceDepMatchRhs opqSet (mkApp2 G d' hd)
-                        let pSubT := mkApp2 (mkConst ``id [Level.zero]) (← mkEq sub0 rhsRed) pSub
-                        if ← withOptions (fun o => smartUnfolding.set o false) (Meta.isTypeCorrect pSubT) then
-                          let abst := abstractExact root sub0
-                          if abst.hasLooseBVar 0 then
-                            let curNext := abst.instantiate1 rhsRed
-                            let pFull ← mkCongrArg (Expr.lam `_dm R abst .default) pSubT
-                            return some (curNext, mkApp2 (mkConst ``id [Level.zero]) (← mkEq root curNext) pFull)
+                        let casesApp := unfolded.appFn!
+                        if let .const casesName _ := casesApp.getAppFn then
+                          if casesName.getString! == "casesOn" then
+                            if let some (.inductInfo ival) := env.find? casesName.getPrefix then
+                              let scrutIdx := ival.numParams + 1
+                              let casesArgs := casesApp.getAppArgs
+                              if ival.numIndices == 0 && casesArgs.size == scrutIdx + 1 + ival.ctors.length then
+                                let motive := casesArgs[ival.numParams]!.consumeMData
+                                let nonDepR :=
+                                  match motive with
+                                  | .lam _ _ (.lam _ _ motBody _) _ => !motBody.hasLooseBVar 0 && !motBody.hasLooseBVar 1
+                                  | _ => false
+                                if nonDepR && casesArgs[scrutIdx]!.consumeMData == d.consumeMData then
+                                  let D ← inferType d; let R ← inferType sub0
+                                  let u ← getLevel D; let v ← getLevel R
+                                  let F ← withLocalDeclD `_dx D fun dx => do
+                                    withLocalDeclD `_dh (← mkEq d dx) fun dh =>
+                                      mkLambdaFVars #[dx, dh] (mkApp (mkAppN casesApp.getAppFn (casesArgs.set! scrutIdx dx)) dh)
+                                  let pSub := mkAppN (mkConst ``dep_match_congr [u, v]) #[D, R, d, d', F, h₀, hd]
+                                  let rhsRed ← reduceDepMatchRhs opqSet (mkApp (mkAppN casesApp.getAppFn (casesArgs.set! scrutIdx d')) hd)
+                                  let pSubT := mkApp2 (mkConst ``id [Level.zero]) (← mkEq sub0 rhsRed) pSub
+                                  let abst := abstractExact root sub0
+                                  if abst.hasLooseBVar 0 then
+                                    let curNext := abst.instantiate1 rhsRed
+                                    let pFull ← mkCongrArg (Expr.lam `_dm R abst .default) pSubT
+                                    return some (curNext, mkApp2 (mkConst ``id [Level.zero]) (← mkEq root curNext) pFull)
                     catch _ => pure ()
       for a in args do
         if let some r ← findAndStep a then return some r
@@ -1407,36 +1414,38 @@ partial def normalizeCharonITree (cfg : ShallowNormConfig) (e : Expr) : MetaM (E
         if cleanT != rawT then
           let preFn := mkAppN uFn (uArgs.extract 0 idx)
           let sort1 := mkSort (Level.succ Level.zero)
-          let wBind ← mkITreeBind eff α β uW kRaw
-          if let some (bindClean, pTrans) ← withLocalDeclD `T sort1 fun tv => do
-              withLocalDeclD `hEq (← mkEq rawT tv) fun hEq => do
-                let mut curOrig := mkApp preFn rawT; let mut curNew := mkApp preFn tv; let mut ok := true
-                for j in [idx + 1 : uArgs.size] do
-                  let aOrig := uArgs[j]!
-                  let (.forallE _ _ _ _) ← whnf (← inferType curOrig) | do ok := false
-                  let (.forallE _ domNew _ _) ← whnf (← inferType curNew) | do ok := false
-                  if ok then
-                    let aNew ← if !domNew.containsFVar tv.fvarId! then pure aOrig else do
-                      let domFn ← mkLambdaFVars #[tv] domNew
-                      mkAppOptM ``Eq.ndrec #[some sort1, some rawT, some domFn, some aOrig, some tv, some hEq]
-                    curOrig := mkApp curOrig aOrig; curNew := mkApp curNew aNew
-                if !ok then return none
-                let newTreeTy ← whnf (← inferType curNew)
-                if !newTreeTy.isAppOfArity ``_root_.ITree.ITree 2 then return none
-                let αT := newTreeTy.appArg!
-                let kT ← if !αT.containsFVar tv.fvarId! then pure kRaw else do
-                  let contFam ← mkLambdaFVars #[tv] (← mkArrow αT (← mkAppM ``_root_.ITree.ITree #[eff, β]))
-                  mkAppOptM ``Eq.ndrec #[some sort1, some rawT, some contFam, some kRaw, some tv, some hEq]
-                let bindT ← mkITreeBind eff αT β curNew kT
-                if (← inferType bindT).containsFVar tv.fvarId! then return none
-                let phi ← mkLambdaFVars #[tv, hEq] bindT
-                let motive ← mkLambdaFVars #[tv, hEq] (← mkEq wBind bindT)
-                let pNd ← mkAppOptM ``Eq.rec #[some sort1, some rawT, some motive, some (← mkEqRefl wBind), some cleanT, some hRawEqClean]
-                if !(← Meta.isTypeCorrect pNd) then return none
-                let bClean := phi.beta #[cleanT, hRawEqClean]
-                return some (bClean, mkApp2 (mkConst ``id [Level.zero]) (← mkEq w bClean) pNd) then
-            let (clean, pClean) ← normalizeCharonITree { cfg with alreadyCbv := false } bindClean
-            return ← wrapDefEq clean (← mkEqTransFast pTrans pClean)
+          if let some (newBind, pBindCongr) ← withOpaqueConsts cfg.extraOpaque do
+              withLocalDeclD `T sort1 fun tv => do
+                withLocalDeclD `hEq (← mkEq rawT tv) fun hEq => do
+                  let mut curOrig := mkApp preFn rawT; let mut curNew := mkApp preFn tv; let mut ok := true
+                  for j in [idx + 1 : uArgs.size] do
+                    let aOrig := uArgs[j]!
+                    let (.forallE _ _ _ _) ← whnf (← inferType curOrig) | do ok := false
+                    let (.forallE _ domNew _ _) ← whnf (← inferType curNew) | do ok := false
+                    if ok then
+                      let aNew ← if !domNew.containsFVar tv.fvarId! then pure aOrig else do
+                        let domFn ← mkLambdaFVars #[tv] domNew
+                        mkAppOptM ``Eq.ndrec #[some sort1, some rawT, some domFn, some aOrig, some tv, some hEq]
+                      curOrig := mkApp curOrig aOrig; curNew := mkApp curNew aNew
+                  if !ok then return none
+                  let newTreeTy ← whnf (← inferType curNew)
+                  if !newTreeTy.isAppOfArity ``_root_.ITree.ITree 2 then return none
+                  let αT := newTreeTy.appArg!
+                  let G ← mkLambdaFVars #[tv, hEq] curNew
+                  let pUTrans ←
+                    if !αT.containsFVar tv.fvarId! then
+                      mkAppOptM ``poly_call_type_transport_const #[some eff, some α, some rawT, some cleanT, some hRawEqClean, some G]
+                    else
+                      let outFam ← mkLambdaFVars #[tv] αT
+                      mkAppOptM ``poly_call_type_transport_fam #[some eff, some outFam, some rawT, some cleanT, some hRawEqClean, some G]
+                  if !(← Meta.isTypeCorrect pUTrans) then return none
+                  let some (_, _, uTrans) := (← inferType pUTrans).eq? | return none
+                  let pUTyped := mkApp2 (mkConst ``id [Level.zero]) (← mkEq uW uTrans) pUTrans
+                  let pCongr ← mkAppOptM ``itree_bind_congr_left #[some eff, some α, some β, some uW, some uTrans, some kRaw, some pUTyped]
+                  let bClean ← mkITreeBind eff α β uTrans kRaw
+                  return some (bClean, pCongr) then
+            let (clean, pClean) ← normalizeCharonITree { cfg with alreadyCbv := true } newBind
+            return ← wrapDefEq clean (← mkEqTransFast pBindCongr pClean)
 
     -- 6l. General atomic/opaque LHS `uW` (`liftScalarResult (UScalar.add ...)`, `<Ns>.callee ...`, `*_itree`, etc.):
     let (uClean, pU) ←

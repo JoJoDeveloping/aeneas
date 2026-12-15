@@ -1219,13 +1219,14 @@ structure CharonRvalStaticWf
       {it_op : SymExecEnv sc.ctx → _root_.ITree.ITree (termE ⊕ₑ Eff)
         (SymExecEnv sc.ctx × sc.ctx.carrier (.ref ρ (.array elemTy len) rk))}
       {target destTy : MiniRust.LLBC.Reg.Ty} {umeta : UnsizingMetadata} {path : List Nat}
-      {mRval : PolyValueExpr},
+      {mRval : PolyValueExpr} {mmRval : ValueExpr},
       EvalOperandRange krate sc.opaqueAdts sc.ctx sc.sglobSig s₀ s₁ Ω op
         v_op (.ref ρ (.array elemTy len) rk) Ω₁ it_op →
       checkRvalAstWf krate fd sc.ctx.aliasFuel (.UnaryOp (.Cast (.Unsize target umeta path)) op) destTy = true →
       RvalDestTyMatches krate sc.ctx.aliasFuel destTy (.ref ρ (.slice elemTy) rk) →
       RvalueLowers ctx.krate ctx.ptrSize pc.bundle
         ((MiniRust.LLBC.Reg.Rvalue.UnaryOp (.Cast (.Unsize target umeta path)) op).erase) destTy.erase mRval →
+      ValueInst T pc.bundle pc.env.prog ctx.tbl ctx.κ.monoEnv mRval mmRval →
       ∃ (tgtPty usizeId : PolyTyId) (pt : PtrType) (mOp : PolyValueExpr) (mLen : PolyConst) (mt : IntType),
         mRval = .BinOp (.ConstructWidePointer tgtPty false) (.UnOp .GetThinPointer mOp)
           (.Constant mLen usizeId) ∧

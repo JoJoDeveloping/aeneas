@@ -139,7 +139,11 @@ theorem ReorgOneWithEnv_expandSymRefShr_sound_ofOps_ext
     (hExtPin : ∀ L S slotRes U edges ectx F_abs shrReqs extRet L' S' slotRes' U' edges' ectx' F_abs' shrReqs' extRet',
       (∀ ℓ₀, ℓ₀ ≠ ℓ → L' ℓ₀ = L ℓ₀) →
       (∀ ℓ_s, ℓ_s ≠ L' ℓ →
-        (t.insideLoanShr = false ∨ S.ownsSnapFn ℓ_s = true ∨ ∀ ℓ_e, Ω.containsLoanShr ℓ_e = true → L ℓ_e ≠ ℓ_s) →
+        (t.insideLoanShr = false ∨ S.ownsSnapFn ℓ_s = true ∨
+          (∀ ℓ_e, Ω.containsLoanShr ℓ_e = true → L ℓ_e ≠ ℓ_s) ∨
+          (∃ B ∈ Ω.abs, B.canEnd = false ∧ ∃ ℓ_b ty, .borrowShr ℓ_b ty ∈ B.entries ∧ L ℓ_b = ℓ_s) ∨
+          (∃ A ∈ Ω.abs, A.canEnd = false ∧ ∃ ℓ_now sn, .loanShr ℓ_now sn ∈ A.entries ∧ L ℓ_now = ℓ_s) ∨
+          (∃ r ∈ extRet, r.2.1 = ℓ_s)) →
         S'.get? ℓ_s = S.get? ℓ_s) →
       S.get? (L' ℓ) = none →
       (∀ ℓ₀, slotRes' (.loan ℓ₀) = slotRes (.loan ℓ₀)) →

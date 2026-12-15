@@ -20,7 +20,14 @@ namespace Aeneas.IrisWP
 
 open _root_.Iris _root_.Iris.Std _root_.Iris.Algebra _root_.Iris.BI _root_.Iris.ProofMode
 open _root_.IrisITree
-open _root_.Specr _root_.MiniRust _root_.MiniRust.Poly _root_.MiniRust.Iris _root_.MiniRust.LLBC
+open _root_.Specr _root_.MiniRust _root_.MiniRust.Iris
+open _root_.MiniRust.Poly hiding CalleeInst ConstInst PlaceInstCore ValueListInst ValueInst PlaceInst ArgInst StmtInst StmtListInst TermInst BlockInst StandardFunInst FunInst GlobalInst
+open _root_.MiniRust.LLBC (TypeDeclId FunDeclId GlobalDeclId TraitDeclId TraitImplId VariantId
+  FieldId LocalId BbId TypeVarId ConstVarId TraitClauseId AssocTypeId AssocConstId MethodId IntTy
+  UIntTy IntegerTy IntegerValue ScalarTy TargetInfo RefKind BuiltinTy DbVar OverflowMode BinOp
+  BorrowKind BuiltinFunId NullOp DropKind ItemMeta MarkerTraits GlobalReloc RawDiscriminator
+  RawReprOptions RuntimeChecks FnPtr TypePattern)
+open _root_.MiniRust.LLBC.Reg (Crate FunDecl)
 open _root_.LLBC _root_.LLBC.Poly _root_.LLBC.IrisExt _root_.LLBC.Showcases
 open _root_.Aeneas.HiRel _root_.Aeneas.Stdlib _root_.Aeneas.Sym _root_.Aeneas.ITree
 
@@ -2293,7 +2300,7 @@ theorem ers_inst_pack_frac_sums
     (Γ_symB : SymBValEnv) (F_anon : LLBC.Unnamed → BorShrFracMap)
     (us : List LLBC.Unnamed) (vs : List SymVal) (hlen : us.length = vs.length) :
     let F_agg := borShrFracMapOfList (us.map F_anon)
-    (∀ ℓ_p, valShrFracSumList ownsSnap L F_agg ℓ_p 0 vs + valSymBShrFracSum ownsSnap Γ_symB L ℓ_p vs =
+    (∀ ℓ_p, valShrFracSumList ownsSnap L F_agg ℓ_p 0 vs + valSymBShrFracSumList ownsSnap Γ_symB L ℓ_p vs =
       ((us.zip vs).map fun (u, w) =>
         valShrFracSum ownsSnap L (F_anon u) ℓ_p w + valSymBShrFracSum ownsSnap Γ_symB L ℓ_p w).sum) ∧
     (∀ ℓ_v, valResFracSumList ownsSnap id F_agg ℓ_v 0 vs =

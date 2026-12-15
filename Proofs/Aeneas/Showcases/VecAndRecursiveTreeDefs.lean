@@ -8,38 +8,34 @@
   (`sum_tree`, `build_vec_u64`, `vec_zst_count`, `box_move_shallow`, `main`) with `0` `sorry`,
   `0` `bv_decide`, and `0` `native_decide`.
 -/
-import Proofs.Aeneas.Showcases.ShowcaseCertHelpers
+import Proofs.Aeneas.Showcases.ShowcaseCertHelpersCore
 
 set_option autoImplicit false
 set_option relaxedAutoImplicit false
 set_option compiler.extract_closed false
 
-local stepindex Nat
-
 namespace Aeneas.Showcases.VecAndRecursiveTree
 
-open _root_.Iris _root_.Iris.Std _root_.Iris.Algebra _root_.Iris.BI
 open _root_.Specr _root_.MiniRust _root_.MiniRust.Poly _root_.MiniRust.Iris _root_.MiniRust.LLBC
-open _root_.LLBC _root_.LLBC.Poly _root_.LLBC.IrisExt
-open _root_.Aeneas.IrisWP _root_.Aeneas.Showcases
+open _root_.LLBC _root_.LLBC.Poly _root_.Aeneas.Showcases
 
-import_llbc (allowHarnessIntrinsics := true) (quietWarnings := true)
+import_llbc (allowHarnessIntrinsics := true) (compile := false) (quietWarnings := true)
   "Proofs/Aeneas/Showcases/rust_vec_tree/vec_tree.llbc" as vec_tree
 
 set_option Elab.async false
 
 def isVtElemNomKey : NominalTyKey → Bool
-  | .int { signed := .Unsigned, size := { raw := 8 } } => true
+  | .int { signed := .Unsigned, size := { raw := 8 } } _ => true
   | .adt 0 [] [] => true
   | .adt 1 [] [] => true
   | _ => false
 
 def isVtU8NomKey : NominalTyKey → Bool
-  | .int { signed := .Unsigned, size := { raw := 1 } } => true
+  | .int { signed := .Unsigned, size := { raw := 1 } } _ => true
   | _ => false
 
 def isVtU64NomKey : NominalTyKey → Bool
-  | .int { signed := .Unsigned, size := { raw := 8 } } => true
+  | .int { signed := .Unsigned, size := { raw := 8 } } _ => true
   | _ => false
 
 def isVtNodeNomKey : NominalTyKey → Bool
@@ -52,8 +48,7 @@ def isVtGlobalNomKey : NominalTyKey → Bool
 
 def isVecTreeProgOracleEntry (e : OracleEntry) : Bool :=
   !e.pointeeOnly &&
-  (e.typeArgNominalKeys.length == e.typeArgs.length) &&
-  match e.declId, e.typeArgNominalKeys with
+  match e.declId, e.typeArgKeys with
   | 0, [] | 1, [] | 3, [] | 26, [] => true
   | 19, [a] => isVtGlobalNomKey a
   | 4, [t] => isVtU64NomKey t
@@ -197,7 +192,6 @@ elab stx:"define_vt_small_witnesses" : command => do
   let bArgs := bVal.getAppArgs
   let oListExpr := bArgs[7]!.getArg! 0
   let oTy := mkConst ``MiniRust.Poly.OracleEntry
-  let nilTr := mkApp (mkConst ``List.nil [Level.zero]) (mkConst ``MiniRust.Poly.TraitRefId)
   let predConst := mkConst (ns ++ `isVecTreeProgOracleEntry)
   let mut keptOracle : Array Expr := #[]
   for e in vtCollectListElems oListExpr do
@@ -206,18 +200,13 @@ elab stx:"define_vt_small_witnesses" : command => do
       | .ok w => return w.isConstOf ``Bool.true
       | .error _ => return false
     if keep then
-      let eArgs := e.getAppArgs
-      let e' :=
-        if !eArgs[13]!.isAppOfArity ``List.nil 1 then
-          mkAppN e.getAppFn (eArgs.set! 12 nilTr)
-        else e
-      keptOracle := keptOracle.push e'
+      keptOracle := keptOracle.push e
   let progOracleName := ns ++ `vecTreeProgOracle
   let progOracleExpr := mkApp (mkConst ``MiniRust.Poly.LayoutOracle.mk)
     (vtMkBalancedList oTy keptOracle 0 keptOracle.size)
   vtAddSmallDecl stx progOracleName (mkConst ``MiniRust.Poly.LayoutOracle) progOracleExpr
 
-  let (poly4, mono5, tr6, adt8, trt9, impl10, gl11, vt12, fn13, sk14, rc17, hasRc, po19, noop20) ← liftTermElabM do
+  let (poly4, mono5, tr6, adt8, trt9, impl10, gl11, vt12, fn13, sk14, noop17) ← liftTermElabM do
     let fn13 ← vtFilterByFirstIdField bArgs[13]! vtAllowedFnArr
     let adt8 ← vtFilterByFirstIdField bArgs[8]! vtAllowedAdtArr
     let impl10 ← vtSliceArrayExpr bArgs[10]! 64
@@ -234,21 +223,14 @@ elab stx:"define_vt_small_witnesses" : command => do
     let trt9 ← vtSliceArrayExpr bArgs[9]! 64
     let vt12 ← vtSliceArrayExpr bArgs[12]! 0
     let sk14 ← vtSliceArrayExpr bArgs[14]! 0
-    let envNow ← getEnv
-    let rcRaw := mkApp2 (mkConst ``MiniRust.Poly.computeReprCEnumClosure) poly4 adt8
-    let rc17 ← vtKernelNormCtorTree envNow 128 rcRaw
-    let hasRcB ← match Lean.Kernel.whnf envNow {} (mkApp (mkConst ``Bool.not) (mkApp2 (mkConst ``Array.isEmpty [Level.zero]) (mkConst ``Nat) rc17)) with
-      | .ok w => pure (w.isConstOf ``Bool.true)
-      | .error _ => pure false
-    let po19 ← vtSliceArrayExpr bArgs[19]! 0
-    let (noop20, _) ← vtFilterNatArrayLt bArgs[20]! 32
-    return (poly4, mono5, tr6, adt8, trt9, impl10, gl11, vt12, fn13, sk14, rc17, hasRcB, po19, noop20)
+    let (noop17, _) ← vtFilterNatArrayLt bArgs[17]! 32
+    return (poly4, mono5, tr6, adt8, trt9, impl10, gl11, vt12, fn13, sk14, noop17)
+  let nilOracle := mkApp (mkConst ``List.nil [Level.zero]) oTy
   let mut newBArgs := bArgs
   newBArgs := newBArgs.set! 4 poly4 |>.set! 5 mono5 |>.set! 6 tr6
     |>.set! 7 (mkConst progOracleName) |>.set! 8 adt8 |>.set! 9 trt9 |>.set! 10 impl10
     |>.set! 11 gl11 |>.set! 12 vt12 |>.set! 13 fn13 |>.set! 14 sk14
-    |>.set! 16 (mkConst (if hasRc then ``true else ``false)) |>.set! 17 rc17
-    |>.set! 18 (mkConst ``false) |>.set! 19 po19 |>.set! 20 noop20
+    |>.set! 16 (mkConst ``false) |>.set! 17 noop17 |>.set! 18 nilOracle
   let progBundleExpr := mkAppN bVal.getAppFn newBArgs
   vtAddSmallDecl stx (ns ++ `vecTreeProgBundle) (mkConst ``MiniRust.Poly.PolyBundle) progBundleExpr
 
@@ -364,26 +346,11 @@ private theorem vt_initOk_of_wfFuel (prog : Program)
 theorem vec_treeMonoProg_initOk : vec_treeMonoProg.InitOk X86_64 = true :=
   vt_initOk_of_wfFuel vec_treeMonoProg (by decide +kernel) (by decide +kernel)
 
-theorem vecTreeProgBundle_withFreshClosures_eq :
-    vecTreeProgBundle.withFreshClosures = vecTreeProgBundle := by
-  have hpo : computePointeeOnlyClosure vecTreeProgBundle.polyTypes vecTreeProgBundle.adts
-      vecTreeProgBundle.oracle = vecTreeProgBundle.pointeeOnlyClosure := by decide +kernel
-  have hrc : computeReprCEnumClosure vecTreeProgBundle.polyTypes vecTreeProgBundle.adts =
-      vecTreeProgBundle.reprCEnumClosure := by decide +kernel
-  have hpoB : (!vecTreeProgBundle.pointeeOnlyClosure.isEmpty) =
-      vecTreeProgBundle.hasPointeeOnly := by decide +kernel
-  have hrcB : (!vecTreeProgBundle.reprCEnumClosure.isEmpty) =
-      vecTreeProgBundle.hasReprCEnum := by decide +kernel
-  unfold PolyBundle.withFreshClosures
-  dsimp only
-  rw [hpo, hrc, hpoB, hrcB]
-
 theorem vecTreeProgBundle_oracleValid :
     OracleValid X86_64 vec_treeMonoProg vecTreeProgBundle :=
   MiniRust.Poly.checkBundleOracleFuel_sound X86_64 vec_treeMonoProg vecTreeProgBundle 128 (by
     unfold MiniRust.Poly.checkBundleOracleFuel
-    dsimp only
-    rw [vecTreeProgBundle_withFreshClosures_eq, Bool.and_eq_true]
+    rw [Bool.and_eq_true]
     exact ⟨by aeneas_kernel_cbv, by aeneas_kernel_cbv⟩)
 
 theorem vecTreeProgBundle_polyTysWf :
@@ -394,11 +361,10 @@ theorem vecTreeProgBundle_noCycleStubs : OracleNoCycleStubs vecTreeProgBundle :=
 private theorem vecTreeProgBundle_allPolyAdtClauses :
     checkAllPolyAdtClausesBool vecTreeProgBundle = true := by decide +kernel
 private theorem vecTreeProgBundle_oracleEntriesExact :
-    checkOracleEntriesExactBool vec_treeMonoProg vecTreeProgBundle = true := by aeneas_kernel_cbv
+    checkOracleEntriesExactBool X86_64 vec_treeMonoProg vecTreeProgBundle = true := by aeneas_kernel_cbv
 theorem vecTreeProgBundle_oracleExact :
     ∀ declId, OracleDeclExactNonLegacy X86_64 vec_treeMonoProg vecTreeProgBundle declId :=
-  @checkBundleOracleExactBool_sound vec_treeMonoProg vecTreeProgBundle
-    vecTreeProgBundle_withFreshClosures_eq
+  @checkBundleOracleExactBool_sound X86_64 _ vec_treeMonoProg vecTreeProgBundle
     vecTreeProgBundle_allPolyAdtClauses vecTreeProgBundle_oracleEntriesExact
 
 noncomputable def mkVecTreeProgCtx (env : GlobalEnv (BasicMem X86_64))
@@ -746,28 +712,6 @@ private theorem vtTraitRefEq_eq :
       simp only [vtTraitRefEq, Bool.and_eq_true, beq_iff_eq] at h
       rw [h.1.1, strictListEq_eq vtAssocPairEq_eq h.1.2, h.2]
 
-private def vtParentWitEq : Nat → TraitParentWitness → TraitParentWitness → Bool
-  | 0, _, _ => false
-  | _ + 1, .empty, .empty => true
-  | fuel + 1, .mk bp1 ia1, .mk bp2 ia2 =>
-    strictListEq (fun p1 p2 => vtTraitRefEq 8 p1.1 p2.1 && vtParentWitEq fuel p1.2 p2.2) bp1 bp2 &&
-    strictListEq (vtParentWitEq fuel) ia1 ia2
-  | _, _, _ => false
-
-private theorem vtParentWitEq_eq :
-    ∀ (fuel : Nat) (a b : TraitParentWitness), vtParentWitEq fuel a b = true → a = b
-  | 0, _, _, h => by cases h
-  | fuel + 1, a, b, h => by
-    cases a <;> cases b <;> try (cases h; done)
-    case empty.empty => rfl
-    case mk.mk =>
-      simp only [vtParentWitEq, Bool.and_eq_true] at h
-      rw [strictListEq_eq (fun p1 p2 hp => by
-            rcases p1 with ⟨r1, w1⟩; rcases p2 with ⟨r2, w2⟩
-            simp only [Bool.and_eq_true] at hp
-            rw [vtTraitRefEq_eq 8 _ _ hp.1, vtParentWitEq_eq fuel _ _ hp.2]) h.1,
-          strictListEq_eq (vtParentWitEq_eq fuel) h.2]
-
 private def vtOptTraitRefEq : Option ResolvedTraitRef → Option ResolvedTraitRef → Bool
   | none, none => true
   | some a, some b => vtTraitRefEq 8 a b
@@ -783,19 +727,17 @@ def vtMonoEnvEq (a b : MonoEnv) : Bool :=
   strictListEq strictResolvedTyEq a.tyArgs b.tyArgs &&
   a.constArgs == b.constArgs &&
   strictListEq (vtTraitRefEq 8) a.traitArgs b.traitArgs &&
-  vtOptTraitRefEq a.selfTraitRef? b.selfTraitRef? &&
-  strictListEq (vtParentWitEq 8) a.traitArgParents b.traitArgParents
+  vtOptTraitRefEq a.selfTraitRef? b.selfTraitRef?
 
 theorem vtMonoEnvEq_eq {a b : MonoEnv} (h : vtMonoEnvEq a b = true) : a = b := by
-  rcases a with ⟨tys₁, cs₁, trs₁, self₁, par₁⟩
-  rcases b with ⟨tys₂, cs₂, trs₂, self₂, par₂⟩
+  rcases a with ⟨tys₁, cs₁, trs₁, self₁⟩
+  rcases b with ⟨tys₂, cs₂, trs₂, self₂⟩
   unfold vtMonoEnvEq at h
   simp only [Bool.and_eq_true, beq_iff_eq] at h
-  rcases h with ⟨⟨⟨⟨htys, hcs⟩, htrs⟩, hself⟩, hpar⟩
+  rcases h with ⟨⟨⟨htys, hcs⟩, htrs⟩, hself⟩
   rw [strictListEq_eq strictResolvedTyEq_eq htys, hcs,
       strictListEq_eq (vtTraitRefEq_eq 8) htrs,
-      vtOptTraitRefEq_eq _ _ hself,
-      strictListEq_eq (vtParentWitEq_eq 8) hpar]
+      vtOptTraitRefEq_eq _ _ hself]
 
 define_vt_all_mono_keys
 
@@ -847,10 +789,10 @@ def vecTreeTbl : MonoTables where
   fnOfKey := vecTreeFnOfKey
   vtOfKey := fun _ => none
   synthVtOf := fun _ _ => none
-  builtinVtOf := fun _ _ _ => none
+  builtinVtOf := fun _ _ _ _ => none
   dropShim := fun _ _ _ => none
   vtableMethodShim := fun _ _ _ _ _ => none
-  dynTrampoline := fun _ _ _ _ _ _ => none
+  dynTrampoline := fun _ => none
   superGetter := fun _ _ => none
   staticGetter := fun _ _ => none
   builtinCopyClone := fun _ _ => none
@@ -881,7 +823,7 @@ private theorem get_fd4 : vecTreeProgCrate.funDecls[4]? = some (some mainFd) := 
 prove_vt_all_lowered_and_inst
 
 def vecTreeCerts :
-    CrateLoweringAndMonoCerts X86_64 vecTreeProgCrate vecTreeProgBundle
+    CrateLoweringAndMonoCertsErased X86_64 vecTreeProgCrate vecTreeProgBundle
       vec_treeMonoProg vecTreeSafeFunIds where
   oracleValid := vecTreeProgBundle_oracleValid
   polyTysWf := vecTreeProgBundle_polyTysWf

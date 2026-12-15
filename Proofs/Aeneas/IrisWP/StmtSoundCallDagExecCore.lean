@@ -15,7 +15,15 @@ namespace Aeneas.IrisWP
 
 open _root_.Iris _root_.Iris.Std _root_.Iris.Algebra _root_.Iris.BI _root_.Iris.ProofMode
 open _root_.IrisITree
-open _root_.Specr _root_.MiniRust _root_.MiniRust.Poly _root_.MiniRust.Iris _root_.MiniRust.LLBC
+open _root_.Specr _root_.MiniRust _root_.MiniRust.Poly _root_.MiniRust.Iris
+open _root_.MiniRust.LLBC (
+  TypeDeclId FunDeclId GlobalDeclId TraitDeclId TraitImplId VariantId FieldId
+  LocalId BbId TypeVarId ConstVarId TraitClauseId AssocTypeId AssocConstId MethodId
+  IntTy UIntTy IntegerTy IntegerValue ScalarTy TargetInfo RefKind BuiltinTy DbVar
+  OverflowMode BinOp BorrowKind BuiltinFunId NullOp DropKind ItemMeta MarkerTraits
+  GlobalReloc RawDiscriminator RawReprOptions RuntimeChecks
+)
+open _root_.MiniRust.LLBC.Reg
 open _root_.LLBC _root_.LLBC.Poly _root_.LLBC.IrisExt _root_.LLBC.Showcases
 open _root_.Aeneas.HiRel _root_.Aeneas.Stdlib _root_.Aeneas.Sym _root_.Aeneas.ITree
 
@@ -32,47 +40,47 @@ variable {T : Type} [Target T] {GF : BundledGFunctors} {hlc : HasLC}
     static-impl method callees (`.Trait tr mid`) whose monomorphized resolution is neither
     `noopDestruct` nor a by-value `dyn Trait` trampoline (`some rawRecvTy`). -/
 theorem regularDirectCall_of_not_noop_not_dynByVal
-    {sem : SemCtx T GF pc} (ctx : AstFunCtx T GF pc sem) (fp : MiniRust.LLBC.FnPtr)
+    {sem : SemCtx T GF pc} (ctx : AstFunCtx T GF pc sem) (fp : _root_.MiniRust.LLBC.FnPtr)
     (hnot_noop : ∀ callee,
       FnPtrLowers ctx.krate ctx.ptrSize pc.bundle fp callee →
       resolveCalleeFull? T pc.bundle ctx.κ.monoEnv callee ≠ .ok .noopDestruct)
-    (hnot_dynByVal : ∀ callee tid dt dc mid mt mc mtr da dad dsp dak davk dnsa,
+    (hnot_dynByVal : ∀ callee tid dt dc mid mt mc mtr da dad dsp data dnsa,
       FnPtrLowers ctx.krate ctx.ptrSize pc.bundle fp callee →
       resolveCalleeFull? T pc.bundle ctx.κ.monoEnv callee =
-        .ok (.dynDispatch tid dt dc mid mt mc mtr da dad dsp dak davk dnsa) →
-      ∀ st0 fnName rawRecvTy st1,
-        internDynDispatchTrampoline? T pc.bundle tid dt dc mid mt mc mtr da dad dsp dak davk dnsa st0 ≠
-          .ok (fnName, some rawRecvTy, st1)) :
+        .ok (.dynDispatch tid dt dc mid mt mc mtr da dad dsp data dnsa) →
+      ∀ cacheKey rawRecvTy trampFn,
+        buildDynTrampolineSpec? T pc.bundle tid dt dc mid mt mc mtr da dad dsp data dnsa ≠
+          .ok (cacheKey, some rawRecvTy, trampFn)) :
     RegularDirectCall ctx fp := by
   intro callee rc hfp hres
   refine ⟨fun h => hnot_noop callee hfp (h ▸ hres), ?_⟩
-  intro tid dt dc mid mt mc mtr da dad dsp dak davk dnsa hrc
-  exact hnot_dynByVal callee tid dt dc mid mt mc mtr da dad dsp dak davk dnsa hfp (hrc ▸ hres)
+  intro tid dt dc mid mt mc mtr da dad dsp data dnsa hrc
+  exact hnot_dynByVal callee tid dt dc mid mt mc mtr da dad dsp data dnsa hfp (hrc ▸ hres)
 
 /-- Concrete `RegularDirectCall` constructor for any `FnPtr` (including trait-clause methods
     `.Trait tr mid g`) whose `resolveCalleeFull?` resolves to a non-`noopDestruct`, non-`dynDispatch`
     callee (such as `.mono`, `.builtinCopyClone`, `.staticGlobalGetter`, or `.staticInitAddr`). -/
 theorem regularDirectCall_of_resolved_non_dyn
-    {sem : SemCtx T GF pc} (ctx : AstFunCtx T GF pc sem) (fp : MiniRust.LLBC.FnPtr)
+    {sem : SemCtx T GF pc} (ctx : AstFunCtx T GF pc sem) (fp : _root_.MiniRust.LLBC.FnPtr)
     (hnon_dyn : ∀ callee rc,
       FnPtrLowers ctx.krate ctx.ptrSize pc.bundle fp callee →
       resolveCalleeFull? T pc.bundle ctx.κ.monoEnv callee = .ok rc →
       rc ≠ .noopDestruct ∧
-      ∀ tid dt dc mid mt mc mtr da dad dsp dak davk dnsa,
-        rc ≠ .dynDispatch tid dt dc mid mt mc mtr da dad dsp dak davk dnsa) :
+      ∀ tid dt dc mid mt mc mtr da dad dsp data dnsa,
+        rc ≠ .dynDispatch tid dt dc mid mt mc mtr da dad dsp data dnsa) :
     RegularDirectCall ctx fp := by
   apply regularDirectCall_of_not_noop_not_dynByVal ctx fp
   · intro callee hfp
     exact fun hres => (hnon_dyn callee .noopDestruct hfp hres).1 rfl
-  · intro callee tid dt dc mid mt mc mtr da dad dsp dak davk dnsa hfp hres
-    exact False.elim ((hnon_dyn callee _ hfp hres).2 tid dt dc mid mt mc mtr da dad dsp dak davk dnsa rfl)
+  · intro callee tid dt dc mid mt mc mtr da dad dsp data dnsa hfp hres
+    exact False.elim ((hnon_dyn callee _ hfp hres).2 tid dt dc mid mt mc mtr da dad dsp data dnsa rfl)
 
 /-- Pure `ci`-independent CFG-lowering witness that `(.Call c dest _)` appears in `pf`,
     coupling `(c, dest)` to a concrete `.Call` or `.CallIndirect` terminator in `pf.blocks`
     (the `.Call` counterpart of `StmtSoundDrop.DropPreciseInPf`). -/
-def CallInPf (krate : MiniRust.LLBC.Crate) (ptrSize : Nat)
+def CallInPf (krate : _root_.MiniRust.LLBC.Crate) (ptrSize : Nat)
     (bundle : PolyBundle) (pf : PolyFunction) (argCount : Nat)
-    (c : MiniRust.LLBC.Call) (dest : MiniRust.LLBC.Place) : Prop :=
+    (c : _root_.MiniRust.LLBC.Call) (dest : _root_.MiniRust.LLBC.Place) : Prop :=
   ∃ curBb fullSs expectedKind nextW uwTgt? term mDest callDest,
     lookupBlock? pf.blocks curBb =
       some { statements := fullSs, terminator := term, kind := expectedKind } ∧
@@ -93,8 +101,8 @@ def CallInPf (krate : MiniRust.LLBC.Crate) (ptrSize : Nat)
 /-- Extract `CallInPf` directly from any `.Call` `AstState` witness via `astStmtsLower_call_inv`. -/
 theorem astState_call_inPf
     {sem : SemCtx T GF pc} {ctx : AstFunCtx T GF pc sem} {ci : AstCallerInfo T ctx}
-    {c : MiniRust.LLBC.Call} {dest : MiniRust.LLBC.Place} {onUnwind : MiniRust.LLBC.Block}
-    {rest : List MiniRust.LLBC.Statement}
+    {c : _root_.MiniRust.LLBC.Call} {dest : _root_.MiniRust.LLBC.Place} {onUnwind : _root_.MiniRust.LLBC.Block}
+    {rest : List _root_.MiniRust.LLBC.Statement}
     (st : AstState T ctx ci (.Call c dest onUnwind :: rest)) :
     CallInPf ctx.krate ctx.ptrSize pc.bundle ctx.pf ctx.sb.argCount c dest := by
   rcases st.pos with ⟨_, ⟨p⟩⟩
@@ -112,9 +120,9 @@ def checkPfNoCalls (pf : PolyFunction) : Bool :=
     | _ => true
 
 theorem callInPf_false_of_checkPfNoCalls
-    {krate : MiniRust.LLBC.Crate} {ptrSize : Nat} {bundle : PolyBundle}
+    {krate : _root_.MiniRust.LLBC.Crate} {ptrSize : Nat} {bundle : PolyBundle}
     {pf : PolyFunction} {argCount : Nat}
-    {c : MiniRust.LLBC.Call} {dest : MiniRust.LLBC.Place}
+    {c : _root_.MiniRust.LLBC.Call} {dest : _root_.MiniRust.LLBC.Place}
     (hpf : checkPfNoCalls pf = true)
     (hin : CallInPf krate ptrSize bundle pf argCount c dest) : False := by
   obtain ⟨curBb, fullSs, expectedKind, nextW, uwTgt?, term, _, callDest, hblk, _, hterm⟩ := hin
@@ -136,10 +144,10 @@ def CallGlobalFnPtrsDomValid (env : GlobalEnv (BasicMem T)) : Prop :=
     ∃ fnPtrVal, FnPtrDomValid env fnName fnPtrVal
 
 theorem callFnDom_of_globalFnPtrsValid
-    {krate : MiniRust.LLBC.Crate} {ptrSize : Nat}
+    {krate : _root_.MiniRust.LLBC.Crate} {ptrSize : Nat}
     {tbl : MonoTables} {monoEnv : MonoEnv}
     (hdom : CallGlobalFnPtrsDomValid pc.env)
-    (fp : MiniRust.LLBC.FnPtr) (callee : PolyCallee) (fnName : FnName)
+    (fp : _root_.MiniRust.LLBC.FnPtr) (callee : PolyCallee) (fnName : FnName)
     (_hlow : FnPtrLowers krate ptrSize pc.bundle fp callee)
     (hci : CalleeInst T pc.bundle pc.env.prog tbl monoEnv callee (some fnName)) :
     ∃ fnPtrVal, FnPtrDomValid pc.env fnName fnPtrVal := by
@@ -149,9 +157,9 @@ theorem callFnDom_of_globalFnPtrsValid
 /-- Monomorphized MiniRust destination type `ret_ty` corresponding to LLBC `dest` under `ctx`. -/
 def CallDestMrTyCompat {sem : SemCtx T GF pc} {krate : Crate} {fd : FunDecl}
     (sc : CharonStateCtx T GF Eff pc krate fd) (ctx : AstFunCtx T GF pc sem)
-    (dest : MiniRust.LLBC.Place) (ret_ty : _root_.MiniRust.Ty) : Prop :=
-  (∃ pty rty, TyLowers ctx.krate ctx.ptrSize pc.bundle dest.ty pty ∧
-    resolvePoly? T pc.bundle ctx.κ.monoEnv pty = .ok rty ∧ rty.ty = ret_ty) ∨
+    (dest : MiniRust.LLBC.Reg.Place) (ret_ty : _root_.MiniRust.Ty) : Prop :=
+  (∃ pty rty, TyLowers ctx.krate ctx.ptrSize pc.bundle dest.ty.erase pty ∧
+    resolvePoly? T pc.bundle ctx.κ.monoEnv pty false = .ok rty ∧ rty.ty = ret_ty) ∨
   (∃ τ_dest t_sub rty_sub,
     placeSymTy? krate sc.ctx.aliasFuel dest = some τ_dest ∧
     SymTyAppCompat sc.env τ_dest t_sub ∧
@@ -206,15 +214,22 @@ def callHasNoErasedRefOut : SymTy → Bool
   | _ => true
 termination_by t => sizeOf t
 
-/-- Pure signature well-formedness & flat-DAG compatibility for a `callOracle`-resolved entry. -/
-structure CallEntryFlatDagWf {krate : Crate} {fd : FunDecl}
+/-- Pure general outlives-DAG signature well-formedness for a `callOracle`-resolved entry
+    (Batch 166 `[P1-2]`: without flat-only `nestedInnerRegions = []` / `callIsFlatArgTy`
+    restrictions so nested-borrow and outlives-DAG callees satisfy `CallLoweringAbiAlign`). -/
+structure CallEntryDagWf {krate : Crate} {fd : FunDecl}
     (sc : CharonStateCtx T GF Eff pc krate fd)
     (entry : CallSpecEntry Eff krate sc.ctx) : Prop where
-  hsig_in       : entry.inputTys = entry.info.sig.inputs
-  hsig_out      : entry.outputTy = entry.info.sig.output
-  hdag_sig      : isDagSig entry.info.sig = true
-  hord_sig      : entry.info.outlivesDagOrder = outlivesDagOrder entry.info.sig
-  hregs_nd      : entry.info.outlivesDagOrder.Nodup
+  hsig_in  : entry.inputTys = entry.info.sig.inputs
+  hsig_out : entry.outputTy = entry.info.sig.output
+  hdag_sig : isDagSig entry.info.sig = true
+  hord_sig : entry.info.outlivesDagOrder = outlivesDagOrder entry.info.sig
+  hregs_nd : entry.info.outlivesDagOrder.Nodup
+
+/-- Pure signature well-formedness & flat-DAG compatibility for a flat-only `callOracle` entry. -/
+structure CallEntryFlatDagWf {krate : Crate} {fd : FunDecl}
+    (sc : CharonStateCtx T GF Eff pc krate fd)
+    (entry : CallSpecEntry Eff krate sc.ctx) : Prop extends CallEntryDagWf sc entry where
   hni_nil       : entry.info.sig.nestedInnerRegions = []
   hrem_edge_nil : ∀ r_short r_long, entry.info.remEdgeSlotTysFor r_short r_long = []
   hflat_in      : ∀ τ ∈ entry.info.sig.inputs, callIsFlatArgTy τ = true
@@ -226,7 +241,7 @@ structure CallEntryFlatDagWf {krate : Crate} {fd : FunDecl}
     connects MiniRust `FnPtrLowers` / `CalleeInst` (both `.Fun` and `.Trait` methods) and indirect
     `.Move` / `.Const` function pointers to `hcallees.callResolvesTo`, `FnPtrDomValid`,
     `callee_fn` `Wf` / `localsValidSize` / `calling_convention`, `ret` & `args`
-    `checkAbiCompatibility`, and `CallEntryFlatDagWf`. -/
+    `checkAbiCompatibility`, and `CallEntryDagWf`. -/
 structure CallLoweringAbiAlign
     {sem : SemCtx T GF pc} {krate : Crate} {fd : FunDecl}
     {adtMap : AdtCarrierMap} {aliasFuel : Nat}
@@ -240,8 +255,8 @@ structure CallLoweringAbiAlign
     (hcallees : CalleeSpecsSound pc tbl TermPost sc.MSpecs hvalid fnEnv callees)
     (hsc_ctx : sc.ctx = hvalid.ctx) : Prop where
   entry_wf :
-    ∀ (c : MiniRust.LLBC.Call) (dest : MiniRust.LLBC.Place) (entry : CallSpecEntry Eff krate sc.ctx),
-      CallInPf ctx.krate ctx.ptrSize pc.bundle ctx.pf ctx.sb.argCount c dest →
+    ∀ (c : MiniRust.LLBC.Reg.Call) (dest : MiniRust.LLBC.Reg.Place) (entry : CallSpecEntry Eff krate sc.ctx),
+      CallInPf ctx.krate ctx.ptrSize pc.bundle ctx.pf ctx.sb.argCount c.erase dest.erase →
       (@Eq.rec (PolyTyCtx Eff krate fd) hvalid.stdCtx (fun c_ctx _ => CallSpecOracle Eff krate c_ctx)
         (callees.callOracle (tyCarriers := hvalid.tyCarriers) (constVals := hvalid.constVals)
           (layouts := hvalid.layouts) (dicts := hvalid.dicts)
@@ -249,11 +264,11 @@ structure CallLoweringAbiAlign
           (copyOracle := l1Env.copyOracleOf hvalid.tyCarriers hvalid.constVals hvalid.layouts hvalid.dicts))
         sc.ctx (hsc_ctx.trans hcallees.hstd).symm) c.func = some entry →
       isShallowBoxDropCall krate c.func = false →
-      CallEntryFlatDagWf sc entry
+      CallEntryDagWf sc entry
   regular_direct :
-    ∀ (c : MiniRust.LLBC.Call) (dest : MiniRust.LLBC.Place) (entry : CallSpecEntry Eff krate sc.ctx)
-      (fp : MiniRust.LLBC.FnPtr),
-      CallInPf ctx.krate ctx.ptrSize pc.bundle ctx.pf ctx.sb.argCount c dest →
+    ∀ (c : MiniRust.LLBC.Reg.Call) (dest : MiniRust.LLBC.Reg.Place) (entry : CallSpecEntry Eff krate sc.ctx)
+      (fp : MiniRust.LLBC.Reg.FnPtr),
+      CallInPf ctx.krate ctx.ptrSize pc.bundle ctx.pf ctx.sb.argCount c.erase dest.erase →
       (@Eq.rec (PolyTyCtx Eff krate fd) hvalid.stdCtx (fun c_ctx _ => CallSpecOracle Eff krate c_ctx)
         (callees.callOracle (tyCarriers := hvalid.tyCarriers) (constVals := hvalid.constVals)
           (layouts := hvalid.layouts) (dicts := hvalid.dicts)
@@ -262,19 +277,19 @@ structure CallLoweringAbiAlign
         sc.ctx (hsc_ctx.trans hcallees.hstd).symm) c.func = some entry →
       isShallowBoxDropCall krate c.func = false →
       c.func = .Regular fp →
-      RegularDirectCall ctx fp
+      RegularDirectCall ctx fp.erase
   regular_fn_dom :
-    ∀ (c : MiniRust.LLBC.Call) (dest : MiniRust.LLBC.Place) (fp : MiniRust.LLBC.FnPtr)
+    ∀ (c : MiniRust.LLBC.Reg.Call) (dest : MiniRust.LLBC.Reg.Place) (fp : MiniRust.LLBC.Reg.FnPtr)
       (callee : PolyCallee) (fnName : FnName),
-      CallInPf ctx.krate ctx.ptrSize pc.bundle ctx.pf ctx.sb.argCount c dest →
+      CallInPf ctx.krate ctx.ptrSize pc.bundle ctx.pf ctx.sb.argCount c.erase dest.erase →
       c.func = .Regular fp →
-      FnPtrLowers ctx.krate ctx.ptrSize pc.bundle fp callee →
+      FnPtrLowers ctx.krate ctx.ptrSize pc.bundle fp.erase callee →
       CalleeInst T pc.bundle pc.env.prog ctx.tbl ctx.κ.monoEnv callee (some fnName) →
       ∃ fnPtrVal, FnPtrDomValid pc.env fnName fnPtrVal
   regular_resolves :
-    ∀ (c : MiniRust.LLBC.Call) (dest : MiniRust.LLBC.Place) (entry : CallSpecEntry Eff krate sc.ctx)
-      (fp : MiniRust.LLBC.FnPtr) (callee : PolyCallee) (fnName : FnName),
-      CallInPf ctx.krate ctx.ptrSize pc.bundle ctx.pf ctx.sb.argCount c dest →
+    ∀ (c : MiniRust.LLBC.Reg.Call) (dest : MiniRust.LLBC.Reg.Place) (entry : CallSpecEntry Eff krate sc.ctx)
+      (fp : MiniRust.LLBC.Reg.FnPtr) (callee : PolyCallee) (fnName : FnName),
+      CallInPf ctx.krate ctx.ptrSize pc.bundle ctx.pf ctx.sb.argCount c.erase dest.erase →
       (@Eq.rec (PolyTyCtx Eff krate fd) hvalid.stdCtx (fun c_ctx _ => CallSpecOracle Eff krate c_ctx)
         (callees.callOracle (tyCarriers := hvalid.tyCarriers) (constVals := hvalid.constVals)
           (layouts := hvalid.layouts) (dicts := hvalid.dicts)
@@ -283,15 +298,15 @@ structure CallLoweringAbiAlign
         sc.ctx (hsc_ctx.trans hcallees.hstd).symm) c.func = some entry →
       isShallowBoxDropCall krate c.func = false →
       c.func = .Regular fp →
-      FnPtrLowers ctx.krate ctx.ptrSize pc.bundle fp callee →
+      FnPtrLowers ctx.krate ctx.ptrSize pc.bundle fp.erase callee →
       CalleeInst T pc.bundle pc.env.prog ctx.tbl ctx.κ.monoEnv callee (some fnName) →
       hcallees.callResolvesTo c.func fnName
   regular_abi :
-    ∀ (c : MiniRust.LLBC.Call) (dest : MiniRust.LLBC.Place) (entry : CallSpecEntry Eff krate sc.ctx)
-      (fp : MiniRust.LLBC.FnPtr) (callee : PolyCallee) (cc : CallingConvention)
+    ∀ (c : MiniRust.LLBC.Reg.Call) (dest : MiniRust.LLBC.Reg.Place) (entry : CallSpecEntry Eff krate sc.ctx)
+      (fp : MiniRust.LLBC.Reg.FnPtr) (callee : PolyCallee) (cc : CallingConvention)
       (fnName : FnName) (callee_fn : Function)
       (ret_ty : _root_.MiniRust.Ty) (argTys : List _root_.MiniRust.Ty),
-      CallInPf ctx.krate ctx.ptrSize pc.bundle ctx.pf ctx.sb.argCount c dest →
+      CallInPf ctx.krate ctx.ptrSize pc.bundle ctx.pf ctx.sb.argCount c.erase dest.erase →
       (@Eq.rec (PolyTyCtx Eff krate fd) hvalid.stdCtx (fun c_ctx _ => CallSpecOracle Eff krate c_ctx)
         (callees.callOracle (tyCarriers := hvalid.tyCarriers) (constVals := hvalid.constVals)
           (layouts := hvalid.layouts) (dicts := hvalid.dicts)
@@ -300,8 +315,8 @@ structure CallLoweringAbiAlign
         sc.ctx (hsc_ctx.trans hcallees.hstd).symm) c.func = some entry →
       isShallowBoxDropCall krate c.func = false →
       c.func = .Regular fp →
-      FnPtrLowers ctx.krate ctx.ptrSize pc.bundle fp callee →
-      checkCallRegularAbi ctx.krate fp cc = true →
+      FnPtrLowers ctx.krate ctx.ptrSize pc.bundle fp.erase callee →
+      checkCallRegularAbi ctx.krate fp.erase cc = true →
       CalleeInst T pc.bundle pc.env.prog ctx.tbl ctx.κ.monoEnv callee (some fnName) →
       pc.env.prog.functions.get fnName = some callee_fn →
       CallDestMrTyCompat sc ctx dest ret_ty →
@@ -317,11 +332,11 @@ structure CallLoweringAbiAlign
       ∃ callee_ret_ty,
         callee_fn.locals.get callee_fn.ret = some callee_ret_ty ∧
         checkAbiCompatibility ret_ty callee_ret_ty = .ret true ∧
-        ((placePackedMinAlignAny? ctx.krate dest).isSome = true → callee_ret_ty = ret_ty)
+        ((placePackedMinAlignAny? ctx.krate dest.erase).isSome = true → callee_ret_ty = ret_ty)
   indirect_align :
-    ∀ (c : MiniRust.LLBC.Call) (dest : MiniRust.LLBC.Place) (entry : CallSpecEntry Eff krate sc.ctx)
+    ∀ (c : MiniRust.LLBC.Reg.Call) (dest : MiniRust.LLBC.Reg.Place) (entry : CallSpecEntry Eff krate sc.ctx)
       (Ω_preArgs : SymState),
-      CallInPf ctx.krate ctx.ptrSize pc.bundle ctx.pf ctx.sb.argCount c dest →
+      CallInPf ctx.krate ctx.ptrSize pc.bundle ctx.pf ctx.sb.argCount c.erase dest.erase →
       (@Eq.rec (PolyTyCtx Eff krate fd) hvalid.stdCtx (fun c_ctx _ => CallSpecOracle Eff krate c_ctx)
         (callees.callOracle (tyCarriers := hvalid.tyCarriers) (constVals := hvalid.constVals)
           (layouts := hvalid.layouts) (dicts := hvalid.dicts)
@@ -337,8 +352,8 @@ structure CallLoweringAbiAlign
         (∀ (ci : AstCallerInfo T ctx) (extPin : CharonExtPinHook T GF sc)
            (fr_cur : StackFrame (BasicMem T)) (env₀ : SymExecEnv sc.ctx)
            (fnVal : PolyValueExpr) (mFn : ValueExpr),
-          ((∃ p mp, c.func = .Move p ∧ PlaceLowers ctx.krate ctx.ptrSize pc.bundle p mp ∧ fnVal = .Load mp) ∨
-           (∃ co, c.func = .Const co ∧ OperandLowers ctx.krate ctx.ptrSize pc.bundle (.Const co) fnVal)) →
+          ((∃ p mp, c.erase.func = .Move p ∧ PlaceLowers ctx.krate ctx.ptrSize pc.bundle p mp ∧ fnVal = .Load mp) ∨
+           (∃ co, c.erase.func = .Const co ∧ OperandLowers ctx.krate ctx.ptrSize pc.bundle (.Const co) fnVal)) →
           ValueInst T pc.bundle pc.env.prog ctx.tbl ctx.κ.monoEnv fnVal mFn →
           CharonSimInv sc ci TermPost .empty fr_cur Ω_preArgs env₀ extPin ⊢@{IProp GF}
             LValWP ctx.κ ci.γt ci.γf (threadWP pc.env TermPost) _root_.MiniRust.Iris.NoErrPost
@@ -349,7 +364,7 @@ structure CallLoweringAbiAlign
                 ⌜mv = .Ptr (fnPtrVal.widen none)⌝ ∗
                 CharonSimInv sc ci TermPost .empty fr_cur Ω_preArgs env₀ extPin))) ∧
         ∀ (cc : CallingConvention) (ret_ty : _root_.MiniRust.Ty) (argTys : List _root_.MiniRust.Ty),
-          checkCallIndirectAbi ctx.sb.argCount c.func cc = true →
+          checkCallIndirectAbi ctx.sb.argCount c.erase.func cc = true →
           CallDestMrTyCompat sc ctx dest ret_ty →
           List.Forall₂ (CallArgOneMrTyCompat sc ctx) entry.inputTys argTys →
           Function.Wf T callee_fn pc.env.prog ∧
@@ -363,7 +378,7 @@ structure CallLoweringAbiAlign
           ∃ callee_ret_ty,
             callee_fn.locals.get callee_fn.ret = some callee_ret_ty ∧
             checkAbiCompatibility ret_ty callee_ret_ty = .ret true ∧
-            ((placePackedMinAlignAny? ctx.krate dest).isSome = true → callee_ret_ty = ret_ty)
+            ((placePackedMinAlignAny? ctx.krate dest.erase).isSome = true → callee_ret_ty = ret_ty)
 
 /-- Zero-assumption `CallLoweringAbiAlign` constructor for any function `ctx.pf` with no
     `.Call` / `.CallIndirect` terminators (`checkPfNoCalls ctx.pf = true`, decidable `by decide`). -/
@@ -407,8 +422,8 @@ structure CrateCallSpecsAlign
     (hsc_ctx : sc.ctx = hvalid.ctx) : Prop where
   fnPtrsDom : CallGlobalFnPtrsDomValid pc.env
   entry_wf :
-    ∀ (c : MiniRust.LLBC.Call) (dest : MiniRust.LLBC.Place) (entry : CallSpecEntry Eff krate sc.ctx),
-      CallInPf ctx.krate ctx.ptrSize pc.bundle ctx.pf ctx.sb.argCount c dest →
+    ∀ (c : MiniRust.LLBC.Reg.Call) (dest : MiniRust.LLBC.Reg.Place) (entry : CallSpecEntry Eff krate sc.ctx),
+      CallInPf ctx.krate ctx.ptrSize pc.bundle ctx.pf ctx.sb.argCount c.erase dest.erase →
       (@Eq.rec (PolyTyCtx Eff krate fd) hvalid.stdCtx (fun c_ctx _ => CallSpecOracle Eff krate c_ctx)
         (callees.callOracle (tyCarriers := hvalid.tyCarriers) (constVals := hvalid.constVals)
           (layouts := hvalid.layouts) (dicts := hvalid.dicts)
@@ -416,12 +431,12 @@ structure CrateCallSpecsAlign
           (copyOracle := l1Env.copyOracleOf hvalid.tyCarriers hvalid.constVals hvalid.layouts hvalid.dicts))
         sc.ctx (hsc_ctx.trans hcallees.hstd).symm) c.func = some entry →
       isShallowBoxDropCall krate c.func = false →
-      CallEntryFlatDagWf sc entry
+      CallEntryDagWf sc entry
   trait_or_builtin_direct :
-    ∀ (c : MiniRust.LLBC.Call) (dest : MiniRust.LLBC.Place) (entry : CallSpecEntry Eff krate sc.ctx)
-      (fp : MiniRust.LLBC.FnPtr),
+    ∀ (c : MiniRust.LLBC.Reg.Call) (dest : MiniRust.LLBC.Reg.Place) (entry : CallSpecEntry Eff krate sc.ctx)
+      (fp : MiniRust.LLBC.Reg.FnPtr),
       (∀ fid, fp.kind ≠ .Fun fid) →
-      CallInPf ctx.krate ctx.ptrSize pc.bundle ctx.pf ctx.sb.argCount c dest →
+      CallInPf ctx.krate ctx.ptrSize pc.bundle ctx.pf ctx.sb.argCount c.erase dest.erase →
       (@Eq.rec (PolyTyCtx Eff krate fd) hvalid.stdCtx (fun c_ctx _ => CallSpecOracle Eff krate c_ctx)
         (callees.callOracle (tyCarriers := hvalid.tyCarriers) (constVals := hvalid.constVals)
           (layouts := hvalid.layouts) (dicts := hvalid.dicts)
@@ -430,11 +445,11 @@ structure CrateCallSpecsAlign
         sc.ctx (hsc_ctx.trans hcallees.hstd).symm) c.func = some entry →
       isShallowBoxDropCall krate c.func = false →
       c.func = .Regular fp →
-      RegularDirectCall ctx fp
+      RegularDirectCall ctx fp.erase
   regular_resolves :
-    ∀ (c : MiniRust.LLBC.Call) (dest : MiniRust.LLBC.Place) (entry : CallSpecEntry Eff krate sc.ctx)
-      (fp : MiniRust.LLBC.FnPtr) (callee : PolyCallee) (fnName : FnName),
-      CallInPf ctx.krate ctx.ptrSize pc.bundle ctx.pf ctx.sb.argCount c dest →
+    ∀ (c : MiniRust.LLBC.Reg.Call) (dest : MiniRust.LLBC.Reg.Place) (entry : CallSpecEntry Eff krate sc.ctx)
+      (fp : MiniRust.LLBC.Reg.FnPtr) (callee : PolyCallee) (fnName : FnName),
+      CallInPf ctx.krate ctx.ptrSize pc.bundle ctx.pf ctx.sb.argCount c.erase dest.erase →
       (@Eq.rec (PolyTyCtx Eff krate fd) hvalid.stdCtx (fun c_ctx _ => CallSpecOracle Eff krate c_ctx)
         (callees.callOracle (tyCarriers := hvalid.tyCarriers) (constVals := hvalid.constVals)
           (layouts := hvalid.layouts) (dicts := hvalid.dicts)
@@ -443,15 +458,15 @@ structure CrateCallSpecsAlign
         sc.ctx (hsc_ctx.trans hcallees.hstd).symm) c.func = some entry →
       isShallowBoxDropCall krate c.func = false →
       c.func = .Regular fp →
-      FnPtrLowers ctx.krate ctx.ptrSize pc.bundle fp callee →
+      FnPtrLowers ctx.krate ctx.ptrSize pc.bundle fp.erase callee →
       CalleeInst T pc.bundle pc.env.prog ctx.tbl ctx.κ.monoEnv callee (some fnName) →
       hcallees.callResolvesTo c.func fnName
   regular_abi :
-    ∀ (c : MiniRust.LLBC.Call) (dest : MiniRust.LLBC.Place) (entry : CallSpecEntry Eff krate sc.ctx)
-      (fp : MiniRust.LLBC.FnPtr) (callee : PolyCallee) (cc : CallingConvention)
+    ∀ (c : MiniRust.LLBC.Reg.Call) (dest : MiniRust.LLBC.Reg.Place) (entry : CallSpecEntry Eff krate sc.ctx)
+      (fp : MiniRust.LLBC.Reg.FnPtr) (callee : PolyCallee) (cc : CallingConvention)
       (fnName : FnName) (callee_fn : Function)
       (ret_ty : _root_.MiniRust.Ty) (argTys : List _root_.MiniRust.Ty),
-      CallInPf ctx.krate ctx.ptrSize pc.bundle ctx.pf ctx.sb.argCount c dest →
+      CallInPf ctx.krate ctx.ptrSize pc.bundle ctx.pf ctx.sb.argCount c.erase dest.erase →
       (@Eq.rec (PolyTyCtx Eff krate fd) hvalid.stdCtx (fun c_ctx _ => CallSpecOracle Eff krate c_ctx)
         (callees.callOracle (tyCarriers := hvalid.tyCarriers) (constVals := hvalid.constVals)
           (layouts := hvalid.layouts) (dicts := hvalid.dicts)
@@ -460,8 +475,8 @@ structure CrateCallSpecsAlign
         sc.ctx (hsc_ctx.trans hcallees.hstd).symm) c.func = some entry →
       isShallowBoxDropCall krate c.func = false →
       c.func = .Regular fp →
-      FnPtrLowers ctx.krate ctx.ptrSize pc.bundle fp callee →
-      checkCallRegularAbi ctx.krate fp cc = true →
+      FnPtrLowers ctx.krate ctx.ptrSize pc.bundle fp.erase callee →
+      checkCallRegularAbi ctx.krate fp.erase cc = true →
       CalleeInst T pc.bundle pc.env.prog ctx.tbl ctx.κ.monoEnv callee (some fnName) →
       pc.env.prog.functions.get fnName = some callee_fn →
       CallDestMrTyCompat sc ctx dest ret_ty →
@@ -477,11 +492,11 @@ structure CrateCallSpecsAlign
       ∃ callee_ret_ty,
         callee_fn.locals.get callee_fn.ret = some callee_ret_ty ∧
         checkAbiCompatibility ret_ty callee_ret_ty = .ret true ∧
-        ((placePackedMinAlignAny? ctx.krate dest).isSome = true → callee_ret_ty = ret_ty)
+        ((placePackedMinAlignAny? ctx.krate dest.erase).isSome = true → callee_ret_ty = ret_ty)
   indirect_align :
-    ∀ (c : MiniRust.LLBC.Call) (dest : MiniRust.LLBC.Place) (entry : CallSpecEntry Eff krate sc.ctx)
+    ∀ (c : MiniRust.LLBC.Reg.Call) (dest : MiniRust.LLBC.Reg.Place) (entry : CallSpecEntry Eff krate sc.ctx)
       (Ω_preArgs : SymState),
-      CallInPf ctx.krate ctx.ptrSize pc.bundle ctx.pf ctx.sb.argCount c dest →
+      CallInPf ctx.krate ctx.ptrSize pc.bundle ctx.pf ctx.sb.argCount c.erase dest.erase →
       (@Eq.rec (PolyTyCtx Eff krate fd) hvalid.stdCtx (fun c_ctx _ => CallSpecOracle Eff krate c_ctx)
         (callees.callOracle (tyCarriers := hvalid.tyCarriers) (constVals := hvalid.constVals)
           (layouts := hvalid.layouts) (dicts := hvalid.dicts)
@@ -498,8 +513,8 @@ structure CrateCallSpecsAlign
           ∀ (ci : AstCallerInfo T ctx) (extPin : CharonExtPinHook T GF sc)
             (fr_cur : StackFrame (BasicMem T)) (env₀ : SymExecEnv sc.ctx)
             (fnVal : PolyValueExpr) (mFn : ValueExpr),
-            ((∃ p mp, c.func = .Move p ∧ PlaceLowers ctx.krate ctx.ptrSize pc.bundle p mp ∧ fnVal = .Load mp) ∨
-             (∃ co, c.func = .Const co ∧ OperandLowers ctx.krate ctx.ptrSize pc.bundle (.Const co) fnVal)) →
+            ((∃ p mp, c.erase.func = .Move p ∧ PlaceLowers ctx.krate ctx.ptrSize pc.bundle p mp ∧ fnVal = .Load mp) ∨
+             (∃ co, c.erase.func = .Const co ∧ OperandLowers ctx.krate ctx.ptrSize pc.bundle (.Const co) fnVal)) →
             ValueInst T pc.bundle pc.env.prog ctx.tbl ctx.κ.monoEnv fnVal mFn →
             CharonSimInv sc ci TermPost .empty fr_cur Ω_preArgs env₀ extPin ⊢@{IProp GF}
               LValWP ctx.κ ci.γt ci.γf (threadWP pc.env TermPost) _root_.MiniRust.Iris.NoErrPost
@@ -510,7 +525,7 @@ structure CrateCallSpecsAlign
                   ⌜mv = .Ptr (fnPtrVal.widen none)⌝ ∗
                   CharonSimInv sc ci TermPost .empty fr_cur Ω_preArgs env₀ extPin))) ∧
         ∀ (cc : CallingConvention) (ret_ty : _root_.MiniRust.Ty) (argTys : List _root_.MiniRust.Ty),
-          checkCallIndirectAbi ctx.sb.argCount c.func cc = true →
+          checkCallIndirectAbi ctx.sb.argCount c.erase.func cc = true →
           CallDestMrTyCompat sc ctx dest ret_ty →
           List.Forall₂ (CallArgOneMrTyCompat sc ctx) entry.inputTys argTys →
           Function.Wf T callee_fn pc.env.prog ∧
@@ -524,7 +539,7 @@ structure CrateCallSpecsAlign
           ∃ callee_ret_ty,
             callee_fn.locals.get callee_fn.ret = some callee_ret_ty ∧
             checkAbiCompatibility ret_ty callee_ret_ty = .ret true ∧
-            ((placePackedMinAlignAny? ctx.krate dest).isSome = true → callee_ret_ty = ret_ty)
+            ((placePackedMinAlignAny? ctx.krate dest.erase).isSome = true → callee_ret_ty = ret_ty)
 
 /-- General concrete constructor building `CallLoweringAbiAlign` from `CrateCallSpecsAlign`. -/
 theorem mkCallLoweringAbiAlign
@@ -553,7 +568,7 @@ theorem mkCallLoweringAbiAlign
       exact hspecs.trait_or_builtin_direct c dest entry ⟨.Builtin bf, fg⟩
         (fun _ h => by cases h) hin hcal hnbox hfn
   regular_fn_dom _ _ fp callee fnName _ _ hlow hci :=
-    callFnDom_of_globalFnPtrsValid hspecs.fnPtrsDom fp callee fnName hlow hci
+    callFnDom_of_globalFnPtrsValid hspecs.fnPtrsDom fp.erase callee fnName hlow hci
   regular_resolves := hspecs.regular_resolves
   regular_abi := hspecs.regular_abi
   indirect_align c dest entry Ω_preArgs hin horacle hnbox hind := by
@@ -654,8 +669,8 @@ private theorem callExec_termInst_callIndirect_inv
     exact ⟨mFn, mArgs, mRet, hfn, hargs, hret, rfl⟩
 
 private theorem callExec_checkConstOperandLowers_not_addrOf
-    {krate : MiniRust.LLBC.Crate} {ptrSize : Nat} {bundle : PolyBundle}
-    {c : MiniRust.LLBC.ConstExpr} {p : PolyPlaceExpr} {ptrTy : PolyTyId} {fuel : Nat}
+    {krate : _root_.MiniRust.LLBC.Crate} {ptrSize : Nat} {bundle : PolyBundle}
+    {c : _root_.MiniRust.LLBC.ConstExpr} {p : PolyPlaceExpr} {ptrTy : PolyTyId} {fuel : Nat}
     (h : checkConstOperandLowers krate ptrSize bundle c (.AddrOf p ptrTy) fuel = true) : False := by
   cases fuel with
   | zero => simp [checkConstOperandLowers] at h
@@ -677,8 +692,8 @@ private theorem callExec_checkConstOperandLowers_not_addrOf
     | _ => simp [checkConstOperandLowers, hc] at h
 
 private theorem callExec_checkOperandLowersAux_not_addrOf
-    {krate : MiniRust.LLBC.Crate} {ptrSize : Nat} {bundle : PolyBundle}
-    {op : MiniRust.LLBC.Operand} {p : PolyPlaceExpr} {ptrTy : PolyTyId} {fuel : Nat}
+    {krate : _root_.MiniRust.LLBC.Crate} {ptrSize : Nat} {bundle : PolyBundle}
+    {op : _root_.MiniRust.LLBC.Operand} {p : PolyPlaceExpr} {ptrTy : PolyTyId} {fuel : Nat}
     (h : checkOperandLowersAux krate ptrSize bundle op (.AddrOf p ptrTy) fuel = true) : False := by
   cases fuel with
   | zero => simp [checkOperandLowersAux] at h
@@ -694,8 +709,8 @@ private theorem callExec_checkOperandLowersAux_not_addrOf
       exact callExec_checkConstOperandLowers_not_addrOf h
 
 private theorem callExec_callArgsLowers_not_byValue_addrOf
-    {krate : MiniRust.LLBC.Crate} {ptrSize : Nat} {bundle : PolyBundle}
-    {args : List MiniRust.LLBC.Operand} {p : PolyPlaceExpr} {ptrTy : PolyTyId}
+    {krate : _root_.MiniRust.LLBC.Crate} {ptrSize : Nat} {bundle : PolyBundle}
+    {args : List _root_.MiniRust.LLBC.Operand} {p : PolyPlaceExpr} {ptrTy : PolyTyId}
     (h : CallArgsLowers krate ptrSize bundle args [.ByValue (.AddrOf p ptrTy)]) : False := by
   cases args with
   | nil => simp [CallArgsLowers, checkCallArgsLowers] at h
@@ -716,7 +731,7 @@ private theorem callExec_callArgsLowers_not_byValue_addrOf
 
 private theorem callExec_termInst_call_direct_inv
     {sem : SemCtx T GF pc} {ctx : AstFunCtx T GF pc sem}
-    {fp : MiniRust.LLBC.FnPtr} {callArgs : List MiniRust.LLBC.Operand}
+    {fp : _root_.MiniRust.LLBC.FnPtr} {callArgs : List _root_.MiniRust.LLBC.Operand}
     {callee : PolyCallee} {cc : CallingConvention}
     {cargs : List PolyArgumentExpr} {callDest : PolyPlaceExpr} {nextW : Nat} {uwTgt? : Option Nat}
     {mTerm : _root_.MiniRust.Terminator}
@@ -741,11 +756,10 @@ private theorem callExec_termInst_call_direct_inv
     rcases hex with ⟨p, ptrTy, _, hcargs_eq, _, _⟩
     rw [hcargs_eq] at hcargs
     exact absurd hcargs callExec_callArgsLowers_not_byValue_addrOf
-  | callDynByVal _ _ _ _ _ _ tid dt dc mid mt mc mtr da dad dsp dak davk dnsa
-      fnName rawRecvTy _ _ _ _ hres hex_t _ _ _ =>
-    obtain ⟨st0, st1, _, htramp, _⟩ := hex_t
+  | callDynByVal _ _ _ _ _ _ tid dt dc mid mt mc mtr da dad dsp data dnsa
+      cacheKey _ rawRecvTy trampFn _ _ _ hres htramp _ _ _ _ =>
     exact absurd htramp
-      ((hdir callee _ hfp hres).2 tid dt dc mid mt mc mtr da dad dsp dak davk dnsa rfl st0 fnName rawRecvTy st1)
+      ((hdir callee _ hfp hres).2 tid dt dc mid mt mc mtr da dad dsp data dnsa rfl cacheKey rawRecvTy trampFn)
 
 omit [OutputGS GF] [ThreadStatusGS GF] [ParLockGS GF] [LLBCBaseGS GF] in
 private theorem callExec_live_place_pts_extract_val_valid (env : GlobalEnv (BasicMem T))
@@ -818,7 +832,7 @@ private theorem callExec_step_packed_assign_sd
     {sem : SemCtx T GF pc}
     {ctx : AstFunCtx T GF pc sem} {ci : AstCallerInfo T ctx}
     {TermPost : TerminationInfo → IProp GF} {F : CoPset}
-    {s0 : MiniRust.LLBC.Statement} {rest tail : List MiniRust.LLBC.Statement} {post : LAstPost T GF}
+    {s0 : _root_.MiniRust.LLBC.Statement} {rest tail : List _root_.MiniRust.LLBC.Statement} {post : LAstPost T GF}
     {th0 : Thread (BasicMem T)} (pos : AstPos T ctx ci th0 (s0 :: rest ++ tail))
     (Rf : IProp GF) (outerExits : BbName → Thread (BasicMem T) → IProp GF)
     (nextW nextOut : Nat) (mDest : PolyPlaceExpr) (retTmp : Nat)
@@ -1019,7 +1033,7 @@ private theorem callExec_step_wrapper_packed
     {sem : SemCtx T GF pc}
     {ctx : AstFunCtx T GF pc sem} {ci : AstCallerInfo T ctx}
     {TermPost : TerminationInfo → IProp GF} {F : CoPset}
-    {s0 : MiniRust.LLBC.Statement} {rest tail : List MiniRust.LLBC.Statement} {post : LAstPost T GF}
+    {s0 : _root_.MiniRust.LLBC.Statement} {rest tail : List _root_.MiniRust.LLBC.Statement} {post : LAstPost T GF}
     {th0 : Thread (BasicMem T)} (pos : AstPos T ctx ci th0 (s0 :: rest ++ tail))
     (Rf : IProp GF) (outerExits : BbName → Thread (BasicMem T) → IProp GF)
     (nextW nextOut : Nat) (mDest : PolyPlaceExpr) (retTmp : Nat)
@@ -1219,7 +1233,7 @@ theorem mkExecCallCore_regular_packed
     {extPin : CharonExtPinHook T GF sc}
     (fr : StackFrame (BasicMem T))
     {Ω Ω_dest : SymState}
-    {c : MiniRust.LLBC.Call} {dest : MiniRust.LLBC.Place} {uw : MiniRust.LLBC.Block}
+    {c : MiniRust.LLBC.Reg.Call} {dest : MiniRust.LLBC.Reg.Place} {uw : MiniRust.LLBC.Reg.Block}
     {entry : CallSpecEntry Eff krate sc.ctx}
     {it_dest : SymExecEnv sc.ctx → _root_.ITree.ITree (termE ⊕ₑ Eff) (SymExecEnv sc.ctx)}
     {argVals : List SymVal} {v_ret : SymVal}
@@ -1227,18 +1241,18 @@ theorem mkExecCallCore_regular_packed
     {it_args : SymExecEnv sc.ctx →
       _root_.ITree.ITree (termE ⊕ₑ Eff) (SymExecEnv sc.ctx × rightProdType (entry.inputTys.map sc.ctx.carrier))}
     (matchAbs : CallSiteAbsMatch krate sc.opaqueAdts fd Ω_args Ω_mid entry.info argVals v_ret)
-    {rest : List MiniRust.LLBC.Statement} {post : LAstPost T GF}
-    (st : AstState T ctx ci (.Call c dest uw :: rest))
+    {rest : List _root_.MiniRust.LLBC.Statement} {post : LAstPost T GF}
+    (st : AstState T ctx ci (.Call c.erase dest.erase uw.erase :: rest))
     (hsc_ctx : sc.ctx = hvalid.ctx)
-    (hpacked : (placePackedMinAlignAny? ctx.krate dest).isSome = true)
-    (fp : MiniRust.LLBC.FnPtr) (hfunc_eq : c.func = .Regular fp)
-    (hdir : RegularDirectCall ctx fp)
+    (hpacked : (placePackedMinAlignAny? ctx.krate dest.erase).isSome = true)
+    (fp : MiniRust.LLBC.Reg.FnPtr) (hfunc_eq : c.func = .Regular fp)
+    (hdir : RegularDirectCall ctx fp.erase)
     (hfn_dom : ∀ callee fnName,
-      FnPtrLowers ctx.krate ctx.ptrSize pc.bundle fp callee →
+      FnPtrLowers ctx.krate ctx.ptrSize pc.bundle fp.erase callee →
       CalleeInst T pc.bundle pc.env.prog ctx.tbl ctx.κ.monoEnv callee (some fnName) →
       ∃ fnPtr, FnPtrDomValid pc.env fnName fnPtr)
     (hlower_res : ∀ callee fnName,
-      FnPtrLowers ctx.krate ctx.ptrSize pc.bundle fp callee →
+      FnPtrLowers ctx.krate ctx.ptrSize pc.bundle fp.erase callee →
       CalleeInst T pc.bundle pc.env.prog ctx.tbl ctx.κ.monoEnv callee (some fnName) →
       hcallees.callResolvesTo c.func fnName)
     (Ψ_call : SymExecEnv sc.ctx → IProp GF)
@@ -1253,14 +1267,14 @@ theorem mkExecCallCore_regular_packed
         (retTmp : Nat) (ptyId : PolyTyId) (rty_tmp : ResolvedTy)
         (fnName : FnName) (callee_fn : Function)
         (mArgs : List ArgumentExpr) (env_exec : SymExecEnv sc.ctx),
-        FnPtrLowers ctx.krate ctx.ptrSize pc.bundle fp callee ∧
-          checkCallRegularAbi ctx.krate fp cc = true ∧
-          CallArgsLowers ctx.krate ctx.ptrSize pc.bundle c.args cargs ∧
-          PlaceLowers ctx.krate ctx.ptrSize pc.bundle dest mDest ∧
+        FnPtrLowers ctx.krate ctx.ptrSize pc.bundle fp.erase callee ∧
+          checkCallRegularAbi ctx.krate fp.erase cc = true ∧
+          CallArgsLowers ctx.krate ctx.ptrSize pc.bundle c.erase.args cargs ∧
+          PlaceLowers ctx.krate ctx.ptrSize pc.bundle dest.erase mDest ∧
           retTmp ∉ ctx.sb.locals.map (·.index) ∧
           lookupLocal? ctx.pf.locals retTmp = some ptyId ∧
-          TyLowers ctx.krate ctx.ptrSize pc.bundle dest.ty ptyId ∧
-          resolvePoly? T pc.bundle ctx.κ.monoEnv ptyId = .ok rty_tmp ∧
+          TyLowers ctx.krate ctx.ptrSize pc.bundle dest.ty.erase ptyId ∧
+          resolvePoly? T pc.bundle ctx.κ.monoEnv ptyId false = .ok rty_tmp ∧
           ctx.mfn.locals.get ⟨mkName retTmp⟩ = some rty_tmp.ty ∧
           CalleeInst T pc.bundle pc.env.prog ctx.tbl ctx.κ.monoEnv callee (some fnName) ∧
           pc.env.prog.functions.get fnName = some callee_fn ∧
@@ -1353,8 +1367,10 @@ theorem mkExecCallCore_regular_packed
           Ψ_call env_call -∗
           CharonSimInvCall sc ci TermPost fr_post Ω_dest env_call extPin -∗
           LAstWP ctx ci TermPost ci.entryMask rest post st')) -∗
-    LAstWP ctx ci TermPost ci.entryMask (.Call c dest uw :: rest) post st := by
+    LAstWP ctx ci TermPost ci.entryMask (.Call c.erase dest.erase uw.erase :: rest) post st := by
   intro hc e_std f_std
+  have hfunc_er : c.erase.func = .Regular fp.erase := by
+    simp [MiniRust.LLBC.Reg.Call.erase, hfunc_eq, MiniRust.LLBC.Reg.FnOperand.erase]
   iintro #Hspec_fam Hlu
   iapply (last_fupd (ctx := ctx) (ci := ci) (TermPost := TermPost) (F := ci.entryMask))
   imod (pcell_alloc (GF := GF) ([] : List _root_.LLBC.ByteVal)) with ⟨%cid, _, _, Hpark0⟩
@@ -1368,7 +1384,7 @@ theorem mkExecCallCore_regular_packed
   obtain ⟨_, retTmp, ptyId, _, hnot_user, hret_pf, hty_low, hdrop, hcd_eq, hns_eq⟩ :
       isPackedDest = true ∧ ∃ retTmp ptyId, retTmp? = some retTmp ∧
         retTmp ∉ ctx.sb.locals.map (·.index) ∧ lookupLocal? ctx.pf.locals retTmp = some ptyId ∧
-        TyLowers ctx.krate ctx.ptrSize pc.bundle dest.ty ptyId ∧
+        TyLowers ctx.krate ctx.ptrSize pc.bundle dest.ty.erase ptyId ∧
         fullSs.drop pos.stmtIdx = [.StorageLive retTmp] ∧ callDest = .Local retTmp ∧
         nextStmts = [.Validate (.Local retTmp) false, .Assign mDest (.Load (.Local retTmp)), .StorageDead retTmp] := by
     rcases hdest_disj with ⟨hpk_f, _⟩ | h
@@ -1380,15 +1396,15 @@ theorem mkExecCallCore_regular_packed
   obtain ⟨callee, cc, cargs, fp0, hterm_eq, hfunc0, hfp, habi, hcargs⟩ :
       ∃ callee cc cargs fp0,
         term = .Call callee cc cargs (.Local retTmp) (some nextW) uwTgt? ∧
-        c.func = .Regular fp0 ∧
+        c.erase.func = .Regular fp0 ∧
         FnPtrLowers ctx.krate ctx.ptrSize pc.bundle fp0 callee ∧
         checkCallRegularAbi ctx.krate fp0 cc = true ∧
-        CallArgsLowers ctx.krate ctx.ptrSize pc.bundle c.args cargs := by
+        CallArgsLowers ctx.krate ctx.ptrSize pc.bundle c.erase.args cargs := by
     rcases hterm_disj with h | ⟨_, _, _, _, hfunc_cases, _⟩
     · exact h
-    · rw [hfunc_eq] at hfunc_cases
+    · rw [hfunc_er] at hfunc_cases
       rcases hfunc_cases with ⟨_, _, hc_eq, _⟩ | ⟨_, hc_eq, _⟩ <;> cases hc_eq
-  rw [hfunc_eq] at hfunc0; injection hfunc0 with hfp_eq; subst hfp_eq
+  rw [hfunc_er] at hfunc0; injection hfunc0 with hfp_eq; subst hfp_eq
   subst hterm_eq
   have hpbb_eq : pos.pbb = PolyBasicBlock.mk fullSs
       (.Call callee cc cargs (.Local retTmp) (some nextW) uwTgt?) pos.expectedKind := by
@@ -1614,7 +1630,7 @@ theorem mkExecCallCore_indirect_unpacked
     {extPin : CharonExtPinHook T GF sc}
     (fr : StackFrame (BasicMem T))
     {Ω Ω_dest : SymState}
-    {c : MiniRust.LLBC.Call} {dest : MiniRust.LLBC.Place} {uw : MiniRust.LLBC.Block}
+    {c : MiniRust.LLBC.Reg.Call} {dest : MiniRust.LLBC.Reg.Place} {uw : MiniRust.LLBC.Reg.Block}
     {entry : CallSpecEntry Eff krate sc.ctx}
     {it_dest : SymExecEnv sc.ctx → _root_.ITree.ITree (termE ⊕ₑ Eff) (SymExecEnv sc.ctx)}
     {argVals : List SymVal} {v_ret : SymVal}
@@ -1622,10 +1638,10 @@ theorem mkExecCallCore_indirect_unpacked
     {it_args : SymExecEnv sc.ctx →
       _root_.ITree.ITree (termE ⊕ₑ Eff) (SymExecEnv sc.ctx × rightProdType (entry.inputTys.map sc.ctx.carrier))}
     (matchAbs : CallSiteAbsMatch krate sc.opaqueAdts fd Ω_args Ω_mid entry.info argVals v_ret)
-    {rest : List MiniRust.LLBC.Statement} {post : LAstPost T GF}
-    (st : AstState T ctx ci (.Call c dest uw :: rest))
+    {rest : List _root_.MiniRust.LLBC.Statement} {post : LAstPost T GF}
+    (st : AstState T ctx ci (.Call c.erase dest.erase uw.erase :: rest))
     (hsc_ctx : sc.ctx = hvalid.ctx)
-    (hnot_packed : placePackedMinAlignAny? ctx.krate dest = none)
+    (hnot_packed : placePackedMinAlignAny? ctx.krate dest.erase = none)
     (hind : (∃ p, c.func = .Move p) ∨ (∃ co, c.func = .Const co))
     (fnName : FnName) (callee_fn : Function)
     (hres_fn : hcallees.callResolvesTo c.func fnName)
@@ -1641,11 +1657,11 @@ theorem mkExecCallCore_indirect_unpacked
         (cargs : List PolyArgumentExpr) (mDest : PolyPlaceExpr)
         (mFn : ValueExpr) (mArgs : List ArgumentExpr) (mmDest : PlaceExpr)
         (env_exec : SymExecEnv sc.ctx),
-        ((∃ p mp, c.func = .Move p ∧ PlaceLowers ctx.krate ctx.ptrSize pc.bundle p mp ∧ fnVal = .Load mp) ∨
-          (∃ co, c.func = .Const co ∧ OperandLowers ctx.krate ctx.ptrSize pc.bundle (.Const co) fnVal)) ∧
-          checkCallIndirectAbi ctx.sb.argCount c.func cc = true ∧
-          CallArgsLowers ctx.krate ctx.ptrSize pc.bundle c.args cargs ∧
-          PlaceLowers ctx.krate ctx.ptrSize pc.bundle dest mDest ∧
+        ((∃ p mp, c.erase.func = .Move p ∧ PlaceLowers ctx.krate ctx.ptrSize pc.bundle p mp ∧ fnVal = .Load mp) ∨
+          (∃ co, c.erase.func = .Const co ∧ OperandLowers ctx.krate ctx.ptrSize pc.bundle (.Const co) fnVal)) ∧
+          checkCallIndirectAbi ctx.sb.argCount c.erase.func cc = true ∧
+          CallArgsLowers ctx.krate ctx.ptrSize pc.bundle c.erase.args cargs ∧
+          PlaceLowers ctx.krate ctx.ptrSize pc.bundle dest.erase mDest ∧
           ValueInst T pc.bundle pc.env.prog ctx.tbl ctx.κ.monoEnv fnVal mFn ∧
           ListRel (ArgInst T pc.bundle pc.env.prog ctx.tbl ctx.κ.monoEnv) cargs mArgs ∧
           PlaceInst T pc.bundle pc.env.prog ctx.tbl ctx.κ.monoEnv mDest mmDest →
@@ -1691,7 +1707,7 @@ theorem mkExecCallCore_indirect_unpacked
                       (∀ (ret_val : MrValue) (mDest' : PolyPlaceExpr) (callee_ret_ty' : _root_.MiniRust.Ty),
                         (aeneasSigFnSpec hvalid.env hvalid.stdCtx (hcallees.hstd ▸ hvalid.bridge)
                           sc.MSpecs TermPost e_std.info f_std binds fnEnv.opaqueSpec).Post ci.γt ret_val -∗
-                        ⌜PlaceLowers ctx.krate ctx.ptrSize pc.bundle dest mDest' ∧
+                        ⌜PlaceLowers ctx.krate ctx.ptrSize pc.bundle dest.erase mDest' ∧
                           Function.Wf T callee_fn pc.env.prog ∧
                           callee_fn.locals.get callee_fn.ret = some callee_ret_ty'⌝ -∗
                         live_place_pts T pc.env ret_place (.own 1) ret_val callee_ret_ty' -∗
@@ -1736,8 +1752,12 @@ theorem mkExecCallCore_indirect_unpacked
           Ψ_call env_call -∗
           CharonSimInvCall sc ci TermPost fr_post Ω_dest env_call extPin -∗
           LAstWP ctx ci TermPost ci.entryMask rest post st')) -∗
-    LAstWP ctx ci TermPost ci.entryMask (.Call c dest uw :: rest) post st := by
+    LAstWP ctx ci TermPost ci.entryMask (.Call c.erase dest.erase uw.erase :: rest) post st := by
   intro hc e_std f_std
+  have hind_er : (∃ p, c.erase.func = .Move p) ∨ (∃ co, c.erase.func = .Const co) := by
+    rcases hind with ⟨p, hp⟩ | ⟨co, hco⟩
+    · exact Or.inl ⟨p.erase, by simp [MiniRust.LLBC.Reg.Call.erase, hp, MiniRust.LLBC.Reg.FnOperand.erase]⟩
+    · exact Or.inr ⟨co.erase, by simp [MiniRust.LLBC.Reg.Call.erase, hco, MiniRust.LLBC.Reg.FnOperand.erase]⟩
   iintro #Hspec_fam Hlu
   iapply (last_fupd (ctx := ctx) (ci := ci) (TermPost := TermPost) (F := ci.entryMask))
   imod (pcell_alloc (GF := GF) ([] : List _root_.LLBC.ByteVal)) with ⟨%cid, _, _, Hpark0⟩
@@ -1747,7 +1767,7 @@ theorem mkExecCallCore_indirect_unpacked
       pcellPark cid (1 : Qp).half (callExec_qpOfLoan ℓ_tag) ∗
       (∀ (mDest' : PolyPlaceExpr) (ret_place' : MrPlace) (callee_ret_ty' : _root_.MiniRust.Ty),
         (ℓ_tag ↦addr ret_place') -∗
-        ⌜PlaceLowers ctx.krate ctx.ptrSize pc.bundle dest mDest' ∧
+        ⌜PlaceLowers ctx.krate ctx.ptrSize pc.bundle dest.erase mDest' ∧
           Function.Wf T callee_fn pc.env.prog ∧
           callee_fn.locals.get callee_fn.ret = some callee_ret_ty'⌝ -∗
         live_place_pts T pc.env ret_place' (.own 1) ret_val callee_ret_ty' -∗
@@ -1768,7 +1788,7 @@ theorem mkExecCallCore_indirect_unpacked
     aeneasCallContFnSpec hvalid.env hvalid.stdCtx (hcallees.hstd ▸ hvalid.bridge)
       sc.MSpecs TermPost e_std.info f_std fnEnv.opaqueSpec Q_post
   iapply (last_call_indirect_uninit (ctx := ctx) (ci := ci) (TermPost := TermPost) (F := ci.entryMask)
-    hnot_packed hind callee_fn contSpec
+    hnot_packed hind_er callee_fn contSpec
     iprop((∀ (fnName : FnName) (mfn : Function)
         (binds : AeneasCallBinds T GF Eff pc hvalid.stdCtx e_std.info),
       ⌜hcallees.callResolvesTo c.func fnName ∧
@@ -1872,7 +1892,7 @@ theorem mkExecCallCore_indirect_packed
     {extPin : CharonExtPinHook T GF sc}
     (fr : StackFrame (BasicMem T))
     {Ω Ω_dest : SymState}
-    {c : MiniRust.LLBC.Call} {dest : MiniRust.LLBC.Place} {uw : MiniRust.LLBC.Block}
+    {c : MiniRust.LLBC.Reg.Call} {dest : MiniRust.LLBC.Reg.Place} {uw : MiniRust.LLBC.Reg.Block}
     {entry : CallSpecEntry Eff krate sc.ctx}
     {it_dest : SymExecEnv sc.ctx → _root_.ITree.ITree (termE ⊕ₑ Eff) (SymExecEnv sc.ctx)}
     {argVals : List SymVal} {v_ret : SymVal}
@@ -1880,10 +1900,10 @@ theorem mkExecCallCore_indirect_packed
     {it_args : SymExecEnv sc.ctx →
       _root_.ITree.ITree (termE ⊕ₑ Eff) (SymExecEnv sc.ctx × rightProdType (entry.inputTys.map sc.ctx.carrier))}
     (matchAbs : CallSiteAbsMatch krate sc.opaqueAdts fd Ω_args Ω_mid entry.info argVals v_ret)
-    {rest : List MiniRust.LLBC.Statement} {post : LAstPost T GF}
-    (st : AstState T ctx ci (.Call c dest uw :: rest))
+    {rest : List _root_.MiniRust.LLBC.Statement} {post : LAstPost T GF}
+    (st : AstState T ctx ci (.Call c.erase dest.erase uw.erase :: rest))
     (hsc_ctx : sc.ctx = hvalid.ctx)
-    (hpacked : (placePackedMinAlignAny? ctx.krate dest).isSome = true)
+    (hpacked : (placePackedMinAlignAny? ctx.krate dest.erase).isSome = true)
     (hind : (∃ p, c.func = .Move p) ∨ (∃ co, c.func = .Const co))
     (fnName : FnName) (callee_fn : Function)
     (hres_fn : hcallees.callResolvesTo c.func fnName)
@@ -1899,15 +1919,15 @@ theorem mkExecCallCore_indirect_packed
         (cargs : List PolyArgumentExpr) (mDest : PolyPlaceExpr)
         (retTmp : Nat) (ptyId : PolyTyId) (rty_tmp : ResolvedTy)
         (mFn : ValueExpr) (mArgs : List ArgumentExpr) (env_exec : SymExecEnv sc.ctx),
-        ((∃ p mp, c.func = .Move p ∧ PlaceLowers ctx.krate ctx.ptrSize pc.bundle p mp ∧ fnVal = .Load mp) ∨
-          (∃ co, c.func = .Const co ∧ OperandLowers ctx.krate ctx.ptrSize pc.bundle (.Const co) fnVal)) ∧
-          checkCallIndirectAbi ctx.sb.argCount c.func cc = true ∧
-          CallArgsLowers ctx.krate ctx.ptrSize pc.bundle c.args cargs ∧
-          PlaceLowers ctx.krate ctx.ptrSize pc.bundle dest mDest ∧
+        ((∃ p mp, c.erase.func = .Move p ∧ PlaceLowers ctx.krate ctx.ptrSize pc.bundle p mp ∧ fnVal = .Load mp) ∨
+          (∃ co, c.erase.func = .Const co ∧ OperandLowers ctx.krate ctx.ptrSize pc.bundle (.Const co) fnVal)) ∧
+          checkCallIndirectAbi ctx.sb.argCount c.erase.func cc = true ∧
+          CallArgsLowers ctx.krate ctx.ptrSize pc.bundle c.erase.args cargs ∧
+          PlaceLowers ctx.krate ctx.ptrSize pc.bundle dest.erase mDest ∧
           retTmp ∉ ctx.sb.locals.map (·.index) ∧
           lookupLocal? ctx.pf.locals retTmp = some ptyId ∧
-          TyLowers ctx.krate ctx.ptrSize pc.bundle dest.ty ptyId ∧
-          resolvePoly? T pc.bundle ctx.κ.monoEnv ptyId = .ok rty_tmp ∧
+          TyLowers ctx.krate ctx.ptrSize pc.bundle dest.ty.erase ptyId ∧
+          resolvePoly? T pc.bundle ctx.κ.monoEnv ptyId false = .ok rty_tmp ∧
           ctx.mfn.locals.get ⟨mkName retTmp⟩ = some rty_tmp.ty ∧
           ValueInst T pc.bundle pc.env.prog ctx.tbl ctx.κ.monoEnv fnVal mFn ∧
           ListRel (ArgInst T pc.bundle pc.env.prog ctx.tbl ctx.κ.monoEnv) cargs mArgs →
@@ -2003,8 +2023,12 @@ theorem mkExecCallCore_indirect_packed
           Ψ_call env_call -∗
           CharonSimInvCall sc ci TermPost fr_post Ω_dest env_call extPin -∗
           LAstWP ctx ci TermPost ci.entryMask rest post st')) -∗
-    LAstWP ctx ci TermPost ci.entryMask (.Call c dest uw :: rest) post st := by
+    LAstWP ctx ci TermPost ci.entryMask (.Call c.erase dest.erase uw.erase :: rest) post st := by
   intro hc e_std f_std
+  have hind_er : (∃ p, c.erase.func = .Move p) ∨ (∃ co, c.erase.func = .Const co) := by
+    rcases hind with ⟨p, hp⟩ | ⟨co, hco⟩
+    · exact Or.inl ⟨p.erase, by simp [MiniRust.LLBC.Reg.Call.erase, hp, MiniRust.LLBC.Reg.FnOperand.erase]⟩
+    · exact Or.inr ⟨co.erase, by simp [MiniRust.LLBC.Reg.Call.erase, hco, MiniRust.LLBC.Reg.FnOperand.erase]⟩
   iintro #Hspec_fam Hlu
   iapply (last_fupd (ctx := ctx) (ci := ci) (TermPost := TermPost) (F := ci.entryMask))
   imod (pcell_alloc (GF := GF) ([] : List _root_.LLBC.ByteVal)) with ⟨%cid, _, _, Hpark0⟩
@@ -2018,7 +2042,7 @@ theorem mkExecCallCore_indirect_packed
   obtain ⟨_, retTmp, ptyId, _, hnot_user, hret_pf, hty_low, hdrop, hcd_eq, hns_eq⟩ :
       isPackedDest = true ∧ ∃ retTmp ptyId, retTmp? = some retTmp ∧
         retTmp ∉ ctx.sb.locals.map (·.index) ∧ lookupLocal? ctx.pf.locals retTmp = some ptyId ∧
-        TyLowers ctx.krate ctx.ptrSize pc.bundle dest.ty ptyId ∧
+        TyLowers ctx.krate ctx.ptrSize pc.bundle dest.ty.erase ptyId ∧
         fullSs.drop pos.stmtIdx = [.StorageLive retTmp] ∧ callDest = .Local retTmp ∧
         nextStmts = [.Validate (.Local retTmp) false, .Assign mDest (.Load (.Local retTmp)), .StorageDead retTmp] := by
     rcases hdest_disj with ⟨hpk_f, _⟩ | h
@@ -2030,12 +2054,12 @@ theorem mkExecCallCore_indirect_packed
   obtain ⟨fnVal, cc, cargs, hterm_eq, hfunc_cases, habi, hcargs⟩ :
       ∃ fnVal cc cargs,
         term = .CallIndirect fnVal cc cargs (.Local retTmp) (some nextW) uwTgt? ∧
-        ((∃ p mp, c.func = .Move p ∧ PlaceLowers ctx.krate ctx.ptrSize pc.bundle p mp ∧ fnVal = .Load mp) ∨
-          (∃ co, c.func = .Const co ∧ OperandLowers ctx.krate ctx.ptrSize pc.bundle (.Const co) fnVal)) ∧
-        checkCallIndirectAbi ctx.sb.argCount c.func cc = true ∧
-        CallArgsLowers ctx.krate ctx.ptrSize pc.bundle c.args cargs := by
+        ((∃ p mp, c.erase.func = .Move p ∧ PlaceLowers ctx.krate ctx.ptrSize pc.bundle p mp ∧ fnVal = .Load mp) ∨
+          (∃ co, c.erase.func = .Const co ∧ OperandLowers ctx.krate ctx.ptrSize pc.bundle (.Const co) fnVal)) ∧
+        checkCallIndirectAbi ctx.sb.argCount c.erase.func cc = true ∧
+        CallArgsLowers ctx.krate ctx.ptrSize pc.bundle c.erase.args cargs := by
     rcases hterm_disj with ⟨_, _, _, _, _, hreg_eq, _⟩ | h
-    · rcases hind with ⟨_, hm⟩ | ⟨_, hco⟩
+    · rcases hind_er with ⟨_, hm⟩ | ⟨_, hco⟩
       · rw [hreg_eq] at hm; cases hm
       · rw [hreg_eq] at hco; cases hco
     · exact h
@@ -2269,7 +2293,7 @@ theorem mkExecCallCore_4way
     {extPin : CharonExtPinHook T GF sc}
     (fr : StackFrame (BasicMem T))
     {Ω Ω_destPre Ω_preArgs Ω_args Ω_mid Ω_dest : SymState}
-    {c : MiniRust.LLBC.Call} {dest : MiniRust.LLBC.Place} {uw : MiniRust.LLBC.Block}
+    {c : MiniRust.LLBC.Reg.Call} {dest : MiniRust.LLBC.Reg.Place} {uw : MiniRust.LLBC.Reg.Block}
     {entry : CallSpecEntry Eff krate sc.ctx}
     {sp_dest : SymPlace}
     {it_dest : SymExecEnv sc.ctx → _root_.ITree.ITree (termE ⊕ₑ Eff) (SymExecEnv sc.ctx)}
@@ -2278,8 +2302,8 @@ theorem mkExecCallCore_4way
     {it_args : SymExecEnv sc.ctx →
       _root_.ITree.ITree (termE ⊕ₑ Eff) (SymExecEnv sc.ctx × rightProdType (entry.inputTys.map sc.ctx.carrier))}
     (matchAbs : CallSiteAbsMatch krate sc.opaqueAdts fd Ω_args Ω_mid entry.info argVals v_ret)
-    {rest : List MiniRust.LLBC.Statement} {post : LAstPost T GF}
-    (st : AstState T ctx ci (.Call c dest uw :: rest))
+    {rest : List _root_.MiniRust.LLBC.Statement} {post : LAstPost T GF}
+    (st : AstState T ctx ci (.Call c.erase dest.erase uw.erase :: rest))
     (hsc_ctx : sc.ctx = hvalid.ctx)
     (halign : CallLoweringAbiAlign sc ctx tbl TermPost hvalid fnEnv callees hcallees hsc_ctx)
     (hth : st.th = { stack := (ci.callers ++ [ci.caller_fr]) ++ [fr],
@@ -2303,7 +2327,7 @@ theorem mkExecCallCore_4way
     (htyEq : entry.outputTy.eqUpToRegions τ_dest = true)
     (hwrite : h_destPost.write? Ω_mid v_ret = some Ω_dest)
     (Ψ_call : SymExecEnv sc.ctx → IProp GF)
-    (hRegUnpacked : ∀ fp, c.func = .Regular fp → placePackedMinAlignAny? ctx.krate dest = none →
+    (hRegUnpacked : ∀ fp, c.func = .Regular fp → placePackedMinAlignAny? ctx.krate dest.erase = none →
       let hc := hsc_ctx.trans hcallees.hstd
       let e_std := callSpecEntryToStd hc entry
       let f_std := fun a_args =>
@@ -2314,10 +2338,10 @@ theorem mkExecCallCore_4way
         (fnName : FnName) (callee_fn : Function)
         (mArgs : List ArgumentExpr) (mmDest : PlaceExpr)
         (env_exec : SymExecEnv sc.ctx),
-        FnPtrLowers ctx.krate ctx.ptrSize pc.bundle fp callee ∧
-          checkCallRegularAbi ctx.krate fp cc = true ∧
-          CallArgsLowers ctx.krate ctx.ptrSize pc.bundle c.args cargs ∧
-          PlaceLowers ctx.krate ctx.ptrSize pc.bundle dest mDest ∧
+        FnPtrLowers ctx.krate ctx.ptrSize pc.bundle fp.erase callee ∧
+          checkCallRegularAbi ctx.krate fp.erase cc = true ∧
+          CallArgsLowers ctx.krate ctx.ptrSize pc.bundle c.erase.args cargs ∧
+          PlaceLowers ctx.krate ctx.ptrSize pc.bundle dest.erase mDest ∧
           CalleeInst T pc.bundle pc.env.prog ctx.tbl ctx.κ.monoEnv callee (some fnName) ∧
           pc.env.prog.functions.get fnName = some callee_fn ∧
           ListRel (ArgInst T pc.bundle pc.env.prog ctx.tbl ctx.κ.monoEnv) cargs mArgs ∧
@@ -2360,9 +2384,9 @@ theorem mkExecCallCore_4way
                   (∀ (ret_val : MrValue) (mDest' : PolyPlaceExpr) (callee_ret_ty' : _root_.MiniRust.Ty),
                     (aeneasSigFnSpec hvalid.env hvalid.stdCtx (hcallees.hstd ▸ hvalid.bridge)
                       sc.MSpecs TermPost e_std.info f_std binds fnEnv.opaqueSpec).Post ci.γt ret_val -∗
-                    ⌜PlaceLowers ctx.krate ctx.ptrSize pc.bundle dest mDest' ∧
+                    ⌜PlaceLowers ctx.krate ctx.ptrSize pc.bundle dest.erase mDest' ∧
                       ∃ callee' fnName' callee_fn',
-                        FnPtrLowers ctx.krate ctx.ptrSize pc.bundle fp callee' ∧
+                        FnPtrLowers ctx.krate ctx.ptrSize pc.bundle fp.erase callee' ∧
                         CalleeInst T pc.bundle pc.env.prog ctx.tbl ctx.κ.monoEnv callee' (some fnName') ∧
                         pc.env.prog.functions.get fnName' = some callee_fn' ∧
                         Function.Wf T callee_fn' pc.env.prog ∧
@@ -2381,7 +2405,7 @@ theorem mkExecCallCore_4way
                           (!tyHasSafePtr lty) = true⌝ -∗
                         ∀ st' : AstState T ctx ci rest, ⌜Thread.SameRuntime st.th st'.th⌝ -∗
                           LAstWP ctx ci TermPost ci.entryMask rest post st'))))))))
-    (hRegPacked : ∀ fp, c.func = .Regular fp → (placePackedMinAlignAny? ctx.krate dest).isSome = true →
+    (hRegPacked : ∀ fp, c.func = .Regular fp → (placePackedMinAlignAny? ctx.krate dest.erase).isSome = true →
       let hc := hsc_ctx.trans hcallees.hstd
       let e_std := callSpecEntryToStd hc entry
       let f_std := fun a_args =>
@@ -2392,14 +2416,14 @@ theorem mkExecCallCore_4way
         (retTmp : Nat) (ptyId : PolyTyId) (rty_tmp : ResolvedTy)
         (fnName : FnName) (callee_fn : Function)
         (mArgs : List ArgumentExpr) (env_exec : SymExecEnv sc.ctx),
-        FnPtrLowers ctx.krate ctx.ptrSize pc.bundle fp callee ∧
-          checkCallRegularAbi ctx.krate fp cc = true ∧
-          CallArgsLowers ctx.krate ctx.ptrSize pc.bundle c.args cargs ∧
-          PlaceLowers ctx.krate ctx.ptrSize pc.bundle dest mDest ∧
+        FnPtrLowers ctx.krate ctx.ptrSize pc.bundle fp.erase callee ∧
+          checkCallRegularAbi ctx.krate fp.erase cc = true ∧
+          CallArgsLowers ctx.krate ctx.ptrSize pc.bundle c.erase.args cargs ∧
+          PlaceLowers ctx.krate ctx.ptrSize pc.bundle dest.erase mDest ∧
           retTmp ∉ ctx.sb.locals.map (·.index) ∧
           lookupLocal? ctx.pf.locals retTmp = some ptyId ∧
-          TyLowers ctx.krate ctx.ptrSize pc.bundle dest.ty ptyId ∧
-          resolvePoly? T pc.bundle ctx.κ.monoEnv ptyId = .ok rty_tmp ∧
+          TyLowers ctx.krate ctx.ptrSize pc.bundle dest.ty.erase ptyId ∧
+          resolvePoly? T pc.bundle ctx.κ.monoEnv ptyId false = .ok rty_tmp ∧
           ctx.mfn.locals.get ⟨mkName retTmp⟩ = some rty_tmp.ty ∧
           CalleeInst T pc.bundle pc.env.prog ctx.tbl ctx.κ.monoEnv callee (some fnName) ∧
           pc.env.prog.functions.get fnName = some callee_fn ∧
@@ -2465,7 +2489,7 @@ theorem mkExecCallCore_4way
                                 ∀ st' : AstState T ctx ci rest, ⌜Thread.SameRuntime st.th st'.th⌝ -∗
                                   LAstWP ctx ci TermPost ci.entryMask rest post st')))))))))))
     (hIndUnpacked : ((∃ p, c.func = .Move p) ∨ (∃ co, c.func = .Const co)) →
-      placePackedMinAlignAny? ctx.krate dest = none →
+      placePackedMinAlignAny? ctx.krate dest.erase = none →
       ∀ (fnName : FnName) (callee_fn : Function),
         hcallees.callResolvesTo c.func fnName →
         pc.env.prog.functions.get fnName = some callee_fn →
@@ -2478,11 +2502,11 @@ theorem mkExecCallCore_4way
           (cargs : List PolyArgumentExpr) (mDest : PolyPlaceExpr)
           (mFn : ValueExpr) (mArgs : List ArgumentExpr) (mmDest : PlaceExpr)
           (env_exec : SymExecEnv sc.ctx),
-          ((∃ p mp, c.func = .Move p ∧ PlaceLowers ctx.krate ctx.ptrSize pc.bundle p mp ∧ fnVal = .Load mp) ∨
-            (∃ co, c.func = .Const co ∧ OperandLowers ctx.krate ctx.ptrSize pc.bundle (.Const co) fnVal)) ∧
-            checkCallIndirectAbi ctx.sb.argCount c.func cc = true ∧
-            CallArgsLowers ctx.krate ctx.ptrSize pc.bundle c.args cargs ∧
-            PlaceLowers ctx.krate ctx.ptrSize pc.bundle dest mDest ∧
+          ((∃ p mp, c.erase.func = .Move p ∧ PlaceLowers ctx.krate ctx.ptrSize pc.bundle p mp ∧ fnVal = .Load mp) ∨
+            (∃ co, c.erase.func = .Const co ∧ OperandLowers ctx.krate ctx.ptrSize pc.bundle (.Const co) fnVal)) ∧
+            checkCallIndirectAbi ctx.sb.argCount c.erase.func cc = true ∧
+            CallArgsLowers ctx.krate ctx.ptrSize pc.bundle c.erase.args cargs ∧
+            PlaceLowers ctx.krate ctx.ptrSize pc.bundle dest.erase mDest ∧
             ValueInst T pc.bundle pc.env.prog ctx.tbl ctx.κ.monoEnv fnVal mFn ∧
             ListRel (ArgInst T pc.bundle pc.env.prog ctx.tbl ctx.κ.monoEnv) cargs mArgs ∧
             PlaceInst T pc.bundle pc.env.prog ctx.tbl ctx.κ.monoEnv mDest mmDest →
@@ -2528,7 +2552,7 @@ theorem mkExecCallCore_4way
                         (∀ (ret_val : MrValue) (mDest' : PolyPlaceExpr) (callee_ret_ty' : _root_.MiniRust.Ty),
                           (aeneasSigFnSpec hvalid.env hvalid.stdCtx (hcallees.hstd ▸ hvalid.bridge)
                             sc.MSpecs TermPost e_std.info f_std binds fnEnv.opaqueSpec).Post ci.γt ret_val -∗
-                          ⌜PlaceLowers ctx.krate ctx.ptrSize pc.bundle dest mDest' ∧
+                          ⌜PlaceLowers ctx.krate ctx.ptrSize pc.bundle dest.erase mDest' ∧
                             Function.Wf T callee_fn pc.env.prog ∧
                             callee_fn.locals.get callee_fn.ret = some callee_ret_ty'⌝ -∗
                           live_place_pts T pc.env ret_place (.own 1) ret_val callee_ret_ty' -∗
@@ -2546,7 +2570,7 @@ theorem mkExecCallCore_4way
                               ∀ st' : AstState T ctx ci rest, ⌜Thread.SameRuntime st.th st'.th⌝ -∗
                                 LAstWP ctx ci TermPost ci.entryMask rest post st'))))))))))
     (hIndPacked : ((∃ p, c.func = .Move p) ∨ (∃ co, c.func = .Const co)) →
-      (placePackedMinAlignAny? ctx.krate dest).isSome = true →
+      (placePackedMinAlignAny? ctx.krate dest.erase).isSome = true →
       ∀ (fnName : FnName) (callee_fn : Function),
         hcallees.callResolvesTo c.func fnName →
         pc.env.prog.functions.get fnName = some callee_fn →
@@ -2559,15 +2583,15 @@ theorem mkExecCallCore_4way
           (cargs : List PolyArgumentExpr) (mDest : PolyPlaceExpr)
           (retTmp : Nat) (ptyId : PolyTyId) (rty_tmp : ResolvedTy)
           (mFn : ValueExpr) (mArgs : List ArgumentExpr) (env_exec : SymExecEnv sc.ctx),
-          ((∃ p mp, c.func = .Move p ∧ PlaceLowers ctx.krate ctx.ptrSize pc.bundle p mp ∧ fnVal = .Load mp) ∨
-            (∃ co, c.func = .Const co ∧ OperandLowers ctx.krate ctx.ptrSize pc.bundle (.Const co) fnVal)) ∧
-            checkCallIndirectAbi ctx.sb.argCount c.func cc = true ∧
-            CallArgsLowers ctx.krate ctx.ptrSize pc.bundle c.args cargs ∧
-            PlaceLowers ctx.krate ctx.ptrSize pc.bundle dest mDest ∧
+          ((∃ p mp, c.erase.func = .Move p ∧ PlaceLowers ctx.krate ctx.ptrSize pc.bundle p mp ∧ fnVal = .Load mp) ∨
+            (∃ co, c.erase.func = .Const co ∧ OperandLowers ctx.krate ctx.ptrSize pc.bundle (.Const co) fnVal)) ∧
+            checkCallIndirectAbi ctx.sb.argCount c.erase.func cc = true ∧
+            CallArgsLowers ctx.krate ctx.ptrSize pc.bundle c.erase.args cargs ∧
+            PlaceLowers ctx.krate ctx.ptrSize pc.bundle dest.erase mDest ∧
             retTmp ∉ ctx.sb.locals.map (·.index) ∧
             lookupLocal? ctx.pf.locals retTmp = some ptyId ∧
-            TyLowers ctx.krate ctx.ptrSize pc.bundle dest.ty ptyId ∧
-            resolvePoly? T pc.bundle ctx.κ.monoEnv ptyId = .ok rty_tmp ∧
+            TyLowers ctx.krate ctx.ptrSize pc.bundle dest.ty.erase ptyId ∧
+            resolvePoly? T pc.bundle ctx.κ.monoEnv ptyId false = .ok rty_tmp ∧
             ctx.mfn.locals.get ⟨mkName retTmp⟩ = some rty_tmp.ty ∧
             ValueInst T pc.bundle pc.env.prog ctx.tbl ctx.κ.monoEnv fnVal mFn ∧
             ListRel (ArgInst T pc.bundle pc.env.prog ctx.tbl ctx.κ.monoEnv) cargs mArgs →
@@ -2663,8 +2687,8 @@ theorem mkExecCallCore_4way
           Ψ_call env_call -∗
           CharonSimInvCall sc ci TermPost fr_post Ω_dest env_call extPin -∗
           LAstWP ctx ci TermPost ci.entryMask rest post st')) -∗
-    LAstWP ctx ci TermPost ci.entryMask (.Call c dest uw :: rest) post st := by
-  have hinPf : CallInPf ctx.krate ctx.ptrSize pc.bundle ctx.pf ctx.sb.argCount c dest :=
+    LAstWP ctx ci TermPost ci.entryMask (.Call c.erase dest.erase uw.erase :: rest) post st := by
+  have hinPf : CallInPf ctx.krate ctx.ptrSize pc.bundle ctx.pf ctx.sb.argCount c.erase dest.erase :=
     astState_call_inPf st
   have ⟨fop, hfunc⟩ : ∃ fop, c.func = fop := ⟨c.func, rfl⟩
   cases fop with
@@ -2674,14 +2698,14 @@ theorem mkExecCallCore_4way
       halign.regular_fn_dom c dest fp callee fnName hinPf hfunc hlow hci
     have hres := fun callee fnName hlow hci =>
       halign.regular_resolves c dest entry fp callee fnName hinPf horacle hnbox hfunc hlow hci
-    cases hpk : placePackedMinAlignAny? ctx.krate dest with
+    cases hpk : placePackedMinAlignAny? ctx.krate dest.erase with
     | none =>
       exact mkExecCallCore_regular_unpacked sc ctx ci TermPost tbl fnEnv hvalid callees hcallees
         fr matchAbs st hsc_ctx hth hpk fp hfunc hdir hdom hres hexpr hbounds hresPre hbox
         hnotInShrPre hread hnoLB htyDest hdeinit hargs hresPost hnotInShrPost htyEq hwrite Ψ_call
         (hRegUnpacked fp hfunc hpk)
     | some _ =>
-      have hpk_t : (placePackedMinAlignAny? ctx.krate dest).isSome = true := by simp [hpk]
+      have hpk_t : (placePackedMinAlignAny? ctx.krate dest.erase).isSome = true := by simp [hpk]
       exact mkExecCallCore_regular_packed sc ctx ci TermPost tbl fnEnv hvalid callees hcallees
         fr matchAbs st hsc_ctx hpk_t fp hfunc hdir hdom hres Ψ_call
         (hRegPacked fp hfunc hpk_t)
@@ -2689,13 +2713,13 @@ theorem mkExecCallCore_4way
     have hind : (∃ p, c.func = .Move p) ∨ (∃ co, c.func = .Const co) := Or.inl ⟨p, hfunc⟩
     obtain ⟨fnName, callee_fn, _, hres_fn, hfn_get, _, _, _⟩ :=
       halign.indirect_align c dest entry Ω_preArgs hinPf horacle hnbox hind
-    cases hpk : placePackedMinAlignAny? ctx.krate dest with
+    cases hpk : placePackedMinAlignAny? ctx.krate dest.erase with
     | none =>
       exact mkExecCallCore_indirect_unpacked sc ctx ci TermPost tbl fnEnv hvalid callees hcallees
         fr matchAbs st hsc_ctx hpk hind fnName callee_fn hres_fn hfn_get Ψ_call
         (hIndUnpacked hind hpk fnName callee_fn hres_fn hfn_get)
     | some _ =>
-      have hpk_t : (placePackedMinAlignAny? ctx.krate dest).isSome = true := by simp [hpk]
+      have hpk_t : (placePackedMinAlignAny? ctx.krate dest.erase).isSome = true := by simp [hpk]
       exact mkExecCallCore_indirect_packed sc ctx ci TermPost tbl fnEnv hvalid callees hcallees
         fr matchAbs st hsc_ctx hpk_t hind fnName callee_fn hres_fn hfn_get Ψ_call
         (hIndPacked hind hpk_t fnName callee_fn hres_fn hfn_get)
@@ -2703,13 +2727,13 @@ theorem mkExecCallCore_4way
     have hind : (∃ p, c.func = .Move p) ∨ (∃ co, c.func = .Const co) := Or.inr ⟨co, hfunc⟩
     obtain ⟨fnName, callee_fn, _, hres_fn, hfn_get, _, _, _⟩ :=
       halign.indirect_align c dest entry Ω_preArgs hinPf horacle hnbox hind
-    cases hpk : placePackedMinAlignAny? ctx.krate dest with
+    cases hpk : placePackedMinAlignAny? ctx.krate dest.erase with
     | none =>
       exact mkExecCallCore_indirect_unpacked sc ctx ci TermPost tbl fnEnv hvalid callees hcallees
         fr matchAbs st hsc_ctx hpk hind fnName callee_fn hres_fn hfn_get Ψ_call
         (hIndUnpacked hind hpk fnName callee_fn hres_fn hfn_get)
     | some _ =>
-      have hpk_t : (placePackedMinAlignAny? ctx.krate dest).isSome = true := by simp [hpk]
+      have hpk_t : (placePackedMinAlignAny? ctx.krate dest.erase).isSome = true := by simp [hpk]
       exact mkExecCallCore_indirect_packed sc ctx ci TermPost tbl fnEnv hvalid callees hcallees
         fr matchAbs st hsc_ctx hpk_t hind fnName callee_fn hres_fn hfn_get Ψ_call
         (hIndPacked hind hpk_t fnName callee_fn hres_fn hfn_get)

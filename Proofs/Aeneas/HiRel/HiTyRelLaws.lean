@@ -1181,11 +1181,11 @@ open _root_.Aeneas.Std
 
 /-- Convert `MiniRust.LLBC.UIntTy` to `MiniRust.IntType` under `[Target T]`. -/
 @[reducible] def UIntTy.toMiniIntType (T : Type) [Target T] (uty : MiniRust.LLBC.UIntTy) : IntType :=
-  (MiniRust.LLBC.IntegerTy.Unsigned uty).toMini (Target.ptrSize T).bytesNat
+  { signed := .Unsigned, size := ⟨(MiniRust.LLBC.IntegerTy.Unsigned uty).byteSize (Target.ptrSize T).bytesNat⟩ }
 
 /-- Convert `MiniRust.LLBC.IntTy` to `MiniRust.IntType` under `[Target T]`. -/
 @[reducible] def IntTy.toMiniIntType (T : Type) [Target T] (ity : MiniRust.LLBC.IntTy) : IntType :=
-  (MiniRust.LLBC.IntegerTy.Signed ity).toMini (Target.ptrSize T).bytesNat
+  { signed := .Signed, size := ⟨(MiniRust.LLBC.IntegerTy.Signed ity).byteSize (Target.ptrSize T).bytesNat⟩ }
 
 theorem UIntTy.toMiniIntType_numBits (T : Type) [Target T] (uty : MiniRust.LLBC.UIntTy) :
     _root_.Aeneas.Std.UIntTy.numBits ((Target.ptrSize T).bytesNat * 8) uty =

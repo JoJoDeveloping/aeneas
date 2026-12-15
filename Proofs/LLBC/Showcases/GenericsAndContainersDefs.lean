@@ -482,7 +482,6 @@ theorem containersProgBundle_oracleValid :
     OracleValid X86_64 containersMonoProg containersProgBundle :=
   MiniRust.Poly.checkBundleOracleFuel_sound X86_64 containersMonoProg containersProgBundle 128 (by
     unfold MiniRust.Poly.checkBundleOracleFuel
-    dsimp only
     rw [Bool.and_eq_true]
     exact ⟨by gc_kernel_cbv, by gc_kernel_cbv⟩)
 
@@ -768,8 +767,7 @@ private theorem gcCheckOracleDeclExactBool_sound {T : Type} [Target T] {prog : P
     rcases he with ⟨⟨hlenT, hlenC⟩, hpo⟩
     refine ⟨beq_iff_eq.mp hlenT, beq_iff_eq.mp hlenC, ?_⟩
     intro hpoFalse entryEnv henv
-    rw [hpoFalse] at hpo
-    dsimp only at hpo
+    simp only [hpoFalse, Bool.false_eq_true, ↓reduceIte] at hpo
     rw [henv] at hpo
     dsimp only at hpo
     rw [Bool.and_eq_true, List.all_eq_true] at hpo
@@ -1833,7 +1831,7 @@ def ovRawInt (iop : IntBinOpWithOverflow) (l r : Int) : Int :=
 
 private theorem gc_u64_withOverflow : gcU64Int.withOverflow X86_64 = .ret gcTupleU64BoolTy := by
   have h : gcU64Int.withOverflow? X86_64 = some gcTupleU64BoolTy := rfl
-  simp [IntType.withOverflow, h, Option.unwrapM, pure, ITree.pure]
+  simp only [IntType.withOverflow, h, Option.unwrapM]; rfl
 
 private theorem lval_binOp_intWithOverflow_ov {hlc : HasLC} {GF : BundledGFunctors}
     [InvGS_gen hlc GF] [BasicMemGS X86_64 GF] [OutputGS GF] [ThreadStatusGS GF] [ParLockGS GF]

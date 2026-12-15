@@ -9,22 +9,18 @@
   `apply_id_twice`, and `swap_pair_poly`, plus `core::mem::swap` callers) with `0` `sorry`,
   `0` `bv_decide`, and `0` `native_decide`.
 -/
-import Proofs.Aeneas.Showcases.ShowcaseCertHelpers
+import Proofs.Aeneas.Showcases.ShowcaseCertHelpersCore
 
 set_option autoImplicit false
 set_option relaxedAutoImplicit false
 set_option compiler.extract_closed false
 
-local stepindex Nat
-
 namespace Aeneas.Showcases.GenericBorrowMatrix
 
-open _root_.Iris _root_.Iris.Std _root_.Iris.Algebra _root_.Iris.BI
 open _root_.Specr _root_.MiniRust _root_.MiniRust.Poly _root_.MiniRust.Iris _root_.MiniRust.LLBC
-open _root_.LLBC _root_.LLBC.Poly _root_.LLBC.IrisExt
-open _root_.Aeneas.IrisWP _root_.Aeneas.Showcases
+open _root_.LLBC _root_.LLBC.Poly _root_.Aeneas.Showcases
 
-import_llbc (allowHarnessIntrinsics := true) (quietWarnings := true)
+import_llbc (allowHarnessIntrinsics := true) (compile := false) (quietWarnings := true)
   "Proofs/Aeneas/Showcases/rust_generic_matrix/generic_matrix.llbc" as generic_matrix
 
 /-- Retains the exact non-`pointeeOnly` ADTs used by `generic_matrix.rs` (`TD[0]: ()` and
@@ -32,7 +28,7 @@ import_llbc (allowHarnessIntrinsics := true) (quietWarnings := true)
 def isGmAllowedNomKey : Nat → NominalTyKey → Bool
   | 0, _ => false
   | _ + 1, .bool => true
-  | _ + 1, .int it => it.size.raw == 8
+  | _ + 1, .int it _ => it.size.raw == 8
   | fuel + 1, .ref _ inner => isGmAllowedNomKey fuel inner
   | fuel + 1, .adt d ts [] =>
     Bool.or (d == 0 && ts.isEmpty) (d == 1 && ts.all (isGmAllowedNomKey fuel))
@@ -40,8 +36,7 @@ def isGmAllowedNomKey : Nat → NominalTyKey → Bool
 
 def isGenericMatrixProgOracleEntry (e : OracleEntry) : Bool :=
   !e.pointeeOnly && Bool.or (e.declId == 0) (e.declId == 1) &&
-  (e.typeArgNominalKeys.length == e.typeArgs.length) &&
-  e.typeArgNominalKeys.all (isGmAllowedNomKey 5)
+  e.typeArgKeys.all (isGmAllowedNomKey 5)
 
 section SmallWitnessElab
 open Lean Elab Command Meta
@@ -157,7 +152,6 @@ elab stx:"define_gm_small_witnesses" : command => do
   let bArgs := bVal.getAppArgs
   let oListExpr := bArgs[7]!.getArg! 0
   let oTy := mkConst ``MiniRust.Poly.OracleEntry
-  let nilTr := mkApp (mkConst ``List.nil [Level.zero]) (mkConst ``MiniRust.Poly.TraitRefId)
   let predConst := mkConst (ns ++ `isGenericMatrixProgOracleEntry)
   let mut keptOracle : Array Expr := #[]
   for e in gmCollectListElems oListExpr do
@@ -166,18 +160,13 @@ elab stx:"define_gm_small_witnesses" : command => do
       | .ok w => return w.isConstOf ``Bool.true
       | .error _ => return false
     if keep then
-      let eArgs := e.getAppArgs
-      let e' :=
-        if !eArgs[13]!.isAppOfArity ``List.nil 1 then
-          mkAppN e.getAppFn (eArgs.set! 12 nilTr)
-        else e
-      keptOracle := keptOracle.push e'
+      keptOracle := keptOracle.push e
   let progOracleName := ns ++ `genericMatrixProgOracle
   let progOracleExpr := mkApp (mkConst ``MiniRust.Poly.LayoutOracle.mk)
     (gmMkBalancedList oTy keptOracle 0 keptOracle.size)
   gmAddSmallDecl stx progOracleName (mkConst ``MiniRust.Poly.LayoutOracle) progOracleExpr
 
-  let (poly4, mono5, tr6, adt8, trt9, impl10, gl11, vt12, fn13, sk14, rc17, hasRc, po19, noop20) ← liftTermElabM do
+  let (poly4, mono5, tr6, adt8, trt9, impl10, gl11, vt12, fn13, sk14, noop17) ← liftTermElabM do
     let poly4 ← gmSliceArrayExpr bArgs[4]! 1800
     let mono5 ← gmSliceArrayExpr bArgs[5]! 0
     let tr6 ← gmSliceArrayExpr bArgs[6]! 1600
@@ -188,21 +177,14 @@ elab stx:"define_gm_small_witnesses" : command => do
     let vt12 ← gmSliceArrayExpr bArgs[12]! 0
     let fn13 ← gmSliceArrayExpr bArgs[13]! 16
     let sk14 ← gmSliceArrayExpr bArgs[14]! 0
-    let envNow ← getEnv
-    let rcRaw := mkApp2 (mkConst ``MiniRust.Poly.computeReprCEnumClosure) poly4 adt8
-    let rc17 ← gmKernelNormCtorTree envNow 128 rcRaw
-    let hasRcB ← match Lean.Kernel.whnf envNow {} (mkApp (mkConst ``Bool.not) (mkApp2 (mkConst ``Array.isEmpty [Level.zero]) (mkConst ``Nat) rc17)) with
-      | .ok w => pure (w.isConstOf ``Bool.true)
-      | .error _ => pure false
-    let po19 ← gmSliceArrayExpr bArgs[19]! 0
-    let (noop20, _) ← gmFilterNatArrayLt bArgs[20]! 16
-    return (poly4, mono5, tr6, adt8, trt9, impl10, gl11, vt12, fn13, sk14, rc17, hasRcB, po19, noop20)
+    let (noop17, _) ← gmFilterNatArrayLt bArgs[17]! 16
+    return (poly4, mono5, tr6, adt8, trt9, impl10, gl11, vt12, fn13, sk14, noop17)
+  let nilOracle := mkApp (mkConst ``List.nil [Level.zero]) oTy
   let mut newBArgs := bArgs
   newBArgs := newBArgs.set! 4 poly4 |>.set! 5 mono5 |>.set! 6 tr6
     |>.set! 7 (mkConst progOracleName) |>.set! 8 adt8 |>.set! 9 trt9 |>.set! 10 impl10
     |>.set! 11 gl11 |>.set! 12 vt12 |>.set! 13 fn13 |>.set! 14 sk14
-    |>.set! 16 (mkConst (if hasRc then ``true else ``false)) |>.set! 17 rc17
-    |>.set! 18 (mkConst ``false) |>.set! 19 po19 |>.set! 20 noop20
+    |>.set! 16 (mkConst ``false) |>.set! 17 noop17 |>.set! 18 nilOracle
   let progBundleExpr := mkAppN bVal.getAppFn newBArgs
   gmAddSmallDecl stx (ns ++ `genericMatrixProgBundle) (mkConst ``MiniRust.Poly.PolyBundle) progBundleExpr
 
@@ -300,27 +282,12 @@ theorem generic_matrixMonoProg_initOk : generic_matrixMonoProg.InitOk X86_64 = t
     MiniRust.Poly.checkProgramWfFuel_sound X86_64 generic_matrixMonoProg 128 (by decide +kernel)]
   decide +kernel
 
-theorem genericMatrixProgBundle_withFreshClosures_eq :
-    genericMatrixProgBundle.withFreshClosures = genericMatrixProgBundle := by
-  have hpo : computePointeeOnlyClosure genericMatrixProgBundle.polyTypes genericMatrixProgBundle.adts
-      genericMatrixProgBundle.oracle = genericMatrixProgBundle.pointeeOnlyClosure := by decide +kernel
-  have hrc : computeReprCEnumClosure genericMatrixProgBundle.polyTypes genericMatrixProgBundle.adts =
-      genericMatrixProgBundle.reprCEnumClosure := by decide +kernel
-  have hpoB : (!genericMatrixProgBundle.pointeeOnlyClosure.isEmpty) =
-      genericMatrixProgBundle.hasPointeeOnly := by decide +kernel
-  have hrcB : (!genericMatrixProgBundle.reprCEnumClosure.isEmpty) =
-      genericMatrixProgBundle.hasReprCEnum := by decide +kernel
-  unfold PolyBundle.withFreshClosures
-  dsimp only
-  rw [hpo, hrc, hpoB, hrcB]
-
 set_option Elab.async false in
 theorem genericMatrixProgBundle_oracleValid :
     OracleValid X86_64 generic_matrixMonoProg genericMatrixProgBundle :=
   MiniRust.Poly.checkBundleOracleFuel_sound X86_64 generic_matrixMonoProg genericMatrixProgBundle 128 (by
     unfold MiniRust.Poly.checkBundleOracleFuel
-    dsimp only
-    rw [genericMatrixProgBundle_withFreshClosures_eq, Bool.and_eq_true]
+    rw [Bool.and_eq_true]
     exact ⟨by aeneas_kernel_cbv, by aeneas_kernel_cbv⟩)
 
 theorem genericMatrixProgBundle_polyTysWf :
@@ -336,12 +303,12 @@ private theorem genericMatrixProgBundle_allPolyAdtClauses :
 
 set_option Elab.async false in
 private theorem genericMatrixProgBundle_oracleEntriesExact :
-    checkOracleEntriesExactBool generic_matrixMonoProg genericMatrixProgBundle = true := by
+    checkOracleEntriesExactBool X86_64 generic_matrixMonoProg genericMatrixProgBundle = true := by
   aeneas_kernel_cbv
 
 theorem genericMatrixProgBundle_oracleExact :
     ∀ declId, OracleDeclExactNonLegacy X86_64 generic_matrixMonoProg genericMatrixProgBundle declId :=
-  checkBundleOracleExactBool_sound genericMatrixProgBundle_withFreshClosures_eq
+  checkBundleOracleExactBool_sound
     genericMatrixProgBundle_allPolyAdtClauses genericMatrixProgBundle_oracleEntriesExact
 
 noncomputable def mkGenericMatrixProgCtx (env : GlobalEnv (BasicMem X86_64))
@@ -631,28 +598,6 @@ private theorem gmTraitRefEq_eq :
       simp only [gmTraitRefEq, Bool.and_eq_true, beq_iff_eq] at h
       rw [h.1.1, strictListEq_eq gmAssocPairEq_eq h.1.2, h.2]
 
-private def gmParentWitEq : Nat → TraitParentWitness → TraitParentWitness → Bool
-  | 0, _, _ => false
-  | _ + 1, .empty, .empty => true
-  | fuel + 1, .mk bp1 ia1, .mk bp2 ia2 =>
-    strictListEq (fun p1 p2 => gmTraitRefEq 8 p1.1 p2.1 && gmParentWitEq fuel p1.2 p2.2) bp1 bp2 &&
-    strictListEq (gmParentWitEq fuel) ia1 ia2
-  | _, _, _ => false
-
-private theorem gmParentWitEq_eq :
-    ∀ (fuel : Nat) (a b : TraitParentWitness), gmParentWitEq fuel a b = true → a = b
-  | 0, _, _, h => by cases h
-  | fuel + 1, a, b, h => by
-    cases a <;> cases b <;> try (cases h; done)
-    case empty.empty => rfl
-    case mk.mk =>
-      simp only [gmParentWitEq, Bool.and_eq_true] at h
-      rw [strictListEq_eq (fun p1 p2 hp => by
-            rcases p1 with ⟨r1, w1⟩; rcases p2 with ⟨r2, w2⟩
-            simp only [Bool.and_eq_true] at hp
-            rw [gmTraitRefEq_eq 8 _ _ hp.1, gmParentWitEq_eq fuel _ _ hp.2]) h.1,
-          strictListEq_eq (gmParentWitEq_eq fuel) h.2]
-
 private def gmOptTraitRefEq : Option ResolvedTraitRef → Option ResolvedTraitRef → Bool
   | none, none => true
   | some a, some b => gmTraitRefEq 8 a b
@@ -668,19 +613,17 @@ def gmMonoEnvEq (a b : MonoEnv) : Bool :=
   strictListEq strictResolvedTyEq a.tyArgs b.tyArgs &&
   a.constArgs == b.constArgs &&
   strictListEq (gmTraitRefEq 8) a.traitArgs b.traitArgs &&
-  gmOptTraitRefEq a.selfTraitRef? b.selfTraitRef? &&
-  strictListEq (gmParentWitEq 8) a.traitArgParents b.traitArgParents
+  gmOptTraitRefEq a.selfTraitRef? b.selfTraitRef?
 
 theorem gmMonoEnvEq_eq {a b : MonoEnv} (h : gmMonoEnvEq a b = true) : a = b := by
-  rcases a with ⟨tys₁, cs₁, trs₁, self₁, par₁⟩
-  rcases b with ⟨tys₂, cs₂, trs₂, self₂, par₂⟩
+  rcases a with ⟨tys₁, cs₁, trs₁, self₁⟩
+  rcases b with ⟨tys₂, cs₂, trs₂, self₂⟩
   unfold gmMonoEnvEq at h
   simp only [Bool.and_eq_true, beq_iff_eq] at h
-  rcases h with ⟨⟨⟨⟨htys, hcs⟩, htrs⟩, hself⟩, hpar⟩
+  rcases h with ⟨⟨⟨htys, hcs⟩, htrs⟩, hself⟩
   rw [strictListEq_eq strictResolvedTyEq_eq htys, hcs,
       strictListEq_eq (gmTraitRefEq_eq 8) htrs,
-      gmOptTraitRefEq_eq _ _ hself,
-      strictListEq_eq (gmParentWitEq_eq 8) hpar]
+      gmOptTraitRefEq_eq _ _ hself]
 
 -- Normalized concrete `MonoKey`s for polymorphic user functions `FD[0..2]` and `FD[10]` (`core::mem::swap`)
 define_gm_all_mono_keys
@@ -716,10 +659,10 @@ def genericMatrixTbl : MonoTables where
   fnOfKey := genericMatrixFnOfKey
   vtOfKey := fun _ => none
   synthVtOf := fun _ _ => none
-  builtinVtOf := fun _ _ _ => none
+  builtinVtOf := fun _ _ _ _ => none
   dropShim := fun _ _ _ => none
   vtableMethodShim := fun _ _ _ _ _ => none
-  dynTrampoline := fun _ _ _ _ _ _ => none
+  dynTrampoline := fun _ => none
   superGetter := fun _ _ => none
   staticGetter := fun _ _ => none
   builtinCopyClone := fun _ _ => none
@@ -764,7 +707,7 @@ private theorem get_fd8 : genericMatrixProgCrate.funDecls[8]? = some (some mainF
 prove_gm_all_lowered_and_inst
 
 def genericMatrixCerts :
-    CrateLoweringAndMonoCerts X86_64 genericMatrixProgCrate genericMatrixProgBundle
+    CrateLoweringAndMonoCertsErased X86_64 genericMatrixProgCrate genericMatrixProgBundle
       generic_matrixMonoProg genericMatrixSafeFunIds where
   oracleValid := genericMatrixProgBundle_oracleValid
   polyTysWf := genericMatrixProgBundle_polyTysWf

@@ -92,8 +92,13 @@ theorem ers_resolvePolyTy_rawPtr_mk {bundle : PolyBundle} {monoEnv : MonoEnv}
     | ok mk =>
       rw [hmk] at hr0
       dsimp only at hr0
-      have hty0 : r0.ty = .Ptr (.Raw mk) :=
-        ers_scalarResolved_bind_ty_eq T (.Ptr (.Raw mk)) true hr0
+      obtain ⟨r_sc, hr_sc, hr_tail⟩ := ers_except_bind_ok hr0
+      obtain ⟨pKey, _, hr_ret⟩ := ers_except_bind_ok hr_tail
+      simp only [Pure.pure, Except.pure, Except.ok.injEq] at hr_ret
+      have hty_sc : r_sc.ty = .Ptr (.Raw mk) :=
+        ers_scalarResolved_bind_ty_eq T (.Ptr (.Raw mk)) true
+          (f := id) (by simpa [Bind.bind, Except.bind, Pure.pure, Except.pure] using hr_sc)
+      have hty0 : r0.ty = .Ptr (.Raw mk) := by rw [← hr_ret]; exact hty_sc
       rw [hty0] at hr
       cases hr
       exact ⟨mk, rfl⟩
@@ -979,7 +984,7 @@ private theorem ers_unsizeArray_common_sound
         ⊤ ci.entryMask ci.entryMask th mmRval Φ := by
   intro h1 h2
   obtain ⟨tgtPty, usizeId, pt, mOp, mLen, mt, rfl, hty_tgt, hop_l, hres_pt, hmk_pt, hcan_len, ⟨_ps_us, husize⟩, hmLen⟩ :=
-    hrwf.unsizeArray_lowers_inv hop hrvWf hdestTy hrv
+    hrwf.unsizeArray_lowers_inv hop hrvWf hdestTy hrv hvi
   have hconst_len : ∀ (mRight : ValueExpr),
       ValueInst T pc.bundle pc.env.prog ctx.tbl ctx.κ.monoEnv (.Constant mLen usizeId) mRight →
       ⊢@{IProp GF}

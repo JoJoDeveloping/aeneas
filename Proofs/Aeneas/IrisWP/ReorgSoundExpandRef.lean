@@ -1535,7 +1535,11 @@ structure ExpandRefB3aHooks {T : Type} [Target T] (GF : BundledGFunctors) {hlc :
       (_hExtPin : ∀ L' S' slotRes' U' edges' ectx' F_abs' shrReqs' extRet',
         (∀ ℓ₀, ℓ₀ ≠ ℓ → L' ℓ₀ = wit.L ℓ₀) →
         (∀ ℓ_s, ℓ_s ≠ L' ℓ →
-          (t.insideLoanShr = false ∨ wit.S.ownsSnapFn ℓ_s = true ∨ ∀ ℓ_e, Ω.containsLoanShr ℓ_e = true → wit.L ℓ_e ≠ ℓ_s) →
+          (t.insideLoanShr = false ∨ wit.S.ownsSnapFn ℓ_s = true ∨
+            (∀ ℓ_e, Ω.containsLoanShr ℓ_e = true → wit.L ℓ_e ≠ ℓ_s) ∨
+            (∃ B ∈ Ω.abs, B.canEnd = false ∧ ∃ ℓ_b ty, .borrowShr ℓ_b ty ∈ B.entries ∧ wit.L ℓ_b = ℓ_s) ∨
+            (∃ A ∈ Ω.abs, A.canEnd = false ∧ ∃ ℓ_now sn, .loanShr ℓ_now sn ∈ A.entries ∧ wit.L ℓ_now = ℓ_s) ∨
+            (∃ r ∈ wit.extShrRetired, r.2.1 = ℓ_s)) →
           S'.get? ℓ_s = wit.S.get? ℓ_s) →
         wit.S.get? (L' ℓ) = none →
         (∀ ℓ₀, slotRes' (.loan ℓ₀) = wit.slotRes (.loan ℓ₀)) →
@@ -1816,7 +1820,11 @@ theorem ReorgOneWithEnv_expandSymRefShr_sound_ext
     (hExtPin : ∀ L S slotRes U edges ectx F_abs shrReqs extRet L' S' slotRes' U' edges' ectx' F_abs' shrReqs' extRet',
       (∀ ℓ₀, ℓ₀ ≠ ℓ → L' ℓ₀ = L ℓ₀) →
       (∀ ℓ_s, ℓ_s ≠ L' ℓ →
-        (t.insideLoanShr = false ∨ S.ownsSnapFn ℓ_s = true ∨ ∀ ℓ_e, Ω.containsLoanShr ℓ_e = true → L ℓ_e ≠ ℓ_s) →
+        (t.insideLoanShr = false ∨ S.ownsSnapFn ℓ_s = true ∨
+          (∀ ℓ_e, Ω.containsLoanShr ℓ_e = true → L ℓ_e ≠ ℓ_s) ∨
+          (∃ B ∈ Ω.abs, B.canEnd = false ∧ ∃ ℓ_b ty, .borrowShr ℓ_b ty ∈ B.entries ∧ L ℓ_b = ℓ_s) ∨
+          (∃ A ∈ Ω.abs, A.canEnd = false ∧ ∃ ℓ_now sn, .loanShr ℓ_now sn ∈ A.entries ∧ L ℓ_now = ℓ_s) ∨
+          (∃ r ∈ extRet, r.2.1 = ℓ_s)) →
         S'.get? ℓ_s = S.get? ℓ_s) →
       S.get? (L' ℓ) = none →
       (∀ ℓ₀, slotRes' (.loan ℓ₀) = slotRes (.loan ℓ₀)) →
@@ -1990,9 +1998,14 @@ theorem ReorgOneWithEnv_expandSymRef_sound_ext
     (hExtPin : StateWF krate sc.opaqueAdts sc.ext Ω →
       ∀ L S slotRes U edges ectx F_abs shrReqs extRet L' S' slotRes' U' edges' ectx' F_abs' shrReqs' extRet',
       (∀ ℓ₀, Ω.containsLoan ℓ₀ → L' ℓ₀ = L ℓ₀) →
-      (∀ ℓ_s, (S.get? ℓ_s).isSome = true →
-        (S.ownsSnapFn ℓ_s = true ∨ ∀ ℓ_e, Ω.containsLoanShr ℓ_e = true → L ℓ_e ≠ ℓ_s) →
-        S'.get? ℓ_s = S.get? ℓ_s) →
+      (((match Ω'.abs.reverse with | A :: _ => !A.entries.any AbsProjEntry.isLoanShr | [] => false) = true → S' = S) ∧
+        ∀ ℓ_s, (S.get? ℓ_s).isSome = true →
+          (S.ownsSnapFn ℓ_s = true ∨
+            (∀ ℓ_e, Ω.containsLoanShr ℓ_e = true → L ℓ_e ≠ ℓ_s) ∨
+            (∃ B ∈ Ω.abs, B.canEnd = false ∧ ∃ ℓ_b ty, .borrowShr ℓ_b ty ∈ B.entries ∧ L ℓ_b = ℓ_s) ∨
+            (∃ A ∈ Ω.abs, A.canEnd = false ∧ ∃ ℓ_now sn, .loanShr ℓ_now sn ∈ A.entries ∧ L ℓ_now = ℓ_s) ∨
+            (∃ r ∈ extRet, r.2.1 = ℓ_s)) →
+          S'.get? ℓ_s = S.get? ℓ_s) →
       (∀ ℓ₀, slotRes' (.loan ℓ₀) = slotRes (.loan ℓ₀)) →
       (∀ (p : SymId × RegionVar), (∃ B ∈ Ω.abs, B.canEnd = false ∧ (.proj p.1 p.2) ∈ (absInKeys B ++ absOutKeys B).map Prod.fst) →
         slotRes' (.proj p.1 p.2) = slotRes (.proj p.1 p.2)) →
@@ -2022,7 +2035,7 @@ theorem ReorgOneWithEnv_expandSymRef_sound_ext
         L' S' sr' U' ed' ec' Fa' sh' er' hL hS hsr_l hsr_p hsr_b hU hed hec_er hec_c hFa hsh her =>
       hExtPin' L S sr U ed ec Fa sh er L' S' sr' U' ed' ec' Fa' sh' er'
         (fun ℓ₀ hc => hL ℓ₀ (fun heq => h6 (heq ▸ hc)))
-        (fun ℓ_s _ _ => congrFun (congrArg ShrLoanPin.get? hS) ℓ_s)
+        ⟨fun _ => hS, fun ℓ_s _ _ => congrFun (congrArg ShrLoanPin.get? hS) ℓ_s⟩
         hsr_l
         (fun p ⟨B, hB, hc, hp⟩ =>
           if h1p : p.1 = σ then
@@ -2072,9 +2085,10 @@ theorem ReorgOneWithEnv_expandSymRef_sound_ext
         L' S' sr' U' ed' ec' Fa' sh' er' hL hS_ne hS_n hsr_l hsr_p hU hed hec_er hec_c hFa hsh her =>
       hExtPin' L S sr U ed ec Fa sh er L' S' sr' U' ed' ec' Fa' sh' er'
         (fun ℓ₀ hc => hL ℓ₀ (fun heq => h7 (heq ▸ hc)))
-        (fun ℓ_s hs hor =>
+        ⟨fun h => by simp [SymState.pushAbs, expandRefShrAbs, AbsProjEntry.isLoanShr] at h,
+         fun ℓ_s hs hor =>
           if hls : ℓ_s = L' ℓ then by rw [hls, hS_n] at hs; cases hs
-          else hS_ne ℓ_s hls (Or.inr hor))
+          else hS_ne ℓ_s hls (Or.inr hor)⟩
         hsr_l
         (fun p _ => hsr_p p.1 p.2)
         (fun _ hu => hU ▸ hu) hed hec_er hec_c

@@ -25,7 +25,14 @@ namespace Aeneas.IrisWP
 
 open _root_.Iris _root_.Iris.Std _root_.Iris.Algebra _root_.Iris.BI _root_.Iris.ProofMode
 open _root_.IrisITree
-open _root_.Specr _root_.MiniRust _root_.MiniRust.Poly _root_.MiniRust.Iris _root_.MiniRust.LLBC
+open _root_.Specr _root_.MiniRust _root_.MiniRust.Iris
+open _root_.MiniRust.Poly hiding CalleeInst ConstInst PlaceInstCore ValueListInst ValueInst PlaceInst ArgInst StmtInst StmtListInst TermInst BlockInst StandardFunInst FunInst GlobalInst
+open _root_.MiniRust.LLBC (TypeDeclId FunDeclId GlobalDeclId TraitDeclId TraitImplId VariantId
+  FieldId LocalId BbId TypeVarId ConstVarId TraitClauseId AssocTypeId AssocConstId MethodId IntTy
+  UIntTy IntegerTy IntegerValue ScalarTy TargetInfo RefKind BuiltinTy DbVar OverflowMode BinOp
+  BorrowKind BuiltinFunId NullOp DropKind ItemMeta MarkerTraits GlobalReloc RawDiscriminator
+  RawReprOptions RuntimeChecks)
+open _root_.MiniRust.LLBC.Reg (Crate FunDecl)
 open _root_.LLBC _root_.LLBC.Poly _root_.LLBC.IrisExt _root_.LLBC.Showcases
 open _root_.Aeneas.HiRel _root_.Aeneas.Stdlib _root_.Aeneas.Sym _root_.Aeneas.ITree
 
@@ -212,9 +219,10 @@ theorem ers_inst_scalar_hi_of_rel
     · exact (sc.bridge.rel_bool hres a_out b).mpr rfl
     · iintro _; imodintro; rfl
     · intro t_app rty hcomp hres_t
-      obtain ⟨r_h, hown, hna, _, hconc⟩ := hwf.exprWf.compat_hiSem_eq hcomp hres
-      rw [hres_t] at r_h; cases r_h
-      refine ⟨?_, rfl⟩
+      obtain ⟨⟨rty_h, hr_h, hty_h, _⟩, hpreds_fn⟩ := hwf.exprWf.compat_hiSem_eq hcomp hres
+      obtain ⟨hown, _, hna, hconc⟩ := hpreds_fn rfl
+      rw [hres_t] at hr_h; cases hr_h
+      refine ⟨?_, hty_h⟩
       iintro _
       rw [hconc, hna]
       isplitr
@@ -230,9 +238,10 @@ theorem ers_inst_scalar_hi_of_rel
     · exact (sc.bridge.rel_char hres a_out ch).mpr rfl
     · iintro _; imodintro; exact ⟨ch, rfl, rfl⟩
     · intro t_app rty hcomp hres_t
-      obtain ⟨r_h, hown, hna, _, hconc⟩ := hwf.exprWf.compat_hiSem_eq hcomp hres
-      rw [hres_t] at r_h; cases r_h
-      refine ⟨?_, rfl⟩
+      obtain ⟨⟨rty_h, hr_h, hty_h, _⟩, hpreds_fn⟩ := hwf.exprWf.compat_hiSem_eq hcomp hres
+      obtain ⟨hown, _, hna, hconc⟩ := hpreds_fn rfl
+      rw [hres_t] at hr_h; cases hr_h
+      refine ⟨?_, hty_h⟩
       iintro _
       rw [hconc, hna]
       isplitr
@@ -259,9 +268,10 @@ theorem ers_inst_scalar_hi_of_rel
       · exact (sc.bridge.rel_uint uty al hsz hal hres a_out u64).mpr (by simp [u64])
       · iintro _; imodintro; exact ⟨rfl, by simp [u64]⟩
       · intro t_app rty hcomp hres_t
-        obtain ⟨r_h, hown, hna, _, hconc⟩ := hwf.exprWf.compat_hiSem_eq hcomp hres
-        rw [hres_t] at r_h; cases r_h
-        refine ⟨?_, by simp [UIntTy.toMiniIntType, ers_uIntTy_toMiniIntType_eq h8 uty]⟩
+        obtain ⟨⟨rty_h, hr_h, hty_h, _⟩, hpreds_fn⟩ := hwf.exprWf.compat_hiSem_eq hcomp hres
+        obtain ⟨hown, _, hna, hconc⟩ := hpreds_fn rfl
+        rw [hres_t] at hr_h; cases hr_h
+        refine ⟨?_, by rw [hty_h]; simp [uScalarHiTyRel, mkPrimHiTyRelOfSpec, uScalarHiSpec, UIntTy.toMiniIntType, ers_uIntTy_toMiniIntType_eq h8 uty]⟩
         iintro _
         rw [hconc, hna]
         isplitr
@@ -286,9 +296,10 @@ theorem ers_inst_scalar_hi_of_rel
       · exact (sc.bridge.rel_sint ity al hsz hal hres a_out i64).mpr (by simp [i64])
       · iintro _; imodintro; exact ⟨rfl, by simp [i64]⟩
       · intro t_app rty hcomp hres_t
-        obtain ⟨r_h, hown, hna, _, hconc⟩ := hwf.exprWf.compat_hiSem_eq hcomp hres
-        rw [hres_t] at r_h; cases r_h
-        refine ⟨?_, by simp [IntTy.toMiniIntType, ers_intTy_toMiniIntType_eq h8 ity]⟩
+        obtain ⟨⟨rty_h, hr_h, hty_h, _⟩, hpreds_fn⟩ := hwf.exprWf.compat_hiSem_eq hcomp hres
+        obtain ⟨hown, _, hna, hconc⟩ := hpreds_fn rfl
+        rw [hres_t] at hr_h; cases hr_h
+        refine ⟨?_, by rw [hty_h]; simp [iScalarHiTyRel, mkPrimHiTyRelOfSpec, iScalarHiSpec, IntTy.toMiniIntType, ers_intTy_toMiniIntType_eq h8 ity]⟩
         iintro _
         rw [hconc, hna]
         isplitr
@@ -1688,7 +1699,7 @@ theorem ers_inst_scalarUnaryOut_repack_p2
     (hwf : CharonFunStaticWf sc ctx) (hbase : CharonEvalStaticWf sc ctx)
     {ci : AstCallerInfo T ctx} {TermPost : TerminationInfo → IProp GF}
     {extPin : CharonExtPinInv GF} {extHook : CharonExtPinHook T GF sc}
-    {destTy : MiniRust.LLBC.Ty}
+    {destTy : MiniRust.LLBC.Reg.Ty}
     (fr : StackFrame (BasicMem T)) (Ω₁ : SymState) (env₁ : SymExecEnv sc.ctx)
     (v_in : SymVal) (s_in : ScalarTy) (mv_in : MrValue) (ty_in : Ty)
     (σ_out : SymId) (s_out : ScalarTy) (a_out : sc.ctx.carrier (.scalar s_out))
@@ -1753,7 +1764,7 @@ theorem ers_inst_scalarBinaryOut_repack_p2
     (hwf : CharonFunStaticWf sc ctx) (hbase : CharonEvalStaticWf sc ctx)
     {ci : AstCallerInfo T ctx} {TermPost : TerminationInfo → IProp GF}
     {extPin : CharonExtPinInv GF} {extHook : CharonExtPinHook T GF sc}
-    {destTy : MiniRust.LLBC.Ty}
+    {destTy : MiniRust.LLBC.Reg.Ty}
     (fr : StackFrame (BasicMem T)) (Ω₂ : SymState) (env₂ : SymExecEnv sc.ctx)
     (v_l : SymVal) (s_l : ScalarTy) (mv_l : MrValue) (ty_l : Ty)
     (v_r : SymVal) (s_r : ScalarTy) (mv_r : MrValue) (ty_r : Ty)
@@ -1827,7 +1838,7 @@ theorem ers_inst_scalarIntPush_repack_p2
     (hwf : CharonFunStaticWf sc ctx) (hbase : CharonEvalStaticWf sc ctx)
     {ci : AstCallerInfo T ctx} {TermPost : TerminationInfo → IProp GF}
     {extPin : CharonExtPinInv GF} {extHook : CharonExtPinHook T GF sc}
-    {destTy : MiniRust.LLBC.Ty}
+    {destTy : MiniRust.LLBC.Reg.Ty}
     (fr : StackFrame (BasicMem T)) (Ω₁ : SymState) (env₁ : SymExecEnv sc.ctx)
     (it : IntegerTy) (n : Int) (a_n : sc.ctx.carrier (.scalar (.Integer it)))
     (hstab : CharonExtPinExprStable sc extHook)
@@ -2076,30 +2087,11 @@ theorem ers_inst_scalarIntPush_repack_p2
     $$ Hbody₁ Hpend₀ Hov₁ Hc_out Hna_out Hvv [] Hpool Hext
 
 private theorem ers_inst_oracle_lookup?_mem {oracle : LayoutOracle} {declId : Nat}
-    {typeArgs : List Ty} {constArgs : List Int} {typeArgPointees : List PointeeInfo}
-    {traitArgs : List ResolvedTraitRef} {typeArgPointeeOnly : List Bool}
-    {typeArgNicheTrees : List ReprCNicheTree}
-    {typeArgDynAssocs : List (List (Nat × Nat × List Nat × Option DynAssocVal))}
-    {typeArgDynAssocArgKeys : List (List (Option DynTraitArgKey))}
-    {typeArgDynAssocValKeys : List (List NominalTyKey)}
-    {typeArgNominalKeys : List NominalTyKey}
-    {typeArgRawMarkers : List (Option (Bool × Bool))} {e : OracleEntry}
-    (h : oracle.lookup? declId typeArgs constArgs typeArgPointees traitArgs typeArgPointeeOnly
-      typeArgNicheTrees typeArgDynAssocs typeArgDynAssocArgKeys typeArgDynAssocValKeys
-      typeArgNominalKeys typeArgRawMarkers = some e) :
-    e ∈ oracle.entries := by
-  unfold LayoutOracle.lookup? at h
-  cases hf : oracle.entries.find? _ with
-  | some e' =>
-    rw [hf] at h; simp only [Option.some.injEq] at h; subst h
-    exact List.mem_of_find?_eq_some hf
-  | none =>
-    rw [hf] at h; dsimp only at h
-    cases hc : oracle.entries.filter _ with
-    | nil => simp [hc] at h
-    | cons e₀ rest =>
-      rw [hc] at h; split at h <;> cases h
-      exact (List.mem_filter.mp (hc ▸ List.mem_cons_self)).1
+    {typeArgKeys : List NominalTyKey} {constArgs : List Int}
+    {traitArgKeys : List (Option TraitArgKey)} {e : OracleEntry}
+    (h : oracle.lookup? declId typeArgKeys constArgs traitArgKeys = some e) :
+    e ∈ oracle.entries :=
+  (layoutOracle_lookup?_mem_and_keys h).1
 
 private theorem ers_inst_scalar_ty_of_compat
     {sc : CharonStateCtx T GF Eff pc krate fd} {ctx : AstFunCtx T GF pc SemCtx.empty}
@@ -2119,13 +2111,13 @@ private theorem ers_inst_scalar_ty_of_compat
   | Bool =>
     have hresH : sc.env.resolve? (.scalar .Bool) = some (boolHiTyRel pc) := by
       dsimp only [HiTypeEnv.resolve?]; exact resolveSymHiTyRel?_bool pc
-    have heq := (hwf.exprWf.compat_hiSem_eq hcomp hresH).1
-    rw [hres] at heq; cases heq; rfl
+    obtain ⟨rty_h, hr_h, hty_h, _⟩ := (hwf.exprWf.compat_hiSem_eq hcomp hresH).1
+    rw [hres] at hr_h; cases hr_h; exact hty_h
   | Char =>
     have hresH : sc.env.resolve? (.scalar .Char) = some (charHiTyRel pc) := by
       dsimp only [HiTypeEnv.resolve?]; exact resolveSymHiTyRel?_char pc
-    have heq := (hwf.exprWf.compat_hiSem_eq hcomp hresH).1
-    rw [hres] at heq; cases heq; rfl
+    obtain ⟨rty_h, hr_h, hty_h, _⟩ := (hwf.exprWf.compat_hiSem_eq hcomp hresH).1
+    rw [hres] at hr_h; cases hr_h; exact hty_h
   | Integer it =>
     cases it with
     | Unsigned uty =>
@@ -2133,17 +2125,17 @@ private theorem ers_inst_scalar_ty_of_compat
       have hresH : sc.env.resolve? (.scalar (.Integer (.Unsigned uty))) =
           some (uScalarHiTyRel pc uty al hsz hal) := by
         dsimp only [HiTypeEnv.resolve?]; rw [resolveSymHiTyRel?_uint]; unfold resolveUScalarHiTyRel?; simp [hsz, hal]
-      have heq := (hwf.exprWf.compat_hiSem_eq hcomp hresH).1
-      rw [hres] at heq; cases heq
-      simp [UIntTy.toMiniIntType, ers_uIntTy_toMiniIntType_eq h8 uty]
+      obtain ⟨rty_h, hr_h, hty_h, _⟩ := (hwf.exprWf.compat_hiSem_eq hcomp hresH).1
+      rw [hres] at hr_h; cases hr_h
+      rw [hty_h]; simp [uScalarHiTyRel, mkPrimHiTyRelOfSpec, uScalarHiSpec, UIntTy.toMiniIntType, ers_uIntTy_toMiniIntType_eq h8 uty]
     | Signed ity =>
       obtain ⟨al, hsz, hal⟩ := iScalarResolved_meta (T := T) ity
       have hresH : sc.env.resolve? (.scalar (.Integer (.Signed ity))) =
           some (iScalarHiTyRel pc ity al hsz hal) := by
         dsimp only [HiTypeEnv.resolve?]; rw [resolveSymHiTyRel?_int]; unfold resolveIScalarHiTyRel?; simp [hsz, hal]
-      have heq := (hwf.exprWf.compat_hiSem_eq hcomp hresH).1
-      rw [hres] at heq; cases heq
-      simp [IntTy.toMiniIntType, ers_intTy_toMiniIntType_eq h8 ity]
+      obtain ⟨rty_h, hr_h, hty_h, _⟩ := (hwf.exprWf.compat_hiSem_eq hcomp hresH).1
+      rw [hres] at hr_h; cases hr_h
+      rw [hty_h]; simp [iScalarHiTyRel, mkPrimHiTyRelOfSpec, iScalarHiSpec, IntTy.toMiniIntType, ers_intTy_toMiniIntType_eq h8 ity]
 
 private theorem ers_inst_checkedTuple_strip_resolve
     {sc : CharonStateCtx T GF Eff pc krate fd} {ctx : AstFunCtx T GF pc SemCtx.empty}
@@ -2186,20 +2178,19 @@ private theorem ers_inst_checkedTuple_strip_resolve
         (∃ t0, fieldApps[0]? = some t0 ∧ SymTyAppCompat sc.env (.scalar (.Integer ity)) t0) ∧
         (∃ t1, fieldApps[1]? = some t1 ∧ SymTyAppCompat sc.env (.scalar .Bool) t1) := by
     intro τ' t' hc; induction hc with
-    | typeVar _ _ _ _ _ _ _ _ ih => exact ih
-    | adtAlias _ _ _ _ _ _ _ _ _ _ _ _ ih => exact ih
-    | patternPoly _ _ _ _ _ _ _ _ _ _ ih => exact ih
+    | typeVar .. | adtAlias .. | patternPoly .. =>
+      rename_i ih; exact ih
     | @structTuple τs id tyApps cArgs trArgs rty rTys rTrs declId tArgs cArgs' trArgs' adt fields
         mConsts' rTraits' sizedFields head hres hrl htrs hgp hadt hkind hct hnone hnotBox hnotUC
-        htup hnp hlen_sf hlen_f hlay_fn hf_comp _ =>
+        htup hnp hlen_sf hlen_f hlay_fn hf_comp hname_tup htwf _ =>
       intro heq_τ; cases heq_τ
       let t_tup := TyApp.poly id tyApps cArgs trArgs
       have hc_self : SymTyAppCompat sc.env (.tuple [.scalar (.Integer ity), .scalar .Bool]) t_tup :=
-        .structTuple hres hrl htrs hgp hadt hkind hct hnone hnotBox hnotUC htup hnp hlen_sf hlen_f hlay_fn hf_comp
+        .structTuple hres hrl htrs hgp hadt hkind hct hnone hnotBox hnotUC htup hnp hlen_sf hlen_f hlay_fn hf_comp hname_tup htwf
       obtain ⟨rty_w, htr_w, hnc_w, hres_w, hwf_w⟩ := hwf.exprWf.compat_resolves_wf _ _ hc_self
       rw [hκ] at hres hrl htrs hres_w
       rw [hres] at hres_w; cases hres_w
-      let subApps := mkAdtSubApps pc.bundle adt tArgs tyApps cArgs trArgs true
+      let subApps := mkAdtSubApps pc.bundle adt tArgs tyApps cArgs trArgs
       let subTrs := buildTraitArgs pc.bundle tyApps cArgs trArgs trArgs' rTraits'
       let fieldApps := fields.map (fun fid => TyApp.poly fid subApps mConsts' subTrs)
       have hlen2 : fields.length = 2 := hlen_f.symm
@@ -2219,8 +2210,8 @@ private theorem ers_inst_checkedTuple_strip_resolve
         hf_comp 0 (.scalar (.Integer ity)) _ rfl (by simp [hf_eq])
       have hc1 : SymTyAppCompat sc.env (.scalar .Bool) (TyApp.poly f1 subApps mConsts' subTrs) :=
         hf_comp 1 (.scalar .Bool) _ rfl (by simp [hf_eq])
-      obtain ⟨rty0, hres0, hty0, _, _⟩ := hlay_fn 0 _ off0 fty0 (by simp [hf_eq]) (by simp [hsf_eq])
-      obtain ⟨rty1, hres1, hty1, _, _⟩ := hlay_fn 1 _ off1 fty1 (by simp [hf_eq]) (by simp [hsf_eq])
+      obtain ⟨rty0, _, _, hres0, hty0, _, _⟩ := hlay_fn 0 _ off0 fty0 (by simp [hf_eq]) (by simp [hsf_eq])
+      obtain ⟨rty1, _, _, hres1, hty1, _, _⟩ := hlay_fn 1 _ off1 fty1 (by simp [hf_eq]) (by simp [hsf_eq])
       rw [hκ] at hres0 hres1
       have hfty0 : fty0 = .Int (_root_.Aeneas.Std.IntegerTy.toMiniTy 8 ity) := by
         rw [← hty0]; exact ers_inst_scalar_ty_of_compat hwf (.Integer ity) (fun _ h => by cases h) hc0 hres0
@@ -2233,26 +2224,25 @@ private theorem ers_inst_checkedTuple_strip_resolve
         have hgp' : getPolyTy? pc.bundle id = .ok (.Adt declId tArgs cArgs' trArgs') := hgp
         conv at hrp => lhs; unfold MiniRust.Poly.resolvePoly?
         simp only [hgp', hadt, hkind, bind, Except.bind] at hrp
-        have hct' : resolveConstsAndTraits T pc.bundle { tyArgs := rTys, constArgs := cArgs, traitArgs := rTrs }
-            cArgs' trArgs' 63 = .ok (mConsts', rTraits') := by
-          simpa [resolveConstsAndTraits] using hct
-        simp only [hct'] at hrp
         split at hrp <;> try cases hrp
-        rename_i _ hent_opt
-        cases hent : pc.bundle.oracle.lookup? declId (rTys.map ResolvedTy.ty) mConsts' (rTys.map ResolvedTy.pointee)
-            rTraits' (rTys.map ResolvedTy.isPointeeOnly) (normNicheTrees (rTys.map ResolvedTy.nicheTree))
-            (normDynAssocs (rTys.map ResolvedTy.dynAssocs)) (normDynAssocArgKeysList (rTys.map ResolvedTy.dynAssocArgKeys))
-            (rTys.map ResolvedTy.dynAssocValKeys) (rTys.map ResolvedTy.nominalKey)
-            (normRawMarkers (rTys.map ResolvedTy.rawMarkersOpt)) with
-        | none => simp [hent] at hrp
+        obtain ⟨typeArgKeys, _, hrp1⟩ := ers_except_bind_ok hrp
+        obtain ⟨mConsts_r, _, hrp2⟩ := ers_except_bind_ok hrp1
+        obtain ⟨traitArgKeys, _, hrp3⟩ := ers_except_bind_ok hrp2
+        cases hent : pc.bundle.oracle.lookup? declId typeArgKeys mConsts_r traitArgKeys with
+        | none =>
+          simp only [hent, bind, Except.bind] at hrp3
+          obtain ⟨_, _, hrp4⟩ := ers_except_bind_ok hrp3
+          obtain ⟨_, _, hrp5⟩ := ers_except_bind_ok hrp4
+          obtain ⟨_, _, hrp6⟩ := ers_except_bind_ok hrp5
+          simp [throw, throwThe, MonadExceptOf.throw] at hrp6
         | some entry =>
-          simp only [hent] at hrp
-          split at hrp <;> try cases hrp
+          simp only [hent] at hrp3
+          split at hrp3 <;> try cases hrp3
           cases hpi : entry.pointeeInfo with
-          | none => simp [hpi] at hrp
+          | none => simp [hpi, throw, throwThe, MonadExceptOf.throw] at hrp3
           | some pi =>
-            simp only [hpi, bind, Except.bind, pure, Except.pure, Except.ok.injEq] at hrp
-            have he_ty : entry.monoTy = rty.ty := by rw [← hrp]
+            simp only [hpi, bind, Except.bind, pure, Except.pure, Except.ok.injEq] at hrp3
+            have he_ty : entry.monoTy = rty.ty := by rw [← hrp3]
             have hmem_ent := ers_inst_oracle_lookup?_mem hent
             have hmono_eq : entry.monoTy = .Tuple [(off0, .Int (_root_.Aeneas.Std.IntegerTy.toMiniTy 8 ity)), (off1, .Bool)] head none := by
               rw [he_ty, htup, hsf_eq, hfty0, hfty1]
@@ -2273,19 +2263,22 @@ private theorem ers_inst_checkedTuple_strip_resolve
             some (.Sized ((_root_.Aeneas.Std.IntegerTy.toMiniTy 8 ity).size + ⟨al_w.bytesNat⟩) al_w) := by
           unfold _root_.MiniRust.Ty.layout? _root_.MiniRust.Ty.layout; rfl
         rw [hl_t] at hlay; cases hlay; rfl
+      have hct' : resolveConstsAndTraits T pc.bundle { tyArgs := rTys, constArgs := cArgs, traitArgs := rTrs }
+          cArgs' trArgs' 63 = .ok (mConsts', rTraits') := by
+        simpa [resolveConstsAndTraits] using hct
       refine ⟨id, tyApps, cArgs, trArgs, rty, fieldApps, hc_self, htr_w, hnc_w, hres, hrtup_eq,
         hsz_tup, hwf_tup, hlen_fa, ?_, ?_, ⟨_, by simp [fieldApps, hf_eq], hc0⟩, ⟨_, by simp [fieldApps, hf_eq], hc1⟩⟩
       · intro γt vs
-        have hna := evalTyAppPreds_poly_ownNoAddr_struct ctx.κ hres hrl htrs hgp hadt hkind hct hnone
+        have hna := evalTyAppPreds_poly_ownNoAddr_struct ctx.κ hres hrl htrs hgp hadt hkind hct' hnone
           hnotBox hnotUC htup γt vs
         simpa [hlen2, fieldApps, hκ] using hna
       · intro vs mvs
         rw [concretizesApp_poly]
         unfold concretizesPolyApp
-        simp only [TyApp.polyWith_true, hres, hrl, htrs, hgp, hadt, hct, hnone, hnotBox, hnotUC,
+        simp only [TyApp.polyWith_true, hres, hrl, htrs, hgp, hadt, hct', hnone, hnotBox, hnotUC,
           Bool.false_eq_true, ↓reduceIte, hkind, htup, hrtup_eq, hlen2, fieldApps]
         rfl
-    | hiResolved hleaf _ _ _ _ _ _ _ _ _ => intro heq; subst heq; cases hleaf
+    | hiResolved hleaf .. => intro heq; subst heq; cases hleaf
     | _ => intro heq; cases heq
   exact hrec hcomp rfl
 
@@ -2295,7 +2288,7 @@ theorem ers_inst_checkedBinaryOut_repack_p2
     (hOvTup : WithOverflowTupleCompat T pc.bundle)
     {ci : AstCallerInfo T ctx} {TermPost : TerminationInfo → IProp GF}
     {extPin : CharonExtPinInv GF} {extHook : CharonExtPinHook T GF sc}
-    {destTy : MiniRust.LLBC.Ty}
+    {destTy : MiniRust.LLBC.Reg.Ty}
     (fr : StackFrame (BasicMem T)) (Ω₂ : SymState) (env₂ : SymExecEnv sc.ctx)
     (v_l : SymVal) (mv_l : MrValue) (ty_l : Ty)
     (v_r : SymVal) (mv_r : MrValue) (ty_r : Ty)

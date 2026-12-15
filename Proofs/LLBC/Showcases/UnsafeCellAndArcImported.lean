@@ -84,8 +84,7 @@ theorem arc_placeLowersAux_fieldAdtLocal {krate : MiniRust.LLBC.Crate} {bundle :
 private theorem checkTyTraitConstLowersAux_congr {krate : MiniRust.LLBC.Crate} {ptrSize : Nat}
     {b₁ b₂ : PolyBundle}
     (hpoly : b₁.polyTypes = b₂.polyTypes)
-    (htr : b₁.traitRefs = b₂.traitRefs)
-    (hdyn : b₁.dynExtraMarkers = b₂.dynExtraMarkers) :
+    (htr : b₁.traitRefs = b₂.traitRefs) :
     ∀ (fuel : Nat),
       (∀ ty pty, checkTyLowersAux krate ptrSize b₁ ty pty fuel = checkTyLowersAux krate ptrSize b₂ ty pty fuel) ∧
       (∀ tr trId, checkTraitRefLowersAux krate ptrSize b₁ tr trId fuel = checkTraitRefLowersAux krate ptrSize b₂ tr trId fuel) ∧
@@ -93,11 +92,11 @@ private theorem checkTyTraitConstLowersAux_congr {krate : MiniRust.LLBC.Crate} {
   | 0 => ⟨fun _ _ => rfl, fun _ _ => rfl, fun _ _ => rfl⟩
   | fuel' + 1 => by
     obtain ⟨ihTy, ihTr, ihC⟩ :=
-      checkTyTraitConstLowersAux_congr (krate := krate) (ptrSize := ptrSize) hpoly htr hdyn fuel'
+      checkTyTraitConstLowersAux_congr (krate := krate) (ptrSize := ptrSize) hpoly htr fuel'
     refine ⟨fun ty pty => ?_, fun tr trId => ?_, fun c pc => ?_⟩
     · conv => lhs; unfold checkTyLowersAux
       conv => rhs; unfold checkTyLowersAux
-      simp only [hpoly, hdyn, isU8PolyTy, ihTy, ihTr, ihC]
+      simp only [hpoly, isU8PolyTy, ihTy, ihTr, ihC]
     · conv => lhs; unfold checkTraitRefLowersAux
       conv => rhs; unfold checkTraitRefLowersAux
       simp only [htr, ihTy, ihTr, ihC]
@@ -109,21 +108,20 @@ private theorem checkPlaceOpLowersAux_congr {krate : MiniRust.LLBC.Crate} {ptrSi
     {b₁ b₂ : PolyBundle}
     (hpoly : b₁.polyTypes = b₂.polyTypes)
     (htr : b₁.traitRefs = b₂.traitRefs)
-    (hglob : b₁.globals = b₂.globals)
-    (hdyn : b₁.dynExtraMarkers = b₂.dynExtraMarkers) :
+    (hglob : b₁.globals = b₂.globals) :
     ∀ (fuel : Nat),
       (∀ p mp, checkPlaceLowersAux krate ptrSize b₁ p mp fuel = checkPlaceLowersAux krate ptrSize b₂ p mp fuel) ∧
       (∀ op expr, checkOperandLowersAux krate ptrSize b₁ op expr fuel = checkOperandLowersAux krate ptrSize b₂ op expr fuel) ∧
       (∀ c expr, checkConstOperandLowers krate ptrSize b₁ c expr fuel = checkConstOperandLowers krate ptrSize b₂ c expr fuel) := by
-  obtain ⟨hTy64, _, hC64⟩ := checkTyTraitConstLowersAux_congr (krate := krate) (ptrSize := ptrSize) hpoly htr hdyn 64
+  obtain ⟨hTy64, _, hC64⟩ := checkTyTraitConstLowersAux_congr (krate := krate) (ptrSize := ptrSize) hpoly htr 64
   have hTy : checkTyLowers krate ptrSize b₁ = checkTyLowers krate ptrSize b₂ := by funext ty pty; exact hTy64 ty pty
   have hC : checkConstLowers krate ptrSize b₁ = checkConstLowers krate ptrSize b₂ := by funext c pc; exact hC64 c pc
   have hTyL : checkTyListLowersAux krate ptrSize b₁ = checkTyListLowersAux krate ptrSize b₂ := by
     funext tys ptys f; unfold checkTyListLowersAux
-    simp only [(checkTyTraitConstLowersAux_congr (krate := krate) (ptrSize := ptrSize) hpoly htr hdyn f).1]
+    simp only [(checkTyTraitConstLowersAux_congr (krate := krate) (ptrSize := ptrSize) hpoly htr f).1]
   have hCL : checkConstListLowersAux krate ptrSize b₁ = checkConstListLowersAux krate ptrSize b₂ := by
     funext cs pcs f; unfold checkConstListLowersAux
-    simp only [(checkTyTraitConstLowersAux_congr (krate := krate) (ptrSize := ptrSize) hpoly htr hdyn f).2.2]
+    simp only [(checkTyTraitConstLowersAux_congr (krate := krate) (ptrSize := ptrSize) hpoly htr f).2.2]
   have hCoerce : checkCoerceMetadataPtr krate ptrSize b₁ = checkCoerceMetadataPtr krate ptrSize b₂ := by
     funext ty inner expected; unfold checkCoerceMetadataPtr; simp only [hpoly, hTy]
   intro fuel
@@ -146,16 +144,15 @@ private theorem checkLowersPreds_congr {krate : MiniRust.LLBC.Crate} {ptrSize : 
     {b₁ b₂ : PolyBundle}
     (hpoly : b₁.polyTypes = b₂.polyTypes)
     (htr : b₁.traitRefs = b₂.traitRefs)
-    (hglob : b₁.globals = b₂.globals)
-    (hdyn : b₁.dynExtraMarkers = b₂.dynExtraMarkers) :
+    (hglob : b₁.globals = b₂.globals) :
     TyLowers krate ptrSize b₁ = TyLowers krate ptrSize b₂ ∧
     PlaceLowers krate ptrSize b₁ = PlaceLowers krate ptrSize b₂ ∧
     OperandLowers krate ptrSize b₁ = OperandLowers krate ptrSize b₂ ∧
     RvalueLowers krate ptrSize b₁ = RvalueLowers krate ptrSize b₂ ∧
     FnPtrLowers krate ptrSize b₁ = FnPtrLowers krate ptrSize b₂ ∧
     CallArgsLowers krate ptrSize b₁ = CallArgsLowers krate ptrSize b₂ := by
-  obtain ⟨hTy64, hTr64, hC64⟩ := checkTyTraitConstLowersAux_congr (krate := krate) (ptrSize := ptrSize) hpoly htr hdyn 64
-  obtain ⟨hP64, hO64, _⟩ := checkPlaceOpLowersAux_congr (krate := krate) (ptrSize := ptrSize) hpoly htr hglob hdyn 64
+  obtain ⟨hTy64, hTr64, hC64⟩ := checkTyTraitConstLowersAux_congr (krate := krate) (ptrSize := ptrSize) hpoly htr 64
+  obtain ⟨hP64, hO64, _⟩ := checkPlaceOpLowersAux_congr (krate := krate) (ptrSize := ptrSize) hpoly htr hglob 64
   have hTyB : checkTyLowers krate ptrSize b₁ = checkTyLowers krate ptrSize b₂ := by funext t p; exact hTy64 t p
   have hTrB : checkTraitRefLowers krate ptrSize b₁ = checkTraitRefLowers krate ptrSize b₂ := by funext t p; exact hTr64 t p
   have hCB : checkConstLowers krate ptrSize b₁ = checkConstLowers krate ptrSize b₂ := by funext c p; exact hC64 c p
@@ -167,13 +164,13 @@ private theorem checkLowersPreds_congr {krate : MiniRust.LLBC.Crate} {ptrSize : 
     | cons o os ih => intro es; cases es with | nil => rfl | cons e es' => simp only [checkOperandListLowers, hOB, ih es']
   have hTyL : checkTyListLowersAux krate ptrSize b₁ = checkTyListLowersAux krate ptrSize b₂ := by
     funext tys ptys f; unfold checkTyListLowersAux
-    simp only [(checkTyTraitConstLowersAux_congr (krate := krate) (ptrSize := ptrSize) hpoly htr hdyn f).1]
+    simp only [(checkTyTraitConstLowersAux_congr (krate := krate) (ptrSize := ptrSize) hpoly htr f).1]
   have hTrL : checkTraitRefListLowersAux krate ptrSize b₁ = checkTraitRefListLowersAux krate ptrSize b₂ := by
     funext trs ptrs f; unfold checkTraitRefListLowersAux
-    simp only [(checkTyTraitConstLowersAux_congr (krate := krate) (ptrSize := ptrSize) hpoly htr hdyn f).2.1]
+    simp only [(checkTyTraitConstLowersAux_congr (krate := krate) (ptrSize := ptrSize) hpoly htr f).2.1]
   have hCL : checkConstListLowersAux krate ptrSize b₁ = checkConstListLowersAux krate ptrSize b₂ := by
     funext cs pcs f; unfold checkConstListLowersAux
-    simp only [(checkTyTraitConstLowersAux_congr (krate := krate) (ptrSize := ptrSize) hpoly htr hdyn f).2.2]
+    simp only [(checkTyTraitConstLowersAux_congr (krate := krate) (ptrSize := ptrSize) hpoly htr f).2.2]
   have hFPB : checkFnPtrLowers krate ptrSize b₁ = checkFnPtrLowers krate ptrSize b₂ := by
     funext fp cal; unfold checkFnPtrLowers; simp only [hTyB, hTrB, hTyL, hTrL, hCL]
   have hUL : checkUnsizeLeafLowers krate ptrSize b₁ = checkUnsizeLeafLowers krate ptrSize b₂ := by
@@ -208,10 +205,9 @@ theorem astFunLowered_congr {krate : MiniRust.LLBC.Crate} {ptrSize : Nat}
     (hpoly : b₁.polyTypes = b₂.polyTypes)
     (htr : b₁.traitRefs = b₂.traitRefs)
     (hglob : b₁.globals = b₂.globals)
-    (hdyn : b₁.dynExtraMarkers = b₂.dynExtraMarkers)
     (h : AstFunLowered krate ptrSize b₁ fd pf) :
     AstFunLowered krate ptrSize b₂ fd pf := by
-  obtain ⟨hTy, hP, hO, hRv, hFP, hCA⟩ := checkLowersPreds_congr (krate := krate) (ptrSize := ptrSize) hpoly htr hglob hdyn
+  obtain ⟨hTy, hP, hO, hRv, hFP, hCA⟩ := checkLowersPreds_congr (krate := krate) (ptrSize := ptrSize) hpoly htr hglob
   have hBA : ∀ {locs ulocs ops tmps ss},
       AstBoxAdtOpsLower krate ptrSize b₁ locs ulocs ops tmps ss →
       AstBoxAdtOpsLower krate ptrSize b₂ locs ulocs ops tmps ss := by
@@ -296,7 +292,7 @@ theorem astFunLowered_withOracle (o : LayoutOracle)
     {b : PolyBundle} {fd : MiniRust.LLBC.FunDecl} {pf : PolyFunction}
     (h : AstFunLowered krate ptrSize b fd pf) :
     AstFunLowered krate ptrSize { b with oracle := o } fd pf :=
-  astFunLowered_congr (b₁ := b) (b₂ := { b with oracle := o }) rfl rfl rfl rfl h
+  astFunLowered_congr (b₁ := b) (b₂ := { b with oracle := o }) rfl rfl rfl h
 
 /-- Reusable `noSafePtrs` local-destination retag continuation for `last_assign_uninit` / `last_assign_live`. -/
 theorem arc_retag_local_noSafePtrs {hlc : HasLC} {GF : BundledGFunctors}

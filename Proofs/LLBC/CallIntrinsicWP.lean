@@ -1852,14 +1852,15 @@ theorem lcfg_call_poly_dynTrampoline_uninit {pc : ProgCtx T} {sem : SemCtx T GF 
              mArgs = .ByValue (.AddrOf recvPlace rrt) :: rest ∧
              ListRel (ArgInst T pc.bundle pc.env.prog tbl κ.monoEnv) args (.InPlace recvPlace :: rest)) := by
     cases hterm_inst with
+    | callNoopDestruct => contradiction
     | call _ _ _ _ _ _ _ _ _ hcallee hargs _ =>
       cases hcallee with
-      | noopDestruct _ h0 => rw [hres] at h0; cases h0
-      | mono _ _ _ _ h0 => rw [hres] at h0; cases h0
-      | builtinCopyClone _ _ _ _ _ h0 => rw [hres] at h0; cases h0
-      | staticGlobalGetter _ _ _ _ _ _ h0 => rw [hres] at h0; cases h0
-      | staticInitAddr _ _ _ _ h0 => rw [hres] at h0; cases h0
-      | dynDispatch _ _ _ _ _ _ _ _ _ _ _ _ _ ck _ fn' hres' hbuild _ hfn' =>
+      | mono => rename_i h0 _ _; rw [hres] at h0; cases h0
+      | builtinCopyClone => rename_i h0 _ _ _; rw [hres] at h0; cases h0
+      | staticGlobalGetter => rename_i h0 _ _ _ _; rw [hres] at h0; cases h0
+      | staticInitAddr => rename_i h0 _ _ _; rw [hres] at h0; cases h0
+      | dynDispatch =>
+        rename_i ck fn' hres' hbuild _ hfn'
         rw [hres] at hres'
         cases Except.ok.inj hres'
         have hfn_eq : fn' = fn := Option.some.inj (hfn'.symm.trans hfn)
@@ -2252,7 +2253,7 @@ theorem lfn_spec_promotedFunInst_constOrPromotedOuter (hwide : Target.WidePtrWf 
     funInst_asPromoted hinst hsop (Or.inr (by rw [houter]; intro h; cases h))
   have hk_false : key.inStaticInit = false := hkey_outer key hfid henv hfi
   cases hfi with
-  | standard _ _ hcik _ => rw [houter] at hcik; simp at hcik
+  | standard _ _ hcik _ => rw [houter] at hcik; cases hcik
   | specialOp _ h1 _ => rw [hsop] at h1; cases h1
   | constInner _ _ _ _ _ _ _ _ _ _ hk_true => rw [hk_false] at hk_true; cases hk_true
   | constOuter lockName' retBufName flagName innerKey innerFnName preEntries postEntries _ _ retTy
@@ -2341,7 +2342,7 @@ theorem lfn_spec_promotedFunInst_constOrPromotedOuter_noDeps (hwide : Target.Wid
     funInst_asPromoted hinst hsop (Or.inr (by rw [houter]; intro h; cases h))
   have hk_false : key.inStaticInit = false := hkey_outer key hfid henv hfi
   cases hfi with
-  | standard _ _ hcik _ => rw [houter] at hcik; simp at hcik
+  | standard _ _ hcik _ => rw [houter] at hcik; cases hcik
   | specialOp _ h1 _ => rw [hsop] at h1; cases h1
   | constInner _ _ _ _ _ _ _ _ _ _ hk_true => rw [hk_false] at hk_true; cases hk_true
   | constOuter lockName' retBufName flagName _ innerFnName' preEntries postEntries _ _ retTy
@@ -2403,6 +2404,7 @@ theorem lfn_spec_promotedFunInst_constOrPromotedOuter_noDeps (hwide : Target.Wid
           (cacheBb 6) (cacheBb 9) ++ pubBlks).foldl (fun acc p => (acc.insert p.1 p.2).2) SpecMap.empty := by
       rw [hfn_eq]; rfl
     have hdisj_hdr : ∀ p ∈ pubBlks, ∀ i < 9, p.1 ≠ cacheBb i := by
+      have hb9 : (9 : Nat) < UInt32.size := by decide
       intro p hp i hi heq
       simp only [pubBlks, List.mem_cons, List.not_mem_nil, _root_.or_false] at hp
       rcases hp with rfl | rfl <;>
@@ -2417,9 +2419,10 @@ theorem lfn_spec_promotedFunInst_constOrPromotedOuter_noDeps (hwide : Target.Wid
       exact Constant.FnPointer.inj (ValueExpr.Constant.inj hcall.1).1
     subst innerFnName'
     have hpub_nd : (pubBlks.map Prod.fst).Nodup := by
-      simp only [pubBlks, List.map_cons, List.map_nil, List.nodup_cons, List.mem_cons,
-        List.not_mem_nil, _root_.or_false, List.nodup_nil, and_true]
-      intro h; have := mkName_inj (by decide) (by decide) (BbName.mk.inj h); omega
+      rw [List.map_cons, List.map_cons, List.map_nil, List.nodup_cons]
+      refine ⟨fun h => ?_, List.nodup_cons.mpr ⟨List.not_mem_nil, List.Pairwise.nil⟩⟩
+      rw [List.mem_singleton] at h
+      have := mkName_inj (by decide) (by decide) (BbName.mk.inj h); omega
     have hbb9 : fn.blocks.get (cacheBb 9) = some ⟨[.StorageDead flagTmpLoc, .StorageLive unitTmpLoc],
         .Intrinsic .AtomicStore [cachePtrExpr entry.flagName, cacheConstU8 2]
           (.Local unitTmpLoc) (some ⟨mkName 10⟩), .Regular⟩ := by
@@ -2528,7 +2531,7 @@ theorem lfn_spec_promotedFunInst_constOrPromotedInner (hwide : Target.WidePtrWf 
   obtain ⟨key, _hfid, henv, hfi⟩ :=
     funInst_asPromoted hinst hsop (Or.inr (by rw [houter]; intro h; cases h))
   cases hfi with
-  | standard _ _ hcik _ => rw [houter] at hcik; simp at hcik
+  | standard _ _ hcik _ => rw [houter] at hcik; cases hcik
   | specialOp _ h1 _ => rw [hsop] at h1; cases h1
   | constOuter _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ hfn_eq =>
     have h0 : fn.start = ⟨mkName 0⟩ := by rw [hfn_eq]; rfl

@@ -9,28 +9,75 @@
   `Proofs/Aeneas/Showcases/rust_generic_matrix/generic_matrix.llbc` (`stdout = "190\n"`).
 -/
 import Proofs.Aeneas.Showcases.ShowcaseL1Helpers
-import Proofs.Aeneas.Showcases.ShowcaseHarnessWP
 import Proofs.Aeneas.ITree.Tactics
 
 set_option autoImplicit false
 set_option relaxedAutoImplicit false
 
-local stepindex Nat
-
 namespace Aeneas.Showcases.GenericBorrowMatrix
 
-open _root_.Iris _root_.Iris.Std _root_.Iris.Algebra _root_.Iris.BI _root_.Iris.ProofMode
-open _root_.IrisITree
-open _root_.Specr _root_.MiniRust _root_.MiniRust.Poly _root_.MiniRust.Iris _root_.MiniRust.LLBC
-open _root_.LLBC _root_.LLBC.Poly _root_.LLBC.IrisExt
-open _root_.Aeneas.Std _root_.Aeneas.HiRel _root_.Aeneas.Stdlib _root_.Aeneas.Sym _root_.Aeneas.ITree
-open _root_.Aeneas.Sym.Checker _root_.Aeneas.Elab _root_.Aeneas.IrisWP _root_.Aeneas.Showcases
+open _root_.MiniRust.LLBC (
+  TypeDeclId FunDeclId GlobalDeclId TraitDeclId TraitImplId VariantId FieldId
+  LocalId BbId TypeVarId ConstVarId TraitClauseId AssocTypeId AssocConstId MethodId
+  IntTy UIntTy IntegerTy IntegerValue ScalarTy TargetInfo RefKind BuiltinTy DbVar
+  OverflowMode BinOp BorrowKind BuiltinFunId NullOp DropKind ItemMeta MarkerTraits
+  GlobalReloc RawDiscriminator RawReprOptions RuntimeChecks
+)
+open _root_.MiniRust.LLBC.Reg
+open _root_.Aeneas.Std _root_.Aeneas.Sym _root_.Aeneas.ITree
+open _root_.Aeneas.Sym.Checker _root_.Aeneas.Elab _root_.Aeneas.Showcases
 
 /-! ## Section 1: Direct `.llbc` Crate Load & Function Metadata (`(16, 16, 0, 16, 16)`) -/
 
 define_showcase_l1_crate genericMatrixL1Crate
   "Proofs/Aeneas/Showcases/rust_generic_matrix/generic_matrix.llbc"
   (16, 16, 0, 16, 16)
+
+section OpaquifyCrateForCbv
+open Lean Meta Elab Command
+
+elab stx:"gm_opaquify_crate_for_cbv " krateId:ident : command => do
+  let ns ← getCurrNamespace
+  let fullNm := ns ++ krateId.getId
+  let some (.defnInfo cInfo) := (← getEnv).find? fullNm
+    | throwError "missing {fullNm}"
+  let args := cInfo.value.getAppArgs
+  let mkFieldConst (shortStr : String) (tyE valE : Expr) : CommandElabM Ident := do
+    let shortNm := Lean.Name.mkSimple shortStr
+    liftTermElabM do
+      let env ← getEnv
+      let height := valE.foldConsts 0 fun c h =>
+        match env.find? c with
+        | some (.defnInfo v) => match v.hints with | .regular h' => max h (h' + 1) | _ => h
+        | _ => h
+      addDecl (.defnDecl {
+        name := ns ++ shortNm, levelParams := [], type := tyE,
+        value := valE, hints := .regular height, safety := .safe
+      })
+      modifyEnv (Lean.addNoncomputable · (ns ++ shortNm))
+      addDeclarationRangesFromSyntax (ns ++ shortNm) stx
+    return mkIdentFrom stx shortNm
+  let base := krateId.getId.toString
+  let tyDeclsId ← mkFieldConst s!"{base}_typeDecls"
+    (toTypeExpr (Array (Option MiniRust.LLBC.Reg.TypeDecl))) args[5]!
+  let trDeclsId ← mkFieldConst s!"{base}_traitDecls"
+    (toTypeExpr (Array (Option MiniRust.LLBC.Reg.TraitDecl))) args[8]!
+  let trImplsId ← mkFieldConst s!"{base}_traitImpls"
+    (toTypeExpr (Array (Option MiniRust.LLBC.Reg.TraitImpl))) args[9]!
+  let funsId := mkIdentFrom stx (Lean.Name.mkSimple s!"{base}_funDecls")
+  let thmTy := mkIdentFrom stx (Lean.Name.mkSimple s!"{base}_cbv_typeDecls")
+  let thmFn := mkIdentFrom stx (Lean.Name.mkSimple s!"{base}_cbv_funDecls")
+  let thmTd := mkIdentFrom stx (Lean.Name.mkSimple s!"{base}_cbv_traitDecls")
+  let thmTi := mkIdentFrom stx (Lean.Name.mkSimple s!"{base}_cbv_traitImpls")
+  elabCommand (← `(command| @[local cbv_eval] theorem $thmTy:ident : MiniRust.LLBC.Reg.Crate.typeDecls $krateId = $tyDeclsId := rfl))
+  elabCommand (← `(command| @[local cbv_eval] theorem $thmFn:ident : MiniRust.LLBC.Reg.Crate.funDecls $krateId = $funsId := rfl))
+  elabCommand (← `(command| @[local cbv_eval] theorem $thmTd:ident : MiniRust.LLBC.Reg.Crate.traitDecls $krateId = $trDeclsId := rfl))
+  elabCommand (← `(command| @[local cbv_eval] theorem $thmTi:ident : MiniRust.LLBC.Reg.Crate.traitImpls $krateId = $trImplsId := rfl))
+  elabCommand (← `(command| attribute [local cbv_opaque] $krateId:ident))
+
+end OpaquifyCrateForCbv
+
+gm_opaquify_crate_for_cbv genericMatrixL1Crate
 
 noncomputable section
 
@@ -122,7 +169,7 @@ define_showcase_body_cert fd1Cert
 
 theorem fd1_chk :
     checkBorrowChecksCharon? genericMatrixL1Crate applyIdTwiceL1Fd [] 64 fd1Spec fd1Cert = true := by
-  cbv
+  sc_cbv
 
 theorem fd1_compat :
     tebCheckCharonExtractCompat? genericMatrixL1Crate applyIdTwiceL1Fd [] 64 fd1Spec fd1Cert = true := by

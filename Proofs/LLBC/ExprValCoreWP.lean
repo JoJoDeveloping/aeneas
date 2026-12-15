@@ -1019,20 +1019,22 @@ private theorem isCopyPrimDef_sized_freeze (κ : InstCtx T GF pc sem)
     have h0 := scalarResolved_sized_freeze T rawByteTy true (fun lay hlay => by
       unfold rawByteTy Ty.layout? at hlay; simp at hlay; subst hlay; rfl) hsr
     simp only [Pure.pure, Except.pure, Except.ok.injEq] at hrest; subst hrest; exact h0
-  | FnDef _ =>
+  | FnDef callee? =>
     dsimp only at h3
     obtain ⟨r0, hsr, hrest⟩ := except_bind_ok_val h3
-    obtain ⟨_, _, hret⟩ := except_bind_ok_val hrest
     have h0 := scalarResolved_sized_freeze T MiniRust.Poly.unitTy true (fun lay hlay => by
       unfold MiniRust.Poly.unitTy Ty.layout? at hlay; simp at hlay; subst hlay; rfl) hsr
-    simp only [Pure.pure, Except.pure, Except.ok.injEq] at hret; subst hret; exact h0
-  | FnPtr _ _ _ _ =>
+    cases callee? <;> (
+      obtain ⟨_, _, hret⟩ := except_bind_ok_val hrest
+      simp only [Pure.pure, Except.pure, Except.ok.injEq] at hret; subst hret; exact h0)
+  | FnPtr _ _ output? _ =>
     dsimp only at h3
     obtain ⟨r0, hsr, hrest⟩ := except_bind_ok_val h3
     obtain ⟨_, _, hrest2⟩ := except_bind_ok_val hrest
-    obtain ⟨_, _, hret⟩ := except_bind_ok_val hrest2
     have h0 := scalarResolved_sized_freeze T (.Ptr .FnPtr) true (hptr_sized _) hsr
-    simp only [Pure.pure, Except.pure, Except.ok.injEq] at hret; subst hret; exact h0
+    cases output? <;> (
+      obtain ⟨_, _, hret⟩ := except_bind_ok_val hrest2
+      simp only [Pure.pure, Except.pure, Except.ok.injEq] at hret; subst hret; exact h0)
   | RawPtr _ pointee =>
     dsimp only at h3
     obtain ⟨mk, _, h4⟩ := except_bind_ok_val h3

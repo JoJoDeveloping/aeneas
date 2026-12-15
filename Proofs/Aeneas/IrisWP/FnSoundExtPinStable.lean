@@ -1398,9 +1398,14 @@ theorem of_expandSymB
     (hpin : CharonExtPinInvData sc γt initRes L₀ S₀ slotRes₀ initOutShrPhysLoans
       Ω L S slotRes U edges ectx F_abs shrReqs extRet)
     (hL : ∀ ℓ₀, Ω.containsLoan ℓ₀ → L' ℓ₀ = L ℓ₀)
-    (hS : ∀ ℓ_s, (S.get? ℓ_s).isSome = true →
-      (S.ownsSnapFn ℓ_s = true ∨ ∀ ℓ_e, Ω.containsLoanShr ℓ_e = true → L ℓ_e ≠ ℓ_s) →
-      S'.get? ℓ_s = S.get? ℓ_s)
+    (hS : ((match Ω'.abs.reverse with | A :: _ => !A.entries.any AbsProjEntry.isLoanShr | [] => false) = true → S' = S) ∧
+      ∀ ℓ_s, (S.get? ℓ_s).isSome = true →
+        (S.ownsSnapFn ℓ_s = true ∨
+          (∀ ℓ_e, Ω.containsLoanShr ℓ_e = true → L ℓ_e ≠ ℓ_s) ∨
+          (∃ B ∈ Ω.abs, B.canEnd = false ∧ ∃ ℓ_b ty, .borrowShr ℓ_b ty ∈ B.entries ∧ L ℓ_b = ℓ_s) ∨
+          (∃ A ∈ Ω.abs, A.canEnd = false ∧ ∃ ℓ_now sn, .loanShr ℓ_now sn ∈ A.entries ∧ L ℓ_now = ℓ_s) ∨
+          (∃ r ∈ extRet, r.2.1 = ℓ_s)) →
+        S'.get? ℓ_s = S.get? ℓ_s)
     (hsr_loan : ∀ ℓ₀, slotRes' (.loan ℓ₀) = slotRes (.loan ℓ₀))
     (hsr_proj : ∀ (p : SymId × RegionVar),
       (∃ B ∈ Ω.abs, B.canEnd = false ∧ (.proj p.1 p.2) ∈ (absInKeys B ++ absOutKeys B).map Prod.fst) →
@@ -1418,10 +1423,19 @@ theorem of_expandSymB
   have hS_ext : ∀ ℓ_s, (S.get? ℓ_s).isSome = true →
       ((∃ ℓ₀ ∈ sc.ext.shrLoans, ℓ_s = L₀ ℓ₀) ∨ (∃ r ∈ extRet, ℓ_s = r.2.1) ∨ ℓ_s ∈ initOutShrPhysLoans) →
       S'.get? ℓ_s = S.get? ℓ_s := by
-    intro ℓ_s hsome _hor
-    refine hS ℓ_s hsome ?_
-    -- TODO(tcb-reimport): tighten ReorgSound.lean:1290 (ReorgExtPinStable.expandRef) with hinj + target-enclosing loanShr guard (or record S₀.ownsSnapFn = true in CharonExtPinInvData)
-    sorry
+    intro ℓ_s hsome hor
+    refine hS.2 ℓ_s hsome ?_
+    rcases hor with ⟨ℓ₀, hm, rfl⟩ | ⟨r, hr, rfl⟩ | hm
+    · obtain ⟨p, hp, τ, he⟩ := hpin.extShrLoansInMain ℓ₀ hm
+      obtain ⟨B, hB, _, hcB, _, hsub⟩ := hpin.initMainAlive p hp
+      exact Or.inr (Or.inr (Or.inl ⟨B, hB, hcB, ℓ₀, τ,
+        (hsub _ he).mem_of_ne_projBorrows (by simp), hpin.extShrL ℓ₀ hm⟩))
+    · exact Or.inr (Or.inr (Or.inr (Or.inr ⟨r, hr, rfl⟩)))
+    · rcases hpin.initOutShrAliveOrRetired ℓ_s hm with
+        ⟨ℓ_now, snap, B, hA, hid, he, hLp, _, _⟩ | ⟨r, hr, hrp, _, _⟩
+      · exact Or.inr (Or.inr (Or.inr (Or.inl
+          ⟨B, hA, hpin.canEnd_false_of_mem_initRes hA hid, ℓ_now, snap, he, hLp⟩)))
+      · exact Or.inr (Or.inr (Or.inr (Or.inr ⟨r, hr, hrp⟩)))
   have hL_ext : ∀ ℓ₀, (ℓ₀ ∈ sc.ext.shrLoans ∨ ℓ₀ ∈ sc.ext.mutLoans ∨ ∃ A ∈ Ω.abs, A.containsLoan ℓ₀ = true) →
       L' ℓ₀ = L ℓ₀ := fun ℓ₀ hor => hL ℓ₀ (by
     rcases hor with hshr | hmut | ⟨A, hA, hcl⟩
@@ -1443,6 +1457,7 @@ theorem of_expandSymB
   · cases heq
     have habs₁ : Ω₁.abs = Ω.abs := SymHole.write?_abs_eq h9
     have hstat₁ : Ω₁.staticLoans = Ω.staticLoans := SymHole.write?_staticLoans_eq h9
+    have hS_eq : S' = S := hS.1 (by simp [SymState.pushAbs, AbsProjEntry.isLoanShr])
     have hmid : CharonExtPinInvData sc γt initRes L₀ S₀ slotRes₀ initOutShrPhysLoans
         Ω₁ L' S' slotRes' U' edges ectx' F_abs' shrReqs' extRet :=
       hpin.of_expr_step (congrArg (List.map RegionAbs.id) habs₁)
@@ -1451,9 +1466,7 @@ theorem of_expandSymB
         (fun A' hA' => ⟨A', habs₁ ▸ hA', rfl, rfl, fun _ hm _ _ _ _ => Or.inl hm⟩)
         (fun ℓ₀ ty hst => ⟨by simpa [SymState.getStaticLoan?, hstat₁] using hst,
           hL ℓ₀ (Or.inr (Or.inr (Or.inl (Option.isSome_iff_exists.mpr ⟨ty, hst⟩))))⟩)
-        hL_ext (by
-          -- TODO(tcb-reimport): in expandSymRefMut branch of ReorgExtPinStable.expandRef, S' = S
-          intro ℓ_s hsome; refine hS ℓ_s hsome ?_; sorry)
+        hL_ext (fun ℓ_s _ => hS_eq ▸ rfl)
         (fun ℓ₀ _ => hsr_loan ℓ₀) hsr_proj_ext (fun _ _ => hU _) hectx_er
         (fun B' hB' B hB hid hc' => hF_shr B' (List.mem_append_left _ hB') B hB hid hc')
         hreq_init

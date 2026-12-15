@@ -1794,7 +1794,11 @@ structure ExpandRefOps
       (_hExtPin : ∀ L' S' slotRes' U' edges' ectx' F_abs' shrReqs' extRet',
         (∀ ℓ₀, ℓ₀ ≠ ℓ → L' ℓ₀ = wit.L ℓ₀) →
         (∀ ℓ_s, ℓ_s ≠ L' ℓ →
-          (t.insideLoanShr = false ∨ wit.S.ownsSnapFn ℓ_s = true ∨ ∀ ℓ_e, Ω.containsLoanShr ℓ_e = true → wit.L ℓ_e ≠ ℓ_s) →
+          (t.insideLoanShr = false ∨ wit.S.ownsSnapFn ℓ_s = true ∨
+            (∀ ℓ_e, Ω.containsLoanShr ℓ_e = true → wit.L ℓ_e ≠ ℓ_s) ∨
+            (∃ B ∈ Ω.abs, B.canEnd = false ∧ ∃ ℓ_b ty, .borrowShr ℓ_b ty ∈ B.entries ∧ wit.L ℓ_b = ℓ_s) ∨
+            (∃ A ∈ Ω.abs, A.canEnd = false ∧ ∃ ℓ_now sn, .loanShr ℓ_now sn ∈ A.entries ∧ wit.L ℓ_now = ℓ_s) ∨
+            (∃ r ∈ wit.extShrRetired, r.2.1 = ℓ_s)) →
           S'.get? ℓ_s = wit.S.get? ℓ_s) →
         wit.S.get? (L' ℓ) = none →
         (∀ ℓ₀, slotRes' (.loan ℓ₀) = wit.slotRes (.loan ℓ₀)) →

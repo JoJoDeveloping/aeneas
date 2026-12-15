@@ -1673,9 +1673,7 @@ mutual
   termination_by snap _ _ => (sizeOf snap, 0)
   decreasing_by
     all_goals simp_wf
-    all_goals first
-      | (apply Prod.Lex.left; omega)
-      | (apply Prod.Lex.right; omega)
+    all_goals (apply Prod.Lex.left; omega)
 
   theorem OwnSymBInnerList_substLoan (env : HiTypeEnv T GF Eff pc)
       {L L' : LLBC.Loan → LLBC.Loan} (Γ : SymValTypedEnv T GF Eff pc)
@@ -1710,9 +1708,7 @@ mutual
   termination_by ss => (sizeOf ss, 1)
   decreasing_by
     all_goals simp_wf
-    all_goals first
-      | (apply Prod.Lex.left; omega)
-      | (apply Prod.Lex.right; omega)
+    all_goals (apply Prod.Lex.left; omega)
 end
 
 /-! ### 4.2 Duplication Laws (`OwnValLoanFrac_copy_dup`, `_sym_dup`, `_borrowShr_dup`) -/

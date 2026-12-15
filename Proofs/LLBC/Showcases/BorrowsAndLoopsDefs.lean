@@ -310,8 +310,7 @@ private theorem borrowsCheckOracleDeclExactBool_sound {T : Type} [Target T] {pro
     rcases he with ⟨⟨hlenT, hlenC⟩, hpo⟩
     refine ⟨beq_iff_eq.mp hlenT, beq_iff_eq.mp hlenC, ?_⟩
     intro hpoFalse entryEnv henv
-    rw [hpoFalse] at hpo
-    dsimp only at hpo
+    simp only [hpoFalse, Bool.false_eq_true, ↓reduceIte] at hpo
     rw [henv] at hpo
     dsimp only at hpo
     rw [Bool.and_eq_true, List.all_eq_true] at hpo
@@ -425,104 +424,6 @@ theorem borrows_u64_canRepresent (x : Nat) (hx : x < 2 ^ 64) :
   borrows_u64_canRepresent_int (Int.natCast_nonneg x)
     (by simp only [Int.ofNat_eq_natCast]; exact_mod_cast hx)
 
-private theorem getPolyTy?_borrows_ge22 (o : LayoutOracle) (k : Nat) :
-    getPolyTy? { borrowsBundle with oracle := o } (k + 22) =
-      Except.error s!"invalid PolyTyId {k + 22}" := by
-  unfold getPolyTy?
-  have hlt : ¬(k + 22 < ({ borrowsBundle with oracle := o } : PolyBundle).polyTypes.size) := by
-    change ¬(k + 22 < 22); omega
-  simp [hlt]; rfl
-
-private theorem getTraitRefDef?_borrows_ge9 (o : LayoutOracle) (k : Nat) :
-    getTraitRefDef? { borrowsBundle with oracle := o } (k + 9) =
-      Except.error s!"invalid TraitRefId {k + 9}" := by
-  unfold getTraitRefDef?
-  have hlt : ¬(k + 9 < ({ borrowsBundle with oracle := o } : PolyBundle).traitRefs.size) := by
-    change ¬(k + 9 < 9); omega
-  simp [hlt]; rfl
-
-private def borrowsAdt0Decl : PolyAdtDecl :=
-  { id := 0, name := "Tuple0", numTypeVars := 0, numConstVars := 0, numTraitClauses := 0,
-    isUnsafeCell := false, isBox := false, isGlobalAlloc := false, isTuple := true,
-    isPhantomPinned := false, isUnsafePinned := false, isPhantomData := false,
-    unpinRule := .Always true, unsafeUnpinRule := .Structural, freezeRule := .Always true,
-    ptrMetadata := some .None,
-    repr := { reprAlgo := .Rust, alignModif := none, transparent := false, explicitDiscrType := none },
-    enumDiscrTy := none, paramByVal? := some [], destructClauseMask := some [],
-    kind := .Struct [] }
-
-private def borrowsAdt1Decl : PolyAdtDecl :=
-  { id := 1, name := "borrows::Pair", numTypeVars := 1, numConstVars := 0, numTraitClauses := 2,
-    isUnsafeCell := false, isBox := false, isGlobalAlloc := false, isTuple := false,
-    isPhantomPinned := false, isUnsafePinned := false, isPhantomData := false,
-    unpinRule := .Structural, unsafeUnpinRule := .Structural, freezeRule := .Structural,
-    ptrMetadata := some .None,
-    repr := { reprAlgo := .Rust, alignModif := none, transparent := false, explicitDiscrType := none },
-    enumDiscrTy := none, paramByVal? := some [true], destructClauseMask := some [false, true],
-    kind := .Struct [0, 0],
-    traitClauseSpecs := [(0, [0], []), (1, [0], [])] }
-
-private def borrowsAdt2Decl : PolyAdtDecl :=
-  { id := 2, name := "borrows::Maybe", numTypeVars := 1, numConstVars := 0, numTraitClauses := 2,
-    isUnsafeCell := false, isBox := false, isGlobalAlloc := false, isTuple := false,
-    isPhantomPinned := false, isUnsafePinned := false, isPhantomData := false,
-    unpinRule := .Structural, unsafeUnpinRule := .Structural, freezeRule := .Structural,
-    ptrMetadata := some .None,
-    repr := { reprAlgo := .Rust, alignModif := none, transparent := false, explicitDiscrType := none },
-    enumDiscrTy := some { signed := .Signed, size := { raw := 8 } },
-    enumDiscrIsPtrSized := true,
-    paramByVal? := some [true], destructClauseMask := some [false, true],
-    kind := .Enum [("Nothing", 0, []), ("Just", 1, [0])],
-    traitClauseSpecs := [(0, [0], []), (1, [0], [])] }
-
-private def borrowsAdt3Decl : PolyAdtDecl :=
-  { id := 3, name := "Tuple2", numTypeVars := 2, numConstVars := 0, numTraitClauses := 3,
-    isUnsafeCell := false, isBox := false, isGlobalAlloc := false, isTuple := true,
-    isPhantomPinned := false, isUnsafePinned := false, isPhantomData := false,
-    unpinRule := .Structural, unsafeUnpinRule := .Structural, freezeRule := .Structural,
-    ptrMetadata := some (.InheritFrom 1),
-    repr := { reprAlgo := .Rust, alignModif := none, transparent := false, explicitDiscrType := none },
-    enumDiscrTy := none, paramByVal? := some [true, true], destructClauseMask := some [false, true, true],
-    kind := .Struct [0, 1],
-    traitClauseSpecs := [(0, [0], []), (1, [0], []), (1, [1], [])] }
-
-private theorem findAdt?_borrows_0 (o : LayoutOracle) :
-    findAdt? { borrowsBundle with oracle := o } 0 = Except.ok borrowsAdt0Decl := rfl
-private theorem findAdt?_borrows_1 (o : LayoutOracle) :
-    findAdt? { borrowsBundle with oracle := o } 1 = Except.ok borrowsAdt1Decl := rfl
-private theorem findAdt?_borrows_2 (o : LayoutOracle) :
-    findAdt? { borrowsBundle with oracle := o } 2 = Except.ok borrowsAdt2Decl := rfl
-private theorem findAdt?_borrows_3 (o : LayoutOracle) :
-    findAdt? { borrowsBundle with oracle := o } 3 = Except.ok borrowsAdt3Decl := rfl
-
-private theorem except_ok_bind_eq {ε α β : Type} (a : α) (f : α → Except ε β) :
-    Except.bind (Except.ok a) f = f a := rfl
-
-private theorem except_match_toOption_congr {ε α β : Type} (m : Except ε α) (f₁ f₂ : α → Except ε β)
-    (hf : ∀ a, (f₁ a).toOption = (f₂ a).toOption) :
-    (Except.bind m f₁).toOption = (Except.bind m f₂).toOption := by
-  cases m with
-  | error _ => rfl
-  | ok a => exact hf a
-
-private theorem except_match_toOption_none {ε α β : Type} (m : Except ε α) (f : α → Except ε β)
-    (hf : ∀ a, (f a).toOption = none) :
-    (Except.bind m f).toOption = none := by
-  cases m with
-  | error _ => rfl
-  | ok a => exact hf a
-
-private theorem if_toOption_none {P : Prop} [Decidable P] {ε α : Type} {a b : Except ε α}
-    (ha : a.toOption = none) (hb : b.toOption = none) :
-    (if P then a else b).toOption = none := by
-  split <;> assumption
-
-private theorem except_bind_toOption_eq_of_toOption_eq {ε α β : Type} {x₁ x₂ : Except ε α} (f : α → Except ε β)
-    (h : x₁.toOption = x₂.toOption) :
-    (x₁ >>= f).toOption = (x₂ >>= f).toOption := by
-  cases x₁ <;> cases x₂ <;> simp [Except.toOption, bind, Except.bind] at h ⊢
-  rw [h]
-
 theorem borrows_u64_noSafePtrs : u64Ty.hasNoSafePtrs = true := by cbv
 theorem borrows_bool_noSafePtrs : MiniRust.Ty.Bool.hasNoSafePtrs = true := by cbv
 theorem borrows_unit_noSafePtrs : unitTy.hasNoSafePtrs = true := by cbv
@@ -531,7 +432,7 @@ theorem borrows_pairU64_noSafePtrs : pairU64Ty.hasNoSafePtrs = true := by cbv
 
 theorem borrows_u64_withOverflow : u64IntTy.withOverflow X86_64 = .ret tupleU64BoolTy := by
   have h : u64IntTy.withOverflow? X86_64 = some tupleU64BoolTy := rfl
-  simp [IntType.withOverflow, h, Option.unwrapM, pure, ITree.pure]
+  simp only [IntType.withOverflow, h, Option.unwrapM]; rfl
 
 end ConcreteDeclsAndHelpers
 

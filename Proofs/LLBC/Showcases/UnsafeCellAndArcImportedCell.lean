@@ -1691,7 +1691,6 @@ theorem myCellBoolBundle_oracleValid :
     OracleValid X86_64 myCellBoolProg myCellBoolBundle :=
   MiniRust.Poly.checkBundleOracleFuel_sound X86_64 myCellBoolProg myCellBoolBundle 128 (by
     unfold MiniRust.Poly.checkBundleOracleFuel
-    dsimp only
     rw [Bool.and_eq_true]
     exact ⟨by arc_kernel_cbv, by arc_kernel_cbv⟩)
 

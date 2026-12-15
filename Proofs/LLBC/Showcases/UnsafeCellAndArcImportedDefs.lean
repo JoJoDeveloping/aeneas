@@ -428,6 +428,45 @@ private theorem arc_congrFunDep.{u, v} {α : Sort u} {β : α → Sort v}
     {f g : (x : α) → β x} (h : f = g) (a : α) : f a = g a :=
   h ▸ rfl
 
+private theorem arc_exceptRec_error.{u₁, u₂, u₃} {ε : Type u₂} {α : Type u₃} {R : Sort u₁}
+    {t : Except ε α} {a : ε} (ht : t = .error a) (fErr : ε → R) (fOk : α → R) :
+    @Except.rec ε α (fun _ => R) fErr fOk t = fErr a := by rw [ht]
+
+private theorem arc_exceptRec_ok.{u₁, u₂, u₃} {ε : Type u₂} {α : Type u₃} {R : Sort u₁}
+    {t : Except ε α} {a : α} (ht : t = .ok a) (fErr : ε → R) (fOk : α → R) :
+    @Except.rec ε α (fun _ => R) fErr fOk t = fOk a := by rw [ht]
+
+private theorem arc_optionRec_none.{u₁, u₂} {α : Type u₂} {R : Sort u₁}
+    {t : Option α} (ht : t = none) (fNone : R) (fSome : α → R) :
+    @Option.rec α (fun _ => R) fNone fSome t = fNone := by rw [ht]
+
+private theorem arc_optionRec_some.{u₁, u₂} {α : Type u₂} {R : Sort u₁}
+    {t : Option α} {a : α} (ht : t = some a) (fNone : R) (fSome : α → R) :
+    @Option.rec α (fun _ => R) fNone fSome t = fSome a := by rw [ht]
+
+private theorem arc_prodRec_mk.{u₁, u₂, u₃} {α : Type u₂} {β : Type u₃} {R : Sort u₁}
+    {t : α × β} {a : α} {b : β} (ht : t = (a, b)) (fMk : α → β → R) :
+    @Prod.rec α β (fun _ => R) fMk t = fMk a b := by rw [ht]
+
+private theorem arc_listRec_nil.{u₁, u₂} {α : Type u₂} {R : Sort u₁}
+    {t : List α} (ht : t = []) (fNil : R) (fCons : α → List α → R → R) :
+    @List.rec α (fun _ => R) fNil fCons t = fNil := by rw [ht]
+
+private theorem arc_listRec_cons.{u₁, u₂} {α : Type u₂} {R : Sort u₁}
+    {t : List α} {hd : α} {tl : List α} (ht : t = hd :: tl)
+    (fNil : R) (fCons : α → List α → R → R) :
+    @List.rec α (fun _ => R) fNil fCons t = fCons hd tl (@List.rec α (fun _ => R) fNil fCons tl) := by
+  rw [ht]
+
+private theorem arc_accRec_step.{u₁, u₂} {α : Sort u₂} {r : α → α → Prop}
+    {motive : (a : α) → Acc r a → Sort u₁}
+    (fIntro : (x : α) → (h : ∀ y, r y x → Acc r y) → ((y : α) → (hy : r y x) → motive y (h y hy)) → motive x (Acc.intro x h))
+    (a : α) (t : Acc r a) :
+    @Acc.rec α r motive fIntro a t =
+      fIntro a (fun _ hy => Acc.inv t hy) (fun y hy => @Acc.rec α r motive fIntro y (Acc.inv t hy)) := by
+  cases t
+  rfl
+
 section KernelCbvTactic
 
 open Lean Meta Elab Tactic
@@ -562,8 +601,26 @@ private def arcTryProveEqByCbv (eqTy : Expr) : TacticM (Option Expr) :=
       throwError "cbv left open goals"
     instantiateMVars m
 
-partial def arcEvalClosedBool (tmpls : Array ArcWfBoolTmpl)
-    (cache : IO.Ref (Std.HashMap Expr (Bool × Expr))) (fuel : Nat) (e : Expr) : TacticM (Bool × Expr) := do
+private partial def arcAbstractClosedTarget (target : Expr) (depth : Nat) (cur : Expr) : Expr :=
+  if cur == target then
+    mkBVar depth
+  else
+    match cur with
+    | .app f a => mkApp (arcAbstractClosedTarget target depth f) (arcAbstractClosedTarget target depth a)
+    | .lam n d b bi =>
+      Lean.mkLambda n bi (arcAbstractClosedTarget target depth d) (arcAbstractClosedTarget target (depth + 1) b)
+    | .forallE n d b bi =>
+      Lean.mkForall n bi (arcAbstractClosedTarget target depth d) (arcAbstractClosedTarget target (depth + 1) b)
+    | .letE n t v b nd =>
+      Lean.mkLet n (arcAbstractClosedTarget target depth t) (arcAbstractClosedTarget target depth v)
+        (arcAbstractClosedTarget target (depth + 1) b) nd
+    | .mdata m sub => mkMData m (arcAbstractClosedTarget target depth sub)
+    | .proj tn i sub => mkProj tn i (arcAbstractClosedTarget target depth sub)
+    | _ => cur
+
+partial def arcEvalClosedVal (tmpls : Array ArcWfBoolTmpl)
+    (cache : IO.Ref (Std.HashMap Expr (Bool × Expr))) (fuel : Nat)
+    (ty : Expr) (uTy : Level) (e : Expr) : TacticM (Expr × Expr) := do
   if fuel == 0 then
     throwError "arc_kernel_cbv: fuel exhausted on:\n{e}"
   let fuel' := fuel - 1
@@ -571,10 +628,13 @@ partial def arcEvalClosedBool (tmpls : Array ArcWfBoolTmpl)
   let w ← match Lean.Kernel.whnf env {} e with
     | .ok w => pure w
     | .error err => throwError "arc_kernel_cbv: Kernel.whnf failed: {err.toMessageData (← getOptions)}"
-  if w.isConstOf ``Bool.true then
-    return (true, mkApp2 (mkConst ``Eq.refl [Level.one]) (mkConst ``Bool) (mkConst ``Bool.true))
-  if w.isConstOf ``Bool.false then
-    return (false, mkApp2 (mkConst ``Eq.refl [Level.one]) (mkConst ``Bool) (mkConst ``Bool.false))
+  if w.isLit then
+    return (w, mkApp2 (mkConst ``Eq.refl [uTy]) ty w)
+  let evalBoolSub (sub : Expr) : TacticM (Bool × Expr) := do
+    let (vB, pfB) ← arcEvalClosedVal tmpls cache fuel' (mkConst ``Bool) Level.one sub
+    if vB.isConstOf ``Bool.true then return (true, pfB)
+    else if vB.isConstOf ``Bool.false then return (false, pfB)
+    else throwError "arc_kernel_cbv: Bool subterm did not evaluate to true/false:\n{vB}"
   let evalDecProp (p : Expr) : TacticM (Bool × Expr) := do
     let pW ← match Lean.Kernel.whnf env {} p with
       | .ok pw => pure pw
@@ -585,34 +645,71 @@ partial def arcEvalClosedBool (tmpls : Array ArcWfBoolTmpl)
       let rhsC := eqArgs[2]!
       let rhsW ← match Lean.Kernel.whnf env {} rhsC with | .ok rw => pure rw | .error _ => pure rhsC
       if rhsW.isConstOf ``Bool.true then
-        let (bC, pfC) ← arcEvalClosedBool tmpls cache fuel' lhsC
+        let (bC, pfC) ← evalBoolSub lhsC
         if bC then return (true, pfC)
         else return (false, mkApp2 (mkConst ``arc_not_eq_true_of_eq_false) lhsC pfC)
       else if rhsW.isConstOf ``Bool.false then
-        let (bC, pfC) ← arcEvalClosedBool tmpls cache fuel' lhsC
+        let (bC, pfC) ← evalBoolSub lhsC
         if !bC then return (true, pfC)
         else return (false, mkApp2 (mkConst ``arc_not_eq_false_of_eq_true) lhsC pfC)
       else
         throwError "arc_kernel_cbv: unsupported Bool equality prop: {pW}"
     else
       throwError "arc_kernel_cbv: unsupported Decidable prop: {pW}"
-  if let .proj ``Decidable 0 d := w then
-    let dTy ← inferType d
-    let dTyW ← match Lean.Kernel.whnf env {} dTy with | .ok tw => pure tw | .error _ => pure dTy
-    if !dTyW.isAppOfArity ``Decidable 1 then
-      throwError "arc_kernel_cbv: expected Decidable type on proj, got {dTyW}"
-    let p := dTyW.appArg!
-    let (isPos, pfProp) ← evalDecProp p
-    let pf := mkApp3 (mkConst (if isPos then ``arc_decDecide_pos else ``arc_decDecide_neg)) p pfProp d
-    return (isPos, pf)
+  if let .proj typeName idx s := w then
+    if typeName == ``Decidable && idx == 0 then
+      let dTy ← inferType s
+      let dTyW ← match Lean.Kernel.whnf env {} dTy with | .ok tw => pure tw | .error _ => pure dTy
+      if !dTyW.isAppOfArity ``Decidable 1 then
+        throwError "arc_kernel_cbv: expected Decidable type on proj, got {dTyW}"
+      let p := dTyW.appArg!
+      let (isPos, pfProp) ← evalDecProp p
+      let pf := mkApp3 (mkConst (if isPos then ``arc_decDecide_pos else ``arc_decDecide_neg)) p pfProp s
+      return (toExpr isPos, pf)
+    else
+      let sTy ← inferType s
+      let uSTy ← getLevel sTy
+      let (vS, pfS) ← arcEvalClosedVal tmpls cache fuel' sTy uSTy s
+      let nextExpr := Expr.proj typeName idx vS
+      let pfStep := mkAppN (mkConst ``congrArg [uSTy, uTy])
+        #[sTy, ty, s, vS, Lean.mkLambda `x .default sTy (.proj typeName idx (.bvar 0)), pfS]
+      let (vRest, pfRest) ← arcEvalClosedVal tmpls cache fuel' ty uTy nextExpr
+      let pfTotal := mkApp6 (mkConst ``Eq.trans [uTy]) ty e nextExpr vRest pfStep pfRest
+      return (vRest, pfTotal)
   let fn := w.getAppFn
   let args := w.getAppArgs
+  if fn.isConst then
+    if (env.find? fn.constName!).any (·.isCtor) then
+      return (w, mkApp2 (mkConst ``Eq.refl [uTy]) ty w)
   if fn.isConstOf ``Decidable.decide && args.size == 2 then
     let p := args[0]!
     let d := args[1]!
     let (isPos, pfProp) ← evalDecProp p
     let pf := mkApp3 (mkConst (if isPos then ``arc_decDecide_pos else ``arc_decDecide_neg)) p pfProp d
-    return (isPos, pf)
+    return (toExpr isPos, pf)
+  let nonDepMotiveBody? (motive : Expr) : TacticM (Option Expr) := do
+    if !motive.isLambda then
+      return none
+    let b0 := motive.bindingBody!.headBeta
+    if !b0.hasLooseBVar 0 then
+      return some b0
+    withLocalDecl motive.bindingName! motive.bindingInfo! motive.bindingDomain! fun x => do
+      match Lean.Kernel.whnf env (← getLCtx) (b0.instantiate1 x) with
+      | .ok bw => if bw.containsFVar x.fvarId! then return none else return some bw
+      | .error _ => return none
+  let stepAfterRec (R headL headR headH : Expr) (extra : Array Expr) : TacticM (Expr × Expr) := do
+    let (nextExpr, pfStep) ← arcApplyExtraArgs env R headL headR headH extra
+    let (vRest, pfRest) ← arcEvalClosedVal tmpls cache fuel' ty uTy nextExpr
+    let pfTotal := mkApp6 (mkConst ``Eq.trans [uTy]) ty e nextExpr vRest pfStep pfRest
+    return (vRest, pfTotal)
+  let stepDepScrut (scrutTy : Expr) (uScrut : Level) (scrut vScrut pfScrut : Expr) : TacticM (Expr × Expr) := do
+    let absBody := arcAbstractClosedTarget scrut 0 w
+    let lam := Lean.mkLambda `x .default scrutTy absBody
+    let nextExpr := absBody.instantiate1 vScrut
+    let pfStep := mkAppN (mkConst ``congrArg [uScrut, uTy]) #[scrutTy, ty, scrut, vScrut, lam, pfScrut]
+    let (vRest, pfRest) ← arcEvalClosedVal tmpls cache fuel' ty uTy nextExpr
+    let pfTotal := mkApp6 (mkConst ``Eq.trans [uTy]) ty e nextExpr vRest pfStep pfRest
+    return (vRest, pfTotal)
   if fn.isConstOf ``Bool.rec && args.size ≥ 4 then
     let u := fn.constLevels![0]!
     let motive := args[0]!
@@ -620,20 +717,16 @@ partial def arcEvalClosedBool (tmpls : Array ArcWfBoolTmpl)
     let tB := args[2]!
     let scrut := args[3]!
     let extra := args.extract 4 args.size
-    if Bool.or (!motive.isLambda) (motive.bindingBody!.hasLooseBVar 0) then
-      throwError "arc_kernel_cbv: dependent Bool.rec motive unsupported: {motive}"
-    let R := motive.bindingBody!
-    let (bScrut, pfScrut) ← arcEvalClosedBool tmpls cache fuel' scrut
-    let headL := mkApp4 fn motive fB tB scrut
-    let headR := if bScrut then tB else fB
-    let headH :=
-      if bScrut then mkApp5 (mkConst ``arc_boolRec_eq_true [u]) R scrut pfScrut fB tB
-      else mkApp5 (mkConst ``arc_boolRec_eq_false [u]) R scrut pfScrut fB tB
-    let (nextExpr, pfStep) ← arcApplyExtraArgs env R headL headR headH extra
-    let (bRest, pfRest) ← arcEvalClosedBool tmpls cache fuel' nextExpr
-    let pfTotal := mkApp6 (mkConst ``Eq.trans [Level.one]) (mkConst ``Bool)
-      e nextExpr (toExpr bRest) pfStep pfRest
-    return (bRest, pfTotal)
+    let (bScrut, pfScrut) ← evalBoolSub scrut
+    if let some R ← nonDepMotiveBody? motive then
+      let headL := mkApp4 fn motive fB tB scrut
+      let headR := if bScrut then tB else fB
+      let headH :=
+        if bScrut then mkApp5 (mkConst ``arc_boolRec_eq_true [u]) R scrut pfScrut fB tB
+        else mkApp5 (mkConst ``arc_boolRec_eq_false [u]) R scrut pfScrut fB tB
+      return ← stepAfterRec R headL headR headH extra
+    else
+      return ← stepDepScrut (mkConst ``Bool) Level.one scrut (toExpr bScrut) pfScrut
   if fn.isConstOf ``Decidable.rec && args.size ≥ 4 then
     let u := fn.constLevels![0]!
     let p := args[0]!
@@ -641,21 +734,103 @@ partial def arcEvalClosedBool (tmpls : Array ArcWfBoolTmpl)
     let mkB := args[2]!
     let decInst := args[3]!
     let extra := args.extract 4 args.size
-    if Bool.or (!motive.isLambda) (motive.bindingBody!.hasLooseBVar 0) then
-      throwError "arc_kernel_cbv: dependent Decidable.rec motive unsupported: {motive}"
-    let R := motive.bindingBody!
+    let some R ← nonDepMotiveBody? motive
+      | throwError "arc_kernel_cbv: dependent Decidable.rec motive unsupported: {motive}"
     let (isPos, pfProp) ← evalDecProp p
     let headL := mkApp4 fn p motive mkB decInst
     let headR := mkApp2 mkB (toExpr isPos) pfProp
     let headH :=
       if isPos then mkApp5 (mkConst ``arc_decRec4_pos [u]) R p pfProp mkB decInst
       else mkApp5 (mkConst ``arc_decRec4_neg [u]) R p pfProp mkB decInst
-    let (nextExpr, pfStep) ← arcApplyExtraArgs env R headL headR headH extra
-    let (bRest, pfRest) ← arcEvalClosedBool tmpls cache fuel' nextExpr
-    let pfTotal := mkApp6 (mkConst ``Eq.trans [Level.one]) (mkConst ``Bool)
-      e nextExpr (toExpr bRest) pfStep pfRest
-    return (bRest, pfTotal)
-  if fn.isConstOf ``WellFounded.fix && args.size ≥ 6 then
+    return ← stepAfterRec R headL headR headH extra
+  if fn.isConstOf ``Except.rec && args.size ≥ 6 then
+    let lvls := fn.constLevels!
+    let u₁ := lvls[0]!; let u₂ := lvls[1]!; let u₃ := lvls[2]!
+    let ε := args[0]!; let α := args[1]!; let motive := args[2]!
+    let fErr := args[3]!; let fOk := args[4]!; let scrut := args[5]!
+    let extra := args.extract 6 args.size
+    let scrutTy := mkApp2 (mkConst ``Except [u₂, u₃]) ε α
+    let uScrut := Level.succ (Level.max u₂ u₃)
+    let (vScrut, pfScrut) ← arcEvalClosedVal tmpls cache fuel' scrutTy uScrut scrut
+    if let some R ← nonDepMotiveBody? motive then
+      let headL := mkApp6 fn ε α motive fErr fOk scrut
+      if vScrut.isAppOfArity ``Except.error 3 then
+        let a := vScrut.getAppArgs[2]!
+        let headH := mkAppN (mkConst ``arc_exceptRec_error [u₁, u₂, u₃]) #[ε, α, R, scrut, a, pfScrut, fErr, fOk]
+        return ← stepAfterRec R headL (mkApp fErr a) headH extra
+      else if vScrut.isAppOfArity ``Except.ok 3 then
+        let a := vScrut.getAppArgs[2]!
+        let headH := mkAppN (mkConst ``arc_exceptRec_ok [u₁, u₂, u₃]) #[ε, α, R, scrut, a, pfScrut, fErr, fOk]
+        return ← stepAfterRec R headL (mkApp fOk a) headH extra
+      else
+        throwError "arc_kernel_cbv: unexpected Except scrutinee value: {vScrut}"
+    else
+      return ← stepDepScrut scrutTy uScrut scrut vScrut pfScrut
+  if fn.isConstOf ``Option.rec && args.size ≥ 5 then
+    let lvls := fn.constLevels!
+    let u₁ := lvls[0]!; let u₂ := lvls[1]!
+    let α := args[0]!; let motive := args[1]!
+    let fNone := args[2]!; let fSome := args[3]!; let scrut := args[4]!
+    let extra := args.extract 5 args.size
+    let scrutTy := mkApp (mkConst ``Option [u₂]) α
+    let uScrut := Level.succ u₂
+    let (vScrut, pfScrut) ← arcEvalClosedVal tmpls cache fuel' scrutTy uScrut scrut
+    if let some R ← nonDepMotiveBody? motive then
+      let headL := mkApp5 fn α motive fNone fSome scrut
+      if vScrut.isAppOfArity ``Option.none 1 then
+        let headH := mkAppN (mkConst ``arc_optionRec_none [u₁, u₂]) #[α, R, scrut, pfScrut, fNone, fSome]
+        return ← stepAfterRec R headL fNone headH extra
+      else if vScrut.isAppOfArity ``Option.some 2 then
+        let a := vScrut.getAppArgs[1]!
+        let headH := mkAppN (mkConst ``arc_optionRec_some [u₁, u₂]) #[α, R, scrut, a, pfScrut, fNone, fSome]
+        return ← stepAfterRec R headL (mkApp fSome a) headH extra
+      else
+        throwError "arc_kernel_cbv: unexpected Option scrutinee value: {vScrut}"
+    else
+      return ← stepDepScrut scrutTy uScrut scrut vScrut pfScrut
+  if fn.isConstOf ``Prod.rec && args.size ≥ 5 then
+    let lvls := fn.constLevels!
+    let u₁ := lvls[0]!; let u₂ := lvls[1]!; let u₃ := lvls[2]!
+    let α := args[0]!; let β := args[1]!; let motive := args[2]!
+    let fMk := args[3]!; let scrut := args[4]!
+    let extra := args.extract 5 args.size
+    let scrutTy := mkApp2 (mkConst ``Prod [u₂, u₃]) α β
+    let uScrut := Level.succ (Level.max u₂ u₃)
+    let (vScrut, pfScrut) ← arcEvalClosedVal tmpls cache fuel' scrutTy uScrut scrut
+    if let some R ← nonDepMotiveBody? motive then
+      let headL := mkApp5 fn α β motive fMk scrut
+      if vScrut.isAppOfArity ``Prod.mk 4 then
+        let a := vScrut.getAppArgs[2]!; let b := vScrut.getAppArgs[3]!
+        let headH := mkAppN (mkConst ``arc_prodRec_mk [u₁, u₂, u₃]) #[α, β, R, scrut, a, b, pfScrut, fMk]
+        return ← stepAfterRec R headL (mkApp2 fMk a b) headH extra
+      else
+        throwError "arc_kernel_cbv: unexpected Prod scrutinee value: {vScrut}"
+    else
+      return ← stepDepScrut scrutTy uScrut scrut vScrut pfScrut
+  if fn.isConstOf ``List.rec && args.size ≥ 5 then
+    let lvls := fn.constLevels!
+    let u₁ := lvls[0]!; let u₂ := lvls[1]!
+    let α := args[0]!; let motive := args[1]!
+    let fNil := args[2]!; let fCons := args[3]!; let scrut := args[4]!
+    let extra := args.extract 5 args.size
+    let scrutTy := mkApp (mkConst ``List [u₂]) α
+    let uScrut := Level.succ u₂
+    let (vScrut, pfScrut) ← arcEvalClosedVal tmpls cache fuel' scrutTy uScrut scrut
+    if let some R ← nonDepMotiveBody? motive then
+      let headL := mkApp5 fn α motive fNil fCons scrut
+      if vScrut.isAppOfArity ``List.nil 1 then
+        let headH := mkAppN (mkConst ``arc_listRec_nil [u₁, u₂]) #[α, R, scrut, pfScrut, fNil, fCons]
+        return ← stepAfterRec R headL fNil headH extra
+      else if vScrut.isAppOfArity ``List.cons 3 then
+        let hd := vScrut.getAppArgs[1]!; let tl := vScrut.getAppArgs[2]!
+        let headR := mkApp3 fCons hd tl (mkApp5 fn α motive fNil fCons tl)
+        let headH := mkAppN (mkConst ``arc_listRec_cons [u₁, u₂]) #[α, R, scrut, hd, tl, pfScrut, fNil, fCons]
+        return ← stepAfterRec R headL headR headH extra
+      else
+        throwError "arc_kernel_cbv: unexpected List scrutinee value: {vScrut}"
+    else
+      return ← stepDepScrut scrutTy uScrut scrut vScrut pfScrut
+  if ty.isConstOf ``Bool && fn.isConstOf ``WellFounded.fix && args.size ≥ 6 then
     for t in tmpls do
       if args.size == t.arity && args[4]! == t.fixFn then
         let m1 := arcMatchWfPat env t.arg5Pat args[5]! t.xId t.yId (none, none)
@@ -679,17 +854,55 @@ partial def arcEvalClosedBool (tmpls : Array ArcWfBoolTmpl)
             | _ => pure none
         if let some origCall := origCall? then
           if let some res := (← cache.get)[origCall]? then
-            return res
+            return (toExpr res.1, res.2)
           let eqTrue := mkApp3 (mkConst ``Eq [Level.one]) (mkConst ``Bool) origCall (mkConst ``Bool.true)
           if let some pfT ← arcTryProveEqByCbv eqTrue then
             cache.modify (·.insert origCall (true, pfT))
-            return (true, pfT)
+            return (mkConst ``Bool.true, pfT)
           let eqFalse := mkApp3 (mkConst ``Eq [Level.one]) (mkConst ``Bool) origCall (mkConst ``Bool.false)
           if let some pfF ← arcTryProveEqByCbv eqFalse then
             cache.modify (·.insert origCall (false, pfF))
-            return (false, pfF)
+            return (mkConst ``Bool.false, pfF)
           throwError "arc_kernel_cbv: cbv could not decide {origCall}"
-  throwError "arc_kernel_cbv: stuck on unrecognized Bool WHNF head `{fn}` (arity {args.size}):\n{w}"
+  if fn.isConstOf ``WellFounded.fix && args.size ≥ 6 then
+    let lvls := fn.constLevels!
+    let u₁ := lvls[0]!; let u₂ := lvls[1]!
+    let α := args[0]!; let C := args[1]!; let r := args[2]!
+    let hwf := args[3]!; let F := args[4]!; let x := args[5]!
+    let extra := args.extract 6 args.size
+    let retTy := mkApp C x
+    let headL := mkApp6 fn α C r hwf F x
+    let ihSub := Lean.mkLambda `y .default α
+      (Lean.mkLambda `hy .default (mkApp2 r (.bvar 0) x)
+        (mkApp6 fn α C r hwf F (.bvar 1)))
+    let headR := mkApp2 F x ihSub
+    let headH := mkApp6 (mkConst ``WellFounded.fix_eq [u₁, u₂]) α C r hwf F x
+    return ← stepAfterRec retTy headL headR headH extra
+  if fn.isConstOf ``Acc.rec && args.size ≥ 6 then
+    let lvls := fn.constLevels!
+    let u₁ := lvls[0]!; let u₂ := lvls[1]!
+    let α := args[0]!; let r := args[1]!; let motive := args[2]!
+    let fIntro := args[3]!; let a := args[4]!; let t := args[5]!
+    let extra := args.extract 6 args.size
+    let retTy := mkApp2 motive a t
+    let headL := mkApp6 fn α r motive fIntro a t
+    let accInvSub := mkApp6 (mkConst ``Acc.inv [u₂]) α r a (.bvar 1) t (.bvar 0)
+    let hSub := Lean.mkLambda `y .default α
+      (Lean.mkLambda `hy .default (mkApp2 r (.bvar 0) a) accInvSub)
+    let ihSub := Lean.mkLambda `y .default α
+      (Lean.mkLambda `hy .default (mkApp2 r (.bvar 0) a)
+        (mkApp6 fn α r motive fIntro (.bvar 1) accInvSub))
+    let headR := mkApp3 fIntro a hSub ihSub
+    let headH := mkApp6 (mkConst ``arc_accRec_step [u₁, u₂]) α r motive fIntro a t
+    return ← stepAfterRec retTy headL headR headH extra
+  throwError "arc_kernel_cbv: stuck on unrecognized WHNF head `{fn}` (arity {args.size}, ty `{ty}`):\n{w}"
+
+def arcEvalClosedBool (tmpls : Array ArcWfBoolTmpl)
+    (cache : IO.Ref (Std.HashMap Expr (Bool × Expr))) (fuel : Nat) (e : Expr) : TacticM (Bool × Expr) := do
+  let (v, pf) ← arcEvalClosedVal tmpls cache fuel (mkConst ``Bool) Level.one e
+  if v.isConstOf ``Bool.true then return (true, pf)
+  else if v.isConstOf ``Bool.false then return (false, pf)
+  else throwError "arc_kernel_cbv: expected Bool literal, got {v}"
 
 /-- Hybrid C++ `Kernel.whnf` + localized `cbv` Bool equality solver for `arcBundle` / `arcProgBundle`. -/
 elab "arc_kernel_cbv" : tactic => withMainContext do
@@ -705,7 +918,7 @@ elab "arc_kernel_cbv" : tactic => withMainContext do
     else throwError "arc_kernel_cbv: RHS must be `true` or `false`, got {rhs}"
   let tmpls ← arcBuildWfBoolTmpls
   let cache ← IO.mkRef ({} : Std.HashMap Expr (Bool × Expr))
-  let (actualBool, pf) ← arcEvalClosedBool tmpls cache 2048 lhs
+  let (actualBool, pf) ← arcEvalClosedBool tmpls cache 16384 lhs
   if actualBool != expBool then
     throwError "arc_kernel_cbv: expression evaluated to `{actualBool}`, expected `{expBool}`"
   closeMainGoal `arc_kernel_cbv pf
@@ -738,7 +951,6 @@ theorem arcProgBundle_oracleValid :
     OracleValid X86_64 arcMonoProg arcProgBundle :=
   MiniRust.Poly.checkBundleOracleFuel_sound X86_64 arcMonoProg arcProgBundle 128 (by
     unfold MiniRust.Poly.checkBundleOracleFuel
-    dsimp only
     rw [Bool.and_eq_true]
     exact ⟨by arc_kernel_cbv, by arc_kernel_cbv⟩)
 
@@ -871,8 +1083,7 @@ theorem checkOracleDeclExactBool_sound {T : Type} [Target T] {prog : Program} {b
     rcases he with ⟨⟨hlenT, hlenC⟩, hpo⟩
     refine ⟨beq_iff_eq.mp hlenT, beq_iff_eq.mp hlenC, ?_⟩
     intro hpoFalse entryEnv henv
-    rw [hpoFalse] at hpo
-    dsimp only at hpo
+    simp only [hpoFalse, Bool.false_eq_true, ↓reduceIte] at hpo
     rw [henv] at hpo
     dsimp only at hpo
     rw [Bool.and_eq_true, List.all_eq_true] at hpo
@@ -1746,7 +1957,7 @@ def addOverflowSpec (x y : UInt64) : LFnSpec GF where
 
 private theorem arc_u64_withOverflow : arcU64Int.withOverflow X86_64 = .ret arcTupleU64BoolTy := by
   have h : arcU64Int.withOverflow? X86_64 = some arcTupleU64BoolTy := rfl
-  simp [IntType.withOverflow, h, Option.unwrapM, pure, Specr.ITree.pure]
+  simp only [IntType.withOverflow, h, Option.unwrapM]; rfl
 
 /-- Verified `lfn_spec` for Charon's 1-BB `add_with_overflow<u64>` intrinsic shim (`FD[12]`). -/
 theorem addOverflowU64Mfn_lfn_spec
