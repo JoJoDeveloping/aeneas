@@ -52,7 +52,17 @@ namespace Aeneas.IrisWP
 
 open _root_.Iris _root_.Iris.Std _root_.Iris.Algebra _root_.Iris.BI _root_.Iris.ProofMode
 open _root_.IrisITree
-open _root_.Specr _root_.MiniRust _root_.MiniRust.Poly _root_.MiniRust.Iris _root_.MiniRust.LLBC
+open _root_.Specr _root_.MiniRust _root_.MiniRust.Iris
+open _root_.MiniRust.Poly hiding CalleeInst ConstInst PlaceInstCore ValueListInst ValueInst
+  PlaceInst ArgInst StmtInst StmtListInst TermInst BlockInst StandardFunInst FunInst GlobalInst
+open _root_.MiniRust.LLBC (
+  TypeDeclId FunDeclId GlobalDeclId TraitDeclId TraitImplId VariantId FieldId
+  LocalId BbId TypeVarId ConstVarId TraitClauseId AssocTypeId AssocConstId MethodId
+  IntTy UIntTy IntegerTy IntegerValue ScalarTy TargetInfo RefKind BuiltinTy DbVar
+  OverflowMode BinOp BorrowKind BuiltinFunId NullOp DropKind ItemMeta MarkerTraits
+  GlobalReloc RawDiscriminator RawReprOptions RuntimeChecks
+)
+open _root_.MiniRust.LLBC.Reg
 open _root_.LLBC _root_.LLBC.Poly _root_.LLBC.IrisExt _root_.LLBC.Showcases
 open _root_.Aeneas.HiRel _root_.Aeneas.Stdlib _root_.Aeneas.Sym _root_.Aeneas.ITree
 
@@ -63,7 +73,7 @@ section CrateBundleEnumAlign
 /-- Computable alignment check for a single `TypeDecl` `id` (`[P2-B118-1]`): every `.Enum k_vs`
     in `krate` has `Nodup` discriminants fitting in signed `I128`, and whenever `id` is present in
     `bundle.adts` (unpruned), it lowers to a non-`Box` `.Enum b_vs` with matching discriminants. -/
-def checkEnumDeclAlign (bundle : PolyBundle) (id : Nat) (td : MiniRust.LLBC.TypeDecl) : Bool :=
+def checkEnumDeclAlign (bundle : PolyBundle) (id : Nat) (td : MiniRust.LLBC.Reg.TypeDecl) : Bool :=
   match td.kind with
   | .Enum k_vs =>
     decide ((k_vs.map (·.discriminant.value)).Nodup) &&
@@ -80,7 +90,7 @@ def checkEnumDeclAlign (bundle : PolyBundle) (id : Nat) (td : MiniRust.LLBC.Type
 
 /-- Reverse alignment check ensuring every `.Enum` in `bundle.adts` originates from a non-`OwnedBox`
     `.Enum` declaration in `krate.typeDecls` at the same `adt.id`. -/
-def checkBundleEnumBack (krate : MiniRust.LLBC.Crate) (adt : PolyAdtDecl) : Bool :=
+def checkBundleEnumBack (krate : MiniRust.LLBC.Reg.Crate) (adt : PolyAdtDecl) : Bool :=
   match adt.kind with
   | .Enum _ =>
     match (krate.typeDecls[adt.id]?).join with
@@ -93,20 +103,20 @@ def checkBundleEnumBack (krate : MiniRust.LLBC.Crate) (adt : PolyAdtDecl) : Bool
   | _ => true
 
 /-- Bidirectional computable alignment between `krate.typeDecls` and `bundle.adts` for all enums. -/
-def checkCrateBundleEnumsAlign (krate : MiniRust.LLBC.Crate) (bundle : PolyBundle) : Bool :=
+def checkCrateBundleEnumsAlign (krate : MiniRust.LLBC.Reg.Crate) (bundle : PolyBundle) : Bool :=
   (krate.typeDecls.toList.zipIdx.all fun (td?, id) =>
     match td? with
     | some td => checkEnumDeclAlign bundle id td
     | none => true) &&
   bundle.adts.toList.all (checkBundleEnumBack krate)
 
-/-- Computable `PolyTyId` finder scanning `bundle.polyTypes` for a `TyLowers` witness of `ty`. -/
-def findLoweredPolyTyId? (krate : MiniRust.LLBC.Crate) (ptrSize : Nat)
-    (bundle : PolyBundle) (ty : MiniRust.LLBC.Ty) : Option PolyTyId :=
+/-- Computable `PolyTyId` finder scanning `bundle.polyTypes` for a `TyLowers` witness of erased `ty`. -/
+def findLoweredPolyTyId? (krate : _root_.MiniRust.LLBC.Crate) (ptrSize : Nat)
+    (bundle : PolyBundle) (ty : _root_.MiniRust.LLBC.Ty) : Option PolyTyId :=
   (List.range bundle.polyTypes.size).find? (fun ptId => LLBC.checkTyLowers krate ptrSize bundle ty ptId)
 
-theorem findLoweredPolyTyId?_lowers {krate : MiniRust.LLBC.Crate} {ptrSize : Nat}
-    {bundle : PolyBundle} {ty : MiniRust.LLBC.Ty} {ptId : PolyTyId}
+theorem findLoweredPolyTyId?_lowers {krate : _root_.MiniRust.LLBC.Crate} {ptrSize : Nat}
+    {bundle : PolyBundle} {ty : _root_.MiniRust.LLBC.Ty} {ptId : PolyTyId}
     (h : findLoweredPolyTyId? krate ptrSize bundle ty = some ptId) :
     LLBC.TyLowers krate ptrSize bundle ty ptId :=
   List.find?_some h
@@ -125,9 +135,9 @@ theorem findAdt?_ok_of_resolvePoly?
   | error e => simp [hadt] at hres
   | ok adt => exact ⟨adt, rfl⟩
 
-theorem checkCrateBundleEnumsAlign_forward {krate : MiniRust.LLBC.Crate} {bundle : PolyBundle}
+theorem checkCrateBundleEnumsAlign_forward {krate : MiniRust.LLBC.Reg.Crate} {bundle : PolyBundle}
     (halign : checkCrateBundleEnumsAlign krate bundle = true)
-    {id : Nat} {td : MiniRust.LLBC.TypeDecl} {k_vs : List MiniRust.LLBC.VariantDecl}
+    {id : Nat} {td : MiniRust.LLBC.Reg.TypeDecl} {k_vs : List MiniRust.LLBC.Reg.VariantDecl}
     (htd : (krate.typeDecls[id]?).join = some td) (hkind : td.kind = .Enum k_vs) :
     (k_vs.map (·.discriminant.value)).Nodup ∧
     (∀ vd ∈ k_vs, (_root_.Aeneas.Std.IScalar.ofInt? 64 .I128 vd.discriminant.value).isSome = true) ∧
@@ -170,7 +180,7 @@ theorem checkCrateBundleEnumsAlign_forward {krate : MiniRust.LLBC.Crate} {bundle
           exact ⟨b_vs, rfl, rfl, hrem⟩
         | _ => simp [hbox, hbk] at hrem
 
-theorem checkCrateBundleEnumsAlign_reverse {krate : MiniRust.LLBC.Crate} {bundle : PolyBundle}
+theorem checkCrateBundleEnumsAlign_reverse {krate : MiniRust.LLBC.Reg.Crate} {bundle : PolyBundle}
     (halign : checkCrateBundleEnumsAlign krate bundle = true)
     {id : Nat} {adt : PolyAdtDecl} {b_vs : List (String × Int × List PolyTyId)}
     (hadt : findAdt? bundle id = .ok adt) (hkind : adt.kind = .Enum b_vs) :
@@ -215,9 +225,9 @@ theorem checkCrateBundleEnumsAlign_reverse {krate : MiniRust.LLBC.Crate} {bundle
 /-- Concrete discharger for `BodySoundLinkInputs.hrefId` from `checkCrateBundleEnumsAlign`:
     `variantDiscriminant? bundle ref.id vid = .ok disc` forces `ref.id` to be a non-`OwnedBox`
     `.Enum` in `krate.typeDecls`, which `SymTy.ofLLBCTy?` never alias-unfolds, so `ref.id = tid`. -/
-theorem mkHrefId_of_bundleEnumsAlign {krate : MiniRust.LLBC.Crate} {aliasFuel : Nat}
+theorem mkHrefId_of_bundleEnumsAlign {krate : MiniRust.LLBC.Reg.Crate} {aliasFuel : Nat}
     {bundle : PolyBundle} (halign : checkCrateBundleEnumsAlign krate bundle = true)
-    (dest : MiniRust.LLBC.Place) (ref : MiniRust.LLBC.TypeDeclRef) (tid : TypeDeclId)
+    (dest : MiniRust.LLBC.Reg.Place) (ref : MiniRust.LLBC.Reg.TypeDeclRef) (tid : TypeDeclId)
     (rs : List RegionVar) (ts : List SymTy) (cs : List Int) (trs : List SymTraitRef)
     (vid : VariantId) (disc : Int)
     (hdest : dest.ty = .Adt ref)
@@ -281,8 +291,8 @@ theorem mkHrefId_of_bundleEnumsAlign {krate : MiniRust.LLBC.Crate} {aliasFuel : 
         exact hsub.1
     | _ => simp [hbk] at hdisc
 
-theorem tyLowers_adt_getPolyTy? {krate : MiniRust.LLBC.Crate} {ptrSize : Nat}
-    {bundle : PolyBundle} {ref : MiniRust.LLBC.TypeDeclRef} {ptId : PolyTyId}
+theorem tyLowers_adt_getPolyTy? {krate : _root_.MiniRust.LLBC.Crate} {ptrSize : Nat}
+    {bundle : PolyBundle} {ref : _root_.MiniRust.LLBC.TypeDeclRef} {ptId : PolyTyId}
     (hnBox : ((ref.builtin == some BuiltinTy.Box) ||
       ((LLBC.getTypeDecl? krate ref.id).map LLBC.isBoxTypeDecl |>.getD false)) = false)
     (hnNN : LLBC.isNonNullRef krate ref = false)
@@ -455,7 +465,7 @@ theorem live_place_pts_variant_mem_rVariants {T : Type} [Target T]
   isplitr; · ipureintro; exact hdec
   iframe Hraw Hvv
 
-private theorem valMatchesErasedTy_variant_enum_aux {krate : MiniRust.LLBC.Crate}
+private theorem valMatchesErasedTy_variant_enum_aux {krate : MiniRust.LLBC.Reg.Crate}
     {opaqueAdts : List TypeDeclId} {tyId : TypeDeclId} {vid : VariantId}
     {disc : Int} {fs : List SymVal} :
     ∀ (fuel : Nat) (adtTy : SymTy),
@@ -498,8 +508,8 @@ private theorem valMatchesErasedTy_variant_enum_aux {krate : MiniRust.LLBC.Crate
       rw [valMatchesErasedTy.eq_def] at h; cases h
 
 theorem readTargetVal_variant_enum_inv {Eff : _root_.ITree.Effect.{0}}
-    {krate : MiniRust.LLBC.Crate} {opaqueAdts : List TypeDeclId}
-    {fd : MiniRust.LLBC.FunDecl} {ctx : PolyTyCtx Eff krate fd}
+    {krate : MiniRust.LLBC.Reg.Crate} {opaqueAdts : List TypeDeclId}
+    {fd : MiniRust.LLBC.Reg.FunDecl} {ctx : PolyTyCtx Eff krate fd}
     {sglob : StaticGlobalSig Eff krate fd ctx} {Ω : SymState}
     {t : SymReadTarget} {tyId : TypeDeclId} {vid : VariantId}
     {disc : Int} {fs : List SymVal} {adtTy : SymTy}
@@ -540,7 +550,7 @@ private theorem nodup_getElem_inj {α : Type} :
     dsimp only [List.getElem_cons_succ] at heq
     exact congrArg Nat.succ (nodup_getElem_inj hnd.2 _ _ heq)
 
-theorem expandSymEnum_find_branch_inv {krate : MiniRust.LLBC.Crate}
+theorem expandSymEnum_find_branch_inv {krate : MiniRust.LLBC.Reg.Crate}
     {opaqueAdts : List TypeDeclId} {Ω₁ : SymState} {t : SymLoanTarget}
     {tyId : TypeDeclId} {enumBranches : List ExpandEnumBranch}
     {disc : Int} {br : ExpandEnumBranch}
@@ -560,7 +570,7 @@ theorem expandSymEnum_find_branch_inv {krate : MiniRust.LLBC.Crate}
   have hbr_b : (br.disc == disc) = true :=
     @List.find?_some _ (fun b : ExpandEnumBranch => b.disc == disc) _ _ hfind
   have hbr_disc : br.disc = disc := beq_iff_eq.mp hbr_b
-  have hcommon : ∃ (td : MiniRust.LLBC.TypeDecl) (k_vs : List MiniRust.LLBC.VariantDecl),
+  have hcommon : ∃ (td : MiniRust.LLBC.Reg.TypeDecl) (k_vs : List MiniRust.LLBC.Reg.VariantDecl),
       (krate.typeDecls[tyId]?).join = some td ∧
       td.kind = .Enum k_vs ∧
       enumBranches.length = k_vs.length ∧
@@ -594,8 +604,8 @@ theorem expandSymEnum_find_branch_inv {krate : MiniRust.LLBC.Crate}
   exact Option.some.inj hbj.symm
 
 theorem readTargetVal_of_symEnumHole {Eff : _root_.ITree.Effect.{0}}
-    {krate : MiniRust.LLBC.Crate} {opaqueAdts : List TypeDeclId}
-    {fd : MiniRust.LLBC.FunDecl} {ctx : PolyTyCtx Eff krate fd}
+    {krate : MiniRust.LLBC.Reg.Crate} {opaqueAdts : List TypeDeclId}
+    {fd : MiniRust.LLBC.Reg.FunDecl} {ctx : PolyTyCtx Eff krate fd}
     {sglob : StaticGlobalSig Eff krate fd ctx} {Ω₁ : SymState}
     {h_scrut : SymHole} {v : SymVal} {σ : SymId} {tyId : TypeDeclId}
     {rs : List RegionVar} {ts : List SymTy} {cs : List Int} {trs : List SymTraitRef}
@@ -615,8 +625,8 @@ section ComputableStmtBodyAstWf
 
 mutual
   /-- Generic computable statement-tree walker checking `onNode` on every statement in a tree. -/
-  def checkStmtTree (onNode : MiniRust.LLBC.Statement → Bool) :
-      MiniRust.LLBC.Statement → Bool
+  def checkStmtTree (onNode : MiniRust.LLBC.Reg.Statement → Bool) :
+      MiniRust.LLBC.Reg.Statement → Bool
     | s@(.Switch _ brs) => onNode s && checkBlockListTree onNode brs
     | s@(.Drop _ _ _ ⟨uw_ss⟩) | s@(.Assert _ ⟨uw_ss⟩) | s@(.Call _ _ ⟨uw_ss⟩)
     | s@(.Panic _ ⟨uw_ss⟩) | s@(.Loop ⟨uw_ss⟩) =>
@@ -624,27 +634,27 @@ mutual
     | s => onNode s
   termination_by s => sizeOf s
 
-  def checkStmtsTree (onNode : MiniRust.LLBC.Statement → Bool) :
-      List MiniRust.LLBC.Statement → Bool
+  def checkStmtsTree (onNode : MiniRust.LLBC.Reg.Statement → Bool) :
+      List MiniRust.LLBC.Reg.Statement → Bool
     | [] => true
     | s :: ss => checkStmtTree onNode s && checkStmtsTree onNode ss
   termination_by ss => sizeOf ss
 
-  def checkBlockListTree (onNode : MiniRust.LLBC.Statement → Bool) :
-      List MiniRust.LLBC.Block → Bool
+  def checkBlockListTree (onNode : MiniRust.LLBC.Reg.Statement → Bool) :
+      List MiniRust.LLBC.Reg.Block → Bool
     | [] => true
     | ⟨b_ss⟩ :: bs => checkStmtsTree onNode b_ss && checkBlockListTree onNode bs
   termination_by bs => sizeOf bs
 end
 
-theorem checkStmtTree_onNode {onNode : MiniRust.LLBC.Statement → Bool}
-    {s : MiniRust.LLBC.Statement} (h : checkStmtTree onNode s = true) :
+theorem checkStmtTree_onNode {onNode : MiniRust.LLBC.Reg.Statement → Bool}
+    {s : MiniRust.LLBC.Reg.Statement} (h : checkStmtTree onNode s = true) :
     onNode s = true := by
   unfold checkStmtTree at h
   split at h <;> first | exact ((Bool.and_eq_true _ _).mp h).1 | exact h
 
-theorem checkStmtsTree_mem {onNode : MiniRust.LLBC.Statement → Bool} :
-    ∀ {ss : List MiniRust.LLBC.Statement},
+theorem checkStmtsTree_mem {onNode : MiniRust.LLBC.Reg.Statement → Bool} :
+    ∀ {ss : List MiniRust.LLBC.Reg.Statement},
       checkStmtsTree onNode ss = true → ∀ s ∈ ss, checkStmtTree onNode s = true
   | [], _, _, hs => False.elim (List.not_mem_nil hs)
   | _ :: _, h, s, hs => by
@@ -654,8 +664,8 @@ theorem checkStmtsTree_mem {onNode : MiniRust.LLBC.Statement → Bool} :
     · exact h0
     · exact checkStmtsTree_mem hrest s htl
 
-theorem checkBlockListTree_mem {onNode : MiniRust.LLBC.Statement → Bool} :
-    ∀ {brs : List MiniRust.LLBC.Block},
+theorem checkBlockListTree_mem {onNode : MiniRust.LLBC.Reg.Statement → Bool} :
+    ∀ {brs : List MiniRust.LLBC.Reg.Block},
       checkBlockListTree onNode brs = true →
       ∀ b ∈ brs, ∀ s ∈ b.statements, checkStmtTree onNode s = true
   | [], _, _, hb, _, _ => False.elim (List.not_mem_nil hb)
@@ -666,7 +676,7 @@ theorem checkBlockListTree_mem {onNode : MiniRust.LLBC.Statement → Bool} :
     · exact checkStmtsTree_mem h0 s hs
     · exact checkBlockListTree_mem hrest b htl s hs
 
-theorem checkStmtTree_closed (onNode : MiniRust.LLBC.Statement → Bool) :
+theorem checkStmtTree_closed (onNode : MiniRust.LLBC.Reg.Statement → Bool) :
     StmtPredClosed (fun s => checkStmtTree onNode s = true) := by
   refine ⟨fun ⟨b_ss⟩ h s hs => ?_, fun d brs h b hb s hs => ?_⟩
   · unfold checkStmtTree at h
@@ -674,22 +684,34 @@ theorem checkStmtTree_closed (onNode : MiniRust.LLBC.Statement → Bool) :
   · unfold checkStmtTree at h
     exact checkBlockListTree_mem ((Bool.and_eq_true _ _).mp h).2 b hb s hs
 
-def checkPlaceAndFdAstWf (krate : MiniRust.LLBC.Crate) (fd : MiniRust.LLBC.FunDecl)
-    (aliasFuel : Nat) (pl : MiniRust.LLBC.Place) : Bool :=
+def checkPlaceAndFdAstWf (krate : MiniRust.LLBC.Reg.Crate) (fd : MiniRust.LLBC.Reg.FunDecl)
+    (aliasFuel : Nat) (pl : MiniRust.LLBC.Reg.Place) : Bool :=
   checkPlaceAstWf krate fd aliasFuel pl && fdPlaceAstWf krate fd aliasFuel pl
 
-def checkOperandAndFdAstWf (krate : MiniRust.LLBC.Crate) (fd : MiniRust.LLBC.FunDecl)
-    (aliasFuel : Nat) (op : MiniRust.LLBC.Operand) : Bool :=
+def checkOperandAndFdAstWf (krate : MiniRust.LLBC.Reg.Crate) (fd : MiniRust.LLBC.Reg.FunDecl)
+    (aliasFuel : Nat) (op : MiniRust.LLBC.Reg.Operand) : Bool :=
   checkOperandAstWf krate fd aliasFuel op && fdOperandAstWf krate fd aliasFuel op
 
-def checkStmtAstNodeWith (krate : MiniRust.LLBC.Crate) (bundle : PolyBundle)
-    (checkPlace : MiniRust.LLBC.Place → Bool)
-    (checkRval : MiniRust.LLBC.Rvalue → MiniRust.LLBC.Ty → Bool)
-    (checkOp : MiniRust.LLBC.Operand → Bool) : MiniRust.LLBC.Statement → Bool
+def isBoxAggregateRval (krate : MiniRust.LLBC.Reg.Crate) (destTy : MiniRust.LLBC.Reg.Ty)
+    (rv : MiniRust.LLBC.Reg.Rvalue) : Bool :=
+  LLBC.isLoweredBoxTy krate.erase destTy.erase &&
+    match rv with
+    | .Aggregate (.Adt _ none none) (_ :: _) => true
+    | _ => false
+
+def checkStmtAstNodeWith (krate : MiniRust.LLBC.Reg.Crate) (bundle : PolyBundle)
+    (checkPlace : MiniRust.LLBC.Reg.Place → Bool)
+    (checkRval : MiniRust.LLBC.Reg.Rvalue → MiniRust.LLBC.Reg.Ty → Bool)
+    (checkOp : MiniRust.LLBC.Reg.Operand → Bool) : MiniRust.LLBC.Reg.Statement → Bool
   | .Assign dest rv =>
     checkPlace dest &&
-    checkRval rv dest.ty &&
-    (findLoweredPolyTyId? krate 8 bundle dest.ty).isSome
+    (if isBoxAggregateRval krate dest.ty rv then
+      match rv with
+      | .Aggregate _ ops => ops.all checkOp
+      | _ => true
+    else
+      checkRval rv dest.ty &&
+      (findLoweredPolyTyId? krate.erase 8 bundle dest.ty.erase).isSome)
   | .SetDiscriminant pl _ | .PlaceMention pl | .Drop pl _ _ _ =>
     checkPlace pl
   | .Assert a _ =>
@@ -700,162 +722,184 @@ def checkStmtAstNodeWith (krate : MiniRust.LLBC.Crate) (bundle : PolyBundle)
     checkOp data.scrutinee &&
     match data.scrutinee with
     | .Copy pl =>
-      if LLBC.isEnumPlaceTy krate pl.ty then
+      if LLBC.isEnumPlaceTy krate.erase pl.ty.erase then
         checkPlace pl &&
         checkRval (.Discriminant pl) (.Scalar (.Integer (.Signed .I128))) &&
-        (findLoweredPolyTyId? krate 8 bundle pl.ty).isSome
+        (findLoweredPolyTyId? krate.erase 8 bundle pl.ty.erase).isSome
       else true
     | _ => true
   | _ => true
 
-def checkStmtBodyAstWfWith (krate : MiniRust.LLBC.Crate) (bundle : PolyBundle)
-    (checkPlace : MiniRust.LLBC.Place → Bool)
-    (checkRval : MiniRust.LLBC.Rvalue → MiniRust.LLBC.Ty → Bool)
-    (checkOp : MiniRust.LLBC.Operand → Bool) : MiniRust.LLBC.Statement → Bool :=
+def checkStmtBodyAstWfWith (krate : MiniRust.LLBC.Reg.Crate) (bundle : PolyBundle)
+    (checkPlace : MiniRust.LLBC.Reg.Place → Bool)
+    (checkRval : MiniRust.LLBC.Reg.Rvalue → MiniRust.LLBC.Reg.Ty → Bool)
+    (checkOp : MiniRust.LLBC.Reg.Operand → Bool) : MiniRust.LLBC.Reg.Statement → Bool :=
   checkStmtTree (checkStmtAstNodeWith krate bundle checkPlace checkRval checkOp)
 
-def checkStmtsBodyAstWfWith (krate : MiniRust.LLBC.Crate) (bundle : PolyBundle)
-    (checkPlace : MiniRust.LLBC.Place → Bool)
-    (checkRval : MiniRust.LLBC.Rvalue → MiniRust.LLBC.Ty → Bool)
-    (checkOp : MiniRust.LLBC.Operand → Bool) : List MiniRust.LLBC.Statement → Bool :=
+def checkStmtsBodyAstWfWith (krate : MiniRust.LLBC.Reg.Crate) (bundle : PolyBundle)
+    (checkPlace : MiniRust.LLBC.Reg.Place → Bool)
+    (checkRval : MiniRust.LLBC.Reg.Rvalue → MiniRust.LLBC.Reg.Ty → Bool)
+    (checkOp : MiniRust.LLBC.Reg.Operand → Bool) : List MiniRust.LLBC.Reg.Statement → Bool :=
   checkStmtsTree (checkStmtAstNodeWith krate bundle checkPlace checkRval checkOp)
 
-def checkBlockListBodyAstWfWith (krate : MiniRust.LLBC.Crate) (bundle : PolyBundle)
-    (checkPlace : MiniRust.LLBC.Place → Bool)
-    (checkRval : MiniRust.LLBC.Rvalue → MiniRust.LLBC.Ty → Bool)
-    (checkOp : MiniRust.LLBC.Operand → Bool) : List MiniRust.LLBC.Block → Bool :=
+def checkBlockListBodyAstWfWith (krate : MiniRust.LLBC.Reg.Crate) (bundle : PolyBundle)
+    (checkPlace : MiniRust.LLBC.Reg.Place → Bool)
+    (checkRval : MiniRust.LLBC.Reg.Rvalue → MiniRust.LLBC.Reg.Ty → Bool)
+    (checkOp : MiniRust.LLBC.Reg.Operand → Bool) : List MiniRust.LLBC.Reg.Block → Bool :=
   checkBlockListTree (checkStmtAstNodeWith krate bundle checkPlace checkRval checkOp)
 
 /-- Concrete statement AST checker instantiated at `checkPlaceAndFdAstWf`, `checkRvalAstWf`, and
     `checkOperandAndFdAstWf` (`fd`-scoped, Batch 129 `[Companion-3]` + Pass-5 `hpl_ast`). -/
-def checkStmtBodyAstWf (krate : MiniRust.LLBC.Crate) (bundle : PolyBundle)
-    (fd : MiniRust.LLBC.FunDecl) (aliasFuel : Nat) (s : MiniRust.LLBC.Statement) : Bool :=
+def checkStmtBodyAstWf (krate : MiniRust.LLBC.Reg.Crate) (bundle : PolyBundle)
+    (fd : MiniRust.LLBC.Reg.FunDecl) (aliasFuel : Nat) (s : MiniRust.LLBC.Reg.Statement) : Bool :=
   checkStmtBodyAstWfWith krate bundle
     (checkPlaceAndFdAstWf krate fd aliasFuel)
     (checkRvalAstWf krate fd aliasFuel)
     (checkOperandAndFdAstWf krate fd aliasFuel) s
 
-def checkStmtsBodyAstWf (krate : MiniRust.LLBC.Crate) (bundle : PolyBundle)
-    (fd : MiniRust.LLBC.FunDecl) (aliasFuel : Nat) (ss : List MiniRust.LLBC.Statement) : Bool :=
+def checkStmtsBodyAstWf (krate : MiniRust.LLBC.Reg.Crate) (bundle : PolyBundle)
+    (fd : MiniRust.LLBC.Reg.FunDecl) (aliasFuel : Nat) (ss : List MiniRust.LLBC.Reg.Statement) : Bool :=
   checkStmtsBodyAstWfWith krate bundle
     (checkPlaceAndFdAstWf krate fd aliasFuel)
     (checkRvalAstWf krate fd aliasFuel)
     (checkOperandAndFdAstWf krate fd aliasFuel) ss
 
-def checkBlockListBodyAstWf (krate : MiniRust.LLBC.Crate) (bundle : PolyBundle)
-    (fd : MiniRust.LLBC.FunDecl) (aliasFuel : Nat) (brs : List MiniRust.LLBC.Block) : Bool :=
+def checkBlockListBodyAstWf (krate : MiniRust.LLBC.Reg.Crate) (bundle : PolyBundle)
+    (fd : MiniRust.LLBC.Reg.FunDecl) (aliasFuel : Nat) (brs : List MiniRust.LLBC.Reg.Block) : Bool :=
   checkBlockListBodyAstWfWith krate bundle
     (checkPlaceAndFdAstWf krate fd aliasFuel)
     (checkRvalAstWf krate fd aliasFuel)
     (checkOperandAndFdAstWf krate fd aliasFuel) brs
 
-def checkFunBodyAstWf (krate : MiniRust.LLBC.Crate) (bundle : PolyBundle)
-    (aliasFuel : Nat) (fd : MiniRust.LLBC.FunDecl) : Bool :=
+def checkFunBodyAstWf (krate : MiniRust.LLBC.Reg.Crate) (bundle : PolyBundle)
+    (aliasFuel : Nat) (fd : MiniRust.LLBC.Reg.FunDecl) : Bool :=
   match fd.body with
   | some sb => checkStmtsBodyAstWf krate bundle fd aliasFuel sb.body.statements
   | none => true
 
 /-- Canonical `fd`-scoped `stmtWf` predicate for `BodySoundLinkInputs`. -/
-def stmtBodyAstWf (krate : MiniRust.LLBC.Crate) (bundle : PolyBundle)
-    (fd : MiniRust.LLBC.FunDecl) (aliasFuel : Nat) : MiniRust.LLBC.Statement → Prop :=
+def stmtBodyAstWf (krate : MiniRust.LLBC.Reg.Crate) (bundle : PolyBundle)
+    (fd : MiniRust.LLBC.Reg.FunDecl) (aliasFuel : Nat) : MiniRust.LLBC.Reg.Statement → Prop :=
   fun s => checkStmtBodyAstWf krate bundle fd aliasFuel s = true
 
-theorem checkStmtsBodyAstWfWith_mem {krate : MiniRust.LLBC.Crate} {bundle : PolyBundle}
-    {checkPlace : MiniRust.LLBC.Place → Bool}
-    {checkRval : MiniRust.LLBC.Rvalue → MiniRust.LLBC.Ty → Bool}
-    {checkOp : MiniRust.LLBC.Operand → Bool}
-    {ss : List MiniRust.LLBC.Statement}
+theorem checkStmtsBodyAstWfWith_mem {krate : MiniRust.LLBC.Reg.Crate} {bundle : PolyBundle}
+    {checkPlace : MiniRust.LLBC.Reg.Place → Bool}
+    {checkRval : MiniRust.LLBC.Reg.Rvalue → MiniRust.LLBC.Reg.Ty → Bool}
+    {checkOp : MiniRust.LLBC.Reg.Operand → Bool}
+    {ss : List MiniRust.LLBC.Reg.Statement}
     (h : checkStmtsBodyAstWfWith krate bundle checkPlace checkRval checkOp ss = true) :
     ∀ s ∈ ss, checkStmtBodyAstWfWith krate bundle checkPlace checkRval checkOp s = true :=
   checkStmtsTree_mem h
 
-theorem checkBlockListBodyAstWfWith_mem {krate : MiniRust.LLBC.Crate} {bundle : PolyBundle}
-    {checkPlace : MiniRust.LLBC.Place → Bool}
-    {checkRval : MiniRust.LLBC.Rvalue → MiniRust.LLBC.Ty → Bool}
-    {checkOp : MiniRust.LLBC.Operand → Bool}
-    {brs : List MiniRust.LLBC.Block}
+theorem checkBlockListBodyAstWfWith_mem {krate : MiniRust.LLBC.Reg.Crate} {bundle : PolyBundle}
+    {checkPlace : MiniRust.LLBC.Reg.Place → Bool}
+    {checkRval : MiniRust.LLBC.Reg.Rvalue → MiniRust.LLBC.Reg.Ty → Bool}
+    {checkOp : MiniRust.LLBC.Reg.Operand → Bool}
+    {brs : List MiniRust.LLBC.Reg.Block}
     (h : checkBlockListBodyAstWfWith krate bundle checkPlace checkRval checkOp brs = true) :
     ∀ b ∈ brs, ∀ s ∈ b.statements, checkStmtBodyAstWfWith krate bundle checkPlace checkRval checkOp s = true :=
   checkBlockListTree_mem h
 
-theorem mkStmtWfClosed (krate : MiniRust.LLBC.Crate) (bundle : PolyBundle)
-    (fd : MiniRust.LLBC.FunDecl) (aliasFuel : Nat) :
+theorem mkStmtWfClosed (krate : MiniRust.LLBC.Reg.Crate) (bundle : PolyBundle)
+    (fd : MiniRust.LLBC.Reg.FunDecl) (aliasFuel : Nat) :
     StmtPredClosed (stmtBodyAstWf krate bundle fd aliasFuel) :=
   checkStmtTree_closed _
 
 theorem mkBodyStmtWf_of_check
-    {T : Type} [Target T] {GF : BundledGFunctors} {hlc : HasLC}
-    [InvGS_gen hlc GF] [BasicMemGS T GF] [OutputGS GF] [ThreadStatusGS GF] [ParLockGS GF] [LLBCBaseGS GF]
-    {pc : ProgCtx T} {sem : SemCtx T GF pc}
-    {krate : MiniRust.LLBC.Crate} {aliasFuel : Nat} {fd : MiniRust.LLBC.FunDecl}
-    (ac : AstFunCtx T GF pc sem) (hfd : ac.fd = fd)
-    (hfun : checkFunBodyAstWf krate pc.bundle aliasFuel fd = true) :
-    ∀ s ∈ ac.sb.body.statements, stmtBodyAstWf krate pc.bundle fd aliasFuel s := by
+    {krate : MiniRust.LLBC.Reg.Crate} {bundle : PolyBundle} {aliasFuel : Nat}
+    {fd : MiniRust.LLBC.Reg.FunDecl}
+    (hfun : checkFunBodyAstWf krate bundle aliasFuel fd = true) :
+    ∀ s ∈ (fd.body.map (fun sb => sb.body.statements)).getD [],
+      stmtBodyAstWf krate bundle fd aliasFuel s := by
   unfold checkFunBodyAstWf checkStmtsBodyAstWf checkStmtsBodyAstWfWith at hfun
-  have hsb' : fd.body = some ac.sb := hfd ▸ ac.hsb
-  rw [hsb'] at hfun
-  exact checkStmtsTree_mem hfun
+  cases hsb : fd.body with
+  | none => intro s hs; simp at hs
+  | some sb =>
+    rw [hsb] at hfun
+    simpa using checkStmtsTree_mem hfun
 
-theorem mkStmtToRvalWf {krate : MiniRust.LLBC.Crate} {bundle : PolyBundle}
-    {fd : MiniRust.LLBC.FunDecl} {aliasFuel : Nat}
-    (dest : MiniRust.LLBC.Place) (rv : MiniRust.LLBC.Rvalue)
+theorem mkStmtToRvalWf {krate : MiniRust.LLBC.Reg.Crate} {bundle : PolyBundle}
+    {fd : MiniRust.LLBC.Reg.FunDecl} {aliasFuel : Nat}
+    (dest : MiniRust.LLBC.Reg.Place) (rv : MiniRust.LLBC.Reg.Rvalue)
+    (hnotBox : LLBC.isLoweredBoxTy krate.erase dest.ty.erase = false ∨
+      ∀ ref ptrOp extraOps, rv ≠ .Aggregate (.Adt ref none none) (ptrOp :: extraOps))
     (h : stmtBodyAstWf krate bundle fd aliasFuel (.Assign dest rv)) :
     checkRvalAstWf krate fd aliasFuel rv dest.ty = true ∧
-    ∃ pty, LLBC.TyLowers krate 8 bundle dest.ty pty := by
+    ∃ pty, LLBC.TyLowers krate.erase 8 bundle dest.ty.erase pty := by
+  have hboxF : isBoxAggregateRval krate dest.ty rv = false := by
+    unfold isBoxAggregateRval
+    rcases hnotBox with h1 | h2
+    · simp [h1]
+    · cases rv with
+      | Aggregate ak ops =>
+        cases ak with
+        | Adt ref vid? fid? =>
+          cases vid? with
+          | none =>
+            cases fid? with
+            | none =>
+              cases ops with
+              | nil => simp
+              | cons ptrOp extraOps => exact False.elim (h2 ref ptrOp extraOps rfl)
+            | some _ => simp
+          | some _ => simp
+        | _ => simp
+      | _ => simp
   have hnode := checkStmtTree_onNode h
   dsimp only [checkStmtAstNodeWith] at hnode
-  have ⟨h12, h3⟩ := (Bool.and_eq_true _ _).mp hnode
-  have ⟨_, hrv⟩ := (Bool.and_eq_true _ _).mp h12
+  rw [hboxF] at hnode
+  dsimp only [Bool.false_eq_true, ↓reduceIte] at hnode
+  have ⟨_, hrest⟩ := (Bool.and_eq_true _ _).mp hnode
+  have ⟨hrv, h3⟩ := (Bool.and_eq_true _ _).mp hrest
   obtain ⟨pty, hpt⟩ := Option.isSome_iff_exists.mp h3
   exact ⟨hrv, pty, findLoweredPolyTyId?_lowers hpt⟩
 
-theorem mkStmtToAssignPlaceWf {krate : MiniRust.LLBC.Crate} {bundle : PolyBundle}
-    {fd : MiniRust.LLBC.FunDecl} {aliasFuel : Nat}
-    (dest : MiniRust.LLBC.Place) (rv : MiniRust.LLBC.Rvalue)
+theorem mkStmtToAssignPlaceWf {krate : MiniRust.LLBC.Reg.Crate} {bundle : PolyBundle}
+    {fd : MiniRust.LLBC.Reg.FunDecl} {aliasFuel : Nat}
+    (dest : MiniRust.LLBC.Reg.Place) (rv : MiniRust.LLBC.Reg.Rvalue)
     (h : stmtBodyAstWf krate bundle fd aliasFuel (.Assign dest rv)) :
     checkPlaceAstWf krate fd aliasFuel dest = true ∧
     fdPlaceAstWf krate fd aliasFuel dest = true := by
   have hnode := checkStmtTree_onNode h
   dsimp only [checkStmtAstNodeWith, checkPlaceAndFdAstWf] at hnode
-  have ⟨h12, _⟩ := (Bool.and_eq_true _ _).mp hnode
-  exact (Bool.and_eq_true _ _).mp ((Bool.and_eq_true _ _).mp h12).1
+  exact (Bool.and_eq_true _ _).mp ((Bool.and_eq_true _ _).mp hnode).1
 
-theorem mkStmtToSetDiscrPlaceWf {krate : MiniRust.LLBC.Crate} {bundle : PolyBundle}
-    {fd : MiniRust.LLBC.FunDecl} {aliasFuel : Nat}
-    (pl : MiniRust.LLBC.Place) (vid : VariantId)
+theorem mkStmtToSetDiscrPlaceWf {krate : MiniRust.LLBC.Reg.Crate} {bundle : PolyBundle}
+    {fd : MiniRust.LLBC.Reg.FunDecl} {aliasFuel : Nat}
+    (pl : MiniRust.LLBC.Reg.Place) (vid : VariantId)
     (h : stmtBodyAstWf krate bundle fd aliasFuel (.SetDiscriminant pl vid)) :
     checkPlaceAstWf krate fd aliasFuel pl = true ∧
     fdPlaceAstWf krate fd aliasFuel pl = true :=
   (Bool.and_eq_true _ _).mp (checkStmtTree_onNode h)
 
-theorem mkStmtToPlaceMentionWf {krate : MiniRust.LLBC.Crate} {bundle : PolyBundle}
-    {fd : MiniRust.LLBC.FunDecl} {aliasFuel : Nat}
-    (pl : MiniRust.LLBC.Place)
+theorem mkStmtToPlaceMentionWf {krate : MiniRust.LLBC.Reg.Crate} {bundle : PolyBundle}
+    {fd : MiniRust.LLBC.Reg.FunDecl} {aliasFuel : Nat}
+    (pl : MiniRust.LLBC.Reg.Place)
     (h : stmtBodyAstWf krate bundle fd aliasFuel (.PlaceMention pl)) :
     checkPlaceAstWf krate fd aliasFuel pl = true ∧
     fdPlaceAstWf krate fd aliasFuel pl = true :=
   (Bool.and_eq_true _ _).mp (checkStmtTree_onNode h)
 
-theorem mkStmtToDropPlaceWf {krate : MiniRust.LLBC.Crate} {bundle : PolyBundle}
-    {fd : MiniRust.LLBC.FunDecl} {aliasFuel : Nat}
-    (pl : MiniRust.LLBC.Place) (fnPtr : MiniRust.LLBC.FnPtr) (kind : DropKind)
-    (uw : MiniRust.LLBC.Block)
+theorem mkStmtToDropPlaceWf {krate : MiniRust.LLBC.Reg.Crate} {bundle : PolyBundle}
+    {fd : MiniRust.LLBC.Reg.FunDecl} {aliasFuel : Nat}
+    (pl : MiniRust.LLBC.Reg.Place) (fnPtr : MiniRust.LLBC.Reg.FnPtr) (kind : DropKind)
+    (uw : MiniRust.LLBC.Reg.Block)
     (h : stmtBodyAstWf krate bundle fd aliasFuel (.Drop pl fnPtr kind uw)) :
     checkPlaceAstWf krate fd aliasFuel pl = true ∧
     fdPlaceAstWf krate fd aliasFuel pl = true :=
   (Bool.and_eq_true _ _).mp (checkStmtTree_onNode h)
 
-theorem mkStmtToAssertOpWf {krate : MiniRust.LLBC.Crate} {bundle : PolyBundle}
-    {fd : MiniRust.LLBC.FunDecl} {aliasFuel : Nat}
-    (a : MiniRust.LLBC.AssertData) (uw : MiniRust.LLBC.Block)
+theorem mkStmtToAssertOpWf {krate : MiniRust.LLBC.Reg.Crate} {bundle : PolyBundle}
+    {fd : MiniRust.LLBC.Reg.FunDecl} {aliasFuel : Nat}
+    (a : MiniRust.LLBC.Reg.AssertData) (uw : MiniRust.LLBC.Reg.Block)
     (h : stmtBodyAstWf krate bundle fd aliasFuel (.Assert a uw)) :
     checkOperandAstWf krate fd aliasFuel a.cond = true ∧
     fdOperandAstWf krate fd aliasFuel a.cond = true :=
   (Bool.and_eq_true _ _).mp (checkStmtTree_onNode h)
 
-theorem mkStmtToCallAstWf {krate : MiniRust.LLBC.Crate} {bundle : PolyBundle}
-    {fd : MiniRust.LLBC.FunDecl} {aliasFuel : Nat}
-    (c : MiniRust.LLBC.Call) (dest : MiniRust.LLBC.Place) (uw : MiniRust.LLBC.Block)
+theorem mkStmtToCallAstWf {krate : MiniRust.LLBC.Reg.Crate} {bundle : PolyBundle}
+    {fd : MiniRust.LLBC.Reg.FunDecl} {aliasFuel : Nat}
+    (c : MiniRust.LLBC.Reg.Call) (dest : MiniRust.LLBC.Reg.Place) (uw : MiniRust.LLBC.Reg.Block)
     (h : stmtBodyAstWf krate bundle fd aliasFuel (.Call c dest uw)) :
     (checkPlaceAstWf krate fd aliasFuel dest = true ∧
      fdPlaceAstWf krate fd aliasFuel dest = true) ∧
@@ -868,111 +912,119 @@ theorem mkStmtToCallAstWf {krate : MiniRust.LLBC.Crate} {bundle : PolyBundle}
   · rw [List.all_eq_true] at ha ⊢
     exact fun op hop => ((Bool.and_eq_true _ _).mp (ha op hop)).2
 
-theorem mkStmtToSwitchOpWf {krate : MiniRust.LLBC.Crate} {bundle : PolyBundle}
-    {fd : MiniRust.LLBC.FunDecl} {aliasFuel : Nat}
-    (d : MiniRust.LLBC.SwitchData) (brs : List MiniRust.LLBC.Block)
+theorem mkStmtToCallFdAstWf {krate : MiniRust.LLBC.Reg.Crate} {bundle : PolyBundle}
+    {fd : MiniRust.LLBC.Reg.FunDecl} {aliasFuel : Nat}
+    (c : MiniRust.LLBC.Reg.Call) (dest : MiniRust.LLBC.Reg.Place) (uw : MiniRust.LLBC.Reg.Block)
+    (h : stmtBodyAstWf krate bundle fd aliasFuel (.Call c dest uw)) :
+    fdCallAstWf krate fd aliasFuel c dest = true := by
+  have hc := mkStmtToCallAstWf c dest uw h
+  exact (Bool.and_eq_true _ _).mpr ⟨hc.1.2, hc.2.2⟩
+
+theorem mkStmtToSwitchOpWf {krate : MiniRust.LLBC.Reg.Crate} {bundle : PolyBundle}
+    {fd : MiniRust.LLBC.Reg.FunDecl} {aliasFuel : Nat}
+    (d : MiniRust.LLBC.Reg.SwitchData) (brs : List MiniRust.LLBC.Reg.Block)
     (h : stmtBodyAstWf krate bundle fd aliasFuel (.Switch d brs)) :
     checkOperandAstWf krate fd aliasFuel d.scrutinee = true :=
   ((Bool.and_eq_true _ _).mp ((Bool.and_eq_true _ _).mp (checkStmtTree_onNode h)).1).1
 
-theorem mkStmtToSwitchFdOpWf {krate : MiniRust.LLBC.Crate} {bundle : PolyBundle}
-    {fd : MiniRust.LLBC.FunDecl} {aliasFuel : Nat}
-    (d : MiniRust.LLBC.SwitchData) (brs : List MiniRust.LLBC.Block)
+theorem mkStmtToSwitchFdOpWf {krate : MiniRust.LLBC.Reg.Crate} {bundle : PolyBundle}
+    {fd : MiniRust.LLBC.Reg.FunDecl} {aliasFuel : Nat}
+    (d : MiniRust.LLBC.Reg.SwitchData) (brs : List MiniRust.LLBC.Reg.Block)
     (h : stmtBodyAstWf krate bundle fd aliasFuel (.Switch d brs)) :
     fdOperandAstWf krate fd aliasFuel d.scrutinee = true :=
   ((Bool.and_eq_true _ _).mp ((Bool.and_eq_true _ _).mp (checkStmtTree_onNode h)).1).2
 
-theorem checkStmtBodyAstWf_switch_enum {krate : MiniRust.LLBC.Crate} {bundle : PolyBundle}
-    {fd : MiniRust.LLBC.FunDecl} {aliasFuel : Nat}
-    {d : MiniRust.LLBC.SwitchData} {brs : List MiniRust.LLBC.Block}
-    {pl : MiniRust.LLBC.Place}
+theorem checkStmtBodyAstWf_switch_enum {krate : MiniRust.LLBC.Reg.Crate} {bundle : PolyBundle}
+    {fd : MiniRust.LLBC.Reg.FunDecl} {aliasFuel : Nat}
+    {d : MiniRust.LLBC.Reg.SwitchData} {brs : List MiniRust.LLBC.Reg.Block}
+    {pl : MiniRust.LLBC.Reg.Place}
     (h : stmtBodyAstWf krate bundle fd aliasFuel (.Switch d brs))
     (hscrut : d.scrutinee = .Copy pl)
-    (henum : LLBC.isEnumPlaceTy krate pl.ty = true) :
+    (henum : LLBC.isEnumPlaceTy krate.erase pl.ty.erase = true) :
     checkPlaceAstWf krate fd aliasFuel pl = true ∧
     fdPlaceAstWf krate fd aliasFuel pl = true ∧
     checkRvalAstWf krate fd aliasFuel (.Discriminant pl) (.Scalar (.Integer (.Signed .I128))) = true ∧
-    ∃ ptId, LLBC.TyLowers krate 8 bundle pl.ty ptId := by
+    ∃ ptId, LLBC.TyLowers krate.erase 8 bundle pl.ty.erase ptId := by
   have hmid := ((Bool.and_eq_true _ _).mp (checkStmtTree_onNode h)).2
   rw [hscrut] at hmid
   simp only [henum, ↓reduceIte, checkPlaceAndFdAstWf, Bool.and_eq_true] at hmid
   obtain ⟨ptId, hpt⟩ := Option.isSome_iff_exists.mp hmid.2
   exact ⟨hmid.1.1.1, hmid.1.1.2, hmid.1.2, ptId, findLoweredPolyTyId?_lowers hpt⟩
 
-theorem stmtPredClosed_and {P Q : MiniRust.LLBC.Statement → Prop}
+theorem stmtPredClosed_and {P Q : MiniRust.LLBC.Reg.Statement → Prop}
     (hP : StmtPredClosed P) (hQ : StmtPredClosed Q) :
     StmtPredClosed (fun s => P s ∧ Q s) :=
   ⟨fun b ⟨hp, hq⟩ s hs => ⟨hP.1 b hp s hs, hQ.1 b hq s hs⟩,
    fun d brs ⟨hp, hq⟩ b hb s hs => ⟨hP.2 d brs hp b hb s hs, hQ.2 d brs hq b hb s hs⟩⟩
 
-def checkCopySwitchIsEnumNode (krate : MiniRust.LLBC.Crate) : MiniRust.LLBC.Statement → Bool
-  | .Switch data _ => match data.scrutinee with | .Copy pl => LLBC.isEnumPlaceTy krate pl.ty | _ => true
+def checkCopySwitchIsEnumNode (krate : MiniRust.LLBC.Reg.Crate) : MiniRust.LLBC.Reg.Statement → Bool
+  | .Switch data _ => match data.scrutinee with | .Copy pl => LLBC.isEnumPlaceTy krate.erase pl.ty.erase | _ => true
   | _ => true
 
 /-- Computable recursive check certifying every `.Switch` with `.Copy pl` scrutinee is an enum
     switch (holds on enum switches and all `.Move` / `.Const` bool or integer switches). -/
-def checkAllCopySwitchesAreEnumsStmt (krate : MiniRust.LLBC.Crate) : MiniRust.LLBC.Statement → Bool :=
+def checkAllCopySwitchesAreEnumsStmt (krate : MiniRust.LLBC.Reg.Crate) : MiniRust.LLBC.Reg.Statement → Bool :=
   checkStmtTree (checkCopySwitchIsEnumNode krate)
 
-def checkAllCopySwitchesAreEnumsStmts (krate : MiniRust.LLBC.Crate) : List MiniRust.LLBC.Statement → Bool :=
+def checkAllCopySwitchesAreEnumsStmts (krate : MiniRust.LLBC.Reg.Crate) : List MiniRust.LLBC.Reg.Statement → Bool :=
   checkStmtsTree (checkCopySwitchIsEnumNode krate)
 
-def checkAllCopySwitchesAreEnumsFun (krate : MiniRust.LLBC.Crate) (fd : MiniRust.LLBC.FunDecl) : Bool :=
+def checkAllCopySwitchesAreEnumsFun (krate : MiniRust.LLBC.Reg.Crate) (fd : MiniRust.LLBC.Reg.FunDecl) : Bool :=
   match fd.body with | some sb => checkAllCopySwitchesAreEnumsStmts krate sb.body.statements | none => true
 
-theorem checkAllCopySwitchesAreEnumsStmts_mem {krate : MiniRust.LLBC.Crate}
-    {ss : List MiniRust.LLBC.Statement}
+theorem checkAllCopySwitchesAreEnumsStmts_mem {krate : MiniRust.LLBC.Reg.Crate}
+    {ss : List MiniRust.LLBC.Reg.Statement}
     (h : checkAllCopySwitchesAreEnumsStmts krate ss = true) :
     ∀ s ∈ ss, checkAllCopySwitchesAreEnumsStmt krate s = true :=
   checkStmtsTree_mem h
 
-theorem checkAllCopySwitchesAreEnumsClosed (krate : MiniRust.LLBC.Crate) :
+theorem checkAllCopySwitchesAreEnumsClosed (krate : MiniRust.LLBC.Reg.Crate) :
     StmtPredClosed (fun s => checkAllCopySwitchesAreEnumsStmt krate s = true) :=
   checkStmtTree_closed _
 
-def checkNoEnumCopySwitchNode (krate : MiniRust.LLBC.Crate) : MiniRust.LLBC.Statement → Bool
-  | .Switch data _ => match data.scrutinee with | .Copy pl => !LLBC.isEnumPlaceTy krate pl.ty | _ => true
+def checkNoEnumCopySwitchNode (krate : MiniRust.LLBC.Reg.Crate) : MiniRust.LLBC.Reg.Statement → Bool
+  | .Switch data _ => match data.scrutinee with | .Copy pl => !LLBC.isEnumPlaceTy krate.erase pl.ty.erase | _ => true
   | _ => true
 
 /-- Computable recursive check certifying no `.Switch` in the statement tree has an enum `.Copy pl`
     scrutinee (discharging `EnumSwitchSymFocusHyp` with zero runtime hypotheses). -/
-def checkNoEnumCopySwitchesStmt (krate : MiniRust.LLBC.Crate) : MiniRust.LLBC.Statement → Bool :=
+def checkNoEnumCopySwitchesStmt (krate : MiniRust.LLBC.Reg.Crate) : MiniRust.LLBC.Reg.Statement → Bool :=
   checkStmtTree (checkNoEnumCopySwitchNode krate)
 
-def checkNoEnumCopySwitchesStmts (krate : MiniRust.LLBC.Crate) : List MiniRust.LLBC.Statement → Bool :=
+def checkNoEnumCopySwitchesStmts (krate : MiniRust.LLBC.Reg.Crate) : List MiniRust.LLBC.Reg.Statement → Bool :=
   checkStmtsTree (checkNoEnumCopySwitchNode krate)
 
-def checkNoEnumCopySwitchesFun (krate : MiniRust.LLBC.Crate) (fd : MiniRust.LLBC.FunDecl) : Bool :=
+def checkNoEnumCopySwitchesFun (krate : MiniRust.LLBC.Reg.Crate) (fd : MiniRust.LLBC.Reg.FunDecl) : Bool :=
   match fd.body with | some sb => checkNoEnumCopySwitchesStmts krate sb.body.statements | none => true
 
-theorem checkNoEnumCopySwitchesStmts_mem {krate : MiniRust.LLBC.Crate}
-    {ss : List MiniRust.LLBC.Statement}
+theorem checkNoEnumCopySwitchesStmts_mem {krate : MiniRust.LLBC.Reg.Crate}
+    {ss : List MiniRust.LLBC.Reg.Statement}
     (h : checkNoEnumCopySwitchesStmts krate ss = true) :
     ∀ s ∈ ss, checkNoEnumCopySwitchesStmt krate s = true :=
   checkStmtsTree_mem h
 
-theorem checkNoEnumCopySwitchesClosed (krate : MiniRust.LLBC.Crate) :
+theorem checkNoEnumCopySwitchesClosed (krate : MiniRust.LLBC.Reg.Crate) :
     StmtPredClosed (fun s => checkNoEnumCopySwitchesStmt krate s = true) :=
   checkStmtTree_closed _
 
 /-- Inductive sub-statement membership inside a list of root statements (closed under `.Loop`
     and `.Switch` branches), scoping `stmtWf` strictly to statements occurring in `fd.body`
     (`[P1-B118-2]`). -/
-inductive StmtInRoots (roots : List MiniRust.LLBC.Statement) : MiniRust.LLBC.Statement → Prop where
-  | root {s : MiniRust.LLBC.Statement} (hm : s ∈ roots) : StmtInRoots roots s
-  | loopBody {b : MiniRust.LLBC.Block} {s : MiniRust.LLBC.Statement}
+inductive StmtInRoots (roots : List MiniRust.LLBC.Reg.Statement) : MiniRust.LLBC.Reg.Statement → Prop where
+  | root {s : MiniRust.LLBC.Reg.Statement} (hm : s ∈ roots) : StmtInRoots roots s
+  | loopBody {b : MiniRust.LLBC.Reg.Block} {s : MiniRust.LLBC.Reg.Statement}
       (hl : StmtInRoots roots (.Loop b)) (hs : s ∈ b.statements) : StmtInRoots roots s
-  | switchArm {d : MiniRust.LLBC.SwitchData} {brs : List MiniRust.LLBC.Block}
-      {b : MiniRust.LLBC.Block} {s : MiniRust.LLBC.Statement}
+  | switchArm {d : MiniRust.LLBC.Reg.SwitchData} {brs : List MiniRust.LLBC.Reg.Block}
+      {b : MiniRust.LLBC.Reg.Block} {s : MiniRust.LLBC.Reg.Statement}
       (hsw : StmtInRoots roots (.Switch d brs)) (hb : b ∈ brs) (hs : s ∈ b.statements) :
       StmtInRoots roots s
 
-def stmtInFunBody (fd : MiniRust.LLBC.FunDecl) (s : MiniRust.LLBC.Statement) : Prop :=
+def stmtInFunBody (fd : MiniRust.LLBC.Reg.FunDecl) (s : MiniRust.LLBC.Reg.Statement) : Prop :=
   match fd.body with
   | some sb => StmtInRoots sb.body.statements s
   | none => False
 
-theorem stmtInFunBody_closed (fd : MiniRust.LLBC.FunDecl) :
+theorem stmtInFunBody_closed (fd : MiniRust.LLBC.Reg.FunDecl) :
     StmtPredClosed (stmtInFunBody fd) := by
   refine ⟨fun b hl s hs => ?_, fun d brs hsw b hb s hs => ?_⟩
   · cases hbody : fd.body with
@@ -984,35 +1036,35 @@ theorem stmtInFunBody_closed (fd : MiniRust.LLBC.FunDecl) :
 
 /-- Function-scoped `stmtWf` predicate (`[P1-B118-2]`): `s` is a sub-statement of `fd.body`
     and passes `stmtBodyAstWf krate bundle fd aliasFuel`. -/
-def stmtBodyAstWfInFun (krate : MiniRust.LLBC.Crate) (bundle : PolyBundle)
-    (aliasFuel : Nat) (fd : MiniRust.LLBC.FunDecl) : MiniRust.LLBC.Statement → Prop :=
+def stmtBodyAstWfInFun (krate : MiniRust.LLBC.Reg.Crate) (bundle : PolyBundle)
+    (aliasFuel : Nat) (fd : MiniRust.LLBC.Reg.FunDecl) : MiniRust.LLBC.Reg.Statement → Prop :=
   fun s => stmtBodyAstWf krate bundle fd aliasFuel s ∧ stmtInFunBody fd s
 
-theorem mkStmtWfInFunClosed (krate : MiniRust.LLBC.Crate) (bundle : PolyBundle)
-    (aliasFuel : Nat) (fd : MiniRust.LLBC.FunDecl) :
+theorem mkStmtWfInFunClosed (krate : MiniRust.LLBC.Reg.Crate) (bundle : PolyBundle)
+    (aliasFuel : Nat) (fd : MiniRust.LLBC.Reg.FunDecl) :
     StmtPredClosed (stmtBodyAstWfInFun krate bundle aliasFuel fd) :=
   stmtPredClosed_and (mkStmtWfClosed krate bundle fd aliasFuel) (stmtInFunBody_closed fd)
 
 /-- Combined `stmtWf` predicate for functions whose `.Copy` switch scrutinees are all enums. -/
-def stmtBodyAstWfAllCopyEnums (krate : MiniRust.LLBC.Crate) (bundle : PolyBundle)
-    (fd : MiniRust.LLBC.FunDecl) (aliasFuel : Nat) : MiniRust.LLBC.Statement → Prop :=
+def stmtBodyAstWfAllCopyEnums (krate : MiniRust.LLBC.Reg.Crate) (bundle : PolyBundle)
+    (fd : MiniRust.LLBC.Reg.FunDecl) (aliasFuel : Nat) : MiniRust.LLBC.Reg.Statement → Prop :=
   fun s => stmtBodyAstWf krate bundle fd aliasFuel s ∧ checkAllCopySwitchesAreEnumsStmt krate s = true
 
-theorem mkStmtWfAllCopyEnumsClosed (krate : MiniRust.LLBC.Crate) (bundle : PolyBundle)
-    (fd : MiniRust.LLBC.FunDecl) (aliasFuel : Nat) :
+theorem mkStmtWfAllCopyEnumsClosed (krate : MiniRust.LLBC.Reg.Crate) (bundle : PolyBundle)
+    (fd : MiniRust.LLBC.Reg.FunDecl) (aliasFuel : Nat) :
     StmtPredClosed (stmtBodyAstWfAllCopyEnums krate bundle fd aliasFuel) :=
   stmtPredClosed_and (mkStmtWfClosed krate bundle fd aliasFuel) (checkAllCopySwitchesAreEnumsClosed krate)
 
 /-- Combined `stmtWf` predicate for functions without `.Copy` switches (`hswitch_enum_ty` and
     `enumSymFocus` hold with zero runtime assumptions). -/
-def stmtBodyAstWfNoEnumSwitches (krate : MiniRust.LLBC.Crate) (bundle : PolyBundle)
-    (fd : MiniRust.LLBC.FunDecl) (aliasFuel : Nat) : MiniRust.LLBC.Statement → Prop :=
+def stmtBodyAstWfNoEnumSwitches (krate : MiniRust.LLBC.Reg.Crate) (bundle : PolyBundle)
+    (fd : MiniRust.LLBC.Reg.FunDecl) (aliasFuel : Nat) : MiniRust.LLBC.Reg.Statement → Prop :=
   fun s =>
     (stmtBodyAstWf krate bundle fd aliasFuel s ∧ checkAllCopySwitchesAreEnumsStmt krate s = true) ∧
     checkNoEnumCopySwitchesStmt krate s = true
 
-theorem mkStmtWfNoEnumSwitchesClosed (krate : MiniRust.LLBC.Crate) (bundle : PolyBundle)
-    (fd : MiniRust.LLBC.FunDecl) (aliasFuel : Nat) :
+theorem mkStmtWfNoEnumSwitchesClosed (krate : MiniRust.LLBC.Reg.Crate) (bundle : PolyBundle)
+    (fd : MiniRust.LLBC.Reg.FunDecl) (aliasFuel : Nat) :
     StmtPredClosed (stmtBodyAstWfNoEnumSwitches krate bundle fd aliasFuel) :=
   stmtPredClosed_and (mkStmtWfAllCopyEnumsClosed krate bundle fd aliasFuel)
     (checkNoEnumCopySwitchesClosed krate)
@@ -1118,7 +1170,7 @@ theorem mkStateRelStaticSideOk_of_entryInit {krate : Crate} {fd : FunDecl}
 /-- Generic `BodySoundLinkInputs.hnbox_oracle` discharger for any `CallSpecOracle` explicitly
     filtering out `isShallowBoxDropCall` (such as `mkCrateCalleeSpecTableWithMode2`). -/
 theorem mkNotShallowBoxDropOfOracle_guarded
-    {krate : MiniRust.LLBC.Crate} {fd : MiniRust.LLBC.FunDecl} {ctx : PolyTyCtx Eff krate fd}
+    {krate : MiniRust.LLBC.Reg.Crate} {fd : MiniRust.LLBC.Reg.FunDecl} {ctx : PolyTyCtx Eff krate fd}
     {oracle : CallSpecOracle Eff krate ctx}
     (hguard : ∀ fnOp, isShallowBoxDropCall krate fnOp = true → oracle fnOp = none)
     (fnOp : FnOperand) (entry : CallSpecEntry Eff krate ctx)
@@ -1132,15 +1184,15 @@ theorem mkNotShallowBoxDropOfOracle_guarded
 
 /-- Concrete `BodySoundLinkInputs.hnbox_oracle` discharger for `CompileCrateCore.mkCrateCalleeSpecTable`. -/
 theorem mkNotShallowBoxDropOfOracle_std
-    {krate : MiniRust.LLBC.Crate} {fd_caller : MiniRust.LLBC.FunDecl}
+    {krate : MiniRust.LLBC.Reg.Crate} {fd_caller : MiniRust.LLBC.Reg.FunDecl}
     {adtMap : AdtCarrierMap} {aliasFuel : Nat} {opaqueFuns : List FunDeclId}
-    {isNoopDrop : MiniRust.LLBC.FnPtr → SymTy → Bool}
+    {isNoopDrop : MiniRust.LLBC.Reg.FnPtr → SymTy → Bool}
     {dropItree : ∀ {tyCarriers constVals layouts dicts adtCodec copyOracle},
-      MiniRust.LLBC.FnPtr → (τ : SymTy) →
+      MiniRust.LLBC.Reg.FnPtr → (τ : SymTy) →
       ({ tyCarriers, constVals, layouts, dicts, adtMap, aliasFuel, adtCodec, copyOracle } :
         PolyTyCtx Eff krate fd_caller).carrier τ →
       _root_.ITree.ITree (termE ⊕ₑ Eff) Unit}
-    {externCallOracle : ∀ {fd : MiniRust.LLBC.FunDecl} (ctx : PolyTyCtx Eff krate fd), CallSpecOracle Eff krate ctx}
+    {externCallOracle : ∀ {fd : MiniRust.LLBC.Reg.FunDecl} (ctx : PolyTyCtx Eff krate fd), CallSpecOracle Eff krate ctx}
     {models : List (_root_.Aeneas.Elab.CrateCalleeModel Eff krate adtMap aliasFuel)}
     {tyCarriers constVals layouts dicts adtCodec copyOracle}
     (hextern_nbox :
@@ -1197,8 +1249,8 @@ theorem mkNotShallowBoxDropOfOracle_std
 /-- Pure kernel proof that `isNoopDestructFnPtr fnPtr = true` + `FnPtrLowers` forces
     `resolvedCallee = .noopDestruct` and `dropCalleeNeedsDropTotal? = .ok false`. -/
 theorem noopDestructFnPtr_dropCalleeNeedsDrop_false
-    {krate : MiniRust.LLBC.Crate} {ptrSize : Nat} {bundle : PolyBundle}
-    {monoEnv : MonoEnv} {fnPtr : MiniRust.LLBC.FnPtr}
+    {krate : _root_.MiniRust.LLBC.Crate} {ptrSize : Nat} {bundle : PolyBundle}
+    {monoEnv : MonoEnv} {fnPtr : _root_.MiniRust.LLBC.FnPtr}
     {callee : PolyCallee} {resolvedCallee : ResolvedCallee}
     (hnoop : LLBC.isNoopDestructFnPtr fnPtr = true)
     (hlow : LLBC.FnPtrLowers krate ptrSize bundle fnPtr callee)
@@ -1268,12 +1320,12 @@ def GlobalFnPtrsDomValid (env : GlobalEnv (BasicMem T)) : Prop :=
     ∃ fnPtrVal, FnPtrDomValid env fnName fnPtrVal
 
 theorem fnDom_of_globalFnPtrsValid
-    {krate : MiniRust.LLBC.Crate} {ptrSize : Nat}
+    {krate : _root_.MiniRust.LLBC.Crate} {ptrSize : Nat}
     {tbl : MonoTables} {monoEnv : MonoEnv}
     (hdom : GlobalFnPtrsDomValid pc.env)
-    (fnPtr : MiniRust.LLBC.FnPtr) (callee : PolyCallee) (fnName : FnName)
-    (_hlow : LLBC.FnPtrLowers krate ptrSize pc.bundle fnPtr callee)
-    (hci : CalleeInst T pc.bundle pc.env.prog tbl monoEnv callee (some fnName)) :
+    (fnPtr : MiniRust.LLBC.Reg.FnPtr) (callee : PolyCallee) (fnName : FnName)
+    (_hlow : LLBC.FnPtrLowers krate ptrSize pc.bundle fnPtr.erase callee)
+    (hci : LLBC.Poly.CalleeInst T pc.bundle pc.env.prog tbl monoEnv callee (some fnName)) :
     ∃ fnPtrVal, FnPtrDomValid pc.env fnName fnPtrVal := by
   obtain ⟨fn, hfn⟩ := calleeInst_some_fn hci
   exact hdom fnName fn hfn
@@ -1296,8 +1348,8 @@ def checkPfAllDropsBuiltinNoop (bundle : PolyBundle) (pf : PolyFunction) : Bool 
     | _ => true
 
 theorem isNoopDestructFnPtr_of_builtinCallee
-    {krate : MiniRust.LLBC.Crate} {ptrSize : Nat} {bundle : PolyBundle}
-    {fnPtr : MiniRust.LLBC.FnPtr} {callee : PolyCallee}
+    {krate : _root_.MiniRust.LLBC.Crate} {ptrSize : Nat} {bundle : PolyBundle}
+    {fnPtr : _root_.MiniRust.LLBC.FnPtr} {callee : PolyCallee}
     (hcal : checkPolyCalleeBuiltinNoop bundle callee = true)
     (hlow : LLBC.FnPtrLowers krate ptrSize bundle fnPtr callee) :
     LLBC.isNoopDestructFnPtr fnPtr = true := by
@@ -1340,8 +1392,8 @@ theorem isNoopDestructFnPtr_of_builtinCallee
   | _ => cases hcal
 
 theorem dropPreciseInPf_isNoopDestructFnPtr
-    {krate : MiniRust.LLBC.Crate} {ptrSize : Nat} {bundle : PolyBundle} {pf : PolyFunction}
-    {pl : MiniRust.LLBC.Place} {fnPtr : MiniRust.LLBC.FnPtr}
+    {krate : _root_.MiniRust.LLBC.Crate} {ptrSize : Nat} {bundle : PolyBundle} {pf : PolyFunction}
+    {pl : _root_.MiniRust.LLBC.Place} {fnPtr : _root_.MiniRust.LLBC.FnPtr}
     (hpf : checkPfAllDropsBuiltinNoop bundle pf = true)
     (hprec : DropPreciseInPf krate ptrSize bundle pf pl fnPtr) :
     LLBC.isNoopDestructFnPtr fnPtr = true := by
@@ -1372,8 +1424,8 @@ theorem mkDropLoweringAlignHyp_of_pfBuiltinNoop
     (callees : CalleeSpecTable Eff krate fd adtMap aliasFuel)
     (hcallees : CalleeSpecsSound pc tbl TermPost sc.MSpecs hvalid fnEnv callees)
     (hdom : GlobalFnPtrsDomValid pc.env)
-    (hcondNoop : ∀ fnPtr ty,
-      LLBC.isNoopDestructFnPtr fnPtr = true →
+    (hcondNoop : ∀ (fnPtr : MiniRust.LLBC.Reg.FnPtr) ty,
+      LLBC.isNoopDestructFnPtr fnPtr.erase = true →
       (callees.dropOracle (tyCarriers := hvalid.tyCarriers) (constVals := hvalid.constVals)
         (layouts := hvalid.layouts) (dicts := hvalid.dicts)
         (adtCodec := l1Env.adtCodecOf hvalid.tyCarriers hvalid.constVals hvalid.layouts hvalid.dicts)
@@ -1415,9 +1467,9 @@ theorem mkDropLoweringAlignHyp_allNoopBundle
         (layouts := hvalid.layouts) (dicts := hvalid.dicts)
         (adtCodec := l1Env.adtCodecOf hvalid.tyCarriers hvalid.constVals hvalid.layouts hvalid.dicts)
         (copyOracle := l1Env.copyOracleOf hvalid.tyCarriers hvalid.constVals hvalid.layouts hvalid.dicts)).isNoopDrop fnPtr ty = true)
-    (hnoGlueInPf : ∀ pl fnPtr callee resolvedCallee,
-      DropPreciseInPf ac.krate ac.ptrSize pc.bundle ac.pf pl fnPtr →
-      LLBC.FnPtrLowers ac.krate ac.ptrSize pc.bundle fnPtr callee →
+    (hnoGlueInPf : ∀ (pl : MiniRust.LLBC.Reg.Place) (fnPtr : MiniRust.LLBC.Reg.FnPtr) callee resolvedCallee,
+      DropPreciseInPf ac.krate ac.ptrSize pc.bundle ac.pf pl.erase fnPtr.erase →
+      LLBC.FnPtrLowers ac.krate ac.ptrSize pc.bundle fnPtr.erase callee →
       resolveCalleeFull? T pc.bundle ac.κ.monoEnv callee = .ok resolvedCallee →
       dropCalleeNeedsDropTotal? T pc.bundle ac.κ.monoEnv callee resolvedCallee ≠ .ok true) :
     DropLoweringAlignHyp sc ac tbl TermPost hvalid fnEnv callees hcallees where
@@ -1443,15 +1495,15 @@ structure CrateDropSpecsAlign
     (hcallees : CalleeSpecsSound pc tbl TermPost sc.MSpecs hvalid fnEnv callees) : Prop where
   fnPtrsDom : GlobalFnPtrsDomValid pc.env
   cond_noop :
-    ∀ (fnPtr : MiniRust.LLBC.FnPtr) (ty : SymTy),
-      LLBC.isNoopDestructFnPtr fnPtr = true →
+    ∀ (fnPtr : MiniRust.LLBC.Reg.FnPtr) (ty : SymTy),
+      LLBC.isNoopDestructFnPtr fnPtr.erase = true →
       (callees.dropOracle (tyCarriers := hvalid.tyCarriers) (constVals := hvalid.constVals)
         (layouts := hvalid.layouts) (dicts := hvalid.dicts)
         (adtCodec := l1Env.adtCodecOf hvalid.tyCarriers hvalid.constVals hvalid.layouts hvalid.dicts)
         (copyOracle := l1Env.copyOracleOf hvalid.tyCarriers hvalid.constVals hvalid.layouts hvalid.dicts)).isNoopDrop fnPtr ty = true
   nonNoop_noBorrows :
-    ∀ (pl : MiniRust.LLBC.Place) (fnPtr : MiniRust.LLBC.FnPtr) (ty : SymTy),
-      DropPreciseInPf ctx.krate ctx.ptrSize pc.bundle ctx.pf pl fnPtr →
+    ∀ (pl : MiniRust.LLBC.Reg.Place) (fnPtr : MiniRust.LLBC.Reg.FnPtr) (ty : SymTy),
+      DropPreciseInPf ctx.krate ctx.ptrSize pc.bundle ctx.pf pl.erase fnPtr.erase →
       placeSymTy? krate sc.ctx.aliasFuel pl = some ty →
       (callees.dropOracle (tyCarriers := hvalid.tyCarriers) (constVals := hvalid.constVals)
         (layouts := hvalid.layouts) (dicts := hvalid.dicts)
@@ -1459,21 +1511,21 @@ structure CrateDropSpecsAlign
         (copyOracle := l1Env.copyOracleOf hvalid.tyCarriers hvalid.constVals hvalid.layouts hvalid.dicts)).isNoopDrop fnPtr ty = false →
       ty.hasBorrows = false ∧ ∃ H : HiTyRel T GF Eff pc, sc.env.resolve? ty = some H
   noop_align :
-    ∀ (pl : MiniRust.LLBC.Place) (fnPtr : MiniRust.LLBC.FnPtr) (ty : SymTy) callee resolvedCallee,
-      DropPreciseInPf ctx.krate ctx.ptrSize pc.bundle ctx.pf pl fnPtr →
+    ∀ (pl : MiniRust.LLBC.Reg.Place) (fnPtr : MiniRust.LLBC.Reg.FnPtr) (ty : SymTy) callee resolvedCallee,
+      DropPreciseInPf ctx.krate ctx.ptrSize pc.bundle ctx.pf pl.erase fnPtr.erase →
       placeSymTy? krate sc.ctx.aliasFuel pl = some ty →
       (callees.dropOracle (tyCarriers := hvalid.tyCarriers) (constVals := hvalid.constVals)
         (layouts := hvalid.layouts) (dicts := hvalid.dicts)
         (adtCodec := l1Env.adtCodecOf hvalid.tyCarriers hvalid.constVals hvalid.layouts hvalid.dicts)
         (copyOracle := l1Env.copyOracleOf hvalid.tyCarriers hvalid.constVals hvalid.layouts hvalid.dicts)).isNoopDrop fnPtr ty = false →
-      LLBC.FnPtrLowers ctx.krate ctx.ptrSize pc.bundle fnPtr callee →
+      LLBC.FnPtrLowers ctx.krate ctx.ptrSize pc.bundle fnPtr.erase callee →
       resolveCalleeFull? T pc.bundle ctx.κ.monoEnv callee = .ok resolvedCallee →
       dropCalleeNeedsDropTotal? T pc.bundle ctx.κ.monoEnv callee resolvedCallee = .ok false →
       hcallees.dropNoopResolvesTo fnPtr ty
   glue_align :
-    ∀ (pl : MiniRust.LLBC.Place) (fnPtr : MiniRust.LLBC.FnPtr) (ty : SymTy)
+    ∀ (pl : MiniRust.LLBC.Reg.Place) (fnPtr : MiniRust.LLBC.Reg.FnPtr) (ty : SymTy)
       (H : HiTyRel T GF Eff pc),
-      DropPreciseInPf ctx.krate ctx.ptrSize pc.bundle ctx.pf pl fnPtr →
+      DropPreciseInPf ctx.krate ctx.ptrSize pc.bundle ctx.pf pl.erase fnPtr.erase →
       placeSymTy? krate sc.ctx.aliasFuel pl = some ty →
       sc.env.resolve? ty = some H →
       (callees.dropOracle (tyCarriers := hvalid.tyCarriers) (constVals := hvalid.constVals)
@@ -1482,11 +1534,11 @@ structure CrateDropSpecsAlign
         (copyOracle := l1Env.copyOracleOf hvalid.tyCarriers hvalid.constVals hvalid.layouts hvalid.dicts)).isNoopDrop fnPtr ty = false →
       ∃ (mk₀ : PointerMetaKind),
         ∀ callee resolvedCallee pt fnName callee_fn mk,
-          LLBC.FnPtrLowers ctx.krate ctx.ptrSize pc.bundle fnPtr callee →
+          LLBC.FnPtrLowers ctx.krate ctx.ptrSize pc.bundle fnPtr.erase callee →
           resolveCalleeFull? T pc.bundle ctx.κ.monoEnv callee = .ok resolvedCallee →
           dropCalleeNeedsDropTotal? T pc.bundle ctx.κ.monoEnv callee resolvedCallee = .ok true →
-          LLBC.TyLowers ctx.krate ctx.ptrSize pc.bundle pl.ty pt →
-          CalleeInst T pc.bundle pc.env.prog ctx.tbl ctx.κ.monoEnv callee (some fnName) →
+          LLBC.TyLowers ctx.krate ctx.ptrSize pc.bundle pl.ty.erase pt →
+          LLBC.Poly.CalleeInst T pc.bundle pc.env.prog ctx.tbl ctx.κ.monoEnv callee (some fnName) →
           pc.env.prog.functions.get fnName = some callee_fn →
           resolveMetaKind? T pc.bundle ctx.κ.monoEnv pt = .ok mk →
           mk = mk₀ ∧
@@ -1500,16 +1552,16 @@ structure CrateDropSpecsAlign
               checkAbiCompatibility (.Ptr (.Raw mk₀)) aty = .ret true ∧
               (.Ptr (.Raw mk₀) : _root_.MiniRust.Ty).Wf T pc.env.prog)
   nonBuiltinNoop_contra :
-    ∀ (pl : MiniRust.LLBC.Place) (fnPtr : MiniRust.LLBC.FnPtr) (ty : SymTy),
-      DropPreciseInPf ctx.krate ctx.ptrSize pc.bundle ctx.pf pl fnPtr →
+    ∀ (pl : MiniRust.LLBC.Reg.Place) (fnPtr : MiniRust.LLBC.Reg.FnPtr) (ty : SymTy),
+      DropPreciseInPf ctx.krate ctx.ptrSize pc.bundle ctx.pf pl.erase fnPtr.erase →
       placeSymTy? krate sc.ctx.aliasFuel pl = some ty →
-      LLBC.isNoopDestructFnPtr fnPtr = false →
+      LLBC.isNoopDestructFnPtr fnPtr.erase = false →
       (callees.dropOracle (tyCarriers := hvalid.tyCarriers) (constVals := hvalid.constVals)
         (layouts := hvalid.layouts) (dicts := hvalid.dicts)
         (adtCodec := l1Env.adtCodecOf hvalid.tyCarriers hvalid.constVals hvalid.layouts hvalid.dicts)
         (copyOracle := l1Env.copyOracleOf hvalid.tyCarriers hvalid.constVals hvalid.layouts hvalid.dicts)).isNoopDrop fnPtr ty = true →
       ∀ callee resolvedCallee,
-        LLBC.FnPtrLowers ctx.krate ctx.ptrSize pc.bundle fnPtr callee →
+        LLBC.FnPtrLowers ctx.krate ctx.ptrSize pc.bundle fnPtr.erase callee →
         resolveCalleeFull? T pc.bundle ctx.κ.monoEnv callee = .ok resolvedCallee →
         dropCalleeNeedsDropTotal? T pc.bundle ctx.κ.monoEnv callee resolvedCallee ≠ .ok true
 
@@ -1534,7 +1586,7 @@ theorem mkDropLoweringAlignHyp
   noop_align := dspec.noop_align
   glue_align := dspec.glue_align
   needs_contra pl fnPtr ty hprec hty hisNoop callee resolvedCallee hlow hres := by
-    cases hbuiltin : LLBC.isNoopDestructFnPtr fnPtr with
+    cases hbuiltin : LLBC.isNoopDestructFnPtr fnPtr.erase with
     | true =>
       have hfalse := (noopDestructFnPtr_dropCalleeNeedsDrop_false hbuiltin hlow hres).2.2
       rw [hfalse]
@@ -1573,18 +1625,23 @@ theorem charonSimInv_stateWF
   · ipureintro; exact StateWFWithPending.nil_iff.mp hwfP
   · iexact Hsim'
 
+private theorem bsii_getTypeDecl?_erase_eq (krate : MiniRust.LLBC.Reg.Crate) (id : TypeDeclId) :
+    LLBC.getTypeDecl? krate.erase id = ((krate.typeDecls[id]?).join).map TypeDecl.erase := by
+  simp only [LLBC.getTypeDecl?, Crate.erase, Array.getElem?_toList, List.getElem?_map]
+  cases krate.typeDecls[id]? <;> simp
+
 /-- Unpack `checkRvalAstWf krate fd aliasFuel (.Discriminant pl) destTy = true` into its enum ADT
     components. -/
-theorem checkRvalAstWf_discriminant_inv {krate : MiniRust.LLBC.Crate}
-    {fd : MiniRust.LLBC.FunDecl} {aliasFuel : Nat}
-    {pl : MiniRust.LLBC.Place} {destTy : MiniRust.LLBC.Ty}
+theorem checkRvalAstWf_discriminant_inv {krate : MiniRust.LLBC.Reg.Crate}
+    {fd : MiniRust.LLBC.Reg.FunDecl} {aliasFuel : Nat}
+    {pl : MiniRust.LLBC.Reg.Place} {destTy : MiniRust.LLBC.Reg.Ty}
     (h : checkRvalAstWf krate fd aliasFuel (.Discriminant pl) destTy = true) :
     ∃ ref rs ts cs trs td v0 vs',
       pl.ty = .Adt ref ∧
-      LLBC.isNonNullRef krate ref = false ∧
-      LLBC.isDynMetadataRef krate ref = false ∧
+      LLBC.isNonNullRef krate.erase ref.erase = false ∧
+      LLBC.isDynMetadataRef krate.erase ref.erase = false ∧
       ((ref.builtin == some BuiltinTy.Box) ||
-        ((LLBC.getTypeDecl? krate ref.id).map LLBC.isBoxTypeDecl |>.getD false)) = false ∧
+        (((krate.typeDecls[ref.id]?).join).map (fun td => LLBC.isBoxTypeDecl td.erase) |>.getD false)) = false ∧
       (ref.builtin == some BuiltinTy.Str) = false ∧
       (SymTy.ofLLBCTy? krate aliasFuel pl.ty).map (·.substRegion RegionVar.normalizeSig) =
         some (.adt ref.id rs ts cs trs) ∧
@@ -1596,14 +1653,14 @@ theorem checkRvalAstWf_discriminant_inv {krate : MiniRust.LLBC.Crate}
   | Adt ref =>
     rw [hpl] at hm
     dsimp only at hm
-    cases hnNN : LLBC.isNonNullRef krate ref with
+    cases hnNN : LLBC.isNonNullRef krate.erase ref.erase with
     | true => simp [hnNN] at hm
     | false =>
-      cases hnDyn : LLBC.isDynMetadataRef krate ref with
+      cases hnDyn : LLBC.isDynMetadataRef krate.erase ref.erase with
       | true => simp [hnNN, hnDyn] at hm
       | false =>
-        cases hnBox : ((ref.builtin == some BuiltinTy.Box) ||
-            ((LLBC.getTypeDecl? krate ref.id).map LLBC.isBoxTypeDecl |>.getD false)) with
+        cases hnBox : (Bool.or (ref.builtin == some BuiltinTy.Box)
+            (((krate.typeDecls[ref.id]?).join).map (fun td => LLBC.isBoxTypeDecl td.erase) |>.getD false)) with
         | true => simp [hnNN, hnDyn, hnBox] at hm
         | false =>
           cases hnStr : (ref.builtin == some BuiltinTy.Str) with
@@ -1621,7 +1678,7 @@ theorem checkRvalAstWf_discriminant_inv {krate : MiniRust.LLBC.Crate}
                 have ⟨hid_b, hrest⟩ := (Bool.and_eq_true _ _).mp hm
                 have hid : ref.id = tid := beq_iff_eq.mp hid_b
                 subst hid
-                cases htd : LLBC.getTypeDecl? krate ref.id with
+                cases htd : (krate.typeDecls[ref.id]?).join with
                 | none => rw [htd] at hrest; cases hrest
                 | some td =>
                   rw [htd] at hrest; dsimp only at hrest
@@ -1631,8 +1688,7 @@ theorem checkRvalAstWf_discriminant_inv {krate : MiniRust.LLBC.Crate}
                     cases vs with
                     | nil => cases hrest
                     | cons v0 vs' =>
-                      refine ⟨ref, rs, ts, cs, trs, td, v0, vs', rfl, hnNN, hnDyn, hnBox, hnStr, rfl, ?_, htk⟩
-                      simpa [LLBC.getTypeDecl?] using htd
+                      exact ⟨ref, rs, ts, cs, trs, td, v0, vs', rfl, hnNN, hnDyn, hnBox, hnStr, rfl, rfl, htk⟩
                   | _ => rw [htk] at hrest; cases hrest
               | _ => cases hm
   | _ => rw [hpl] at hm; cases hm
@@ -1641,25 +1697,34 @@ theorem checkRvalAstWf_discriminant_inv {krate : MiniRust.LLBC.Crate}
 theorem mkCharonSwitchEnumMHyp
     {sem : SemCtx T GF pc} {krate : Crate} {fd : FunDecl} {aliasFuel : Nat}
     {ac : AstFunCtx T GF pc sem} {ci : AstCallerInfo T ac}
-    (hkrate : ac.krate = krate) (hptr8 : ac.ptrSize = 8)
+    (hkrate : ac.krate = krate.erase) (hptr8 : ac.ptrSize = 8)
     (halign : checkCrateBundleEnumsAlign krate pc.bundle = true)
-    {stmtWf : MiniRust.LLBC.Statement → Prop}
+    {stmtWf : MiniRust.LLBC.Reg.Statement → Prop}
     (hstmtToAst : ∀ s, stmtWf s → stmtBodyAstWf krate pc.bundle fd aliasFuel s) :
     CharonSwitchEnumMHyp ac ci stmtWf := by
   intro data branches _ p ptId mPt _ hsw hscrut henum hlow hres
-  have henum_k : LLBC.isEnumPlaceTy krate p.ty = true := hkrate ▸ henum
+  have henum_k : LLBC.isEnumPlaceTy krate.erase p.ty.erase = true := hkrate ▸ henum
   have ⟨_, _, hrv, _⟩ := checkStmtBodyAstWf_switch_enum (hstmtToAst _ hsw) hscrut henum_k
   obtain ⟨ref, _, _, _, _, td, v0, vs', hp_ty, hnNN, hnDyn, hnBox, hnStr, _, htd, htk⟩ :=
     checkRvalAstWf_discriminant_inv hrv
-  have hlow_k : LLBC.TyLowers krate 8 pc.bundle (.Adt ref) ptId := by
-    simpa [hkrate, hptr8, hp_ty] using hlow
-  obtain ⟨tArgs, cArgs, trArgs, hgetP⟩ := tyLowers_adt_getPolyTy? hnBox hnNN hnDyn hnStr hlow_k
+  have hlow_k : LLBC.TyLowers krate.erase 8 pc.bundle (.Adt ref.erase) ptId := by
+    simpa [hkrate, hptr8, hp_ty, Ty.erase, eraseTy] using hlow
+  have hnBox_e :
+      ((ref.erase.builtin == some BuiltinTy.Box) ||
+        ((LLBC.getTypeDecl? krate.erase ref.erase.id).map LLBC.isBoxTypeDecl |>.getD false)) = false := by
+    rcases ref with ⟨id, g, b⟩
+    simpa [TypeDeclRef.erase, bsii_getTypeDecl?_erase_eq, Option.map_map] using hnBox
+  have hnStr_e : (ref.erase.builtin == some BuiltinTy.Str) = false := by
+    rcases ref with ⟨id, g, b⟩; exact hnStr
+  obtain ⟨tArgs, cArgs, trArgs, hgetP⟩ := tyLowers_adt_getPolyTy? hnBox_e hnNN hnDyn hnStr_e hlow_k
+  have hgetP' : getPolyTy? pc.bundle ptId = .ok (.Adt ref.id tArgs cArgs trArgs) := by
+    rcases ref with ⟨id, g, b⟩; exact hgetP
   obtain ⟨r, hr, hr_ty⟩ := instCtx_resolvePoly?_of_resolvePolyTy? ac.κ hres
-  obtain ⟨adt, hadt⟩ := findAdt?_ok_of_resolvePoly? (fuel := 63) hgetP hr
+  obtain ⟨adt, hadt⟩ := findAdt?_ok_of_resolvePoly? (fuel := 63) hgetP' hr
   obtain ⟨_, _, hfwd_adt⟩ := checkCrateBundleEnumsAlign_forward halign htd htk
   obtain ⟨b_vs, hnotBox, hbk, _⟩ := hfwd_adt adt hadt
   obtain ⟨_, _, _, _, vmap, discTy, disc_e, sz, al, _, _, hrty_eq, _⟩ :=
-    ac.κ.resolvePoly?_enum_inv (fuel := 63) hgetP hadt hnotBox hbk hr
+    ac.κ.resolvePoly?_enum_inv (fuel := 63) hgetP' hadt hnotBox hbk hr
   exact ⟨vmap, discTy, disc_e, sz, al, hr_ty.symm.trans hrty_eq⟩
 
 /-- Unconditional `CharonSwitchEnumTyHyp` whenever every `.Copy pl` switch scrutinee in the function
@@ -1671,8 +1736,8 @@ theorem mkCharonSwitchEnumTyHyp_of_allCopyEnums
     (ac : AstFunCtx T GF pc sem) (ci : AstCallerInfo T ac)
     (TermPost : TerminationInfo → IProp GF)
     (extPin : CharonExtPinHook T GF sc := fun _ _ _ _ _ _ _ _ _ _ => True)
-    {stmtWf : MiniRust.LLBC.Statement → Prop}
-    (hkrate : ac.krate = krate)
+    {stmtWf : MiniRust.LLBC.Reg.Statement → Prop}
+    (hkrate : ac.krate = krate.erase)
     (hallEnums : ∀ d brs, stmtWf (.Switch d brs) →
       checkAllCopySwitchesAreEnumsStmt krate (.Switch d brs) = true) :
     CharonSwitchEnumTyHyp sc ac ci TermPost extPin stmtWf := by
@@ -1685,7 +1750,7 @@ theorem mkCharonSwitchEnumTyHyp_of_allCopyEnums
   rwa [hkrate]
 
 /-- `AstState` + `CharonSimInvCtrl`-guarded `SymEval` enum-switch place-typing obligation
-    (`[P1-B118-2]`): retains both `Nonempty (AstState T ac ci (.Switch data branches :: rest))`
+    (`[P1-B118-2]`): retains both `Nonempty (AstState T ac ci ((Statement.Switch data branches).erase :: rest))`
     and `CharonSimInvCtrl sc ci TermPost fr Ω₀ env_exec extPin` alongside `stmtWf`, preventing
     synthetic out-of-function places or unbacked `Ω₀` states from refuting `isEnumPlaceTy`. -/
 def CharonSwitchEnumPlaceTyped
@@ -1694,10 +1759,10 @@ def CharonSwitchEnumPlaceTyped
     (ac : AstFunCtx T GF pc sem) (ci : AstCallerInfo T ac)
     (TermPost : TerminationInfo → IProp GF)
     (extPin : CharonExtPinHook T GF sc := fun _ _ _ _ _ _ _ _ _ _ => True)
-    (stmtWf : MiniRust.LLBC.Statement → Prop := fun _ => True) : Prop :=
-  ∀ (data : SwitchData) (branches : List MiniRust.LLBC.Block)
-    (rest : List MiniRust.LLBC.Statement) (pl : MiniRust.LLBC.Place),
-    Nonempty (AstState T ac ci (.Switch data branches :: rest)) →
+    (stmtWf : MiniRust.LLBC.Reg.Statement → Prop := fun _ => True) : Prop :=
+  ∀ (data : SwitchData) (branches : List MiniRust.LLBC.Reg.Block)
+    (rest : List _root_.MiniRust.LLBC.Statement) (pl : MiniRust.LLBC.Reg.Place),
+    Nonempty (AstState T ac ci ((Statement.Switch data branches).erase :: rest)) →
     stmtWf (.Switch data branches) →
     data.scrutinee = .Copy pl →
     ∀ (fr : StackFrame (BasicMem T)) (Ω₀ : SymState) (env_exec : SymExecEnv sc.ctx),
@@ -1712,7 +1777,7 @@ def CharonSwitchEnumPlaceTyped
            h_scrut.read? Ω₁ = some (.symB σ (.adt tyId rs ts cs trs))) ∧
           ExpandSymEnum krate sc.opaqueAdts Ω₁ (.symHole h_scrut) tyId enumBranches)) →
       CharonSimInvCtrl sc ci TermPost fr Ω₀ env_exec extPin ⊢@{IProp GF}
-        ⌜LLBC.isEnumPlaceTy krate pl.ty = true⌝
+        ⌜LLBC.isEnumPlaceTy krate.erase pl.ty.erase = true⌝
 
 /-- General `CharonSwitchEnumTyHyp` constructor preserving both `Nonempty (AstState ...)` and
     `CharonSimInvCtrl` (`[P1-B118-2]`). -/
@@ -1722,8 +1787,8 @@ theorem mkCharonSwitchEnumTyHyp
     (ac : AstFunCtx T GF pc sem) (ci : AstCallerInfo T ac)
     (TermPost : TerminationInfo → IProp GF)
     (extPin : CharonExtPinHook T GF sc := fun _ _ _ _ _ _ _ _ _ _ => True)
-    {stmtWf : MiniRust.LLBC.Statement → Prop}
-    (hkrate : ac.krate = krate)
+    {stmtWf : MiniRust.LLBC.Reg.Statement → Prop}
+    (hkrate : ac.krate = krate.erase)
     (htyped : CharonSwitchEnumPlaceTyped sc ac ci TermPost extPin stmtWf) :
     CharonSwitchEnumTyHyp sc ac ci TermPost extPin stmtWf := by
   intro data branches rest pl hst hsw hscrut fr Ω₀ env_exec hdisj
@@ -1740,17 +1805,17 @@ theorem mkEnumSwitchConcreteFocusHyp {krate : Crate} {fd : FunDecl}
     (hrwf : CharonRvalStaticWf sc ac)
     (ci : AstCallerInfo T ac) (TermPost : TerminationInfo → IProp GF)
     {extHook : CharonExtPinHook T GF sc}
-    {stmtWf : MiniRust.LLBC.Statement → Prop}
+    {stmtWf : MiniRust.LLBC.Reg.Statement → Prop}
     (_hstab : CharonExtPinExprStable sc extHook)
     (_halign : checkCrateBundleEnumsAlign krate pc.bundle = true)
     (hstmtToAst : ∀ s, stmtWf s → stmtBodyAstWf krate pc.bundle fd sc.ctx.aliasFuel s) :
     EnumSwitchConcreteFocusHyp hrwf ci TermPost extHook stmtWf := by
   intro fr Ω₁ env₁ pl sp p_sub subTy t tyId vid disc fs adtTy hsw henum hbounds hres hread
   rcases hsw with ⟨d_sw, brs_sw, hsw_wf, hscrut_eq⟩
-  have henum_k : LLBC.isEnumPlaceTy krate pl.ty = true := hwf.hkrate ▸ henum
+  have henum_k : LLBC.isEnumPlaceTy krate.erase pl.ty.erase = true := hwf.hkrate ▸ henum
   obtain ⟨hpl_ast, _, _, ptId, hlow_k⟩ :=
     checkStmtBodyAstWf_switch_enum (hstmtToAst _ hsw_wf) hscrut_eq henum_k
-  have hlow : LLBC.TyLowers ac.krate ac.ptrSize pc.bundle pl.ty ptId := by
+  have hlow : LLBC.TyLowers ac.krate ac.ptrSize pc.bundle pl.ty.erase ptId := by
     simpa [hwf.hkrate, hwf.hptr8] using hlow_k
   iintro HsimF
   ihave Hfoc := hrwf.enumSwitchConcrete_focus_p2 fr Ω₁ env₁ pl sp p_sub subTy t tyId vid disc fs adtTy
@@ -1773,9 +1838,9 @@ theorem mkEnumSwitchConcreteFocusHyp {krate : Crate} {fd : FunDecl}
 def CharonEnumSwitchSymInv {krate : Crate} {fd : FunDecl}
     (sc : CharonStateCtx T GF Eff pc krate fd)
     (extHook : CharonExtPinHook T GF sc := fun _ _ _ _ _ _ _ _ _ _ => True)
-    (stmtWf : MiniRust.LLBC.Statement → Prop := fun _ => True) : Prop :=
+    (stmtWf : MiniRust.LLBC.Reg.Statement → Prop := fun _ => True) : Prop :=
   ∀ (γt : LLBCThreadId) (γf : GName) (fr : StackFrame (BasicMem T))
-    (Ω₁ : SymState) (pl : MiniRust.LLBC.Place) (sp : SymPlace)
+    (Ω₁ : SymState) (pl : MiniRust.LLBC.Reg.Place) (sp : SymPlace)
     (h_scrut : SymHole) (tyId : TypeDeclId) (σ : SymId)
     (rs : List RegionVar) (ts : List SymTy) (cs : List Int) (trs : List SymTraitRef)
     (enumBranches : List ExpandEnumBranch) (env₁ : SymExecEnv sc.ctx)
@@ -1783,7 +1848,7 @@ def CharonEnumSwitchSymInv {krate : Crate} {fd : FunDecl}
     (vid : VariantId) (disc : Int) (fieldTys : List SymTy)
     (tup : rightProdType (fieldTys.map sc.ctx.carrier)) (br : ExpandEnumBranch),
     (∃ d brs, stmtWf (.Switch d brs) ∧ d.scrutinee = .Copy pl) →
-    LLBC.isEnumPlaceTy krate pl.ty = true →
+    LLBC.isEnumPlaceTy krate.erase pl.ty.erase = true →
     checkPlaceAstWf krate fd sc.ctx.aliasFuel pl = true →
     symPlaceMatchesPlace pl sp = true →
     PlaceBoundsOk Ω₁ sp →
@@ -1814,7 +1879,7 @@ theorem mkEnumSwitchSymFocusHyp {krate : Crate} {fd : FunDecl}
     (hrwf : CharonRvalStaticWf sc ac)
     (ci : AstCallerInfo T ac) (TermPost : TerminationInfo → IProp GF)
     {extHook : CharonExtPinHook T GF sc}
-    {stmtWf : MiniRust.LLBC.Statement → Prop}
+    {stmtWf : MiniRust.LLBC.Reg.Statement → Prop}
     (_hstab : CharonExtPinExprStable sc extHook)
     (halign : checkCrateBundleEnumsAlign krate pc.bundle = true)
     (hstmtToAst : ∀ s, stmtWf s → stmtBodyAstWf krate pc.bundle fd sc.ctx.aliasFuel s)
@@ -1825,10 +1890,10 @@ theorem mkEnumSwitchSymFocusHyp {krate : Crate} {fd : FunDecl}
   rcases hsw with ⟨d_sw, brs_sw, hsw_wf, hscrut_eq⟩
   have hsw_ex : ∃ d brs, stmtWf (.Switch d brs) ∧ d.scrutinee = .Copy pl :=
     ⟨d_sw, brs_sw, hsw_wf, hscrut_eq⟩
-  have henum_k : LLBC.isEnumPlaceTy krate pl.ty = true := hwf.hkrate ▸ henum
+  have henum_k : LLBC.isEnumPlaceTy krate.erase pl.ty.erase = true := hwf.hkrate ▸ henum
   obtain ⟨hpl_ast, _, _, ptId, hlow_k⟩ :=
     checkStmtBodyAstWf_switch_enum (hstmtToAst _ hsw_wf) hscrut_eq henum_k
-  have hlow : LLBC.TyLowers ac.krate ac.ptrSize pc.bundle pl.ty ptId := by
+  have hlow : LLBC.TyLowers ac.krate ac.ptrSize pc.bundle pl.ty.erase ptId := by
     simpa [hwf.hkrate, hwf.hptr8] using hlow_k
   have hnd_tyId : ∀ td' k_vs', (krate.typeDecls[tyId]?).join = some td' → td'.kind = .Enum k_vs' →
       (k_vs'.map (·.discriminant.value)).Nodup :=
@@ -1880,11 +1945,11 @@ theorem mkEnumSwitchSymFocusHyp {krate : Crate} {fd : FunDecl}
 theorem mkEnumSwitchSymFocusHyp_noEnumSwitches {krate : Crate} {fd : FunDecl}
     {sc : CharonStateCtx T GF Eff pc krate fd}
     {ac : AstFunCtx T GF pc SemCtx.empty}
-    (hkrate : ac.krate = krate)
+    (hkrate : ac.krate = krate.erase)
     (hrwf : CharonRvalStaticWf sc ac)
     (ci : AstCallerInfo T ac) (TermPost : TerminationInfo → IProp GF)
     (extHook : CharonExtPinHook T GF sc := fun _ _ _ _ _ _ _ _ _ _ => True)
-    {stmtWf : MiniRust.LLBC.Statement → Prop}
+    {stmtWf : MiniRust.LLBC.Reg.Statement → Prop}
     (hnoEnum : ∀ d brs, stmtWf (.Switch d brs) →
       checkNoEnumCopySwitchesStmt krate (.Switch d brs) = true) :
     EnumSwitchSymFocusHyp hrwf ci TermPost extHook stmtWf := by
@@ -1892,7 +1957,7 @@ theorem mkEnumSwitchSymFocusHyp_noEnumSwitches {krate : Crate} {fd : FunDecl}
   rcases hsw with ⟨d_sw, brs_sw, hsw_wf, hscrut_eq⟩
   have h1 := checkStmtTree_onNode (hnoEnum d_sw brs_sw hsw_wf)
   dsimp only [checkNoEnumCopySwitchNode] at h1
-  have henum_k : LLBC.isEnumPlaceTy krate pl.ty = true := hkrate ▸ henum
+  have henum_k : LLBC.isEnumPlaceTy krate.erase pl.ty.erase = true := hkrate ▸ henum
   rw [hscrut_eq] at h1
   dsimp only at h1
   rw [henum_k] at h1
@@ -1937,7 +2002,7 @@ abbrev ExecCallCoreHyp
     (extHook : CharonExtPinHook T GF sc := fun _ _ _ _ _ _ _ _ _ _ => True) : Prop :=
   ∀ (fr : StackFrame (BasicMem T))
     {Ω Ω_destPre Ω_preArgs Ω_args Ω_mid Ω_dest : SymState}
-    {c : MiniRust.LLBC.Call} {dest : MiniRust.LLBC.Place} {uw : MiniRust.LLBC.Block}
+    {c : MiniRust.LLBC.Reg.Call} {dest : MiniRust.LLBC.Reg.Place} {uw : MiniRust.LLBC.Reg.Block}
     {entry : CallSpecEntry Eff krate sc.ctx}
     {sp_dest : SymPlace}
     {it_dest : SymExecEnv sc.ctx → _root_.ITree.ITree (termE ⊕ₑ Eff) (SymExecEnv sc.ctx)}
@@ -1946,8 +2011,8 @@ abbrev ExecCallCoreHyp
     {it_args : SymExecEnv sc.ctx →
       _root_.ITree.ITree (termE ⊕ₑ Eff) (SymExecEnv sc.ctx × rightProdType (entry.inputTys.map sc.ctx.carrier))}
     (matchAbs : CallSiteAbsMatch krate sc.opaqueAdts fd Ω_args Ω_mid entry.info argVals v_ret)
-    {rest : List MiniRust.LLBC.Statement} {post : LAstPost T GF}
-    (st : AstState T ac ci (.Call c dest uw :: rest))
+    {rest : List _root_.MiniRust.LLBC.Statement} {post : LAstPost T GF}
+    (st : AstState T ac ci (.Call c.erase dest.erase uw.erase :: rest))
     (hsc : sc.ctx = hvalid.ctx),
     st.th = { stack := (ci.callers ++ [ci.caller_fr]) ++ [fr],
               state := .Enabled, unwind_payloads := ci.up } →
@@ -1968,6 +2033,7 @@ abbrev ExecCallCoreHyp
     ResolvePlace Ω_mid sp_dest h_destPost → h_destPost.insideLoanShr = false →
     entry.outputTy.eqUpToRegions τ_dest = true →
     h_destPost.write? Ω_mid v_ret = some Ω_dest →
+    fdCallAstWf krate fd sc.ctx.aliasFuel c dest = true →
     ∀ (Ψ_call : SymExecEnv sc.ctx → IProp GF),
       let hc := hsc.trans hcallees.hstd
       let e_std := callSpecEntryToStd hc entry
@@ -1997,11 +2063,12 @@ abbrev ExecCallCoreHyp
             Ψ_call env_call -∗
             CharonSimInvCall sc ci TermPost fr_post Ω_dest env_call extHook -∗
             LAstWP ac ci TermPost ci.entryMask rest post st')) -∗
-      LAstWP ac ci TermPost ci.entryMask (.Call c dest uw :: rest) post st
+      LAstWP ac ci TermPost ci.entryMask (.Call c.erase dest.erase uw.erase :: rest) post st
 
 /-- General concrete constructor for `BodySoundLinkInputs` over `stmtBodyAstWf`, assembling
-    `hclosed`, `hbodyWf`, `hstmtToRval`, `hstmtToSwitchOp`, `hrefId`, `hrelStaticOk`,
-    `enumConcreteFocus`, `enumSymFocus`, `hswitch_enum_ty`, and `hswitch_enum_m`. -/
+    `hclosed`, `hbodyWf`, `hstmtToDropAst`, `hstmtToCallAst`, `hstmtToRval`, `hstmtToSwitchOp`,
+    `hrefId`, `hrelStaticOk`, `enumConcreteFocus`, `enumSymFocus`, `hswitch_enum_ty`, and
+    `hswitch_enum_m`. -/
 noncomputable def mkBodySoundLinkInputs
     {krate : Crate} {fd : FunDecl} {adtMap : AdtCarrierMap} {aliasFuel : Nat}
     {l1Env : CrateL1Env Eff krate fd adtMap aliasFuel}
@@ -2050,11 +2117,14 @@ noncomputable def mkBodySoundLinkInputs
   hstab := hstab
   hunsizeStab := hunsizeStab
   hclosed := mkStmtWfInFunClosed krate pc.bundle sc.ctx.aliasFuel fd
-  hbodyWf s hs := ⟨mkBodyStmtWf_of_check ac hwf.hfd hfunAst s hs, by
+  hbodyWf s hs := ⟨mkBodyStmtWf_of_check hfunAst s hs, by
     unfold stmtInFunBody
-    rw [← hwf.hfd, ac.hsb]
-    exact .root hs⟩
-  hstmtToRval _ _ h := mkStmtToRvalWf _ _ h.1
+    cases hsb : fd.body with
+    | none => simp [hsb] at hs
+    | some sb => simp only [hsb, Option.map_some, Option.getD_some] at hs; exact .root hs⟩
+  hstmtToDropAst pl fnPtr kind uw h := (mkStmtToDropPlaceWf pl fnPtr kind uw h.1).2
+  hstmtToCallAst c dest uw h := mkStmtToCallFdAstWf c dest uw h.1
+  hstmtToRval _ _ hnb h := mkStmtToRvalWf _ _ hnb h.1
   hstmtToSwitchOp _ _ h := mkStmtToSwitchOpWf _ _ h.1
   hdropArg := hdropArg
   hrefId := mkHrefId_of_bundleEnumsAlign halign
@@ -2119,11 +2189,17 @@ noncomputable def mkBodySoundLinkInputs_allCopyEnums
   hstab := hstab
   hunsizeStab := hunsizeStab
   hclosed := mkStmtWfAllCopyEnumsClosed krate pc.bundle fd sc.ctx.aliasFuel
-  hbodyWf s hs := ⟨mkBodyStmtWf_of_check ac hwf.hfd hfunAst s hs, by
+  hbodyWf s hs := ⟨mkBodyStmtWf_of_check hfunAst s hs, by
     unfold checkAllCopySwitchesAreEnumsFun at hallCopyEnums
-    rw [← hwf.hfd, ac.hsb] at hallCopyEnums
-    exact checkAllCopySwitchesAreEnumsStmts_mem hallCopyEnums s hs⟩
-  hstmtToRval _ _ h := mkStmtToRvalWf _ _ h.1
+    cases hsb : fd.body with
+    | none => simp [hsb] at hs
+    | some sb =>
+      rw [hsb] at hallCopyEnums
+      simp only [hsb, Option.map_some, Option.getD_some] at hs
+      exact checkAllCopySwitchesAreEnumsStmts_mem hallCopyEnums s hs⟩
+  hstmtToDropAst pl fnPtr kind uw h := (mkStmtToDropPlaceWf pl fnPtr kind uw h.1).2
+  hstmtToCallAst c dest uw h := mkStmtToCallFdAstWf c dest uw h.1
+  hstmtToRval _ _ hnb h := mkStmtToRvalWf _ _ hnb h.1
   hstmtToSwitchOp _ _ h := mkStmtToSwitchOpWf _ _ h.1
   hdropArg := hdropArg
   hrefId := mkHrefId_of_bundleEnumsAlign halign
@@ -2189,14 +2265,24 @@ noncomputable def mkBodySoundLinkInputs_noEnumSwitches
   hstab := hstab
   hunsizeStab := hunsizeStab
   hclosed := mkStmtWfNoEnumSwitchesClosed krate pc.bundle fd sc.ctx.aliasFuel
-  hbodyWf s hs := ⟨⟨mkBodyStmtWf_of_check ac hwf.hfd hfunAst s hs, by
+  hbodyWf s hs := ⟨⟨mkBodyStmtWf_of_check hfunAst s hs, by
     unfold checkAllCopySwitchesAreEnumsFun at hallCopyEnums
-    rw [← hwf.hfd, ac.hsb] at hallCopyEnums
-    exact checkAllCopySwitchesAreEnumsStmts_mem hallCopyEnums s hs⟩, by
+    cases hsb : fd.body with
+    | none => simp [hsb] at hs
+    | some sb =>
+      rw [hsb] at hallCopyEnums
+      simp only [hsb, Option.map_some, Option.getD_some] at hs
+      exact checkAllCopySwitchesAreEnumsStmts_mem hallCopyEnums s hs⟩, by
     unfold checkNoEnumCopySwitchesFun at hnoEnumCopy
-    rw [← hwf.hfd, ac.hsb] at hnoEnumCopy
-    exact checkNoEnumCopySwitchesStmts_mem hnoEnumCopy s hs⟩
-  hstmtToRval _ _ h := mkStmtToRvalWf _ _ h.1.1
+    cases hsb : fd.body with
+    | none => simp [hsb] at hs
+    | some sb =>
+      rw [hsb] at hnoEnumCopy
+      simp only [hsb, Option.map_some, Option.getD_some] at hs
+      exact checkNoEnumCopySwitchesStmts_mem hnoEnumCopy s hs⟩
+  hstmtToDropAst pl fnPtr kind uw h := (mkStmtToDropPlaceWf pl fnPtr kind uw h.1.1).2
+  hstmtToCallAst c dest uw h := mkStmtToCallFdAstWf c dest uw h.1.1
+  hstmtToRval _ _ hnb h := mkStmtToRvalWf _ _ hnb h.1.1
   hstmtToSwitchOp _ _ h := mkStmtToSwitchOpWf _ _ h.1.1
   hdropArg := hdropArg
   hrefId := mkHrefId_of_bundleEnumsAlign halign
@@ -2225,13 +2311,13 @@ theorem mkSymEvalStmtsSound_of_concreteInputs
     (hvalid : ValidHiInst T GF Eff pc krate fd adtMap aliasFuel l1Env)
     (callees : CalleeSpecTable Eff krate fd adtMap aliasFuel)
     (extHook : CharonExtPinHook T GF sc := fun _ _ _ _ _ _ _ _ _ _ => True)
-    {stmtWf : MiniRust.LLBC.Statement → Prop}
+    {stmtWf : MiniRust.LLBC.Reg.Statement → Prop}
     (inputsOf :
       ∀ (ci : AstCallerInfo T ac)
         (hsc_ctx : sc.ctx = hvalid.ctx)
         (hcallees_sc : CalleeSpecsSound pc tbl TermPost sc.MSpecs hvalid fnEnv callees)
-        (_hac_krate : ac.krate = krate)
-        (_hac_fd : ac.fd = fd)
+        (_hac_krate : ac.krate = krate.erase)
+        (_hac_fd : ac.fd = fd.erase)
         (_hκ : sc.env.hκ.toInstCtx = ac.κ)
         (_hmsp : sc.MSpecs = MSpecs)
         (_hNoUb : ∀ msg, TermPost (.Ub msg) ⊢@{IProp GF} ⌜False⌝),

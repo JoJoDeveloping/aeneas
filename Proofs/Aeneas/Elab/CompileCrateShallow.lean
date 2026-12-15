@@ -28,7 +28,7 @@ open _root_.ITree (Effect Subeffect ITree ITreeF)
 open _root_.MiniRust (TerminationInfo)
 open _root_.MiniRust.Iris (termE)
 
-local macro "sc_cbv" : tactic =>
+macro "shallow_cbv" : tactic =>
   `(tactic| (cbv; first | done | (dsimp; first | done | (cbv; first | done | (dsimp; cbv)))))
 
 @[cbv_eval] theorem shallow_array_getElem?_toList {α : Type _} (a : Array α) (i : Nat) :
@@ -212,7 +212,7 @@ noncomputable def minirustPrintShallowPolyModel {Eff : Effect.{0}} [PrintE -< Ef
       simp only [ReturnAndBackTuple, hinf, hnomut, Bool.false_eq_true, ↓reduceIte, hout, evalHiCarrier]
       rw [evalHiCarrierCore.eq_def]; rfl
     let x : U64 := cast hInEq args
-    cast (congrArg (ITree (termE ⊕ₑ Eff)) hOutEq) (Aeneas.Elab.minirust_print (Eff := Eff) x)
+    _root_.Functor.map (cast hOutEq) (Aeneas.Elab.minirust_print (Eff := Eff) x)
 
 /-- Transport `BorrowChecksCharonGen` from `f₁` (`rawModel`) to `f₂` (`polyModel`) given `heq : f₁ = f₂`. -/
 def BorrowChecksCharonGen.of_fn_eq {Eff : Effect.{0}} {krate : Crate} {fd : FunDecl}
@@ -822,7 +822,7 @@ private def addShallowCbvEvalReflThm (stx : Syntax) (ns : Name) (shortName : Str
   elabCommand (← `(command| attribute [cbv_eval] $identStx:ident))
 
 /-- Emits `<Ns>.crate` with `O(1)` `@[cbv_opaque]` `funDecls` and `@[cbv_eval]` per-function lookup
-    theorems so `by sc_cbv` / `by cbv` finishes in milliseconds even on large real-Rust `.llbc` crates. -/
+    theorems so `by shallow_cbv` / `by cbv` finishes in milliseconds even on large real-Rust `.llbc` crates. -/
 private def emitFastNamespaceCrate (stx : Syntax) (nsIdent : Ident) (krate : Crate) : CommandElabM Name := do
   let ns := (← getCurrNamespace) ++ nsIdent.getId
   elabCommand (← `(command| namespace $nsIdent:ident))
@@ -946,7 +946,7 @@ private def emitMissingEnumToOfTheorems (stx : Syntax) (nsIdent : Ident) (nsFull
         let rawListId := mkIdent rawShort
         cmds := cmds.push (← liftMacroM `(command|
           theorem $adtOkId:ident :
-              Aeneas.Elab.checkCrateAdtEnumOk $crateLocId 16 $idLit [] $rawListId = true := by sc_cbv))
+              Aeneas.Elab.checkCrateAdtEnumOk $crateLocId 16 $idLit [] $rawListId = true := by shallow_cbv))
         cmds := cmds.push (← liftMacroM `(command|
           @[simp] theorem $cmapAuxId:ident {$fuelVarId:ident : Nat} $[$explBinders:bracketedBinder]* :
               Aeneas.Elab.mkCrateAdtCarrierMapAux $crateLocId 16 (fun _ _ _ => none) ($fuelVarId + 1) $idLit $tyParamListTerm [] =
@@ -966,7 +966,7 @@ private def emitMissingEnumToOfTheorems (stx : Syntax) (nsIdent : Ident) (nsFull
         let rawListId := mkIdent rawShort
         cmds := cmds.push (← liftMacroM `(command|
           theorem $adtOkId:ident :
-              Aeneas.Elab.checkCrateAdtStructOk $crateLocId 16 $idLit [] $rawListId = true := by sc_cbv))
+              Aeneas.Elab.checkCrateAdtStructOk $crateLocId 16 $idLit [] $rawListId = true := by shallow_cbv))
         cmds := cmds.push (← liftMacroM `(command|
           @[simp] theorem $cmapAuxId:ident {$fuelVarId:ident : Nat} $[$explBinders:bracketedBinder]* :
               Aeneas.Elab.mkCrateAdtCarrierMapAux $crateLocId 16 (fun _ _ _ => none) ($fuelVarId + 1) $idLit $tyParamListTerm [] =
@@ -1026,7 +1026,7 @@ private def mkFinTyTableEtaProof (n : Nat) (tcExpr : Expr) : MetaM Expr := do
 
 /-- Bridges `iso : CarrierIso cleanTy midRawTy` across an explicit equality `hEq : midRawTy = targetRawTy`. -/
 private def bridgeIsoWithProof (iso : SynthIso) (targetRawTy hEq : Expr) : MetaM SynthIso := do
-  if ← isDefEq iso.rawTy targetRawTy then
+  if ← isDefEqKeepCarrier iso.rawTy targetRawTy then
     return { iso with rawTy := targetRawTy }
   let eqIso ← mkAppOptM ``CarrierIso.ofEq #[some iso.rawTy, some targetRawTy, some hEq]
   let fullIso ←
@@ -1037,7 +1037,7 @@ private def bridgeIsoWithProof (iso : SynthIso) (targetRawTy hEq : Expr) : MetaM
 /-- Bridges `iso : CarrierIso cleanTy midRawTy` to `targetRawTy` using `proveCarrierTypeEq?`. -/
 private def bridgeIsoToRaw (adtIsos : Array UserAdtIsoEntry) (iso : SynthIso) (targetRawTy : Expr) :
     MetaM SynthIso := do
-  if ← isDefEq iso.rawTy targetRawTy then
+  if ← isDefEqKeepCarrier iso.rawTy targetRawTy then
     return { iso with rawTy := targetRawTy }
   let some hEq ← proveCarrierTypeEq? adtIsos iso.rawTy targetRawTy
     | throwError "aeneas_compile_shallow: failed to prove carrier type equality:\n  {iso.rawTy}\n=?=\n  {targetRawTy}"
@@ -1635,7 +1635,7 @@ def emitCompileShallowCommands (stx : Syntax) (krate : Crate)
         noncomputable def $pDeclId:ident : MiniRust.LLBC.Reg.FunDecl := Aeneas.Elab.cccGetFunDecl $crateTerm $fidLit))
     elabCommand (← liftMacroM `(command|
       theorem $pDeclEqId:ident :
-          Aeneas.Elab.cccLookupFunDecl? $crateTerm $fidLit = some $pDeclId := by sc_cbv))
+          Aeneas.Elab.cccLookupFunDecl? $crateTerm $fidLit = some $pDeclId := by shallow_cbv))
     elabCommand (← liftMacroM `(command|
       noncomputable def $pInfoId:ident : Aeneas.Sym.InferredSigSlots :=
         (Aeneas.Sym.inferSigSlots? $crateTerm 64 $pDeclId).getD default))
@@ -1643,7 +1643,7 @@ def emitCompileShallowCommands (stx : Syntax) (krate : Crate)
       noncomputable def $pPolyId:ident {$effId:ident : _root_.ITree.Effect.{0}} [Aeneas.ITree.PrintE -< $effId] :
           Aeneas.Sym.PolyFnITreeModel $effId $crateTerm $pDeclId $adtMapId 64 :=
         Aeneas.Elab.minirustPrintShallowPolyModel $crateTerm $pDeclId $adtMapId $pInfoId
-          (by sc_cbv) (by sc_cbv) (by sc_cbv) (by sc_cbv)))
+          (by shallow_cbv) (by shallow_cbv) (by shallow_cbv) (by shallow_cbv)))
     let entryTerm ← liftMacroM
       ``(Aeneas.Elab.CrateCalleeModel.mk $fidLit $pDeclId $pDeclEqId (@$pPolyId $effId _))
     availEntries := availEntries.push (pfid, true, entryTerm)
@@ -1713,7 +1713,7 @@ def emitCompileShallowCommands (stx : Syntax) (krate : Crate)
         noncomputable def $declId:ident : MiniRust.LLBC.Reg.FunDecl := Aeneas.Elab.cccGetFunDecl $crateTerm $fidLit))
     elabCommand (← liftMacroM `(command|
       theorem $declEqId:ident :
-          Aeneas.Elab.cccLookupFunDecl? $crateTerm $fidLit = some $declId := by sc_cbv))
+          Aeneas.Elab.cccLookupFunDecl? $crateTerm $fidLit = some $declId := by shallow_cbv))
     elabCommand (← liftMacroM `(command|
       noncomputable def $fnSpecId:ident : Aeneas.Sym.Checker.SymOracleSpec :=
         Aeneas.Elab.mkShallowSymOracleSpec $crateTerm $declId 64 $opaqueFunsTerm $priorFidsListTerm))
@@ -1722,11 +1722,11 @@ def emitCompileShallowCommands (stx : Syntax) (krate : Crate)
     elabCommand (← liftMacroM `(command|
       theorem $chkId:ident :
           Aeneas.Sym.Checker.checkBorrowChecksCharon? $crateTerm $declId $opaqueAdtsTerm 64 $fnSpecId $certId = true := by
-        sc_cbv))
+        shallow_cbv))
     elabCommand (← liftMacroM `(command|
       theorem $compId:ident :
           Aeneas.Elab.tebCheckCharonExtractCompat? $crateTerm $declId $opaqueAdtsTerm 64 $fnSpecId $certId = true := by
-        sc_cbv))
+        shallow_cbv))
 
     let declConst := mkConst (nsFull ++ declId.getId)
     let declEqConst := mkConst (nsFull ++ declEqId.getId)
@@ -1756,7 +1756,7 @@ def emitCompileShallowCommands (stx : Syntax) (krate : Crate)
     elabCommand (← liftMacroM `(command|
       theorem $sigOkId:ident :
           Aeneas.Elab.checkConcreteFnSigSlots $crateTerm $declId $sigInId $sigOutId $sigHasMutTerm $sigRegId = true := by
-        sc_cbv))
+        shallow_cbv))
     let sigInConst := mkConst (nsFull ++ sigInShort)
     let sigOutConst := mkConst (nsFull ++ sigOutShort)
     let sigRegConst := mkConst (nsFull ++ sigRegShort)

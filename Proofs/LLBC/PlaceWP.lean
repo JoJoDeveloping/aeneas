@@ -1011,7 +1011,14 @@ theorem lplace_field_unsizedTail_slice (κ : InstCtx T GF pc sem) (γt : LLBCThr
   isplitr
   · ipureintro
     refine ⟨h1, h2, h3, ?_, ?_, h6, h7⟩
-    · unfold Ty.layout; change Specr.ITree.bind (et.layout T) _ = _; rw [h5]; rfl
+    · have hq : et.layout? T = some (.Sized esz eal) := by
+        cases hq : et.layout? T with
+        | none => simp [Ty.layout, Option.unwrapM, specPanic, hq] at h5
+        | some l =>
+          unfold Ty.layout Option.unwrapM at h5
+          rw [hq] at h5
+          exact congrArg some (ITree.ret.inj h5)
+      simp only [Ty.layout, Ty.layout?, hq, Option.unwrapM]; rfl
     · unfold LayoutStrategy.computeSizeAndAlign; rw [size_mulM_of_nonneg esz cnt h4]; rfl
   · isplitl [Hpi]; · iexact Hpi
     iexact Hwand
@@ -2589,7 +2596,15 @@ theorem lplace_proj_step (κ : InstCtx T GF pc sem) (γt : LLBCThreadId) (γf : 
           pure tal := by
         change Specr.ITree.liftPanic (Functor.map Except.ok _) = _; rw [hcomp_al]; rfl
       have hlay_tup : (Ty.Tuple sf hd (some ut)).layout (Memory.T (BasicMem T)) = .ret (.Tuple hd tl) := by
-        unfold Ty.layout; change Specr.ITree.bind (ut.layout T) _ = _; rw [htlay]; rfl
+        have hq : ut.layout? T = some tl := by
+          cases hq : ut.layout? T with
+          | none => simp [Ty.layout, Option.unwrapM, specPanic, hq] at htlay
+          | some l =>
+            unfold Ty.layout Option.unwrapM at htlay
+            rw [hq] at htlay
+            exact congrArg some (ITree.ret.inj htlay)
+        change (Ty.Tuple sf hd (some ut)).layout T = .ret (.Tuple hd tl)
+        simp only [Ty.layout, Ty.layout?, hq, Option.unwrapM]; rfl
       have hlay_tup_lift : (liftM ((Ty.Tuple sf hd (some ut)).layout (Memory.T (BasicMem T))) :
           LangStepM (BasicMem T) LayoutStrategy) = pure (.Tuple hd tl) := by
         change Specr.ITree.liftPanic (Functor.map Except.ok _) = _; rw [hlay_tup]; rfl
@@ -2735,7 +2750,14 @@ theorem lplace_proj_step (κ : InstCtx T GF pc sem) (γt : LLBCThreadId) (γf : 
           pure ⟨esz.bytesNat * idx.toNat⟩ := by
         change Specr.ITree.liftPanic (Functor.map Except.ok _) = _; rw [hmul_idx]; rfl
       have hlay_slice : (Ty.Slice et).layout T = .ret (.Slice esz eal) := by
-        unfold Ty.layout; change Specr.ITree.bind (et.layout T) _ = _; rw [helay]; rfl
+        have hq : et.layout? T = some (.Sized esz eal) := by
+          cases hq : et.layout? T with
+          | none => simp [Ty.layout, Option.unwrapM, specPanic, hq] at helay
+          | some l =>
+            unfold Ty.layout Option.unwrapM at helay
+            rw [hq] at helay
+            exact congrArg some (ITree.ret.inj helay)
+        simp only [Ty.layout, Ty.layout?, hq, Option.unwrapM]; rfl
       have h4 : (liftM (Ty.layout (Memory.T (BasicMem T)) (.Slice et)) :
           LangStepM (BasicMem T) LayoutStrategy) = pure (.Slice esz eal) := by
         change Specr.ITree.liftPanic (Functor.map Except.ok ((Ty.Slice et).layout T)) = _

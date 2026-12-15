@@ -2139,8 +2139,8 @@ private theorem slice_index_facts_pure (env : GlobalEnv (BasicMem T))
         .Unsigned (Target.ptrSize T) = true := by
   have hlay_ret : rty.ty.layout T = .ret (.Sized sz al) :=
     Ty.layout_eq_ret_of_layout? T rty.ty (.Sized sz al) hlay
-  have hsl_ret : (Ty.Slice rty.ty).layout T = .ret (.Slice sz al) := by
-    unfold Ty.layout; change Specr.ITree.bind (rty.ty.layout T) _ = _; rw [hlay_ret]; rfl
+  have hsl_ret : (Ty.Slice rty.ty).layout T = .ret (.Slice sz al) :=
+    Ty.layout_eq_ret_of_layout? T (Ty.Slice rty.ty) (.Slice sz al) (by simp [Ty.layout?, hlay])
   have hpos_ptr := dst_specInt_inBounds_pos_raw haddr_inb
   have haddr_nn : 0 ≤ p.ptr.thin_pointer.addr :=
     ((dst_specInt_inBounds_unsigned_iff hpos_ptr).mp haddr_inb).1

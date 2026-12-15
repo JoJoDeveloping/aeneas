@@ -38,7 +38,13 @@ namespace Aeneas.IrisWP
 
 open _root_.Iris _root_.Iris.Std _root_.Iris.Algebra _root_.Iris.BI _root_.Iris.ProofMode
 open _root_.IrisITree
-open _root_.Specr _root_.MiniRust _root_.MiniRust.Poly _root_.MiniRust.Iris _root_.MiniRust.LLBC
+open _root_.Specr _root_.MiniRust _root_.MiniRust.Iris _root_.MiniRust.LLBC.Reg
+open _root_.MiniRust.Poly hiding CalleeInst ConstInst PlaceInstCore ValueListInst ValueInst PlaceInst ArgInst StmtInst StmtListInst TermInst BlockInst StandardFunInst FunInst GlobalInst
+open _root_.MiniRust.LLBC (TypeDeclId FunDeclId GlobalDeclId TraitDeclId TraitImplId VariantId
+  FieldId LocalId BbId TypeVarId ConstVarId TraitClauseId AssocTypeId AssocConstId MethodId IntTy
+  UIntTy IntegerTy IntegerValue ScalarTy TargetInfo RefKind BuiltinTy DbVar OverflowMode BinOp
+  BorrowKind BuiltinFunId NullOp DropKind ItemMeta MarkerTraits GlobalReloc RawDiscriminator
+  RawReprOptions RuntimeChecks)
 open _root_.LLBC _root_.LLBC.Poly _root_.LLBC.IrisExt _root_.LLBC.Showcases
 open _root_.Aeneas.HiRel _root_.Aeneas.Stdlib _root_.Aeneas.Sym _root_.Aeneas.ITree
 
@@ -727,13 +733,13 @@ private theorem ers_binaryScalar_step
     (fr : StackFrame (BasicMem T))
     {s₀ s_l s_r s₁ : SymId} {Ω Ω₁ Ω₂ : SymState}
     (env_exec env₁ env₂ : SymExecEnv sc.ctx)
-    {lhsOp rhsOp : MiniRust.LLBC.Operand} {v_l v_r : SymVal}
+    {lhsOp rhsOp : MiniRust.LLBC.Reg.Operand} {v_l v_r : SymVal}
     {s_l_ty s_r_ty s_out : ScalarTy} {σ_out : SymId}
     {it_l : SymExecEnv sc.ctx → _root_.ITree.ITree (termE ⊕ₑ Eff)
       (SymExecEnv sc.ctx × sc.ctx.carrier (.scalar s_l_ty))}
     {it_r : SymExecEnv sc.ctx → _root_.ITree.ITree (termE ⊕ₑ Eff)
       (SymExecEnv sc.ctx × sc.ctx.carrier (.scalar s_r_ty))}
-    {destTy : MiniRust.LLBC.Ty}
+    {destTy : MiniRust.LLBC.Reg.Ty}
     (hs₀ : Ω.freshSym ≤ s₀)
     (hlhs : EvalOperandRange krate sc.opaqueAdts sc.ctx sc.sglobSig s₀ s_l Ω lhsOp v_l (.scalar s_l_ty) Ω₁ it_l)
     (hrhs : EvalOperandRange krate sc.opaqueAdts sc.ctx sc.sglobSig s_l s_r Ω₁ rhsOp v_r (.scalar s_r_ty) Ω₂ it_r)
@@ -870,7 +876,7 @@ private theorem ers_binaryInt_helper
     (fr : StackFrame (BasicMem T)) (th : Thread (BasicMem T))
     (hth : th = { stack := (ci.callers ++ [ci.caller_fr]) ++ [fr], state := .Enabled, unwind_payloads := ci.up })
     {s₀ s_l s_r s₁ : SymId} {Ω Ω₁ Ω₂ : SymState} {env_exec : SymExecEnv sc.ctx}
-    {binop : MiniRust.LLBC.BinOp} {iop : IntBinOp} {lhsOp rhsOp : MiniRust.LLBC.Operand}
+    {binop : MiniRust.LLBC.BinOp} {iop : IntBinOp} {lhsOp rhsOp : MiniRust.LLBC.Reg.Operand}
     {v_l v_r : SymVal} {it_l it_r : IntegerTy} {σ_out : SymId}
     {it_l_fn : SymExecEnv sc.ctx → _root_.ITree.ITree (termE ⊕ₑ Eff)
       (SymExecEnv sc.ctx × sc.ctx.carrier (.scalar (.Integer it_l)))}
@@ -880,15 +886,15 @@ private theorem ers_binaryInt_helper
     (hlhs : EvalOperandRange krate sc.opaqueAdts sc.ctx sc.sglobSig s₀ s_l Ω lhsOp v_l (.scalar (.Integer it_l)) Ω₁ it_l_fn)
     (hrhs : EvalOperandRange krate sc.opaqueAdts sc.ctx sc.sglobSig s_l s_r Ω₁ rhsOp v_r (.scalar (.Integer it_r)) Ω₂ it_r_fn)
     (hb : s_r ≤ σ_out ∧ σ_out < s₁)
-    {mL mR : PolyValueExpr} {mmRval : ValueExpr} {destTy : MiniRust.LLBC.Ty}
+    {mL mR : PolyValueExpr} {mmRval : ValueExpr} {destTy : MiniRust.LLBC.Reg.Ty}
     (hlhs_wf : checkOperandAstWf krate fd sc.ctx.aliasFuel lhsOp = true)
     (hrhs_wf : checkOperandAstWf krate fd sc.ctx.aliasFuel rhsOp = true)
     (hdestTy : RvalDestTyMatches krate sc.ctx.aliasFuel destTy (.scalar (.Integer it_l)))
     (hdestCompat : ∀ τ_dest,
       (SymTy.ofLLBCTy? krate sc.ctx.aliasFuel destTy).map (·.substRegion RegionVar.normalizeSig) = some τ_dest →
       ∃ t_dest, SymTyAppCompat sc.env τ_dest t_dest)
-    (hL : checkPatOp ctx.krate ctx.ptrSize pc.bundle lhsOp mL = true)
-    (hR : checkPatOp ctx.krate ctx.ptrSize pc.bundle rhsOp mR = true)
+    (hL : checkPatOp ctx.krate ctx.ptrSize pc.bundle lhsOp.erase mL = true)
+    (hR : checkPatOp ctx.krate ctx.ptrSize pc.bundle rhsOp.erase mR = true)
     (hvi : ValueInst T pc.bundle pc.env.prog ctx.tbl ctx.κ.monoEnv (.BinOp (.Int iop) mL mR) mmRval)
     (hagree : ∀ (x : _root_.Aeneas.Std.IntScalar 64 it_l) (y : _root_.Aeneas.Std.IntScalar 64 it_r),
       let mty := _root_.Aeneas.Std.IntegerTy.toMiniTy 8 it_l
@@ -958,13 +964,13 @@ private theorem ers_binaryInt_helper
   · intro mL' mR' hvL hvR; iintro ⟨Hsim', Hwp', Hk'⟩
     ihave HsimP₀ := (CharonSimInvPending_nil_iff sc ci TermPost extPin fr Ω env_exec extHook).mpr $$ Hsim'
     iapply (ers_evalOperandRange_checkPatOp_pending_sound hrwf.base hstab [] fr th hth env_exec
-      hs₀ hlhs hs_nf_l hpat_l hL hvL) $$ HsimP₀ Hwp'
+      hs₀ hlhs hs_nf_l hpat_l (checkOperandAstWf_to_fd hlhs_wf) hL hvL) $$ HsimP₀ Hwp'
     iintro %env₁ %a_l %mv_l %ty_l %⟨hagr₀₁, hs_l_p, hsr_l⟩ Hcont_l Hsim₁ #_
     ihave Hcont_l := wpWith_bind_inv _ _ _ $$ Hcont_l
     irevert Hsim₁; dsimp only [List.nil_append]; iintro Hsim₁
     iapply (ers_evalOperandRange_checkPatOp_pending_sound hrwf.base hstab
       [(v_l, .scalar (.Integer it_l), mv_l, ty_l)] fr th hth env₁
-      hs_l_p hrhs hs_nf_r hpat_r hR hvR) $$ Hsim₁ Hcont_l
+      hs_l_p hrhs hs_nf_r hpat_r (checkOperandAstWf_to_fd hrhs_wf) hR hvR) $$ Hsim₁ Hcont_l
     iintro %env₂ %a_r %mv_r %ty_r %⟨hagr₁₂, _, hsr_r⟩ Hcont_r Hsim₂ #_
     let x_l : _root_.Aeneas.Std.IntScalar 64 it_l :=
       match it_l, a_l with | .Unsigned u, a => cast (sc.ctx.carrier_uint u) a | .Signed i, a => cast (sc.ctx.carrier_int i) a
@@ -1034,7 +1040,7 @@ private theorem ers_binaryBoolBit_helper
     (fr : StackFrame (BasicMem T)) (th : Thread (BasicMem T))
     (hth : th = { stack := (ci.callers ++ [ci.caller_fr]) ++ [fr], state := .Enabled, unwind_payloads := ci.up })
     {s₀ s_l s_r s₁ : SymId} {Ω Ω₁ Ω₂ : SymState} {env_exec : SymExecEnv sc.ctx}
-    {binop : MiniRust.LLBC.BinOp} {pop : PolyBinOp} {lhsOp rhsOp : MiniRust.LLBC.Operand}
+    {binop : MiniRust.LLBC.BinOp} {pop : PolyBinOp} {lhsOp rhsOp : MiniRust.LLBC.Reg.Operand}
     {v_l v_r : SymVal} {σ_out : SymId}
     {it_l_fn : SymExecEnv sc.ctx → _root_.ITree.ITree (termE ⊕ₑ Eff)
       (SymExecEnv sc.ctx × sc.ctx.carrier (.scalar .Bool))}
@@ -1044,15 +1050,15 @@ private theorem ers_binaryBoolBit_helper
     (hlhs : EvalOperandRange krate sc.opaqueAdts sc.ctx sc.sglobSig s₀ s_l Ω lhsOp v_l (.scalar .Bool) Ω₁ it_l_fn)
     (hrhs : EvalOperandRange krate sc.opaqueAdts sc.ctx sc.sglobSig s_l s_r Ω₁ rhsOp v_r (.scalar .Bool) Ω₂ it_r_fn)
     (hb : s_r ≤ σ_out ∧ σ_out < s₁)
-    {mL mR : PolyValueExpr} {mmRval : ValueExpr} {destTy : MiniRust.LLBC.Ty}
+    {mL mR : PolyValueExpr} {mmRval : ValueExpr} {destTy : MiniRust.LLBC.Reg.Ty}
     (hlhs_wf : checkOperandAstWf krate fd sc.ctx.aliasFuel lhsOp = true)
     (hrhs_wf : checkOperandAstWf krate fd sc.ctx.aliasFuel rhsOp = true)
     (hdestTy : RvalDestTyMatches krate sc.ctx.aliasFuel destTy (.scalar .Bool))
     (hdestCompat : ∀ τ_dest,
       (SymTy.ofLLBCTy? krate sc.ctx.aliasFuel destTy).map (·.substRegion RegionVar.normalizeSig) = some τ_dest →
       ∃ t_dest, SymTyAppCompat sc.env τ_dest t_dest)
-    (hL : checkPatOp ctx.krate ctx.ptrSize pc.bundle lhsOp mL = true)
-    (hR : checkPatOp ctx.krate ctx.ptrSize pc.bundle rhsOp mR = true)
+    (hL : checkPatOp ctx.krate ctx.ptrSize pc.bundle lhsOp.erase mL = true)
+    (hR : checkPatOp ctx.krate ctx.ptrSize pc.bundle rhsOp.erase mR = true)
     (hvi : ValueInst T pc.bundle pc.env.prog ctx.tbl ctx.κ.monoEnv (.BinOp pop mL mR) mmRval)
     (hpop : (binop = .BitAnd ∧ pop = .BoolBitAnd) ∨
             (binop = .BitOr ∧ pop = .BoolBitOr) ∨
@@ -1126,7 +1132,7 @@ private theorem ers_binaryBoolBit_helper
       iintro ⟨Hsim', Hwp', Hk'⟩
       ihave HsimP₀ := (CharonSimInvPending_nil_iff sc ci TermPost extPin fr Ω env_exec extHook).mpr $$ Hsim'
       iapply (ers_evalOperandRange_checkPatOp_pending_sound hrwf.base hstab [] fr th hth env_exec
-        hs₀ hlhs hs_nf_b hpat_l hL hvL) $$ HsimP₀ Hwp'
+        hs₀ hlhs hs_nf_b hpat_l (checkOperandAstWf_to_fd hlhs_wf) hL hvL) $$ HsimP₀ Hwp'
       iintro %env₁ %a_l %mv_l %ty_l %⟨hagr₀₁, hs_l_p, hsr_l⟩ Hcont_l Hsim₁ #_
       ihave Hcont_l := wpWith_bind_inv _ _ _ $$ Hcont_l
       irevert Hsim₁; dsimp only [List.nil_append]; iintro Hsim₁
@@ -1135,7 +1141,7 @@ private theorem ers_binaryBoolBit_helper
       iexists b_l; isplitr; · ipureintro; exact ⟨hmv_l, hty_l⟩
       iapply (ers_evalOperandRange_checkPatOp_pending_sound hrwf.base hstab
         [(v_l, .scalar .Bool, mv_l, ty_l)] fr th hth env₁
-        hs_l_p hrhs hs_nf_b hpat_r hR hvR) $$ Hsim₁ Hcont_l
+        hs_l_p hrhs hs_nf_b hpat_r (checkOperandAstWf_to_fd hrhs_wf) hR hvR) $$ Hsim₁ Hcont_l
       iintro %env₂ %a_r %mv_r %ty_r %⟨hagr₁₂, _, hsr_r⟩ Hcont_r Hsim₂ #_
       obtain ⟨hmv_r, hty_r⟩ := hsr_r
       let b_r := cast sc.ctx.carrier_bool a_r
@@ -1165,13 +1171,13 @@ private theorem ers_binaryBoolBit_helper
     · intro mL' mR' hvL hvR; iintro ⟨Hsim', Hwp', Hk'⟩
       ihave HsimP₀ := (CharonSimInvPending_nil_iff sc ci TermPost extPin fr Ω env_exec extHook).mpr $$ Hsim'
       iapply (ers_evalOperandRange_checkPatOp_pending_sound hrwf.base hstab [] fr th hth env_exec
-        hs₀ hlhs hs_nf_b hpat_l hL hvL) $$ HsimP₀ Hwp'
+        hs₀ hlhs hs_nf_b hpat_l (checkOperandAstWf_to_fd hlhs_wf) hL hvL) $$ HsimP₀ Hwp'
       iintro %env₁ %a_l %mv_l %ty_l %⟨hagr₀₁, hs_l_p, hsr_l⟩ Hcont_l Hsim₁ #_
       ihave Hcont_l := wpWith_bind_inv _ _ _ $$ Hcont_l
       irevert Hsim₁; dsimp only [List.nil_append]; iintro Hsim₁
       iapply (ers_evalOperandRange_checkPatOp_pending_sound hrwf.base hstab
         [(v_l, .scalar .Bool, mv_l, ty_l)] fr th hth env₁
-        hs_l_p hrhs hs_nf_b hpat_r hR hvR) $$ Hsim₁ Hcont_l
+        hs_l_p hrhs hs_nf_b hpat_r (checkOperandAstWf_to_fd hrhs_wf) hR hvR) $$ Hsim₁ Hcont_l
       iintro %env₂ %a_r %mv_r %ty_r %⟨hagr₁₂, _, hsr_r⟩ Hcont_r Hsim₂ #_
       obtain ⟨hmv_l, hty_l⟩ := hsr_l
       obtain ⟨hmv_r, _⟩ := hsr_r
@@ -1200,7 +1206,7 @@ private theorem ers_binaryRel_binExpr_sound
     (fr : StackFrame (BasicMem T)) (th : Thread (BasicMem T))
     (hth : th = { stack := (ci.callers ++ [ci.caller_fr]) ++ [fr], state := .Enabled, unwind_payloads := ci.up })
     {s₀ s_l s_r s₁ : SymId} {Ω Ω₁ Ω₂ : SymState} (env_exec : SymExecEnv sc.ctx)
-    {binop : MiniRust.LLBC.BinOp} {mrel : RelOp} {lhsOp rhsOp : MiniRust.LLBC.Operand}
+    {binop : MiniRust.LLBC.BinOp} {mrel : RelOp} {lhsOp rhsOp : MiniRust.LLBC.Reg.Operand}
     {v_l v_r : SymVal} {s : ScalarTy} {s_out : ScalarTy} {σ_out : SymId}
     {it_l : SymExecEnv sc.ctx → _root_.ITree.ITree (termE ⊕ₑ Eff)
       (SymExecEnv sc.ctx × sc.ctx.carrier (.scalar s))}
@@ -1212,7 +1218,7 @@ private theorem ers_binaryRel_binExpr_sound
     (hrhs : EvalOperandRange krate sc.opaqueAdts sc.ctx sc.sglobSig s_l s_r Ω₁ rhsOp v_r (.scalar s) Ω₂ it_r)
     (hb : s_r ≤ σ_out ∧ σ_out < s₁)
     (hs_out : if binop == .Cmp then s_out = .Integer (.Signed .I8) else s_out = .Bool)
-    {destTy_rel : MiniRust.LLBC.Ty}
+    {destTy_rel : MiniRust.LLBC.Reg.Ty}
     (hlhs_wf : checkOperandAstWf krate fd sc.ctx.aliasFuel lhsOp = true)
     (hrhs_wf : checkOperandAstWf krate fd sc.ctx.aliasFuel rhsOp = true)
     (hdestTy_rel : RvalDestTyMatches krate sc.ctx.aliasFuel destTy_rel (.scalar s_out))
@@ -1227,11 +1233,11 @@ private theorem ers_binaryRel_binExpr_sound
           mL = .UnOp (.Cast (.Transmute u32L)) l0 ∧
           mR = .UnOp (.Cast (.Transmute u32R)) r0 ∧
           isU32PolyTy pc.bundle u32L = true ∧ isU32PolyTy pc.bundle u32R = true ∧
-          checkPatOp ctx.krate ctx.ptrSize pc.bundle lhsOp l0 = true ∧
-          checkPatOp ctx.krate ctx.ptrSize pc.bundle rhsOp r0 = true
+          checkPatOp ctx.krate ctx.ptrSize pc.bundle lhsOp.erase l0 = true ∧
+          checkPatOp ctx.krate ctx.ptrSize pc.bundle rhsOp.erase r0 = true
       else
-        checkPatOp ctx.krate ctx.ptrSize pc.bundle lhsOp mL = true ∧
-        checkPatOp ctx.krate ctx.ptrSize pc.bundle rhsOp mR = true)
+        checkPatOp ctx.krate ctx.ptrSize pc.bundle lhsOp.erase mL = true ∧
+        checkPatOp ctx.krate ctx.ptrSize pc.bundle rhsOp.erase mR = true)
     (hvi_bin : ValueInst T pc.bundle pc.env.prog ctx.tbl ctx.κ.monoEnv (.BinOp (.Rel mrel) mL mR) mmBin)
     (Φ_bin : MrValue → _root_.MiniRust.Ty → IProp GF)
     (Ψ : (SymExecEnv sc.ctx × sc.ctx.carrier (.scalar s_out)) → IProp GF) :
@@ -1262,9 +1268,8 @@ private theorem ers_binaryRel_binExpr_sound
           (@GlobalEnv.evalRelOp (BasicProvenance Unit) mrel ord).2) -∗
       LValWP ctx.κ ci.γt ci.γf (threadWP pc.env TermPost) _root_.MiniRust.Iris.NoErrPost ci.tid
         ⊤ ci.entryMask ci.entryMask th mmBin Φ_bin := by
-  have hal32 : u32IntTy.align T = .ret (min ⟨2⟩ (Target.intMaxAlign T)) := by
-    unfold IntType.align u32IntTy Align.fromBytes
-    simp [Option.unwrapM, Pure.pure]; rfl
+  have hal32 : u32IntTy.align T = .ret (min ⟨2⟩ (Target.intMaxAlign T)) :=
+    IntType.align_eq_ret_of_align? (by unfold IntType.align? u32IntTy Align.fromBytes; rfl)
   have hmrel_match : match binop, mrel with
       | .Eq, .Eq | .Ne, .Ne | .Lt, .Lt | .Le, .Le | .Gt, .Gt | .Ge, .Ge | .Cmp, .Cmp => True
       | _, _ => False := by
@@ -1278,7 +1283,7 @@ private theorem ers_binaryRel_binExpr_sound
   · intro mL' mR' hvL hvR; iintro ⟨Hsim', Hwp', Hk'⟩
     have finishRel := fun (sv_l sv_r : _root_.Aeneas.Std.ScalarVal 64)
         (a_l a_r : sc.ctx.carrier (.scalar s)) hcar_l hcar_r
-        (mv_l : MrValue) (ty_l : Ty) (mv_r : MrValue) (ty_r : Ty)
+        (mv_l : MrValue) (ty_l : _root_.MiniRust.Ty) (mv_r : MrValue) (ty_r : _root_.MiniRust.Ty)
         (env₁ env₂ : SymExecEnv sc.ctx) hagr₀₁ hagr₁₂
         (ord : Ordering)
         (hev_ord : _root_.Aeneas.Std.evalIntBinOp binop sv_l sv_r =
@@ -1346,13 +1351,13 @@ private theorem ers_binaryRel_binExpr_sound
       have hpat_r := hrwf.evalOperandRange_scalar_ty hrhs hrhs_wf hR0
       ihave HsimP₀ := (CharonSimInvPending_nil_iff sc ci TermPost extPin fr Ω env_exec extHook).mpr $$ Hsim'
       iapply (ers_evalOperandRange_checkPatOp_pending_sound hrwf.base hstab [] fr th hth env_exec
-        hs₀ hlhs hs_nf hpat_l hL hvL) $$ HsimP₀ Hwp'
+        hs₀ hlhs hs_nf hpat_l (checkOperandAstWf_to_fd hlhs_wf) hL hvL) $$ HsimP₀ Hwp'
       iintro %env₁ %a_l %mv_l %ty_l %⟨hagr₀₁, hs_l_p, hsr_l⟩ Hcont_l Hsim₁ #_
       ihave Hcont_l := wpWith_bind_inv _ _ _ $$ Hcont_l
       irevert Hsim₁; dsimp only [List.nil_append]; iintro Hsim₁
       iapply (ers_evalOperandRange_checkPatOp_pending_sound hrwf.base hstab
         [(v_l, .scalar .Bool, mv_l, ty_l)] fr th hth env₁
-        hs_l_p hrhs hs_nf hpat_r hR hvR) $$ Hsim₁ Hcont_l
+        hs_l_p hrhs hs_nf hpat_r (checkOperandAstWf_to_fd hrhs_wf) hR hvR) $$ Hsim₁ Hcont_l
       iintro %env₂ %a_r %mv_r %ty_r %⟨hagr₁₂, _, hsr_r⟩ Hcont_r Hsim₂ #_
       obtain ⟨hmv_l, hty_l⟩ := hsr_l
       obtain ⟨hmv_r, _⟩ := hsr_r
@@ -1375,13 +1380,13 @@ private theorem ers_binaryRel_binExpr_sound
       have hpat_r := hrwf.evalOperandRange_scalar_ty hrhs hrhs_wf hR0
       ihave HsimP₀ := (CharonSimInvPending_nil_iff sc ci TermPost extPin fr Ω env_exec extHook).mpr $$ Hsim'
       iapply (ers_evalOperandRange_checkPatOp_pending_sound hrwf.base hstab [] fr th hth env_exec
-        hs₀ hlhs hs_nf hpat_l hL hvL) $$ HsimP₀ Hwp'
+        hs₀ hlhs hs_nf hpat_l (checkOperandAstWf_to_fd hlhs_wf) hL hvL) $$ HsimP₀ Hwp'
       iintro %env₁ %a_l %mv_l %ty_l %⟨hagr₀₁, hs_l_p, hsr_l⟩ Hcont_l Hsim₁ #_
       ihave Hcont_l := wpWith_bind_inv _ _ _ $$ Hcont_l
       irevert Hsim₁; dsimp only [List.nil_append]; iintro Hsim₁
       iapply (ers_evalOperandRange_checkPatOp_pending_sound hrwf.base hstab
         [(v_l, .scalar (.Integer it), mv_l, ty_l)] fr th hth env₁
-        hs_l_p hrhs hs_nf hpat_r hR hvR) $$ Hsim₁ Hcont_l
+        hs_l_p hrhs hs_nf hpat_r (checkOperandAstWf_to_fd hrhs_wf) hR hvR) $$ Hsim₁ Hcont_l
       iintro %env₂ %a_r %mv_r %ty_r %⟨hagr₁₂, _, hsr_r⟩ Hcont_r Hsim₂ #_
       let x_l : _root_.Aeneas.Std.IntScalar 64 it :=
         match it, a_l with | .Unsigned u, a => cast (sc.ctx.carrier_uint u) a | .Signed i, a => cast (sc.ctx.carrier_int i) a
@@ -1420,7 +1425,7 @@ private theorem ers_binaryRel_binExpr_sound
       iintro ⟨Hsim'', Hwp'', Hk''⟩
       ihave HsimP₀ := (CharonSimInvPending_nil_iff sc ci TermPost extPin fr Ω env_exec extHook).mpr $$ Hsim''
       iapply (ers_evalOperandRange_checkPatOp_pending_sound hrwf.base hstab [] fr th hth env_exec
-        hs₀ hlhs hs_nf hpat_l hL hvL0) $$ HsimP₀ Hwp''
+        hs₀ hlhs hs_nf hpat_l (checkOperandAstWf_to_fd hlhs_wf) hL hvL0) $$ HsimP₀ Hwp''
       iintro %env₁ %a_l %mv_l %ty_l %⟨hagr₀₁, hs_l_p, hsr_l⟩ Hcont_l Hsim₁ #_
       ihave Hcont_l := wpWith_bind_inv _ _ _ $$ Hcont_l
       obtain ⟨hmv_l, hty_l⟩ := hsr_l
@@ -1433,7 +1438,7 @@ private theorem ers_binaryRel_binExpr_sound
       irevert Hsim₁'; dsimp only [List.nil_append]; iintro Hsim₁'
       iapply (ers_evalOperandRange_checkPatOp_pending_sound hrwf.base hstab
         [(v_l, .scalar .Char, mv_l, ty_l)] fr th hth env₁
-        hs_l_p hrhs hs_nf hpat_r hR hvR0) $$ Hsim₁' Hcont_l'
+        hs_l_p hrhs hs_nf hpat_r (checkOperandAstWf_to_fd hrhs_wf) hR hvR0) $$ Hsim₁' Hcont_l'
       iintro %env₂ %a_r %mv_r %ty_r %⟨hagr₁₂, _, hsr_r⟩ Hcont_r Hsim₂ #_
       obtain ⟨hmv_r, hty_r⟩ := hsr_r
       let c_r := cast sc.ctx.carrier_char a_r
@@ -1460,7 +1465,7 @@ theorem evalRval_binaryScalar_sound
     (fr : StackFrame (BasicMem T)) (th : Thread (BasicMem T))
     (hth : th = { stack := (ci.callers ++ [ci.caller_fr]) ++ [fr], state := .Enabled, unwind_payloads := ci.up })
     {s₀ s_l s_r s₁ : SymId} {Ω Ω₁ Ω₂ : SymState} (env_exec : SymExecEnv sc.ctx)
-    {binop : MiniRust.LLBC.BinOp} {lhsOp rhsOp : MiniRust.LLBC.Operand}
+    {binop : MiniRust.LLBC.BinOp} {lhsOp rhsOp : MiniRust.LLBC.Reg.Operand}
     {v_l v_r : SymVal} {s_l_ty s_r_ty s_out : ScalarTy} {σ_out : SymId}
     {it_l : SymExecEnv sc.ctx → _root_.ITree.ITree (termE ⊕ₑ Eff)
       (SymExecEnv sc.ctx × sc.ctx.carrier (.scalar s_l_ty))}
@@ -1471,10 +1476,10 @@ theorem evalRval_binaryScalar_sound
     (hrhs : EvalOperandRange krate sc.opaqueAdts sc.ctx sc.sglobSig s_l s_r Ω₁ rhsOp v_r (.scalar s_r_ty) Ω₂ it_r)
     (hnotChk : binop ≠ .AddChecked ∧ binop ≠ .SubChecked ∧ binop ≠ .MulChecked ∧ binop ≠ .Offset)
     (hb : s_r ≤ σ_out ∧ σ_out < s₁)
-    {destTy : MiniRust.LLBC.Ty} {mRval : PolyValueExpr} {mmRval : ValueExpr}
+    {destTy : MiniRust.LLBC.Reg.Ty} {mRval : PolyValueExpr} {mmRval : ValueExpr}
     (hrvWf : checkRvalAstWf krate fd sc.ctx.aliasFuel (.BinaryOp binop lhsOp rhsOp) destTy = true)
     (hwt : RvalWellTyped ctx.krate ctx.ptrSize (.BinaryOp binop lhsOp rhsOp) destTy (.scalar s_out))
-    (hrv : RvalueLowers ctx.krate ctx.ptrSize pc.bundle (.BinaryOp binop lhsOp rhsOp) destTy mRval)
+    (hrv : RvalueLowers ctx.krate ctx.ptrSize pc.bundle ((MiniRust.LLBC.Reg.Rvalue.BinaryOp binop lhsOp rhsOp).erase) destTy.erase mRval)
     (hvi : ValueInst T pc.bundle pc.env.prog ctx.tbl ctx.κ.monoEnv mRval mmRval)
     (hdestTy : RvalDestTyMatches krate sc.ctx.aliasFuel destTy (.scalar s_out))
     (hdestCompat : ∀ τ_dest,
@@ -1524,12 +1529,12 @@ theorem evalRval_binaryScalar_sound
   | BitAnd | BitOr | BitXor =>
     rcases hwt with ⟨htl, htr, hs_o⟩ | ⟨it, htl, htr, hs_o⟩
     · cases hs_o
-      dsimp only [RvalueLowers, checkRvalueLowers] at hrv; rw [htl, htr] at hrv
+      dsimp only [MiniRust.LLBC.Reg.Rvalue.erase, Option.map, MiniRust.LLBC.Reg.Ty.erase, eraseTy, RvalueLowers, checkRvalueLowers] at hrv; rw [htl, htr] at hrv
       cases mRval with | BinOp pop mL mR => ?_ | _ => simp at hrv
       simp only [Bool.false_eq_true, ↓reduceIte, Bool.and_eq_true] at hrv; obtain ⟨hchk, hL, hR⟩ := hrv
-      have hL : checkPatOp ctx.krate ctx.ptrSize pc.bundle lhsOp mL = true := by
+      have hL : checkPatOp ctx.krate ctx.ptrSize pc.bundle lhsOp.erase mL = true := by
         unfold checkPatOp; rw [htl]; exact hL
-      have hR : checkPatOp ctx.krate ctx.ptrSize pc.bundle rhsOp mR = true := by
+      have hR : checkPatOp ctx.krate ctx.ptrSize pc.bundle rhsOp.erase mR = true := by
         unfold checkPatOp; rw [htr]; exact hR
       obtain ⟨_mL0, hL0⟩ := ers_checkPatOp_has_operandLowers hL
       obtain ⟨_mR0, hR0⟩ := ers_checkPatOp_has_operandLowers hR
@@ -1558,12 +1563,12 @@ theorem evalRval_binaryScalar_sound
             hdestTy hdestCompat hL hR hvi (Or.inr (Or.inr ⟨rfl, rfl⟩)) Φ Ψ
       | _ => simp only [checkBinOpKind] at hchk; cases hchk
     · cases hs_o
-      dsimp only [RvalueLowers, checkRvalueLowers] at hrv; rw [htl, htr] at hrv
+      dsimp only [MiniRust.LLBC.Reg.Rvalue.erase, Option.map, MiniRust.LLBC.Reg.Ty.erase, eraseTy, RvalueLowers, checkRvalueLowers] at hrv; rw [htl, htr] at hrv
       cases mRval with | BinOp pop mL mR => ?_ | _ => simp at hrv
       simp only [Bool.false_eq_true, ↓reduceIte, Bool.and_eq_true] at hrv; obtain ⟨hchk, hL, hR⟩ := hrv
-      have hL : checkPatOp ctx.krate ctx.ptrSize pc.bundle lhsOp mL = true := by
+      have hL : checkPatOp ctx.krate ctx.ptrSize pc.bundle lhsOp.erase mL = true := by
         unfold checkPatOp; rw [htl]; exact hL
-      have hR : checkPatOp ctx.krate ctx.ptrSize pc.bundle rhsOp mR = true := by
+      have hR : checkPatOp ctx.krate ctx.ptrSize pc.bundle rhsOp.erase mR = true := by
         unfold checkPatOp; rw [htr]; exact hR
       obtain ⟨_mL0, hL0⟩ := ers_checkPatOp_has_operandLowers hL
       obtain ⟨_mR0, hR0⟩ := ers_checkPatOp_has_operandLowers hR
@@ -1609,12 +1614,12 @@ theorem evalRval_binaryScalar_sound
   | Add mode | Sub mode | Mul mode =>
     obtain ⟨it, htl, htr, hs_o⟩ := hwt
     cases hs_o
-    dsimp only [RvalueLowers, checkRvalueLowers] at hrv; rw [htl, htr] at hrv
+    dsimp only [MiniRust.LLBC.Reg.Rvalue.erase, Option.map, MiniRust.LLBC.Reg.Ty.erase, eraseTy, RvalueLowers, checkRvalueLowers] at hrv; rw [htl, htr] at hrv
     cases mRval with | BinOp pop mL mR => ?_ | _ => simp at hrv
     simp only [Bool.false_eq_true, ↓reduceIte, Bool.and_eq_true] at hrv; obtain ⟨hchk, hL, hR⟩ := hrv
-    have hL : checkPatOp ctx.krate ctx.ptrSize pc.bundle lhsOp mL = true := by
+    have hL : checkPatOp ctx.krate ctx.ptrSize pc.bundle lhsOp.erase mL = true := by
       unfold checkPatOp; rw [htl]; exact hL
-    have hR : checkPatOp ctx.krate ctx.ptrSize pc.bundle rhsOp mR = true := by
+    have hR : checkPatOp ctx.krate ctx.ptrSize pc.bundle rhsOp.erase mR = true := by
       unfold checkPatOp; rw [htr]; exact hR
     obtain ⟨_mL0, hL0⟩ := ers_checkPatOp_has_operandLowers hL
     obtain ⟨_mR0, hR0⟩ := ers_checkPatOp_has_operandLowers hR
@@ -1712,12 +1717,12 @@ theorem evalRval_binaryScalar_sound
   | Div mode | Rem mode =>
     obtain ⟨it, htl, htr, hs_o⟩ := hwt
     cases hs_o
-    dsimp only [RvalueLowers, checkRvalueLowers] at hrv; rw [htl, htr] at hrv
+    dsimp only [MiniRust.LLBC.Reg.Rvalue.erase, Option.map, MiniRust.LLBC.Reg.Ty.erase, eraseTy, RvalueLowers, checkRvalueLowers] at hrv; rw [htl, htr] at hrv
     cases mRval with | BinOp pop mL mR => ?_ | _ => simp at hrv
     simp only [Bool.false_eq_true, ↓reduceIte, Bool.and_eq_true] at hrv; obtain ⟨hchk, hL, hR⟩ := hrv
-    have hL : checkPatOp ctx.krate ctx.ptrSize pc.bundle lhsOp mL = true := by
+    have hL : checkPatOp ctx.krate ctx.ptrSize pc.bundle lhsOp.erase mL = true := by
       unfold checkPatOp; rw [htl]; exact hL
-    have hR : checkPatOp ctx.krate ctx.ptrSize pc.bundle rhsOp mR = true := by
+    have hR : checkPatOp ctx.krate ctx.ptrSize pc.bundle rhsOp.erase mR = true := by
       unfold checkPatOp; rw [htr]; exact hR
     obtain ⟨_mL0, hL0⟩ := ers_checkPatOp_has_operandLowers hL
     obtain ⟨_mR0, hR0⟩ := ers_checkPatOp_has_operandLowers hR
@@ -1808,12 +1813,12 @@ theorem evalRval_binaryScalar_sound
   | Shl mode | Shr mode =>
     obtain ⟨it_l, it_r, htl, htr, hs_o⟩ := hwt
     cases hs_o
-    dsimp only [RvalueLowers, checkRvalueLowers] at hrv; rw [htl, htr] at hrv
+    dsimp only [MiniRust.LLBC.Reg.Rvalue.erase, Option.map, MiniRust.LLBC.Reg.Ty.erase, eraseTy, RvalueLowers, checkRvalueLowers] at hrv; rw [htl, htr] at hrv
     cases mRval with | BinOp pop mL mR => ?_ | _ => simp at hrv
     simp only [Bool.false_eq_true, ↓reduceIte, Bool.and_eq_true] at hrv; obtain ⟨hchk, hL, hR⟩ := hrv
-    have hL : checkPatOp ctx.krate ctx.ptrSize pc.bundle lhsOp mL = true := by
+    have hL : checkPatOp ctx.krate ctx.ptrSize pc.bundle lhsOp.erase mL = true := by
       unfold checkPatOp; rw [htl]; exact hL
-    have hR : checkPatOp ctx.krate ctx.ptrSize pc.bundle rhsOp mR = true := by
+    have hR : checkPatOp ctx.krate ctx.ptrSize pc.bundle rhsOp.erase mR = true := by
       unfold checkPatOp; rw [htr]; exact hR
     obtain ⟨_mL0, hL0⟩ := ers_checkPatOp_has_operandLowers hL
     obtain ⟨_mR0, hR0⟩ := ers_checkPatOp_has_operandLowers hR
@@ -1871,7 +1876,7 @@ theorem evalRval_binaryScalar_sound
     obtain ⟨s, hs_nf, htl, htr, hs_o⟩ := hwt
     cases hs_o
     have hrv' : _ := hrv
-    dsimp only [RvalueLowers, checkRvalueLowers] at hrv'; rw [htl, htr] at hrv'
+    dsimp only [MiniRust.LLBC.Reg.Rvalue.erase, Option.map, MiniRust.LLBC.Reg.Ty.erase, eraseTy, RvalueLowers, checkRvalueLowers] at hrv'; rw [htl, htr] at hrv'
     cases mRval with | BinOp pop mL mR => ?_ | _ => simp at hrv'
     cases pop with
     | Rel mrel =>
@@ -1884,11 +1889,11 @@ theorem evalRval_binaryScalar_sound
             ∃ u32L u32R l0 r0,
               mL = .UnOp (.Cast (.Transmute u32L)) l0 ∧ mR = .UnOp (.Cast (.Transmute u32R)) r0 ∧
               isU32PolyTy pc.bundle u32L = true ∧ isU32PolyTy pc.bundle u32R = true ∧
-              checkPatOp ctx.krate ctx.ptrSize pc.bundle lhsOp l0 = true ∧
-              checkPatOp ctx.krate ctx.ptrSize pc.bundle rhsOp r0 = true
+              checkPatOp ctx.krate ctx.ptrSize pc.bundle lhsOp.erase l0 = true ∧
+              checkPatOp ctx.krate ctx.ptrSize pc.bundle rhsOp.erase r0 = true
           else
-            checkPatOp ctx.krate ctx.ptrSize pc.bundle lhsOp mL = true ∧
-            checkPatOp ctx.krate ctx.ptrSize pc.bundle rhsOp mR = true := by
+            checkPatOp ctx.krate ctx.ptrSize pc.bundle lhsOp.erase mL = true ∧
+            checkPatOp ctx.krate ctx.ptrSize pc.bundle rhsOp.erase mR = true := by
         by_cases hch : s = .Char
         · subst hch; simp only [↓reduceIte] at hargs ⊢
           cases mL with | UnOp uL l0 => ?_ | _ => simp at hargs
@@ -1898,21 +1903,21 @@ theorem evalRval_binaryScalar_sound
           cases uR with | Cast cR => ?_ | _ => simp at hargs
           cases cR with | Transmute u32R => ?_ | _ => simp at hargs
           simp only [Bool.and_eq_true] at hargs
-          have hL0 : checkPatOp ctx.krate ctx.ptrSize pc.bundle lhsOp l0 = true := by
+          have hL0 : checkPatOp ctx.krate ctx.ptrSize pc.bundle lhsOp.erase l0 = true := by
             unfold checkPatOp; rw [htl]; exact hargs.1.2
-          have hR0 : checkPatOp ctx.krate ctx.ptrSize pc.bundle rhsOp r0 = true := by
+          have hR0 : checkPatOp ctx.krate ctx.ptrSize pc.bundle rhsOp.erase r0 = true := by
             unfold checkPatOp; rw [htr]; exact hargs.2
           exact ⟨u32L, u32R, l0, r0, rfl, rfl, hargs.1.1.1, hargs.1.1.2, hL0, hR0⟩
         · have hbf : (match s with | .Char => true | _ => false) = false := by
             cases s <;> first | exact absurd rfl hch | rfl
           simp only [hbf, Bool.false_eq_true, ↓reduceIte, Bool.and_eq_true] at hargs
-          have hL0 : checkPatOp ctx.krate ctx.ptrSize pc.bundle lhsOp mL = true := by
+          have hL0 : checkPatOp ctx.krate ctx.ptrSize pc.bundle lhsOp.erase mL = true := by
             unfold checkPatOp; rw [htl]; exact hargs.1
-          have hR0 : checkPatOp ctx.krate ctx.ptrSize pc.bundle rhsOp mR = true := by
+          have hR0 : checkPatOp ctx.krate ctx.ptrSize pc.bundle rhsOp.erase mR = true := by
             unfold checkPatOp; rw [htr]; exact hargs.2
           rw [if_neg hch]; exact ⟨hL0, hR0⟩
-      have ⟨hL0, hR0⟩ : (∃ mL0, OperandLowers ctx.krate ctx.ptrSize pc.bundle lhsOp mL0) ∧
-          (∃ mR0, OperandLowers ctx.krate ctx.ptrSize pc.bundle rhsOp mR0) := by
+      have ⟨hL0, hR0⟩ : (∃ mL0, OperandLowers ctx.krate ctx.ptrSize pc.bundle lhsOp.erase mL0) ∧
+          (∃ mR0, OperandLowers ctx.krate ctx.ptrSize pc.bundle rhsOp.erase mR0) := by
         by_cases hch : s = .Char
         · simp only [hch, ↓reduceIte] at hargs'
           rcases hargs' with ⟨_, _, _, _, _, _, _, _, hL1, hR1⟩
@@ -1940,48 +1945,48 @@ theorem evalRval_binaryScalar_sound
     have unpackCheckBin : ∀ (binExpr : PolyValueExpr),
         (match binExpr with
          | .BinOp pop l r =>
-           checkBinOpKind (match Ty.Scalar s with | .Scalar .Bool => true | _ => false) .Cmp pop &&
-           (if (match Ty.Scalar s with | .Scalar .Char => true | _ => false) then
+           checkBinOpKind (match _root_.MiniRust.LLBC.Ty.Scalar s with | .Scalar .Bool => true | _ => false) .Cmp pop &&
+           (if (match _root_.MiniRust.LLBC.Ty.Scalar s with | .Scalar .Char => true | _ => false) then
               match pop with
               | .Rel _ =>
                 match l, r with
                 | .UnOp (.Cast (.Transmute u32L)) l0, .UnOp (.Cast (.Transmute u32R)) r0 =>
                   isU32PolyTy pc.bundle u32L && isU32PolyTy pc.bundle u32R &&
-                  (match operandTy lhsOp with
+                  (match operandTy lhsOp.erase with
                    | .Pattern _ _ =>
                      match l0 with
                      | .UnOp (.Cast (.Transmute uty)) mOp =>
                        checkTyLowers ctx.krate ctx.ptrSize pc.bundle (.Scalar s) uty &&
-                       checkOperandLowers ctx.krate ctx.ptrSize pc.bundle lhsOp mOp
+                       checkOperandLowers ctx.krate ctx.ptrSize pc.bundle lhsOp.erase mOp
                      | _ => false
-                   | _ => checkOperandLowers ctx.krate ctx.ptrSize pc.bundle lhsOp l0) &&
-                  (match operandTy rhsOp with
+                   | _ => checkOperandLowers ctx.krate ctx.ptrSize pc.bundle lhsOp.erase l0) &&
+                  (match operandTy rhsOp.erase with
                    | .Pattern _ _ =>
                      match r0 with
                      | .UnOp (.Cast (.Transmute uty)) mOp =>
                        checkTyLowers ctx.krate ctx.ptrSize pc.bundle (.Scalar s) uty &&
-                       checkOperandLowers ctx.krate ctx.ptrSize pc.bundle rhsOp mOp
+                       checkOperandLowers ctx.krate ctx.ptrSize pc.bundle rhsOp.erase mOp
                      | _ => false
-                   | _ => checkOperandLowers ctx.krate ctx.ptrSize pc.bundle rhsOp r0)
+                   | _ => checkOperandLowers ctx.krate ctx.ptrSize pc.bundle rhsOp.erase r0)
                 | _, _ => false
               | _ => false
             else
-              (match operandTy lhsOp with
+              (match operandTy lhsOp.erase with
                | .Pattern _ _ =>
                  match l with
                  | .UnOp (.Cast (.Transmute uty)) mOp =>
                    checkTyLowers ctx.krate ctx.ptrSize pc.bundle (.Scalar s) uty &&
-                   checkOperandLowers ctx.krate ctx.ptrSize pc.bundle lhsOp mOp
+                   checkOperandLowers ctx.krate ctx.ptrSize pc.bundle lhsOp.erase mOp
                  | _ => false
-               | _ => checkOperandLowers ctx.krate ctx.ptrSize pc.bundle lhsOp l) &&
-              (match operandTy rhsOp with
+               | _ => checkOperandLowers ctx.krate ctx.ptrSize pc.bundle lhsOp.erase l) &&
+              (match operandTy rhsOp.erase with
                | .Pattern _ _ =>
                  match r with
                  | .UnOp (.Cast (.Transmute uty)) mOp =>
                    checkTyLowers ctx.krate ctx.ptrSize pc.bundle (.Scalar s) uty &&
-                   checkOperandLowers ctx.krate ctx.ptrSize pc.bundle rhsOp mOp
+                   checkOperandLowers ctx.krate ctx.ptrSize pc.bundle rhsOp.erase mOp
                  | _ => false
-               | _ => checkOperandLowers ctx.krate ctx.ptrSize pc.bundle rhsOp r))
+               | _ => checkOperandLowers ctx.krate ctx.ptrSize pc.bundle rhsOp.erase r))
          | _ => false) = true →
         ∃ mL mR,
           binExpr = .BinOp (.Rel .Cmp) mL mR ∧
@@ -1990,11 +1995,11 @@ theorem evalRval_binaryScalar_sound
              ∃ u32L u32R l0 r0,
                mL = .UnOp (.Cast (.Transmute u32L)) l0 ∧ mR = .UnOp (.Cast (.Transmute u32R)) r0 ∧
                isU32PolyTy pc.bundle u32L = true ∧ isU32PolyTy pc.bundle u32R = true ∧
-               checkPatOp ctx.krate ctx.ptrSize pc.bundle lhsOp l0 = true ∧
-               checkPatOp ctx.krate ctx.ptrSize pc.bundle rhsOp r0 = true
+               checkPatOp ctx.krate ctx.ptrSize pc.bundle lhsOp.erase l0 = true ∧
+               checkPatOp ctx.krate ctx.ptrSize pc.bundle rhsOp.erase r0 = true
            else
-             checkPatOp ctx.krate ctx.ptrSize pc.bundle lhsOp mL = true ∧
-             checkPatOp ctx.krate ctx.ptrSize pc.bundle rhsOp mR = true) :=
+             checkPatOp ctx.krate ctx.ptrSize pc.bundle lhsOp.erase mL = true ∧
+             checkPatOp ctx.krate ctx.ptrSize pc.bundle rhsOp.erase mR = true) :=
       fun binExpr hb_chk => by
         cases binExpr with | BinOp pop mL mR => ?_ | _ => simp at hb_chk
         cases pop with
@@ -2011,17 +2016,17 @@ theorem evalRval_binaryScalar_sound
               cases uR with | Cast cR => ?_ | _ => simp at hb_chk
               cases cR with | Transmute u32R => ?_ | _ => simp at hb_chk
               simp only [Bool.and_eq_true] at hb_chk
-              have hL0 : checkPatOp ctx.krate ctx.ptrSize pc.bundle lhsOp l0 = true := by
+              have hL0 : checkPatOp ctx.krate ctx.ptrSize pc.bundle lhsOp.erase l0 = true := by
                 unfold checkPatOp; rw [htl]; exact hb_chk.1.2
-              have hR0 : checkPatOp ctx.krate ctx.ptrSize pc.bundle rhsOp r0 = true := by
+              have hR0 : checkPatOp ctx.krate ctx.ptrSize pc.bundle rhsOp.erase r0 = true := by
                 unfold checkPatOp; rw [htr]; exact hb_chk.2
               exact ⟨u32L, u32R, l0, r0, rfl, rfl, hb_chk.1.1.1, hb_chk.1.1.2, hL0, hR0⟩
-            · have hbf : (match LLBC.Ty.Scalar s with | .Scalar .Char => true | _ => false) = false := by
+            · have hbf : (match _root_.MiniRust.LLBC.Ty.Scalar s with | .Scalar .Char => true | _ => false) = false := by
                 cases s <;> first | exact absurd rfl hch | rfl
               simp only [hbf, Bool.false_eq_true, ↓reduceIte, Bool.and_eq_true] at hb_chk
-              have hL0 : checkPatOp ctx.krate ctx.ptrSize pc.bundle lhsOp mL = true := by
+              have hL0 : checkPatOp ctx.krate ctx.ptrSize pc.bundle lhsOp.erase mL = true := by
                 unfold checkPatOp; rw [htl]; exact hb_chk.2.1
-              have hR0 : checkPatOp ctx.krate ctx.ptrSize pc.bundle rhsOp mR = true := by
+              have hR0 : checkPatOp ctx.krate ctx.ptrSize pc.bundle rhsOp.erase mR = true := by
                 unfold checkPatOp; rw [htr]; exact hb_chk.2.2
               rw [if_neg hch]; exact ⟨hL0, hR0⟩
           | _ => simp [checkBinOpKind] at hb_chk
@@ -2031,11 +2036,11 @@ theorem evalRval_binaryScalar_sound
            ∃ u32L u32R l0 r0,
              mL = .UnOp (.Cast (.Transmute u32L)) l0 ∧ mR = .UnOp (.Cast (.Transmute u32R)) r0 ∧
              isU32PolyTy pc.bundle u32L = true ∧ isU32PolyTy pc.bundle u32R = true ∧
-             checkPatOp ctx.krate ctx.ptrSize pc.bundle lhsOp l0 = true ∧
-             checkPatOp ctx.krate ctx.ptrSize pc.bundle rhsOp r0 = true
+             checkPatOp ctx.krate ctx.ptrSize pc.bundle lhsOp.erase l0 = true ∧
+             checkPatOp ctx.krate ctx.ptrSize pc.bundle rhsOp.erase r0 = true
          else
-           checkPatOp ctx.krate ctx.ptrSize pc.bundle lhsOp mL = true ∧
-           checkPatOp ctx.krate ctx.ptrSize pc.bundle rhsOp mR = true) →
+           checkPatOp ctx.krate ctx.ptrSize pc.bundle lhsOp.erase mL = true ∧
+           checkPatOp ctx.krate ctx.ptrSize pc.bundle rhsOp.erase mR = true) →
         s_l_ty = s ∧ s_r_ty = s := fun hargs' => by
       by_cases hch : s = .Char
       · simp only [hch, ↓reduceIte] at hargs'
@@ -2051,7 +2056,7 @@ theorem evalRval_binaryScalar_sound
                by have hm := hrwf.evalOperandRange_scalar_ty hrhs hrhs_wf hR0; rw [htr] at hm; cases hm; rfl⟩
     by_cases hdest_int : ∃ it_d, destTy = .Scalar (.Integer it_d)
     · obtain ⟨it_d, rfl⟩ := hdest_int
-      dsimp only [RvalueLowers, checkRvalueLowers] at hrv; rw [htl, htr] at hrv
+      dsimp only [MiniRust.LLBC.Reg.Rvalue.erase, Option.map, MiniRust.LLBC.Reg.Ty.erase, eraseTy, RvalueLowers, checkRvalueLowers] at hrv; rw [htl, htr] at hrv
       obtain ⟨mL, mR, rfl, hchk, hargs'⟩ := unpackCheckBin mRval hrv
       obtain ⟨rfl, rfl⟩ := getLR hargs'
       iintro Hsim Hwp Hk
@@ -2064,10 +2069,10 @@ theorem evalRval_binaryScalar_sound
       ipureintro; exact hp
     · -- `destTy` is `core::cmp::Ordering`: `mRval = .UnOp (.Cast (.Transmute ordTy)) binExpr`
       have hrv' : _ := hrv
-      dsimp only [RvalueLowers, checkRvalueLowers] at hrv'; rw [htl, htr] at hrv'
+      dsimp only [MiniRust.LLBC.Reg.Rvalue.erase, Option.map, MiniRust.LLBC.Reg.Ty.erase, eraseTy, RvalueLowers, checkRvalueLowers] at hrv'; rw [htl, htr] at hrv'
       have htrans_unpack : ∃ ordTy binExpr,
           mRval = .UnOp (.Cast (.Transmute ordTy)) binExpr ∧
-          TyLowers ctx.krate ctx.ptrSize pc.bundle destTy ordTy ∧
+          TyLowers ctx.krate ctx.ptrSize pc.bundle destTy.erase ordTy ∧
           ∃ mL mR,
             binExpr = .BinOp (.Rel .Cmp) mL mR ∧
             checkBinOpKind (match s with | .Bool => true | _ => false) .Cmp (.Rel .Cmp) = true ∧
@@ -2075,16 +2080,17 @@ theorem evalRval_binaryScalar_sound
                ∃ u32L u32R l0 r0,
                  mL = .UnOp (.Cast (.Transmute u32L)) l0 ∧ mR = .UnOp (.Cast (.Transmute u32R)) r0 ∧
                  isU32PolyTy pc.bundle u32L = true ∧ isU32PolyTy pc.bundle u32R = true ∧
-                 checkPatOp ctx.krate ctx.ptrSize pc.bundle lhsOp l0 = true ∧
-                 checkPatOp ctx.krate ctx.ptrSize pc.bundle rhsOp r0 = true
+                 checkPatOp ctx.krate ctx.ptrSize pc.bundle lhsOp.erase l0 = true ∧
+                 checkPatOp ctx.krate ctx.ptrSize pc.bundle rhsOp.erase r0 = true
              else
-               checkPatOp ctx.krate ctx.ptrSize pc.bundle lhsOp mL = true ∧
-               checkPatOp ctx.krate ctx.ptrSize pc.bundle rhsOp mR = true) := by
+               checkPatOp ctx.krate ctx.ptrSize pc.bundle lhsOp.erase mL = true ∧
+               checkPatOp ctx.krate ctx.ptrSize pc.bundle rhsOp.erase mR = true) := by
         cases destTy with
         | Scalar sc_d =>
           cases sc_d with
           | Integer it_d => exact False.elim (hdest_int ⟨it_d, rfl⟩)
           | Bool | Char | Float _ =>
+            dsimp only [MiniRust.LLBC.Reg.Ty.erase, eraseTy] at hrv'
             cases mRval with | UnOp u binExpr => ?_ | _ => simp at hrv'
             cases u with | Cast c => ?_ | _ => simp at hrv'
             cases c with | Transmute ordTy => ?_ | _ => simp at hrv'
@@ -2093,6 +2099,7 @@ theorem evalRval_binaryScalar_sound
         | Array _ _ | Slice _ | Adt _ | Ref _ _ _ | RawPtr _ _ | FnDef _
         | FnPtr _ _ _ _ _ _ _ | DynTrait _ _ _ _ | Pattern _ _ | Never | TypeVar _
         | TraitType _ _ _ | PtrMetadata _ | Error _ =>
+          dsimp only [MiniRust.LLBC.Reg.Ty.erase, eraseTy] at hrv'
           cases mRval with | UnOp u binExpr => ?_ | _ => simp at hrv'
           cases u with | Cast c => ?_ | _ => simp at hrv'
           cases c with | Transmute ordTy => ?_ | _ => simp at hrv'
@@ -2128,10 +2135,6 @@ theorem evalRval_binaryScalar_sound
 
 end BinaryScalarRvalSound
 
-
-
-
-
 /-! ## Section 2: Discriminants, Lengths, `Repeat`, & Unified 23-Constructor `evalRvalRange_sound` -/
 
 section DiscriminantLenRepeatAndUnified
@@ -2147,43 +2150,40 @@ private theorem ers_lval_pack3 {P₁ P₂ P₃ G : IProp GF}
     ⊢@{IProp GF} P₁ -∗ P₂ -∗ P₃ -∗ G := by
   iintro H1 H2 H3; iapply h; iframe H1 H2 H3
 
-private theorem ers_resolveConstInt_of_constNatVal {bundle : PolyBundle} {ptrSize : Nat}
-    {env : MonoEnv} {c : MiniRust.LLBC.ConstExpr} {mCnt : PolyConst} {len : Nat} {n' : Int}
+private theorem ers_resolveConstInt_of_constNatVal {tcbKrate : TcbCrate} {bundle : PolyBundle} {ptrSize : Nat}
+    {env : MonoEnv} {c : MiniRust.LLBC.Reg.ConstExpr} {mCnt : PolyConst} {len : Nat} {n' : Int}
     (hcnt : _root_.Aeneas.Sym.constNatVal? c = some len)
-    (hlow : ConstLowers krate ptrSize bundle c mCnt)
+    (hlow : ConstLowers tcbKrate ptrSize bundle c.erase mCnt)
     (hres : resolveConstInt? T bundle env mCnt = .ok n') :
     n' = Int.ofNat len := by
-  cases hck : c.kind with
+  rcases c with ⟨ck, cty⟩
+  cases ck with
   | Integer iv =>
-    have hlow' : checkConstLowersAux krate ptrSize bundle c mCnt 64 = true := hlow
-    unfold checkConstLowersAux at hlow'; rw [hck] at hlow'
+    have hlow' : checkConstLowersAux tcbKrate ptrSize bundle { kind := .Integer iv, ty := cty.erase } mCnt 64 = true := hlow
+    unfold checkConstLowersAux at hlow'; dsimp only at hlow'
     cases mCnt <;> simp at hlow'
     have hiv : iv.value = Int.ofNat len := by
-      rcases c with ⟨ck, _⟩; simp at hck; subst hck
       unfold _root_.Aeneas.Sym.constNatVal? _root_.Aeneas.Sym.constIntVal? at hcnt
       cases hv : iv.value <;> simp [hv] at hcnt; rw [hcnt]
     unfold resolveConstInt? at hres; simp only [Pure.pure, Except.pure, Except.ok.injEq] at hres
     rw [← hres, ← hlow'.1, hiv]
   | Char ch =>
-    have hlow' : checkConstLowersAux krate ptrSize bundle c mCnt 64 = true := hlow
-    unfold checkConstLowersAux at hlow'; rw [hck] at hlow'
+    have hlow' : checkConstLowersAux tcbKrate ptrSize bundle { kind := .Char ch, ty := cty.erase } mCnt 64 = true := hlow
+    unfold checkConstLowersAux at hlow'; dsimp only at hlow'
     cases mCnt <;> simp at hlow'
     have hch : (ch.val.toNat : Int) = Int.ofNat len := by
-      rcases c with ⟨ck, _⟩; simp at hck; subst hck
       unfold _root_.Aeneas.Sym.constNatVal? _root_.Aeneas.Sym.constIntVal? at hcnt
       simp at hcnt; rw [← hcnt]; rfl
     unfold resolveConstInt? at hres; simp only [Pure.pure, Except.pure, Except.ok.injEq] at hres
     rw [← hres, ← hlow'.1, hch]
   | Bool _ =>
-    rcases c with ⟨ck, _⟩; simp at hck; subst hck
     simp [_root_.Aeneas.Sym.constNatVal?, _root_.Aeneas.Sym.constIntVal?] at hcnt
-  | Cast _ =>
-    have hlow' : checkConstLowersAux krate ptrSize bundle c mCnt 64 = true := hlow
-    unfold checkConstLowersAux at hlow'; rw [hck] at hlow'
+  | Cast inner =>
+    have hlow' : checkConstLowersAux tcbKrate ptrSize bundle { kind := .Cast inner.erase, ty := cty.erase } mCnt 64 = true := hlow
+    unfold checkConstLowersAux at hlow'; dsimp only at hlow'
     cases mCnt <;> simp at hlow'
     unfold resolveConstInt? at hres; simp at hres
   | _ =>
-    rcases c with ⟨ck, _⟩; simp at hck; subst hck
     simp [_root_.Aeneas.Sym.constNatVal?, _root_.Aeneas.Sym.constIntVal?] at hcnt
 
 omit [OutputGS GF] [ThreadStatusGS GF] [ParLockGS GF] in
@@ -2215,28 +2215,13 @@ private theorem ers_valueListInst_replicate {sem : SemCtx T GF pc} {κ : InstCtx
   | n + 1 => .cons mv (List.replicate n mv) mVal (List.replicate n mVal)
       hvi (ers_valueListInst_replicate hvi n)
 
-private theorem ers_checkOperandListLowers_replicate {bundle : PolyBundle} {ptrSize : Nat}
-    {op : MiniRust.LLBC.Operand} {mOps : List PolyValueExpr}
-    (hall : ∀ mOp ∈ mOps, OperandLowers krate ptrSize bundle op mOp) :
-    ∀ n : Nat, mOps.length = n →
-      checkOperandListLowers krate ptrSize bundle (List.replicate n op) mOps = true := by
-  intro n hlen
-  induction mOps generalizing n with
-  | nil => cases hlen; rfl
-  | cons mOp rest ih =>
-    cases n with
-    | zero => cases hlen
-    | succ k =>
-      simp only [List.replicate_succ, checkOperandListLowers, Bool.and_eq_true]
-      exact ⟨hall mOp (.head _), ih (fun x hx => hall x (.tail _ hx)) k (by simpa using hlen)⟩
-
-private theorem ers_discriminant_lowers_inv {bundle : PolyBundle} {ptrSize sc_aliasFuel : Nat}
-    {pl : MiniRust.LLBC.Place} {it : IntegerTy} {destTy : MiniRust.LLBC.Ty} {mRval : PolyValueExpr}
+private theorem ers_discriminant_lowers_inv {tcbKrate : TcbCrate} {bundle : PolyBundle} {ptrSize sc_aliasFuel : Nat}
+    {pl : MiniRust.LLBC.Reg.Place} {it : IntegerTy} {destTy : MiniRust.LLBC.Reg.Ty} {mRval : PolyValueExpr}
     (hdestTy : RvalDestTyMatches krate sc_aliasFuel destTy (.scalar (.Integer it)))
-    (hrv : RvalueLowers krate ptrSize bundle (.Discriminant pl) destTy mRval) :
+    (hrv : RvalueLowers tcbKrate ptrSize bundle ((MiniRust.LLBC.Reg.Rvalue.Discriminant pl).erase) destTy.erase mRval) :
     ∃ (mp : PolyPlaceExpr) (ptId : PolyTyId) (isBare : Bool),
-      PlaceLowers krate ptrSize bundle pl mp ∧
-      TyLowers krate ptrSize bundle pl.ty ptId ∧
+      PlaceLowers tcbKrate ptrSize bundle pl.erase mp ∧
+      TyLowers tcbKrate ptrSize bundle pl.ty.erase ptId ∧
       (if isBare then
          mRval = .GetDiscriminant mp (some ptId) ∧ ∀ it_d, destTy ≠ .Scalar (.Integer it_d)
        else
@@ -2245,11 +2230,11 @@ private theorem ers_discriminant_lowers_inv {bundle : PolyBundle} {ptrSize sc_al
   have hnotPat : ∀ base pat, destTy ≠ .Pattern base pat := fun base pat heq => by
     subst heq; exact ers_rvalDestTyMatches_pattern_scalar_false hdestTy
   have hrv' := hrv
-  dsimp only [RvalueLowers, checkRvalueLowers] at hrv'
+  dsimp only [MiniRust.LLBC.Reg.Rvalue.erase, Option.map, MiniRust.LLBC.Reg.Ty.erase, eraseTy, RvalueLowers, checkRvalueLowers] at hrv'
   by_cases hInt : ∃ it_d, destTy = .Scalar (.Integer it_d)
   · obtain ⟨it_d, rfl⟩ := hInt
     obtain rfl : it_d = it := ers_rvalDestTyMatches_int_inv hdestTy
-    simp only [unwrapPatternTy] at hrv'
+    simp only [MiniRust.LLBC.Reg.Ty.erase, eraseTy, unwrapPatternTy] at hrv'
     cases mRval with | UnOp u disc => ?_ | _ => simp at hrv'
     cases u with | Cast c => ?_ | _ => simp at hrv'
     cases c with | IntToInt mit => ?_ | _ => simp at hrv'
@@ -2258,26 +2243,21 @@ private theorem ers_discriminant_lowers_inv {bundle : PolyBundle} {ptrSize sc_al
     simp only [Bool.and_eq_true, beq_iff_eq] at hrv'
     obtain ⟨rfl, hpl, hpt⟩ := hrv'
     exact ⟨mp, ptId, false, hpl, hpt, rfl⟩
-  · have hun : ¬ ∃ it_d, unwrapPatternTy destTy = .Scalar (.Integer it_d) := by
-      intro ⟨it_d, hu⟩
-      cases destTy with
-      | Pattern base pat => exact hnotPat base pat rfl
-      | Scalar s => cases s with | Integer i => exact hInt ⟨i, rfl⟩ | _ => simp [unwrapPatternTy] at hu
-      | _ => simp [unwrapPatternTy] at hu
-    cases h_un : unwrapPatternTy destTy with
+  · cases destTy with
+    | Pattern base pat => exact False.elim (hnotPat base pat rfl)
     | Scalar s =>
       cases s with
-      | Integer it_d => exact False.elim (hun ⟨it_d, h_un⟩)
+      | Integer it_d => exact False.elim (hInt ⟨it_d, rfl⟩)
       | Bool | Char | Float _ =>
-        rw [h_un] at hrv'
+        dsimp only [MiniRust.LLBC.Reg.Ty.erase, eraseTy, unwrapPatternTy] at hrv'
         cases mRval with | GetDiscriminant mp pt? => ?_ | _ => simp at hrv'
         cases pt? with | none => simp at hrv' | some ptId => ?_
         simp only [Bool.and_eq_true] at hrv'
         exact ⟨mp, ptId, true, hrv'.1, hrv'.2, rfl, fun it_d heq => hInt ⟨it_d, heq⟩⟩
     | Array _ _ | Slice _ | Adt _ | Ref _ _ _ | RawPtr _ _ | FnDef _
-    | FnPtr _ _ _ _ _ _ _ | DynTrait _ _ _ _ | Pattern _ _ | Never | TypeVar _
+    | FnPtr _ _ _ _ _ _ _ | DynTrait _ _ _ _ | Never | TypeVar _
     | TraitType _ _ _ | PtrMetadata _ | Error _ =>
-      rw [h_un] at hrv'
+      dsimp only [MiniRust.LLBC.Reg.Ty.erase, eraseTy, unwrapPatternTy] at hrv'
       cases mRval with | GetDiscriminant mp pt? => ?_ | _ => simp at hrv'
       cases pt? with | none => simp at hrv' | some ptId => ?_
       simp only [Bool.and_eq_true] at hrv'
@@ -2293,7 +2273,7 @@ private theorem ers_discriminantConcrete_step
     (fr : StackFrame (BasicMem T)) (th : Thread (BasicMem T))
     (hth : th = { stack := (ci.callers ++ [ci.caller_fr]) ++ [fr], state := .Enabled, unwind_payloads := ci.up })
     {s₀ s₁ : SymId} {Ω Ω₁ : SymState} (env_exec : SymExecEnv sc.ctx)
-    {pl : MiniRust.LLBC.Place} {sp : SymPlace}
+    {pl : MiniRust.LLBC.Reg.Place} {sp : SymPlace}
     {it_pl : SymExecEnv sc.ctx → _root_.ITree.ITree (termE ⊕ₑ Eff) (SymExecEnv sc.ctx)}
     {t : SymReadTarget} {tyId : TypeDeclId} {vid : VariantId} {disc : Int}
     {fs : List SymVal} {adtTy : SymTy} {it : IntegerTy}
@@ -2304,10 +2284,10 @@ private theorem ers_discriminantConcrete_step
     (hbounds : PlaceBoundsOk Ω₁ sp) (hres : ResolvePlaceRead Ω₁ sp t)
     (hread : ReadTargetVal krate sc.opaqueAdts sc.ctx sc.sglobSig Ω₁ t (.variant tyId vid disc fs) adtTy)
     (hval : intToIntegerCarrier? sc.ctx it disc = some a_d)
-    {destTy : MiniRust.LLBC.Ty} {mp : PolyPlaceExpr} {ptId : PolyTyId} {isBare : Bool}
+    {destTy : MiniRust.LLBC.Reg.Ty} {mp : PolyPlaceExpr} {ptId : PolyTyId} {isBare : Bool}
     (hrvWf : checkRvalAstWf krate fd sc.ctx.aliasFuel (.Discriminant pl) destTy = true)
-    (hpl_l : PlaceLowers ctx.krate ctx.ptrSize pc.bundle pl mp)
-    (hty_pt : TyLowers ctx.krate ctx.ptrSize pc.bundle pl.ty ptId)
+    (hpl_l : PlaceLowers ctx.krate ctx.ptrSize pc.bundle pl.erase mp)
+    (hty_pt : TyLowers ctx.krate ctx.ptrSize pc.bundle pl.ty.erase ptId)
     (hnotBare : isBare = true → ∀ it_d, destTy ≠ .Scalar (.Integer it_d))
     (hdestTy : RvalDestTyMatches krate sc.ctx.aliasFuel destTy (.scalar (.Integer it)))
     (hdestCompat : ∀ τ_dest,
@@ -2363,18 +2343,18 @@ private theorem ers_discriminantConcrete_step
           Φ_d mv_out ty_out)) ?_) $$ [Hsim Hwp Hk]
     iintro ⟨Hsim', Hwp', Hk'⟩
     subst hth
+    have hplWf : checkPlaceAstWf krate fd sc.ctx.aliasFuel pl = true :=
+      ((Bool.and_eq_true _ _).mp ((Bool.and_eq_true _ _).mp hrvWf).1).1
     iapply (LPlaceWP_lupd_r ctx.κ ci.γt ci.γf (threadWP pc.env TermPost) _root_.MiniRust.Iris.NoErrPost ci.tid)
-    iapply (evalPlace_pending_focus_p2 hrwf hstab fr env_exec pl sp hexpr hbounds hpl_l hpl_i _ _ ?_)
+    iapply (evalPlace_pending_focus_p2 hrwf hstab fr env_exec pl sp hplWf hexpr hbounds hpl_l hpl_i _ _)
       $$ Hsim' Hwp'
-    iintro %env₁ %p_sub %subTy %hagr₀₁ Hwp₁ #Hrel Hsim₁
+    iintro %env₁ %p_sub %subTy %hagr₀₁ Hwp₁ HsimF
     irevert Hwp₁; rw [wpWith_pure]; iintro Hwp₁
     iapply (LUpd_fupd ctx.κ ci.γt ci.γf ⊤ ⊤ ci.entryMask _)
     imod Hwp₁ with Hψ
-    have hplWf : checkPlaceAstWf krate fd sc.ctx.aliasFuel pl = true :=
-      ((Bool.and_eq_true _ _).mp ((Bool.and_eq_true _ _).mp hrvWf).1).1
     ihave Hfoc := hrwf.discriminantConcrete_focus_p2 fr Ω₁ env₁ pl sp p_sub subTy t tyId vid disc fs
       adtTy it a_d destTy isBare hstab hplWf hrvWf hnotBare
-      hbounds hres hread hval hty_pt hres_pt hdestTy hdestCompat $$ Hrel Hsim₁
+      hbounds hres hread hval hty_pt hres_pt hdestTy hdestCompat $$ HsimF
     iapply (LUpd_mono ctx.κ ci.γt ci.γf) $$ [Hψ Hk'] Hfoc
     iintro ⟨%dq, %d, %data, %⟨rfl, hwf_e, hsz_b, hp_b1, hp_b2, hbare_dt, hcast_d⟩, Hpts, Hinb, Hclose⟩
     iexists variants, dt, d_m, sz, al, dq, d, data
@@ -2441,7 +2421,7 @@ theorem evalRval_discriminantConcrete_sound
     (fr : StackFrame (BasicMem T)) (th : Thread (BasicMem T))
     (hth : th = { stack := (ci.callers ++ [ci.caller_fr]) ++ [fr], state := .Enabled, unwind_payloads := ci.up })
     {s₀ s₁ : SymId} {Ω Ω₁ : SymState} (env_exec : SymExecEnv sc.ctx)
-    {pl : MiniRust.LLBC.Place} {sp : SymPlace}
+    {pl : MiniRust.LLBC.Reg.Place} {sp : SymPlace}
     {it_pl : SymExecEnv sc.ctx → _root_.ITree.ITree (termE ⊕ₑ Eff) (SymExecEnv sc.ctx)}
     {t : SymReadTarget} {tyId : TypeDeclId} {vid : VariantId} {disc : Int}
     {fs : List SymVal} {adtTy : SymTy} {it : IntegerTy}
@@ -2451,9 +2431,9 @@ theorem evalRval_discriminantConcrete_sound
     (hbounds : PlaceBoundsOk Ω₁ sp) (hres : ResolvePlaceRead Ω₁ sp t)
     (hread : ReadTargetVal krate sc.opaqueAdts sc.ctx sc.sglobSig Ω₁ t (.variant tyId vid disc fs) adtTy)
     (hval : intToIntegerCarrier? sc.ctx it disc = some a_d)
-    {destTy : MiniRust.LLBC.Ty} {mRval : PolyValueExpr} {mmRval : ValueExpr}
+    {destTy : MiniRust.LLBC.Reg.Ty} {mRval : PolyValueExpr} {mmRval : ValueExpr}
     (hrvWf : checkRvalAstWf krate fd sc.ctx.aliasFuel (.Discriminant pl) destTy = true)
-    (hrv : RvalueLowers ctx.krate ctx.ptrSize pc.bundle (.Discriminant pl) destTy mRval)
+    (hrv : RvalueLowers ctx.krate ctx.ptrSize pc.bundle ((MiniRust.LLBC.Reg.Rvalue.Discriminant pl).erase) destTy.erase mRval)
     (hvi : ValueInst T pc.bundle pc.env.prog ctx.tbl ctx.κ.monoEnv mRval mmRval)
     (hdestTy : RvalDestTyMatches krate sc.ctx.aliasFuel destTy (.scalar (.Integer it)))
     (hdestCompat : ∀ τ_dest,
@@ -2520,7 +2500,7 @@ private theorem ers_discriminantSym_step
     (fr : StackFrame (BasicMem T)) (th : Thread (BasicMem T))
     (hth : th = { stack := (ci.callers ++ [ci.caller_fr]) ++ [fr], state := .Enabled, unwind_payloads := ci.up })
     {s₀ s_pl s₁ : SymId} {Ω Ω₁ : SymState} (env_exec : SymExecEnv sc.ctx)
-    {pl : MiniRust.LLBC.Place} {sp : SymPlace}
+    {pl : MiniRust.LLBC.Reg.Place} {sp : SymPlace}
     {it_pl : SymExecEnv sc.ctx → _root_.ITree.ITree (termE ⊕ₑ Eff) (SymExecEnv sc.ctx)}
     {t : SymReadTarget} {v : SymVal} {σ : SymId}
     {id : TypeDeclId} {rs : List RegionVar} {ts : List SymTy} {cs : List Int} {trs : List SymTraitRef}
@@ -2532,10 +2512,10 @@ private theorem ers_discriminantSym_step
     (hread : ReadTargetVal krate sc.opaqueAdts sc.ctx sc.sglobSig Ω₁ t v (.adt id rs ts cs trs))
     (hsym : v = .sym σ (.adt id rs ts cs trs) ∨ v = .symB σ (.adt id rs ts cs trs))
     (hfresh : Ω₁.SymFresh σ_d)
-    {destTy : MiniRust.LLBC.Ty} {mp : PolyPlaceExpr} {ptId : PolyTyId} {isBare : Bool}
+    {destTy : MiniRust.LLBC.Reg.Ty} {mp : PolyPlaceExpr} {ptId : PolyTyId} {isBare : Bool}
     (hrvWf : checkRvalAstWf krate fd sc.ctx.aliasFuel (.Discriminant pl) destTy = true)
-    (hpl_l : PlaceLowers ctx.krate ctx.ptrSize pc.bundle pl mp)
-    (hty_pt : TyLowers ctx.krate ctx.ptrSize pc.bundle pl.ty ptId)
+    (hpl_l : PlaceLowers ctx.krate ctx.ptrSize pc.bundle pl.erase mp)
+    (hty_pt : TyLowers ctx.krate ctx.ptrSize pc.bundle pl.ty.erase ptId)
     (hnotBare : isBare = true → ∀ it_d, destTy ≠ .Scalar (.Integer it_d))
     (hdestTy : RvalDestTyMatches krate sc.ctx.aliasFuel destTy (.scalar (.Integer it)))
     (hdestCompat : ∀ τ_dest,
@@ -2613,10 +2593,12 @@ private theorem ers_discriminantSym_step
           Φ_d mv_out ty_out)) ?_) $$ [Hsim Hwp Hk]
     iintro ⟨Hsim', Hwp', Hk'⟩
     subst hth
+    have hplWf : checkPlaceAstWf krate fd sc.ctx.aliasFuel pl = true :=
+      ((Bool.and_eq_true _ _).mp ((Bool.and_eq_true _ _).mp hrvWf).1).1
     iapply (LPlaceWP_lupd_r ctx.κ ci.γt ci.γf (threadWP pc.env TermPost) _root_.MiniRust.Iris.NoErrPost ci.tid)
-    iapply (evalPlace_pending_focus_p2 hrwf hstab fr env_exec pl sp hexpr hbounds hpl_l hpl_i _ _ ?_)
+    iapply (evalPlace_pending_focus_p2 hrwf hstab fr env_exec pl sp hplWf hexpr hbounds hpl_l hpl_i _ _)
       $$ Hsim' Hwp'
-    iintro %env₁ %p_sub %subTy %hagr₀₁ Hwp₁ #Hrel Hsim₁
+    iintro %env₁ %p_sub %subTy %hagr₀₁ Hwp₁ HsimF
     cases henv_σ : env₁.vals σ (.adt id rs ts cs trs) with
     | none =>
       irevert Hwp₁; rw [henv_σ]; iintro Hwp₁
@@ -2642,11 +2624,9 @@ private theorem ers_discriminantSym_step
           irevert Hwp₁; rw [henv_σ, hunp, hint_d, wpWith_pure]; iintro Hwp₁
           iapply (LUpd_fupd ctx.κ ci.γt ci.γf ⊤ ⊤ ci.entryMask _)
           imod Hwp₁ with Hψ
-          have hplWf : checkPlaceAstWf krate fd sc.ctx.aliasFuel pl = true :=
-            ((Bool.and_eq_true _ _).mp ((Bool.and_eq_true _ _).mp hrvWf).1).1
           ihave Hfoc := hrwf.discriminantSym_focus_p2 fr Ω₁ env₁ pl sp p_sub subTy t v σ id rs ts cs trs
             it σ_d a_enum vid disc a_d destTy isBare hstab hplWf hrvWf hnotBare
-            hbounds hres hread hsym hfresh henv_σ hunp hint_d hty_pt hres_pt hdestTy hdestCompat $$ Hrel Hsim₁
+            hbounds hres hread hsym hfresh henv_σ hunp hint_d hty_pt hres_pt hdestTy hdestCompat $$ HsimF
           iapply (LUpd_mono ctx.κ ci.γt ci.γf) $$ [Hψ Hk'] Hfoc
           iintro ⟨%dq, %d, %data, %⟨rfl, hwf_e, hsz_b, hp_b1, hp_b2, hbare_dt, hcast_d, _hrel_d⟩,
             Hpts, Hinb, Hclose⟩
@@ -2670,7 +2650,7 @@ private theorem ers_discriminantSym_step
           ipureintro
           refine ⟨hagr_tot, hs₁_out, rfl, ?_, ?_⟩
           · intro hb'; simp only [hb', ↓reduceIte]
-            exact ⟨congrArg Ty.Int (hbare_dt hb'), rfl⟩
+            exact ⟨congrArg _root_.MiniRust.Ty.Int (hbare_dt hb'), rfl⟩
           · intro hnb; exact ⟨d, rfl, by simp [hnb]⟩
   | getDiscriminantNonEnum _ _ mPt mPlace _hpl_i hres_pt hnotEnum =>
     iintro Hsim Hwp Hk
@@ -2741,7 +2721,7 @@ theorem evalRval_discriminantSym_sound
     (fr : StackFrame (BasicMem T)) (th : Thread (BasicMem T))
     (hth : th = { stack := (ci.callers ++ [ci.caller_fr]) ++ [fr], state := .Enabled, unwind_payloads := ci.up })
     {s₀ s_pl s₁ : SymId} {Ω Ω₁ : SymState} (env_exec : SymExecEnv sc.ctx)
-    {pl : MiniRust.LLBC.Place} {sp : SymPlace}
+    {pl : MiniRust.LLBC.Reg.Place} {sp : SymPlace}
     {it_pl : SymExecEnv sc.ctx → _root_.ITree.ITree (termE ⊕ₑ Eff) (SymExecEnv sc.ctx)}
     {t : SymReadTarget} {v : SymVal} {σ : SymId}
     {id : TypeDeclId} {rs : List RegionVar} {ts : List SymTy} {cs : List Int} {trs : List SymTraitRef}
@@ -2752,9 +2732,9 @@ theorem evalRval_discriminantSym_sound
     (hread : ReadTargetVal krate sc.opaqueAdts sc.ctx sc.sglobSig Ω₁ t v (.adt id rs ts cs trs))
     (hsym : v = .sym σ (.adt id rs ts cs trs) ∨ v = .symB σ (.adt id rs ts cs trs))
     (hb : s_pl ≤ σ_d ∧ σ_d < s₁)
-    {destTy : MiniRust.LLBC.Ty} {mRval : PolyValueExpr} {mmRval : ValueExpr}
+    {destTy : MiniRust.LLBC.Reg.Ty} {mRval : PolyValueExpr} {mmRval : ValueExpr}
     (hrvWf : checkRvalAstWf krate fd sc.ctx.aliasFuel (.Discriminant pl) destTy = true)
-    (hrv : RvalueLowers ctx.krate ctx.ptrSize pc.bundle (.Discriminant pl) destTy mRval)
+    (hrv : RvalueLowers ctx.krate ctx.ptrSize pc.bundle ((MiniRust.LLBC.Reg.Rvalue.Discriminant pl).erase) destTy.erase mRval)
     (hvi : ValueInst T pc.bundle pc.env.prog ctx.tbl ctx.κ.monoEnv mRval mmRval)
     (hdestTy : RvalDestTyMatches krate sc.ctx.aliasFuel destTy (.scalar (.Integer it)))
     (hdestCompat : ∀ τ_dest,
@@ -2835,7 +2815,7 @@ theorem evalRval_lenArray_sound
     (fr : StackFrame (BasicMem T)) (th : Thread (BasicMem T))
     (hth : th = { stack := (ci.callers ++ [ci.caller_fr]) ++ [fr], state := .Enabled, unwind_payloads := ci.up })
     {s₀ s₁ : SymId} {Ω Ω₁ : SymState} (env_exec : SymExecEnv sc.ctx)
-    {pl : MiniRust.LLBC.Place} {llbcTy : MiniRust.LLBC.Ty} {sz? : Option MiniRust.LLBC.ConstExpr}
+    {pl : MiniRust.LLBC.Reg.Place} {llbcTy : MiniRust.LLBC.Reg.Ty} {sz? : Option MiniRust.LLBC.Reg.ConstExpr}
     {sp : SymPlace} {it_pl : SymExecEnv sc.ctx → _root_.ITree.ITree (termE ⊕ₑ Eff) (SymExecEnv sc.ctx)}
     {t : SymReadTarget} {v : SymVal} {elemTy : SymTy} {len : Nat}
     (hs₀ : Ω.freshSym ≤ s₀)
@@ -2843,9 +2823,9 @@ theorem evalRval_lenArray_sound
     (hbounds : PlaceBoundsOk Ω₁ sp) (hres : ResolvePlaceRead Ω₁ sp t)
     (hread : ReadTargetVal krate sc.opaqueAdts sc.ctx sc.sglobSig Ω₁ t v (.array elemTy len))
     (hsz : ∃ c, sz? = some c ∧ _root_.Aeneas.Sym.constNatVal? c = some len)
-    {destTy : MiniRust.LLBC.Ty} {mRval : PolyValueExpr} {mmRval : ValueExpr}
+    {destTy : MiniRust.LLBC.Reg.Ty} {mRval : PolyValueExpr} {mmRval : ValueExpr}
     (hwt : RvalWellTyped ctx.krate ctx.ptrSize (.Len pl llbcTy sz?) destTy (.scalar (.Integer (.Unsigned .Usize))))
-    (hrv : RvalueLowers ctx.krate ctx.ptrSize pc.bundle (.Len pl llbcTy sz?) destTy mRval)
+    (hrv : RvalueLowers ctx.krate ctx.ptrSize pc.bundle ((MiniRust.LLBC.Reg.Rvalue.Len pl llbcTy sz?).erase) destTy.erase mRval)
     (hvi : ValueInst T pc.bundle pc.env.prog ctx.tbl ctx.κ.monoEnv mRval mmRval)
     (hdestTy : RvalDestTyMatches krate sc.ctx.aliasFuel destTy (.scalar (.Integer (.Unsigned .Usize))))
     (hdestCompat : ∀ τ_dest,
@@ -2875,12 +2855,11 @@ theorem evalRval_lenArray_sound
   obtain ⟨c, rfl, hc⟩ := hsz
   have hnotBool : ∀ b, c.kind ≠ .Bool b := hwt
   have hrv' : _ := hrv
-  dsimp only [RvalueLowers, checkRvalueLowers] at hrv'
+  dsimp only [MiniRust.LLBC.Reg.Rvalue.erase, Option.map, MiniRust.LLBC.Reg.Ty.erase, eraseTy, RvalueLowers, checkRvalueLowers] at hrv'
   cases mRval with | Constant pc_c usizeId => ?_ | _ => simp at hrv'
   simp only [Bool.and_eq_true] at hrv'
   obtain ⟨husize, hconst_l⟩ := hrv'
-  have hb_us : pc.bundle.polyTypes[usizeId]? = some (.Int (usizeIntTy ctx.ptrSize)) :=
-    ers_isUsizePolyTy_sound husize
+  obtain ⟨_ps_us, hb_us⟩ := ers_isUsizePolyTy_sound husize
   have hpc_c : ∃ mt : IntType, pc_c = .Int (Int.ofNat len) mt := by
     unfold _root_.Aeneas.Sym.constNatVal? at hc
     cases hci : _root_.Aeneas.Sym.constIntVal? c with
@@ -2896,14 +2875,14 @@ theorem evalRval_lenArray_sound
         | Bool b => exact False.elim (hnotBool b rfl)
         | Integer iv =>
           simp only [_root_.Aeneas.Sym.constIntVal?, Option.some.injEq] at hci
-          dsimp only [ConstLowers, checkConstLowers] at hconst_l
+          dsimp only [Option.map, MiniRust.LLBC.Reg.ConstExpr.erase, eraseConst, eraseConstKind, ConstLowers, checkConstLowers] at hconst_l
           rw [checkConstLowersAux.eq_def] at hconst_l
           cases pc_c with | Int v mt => ?_ | _ => simp at hconst_l
           simp only [Bool.and_eq_true, beq_iff_eq] at hconst_l
           exact ⟨mt, by rw [← hconst_l.1, hci]⟩
         | Char ch =>
           simp only [_root_.Aeneas.Sym.constIntVal?, Option.some.injEq] at hci
-          dsimp only [ConstLowers, checkConstLowers] at hconst_l
+          dsimp only [Option.map, MiniRust.LLBC.Reg.ConstExpr.erase, eraseConst, eraseConstKind, ConstLowers, checkConstLowers] at hconst_l
           rw [checkConstLowersAux.eq_def] at hconst_l
           cases pc_c with | Int v mt => ?_ | _ => simp at hconst_l
           simp only [Bool.and_eq_true, beq_iff_eq] at hconst_l
@@ -2911,7 +2890,7 @@ theorem evalRval_lenArray_sound
           exact ⟨mt, by rw [← hconst_l.1, hch_len]⟩
         | Cast _ =>
           exfalso
-          dsimp only [ConstLowers, checkConstLowers] at hconst_l
+          dsimp only [Option.map, MiniRust.LLBC.Reg.ConstExpr.erase, eraseConst, eraseConstKind, ConstLowers, checkConstLowers] at hconst_l
           rw [checkConstLowersAux.eq_def] at hconst_l
           cases pc_c <;> simp at hconst_l
           cases hvi with
@@ -2978,7 +2957,7 @@ theorem evalRval_lenSlice_sound
     (fr : StackFrame (BasicMem T)) (th : Thread (BasicMem T))
     (hth : th = { stack := (ci.callers ++ [ci.caller_fr]) ++ [fr], state := .Enabled, unwind_payloads := ci.up })
     {s₀ s_pl s₁ : SymId} {Ω Ω₁ : SymState} (env_exec : SymExecEnv sc.ctx)
-    {pl : MiniRust.LLBC.Place} {llbcTy : MiniRust.LLBC.Ty} {sz? : Option MiniRust.LLBC.ConstExpr}
+    {pl : MiniRust.LLBC.Reg.Place} {llbcTy : MiniRust.LLBC.Reg.Ty} {sz? : Option MiniRust.LLBC.Reg.ConstExpr}
     {sp : SymPlace} {it_pl : SymExecEnv sc.ctx → _root_.ITree.ITree (termE ⊕ₑ Eff) (SymExecEnv sc.ctx)}
     {t : SymReadTarget} {v : SymVal} {elemTy : SymTy} {σ_len : SymId}
     (valOf : SymExecEnv sc.ctx → Option (sc.ctx.carrier (.slice elemTy)))
@@ -2990,9 +2969,9 @@ theorem evalRval_lenSlice_sound
     (hval : ∀ env (a : sc.ctx.carrier (.slice elemTy)),
       valOf env = some a ↔ EvalSymVal krate sc.opaqueAdts sc.ctx sc.sglobSig Ω₁ env.vals v (.slice elemTy) a)
     (hsz : sz? = none)
-    {destTy : MiniRust.LLBC.Ty} {mRval : PolyValueExpr} {mmRval : ValueExpr}
+    {destTy : MiniRust.LLBC.Reg.Ty} {mRval : PolyValueExpr} {mmRval : ValueExpr}
     (hplWf : checkPlaceAstWf krate fd sc.ctx.aliasFuel pl = true)
-    (hrv : RvalueLowers ctx.krate ctx.ptrSize pc.bundle (.Len pl llbcTy sz?) destTy mRval)
+    (hrv : RvalueLowers ctx.krate ctx.ptrSize pc.bundle ((MiniRust.LLBC.Reg.Rvalue.Len pl llbcTy sz?).erase) destTy.erase mRval)
     (hvi : ValueInst T pc.bundle pc.env.prog ctx.tbl ctx.κ.monoEnv mRval mmRval)
     (hdestTy : RvalDestTyMatches krate sc.ctx.aliasFuel destTy (.scalar (.Integer (.Unsigned .Usize))))
     (hdestCompat : ∀ τ_dest,
@@ -3025,13 +3004,13 @@ theorem evalRval_lenSlice_sound
   have hs₁_out := evalRvalRange_freshSym_le hs₀
     (EvalRvalRange.lenSlice (llbcTy := llbcTy) valOf hexpr hbounds hres hread hfresh hb hval hsz)
   subst hsz
-  have hrv' : RvalueLowers ctx.krate ctx.ptrSize pc.bundle (.Len pl llbcTy none) destTy mRval := hrv
-  dsimp only [RvalueLowers, checkRvalueLowers] at hrv'
-  have hunpack_len : ∃ mTarget ptrTy innerPtId,
+  have hrv' : RvalueLowers ctx.krate ctx.ptrSize pc.bundle ((MiniRust.LLBC.Reg.Rvalue.Len pl llbcTy none).erase) destTy.erase mRval := hrv
+  dsimp only [MiniRust.LLBC.Reg.Rvalue.erase, Option.map, MiniRust.LLBC.Reg.Ty.erase, eraseTy, RvalueLowers, checkRvalueLowers] at hrv'
+  have hunpack_len : ∃ mTarget ptrTy mutbl innerPtId,
       mRval = .UnOp .GetMetadata (.AddrOf mTarget ptrTy) ∧
-      PlaceLowers ctx.krate ctx.ptrSize pc.bundle pl mTarget ∧
-      pc.bundle.polyTypes[ptrTy]? = some (.RawPtr innerPtId) ∧
-      TyLowers ctx.krate ctx.ptrSize pc.bundle pl.ty innerPtId := by
+      PlaceLowers ctx.krate ctx.ptrSize pc.bundle pl.erase mTarget ∧
+      pc.bundle.polyTypes[ptrTy]? = some (.RawPtr mutbl innerPtId) ∧
+      TyLowers ctx.krate ctx.ptrSize pc.bundle pl.ty.erase innerPtId := by
     cases mRval with | UnOp u addrExpr => ?_ | _ => simp at hrv'
     cases u with | GetMetadata => ?_ | _ => simp at hrv'
     cases addrExpr with | AddrOf mTarget ptrTy => ?_ | _ => simp at hrv'
@@ -3042,9 +3021,9 @@ theorem evalRval_lenSlice_sound
     | none => rw [hb_pt] at hptr_ty; simp at hptr_ty
     | some pt_poly =>
       cases pt_poly <;> rw [hb_pt] at hptr_ty <;> simp at hptr_ty
-      rename_i innerPtId
-      exact ⟨mTarget, ptrTy, innerPtId, rfl, hpl_l, hb_pt, hptr_ty⟩
-  obtain ⟨mTarget, ptrTy, innerPtId, rfl, hpl_l, hb_pt, hty_pl⟩ := hunpack_len
+      rename_i mutbl innerPtId
+      exact ⟨mTarget, ptrTy, mutbl, innerPtId, rfl, hpl_l, hb_pt, hptr_ty⟩
+  obtain ⟨mTarget, ptrTy, mutbl, innerPtId, rfl, hpl_l, hb_pt, hty_pl⟩ := hunpack_len
   iintro Hsim Hwp Hk
   icases CharonSimInv_extract_noUb $$ Hsim with ⟨%hNoUb, Hsim⟩
   ihave Hwp := wpWith_bind_inv _ _ _ $$ Hwp
@@ -3065,9 +3044,9 @@ theorem evalRval_lenSlice_sound
         have hne_stk : th.stack ≠ [] := by rw [hth]; simp
         subst hth
         iapply (LPlaceWP_lupd_r ctx.κ ci.γt ci.γf (threadWP pc.env TermPost) _root_.MiniRust.Iris.NoErrPost ci.tid)
-        iapply (evalPlace_pending_focus_p2 hrwf hstab fr env_exec pl sp hexpr hbounds hpl_l hpi _ _ ?_)
+        iapply (evalPlace_pending_focus_p2 hrwf hstab fr env_exec pl sp hplWf hexpr hbounds hpl_l hpi _ _)
           $$ Hsim''' Hwp'''
-        iintro %env₁ %p_sl %subTy %hagr₀₁ Hwp₁ #Hrel Hsim₁
+        iintro %env₁ %p_sl %subTy %hagr₀₁ Hwp₁ HsimF
         cases hvo : valOf env₁ with
         | none =>
           irevert Hwp₁; rw [hvo]; iintro Hwp₁
@@ -3079,7 +3058,7 @@ theorem evalRval_lenSlice_sound
             (hval env₁ a_sl).mp hvo
           irevert Hwp₁; rw [hvo]; dsimp only; iintro Hwp₁
           ihave Hfoc := hrwf.lenSlice_focus_p2 fr Ω₁ env₁ pl sp p_sl subTy t v elemTy σ_len a_sl
-            mk hstab hplWf hdestTy hdestCompat hbounds hres hread hfresh hev_sl hb_pt hty_pl hres_pt $$ Hrel Hsim₁
+            mk hstab hplWf hdestTy hdestCompat hbounds hres hread hfresh hev_sl ⟨mutbl, hb_pt⟩ hty_pl hres_pt $$ HsimF
           iapply (LUpd_mono ctx.κ ci.γt ci.γf) $$ [Hwp₁ Hk'''] Hfoc
           iintro ⟨%a_len, %⟨rfl, hinb, hmeta, hcan, halen, _hrel⟩, Hsim_out, #Hvv⟩
           iapply (LUpd_fupd ctx.κ ci.γt ci.γf ⊤ ⊤ ci.entryMask _)
@@ -3113,7 +3092,7 @@ theorem evalRval_repeatArray_sound
     (fr : StackFrame (BasicMem T)) (th : Thread (BasicMem T))
     (hth : th = { stack := (ci.callers ++ [ci.caller_fr]) ++ [fr], state := .Enabled, unwind_payloads := ci.up })
     {s₀ s_op s₁ : SymId} {Ω Ω' : SymState} (env_exec : SymExecEnv sc.ctx)
-    {op : MiniRust.LLBC.Operand} {llbcElem : MiniRust.LLBC.Ty} {cnt : MiniRust.LLBC.ConstExpr}
+    {op : MiniRust.LLBC.Reg.Operand} {llbcElem : MiniRust.LLBC.Reg.Ty} {cnt : MiniRust.LLBC.Reg.ConstExpr}
     {v : SymVal} {elemTy : SymTy} {n : Nat} {vs : List SymVal}
     {upd : SymValEnv sc.ctx → SymValEnv sc.ctx}
     {it_op : SymExecEnv sc.ctx → _root_.ITree.ITree (termE ⊕ₑ Eff) (SymExecEnv sc.ctx × sc.ctx.carrier elemTy)}
@@ -3123,10 +3102,11 @@ theorem evalRval_repeatArray_sound
     (hcopy : (n = 1 ∧ vs = [v] ∧ upd = id ∧ s_op ≤ s₁) ∨
       (elemTy.isCopyable krate sc.opaqueAdts sc.ctx = true ∧ op.isNonMoving = true ∧
         ∃ newSyms, RefreshCopyValListRange krate sc.ctx Ω' s_op s₁ (List.replicate n v) vs newSyms upd))
-    {destTy : MiniRust.LLBC.Ty} {mRval : PolyValueExpr} {mmRval : ValueExpr}
+    {destTy : MiniRust.LLBC.Reg.Ty} {mRval : PolyValueExpr} {mmRval : ValueExpr}
+    (hrvWf : checkRvalAstWf krate fd sc.ctx.aliasFuel (.Repeat op llbcElem cnt) destTy = true)
     (hagg : RvalAggregateLayoutWf T pc.bundle ctx.κ.monoEnv ctx.krate ctx.ptrSize
       (.Repeat op llbcElem cnt) destTy)
-    (hrv : RvalueLowers ctx.krate ctx.ptrSize pc.bundle (.Repeat op llbcElem cnt) destTy mRval)
+    (hrv : RvalueLowers ctx.krate ctx.ptrSize pc.bundle ((MiniRust.LLBC.Reg.Rvalue.Repeat op llbcElem cnt).erase) destTy.erase mRval)
     (hvi : ValueInst T pc.bundle pc.env.prog ctx.tbl ctx.κ.monoEnv mRval mmRval)
     (hdestTy : RvalDestTyMatches krate sc.ctx.aliasFuel destTy (.array elemTy n))
     (Φ : MrValue → _root_.MiniRust.Ty → IProp GF)
@@ -3146,25 +3126,28 @@ theorem evalRval_repeatArray_sound
       LValWP ctx.κ ci.γt ci.γf (threadWP pc.env TermPost) _root_.MiniRust.Iris.NoErrPost ci.tid
         ⊤ ci.entryMask ci.entryMask th mmRval Φ := by
   have hs₁_out := evalRvalRange_freshSym_le hs₀ (EvalRvalRange.repeatArray (llbcElem := llbcElem) hop hcnt hcopy)
+  have hop_ast : fdOperandAstWf krate fd sc.ctx.aliasFuel op = true :=
+    checkOperandAstWf_to_fd ((Bool.and_eq_true _ _).mp hrvWf).1
   have hunpack : ∃ (tyId : PolyTyId) (mTy : _root_.MiniRust.Ty) (mOps : List PolyValueExpr) (mElems : List ValueExpr),
       mmRval = .Tuple mElems mTy ∧
-      TyLowers ctx.krate ctx.ptrSize pc.bundle destTy tyId ∧
+      TyLowers ctx.krate ctx.ptrSize pc.bundle destTy.erase tyId ∧
       resolvePolyTy? T pc.bundle ctx.κ.monoEnv tyId = .ok mTy ∧
       mOps.length = n ∧
       mElems.length = n ∧
-      (∀ e ∈ mOps, OperandLowers ctx.krate ctx.ptrSize pc.bundle op e) ∧
+      (∀ e ∈ mOps, OperandLowers ctx.krate ctx.ptrSize pc.bundle op.erase e) ∧
       ValueListInst T pc.bundle pc.env.prog ctx.tbl ctx.κ.monoEnv mOps mElems := by
     have hrv' : _ := hrv
-    dsimp only [RvalueLowers, checkRvalueLowers] at hrv'
+    dsimp only [MiniRust.LLBC.Reg.Rvalue.erase, Option.map, MiniRust.LLBC.Reg.Ty.erase, eraseTy, RvalueLowers, checkRvalueLowers] at hrv'
     cases mRval with
     | Tuple elems tyId =>
-      cases hck : cnt.kind with
+      cases hck : cnt.erase.kind with
       | Integer iv =>
         rw [hck] at hrv'
         simp only [Bool.and_eq_true, beq_iff_eq] at hrv'
         obtain ⟨⟨⟨_hge, hlen_e⟩, hty⟩, hall⟩ := hrv'
         have hiv_n : iv.value = Int.ofNat n := by
-          rcases cnt with ⟨ck, _⟩; simp at hck; subst hck
+          rcases cnt with ⟨ck, _⟩; cases ck <;> simp [MiniRust.LLBC.Reg.ConstExpr.erase, eraseConst, eraseConstKind] at hck
+          subst hck
           unfold _root_.Aeneas.Sym.constNatVal? _root_.Aeneas.Sym.constIntVal? at hcnt
           cases hv : iv.value <;> simp [hv] at hcnt; rw [hcnt]
         have hlen_n : elems.length = n := by rw [hlen_e, hiv_n]; rfl
@@ -3175,10 +3158,10 @@ theorem evalRval_repeatArray_sound
             fun e he => (List.all_eq_true.mp hall) e he, hvs⟩
       | _ => rw [hck] at hrv'; simp at hrv'
     | Repeat mv mCnt tyId =>
-      have h_rep : checkOperandLowers ctx.krate ctx.ptrSize pc.bundle op mv = true ∧
-          checkConstLowers ctx.krate ctx.ptrSize pc.bundle cnt mCnt = true ∧
-          checkTyLowers ctx.krate ctx.ptrSize pc.bundle destTy tyId = true := by
-        cases hck : cnt.kind with
+      have h_rep : checkOperandLowers ctx.krate ctx.ptrSize pc.bundle op.erase mv = true ∧
+          checkConstLowers ctx.krate ctx.ptrSize pc.bundle cnt.erase mCnt = true ∧
+          checkTyLowers ctx.krate ctx.ptrSize pc.bundle destTy.erase tyId = true := by
+        cases hck : cnt.erase.kind with
         | Integer _ =>
           rw [hck] at hrv'; simp only [Bool.and_eq_true] at hrv'
           exact ⟨hrv'.1.1, hrv'.1.2, hrv'.2⟩
@@ -3193,9 +3176,9 @@ theorem evalRval_repeatArray_sound
         refine ⟨tyId, mTy, List.replicate n mv, List.replicate n'.toNat mVal, rfl, hty, hresTy,
           by simp, by simp [hn_nat], fun e he => by rw [(List.mem_replicate.mp he).2]; exact hop_l, ?_⟩
         rw [hn_nat]; exact ers_valueListInst_replicate hvi_m n
-    | _ => cases cnt.kind <;> simp at hrv'
+    | _ => cases cnt.erase.kind <;> simp at hrv'
   obtain ⟨tyId, mTy, mOps, mElems, rfl, hty, hres, hm_len, he_len, hmOps_l, hvs_i⟩ := hunpack
-  obtain ⟨elemMr, rfl, hel_match⟩ := hagg tyId mTy n hcnt hty hres
+  obtain ⟨elemMr, rfl⟩ := hagg tyId mTy n hcnt hty hres
   rcases hcopy with ⟨rfl, rfl, rfl, hs_le⟩ | ⟨hcopyTy, hnm, newSyms, href⟩
   · cases mOps with
     | nil => simp at hm_len
@@ -3216,7 +3199,7 @@ theorem evalRval_repeatArray_sound
             iintro ⟨Hsim', Hwp', Hk'⟩
             ihave HsimP := (CharonSimInvPending_nil_iff sc ci TermPost extPin fr Ω env_exec extHook).mpr $$ Hsim'
             iapply (evalOperandRange_pending_sound hrwf.base hstab [] fr th hth env_exec hs₀ hop
-              (hmOps_l mOp (.head _)) hv_op) $$ HsimP Hwp'
+              hop_ast (hmOps_l mOp (.head _)) hv_op) $$ HsimP Hwp'
             iintro %env₁ %a₁ %mv₁ %ty₁ %⟨hagr, _, _⟩ Hcont Hsim₁ #Hvv₁
             iapply (LValListWP_wand ctx.κ ci.γt ci.γf (threadWP pc.env TermPost) _root_.MiniRust.Iris.NoErrPost ci.tid)
               $$ [Hcont Hsim₁ Hvv₁ Hk']
@@ -3230,7 +3213,7 @@ theorem evalRval_repeatArray_sound
             have hmatch_all : ∀ ty_mr ∈ triples.map (fun e => e.2.2.2), elemMr = ty_mr := fun ty_mr ht => by
               simp only [triples, List.map_cons, List.map_nil, List.mem_singleton] at ht
               subst ht
-              exact hel_match ty₁ (hm_tys ty₁ (.head _))
+              exact hm_tys ty₁ (.head _)
             ihave #Hvv_list : ([∗list] mv; ty_mr ∈ [mv₁]; [ty₁], val_valid T pc.env mv ty_mr) $$ []
             · iapply BigSepL2.bigSepL2_cons.mpr; isplitr; · iexact Hvv₁; · itrivial
             ihave #Hvv := ers_val_valid_array_of_bigSepL2 pc.env elemMr 1 [mv₁] [ty₁] rfl hmatch_all $$ Hvv_list
@@ -3243,7 +3226,7 @@ theorem evalRval_repeatArray_sound
               %(.Tuple [mv₁]) %(.Array elemMr (Int.ofNat 1)) [] Hψ Hsim_out Hvv
             ipureintro; exact ⟨SymEnvValsAgreeSymOn_of_agreeOn hagr, hs₁_out⟩
   · have hElems : ∀ m ∈ mElems, ∃ e,
-        OperandLowers ctx.krate ctx.ptrSize pc.bundle op e ∧
+        OperandLowers ctx.krate ctx.ptrSize pc.bundle op.erase e ∧
         ValueInst T pc.bundle pc.env.prog ctx.tbl ctx.κ.monoEnv e m := by
       intro m hm
       obtain ⟨k, hkm⟩ := List.mem_iff_getElem?.mp hm
@@ -3257,7 +3240,7 @@ theorem evalRval_repeatArray_sound
       th mElems (.Array elemMr (Int.ofNat n)) Φ _ ?_) $$ [Hsim Hwp Hk]
     iintro ⟨Hsim', Hwp', Hk'⟩
     iapply (ers_evalOperandRange_repeatCopy_list hrwf.base hstab fr th hth env_exec hs₀ hop
-      hnm href mElems he_len hElems _ _) $$ Hsim' Hwp'
+      hnm hop_ast href mElems he_len hElems _ _) $$ Hsim' Hwp'
     iintro %env_base %a_base %env_fin %triples
       %⟨hagr_tot, _, hmap_v, hmap_τ, hlen_t, hagr_fin, hexact, hfin_eq_or, hstat, hbacks, hinner, hused⟩
       Hcont Hsim_triples #Hvv_list
@@ -3266,11 +3249,9 @@ theorem evalRval_repeatArray_sound
     icases hrwf.repeatEntry_operandTy_resolves hop
       (Or.inr ⟨hcopyTy, hnm, newSyms, href⟩) hm_len hmOps_l hvs_i hty hres hdestTy
       hmap_v (by simpa [hlen_t] using hmap_τ) hlen_t $$ Hsim_triples with ⟨%hm_tys, Hsim_triples⟩
-    have hmatch_all : ∀ ty_mr ∈ triples.map (fun e => e.2.2.2), elemMr = ty_mr :=
-      fun ty_mr ht => hel_match ty_mr (hm_tys ty_mr ht)
     ihave #Hvv := ers_val_valid_array_of_bigSepL2 pc.env elemMr n
       (triples.map (fun e => e.2.2.1)) (triples.map (fun e => e.2.2.2))
-      (by simp [hlen_t]) hmatch_all $$ Hvv_list
+      (by simp [hlen_t]) hm_tys $$ Hvv_list
     ihave Hsim_out := hrwf.repeatArray_repack_p2 fr env_fin (env_base.withVals upd) triples vs upd tyId elemMr
       hstab hop hcnt (Or.inr ⟨hcopyTy, hnm, newSyms, href⟩) hrv hty hdestTy
       hmap_v (by simpa [hlen_t] using hmap_τ) hvs_len hres
@@ -3294,13 +3275,13 @@ theorem evalRvalRange_sound
     (fr : StackFrame (BasicMem T)) (th : Thread (BasicMem T))
     (hth : th = { stack := (ci.callers ++ [ci.caller_fr]) ++ [fr], state := .Enabled, unwind_payloads := ci.up })
     {s₀ s₁ : SymId} {Ω Ω' : SymState} (env_exec : SymExecEnv sc.ctx)
-    {rval : MiniRust.LLBC.Rvalue} {v : SymVal} {τ : SymTy}
+    {rval : MiniRust.LLBC.Reg.Rvalue} {v : SymVal} {τ : SymTy}
     {it : SymExecEnv sc.ctx → _root_.ITree.ITree (termE ⊕ₑ Eff) (SymExecEnv sc.ctx × sc.ctx.carrier τ)}
     (hs₀ : Ω.freshSym ≤ s₀)
     (hrv_eval : EvalRvalRange krate sc.opaqueAdts sc.ctx sc.sglobSig s₀ s₁ Ω rval v τ Ω' it)
-    {destTy : MiniRust.LLBC.Ty} {mRval : PolyValueExpr} {mmRval : ValueExpr}
+    {destTy : MiniRust.LLBC.Reg.Ty} {mRval : PolyValueExpr} {mmRval : ValueExpr}
     (hrvWf : checkRvalAstWf krate fd sc.ctx.aliasFuel rval destTy = true)
-    (hrv : RvalueLowers ctx.krate ctx.ptrSize pc.bundle rval destTy mRval)
+    (hrv : RvalueLowers ctx.krate ctx.ptrSize pc.bundle rval.erase destTy.erase mRval)
     (hvi : ValueInst T pc.bundle pc.env.prog ctx.tbl ctx.κ.monoEnv mRval mmRval)
     (hdestTy : ∃ τ_dest,
       (SymTy.ofLLBCTy? krate sc.ctx.aliasFuel destTy).map (·.substRegion RegionVar.normalizeSig) = some τ_dest ∧
@@ -3324,7 +3305,7 @@ theorem evalRvalRange_sound
   have hwt := hrwf.rvalWellTyped_of_lowers hrv_eval hdestTy hrvWf hrv
   have hagg := hrwf.rvalAggregateLayoutWf_of_lowers hrv_eval hdestTy hrvWf hrv
   cases hrv_eval with
-  | use hop => exact evalRval_use_sound hrwf (ci := ci) (TermPost := TermPost) (extPin := extPin) hstab fr th hth env_exec hs₀ hop hrv hvi Φ Ψ
+  | use hop => exact evalRval_use_sound hrwf (ci := ci) (TermPost := TermPost) (extPin := extPin) hstab fr th hth env_exec hs₀ hop hrvWf hrv hvi Φ Ψ
   | refSharedAlloc valOf hexpr hbnd hres hphys hnShr hread htyPl htym hnShrV hnoL hnoB hnoR hnoI hnoSB hfresh hwrite hval =>
     beta_reduce
     exact evalRefSharedAlloc_sound hrwf (ci := ci) (TermPost := TermPost) (extPin := extPin) hstab fr th hth env_exec valOf hs₀ hexpr hbnd hres hphys hnShr
@@ -3369,9 +3350,9 @@ theorem evalRvalRange_sound
     exact evalRval_aggregateStruct_sound hrwf (ci := ci) (TermPost := TermPost) (extPin := extPin) hstab fr th hth env_exec hs₀ hbuiltin hnotOp hadtTy hfields hops hrvWf hagg hrv hvi hdestTy Φ Ψ
   | aggregateEnum hbuiltin hnotOp hadtTy hfields hops =>
     beta_reduce
-    exact evalRval_aggregateEnum_sound hrwf (ci := ci) (TermPost := TermPost) (extPin := extPin) hstab fr th hth env_exec hs₀ hbuiltin hnotOp hadtTy hfields hops hagg hrv hvi hdestTy Φ Ψ
+    exact evalRval_aggregateEnum_sound hrwf (ci := ci) (TermPost := TermPost) (extPin := extPin) hstab fr th hth env_exec hs₀ hbuiltin hnotOp hadtTy hfields hops hrvWf hagg hrv hvi hdestTy Φ Ψ
   | aggregateArray hlen hops =>
-    exact evalRval_aggregateArray_sound hrwf (ci := ci) (TermPost := TermPost) (extPin := extPin) hstab fr th hth env_exec hs₀ hlen hops hagg hrv hvi hdestTy Φ Ψ
+    exact evalRval_aggregateArray_sound hrwf (ci := ci) (TermPost := TermPost) (extPin := extPin) hstab fr th hth env_exec hs₀ hlen hops hrvWf hagg hrv hvi hdestTy Φ Ψ
   | discriminantConcrete hexpr hbnd hres hread hval =>
     exact evalRval_discriminantConcrete_sound hrwf (ci := ci) (TermPost := TermPost) (extPin := extPin) hstab fr th hth env_exec hs₀ hexpr hbnd hres hread hval hrvWf hrv hvi hdestTy hdestCompat Φ Ψ
   | discriminantSym hexpr hbnd hres hread hsym _hfr hb =>
@@ -3384,7 +3365,7 @@ theorem evalRvalRange_sound
     exact evalRval_lenSlice_sound hrwf (ci := ci) (TermPost := TermPost) (extPin := extPin) hstab fr th hth env_exec valOf hs₀ hexpr hbnd hres hread hb hval hsz
       ((Bool.and_eq_true _ _).mp hrvWf).1 hrv hvi hdestTy hdestCompat Φ Ψ
   | repeatArray hop hcnt hcopy =>
-    exact evalRval_repeatArray_sound hrwf (ci := ci) (TermPost := TermPost) (extPin := extPin) hstab fr th hth env_exec hs₀ hop hcnt hcopy hagg hrv hvi hdestTy Φ Ψ
+    exact evalRval_repeatArray_sound hrwf (ci := ci) (TermPost := TermPost) (extPin := extPin) hstab fr th hth env_exec hs₀ hop hcnt hcopy hrvWf hagg hrv hvi hdestTy Φ Ψ
 
 /-- Top-level existential `EvalRval` soundness wrapper (`M58`). -/
 theorem evalRval_sound
@@ -3398,12 +3379,12 @@ theorem evalRval_sound
     (fr : StackFrame (BasicMem T)) (th : Thread (BasicMem T))
     (hth : th = { stack := (ci.callers ++ [ci.caller_fr]) ++ [fr], state := .Enabled, unwind_payloads := ci.up })
     {Ω Ω' : SymState} (env_exec : SymExecEnv sc.ctx)
-    {rval : MiniRust.LLBC.Rvalue} {v : SymVal} {τ : SymTy}
+    {rval : MiniRust.LLBC.Reg.Rvalue} {v : SymVal} {τ : SymTy}
     {it : SymExecEnv sc.ctx → _root_.ITree.ITree (termE ⊕ₑ Eff) (SymExecEnv sc.ctx × sc.ctx.carrier τ)}
     (hrv_eval : EvalRval krate sc.opaqueAdts sc.ctx sc.sglobSig Ω rval v τ Ω' it)
-    {destTy : MiniRust.LLBC.Ty} {mRval : PolyValueExpr} {mmRval : ValueExpr}
+    {destTy : MiniRust.LLBC.Reg.Ty} {mRval : PolyValueExpr} {mmRval : ValueExpr}
     (hrvWf : checkRvalAstWf krate fd sc.ctx.aliasFuel rval destTy = true)
-    (hrv : RvalueLowers ctx.krate ctx.ptrSize pc.bundle rval destTy mRval)
+    (hrv : RvalueLowers ctx.krate ctx.ptrSize pc.bundle rval.erase destTy.erase mRval)
     (hvi : ValueInst T pc.bundle pc.env.prog ctx.tbl ctx.κ.monoEnv mRval mmRval)
     (hdestTy : ∃ τ_dest,
       (SymTy.ofLLBCTy? krate sc.ctx.aliasFuel destTy).map (·.substRegion RegionVar.normalizeSig) = some τ_dest ∧

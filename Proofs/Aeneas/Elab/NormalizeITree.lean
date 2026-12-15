@@ -174,36 +174,194 @@ def buildShallowCbvOpaqueSet (extra : NameHashSet) : MetaM (Std.HashSet Name) :=
     s ← addInstHead s (← mkAppM ``Decidable #[← mkAppM ``LE.le #[d, d]])
   return s
 
+/-- Registered user-ADT carrier bijection metadata (`<Adt>.toCarrier`, `<Adt>.ofCarrier`,
+    `<Adt>.ofCarrier_toCarrier`) discovered from `<Ns>`. -/
+structure UserAdtIsoEntry where
+  typeDeclId        : TypeDeclId := 0
+  adtConst          : Name
+  toCarrierConst    : Name
+  ofCarrierConst    : Name
+  ofToThmConst      : Name
+  toOfThmConst?     : Option Name := none
+  carrierMapEqConst? : Option Name := none
+  deriving Inhabited
+
+/-- Checks whether `nm` is a `WellFounded.fix`-backed carrier/signature reducer that must stay opaque
+    during `Meta.whnf` and `Meta.isDefEq` (preventing `._sunfold` blowups on real-Rust crates). -/
+def isWhnfBlockedCarrierName (nm : Name) : Bool :=
+  nm == ``evalHiCarrierCore || nm == ``EnumCarrier || nm == ``UScalar || nm == ``IScalar ||
+  nm == ``ParamTuple || nm == ``ReturnAndBackTuple || nm == ``CallSpecResult ||
+  nm == ``BackClosureTuple || nm == ``mkCrateAdtCarrierMapAux || nm == ``mkCrateAdtCodec ||
+  nm == ``inferSigSlots? || nm == ``SymFunSig.ofFunDecl? || nm == ``SymTy.ofLLBCTy?
+
+def withKeepCarrierOpaque {α : Type} (m : MetaM α) : MetaM α :=
+  withCanUnfoldPred (fun _ ci => pure (!isWhnfBlockedCarrierName ci.name)) m
+
+def whnfKeepCarrier (e : Expr) : MetaM Expr := withKeepCarrierOpaque (Meta.whnf e)
+def isDefEqKeepCarrier (a b : Expr) : MetaM Bool := withKeepCarrierOpaque (Meta.isDefEq a b)
+
+/-- One-step propositional unfolding of `evalHiCarrierCore` (11 args) into a concrete head type. -/
+partial def unfoldCarrierCoreStep? (adtIsos : Array UserAdtIsoEntry) (e : Expr) :
+    MetaM (Option (Expr × Expr)) := do
+  let eW ← whnfKeepCarrier e
+  if !eW.isAppOfArity ``evalHiCarrierCore 11 then return none
+  let args := eW.getAppArgs
+  let eff := args[0]!; let krateE := args[1]!; let nT := args[2]!; let nC := args[3]!
+  let tc := args[4]!; let cv := args[5]!; let lay := args[6]!; let cd := args[7]!
+  let adtMapE := args[8]!; let fuelE := args[9]!; let tyE := args[10]!
+  let tyW ← whnfKeepCarrier tyE
+  let mkCoreStep (thm : Name) (extraArgs : Array (Option Expr)) : MetaM (Option (Expr × Expr)) := do
+    let pf ← mkAppOptM thm
+      (#[some eff, some krateE, some nT, some nC, some tc, some cv, some lay, some cd, some adtMapE, some fuelE] ++ extraArgs)
+    let some (_, _, rhs) := (← inferType pf).eq? | return none
+    return some (rhs, mkApp2 (mkConst ``id [Level.zero]) (← mkEq e rhs) pf)
+  if tyW.isAppOfArity ``SymTy.scalar 1 then
+    let scW ← whnfKeepCarrier tyW.appArg!
+    if scW.isAppOfArity ``MiniRust.LLBC.ScalarTy.Integer 1 then
+      let intW ← whnfKeepCarrier scW.appArg!
+      if intW.isAppOfArity ``MiniRust.LLBC.IntegerTy.Unsigned 1 then return ← mkCoreStep ``evalHiCarrierCore_uint #[some intW.appArg!]
+      if intW.isAppOfArity ``MiniRust.LLBC.IntegerTy.Signed 1 then return ← mkCoreStep ``evalHiCarrierCore_int #[some intW.appArg!]
+    if scW.isConstOf ``MiniRust.LLBC.ScalarTy.Bool then return ← mkCoreStep ``evalHiCarrierCore_bool #[]
+    if scW.isConstOf ``MiniRust.LLBC.ScalarTy.Char then return ← mkCoreStep ``evalHiCarrierCore_char #[]
+    if scW.isAppOfArity ``MiniRust.LLBC.ScalarTy.Float 1 then return ← mkCoreStep ``evalHiCarrierCore_float #[some scW.appArg!]
+  if tyW.isAppOfArity ``SymTy.rawPtr 2 then return ← mkCoreStep ``evalHiCarrierCore_rawPtr #[some (tyW.getAppArgs)[0]!, some (tyW.getAppArgs)[1]!]
+  if tyW.isAppOfArity ``SymTy.fnDef 2 then return ← mkCoreStep ``evalHiCarrierCore_fnDef #[none, none, some (tyW.getAppArgs)[0]!, some (tyW.getAppArgs)[1]!]
+  if tyW.isConstOf ``SymTy.never then return ← mkCoreStep ``evalHiCarrierCore_never #[]
+  if tyW.isAppOfArity ``SymTy.ref 3 then let a := tyW.getAppArgs; return ← mkCoreStep ``evalHiCarrierCore_ref #[some a[0]!, some a[1]!, some a[2]!]
+  if tyW.isAppOfArity ``SymTy.box 1 then return ← mkCoreStep ``evalHiCarrierCore_box #[some tyW.appArg!]
+  if tyW.isAppOfArity ``SymTy.pattern 2 then let a := tyW.getAppArgs; return ← mkCoreStep ``evalHiCarrierCore_pattern #[none, some a[0]!, some a[1]!]
+  if tyW.isAppOfArity ``SymTy.typeVar 1 then
+    let vidE := tyW.appArg!
+    return ← mkCoreStep ``evalHiCarrierCore_typeVar_lt #[some vidE, some (← mkDecideProof (← mkAppM ``LT.lt #[vidE, nT]))]
+  if tyW.isAppOfArity ``SymTy.array 2 then let a := tyW.getAppArgs; return ← mkCoreStep ``evalHiCarrierCore_array #[some a[0]!, some a[1]!]
+  if tyW.isAppOfArity ``SymTy.slice 1 then return ← mkCoreStep ``evalHiCarrierCore_slice #[some tyW.appArg!]
+  if tyW.isAppOfArity ``SymTy.tuple 1 then
+    let elemsW ← whnfKeepCarrier tyW.appArg!
+    if elemsW.isAppOfArity ``List.nil 1 then return ← mkCoreStep ``evalHiCarrierCore_tuple_nil #[]
+    if elemsW.isAppOfArity ``List.cons 3 then
+      let ca := elemsW.getAppArgs; let t₁ := ca[1]!; let restW ← whnfKeepCarrier ca[2]!
+      if restW.isAppOfArity ``List.nil 1 then return ← mkCoreStep ``evalHiCarrierCore_tuple_singleton #[some t₁]
+      if restW.isAppOfArity ``List.cons 3 then let ca2 := restW.getAppArgs; return ← mkCoreStep ``evalHiCarrierCore_tuple_cons2 #[some t₁, some ca2[1]!, some ca2[2]!]
+  if tyW.isAppOfArity ``SymTy.adt 5 then
+    let a := tyW.getAppArgs; let idE := a[0]!; let rsE := a[1]!; let tsE := a[2]!; let csE := a[3]!; let trsE := a[4]!
+    let some (adtRhs, pAdt1) ← mkCoreStep ``evalHiCarrierCore_adt #[some idE, some rsE, some tsE, some csE, some trsE] | return none
+    let idW ← Meta.whnf idE
+    if let some idNat := idW.rawNatLit? then
+      if let some entry := adtIsos.find? (fun e => e.typeDeclId == idNat && e.carrierMapEqConst?.isSome) then
+        let cmapThm := entry.carrierMapEqConst?.get!
+        let argCarriersE := (adtRhs.getAppArgs)[3]!
+        let rec extractListElems (l : Expr) : MetaM (Option (Array Expr)) := do
+          let lW ← whnfKeepCarrier l
+          if lW.isAppOfArity ``List.nil 1 then return some #[]
+          if lW.isAppOfArity ``List.cons 3 then
+            let la := lW.getAppArgs
+            let some rest ← extractListElems la[2]! | return none
+            return some (#[la[1]!] ++ rest)
+          return none
+        if let some elemExprs ← extractListElems argCarriersE then
+          let pMap := mkAppN (mkConst cmapThm) elemExprs
+          let some (_, _, optSomeT) := (← inferType pMap).eq? | return some (adtRhs, pAdt1)
+          let targetT := optSomeT.appArg!
+          let pSome ← mkAppOptM ``evalHiCarrierAdtRhs_of_some #[some krateE, some adtMapE, some idE, some argCarriersE, some csE, some targetT, some pMap]
+          return some (targetT, mkApp2 (mkConst ``id [Level.zero]) (← mkEq e targetT) (← mkEqTrans pAdt1 pSome))
+    return some (adtRhs, pAdt1)
+  return none
+
+mutual
+/-- Synthesizes a kernel proof of `A = B` between two `Type 0` carrier expressions
+    without ever unfolding `WellFounded.fix` in `Meta.isDefEq`. -/
+partial def proveCarrierTypeEq? (adtIsos : Array UserAdtIsoEntry) (A B : Expr) : MetaM (Option Expr) := do
+  if ← isDefEqKeepCarrier A B then return some (← mkEqRefl A)
+  if let some (A', pA) ← unfoldCarrierCoreStep? adtIsos A then
+    let some pRest ← proveCarrierTypeEq? adtIsos A' B | return none
+    return some (← mkEqTrans pA pRest)
+  if let some (B', pB) ← unfoldCarrierCoreStep? adtIsos B then
+    let some pRest ← proveCarrierTypeEq? adtIsos A B' | return none
+    return some (← mkEqTrans pRest (← mkEqSymm pB))
+  let AW ← whnfKeepCarrier A; let BW ← whnfKeepCarrier B
+  if AW.isAppOfArity ``Prod 2 && BW.isAppOfArity ``Prod 2 then
+    let aArgs := AW.getAppArgs; let bArgs := BW.getAppArgs
+    let some p1 ← proveCarrierTypeEq? adtIsos aArgs[0]! bArgs[0]! | return none
+    let some p2 ← proveCarrierTypeEq? adtIsos aArgs[1]! bArgs[1]! | return none
+    let f1 ← withLocalDeclD `X (mkSort (Level.succ Level.zero)) fun X => mkLambdaFVars #[X] (mkApp2 (mkConst ``Prod [Level.zero, Level.zero]) X aArgs[1]!)
+    let f2 ← withLocalDeclD `Y (mkSort (Level.succ Level.zero)) fun Y => mkLambdaFVars #[Y] (mkApp2 (mkConst ``Prod [Level.zero, Level.zero]) bArgs[0]! Y)
+    return some (mkApp2 (mkConst ``id [Level.zero]) (← mkEq A B) (← mkEqTrans (← mkCongrArg f1 p1) (← mkCongrArg f2 p2)))
+  if AW.isAppOfArity ``List 1 && BW.isAppOfArity ``List 1 then
+    let some p1 ← proveCarrierTypeEq? adtIsos AW.appArg! BW.appArg! | return none
+    let f ← withLocalDeclD `X (mkSort (Level.succ Level.zero)) fun X => mkLambdaFVars #[X] (mkApp (mkConst ``List [Level.zero]) X)
+    return some (mkApp2 (mkConst ``id [Level.zero]) (← mkEq A B) (← mkCongrArg f p1))
+  if AW.isAppOfArity ``EnumCarrier 1 && BW.isAppOfArity ``EnumCarrier 1 then
+    let some pList ← proveCarrierTypeListEq? adtIsos AW.appArg! BW.appArg! | return none
+    let f ← withLocalDeclD `xs (mkApp (mkConst ``List [Level.succ Level.zero]) (mkSort (Level.succ Level.zero))) fun xs => mkLambdaFVars #[xs] (mkApp (mkConst ``EnumCarrier) xs)
+    return some (mkApp2 (mkConst ``id [Level.zero]) (← mkEq A B) (← mkCongrArg f pList))
+  return none
+
+partial def proveCarrierTypeListEq? (adtIsos : Array UserAdtIsoEntry) (L₁ L₂ : Expr) : MetaM (Option Expr) := do
+  if ← isDefEqKeepCarrier L₁ L₂ then return some (← mkEqRefl L₁)
+  let W₁ ← whnfKeepCarrier L₁; let W₂ ← whnfKeepCarrier L₂
+  if W₁.isAppOfArity ``List.nil 1 && W₂.isAppOfArity ``List.nil 1 then
+    return some (mkApp2 (mkConst ``id [Level.zero]) (← mkEq L₁ L₂) (← mkEqRefl W₁))
+  if W₁.isAppOfArity ``List.cons 3 && W₂.isAppOfArity ``List.cons 3 then
+    let a₁ := W₁.getAppArgs; let a₂ := W₂.getAppArgs
+    let some pHead ← proveCarrierTypeEq? adtIsos a₁[1]! a₂[1]! | return none
+    let some pTail ← proveCarrierTypeListEq? adtIsos a₁[2]! a₂[2]! | return none
+    let ty0 := mkSort (Level.succ Level.zero); let listTy0 := mkApp (mkConst ``List [Level.succ Level.zero]) ty0
+    let f1 ← withLocalDeclD `X ty0 fun X => mkLambdaFVars #[X] (mkApp3 (mkConst ``List.cons [Level.succ Level.zero]) ty0 X a₁[2]!)
+    let f2 ← withLocalDeclD `XS listTy0 fun XS => mkLambdaFVars #[XS] (mkApp3 (mkConst ``List.cons [Level.succ Level.zero]) ty0 a₂[1]! XS)
+    return some (mkApp2 (mkConst ``id [Level.zero]) (← mkEq L₁ L₂) (← mkEqTrans (← mkCongrArg f1 pHead) (← mkCongrArg f2 pTail)))
+  return none
+end
+
+/-- Propositionally unfolds `evalHiCarrier` / `evalHiCarrierCore` into its concrete carrier type in `O(1)`. -/
+partial def reduceCarrierTypeExpr (adtIsos : Array UserAdtIsoEntry) (t : Expr) : MetaM (Expr × Expr) := do
+  if let some (t₁, p₁) ← unfoldCarrierCoreStep? adtIsos t then
+    let (t₂, p₂) ← reduceCarrierTypeExpr adtIsos t₁
+    return (t₂, ← mkEqTrans p₁ p₂)
+  let tW ← whnfKeepCarrier t
+  if tW.isAppOfArity ``Prod 2 then
+    let a := tW.getAppArgs
+    let (l', pl) ← reduceCarrierTypeExpr adtIsos a[0]!; let (r', pr) ← reduceCarrierTypeExpr adtIsos a[1]!
+    if l' == a[0]! && r' == a[1]! then return (t, ← mkEqRefl t)
+    let ty0 := mkSort (Level.succ Level.zero)
+    let f1 ← withLocalDeclD `X ty0 fun X => mkLambdaFVars #[X] (mkApp2 (mkConst ``Prod [Level.zero, Level.zero]) X a[1]!)
+    let f2 ← withLocalDeclD `Y ty0 fun Y => mkLambdaFVars #[Y] (mkApp2 (mkConst ``Prod [Level.zero, Level.zero]) l' Y)
+    let res := mkApp2 (mkConst ``Prod [Level.zero, Level.zero]) l' r'
+    return (res, mkApp2 (mkConst ``id [Level.zero]) (← mkEq t res) (← mkEqTrans (← mkCongrArg f1 pl) (← mkCongrArg f2 pr)))
+  if tW.isAppOfArity ``List 1 then
+    let (e', pe) ← reduceCarrierTypeExpr adtIsos tW.appArg!
+    if e' == tW.appArg! then return (t, ← mkEqRefl t)
+    let f ← withLocalDeclD `X (mkSort (Level.succ Level.zero)) fun X => mkLambdaFVars #[X] (mkApp (mkConst ``List [Level.zero]) X)
+    let res := mkApp (mkConst ``List [Level.zero]) e'
+    return (res, mkApp2 (mkConst ``id [Level.zero]) (← mkEq t res) (← mkCongrArg f pe))
+  return (t, ← mkEqRefl t)
+
 /-- In-memory `cbv_eval` simproc cancelling `@cast A B h a` (and nested `@cast B C h₂ (@cast A B h₁ a)`)
-    at `withDefault` transparency inside `cbvEntry`. -/
+    in `O(1)` using `isDefEqKeepCarrier` inside `cbvEntry`. -/
 def shallowCastSimproc : Lean.Meta.Sym.Simp.Simproc := fun e => do
   if !e.isAppOfArity ``cast 4 then return .rfl
   let lvls := e.getAppFn.constLevels!
   let args := e.getAppArgs
   let A := args[0]!; let B := args[1]!; let h := args[2]!; let a := args[3]!
-  if ← Lean.Meta.Tactic.Cbv.withCbvOpaqueGuard (withDefault (Meta.isDefEq A B)) then
+  if ← withDefault (isDefEqKeepCarrier A B) then
     let hTyped := mkApp2 (mkConst ``id [Level.zero]) (← mkEq A A) h
     let pf := mkApp3 (mkConst ``cast_same lvls) A hTyped a
-    let pfTyped := mkApp2 (mkConst ``id [Level.zero]) (← mkEq e a) pf
-    return .step (← Lean.Meta.Sym.shareCommon a) pfTyped
+    return .step (← Lean.Meta.Sym.shareCommon a) (mkApp2 (mkConst ``id [Level.zero]) (← mkEq e a) pf)
   if a.isAppOfArity ``cast 4 then
     let inArgs := a.getAppArgs
     let A₀ := inArgs[0]!; let B₀ := inArgs[1]!; let h₀ := inArgs[2]!; let a₀ := inArgs[3]!
-    if ← Lean.Meta.Tactic.Cbv.withCbvOpaqueGuard (withDefault (Meta.isDefEq B₀ A)) then
+    if ← withDefault (isDefEqKeepCarrier B₀ A) then
       let h₀Typed := mkApp2 (mkConst ``id [Level.zero]) (← mkEq A₀ A) h₀
-      if ← Lean.Meta.Tactic.Cbv.withCbvOpaqueGuard (withDefault (Meta.isDefEq A₀ B)) then
+      if ← withDefault (isDefEqKeepCarrier A₀ B) then
         let hTyped := mkApp2 (mkConst ``id [Level.zero]) (← mkEq A A₀) h
         let pf := mkAppN (mkConst ``cast_trans_same lvls) #[A₀, A, h₀Typed, hTyped, a₀]
-        let pfTyped := mkApp2 (mkConst ``id [Level.zero]) (← mkEq e a₀) pf
-        return .step (← Lean.Meta.Sym.shareCommon a₀) pfTyped
+        return .step (← Lean.Meta.Sym.shareCommon a₀) (mkApp2 (mkConst ``id [Level.zero]) (← mkEq e a₀) pf)
       else
         let pf := mkAppN (mkConst ``cast_trans_eq lvls) #[A₀, A, B, h₀Typed, h, a₀]
         let some (_, _, comb) := (← inferType pf).eq? | return .rfl
-        let pfTyped := mkApp2 (mkConst ``id [Level.zero]) (← mkEq e comb) pf
-        return .step (← Lean.Meta.Sym.shareCommon comb) pfTyped
+        return .step (← Lean.Meta.Sym.shareCommon comb) (mkApp2 (mkConst ``id [Level.zero]) (← mkEq e comb) pf)
   return .rfl
 
-/-- In-memory `cbv_eval` simproc cancelling `@Eq.rec α a motive val b h` when `isDefEq a b`. -/
+/-- In-memory `cbv_eval` simproc cancelling `@Eq.rec α a motive val b h` when `isDefEqKeepCarrier a b`. -/
 def shallowEqRecSimproc : Lean.Meta.Sym.Simp.Simproc := fun e => do
   if !e.isAppOfArity ``Eq.rec 6 then return .rfl
   try
@@ -211,11 +369,10 @@ def shallowEqRecSimproc : Lean.Meta.Sym.Simp.Simproc := fun e => do
     let args := e.getAppArgs
     let α := args[0]!; let a := args[1]!; let motive := args[2]!
     let val := args[3]!; let b := args[4]!; let h := args[5]!
-    if ← Lean.Meta.Tactic.Cbv.withCbvOpaqueGuard (withDefault (Meta.isDefEq a b)) then
+    if ← withDefault (isDefEqKeepCarrier a b) then
       let hTyped := mkApp2 (mkConst ``id [Level.zero]) (mkApp3 (mkConst ``Eq [lvls[1]!]) α a a) h
       let pf := mkAppN (mkConst ``eq_rec_same lvls) #[α, a, motive, val, hTyped]
-      let pfTyped := mkApp2 (mkConst ``id [Level.zero]) (← mkEq e val) pf
-      return .step (← Lean.Meta.Sym.shareCommon val) pfTyped
+      return .step (← Lean.Meta.Sym.shareCommon val) (mkApp2 (mkConst ``id [Level.zero]) (← mkEq e val) pf)
     return .rfl
   catch _ => return .rfl
 
@@ -232,12 +389,14 @@ private def reduceDepMatchRhs (opqSet : Std.HashSet Name) (e : Expr) : MetaM Exp
         break
     return cur
 
-/-- Fast `O(DAG)` syntactic abstraction replacing exact closed occurrences of `target` with `.bvar`
-    (`0` `isDefEq`/`whnf` calls, avoiding `kabstract` unfolding `scInstMode1Callee?`). -/
+/-- Fast `O(DAG)` `.mdata`-insensitive syntactic abstraction replacing exact closed occurrences of
+    `target` with `.bvar` (`0` `isDefEq`/`whnf` calls). -/
 private def abstractExact (root target : Expr) : Expr :=
+  let target := target.consumeMData
   let tHash := target.hash
   let rec go (depth : Nat) (e : Expr) : Expr :=
-    if !e.hasLooseBVars && e.hash == tHash && e == target then .bvar depth
+    let ec := e.consumeMData
+    if !ec.hasLooseBVars && ec.hash == tHash && ec == target then .bvar depth
     else match e with
       | .app f a => e.updateApp! (go depth f) (go depth a)
       | .lam _ d b _ => e.updateLambdaE! (go depth d) (go (depth + 1) b)
@@ -374,9 +533,10 @@ def isShallowOpaqueName (extra : NameHashSet) (nm : Name) : Bool :=
        | .str _ s => s.endsWith "_itree"
        | _ => false))
 
-/-- Run `m` inside `MetaM` keeping `baseShallowOpaqueConsts ∪ extra` opaque during `whnf`. -/
+/-- Run `m` inside `MetaM` keeping `baseShallowOpaqueConsts ∪ extra` and carrier reducers opaque during `whnf`. -/
 def withOpaqueConsts {α : Type} (extra : NameHashSet) (m : MetaM α) : MetaM α :=
-  withCanUnfoldPred (fun _ cinfo => pure (!isShallowOpaqueName extra cinfo.name)) m
+  withCanUnfoldPred (fun _ cinfo =>
+    pure (!isShallowOpaqueName extra cinfo.name && !isWhnfBlockedCarrierName cinfo.name)) m
 
 /-- Weak-head normal form under `withOpaqueConsts extra`. -/
 def shallowWhnf (extra : NameHashSet) (e : Expr) : MetaM Expr :=
@@ -399,177 +559,6 @@ def mkCongrArgFast (f p : Expr) : MetaM Expr := do
     mkEqRefl (f.beta #[arg])
   else
     mkCongrArg f p
-
-/-- Registered user-ADT carrier bijection metadata (`<Adt>.toCarrier`, `<Adt>.ofCarrier`,
-    `<Adt>.ofCarrier_toCarrier`) discovered from `<Ns>`. -/
-structure UserAdtIsoEntry where
-  typeDeclId        : TypeDeclId := 0
-  adtConst          : Name
-  toCarrierConst    : Name
-  ofCarrierConst    : Name
-  ofToThmConst      : Name
-  toOfThmConst?     : Option Name := none
-  carrierMapEqConst? : Option Name := none
-  deriving Inhabited
-
-/-- Weak-head normal form on `Type` expressions keeping `evalHiCarrierCore`, `EnumCarrier`,
-    `UScalar`, and `IScalar` unexpanded so structural carrier equality proofs stay `O(1)`. -/
-def whnfKeepCarrier (e : Expr) : MetaM Expr :=
-  withCanUnfoldPred (fun _ ci =>
-    pure (ci.name != ``evalHiCarrierCore && ci.name != ``EnumCarrier &&
-          ci.name != ``UScalar && ci.name != ``IScalar))
-    (Meta.whnf e)
-
-/-- One-step propositional unfolding of `evalHiCarrierCore` (11 args) into a concrete head type. -/
-partial def unfoldCarrierCoreStep? (adtIsos : Array UserAdtIsoEntry) (e : Expr) :
-    MetaM (Option (Expr × Expr)) := do
-  let eW ← whnfKeepCarrier e
-  if !eW.isAppOfArity ``evalHiCarrierCore 11 then return none
-  let args := eW.getAppArgs
-  let eff := args[0]!; let krateE := args[1]!; let nT := args[2]!; let nC := args[3]!
-  let tc := args[4]!; let cv := args[5]!; let lay := args[6]!; let cd := args[7]!
-  let adtMapE := args[8]!; let fuelE := args[9]!; let tyE := args[10]!
-  let tyW ← whnfKeepCarrier tyE
-  let mkCoreStep (thm : Name) (extraArgs : Array (Option Expr)) : MetaM (Option (Expr × Expr)) := do
-    let pf ← mkAppOptM thm
-      (#[some eff, some krateE, some nT, some nC, some tc, some cv, some lay, some cd, some adtMapE, some fuelE] ++ extraArgs)
-    let some (_, _, rhs) := (← inferType pf).eq? | return none
-    let pfTyped := mkApp2 (mkConst ``id [Level.zero]) (← mkEq e rhs) pf
-    return some (rhs, pfTyped)
-  if tyW.isAppOfArity ``SymTy.scalar 1 then
-    let scW ← whnfKeepCarrier tyW.appArg!
-    if scW.isAppOfArity ``MiniRust.LLBC.ScalarTy.Integer 1 then
-      let intW ← whnfKeepCarrier scW.appArg!
-      if intW.isAppOfArity ``MiniRust.LLBC.IntegerTy.Unsigned 1 then
-        return ← mkCoreStep ``evalHiCarrierCore_uint #[some intW.appArg!]
-      if intW.isAppOfArity ``MiniRust.LLBC.IntegerTy.Signed 1 then
-        return ← mkCoreStep ``evalHiCarrierCore_int #[some intW.appArg!]
-    if scW.isConstOf ``MiniRust.LLBC.ScalarTy.Bool then
-      return ← mkCoreStep ``evalHiCarrierCore_bool #[]
-    if scW.isConstOf ``MiniRust.LLBC.ScalarTy.Char then
-      return ← mkCoreStep ``evalHiCarrierCore_char #[]
-    if scW.isAppOfArity ``MiniRust.LLBC.ScalarTy.Float 1 then
-      return ← mkCoreStep ``evalHiCarrierCore_float #[some scW.appArg!]
-  if tyW.isAppOfArity ``SymTy.rawPtr 2 then
-    return ← mkCoreStep ``evalHiCarrierCore_rawPtr #[some (tyW.getAppArgs)[0]!, some (tyW.getAppArgs)[1]!]
-  if tyW.isAppOfArity ``SymTy.fnDef 2 then
-    return ← mkCoreStep ``evalHiCarrierCore_fnDef #[none, none, some (tyW.getAppArgs)[0]!, some (tyW.getAppArgs)[1]!]
-  if tyW.isConstOf ``SymTy.never then return ← mkCoreStep ``evalHiCarrierCore_never #[]
-  if tyW.isAppOfArity ``SymTy.ref 3 then
-    let a := tyW.getAppArgs; return ← mkCoreStep ``evalHiCarrierCore_ref #[some a[0]!, some a[1]!, some a[2]!]
-  if tyW.isAppOfArity ``SymTy.box 1 then return ← mkCoreStep ``evalHiCarrierCore_box #[some tyW.appArg!]
-  if tyW.isAppOfArity ``SymTy.pattern 2 then
-    let a := tyW.getAppArgs; return ← mkCoreStep ``evalHiCarrierCore_pattern #[none, some a[0]!, some a[1]!]
-  if tyW.isAppOfArity ``SymTy.typeVar 1 then
-    let vidE := tyW.appArg!
-    return ← mkCoreStep ``evalHiCarrierCore_typeVar_lt #[some vidE, some (← mkDecideProof (← mkAppM ``LT.lt #[vidE, nT]))]
-  if tyW.isAppOfArity ``SymTy.array 2 then
-    let a := tyW.getAppArgs; return ← mkCoreStep ``evalHiCarrierCore_array #[some a[0]!, some a[1]!]
-  if tyW.isAppOfArity ``SymTy.slice 1 then return ← mkCoreStep ``evalHiCarrierCore_slice #[some tyW.appArg!]
-  if tyW.isAppOfArity ``SymTy.tuple 1 then
-    let elemsW ← whnfKeepCarrier tyW.appArg!
-    if elemsW.isAppOfArity ``List.nil 1 then
-      return ← mkCoreStep ``evalHiCarrierCore_tuple_nil #[]
-    if elemsW.isAppOfArity ``List.cons 3 then
-      let ca := elemsW.getAppArgs
-      let t₁ := ca[1]!
-      let restW ← whnfKeepCarrier ca[2]!
-      if restW.isAppOfArity ``List.nil 1 then
-        return ← mkCoreStep ``evalHiCarrierCore_tuple_singleton #[some t₁]
-      if restW.isAppOfArity ``List.cons 3 then
-        let ca2 := restW.getAppArgs
-        return ← mkCoreStep ``evalHiCarrierCore_tuple_cons2 #[some t₁, some ca2[1]!, some ca2[2]!]
-  if tyW.isAppOfArity ``SymTy.adt 5 then
-    let a := tyW.getAppArgs
-    let idE := a[0]!; let rsE := a[1]!; let tsE := a[2]!; let csE := a[3]!; let trsE := a[4]!
-    let some (adtRhs, pAdt1) ← mkCoreStep ``evalHiCarrierCore_adt #[some idE, some rsE, some tsE, some csE, some trsE]
-      | return none
-    -- Check if `idE` matches a user ADT with `carrierMapEqConst?`:
-    let idW ← Meta.whnf idE
-    if let some idNat := idW.rawNatLit? then
-      if let some entry := adtIsos.find? (fun e => e.typeDeclId == idNat && e.carrierMapEqConst?.isSome) then
-        let cmapThm := entry.carrierMapEqConst?.get!
-        -- Extract concrete list elements of `ts.map (evalHiCarrierCore ...)`:
-        let adtRhsArgs := adtRhs.getAppArgs
-        let argCarriersE := adtRhsArgs[3]!
-        let rec extractListElems (l : Expr) : MetaM (Option (Array Expr)) := do
-          let lW ← whnfKeepCarrier l
-          if lW.isAppOfArity ``List.nil 1 then return some #[]
-          if lW.isAppOfArity ``List.cons 3 then
-            let la := lW.getAppArgs
-            let some rest ← extractListElems la[2]! | return none
-            return some (#[la[1]!] ++ rest)
-          return none
-        if let some elemExprs ← extractListElems argCarriersE then
-          let pMap := mkAppN (mkConst cmapThm) elemExprs
-          let some (_, _, optSomeT) := (← inferType pMap).eq? | return some (adtRhs, pAdt1)
-          let targetT := optSomeT.appArg!
-          let pSome ← mkAppOptM ``evalHiCarrierAdtRhs_of_some
-            #[some krateE, some adtMapE, some idE, some argCarriersE, some csE, some targetT, some pMap]
-          let pFull ← mkEqTrans pAdt1 pSome
-          return some (targetT, mkApp2 (mkConst ``id [Level.zero]) (← mkEq e targetT) pFull)
-    return some (adtRhs, pAdt1)
-  return none
-
-mutual
-/-- Synthesizes a kernel proof of `A = B` between two `Type 0` carrier expressions
-    (bridging `evalHiCarrier` / `PolyTyCtx.carrier` / `EnumCarrier` / `Prod` / `List`). -/
-partial def proveCarrierTypeEq? (adtIsos : Array UserAdtIsoEntry) (A B : Expr) : MetaM (Option Expr) := do
-  if ← isDefEq A B then
-    return some (← mkEqRefl A)
-  if let some (A', pA) ← unfoldCarrierCoreStep? adtIsos A then
-    let some pRest ← proveCarrierTypeEq? adtIsos A' B | return none
-    return some (← mkEqTrans pA pRest)
-  if let some (B', pB) ← unfoldCarrierCoreStep? adtIsos B then
-    let some pRest ← proveCarrierTypeEq? adtIsos A B' | return none
-    return some (← mkEqTrans pRest (← mkEqSymm pB))
-  let AW ← whnfKeepCarrier A
-  let BW ← whnfKeepCarrier B
-  if AW.isAppOfArity ``Prod 2 && BW.isAppOfArity ``Prod 2 then
-    let aArgs := AW.getAppArgs; let bArgs := BW.getAppArgs
-    let some p1 ← proveCarrierTypeEq? adtIsos aArgs[0]! bArgs[0]! | return none
-    let some p2 ← proveCarrierTypeEq? adtIsos aArgs[1]! bArgs[1]! | return none
-    let f1 ← withLocalDeclD `X (mkSort (Level.succ Level.zero)) fun X =>
-      mkLambdaFVars #[X] (mkApp2 (mkConst ``Prod [Level.zero, Level.zero]) X aArgs[1]!)
-    let f2 ← withLocalDeclD `Y (mkSort (Level.succ Level.zero)) fun Y =>
-      mkLambdaFVars #[Y] (mkApp2 (mkConst ``Prod [Level.zero, Level.zero]) bArgs[0]! Y)
-    let pProd ← mkEqTrans (← mkCongrArg f1 p1) (← mkCongrArg f2 p2)
-    return some (mkApp2 (mkConst ``id [Level.zero]) (← mkEq A B) pProd)
-  if AW.isAppOfArity ``List 1 && BW.isAppOfArity ``List 1 then
-    let some p1 ← proveCarrierTypeEq? adtIsos AW.appArg! BW.appArg! | return none
-    let f ← withLocalDeclD `X (mkSort (Level.succ Level.zero)) fun X =>
-      mkLambdaFVars #[X] (mkApp (mkConst ``List [Level.zero]) X)
-    let pList ← mkCongrArg f p1
-    return some (mkApp2 (mkConst ``id [Level.zero]) (← mkEq A B) pList)
-  if AW.isAppOfArity ``EnumCarrier 1 && BW.isAppOfArity ``EnumCarrier 1 then
-    let some pList ← proveCarrierTypeListEq? adtIsos AW.appArg! BW.appArg! | return none
-    let f ← withLocalDeclD `xs (mkApp (mkConst ``List [Level.succ Level.zero]) (mkSort (Level.succ Level.zero))) fun xs =>
-      mkLambdaFVars #[xs] (mkApp (mkConst ``EnumCarrier) xs)
-    let pEnum ← mkCongrArg f pList
-    return some (mkApp2 (mkConst ``id [Level.zero]) (← mkEq A B) pEnum)
-  return none
-
-partial def proveCarrierTypeListEq? (adtIsos : Array UserAdtIsoEntry) (L₁ L₂ : Expr) : MetaM (Option Expr) := do
-  if ← isDefEq L₁ L₂ then
-    return some (← mkEqRefl L₁)
-  let W₁ ← whnfKeepCarrier L₁
-  let W₂ ← whnfKeepCarrier L₂
-  if W₁.isAppOfArity ``List.nil 1 && W₂.isAppOfArity ``List.nil 1 then
-    return some (mkApp2 (mkConst ``id [Level.zero]) (← mkEq L₁ L₂) (← mkEqRefl W₁))
-  if W₁.isAppOfArity ``List.cons 3 && W₂.isAppOfArity ``List.cons 3 then
-    let a₁ := W₁.getAppArgs; let a₂ := W₂.getAppArgs
-    let some pHead ← proveCarrierTypeEq? adtIsos a₁[1]! a₂[1]! | return none
-    let some pTail ← proveCarrierTypeListEq? adtIsos a₁[2]! a₂[2]! | return none
-    let ty0 := mkSort (Level.succ Level.zero)
-    let listTy0 := mkApp (mkConst ``List [Level.succ Level.zero]) ty0
-    let f1 ← withLocalDeclD `X ty0 fun X =>
-      mkLambdaFVars #[X] (mkApp3 (mkConst ``List.cons [Level.succ Level.zero]) ty0 X a₁[2]!)
-    let f2 ← withLocalDeclD `XS listTy0 fun XS =>
-      mkLambdaFVars #[XS] (mkApp3 (mkConst ``List.cons [Level.succ Level.zero]) ty0 a₂[1]! XS)
-    let pCons ← mkEqTrans (← mkCongrArg f1 pHead) (← mkCongrArg f2 pTail)
-    return some (mkApp2 (mkConst ``id [Level.zero]) (← mkEq L₁ L₂) pCons)
-  return none
-end
 
 /-- Configuration & local hypothesis state threaded through `normalizeCharonITree`. -/
 structure ShallowNormConfig where
@@ -881,7 +870,7 @@ partial def simplifyValueExpr (cfg : ShallowNormConfig) (e : Expr) : MetaM (Expr
     let (x', px) ← simplifyValueExpr cfg x
     let castF ← withLocalDeclD `z A fun z => mkLambdaFVars #[z] (mkApp4 (mkConst ``cast lvls) A B h z)
     let pCongr ← mkCongrArgFast castF px
-    if ← isDefEq A B then
+    if ← isDefEqKeepCarrier A B then
       let eqAA ← mkEq A A
       let h' := mkApp2 (mkConst ``id [Level.zero]) eqAA h
       let pCast := mkApp3 (mkConst ``cast_same lvls) A h' x'
@@ -890,9 +879,9 @@ partial def simplifyValueExpr (cfg : ShallowNormConfig) (e : Expr) : MetaM (Expr
     if xW.isAppOfArity ``cast 4 then
       let inArgs := xW.getAppArgs
       let A₀ := inArgs[0]!; let B₀ := inArgs[1]!; let h₀ := inArgs[2]!; let a₀ := inArgs[3]!
-      if ← isDefEq B₀ A then
+      if ← isDefEqKeepCarrier B₀ A then
         let h₀Typed := mkApp2 (mkConst ``id [Level.zero]) (← mkEq A₀ A) h₀
-        if ← isDefEq A₀ B then
+        if ← isDefEqKeepCarrier A₀ B then
           let hTyped := mkApp2 (mkConst ``id [Level.zero]) (← mkEq A A₀) h
           let pTransSame := mkAppN (mkConst ``cast_trans_same lvls) #[A₀, A, h₀Typed, hTyped, a₀]
           let p12 ← mkEqTransFast pCongr pTransSame
@@ -939,7 +928,7 @@ partial def simplifyValueExpr (cfg : ShallowNormConfig) (e : Expr) : MetaM (Expr
   if eW.isAppOfArity ``Eq.rec 6 then
     let lvls := eW.getAppFn.constLevels!
     let args := eW.getAppArgs
-    if ← isDefEq args[1]! args[4]! then
+    if ← isDefEqKeepCarrier args[1]! args[4]! then
       let h' := mkApp2 (mkConst ``id [Level.zero]) (mkApp3 (mkConst ``Eq [lvls[1]!]) args[0]! args[1]! args[1]!) args[5]!
       let pRec := mkAppN (mkConst ``eq_rec_same lvls) #[args[0]!, args[1]!, args[2]!, args[3]!, h']
       let (vClean, pV) ← simplifyValueExpr cfg args[3]!
@@ -1089,7 +1078,8 @@ partial def splitStuckUserAdt (cfg : ShallowNormConfig) (e : Expr)
     | throwError "normalizeCharonITree: unknown inductive {iso.adtConst}"
   let eTy ← inferType e
   let xTy ← inferType scrutExpr
-  let abst ← kabstract e scrutExpr
+  let abst0 := abstractExact e scrutExpr
+  let abst ← if abst0.hasLooseBVar 0 then pure abst0 else withOpaqueConsts cfg.extraOpaque (kabstract e scrutExpr)
   let kLam := Expr.lam `_scrut xTy abst .default
   let mut cleanBranches : Array Expr := #[]
   let mut proofBranches : Array Expr := #[]
@@ -1128,18 +1118,10 @@ partial def tryApplyLocalRewrites? (cfg : ShallowNormConfig) (e : Expr) :
     MetaM (Option (Expr × Expr)) := do
   if cfg.localRewrites.isEmpty then return none
   for (lhs, rhs, pf) in cfg.localRewrites do
-    let hasTargetFVar :=
-      match lhs.find? (·.isFVar) with
-      | some fv => e.containsFVar fv.fvarId!
-      | none => true
-    if hasTargetFVar then
-      let abst0 := abstractExact e lhs
-      let abst ← if abst0.hasLooseBVar 0 then pure abst0 else kabstract e lhs
-      if abst.hasLooseBVar 0 then
-        let fLam := Expr.lam `_rw (← inferType lhs) abst .default
-        let eNew := abst.instantiate1 rhs
-        let pStep ← mkCongrArgFast fLam pf
-        return some (eNew, pStep)
+    let abst := abstractExact e lhs
+    if abst.hasLooseBVar 0 then
+      let fLam := Expr.lam `_rw (← inferType lhs) abst .default
+      return some (abst.instantiate1 rhs, ← mkCongrArgFast fLam pf)
   return none
 
 /-- Proof-producing normalizer for an `ITree (termE ⊕ₑ Eff) R` expression `e`,
@@ -1168,7 +1150,7 @@ partial def normalizeCharonITree (cfg : ShallowNormConfig) (e : Expr) : MetaM (E
     let lvls := w.getAppFn.constLevels!
     let args := w.getAppArgs
     let A := args[0]!; let B := args[1]!; let h := args[2]!; let x := args[3]!
-    if ← isDefEq A B then
+    if ← isDefEqKeepCarrier A B then
       let eqAA ← mkEq A A
       let h' := mkApp2 (mkConst ``id [Level.zero]) eqAA h
       let pCast := mkApp3 (mkConst ``cast_same lvls) A h' x
@@ -1178,7 +1160,7 @@ partial def normalizeCharonITree (cfg : ShallowNormConfig) (e : Expr) : MetaM (E
     if xW.isAppOfArity ``cast 4 then
       let inArgs := xW.getAppArgs
       let A₀ := inArgs[0]!; let B₀ := inArgs[1]!; let h₀ := inArgs[2]!; let a₀ := inArgs[3]!
-      if (← isDefEq B₀ A) && (← isDefEq A₀ B) then
+      if (← isDefEqKeepCarrier B₀ A) && (← isDefEqKeepCarrier A₀ B) then
         let h₀Typed := mkApp2 (mkConst ``id [Level.zero]) (← mkEq A₀ A) h₀
         let hTyped := mkApp2 (mkConst ``id [Level.zero]) (← mkEq A A₀) h
         let pTrans := mkAppN (mkConst ``cast_trans_same lvls) #[A₀, A, h₀Typed, hTyped, a₀]
@@ -1187,7 +1169,7 @@ partial def normalizeCharonITree (cfg : ShallowNormConfig) (e : Expr) : MetaM (E
   if w.isAppOfArity ``Eq.rec 6 then
     let lvls := w.getAppFn.constLevels!
     let args := w.getAppArgs
-    if ← isDefEq args[1]! args[4]! then
+    if ← isDefEqKeepCarrier args[1]! args[4]! then
       let h' := mkApp2 (mkConst ``id [Level.zero]) (mkApp3 (mkConst ``Eq [lvls[1]!]) args[0]! args[1]! args[1]!) args[5]!
       let pRec := mkAppN (mkConst ``eq_rec_same lvls) #[args[0]!, args[1]!, args[2]!, args[3]!, h']
       let (vClean, pV) ← normalizeCharonITree cfg args[3]!
@@ -1279,7 +1261,7 @@ partial def normalizeCharonITree (cfg : ShallowNormConfig) (e : Expr) : MetaM (E
     if uW.isAppOfArity ``cast 4 then
       let cArgs := uW.getAppArgs
       let lvls := uW.getAppFn.constLevels!
-      if ← isDefEq cArgs[0]! cArgs[1]! then
+      if ← isDefEqKeepCarrier cArgs[0]! cArgs[1]! then
         let eqAA ← mkEq cArgs[0]! cArgs[0]!
         let h' := mkApp2 (mkConst ``id [Level.zero]) eqAA cArgs[2]!
         let pCast := mkApp3 (mkConst ``cast_same lvls) cArgs[0]! h' cArgs[3]!
@@ -1291,7 +1273,7 @@ partial def normalizeCharonITree (cfg : ShallowNormConfig) (e : Expr) : MetaM (E
       let inW ← shallowWhnf cfg.extraOpaque cArgs[3]!
       if inW.isAppOfArity ``cast 4 then
         let inArgs := inW.getAppArgs
-        if (← isDefEq inArgs[1]! cArgs[0]!) && (← isDefEq inArgs[0]! cArgs[1]!) then
+        if (← isDefEqKeepCarrier inArgs[1]! cArgs[0]!) && (← isDefEqKeepCarrier inArgs[0]! cArgs[1]!) then
           let h₀T := mkApp2 (mkConst ``id [Level.zero]) (← mkEq inArgs[0]! cArgs[0]!) inArgs[2]!
           let hT := mkApp2 (mkConst ``id [Level.zero]) (← mkEq cArgs[0]! inArgs[0]!) cArgs[2]!
           let pCast := mkAppN (mkConst ``cast_trans_same lvls) #[inArgs[0]!, cArgs[0]!, h₀T, hT, inArgs[3]!]
@@ -1421,7 +1403,7 @@ partial def normalizeCharonITree (cfg : ShallowNormConfig) (e : Expr) : MetaM (E
           let af := a.consumeMData.getAppFn
           Bool.or (af.isConstOf ``evalHiCarrier) (af.isConstOf ``evalHiCarrierCore)) then
         let rawT := uArgs[idx]!.consumeMData
-        let (cleanT, hRawEqClean) ← shallowCbv cfg.cbvOpaqueSet rawT
+        let (cleanT, hRawEqClean) ← reduceCarrierTypeExpr cfg.adtIsos rawT
         if cleanT != rawT then
           let preFn := mkAppN uFn (uArgs.extract 0 idx)
           let sort1 := mkSort (Level.succ Level.zero)
@@ -1469,7 +1451,7 @@ partial def normalizeCharonITree (cfg : ShallowNormConfig) (e : Expr) : MetaM (E
       return (← mkLambdaFVars #[x] kxClean, ← mkLambdaFVars #[x] pKx)
     let pBind ← mkAppOptM ``itree_bind_congr
       #[some eff, some α, some β, some uW, some uClean, some kRaw, some kClean, some pU, some pKFun]
-    if ← isDefEq α β then
+    if ← isDefEqKeepCarrier α β then
       if isIdentityPureCont kClean then
         let pId ← mkAppOptM ``bind_pure_right_eq #[some eff, some α, some uClean]
         -- Type-adjust `pBind` and `pId`:
@@ -2007,7 +1989,8 @@ partial def preSubstituteBackCalls (cfg : ShallowNormConfig) (eff ctxExpr envSym
           let vIn := readW.appArg!
           let pSpec := mkApp3 hBack mArg vIn (mkApp2 (mkConst ``id [Level.zero]) (← mkEq readE readW) pReadCbv)
           let some (_, _, rhsCall) := (← inferType pSpec).eq? | continue
-          let abst ← kabstract cur callSub
+          let abst0 := abstractExact cur callSub
+          let abst ← if abst0.hasLooseBVar 0 then pure abst0 else withOpaqueConsts cfg.extraOpaque (kabstract cur callSub)
           if abst.hasLooseBVar 0 then
             let fLam := Expr.lam `_bc (← inferType callSub) abst .default
             return some (abst.instantiate1 rhsCall, ← mkCongrArgFast fLam pSpec)

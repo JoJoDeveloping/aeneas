@@ -226,6 +226,12 @@ structure ValToSymBBridge (krate : Crate) (opaqueAdts : List TypeDeclId)
     ∀ ℓ₂ v₂ ty₂, .borrowMut ℓ₂ v₂ ∈ As.flatMap RegionAbs.entries →
     v₂.absBorrowMutPointeeTy? = some ty₂ → ty₂.hasBorrows = true →
     ℓ₁ ≠ ℓ₂ → env_exec.innerOrigin ℓ₁ ≠ env_exec.innerOrigin ℓ₂
+  hEndableFlatMut :
+    ∀ ℓ₀ v₀ ty₀, .borrowMut ℓ₀ v₀ ∈ As.flatMap RegionAbs.entries →
+      v₀.absBorrowMutPointeeTy? = some ty₀ →
+      ty₀.hasBorrows = false → Nonempty (ctx.carrier ty₀) →
+      (∃ H : HiTyRel T GF Eff pc, env.resolve? ty₀ = some H) ∧
+      ((∃ e_sl, ovsStripPatternsCore ty₀ = .slice e_sl) → isUnsizedTarget env ty₀ = true)
   slotResExt : SlotResMap ctx GF → SlotResMap ctx GF
   slotResExt_ne : ∀ (sr : SlotResMap ctx GF) (k : BackSlotKey),
     (∀ r, k ≠ .proj σ r) → slotResExt sr k = sr k
@@ -409,6 +415,117 @@ theorem plug_extract?_loanMut_of_not_in {w : SymVal}
   plug_extract?_target_of_not_in (fun C₀ hex => by
     rw [SymValCtx.extract?_eq_some_iff] at hex; have hc := plug_containsLoanMut_true (ℓ := ℓ) (ty := ty) C₀
     rw [← hex, hnoMut ℓ] at hc; cases hc) C₁ C₂ v₁ (Or.inr ⟨ℓ, ty, rfl⟩)
+theorem plug_containsSymB_true {σ : SymId} {τ : SymTy} :
+    ∀ C : SymValCtx, (C.plug (.symB σ τ)).containsSymB σ = true
+  | .hole => by simp [SymValCtx.plug, SymVal.containsSymB]
+  | .box C | .borrowMut _ C | .loanShr _ C => by
+    simpa [SymValCtx.plug, SymVal.containsSymB] using plug_containsSymB_true C
+  | .tuple _ C _ | .variant _ _ _ _ C _ | .array _ _ C _ | .slice _ _ C _ => by
+    simp only [SymValCtx.plug, SymVal.containsSymB, List.any_eq_true, List.mem_attach, _root_.true_and, Subtype.exists]
+    exact ⟨_, List.mem_append_right _ (.head _), plug_containsSymB_true C⟩
+theorem plug_extract?_symB_of_not_in {w : SymVal} {σ : SymId} {τ : SymTy}
+    (hno : w.containsSymB σ = false) :
+    ∀ (C₁ C₂ : SymValCtx) (v₁ : SymVal),
+      C₂.extract? (C₁.plug w) = some (.symB σ τ) →
+      ∃ C₀ : SymValCtx, C₀.extract? (C₁.plug v₁) = some (.symB σ τ) ∧
+        ∀ v_ll, symValCtxLLBC? C₀ v_ll = symValCtxLLBC? C₂ v_ll := by
+  intro C₁; induction C₁ with
+  | hole =>
+    intro C₂ _ hex
+    rw [SymValCtx.extract?_eq_some_iff, SymValCtx.plug_hole] at hex
+    have hc := plug_containsSymB_true (σ := σ) (τ := τ) C₂
+    rw [hex, hno] at hc; cases hc
+  | loanShr ℓ' C₁ ih =>
+    intro C₂ v₁ hex; cases C₂ with
+    | loanShr _ C₂' =>
+      rw [SymValCtx.extract?_eq_some_iff] at hex; simp only [SymValCtx.plug, SymVal.loanShr.injEq] at hex
+      obtain ⟨C₀, h0, hll⟩ := ih C₂' v₁ (SymValCtx.extract?_eq_some_iff.mpr hex.2)
+      exact ⟨.loanShr ℓ' C₀, by rw [SymValCtx.extract?_eq_some_iff] at h0 ⊢; simp [SymValCtx.plug, h0],
+        fun v_ll => by cases v_ll <;> simp [symValCtxLLBC?, hll]⟩
+    | _ => rw [SymValCtx.extract?_eq_some_iff] at hex; simp [SymValCtx.plug] at hex
+  | box C₁ ih =>
+    intro C₂ v₁ hex; cases C₂ with
+    | box C₂' =>
+      rw [SymValCtx.extract?_eq_some_iff] at hex; simp only [SymValCtx.plug, SymVal.box.injEq] at hex
+      obtain ⟨C₀, h0, hll⟩ := ih C₂' v₁ (SymValCtx.extract?_eq_some_iff.mpr hex)
+      exact ⟨.box C₀, by rw [SymValCtx.extract?_eq_some_iff] at h0 ⊢; simp [SymValCtx.plug, h0],
+        fun v_ll => by cases v_ll <;> simp [symValCtxLLBC?, hll]⟩
+    | _ => rw [SymValCtx.extract?_eq_some_iff] at hex; simp [SymValCtx.plug] at hex
+  | borrowMut ℓ' C₁ ih =>
+    intro C₂ v₁ hex; cases C₂ with
+    | borrowMut _ C₂' =>
+      rw [SymValCtx.extract?_eq_some_iff] at hex; simp only [SymValCtx.plug, SymVal.borrowMut.injEq] at hex
+      obtain ⟨C₀, h0, hll⟩ := ih C₂' v₁ (SymValCtx.extract?_eq_some_iff.mpr hex.2)
+      exact ⟨.borrowMut ℓ' C₀, by rw [SymValCtx.extract?_eq_some_iff] at h0 ⊢; simp [SymValCtx.plug, h0],
+        fun v_ll => by cases v_ll <;> simp [symValCtxLLBC?, hll]⟩
+    | _ => rw [SymValCtx.extract?_eq_some_iff] at hex; simp [SymValCtx.plug] at hex
+  | tuple pre₁ C₁ post₁ ih =>
+    intro C₂ v₁ hex; cases C₂ with
+    | tuple pre₂ C₂' post₂ =>
+      rw [SymValCtx.extract?_eq_some_iff] at hex; simp only [SymValCtx.plug, SymVal.tuple.injEq] at hex
+      rcases Nat.lt_trichotomy pre₁.length pre₂.length with hlt | heq | hgt
+      · obtain ⟨post₂', hpr₂, hpo, _⟩ := list_append_cons_eq_split hex.symm hlt
+        exact ⟨.tuple (pre₁ ++ C₁.plug v₁ :: post₂') C₂' post₂,
+          by rw [SymValCtx.extract?_eq_some_iff]; simp [SymValCtx.plug, hpo, List.append_assoc],
+          fun v_ll => by cases v_ll <;> simp [symValCtxLLBC?, hpr₂]⟩
+      · obtain ⟨C₀, h0, hll⟩ := ih C₂' v₁ (SymValCtx.extract?_eq_some_iff.mpr (List.cons.inj (List.append_inj hex heq).2).1)
+        exact ⟨.tuple pre₁ C₀ post₁, by rw [SymValCtx.extract?_eq_some_iff] at h0 ⊢; simp [SymValCtx.plug, h0],
+          fun v_ll => by cases v_ll with | tuple vs => simp only [symValCtxLLBC?, heq]; cases vs[pre₂.length]? <;> simp [hll] | _ => rfl⟩
+      · obtain ⟨post₁', _, _, hfn⟩ := list_append_cons_eq_split hex hgt
+        exact ⟨.tuple pre₂ C₂' (post₁' ++ C₁.plug v₁ :: post₁),
+          by rw [SymValCtx.extract?_eq_some_iff]; simp only [SymValCtx.plug]; rw [hfn (C₁.plug v₁)], fun _ => rfl⟩
+    | _ => rw [SymValCtx.extract?_eq_some_iff] at hex; simp [SymValCtx.plug] at hex
+  | variant tyId vid disc pre₁ C₁ post₁ ih =>
+    intro C₂ v₁ hex; cases C₂ with
+    | variant _ _ _ pre₂ C₂' post₂ =>
+      rw [SymValCtx.extract?_eq_some_iff] at hex; simp only [SymValCtx.plug, SymVal.variant.injEq] at hex; rcases hex with ⟨rfl, rfl, rfl, hexL⟩
+      rcases Nat.lt_trichotomy pre₁.length pre₂.length with hlt | heq | hgt
+      · obtain ⟨post₂', hpr₂, hpo, _⟩ := list_append_cons_eq_split hexL.symm hlt
+        exact ⟨.variant tyId vid disc (pre₁ ++ C₁.plug v₁ :: post₂') C₂' post₂,
+          by rw [SymValCtx.extract?_eq_some_iff]; simp [SymValCtx.plug, hpo, List.append_assoc],
+          fun v_ll => by cases v_ll <;> simp [symValCtxLLBC?, hpr₂]⟩
+      · obtain ⟨C₀, h0, hll⟩ := ih C₂' v₁ (SymValCtx.extract?_eq_some_iff.mpr (List.cons.inj (List.append_inj hexL heq).2).1)
+        exact ⟨.variant tyId vid disc pre₁ C₀ post₁, by rw [SymValCtx.extract?_eq_some_iff] at h0 ⊢; simp [SymValCtx.plug, h0],
+          fun v_ll => by
+            cases v_ll with
+            | variant d' vs => simp only [symValCtxLLBC?, heq]; split; { cases vs[pre₂.length]? <;> simp [hll] }; rfl
+            | _ => rfl⟩
+      · obtain ⟨post₁', _, _, hfn⟩ := list_append_cons_eq_split hexL hgt
+        exact ⟨.variant tyId vid disc pre₂ C₂' (post₁' ++ C₁.plug v₁ :: post₁),
+          by rw [SymValCtx.extract?_eq_some_iff]; simp only [SymValCtx.plug]; rw [hfn (C₁.plug v₁)], fun _ => rfl⟩
+    | _ => rw [SymValCtx.extract?_eq_some_iff] at hex; simp [SymValCtx.plug] at hex
+  | array et pre₁ C₁ post₁ ih =>
+    intro C₂ v₁ hex; cases C₂ with
+    | array _ pre₂ C₂' post₂ =>
+      rw [SymValCtx.extract?_eq_some_iff] at hex; simp only [SymValCtx.plug, SymVal.array.injEq] at hex; rcases hex with ⟨rfl, hexL⟩
+      rcases Nat.lt_trichotomy pre₁.length pre₂.length with hlt | heq | hgt
+      · obtain ⟨post₂', hpr₂, hpo, _⟩ := list_append_cons_eq_split hexL.symm hlt
+        exact ⟨.array et (pre₁ ++ C₁.plug v₁ :: post₂') C₂' post₂,
+          by rw [SymValCtx.extract?_eq_some_iff]; simp [SymValCtx.plug, hpo, List.append_assoc],
+          fun v_ll => by cases v_ll <;> simp [symValCtxLLBC?, hpr₂]⟩
+      · obtain ⟨C₀, h0, hll⟩ := ih C₂' v₁ (SymValCtx.extract?_eq_some_iff.mpr (List.cons.inj (List.append_inj hexL heq).2).1)
+        exact ⟨.array et pre₁ C₀ post₁, by rw [SymValCtx.extract?_eq_some_iff] at h0 ⊢; simp [SymValCtx.plug, h0],
+          fun v_ll => by cases v_ll with | array vs => simp only [symValCtxLLBC?, heq]; cases vs[pre₂.length]? <;> simp [hll] | _ => rfl⟩
+      · obtain ⟨post₁', _, _, hfn⟩ := list_append_cons_eq_split hexL hgt
+        exact ⟨.array et pre₂ C₂' (post₁' ++ C₁.plug v₁ :: post₁),
+          by rw [SymValCtx.extract?_eq_some_iff]; simp only [SymValCtx.plug]; rw [hfn (C₁.plug v₁)], fun _ => rfl⟩
+    | _ => rw [SymValCtx.extract?_eq_some_iff] at hex; simp [SymValCtx.plug] at hex
+  | slice et pre₁ C₁ post₁ ih =>
+    intro C₂ v₁ hex; cases C₂ with
+    | slice _ pre₂ C₂' post₂ =>
+      rw [SymValCtx.extract?_eq_some_iff] at hex; simp only [SymValCtx.plug, SymVal.slice.injEq] at hex; rcases hex with ⟨rfl, hexL⟩
+      rcases Nat.lt_trichotomy pre₁.length pre₂.length with hlt | heq | hgt
+      · obtain ⟨post₂', hpr₂, hpo, _⟩ := list_append_cons_eq_split hexL.symm hlt
+        exact ⟨.slice et (pre₁ ++ C₁.plug v₁ :: post₂') C₂' post₂,
+          by rw [SymValCtx.extract?_eq_some_iff]; simp [SymValCtx.plug, hpo, List.append_assoc],
+          fun v_ll => by cases v_ll <;> simp [symValCtxLLBC?, hpr₂]⟩
+      · obtain ⟨C₀, h0, hll⟩ := ih C₂' v₁ (SymValCtx.extract?_eq_some_iff.mpr (List.cons.inj (List.append_inj hexL heq).2).1)
+        exact ⟨.slice et pre₁ C₀ post₁, by rw [SymValCtx.extract?_eq_some_iff] at h0 ⊢; simp [SymValCtx.plug, h0],
+          fun v_ll => by cases v_ll with | slice vs => simp only [symValCtxLLBC?, heq]; cases vs[pre₂.length]? <;> simp [hll] | _ => rfl⟩
+      · obtain ⟨post₁', _, _, hfn⟩ := list_append_cons_eq_split hexL hgt
+        exact ⟨.slice et pre₂ C₂' (post₁' ++ C₁.plug v₁ :: post₁),
+          by rw [SymValCtx.extract?_eq_some_iff]; simp only [SymValCtx.plug]; rw [hfn (C₁.plug v₁)], fun _ => rfl⟩
+    | _ => rw [SymValCtx.extract?_eq_some_iff] at hex; simp [SymValCtx.plug] at hex
 theorem write?_hole_sym_rev {Ω Ω' : SymState} {h : SymHole} {v_old w : SymVal}
     (hread : h.read? Ω = some v_old) (hwrite : h.write? Ω w = some Ω')
     (P : SymVal → Prop) (hplug : ∀ C : SymValCtx, P (C.plug w) → P w ∨ P (C.plug v_old)) :
@@ -2358,6 +2475,62 @@ theorem charonWireCoherent_pushAbsList_of_sw
       rcases Prod.mk.inj hEq with ⟨ho', hEq2⟩; rcases Prod.mk.inj hEq2 with ⟨rfl, rfl⟩
       exact hex_t τ' ((hinj_sw ho') ▸ hm₀)
 /-! ### Phase-2 20-Conjunct `CharonStateInterpBody` Assembler for `pushAbsList` -/
+theorem opaqueSymBBagCoherent_of_write_disj
+    {sc : CharonStateCtx T GF Eff pc krate fd}
+    {Ω Ω' : SymState} {h : SymHole} {v_old w : SymVal}
+    {llbcLoc : LocalId → LLBCVal} {llbcAnon : LLBC.Unnamed → LLBCVal}
+    {bag : List (OpaqueSymBEntry T sc.ctx GF)}
+    (hread : h.read? Ω = some v_old) (hwrite : h.write? Ω w = some Ω')
+    (hdisj_old : ∀ e ∈ bag, v_old.containsSymB e.σ = false)
+    (hdisj_new : ∀ e ∈ bag, w.containsSymB e.σ = false)
+    (hcoh : OpaqueSymBBagCoherent sc Ω llbcLoc llbcAnon bag) :
+    OpaqueSymBBagCoherent sc Ω' llbcLoc llbcAnon bag := by
+  refine ⟨hcoh.1, fun e he => ?_⟩
+  obtain ⟨hid, ⟨h₀, hr₀⟩, hu⟩ := hcoh.2 e he
+  have htr_fwd : ∀ (h₁ : SymHole) (τ' : SymTy), h₁.read? Ω = some (.symB e.σ τ') →
+      ∃ h₂ : SymHole, h₂.read? Ω' = some (.symB e.σ τ') := fun h₁ τ' hr₁ => by
+    rcases cntWrite?_root_replace hread hwrite with ⟨x₀, v_root, _, hx₀, hr_eq, hΩ'⟩ | ⟨u₀, v_root, _, hu₀, hr_eq, hΩ'⟩ <;> subst hΩ'
+    · cases h₁ with
+      | anonHole u C => exact ⟨.anonHole u C, hr₁⟩
+      | localHole y C =>
+        by_cases hyx : y = x₀
+        · subst hyx; simp only [SymHole.read?, hx₀, hr_eq] at hr₁
+          obtain ⟨C', h0, _⟩ := plug_extract?_symB_of_not_in (hdisj_old e he) h.ctx C w hr₁
+          exact ⟨.localHole y C', by simpa [SymHole.read?, SymState.getLocal?_setLocal_self] using h0⟩
+        · exact ⟨.localHole y C, by simpa [SymHole.read?, SymState.getLocal?_setLocal_ne _ _ (Ne.symm hyx)] using hr₁⟩
+    · cases h₁ with
+      | localHole y C => exact ⟨.localHole y C, hr₁⟩
+      | anonHole u C =>
+        by_cases huu : u = u₀
+        · subst huu; simp only [SymHole.read?, hu₀, hr_eq] at hr₁
+          obtain ⟨C', h0, _⟩ := plug_extract?_symB_of_not_in (hdisj_old e he) h.ctx C w hr₁
+          exact ⟨.anonHole u C', by simpa [SymHole.read?, SymState.getAnon?_setAnon_self] using h0⟩
+        · exact ⟨.anonHole u C, by simpa [SymHole.read?, SymState.getAnon?_setAnon_ne _ _ (Ne.symm huu)] using hr₁⟩
+  have htr_bwd : ∀ (h₂ : SymHole) (τ' : SymTy), h₂.read? Ω' = some (.symB e.σ τ') →
+      ∃ h₁ : SymHole, h₁.read? Ω = some (.symB e.σ τ') ∧
+        holeLLBCVal? llbcLoc llbcAnon h₂ = holeLLBCVal? llbcLoc llbcAnon h₁ := fun h₂ τ' hr₂ => by
+    rcases cntWrite?_root_replace hread hwrite with ⟨x₀, v_root, _, hx₀, hr_eq, hΩ'⟩ | ⟨u₀, v_root, _, hu₀, hr_eq, hΩ'⟩ <;> subst hΩ'
+    · cases h₂ with
+      | anonHole u C => exact ⟨.anonHole u C, hr₂, rfl⟩
+      | localHole y C =>
+        by_cases hyx : y = x₀
+        · subst hyx; simp only [SymHole.read?, SymState.getLocal?_setLocal_self] at hr₂
+          obtain ⟨C', h0, hll⟩ := plug_extract?_symB_of_not_in (hdisj_new e he) h.ctx C v_old hr₂
+          exact ⟨.localHole y C', by simpa [SymHole.read?, hx₀, hr_eq] using h0, (hll (llbcLoc y)).symm⟩
+        · exact ⟨.localHole y C, by simpa [SymHole.read?, SymState.getLocal?_setLocal_ne _ _ (Ne.symm hyx)] using hr₂, rfl⟩
+    · cases h₂ with
+      | localHole y C => exact ⟨.localHole y C, hr₂, rfl⟩
+      | anonHole u C =>
+        by_cases huu : u = u₀
+        · subst huu; simp only [SymHole.read?, SymState.getAnon?_setAnon_self] at hr₂
+          obtain ⟨C', h0, hll⟩ := plug_extract?_symB_of_not_in (hdisj_new e he) h.ctx C v_old hr₂
+          exact ⟨.anonHole u C', by simpa [SymHole.read?, hu₀, hr_eq] using h0, (hll (llbcAnon u)).symm⟩
+        · exact ⟨.anonHole u C, by simpa [SymHole.read?, SymState.getAnon?_setAnon_ne _ _ (Ne.symm huu)] using hr₂, rfl⟩
+  refine ⟨hid, htr_fwd h₀ _ hr₀, fun h₂ τ' hr₂ => ?_⟩
+  obtain ⟨h₁, hr₁, hll_eq⟩ := htr_bwd h₂ τ' hr₂
+  obtain ⟨hτ, hll₁⟩ := hu h₁ τ' hr₁
+  exact ⟨hτ, hll_eq.trans hll₁⟩
+
 /-- Phase-2 20-conjunct `CharonStateInterpBody` assembler for `Ω₁.pushAbsList As`. -/
 theorem CharonStateInterpBody_pushAbsList_p2
     (sc : CharonStateCtx T GF Eff pc krate fd) (γt : LLBCThreadId) (γf : GName) (fr : StackFrame (BasicMem T))
@@ -2396,7 +2569,12 @@ theorem CharonStateInterpBody_pushAbsList_p2
       CallShrWandsBag.symBFreeCoherent Γ_symB' Γ_symB_free' callShrBag' ∧
       CallShrWandsBag.fAbsFreeCoherent (Ω₁.pushAbsList As) F_abs' F_abs_free' callShrBag' ∧
       extPin (Ω₁.pushAbsList As) wit.L wit.S slotRes' wit.U wit.edges ectx' F_abs' shrReqs' wit.extShrRetired)
-    (slotResWit' : Option (CharonSlotResWit sc.env sc.ctx sc.bridge wit.L γt slotRes') := none) :
+    (slotResWit' : Option (CharonSlotResWit sc.env sc.ctx sc.bridge wit.L γt slotRes'))
+    (hp6' : slotResWit'.isSome = true ∧
+      (∀ e ∈ ledger'.entries, SymTyAppCompat sc.env e.τ_snap (TyApp.ofPoly sc.env.hκ.toInstCtx e.polyTy)) ∧
+      AbsShrSidecarStateAligned (Ω₁.pushAbsList As) wit.L Γ' Γ_symB' wit.S absShrSide' ∧
+      CharonEndableFlatMutResolvable sc (Ω₁.pushAbsList As) ∧
+      OpaqueSymBBagCoherent sc (Ω₁.pushAbsList As) llbcLoc' llbcAnon' wit.opaqueSymBBag) :
     let Ω' := Ω₁.pushAbsList As
     iprop(sc.sglob.inv ∗
       OwnLocalSlots sc.env wit.L Γ' Γ_symB' wit.S γt γf fr sc.localTy? sc.localPty? sc.argCount F_loc' sc.dropRoot? llbcLoc' Ω' ∗
@@ -2410,7 +2588,7 @@ theorem CharonStateInterpBody_pushAbsList_p2
       ledger'.inv ∗ absLedger'.inv ∗ statRes'.inv ∗ dynStatRes'.inv ∗
       ComplSymsTokBag sc.env.krate wit.L Γ_symB' wit.S γt complSyms' ∗
       LoanPlaceBounds T wit.loanTy? ∗
-      CharonExtRetInv callShrBag'.relays wit.extShrRetired ectx') ⊢@{IProp GF}
+      CharonExtRetInv callShrBag'.relays wit.extShrRetired ectx' wit.opaqueSymBBag) ⊢@{IProp GF}
       ∃ wit' : CharonStateWit sc γt Ω' env',
         CharonStateInterpBody sc γt γf fr Ω' env' wit' extPin := by
   intro Ω'
@@ -2426,12 +2604,16 @@ theorem CharonStateInterpBody_pushAbsList_p2
       placePin := placePin', slotResWit := slotResWit'
       Γ_symB_free := Γ_symB_free', F_abs_free := F_abs_free', callShrBag := callShrBag'
       callShrBagRetPinned := hbag_pin, callShrBagParkedPinned := hbag_park, callShrSubpinsPinned := hbag_subpin
-      extShrLoans := wit.extShrLoans, extShrLoansSub := wit.extShrLoansSub }
+      extShrLoans := wit.extShrLoans, extShrLoansSub := wit.extShrLoansSub
+      opaqueSymBBag := wit.opaqueSymBBag }
+  have hp6_wit : CharonPass6Coh sc γt Ω' env' wit' := ⟨hp6'.1, hp6'.2.1, hp6'.2.2.1, hp6'.2.2.2.1, hp6'.2.2.2.2⟩
   iexists wit'; unfold CharonStateInterpBody
   isplitr; · ipureintro; exact hwf'
   isplitr; · ipureintro; exact hEnvCoh'
   isplitr; · ipureintro; exact hinj'
-  isplitr; · ipureintro; exact hExtra'
+  isplitr; · ipureintro; exact ⟨hExtra'.1, hExtra'.2.1, hExtra'.2.2.1, hExtra'.2.2.2.1, hExtra'.2.2.2.2.1,
+    hExtra'.2.2.2.2.2.1, hExtra'.2.2.2.2.2.2.1, hExtra'.2.2.2.2.2.2.2.1, hExtra'.2.2.2.2.2.2.2.2.1,
+    hp6_wit, hExtra'.2.2.2.2.2.2.2.2.2⟩
   iframe Hsglob Hloc Han Hpoly HanonMut Hbdp Hdag Hshr Hbag Hled Habs Hstat Hdyn Hcomp Hlb Hret
 /-- `OwnAbsDagEntry` depends on `fs` only through `A.entries.length = fs.length`. -/
 theorem OwnAbsDagEntry_congr_fs_len
@@ -3139,9 +3321,15 @@ theorem localAndAbsShrLedger_migrate_toAbs_p2
       (((Ω'.abs.flatMap fun B => wit.shrReqs B.id).map Prod.fst).Nodup) ∧
       (∀ B ∈ Ω'.abs, ∀ p ∈ wit.shrReqs B.id, ∃ snap, .loanShr p.1 snap ∈ B.entries) ∧
       (∀ bid, Ω'.AbsIdFresh bid → wit.shrReqs bid = []) ∧
-      (∀ e' ∈ ledger'.entries, e'.q_ret.isSome = true ∧ e'.snap ∈ wit.ledger.entries.map (·.snap)) ∧
+      (∀ e' ∈ ledger'.entries, e'.q_ret.isSome = true ∧ e'.snap ∈ wit.ledger.entries.map (·.snap) ∧
+        ∃ e ∈ wit.ledger.entries, e'.τ_snap = e.τ_snap ∧ e'.polyTy = e.polyTy) ∧
       localShrSide'.Covers ledger' addrPins? ∧
-      absShrSide'.Covers (absLedger'.entries.map fun e => (e.aid, e.ℓ_root, e.ℓ_phys, e.pin)) addrPins? := by
+      absShrSide'.Covers (absLedger'.entries.map fun e => (e.aid, e.ℓ_root, e.ℓ_phys, e.pin)) addrPins? ∧
+      (∀ s ∈ absShrSide'.entries,
+        (s ∈ wit.absShrSide.entries ∧ ∀ A ∈ As, ∀ sn, .loanShr s.ℓ_root sn ∉ A.entries) ∨
+        (∃ e ∈ wit.ledger.entries, v.containsLoanShr e.ℓ_root = true ∧
+          s.ℓ_root = e.ℓ_root ∧ s.snap = e.snap ∧ s.pin = e.pin ∧
+          s.L₀ = wit.L ∧ s.Γ₀ = wit.Γ ∧ s.Γ_symB₀ = wit.Γ_symB ∧ s.S₀ = wit.S)) := by
   intro Ω'
   have hΩ'_abs : Ω'.abs = Ω.abs ++ As := by simp [Ω', SymState.pushAbsList, habs_m]
   have hnd_filt : ∀ {α : Type _} (f : α → LLBC.Loan) (p : α → Bool) (xs : List α),
@@ -3423,11 +3611,31 @@ theorem localAndAbsShrLedger_migrate_toAbs_p2
   have hmem_reqs : ∀ B ∈ Ω'.abs, ∀ p ∈ wit.shrReqs B.id, ∃ snap, .loanShr p.1 snap ∈ B.entries :=
     fun B _ p hp => by rw [wit.shrReqsNil B.id] at hp; cases hp
   refine ⟨ledger', absLedger', localShrSide', absShrSide',
-    hled_trans, hnd_reqs, hmem_reqs, fun bid _ => wit.shrReqsNil bid, fun e' he' => ?_, hlocSide', habsSide'⟩
-  simp only [ledger', keptEntries, List.mem_map, List.mem_attach, _root_.true_and, Subtype.exists] at he'
-  rcases he' with ⟨e, he, rfl⟩
-  have hm_e := (List.mem_filter.mp he).1
-  exact ⟨hqret e hm_e, List.mem_map_of_mem hm_e⟩
+    hled_trans, hnd_reqs, hmem_reqs, fun bid _ => wit.shrReqsNil bid, fun e' he' => ?_, hlocSide', habsSide', fun s hs => ?_⟩
+  · simp only [ledger', keptEntries, List.mem_map, List.mem_attach, _root_.true_and, Subtype.exists] at he'
+    rcases he' with ⟨e, he, rfl⟩
+    have hm_e := (List.mem_filter.mp he).1
+    exact ⟨hqret e hm_e, List.mem_map_of_mem hm_e, e, hm_e, rfl, rfl⟩
+  · rcases List.mem_append.mp hs with hm | hk
+    · simp only [movedSideEntries, List.mem_map, List.mem_attach, _root_.true_and, Subtype.exists] at hm
+      rcases hm with ⟨e, he, rfl⟩
+      have hm_e : e ∈ wit.ledger.entries := (List.mem_filter.mp (List.mem_filter.mp he).1).1
+      have hcv : v.containsLoanShr e.ℓ_root = true := (List.mem_filter.mp (List.mem_filter.mp he).1).2
+      exact Or.inr ⟨e, hm_e, hcv, rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩
+    · obtain ⟨hs_old, hnot_mov⟩ := List.mem_filter.mp hk
+      refine Or.inl ⟨hs_old, fun A hA sn hmA => ?_⟩
+      have hcv : v.containsLoanShr s.ℓ_root = true := (mem_shrLoansInVal_iff s.ℓ_root v).mp (List.count_pos_iff.mp (by
+        rw [← (ToAbs.counts htoAbs).2.2.1 s.ℓ_root]
+        exact List.count_pos_iff.mpr (List.mem_flatMap.mpr ⟨A, hA, List.mem_flatMap.mpr ⟨_, hmA, (mem_shrLoansInAbsEntry_iff s.ℓ_root _).mpr (by simp [AbsProjEntry.containsLoanShr])⟩⟩)))
+      obtain ⟨e, he, hroot⟩ := wit.ledger.covers s.ℓ_root (hshr_in_v s.ℓ_root hcv)
+      have he_mov : e ∈ movedAbsList := List.mem_filter.mpr ⟨List.mem_filter.mpr ⟨he, hroot ▸ hcv⟩,
+        List.any_eq_true.mpr ⟨A, hA, List.any_eq_true.mpr ⟨.loanShr s.ℓ_root sn, hmA, by simp [hroot]⟩⟩⟩
+      have hs_root_in : s.ℓ_root ∈ movedSideEntries.map AbsShrSidecarEntry.ℓ_root := by
+        rw [hmside_map]; exact hroot ▸ List.mem_map_of_mem he_mov
+      obtain ⟨sm, hsm, hsm_eq⟩ := List.mem_map.mp hs_root_in
+      have hany : (movedSideEntries.any fun sm => sm.ℓ_root == s.ℓ_root) = true :=
+        List.any_eq_true.mpr ⟨sm, hsm, beq_iff_eq.mpr hsm_eq⟩
+      simp [hany] at hnot_mov
 end SharedLoanToAbsMigration
 /-! ## Section 5: Silent Kernel Sanity Canaries -/
 section CoreSanityCanaries

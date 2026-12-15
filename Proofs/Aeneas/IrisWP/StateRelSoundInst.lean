@@ -765,6 +765,8 @@ theorem valToSym_lupd1_of_ext
     (hwrite : h.write? Ω (.sym σ ty) = some Ω')
     (hval : ∀ env a, valOf env = some a ↔ EvalSymVal krate sc.opaqueAdts sc.ctx sc.sglobSig Ω env.vals v ty a)
     (hpbr : ∀ wit : CharonStateWit sc γt Ω env_exec,
+      StateWF krate sc.opaqueAdts sc.ext Ω →
+      SymEnvCoherence sc.opaqueAdts sc.env sc.ctx sc.bridge sc.sglob sc.sglobSig Ω wit.Γ wit.Γ_symB wit.S wit.L env_exec wit.vals_symB wit.extShrLoans →
       (∀ σ₀ e₀, wit.Γ_symB.get? σ₀ = some e₀ → e₀.valSym.containsSym σ = false) →
       PlainValBridge krate sc.opaqueAdts sc.env sc.ctx sc.bridge sc.sglobSig Ω wit.Γ wit.Γ_symB wit.L wit.S γt env_exec h v σ ty)
     (hsub_ty : ∀ wit : CharonStateWit sc γt Ω env_exec, ValToSymHoleTyped sc Ω wit h ty)

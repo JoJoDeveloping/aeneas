@@ -74,7 +74,7 @@ theorem TyApp.evalAliasDepthLe_ref_immutable (bundle : PolyBundle) (nst : Bool) 
 
 theorem TyApp.evalAliasDepthLe_rawPtr (bundle : PolyBundle) (nst : Bool) (id : PolyTyId)
     (tyApps : List TyApp) (cArgs : List Int) (trArgs : List (TraitArg TyApp))
-    (k : Nat) (adtC : Nat → Option Bool) (sf : Nat) {mutbl : Mutability} {pointee : PolyTyId}
+    (k : Nat) (adtC : Nat → Option Bool) (sf : Nat) {mutbl : Specr.Mutability} {pointee : PolyTyId}
     (hpty : getPolyTy? bundle id = .ok (.RawPtr mutbl pointee)) :
     TyApp.evalAliasDepthLe bundle (TyApp.polyWith nst id tyApps cArgs trArgs) k adtC sf = true := by
   rw [TyApp.evalAliasDepthLe_polyWith]; unfold TyApp.evalAliasDepthLe; rw [hpty]

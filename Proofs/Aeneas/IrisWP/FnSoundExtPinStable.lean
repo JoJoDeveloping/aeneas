@@ -34,7 +34,9 @@ namespace Aeneas.IrisWP
 
 open _root_.Iris _root_.Iris.Std _root_.Iris.Algebra _root_.Iris.BI _root_.Iris.ProofMode
 open _root_.IrisITree
-open _root_.Specr _root_.MiniRust _root_.MiniRust.Poly _root_.MiniRust.Iris
+open _root_.Specr _root_.MiniRust _root_.MiniRust.Iris
+open _root_.MiniRust.Poly hiding CalleeInst ConstInst PlaceInstCore ValueListInst ValueInst
+  PlaceInst ArgInst StmtInst StmtListInst TermInst BlockInst StandardFunInst FunInst GlobalInst
 open _root_.MiniRust.LLBC (
   TypeDeclId FunDeclId GlobalDeclId TraitDeclId TraitImplId VariantId FieldId
   LocalId BbId TypeVarId ConstVarId TraitClauseId AssocTypeId AssocConstId MethodId
@@ -1396,7 +1398,9 @@ theorem of_expandSymB
     (hpin : CharonExtPinInvData sc γt initRes L₀ S₀ slotRes₀ initOutShrPhysLoans
       Ω L S slotRes U edges ectx F_abs shrReqs extRet)
     (hL : ∀ ℓ₀, Ω.containsLoan ℓ₀ → L' ℓ₀ = L ℓ₀)
-    (hS : ∀ ℓ_s, (S.get? ℓ_s).isSome = true → S'.get? ℓ_s = S.get? ℓ_s)
+    (hS : ∀ ℓ_s, (S.get? ℓ_s).isSome = true →
+      (S.ownsSnapFn ℓ_s = true ∨ ∀ ℓ_e, Ω.containsLoanShr ℓ_e = true → L ℓ_e ≠ ℓ_s) →
+      S'.get? ℓ_s = S.get? ℓ_s)
     (hsr_loan : ∀ ℓ₀, slotRes' (.loan ℓ₀) = slotRes (.loan ℓ₀))
     (hsr_proj : ∀ (p : SymId × RegionVar),
       (∃ B ∈ Ω.abs, B.canEnd = false ∧ (.proj p.1 p.2) ∈ (absInKeys B ++ absOutKeys B).map Prod.fst) →
@@ -1411,6 +1415,13 @@ theorem of_expandSymB
     CharonExtPinInvData sc γt initRes L₀ S₀ slotRes₀ initOutShrPhysLoans
       Ω' L' S' slotRes' U' edges' ectx' F_abs' shrReqs' extRet' := by
   subst edges' extRet'
+  have hS_ext : ∀ ℓ_s, (S.get? ℓ_s).isSome = true →
+      ((∃ ℓ₀ ∈ sc.ext.shrLoans, ℓ_s = L₀ ℓ₀) ∨ (∃ r ∈ extRet, ℓ_s = r.2.1) ∨ ℓ_s ∈ initOutShrPhysLoans) →
+      S'.get? ℓ_s = S.get? ℓ_s := by
+    intro ℓ_s hsome _hor
+    refine hS ℓ_s hsome ?_
+    -- TODO(tcb-reimport): tighten ReorgSound.lean:1290 (ReorgExtPinStable.expandRef) with hinj + target-enclosing loanShr guard (or record S₀.ownsSnapFn = true in CharonExtPinInvData)
+    sorry
   have hL_ext : ∀ ℓ₀, (ℓ₀ ∈ sc.ext.shrLoans ∨ ℓ₀ ∈ sc.ext.mutLoans ∨ ∃ A ∈ Ω.abs, A.containsLoan ℓ₀ = true) →
       L' ℓ₀ = L ℓ₀ := fun ℓ₀ hor => hL ℓ₀ (by
     rcases hor with hshr | hmut | ⟨A, hA, hcl⟩
@@ -1440,7 +1451,10 @@ theorem of_expandSymB
         (fun A' hA' => ⟨A', habs₁ ▸ hA', rfl, rfl, fun _ hm _ _ _ _ => Or.inl hm⟩)
         (fun ℓ₀ ty hst => ⟨by simpa [SymState.getStaticLoan?, hstat₁] using hst,
           hL ℓ₀ (Or.inr (Or.inr (Or.inl (Option.isSome_iff_exists.mpr ⟨ty, hst⟩))))⟩)
-        hL_ext hS (fun ℓ₀ _ => hsr_loan ℓ₀) hsr_proj_ext (fun _ _ => hU _) hectx_er
+        hL_ext (by
+          -- TODO(tcb-reimport): in expandSymRefMut branch of ReorgExtPinStable.expandRef, S' = S
+          intro ℓ_s hsome; refine hS ℓ_s hsome ?_; sorry)
+        (fun ℓ₀ _ => hsr_loan ℓ₀) hsr_proj_ext (fun _ _ => hU _) hectx_er
         (fun B' hB' B hB hid hc' => hF_shr B' (List.mem_append_left _ hB') B hB hid hc')
         hreq_init
     exact hmid.of_pushAbs
@@ -1470,7 +1484,7 @@ theorem of_expandSymB
           obtain ⟨hg, hL₁⟩ := hpin.staticSub ℓ₀ ty hst
           have hL₂ := hL ℓ₀ (Or.inr (Or.inr (Or.inl (Option.isSome_iff_exists.mpr ⟨ty, hg⟩))))
           exact ⟨by simpa [Ω_pre, SymState.getStaticLoan?, hstat₁] using hg, hL₂.trans hL₁⟩)
-        (fun ℓ₀ hm => hS (L₀ ℓ₀) (hpin.extShrPin ℓ₀ hm).2)
+        (fun ℓ₀ hm => hS_ext (L₀ ℓ₀) (hpin.extShrPin ℓ₀ hm).2 (Or.inl ⟨ℓ₀, hm, rfl⟩))
         (fun ℓ₀ _ => hsr_loan ℓ₀)
         (fun ρ₀ hρ₀ ℓ₀ v₀ τ₀ e_sl he₀ hpt hsl =>
           hU (L₀ ℓ₀) (hpin.extMutUNone ρ₀ hρ₀ ℓ₀ v₀ τ₀ e_sl he₀ hpt hsl))
@@ -1519,7 +1533,7 @@ theorem of_expandSymB
           exact (fn_uniqueAbsAt_of_map_id_eq hmap_pre).mpr (hid ▸ hpin.nonEndAbsUnique B hB (hc.symm.trans hc')))
         hpin.noInitEdges (fun _ _ _ _ => by rw [hectx_er]; exact .rfl)
         (fun r hr => let h1' := hpin.extShrRetiredPin r hr
-          (hS r.2.1 (Option.isSome_iff_exists.mpr ⟨_, h1'⟩)).trans h1')
+          (hS_ext r.2.1 (Option.isSome_iff_exists.mpr ⟨_, h1'⟩) (Or.inr (Or.inl ⟨r, hr, rfl⟩))).trans h1')
         (fun aid₀ ha => (hreq_init aid₀ ha).trans (hpin.initShrReqsEmpty aid₀ ha))
         (fun p hp ℓ₀ τ₀ he => by
           obtain ⟨B, hB, hid, hz⟩ := hpin.initExtShrFracOne p hp ℓ₀ τ₀ he
@@ -1536,13 +1550,13 @@ theorem of_expandSymB
             obtain ⟨snap', he₁⟩ := hls₁ ℓ_now snap he
             have hcl : Ω.containsLoan ℓ_now :=
               Or.inr (Or.inr (Or.inr ⟨B, hA, List.any_eq_true.mpr ⟨.loanShr ℓ_now snap, he, by simp [AbsProjEntry.containsLoan]⟩⟩))
-            have hSeq := hS ℓ_p hSome
+            have hSeq := hS_ext ℓ_p hSome (Or.inr (Or.inr hm))
             exact Or.inl ⟨ℓ_now, snap', { B₁ with entries := expandSymRefShrInEntries σ σ_in ρ innerTy B₁.entries },
               List.mem_map_of_mem hB₁, hid₁.symm ▸ hid,
               feps_expandSymRefShrInEntries_fwd he₁ (Or.inl fun _ _ _ => ⟨by simp, by simp⟩),
               (hL ℓ_now hcl).trans hLp, hSeq.trans hSp, hSeq ▸ hSome⟩
           · have h1' := hpin.extShrRetiredPin r hr
-            have hSeq := hS ℓ_p (hrp ▸ Option.isSome_iff_exists.mpr ⟨_, h1'⟩)
+            have hSeq := hS_ext ℓ_p (hrp ▸ Option.isSome_iff_exists.mpr ⟨_, h1'⟩) (Or.inr (Or.inr hm))
             exact Or.inr ⟨r, hr, hrp, hq1, hSeq.trans hSp⟩)
         (fun B' hB' e' he' s ty R hor => by
           simp only [Ω_pre, List.mem_map] at hB'; rcases hB' with ⟨B₁, hB₁, rfl⟩
@@ -2800,9 +2814,8 @@ theorem charonExtPinHook_exprStable
     (initOutShrPhysLoans : List LLBC.Loan) :
     CharonExtPinExprStable sc
       (charonExtPinHook sc γt initRes L₀ S₀ slotRes₀ initOutShrPhysLoans) := by
-  intro Ω₁ Ω₂ L₁ L₂ S₁ S₂ sr₁ sr₂ U₁ U₂ edges ectx F_abs shrReqs extRet
-    habs hstat hL hS hsr hU hpin
-  subst hU
+  intro Ω₁ Ω₂ L₁ L₂ S₁ S₂ sr₁ sr₂ U₁ U₂ edges ectx₁ ectx₂ F_abs shrReqs extRet
+    habs hstat hL hS hsr_loan hsr_proj _hsr_edge hU hedRes _hcons hpin
   exact hpin.of_expr_step
     (congrArg (List.map RegionAbs.id) habs)
     (fun A hA hc => ⟨A, habs ▸ hA, rfl, hc, rfl, fun _ hm _ => hm⟩)
@@ -2812,9 +2825,10 @@ theorem charonExtPinHook_exprStable
     (fun ℓp hsome => by
       obtain ⟨pin, hpin₁⟩ := Option.isSome_iff_exists.mp hsome
       exact (hS ℓp pin hpin₁).trans hpin₁.symm)
-    (fun ℓ hm => hsr (.loan ℓ) fun _ h => by injection h with hq; exact hq ▸ Or.inl hm)
-    (fun p _ _ => hsr (.proj p.1 p.2) fun _ h => by cases h)
-    (fun _ _ h => h) rfl
+    (fun ℓ hm => hsr_loan ℓ (Or.inl hm))
+    (fun p _ _ => hsr_proj p.1 p.2)
+    (fun ℓ hm hU₁ => (hpin.extMutL ℓ hm ▸ hU (L₁ ℓ) ⟨ℓ, Or.inr hm, rfl⟩).trans hU₁)
+    hedRes
     (fun B' hB' B hB hid hc' _ _ _ hz => by
       have hEq := fn_abs_eq_of_uniqueAbsAt (hpin.nonEndAbsUnique B' (habs ▸ hB') hc')
         (habs ▸ hB') rfl hB hid.symm

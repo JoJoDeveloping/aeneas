@@ -1939,11 +1939,11 @@ theorem concreteReturnTuple_eq {Eff : Effect.{0}} {krate : Crate} {fd : FunDecl}
     simp only [evalConcreteReturnAndBack, ReturnAndBackTuple, hinf, BackClosureTuple, List.map_map]
     rfl
 
-@[cbv_eval] theorem cbv_cast_same.{u} {α : Sort u} (h : α = α) (a : α) :
+theorem cbv_cast_same.{u} {α : Sort u} (h : α = α) (a : α) :
     cast h a = a :=
   cast_same h a
 
-@[cbv_eval] theorem cbv_cast_trans_eq.{u} {α β γ : Sort u} (h₁ : α = β) (h₂ : β = γ) (a : α) :
+theorem cbv_cast_trans_eq.{u} {α β γ : Sort u} (h₁ : α = β) (h₂ : β = γ) (a : α) :
     cast h₂ (cast h₁ a) = cast (h₁.trans h₂) a :=
   cast_trans_eq h₁ h₂ a
 

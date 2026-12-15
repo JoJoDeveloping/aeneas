@@ -1613,7 +1613,9 @@ private theorem forIn_append_of_mapM_dr {α β : Type} (f : α → Except String
     simp only [Except.ok.injEq] at hr
     subst hr
     simp only [List.forIn_cons, bind, Except.bind, Pure.pure, Except.pure, hy]
-    simpa [List.append_assoc] using forIn_append_of_mapM_dr f xs (acc ++ [y]) ys hys
+    have hrec := forIn_append_of_mapM_dr f xs (acc ++ [y]) ys hys
+    simp only [List.append_assoc, List.singleton_append] at hrec
+    exact hrec
 
 omit [Target T] [InvGS_gen hlc GF] [BasicMemGS T GF] [LLBCBaseGS GF] in
 private theorem mem_of_mapM_ok_dr {α β ε : Type} {f : α → Except ε β} :
@@ -1736,7 +1738,7 @@ theorem resolvePoly?_struct_fields_direct_dr
     have hforTr := forIn_append_of_mapM_dr (fun trId => resolveTraitRef? T pc.bundle env trId 63) trArgs' [] rTraits63 htrMap
     simp only [List.nil_append] at hforC hforTr
     unfold resolveConstsAndTraitsLocal resolveConstsAndTraits
-    simp only [bind, Except.bind, Pure.pure, Except.pure]
+    simp only [bind, Except.bind, Pure.pure, Except.pure] at hforC hforTr ⊢
     rw [hforC]; dsimp only; rw [hforTr]
   exact ⟨rTys63, entryTys, mConsts63, rTraits63, entryTraits, rFields, sizedFields, head, unsizedField,
     hforT, hct, hmap, fun fid hfid r₁ r₂ hr₁ hr₂ => hcongr hrTys_nc fid r₁ r₂ hfid hr₁ hr₂,
@@ -1801,7 +1803,7 @@ theorem resolvePoly?_enum_fields_direct_dr
     have hforTr := forIn_append_of_mapM_dr (fun trId => resolveTraitRef? T pc.bundle env trId 63) trArgs' [] rTraits63 htrMap
     simp only [List.nil_append] at hforC hforTr
     unfold resolveConstsAndTraitsLocal resolveConstsAndTraits
-    simp only [bind, Except.bind, Pure.pure, Except.pure]
+    simp only [bind, Except.bind, Pure.pure, Except.pure] at hforC hforTr ⊢
     rw [hforC]; dsimp only; rw [hforTr]
   refine ⟨rTys63, entryTys, mConsts63, rTraits63, entryTraits, rVariants, vmap, discTy, disc, size, align,
     hforT, hct, hmap, fun vn vd fs hv fid hfid r₁ r₂ hr₁ hr₂ => hcongr hrTys_nc vn vd fs fid r₁ r₂ hv hfid hr₁ hr₂,

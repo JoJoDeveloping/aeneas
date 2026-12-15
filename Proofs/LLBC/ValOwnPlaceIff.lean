@@ -269,9 +269,9 @@ theorem buildEntrySpec?_struct_eq_laws {bundle : PolyBundle}
     ∃ entryEnv rFields,
       buildEntryEnv? T bundle entry = .ok entryEnv ∧
       fields.mapM (resolvePoly? T bundle entryEnv) = .ok rFields ∧
-      spec = .struct rFields adt.repr (adt.isUnsafeCell || adt.isUnsafePinned)
-        (adt.isPhantomPinned || adt.isUnsafePinned)
-        (adt.name == "Tuple0" || adt.name == "()" || adt.isPhantomData || adt.isPhantomPinned || adt.isGlobalAlloc) := by
+      spec = .struct rFields adt.repr (Bool.or adt.isUnsafeCell adt.isUnsafePinned)
+        (Bool.or adt.isPhantomPinned adt.isUnsafePinned)
+        (Bool.or (Bool.or (Bool.or (Bool.or (adt.name == "Tuple0") (adt.name == "()")) adt.isPhantomData) adt.isPhantomPinned) adt.isGlobalAlloc) := by
   have hfind : bundle.adts.find? (·.id == entry.declId) = some adt := by
     unfold findAdt? at hadt
     cases hf : bundle.adts.find? (·.id == entry.declId) with

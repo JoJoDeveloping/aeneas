@@ -1318,20 +1318,12 @@ private theorem ty_encode_ptr_eq_raw (T : Type) [Target T] {Prov : Type}
 
 private theorem ptr_wide_layout (T : Type) [Target T] (p : PtrType) (hne : p.metaKind ≠ .None) :
     (Ty.Ptr p).layout T = .ret (.Sized ((Target.ptrSize T).mulNat 2) (Target.ptrAlign T)) := by
-  have hmul2 : (Target.ptrSize T).mulM 2 = .ret ((Target.ptrSize T).mulNat 2) := by
-    unfold Size.mulM Size.fromBytes
-    have hnn : ¬ ((Target.ptrSize T).bytes * 2 < 0) :=
-      Int.not_lt.mpr (Int.mul_nonneg (Int.natCast_nonneg _) (by omega))
-    simp only [hnn, ↓reduceIte, Option.unwrapM, Pure.pure]
-    congr 1
-  unfold Ty.layout
   have hbf : (p.metaKind == .None) = false := by
     cases h : (p.metaKind == .None)
     · rfl
     · exact absurd (beq_iff_eq.mp h) hne
-  simp only [hbf, Bool.false_eq_true, ↓reduceIte]
-  change Specr.ITree.bind ((Target.ptrSize T).mulM 2) _ = _
-  rw [hmul2]; rfl
+  simp only [Ty.layout, Ty.layout?, hbf, Bool.false_eq_true, ↓reduceIte, Option.unwrapM]
+  rfl
 
 private theorem thin_ptr_transmute_bytes (T : Type) [Target T]
     (old_pt new_pt : PtrType) (hold_mk : old_pt.metaKind = .None) (hnew_mk : new_pt.metaKind = .None)
@@ -1514,7 +1506,7 @@ theorem lval_cast_transmute_rawPtr_to_rawNonNull (κ : InstCtx T GF pc sem) (γt
   subst hv hold
   obtain ⟨bs, henc_old, hdec_raw⟩ := thin_ptr_transmute_bytes T old_ptr_ty (.Raw .None) hold_mk rfl thin_ptr haddr
   have hlay_old : (Ty.Ptr old_ptr_ty).layout T = .ret (.Sized (Target.ptrSize T) (Target.ptrAlign T)) := by
-    simp [Ty.layout, hold_mk]; rfl
+    simp [Ty.layout, Ty.layout?, hold_mk, Option.unwrapM]; rfl
   have hlay_new : (Ty.PatternedPrim (.Ptr (.Raw .None)) .PatternedPtrNonNull).layout T =
       .ret (.Sized (Target.ptrSize T) (Target.ptrAlign T)) := by
     simp [Ty.layout, PtrType.metaKind]; rfl
@@ -1647,7 +1639,7 @@ theorem lval_cast_transmute_rawNonNull_to_rawPtr (κ : InstCtx T GF pc sem) (γt
     simp [Ty.layout, PtrType.metaKind]; rfl
   have hlay_new : (Ty.Ptr new_ptr_ty).layout T =
       .ret (.Sized (Target.ptrSize T) (Target.ptrAlign T)) := by
-    simp [Ty.layout, hnew_mk]; rfl
+    simp [Ty.layout, Ty.layout?, hnew_mk, Option.unwrapM]; rfl
   have henc_old : Ty.encode T (.PatternedPrim (.Ptr (.Raw .None)) .PatternedPtrNonNull)
       (.Ptr (thin_ptr.widen none)) = .ret bs := by
     unfold Ty.encode; exact henc_raw

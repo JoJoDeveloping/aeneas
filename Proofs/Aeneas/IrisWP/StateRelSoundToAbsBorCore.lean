@@ -734,6 +734,12 @@ noncomputable def mkValToSymBBridge
       ∀ ℓ₂ v₂ ty₂, .borrowMut ℓ₂ v₂ ∈ As.flatMap RegionAbs.entries →
         v₂.absBorrowMutPointeeTy? = some ty₂ → ty₂.hasBorrows = true →
         ℓ₁ ≠ ℓ₂ → env_exec.innerOrigin ℓ₁ ≠ env_exec.innerOrigin ℓ₂)
+    (hEndableFlatMut :
+      ∀ ℓ₀ v₀ ty₀, .borrowMut ℓ₀ v₀ ∈ As.flatMap RegionAbs.entries →
+        v₀.absBorrowMutPointeeTy? = some ty₀ →
+        ty₀.hasBorrows = false → Nonempty (sc.ctx.carrier ty₀) →
+        (∃ H : HiTyRel T GF Eff pc, sc.env.resolve? ty₀ = some H) ∧
+        ((∃ e_sl, ovsStripPatternsCore ty₀ = .slice e_sl) → isUnsizedTarget sc.env ty₀ = true))
     (slotResExt : SlotResMap sc.ctx GF → SlotResMap sc.ctx GF)
     (slotResExt_ne : ∀ sr k, (∀ r, k ≠ .proj σ r) → slotResExt sr k = sr k)
     (slotResExt_erase : ∀ sr, SlotResEraseCoherent sc.ctx sr L U (· ∈ Ω.allLoans) →
@@ -755,6 +761,7 @@ noncomputable def mkValToSymBBridge
   hMutEraseCoherent := hMutErase
   hUnsizeReady := hUnsize
   hBorrowMutOriginInj := hOriginInj
+  hEndableFlatMut := hEndableFlatMut
   slotResExt := slotResExt
   slotResExt_ne := slotResExt_ne
   slotResExt_erase := slotResExt_erase
@@ -1749,7 +1756,7 @@ private theorem CharonStateInterp_valToSymB_withExtPin_of_wit
       hnoErased hty hfreshSym hfreshAbs htoAbs hwrite
   unfold CharonStateInterpBody
   icases Hbody with ⟨%hwf, %hcoh, %hinj,
-    %⟨hwire, hpin_all, huns, hsbLeaf, hqret, hlocSide, habsSide, hsymBFree, hfAbsFree, hextPin⟩,
+    %⟨hwire, hpin_all, huns, hsbLeaf, hqret, hlocSide, habsSide, hsymBFree, hfAbsFree, hp6, hextPin⟩,
     #Hsglob, Hloc, Han, Hpoly, HanonMut, #Hbdp, Hdag, HshrDag, Hbag, Hled, HabsLed, Hstat, Hdyn, Hcomp, #Hlb, Hret⟩
   have hwf' := StateWF.stateRelStep hwf hwf_rel
   have hnl_false : v.hasLoans = false := by simpa [SymVal.hasNoLoans] using hnoLoans
@@ -2960,6 +2967,43 @@ private theorem CharonStateInterp_valToSymB_withExtPin_of_wit
           by simpa [F_abs', A_new] using hlen_new.symm⟩)
   have hextPin' := hExtPin hwf wit.L wit.S wit.slotRes slotRes' wit.U wit.edges wit.ectx wit.F_abs fs_new
     wit.shrReqs wit.extShrRetired hlen_new (br.slotResExt_ne wit.slotRes) hextPin
+  have hp6_fields :
+      (wit.slotResWit.map (br.slotResWitExt wit.slotRes)).isSome = true ∧
+      (∀ e' ∈ ledger'.entries, SymTyAppCompat sc.env e'.τ_snap (TyApp.ofPoly sc.env.hκ.toInstCtx e'.polyTy)) ∧
+      AbsShrSidecarStateAligned Ω' wit.L wit.Γ Γ_symB' wit.S wit.absShrSide ∧
+      CharonEndableFlatMutResolvable sc Ω' ∧
+      OpaqueSymBBagCoherent sc Ω' wit.llbcLoc wit.llbcAnon wit.opaqueSymBBag := by
+    refine ⟨by simp [Option.isSome_map, hp6.slotResWitSome],
+      fun e' he' => by obtain ⟨e, he, rfl⟩ := hled_ent e' he'; exact hp6.ledgerPolyCompat e he,
+      fun B hB ℓ sn hsn s hs hsr => ?_,
+      fun B hB hce ℓ₀ v₀ ty₀ hm => ?_,
+      ?_⟩
+    · simp only [Ω', SymState.pushAbs, habs_mid, List.mem_append, List.mem_singleton] at hB
+      rcases hB with hB₀ | rfl
+      · obtain ⟨h1, hno_sb, htop⟩ := hp6.absShrAligned B hB₀ ℓ sn hsn s hs hsr
+        refine ⟨h1, hno_sb, fun ht => ?_⟩
+        obtain ⟨c1, c2, c3, c4, c5, _, c7⟩ := htop ht
+        exact ⟨c1, c2, c3, c4, c5,
+          fun σ' hσ' => by rw [symValHasNoSymB_containsSymB_false sn hno_sb σ'] at hσ'; cases hσ', c7⟩
+      · exfalso; have h0 := hnoShr_Anew (.loanShr ℓ sn) hsn ℓ; simp [AbsProjEntry.containsLoanShr] at h0
+    · simp only [Ω', SymState.pushAbs, habs_mid, List.mem_append, List.mem_singleton] at hB
+      rcases hB with hB₀ | rfl
+      · exact hp6.endableFlatMut B hB₀ hce ℓ₀ v₀ ty₀ hm
+      · rcases List.mem_append.mp hm with h1 | h2
+        · exact br.hEndableFlatMut ℓ₀ v₀ ty₀ h1
+        · rw [List.mem_map] at h2; rcases h2 with ⟨_, _, hEq⟩; cases hEq
+    · have hop_mid : OpaqueSymBBagCoherent sc Ω_mid wit.llbcLoc wit.llbcAnon wit.opaqueSymBBag :=
+        opaqueSymBBagCoherent_of_write_disj hread hwrite
+          (fun e _ => symValHasNoSymB_containsSymB_false v hnoSymB e.σ)
+          (fun e he => by
+            simp only [SymVal.containsSymB, beq_eq_false_iff_ne]
+            intro heq; subst heq
+            obtain ⟨_, ⟨h₀, hr₀⟩, _⟩ := hp6.opaqueBagCoh.2 e he
+            exact symHole_read?_containsSym_fresh hfreshSym (t := .symHole h₀) hr₀ (by simp [SymVal.containsSym]) rfl rfl)
+          hp6.opaqueBagCoh
+      exact ⟨hop_mid.1, fun e he =>
+        let ⟨hid, ⟨h₀, hr₀⟩, hu⟩ := hop_mid.2 e he
+        ⟨hid, ⟨h₀, by cases h₀ <;> exact hr₀⟩, fun h' τ' hr' => hu h' τ' (by cases h' <;> exact hr')⟩⟩
   have hbody_step :
       iprop(sc.sglob.inv ∗
         OwnLocalSlots sc.env wit.L wit.Γ Γ_symB' wit.S γt γf fr sc.localTy? sc.localPty? sc.argCount wit.F_loc sc.dropRoot? wit.llbcLoc Ω' ∗
@@ -2973,7 +3017,7 @@ private theorem CharonStateInterp_valToSymB_withExtPin_of_wit
         ledger'.inv ∗ absLedger'.inv ∗ statRes'.inv ∗ dynStatRes'.inv ∗
         ComplSymsTokBag sc.env.krate wit.L Γ_symB' wit.S γt wit.complSyms ∗
         LoanPlaceBounds T wit.loanTy? ∗
-        CharonExtRetInv wit.callShrBag.relays wit.extShrRetired wit.ectx) ⊢@{IProp GF}
+        CharonExtRetInv wit.callShrBag.relays wit.extShrRetired wit.ectx wit.opaqueSymBBag) ⊢@{IProp GF}
       ∃ wit' : CharonStateWit sc γt Ω' env',
         CharonStateInterpBody sc γt γf fr Ω' env' wit' extPin :=
     CharonStateInterpBody_pushAbsList_p2 sc γt γf fr Ω Ω_mid env_exec env' [A_new] wit
@@ -2986,6 +3030,7 @@ private theorem CharonStateInterp_valToSymB_withExtPin_of_wit
         fun e' he' => let ⟨e, he, heq⟩ := hled_ent e' he'; heq ▸ hqret e he,
         hlocSide', habsSide', hsymBFree', hfAbsFree', hextPin'⟩
       (wit.slotResWit.map (br.slotResWitExt wit.slotRes))
+      hp6_fields
   ihave ⟨%wit', Hbody'⟩ := hbody_step $$
     [Hsglob Hloc' Han' Hpoly' HanonMut' Hbdp' Hdag' Hshr' Hbag Hled_n Habs_n Hstat_n Hdyn_n Hcomp' Hlb Hret]
   · iframe Hsglob Hloc' Han' Hpoly' HanonMut' Hbdp' Hdag' Hshr' Hbag Hled_n Habs_n Hstat_n Hdyn_n Hcomp' Hlb Hret

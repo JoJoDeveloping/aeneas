@@ -2503,6 +2503,7 @@ noncomputable def CharonStateRestNoSlotsP2 (sc : CharonStateCtx T GF Eff pc krat
         (some wit.callShrBag.addrPins) ∧
       CallShrWandsBag.symBFreeCoherent wit.Γ_symB wit.Γ_symB_free wit.callShrBag ∧
       CallShrWandsBag.fAbsFreeCoherent Ω wit.F_abs wit.F_abs_free wit.callShrBag ∧
+      CharonPass6Coh sc γt Ω env_exec wit ∧
       extPin Ω wit.L wit.S wit.slotRes wit.U wit.edges wit.ectx wit.F_abs wit.shrReqs wit.extShrRetired⌝ ∗
     sc.sglob.inv ∗
     BoxDerefPtrCoherence sc.env fr sc.localPty? wit.llbcLoc wit.llbcAnon Ω ∗
@@ -2516,7 +2517,7 @@ noncomputable def CharonStateRestNoSlotsP2 (sc : CharonStateCtx T GF Eff pc krat
     wit.dynStatRes.inv ∗
     ComplSymsTokBag sc.env.krate wit.L wit.Γ_symB wit.S γt wit.complSyms ∗
     LoanPlaceBounds T wit.loanTy? ∗
-    CharonExtRetInv wit.callShrBag.relays wit.extShrRetired wit.ectx)
+    CharonExtRetInv wit.callShrBag.relays wit.extShrRetired wit.ectx wit.opaqueSymBBag)
 
 theorem srj_body_split_slots (sc : CharonStateCtx T GF Eff pc krate fd)
     (γt : LLBCThreadId) (γf : GName) (fr : StackFrame (BasicMem T))
@@ -2621,6 +2622,12 @@ theorem srj_no_slots_update_withExtPin (sc : CharonStateCtx T GF Eff pc krate fd
       stateResOnlyFracSum o Ω L₀ wit.F_loc wit.F_anon wit.F_abs ℓ_p)
     (hbdp_upd : BoxDerefPtrCoherence sc.env fr sc.localPty? wit.llbcLoc wit.llbcAnon Ω ⊢@{IProp GF}
       BoxDerefPtrCoherence sc.env fr sc.localPty? llbcLoc' llbcAnon' Ω')
+    (hopaque_pres : ∀ σ τ,
+      (∀ h₀ : SymHole, h₀.read? Ω = some (.symB σ τ) → ∃ h' : SymHole, h'.read? Ω' = some (.symB σ τ)) ∧
+      (∀ h' : SymHole, h'.read? Ω' = some (.symB σ τ) →
+        ∃ h₀ : SymHole, h₀.read? Ω = some (.symB σ τ) ∧
+          ∀ v_ll, holeLLBCVal? wit.llbcLoc wit.llbcAnon h₀ = some v_ll →
+            holeLLBCVal? llbcLoc' llbcAnon' h' = some v_ll))
     (extPin : CharonExtPinHook T GF sc := fun _ _ _ _ _ _ _ _ _ _ => True)
     (hExtPin :
       extPin Ω wit.L wit.S wit.slotRes wit.U wit.edges wit.ectx wit.F_abs wit.shrReqs wit.extShrRetired →
@@ -2632,7 +2639,7 @@ theorem srj_no_slots_update_withExtPin (sc : CharonStateCtx T GF Eff pc krate fd
         AnonMutPayloads sc.env sc.ctx sc.bridge wit.L γt wit.slotRes wit.U sc.opaqueAdts sc.sglobSig anonTy?' wit.placePin Ω' env_exec anonApp?' llbcAnon') -∗
         ∃ wit' : CharonStateWit sc γt Ω' env_exec, CharonStateInterpBody sc γt γf fr Ω' env_exec wit' extPin) := by
   iintro Hrest; unfold CharonStateRestNoSlotsP2
-  icases Hrest with ⟨%hwf, %hcoh, %hinj, %⟨hwire, hpin_all, huns, hsbLeaf, hqret, hlocSide, habsSide, hsymBFree, hfAbsFree, hextPin⟩,
+  icases Hrest with ⟨%hwf, %hcoh, %hinj, %⟨hwire, hpin_all, huns, hsbLeaf, hqret, hlocSide, habsSide, hsymBFree, hfAbsFree, hp6, hextPin⟩,
     #Hsglob, #Hbdp, Hdag, HshrDag, Hbag, Hled, HabsLed, Hstat, Hdyn, Hcomp, #Hlb, Hret⟩
   have hfind_tr : ∀ ℓ t_loan snap, findLoanShr? Ω ℓ = some t_loan → t_loan.isHoleTarget = true → t_loan.read? Ω = some (.loanShr ℓ snap) →
       ∃ t_loan', findLoanShr? Ω' ℓ = some t_loan' ∧ t_loan'.isHoleTarget = true ∧ t_loan'.read? Ω' = some (.loanShr ℓ snap) := fun ℓ t_loan snap _ ht hr => by
@@ -2865,11 +2872,22 @@ theorem srj_no_slots_update_withExtPin (sc : CharonStateCtx T GF Eff pc krate fd
       statRes := statRes'
       dynStatRes := dynStatRes'
       slotResWit := wit.slotResWit }
+  have hp6' : CharonPass6Coh sc γt Ω' env_exec wit' :=
+    { slotResWitSome := hp6.slotResWitSome
+      ledgerPolyCompat := fun e' he' => by obtain ⟨e, he, rfl⟩ := hled_ent e' he'; exact hp6.ledgerPolyCompat e he
+      absShrAligned := fun B hB ℓ sn hsn => hp6.absShrAligned B (habs ▸ hB) ℓ sn hsn
+      endableFlatMut := fun B hB hce ℓ v₀ ty₀ hm => hp6.endableFlatMut B (habs ▸ hB) hce ℓ v₀ ty₀ hm
+      opaqueBagCoh := ⟨hp6.opaqueBagCoh.1, fun e he =>
+        let ⟨hid, ⟨h₀, hr₀⟩, hu⟩ := hp6.opaqueBagCoh.2 e he
+        ⟨hid, (hopaque_pres e.σ _).1 h₀ hr₀, fun h' τ' hr' =>
+          let ⟨h₁, hr₁, hll_tr⟩ := (hopaque_pres e.σ τ').2 h' hr'
+          let ⟨hτ, hll₁⟩ := hu h₁ τ' hr₁
+          ⟨hτ, hll_tr e.v_llbc hll₁⟩⟩⟩ }
   iintro ⟨Hloc', Han', Hpoly', HanMut'⟩; iexists wit'; unfold CharonStateInterpBody
   isplitr; · { ipureintro; exact hwf' }
   isplitr; · { ipureintro; exact hcoh' }
   isplitr; · { ipureintro; exact hinj' }
-  isplitr; · { ipureintro; exact ⟨hwire', hpin_all', huns', hsbLeaf', hqret', hlocSide', habsSide', hsymBFree, hfAbsFree', hExtPin hextPin⟩ }
+  isplitr; · { ipureintro; exact ⟨hwire', hpin_all', huns', hsbLeaf', hqret', hlocSide', habsSide', hsymBFree, hfAbsFree', hp6', hExtPin hextPin⟩ }
   isplitr; · iexact Hsglob
   isplitl [Hloc']; · iexact Hloc'
   isplitl [Han']; · iexact Han'

@@ -75,6 +75,23 @@ private theorem srj_containsSymB_false_of_hasNoSymB (v : SymVal)
   | _ => simp [SymVal.containsSymB]
 
 omit [Target T] [InvGS_gen hlc GF] [BasicMemGS T GF] [LLBCBaseGS GF] in
+theorem srj_plug_containsSymB (w : SymVal) (σ : SymId) (hw : w.containsSymB σ = true) :
+    ∀ C : SymValCtx, (C.plug w).containsSymB σ = true
+  | .hole => hw
+  | .box C | .borrowMut _ C | .loanShr _ C => by
+    simpa [SymValCtx.plug, SymVal.containsSymB] using srj_plug_containsSymB w σ hw C
+  | .tuple _ C _ | .variant _ _ _ _ C _ | .array _ _ C _ | .slice _ _ C _ => by
+    simp only [SymValCtx.plug, SymVal.containsSymB, List.any_eq_true, List.mem_attach, _root_.true_and, Subtype.exists]
+    exact ⟨C.plug w, List.mem_append_right _ (.head _), srj_plug_containsSymB w σ hw C⟩
+
+omit [Target T] [InvGS_gen hlc GF] [BasicMemGS T GF] [LLBCBaseGS GF] in
+theorem srj_extract?_symB_false_of_hasNoSymB {C : SymValCtx} {v : SymVal} {σ : SymId} {τ : SymTy}
+    (hns : v.hasNoSymB = true) (hex : C.extract? v = some (.symB σ τ)) : False := by
+  have h1 : v.containsSymB σ = true :=
+    SymValCtx.extract?_eq_some_iff.mp hex ▸ srj_plug_containsSymB (.symB σ τ) σ (by simp [SymVal.containsSymB]) C
+  rw [srj_containsSymB_false_of_hasNoSymB v hns σ] at h1; cases h1
+
+omit [Target T] [InvGS_gen hlc GF] [BasicMemGS T GF] [LLBCBaseGS GF] in
 theorem srj_val_no_leaves_of_noLB (v : SymVal) (hnoLB : v.hasNoLoansOrBorrows = true) :
     (∀ σ τ, ¬ symValContainsSymBTy σ τ v) ∧
     (∀ ℓ, ¬ symValContainsBorrowShrLeaf ℓ v) ∧
@@ -637,21 +654,25 @@ private theorem srj_list_getElem?_append_cons {α : Type _} (l₁ l₂ : List α
     (hn : l₁.length = n) : (l₁ ++ x :: l₂)[n]? = some x := by
   subst hn; simp
 
+def srjIsAtomicLeaf : SymVal → Bool
+  | .boxDerefPtr _ _ | .symB _ _ => true
+  | _ => false
+
 private theorem srj_list_llbc_disjoint {pre post pre₂ post₂ : List SymVal} {C₁' C₂' : SymValCtx}
     {vs_pre vs_post : List LLBCVal} {v_mid : SymVal} {ty : SymTy} {repl' : LLBCVal → LLBCVal} {w_mid : LLBCVal}
     (hvp : vs_pre.length = pre.length)
-    (ih : (∀ bp it, C₂'.extract? (C₁'.plug (.bot ty)) = some (.boxDerefPtr bp it) → symValCtxLLBC? C₂' (repl' .bot) = symValCtxLLBC? C₂' w_mid) ∧
+    (ih : (∀ v_leaf, srjIsAtomicLeaf v_leaf = true → C₂'.extract? (C₁'.plug (.bot ty)) = some v_leaf → symValCtxLLBC? C₂' (repl' .bot) = symValCtxLLBC? C₂' w_mid) ∧
       (∀ inner p_heap inner_v, C₂'.extract? (C₁'.plug (.bot ty)) = some (.box inner) → symValCtxLLBC? C₂' w_mid = some (.box p_heap inner_v) → ∃ iv', symValCtxLLBC? C₂' (repl' .bot) = some (.box p_heap iv')))
     (hm : matchListAround? pre₂ (pre ++ C₁'.plug (.bot ty) :: post) post₂ = some v_mid) :
-    (∀ bp it, C₂'.extract? v_mid = some (.boxDerefPtr bp it) →
+    (∀ v_leaf, srjIsAtomicLeaf v_leaf = true → C₂'.extract? v_mid = some v_leaf →
        (vs_pre ++ repl' .bot :: vs_post)[pre₂.length]?.bind (symValCtxLLBC? C₂') = (vs_pre ++ w_mid :: vs_post)[pre₂.length]?.bind (symValCtxLLBC? C₂')) ∧
     (∀ inner p_heap inner_v, C₂'.extract? v_mid = some (.box inner) →
        (vs_pre ++ w_mid :: vs_post)[pre₂.length]?.bind (symValCtxLLBC? C₂') = some (.box p_heap inner_v) →
        ∃ iv', (vs_pre ++ repl' .bot :: vs_post)[pre₂.length]?.bind (symValCtxLLBC? C₂') = some (.box p_heap iv')) := by
-  refine ⟨fun bp it hex => ?_, fun inner p_heap inner_v hex hll => ?_⟩
+  refine ⟨fun v_leaf hl hex => ?_, fun inner p_heap inner_v hex hll => ?_⟩
   · by_cases heq : pre₂.length = pre.length
     · rw [matchListAround?_eq_some_iff] at hm; simp only [srj_list_getElem?_append_cons _ _ _ _ (hvp.trans heq.symm), Option.bind_some]
-      exact ih.1 bp it (by rw [(List.cons.inj (List.append_inj hm heq.symm).2).1]; exact hex)
+      exact ih.1 v_leaf hl (by rw [(List.cons.inj (List.append_inj hm heq.symm).2).1]; exact hex)
     · rw [srj_getElem?_append_cons_ne _ _ _ _ (hvp ▸ heq)]
   · by_cases heq : pre₂.length = pre.length
     · rw [matchListAround?_eq_some_iff] at hm; simp only [srj_list_getElem?_append_cons _ _ _ _ (hvp.trans heq.symm), Option.bind_some] at hll ⊢
@@ -662,49 +683,57 @@ theorem srj_symValCtxLLBC?_disjoint_repl (env : HiTypeEnv T GF Eff pc) (L : LLBC
     (S : ShrLoanPin T GF Eff pc) {ty : SymTy} :
     ∀ {C₁ : SymValCtx} {τ : SymTy} {v_llbc τ_sub v_sub : _} {repl : LLBCVal → LLBCVal} (C₂ : SymValCtx),
       OwnValCtxShape env L S C₁ τ v_llbc τ_sub v_sub repl → C₁.insideLoanShr = false →
-      (∀ bp it, C₂.extract? (C₁.plug (.bot ty)) = some (.boxDerefPtr bp it) → symValCtxLLBC? C₂ (repl .bot) = symValCtxLLBC? C₂ v_llbc) ∧
+      (∀ v_leaf, srjIsAtomicLeaf v_leaf = true → C₂.extract? (C₁.plug (.bot ty)) = some v_leaf → symValCtxLLBC? C₂ (repl .bot) = symValCtxLLBC? C₂ v_llbc) ∧
       (∀ inner p_heap inner_v, C₂.extract? (C₁.plug (.bot ty)) = some (.box inner) → symValCtxLLBC? C₂ v_llbc = some (.box p_heap inner_v) →
         ∃ inner_v', symValCtxLLBC? C₂ (repl .bot) = some (.box p_heap inner_v')) := by
   intro C₁ τ v_llbc τ_sub v_sub repl C₂ hsh hns
   induction hsh generalizing C₂ with
-  | hole => exact ⟨fun _ _ hex => by cases C₂ <;> simp [SymValCtx.extract?] at hex, fun _ _ _ hex => by cases C₂ <;> simp [SymValCtx.extract?] at hex⟩
+  | hole => exact ⟨fun _ hl hex => by cases C₂ <;> simp [SymValCtx.extract?] at hex; subst hex; simp [srjIsAtomicLeaf] at hl,
+    fun _ _ _ hex => by cases C₂ <;> simp [SymValCtx.extract?] at hex⟩
   | loanShrUnpinned => simp [SymValCtx.insideLoanShr] at hns
   | pattern _ _ _ ih => exact ih C₂ hns
   | @box C₁' _ _ _ _ _ repl' _ ih =>
     cases C₂ with
-    | hole => exact ⟨fun _ _ hex => by simp [SymValCtx.plug, SymValCtx.extract?] at hex, fun _ p_heap _ _ hll => by simp only [symValCtxLLBC?, Option.some.injEq, LLBCVal.box.injEq] at hll; exact ⟨repl' .bot, by simp [symValCtxLLBC?, hll]⟩⟩
-    | box C₂' => obtain ⟨h1, h2⟩ := ih C₂' (by simpa [SymValCtx.insideLoanShr] using hns); exact ⟨fun bp it hex => h1 bp it (by simpa [SymValCtx.plug, SymValCtx.extract?] using hex), fun inner p_heap inner_v hex hll => h2 inner p_heap inner_v (by simpa [SymValCtx.plug, SymValCtx.extract?] using hex) hll⟩
+    | hole => exact ⟨fun _ hl hex => by simp only [SymValCtx.plug, SymValCtx.extract?, Option.some.injEq] at hex; subst hex; simp [srjIsAtomicLeaf] at hl,
+      fun _ p_heap _ _ hll => by simp only [symValCtxLLBC?, Option.some.injEq, LLBCVal.box.injEq] at hll; exact ⟨repl' .bot, by simp [symValCtxLLBC?, hll]⟩⟩
+    | box C₂' => obtain ⟨h1, h2⟩ := ih C₂' (by simpa [SymValCtx.insideLoanShr] using hns); exact ⟨fun vl hl hex => h1 vl hl (by simpa [SymValCtx.plug, SymValCtx.extract?] using hex), fun inner p_heap inner_v hex hll => h2 inner p_heap inner_v (by simpa [SymValCtx.plug, SymValCtx.extract?] using hex) hll⟩
     | _ => exact ⟨fun _ _ hex => by simp [SymValCtx.plug, SymValCtx.extract?] at hex, fun _ _ _ hex => by simp [SymValCtx.plug, SymValCtx.extract?] at hex⟩
   | borrowMut _ _ ih =>
     cases C₂ with
+    | hole => exact ⟨fun _ hl hex => by simp only [SymValCtx.plug, SymValCtx.extract?, Option.some.injEq] at hex; subst hex; simp [srjIsAtomicLeaf] at hl,
+      fun _ _ _ hex => by simp [SymValCtx.plug, SymValCtx.extract?] at hex⟩
     | borrowMut _ C₂' =>
       obtain ⟨h1, h2⟩ := ih C₂' (by simpa [SymValCtx.insideLoanShr] using hns)
-      refine ⟨fun bp it hex => ?_, fun inner p_heap inner_v hex hll => ?_⟩
+      refine ⟨fun vl hl hex => ?_, fun inner p_heap inner_v hex hll => ?_⟩
       · simp only [SymValCtx.plug, SymValCtx.extract?] at hex; split at hex <;> try cases hex
-        simpa only [symValCtxLLBC?] using h1 bp it hex
+        simpa only [symValCtxLLBC?] using h1 vl hl hex
       · simp only [SymValCtx.plug, SymValCtx.extract?] at hex; split at hex <;> try cases hex
         simpa only [symValCtxLLBC?] using h2 inner p_heap inner_v hex (by simpa only [symValCtxLLBC?] using hll)
     | _ => exact ⟨fun _ _ hex => by simp [SymValCtx.plug, SymValCtx.extract?] at hex, fun _ _ _ hex => by simp [SymValCtx.plug, SymValCtx.extract?] at hex⟩
   | tuple _ _ hvp _ _ ih | struct _ _ _ hvp _ _ ih =>
     cases C₂ with
+    | hole => exact ⟨fun _ hl hex => by simp only [SymValCtx.plug, SymValCtx.extract?, Option.some.injEq] at hex; subst hex; simp [srjIsAtomicLeaf] at hl,
+      fun _ _ _ hex => by simp [SymValCtx.plug, SymValCtx.extract?] at hex⟩
     | tuple pre₂ C₂' _ =>
-      refine ⟨fun bp it hex => ?_, fun inner p_heap inner_v hex hll => ?_⟩
+      refine ⟨fun vl hl hex => ?_, fun inner p_heap inner_v hex hll => ?_⟩
       · simp only [SymValCtx.plug, SymValCtx.extract?, Option.bind_eq_some_iff] at hex
         rcases hex with ⟨_, hm, hex'⟩
-        exact (srj_list_llbc_disjoint hvp (ih C₂' (by simpa [SymValCtx.insideLoanShr] using hns)) hm).1 bp it hex'
+        exact (srj_list_llbc_disjoint hvp (ih C₂' (by simpa [SymValCtx.insideLoanShr] using hns)) hm).1 vl hl hex'
       · simp only [SymValCtx.plug, SymValCtx.extract?, Option.bind_eq_some_iff] at hex
         rcases hex with ⟨_, hm, hex'⟩
         exact (srj_list_llbc_disjoint hvp (ih C₂' (by simpa [SymValCtx.insideLoanShr] using hns)) hm).2 inner p_heap inner_v hex' hll
     | _ => exact ⟨fun _ _ hex => by simp [SymValCtx.plug, SymValCtx.extract?] at hex, fun _ _ _ hex => by simp [SymValCtx.plug, SymValCtx.extract?] at hex⟩
   | variant _ _ _ hvp _ _ ih =>
     cases C₂ with
+    | hole => exact ⟨fun _ hl hex => by simp only [SymValCtx.plug, SymValCtx.extract?, Option.some.injEq] at hex; subst hex; simp [srjIsAtomicLeaf] at hl,
+      fun _ _ _ hex => by simp [SymValCtx.plug, SymValCtx.extract?] at hex⟩
     | variant _ _ d₂ pre₂ C₂' _ =>
-      refine ⟨fun bp it hex => ?_, fun inner p_heap inner_v hex hll => ?_⟩
+      refine ⟨fun vl hl hex => ?_, fun inner p_heap inner_v hex hll => ?_⟩
       · simp only [SymValCtx.plug, SymValCtx.extract?] at hex; split at hex <;> try cases hex
         rename_i hc; simp only [Bool.and_eq_true, beq_iff_eq] at hc; rcases hc with ⟨_, rfl⟩
         simp only [Option.bind_eq_some_iff] at hex; rcases hex with ⟨_, hm, hex'⟩
         simp only [symValCtxLLBC?, beq_self_eq_true, ↓reduceIte]
-        exact (srj_list_llbc_disjoint hvp (ih C₂' (by simpa [SymValCtx.insideLoanShr] using hns)) hm).1 bp it hex'
+        exact (srj_list_llbc_disjoint hvp (ih C₂' (by simpa [SymValCtx.insideLoanShr] using hns)) hm).1 vl hl hex'
       · simp only [SymValCtx.plug, SymValCtx.extract?] at hex; split at hex <;> try cases hex
         rename_i hc; simp only [Bool.and_eq_true, beq_iff_eq] at hc; rcases hc with ⟨_, rfl⟩
         simp only [Option.bind_eq_some_iff] at hex; rcases hex with ⟨_, hm, hex'⟩
@@ -713,22 +742,26 @@ theorem srj_symValCtxLLBC?_disjoint_repl (env : HiTypeEnv T GF Eff pc) (L : LLBC
     | _ => exact ⟨fun _ _ hex => by simp [SymValCtx.plug, SymValCtx.extract?] at hex, fun _ _ _ hex => by simp [SymValCtx.plug, SymValCtx.extract?] at hex⟩
   | array hvp _ _ ih =>
     cases C₂ with
+    | hole => exact ⟨fun _ hl hex => by simp only [SymValCtx.plug, SymValCtx.extract?, Option.some.injEq] at hex; subst hex; simp [srjIsAtomicLeaf] at hl,
+      fun _ _ _ hex => by simp [SymValCtx.plug, SymValCtx.extract?] at hex⟩
     | array _ pre₂ C₂' _ =>
-      refine ⟨fun bp it hex => ?_, fun inner p_heap inner_v hex hll => ?_⟩
+      refine ⟨fun vl hl hex => ?_, fun inner p_heap inner_v hex hll => ?_⟩
       · simp only [SymValCtx.plug, SymValCtx.extract?] at hex; split at hex <;> try cases hex
         simp only [Option.bind_eq_some_iff] at hex; rcases hex with ⟨_, hm, hex'⟩
-        exact (srj_list_llbc_disjoint hvp (ih C₂' (by simpa [SymValCtx.insideLoanShr] using hns)) hm).1 bp it hex'
+        exact (srj_list_llbc_disjoint hvp (ih C₂' (by simpa [SymValCtx.insideLoanShr] using hns)) hm).1 vl hl hex'
       · simp only [SymValCtx.plug, SymValCtx.extract?] at hex; split at hex <;> try cases hex
         simp only [Option.bind_eq_some_iff] at hex; rcases hex with ⟨_, hm, hex'⟩
         exact (srj_list_llbc_disjoint hvp (ih C₂' (by simpa [SymValCtx.insideLoanShr] using hns)) hm).2 inner p_heap inner_v hex' hll
     | _ => exact ⟨fun _ _ hex => by simp [SymValCtx.plug, SymValCtx.extract?] at hex, fun _ _ _ hex => by simp [SymValCtx.plug, SymValCtx.extract?] at hex⟩
   | slice hvp _ _ ih =>
     cases C₂ with
+    | hole => exact ⟨fun _ hl hex => by simp only [SymValCtx.plug, SymValCtx.extract?, Option.some.injEq] at hex; subst hex; simp [srjIsAtomicLeaf] at hl,
+      fun _ _ _ hex => by simp [SymValCtx.plug, SymValCtx.extract?] at hex⟩
     | slice _ pre₂ C₂' _ =>
-      refine ⟨fun bp it hex => ?_, fun inner p_heap inner_v hex hll => ?_⟩
+      refine ⟨fun vl hl hex => ?_, fun inner p_heap inner_v hex hll => ?_⟩
       · simp only [SymValCtx.plug, SymValCtx.extract?] at hex; split at hex <;> try cases hex
         simp only [Option.bind_eq_some_iff] at hex; rcases hex with ⟨_, hm, hex'⟩
-        exact (srj_list_llbc_disjoint hvp (ih C₂' (by simpa [SymValCtx.insideLoanShr] using hns)) hm).1 bp it hex'
+        exact (srj_list_llbc_disjoint hvp (ih C₂' (by simpa [SymValCtx.insideLoanShr] using hns)) hm).1 vl hl hex'
       · simp only [SymValCtx.plug, SymValCtx.extract?] at hex; split at hex <;> try cases hex
         simp only [Option.bind_eq_some_iff] at hex; rcases hex with ⟨_, hm, hex'⟩
         exact (srj_list_llbc_disjoint hvp (ih C₂' (by simpa [SymValCtx.insideLoanShr] using hns)) hm).2 inner p_heap inner_v hex' hll
@@ -738,7 +771,7 @@ theorem srj_symValCtxLLBC?_disjoint_repl_anon (env : HiTypeEnv T GF Eff pc) (L :
     (S : ShrLoanPin T GF Eff pc) {ty : SymTy} :
     ∀ {C₁ : SymValCtx} {τ : SymTy} {v_llbc τ_sub v_sub : _} {repl : LLBCVal → LLBCVal} (C₂ : SymValCtx),
       SrjAnonCtxShape env L S C₁ τ v_llbc τ_sub v_sub repl → C₁.insideLoanShr = false →
-      (∀ bp it, C₂.extract? (C₁.plug (.bot ty)) = some (.boxDerefPtr bp it) → symValCtxLLBC? C₂ (repl .bot) = symValCtxLLBC? C₂ v_llbc) ∧
+      (∀ v_leaf, srjIsAtomicLeaf v_leaf = true → C₂.extract? (C₁.plug (.bot ty)) = some v_leaf → symValCtxLLBC? C₂ (repl .bot) = symValCtxLLBC? C₂ v_llbc) ∧
       (∀ inner p_heap inner_v, C₂.extract? (C₁.plug (.bot ty)) = some (.box inner) → symValCtxLLBC? C₂ v_llbc = some (.box p_heap inner_v) →
         ∃ inner_v', symValCtxLLBC? C₂ (repl .bot) = some (.box p_heap inner_v')) := by
   intro C₁ τ v_llbc τ_sub v_sub repl C₂ hsh hns
@@ -747,30 +780,34 @@ theorem srj_symValCtxLLBC?_disjoint_repl_anon (env : HiTypeEnv T GF Eff pc) (L :
   | pattern _ _ _ ih => exact ih C₂ hns
   | @box C₁' _ _ _ _ _ repl' _ ih =>
     cases C₂ with
-    | hole => exact ⟨fun _ _ hex => by simp [SymValCtx.plug, SymValCtx.extract?] at hex,
+    | hole => exact ⟨fun _ hl hex => by simp only [SymValCtx.plug, SymValCtx.extract?, Option.some.injEq] at hex; subst hex; simp [srjIsAtomicLeaf] at hl,
       fun _ p_heap _ _ hll => by simp only [symValCtxLLBC?, Option.some.injEq, LLBCVal.box.injEq] at hll; exact ⟨repl' .bot, by simp [symValCtxLLBC?, hll]⟩⟩
-    | box C₂' => obtain ⟨h1, h2⟩ := ih C₂' (by simpa [SymValCtx.insideLoanShr] using hns); exact ⟨fun bp it hex => h1 bp it (by simpa [SymValCtx.plug, SymValCtx.extract?] using hex), fun inner p_heap inner_v hex hll => h2 inner p_heap inner_v (by simpa [SymValCtx.plug, SymValCtx.extract?] using hex) hll⟩
+    | box C₂' => obtain ⟨h1, h2⟩ := ih C₂' (by simpa [SymValCtx.insideLoanShr] using hns); exact ⟨fun vl hl hex => h1 vl hl (by simpa [SymValCtx.plug, SymValCtx.extract?] using hex), fun inner p_heap inner_v hex hll => h2 inner p_heap inner_v (by simpa [SymValCtx.plug, SymValCtx.extract?] using hex) hll⟩
     | _ => exact ⟨fun _ _ hex => by simp [SymValCtx.plug, SymValCtx.extract?] at hex, fun _ _ _ hex => by simp [SymValCtx.plug, SymValCtx.extract?] at hex⟩
   | tuple _ _ hvp _ _ ih | struct _ _ _ hvp _ _ ih =>
     cases C₂ with
+    | hole => exact ⟨fun _ hl hex => by simp only [SymValCtx.plug, SymValCtx.extract?, Option.some.injEq] at hex; subst hex; simp [srjIsAtomicLeaf] at hl,
+      fun _ _ _ hex => by simp [SymValCtx.plug, SymValCtx.extract?] at hex⟩
     | tuple pre₂ C₂' _ =>
-      refine ⟨fun bp it hex => ?_, fun inner p_heap inner_v hex hll => ?_⟩
+      refine ⟨fun vl hl hex => ?_, fun inner p_heap inner_v hex hll => ?_⟩
       · simp only [SymValCtx.plug, SymValCtx.extract?, Option.bind_eq_some_iff] at hex
         rcases hex with ⟨_, hm, hex'⟩
-        exact (srj_list_llbc_disjoint hvp (ih C₂' (by simpa [SymValCtx.insideLoanShr] using hns)) hm).1 bp it hex'
+        exact (srj_list_llbc_disjoint hvp (ih C₂' (by simpa [SymValCtx.insideLoanShr] using hns)) hm).1 vl hl hex'
       · simp only [SymValCtx.plug, SymValCtx.extract?, Option.bind_eq_some_iff] at hex
         rcases hex with ⟨_, hm, hex'⟩
         exact (srj_list_llbc_disjoint hvp (ih C₂' (by simpa [SymValCtx.insideLoanShr] using hns)) hm).2 inner p_heap inner_v hex' hll
     | _ => exact ⟨fun _ _ hex => by simp [SymValCtx.plug, SymValCtx.extract?] at hex, fun _ _ _ hex => by simp [SymValCtx.plug, SymValCtx.extract?] at hex⟩
   | variant _ _ _ hvp _ _ ih =>
     cases C₂ with
+    | hole => exact ⟨fun _ hl hex => by simp only [SymValCtx.plug, SymValCtx.extract?, Option.some.injEq] at hex; subst hex; simp [srjIsAtomicLeaf] at hl,
+      fun _ _ _ hex => by simp [SymValCtx.plug, SymValCtx.extract?] at hex⟩
     | variant _ _ d₂ pre₂ C₂' _ =>
-      refine ⟨fun bp it hex => ?_, fun inner p_heap inner_v hex hll => ?_⟩
+      refine ⟨fun vl hl hex => ?_, fun inner p_heap inner_v hex hll => ?_⟩
       · simp only [SymValCtx.plug, SymValCtx.extract?] at hex; split at hex <;> try cases hex
         rename_i hc; simp only [Bool.and_eq_true, beq_iff_eq] at hc; rcases hc with ⟨_, rfl⟩
         simp only [Option.bind_eq_some_iff] at hex; rcases hex with ⟨_, hm, hex'⟩
         simp only [symValCtxLLBC?, beq_self_eq_true, ↓reduceIte]
-        exact (srj_list_llbc_disjoint hvp (ih C₂' (by simpa [SymValCtx.insideLoanShr] using hns)) hm).1 bp it hex'
+        exact (srj_list_llbc_disjoint hvp (ih C₂' (by simpa [SymValCtx.insideLoanShr] using hns)) hm).1 vl hl hex'
       · simp only [SymValCtx.plug, SymValCtx.extract?] at hex; split at hex <;> try cases hex
         rename_i hc; simp only [Bool.and_eq_true, beq_iff_eq] at hc; rcases hc with ⟨_, rfl⟩
         simp only [Option.bind_eq_some_iff] at hex; rcases hex with ⟨_, hm, hex'⟩
@@ -779,28 +816,34 @@ theorem srj_symValCtxLLBC?_disjoint_repl_anon (env : HiTypeEnv T GF Eff pc) (L :
     | _ => exact ⟨fun _ _ hex => by simp [SymValCtx.plug, SymValCtx.extract?] at hex, fun _ _ _ hex => by simp [SymValCtx.plug, SymValCtx.extract?] at hex⟩
   | array hvp _ _ ih =>
     cases C₂ with
+    | hole => exact ⟨fun _ hl hex => by simp only [SymValCtx.plug, SymValCtx.extract?, Option.some.injEq] at hex; subst hex; simp [srjIsAtomicLeaf] at hl,
+      fun _ _ _ hex => by simp [SymValCtx.plug, SymValCtx.extract?] at hex⟩
     | array _ pre₂ C₂' _ =>
-      refine ⟨fun bp it hex => ?_, fun inner p_heap inner_v hex hll => ?_⟩
+      refine ⟨fun vl hl hex => ?_, fun inner p_heap inner_v hex hll => ?_⟩
       · simp only [SymValCtx.plug, SymValCtx.extract?] at hex; split at hex <;> try cases hex
         simp only [Option.bind_eq_some_iff] at hex; rcases hex with ⟨_, hm, hex'⟩
-        exact (srj_list_llbc_disjoint hvp (ih C₂' (by simpa [SymValCtx.insideLoanShr] using hns)) hm).1 bp it hex'
+        exact (srj_list_llbc_disjoint hvp (ih C₂' (by simpa [SymValCtx.insideLoanShr] using hns)) hm).1 vl hl hex'
       · simp only [SymValCtx.plug, SymValCtx.extract?] at hex; split at hex <;> try cases hex
         simp only [Option.bind_eq_some_iff] at hex; rcases hex with ⟨_, hm, hex'⟩
         exact (srj_list_llbc_disjoint hvp (ih C₂' (by simpa [SymValCtx.insideLoanShr] using hns)) hm).2 inner p_heap inner_v hex' hll
     | _ => exact ⟨fun _ _ hex => by simp [SymValCtx.plug, SymValCtx.extract?] at hex, fun _ _ _ hex => by simp [SymValCtx.plug, SymValCtx.extract?] at hex⟩
   | slice hvp _ _ ih =>
     cases C₂ with
+    | hole => exact ⟨fun _ hl hex => by simp only [SymValCtx.plug, SymValCtx.extract?, Option.some.injEq] at hex; subst hex; simp [srjIsAtomicLeaf] at hl,
+      fun _ _ _ hex => by simp [SymValCtx.plug, SymValCtx.extract?] at hex⟩
     | slice _ pre₂ C₂' _ =>
-      refine ⟨fun bp it hex => ?_, fun inner p_heap inner_v hex hll => ?_⟩
+      refine ⟨fun vl hl hex => ?_, fun inner p_heap inner_v hex hll => ?_⟩
       · simp only [SymValCtx.plug, SymValCtx.extract?] at hex; split at hex <;> try cases hex
         simp only [Option.bind_eq_some_iff] at hex; rcases hex with ⟨_, hm, hex'⟩
-        exact (srj_list_llbc_disjoint hvp (ih C₂' (by simpa [SymValCtx.insideLoanShr] using hns)) hm).1 bp it hex'
+        exact (srj_list_llbc_disjoint hvp (ih C₂' (by simpa [SymValCtx.insideLoanShr] using hns)) hm).1 vl hl hex'
       · simp only [SymValCtx.plug, SymValCtx.extract?] at hex; split at hex <;> try cases hex
         simp only [Option.bind_eq_some_iff] at hex; rcases hex with ⟨_, hm, hex'⟩
         exact (srj_list_llbc_disjoint hvp (ih C₂' (by simpa [SymValCtx.insideLoanShr] using hns)) hm).2 inner p_heap inner_v hex' hll
     | _ => exact ⟨fun _ _ hex => by simp [SymValCtx.plug, SymValCtx.extract?] at hex, fun _ _ _ hex => by simp [SymValCtx.plug, SymValCtx.extract?] at hex⟩
   | sliceAtArray =>
     cases C₂ with
+    | hole => exact ⟨fun _ hl hex => by simp only [SymValCtx.plug, SymValCtx.extract?, Option.some.injEq] at hex; subst hex; simp [srjIsAtomicLeaf] at hl,
+      fun _ _ _ hex => by simp [SymValCtx.plug, SymValCtx.extract?] at hex⟩
     | slice _ _ _ _ => exact ⟨fun _ _ _ => rfl, fun _ _ _ _ hll => by simp [symValCtxLLBC?] at hll⟩
     | _ => exact ⟨fun _ _ hex => by simp [SymValCtx.plug, SymValCtx.extract?] at hex, fun _ _ _ hex => by simp [SymValCtx.plug, SymValCtx.extract?] at hex⟩
 

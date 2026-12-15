@@ -2463,7 +2463,7 @@ theorem CharonStateInterp_valToSym_withExtPin
       exact (hfr_sb σ₀ e₀ hg).2 τ₀ hcp
   unfold CharonStateInterpBody
   icases Hbody with ⟨%hwf, %hcoh, %hinj,
-    %⟨hwire, hpin_all, huns, hsbLeaf, hqret, hlocSide, habsSide, hsymBFree, hfAbsFree, hextPin⟩,
+    %⟨hwire, hpin_all, huns, hsbLeaf, hqret, hlocSide, habsSide, hsymBFree, hfAbsFree, hp6, hextPin⟩,
     #Hsglob, Hloc, Han, Hpoly, HanonMut, #Hbdp, Hdag, HshrDag, Hbag, Hled, HabsLed, Hstat, Hdyn, Hcomp, #Hlb, Hret⟩
   have pbr := hpbr wit hwf hcoh (fun σ₀ e₀ hg => (hfr_sb σ₀ e₀ hg).1)
   have hbdp_w := hbdp wit.llbcLoc wit.llbcAnon
@@ -3312,7 +3312,28 @@ theorem CharonStateInterp_valToSym_withExtPin
       Γ_symB_free := wit.Γ_symB_free, F_abs_free := wit.F_abs_free, callShrBag := wit.callShrBag
       callShrBagRetPinned := wit.callShrBagRetPinned, callShrBagParkedPinned := wit.callShrBagParkedPinned
       callShrSubpinsPinned := wit.callShrSubpinsPinned
-      extShrLoans := wit.extShrLoans, extShrLoansSub := wit.extShrLoansSub }
+      extShrLoans := wit.extShrLoans, extShrLoansSub := wit.extShrLoansSub
+      opaqueSymBBag := wit.opaqueSymBBag }
+  have hp6' : CharonPass6Coh sc γt Ω' env' wit' :=
+    { slotResWitSome := hp6.slotResWitSome
+      ledgerPolyCompat := fun e' he' => by obtain ⟨e, he, rfl⟩ := hled_ent e' he'; exact hp6.ledgerPolyCompat e he
+      absShrAligned := fun B hB ℓ sn hsn s hs hsr => by
+        have hB₀ : B ∈ Ω.abs := habs_eq ▸ hB
+        obtain ⟨h1, hno_sb, htop⟩ := hp6.absShrAligned B hB₀ ℓ sn hsn s hs hsr
+        refine ⟨h1, hno_sb, fun ht => ?_⟩
+        obtain ⟨c1, c2, c3, c4, c5, c6, c7⟩ := htop ht
+        refine ⟨c1, c2, c3, c4, fun σ' hσ' => ?_, c6, c7⟩
+        have hne : σ' ≠ σ := fun heq => by
+          subst heq
+          have h0 := hσ_not_abs B hB₀ (.loanShr ℓ sn) hsn
+          simp only [AbsProjEntry.containsSym] at h0
+          rw [h0] at hσ'; cases hσ'
+        exact (SymValTypedEnv.get?_insert_ne _ hne H_τ a_hi).trans (c5 σ' hσ')
+      endableFlatMut := fun B hB => hp6.endableFlatMut B (habs_eq ▸ hB)
+      opaqueBagCoh := opaqueSymBBagCoherent_of_write_disj hread hwrite
+        (fun e _ => symValHasNoSymB_containsSymB_false v (toAbs_isPlain_implies_hasNoSymB hplain) e.σ)
+        (fun _ _ => by simp [SymVal.containsSymB])
+        hp6.opaqueBagCoh }
   imodintro; iexists env'; iframe Hpool Hψ
   iapply (CharonStateInterp_intro wit'); unfold CharonStateInterpBody
   isplitr; · ipureintro; exact hwf'
@@ -3320,7 +3341,7 @@ theorem CharonStateInterp_valToSym_withExtPin
   isplitr; · ipureintro; exact hinj'
   isplitr; · ipureintro; exact ⟨hwire', hpin_all', huns', hsbLeaf',
     fun e' he' => by obtain ⟨e, he, rfl⟩ := hled_ent e' he'; exact hqret e he,
-    hlocSide', habsSide', hsymBFree, hfAbsFree',
+    hlocSide', habsSide', hsymBFree, hfAbsFree', hp6',
     hExtPin hwf wit.L wit.S wit.slotRes wit.U wit.edges wit.ectx wit.F_abs wit.shrReqs wit.extShrRetired hextPin⟩
   iframe Hsglob Hloc' Han' Hpoly' HanonMut' Hbdp' Hdag' Hshr' Hbag Hled_n Habs_n Hstat_n Hdyn_n Hcomp Hlb Hret
 /-- Default-`extPin` corollary of `CharonStateInterp_valToSym_withExtPin`. -/

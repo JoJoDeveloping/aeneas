@@ -1366,7 +1366,7 @@ theorem srj_boxDerefPtrCoherence_localHole_bot_or_move (env : HiTypeEnv T GF Eff
               (fun C₀ w _ h0 => by cases C₀ <;> simp_all [SymValCtx.plug]) C C_s hns_C).1 hs'
             have hs₀ : (SymHole.localHole x C_s₀).read? Ω = some (.boxDerefPtr bp it) := by
               simp only [SymHole.read?, hx]; first | (rw [← hfold]; exact hdisj) | (rw [hfold]; exact hdisj)
-            rw [hll_eq, (srj_symValCtxLLBC?_disjoint_repl env L S C_s hsh hns_C).1 bp it hs', ← hsame_ll]
+            rw [hll_eq, (srj_symValCtxLLBC?_disjoint_repl env L S C_s hsh hns_C).1 (.boxDerefPtr bp it) rfl hs', ← hsame_ll]
             exact hraw (.localHole x C_s₀) it hs₀
           · have hget_z' : Ω'.getLocal? z = Ω.getLocal? z := by
               change Ω'.locals[z]? = Ω.locals[z]?
@@ -1513,6 +1513,21 @@ theorem CharonStateInterp_eraseAnon_entails_withExtPin
     (fun _ => helim)
     (fun _ _ _ => ⟨fun x w hx => Or.inr (Or.inl ⟨x, w, hx, Rat.le_refl⟩), fun u' w hu => by rw [hget_er] at hu; split at hu; cases hu; exact Or.inr (Or.inr ⟨u', w, hu, Rat.le_refl⟩)⟩)
     hsum_eq hres_eq (srj_boxDerefPtrCoherence_eraseAnon sc.env fr sc.localPty? wit.llbcLoc wit.llbcAnon hlook)
+    (fun σ τ =>
+      ⟨fun h₀ hr₀ => by
+        cases h₀ with
+        | localHole x C => exact ⟨.localHole x C, hr₀⟩
+        | anonHole u' C =>
+          by_cases huu : u' = u
+          · subst huu; simp only [SymHole.read?, hlook] at hr₀; exact False.elim (srj_extract?_symB_false_of_hasNoSymB hnoSymB hr₀)
+          · exact ⟨.anonHole u' C, by simpa [SymHole.read?, hget_er, huu] using hr₀⟩,
+       fun h' hr' => by
+        cases h' with
+        | localHole x C => exact ⟨.localHole x C, hr', fun _ h => h⟩
+        | anonHole u' C =>
+          by_cases huu : u' = u
+          · subst huu; simp [SymHole.read?, hget_er] at hr'
+          · exact ⟨.anonHole u' C, by simpa [SymHole.read?, hget_er, huu] using hr', fun _ h => h⟩⟩)
     extPin (hExtPin wit.L wit.S wit.slotRes wit.U wit.edges wit.ectx wit.F_abs wit.shrReqs wit.extShrRetired)) $$ Hno
   icases (CharonStateInterpBody_erase_anon sc γt γf fr Ω env_exec wit hlook) $$ Han with ⟨%_, %_, _, Han'⟩
   ihave Hpoly' := (OwnAnonPolyVals_erase sc.env γt wit.anonTy? wit.anonApp? wit.llbcAnon Ω hlook) $$ Hpoly
@@ -1723,7 +1738,7 @@ theorem CharonStateInterp_weakenToBot_withExtPin
           | anonHole u' C' =>
             by_cases huu : u' = u
             · subst u'; simp only [SymHole.read?, SymState.getAnon?_setAnon_self] at hs'
-              simpa [holeLLBCVal?, hllu, (srj_symValCtxLLBC?_disjoint_repl_anon sc.env wit.L wit.S C' hsh hns_C).1 bp it hs'] using hraw
+              simpa [holeLLBCVal?, hllu, (srj_symValCtxLLBC?_disjoint_repl_anon sc.env wit.L wit.S C' hsh hns_C).1 (.boxDerefPtr bp it) rfl hs'] using hraw
             · simpa [holeLLBCVal?, hll_ne u' huu] using hraw)
         (fun u' C' _ hrd => by
           by_cases huu : u' = u
@@ -1736,6 +1751,30 @@ theorem CharonStateInterp_weakenToBot_withExtPin
         wit.anonTy? wit.anonApp? wit.F_loc wit.F_anon wit.llbcLoc llbcAnon' hwf' rfl habs hsym_sub hsymb_sub
         hshr_leaf_sub hshr_ty_sub hres_ty_sub hhost_shr_iff (fun ℓ ⟨h', ty', hr⟩ => let ⟨h₀, hr₀⟩ := hmut_1 ℓ ty' ⟨h', hr⟩; ⟨h₀, ty', hr₀⟩) hshr_iff hsb_has_sub hsb_Ω_sub hsym_mem_sub
         hlmut_sub hall_loans_sub hext_mut_sub hlmut_loc hlmut_an hpin_sub hsb_le hsum_eq hres_eq hbdp_upd
+        (fun σ τ =>
+          have hnot_sb : ∀ (C₀ : SymValCtx) (w : SymVal), C₀.insideLoanShr = false → (C₀ = .hole → w = .bot ty) → C₀.plug w ≠ .symB σ τ :=
+            fun C₀ w _ h0 => by cases C₀ <;> simp_all [SymValCtx.plug]
+          ⟨fun h₀ hr₀ => by
+            cases h₀ with
+            | localHole y C' => exact ⟨.localHole y C', hr₀⟩
+            | anonHole u' C' =>
+              by_cases huu : u' = u
+              · subst u'; simp only [SymHole.read?, hu, ← hfold] at hr₀
+                rcases (srj_plug_extract?_disjoint (v_hole := v_mid) hnot_sb C C' hns_C).2 hr₀ with ⟨C'₁, hd, _⟩ | ⟨C_in, hin⟩
+                · exact ⟨.anonHole u C'₁, by simpa [SymHole.read?, SymState.getAnon?_setAnon_self] using hd⟩
+                · exact False.elim (srj_extract?_symB_false_of_hasNoSymB hnoSymB hin)
+              · exact ⟨.anonHole u' C', by simpa [SymHole.read?, SymState.getAnon?_setAnon_ne _ _ (Ne.symm huu)] using hr₀⟩,
+           fun h' hr' => by
+            cases h' with
+            | localHole y C' => exact ⟨.localHole y C', hr', fun _ h => h⟩
+            | anonHole u' C' =>
+              by_cases huu : u' = u
+              · subst u'; simp only [SymHole.read?, SymState.getAnon?_setAnon_self] at hr'
+                obtain ⟨C'₀, hd, hsame⟩ := (srj_plug_extract?_disjoint (v_hole := v_mid) hnot_sb C C' hns_C).1 hr'
+                refine ⟨.anonHole u C'₀, by dsimp only [SymHole.read?]; rw [hu, ← hfold]; exact hd, fun v_ll hll₀ => ?_⟩
+                simpa only [holeLLBCVal?, hllu, (srj_symValCtxLLBC?_disjoint_repl_anon sc.env wit.L wit.S C' hsh hns_C).1 (.symB σ τ) rfl hr', ← hsame] using hll₀
+              · exact ⟨.anonHole u' C', by simpa [SymHole.read?, SymState.getAnon?_setAnon_ne _ _ (Ne.symm huu)] using hr',
+                fun v_ll hll₀ => by simpa [holeLLBCVal?, hll_ne u' huu] using hll₀⟩⟩)
         extPin (hExtPin wit.L wit.S wit.slotRes wit.U wit.edges wit.ectx wit.F_abs wit.shrReqs wit.extShrRetired)
       iintro ⟨Hloc', Han', Hpoly', HanMut'⟩ Hno Hψ
       ihave Hno' := hclose $$ Hno
@@ -1963,6 +2002,32 @@ theorem CharonStateInterp_weakenToBot_withExtPin
       (fun ℓ τ₂ u w hc hu => by simp only [loanMutEraseTyCompat, Bool.and_eq_true, List.all_eq_true] at hc; exact hc.1.2 (u, w) ((Ω.getAnon?_eq_some_iff_mem_toList u w).mp hu))
       hpin_sub hsb_le hsum_eq hres_eq
       (srj_boxDerefPtrCoherence_localHole_bot_or_move sc.env wit.L wit.S sc.localPty? hx hfold hns_C hbdp.alive' hll_ne hll_x (Or.inl ⟨rfl, rfl⟩))
+      (fun σ τ =>
+        have hnot_sb : ∀ (C₀ : SymValCtx) (w : SymVal), C₀.insideLoanShr = false → (C₀ = .hole → w = .bot ty) → C₀.plug w ≠ .symB σ τ :=
+          fun C₀ w _ h0 => by cases C₀ <;> simp_all [SymValCtx.plug]
+        ⟨fun h₀ hr₀ => by
+          cases h₀ with
+          | anonHole w C' => exact ⟨.anonHole w C', hr₀⟩
+          | localHole y C' =>
+            by_cases hyx : y = x
+            · subst y; simp only [SymHole.read?, hx, ← hfold] at hr₀
+              rcases (srj_plug_extract?_disjoint (v_hole := v_mid) hnot_sb C C' hns_C).2 hr₀ with ⟨C'₁, hd, _⟩ | ⟨C_in, hin⟩
+              · exact ⟨.localHole x C'₁, by simpa [SymHole.read?, SymState.getLocal?_setLocal_self] using hd⟩
+              · exact False.elim (srj_extract?_symB_false_of_hasNoSymB hnoSymB hin)
+            · exact ⟨.localHole y C', by simpa [SymHole.read?, SymState.getLocal?_setLocal_ne _ _ (Ne.symm hyx)] using hr₀⟩,
+         fun h' hr' => by
+          cases h' with
+          | anonHole w C' => exact ⟨.anonHole w C', hr', fun _ h => h⟩
+          | localHole y C' =>
+            by_cases hyx : y = x
+            · subst y; simp only [SymHole.read?, SymState.getLocal?_setLocal_self] at hr'
+              have hC_ne : C ≠ .hole := fun hC => by subst hC; cases C' <;> simp [SymValCtx.plug, SymValCtx.extract?] at hr'
+              obtain ⟨τ_x, τ_sub, repl, hsh, hll_eq⟩ := hll_x hC_ne
+              obtain ⟨C'₀, hd, hsame⟩ := (srj_plug_extract?_disjoint (v_hole := v_mid) hnot_sb C C' hns_C).1 hr'
+              refine ⟨.localHole x C'₀, by dsimp only [SymHole.read?]; rw [hx, ← hfold]; exact hd, fun v_ll hll₀ => ?_⟩
+              simpa only [holeLLBCVal?, hll_eq, (srj_symValCtxLLBC?_disjoint_repl sc.env wit.L wit.S C' hsh hns_C).1 (.symB σ τ) rfl hr', ← hsame] using hll₀
+            · exact ⟨.localHole y C', by simpa [SymHole.read?, SymState.getLocal?_setLocal_ne _ _ (Ne.symm hyx)] using hr',
+              fun v_ll hll₀ => by simpa [holeLLBCVal?, hll_ne y hyx] using hll₀⟩⟩)
       extPin (hExtPin wit.L wit.S wit.slotRes wit.U wit.edges wit.ectx wit.F_abs wit.shrReqs wit.extShrRetired)
     ihave Hno' := hclose $$ Hno
     icases Hno' $$ [Hloc' Han Hpoly' HanMut'] with ⟨%wit', Hbody''⟩
@@ -2612,7 +2677,7 @@ theorem CharonStateInterp_moveToAnon_withExtPin
                     (fun C₀ w hns₀ h0 => by cases C₀ <;> simp_all [SymValCtx.insideLoanShr, SymValCtx.plug]) C C' hns_C).1 hs'
                   have hll_raw : holeLLBCVal? wit.llbcLoc llbcAnon' (.anonHole u₀ C') = holeLLBCVal? wit.llbcLoc wit.llbcAnon (.anonHole u₀ C'₀) := by
                     simp only [holeLLBCVal?, hll'_eq, hll1_eq, huu, ↓reduceIte]; rw [hsame_ll]
-                    exact (srj_symValCtxLLBC?_disjoint_repl_anon sc.env wit.L wit.S C' hsh hns_C).1 bp it hs'
+                    exact (srj_symValCtxLLBC?_disjoint_repl_anon sc.env wit.L wit.S C' hsh hns_C).1 (.boxDerefPtr bp it) rfl hs'
                   rw [hll_raw]
                   exact hraw (.anonHole u₀ C'₀) it (by dsimp only [SymHole.read?]; rw [hu₀, ← hfold]; exact hdisj)
                 · simpa [holeLLBCVal?, hll'_eq, hll1_eq, huu, hu0] using hraw (.anonHole u' C') it (by simpa [Ω', SymHole.read?, SymState.getAnon?_setAnon_ne _ _ (Ne.symm huu), SymState.getAnon?_setAnon_ne _ _ (Ne.symm hu0)] using hs'))
@@ -2622,7 +2687,39 @@ theorem CharonStateInterp_moveToAnon_withExtPin
         wit.F_loc F_anon' wit.llbcLoc llbcAnon' hwf' rfl habs₁ hsym_sub hsymb_sub
         hshr_leaf_sub hshr_ty_sub hres_ty_sub hhost_shr_iff hhost_mut_sub hshr_iff
         hsb_has_sub hsb_Ω_sub hsym_mem_sub hlmut_sub hall_loans_sub hext_mut_sub hlmut_loc hlmut_an
-        hpin_sub hsb_le hsum_eq hres_eq hbdp_upd extPin
+        hpin_sub hsb_le hsum_eq hres_eq hbdp_upd
+        (fun σ τ =>
+          have hnot_sb : ∀ (C₀ : SymValCtx) (w : SymVal), C₀.insideLoanShr = false → (C₀ = .hole → w = .bot ty) → C₀.plug w ≠ .symB σ τ :=
+            fun C₀ w _ h0 => by cases C₀ <;> simp_all [SymValCtx.plug]
+          ⟨fun h₀ hr₀ => by
+            cases h₀ with
+            | localHole y C' => exact ⟨.localHole y C', hr₀⟩
+            | anonHole u' C' =>
+              have hne : u' ≠ u := fun he => by subst he; simp [SymHole.read?, hfresh] at hr₀
+              by_cases hu0 : u' = u₀
+              · subst u'; simp only [SymHole.read?, hu₀, ← hfold] at hr₀
+                rcases (srj_plug_extract?_disjoint (v_hole := v_mid) hnot_sb C C' hns_C).2 hr₀ with ⟨C'₁, hd, _⟩ | ⟨C_in, hin⟩
+                · exact ⟨.anonHole u₀ C'₁, by simpa [Ω', SymHole.read?, SymState.getAnon?_setAnon_ne _ _ hne_u, SymState.getAnon?_setAnon_self] using hd⟩
+                · exact ⟨.anonHole u C_in, by simpa [Ω', SymHole.read?, SymState.getAnon?_setAnon_self] using hin⟩
+              · exact ⟨.anonHole u' C', by simpa [Ω', SymHole.read?, SymState.getAnon?_setAnon_ne _ _ (Ne.symm hne), SymState.getAnon?_setAnon_ne _ _ (Ne.symm hu0)] using hr₀⟩,
+           fun h' hr' => by
+            cases h' with
+            | localHole y C' => exact ⟨.localHole y C', hr', fun _ h => h⟩
+            | anonHole u' C' =>
+              by_cases huu : u' = u
+              · subst u'; simp only [Ω', SymHole.read?, SymState.getAnon?_setAnon_self] at hr'
+                refine ⟨.anonHole u₀ (C.comp C'), by simpa [SymHole.read?, hu₀, SymValCtx.extract?_comp, ← hfold] using hr', fun v_ll hll₀ => ?_⟩
+                simp only [holeLLBCVal?, srj_symValCtxLLBC?_comp, Option.bind_eq_some_iff] at hll₀
+                rcases hll₀ with ⟨w_sub, hw_sub, hraw_w⟩
+                simpa [holeLLBCVal?, hll'_eq, ↓reduceIte, srj_symValCtxLLBC?_eq_of_anonCtxShape hsh hw_sub] using hraw_w
+              · by_cases hu0 : u' = u₀
+                · subst u'; simp only [Ω', SymHole.read?, SymState.getAnon?_setAnon_ne _ _ (Ne.symm huu), SymState.getAnon?_setAnon_self] at hr'
+                  obtain ⟨C'₀, hd, hsame⟩ := (srj_plug_extract?_disjoint (v_hole := v_mid) hnot_sb C C' hns_C).1 hr'
+                  refine ⟨.anonHole u₀ C'₀, by dsimp only [SymHole.read?]; rw [hu₀, ← hfold]; exact hd, fun v_ll hll₀ => ?_⟩
+                  simpa only [holeLLBCVal?, hll'_eq, hll1_eq, huu, ↓reduceIte, (srj_symValCtxLLBC?_disjoint_repl_anon sc.env wit.L wit.S C' hsh hns_C).1 (.symB σ τ) rfl hr', ← hsame] using hll₀
+                · exact ⟨.anonHole u' C', by simpa [Ω', SymHole.read?, SymState.getAnon?_setAnon_ne _ _ (Ne.symm huu), SymState.getAnon?_setAnon_ne _ _ (Ne.symm hu0)] using hr',
+                  fun v_ll hll₀ => by simpa [holeLLBCVal?, hll'_eq, hll1_eq, huu, hu0] using hll₀⟩⟩)
+        extPin
         (hExtPin wit.L wit.S wit.slotRes wit.U wit.edges wit.ectx wit.F_abs wit.shrReqs wit.extShrRetired)
       iintro ⟨Hloc', Han', Hpoly', HanMut'⟩ Hno Hψ
       ihave Hno' := hclose $$ Hno
@@ -2729,6 +2826,39 @@ theorem CharonStateInterp_moveToAnon_withExtPin
       (srj_boxDerefPtrCoherence_localHole_bot_or_move sc.env wit.L wit.S sc.localPty? hx hfold hns_C hlok.bdp.alive'
         (fun y hne => by simp [llbcLoc', hne]) (fun _ => ⟨τ_x, τ_sub, repl, hsh, by simp [llbcLoc']⟩)
         (Or.inr ⟨u, hfresh, rfl, hv_eq, (fun _ => ⟨τ_x, τ_sub, repl, hsh⟩), rfl⟩))
+      (fun σ τ =>
+        have hnot_sb : ∀ (C₀ : SymValCtx) (w : SymVal), C₀.insideLoanShr = false → (C₀ = .hole → w = .bot ty) → C₀.plug w ≠ .symB σ τ :=
+          fun C₀ w _ h0 => by cases C₀ <;> simp_all [SymValCtx.plug]
+        ⟨fun h₀ hr₀ => by
+          cases h₀ with
+          | anonHole w C' =>
+            have hne : w ≠ u := fun he => by subst he; simp [SymHole.read?, hfresh] at hr₀
+            exact ⟨.anonHole w C', by simpa [Ω', SymHole.read?, SymState.getAnon?_setAnon_ne _ _ (Ne.symm hne)] using hr₀⟩
+          | localHole y C' =>
+            by_cases hyx : y = x
+            · subst y; simp only [SymHole.read?, hx, ← hfold] at hr₀
+              rcases (srj_plug_extract?_disjoint (v_hole := v_mid) hnot_sb C C' hns_C).2 hr₀ with ⟨C'₁, hd, _⟩ | ⟨C_in, hin⟩
+              · exact ⟨.localHole x C'₁, by simpa [Ω', SymHole.read?, SymState.setAnon, SymState.getLocal?_setLocal_self] using hd⟩
+              · exact ⟨.anonHole u C_in, by simpa [Ω', SymHole.read?, SymState.getAnon?_setAnon_self] using hin⟩
+            · exact ⟨.localHole y C', by simpa [Ω', SymHole.read?, SymState.setAnon, SymState.getLocal?_setLocal_ne _ _ (Ne.symm hyx)] using hr₀⟩,
+         fun h' hr' => by
+          cases h' with
+          | localHole y C' =>
+            by_cases hyx : y = x
+            · subst y; simp only [Ω', SymHole.read?, SymState.setAnon, SymState.getLocal?_setLocal_self] at hr'
+              obtain ⟨C'₀, hd, hsame⟩ := (srj_plug_extract?_disjoint (v_hole := v_mid) hnot_sb C C' hns_C).1 hr'
+              refine ⟨.localHole x C'₀, by dsimp only [SymHole.read?]; rw [hx, ← hfold]; exact hd, fun v_ll hll₀ => ?_⟩
+              simpa only [holeLLBCVal?, llbcLoc', ↓reduceIte, (srj_symValCtxLLBC?_disjoint_repl sc.env wit.L wit.S C' hsh hns_C).1 (.symB σ τ) rfl hr', ← hsame] using hll₀
+            · exact ⟨.localHole y C', by simpa [Ω', SymHole.read?, SymState.setAnon, SymState.getLocal?_setLocal_ne _ _ (Ne.symm hyx)] using hr',
+              fun v_ll hll₀ => by simpa [holeLLBCVal?, llbcLoc', hyx] using hll₀⟩
+          | anonHole w C' =>
+            by_cases hwu : w = u
+            · subst w; simp only [Ω', SymHole.read?, SymState.getAnon?_setAnon_self] at hr'
+              refine ⟨.localHole x (C.comp C'), by simpa [SymHole.read?, hx, SymValCtx.extract?_comp, ← hfold, SymValCtx.extract?_plug] using hr', fun v_ll hll₀ => ?_⟩
+              rw [holeLLBCVal?, srj_symValCtxLLBC?_comp, (symValCtxLLBC?_of_ownValCtxShape hsh).1, Option.bind_some] at hll₀
+              simpa [holeLLBCVal?, llbcAnon'] using hll₀
+            · exact ⟨.anonHole w C', by simpa [Ω', SymHole.read?, SymState.getAnon?_setAnon_ne _ _ (Ne.symm hwu)] using hr',
+              fun v_ll hll₀ => by simpa [holeLLBCVal?, llbcAnon', hwu] using hll₀⟩⟩)
       extPin (hExtPin wit.L wit.S wit.slotRes wit.U wit.edges wit.ectx wit.F_abs wit.shrReqs wit.extShrRetired)
     have hloc_fin : OwnLocalSlots sc.env wit.L wit.Γ wit.Γ_symB wit.S γt γf fr sc.localTy? sc.localPty? sc.argCount wit.F_loc sc.dropRoot? llbcLoc' (Ω.setLocal x (.live (C.plug (.bot ty)))) =
         OwnLocalSlots sc.env wit.L wit.Γ wit.Γ_symB wit.S γt γf fr sc.localTy? sc.localPty? sc.argCount wit.F_loc sc.dropRoot? llbcLoc' Ω' := by

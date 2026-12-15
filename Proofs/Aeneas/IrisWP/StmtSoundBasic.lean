@@ -1928,18 +1928,37 @@ theorem stmtSound_assign_boxAdt_hdr
              else
               (∀ st' : AstState T ctx ci rest, ⌜Thread.SameRuntime st.th st'.th⌝ -∗
                 LAstWP ctx ci TermPost ci.entryMask rest post st')))) := by
-    iintro _ %mDest %mRval %mmDest %mmRval %⟨_, hmrv, _, _⟩
+    iintro _ %mDest %mRval %mmDest %mmRval %⟨_, hmrv, _, hvi⟩
     exfalso
-    have hty_ex : ∃ destTyId, TyLowers ctx.krate ctx.ptrSize pc.bundle dest.ty.erase destTyId := by
+    have hty_ex : ∃ destTyId, TyLowers ctx.krate ctx.ptrSize pc.bundle dest.ty.erase destTyId ∧
+        ((∃ v, mRval = .UnOp (.Cast (.Transmute destTyId)) v) ∨ (∃ vals, mRval = .Tuple vals destTyId)) := by
       unfold RvalueLowers checkRvalueLowers at hmrv
       dsimp only at hmrv
       split at hmrv
-      · split at hmrv <;> first | exact ⟨_, ((Bool.and_eq_true _ _).mp hmrv).1⟩ | cases hmrv
+      · split at hmrv <;> first | exact ⟨_, ((Bool.and_eq_true _ _).mp hmrv).1, Or.inl ⟨_, rfl⟩⟩ | cases hmrv
       · split at hmrv
-        · split at hmrv <;> first | exact ⟨_, ((Bool.and_eq_true _ _).mp hmrv).1⟩ | cases hmrv
-        · split at hmrv <;> first | exact ⟨_, ((Bool.and_eq_true _ _).mp hmrv).1⟩ | cases hmrv
-    obtain ⟨destTyId, hty⟩ := hty_ex
-    exact hypOps.assign_boxAdt_tyLowers_impossible ⟨s₀, s₁, hs₀, hrv⟩ htyDest htyEq hboxTy hty
+        · split at hmrv <;> first | exact ⟨_, ((Bool.and_eq_true _ _).mp hmrv).1, Or.inl ⟨_, rfl⟩⟩ | cases hmrv
+        · split at hmrv <;> first | exact ⟨_, ((Bool.and_eq_true _ _).mp hmrv).1, Or.inr ⟨_, rfl⟩⟩ | cases hmrv
+    obtain ⟨destTyId, hty, hmrv_shape⟩ := hty_ex
+    have hres_ty : ∃ mTy, resolvePolyTy? T pc.bundle ctx.κ.monoEnv destTyId = .ok mTy := by
+      rcases hmrv_shape with ⟨v, rfl⟩ | ⟨vals, rfl⟩
+      · cases hvi with
+        | unOp _ _ _ _ _ hlow =>
+          unfold lowerUnOpExpr? at hlow; dsimp only at hlow
+          cases hr : resolvePolyTy? T pc.bundle ctx.κ.monoEnv destTyId with
+          | error _ => simp [hr, Bind.bind, Except.bind] at hlow
+          | ok mTy => exact ⟨mTy, rfl⟩
+      · cases hvi with
+        | tuple _ _ _ mTy hr _ => exact ⟨mTy, hr⟩
+    obtain ⟨mTy, hr_ty⟩ := hres_ty
+    have hres_ex : ∃ rty, ctx.κ.resolvePoly? destTyId false 64 = .ok rty := by
+      unfold resolvePolyTy? at hr_ty
+      cases hr : ctx.κ.resolvePoly? destTyId false 64 with
+      | error _ =>
+        have hr' : MiniRust.Poly.resolvePoly? T pc.bundle ctx.κ.monoEnv destTyId false 64 = .error _ := hr
+        simp [hr', Functor.map, Except.map] at hr_ty
+      | ok rty => exact ⟨rty, rfl⟩
+    exact hypOps.assign_boxAdt_tyLowers_impossible ⟨s₀, s₁, hs₀, hrv⟩ htyDest htyEq hboxTy hty hres_ex
   have hstep2 : P ⊢@{IProp GF}
       ∀ (ptrTmp : Nat) (extraTmps : List Nat) (mDest : PolyPlaceExpr) (destTyId : PolyTyId)
         (withRetag : Bool) (initStmts boxSlice : List PolyStatement) (mRestBox : List _root_.MiniRust.Statement),
