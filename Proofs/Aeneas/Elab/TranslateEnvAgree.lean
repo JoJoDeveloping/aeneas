@@ -17,7 +17,14 @@ namespace Aeneas.Elab
 
 open Aeneas.Sym
 open Aeneas.Sym.Checker
-open MiniRust.LLBC
+open MiniRust.LLBC (
+  TypeDeclId FunDeclId GlobalDeclId TraitDeclId TraitImplId VariantId FieldId
+  LocalId BbId TypeVarId ConstVarId TraitClauseId AssocTypeId AssocConstId MethodId
+  IntTy UIntTy IntegerTy IntegerValue ScalarTy TargetInfo RefKind BuiltinTy DbVar
+  OverflowMode BinOp BorrowKind BuiltinFunId NullOp DropKind ItemMeta MarkerTraits
+  GlobalReloc RawDiscriminator RawReprOptions RuntimeChecks
+)
+open MiniRust.LLBC.Reg
 open Aeneas.Std
 open Aeneas.ITree
 open _root_.ITree (Effect ITree ITreeF)
@@ -178,7 +185,7 @@ decreasing_by
     | (apply Prod.Lex.left; omega)
     | (apply Prod.Lex.right; simp +arith at *; try omega))
 
-private theorem SymTy.sizeOf_eraseAllRegions_pattern (base : SymTy) (pat : TypePattern) :
+private theorem SymTy.sizeOf_eraseAllRegions_pattern (base : SymTy) (pat : TcbTypePattern) :
     sizeOf base.eraseAllRegions < sizeOf (SymTy.pattern base pat).eraseAllRegions := by
   simp only [SymTy.eraseAllRegions, SymTy.substRegion, SymTy.pattern.sizeOf_spec]
   omega

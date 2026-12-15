@@ -21,7 +21,9 @@ namespace LLBC
 open _root_.Iris _root_.Iris.Std _root_.Iris.Algebra _root_.Iris.BI _root_.Iris.COFE _root_.Iris.ORA
 open _root_.Iris.ProofMode
 open _root_.IrisITree
-open _root_.Specr _root_.MiniRust _root_.MiniRust.Poly _root_.MiniRust.Iris _root_.LLBC.Poly
+open _root_.Specr _root_.MiniRust _root_.MiniRust.Iris _root_.LLBC.Poly
+open _root_.MiniRust.Poly hiding CalleeInst ConstInst PlaceInstCore ValueListInst ValueInst
+  PlaceInst ArgInst StmtInst StmtListInst TermInst BlockInst StandardFunInst FunInst
 open LLBC.IrisExt
 
 /-! ## Section 1: `PolyFnSpec`, `LAllPolyAndUnsafeSpecs`, Mutual Löb, & Safe+Unsafe Linking -/
@@ -683,8 +685,8 @@ theorem resolveCalleeFull?_fun_of_buildCalleeInstCtx
     (hShareable : ∀ pty ∈ fref.typeArgs, ShareablePoly κ_caller pty)
     (cArgs : List Int) (trSpecs : List (TraitClauseSpec T GF pc))
     (hc : fref.constArgs.mapM (resolveConstInt? T pc.bundle κ_caller.monoEnv) = .ok cArgs)
-    (htr : resolveTraitRefsWithParents? T pc.bundle κ_caller.monoEnv fref.traitRefs =
-      .ok (trSpecs.map (·.resolvedRef), [])) :
+    (htr : fref.traitRefs.mapM (MiniRust.Poly.resolveTraitRef? T pc.bundle κ_caller.monoEnv) =
+      .ok (trSpecs.map (·.resolvedRef))) :
     resolveCalleeFull? T pc.bundle κ_caller.monoEnv (.Fun fref) =
       .ok (.mono
         { funId := fref.funId,
@@ -2137,72 +2139,49 @@ private theorem except_bind_eq_ok {α β : Type} {x : Except String α} {f : α 
 local macro "dyn_tramp_tail_rawRecv" : tactic => `(tactic| (
   intro h
   split at h <;> try (cases h; done)
+  try dsimp only at h
+  try simp (config := { zeta := false }) only [bind, Except.bind, Pure.pure, Except.pure, throw,
+    MonadExcept.throw, throwThe, MonadExceptOf.throw] at h
+  have h2 := except_bind_eq_ok h; clear h; obtain ⟨argTys, _, h⟩ := h2
+  have h3 := except_bind_eq_ok h; clear h; obtain ⟨retTy, _, h⟩ := h3
+  split at h <;> try (cases h; done)
   split at h
-  all_goals
+  · try dsimp only at h
+    try simp (config := { zeta := false }) only [bind, Except.bind, Pure.pure, Except.pure] at h
+    have h5 := except_bind_eq_ok h; clear h; obtain ⟨_, _, h⟩ := h5
+    have h6 := except_bind_eq_ok h; clear h; obtain ⟨_, _, h⟩ := h6
+    simp only [Pure.pure, Except.pure, Except.ok.injEq, Prod.mk.injEq, Option.some.injEq] at h
+    exact ⟨_, h.2.1.symm⟩
+  · split at h <;> try (cases h; done)
     try dsimp only at h
-    try simp (config := { zeta := false }) only [bind, Except.bind, Pure.pure, Except.pure, throw,
-      MonadExcept.throw, throwThe, MonadExceptOf.throw] at h
-    have h2 := except_bind_eq_ok h; clear h; obtain ⟨argTys, _, h⟩ := h2
-    have h3 := except_bind_eq_ok h; clear h; obtain ⟨retTy, _, h⟩ := h3
-    split at h <;> try (cases h; done)
-    split at h
-    · try dsimp only at h
-      try simp (config := { zeta := false }) only [bind, Except.bind, Pure.pure, Except.pure] at h
-      split at h
-      · simp only [Except.ok.injEq, Prod.mk.injEq, Option.some.injEq] at h
-        exact ⟨_, h.2.1.symm⟩
-      · have h5 := except_bind_eq_ok h; clear h; obtain ⟨_, _, h⟩ := h5
-        have h6 := except_bind_eq_ok h; clear h; obtain ⟨_, _, h⟩ := h6
-        split at h
-        · simp only [Pure.pure, Except.pure, Except.ok.injEq, Prod.mk.injEq, Option.some.injEq] at h
-          exact ⟨_, h.2.1.symm⟩
-        · split at h <;> try (cases h; done)
-          split at h <;> try (cases h; done)
-          all_goals
-            (split at h <;> try (cases h; done)
-             simp only [Pure.pure, Except.pure, Except.ok.injEq, Prod.mk.injEq, Option.some.injEq] at h
-             exact ⟨_, h.2.1.symm⟩)
-    · split at h <;> try (cases h; done)
-      try dsimp only at h
-      try simp (config := { zeta := false }) only [bind, Except.bind, Pure.pure, Except.pure] at h
-      split at h
-      · simp only [Except.ok.injEq, Prod.mk.injEq] at h
-        cases h.2.1
-      · have h5 := except_bind_eq_ok h; clear h; obtain ⟨_, _, h⟩ := h5
-        have h6 := except_bind_eq_ok h; clear h; obtain ⟨_, _, h⟩ := h6
-        split at h
-        · simp only [Pure.pure, Except.pure, Except.ok.injEq, Prod.mk.injEq] at h
-          cases h.2.1
-        · split at h <;> try (cases h; done)
-          split at h <;> try (cases h; done)
-          all_goals
-            (split at h <;> try (cases h; done)
-             simp only [Pure.pure, Except.pure, Except.ok.injEq, Prod.mk.injEq] at h
-             cases h.2.1)))
+    try simp (config := { zeta := false }) only [bind, Except.bind, Pure.pure, Except.pure] at h
+    have h5 := except_bind_eq_ok h; clear h; obtain ⟨_, _, h⟩ := h5
+    have h6 := except_bind_eq_ok h; clear h; obtain ⟨_, _, h⟩ := h6
+    simp only [Pure.pure, Except.pure, Except.ok.injEq, Prod.mk.injEq] at h
+    cases h.2.1))
 
-/-- Whenever `internDynDispatchTrampoline?` succeeds with `some rawRecvTy`, `rawRecvTy` is
+/-- Whenever `buildDynTrampolineSpec?` succeeds with `some rawRecvTy`, `rawRecvTy` is
     necessarily `.Raw (.VTablePointer tn)` for some trait name `tn`. -/
-theorem internDynDispatchTrampoline?_some_rawRecvTy (bundle : PolyBundle)
+theorem buildDynTrampolineSpec?_some_rawRecvTy (bundle : PolyBundle)
     (tid : Nat) (dynTys : List ResolvedTy) (dynConsts : List Int) (methodId : Nat)
     (mCallTys : List ResolvedTy) (mCallConsts : List Int)
     (mCallTrs : List ResolvedTraitRef)
-    (dynAssocs : List (Nat × Nat × List Nat × Option ResolvedTy))
+    (dynAssocs : List (Nat × Nat × List Nat × Option NominalTyKey))
     (dynAssocDestructs : List (Nat × Nat × List Nat × AssocDestructInfo))
     (dynSuperPath : List Nat)
-    (dynAssocArgKeys : List (Option DynTraitArgKey))
-    (dynAssocValKeys : List NominalTyKey)
+    (dynAssocTraitArgs : List (Option DynTraitArgKey))
     (dynNonSelfArgKey? : Option DynTraitArgKey)
-    (st0 st1 : MonoState) (fnName : FnName) (rawRecvTy : PtrType)
-    (h : internDynDispatchTrampoline? T bundle tid dynTys dynConsts methodId
+    (cacheKey : DynTrampKey) (rawRecvTy : PtrType) (fn : Function)
+    (h : buildDynTrampolineSpec? T bundle tid dynTys dynConsts methodId
       mCallTys mCallConsts mCallTrs dynAssocs dynAssocDestructs dynSuperPath
-      dynAssocArgKeys dynAssocValKeys dynNonSelfArgKey? st0 = .ok (fnName, some rawRecvTy, st1)) :
+      dynAssocTraitArgs dynNonSelfArgKey? = .ok (cacheKey, some rawRecvTy, fn)) :
     ∃ tn, rawRecvTy = .Raw (.VTablePointer tn) := by
-  unfold internDynDispatchTrampoline? at h
+  unfold buildDynTrampolineSpec? at h
   have h1 := except_bind_eq_ok h; clear h; obtain ⟨td, _, h⟩ := h1
   dsimp (config := { zeta := false }) only at h
-  extract_lets _ _ _ _ _ _ jp at h
-  have hjp : ∀ (x : Nat × Nat × List (Nat × Nat)),
-      jp x = .ok (fnName, some rawRecvTy, st1) → ∃ tn, rawRecvTy = .Raw (.VTablePointer tn) := by
+  extract_lets jp at h
+  have hjp : ∀ (x : Nat × Nat × List (Nat × Nat) × List Nat),
+      jp x = .ok (cacheKey, some rawRecvTy, fn) → ∃ tn, rawRecvTy = .Raw (.VTablePointer tn) := by
     intro x hx
     dsimp only [jp] at hx
     revert hx; dyn_tramp_tail_rawRecv
@@ -2260,15 +2239,17 @@ theorem internDynDispatchTrampoline?_some_rawRecvTy (bundle : PolyBundle)
           | some vtd =>
             simp (config := { zeta := false }) only [h4] at h
             cases h5 : (if (!dynSuperPath.isEmpty) = true then
-                resolveSuperTraitSlotPathByCids? bundle vtd.id dynSuperPath tid
+                (resolveSuperTraitSlotPathByCids? bundle vtd.id dynSuperPath tid).map (·, dynSuperPath)
               else
-                findSuperTraitSlotPath? bundle vtd.id tid) with
+                findSuperTraitPaths? bundle vtd.id tid) with
             | none => simp (config := { zeta := false }) only [h5] at h; cases h
             | some spath =>
               simp (config := { zeta := false }) only [h5] at h
               dsimp only at h
               simp only [Except.pure] at h
               exact hjp _ h
+
+abbrev internDynDispatchTrampoline?_some_rawRecvTy := @buildDynTrampolineSpec?_some_rawRecvTy
 
 /-- Shared core rule for calling a known `fnName` (at `fnPtr`) with uninitialized destination
     in `LCfgWP`, given `lfn_spec pc TermPost callee_fn spec` in the step premise. -/
@@ -3668,10 +3649,9 @@ theorem lcfg_termInst_call_dyn_byval_uninit (hwide : Target.WidePtrWf T)
     | cons harg0 _ => cases harg0
   | callNoopDestruct => contradiction
   | callDynByVal =>
-    rename_i _hres _hfn hex _hargs _hdest
-    obtain ⟨st0, st1, _, htramp, _⟩ := hex
-    obtain ⟨tn, htn⟩ := internDynDispatchTrampoline?_some_rawRecvTy pc.bundle _ _ _ _ _ _ _ _ _ _ _ _ _ _ _
-      fnName rawRecvTy htramp
+    rename_i _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ htramp _ _ _ _
+    obtain ⟨tn, htn⟩ := buildDynTrampolineSpec?_some_rawRecvTy pc.bundle _ _ _ _ _ _ _ _ _ _ _ _ _
+      rawRecvTy _ htramp
     subst htn
     exact lcfg_call_poly_dyn_byval_uninit hwide κ_caller γt γf TermPost tid exits callers caller_fr up
       blk fnName pConv recvPlace (.VTablePointer tn) rest mRet ⟨mkName nb⟩
@@ -3748,10 +3728,9 @@ theorem lcfg_termInst_call_dyn_byval_live (hwide : Target.WidePtrWf T)
     | cons harg0 _ => cases harg0
   | callNoopDestruct => contradiction
   | callDynByVal =>
-    rename_i _hres _hfn hex _hargs _hdest
-    obtain ⟨st0, st1, _, htramp, _⟩ := hex
-    obtain ⟨tn, htn⟩ := internDynDispatchTrampoline?_some_rawRecvTy pc.bundle _ _ _ _ _ _ _ _ _ _ _ _ _ _ _
-      fnName rawRecvTy htramp
+    rename_i _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ htramp _ _ _ _
+    obtain ⟨tn, htn⟩ := buildDynTrampolineSpec?_some_rawRecvTy pc.bundle _ _ _ _ _ _ _ _ _ _ _ _ _
+      rawRecvTy _ htramp
     subst htn
     exact lcfg_call_poly_dyn_byval_live hwide κ_caller γt γf TermPost tid exits callers caller_fr up
       blk fnName pConv recvPlace (.VTablePointer tn) rest mRet ⟨mkName nb⟩

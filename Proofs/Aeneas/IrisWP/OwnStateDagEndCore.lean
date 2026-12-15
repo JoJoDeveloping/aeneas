@@ -17,7 +17,13 @@ namespace Aeneas.IrisWP
 
 open _root_.Iris _root_.Iris.Std _root_.Iris.Algebra _root_.Iris.BI _root_.Iris.ProofMode
 open _root_.IrisITree
-open _root_.Specr _root_.MiniRust _root_.MiniRust.Poly _root_.MiniRust.Iris _root_.MiniRust.LLBC
+open _root_.Specr _root_.MiniRust _root_.MiniRust.Poly _root_.MiniRust.Iris
+open _root_.MiniRust.LLBC (TypeDeclId FunDeclId GlobalDeclId TraitDeclId TraitImplId VariantId
+  FieldId LocalId BbId TypeVarId ConstVarId TraitClauseId AssocTypeId AssocConstId MethodId IntTy
+  UIntTy IntegerTy IntegerValue ScalarTy TargetInfo RefKind BuiltinTy DbVar OverflowMode BinOp
+  BorrowKind BuiltinFunId NullOp DropKind ItemMeta MarkerTraits GlobalReloc RawDiscriminator
+  RawReprOptions RuntimeChecks TypePattern FnPtr)
+open _root_.MiniRust.LLBC.Reg (Crate FunDecl)
 open _root_.LLBC _root_.LLBC.Poly _root_.LLBC.IrisExt _root_.LLBC.Showcases
 open _root_.Aeneas.HiRel _root_.Aeneas.Stdlib _root_.Aeneas.Sym _root_.Aeneas.ITree
 
@@ -1427,7 +1433,7 @@ theorem dagEnd_projSlotTyCoherent_release {allowNested : Bool} {aid : AbsId}
         · exact Or.inr (Or.inr ⟨A, hA, e, he, hs⟩)
     exact hcoh σ r τ₁ τ₂ (hback τ₁ h1) (hback τ₂ h2)
   | @borrowMut Ω _ ℓ₀ v' ty₀ _ _ _ u σ₀ _ _ _ _ hfreshSym _ _ _ ih =>
-    refine ih fun σ r τ₁ τ₂ h1 h2 => ?_
+    refine ih fun σ r τ₁ τ₂ h1 h2 heq => ?_
     let Ω_step :=
       let Ω₁ := Ω.setAnon u (.borrowMut ℓ₀ (SymVal.mkSym σ₀ ty₀))
       if ty₀.hasBorrows then { Ω₁ with abs := depositChildProjLoans aid σ₀ ty₀ Ω₁.abs } else Ω₁
@@ -1464,7 +1470,7 @@ theorem dagEnd_projSlotTyCoherent_release {allowNested : Bool} {aid : AbsId}
             exact Or.inl (Or.inr ⟨Or.inr (Or.inr ⟨A, hA, e, he, hs⟩), hreg⟩)
     rcases hsplit_pt τ₁ h1 with h1₀ | ⟨rfl, rfl⟩
     · rcases hsplit_pt τ₂ h2 with h2₀ | ⟨rfl, rfl⟩
-      · exact hcoh σ r τ₁ τ₂ h1₀ h2₀
+      · exact hcoh σ r τ₁ τ₂ h1₀ h2₀ heq
       · exact absurd h1₀ (dagEnd_not_symStateProjTyAt_of_symFresh hfreshSym r τ₁)
     · rcases hsplit_pt τ₂ h2 with h2₀ | ⟨_, rfl⟩
       · exact absurd h2₀ (dagEnd_not_symStateProjTyAt_of_symFresh hfreshSym r τ₂)
@@ -1591,7 +1597,10 @@ theorem dagEnd_release_header_pres {env : HiTypeEnv T GF Eff pc}
         · exact Or.inl h
         · exact Or.inr (Or.inl h)
         · exact Or.inr (Or.inr ⟨B, (List.mem_filter.mp hB).1, e', he', hs⟩)
-    exact hcoh x.2.1 r x.2.2.2.1 x.2.2.2.2.2 h1 h2
+    have heq_ty : x.2.2.2.1.eqUpToRegions x.2.2.2.2.2 = true := by
+      have hm := hmasks x hx
+      simp only [projMaskMatch, Bool.and_eq_true] at hm; exact hm.1.1.1
+    exact hcoh x.2.1 r x.2.2.2.1 x.2.2.2.2.2 h1 h2 heq_ty
   · refine dagEnd_projSlotTyCoherent_release hrel fun σ r τ₁ τ₂ h1 h2 => ?_
     have hup : ∀ τ, SymStateProjTyAt (Ω.removeAbs aid) σ r τ → SymStateProjTyAt Ω σ r τ := by
       intro τ hp; rcases hp with ⟨B, hB, e, he, hm⟩ | ⟨hb, hreg⟩

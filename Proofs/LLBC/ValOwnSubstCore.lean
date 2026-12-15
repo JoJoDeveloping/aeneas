@@ -181,20 +181,25 @@ private structure SubstFuelPreds {T : Type} [Target T] {GF : BundledGFunctors} {
           ((∃ tid assocs isCC r0, r = .Builtin tid assocs isCC ∧
               (assocs.find? (·.1 == aid)).map (·.2) = some r0 ∧
               r0.isPointeeOnly = false ∧ r0.ty = rty.ty ∧ r0.pointee = rty.pointee) ∨
-           (∃ tid tys cs dynAssocs assocDestructs superPath assocArgKeys assocValKeys nonSelfArgKey? r0,
-              r = .Dyn tid tys cs dynAssocs assocDestructs superPath assocArgKeys assocValKeys nonSelfArgKey? ∧
-              (lookupDynAssocWithArgsKey? ResolvedTy.beqExact dynAssocs assocArgKeys assocValKeys
-                 tid aid superPath nonSelfArgKey?).map (·.1) = some r0 ∧
+           (∃ tid tys cs dynAssocs assocDestructs superPath assocArgKeys nonSelfArgKey? valKey fuel r0,
+              60 ≤ fuel ∧
+              r = .Dyn tid tys cs dynAssocs assocDestructs superPath assocArgKeys nonSelfArgKey? ∧
+              (let (effAssocs, effTraitArgs) := match tys[0]?.map (·.nominalKey) with
+                | some (.dynTrait _ _ _ _ _ _ nAssocs nTArgs) =>
+                  (if dynAssocs.isEmpty then nAssocs else dynAssocs,
+                   if assocArgKeys.isEmpty then nTArgs else assocArgKeys)
+                | _ => (dynAssocs, assocArgKeys)
+               lookupDynAssocKey? effAssocs effTraitArgs tid aid superPath nonSelfArgKey? = some valKey) ∧
+              resolveNominalTyKey? T pc.bundle valKey fuel true = some r0 ∧
               r0.isPointeeOnly = false ∧ r0.ty = rty.ty ∧ r0.pointee = rty.pointee) ∨
-           (∃ implId implTys implConsts implTrs timpl assocPolyTy fuel
-              needSelfTrees needNicheTree r0,
+           (∃ implId implTys implConsts implTrs timpl assocPolyTy fuel r0,
               60 ≤ fuel ∧
               r = .Impl implId implTys implConsts implTrs ∧
               findTraitImpl? pc.bundle implId = .ok timpl ∧
               timpl.types.find? (·.1 == aid) = some (aid, assocPolyTy) ∧
               MiniRust.Poly.resolvePoly? T pc.bundle
                 { tyArgs := implTys, constArgs := implConsts, traitArgs := implTrs }
-                assocPolyTy false fuel needSelfTrees needNicheTree = .ok r0 ∧
+                assocPolyTy false fuel = .ok r0 ∧
               r0.ty = rty.ty ∧ r0.pointee = rty.pointee)) →
           ∃ r_a, TyApp.resolve? T pc ctx.κ_callee (.assoc c aid) false 64 = .ok r_a ∧
             r_a.ty = rty.ty ∧ r_a.pointee = rty.pointee)
@@ -2222,7 +2227,7 @@ private theorem evalOwnNoAddrPoly_subst_traitType {n kArg : Nat}
                         subst hnd hex1 hex2 hex3
                         have hresPoly : MiniRust.Poly.resolvePoly? T pc.bundle
                             { tyArgs := rTys, constArgs := cArgs, traitArgs := rTrs }
-                            id false 64 nst true = .ok rty := by
+                            id false 64 = .ok rty := by
                           have hrp := hres
                           rw [TyApp.resolve?_polyWith pc ctx.κ_callee] at hrp
                           obtain ⟨rTys', hlist', hrest0⟩ := except_bind_ok hrp
@@ -2666,7 +2671,7 @@ private theorem evalOwnPlacePoly_subst_traitType {n kArg : Nat}
                         subst hnd hex1 hex2 hex3
                         have hresPoly : MiniRust.Poly.resolvePoly? T pc.bundle
                             { tyArgs := rTys, constArgs := cArgs, traitArgs := rTrs }
-                            id false 64 nst true = .ok rty := by
+                            id false 64 = .ok rty := by
                           have hrp := hres
                           rw [TyApp.resolve?_polyWith pc ctx.κ_callee] at hrp
                           obtain ⟨rTys', hlist', hrest0⟩ := except_bind_ok hrp
@@ -3075,7 +3080,7 @@ private theorem evalShrPlacePoly_subst_traitType {n kArg : Nat}
                         subst hnd hex1 hex2 hex3
                         have hresPoly : MiniRust.Poly.resolvePoly? T pc.bundle
                             { tyArgs := rTys, constArgs := cArgs, traitArgs := rTrs }
-                            id false 64 nst true = .ok rty := by
+                            id false 64 = .ok rty := by
                           have hrp := hres
                           rw [TyApp.resolve?_polyWith pc ctx.κ_callee] at hrp
                           obtain ⟨rTys', hlist', hrest0⟩ := except_bind_ok hrp
@@ -3404,8 +3409,8 @@ mutual
                     have houterPred : (fun x : LLBCVal => match x with | .bot => False | .loanMut _ => False | .loanShr _ _ => False | _ => True) v := by
                       cases v <;> simp at houter <;> trivial
                     cases pty with
-                    | Int _ | Bool | Char | RawByte | FnDef | FnPtr | RawPtr _ | DynMetadata _ | VTablePtr _ | Never
-                    | Slice _ | DynTrait _ _ _ _ _ | Unsupported _ => exact .rfl
+                    | Int _ _ | Bool | Char | RawByte | Str | FnDef _ | FnPtr _ _ _ _ | RawPtr _ _ | DynMetadata _ | VTablePtr _ | Never
+                    | Slice _ | DynTrait _ _ _ _ _ _ _ _ | Unsupported _ => exact .rfl
                     | Ref mutbl inner =>
                       cases mutbl with
                       | Immutable => exact .rfl
@@ -3767,8 +3772,8 @@ mutual
                     have houterPred : (fun x : LLBCVal => match x with | .bot => False | .loanMut _ => False | .loanShr _ _ => False | _ => True) v := by
                       cases v <;> simp at houter <;> trivial
                     cases pty with
-                    | Int _ | Bool | Char | RawByte | FnDef | FnPtr | RawPtr _ | DynMetadata _ | VTablePtr _ | Never
-                    | Slice _ | DynTrait _ _ _ _ _ | Unsupported _ => exact .rfl
+                    | Int _ _ | Bool | Char | RawByte | Str | FnDef _ | FnPtr _ _ _ _ | RawPtr _ _ | DynMetadata _ | VTablePtr _ | Never
+                    | Slice _ | DynTrait _ _ _ _ _ _ _ _ | Unsupported _ => exact .rfl
                     | PtrMetadata _ =>
                       refine exists_ne fun mv => sep_ne.ne .rfl ?_
                       have hconcApp := hf.to64.concretizesApp_subst ctx kCallee structFuel hk64
@@ -4258,8 +4263,8 @@ mutual
                 | ok pty =>
                   dsimp only
                   cases pty with
-                  | Int _ | Bool | Char | RawByte | FnDef | FnPtr | RawPtr _ | DynMetadata _ | VTablePtr _ | Never
-                  | Slice _ | DynTrait _ _ _ _ _ | Unsupported _ => exact .rfl
+                  | Int _ _ | Bool | Char | RawByte | Str | FnDef _ | FnPtr _ _ _ _ | RawPtr _ _ | DynMetadata _ | VTablePtr _ | Never
+                  | Slice _ | DynTrait _ _ _ _ _ _ _ _ | Unsupported _ => exact .rfl
                   | PtrMetadata _ =>
                     refine exists_ne fun mv => sep_ne.ne .rfl ?_
                     have hconcApp := hf.to64.concretizesApp_subst ctx kCallee structFuel hk64
@@ -4716,20 +4721,25 @@ theorem evalOwnNoAddr_subst_dist {n : Nat}
             ((∃ tid assocs isCC r0, r = .Builtin tid assocs isCC ∧
                 (assocs.find? (·.1 == aid)).map (·.2) = some r0 ∧
                 r0.isPointeeOnly = false ∧ r0.ty = rty.ty ∧ r0.pointee = rty.pointee) ∨
-             (∃ tid tys cs dynAssocs assocDestructs superPath assocArgKeys assocValKeys nonSelfArgKey? r0,
-                r = .Dyn tid tys cs dynAssocs assocDestructs superPath assocArgKeys assocValKeys nonSelfArgKey? ∧
-                (lookupDynAssocWithArgsKey? ResolvedTy.beqExact dynAssocs assocArgKeys assocValKeys
-                   tid aid superPath nonSelfArgKey?).map (·.1) = some r0 ∧
+             (∃ tid tys cs dynAssocs assocDestructs superPath assocArgKeys nonSelfArgKey? valKey fuel r0,
+                60 ≤ fuel ∧
+                r = .Dyn tid tys cs dynAssocs assocDestructs superPath assocArgKeys nonSelfArgKey? ∧
+                (let (effAssocs, effTraitArgs) := match tys[0]?.map (·.nominalKey) with
+                  | some (.dynTrait _ _ _ _ _ _ nAssocs nTArgs) =>
+                    (if dynAssocs.isEmpty then nAssocs else dynAssocs,
+                     if assocArgKeys.isEmpty then nTArgs else assocArgKeys)
+                  | _ => (dynAssocs, assocArgKeys)
+                 lookupDynAssocKey? effAssocs effTraitArgs tid aid superPath nonSelfArgKey? = some valKey) ∧
+                resolveNominalTyKey? T pc.bundle valKey fuel true = some r0 ∧
                 r0.isPointeeOnly = false ∧ r0.ty = rty.ty ∧ r0.pointee = rty.pointee) ∨
-             (∃ implId implTys implConsts implTrs timpl assocPolyTy fuel
-                needSelfTrees needNicheTree r0,
+             (∃ implId implTys implConsts implTrs timpl assocPolyTy fuel r0,
                 60 ≤ fuel ∧
                 r = .Impl implId implTys implConsts implTrs ∧
                 findTraitImpl? pc.bundle implId = .ok timpl ∧
                 timpl.types.find? (·.1 == aid) = some (aid, assocPolyTy) ∧
                 MiniRust.Poly.resolvePoly? T pc.bundle
                   { tyArgs := implTys, constArgs := implConsts, traitArgs := implTrs }
-                  assocPolyTy false fuel needSelfTrees needNicheTree = .ok r0 ∧
+                  assocPolyTy false fuel = .ok r0 ∧
                 r0.ty = rty.ty ∧ r0.pointee = rty.pointee)) →
             ∃ r_a, TyApp.resolve? T pc κ_callee (.assoc c aid) false 64 = .ok r_a ∧
               r_a.ty = rty.ty ∧ r_a.pointee = rty.pointee))
@@ -4880,20 +4890,25 @@ theorem evalOwnPlace_subst_dist {n : Nat}
             ((∃ tid assocs isCC r0, r = .Builtin tid assocs isCC ∧
                 (assocs.find? (·.1 == aid)).map (·.2) = some r0 ∧
                 r0.isPointeeOnly = false ∧ r0.ty = rty.ty ∧ r0.pointee = rty.pointee) ∨
-             (∃ tid tys cs dynAssocs assocDestructs superPath assocArgKeys assocValKeys nonSelfArgKey? r0,
-                r = .Dyn tid tys cs dynAssocs assocDestructs superPath assocArgKeys assocValKeys nonSelfArgKey? ∧
-                (lookupDynAssocWithArgsKey? ResolvedTy.beqExact dynAssocs assocArgKeys assocValKeys
-                   tid aid superPath nonSelfArgKey?).map (·.1) = some r0 ∧
+             (∃ tid tys cs dynAssocs assocDestructs superPath assocArgKeys nonSelfArgKey? valKey fuel r0,
+                60 ≤ fuel ∧
+                r = .Dyn tid tys cs dynAssocs assocDestructs superPath assocArgKeys nonSelfArgKey? ∧
+                (let (effAssocs, effTraitArgs) := match tys[0]?.map (·.nominalKey) with
+                  | some (.dynTrait _ _ _ _ _ _ nAssocs nTArgs) =>
+                    (if dynAssocs.isEmpty then nAssocs else dynAssocs,
+                     if assocArgKeys.isEmpty then nTArgs else assocArgKeys)
+                  | _ => (dynAssocs, assocArgKeys)
+                 lookupDynAssocKey? effAssocs effTraitArgs tid aid superPath nonSelfArgKey? = some valKey) ∧
+                resolveNominalTyKey? T pc.bundle valKey fuel true = some r0 ∧
                 r0.isPointeeOnly = false ∧ r0.ty = rty.ty ∧ r0.pointee = rty.pointee) ∨
-             (∃ implId implTys implConsts implTrs timpl assocPolyTy fuel
-                needSelfTrees needNicheTree r0,
+             (∃ implId implTys implConsts implTrs timpl assocPolyTy fuel r0,
                 60 ≤ fuel ∧
                 r = .Impl implId implTys implConsts implTrs ∧
                 findTraitImpl? pc.bundle implId = .ok timpl ∧
                 timpl.types.find? (·.1 == aid) = some (aid, assocPolyTy) ∧
                 MiniRust.Poly.resolvePoly? T pc.bundle
                   { tyArgs := implTys, constArgs := implConsts, traitArgs := implTrs }
-                  assocPolyTy false fuel needSelfTrees needNicheTree = .ok r0 ∧
+                  assocPolyTy false fuel = .ok r0 ∧
                 r0.ty = rty.ty ∧ r0.pointee = rty.pointee)) →
             ∃ r_a, TyApp.resolve? T pc κ_callee (.assoc c aid) false 64 = .ok r_a ∧
               r_a.ty = rty.ty ∧ r_a.pointee = rty.pointee))
@@ -5044,20 +5059,25 @@ theorem evalShrPlace_subst_dist {n : Nat}
             ((∃ tid assocs isCC r0, r = .Builtin tid assocs isCC ∧
                 (assocs.find? (·.1 == aid)).map (·.2) = some r0 ∧
                 r0.isPointeeOnly = false ∧ r0.ty = rty.ty ∧ r0.pointee = rty.pointee) ∨
-             (∃ tid tys cs dynAssocs assocDestructs superPath assocArgKeys assocValKeys nonSelfArgKey? r0,
-                r = .Dyn tid tys cs dynAssocs assocDestructs superPath assocArgKeys assocValKeys nonSelfArgKey? ∧
-                (lookupDynAssocWithArgsKey? ResolvedTy.beqExact dynAssocs assocArgKeys assocValKeys
-                   tid aid superPath nonSelfArgKey?).map (·.1) = some r0 ∧
+             (∃ tid tys cs dynAssocs assocDestructs superPath assocArgKeys nonSelfArgKey? valKey fuel r0,
+                60 ≤ fuel ∧
+                r = .Dyn tid tys cs dynAssocs assocDestructs superPath assocArgKeys nonSelfArgKey? ∧
+                (let (effAssocs, effTraitArgs) := match tys[0]?.map (·.nominalKey) with
+                  | some (.dynTrait _ _ _ _ _ _ nAssocs nTArgs) =>
+                    (if dynAssocs.isEmpty then nAssocs else dynAssocs,
+                     if assocArgKeys.isEmpty then nTArgs else assocArgKeys)
+                  | _ => (dynAssocs, assocArgKeys)
+                 lookupDynAssocKey? effAssocs effTraitArgs tid aid superPath nonSelfArgKey? = some valKey) ∧
+                resolveNominalTyKey? T pc.bundle valKey fuel true = some r0 ∧
                 r0.isPointeeOnly = false ∧ r0.ty = rty.ty ∧ r0.pointee = rty.pointee) ∨
-             (∃ implId implTys implConsts implTrs timpl assocPolyTy fuel
-                needSelfTrees needNicheTree r0,
+             (∃ implId implTys implConsts implTrs timpl assocPolyTy fuel r0,
                 60 ≤ fuel ∧
                 r = .Impl implId implTys implConsts implTrs ∧
                 findTraitImpl? pc.bundle implId = .ok timpl ∧
                 timpl.types.find? (·.1 == aid) = some (aid, assocPolyTy) ∧
                 MiniRust.Poly.resolvePoly? T pc.bundle
                   { tyArgs := implTys, constArgs := implConsts, traitArgs := implTrs }
-                  assocPolyTy false fuel needSelfTrees needNicheTree = .ok r0 ∧
+                  assocPolyTy false fuel = .ok r0 ∧
                 r0.ty = rty.ty ∧ r0.pointee = rty.pointee)) →
             ∃ r_a, TyApp.resolve? T pc κ_callee (.assoc c aid) false 64 = .ok r_a ∧
               r_a.ty = rty.ty ∧ r_a.pointee = rty.pointee))
@@ -5209,20 +5229,25 @@ theorem evalTyAppPreds_subst
             ((∃ tid assocs isCC r0, r = .Builtin tid assocs isCC ∧
                 (assocs.find? (·.1 == aid)).map (·.2) = some r0 ∧
                 r0.isPointeeOnly = false ∧ r0.ty = rty.ty ∧ r0.pointee = rty.pointee) ∨
-             (∃ tid tys cs dynAssocs assocDestructs superPath assocArgKeys assocValKeys nonSelfArgKey? r0,
-                r = .Dyn tid tys cs dynAssocs assocDestructs superPath assocArgKeys assocValKeys nonSelfArgKey? ∧
-                (lookupDynAssocWithArgsKey? ResolvedTy.beqExact dynAssocs assocArgKeys assocValKeys
-                   tid aid superPath nonSelfArgKey?).map (·.1) = some r0 ∧
+             (∃ tid tys cs dynAssocs assocDestructs superPath assocArgKeys nonSelfArgKey? valKey fuel r0,
+                60 ≤ fuel ∧
+                r = .Dyn tid tys cs dynAssocs assocDestructs superPath assocArgKeys nonSelfArgKey? ∧
+                (let (effAssocs, effTraitArgs) := match tys[0]?.map (·.nominalKey) with
+                  | some (.dynTrait _ _ _ _ _ _ nAssocs nTArgs) =>
+                    (if dynAssocs.isEmpty then nAssocs else dynAssocs,
+                     if assocArgKeys.isEmpty then nTArgs else assocArgKeys)
+                  | _ => (dynAssocs, assocArgKeys)
+                 lookupDynAssocKey? effAssocs effTraitArgs tid aid superPath nonSelfArgKey? = some valKey) ∧
+                resolveNominalTyKey? T pc.bundle valKey fuel true = some r0 ∧
                 r0.isPointeeOnly = false ∧ r0.ty = rty.ty ∧ r0.pointee = rty.pointee) ∨
-             (∃ implId implTys implConsts implTrs timpl assocPolyTy fuel
-                needSelfTrees needNicheTree r0,
+             (∃ implId implTys implConsts implTrs timpl assocPolyTy fuel r0,
                 60 ≤ fuel ∧
                 r = .Impl implId implTys implConsts implTrs ∧
                 findTraitImpl? pc.bundle implId = .ok timpl ∧
                 timpl.types.find? (·.1 == aid) = some (aid, assocPolyTy) ∧
                 MiniRust.Poly.resolvePoly? T pc.bundle
                   { tyArgs := implTys, constArgs := implConsts, traitArgs := implTrs }
-                  assocPolyTy false fuel needSelfTrees needNicheTree = .ok r0 ∧
+                  assocPolyTy false fuel = .ok r0 ∧
                 r0.ty = rty.ty ∧ r0.pointee = rty.pointee)) →
             ∃ r_a, TyApp.resolve? T pc κ_callee (.assoc c aid) false 64 = .ok r_a ∧
               r_a.ty = rty.ty ∧ r_a.pointee = rty.pointee))
@@ -5367,20 +5392,25 @@ theorem evalTyAppPreds_subst_ownNoAddr
             ((∃ tid assocs isCC r0, r = .Builtin tid assocs isCC ∧
                 (assocs.find? (·.1 == aid)).map (·.2) = some r0 ∧
                 r0.isPointeeOnly = false ∧ r0.ty = rty.ty ∧ r0.pointee = rty.pointee) ∨
-             (∃ tid tys cs dynAssocs assocDestructs superPath assocArgKeys assocValKeys nonSelfArgKey? r0,
-                r = .Dyn tid tys cs dynAssocs assocDestructs superPath assocArgKeys assocValKeys nonSelfArgKey? ∧
-                (lookupDynAssocWithArgsKey? ResolvedTy.beqExact dynAssocs assocArgKeys assocValKeys
-                   tid aid superPath nonSelfArgKey?).map (·.1) = some r0 ∧
+             (∃ tid tys cs dynAssocs assocDestructs superPath assocArgKeys nonSelfArgKey? valKey fuel r0,
+                60 ≤ fuel ∧
+                r = .Dyn tid tys cs dynAssocs assocDestructs superPath assocArgKeys nonSelfArgKey? ∧
+                (let (effAssocs, effTraitArgs) := match tys[0]?.map (·.nominalKey) with
+                  | some (.dynTrait _ _ _ _ _ _ nAssocs nTArgs) =>
+                    (if dynAssocs.isEmpty then nAssocs else dynAssocs,
+                     if assocArgKeys.isEmpty then nTArgs else assocArgKeys)
+                  | _ => (dynAssocs, assocArgKeys)
+                 lookupDynAssocKey? effAssocs effTraitArgs tid aid superPath nonSelfArgKey? = some valKey) ∧
+                resolveNominalTyKey? T pc.bundle valKey fuel true = some r0 ∧
                 r0.isPointeeOnly = false ∧ r0.ty = rty.ty ∧ r0.pointee = rty.pointee) ∨
-             (∃ implId implTys implConsts implTrs timpl assocPolyTy fuel
-                needSelfTrees needNicheTree r0,
+             (∃ implId implTys implConsts implTrs timpl assocPolyTy fuel r0,
                 60 ≤ fuel ∧
                 r = .Impl implId implTys implConsts implTrs ∧
                 findTraitImpl? pc.bundle implId = .ok timpl ∧
                 timpl.types.find? (·.1 == aid) = some (aid, assocPolyTy) ∧
                 MiniRust.Poly.resolvePoly? T pc.bundle
                   { tyArgs := implTys, constArgs := implConsts, traitArgs := implTrs }
-                  assocPolyTy false fuel needSelfTrees needNicheTree = .ok r0 ∧
+                  assocPolyTy false fuel = .ok r0 ∧
                 r0.ty = rty.ty ∧ r0.pointee = rty.pointee)) →
             ∃ r_a, TyApp.resolve? T pc κ_callee (.assoc c aid) false 64 = .ok r_a ∧
               r_a.ty = rty.ty ∧ r_a.pointee = rty.pointee))
@@ -5524,20 +5554,25 @@ theorem evalTyAppPreds_subst_ownPlace
             ((∃ tid assocs isCC r0, r = .Builtin tid assocs isCC ∧
                 (assocs.find? (·.1 == aid)).map (·.2) = some r0 ∧
                 r0.isPointeeOnly = false ∧ r0.ty = rty.ty ∧ r0.pointee = rty.pointee) ∨
-             (∃ tid tys cs dynAssocs assocDestructs superPath assocArgKeys assocValKeys nonSelfArgKey? r0,
-                r = .Dyn tid tys cs dynAssocs assocDestructs superPath assocArgKeys assocValKeys nonSelfArgKey? ∧
-                (lookupDynAssocWithArgsKey? ResolvedTy.beqExact dynAssocs assocArgKeys assocValKeys
-                   tid aid superPath nonSelfArgKey?).map (·.1) = some r0 ∧
+             (∃ tid tys cs dynAssocs assocDestructs superPath assocArgKeys nonSelfArgKey? valKey fuel r0,
+                60 ≤ fuel ∧
+                r = .Dyn tid tys cs dynAssocs assocDestructs superPath assocArgKeys nonSelfArgKey? ∧
+                (let (effAssocs, effTraitArgs) := match tys[0]?.map (·.nominalKey) with
+                  | some (.dynTrait _ _ _ _ _ _ nAssocs nTArgs) =>
+                    (if dynAssocs.isEmpty then nAssocs else dynAssocs,
+                     if assocArgKeys.isEmpty then nTArgs else assocArgKeys)
+                  | _ => (dynAssocs, assocArgKeys)
+                 lookupDynAssocKey? effAssocs effTraitArgs tid aid superPath nonSelfArgKey? = some valKey) ∧
+                resolveNominalTyKey? T pc.bundle valKey fuel true = some r0 ∧
                 r0.isPointeeOnly = false ∧ r0.ty = rty.ty ∧ r0.pointee = rty.pointee) ∨
-             (∃ implId implTys implConsts implTrs timpl assocPolyTy fuel
-                needSelfTrees needNicheTree r0,
+             (∃ implId implTys implConsts implTrs timpl assocPolyTy fuel r0,
                 60 ≤ fuel ∧
                 r = .Impl implId implTys implConsts implTrs ∧
                 findTraitImpl? pc.bundle implId = .ok timpl ∧
                 timpl.types.find? (·.1 == aid) = some (aid, assocPolyTy) ∧
                 MiniRust.Poly.resolvePoly? T pc.bundle
                   { tyArgs := implTys, constArgs := implConsts, traitArgs := implTrs }
-                  assocPolyTy false fuel needSelfTrees needNicheTree = .ok r0 ∧
+                  assocPolyTy false fuel = .ok r0 ∧
                 r0.ty = rty.ty ∧ r0.pointee = rty.pointee)) →
             ∃ r_a, TyApp.resolve? T pc κ_callee (.assoc c aid) false 64 = .ok r_a ∧
               r_a.ty = rty.ty ∧ r_a.pointee = rty.pointee))
@@ -5681,20 +5716,25 @@ theorem evalTyAppPreds_subst_shrPlace
             ((∃ tid assocs isCC r0, r = .Builtin tid assocs isCC ∧
                 (assocs.find? (·.1 == aid)).map (·.2) = some r0 ∧
                 r0.isPointeeOnly = false ∧ r0.ty = rty.ty ∧ r0.pointee = rty.pointee) ∨
-             (∃ tid tys cs dynAssocs assocDestructs superPath assocArgKeys assocValKeys nonSelfArgKey? r0,
-                r = .Dyn tid tys cs dynAssocs assocDestructs superPath assocArgKeys assocValKeys nonSelfArgKey? ∧
-                (lookupDynAssocWithArgsKey? ResolvedTy.beqExact dynAssocs assocArgKeys assocValKeys
-                   tid aid superPath nonSelfArgKey?).map (·.1) = some r0 ∧
+             (∃ tid tys cs dynAssocs assocDestructs superPath assocArgKeys nonSelfArgKey? valKey fuel r0,
+                60 ≤ fuel ∧
+                r = .Dyn tid tys cs dynAssocs assocDestructs superPath assocArgKeys nonSelfArgKey? ∧
+                (let (effAssocs, effTraitArgs) := match tys[0]?.map (·.nominalKey) with
+                  | some (.dynTrait _ _ _ _ _ _ nAssocs nTArgs) =>
+                    (if dynAssocs.isEmpty then nAssocs else dynAssocs,
+                     if assocArgKeys.isEmpty then nTArgs else assocArgKeys)
+                  | _ => (dynAssocs, assocArgKeys)
+                 lookupDynAssocKey? effAssocs effTraitArgs tid aid superPath nonSelfArgKey? = some valKey) ∧
+                resolveNominalTyKey? T pc.bundle valKey fuel true = some r0 ∧
                 r0.isPointeeOnly = false ∧ r0.ty = rty.ty ∧ r0.pointee = rty.pointee) ∨
-             (∃ implId implTys implConsts implTrs timpl assocPolyTy fuel
-                needSelfTrees needNicheTree r0,
+             (∃ implId implTys implConsts implTrs timpl assocPolyTy fuel r0,
                 60 ≤ fuel ∧
                 r = .Impl implId implTys implConsts implTrs ∧
                 findTraitImpl? pc.bundle implId = .ok timpl ∧
                 timpl.types.find? (·.1 == aid) = some (aid, assocPolyTy) ∧
                 MiniRust.Poly.resolvePoly? T pc.bundle
                   { tyArgs := implTys, constArgs := implConsts, traitArgs := implTrs }
-                  assocPolyTy false fuel needSelfTrees needNicheTree = .ok r0 ∧
+                  assocPolyTy false fuel = .ok r0 ∧
                 r0.ty = rty.ty ∧ r0.pointee = rty.pointee)) →
             ∃ r_a, TyApp.resolve? T pc κ_callee (.assoc c aid) false 64 = .ok r_a ∧
               r_a.ty = rty.ty ∧ r_a.pointee = rty.pointee))

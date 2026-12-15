@@ -16,8 +16,8 @@
       for `SpinMutex<T>::lock(&'static self)` and `SpinMutex<T>::try_lock(&'static self)` (`M83`).
   - **Section 6**: Silent kernel sanity canaries (`0` banned tokens, projection-only on `ValidHiInst`).
 -/
-import Proofs.Aeneas.Stdlib.SpinMutexGuardWPCore
 import Proofs.Aeneas.IrisWP.OwnStateSpecs
+import Proofs.Aeneas.Stdlib.SpinMutexGuardWPCore
 
 set_option autoImplicit false
 set_option relaxedAutoImplicit false
@@ -28,7 +28,13 @@ namespace Aeneas.Stdlib
 
 open _root_.Iris _root_.Iris.Std _root_.Iris.Algebra _root_.Iris.BI _root_.Iris.ProofMode
 open _root_.IrisITree
-open _root_.Specr _root_.MiniRust _root_.MiniRust.Poly _root_.MiniRust.Iris _root_.MiniRust.LLBC
+open _root_.Specr _root_.MiniRust _root_.MiniRust.Poly _root_.MiniRust.Iris
+open _root_.MiniRust.LLBC (TypeDeclId FunDeclId GlobalDeclId TraitDeclId TraitImplId VariantId
+  FieldId LocalId BbId TypeVarId ConstVarId TraitClauseId AssocTypeId AssocConstId MethodId IntTy
+  UIntTy IntegerTy IntegerValue ScalarTy TargetInfo RefKind BuiltinTy DbVar OverflowMode BinOp
+  BorrowKind BuiltinFunId NullOp DropKind ItemMeta MarkerTraits GlobalReloc RawDiscriminator
+  RawReprOptions RuntimeChecks TypePattern FnPtr)
+open _root_.MiniRust.LLBC.Reg (Crate FunDecl TypeDecl)
 open _root_.LLBC _root_.LLBC.Poly _root_.LLBC.IrisExt _root_.LLBC.Showcases
 open _root_.Aeneas.Std _root_.Aeneas.HiRel _root_.Aeneas.IrisWP _root_.Aeneas.Sym _root_.Aeneas.ITree
 
@@ -342,17 +348,17 @@ theorem sm_ownCallValListCore_singleton_eq {krate : Crate} {fd : FunDecl}
     (opaqueSpec : OpaqueBorrowAdtSpec T GF Eff pc)
     (γt : LLBCThreadId) (τ₀ : SymTy) {xs : List SymTy} (h_in : xs = [τ₀])
     (a₀ : ctx.carrier τ₀) (args : SpecList (MrValue × _root_.MiniRust.Ty)) (cur₀ : CallBindCursor T GF Eff pc) :
-    ownCallValListCore env ctx bridge opaqueSpec γt 32 false false xs [⟨τ₀, a₀⟩] args cur₀ =
-      ownCallValListCore env ctx bridge opaqueSpec γt 32 false false [τ₀] [⟨τ₀, a₀⟩] args cur₀ := by
+    ownCallValListCore env ctx bridge opaqueSpec γt 32 false xs [⟨τ₀, a₀⟩] args cur₀ =
+      ownCallValListCore env ctx bridge opaqueSpec γt 32 false [τ₀] [⟨τ₀, a₀⟩] args cur₀ := by
   subst h_in; rfl
 
 theorem sm_ownCallValCore_borrowFree {krate : Crate} {fd : FunDecl}
     (env : HiTypeEnv T GF Eff pc) (ctx : PolyTyCtx Eff krate fd) (bridge : HiCarrierBridge env ctx)
     (opaqueSpec : OpaqueBorrowAdtSpec T GF Eff pc)
-    (γt : LLBCThreadId) (underMut inProjAdt : Bool) (τ : SymTy) (a_l1 : ctx.carrier τ)
+    (γt : LLBCThreadId) (underMut : Bool) (τ : SymTy) (a_l1 : ctx.carrier τ)
     (mv : MrValue) (ty_mr : _root_.MiniRust.Ty) (cur : CallBindCursor T GF Eff pc)
     (hnb : τ.hasBorrows = false) :
-    ownCallValCore env ctx bridge opaqueSpec γt 32 underMut inProjAdt τ a_l1 mv ty_mr cur =
+    ownCallValCore env ctx bridge opaqueSpec γt 32 underMut τ a_l1 mv ty_mr cur =
       OwnBorrowFreeArg env ctx bridge γt τ a_l1 mv ty_mr := by
   rw [ownCallValCore.eq_def]; simp [hnb]
 
@@ -396,7 +402,7 @@ theorem sm_ownCallArgs_1 {krate : Crate} {fd : FunDecl}
          iprop(⌜ok = true ∧ ∀ ρ, cur_rem.mutBinds ρ = [] ∧ cur_rem.nestedMutBinds ρ = [] ∧
              cur_rem.shrBinds ρ = [] ∧ cur_rem.compoundShrBinds ρ = [] ∧
              cur_rem.projMutBinds ρ = [] ∧ cur_rem.nestedProjMutBinds ρ = []⌝ ∗
-           ownCallValCore env ctx bridge opaqueSpec γt 32 false false τ₀
+           ownCallValCore env ctx bridge opaqueSpec γt 32 false τ₀
              (cast (by rw [h_in]; rfl) binds.a_args) mv0 ty0 binds.toCursor)) := by
   unfold OwnCallArgs; dsimp only
   rw [sm_unpackRightProd_singleton ctx h_in binds.a_args,
@@ -437,11 +443,11 @@ theorem sm_ownCallRet_borrowFree {krate : Crate} {fd : FunDecl}
     subst h_out; exact popCallValBindsVal_borrowFree ctx opaqueSpec γt false _ a_ret {} hnb
   have hcore_eq :
       ∀ (τ₁ τ₂ : SymTy) (hτ : τ₁ = τ₂) (a₁ : ctx.carrier τ₁) (a₂ : ctx.carrier τ₂), HEq a₁ a₂ →
-        ownCallValCore env ctx bridge opaqueSpec γt 32 false false τ₁ a₁ rv H_out.semInterp.resolvedTy.ty {} =
-          ownCallValCore env ctx bridge opaqueSpec γt 32 false false τ₂ a₂ rv H_out.semInterp.resolvedTy.ty {} := by
+        ownCallValCore env ctx bridge opaqueSpec γt 32 false τ₁ a₁ rv H_out.semInterp.resolvedTy.ty {} =
+          ownCallValCore env ctx bridge opaqueSpec γt 32 false τ₂ a₂ rv H_out.semInterp.resolvedTy.ty {} := by
     intro τ₁ τ₂ hτ a₁ a₂ he; subst hτ; cases he; rfl
   rw [hpop, hcore_eq _ _ h_out a_ret (cast (by rw [h_out]) a_ret) (cast_heq _ _).symm,
-      sm_ownCallValCore_borrowFree env ctx bridge opaqueSpec γt false false τ_out _ rv _ {} hnb]
+      sm_ownCallValCore_borrowFree env ctx bridge opaqueSpec γt false τ_out _ rv _ {} hnb]
   dsimp only; isplitr; { ipureintro; exact ⟨rfl, fun _ => ⟨rfl, rfl, rfl, rfl, rfl, rfl⟩⟩ }
   iapply (sm_ownBorrowFreeArg_intro env ctx bridge γt τ_out _ rv hres a_hi hrel); iexact Hval
 
@@ -450,7 +456,7 @@ theorem sm_ownCallValCore_ref_mut_borrowFree {krate : Crate} {fd : FunDecl}
     (opaqueSpec : OpaqueBorrowAdtSpec T GF Eff pc) (γt : LLBCThreadId) (underMut : Bool) (ρ : RegionVar)
     (inner : SymTy) (a_l1 : ctx.carrier (.ref ρ inner .Mut)) (mv : MrValue) (ty_mr : _root_.MiniRust.Ty)
     (cur : CallBindCursor T GF Eff pc) (hne : ρ ≠ .erased) (hnb : inner.hasBorrows = false) :
-    ownCallValCore env ctx bridge opaqueSpec γt 32 underMut false (.ref ρ inner .Mut) a_l1 mv ty_mr cur =
+    ownCallValCore env ctx bridge opaqueSpec γt 32 underMut (.ref ρ inner .Mut) a_l1 mv ty_mr cur =
       let (ob, _) := popCallMutBind underMut cur ρ
       match ob with
       | none => iprop(⌜False⌝)
@@ -475,7 +481,7 @@ theorem sm_ownCallValCore_ref_mut_elim {krate : Crate} {fd : FunDecl}
     (cur cur₁ : CallBindCursor T GF Eff pc) (b : MutPlaceBind T GF Eff pc)
     (hne : ρ ≠ .erased) (hnb : inner.hasBorrows = false) (hpop : popCallMutBind false cur ρ = (some b, cur₁))
     {H_in : HiTyRel T GF Eff pc} (hres : env.resolve? inner = some H_in) :
-    ownCallValCore env ctx bridge opaqueSpec γt 32 false false (.ref ρ inner .Mut) a_l1 mv ty_mr cur ⊢@{IProp GF}
+    ownCallValCore env ctx bridge opaqueSpec γt 32 false (.ref ρ inner .Mut) a_l1 mv ty_mr cur ⊢@{IProp GF}
       iprop(∃ (v_in : LLBCVal) (a_hi : H_in.HiTy),
         ⌜mv = .Ptr b.place.ptr ∧ ty_mr = .Ptr (.Ref .Mutable H_in.semInterp.resolvedTy.pointee) ∧
           b.place.aligned = true ∧ b.innerTy.eraseSlotTy = inner.eraseSlotTy ∧
@@ -490,7 +496,7 @@ theorem sm_ownCallValCore_ref_mut_none_false {krate : Crate} {fd : FunDecl}
     (opaqueSpec : OpaqueBorrowAdtSpec T GF Eff pc) (γt : LLBCThreadId) (ρ : RegionVar) (inner : SymTy)
     (a_l1 : ctx.carrier (.ref ρ inner .Mut)) (mv : MrValue) (ty_mr : _root_.MiniRust.Ty)
     (cur cur₁ : CallBindCursor T GF Eff pc) (hne : ρ ≠ .erased) (hnb : inner.hasBorrows = false) (hpop : popCallMutBind false cur ρ = (none, cur₁)) :
-    ownCallValCore env ctx bridge opaqueSpec γt 32 false false (.ref ρ inner .Mut) a_l1 mv ty_mr cur ⊢@{IProp GF} iprop(⌜False⌝) := by
+    ownCallValCore env ctx bridge opaqueSpec γt 32 false (.ref ρ inner .Mut) a_l1 mv ty_mr cur ⊢@{IProp GF} iprop(⌜False⌝) := by
   rw [sm_ownCallValCore_ref_mut_borrowFree env ctx bridge opaqueSpec γt false ρ inner a_l1 mv ty_mr cur hne hnb, hpop]
 
 theorem sm_popCallValBinds_ref_mut_borrowFree {krate : Crate} {fd : FunDecl}
@@ -506,7 +512,7 @@ theorem sm_ownCallValCore_ref_shr_borrowFree {krate : Crate} {fd : FunDecl}
     (opaqueSpec : OpaqueBorrowAdtSpec T GF Eff pc) (γt : LLBCThreadId) (underMut : Bool) (ρ : RegionVar)
     (inner : SymTy) (a_l1 : ctx.carrier (.ref ρ inner .Shared)) (mv : MrValue) (ty_mr : _root_.MiniRust.Ty)
     (cur : CallBindCursor T GF Eff pc) (hnb : inner.hasBorrows = false) :
-    ownCallValCore env ctx bridge opaqueSpec γt 32 underMut false (.ref ρ inner .Shared) a_l1 mv ty_mr cur =
+    ownCallValCore env ctx bridge opaqueSpec γt 32 underMut (.ref ρ inner .Shared) a_l1 mv ty_mr cur =
       let (ob, _) := popCallShrBind cur ρ
       match ob with
       | none => iprop(⌜False⌝)
@@ -530,7 +536,7 @@ theorem sm_ownCallValCore_ref_shr_elim {krate : Crate} {fd : FunDecl}
     (cur cur₁ : CallBindCursor T GF Eff pc) (b : ShrPlaceBind T GF Eff pc)
     (hnb : inner.hasBorrows = false) (hpop : popCallShrBind cur ρ = (some b, cur₁))
     {H_in : HiTyRel T GF Eff pc} (hres : env.resolve? inner = some H_in) :
-    ownCallValCore env ctx bridge opaqueSpec γt 32 false false (.ref ρ inner .Shared) a_l1 mv ty_mr cur ⊢@{IProp GF}
+    ownCallValCore env ctx bridge opaqueSpec γt 32 false (.ref ρ inner .Shared) a_l1 mv ty_mr cur ⊢@{IProp GF}
       iprop(∃ hH : b.H_in = H_in,
         ⌜mv = .Ptr b.place.ptr ∧ ty_mr = .Ptr (.Ref .Immutable H_in.semInterp.resolvedTy.pointee) ∧
           b.place.aligned = true ∧ b.innerTy.eraseSlotTy = inner.eraseSlotTy ∧
@@ -545,7 +551,7 @@ theorem sm_ownCallValCore_ref_shr_none_false {krate : Crate} {fd : FunDecl}
     (opaqueSpec : OpaqueBorrowAdtSpec T GF Eff pc) (γt : LLBCThreadId) (ρ : RegionVar) (inner : SymTy)
     (a_l1 : ctx.carrier (.ref ρ inner .Shared)) (mv : MrValue) (ty_mr : _root_.MiniRust.Ty)
     (cur cur₁ : CallBindCursor T GF Eff pc) (hnb : inner.hasBorrows = false) (hpop : popCallShrBind cur ρ = (none, cur₁)) :
-    ownCallValCore env ctx bridge opaqueSpec γt 32 false false (.ref ρ inner .Shared) a_l1 mv ty_mr cur ⊢@{IProp GF} iprop(⌜False⌝) := by
+    ownCallValCore env ctx bridge opaqueSpec γt 32 false (.ref ρ inner .Shared) a_l1 mv ty_mr cur ⊢@{IProp GF} iprop(⌜False⌝) := by
   rw [sm_ownCallValCore_ref_shr_borrowFree env ctx bridge opaqueSpec γt false ρ inner a_l1 mv ty_mr cur hnb, hpop]
 
 theorem sm_popCallValBinds_ref_shr_borrowFree {krate : Crate} {fd : FunDecl}
@@ -586,8 +592,8 @@ theorem sm_ownCallRet_ref_mut_intro {krate : Crate} {fd : FunDecl}
         popCallValBindsVal_ref_mut_borrowFree ctx opaqueSpec γt false ρ elemTy _ retCur hne helem_nb, hpop_ret]
   have h_core_eq :
       ∀ (τ₁ τ₂ : SymTy) (hτ : τ₁ = τ₂) (a₁ : ctx.carrier τ₁) (a₂ : ctx.carrier τ₂), HEq a₁ a₂ →
-        ownCallValCore env ctx bridge opaqueSpec γt 32 false false τ₁ a₁ rv (.Ptr (.Ref .Mutable H_T.semInterp.resolvedTy.pointee)) retCur =
-          ownCallValCore env ctx bridge opaqueSpec γt 32 false false τ₂ a₂ rv (.Ptr (.Ref .Mutable H_T.semInterp.resolvedTy.pointee)) retCur := by
+        ownCallValCore env ctx bridge opaqueSpec γt 32 false τ₁ a₁ rv (.Ptr (.Ref .Mutable H_T.semInterp.resolvedTy.pointee)) retCur =
+          ownCallValCore env ctx bridge opaqueSpec γt 32 false τ₂ a₂ rv (.Ptr (.Ref .Mutable H_T.semInterp.resolvedTy.pointee)) retCur := by
     intro τ₁ τ₂ hτ a₁ a₂ he; subst hτ; cases he; rfl
   rw [h_pop_eq, h_core_eq _ _ h_out a_ret (cast (by rw [h_out]) a_ret) (cast_heq _ _).symm,
       sm_ownCallValCore_ref_mut_borrowFree env ctx bridge opaqueSpec γt false ρ elemTy _ rv _ retCur hne helem_nb, hpop_ret]
@@ -782,6 +788,20 @@ theorem sm_extract_ptr_meta_nz_of_frame_args1
   isplitl [Htok Hpts']; · iunfold live_frame_arg_pts; iexists id, sz, al, cty; isplitr; { ipureintro; exact hp }; iframe Htok Hpts'
   iexact Hnil
 
+omit [LLBCBaseGS GF] in
+theorem sm_extract_ptr_meta_of_frame_args1_any
+    (rk : Mutability) (pi : PointeeInfo) (hmk : pi.layout.metaKind = .None)
+    (callee_fr : StackFrame (BasicMem T)) (func_args : List LocalName)
+    (arg_ptrs : List (ThinPointer (BasicProvenance Unit))) (p0 : MrPlace)
+    (hlen1 : func_args.length = 1)
+    (hlen2 : arg_ptrs.length = 1) :
+    live_frame_args_pts T pc.env callee_fr func_args arg_ptrs [(.Ptr p0.ptr, .Ptr (.Ref rk pi))] ⊢@{IProp GF}
+      ⌜p0.ptr.metadata = none ∧ p0.ptr.thin_pointer.addr ≠ 0⌝ ∗
+      live_frame_args_pts T pc.env callee_fr func_args arg_ptrs [(.Ptr p0.ptr, .Ptr (.Ref rk pi))] := by
+  rcases func_args with _ | ⟨a0, _ | _⟩ <;> simp at hlen1
+  rcases arg_ptrs with _ | ⟨ap0, _ | _⟩ <;> simp at hlen2
+  exact sm_extract_ptr_meta_nz_of_frame_args1 rk pi hmk callee_fr a0 ap0 p0
+
 theorem sm_ownCallRetAndBacks_false {krate : Crate} {fd : FunDecl}
     (env : HiTypeEnv T GF Eff pc) (ctx : PolyTyCtx Eff krate fd) (bridge : HiCarrierBridge env ctx)
     (opaqueSpec : OpaqueBorrowAdtSpec T GF Eff pc)
@@ -874,7 +894,7 @@ theorem spinMutexNew_aeneasSigFnSpec_of_wp {Val : Type} [subVal : SpinMutexE Val
   iunfold aeneasSigFnSpec at Hpre; icases Hpre with ⟨HownArgs, Hpool_u, Hwp⟩
   icases (sm_ownCallArgs_1 env ctx bridge opaqueSpec binds γt args elemTy hsigIn) $$ HownArgs with ⟨%mv_in, %ty_in, %hargs_eq, _, Harg_hd⟩
   subst hargs_eq; irevert Harg_hd
-  rw [sm_ownCallValCore_borrowFree env ctx bridge opaqueSpec γt false false elemTy _ mv_in ty_in binds.toCursor helem_nb]
+  rw [sm_ownCallValCore_borrowFree env ctx bridge opaqueSpec γt false elemTy _ mv_in ty_in binds.toCursor helem_nb]
   iintro Harg_hd; icases (sm_ownBorrowFreeArg_elim env ctx bridge γt elemTy _ mv_in ty_in hres_T) $$ Harg_hd with ⟨%a_x, %⟨hty_in, hrel_x⟩, Hval_x⟩
   subst hty_in; have hval_eq : cast hHi_T a_x = cast hcar_el (cast (by rw [hsigIn]; rfl) binds.a_args) := hbr_T _ a_x hrel_x
   have h_it_cast :
@@ -1066,12 +1086,14 @@ noncomputable def mkSpinMutexNewExternFunCharon
       (lay : Fin fd.generics.numTypes → RustLayout) (d : TraitDictTuple Eff krate fd tc cv lay),
       evalHiCarrier krate fd tc cv d mtxTy adtMap 64 = MutexId)
     (hCore : sglob.inv ∗ □ ▷ CrateFnSpecsCharon pc tbl TermPost MSpecs krate fnEnv ⊢@{IProp GF}
-      ∀ (hvalid : ValidHiInst T GF Eff pc krate fd adtMap aliasFuel l1Env) (hadt : hvalid.ctx.adtMap = adtMap)
+      ∀ (hvalid : ValidHiInst T GF Eff pc krate fd adtMap aliasFuel l1Env) (_hinst : fnEnv.instValid hvalid)
+        (hadt : hvalid.ctx.adtMap = adtMap)
         (fnName : FnName) (mfn : MiniRust.Function) (rw : SpinMutexNewConcreteResolved dispatch MSpecs elemTy mtxTy hmtx_car hvalid hadt),
         ⌜tbl.fnOfKey { funId := funId, env := hvalid.hκ.monoEnv } = some fnName ∧ pc.env.prog.functions.get fnName = some mfn⌝ -∗
         ∀ (x : rw.H_T.HiTy) (mv_in : MrValue) (mid : MutexId),
           lfn_wp pc TermPost mfn (spinMutexNewAuthSpec rw.cfg rw.Inv rw.γt_canon rw.mtxSem rw.br x mv_in mid))
-    (hResolved : ∀ (hvalid : ValidHiInst T GF Eff pc krate fd adtMap aliasFuel l1Env) (hadt : hvalid.ctx.adtMap = adtMap)
+    (hResolved : ∀ (hvalid : ValidHiInst T GF Eff pc krate fd adtMap aliasFuel l1Env) (_hinst : fnEnv.instValid hvalid)
+        (hadt : hvalid.ctx.adtMap = adtMap)
         (fnName : FnName) (mfn : MiniRust.Function),
       tbl.fnOfKey { funId := funId, env := hvalid.hκ.monoEnv } = some fnName →
       pc.env.prog.functions.get fnName = some mfn → SpinMutexNewConcreteResolved dispatch MSpecs elemTy mtxTy hmtx_car hvalid hadt) :
@@ -1080,12 +1102,12 @@ noncomputable def mkSpinMutexNewExternFunCharon
     info := info, hinf := hinf, pureShrOk := true,
     fModel := spinMutexNewPolyITreeModel dispatch info hinf elemTy mtxTy hsigIn hsigOut hnoMut hmtx_car,
     hSound := by
-      iintro ⟨#Hsglob, #Hspecs⟩ %hvalid %hadt %fnName %mfn %binds ⟨%hkey, %hfn⟩
-      let rw := hResolved hvalid hadt fnName mfn hkey hfn
+      iintro ⟨#Hsglob, #Hspecs⟩ %hvalid %hinst %hadt %fnName %mfn %binds ⟨%hkey, %hfn⟩
+      let rw := hResolved hvalid hinst hadt fnName mfn hkey hfn
       iapply (spinMutexNew_aeneasPolyFnSpec_of_wp MSpecs TermPost hvalid info hinf dispatch elemTy mtxTy
         hsigIn hsigOut hnoMut hact helem_nb hmtx_nb hadt hmtx_car rw.subVal rw.hcar_el rw.hdisp
         rw.hs_T rw.hres_T rw.hres_mtx rw.cfg rw.Inv rw.hHi_T rw.ims rw.γt_canon rw.mtxSem rw.br rw.hH_mtx rw.hbr_T rw.hbr_mtx binds mfn fnEnv.opaqueSpec)
-      iapply hCore $$ [Hsglob Hspecs] %hvalid %hadt %fnName %mfn %rw []
+      iapply hCore $$ [Hsglob Hspecs] %hvalid %hinst %hadt %fnName %mfn %rw []
       · isplitr; · { iexact Hsglob }; iexact Hspecs
       · ipureintro; exact ⟨hkey, hfn⟩ }
 
@@ -1482,7 +1504,6 @@ theorem spinMutexGetMut_aeneasSigFnSpec_of_auth {Val : Type} [subVal : SpinMutex
     {krate : Crate} {fd : FunDecl}
     (env : HiTypeEnv T GF Eff pc) (ctx : PolyTyCtx Eff krate fd) (bridge : HiCarrierBridge env ctx)
     (MSpecs : LLBCThreadId → MagicSpecs GF Eff)
-    (_rs : ∀ γt, SpinMutexReleaseStep GF Eff Val (MSpecs γt))
     (TermPost : TerminationInfo → IProp GF)
     (info : InferredSigSlots) (ρ : RegionVar) (hne : ρ ≠ .erased) (elemTy mtxTy : SymTy)
     (hsigIn : info.sig.inputs = [.ref ρ mtxTy .Mut])
@@ -1502,7 +1523,6 @@ theorem spinMutexGetMut_aeneasSigFnSpec_of_auth {Val : Type} [subVal : SpinMutex
     (hpt_mtx : H_mtx.semInterp.resolvedTy.pointee = gcfg.mtxPointee)
     (Inv : H_T.HiTy → IProp GF) (hHi_T : H_T.HiTy = Val)
     (ims : ∀ γt, SpinMutexInvMagicSub GF Eff Val (fun v => Inv (cast hHi_T.symm v)) (MSpecs γt))
-    (_hInv_back : ∀ y : H_T.HiTy, ⊢@{IProp GF} Inv y)
     (γt_canon : LLBCThreadId) (mtxSem : SemTyInterp T GF pc) (br : SpinMutexSemBridge cfg mtxSem)
     (hH_mtx : H_mtx = spinMutexHiTyRelWithSem cfg Inv γt_canon mtxSem br)
     (hbr_T : ∀ (a_l1 : ctx.carrier elemTy) (a_hi : H_T.HiTy),
@@ -1604,7 +1624,7 @@ theorem spinMutexGetMut_aeneasPolyFnSpec_of_auth
     (hmtx_car : ∀ (tc : Fin fd.generics.numTypes → Type) (cv : Fin fd.generics.numConsts → Int)
       (lay : Fin fd.generics.numTypes → RustLayout) (d : TraitDictTuple Eff krate fd tc cv lay),
       evalHiCarrier krate fd tc cv d mtxTy adtMap 64 = MutexId)
-    {Val : Type} (subVal : SpinMutexE Val -< Eff) (rs : ∀ γt, SpinMutexReleaseStep GF Eff Val (MSpecs γt))
+    {Val : Type} (subVal : SpinMutexE Val -< Eff)
     (hcar_el : hvalid.ctx.carrier elemTy = Val)
     (hdisp : dispatch (evalHiCarrier krate fd hvalid.ctx.tyCarriers hvalid.ctx.constVals hvalid.ctx.dicts elemTy adtMap 64) =
       some ⟨Val, ⟨(congrFun (sm_carrier_adtMap_eq hvalid hadt) elemTy).trans hcar_el⟩, subVal⟩)
@@ -1612,7 +1632,6 @@ theorem spinMutexGetMut_aeneasPolyFnSpec_of_auth
     (cfg : SpinMutexLayoutCfg T pc H_T) (gcfg : SpinMutexGuardLayoutCfg T cfg) (hpt_mtx : H_mtx.semInterp.resolvedTy.pointee = gcfg.mtxPointee)
     (Inv : H_T.HiTy → IProp GF) (hHi_T : H_T.HiTy = Val)
     (ims : ∀ γt, SpinMutexInvMagicSub GF Eff Val (fun v => Inv (cast hHi_T.symm v)) (MSpecs γt))
-    (hInv_back : ∀ y : H_T.HiTy, ⊢@{IProp GF} Inv y)
     (γt_canon : LLBCThreadId) (mtxSem : SemTyInterp T GF pc) (br : SpinMutexSemBridge cfg mtxSem)
     (hH_mtx : H_mtx = spinMutexHiTyRelWithSem cfg Inv γt_canon mtxSem br)
     (hbr_T : ∀ (a_l1 : hvalid.ctx.carrier elemTy) (a_hi : H_T.HiTy),
@@ -1666,9 +1685,9 @@ theorem spinMutexGetMut_aeneasPolyFnSpec_of_auth
         rightProdType ((mainOutSlotTysAt info ρ).map hvalid.ctx.carrier) := by unfold PolyTyCtx.carrier; rw [hadt]
     exact sm_get_mut_itree_cast rfl hO hB hA hC subVal subVal HEq.rfl _ _ hmid_eq _ _ _ _ _ _ _ _ _ _
   unfold aeneasPolyFnSpec; rw [h_it_fn]
-  exact spinMutexGetMut_aeneasSigFnSpec_of_auth hvalid.env hvalid.ctx hvalid.bridge MSpecs rs TermPost
+  exact spinMutexGetMut_aeneasSigFnSpec_of_auth hvalid.env hvalid.ctx hvalid.bridge MSpecs TermPost
     info ρ hne elemTy mtxTy hsigIn hsigOut hmut_true hact hdag hno_ni hmi_eq hmo_eq helem_nb hmtx_nb
-    hcar_el hcar_mtx hres_T hres_mtx cfg gcfg hpt_mtx Inv hHi_T ims hInv_back γt_canon mtxSem br hH_mtx hbr_T hbr_mtx
+    hcar_el hcar_mtx hres_T hres_mtx cfg gcfg hpt_mtx Inv hHi_T ims γt_canon mtxSem br hH_mtx hbr_T hbr_mtx
     her_mtx hfit_dt binds func hargs_fn opaqueSpec
 
 /-- Polymorphic post-`B3a` Item-6 consuming-`wpWith` lifting of `spinMutexGetMutAuthSpec` (`[P1-1]`, `[P1-2]`,
@@ -1766,7 +1785,6 @@ structure SpinMutexGetMutConcreteResolved {krate : Crate} {fd : FunDecl} {adtMap
     (hvalid : ValidHiInst T GF Eff pc krate fd adtMap aliasFuel l1Env) (hadt : hvalid.ctx.adtMap = adtMap) : Type 2 where
   Val      : Type
   subVal   : SpinMutexE Val -< Eff
-  rs       : ∀ γt, SpinMutexReleaseStep GF Eff Val (MSpecs γt)
   hcar_el  : hvalid.ctx.carrier elemTy = Val
   hdisp    : dispatch (evalHiCarrier krate fd hvalid.ctx.tyCarriers hvalid.ctx.constVals hvalid.ctx.dicts elemTy adtMap 64) =
     some ⟨Val, ⟨(congrFun (sm_carrier_adtMap_eq hvalid hadt) elemTy).trans hcar_el⟩, subVal⟩
@@ -1781,7 +1799,6 @@ structure SpinMutexGetMutConcreteResolved {krate : Crate} {fd : FunDecl} {adtMap
   Inv      : H_T.HiTy → IProp GF
   hHi_T    : H_T.HiTy = Val
   ims      : ∀ γt, SpinMutexInvMagicSub GF Eff Val (fun v => Inv (cast hHi_T.symm v)) (MSpecs γt)
-  hInv_back : ∀ y : H_T.HiTy, ⊢@{IProp GF} Inv y
   γt_canon : LLBCThreadId
   mtxSem   : SemTyInterp T GF pc
   br       : SpinMutexSemBridge cfg mtxSem
@@ -1813,12 +1830,14 @@ noncomputable def mkSpinMutexGetMutExternFunCharon
       (lay : Fin fd.generics.numTypes → RustLayout) (d : TraitDictTuple Eff krate fd tc cv lay),
       evalHiCarrier krate fd tc cv d mtxTy adtMap 64 = MutexId)
     (hCore : sglob.inv ∗ □ ▷ CrateFnSpecsCharon pc tbl TermPost MSpecs krate fnEnv ⊢@{IProp GF}
-      ∀ (hvalid : ValidHiInst T GF Eff pc krate fd adtMap aliasFuel l1Env) (hadt : hvalid.ctx.adtMap = adtMap)
+      ∀ (hvalid : ValidHiInst T GF Eff pc krate fd adtMap aliasFuel l1Env) (_hinst : fnEnv.instValid hvalid)
+        (hadt : hvalid.ctx.adtMap = adtMap)
         (fnName : FnName) (mfn : MiniRust.Function) (rw : SpinMutexGetMutConcreteResolved dispatch MSpecs elemTy mtxTy hmtx_car hvalid hadt),
         ⌜tbl.fnOfKey { funId := funId, env := hvalid.hκ.monoEnv } = some fnName ∧ pc.env.prog.functions.get fnName = some mfn⌝ -∗
         ∀ (p_mtx : MrPlace) (a : SpinMutexId) (v_mtx : LLBCVal),
           lfn_wp pc TermPost mfn (spinMutexGetMutAuthSpec rw.cfg rw.gcfg rw.Inv rw.γt_canon rw.mtxSem rw.br p_mtx a v_mtx))
-    (hResolved : ∀ (hvalid : ValidHiInst T GF Eff pc krate fd adtMap aliasFuel l1Env) (hadt : hvalid.ctx.adtMap = adtMap)
+    (hResolved : ∀ (hvalid : ValidHiInst T GF Eff pc krate fd adtMap aliasFuel l1Env) (_hinst : fnEnv.instValid hvalid)
+        (hadt : hvalid.ctx.adtMap = adtMap)
         (fnName : FnName) (mfn : MiniRust.Function),
       tbl.fnOfKey { funId := funId, env := hvalid.hκ.monoEnv } = some fnName →
       pc.env.prog.functions.get fnName = some mfn → SpinMutexGetMutConcreteResolved dispatch MSpecs elemTy mtxTy hmtx_car hvalid hadt) :
@@ -1827,13 +1846,13 @@ noncomputable def mkSpinMutexGetMutExternFunCharon
     info := info, hinf := hinf, pureShrOk := true,
     fModel := spinMutexGetMutPolyITreeModel dispatch info hinf ρ elemTy mtxTy hsigIn hsigOut hmut_true hdag hno_ni hmi_eq hmo_eq hmtx_car,
     hSound := by
-      iintro ⟨#Hsglob, #Hspecs⟩ %hvalid %hadt %fnName %mfn %binds ⟨%hkey, %hfn⟩
-      let rw := hResolved hvalid hadt fnName mfn hkey hfn
+      iintro ⟨#Hsglob, #Hspecs⟩ %hvalid %hinst %hadt %fnName %mfn %binds ⟨%hkey, %hfn⟩
+      let rw := hResolved hvalid hinst hadt fnName mfn hkey hfn
       iapply (spinMutexGetMut_aeneasPolyFnSpec_of_auth MSpecs TermPost hvalid info hinf dispatch ρ hne elemTy mtxTy
         hsigIn hsigOut hmut_true hact hdag hno_ni hmi_eq hmo_eq helem_nb hmtx_nb hadt hmtx_car
-        rw.subVal rw.rs rw.hcar_el rw.hdisp rw.hres_T rw.hres_mtx rw.cfg rw.gcfg rw.hpt_mtx rw.Inv rw.hHi_T rw.ims rw.hInv_back
+        rw.subVal rw.hcar_el rw.hdisp rw.hres_T rw.hres_mtx rw.cfg rw.gcfg rw.hpt_mtx rw.Inv rw.hHi_T rw.ims
         rw.γt_canon rw.mtxSem rw.br rw.hH_mtx rw.hbr_T rw.hbr_mtx rw.her_mtx rw.hfit_dt binds mfn ⟨rw.argLoc, rw.hargs_fn fnName mfn hfn⟩ fnEnv.opaqueSpec)
-      iapply hCore $$ [Hsglob Hspecs] %hvalid %hadt %fnName %mfn %rw []
+      iapply hCore $$ [Hsglob Hspecs] %hvalid %hinst %hadt %fnName %mfn %rw []
       · isplitr; · { iexact Hsglob }; iexact Hspecs
       · ipureintro; exact ⟨hkey, hfn⟩ }
 
@@ -1915,7 +1934,7 @@ theorem spinMutexIntoInner_aeneasSigFnSpec_of_wp {Val : Type} [subVal : SpinMute
   iunfold aeneasSigFnSpec at Hpre; icases Hpre with ⟨HownArgs, Hpool_u, Hwp⟩
   icases (sm_ownCallArgs_1 env ctx bridge opaqueSpec binds γt args mtxTy hsigIn) $$ HownArgs with ⟨%mv0, %ty0, %hargs_eq, _, Harg_hd⟩
   subst hargs_eq; irevert Harg_hd
-  rw [sm_ownCallValCore_borrowFree env ctx bridge opaqueSpec γt false false mtxTy _ mv0 ty0 binds.toCursor hmtx_nb]
+  rw [sm_ownCallValCore_borrowFree env ctx bridge opaqueSpec γt false mtxTy _ mv0 ty0 binds.toCursor hmtx_nb]
   iintro Harg_hd
   icases (sm_ownBorrowFreeArg_elim env ctx bridge γt mtxTy _ mv0 ty0 hres_mtx) $$ Harg_hd with ⟨%a_mtx, %⟨hty_eq, hrel_mtx⟩, Hval_mtx⟩
   subst hty_eq
@@ -2104,12 +2123,14 @@ noncomputable def mkSpinMutexIntoInnerExternFunCharon
       (lay : Fin fd.generics.numTypes → RustLayout) (d : TraitDictTuple Eff krate fd tc cv lay),
       evalHiCarrier krate fd tc cv d mtxTy adtMap 64 = MutexId)
     (hCore : sglob.inv ∗ □ ▷ CrateFnSpecsCharon pc tbl TermPost MSpecs krate fnEnv ⊢@{IProp GF}
-      ∀ (hvalid : ValidHiInst T GF Eff pc krate fd adtMap aliasFuel l1Env) (hadt : hvalid.ctx.adtMap = adtMap)
+      ∀ (hvalid : ValidHiInst T GF Eff pc krate fd adtMap aliasFuel l1Env) (_hinst : fnEnv.instValid hvalid)
+        (hadt : hvalid.ctx.adtMap = adtMap)
         (fnName : FnName) (mfn : MiniRust.Function) (rw : SpinMutexIntoInnerConcreteResolved dispatch MSpecs elemTy mtxTy hmtx_car hvalid hadt),
         ⌜tbl.fnOfKey { funId := funId, env := hvalid.hκ.monoEnv } = some fnName ∧ pc.env.prog.functions.get fnName = some mfn⌝ -∗
         ∀ (a : SpinMutexId) (mv_mtx : MrValue),
           lfn_wp pc TermPost mfn (spinMutexIntoInnerAuthSpec rw.cfg rw.Inv rw.γt_canon rw.mtxSem rw.br a mv_mtx))
-    (hResolved : ∀ (hvalid : ValidHiInst T GF Eff pc krate fd adtMap aliasFuel l1Env) (hadt : hvalid.ctx.adtMap = adtMap)
+    (hResolved : ∀ (hvalid : ValidHiInst T GF Eff pc krate fd adtMap aliasFuel l1Env) (_hinst : fnEnv.instValid hvalid)
+        (hadt : hvalid.ctx.adtMap = adtMap)
         (fnName : FnName) (mfn : MiniRust.Function),
       tbl.fnOfKey { funId := funId, env := hvalid.hκ.monoEnv } = some fnName →
       pc.env.prog.functions.get fnName = some mfn → SpinMutexIntoInnerConcreteResolved dispatch MSpecs elemTy mtxTy hmtx_car hvalid hadt) :
@@ -2118,12 +2139,12 @@ noncomputable def mkSpinMutexIntoInnerExternFunCharon
     info := info, hinf := hinf, pureShrOk := true,
     fModel := spinMutexIntoInnerPolyITreeModel dispatch info hinf elemTy mtxTy hsigIn hsigOut hnoMut hmtx_car,
     hSound := by
-      iintro ⟨#Hsglob, #Hspecs⟩ %hvalid %hadt %fnName %mfn %binds ⟨%hkey, %hfn⟩
-      let rw := hResolved hvalid hadt fnName mfn hkey hfn
+      iintro ⟨#Hsglob, #Hspecs⟩ %hvalid %hinst %hadt %fnName %mfn %binds ⟨%hkey, %hfn⟩
+      let rw := hResolved hvalid hinst hadt fnName mfn hkey hfn
       iapply (spinMutexIntoInner_aeneasPolyFnSpec_of_wp MSpecs TermPost hvalid info hinf dispatch elemTy mtxTy
         hsigIn hsigOut hnoMut hact helem_nb hmtx_nb hadt hmtx_car rw.subVal rw.hcar_el rw.hdisp
         rw.hres_T rw.hres_mtx rw.cfg rw.Inv rw.hHi_T rw.ims rw.γt_canon rw.mtxSem rw.br rw.hH_mtx rw.hbr_T rw.hbr_mtx binds mfn fnEnv.opaqueSpec)
-      iapply hCore $$ [Hsglob Hspecs] %hvalid %hadt %fnName %mfn %rw []
+      iapply hCore $$ [Hsglob Hspecs] %hvalid %hinst %hadt %fnName %mfn %rw []
       · isplitr; · { iexact Hsglob }; iexact Hspecs
       · ipureintro; exact ⟨hkey, hfn⟩ }
 
@@ -2335,8 +2356,6 @@ theorem spinMutexDropGlue_field_lfn_wp (hwide : Target.WidePtrWf T)
     (hfit_dt : cfg.off_dt.raw + cfg.dtSz.raw ≤ cfg.head.headSizeAndAlign.1.raw)
     (hinb_off_dt : SpecInt.inBounds cfg.off_dt.bytes .Signed (Target.ptrSize T) = true)
     (hsz_inb_m : SpecInt.inBounds cfg.head.headSizeAndAlign.1.bytes .Signed (Target.ptrSize T) = true)
-    (hpos_m : 0 < p_mtx.ptr.thin_pointer.addr)
-    (hend_inb : SpecInt.inBounds (p_mtx.ptr.thin_pointer.addr + cfg.head.headSizeAndAlign.1.bytes) .Unsigned (Target.ptrSize T) = true)
     (hwf : func.Wf T pc.env.prog) (hargs : func.args = [a0]) (hret : func.ret = ret) (hstart : func.start = b0)
     (hdist : t_ref ≠ ret ∧ t_ref ≠ a0 ∧ t_dt_ptr ≠ ret ∧ t_dt_ptr ≠ a0 ∧ t_dt_ptr ≠ t_ref)
     (hfret : func.locals.get ret = some MiniRust.unitTy) (hfa0 : func.locals.get a0 = some (.Ptr (.Raw .None)))
@@ -2389,6 +2408,8 @@ theorem spinMutexDropGlue_field_lfn_wp (hwide : Target.WidePtrWf T)
   subst st; rw [hret, hfret] at hret_ty; cases hret_ty
   irevert Hpre; dsimp only [dropGlueFnSpec]; rw [placeInboundsFor_spinMutex]; iintro Hpre
   icases Hpre with ⟨%v, %⟨ha_eq, hmeta, hal_m, _hnz_m⟩, Hown_mtx, ⟨%hb_m, #Hinb_m⟩, Hpu, Hwp⟩; subst ha_eq
+  have hpos_m : 0 < p_mtx.ptr.thin_pointer.addr := hb_m.1
+  have hend_inb : SpecInt.inBounds (p_mtx.ptr.thin_pointer.addr + cfg.head.headSizeAndAlign.1.bytes) .Unsigned (Target.ptrSize T) = true := hb_m.2.2
   rcases arg_ptrs with _ | ⟨p0, _ | _⟩ <;> simp at hlen2
   icases live_frame_ret_pts_unpack pc.env callee_fr ret_ptr MiniRust.unitTy Size.ZERO Align.ONE hlay_u $$ Hret_fr with ⟨%id_ret, %⟨_, hprov_ret, _, _, _⟩, Htok_ret, Hun_ret⟩
   irevert Hargs_fr; rw [← hfn]; iintro Hargs_fr
@@ -2586,8 +2607,6 @@ theorem spinMutexDropGlue_field_crate_lfn_wp (hwide : Target.WidePtrWf T)
     (hfit_dt : cfg.off_dt.raw + cfg.dtSz.raw ≤ cfg.head.headSizeAndAlign.1.raw)
     (hinb_off_dt : SpecInt.inBounds cfg.off_dt.bytes .Signed (Target.ptrSize T) = true)
     (hsz_inb_m : SpecInt.inBounds cfg.head.headSizeAndAlign.1.bytes .Signed (Target.ptrSize T) = true)
-    (hpos_m : 0 < p_mtx.ptr.thin_pointer.addr)
-    (hend_inb : SpecInt.inBounds (p_mtx.ptr.thin_pointer.addr + cfg.head.headSizeAndAlign.1.bytes) .Unsigned (Target.ptrSize T) = true)
     (hwf : func.Wf T pc.env.prog) (hargs : func.args = [a0]) (hret : func.ret = ret) (hstart : func.start = b0)
     (hdist : t_ref ≠ ret ∧ t_ref ≠ a0 ∧ t_dt_ptr ≠ ret ∧ t_dt_ptr ≠ a0 ∧ t_dt_ptr ≠ t_ref)
     (hfret : func.locals.get ret = some MiniRust.unitTy) (hfa0 : func.locals.get a0 = some (.Ptr (.Raw .None)))
@@ -2610,7 +2629,7 @@ theorem spinMutexDropGlue_field_crate_lfn_wp (hwide : Target.WidePtrWf T)
         (dropGlueFnSpec pc MSpecs TermPost (spinMutexHiTyRelWithSem cfg Inv γt_canon mtxSem br) .None p_mtx a Ψ) := by
   iintro #Hspecs
   iapply (spinMutexDropGlue_field_lfn_wp hwide cfg gcfg Inv γt_canon mtxSem br MSpecs TermPost func dtDropFn e_dt.fnName dtDropPtr
-    ret a0 t_ref t_dt_ptr c0 b0 b1 ub valA0 p_mtx a Ψ hfit_dt hinb_off_dt hsz_inb_m hpos_m hend_inb
+    ret a0 t_ref t_dt_ptr c0 b0 b1 ub valA0 p_mtx a Ψ hfit_dt hinb_off_dt hsz_inb_m
     hwf hargs hret hstart hdist hfret hfa0 hfref hfdtp hbb0 hbb1 hcptr hfrom hwf_c hloc_c hconv hcret hcargs hca0 hde_dt)
   iintro %p_dt %x %Ψ_dt; inext
   have hlook := CrateFnSpecsCharon.lookup_dropGlue pc tbl TermPost MSpecs krate fnEnv he_dt p_dt (hH_dt ▸ x) Ψ_dt hfn_dt
@@ -2659,7 +2678,9 @@ private theorem sm_extract_shr_static_arg {krate : Crate} {fd : FunDecl}
     OwnCallArgs env ctx bridge opaqueSpec binds γt args ⊢@{IProp GF}
       ∃ (q : Qp) (p_mtx : MrPlace) (a_id : SpinMutexId) (u : LLBCVal),
         ⌜args = [(.Ptr p_mtx.ptr, .Ptr (.Ref .Immutable gcfg.mtxPointee))] ∧
-          a_id.mutexId = cast hcar_mtx (cast (ctx.carrier_ref .erased mtxTy .Shared) (cast (by rw [hsigIn]; rfl) binds.a_args))⌝ ∗
+          a_id.mutexId = cast hcar_mtx (cast (ctx.carrier_ref .erased mtxTy .Shared) (cast (by rw [hsigIn]; rfl) binds.a_args)) ∧
+          p_mtx.aligned = true ∧
+          SizedPlaceAddrBounds T p_mtx cfg.head.headSizeAndAlign.1 cfg.head.align⌝ ∗
         (spinMutexHiTyRelWithSem cfg Inv γt_canon mtxSem br).shrHiPlace γt q p_mtx a_id () u ∗
         live_place_inbounds T p_mtx cfg.head.headSizeAndAlign.1 := by
   iintro HownArgs
@@ -2676,10 +2697,10 @@ private theorem sm_extract_shr_static_arg {krate : Crate} {fd : FunDecl}
     | some b =>
       icases (sm_ownCallValCore_ref_shr_elim env ctx bridge opaqueSpec γt .erased mtxTy _ mv0 ty0
           binds.toCursor cur₁ b hmtx_nb hpop hres_mtx) $$ Harg_hd with
-        ⟨%hH, %⟨hmv0, hty0, _, _, _, hrel⟩, _, Hshr, #Hinb⟩
+        ⟨%hH, %⟨hmv0, hty0, hal_b, _, _, hrel⟩, _, Hshr, #Hinb⟩
       subst hmv0; subst hty0
       rcases b with ⟨b_in, b_H, b_pl, b_ln, b_q, b_ahi, b_w, b_u⟩
-      dsimp only at hH hrel ⊢
+      dsimp only at hH hal_b hrel ⊢
       let a_mtx : H_mtx.HiTy := hH ▸ b_ahi
       let a_id : SpinMutexId := cast (by rw [hH_mtx]; rfl) a_mtx
       have hmid_eq : a_id.mutexId = cast hcar_mtx (cast (ctx.carrier_ref .erased mtxTy .Shared) (cast (by rw [hsigIn]; rfl) binds.a_args)) :=
@@ -2687,19 +2708,21 @@ private theorem sm_extract_shr_static_arg {krate : Crate} {fd : FunDecl}
       have hshr_conv : b_H.shrHiPlace γt b_q b_pl b_ahi b_w b_u ⊢@{IProp GF}
           (spinMutexHiTyRelWithSem cfg Inv γt_canon mtxSem br).shrHiPlace γt b_q b_pl a_id () b_u := by
         subst hH; dsimp only [a_id, a_mtx]; subst hH_mtx; cases b_w; exact .rfl
-      have hinb_conv : PlaceInboundsFor b_H b_pl ⊢@{IProp GF} live_place_inbounds T b_pl cfg.head.headSizeAndAlign.1 := by
-        subst hH; rw [hH_mtx]; exact placeInboundsFor_spinMutex_live cfg Inv γt_canon mtxSem br b_pl
+      have hinb_conv : PlaceInboundsFor b_H b_pl ⊢@{IProp GF}
+          ⌜SizedPlaceAddrBounds T b_pl cfg.head.headSizeAndAlign.1 cfg.head.align⌝ ∗
+            live_place_inbounds T b_pl cfg.head.headSizeAndAlign.1 := by
+        subst hH; rw [hH_mtx, placeInboundsFor_spinMutex]
+      icases hinb_conv $$ Hinb with ⟨%hb_mtx, #Hinb_live⟩
       iexists b_q, b_pl, a_id, b_u
-      isplitr; · ipureintro; exact ⟨by rw [hpt_mtx], hmid_eq⟩
+      isplitr; · ipureintro; exact ⟨by rw [hpt_mtx], hmid_eq, hal_b, hb_mtx⟩
       isplitl [Hshr]; · iapply hshr_conv; iexact Hshr
-      iapply hinb_conv; iexact Hinb
+      iexact Hinb_live
 
 /-- Mode-2 `'static` (`ρ = .erased`) lifting of `spinMutexLockWpSpec` into `aeneasSigFnSpec`. -/
 theorem spinMutexLock_staticMode2_aeneasSigFnSpec_of_wp {Val : Type} [subVal : SpinMutexE Val -< Eff]
     {krate : Crate} {fd : FunDecl}
     (env : HiTypeEnv T GF Eff pc) (ctx : PolyTyCtx Eff krate fd) (bridge : HiCarrierBridge env ctx)
     (MSpecs : LLBCThreadId → MagicSpecs GF Eff)
-    (_ms : ∀ γt, SpinMutexMagicSub GF Eff Val (MSpecs γt))
     (TermPost : TerminationInfo → IProp GF)
     (info : InferredSigSlots) (mtxTy guardSymTy : SymTy)
     (hsigIn : info.sig.inputs = [.ref .erased mtxTy .Shared])
@@ -2718,11 +2741,14 @@ theorem spinMutexLock_staticMode2_aeneasSigFnSpec_of_wp {Val : Type} [subVal : S
     (opaqueSpec : OpaqueBorrowAdtSpec T GF Eff pc := OpaqueBorrowAdtSpec.empty)
     (hRetGuard : ∀ (γt : LLBCThreadId) (a_gd : ctx.carrier guardSymTy) (rv : MrValue)
         (q : Qp) (p_mtx : MrPlace) (a : SpinMutexId) (u : LLBCVal) (x : H_T.HiTy),
+      p_mtx.aligned = true ∧ SizedPlaceAddrBounds T p_mtx cfg.head.headSizeAndAlign.1 cfg.head.align →
       cast hcar_gd a_gd = ⟨a.mutexId, cast hHi_T x⟩ → rv = .Tuple [.Ptr p_mtx.ptr] →
-      (▷ spinMutexGuardRel cfg Inv γt_canon γt q a u p_mtx x (.Tuple [.Ptr p_mtx.ptr])) ⊢@{IProp GF}
+      spinMutexGuardRel cfg Inv γt_canon γt q a u p_mtx x (.Tuple [.Ptr p_mtx.ptr]) ⊢@{IProp GF}
         OwnCallRet env ctx bridge opaqueSpec {} γt (cast (by rw [hsigOut]) a_gd) rv) :
     (∀ (q : Qp) (p_mtx : MrPlace) (a : SpinMutexId) (u : LLBCVal) (γt_call : LLBCThreadId)
-        (Φ : SpinMutexGuardVal H_T.HiTy → IProp GF),
+        (Φ : SpinMutexGuardVal H_T.HiTy → IProp GF)
+        (_ : p_mtx.aligned = true ∧ p_mtx.ptr.metadata = none ∧
+          SizedPlaceAddrBounds T p_mtx cfg.head.headSizeAndAlign.1 cfg.head.align),
       letI : SpinMutexE H_T.HiTy -< Eff := sm_cast_subeff hHi_T subVal
       lfn_wp pc TermPost func
         (spinMutexLockWpSpec cfg gcfg Inv γt_canon mtxSem br (MSpecs γt_call) TermPost Φ q p_mtx a u)) ⊢@{IProp GF}
@@ -2739,8 +2765,11 @@ theorem spinMutexLock_staticMode2_aeneasSigFnSpec_of_wp {Val : Type} [subVal : S
   iunfold aeneasSigFnSpec at Hpre
   icases Hpre with ⟨HownArgs, Hpool_u, Hwp⟩
   icases (sm_extract_shr_static_arg env ctx bridge opaqueSpec info mtxTy hsigIn hmtx_nb hcar_mtx hres_mtx cfg gcfg hpt_mtx Inv γt_canon mtxSem br hH_mtx hbr_mtx binds γt args) $$ HownArgs with
-    ⟨%q, %p_mtx, %a_id, %u, %⟨hargs_eq, hmid_eq⟩, Hshr, #Hinb⟩
+    ⟨%q, %p_mtx, %a_id, %u, %⟨hargs_eq, hmid_eq, hal_m, hb_mtx⟩, Hshr, #Hinb⟩
   subst hargs_eq
+  icases (sm_extract_ptr_meta_of_frame_args1_any .Immutable gcfg.mtxPointee
+      (by rw [gcfg.hmtx_pt_lay]; rfl) callee_fr func.args arg_ptrs p_mtx hp.2.2.2.2.2.2.2.2.1 hp.2.2.2.2.2.2.2.2.2.1) $$ Hargs with
+    ⟨%⟨hmeta_m, _⟩, Hargs⟩
   let h_ty_res : SpinMutexGuardVal Val =
       (if info.sig.hasNonStaticMutSignature then
         ctx.carrier info.sig.output × BackClosureTuple Eff krate fd ctx.tyCarriers ctx.constVals ctx.dicts info ctx.adtMap
@@ -2771,7 +2800,7 @@ theorem spinMutexLock_staticMode2_aeneasSigFnSpec_of_wp {Val : Type} [subVal : S
       cases hHi_T; rfl
     rw [← hg_eq]
   irevert Hwp; rw [hwp_cast]; iintro Hwp
-  iapply Hcore $$ %q %p_mtx %a_id %u %γt %Φ_hi %γt %F %tid %callers %caller_fr %nb %ub %caller_ret_ptr %st %up
+  iapply Hcore $$ %q %p_mtx %a_id %u %γt %Φ_hi %(⟨hal_m, hmeta_m, hb_mtx⟩) %γt %F %tid %callers %caller_fr %nb %ub %caller_ret_ptr %st %up
     %callee_fr %ret_ptr %arg_ptrs %([(.Ptr p_mtx.ptr, .Ptr (.Ref .Immutable gcfg.mtxPointee))]) %callee_ret_ty
     [] [Hshr Hpool_u Hwp Hpool] Hret Hargs Hdst [Hcont]
   · ipureintro; exact hp
@@ -2805,7 +2834,7 @@ theorem spinMutexLock_staticMode2_aeneasSigFnSpec_of_wp {Val : Type} [subVal : S
         isplitl [Hgd]
         · have ha_gd_eq : cast hcar_gd a_gd = ⟨a_id.mutexId, cast hHi_T x⟩ := by
             dsimp only [a_gd]; rw [cast_cast, cast_eq]
-          iapply (hRetGuard γt a_gd rv q p_mtx a_id u x ha_gd_eq hrv); iexact Hgd
+          iapply (hRetGuard γt a_gd rv q p_mtx a_id u x ⟨hal_m, hb_mtx⟩ ha_gd_eq hrv); iexact Hgd
         · unfold ShrReturnWands; rw [hact]; iapply (BigSepL.bigSepL_nil (PROP := IProp GF)).mpr; itrivial
       · iexact Hpool'
 
@@ -2813,7 +2842,7 @@ theorem spinMutexLock_staticMode2_aeneasSigFnSpec_of_wp {Val : Type} [subVal : S
 theorem spinMutexLock_staticMode2_entry_sound {Val : Type} [subVal : SpinMutexE Val -< Eff]
     {krate : Crate} {fd_poly fd_inst : FunDecl} {adtMap : AdtCarrierMap} {aliasFuel : Nat}
     {l1Env : CrateL1Env Eff krate fd_inst adtMap aliasFuel}
-    (MSpecs : LLBCThreadId → MagicSpecs GF Eff) (ms : ∀ γt, SpinMutexMagicSub GF Eff Val (MSpecs γt))
+    (MSpecs : LLBCThreadId → MagicSpecs GF Eff)
     (TermPost : TerminationInfo → IProp GF) (hvalid : ValidHiInst T GF Eff pc krate fd_inst adtMap aliasFuel l1Env)
     (sig_poly : SymFunSig) (gs : Gen.GenSubst) (callerOutlives : List (RegionVar × RegionVar)) (mtxTy guardSymTy : SymTy)
     (hsigIn : (mode2SigInfo sig_poly gs fd_poly.generics.numTraitClauses callerOutlives).sig.inputs = [.ref .erased mtxTy .Shared])
@@ -2829,23 +2858,26 @@ theorem spinMutexLock_staticMode2_entry_sound {Val : Type} [subVal : SpinMutexE 
     (binds : AeneasCallBinds T GF Eff pc hvalid.ctx (mode2SigInfo sig_poly gs fd_poly.generics.numTraitClauses callerOutlives))
     (func : Function) (opaqueSpec : OpaqueBorrowAdtSpec T GF Eff pc := OpaqueBorrowAdtSpec.empty)
     (hRetGuard : ∀ (γt : LLBCThreadId) (a_gd : hvalid.ctx.carrier guardSymTy) (rv : MrValue) (q : Qp) (p_mtx : MrPlace) (a : SpinMutexId) (u : LLBCVal) (x : H_T.HiTy),
+      p_mtx.aligned = true ∧ SizedPlaceAddrBounds T p_mtx cfg.head.headSizeAndAlign.1 cfg.head.align →
       cast hcar_gd a_gd = ⟨a.mutexId, cast hHi_T x⟩ → rv = .Tuple [.Ptr p_mtx.ptr] →
-      (▷ spinMutexGuardRel cfg Inv γt_canon γt q a u p_mtx x (.Tuple [.Ptr p_mtx.ptr])) ⊢@{IProp GF} OwnCallRet hvalid.env hvalid.ctx hvalid.bridge opaqueSpec {} γt (cast (by rw [hsigOut]) a_gd) rv) :
-    (∀ (q : Qp) (p_mtx : MrPlace) (a : SpinMutexId) (u : LLBCVal) (γt_call : LLBCThreadId) (Φ : SpinMutexGuardVal H_T.HiTy → IProp GF),
+      spinMutexGuardRel cfg Inv γt_canon γt q a u p_mtx x (.Tuple [.Ptr p_mtx.ptr]) ⊢@{IProp GF} OwnCallRet hvalid.env hvalid.ctx hvalid.bridge opaqueSpec {} γt (cast (by rw [hsigOut]) a_gd) rv) :
+    (∀ (q : Qp) (p_mtx : MrPlace) (a : SpinMutexId) (u : LLBCVal) (γt_call : LLBCThreadId) (Φ : SpinMutexGuardVal H_T.HiTy → IProp GF)
+        (_ : p_mtx.aligned = true ∧ p_mtx.ptr.metadata = none ∧
+          SizedPlaceAddrBounds T p_mtx cfg.head.headSizeAndAlign.1 cfg.head.align),
       letI : SpinMutexE H_T.HiTy -< Eff := sm_cast_subeff hHi_T subVal
       lfn_wp pc TermPost func (spinMutexLockWpSpec cfg gcfg Inv γt_canon mtxSem br (MSpecs γt_call) TermPost Φ q p_mtx a u)) ⊢@{IProp GF}
       lfn_wp pc TermPost func (aeneasMode2FnSpec MSpecs TermPost hvalid sig_poly gs fd_poly.generics.numTraitClauses callerOutlives
         (fun a_args =>
           let mid : MutexId := cast hcar_mtx (cast (hvalid.ctx.carrier_ref .erased mtxTy .Shared) (cast (by rw [hsigIn]; rfl) a_args))
           cast (by simp only [hnoMut, Bool.false_eq_true, ↓reduceIte, hsigOut, hcar_gd]) (@spin_mutex_lock_itree Eff Val subVal mid)) binds opaqueSpec) :=
-  spinMutexLock_staticMode2_aeneasSigFnSpec_of_wp hvalid.env hvalid.ctx hvalid.bridge MSpecs ms TermPost
+  spinMutexLock_staticMode2_aeneasSigFnSpec_of_wp hvalid.env hvalid.ctx hvalid.bridge MSpecs TermPost
     (mode2SigInfo sig_poly gs fd_poly.generics.numTraitClauses callerOutlives) mtxTy guardSymTy
     hsigIn hsigOut hnoMut hact hmtx_nb hcar_mtx hcar_gd hres_mtx cfg gcfg hpt_mtx Inv γt_canon mtxSem br hH_mtx hHi_T hbr_mtx binds func opaqueSpec hRetGuard
 
 /-- Mode-2 `'static` (`ρ = .erased`) lifting of `spinMutexTryLockWpSpec` into `aeneasSigFnSpec`. -/
 theorem spinMutexTryLock_staticMode2_aeneasSigFnSpec_of_wp {Val : Type} [subVal : SpinMutexE Val -< Eff]
     {krate : Crate} {fd : FunDecl} (env : HiTypeEnv T GF Eff pc) (ctx : PolyTyCtx Eff krate fd) (bridge : HiCarrierBridge env ctx)
-    (MSpecs : LLBCThreadId → MagicSpecs GF Eff) (_ms : ∀ γt, SpinMutexMagicSub GF Eff Val (MSpecs γt)) (TermPost : TerminationInfo → IProp GF)
+    (MSpecs : LLBCThreadId → MagicSpecs GF Eff) (TermPost : TerminationInfo → IProp GF)
     (info : InferredSigSlots) (mtxTy optGuardSymTy : SymTy)
     (hsigIn : info.sig.inputs = [.ref .erased mtxTy .Shared]) (hsigOut : info.sig.output = optGuardSymTy)
     (hnoMut : info.sig.hasNonStaticMutSignature = false) (hact : info.sig.activeRegions = []) (hmtx_nb : mtxTy.hasBorrows = false)
@@ -2859,12 +2891,15 @@ theorem spinMutexTryLock_staticMode2_aeneasSigFnSpec_of_wp {Val : Type} [subVal 
     (binds : AeneasCallBinds T GF Eff pc ctx info) (func : Function) (opaqueSpec : OpaqueBorrowAdtSpec T GF Eff pc := OpaqueBorrowAdtSpec.empty)
     (hRetOptGuard : ∀ (γt : LLBCThreadId) (a_opt : ctx.carrier optGuardSymTy) (acquired : Bool)
         (rv : MrValue) (q : Qp) (p_mtx : MrPlace) (a : SpinMutexId) (u : LLBCVal),
+      p_mtx.aligned = true ∧ SizedPlaceAddrBounds T p_mtx cfg.head.headSizeAndAlign.1 cfg.head.align →
       (if acquired then ∃ x : H_T.HiTy, ⌜cast hcar_opt a_opt = some ⟨a.mutexId, cast hHi_T x⟩ ∧ rv = .Variant ocfg.someDisc (.Tuple [.Ptr p_mtx.ptr])⌝ ∗
-          ▷ spinMutexGuardRel cfg Inv γt_canon γt q a u p_mtx x (.Tuple [.Ptr p_mtx.ptr])
+          spinMutexGuardRel cfg Inv γt_canon γt q a u p_mtx x (.Tuple [.Ptr p_mtx.ptr])
        else ⌜cast hcar_opt a_opt = none ∧ rv = .Variant ocfg.noneDisc unitValue⌝ ∗
           (spinMutexHiTyRelWithSem cfg Inv γt_canon mtxSem br).shrHiPlace γt q p_mtx a () u) ⊢@{IProp GF}
         OwnCallRet env ctx bridge opaqueSpec {} γt (cast (by rw [hsigOut]) a_opt) rv) :
-    (∀ (q : Qp) (p_mtx : MrPlace) (a : SpinMutexId) (u : LLBCVal) (γt_call : LLBCThreadId) (Φ : Option (SpinMutexGuardVal H_T.HiTy) → IProp GF),
+    (∀ (q : Qp) (p_mtx : MrPlace) (a : SpinMutexId) (u : LLBCVal) (γt_call : LLBCThreadId) (Φ : Option (SpinMutexGuardVal H_T.HiTy) → IProp GF)
+        (_ : p_mtx.aligned = true ∧ p_mtx.ptr.metadata = none ∧
+          SizedPlaceAddrBounds T p_mtx cfg.head.headSizeAndAlign.1 cfg.head.align),
       letI : SpinMutexE H_T.HiTy -< Eff := sm_cast_subeff hHi_T subVal
       lfn_wp pc TermPost func (spinMutexTryLockWpSpec cfg gcfg ocfg Inv γt_canon mtxSem br (MSpecs γt_call) TermPost Φ q p_mtx a u)) ⊢@{IProp GF}
       lfn_wp pc TermPost func (aeneasSigFnSpec env ctx bridge MSpecs TermPost info
@@ -2876,7 +2911,10 @@ theorem spinMutexTryLock_staticMode2_aeneasSigFnSpec_of_wp {Val : Type} [subVal 
   iintro Hcore %γt %F %tid %callers %caller_fr %nb %ub %caller_ret_ptr %st %up %callee_fr %ret_ptr %arg_ptrs %args %callee_ret_ty %hp ⟨Hpre, Hpool⟩ Hret Hargs Hdst Hcont
   iunfold aeneasSigFnSpec at Hpre; icases Hpre with ⟨HownArgs, Hpool_u, Hwp⟩
   icases (sm_extract_shr_static_arg env ctx bridge opaqueSpec info mtxTy hsigIn hmtx_nb hcar_mtx hres_mtx cfg gcfg hpt_mtx Inv γt_canon mtxSem br hH_mtx hbr_mtx binds γt args) $$ HownArgs with
-    ⟨%q, %p_mtx, %a_id, %u, %⟨hargs_eq, hmid_eq⟩, Hshr, #Hinb⟩; subst hargs_eq
+    ⟨%q, %p_mtx, %a_id, %u, %⟨hargs_eq, hmid_eq, hal_m, hb_mtx⟩, Hshr, #Hinb⟩; subst hargs_eq
+  icases (sm_extract_ptr_meta_of_frame_args1_any .Immutable gcfg.mtxPointee
+      (by rw [gcfg.hmtx_pt_lay]; rfl) callee_fr func.args arg_ptrs p_mtx hp.2.2.2.2.2.2.2.2.1 hp.2.2.2.2.2.2.2.2.2.1) $$ Hargs with
+    ⟨%⟨hmeta_m, _⟩, Hargs⟩
   let h_ty_res : Option (SpinMutexGuardVal Val) = (if info.sig.hasNonStaticMutSignature then
       ctx.carrier info.sig.output × BackClosureTuple Eff krate fd ctx.tyCarriers ctx.constVals ctx.dicts info ctx.adtMap else ctx.carrier info.sig.output) := by
     simp only [hnoMut, Bool.false_eq_true, ↓reduceIte, hsigOut, hcar_opt]
@@ -2896,7 +2934,7 @@ theorem spinMutexTryLock_staticMode2_aeneasSigFnSpec_of_wp {Val : Type} [subVal 
       cases hHi_T; cases og <;> rfl
     rw [← hog_eq]
   irevert Hwp; rw [hwp_cast]; iintro Hwp
-  iapply Hcore $$ %q %p_mtx %a_id %u %γt %Φ_hi %γt %F %tid %callers %caller_fr %nb %ub %caller_ret_ptr %st %up
+  iapply Hcore $$ %q %p_mtx %a_id %u %γt %Φ_hi %(⟨hal_m, hmeta_m, hb_mtx⟩) %γt %F %tid %callers %caller_fr %nb %ub %caller_ret_ptr %st %up
     %callee_fr %ret_ptr %arg_ptrs %([(.Ptr p_mtx.ptr, .Ptr (.Ref .Immutable gcfg.mtxPointee))]) %callee_ret_ty [] [Hshr Hpool_u Hwp Hpool] Hret Hargs Hdst [Hcont]
   · ipureintro; exact hp
   · isplitr [Hpool]
@@ -2919,7 +2957,7 @@ theorem spinMutexTryLock_staticMode2_aeneasSigFnSpec_of_wp {Val : Type} [subVal 
             dsimp only [res_out, a_opt, Option.map]; apply eq_of_heq; exact (cast_heq _ _).trans ((cast_heq h_no _).trans ((cast_heq _ _).trans (cast_heq hcar_opt.symm _))).symm
           irevert HΦ; dsimp only [Φ_hi]; rw [hfx]; iintro HΦ; iexact HΦ }
         isplitl [Hpu']; { iexact Hpu' }; rw [sm_ownCallRetAndBacks_false _ _ _ _ _ _ _ _ _ _ hnoMut]; isplitl [Hshr_out]
-        · iapply (hRetOptGuard γt a_opt false rv q p_mtx a_id u); simp only [Bool.false_eq_true, ↓reduceIte]; isplitr
+        · iapply (hRetOptGuard γt a_opt false rv q p_mtx a_id u ⟨hal_m, hb_mtx⟩); simp only [Bool.false_eq_true, ↓reduceIte]; isplitr
           · ipureintro; refine ⟨?_, hrv⟩; dsimp only [a_opt]; rw [cast_cast, cast_eq]
           iexact Hshr_out
         · unfold ShrReturnWands; rw [hact]; iapply (BigSepL.bigSepL_nil (PROP := IProp GF)).mpr; itrivial
@@ -2937,7 +2975,7 @@ theorem spinMutexTryLock_staticMode2_aeneasSigFnSpec_of_wp {Val : Type} [subVal 
             dsimp only [res_out, a_opt, Option.map]; apply eq_of_heq; exact (cast_heq _ _).trans ((cast_heq h_no _).trans ((cast_heq _ _).trans (cast_heq hcar_opt.symm _))).symm
           irevert HΦ; dsimp only [Φ_hi]; rw [hfx]; iintro HΦ; iexact HΦ }
         isplitl [Hpu']; { iexact Hpu' }; rw [sm_ownCallRetAndBacks_false _ _ _ _ _ _ _ _ _ _ hnoMut]; isplitl [Hgd]
-        · iapply (hRetOptGuard γt a_opt true rv q p_mtx a_id u); simp only [↓reduceIte]; iexists x; isplitr
+        · iapply (hRetOptGuard γt a_opt true rv q p_mtx a_id u ⟨hal_m, hb_mtx⟩); simp only [↓reduceIte]; iexists x; isplitr
           · ipureintro; refine ⟨?_, hrv⟩; dsimp only [a_opt]; rw [cast_cast, cast_eq]
           iexact Hgd
         · unfold ShrReturnWands; rw [hact]; iapply (BigSepL.bigSepL_nil (PROP := IProp GF)).mpr; itrivial
@@ -2947,7 +2985,7 @@ theorem spinMutexTryLock_staticMode2_aeneasSigFnSpec_of_wp {Val : Type} [subVal 
 theorem spinMutexTryLock_staticMode2_entry_sound {Val : Type} [subVal : SpinMutexE Val -< Eff]
     {krate : Crate} {fd_poly fd_inst : FunDecl} {adtMap : AdtCarrierMap} {aliasFuel : Nat}
     {l1Env : CrateL1Env Eff krate fd_inst adtMap aliasFuel}
-    (MSpecs : LLBCThreadId → MagicSpecs GF Eff) (ms : ∀ γt, SpinMutexMagicSub GF Eff Val (MSpecs γt))
+    (MSpecs : LLBCThreadId → MagicSpecs GF Eff)
     (TermPost : TerminationInfo → IProp GF) (hvalid : ValidHiInst T GF Eff pc krate fd_inst adtMap aliasFuel l1Env)
     (sig_poly : SymFunSig) (gs : Gen.GenSubst) (callerOutlives : List (RegionVar × RegionVar)) (mtxTy optGuardSymTy : SymTy)
     (hsigIn : (mode2SigInfo sig_poly gs fd_poly.generics.numTraitClauses callerOutlives).sig.inputs = [.ref .erased mtxTy .Shared])
@@ -2963,19 +3001,22 @@ theorem spinMutexTryLock_staticMode2_entry_sound {Val : Type} [subVal : SpinMute
     (binds : AeneasCallBinds T GF Eff pc hvalid.ctx (mode2SigInfo sig_poly gs fd_poly.generics.numTraitClauses callerOutlives))
     (func : Function) (opaqueSpec : OpaqueBorrowAdtSpec T GF Eff pc := OpaqueBorrowAdtSpec.empty)
     (hRetOptGuard : ∀ (γt : LLBCThreadId) (a_opt : hvalid.ctx.carrier optGuardSymTy) (acquired : Bool) (rv : MrValue) (q : Qp) (p_mtx : MrPlace) (a : SpinMutexId) (u : LLBCVal),
+      p_mtx.aligned = true ∧ SizedPlaceAddrBounds T p_mtx cfg.head.headSizeAndAlign.1 cfg.head.align →
       (if acquired then ∃ x : H_T.HiTy, ⌜cast hcar_opt a_opt = some ⟨a.mutexId, cast hHi_T x⟩ ∧ rv = .Variant ocfg.someDisc (.Tuple [.Ptr p_mtx.ptr])⌝ ∗
-          ▷ spinMutexGuardRel cfg Inv γt_canon γt q a u p_mtx x (.Tuple [.Ptr p_mtx.ptr])
+          spinMutexGuardRel cfg Inv γt_canon γt q a u p_mtx x (.Tuple [.Ptr p_mtx.ptr])
        else ⌜cast hcar_opt a_opt = none ∧ rv = .Variant ocfg.noneDisc unitValue⌝ ∗
           (spinMutexHiTyRelWithSem cfg Inv γt_canon mtxSem br).shrHiPlace γt q p_mtx a () u) ⊢@{IProp GF}
         OwnCallRet hvalid.env hvalid.ctx hvalid.bridge opaqueSpec {} γt (cast (by rw [hsigOut]) a_opt) rv) :
-    (∀ (q : Qp) (p_mtx : MrPlace) (a : SpinMutexId) (u : LLBCVal) (γt_call : LLBCThreadId) (Φ : Option (SpinMutexGuardVal H_T.HiTy) → IProp GF),
+    (∀ (q : Qp) (p_mtx : MrPlace) (a : SpinMutexId) (u : LLBCVal) (γt_call : LLBCThreadId) (Φ : Option (SpinMutexGuardVal H_T.HiTy) → IProp GF)
+        (_ : p_mtx.aligned = true ∧ p_mtx.ptr.metadata = none ∧
+          SizedPlaceAddrBounds T p_mtx cfg.head.headSizeAndAlign.1 cfg.head.align),
       letI : SpinMutexE H_T.HiTy -< Eff := sm_cast_subeff hHi_T subVal
       lfn_wp pc TermPost func (spinMutexTryLockWpSpec cfg gcfg ocfg Inv γt_canon mtxSem br (MSpecs γt_call) TermPost Φ q p_mtx a u)) ⊢@{IProp GF}
       lfn_wp pc TermPost func (aeneasMode2FnSpec MSpecs TermPost hvalid sig_poly gs fd_poly.generics.numTraitClauses callerOutlives
         (fun a_args =>
           let mid : MutexId := cast hcar_mtx (cast (hvalid.ctx.carrier_ref .erased mtxTy .Shared) (cast (by rw [hsigIn]; rfl) a_args))
           cast (by simp only [hnoMut, Bool.false_eq_true, ↓reduceIte, hsigOut, hcar_opt]) (@spin_mutex_try_lock_itree Eff Val subVal mid)) binds opaqueSpec) :=
-  spinMutexTryLock_staticMode2_aeneasSigFnSpec_of_wp hvalid.env hvalid.ctx hvalid.bridge MSpecs ms TermPost
+  spinMutexTryLock_staticMode2_aeneasSigFnSpec_of_wp hvalid.env hvalid.ctx hvalid.bridge MSpecs TermPost
     (mode2SigInfo sig_poly gs fd_poly.generics.numTraitClauses callerOutlives) mtxTy optGuardSymTy
     hsigIn hsigOut hnoMut hact hmtx_nb hcar_mtx hcar_opt hres_mtx cfg gcfg ocfg hpt_mtx Inv γt_canon mtxSem br hH_mtx hHi_T hbr_mtx binds func opaqueSpec hRetOptGuard
 
@@ -3054,6 +3095,7 @@ private noncomputable def spinMutexNewCharonSanity {T : Type} [Target T] {GF : B
     (hCore :
       sglob.inv ∗ □ ▷ CrateFnSpecsCharon pc tbl TermPost MSpecs krate fnEnv ⊢@{IProp GF}
         ∀ (hvalid : ValidHiInst T GF Eff pc krate fd (fun _ _ _ => none) 64 {})
+          (_hinst : fnEnv.instValid hvalid)
           (hadt : hvalid.ctx.adtMap = (fun _ _ _ => none)) (fnName : FnName) (mfn : MiniRust.Function)
           (rw : SpinMutexNewConcreteResolved dispatch MSpecs elemTy mtxTy hmtx_car hvalid hadt),
           ⌜tbl.fnOfKey { funId := funId, env := hvalid.hκ.monoEnv } = some fnName ∧ pc.env.prog.functions.get fnName = some mfn⌝ -∗
@@ -3061,6 +3103,7 @@ private noncomputable def spinMutexNewCharonSanity {T : Type} [Target T] {GF : B
             lfn_wp pc TermPost mfn (spinMutexNewAuthSpec rw.cfg rw.Inv rw.γt_canon rw.mtxSem rw.br x mv_in mid))
     (hResolved :
       ∀ (hvalid : ValidHiInst T GF Eff pc krate fd (fun _ _ _ => none) 64 {})
+        (_hinst : fnEnv.instValid hvalid)
         (hadt : hvalid.ctx.adtMap = (fun _ _ _ => none)) (fnName : FnName) (mfn : MiniRust.Function),
         tbl.fnOfKey { funId := funId, env := hvalid.hκ.monoEnv } = some fnName →
         pc.env.prog.functions.get fnName = some mfn →

@@ -16,7 +16,14 @@ set_option relaxedAutoImplicit false
 namespace Aeneas.Sym.Checker
 
 open Aeneas.Sym
-open MiniRust.LLBC
+open MiniRust.LLBC (
+  TypeDeclId FunDeclId GlobalDeclId TraitDeclId TraitImplId VariantId FieldId
+  LocalId BbId TypeVarId ConstVarId TraitClauseId AssocTypeId AssocConstId MethodId
+  IntTy UIntTy IntegerTy IntegerValue ScalarTy TargetInfo RefKind BuiltinTy DbVar
+  OverflowMode BinOp BorrowKind BuiltinFunId NullOp DropKind ItemMeta MarkerTraits
+  GlobalReloc RawDiscriminator RawReprOptions RuntimeChecks
+)
+open MiniRust.LLBC.Reg
 
 section BodyAndFunctionChecker
 
@@ -69,7 +76,7 @@ mutual
       | .pattern τ_in _, _ => dagPrep_callArgToAbs? krate opaqueAdts Ω_in τ_in v
       | .ref ρ τ_in .Shared, .borrowShr ℓ ty' =>
         if ρ == .erased then
-          if !τ_in.hasBorrows && τ_in.eqUpToRegions ty' then
+          if !τ_in.hasBorrows && τ_in.eqUpToRegions ty' && (Ω_in.getStaticLoan? ℓ).isSome then
             some ((fun _ => []), (fun _ => []))
           else none
         else if !τ_in.hasBorrows && τ_in.eqUpToRegions ty' then
@@ -96,7 +103,7 @@ mutual
         else match v_in with
         | .symB σ τ_sv =>
           if τ_in.nestedMutShapeOk && !τ_in.containsRegion ρ && τ_in.dagNoSelfNestedMut &&
-             τ_in.noRefInRef && τ_in.eqUpToRegions τ_sv then
+             τ_in.noRefInRef && (τ_in == τ_sv) then
             some
               ((fun r => (if r == ρ then [.borrowMut ℓ (.ignored τ_in)] else []) ++
                   (if r != .erased && τ_in.containsRegion r then [.projBorrows σ τ_in [r]] else [])),
@@ -104,7 +111,7 @@ mutual
           else none
         | _ => none
       | _, .symB σ τ_sv =>
-        if τ.flatMut && τ.isSymProjHeadDag && τ.noRefInRef && τ.eqUpToRegions τ_sv then
+        if τ.flatMut && τ.isSymProjHeadDag && τ.noRefInRef && (τ == τ_sv) then
           some ((fun r => if r != .erased && τ.containsRegion r then [.projBorrows σ τ [r]] else []), (fun _ => []))
         else none
       | _, _ => none
@@ -188,7 +195,7 @@ mutual
               obtain ⟨hcond, h1⟩ := dp_ite_some h
               simp only [Bool.and_eq_true, Bool.not_eq_true'] at hcond
               simp only [Option.some.injEq, Prod.mk.injEq] at h1; rcases h1 with ⟨rfl, rfl⟩
-              exact ⟨.sharedStatic hcond.1 hcond.2, fun _ hr => by simp at hr, fun _ hr => by simp at hr⟩
+              exact ⟨.sharedStatic hcond.1.1 ⟨hcond.1.2, hcond.2⟩, fun _ hr => by simp at hr, fun _ hr => by simp at hr⟩
             · have herF : (ρ == .erased) = false := Bool.eq_false_iff.mpr her
               have hne : ρ ≠ .erased := fun he => by subst he; cases herF
               simp only [herF, Bool.false_eq_true, ↓reduceIte] at h
@@ -259,7 +266,7 @@ mutual
               | symB σ τ_sv =>
                 dsimp only at h
                 obtain ⟨hcond, h1⟩ := dp_ite_some h
-                simp only [Bool.and_eq_true, Bool.not_eq_true'] at hcond
+                simp only [Bool.and_eq_true, Bool.not_eq_true', beq_iff_eq] at hcond
                 simp only [Option.some.injEq, Prod.mk.injEq] at h1; rcases h1 with ⟨rfl, rfl⟩
                 refine ⟨.refMutNestedSym hne hbi hcond.1.1.1.1 hcond.1.1.1.2 hcond.1.1.2 hcond.1.2 hcond.2,
                   fun r hr => ?_, fun _ hr => by simp at hr⟩
@@ -282,7 +289,7 @@ mutual
         | symB σ τ_sv =>
           dsimp only at h
           obtain ⟨hcond, h1⟩ := dp_ite_some h
-          simp only [Bool.and_eq_true] at hcond
+          simp only [Bool.and_eq_true, beq_iff_eq] at hcond
           simp only [Option.some.injEq, Prod.mk.injEq] at h1; rcases h1 with ⟨rfl, rfl⟩
           refine ⟨.symProj hnb hcond.1.1.1 hcond.1.1.2 hcond.1.2 hcond.2, fun r hr => ?_, fun _ hr => by simp at hr⟩
           dsimp only at hr; split at hr
@@ -946,21 +953,22 @@ theorem dpCheckDisjInRet_sound
 
 /-- Computable check for `CallerOutlivesOk fd Ω rl rs`. -/
 def dagPrep_callerOutlivesOk (fd : FunDecl) (Ω : SymState) (rl rs : RegionVar) : Bool :=
+  (match rs with | .body _ => true | _ => false) ||
   rl == rs || rs == .erased ||
-  fd.generics.regionsOutlive.any (fun p =>
-    (RegionVar.ofLLBCRegion p.1).normalizeSig == rl && (RegionVar.ofLLBCRegion p.2).normalizeSig == rs) ||
+  fdRegionsOutliveReachable fd.generics.regionsOutlive rl rs ||
   Ω.abs.any fun A_l =>
-    Ω.abs.any fun A_s => A_l.regions.contains rl && A_s.regions.contains rs && Ω.parentsReachable A_s.id A_l.id
+    Ω.abs.any fun A_s => A_l.regions.contains rl && A_s.regions.contains rs && Ω.parentsReachable A_l.id A_s.id
 
 theorem dagPrep_callerOutlivesOk_sound {fd : FunDecl} {Ω : SymState} {rl rs : RegionVar}
     (h : dagPrep_callerOutlivesOk fd Ω rl rs = true) : CallerOutlivesOk fd Ω rl rs := by
   simp only [dagPrep_callerOutlivesOk, Bool.or_eq_true, beq_iff_eq, List.any_eq_true, Bool.and_eq_true] at h
-  rcases h with ((rfl | rfl) | ⟨p, hp, h1, h2⟩) | ⟨A_l, hAl, A_s, hAs, ⟨hrl, hrs⟩, hreach⟩
-  · exact .inl rfl
+  rcases h with (((hbody | rfl) | rfl) | hreachFd) | ⟨A_l, hAl, A_s, hAs, ⟨hrl, hrs⟩, hreach⟩
+  · exact .inl hbody
   · exact .inr (.inl rfl)
-  · exact .inr (.inr (.inl ⟨p, hp, h1, h2⟩))
-  · exact .inr (.inr (.inr ⟨A_l, A_s, hAl, hAs,
-      List.contains_iff_mem.mp hrl, List.contains_iff_mem.mp hrs, hreach⟩))
+  · exact .inr (.inr (.inl rfl))
+  · exact .inr (.inr (.inr (.inl hreachFd)))
+  · exact .inr (.inr (.inr (.inr ⟨A_l, A_s, hAl, hAs,
+      List.contains_iff_mem.mp hrl, List.contains_iff_mem.mp hrs, hreach⟩)))
 
 private theorem dpLookup_zipIdx_mem {xs : List RegionVar} {b : Nat} {ρ : RegionVar}
     (hmem : ρ ∈ xs) :
@@ -1144,9 +1152,9 @@ theorem dagPrep_checkCallSite?_sound {krate : Crate} {opaqueAdts : List TypeDecl
 
 /-- Verify that every branch state in `branches` refines to `Ω_join` via `checkStateRelTraceWithEnv?`. -/
 def checkJoinBranchesWithEnv? (krate : Crate) (opaqueAdts : List TypeDeclId) (aliasFuel : Nat)
-    (branches : List (SymState × List StateRelStep)) (Ω_join : SymState) : Bool :=
+    (fd : FunDecl) (branches : List (SymState × List StateRelStep)) (Ω_join : SymState) : Bool :=
   branches.all fun (Ω_i, tr_i) =>
-    match checkStateRelTraceWithEnv? krate opaqueAdts aliasFuel Ω_i tr_i with
+    match checkStateRelTraceWithEnv? krate opaqueAdts aliasFuel fd Ω_i tr_i with
     | some Ω_end => Ω_end.beq Ω_join
     | none => false
 
@@ -1154,13 +1162,13 @@ theorem checkJoinBranchesWithEnv?_sound {Eff : Effect.{0}} {krate : Crate}
     {opaqueAdts : List TypeDeclId} {fd : FunDecl} {ctx : PolyTyCtx Eff krate fd}
     {sglob : StaticGlobalSig Eff krate fd ctx}
     {branches : List (SymState × List StateRelStep)} {Ω_join : SymState}
-    (h : checkJoinBranchesWithEnv? krate opaqueAdts ctx.aliasFuel branches Ω_join = true) :
+    (h : checkJoinBranchesWithEnv? krate opaqueAdts ctx.aliasFuel fd branches Ω_join = true) :
     ∀ p ∈ branches,
       StaticGlobalSigValid p.1 sglob →
       StaticLoansMono p.1 Ω_join ∧ ∃ xf, StateRelWithEnv krate opaqueAdts ctx sglob p.1 Ω_join xf := by
   intro ⟨Ω_i, tr_i⟩ hm hsglob
   have hall := List.all_eq_true.mp h (Ω_i, tr_i) hm
-  cases htr : checkStateRelTraceWithEnv? krate opaqueAdts ctx.aliasFuel Ω_i tr_i with
+  cases htr : checkStateRelTraceWithEnv? krate opaqueAdts ctx.aliasFuel fd Ω_i tr_i with
   | none => simp [htr] at hall
   | some Ω_end =>
     simp only [htr] at hall

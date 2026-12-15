@@ -695,101 +695,30 @@ theorem Size.alignTo_eq_self_of_dvd (s : Size) (a : Align)
   dsimp only at hcalc hk ⊢
   rw [hcalc, hk, Nat.mul_comm]
 
+private theorem option_unwrapM_eq_ret_iff {α : Type} (o : Option α) (msg : String) (a : α) :
+    o.unwrapM msg = .ret a ↔ o = some a := by
+  cases o <;> simp [Option.unwrapM, pure, ITree.pure, specPanic]
+
+theorem IntType.align_eq_ret_iff_align? (T : Type) [Target T] (int_ty : IntType) (al : Align) :
+    int_ty.align T = .ret al ↔ int_ty.align? T = some al :=
+  option_unwrapM_eq_ret_iff (int_ty.align? T) _ al
+
 theorem IntType.align_eq_ret_of_align? (T : Type) [Target T] (int_ty : IntType) (al : Align)
-    (h : int_ty.align? T = some al) : int_ty.align T = .ret al := by
-  unfold IntType.align? at h
-  unfold IntType.align
-  cases hfb : Align.fromBytes int_ty.size.bytes with
-  | none => rw [hfb] at h; cases h
-  | some nat_al =>
-    rw [hfb] at h
-    cases h
-    simp [Option.unwrapM, pure, ITree.pure, bind, ITree.bind]
+    (h : int_ty.align? T = some al) : int_ty.align T = .ret al :=
+  (IntType.align_eq_ret_iff_align? T int_ty al).mpr h
+
+theorem IntType.withOverflow_eq_ret_iff_withOverflow? (T : Type) [Target T]
+    (int_ty : IntType) (ty : Ty) :
+    int_ty.withOverflow T = .ret ty ↔ int_ty.withOverflow? T = some ty :=
+  option_unwrapM_eq_ret_iff (int_ty.withOverflow? T) _ ty
+
+theorem Ty.layout_eq_ret_iff_layout? (T : Type) [Target T] (ty : Ty) (lay : LayoutStrategy) :
+    ty.layout T = .ret lay ↔ ty.layout? T = some lay :=
+  option_unwrapM_eq_ret_iff (ty.layout? T) _ lay
 
 theorem Ty.layout_eq_ret_of_layout? (T : Type) [Target T] :
-    ∀ (ty : Ty) (lay : LayoutStrategy), ty.layout? T = some lay → ty.layout T = .ret lay
-  | .Int int_ty, lay, h => by
-    unfold Ty.layout? at h
-    unfold Ty.layout
-    cases ha : int_ty.align? T with
-    | none => rw [ha] at h; cases h
-    | some al =>
-      rw [ha] at h; cases h
-      rw [IntType.align_eq_ret_of_align? T int_ty al ha]
-      rfl
-  | .Bool, lay, h => by
-    unfold Ty.layout? at h; cases h; rfl
-  | .Ptr p, lay, h => by
-    unfold Ty.layout? at h
-    unfold Ty.layout
-    split at h
-    · rename_i hmk
-      cases h
-      simp [hmk, pure, ITree.pure]
-    · rename_i hmk
-      cases h
-      simp only [hmk, Size.mulM, Size.fromBytes, Size.bytes]
-      have hnn : ¬ ((_root_.Int.ofNat (Target.ptrSize T).raw * 2) < 0) := by
-        have hp : (0 : _root_.Int) ≤ _root_.Int.ofNat (Target.ptrSize T).raw := _root_.Int.natCast_nonneg _
-        omega
-      simp only [hnn, ↓reduceIte, Option.unwrapM, bind, ITree.bind, pure, ITree.pure]
-      have htoNat : (_root_.Int.ofNat (Target.ptrSize T).raw * 2).toNat = (Target.ptrSize T).raw * 2 := by
-        change (_root_.Int.ofNat (Target.ptrSize T).raw * _root_.Int.ofNat 2).toNat = _
-        simp only [_root_.Int.ofNat_eq_natCast]
-        rw [← _root_.Int.natCast_mul]
-        exact _root_.Int.toNat_natCast _
-      simp only [Size.mulNat, htoNat]
-      rfl
-  | .PatternedPrim ty _, lay, h => Ty.layout_eq_ret_of_layout? T ty lay h
-  | .Union _ _ _ _, lay, h => by unfold Ty.layout? at h; cases h; rfl
-  | .Enum _ _ _ _ _, lay, h => by unfold Ty.layout? at h; cases h; rfl
-  | .Tuple _ _ none, lay, h => by unfold Ty.layout? at h; cases h; rfl
-  | .Tuple _ head (some tail_ty), lay, h => by
-    unfold Ty.layout? at h
-    unfold Ty.layout
-    cases ht : tail_ty.layout? T with
-    | none => rw [ht] at h; cases h
-    | some tlay =>
-      rw [ht] at h; cases h
-      rw [Ty.layout_eq_ret_of_layout? T tail_ty tlay ht]
-      rfl
-  | .Array elem count, lay, h => by
-    unfold Ty.layout? at h
-    unfold Ty.layout
-    split at h
-    · cases h
-    · rename_i hnc
-      cases he : elem.layout? T with
-      | none => rw [he] at h; cases h
-      | some elay =>
-        rw [he] at h
-        cases elay with
-        | Sized esz eal =>
-          dsimp only at h
-          cases hs : Size.fromBytes (esz.bytes * count) with
-          | none => rw [hs] at h; cases h
-          | some tsz =>
-            rw [hs] at h; cases h
-            rw [Ty.layout_eq_ret_of_layout? T elem (.Sized esz eal) he]
-            simp only [bind, ITree.bind, pure, ITree.pure, LayoutStrategy.expectSize,
-              LayoutStrategy.expectAlign, Size.mulM, Option.unwrapM]
-            rw [hs]
-            rfl
-        | _ => dsimp only at h; cases h
-  | .Slice elem, lay, h => by
-    unfold Ty.layout? at h
-    unfold Ty.layout
-    cases he : elem.layout? T with
-    | none => rw [he] at h; cases h
-    | some elay =>
-      rw [he] at h
-      cases elay with
-      | Sized esz eal =>
-        cases h
-        rw [Ty.layout_eq_ret_of_layout? T elem (.Sized esz eal) he]
-        rfl
-      | _ => cases h
-  | .TraitObject _, lay, h => by unfold Ty.layout? at h; cases h; rfl
+    ∀ (ty : Ty) (lay : LayoutStrategy), ty.layout? T = some lay → ty.layout T = .ret lay :=
+  fun ty lay h => (Ty.layout_eq_ret_iff_layout? T ty lay).mpr h
 
 theorem wf_bind_ok {α β : Type} (x : WfM α) (f : α → WfM β) (r : β)
     (h : (x >>= f) = .ok r) : ∃ a, x = .ok a ∧ f a = .ok r := by

@@ -33,7 +33,13 @@ namespace Aeneas.Stdlib
 
 open _root_.Iris _root_.Iris.Std _root_.Iris.Algebra _root_.Iris.BI _root_.Iris.ProofMode
 open _root_.IrisITree
-open _root_.Specr _root_.MiniRust _root_.MiniRust.Poly _root_.MiniRust.Iris _root_.MiniRust.LLBC
+open _root_.Specr _root_.MiniRust _root_.MiniRust.Poly _root_.MiniRust.Iris
+open _root_.MiniRust.LLBC (TypeDeclId FunDeclId GlobalDeclId TraitDeclId TraitImplId VariantId
+  FieldId LocalId BbId TypeVarId ConstVarId TraitClauseId AssocTypeId AssocConstId MethodId IntTy
+  UIntTy IntegerTy IntegerValue ScalarTy TargetInfo RefKind BuiltinTy DbVar OverflowMode BinOp
+  BorrowKind BuiltinFunId NullOp DropKind ItemMeta MarkerTraits GlobalReloc RawDiscriminator
+  RawReprOptions RuntimeChecks TypePattern FnPtr)
+open _root_.MiniRust.LLBC.Reg (Crate FunDecl TypeDecl)
 open _root_.LLBC _root_.LLBC.Poly _root_.LLBC.IrisExt _root_.LLBC.Lib _root_.LLBC.Showcases
 open _root_.Aeneas.HiRel _root_.Aeneas.IrisWP _root_.Aeneas.Sym _root_.Aeneas.ITree
 
@@ -112,8 +118,8 @@ private theorem cell_ownCallValListCore_2_eq {krate : Crate} {fd : FunDecl}
     (γt : LLBCThreadId) (τ₀ τ₁ : SymTy) {xs : List SymTy} (h_in : xs = [τ₀, τ₁])
     (a₀ : ctx.carrier τ₀) (a₁ : ctx.carrier τ₁)
     (args : SpecList (MrValue × _root_.MiniRust.Ty)) (cur₀ : CallBindCursor T GF Eff pc) :
-    ownCallValListCore env ctx bridge opaqueSpec γt 32 false false xs [⟨τ₀, a₀⟩, ⟨τ₁, a₁⟩] args cur₀ =
-      ownCallValListCore env ctx bridge opaqueSpec γt 32 false false [τ₀, τ₁] [⟨τ₀, a₀⟩, ⟨τ₁, a₁⟩] args cur₀ := by
+    ownCallValListCore env ctx bridge opaqueSpec γt 32 false xs [⟨τ₀, a₀⟩, ⟨τ₁, a₁⟩] args cur₀ =
+      ownCallValListCore env ctx bridge opaqueSpec γt 32 false [τ₀, τ₁] [⟨τ₀, a₀⟩, ⟨τ₁, a₁⟩] args cur₀ := by
   subst h_in; rfl
 
 omit [InvGS_gen hlc GF] [BasicMemGS T GF] [LLBCBaseGS GF] in
@@ -139,24 +145,19 @@ private theorem cell_ownCallValListCore_1_eq {krate : Crate} {fd : FunDecl}
     (opaqueSpec : OpaqueBorrowAdtSpec T GF Eff pc)
     (γt : LLBCThreadId) (τ₀ : SymTy) {xs : List SymTy} (h_in : xs = [τ₀])
     (a₀ : ctx.carrier τ₀) (args : SpecList (MrValue × _root_.MiniRust.Ty)) (cur₀ : CallBindCursor T GF Eff pc) :
-    ownCallValListCore env ctx bridge opaqueSpec γt 32 false false xs [⟨τ₀, a₀⟩] args cur₀ =
-      ownCallValListCore env ctx bridge opaqueSpec γt 32 false false [τ₀] [⟨τ₀, a₀⟩] args cur₀ := by
+    ownCallValListCore env ctx bridge opaqueSpec γt 32 false xs [⟨τ₀, a₀⟩] args cur₀ =
+      ownCallValListCore env ctx bridge opaqueSpec γt 32 false [τ₀] [⟨τ₀, a₀⟩] args cur₀ := by
   subst h_in; rfl
 
 theorem cell_ownCallValCore_borrowFree {krate : Crate} {fd : FunDecl}
     (env : HiTypeEnv T GF Eff pc) (ctx : PolyTyCtx Eff krate fd) (bridge : HiCarrierBridge env ctx)
     (opaqueSpec : OpaqueBorrowAdtSpec T GF Eff pc)
-    (γt : LLBCThreadId) (underMut inProjAdt : Bool) (τ : SymTy) (a_l1 : ctx.carrier τ)
+    (γt : LLBCThreadId) (underMut : Bool) (τ : SymTy) (a_l1 : ctx.carrier τ)
     (mv : MrValue) (ty_mr : _root_.MiniRust.Ty) (cur : CallBindCursor T GF Eff pc)
     (hnb : τ.hasBorrows = false) :
-    ownCallValCore env ctx bridge opaqueSpec γt 32 underMut inProjAdt τ a_l1 mv ty_mr cur =
+    ownCallValCore env ctx bridge opaqueSpec γt 32 underMut τ a_l1 mv ty_mr cur =
       OwnBorrowFreeArg env ctx bridge γt τ a_l1 mv ty_mr := by
   rw [ownCallValCore.eq_def]; simp [hnb]
-
-theorem cell_popCallValBinds_borrowFree {underMut : Bool} (τ : SymTy) (cur : CallBindCursor T GF Eff pc)
-    (hnb : τ.hasBorrows = false) :
-    popCallValBinds underMut τ cur = (true, cur) := by
-  rw [popCallValBinds.eq_def]; simp [hnb]
 
 theorem cell_ownBorrowFreeArg_elim {krate : Crate} {fd : FunDecl}
     (env : HiTypeEnv T GF Eff pc) (ctx : PolyTyCtx Eff krate fd) (bridge : HiCarrierBridge env ctx)
@@ -192,7 +193,7 @@ theorem cell_ownCallArgs_1 {krate : Crate} {fd : FunDecl}
          iprop(⌜ok = true ∧ ∀ ρ, cur_rem.mutBinds ρ = [] ∧ cur_rem.nestedMutBinds ρ = [] ∧
              cur_rem.shrBinds ρ = [] ∧ cur_rem.compoundShrBinds ρ = [] ∧
              cur_rem.projMutBinds ρ = [] ∧ cur_rem.nestedProjMutBinds ρ = []⌝ ∗
-           ownCallValCore env ctx bridge opaqueSpec γt 32 false false τ₀ a₀ mv0 ty0 binds.toCursor)) := by
+           ownCallValCore env ctx bridge opaqueSpec γt 32 false τ₀ a₀ mv0 ty0 binds.toCursor)) := by
   unfold OwnCallArgs; dsimp only
   rw [cell_popCallValListBindsVal_1 ctx opaqueSpec γt h_in binds.a_args binds.toCursor,
       cell_unpackRightProd_1 ctx h_in binds.a_args,
@@ -239,11 +240,11 @@ theorem cell_ownCallRet_borrowFree {krate : Crate} {fd : FunDecl}
         popCallValBindsVal_borrowFree ctx opaqueSpec γt false τ_out _ {} hnb]
   have hcore_eq :
       ∀ (τ₁ τ₂ : SymTy) (hτ : τ₁ = τ₂) (a₁ : ctx.carrier τ₁) (a₂ : ctx.carrier τ₂), HEq a₁ a₂ →
-        ownCallValCore env ctx bridge opaqueSpec γt 32 false false τ₁ a₁ rv H_out.semInterp.resolvedTy.ty {} =
-          ownCallValCore env ctx bridge opaqueSpec γt 32 false false τ₂ a₂ rv H_out.semInterp.resolvedTy.ty {} := by
+        ownCallValCore env ctx bridge opaqueSpec γt 32 false τ₁ a₁ rv H_out.semInterp.resolvedTy.ty {} =
+          ownCallValCore env ctx bridge opaqueSpec γt 32 false τ₂ a₂ rv H_out.semInterp.resolvedTy.ty {} := by
     intro τ₁ τ₂ hτ a₁ a₂ he; subst hτ; cases he; rfl
   rw [hpop, hcore_eq _ _ h_out a_ret (cast (by rw [h_out]) a_ret) (cast_heq _ _).symm,
-      cell_ownCallValCore_borrowFree env ctx bridge opaqueSpec γt false false τ_out _ rv _ {} hnb]
+      cell_ownCallValCore_borrowFree env ctx bridge opaqueSpec γt false τ_out _ rv _ {} hnb]
   dsimp only; isplitr; { ipureintro; exact ⟨rfl, fun _ => ⟨rfl, rfl, rfl, rfl, rfl, rfl⟩⟩ }
   iapply (cell_ownBorrowFreeArg_intro env ctx bridge γt τ_out _ rv hres a_hi hrel); iexact Hval
 
@@ -253,7 +254,7 @@ theorem cell_ownCallValCore_ref_shr_borrowFree {krate : Crate} {fd : FunDecl}
     (γt : LLBCThreadId) (underMut : Bool) (ρ : RegionVar) (inner : SymTy)
     (a_l1 : ctx.carrier (.ref ρ inner .Shared)) (mv : MrValue) (ty_mr : _root_.MiniRust.Ty)
     (cur : CallBindCursor T GF Eff pc) (hnb : inner.hasBorrows = false) :
-    ownCallValCore env ctx bridge opaqueSpec γt 32 underMut false (.ref ρ inner .Shared) a_l1 mv ty_mr cur =
+    ownCallValCore env ctx bridge opaqueSpec γt 32 underMut (.ref ρ inner .Shared) a_l1 mv ty_mr cur =
       let (ob, _) := popCallShrBind cur ρ
       match ob with
       | none => iprop(⌜False⌝)
@@ -278,7 +279,7 @@ theorem cell_ownCallValCore_ref_shr_elim {krate : Crate} {fd : FunDecl}
     (cur cur₁ : CallBindCursor T GF Eff pc) (b : ShrPlaceBind T GF Eff pc)
     (hnb : inner.hasBorrows = false) (hpop : popCallShrBind cur ρ = (some b, cur₁))
     {H_in : HiTyRel T GF Eff pc} (hres : env.resolve? inner = some H_in) :
-    ownCallValCore env ctx bridge opaqueSpec γt 32 false false (.ref ρ inner .Shared) a_l1 mv ty_mr cur ⊢@{IProp GF}
+    ownCallValCore env ctx bridge opaqueSpec γt 32 false (.ref ρ inner .Shared) a_l1 mv ty_mr cur ⊢@{IProp GF}
       iprop(∃ hH : b.H_in = H_in,
         ⌜mv = .Ptr b.place.ptr ∧ ty_mr = .Ptr (.Ref .Immutable H_in.semInterp.resolvedTy.pointee) ∧
           b.place.aligned = true ∧ b.innerTy.eraseSlotTy = inner.eraseSlotTy ∧
@@ -297,16 +298,8 @@ theorem cell_ownCallValCore_ref_shr_none_false {krate : Crate} {fd : FunDecl}
     (a_l1 : ctx.carrier (.ref ρ inner .Shared)) (mv : MrValue) (ty_mr : _root_.MiniRust.Ty)
     (cur cur₁ : CallBindCursor T GF Eff pc) (hnb : inner.hasBorrows = false)
     (hpop : popCallShrBind cur ρ = (none, cur₁)) :
-    ownCallValCore env ctx bridge opaqueSpec γt 32 false false (.ref ρ inner .Shared) a_l1 mv ty_mr cur ⊢@{IProp GF} iprop(⌜False⌝) := by
+    ownCallValCore env ctx bridge opaqueSpec γt 32 false (.ref ρ inner .Shared) a_l1 mv ty_mr cur ⊢@{IProp GF} iprop(⌜False⌝) := by
   rw [cell_ownCallValCore_ref_shr_borrowFree env ctx bridge opaqueSpec γt false ρ inner a_l1 mv ty_mr cur hnb, hpop]
-
-theorem cell_popCallValBinds_ref_shr_borrowFree {underMut : Bool} {ρ : RegionVar} {inner : SymTy}
-    (cur : CallBindCursor T GF Eff pc) (hnb : inner.hasBorrows = false) :
-    popCallValBinds underMut (.ref ρ inner .Shared) cur =
-      let (ob, cur₁) := popCallShrBind cur ρ
-      (ob.isSome, cur₁) := by
-  have h_sh : (SymTy.ref ρ inner .Shared).hasBorrows = true := by rw [SymTy.hasBorrows.eq_def]
-  rw [popCallValBinds.eq_def]; simp [h_sh, hnb]
 
 theorem cell_ownCallRetAndBacks_false {krate : Crate} {fd : FunDecl}
     (env : HiTypeEnv T GF Eff pc) (ctx : PolyTyCtx Eff krate fd) (bridge : HiCarrierBridge env ctx)
@@ -421,8 +414,8 @@ theorem cell_ownCallArgs_2 {krate : Crate} {fd : FunDecl}
          iprop(⌜ok₁ = true ∧ ok₂ = true ∧ ∀ ρ, cur₂.mutBinds ρ = [] ∧ cur₂.nestedMutBinds ρ = [] ∧
              cur₂.shrBinds ρ = [] ∧ cur₂.compoundShrBinds ρ = [] ∧
              cur₂.projMutBinds ρ = [] ∧ cur₂.nestedProjMutBinds ρ = []⌝ ∗
-           ownCallValCore env ctx bridge opaqueSpec γt 32 false false τ₀ a_p.1 mv0 ty0 binds.toCursor ∗
-           ownCallValCore env ctx bridge opaqueSpec γt 32 false false τ₁ a_p.2 mv1 ty1 cur₁)) := by
+           ownCallValCore env ctx bridge opaqueSpec γt 32 false τ₀ a_p.1 mv0 ty0 binds.toCursor ∗
+           ownCallValCore env ctx bridge opaqueSpec γt 32 false τ₁ a_p.2 mv1 ty1 cur₁)) := by
   unfold OwnCallArgs
   dsimp only
   have hunp := cell_unpackRightProd_2 ctx h_in binds.a_args
@@ -474,7 +467,7 @@ theorem cell_ownCallArgs_2 {krate : Crate} {fd : FunDecl}
                 isplitr; · ipureintro; rfl
                 isplitr; · ipureintro; exact ⟨hoks.1, hoks.2, hrem⟩
                 isplitl [H0]; · iexact H0
-                simp only [Bool.false_eq_true, ↓reduceIte]; rw [h1]; iexact H1
+                rw [h1]; iexact H1
               · iintro ⟨_, %hf⟩; exact False.elim hf
             · iintro %hf; exact False.elim hf
 
@@ -655,7 +648,7 @@ theorem cellNew_aeneasSigFnSpec_of_wp {Val : Type} [subVal : CellE Val -< Eff]
     ⟨%mv_in, %ty_in, %hargs_eq, %_hrem_pop, Harg_hd⟩
   subst hargs_eq
   irevert Harg_hd
-  rw [cell_ownCallValCore_borrowFree env ctx bridge opaqueSpec γt false false elemTy _ mv_in ty_in binds.toCursor helem_nb]
+  rw [cell_ownCallValCore_borrowFree env ctx bridge opaqueSpec γt false elemTy _ mv_in ty_in binds.toCursor helem_nb]
   iintro Harg_hd
   icases (cell_ownBorrowFreeArg_elim env ctx bridge γt elemTy _ mv_in ty_in hres_T) $$ Harg_hd with
     ⟨%a_x, %⟨hty_in, hrel_x⟩, Hval_x⟩
@@ -831,6 +824,7 @@ noncomputable def mkCellNewExternFunCharon
     (hCore :
       sglob.inv ∗ □ ▷ CrateFnSpecsCharon pc tbl TermPost MSpecs krate fnEnv ⊢@{IProp GF}
         ∀ (hvalid : ValidHiInst T GF Eff pc krate fd adtMap aliasFuel l1Env)
+          (_hinst : fnEnv.instValid hvalid)
           (hadt : hvalid.ctx.adtMap = adtMap) (fnName : FnName) (mfn : MiniRust.Function)
           (rw : CellInstResolved dispatch elemTy cellTy hcell_car hvalid hadt),
           ⌜tbl.fnOfKey { funId := funId, env := hvalid.hκ.monoEnv } = some fnName ∧
@@ -843,6 +837,7 @@ noncomputable def mkCellNewExternFunCharon
               (cellNewWpSpec rw.H_T rw.cellSem rw.br (MSpecs γt_call) TermPost Φ x mv_in))
     (hResolved :
       ∀ (hvalid : ValidHiInst T GF Eff pc krate fd adtMap aliasFuel l1Env)
+        (_hinst : fnEnv.instValid hvalid)
         (hadt : hvalid.ctx.adtMap = adtMap) (fnName : FnName) (mfn : MiniRust.Function),
         tbl.fnOfKey { funId := funId, env := hvalid.hκ.monoEnv } = some fnName →
         pc.env.prog.functions.get fnName = some mfn →
@@ -852,14 +847,14 @@ noncomputable def mkCellNewExternFunCharon
   l1Env := l1Env; info := info; hinf := hinf; pureShrOk := true
   fModel    := cellNewPolyITreeModel dispatch info hinf elemTy cellTy hsigIn hsigOut hnoMut hcell_car
   hSound    := by
-    iintro ⟨#Hsglob, #Hspecs⟩ %hvalid %hadt %fnName %mfn %binds ⟨%hkey, %hfn⟩
-    let rw := hResolved hvalid hadt fnName mfn hkey hfn
+    iintro ⟨#Hsglob, #Hspecs⟩ %hvalid %hinst %hadt %fnName %mfn %binds ⟨%hkey, %hfn⟩
+    let rw := hResolved hvalid hinst hadt fnName mfn hkey hfn
     letI : HiCopy rw.H_T := rw.hc_T
     iapply (cellNew_aeneasPolyFnSpec_of_wp MSpecs TermPost hvalid info hinf
       dispatch elemTy cellTy hsigIn hsigOut hnoMut hact helem_nb hcell_nb hadt hcell_car
       rw.subVal rw.hcar_el rw.hdisp rw.hc_T rw.hres_T rw.hres_cell rw.cellSem rw.br
       rw.hH_cell rw.hHi_T rw.hbr_T rw.hbr_cell binds mfn fnEnv.opaqueSpec)
-    iapply hCore $$ [Hsglob Hspecs] %hvalid %hadt %fnName %mfn %rw []
+    iapply hCore $$ [Hsglob Hspecs] %hvalid %hinst %hadt %fnName %mfn %rw []
     · isplitr; · iexact Hsglob
       iexact Hspecs
     · ipureintro; exact ⟨hkey, hfn⟩
@@ -1152,6 +1147,7 @@ noncomputable def mkCellGetExternFunCharon
     (hCore :
       sglob.inv ∗ □ ▷ CrateFnSpecsCharon pc tbl TermPost MSpecs krate fnEnv ⊢@{IProp GF}
         ∀ (hvalid : ValidHiInst T GF Eff pc krate fd adtMap aliasFuel l1Env)
+          (_hinst : fnEnv.instValid hvalid)
           (hadt : hvalid.ctx.adtMap = adtMap) (fnName : FnName) (mfn : MiniRust.Function)
           (rw : CellInstResolved dispatch elemTy cellTy hcell_car hvalid hadt),
           ⌜tbl.fnOfKey { funId := funId, env := hvalid.hκ.monoEnv } = some fnName ∧
@@ -1164,6 +1160,7 @@ noncomputable def mkCellGetExternFunCharon
               (cellGetWpSpec rw.H_T rw.cellSem rw.br rw.cellSem.resolvedTy.pointee (MSpecs γt_call) TermPost Φ p q a γ_na u))
     (hResolved :
       ∀ (hvalid : ValidHiInst T GF Eff pc krate fd adtMap aliasFuel l1Env)
+        (_hinst : fnEnv.instValid hvalid)
         (hadt : hvalid.ctx.adtMap = adtMap) (fnName : FnName) (mfn : MiniRust.Function),
         tbl.fnOfKey { funId := funId, env := hvalid.hκ.monoEnv } = some fnName →
         pc.env.prog.functions.get fnName = some mfn →
@@ -1173,14 +1170,14 @@ noncomputable def mkCellGetExternFunCharon
   l1Env := l1Env; info := info; hinf := hinf; pureShrOk := true
   fModel    := cellGetPolyITreeModel dispatch info hinf ρ elemTy cellTy hsigIn hsigOut hnoMut hcell_car
   hSound    := by
-    iintro ⟨#Hsglob, #Hspecs⟩ %hvalid %hadt %fnName %mfn %binds ⟨%hkey, %hfn⟩
-    obtain ⟨rw, ⟨argLoc, hargs_fn⟩⟩ := hResolved hvalid hadt fnName mfn hkey hfn
+    iintro ⟨#Hsglob, #Hspecs⟩ %hvalid %hinst %hadt %fnName %mfn %binds ⟨%hkey, %hfn⟩
+    obtain ⟨rw, ⟨argLoc, hargs_fn⟩⟩ := hResolved hvalid hinst hadt fnName mfn hkey hfn
     letI : HiCopy rw.H_T := rw.hc_T
     iapply (cellGet_aeneasPolyFnSpec_of_wp MSpecs TermPost hvalid info hinf
       dispatch ρ elemTy cellTy hsigIn hsigOut hnoMut hact helem_nb hcell_nb hadt hcell_car
       rw.subVal rw.hcar_el rw.hdisp rw.hc_T rw.hres_T rw.hres_cell rw.cellSem rw.br
       rw.hH_cell rw.hHi_T rw.hbr_T rw.hbr_cell binds mfn ⟨argLoc, hargs_fn⟩ fnEnv.opaqueSpec)
-    iapply hCore $$ [Hsglob Hspecs] %hvalid %hadt %fnName %mfn %rw []
+    iapply hCore $$ [Hsglob Hspecs] %hvalid %hinst %hadt %fnName %mfn %rw []
     · isplitr; · iexact Hsglob
       iexact Hspecs
     · ipureintro; exact ⟨hkey, hfn⟩
@@ -1265,7 +1262,7 @@ theorem cellSet_aeneasSigFnSpec_of_wp {Val : Type} [subVal : CellE Val -< Eff]
           binds.toCursor).2 = cur₁ := by
         rw [cell_popCallValBindsVal_ref_shr_eq ctx opaqueSpec γt _ binds.toCursor b cur₁ hcell_nb hpop]
       irevert Harg1
-      rw [hcur₁_eq, cell_ownCallValCore_borrowFree env ctx bridge opaqueSpec γt false false elemTy _ mv1 ty1 cur₁ helem_nb]
+      rw [hcur₁_eq, cell_ownCallValCore_borrowFree env ctx bridge opaqueSpec γt false elemTy _ mv1 ty1 cur₁ helem_nb]
       iintro Harg1
       icases (cell_ownBorrowFreeArg_elim env ctx bridge γt elemTy _ mv1 ty1 hres_T) $$ Harg1 with
         ⟨%x_new, %⟨hty1, hrel_x⟩, Hval_new⟩
@@ -1516,6 +1513,7 @@ noncomputable def mkCellSetExternFunCharon
     (hCore :
       sglob.inv ∗ □ ▷ CrateFnSpecsCharon pc tbl TermPost MSpecs krate fnEnv ⊢@{IProp GF}
         ∀ (hvalid : ValidHiInst T GF Eff pc krate fd adtMap aliasFuel l1Env)
+          (_hinst : fnEnv.instValid hvalid)
           (hadt : hvalid.ctx.adtMap = adtMap) (fnName : FnName) (mfn : MiniRust.Function)
           (rw : CellInstResolved dispatch elemTy cellTy hcell_car hvalid hadt),
           ⌜tbl.fnOfKey { funId := funId, env := hvalid.hκ.monoEnv } = some fnName ∧
@@ -1529,6 +1527,7 @@ noncomputable def mkCellSetExternFunCharon
               (cellSetWpSpec rw.H_T rw.cellSem rw.br rw.cellSem.resolvedTy.pointee (MSpecs γt_call) TermPost Φ p q a γ_na u x_new mv_new))
     (hResolved :
       ∀ (hvalid : ValidHiInst T GF Eff pc krate fd adtMap aliasFuel l1Env)
+        (_hinst : fnEnv.instValid hvalid)
         (hadt : hvalid.ctx.adtMap = adtMap) (fnName : FnName) (mfn : MiniRust.Function),
         tbl.fnOfKey { funId := funId, env := hvalid.hκ.monoEnv } = some fnName →
         pc.env.prog.functions.get fnName = some mfn →
@@ -1540,14 +1539,14 @@ noncomputable def mkCellSetExternFunCharon
   l1Env := l1Env; info := info; hinf := hinf; pureShrOk := true
   fModel    := cellSetPolyITreeModel dispatch info hinf ρ elemTy cellTy hsigIn hsigOut hnoMut hcell_car
   hSound    := by
-    iintro ⟨#Hsglob, #Hspecs⟩ %hvalid %hadt %fnName %mfn %binds ⟨%hkey, %hfn⟩
-    obtain ⟨rw, ⟨H_u, hres_u, hH_u⟩, ⟨⟨a0Loc, a1Loc⟩, hargs_fn⟩⟩ := hResolved hvalid hadt fnName mfn hkey hfn
+    iintro ⟨#Hsglob, #Hspecs⟩ %hvalid %hinst %hadt %fnName %mfn %binds ⟨%hkey, %hfn⟩
+    obtain ⟨rw, ⟨H_u, hres_u, hH_u⟩, ⟨⟨a0Loc, a1Loc⟩, hargs_fn⟩⟩ := hResolved hvalid hinst hadt fnName mfn hkey hfn
     letI : HiCopy rw.H_T := rw.hc_T
     iapply (cellSet_aeneasPolyFnSpec_of_wp MSpecs TermPost hvalid info hinf
       dispatch ρ elemTy cellTy hsigIn hsigOut hnoMut hact helem_nb hcell_nb hadt hcell_car
       rw.subVal rw.hcar_el rw.hdisp rw.hc_T rw.hres_T rw.hres_cell hres_u hH_u rw.cellSem rw.br
       rw.hH_cell rw.hHi_T rw.hbr_T rw.hbr_cell binds mfn ⟨a0Loc, a1Loc, hargs_fn⟩ fnEnv.opaqueSpec)
-    iapply hCore $$ [Hsglob Hspecs] %hvalid %hadt %fnName %mfn %rw []
+    iapply hCore $$ [Hsglob Hspecs] %hvalid %hinst %hadt %fnName %mfn %rw []
     · isplitr; · iexact Hsglob
       iexact Hspecs
     · ipureintro; exact ⟨hkey, hfn⟩
@@ -1630,7 +1629,7 @@ theorem cellReplace_aeneasSigFnSpec_of_wp {Val : Type} [subVal : CellE Val -< Ef
           binds.toCursor).2 = cur₁ := by
         rw [cell_popCallValBindsVal_ref_shr_eq ctx opaqueSpec γt _ binds.toCursor b cur₁ hcell_nb hpop]
       irevert Harg1
-      rw [hcur₁_eq, cell_ownCallValCore_borrowFree env ctx bridge opaqueSpec γt false false elemTy _ mv1 ty1 cur₁ helem_nb]
+      rw [hcur₁_eq, cell_ownCallValCore_borrowFree env ctx bridge opaqueSpec γt false elemTy _ mv1 ty1 cur₁ helem_nb]
       iintro Harg1
       icases (cell_ownBorrowFreeArg_elim env ctx bridge γt elemTy _ mv1 ty1 hres_T) $$ Harg1 with
         ⟨%x_new, %⟨hty1, hrel_x⟩, Hval_new⟩
@@ -1881,6 +1880,7 @@ noncomputable def mkCellReplaceExternFunCharon
     (hCore :
       sglob.inv ∗ □ ▷ CrateFnSpecsCharon pc tbl TermPost MSpecs krate fnEnv ⊢@{IProp GF}
         ∀ (hvalid : ValidHiInst T GF Eff pc krate fd adtMap aliasFuel l1Env)
+          (_hinst : fnEnv.instValid hvalid)
           (hadt : hvalid.ctx.adtMap = adtMap) (fnName : FnName) (mfn : MiniRust.Function)
           (rw : CellInstResolved dispatch elemTy cellTy hcell_car hvalid hadt),
           ⌜tbl.fnOfKey { funId := funId, env := hvalid.hκ.monoEnv } = some fnName ∧
@@ -1894,6 +1894,7 @@ noncomputable def mkCellReplaceExternFunCharon
               (cellReplaceWpSpec rw.H_T rw.cellSem rw.br rw.cellSem.resolvedTy.pointee (MSpecs γt_call) TermPost Φ p q a γ_na u x_new mv_new))
     (hResolved :
       ∀ (hvalid : ValidHiInst T GF Eff pc krate fd adtMap aliasFuel l1Env)
+        (_hinst : fnEnv.instValid hvalid)
         (hadt : hvalid.ctx.adtMap = adtMap) (fnName : FnName) (mfn : MiniRust.Function),
         tbl.fnOfKey { funId := funId, env := hvalid.hκ.monoEnv } = some fnName →
         pc.env.prog.functions.get fnName = some mfn →
@@ -1904,14 +1905,14 @@ noncomputable def mkCellReplaceExternFunCharon
   l1Env := l1Env; info := info; hinf := hinf; pureShrOk := true
   fModel    := cellReplacePolyITreeModel dispatch info hinf ρ elemTy cellTy hsigIn hsigOut hnoMut hcell_car
   hSound    := by
-    iintro ⟨#Hsglob, #Hspecs⟩ %hvalid %hadt %fnName %mfn %binds ⟨%hkey, %hfn⟩
-    obtain ⟨rw, ⟨⟨a0Loc, a1Loc⟩, hargs_fn⟩⟩ := hResolved hvalid hadt fnName mfn hkey hfn
+    iintro ⟨#Hsglob, #Hspecs⟩ %hvalid %hinst %hadt %fnName %mfn %binds ⟨%hkey, %hfn⟩
+    obtain ⟨rw, ⟨⟨a0Loc, a1Loc⟩, hargs_fn⟩⟩ := hResolved hvalid hinst hadt fnName mfn hkey hfn
     letI : HiCopy rw.H_T := rw.hc_T
     iapply (cellReplace_aeneasPolyFnSpec_of_wp MSpecs TermPost hvalid info hinf
       dispatch ρ elemTy cellTy hsigIn hsigOut hnoMut hact helem_nb hcell_nb hadt hcell_car
       rw.subVal rw.hcar_el rw.hdisp rw.hc_T rw.hres_T rw.hres_cell rw.cellSem rw.br
       rw.hH_cell rw.hHi_T rw.hbr_T rw.hbr_cell binds mfn ⟨a0Loc, a1Loc, hargs_fn⟩ fnEnv.opaqueSpec)
-    iapply hCore $$ [Hsglob Hspecs] %hvalid %hadt %fnName %mfn %rw []
+    iapply hCore $$ [Hsglob Hspecs] %hvalid %hinst %hadt %fnName %mfn %rw []
     · isplitr; · iexact Hsglob
       iexact Hspecs
     · ipureintro; exact ⟨hkey, hfn⟩
@@ -1969,7 +1970,7 @@ theorem cellIntoInner_aeneasSigFnSpec_of_wp {Val : Type} [subVal : CellE Val -< 
     ⟨%mv_cell, %ty_cell, %hargs_eq, %_hrem_pop, Harg_hd⟩
   subst hargs_eq
   irevert Harg_hd
-  rw [cell_ownCallValCore_borrowFree env ctx bridge opaqueSpec γt false false cellTy _ mv_cell ty_cell binds.toCursor hcell_nb]
+  rw [cell_ownCallValCore_borrowFree env ctx bridge opaqueSpec γt false cellTy _ mv_cell ty_cell binds.toCursor hcell_nb]
   iintro Harg_hd
   icases (cell_ownBorrowFreeArg_elim env ctx bridge γt cellTy _ mv_cell ty_cell hres_cell) $$ Harg_hd with
     ⟨%a_hi, %⟨hty_cell, hrel_c⟩, Hval_cell⟩
@@ -2149,6 +2150,7 @@ noncomputable def mkCellIntoInnerExternFunCharon
     (hCore :
       sglob.inv ∗ □ ▷ CrateFnSpecsCharon pc tbl TermPost MSpecs krate fnEnv ⊢@{IProp GF}
         ∀ (hvalid : ValidHiInst T GF Eff pc krate fd adtMap aliasFuel l1Env)
+          (_hinst : fnEnv.instValid hvalid)
           (hadt : hvalid.ctx.adtMap = adtMap) (fnName : FnName) (mfn : MiniRust.Function)
           (rw : CellInstResolved dispatch elemTy cellTy hcell_car hvalid hadt),
           ⌜tbl.fnOfKey { funId := funId, env := hvalid.hκ.monoEnv } = some fnName ∧
@@ -2161,6 +2163,7 @@ noncomputable def mkCellIntoInnerExternFunCharon
               (cellIntoInnerWpSpec rw.H_T rw.cellSem rw.br (MSpecs γt_call) TermPost Φ a mv_cell))
     (hResolved :
       ∀ (hvalid : ValidHiInst T GF Eff pc krate fd adtMap aliasFuel l1Env)
+        (_hinst : fnEnv.instValid hvalid)
         (hadt : hvalid.ctx.adtMap = adtMap) (fnName : FnName) (mfn : MiniRust.Function),
         tbl.fnOfKey { funId := funId, env := hvalid.hκ.monoEnv } = some fnName →
         pc.env.prog.functions.get fnName = some mfn →
@@ -2170,14 +2173,14 @@ noncomputable def mkCellIntoInnerExternFunCharon
   l1Env := l1Env; info := info; hinf := hinf; pureShrOk := true
   fModel    := cellIntoInnerPolyITreeModel dispatch info hinf elemTy cellTy hsigIn hsigOut hnoMut hcell_car
   hSound    := by
-    iintro ⟨#Hsglob, #Hspecs⟩ %hvalid %hadt %fnName %mfn %binds ⟨%hkey, %hfn⟩
-    let rw := hResolved hvalid hadt fnName mfn hkey hfn
+    iintro ⟨#Hsglob, #Hspecs⟩ %hvalid %hinst %hadt %fnName %mfn %binds ⟨%hkey, %hfn⟩
+    let rw := hResolved hvalid hinst hadt fnName mfn hkey hfn
     letI : HiCopy rw.H_T := rw.hc_T
     iapply (cellIntoInner_aeneasPolyFnSpec_of_wp MSpecs TermPost hvalid info hinf
       dispatch elemTy cellTy hsigIn hsigOut hnoMut hact helem_nb hcell_nb hadt hcell_car
       rw.subVal rw.hcar_el rw.hdisp rw.hc_T rw.hres_T rw.hres_cell rw.cellSem rw.br
       rw.hH_cell rw.hHi_T rw.hbr_T rw.hbr_cell binds mfn fnEnv.opaqueSpec)
-    iapply hCore $$ [Hsglob Hspecs] %hvalid %hadt %fnName %mfn %rw []
+    iapply hCore $$ [Hsglob Hspecs] %hvalid %hinst %hadt %fnName %mfn %rw []
     · isplitr; · iexact Hsglob
       iexact Hspecs
     · ipureintro; exact ⟨hkey, hfn⟩
@@ -2226,7 +2229,7 @@ private theorem cell_ownCallValCore_ref_mut_borrowFree {krate : Crate} {fd : Fun
     (γt : LLBCThreadId) (underMut : Bool) (ρ : RegionVar) (inner : SymTy)
     (a_l1 : ctx.carrier (.ref ρ inner .Mut)) (mv : MrValue) (ty_mr : _root_.MiniRust.Ty)
     (cur : CallBindCursor T GF Eff pc) (hne : ρ ≠ .erased) (hnb : inner.hasBorrows = false) :
-    ownCallValCore env ctx bridge opaqueSpec γt 32 underMut false (.ref ρ inner .Mut) a_l1 mv ty_mr cur =
+    ownCallValCore env ctx bridge opaqueSpec γt 32 underMut (.ref ρ inner .Mut) a_l1 mv ty_mr cur =
       let (ob, _) := popCallMutBind underMut cur ρ
       match ob with
       | none => iprop(⌜False⌝)
@@ -2254,7 +2257,7 @@ private theorem cell_ownCallValCore_ref_mut_elim {krate : Crate} {fd : FunDecl}
     (hne : ρ ≠ .erased) (hnb : inner.hasBorrows = false)
     (hpop : popCallMutBind false cur ρ = (some b, cur₁))
     {H_in : HiTyRel T GF Eff pc} (hres : env.resolve? inner = some H_in) :
-    ownCallValCore env ctx bridge opaqueSpec γt 32 false false (.ref ρ inner .Mut) a_l1 mv ty_mr cur ⊢@{IProp GF}
+    ownCallValCore env ctx bridge opaqueSpec γt 32 false (.ref ρ inner .Mut) a_l1 mv ty_mr cur ⊢@{IProp GF}
       iprop(∃ (v_in : LLBCVal) (a_hi : H_in.HiTy),
         ⌜mv = .Ptr b.place.ptr ∧ ty_mr = .Ptr (.Ref .Mutable H_in.semInterp.resolvedTy.pointee) ∧
           b.place.aligned = true ∧ b.innerTy.eraseSlotTy = inner.eraseSlotTy ∧
@@ -2274,7 +2277,7 @@ private theorem cell_ownCallValCore_ref_mut_none_false {krate : Crate} {fd : Fun
     (a_l1 : ctx.carrier (.ref ρ inner .Mut)) (mv : MrValue) (ty_mr : _root_.MiniRust.Ty)
     (cur cur₁ : CallBindCursor T GF Eff pc) (hne : ρ ≠ .erased) (hnb : inner.hasBorrows = false)
     (hpop : popCallMutBind false cur ρ = (none, cur₁)) :
-    ownCallValCore env ctx bridge opaqueSpec γt 32 false false (.ref ρ inner .Mut) a_l1 mv ty_mr cur ⊢@{IProp GF} iprop(⌜False⌝) := by
+    ownCallValCore env ctx bridge opaqueSpec γt 32 false (.ref ρ inner .Mut) a_l1 mv ty_mr cur ⊢@{IProp GF} iprop(⌜False⌝) := by
   rw [cell_ownCallValCore_ref_mut_borrowFree env ctx bridge opaqueSpec γt false ρ inner a_l1 mv ty_mr cur hne hnb, hpop]
 
 omit [OutputGS GF] [ThreadStatusGS GF] [ParLockGS GF] [CellLibGS GF] in
@@ -2308,8 +2311,8 @@ private theorem cell_ownCallRet_ref_mut_intro {krate : Crate} {fd : FunDecl}
         popCallValBindsVal_ref_mut_borrowFree ctx opaqueSpec γt false ρ elemTy _ retCur hne helem_nb, hpop_ret]
   have h_core_eq :
       ∀ (τ₁ τ₂ : SymTy) (hτ : τ₁ = τ₂) (a₁ : ctx.carrier τ₁) (a₂ : ctx.carrier τ₂), HEq a₁ a₂ →
-        ownCallValCore env ctx bridge opaqueSpec γt 32 false false τ₁ a₁ rv (.Ptr (.Ref .Mutable H_T.semInterp.resolvedTy.pointee)) retCur =
-          ownCallValCore env ctx bridge opaqueSpec γt 32 false false τ₂ a₂ rv (.Ptr (.Ref .Mutable H_T.semInterp.resolvedTy.pointee)) retCur := by
+        ownCallValCore env ctx bridge opaqueSpec γt 32 false τ₁ a₁ rv (.Ptr (.Ref .Mutable H_T.semInterp.resolvedTy.pointee)) retCur =
+          ownCallValCore env ctx bridge opaqueSpec γt 32 false τ₂ a₂ rv (.Ptr (.Ref .Mutable H_T.semInterp.resolvedTy.pointee)) retCur := by
     intro τ₁ τ₂ hτ a₁ a₂ he; subst hτ; cases he; rfl
   have hb_nb : b_ret.innerTy.hasBorrows = false := by rw [h_b_in]; exact helem_nb
   rw [h_pop_eq, h_core_eq _ _ h_out a_ret (cast (by rw [h_out]) a_ret) (cast_heq _ _).symm,
@@ -2932,6 +2935,7 @@ noncomputable def mkCellGetMutExternFunCharon
     (hCore :
       sglob.inv ∗ □ ▷ CrateFnSpecsCharon pc tbl TermPost MSpecs krate fnEnv ⊢@{IProp GF}
         ∀ (hvalid : ValidHiInst T GF Eff pc krate fd adtMap aliasFuel l1Env)
+          (_hinst : fnEnv.instValid hvalid)
           (hadt : hvalid.ctx.adtMap = adtMap) (fnName : FnName) (mfn : MiniRust.Function)
           (rw : CellInstResolved dispatch elemTy cellTy hcell_car hvalid hadt),
           ⌜tbl.fnOfKey { funId := funId, env := hvalid.hκ.monoEnv } = some fnName ∧
@@ -2945,6 +2949,7 @@ noncomputable def mkCellGetMutExternFunCharon
               (cellGetMutBackOwnSpec rw.H_T rw.cellSem rw.br rw.cellSem.resolvedTy.pointee (MSpecs γt_call) TermPost Φ p v))
     (hResolved :
       ∀ (hvalid : ValidHiInst T GF Eff pc krate fd adtMap aliasFuel l1Env)
+        (_hinst : fnEnv.instValid hvalid)
         (hadt : hvalid.ctx.adtMap = adtMap) (fnName : FnName) (mfn : MiniRust.Function),
         tbl.fnOfKey { funId := funId, env := hvalid.hκ.monoEnv } = some fnName →
         pc.env.prog.functions.get fnName = some mfn →
@@ -2958,15 +2963,15 @@ noncomputable def mkCellGetMutExternFunCharon
   fModel := cellGetMutPolyITreeModel dispatch info hinf ρ elemTy cellTy hsigIn hsigOut hmut_true
     hdag hno_ni hmi_eq hmo_eq helem_er hcell_er hcell_car
   hSound := by
-    iintro ⟨#Hsglob, #Hspecs⟩ %hvalid %hadt %fnName %mfn %binds ⟨%hkey, %hfn⟩
-    obtain ⟨rw, ⟨hb_cell_eq⟩, ⟨argLoc, hargs_fn⟩⟩ := hResolved hvalid hadt fnName mfn hkey hfn
+    iintro ⟨#Hsglob, #Hspecs⟩ %hvalid %hinst %hadt %fnName %mfn %binds ⟨%hkey, %hfn⟩
+    obtain ⟨rw, ⟨hb_cell_eq⟩, ⟨argLoc, hargs_fn⟩⟩ := hResolved hvalid hinst hadt fnName mfn hkey hfn
     letI : HiCopy rw.H_T := rw.hc_T
     iapply (cellGetMut_polySpec_of_core MSpecs TermPost hvalid info hinf dispatch ρ hne elemTy cellTy
       hsigIn hsigOut hmut_true hact hdag hno_ni hmi_eq hmo_eq hdir_in hproj_in hdir_out hproj_out
       helem_nb hcell_nb helem_er hcell_er hadt hcell_car rw.subVal rw.hcar_el rw.hdisp rw.hc_T
       rw.hres_T rw.hres_cell rw.cellSem rw.br rw.hH_cell rw.hHi_T rw.hbr_T rw.hbr_cell hb_cell_eq
       binds mfn ⟨argLoc, hargs_fn⟩ fnEnv.opaqueSpec)
-    iapply hCore $$ [Hsglob Hspecs] %hvalid %hadt %fnName %mfn %rw []
+    iapply hCore $$ [Hsglob Hspecs] %hvalid %hinst %hadt %fnName %mfn %rw []
     · isplitr; · iexact Hsglob
       iexact Hspecs
     · ipureintro; exact ⟨hkey, hfn⟩
@@ -3002,6 +3007,7 @@ private noncomputable def cellNewCharonSanity {T : Type} [Target T] {GF : Bundle
     (hCore :
       sglob.inv ∗ □ ▷ CrateFnSpecsCharon pc tbl TermPost MSpecs krate fnEnv ⊢@{IProp GF}
         ∀ (hvalid : ValidHiInst T GF Eff pc krate fd (fun _ _ _ => none) 64 {})
+          (_hinst : fnEnv.instValid hvalid)
           (hadt : hvalid.ctx.adtMap = (fun _ _ _ => none)) (fnName : FnName) (mfn : MiniRust.Function)
           (rw : CellInstResolved dispatch elemTy cellTy hcell_car hvalid hadt),
           ⌜tbl.fnOfKey { funId := funId, env := hvalid.hκ.monoEnv } = some fnName ∧
@@ -3014,6 +3020,7 @@ private noncomputable def cellNewCharonSanity {T : Type} [Target T] {GF : Bundle
               (cellNewWpSpec rw.H_T rw.cellSem rw.br (MSpecs γt_call) TermPost Φ x mv_in))
     (hResolved :
       ∀ (hvalid : ValidHiInst T GF Eff pc krate fd (fun _ _ _ => none) 64 {})
+        (_hinst : fnEnv.instValid hvalid)
         (hadt : hvalid.ctx.adtMap = (fun _ _ _ => none)) (fnName : FnName) (mfn : MiniRust.Function),
         tbl.fnOfKey { funId := funId, env := hvalid.hκ.monoEnv } = some fnName →
         pc.env.prog.functions.get fnName = some mfn →

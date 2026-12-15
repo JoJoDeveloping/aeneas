@@ -3922,7 +3922,7 @@ private theorem ps_main_bb0_to_exit
         kind := .Regular } := rfl
   iapply (ps_main_storageLive_step env (psMainFrame (psMainLocals1 retPtr) (psBb 0) 0) _
     psMPtr psRawPtrTy psSz8 psAl8 hblk0 rfl rfl rfl
-    (by unfold Ty.layout psRawPtrTy Target.ptrSize Target.ptrAlign psSz8 psAl8; rfl)
+    (by rw [Ty.layout_eq_ret_iff_layout?]; unfold Ty.layout? psRawPtrTy Target.ptrSize Target.ptrAlign psSz8 psAl8; rfl)
     rfl rfl (by decide)
     iprop(thread_count 1 ∗ par_lock_count 0 ∗
       place_pts X86_64 env { ptr := retPtr.widen none, aligned := true } (.own 1) unitValue unitTy ∗
@@ -3936,7 +3936,7 @@ private theorem ps_main_bb0_to_exit
   iintro %pPtr Hp_u ⟨Hcnt, Hlcnt, Hrp, Hout, Herr⟩
   dsimp only [psMainFrame]
   iapply (ps_main_storageLive_step env _ _ psMLid psU32Ty psSz4 psAl4 hblk0 rfl rfl rfl
-    (by unfold Ty.layout psU32Ty IntType.align Target.intMaxAlign psSz4 psAl4; simp [Size.fromBytesConst, Size.bytes, Align.fromBytes, Option.unwrapM, min, Pure.pure, show SpecInt.isPowerOfTwo 4 = true from by decide]; rfl)
+    (by rw [Ty.layout_eq_ret_iff_layout?]; decide)
     rfl rfl (by decide)
     iprop(thread_count 1 ∗ par_lock_count 0 ∗
       place_pts X86_64 env { ptr := retPtr.widen none, aligned := true } (.own 1) unitValue unitTy ∗
@@ -3952,7 +3952,7 @@ private theorem ps_main_bb0_to_exit
   iintro %lidPtr Hlu ⟨Hcnt, Hlcnt, Hrp, Hp_u, Hout, Herr⟩
   dsimp only
   iapply (ps_main_storageLive_step env _ _ psMTid psU32Ty psSz4 psAl4 hblk0 rfl rfl rfl
-    (by unfold Ty.layout psU32Ty IntType.align Target.intMaxAlign psSz4 psAl4; simp [Size.fromBytesConst, Size.bytes, Align.fromBytes, Option.unwrapM, min, Pure.pure, show SpecInt.isPowerOfTwo 4 = true from by decide]; rfl)
+    (by rw [Ty.layout_eq_ret_iff_layout?]; decide)
     rfl rfl (by decide)
     iprop(thread_count 1 ∗ par_lock_count 0 ∗
       place_pts X86_64 env { ptr := retPtr.widen none, aligned := true } (.own 1) unitValue unitTy ∗
@@ -3970,7 +3970,7 @@ private theorem ps_main_bb0_to_exit
   iintro %tidPtr Htu ⟨Hcnt, Hlcnt, Hrp, Hp_u, Hlu, Hout, Herr⟩
   dsimp only
   iapply (ps_main_storageLive_step env _ _ psMVal psI32Ty psSz4 psAl4 hblk0 rfl rfl rfl
-    (by unfold Ty.layout psI32Ty IntType.align Target.intMaxAlign psSz4 psAl4; simp [Size.fromBytesConst, Size.bytes, Align.fromBytes, Option.unwrapM, min, Pure.pure, show SpecInt.isPowerOfTwo 4 = true from by decide]; rfl)
+    (by rw [Ty.layout_eq_ret_iff_layout?]; decide)
     rfl rfl (by decide)
     iprop(thread_count 1 ∗ par_lock_count 0 ∗
       place_pts X86_64 env { ptr := retPtr.widen none, aligned := true } (.own 1) unitValue unitTy ∗

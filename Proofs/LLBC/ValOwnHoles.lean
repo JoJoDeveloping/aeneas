@@ -658,8 +658,9 @@ theorem evalShrPlace_63_eq_64_nonAlias (κ : InstCtx T GF pc sem)
   | Ref mutbl _ =>
     cases mutbl <;> unfold evalShrPlacePoly <;> simp only [TyApp.polyWith_true, hres, hrl, htrs, hgp]
   | Array elem count => exact absurd rfl (hnoArr elem count)
-  | Int _ | Bool | Char | RawByte | FnDef | FnPtr | RawPtr _ | DynMetadata _ | VTablePtr _
-  | Never | PtrMetadata _ | Box _ _ | Slice _ | DynTrait _ _ _ _ | Unsupported _ =>
+  | Int _ _ | Bool | Char | RawByte | Str | FnDef _ | FnPtr _ _ _ _ | RawPtr _ _ | DynMetadata _
+  | VTablePtr _ | Never | PtrMetadata _ | Box _ _ | Slice _ | DynTrait _ _ _ _ _ _ _ _
+  | Unsupported _ =>
     unfold evalShrPlacePoly; simp only [TyApp.polyWith_true, hres, hrl, htrs, hgp]
 
 end UnfoldingHelpers
@@ -2078,13 +2079,13 @@ private theorem adtChild_noCycleStubs (κ : InstCtx T GF pc sem)
       (mkAdtSubApps pc.bundle adt tArgs tyApps cArgs trArgs) mConsts'
       (buildTraitArgs pc.bundle tyApps cArgs trArgs trArgs' rTraits')) := by
   rw [tyAppNoCycleStubs_poly] at hnc ⊢
-  have henv_nc : LLBC.Poly.MonoEnvAll (fun r => r.isCycleStub = false)
+  have henv_nc : LLBC.Poly.EnvNoCycleStubs
       { tyArgs := rTys, constArgs := cArgs, traitArgs := rTrs } :=
-    LLBC.Poly.MonoEnvAll.of_empty_parents rfl
-      (TyApp.resolveList?_isCycleStub_false κ hnc.1 hrl)
-      (TyApp.resolveTraitArgs?_noCycleStubs κ hnc.2 htrs)
-      (fun _ h => by cases h)
-  have hr_nc := resolveConstsAndTraitsLocal_traitsNoCycleStubs henv_nc hct
+    ⟨TyApp.resolveList?_isCycleStub_false κ hnc.1 hrl,
+     fun tr htr => resolvedTraitRefAll_to_traitRefAllTy
+       (TyApp.resolveTraitArgs?_noCycleStubs κ hnc.2 htrs tr htr),
+     fun _ h => by cases h⟩
+  have hr_nc := resolveConstsAndTraits_noCycleStubs (pc := pc) henv_nc hct
   exact ⟨mkAdtSubApps_noCycleStubs pc.bundle adt tArgs hnc.1 hnc.2,
     buildTraitArgs_noCycleStubs hnc.1 hnc.2 hr_nc⟩
 

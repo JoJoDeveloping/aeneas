@@ -737,13 +737,11 @@ theorem nonPackedTy_of_resolvePoly?_enum_dense {T : Type} [Target T] {GF : Bundl
       let adtEnv : MonoEnv := { tyArgs := rTys, constArgs := mConsts, traitArgs := rTraits }
       LLBC.Poly.MonoEnvWf T pc.env.prog adtEnv →
       tArgs.zipIdx.mapM (fun (p : PolyTyId × Nat) =>
-        MiniRust.Poly.resolvePoly? T pc.bundle κ.monoEnv p.1 (!adtUsesTypeVarByValue pc.bundle adt p.2) fuel
-          (pc.bundle.hasPointeeOnly &&
-            adtUsesTypeVarByValue pc.bundle adt p.2 (includeZeroArray := true)) true) = .ok rCallerTys →
+        MiniRust.Poly.resolvePoly? T pc.bundle κ.monoEnv p.1 (!adtUsesTypeVarByValue pc.bundle adt p.2) fuel) = .ok rCallerTys →
       rTys.map (·.ty) = rCallerTys.map (·.ty) →
       cArgs.mapM (fun c => resolveConstInt? T pc.bundle κ.monoEnv c fuel) = .ok mConsts →
       ∀ vn vd fs fid rf, (vn, vd, fs) ∈ variants → fid ∈ fs →
-        MiniRust.Poly.resolvePoly? T pc.bundle.withFreshClosures adtEnv fid false 64 = .ok rf →
+        MiniRust.Poly.resolvePoly? T pc.bundle adtEnv fid false 64 = .ok rf →
         DenseNonZstTy T rf.ty) :
     NonPackedTy T rty.ty = true := by
   obtain ⟨rTys, mConsts, rTraits, rVariants, vmap, discTy, disc, size, align,
@@ -785,13 +783,11 @@ theorem nonPackedTy_of_tyApp_resolve?_enum_dense {T : Type} [Target T] {GF : Bun
       TyApp.resolveTraitArgs? T pc κ trArgs = .ok rTrArgs →
       LLBC.Poly.MonoEnvWf T pc.env.prog adtEnv →
       tArgs.zipIdx.mapM (fun (p : PolyTyId × Nat) =>
-        MiniRust.Poly.resolvePoly? T pc.bundle callerEnv p.1 (!adtUsesTypeVarByValue pc.bundle adt p.2) 63
-          (pc.bundle.hasPointeeOnly &&
-            adtUsesTypeVarByValue pc.bundle adt p.2 (includeZeroArray := true)) true) = .ok rCallerTys →
+        MiniRust.Poly.resolvePoly? T pc.bundle callerEnv p.1 (!adtUsesTypeVarByValue pc.bundle adt p.2) 63) = .ok rCallerTys →
       rTys.map (·.ty) = rCallerTys.map (·.ty) →
       cArgs'.mapM (fun c => resolveConstInt? T pc.bundle callerEnv c 63) = .ok mConsts →
       ∀ vn vd fs fid rf, (vn, vd, fs) ∈ variants → fid ∈ fs →
-        MiniRust.Poly.resolvePoly? T pc.bundle.withFreshClosures adtEnv fid false 64 = .ok rf →
+        MiniRust.Poly.resolvePoly? T pc.bundle adtEnv fid false 64 = .ok rf →
         DenseNonZstTy T rf.ty) :
     NonPackedTy T rty.ty = true := by
   unfold TyApp.resolve? at hres
@@ -880,9 +876,9 @@ private theorem box_precheck_ok_np {α : Type} {bundle : PolyBundle} {allocId : 
 
 private theorem resolvePoly?_typeVar0_ty {T : Type} [Target T] {bundle : PolyBundle}
     {env : MonoEnv} {tv0Id : PolyTyId} {allowPo : Bool} {fuel : Nat}
-    {nst nnt : Bool} {rf : ResolvedTy}
+    {rf : ResolvedTy}
     (htv : getPolyTy? bundle tv0Id = .ok (.TypeVar 0 0))
-    (hres : MiniRust.Poly.resolvePoly? T bundle env tv0Id allowPo (fuel + 1) nst nnt = .ok rf) :
+    (hres : MiniRust.Poly.resolvePoly? T bundle env tv0Id allowPo (fuel + 1) = .ok rf) :
     ∃ r0, env.tyArgs[0]? = some r0 ∧ rf.ty = r0.ty := by
   unfold MiniRust.Poly.resolvePoly? at hres
   rw [htv] at hres
@@ -900,10 +896,10 @@ private theorem resolvePoly?_typeVar0_ty {T : Type} [Target T] {bundle : PolyBun
       exact ⟨r0, rfl, rfl⟩
 
 private theorem resolvePoly?_int_ty {T : Type} [Target T] {bundle : PolyBundle}
-    {env : MonoEnv} {argId : PolyTyId} {it : IntType} {allowPo : Bool} {fuel : Nat}
-    {nst nnt : Bool} {rf : ResolvedTy}
-    (hint : getPolyTy? bundle argId = .ok (.Int it))
-    (hres : MiniRust.Poly.resolvePoly? T bundle env argId allowPo fuel nst nnt = .ok rf) :
+    {env : MonoEnv} {argId : PolyTyId} {it : IntType} {isPtrSized : Bool} {allowPo : Bool} {fuel : Nat}
+    {rf : ResolvedTy}
+    (hint : getPolyTy? bundle argId = .ok (.Int it isPtrSized))
+    (hres : MiniRust.Poly.resolvePoly? T bundle env argId allowPo fuel = .ok rf) :
     rf.ty = .Int it := by
   cases fuel with
   | zero => simp [MiniRust.Poly.resolvePoly?, throw, throwThe, MonadExceptOf.throw] at hres
@@ -915,9 +911,9 @@ private theorem resolvePoly?_int_ty {T : Type} [Target T] {bundle : PolyBundle}
 
 private theorem resolvePoly?_box_ty {T : Type} [Target T] {bundle : PolyBundle}
     {env : MonoEnv} {argId innerId : PolyTyId} {alloc? : Option PolyTyId}
-    {allowPo : Bool} {fuel : Nat} {nst nnt : Bool} {rf : ResolvedTy}
+    {allowPo : Bool} {fuel : Nat} {rf : ResolvedTy}
     (hbox : getPolyTy? bundle argId = .ok (.Box innerId alloc?))
-    (hres : MiniRust.Poly.resolvePoly? T bundle env argId allowPo fuel nst nnt = .ok rf) :
+    (hres : MiniRust.Poly.resolvePoly? T bundle env argId allowPo fuel = .ok rf) :
     ∃ pi, rf.ty = .Ptr (.Box pi) := by
   cases fuel with
   | zero => simp [MiniRust.Poly.resolvePoly?, throw, throwThe, MonadExceptOf.throw] at hres
@@ -928,7 +924,7 @@ private theorem resolvePoly?_box_ty {T : Type} [Target T] {bundle : PolyBundle}
     have ⟨allocCyc, allocInhab, allocKey?, hrest⟩ :
         ∃ (allocCyc allocInhab : Bool) (allocKey? : Option NominalTyKey),
         (do
-          let rPt ← MiniRust.Poly.resolvePoly? T bundle env innerId true fuel' false false
+          let rPt ← MiniRust.Poly.resolvePoly? T bundle env innerId true fuel'
           let r ← (do
             let some layout := Ty.layout? T (.Ptr (.Box rPt.pointee))
               | throw s!"cannot compute layout for {repr (Ty.Ptr (.Box rPt.pointee))}"
@@ -939,7 +935,7 @@ private theorem resolvePoly?_box_ty {T : Type} [Target T] {bundle : PolyBundle}
       | some allocId =>
         dsimp only at hres
         replace hres := box_precheck_ok_np hres
-        cases ha : MiniRust.Poly.resolvePoly? T bundle env allocId allowPo fuel' false false with
+        cases ha : MiniRust.Poly.resolvePoly? T bundle env allocId allowPo fuel' with
         | error err =>
           rw [ha] at hres; dsimp only at hres
           split at hres <;> simp [throw, throwThe, MonadExceptOf.throw] at hres
@@ -969,8 +965,8 @@ theorem nonPackedTy_option_of_dense {T : Type} [Target T] {GF : BundledGFunctors
     (hne : dNone ≠ dSome)
     (htv0 : getPolyTy? pc.bundle tv0Id = .ok (.TypeVar 0 0))
     (hres : κ.resolvePoly? optId false (fuel + 1) = .ok rty)
-    (harg_dense : ∀ rArg allowPo nst nnt,
-      MiniRust.Poly.resolvePoly? T pc.bundle κ.monoEnv argId allowPo fuel nst nnt = .ok rArg →
+    (harg_dense : ∀ rArg allowPo,
+      MiniRust.Poly.resolvePoly? T pc.bundle κ.monoEnv argId allowPo fuel = .ok rArg →
       DenseNonZstTy T rArg.ty) :
     NonPackedTy T rty.ty = true := by
   have hnodup : ([(noneName, dNone, ([] : List PolyTyId)), (someName, dSome, [tv0Id])].map (·.2.1)).Nodup := by
@@ -983,12 +979,9 @@ theorem nonPackedTy_option_of_dense {T : Type} [Target T] {GF : BundledGFunctors
     cases hv_mem2 with
     | head =>
       simp only [List.mem_singleton] at hfid_mem; subst hfid_mem
-      have htv0' : getPolyTy? pc.bundle.withFreshClosures fid = .ok (.TypeVar 0 0) := htv0
-      obtain ⟨r0, hr0, hrf_ty⟩ := resolvePoly?_typeVar0_ty htv0' hrf_res
+      obtain ⟨r0, hr0, hrf_ty⟩ := resolvePoly?_typeVar0_ty htv0 hrf_res
       change ([ (argId, 0) ]).mapM (fun (p : PolyTyId × Nat) =>
-        MiniRust.Poly.resolvePoly? T pc.bundle κ.monoEnv p.1 (!adtUsesTypeVarByValue pc.bundle optAdt p.2) fuel
-          (pc.bundle.hasPointeeOnly &&
-            adtUsesTypeVarByValue pc.bundle optAdt p.2 (includeZeroArray := true)) true) = .ok rCallerTys at htMap
+        MiniRust.Poly.resolvePoly? T pc.bundle κ.monoEnv p.1 (!adtUsesTypeVarByValue pc.bundle optAdt p.2) fuel) = .ok rCallerTys at htMap
       simp only [List.mapM_cons, List.mapM_nil, bind, Except.bind, Pure.pure, Except.pure] at htMap
       obtain ⟨rc0, hrc0, hret⟩ := except_bind_ok_np htMap
       simp only [Except.ok.injEq] at hret; subst hret
@@ -1001,7 +994,7 @@ theorem nonPackedTy_option_of_dense {T : Type} [Target T] {GF : BundledGFunctors
         simp only [List.getElem?_cons_zero, Option.some.injEq] at hr0
         subst hr0
         rw [hrf_ty, hty_eq.1]
-        exact harg_dense rc0 _ _ _ hrc0
+        exact harg_dense rc0 _ hrc0
     | tail _ hv_mem3 => cases hv_mem3
 
 /-- Abstract-oracle non-vacuity witness for `Option<Int>` (e.g., `Option<u32>`):
@@ -1011,18 +1004,18 @@ theorem nonPackedTy_option_scalar_of_wf {T : Type} [Target T] {GF : BundledGFunc
     [InvGS_gen hlc GF] [BasicMemGS T GF] [LLBCBaseGS GF]
     {pc : ProgCtx T} {sem : SemCtx T GF pc} (κ : InstCtx T GF pc sem)
     {optId tv0Id argId : PolyTyId} {optDeclId : Nat} {optAdt : PolyAdtDecl}
-    {noneName someName : String} {dNone dSome : Int} {it : IntType} {fuel : Nat} {rty : ResolvedTy}
+    {noneName someName : String} {dNone dSome : Int} {it : IntType} {isPtrSized : Bool} {fuel : Nat} {rty : ResolvedTy}
     (hgetOpt : getPolyTy? pc.bundle optId = .ok (.Adt optDeclId [argId] [] []))
     (hadt : findAdt? pc.bundle optDeclId = .ok optAdt)
     (hnotBox : optAdt.isBox = false)
     (hkind : optAdt.kind = .Enum [(noneName, dNone, []), (someName, dSome, [tv0Id])])
     (hne : dNone ≠ dSome)
     (htv0 : getPolyTy? pc.bundle tv0Id = .ok (.TypeVar 0 0))
-    (harg : getPolyTy? pc.bundle argId = .ok (.Int it))
+    (harg : getPolyTy? pc.bundle argId = .ok (.Int it isPtrSized))
     (hit : it.checkWf = .ok ())
     (hres : κ.resolvePoly? optId false (fuel + 1) = .ok rty) :
     NonPackedTy T rty.ty = true :=
-  nonPackedTy_option_of_dense κ hgetOpt hadt hnotBox hkind hne htv0 hres fun rArg _ _ _ hr => by
+  nonPackedTy_option_of_dense κ hgetOpt hadt hnotBox hkind hne htv0 hres fun rArg _ hr => by
     rw [resolvePoly?_int_ty harg hr]
     exact denseNonZstTy_int T hit
 
@@ -1045,7 +1038,7 @@ theorem nonPackedTy_option_box_of_wf {T : Type} [Target T] {GF : BundledGFunctor
     (harg : getPolyTy? pc.bundle argId = .ok (.Box innerId alloc?))
     (hres : κ.resolvePoly? optId false (fuel + 1) = .ok rty) :
     NonPackedTy T rty.ty = true :=
-  nonPackedTy_option_of_dense κ hgetOpt hadt hnotBox hkind hne htv0 hres fun rArg _ _ _ hr => by
+  nonPackedTy_option_of_dense κ hgetOpt hadt hnotBox hkind hne htv0 hres fun rArg _ hr => by
     obtain ⟨pi, hty⟩ := resolvePoly?_box_ty harg hr
     rw [hty]
     exact denseNonZstTy_ptr T (.Box pi) hpsz
@@ -1054,8 +1047,8 @@ private theorem shareableApp_int {T : Type} [Target T] {GF : BundledGFunctors} {
     [InvGS_gen hlc GF] [BasicMemGS T GF] [LLBCBaseGS GF]
     {pc : ProgCtx T} {sem : SemCtx T GF pc} (κ : InstCtx T GF pc sem)
     {argId : PolyTyId} {tyApps : List TyApp} {cArgs : List Int}
-    {trArgs : List (TraitArg TyApp)} {it : IntType}
-    (harg : getPolyTy? pc.bundle argId = .ok (.Int it)) :
+    {trArgs : List (TraitArg TyApp)} {it : IntType} {isPtrSized : Bool}
+    (harg : getPolyTy? pc.bundle argId = .ok (.Int it isPtrSized)) :
     ∀ nst : Bool, ShareableApp κ (TyApp.polyWith nst argId tyApps cArgs trArgs) := by
   intro nst t' hr
   cases hr with
@@ -1110,14 +1103,14 @@ theorem shareablePoly_option_scalar_of_wf {T : Type} [Target T] {GF : BundledGFu
     [InvGS_gen hlc GF] [BasicMemGS T GF] [LLBCBaseGS GF]
     {pc : ProgCtx T} {sem : SemCtx T GF pc} (κ : InstCtx T GF pc sem)
     {optId tv0Id argId : PolyTyId} {optDeclId : Nat} {optAdt : PolyAdtDecl}
-    {noneName someName : String} {dNone dSome : Int} {it : IntType}
+    {noneName someName : String} {dNone dSome : Int} {it : IntType} {isPtrSized : Bool}
     (hgetOpt : getPolyTy? pc.bundle optId = .ok (.Adt optDeclId [argId] [] []))
     (hadt : findAdt? pc.bundle optDeclId = .ok optAdt)
     (hnotBox : optAdt.isBox = false)
     (hkind : optAdt.kind = .Enum [(noneName, dNone, []), (someName, dSome, [tv0Id])])
     (hne : dNone ≠ dSome)
     (htv0 : getPolyTy? pc.bundle tv0Id = .ok (.TypeVar 0 0))
-    (harg : getPolyTy? pc.bundle argId = .ok (.Int it))
+    (harg : getPolyTy? pc.bundle argId = .ok (.Int it isPtrSized))
     (hit : it.checkWf = .ok ()) :
     ShareablePoly κ optId := by
   intro t' hr

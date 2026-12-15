@@ -1,3 +1,4 @@
 import PolyMiniRust.Syntax
-import PolyMiniRust.Monomorphize
+import PolyMiniRust.Resolve
 import PolyMiniRust.HasRepr
+import PolyMiniRust.MonoSpec

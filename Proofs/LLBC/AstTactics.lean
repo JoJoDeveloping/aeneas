@@ -3,7 +3,7 @@ Copyright (c) 2026 MiniRust Contributors. All rights reserved.
 Released under Apache 2.0 license as described in the file LICENSE.
 -/
 
-import LLBC.Import.Meta
+import Tools.ImportMeta
 import Proofs.LLBC.AstWP
 import Proofs.LLBC.Reorg
 import Proofs.LLBC.ReorgMut
@@ -42,7 +42,8 @@ local stepindex Nat
 namespace LLBC
 
 open _root_.Iris _root_.Iris.Std _root_.Iris.BI _root_.Iris.ProofMode
-open _root_.MiniRust _root_.MiniRust.Poly _root_.MiniRust.Iris _root_.LLBC.Poly
+open _root_.MiniRust _root_.MiniRust.Iris _root_.LLBC.Poly
+open _root_.MiniRust.Poly hiding CalleeInst ConstInst PlaceInstCore ValueListInst ValueInst PlaceInst ArgInst StmtInst StmtListInst TermInst BlockInst StandardFunInst FunInst GlobalInst
 open LLBC.IrisExt
 
 /-! ## Section 1: Certificate Reflection, Synthesis & Kernel Proof Tactics -/
@@ -2860,7 +2861,7 @@ private def smokeFunDecl : MiniRust.LLBC.FunDecl :=
 
 private def smokeRegFunDecl : MiniRust.LLBC.FunDecl :=
   let u64Ty : MiniRust.LLBC.Ty := .Scalar (.Integer (.Unsigned .U64))
-  let mutU64Ty : MiniRust.LLBC.Ty := .Ref u64Ty .Mut .Erased
+  let mutU64Ty : MiniRust.LLBC.Ty := .Ref u64Ty .Mut
   let p0 : MiniRust.LLBC.Place := { kind := .Local 0, ty := u64Ty }
   let p1 : MiniRust.LLBC.Place := { kind := .Local 1, ty := u64Ty }
   let p2 : MiniRust.LLBC.Place := { kind := .Local 2, ty := mutU64Ty }
@@ -3476,7 +3477,7 @@ private noncomputable def smokeRegCtx {hlc : HasLC} (GF : BundledGFunctors)
   last_mk_ctx (smokeKappa GF) smokeTbl smokeCrate 8 smokeRegFunDecl smokeRegPolyFun smokeRegMfn
 
 private def smokeEmptyGA : MiniRust.LLBC.GenericArgs := { types := [], constGenerics := [], traitRefs := [] }
-private def smokeDropPl : MiniRust.LLBC.Place := { kind := .Local 2, ty := .Ref (.Scalar (.Integer (.Unsigned .U64))) .Mut .Erased }
+private def smokeDropPl : MiniRust.LLBC.Place := { kind := .Local 2, ty := .Ref (.Scalar (.Integer (.Unsigned .U64))) .Mut }
 private def smokeDropFp : MiniRust.LLBC.FnPtr := .mk (.Trait (.mk (.BuiltinOrAuto true [] [] false) 0 smokeEmptyGA) 0) smokeEmptyGA
 
 private theorem smoke_reg_drop_noop {hlc : HasLC} {GF : BundledGFunctors}

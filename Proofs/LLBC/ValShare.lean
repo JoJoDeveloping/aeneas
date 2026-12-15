@@ -325,8 +325,8 @@ def ShareablePolyNode (κ : InstCtx T GF pc sem) (nst : Bool) (id : PolyTyId)
     | .ok (.Pattern base _) =>
       ∃ bpty, getPolyTy? pc.bundle base = .ok bpty ∧
         match bpty with
-        | .Int _ | .Bool | .Char | .RawByte | .FnDef | .FnPtr
-        | .RawPtr _ | .DynMetadata _ | .VTablePtr _ => True
+        | .Int _ _ | .Bool | .Char | .RawByte | .FnDef _ | .FnPtr _ _ _ _
+        | .RawPtr _ _ | .DynMetadata _ | .VTablePtr _ => True
         | _ => False
     | _ => True
 
@@ -905,10 +905,10 @@ theorem unshareMaskApp_empty_of_prim (κ : InstCtx T GF pc sem) (hShareWf : SemC
     (htrs : TyApp.resolveTraitArgs? T pc κ trArgs = .ok rTrs)
     (hgp : getPolyTy? pc.bundle id = .ok pty)
     (hprim : match pty with
-      | .Int _ | .Bool | .Char | .RawByte | .FnDef | .FnPtr
-      | .RawPtr _ | .DynMetadata _ | .VTablePtr _
+      | .Int _ _ | .Bool | .Char | .RawByte | .FnDef _ | .FnPtr _ _ _ _
+      | .RawPtr _ _ | .DynMetadata _ | .VTablePtr _
       | .Never | .PtrMetadata _ | .Ref .Immutable _ | .Pattern _ _
-      | .Slice _ | .DynTrait _ _ _ _ _ | .Unsupported _ => True
+      | .Str | .Slice _ | .DynTrait _ _ _ _ _ _ _ _ | .Unsupported _ => True
       | _ => False)
     (v : LLBCVal) (aliasFuel : Nat) :
     unshareMaskApp κ hShareWf (TyApp.polyWith nst id tyApps cArgs trArgs) v aliasFuel = ∅ := by
@@ -1396,8 +1396,8 @@ theorem concretizesApp_to_evalOwnNoAddr_of_primBase
     {nst : Bool} {base : PolyTyId} {tyApps : List TyApp} {cArgs : List Int}
     {trArgs : List (TraitArg TyApp)} {pty : PolyTyDef}
     (hprim : match pty with
-      | .Int _ | .Bool | .Char | .RawByte | .FnDef | .FnPtr
-      | .RawPtr _ | .DynMetadata _ | .VTablePtr _ => True
+      | .Int _ _ | .Bool | .Char | .RawByte | .FnDef _ | .FnPtr _ _ _ _
+      | .RawPtr _ _ | .DynMetadata _ | .VTablePtr _ => True
       | _ => False)
     (hgp : getPolyTy? pc.bundle base = .ok pty)
     (γt : LLBCThreadId) (v : LLBCVal) (mv : MrValue) (af : Nat) :
@@ -1424,7 +1424,7 @@ theorem concretizesApp_to_evalOwnNoAddr_of_primBase
         rw [hres, hrl, htrs, hgp]
         dsimp only
         cases pty with
-        | Int it =>
+        | Int it _ =>
           iintro ⟨%n, %hv, _, %hcan⟩
           subst hv
           isplitr; · ipureintro; exact .int n
@@ -1444,18 +1444,18 @@ theorem concretizesApp_to_evalOwnNoAddr_of_primBase
           subst hv
           isplitr; · ipureintro; exact .rawByte b
           iexists b; ipureintro; rfl
-        | FnDef =>
+        | FnDef _ =>
           iintro ⟨%hv, _⟩
           subst hv
           isplitr; · ipureintro; exact .fnDef
           ipureintro; rfl
-        | FnPtr =>
+        | FnPtr _ _ _ _ =>
           iintro ⟨%p, ⟨%hv, _⟩, Hval⟩
           subst hv
           isplitr; · ipureintro; exact .fnPtr p
           iexists p; isplitr; · ipureintro; rfl
           iexact Hval
-        | RawPtr _ | DynMetadata _ | VTablePtr _ =>
+        | RawPtr _ _ | DynMetadata _ | VTablePtr _ =>
           iintro ⟨%p, ⟨%hv, _⟩, Hval⟩
           subst hv
           isplitr; · ipureintro; exact .rawPtr p
@@ -2072,7 +2072,7 @@ mutual
                     rw [hres, hrl, htrs, hgp]
             dsimp only
             cases pty with
-            | Int it =>
+            | Int it _ =>
               dsimp only [step_fupdN]
               iintro ⟨⟨%n, ⟨%hv, %hcan⟩, Hpts⟩, Hpool⟩
               subst hv; imodintro; iexists (.int n)
@@ -2100,28 +2100,28 @@ mutual
               isplitr; · ipureintro; exact .rawByte b
               isplitr [Hpool]; · iexists b; isplitr; · { ipureintro; rfl }; iexact Hpts
               · iexact Hpool
-            | FnDef =>
+            | FnDef _ =>
               dsimp only [step_fupdN]
               iintro ⟨⟨%hv, Hpts⟩, Hpool⟩
               subst hv; imodintro; iexists .fnDef
               isplitr; · ipureintro; exact .fnDef
               isplitr [Hpool]; · isplitr; · { ipureintro; rfl }; iexact Hpts
               · iexact Hpool
-            | FnPtr =>
+            | FnPtr _ _ _ _ =>
               dsimp only [step_fupdN]
               iintro ⟨⟨%ptr, %hv, Hpts⟩, Hpool⟩
               subst hv; imodintro; iexists (.fnPtr ptr)
               isplitr; · ipureintro; exact .fnPtr ptr
               isplitr [Hpool]; · iexists ptr; isplitr; · { ipureintro; rfl }; iexact Hpts
               · iexact Hpool
-            | RawPtr _ | DynMetadata _ | VTablePtr _ =>
+            | RawPtr _ _ | DynMetadata _ | VTablePtr _ =>
               dsimp only [step_fupdN]
               iintro ⟨⟨%ptr, %hv, Hpts⟩, Hpool⟩
               subst hv; imodintro; iexists (.rawPtr ptr)
               isplitr; · ipureintro; exact .rawPtr ptr
               isplitr [Hpool]; · iexists ptr; isplitr; · { ipureintro; rfl }; iexact Hpts
               · iexact Hpool
-            | Never | Slice _ | DynTrait _ _ _ _ _ | Unsupported _ =>
+            | Never | Str | Slice _ | DynTrait _ _ _ _ _ _ _ _ | Unsupported _ =>
               dsimp only [step_fupdN]
               iintro ⟨%hf, _⟩; cases hf
             | PtrMetadata pt =>
@@ -2850,7 +2850,7 @@ mutual
             rw [hres, hrl, htrs, hgp]
             dsimp only
             cases pty with
-            | Int it =>
+            | Int it _ =>
               dsimp only [step_fupdN]
               iintro ⟨⟨%n, ⟨%hv, %hcan⟩, Hpts⟩, Hpool⟩
               subst hv; imodintro; iexists (.int n)
@@ -2882,7 +2882,7 @@ mutual
               unfold evalOwnPlacePoly; rw [hres, hrl, htrs, hgp]; dsimp only
               isplitr [Hpool]; · iexists b; isplitr; · { ipureintro; rfl }; iexact Hpts
               · iexact Hpool
-            | FnDef =>
+            | FnDef _ =>
               dsimp only [step_fupdN]
               iintro ⟨⟨%hv, Hpts⟩, Hpool⟩
               subst hv; imodintro; iexists .fnDef
@@ -2890,7 +2890,7 @@ mutual
               unfold evalOwnPlacePoly; rw [hres, hrl, htrs, hgp]; dsimp only
               isplitr [Hpool]; · isplitr; · { ipureintro; rfl }; iexact Hpts
               · iexact Hpool
-            | FnPtr =>
+            | FnPtr _ _ _ _ =>
               dsimp only [step_fupdN]
               iintro ⟨⟨%ptr, %hv, Hpts⟩, Hpool⟩
               subst hv; imodintro; iexists (.fnPtr ptr)
@@ -2898,7 +2898,7 @@ mutual
               unfold evalOwnPlacePoly; rw [hres, hrl, htrs, hgp]; dsimp only
               isplitr [Hpool]; · iexists ptr; isplitr; · { ipureintro; rfl }; iexact Hpts
               · iexact Hpool
-            | RawPtr _ | DynMetadata _ | VTablePtr _ =>
+            | RawPtr _ _ | DynMetadata _ | VTablePtr _ =>
               dsimp only [step_fupdN]
               iintro ⟨⟨%ptr, %hv, Hpts⟩, Hpool⟩
               subst hv; imodintro; iexists (.rawPtr ptr)
@@ -2906,7 +2906,7 @@ mutual
               unfold evalOwnPlacePoly; rw [hres, hrl, htrs, hgp]; dsimp only
               isplitr [Hpool]; · iexists ptr; isplitr; · { ipureintro; rfl }; iexact Hpts
               · iexact Hpool
-            | Never | Slice _ | DynTrait _ _ _ _ _ | Unsupported _ =>
+            | Never | Str | Slice _ | DynTrait _ _ _ _ _ _ _ _ | Unsupported _ =>
               dsimp only [step_fupdN]
               iintro ⟨%hf, _⟩; cases hf
             | PtrMetadata pt =>

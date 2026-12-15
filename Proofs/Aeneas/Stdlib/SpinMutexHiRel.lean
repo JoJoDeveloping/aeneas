@@ -1204,6 +1204,286 @@ theorem ucFieldOwnPlace_pcellAuth_agree (wrapped : Bool) (pc : ProgCtx T) (wrapT
     iframe Hraw Hauth Hpark
   · iexact Hfrag
 
+/-- 2-state physical swap invariant for a non-atomic data `&UnsafeCell<T>` on `(id, off, len)`:
+    stores full `live_slice_pts id off (.own 1) bs` (both `alloc_slice_pts` and `alloc_alive`)
+    in the idle branch so checkout at any fraction `q : Qp` yields full `live_place_pts (.own 1)`. -/
+def P_pcellLive (T : Type) [Target T] {GF : BundledGFunctors} [BasicMemGS T GF] [LLBCBaseGS GF]
+    (id : AllocId) (off : Offset) (len : Nat) (cid : CellId) (γ_sh : GName) : IProp GF :=
+  iprop(
+    (∃ bs : List ByteVal, ⌜bs.length = len⌝ ∗
+      live_slice_pts (T := T) id off (.own 1) bs ∗
+      pcellAuth cid (some bs) ∗
+      (∃ q_idle, pcellPark cid 1 q_idle)) ∨
+    (∃ q_p : Qp,
+      pcellAuth cid none ∗
+      pcellFrag cid none ∗
+      CancelableInvariant.own γ_sh q_p ∗
+      pcellPark cid (1 : Qp).half q_p)
+  )
+
+/-- Cancelable invariant wrapping `P_pcellLive` at namespace `pcellN .@ cid`. -/
+def pcellLiveInv (T : Type) [Target T] {GF : BundledGFunctors}
+    [InvGS_gen hlc GF] [BasicMemGS T GF] [LLBCBaseGS GF]
+    (id : AllocId) (off : Offset) (len : Nat) (cid : CellId) (γ_sh : GName) : IProp GF :=
+  CancelableInvariant.cinv (pcellN .@ cid) γ_sh (P_pcellLive T id off len cid γ_sh)
+
+omit [InvGS_gen hlc GF] in
+instance instTimelessP_pcellLive (id : AllocId) (off : Offset) (len : Nat) (cid : CellId) (γ_sh : GName) :
+    Timeless (PROP := IProp GF) (P_pcellLive T id off len cid γ_sh) := by
+  unfold P_pcellLive; infer_instance
+
+instance instPersistentPcellLiveInv (id : AllocId) (off : Offset) (len : Nat) (cid : CellId) (γ_sh : GName) :
+    Persistent (PROP := IProp GF) (pcellLiveInv (hlc := hlc) T id off len cid γ_sh) := by
+  unfold pcellLiveInv; infer_instance
+
+/-- Share an owned `live_slice_pts` into `pcellLiveInv T id off len cid γ_sh` at any mask `E`. -/
+theorem pcellLive_share {E : CoPset} {id : AllocId} {off : Offset} {len : Nat} {cid : CellId}
+    {bs : List ByteVal} :
+    ⊢@{IProp GF} live_slice_pts (T := T) id off (.own 1) bs -∗
+      ⌜bs.length = len⌝ -∗
+      pcellAuth cid (some bs) -∗
+      (∃ q_idle, pcellPark cid 1 q_idle) ={E}=∗
+      ∃ γ_sh, pcellLiveInv (hlc := hlc) T id off len cid γ_sh ∗ CancelableInvariant.own γ_sh 1 := by
+  iintro Hsl %hlen Hauth ⟨%q_idle, Hpark⟩
+  imod CancelableInvariant.alloc_strong (fun _ => True) PredInfinite.true E (pcellN .@ cid)
+    with ⟨%γ_sh, _, Hown, Halloc⟩
+  imod Halloc $$ %(P_pcellLive T id off len cid γ_sh) [Hsl Hauth Hpark] with Hcinv
+  · inext; unfold P_pcellLive; ileft; iexists bs; iframe Hsl Hauth
+    isplitr; · ipureintro; exact hlen
+    iexists q_idle; iexact Hpark
+  imodintro; iexists γ_sh; unfold pcellLiveInv; iframe Hcinv Hown
+
+/-- Unshare `pcellLiveInv` in 0 steps at `↑(pcellN .@ cid) ⊆ E` using `CancelableInvariant.own γ_sh 1`. -/
+theorem pcellLive_unshare_at {E : CoPset} {id : AllocId} {off : Offset} {len : Nat}
+    {cid : CellId} {γ_sh : GName} (hsub : ↑(pcellN .@ cid) ⊆ E) :
+    ⊢@{IProp GF} pcellLiveInv (hlc := hlc) T id off len cid γ_sh -∗
+      CancelableInvariant.own γ_sh 1 ={E}=∗
+      ∃ bs : List ByteVal, ⌜bs.length = len⌝ ∗
+        live_slice_pts (T := T) id off (.own 1) bs ∗
+        pcellAuth cid (some bs) ∗
+        (∃ q_idle, pcellPark cid 1 q_idle) := by
+  unfold pcellLiveInv
+  iintro #Hcinv Hown1
+  imod CancelableInvariant.acc_strong E (pcellN .@ cid) γ_sh 1 (P_pcellLive T id off len cid γ_sh) hsub
+    $$ Hcinv Hown1 with ⟨HP, Hown1, Hclose⟩
+  iunfold P_pcellLive at HP
+  icases HP with (>⟨%bs, %hlen, Hsl, Hauth, ⟨%q_idle, Hpark⟩⟩ | >⟨%q_p, -, -, Hown_p, -⟩)
+  · imod Hclose $$ %(E \ ↑(pcellN .@ cid)) [Hown1] with -
+    · iright; iexact Hown1
+    rw [LawfulSet.subset_union_diff hsub]
+    imodintro; iexists bs; iframe Hsl Hauth
+    isplitr; · ipureintro; exact hlen
+    iexists q_idle; iexact Hpark
+  · iexfalso; iapply CancelableInvariant.own_one_l $$ Hown1 Hown_p
+
+/-- 0-step physical checkout from `pcellLiveInv` at any fraction `q : Qp`, handing out
+    `live_slice_pts id off (.own 1) bs ∗ pcellCheckedOut cid γ_sh q`. -/
+theorem pcellLive_checkout {E : CoPset} {id : AllocId} {off : Offset} {len : Nat}
+    {cid : CellId} {γ_sh : GName} {q : Qp} {bs : List ByteVal}
+    (hsub : ↑(pcellN .@ cid) ⊆ E) :
+    ⊢@{IProp GF} pcellLiveInv (hlc := hlc) T id off len cid γ_sh -∗
+      CancelableInvariant.own γ_sh q -∗
+      pcellFrag cid (some bs) ={E}=∗
+      ⌜bs.length = len⌝ ∗
+        live_slice_pts (T := T) id off (.own 1) bs ∗
+        pcellCheckedOut cid γ_sh q := by
+  unfold pcellLiveInv
+  iintro #Hcinv Hown Hfrag
+  icases (CancelableInvariant.instFractionalOwn (GF := GF) γ_sh).fractional q.half q.half |>.mp
+    $$ [Hown] with ⟨Hown_inv, Hown_keep⟩
+  · rw [Qp.half_add_half]; iexact Hown
+  imod CancelableInvariant.acc hsub $$ Hcinv Hown_inv with ⟨HP, Hown_inv, Hclose⟩
+  iunfold P_pcellLive at HP
+  icases HP with (>⟨%bs₀, %hlen, Hsl, Hauth, ⟨%q_idle, Hpark⟩⟩ | >⟨%q_p, Hauth_none, -, -, -⟩)
+  · icases pcellAuth_frag_agree $$ Hauth Hfrag with %heq
+    injection heq with heq_bs; subst heq_bs
+    imod pcellAuth_frag_update none $$ Hauth Hfrag with ⟨Hauth', Hfrag'⟩
+    imod pcellPark_update (q_new := q.half) $$ Hpark with ⟨Hpark_inv, Hpark_keep⟩
+    imod Hclose $$ [Hauth' Hfrag' Hown_inv Hpark_inv] with -
+    · inext; unfold P_pcellLive; iright; iexists q.half
+      iframe Hauth' Hfrag' Hown_inv Hpark_inv
+    imodintro
+    isplitr; · ipureintro; exact hlen
+    isplitl [Hsl]; · iexact Hsl
+    unfold pcellCheckedOut; iframe Hpark_keep Hown_keep
+  · iexfalso; icases pcellAuth_frag_agree $$ Hauth_none Hfrag with %hbad; cases hbad
+
+/-- 0-step physical checkin back into `pcellLiveInv` at any fraction `q : Qp`. -/
+theorem pcellLive_checkin {E : CoPset} {id : AllocId} {off : Offset} {len : Nat}
+    {cid : CellId} {γ_sh : GName} {q : Qp} {bs' : List ByteVal}
+    (hsub : ↑(pcellN .@ cid) ⊆ E) :
+    ⊢@{IProp GF} pcellLiveInv (hlc := hlc) T id off len cid γ_sh -∗
+      ⌜bs'.length = len⌝ -∗
+      live_slice_pts (T := T) id off (.own 1) bs' -∗
+      pcellCheckedOut cid γ_sh q ={E}=∗
+      pcellFrag cid (some bs') ∗ CancelableInvariant.own γ_sh q := by
+  unfold pcellLiveInv pcellCheckedOut
+  iintro #Hcinv %hlen Hsl ⟨Hpark_keep, Hown_keep⟩
+  imod CancelableInvariant.acc hsub $$ Hcinv Hown_keep with ⟨HP, Hown_keep, Hclose⟩
+  iunfold P_pcellLive at HP
+  icases HP with (>⟨%bs₀, -, -, -, ⟨%q_idle, Hpark_bad⟩⟩ | >⟨%q_p, Hauth_none, Hfrag_none, Hown_inv, Hpark_inv⟩)
+  · iexfalso; iapply pcellPark_one_l $$ Hpark_bad Hpark_keep
+  · icases pcellPark_agree $$ Hpark_inv Hpark_keep with %hq_eq; subst hq_eq
+    ihave Hpark_full : pcellPark (GF := GF) cid 1 q.half $$ [Hpark_inv Hpark_keep]
+    · have hcomb := pcellPark_combine (GF := GF) (cid := cid)
+        (q_f1 := (1 : Qp).half) (q_f2 := (1 : Qp).half) (q_p := q.half)
+      rw [Qp.half_add_half] at hcomb; iapply hcomb; iframe
+    imod pcellAuth_frag_update (some bs') $$ Hauth_none Hfrag_none with ⟨Hauth', Hfrag'⟩
+    imod Hclose $$ [Hsl Hauth' Hpark_full] with -
+    · inext; unfold P_pcellLive; ileft; iexists bs'; iframe Hsl Hauth'
+      isplitr; · ipureintro; exact hlen
+      iexists q.half; iexact Hpark_full
+    imodintro; iframe Hfrag'
+    have hcombine := (CancelableInvariant.instFractionalOwn (GF := GF) γ_sh).fractional q.half q.half |>.mpr
+    rw [Qp.half_add_half] at hcombine
+    iapply hcombine; iframe Hown_inv Hown_keep
+
+/-- Layer-3 `shrPlace` for a non-atomic data `UnsafeCell` field (direct or 1-field wrapped),
+    wrapping full `live_slice_pts (.own 1)` inside `pcellLiveInv`. -/
+def ucLiveFieldShrPlace (wrapped : Bool) (_pc : ProgCtx T) (wrapTy innerTy : Ty) (sz : Size)
+    (q : Qp) (p : MrPlace) (u : LLBCVal) : IProp GF :=
+  match unwrapUcShr? wrapped u with
+  | some (cid, γ_sh) =>
+    let core : IProp GF :=
+      iprop(∃ id off,
+        place_meta T (if wrapped then placeOffset p Size.ZERO else p) innerTy id off ∗
+        pcellLiveInv (hlc := hlc) T id off sz.bytesNat cid γ_sh ∗
+        CancelableInvariant.own γ_sh q)
+    if wrapped then iprop(∃ id₀ off₀, place_meta T p wrapTy id₀ off₀ ∗ core) else core
+  | none => iprop(⌜False⌝)
+
+private theorem ucLiveField_core_split_timeless (_pc : ProgCtx T) (innerTy : Ty) (sz : Size)
+    (p : MrPlace) (cid : CellId) (γ_sh : GName) :
+    ∃ (Spine : IProp GF) (Core : Qp → IProp GF),
+      Persistent (PROP := IProp GF) Spine ∧ Fractional (PROP := IProp GF) Core ∧
+      (∀ q, Timeless (PROP := IProp GF) (Core q)) ∧
+      (∀ q,
+        iprop(∃ id off,
+          place_meta T p innerTy id off ∗
+          pcellLiveInv (hlc := hlc) T id off sz.bytesNat cid γ_sh ∗
+          CancelableInvariant.own γ_sh q) ⊣⊢@{IProp GF} Spine ∗ Core q) := by
+  let Spine : IProp GF := iprop(∃ id off,
+    place_meta T p innerTy id off ∗ pcellLiveInv (hlc := hlc) T id off sz.bytesNat cid γ_sh)
+  let Core : Qp → IProp GF := fun q => CancelableInvariant.own γ_sh q
+  refine ⟨Spine, Core, inferInstance, CancelableInvariant.instFractionalOwn γ_sh,
+    fun _ => inferInstance, fun q => ?_⟩
+  isplit
+  · iintro ⟨%id, %off, #Hm, #Hinv, Ho⟩
+    isplitr [Ho]
+    · iexists id, off; iframe Hm Hinv
+    · iexact Ho
+  · iintro ⟨⟨%id, %off, #Hm, #Hinv⟩, Ho⟩
+    iexists id, off; iframe Hm Hinv Ho
+
+theorem ucLiveFieldShrPlace_split_timeless (wrapped : Bool) (pc : ProgCtx T) (wrapTy innerTy : Ty)
+    (sz : Size) (p : MrPlace) (u : LLBCVal) :
+    ∃ (Spine : IProp GF) (Core : Qp → IProp GF),
+      Persistent (PROP := IProp GF) Spine ∧ Fractional (PROP := IProp GF) Core ∧
+      (∀ q, Timeless (PROP := IProp GF) (Core q)) ∧
+      (∀ q, ucLiveFieldShrPlace wrapped pc wrapTy innerTy sz q p u ⊣⊢@{IProp GF} Spine ∗ Core q) := by
+  unfold ucLiveFieldShrPlace
+  cases unwrapUcShr? wrapped u with
+  | none =>
+    refine ⟨iprop(⌜False⌝), fun _ => iprop(emp), inferInstance, inferInstance,
+      fun _ => inferInstance, fun _ => BI.sep_emp.symm⟩
+  | some p' =>
+    rcases p' with ⟨cid, γ_sh⟩
+    obtain ⟨S, C, hP, hF, hT, hEq⟩ :=
+      ucLiveField_core_split_timeless (T := T) (GF := GF) pc innerTy sz
+        (if wrapped then placeOffset p Size.ZERO else p) cid γ_sh
+    cases wrapped
+    · simp only [Bool.false_eq_true, ↓reduceIte] at hEq ⊢; exact ⟨S, C, hP, hF, hT, hEq⟩
+    · simp only [↓reduceIte] at hEq ⊢
+      refine ⟨iprop((∃ id₀ off₀, place_meta T p wrapTy id₀ off₀) ∗ S), C, inferInstance, hF, hT, fun q => ?_⟩
+      isplit
+      · iintro ⟨%id₀, %off₀, #Hm₀, Hc⟩
+        icases (hEq q).mp $$ Hc with ⟨#HS, HC⟩
+        isplitr [HC]
+        · isplitr; · { iexists id₀, off₀; iexact Hm₀ }; iexact HS
+        · iexact HC
+      · iintro ⟨⟨⟨%id₀, %off₀, #Hm₀⟩, #HS⟩, HC⟩
+        iexists id₀, off₀; isplitr; · iexact Hm₀
+        iapply (hEq q).mpr; iframe HS HC
+
+theorem ucLiveFieldShrPlace_fractional (wrapped : Bool) (pc : ProgCtx T) (wrapTy innerTy : Ty)
+    (sz : Size) (p : MrPlace) (u : LLBCVal) :
+    Fractional (PROP := IProp GF) (fun q => ucLiveFieldShrPlace wrapped pc wrapTy innerTy sz q p u) := by
+  obtain ⟨S, C, _, hF, _, hEq⟩ := ucLiveFieldShrPlace_split_timeless (GF := GF) wrapped pc wrapTy innerTy sz p u
+  exact fractional_of_split_timeless _ S C inferInstance hF hEq
+
+theorem ucLiveField_share (wrapped : Bool) (pc : ProgCtx T) (wrapTy innerTy : Ty)
+    (sz : Size) (al : Align)
+    (hw1 : wrapTy.layout? T = some (.Sized sz al))
+    (hw2 : innerTy.layout? T = some (.Sized sz al))
+    (p : MrPlace) (cid : CellId) (bs : List ByteVal) (E : CoPset) :
+    ucFieldOwnPlace wrapped pc wrapTy innerTy sz p (wrapUcOwn wrapped cid bs) ⊢@{IProp GF}
+      |={E}=> ∃ γ_sh : GName,
+        ucLiveFieldShrPlace wrapped pc wrapTy innerTy sz 1 p (wrapUcShr wrapped cid γ_sh) := by
+  iintro Hown
+  icases (ucFieldOwnPlace_iff_raw wrapped pc wrapTy innerTy sz al hw1 hw2 p cid bs).mp $$ Hown with
+    ⟨%hlen, Hraw, Hauth, Hpark⟩
+  icases (live_place_pts_raw_iff_slice_local pc.env p (.own 1) bs wrapTy sz al hw1).mp $$ Hraw with
+    ⟨%id, %off, #hm_wrap, _, Hlive⟩
+  have hm_in_pf : place_meta T p wrapTy id off ⊢@{IProp GF}
+      place_meta T (if wrapped then placeOffset p Size.ZERO else p) innerTy id off := by
+    iintro #Hm
+    cases wrapped
+    · simp only [Bool.false_eq_true, ↓reduceIte]
+      iapply (place_meta_cast_layout p wrapTy innerTy id off sz al hw1 hw2).mp; iexact Hm
+    · simp only [↓reduceIte]
+      iapply (place_meta_placeOffset_zero p innerTy id off).mpr
+      iapply (place_meta_cast_layout p wrapTy innerTy id off sz al hw1 hw2).mp; iexact Hm
+  ihave #hm_in := hm_in_pf $$ hm_wrap
+  have hlen_pf : ⊢@{IProp GF} ⌜bs.length = sz.bytesNat⌝ := BI.pure_intro hlen
+  ihave Hlen := hlen_pf
+  imod (pcellLive_share (T := T) (GF := GF) (hlc := hlc) (E := E) (id := id) (off := off)
+      (len := sz.bytesNat) (cid := cid) (bs := bs)) $$ Hlive Hlen Hauth Hpark with ⟨%γ_sh, #Hinv, Hcinv_own⟩
+  imodintro; iexists γ_sh
+  unfold ucLiveFieldShrPlace; rw [unwrapUcShr?_wrapUcShr]
+  cases wrapped
+  · simp only [Bool.false_eq_true, ↓reduceIte]; iexists id, off; iframe hm_in Hinv Hcinv_own
+  · simp only [↓reduceIte]; iexists id, off; isplitr; · iexact hm_wrap
+    iexists id, off; iframe hm_in Hinv Hcinv_own
+
+theorem ucLiveField_unshare (wrapped : Bool) (pc : ProgCtx T) (wrapTy innerTy : Ty)
+    (sz : Size) (al : Align)
+    (hw1 : wrapTy.layout? T = some (.Sized sz al))
+    (hw2 : innerTy.layout? T = some (.Sized sz al))
+    (p : MrPlace) (cid : CellId) (γ_sh : GName) (E : CoPset)
+    (hsub : ↑(pcellN .@ cid) ⊆ E) :
+    ucLiveFieldShrPlace wrapped pc wrapTy innerTy sz 1 p (wrapUcShr wrapped cid γ_sh) ⊢@{IProp GF}
+      |={E}=> ∃ bs : List ByteVal,
+        ucFieldOwnPlace wrapped pc wrapTy innerTy sz p (wrapUcOwn wrapped cid bs) := by
+  iintro Hshr
+  have hcore : ucLiveFieldShrPlace wrapped pc wrapTy innerTy sz 1 p (wrapUcShr wrapped cid γ_sh) ⊢@{IProp GF}
+      ∃ id off,
+        place_meta T (if wrapped then placeOffset p Size.ZERO else p) innerTy id off ∗
+        pcellLiveInv (hlc := hlc) T id off sz.bytesNat cid γ_sh ∗ CancelableInvariant.own γ_sh 1 := by
+    unfold ucLiveFieldShrPlace; rw [unwrapUcShr?_wrapUcShr]
+    cases wrapped
+    · simp only [Bool.false_eq_true, ↓reduceIte]; exact .rfl
+    · simp only [↓reduceIte]; iintro ⟨%id₀, %off₀, _, Hc⟩; iexact Hc
+  icases hcore $$ Hshr with ⟨%id, %off, #Hm, #Hinv, Hown⟩
+  imod (pcellLive_unshare_at (T := T) (GF := GF) (hlc := hlc) (E := E) (id := id) (off := off)
+      (len := Size.bytesNat sz) (cid := cid) (γ_sh := γ_sh) hsub) $$ Hinv Hown with ⟨%bs, %hlen, Hlive, Hauth, Hpark⟩
+  imodintro; iexists bs
+  iapply (ucFieldOwnPlace_iff_raw wrapped pc wrapTy innerTy sz al hw1 hw2 p cid bs).mpr
+  isplitr; · ipureintro; exact hlen
+  isplitr [Hauth Hpark]
+  · have hm_wrap_pf : place_meta T (if wrapped then placeOffset p Size.ZERO else p) innerTy id off ⊢@{IProp GF}
+        place_meta T p wrapTy id off := by
+      iintro #Hm
+      iapply (place_meta_cast_layout p innerTy wrapTy id off sz al hw2 hw1).mp
+      cases wrapped
+      · simp only [Bool.false_eq_true, ↓reduceIte] at *; iexact Hm
+      · simp only [↓reduceIte] at *; iapply (place_meta_placeOffset_zero p innerTy id off).mp; iexact Hm
+    ihave #hm_wrap := hm_wrap_pf $$ Hm
+    iapply (live_place_pts_raw_iff_slice_local pc.env p (.own 1) bs wrapTy sz al hw1).mpr
+    iexists id, off; isplitr; · iexact hm_wrap
+    isplitr; · ipureintro; exact hlen
+    iexact Hlive
+  · iframe Hauth Hpark
+
 /-- Shared padding-gap slices predicate: `Fractional` in `q` and `Timeless`. -/
 def gapListShrPts (id : AllocId) (off : Offset) (dq : DFrac) (gs : List (Offset × Size)) : IProp GF :=
   iprop([∗list] g ∈ gs,
@@ -1273,7 +1553,7 @@ def spinMutexSemShrPlace (cfg : SpinMutexLayoutCfg T pc H_T) (_γt : LLBCThreadI
     iprop(∃ id off, place_meta T p cfg.rty.ty id off ∗
       ucFieldShrPlace cfg.lkWrapped pc cfg.lkTy cfg.lkInnerTy cfg.lkSz q
         (placeOffset p cfg.off_lk) (wrapUcShr cfg.lkWrapped cid_lk γ_sh_lk) ∗
-      ucFieldShrPlace cfg.dtWrapped pc cfg.dtTy cfg.dtInnerTy cfg.dtSz q
+      ucLiveFieldShrPlace cfg.dtWrapped pc cfg.dtTy cfg.dtInnerTy cfg.dtSz q
         (placeOffset p cfg.off_dt) (wrapUcShr cfg.dtWrapped cid_dt γ_sh_dt) ∗
       gapListShrPts (T := T) id off (.own q)
         (tuplePaddingGaps T cfg.head [(cfg.off_lk, cfg.lkTy), (cfg.off_dt, cfg.dtTy)]))
@@ -1307,7 +1587,7 @@ theorem spinMutexSemShrPlace_split_timeless (cfg : SpinMutexLayoutCfg T pc H_T)
     obtain ⟨Slk, Clk, hPlk, hFlk, hTlk, hEqlk⟩ := ucFieldShrPlace_split_timeless (T := T) (GF := GF)
       cfg.lkWrapped pc cfg.lkTy cfg.lkInnerTy cfg.lkSz (placeOffset p cfg.off_lk)
       (wrapUcShr cfg.lkWrapped cid_lk γ_sh_lk)
-    obtain ⟨Sdt, Cdt, hPdt, hFdt, hTdt, hEqdt⟩ := ucFieldShrPlace_split_timeless (T := T) (GF := GF)
+    obtain ⟨Sdt, Cdt, hPdt, hFdt, hTdt, hEqdt⟩ := ucLiveFieldShrPlace_split_timeless (T := T) (GF := GF)
       cfg.dtWrapped pc cfg.dtTy cfg.dtInnerTy cfg.dtSz (placeOffset p cfg.off_dt)
       (wrapUcShr cfg.dtWrapped cid_dt γ_sh_dt)
     let gaps := tuplePaddingGaps T cfg.head [(cfg.off_lk, cfg.lkTy), (cfg.off_dt, cfg.dtTy)]
@@ -1378,7 +1658,7 @@ theorem spinMutexSemShrPlace_mk (cfg : SpinMutexLayoutCfg T pc H_T) (γt : LLBCT
       iprop(∃ id off, place_meta T p cfg.rty.ty id off ∗
         ucFieldShrPlace cfg.lkWrapped pc cfg.lkTy cfg.lkInnerTy cfg.lkSz q
           (placeOffset p cfg.off_lk) (wrapUcShr cfg.lkWrapped cid_lk γ_sh_lk) ∗
-        ucFieldShrPlace cfg.dtWrapped pc cfg.dtTy cfg.dtInnerTy cfg.dtSz q
+        ucLiveFieldShrPlace cfg.dtWrapped pc cfg.dtTy cfg.dtInnerTy cfg.dtSz q
           (placeOffset p cfg.off_dt) (wrapUcShr cfg.dtWrapped cid_dt γ_sh_dt) ∗
         gapListShrPts (T := T) id off (.own q)
           (tuplePaddingGaps T cfg.head [(cfg.off_lk, cfg.lkTy), (cfg.off_dt, cfg.dtTy)])) := by
@@ -1430,7 +1710,7 @@ theorem spinMutexSem_share (cfg : SpinMutexLayoutCfg T pc H_T) (γt : LLBCThread
     imod ucField_share cfg.lkWrapped pc cfg.lkTy cfg.lkInnerTy cfg.lkSz cfg.lkAl
         cfg.hlk_lay cfg.hlk_inner_lay (placeOffset p cfg.off_lk) cid_lk bs_lk E $$ Hlk with
       ⟨%γ_sh_lk, Hlk_sh⟩
-    imod ucField_share cfg.dtWrapped pc cfg.dtTy cfg.dtInnerTy cfg.dtSz cfg.dtAl
+    imod ucLiveField_share cfg.dtWrapped pc cfg.dtTy cfg.dtInnerTy cfg.dtSz cfg.dtAl
         cfg.hdt_lay cfg.hdt_inner_lay (placeOffset p cfg.off_dt) cid_dt bs_dt E $$ Hdt with
       ⟨%γ_sh_dt, Hdt_sh⟩
     imodintro
@@ -1468,7 +1748,7 @@ theorem spinMutexSem_unshare (cfg : SpinMutexLayoutCfg T pc H_T) (γt : LLBCThre
     imod ucField_unshare cfg.lkWrapped pc cfg.lkTy cfg.lkInnerTy cfg.lkSz cfg.lkAl
         cfg.hlk_lay cfg.hlk_inner_lay (placeOffset p cfg.off_lk) cid_lk γ_sh_lk E hsub1 $$ Hlk_sh with
       ⟨%bs_lk, Hlk⟩
-    imod ucField_unshare cfg.dtWrapped pc cfg.dtTy cfg.dtInnerTy cfg.dtSz cfg.dtAl
+    imod ucLiveField_unshare cfg.dtWrapped pc cfg.dtTy cfg.dtInnerTy cfg.dtSz cfg.dtAl
         cfg.hdt_lay cfg.hdt_inner_lay (placeOffset p cfg.off_dt) cid_dt γ_sh_dt E hsub2 $$ Hdt_sh with
       ⟨%bs_dt, Hdt⟩
     imodintro

@@ -1460,15 +1460,15 @@ def polyTyHeadFilter (ty : MiniRust.LLBC.Ty) (d : PolyTyDef) : Bool :=
   | .Adt ref, .Adt did _ _ _ => ref.id == did
   | .Adt _, .Box .. | .Adt _, .Pattern .. | .Adt _, .DynMetadata _ | .Adt _, .Slice _ => true
   | .Adt _, _ => false
-  | .Scalar (.Integer _), .Int _ => true
+  | .Scalar (.Integer _), .Int _ _ => true
   | .Scalar (.Integer _), _ => false
   | .Scalar .Bool, .Bool => true
   | .Scalar .Bool, _ => false
   | .TypeVar v, .TypeVar d0 i0 => v.depth == d0 && v.id == i0
   | .TypeVar _, _ => false
-  | .Ref _ _ _, .Ref _ _ | .Ref _ _ _, .VTablePtr _ => true
-  | .Ref _ _ _, _ => false
-  | .RawPtr _ _, .RawPtr _ | .RawPtr _ _, .VTablePtr _ => true
+  | .Ref _ _, .Ref _ _ | .Ref _ _, .VTablePtr _ => true
+  | .Ref _ _, _ => false
+  | .RawPtr _ _, .RawPtr _ _ | .RawPtr _ _, .VTablePtr _ => true
   | .RawPtr _ _, _ => false
   | _, _ => true
 
@@ -1490,7 +1490,7 @@ theorem polyTyHeadFilter_of_tyLowers {krate : MiniRust.LLBC.Crate} {bundle : Pol
   | TypeVar v =>
     cases d <;> simp [polyTyHeadFilter] at hlow ⊢
     exact hlow
-  | Ref _ _ _ =>
+  | Ref _ _ =>
     cases d <;> simp [polyTyHeadFilter] at hlow ⊢
   | RawPtr _ _ =>
     cases d <;> simp [polyTyHeadFilter] at hlow ⊢

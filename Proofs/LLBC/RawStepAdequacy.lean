@@ -910,19 +910,6 @@ def parseAndMonomorphizeLlbc? (T : Type) [Target T] (rawJson : String)
     MiniRust.LLBC.monomorphizeLlbc? T krate clientOracle targetTriple? allowHarnessIntrinsics
   return (krate, effectiveBundle, prog)
 
-private theorem withFreshClosures_idem (bundle : PolyBundle) :
-    bundle.withFreshClosures.withFreshClosures = bundle.withFreshClosures := by
-  simp [PolyBundle.withFreshClosures]
-
-private theorem completeBundleOracle?_withFreshClosures (T : Type) [Target T]
-    (bundle : PolyBundle) (clientOracle : LayoutOracle) (fuel : Nat)
-    (skipInitialVerify bestEffort : Bool) :
-    completeBundleOracle? T bundle.withFreshClosures clientOracle fuel skipInitialVerify bestEffort =
-      completeBundleOracle? T bundle clientOracle fuel skipInitialVerify bestEffort := by
-  conv => lhs; unfold completeBundleOracle?
-  conv => rhs; unfold completeBundleOracle?
-  rw [withFreshClosures_idem]
-
 /-- `monomorphize3Tier?` returns an `effectiveBundle` produced by `completeBundleOracle?`
     that passes `verifyFixedOracle` and whose `monomorphize?` produces `prog`. -/
 theorem monomorphize3Tier?_to_monomorphize? (T : Type) [Target T]
@@ -933,8 +920,6 @@ theorem monomorphize3Tier?_to_monomorphize? (T : Type) [Target T]
     verifyFixedOracle T effectiveBundle = .ok () ∧
     monomorphize? T effectiveBundle fuel = .ok prog := by
   unfold monomorphize3Tier? at h
-  dsimp only at h
-  rw [completeBundleOracle?_withFreshClosures] at h
   cases hcomp : completeBundleOracle? T bundle clientOracle fuel with
   | error e =>
     rw [hcomp] at h; cases h

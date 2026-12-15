@@ -324,7 +324,7 @@ mutual
           | ok pty =>
             dsimp only
             cases pty with
-          | Int it =>
+          | Int it _ =>
             constructor; intro q₁ q₂; isplit
             · iintro ⟨%n, %hp, Hpts⟩
               ihave ⟨H1, H2⟩ := (live_place_pts_split_iff pc.env p q₁ q₂ (.Int n) rty.ty).mp $$ Hpts
@@ -387,7 +387,7 @@ mutual
               iexists b₁; isplitr; · { ipureintro; exact hp1 }
               iapply (live_place_pts_split_iff pc.env p q₁ q₂ (.Union [[b₁]]) rty.ty).mpr
               iframe H1 H2
-          | FnDef =>
+          | FnDef _ =>
             constructor; intro q₁ q₂; isplit
             · iintro ⟨%hp, Hpts⟩
               ihave ⟨H1, H2⟩ := (live_place_pts_split_iff pc.env p q₁ q₂ (.Tuple []) rty.ty).mp $$ Hpts
@@ -398,7 +398,7 @@ mutual
               isplitr; · { ipureintro; exact hp1 }
               iapply (live_place_pts_split_iff pc.env p q₁ q₂ (.Tuple []) rty.ty).mpr
               iframe H1 H2
-          | FnPtr =>
+          | FnPtr _ _ _ _ =>
             constructor; intro q₁ q₂; isplit
             · iintro ⟨%ptr, %hp, Hpts⟩
               ihave ⟨H1, H2⟩ := (live_place_pts_split_iff pc.env p q₁ q₂
@@ -415,7 +415,7 @@ mutual
               iapply (live_place_pts_split_iff pc.env p q₁ q₂
                 (.Ptr (ptr₁.widen none)) rty.ty).mpr
               iframe H1 H2
-          | RawPtr _ | DynMetadata _ | VTablePtr _ =>
+          | RawPtr _ _ | DynMetadata _ | VTablePtr _ =>
             constructor; intro q₁ q₂; isplit
             · iintro ⟨%ptr, %hp, Hpts⟩
               ihave ⟨H1, H2⟩ := (live_place_pts_split_iff pc.env p q₁ q₂
@@ -431,7 +431,7 @@ mutual
               iexists ptr₁; isplitr; · { ipureintro; exact hp1 }
               iapply (live_place_pts_split_iff pc.env p q₁ q₂ (.Ptr ptr₁) rty.ty).mpr
               iframe H1 H2
-          | Never | Slice _ | DynTrait _ _ _ _ | Unsupported _ =>
+          | Never | Slice _ | Str | DynTrait _ _ _ _ _ _ _ _ | Unsupported _ =>
             exact fractional_false
           | PtrMetadata _ =>
             exact fractional_persistent_sep_live_place_pts_exists p rty.ty

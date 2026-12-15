@@ -3,19 +3,18 @@ import MiniRustSpec.Mem.Pointer
 namespace MiniRust
 
 open Specr
-open Lean (Json ToJson FromJson toJson fromJson?)
 
 /-- Integer type descriptor (`spec/lang/types.md`). -/
 structure IntType where
   signed : Signedness
   size : Size
-  deriving Repr, BEq, DecidableEq, Ord, Hashable, FromJson, ToJson
+  deriving Repr, BEq, DecidableEq, Ord, Hashable
 
 /-- Pattern restriction for `Type::PatternedPrim`. -/
 inductive PrimPattern where
   | PatternedInt (niches : SpecList (Int × Int))
   | PatternedPtrNonNull
-  deriving Repr, BEq, DecidableEq, Ord, FromJson, ToJson
+  deriving Repr, BEq, DecidableEq, Ord
 
 /-- Decision tree computing the discriminant from encoded enum tag bytes. -/
 inductive Discriminator where
@@ -23,7 +22,7 @@ inductive Discriminator where
   | Invalid
   | Branch (offset : Offset) (value_type : IntType) (fallback : Discriminator)
       (children : SpecMap (Int × Int) Discriminator)
-  deriving Repr, Ord, FromJson, ToJson
+  deriving Repr, Ord
 
 mutual
   def Discriminator.beq : Discriminator → Discriminator → Bool
@@ -108,7 +107,6 @@ end
 instance : BEq Ty := ⟨Ty.beq⟩
 instance : BEq Variant := ⟨Variant.beq⟩
 
-deriving instance FromJson, ToJson for Ty, Variant
 instance : Inhabited Ty := ⟨.Bool⟩
 
 /-- List of `(offset, ty)` pairs for structs, tuples, and unions. -/
@@ -116,15 +114,14 @@ abbrev Fields := SpecList (Offset × Ty)
 
 namespace IntType
 
-def align (T : Type) [Target T] (self : IntType) : PanicM Align := do
-  let natural ← (Align.fromBytes self.size.bytes).unwrapM "IntType.align: size is not a power of two"
-  return min natural (Target.intMaxAlign T)
-
 /-- Pure, total counterpart to `IntType.align`, returning `none` if `size` is not a power of two. -/
 def align? (T : Type) [Target T] (self : IntType) : Option Align :=
   match Align.fromBytes self.size.bytes with
   | some natural => some (min natural (Target.intMaxAlign T))
   | none => none
+
+def align (T : Type) [Target T] (self : IntType) : PanicM Align :=
+  (self.align? T).unwrapM "IntType.align: size is not a power of two"
 
 def I8 : IntType := ⟨.Signed, Size.fromBytesConst 1⟩
 def I32 : IntType := ⟨.Signed, Size.fromBytesConst 4⟩
@@ -143,13 +140,6 @@ def canRepresent (self : IntType) (i : Int) : Bool :=
 def bringInBounds (self : IntType) (i : Int) : Int :=
   SpecInt.bringInBounds i self.signed self.size
 
-def withOverflow (T : Type) [Target T] (self : IntType) : PanicM Ty := do
-  let fields : Fields := [(Size.ZERO, .Int self), (self.size, .Bool)]
-  let align ← self.align T
-  let alignBytes ← (Size.fromBytes align.bytes).unwrapM "IntType.withOverflow: invalid align bytes"
-  let size := self.size + alignBytes
-  return .Tuple fields ⟨size, align, none⟩ none
-
 /-- Pure, total counterpart to `IntType.withOverflow`, returning `none` if `self` has invalid alignment. -/
 def withOverflow? (T : Type) [Target T] (self : IntType) : Option Ty :=
   let fields : Fields := [(Size.ZERO, .Int self), (self.size, .Bool)]
@@ -162,6 +152,9 @@ def withOverflow? (T : Type) [Target T] (self : IntType) : Option Ty :=
       let size := self.size + alignBytes
       some (.Tuple fields ⟨size, align, none⟩ none)
 
+def withOverflow (T : Type) [Target T] (self : IntType) : PanicM Ty :=
+  (self.withOverflow? T).unwrapM "IntType.withOverflow: invalid align"
+
 end IntType
 
 /-- The zero-sized, one-aligned unit tuple type `()`. -/
@@ -169,42 +162,6 @@ def unitTy : Ty :=
   .Tuple [] ⟨Size.ZERO, Align.ONE, none⟩ none
 
 namespace Ty
-
-/-- Compute the layout strategy of a MiniRust type (`spec/lang/types.md`). -/
-def layout (T : Type) [Target T] : Ty → PanicM LayoutStrategy
-  | .Int int_type => do
-    let align ← int_type.align T
-    return .Sized int_type.size align
-  | .Bool =>
-    return .Sized (Size.fromBytesConst 1) Align.ONE
-  | .Ptr p =>
-    if p.metaKind == .None then
-      return .Sized (Target.ptrSize T) (Target.ptrAlign T)
-    else do
-      let s ← (Target.ptrSize T).mulM 2
-      return .Sized s (Target.ptrAlign T)
-  | .PatternedPrim ty _ => ty.layout T
-  | .Union _ _ size align | .Enum _ _ _ size align =>
-    return .Sized size align
-  | .Tuple _ sized_head_layout none =>
-    let (size, align) := sized_head_layout.headSizeAndAlign
-    return .Sized size align
-  | .Tuple _ sized_head_layout (some tail_ty) => do
-    let tail ← tail_ty.layout T
-    return .Tuple sized_head_layout tail
-  | .Array elem count => do
-    let elemLayout ← elem.layout T
-    let elemSize ← elemLayout.expectSize "WF ensures array element is sized"
-    let elemAlign ← elemLayout.expectAlign "WF ensures array element is sized"
-    let totalSize ← elemSize.mulM count
-    return .Sized totalSize elemAlign
-  | .Slice elem => do
-    let elemLayout ← elem.layout T
-    let elemSize ← elemLayout.expectSize "WF ensures slice element is sized"
-    let elemAlign ← elemLayout.expectAlign "WF ensures slice element is sized"
-    return .Slice elemSize elemAlign
-  | .TraitObject trait_name =>
-    return .TraitObject trait_name
 
 /-- Pure, total (`Option`-returning) counterpart to `Ty.layout`, returning `none` on ill-formed/unsized elements or negative counts. -/
 def layout? (T : Type) [Target T] : Ty → Option LayoutStrategy
@@ -246,6 +203,10 @@ def layout? (T : Type) [Target T] : Ty → Option LayoutStrategy
     | _ => none
   | .TraitObject trait_name =>
     some (.TraitObject trait_name)
+
+/-- Compute the layout strategy of a MiniRust type (`spec/lang/types.md`). -/
+def layout (T : Type) [Target T] (ty : Ty) : PanicM LayoutStrategy :=
+  (ty.layout? T).unwrapM "Ty.layout: invalid layout"
 
 /-- Target-independent metadata kind when `self` is used as a pointee. -/
 def metaKind : Ty → PointerMetaKind

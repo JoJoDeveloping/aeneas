@@ -1,4 +1,5 @@
 import LLBC.Syntax
+import Tools.LlbcRegSyntax
 import Proofs.LLBC.Holes
 import Std.Data.ExtTreeMap
 
@@ -35,7 +36,19 @@ set_option relaxedAutoImplicit false
 
 namespace Aeneas.Sym
 
-open MiniRust.LLBC
+open MiniRust.LLBC (
+  TypeDeclId FunDeclId GlobalDeclId TraitDeclId TraitImplId VariantId FieldId
+  LocalId BbId TypeVarId ConstVarId TraitClauseId AssocTypeId AssocConstId MethodId
+  IntTy UIntTy IntegerTy IntegerValue ScalarTy TargetInfo RefKind BuiltinTy DbVar
+  OverflowMode BinOp BorrowKind BuiltinFunId NullOp DropKind ItemMeta MarkerTraits
+  GlobalReloc RawDiscriminator RawReprOptions RuntimeChecks
+)
+open MiniRust.LLBC.Reg
+
+/-- Erased TCB function pointer and type pattern stored in `SymTy`/`SymVal`, keeping `SymTy`,
+    `SymVal`, and `SymState` 100% `tcb/LLBC/Syntax.lean`-typed (`OwnVal*`/`OwnState*`/`HiRel/*` need zero `Reg`). -/
+abbrev TcbFnPtr := _root_.MiniRust.LLBC.FnPtr
+abbrev TcbTypePattern := _root_.MiniRust.LLBC.TypePattern
 
 /-! ## Section 1: Core Identifiers (`RegionVar`, `SymId`, `AbsId`) -/
 
@@ -143,7 +156,7 @@ def isBody : RegionVar → Bool | .body _ => true | _ => false
     mapping inner bound regions (`v.depth < regDepth`) to `.erased` and unshifting outer bound
     regions by `regDepth`. `'static`, `.Erased`, and non-syntactic region combinators map to
     `.erased` (with `'static` globals tracked separately via `SymState.staticLoans`). -/
-def ofLLBCRegionAt (regDepth : Nat) : MiniRust.LLBC.Region → RegionVar
+def ofLLBCRegionAt (regDepth : Nat) : MiniRust.LLBC.Reg.Region → RegionVar
   | .Var v =>
     if v.isFree then .free v.id
     else if v.depth < regDepth then .erased
@@ -151,8 +164,8 @@ def ofLLBCRegionAt (regDepth : Nat) : MiniRust.LLBC.Region → RegionVar
   | .Body id => .body id
   | .Static | .Erased | .Lub _ | .Llo _ | .Intersection _ _ => .erased
 
-/-- Convert a Charon `MiniRust.LLBC.Region` to `RegionVar` at top-level depth `0`. -/
-def ofLLBCRegion (r : MiniRust.LLBC.Region) : RegionVar := ofLLBCRegionAt 0 r
+/-- Convert a Charon `MiniRust.LLBC.Reg.Region` to `RegionVar` at top-level depth `0`. -/
+def ofLLBCRegion (r : MiniRust.LLBC.Reg.Region) : RegionVar := ofLLBCRegionAt 0 r
 
 @[simp] theorem ofLLBCRegion_static : ofLLBCRegion .Static = .erased := rfl
 @[simp] theorem ofLLBCRegion_erased : ofLLBCRegion .Erased = .erased := rfl
@@ -797,18 +810,311 @@ mutual
   termination_by sizeOf a
 end
 
-instance : DecidableEq MiniRust.LLBC.Region := decEq_of_beq_lawful llbcRegionEqB llbcRegionEqB_sound llbcRegionEqB_refl
-instance : DecidableEq MiniRust.LLBC.GenericArgs := decEq_of_beq_lawful llbcGenericArgsEqB llbcGenericArgsEqB_sound llbcGenericArgsEqB_refl
-instance : DecidableEq MiniRust.LLBC.TypeDeclRef := decEq_of_beq_lawful llbcTypeDeclRefEqB llbcTypeDeclRefEqB_sound llbcTypeDeclRefEqB_refl
-instance : DecidableEq MiniRust.LLBC.TraitImplRef := decEq_of_beq_lawful llbcTraitImplRefEqB llbcTraitImplRefEqB_sound llbcTraitImplRefEqB_refl
-instance : DecidableEq MiniRust.LLBC.TypePattern := decEq_of_beq_lawful llbcTypePatternEqB llbcTypePatternEqB_sound llbcTypePatternEqB_refl
-instance : DecidableEq MiniRust.LLBC.Ty := decEq_of_beq_lawful llbcTyEqB llbcTyEqB_sound llbcTyEqB_refl
-instance : DecidableEq MiniRust.LLBC.TraitRefKind := decEq_of_beq_lawful llbcTraitRefKindEqB llbcTraitRefKindEqB_sound llbcTraitRefKindEqB_refl
-instance : DecidableEq MiniRust.LLBC.TraitRef := decEq_of_beq_lawful llbcTraitRefEqB llbcTraitRefEqB_sound llbcTraitRefEqB_refl
-instance : DecidableEq MiniRust.LLBC.FnId := decEq_of_beq_lawful llbcFnIdEqB llbcFnIdEqB_sound llbcFnIdEqB_refl
-instance : DecidableEq MiniRust.LLBC.FnPtr := decEq_of_beq_lawful llbcFnPtrEqB llbcFnPtrEqB_sound llbcFnPtrEqB_refl
-instance : DecidableEq MiniRust.LLBC.ConstExprKind := decEq_of_beq_lawful llbcConstKindEqB llbcConstKindEqB_sound llbcConstKindEqB_refl
-instance : DecidableEq MiniRust.LLBC.ConstExpr := decEq_of_beq_lawful llbcConstEqB llbcConstEqB_sound llbcConstEqB_refl
+instance : DecidableEq MiniRust.LLBC.Reg.Region := decEq_of_beq_lawful llbcRegionEqB llbcRegionEqB_sound llbcRegionEqB_refl
+instance : DecidableEq MiniRust.LLBC.Reg.GenericArgs := decEq_of_beq_lawful llbcGenericArgsEqB llbcGenericArgsEqB_sound llbcGenericArgsEqB_refl
+instance : DecidableEq MiniRust.LLBC.Reg.TypeDeclRef := decEq_of_beq_lawful llbcTypeDeclRefEqB llbcTypeDeclRefEqB_sound llbcTypeDeclRefEqB_refl
+instance : DecidableEq MiniRust.LLBC.Reg.TraitImplRef := decEq_of_beq_lawful llbcTraitImplRefEqB llbcTraitImplRefEqB_sound llbcTraitImplRefEqB_refl
+instance : DecidableEq MiniRust.LLBC.Reg.TypePattern := decEq_of_beq_lawful llbcTypePatternEqB llbcTypePatternEqB_sound llbcTypePatternEqB_refl
+instance : DecidableEq MiniRust.LLBC.Reg.Ty := decEq_of_beq_lawful llbcTyEqB llbcTyEqB_sound llbcTyEqB_refl
+instance : DecidableEq MiniRust.LLBC.Reg.TraitRefKind := decEq_of_beq_lawful llbcTraitRefKindEqB llbcTraitRefKindEqB_sound llbcTraitRefKindEqB_refl
+instance : DecidableEq MiniRust.LLBC.Reg.TraitRef := decEq_of_beq_lawful llbcTraitRefEqB llbcTraitRefEqB_sound llbcTraitRefEqB_refl
+instance : DecidableEq MiniRust.LLBC.Reg.FnId := decEq_of_beq_lawful llbcFnIdEqB llbcFnIdEqB_sound llbcFnIdEqB_refl
+instance : DecidableEq MiniRust.LLBC.Reg.FnPtr := decEq_of_beq_lawful llbcFnPtrEqB llbcFnPtrEqB_sound llbcFnPtrEqB_refl
+instance : DecidableEq MiniRust.LLBC.Reg.ConstExprKind := decEq_of_beq_lawful llbcConstKindEqB llbcConstKindEqB_sound llbcConstKindEqB_refl
+instance : DecidableEq MiniRust.LLBC.Reg.ConstExpr := decEq_of_beq_lawful llbcConstEqB llbcConstEqB_sound llbcConstEqB_refl
+
+private def decEq_of_retract {α β : Type} [DecidableEq β] (f : α → β) (g : β → α)
+    (h : ∀ x, g (f x) = x) : DecidableEq α := fun a b =>
+  match decEq (f a) (f b) with
+  | isTrue hfb => isTrue (by rw [← h a, ← h b, hfb])
+  | isFalse hne => isFalse (fun heq => hne (congrArg f heq))
+
+mutual
+  private def liftTcbGenericArgs : _root_.MiniRust.LLBC.GenericArgs → GenericArgs
+    | { types, constGenerics, traitRefs } =>
+      { types := liftTcbTyList types
+        constGenerics := liftTcbConstList constGenerics
+        traitRefs := liftTcbTraitRefList traitRefs
+        regions := [] }
+
+  private def liftTcbTyList : List _root_.MiniRust.LLBC.Ty → List Ty
+    | [] => []
+    | x :: xs => liftTcbTy x :: liftTcbTyList xs
+
+  private def liftTcbOptTy : Option _root_.MiniRust.LLBC.Ty → Option Ty
+    | none => none
+    | some x => some (liftTcbTy x)
+
+  private def liftTcbConstList : List _root_.MiniRust.LLBC.ConstExpr → List ConstExpr
+    | [] => []
+    | x :: xs => liftTcbConst x :: liftTcbConstList xs
+
+  private def liftTcbOptConst : Option _root_.MiniRust.LLBC.ConstExpr → Option ConstExpr
+    | none => none
+    | some x => some (liftTcbConst x)
+
+  private def liftTcbTraitRefList : List _root_.MiniRust.LLBC.TraitRef → List TraitRef
+    | [] => []
+    | x :: xs => liftTcbTraitRef x :: liftTcbTraitRefList xs
+
+  private def liftTcbAssocTyList :
+      List (AssocTypeId × _root_.MiniRust.LLBC.Ty) → List (AssocTypeId × Ty)
+    | [] => []
+    | (id, t) :: xs => (id, liftTcbTy t) :: liftTcbAssocTyList xs
+
+  private def liftTcbAssocTypes :
+      List (TraitDeclId × AssocTypeId × List TraitClauseId × Option _root_.MiniRust.LLBC.Ty) →
+      List (TraitDeclId × AssocTypeId × List TraitClauseId × Option Ty)
+    | [] => []
+    | (tid, aid, cids, y?) :: xs => (tid, aid, cids, liftTcbOptTy y?) :: liftTcbAssocTypes xs
+
+  private def liftTcbAssocTraitArgs :
+      List (Option (List _root_.MiniRust.LLBC.Ty × List _root_.MiniRust.LLBC.ConstExpr)) →
+      List (Option (List Ty × List ConstExpr))
+    | [] => []
+    | none :: xs => none :: liftTcbAssocTraitArgs xs
+    | some (ts, cs) :: xs => some (liftTcbTyList ts, liftTcbConstList cs) :: liftTcbAssocTraitArgs xs
+
+  private def liftTcbTypeDeclRef : _root_.MiniRust.LLBC.TypeDeclRef → TypeDeclRef
+    | { id, generics, builtin } =>
+      { id := id, generics := liftTcbGenericArgs generics, builtin := builtin }
+
+  private def liftTcbTraitImplRef : _root_.MiniRust.LLBC.TraitImplRef → TraitImplRef
+    | { id, generics } =>
+      { id := id, generics := liftTcbGenericArgs generics }
+
+  private def liftTcbPatternList : List _root_.MiniRust.LLBC.TypePattern → List TypePattern
+    | [] => []
+    | x :: xs => liftTcbPattern x :: liftTcbPatternList xs
+
+  private def liftTcbPattern : _root_.MiniRust.LLBC.TypePattern → TypePattern
+    | .NotNull => .NotNull
+    | .Range lo hi => .Range (liftTcbOptConst lo) (liftTcbOptConst hi)
+    | .OrPattern ps => .OrPattern (liftTcbPatternList ps)
+    | .Other tag => .Other tag
+
+  private def liftTcbTy : _root_.MiniRust.LLBC.Ty → Ty
+    | .Scalar s => .Scalar s
+    | .Array elem len => .Array (liftTcbTy elem) (liftTcbConst len)
+    | .Slice elem => .Slice (liftTcbTy elem)
+    | .Adt ref => .Adt (liftTcbTypeDeclRef ref)
+    | .Ref pointee kind => .Ref (liftTcbTy pointee) kind .Erased
+    | .RawPtr pointee kind => .RawPtr (liftTcbTy pointee) kind
+    | .FnDef fp => .FnDef (liftTcbFnPtr fp)
+    | .FnPtr abi recvTy? isVariadic inputs output? boundRegions =>
+      .FnPtr abi (liftTcbOptTy recvTy?) isVariadic (liftTcbTyList inputs) (liftTcbOptTy output?) boundRegions []
+    | .DynTrait vtableTraitId assocTypes clauseTraitIds assocTraitArgs =>
+      .DynTrait vtableTraitId (liftTcbAssocTypes assocTypes) clauseTraitIds (liftTcbAssocTraitArgs assocTraitArgs)
+    | .Pattern base pat => .Pattern (liftTcbTy base) (liftTcbPattern pat)
+    | .Never => .Never
+    | .TypeVar v => .TypeVar v
+    | .TraitType tr aid g => .TraitType (liftTcbTraitRef tr) aid (liftTcbGenericArgs g)
+    | .PtrMetadata p => .PtrMetadata (liftTcbTy p)
+    | .Error msg => .Error msg
+
+  private def liftTcbTraitRefKind : _root_.MiniRust.LLBC.TraitRefKind → TraitRefKind
+    | .TraitImpl ref => .TraitImpl (liftTcbTraitImplRef ref)
+    | .Clause v => .Clause v
+    | .ParentClause base cid => .ParentClause (liftTcbTraitRef base) cid
+    | .ItemClause base aid cid g => .ItemClause (liftTcbTraitRef base) aid cid (liftTcbGenericArgs g)
+    | .SelfId => .SelfId
+    | .BuiltinOrAuto b ps ts c => .BuiltinOrAuto b (liftTcbTraitRefList ps) (liftTcbAssocTyList ts) c
+    | .Dyn => .Dyn
+    | .Unknown msg => .Unknown msg
+
+  private def liftTcbTraitRef : _root_.MiniRust.LLBC.TraitRef → TraitRef
+    | { kind, traitDeclId, traitGenerics } =>
+      { kind := liftTcbTraitRefKind kind
+        traitDeclId := traitDeclId
+        traitGenerics := liftTcbGenericArgs traitGenerics }
+
+  private def liftTcbFnId : _root_.MiniRust.LLBC.FnId → FnId
+    | .Fun id => .Fun id
+    | .Trait tr mid => .Trait (liftTcbTraitRef tr) mid
+    | .Builtin id => .Builtin id
+
+  private def liftTcbFnPtr : _root_.MiniRust.LLBC.FnPtr → FnPtr
+    | { kind, generics } =>
+      { kind := liftTcbFnId kind, generics := liftTcbGenericArgs generics }
+
+  private def liftTcbConstKind : _root_.MiniRust.LLBC.ConstExprKind → ConstExprKind
+    | .Bool b => .Bool b
+    | .Integer v => .Integer v
+    | .Char c => .Char c
+    | .Float s => .Float s
+    | .Str s => .Str s
+    | .ByteStr bs => .ByteStr bs
+    | .FnDef fp => .FnDef (liftTcbFnPtr fp)
+    | .FnPtr fp => .FnPtr (liftTcbFnPtr fp)
+    | .PtrNoProvenance addr => .PtrNoProvenance addr
+    | .Var v => .Var v
+    | .Global id g => .Global id (liftTcbGenericArgs g)
+    | .SizeOf ty => .SizeOf (liftTcbTy ty)
+    | .AlignOf ty => .AlignOf (liftTcbTy ty)
+    | .OffsetOf tref v f => .OffsetOf (liftTcbTypeDeclRef tref) v f
+    | .Discriminant tref v => .Discriminant (liftTcbTypeDeclRef tref) v
+    | .RawMemory bs rels => .RawMemory bs rels
+    | .RefGlobal gid g => .RefGlobal gid (liftTcbGenericArgs g)
+    | .VTableRef tr => .VTableRef (liftTcbTraitRef tr)
+    | .Adt vid fs => .Adt vid (liftTcbConstList fs)
+    | .Repeat v c => .Repeat (liftTcbConst v) (liftTcbConst c)
+    | .Call fp args => .Call (liftTcbFnPtr fp) (liftTcbConstList args)
+    | .TraitConst tr cid => .TraitConst (liftTcbTraitRef tr) cid
+    | .Cast inner => .Cast (liftTcbConst inner)
+    | .TypeId ty => .TypeId (liftTcbTy ty)
+    | .Opaque msg => .Opaque msg
+
+  private def liftTcbConst : _root_.MiniRust.LLBC.ConstExpr → ConstExpr
+    | { kind, ty } =>
+      { kind := liftTcbConstKind kind, ty := liftTcbTy ty }
+end
+
+mutual
+  private theorem erase_liftTcbGenericArgs :
+      ∀ g, eraseGenericArgs (liftTcbGenericArgs g) = g
+    | ⟨ts, cs, trs⟩ => by
+      simp [liftTcbGenericArgs, eraseGenericArgs,
+        erase_liftTcbTyList ts, erase_liftTcbConstList cs, erase_liftTcbTraitRefList trs]
+
+  private theorem erase_liftTcbTyList :
+      ∀ xs, eraseTyList (liftTcbTyList xs) = xs
+    | [] => rfl
+    | x :: xs => by simp [liftTcbTyList, eraseTyList, erase_liftTcbTy x, erase_liftTcbTyList xs]
+
+  private theorem erase_liftTcbOptTy :
+      ∀ o, eraseOptTy (liftTcbOptTy o) = o
+    | none => rfl
+    | some x => by simp [liftTcbOptTy, eraseOptTy, erase_liftTcbTy x]
+
+  private theorem erase_liftTcbConstList :
+      ∀ xs, eraseConstList (liftTcbConstList xs) = xs
+    | [] => rfl
+    | x :: xs => by simp [liftTcbConstList, eraseConstList, erase_liftTcbConst x, erase_liftTcbConstList xs]
+
+  private theorem erase_liftTcbOptConst :
+      ∀ o, eraseOptConst (liftTcbOptConst o) = o
+    | none => rfl
+    | some x => by simp [liftTcbOptConst, eraseOptConst, erase_liftTcbConst x]
+
+  private theorem erase_liftTcbTraitRefList :
+      ∀ xs, eraseTraitRefList (liftTcbTraitRefList xs) = xs
+    | [] => rfl
+    | x :: xs => by simp [liftTcbTraitRefList, eraseTraitRefList, erase_liftTcbTraitRef x, erase_liftTcbTraitRefList xs]
+
+  private theorem erase_liftTcbAssocTyList :
+      ∀ xs, eraseAssocTyList (liftTcbAssocTyList xs) = xs
+    | [] => rfl
+    | (id, t) :: xs => by simp [liftTcbAssocTyList, eraseAssocTyList, erase_liftTcbTy t, erase_liftTcbAssocTyList xs]
+
+  private theorem erase_liftTcbAssocTypes :
+      ∀ xs, eraseAssocTypes (liftTcbAssocTypes xs) = xs
+    | [] => rfl
+    | (tid, aid, cids, y?) :: xs => by
+      simp [liftTcbAssocTypes, eraseAssocTypes, erase_liftTcbOptTy y?, erase_liftTcbAssocTypes xs]
+
+  private theorem erase_liftTcbAssocTraitArgs :
+      ∀ xs, eraseAssocTraitArgs (liftTcbAssocTraitArgs xs) = xs
+    | [] => rfl
+    | none :: xs => by simp [liftTcbAssocTraitArgs, eraseAssocTraitArgs, erase_liftTcbAssocTraitArgs xs]
+    | some (ts, cs) :: xs => by
+      simp [liftTcbAssocTraitArgs, eraseAssocTraitArgs, erase_liftTcbTyList ts, erase_liftTcbConstList cs,
+        erase_liftTcbAssocTraitArgs xs]
+
+  private theorem erase_liftTcbTypeDeclRef :
+      ∀ r, eraseTypeDeclRef (liftTcbTypeDeclRef r) = r
+    | ⟨_, g, _⟩ => by simp [liftTcbTypeDeclRef, eraseTypeDeclRef, erase_liftTcbGenericArgs g]
+
+  private theorem erase_liftTcbTraitImplRef :
+      ∀ r, eraseTraitImplRef (liftTcbTraitImplRef r) = r
+    | ⟨_, g⟩ => by simp [liftTcbTraitImplRef, eraseTraitImplRef, erase_liftTcbGenericArgs g]
+
+  private theorem erase_liftTcbPatternList :
+      ∀ xs, erasePatternList (liftTcbPatternList xs) = xs
+    | [] => rfl
+    | x :: xs => by simp [liftTcbPatternList, erasePatternList, erase_liftTcbPattern x, erase_liftTcbPatternList xs]
+
+  private theorem erase_liftTcbPattern :
+      ∀ p, erasePattern (liftTcbPattern p) = p
+    | .NotNull => rfl
+    | .Range lo hi => by simp [liftTcbPattern, erasePattern, erase_liftTcbOptConst lo, erase_liftTcbOptConst hi]
+    | .OrPattern ps => by simp [liftTcbPattern, erasePattern, erase_liftTcbPatternList ps]
+    | .Other _ => rfl
+
+  private theorem erase_liftTcbTy :
+      ∀ t, eraseTy (liftTcbTy t) = t
+    | .Scalar _ | .Never | .TypeVar _ | .Error _ => rfl
+    | .Array e l => by simp [liftTcbTy, eraseTy, erase_liftTcbTy e, erase_liftTcbConst l]
+    | .Slice e => by simp [liftTcbTy, eraseTy, erase_liftTcbTy e]
+    | .Adt r => by simp [liftTcbTy, eraseTy, erase_liftTcbTypeDeclRef r]
+    | .Ref p _ => by simp [liftTcbTy, eraseTy, erase_liftTcbTy p]
+    | .RawPtr p _ => by simp [liftTcbTy, eraseTy, erase_liftTcbTy p]
+    | .FnDef fp => by simp [liftTcbTy, eraseTy, erase_liftTcbFnPtr fp]
+    | .FnPtr _ r _ ins out? _ => by
+      simp [liftTcbTy, eraseTy, erase_liftTcbOptTy r, erase_liftTcbTyList ins, erase_liftTcbOptTy out?]
+    | .DynTrait _ as1 _ aas1 => by
+      simp [liftTcbTy, eraseTy, erase_liftTcbAssocTypes as1, erase_liftTcbAssocTraitArgs aas1]
+    | .Pattern b p => by simp [liftTcbTy, eraseTy, erase_liftTcbTy b, erase_liftTcbPattern p]
+    | .TraitType tr _ g => by simp [liftTcbTy, eraseTy, erase_liftTcbTraitRef tr, erase_liftTcbGenericArgs g]
+    | .PtrMetadata p => by simp [liftTcbTy, eraseTy, erase_liftTcbTy p]
+
+  private theorem erase_liftTcbTraitRefKind :
+      ∀ k, eraseTraitRefKind (liftTcbTraitRefKind k) = k
+    | .Clause _ | .SelfId | .Dyn | .Unknown _ => rfl
+    | .TraitImpl r => by simp [liftTcbTraitRefKind, eraseTraitRefKind, erase_liftTcbTraitImplRef r]
+    | .ParentClause b _ => by simp [liftTcbTraitRefKind, eraseTraitRefKind, erase_liftTcbTraitRef b]
+    | .ItemClause b _ _ g => by simp [liftTcbTraitRefKind, eraseTraitRefKind, erase_liftTcbTraitRef b, erase_liftTcbGenericArgs g]
+    | .BuiltinOrAuto _ ps ts _ => by
+      simp [liftTcbTraitRefKind, eraseTraitRefKind, erase_liftTcbTraitRefList ps, erase_liftTcbAssocTyList ts]
+
+  private theorem erase_liftTcbTraitRef :
+      ∀ tr, eraseTraitRef (liftTcbTraitRef tr) = tr
+    | ⟨k, _, g⟩ => by simp [liftTcbTraitRef, eraseTraitRef, erase_liftTcbTraitRefKind k, erase_liftTcbGenericArgs g]
+
+  private theorem erase_liftTcbFnId :
+      ∀ id, eraseFnId (liftTcbFnId id) = id
+    | .Fun _ | .Builtin _ => rfl
+    | .Trait tr _ => by simp [liftTcbFnId, eraseFnId, erase_liftTcbTraitRef tr]
+
+  private theorem erase_liftTcbFnPtr :
+      ∀ fp, eraseFnPtr (liftTcbFnPtr fp) = fp
+    | ⟨k, g⟩ => by simp [liftTcbFnPtr, eraseFnPtr, erase_liftTcbFnId k, erase_liftTcbGenericArgs g]
+
+  private theorem erase_liftTcbConstKind :
+      ∀ k, eraseConstKind (liftTcbConstKind k) = k
+    | .Bool _ | .Integer _ | .Char _ | .Float _ | .Str _ | .ByteStr _
+    | .PtrNoProvenance _ | .Var _ | .RawMemory _ _ | .Opaque _ => rfl
+    | .FnDef fp => by simp [liftTcbConstKind, eraseConstKind, erase_liftTcbFnPtr fp]
+    | .FnPtr fp => by simp [liftTcbConstKind, eraseConstKind, erase_liftTcbFnPtr fp]
+    | .Global _ g => by simp [liftTcbConstKind, eraseConstKind, erase_liftTcbGenericArgs g]
+    | .SizeOf t => by simp [liftTcbConstKind, eraseConstKind, erase_liftTcbTy t]
+    | .AlignOf t => by simp [liftTcbConstKind, eraseConstKind, erase_liftTcbTy t]
+    | .OffsetOf r _ _ => by simp [liftTcbConstKind, eraseConstKind, erase_liftTcbTypeDeclRef r]
+    | .Discriminant r _ => by simp [liftTcbConstKind, eraseConstKind, erase_liftTcbTypeDeclRef r]
+    | .RefGlobal _ g => by simp [liftTcbConstKind, eraseConstKind, erase_liftTcbGenericArgs g]
+    | .VTableRef tr => by simp [liftTcbConstKind, eraseConstKind, erase_liftTcbTraitRef tr]
+    | .Adt _ fs => by simp [liftTcbConstKind, eraseConstKind, erase_liftTcbConstList fs]
+    | .Repeat v c => by simp [liftTcbConstKind, eraseConstKind, erase_liftTcbConst v, erase_liftTcbConst c]
+    | .Call fp args => by simp [liftTcbConstKind, eraseConstKind, erase_liftTcbFnPtr fp, erase_liftTcbConstList args]
+    | .TraitConst tr _ => by simp [liftTcbConstKind, eraseConstKind, erase_liftTcbTraitRef tr]
+    | .Cast i => by simp [liftTcbConstKind, eraseConstKind, erase_liftTcbConst i]
+    | .TypeId t => by simp [liftTcbConstKind, eraseConstKind, erase_liftTcbTy t]
+
+  private theorem erase_liftTcbConst :
+      ∀ c, eraseConst (liftTcbConst c) = c
+    | ⟨k, t⟩ => by simp [liftTcbConst, eraseConst, erase_liftTcbConstKind k, erase_liftTcbTy t]
+end
+
+instance : DecidableEq _root_.MiniRust.LLBC.GenericArgs := decEq_of_retract liftTcbGenericArgs eraseGenericArgs erase_liftTcbGenericArgs
+instance : DecidableEq _root_.MiniRust.LLBC.TypeDeclRef := decEq_of_retract liftTcbTypeDeclRef eraseTypeDeclRef erase_liftTcbTypeDeclRef
+instance : DecidableEq _root_.MiniRust.LLBC.TraitImplRef := decEq_of_retract liftTcbTraitImplRef eraseTraitImplRef erase_liftTcbTraitImplRef
+instance : DecidableEq _root_.MiniRust.LLBC.TypePattern := decEq_of_retract liftTcbPattern erasePattern erase_liftTcbPattern
+instance : DecidableEq _root_.MiniRust.LLBC.Ty := decEq_of_retract liftTcbTy eraseTy erase_liftTcbTy
+instance : DecidableEq _root_.MiniRust.LLBC.TraitRefKind := decEq_of_retract liftTcbTraitRefKind eraseTraitRefKind erase_liftTcbTraitRefKind
+instance : DecidableEq _root_.MiniRust.LLBC.TraitRef := decEq_of_retract liftTcbTraitRef eraseTraitRef erase_liftTcbTraitRef
+instance : DecidableEq _root_.MiniRust.LLBC.FnId := decEq_of_retract liftTcbFnId eraseFnId erase_liftTcbFnId
+instance : DecidableEq _root_.MiniRust.LLBC.FnPtr := decEq_of_retract liftTcbFnPtr eraseFnPtr erase_liftTcbFnPtr
+instance : DecidableEq _root_.MiniRust.LLBC.ConstExprKind := decEq_of_retract liftTcbConstKind eraseConstKind erase_liftTcbConstKind
+instance : DecidableEq _root_.MiniRust.LLBC.ConstExpr := decEq_of_retract liftTcbConst eraseConst erase_liftTcbConst
 
 private def mapOptMem {α β : Type} (o : Option α) (f : ∀ x, o = some x → β) : Option β :=
   match o with | none => none | some x => some (f x rfl)
@@ -1131,8 +1437,8 @@ mutual
     | box       (inner : SymTy)
     | ref       (ρ : RegionVar) (inner : SymTy) (kind : RefKind)
     | rawPtr    (inner : SymTy) (kind : RefKind)
-    | pattern   (base : SymTy) (pat : TypePattern)
-    | fnDef     (fnPtr : FnPtr) (regions : List RegionVar)
+    | pattern   (base : SymTy) (pat : TcbTypePattern)
+    | fnDef     (fnPtr : TcbFnPtr) (regions : List RegionVar)
     | fnPtr     (inputs : List SymTy) (output : SymTy)
     | typeVar   (vid : TypeVarId)
     | traitType (tr : SymTraitRef) (assocId : AssocTypeId)
@@ -1972,13 +2278,13 @@ mutual
     | .Ref pointee kind reg =>
       (SymTy.ofLLBCTy? krate aliasFuel pointee regDepth).map (.ref (RegionVar.ofLLBCRegionAt regDepth reg) · kind)
     | .RawPtr pointee kind => (SymTy.ofLLBCTy? krate aliasFuel pointee regDepth).map (.rawPtr · kind)
-    | .FnDef fp => some (.fnDef fp (fp.generics.regions.map (RegionVar.ofLLBCRegionAt regDepth)))
+    | .FnDef fp => some (.fnDef fp.erase (fp.generics.regions.map (RegionVar.ofLLBCRegionAt regDepth)))
     | .FnPtr _ _ _ inputs output? br _ => do
       let innerDepth := if br > 0 then regDepth + 1 else regDepth
       let ins ← SymTy.ofLLBCTyList? krate aliasFuel inputs innerDepth
       let out ← SymTy.ofLLBCOptTy? krate aliasFuel output? innerDepth
       return .fnPtr ins out
-    | .Pattern base pat => (SymTy.ofLLBCTy? krate aliasFuel base regDepth).map (.pattern · pat)
+    | .Pattern base pat => (SymTy.ofLLBCTy? krate aliasFuel base regDepth).map (.pattern · pat.erase)
     | .Never => some .never
     | .TypeVar v => if v.depth == 0 then some (.typeVar v.id) else none
     | .TraitType tr assocId _ =>
@@ -2072,7 +2378,7 @@ inductive SymVal where
   | bool        (b : Bool)
   | int         (it : IntegerTy) (n : Int)
   | char        (c : Char)
-  | fnDef       (fp : FnPtr)
+  | fnDef       (fp : TcbFnPtr)
   | tuple       (fields : List SymVal)
   | variant     (tyId : TypeDeclId) (vid : VariantId) (disc : Int) (fields : List SymVal)
   | array       (elemTy : SymTy) (elems : List SymVal)
@@ -2185,7 +2491,7 @@ def ty? : SymVal → Option SymTy
   | .bool _ => some (.scalar .Bool)
   | .int it _ => some (.scalar (.Integer it))
   | .char _ => some (.scalar .Char)
-  | .fnDef fp => some (.fnDef fp (fp.generics.regions.map RegionVar.ofLLBCRegion))
+  | .fnDef fp => some (.fnDef fp [])
   | .tuple fields =>
     (tyList? fields (fun f hf =>
       have : sizeOf f < sizeOf (SymVal.tuple fields) := by have := list_mem_sizeOf_lt hf; simp_wf; omega

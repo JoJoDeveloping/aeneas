@@ -968,9 +968,9 @@ theorem iwp_evalValue_computeSize_dstTuple {T : Type} [Target T]
   rcases res1 with ⟨⟨v, op_ty⟩, th1⟩
   have hmk_eq : (Ty.Tuple sizedFields head (some unsizedTy)).metaKind = unsizedTy.metaKind := rfl
   have hlay_tup : (Ty.Tuple sizedFields head (some unsizedTy)).layout T = .ret (.Tuple head tailLay) := by
-    unfold Ty.layout
-    change Specr.ITree.bind (unsizedTy.layout T) _ = _
-    rw [hlay]; rfl
+    rw [Ty.layout_eq_ret_iff_layout?]
+    rw [Ty.layout_eq_ret_iff_layout?] at hlay
+    simp [Ty.layout?, hlay]
   have hcsa_tup : (LayoutStrategy.Tuple head tailLay).computeSizeAndAlign (some metaVal) env.vtableLookup =
       .ret (head.fullSizeAndAlign tailSize tailAlign) := by
     unfold LayoutStrategy.computeSizeAndAlign
@@ -1027,9 +1027,9 @@ theorem iwp_evalValue_computeAlign_dstTuple {T : Type} [Target T]
   rcases res1 with ⟨⟨v, op_ty⟩, th1⟩
   have hmk_eq : (Ty.Tuple sizedFields head (some unsizedTy)).metaKind = unsizedTy.metaKind := rfl
   have hlay_tup : (Ty.Tuple sizedFields head (some unsizedTy)).layout T = .ret (.Tuple head tailLay) := by
-    unfold Ty.layout
-    change Specr.ITree.bind (unsizedTy.layout T) _ = _
-    rw [hlay]; rfl
+    rw [Ty.layout_eq_ret_iff_layout?]
+    rw [Ty.layout_eq_ret_iff_layout?] at hlay
+    simp [Ty.layout?, hlay]
   have hcsa_tup : (LayoutStrategy.Tuple head tailLay).computeSizeAndAlign (some metaVal) env.vtableLookup =
       .ret (head.fullSizeAndAlign tailSize tailAlign) := by
     unfold LayoutStrategy.computeSizeAndAlign
@@ -1099,7 +1099,9 @@ theorem iwp_evalValue_computeSize_dstTuple_slice {T : Type} [Target T]
   isplitr [HΦ]
   · ipureintro
     refine ⟨rfl, ?_, ?_⟩
-    · unfold Ty.layout; change Specr.ITree.bind (elemTy.layout T) _ = _; rw [helay]; rfl
+    · rw [Ty.layout_eq_ret_iff_layout?]
+      rw [Ty.layout_eq_ret_iff_layout?] at helay
+      simp [Ty.layout?, helay]
     · unfold LayoutStrategy.computeSizeAndAlign; rw [slice_mulM_of_nonneg elemSize count hcnt]; rfl
   · iexact HΦ
 
@@ -1135,7 +1137,9 @@ theorem iwp_evalValue_computeAlign_dstTuple_slice {T : Type} [Target T]
   isplitr [HΦ]
   · ipureintro
     refine ⟨rfl, ?_, ?_⟩
-    · unfold Ty.layout; change Specr.ITree.bind (elemTy.layout T) _ = _; rw [helay]; rfl
+    · rw [Ty.layout_eq_ret_iff_layout?]
+      rw [Ty.layout_eq_ret_iff_layout?] at helay
+      simp [Ty.layout?, helay]
     · unfold LayoutStrategy.computeSizeAndAlign; rw [slice_mulM_of_nonneg elemSize count hcnt]; rfl
   · iexact HΦ
 
@@ -1280,9 +1284,10 @@ theorem iwp_evalPlace_field_unsizedTail {T : Type} [Target T]
       pure tailAlign := liftM_panic_ret_vt tailAlign _ hcomp_al
   have hlay_tup : (Ty.Tuple sizedFields head (some unsizedTy)).layout (Memory.T (BasicMem T)) =
       .ret (.Tuple head tailLay) := by
-    unfold Ty.layout
-    change Specr.ITree.bind (unsizedTy.layout T) _ = _
-    rw [htlay]; rfl
+    change (Ty.Tuple sizedFields head (some unsizedTy)).layout T = .ret (.Tuple head tailLay)
+    rw [Ty.layout_eq_ret_iff_layout?]
+    rw [Ty.layout_eq_ret_iff_layout?] at htlay
+    simp [Ty.layout?, htlay]
   have hlay_tup_lift : (liftM ((Ty.Tuple sizedFields head (some unsizedTy)).layout (Memory.T (BasicMem T))) :
       LangStepM (BasicMem T) LayoutStrategy) = pure (.Tuple head tailLay) :=
     liftM_panic_ret_vt (LayoutStrategy.Tuple head tailLay) _ hlay_tup
@@ -1401,7 +1406,9 @@ theorem iwp_evalPlace_field_unsizedTail_slice {T : Type} [Target T]
   isplitr [Hslice Hwand]
   · ipureintro
     refine ⟨hty, hidx, hmeta, ?_, ?_, hinb_off, hinb_res⟩
-    · unfold Ty.layout; change Specr.ITree.bind (elemTy.layout T) _ = _; rw [helay]; rfl
+    · rw [Ty.layout_eq_ret_iff_layout?]
+      rw [Ty.layout_eq_ret_iff_layout?] at helay
+      simp [Ty.layout?, helay]
     · unfold LayoutStrategy.computeSizeAndAlign; rw [slice_mulM_of_nonneg elemSize count hcnt]; rfl
   · isplitl [Hslice]; · iexact Hslice
     iexact Hwand

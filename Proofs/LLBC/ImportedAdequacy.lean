@@ -67,7 +67,9 @@ namespace LLBC
 
 open _root_.Iris _root_.Iris.Std _root_.Iris.Algebra _root_.Iris.BI
 open _root_.IrisITree
-open _root_.Specr _root_.MiniRust _root_.MiniRust.Poly _root_.MiniRust.Iris _root_.LLBC.Poly
+open _root_.Specr _root_.MiniRust _root_.MiniRust.Iris _root_.LLBC.Poly
+open _root_.MiniRust.Poly hiding CalleeInst ConstInst PlaceInstCore ValueListInst ValueInst
+  PlaceInst ArgInst StmtInst StmtListInst TermInst BlockInst StandardFunInst FunInst
 open LLBC.IrisExt
 
 private theorem safeStepsIO_to_raw_no_ub_panic_abort (T : Type) [Target T]
@@ -474,33 +476,23 @@ theorem llbc_verified_program_total_adv_1step_safety {T : Type} [Target T]
 
 end MonomorphicRawAdequacy
 
-/-! ## Section 2: Polymorphic Raw Machine Adequacy (`monomorphize?` & Kernel-Only `MonoBundleSound`) -/
+/-! ## Section 2: Polymorphic Raw Machine Adequacy (`checkMonoInst` & `MiniRust.Poly.MonoInst`) -/
 
 section PolymorphicRawAdequacy
 
-/-- **Polymorphic Raw 1-Step Trace Safety** via `llbc_poly_verify_io_monomorphize?`.
-
-Note on `import_llbc` trust story: `monomorphize?` threads `Std.HashMap` and `partial` helpers, so
-`hmono : monomorphize? X86_64 fooBundle 1000 = .ok fooMonoProg` does not reduce in the Lean kernel
-(and `import_llbc` does not emit a proof term for it). Thus this theorem is intended for abstract
-or universal-oracle statements; for a purely kernel-checked proof over `fooMonoProg`, use the
-monomorphic theorems in Section 1 (or `llbc_poly_main_verify_io_step` with a proven
-`MonoBundleSound` witness). Memory safety holds when `TermOk` excludes `.Ub`. -/
+/-- **Polymorphic Raw 1-Step Trace Safety** via `llbc_poly_verify_io_cert` (`checkMonoInst = true`).
+Memory safety holds when `TermOk` excludes `.Ub`. -/
 theorem llbc_poly_verified_program_raw_1step_safety {GF : BundledGFunctors}
     [InvGpreS GF] [BasicMemPreG GF] [OutputPreG GF]
     [ThreadStatusPreG GF] [ParLockPreG GF] [TokenG GF] [LLBCBasePreG GF]
     {T : Type} [Target T]
-    (bundle : PolyBundle) (hids : PolyBundle.IdsWf bundle)
-    (fuel : Nat) (prog : Program)
-    (hmono : monomorphize? T bundle fuel = .ok prog)
+    (bundle : PolyBundle) (prog : Program) (cert : MiniRust.Poly.MonoCert)
+    (hcert : MiniRust.Poly.checkMonoInst T bundle prog cert = true)
     (hInit : prog.InitOk T = true)
-    (horacle : OracleValid T (traitsStubProgram bundle) bundle)
-    (hpolyWf : BundlePolyTysWf T prog bundle.withFreshClosures)
-    (hexact : ∀ declId, OracleDeclExactNonLegacy T prog bundle.withFreshClosures declId)
+    (horacle : OracleValid T prog bundle)
+    (hpolyWf : BundlePolyTysWf T prog bundle)
+    (hexact : ∀ declId, OracleDeclExactNonLegacy T prog bundle declId)
     (hOracle : OracleNoCycleStubs bundle)
-    (hfn_lt : prog.functions.entries.length < UInt32.size)
-    (hvt_lt : prog.vtables.entries.length < UInt32.size)
-    (hglob_lt : 1 + bundle.globals.foldl (fun m g => max m g.id) 0 + prog.globals.entries.length < UInt32.size)
     (hwide : Target.WidePtrWf T)
     (TermPost : ∀ [InvGS GF] [OutputGS GF]
       [ThreadStatusGS GF] [ParLockGS GF], TerminationInfo → IProp GF)
@@ -512,16 +504,17 @@ theorem llbc_poly_verified_program_raw_1step_safety {GF : BundledGFunctors}
     (hVerify : ∀ [InvGS GF] [BasicMemGS T GF]
         [OutputGS GF] [ThreadStatusGS GF] [ParLockGS GF]
         (γt : LLBCThreadId) (pc : ProgCtx T)
-        (tbl : MonoTables) (mainId : Nat) (mainName : FnName)
+        (tbl : MiniRust.Poly.MonoTables) (mainId : Nat) (mainName : FnName)
         (pf : PolyFunction) (mainFn : Function),
-      pc.bundle = bundle.withFreshClosures →
+      pc.bundle = bundle →
       pc.env.prog = prog →
       (hpc_stdout : pc.env.stdout = .Stdout) →
       (hpc_stderr : pc.env.stderr = .Stderr) →
-      MonoBundleSoundSpec T bundle.withFreshClosures prog tbl mainId mainName →
-      findFun? bundle.withFreshClosures mainId = .ok pf →
+      MiniRust.Poly.MonoInstWith T bundle prog tbl mainId mainName →
+      findFun? bundle mainId = .ok pf →
       prog.functions.get mainName = some mainFn →
-      FunInstFull T bundle.withFreshClosures prog tbl pf { tyArgs := [], constArgs := [], traitArgs := [] } mainFn →
+      MiniRust.Poly.FunInst T bundle prog tbl pf
+        { funId := mainId, env := { tyArgs := [], constArgs := [], traitArgs := [] } } mainFn →
       ∃ (mainSpec : LFnSpec GF),
         ⊢ NaPool γt ⊤ -∗
           listSep (global_init_res T pc.env) prog.globals.entries -∗
@@ -554,29 +547,22 @@ theorem llbc_poly_verified_program_raw_1step_safety {GF : BundledGFunctors}
             (∀ msg, res1 ≠ .panic msg) ∧
             (∀ info out' err', res1 = .terminated info out' err' → TermOk info out' err')) :=
   SafeStepsIO_to_raw_1step_safety T prog TermOk
-    (llbc_poly_verify_io_monomorphize? (GF := GF) bundle hids fuel prog hmono hInit
-      horacle hpolyWf hexact hOracle hfn_lt hvt_lt hglob_lt hwide TermPost TermOk hTerm hVerify)
+    (llbc_poly_verify_io_cert (GF := GF) bundle prog cert hcert hInit
+      horacle hpolyWf hexact hOracle hwide TermPost TermOk hTerm hVerify)
 
-/-- **Polymorphic No-UB / No-Panic / No-Abort + I/O Adequacy** via `llbc_poly_verify_io_monomorphize?`.
-
-As in `llbc_poly_verified_program_raw_1step_safety`, `hmono` does not reduce in the kernel for
-bundles with functions; use `llbc_verified_program_no_ub_panic_abort` for a kernel-only proof
-over `fooMonoProg`. -/
+/-- **Polymorphic No-UB / No-Panic / No-Abort + I/O Adequacy** via `llbc_poly_verify_io_cert`
+(`checkMonoInst = true`). -/
 theorem llbc_poly_verified_program_no_ub_panic_abort {GF : BundledGFunctors}
     [InvGpreS GF] [BasicMemPreG GF] [OutputPreG GF]
     [ThreadStatusPreG GF] [ParLockPreG GF] [TokenG GF] [LLBCBasePreG GF]
     {T : Type} [Target T]
-    (bundle : PolyBundle) (hids : PolyBundle.IdsWf bundle)
-    (fuel : Nat) (prog : Program)
-    (hmono : monomorphize? T bundle fuel = .ok prog)
+    (bundle : PolyBundle) (prog : Program) (cert : MiniRust.Poly.MonoCert)
+    (hcert : MiniRust.Poly.checkMonoInst T bundle prog cert = true)
     (hInit : prog.InitOk T = true)
-    (horacle : OracleValid T (traitsStubProgram bundle) bundle)
-    (hpolyWf : BundlePolyTysWf T prog bundle.withFreshClosures)
-    (hexact : ∀ declId, OracleDeclExactNonLegacy T prog bundle.withFreshClosures declId)
+    (horacle : OracleValid T prog bundle)
+    (hpolyWf : BundlePolyTysWf T prog bundle)
+    (hexact : ∀ declId, OracleDeclExactNonLegacy T prog bundle declId)
     (hOracle : OracleNoCycleStubs bundle)
-    (hfn_lt : prog.functions.entries.length < UInt32.size)
-    (hvt_lt : prog.vtables.entries.length < UInt32.size)
-    (hglob_lt : 1 + bundle.globals.foldl (fun m g => max m g.id) 0 + prog.globals.entries.length < UInt32.size)
     (hwide : Target.WidePtrWf T)
     (TermPost : ∀ [InvGS GF] [OutputGS GF]
       [ThreadStatusGS GF] [ParLockGS GF], TerminationInfo → IProp GF)
@@ -590,16 +576,17 @@ theorem llbc_poly_verified_program_no_ub_panic_abort {GF : BundledGFunctors}
     (hVerify : ∀ [InvGS GF] [BasicMemGS T GF]
         [OutputGS GF] [ThreadStatusGS GF] [ParLockGS GF]
         (γt : LLBCThreadId) (pc : ProgCtx T)
-        (tbl : MonoTables) (mainId : Nat) (mainName : FnName)
+        (tbl : MiniRust.Poly.MonoTables) (mainId : Nat) (mainName : FnName)
         (pf : PolyFunction) (mainFn : Function),
-      pc.bundle = bundle.withFreshClosures →
+      pc.bundle = bundle →
       pc.env.prog = prog →
       (hpc_stdout : pc.env.stdout = .Stdout) →
       (hpc_stderr : pc.env.stderr = .Stderr) →
-      MonoBundleSoundSpec T bundle.withFreshClosures prog tbl mainId mainName →
-      findFun? bundle.withFreshClosures mainId = .ok pf →
+      MiniRust.Poly.MonoInstWith T bundle prog tbl mainId mainName →
+      findFun? bundle mainId = .ok pf →
       prog.functions.get mainName = some mainFn →
-      FunInstFull T bundle.withFreshClosures prog tbl pf { tyArgs := [], constArgs := [], traitArgs := [] } mainFn →
+      MiniRust.Poly.FunInst T bundle prog tbl pf
+        { funId := mainId, env := { tyArgs := [], constArgs := [], traitArgs := [] } } mainFn →
       ∃ (mainSpec : LFnSpec GF),
         ⊢ NaPool γt ⊤ -∗
           listSep (global_init_res T pc.env) prog.globals.entries -∗
@@ -636,26 +623,22 @@ theorem llbc_poly_verified_program_no_ub_panic_abort {GF : BundledGFunctors}
               TermOk info out' err' ∧
               (∀ msg, info ≠ .Ub msg) ∧ info ≠ .Abort ∧ (∀ msg, info ≠ .IllFormed msg))) :=
   safeStepsIO_to_raw_no_ub_panic_abort T prog TermOk hTermOk
-    (llbc_poly_verify_io_monomorphize? (GF := GF) bundle hids fuel prog hmono hInit
-      horacle hpolyWf hexact hOracle hfn_lt hvt_lt hglob_lt hwide TermPost TermOk hTerm hVerify)
+    (llbc_poly_verify_io_cert (GF := GF) bundle prog cert hcert hInit
+      horacle hpolyWf hexact hOracle hwide TermPost TermOk hTerm hVerify)
 
 /-- **Polymorphic Concrete-Adversary 1-Step Safety** (`runRawMachineWith` form) via
-`llbc_poly_verify_io_monomorphize?`. -/
+`llbc_poly_verify_io_cert` (`checkMonoInst = true`). -/
 theorem llbc_poly_verified_program_adv_1step_safety {GF : BundledGFunctors}
     [InvGpreS GF] [BasicMemPreG GF] [OutputPreG GF]
     [ThreadStatusPreG GF] [ParLockPreG GF] [TokenG GF] [LLBCBasePreG GF]
     {T : Type} [Target T]
-    (bundle : PolyBundle) (hids : PolyBundle.IdsWf bundle)
-    (fuel : Nat) (prog : Program)
-    (hmono : monomorphize? T bundle fuel = .ok prog)
+    (bundle : PolyBundle) (prog : Program) (cert : MiniRust.Poly.MonoCert)
+    (hcert : MiniRust.Poly.checkMonoInst T bundle prog cert = true)
     (hInit : prog.InitOk T = true)
-    (horacle : OracleValid T (traitsStubProgram bundle) bundle)
-    (hpolyWf : BundlePolyTysWf T prog bundle.withFreshClosures)
-    (hexact : ∀ declId, OracleDeclExactNonLegacy T prog bundle.withFreshClosures declId)
+    (horacle : OracleValid T prog bundle)
+    (hpolyWf : BundlePolyTysWf T prog bundle)
+    (hexact : ∀ declId, OracleDeclExactNonLegacy T prog bundle declId)
     (hOracle : OracleNoCycleStubs bundle)
-    (hfn_lt : prog.functions.entries.length < UInt32.size)
-    (hvt_lt : prog.vtables.entries.length < UInt32.size)
-    (hglob_lt : 1 + bundle.globals.foldl (fun m g => max m g.id) 0 + prog.globals.entries.length < UInt32.size)
     (hwide : Target.WidePtrWf T)
     (TermPost : ∀ [InvGS GF] [OutputGS GF]
       [ThreadStatusGS GF] [ParLockGS GF], TerminationInfo → IProp GF)
@@ -667,16 +650,17 @@ theorem llbc_poly_verified_program_adv_1step_safety {GF : BundledGFunctors}
     (hVerify : ∀ [InvGS GF] [BasicMemGS T GF]
         [OutputGS GF] [ThreadStatusGS GF] [ParLockGS GF]
         (γt : LLBCThreadId) (pc : ProgCtx T)
-        (tbl : MonoTables) (mainId : Nat) (mainName : FnName)
+        (tbl : MiniRust.Poly.MonoTables) (mainId : Nat) (mainName : FnName)
         (pf : PolyFunction) (mainFn : Function),
-      pc.bundle = bundle.withFreshClosures →
+      pc.bundle = bundle →
       pc.env.prog = prog →
       (hpc_stdout : pc.env.stdout = .Stdout) →
       (hpc_stderr : pc.env.stderr = .Stderr) →
-      MonoBundleSoundSpec T bundle.withFreshClosures prog tbl mainId mainName →
-      findFun? bundle.withFreshClosures mainId = .ok pf →
+      MiniRust.Poly.MonoInstWith T bundle prog tbl mainId mainName →
+      findFun? bundle mainId = .ok pf →
       prog.functions.get mainName = some mainFn →
-      FunInstFull T bundle.withFreshClosures prog tbl pf { tyArgs := [], constArgs := [], traitArgs := [] } mainFn →
+      MiniRust.Poly.FunInst T bundle prog tbl pf
+        { funId := mainId, env := { tyArgs := [], constArgs := [], traitArgs := [] } } mainFn →
       ∃ (mainSpec : LFnSpec GF),
         ⊢ NaPool γt ⊤ -∗
           listSep (global_init_res T pc.env) prog.globals.entries -∗
@@ -710,17 +694,17 @@ theorem llbc_poly_verified_program_adv_1step_safety {GF : BundledGFunctors}
           (∀ msg, res1 ≠ .panic msg) ∧
           (∀ info out' err', res1 = .terminated info out' err' → TermOk info out' err')) :=
   SafeStepsIO_to_adv_1step_safety T prog TermOk
-    (llbc_poly_verify_io_monomorphize? (GF := GF) bundle hids fuel prog hmono hInit
-      horacle hpolyWf hexact hOracle hfn_lt hvt_lt hglob_lt hwide TermPost TermOk hTerm hVerify)
+    (llbc_poly_verify_io_cert (GF := GF) bundle prog cert hcert hInit
+      horacle hpolyWf hexact hOracle hwide TermPost TermOk hTerm hVerify)
 
 /-- **Kernel-Only Polymorphic No-UB / No-Panic / No-Abort + I/O Adequacy** via
-`llbc_poly_main_verify_io_step` and an explicit `MonoBundleSound` witness (no `hmono` hypothesis,
-so concrete polymorphic bundles can be verified strictly under `[propext, Classical.choice, Quot.sound]`).
+`llbc_poly_main_verify_io_step` and an explicit `MiniRust.Poly.MonoInst` witness (strictly under
+`[propext, Classical.choice, Quot.sound]`).
 Memory safety / data-race freedom hold because `hTermOk` excludes `.Ub`/`.Abort`/`.IllFormed`. -/
 theorem llbc_poly_main_verified_program_no_ub_panic_abort {T : Type} [Target T]
     (bundle : PolyBundle) (prog : Program)
     (hInit : prog.InitOk T = true)
-    (hsound : MonoBundleSound T bundle prog)
+    (hsound : MiniRust.Poly.MonoInst T bundle prog)
     (horacle : OracleValid T prog bundle)
     (hpolyWf : BundlePolyTysWf T prog bundle)
     (hexact : ∀ declId, OracleDeclExactNonLegacy T prog bundle declId)
@@ -738,16 +722,17 @@ theorem llbc_poly_main_verified_program_no_ub_panic_abort {T : Type} [Target T]
     (hWP : ∀ [InvGS LLBCGF] [BasicMemGS T LLBCGF]
         [OutputGS LLBCGF] [ThreadStatusGS LLBCGF] [ParLockGS LLBCGF]
         (γt : LLBCThreadId) (pc : ProgCtx T)
-        (tbl : MonoTables) (mainId : Nat) (mainName : FnName)
+        (tbl : MiniRust.Poly.MonoTables) (mainId : Nat) (mainName : FnName)
         (pf : PolyFunction) (mainFn : Function),
       pc.bundle = bundle →
       pc.env.prog = prog →
       (hpc_stdout : pc.env.stdout = .Stdout) →
       (hpc_stderr : pc.env.stderr = .Stderr) →
-      MonoBundleSoundSpec T bundle prog tbl mainId mainName →
+      MiniRust.Poly.MonoInstWith T bundle prog tbl mainId mainName →
       findFun? bundle mainId = .ok pf →
       prog.functions.get mainName = some mainFn →
-      FunInstFull T bundle prog tbl pf { tyArgs := [], constArgs := [], traitArgs := [] } mainFn →
+      MiniRust.Poly.FunInst T bundle prog tbl pf
+        { funId := mainId, env := { tyArgs := [], constArgs := [], traitArgs := [] } } mainFn →
       ∃ (mainSpec : LFnSpec LLBCGF),
         ⊢ NaPool γt ⊤ -∗
           listSep (global_init_res T pc.env) prog.globals.entries -∗
@@ -788,11 +773,11 @@ theorem llbc_poly_main_verified_program_no_ub_panic_abort {T : Type} [Target T]
       hwide TermPost TermOk hTerm hWP)
 
 /-- **Kernel-Only Polymorphic Raw 1-Step Trace Safety** via `llbc_poly_main_verify_io_step`
-and an explicit `MonoBundleSound` witness. Memory safety holds when `TermOk` excludes `.Ub`. -/
+and an explicit `MiniRust.Poly.MonoInst` witness. Memory safety holds when `TermOk` excludes `.Ub`. -/
 theorem llbc_poly_main_verified_program_raw_1step_safety {T : Type} [Target T]
     (bundle : PolyBundle) (prog : Program)
     (hInit : prog.InitOk T = true)
-    (hsound : MonoBundleSound T bundle prog)
+    (hsound : MiniRust.Poly.MonoInst T bundle prog)
     (horacle : OracleValid T prog bundle)
     (hpolyWf : BundlePolyTysWf T prog bundle)
     (hexact : ∀ declId, OracleDeclExactNonLegacy T prog bundle declId)
@@ -808,16 +793,17 @@ theorem llbc_poly_main_verified_program_raw_1step_safety {T : Type} [Target T]
     (hWP : ∀ [InvGS LLBCGF] [BasicMemGS T LLBCGF]
         [OutputGS LLBCGF] [ThreadStatusGS LLBCGF] [ParLockGS LLBCGF]
         (γt : LLBCThreadId) (pc : ProgCtx T)
-        (tbl : MonoTables) (mainId : Nat) (mainName : FnName)
+        (tbl : MiniRust.Poly.MonoTables) (mainId : Nat) (mainName : FnName)
         (pf : PolyFunction) (mainFn : Function),
       pc.bundle = bundle →
       pc.env.prog = prog →
       (hpc_stdout : pc.env.stdout = .Stdout) →
       (hpc_stderr : pc.env.stderr = .Stderr) →
-      MonoBundleSoundSpec T bundle prog tbl mainId mainName →
+      MiniRust.Poly.MonoInstWith T bundle prog tbl mainId mainName →
       findFun? bundle mainId = .ok pf →
       prog.functions.get mainName = some mainFn →
-      FunInstFull T bundle prog tbl pf { tyArgs := [], constArgs := [], traitArgs := [] } mainFn →
+      MiniRust.Poly.FunInst T bundle prog tbl pf
+        { funId := mainId, env := { tyArgs := [], constArgs := [], traitArgs := [] } } mainFn →
       ∃ (mainSpec : LFnSpec LLBCGF),
         ⊢ NaPool γt ⊤ -∗
           listSep (global_init_res T pc.env) prog.globals.entries -∗

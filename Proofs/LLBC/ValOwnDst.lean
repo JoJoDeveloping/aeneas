@@ -952,7 +952,7 @@ theorem resolvePoly?_array_elem_of_fuel (hFuel : BundleFuelStable T pc.bundle)
     by_cases hneg : mCount < 0
     · simp [hneg, throw, throwThe, MonadExceptOf.throw] at hres
     · simp only [hneg, ↓reduceIte] at hres
-      cases he : MiniRust.Poly.resolvePoly? T pc.bundle κ.monoEnv elem (false || mCount == 0) 63 true true with
+      cases he : MiniRust.Poly.resolvePoly? T pc.bundle κ.monoEnv elem (false || mCount == 0) 63 with
       | error e => rw [he] at hres; cases hres
       | ok rElem =>
         rw [he] at hres
@@ -1073,8 +1073,8 @@ theorem ownValPlace_array_to_ownSlicePlace_of_fuel (hFuel : BundleFuelStable T p
 /-- Classification of primitive scalar `PolyTyDef`s whose `shrPlace` / `ownPlace`
     directly unpacks to `live_place_pts` and `concretizesApp`. -/
 def isPrimScalarPolyDef : PolyTyDef → Bool
-  | .Int _ | .Bool | .Char | .RawByte | .FnDef | .FnPtr
-  | .RawPtr _ | .DynMetadata _ | .VTablePtr _ | .PtrMetadata _ => true
+  | .Int _ _ | .Bool | .Char | .RawByte | .FnDef _ | .FnPtr _ _ _ _
+  | .RawPtr _ _ | .DynMetadata _ | .VTablePtr _ | .PtrMetadata _ => true
   | _ => false
 
 theorem evalTyAppPreds_poly_shrPlace_prim_iff (κ : InstCtx T GF pc sem)
@@ -1094,7 +1094,7 @@ theorem evalTyAppPreds_poly_shrPlace_prim_iff (κ : InstCtx T GF pc sem)
   unfold evalShrPlacePoly concretizesApp concretizesPolyApp
   simp only [TyApp.polyWith_true, hres, hrl, htrs, hgp]
   cases ptyDef with
-  | Int it =>
+  | Int it _ =>
     dsimp only
     isplit
     · iintro ⟨%n, %hn, Hpts⟩; iexists (.Int n); isplitl [Hpts]; · iexact Hpts
@@ -1126,7 +1126,7 @@ theorem evalTyAppPreds_poly_shrPlace_prim_iff (κ : InstCtx T GF pc sem)
     · iintro ⟨%mv, Hpts, %b, %hb⟩; rcases hb with ⟨rfl, rfl⟩
       iexists b; isplitr; · { ipureintro; rfl }
       iexact Hpts
-  | RawPtr _ | DynMetadata _ | VTablePtr _ =>
+  | RawPtr _ _ | DynMetadata _ | VTablePtr _ =>
     dsimp only
     isplit
     · iintro ⟨%ptr, %hp, Hpts⟩
@@ -1137,7 +1137,7 @@ theorem evalTyAppPreds_poly_shrPlace_prim_iff (κ : InstCtx T GF pc sem)
     · iintro ⟨%mv, Hpts, %ptr, %hp, _⟩; rcases hp with ⟨rfl, rfl⟩
       iexists ptr; isplitr; · { ipureintro; rfl }
       iexact Hpts
-  | FnDef =>
+  | FnDef _ =>
     dsimp only
     isplit
     · iintro ⟨%hv, Hpts⟩; iexists (.Tuple []); isplitl [Hpts]; · iexact Hpts
@@ -1145,7 +1145,7 @@ theorem evalTyAppPreds_poly_shrPlace_prim_iff (κ : InstCtx T GF pc sem)
     · iintro ⟨%mv, Hpts, %hv⟩; rcases hv with ⟨rfl, rfl⟩
       isplitr; · { ipureintro; rfl }
       iexact Hpts
-  | FnPtr =>
+  | FnPtr _ _ _ _ =>
     dsimp only
     isplit
     · iintro ⟨%ptr, %hp, Hpts⟩
@@ -1181,7 +1181,7 @@ theorem evalTyAppPreds_poly_ownPlace_prim_iff (κ : InstCtx T GF pc sem)
   · rename_i heq_ol
     cases v <;> simp_all [LLBCVal.hasOuterLoan]
   cases ptyDef with
-  | Int it =>
+  | Int it _ =>
     dsimp only
     isplit
     · iintro ⟨%n, %hn, Hpts⟩; iexists (.Int n); isplitl [Hpts]; · iexact Hpts
@@ -1213,7 +1213,7 @@ theorem evalTyAppPreds_poly_ownPlace_prim_iff (κ : InstCtx T GF pc sem)
     · iintro ⟨%mv, Hpts, %b, %hb⟩; rcases hb with ⟨rfl, rfl⟩
       iexists b; isplitr; · { ipureintro; rfl }
       iexact Hpts
-  | RawPtr _ | DynMetadata _ | VTablePtr _ =>
+  | RawPtr _ _ | DynMetadata _ | VTablePtr _ =>
     dsimp only
     isplit
     · iintro ⟨%ptr, %hp, Hpts⟩
@@ -1224,7 +1224,7 @@ theorem evalTyAppPreds_poly_ownPlace_prim_iff (κ : InstCtx T GF pc sem)
     · iintro ⟨%mv, Hpts, %ptr, %hp, _⟩; rcases hp with ⟨rfl, rfl⟩
       iexists ptr; isplitr; · { ipureintro; rfl }
       iexact Hpts
-  | FnDef =>
+  | FnDef _ =>
     dsimp only
     isplit
     · iintro ⟨%hv, Hpts⟩; iexists (.Tuple []); isplitl [Hpts]; · iexact Hpts
@@ -1232,7 +1232,7 @@ theorem evalTyAppPreds_poly_ownPlace_prim_iff (κ : InstCtx T GF pc sem)
     · iintro ⟨%mv, Hpts, %hv⟩; rcases hv with ⟨rfl, rfl⟩
       isplitr; · { ipureintro; rfl }
       iexact Hpts
-  | FnPtr =>
+  | FnPtr _ _ _ _ =>
     dsimp only
     isplit
     · iintro ⟨%ptr, %hp, Hpts⟩
@@ -1526,9 +1526,9 @@ theorem shrSlicePlace_prim_iff_live_typed_slice_pts
     (fun q' p' v' => shrValPlace_prim_iff κ hres hgp hprim γt q' p' v')
 
 private theorem bigSepL2_concretizesPoly_int_iff
-    (κ : InstCtx T GF pc sem) {elem : PolyTyId} {rty : ResolvedTy} {it : IntType}
+    (κ : InstCtx T GF pc sem) {elem : PolyTyId} {rty : ResolvedTy} {it : IntType} {isPtrSized : Bool}
     (hres : κ.resolvePoly? elem false 64 = .ok rty)
-    (hgp : getPolyTy? pc.bundle elem = .ok (.Int it)) :
+    (hgp : getPolyTy? pc.bundle elem = .ok (.Int it isPtrSized)) :
     ∀ (vs : List LLBCVal) (mvs : List MrValue),
       ⌜mvs.length = vs.length⌝ ∗
         ([∗list] v; mv ∈ vs; mvs, concretizesPoly κ elem v mv) ⊣⊢@{IProp GF}
@@ -1587,9 +1587,9 @@ private theorem bigSepL2_concretizesPoly_int_iff
     `live_typed_slice_pts` for non-empty slices. -/
 theorem shrSlicePlace_int_iff_live_typed_slice_pts
     (κ : InstCtx T GF pc sem) (γt : LLBCThreadId) (q : Qp) (p : MrPlace)
-    (elem : PolyTyId) {rty : ResolvedTy} {sz : Size} {al : Align} {it : IntType}
+    (elem : PolyTyId) {rty : ResolvedTy} {sz : Size} {al : Align} {it : IntType} {isPtrSized : Bool}
     (hres : κ.resolvePoly? elem false 64 = .ok rty)
-    (hgp : getPolyTy? pc.bundle elem = .ok (.Int it))
+    (hgp : getPolyTy? pc.bundle elem = .ok (.Int it isPtrSized))
     (hlay : rty.ty.layout? T = some (.Sized sz al))
     (vs : List LLBCVal) (hne : vs ≠ [])
     (hnz : p.ptr.thin_pointer.addr ≠ 0)
@@ -2984,7 +2984,7 @@ private theorem tupleFieldsAligned_of_live_place_pts_struct
       ⌜tupleFieldsAligned T p sizedFields = true⌝ ∗ live_place_pts T pc.env p dq mv rty.ty := by
   have hres64 : κ.resolvePoly? id false (63 + 1) = .ok rty := hres
   obtain ⟨_, _, _, _, sizedFields', head', _,
-    _, _, htup', _, _, _, _, _, halign_prop, _, _, _, _, _, _, _, _, _⟩ :=
+    _, _, htup', _, _, _, _, _, halign_prop, _⟩ :=
     κ.resolvePoly?_struct_inv hgp hadt hnotBox hkind hres64
   rw [htup] at htup'; cases htup'
   have hlay_tup : rty.ty.layout? T = some (.Sized head.headSizeAndAlign.1 head.align) := by
@@ -3239,19 +3239,11 @@ private def dstConstValPointee : PointeeInfo where
 
 private def dstConstValOracleEntry : OracleEntry where
   declId := 0
-  name := "ConstVal"
-  typeArgs := []
-  typeArgPointees := []
-  typeArgPointeeOnly := []
-  typeArgNicheTrees := []
-  typeArgDynAssocs := []
-  typeArgDynAssocArgKeys := []
-  typeArgDynAssocValKeys := []
-  typeArgNominalKeys := []
-  typeArgRawMarkers := []
+  typeArgKeys := []
   constArgs := []
+  traitArgKeys := []
+  name := "ConstVal"
   traitRefs := []
-  resolvedTraitArgs := []
   monoTy := dstConstValTy
   pointeeInfo := some dstConstValPointee
   markerTraitsExact := true
@@ -3269,13 +3261,13 @@ private def dstU64Resolved : ResolvedTy where
   ty := dstU64Ty
   pointee := { layout := .Sized dstSz8 dstAl8, inhabited := true, unsafe_cells := .Sized [],
                freeze := true, unpin := true }
-  nominalKey := .int dstU64Int
+  nominalKey := .int dstU64Int false
 
 private def dstArr3Resolved : ResolvedTy where
   ty := .Array dstU64Ty 3
   pointee := { layout := .Sized (Size.fromBytesConst 24) dstAl8, inhabited := true,
                unsafe_cells := .Sized [], freeze := true, unpin := true }
-  nominalKey := .array (.int dstU64Int) 3
+  nominalKey := .array (.int dstU64Int false) 3
 
 private def dstConstValResolved : ResolvedTy where
   ty := dstConstValTy
@@ -3310,15 +3302,14 @@ private theorem dst_resolve_arr_env (env : MonoEnv) :
   dsimp only [bind, Except.bind, dstU64Resolved]
   rw [hlay]; dsimp only
   rw [hval]; simp only [Bool.false_eq_true, ↓reduceIte, hcells,
-    PointeeOnlyTree.mkArray, ReprCNicheTree.mkArray, ite_self,
     show (true || (3 : Int) == 0) = true from by decide,
     show (false && (3 : Int) != 0) = false from by decide]
   rfl
 
 private theorem dst_cv_lookup :
-    dstShowcaseBundle.oracle.lookup? 0 [] [] [] [] [] [] [] [] [] [] [] =
+    dstShowcaseBundle.oracle.lookup? 0 [] [] [] =
       some dstConstValOracleEntry := by
-  have hm : dstConstValOracleEntry.matchesKey 0 [] [] [] [] [] [] [] [] [] [] [] = true := by
+  have hm : dstConstValOracleEntry.matchesKey 0 [] [] [] = true := by
     unfold OracleEntry.matchesKey dstConstValOracleEntry
     decide
   unfold LayoutOracle.lookup?
@@ -3331,16 +3322,13 @@ private theorem dst_resolve_cv_env (env : MonoEnv) :
   unfold MiniRust.Poly.resolvePoly?
   have hget : getPolyTy? dstShowcaseBundle 2 = .ok (.Adt 0 [] [] []) := rfl
   have hadt : findAdt? dstShowcaseBundle 0 = .ok dstConstValAdt := rfl
-  have hpo : dstShowcaseBundle.hasPointeeOnly = false := rfl
-  have hre : dstShowcaseBundle.hasReprCEnum = false := rfl
   rw [hget]
   dsimp only [bind, Except.bind]
   rw [hadt]
-  dsimp only [bind, Except.bind, List.zipIdx, List.forIn_nil, List.forIn_cons, Pure.pure,
-    Except.pure, List.map]
+  dsimp only [dstConstValAdt, bind, Except.bind, List.mapM, List.mapM.loop, List.reverse,
+    List.reverseAux, Pure.pure, Except.pure]
   erw [dst_cv_lookup]
   dsimp only [dstConstValOracleEntry, dstConstValPointee]
-  rw [hpo, hre]
   rfl
 
 /-- Sanity check: `resolvePoly?` on `dstShowcaseBundle` resolves `ConstVal` (poly type 2) to `.ok _`. -/

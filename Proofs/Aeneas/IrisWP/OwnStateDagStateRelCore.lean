@@ -8,15 +8,12 @@
       `OutputKeyDom_valToSymBRelay` and `OwnAbsDagEntry_valToSymBRelay`.
   - **Section 2 (`splitProjTuple`, `splitProjRegions`, & `splitProjAdt` Adapters)**:
       `OwnAbsDagEntry_splitProjTuple`, `OwnAbsDagEntry_splitProjRegions`,
-      `SlotResEntry_splitProjAdtMergeFields`, `SlotResEntry_splitProjAdtExtractField`,
-      `OwnAbsDagEntry_splitProjAdt`, plus `InterpAbsDag_splitProj{Tuple,Regions,Adt}`.
+      `SlotResEntry_splitProjAdtNone`, `SlotResEntry_splitProjAdtMergeFields`,
+      `SlotResEntry_splitProjAdtExtractField`, `OwnAbsDagEntry_splitProjAdt`,
+      plus `InterpAbsDag_splitProj{Tuple,Regions,Adt}`.
   - **Section 3 (`ToAbsBackSync` & `extractGiveBackSlotFromCarrier?_sound`)**:
-      `extractGiveBackSlotFromCarrier?_sound`, `ToAbsBackSyncHeld`, `ToAbsBackSyncWF`,
-      `OwnAbsDagNoEdge_of_toAbsSymB_extract`, `InterpAbsDag_of_toAbsListBackSync`, and
-      `InterpAbsDag_of_toAbsBackSync`.
-  - **Section 4 (`Call` DAG Batch Push)**:
-      `EdgeResCtx.mergeDisjoint`, `EdgeResCtxWF_mergeDisjoint`, and `InterpAbsDag_pushCallDag`.
-  - **Section 5**: Silent kernel sanity canaries (`0` banned tokens).
+      `extractGiveBackSlotFromCarrier?_sound`, `dsr_toAbsSymBMap`, `dsr_toAbsSymBMap_dom`,
+      and `dsr_toAbsSymBMap_at_region` (`[P1-4]` Option A staged).
 -/
 import Proofs.Aeneas.IrisWP.OwnStateDagCombinators
 
@@ -29,7 +26,13 @@ namespace Aeneas.IrisWP
 
 open _root_.Iris _root_.Iris.Std _root_.Iris.Algebra _root_.Iris.BI _root_.Iris.ProofMode
 open _root_.IrisITree
-open _root_.Specr _root_.MiniRust _root_.MiniRust.Poly _root_.MiniRust.Iris _root_.MiniRust.LLBC
+open _root_.Specr _root_.MiniRust _root_.MiniRust.Poly _root_.MiniRust.Iris
+open _root_.MiniRust.LLBC (TypeDeclId FunDeclId GlobalDeclId TraitDeclId TraitImplId VariantId
+  FieldId LocalId BbId TypeVarId ConstVarId TraitClauseId AssocTypeId AssocConstId MethodId IntTy
+  UIntTy IntegerTy IntegerValue ScalarTy TargetInfo RefKind BuiltinTy DbVar OverflowMode BinOp
+  BorrowKind BuiltinFunId NullOp DropKind ItemMeta MarkerTraits GlobalReloc RawDiscriminator
+  RawReprOptions RuntimeChecks TypePattern FnPtr)
+open _root_.MiniRust.LLBC.Reg (Crate FunDecl)
 open _root_.LLBC _root_.LLBC.Poly _root_.LLBC.IrisExt _root_.LLBC.Showcases
 open _root_.Aeneas.HiRel _root_.Aeneas.Stdlib _root_.Aeneas.Sym _root_.Aeneas.ITree
 
@@ -1248,20 +1251,26 @@ def SplitProjAdtLoansCoh {krate : Crate} {fd : FunDecl}
     vals σ adtTy = some a_orig ∧
     ctx.adtCodec.unpackStruct? id rsArgs tsArgs csArgs trsArgs fieldTys a_orig = some origTup ∧
     ∀ r ∈ rs, ∀ adtSlotTy, adtTy.giveBackSlotTy? [r] = some adtSlotTy →
-      ∃ ty_f fSlotTy,
+      ∃ ty_f,
         fieldTys.find? (fun ty => ty.hasBorrows && ty.containsRegion r) = some ty_f ∧
-        ty_f.giveBackSlotTy? [r] = some fSlotTy ∧
-        ∀ (m_in : SlotValMap ctx) (a_field : ctx.carrier fSlotTy),
-          m_in.getTyped? (.proj σ r) fSlotTy = some a_field →
-          SlotCarrierBridgeRel env ctx bridge fSlotTy a_field →
-          ∃ updVals tup' a_new,
-            splitProjAdtMergeFields? ctx r a_field (fieldTys.zip (unpackRightProd ctx fieldTys origTup)) = some updVals ∧
-            rightProdOfTypedList? ctx fieldTys updVals = some tup' ∧
-            ctx.adtCodec.packStruct? id rsArgs tsArgs csArgs trsArgs fieldTys tup' = some a_new ∧
-            ∀ (he : adtTy.eraseSlotTy = adtSlotTy.eraseSlotTy),
-              let a_adt := cast (ctx.carrier_eq_of_eraseSlotTy_eq he) a_new
-              SlotCarrierBridgeRel env ctx bridge adtSlotTy a_adt ∧
-              (slotRes (.proj σ r) fSlotTy a_field ⊢@{IProp GF} slotRes (.proj σ r) adtSlotTy a_adt)
+        match ty_f.giveBackSlotTy? [r] with
+        | some fSlotTy =>
+          ∀ (m_in : SlotValMap ctx) (a_field : ctx.carrier fSlotTy),
+            m_in.getTyped? (.proj σ r) fSlotTy = some a_field →
+            SlotCarrierBridgeRel env ctx bridge fSlotTy a_field →
+            ∃ updVals tup' a_new,
+              splitProjAdtMergeFields? ctx r a_field (fieldTys.zip (unpackRightProd ctx fieldTys origTup)) = some updVals ∧
+              rightProdOfTypedList? ctx fieldTys updVals = some tup' ∧
+              ctx.adtCodec.packStruct? id rsArgs tsArgs csArgs trsArgs fieldTys tup' = some a_new ∧
+              ∀ (he : adtTy.eraseSlotTy = adtSlotTy.eraseSlotTy),
+                let a_adt := cast (ctx.carrier_eq_of_eraseSlotTy_eq he) a_new
+                SlotCarrierBridgeRel env ctx bridge adtSlotTy a_adt ∧
+                (slotRes (.proj σ r) fSlotTy a_field ⊢@{IProp GF} slotRes (.proj σ r) adtSlotTy a_adt)
+        | none =>
+          ∀ (he : adtTy.eraseSlotTy = adtSlotTy.eraseSlotTy),
+            let a_adt := cast (ctx.carrier_eq_of_eraseSlotTy_eq he) a_orig
+            SlotCarrierBridgeRel env ctx bridge adtSlotTy a_adt ∧
+            (⊢@{IProp GF} slotRes (.proj σ r) adtSlotTy a_adt)
 
 /-- Clean `AdtCodec` + `slotRes` contract for `splitProjAdt` on `.projBorrows`. -/
 def SplitProjAdtBorrowsCoh {krate : Crate} {fd : FunDecl}
@@ -1288,13 +1297,18 @@ def SplitProjAdtBorrowsCoh {krate : Crate} {fd : FunDecl}
 
 private def dsr_splitProjAdtPreStep {krate : Crate} {fd : FunDecl} (ctx : PolyTyCtx Eff krate fd)
     (id : TypeDeclId) (rsArgs : List RegionVar) (tsArgs : List SymTy) (csArgs : List Int)
-    (trsArgs : List SymTraitRef) (fieldTys : List SymTy) (origVals : List (Σ τ : SymTy, ctx.carrier τ))
+    (trsArgs : List SymTraitRef) (fieldTys : List SymTy)
+    (a_orig : ctx.carrier (.adt id rsArgs tsArgs csArgs trsArgs))
+    (origVals : List (Σ τ : SymTy, ctx.carrier τ))
     (σ : SymId) (accM : SlotValMap ctx) (r : RegionVar) : SlotValMap ctx :=
   let adtTy : SymTy := .adt id rsArgs tsArgs csArgs trsArgs
   match fieldTys.find? (fun ty => ty.hasBorrows && ty.containsRegion r), adtTy.giveBackSlotTy? [r] with
   | some ty_f, some adtSlotTy =>
     match ty_f.giveBackSlotTy? [r] with
-    | none => accM
+    | none =>
+      if he : adtTy.eraseSlotTy = adtSlotTy.eraseSlotTy then
+        accM.insert (.proj σ r) adtSlotTy (cast (ctx.carrier_eq_of_eraseSlotTy_eq he) a_orig)
+      else accM
     | some fSlotTy =>
       match accM.getTyped? (.proj σ r) fSlotTy with
       | none => accM
@@ -1340,13 +1354,20 @@ private def dsr_splitProjAdtPostStep {krate : Crate} {fd : FunDecl} (ctx : PolyT
 
 private theorem dsr_splitProjAdtPreStep_ne {krate : Crate} {fd : FunDecl} {ctx : PolyTyCtx Eff krate fd}
     (id : TypeDeclId) (rsArgs : List RegionVar) (tsArgs : List SymTy) (csArgs : List Int)
-    (trsArgs : List SymTraitRef) (fieldTys : List SymTy) (origVals : List (Σ τ : SymTy, ctx.carrier τ))
+    (trsArgs : List SymTraitRef) (fieldTys : List SymTy)
+    (a_orig : ctx.carrier (.adt id rsArgs tsArgs csArgs trsArgs))
+    (origVals : List (Σ τ : SymTy, ctx.carrier τ))
     (σ : SymId) (r' : RegionVar) (accM : SlotValMap ctx) {k : BackSlotKey} (hk : k ≠ .proj σ r') :
-    dsr_splitProjAdtPreStep ctx id rsArgs tsArgs csArgs trsArgs fieldTys origVals σ accM r' k = accM k := by
+    dsr_splitProjAdtPreStep ctx id rsArgs tsArgs csArgs trsArgs fieldTys a_orig origVals σ accM r' k = accM k := by
   dsimp only [dsr_splitProjAdtPreStep]
   cases fieldTys.find? (fun ty => ty.hasBorrows && ty.containsRegion r') with | none => rfl | some ty_f =>
   cases (SymTy.adt id rsArgs tsArgs csArgs trsArgs).giveBackSlotTy? [r'] with | none => rfl | some adtSlotTy =>
-  dsimp only; cases ty_f.giveBackSlotTy? [r'] with | none => rfl | some fSlotTy =>
+  dsimp only; cases ty_f.giveBackSlotTy? [r'] with
+  | none =>
+    dsimp only; split
+    · simp [SlotValMap.insert, hk]
+    · rfl
+  | some fSlotTy =>
   dsimp only; cases accM.getTyped? (.proj σ r') fSlotTy with | none => rfl | some a_field =>
   dsimp only; cases splitProjAdtMergeFields? ctx r' a_field (fieldTys.zip origVals) with | none => rfl | some updVals =>
   dsimp only; cases rightProdOfTypedList? ctx fieldTys updVals with | none => rfl | some tup' =>
@@ -1380,6 +1401,51 @@ private theorem dsr_adt_giveBack_eraseSlotTy (id : TypeDeclId) (rsArgs : List Re
   · cases hadt; rw [SymTy.eraseSlotTy.eq_def]
   · cases hadt
 
+/-- Per-region `SlotResEntry` transport for `splitProjAdtBackWrap` on `.projLoans`
+    when the matching field has `ty_f.giveBackSlotTy? [r] = none` (`a_orig` pass-through, `[P1-4]`). -/
+theorem SlotResEntry_splitProjAdtNone {krate : Crate} {fd : FunDecl}
+    (env : HiTypeEnv T GF Eff pc) (ctx : PolyTyCtx Eff krate fd)
+    (bridge : HiCarrierBridge env ctx) (L : LLBC.Loan → LLBC.Loan) (γt : LLBCThreadId)
+    (slotRes : SlotResMap ctx GF) {U : LLBC.Loan → Option Nat}
+    (id : TypeDeclId) (rsArgs : List RegionVar) (tsArgs : List SymTy) (csArgs : List Int)
+    (trsArgs : List SymTraitRef) (fieldTys : List SymTy)
+    (a_orig : ctx.carrier (.adt id rsArgs tsArgs csArgs trsArgs))
+    (origVals : List (Σ τ : SymTy, ctx.carrier τ)) (σ : SymId) (r : RegionVar)
+    (ty_f adtSlotTy : SymTy) (rs : List RegionVar) (hrs_nd : rs.Nodup) (hr : r ∈ rs)
+    (m_in : SlotValMap ctx)
+    (hfind : fieldTys.find? (fun ty => ty.hasBorrows && ty.containsRegion r) = some ty_f)
+    (hadt : (SymTy.adt id rsArgs tsArgs csArgs trsArgs).giveBackSlotTy? [r] = some adtSlotTy)
+    (hf : ty_f.giveBackSlotTy? [r] = none)
+    (hsr_none : ∀ (he : (SymTy.adt id rsArgs tsArgs csArgs trsArgs).eraseSlotTy = adtSlotTy.eraseSlotTy),
+      let a_adt := cast (ctx.carrier_eq_of_eraseSlotTy_eq he) a_orig
+      SlotCarrierBridgeRel env ctx bridge adtSlotTy a_adt ∧
+      (⊢@{IProp GF} slotRes (.proj σ r) adtSlotTy a_adt)) :
+    iprop(emp) ⊢@{IProp GF}
+      SlotResEntry env ctx bridge L γt slotRes U (.proj σ r) adtSlotTy
+        (rs.foldl (dsr_splitProjAdtPreStep ctx id rsArgs tsArgs csArgs trsArgs fieldTys a_orig origVals σ) m_in) := by
+  let step := dsr_splitProjAdtPreStep ctx id rsArgs tsArgs csArgs trsArgs fieldTys a_orig origVals σ
+  have hfold_pres : ∀ (xs : List RegionVar) (acc : SlotValMap ctx), r ∉ xs → (xs.foldl step acc) (.proj σ r) = acc (.proj σ r) := by
+    intro xs acc hr_not; induction xs generalizing acc with
+    | nil => rfl
+    | cons x _ ih =>
+      simp only [List.foldl_cons]; rw [ih _ (fun hm => hr_not (.tail _ hm))]
+      exact dsr_splitProjAdtPreStep_ne id rsArgs tsArgs csArgs trsArgs fieldTys a_orig origVals σ x acc
+        (fun heq => hr_not (by cases (BackSlotKey.proj.inj heq).2; exact .head _))
+  obtain ⟨rPre, rSuf, rfl⟩ := List.mem_iff_append.mp hr
+  simp only [List.nodup_append, List.nodup_cons] at hrs_nd
+  have he_er := dsr_adt_giveBack_eraseSlotTy id rsArgs tsArgs csArgs trsArgs r adtSlotTy hadt
+  have hstep_eq : step (rPre.foldl step m_in) r =
+      (rPre.foldl step m_in).insert (.proj σ r) adtSlotTy (cast (ctx.carrier_eq_of_eraseSlotTy_eq he_er) a_orig) := by
+    dsimp only [step, dsr_splitProjAdtPreStep]; rw [hfind, hadt]; dsimp only; rw [hf]; dsimp only; simp [he_er]
+  have hfin_eq : ((rPre ++ r :: rSuf).foldl step m_in) (.proj σ r) =
+      some ⟨adtSlotTy, cast (ctx.carrier_eq_of_eraseSlotTy_eq he_er) a_orig⟩ := by
+    rw [List.foldl_append, List.foldl_cons, hfold_pres rSuf _ hrs_nd.2.1.1, hstep_eq]; simp [SlotValMap.insert]
+  obtain ⟨hrel', Hpay⟩ := hsr_none he_er
+  iintro _; unfold SlotResEntry
+  iexists cast (ctx.carrier_eq_of_eraseSlotTy_eq he_er) a_orig
+  isplitr; · ipureintro; exact ⟨by unfold SlotValMap.getTyped?; rw [hfin_eq]; simp, hrel'⟩
+  dsimp only [LoanMutSlotPayload]; iapply Hpay
+
 /-- Per-region `SlotResEntry` transport for `splitProjAdtBackWrap` on `.projLoans`. -/
 theorem SlotResEntry_splitProjAdtMergeFields {krate : Crate} {fd : FunDecl}
     (env : HiTypeEnv T GF Eff pc) (ctx : PolyTyCtx Eff krate fd)
@@ -1387,6 +1453,7 @@ theorem SlotResEntry_splitProjAdtMergeFields {krate : Crate} {fd : FunDecl}
     (slotRes : SlotResMap ctx GF) {U : LLBC.Loan → Option Nat}
     (id : TypeDeclId) (rsArgs : List RegionVar) (tsArgs : List SymTy) (csArgs : List Int)
     (trsArgs : List SymTraitRef) (fieldTys : List SymTy)
+    (a_orig : ctx.carrier (.adt id rsArgs tsArgs csArgs trsArgs))
     (origVals : List (Σ τ : SymTy, ctx.carrier τ)) (σ : SymId) (r : RegionVar)
     (ty_f fSlotTy adtSlotTy : SymTy) (rs : List RegionVar) (hrs_nd : rs.Nodup) (hr : r ∈ rs)
     (m_in : SlotValMap ctx)
@@ -1405,14 +1472,14 @@ theorem SlotResEntry_splitProjAdtMergeFields {krate : Crate} {fd : FunDecl}
           (slotRes (.proj σ r) fSlotTy a_field ⊢@{IProp GF} slotRes (.proj σ r) adtSlotTy a_adt)) :
     SlotResEntry env ctx bridge L γt slotRes U (.proj σ r) fSlotTy m_in ⊢@{IProp GF}
       SlotResEntry env ctx bridge L γt slotRes U (.proj σ r) adtSlotTy
-        (rs.foldl (dsr_splitProjAdtPreStep ctx id rsArgs tsArgs csArgs trsArgs fieldTys origVals σ) m_in) := by
-  let step := dsr_splitProjAdtPreStep ctx id rsArgs tsArgs csArgs trsArgs fieldTys origVals σ
+        (rs.foldl (dsr_splitProjAdtPreStep ctx id rsArgs tsArgs csArgs trsArgs fieldTys a_orig origVals σ) m_in) := by
+  let step := dsr_splitProjAdtPreStep ctx id rsArgs tsArgs csArgs trsArgs fieldTys a_orig origVals σ
   have hfold_pres : ∀ (xs : List RegionVar) (acc : SlotValMap ctx), r ∉ xs → (xs.foldl step acc) (.proj σ r) = acc (.proj σ r) := by
     intro xs acc hr_not; induction xs generalizing acc with
     | nil => rfl
     | cons x _ ih =>
       simp only [List.foldl_cons]; rw [ih _ (fun hm => hr_not (.tail _ hm))]
-      exact dsr_splitProjAdtPreStep_ne id rsArgs tsArgs csArgs trsArgs fieldTys origVals σ x acc
+      exact dsr_splitProjAdtPreStep_ne id rsArgs tsArgs csArgs trsArgs fieldTys a_orig origVals σ x acc
         (fun heq => hr_not (by cases (BackSlotKey.proj.inj heq).2; exact .head _))
   obtain ⟨rPre, rSuf, rfl⟩ := List.mem_iff_append.mp hr
   simp only [List.nodup_append, List.nodup_cons] at hrs_nd
@@ -1540,18 +1607,18 @@ theorem OwnAbsDagEntry_splitProjAdt {krate : Crate} {fd : FunDecl}
       · simp only [hcp, ↓reduceIte, Option.some.injEq] at hsp; subst hsp
         obtain ⟨a_orig, origTup, hval, hunp, hmerge_all⟩ := hcodec_loans σ id rsArgs tsArgs csArgs trsArgs rs fieldTys rfl hftys
         let origVals := unpackRightProd ctx fieldTys origTup
-        let f_merge := fun m_in => rs.foldl (dsr_splitProjAdtPreStep ctx id rsArgs tsArgs csArgs trsArgs fieldTys origVals σ) m_in
+        let f_merge := fun m_in => rs.foldl (dsr_splitProjAdtPreStep ctx id rsArgs tsArgs csArgs trsArgs fieldTys a_orig origVals σ) m_in
         have henv_eq : env' = env_exec.preMapBack A.id f_merge := by
           dsimp only [splitProjAdtBackWrap] at henv'; rw [hftys, hval] at henv'; dsimp only at henv'
           rw [hunp] at henv'; dsimp only at henv'; exact (dsr_itree_pure_inj henv').symm
         rw [henv_eq]
         have hf_pres_ne : ∀ (xs : List RegionVar) m_in k, (∀ r ∈ xs, k ≠ .proj σ r) →
-            (xs.foldl (dsr_splitProjAdtPreStep ctx id rsArgs tsArgs csArgs trsArgs fieldTys origVals σ) m_in) k = m_in k := by
+            (xs.foldl (dsr_splitProjAdtPreStep ctx id rsArgs tsArgs csArgs trsArgs fieldTys a_orig origVals σ) m_in) k = m_in k := by
           intro xs m_in k hk; induction xs generalizing m_in with
           | nil => rfl
           | cons r _ ih =>
             simp only [List.foldl_cons]; rw [ih _ (fun r' hr' => hk r' (.tail _ hr'))]
-            exact dsr_splitProjAdtPreStep_ne id rsArgs tsArgs csArgs trsArgs fieldTys origVals σ r m_in (hk r (.head _))
+            exact dsr_splitProjAdtPreStep_ne id rsArgs tsArgs csArgs trsArgs fieldTys a_orig origVals σ r m_in (hk r (.head _))
         have hperm_repl := dsr_splitProjEntriesForTys_keys_perm true σ fieldTys rs hcp
         have hnil_out : (splitProjEntriesForTys true σ rs fieldTys).flatMap absOutKeysOfEntry = [] := by
           rw [List.flatMap_eq_nil_iff]; intro x hx; simp only [splitProjEntriesForTys, List.mem_filterMap] at hx
@@ -1586,10 +1653,24 @@ theorem OwnAbsDagEntry_splitProjAdt {krate : Crate} {fd : FunDecl}
                       | none => exact ih'
                       | some _ => simp only [Option.map_some, Option.map_none]; refine (WireSlotBag_cons env ctx bridge L γt slotRes _ _ m_in).1.trans ?_; iintro ⟨_, Htl⟩; iapply ih'; iexact Htl
                     | some adtSlotTy =>
-                      obtain ⟨ty_f, fSlotTy, hfind_r, hf_r, hsr_r⟩ := hmerge_all r' hr' adtSlotTy hadt_r
-                      rw [hfind_r, Option.bind_some, hf_r]
-                      refine (WireSlotBag_cons env ctx bridge L γt slotRes _ _ m_in).1.trans (.trans ?_ (WireSlotBag_cons env ctx bridge L γt slotRes _ _ (f_merge m_in)).2)
-                      exact BI.sep_mono (SlotResEntry_splitProjAdtMergeFields env ctx bridge L γt slotRes id rsArgs tsArgs csArgs trsArgs fieldTys origVals σ r' ty_f fSlotTy adtSlotTy rs hrs_nd hr' m_in hfind_r hadt_r hf_r (hsr_r m_in)) ih'
+                      obtain ⟨ty_f, hfind_r, hcase_r⟩ := hmerge_all r' hr' adtSlotTy hadt_r
+                      rw [hfind_r, Option.bind_some]
+                      cases hf_r : ty_f.giveBackSlotTy? [r'] with
+                      | none =>
+                        rw [hf_r] at hcase_r
+                        dsimp only at hcase_r
+                        simp only [Option.map_none, Option.map_some]
+                        refine .trans ?_ (WireSlotBag_cons env ctx bridge L γt slotRes (.proj σ r', adtSlotTy) _ (f_merge m_in)).2
+                        iintro Htl; isplitl []
+                        · iapply (SlotResEntry_splitProjAdtNone env ctx bridge L γt slotRes id rsArgs tsArgs csArgs trsArgs
+                            fieldTys a_orig origVals σ r' ty_f adtSlotTy rs hrs_nd hr' m_in hfind_r hadt_r hf_r hcase_r); itrivial
+                        · iapply ih'; iexact Htl
+                      | some fSlotTy =>
+                        rw [hf_r] at hcase_r
+                        dsimp only at hcase_r
+                        simp only [Option.map_some]
+                        refine (WireSlotBag_cons env ctx bridge L γt slotRes _ _ m_in).1.trans (.trans ?_ (WireSlotBag_cons env ctx bridge L γt slotRes _ _ (f_merge m_in)).2)
+                        exact BI.sep_mono (SlotResEntry_splitProjAdtMergeFields env ctx bridge L γt slotRes id rsArgs tsArgs csArgs trsArgs fieldTys a_orig origVals σ r' ty_f fSlotTy adtSlotTy rs hrs_nd hr' m_in hfind_r hadt_r hf_r (hcase_r m_in)) ih'
                 have h_in_goal_eq : (rs.filterMap fun r => ((fieldTys.find? (fun ty => ty.hasBorrows && ty.containsRegion r)).bind
                     ((Option.map fun τ_s => (BackSlotKey.proj σ r, τ_s)) ∘ fun x => SymTy.giveBackSlotTy? [r] x))) =
                     (rs.filterMap fun r => ((fieldTys.find? (fun ty => ty.hasBorrows && ty.containsRegion r)).bind

@@ -26,7 +26,13 @@ namespace Aeneas.IrisWP
 
 open _root_.Iris _root_.Iris.Std _root_.Iris.Algebra _root_.Iris.BI _root_.Iris.ProofMode
 open _root_.IrisITree
-open _root_.Specr _root_.MiniRust _root_.MiniRust.Poly _root_.MiniRust.Iris _root_.MiniRust.LLBC
+open _root_.Specr _root_.MiniRust _root_.MiniRust.Poly _root_.MiniRust.Iris
+open _root_.MiniRust.LLBC (TypeDeclId FunDeclId GlobalDeclId TraitDeclId TraitImplId VariantId
+  FieldId LocalId BbId TypeVarId ConstVarId TraitClauseId AssocTypeId AssocConstId MethodId IntTy
+  UIntTy IntegerTy IntegerValue ScalarTy TargetInfo RefKind BuiltinTy DbVar OverflowMode BinOp
+  BorrowKind BuiltinFunId NullOp DropKind ItemMeta MarkerTraits GlobalReloc RawDiscriminator
+  RawReprOptions RuntimeChecks TypePattern FnPtr)
+open _root_.MiniRust.LLBC.Reg (Crate FunDecl)
 open _root_.LLBC _root_.LLBC.Poly _root_.LLBC.IrisExt _root_.LLBC.Showcases
 open _root_.Aeneas.HiRel _root_.Aeneas.Stdlib _root_.Aeneas.Sym _root_.Aeneas.ITree
 
@@ -40,15 +46,25 @@ variable {GF : BundledGFunctors} {Eff : _root_.ITree.Effect.{0}} {krate : Crate}
     can existentially quantify over it), storing already-resolved canonical origins `o` (`[P1-5]`)
     and `retiredWires` (`[P1-3]`). -/
 structure EdgeResCtx (ctx : PolyTyCtx Eff krate fd) (GF : BundledGFunctors) : Type where
-  consumers    : AbsId → List AbsId := fun _ => []
-  edgeRes      : AbsId → AbsId → SlotValMap ctx → IProp GF := fun _ _ _ => iprop(emp)
-  innerIn      : AbsId → List (LLBC.Loan × RegionVar × SymTy) := fun _ => []
-  innerOut     : AbsId → List (LLBC.Loan × RegionVar × SymTy) := fun _ => []
-  outerPipeIn  : AbsId → List (LLBC.Loan × RegionVar × SymTy) := fun _ => []
-  outerPipeOut : AbsId → List (LLBC.Loan × RegionVar × SymTy) := fun _ => []
-  retiredWires : AbsId → List BackSlotKey := fun _ => []
+  consumers        : AbsId → List AbsId := fun _ => []
+  edgeRes          : AbsId → AbsId → SlotValMap ctx → IProp GF := fun _ _ _ => iprop(emp)
+  innerIn          : AbsId → List (LLBC.Loan × RegionVar × SymTy) := fun _ => []
+  innerOut         : AbsId → List (LLBC.Loan × RegionVar × SymTy) := fun _ => []
+  outerPipeIn      : AbsId → List (LLBC.Loan × RegionVar × SymTy) := fun _ => []
+  outerPipeOut     : AbsId → List (LLBC.Loan × RegionVar × SymTy) := fun _ => []
+  retiredWires     : AbsId → List BackSlotKey := fun _ => []
+  spWireActiveAids : List AbsId := []
+  spWireCellInv    : LLBC.Loan → RegionVar → IProp GF := fun _ _ => iprop(emp)
 
 instance {ctx : PolyTyCtx Eff krate fd} : Inhabited (EdgeResCtx ctx GF) := ⟨{}⟩
+
+noncomputable def EdgeResCtx.spWireInv {ctx : PolyTyCtx Eff krate fd} (ectx : EdgeResCtx ctx GF) : IProp GF :=
+  iprop([∗list] aid ∈ ectx.spWireActiveAids,
+    [∗list] p ∈ ectx.innerOut aid, ectx.spWireCellInv p.1 p.2.1)
+
+@[simp] theorem EdgeResCtx.spWireInv_empty {ctx : PolyTyCtx Eff krate fd} :
+    ({} : EdgeResCtx ctx GF).spWireInv ⊣⊢@{IProp GF} iprop(emp) := by
+  unfold spWireInv; exact BigSepL.bigSepL_nil
 
 /-- Every `edgeRes p c` is monotone under extensions on `.edge p c _` keys (crucial for O(1)
     parity remapping and `m_out₂.union ...` without `hedge_int`). -/
@@ -138,6 +154,15 @@ theorem EdgeResCtx.clearAbs_isClearedAt_self {ctx : PolyTyCtx Eff krate fd}
     (ectx : EdgeResCtx ctx GF) (aid : AbsId) :
     (ectx.clearAbs aid).isClearedAt aid := by
   simp [EdgeResCtx.isClearedAt, EdgeResCtx.clearAbs]
+
+theorem EdgeResCtx.spWireInv_clearAbs {ctx : PolyTyCtx Eff krate fd}
+    (ectx : EdgeResCtx ctx GF) (aid : AbsId) :
+    ectx.spWireInv ⊢@{IProp GF} (ectx.clearAbs aid).spWireInv := by
+  unfold EdgeResCtx.spWireInv; dsimp only [EdgeResCtx.clearAbs]
+  apply BigSepL.bigSepL_mono; intro _ bid _
+  by_cases h : (bid == aid) = true
+  · simp only [h, ↓reduceIte]; iintro _; iapply (BigSepL.bigSepL_nil (PROP := IProp GF)).mpr; itrivial
+  · simp only [h, Bool.false_eq_true, ↓reduceIte]; exact .rfl
 
 theorem EdgeResCtx.inWiresOf_eq_nil_of_isClearedAt {ctx : PolyTyCtx Eff krate fd}
     {ectx : EdgeResCtx ctx GF} {aid : AbsId} (hc : ectx.isClearedAt aid) :
@@ -529,10 +554,12 @@ def SymStateProjTyAt (Ω : SymState) (σ : SymId) (r : RegionVar) (τ : SymTy) :
   (SymStateHasSymBTy Ω σ τ ∧ τ.containsRegion r = true)
 
 /-- Any two projector entries in `Ω.abs` or `.symB σ τ_v` in `Ω` mentioning `(σ, r)`
-    agree on `τ.giveBackSlotTy? [r]` (`[P1-2]`, `r`-unrestricted). -/
+    with `τ₁.eqUpToRegions τ₂ = true` agree on `τ.giveBackSlotTy? [r]`
+    (`[P1-2]` / `[P1-B2(i)]`, `r`-unrestricted, `splitProjAdt`-compatible). -/
 def ProjSlotTyCoherent (Ω : SymState) : Prop :=
   ∀ (σ : SymId) (r : RegionVar) (τ₁ τ₂ : SymTy),
     SymStateProjTyAt Ω σ r τ₁ → SymStateProjTyAt Ω σ r τ₂ →
+    τ₁.eqUpToRegions τ₂ = true →
     τ₁.giveBackSlotTy? [r] = τ₂.giveBackSlotTy? [r]
 
 theorem ProjSlotTyCoherent.perm {Ω₁ Ω₂ : SymState}
@@ -586,7 +613,8 @@ def MutLoanSlotTyCoherent (env : HiTypeEnv T GF Eff pc)
       (∀ ty, hasLoanMutAt Ω ℓ ty →
         (τ₂.eqUpToRegions ty = true ∧ τ₂.eraseSlotTy = ty.eraseSlotTy) ∨
         (∃ e₁ e₂ len, τ₂ = .slice e₁ ∧ ty = .array e₂ len ∧
-          e₁.eqUpToRegions e₂ = true ∧ e₁.eraseSlotTy = e₂.eraseSlotTy ∧ U (L ℓ) = some len))
+          e₁.eqUpToRegions e₂ = true ∧ e₁.eraseSlotTy = e₂.eraseSlotTy ∧
+          e₂.hasBorrows = false ∧ U (L ℓ) = some len))
 
 theorem MutLoanSlotTyCoherent.perm {env : HiTypeEnv T GF Eff pc}
     {L : LLBC.Loan → LLBC.Loan} {U : LLBC.Loan → Option Nat}
@@ -621,10 +649,10 @@ theorem MutLoanSlotTyCoherent.congr_LU {env : HiTypeEnv T GF Eff pc}
     have hUeq := hU A₁ hA₁ ℓ v τ₂ (he ▸ he₁) hpt ⟨e_sl, hsl⟩
     simpa only [← hUeq] using hwf_sl e_sl hsl
   · intro ty hty
-    rcases hmatch ty hty with h1 | ⟨e₁', e₂', len, rfl, rfl, heq, her, hU_some⟩
+    rcases hmatch ty hty with h1 | ⟨e₁', e₂', len, rfl, rfl, heq, her, hnb, hU_some⟩
     · exact Or.inl h1
     · have hUeq := hU A₁ hA₁ ℓ v (.slice e₁') (he ▸ he₁) hpt ⟨e₁', rfl⟩
-      exact Or.inr ⟨e₁', e₂', len, rfl, rfl, heq, her, hUeq ▸ hU_some⟩
+      exact Or.inr ⟨e₁', e₂', len, rfl, rfl, heq, her, hnb, hUeq ▸ hU_some⟩
 
 end CoherencePreds
 
@@ -819,14 +847,11 @@ theorem OwnAbsShrEntry_congr_ctx
     (hΓ_symB : ∀ e ∈ A.entries, ∀ σ, ovsAbsEntryContainsSymB e σ = true → Γ_symB₁.get? σ = Γ_symB₂.get? σ)
     (hSymB_ext : ∀ e ∈ A.entries, ∀ σ entry, ovsAbsEntryContainsSymB e σ = true →
       Γ_symB₁.get? σ = some entry →
-      (∀ ℓ, entry.valSym.containsLoan ℓ = true → L₁ ℓ = L₂ ℓ) ∧
-      (∀ σ', entry.valSym.containsSym σ' = true → Γ₁.get? σ' = Γ₂.get? σ') ∧
-      (∀ ℓ, (entry.valSym.containsLoanShr ℓ = true ∨ entry.valSym.containsBorrowShrRes ℓ = true) →
-        S₁.get? (L₁ ℓ) = S₂.get? (L₂ ℓ)))
-    (hSymB_inner : ∀ e ∈ A.entries, ∀ σ entry v_in F_in, ovsAbsEntryContainsSymB e σ = true →
-      Γ_symB₁.get? σ = some entry → entry.innerSnap? = some (v_in, F_in) →
-      (∀ ℓ, v_in.containsLoan ℓ = true → L₁ ℓ = L₂ ℓ) ∧
-      (∀ ℓ, (v_in.containsLoanShr ℓ = true ∨ v_in.containsBorrowShrRes ℓ = true) →
+      (∀ ℓ, (entry.valSym.containsLoan ℓ = true ∨ entry.inner.containsLoan ℓ = true) → L₁ ℓ = L₂ ℓ) ∧
+      (∀ σ', (entry.valSym.containsSym σ' = true ∨ entry.inner.containsPlainSym σ' = true) →
+        Γ₁.get? σ' = Γ₂.get? σ') ∧
+      (∀ ℓ, (entry.valSym.containsLoanShr ℓ = true ∨ entry.valSym.containsBorrowShrRes ℓ = true ∨
+          entry.inner.containsLoanShr ℓ = true ∨ entry.inner.containsBorrowShrRes ℓ = true) →
         S₁.get? (L₁ ℓ) = S₂.get? (L₂ ℓ)))
     (hS : ∀ e ∈ A.entries, ∀ ℓ, (e.containsLoanShr ℓ = true ∨ e.containsBorrowShrRes ℓ = true) →
       S₁.get? (L₁ ℓ) = S₂.get? (L₂ ℓ))
@@ -834,7 +859,7 @@ theorem OwnAbsShrEntry_congr_ctx
     (hS_req : ∀ p ∈ shrReqs, S₁.get? (L₁ p.1) = S₂.get? (L₂ p.1)) :
     OwnAbsShrEntry env L₁ Γ₁ Γ_symB₁ S₁ γt shrReqs A fs ⊣⊢@{IProp GF}
       OwnAbsShrEntry env L₂ Γ₂ Γ_symB₂ S₂ γt shrReqs A fs := by
-  have hent := InterpAbsEntriesF_congr_ctx env γt fs hL hΓ hΓ_symB hSymB_ext hSymB_inner hS
+  have hent := InterpAbsEntriesF_congr_ctx env γt fs hL hΓ hΓ_symB hSymB_ext hS
   cases shrReqs with
   | nil => exact hent
   | cons p reqs =>
@@ -929,14 +954,11 @@ theorem InterpAbsShrDag_congr_ctx
       Γ_symB₁.get? σ = Γ_symB₂.get? σ)
     (hSymB_ext : ∀ A ∈ Ω.abs, ∀ e ∈ A.entries, ∀ σ entry, ovsAbsEntryContainsSymB e σ = true →
       Γ_symB₁.get? σ = some entry →
-      (∀ ℓ, entry.valSym.containsLoan ℓ = true → L₁ ℓ = L₂ ℓ) ∧
-      (∀ σ', entry.valSym.containsSym σ' = true → Γ₁.get? σ' = Γ₂.get? σ') ∧
-      (∀ ℓ, (entry.valSym.containsLoanShr ℓ = true ∨ entry.valSym.containsBorrowShrRes ℓ = true) →
-        S₁.get? (L₁ ℓ) = S₂.get? (L₂ ℓ)))
-    (hSymB_inner : ∀ A ∈ Ω.abs, ∀ e ∈ A.entries, ∀ σ entry v_in F_in, ovsAbsEntryContainsSymB e σ = true →
-      Γ_symB₁.get? σ = some entry → entry.innerSnap? = some (v_in, F_in) →
-      (∀ ℓ, v_in.containsLoan ℓ = true → L₁ ℓ = L₂ ℓ) ∧
-      (∀ ℓ, (v_in.containsLoanShr ℓ = true ∨ v_in.containsBorrowShrRes ℓ = true) →
+      (∀ ℓ, (entry.valSym.containsLoan ℓ = true ∨ entry.inner.containsLoan ℓ = true) → L₁ ℓ = L₂ ℓ) ∧
+      (∀ σ', (entry.valSym.containsSym σ' = true ∨ entry.inner.containsPlainSym σ' = true) →
+        Γ₁.get? σ' = Γ₂.get? σ') ∧
+      (∀ ℓ, (entry.valSym.containsLoanShr ℓ = true ∨ entry.valSym.containsBorrowShrRes ℓ = true ∨
+          entry.inner.containsLoanShr ℓ = true ∨ entry.inner.containsBorrowShrRes ℓ = true) →
         S₁.get? (L₁ ℓ) = S₂.get? (L₂ ℓ)))
     (hS : ∀ A ∈ Ω.abs, ∀ e ∈ A.entries, ∀ ℓ,
       (e.containsLoanShr ℓ = true ∨ e.containsBorrowShrRes ℓ = true) →
@@ -950,21 +972,18 @@ theorem InterpAbsShrDag_congr_ctx
       (∀ A ∈ Ω.abs, ∀ e ∈ A.entries, ∀ σ, ovsAbsEntryContainsSymB e σ = true → Γba.get? σ = Γbb.get? σ) →
       (∀ A ∈ Ω.abs, ∀ e ∈ A.entries, ∀ σ entry, ovsAbsEntryContainsSymB e σ = true →
         Γba.get? σ = some entry →
-        (∀ ℓ, entry.valSym.containsLoan ℓ = true → La ℓ = Lb ℓ) ∧
-        (∀ σ', entry.valSym.containsSym σ' = true → Γa.get? σ' = Γb.get? σ') ∧
-        (∀ ℓ, (entry.valSym.containsLoanShr ℓ = true ∨ entry.valSym.containsBorrowShrRes ℓ = true) →
-          Sa.get? (La ℓ) = Sb.get? (Lb ℓ))) →
-      (∀ A ∈ Ω.abs, ∀ e ∈ A.entries, ∀ σ entry v_in F_in, ovsAbsEntryContainsSymB e σ = true →
-        Γba.get? σ = some entry → entry.innerSnap? = some (v_in, F_in) →
-        (∀ ℓ, v_in.containsLoan ℓ = true → La ℓ = Lb ℓ) ∧
-        (∀ ℓ, (v_in.containsLoanShr ℓ = true ∨ v_in.containsBorrowShrRes ℓ = true) →
+        (∀ ℓ, (entry.valSym.containsLoan ℓ = true ∨ entry.inner.containsLoan ℓ = true) → La ℓ = Lb ℓ) ∧
+        (∀ σ', (entry.valSym.containsSym σ' = true ∨ entry.inner.containsPlainSym σ' = true) →
+          Γa.get? σ' = Γb.get? σ') ∧
+        (∀ ℓ, (entry.valSym.containsLoanShr ℓ = true ∨ entry.valSym.containsBorrowShrRes ℓ = true ∨
+            entry.inner.containsLoanShr ℓ = true ∨ entry.inner.containsBorrowShrRes ℓ = true) →
           Sa.get? (La ℓ) = Sb.get? (Lb ℓ))) →
       (∀ A ∈ Ω.abs, ∀ e ∈ A.entries, ∀ ℓ,
         (e.containsLoanShr ℓ = true ∨ e.containsBorrowShrRes ℓ = true) →
         Sa.get? (La ℓ) = Sb.get? (Lb ℓ)) →
       InterpAbsShrDag env La Γa Γba Sa γt shrReqs F_abs Ω ⊢@{IProp GF}
         InterpAbsShrDag env Lb Γb Γbb Sb γt shrReqs F_abs Ω := by
-    intro La Lb Γa Γb Γba Γbb Sa Sb hLab hΓab hΓbab hExtab hInab hSab
+    intro La Lb Γa Γb Γba Γbb Sa Sb hLab hΓab hΓbab hExtab hSab
     unfold InterpAbsShrDag
     iintro ⟨%⟨hnd, hmem, hfr⟩, Hlist⟩
     isplitr; · ipureintro; exact ⟨hnd, hmem, hfr⟩
@@ -974,7 +993,7 @@ theorem InterpAbsShrDag_congr_ctx
       refine (OwnAbsShrEntry_congr_ctx env γt (shrReqs A.id) A (F_abs A.id)
         (fun e he ℓ hcl => hLab ℓ ((mem_allLoans_iff_containsLoan Ω ℓ).mpr
           (Or.inr (Or.inr (Or.inr ⟨A, hA, List.any_eq_true.mpr ⟨e, he, hcl⟩⟩)))))
-        (hΓab A hA) (hΓbab A hA) (hExtab A hA) (hInab A hA) (hSab A hA)
+        (hΓab A hA) (hΓbab A hA) (hExtab A hA) (hSab A hA)
         (fun p hp => by
           obtain ⟨snap, hsn⟩ := hmem A hA p hp
           exact hLab p.1 ((mem_allLoans_iff_containsLoan Ω p.1).mpr
@@ -984,7 +1003,7 @@ theorem InterpAbsShrDag_congr_ctx
           exact hSab A hA (.loanShr p.1 snap) hsn p.1 (Or.inl (by simp [AbsProjEntry.containsLoanShr])))).1
     iapply (dag_bigSepL_congr hcongr)
     iexact Hlist
-  exact ⟨hdir L₁ L₂ Γ₁ Γ₂ Γ_symB₁ Γ_symB₂ S₁ S₂ hL hΓ hΓ_symB hSymB_ext hSymB_inner hS,
+  exact ⟨hdir L₁ L₂ Γ₁ Γ₂ Γ_symB₁ Γ_symB₂ S₁ S₂ hL hΓ hΓ_symB hSymB_ext hS,
     hdir L₂ L₁ Γ₂ Γ₁ Γ_symB₂ Γ_symB₁ S₂ S₁
       (fun ℓ hℓ => (hL ℓ hℓ).symm)
       (fun A hA e he σ hs => (hΓ A hA e he σ hs).symm)
@@ -993,10 +1012,6 @@ theorem InterpAbsShrDag_congr_ctx
         have hget₁ : Γ_symB₁.get? σ = some entry := (hΓ_symB A hA e he σ hs).symm ▸ hget₂
         have hext := hSymB_ext A hA e he σ entry hs hget₁
         exact ⟨fun ℓ h => (hext.1 ℓ h).symm, fun σ' h => (hext.2.1 σ' h).symm, fun ℓ h => (hext.2.2 ℓ h).symm⟩)
-      (fun A hA e he σ entry v_in F_in hs hget₂ hin => by
-        have hget₁ : Γ_symB₁.get? σ = some entry := (hΓ_symB A hA e he σ hs).symm ▸ hget₂
-        have hinn := hSymB_inner A hA e he σ entry v_in F_in hs hget₁ hin
-        exact ⟨fun ℓ h => (hinn.1 ℓ h).symm, fun ℓ h => (hinn.2 ℓ h).symm⟩)
       (fun A hA e he ℓ h => (hS A hA e he ℓ h).symm)⟩
 
 /-! ## Section 4: Structural, Congruence, Permutation, & Focusing Lemmas -/
@@ -2274,9 +2289,9 @@ theorem MutLoanSlotTyCoherent_slotResEntry_compat {krate : Crate} {fd : FunDecl}
   have hℓ : ℓ ∈ Ω.allLoans := (mem_allLoans_iff_containsLoan Ω ℓ).mpr
     (Or.inr (Or.inr (Or.inr ⟨A₁, hA₁, List.any_eq_true.mpr ⟨.borrowMut ℓ v, he₁, by simp [AbsProjEntry.containsLoan]⟩⟩)))
   refine ⟨τ₂, hτ₂, SlotResEntry_mutLoan_compat hEnv hRes ?_ hℓ⟩
-  rcases hmatch ty hloan with ⟨heq, her⟩ | ⟨e₁, e₂, len, rfl, rfl, heq_e, her_e, hU_some⟩
+  rcases hmatch ty hloan with ⟨heq, her⟩ | ⟨e₁, e₂, len, rfl, rfl, heq_e, her_e, hnb_e, hU_some⟩
   · exact Or.inl ⟨heq, her⟩
-  · refine Or.inr ⟨e₁, e₂, len, rfl, rfl, heq_e, her_e, hU_some, fun H_elem he2 => ?_⟩
+  · refine Or.inr ⟨e₁, e₂, len, rfl, rfl, heq_e, her_e, hnb_e, hU_some, fun H_elem he2 => ?_⟩
     rcases hwf_sl e₁ rfl with hnone | ⟨len', hlen', hwf⟩
     · rw [hU_some] at hnone; cases hnone
     · rw [hU_some] at hlen'; cases hlen'
@@ -2545,10 +2560,8 @@ private theorem dag_interpAbsEntryF_substLoan_symB (env : HiTypeEnv T GF Eff pc)
     (hL_new : L' ℓ_new = L ℓ_old) (hL_ne : ∀ ℓ, ℓ ≠ ℓ_new → L' ℓ = L ℓ)
     (hfresh : e.containsLoan ℓ_new = false)
     (hfresh_symB : ∀ σ entry, ovsAbsEntryContainsSymB e σ = true →
-      Γ_symB.get? σ = some entry → entry.valSym.containsLoan ℓ_new = false)
-    (hfresh_symB_inner : ∀ σ entry v_in F_in, ovsAbsEntryContainsSymB e σ = true →
-      Γ_symB.get? σ = some entry → entry.innerSnap? = some (v_in, F_in) →
-      v_in.containsLoan ℓ_new = false) :
+      Γ_symB.get? σ = some entry →
+      entry.valSym.containsLoan ℓ_new = false ∧ entry.inner.containsLoan ℓ_new = false) :
     InterpAbsEntryF env L' Γ (Γ_symB.substLoan ℓ_new ℓ_old) S γt (e.substLoan ℓ_new ℓ_old)
         (f.substLoan ℓ_new ℓ_old) ⊣⊢@{IProp GF}
       InterpAbsEntryF env L Γ Γ_symB S γt e f := by
@@ -2558,16 +2571,16 @@ private theorem dag_interpAbsEntryF_substLoan_symB (env : HiTypeEnv T GF Eff pc)
     have hne : ℓ ≠ ℓ_new := fun heq => by subst heq; simp [AbsProjEntry.containsLoan] at hfresh
     rw [ovs_substLoan_loan_eq hL_new hL_ne hne]
     cases f with
-    | none | shr _ => exact .rfl
     | sub _ => dsimp only [AbsEntryFrac.substLoan]; cases S.get? (L ℓ) <;> exact .rfl
+    | _ => dsimp only [AbsEntryFrac.substLoan]; exact .rfl
   | borrowMut ℓ val =>
     dsimp only [AbsProjEntry.substLoan]
     by_cases hig : ∃ t, val = .ignored t
     · obtain ⟨t, rfl⟩ := hig
       simp only [SymVal.substLoan, InterpAbsEntryF]
       cases f with
-      | none | shr _ => exact .rfl
       | sub _ => isplit <;> iintro %hf <;> cases hf
+      | _ => dsimp only [AbsEntryFrac.substLoan]; exact .rfl
     · have hne_ig : ∀ t, val ≠ .ignored t := fun t h => hig ⟨t, h⟩
       have hne_sub : ∀ t, val.substLoan ℓ_new ℓ_old ≠ .ignored t := fun t heq => by
         rw [ovs_substLoan_eq_ignored_iff] at heq; exact hne_ig t heq
@@ -2584,10 +2597,10 @@ private theorem dag_interpAbsEntryF_substLoan_symB (env : HiTypeEnv T GF Eff pc)
           hrwL val hne_ig L Γ_symB f]
       simp only [AbsProjEntry.containsLoan, Bool.or_eq_false_iff, beq_eq_false_iff_ne] at hfresh
       have hfr_symB : ∀ σ entry, val.containsSymB σ = true →
-          Γ_symB.get? σ = some entry → entry.valSym.containsLoan ℓ_new = false :=
+          Γ_symB.get? σ = some entry →
+          entry.valSym.containsLoan ℓ_new = false ∧ entry.inner.containsLoan ℓ_new = false :=
         fun σ entry hs => hfresh_symB σ entry (by simpa [ovsAbsEntryContainsSymB] using hs)
       cases f with
-      | none | shr _ => exact .rfl
       | sub F_in =>
         dsimp only [AbsEntryFrac.substLoan]
         isplit <;> iintro ⟨%τ_v, %v_llbc, H⟩ <;> iexists τ_v, v_llbc
@@ -2597,18 +2610,19 @@ private theorem dag_interpAbsEntryF_substLoan_symB (env : HiTypeEnv T GF Eff pc)
         · iapply (OwnValLoanFrac_substLoan_rename_symB env Γ Γ_symB S γt F_in val τ_v v_llbc ℓ_new ℓ_old
             hL_new hL_ne hfresh.2 hfr_symB).mpr
           iexact H
+      | _ => dsimp only [AbsEntryFrac.substLoan]; exact .rfl
   | loanShr ℓ snap =>
     dsimp only [AbsProjEntry.substLoan, InterpAbsEntryF]
     simp only [AbsProjEntry.containsLoan, Bool.or_eq_false_iff, beq_eq_false_iff_ne] at hfresh
     have hL_eq := ovs_substLoan_loan_eq hL_new hL_ne hfresh.1.symm
     have hfr_symB : ∀ σ entry, snap.containsSymB σ = true →
-        Γ_symB.get? σ = some entry → entry.valSym.containsLoan ℓ_new = false :=
+        Γ_symB.get? σ = some entry →
+        entry.valSym.containsLoan ℓ_new = false ∧ entry.inner.containsLoan ℓ_new = false :=
       fun σ entry hs => hfresh_symB σ entry (by simpa [ovsAbsEntryContainsSymB] using hs)
     rw [hL_eq]
     cases S.get? (L ℓ) with
     | none =>
       cases f with
-      | none | shr _ => exact .rfl
       | sub F_in =>
         dsimp only [AbsEntryFrac.substLoan]
         isplit <;> iintro ⟨%τ_s, %u_s, H⟩ <;> iexists τ_s, u_s
@@ -2616,17 +2630,17 @@ private theorem dag_interpAbsEntryF_substLoan_symB (env : HiTypeEnv T GF Eff pc)
             hL_new hL_ne hfresh.2 hfr_symB).mp; iexact H
         · iapply (OwnValLoanFrac_substLoan_rename_symB env Γ Γ_symB S γt F_in snap τ_s u_s ℓ_new ℓ_old
             hL_new hL_ne hfresh.2 hfr_symB).mpr; iexact H
+      | _ => dsimp only [AbsEntryFrac.substLoan]; exact .rfl
     | some pin =>
       cases hos : pin.ownsSnap with
       | true =>
         simp only [hos, ↓reduceIte]
         cases f with
-        | none | shr _ => exact .rfl
         | sub _ => isplit <;> iintro %hf <;> cases hf
+        | _ => dsimp only [AbsEntryFrac.substLoan]; exact .rfl
       | false =>
         simp only [hos, Bool.false_eq_true, ↓reduceIte]
         cases f with
-        | none | shr _ => exact .rfl
         | sub F_in =>
           dsimp only [AbsEntryFrac.substLoan]
           isplit <;> iintro ⟨%τ_s, H⟩ <;> iexists τ_s
@@ -2634,10 +2648,10 @@ private theorem dag_interpAbsEntryF_substLoan_symB (env : HiTypeEnv T GF Eff pc)
               ℓ_new ℓ_old hL_new hL_ne hfresh.2 hfr_symB).mp; iexact H
           · iapply (OwnValLoanFrac_substLoan_rename_symB env Γ Γ_symB S γt F_in snap τ_s pin.valLlbc
               ℓ_new ℓ_old hL_new hL_ne hfresh.2 hfr_symB).mpr; iexact H
+        | _ => dsimp only [AbsEntryFrac.substLoan]; exact .rfl
   | projBorrows σ ty R =>
     dsimp only [AbsProjEntry.substLoan, InterpAbsEntryF]
     cases f with
-    | shr _ | sub _ => isplit <;> iintro ⟨%hf, _⟩ <;> cases hf
     | none =>
       dsimp only [AbsEntryFrac.substLoan, InterpAbsEntry]
       rw [SymBValEnv.get?_substLoan]
@@ -2646,22 +2660,22 @@ private theorem dag_interpAbsEntryF_substLoan_symB (env : HiTypeEnv T GF Eff pc)
       | some entry =>
         dsimp only [Option.map_some]
         have hfr_e := hfresh_symB σ entry (by simp [ovsAbsEntryContainsSymB]) hget
-        rw [symBInnerTokBag_substLoan env.krate S γt R entry ℓ_new ℓ_old hL_new hL_ne (fun v_in F_in hsn =>
-          Bool.eq_false_iff.mpr fun hc => by
-            have hl := SymVal.containsLoan_of_containsBorrowShrRes hc
-            rw [hfresh_symB_inner σ entry v_in F_in (by simp [ovsAbsEntryContainsSymB]) hget hsn] at hl
-            cases hl)]
+        rw [symBInnerTokBag_substLoan env.krate S γt R entry ℓ_new ℓ_old hL_new hL_ne
+          (Bool.eq_false_iff.mpr fun hc => by
+            have := SymBInnerSnap.containsLoan_of_containsBorrowShrRes hc
+            rw [hfr_e.2] at this; cases this)]
         dsimp only [SymBValEntry.substLoan]
         rw [typedValShrTokBag_substLoan env.krate S γt R entry.fracMap ℓ_new ℓ_old hL_new hL_ne
           entry.valSym entry.origTy (Bool.eq_false_iff.mpr fun hc => by
             have hl := SymVal.containsLoan_of_containsBorrowShrRes hc
-            rw [hfr_e] at hl; cases hl)]
+            rw [hfr_e.1] at hl; cases hl)]
         exact .rfl
+    | parked | shr _ | sub _ => dsimp only [AbsEntryFrac.substLoan]; isplit <;> iintro ⟨%hf, _⟩ <;> cases hf
   | loanMut _ _ | projLoans _ _ _ | symProj _ _ _ _ =>
     dsimp only [AbsProjEntry.substLoan, InterpAbsEntryF, InterpAbsEntry]
     cases f with
-    | none => exact .rfl
-    | shr _ | sub _ => isplit <;> iintro ⟨%hf, _⟩ <;> cases hf
+    | sub _ => isplit <;> iintro ⟨%hf, _⟩ <;> cases hf
+    | _ => dsimp only [AbsEntryFrac.substLoan]; exact .rfl
 
 private theorem dag_interpAbsEntriesF_substLoan_symB (env : HiTypeEnv T GF Eff pc)
     {L L' : LLBC.Loan → LLBC.Loan} (Γ : SymValTypedEnv T GF Eff pc)
@@ -2670,10 +2684,8 @@ private theorem dag_interpAbsEntriesF_substLoan_symB (env : HiTypeEnv T GF Eff p
     (hL_new : L' ℓ_new = L ℓ_old) (hL_ne : ∀ ℓ, ℓ ≠ ℓ_new → L' ℓ = L ℓ)
     (hfresh : ∀ e ∈ es, e.containsLoan ℓ_new = false)
     (hfresh_symB : ∀ e ∈ es, ∀ σ entry, ovsAbsEntryContainsSymB e σ = true →
-      Γ_symB.get? σ = some entry → entry.valSym.containsLoan ℓ_new = false)
-    (hfresh_symB_inner : ∀ e ∈ es, ∀ σ entry v_in F_in, ovsAbsEntryContainsSymB e σ = true →
-      Γ_symB.get? σ = some entry → entry.innerSnap? = some (v_in, F_in) →
-      v_in.containsLoan ℓ_new = false) :
+      Γ_symB.get? σ = some entry →
+      entry.valSym.containsLoan ℓ_new = false ∧ entry.inner.containsLoan ℓ_new = false) :
     InterpAbsEntriesF env L' Γ (Γ_symB.substLoan ℓ_new ℓ_old) S γt
         (es.map (AbsProjEntry.substLoan ℓ_new ℓ_old))
         (fs.map (AbsEntryFrac.substLoan ℓ_new ℓ_old)) ⊣⊢@{IProp GF}
@@ -2691,9 +2703,8 @@ private theorem dag_interpAbsEntriesF_substLoan_symB (env : HiTypeEnv T GF Eff p
       refine (InterpAbsEntriesF_cons ..).trans ?_
       refine BI.BiEntails.trans (BI.sep_congr
         (dag_interpAbsEntryF_substLoan_symB env Γ Γ_symB S γt e f ℓ_new ℓ_old hL_new hL_ne
-          (hfresh e (.head _)) (hfresh_symB e (.head _)) (hfresh_symB_inner e (.head _)))
-        (ih fs (fun g hg => hfresh g (.tail _ hg)) (fun g hg => hfresh_symB g (.tail _ hg))
-          (fun g hg => hfresh_symB_inner g (.tail _ hg)))) ?_
+          (hfresh e (.head _)) (hfresh_symB e (.head _)))
+        (ih fs (fun g hg => hfresh g (.tail _ hg)) (fun g hg => hfresh_symB g (.tail _ hg)))) ?_
       exact (InterpAbsEntriesF_cons ..).symm
 
 theorem InterpAbsShrDag_substLoan
@@ -2705,10 +2716,8 @@ theorem InterpAbsShrDag_substLoan
     (hfresh : Ω.LoanFresh ℓ_new)
     (hL_new : L' ℓ_new = L ℓ_old) (hL_ne : ∀ ℓ, ℓ ≠ ℓ_new → L' ℓ = L ℓ)
     (hfresh_symB : ∀ A ∈ Ω.abs, ∀ e ∈ A.entries, ∀ σ entry, ovsAbsEntryContainsSymB e σ = true →
-      Γ_symB.get? σ = some entry → entry.valSym.containsLoan ℓ_new = false)
-    (hfresh_symB_inner : ∀ A ∈ Ω.abs, ∀ e ∈ A.entries, ∀ σ entry v_in F_in,
-      ovsAbsEntryContainsSymB e σ = true → Γ_symB.get? σ = some entry →
-      entry.innerSnap? = some (v_in, F_in) → v_in.containsLoan ℓ_new = false) :
+      Γ_symB.get? σ = some entry →
+      entry.valSym.containsLoan ℓ_new = false ∧ entry.inner.containsLoan ℓ_new = false) :
     InterpAbsShrDag env L Γ Γ_symB S γt shrReqs F_abs Ω ⊢@{IProp GF}
       InterpAbsShrDag env L' Γ (Γ_symB.substLoan ℓ_new ℓ_old) S γt
         (fun aid => (shrReqs aid).map fun (ℓ, q) => (if ℓ == ℓ_old then ℓ_new else ℓ, q))
@@ -2793,7 +2802,7 @@ theorem InterpAbsShrDag_substLoan
           (A.substLoan ℓ_new ℓ_old).entries (F_abs' A.id) ⊣⊢@{IProp GF}
           InterpAbsEntriesF env L Γ Γ_symB S γt A.entries (F_abs A.id) :=
         dag_interpAbsEntriesF_substLoan_symB env Γ Γ_symB S γt A.entries (F_abs A.id) ℓ_new ℓ_old
-          hL_new hL_ne (hfr_abs A hA) (hfresh_symB A hA) (hfresh_symB_inner A hA)
+          hL_new hL_ne (hfr_abs A hA) (hfresh_symB A hA)
       have hreq : ∀ reqs : List (LLBC.Loan × Qp),
           (∀ p ∈ reqs, p.1 ≠ ℓ_new) →
           InterpAbsLoanShrIn S L' γt (reqs.map fun (ℓ, q) => (if ℓ == ℓ_old then ℓ_new else ℓ, q)) ⊣⊢@{IProp GF}
@@ -2872,9 +2881,9 @@ private theorem dag_containsSym_list_false {σ : SymId} {fs : List SymVal}
 
 private theorem dag_substSymB_slice_match_iff (σ_new σ_old : SymId) (v : SymVal) (N : Nat) :
     (match v.substSymB σ_new σ_old with
-      | .slice _ es => es.length = N | .sym _ _ | .symB _ _ | .ignored _ => True | _ => False) ↔
+      | .slice _ es => es.length = N | _ => True) ↔
       (match v with
-      | .slice _ es => es.length = N | .sym _ _ | .symB _ _ | .ignored _ => True | _ => False) := by
+      | .slice _ es => es.length = N | _ => True) := by
   cases v <;> simp [SymVal.substSymB]
 
 private theorem dag_substSymB_eq_ignored_iff (σ_new σ_old : SymId) (v : SymVal) (t : SymTy) :
@@ -2927,17 +2936,25 @@ mutual
         · subst h; simp only [beq_self_eq_true, ↓reduceIte]; exact hΓB_new
         · simp only [beq_false_of_ne h, Bool.false_eq_true, ↓reduceIte]; exact hΓB_ne σ hfresh.symm
       rw [hget_eq]
-      isplit <;> iintro ⟨%e, %hg, H⟩ <;> iexists e <;> (isplitr; · { ipureintro; exact hg })
-      · iapply (OwnValLoanFrac_congr_ctx env γt (fun _ _ => rfl) (fun _ _ => rfl)
-          (fun σ' hs' => False.elim (by rw [dag_containsSymB_false_of_hasNoSymB e.valSym e.noSymB σ'] at hs'; cases hs'))
-          (fun σ' _ hs' _ => False.elim (by rw [dag_containsSymB_false_of_hasNoSymB e.valSym e.noSymB σ'] at hs'; cases hs'))
-          (fun _ _ => rfl) (fun _ _ => rfl)).1
-        iexact H
-      · iapply (OwnValLoanFrac_congr_ctx env γt (fun _ _ => rfl) (fun _ _ => rfl)
-          (fun σ' hs' => False.elim (by rw [dag_containsSymB_false_of_hasNoSymB e.valSym e.noSymB σ'] at hs'; cases hs'))
-          (fun σ' _ hs' _ => False.elim (by rw [dag_containsSymB_false_of_hasNoSymB e.valSym e.noSymB σ'] at hs'; cases hs'))
-          (fun _ _ => rfl) (fun _ _ => rfl)).2
-        iexact H
+      isplit <;> iintro ⟨%e, %hg, H, Hin⟩ <;> iexists e <;> (isplitr; · { ipureintro; exact hg })
+      · isplitl [H]
+        · iapply (ownValLoanFracCore_congr_ctx (Γ_symB₁ := Γ_symB') (Γ_symB₂ := Γ_symB) env γt false (fun _ _ => rfl) (fun _ _ => rfl)
+            (fun σ' hs' => False.elim (by rw [dag_containsSymB_false_of_hasNoSymB e.valSym e.noSymB σ'] at hs'; cases hs'))
+            (fun σ' _ hs' _ => False.elim (by rw [dag_containsSymB_false_of_hasNoSymB e.valSym e.noSymB σ'] at hs'; cases hs'))
+            (fun _ _ => rfl) (fun _ _ => rfl)).1
+          iexact H
+        · iapply (OwnSymBInner_congr_ctx (Γ_symB₁ := Γ_symB') (Γ_symB₂ := Γ_symB) env γt e.inner e.valSym e.origTy
+            (fun _ _ => rfl) (fun _ _ => rfl) (fun _ _ => rfl)).1
+          iexact Hin
+      · isplitl [H]
+        · iapply (ownValLoanFracCore_congr_ctx (Γ_symB₁ := Γ_symB') (Γ_symB₂ := Γ_symB) env γt false (fun _ _ => rfl) (fun _ _ => rfl)
+            (fun σ' hs' => False.elim (by rw [dag_containsSymB_false_of_hasNoSymB e.valSym e.noSymB σ'] at hs'; cases hs'))
+            (fun σ' _ hs' _ => False.elim (by rw [dag_containsSymB_false_of_hasNoSymB e.valSym e.noSymB σ'] at hs'; cases hs'))
+            (fun _ _ => rfl) (fun _ _ => rfl)).2
+          iexact H
+        · iapply (OwnSymBInner_congr_ctx (Γ_symB₁ := Γ_symB') (Γ_symB₂ := Γ_symB) env γt e.inner e.valSym e.origTy
+            (fun _ _ => rfl) (fun _ _ => rfl) (fun _ _ => rfl)).2
+          iexact Hin
     | F, .box inner, τ, v_llbc, hfresh => by
       refine dag_stripPatterns_substSymB env L Γ Γ_symB Γ_symB' S γt F (.box inner) v_llbc σ_new σ_old τ
         (fun _ _ _ _ => by simp [SymVal.substSymB])
@@ -2989,7 +3006,7 @@ mutual
               isplit <;> iintro ⟨%ℓ_w, %p', %v_in, %hv, #Ha, Hdisj, Hpl, Hrec⟩ <;>
                 iexists ℓ_w, p', v_in <;> (isplitr; · { ipureintro; exact hv }) <;> (isplitr; · iexact Ha)
               · isplitl [Hdisj]
-                · icases Hdisj with ⟨%heq | ⟨%p_thin, %N, %arrMiniTy, %id, %off, #Ht, #Hpm, %hmeta, %hw, %hal, %hlen, %harrTy⟩⟩
+                · icases Hdisj with ⟨%heq | ⟨%p_thin, %N, %arrMiniTy, %id, %off, #Ht, #Hpm, %⟨hmeta, hw, hal, hlen, harrTy⟩⟩⟩
                   · ileft; ipureintro; exact heq
                   · iright; iexists p_thin, N, arrMiniTy, id, off; isplitr; · iexact Ht
                     isplitr; · iexact Hpm
@@ -2997,7 +3014,7 @@ mutual
                 isplitl [Hpl]; · iexact Hpl
                 iapply (ih v_in).mp; iexact Hrec
               · isplitl [Hdisj]
-                · icases Hdisj with ⟨%heq | ⟨%p_thin, %N, %arrMiniTy, %id, %off, #Ht, #Hpm, %hmeta, %hw, %hal, %hlen, %harrTy⟩⟩
+                · icases Hdisj with ⟨%heq | ⟨%p_thin, %N, %arrMiniTy, %id, %off, #Ht, #Hpm, %⟨hmeta, hw, hal, hlen, harrTy⟩⟩⟩
                   · ileft; ipureintro; exact heq
                   · iright; iexists p_thin, N, arrMiniTy, id, off; isplitr; · iexact Ht
                     isplitr; · iexact Hpm
@@ -3171,7 +3188,6 @@ private theorem dag_interpAbsEntryF_substSymB (env : HiTypeEnv T GF Eff pc)
     simp only [AbsProjEntry.containsSym, beq_eq_false_iff_ne] at hfresh
     dsimp only [AbsProjEntry.substSymB, InterpAbsEntryF]
     cases f with
-    | shr _ | sub _ => isplit <;> iintro ⟨%hf, _⟩ <;> cases hf
     | none =>
       dsimp only [InterpAbsEntry]
       have hget_eq : Γ_symB'.get? (if σ == σ_old then σ_new else σ) = Γ_symB.get? σ := by
@@ -3179,6 +3195,7 @@ private theorem dag_interpAbsEntryF_substSymB (env : HiTypeEnv T GF Eff pc)
         · subst h; simp only [beq_self_eq_true, ↓reduceIte]; exact hΓB_new
         · simp only [beq_false_of_ne h, Bool.false_eq_true, ↓reduceIte]; exact hΓB_ne σ hfresh.symm
       rw [hget_eq]; exact .rfl
+    | parked | shr _ | sub _ => isplit <;> iintro ⟨%hf, _⟩ <;> cases hf
   | borrowMut ℓ val =>
     dsimp only [AbsProjEntry.substSymB]
     by_cases hig : ∃ t, val = .ignored t
@@ -3198,7 +3215,6 @@ private theorem dag_interpAbsEntryF_substSymB (env : HiTypeEnv T GF Eff pc)
         exact absurd rfl (hne' _)
       rw [hrw (val.substSymB σ_new σ_old) hne_sub Γ_symB' f, hrw val hne_ig Γ_symB f]
       cases f with
-      | none | shr _ => exact .rfl
       | sub F_in =>
         have hfr_v : val.containsSym σ_new = false := by simpa [AbsProjEntry.containsSym] using hfresh
         isplit <;> iintro ⟨%τ_v, %v_llbc, H⟩ <;> iexists τ_v, v_llbc
@@ -3206,32 +3222,33 @@ private theorem dag_interpAbsEntryF_substSymB (env : HiTypeEnv T GF Eff pc)
             hΓB_new hΓB_ne F_in val τ_v v_llbc hfr_v).mp; iexact H
         · iapply (dag_ownValLoanFrac_substSymB_aux env L Γ Γ_symB Γ_symB' S γt σ_new σ_old
             hΓB_new hΓB_ne F_in val τ_v v_llbc hfr_v).mpr; iexact H
+      | _ => exact .rfl
   | loanShr ℓ snap =>
     dsimp only [AbsProjEntry.substSymB, InterpAbsEntryF]
     have hfr_s : snap.containsSym σ_new = false := by simpa [AbsProjEntry.containsSym] using hfresh
     cases S.get? (L ℓ) with
     | none =>
       cases f with
-      | none | shr _ => exact .rfl
       | sub F_in =>
         isplit <;> iintro ⟨%τ_s, %u_s, H⟩ <;> iexists τ_s, u_s
         · iapply (dag_ownValLoanFrac_substSymB_aux env L Γ Γ_symB Γ_symB' S γt σ_new σ_old
             hΓB_new hΓB_ne F_in snap τ_s u_s hfr_s).mp; iexact H
         · iapply (dag_ownValLoanFrac_substSymB_aux env L Γ Γ_symB Γ_symB' S γt σ_new σ_old
             hΓB_new hΓB_ne F_in snap τ_s u_s hfr_s).mpr; iexact H
+      | _ => exact .rfl
     | some pin =>
       cases hos : pin.ownsSnap with
       | true => simp only [hos, ↓reduceIte]; exact .rfl
       | false =>
         simp only [hos, Bool.false_eq_true, ↓reduceIte]
         cases f with
-        | none | shr _ => exact .rfl
         | sub F_in =>
           isplit <;> iintro ⟨%τ_s, H⟩ <;> iexists τ_s
           · iapply (dag_ownValLoanFrac_substSymB_aux env L Γ Γ_symB Γ_symB' S γt σ_new σ_old
               hΓB_new hΓB_ne F_in snap τ_s pin.valLlbc hfr_s).mp; iexact H
           · iapply (dag_ownValLoanFrac_substSymB_aux env L Γ Γ_symB Γ_symB' S γt σ_new σ_old
               hΓB_new hΓB_ne F_in snap τ_s pin.valLlbc hfr_s).mpr; iexact H
+        | _ => exact .rfl
 
 private theorem dag_interpAbsEntriesF_substSymB (env : HiTypeEnv T GF Eff pc)
     (L : LLBC.Loan → LLBC.Loan) (Γ : SymValTypedEnv T GF Eff pc)

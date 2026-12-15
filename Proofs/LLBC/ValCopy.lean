@@ -86,8 +86,8 @@ def CopyPolyNode (κ : InstCtx T GF pc sem) (nst : Bool) (id : PolyTyId)
     | .ok (.Pattern base _) =>
       ∃ bpty, getPolyTy? pc.bundle base = .ok bpty ∧
         match bpty with
-        | .Int _ | .Bool | .Char | .RawByte | .FnDef | .FnPtr
-        | .RawPtr _ | .DynMetadata _ | .VTablePtr _ => True
+        | .Int _ _ | .Bool | .Char | .RawByte | .FnDef _ | .FnPtr _ _ _ _
+        | .RawPtr _ _ | .DynMetadata _ | .VTablePtr _ => True
         | _ => False
     | .ok (.Adt declId _ _ _) =>
       ∀ adt, findAdt? pc.bundle declId = .ok adt →
@@ -1412,9 +1412,9 @@ private theorem evalOwnNoAddr_copy_poly
             · cases heq_ol
           · try dsimp only
             cases pty with
-            | Int _ | Bool | Char | RawByte | FnDef | FnPtr | RawPtr _ | DynMetadata _
+            | Int _ _ | Bool | Char | RawByte | Str | FnDef _ | FnPtr _ _ _ _ | RawPtr _ _ | DynMetadata _
             | VTablePtr _ | Never | PtrMetadata _
-            | Slice _ | DynTrait _ _ _ _ _ | Unsupported _ =>
+            | Slice _ | DynTrait _ _ _ _ _ _ _ _ | Unsupported _ =>
               dsimp only; iintro #H; isplitr <;> iexact H
             | Ref mutbl _ =>
               cases mutbl with
@@ -1662,23 +1662,19 @@ private theorem except_ite_throw_ok_ev {α : Type _} {c : Bool} {msg : String}
   · simp [hc, bind, Except.bind, throw, throwThe, MonadExceptOf.throw] at h
 
 private theorem forIn_zipIdx_resolvePoly_strip_err_ev
-    {env : MonoEnv} (adt : PolyAdtDecl) (allowPo needSelfTrees needNiche : Bool)
+    {env : MonoEnv} (adt : PolyAdtDecl) (allowPo : Bool)
     (errHandler : String → List ResolvedTy → Except String (ForInStep (List ResolvedTy)))
     (herr : ∀ e acc, ∃ e', errHandler e acc = .error e') :
     ∀ (xs : List (PolyTyId × Nat)) (acc res : List ResolvedTy),
       (forIn xs acc fun (t, idx) acc =>
         match MiniRust.Poly.resolvePoly? T pc.bundle env t
-            (allowPo || !adtUsesTypeVarByValue pc.bundle adt idx) 63
-            (needSelfTrees && pc.bundle.hasPointeeOnly &&
-              adtUsesTypeVarByValue pc.bundle adt idx (includeZeroArray := true)) needNiche with
+            (allowPo || !adtUsesTypeVarByValue pc.bundle adt idx) 63 with
         | .ok r => (Pure.pure r : Except String ResolvedTy) >>= fun v =>
             Pure.pure (ForInStep.yield (acc ++ [v]))
         | .error err => errHandler err acc) = Except.ok res →
       (forIn xs acc fun (t, idx) acc => do
         let rArg ← MiniRust.Poly.resolvePoly? T pc.bundle env t
           (allowPo || !adtUsesTypeVarByValue pc.bundle adt idx) 63
-          (needSelfTrees && pc.bundle.hasPointeeOnly &&
-            adtUsesTypeVarByValue pc.bundle adt idx (includeZeroArray := true)) needNiche
         return ForInStep.yield (acc ++ [rArg])) = Except.ok res
   | [], acc, res, hfor => by
     simp only [List.forIn_nil, Pure.pure, Except.pure, Except.ok.injEq] at hfor ⊢
@@ -1686,9 +1682,7 @@ private theorem forIn_zipIdx_resolvePoly_strip_err_ev
   | (t, idx) :: xs, acc, res, hfor => by
     simp only [List.forIn_cons, bind, Except.bind, Pure.pure, Except.pure] at hfor ⊢
     cases hr : MiniRust.Poly.resolvePoly? T pc.bundle env t
-        (allowPo || !adtUsesTypeVarByValue pc.bundle adt idx) 63
-        (needSelfTrees && pc.bundle.hasPointeeOnly &&
-          adtUsesTypeVarByValue pc.bundle adt idx (includeZeroArray := true)) needNiche with
+        (allowPo || !adtUsesTypeVarByValue pc.bundle adt idx) 63 with
     | error err =>
       simp only [hr] at hfor
       obtain ⟨e', he'⟩ := herr err acc
@@ -1696,7 +1690,7 @@ private theorem forIn_zipIdx_resolvePoly_strip_err_ev
       cases hfor
     | ok r1 =>
       simp only [hr] at hfor ⊢
-      exact forIn_zipIdx_resolvePoly_strip_err_ev adt allowPo needSelfTrees needNiche errHandler herr xs (acc ++ [r1]) res hfor
+      exact forIn_zipIdx_resolvePoly_strip_err_ev adt allowPo errHandler herr xs (acc ++ [r1]) res hfor
 
 private theorem resolveList?_zip_mem_resolve?_ev (κ : InstCtx T GF pc sem) :
     ∀ (ts : List TyApp) (rs : List ResolvedTy) (allowPo : Bool) (fuel : Nat),
@@ -1737,8 +1731,6 @@ private theorem forIn_zipIdx_to_resolveList_ev
         let rArg ← MiniRust.Poly.resolvePoly? T pc.bundle
           { tyArgs := rTys, constArgs := cArgs, traitArgs := rTrs } t
           (false || !adtUsesTypeVarByValue pc.bundle adt idx) 63
-          (needSelfTrees && pc.bundle.hasPointeeOnly &&
-            adtUsesTypeVarByValue pc.bundle adt idx (includeZeroArray := true)) true
         return ForInStep.yield (acc ++ [rArg])) = .ok res →
       ∃ ys, res = acc ++ ys ∧
         TyApp.resolveList? T pc κ ((xs.zipIdx off).map (fun (tid, idx) =>
@@ -1753,17 +1745,13 @@ private theorem forIn_zipIdx_to_resolveList_ev
     simp only [List.zipIdx_cons, List.forIn_cons, bind, Except.bind, Pure.pure, Except.pure] at hfor
     cases hr1 : MiniRust.Poly.resolvePoly? T pc.bundle
         { tyArgs := rTys, constArgs := cArgs, traitArgs := rTrs } t
-        (false || !adtUsesTypeVarByValue pc.bundle adt off) 63
-        (needSelfTrees && pc.bundle.hasPointeeOnly &&
-          adtUsesTypeVarByValue pc.bundle adt off (includeZeroArray := true)) true with
+        (false || !adtUsesTypeVarByValue pc.bundle adt off) 63 with
     | error _ => simp only [hr1] at hfor; contradiction
     | ok r1 =>
       simp only [hr1] at hfor
       have hr1_po := resolvePoly?_allowPo_mono_gen 63
         { tyArgs := rTys, constArgs := cArgs, traitArgs := rTrs } t
-        (false || !adtUsesTypeVarByValue pc.bundle adt off)
-        (needSelfTrees && pc.bundle.hasPointeeOnly &&
-          adtUsesTypeVarByValue pc.bundle adt off (includeZeroArray := true)) true r1 hr1
+        (false || !adtUsesTypeVarByValue pc.bundle adt off) r1 hr1
       have hr1_64 := hFuel.up63 hr1_po
       have hhead : TyApp.resolve? T pc κ
           (TyApp.polyWith (needSelfTrees && pc.bundle.hasPointeeOnly &&
@@ -1806,14 +1794,12 @@ private theorem resolvePoly?_adt_entry_ev
     (hget : getPolyTy? pc.bundle id = .ok (.Adt declId tArgs cArgs' trArgs'))
     (hadt : findAdt? pc.bundle declId = .ok adt)
     (hnotAlias : ∀ inner, adt.kind ≠ .Alias inner)
-    (hpoly : MiniRust.Poly.resolvePoly? T pc.bundle env id false 64 needSelfTrees true = .ok rty) :
+    (hpoly : MiniRust.Poly.resolvePoly? T pc.bundle env id false 64 = .ok rty) :
     ∃ (rTys63 : List ResolvedTy) (mConsts63 : List Int) (rTraits63 : List ResolvedTraitRef)
       (entry : OracleEntry) (spec : AdtReprSpec),
       (forIn tArgs.zipIdx ([] : List ResolvedTy) fun (t, idx) acc => do
         let rArg ← MiniRust.Poly.resolvePoly? T pc.bundle env t
           (false || !adtUsesTypeVarByValue pc.bundle adt idx) 63
-          (needSelfTrees && pc.bundle.hasPointeeOnly &&
-            adtUsesTypeVarByValue pc.bundle adt idx (includeZeroArray := true)) true
         return ForInStep.yield (acc ++ [rArg])) = .ok rTys63 ∧
       (∀ r ∈ rTys63, r.isCycleStub = false) ∧
       resolveConstsAndTraitsLocal T pc.bundle env cArgs' trArgs' 63 = .ok (mConsts63, rTraits63) ∧
@@ -2020,21 +2006,19 @@ private theorem resolvePoly?_struct_fields_ev
     (hget : getPolyTy? pc.bundle id = .ok (.Adt declId tArgs cArgs' trArgs'))
     (hadt : findAdt? pc.bundle declId = .ok adt)
     (hnotBox : adt.isBox = false) (hkind : adt.kind = .Struct fields)
-    (hpoly : MiniRust.Poly.resolvePoly? T pc.bundle env id false 64 needSelfTrees true = .ok rty) :
+    (hpoly : MiniRust.Poly.resolvePoly? T pc.bundle env id false 64 = .ok rty) :
     ∃ (rTys63 entryTys : List ResolvedTy) (mConsts63 : List Int) (rTraits63 entryTraits : List ResolvedTraitRef)
       (rFields : List ResolvedTy) (sizedFields : List (Offset × Ty))
       (head : TupleHeadLayout) (unsizedField : Option Ty),
       (forIn tArgs.zipIdx ([] : List ResolvedTy) fun (t, idx) acc => do
         let rArg ← MiniRust.Poly.resolvePoly? T pc.bundle env t
           (false || !adtUsesTypeVarByValue pc.bundle adt idx) 63
-          (needSelfTrees && pc.bundle.hasPointeeOnly &&
-            adtUsesTypeVarByValue pc.bundle adt idx (includeZeroArray := true)) true
         return ForInStep.yield (acc ++ [rArg])) = .ok rTys63 ∧
       resolveConstsAndTraitsLocal T pc.bundle env cArgs' trArgs' 63 = .ok (mConsts63, rTraits63) ∧
-      fields.mapM (MiniRust.Poly.resolvePoly? T pc.bundle.withFreshClosures
+      fields.mapM (MiniRust.Poly.resolvePoly? T pc.bundle
         { tyArgs := entryTys, constArgs := mConsts63, traitArgs := entryTraits }) = .ok rFields ∧
       (∀ fid ∈ fields, ∀ r₁ r₂,
-        MiniRust.Poly.resolvePoly? T pc.bundle.withFreshClosures
+        MiniRust.Poly.resolvePoly? T pc.bundle
           { tyArgs := entryTys, constArgs := mConsts63, traitArgs := entryTraits } fid false 64 = .ok r₁ →
         MiniRust.Poly.resolvePoly? T pc.bundle
           { tyArgs := rTys63, constArgs := mConsts63, traitArgs := rTraits63 } fid false 64 = .ok r₂ →
@@ -2080,23 +2064,21 @@ private theorem resolvePoly?_enum_fields_ev
     (hget : getPolyTy? pc.bundle id = .ok (.Adt declId tArgs cArgs' trArgs'))
     (hadt : findAdt? pc.bundle declId = .ok adt)
     (hnotBox : adt.isBox = false) (hkind : adt.kind = .Enum variants)
-    (hpoly : MiniRust.Poly.resolvePoly? T pc.bundle env id false 64 needSelfTrees true = .ok rty) :
+    (hpoly : MiniRust.Poly.resolvePoly? T pc.bundle env id false 64 = .ok rty) :
     ∃ (rTys63 entryTys : List ResolvedTy) (mConsts63 : List Int) (rTraits63 entryTraits : List ResolvedTraitRef)
       (rVariants : List (Int × List ResolvedTy)) (vmap : SpecMap Int Variant)
       (discTy : IntType) (disc : Discriminator) (size : Size) (align : Align),
       (forIn tArgs.zipIdx ([] : List ResolvedTy) fun (t, idx) acc => do
         let rArg ← MiniRust.Poly.resolvePoly? T pc.bundle env t
           (false || !adtUsesTypeVarByValue pc.bundle adt idx) 63
-          (needSelfTrees && pc.bundle.hasPointeeOnly &&
-            adtUsesTypeVarByValue pc.bundle adt idx (includeZeroArray := true)) true
         return ForInStep.yield (acc ++ [rArg])) = .ok rTys63 ∧
       resolveConstsAndTraitsLocal T pc.bundle env cArgs' trArgs' 63 = .ok (mConsts63, rTraits63) ∧
       variants.mapM (fun (_, disc, fs) => do
-        let rFs ← fs.mapM (MiniRust.Poly.resolvePoly? T pc.bundle.withFreshClosures
+        let rFs ← fs.mapM (MiniRust.Poly.resolvePoly? T pc.bundle
           { tyArgs := entryTys, constArgs := mConsts63, traitArgs := entryTraits })
         pure (disc, rFs)) = .ok rVariants ∧
       (∀ vn vd fs, (vn, vd, fs) ∈ variants → ∀ fid ∈ fs, ∀ r₁ r₂,
-        MiniRust.Poly.resolvePoly? T pc.bundle.withFreshClosures
+        MiniRust.Poly.resolvePoly? T pc.bundle
           { tyArgs := entryTys, constArgs := mConsts63, traitArgs := entryTraits } fid false 64 = .ok r₁ →
         MiniRust.Poly.resolvePoly? T pc.bundle
           { tyArgs := rTys63, constArgs := mConsts63, traitArgs := rTraits63 } fid false 64 = .ok r₂ →
@@ -2255,9 +2237,9 @@ private theorem enum_variants_find_mapM_ev
     ∀ (variants : List (String × Int × List PolyTyId)) (rVariants : List (Int × List ResolvedTy)),
       variants.find? (fun (_, d', _) => d' == d) = some (vn, vd, vFields) →
       variants.mapM (fun (_, disc, fs) => do
-        let rFs ← fs.mapM (MiniRust.Poly.resolvePoly? T pc.bundle.withFreshClosures env)
+        let rFs ← fs.mapM (MiniRust.Poly.resolvePoly? T pc.bundle env)
         Pure.pure (disc, rFs)) = .ok rVariants →
-      ∃ rFs, (d, rFs) ∈ rVariants ∧ vFields.mapM (MiniRust.Poly.resolvePoly? T pc.bundle.withFreshClosures env) = .ok rFs
+      ∃ rFs, (d, rFs) ∈ rVariants ∧ vFields.mapM (MiniRust.Poly.resolvePoly? T pc.bundle env) = .ok rFs
   | [], _, hf, _ => by simp at hf
   | (n, disc, fs) :: vs, rVariants, hf, hm => by
     simp only [List.mapM_cons, bind, Except.bind, Pure.pure, Except.pure] at hm
@@ -2447,7 +2429,7 @@ private theorem evalShrPlace_shrCopy_array
     (htrs : TyApp.resolveTraitArgs? T pc κ trArgs = .ok rTrs)
     (hgp : getPolyTy? pc.bundle id = .ok (.Array elem count))
     (hpoly : MiniRust.Poly.resolvePoly? T pc.bundle
-      { tyArgs := rTys, constArgs := cArgs, traitArgs := rTrs } id false 64 nst true = .ok rty)
+      { tyArgs := rTys, constArgs := cArgs, traitArgs := rTrs } id false 64 = .ok rty)
     (γt : LLBCThreadId) (q : Qp) (p : MrPlace) (v_sh : LLBCVal) (af : Nat)
     (hElemStep : ∀ (rElem : ResolvedTy) (elemSz : Size) (vs : List LLBCVal) (j : Nat) (w : LLBCVal),
       v_sh = .array vs → w ∈ vs →
@@ -2591,7 +2573,7 @@ private theorem evalShrPlace_shrCopy_struct
     (htrs : TyApp.resolveTraitArgs? T pc κ trArgs = .ok rTrs)
     (hgp : getPolyTy? pc.bundle id = .ok (.Adt declId tArgs cArgs' trArgs'))
     (hpoly : MiniRust.Poly.resolvePoly? T pc.bundle
-      { tyArgs := rTys, constArgs := cArgs, traitArgs := rTrs } id false 64 nst true = .ok rty)
+      { tyArgs := rTys, constArgs := cArgs, traitArgs := rTrs } id false 64 = .ok rty)
     (hadt : findAdt? pc.bundle declId = .ok adt)
     (hct : resolveConstsAndTraitsLocal T pc.bundle
       { tyArgs := rTys, constArgs := cArgs, traitArgs := rTrs } cArgs' trArgs' 63 = .ok (mConsts', rTraits'))
@@ -2800,7 +2782,7 @@ private theorem evalShrPlace_shrCopy_enum
     (htrs : TyApp.resolveTraitArgs? T pc κ trArgs = .ok rTrs)
     (hgp : getPolyTy? pc.bundle id = .ok (.Adt declId tArgs cArgs' trArgs'))
     (hpoly : MiniRust.Poly.resolvePoly? T pc.bundle
-      { tyArgs := rTys, constArgs := cArgs, traitArgs := rTrs } id false 64 nst true = .ok rty)
+      { tyArgs := rTys, constArgs := cArgs, traitArgs := rTrs } id false 64 = .ok rty)
     (hadt : findAdt? pc.bundle declId = .ok adt)
     (hct : resolveConstsAndTraitsLocal T pc.bundle
       { tyArgs := rTys, constArgs := cArgs, traitArgs := rTrs } cArgs' trArgs' 63 = .ok (mConsts', rTraits'))
@@ -3028,7 +3010,7 @@ private theorem evalShrPlace_shrCopy_pattern
     (htrs : TyApp.resolveTraitArgs? T pc κ trArgs = .ok rTrs)
     (hgp : getPolyTy? pc.bundle id = .ok (.Pattern base pat))
     (hpoly : MiniRust.Poly.resolvePoly? T pc.bundle
-      { tyArgs := rTys, constArgs := cArgs, traitArgs := rTrs } id false 64 nst true = .ok rty)
+      { tyArgs := rTys, constArgs := cArgs, traitArgs := rTrs } id false 64 = .ok rty)
     (hCopy : CopyApp κ (TyApp.polyWith nst id tyApps cArgs trArgs))
     (γt : LLBCThreadId) (q : Qp) (p : MrPlace) (v_sh : LLBCVal) (af : Nat) :
     evalShrPlace κ (evalTyAppPreds κ) (TyApp.polyWith nst id tyApps cArgs trArgs) γt q p v_sh af ⊢@{IProp GF}
@@ -3102,7 +3084,7 @@ private theorem evalShrPlace_shrCopy_typeVar
     (htrs : TyApp.resolveTraitArgs? T pc κ trArgs = .ok rTrs)
     (hgp : getPolyTy? pc.bundle id = .ok (.TypeVar depth vid))
     (hpoly : MiniRust.Poly.resolvePoly? T pc.bundle
-      { tyArgs := rTys, constArgs := cArgs, traitArgs := rTrs } id false 64 nst true = .ok rty)
+      { tyArgs := rTys, constArgs := cArgs, traitArgs := rTrs } id false 64 = .ok rty)
     (hCopy : CopyApp κ (TyApp.polyWith nst id tyApps cArgs trArgs))
     (γt : LLBCThreadId) (q : Qp) (p : MrPlace) (v_sh : LLBCVal) (af : Nat)
     (hRec : ∀ (a : TyApp) (r0' : ResolvedTy),
@@ -3421,7 +3403,7 @@ private theorem evalShrPlace_shrCopy_adtAlias
     (htrs : TyApp.resolveTraitArgs? T pc κ trArgs = .ok rTrs)
     (hgp : getPolyTy? pc.bundle id = .ok (.Adt declId tArgs cArgs' trArgs'))
     (hpoly : MiniRust.Poly.resolvePoly? T pc.bundle
-      { tyArgs := rTys, constArgs := cArgs, traitArgs := rTrs } id false 64 nst true = .ok rty)
+      { tyArgs := rTys, constArgs := cArgs, traitArgs := rTrs } id false 64 = .ok rty)
     (hadt : findAdt? pc.bundle declId = .ok adt)
     (hct : resolveConstsAndTraitsLocal T pc.bundle
       { tyArgs := rTys, constArgs := cArgs, traitArgs := rTrs } cArgs' trArgs' 63 = .ok (mConsts', rTraits'))
@@ -3568,7 +3550,7 @@ private theorem evalShrPlace_shrCopy_poly
   have hrTys_nc := TyApp.resolveList?_isCycleStub_false κ hnc.1 hrl
   have hrTrs_nc := TyApp.resolveTraitArgs?_noCycleStubs κ hnc.2 htrs
   cases pty with
-  | Int it =>
+  | Int it _ =>
     simp only [evalShrPlace_polyWith (aliasFuel := af), concretizesApp_polyWith (aliasFuel := af), evalOwnNoAddr_polyWith (aliasFuel := af)]
     unfold evalShrPlacePoly concretizesPolyApp evalOwnNoAddrPoly
     rw [hres, hrl, htrs, hgp]; dsimp only
@@ -3624,7 +3606,7 @@ private theorem evalShrPlace_shrCopy_poly
     isplitr
     · iexists b; ipureintro; exact ⟨rfl, rfl⟩
     · iexists b; ipureintro; rfl
-  | FnDef =>
+  | FnDef _ =>
     simp only [evalShrPlace_polyWith (aliasFuel := af), concretizesApp_polyWith (aliasFuel := af), evalOwnNoAddr_polyWith (aliasFuel := af)]
     unfold evalShrPlacePoly concretizesPolyApp evalOwnNoAddrPoly
     rw [hres, hrl, htrs, hgp]; dsimp only
@@ -3638,7 +3620,7 @@ private theorem evalShrPlace_shrCopy_poly
     isplitr
     · ipureintro; exact ⟨rfl, rfl⟩
     · ipureintro; rfl
-  | FnPtr =>
+  | FnPtr _ _ _ _ =>
     simp only [evalShrPlace_polyWith (aliasFuel := af), concretizesApp_polyWith (aliasFuel := af), evalOwnNoAddr_polyWith (aliasFuel := af)]
     unfold evalShrPlacePoly concretizesPolyApp evalOwnNoAddrPoly
     rw [hres, hrl, htrs, hgp]; dsimp only
@@ -3656,7 +3638,7 @@ private theorem evalShrPlace_shrCopy_poly
       · iexact Hval
     · iexists ptr; isplitr; · ipureintro; rfl
       · iexact Hval
-  | RawPtr _ | DynMetadata _ | VTablePtr _ =>
+  | RawPtr _ _ | DynMetadata _ | VTablePtr _ =>
     simp only [evalShrPlace_polyWith (aliasFuel := af), concretizesApp_polyWith (aliasFuel := af), evalOwnNoAddr_polyWith (aliasFuel := af)]
     unfold evalShrPlacePoly concretizesPolyApp evalOwnNoAddrPoly
     rw [hres, hrl, htrs, hgp]; dsimp only
@@ -3674,7 +3656,7 @@ private theorem evalShrPlace_shrCopy_poly
       · iexact Hval
     · iexists ptr; isplitr; · ipureintro; rfl
       · iexact Hval
-  | Never | Slice _ | DynTrait _ _ _ _ _ | Unsupported _ =>
+  | Never | Str | Slice _ | DynTrait _ _ _ _ _ _ _ _ | Unsupported _ =>
     rw [evalShrPlace_polyWith (aliasFuel := af)]; unfold evalShrPlacePoly; rw [hres, hrl, htrs, hgp]; dsimp only
     iintro %hf; cases hf
   | PtrMetadata _ =>
@@ -4048,7 +4030,7 @@ theorem CopyPoly.isShrCopyInterp_evalPolyTySem
 /-- Syntactic predicate recognizing primitive & `&T` `Copy` types (`isCopyApp_prim`,
     `isShrCopyApp_prim`). -/
 def isCopyPrimDef : PolyTyDef → Prop
-  | .Int _ | .Bool | .Char | .RawByte | .FnDef | .FnPtr | .RawPtr _ | .DynMetadata _
+  | .Int _ _ | .Bool | .Char | .RawByte | .FnDef _ | .FnPtr _ _ _ _ | .RawPtr _ _ | .DynMetadata _
   | .VTablePtr _ | .Never | .PtrMetadata _ | .Ref .Immutable _ => True
   | _ => False
 
@@ -4072,7 +4054,7 @@ theorem isCopyApp_prim_polyWith (κ : InstCtx T GF pc sem) (nst : Bool)
     split at heq_ol <;> cases heq_ol <;> (iintro %hf; cases hf)
   · try dsimp only
     cases pty with
-    | Int _ | Bool | Char | RawByte | FnDef | FnPtr | RawPtr _ | DynMetadata _
+    | Int _ _ | Bool | Char | RawByte | FnDef _ | FnPtr _ _ _ _ | RawPtr _ _ | DynMetadata _
     | VTablePtr _ | Never | PtrMetadata _ =>
       dsimp only; iintro #H; isplitr <;> iexact H
     | Ref mutbl _ =>
@@ -4106,7 +4088,7 @@ theorem isShrCopyApp_prim_polyWith (κ : InstCtx T GF pc sem) (nst : Bool)
   intro γt q p v_sh
   rw [evalTyAppPreds_shrPlace, evalTyAppPreds_ownNoAddr]
   cases pty with
-  | Int it =>
+  | Int it _ =>
     simp only [evalShrPlace_polyWith, concretizesApp_polyWith, evalOwnNoAddr_polyWith]
     unfold evalShrPlacePoly concretizesPolyApp evalOwnNoAddrPoly
     rw [hres, hrl, htrs, hgp]; dsimp only
@@ -4158,7 +4140,7 @@ theorem isShrCopyApp_prim_polyWith (κ : InstCtx T GF pc sem) (nst : Bool)
     isplitr
     · iexists b; ipureintro; exact ⟨rfl, rfl⟩
     · iexists b; ipureintro; rfl
-  | FnDef =>
+  | FnDef _ =>
     simp only [evalShrPlace_polyWith, concretizesApp_polyWith, evalOwnNoAddr_polyWith]
     unfold evalShrPlacePoly concretizesPolyApp evalOwnNoAddrPoly
     rw [hres, hrl, htrs, hgp]; dsimp only
@@ -4171,7 +4153,7 @@ theorem isShrCopyApp_prim_polyWith (κ : InstCtx T GF pc sem) (nst : Bool)
     isplitr
     · ipureintro; exact ⟨rfl, rfl⟩
     · ipureintro; rfl
-  | FnPtr =>
+  | FnPtr _ _ _ _ =>
     simp only [evalShrPlace_polyWith, concretizesApp_polyWith, evalOwnNoAddr_polyWith]
     unfold evalShrPlacePoly concretizesPolyApp evalOwnNoAddrPoly
     rw [hres, hrl, htrs, hgp]; dsimp only
@@ -4187,7 +4169,7 @@ theorem isShrCopyApp_prim_polyWith (κ : InstCtx T GF pc sem) (nst : Bool)
       · iexact Hval
     · iexists ptr; isplitr; · ipureintro; rfl
       · iexact Hval
-  | RawPtr _ | DynMetadata _ | VTablePtr _ =>
+  | RawPtr _ _ | DynMetadata _ | VTablePtr _ =>
     simp only [evalShrPlace_polyWith, concretizesApp_polyWith, evalOwnNoAddr_polyWith]
     unfold evalShrPlacePoly concretizesPolyApp evalOwnNoAddrPoly
     rw [hres, hrl, htrs, hgp]; dsimp only

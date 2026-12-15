@@ -5,7 +5,14 @@ set_option relaxedAutoImplicit false
 
 namespace Aeneas.Sym
 
-open MiniRust.LLBC
+open MiniRust.LLBC (
+  TypeDeclId FunDeclId GlobalDeclId TraitDeclId TraitImplId VariantId FieldId
+  LocalId BbId TypeVarId ConstVarId TraitClauseId AssocTypeId AssocConstId MethodId
+  IntTy UIntTy IntegerTy IntegerValue ScalarTy TargetInfo RefKind BuiltinTy DbVar
+  OverflowMode BinOp BorrowKind BuiltinFunId NullOp DropKind ItemMeta MarkerTraits
+  GlobalReloc RawDiscriminator RawReprOptions RuntimeChecks
+)
+open MiniRust.LLBC.Reg
 open Aeneas.Std
 open Aeneas.ITree
 open _root_.ITree (Effect ITree)
@@ -16,15 +23,15 @@ open _root_.MiniRust.Iris (termE)
 section LitmusCanaries
 
 private abbrev u64Sym : SymTy := .scalar (.Integer (.Unsigned .U64))
-private abbrev u64LLBC : MiniRust.LLBC.Ty := .Scalar (.Integer (.Unsigned .U64))
+private abbrev u64LLBC : MiniRust.LLBC.Reg.Ty := .Scalar (.Integer (.Unsigned .U64))
 
-private def emptySemCrate : MiniRust.LLBC.Crate :=
+private def emptySemCrate : MiniRust.LLBC.Reg.Crate :=
   { crateName := "semantics_itree_canary", targets := [], typeDecls := #[], funDecls := #[],
     globalDecls := #[], traitDecls := #[], traitImpls := #[] }
 
 /-- Canary 1: `id_u64` (`{ statements := [0 := Move(1), Return] }`) proves a genuine
     `BorrowChecksCharonGen emptySemCrate idU64Fd idU64Model` certificate (`[P1-1]`, `[P1-2]`). -/
-private def idU64Fd : MiniRust.LLBC.FunDecl :=
+private def idU64Fd : MiniRust.LLBC.Reg.FunDecl :=
   { id := 0, itemMeta := { name := "id_u64", shortName := "id_u64" }
     generics := {}
     signature := { inputs := [u64LLBC], output := u64LLBC }
@@ -122,9 +129,9 @@ private theorem idU64Cert :
         SymEval.cons
           (.assign (Nat.le_refl _) (.use (EvalOperandRange.move (symValLookupFn ctx 1 u64Sym)
             (EvalPlaceExprRange.local _ initRes.state 1 u64LLBC) hpb1 hres1 hbox1 rfl hread1
-            (by cbv) (by cbv) (by cbv) hty1 (by cbv) hw1
+            (by cbv) (by cbv) (by cbv) (by cbv) hty1 (by cbv) hw1
             (symValLookupFn_spec (hnoPat := by trivial))))
-          (EvalPlaceExprRange.local _ Ω_mid 0 u64LLBC) hpb0 hres0 hbox0 rfl hread0 (by cbv) hty0 (by cbv) hw0 rfl
+          (EvalPlaceExprRange.local _ Ω_mid 0 u64LLBC) hpb0 hres0 ⟨hbox0, by cbv⟩ rfl hread0 (by cbv) hty0 (by cbv) hw0 rfl
           (.nil Ω_end halive_end))
           (.consDiverge (.«return» hret_live (by cbv) rfl))
       let valOf : SymExecEnv ctx → Option (ctx.carrier contract.info.sig.output) :=
@@ -201,20 +208,20 @@ private example :
     `tmp := Rvalue.Ref b .Mut; Call(<Box<u64, Global> as Drop>::drop, [Move(tmp)], dest)`
     on `b ↦ .box (.bot u64Sym)` executes in `0` ops (`pure (.normal env)`), transitioning
     `b ↦ .bot (.box u64Sym)`, `tmp ↦ .bot (&mut Box<u64>)`, and `dest ↦ .tuple []`. -/
-private def shallowDropCrate : MiniRust.LLBC.Crate :=
-  let boxDropFd : MiniRust.LLBC.FunDecl :=
+private def shallowDropCrate : MiniRust.LLBC.Reg.Crate :=
+  let boxDropFd : MiniRust.LLBC.Reg.FunDecl :=
     { id := 0
       itemMeta := { name := "alloc::boxed::Box::drop", shortName := "drop", langItem := some "drop" }
       generics := {}
       signature := { inputs := [], output := .Adt ⟨0, ⟨[], [], [], []⟩, some (.Tuple 0)⟩ } }
   { emptySemCrate with funDecls := #[some boxDropFd] }
 
-private abbrev boxU64LLBC : MiniRust.LLBC.Ty := .Adt ⟨0, ⟨[u64LLBC], [], [], []⟩, some .Box⟩
-private abbrev refBoxLLBC : MiniRust.LLBC.Ty := .Ref boxU64LLBC .Mut .Erased
-private abbrev unitLLBC : MiniRust.LLBC.Ty := .Adt ⟨0, ⟨[], [], [], []⟩, some (.Tuple 0)⟩
-private def shallowBPl : MiniRust.LLBC.Place := { kind := .Local 1, ty := boxU64LLBC }
-private def shallowTmpPl : MiniRust.LLBC.Place := { kind := .Local 2, ty := refBoxLLBC }
-private def shallowDestPl : MiniRust.LLBC.Place := { kind := .Local 3, ty := unitLLBC }
+private abbrev boxU64LLBC : MiniRust.LLBC.Reg.Ty := .Adt ⟨0, ⟨[u64LLBC], [], [], []⟩, some .Box⟩
+private abbrev refBoxLLBC : MiniRust.LLBC.Reg.Ty := .Ref boxU64LLBC .Mut .Erased
+private abbrev unitLLBC : MiniRust.LLBC.Reg.Ty := .Adt ⟨0, ⟨[], [], [], []⟩, some (.Tuple 0)⟩
+private def shallowBPl : MiniRust.LLBC.Reg.Place := { kind := .Local 1, ty := boxU64LLBC }
+private def shallowTmpPl : MiniRust.LLBC.Reg.Place := { kind := .Local 2, ty := refBoxLLBC }
+private def shallowDestPl : MiniRust.LLBC.Reg.Place := { kind := .Local 3, ty := unitLLBC }
 private def shallowDropCall : Call :=
   { func := .Regular ⟨.Fun 0, ⟨[], [], [], []⟩⟩, args := [.Move shallowTmpPl] }
 private def shallowStmts : List Statement :=
@@ -311,12 +318,12 @@ private example :
 /-- Canary 5 (`[P1-1]` Deterministic `synthesizeFinalBackTuple` on `fn inc<'a>(x: &'a mut u64) { *x = 99; }`):
     verifies that after `endMutLoanAbs` records `(.loan 2) ↦ 99`, `synthesizeFinalBackTuple`
     deterministically produces the backward closure returning `pure 99` (NOT `pure 0`!). -/
-private abbrev refU64LLBC : MiniRust.LLBC.Ty :=
+private abbrev refU64LLBC : MiniRust.LLBC.Reg.Ty :=
   .Ref u64LLBC .Mut (.Var { depth := 0, id := 0, isFree := true })
-private abbrev unitRefCanary : MiniRust.LLBC.TypeDeclRef := ⟨0, ⟨[], [], [], []⟩, some (.Tuple 0)⟩
-private abbrev unitLLBCCanary : MiniRust.LLBC.Ty := .Adt unitRefCanary
+private abbrev unitRefCanary : MiniRust.LLBC.Reg.TypeDeclRef := ⟨0, ⟨[], [], [], []⟩, some (.Tuple 0)⟩
+private abbrev unitLLBCCanary : MiniRust.LLBC.Reg.Ty := .Adt unitRefCanary
 
-private def incFd : MiniRust.LLBC.FunDecl :=
+private def incFd : MiniRust.LLBC.Reg.FunDecl :=
   { id := 1, itemMeta := { name := "inc", shortName := "inc" }
     generics := { numRegions := 1 }
     signature := { inputs := [refU64LLBC], output := unitLLBCCanary }
@@ -490,7 +497,7 @@ private example :
     exercises `initParamBacks` → `StateRelStepWithEnv.valToSymB` → `ReorgOneWithEnv.expandSymRefMut` →
     `endMutLoanAbs` → `endAbsFlat` (x2) → `endMutLoanAbs` → `synthesizeFinalBackTuple`
     and proves the backward closure yields `(u77, u10)` (NOT `ITree.ub` or stale `(u5, u10)`). -/
-private def setChoiceFd : MiniRust.LLBC.FunDecl :=
+private def setChoiceFd : MiniRust.LLBC.Reg.FunDecl :=
   { id := 2, itemMeta := { name := "set_choice", shortName := "set_choice" }
     generics := { numRegions := 1 }
     signature := { inputs := [.Scalar .Bool, refU64LLBC, refU64LLBC], output := unitLLBCCanary }
@@ -563,6 +570,15 @@ private theorem setChoice_o2_fresh :
     setChoiceOmega2.hasLoan 12 = false ∧ setChoiceOmega2.hasSym 11 = false ∧ setChoiceOmega2.hasAbsId 2 = false := by cbv
 
 private theorem setChoice_o2_no12 : setChoiceOmega2.allLoans.any (fun x => id x == 12) = false := by cbv
+
+private theorem setChoice_pass3_facts :
+    (setChoiceInitState.setLocal 2 (.live (.symB 10 (.ref (.free 0) u64Sym .Mut)))).allBoxDerefPtrPlaces = [] ∧
+    fdHoleMatchesStaticTy emptySemCrate 64 setChoiceFd (.localHole 2 .hole) (.ref (.free 0) u64Sym .Mut) = true ∧
+    expandSymRefMutReady setChoiceOmega2 10 = true := by cbv
+
+private theorem setChoice_boxEmpty_facts :
+    (boxDerefPtrPlacesInVal (.borrowMut 3 (.sym 2 u64Sym))).isEmpty = true ∧
+    (boxDerefPtrPlacesInVal (.sym 13 u64Sym)).isEmpty = true := by cbv
 
 private theorem setChoice_join_init_facts :
     (SymHole.localHole 2 .hole).read? setChoiceInitState = some (.borrowMut 3 (.sym 2 u64Sym)) ∧
@@ -884,6 +900,9 @@ private theorem setChoice_tail_eq
   dsimp only [c₀, u77, r0] at h_fn
   exact congrFun h_fn ()
 
+private theorem setChoice_mutU64_noErased :
+    (SymTy.ref (.free 0) u64Sym .Mut).allRegions.all (· != .erased) = true := by cbv
+
 private example :
     let ctx : PolyTyCtx EmptyE emptySemCrate setChoiceFd :=
       { tyCarriers := fun i => Fin.elim0 i
@@ -1004,8 +1023,11 @@ private example :
     StateRelStepWithEnv.valToSymB (h := .localHole 2 .hole) (v := .borrowMut 3 (.sym 2 u64Sym))
       (σ := 10) (ty := mutU64Ty) (aid := 1) (regions := [r0])
       (Ω_mid := initRes.state.setLocal 2 (.live (.symB 10 mutU64Ty)))
-      valOfJoin hr_join rfl rfl hmf.1 hmf.2.1 hmf.2.2.1 hmf.2.2.2.1
-      hmf.2.2.2.2.1 (by rw [hmf.2.2.2.2.2.2.2.2.2]; simp) hmf.2.2.2.2.2.1 (by dsimp only [r0]; decide) hmf.2.2.2.2.2.2.1
+      valOfJoin hr_join rfl ⟨rfl, SymState.boxDerefPtrsAlive_of_nil (by rw [hst]; exact setChoice_pass3_facts.1)⟩
+      hmf.1 setChoice_boxEmpty_facts.1 hmf.2.1 hmf.2.2.1 hmf.2.2.2.1
+      hmf.2.2.2.2.1 (by rw [hmf.2.2.2.2.2.2.2.2.2]; simp) hmf.2.2.2.2.2.1 (by dsimp only [r0]; decide)
+      setChoice_mutU64_noErased
+      ⟨hmf.2.2.2.2.2.2.1, setChoice_pass3_facts.2.1⟩
       (by rw [hst]; cbv)
       ((initRes.state.hasSym_false_iff_symFresh 10).mp (by rw [hst]; exact setChoice_join_init_facts.2.1))
       ((initRes.state.hasAbsId_false_iff_absIdFresh 1).mp (by rw [hst]; exact setChoice_join_init_facts.2.2.1))
@@ -1036,7 +1058,7 @@ private example :
       ((Ω₂.hasLoan_false_iff_loanFresh 12).mp (by rw [hΩ₂_lit]; exact ho2f.1))
       ((Ω₂.hasSym_false_iff_symFresh 11).mp (by rw [hΩ₂_lit]; exact ho2f.2.1))
       ((Ω₂.hasAbsId_false_iff_absIdFresh 2).mp (by rw [hΩ₂_lit]; exact ho2f.2.2))
-      hw_exp
+      hw_exp (by rw [hΩ₂_lit]; exact setChoice_pass3_facts.2.2)
   let Ω₄ :=
     ((initRes.state.setLocal 2 (.live (.borrowMut 12 (.int (.Unsigned .U64) 77)))).pushAbs
       { id := 1, regions := [r0], entries := [.borrowMut 3 (.ignored u64Sym), .projLoans 10 mutU64Ty [r0]] }).pushAbs
@@ -1071,27 +1093,31 @@ private example :
     dsimp only [Ω_preAbsExp, setChoicePreAbsExp, r0, mutU64Ty]; rw [hst]
   have hΩ_postAbsExp_lit : Ω_postAbsExp = setChoicePostAbsExp := by
     dsimp only [Ω_postAbsExp, setChoicePostAbsExp, r0]; rw [hst]
-  have hRel2 : ReleaseAbsEntriesSyms false 2 (Ω_preAbsExp.removeAbs 2) [.projBorrows 10 mutU64Ty [r0]] [] [(1, 10, [r0])] Ω_postAbsExp :=
+  have hRel2' : ReleaseAbsEntriesSyms false 2 (setChoicePreAbsExp.removeAbs 2) [.projBorrows 10 mutU64Ty [r0]] [] [(1, 10, [r0])] setChoicePostAbsExp :=
     .projBorrows (ancId := 1) (pre := [.borrowMut 3 (.ignored u64Sym)]) (suf := [])
-      (by dsimp only [Ω_preAbsExp]; rw [hst]; cbv) (by dsimp only [Ω_preAbsExp]; rw [hst]; decide) rfl
+      (by cbv) (by decide) rfl
       (by intro e he; simp only [List.mem_append, List.mem_singleton, List.not_mem_nil, or_false] at he; subst he; simp [AbsProjEntry.kind])
       (by intro B hB hBne e he
-          rw [hΩ_preAbsExp_lit, setChoice_preAbsExp_rm2_abs] at hB
+          rw [setChoice_preAbsExp_rm2_abs] at hB
           simp only [List.mem_cons, List.not_mem_nil, or_false] at hB
           rcases hB with rfl | rfl
           · simp only [List.mem_cons, List.not_mem_nil, or_false] at he
             rcases he with rfl | rfl | rfl | rfl <;> simp [AbsProjEntry.kind]
           · exact False.elim (hBne rfl))
-      (by cbv) (by rw [hΩ_preAbsExp_lit, hΩ_postAbsExp_lit, setChoice_preAbsExp_upd_eq]; exact .nil _)
-  have hAbsExp : ReorgOneWithEnv emptySemCrate [] ctx sglob Ω_preAbsExp Ω_postAbsExp _ :=
-    ReorgOneWithEnv.endAbsFlat (aid := 2) (by dsimp only [Ω_preAbsExp]; rw [hst]; cbv)
-      (by dsimp only [Ω_preAbsExp]; rw [hst]; decide) (by cbv)
+      (by cbv) (by rw [setChoice_preAbsExp_upd_eq]; exact .nil _)
+  have hAbsExp' : ReorgOneWithEnv emptySemCrate [] ctx sglob setChoicePreAbsExp setChoicePostAbsExp
+      (execEndAbsBack ctx 2 [] [(1, 10, [r0])] []) :=
+    ReorgOneWithEnv.endAbsFlat (aid := 2)
+      (A := { id := 2, regions := [r0], parents := [], entries := [.projBorrows 10 mutU64Ty [r0]], canEnd := true })
+      (by cbv) (by decide) rfl
       (by intro C hC
-          have h_abs_full := setChoice_preAbsExp_abs
-          rw [← hΩ_preAbsExp_lit] at h_abs_full
-          rw [h_abs_full] at hC
+          rw [setChoice_preAbsExp_abs] at hC
           simp only [List.mem_cons, List.not_mem_nil, or_false] at hC
-          rcases hC with rfl | rfl | rfl <;> decide) hRel2
+          rcases hC with rfl | rfl | rfl <;> decide) hRel2'
+  have hAbsExp : ReorgOneWithEnv emptySemCrate [] ctx sglob Ω_preAbsExp Ω_postAbsExp
+      (execEndAbsBack ctx 2 [] [(1, 10, [r0])] []) := by
+    rw [hΩ_preAbsExp_lit, hΩ_postAbsExp_lit]
+    exact hAbsExp'
   let Ω_postAbsJoin :=
     (initRes.state.setLocal 2 (.live (.bot (.ref .erased u64Sym .Mut)))).setAnon 0 (.borrowMut 3 (.sym 20 u64Sym))
   have h_paf := setChoice_postAbsExp_fresh
@@ -1106,17 +1132,24 @@ private example :
       (by rw [hΩ_postAbsExp_lit]; exact setChoice_postAbsExp_syms_lt)
       (fun h => False.elim (Bool.false_ne_true (setChoice_ignored_clean.2.2.symm.trans h)))
       (by rw [hΩ_postAbsExp_lit, hΩ_postAbsJoin_lit, setChoice_postAbsJoin_eq]; exact .nil _)
-  have hAbsJoin : ReorgOneWithEnv emptySemCrate [] ctx sglob Ω_postAbsExp Ω_postAbsJoin _ :=
+  have hRel1' : ReleaseAbsEntriesSyms false 1 (setChoicePostAbsExp.removeAbs 1) [.borrowMut 3 (.ignored u64Sym)]
+      [(3, 20, u64Sym)] [] setChoicePostAbsJoin := by
+    rw [← hΩ_postAbsExp_lit, ← hΩ_postAbsJoin_lit]
+    exact hRel1
+  have hAbsJoin' : ReorgOneWithEnv emptySemCrate [] ctx sglob setChoicePostAbsExp setChoicePostAbsJoin
+      (execEndAbsBack ctx 1 [(3, 20, u64Sym)] [] []) :=
     ReorgOneWithEnv.endAbsFlat (aid := 1)
-      (by rw [hΩ_postAbsExp_lit]; exact setChoice_postAbsExp_abs1.1)
-      (by rw [hΩ_postAbsExp_lit]; exact setChoice_postAbsExp_abs1.2)
+      setChoice_postAbsExp_abs1.1
+      setChoice_postAbsExp_abs1.2
       rfl
       (by intro C hC
-          have h_abs := setChoice_postAbsExp_abs
-          rw [← hΩ_postAbsExp_lit] at h_abs
-          rw [h_abs] at hC
+          rw [setChoice_postAbsExp_abs] at hC
           simp only [List.mem_cons, List.not_mem_nil, or_false] at hC
-          rcases hC with rfl | rfl <;> decide) hRel1
+          rcases hC with rfl | rfl <;> decide) hRel1'
+  have hAbsJoin : ReorgOneWithEnv emptySemCrate [] ctx sglob Ω_postAbsExp Ω_postAbsJoin
+      (execEndAbsBack ctx 1 [(3, 20, u64Sym)] [] []) := by
+    rw [hΩ_postAbsExp_lit, hΩ_postAbsJoin_lit]
+    exact hAbsJoin'
   let Ω_postEnd2_mid :=
     (initRes.state.setLocal 2 (.live (.bot (.ref .erased u64Sym .Mut)))).setAnon 0 (.bot (.ref .erased u64Sym .Mut))
   let Ω_postEnd2 :=
@@ -1260,11 +1293,11 @@ private example :
     `set_nested<'a, 'b>(pp: &'a mut &'b mut u64, y: &'b mut u64) { *pp = y; }`):
     exercises `initParamBacks` (`main_'a`, `pipe_'b`, `main_'b`) → `ReorgOneWithEnv.splitPendingMutBorrow` →
     `synthesizeFinalBackTuple`, confirming `'a`, `pipe_'b`, and `'b` all relay cleanly without `ITree.ub`. -/
-private def r1LLBC : MiniRust.LLBC.Region := .Var { depth := 0, id := 1, isFree := true }
-private def refU64B_LLBC : MiniRust.LLBC.Ty := .Ref u64LLBC .Mut r1LLBC
-private def refRefLLBC : MiniRust.LLBC.Ty := .Ref refU64B_LLBC .Mut (.Var { depth := 0, id := 0, isFree := true })
+private def r1LLBC : MiniRust.LLBC.Reg.Region := .Var { depth := 0, id := 1, isFree := true }
+private def refU64B_LLBC : MiniRust.LLBC.Reg.Ty := .Ref u64LLBC .Mut r1LLBC
+private def refRefLLBC : MiniRust.LLBC.Reg.Ty := .Ref refU64B_LLBC .Mut (.Var { depth := 0, id := 0, isFree := true })
 
-private def setNestedFd : MiniRust.LLBC.FunDecl :=
+private def setNestedFd : MiniRust.LLBC.Reg.FunDecl :=
   { id := 3, itemMeta := { name := "set_nested", shortName := "set_nested" }
     generics :=
       { numRegions := 2
@@ -1616,7 +1649,7 @@ private example :
       (R_reg := [r1]) (Ω₁ := setNestedSplit1) (Ω₂ := setNestedSplit2)
       valOfSplit (by decide) hspf.1
       (by decide) hspf.2.1 ⟨rfl, rfl⟩
-      hspf.2.2.1 hspf.2.2.2.1 hspf.2.2.2.2.1 (by decide) (symState_opt_eq_of_beq hspf.2.2.2.2.2.1)
+      hspf.2.2.1 ⟨hspf.2.2.2.1, by cbv, by cbv⟩ hspf.2.2.2.2.1 (by decide) (symState_opt_eq_of_beq hspf.2.2.2.2.2.1)
       (SymState.not_containsBorrowMut_of_hasBorrowMut_false hspf.2.2.2.2.2.2.1)
       (symState_opt_eq_of_beq hspf.2.2.2.2.2.2.2.1) hspf.2.2.2.2.2.2.2.2.1 (by decide) (by simp)
       (fun r hr => by simp only [List.mem_singleton] at hr; subst hr; decide)
@@ -1627,6 +1660,7 @@ private example :
          entries := [.borrowMut 1 (.ignored (.ref (.free 1) u64Sym .Mut)),
                      .loanMut 3 (.ref (.free 1) u64Sym .Mut)], canEnd := false },
        by cbv, fun r hr _ _ => by dsimp only [refB, r1] at hr ⊢; simp only [SymTy.allRegions, u64Sym, List.mem_cons, List.not_mem_nil, or_false] at hr; subst hr; simp⟩
+      (fun outerEs h => by dsimp only [r1, refB] at h; cbv at h; cases h; rfl)
       hvalSplit
   have hSplitEq :
       setNestedSplit2.updateAbsEntries 2
@@ -1828,12 +1862,12 @@ private example :
     `id_nested<'a, 'b>(pp: &'a mut &'b mut u64) -> &'a mut &'b mut u64 { pp }`):
     verifies `mkInitSymResult?`, `SymEvalStmtsCharon`, `checkFinalSymDag?`, and that all 3
     synthesized backward closures `('a, pipe_'b, 'b)` execute end-to-end by `cbv` without `ITree.ub`. -/
-private abbrev refR1U64LLBC : MiniRust.LLBC.Ty :=
+private abbrev refR1U64LLBC : MiniRust.LLBC.Reg.Ty :=
   .Ref u64LLBC .Mut (.Var { depth := 0, id := 1, isFree := true })
-private abbrev refR0RefR1U64LLBC : MiniRust.LLBC.Ty :=
+private abbrev refR0RefR1U64LLBC : MiniRust.LLBC.Reg.Ty :=
   .Ref refR1U64LLBC .Mut (.Var { depth := 0, id := 0, isFree := true })
 
-private def idNestedFd : MiniRust.LLBC.FunDecl :=
+private def idNestedFd : MiniRust.LLBC.Reg.FunDecl :=
   { id := 4, itemMeta := { name := "id_nested", shortName := "id_nested" }
     generics := { numRegions := 2 }
     signature := { inputs := [refR0RefR1U64LLBC], output := refR0RefR1U64LLBC }
@@ -2073,9 +2107,9 @@ private example :
     SymEval.cons
       (.assign (Nat.le_refl _) (.use (EvalOperandRange.move valOf (EvalPlaceExprRange.local _ initRes.state 1 refR0RefR1U64LLBC)
           hpb1 hres1 (by rw [hst]; exact hef.2.2.1) rfl (by rw [hst]; exact hef.2.2.2.2.1)
-          hef.2.2.2.2.2.2.2.2.2.1 hef.2.2.2.2.2.2.2.2.2.2.1 hef.2.2.2.2.2.2.2.2.2.2.2.1
+          hef.2.2.2.2.2.2.2.2.2.1 hef.2.2.2.2.2.2.2.2.2.2.1 hef.2.2.2.2.2.2.2.2.2.2.2.1 (by cbv)
           hef.1 hef.2.2.2.2.2.2.2.2.1 (by rw [hst]; exact symState_opt_eq_of_beq hef.2.2.2.2.2.1) hval))
-        (EvalPlaceExprRange.local _ idNestedMidState 0 refR0RefR1U64LLBC) hpb0 hres0 hbox0 rfl
+        (EvalPlaceExprRange.local _ idNestedMidState 0 refR0RefR1U64LLBC) hpb0 hres0 ⟨hbox0, by cbv⟩ rfl
         hef.2.2.2.2.2.2.1 hrf.2.2.2.2.2.2.2.2.2.1 hef.2.1 hrf.2.2.2.2.2.2.2.2.2.2 (symState_opt_eq_of_beq hef.2.2.2.2.2.2.2.1) rfl (.nil idNestedAfterMoveState halive))
       (.consDiverge (.«return» hef.2.2.2.2.2.2.2.2.2.2.2.2.1 hef.2.2.2.2.2.2.2.2.2.2.2.2.2 rfl))
   refine ⟨initRes, Ω_fin, contract, _, hev, hfin, ?_⟩
@@ -2474,11 +2508,11 @@ private theorem loopCallMutTwice_canary :
     .assign hfr_inv (.binaryScalar (s₁ := 13) hcopy ⟨0, .constUInt (Nat.le_refl _) .U64 12 u64LLBC ⟨BitVec.ofNat 64 12⟩ (by decide)⟩
       ⟨by decide, by decide, by decide, by decide⟩ ((loopΩ_inv.hasSym_false_iff_symFresh 12).mp hf12) ⟨Nat.le_refl _, by decide⟩)
       (EvalPlaceExprRange.local _ loopΩ_inv 2 (.Scalar .Bool)) (hpb hp2i) (resolvePlace?_sound (fuel := 16) hr2i)
-      hbx2i rfl hrd2i hlb2 ht2 heqrB (symState_opt_eq_of_beq hwCmp) rfl (.nil _ (SymState.boxDerefPtrsAlive_of_nil hnbCmp))
+      ⟨hbx2i, by cbv⟩ rfl hrd2i hlb2 ht2 heqrB (symState_opt_eq_of_beq hwCmp) rfl (.nil _ (SymState.boxDerefPtrsAlive_of_nil hnbCmp))
   have hmv2 : EvalOperand emptySemCrate [] ctx sglob loopΩ_cmp (.Move { kind := .Local 2, ty := .Scalar .Bool })
       (.sym 12 (.scalar .Bool)) (.scalar .Bool) loopΩ_inv _ :=
     .move (symValLookupFn ctx 12 (.scalar .Bool)) (.local loopΩ_cmp 2 (.Scalar .Bool))
-      (hpb hp2c) (resolvePlace?_sound (fuel := 16) hr2c) hbx2c rfl hrd2c hl12 hsb12 hi12
+      (hpb hp2c) (resolvePlace?_sound (fuel := 16) hr2c) hbx2c rfl hrd2c hl12 hsb12 hi12 (by cbv)
       ht2 hv12 (symState_opt_eq_of_beq hwInv) (symValLookupFn_spec (hnoPat := by trivial))
   let matchAbs : CallSiteAbsMatch emptySemCrate [] idU64Fd loopΩ_callPre
       { loopΩ_callPre with abs := loopΩ_callDest.abs } incInfo [.borrowMut 20 (.sym 10 u64Sym)] (.tuple []) :=
@@ -2509,16 +2543,16 @@ private theorem loopCallMutTwice_canary :
       (.stmt (.Assign { kind := .Local 3, ty := refU64LLBC } (.Ref { kind := .Local 1, ty := u64LLBC } .Mut)))
       (((SymPost.ofNormal loopΩ_inv).enterLoop loopΩ_inv).withNormal loopΩ_ref) _ :=
     SymEval.assign (Nat.le_refl _) (.refMut valOfRef (.inl rfl) (EvalPlaceExprRange.local _ loopΩ_inv 1 u64LLBC) (hpb hp1)
-      (resolvePlace?_sound (fuel := 16) hr1) hbx1 rfl rfl hrd1i ⟨u64Sym, ht1, heqr64⟩ hsv10 hl10 hsb10 hrb10 hi10
+      (resolvePlace?_sound (fuel := 16) hr1) hbx1 rfl rfl hrd1i ⟨⟨u64Sym, ht1, heqr64⟩, by cbv⟩ hsv10 hl10 hsb10 hrb10 hi10
       ((loopΩ_inv.hasLoan_false_iff_loanFresh 20).mp hf20) (symState_opt_eq_of_beq hwR1) (symValLookupFn_spec (hnoPat := by trivial)))
-    (EvalPlaceExprRange.local _ _ 3 refU64LLBC) (hpb hp3r) (resolvePlace?_sound (fuel := 16) hr3r) hbx3r rfl hrd3r hlbr ht3 heqrRef
+    (EvalPlaceExprRange.local _ _ 3 refU64LLBC) (hpb hp3r) (resolvePlace?_sound (fuel := 16) hr3r) ⟨hbx3r, by cbv⟩ rfl hrd3r hlbr ht3 heqrRef
     (symState_opt_eq_of_beq hwR2) rfl (.nil _ (SymState.boxDerefPtrsAlive_of_nil hnbRef))
   have hcall : SymEval emptySemCrate [] ctx sglob dropOracle callOracle 1 loopΩ_ref
       (.stmt (Statement.Call loopCanaryFooCall { kind := .Local 4, ty := unitLLBCCanary } { statements := [] }))
       (((SymPost.ofNormal loopΩ_inv).enterLoop loopΩ_inv).withNormal loopΩ_callDest) _ :=
     .call (matchAbs := matchAbs) rfl (.local loopΩ_ref 4 unitLLBCCanary) (hpb hp4r)
       (resolvePlace?_sound (fuel := 16) hr4r) hbx4r rfl hrd4r hlbt ht4 (symState_opt_eq_of_beq hwC1)
-      ⟨_, _, Nat.le_refl _, .single (EvalOperandRange.move valOfMov (EvalPlaceExprRange.local _ _ 3 refU64LLBC) (hpb hp3c) (resolvePlace?_sound (fuel := 16) hr3c) hbx3c rfl hrd3c hlb20 hsb20 hi20 ht3 hvb20 (symState_opt_eq_of_beq hwC2) hvalMov)⟩
+      ⟨_, _, Nat.le_refl _, .single (EvalOperandRange.move valOfMov (EvalPlaceExprRange.local _ _ 3 refU64LLBC) (hpb hp3c) (resolvePlace?_sound (fuel := 16) hr3c) hbx3c rfl hrd3c hlb20 hsb20 hi20 (by cbv) ht3 hvb20 (symState_opt_eq_of_beq hwC2) hvalMov)⟩
       (resolvePlace?_sound (fuel := 16) hr4d) rfl heqrU (symState_opt_eq_of_beq hwC3) rfl (.nil _ (SymState.boxDerefPtrsAlive_of_nil hnbCD))
   have hRelEnd : ReleaseAbsEntriesSyms false 1 (loopΩ_callDest.removeAbs 1) [.borrowMut 20 (.ignored u64Sym)] [(20, 13, u64Sym)] [] loopΩ_postAbs :=
     .borrowMut (u := 0) (σ := 13) (ty := u64Sym) rfl ⟨hli, hbi⟩ (fun _ => hbu) hfAn
@@ -2532,7 +2566,8 @@ private theorem loopCallMutTwice_canary :
         (.nil _ (SymState.boxDerefPtrsAlive_of_nil hnbPE)))
   have hRelTail : StateRelWithEnv emptySemCrate [] ctx sglob loopΩ_postEnd loopΩ_inv _ :=
     .cons (.pureStep (.eraseAnon (u := 0) (v := .bot (.ref .erased u64Sym .Mut)) rfl hlbe) trivial trivial)
-      (.cons (.valToSym (symValLookupFn ctx 13 u64Sym) hrd1e hlb13 hpl13 hbu hv13
+      (.cons (.valToSym (symValLookupFn ctx 13 u64Sym) hrd1e hlb13 setChoice_boxEmpty_facts.2
+        ⟨hpl13, SymState.boxDerefPtrsAlive_of_nil hal, .inl rfl⟩ hbu ⟨hv13, by cbv⟩
         ((loopΩ_erased.hasSym_false_iff_symFresh 10).mp hf10) (symState_opt_eq_of_beq hwBack)
         (symValLookupFn_spec (hnoPat := by trivial))) (.nil _ (SymState.boxDerefPtrsAlive_of_nil hal)))
   have hbody : SymEval emptySemCrate [] ctx sglob dropOracle callOracle 1 loopΩ_inv (.stmts loopCanaryBody.statements)
@@ -2678,7 +2713,8 @@ private theorem freshMutLoanAbs_endAbs_canary :
         · have hrm : (Ω₁.removeAbs 0).abs = [] := by cbv
           rw [hrm] at hA; cases hA) (fun h => by cases (by cbv : u64Sym.hasBorrows = false).symm.trans h)
       (by rw [show (if u64Sym.hasBorrows then _ else _) = Ω₂ by cbv]; exact .nil _)
-  refine ⟨_, _, .freshMutLoanAbs (symValLookupFn ctx 1 u64Sym) rfl rfl rfl (by cbv) rfl (by cbv) (by cbv)
+  refine ⟨_, _, .freshMutLoanAbs (symValLookupFn ctx 1 u64Sym) rfl rfl
+    ⟨rfl, SymState.checkBoxDerefPtrsAlive_sound (fuel := 16) (by cbv)⟩ (by cbv) (by cbv) rfl (by cbv) ⟨by cbv, by cbv⟩
     (by decide) ((Ω₀.hasLoan_false_iff_loanFresh 10).mp (by cbv))
     ((Ω₀.hasAbsId_false_iff_absIdFresh 0).mp (by cbv)) rfl (symValLookupFn_spec (hnoPat := by trivial)),
     .endAbsFlat (aid := 0) (by cbv) (by decide) (by cbv)
@@ -2713,7 +2749,7 @@ private theorem nestedCallArgToAbs_canary :
       callNestedMutInnerKeysAt r1 refA vArg = [.proj 2 r1] := by
   intro r0 r1 refB refA vArg
   refine ⟨_, CallArgToAbs.refMutNestedSym (ρ' := r0) (τ_in := refB) (τ_sv := refB) (ℓ := 2) (σ := 2)
-    (by decide) (by cbv) (by cbv) (by cbv) (by cbv) (by cbv) (by cbv),
+    (by decide) (by cbv) (by cbv) (by cbv) (by cbv) (by cbv) rfl,
     by cbv, by cbv, by cbv, by cbv, by cbv, by cbv⟩
 
 end LitmusCanaries

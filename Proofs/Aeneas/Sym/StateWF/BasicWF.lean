@@ -34,7 +34,14 @@ set_option relaxedAutoImplicit false
 
 namespace Aeneas.Sym
 
-open MiniRust.LLBC
+open MiniRust.LLBC (
+  TypeDeclId FunDeclId GlobalDeclId TraitDeclId TraitImplId VariantId FieldId
+  LocalId BbId TypeVarId ConstVarId TraitClauseId AssocTypeId AssocConstId MethodId
+  IntTy UIntTy IntegerTy IntegerValue ScalarTy TargetInfo RefKind BuiltinTy DbVar
+  OverflowMode BinOp BorrowKind BuiltinFunId NullOp DropKind ItemMeta MarkerTraits
+  GlobalReloc RawDiscriminator RawReprOptions RuntimeChecks
+)
+open MiniRust.LLBC.Reg
 
 /-! ## Section 1: Structural Well-Formedness (`ValWF`, `SlotWF`, `AbsEntryWF`, `AbsWF`) -/
 
@@ -147,7 +154,7 @@ variable {krate : Crate} {allowIgnored allowRes : Bool}
 @[simp] theorem ValWF.bool (b : Bool) : ValWF krate allowIgnored (.bool b) allowRes := by simp [ValWF, SymVal.wf]
 @[simp] theorem ValWF.int (it : IntegerTy) (n : Int) : ValWF krate allowIgnored (.int it n) allowRes := by simp [ValWF, SymVal.wf]
 @[simp] theorem ValWF.char (c : Char) : ValWF krate allowIgnored (.char c) allowRes := by simp [ValWF, SymVal.wf]
-@[simp] theorem ValWF.fnDef (fp : FnPtr) : ValWF krate allowIgnored (.fnDef fp) allowRes := by simp [ValWF, SymVal.wf]
+@[simp] theorem ValWF.fnDef (fp : TcbFnPtr) : ValWF krate allowIgnored (.fnDef fp) allowRes := by simp [ValWF, SymVal.wf]
 @[simp] theorem ValWF.bot (ty : SymTy) : ValWF krate allowIgnored (.bot ty) allowRes := by simp [ValWF, SymVal.wf]
 @[simp] theorem ValWF.loanMut (ℓ : LLBC.Loan) (ty : SymTy) : ValWF krate allowIgnored (.loanMut ℓ ty) allowRes := by simp [ValWF, SymVal.wf]
 @[simp] theorem ValWF.borrowShr (ℓ : LLBC.Loan) (ty : SymTy) : ValWF krate allowIgnored (.borrowShr ℓ ty) allowRes := by simp [ValWF, SymVal.wf]

@@ -27,7 +27,14 @@ namespace Aeneas.Elab
 
 open Aeneas.Sym
 open Aeneas.Sym.Checker
-open MiniRust.LLBC
+open MiniRust.LLBC (
+  TypeDeclId FunDeclId GlobalDeclId TraitDeclId TraitImplId VariantId FieldId
+  LocalId BbId TypeVarId ConstVarId TraitClauseId AssocTypeId AssocConstId MethodId
+  IntTy UIntTy IntegerTy IntegerValue ScalarTy TargetInfo RefKind BuiltinTy DbVar
+  OverflowMode BinOp BorrowKind BuiltinFunId NullOp DropKind ItemMeta MarkerTraits
+  GlobalReloc RawDiscriminator RawReprOptions RuntimeChecks
+)
+open MiniRust.LLBC.Reg
 open Aeneas.Std
 open Aeneas.ITree
 open _root_.ITree (Effect ITree ITreeF)
@@ -1609,6 +1616,10 @@ def tebStateRelStepAgreeOk (krate : Crate) (opaqueAdts : List TypeDeclId) (alias
     match h.read? Ω with
     | some v => tebNoSliceAsArrayFn krate opaqueAdts aliasFuel Ω 32 v ty
     | none => true
+  | .freshSharedBorrow h _ _ ty =>
+    match h.read? Ω with
+    | some (.loanShr _ snap) => tebNoSliceAsArrayFn krate opaqueAdts aliasFuel Ω 32 snap ty
+    | _ => true
   | .freshMutLoanAbs h _ _ _ ty? =>
     match h.read? Ω with
     | some v =>
@@ -1638,7 +1649,7 @@ def tebCheckStateRelTraceAgree? (krate : Crate) (opaqueAdts : List TypeDeclId) (
   | [] => true
   | step :: rest =>
     if tebStateRelStepAgreeOk krate opaqueAdts aliasFuel Ω step then
-      match checkStateRelStepWithEnv? krate opaqueAdts aliasFuel Ω step with
+      match applyStateRelStep? krate opaqueAdts Ω step with
       | some Ω' => tebCheckStateRelTraceAgree? krate opaqueAdts aliasFuel Ω' rest
       | none => false
     else false

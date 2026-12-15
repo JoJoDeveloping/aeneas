@@ -3,56 +3,37 @@ import MiniRustSpec.Lang.Values
 namespace MiniRust
 
 open Specr
-open Lean (Json ToJson FromJson toJson fromJson?)
 
 /-- Transparent wrapper types for MiniRust AST identifiers (`spec/lang/syntax.md`). -/
 structure FnName where
   raw : Name
   deriving Repr, BEq, DecidableEq, Ord, Hashable, Inhabited
 
-instance : ToJson FnName where toJson x := toJson x.raw
-instance : FromJson FnName where fromJson? j := FnName.mk <$> fromJson? j
-
 structure GlobalName where
   raw : Name
   deriving Repr, BEq, DecidableEq, Ord, Hashable, Inhabited
-
-instance : ToJson GlobalName where toJson x := toJson x.raw
-instance : FromJson GlobalName where fromJson? j := GlobalName.mk <$> fromJson? j
 
 structure VTableName where
   raw : Name
   deriving Repr, BEq, DecidableEq, Ord, Hashable, Inhabited
 
-instance : ToJson VTableName where toJson x := toJson x.raw
-instance : FromJson VTableName where fromJson? j := VTableName.mk <$> fromJson? j
-
 structure TraitMethodName where
   raw : Name
   deriving Repr, BEq, DecidableEq, Ord, Hashable, Inhabited
-
-instance : ToJson TraitMethodName where toJson x := toJson x.raw
-instance : FromJson TraitMethodName where fromJson? j := TraitMethodName.mk <$> fromJson? j
 
 structure LocalName where
   raw : Name
   deriving Repr, BEq, DecidableEq, Ord, Hashable, Inhabited
 
-instance : ToJson LocalName where toJson x := toJson x.raw
-instance : FromJson LocalName where fromJson? j := LocalName.mk <$> fromJson? j
-
 structure BbName where
   raw : Name
   deriving Repr, BEq, DecidableEq, Ord, Hashable, Inhabited
-
-instance : ToJson BbName where toJson x := toJson x.raw
-instance : FromJson BbName where fromJson? j := BbName.mk <$> fromJson? j
 
 /-- A pointer into a global allocation (`Relocation`). -/
 structure Relocation where
   name : GlobalName
   offset : Offset
-  deriving Repr, BEq, DecidableEq, Ord, FromJson, ToJson
+  deriving Repr, BEq, DecidableEq, Ord
 
 /-- Compile-time constant values (`Constant`). -/
 inductive Constant where
@@ -62,18 +43,18 @@ inductive Constant where
   | FnPointer : FnName → Constant
   | VTablePointer : VTableName → Constant
   | PointerWithoutProvenance : Address → Constant
-  deriving Repr, BEq, Ord, FromJson, ToJson
+  deriving Repr, BEq, Ord
 
 inductive IntUnOp where
   | Neg
   | BitNot
   | CountOnes
-  deriving Repr, BEq, DecidableEq, Ord, FromJson, ToJson
+  deriving Repr, BEq, DecidableEq, Ord
 
 inductive CastOp where
   | IntToInt : IntType → CastOp
   | Transmute : Ty → CastOp
-  deriving Repr, BEq, FromJson, ToJson
+  deriving Repr, BEq
 
 inductive UnOp where
   | Int : IntUnOp → UnOp
@@ -83,7 +64,7 @@ inductive UnOp where
   | ComputeSize : Ty → UnOp
   | ComputeAlign : Ty → UnOp
   | VTableMethodLookup : TraitMethodName → UnOp
-  deriving Repr, BEq, FromJson, ToJson
+  deriving Repr, BEq
 
 inductive IntBinOp where
   | Add
@@ -102,13 +83,13 @@ inductive IntBinOp where
   | BitAnd
   | BitOr
   | BitXor
-  deriving Repr, BEq, DecidableEq, Ord, FromJson, ToJson
+  deriving Repr, BEq, DecidableEq, Ord
 
 inductive IntBinOpWithOverflow where
   | Add
   | Sub
   | Mul
-  deriving Repr, BEq, DecidableEq, Ord, FromJson, ToJson
+  deriving Repr, BEq, DecidableEq, Ord
 
 inductive RelOp where
   | Lt
@@ -118,7 +99,7 @@ inductive RelOp where
   | Eq
   | Ne
   | Cmp
-  deriving Repr, BEq, DecidableEq, Ord, FromJson, ToJson
+  deriving Repr, BEq, DecidableEq, Ord
 
 inductive BinOp where
   | Int : IntBinOp → BinOp
@@ -127,7 +108,7 @@ inductive BinOp where
   | PtrOffset (inbounds : Bool)
   | PtrOffsetFrom (inbounds : Bool) (nonneg : Bool)
   | ConstructWidePointer : PtrType → BinOp
-  deriving Repr, BEq, FromJson, ToJson
+  deriving Repr, BEq
 
 mutual
   /-- Value expressions evaluating to `Value` (`spec/lang/syntax.md`). -/
@@ -186,138 +167,21 @@ instance : BEq PlaceExpr := ⟨PlaceExpr.beq⟩
 instance : Inhabited ValueExpr := ⟨.Constant (.Bool false) .Bool⟩
 instance : Inhabited PlaceExpr := ⟨.Local default⟩
 
-section ExprJson
-/- Explicit mutual JSON instances for `ValueExpr` and `PlaceExpr` matching serde_json
-because Lean 4.35's mutual `deriving FromJson, ToJson` handler has a field-index bug across mutual inductives. -/
-
-private def parseTaggedObj (j : Json) : Except String (String × Json) := do
-  let obj ← j.getObj?
-  match obj.toList with
-  | [(tag, payload)] => return (tag, payload)
-  | _ => throw s!"expected single-key tagged JSON object, got {j.compress}"
-
-mutual
-  private partial def valueExprToJson : ValueExpr → Json
-    | .Constant c ty => Json.mkObj [("Constant", Json.arr #[toJson c, toJson ty])]
-    | .Tuple es ty => Json.mkObj [("Tuple", Json.arr #[Json.arr (es.map valueExprToJson).toArray, toJson ty])]
-    | .Union field expr union_ty =>
-      Json.mkObj [("Union", Json.mkObj [("field", toJson field), ("expr", valueExprToJson expr), ("union_ty", toJson union_ty)])]
-    | .Variant discriminant data enum_ty =>
-      Json.mkObj [("Variant", Json.mkObj [("discriminant", toJson discriminant), ("data", valueExprToJson data), ("enum_ty", toJson enum_ty)])]
-    | .GetDiscriminant place =>
-      Json.mkObj [("GetDiscriminant", Json.mkObj [("place", placeExprToJson place)])]
-    | .Load source =>
-      Json.mkObj [("Load", Json.mkObj [("source", placeExprToJson source)])]
-    | .AddrOf target ptr_ty =>
-      Json.mkObj [("AddrOf", Json.mkObj [("target", placeExprToJson target), ("ptr_ty", toJson ptr_ty)])]
-    | .UnOp op operand =>
-      Json.mkObj [("UnOp", Json.mkObj [("operator", toJson op), ("operand", valueExprToJson operand)])]
-    | .BinOp op left right =>
-      Json.mkObj [("BinOp", Json.mkObj [("operator", toJson op), ("left", valueExprToJson left), ("right", valueExprToJson right)])]
-
-  private partial def placeExprToJson : PlaceExpr → Json
-    | .Local name => Json.mkObj [("Local", toJson name)]
-    | .Deref operand ty =>
-      Json.mkObj [("Deref", Json.mkObj [("operand", valueExprToJson operand), ("ty", toJson ty)])]
-    | .Field root field =>
-      Json.mkObj [("Field", Json.mkObj [("root", placeExprToJson root), ("field", toJson field)])]
-    | .Index root index =>
-      Json.mkObj [("Index", Json.mkObj [("root", placeExprToJson root), ("index", valueExprToJson index)])]
-    | .Downcast root discriminant =>
-      Json.mkObj [("Downcast", Json.mkObj [("root", placeExprToJson root), ("discriminant", toJson discriminant)])]
-end
-
-mutual
-  private partial def valueExprFromJson? (j : Json) : Except String ValueExpr := do
-    let (tag, p) ← parseTaggedObj j
-    match tag with
-    | "Constant" => do
-      let arr ← p.getArr?
-      if arr.size != 2 then throw "ValueExpr.Constant: expected 2-element array"
-      return .Constant (← fromJson? arr[0]!) (← fromJson? arr[1]!)
-    | "Tuple" => do
-      let arr ← p.getArr?
-      if arr.size != 2 then throw "ValueExpr.Tuple: expected 2-element array"
-      let elemsJson ← arr[0]!.getArr?
-      let elems ← elemsJson.toList.mapM valueExprFromJson?
-      let ty ← fromJson? arr[1]!
-      return .Tuple elems ty
-    | "Union" => do
-      let field ← p.getObjValAs? Int "field"
-      let expr ← valueExprFromJson? (← p.getObjVal? "expr")
-      let union_ty ← p.getObjValAs? Ty "union_ty"
-      return .Union field expr union_ty
-    | "Variant" => do
-      let disc ← p.getObjValAs? Int "discriminant"
-      let data ← valueExprFromJson? (← p.getObjVal? "data")
-      let enum_ty ← p.getObjValAs? Ty "enum_ty"
-      return .Variant disc data enum_ty
-    | "GetDiscriminant" => do
-      let place ← placeExprFromJson? (← p.getObjVal? "place")
-      return .GetDiscriminant place
-    | "Load" => do
-      let source ← placeExprFromJson? (← p.getObjVal? "source")
-      return .Load source
-    | "AddrOf" => do
-      let target ← placeExprFromJson? (← p.getObjVal? "target")
-      let ptr_ty ← p.getObjValAs? PtrType "ptr_ty"
-      return .AddrOf target ptr_ty
-    | "UnOp" => do
-      let op ← p.getObjValAs? UnOp "operator"
-      let operand ← valueExprFromJson? (← p.getObjVal? "operand")
-      return .UnOp op operand
-    | "BinOp" => do
-      let op ← p.getObjValAs? BinOp "operator"
-      let left ← valueExprFromJson? (← p.getObjVal? "left")
-      let right ← valueExprFromJson? (← p.getObjVal? "right")
-      return .BinOp op left right
-    | _ => throw s!"unknown ValueExpr tag: {tag}"
-
-  private partial def placeExprFromJson? (j : Json) : Except String PlaceExpr := do
-    let (tag, p) ← parseTaggedObj j
-    match tag with
-    | "Local" => return .Local (← fromJson? p)
-    | "Deref" => do
-      let operand ← valueExprFromJson? (← p.getObjVal? "operand")
-      let ty ← p.getObjValAs? Ty "ty"
-      return .Deref operand ty
-    | "Field" => do
-      let root ← placeExprFromJson? (← p.getObjVal? "root")
-      let field ← p.getObjValAs? Int "field"
-      return .Field root field
-    | "Index" => do
-      let root ← placeExprFromJson? (← p.getObjVal? "root")
-      let index ← valueExprFromJson? (← p.getObjVal? "index")
-      return .Index root index
-    | "Downcast" => do
-      let root ← placeExprFromJson? (← p.getObjVal? "root")
-      let disc ← p.getObjValAs? Int "discriminant"
-      return .Downcast root disc
-    | _ => throw s!"unknown PlaceExpr tag: {tag}"
-end
-
-instance : ToJson ValueExpr := ⟨valueExprToJson⟩
-instance : FromJson ValueExpr := ⟨valueExprFromJson?⟩
-instance : ToJson PlaceExpr := ⟨placeExprToJson⟩
-instance : FromJson PlaceExpr := ⟨placeExprFromJson?⟩
-
-end ExprJson
-
 inductive ArgumentExpr where
   | ByValue : ValueExpr → ArgumentExpr
   | InPlace : PlaceExpr → ArgumentExpr
-  deriving Repr, BEq, FromJson, ToJson
+  deriving Repr, BEq
 
 inductive CallingConvention where
   | Rust
   | C
-  deriving Repr, BEq, DecidableEq, Ord, FromJson, ToJson
+  deriving Repr, BEq, DecidableEq, Ord
 
 inductive IntrinsicLockOp where
   | Acquire
   | Release
   | Create
-  deriving Repr, BEq, DecidableEq, Ord, FromJson, ToJson
+  deriving Repr, BEq, DecidableEq, Ord
 
 inductive IntrinsicOp where
   | Abort
@@ -338,7 +202,7 @@ inductive IntrinsicOp where
   | PointerExposeProvenance
   | PointerWithExposedProvenance
   | GetUnwindPayload
-  deriving Repr, BEq, DecidableEq, Ord, FromJson, ToJson
+  deriving Repr, BEq, DecidableEq, Ord
 
 inductive Statement where
   | Assign (destination : PlaceExpr) (source : ValueExpr)
@@ -348,7 +212,7 @@ inductive Statement where
   | Deinit (place : PlaceExpr)
   | StorageLive : LocalName → Statement
   | StorageDead : LocalName → Statement
-  deriving Repr, BEq, FromJson, ToJson
+  deriving Repr, BEq
 
 inductive Terminator where
   | Goto : BbName → Terminator
@@ -363,20 +227,20 @@ inductive Terminator where
   | StartUnwind (unwind_payload : ValueExpr) (unwind_block : BbName)
   | StopUnwind : BbName → Terminator
   | ResumeUnwind
-  deriving Repr, BEq, FromJson, ToJson
+  deriving Repr, BEq
 
 inductive BbKind where
   | Regular
   | Cleanup
   | Catch
   | Terminate
-  deriving Repr, BEq, DecidableEq, Ord, FromJson, ToJson
+  deriving Repr, BEq, DecidableEq, Ord
 
 structure BasicBlock where
   statements : SpecList Statement
   terminator : Terminator
   kind : BbKind
-  deriving Repr, BEq, FromJson, ToJson
+  deriving Repr, BEq
 
 structure Function where
   locals : SpecMap LocalName Ty
@@ -386,13 +250,13 @@ structure Function where
   blocks : SpecMap BbName BasicBlock
   start : BbName
   implicit_writes : Bool
-  deriving Repr, BEq, FromJson, ToJson
+  deriving Repr, BEq
 
 structure Global where
   bytes : SpecList (Option UInt8)
   relocations : SpecList (Offset × Relocation)
   align : Align
-  deriving Repr, BEq, FromJson, ToJson
+  deriving Repr, BEq
 
 structure VTable where
   trait_name : TraitName
@@ -400,7 +264,7 @@ structure VTable where
   align : Align
   cells : SpecList (Offset × Size)
   methods : SpecMap TraitMethodName FnName
-  deriving Repr, BEq, Inhabited, FromJson, ToJson
+  deriving Repr, BEq, Inhabited
 
 structure Program where
   functions : SpecMap FnName Function
@@ -408,7 +272,7 @@ structure Program where
   globals : SpecMap GlobalName Global
   traits : SpecMap TraitName (SpecSet TraitMethodName)
   vtables : SpecMap VTableName VTable
-  deriving Repr, BEq, FromJson, ToJson
+  deriving Repr, BEq
 
 namespace LayoutStrategy
 

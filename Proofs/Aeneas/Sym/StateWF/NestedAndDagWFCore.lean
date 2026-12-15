@@ -27,7 +27,14 @@ set_option relaxedAutoImplicit false
 
 namespace Aeneas.Sym
 
-open MiniRust.LLBC
+open MiniRust.LLBC (
+  TypeDeclId FunDeclId GlobalDeclId TraitDeclId TraitImplId VariantId FieldId
+  LocalId BbId TypeVarId ConstVarId TraitClauseId AssocTypeId AssocConstId MethodId
+  IntTy UIntTy IntegerTy IntegerValue ScalarTy TargetInfo RefKind BuiltinTy DbVar
+  OverflowMode BinOp BorrowKind BuiltinFunId NullOp DropKind ItemMeta MarkerTraits
+  GlobalReloc RawDiscriminator RawReprOptions RuntimeChecks
+)
+open MiniRust.LLBC.Reg
 
 /-! ## Section 1: List, `ExtTreeMap`, Scope, & Containment Bridges -/
 
@@ -2374,7 +2381,7 @@ private def initCanCrate : Crate :=
 
 private def initCanFd : FunDecl :=
   let r0 : Region := .Var { depth := 0, id := 0, isFree := true }
-  let tMut : MiniRust.LLBC.Ty := .Ref (.Scalar (.Integer (.Unsigned .U64))) .Mut r0
+  let tMut : MiniRust.LLBC.Reg.Ty := .Ref (.Scalar (.Integer (.Unsigned .U64))) .Mut r0
   { id := 0, itemMeta := { name := "id_mut", shortName := "id_mut" },
     generics := { numRegions := 1 }, signature := { inputs := [tMut], output := tMut },
     body := some { argCount := 1, locals := [{ index := 0, ty := tMut }, { index := 1, ty := tMut }],

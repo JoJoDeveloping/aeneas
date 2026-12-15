@@ -14,7 +14,15 @@ set_option relaxedAutoImplicit false
 
 namespace Aeneas.Elab
 
-open MiniRust.LLBC
+open MiniRust.LLBC (
+  TypeDeclId FunDeclId GlobalDeclId TraitDeclId TraitImplId VariantId FieldId
+  LocalId BbId TypeVarId ConstVarId TraitClauseId AssocTypeId AssocConstId MethodId
+  IntTy UIntTy IntegerTy IntegerValue ScalarTy TargetInfo RefKind BuiltinTy DbVar
+  OverflowMode BinOp BorrowKind BuiltinFunId NullOp DropKind ItemMeta MarkerTraits
+  GlobalReloc RawDiscriminator RawReprOptions RuntimeChecks
+  RawReprAlgorithm RawAlignmentModifier
+)
+open MiniRust.LLBC.Reg
 open Aeneas.Sym
 open Aeneas.Std
 open Aeneas.ITree
@@ -79,7 +87,7 @@ inductive AdtClass where
   | userEnum (variants : List VariantDecl) (isRecursive : Bool)
   deriving Repr
 
-private def collectAdtRefsTy (fuel : Nat) (acc : List TypeDeclId) : MiniRust.LLBC.Ty → List TypeDeclId
+private def collectAdtRefsTy (fuel : Nat) (acc : List TypeDeclId) : MiniRust.LLBC.Reg.Ty → List TypeDeclId
   | t =>
     match fuel with
     | 0 => acc
@@ -157,7 +165,7 @@ inductive CrateRecCarrier (argCarriers : List Type) : Type where
 private def gtIntToConstExpr (n : Int) : ConstExpr :=
   { kind := .Integer { ty := .Unsigned .Usize, value := n }, ty := .Scalar (.Integer (.Unsigned .Usize)) }
 
-def gtSubstLLBCConsts (cs : List Int) (ty : MiniRust.LLBC.Ty) : MiniRust.LLBC.Ty :=
+def gtSubstLLBCConsts (cs : List Int) (ty : MiniRust.LLBC.Reg.Ty) : MiniRust.LLBC.Reg.Ty :=
   if cs.isEmpty then ty
   else substLLBCTy { types := [], constGenerics := cs.map gtIntToConstExpr, traitRefs := [], regions := [] } ty
 
@@ -184,9 +192,36 @@ def gtEnumAllRawFieldTys? (krate : Crate) (aliasFuel : Nat) (id : TypeDeclId) (c
       SymTy.ofLLBCTyList? krate aliasFuel (vd.fields.map fun f => gtSubstLLBCConsts cs f.ty) 0) variants
   | _ => none
 
+/-- Combined opacity test consulting `isCrateOpaqueOrBuiltinAdt` and external `extAdtMap`. -/
+def isCrateOpaqueWithExt (krate : Crate) (extAdtMap : AdtCarrierMap)
+    (id : TypeDeclId) (td : TypeDecl) (argCarriers : List Type) (cs : List Int) : Bool :=
+  isCrateOpaqueOrBuiltinAdt krate td || (extAdtMap id argCarriers cs).isSome
+
+private theorem isCrateOpaqueWithExt_eq_false_iff {krate : Crate} {extAdtMap : AdtCarrierMap}
+    {id : TypeDeclId} {td : TypeDecl} {argCarriers : List Type} {cs : List Int} :
+    isCrateOpaqueWithExt krate extAdtMap id td argCarriers cs = false ↔
+      isCrateOpaqueOrBuiltinAdt krate td = false ∧ extAdtMap id argCarriers cs = none := by
+  simp [isCrateOpaqueWithExt, Bool.or_eq_false_iff, Option.isSome_eq_false_iff, Option.isNone_iff_eq_none]
+
+/-- Built-in `AdtCarrierMap` for standard library AoC collections (`VecDeque`, `BinaryHeap`,
+    `HashMap`, `BTreeMap`) mapping sequence containers to `List α` and maps to `List (K × V)`. -/
+def stdAocExtAdtMap (krate : Crate) : AdtCarrierMap :=
+  fun id argCarriers _ =>
+    match (krate.typeDecls[id]?).join with
+    | none => none
+    | some td =>
+      if td.itemMeta.isLocal then none
+      else if td.itemMeta.name == "alloc::collections::vec_deque::VecDeque" ||
+              td.itemMeta.name == "alloc::collections::binary_heap::BinaryHeap" then
+        some (List (argCarriers.headD Unit))
+      else if td.itemMeta.name == "std::collections::hash::map::HashMap" ||
+              td.itemMeta.name == "alloc::collections::btree::map::BTreeMap" then
+        some (List (argCarriers.headD Unit × (argCarriers.drop 1).headD Unit))
+      else none
+
 mutual
-  /-- Fuel-indexed computable carrier map for all transparent user ADTs in `krate`. -/
-  def mkCrateAdtCarrierMapAux (krate : Crate) (aliasFuel : Nat) :
+  /-- Fuel-indexed computable carrier map for all transparent user ADTs in `krate` (consulting `extAdtMap`). -/
+  def mkCrateAdtCarrierMapAux (krate : Crate) (aliasFuel : Nat) (extAdtMap : AdtCarrierMap) :
       Nat → TypeDeclId → List Type → List Int → Option Type
     | 0, _, _, _ => none
     | adtFuel + 1, id, argCarriers, cs =>
@@ -194,7 +229,10 @@ mutual
       | none => none
       | some td =>
         if isCrateOpaqueOrBuiltinAdt krate td then none
-        else if cs.length != td.generics.numConsts then none
+        else match extAdtMap id argCarriers cs with
+        | some T => some T
+        | none =>
+        if cs.length != td.generics.numConsts then none
         else if isAdtRecursive krate id then
           some (CrateRecCarrier argCarriers)
         else
@@ -206,7 +244,7 @@ mutual
             | some rawTys =>
               some (rightProdType (rawTys.attach.map fun ⟨r, hr⟩ =>
                 have : sizeOf r < sizeOf rawTys := list_mem_sizeOf_lt hr
-                evalSymTyCarrier krate aliasFuel argCarriers adtFuel r))
+                evalSymTyCarrier krate aliasFuel extAdtMap argCarriers adtFuel r))
           | .Enum variants =>
             let vRaw? := gtMapMOption (fun vd =>
               SymTy.ofLLBCTyList? krate aliasFuel
@@ -219,14 +257,14 @@ mutual
                 rightProdType (rawTys.attach.map fun ⟨r, hr2⟩ =>
                   have h2 : sizeOf r < sizeOf rawTys := list_mem_sizeOf_lt hr2
                   have : sizeOf r < sizeOf vRawTys := Nat.lt_trans h2 h1
-                  evalSymTyCarrier krate aliasFuel argCarriers adtFuel r)))
+                  evalSymTyCarrier krate aliasFuel extAdtMap argCarriers adtFuel r)))
           | _ => none
   termination_by f _ _ _ => (f, 0)
   decreasing_by
     all_goals (simp_wf; apply Prod.Lex.left; omega)
 
   /-- Interpret a `SymTy` into `Type 0` using `(tyArgs, mkCrateAdtCarrierMapAux)`. -/
-  def evalSymTyCarrier (krate : Crate) (aliasFuel : Nat) (tyArgs : List Type) (adtFuel : Nat) :
+  def evalSymTyCarrier (krate : Crate) (aliasFuel : Nat) (extAdtMap : AdtCarrierMap) (tyArgs : List Type) (adtFuel : Nat) :
       SymTy → Type
     | .scalar (.Integer (.Unsigned uty)) => UScalar 64 uty
     | .scalar (.Integer (.Signed ity)) => IScalar 64 ity
@@ -236,27 +274,27 @@ mutual
     | .tuple elems =>
       rightProdType (elems.attach.map fun ⟨e, he⟩ =>
         have : sizeOf e < sizeOf (SymTy.tuple elems) := SymTy.mem_tuple_sizeOf_lt he
-        evalSymTyCarrier krate aliasFuel tyArgs adtFuel e)
-    | .array elem _ => List (evalSymTyCarrier krate aliasFuel tyArgs adtFuel elem)
-    | .slice elem => List (evalSymTyCarrier krate aliasFuel tyArgs adtFuel elem)
-    | .box inner => evalSymTyCarrier krate aliasFuel tyArgs adtFuel inner
-    | .ref _ inner _ => evalSymTyCarrier krate aliasFuel tyArgs adtFuel inner
+        evalSymTyCarrier krate aliasFuel extAdtMap tyArgs adtFuel e)
+    | .array elem _ => List (evalSymTyCarrier krate aliasFuel extAdtMap tyArgs adtFuel elem)
+    | .slice elem => List (evalSymTyCarrier krate aliasFuel extAdtMap tyArgs adtFuel elem)
+    | .box inner => evalSymTyCarrier krate aliasFuel extAdtMap tyArgs adtFuel inner
+    | .ref _ inner _ => evalSymTyCarrier krate aliasFuel extAdtMap tyArgs adtFuel inner
     | .rawPtr _ _ => Usize
-    | .pattern base _ => evalSymTyCarrier krate aliasFuel tyArgs adtFuel base
+    | .pattern base _ => evalSymTyCarrier krate aliasFuel extAdtMap tyArgs adtFuel base
     | .fnDef _ _ => Unit
     | .fnPtr inputs output =>
       let inTys := inputs.attach.map fun ⟨e, he⟩ =>
         have : sizeOf e < sizeOf (SymTy.fnPtr inputs output) := SymTy.mem_fnPtr_inputs_sizeOf_lt he
-        evalSymTyCarrier krate aliasFuel tyArgs adtFuel e
-      rightProdType inTys → evalSymTyCarrier krate aliasFuel tyArgs adtFuel output
+        evalSymTyCarrier krate aliasFuel extAdtMap tyArgs adtFuel e
+      rightProdType inTys → evalSymTyCarrier krate aliasFuel extAdtMap tyArgs adtFuel output
     | .typeVar vid => tyArgs.getD vid Unit
     | .never => Empty
     | .traitType _ _ => Unit
     | .adt id rs ts cs trs =>
       let argCarriers := ts.attach.map fun ⟨e, he⟩ =>
         have : sizeOf e < sizeOf (SymTy.adt id rs ts cs trs) := SymTy.mem_adt_types_sizeOf_lt he
-        evalSymTyCarrier krate aliasFuel tyArgs adtFuel e
-      match mkCrateAdtCarrierMapAux krate aliasFuel adtFuel id argCarriers cs with
+        evalSymTyCarrier krate aliasFuel extAdtMap tyArgs adtFuel e
+      match mkCrateAdtCarrierMapAux krate aliasFuel extAdtMap adtFuel id argCarriers cs with
       | some T => T
       | none =>
         match (krate.typeDecls[id]?).join with
@@ -274,9 +312,14 @@ mutual
       | (apply Prod.Lex.right; decreasing_tactic))
 end
 
+/-- Universal `AdtCarrierMap` for all transparent user ADTs in `krate`, extended with `extAdtMap`. -/
+def mkCrateAdtCarrierMapWithExt (krate : Crate) (aliasFuel : Nat := 16)
+    (extAdtMap : AdtCarrierMap := fun _ _ _ => none) : AdtCarrierMap :=
+  fun id argCarriers cs => mkCrateAdtCarrierMapAux krate aliasFuel extAdtMap 64 id argCarriers cs
+
 /-- Universal `AdtCarrierMap` for all transparent user `Struct`/`Enum`/recursive ADTs in `krate`. -/
 def mkCrateAdtCarrierMap (krate : Crate) (aliasFuel : Nat := 16) : AdtCarrierMap :=
-  fun id argCarriers cs => mkCrateAdtCarrierMapAux krate aliasFuel 64 id argCarriers cs
+  mkCrateAdtCarrierMapWithExt krate aliasFuel (fun _ _ _ => none)
 
 private def symTyAllTypeVarsLt (n : Nat) : SymTy → Bool
   | .scalar _ | .fnDef _ _ | .never | .traitType _ _ => true
@@ -384,11 +427,11 @@ private theorem SymTy.gt_ind_rec {P : SymTy → Prop}
   | .never => never
 termination_by t => sizeOf t
 
-private theorem evalSymTyCarrier_fuel_irrel_aux (krate : Crate) (aliasFuel : Nat) :
+private theorem evalSymTyCarrier_fuel_irrel_aux (krate : Crate) (aliasFuel : Nat) (extAdtMap : AdtCarrierMap) :
     ∀ (n : Nat) (tyArgs : List Type) (ty : SymTy),
       adtFuelOk krate aliasFuel n ty = true →
       ∀ f₁ f₂, n ≤ f₁ → n ≤ f₂ →
-        evalSymTyCarrier krate aliasFuel tyArgs f₁ ty = evalSymTyCarrier krate aliasFuel tyArgs f₂ ty := by
+        evalSymTyCarrier krate aliasFuel extAdtMap tyArgs f₁ ty = evalSymTyCarrier krate aliasFuel extAdtMap tyArgs f₂ ty := by
   intro n
   induction n using Nat.strongRecOn with
   | ind n ih_n =>
@@ -426,15 +469,15 @@ private theorem evalSymTyCarrier_fuel_irrel_aux (krate : Crate) (aliasFuel : Nat
         obtain ⟨k₁, rfl⟩ : ∃ k₁, f₁ = k₁ + 1 := ⟨f₁ - 1, by omega⟩
         obtain ⟨k₂, rfl⟩ : ∃ k₂, f₂ = k₂ + 1 := ⟨f₂ - 1, by omega⟩
         simp only [adtFuelOk, Bool.and_eq_true, gt_all_attach_eq, List.all_eq_true] at hok
-        have hts : (ts.map (evalSymTyCarrier krate aliasFuel tyArgs (k₁ + 1))) =
-            (ts.map (evalSymTyCarrier krate aliasFuel tyArgs (k₂ + 1))) :=
+        have hts : (ts.map (evalSymTyCarrier krate aliasFuel extAdtMap tyArgs (k₁ + 1))) =
+            (ts.map (evalSymTyCarrier krate aliasFuel extAdtMap tyArgs (k₂ + 1))) :=
           List.map_congr_left fun e he => ih e he (hok.1 e he)
         conv => lhs; rw [evalSymTyCarrier.eq_def]
         conv => rhs; rw [evalSymTyCarrier.eq_def]
         simp only [gt_map_attach_eq, hts]
-        have hmapEq : mkCrateAdtCarrierMapAux krate aliasFuel (k₁ + 1) id (ts.map (evalSymTyCarrier krate aliasFuel tyArgs (k₂ + 1))) cs =
-            mkCrateAdtCarrierMapAux krate aliasFuel (k₂ + 1) id (ts.map (evalSymTyCarrier krate aliasFuel tyArgs (k₂ + 1))) cs := by
-          let argC := ts.map (evalSymTyCarrier krate aliasFuel tyArgs (k₂ + 1))
+        have hmapEq : mkCrateAdtCarrierMapAux krate aliasFuel extAdtMap (k₁ + 1) id (ts.map (evalSymTyCarrier krate aliasFuel extAdtMap tyArgs (k₂ + 1))) cs =
+            mkCrateAdtCarrierMapAux krate aliasFuel extAdtMap (k₂ + 1) id (ts.map (evalSymTyCarrier krate aliasFuel extAdtMap tyArgs (k₂ + 1))) cs := by
+          let argC := ts.map (evalSymTyCarrier krate aliasFuel extAdtMap tyArgs (k₂ + 1))
           have hsub := hok.2
           rw [mkCrateAdtCarrierMapAux.eq_def, mkCrateAdtCarrierMapAux.eq_def]
           dsimp only
@@ -446,6 +489,10 @@ private theorem evalSymTyCarrier_fuel_irrel_aux (krate : Crate) (aliasFuel : Nat
             · simp [hop]
             · have hopF : isCrateOpaqueOrBuiltinAdt krate td = false := Bool.eq_false_iff.mpr hop
               simp only [hopF, Bool.false_eq_true, ↓reduceIte] at hsub ⊢
+              cases hext : extAdtMap id argC cs with
+              | some _ => rfl
+              | none =>
+              dsimp only
               by_cases hcs : (cs.length != td.generics.numConsts) = true
               · simp [hcs]
               · have hcsF : (cs.length != td.generics.numConsts) = false := Bool.eq_false_iff.mpr hcs
@@ -481,18 +528,18 @@ private theorem evalSymTyCarrier_fuel_irrel_aux (krate : Crate) (aliasFuel : Nat
         rw [hmapEq]
 
 private theorem evalSymTyCarrier_eq_evalHiCarrierCore {Eff : Effect.{0}} (krate : Crate)
-    (aliasFuel : Nat) {numTypes numConsts : Nat} (tyCarriers : Fin numTypes → Type)
+    (aliasFuel : Nat) (extAdtMap : AdtCarrierMap) {numTypes numConsts : Nat} (tyCarriers : Fin numTypes → Type)
     (constVals : Fin numConsts → Int) (layouts : Fin numTypes → RustLayout)
     (cd? : TraitClauseId → Option (TraitClauseDict Eff krate tyCarriers constVals layouts))
     (rs : List RegionVar) (ts : List SymTy) (trs : List SymTraitRef) (rawTy : SymTy)
     (hok : adtFuelOk krate aliasFuel 32 rawTy = true)
     (htv : symTyAllTypeVarsLt ts.length rawTy = true) :
-    evalSymTyCarrier krate aliasFuel
-        (ts.map (evalHiCarrierCore Eff krate tyCarriers constVals layouts cd? (mkCrateAdtCarrierMap krate aliasFuel) 64))
+    evalSymTyCarrier krate aliasFuel extAdtMap
+        (ts.map (evalHiCarrierCore Eff krate tyCarriers constVals layouts cd? (mkCrateAdtCarrierMapWithExt krate aliasFuel extAdtMap) 64))
         63 rawTy =
-      evalHiCarrierCore Eff krate tyCarriers constVals layouts cd? (mkCrateAdtCarrierMap krate aliasFuel) 64
+      evalHiCarrierCore Eff krate tyCarriers constVals layouts cd? (mkCrateAdtCarrierMapWithExt krate aliasFuel extAdtMap) 64
         (rawTy.substGenerics rs ts trs) := by
-  let carrier := evalHiCarrierCore Eff krate tyCarriers constVals layouts cd? (mkCrateAdtCarrierMap krate aliasFuel) 64
+  let carrier := evalHiCarrierCore Eff krate tyCarriers constVals layouts cd? (mkCrateAdtCarrierMapWithExt krate aliasFuel extAdtMap) 64
   induction rawTy using SymTy.gt_ind_rec with
   | scalar s =>
     cases s with
@@ -555,7 +602,7 @@ private theorem evalSymTyCarrier_eq_evalHiCarrierCore {Eff : Effect.{0}} (krate 
   | adt id' rs' ts' cs' trs' ih =>
     simp only [adtFuelOk, Bool.and_eq_true, gt_all_attach_eq, List.all_eq_true] at hok
     simp only [symTyAllTypeVarsLt, gt_all_attach_eq, List.all_eq_true] at htv
-    have hts' : ts'.map (evalSymTyCarrier krate aliasFuel (ts.map carrier) 63) =
+    have hts' : ts'.map (evalSymTyCarrier krate aliasFuel extAdtMap (ts.map carrier) 63) =
         (ts'.map (SymTy.substGenerics rs ts trs)).map carrier := by
       rw [List.map_map]
       exact List.map_congr_left fun e he => ih e he (hok.1 e he) (htv e he)
@@ -565,10 +612,10 @@ private theorem evalSymTyCarrier_eq_evalHiCarrierCore {Eff : Effect.{0}} (krate 
     simp only [gt_map_attach_eq, List.map_map, Function.comp_def] at hts' ⊢
     rw [hts']
     let argC := (ts'.map (SymTy.substGenerics rs ts trs)).map carrier
-    have hmapEq : mkCrateAdtCarrierMapAux krate aliasFuel 63 id' argC cs' =
-        mkCrateAdtCarrierMap krate aliasFuel id' argC cs' := by
+    have hmapEq : mkCrateAdtCarrierMapAux krate aliasFuel extAdtMap 63 id' argC cs' =
+        mkCrateAdtCarrierMapWithExt krate aliasFuel extAdtMap id' argC cs' := by
       have hsub := hok.2
-      rw [mkCrateAdtCarrierMap, mkCrateAdtCarrierMapAux.eq_def, mkCrateAdtCarrierMapAux.eq_def]
+      rw [mkCrateAdtCarrierMapWithExt, mkCrateAdtCarrierMapAux.eq_def, mkCrateAdtCarrierMapAux.eq_def]
       dsimp only
       cases htd : (krate.typeDecls[id']?).join with
       | none => rfl
@@ -578,6 +625,10 @@ private theorem evalSymTyCarrier_eq_evalHiCarrierCore {Eff : Effect.{0}} (krate 
         · simp [hop]
         · have hopF : isCrateOpaqueOrBuiltinAdt krate td = false := Bool.eq_false_iff.mpr hop
           simp only [hopF, Bool.false_eq_true, ↓reduceIte] at hsub ⊢
+          cases hext : extAdtMap id' argC cs' with
+          | some _ => rfl
+          | none =>
+          dsimp only
           by_cases hcs : (cs'.length != td.generics.numConsts) = true
           · simp [hcs]
           · have hcsF : (cs'.length != td.generics.numConsts) = false := Bool.eq_false_iff.mpr hcs
@@ -596,7 +647,7 @@ private theorem evalSymTyCarrier_eq_evalHiCarrierCore {Eff : Effect.{0}} (krate 
                   simp only [gt_map_attach_eq]
                   congr 2
                   exact List.map_congr_left fun r hr =>
-                    evalSymTyCarrier_fuel_irrel_aux krate aliasFuel 31 argC r (hsub r hr) 62 63 (by omega) (by omega)
+                    evalSymTyCarrier_fuel_irrel_aux krate aliasFuel extAdtMap 31 argC r (hsub r hr) 62 63 (by omega) (by omega)
               | Enum variants =>
                 simp only [hkd] at hsub ⊢
                 cases hvraw : gtMapMOption (fun vd =>
@@ -608,7 +659,7 @@ private theorem evalSymTyCarrier_eq_evalHiCarrierCore {Eff : Effect.{0}} (krate 
                   congr 2
                   refine List.map_congr_left fun ⟨rawTys, hr1⟩ _ => ?_
                   exact congrArg rightProdType (List.map_congr_left fun ⟨r, hr2⟩ _ =>
-                    evalSymTyCarrier_fuel_irrel_aux krate aliasFuel 31 argC r (hsub rawTys hr1 r hr2) 62 63 (by omega) (by omega))
+                    evalSymTyCarrier_fuel_irrel_aux krate aliasFuel extAdtMap 31 argC r (hsub rawTys hr1 r hr2) 62 63 (by omega) (by omega))
               | Union _ | Opaque | Alias _ | Error _ => simp
     dsimp only [carrier, argC] at hmapEq ⊢
     simp only [List.map_map, Function.comp_def] at hmapEq
@@ -627,7 +678,7 @@ private theorem evalSymTyCarrier_eq_evalHiCarrierCore {Eff : Effect.{0}} (krate 
     simp only [List.map_map, Function.comp_def] at hres
     exact hres
 
-private theorem gt_enum_carrier_eq {Eff : Effect.{0}} (krate : Crate) (aliasFuel : Nat)
+private theorem gt_enum_carrier_eq {Eff : Effect.{0}} (krate : Crate) (aliasFuel : Nat) (extAdtMap : AdtCarrierMap)
     {numTypes numConsts : Nat} (tyCarriers : Fin numTypes → Type) (constVals : Fin numConsts → Int)
     (layouts : Fin numTypes → RustLayout)
     (cd? : TraitClauseId → Option (TraitClauseDict Eff krate tyCarriers constVals layouts))
@@ -635,7 +686,8 @@ private theorem gt_enum_carrier_eq {Eff : Effect.{0}} (krate : Crate) (aliasFuel
     {rs : List RegionVar} {ts : List SymTy} {cs : List Int} {trs : List SymTraitRef}
     {vRawTys : List (List SymTy)}
     (htd : (krate.typeDecls[id]?).join = some td)
-    (hnop : isCrateOpaqueOrBuiltinAdt krate td = false)
+    (hnop : isCrateOpaqueWithExt krate extAdtMap id td
+      (ts.map (evalHiCarrierCore Eff krate tyCarriers constVals layouts cd? (mkCrateAdtCarrierMapWithExt krate aliasFuel extAdtMap) 64)) cs = false)
     (hnrec : isAdtRecursive krate id = false)
     (hkd : td.kind = .Enum variants)
     (hcs : cs.length = td.generics.numConsts)
@@ -643,28 +695,30 @@ private theorem gt_enum_carrier_eq {Eff : Effect.{0}} (krate : Crate) (aliasFuel
       SymTy.ofLLBCTyList? krate aliasFuel (vd.fields.map fun f => gtSubstLLBCConsts cs f.ty) 0) variants = some vRawTys)
     (hok : ∀ rawTys ∈ vRawTys, ∀ r ∈ rawTys, adtFuelOk krate aliasFuel 32 r = true)
     (htv : ∀ rawTys ∈ vRawTys, ∀ r ∈ rawTys, symTyAllTypeVarsLt ts.length r = true) :
-    let carrier := evalHiCarrierCore Eff krate tyCarriers constVals layouts cd? (mkCrateAdtCarrierMap krate aliasFuel) 64
+    let carrier := evalHiCarrierCore Eff krate tyCarriers constVals layouts cd? (mkCrateAdtCarrierMapWithExt krate aliasFuel extAdtMap) 64
     EnumCarrier (vRawTys.map fun rawTys => rightProdType ((rawTys.map (SymTy.substGenerics rs ts trs)).map carrier)) =
       carrier (.adt id rs ts cs trs) := by
-  let carrier := evalHiCarrierCore Eff krate tyCarriers constVals layouts cd? (mkCrateAdtCarrierMap krate aliasFuel) 64
-  have hmap : mkCrateAdtCarrierMap krate aliasFuel id (ts.map carrier) cs =
+  let carrier := evalHiCarrierCore Eff krate tyCarriers constVals layouts cd? (mkCrateAdtCarrierMapWithExt krate aliasFuel extAdtMap) 64
+  obtain ⟨hnop0, hext⟩ := isCrateOpaqueWithExt_eq_false_iff.mp hnop
+  have hext' : extAdtMap id (ts.map carrier) cs = none := hext
+  have hmap : mkCrateAdtCarrierMapWithExt krate aliasFuel extAdtMap id (ts.map carrier) cs =
       some (EnumCarrier (vRawTys.map fun rawTys => rightProdType ((rawTys.map (SymTy.substGenerics rs ts trs)).map carrier))) := by
-    rw [mkCrateAdtCarrierMap, mkCrateAdtCarrierMapAux.eq_def]
+    rw [mkCrateAdtCarrierMapWithExt, mkCrateAdtCarrierMapAux.eq_def]
     have hcsB : (cs.length != td.generics.numConsts) = false := by simp [hcs]
-    simp only [htd, hnop, hcsB, hnrec, hkd, hvraw, Bool.false_eq_true, ↓reduceIte]
+    simp only [htd, hnop0, hext', hcsB, hnrec, hkd, hvraw, Bool.false_eq_true, ↓reduceIte]
     congr 2
-    rw [gt_map_attach_val_eq vRawTys (fun rawTys => rightProdType (List.map (fun x_1 => evalSymTyCarrier krate aliasFuel (List.map carrier ts) 63 x_1.val) rawTys.attach))]
+    rw [gt_map_attach_val_eq vRawTys (fun rawTys => rightProdType (List.map (fun x_1 => evalSymTyCarrier krate aliasFuel extAdtMap (List.map carrier ts) 63 x_1.val) rawTys.attach))]
     refine List.map_congr_left fun rawTys hr1 => ?_
     refine congrArg rightProdType ?_
     rw [gt_map_attach_val_eq, List.map_map]
     exact List.map_congr_left fun r hr2 =>
-      evalSymTyCarrier_eq_evalHiCarrierCore krate aliasFuel tyCarriers constVals layouts cd? rs ts trs r
+      evalSymTyCarrier_eq_evalHiCarrierCore krate aliasFuel extAdtMap tyCarriers constVals layouts cd? rs ts trs r
         (hok rawTys hr1 r hr2) (htv rawTys hr1 r hr2)
   dsimp only; conv => rhs; rw [evalHiCarrierCore.eq_def]
   simp only [gt_map_attach_eq]
   rw [hmap]
 
-private theorem gt_struct_carrier_eq {Eff : Effect.{0}} (krate : Crate) (aliasFuel : Nat)
+private theorem gt_struct_carrier_eq {Eff : Effect.{0}} (krate : Crate) (aliasFuel : Nat) (extAdtMap : AdtCarrierMap)
     {numTypes numConsts : Nat} (tyCarriers : Fin numTypes → Type) (constVals : Fin numConsts → Int)
     (layouts : Fin numTypes → RustLayout)
     (cd? : TraitClauseId → Option (TraitClauseDict Eff krate tyCarriers constVals layouts))
@@ -672,54 +726,60 @@ private theorem gt_struct_carrier_eq {Eff : Effect.{0}} (krate : Crate) (aliasFu
     {rs : List RegionVar} {ts : List SymTy} {cs : List Int} {trs : List SymTraitRef}
     {rawTys : List SymTy}
     (htd : (krate.typeDecls[id]?).join = some td)
-    (hnop : isCrateOpaqueOrBuiltinAdt krate td = false)
+    (hnop : isCrateOpaqueWithExt krate extAdtMap id td
+      (ts.map (evalHiCarrierCore Eff krate tyCarriers constVals layouts cd? (mkCrateAdtCarrierMapWithExt krate aliasFuel extAdtMap) 64)) cs = false)
     (hnrec : isAdtRecursive krate id = false)
     (hkd : td.kind = .Struct fields)
     (hcs : cs.length = td.generics.numConsts)
     (hraw : SymTy.ofLLBCTyList? krate aliasFuel (fields.map fun f => gtSubstLLBCConsts cs f.ty) 0 = some rawTys)
     (hok : ∀ r ∈ rawTys, adtFuelOk krate aliasFuel 32 r = true)
     (htv : ∀ r ∈ rawTys, symTyAllTypeVarsLt ts.length r = true) :
-    let carrier := evalHiCarrierCore Eff krate tyCarriers constVals layouts cd? (mkCrateAdtCarrierMap krate aliasFuel) 64
+    let carrier := evalHiCarrierCore Eff krate tyCarriers constVals layouts cd? (mkCrateAdtCarrierMapWithExt krate aliasFuel extAdtMap) 64
     rightProdType ((rawTys.map (SymTy.substGenerics rs ts trs)).map carrier) =
       carrier (.adt id rs ts cs trs) := by
-  let carrier := evalHiCarrierCore Eff krate tyCarriers constVals layouts cd? (mkCrateAdtCarrierMap krate aliasFuel) 64
-  have hmap : mkCrateAdtCarrierMap krate aliasFuel id (ts.map carrier) cs =
+  let carrier := evalHiCarrierCore Eff krate tyCarriers constVals layouts cd? (mkCrateAdtCarrierMapWithExt krate aliasFuel extAdtMap) 64
+  obtain ⟨hnop0, hext⟩ := isCrateOpaqueWithExt_eq_false_iff.mp hnop
+  have hext' : extAdtMap id (ts.map carrier) cs = none := hext
+  have hmap : mkCrateAdtCarrierMapWithExt krate aliasFuel extAdtMap id (ts.map carrier) cs =
       some (rightProdType ((rawTys.map (SymTy.substGenerics rs ts trs)).map carrier)) := by
-    rw [mkCrateAdtCarrierMap, mkCrateAdtCarrierMapAux.eq_def]
+    rw [mkCrateAdtCarrierMapWithExt, mkCrateAdtCarrierMapAux.eq_def]
     have hcsB : (cs.length != td.generics.numConsts) = false := by simp [hcs]
-    simp only [htd, hnop, hcsB, hnrec, hkd, hraw, Bool.false_eq_true, ↓reduceIte, gt_map_attach_eq]
+    simp only [htd, hnop0, hext', hcsB, hnrec, hkd, hraw, Bool.false_eq_true, ↓reduceIte, gt_map_attach_eq]
     congr 2
     rw [List.map_map]
     exact List.map_congr_left fun r hr =>
-      evalSymTyCarrier_eq_evalHiCarrierCore krate aliasFuel tyCarriers constVals layouts cd? rs ts trs r
+      evalSymTyCarrier_eq_evalHiCarrierCore krate aliasFuel extAdtMap tyCarriers constVals layouts cd? rs ts trs r
         (hok r hr) (htv r hr)
   dsimp only; conv => rhs; rw [evalHiCarrierCore.eq_def]
   simp only [gt_map_attach_eq]
   rw [hmap]
 
-private theorem gt_rec_carrier_eq {Eff : Effect.{0}} (krate : Crate) (aliasFuel : Nat)
+private theorem gt_rec_carrier_eq {Eff : Effect.{0}} (krate : Crate) (aliasFuel : Nat) (extAdtMap : AdtCarrierMap)
     {numTypes numConsts : Nat} (tyCarriers : Fin numTypes → Type) (constVals : Fin numConsts → Int)
     (layouts : Fin numTypes → RustLayout)
     (cd? : TraitClauseId → Option (TraitClauseDict Eff krate tyCarriers constVals layouts))
     {id : TypeDeclId} {td : TypeDecl}
     {rs : List RegionVar} {ts : List SymTy} {cs : List Int} {trs : List SymTraitRef}
     (htd : (krate.typeDecls[id]?).join = some td)
-    (hnop : isCrateOpaqueOrBuiltinAdt krate td = false)
+    (hnop : isCrateOpaqueWithExt krate extAdtMap id td
+      (ts.map (evalHiCarrierCore Eff krate tyCarriers constVals layouts cd? (mkCrateAdtCarrierMapWithExt krate aliasFuel extAdtMap) 64)) cs = false)
     (hrec : isAdtRecursive krate id = true)
     (hcs : cs.length = td.generics.numConsts) :
-    let carrier := evalHiCarrierCore Eff krate tyCarriers constVals layouts cd? (mkCrateAdtCarrierMap krate aliasFuel) 64
+    let carrier := evalHiCarrierCore Eff krate tyCarriers constVals layouts cd? (mkCrateAdtCarrierMapWithExt krate aliasFuel extAdtMap) 64
     CrateRecCarrier (ts.map carrier) = carrier (.adt id rs ts cs trs) := by
-  let carrier := evalHiCarrierCore Eff krate tyCarriers constVals layouts cd? (mkCrateAdtCarrierMap krate aliasFuel) 64
-  have hmap : mkCrateAdtCarrierMap krate aliasFuel id (ts.map carrier) cs =
+  let carrier := evalHiCarrierCore Eff krate tyCarriers constVals layouts cd? (mkCrateAdtCarrierMapWithExt krate aliasFuel extAdtMap) 64
+  obtain ⟨hnop0, hext⟩ := isCrateOpaqueWithExt_eq_false_iff.mp hnop
+  have hext' : extAdtMap id (ts.map carrier) cs = none := hext
+  have hmap : mkCrateAdtCarrierMapWithExt krate aliasFuel extAdtMap id (ts.map carrier) cs =
       some (CrateRecCarrier (ts.map carrier)) := by
-    rw [mkCrateAdtCarrierMap, mkCrateAdtCarrierMapAux.eq_def]
+    rw [mkCrateAdtCarrierMapWithExt, mkCrateAdtCarrierMapAux.eq_def]
     have hcsB : (cs.length != td.generics.numConsts) = false := by simp [hcs]
-    simp [htd, hnop, hcsB, hrec]
+    simp [htd, hnop0, hext', hcsB, hrec]
   dsimp only; conv => rhs; rw [evalHiCarrierCore.eq_def]
   simp only [gt_map_attach_eq]
   rw [hmap]
 
-private theorem gt_vec_carrier_eq {Eff : Effect.{0}} (krate : Crate) (aliasFuel : Nat)
+private theorem gt_vec_carrier_eq {Eff : Effect.{0}} (krate : Crate) (aliasFuel : Nat) (extAdtMap : AdtCarrierMap)
     {numTypes numConsts : Nat} (tyCarriers : Fin numTypes → Type) (constVals : Fin numConsts → Int)
     (layouts : Fin numTypes → RustLayout)
     (cd? : TraitClauseId → Option (TraitClauseDict Eff krate tyCarriers constVals layouts))
@@ -727,18 +787,18 @@ private theorem gt_vec_carrier_eq {Eff : Effect.{0}} (krate : Crate) (aliasFuel 
     {rs : List RegionVar} {elem : SymTy} {ts : List SymTy} {cs : List Int} {trs : List SymTraitRef}
     (htd : (krate.typeDecls[id]?).join = some td)
     (hvec : isVecTypeDecl krate td = true) :
-    let carrier := evalHiCarrierCore Eff krate tyCarriers constVals layouts cd? (mkCrateAdtCarrierMap krate aliasFuel) 64
+    let carrier := evalHiCarrierCore Eff krate tyCarriers constVals layouts cd? (mkCrateAdtCarrierMapWithExt krate aliasFuel extAdtMap) 64
     List (carrier elem) = carrier (.adt id rs (elem :: ts) cs trs) := by
-  let carrier := evalHiCarrierCore Eff krate tyCarriers constVals layouts cd? (mkCrateAdtCarrierMap krate aliasFuel) 64
+  let carrier := evalHiCarrierCore Eff krate tyCarriers constVals layouts cd? (mkCrateAdtCarrierMapWithExt krate aliasFuel extAdtMap) 64
   have hnop : isCrateOpaqueOrBuiltinAdt krate td = true := by simp [isCrateOpaqueOrBuiltinAdt, hvec]
-  have hmap : mkCrateAdtCarrierMap krate aliasFuel id ((elem :: ts).map carrier) cs = none := by
-    rw [mkCrateAdtCarrierMap, mkCrateAdtCarrierMapAux.eq_def]; simp [htd, hnop]
+  have hmap : mkCrateAdtCarrierMapWithExt krate aliasFuel extAdtMap id ((elem :: ts).map carrier) cs = none := by
+    rw [mkCrateAdtCarrierMapWithExt, mkCrateAdtCarrierMapAux.eq_def]; simp [htd, hnop]
   dsimp only; conv => rhs; rw [evalHiCarrierCore.eq_def]
   rw [List.map_cons] at hmap
   simp only [gt_map_attach_eq, htd, hvec, ↓reduceIte, List.map_cons, List.headD_cons]
   rw [hmap]
 
-private theorem gt_arc_carrier_eq {Eff : Effect.{0}} (krate : Crate) (aliasFuel : Nat)
+private theorem gt_arc_carrier_eq {Eff : Effect.{0}} (krate : Crate) (aliasFuel : Nat) (extAdtMap : AdtCarrierMap)
     {numTypes numConsts : Nat} (tyCarriers : Fin numTypes → Type) (constVals : Fin numConsts → Int)
     (layouts : Fin numTypes → RustLayout)
     (cd? : TraitClauseId → Option (TraitClauseDict Eff krate tyCarriers constVals layouts))
@@ -747,18 +807,18 @@ private theorem gt_arc_carrier_eq {Eff : Effect.{0}} (krate : Crate) (aliasFuel 
     (htd : (krate.typeDecls[id]?).join = some td)
     (hnvec : isVecTypeDecl krate td = false)
     (harc : isArcTypeDecl krate td = true) :
-    let carrier := evalHiCarrierCore Eff krate tyCarriers constVals layouts cd? (mkCrateAdtCarrierMap krate aliasFuel) 64
+    let carrier := evalHiCarrierCore Eff krate tyCarriers constVals layouts cd? (mkCrateAdtCarrierMapWithExt krate aliasFuel extAdtMap) 64
     carrier elem = carrier (.adt id rs (elem :: ts) cs trs) := by
-  let carrier := evalHiCarrierCore Eff krate tyCarriers constVals layouts cd? (mkCrateAdtCarrierMap krate aliasFuel) 64
+  let carrier := evalHiCarrierCore Eff krate tyCarriers constVals layouts cd? (mkCrateAdtCarrierMapWithExt krate aliasFuel extAdtMap) 64
   have hnop : isCrateOpaqueOrBuiltinAdt krate td = true := by simp [isCrateOpaqueOrBuiltinAdt, harc]
-  have hmap : mkCrateAdtCarrierMap krate aliasFuel id ((elem :: ts).map carrier) cs = none := by
-    rw [mkCrateAdtCarrierMap, mkCrateAdtCarrierMapAux.eq_def]; simp [htd, hnop]
+  have hmap : mkCrateAdtCarrierMapWithExt krate aliasFuel extAdtMap id ((elem :: ts).map carrier) cs = none := by
+    rw [mkCrateAdtCarrierMapWithExt, mkCrateAdtCarrierMapAux.eq_def]; simp [htd, hnop]
   dsimp only; conv => rhs; rw [evalHiCarrierCore.eq_def]
   rw [List.map_cons] at hmap
   simp only [gt_map_attach_eq, htd, hnvec, harc, Bool.false_eq_true, ↓reduceIte, List.map_cons, List.headD_cons]
   rw [hmap]
 
-private theorem gt_cell_carrier_eq {Eff : Effect.{0}} (krate : Crate) (aliasFuel : Nat)
+private theorem gt_cell_carrier_eq {Eff : Effect.{0}} (krate : Crate) (aliasFuel : Nat) (extAdtMap : AdtCarrierMap)
     {numTypes numConsts : Nat} (tyCarriers : Fin numTypes → Type) (constVals : Fin numConsts → Int)
     (layouts : Fin numTypes → RustLayout)
     (cd? : TraitClauseId → Option (TraitClauseDict Eff krate tyCarriers constVals layouts))
@@ -767,17 +827,17 @@ private theorem gt_cell_carrier_eq {Eff : Effect.{0}} (krate : Crate) (aliasFuel
     (htd : (krate.typeDecls[id]?).join = some td)
     (hnvec : isVecTypeDecl krate td = false) (hnarc : isArcTypeDecl krate td = false)
     (hcell : isCellTypeDecl krate td = true) :
-    let carrier := evalHiCarrierCore Eff krate tyCarriers constVals layouts cd? (mkCrateAdtCarrierMap krate aliasFuel) 64
+    let carrier := evalHiCarrierCore Eff krate tyCarriers constVals layouts cd? (mkCrateAdtCarrierMapWithExt krate aliasFuel extAdtMap) 64
     CellId = carrier (.adt id rs ts cs trs) := by
-  let carrier := evalHiCarrierCore Eff krate tyCarriers constVals layouts cd? (mkCrateAdtCarrierMap krate aliasFuel) 64
+  let carrier := evalHiCarrierCore Eff krate tyCarriers constVals layouts cd? (mkCrateAdtCarrierMapWithExt krate aliasFuel extAdtMap) 64
   have hnop : isCrateOpaqueOrBuiltinAdt krate td = true := by simp [isCrateOpaqueOrBuiltinAdt, hcell]
-  have hmap : mkCrateAdtCarrierMap krate aliasFuel id (ts.map carrier) cs = none := by
-    rw [mkCrateAdtCarrierMap, mkCrateAdtCarrierMapAux.eq_def]; simp [htd, hnop]
+  have hmap : mkCrateAdtCarrierMapWithExt krate aliasFuel extAdtMap id (ts.map carrier) cs = none := by
+    rw [mkCrateAdtCarrierMapWithExt, mkCrateAdtCarrierMapAux.eq_def]; simp [htd, hnop]
   dsimp only; conv => rhs; rw [evalHiCarrierCore.eq_def]
   simp only [gt_map_attach_eq, htd, hnvec, hnarc, hcell, Bool.false_eq_true, ↓reduceIte]
   rw [hmap]
 
-private theorem gt_mutex_carrier_eq {Eff : Effect.{0}} (krate : Crate) (aliasFuel : Nat)
+private theorem gt_mutex_carrier_eq {Eff : Effect.{0}} (krate : Crate) (aliasFuel : Nat) (extAdtMap : AdtCarrierMap)
     {numTypes numConsts : Nat} (tyCarriers : Fin numTypes → Type) (constVals : Fin numConsts → Int)
     (layouts : Fin numTypes → RustLayout)
     (cd? : TraitClauseId → Option (TraitClauseDict Eff krate tyCarriers constVals layouts))
@@ -786,12 +846,12 @@ private theorem gt_mutex_carrier_eq {Eff : Effect.{0}} (krate : Crate) (aliasFue
     (htd : (krate.typeDecls[id]?).join = some td)
     (hnvec : isVecTypeDecl krate td = false) (hnarc : isArcTypeDecl krate td = false)
     (hncell : isCellTypeDecl krate td = false) (hmtx : isSpinMutexTypeDecl krate td = true) :
-    let carrier := evalHiCarrierCore Eff krate tyCarriers constVals layouts cd? (mkCrateAdtCarrierMap krate aliasFuel) 64
+    let carrier := evalHiCarrierCore Eff krate tyCarriers constVals layouts cd? (mkCrateAdtCarrierMapWithExt krate aliasFuel extAdtMap) 64
     MutexId = carrier (.adt id rs ts cs trs) := by
-  let carrier := evalHiCarrierCore Eff krate tyCarriers constVals layouts cd? (mkCrateAdtCarrierMap krate aliasFuel) 64
+  let carrier := evalHiCarrierCore Eff krate tyCarriers constVals layouts cd? (mkCrateAdtCarrierMapWithExt krate aliasFuel extAdtMap) 64
   have hnop : isCrateOpaqueOrBuiltinAdt krate td = true := by simp [isCrateOpaqueOrBuiltinAdt, hmtx]
-  have hmap : mkCrateAdtCarrierMap krate aliasFuel id (ts.map carrier) cs = none := by
-    rw [mkCrateAdtCarrierMap, mkCrateAdtCarrierMapAux.eq_def]; simp [htd, hnop]
+  have hmap : mkCrateAdtCarrierMapWithExt krate aliasFuel extAdtMap id (ts.map carrier) cs = none := by
+    rw [mkCrateAdtCarrierMapWithExt, mkCrateAdtCarrierMapAux.eq_def]; simp [htd, hnop]
   dsimp only; conv => rhs; rw [evalHiCarrierCore.eq_def]
   simp only [gt_map_attach_eq, htd, hnvec, hnarc, hncell, hmtx, Bool.false_eq_true, ↓reduceIte]
   rw [hmap]
@@ -825,7 +885,7 @@ private theorem gt_substGenerics_adt (rs : List RegionVar) (ts : List SymTy) (tr
   simp only [SymTy.substGenerics, gt_map_attach_eq]
   exact ⟨_, _, rfl⟩
 
-private theorem gt_carrier_substGenerics_comp {Eff : Effect.{0}} (krate : Crate) (aliasFuel : Nat)
+private theorem gt_carrier_substGenerics_comp {Eff : Effect.{0}} (krate : Crate) (aliasFuel : Nat) (extAdtMap : AdtCarrierMap)
     {numTypes numConsts : Nat} (tyCarriers : Fin numTypes → Type) (constVals : Fin numConsts → Int)
     (layouts : Fin numTypes → RustLayout)
     (cd? : TraitClauseId → Option (TraitClauseDict Eff krate tyCarriers constVals layouts))
@@ -835,12 +895,12 @@ private theorem gt_carrier_substGenerics_comp {Eff : Effect.{0}} (krate : Crate)
     ∀ (r : SymTy),
       adtFuelOk krate aliasFuel 32 r = true →
       symTyAllTypeVarsLt ts'.length r = true →
-      evalHiCarrierCore Eff krate tyCarriers constVals layouts cd? (mkCrateAdtCarrierMap krate aliasFuel) 64
+      evalHiCarrierCore Eff krate tyCarriers constVals layouts cd? (mkCrateAdtCarrierMapWithExt krate aliasFuel extAdtMap) 64
           ((r.substGenerics rs' ts' trs').substGenerics rs ts trs) =
-        evalHiCarrierCore Eff krate tyCarriers constVals layouts cd? (mkCrateAdtCarrierMap krate aliasFuel) 64
+        evalHiCarrierCore Eff krate tyCarriers constVals layouts cd? (mkCrateAdtCarrierMapWithExt krate aliasFuel extAdtMap) 64
           (r.substGenerics rs'' (ts'.map (SymTy.substGenerics rs ts trs)) trs'') := by
   intro r hok htv
-  let carrier := evalHiCarrierCore Eff krate tyCarriers constVals layouts cd? (mkCrateAdtCarrierMap krate aliasFuel) 64
+  let carrier := evalHiCarrierCore Eff krate tyCarriers constVals layouts cd? (mkCrateAdtCarrierMapWithExt krate aliasFuel extAdtMap) 64
   induction r using SymTy.gt_ind_rec with
   | scalar s =>
     cases s with
@@ -902,7 +962,7 @@ private theorem gt_carrier_substGenerics_comp {Eff : Effect.{0}} (krate : Crate)
     dsimp only [carrier] at hts₂
     rw [hts₂]
 
-private theorem gt_nonrec_struct_carrier_subst_eq {Eff : Effect.{0}} (krate : Crate) (aliasFuel : Nat)
+private theorem gt_nonrec_struct_carrier_subst_eq {Eff : Effect.{0}} (krate : Crate) (aliasFuel : Nat) (extAdtMap : AdtCarrierMap)
     {numTypes numConsts : Nat} (tyCarriers : Fin numTypes → Type) (constVals : Fin numConsts → Int)
     (layouts : Fin numTypes → RustLayout)
     (cd? : TraitClauseId → Option (TraitClauseDict Eff krate tyCarriers constVals layouts))
@@ -910,19 +970,19 @@ private theorem gt_nonrec_struct_carrier_subst_eq {Eff : Effect.{0}} (krate : Cr
     {rs' : List RegionVar} {ts' : List SymTy} {cs' : List Int} {trs' : List SymTraitRef}
     {rs : List RegionVar} {ts : List SymTy} {trs : List SymTraitRef} {rawTys' : List SymTy}
     (htd : (krate.typeDecls[id']?).join = some td')
-    (hnop : isCrateOpaqueOrBuiltinAdt krate td' = false)
+    (hnop : isCrateOpaqueWithExt krate extAdtMap id' td' ((ts'.map (SymTy.substGenerics rs ts trs)).map (evalHiCarrierCore Eff krate tyCarriers constVals layouts cd? (mkCrateAdtCarrierMapWithExt krate aliasFuel extAdtMap) 64)) cs' = false)
     (hnrec : isAdtRecursive krate id' = false)
     (hkd : td'.kind = .Struct fields')
     (hcs : cs'.length = td'.generics.numConsts)
     (hraw : SymTy.ofLLBCTyList? krate aliasFuel (fields'.map fun f => gtSubstLLBCConsts cs' f.ty) 0 = some rawTys')
     (hok : rawTys'.all (adtFuelOk krate aliasFuel 32 ·) = true ∧ rawTys'.all (symTyAllTypeVarsLt ts'.length ·) = true) :
-    let carrier := evalHiCarrierCore Eff krate tyCarriers constVals layouts cd? (mkCrateAdtCarrierMap krate aliasFuel) 64
+    let carrier := evalHiCarrierCore Eff krate tyCarriers constVals layouts cd? (mkCrateAdtCarrierMapWithExt krate aliasFuel extAdtMap) 64
     rightProdType (((rawTys'.map (SymTy.substGenerics rs' ts' trs')).map (SymTy.substGenerics rs ts trs)).map carrier) =
       carrier ((SymTy.adt id' rs' ts' cs' trs').substGenerics rs ts trs) := by
   obtain ⟨rs'', trs'', hEqS⟩ := gt_substGenerics_adt rs ts trs id' rs' ts' cs' trs'
   dsimp only
   rw [hEqS]
-  have h1 := gt_struct_carrier_eq krate aliasFuel tyCarriers constVals layouts cd?
+  have h1 := gt_struct_carrier_eq krate aliasFuel extAdtMap tyCarriers constVals layouts cd?
     (rs := rs'') (ts := ts'.map (SymTy.substGenerics rs ts trs)) (trs := trs'')
     htd hnop hnrec hkd hcs hraw
     (fun r hr => List.all_eq_true.mp hok.1 r hr)
@@ -931,11 +991,11 @@ private theorem gt_nonrec_struct_carrier_subst_eq {Eff : Effect.{0}} (krate : Cr
   refine congrArg rightProdType ?_
   simp only [List.map_map, Function.comp_def]
   exact List.map_congr_left fun r hr =>
-    gt_carrier_substGenerics_comp krate aliasFuel tyCarriers constVals layouts cd?
+    gt_carrier_substGenerics_comp krate aliasFuel extAdtMap tyCarriers constVals layouts cd?
       rs' ts' trs' rs ts trs rs'' trs'' r
       (List.all_eq_true.mp hok.1 r hr) (List.all_eq_true.mp hok.2 r hr)
 
-private theorem gt_nonrec_enum_carrier_subst_eq {Eff : Effect.{0}} (krate : Crate) (aliasFuel : Nat)
+private theorem gt_nonrec_enum_carrier_subst_eq {Eff : Effect.{0}} (krate : Crate) (aliasFuel : Nat) (extAdtMap : AdtCarrierMap)
     {numTypes numConsts : Nat} (tyCarriers : Fin numTypes → Type) (constVals : Fin numConsts → Int)
     (layouts : Fin numTypes → RustLayout)
     (cd? : TraitClauseId → Option (TraitClauseDict Eff krate tyCarriers constVals layouts))
@@ -943,7 +1003,7 @@ private theorem gt_nonrec_enum_carrier_subst_eq {Eff : Effect.{0}} (krate : Crat
     {rs' : List RegionVar} {ts' : List SymTy} {cs' : List Int} {trs' : List SymTraitRef}
     {rs : List RegionVar} {ts : List SymTy} {trs : List SymTraitRef} {vRawTys' : List (List SymTy)}
     (htd : (krate.typeDecls[id']?).join = some td')
-    (hnop : isCrateOpaqueOrBuiltinAdt krate td' = false)
+    (hnop : isCrateOpaqueWithExt krate extAdtMap id' td' ((ts'.map (SymTy.substGenerics rs ts trs)).map (evalHiCarrierCore Eff krate tyCarriers constVals layouts cd? (mkCrateAdtCarrierMapWithExt krate aliasFuel extAdtMap) 64)) cs' = false)
     (hnrec : isAdtRecursive krate id' = false)
     (hkd : td'.kind = .Enum variants')
     (hcs : cs'.length = td'.generics.numConsts)
@@ -951,14 +1011,14 @@ private theorem gt_nonrec_enum_carrier_subst_eq {Eff : Effect.{0}} (krate : Crat
       SymTy.ofLLBCTyList? krate aliasFuel (vd.fields.map fun f => gtSubstLLBCConsts cs' f.ty) 0) variants' = some vRawTys')
     (hok : vRawTys'.all (·.all (adtFuelOk krate aliasFuel 32 ·)) = true ∧
       vRawTys'.all (·.all (symTyAllTypeVarsLt ts'.length ·)) = true) :
-    let carrier := evalHiCarrierCore Eff krate tyCarriers constVals layouts cd? (mkCrateAdtCarrierMap krate aliasFuel) 64
+    let carrier := evalHiCarrierCore Eff krate tyCarriers constVals layouts cd? (mkCrateAdtCarrierMapWithExt krate aliasFuel extAdtMap) 64
     EnumCarrier (vRawTys'.map fun rts =>
         rightProdType (((rts.map (SymTy.substGenerics rs' ts' trs')).map (SymTy.substGenerics rs ts trs)).map carrier)) =
       carrier ((SymTy.adt id' rs' ts' cs' trs').substGenerics rs ts trs) := by
   obtain ⟨rs'', trs'', hEqS⟩ := gt_substGenerics_adt rs ts trs id' rs' ts' cs' trs'
   dsimp only
   rw [hEqS]
-  have h1 := gt_enum_carrier_eq krate aliasFuel tyCarriers constVals layouts cd?
+  have h1 := gt_enum_carrier_eq krate aliasFuel extAdtMap tyCarriers constVals layouts cd?
     (rs := rs'') (ts := ts'.map (SymTy.substGenerics rs ts trs)) (trs := trs'')
     htd hnop hnrec hkd hcs hvraw
     (fun rts hr1 r hr2 => List.all_eq_true.mp (List.all_eq_true.mp hok.1 rts hr1) r hr2)
@@ -967,25 +1027,25 @@ private theorem gt_nonrec_enum_carrier_subst_eq {Eff : Effect.{0}} (krate : Crat
   refine congrArg EnumCarrier (List.map_congr_left fun rts hr1 => congrArg rightProdType ?_)
   simp only [List.map_map, Function.comp_def]
   exact List.map_congr_left fun r hr2 =>
-    gt_carrier_substGenerics_comp krate aliasFuel tyCarriers constVals layouts cd?
+    gt_carrier_substGenerics_comp krate aliasFuel extAdtMap tyCarriers constVals layouts cd?
       rs' ts' trs' rs ts trs rs'' trs'' r
       (List.all_eq_true.mp (List.all_eq_true.mp hok.1 rts hr1) r hr2)
       (List.all_eq_true.mp (List.all_eq_true.mp hok.2 rts hr1) r hr2)
 
 mutual
-  private def gtRecPackVal? {Eff : Effect.{0}} (krate : Crate) (aliasFuel : Nat)
+  private def gtRecPackVal? {Eff : Effect.{0}} (krate : Crate) (aliasFuel : Nat) (extAdtMap : AdtCarrierMap)
       {numTypes numConsts : Nat} (tyCarriers : Fin numTypes → Type) (constVals : Fin numConsts → Int)
       (layouts : Fin numTypes → RustLayout)
       (cd? : TraitClauseId → Option (TraitClauseDict Eff krate tyCarriers constVals layouts))
       (recId : TypeDeclId) (rs : List RegionVar) (ts : List SymTy) (cs : List Int) (trs : List SymTraitRef)
       (tdRec : TypeDecl) (htdRec : (krate.typeDecls[recId]?).join = some tdRec)
-      (hnopRec : isCrateOpaqueOrBuiltinAdt krate tdRec = false)
+      (hnopRec : isCrateOpaqueWithExt krate extAdtMap recId tdRec (ts.map (evalHiCarrierCore Eff krate tyCarriers constVals layouts cd? (mkCrateAdtCarrierMapWithExt krate aliasFuel extAdtMap) 64)) cs = false)
       (hrecRec : isAdtRecursive krate recId = true)
       (hcsRec : cs.length = tdRec.generics.numConsts) :
       Nat → ∀ (rawTy : SymTy),
-        evalHiCarrierCore Eff krate tyCarriers constVals layouts cd? (mkCrateAdtCarrierMap krate aliasFuel) 64
+        evalHiCarrierCore Eff krate tyCarriers constVals layouts cd? (mkCrateAdtCarrierMapWithExt krate aliasFuel extAdtMap) 64
           (rawTy.substGenerics rs ts trs) →
-        Option (CrateRecCarrier (ts.map (evalHiCarrierCore Eff krate tyCarriers constVals layouts cd? (mkCrateAdtCarrierMap krate aliasFuel) 64)))
+        Option (CrateRecCarrier (ts.map (evalHiCarrierCore Eff krate tyCarriers constVals layouts cd? (mkCrateAdtCarrierMapWithExt krate aliasFuel extAdtMap) 64)))
     | _, .scalar (.Integer (.Unsigned uty)), a =>
       some (.uint uty (cast (by simp [SymTy.substGenerics]; rw [evalHiCarrierCore.eq_def]) a))
     | _, .scalar (.Integer (.Signed ity)), a =>
@@ -1002,54 +1062,54 @@ mutual
     | _, .never, a =>
       some (.never (cast (by simp [SymTy.substGenerics]; rw [evalHiCarrierCore.eq_def]) a))
     | packFuel, .box inner, a =>
-      have hEq : evalHiCarrierCore Eff krate tyCarriers constVals layouts cd? (mkCrateAdtCarrierMap krate aliasFuel) 64
+      have hEq : evalHiCarrierCore Eff krate tyCarriers constVals layouts cd? (mkCrateAdtCarrierMapWithExt krate aliasFuel extAdtMap) 64
           ((SymTy.box inner).substGenerics rs ts trs) =
-          evalHiCarrierCore Eff krate tyCarriers constVals layouts cd? (mkCrateAdtCarrierMap krate aliasFuel) 64
+          evalHiCarrierCore Eff krate tyCarriers constVals layouts cd? (mkCrateAdtCarrierMapWithExt krate aliasFuel extAdtMap) 64
             (inner.substGenerics rs ts trs) := by
         simp only [SymTy.substGenerics]; conv => lhs; rw [evalHiCarrierCore.eq_def]
-      gtRecPackVal? krate aliasFuel tyCarriers constVals layouts cd? recId rs ts cs trs tdRec htdRec hnopRec hrecRec hcsRec packFuel inner (cast hEq a)
+      gtRecPackVal? krate aliasFuel extAdtMap tyCarriers constVals layouts cd? recId rs ts cs trs tdRec htdRec hnopRec hrecRec hcsRec packFuel inner (cast hEq a)
     | packFuel, .ref _ inner _, a =>
-      have hEq : evalHiCarrierCore Eff krate tyCarriers constVals layouts cd? (mkCrateAdtCarrierMap krate aliasFuel) 64
+      have hEq : evalHiCarrierCore Eff krate tyCarriers constVals layouts cd? (mkCrateAdtCarrierMapWithExt krate aliasFuel extAdtMap) 64
           ((SymTy.ref _ inner _).substGenerics rs ts trs) =
-          evalHiCarrierCore Eff krate tyCarriers constVals layouts cd? (mkCrateAdtCarrierMap krate aliasFuel) 64
+          evalHiCarrierCore Eff krate tyCarriers constVals layouts cd? (mkCrateAdtCarrierMapWithExt krate aliasFuel extAdtMap) 64
             (inner.substGenerics rs ts trs) := by
         simp only [SymTy.substGenerics]; conv => lhs; rw [evalHiCarrierCore.eq_def]
-      gtRecPackVal? krate aliasFuel tyCarriers constVals layouts cd? recId rs ts cs trs tdRec htdRec hnopRec hrecRec hcsRec packFuel inner (cast hEq a)
+      gtRecPackVal? krate aliasFuel extAdtMap tyCarriers constVals layouts cd? recId rs ts cs trs tdRec htdRec hnopRec hrecRec hcsRec packFuel inner (cast hEq a)
     | packFuel, .pattern inner _, a =>
-      have hEq : evalHiCarrierCore Eff krate tyCarriers constVals layouts cd? (mkCrateAdtCarrierMap krate aliasFuel) 64
+      have hEq : evalHiCarrierCore Eff krate tyCarriers constVals layouts cd? (mkCrateAdtCarrierMapWithExt krate aliasFuel extAdtMap) 64
           ((SymTy.pattern inner _).substGenerics rs ts trs) =
-          evalHiCarrierCore Eff krate tyCarriers constVals layouts cd? (mkCrateAdtCarrierMap krate aliasFuel) 64
+          evalHiCarrierCore Eff krate tyCarriers constVals layouts cd? (mkCrateAdtCarrierMapWithExt krate aliasFuel extAdtMap) 64
             (inner.substGenerics rs ts trs) := by
         simp only [SymTy.substGenerics]; conv => lhs; rw [evalHiCarrierCore.eq_def]
-      gtRecPackVal? krate aliasFuel tyCarriers constVals layouts cd? recId rs ts cs trs tdRec htdRec hnopRec hrecRec hcsRec packFuel inner (cast hEq a)
+      gtRecPackVal? krate aliasFuel extAdtMap tyCarriers constVals layouts cd? recId rs ts cs trs tdRec htdRec hnopRec hrecRec hcsRec packFuel inner (cast hEq a)
     | packFuel, .array elem _, a =>
-      have hEq : evalHiCarrierCore Eff krate tyCarriers constVals layouts cd? (mkCrateAdtCarrierMap krate aliasFuel) 64
+      have hEq : evalHiCarrierCore Eff krate tyCarriers constVals layouts cd? (mkCrateAdtCarrierMapWithExt krate aliasFuel extAdtMap) 64
           ((SymTy.array elem _).substGenerics rs ts trs) =
-          List (evalHiCarrierCore Eff krate tyCarriers constVals layouts cd? (mkCrateAdtCarrierMap krate aliasFuel) 64
+          List (evalHiCarrierCore Eff krate tyCarriers constVals layouts cd? (mkCrateAdtCarrierMapWithExt krate aliasFuel extAdtMap) 64
             (elem.substGenerics rs ts trs)) := by
         simp only [SymTy.substGenerics]; conv => lhs; rw [evalHiCarrierCore.eq_def]
-      (gtListMapMOpt (gtRecPackVal? krate aliasFuel tyCarriers constVals layouts cd? recId rs ts cs trs tdRec htdRec hnopRec hrecRec hcsRec packFuel elem) (cast hEq a)).map .list
+      (gtListMapMOpt (gtRecPackVal? krate aliasFuel extAdtMap tyCarriers constVals layouts cd? recId rs ts cs trs tdRec htdRec hnopRec hrecRec hcsRec packFuel elem) (cast hEq a)).map .list
     | packFuel, .slice elem, a =>
-      have hEq : evalHiCarrierCore Eff krate tyCarriers constVals layouts cd? (mkCrateAdtCarrierMap krate aliasFuel) 64
+      have hEq : evalHiCarrierCore Eff krate tyCarriers constVals layouts cd? (mkCrateAdtCarrierMapWithExt krate aliasFuel extAdtMap) 64
           ((SymTy.slice elem).substGenerics rs ts trs) =
-          List (evalHiCarrierCore Eff krate tyCarriers constVals layouts cd? (mkCrateAdtCarrierMap krate aliasFuel) 64
+          List (evalHiCarrierCore Eff krate tyCarriers constVals layouts cd? (mkCrateAdtCarrierMapWithExt krate aliasFuel extAdtMap) 64
             (elem.substGenerics rs ts trs)) := by
         simp only [SymTy.substGenerics]; conv => lhs; rw [evalHiCarrierCore.eq_def]
-      (gtListMapMOpt (gtRecPackVal? krate aliasFuel tyCarriers constVals layouts cd? recId rs ts cs trs tdRec htdRec hnopRec hrecRec hcsRec packFuel elem) (cast hEq a)).map .list
+      (gtListMapMOpt (gtRecPackVal? krate aliasFuel extAdtMap tyCarriers constVals layouts cd? recId rs ts cs trs tdRec htdRec hnopRec hrecRec hcsRec packFuel elem) (cast hEq a)).map .list
     | packFuel, .tuple elems, a =>
-      have hEq : evalHiCarrierCore Eff krate tyCarriers constVals layouts cd? (mkCrateAdtCarrierMap krate aliasFuel) 64
+      have hEq : evalHiCarrierCore Eff krate tyCarriers constVals layouts cd? (mkCrateAdtCarrierMapWithExt krate aliasFuel extAdtMap) 64
           ((SymTy.tuple elems).substGenerics rs ts trs) =
           rightProdType ((elems.map (SymTy.substGenerics rs ts trs)).map
-            (evalHiCarrierCore Eff krate tyCarriers constVals layouts cd? (mkCrateAdtCarrierMap krate aliasFuel) 64)) := by
+            (evalHiCarrierCore Eff krate tyCarriers constVals layouts cd? (mkCrateAdtCarrierMapWithExt krate aliasFuel extAdtMap) 64)) := by
         simp only [SymTy.substGenerics]; conv => lhs; rw [evalHiCarrierCore.eq_def]
         simp [List.map_map, Function.comp_def]
-      (gtRecPackTuple? krate aliasFuel tyCarriers constVals layouts cd? recId rs ts cs trs tdRec htdRec hnopRec hrecRec hcsRec packFuel elems (cast hEq a)).map .tuple
+      (gtRecPackTuple? krate aliasFuel extAdtMap tyCarriers constVals layouts cd? recId rs ts cs trs tdRec htdRec hnopRec hrecRec hcsRec packFuel elems (cast hEq a)).map .tuple
     | _, .typeVar vid, a =>
       if hlt : vid < ts.length then
         have hSub : (SymTy.typeVar vid).substGenerics rs ts trs = ts[vid] := by
           simp only [SymTy.substGenerics, List.getElem?_eq_getElem hlt, Option.getD_some]
-        have hArg : evalHiCarrierCore Eff krate tyCarriers constVals layouts cd? (mkCrateAdtCarrierMap krate aliasFuel) 64 (ts[vid]) =
-            (ts.map (evalHiCarrierCore Eff krate tyCarriers constVals layouts cd? (mkCrateAdtCarrierMap krate aliasFuel) 64))[vid]'(by simp [hlt]) := by
+        have hArg : evalHiCarrierCore Eff krate tyCarriers constVals layouts cd? (mkCrateAdtCarrierMapWithExt krate aliasFuel extAdtMap) 64 (ts[vid]) =
+            (ts.map (evalHiCarrierCore Eff krate tyCarriers constVals layouts cd? (mkCrateAdtCarrierMapWithExt krate aliasFuel extAdtMap) 64))[vid]'(by simp [hlt]) := by
           simp [List.getElem_map]
         some (.arg ⟨vid, by simp [hlt]⟩ (cast (congrArg _ hSub |>.trans hArg) a))
       else none
@@ -1057,12 +1117,12 @@ mutual
       if hid : id' = recId then
         if htsEq : ts'.map (SymTy.substGenerics rs ts trs) = ts then
           if hcsEq : cs' = cs then
-            have hC : evalHiCarrierCore Eff krate tyCarriers constVals layouts cd? (mkCrateAdtCarrierMap krate aliasFuel) 64
+            have hC : evalHiCarrierCore Eff krate tyCarriers constVals layouts cd? (mkCrateAdtCarrierMapWithExt krate aliasFuel extAdtMap) 64
                 ((SymTy.adt id' rs' ts' cs' trs').substGenerics rs ts trs) =
-                CrateRecCarrier (ts.map (evalHiCarrierCore Eff krate tyCarriers constVals layouts cd? (mkCrateAdtCarrierMap krate aliasFuel) 64)) := by
+                CrateRecCarrier (ts.map (evalHiCarrierCore Eff krate tyCarriers constVals layouts cd? (mkCrateAdtCarrierMapWithExt krate aliasFuel extAdtMap) 64)) := by
               obtain ⟨rs'', trs'', hEqS⟩ := gt_substGenerics_adt rs ts trs id' rs' ts' cs' trs'
               rw [hEqS, hid, htsEq, hcsEq]
-              exact (gt_rec_carrier_eq krate aliasFuel tyCarriers constVals layouts cd? htdRec hnopRec hrecRec hcsRec).symm
+              exact (gt_rec_carrier_eq krate aliasFuel extAdtMap tyCarriers constVals layouts cd? htdRec hnopRec hrecRec hcsRec).symm
             some (cast hC a)
           else none
         else none
@@ -1075,46 +1135,46 @@ mutual
             | elem :: rest =>
               have : sizeOf elem < sizeOf (SymTy.adt id' rs' (elem :: rest) cs' trs') :=
                 SymTy.mem_adt_types_sizeOf_lt (id := id') (rs := rs') (cs := cs') (trs := trs') List.mem_cons_self
-              have hEq : evalHiCarrierCore Eff krate tyCarriers constVals layouts cd? (mkCrateAdtCarrierMap krate aliasFuel) 64
+              have hEq : evalHiCarrierCore Eff krate tyCarriers constVals layouts cd? (mkCrateAdtCarrierMapWithExt krate aliasFuel extAdtMap) 64
                   ((SymTy.adt id' rs' (elem :: rest) cs' trs').substGenerics rs ts trs) =
-                  List (evalHiCarrierCore Eff krate tyCarriers constVals layouts cd? (mkCrateAdtCarrierMap krate aliasFuel) 64
+                  List (evalHiCarrierCore Eff krate tyCarriers constVals layouts cd? (mkCrateAdtCarrierMapWithExt krate aliasFuel extAdtMap) 64
                     (elem.substGenerics rs ts trs)) := by
                 obtain ⟨rs'', trs'', hEqS⟩ := gt_substGenerics_adt rs ts trs id' rs' (elem :: rest) cs' trs'
                 rw [hEqS, List.map_cons]
-                exact (gt_vec_carrier_eq krate aliasFuel tyCarriers constVals layouts cd? htd hvec).symm
-              (gtListMapMOpt (gtRecPackVal? krate aliasFuel tyCarriers constVals layouts cd? recId rs ts cs trs tdRec htdRec hnopRec hrecRec hcsRec packFuel elem) (cast hEq a)).map .list
+                exact (gt_vec_carrier_eq krate aliasFuel extAdtMap tyCarriers constVals layouts cd? htd hvec).symm
+              (gtListMapMOpt (gtRecPackVal? krate aliasFuel extAdtMap tyCarriers constVals layouts cd? recId rs ts cs trs tdRec htdRec hnopRec hrecRec hcsRec packFuel elem) (cast hEq a)).map .list
           else if harc : isArcTypeDecl krate td' = true then
             match ts' with
             | [] => none
             | elem :: rest =>
               have : sizeOf elem < sizeOf (SymTy.adt id' rs' (elem :: rest) cs' trs') :=
                 SymTy.mem_adt_types_sizeOf_lt (id := id') (rs := rs') (cs := cs') (trs := trs') List.mem_cons_self
-              have hEq : evalHiCarrierCore Eff krate tyCarriers constVals layouts cd? (mkCrateAdtCarrierMap krate aliasFuel) 64
+              have hEq : evalHiCarrierCore Eff krate tyCarriers constVals layouts cd? (mkCrateAdtCarrierMapWithExt krate aliasFuel extAdtMap) 64
                   ((SymTy.adt id' rs' (elem :: rest) cs' trs').substGenerics rs ts trs) =
-                  evalHiCarrierCore Eff krate tyCarriers constVals layouts cd? (mkCrateAdtCarrierMap krate aliasFuel) 64
+                  evalHiCarrierCore Eff krate tyCarriers constVals layouts cd? (mkCrateAdtCarrierMapWithExt krate aliasFuel extAdtMap) 64
                     (elem.substGenerics rs ts trs) := by
                 obtain ⟨rs'', trs'', hEqS⟩ := gt_substGenerics_adt rs ts trs id' rs' (elem :: rest) cs' trs'
                 rw [hEqS, List.map_cons]
-                exact (gt_arc_carrier_eq krate aliasFuel tyCarriers constVals layouts cd? htd (Bool.eq_false_iff.mpr hvec) harc).symm
-              gtRecPackVal? krate aliasFuel tyCarriers constVals layouts cd? recId rs ts cs trs tdRec htdRec hnopRec hrecRec hcsRec packFuel elem (cast hEq a)
+                exact (gt_arc_carrier_eq krate aliasFuel extAdtMap tyCarriers constVals layouts cd? htd (Bool.eq_false_iff.mpr hvec) harc).symm
+              gtRecPackVal? krate aliasFuel extAdtMap tyCarriers constVals layouts cd? recId rs ts cs trs tdRec htdRec hnopRec hrecRec hcsRec packFuel elem (cast hEq a)
           else if hcell : isCellTypeDecl krate td' = true then
-            have hEq : evalHiCarrierCore Eff krate tyCarriers constVals layouts cd? (mkCrateAdtCarrierMap krate aliasFuel) 64
+            have hEq : evalHiCarrierCore Eff krate tyCarriers constVals layouts cd? (mkCrateAdtCarrierMapWithExt krate aliasFuel extAdtMap) 64
                 ((SymTy.adt id' rs' ts' cs' trs').substGenerics rs ts trs) = CellId := by
               obtain ⟨rs'', trs'', hEqS⟩ := gt_substGenerics_adt rs ts trs id' rs' ts' cs' trs'
               rw [hEqS]
-              exact (gt_cell_carrier_eq krate aliasFuel tyCarriers constVals layouts cd? htd (Bool.eq_false_iff.mpr hvec) (Bool.eq_false_iff.mpr harc) hcell).symm
+              exact (gt_cell_carrier_eq krate aliasFuel extAdtMap tyCarriers constVals layouts cd? htd (Bool.eq_false_iff.mpr hvec) (Bool.eq_false_iff.mpr harc) hcell).symm
             some (.cellId (cast hEq a))
           else if hmtx : isSpinMutexTypeDecl krate td' = true then
-            have hEq : evalHiCarrierCore Eff krate tyCarriers constVals layouts cd? (mkCrateAdtCarrierMap krate aliasFuel) 64
+            have hEq : evalHiCarrierCore Eff krate tyCarriers constVals layouts cd? (mkCrateAdtCarrierMapWithExt krate aliasFuel extAdtMap) 64
                 ((SymTy.adt id' rs' ts' cs' trs').substGenerics rs ts trs) = MutexId := by
               obtain ⟨rs'', trs'', hEqS⟩ := gt_substGenerics_adt rs ts trs id' rs' ts' cs' trs'
               rw [hEqS]
-              exact (gt_mutex_carrier_eq krate aliasFuel tyCarriers constVals layouts cd? htd (Bool.eq_false_iff.mpr hvec) (Bool.eq_false_iff.mpr harc) (Bool.eq_false_iff.mpr hcell) hmtx).symm
+              exact (gt_mutex_carrier_eq krate aliasFuel extAdtMap tyCarriers constVals layouts cd? htd (Bool.eq_false_iff.mpr hvec) (Bool.eq_false_iff.mpr harc) (Bool.eq_false_iff.mpr hcell) hmtx).symm
             some (.mutexId (cast hEq a))
           else match packFuel with
             | 0 => none
             | packFuel' + 1 =>
-              if hnop' : isCrateOpaqueOrBuiltinAdt krate td' = false then
+              if hnop' : isCrateOpaqueWithExt krate extAdtMap id' td' ((ts'.map (SymTy.substGenerics rs ts trs)).map (evalHiCarrierCore Eff krate tyCarriers constVals layouts cd? (mkCrateAdtCarrierMapWithExt krate aliasFuel extAdtMap) 64)) cs' = false then
                 if hcs' : cs'.length = td'.generics.numConsts then
                   if hnrec' : isAdtRecursive krate id' = false then
                     match hkd' : td'.kind with
@@ -1123,9 +1183,9 @@ mutual
                       | none => none
                       | some rawTys' =>
                         if hok' : rawTys'.all (adtFuelOk krate aliasFuel 32 ·) = true ∧ rawTys'.all (symTyAllTypeVarsLt ts'.length ·) = true then
-                          have hEq := gt_nonrec_struct_carrier_subst_eq krate aliasFuel tyCarriers constVals layouts cd?
+                          have hEq := gt_nonrec_struct_carrier_subst_eq krate aliasFuel extAdtMap tyCarriers constVals layouts cd?
                             htd hnop' hnrec' hkd' hcs' hraw' hok'
-                          (gtRecPackTuple? krate aliasFuel tyCarriers constVals layouts cd? recId rs ts cs trs tdRec htdRec hnopRec hrecRec hcsRec
+                          (gtRecPackTuple? krate aliasFuel extAdtMap tyCarriers constVals layouts cd? recId rs ts cs trs tdRec htdRec hnopRec hrecRec hcsRec
                             packFuel' (rawTys'.map (SymTy.substGenerics rs' ts' trs')) (cast hEq.symm a)).map .structVal
                         else none
                     | .Enum variants' =>
@@ -1136,7 +1196,7 @@ mutual
                         if hlen' : vRawTys'.length = variants'.length then
                           if hok' : vRawTys'.all (·.all (adtFuelOk krate aliasFuel 32 ·)) = true ∧
                               vRawTys'.all (·.all (symTyAllTypeVarsLt ts'.length ·)) = true then
-                            have hEq := gt_nonrec_enum_carrier_subst_eq krate aliasFuel tyCarriers constVals layouts cd?
+                            have hEq := gt_nonrec_enum_carrier_subst_eq krate aliasFuel extAdtMap tyCarriers constVals layouts cd?
                               htd hnop' hnrec' hkd' hcs' hvraw' hok'
                             let ⟨⟨vid, hltM⟩, v_raw⟩ := cast hEq.symm a
                             have hlt' : vid < variants'.length := by simp [hlen'] at hltM; exact hltM
@@ -1144,11 +1204,11 @@ mutual
                             let rawTys' := vRawTys'[vid]'(hlen' ▸ hlt')
                             have hIdx : (vRawTys'.map fun rts => rightProdType
                                 (((rts.map (SymTy.substGenerics rs' ts' trs')).map (SymTy.substGenerics rs ts trs)).map
-                                  (evalHiCarrierCore Eff krate tyCarriers constVals layouts cd? (mkCrateAdtCarrierMap krate aliasFuel) 64)))[vid]'hltM =
+                                  (evalHiCarrierCore Eff krate tyCarriers constVals layouts cd? (mkCrateAdtCarrierMapWithExt krate aliasFuel extAdtMap) 64)))[vid]'hltM =
                                 rightProdType (((rawTys'.map (SymTy.substGenerics rs' ts' trs')).map (SymTy.substGenerics rs ts trs)).map
-                                  (evalHiCarrierCore Eff krate tyCarriers constVals layouts cd? (mkCrateAdtCarrierMap krate aliasFuel) 64)) := by
+                                  (evalHiCarrierCore Eff krate tyCarriers constVals layouts cd? (mkCrateAdtCarrierMapWithExt krate aliasFuel extAdtMap) 64)) := by
                               simp [List.getElem_map, rawTys']
-                            (gtRecPackTuple? krate aliasFuel tyCarriers constVals layouts cd? recId rs ts cs trs tdRec htdRec hnopRec hrecRec hcsRec
+                            (gtRecPackTuple? krate aliasFuel extAdtMap tyCarriers constVals layouts cd? recId rs ts cs trs tdRec htdRec hnopRec hrecRec hcsRec
                               packFuel' (rawTys'.map (SymTy.substGenerics rs' ts' trs')) (cast hIdx v_raw)).map
                               fun fs => .enumVal vid vd.discriminant.value fs
                           else none
@@ -1164,24 +1224,24 @@ mutual
       | (apply Prod.Lex.left; omega)
       | (apply Prod.Lex.right; (try simp only [SymTy.adt.sizeOf_spec] at *); omega))
 
-  private def gtRecPackTuple? {Eff : Effect.{0}} (krate : Crate) (aliasFuel : Nat)
+  private def gtRecPackTuple? {Eff : Effect.{0}} (krate : Crate) (aliasFuel : Nat) (extAdtMap : AdtCarrierMap)
       {numTypes numConsts : Nat} (tyCarriers : Fin numTypes → Type) (constVals : Fin numConsts → Int)
       (layouts : Fin numTypes → RustLayout)
       (cd? : TraitClauseId → Option (TraitClauseDict Eff krate tyCarriers constVals layouts))
       (recId : TypeDeclId) (rs : List RegionVar) (ts : List SymTy) (cs : List Int) (trs : List SymTraitRef)
       (tdRec : TypeDecl) (htdRec : (krate.typeDecls[recId]?).join = some tdRec)
-      (hnopRec : isCrateOpaqueOrBuiltinAdt krate tdRec = false)
+      (hnopRec : isCrateOpaqueWithExt krate extAdtMap recId tdRec (ts.map (evalHiCarrierCore Eff krate tyCarriers constVals layouts cd? (mkCrateAdtCarrierMapWithExt krate aliasFuel extAdtMap) 64)) cs = false)
       (hrecRec : isAdtRecursive krate recId = true)
       (hcsRec : cs.length = tdRec.generics.numConsts) :
       Nat → ∀ (rawTys : List SymTy),
         rightProdType ((rawTys.map (SymTy.substGenerics rs ts trs)).map
-          (evalHiCarrierCore Eff krate tyCarriers constVals layouts cd? (mkCrateAdtCarrierMap krate aliasFuel) 64)) →
-        Option (List (CrateRecCarrier (ts.map (evalHiCarrierCore Eff krate tyCarriers constVals layouts cd? (mkCrateAdtCarrierMap krate aliasFuel) 64))))
+          (evalHiCarrierCore Eff krate tyCarriers constVals layouts cd? (mkCrateAdtCarrierMapWithExt krate aliasFuel extAdtMap) 64)) →
+        Option (List (CrateRecCarrier (ts.map (evalHiCarrierCore Eff krate tyCarriers constVals layouts cd? (mkCrateAdtCarrierMapWithExt krate aliasFuel extAdtMap) 64))))
     | _, [], _ => some []
-    | packFuel, [r], a => (gtRecPackVal? krate aliasFuel tyCarriers constVals layouts cd? recId rs ts cs trs tdRec htdRec hnopRec hrecRec hcsRec packFuel r a).map (· :: [])
+    | packFuel, [r], a => (gtRecPackVal? krate aliasFuel extAdtMap tyCarriers constVals layouts cd? recId rs ts cs trs tdRec htdRec hnopRec hrecRec hcsRec packFuel r a).map (· :: [])
     | packFuel, r₁ :: r₂ :: rest, (a₁, tl) =>
-      match gtRecPackVal? krate aliasFuel tyCarriers constVals layouts cd? recId rs ts cs trs tdRec htdRec hnopRec hrecRec hcsRec packFuel r₁ a₁,
-            gtRecPackTuple? krate aliasFuel tyCarriers constVals layouts cd? recId rs ts cs trs tdRec htdRec hnopRec hrecRec hcsRec packFuel (r₂ :: rest) tl with
+      match gtRecPackVal? krate aliasFuel extAdtMap tyCarriers constVals layouts cd? recId rs ts cs trs tdRec htdRec hnopRec hrecRec hcsRec packFuel r₁ a₁,
+            gtRecPackTuple? krate aliasFuel extAdtMap tyCarriers constVals layouts cd? recId rs ts cs trs tdRec htdRec hnopRec hrecRec hcsRec packFuel (r₂ :: rest) tl with
       | some x₁, some xs => some (x₁ :: xs)
       | _, _ => none
   termination_by f rawTys _ => (f, sizeOf rawTys)
@@ -1190,18 +1250,18 @@ mutual
 end
 
 mutual
-  private def gtRecUnpackVal? {Eff : Effect.{0}} (krate : Crate) (aliasFuel : Nat)
+  private def gtRecUnpackVal? {Eff : Effect.{0}} (krate : Crate) (aliasFuel : Nat) (extAdtMap : AdtCarrierMap)
       {numTypes numConsts : Nat} (tyCarriers : Fin numTypes → Type) (constVals : Fin numConsts → Int)
       (layouts : Fin numTypes → RustLayout)
       (cd? : TraitClauseId → Option (TraitClauseDict Eff krate tyCarriers constVals layouts))
       (recId : TypeDeclId) (rs : List RegionVar) (ts : List SymTy) (cs : List Int) (trs : List SymTraitRef)
       (tdRec : TypeDecl) (htdRec : (krate.typeDecls[recId]?).join = some tdRec)
-      (hnopRec : isCrateOpaqueOrBuiltinAdt krate tdRec = false)
+      (hnopRec : isCrateOpaqueWithExt krate extAdtMap recId tdRec (ts.map (evalHiCarrierCore Eff krate tyCarriers constVals layouts cd? (mkCrateAdtCarrierMapWithExt krate aliasFuel extAdtMap) 64)) cs = false)
       (hrecRec : isAdtRecursive krate recId = true)
       (hcsRec : cs.length = tdRec.generics.numConsts) :
       Nat → ∀ (rawTy : SymTy),
-        CrateRecCarrier (ts.map (evalHiCarrierCore Eff krate tyCarriers constVals layouts cd? (mkCrateAdtCarrierMap krate aliasFuel) 64)) →
-        Option (evalHiCarrierCore Eff krate tyCarriers constVals layouts cd? (mkCrateAdtCarrierMap krate aliasFuel) 64
+        CrateRecCarrier (ts.map (evalHiCarrierCore Eff krate tyCarriers constVals layouts cd? (mkCrateAdtCarrierMapWithExt krate aliasFuel extAdtMap) 64)) →
+        Option (evalHiCarrierCore Eff krate tyCarriers constVals layouts cd? (mkCrateAdtCarrierMapWithExt krate aliasFuel extAdtMap) 64
           (rawTy.substGenerics rs ts trs))
     | _, .scalar (.Integer (.Unsigned uty)), .uint uty' u =>
       if h : uty' = uty then
@@ -1224,49 +1284,49 @@ mutual
     | _, .never, .never e =>
       some (cast (by simp [SymTy.substGenerics]; rw [evalHiCarrierCore.eq_def]) e)
     | packFuel, .box inner, rv =>
-      have hEq : evalHiCarrierCore Eff krate tyCarriers constVals layouts cd? (mkCrateAdtCarrierMap krate aliasFuel) 64
-          (inner.substGenerics rs ts trs) = evalHiCarrierCore Eff krate tyCarriers constVals layouts cd? (mkCrateAdtCarrierMap krate aliasFuel) 64 ((SymTy.box inner).substGenerics rs ts trs) := by
+      have hEq : evalHiCarrierCore Eff krate tyCarriers constVals layouts cd? (mkCrateAdtCarrierMapWithExt krate aliasFuel extAdtMap) 64
+          (inner.substGenerics rs ts trs) = evalHiCarrierCore Eff krate tyCarriers constVals layouts cd? (mkCrateAdtCarrierMapWithExt krate aliasFuel extAdtMap) 64 ((SymTy.box inner).substGenerics rs ts trs) := by
         simp only [SymTy.substGenerics]; conv => rhs; rw [evalHiCarrierCore.eq_def]
-      (gtRecUnpackVal? krate aliasFuel tyCarriers constVals layouts cd? recId rs ts cs trs tdRec htdRec hnopRec hrecRec hcsRec packFuel inner rv).map (cast hEq)
+      (gtRecUnpackVal? krate aliasFuel extAdtMap tyCarriers constVals layouts cd? recId rs ts cs trs tdRec htdRec hnopRec hrecRec hcsRec packFuel inner rv).map (cast hEq)
     | packFuel, .ref _ inner _, rv =>
-      have hEq : evalHiCarrierCore Eff krate tyCarriers constVals layouts cd? (mkCrateAdtCarrierMap krate aliasFuel) 64
-          (inner.substGenerics rs ts trs) = evalHiCarrierCore Eff krate tyCarriers constVals layouts cd? (mkCrateAdtCarrierMap krate aliasFuel) 64 ((SymTy.ref _ inner _).substGenerics rs ts trs) := by
+      have hEq : evalHiCarrierCore Eff krate tyCarriers constVals layouts cd? (mkCrateAdtCarrierMapWithExt krate aliasFuel extAdtMap) 64
+          (inner.substGenerics rs ts trs) = evalHiCarrierCore Eff krate tyCarriers constVals layouts cd? (mkCrateAdtCarrierMapWithExt krate aliasFuel extAdtMap) 64 ((SymTy.ref _ inner _).substGenerics rs ts trs) := by
         simp only [SymTy.substGenerics]; conv => rhs; rw [evalHiCarrierCore.eq_def]
-      (gtRecUnpackVal? krate aliasFuel tyCarriers constVals layouts cd? recId rs ts cs trs tdRec htdRec hnopRec hrecRec hcsRec packFuel inner rv).map (cast hEq)
+      (gtRecUnpackVal? krate aliasFuel extAdtMap tyCarriers constVals layouts cd? recId rs ts cs trs tdRec htdRec hnopRec hrecRec hcsRec packFuel inner rv).map (cast hEq)
     | packFuel, .pattern inner _, rv =>
-      have hEq : evalHiCarrierCore Eff krate tyCarriers constVals layouts cd? (mkCrateAdtCarrierMap krate aliasFuel) 64
-          (inner.substGenerics rs ts trs) = evalHiCarrierCore Eff krate tyCarriers constVals layouts cd? (mkCrateAdtCarrierMap krate aliasFuel) 64 ((SymTy.pattern inner _).substGenerics rs ts trs) := by
+      have hEq : evalHiCarrierCore Eff krate tyCarriers constVals layouts cd? (mkCrateAdtCarrierMapWithExt krate aliasFuel extAdtMap) 64
+          (inner.substGenerics rs ts trs) = evalHiCarrierCore Eff krate tyCarriers constVals layouts cd? (mkCrateAdtCarrierMapWithExt krate aliasFuel extAdtMap) 64 ((SymTy.pattern inner _).substGenerics rs ts trs) := by
         simp only [SymTy.substGenerics]; conv => rhs; rw [evalHiCarrierCore.eq_def]
-      (gtRecUnpackVal? krate aliasFuel tyCarriers constVals layouts cd? recId rs ts cs trs tdRec htdRec hnopRec hrecRec hcsRec packFuel inner rv).map (cast hEq)
+      (gtRecUnpackVal? krate aliasFuel extAdtMap tyCarriers constVals layouts cd? recId rs ts cs trs tdRec htdRec hnopRec hrecRec hcsRec packFuel inner rv).map (cast hEq)
     | packFuel, .array elem _, .list xs =>
-      have hEq : List (evalHiCarrierCore Eff krate tyCarriers constVals layouts cd? (mkCrateAdtCarrierMap krate aliasFuel) 64
+      have hEq : List (evalHiCarrierCore Eff krate tyCarriers constVals layouts cd? (mkCrateAdtCarrierMapWithExt krate aliasFuel extAdtMap) 64
             (elem.substGenerics rs ts trs)) =
-          evalHiCarrierCore Eff krate tyCarriers constVals layouts cd? (mkCrateAdtCarrierMap krate aliasFuel) 64
+          evalHiCarrierCore Eff krate tyCarriers constVals layouts cd? (mkCrateAdtCarrierMapWithExt krate aliasFuel extAdtMap) 64
             ((SymTy.array elem _).substGenerics rs ts trs) := by
         simp only [SymTy.substGenerics]; conv => rhs; rw [evalHiCarrierCore.eq_def]
-      (gtListMapMOpt (gtRecUnpackVal? krate aliasFuel tyCarriers constVals layouts cd? recId rs ts cs trs tdRec htdRec hnopRec hrecRec hcsRec packFuel elem) xs).map (cast hEq)
+      (gtListMapMOpt (gtRecUnpackVal? krate aliasFuel extAdtMap tyCarriers constVals layouts cd? recId rs ts cs trs tdRec htdRec hnopRec hrecRec hcsRec packFuel elem) xs).map (cast hEq)
     | packFuel, .slice elem, .list xs =>
-      have hEq : List (evalHiCarrierCore Eff krate tyCarriers constVals layouts cd? (mkCrateAdtCarrierMap krate aliasFuel) 64
+      have hEq : List (evalHiCarrierCore Eff krate tyCarriers constVals layouts cd? (mkCrateAdtCarrierMapWithExt krate aliasFuel extAdtMap) 64
             (elem.substGenerics rs ts trs)) =
-          evalHiCarrierCore Eff krate tyCarriers constVals layouts cd? (mkCrateAdtCarrierMap krate aliasFuel) 64
+          evalHiCarrierCore Eff krate tyCarriers constVals layouts cd? (mkCrateAdtCarrierMapWithExt krate aliasFuel extAdtMap) 64
             ((SymTy.slice elem).substGenerics rs ts trs) := by
         simp only [SymTy.substGenerics]; conv => rhs; rw [evalHiCarrierCore.eq_def]
-      (gtListMapMOpt (gtRecUnpackVal? krate aliasFuel tyCarriers constVals layouts cd? recId rs ts cs trs tdRec htdRec hnopRec hrecRec hcsRec packFuel elem) xs).map (cast hEq)
+      (gtListMapMOpt (gtRecUnpackVal? krate aliasFuel extAdtMap tyCarriers constVals layouts cd? recId rs ts cs trs tdRec htdRec hnopRec hrecRec hcsRec packFuel elem) xs).map (cast hEq)
     | packFuel, .tuple elems, .tuple fs =>
       have hEq : rightProdType ((elems.map (SymTy.substGenerics rs ts trs)).map
-            (evalHiCarrierCore Eff krate tyCarriers constVals layouts cd? (mkCrateAdtCarrierMap krate aliasFuel) 64)) =
-          evalHiCarrierCore Eff krate tyCarriers constVals layouts cd? (mkCrateAdtCarrierMap krate aliasFuel) 64
+            (evalHiCarrierCore Eff krate tyCarriers constVals layouts cd? (mkCrateAdtCarrierMapWithExt krate aliasFuel extAdtMap) 64)) =
+          evalHiCarrierCore Eff krate tyCarriers constVals layouts cd? (mkCrateAdtCarrierMapWithExt krate aliasFuel extAdtMap) 64
             ((SymTy.tuple elems).substGenerics rs ts trs) := by
         simp only [SymTy.substGenerics]; conv => rhs; rw [evalHiCarrierCore.eq_def]
         simp [List.map_map, Function.comp_def]
-      (gtRecUnpackTuple? krate aliasFuel tyCarriers constVals layouts cd? recId rs ts cs trs tdRec htdRec hnopRec hrecRec hcsRec packFuel elems fs).map (cast hEq)
+      (gtRecUnpackTuple? krate aliasFuel extAdtMap tyCarriers constVals layouts cd? recId rs ts cs trs tdRec htdRec hnopRec hrecRec hcsRec packFuel elems fs).map (cast hEq)
     | _, .typeVar vid, .arg i val =>
       if hlt : vid < ts.length then
         if heq : i.1 = vid then
           have hSub : ts[vid] = (SymTy.typeVar vid).substGenerics rs ts trs := by
             simp only [SymTy.substGenerics, List.getElem?_eq_getElem hlt, Option.getD_some]
-          have hArg : (ts.map (evalHiCarrierCore Eff krate tyCarriers constVals layouts cd? (mkCrateAdtCarrierMap krate aliasFuel) 64))[i] =
-              evalHiCarrierCore Eff krate tyCarriers constVals layouts cd? (mkCrateAdtCarrierMap krate aliasFuel) 64 (ts[vid]) := by
+          have hArg : (ts.map (evalHiCarrierCore Eff krate tyCarriers constVals layouts cd? (mkCrateAdtCarrierMapWithExt krate aliasFuel extAdtMap) 64))[i] =
+              evalHiCarrierCore Eff krate tyCarriers constVals layouts cd? (mkCrateAdtCarrierMapWithExt krate aliasFuel extAdtMap) 64 (ts[vid]) := by
             simp [List.getElem_map, heq]
           some (cast (hArg.trans (congrArg _ hSub)) val)
         else none
@@ -1275,12 +1335,12 @@ mutual
       if hid : id' = recId then
         if htsEq : ts'.map (SymTy.substGenerics rs ts trs) = ts then
           if hcsEq : cs' = cs then
-            have hC : CrateRecCarrier (ts.map (evalHiCarrierCore Eff krate tyCarriers constVals layouts cd? (mkCrateAdtCarrierMap krate aliasFuel) 64)) =
-                evalHiCarrierCore Eff krate tyCarriers constVals layouts cd? (mkCrateAdtCarrierMap krate aliasFuel) 64
+            have hC : CrateRecCarrier (ts.map (evalHiCarrierCore Eff krate tyCarriers constVals layouts cd? (mkCrateAdtCarrierMapWithExt krate aliasFuel extAdtMap) 64)) =
+                evalHiCarrierCore Eff krate tyCarriers constVals layouts cd? (mkCrateAdtCarrierMapWithExt krate aliasFuel extAdtMap) 64
                   ((SymTy.adt id' rs' ts' cs' trs').substGenerics rs ts trs) := by
               obtain ⟨rs'', trs'', hEqS⟩ := gt_substGenerics_adt rs ts trs id' rs' ts' cs' trs'
               rw [hEqS, hid, htsEq, hcsEq]
-              exact gt_rec_carrier_eq krate aliasFuel tyCarriers constVals layouts cd? htdRec hnopRec hrecRec hcsRec
+              exact gt_rec_carrier_eq krate aliasFuel extAdtMap tyCarriers constVals layouts cd? htdRec hnopRec hrecRec hcsRec
             some (cast hC rv)
           else none
         else none
@@ -1292,14 +1352,14 @@ mutual
             | elem :: rest, .list xs =>
               have : sizeOf elem < sizeOf (SymTy.adt id' rs' (elem :: rest) cs' trs') :=
                 SymTy.mem_adt_types_sizeOf_lt (id := id') (rs := rs') (cs := cs') (trs := trs') List.mem_cons_self
-              have hEq : List (evalHiCarrierCore Eff krate tyCarriers constVals layouts cd? (mkCrateAdtCarrierMap krate aliasFuel) 64
+              have hEq : List (evalHiCarrierCore Eff krate tyCarriers constVals layouts cd? (mkCrateAdtCarrierMapWithExt krate aliasFuel extAdtMap) 64
                     (elem.substGenerics rs ts trs)) =
-                  evalHiCarrierCore Eff krate tyCarriers constVals layouts cd? (mkCrateAdtCarrierMap krate aliasFuel) 64
+                  evalHiCarrierCore Eff krate tyCarriers constVals layouts cd? (mkCrateAdtCarrierMapWithExt krate aliasFuel extAdtMap) 64
                     ((SymTy.adt id' rs' (elem :: rest) cs' trs').substGenerics rs ts trs) := by
                 obtain ⟨rs'', trs'', hEqS⟩ := gt_substGenerics_adt rs ts trs id' rs' (elem :: rest) cs' trs'
                 rw [hEqS, List.map_cons]
-                exact gt_vec_carrier_eq krate aliasFuel tyCarriers constVals layouts cd? htd hvec
-              (gtListMapMOpt (gtRecUnpackVal? krate aliasFuel tyCarriers constVals layouts cd? recId rs ts cs trs tdRec htdRec hnopRec hrecRec hcsRec packFuel elem) xs).map (cast hEq)
+                exact gt_vec_carrier_eq krate aliasFuel extAdtMap tyCarriers constVals layouts cd? htd hvec
+              (gtListMapMOpt (gtRecUnpackVal? krate aliasFuel extAdtMap tyCarriers constVals layouts cd? recId rs ts cs trs tdRec htdRec hnopRec hrecRec hcsRec packFuel elem) xs).map (cast hEq)
             | _, _ => none
           else if harc : isArcTypeDecl krate td' = true then
             match ts' with
@@ -1307,38 +1367,38 @@ mutual
             | elem :: rest =>
               have : sizeOf elem < sizeOf (SymTy.adt id' rs' (elem :: rest) cs' trs') :=
                 SymTy.mem_adt_types_sizeOf_lt (id := id') (rs := rs') (cs := cs') (trs := trs') List.mem_cons_self
-              have hEq : evalHiCarrierCore Eff krate tyCarriers constVals layouts cd? (mkCrateAdtCarrierMap krate aliasFuel) 64
+              have hEq : evalHiCarrierCore Eff krate tyCarriers constVals layouts cd? (mkCrateAdtCarrierMapWithExt krate aliasFuel extAdtMap) 64
                     (elem.substGenerics rs ts trs) =
-                  evalHiCarrierCore Eff krate tyCarriers constVals layouts cd? (mkCrateAdtCarrierMap krate aliasFuel) 64
+                  evalHiCarrierCore Eff krate tyCarriers constVals layouts cd? (mkCrateAdtCarrierMapWithExt krate aliasFuel extAdtMap) 64
                     ((SymTy.adt id' rs' (elem :: rest) cs' trs').substGenerics rs ts trs) := by
                 obtain ⟨rs'', trs'', hEqS⟩ := gt_substGenerics_adt rs ts trs id' rs' (elem :: rest) cs' trs'
                 rw [hEqS, List.map_cons]
-                exact gt_arc_carrier_eq krate aliasFuel tyCarriers constVals layouts cd? htd (Bool.eq_false_iff.mpr hvec) harc
-              (gtRecUnpackVal? krate aliasFuel tyCarriers constVals layouts cd? recId rs ts cs trs tdRec htdRec hnopRec hrecRec hcsRec packFuel elem rv).map (cast hEq)
+                exact gt_arc_carrier_eq krate aliasFuel extAdtMap tyCarriers constVals layouts cd? htd (Bool.eq_false_iff.mpr hvec) harc
+              (gtRecUnpackVal? krate aliasFuel extAdtMap tyCarriers constVals layouts cd? recId rs ts cs trs tdRec htdRec hnopRec hrecRec hcsRec packFuel elem rv).map (cast hEq)
           else if hcell : isCellTypeDecl krate td' = true then
             match rv with
             | .cellId cid =>
-              have hEq : CellId = evalHiCarrierCore Eff krate tyCarriers constVals layouts cd? (mkCrateAdtCarrierMap krate aliasFuel) 64
+              have hEq : CellId = evalHiCarrierCore Eff krate tyCarriers constVals layouts cd? (mkCrateAdtCarrierMapWithExt krate aliasFuel extAdtMap) 64
                   ((SymTy.adt id' rs' ts' cs' trs').substGenerics rs ts trs) := by
                 obtain ⟨rs'', trs'', hEqS⟩ := gt_substGenerics_adt rs ts trs id' rs' ts' cs' trs'
                 rw [hEqS]
-                exact gt_cell_carrier_eq krate aliasFuel tyCarriers constVals layouts cd? htd (Bool.eq_false_iff.mpr hvec) (Bool.eq_false_iff.mpr harc) hcell
+                exact gt_cell_carrier_eq krate aliasFuel extAdtMap tyCarriers constVals layouts cd? htd (Bool.eq_false_iff.mpr hvec) (Bool.eq_false_iff.mpr harc) hcell
               some (cast hEq cid)
             | _ => none
           else if hmtx : isSpinMutexTypeDecl krate td' = true then
             match rv with
             | .mutexId mid =>
-              have hEq : MutexId = evalHiCarrierCore Eff krate tyCarriers constVals layouts cd? (mkCrateAdtCarrierMap krate aliasFuel) 64
+              have hEq : MutexId = evalHiCarrierCore Eff krate tyCarriers constVals layouts cd? (mkCrateAdtCarrierMapWithExt krate aliasFuel extAdtMap) 64
                   ((SymTy.adt id' rs' ts' cs' trs').substGenerics rs ts trs) := by
                 obtain ⟨rs'', trs'', hEqS⟩ := gt_substGenerics_adt rs ts trs id' rs' ts' cs' trs'
                 rw [hEqS]
-                exact gt_mutex_carrier_eq krate aliasFuel tyCarriers constVals layouts cd? htd (Bool.eq_false_iff.mpr hvec) (Bool.eq_false_iff.mpr harc) (Bool.eq_false_iff.mpr hcell) hmtx
+                exact gt_mutex_carrier_eq krate aliasFuel extAdtMap tyCarriers constVals layouts cd? htd (Bool.eq_false_iff.mpr hvec) (Bool.eq_false_iff.mpr harc) (Bool.eq_false_iff.mpr hcell) hmtx
               some (cast hEq mid)
             | _ => none
           else match packFuel with
             | 0 => none
             | packFuel' + 1 =>
-              if hnop' : isCrateOpaqueOrBuiltinAdt krate td' = false then
+              if hnop' : isCrateOpaqueWithExt krate extAdtMap id' td' ((ts'.map (SymTy.substGenerics rs ts trs)).map (evalHiCarrierCore Eff krate tyCarriers constVals layouts cd? (mkCrateAdtCarrierMapWithExt krate aliasFuel extAdtMap) 64)) cs' = false then
                 if hcs' : cs'.length = td'.generics.numConsts then
                   if hnrec' : isAdtRecursive krate id' = false then
                     match hkd' : td'.kind with
@@ -1349,9 +1409,9 @@ mutual
                         | none => none
                         | some rawTys' =>
                           if hok' : rawTys'.all (adtFuelOk krate aliasFuel 32 ·) = true ∧ rawTys'.all (symTyAllTypeVarsLt ts'.length ·) = true then
-                            have hEq := gt_nonrec_struct_carrier_subst_eq krate aliasFuel tyCarriers constVals layouts cd?
+                            have hEq := gt_nonrec_struct_carrier_subst_eq krate aliasFuel extAdtMap tyCarriers constVals layouts cd?
                               htd hnop' hnrec' hkd' hcs' hraw' hok'
-                            (gtRecUnpackTuple? krate aliasFuel tyCarriers constVals layouts cd? recId rs ts cs trs tdRec htdRec hnopRec hrecRec hcsRec
+                            (gtRecUnpackTuple? krate aliasFuel extAdtMap tyCarriers constVals layouts cd? recId rs ts cs trs tdRec htdRec hnopRec hrecRec hcsRec
                               packFuel' (rawTys'.map (SymTy.substGenerics rs' ts' trs')) fs).map (cast hEq)
                           else none
                       | _ => none
@@ -1369,15 +1429,15 @@ mutual
                                 let vd := variants'[vid]
                                 if disc == vd.discriminant.value then
                                   let rawTys' := vRawTys'[vid]'(hlen' ▸ hlt')
-                                  have hEq := gt_nonrec_enum_carrier_subst_eq krate aliasFuel tyCarriers constVals layouts cd?
+                                  have hEq := gt_nonrec_enum_carrier_subst_eq krate aliasFuel extAdtMap tyCarriers constVals layouts cd?
                                     htd hnop' hnrec' hkd' hcs' hvraw' hok'
                                   have hIdx : (vRawTys'.map fun rts => rightProdType
                                       (((rts.map (SymTy.substGenerics rs' ts' trs')).map (SymTy.substGenerics rs ts trs)).map
-                                        (evalHiCarrierCore Eff krate tyCarriers constVals layouts cd? (mkCrateAdtCarrierMap krate aliasFuel) 64)))[vid]'(by simp [hlt', hlen']) =
+                                        (evalHiCarrierCore Eff krate tyCarriers constVals layouts cd? (mkCrateAdtCarrierMapWithExt krate aliasFuel extAdtMap) 64)))[vid]'(by simp [hlt', hlen']) =
                                       rightProdType (((rawTys'.map (SymTy.substGenerics rs' ts' trs')).map (SymTy.substGenerics rs ts trs)).map
-                                        (evalHiCarrierCore Eff krate tyCarriers constVals layouts cd? (mkCrateAdtCarrierMap krate aliasFuel) 64)) := by
+                                        (evalHiCarrierCore Eff krate tyCarriers constVals layouts cd? (mkCrateAdtCarrierMapWithExt krate aliasFuel extAdtMap) 64)) := by
                                     simp [List.getElem_map, rawTys']
-                                  (gtRecUnpackTuple? krate aliasFuel tyCarriers constVals layouts cd? recId rs ts cs trs tdRec htdRec hnopRec hrecRec hcsRec
+                                  (gtRecUnpackTuple? krate aliasFuel extAdtMap tyCarriers constVals layouts cd? recId rs ts cs trs tdRec htdRec hnopRec hrecRec hcsRec
                                     packFuel' (rawTys'.map (SymTy.substGenerics rs' ts' trs')) fs).map
                                     fun tup => cast hEq (⟨⟨vid, by simp [hlt', hlen']⟩, cast hIdx.symm tup⟩ : EnumCarrier _)
                                 else none
@@ -1396,24 +1456,24 @@ mutual
       | (apply Prod.Lex.left; omega)
       | (apply Prod.Lex.right; (try simp only [SymTy.adt.sizeOf_spec] at *); omega))
 
-  private def gtRecUnpackTuple? {Eff : Effect.{0}} (krate : Crate) (aliasFuel : Nat)
+  private def gtRecUnpackTuple? {Eff : Effect.{0}} (krate : Crate) (aliasFuel : Nat) (extAdtMap : AdtCarrierMap)
       {numTypes numConsts : Nat} (tyCarriers : Fin numTypes → Type) (constVals : Fin numConsts → Int)
       (layouts : Fin numTypes → RustLayout)
       (cd? : TraitClauseId → Option (TraitClauseDict Eff krate tyCarriers constVals layouts))
       (recId : TypeDeclId) (rs : List RegionVar) (ts : List SymTy) (cs : List Int) (trs : List SymTraitRef)
       (tdRec : TypeDecl) (htdRec : (krate.typeDecls[recId]?).join = some tdRec)
-      (hnopRec : isCrateOpaqueOrBuiltinAdt krate tdRec = false)
+      (hnopRec : isCrateOpaqueWithExt krate extAdtMap recId tdRec (ts.map (evalHiCarrierCore Eff krate tyCarriers constVals layouts cd? (mkCrateAdtCarrierMapWithExt krate aliasFuel extAdtMap) 64)) cs = false)
       (hrecRec : isAdtRecursive krate recId = true)
       (hcsRec : cs.length = tdRec.generics.numConsts) :
       Nat → ∀ (rawTys : List SymTy),
-        List (CrateRecCarrier (ts.map (evalHiCarrierCore Eff krate tyCarriers constVals layouts cd? (mkCrateAdtCarrierMap krate aliasFuel) 64))) →
+        List (CrateRecCarrier (ts.map (evalHiCarrierCore Eff krate tyCarriers constVals layouts cd? (mkCrateAdtCarrierMapWithExt krate aliasFuel extAdtMap) 64))) →
         Option (rightProdType ((rawTys.map (SymTy.substGenerics rs ts trs)).map
-          (evalHiCarrierCore Eff krate tyCarriers constVals layouts cd? (mkCrateAdtCarrierMap krate aliasFuel) 64)))
+          (evalHiCarrierCore Eff krate tyCarriers constVals layouts cd? (mkCrateAdtCarrierMapWithExt krate aliasFuel extAdtMap) 64)))
     | _, [], [] => some ()
-    | packFuel, [r], [x] => gtRecUnpackVal? krate aliasFuel tyCarriers constVals layouts cd? recId rs ts cs trs tdRec htdRec hnopRec hrecRec hcsRec packFuel r x
+    | packFuel, [r], [x] => gtRecUnpackVal? krate aliasFuel extAdtMap tyCarriers constVals layouts cd? recId rs ts cs trs tdRec htdRec hnopRec hrecRec hcsRec packFuel r x
     | packFuel, r₁ :: r₂ :: rest, x₁ :: x₂ :: xs =>
-      match gtRecUnpackVal? krate aliasFuel tyCarriers constVals layouts cd? recId rs ts cs trs tdRec htdRec hnopRec hrecRec hcsRec packFuel r₁ x₁,
-            gtRecUnpackTuple? krate aliasFuel tyCarriers constVals layouts cd? recId rs ts cs trs tdRec htdRec hnopRec hrecRec hcsRec packFuel (r₂ :: rest) (x₂ :: xs) with
+      match gtRecUnpackVal? krate aliasFuel extAdtMap tyCarriers constVals layouts cd? recId rs ts cs trs tdRec htdRec hnopRec hrecRec hcsRec packFuel r₁ x₁,
+            gtRecUnpackTuple? krate aliasFuel extAdtMap tyCarriers constVals layouts cd? recId rs ts cs trs tdRec htdRec hnopRec hrecRec hcsRec packFuel (r₂ :: rest) (x₂ :: xs) with
       | some a₁, some tl => some (a₁, tl)
       | _, _ => none
     | _, _, _ => none
@@ -1426,65 +1486,65 @@ private theorem cast_cast_eq_rfl {α β : Type _} (h1 : α = β) (h2 : β = α) 
     cast h2 (cast h1 x) = x := by subst h1; rfl
 
 mutual
-  private theorem gtRecUnpackVal?_pack {Eff : Effect.{0}} (krate : Crate) (aliasFuel : Nat)
+  private theorem gtRecUnpackVal?_pack {Eff : Effect.{0}} (krate : Crate) (aliasFuel : Nat) (extAdtMap : AdtCarrierMap)
       {numTypes numConsts : Nat} (tyCarriers : Fin numTypes → Type) (constVals : Fin numConsts → Int)
       (layouts : Fin numTypes → RustLayout)
       (cd? : TraitClauseId → Option (TraitClauseDict Eff krate tyCarriers constVals layouts))
       (recId : TypeDeclId) (rs : List RegionVar) (ts : List SymTy) (cs : List Int) (trs : List SymTraitRef)
       (tdRec : TypeDecl) (htdRec : (krate.typeDecls[recId]?).join = some tdRec)
-      (hnopRec : isCrateOpaqueOrBuiltinAdt krate tdRec = false)
+      (hnopRec : isCrateOpaqueWithExt krate extAdtMap recId tdRec (ts.map (evalHiCarrierCore Eff krate tyCarriers constVals layouts cd? (mkCrateAdtCarrierMapWithExt krate aliasFuel extAdtMap) 64)) cs = false)
       (hrecRec : isAdtRecursive krate recId = true)
       (hcsRec : cs.length = tdRec.generics.numConsts) :
       ∀ (packFuel : Nat) (rawTy : SymTy)
-        (a : evalHiCarrierCore Eff krate tyCarriers constVals layouts cd? (mkCrateAdtCarrierMap krate aliasFuel) 64
+        (a : evalHiCarrierCore Eff krate tyCarriers constVals layouts cd? (mkCrateAdtCarrierMapWithExt krate aliasFuel extAdtMap) 64
           (rawTy.substGenerics rs ts trs))
-        (rv : CrateRecCarrier (ts.map (evalHiCarrierCore Eff krate tyCarriers constVals layouts cd? (mkCrateAdtCarrierMap krate aliasFuel) 64))),
-        gtRecPackVal? krate aliasFuel tyCarriers constVals layouts cd? recId rs ts cs trs tdRec htdRec hnopRec hrecRec hcsRec packFuel rawTy a = some rv →
-        gtRecUnpackVal? krate aliasFuel tyCarriers constVals layouts cd? recId rs ts cs trs tdRec htdRec hnopRec hrecRec hcsRec packFuel rawTy rv = some a
+        (rv : CrateRecCarrier (ts.map (evalHiCarrierCore Eff krate tyCarriers constVals layouts cd? (mkCrateAdtCarrierMapWithExt krate aliasFuel extAdtMap) 64))),
+        gtRecPackVal? krate aliasFuel extAdtMap tyCarriers constVals layouts cd? recId rs ts cs trs tdRec htdRec hnopRec hrecRec hcsRec packFuel rawTy a = some rv →
+        gtRecUnpackVal? krate aliasFuel extAdtMap tyCarriers constVals layouts cd? recId rs ts cs trs tdRec htdRec hnopRec hrecRec hcsRec packFuel rawTy rv = some a
     | _, .scalar (.Integer (.Unsigned _)), a, rv, h | _, .scalar (.Integer (.Signed _)), a, rv, h
     | _, .scalar .Bool, a, rv, h | _, .scalar .Char, a, rv, h | _, .scalar (.Float _), a, rv, h
     | _, .rawPtr _ _, a, rv, h => by
       rw [gtRecPackVal?.eq_def] at h; simp only [Option.some.injEq] at h; subst h; rw [gtRecUnpackVal?.eq_def]; simp
     | _, .fnDef fid fargs, a, rv, h => by
       rw [gtRecPackVal?.eq_def] at h; simp only [Option.some.injEq] at h; subst h
-      have hunit : evalHiCarrierCore Eff krate tyCarriers constVals layouts cd? (mkCrateAdtCarrierMap krate aliasFuel) 64
+      have hunit : evalHiCarrierCore Eff krate tyCarriers constVals layouts cd? (mkCrateAdtCarrierMapWithExt krate aliasFuel extAdtMap) 64
           ((SymTy.fnDef fid fargs).substGenerics rs ts trs) = Unit := by
         simp only [SymTy.substGenerics]; rw [evalHiCarrierCore.eq_def]
       rw [gtRecUnpackVal?.eq_def]; simp only [Option.some.injEq]
       rw [← cast_cast_eq_rfl hunit hunit.symm a]
     | _, .never, a, _, _ => by
-      have hempty : evalHiCarrierCore Eff krate tyCarriers constVals layouts cd? (mkCrateAdtCarrierMap krate aliasFuel) 64
+      have hempty : evalHiCarrierCore Eff krate tyCarriers constVals layouts cd? (mkCrateAdtCarrierMapWithExt krate aliasFuel extAdtMap) 64
           ((SymTy.never).substGenerics rs ts trs) = Empty := by
         simp only [SymTy.substGenerics]; rw [evalHiCarrierCore.eq_def]
       exact Empty.elim (cast hempty a)
     | packFuel, .box inner, a, rv, h => by
       rw [gtRecPackVal?.eq_def] at h; dsimp only at h
-      have ih := gtRecUnpackVal?_pack krate aliasFuel tyCarriers constVals layouts cd? recId rs ts cs trs tdRec htdRec hnopRec hrecRec hcsRec packFuel inner _ rv h
+      have ih := gtRecUnpackVal?_pack krate aliasFuel extAdtMap tyCarriers constVals layouts cd? recId rs ts cs trs tdRec htdRec hnopRec hrecRec hcsRec packFuel inner _ rv h
       rw [gtRecUnpackVal?.eq_def]; simp only [ih, Option.map_some, Option.some.injEq]; exact cast_cast_eq_rfl _ _ a
     | packFuel, .ref _ inner _, a, rv, h => by
       rw [gtRecPackVal?.eq_def] at h; dsimp only at h
-      have ih := gtRecUnpackVal?_pack krate aliasFuel tyCarriers constVals layouts cd? recId rs ts cs trs tdRec htdRec hnopRec hrecRec hcsRec packFuel inner _ rv h
+      have ih := gtRecUnpackVal?_pack krate aliasFuel extAdtMap tyCarriers constVals layouts cd? recId rs ts cs trs tdRec htdRec hnopRec hrecRec hcsRec packFuel inner _ rv h
       rw [gtRecUnpackVal?.eq_def]; simp only [ih, Option.map_some, Option.some.injEq]; exact cast_cast_eq_rfl _ _ a
     | packFuel, .pattern inner _, a, rv, h => by
       rw [gtRecPackVal?.eq_def] at h; dsimp only at h
-      have ih := gtRecUnpackVal?_pack krate aliasFuel tyCarriers constVals layouts cd? recId rs ts cs trs tdRec htdRec hnopRec hrecRec hcsRec packFuel inner _ rv h
+      have ih := gtRecUnpackVal?_pack krate aliasFuel extAdtMap tyCarriers constVals layouts cd? recId rs ts cs trs tdRec htdRec hnopRec hrecRec hcsRec packFuel inner _ rv h
       rw [gtRecUnpackVal?.eq_def]; simp only [ih, Option.map_some, Option.some.injEq]; exact cast_cast_eq_rfl _ _ a
     | packFuel, .array elem _, a, rv, h => by
       rw [gtRecPackVal?.eq_def] at h; dsimp only at h; rw [Option.map_eq_some_iff] at h
       rcases h with ⟨xs, hxs, rfl⟩
       have hrt := gtListMapMOpt_roundtrip (fun x y hxy =>
-        gtRecUnpackVal?_pack krate aliasFuel tyCarriers constVals layouts cd? recId rs ts cs trs tdRec htdRec hnopRec hrecRec hcsRec packFuel elem x y hxy) hxs
+        gtRecUnpackVal?_pack krate aliasFuel extAdtMap tyCarriers constVals layouts cd? recId rs ts cs trs tdRec htdRec hnopRec hrecRec hcsRec packFuel elem x y hxy) hxs
       rw [gtRecUnpackVal?.eq_def]; simp only [hrt, Option.map_some, Option.some.injEq]; exact cast_cast_eq_rfl _ _ a
     | packFuel, .slice elem, a, rv, h => by
       rw [gtRecPackVal?.eq_def] at h; dsimp only at h; rw [Option.map_eq_some_iff] at h
       rcases h with ⟨xs, hxs, rfl⟩
       have hrt := gtListMapMOpt_roundtrip (fun x y hxy =>
-        gtRecUnpackVal?_pack krate aliasFuel tyCarriers constVals layouts cd? recId rs ts cs trs tdRec htdRec hnopRec hrecRec hcsRec packFuel elem x y hxy) hxs
+        gtRecUnpackVal?_pack krate aliasFuel extAdtMap tyCarriers constVals layouts cd? recId rs ts cs trs tdRec htdRec hnopRec hrecRec hcsRec packFuel elem x y hxy) hxs
       rw [gtRecUnpackVal?.eq_def]; simp only [hrt, Option.map_some, Option.some.injEq]; exact cast_cast_eq_rfl _ _ a
     | packFuel, .tuple elems, a, rv, h => by
       rw [gtRecPackVal?.eq_def] at h; dsimp only at h; rw [Option.map_eq_some_iff] at h
       rcases h with ⟨fs, hfs, rfl⟩
-      have hrt := gtRecUnpackTuple?_pack krate aliasFuel tyCarriers constVals layouts cd? recId rs ts cs trs tdRec htdRec hnopRec hrecRec hcsRec packFuel elems _ fs hfs
+      have hrt := gtRecUnpackTuple?_pack krate aliasFuel extAdtMap tyCarriers constVals layouts cd? recId rs ts cs trs tdRec htdRec hnopRec hrecRec hcsRec packFuel elems _ fs hfs
       rw [gtRecUnpackVal?.eq_def]; simp only [hrt, Option.map_some, Option.some.injEq]; exact cast_cast_eq_rfl _ _ a
     | _, .typeVar vid, a, rv, h => by
       rw [gtRecPackVal?.eq_def] at h; dsimp only at h
@@ -1523,7 +1583,7 @@ mutual
             dsimp only at h; rw [Option.map_eq_some_iff] at h
             rcases h with ⟨xs, hxs, rfl⟩
             have hrt := gtListMapMOpt_roundtrip (fun x y hxy =>
-              gtRecUnpackVal?_pack krate aliasFuel tyCarriers constVals layouts cd? recId rs ts cs trs tdRec htdRec hnopRec hrecRec hcsRec packFuel elem x y hxy) hxs
+              gtRecUnpackVal?_pack krate aliasFuel extAdtMap tyCarriers constVals layouts cd? recId rs ts cs trs tdRec htdRec hnopRec hrecRec hcsRec packFuel elem x y hxy) hxs
             simp only [hrt, Option.map_some, Option.some.injEq]; exact cast_cast_eq_rfl _ _ a
         · rw [dite_eq_right hvec] at h ⊢
           by_cases harc : isArcTypeDecl krate td' = true
@@ -1534,7 +1594,7 @@ mutual
               have : sizeOf elem < sizeOf (SymTy.adt id' rs' (elem :: rest) cs' trs') :=
                 SymTy.mem_adt_types_sizeOf_lt (id := id') (rs := rs') (cs := cs') (trs := trs') List.mem_cons_self
               dsimp only at h
-              have ih := gtRecUnpackVal?_pack krate aliasFuel tyCarriers constVals layouts cd? recId rs ts cs trs tdRec htdRec hnopRec hrecRec hcsRec packFuel elem _ rv h
+              have ih := gtRecUnpackVal?_pack krate aliasFuel extAdtMap tyCarriers constVals layouts cd? recId rs ts cs trs tdRec htdRec hnopRec hrecRec hcsRec packFuel elem _ rv h
               simp only [ih, Option.map_some, Option.some.injEq]; exact cast_cast_eq_rfl _ _ a
           · rw [dite_eq_right harc] at h ⊢
             by_cases hcell : isCellTypeDecl krate td' = true
@@ -1566,7 +1626,7 @@ mutual
                     rename_i hok'
                     rw [Option.map_eq_some_iff] at h
                     rcases h with ⟨fs, hfs, rfl⟩
-                    have ih := gtRecUnpackTuple?_pack krate aliasFuel tyCarriers constVals layouts cd? recId rs ts cs trs tdRec htdRec hnopRec hrecRec hcsRec packFuel' (rawTys'.map (SymTy.substGenerics rs' ts' trs')) _ fs hfs
+                    have ih := gtRecUnpackTuple?_pack krate aliasFuel extAdtMap tyCarriers constVals layouts cd? recId rs ts cs trs tdRec htdRec hnopRec hrecRec hcsRec packFuel' (rawTys'.map (SymTy.substGenerics rs' ts' trs')) _ fs hfs
                     simp only [dite_eq_left hok', ih, Option.map_some, Option.some.injEq]
                     exact cast_cast_eq_rfl _ _ a
                   · rename_i variants' hkd'
@@ -1577,16 +1637,16 @@ mutual
                     split at h <;> try contradiction
                     rename_i hok'
                     simp only [dite_eq_left hlen', dite_eq_left hok']
-                    rcases hca : cast (gt_nonrec_enum_carrier_subst_eq krate aliasFuel tyCarriers constVals layouts cd?
+                    rcases hca : cast (gt_nonrec_enum_carrier_subst_eq krate aliasFuel extAdtMap tyCarriers constVals layouts cd?
                       (rs' := rs') (trs' := trs') (rs := rs) (ts := ts) (trs := trs)
                       htd hnop' hnrec' hkd' hcs' hvraw' hok').symm a with ⟨⟨vid, hltM⟩, v_raw⟩
                     rw [hca] at h; dsimp only at h
                     rw [Option.map_eq_some_iff] at h
                     rcases h with ⟨fs, hfs, rfl⟩
                     have hlt' : vid < variants'.length := by simp [hlen'] at hltM; exact hltM
-                    have ih := gtRecUnpackTuple?_pack krate aliasFuel tyCarriers constVals layouts cd? recId rs ts cs trs tdRec htdRec hnopRec hrecRec hcsRec packFuel' ((vRawTys'[vid]'(hlen' ▸ hlt')).map (SymTy.substGenerics rs' ts' trs')) _ fs hfs
+                    have ih := gtRecUnpackTuple?_pack krate aliasFuel extAdtMap tyCarriers constVals layouts cd? recId rs ts cs trs tdRec htdRec hnopRec hrecRec hcsRec packFuel' ((vRawTys'[vid]'(hlen' ▸ hlt')).map (SymTy.substGenerics rs' ts' trs')) _ fs hfs
                     simp only [dite_eq_left hlt', beq_self_eq_true, ↓reduceIte, ih, Option.map_some, Option.some.injEq]
-                    have hEq := gt_nonrec_enum_carrier_subst_eq krate aliasFuel tyCarriers constVals layouts cd?
+                    have hEq := gt_nonrec_enum_carrier_subst_eq krate aliasFuel extAdtMap tyCarriers constVals layouts cd?
                       (rs' := rs') (trs' := trs') (rs := rs) (ts := ts) (trs := trs)
                       htd hnop' hnrec' hkd' hcs' hvraw' hok'
                     rw [cast_cast_eq_rfl _ _ v_raw]
@@ -1603,21 +1663,21 @@ mutual
       | (apply Prod.Lex.left; omega)
       | (apply Prod.Lex.right; decreasing_tactic))
 
-  private theorem gtRecUnpackTuple?_pack {Eff : Effect.{0}} (krate : Crate) (aliasFuel : Nat)
+  private theorem gtRecUnpackTuple?_pack {Eff : Effect.{0}} (krate : Crate) (aliasFuel : Nat) (extAdtMap : AdtCarrierMap)
       {numTypes numConsts : Nat} (tyCarriers : Fin numTypes → Type) (constVals : Fin numConsts → Int)
       (layouts : Fin numTypes → RustLayout)
       (cd? : TraitClauseId → Option (TraitClauseDict Eff krate tyCarriers constVals layouts))
       (recId : TypeDeclId) (rs : List RegionVar) (ts : List SymTy) (cs : List Int) (trs : List SymTraitRef)
       (tdRec : TypeDecl) (htdRec : (krate.typeDecls[recId]?).join = some tdRec)
-      (hnopRec : isCrateOpaqueOrBuiltinAdt krate tdRec = false)
+      (hnopRec : isCrateOpaqueWithExt krate extAdtMap recId tdRec (ts.map (evalHiCarrierCore Eff krate tyCarriers constVals layouts cd? (mkCrateAdtCarrierMapWithExt krate aliasFuel extAdtMap) 64)) cs = false)
       (hrecRec : isAdtRecursive krate recId = true)
       (hcsRec : cs.length = tdRec.generics.numConsts) :
       ∀ (packFuel : Nat) (rawTys : List SymTy)
         (tup : rightProdType ((rawTys.map (SymTy.substGenerics rs ts trs)).map
-          (evalHiCarrierCore Eff krate tyCarriers constVals layouts cd? (mkCrateAdtCarrierMap krate aliasFuel) 64)))
-        (fs : List (CrateRecCarrier (ts.map (evalHiCarrierCore Eff krate tyCarriers constVals layouts cd? (mkCrateAdtCarrierMap krate aliasFuel) 64)))),
-        gtRecPackTuple? krate aliasFuel tyCarriers constVals layouts cd? recId rs ts cs trs tdRec htdRec hnopRec hrecRec hcsRec packFuel rawTys tup = some fs →
-        gtRecUnpackTuple? krate aliasFuel tyCarriers constVals layouts cd? recId rs ts cs trs tdRec htdRec hnopRec hrecRec hcsRec packFuel rawTys fs = some tup
+          (evalHiCarrierCore Eff krate tyCarriers constVals layouts cd? (mkCrateAdtCarrierMapWithExt krate aliasFuel extAdtMap) 64)))
+        (fs : List (CrateRecCarrier (ts.map (evalHiCarrierCore Eff krate tyCarriers constVals layouts cd? (mkCrateAdtCarrierMapWithExt krate aliasFuel extAdtMap) 64)))),
+        gtRecPackTuple? krate aliasFuel extAdtMap tyCarriers constVals layouts cd? recId rs ts cs trs tdRec htdRec hnopRec hrecRec hcsRec packFuel rawTys tup = some fs →
+        gtRecUnpackTuple? krate aliasFuel extAdtMap tyCarriers constVals layouts cd? recId rs ts cs trs tdRec htdRec hnopRec hrecRec hcsRec packFuel rawTys fs = some tup
     | _, [], (), fs, h => by
       rw [gtRecPackTuple?.eq_def] at h; simp only [Option.some.injEq] at h; subst h
       rw [gtRecUnpackTuple?.eq_def]
@@ -1625,19 +1685,19 @@ mutual
       rw [gtRecPackTuple?.eq_def] at h; dsimp only at h; rw [Option.map_eq_some_iff] at h
       rcases h with ⟨x, hx, rfl⟩
       rw [gtRecUnpackTuple?.eq_def]
-      exact gtRecUnpackVal?_pack krate aliasFuel tyCarriers constVals layouts cd? recId rs ts cs trs tdRec htdRec hnopRec hrecRec hcsRec packFuel r a x hx
+      exact gtRecUnpackVal?_pack krate aliasFuel extAdtMap tyCarriers constVals layouts cd? recId rs ts cs trs tdRec htdRec hnopRec hrecRec hcsRec packFuel r a x hx
     | packFuel, r₁ :: r₂ :: rest, (a₁, tl), fs, h => by
       rw [gtRecPackTuple?.eq_def] at h; dsimp only at h
-      cases hx₁ : gtRecPackVal? krate aliasFuel tyCarriers constVals layouts cd? recId rs ts cs trs tdRec htdRec hnopRec hrecRec hcsRec packFuel r₁ a₁ with
+      cases hx₁ : gtRecPackVal? krate aliasFuel extAdtMap tyCarriers constVals layouts cd? recId rs ts cs trs tdRec htdRec hnopRec hrecRec hcsRec packFuel r₁ a₁ with
       | none => rw [hx₁] at h; cases h
       | some x₁ =>
         rw [hx₁] at h
-        cases hxs : gtRecPackTuple? krate aliasFuel tyCarriers constVals layouts cd? recId rs ts cs trs tdRec htdRec hnopRec hrecRec hcsRec packFuel (r₂ :: rest) tl with
+        cases hxs : gtRecPackTuple? krate aliasFuel extAdtMap tyCarriers constVals layouts cd? recId rs ts cs trs tdRec htdRec hnopRec hrecRec hcsRec packFuel (r₂ :: rest) tl with
         | none => rw [hxs] at h; cases h
         | some xs =>
           rw [hxs] at h; simp only [Option.some.injEq] at h; subst h
-          have h1 := gtRecUnpackVal?_pack krate aliasFuel tyCarriers constVals layouts cd? recId rs ts cs trs tdRec htdRec hnopRec hrecRec hcsRec packFuel r₁ a₁ x₁ hx₁
-          have h2 := gtRecUnpackTuple?_pack krate aliasFuel tyCarriers constVals layouts cd? recId rs ts cs trs tdRec htdRec hnopRec hrecRec hcsRec packFuel (r₂ :: rest) tl xs hxs
+          have h1 := gtRecUnpackVal?_pack krate aliasFuel extAdtMap tyCarriers constVals layouts cd? recId rs ts cs trs tdRec htdRec hnopRec hrecRec hcsRec packFuel r₁ a₁ x₁ hx₁
+          have h2 := gtRecUnpackTuple?_pack krate aliasFuel extAdtMap tyCarriers constVals layouts cd? recId rs ts cs trs tdRec htdRec hnopRec hrecRec hcsRec packFuel (r₂ :: rest) tl xs hxs
           cases xs with
           | nil =>
             cases rest with
@@ -1655,21 +1715,21 @@ mutual
 end
 
 mutual
-  private theorem gtRecPackVal?_unpack {Eff : Effect.{0}} (krate : Crate) (aliasFuel : Nat)
+  private theorem gtRecPackVal?_unpack {Eff : Effect.{0}} (krate : Crate) (aliasFuel : Nat) (extAdtMap : AdtCarrierMap)
       {numTypes numConsts : Nat} (tyCarriers : Fin numTypes → Type) (constVals : Fin numConsts → Int)
       (layouts : Fin numTypes → RustLayout)
       (cd? : TraitClauseId → Option (TraitClauseDict Eff krate tyCarriers constVals layouts))
       (recId : TypeDeclId) (rs : List RegionVar) (ts : List SymTy) (cs : List Int) (trs : List SymTraitRef)
       (tdRec : TypeDecl) (htdRec : (krate.typeDecls[recId]?).join = some tdRec)
-      (hnopRec : isCrateOpaqueOrBuiltinAdt krate tdRec = false)
+      (hnopRec : isCrateOpaqueWithExt krate extAdtMap recId tdRec (ts.map (evalHiCarrierCore Eff krate tyCarriers constVals layouts cd? (mkCrateAdtCarrierMapWithExt krate aliasFuel extAdtMap) 64)) cs = false)
       (hrecRec : isAdtRecursive krate recId = true)
       (hcsRec : cs.length = tdRec.generics.numConsts) :
       ∀ (packFuel : Nat) (rawTy : SymTy)
-        (rv : CrateRecCarrier (ts.map (evalHiCarrierCore Eff krate tyCarriers constVals layouts cd? (mkCrateAdtCarrierMap krate aliasFuel) 64)))
-        (a : evalHiCarrierCore Eff krate tyCarriers constVals layouts cd? (mkCrateAdtCarrierMap krate aliasFuel) 64
+        (rv : CrateRecCarrier (ts.map (evalHiCarrierCore Eff krate tyCarriers constVals layouts cd? (mkCrateAdtCarrierMapWithExt krate aliasFuel extAdtMap) 64)))
+        (a : evalHiCarrierCore Eff krate tyCarriers constVals layouts cd? (mkCrateAdtCarrierMapWithExt krate aliasFuel extAdtMap) 64
           (rawTy.substGenerics rs ts trs)),
-        gtRecUnpackVal? krate aliasFuel tyCarriers constVals layouts cd? recId rs ts cs trs tdRec htdRec hnopRec hrecRec hcsRec packFuel rawTy rv = some a →
-        gtRecPackVal? krate aliasFuel tyCarriers constVals layouts cd? recId rs ts cs trs tdRec htdRec hnopRec hrecRec hcsRec packFuel rawTy a = some rv
+        gtRecUnpackVal? krate aliasFuel extAdtMap tyCarriers constVals layouts cd? recId rs ts cs trs tdRec htdRec hnopRec hrecRec hcsRec packFuel rawTy rv = some a →
+        gtRecPackVal? krate aliasFuel extAdtMap tyCarriers constVals layouts cd? recId rs ts cs trs tdRec htdRec hnopRec hrecRec hcsRec packFuel rawTy a = some rv
     | _, .scalar (.Integer (.Unsigned _)), rv, a, h => by
       cases rv <;> try (rw [gtRecUnpackVal?.eq_def] at h; cases h; done)
       rename_i uty' u; rw [gtRecUnpackVal?.eq_def] at h; dsimp only at h; split at h <;> try contradiction
@@ -1697,37 +1757,37 @@ mutual
     | packFuel, .box inner, rv, a, h => by
       rw [gtRecUnpackVal?.eq_def] at h; dsimp only at h; rw [Option.map_eq_some_iff] at h
       rcases h with ⟨a', ha', rfl⟩
-      have ih := gtRecPackVal?_unpack krate aliasFuel tyCarriers constVals layouts cd? recId rs ts cs trs tdRec htdRec hnopRec hrecRec hcsRec packFuel inner rv a' ha'
+      have ih := gtRecPackVal?_unpack krate aliasFuel extAdtMap tyCarriers constVals layouts cd? recId rs ts cs trs tdRec htdRec hnopRec hrecRec hcsRec packFuel inner rv a' ha'
       rw [gtRecPackVal?.eq_def]; simp only [cast_cast_eq_rfl, ih]
     | packFuel, .ref _ inner _, rv, a, h => by
       rw [gtRecUnpackVal?.eq_def] at h; dsimp only at h; rw [Option.map_eq_some_iff] at h
       rcases h with ⟨a', ha', rfl⟩
-      have ih := gtRecPackVal?_unpack krate aliasFuel tyCarriers constVals layouts cd? recId rs ts cs trs tdRec htdRec hnopRec hrecRec hcsRec packFuel inner rv a' ha'
+      have ih := gtRecPackVal?_unpack krate aliasFuel extAdtMap tyCarriers constVals layouts cd? recId rs ts cs trs tdRec htdRec hnopRec hrecRec hcsRec packFuel inner rv a' ha'
       rw [gtRecPackVal?.eq_def]; simp only [cast_cast_eq_rfl, ih]
     | packFuel, .pattern inner _, rv, a, h => by
       rw [gtRecUnpackVal?.eq_def] at h; dsimp only at h; rw [Option.map_eq_some_iff] at h
       rcases h with ⟨a', ha', rfl⟩
-      have ih := gtRecPackVal?_unpack krate aliasFuel tyCarriers constVals layouts cd? recId rs ts cs trs tdRec htdRec hnopRec hrecRec hcsRec packFuel inner rv a' ha'
+      have ih := gtRecPackVal?_unpack krate aliasFuel extAdtMap tyCarriers constVals layouts cd? recId rs ts cs trs tdRec htdRec hnopRec hrecRec hcsRec packFuel inner rv a' ha'
       rw [gtRecPackVal?.eq_def]; simp only [cast_cast_eq_rfl, ih]
     | packFuel, .array elem _, rv, a, h => by
       cases rv <;> try (rw [gtRecUnpackVal?.eq_def] at h; cases h; done)
       rename_i xs; rw [gtRecUnpackVal?.eq_def] at h; dsimp only at h; rw [Option.map_eq_some_iff] at h
       rcases h with ⟨as', has', rfl⟩
       have hrt := gtListMapMOpt_roundtrip (fun y x hyx =>
-        gtRecPackVal?_unpack krate aliasFuel tyCarriers constVals layouts cd? recId rs ts cs trs tdRec htdRec hnopRec hrecRec hcsRec packFuel elem y x hyx) has'
+        gtRecPackVal?_unpack krate aliasFuel extAdtMap tyCarriers constVals layouts cd? recId rs ts cs trs tdRec htdRec hnopRec hrecRec hcsRec packFuel elem y x hyx) has'
       rw [gtRecPackVal?.eq_def]; simp only [cast_cast_eq_rfl, hrt, Option.map_some]
     | packFuel, .slice elem, rv, a, h => by
       cases rv <;> try (rw [gtRecUnpackVal?.eq_def] at h; cases h; done)
       rename_i xs; rw [gtRecUnpackVal?.eq_def] at h; dsimp only at h; rw [Option.map_eq_some_iff] at h
       rcases h with ⟨as', has', rfl⟩
       have hrt := gtListMapMOpt_roundtrip (fun y x hyx =>
-        gtRecPackVal?_unpack krate aliasFuel tyCarriers constVals layouts cd? recId rs ts cs trs tdRec htdRec hnopRec hrecRec hcsRec packFuel elem y x hyx) has'
+        gtRecPackVal?_unpack krate aliasFuel extAdtMap tyCarriers constVals layouts cd? recId rs ts cs trs tdRec htdRec hnopRec hrecRec hcsRec packFuel elem y x hyx) has'
       rw [gtRecPackVal?.eq_def]; simp only [cast_cast_eq_rfl, hrt, Option.map_some]
     | packFuel, .tuple elems, rv, a, h => by
       cases rv <;> try (rw [gtRecUnpackVal?.eq_def] at h; cases h; done)
       rename_i fs; rw [gtRecUnpackVal?.eq_def] at h; dsimp only at h; rw [Option.map_eq_some_iff] at h
       rcases h with ⟨tup, htup, rfl⟩
-      have hrt := gtRecPackTuple?_unpack krate aliasFuel tyCarriers constVals layouts cd? recId rs ts cs trs tdRec htdRec hnopRec hrecRec hcsRec packFuel elems fs tup htup
+      have hrt := gtRecPackTuple?_unpack krate aliasFuel extAdtMap tyCarriers constVals layouts cd? recId rs ts cs trs tdRec htdRec hnopRec hrecRec hcsRec packFuel elems fs tup htup
       rw [gtRecPackVal?.eq_def]; simp only [cast_cast_eq_rfl, hrt, Option.map_some]
     | _, .typeVar vid, rv, a, h => by
       cases rv <;> try (rw [gtRecUnpackVal?.eq_def] at h; cases h; done)
@@ -1771,7 +1831,7 @@ mutual
             rename_i xs; dsimp only at h; rw [Option.map_eq_some_iff] at h
             rcases h with ⟨as', has', rfl⟩
             have hrt := gtListMapMOpt_roundtrip (fun y x hyx =>
-              gtRecPackVal?_unpack krate aliasFuel tyCarriers constVals layouts cd? recId rs ts cs trs tdRec htdRec hnopRec hrecRec hcsRec packFuel elem y x hyx) has'
+              gtRecPackVal?_unpack krate aliasFuel extAdtMap tyCarriers constVals layouts cd? recId rs ts cs trs tdRec htdRec hnopRec hrecRec hcsRec packFuel elem y x hyx) has'
             simp only [cast_cast_eq_rfl, hrt, Option.map_some]
         · rw [dite_eq_right hvec] at h ⊢
           by_cases harc : isArcTypeDecl krate td' = true
@@ -1783,7 +1843,7 @@ mutual
                 SymTy.mem_adt_types_sizeOf_lt (id := id') (rs := rs') (cs := cs') (trs := trs') List.mem_cons_self
               dsimp only at h; rw [Option.map_eq_some_iff] at h
               rcases h with ⟨a', ha', rfl⟩
-              have ih := gtRecPackVal?_unpack krate aliasFuel tyCarriers constVals layouts cd? recId rs ts cs trs tdRec htdRec hnopRec hrecRec hcsRec packFuel elem rv a' ha'
+              have ih := gtRecPackVal?_unpack krate aliasFuel extAdtMap tyCarriers constVals layouts cd? recId rs ts cs trs tdRec htdRec hnopRec hrecRec hcsRec packFuel elem rv a' ha'
               simp only [cast_cast_eq_rfl, ih]
           · rw [dite_eq_right harc] at h ⊢
             by_cases hcell : isCellTypeDecl krate td' = true
@@ -1822,7 +1882,7 @@ mutual
                     rename_i hok'
                     rw [Option.map_eq_some_iff] at h
                     rcases h with ⟨tup, htup, rfl⟩
-                    have ih := gtRecPackTuple?_unpack krate aliasFuel tyCarriers constVals layouts cd? recId rs ts cs trs tdRec htdRec hnopRec hrecRec hcsRec packFuel' (rawTys'.map (SymTy.substGenerics rs' ts' trs')) fs tup htup
+                    have ih := gtRecPackTuple?_unpack krate aliasFuel extAdtMap tyCarriers constVals layouts cd? recId rs ts cs trs tdRec htdRec hnopRec hrecRec hcsRec packFuel' (rawTys'.map (SymTy.substGenerics rs' ts' trs')) fs tup htup
                     simp only [dite_eq_left hok', cast_cast_eq_rfl, ih, Option.map_some]
                   · rename_i variants' hkd'
                     cases rv <;> try (cases h; done)
@@ -1840,9 +1900,9 @@ mutual
                     rename_i hdisc
                     rw [Option.map_eq_some_iff] at h
                     rcases h with ⟨tup, htup, ha_eq⟩
-                    have ih := gtRecPackTuple?_unpack krate aliasFuel tyCarriers constVals layouts cd? recId rs ts cs trs tdRec htdRec hnopRec hrecRec hcsRec packFuel' ((vRawTys'[vid]'(hlen' ▸ hlt')).map (SymTy.substGenerics rs' ts' trs')) fs tup htup
+                    have ih := gtRecPackTuple?_unpack krate aliasFuel extAdtMap tyCarriers constVals layouts cd? recId rs ts cs trs tdRec htdRec hnopRec hrecRec hcsRec packFuel' ((vRawTys'[vid]'(hlen' ▸ hlt')).map (SymTy.substGenerics rs' ts' trs')) fs tup htup
                     rw [dite_eq_left hlen', dite_eq_left hok']
-                    have hEq := gt_nonrec_enum_carrier_subst_eq krate aliasFuel tyCarriers constVals layouts cd?
+                    have hEq := gt_nonrec_enum_carrier_subst_eq krate aliasFuel extAdtMap tyCarriers constVals layouts cd?
                       (rs' := rs') (trs' := trs') (rs := rs) (ts := ts) (trs := trs)
                       htd hnop' hnrec' hkd' hcs' hvraw' hok'
                     have hca : cast hEq.symm a =
@@ -1861,21 +1921,21 @@ mutual
       | (apply Prod.Lex.left; omega)
       | (apply Prod.Lex.right; decreasing_tactic))
 
-  private theorem gtRecPackTuple?_unpack {Eff : Effect.{0}} (krate : Crate) (aliasFuel : Nat)
+  private theorem gtRecPackTuple?_unpack {Eff : Effect.{0}} (krate : Crate) (aliasFuel : Nat) (extAdtMap : AdtCarrierMap)
       {numTypes numConsts : Nat} (tyCarriers : Fin numTypes → Type) (constVals : Fin numConsts → Int)
       (layouts : Fin numTypes → RustLayout)
       (cd? : TraitClauseId → Option (TraitClauseDict Eff krate tyCarriers constVals layouts))
       (recId : TypeDeclId) (rs : List RegionVar) (ts : List SymTy) (cs : List Int) (trs : List SymTraitRef)
       (tdRec : TypeDecl) (htdRec : (krate.typeDecls[recId]?).join = some tdRec)
-      (hnopRec : isCrateOpaqueOrBuiltinAdt krate tdRec = false)
+      (hnopRec : isCrateOpaqueWithExt krate extAdtMap recId tdRec (ts.map (evalHiCarrierCore Eff krate tyCarriers constVals layouts cd? (mkCrateAdtCarrierMapWithExt krate aliasFuel extAdtMap) 64)) cs = false)
       (hrecRec : isAdtRecursive krate recId = true)
       (hcsRec : cs.length = tdRec.generics.numConsts) :
       ∀ (packFuel : Nat) (rawTys : List SymTy)
-        (fs : List (CrateRecCarrier (ts.map (evalHiCarrierCore Eff krate tyCarriers constVals layouts cd? (mkCrateAdtCarrierMap krate aliasFuel) 64))))
+        (fs : List (CrateRecCarrier (ts.map (evalHiCarrierCore Eff krate tyCarriers constVals layouts cd? (mkCrateAdtCarrierMapWithExt krate aliasFuel extAdtMap) 64))))
         (tup : rightProdType ((rawTys.map (SymTy.substGenerics rs ts trs)).map
-          (evalHiCarrierCore Eff krate tyCarriers constVals layouts cd? (mkCrateAdtCarrierMap krate aliasFuel) 64))),
-        gtRecUnpackTuple? krate aliasFuel tyCarriers constVals layouts cd? recId rs ts cs trs tdRec htdRec hnopRec hrecRec hcsRec packFuel rawTys fs = some tup →
-        gtRecPackTuple? krate aliasFuel tyCarriers constVals layouts cd? recId rs ts cs trs tdRec htdRec hnopRec hrecRec hcsRec packFuel rawTys tup = some fs
+          (evalHiCarrierCore Eff krate tyCarriers constVals layouts cd? (mkCrateAdtCarrierMapWithExt krate aliasFuel extAdtMap) 64))),
+        gtRecUnpackTuple? krate aliasFuel extAdtMap tyCarriers constVals layouts cd? recId rs ts cs trs tdRec htdRec hnopRec hrecRec hcsRec packFuel rawTys fs = some tup →
+        gtRecPackTuple? krate aliasFuel extAdtMap tyCarriers constVals layouts cd? recId rs ts cs trs tdRec htdRec hnopRec hrecRec hcsRec packFuel rawTys tup = some fs
     | _, [], fs, (), h => by cases fs <;> (rw [gtRecUnpackTuple?.eq_def] at h; try contradiction); rw [gtRecPackTuple?.eq_def]
     | packFuel, [r], fs, a, h => by
       cases fs with
@@ -1885,7 +1945,7 @@ mutual
         | cons _ _ => rw [gtRecUnpackTuple?.eq_def] at h; cases h
         | nil =>
           rw [gtRecUnpackTuple?.eq_def] at h; dsimp only at h
-          have ih := gtRecPackVal?_unpack krate aliasFuel tyCarriers constVals layouts cd? recId rs ts cs trs tdRec htdRec hnopRec hrecRec hcsRec packFuel r x a h
+          have ih := gtRecPackVal?_unpack krate aliasFuel extAdtMap tyCarriers constVals layouts cd? recId rs ts cs trs tdRec htdRec hnopRec hrecRec hcsRec packFuel r x a h
           rw [gtRecPackTuple?.eq_def]; simp [ih]
     | packFuel, r₁ :: r₂ :: rest, fs, (a₁, tl), h => by
       cases fs with
@@ -1895,23 +1955,23 @@ mutual
         | nil => rw [gtRecUnpackTuple?.eq_def] at h; cases h
         | cons x₂ xs' =>
           rw [gtRecUnpackTuple?.eq_def] at h; dsimp only at h
-          cases ha₁' : gtRecUnpackVal? krate aliasFuel tyCarriers constVals layouts cd? recId rs ts cs trs tdRec htdRec hnopRec hrecRec hcsRec packFuel r₁ x₁ with
+          cases ha₁' : gtRecUnpackVal? krate aliasFuel extAdtMap tyCarriers constVals layouts cd? recId rs ts cs trs tdRec htdRec hnopRec hrecRec hcsRec packFuel r₁ x₁ with
           | none => rw [ha₁'] at h; cases h
           | some a₁' =>
             rw [ha₁'] at h
-            cases htl' : gtRecUnpackTuple? krate aliasFuel tyCarriers constVals layouts cd? recId rs ts cs trs tdRec htdRec hnopRec hrecRec hcsRec packFuel (r₂ :: rest) (x₂ :: xs') with
+            cases htl' : gtRecUnpackTuple? krate aliasFuel extAdtMap tyCarriers constVals layouts cd? recId rs ts cs trs tdRec htdRec hnopRec hrecRec hcsRec packFuel (r₂ :: rest) (x₂ :: xs') with
             | none => rw [htl'] at h; cases h
             | some tl' =>
               rw [htl'] at h; simp only [Option.some.injEq] at h; cases h
-              have h1 := gtRecPackVal?_unpack krate aliasFuel tyCarriers constVals layouts cd? recId rs ts cs trs tdRec htdRec hnopRec hrecRec hcsRec packFuel r₁ x₁ a₁ ha₁'
-              have h2 := gtRecPackTuple?_unpack krate aliasFuel tyCarriers constVals layouts cd? recId rs ts cs trs tdRec htdRec hnopRec hrecRec hcsRec packFuel (r₂ :: rest) (x₂ :: xs') tl htl'
+              have h1 := gtRecPackVal?_unpack krate aliasFuel extAdtMap tyCarriers constVals layouts cd? recId rs ts cs trs tdRec htdRec hnopRec hrecRec hcsRec packFuel r₁ x₁ a₁ ha₁'
+              have h2 := gtRecPackTuple?_unpack krate aliasFuel extAdtMap tyCarriers constVals layouts cd? recId rs ts cs trs tdRec htdRec hnopRec hrecRec hcsRec packFuel (r₂ :: rest) (x₂ :: xs') tl htl'
               rw [gtRecPackTuple?.eq_def]; dsimp only; rw [h1, h2]
   termination_by packFuel rawTys _ _ => (packFuel, sizeOf rawTys)
   decreasing_by
     all_goals (simp_wf; apply Prod.Lex.right; try omega)
 end
 
-private theorem gt_enum_cast_roundtrip {Eff : Effect.{0}} {krate : Crate} {aliasFuel : Nat}
+private theorem gt_enum_cast_roundtrip {Eff : Effect.{0}} {krate : Crate} {aliasFuel : Nat} {extAdtMap : AdtCarrierMap}
     {numTypes numConsts : Nat} {tyCarriers : Fin numTypes → Type}
     {constVals : Fin numConsts → Int} {layouts : Fin numTypes → RustLayout}
     {cd? : TraitClauseId → Option (TraitClauseDict Eff krate tyCarriers constVals layouts)}
@@ -1920,24 +1980,24 @@ private theorem gt_enum_cast_roundtrip {Eff : Effect.{0}} {krate : Crate} {alias
     (hlt : vid < variants.length) (hlen : vRawTys.length = variants.length)
     (hft : (vRawTys[vid]'(hlen ▸ hlt)).map (SymTy.substGenerics rs ts trs) = fieldTys)
     (hEq1 hEq2 : EnumCarrier (vRawTys.map fun rts => rightProdType ((rts.map (SymTy.substGenerics rs ts trs)).map
-        (evalHiCarrierCore Eff krate tyCarriers constVals layouts cd? (mkCrateAdtCarrierMap krate aliasFuel) 64))) =
-      evalHiCarrierCore Eff krate tyCarriers constVals layouts cd? (mkCrateAdtCarrierMap krate aliasFuel) 64
+        (evalHiCarrierCore Eff krate tyCarriers constVals layouts cd? (mkCrateAdtCarrierMapWithExt krate aliasFuel extAdtMap) 64))) =
+      evalHiCarrierCore Eff krate tyCarriers constVals layouts cd? (mkCrateAdtCarrierMapWithExt krate aliasFuel extAdtMap) 64
         (.adt id rs ts cs trs))
     (hIdx : (vRawTys.map fun rts => rightProdType ((rts.map (SymTy.substGenerics rs ts trs)).map
-        (evalHiCarrierCore Eff krate tyCarriers constVals layouts cd? (mkCrateAdtCarrierMap krate aliasFuel) 64)))[vid]'(by simp [hlt, hlen]) =
-      rightProdType (fieldTys.map (evalHiCarrierCore Eff krate tyCarriers constVals layouts cd? (mkCrateAdtCarrierMap krate aliasFuel) 64)))
-    (tup : rightProdType (fieldTys.map (evalHiCarrierCore Eff krate tyCarriers constVals layouts cd? (mkCrateAdtCarrierMap krate aliasFuel) 64))) :
+        (evalHiCarrierCore Eff krate tyCarriers constVals layouts cd? (mkCrateAdtCarrierMapWithExt krate aliasFuel extAdtMap) 64)))[vid]'(by simp [hlt, hlen]) =
+      rightProdType (fieldTys.map (evalHiCarrierCore Eff krate tyCarriers constVals layouts cd? (mkCrateAdtCarrierMapWithExt krate aliasFuel extAdtMap) 64)))
+    (tup : rightProdType (fieldTys.map (evalHiCarrierCore Eff krate tyCarriers constVals layouts cd? (mkCrateAdtCarrierMapWithExt krate aliasFuel extAdtMap) 64))) :
     (let ⟨⟨vid', hltM⟩, v_raw⟩ := cast hEq2.symm (cast hEq1 (⟨⟨vid, by simp [hlt, hlen]⟩, cast hIdx.symm tup⟩ : EnumCarrier _))
      have hlt' : vid' < variants.length := by simp [hlen] at hltM; exact hltM
      let vd := variants[vid']
      let rawTys := vRawTys[vid']'(hlen ▸ hlt')
      let fieldTys' := rawTys.map (SymTy.substGenerics rs ts trs)
      have hIdx' : (vRawTys.map fun rts => rightProdType ((rts.map (SymTy.substGenerics rs ts trs)).map
-         (evalHiCarrierCore Eff krate tyCarriers constVals layouts cd? (mkCrateAdtCarrierMap krate aliasFuel) 64)))[vid']'hltM =
-       rightProdType (fieldTys'.map (evalHiCarrierCore Eff krate tyCarriers constVals layouts cd? (mkCrateAdtCarrierMap krate aliasFuel) 64)) := by
+         (evalHiCarrierCore Eff krate tyCarriers constVals layouts cd? (mkCrateAdtCarrierMapWithExt krate aliasFuel extAdtMap) 64)))[vid']'hltM =
+       rightProdType (fieldTys'.map (evalHiCarrierCore Eff krate tyCarriers constVals layouts cd? (mkCrateAdtCarrierMapWithExt krate aliasFuel extAdtMap) 64)) := by
        simp [List.getElem_map, fieldTys', rawTys]
      (some (vid', vd.discriminant.value, ⟨fieldTys', cast hIdx' v_raw⟩) :
-       Option (VariantId × Int × (ft : List SymTy) × rightProdType (ft.map (evalHiCarrierCore Eff krate tyCarriers constVals layouts cd? (mkCrateAdtCarrierMap krate aliasFuel) 64))))) =
+       Option (VariantId × Int × (ft : List SymTy) × rightProdType (ft.map (evalHiCarrierCore Eff krate tyCarriers constVals layouts cd? (mkCrateAdtCarrierMapWithExt krate aliasFuel extAdtMap) 64))))) =
     some (vid, variants[vid].discriminant.value, ⟨fieldTys, tup⟩) := by
   have hca : cast hEq2.symm (cast hEq1 (⟨⟨vid, by simp [hlt, hlen]⟩, cast hIdx.symm tup⟩ : EnumCarrier _)) =
       (⟨⟨vid, by simp [hlt, hlen]⟩, cast hIdx.symm tup⟩ : EnumCarrier _) := cast_cast_eq_rfl _ _ _
@@ -1945,20 +2005,20 @@ private theorem gt_enum_cast_roundtrip {Eff : Effect.{0}} {krate : Crate} {alias
   simp only [Option.some.injEq, Prod.mk.injEq, true_and]
   subst hft; simp
 
-/-- Universal `AdtCodec` for `evalHiCarrier krate fd tyCarriers constVals dicts · (mkCrateAdtCarrierMap krate aliasFuel) 64`
+/-- Universal `AdtCodec` for `evalHiCarrier krate fd tyCarriers constVals dicts · (mkCrateAdtCarrierMapWithExt krate aliasFuel extAdtMap) 64`
     with **kernel-proved** `struct_roundtrip`, `struct_unpack_pack`, `variant_roundtrip`, and
     `variant_unpack_pack` for every non-recursive AND recursive user `Struct`/`Enum` in `krate`. -/
-private def mkCrateAdtCodecCore {Eff : Effect.{0}} (krate : Crate) (aliasFuel : Nat)
+private def mkCrateAdtCodecCore {Eff : Effect.{0}} (krate : Crate) (aliasFuel : Nat) (extAdtMap : AdtCarrierMap)
     {numTypes numConsts : Nat} (tyCarriers : Fin numTypes → Type)
     (constVals : Fin numConsts → Int) (layouts : Fin numTypes → RustLayout)
     (cd? : TraitClauseId → Option (TraitClauseDict Eff krate tyCarriers constVals layouts)) :
-    AdtCodec (evalHiCarrierCore Eff krate tyCarriers constVals layouts cd? (mkCrateAdtCarrierMap krate aliasFuel) 64) :=
-  let adtMap := mkCrateAdtCarrierMap krate aliasFuel
+    AdtCodec (evalHiCarrierCore Eff krate tyCarriers constVals layouts cd? (mkCrateAdtCarrierMapWithExt krate aliasFuel extAdtMap) 64) :=
+  let adtMap := mkCrateAdtCarrierMapWithExt krate aliasFuel extAdtMap
   { packStruct? := fun id rs ts cs trs fieldTys tup =>
       match htd : (krate.typeDecls[id]?).join with
       | none => none
       | some td =>
-        if hnop : isCrateOpaqueOrBuiltinAdt krate td = false then
+        if hnop : isCrateOpaqueWithExt krate extAdtMap id td (ts.map (evalHiCarrierCore Eff krate tyCarriers constVals layouts cd? adtMap 64)) cs = false then
           if hcs : cs.length = td.generics.numConsts then
             match hkd : td.kind with
             | .Struct fields =>
@@ -1967,13 +2027,13 @@ private def mkCrateAdtCodecCore {Eff : Effect.{0}} (krate : Crate) (aliasFuel : 
               | some rawTys =>
                 if hft : rawTys.map (SymTy.substGenerics rs ts trs) = fieldTys then
                   if hrec : isAdtRecursive krate id = true then
-                    match gtRecPackTuple? krate aliasFuel tyCarriers constVals layouts cd? id rs ts cs trs td htd hnop hrec hcs 32 rawTys (cast (by rw [hft]) tup) with
+                    match gtRecPackTuple? krate aliasFuel extAdtMap tyCarriers constVals layouts cd? id rs ts cs trs td htd hnop hrec hcs 32 rawTys (cast (by rw [hft]) tup) with
                     | none => none
                     | some fs =>
-                      some (cast (gt_rec_carrier_eq krate aliasFuel tyCarriers constVals layouts cd? htd hnop hrec hcs) (.structVal fs))
+                      some (cast (gt_rec_carrier_eq krate aliasFuel extAdtMap tyCarriers constVals layouts cd? htd hnop hrec hcs) (.structVal fs))
                   else
                     if hok : rawTys.all (adtFuelOk krate aliasFuel 32 ·) = true ∧ rawTys.all (symTyAllTypeVarsLt ts.length ·) = true then
-                      have hEq := gt_struct_carrier_eq krate aliasFuel tyCarriers constVals layouts cd? (rs := rs) (ts := ts) (trs := trs)
+                      have hEq := gt_struct_carrier_eq krate aliasFuel extAdtMap tyCarriers constVals layouts cd? (rs := rs) (ts := ts) (trs := trs)
                         htd hnop (Bool.eq_false_iff.mpr hrec) hkd hcs hraw (List.all_eq_true.mp hok.1) (List.all_eq_true.mp hok.2)
                       some (cast (by rw [← hft]; exact hEq) tup)
                     else none
@@ -1985,7 +2045,7 @@ private def mkCrateAdtCodecCore {Eff : Effect.{0}} (krate : Crate) (aliasFuel : 
       match htd : (krate.typeDecls[id]?).join with
       | none => none
       | some td =>
-        if hnop : isCrateOpaqueOrBuiltinAdt krate td = false then
+        if hnop : isCrateOpaqueWithExt krate extAdtMap id td (ts.map (evalHiCarrierCore Eff krate tyCarriers constVals layouts cd? adtMap 64)) cs = false then
           if hcs : cs.length = td.generics.numConsts then
             match hkd : td.kind with
             | .Struct fields =>
@@ -1994,14 +2054,14 @@ private def mkCrateAdtCodecCore {Eff : Effect.{0}} (krate : Crate) (aliasFuel : 
               | some rawTys =>
                 if hft : rawTys.map (SymTy.substGenerics rs ts trs) = fieldTys then
                   if hrec : isAdtRecursive krate id = true then
-                    match cast (gt_rec_carrier_eq krate aliasFuel tyCarriers constVals layouts cd? htd hnop hrec hcs).symm a with
+                    match cast (gt_rec_carrier_eq krate aliasFuel extAdtMap tyCarriers constVals layouts cd? htd hnop hrec hcs).symm a with
                     | .structVal fs =>
-                      (gtRecUnpackTuple? krate aliasFuel tyCarriers constVals layouts cd? id rs ts cs trs td htd hnop hrec hcs 32 rawTys fs).map
+                      (gtRecUnpackTuple? krate aliasFuel extAdtMap tyCarriers constVals layouts cd? id rs ts cs trs td htd hnop hrec hcs 32 rawTys fs).map
                         (cast (by rw [hft]))
                     | _ => none
                   else
                     if hok : rawTys.all (adtFuelOk krate aliasFuel 32 ·) = true ∧ rawTys.all (symTyAllTypeVarsLt ts.length ·) = true then
-                      have hEq := gt_struct_carrier_eq krate aliasFuel tyCarriers constVals layouts cd? (rs := rs) (ts := ts) (trs := trs)
+                      have hEq := gt_struct_carrier_eq krate aliasFuel extAdtMap tyCarriers constVals layouts cd? (rs := rs) (ts := ts) (trs := trs)
                         htd hnop (Bool.eq_false_iff.mpr hrec) hkd hcs hraw (List.all_eq_true.mp hok.1) (List.all_eq_true.mp hok.2)
                       some (cast (by rw [← hft]; exact hEq.symm) a)
                     else none
@@ -2013,7 +2073,7 @@ private def mkCrateAdtCodecCore {Eff : Effect.{0}} (krate : Crate) (aliasFuel : 
       match htd : (krate.typeDecls[id]?).join with
       | none => none
       | some td =>
-        if hnop : isCrateOpaqueOrBuiltinAdt krate td = false then
+        if hnop : isCrateOpaqueWithExt krate extAdtMap id td (ts.map (evalHiCarrierCore Eff krate tyCarriers constVals layouts cd? adtMap 64)) cs = false then
           if hcs : cs.length = td.generics.numConsts then
             match hkd : td.kind with
             | .Enum variants =>
@@ -2027,14 +2087,14 @@ private def mkCrateAdtCodecCore {Eff : Effect.{0}} (krate : Crate) (aliasFuel : 
                     let rawTys := vRawTys[vid]'(hlen ▸ hlt)
                     if hft : rawTys.map (SymTy.substGenerics rs ts trs) = fieldTys then
                       if hrec : isAdtRecursive krate id = true then
-                        match gtRecPackTuple? krate aliasFuel tyCarriers constVals layouts cd? id rs ts cs trs td htd hnop hrec hcs 32 rawTys (cast (by rw [hft]) tup) with
+                        match gtRecPackTuple? krate aliasFuel extAdtMap tyCarriers constVals layouts cd? id rs ts cs trs td htd hnop hrec hcs 32 rawTys (cast (by rw [hft]) tup) with
                         | none => none
                         | some fs =>
-                          some (cast (gt_rec_carrier_eq krate aliasFuel tyCarriers constVals layouts cd? htd hnop hrec hcs) (.enumVal vid vd.discriminant.value fs))
+                          some (cast (gt_rec_carrier_eq krate aliasFuel extAdtMap tyCarriers constVals layouts cd? htd hnop hrec hcs) (.enumVal vid vd.discriminant.value fs))
                       else
                         if hok : vRawTys.all (·.all (adtFuelOk krate aliasFuel 32 ·)) = true ∧
                             vRawTys.all (·.all (symTyAllTypeVarsLt ts.length ·)) = true then
-                          have hEq := gt_enum_carrier_eq krate aliasFuel tyCarriers constVals layouts cd? (rs := rs) (ts := ts) (trs := trs)
+                          have hEq := gt_enum_carrier_eq krate aliasFuel extAdtMap tyCarriers constVals layouts cd? (rs := rs) (ts := ts) (trs := trs)
                             htd hnop (Bool.eq_false_iff.mpr hrec) hkd hcs hvraw
                             (fun rts hr1 r hr2 => List.all_eq_true.mp (List.all_eq_true.mp hok.1 rts hr1) r hr2)
                             (fun rts hr1 r hr2 => List.all_eq_true.mp (List.all_eq_true.mp hok.2 rts hr1) r hr2)
@@ -2054,7 +2114,7 @@ private def mkCrateAdtCodecCore {Eff : Effect.{0}} (krate : Crate) (aliasFuel : 
       match htd : (krate.typeDecls[id]?).join with
       | none => none
       | some td =>
-        if hnop : isCrateOpaqueOrBuiltinAdt krate td = false then
+        if hnop : isCrateOpaqueWithExt krate extAdtMap id td (ts.map (evalHiCarrierCore Eff krate tyCarriers constVals layouts cd? adtMap 64)) cs = false then
           if hcs : cs.length = td.generics.numConsts then
             match hkd : td.kind with
             | .Enum variants =>
@@ -2064,14 +2124,14 @@ private def mkCrateAdtCodecCore {Eff : Effect.{0}} (krate : Crate) (aliasFuel : 
               | some vRawTys =>
                 if hlen : vRawTys.length = variants.length then
                   if hrec : isAdtRecursive krate id = true then
-                    match cast (gt_rec_carrier_eq krate aliasFuel tyCarriers constVals layouts cd? htd hnop hrec hcs).symm a with
+                    match cast (gt_rec_carrier_eq krate aliasFuel extAdtMap tyCarriers constVals layouts cd? htd hnop hrec hcs).symm a with
                     | .enumVal vid disc fs =>
                       if hlt : vid < variants.length then
                         let vd := variants[vid]
                         if disc == vd.discriminant.value then
                           let rawTys := vRawTys[vid]'(hlen ▸ hlt)
                           let fieldTys := rawTys.map (SymTy.substGenerics rs ts trs)
-                          (gtRecUnpackTuple? krate aliasFuel tyCarriers constVals layouts cd? id rs ts cs trs td htd hnop hrec hcs 32 rawTys fs).map
+                          (gtRecUnpackTuple? krate aliasFuel extAdtMap tyCarriers constVals layouts cd? id rs ts cs trs td htd hnop hrec hcs 32 rawTys fs).map
                             fun tup => (vid, vd.discriminant.value, ⟨fieldTys, tup⟩)
                         else none
                       else none
@@ -2079,7 +2139,7 @@ private def mkCrateAdtCodecCore {Eff : Effect.{0}} (krate : Crate) (aliasFuel : 
                   else
                     if hok : vRawTys.all (·.all (adtFuelOk krate aliasFuel 32 ·)) = true ∧
                         vRawTys.all (·.all (symTyAllTypeVarsLt ts.length ·)) = true then
-                      have hEq := gt_enum_carrier_eq krate aliasFuel tyCarriers constVals layouts cd? (rs := rs) (ts := ts) (trs := trs)
+                      have hEq := gt_enum_carrier_eq krate aliasFuel extAdtMap tyCarriers constVals layouts cd? (rs := rs) (ts := ts) (trs := trs)
                         htd hnop (Bool.eq_false_iff.mpr hrec) hkd hcs hvraw
                         (fun rts hr1 r hr2 => List.all_eq_true.mp (List.all_eq_true.mp hok.1 rts hr1) r hr2)
                         (fun rts hr1 r hr2 => List.all_eq_true.mp (List.all_eq_true.mp hok.2 rts hr1) r hr2)
@@ -2102,7 +2162,7 @@ private def mkCrateAdtCodecCore {Eff : Effect.{0}} (krate : Crate) (aliasFuel : 
       dsimp only at hp ⊢
       split at hp; · cases hp
       rename_i td htd
-      by_cases hnop : isCrateOpaqueOrBuiltinAdt krate td = false
+      by_cases hnop : isCrateOpaqueWithExt krate extAdtMap id td (ts.map (evalHiCarrierCore Eff krate tyCarriers constVals layouts cd? adtMap 64)) cs = false
       · rw [dite_eq_left hnop] at hp ⊢
         by_cases hcs : cs.length = td.generics.numConsts
         · rw [dite_eq_left hcs] at hp ⊢
@@ -2114,12 +2174,12 @@ private def mkCrateAdtCodecCore {Eff : Effect.{0}} (krate : Crate) (aliasFuel : 
           · rw [dite_eq_left hft] at hp ⊢
             by_cases hrec : isAdtRecursive krate id = true
             · rw [dite_eq_left hrec] at hp ⊢
-              cases hpk : gtRecPackTuple? krate aliasFuel tyCarriers constVals layouts cd? id rs ts cs trs td htd hnop hrec hcs 32 rawTys (cast (by rw [hft]) tup) with
+              cases hpk : gtRecPackTuple? krate aliasFuel extAdtMap tyCarriers constVals layouts cd? id rs ts cs trs td htd hnop hrec hcs 32 rawTys (cast (by rw [hft]) tup) with
               | none => rw [hpk] at hp; cases hp
               | some fs =>
                 rw [hpk] at hp; simp only [Option.some.injEq] at hp; subst hp
                 simp only [cast_cast_eq_rfl]
-                have hrt := gtRecUnpackTuple?_pack krate aliasFuel tyCarriers constVals layouts cd? id rs ts cs trs td htd hnop hrec hcs 32 rawTys _ fs hpk
+                have hrt := gtRecUnpackTuple?_pack krate aliasFuel extAdtMap tyCarriers constVals layouts cd? id rs ts cs trs td htd hnop hrec hcs 32 rawTys _ fs hpk
                 simp [hrt]
             · rw [dite_eq_right hrec] at hp ⊢
               split at hp <;> try contradiction
@@ -2134,7 +2194,7 @@ private def mkCrateAdtCodecCore {Eff : Effect.{0}} (krate : Crate) (aliasFuel : 
       dsimp only at hu ⊢
       split at hu; · cases hu
       rename_i td htd
-      by_cases hnop : isCrateOpaqueOrBuiltinAdt krate td = false
+      by_cases hnop : isCrateOpaqueWithExt krate extAdtMap id td (ts.map (evalHiCarrierCore Eff krate tyCarriers constVals layouts cd? adtMap 64)) cs = false
       · rw [dite_eq_left hnop] at hu ⊢
         by_cases hcs : cs.length = td.generics.numConsts
         · rw [dite_eq_left hcs] at hu ⊢
@@ -2146,12 +2206,12 @@ private def mkCrateAdtCodecCore {Eff : Effect.{0}} (krate : Crate) (aliasFuel : 
           · rw [dite_eq_left hft] at hu ⊢
             by_cases hrec : isAdtRecursive krate id = true
             · rw [dite_eq_left hrec] at hu ⊢
-              cases hca : cast (gt_rec_carrier_eq krate aliasFuel tyCarriers constVals layouts cd? htd hnop hrec hcs).symm a with
+              cases hca : cast (gt_rec_carrier_eq krate aliasFuel extAdtMap tyCarriers constVals layouts cd? htd hnop hrec hcs).symm a with
               | structVal fs =>
                 rw [hca] at hu; dsimp only at hu
                 rw [Option.map_eq_some_iff] at hu
                 rcases hu with ⟨tup₀, htup₀, rfl⟩
-                have hrt := gtRecPackTuple?_unpack krate aliasFuel tyCarriers constVals layouts cd? id rs ts cs trs td htd hnop hrec hcs 32 rawTys fs tup₀ htup₀
+                have hrt := gtRecPackTuple?_unpack krate aliasFuel extAdtMap tyCarriers constVals layouts cd? id rs ts cs trs td htd hnop hrec hcs 32 rawTys fs tup₀ htup₀
                 simp only [cast_cast_eq_rfl, hrt, Option.some.injEq]
                 rw [← hca]; exact cast_cast_eq_rfl _ _ a
               | _ => rw [hca] at hu; cases hu
@@ -2168,7 +2228,7 @@ private def mkCrateAdtCodecCore {Eff : Effect.{0}} (krate : Crate) (aliasFuel : 
       dsimp only at hp ⊢
       split at hp; · cases hp
       rename_i td htd
-      by_cases hnop : isCrateOpaqueOrBuiltinAdt krate td = false
+      by_cases hnop : isCrateOpaqueWithExt krate extAdtMap id td (ts.map (evalHiCarrierCore Eff krate tyCarriers constVals layouts cd? adtMap 64)) cs = false
       · rw [dite_eq_left hnop] at hp ⊢
         by_cases hcs : cs.length = td.generics.numConsts
         · rw [dite_eq_left hcs] at hp ⊢
@@ -2184,13 +2244,13 @@ private def mkCrateAdtCodecCore {Eff : Effect.{0}} (krate : Crate) (aliasFuel : 
               · rw [dite_eq_left hft] at hp
                 by_cases hrec : isAdtRecursive krate id = true
                 · rw [dite_eq_left hrec] at hp ⊢
-                  cases hpk : gtRecPackTuple? krate aliasFuel tyCarriers constVals layouts cd? id rs ts cs trs td htd hnop hrec hcs 32 (vRawTys[vid]'(hlen ▸ hlt)) (cast (by rw [hft]) tup) with
+                  cases hpk : gtRecPackTuple? krate aliasFuel extAdtMap tyCarriers constVals layouts cd? id rs ts cs trs td htd hnop hrec hcs 32 (vRawTys[vid]'(hlen ▸ hlt)) (cast (by rw [hft]) tup) with
                   | none => rw [hpk] at hp; cases hp
                   | some fs =>
                     rw [hpk] at hp; simp only [Option.some.injEq] at hp; subst hp
                     refine ⟨variants[vid].discriminant.value, ?_⟩
                     simp only [cast_cast_eq_rfl, dite_eq_left hlt, beq_self_eq_true, ↓reduceIte]
-                    have hrt := gtRecUnpackTuple?_pack krate aliasFuel tyCarriers constVals layouts cd? id rs ts cs trs td htd hnop hrec hcs 32 (vRawTys[vid]'(hlen ▸ hlt)) _ fs hpk
+                    have hrt := gtRecUnpackTuple?_pack krate aliasFuel extAdtMap tyCarriers constVals layouts cd? id rs ts cs trs td htd hnop hrec hcs 32 (vRawTys[vid]'(hlen ▸ hlt)) _ fs hpk
                     rw [hrt]; simp only [Option.map_some, Option.some.injEq, Prod.mk.injEq, true_and]
                     subst hft; rfl
                 · rw [dite_eq_right hrec] at hp ⊢
@@ -2201,7 +2261,7 @@ private def mkCrateAdtCodecCore {Eff : Effect.{0}} (krate : Crate) (aliasFuel : 
                   refine ⟨variants[vid].discriminant.value, ?_⟩
                   dsimp only [adtMap]
                   refine gt_enum_cast_roundtrip hlt hlen hft ?_ ?_ ?_ tup
-                  · exact gt_enum_carrier_eq krate aliasFuel tyCarriers constVals layouts cd?
+                  · exact gt_enum_carrier_eq krate aliasFuel extAdtMap tyCarriers constVals layouts cd?
                       htd hnop (Bool.eq_false_iff.mpr hrec) hkd hcs hvraw
                       (fun rts hr1 r hr2 => List.all_eq_true.mp (List.all_eq_true.mp hok.1 rts hr1) r hr2)
                       (fun rts hr1 r hr2 => List.all_eq_true.mp (List.all_eq_true.mp hok.2 rts hr1) r hr2)
@@ -2215,7 +2275,7 @@ private def mkCrateAdtCodecCore {Eff : Effect.{0}} (krate : Crate) (aliasFuel : 
       dsimp only at hu ⊢
       split at hu; · cases hu
       rename_i td htd
-      by_cases hnop : isCrateOpaqueOrBuiltinAdt krate td = false
+      by_cases hnop : isCrateOpaqueWithExt krate extAdtMap id td (ts.map (evalHiCarrierCore Eff krate tyCarriers constVals layouts cd? adtMap 64)) cs = false
       · rw [dite_eq_left hnop] at hu ⊢
         by_cases hcs : cs.length = td.generics.numConsts
         · rw [dite_eq_left hcs] at hu ⊢
@@ -2227,7 +2287,7 @@ private def mkCrateAdtCodecCore {Eff : Effect.{0}} (krate : Crate) (aliasFuel : 
           · rw [dite_eq_left hlen] at hu
             by_cases hrec : isAdtRecursive krate id = true
             · rw [dite_eq_left hrec] at hu
-              cases hca : cast (gt_rec_carrier_eq krate aliasFuel tyCarriers constVals layouts cd? htd hnop hrec hcs).symm a with
+              cases hca : cast (gt_rec_carrier_eq krate aliasFuel extAdtMap tyCarriers constVals layouts cd? htd hnop hrec hcs).symm a with
               | enumVal vid' disc' fs =>
                 rw [hca] at hu; dsimp only at hu
                 split at hu <;> try contradiction
@@ -2243,7 +2303,7 @@ private def mkCrateAdtCodecCore {Eff : Effect.{0}} (krate : Crate) (aliasFuel : 
                 have htupEq : tup = cast (by rw [hft]) tup₀ := by
                   subst hft; exact (eq_of_heq (Sigma.ext_iff.mp hSigma).2).symm
                 subst htupEq
-                have hrt := gtRecPackTuple?_unpack krate aliasFuel tyCarriers constVals layouts cd? id rs ts cs trs td htd hnop hrec hcs 32 (vRawTys[vid']'(hlen ▸ hlt)) fs tup₀ htup₀
+                have hrt := gtRecPackTuple?_unpack krate aliasFuel extAdtMap tyCarriers constVals layouts cd? id rs ts cs trs td htd hnop hrec hcs 32 (vRawTys[vid']'(hlen ▸ hlt)) fs tup₀ htup₀
                 rw [dite_eq_left hlt, dite_eq_left hlen, dite_eq_left hft, dite_eq_left hrec]
                 simp only [cast_cast_eq_rfl, hrt, Option.some.injEq]
                 have hdiscv : disc' = variants[vid'].discriminant.value := beq_iff_eq.mp hdisc
@@ -2252,7 +2312,7 @@ private def mkCrateAdtCodecCore {Eff : Effect.{0}} (krate : Crate) (aliasFuel : 
             · rw [dite_eq_right hrec] at hu
               split at hu <;> try contradiction
               rename_i hok
-              have hEq := gt_enum_carrier_eq krate aliasFuel tyCarriers constVals layouts cd? (rs := rs) (ts := ts) (trs := trs)
+              have hEq := gt_enum_carrier_eq krate aliasFuel extAdtMap tyCarriers constVals layouts cd? (rs := rs) (ts := ts) (trs := trs)
                 htd hnop (Bool.eq_false_iff.mpr hrec) hkd hcs hvraw
                 (fun rts hr1 r hr2 => List.all_eq_true.mp (List.all_eq_true.mp hok.1 rts hr1) r hr2)
                 (fun rts hr1 r hr2 => List.all_eq_true.mp (List.all_eq_true.mp hok.2 rts hr1) r hr2)
@@ -2279,6 +2339,17 @@ private def mkCrateAdtCodecCore {Eff : Effect.{0}} (krate : Crate) (aliasFuel : 
       · rw [dite_eq_right hnop] at hu; cases hu
   }
 
+/-- Universal `AdtCodec` for `evalHiCarrier krate fd tyCarriers constVals dicts · (mkCrateAdtCarrierMapWithExt krate aliasFuel extAdtMap) 64`
+    supporting external opaque container carriers `extAdtMap` (e.g. `stdAocExtAdtMap`). -/
+def mkCrateAdtCodecWithExt {Eff : Effect.{0}} (krate : Crate) (aliasFuel : Nat := 16)
+    (extAdtMap : AdtCarrierMap := fun _ _ _ => none)
+    (fd : FunDecl) (tyCarriers : Fin fd.generics.numTypes → Type)
+    (constVals : Fin fd.generics.numConsts → Int)
+    {layouts : Fin fd.generics.numTypes → RustLayout}
+    (dicts : TraitDictTuple Eff krate fd tyCarriers constVals layouts) :
+    AdtCodec (evalHiCarrier krate fd tyCarriers constVals dicts · (mkCrateAdtCarrierMapWithExt krate aliasFuel extAdtMap) 64) :=
+  mkCrateAdtCodecCore krate aliasFuel extAdtMap tyCarriers constVals layouts (TraitDictTupleAux.get? fd.generics.numTraitClauses dicts)
+
 /-- Universal `AdtCodec` for `evalHiCarrier krate fd tyCarriers constVals dicts · (mkCrateAdtCarrierMap krate aliasFuel) 64`
     with **kernel-proved** `struct_roundtrip`, `struct_unpack_pack`, `variant_roundtrip`, and
     `variant_unpack_pack` for every non-recursive AND recursive user `Struct`/`Enum` in `krate`. -/
@@ -2288,7 +2359,7 @@ def mkCrateAdtCodec {Eff : Effect.{0}} (krate : Crate) (aliasFuel : Nat := 16)
     {layouts : Fin fd.generics.numTypes → RustLayout}
     (dicts : TraitDictTuple Eff krate fd tyCarriers constVals layouts) :
     AdtCodec (evalHiCarrier krate fd tyCarriers constVals dicts · (mkCrateAdtCarrierMap krate aliasFuel) 64) :=
-  mkCrateAdtCodecCore krate aliasFuel tyCarriers constVals layouts (TraitDictTupleAux.get? fd.generics.numTraitClauses dicts)
+  mkCrateAdtCodecWithExt krate aliasFuel (fun _ _ _ => none) fd tyCarriers constVals dicts
 
 end CrateAdtMapAndCodec
 

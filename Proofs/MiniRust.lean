@@ -36,9 +36,11 @@ import Proofs.MiniRust.Iris.ShowcaseAtomicLC
 import Proofs.MiniRust.Iris.ShowcaseExposedProv
 import Proofs.MiniRust.Iris.CompleteLogicTests
 import PolyMiniRust.Syntax
-import PolyMiniRust.Monomorphize
+import PolyMiniRust.Resolve
 import PolyMiniRust.HasRepr
-import PolyMiniRust.LayoutCompute
+import PolyMiniRust.MonoSpec
+import Proofs.PolyMiniRust.Proofs
+import Tools.LayoutCompute
 import LLBC.Syntax
 import LLBC.Import.Json
 import LLBC.Import.Destructure

@@ -24,7 +24,14 @@ set_option relaxedAutoImplicit false
 
 namespace Aeneas.Sym
 
-open MiniRust.LLBC
+open MiniRust.LLBC (
+  TypeDeclId FunDeclId GlobalDeclId TraitDeclId TraitImplId VariantId FieldId
+  LocalId BbId TypeVarId ConstVarId TraitClauseId AssocTypeId AssocConstId MethodId
+  IntTy UIntTy IntegerTy IntegerValue ScalarTy TargetInfo RefKind BuiltinTy DbVar
+  OverflowMode BinOp BorrowKind BuiltinFunId NullOp DropKind ItemMeta MarkerTraits
+  GlobalReloc RawDiscriminator RawReprOptions RuntimeChecks
+)
+open MiniRust.LLBC.Reg
 open Aeneas.Std
 open Aeneas.ITree
 open _root_.ITree (Effect ITree)
@@ -36,7 +43,7 @@ section StmtWFHelpers
 
 theorem EvalPlaceExpr.ofLocal_eq {Eff : Effect.{0}} {krate : Crate} {opaqueAdts : List TypeDeclId}
     {fd : FunDecl} {ctx : PolyTyCtx Eff krate fd} {sglob : StaticGlobalSig Eff krate fd ctx}
-    {Ω Ω' : SymState} {pl : MiniRust.LLBC.Place} {x : LocalId}
+    {Ω Ω' : SymState} {pl : MiniRust.LLBC.Reg.Place} {x : LocalId}
     {it : SymExecEnv ctx → ITree (termE ⊕ₑ Eff) (SymExecEnv ctx)}
     (h : EvalPlaceExpr krate opaqueAdts ctx sglob Ω pl (.ofLocal x) Ω' it) :
     Ω' = Ω := by
@@ -46,7 +53,7 @@ theorem EvalPlaceExpr.ofLocal_eq {Eff : Effect.{0}} {krate : Crate} {opaqueAdts 
   | succ n' =>
     have aux : ∀ {evalOp : SymId → SymId → SymState → Operand → SymVal → (τ : SymTy) → SymState →
           (SymExecEnv ctx → ITree (termE ⊕ₑ Eff) (SymExecEnv ctx × ctx.carrier τ)) → Prop}
-        {a b : SymId} {Ω₀ Ω₁ : SymState} {pl₀ : MiniRust.LLBC.Place} {sp : SymPlace}
+        {a b : SymId} {Ω₀ Ω₁ : SymState} {pl₀ : MiniRust.LLBC.Reg.Place} {sp : SymPlace}
         {it₀ : SymExecEnv ctx → ITree (termE ⊕ₑ Eff) (SymExecEnv ctx)},
         EvalPlaceExprWithRange krate ctx evalOp a b Ω₀ pl₀ sp Ω₁ it₀ →
         sp = .ofLocal x → Ω₁ = Ω₀ := by
@@ -174,7 +181,7 @@ section DirectStmtWF
 
 theorem StateWF.symEval_assign {Eff : Effect.{0}} {krate : Crate} {opaqueAdts : List TypeDeclId}
     {fd : FunDecl} {ctx : PolyTyCtx Eff krate fd} {sglob : StaticGlobalSig Eff krate fd ctx}
-    {ext : ExtSigEnv} {Ω Ω₁ Ω₂ Ω₃ Ω₄ : SymState} {dest : MiniRust.LLBC.Place} {rv : Rvalue}
+    {ext : ExtSigEnv} {Ω Ω₁ Ω₂ Ω₃ Ω₄ : SymState} {dest : MiniRust.LLBC.Reg.Place} {rv : Rvalue}
     {sp : SymPlace} {it_pl : SymExecEnv ctx → ITree (termE ⊕ₑ Eff) (SymExecEnv ctx)}
     {v_new v_old : SymVal} {τ_new : SymTy} {h_dest : SymHole}
     {it_rv : SymExecEnv ctx → ITree (termE ⊕ₑ Eff) (SymExecEnv ctx × ctx.carrier τ_new)}
@@ -198,7 +205,7 @@ theorem StateWF.symEval_assign {Eff : Effect.{0}} {krate : Crate} {opaqueAdts : 
 
 theorem StateWF.symEval_setDiscriminant {Eff : Effect.{0}} {krate : Crate} {opaqueAdts : List TypeDeclId}
     {fd : FunDecl} {ctx : PolyTyCtx Eff krate fd} {sglob : StaticGlobalSig Eff krate fd ctx}
-    {ext : ExtSigEnv} {Ω Ω₁ Ω₂ Ω₃ : SymState} {dest : MiniRust.LLBC.Place} {vid : VariantId}
+    {ext : ExtSigEnv} {Ω Ω₁ Ω₂ Ω₃ : SymState} {dest : MiniRust.LLBC.Reg.Place} {vid : VariantId}
     {sp : SymPlace} {it_pl : SymExecEnv ctx → ITree (termE ⊕ₑ Eff) (SymExecEnv ctx)}
     {h_dest : SymHole} {v_old : SymVal}
     {tid : TypeDeclId} {td : TypeDecl} {variants : List VariantDecl} {vd : VariantDecl}
@@ -250,7 +257,7 @@ theorem StateWF.symEval_storageDead {Eff : Effect.{0}} {krate : Crate} {opaqueAd
 
 theorem StateWF.symEval_dropActive {Eff : Effect.{0}} {krate : Crate} {opaqueAdts : List TypeDeclId}
     {fd : FunDecl} {ctx : PolyTyCtx Eff krate fd} {sglob : StaticGlobalSig Eff krate fd ctx}
-    {ext : ExtSigEnv} {Ω Ω₁ Ω₂ Ω₃ : SymState} {pl : MiniRust.LLBC.Place} {sp : SymPlace}
+    {ext : ExtSigEnv} {Ω Ω₁ Ω₂ Ω₃ : SymState} {pl : MiniRust.LLBC.Reg.Place} {sp : SymPlace}
     {it_pl : SymExecEnv ctx → ITree (termE ⊕ₑ Eff) (SymExecEnv ctx)}
     {h_pl : SymHole} {v : SymVal} {ty : SymTy}
     {xf_rel : SymExecEnv ctx → ITree (termE ⊕ₑ Eff) (SymExecEnv ctx)}
@@ -277,7 +284,7 @@ theorem StateWF.symEval_assert {Eff : Effect.{0}} {krate : Crate} {opaqueAdts : 
 theorem StateWF.symEval_call {Eff : Effect.{0}} {krate : Crate} {opaqueAdts : List TypeDeclId}
     {fd : FunDecl} {ctx : PolyTyCtx Eff krate fd} {sglob : StaticGlobalSig Eff krate fd ctx}
     {ext : ExtSigEnv} {Ω Ω_destPre Ω_preArgs Ω_args Ω_mid Ω_dest Ω_fin : SymState}
-    {dest : MiniRust.LLBC.Place} {c : Call}
+    {dest : MiniRust.LLBC.Reg.Place} {c : Call}
     {entry : CallSpecEntry Eff krate ctx}
     {sp_dest : SymPlace} {it_dest : SymExecEnv ctx → ITree (termE ⊕ₑ Eff) (SymExecEnv ctx)}
     {h_destPre h_destPost : SymHole} {v_old v_dest_mid : SymVal} {τ_dest : SymTy}
@@ -326,7 +333,7 @@ where
 theorem StateWF.symEval_shallowBoxDrop_step {Eff : Effect.{0}} {krate : Crate} {opaqueAdts : List TypeDeclId}
     {fd : FunDecl} {ctx : PolyTyCtx Eff krate fd} {sglob : StaticGlobalSig Eff krate fd ctx}
     {ext : ExtSigEnv} {Ω Ω_b Ω_tmp Ω₁ Ω₂ Ω_destPre Ω₃ : SymState}
-    {tmpPl bPl destPl : MiniRust.LLBC.Place} {sp_b sp_dest : SymPlace} {tmpLoc : LocalId}
+    {tmpPl bPl destPl : MiniRust.LLBC.Reg.Place} {sp_b sp_dest : SymPlace} {tmpLoc : LocalId}
     {it_b it_tmp it_dest : SymExecEnv ctx → ITree (termE ⊕ₑ Eff) (SymExecEnv ctx)}
     {h_b h_tmp h_dest : SymHole} {innerTy : SymTy} {v_tmp_old v_dest_old : SymVal}
     (hwf : StateWF krate opaqueAdts ext Ω)
@@ -400,7 +407,7 @@ theorem StateWF.symEval_shallowBoxDrop_step {Eff : Effect.{0}} {krate : Crate} {
 theorem StateWF.symEval_switchEnumSym_states {Eff : Effect.{0}} {krate : Crate}
     {opaqueAdts : List TypeDeclId} {fd : FunDecl} {ctx : PolyTyCtx Eff krate fd}
     {sglob : StaticGlobalSig Eff krate fd ctx} {ext : ExtSigEnv}
-    {Ω Ω₁ : SymState} {pl : MiniRust.LLBC.Place} {sp : SymPlace}
+    {Ω Ω₁ : SymState} {pl : MiniRust.LLBC.Reg.Place} {sp : SymPlace}
     {it_pl : SymExecEnv ctx → ITree (termE ⊕ₑ Eff) (SymExecEnv ctx)}
     {h_scrut : SymHole} {tyId : TypeDeclId}
     {σ : SymId} {rs : List RegionVar} {ts : List SymTy} {cs : List Int} {trs : List SymTraitRef}
@@ -434,7 +441,7 @@ inductive SymEval.StepHyps {Eff : Effect.{0}} {krate : Crate} {opaqueAdts : List
     ∀ {Ω : SymState} {tgt : SymEvalTarget ctx} {post : SymPost}
       {it : SymExecEnv ctx → ITree (termE ⊕ₑ Eff) (SymExitVal (SymExecEnv ctx))},
       SymEval krate opaqueAdts ctx sglob dropOracle callOracle argCount Ω tgt post it → Prop where
-  | assign {Ω Ω₁ Ω₂ Ω₃ Ω₄ : SymState} {dest : MiniRust.LLBC.Place} {rv : Rvalue}
+  | assign {Ω Ω₁ Ω₂ Ω₃ Ω₄ : SymState} {dest : MiniRust.LLBC.Reg.Place} {rv : Rvalue}
       {sp : SymPlace} {it_pl : SymExecEnv ctx → ITree (termE ⊕ₑ Eff) (SymExecEnv ctx)}
       {v_new v_old : SymVal} {τ_new τ_dest : SymTy} {h_dest : SymHole}
       {it_rv : SymExecEnv ctx → ITree (termE ⊕ₑ Eff) (SymExecEnv ctx × ctx.carrier τ_new)}
@@ -443,7 +450,7 @@ inductive SymEval.StepHyps {Eff : Effect.{0}} {krate : Crate} {opaqueAdts : List
       {hrv : EvalRvalRange krate opaqueAdts ctx sglob s₀ s₁ Ω rv v_new τ_new Ω₁ it_rv}
       {hexpr : EvalPlaceExprRange krate opaqueAdts ctx sglob s₁ s₂ Ω₁ dest sp Ω₂ it_pl}
       {hbounds : PlaceBoundsOk Ω₂ sp} {hres : ResolvePlace Ω₂ sp h_dest}
-      {hbox : noAliasedBoxDerefPtr Ω₂ sp = true} {hnotInShr : h_dest.insideLoanShr = false}
+      {hbox : noAliasedBoxDerefPtr Ω₂ sp = true ∧ noAliasedBoxDerefPtrInVal v_new sp = true} {hnotInShr : h_dest.insideLoanShr = false}
       {hread : h_dest.read? Ω₂ = some v_old} {hnoLB : v_old.hasNoLoansOrBorrows = true}
       {htyDest : placeSymTy? krate ctx.aliasFuel dest = some τ_dest}
       {htyEq : τ_new.eqUpToRegions τ_dest = true} {hwrite : h_dest.write? Ω₂ v_new = some Ω₃}
@@ -451,7 +458,7 @@ inductive SymEval.StepHyps {Eff : Effect.{0}} {krate : Crate} {opaqueAdts : List
       {hrel : StateRelWithEnv krate opaqueAdts ctx sglob Ω₃ Ω₄ xf_rel}
       (hhyp : EvalRvalWFHyp krate opaqueAdts ctx sglob ext Ω Ω₁ [] rv v_new) :
       SymEval.StepHyps ext (.assign hs₀ hrv hexpr hbounds hres hbox hnotInShr hread hnoLB htyDest htyEq hwrite hpost hrel)
-  | setDiscriminant {Ω Ω₁ Ω₂ Ω₃ : SymState} {dest : MiniRust.LLBC.Place} {vid : VariantId}
+  | setDiscriminant {Ω Ω₁ Ω₂ Ω₃ : SymState} {dest : MiniRust.LLBC.Reg.Place} {vid : VariantId}
       {sp : SymPlace} {it_pl : SymExecEnv ctx → ITree (termE ⊕ₑ Eff) (SymExecEnv ctx)}
       {h_dest : SymHole} {v_old : SymVal} {tid : TypeDeclId} {rs : List RegionVar}
       {ts : List SymTy} {cs : List Int} {trs : List SymTraitRef}
@@ -489,12 +496,12 @@ inductive SymEval.StepHyps {Eff : Effect.{0}} {krate : Crate} {opaqueAdts : List
   | storageDeadParam {Ω : SymState} {loc : LocalId} {post : SymPost}
       (hle : loc ≤ argCount) (hpost : post.get .cont_normal = some Ω) :
       SymEval.StepHyps ext (.storageDeadParam hle hpost)
-  | placeMention {Ω Ω₁ : SymState} {pl : MiniRust.LLBC.Place} {sp : SymPlace}
+  | placeMention {Ω Ω₁ : SymState} {pl : MiniRust.LLBC.Reg.Place} {sp : SymPlace}
       {it_pl : SymExecEnv ctx → ITree (termE ⊕ₑ Eff) (SymExecEnv ctx)} {post : SymPost}
       (hexpr : EvalPlaceExpr krate opaqueAdts ctx sglob Ω pl sp Ω₁ it_pl)
       (hbounds : PlaceBoundsOk Ω₁ sp) (hpost : post.get .cont_normal = some Ω₁) :
       SymEval.StepHyps ext (.placeMention hexpr hbounds hpost)
-  | dropConditionalBot {Ω Ω₁ : SymState} {pl : MiniRust.LLBC.Place} {fnPtr : FnPtr} {uw : Block}
+  | dropConditionalBot {Ω Ω₁ : SymState} {pl : MiniRust.LLBC.Reg.Place} {fnPtr : FnPtr} {uw : Block}
       {sp : SymPlace} {it_pl : SymExecEnv ctx → ITree (termE ⊕ₑ Eff) (SymExecEnv ctx)}
       {h_pl : SymHole} {ty : SymTy} {post : SymPost}
       (hexpr : EvalPlaceExpr krate opaqueAdts ctx sglob Ω pl sp Ω₁ it_pl)
@@ -502,7 +509,7 @@ inductive SymEval.StepHyps {Eff : Effect.{0}} {krate : Crate} {opaqueAdts : List
       (hbox : noAliasedBoxDerefPtr Ω₁ sp = true) (hbot : h_pl.read? Ω₁ = some (.bot ty))
       (hpost : post.get .cont_normal = some Ω₁) :
       SymEval.StepHyps ext (.dropConditionalBot hexpr hbounds hres hbox hbot hpost)
-  | dropActive {Ω Ω₁ Ω₂ Ω₃ : SymState} {pl : MiniRust.LLBC.Place} {fnPtr : FnPtr} {kind : DropKind}
+  | dropActive {Ω Ω₁ Ω₂ Ω₃ : SymState} {pl : MiniRust.LLBC.Reg.Place} {fnPtr : FnPtr} {kind : DropKind}
       {uw : Block} {sp : SymPlace} {it_pl : SymExecEnv ctx → ITree (termE ⊕ₑ Eff) (SymExecEnv ctx)}
       {h_pl : SymHole} {v : SymVal} {ty : SymTy} {post : SymPost}
       {xf_rel : SymExecEnv ctx → ITree (termE ⊕ₑ Eff) (SymExecEnv ctx)}
@@ -513,7 +520,8 @@ inductive SymEval.StepHyps {Eff : Effect.{0}} {krate : Crate} {opaqueAdts : List
       (hread : h_pl.read? Ω₁ = some v) (hnoLB : v.hasNoLoansOrBorrows = true)
       (hnotBot : v.isBot = false) (hty : placeSymTy? krate ctx.aliasFuel pl = some ty)
       (hnonNoop : dropOracle.isNoopDrop fnPtr ty = false →
-        v.srHasNoBot = true ∧ valMatchesErasedTy krate opaqueAdts v ty = true)
+        v.srHasNoBot = true ∧ valMatchesErasedTy krate opaqueAdts v ty = true ∧
+        (boxDerefPtrPlacesInVal v).isEmpty = true)
       (hwrite : h_pl.write? Ω₁ (.bot ty) = some Ω₂) (hpost : post.get .cont_normal = some Ω₃)
       (hrel : StateRelWithEnv krate opaqueAdts ctx sglob Ω₂ Ω₃ xf_rel)
       (hval : ∀ env (a : ctx.carrier ty), valOf env = some a ↔ EvalSymVal krate opaqueAdts ctx sglob Ω₁ env.vals v ty a) :
@@ -524,7 +532,7 @@ inductive SymEval.StepHyps {Eff : Effect.{0}} {krate : Crate} {opaqueAdts : List
       (hpost : post.get .cont_normal = some Ω₁) :
       SymEval.StepHyps ext (.assert hcond hpost)
   | call {Ω Ω_destPre Ω_preArgs Ω_args Ω_mid Ω_dest Ω_fin : SymState} {c : Call}
-      {dest : MiniRust.LLBC.Place} {uw : Block} {entry : CallSpecEntry Eff krate ctx}
+      {dest : MiniRust.LLBC.Reg.Place} {uw : Block} {entry : CallSpecEntry Eff krate ctx}
       {sp_dest : SymPlace} {it_dest : SymExecEnv ctx → ITree (termE ⊕ₑ Eff) (SymExecEnv ctx)}
       {h_destPre h_destPost : SymHole} {v_old : SymVal} {τ_dest : SymTy}
       {argVals : List SymVal} {v_ret : SymVal}
@@ -592,7 +600,7 @@ inductive SymEval.StepHyps {Eff : Effect.{0}} {krate : Crate} {opaqueAdts : List
       {hdef : SymEval krate opaqueAdts ctx sglob dropOracle callOracle argCount Ω₁ (.stmts blk_d.statements) post it_def}
       (harms_wf : SymEval.StepHyps ext harms) (hdef_wf : SymEval.StepHyps ext hdef) :
       SymEval.StepHyps ext (.switchInt hscrut harms hget_d hdef)
-  | switchEnumConcrete {Ω Ω₁ : SymState} {data : SwitchData} {branches : List Block} {pl : MiniRust.LLBC.Place} {sp : SymPlace}
+  | switchEnumConcrete {Ω Ω₁ : SymState} {data : SwitchData} {branches : List Block} {pl : MiniRust.LLBC.Reg.Place} {sp : SymPlace}
       {it_pl : SymExecEnv ctx → ITree (termE ⊕ₑ Eff) (SymExecEnv ctx)}
       {t : SymReadTarget} {tyId : TypeDeclId} {vid : VariantId} {disc : Int} {fs : List SymVal} {adtTy : SymTy} {blk : Block} {post : SymPost}
       {it_br : SymExecEnv ctx → ITree (termE ⊕ₑ Eff) (SymExitVal (SymExecEnv ctx))}
@@ -616,7 +624,7 @@ inductive SymEval.StepHyps {Eff : Effect.{0}} {krate : Crate} {opaqueAdts : List
       {hrest : SymEval krate opaqueAdts ctx sglob dropOracle callOracle argCount Ω (.enumArms rest dataBranches fallback allBranches restArms) post it_rest}
       (hbr_wf : SymEval.StepHyps ext hbr) (hrest_wf : SymEval.StepHyps ext hrest) :
       SymEval.StepHyps ext (.enumArmsCons hblk hbr hrest)
-  | switchEnumSym {Ω Ω₁ : SymState} {data : SwitchData} {branches : List Block} {pl : MiniRust.LLBC.Place} {sp : SymPlace}
+  | switchEnumSym {Ω Ω₁ : SymState} {data : SwitchData} {branches : List Block} {pl : MiniRust.LLBC.Reg.Place} {sp : SymPlace}
       {it_pl : SymExecEnv ctx → ITree (termE ⊕ₑ Eff) (SymExecEnv ctx)}
       {h_scrut : SymHole} {tyId : TypeDeclId} {σ : SymId} {rs : List RegionVar} {ts : List SymTy} {cs : List Int} {trs : List SymTraitRef}
       {enumBranches : List ExpandEnumBranch}
@@ -670,7 +678,7 @@ inductive SymEval.StepHyps {Eff : Effect.{0}} {krate : Crate} {opaqueAdts : List
       (hs_wf : SymEval.StepHyps ext hs) :
       SymEval.StepHyps ext (.consDiverge (ss := ss) hs)
   | shallowBoxDrop {Ω Ω_b Ω_tmp Ω₁ Ω₂ Ω_destPre Ω₃ : SymState}
-      {tmpPl bPl destPl : MiniRust.LLBC.Place} {c : Call} {uw : Block} {rest : List Statement} {post : SymPost}
+      {tmpPl bPl destPl : MiniRust.LLBC.Reg.Place} {c : Call} {uw : Block} {rest : List Statement} {post : SymPost}
       {sp_b sp_dest : SymPlace} {tmpLoc : LocalId}
       {it_b it_tmp it_dest : SymExecEnv ctx → ITree (termE ⊕ₑ Eff) (SymExecEnv ctx)}
       {h_b h_tmp h_dest : SymHole} {innerTy : SymTy} {v_tmp_old v_dest_old : SymVal}
@@ -1188,7 +1196,7 @@ private example {Eff : Effect.{0}} {fd : FunDecl} {ctx : PolyTyCtx Eff stmtCanCr
     (hwf : StateWF stmtCanCrate [] ext (SymState.empty.setLocal 0 (.live (.bot (.scalar .Bool))))) :
     let Ω₀ : SymState := SymState.empty.setLocal 0 (.live (.bot (.scalar .Bool)))
     let Ω_ret : SymState := SymState.empty.setLocal 0 (.live (.bool true))
-    let pl0 : MiniRust.LLBC.Place := { kind := .Local 0, ty := .Scalar .Bool }
+    let pl0 : MiniRust.LLBC.Reg.Place := { kind := .Local 0, ty := .Scalar .Bool }
     let ss : List Statement := [.Assign pl0 (.Use (.Const { kind := .Bool true, ty := .Scalar .Bool }) false), .Return]
     ∃ it, SymEvalStmtsCharon stmtCanCrate [] ctx sglob dropOracle callOracle 1 Ω₀ ss (SymPost.ofRet Ω_ret) it ∧
       StateWF stmtCanCrate [] ext Ω_ret := by
@@ -1202,7 +1210,7 @@ private example {Eff : Effect.{0}} {fd : FunDecl} {ctx : PolyTyCtx Eff stmtCanCr
       (.Assign pl0 (.Use (.Const { kind := .Bool true, ty := .Scalar .Bool }) false))
       ((SymPost.ofRet Ω_ret).withNormal Ω_ret) _ :=
     SymEval.assign (Nat.le_refl _) (.use hev) (EvalPlaceExprRange.local Ω₀.freshSym Ω₀ 0 (.Scalar .Bool))
-      ⟨PlaceDerefPrefixInit.of_resolvePlace hres0, .nil _⟩ hres0 (by cbv) rfl (by cbv) (by cbv)
+      ⟨PlaceDerefPrefixInit.of_resolvePlace hres0, .nil _⟩ hres0 ⟨by cbv, by cbv⟩ rfl (by cbv) (by cbv)
       (by cbv) (by cbv) (by dsimp only [Ω₀, Ω_ret, SymHole.write?, SymValCtx.plug]; cbv) rfl
       (.nil Ω_ret (SymState.boxDerefPtrsAlive_of_nil (by cbv)))
   let hret : SymEvalStmt stmtCanCrate [] ctx sglob dropOracle callOracle 1 Ω_ret .Return
@@ -1215,7 +1223,7 @@ private example {Eff : Effect.{0}} {fd : FunDecl} {ctx : PolyTyCtx Eff stmtCanCr
       (hs₀ := Nat.le_refl _) (hrv := .use hev)
       (hexpr := EvalPlaceExprRange.local Ω₀.freshSym Ω₀ 0 (.Scalar .Bool))
       (hbounds := ⟨PlaceDerefPrefixInit.of_resolvePlace hres0, .nil _⟩) (hres := hres0)
-      (hbox := (by cbv)) (hnotInShr := rfl) (hread := (by cbv)) (hnoLB := (by cbv))
+      (hbox := ⟨by cbv, by cbv⟩) (hnotInShr := rfl) (hread := (by cbv)) (hnoLB := (by cbv))
       (htyDest := (by cbv)) (htyEq := (by cbv))
       (hwrite := (by dsimp only [Ω₀, Ω_ret, SymHole.write?, SymValCtx.plug]; cbv))
       (hpost := rfl) (hrel := .nil Ω_ret (SymState.boxDerefPtrsAlive_of_nil (by cbv)))
@@ -1233,7 +1241,7 @@ private example {Eff : Effect.{0}} {fd : FunDecl} {ctx : PolyTyCtx Eff stmtCanCr
 private example {Eff : Effect.{0}} {fd : FunDecl} {ctx : PolyTyCtx Eff stmtCanCrate fd}
     {sglob : StaticGlobalSig Eff stmtCanCrate fd ctx}
     {ext : ExtSigEnv} {Ω Ω_b Ω_tmp Ω₁ Ω₂ Ω_destPre Ω₃ : SymState}
-    {tmpPl bPl destPl : MiniRust.LLBC.Place} {sp_b sp_dest : SymPlace} {tmpLoc : LocalId}
+    {tmpPl bPl destPl : MiniRust.LLBC.Reg.Place} {sp_b sp_dest : SymPlace} {tmpLoc : LocalId}
     {it_b it_tmp it_dest : SymExecEnv ctx → ITree (termE ⊕ₑ Eff) (SymExecEnv ctx)}
     {h_b h_tmp h_dest : SymHole} {v_tmp_old v_dest_old : SymVal}
     (hwf : StateWF stmtCanCrate [] ext Ω)

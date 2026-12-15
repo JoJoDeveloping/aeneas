@@ -341,6 +341,21 @@ def runBasicProgramIO (T : Type) [Target T] (prog : Program)
     runLoopIO (fun m => basicExposedRanges m.mem.memory m.intptrcast.exposed.elements)
       streamLive maxSteps 0 g1 outAcc errAcc m0
 
+/-- Execute a `Program` on `FastBasicMem T` in `IO`, optionally streaming stdout/stderr live. -/
+def runFastBasicProgramIO (T : Type) [Target T] (prog : Program)
+    (seed : Nat := 0) (streamLive : Bool := true) (maxSteps : Nat := 2000000) : IO RunResult := do
+  let g0 := mkStdGen seed
+  match ← interpSpecTreeIO [] streamLive g0 "" "" (fun {_} _ => none)
+      (Machine.new (FastBasicMem T) prog () .Stdout .Stderr).run with
+  | .error outcome =>
+    return { outcome := outcome, stdout := "", stderr := "", steps := 0 }
+  | .ok (.error info, _, outAcc, errAcc) =>
+    return { outcome := .Terminated info, stdout := outAcc, stderr := errAcc, steps := 0 }
+  | .ok (.ok m0, g1, outAcc, errAcc) =>
+    runLoopIO (fun m => m.intptrcast.exposed.elements.filterMap fun p =>
+      (m.mem.memory.liveAllocs.get? p.1).map fun a => (p, a.addr, a.size))
+      streamLive maxSteps 0 g1 outAcc errAcc m0
+
 /-- Execute a `Program` on `TreeBorrowsMemory T` in `IO`, optionally streaming stdout/stderr live. -/
 def runTreeBorrowsProgramIO (T : Type) [Target T] (prog : Program)
     (params : TreeBorrowsParams := {}) (seed : Nat := 0) (streamLive : Bool := true)

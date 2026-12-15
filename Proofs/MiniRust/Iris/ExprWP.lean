@@ -285,17 +285,15 @@ private theorem intType_withOverflow_of_align {T : Type} [Target T]
     int_ty.withOverflow T =
       .ret (.Tuple [(Size.ZERO, .Int int_ty), (int_ty.size, .Bool)]
         ⟨int_ty.size + ⟨al.bytesNat⟩, al, none⟩ none) := by
-  unfold IntType.withOverflow
+  rw [IntType.align_eq_ret_iff_align?] at hal
+  rw [IntType.withOverflow_eq_ret_iff_withOverflow?]
+  unfold IntType.withOverflow?
   have hsb : Size.fromBytes al.bytes = some ⟨al.bytesNat⟩ := by
     unfold Size.fromBytes Align.bytes Align.bytesNat
     have hnn : ¬ (Int.ofNat (2 ^ al.log2) < 0) := Int.not_lt.mpr (Int.natCast_nonneg _)
     simp only [hnn, ↓reduceIte]
     rfl
-  dsimp only
-  change (Specr.ITree.bind (IntType.align T int_ty) _) = _
-  rw [hal]
-  simp only [Specr.ITree.bind, hsb, Option.unwrapM, Pure.pure, Specr.ITree.pure]
-  rfl
+  simp [hal, hsb]
 
 /-- Relational binary operators (`Lt`, `Gt`, `Le`, `Ge`, `Eq`, `Ne`, `Cmp`) on `.Int`, `.Bool`, and `.Ptr`. -/
 theorem iwp_evalValue_binOp_rel {T : Type} [Target T]
@@ -1442,7 +1440,8 @@ theorem iwp_evalValue_unOp_cast_transmute_noSafePtrs {T : Type} [Target T]
 private theorem u8_layout_ret (T : Type) [Target T] :
     (Ty.Int ⟨.Unsigned, Size.fromBytesConst 1⟩).layout T =
       .ret (.Sized (Size.fromBytesConst 1) Align.ONE) := by
-  unfold Ty.layout IntType.align
+  rw [Ty.layout_eq_ret_iff_layout?]
+  unfold Ty.layout? IntType.align?
   have hal : Align.fromBytes (Size.fromBytesConst 1).bytes = some Align.ONE := by
     unfold Align.fromBytes Size.fromBytesConst Size.bytes SpecInt.isPowerOfTwo
     simp [Align.ONE]
@@ -1450,8 +1449,7 @@ private theorem u8_layout_ret (T : Type) [Target T] :
     change (if Align.ONE ≤ Target.intMaxAlign T then Align.ONE else Target.intMaxAlign T) = Align.ONE
     have hle : Align.ONE ≤ Target.intMaxAlign T := Nat.zero_le _
     simp [hle]
-  simp only [hal, Option.unwrapM, pure_bind, hmin]
-  rfl
+  simp [hal, hmin]
 
 private theorem u8_encode_01 (T : Type) [Target T] {Prov : Type} (b : Bool) :
     (Ty.encode T (.Int ⟨.Unsigned, Size.fromBytesConst 1⟩) (.Int (if b then 1 else 0)) :
@@ -1643,9 +1641,9 @@ theorem iwp_evalValue_unOp_cast_transmute_int_to_patterned {T : Type} [Target T]
     simp only [Option.elimM, Option.elim, Bind.bind, Specr.ITree.bind, OptionT.run, OptionT.mk, OptionT.pure,
       Pure.pure, Specr.ITree.pure, hniche', Bool.false_eq_true, ↓reduceIte]
   have hlay : (Ty.Int int_ty).layout T = .ret (.Sized int_ty.size al) := by
-    unfold Ty.layout
-    change Specr.ITree.bind (IntType.align T int_ty) _ = _
-    rw [hal]; rfl
+    rw [Ty.layout_eq_ret_iff_layout?]
+    rw [IntType.align_eq_ret_iff_align?] at hal
+    simp [Ty.layout?, hal]
   iexists al, al, int_ty.size, bs, (.Int i)
   isplitr [HΦ]
   · ipureintro; exact ⟨hlay, hlay, henc_ty, ty_decode_basicProv_to_mem _ _ _ hdec_ty⟩
@@ -1694,9 +1692,9 @@ theorem iwp_evalValue_unOp_cast_transmute_patterned_to_int {T : Type} [Target T]
     unfold Ty.decode
     simp only [OptionT.run_bind, hdec_int, Pure.pure, Option.elimM]; rfl
   have hlay : (Ty.Int int_ty).layout T = .ret (.Sized int_ty.size al) := by
-    unfold Ty.layout
-    change Specr.ITree.bind (IntType.align T int_ty) _ = _
-    rw [hal]; rfl
+    rw [Ty.layout_eq_ret_iff_layout?]
+    rw [IntType.align_eq_ret_iff_align?] at hal
+    simp [Ty.layout?, hal]
   iexists al, al, int_ty.size, bs, (.Int i)
   isplitr [HΦ]
   · ipureintro; exact ⟨hlay, hlay, henc_ty, ty_decode_basicProv_to_mem _ _ _ hdec_ty⟩
@@ -1742,10 +1740,11 @@ theorem iwp_evalValue_unOp_cast_transmute_rawPtr {T : Type} [Target T]
   let bs : SpecList (AbstractByte (Memory.Provenance (BasicMem T))) :=
     SpecList.mapWithIdx bs_u8 fun i b =>
       AbstractByte.Init b (thin_ptr.provenance.map fun p => ⟨p, i⟩)
+  have hbeq_none : (PointerMetaKind.None == PointerMetaKind.None) = true := rfl
   have hlay_old : (Ty.Ptr old_ptr_ty).layout T = .ret (.Sized (Target.ptrSize T) (Target.ptrAlign T)) := by
-    simp [Ty.layout, hold_mk]; rfl
+    rw [Ty.layout_eq_ret_iff_layout?]; simp [Ty.layout?, hold_mk, hbeq_none]
   have hlay_new : (Ty.Ptr new_ptr_ty).layout T = .ret (.Sized (Target.ptrSize T) (Target.ptrAlign T)) := by
-    simp [Ty.layout, hnew_mk]; rfl
+    rw [Ty.layout_eq_ret_iff_layout?]; simp [Ty.layout?, hnew_mk, hbeq_none]
   have henc_old : Ty.encode T (.Ptr old_ptr_ty) (.Ptr (thin_ptr.widen none)) = .ret bs := by
     unfold Ty.encode
     have hwp : old_ptr_ty.asWidePair T = .ret none := by simp [PtrType.asWidePair, hold_mk]; rfl
@@ -1830,18 +1829,11 @@ theorem iwp_evalValue_unOp_cast_transmute_rawSlicePtr {T : Type} [Target T]
   obtain ⟨bs, henc⟩ := ty_encode_exists T hwide env.prog (.Ptr (.Raw .ElementCount)) (.Ptr wptr) hwf hvv
   have hdec := Ty.decode_encode_roundtrip_ret env.prog (.Ptr (.Raw .ElementCount)) (.Ptr wptr) bs
     hwf hvv (by rw [henc]; rfl)
-  have hmul2 : (Target.ptrSize T).mulM 2 = .ret ((Target.ptrSize T).mulNat 2) := by
-    unfold Size.mulM Size.fromBytes
-    have hnn : ¬ ((Target.ptrSize T).bytes * 2 < 0) :=
-      Int.not_lt.mpr (Int.mul_nonneg (Int.natCast_nonneg _) (by omega))
-    simp only [hnn, ↓reduceIte, Option.unwrapM, Pure.pure]
-    congr 1
   have hlay : (Ty.Ptr (.Raw .ElementCount)).layout T =
       .ret (.Sized ((Target.ptrSize T).mulNat 2) (Target.ptrAlign T)) := by
-    unfold Ty.layout
-    rw [ite_eq_right (by intro h; cases h)]
-    change Specr.ITree.bind ((Target.ptrSize T).mulM 2) _ = _
-    rw [hmul2]; rfl
+    rw [Ty.layout_eq_ret_iff_layout?]
+    have hbeq_ec : (PointerMetaKind.ElementCount == PointerMetaKind.None) = false := rfl
+    simp [Ty.layout?, PtrType.metaKind, hbeq_ec]
   iexists (Target.ptrAlign T), (Target.ptrAlign T), ((Target.ptrSize T).mulNat 2), bs, (.Ptr wptr)
   isplitr [HΦ]
   · ipureintro; exact ⟨hlay, hlay, henc, hdec⟩
@@ -1935,36 +1927,23 @@ theorem iwp_evalValue_unOp_getMetadata {T : Type} [Target T]
 
 private theorem ty_layout_sized_metaKind_none (T : Type) [Target T] (ty : Ty) (sz : Size) (al : Align)
     (hlay : ty.layout T = .ret (.Sized sz al)) : ty.metaKind = .None := by
+  rw [Ty.layout_eq_ret_iff_layout?] at hlay
   cases ty with
   | Int _ | Bool | Ptr _ | PatternedPrim _ _ => rfl
   | Tuple _ _ unsized =>
     cases unsized with
     | none => rfl
     | some tail =>
-      unfold Ty.layout at hlay
-      cases hl : tail.layout T with
-      | ret l =>
-        rw [hl] at hlay
-        simp only [Bind.bind, Specr.ITree.bind] at hlay
-        cases hlay
-      | vis q k =>
-        rw [hl] at hlay
-        simp only [Bind.bind, Specr.ITree.bind] at hlay
-        cases hlay
+      unfold Ty.layout? at hlay
+      cases hl : tail.layout? T <;> rw [hl] at hlay <;> cases hlay
   | Array _ _ => rfl
   | Slice elem =>
-    unfold Ty.layout at hlay
-    cases hl : elem.layout T with
-    | ret l =>
-      rw [hl] at hlay
-      cases l <;> simp only [Bind.bind, Specr.ITree.bind, LayoutStrategy.expectSize,
-        LayoutStrategy.expectAlign, specPanic] at hlay <;> cases hlay
-    | vis q k =>
-      rw [hl] at hlay
-      simp only [Bind.bind, Specr.ITree.bind] at hlay
-      cases hlay
+    unfold Ty.layout? at hlay
+    cases hl : elem.layout? T with
+    | none => rw [hl] at hlay; cases hlay
+    | some l => rw [hl] at hlay; cases l <;> cases hlay
   | Union _ _ _ _ | Enum _ _ _ _ _ => rfl
-  | TraitObject _ => unfold Ty.layout at hlay; cases hlay
+  | TraitObject _ => unfold Ty.layout? at hlay; cases hlay
 
 /-- Computing size of a sized type (`UnOp.ComputeSize ty` with unit metadata `()`). -/
 theorem iwp_evalValue_unOp_computeSize_sized {T : Type} [Target T]
@@ -2103,9 +2082,9 @@ theorem iwp_evalValue_unOp_computeSize_slice {T : Type} [Target T]
   rcases res1 with ⟨⟨v, op_ty⟩, th1⟩
   subst hv
   have hlay_slice : (Ty.Slice elem_ty).layout T = .ret (.Slice elem_size elem_align) := by
-    unfold Ty.layout
-    change Specr.ITree.bind (elem_ty.layout T) _ = _
-    rw [helay]; rfl
+    rw [Ty.layout_eq_ret_iff_layout?]
+    rw [Ty.layout_eq_ret_iff_layout?] at helay
+    simp [Ty.layout?, helay]
   have hmul := size_mulM_of_nonneg elem_size count hcnt
   have hbytes := size_mulNat_bytes elem_size count hcnt
   have hev : env.evalUnOpLang (.ComputeSize (.Slice elem_ty)) (.Int count, op_ty) =
@@ -2156,9 +2135,9 @@ theorem iwp_evalValue_unOp_computeAlign_slice {T : Type} [Target T]
   rcases res1 with ⟨⟨v, op_ty⟩, th1⟩
   subst hv
   have hlay_slice : (Ty.Slice elem_ty).layout T = .ret (.Slice elem_size elem_align) := by
-    unfold Ty.layout
-    change Specr.ITree.bind (elem_ty.layout T) _ = _
-    rw [helay]; rfl
+    rw [Ty.layout_eq_ret_iff_layout?]
+    rw [Ty.layout_eq_ret_iff_layout?] at helay
+    simp [Ty.layout?, helay]
   have hmul := size_mulM_of_nonneg elem_size count hcnt
   have hev : env.evalUnOpLang (.ComputeAlign (.Slice elem_ty)) (.Int count, op_ty) =
       pure (.Int elem_align.bytes, .Int (IntType.usizeTy T)) := by
@@ -2246,9 +2225,9 @@ theorem iwp_evalPlace_index_slice {T : Type} [Target T]
       pure ⟨elem_size.bytesNat * index.toNat⟩ := by
     change Specr.ITree.liftPanic (Functor.map Except.ok _) = _; rw [hmul_idx]; rfl
   have hlay_slice : (Ty.Slice elem_ty).layout T = .ret (.Slice elem_size elem_align) := by
-    unfold Ty.layout
-    change Specr.ITree.bind (elem_ty.layout T) _ = _
-    rw [helay]; rfl
+    rw [Ty.layout_eq_ret_iff_layout?]
+    rw [Ty.layout_eq_ret_iff_layout?] at helay
+    simp [Ty.layout?, helay]
   have h4 : (liftM (Ty.layout (Memory.T (BasicMem T)) (.Slice elem_ty)) : LangStepM (BasicMem T) LayoutStrategy) =
       pure (.Slice elem_size elem_align) := by
     change Specr.ITree.liftPanic (Functor.map Except.ok ((Ty.Slice elem_ty).layout T)) = _

@@ -18,11 +18,14 @@
      `import_llbc` MiniRust programs (`prog : MiniRust.Program`) under `[propext, Classical.choice,
      Quot.sound]` only, plus universal-oracle polymorphic adequacy (`aeneas_poly_universal_oracle_adequacy_x86_64`).
 -/
+import PolyMiniRust.MonoSpec
+import Tools.LlbcRegSyntax
 import Proofs.LLBC.Adequacy
 import Proofs.LLBC.ImportedAdequacy
 import Proofs.Aeneas.IrisWP.OwnStateSpecs
 import Proofs.Aeneas.IrisWP.StaticGlobals
 import Proofs.LLBC.Lib.CellAndArc
+import Proofs.Aeneas.LinkedCrate
 
 set_option autoImplicit false
 set_option relaxedAutoImplicit false
@@ -33,7 +36,15 @@ namespace Aeneas.IrisWP
 
 open _root_.Iris _root_.Iris.Std _root_.Iris.Algebra _root_.Iris.BI _root_.Iris.ProofMode
 open _root_.IrisITree
-open _root_.Specr _root_.MiniRust _root_.MiniRust.Poly _root_.MiniRust.Iris _root_.MiniRust.LLBC
+open _root_.Specr _root_.MiniRust _root_.MiniRust.Poly _root_.MiniRust.Iris
+open _root_.MiniRust.LLBC (
+  TypeDeclId FunDeclId GlobalDeclId TraitDeclId TraitImplId VariantId FieldId
+  LocalId BbId TypeVarId ConstVarId TraitClauseId AssocTypeId AssocConstId MethodId
+  IntTy UIntTy IntegerTy IntegerValue ScalarTy TargetInfo RefKind BuiltinTy DbVar
+  OverflowMode BinOp BorrowKind BuiltinFunId NullOp DropKind ItemMeta MarkerTraits
+  GlobalReloc RawDiscriminator RawReprOptions RuntimeChecks
+)
+open _root_.MiniRust.LLBC.Reg
 open _root_.LLBC _root_.LLBC.Poly _root_.LLBC.IrisExt _root_.LLBC.Lib
 open _root_.Aeneas.HiRel _root_.Aeneas.Stdlib _root_.Aeneas.Sym _root_.Aeneas.ITree
 
@@ -303,7 +314,7 @@ theorem threadWP_makeStartFunction_of_lfn_spec_sub
       iapply (LPlaceWP_wand κ0 γt γf (threadWP pc.env TermPost) MiniRust.Iris.NoErrPost 0) $$ [Hun Hp Hex] Hpl
       iintro %ret_place %rty ⟨%hrp, %hrty⟩
       subst hrp hrty
-      isplitr; · ipureintro; exact ⟨rfl, rfl⟩
+      isplitr; { ipureintro; exact ⟨rfl, rfl⟩ }
       isplitl [Hun]
       · dsimp only [stackPlace, ThinPointer.widen]; rw [hretPtr_eq]; iexact Hun
       ihave Hvl := lval_const_fnPointer κ0 γt γf (threadWP pc.env TermPost) MiniRust.Iris.NoErrPost 0
@@ -313,7 +324,7 @@ theorem threadWP_makeStartFunction_of_lfn_spec_sub
       iapply (LValWP_wand κ0 γt γf (threadWP pc.env TermPost) MiniRust.Iris.NoErrPost 0) $$ [Hp Hex] Hvl
       iintro %cval %_ ⟨%hcval, %_⟩
       subst hcval
-      isplitr; · ipureintro; exact hfrom
+      isplitr; { ipureintro; exact hfrom }
       ihave Hargs := LArgListWP_nil κ0 γt γf (threadWP pc.env TermPost) 0
         { stack := [] ++ [fr0], state := .Enabled, unwind_payloads := [] } (F := F) $$ []
       · itrivial
@@ -326,9 +337,9 @@ theorem threadWP_makeStartFunction_of_lfn_spec_sub
         refine ⟨hmain_wf', hmain_vs, hcc.symm, hret_loc, hcompat, ?_, ?_⟩
         · simp [hargs]
         · intro loc cval cty hmem; simp [hargs] at hmem
-      isplitr; · dsimp only [listSep]; itrivial
-      isplitr; · iexact Hms
-      isplitl [Hp]; · iexact Hp
+      isplitr; { dsimp only [listSep]; itrivial }
+      isplitr; { iexact Hms }
+      isplitl [Hp]; { iexact Hp }
       iintro %ret_val %caller_th' %hjmp Hpost_main _Hret_pts
       have hcth : caller_th' = { stack := [] ++ [fr0.jumpToBlock ⟨mkName 1⟩], state := .Enabled, unwind_payloads := [] } := by
         have h1 := hjmp.symm.trans (Thread.jumpToBlock_append_singleton [] fr0 .Enabled [] ⟨mkName 1⟩)
@@ -512,15 +523,15 @@ theorem aeneas_imported_crate_adequacy_gen
         ihave Hver := @Hverify Hinv Hmem Hout Hts Hlk γt pc rfl hpost.prog_eq
           hpost.stdout_eq hpost.stderr_eq $$ Hpool_u [Hglobs Hfuns' Hvts'] Htc Hlk_cnt Hout0 Herr0
         · unfold GlobalAndFnInitResources
-          isplitl [Hglobs]; · iexact Hglobs
-          isplitl [Hfuns']; · iexact Hfuns'
-          isplitr; · ipureintro; exact hfn_ptrs
-          isplitl [Hvts']; · iexact Hvts'
+          isplitl [Hglobs]; { iexact Hglobs }
+          isplitl [Hfuns']; { iexact Hfuns' }
+          isplitr; { ipureintro; exact hfn_ptrs }
+          isplitl [Hvts']; { iexact Hvts' }
           ipureintro; exact hvt_ptrs
         imod Hver with ⟨%_, %mainSpec, Hspec, Hpre, Hexit⟩
         imodintro
         iexists mainSpec
-        isplitr; · ipureintro; exact hMainAbi
+        isplitr; { ipureintro; exact hMainAbi }
         iframe Hspec Hpre Hexit)
   rcases hraw with ⟨angel, htrace⟩
   refine ⟨angel, fun k res hr => ?_⟩
@@ -551,7 +562,7 @@ theorem aeneas_imported_crate_adequacy_gen
 
 /-- **Flagship Closed `AeneasGF` `X86_64` Imported-Crate Adequacy (`aeneas_imported_crate_adequacy_x86_64`)**:
     Instantiates `aeneas_imported_crate_adequacy_gen` at closed `GF := AeneasGF` and `T := X86_64`
-    with zero axioms beyond `[propext, Classical.choice, Quot.sound]`! -/
+    under `[propext, Classical.choice, Quot.sound]` only! -/
 theorem aeneas_imported_crate_adequacy_x86_64
     {Eff : _root_.ITree.Effect.{0}}
     (prog : MiniRust.Program) (hInit : prog.InitOk X86_64 = true)
@@ -604,37 +615,122 @@ theorem aeneas_imported_crate_adequacy_x86_64
     hStartWrap hMainFn hMainAbi bundle horacle hpolyWf hexact hnoCycle allowAbort ExpectedIO
     main_itree Hverify
 
-/-- **Universal-Oracle Polymorphic Adequacy Corollary (`aeneas_poly_universal_oracle_adequacy_x86_64`)**:
-    Wraps `ImportedAdequacy.llbc_poly_verified_program_raw_1step_safety` with `aeneasTermPost`
-    and mask-split `NaPool` handling for arbitrary oracle-monomorphized bundles. -/
+/-- **One-Shot `LinkedCharonCrate` `X86_64` Adequacy Corollary (`linked_charon_crate_adequacy_x86_64`)**:
+    Composes `StaticGlobalInitBundle.to_main_init` (`M78`) directly with
+    `aeneas_imported_crate_adequacy_x86_64` (`M79`) so `M80..M90` showcases and AoC crates
+    discharge end-to-end `X86_64` machine adequacy (`allowAbort = false` supported) in a single
+    theorem application under `[propext, Classical.choice, Quot.sound]` (`[P3-3]`). -/
+theorem linked_charon_crate_adequacy_x86_64
+    {Eff : _root_.ITree.Effect.{0}}
+    (prog : MiniRust.Program) (hInit : prog.InitOk X86_64 = true)
+    (hwide : Target.WidePtrWf X86_64)
+    (tbl : MiniRust.Poly.MonoTables) (krate : Crate) (safeFunIds : List FunDeclId)
+    (mainFunId : FunDeclId) (mainName : FnName) (mainFn : MiniRust.Function)
+    (hStartWrap : prog.functions.get prog.start = some (MiniRust.Poly.makeStartFunction mainName))
+    (hMainKey : tbl.fnOfKey
+      { funId := mainFunId, env := { tyArgs := [], constArgs := [], traitArgs := [] } } =
+      some mainName)
+    (hMainFn : prog.functions.get mainName = some mainFn)
+    (hMainAbi : MainFnAbiOk mainFn)
+    (bundle : PolyBundle)
+    (horacle : OracleValid X86_64 prog bundle)
+    (hpolyWf : BundlePolyTysWf X86_64 prog bundle)
+    (hexact : ∀ declId, OracleDeclExactNonLegacy X86_64 prog bundle declId)
+    (hnoCycle : OracleNoCycleStubs bundle)
+    (allowAbort : Bool) (ExpectedIO : String → String → Prop)
+    (main_itree : Unit → _root_.ITree.ITree (termE ⊕ₑ Eff) Unit)
+    (Hlink : ∀ [InvGS AeneasGF] [BasicMemGS X86_64 AeneasGF] [OutputGS AeneasGF]
+        [ThreadStatusGS AeneasGF] [ParLockGS AeneasGF]
+        (γt : LLBCThreadId) (pc : ProgCtx X86_64),
+      pc.bundle = bundle → pc.env.prog = prog →
+      pc.env.stdout = .Stdout → pc.env.stderr = .Stderr →
+      (∀ fnName func, prog.functions.get fnName = some func →
+        ∃ fnPtr : MrThinPtr, FnPtrDomValid pc.env fnName fnPtr) →
+      (∀ vtName vt, prog.vtables.get vtName = some vt →
+        ∃ vtPtr : ThinPointer (BasicProvenance Unit), VTablePtrDomValid pc.env vtName vtPtr) →
+      ⊢ listSep (fn_init_res X86_64 pc.env) prog.functions.entries -∗
+        listSep (vtable_init_res X86_64 pc.env) prog.vtables.entries -∗
+        thread_count 1 -∗ par_lock_count 0 -∗
+        output_is .Stdout "" -∗ output_is .Stderr "" -∗
+        |={⊤}=> ∃ (MSpecs : LLBCThreadId → MagicSpecs AeneasGF Eff)
+            (gb : StaticGlobalInitBundle X86_64 AeneasGF Eff pc prog γt (↑unsyncN)),
+          ⌜∀ (sglob : StaticGlobalEnv X86_64 AeneasGF Eff pc),
+            AllLiteralSpecsMatch gb.litSpecs (sglob.entries.take gb.litSpecs.length) →
+            AllLazySpecsMatch gb.lazySpecs (sglob.entries.drop gb.litSpecs.length) →
+            sglob.LoansNodup → sglob.lockN = gb.lockN →
+            sglob.lockName? = gb.lockName? → sglob.prom4Cfg? = gb.prom4Cfg? →
+            Nonempty (Σ (lc : LinkedCharonCrate X86_64 AeneasGF Eff pc sglob tbl
+                (aeneasTermPost (GF := AeneasGF) allowAbort ExpectedIO) MSpecs krate safeFunIds),
+              PLift (lc.mainEntry.funId = mainFunId ∧ lc.main_itree = main_itree))⌝ ∗
+          wpWith (MSpecs γt) ⊤ (aeneasTermPost (GF := AeneasGF) allowAbort ExpectedIO) (main_itree ())
+            (fun () => iprop(aeneasTermPost (GF := AeneasGF) allowAbort ExpectedIO .MachineStop ∧
+              aeneasTermPost (GF := AeneasGF) allowAbort ExpectedIO .MemoryLeak))) :
+    ∃ (angel : AngelicResolver (BasicProvenance Unit) (Machine (BasicMem X86_64)) TerminationInfo),
+      ∀ (k : Nat) (res : RawTraceResult (Machine (BasicMem X86_64)) TerminationInfo),
+        RawMachineTrace (fun s => (Machine.step s).run) angel k
+          (Machine.new (BasicMem X86_64) prog () .Stdout .Stderr).run res →
+        (∀ d msg, res ≠ .panicked d msg) ∧
+        (∀ d info out err, res = .terminated d info out err →
+          d ≤ k ∧
+          (((info = .MachineStop ∨ info = .MemoryLeak) ∧ ExpectedIO out err) ∨
+            info = .Deadlock ∨ (allowAbort = true ∧ info = .Abort)) ∧
+          (∀ msg, info ≠ .Ub msg) ∧ (allowAbort = false → info ≠ .Abort) ∧ (∀ msg, info ≠ .IllFormed msg)) ∧
+        (∀ d m_k out_k err_k, res = .running d m_k out_k err_k →
+          d = k ∧
+          ∀ res1, RawTreeStep angel out_k err_k (Machine.step m_k).run res1 →
+            (∀ msg, res1 ≠ .panic msg) ∧
+            (∀ info out' err', res1 = .terminated info out' err' →
+              (((info = .MachineStop ∨ info = .MemoryLeak) ∧ ExpectedIO out' err') ∨
+                info = .Deadlock ∨ (allowAbort = true ∧ info = .Abort)) ∧
+              (∀ msg, info ≠ .Ub msg) ∧ (allowAbort = false → info ≠ .Abort) ∧ (∀ msg, info ≠ .IllFormed msg))) := by
+  refine aeneas_imported_crate_adequacy_x86_64 prog hInit hwide mainName mainFn
+    hStartWrap hMainFn hMainAbi bundle horacle hpolyWf hexact hnoCycle allowAbort ExpectedIO
+    main_itree fun γt pc hbun hprog hout herr => ?_
+  unfold GlobalAndFnInitResources
+  iintro Hpool ⟨Hglobs, Hfuns, %hfn_dom, Hvts, %hvt_dom⟩ Htc Hlk Hout0 Herr0
+  imod (Hlink γt pc hbun hprog hout herr hfn_dom hvt_dom)
+    $$ Hfuns Hvts Htc Hlk Hout0 Herr0 with ⟨%MSpecs, %gb, %hlink_ne, Hwp⟩
+  have hMainFn_pc : pc.env.prog.functions.get mainName = some mainFn := hprog ▸ hMainFn
+  imod (gb.to_main_init (TermPost := aeneasTermPost (GF := AeneasGF) allowAbort ExpectedIO)
+      (MSpecs := MSpecs) (krate := krate) (safeFunIds := safeFunIds)
+      hMainKey hMainFn_pc main_itree
+      (fun sglob h1 h2 h3 h4 h5 h6 => Classical.choice (hlink_ne sglob h1 h2 h3 h4 h5 h6)))
+    $$ [Hglobs Hpool Hwp] with ⟨%mainSpec, Hspec, Hpre, Hpost⟩
+  · iframe Hglobs Hpool Hwp
+  imodintro
+  iexists MSpecs, mainSpec
+  iframe Hspec Hpre Hpost
+
+/-- **Declarative `MonoInst` Polymorphic Adequacy Corollary (`aeneas_poly_universal_oracle_adequacy_x86_64`)**:
+    Proves raw `X86_64` 1-step machine adequacy (`aeneasTermPost` + mask-split `NaPool`) directly
+    over the declarative TCB monomorphization specification `MiniRust.Poly.MonoInst X86_64 bundle prog`
+    (`PolyMiniRust/MonoSpec.lean`, verifiable in the kernel via `checkMonoInst_sound`), with zero
+    `monomorphize?` or `withFreshClosures` dependency. -/
 theorem aeneas_poly_universal_oracle_adequacy_x86_64
     {GF : BundledGFunctors} [AeneasStdlibPreG GF]
-    (bundle : PolyBundle) (hids : PolyBundle.IdsWf bundle)
-    (fuel : Nat) (prog : Program)
-    (hmono : monomorphize? X86_64 bundle fuel = .ok prog)
+    (bundle : PolyBundle) (prog : Program)
+    (hmono : MiniRust.Poly.MonoInst X86_64 bundle prog)
     (hInit : prog.InitOk X86_64 = true)
-    (horacle : OracleValid X86_64 (traitsStubProgram bundle) bundle)
-    (hpolyWf : BundlePolyTysWf X86_64 prog bundle.withFreshClosures)
-    (hexact : ∀ declId, OracleDeclExactNonLegacy X86_64 prog bundle.withFreshClosures declId)
+    (horacle : OracleValid X86_64 prog bundle)
+    (hpolyWf : BundlePolyTysWf X86_64 prog bundle)
+    (hexact : ∀ declId, OracleDeclExactNonLegacy X86_64 prog bundle declId)
     (hOracle : OracleNoCycleStubs bundle)
-    (hfn_lt : prog.functions.entries.length < UInt32.size)
-    (hvt_lt : prog.vtables.entries.length < UInt32.size)
-    (hglob_lt : 1 + bundle.globals.foldl (fun m g => max m g.id) 0 + prog.globals.entries.length < UInt32.size)
     (hwide : Target.WidePtrWf X86_64)
     (allowAbort : Bool) (ExpectedIO : String → String → Prop)
     (hVerify : ∀ [InvGS GF] [BasicMemGS X86_64 GF]
         [OutputGS GF] [ThreadStatusGS GF] [ParLockGS GF]
         (γt : LLBCThreadId) (pc : ProgCtx X86_64)
-        (tbl : MonoTables) (mainId : Nat) (mainName : FnName)
+        (tbl : MiniRust.Poly.MonoTables) (mainId : Nat) (mainName : FnName)
         (pf : PolyFunction) (mainFn : Function),
-      pc.bundle = bundle.withFreshClosures →
+      pc.bundle = bundle →
       pc.env.prog = prog →
       pc.env.stdout = .Stdout →
       pc.env.stderr = .Stderr →
-      MonoBundleSoundSpec X86_64 bundle.withFreshClosures prog tbl mainId mainName →
-      findFun? bundle.withFreshClosures mainId = .ok pf →
+      MiniRust.Poly.MonoInstWith X86_64 bundle prog tbl mainId mainName →
+      findFun? bundle mainId = .ok pf →
       prog.functions.get mainName = some mainFn →
-      FunInstFull X86_64 bundle.withFreshClosures prog tbl pf { tyArgs := [], constArgs := [], traitArgs := [] } mainFn →
+      MiniRust.Poly.FunInst X86_64 bundle prog tbl pf
+        { funId := mainId, env := { tyArgs := [], constArgs := [], traitArgs := [] } } mainFn →
       ∃ (mainSpec : LFnSpec GF),
         ⊢ NaPool γt (↑unsyncN) -∗
           listSep (global_init_res X86_64 pc.env) prog.globals.entries -∗
@@ -673,10 +769,10 @@ theorem aeneas_poly_universal_oracle_adequacy_x86_64
               (((info = .MachineStop ∨ info = .MemoryLeak) ∧ ExpectedIO out' err') ∨
                 info = .Deadlock ∨ (allowAbort = true ∧ info = .Abort)) ∧
               (∀ msg, info ≠ .Ub msg) ∧ (allowAbort = false → info ≠ .Abort) ∧ (∀ msg, info ≠ .IllFormed msg))) := by
-  have hsound := monomorphize?_sound_full hmono hids hOracle hfn_lt hvt_lt hglob_lt
-  have horacle' := OracleValid.withFreshClosures (OracleValid.of_monomorphize? hmono horacle)
-  rcases hsound with ⟨tbl, mainId, mainName, hspec⟩
-  obtain ⟨pf, mainFn, hpf, hmain_get, hinst⟩ := hspec.main_funInstFull
+  rcases hmono with ⟨tbl, mainId, mainName, hspec⟩
+  obtain ⟨pf, mainFn, hpf, hmain_get, hinst⟩ :=
+    hspec.fns_ok { funId := mainId, env := { tyArgs := [], constArgs := [], traitArgs := [] } }
+      mainName hspec.main_entry
   have hsafeIO :
       SafeStepsIO (fun s => (Machine.step s).run) (aeneasTermOk allowAbort ExpectedIO) "" ""
         (Machine.new (BasicMem X86_64) prog () .Stdout .Stderr).run := by
@@ -686,10 +782,10 @@ theorem aeneas_poly_universal_oracle_adequacy_x86_64
       (fun info out err => aeneasTermPost_elim allowAbort ExpectedIO info out err) ?_
     intro Hinv Hmem Hout Hts Hlk γt m₀ start_fn ret_ty t₀ retPtr retId
     iintro Hpool %hpost Hres Htc Hlk_cnt Hout0 Herr0
-    let pc : ProgCtx X86_64 := mkProgCtx bundle.withFreshClosures prog m₀.toGlobalEnv
-      hpost.prog_eq horacle' hpolyWf hexact hOracle
+    let pc : ProgCtx X86_64 := mkProgCtx bundle prog m₀.toGlobalEnv
+      hpost.prog_eq horacle hpolyWf hexact hOracle
     have hstart : start_fn = makeStartFunction mainName := by
-      have h1 := hpost.start_fn_eq; rw [hspec.hstart_fn] at h1; exact (Option.some.inj h1).symm
+      have h1 := hpost.start_fn_eq; rw [hspec.start_fn] at h1; exact (Option.some.inj h1).symm
     obtain ⟨mainSpec, Hmain⟩ :=
       @hVerify Hinv Hmem Hout Hts Hlk γt pc tbl mainId mainName pf mainFn
         rfl hpost.prog_eq hpost.stdout_eq hpost.stderr_eq hspec hpf hmain_get hinst
@@ -715,7 +811,7 @@ theorem aeneas_poly_universal_oracle_adequacy_x86_64
     imod Hmain' with ⟨%hm_abi, Hspec, Hpre, Hexit⟩
     imodintro
     iexists mainSpec
-    isplitr; · ipureintro; exact hm_abi
+    isplitr; { ipureintro; exact hm_abi }
     iframe Hspec Hpre Hexit
   obtain ⟨angel, htrace⟩ := SafeStepsIO_to_raw_1step_safety X86_64 prog
     (aeneasTermOk allowAbort ExpectedIO) hsafeIO

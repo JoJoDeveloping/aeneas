@@ -17,7 +17,14 @@ namespace Aeneas.Elab
 
 open Aeneas.Sym
 open Aeneas.Sym.Checker
-open MiniRust.LLBC
+open MiniRust.LLBC (
+  TypeDeclId FunDeclId GlobalDeclId TraitDeclId TraitImplId VariantId FieldId
+  LocalId BbId TypeVarId ConstVarId TraitClauseId AssocTypeId AssocConstId MethodId
+  IntTy UIntTy IntegerTy IntegerValue ScalarTy TargetInfo RefKind BuiltinTy DbVar
+  OverflowMode BinOp BorrowKind BuiltinFunId NullOp DropKind ItemMeta MarkerTraits
+  GlobalReloc RawDiscriminator RawReprOptions RuntimeChecks
+)
+open MiniRust.LLBC.Reg
 open Aeneas.Std
 open Aeneas.ITree
 open _root_.ITree (Effect ITree ITreeF)
@@ -1212,7 +1219,7 @@ theorem tebApplyCopyUpd_lt_eq {Eff : Effect.{0}} {krate : Crate} {fd : FunDecl}
       ∀ s t, s < n₀ → tebApplyCopyUpd ctx n₀ y E s t = E s t := by
   intro y
   induction y using SymVal.ind with
-  | bool _ | int _ _ | char _ | fnDef _ | boxDerefPtr _ _ | borrowShr _ _ | borrowFake _ =>
+  | bool _ | int _ _ | char _ | fnDef _ | borrowShr _ _ | borrowFake _ =>
     intro _ _ _ _ _ _ _ _ _; rfl
   | sym s₀ t₀ =>
     intro n₀ n₁ y' nsy E hry s t hlt
@@ -1268,7 +1275,7 @@ theorem tebRefreshCopyVal?_syms_bound :
       (∀ σ τ, tebValHasTypedSym σ τ v' = true → nextSym ≤ σ ∧ σ < nextSym') := by
   intro v
   induction v using SymVal.ind with
-  | bool _ | int _ _ | char _ | fnDef _ | boxDerefPtr _ _ | borrowShr _ _ | borrowFake _ =>
+  | bool _ | int _ _ | char _ | fnDef _ | borrowShr _ _ | borrowFake _ =>
     intro v' ns₀ ns₁ ns hr
     simp only [dagPrep_refreshCopyVal?, Option.some.injEq, Prod.mk.injEq] at hr
     rcases hr with ⟨rfl, rfl, rfl⟩
@@ -1335,7 +1342,7 @@ theorem tebApplyCopyUpd_agree {Eff : Effect.{0}} {krate : Crate} {fd : FunDecl}
         (tebApplyCopyUpd ctx nextSym v Γ₁) (tebApplyCopyUpd ctx nextSym v Γ₂) := by
   intro v
   induction v using SymVal.ind with
-  | bool _ | int _ _ | char _ | fnDef _ | boxDerefPtr _ _ | borrowShr _ _ | borrowFake _ =>
+  | bool _ | int _ _ | char _ | fnDef _ | borrowShr _ _ | borrowFake _ =>
     intro P Γ₁ Γ₂ hP v' ns₀ ns₁ ns _ _ hr _ σ τ hmem
     simp only [dagPrep_refreshCopyVal?, Option.some.injEq, Prod.mk.injEq] at hr
     rcases hr with ⟨rfl, rfl, rfl⟩

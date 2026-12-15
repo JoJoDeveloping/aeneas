@@ -23,7 +23,13 @@ namespace Aeneas.Stdlib
 
 open _root_.Iris _root_.Iris.Std _root_.Iris.Algebra _root_.Iris.BI _root_.Iris.ProofMode
 open _root_.IrisITree
-open _root_.Specr _root_.MiniRust _root_.MiniRust.Poly _root_.MiniRust.Iris _root_.MiniRust.LLBC
+open _root_.Specr _root_.MiniRust _root_.MiniRust.Poly _root_.MiniRust.Iris
+open _root_.MiniRust.LLBC (TypeDeclId FunDeclId GlobalDeclId TraitDeclId TraitImplId VariantId
+  FieldId LocalId BbId TypeVarId ConstVarId TraitClauseId AssocTypeId AssocConstId MethodId IntTy
+  UIntTy IntegerTy IntegerValue ScalarTy TargetInfo RefKind BuiltinTy DbVar OverflowMode BinOp
+  BorrowKind BuiltinFunId NullOp DropKind ItemMeta MarkerTraits GlobalReloc RawDiscriminator
+  RawReprOptions RuntimeChecks TypePattern FnPtr)
+open _root_.MiniRust.LLBC.Reg (Crate FunDecl TypeDecl)
 open _root_.LLBC _root_.LLBC.Poly _root_.LLBC.IrisExt _root_.LLBC.Showcases
 open _root_.Aeneas.Std _root_.Aeneas.HiRel _root_.Aeneas.IrisWP _root_.Aeneas.Sym _root_.Aeneas.ITree
 
@@ -296,13 +302,13 @@ theorem placeInboundsFor_nodeRecHiTyRel_live {pc : ProgCtx X86_64} (p_node : MrP
       live_place_inbounds X86_64 p_node (Size.fromBytesConst 32) := by
   rw [placeInboundsFor_nodeRecHiTyRel]; iintro ⟨_, #H⟩; iexact H
 
-/-- Lift `nodeDropGlueSpec` (`VecHiRel.Node`) into `OwnStateSpecs.dropGlueFnSpec`, given the
-    8-byte field-1 `SpecInt.inBounds` witness for `Node.children` and 1-arg `mfn.args`. -/
+/-- Lift `nodeDropGlueSpec` (`VecHiRel.Node`) into `OwnStateSpecs.dropGlueFnSpec`, extracting
+    `0 < p_node.ptr.thin_pointer.addr` and the 8-byte field-1 `SpecInt.inBounds` witness for
+    `Node.children` directly from `PlaceInboundsFor (nodeRecHiTyRel Eff pc) p_node`. -/
 theorem dropGlueFnSpec_lfn_wp_of_nodeDropGlueSpec {pc : ProgCtx X86_64}
     (MSpecs : LLBCThreadId → MagicSpecs GF Eff) (TermPost : TerminationInfo → IProp GF)
-    (func : Function) (hargs_fn : ∃ argLoc, func.args = [argLoc])
-    (p_node : MrPlace) (n : Node) (Ψ : Unit → IProp GF)
-    (hinb8 : SpecInt.inBounds (p_node.ptr.thin_pointer.addr + 8) .Unsigned (Target.ptrSize X86_64) = true) :
+    (func : Function) (_hargs_fn : ∃ argLoc, func.args = [argLoc])
+    (p_node : MrPlace) (n : Node) (Ψ : Unit → IProp GF) :
     (∀ v_node : LLBCVal,
       lfn_wp pc TermPost func (nodeDropGlueSpec pc (.Raw .None) MSpecs TermPost p_node n v_node Ψ)) ⊢@{IProp GF}
       lfn_wp pc TermPost func (dropGlueFnSpec pc MSpecs TermPost (nodeRecHiTyRel (GF := GF) Eff pc) .None p_node n Ψ) := by
@@ -310,40 +316,24 @@ theorem dropGlueFnSpec_lfn_wp_of_nodeDropGlueSpec {pc : ProgCtx X86_64}
   iintro Hwp %γt %F %tid %callers %caller_fr %nb %ub %caller_ret_ptr %st %up
     %callee_fr %ret_ptr %arg_ptrs %args %callee_ret_ty %hp ⟨Hpre, Hpool⟩ Hret Hargs Hdst Hcont
   iunfold dropGlueFnSpec at Hpre
-  icases Hpre with ⟨%v_node, %⟨ha, hmeta, hal, hnz⟩, Hown, #Hinb, Hpool_u, Hwp_it⟩
+  icases Hpre with ⟨%v_node, %⟨ha, hmeta, hal, _hnz⟩, Hown, #Hinb, Hpool_u, Hwp_it⟩
   have hmeta' : p_node.ptr.metadata = none := (placeMetaOkFor_none_iff p_node).mp hmeta
   have h_inb_ent :
       PlaceInboundsFor (nodeRecHiTyRel (GF := GF) Eff pc) p_node ⊢@{IProp GF}
-        live_place_inbounds X86_64 p_node (Size.fromBytesConst 32) :=
-    placeInboundsFor_nodeRecHiTyRel_live p_node
-  icases h_inb_ent $$ Hinb with #Hinb'
-  have hlen_ap := hp.2.2.2.2.2.2.2.2.2.1
-  rw [ha] at hlen_ap
-  rcases hargs_fn with ⟨argLoc, hfloc_eq⟩
-  rcases arg_ptrs with _ | ⟨arg_ptr, _ | _⟩ <;> simp at hlen_ap
-  ihave Hargs := live_frame_args_pts_congr hfloc_eq rfl ha $$ Hargs
-  iapply threadWP_fupd
-  icases (extract_rawPtr_inbounds_of_frame_args1 callee_fr argLoc arg_ptr p_node) $$ Hargs with
-    ⟨%hinb0, Hargs⟩
-  have h_nz_pos : 0 < p_node.ptr.thin_pointer.addr := by
-    unfold SpecInt.inBounds SpecInt.bringInBounds at hinb0
-    rw [show (Target.ptrSize X86_64).isZero = false from rfl,
-      show (Target.ptrSize X86_64).raw = 8 from rfl] at hinb0
-    simp only [Bool.not_false, Bool.true_and, Bool.false_eq_true, ↓reduceIte, beq_iff_eq] at hinb0
-    dsimp only [Address] at hnz hinb0 ⊢
-    have hge0 : 0 ≤ p_node.ptr.thin_pointer.addr := by
-      rw [hinb0]; exact Int.emod_nonneg _ (by decide)
-    have hlt : ∀ {a : Int}, 0 ≤ a → a ≠ 0 → 0 < a := fun h1 h2 => by omega
-    exact hlt hge0 hnz
+        iprop(⌜SizedPlaceAddrBounds X86_64 p_node (Size.fromBytesConst 32) ⟨3⟩⌝ ∗
+          live_place_inbounds X86_64 p_node (Size.fromBytesConst 32)) := by
+    rw [placeInboundsFor_nodeRecHiTyRel p_node]
+  icases h_inb_ent $$ Hinb with ⟨%hbounds, #Hinb'⟩
+  have h_nz_pos : 0 < p_node.ptr.thin_pointer.addr := hbounds.1
+  have hinb8 : SpecInt.inBounds (p_node.ptr.thin_pointer.addr + 8) .Unsigned (Target.ptrSize X86_64) = true :=
+    hbounds.offset_inBounds (off := Size.fromBytesConst 8) (by decide)
   have h_drop_ent :
       ITREE_WP[MSpecs γt; TermPost] ((nodeRecHiTyRel (GF := GF) Eff pc).dropItree n) {{ Ψ }} ⊢@{IProp GF}
         ITREE_WP[MSpecs γt; TermPost] (nodeDropItree n) {{ Ψ }} := by
     rw [show (nodeRecHiTyRel (GF := GF) Eff pc).dropItree n = nodeDropItree n from rfl]
   icases h_drop_ent $$ Hwp_it with Hwp_it
-  imodintro
-  ihave Hargs := live_frame_args_pts_congr hfloc_eq.symm rfl ha.symm $$ Hargs
   iapply Hwp $$ %v_node %γt %F %tid %callers %caller_fr %nb %ub %caller_ret_ptr %st %up
-    %callee_fr %ret_ptr %([arg_ptr]) %args %callee_ret_ty [] [Hown Hpool_u Hwp_it Hpool] Hret Hargs Hdst [Hcont]
+    %callee_fr %ret_ptr %arg_ptrs %args %callee_ret_ty [] [Hown Hpool_u Hwp_it Hpool] Hret Hargs Hdst [Hcont]
   · ipureintro; exact hp
   · isplitr [Hpool]
     · iunfold nodeDropGlueSpec
@@ -363,20 +353,19 @@ theorem dropGlueFnSpec_lfn_wp_of_nodeDropGlueSpec {pc : ProgCtx X86_64}
 theorem dropGlueFnSpec_of_nodeDropGlueSpec {pc : ProgCtx X86_64}
     (MSpecs : LLBCThreadId → MagicSpecs GF Eff) (TermPost : TerminationInfo → IProp GF)
     (func : Function) (hargs_fn : ∃ argLoc, func.args = [argLoc])
-    (p_node : MrPlace) (n : Node) (Ψ : Unit → IProp GF)
-    (hinb8 : SpecInt.inBounds (p_node.ptr.thin_pointer.addr + 8) .Unsigned (Target.ptrSize X86_64) = true) :
+    (p_node : MrPlace) (n : Node) (Ψ : Unit → IProp GF) :
     (∀ v_node : LLBCVal,
       lfn_spec pc TermPost func (nodeDropGlueSpec pc (.Raw .None) MSpecs TermPost p_node n v_node Ψ)) ⊢@{IProp GF}
       lfn_spec pc TermPost func (dropGlueFnSpec pc MSpecs TermPost (nodeRecHiTyRel (GF := GF) Eff pc) .None p_node n Ψ) := by
   unfold lfn_spec
   iintro #Hspec; imodintro
-  iapply (dropGlueFnSpec_lfn_wp_of_nodeDropGlueSpec MSpecs TermPost func hargs_fn p_node n Ψ hinb8)
+  iapply (dropGlueFnSpec_lfn_wp_of_nodeDropGlueSpec MSpecs TermPost func hargs_fn p_node n Ψ)
   iintro %v_node; iapply Hspec
 
 /-- `CrateDropGlueEntry` soundness bridge for recursive `Node` (`VecHiRel.Node` with `children : Vec<Node>`):
     connects `nodeDropGlue_loeb_lfn_spec` (`VecDropWPCore`) with `OwnStateSpecs.dropGlueFnSpec`,
     discharging `SpecInt.inBounds (p_node.ptr.thin_pointer.addr + 8)` directly from
-    `PlaceInboundsFor (nodeRecHiTyRel Eff pc) p_node` under `hAllocNoWrap` (`BasicMem` non-wrapping). -/
+    `PlaceInboundsFor (nodeRecHiTyRel Eff pc) p_node`. -/
 theorem nodeDropGlue_crate_lfn_wp {pc : ProgCtx X86_64}
     (hwide : Target.WidePtrWf X86_64)
     (MSpecs : LLBCThreadId → MagicSpecs GF Eff) (TermPost : TerminationInfo → IProp GF)
@@ -439,11 +428,7 @@ theorem nodeDropGlue_crate_lfn_wp {pc : ProgCtx X86_64}
     (hr_wf : Function.Wf X86_64 rawVecDropFn pc.env.prog) (hr_vsz : rawVecDropFn.localsValidSize X86_64 = true)
     (hr_conv : vecDropFn.calling_convention = rawVecDropFn.calling_convention)
     (hr_ret : rawVecDropFn.locals.get rawVecDropFn.ret = some mrUnitTy)
-    (hr_args : rawVecDropFn.args = [c_raw]) (hr_a0 : rawVecDropFn.locals.get c_raw = some (.Ptr (.Raw .None)))
-    (hAllocNoWrap :
-      ∀ (id : AllocId) (kind : AllocationKind) (ba : Address) (asz : Size) (aal : Align),
-        alloc_info (T := X86_64) id kind ba asz aal ⊢@{IProp GF}
-          ⌜0 ≤ ba ∧ SpecInt.inBounds (ba + asz.bytes) .Unsigned (Target.ptrSize X86_64) = true⌝) :
+    (hr_args : rawVecDropFn.args = [c_raw]) (hr_a0 : rawVecDropFn.locals.get c_raw = some (.Ptr (.Raw .None))) :
     □ (∀ (p_c : MrPlace) (cs : List Node) (mv_v : MrValue) (ptr : MrPtr) (cap len : Int)
         (aid : AllocId) (allocSz : Size) (Φ : Unit → IProp GF),
       (∀ p_el n_el v_el Φ_el,
@@ -471,48 +456,12 @@ theorem nodeDropGlue_crate_lfn_wp {pc : ProgCtx X86_64}
     hvwf hvargs hvret hvstart hvt_ge hvt_nodup hvf0 hvf1 hvf_u hvbb0 hvbbWEl hvwEl hvbb1 hvbbWRaw hvwRaw hvbbRet
     hel_ptr hel_from hel_wf hel_vsz hel_conv hel_ret hel_args hel_a0
     hr_ptr hr_from hr_wf hr_vsz hr_conv hr_ret hr_args hr_a0 $$ Hpre
-  unfold lfn_wp live_fn_wp
-  iintro %γt %F %tid %callers %caller_fr %nb %ub %caller_ret_ptr %st %up
-    %callee_fr %ret_ptr %arg_ptrs %args %callee_ret_ty %hp ⟨Hdg, Hpool⟩ Hret Hargs Hdst Hcont
-  iunfold dropGlueFnSpec at Hdg
-  icases Hdg with ⟨%v_node, %⟨ha, hmeta, hal, hnz⟩, Hown, #Hinb, Hpool_u, Hwp_it⟩
-  have h_inb_ent :
-      PlaceInboundsFor (nodeRecHiTyRel (GF := GF) Eff pc) p_node ⊢@{IProp GF}
-        live_place_inbounds X86_64 p_node (Size.fromBytesConst 32) :=
-    placeInboundsFor_nodeRecHiTyRel_live p_node
-  icases h_inb_ent $$ Hinb with #Hinb'
-  have hinb_ent2 :
-      live_place_inbounds (GF := GF) X86_64 p_node (Size.fromBytesConst 32) ⊢@{IProp GF}
-        iprop(∃ id kind ba asz aal,
-          ⌜p_node.ptr.thin_pointer.provenance = some (id, ()) ∧
-            0 ≤ p_node.ptr.thin_pointer.addr - ba ∧
-            (p_node.ptr.thin_pointer.addr - ba) + (Size.fromBytesConst 32).bytes ≤ asz.bytes⌝ ∗
-          alloc_info (T := X86_64) id kind ba asz aal) := by
-    unfold live_place_inbounds; exact BI.entails_refl
-  icases hinb_ent2 $$ Hinb' with ⟨%id, %kind, %ba, %asz, %aal, ⟨%hprov, %hge, %hle⟩, #Hinfo⟩
-  icases (hAllocNoWrap id kind ba asz aal) $$ Hinfo with ⟨%hba0, %hinb_top⟩
-  have hinb8 : SpecInt.inBounds (p_node.ptr.thin_pointer.addr + 8) .Unsigned (Target.ptrSize X86_64) = true := by
-    have h32 : (Size.fromBytesConst 32).bytes = (32 : Int) := rfl
-    rw [h32] at hle
-    dsimp only [Address] at hge hle hba0 ⊢
-    exact specInt_inBounds_unsigned_le_sg (by omega) (by omega) hinb_top
-  ihave Hwp_lift : lfn_wp pc TermPost nodeDropFn
-      (dropGlueFnSpec pc MSpecs TermPost (nodeRecHiTyRel (GF := GF) Eff pc) .None p_node n Ψ) $$ []
-  · iapply (dropGlueFnSpec_lfn_wp_of_nodeDropGlueSpec (pc := pc) MSpecs TermPost nodeDropFn ⟨ln 1, hargs⟩ p_node n Ψ hinb8)
-    iintro %v_n
-    ihave H_sp := Hloeb $$ %p_node %n %v_n %Ψ
-    iunfold lfn_spec at H_sp
-    icases H_sp with #H_wp
-    iapply H_wp
-  irevert Hwp_lift; unfold lfn_wp live_fn_wp; iintro Hwp_lift
-  iapply Hwp_lift $$ %γt %F %tid %callers %caller_fr %nb %ub %caller_ret_ptr %st %up
-    %callee_fr %ret_ptr %arg_ptrs %args %callee_ret_ty [] [Hown Hpool_u Hwp_it Hpool] Hret Hargs Hdst Hcont
-  · ipureintro; exact hp
-  · isplitr [Hpool]
-    · iunfold dropGlueFnSpec; iexists v_node
-      isplitr; · ipureintro; exact ⟨ha, hmeta, hal, hnz⟩
-      iframe Hown Hinb Hpool_u Hwp_it
-    · iexact Hpool
+  iapply (dropGlueFnSpec_lfn_wp_of_nodeDropGlueSpec (pc := pc) MSpecs TermPost nodeDropFn ⟨ln 1, hargs⟩ p_node n Ψ)
+  iintro %v_n
+  ihave H_sp := Hloeb $$ %p_node %n %v_n %Ψ
+  iunfold lfn_spec at H_sp
+  icases H_sp with #H_wp
+  iapply H_wp
 
 end NodeDropGlueSection
 
@@ -556,12 +505,11 @@ private example {GF : BundledGFunctors} {hlc : HasLC}
     [LLBCBaseGS GF] {Eff : _root_.ITree.Effect.{0}} {pc : ProgCtx X86_64}
     (MSpecs : LLBCThreadId → MagicSpecs GF Eff) (TermPost : TerminationInfo → IProp GF)
     (func : Function) (hargs_fn : ∃ argLoc, func.args = [argLoc])
-    (p_node : MrPlace) (n : Node) (Ψ : Unit → IProp GF)
-    (hinb8 : SpecInt.inBounds (p_node.ptr.thin_pointer.addr + 8) .Unsigned (Target.ptrSize X86_64) = true) :
+    (p_node : MrPlace) (n : Node) (Ψ : Unit → IProp GF) :
     (∀ v_node : LLBCVal,
       lfn_spec pc TermPost func (nodeDropGlueSpec pc (.Raw .None) MSpecs TermPost p_node n v_node Ψ)) ⊢@{IProp GF}
       lfn_spec pc TermPost func (dropGlueFnSpec pc MSpecs TermPost (nodeRecHiTyRel (GF := GF) Eff pc) .None p_node n Ψ) :=
-  dropGlueFnSpec_of_nodeDropGlueSpec MSpecs TermPost func hargs_fn p_node n Ψ hinb8
+  dropGlueFnSpec_of_nodeDropGlueSpec MSpecs TermPost func hargs_fn p_node n Ψ
 
 end SanityCanaries
 

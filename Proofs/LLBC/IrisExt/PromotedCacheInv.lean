@@ -83,9 +83,9 @@ private theorem align_fromBytes_one_ci :
 
 private theorem u8_layout_ci (T : Type) [Target T] :
     (Ty.Int cacheU8IntTy).layout T = .ret (.Sized (Size.fromBytesConst 1) Align.ONE) := by
-  unfold Ty.layout IntType.align cacheU8IntTy
-  simp only [align_fromBytes_one_ci, Option.unwrapM, Pure.pure, Specr.ITree.pure]
-  rfl
+  rw [Ty.layout_eq_ret_iff_layout?]
+  unfold Ty.layout? IntType.align? cacheU8IntTy
+  simp [align_fromBytes_one_ci, align_one_min_ci]
 
 private theorem u8_layout?_ci (T : Type) [Target T] :
     (Ty.Int cacheU8IntTy).layout? T = some (.Sized (Size.fromBytesConst 1) Align.ONE) := by

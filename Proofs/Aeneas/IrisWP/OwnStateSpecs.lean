@@ -197,7 +197,13 @@ namespace Aeneas.IrisWP
 
 open _root_.Iris _root_.Iris.Std _root_.Iris.Algebra _root_.Iris.BI _root_.Iris.ProofMode
 open _root_.IrisITree
-open _root_.Specr _root_.MiniRust _root_.MiniRust.Poly _root_.MiniRust.Iris _root_.MiniRust.LLBC
+open _root_.Specr _root_.MiniRust _root_.MiniRust.Poly _root_.MiniRust.Iris
+open _root_.MiniRust.LLBC (TypeDeclId FunDeclId GlobalDeclId TraitDeclId TraitImplId VariantId
+  FieldId LocalId BbId TypeVarId ConstVarId TraitClauseId AssocTypeId AssocConstId MethodId IntTy
+  UIntTy IntegerTy IntegerValue ScalarTy TargetInfo RefKind BuiltinTy DbVar OverflowMode BinOp
+  BorrowKind BuiltinFunId NullOp DropKind ItemMeta MarkerTraits GlobalReloc RawDiscriminator
+  RawReprOptions RuntimeChecks TypePattern FnPtr)
+open _root_.MiniRust.LLBC.Reg (Crate FunDecl)
 open _root_.LLBC _root_.LLBC.Poly _root_.LLBC.IrisExt _root_.LLBC.Showcases
 open _root_.Aeneas.HiRel _root_.Aeneas.Stdlib _root_.Aeneas.Sym _root_.Aeneas.ITree
 
@@ -603,64 +609,177 @@ def mrEnumParts? (mv : MrValue) (ty_mr : _root_.MiniRust.Ty) :
     | none => none
   | _, _ => none
 
+/-- Helper decomposing MiniRust array values `.Tuple mvs` against `.Array elemTy count`. -/
+def mrArrayParts? (mv : MrValue) (ty_mr : _root_.MiniRust.Ty) :
+    Option (List MrValue × _root_.MiniRust.Ty) :=
+  match mv, ty_mr with
+  | .Tuple mvs, .Array elemTy count =>
+    if Int.ofNat mvs.length == count then some (mvs, elemTy) else none
+  | _, _ => none
+
+/-- Helper decomposing MiniRust slice element-value tuples `.Tuple mvs` against `.Slice elemTy`. -/
+def mrSliceParts? (mv : MrValue) (ty_mr : _root_.MiniRust.Ty) :
+    Option (List MrValue × _root_.MiniRust.Ty) :=
+  match mv, ty_mr with
+  | .Tuple mvs, .Slice elemTy => some (mvs, elemTy)
+  | _, _ => none
+
+/-- Pointee ownership for `&mut inner` at `p`: `live_place_pts` for sized types and
+    `SlicePlacePure` + per-element `live_place_pts` (`sliceElemPlace p elemSz i`) for `.Slice`. -/
+noncomputable def liveOwnedPointeePts (pc : ProgCtx T) (p : MrPlace)
+    (mv : MrValue) (ty_mr : _root_.MiniRust.Ty) : IProp GF :=
+  match ty_mr with
+  | .Slice elemTy_mr =>
+    match mv, elemTy_mr.layout? T with
+    | .Tuple mvs, some (.Sized elemSz elemAl) =>
+      iprop(⌜SlicePlacePure T p elemAl mvs.length⌝ ∗
+        [∗list] i ↦ mv_i ∈ mvs,
+          live_place_pts T pc.env (sliceElemPlace p elemSz i) (.own 1) mv_i elemTy_mr)
+    | _, _ => iprop(⌜False⌝)
+  | _ => live_place_pts T pc.env p (.own 1) mv ty_mr
+
+/-- Heap allocation token and pointee ownership for `Box<inner>`, covering both sized pointees
+    and unsized slice pointees `Box<[elem]>` (`p_heap.ptr.metadata = some (.ElementCount _)`). -/
+noncomputable def boxHeapPointeeRes (pc : ProgCtx T) (p_heap : MrPlace) (bid : AllocId)
+    (mv_in : MrValue) (ty_in : _root_.MiniRust.Ty) : IProp GF :=
+  match ty_in with
+  | .Slice elemTy_mr =>
+    match mv_in, elemTy_mr.layout? T with
+    | .Tuple mvs, some (.Sized elemSz elemAl) =>
+      let sz_total : Size := ⟨mvs.length * elemSz.raw⟩
+      iprop(⌜p_heap.ptr.thin_pointer.provenance = some (bid, ()) ∧
+          SlicePlacePure T p_heap elemAl mvs.length ∧
+          SpecInt.inBounds (p_heap.ptr.thin_pointer.addr + sz_total.bytes) .Unsigned (Target.ptrSize T) = true ∧
+          SpecInt.inBounds sz_total.bytes .Signed (Target.ptrSize T) = true⌝ ∗
+        stackSlotTok T bid .Heap p_heap.ptr.thin_pointer.addr sz_total elemAl ∗
+        [∗list] i ↦ mv_i ∈ mvs,
+          live_place_pts T pc.env (sliceElemPlace p_heap elemSz i) (.own 1) mv_i elemTy_mr)
+    | _, _ => iprop(⌜False⌝)
+  | _ =>
+    iprop(∃ (sz_in : Size) (al_in : Align),
+      ⌜p_heap.ptr.thin_pointer.provenance = some (bid, ()) ∧
+        p_heap.ptr.metadata = none ∧ p_heap.aligned = true ∧
+        0 < p_heap.ptr.thin_pointer.addr ∧
+        al_in.isAligned p_heap.ptr.thin_pointer.addr = true ∧
+        SpecInt.inBounds (p_heap.ptr.thin_pointer.addr + sz_in.bytes) .Unsigned (Target.ptrSize T) = true ∧
+        ty_in.layout? T = some (.Sized sz_in al_in)⌝ ∗
+      stackSlotTok T bid .Heap p_heap.ptr.thin_pointer.addr sz_in al_in ∗
+      live_place_pts T pc.env p_heap (.own 1) mv_in ty_in)
+
 mutual
-  /-- Pure `(mv, ty_mr)`-independent bind cursor stepper matching `SymTy` structure against
-      `CallBindCursor` (`underMut = false` at top level, `underShr = some ρ` inside unfolded `&'ρ`). -/
-  def popCallValBinds (underMut : Bool) (τ : SymTy) (cur : CallBindCursor T GF Eff pc)
-      (underShr : Option RegionVar := none) :
-      Bool × CallBindCursor T GF Eff pc :=
-    if !τ.hasBorrows && !(underShr.isSome && τ.hasBoxTop) then (true, cur)
-    else
-      match τ with
-      | .pattern base _ => popCallValBinds underMut base cur underShr
-      | .box inner =>
-        match underShr with
-        | some ρ_shr =>
-          let (ob, cur₁) := popCallCompoundShrBind cur ρ_shr
-          match ob with
-          | none => (false, cur₁)
-          | some _ => popCallValBinds underMut inner cur₁ (some ρ_shr)
-        | none => popCallValBinds underMut inner cur none
-      | .tuple elems => popCallValListBinds underMut elems cur underShr
-      | .ref ρ inner .Mut =>
-        if ρ == .erased then (false, cur)
-        else
-          let (ob, cur₁) := popCallMutBind underMut cur ρ
-          match ob with
-          | none => (false, cur₁)
-          | some _ => if !inner.hasBorrows then (true, cur₁) else popCallValBinds true inner cur₁ none
-      | .ref ρ inner .Shared =>
-        if !inner.hasBorrows then
-          let (ob, cur₁) := popCallShrBind cur ρ
-          (ob.isSome, cur₁)
-        else if ρ != .erased && inner.canUnfoldShared then
-          let (ob, cur₁) := popCallCompoundShrBind cur ρ
-          match ob with
-          | none => (false, cur₁)
-          | some _ => popCallValBinds underMut inner cur₁ (some ρ)
-        else (false, cur)
-      | .adt id rs ts cs trs =>
-        let (ok, _, cur₁) :=
-          popCallProjMutBindsForRegs underMut (SymTy.adt id rs ts cs trs).projMutActiveRegions cur
-        (ok, cur₁)
-      | _ => (false, cur)
-  termination_by (sizeOf τ, 0)
+  /-- Step `(mbs, cur)` in left-to-right DFS order through a transparent borrow-bearing ADT,
+      consuming per-region `MutPlaceBind`s from `mbs` and `ShrPlaceBind`/`CompoundShrPlaceBind`s
+      from `cur` (`[P1-3]`). -/
+  def popProjAdtBinds {krate : Crate} {fd : FunDecl} (krateEnv : Crate) (ctx : PolyTyCtx Eff krate fd) :
+      Nat → (τ : SymTy) → ctx.carrier τ →
+      (RegionVar → List (MutPlaceBind T GF Eff pc)) → CallBindCursor T GF Eff pc →
+      (underShr : Option RegionVar := none) →
+      Bool × (RegionVar → List (MutPlaceBind T GF Eff pc)) × CallBindCursor T GF Eff pc
+    | 0, _, _, mbs, cur, _ => (false, mbs, cur)
+    | fuel' + 1, τ, a_l1, mbs, cur, underShr =>
+      if !τ.hasBorrows && !(underShr.isSome && τ.hasBoxTop) then (true, mbs, cur)
+      else
+        match τ with
+        | .pattern base pat =>
+          popProjAdtBinds krateEnv ctx (fuel' + 1) base (cast (ctx.carrier_pattern base pat) a_l1) mbs cur underShr
+        | .box inner =>
+          match underShr with
+          | some ρ_shr =>
+            let (ob, cur₁) := popCallCompoundShrBind cur ρ_shr
+            match ob with
+            | none => (false, mbs, cur₁)
+            | some _ => popProjAdtBinds krateEnv ctx (fuel' + 1) inner (cast (ctx.carrier_box inner) a_l1) mbs cur₁ (some ρ_shr)
+          | none => popProjAdtBinds krateEnv ctx (fuel' + 1) inner (cast (ctx.carrier_box inner) a_l1) mbs cur none
+        | .tuple elems =>
+          popProjAdtBindsList krateEnv ctx (fuel' + 1) elems
+            (unpackRightProd ctx elems (cast (ctx.carrier_tuple elems) a_l1)) mbs cur underShr
+        | .array elem len =>
+          let xs : List (ctx.carrier elem) := cast (ctx.carrier_array elem len) a_l1
+          if xs.length == len then
+            popProjAdtBindsElemList krateEnv ctx (fuel' + 1) elem xs mbs cur underShr
+          else (false, mbs, cur)
+        | .slice elem =>
+          let xs : List (ctx.carrier elem) := cast (ctx.carrier_slice elem) a_l1
+          popProjAdtBindsElemList krateEnv ctx (fuel' + 1) elem xs mbs cur underShr
+        | .ref ρ inner .Mut =>
+          if ρ == .erased then (false, mbs, cur)
+          else
+            let (ob, mbs₁) := popMutPlaceBind mbs ρ
+            match ob with
+            | none => (false, mbs₁, cur)
+            | some _ =>
+              if !inner.hasBorrows then (true, mbs₁, cur)
+              else popProjAdtBinds krateEnv ctx (fuel' + 1) inner (cast (ctx.carrier_ref ρ inner .Mut) a_l1) mbs₁ cur none
+        | .ref ρ inner .Shared =>
+          if !inner.hasBorrows then
+            let (ob, cur₁) := popCallShrBind cur ρ
+            (ob.isSome, mbs, cur₁)
+          else if ρ != .erased && inner.canUnfoldShared then
+            let (ob, cur₁) := popCallCompoundShrBind cur ρ
+            match ob with
+            | none => (false, mbs, cur₁)
+            | some _ => popProjAdtBinds krateEnv ctx (fuel' + 1) inner (cast (ctx.carrier_ref ρ inner .Shared) a_l1) mbs cur₁ (some ρ)
+          else (false, mbs, cur)
+        | .adt id rs ts cs trs =>
+          match structFieldSymTys? krateEnv id rs ts cs trs with
+          | some fieldTys =>
+            match ctx.adtCodec.unpackStruct? id rs ts cs trs fieldTys a_l1 with
+            | some tup => popProjAdtBindsList krateEnv ctx fuel' fieldTys (unpackRightProd ctx fieldTys tup) mbs cur underShr
+            | none => (false, mbs, cur)
+          | none =>
+            match ctx.adtCodec.unpackVariant? id rs ts cs trs a_l1 with
+            | some (vid, disc, ⟨fts, tup⟩) =>
+              match enumAdtVariantFields? krateEnv [] id rs ts cs trs vid (some disc) ctx.aliasFuel with
+              | some (_, vFieldTys) =>
+                if hft : fts = vFieldTys then
+                  popProjAdtBindsList krateEnv ctx fuel' vFieldTys
+                    (unpackRightProd ctx vFieldTys (cast (congrArg (fun l => rightProdType (l.map ctx.carrier)) hft) tup))
+                    mbs cur underShr
+                else (false, mbs, cur)
+              | none => (false, mbs, cur)
+            | none => (false, mbs, cur)
+        | _ => (false, mbs, cur)
+  termination_by fuel τ _ _ _ _ => (fuel, sizeOf τ, 0, 0)
+  decreasing_by
+    all_goals
+      simp_wf
+      try (apply Prod.Lex.left; omega)
+      try (apply Prod.Lex.right; apply Prod.Lex.left; omega)
+
+  def popProjAdtBindsList {krate : Crate} {fd : FunDecl} (krateEnv : Crate) (ctx : PolyTyCtx Eff krate fd) :
+      Nat → List SymTy → List (Σ τ : SymTy, ctx.carrier τ) →
+      (RegionVar → List (MutPlaceBind T GF Eff pc)) → CallBindCursor T GF Eff pc →
+      (underShr : Option RegionVar := none) →
+      Bool × (RegionVar → List (MutPlaceBind T GF Eff pc)) × CallBindCursor T GF Eff pc
+    | _, [], [], mbs, cur, _ => (true, mbs, cur)
+    | fuel, τ :: τs, ⟨τ', a⟩ :: as', mbs, cur, underShr =>
+      if h : τ' = τ then
+        let (ok₁, mbs₁, cur₁) := popProjAdtBinds krateEnv ctx fuel τ (cast (congrArg ctx.carrier h) a) mbs cur underShr
+        let (ok₂, mbs₂, cur₂) := popProjAdtBindsList krateEnv ctx fuel τs as' mbs₁ cur₁ underShr
+        (ok₁ && ok₂, mbs₂, cur₂)
+      else (false, mbs, cur)
+    | _, _, _, mbs, cur, _ => (false, mbs, cur)
+  termination_by fuel τs _ _ _ _ => (fuel, sizeOf τs, 1, 0)
   decreasing_by
     all_goals simp_wf
-    all_goals try exact Nat.lt_of_lt_of_le (SymTy.mem_tuple_sizeOf_lt _) (by omega)
-    all_goals omega
+    · apply Prod.Lex.right; apply Prod.Lex.left; omega
+    · apply Prod.Lex.right; apply Prod.Lex.left; omega
 
-  def popCallValListBinds (underMut : Bool) (τs : List SymTy) (cur : CallBindCursor T GF Eff pc)
-      (underShr : Option RegionVar := none) :
-      Bool × CallBindCursor T GF Eff pc :=
-    match τs with
-    | [] => (true, cur)
-    | τ :: τs =>
-      let (ok₁, cur₁) := popCallValBinds underMut τ cur underShr
-      let (ok₂, cur₂) := popCallValListBinds underMut τs cur₁ underShr
-      (ok₁ && ok₂, cur₂)
-  termination_by (sizeOf τs, 1)
-  decreasing_by all_goals simp_wf; omega
+  def popProjAdtBindsElemList {krate : Crate} {fd : FunDecl} (krateEnv : Crate) (ctx : PolyTyCtx Eff krate fd) :
+      Nat → (elem : SymTy) → List (ctx.carrier elem) →
+      (RegionVar → List (MutPlaceBind T GF Eff pc)) → CallBindCursor T GF Eff pc →
+      (underShr : Option RegionVar := none) →
+      Bool × (RegionVar → List (MutPlaceBind T GF Eff pc)) × CallBindCursor T GF Eff pc
+    | _, _, [], mbs, cur, _ => (true, mbs, cur)
+    | fuel, elem, x :: xs, mbs, cur, underShr =>
+      let (ok₁, mbs₁, cur₁) := popProjAdtBinds krateEnv ctx fuel elem x mbs cur underShr
+      let (ok₂, mbs₂, cur₂) := popProjAdtBindsElemList krateEnv ctx fuel elem xs mbs₁ cur₁ underShr
+      (ok₁ && ok₂, mbs₂, cur₂)
+  termination_by fuel elem xs _ _ _ => (fuel, sizeOf elem, 1, xs.length)
+  decreasing_by
+    all_goals simp_wf
+    · apply Prod.Lex.right; apply Prod.Lex.right; apply Prod.Lex.left; omega
+    · apply Prod.Lex.right; apply Prod.Lex.right; apply Prod.Lex.right; omega
 end
 
 mutual
@@ -690,6 +809,14 @@ mutual
         | .tuple elems =>
           let a_list := unpackRightProd ctx elems (cast (ctx.carrier_tuple elems) a_l1)
           popCallValListBindsVal ctx opaqueSpec γt underMut elems a_list cur underShr
+        | .array elem len =>
+          let xs : List (ctx.carrier elem) := cast (ctx.carrier_array elem len) a_l1
+          if xs.length == len then
+            popCallValElemListBindsVal ctx opaqueSpec γt underMut elem xs cur underShr
+          else (false, cur)
+        | .slice elem =>
+          let xs : List (ctx.carrier elem) := cast (ctx.carrier_slice elem) a_l1
+          popCallValElemListBindsVal ctx opaqueSpec γt underMut elem xs cur underShr
         | .ref ρ inner .Mut =>
           if ρ == .erased then (false, cur)
           else
@@ -724,18 +851,25 @@ mutual
           else (false, cur)
         | .adt id rs ts cs trs =>
           if underMut then
-            let (ok, _, cur₁) :=
-              popCallProjMutBindsForRegs true (SymTy.adt id rs ts cs trs).projMutActiveRegions cur
-            (ok, cur₁)
+            if (opaqueSpec.ownAdt? ctx γt id rs ts cs trs a_l1 (.Tuple []) MiniRust.unitTy cur).isSome then
+              (true, cur)
+            else
+              let (ok_mut, adtMbs, cur₁) :=
+                popCallProjMutBindsForRegs true (SymTy.adt id rs ts cs trs).projMutActiveRegions cur
+              let (ok_sub, _, cur₂) :=
+                popProjAdtBinds krate ctx 32 (.adt id rs ts cs trs) a_l1 adtMbs cur₁ underShr
+              (ok_mut && ok_sub, cur₂)
           else
             match opaqueSpec.popAdt? ctx id rs ts cs trs a_l1 cur with
             | some cur₁ => (true, cur₁)
             | none =>
-              let (ok, _, cur₁) :=
+              let (ok_mut, adtMbs, cur₁) :=
                 popCallProjMutBindsForRegs false (SymTy.adt id rs ts cs trs).projMutActiveRegions cur
-              (ok, cur₁)
+              let (ok_sub, _, cur₂) :=
+                popProjAdtBinds krate ctx 32 (.adt id rs ts cs trs) a_l1 adtMbs cur₁ underShr
+              (ok_mut && ok_sub, cur₂)
         | _ => (false, cur)
-  termination_by τ _ _ _ => (sizeOf τ, 0)
+  termination_by τ _ _ _ => (sizeOf τ, 0, 0)
   decreasing_by
     all_goals simp_wf
     all_goals try exact Nat.lt_of_lt_of_le (SymTy.mem_tuple_sizeOf_lt _) (by omega)
@@ -754,8 +888,27 @@ mutual
         (ok₁ && ok₂, cur₂)
       else (false, cur)
     | _, _, cur, _ => (false, cur)
-  termination_by τs _ _ _ => (sizeOf τs, 1)
-  decreasing_by all_goals simp_wf; omega
+  termination_by τs _ _ _ => (sizeOf τs, 1, 0)
+  decreasing_by
+    all_goals simp_wf
+    · apply Prod.Lex.left; omega
+    · apply Prod.Lex.left; omega
+
+  def popCallValElemListBindsVal {krate : Crate} {fd : FunDecl}
+      (ctx : PolyTyCtx Eff krate fd) (opaqueSpec : OpaqueBorrowAdtSpec T GF Eff pc) (γt : LLBCThreadId)
+      (underMut : Bool) :
+      (elem : SymTy) → List (ctx.carrier elem) →
+      CallBindCursor T GF Eff pc → (underShr : Option RegionVar := none) → Bool × CallBindCursor T GF Eff pc
+    | _, [], cur, _ => (true, cur)
+    | elem, x :: xs, cur, underShr =>
+      let (ok₁, cur₁) := popCallValBindsVal ctx opaqueSpec γt underMut elem x cur underShr
+      let (ok₂, cur₂) := popCallValElemListBindsVal ctx opaqueSpec γt underMut elem xs cur₁ underShr
+      (ok₁ && ok₂, cur₂)
+  termination_by elem xs _ _ => (sizeOf elem, 1, xs.length)
+  decreasing_by
+    all_goals simp_wf
+    · apply Prod.Lex.right; apply Prod.Lex.left; omega
+    · apply Prod.Lex.right; apply Prod.Lex.right; omega
 end
 
 theorem popCallValBindsVal_borrowFree {krate : Crate} {fd : FunDecl}
@@ -803,72 +956,21 @@ theorem popCallValListBindsVal_cons {krate : Crate} {fd : FunDecl}
       (ok₁ && ok₂, cur₂) := by
   rw [popCallValListBindsVal.eq_def]; simp
 
-mutual
-  /-- Step per-region `MutPlaceBind` queues in left-to-right DFS order through a borrow-bearing ADT. -/
-  def popProjAdtMutBinds {krate : Crate} {fd : FunDecl} (krateEnv : Crate) (ctx : PolyTyCtx Eff krate fd) :
-      Nat → (τ : SymTy) → ctx.carrier τ →
-      (RegionVar → List (MutPlaceBind T GF Eff pc)) → Bool × (RegionVar → List (MutPlaceBind T GF Eff pc))
-    | 0, _, _, mbs => (false, mbs)
-    | fuel' + 1, τ, a_l1, mbs =>
-      if !τ.hasBorrows then (true, mbs)
-      else
-        match τ with
-        | .pattern base pat =>
-          popProjAdtMutBinds krateEnv ctx (fuel' + 1) base (cast (ctx.carrier_pattern base pat) a_l1) mbs
-        | .box inner =>
-          popProjAdtMutBinds krateEnv ctx (fuel' + 1) inner (cast (ctx.carrier_box inner) a_l1) mbs
-        | .tuple elems =>
-          popProjAdtMutBindsList krateEnv ctx (fuel' + 1) elems
-            (unpackRightProd ctx elems (cast (ctx.carrier_tuple elems) a_l1)) mbs
-        | .ref ρ inner .Mut =>
-          if ρ == .erased then (false, mbs)
-          else
-            let (ob, mbs₁) := popMutPlaceBind mbs ρ
-            match ob with
-            | none => (false, mbs₁)
-            | some _ =>
-              if !inner.hasBorrows then (true, mbs₁)
-              else popProjAdtMutBinds krateEnv ctx (fuel' + 1) inner (cast (ctx.carrier_ref ρ inner .Mut) a_l1) mbs₁
-        | .ref _ _ .Shared => (true, mbs)
-        | .adt id rs ts cs trs =>
-          match structFieldSymTys? krateEnv id rs ts cs trs with
-          | some fieldTys =>
-            match ctx.adtCodec.unpackStruct? id rs ts cs trs fieldTys a_l1 with
-            | some tup => popProjAdtMutBindsList krateEnv ctx fuel' fieldTys (unpackRightProd ctx fieldTys tup) mbs
-            | none => (false, mbs)
-          | none =>
-            match ctx.adtCodec.unpackVariant? id rs ts cs trs a_l1 with
-            | some (vid, disc, ⟨fts, tup⟩) =>
-              match enumAdtVariantFields? krateEnv [] id rs ts cs trs vid (some disc) ctx.aliasFuel with
-              | some (_, vFieldTys) =>
-                if hft : fts = vFieldTys then
-                  popProjAdtMutBindsList krateEnv ctx fuel' vFieldTys
-                    (unpackRightProd ctx vFieldTys (cast (congrArg (fun l => rightProdType (l.map ctx.carrier)) hft) tup)) mbs
-                else (false, mbs)
-              | none => (false, mbs)
-            | none => (false, mbs)
-        | _ => (false, mbs)
-  termination_by fuel τ _ _ => (fuel, sizeOf τ, 0)
-  decreasing_by
-    all_goals
-      simp_wf
-      try (apply Prod.Lex.left; omega)
-      try (apply Prod.Lex.right; apply Prod.Lex.left; omega)
+@[simp] theorem popCallValElemListBindsVal_nil {krate : Crate} {fd : FunDecl}
+    (ctx : PolyTyCtx Eff krate fd) (opaqueSpec : OpaqueBorrowAdtSpec T GF Eff pc) (γt : LLBCThreadId)
+    (underMut : Bool) (elem : SymTy) (cur : CallBindCursor T GF Eff pc) :
+    popCallValElemListBindsVal ctx opaqueSpec γt underMut elem [] cur = (true, cur) := by
+  rw [popCallValElemListBindsVal.eq_def]
 
-  def popProjAdtMutBindsList {krate : Crate} {fd : FunDecl} (krateEnv : Crate) (ctx : PolyTyCtx Eff krate fd) :
-      Nat → List SymTy → List (Σ τ : SymTy, ctx.carrier τ) →
-      (RegionVar → List (MutPlaceBind T GF Eff pc)) → Bool × (RegionVar → List (MutPlaceBind T GF Eff pc))
-    | _, [], [], mbs => (true, mbs)
-    | fuel, τ :: τs, ⟨τ', a⟩ :: as', mbs =>
-      if h : τ' = τ then
-        let (ok₁, mbs₁) := popProjAdtMutBinds krateEnv ctx fuel τ (cast (congrArg ctx.carrier h) a) mbs
-        let (ok₂, mbs₂) := popProjAdtMutBindsList krateEnv ctx fuel τs as' mbs₁
-        (ok₁ && ok₂, mbs₂)
-      else (false, mbs)
-    | _, _, _, mbs => (false, mbs)
-  termination_by fuel τs _ _ => (fuel, sizeOf τs, 1)
-  decreasing_by all_goals simp_wf; apply Prod.Lex.right; omega
-end
+theorem popCallValElemListBindsVal_cons {krate : Crate} {fd : FunDecl}
+    (ctx : PolyTyCtx Eff krate fd) (opaqueSpec : OpaqueBorrowAdtSpec T GF Eff pc) (γt : LLBCThreadId)
+    (underMut : Bool) (elem : SymTy) (x : ctx.carrier elem) (xs : List (ctx.carrier elem))
+    (cur : CallBindCursor T GF Eff pc) :
+    popCallValElemListBindsVal ctx opaqueSpec γt underMut elem (x :: xs) cur =
+      let (ok₁, cur₁) := popCallValBindsVal ctx opaqueSpec γt underMut elem x cur
+      let (ok₂, cur₂) := popCallValElemListBindsVal ctx opaqueSpec γt underMut elem xs cur₁
+      (ok₁ && ok₂, cur₂) := by
+  rw [popCallValElemListBindsVal.eq_def]
 
 mutual
   /-- Extract the left-to-right DFS list of `&'ρ mut inner` Layer-1 slot values inside `(τ, a_l1)`. -/
@@ -887,6 +989,14 @@ mutual
         | .tuple elems =>
           extractProjAdtMutSlotsAtList krateEnv ctx ρ (fuel' + 1) elems
             (unpackRightProd ctx elems (cast (ctx.carrier_tuple elems) a_l1))
+        | .array elem len =>
+          let xs : List (ctx.carrier elem) := cast (ctx.carrier_array elem len) a_l1
+          if xs.length == len then
+            extractProjAdtMutSlotsAtElemList krateEnv ctx ρ (fuel' + 1) elem xs
+          else none
+        | .slice elem =>
+          let xs : List (ctx.carrier elem) := cast (ctx.carrier_slice elem) a_l1
+          extractProjAdtMutSlotsAtElemList krateEnv ctx ρ (fuel' + 1) elem xs
         | .ref ρ' inner .Mut =>
           if ρ' == .erased then none
           else if ρ' == ρ then
@@ -915,7 +1025,7 @@ mutual
               | none => none
             | none => none
         | _ => none
-  termination_by fuel τ _ => (fuel, sizeOf τ, 0)
+  termination_by fuel τ _ => (fuel, sizeOf τ, 0, 0)
   decreasing_by
     all_goals
       simp_wf
@@ -934,8 +1044,26 @@ mutual
         | _, _ => none
       else none
     | _, _, _ => none
-  termination_by fuel τs _ => (fuel, sizeOf τs, 1)
-  decreasing_by all_goals simp_wf; apply Prod.Lex.right; omega
+  termination_by fuel τs _ => (fuel, sizeOf τs, 1, 0)
+  decreasing_by
+    all_goals simp_wf
+    · apply Prod.Lex.right; apply Prod.Lex.left; omega
+    · apply Prod.Lex.right; apply Prod.Lex.left; omega
+
+  def extractProjAdtMutSlotsAtElemList {krate : Crate} {fd : FunDecl}
+      (krateEnv : Crate) (ctx : PolyTyCtx Eff krate fd) (ρ : RegionVar) :
+      Nat → (elem : SymTy) → List (ctx.carrier elem) → Option (List (Σ t : SymTy, ctx.carrier t))
+    | _, _, [] => some []
+    | fuel, elem, x :: xs =>
+      match extractProjAdtMutSlotsAt krateEnv ctx ρ fuel elem x,
+            extractProjAdtMutSlotsAtElemList krateEnv ctx ρ fuel elem xs with
+      | some l₁, some l₂ => some (l₁ ++ l₂)
+      | _, _ => none
+  termination_by fuel elem xs => (fuel, sizeOf elem, 1, xs.length)
+  decreasing_by
+    all_goals simp_wf
+    · apply Prod.Lex.right; apply Prod.Lex.right; apply Prod.Lex.left; omega
+    · apply Prod.Lex.right; apply Prod.Lex.right; apply Prod.Lex.right; omega
 end
 
 mutual
@@ -965,12 +1093,18 @@ mutual
         | .ref ρ' inner .Mut =>
           if ρ' == .erased then ([], curNext)
           else
-            let (ob, _) := popCallMutBind underMut cur ρ'
+            let (ob, cur₁) := popCallMutBind underMut cur ρ'
             if ρ != .erased && ρ' != ρ && inner.hasBorrows && inner.nestedMutShapeOk &&
                 inner.containsRegion ρ then
-              match ob, inner.giveBackOrigProjTy? [ρ] with
-              | some b_outer, some innerOrig => ([(b_outer.loan, innerOrig)], curNext)
-              | _, _ => ([], curNext)
+              let (subLoans, _) :=
+                collectOuterMutLoansForInner ctx opaqueSpec γt ρ true inner
+                  (cast (ctx.carrier_ref ρ' inner .Mut) a_l1) cur₁ none
+              if !subLoans.isEmpty then
+                (subLoans, curNext)
+              else
+                match ob, inner.giveBackOrigProjTy? [ρ] with
+                | some b_outer, some innerOrig => ([(b_outer.loan, innerOrig)], curNext)
+                | _, _ => ([], curNext)
             else ([], curNext)
         | _ => ([], curNext)
   termination_by τ _ _ _ => (sizeOf τ, 0)
@@ -1004,50 +1138,65 @@ mutual
       (env : HiTypeEnv T GF Eff pc) (ctx : PolyTyCtx Eff krate fd) (bridge : HiCarrierBridge env ctx)
       (γt : LLBCThreadId) :
       Nat → (τ : SymTy) → ctx.carrier τ → MrValue → _root_.MiniRust.Ty →
-      (RegionVar → List (MutPlaceBind T GF Eff pc)) → (underShr : Option RegionVar := none) → IProp GF
-    | 0, _, _, _, _, _, _ => iprop(⌜False⌝)
-    | adtFuel' + 1, τ, a_l1, mv, ty_mr, mbs, underShr =>
+      (RegionVar → List (MutPlaceBind T GF Eff pc)) → CallBindCursor T GF Eff pc →
+      (underShr : Option RegionVar := none) → IProp GF
+    | 0, _, _, _, _, _, _, _ => iprop(⌜False⌝)
+    | adtFuel' + 1, τ, a_l1, mv, ty_mr, mbs, cur, underShr =>
       if !τ.hasBorrows && !(underShr.isSome && τ.hasBoxTop) then
         OwnBorrowFreeArg env ctx bridge γt τ a_l1 mv ty_mr
       else
         match τ with
         | .pattern base pat =>
           ownProjAdtValCore env ctx bridge γt (adtFuel' + 1) base
-            (cast (ctx.carrier_pattern base pat) a_l1) mv ty_mr mbs underShr
+            (cast (ctx.carrier_pattern base pat) a_l1) mv ty_mr mbs cur underShr
         | .box inner =>
           match underShr with
           | some ρ_shr =>
-            iprop(∃ (p_heap : MrPlace) (bid : AllocId) (sz_in : Size) (al_in : Align) (q : Qp)
-                (mv_in : MrValue) (ty_in : _root_.MiniRust.Ty),
-              ⌜mv = .Ptr p_heap.ptr ∧ p_heap.ptr.thin_pointer.provenance = some (bid, ()) ∧
-                p_heap.ptr.metadata = none ∧ p_heap.aligned = true ∧
-                0 < p_heap.ptr.thin_pointer.addr ∧ al_in.isAligned p_heap.ptr.thin_pointer.addr = true ∧
-                SpecInt.inBounds (p_heap.ptr.thin_pointer.addr + sz_in.bytes) .Unsigned (Target.ptrSize T) = true ∧
-                ty_in.layout? T = some (.Sized sz_in al_in)⌝ ∗
-              alloc_info (T := T) bid .Heap p_heap.ptr.thin_pointer.addr sz_in al_in ∗
-              (if sz_in.bytesNat = 0 then alloc_alive (T := T) bid .Heap sz_in (.own q) else emp) ∗
-              live_place_pts T pc.env p_heap (.own q) mv_in ty_in ∗
-              PlaceInboundsForTy T ty_in p_heap ∗
-              ownProjAdtValCore env ctx bridge γt (adtFuel' + 1) inner
-                (cast (ctx.carrier_box inner) a_l1) mv_in ty_in mbs (some ρ_shr))
+            let (ob, cur₁) := popCallCompoundShrBind cur ρ_shr
+            match ob with
+            | none => iprop(⌜False⌝)
+            | some b =>
+              iprop(∃ (bid : AllocId) (sz_in : Size) (al_in : Align),
+                ⌜mv = .Ptr b.place.ptr ∧ b.boxHeap? = some (bid, sz_in, al_in) ∧
+                  b.place.ptr.thin_pointer.provenance = some (bid, ()) ∧
+                  b.place.ptr.metadata = none ∧ b.place.aligned = true ∧
+                  0 < b.place.ptr.thin_pointer.addr ∧
+                  al_in.isAligned b.place.ptr.thin_pointer.addr = true ∧
+                  SpecInt.inBounds (b.place.ptr.thin_pointer.addr + sz_in.bytes) .Unsigned (Target.ptrSize T) = true ∧
+                  b.ty_in.layout? T = some (.Sized sz_in al_in) ∧
+                  b.innerTy.eraseSlotTy = inner.eraseSlotTy⌝ ∗
+                compoundShrPlaceBindRes pc b ∗
+                PlaceInboundsForTy T b.ty_in b.place ∗
+                ownProjAdtValCore env ctx bridge γt (adtFuel' + 1) inner
+                  (cast (ctx.carrier_box inner) a_l1) b.mv_in b.ty_in mbs cur₁ (some ρ_shr))
           | none =>
-            iprop(∃ (p_heap : MrPlace) (bid : AllocId) (sz_in : Size) (al_in : Align)
-                (mv_in : MrValue) (ty_in : _root_.MiniRust.Ty),
-              ⌜mv = .Ptr p_heap.ptr ∧ p_heap.ptr.thin_pointer.provenance = some (bid, ()) ∧
-                p_heap.ptr.metadata = none ∧ p_heap.aligned = true ∧ 0 < p_heap.ptr.thin_pointer.addr ∧
-                al_in.isAligned p_heap.ptr.thin_pointer.addr = true ∧
-                SpecInt.inBounds (p_heap.ptr.thin_pointer.addr + sz_in.bytes) .Unsigned (Target.ptrSize T) = true ∧
-                ty_in.layout? T = some (.Sized sz_in al_in)⌝ ∗
-              stackSlotTok T bid .Heap p_heap.ptr.thin_pointer.addr sz_in al_in ∗
-              live_place_pts T pc.env p_heap (.own 1) mv_in ty_in ∗
+            iprop(∃ (p_heap : MrPlace) (bid : AllocId) (mv_in : MrValue) (ty_in : _root_.MiniRust.Ty),
+              ⌜mv = .Ptr p_heap.ptr⌝ ∗
+              boxHeapPointeeRes pc p_heap bid mv_in ty_in ∗
               ownProjAdtValCore env ctx bridge γt (adtFuel' + 1) inner
-                (cast (ctx.carrier_box inner) a_l1) mv_in ty_in mbs none)
+                (cast (ctx.carrier_box inner) a_l1) mv_in ty_in mbs cur none)
         | .tuple elems =>
           match mrTupleParts? mv ty_mr with
           | some mrParts =>
             if _ : elems.length = mrParts.length then
               ownProjAdtValListCore env ctx bridge γt (adtFuel' + 1) elems
-                (unpackRightProd ctx elems (cast (ctx.carrier_tuple elems) a_l1)) mrParts mbs underShr
+                (unpackRightProd ctx elems (cast (ctx.carrier_tuple elems) a_l1)) mrParts mbs cur underShr
+            else iprop(⌜False⌝)
+          | none => iprop(⌜False⌝)
+        | .array elem len =>
+          let xs : List (ctx.carrier elem) := cast (ctx.carrier_array elem len) a_l1
+          match mrArrayParts? mv ty_mr with
+          | some (mvs, elemTy_mr) =>
+            if xs.length == len && mvs.length == len then
+              ownProjAdtValElemListCore env ctx bridge γt (adtFuel' + 1) elem xs mvs elemTy_mr mbs cur underShr
+            else iprop(⌜False⌝)
+          | none => iprop(⌜False⌝)
+        | .slice elem =>
+          let xs : List (ctx.carrier elem) := cast (ctx.carrier_slice elem) a_l1
+          match mrSliceParts? mv ty_mr with
+          | some (mvs, elemTy_mr) =>
+            if xs.length == mvs.length then
+              ownProjAdtValElemListCore env ctx bridge γt (adtFuel' + 1) elem xs mvs elemTy_mr mbs cur underShr
             else iprop(⌜False⌝)
           | none => iprop(⌜False⌝)
         | .ref ρ inner .Mut =>
@@ -1075,31 +1224,40 @@ mutual
                     b.innerTy = inner ∧ b.innerTy.hasBorrows = true ∧
                     env.resolve? b.innerTy = none ∧
                     b.H_in.semInterp.resolvedTy.ty.layout? T = some pt.layout⌝ ∗
-                  (b.loan ↦addr b.place) ∗ live_place_pts T pc.env b.place (.own 1) mv_in b.ty_mr ∗
+                  (b.loan ↦addr b.place) ∗ liveOwnedPointeePts pc b.place mv_in b.ty_mr ∗
                   PlaceInboundsForTy T b.ty_mr b.place ∗
                   ownProjAdtValCore env ctx bridge γt (adtFuel' + 1) inner
-                    (cast (ctx.carrier_ref ρ inner .Mut) a_l1) mv_in b.ty_mr mbs₁ none)
+                    (cast (ctx.carrier_ref ρ inner .Mut) a_l1) mv_in b.ty_mr mbs₁ cur none)
         | .ref ρ inner .Shared =>
           if !inner.hasBorrows then
-            match hres : env.resolve? inner with
+            let (ob, _) := popCallShrBind cur ρ
+            match ob with
             | none => iprop(⌜False⌝)
-            | some H_in =>
-              iprop(∃ (place : MrPlace) (loan : LLBC.Loan) (q : Qp) (a_hi : H_in.HiTy)
-                  (w : H_in.ShrWit) (u : LLBCVal),
-                ⌜mv = .Ptr place.ptr ∧
-                  ty_mr = .Ptr (.Ref .Immutable H_in.semInterp.resolvedTy.pointee) ∧
-                  place.aligned = true ∧
-                  bridge.rel inner H_in hres (cast (ctx.carrier_ref ρ inner .Shared) a_l1) a_hi⌝ ∗
-                (loan ↦addr place) ∗ H_in.shrHiPlace γt q place a_hi w u ∗ PlaceInboundsFor H_in place)
-          else if inner.canUnfoldShared then
-            iprop(∃ (place : MrPlace) (loan : LLBC.Loan) (q : Qp)
-                (mv_in : MrValue) (ty_in : _root_.MiniRust.Ty) (pt : PointeeInfo),
-              ⌜mv = .Ptr place.ptr ∧ ty_mr = .Ptr (.Ref .Immutable pt) ∧
-                ty_in.layout? T = some pt.layout ∧ place.aligned = true⌝ ∗
-              (loan ↦addr place) ∗ live_place_pts T pc.env place (.own q) mv_in ty_in ∗
-              PlaceInboundsForTy T ty_in place ∗
-              ownProjAdtValCore env ctx bridge γt (adtFuel' + 1) inner
-                (cast (ctx.carrier_ref ρ inner .Shared) a_l1) mv_in ty_in mbs (some ρ))
+            | some b =>
+              match hres : env.resolve? inner with
+              | none => iprop(⌜False⌝)
+              | some H_in =>
+                iprop(∃ hH : b.H_in = H_in,
+                  ⌜mv = .Ptr b.place.ptr ∧
+                    ty_mr = .Ptr (.Ref .Immutable H_in.semInterp.resolvedTy.pointee) ∧
+                    b.place.aligned = true ∧ b.innerTy.eraseSlotTy = inner.eraseSlotTy ∧
+                    b.innerTy.hasBorrows = false ∧
+                    bridge.rel inner H_in hres (cast (ctx.carrier_ref ρ inner .Shared) a_l1) (hH ▸ b.a_hi)⌝ ∗
+                  (b.loan ↦addr b.place) ∗ b.H_in.shrHiPlace γt b.q b.place b.a_hi b.w b.u ∗ PlaceInboundsFor b.H_in b.place)
+          else if ρ != .erased && inner.canUnfoldShared then
+            let (ob, cur₁) := popCallCompoundShrBind cur ρ
+            match ob with
+            | none => iprop(⌜False⌝)
+            | some b =>
+              iprop(∃ pt : PointeeInfo,
+                ⌜mv = .Ptr b.place.ptr ∧ ty_mr = .Ptr (.Ref .Immutable pt) ∧
+                  b.boxHeap? = none ∧
+                  b.ty_in.layout? T = some pt.layout ∧ b.place.aligned = true ∧
+                  b.innerTy.eraseSlotTy = inner.eraseSlotTy ∧ b.innerTy.hasBorrows = true⌝ ∗
+                (b.loan ↦addr b.place) ∗ live_place_pts T pc.env b.place (.own b.q) b.mv_in b.ty_in ∗
+                PlaceInboundsForTy T b.ty_in b.place ∗
+                ownProjAdtValCore env ctx bridge γt (adtFuel' + 1) inner
+                  (cast (ctx.carrier_ref ρ inner .Shared) a_l1) b.mv_in b.ty_in mbs cur₁ (some ρ))
           else iprop(⌜False⌝)
         | .adt id rs ts cs trs =>
           match structFieldSymTys? env.krate id rs ts cs trs with
@@ -1108,7 +1266,7 @@ mutual
             | some tup, some mrParts =>
               if _ : fieldTys.length = mrParts.length then
                 ownProjAdtValListCore env ctx bridge γt adtFuel' fieldTys
-                  (unpackRightProd ctx fieldTys tup) mrParts mbs underShr
+                  (unpackRightProd ctx fieldTys tup) mrParts mbs cur underShr
               else iprop(⌜False⌝)
             | _, _ => iprop(⌜False⌝)
           | none =>
@@ -1122,14 +1280,14 @@ mutual
                       ownProjAdtValListCore env ctx bridge γt adtFuel' vFieldTys
                         (unpackRightProd ctx vFieldTys
                           (cast (congrArg (fun l => rightProdType (l.map ctx.carrier)) hft) tup))
-                        mrParts mbs underShr
+                        mrParts mbs cur underShr
                     else iprop(⌜False⌝)
                   else iprop(⌜False⌝)
                 | none => iprop(⌜False⌝)
               else iprop(⌜False⌝)
             | _, _ => iprop(⌜False⌝)
         | _ => iprop(⌜False⌝)
-  termination_by adtFuel τ _ _ _ _ _ => (adtFuel, sizeOf τ, 0)
+  termination_by adtFuel τ _ _ _ _ _ _ => (adtFuel, sizeOf τ, 0, 0)
   decreasing_by
     all_goals
       simp_wf
@@ -1141,19 +1299,41 @@ mutual
       (γt : LLBCThreadId) :
       Nat → (τs : List SymTy) → List (Σ τ : SymTy, ctx.carrier τ) →
       List (MrValue × _root_.MiniRust.Ty) → (RegionVar → List (MutPlaceBind T GF Eff pc)) →
-      (underShr : Option RegionVar := none) → IProp GF
-    | _, [], [], [], _, _ => iprop(emp)
-    | adtFuel, τ :: τs, ⟨τ', a⟩ :: as', (mv, ty_mr) :: mrs, mbs, underShr =>
+      CallBindCursor T GF Eff pc → (underShr : Option RegionVar := none) → IProp GF
+    | _, [], [], [], _, _, _ => iprop(emp)
+    | adtFuel, τ :: τs, ⟨τ', a⟩ :: as', (mv, ty_mr) :: mrs, mbs, cur, underShr =>
       if h : τ' = τ then
         let a_c := cast (congrArg ctx.carrier h) a
-        let P_hd := ownProjAdtValCore env ctx bridge γt adtFuel τ a_c mv ty_mr mbs underShr
-        let mbs₁ := (popProjAdtMutBinds env.krate ctx adtFuel τ a_c mbs).2
-        let P_tl := ownProjAdtValListCore env ctx bridge γt adtFuel τs as' mrs mbs₁ underShr
+        let P_hd := ownProjAdtValCore env ctx bridge γt adtFuel τ a_c mv ty_mr mbs cur underShr
+        let step := popProjAdtBinds env.krate ctx adtFuel τ a_c mbs cur underShr
+        let P_tl := ownProjAdtValListCore env ctx bridge γt adtFuel τs as' mrs step.2.1 step.2.2 underShr
         iprop(P_hd ∗ P_tl)
       else iprop(⌜False⌝)
-    | _, _, _, _, _, _ => iprop(⌜False⌝)
-  termination_by adtFuel τs _ _ _ _ => (adtFuel, sizeOf τs, 1)
-  decreasing_by all_goals simp_wf; apply Prod.Lex.right; omega
+    | _, _, _, _, _, _, _ => iprop(⌜False⌝)
+  termination_by adtFuel τs _ _ _ _ _ => (adtFuel, sizeOf τs, 1, 0)
+  decreasing_by
+    all_goals simp_wf
+    · apply Prod.Lex.right; apply Prod.Lex.left; omega
+    · apply Prod.Lex.right; apply Prod.Lex.left; omega
+
+  noncomputable def ownProjAdtValElemListCore {krate : Crate} {fd : FunDecl}
+      (env : HiTypeEnv T GF Eff pc) (ctx : PolyTyCtx Eff krate fd) (bridge : HiCarrierBridge env ctx)
+      (γt : LLBCThreadId) :
+      Nat → (elem : SymTy) → List (ctx.carrier elem) →
+      List MrValue → _root_.MiniRust.Ty → (RegionVar → List (MutPlaceBind T GF Eff pc)) →
+      CallBindCursor T GF Eff pc → (underShr : Option RegionVar := none) → IProp GF
+    | _, _, [], [], _, _, _, _ => iprop(emp)
+    | adtFuel, elem, x :: xs, mv :: mvs, elemTy_mr, mbs, cur, underShr =>
+      let P_hd := ownProjAdtValCore env ctx bridge γt adtFuel elem x mv elemTy_mr mbs cur underShr
+      let step := popProjAdtBinds env.krate ctx adtFuel elem x mbs cur underShr
+      let P_tl := ownProjAdtValElemListCore env ctx bridge γt adtFuel elem xs mvs elemTy_mr step.2.1 step.2.2 underShr
+      iprop(P_hd ∗ P_tl)
+    | _, _, _, _, _, _, _, _ => iprop(⌜False⌝)
+  termination_by adtFuel elem xs _ _ _ _ _ => (adtFuel, sizeOf elem, 1, xs.length)
+  decreasing_by
+    all_goals simp_wf
+    · apply Prod.Lex.right; apply Prod.Lex.right; apply Prod.Lex.left; omega
+    · apply Prod.Lex.right; apply Prod.Lex.right; apply Prod.Lex.right; omega
 end
 
 mutual
@@ -1162,63 +1342,71 @@ mutual
   noncomputable def ownCallValCore {krate : Crate} {fd : FunDecl}
       (env : HiTypeEnv T GF Eff pc) (ctx : PolyTyCtx Eff krate fd) (bridge : HiCarrierBridge env ctx)
       (opaqueSpec : OpaqueBorrowAdtSpec T GF Eff pc) (γt : LLBCThreadId) :
-      Nat → Bool → Bool → (τ : SymTy) → ctx.carrier τ → MrValue → _root_.MiniRust.Ty →
+      Nat → Bool → (τ : SymTy) → ctx.carrier τ → MrValue → _root_.MiniRust.Ty →
       CallBindCursor T GF Eff pc → (underShr : Option RegionVar := none) → IProp GF
-    | 0, _, _, _, _, _, _, _, _ => iprop(⌜False⌝)
-    | adtFuel' + 1, underMut, inProjAdt, τ, a_l1, mv, ty_mr, cur, underShr =>
+    | 0, _, _, _, _, _, _, _ => iprop(⌜False⌝)
+    | adtFuel' + 1, underMut, τ, a_l1, mv, ty_mr, cur, underShr =>
       if !τ.hasBorrows && !(underShr.isSome && τ.hasBoxTop) then
         OwnBorrowFreeArg env ctx bridge γt τ a_l1 mv ty_mr
       else
         match τ with
         | .pattern base pat =>
-          ownCallValCore env ctx bridge opaqueSpec γt (adtFuel' + 1) underMut inProjAdt
+          ownCallValCore env ctx bridge opaqueSpec γt (adtFuel' + 1) underMut
             base (cast (ctx.carrier_pattern base pat) a_l1) mv ty_mr cur underShr
         | .box inner =>
           match underShr with
           | some ρ_shr =>
-            if inProjAdt then iprop(⌜False⌝)
-            else
-              let (ob, cur₁) := popCallCompoundShrBind cur ρ_shr
-              match ob with
-              | none => iprop(⌜False⌝)
-              | some b =>
-                iprop(∃ (bid : AllocId) (sz_in : Size) (al_in : Align),
-                  ⌜mv = .Ptr b.place.ptr ∧ b.boxHeap? = some (bid, sz_in, al_in) ∧
-                    b.place.ptr.thin_pointer.provenance = some (bid, ()) ∧
-                    b.place.ptr.metadata = none ∧ b.place.aligned = true ∧
-                    0 < b.place.ptr.thin_pointer.addr ∧
-                    al_in.isAligned b.place.ptr.thin_pointer.addr = true ∧
-                    SpecInt.inBounds (b.place.ptr.thin_pointer.addr + sz_in.bytes) .Unsigned (Target.ptrSize T) = true ∧
-                    b.ty_in.layout? T = some (.Sized sz_in al_in) ∧
-                    b.innerTy.eraseSlotTy = inner.eraseSlotTy⌝ ∗
-                  compoundShrPlaceBindRes pc b ∗
-                  PlaceInboundsForTy T b.ty_in b.place ∗
-                  ownCallValCore env ctx bridge opaqueSpec γt (adtFuel' + 1) underMut false inner
-                    (cast (ctx.carrier_box inner) a_l1) b.mv_in b.ty_in cur₁ (some ρ_shr))
+            let (ob, cur₁) := popCallCompoundShrBind cur ρ_shr
+            match ob with
+            | none => iprop(⌜False⌝)
+            | some b =>
+              iprop(∃ (bid : AllocId) (sz_in : Size) (al_in : Align),
+                ⌜mv = .Ptr b.place.ptr ∧ b.boxHeap? = some (bid, sz_in, al_in) ∧
+                  b.place.ptr.thin_pointer.provenance = some (bid, ()) ∧
+                  b.place.ptr.metadata = none ∧ b.place.aligned = true ∧
+                  0 < b.place.ptr.thin_pointer.addr ∧
+                  al_in.isAligned b.place.ptr.thin_pointer.addr = true ∧
+                  SpecInt.inBounds (b.place.ptr.thin_pointer.addr + sz_in.bytes) .Unsigned (Target.ptrSize T) = true ∧
+                  b.ty_in.layout? T = some (.Sized sz_in al_in) ∧
+                  b.innerTy.eraseSlotTy = inner.eraseSlotTy⌝ ∗
+                compoundShrPlaceBindRes pc b ∗
+                PlaceInboundsForTy T b.ty_in b.place ∗
+                ownCallValCore env ctx bridge opaqueSpec γt (adtFuel' + 1) underMut inner
+                  (cast (ctx.carrier_box inner) a_l1) b.mv_in b.ty_in cur₁ (some ρ_shr))
           | none =>
-            iprop(∃ (p_heap : MrPlace) (bid : AllocId) (sz_in : Size) (al_in : Align)
-                (mv_in : MrValue) (ty_in : _root_.MiniRust.Ty),
-              ⌜mv = .Ptr p_heap.ptr ∧ p_heap.ptr.thin_pointer.provenance = some (bid, ()) ∧
-                p_heap.ptr.metadata = none ∧ p_heap.aligned = true ∧ 0 < p_heap.ptr.thin_pointer.addr ∧
-                al_in.isAligned p_heap.ptr.thin_pointer.addr = true ∧
-                SpecInt.inBounds (p_heap.ptr.thin_pointer.addr + sz_in.bytes) .Unsigned (Target.ptrSize T) = true ∧
-                ty_in.layout? T = some (.Sized sz_in al_in)⌝ ∗
-              stackSlotTok T bid .Heap p_heap.ptr.thin_pointer.addr sz_in al_in ∗
-              live_place_pts T pc.env p_heap (.own 1) mv_in ty_in ∗
-              ownCallValCore env ctx bridge opaqueSpec γt (adtFuel' + 1) underMut inProjAdt
+            iprop(∃ (p_heap : MrPlace) (bid : AllocId) (mv_in : MrValue) (ty_in : _root_.MiniRust.Ty),
+              ⌜mv = .Ptr p_heap.ptr⌝ ∗
+              boxHeapPointeeRes pc p_heap bid mv_in ty_in ∗
+              ownCallValCore env ctx bridge opaqueSpec γt (adtFuel' + 1) underMut
                 inner (cast (ctx.carrier_box inner) a_l1) mv_in ty_in cur none)
         | .tuple elems =>
           match mrTupleParts? mv ty_mr with
           | some mrParts =>
             if _ : elems.length = mrParts.length then
-              ownCallValListCore env ctx bridge opaqueSpec γt (adtFuel' + 1) underMut inProjAdt
+              ownCallValListCore env ctx bridge opaqueSpec γt (adtFuel' + 1) underMut
                 elems (unpackRightProd ctx elems (cast (ctx.carrier_tuple elems) a_l1)) mrParts cur underShr
+            else iprop(⌜False⌝)
+          | none => iprop(⌜False⌝)
+        | .array elem len =>
+          let xs : List (ctx.carrier elem) := cast (ctx.carrier_array elem len) a_l1
+          match mrArrayParts? mv ty_mr with
+          | some (mvs, elemTy_mr) =>
+            if xs.length == len && mvs.length == len then
+              ownCallValElemListCore env ctx bridge opaqueSpec γt (adtFuel' + 1) underMut
+                elem xs mvs elemTy_mr cur underShr
+            else iprop(⌜False⌝)
+          | none => iprop(⌜False⌝)
+        | .slice elem =>
+          let xs : List (ctx.carrier elem) := cast (ctx.carrier_slice elem) a_l1
+          match mrSliceParts? mv ty_mr with
+          | some (mvs, elemTy_mr) =>
+            if xs.length == mvs.length then
+              ownCallValElemListCore env ctx bridge opaqueSpec γt (adtFuel' + 1) underMut
+                elem xs mvs elemTy_mr cur underShr
             else iprop(⌜False⌝)
           | none => iprop(⌜False⌝)
         | .ref ρ inner .Mut =>
           if ρ == .erased then iprop(⌜False⌝)
-          else if inProjAdt then
-            ownProjAdtValCore env ctx bridge γt (adtFuel' + 1) (.ref ρ inner .Mut) a_l1 mv ty_mr cur.mutBinds none
           else
             let (ob, cur₁) := popCallMutBind underMut cur ρ
             match ob with
@@ -1242,14 +1430,12 @@ mutual
                     b.innerTy = inner ∧ b.innerTy.hasBorrows = true ∧
                     env.resolve? b.innerTy = none ∧
                     b.H_in.semInterp.resolvedTy.ty.layout? T = some pt.layout⌝ ∗
-                  (b.loan ↦addr b.place) ∗ live_place_pts T pc.env b.place (.own 1) mv_in b.ty_mr ∗
+                  (b.loan ↦addr b.place) ∗ liveOwnedPointeePts pc b.place mv_in b.ty_mr ∗
                   PlaceInboundsForTy T b.ty_mr b.place ∗
-                  ownCallValCore env ctx bridge opaqueSpec γt (adtFuel' + 1) true false inner
+                  ownCallValCore env ctx bridge opaqueSpec γt (adtFuel' + 1) true inner
                     (cast (ctx.carrier_ref ρ inner .Mut) a_l1) mv_in b.ty_mr cur₁ none)
         | .ref ρ inner .Shared =>
-          if inProjAdt then
-            ownProjAdtValCore env ctx bridge γt (adtFuel' + 1) (.ref ρ inner .Shared) a_l1 mv ty_mr cur.mutBinds none
-          else if !inner.hasBorrows then
+          if !inner.hasBorrows then
             let (ob, _) := popCallShrBind cur ρ
             match ob with
             | none => iprop(⌜False⌝)
@@ -1271,11 +1457,12 @@ mutual
             | some b =>
               iprop(∃ pt : PointeeInfo,
                 ⌜mv = .Ptr b.place.ptr ∧ ty_mr = .Ptr (.Ref .Immutable pt) ∧
+                  b.boxHeap? = none ∧
                   b.ty_in.layout? T = some pt.layout ∧ b.place.aligned = true ∧
                   b.innerTy.eraseSlotTy = inner.eraseSlotTy ∧ b.innerTy.hasBorrows = true⌝ ∗
                 (b.loan ↦addr b.place) ∗ live_place_pts T pc.env b.place (.own b.q) b.mv_in b.ty_in ∗
                 PlaceInboundsForTy T b.ty_in b.place ∗
-                ownCallValCore env ctx bridge opaqueSpec γt (adtFuel' + 1) underMut false inner
+                ownCallValCore env ctx bridge opaqueSpec γt (adtFuel' + 1) underMut inner
                   (cast (ctx.carrier_ref ρ inner .Shared) a_l1) b.mv_in b.ty_in cur₁ (some ρ))
           else if ρ != .erased then
             match inner with
@@ -1289,6 +1476,7 @@ mutual
                 | some (P_op, _) =>
                   iprop(∃ pt : PointeeInfo,
                     ⌜mv = .Ptr b.place.ptr ∧ ty_mr = .Ptr (.Ref .Immutable pt) ∧
+                      b.boxHeap? = none ∧
                       b.ty_in.layout? T = some pt.layout ∧ b.place.aligned = true ∧
                       b.innerTy.eraseSlotTy = (SymTy.adt id rs ts cs trs).eraseSlotTy ∧
                       b.innerTy.hasBorrows = true⌝ ∗
@@ -1301,39 +1489,61 @@ mutual
           match opaqueSpec.ownAdt? ctx γt id rs ts cs trs a_l1 mv ty_mr cur with
           | some (P_op, _) => P_op
           | none =>
-            let (ok_pop, adtMbs, _) :=
+            let (ok_pop, adtMbs, cur₁) :=
               popCallProjMutBindsForRegs underMut (SymTy.adt id rs ts cs trs).projMutActiveRegions cur
-            let (ok_use, remMbs) :=
-              popProjAdtMutBinds env.krate ctx (adtFuel' + 1) (.adt id rs ts cs trs) a_l1 adtMbs
+            let (ok_use, remMbs, _) :=
+              popProjAdtBinds env.krate ctx (adtFuel' + 1) (.adt id rs ts cs trs) a_l1 adtMbs cur₁ underShr
             iprop(⌜ok_pop = true ∧ ok_use = true ∧ ∀ ρ, remMbs ρ = []⌝ ∗
-              ownProjAdtValCore env ctx bridge γt (adtFuel' + 1) (.adt id rs ts cs trs) a_l1 mv ty_mr adtMbs underShr)
+              ownProjAdtValCore env ctx bridge γt (adtFuel' + 1) (.adt id rs ts cs trs) a_l1 mv ty_mr adtMbs cur₁ underShr)
         | _ => iprop(⌜False⌝)
-  termination_by adtFuel _ _ τ _ _ _ _ _ => (adtFuel, sizeOf τ, 0)
+  termination_by adtFuel _ τ _ _ _ _ _ => (adtFuel, sizeOf τ, 0, 0)
   decreasing_by
     all_goals simp_wf
-    all_goals try exact Prod.Lex.right _ (Nat.lt_of_lt_of_le (SymTy.mem_tuple_sizeOf_lt _) (by omega))
-    all_goals first | (apply Prod.Lex.left; omega) | (apply Prod.Lex.right; omega)
+    all_goals try exact Prod.Lex.right _ (Prod.Lex.left (Nat.lt_of_lt_of_le (SymTy.mem_tuple_sizeOf_lt _) (by omega)))
+    all_goals first | (apply Prod.Lex.left; omega) | (apply Prod.Lex.right; apply Prod.Lex.left; omega)
 
   noncomputable def ownCallValListCore {krate : Crate} {fd : FunDecl}
       (env : HiTypeEnv T GF Eff pc) (ctx : PolyTyCtx Eff krate fd) (bridge : HiCarrierBridge env ctx)
       (opaqueSpec : OpaqueBorrowAdtSpec T GF Eff pc) (γt : LLBCThreadId) :
-      Nat → Bool → Bool → (τs : List SymTy) → List (Σ τ : SymTy, ctx.carrier τ) →
+      Nat → Bool → (τs : List SymTy) → List (Σ τ : SymTy, ctx.carrier τ) →
       List (MrValue × _root_.MiniRust.Ty) → CallBindCursor T GF Eff pc →
       (underShr : Option RegionVar := none) → IProp GF
-    | _, _, _, [], [], [], _, _ => iprop(emp)
-    | adtFuel, underMut, inProjAdt, τ :: τs, ⟨τ', a⟩ :: as', (mv, ty_mr) :: mrs, cur, underShr =>
+    | _, _, [], [], [], _, _ => iprop(emp)
+    | adtFuel, underMut, τ :: τs, ⟨τ', a⟩ :: as', (mv, ty_mr) :: mrs, cur, underShr =>
       if h : τ' = τ then
         let a_c := cast (congrArg ctx.carrier h) a
-        let P_hd := ownCallValCore env ctx bridge opaqueSpec γt adtFuel underMut inProjAdt
+        let P_hd := ownCallValCore env ctx bridge opaqueSpec γt adtFuel underMut
           τ a_c mv ty_mr cur underShr
-        let cur₁ := if inProjAdt then cur else (popCallValBindsVal ctx opaqueSpec γt underMut τ a_c cur underShr).2
-        let P_tl := ownCallValListCore env ctx bridge opaqueSpec γt adtFuel underMut inProjAdt
+        let cur₁ := (popCallValBindsVal ctx opaqueSpec γt underMut τ a_c cur underShr).2
+        let P_tl := ownCallValListCore env ctx bridge opaqueSpec γt adtFuel underMut
           τs as' mrs cur₁ underShr
         iprop(P_hd ∗ P_tl)
       else iprop(⌜False⌝)
+    | _, _, _, _, _, _, _ => iprop(⌜False⌝)
+  termination_by adtFuel _ elems _ _ _ _ => (adtFuel, sizeOf elems, 1, 0)
+  decreasing_by
+    all_goals simp_wf
+    · apply Prod.Lex.right; apply Prod.Lex.left; omega
+    · apply Prod.Lex.right; apply Prod.Lex.left; omega
+
+  noncomputable def ownCallValElemListCore {krate : Crate} {fd : FunDecl}
+      (env : HiTypeEnv T GF Eff pc) (ctx : PolyTyCtx Eff krate fd) (bridge : HiCarrierBridge env ctx)
+      (opaqueSpec : OpaqueBorrowAdtSpec T GF Eff pc) (γt : LLBCThreadId) :
+      Nat → Bool → (elem : SymTy) → List (ctx.carrier elem) →
+      List MrValue → _root_.MiniRust.Ty → CallBindCursor T GF Eff pc →
+      (underShr : Option RegionVar := none) → IProp GF
+    | _, _, _, [], [], _, _, _ => iprop(emp)
+    | adtFuel, underMut, elem, x :: xs, mv :: mvs, elemTy_mr, cur, underShr =>
+      let P_hd := ownCallValCore env ctx bridge opaqueSpec γt adtFuel underMut elem x mv elemTy_mr cur underShr
+      let cur₁ := (popCallValBindsVal ctx opaqueSpec γt underMut elem x cur underShr).2
+      let P_tl := ownCallValElemListCore env ctx bridge opaqueSpec γt adtFuel underMut elem xs mvs elemTy_mr cur₁ underShr
+      iprop(P_hd ∗ P_tl)
     | _, _, _, _, _, _, _, _ => iprop(⌜False⌝)
-  termination_by adtFuel _ _ elems _ _ _ _ => (adtFuel, sizeOf elems, 1)
-  decreasing_by all_goals simp_wf; apply Prod.Lex.right; omega
+  termination_by adtFuel _ elem xs _ _ _ _ => (adtFuel, sizeOf elem, 1, xs.length)
+  decreasing_by
+    all_goals simp_wf
+    · apply Prod.Lex.right; apply Prod.Lex.right; apply Prod.Lex.left; omega
+    · apply Prod.Lex.right; apply Prod.Lex.right; apply Prod.Lex.right; omega
 end
 
 mutual
@@ -1353,6 +1563,14 @@ mutual
         | .tuple elems =>
           countNestedMutLeavesList krateEnv ctx (fuel' + 1) elems
             (unpackRightProd ctx elems (cast (ctx.carrier_tuple elems) a_l1)) nextIdx
+        | .array elem len =>
+          let xs : List (ctx.carrier elem) := cast (ctx.carrier_array elem len) a_l1
+          if xs.length == len then
+            countNestedMutLeavesElemList krateEnv ctx (fuel' + 1) elem xs nextIdx
+          else nextIdx
+        | .slice elem =>
+          let xs : List (ctx.carrier elem) := cast (ctx.carrier_slice elem) a_l1
+          countNestedMutLeavesElemList krateEnv ctx (fuel' + 1) elem xs nextIdx
         | .ref ρ_in innerU .Mut =>
           let next₁ := fun r => if r == ρ_in then nextIdx r + 1 else nextIdx r
           if !innerU.hasBorrows then next₁
@@ -1375,7 +1593,7 @@ mutual
               | none => nextIdx
             | none => nextIdx
         | _ => nextIdx
-  termination_by fuel τ _ _ => (fuel, sizeOf τ, 0)
+  termination_by fuel τ _ _ => (fuel, sizeOf τ, 0, 0)
   decreasing_by
     all_goals
       simp_wf
@@ -1392,15 +1610,30 @@ mutual
         countNestedMutLeavesList krateEnv ctx fuel τs as' next₁
       else nextIdx
     | _, _, _, nextIdx => nextIdx
-  termination_by fuel τs _ _ => (fuel, sizeOf τs, 1)
-  decreasing_by all_goals simp_wf; apply Prod.Lex.right; omega
+  termination_by fuel τs _ _ => (fuel, sizeOf τs, 1, 0)
+  decreasing_by
+    all_goals simp_wf
+    · apply Prod.Lex.right; apply Prod.Lex.left; omega
+    · apply Prod.Lex.right; apply Prod.Lex.left; omega
+
+  def countNestedMutLeavesElemList {krate : Crate} {fd : FunDecl} (krateEnv : Crate) (ctx : PolyTyCtx Eff krate fd) :
+      Nat → (elem : SymTy) → List (ctx.carrier elem) → (RegionVar → Nat) → (RegionVar → Nat)
+    | _, _, [], nextIdx => nextIdx
+    | fuel, elem, x :: xs, nextIdx =>
+      let next₁ := countNestedMutLeaves krateEnv ctx fuel elem x nextIdx
+      countNestedMutLeavesElemList krateEnv ctx fuel elem xs next₁
+  termination_by fuel elem xs _ => (fuel, sizeOf elem, 1, xs.length)
+  decreasing_by
+    all_goals simp_wf
+    · apply Prod.Lex.right; apply Prod.Lex.right; apply Prod.Lex.left; omega
+    · apply Prod.Lex.right; apply Prod.Lex.right; apply Prod.Lex.right; omega
 end
 
 mutual
   /-- Structural inner-value ownership for borrow-bearing `&'0 mut τ` pointees (`env.resolve? τ = none`):
-      walks borrow-free leaves, `.pattern`, `.box`, `.tuple`, transparent/opaque `.adt`s,
+      walks borrow-free leaves, `.pattern`, `.box`, `.tuple`, `.array`, `.slice`, transparent/opaque `.adt`s,
       nested `.ref _ _ .Shared` (`shrPool`), and nested `.ref ρ_in innerU .Mut` (`mutNestedTicket`)
-      with exact per-region leaf indices (`[P1-2]`, `[P2-1]`). -/
+      with exact per-region leaf indices (`[P1-2]`, `[P1-4]`, `[P2-1]`). -/
   noncomputable def ownNestedMutTargetValCore {krate : Crate} {fd : FunDecl}
       (env : HiTypeEnv T GF Eff pc) (ctx : PolyTyCtx Eff krate fd) (bridge : HiCarrierBridge env ctx)
       (opaqueSpec : OpaqueBorrowAdtSpec T GF Eff pc)
@@ -1418,15 +1651,9 @@ mutual
           ownNestedMutTargetValCore env ctx bridge opaqueSpec shrPool mutNestedTicket γt ℓ_outer
             (fuel' + 1) base (cast (ctx.carrier_pattern base pat) a_l1) mv ty_mr nextIdx
         | .box inner =>
-          iprop(∃ (p_heap : MrPlace) (bid : AllocId) (sz_in : Size) (al_in : Align)
-              (mv_in : MrValue) (ty_in : _root_.MiniRust.Ty),
-            ⌜mv = .Ptr p_heap.ptr ∧ p_heap.ptr.thin_pointer.provenance = some (bid, ()) ∧
-              p_heap.ptr.metadata = none ∧ p_heap.aligned = true ∧ 0 < p_heap.ptr.thin_pointer.addr ∧
-              al_in.isAligned p_heap.ptr.thin_pointer.addr = true ∧
-              SpecInt.inBounds (p_heap.ptr.thin_pointer.addr + sz_in.bytes) .Unsigned (Target.ptrSize T) = true ∧
-              ty_in.layout? T = some (.Sized sz_in al_in)⌝ ∗
-            stackSlotTok T bid .Heap p_heap.ptr.thin_pointer.addr sz_in al_in ∗
-            live_place_pts T pc.env p_heap (.own 1) mv_in ty_in ∗
+          iprop(∃ (p_heap : MrPlace) (bid : AllocId) (mv_in : MrValue) (ty_in : _root_.MiniRust.Ty),
+            ⌜mv = .Ptr p_heap.ptr⌝ ∗
+            boxHeapPointeeRes pc p_heap bid mv_in ty_in ∗
             ownNestedMutTargetValCore env ctx bridge opaqueSpec shrPool mutNestedTicket γt ℓ_outer
               (fuel' + 1) inner (cast (ctx.carrier_box inner) a_l1) mv_in ty_in nextIdx)
         | .tuple elems =>
@@ -1435,6 +1662,24 @@ mutual
             if _ : elems.length = mrParts.length then
               ownNestedMutTargetValCoreList env ctx bridge opaqueSpec shrPool mutNestedTicket γt ℓ_outer
                 (fuel' + 1) elems (unpackRightProd ctx elems (cast (ctx.carrier_tuple elems) a_l1)) mrParts nextIdx
+            else iprop(⌜False⌝)
+          | none => iprop(⌜False⌝)
+        | .array elem len =>
+          let xs : List (ctx.carrier elem) := cast (ctx.carrier_array elem len) a_l1
+          match mrArrayParts? mv ty_mr with
+          | some (mvs, elemTy_mr) =>
+            if xs.length == len && mvs.length == len then
+              ownNestedMutTargetValCoreElemList env ctx bridge opaqueSpec shrPool mutNestedTicket γt ℓ_outer
+                (fuel' + 1) elem xs mvs elemTy_mr nextIdx
+            else iprop(⌜False⌝)
+          | none => iprop(⌜False⌝)
+        | .slice elem =>
+          let xs : List (ctx.carrier elem) := cast (ctx.carrier_slice elem) a_l1
+          match mrSliceParts? mv ty_mr with
+          | some (mvs, elemTy_mr) =>
+            if xs.length == mvs.length then
+              ownNestedMutTargetValCoreElemList env ctx bridge opaqueSpec shrPool mutNestedTicket γt ℓ_outer
+                (fuel' + 1) elem xs mvs elemTy_mr nextIdx
             else iprop(⌜False⌝)
           | none => iprop(⌜False⌝)
         | .ref ρ_sh innerSh .Shared =>
@@ -1475,7 +1720,7 @@ mutual
               ⌜mv = .Ptr p_inner.ptr ∧ ty_mr = .Ptr (.Ref .Mutable pt) ∧
                 ty_pt.layout? T = some pt.layout ∧ p_inner.aligned = true ∧
                 H_pt.semInterp.resolvedTy.ty.layout? T = some pt.layout⌝ ∗
-              live_place_pts T pc.env p_inner (.own 1) mv_pt ty_pt ∗
+              liveOwnedPointeePts pc p_inner mv_pt ty_pt ∗
               PlaceInboundsFor H_pt p_inner ∗
               mutNestedTicket ρ_in ℓ_outer (nextIdx ρ_in) p_inner ∗
               ownNestedMutTargetValCore env ctx bridge opaqueSpec shrPool mutNestedTicket γt ℓ_outer
@@ -1513,7 +1758,7 @@ mutual
                 else iprop(⌜False⌝)
               | _, _ => iprop(⌜False⌝)
         | _ => iprop(⌜False⌝)
-  termination_by fuel τ _ _ _ _ => (fuel, sizeOf τ, 0)
+  termination_by fuel τ _ _ _ _ => (fuel, sizeOf τ, 0, 0)
   decreasing_by
     all_goals
       simp_wf
@@ -1540,13 +1785,39 @@ mutual
         iprop(P_hd ∗ P_tl)
       else iprop(⌜False⌝)
     | _, _, _, _, _ => iprop(⌜False⌝)
-  termination_by fuel τs _ _ _ => (fuel, sizeOf τs, 1)
-  decreasing_by all_goals simp_wf; apply Prod.Lex.right; omega
+  termination_by fuel τs _ _ _ => (fuel, sizeOf τs, 1, 0)
+  decreasing_by
+    all_goals simp_wf
+    · apply Prod.Lex.right; apply Prod.Lex.left; omega
+    · apply Prod.Lex.right; apply Prod.Lex.left; omega
+
+  noncomputable def ownNestedMutTargetValCoreElemList {krate : Crate} {fd : FunDecl}
+      (env : HiTypeEnv T GF Eff pc) (ctx : PolyTyCtx Eff krate fd) (bridge : HiCarrierBridge env ctx)
+      (opaqueSpec : OpaqueBorrowAdtSpec T GF Eff pc)
+      (shrPool : RegionVar → List (ShrPlaceBind T GF Eff pc))
+      (mutNestedTicket : RegionVar → LLBC.Loan → Nat → MrPlace → IProp GF)
+      (γt : LLBCThreadId) (ℓ_outer : LLBC.Loan) :
+      Nat → (elem : SymTy) → List (ctx.carrier elem) →
+      List MrValue → _root_.MiniRust.Ty → (RegionVar → Nat) → IProp GF
+    | _, _, [], [], _, _ => iprop(emp)
+    | fuel, elem, x :: xs, mv :: mvs, elemTy_mr, nextIdx =>
+      let P_hd := ownNestedMutTargetValCore env ctx bridge opaqueSpec shrPool mutNestedTicket γt ℓ_outer
+        fuel elem x mv elemTy_mr nextIdx
+      let next₁ := countNestedMutLeaves env.krate ctx fuel elem x nextIdx
+      let P_tl := ownNestedMutTargetValCoreElemList env ctx bridge opaqueSpec shrPool mutNestedTicket γt ℓ_outer
+        fuel elem xs mvs elemTy_mr next₁
+      iprop(P_hd ∗ P_tl)
+    | _, _, _, _, _, _ => iprop(⌜False⌝)
+  termination_by fuel elem xs _ _ _ => (fuel, sizeOf elem, 1, xs.length)
+  decreasing_by
+    all_goals simp_wf
+    · apply Prod.Lex.right; apply Prod.Lex.right; apply Prod.Lex.left; omega
+    · apply Prod.Lex.right; apply Prod.Lex.right; apply Prod.Lex.right; omega
 end
 
 /-- Ownership of a single `&'ρ mut innerTy` slot place `b` carrying Layer-1 `a_slot : ctx.carrier slotTy`.
     Handles resolved borrow-free pointees (`some H_in`) and arbitrary nested borrow-bearing pointees
-    (`.ref` shared/mut, `.box`, `.tuple`, transparent/opaque `.adt`) via `ownNestedMutTargetValCore`. -/
+    (`.ref` shared/mut, `.box`, `.tuple`, `.array`, `.slice`, transparent/opaque `.adt`s) via `ownNestedMutTargetValCore`. -/
 noncomputable def OwnMutBindPlace {krate : Crate} {fd : FunDecl}
     (env : HiTypeEnv T GF Eff pc) (ctx : PolyTyCtx Eff krate fd) (bridge : HiCarrierBridge env ctx)
     (γt : LLBCThreadId) (b : MutPlaceBind T GF Eff pc) (slotTy : SymTy)
@@ -1567,7 +1838,7 @@ noncomputable def OwnMutBindPlace {krate : Crate} {fd : FunDecl}
       let a_in : ctx.carrier b.innerTy := cast (ctx.carrier_eq_of_eraseSlotTy_eq he) a_slot
       iprop(∃ mv_in : MrValue,
         ⌜b.place.aligned = true⌝ ∗ (b.loan ↦addr b.place) ∗
-        live_place_pts T pc.env b.place (.own 1) mv_in b.ty_mr ∗ PlaceInboundsForTy T b.ty_mr b.place ∗
+        liveOwnedPointeePts pc b.place mv_in b.ty_mr ∗ PlaceInboundsForTy T b.ty_mr b.place ∗
         ownNestedMutTargetValCore env ctx bridge opaqueSpec shrPool mutNestedTicket γt b.loan
           32 b.innerTy a_in mv_in b.ty_mr (fun _ => 0))
     else iprop(⌜False⌝)
@@ -1613,7 +1884,7 @@ noncomputable def OwnCallArgs {krate : Crate} {fd : FunDecl}
   let a_list := unpackRightProd ctx info.sig.inputs binds.a_args
   let cur₀ := binds.toCursor
   let (ok, cur_rem) := popCallValListBindsVal ctx opaqueSpec γt false info.sig.inputs a_list cur₀
-  let P := ownCallValListCore env ctx bridge opaqueSpec γt 32 false false info.sig.inputs a_list args cur₀
+  let P := ownCallValListCore env ctx bridge opaqueSpec γt 32 false info.sig.inputs a_list args cur₀
   iprop(⌜ok = true ∧ ∀ ρ, cur_rem.mutBinds ρ = [] ∧ cur_rem.nestedMutBinds ρ = [] ∧
       cur_rem.shrBinds ρ = [] ∧ cur_rem.compoundShrBinds ρ = [] ∧
       cur_rem.projMutBinds ρ = [] ∧ cur_rem.nestedProjMutBinds ρ = []⌝ ∗ P)
@@ -1629,7 +1900,7 @@ noncomputable def OwnCallRet {krate : Crate} {fd : FunDecl}
     ⌜ok = true ∧ ∀ ρ, cur_rem.mutBinds ρ = [] ∧ cur_rem.nestedMutBinds ρ = [] ∧
       cur_rem.shrBinds ρ = [] ∧ cur_rem.compoundShrBinds ρ = [] ∧
       cur_rem.projMutBinds ρ = [] ∧ cur_rem.nestedProjMutBinds ρ = []⌝ ∗
-    ownCallValCore env ctx bridge opaqueSpec γt 32 false false info.sig.output a_ret rv ty_ret retCur)
+    ownCallValCore env ctx bridge opaqueSpec γt 32 false info.sig.output a_ret rv ty_ret retCur)
 
 /-- Match projected ADT give-back slots (`projMutSlotTysAt ρ`) against un-erased ADT types (`projMutOrigAdtTysAt ρ`)
     and per-ADT `MutPlaceBind` lists (`projBinds`), forwarding `shrPool`/`mutNestedTicket`/`opaqueSpec`. -/
@@ -1660,6 +1931,116 @@ noncomputable def OwnProjAdtSlotsExact {krate : Crate} {fd : FunDecl}
     iprop(P_hd ∗ OwnProjAdtSlotsExact env ctx bridge opaqueSpec γt ρ origRest bsRest slotRest shrPool mutNestedTicket)
   | _, _, _, _, _ => iprop(⌜False⌝)
 
+mutual
+  /-- Structural helper matching an un-erased nested inner slot `inner_orig` (`giveBackOrigProjTy? [ρ]`)
+      with Layer-1 value `a_orig`, threading `nestBinds` (for `.ref`) and `nestProjBinds` (for `.adt`)
+      cleanly across `.pattern`, `.box`, `.tuple`, `.array`, and `.slice` (`[P2-2]`). -/
+  noncomputable def ownNestedMutVal {krate : Crate} {fd : FunDecl}
+      (env : HiTypeEnv T GF Eff pc) (ctx : PolyTyCtx Eff krate fd) (bridge : HiCarrierBridge env ctx)
+      (opaqueSpec : OpaqueBorrowAdtSpec T GF Eff pc) (γt : LLBCThreadId) (ρ : RegionVar)
+      (shrPool : RegionVar → List (ShrPlaceBind T GF Eff pc))
+      (mutNestedTicket : RegionVar → LLBC.Loan → Nat → MrPlace → IProp GF) :
+      (τ : SymTy) → ctx.carrier τ → List (MutPlaceBind T GF Eff pc) →
+      List (List (MutPlaceBind T GF Eff pc)) →
+      Option (IProp GF × List (MutPlaceBind T GF Eff pc) × List (List (MutPlaceBind T GF Eff pc)))
+    | .pattern base pat, a_orig, nestBinds, nestProjBinds =>
+      ownNestedMutVal env ctx bridge opaqueSpec γt ρ shrPool mutNestedTicket
+        base (cast (ctx.carrier_pattern base pat) a_orig) nestBinds nestProjBinds
+    | .box inner, a_orig, nestBinds, nestProjBinds =>
+      ownNestedMutVal env ctx bridge opaqueSpec γt ρ shrPool mutNestedTicket
+        inner (cast (ctx.carrier_box inner) a_orig) nestBinds nestProjBinds
+    | .tuple elems, a_orig, nestBinds, nestProjBinds =>
+      ownNestedMutList env ctx bridge opaqueSpec γt ρ shrPool mutNestedTicket
+        elems (unpackRightProd ctx elems (cast (ctx.carrier_tuple elems) a_orig)) nestBinds nestProjBinds
+    | .array elem len, a_orig, nestBinds, nestProjBinds =>
+      let xs : List (ctx.carrier elem) := cast (ctx.carrier_array elem len) a_orig
+      if xs.length == len then
+        ownNestedMutElemList env ctx bridge opaqueSpec γt ρ shrPool mutNestedTicket
+          elem xs nestBinds nestProjBinds
+      else none
+    | .slice elem, a_orig, nestBinds, nestProjBinds =>
+      let xs : List (ctx.carrier elem) := cast (ctx.carrier_slice elem) a_orig
+      ownNestedMutElemList env ctx bridge opaqueSpec γt ρ shrPool mutNestedTicket
+        elem xs nestBinds nestProjBinds
+    | .ref _ _ .Mut, _, [], _ => none
+    | .ref ρ' inner_leaf .Mut, a_orig, b :: nestRest, nestProjBinds =>
+      some (OwnMutBindPlace env ctx bridge γt b inner_leaf
+          (cast (ctx.carrier_ref ρ' inner_leaf .Mut) a_orig) shrPool mutNestedTicket opaqueSpec,
+        nestRest, nestProjBinds)
+    | .adt id rs ts cs trs, a_orig, nestBinds, [] =>
+      match opaqueSpec.ownProjSlot? ctx γt ρ id rs ts cs trs (.adt id rs ts cs trs) a_orig [] with
+      | some P_op => some (P_op, nestBinds, [])
+      | none => none
+    | .adt id rs ts cs trs, a_orig, nestBinds, bs :: nestProjRest =>
+      let P_hd : IProp GF :=
+        match opaqueSpec.ownProjSlot? ctx γt ρ id rs ts cs trs (.adt id rs ts cs trs) a_orig bs with
+        | some P_op => P_op
+        | none =>
+          match extractProjAdtMutSlotsAt env.krate ctx ρ 32 (.adt id rs ts cs trs) a_orig with
+          | some extracted =>
+            OwnMutBindSlotsExact env ctx bridge γt bs extracted shrPool mutNestedTicket opaqueSpec
+          | none => iprop(⌜False⌝)
+      some (P_hd, nestBinds, nestProjRest)
+    | _, _, _, _ => none
+  termination_by τ _ _ _ => (sizeOf τ, 0, 0)
+  decreasing_by
+    all_goals simp_wf
+    all_goals try omega
+    all_goals try exact Nat.lt_of_lt_of_le (SymTy.mem_tuple_sizeOf_lt _) (by omega)
+
+  noncomputable def ownNestedMutList {krate : Crate} {fd : FunDecl}
+      (env : HiTypeEnv T GF Eff pc) (ctx : PolyTyCtx Eff krate fd) (bridge : HiCarrierBridge env ctx)
+      (opaqueSpec : OpaqueBorrowAdtSpec T GF Eff pc) (γt : LLBCThreadId) (ρ : RegionVar)
+      (shrPool : RegionVar → List (ShrPlaceBind T GF Eff pc))
+      (mutNestedTicket : RegionVar → LLBC.Loan → Nat → MrPlace → IProp GF) :
+      List SymTy → List (Σ τ : SymTy, ctx.carrier τ) →
+      List (MutPlaceBind T GF Eff pc) → List (List (MutPlaceBind T GF Eff pc)) →
+      Option (IProp GF × List (MutPlaceBind T GF Eff pc) × List (List (MutPlaceBind T GF Eff pc)))
+    | [], [], nestBinds, nestProjBinds => some (iprop(emp), nestBinds, nestProjBinds)
+    | τ :: τs, ⟨τ', a⟩ :: as', nestBinds, nestProjBinds =>
+      if h : τ' = τ then
+        match ownNestedMutVal env ctx bridge opaqueSpec γt ρ shrPool mutNestedTicket
+            τ (cast (congrArg ctx.carrier h) a) nestBinds nestProjBinds with
+        | none => none
+        | some (P₁, nest₁, nestProj₁) =>
+          match ownNestedMutList env ctx bridge opaqueSpec γt ρ shrPool mutNestedTicket
+              τs as' nest₁ nestProj₁ with
+          | none => none
+          | some (P₂, nest₂, nestProj₂) => some (iprop(P₁ ∗ P₂), nest₂, nestProj₂)
+      else none
+    | _, _, _, _ => none
+  termination_by τs _ _ _ => (sizeOf τs, 1, 0)
+  decreasing_by
+    all_goals simp_wf
+    · apply Prod.Lex.left; omega
+    · apply Prod.Lex.left; omega
+
+  noncomputable def ownNestedMutElemList {krate : Crate} {fd : FunDecl}
+      (env : HiTypeEnv T GF Eff pc) (ctx : PolyTyCtx Eff krate fd) (bridge : HiCarrierBridge env ctx)
+      (opaqueSpec : OpaqueBorrowAdtSpec T GF Eff pc) (γt : LLBCThreadId) (ρ : RegionVar)
+      (shrPool : RegionVar → List (ShrPlaceBind T GF Eff pc))
+      (mutNestedTicket : RegionVar → LLBC.Loan → Nat → MrPlace → IProp GF)
+      (elem : SymTy) :
+      List (ctx.carrier elem) →
+      List (MutPlaceBind T GF Eff pc) → List (List (MutPlaceBind T GF Eff pc)) →
+      Option (IProp GF × List (MutPlaceBind T GF Eff pc) × List (List (MutPlaceBind T GF Eff pc)))
+    | [], nestBinds, nestProjBinds => some (iprop(emp), nestBinds, nestProjBinds)
+    | x :: xs, nestBinds, nestProjBinds =>
+      match ownNestedMutVal env ctx bridge opaqueSpec γt ρ shrPool mutNestedTicket
+          elem x nestBinds nestProjBinds with
+      | none => none
+      | some (P₁, nest₁, nestProj₁) =>
+        match ownNestedMutElemList env ctx bridge opaqueSpec γt ρ shrPool mutNestedTicket
+            elem xs nest₁ nestProj₁ with
+        | none => none
+        | some (P₂, nest₂, nestProj₂) => some (iprop(P₁ ∗ P₂), nest₂, nestProj₂)
+  termination_by xs _ _ => (sizeOf elem, 1, xs.length)
+  decreasing_by
+    all_goals simp_wf
+    · apply Prod.Lex.right; apply Prod.Lex.left; omega
+    · apply Prod.Lex.right; apply Prod.Lex.right; omega
+end
+
 /-- Match nested-inner slots (`nestedMutInnerSlotsAt ρ`) against un-erased `nestedMutOrigInnerTysAt ρ`,
     `nestedMutBinds ρ`, and `nestedProjMutBinds ρ` (`[P1-2]`, `[P1-4]`, `[P2-2]`),
     definitionally `emp` on `[], [], [], []`. -/
@@ -1673,58 +2054,15 @@ noncomputable def OwnNestedMutSlotsExact {krate : Crate} {fd : FunDecl}
     IProp GF
   | [], [], [], [], _, _ => iprop(emp)
   | inner_orig :: origRest, nestBinds, nestProjBinds, ⟨τ_slot, a_slot⟩ :: slotRest, shrPool, mutNestedTicket =>
-    match inner_orig with
-    | .ref _ inner_leaf .Mut =>
-      if !inner_leaf.hasBorrows then
-        match nestBinds with
-        | [] => iprop(⌜False⌝)
-        | b :: nestRest =>
-          iprop(OwnMutBindPlace env ctx bridge γt b τ_slot a_slot shrPool mutNestedTicket opaqueSpec ∗
-            OwnNestedMutSlotsExact env ctx bridge opaqueSpec γt ρ origRest nestRest nestProjBinds slotRest
-              shrPool mutNestedTicket)
-      else
-        if he : τ_slot.eraseSlotTy = inner_orig.eraseSlotTy then
-          let a_orig : ctx.carrier inner_orig := cast (ctx.carrier_eq_of_eraseSlotTy_eq he) a_slot
-          match extractProjAdtMutSlotsAt env.krate ctx ρ 32 inner_orig a_orig with
-          | some extracted =>
-            if extracted.length ≤ nestBinds.length then
-              iprop(OwnMutBindSlotsExact env ctx bridge γt (nestBinds.take extracted.length) extracted
-                  shrPool mutNestedTicket opaqueSpec ∗
-                OwnNestedMutSlotsExact env ctx bridge opaqueSpec γt ρ
-                  origRest (nestBinds.drop extracted.length) nestProjBinds slotRest shrPool mutNestedTicket)
-            else iprop(⌜False⌝)
-          | none => iprop(⌜False⌝)
-        else iprop(⌜False⌝)
-    | .adt id rs ts cs trs =>
-      match nestProjBinds with
-      | [] => iprop(⌜False⌝)
-      | bs :: nestProjRest =>
-        let P_hd : IProp GF :=
-          match opaqueSpec.ownProjSlot? ctx γt ρ id rs ts cs trs τ_slot a_slot bs with
-          | some P_op => P_op
-          | none =>
-            if he : τ_slot.eraseSlotTy = inner_orig.eraseSlotTy then
-              let a_orig : ctx.carrier inner_orig := cast (ctx.carrier_eq_of_eraseSlotTy_eq he) a_slot
-              match extractProjAdtMutSlotsAt env.krate ctx ρ 32 inner_orig a_orig with
-              | some extracted =>
-                OwnMutBindSlotsExact env ctx bridge γt bs extracted shrPool mutNestedTicket opaqueSpec
-              | none => iprop(⌜False⌝)
-            else iprop(⌜False⌝)
-        iprop(P_hd ∗ OwnNestedMutSlotsExact env ctx bridge opaqueSpec γt ρ origRest nestBinds nestProjRest slotRest
-          shrPool mutNestedTicket)
-    | _ =>
-      if he : τ_slot.eraseSlotTy = inner_orig.eraseSlotTy then
-        let a_orig : ctx.carrier inner_orig := cast (ctx.carrier_eq_of_eraseSlotTy_eq he) a_slot
-        match extractProjAdtMutSlotsAt env.krate ctx ρ 32 inner_orig a_orig with
-        | some extracted =>
-          if extracted.length ≤ nestBinds.length then
-            iprop(OwnMutBindSlotsExact env ctx bridge γt (nestBinds.take extracted.length) extracted
-                shrPool mutNestedTicket opaqueSpec ∗
-              OwnNestedMutSlotsExact env ctx bridge opaqueSpec γt ρ
-                origRest (nestBinds.drop extracted.length) nestProjBinds slotRest shrPool mutNestedTicket)
-          else iprop(⌜False⌝)
-        | none => iprop(⌜False⌝)
-      else iprop(⌜False⌝)
+    if he : τ_slot.eraseSlotTy = inner_orig.eraseSlotTy then
+      let a_orig : ctx.carrier inner_orig := cast (ctx.carrier_eq_of_eraseSlotTy_eq he) a_slot
+      match ownNestedMutVal env ctx bridge opaqueSpec γt ρ shrPool mutNestedTicket
+          inner_orig a_orig nestBinds nestProjBinds with
+      | some (P_hd, nestRest, nestProjRest) =>
+        iprop(P_hd ∗ OwnNestedMutSlotsExact env ctx bridge opaqueSpec γt ρ
+          origRest nestRest nestProjRest slotRest shrPool mutNestedTicket)
+      | none => iprop(⌜False⌝)
+    else iprop(⌜False⌝)
   | _, _, _, _, _, _ => iprop(⌜False⌝)
 
 /-- Match `MainBackClosureSpec` slots cleanly in exact `DagAndSig.lean` order:
@@ -1817,10 +2155,121 @@ noncomputable def OwnPipeLeafSlot {krate : Crate} {fd : FunDecl}
       let a_u : ctx.carrier innerU := cast (ctx.carrier_eq_of_eraseSlotTy_eq he) a_slot
       iprop(∃ (p_inner : MrPlace) (H_pt : HiTyRel T GF Eff pc) (mv_pt : MrValue) (ty_pt : _root_.MiniRust.Ty),
         ⌜p_inner.aligned = true ∧ H_pt.semInterp.resolvedTy.ty = ty_pt⌝ ∗
-        live_place_pts T pc.env p_inner (.own 1) mv_pt ty_pt ∗
+        liveOwnedPointeePts pc p_inner mv_pt ty_pt ∗
         PlaceInboundsFor H_pt p_inner ∗ ticket p_inner ∗
         ownNestedMutTargetValCore env ctx bridge opaqueSpec shrPool subTicket γt ℓ_sub 32 innerU a_u mv_pt ty_pt (fun _ => 0))
     else iprop(⌜False⌝)
+
+mutual
+  /-- Shared structural helper for `OwnPipeInNestedSlots` and `OwnPipeOutNestedSlots` (`[P1-2]`, `[P2-2]`):
+      decomposes `.pattern`, `.box`, `.tuple`, `.array`, `.slice`, consumes `nestProjBinds` per `.adt`,
+      and threads leaf ticket index `j` left-to-right across leaves. -/
+  noncomputable def ownPipeNestedVal {krate : Crate} {fd : FunDecl}
+      (env : HiTypeEnv T GF Eff pc) (ctx : PolyTyCtx Eff krate fd) (bridge : HiCarrierBridge env ctx)
+      (opaqueSpec : OpaqueBorrowAdtSpec T GF Eff pc) (γt : LLBCThreadId) (ρ : RegionVar)
+      (shrPool : RegionVar → List (ShrPlaceBind T GF Eff pc))
+      (ticket : Nat → MrPlace → IProp GF)
+      (subTk : RegionVar → LLBC.Loan → Nat → MrPlace → IProp GF) (ℓ_sub : LLBC.Loan) :
+      (τ : SymTy) → ctx.carrier τ → List (List (MutPlaceBind T GF Eff pc)) → Nat →
+      Option (IProp GF × List (List (MutPlaceBind T GF Eff pc)) × Nat)
+    | .pattern base pat, a_orig, nestProjBinds, j =>
+      ownPipeNestedVal env ctx bridge opaqueSpec γt ρ shrPool ticket subTk ℓ_sub
+        base (cast (ctx.carrier_pattern base pat) a_orig) nestProjBinds j
+    | .box inner, a_orig, nestProjBinds, j =>
+      ownPipeNestedVal env ctx bridge opaqueSpec γt ρ shrPool ticket subTk ℓ_sub
+        inner (cast (ctx.carrier_box inner) a_orig) nestProjBinds j
+    | .tuple elems, a_orig, nestProjBinds, j =>
+      ownPipeNestedList env ctx bridge opaqueSpec γt ρ shrPool ticket subTk ℓ_sub
+        elems (unpackRightProd ctx elems (cast (ctx.carrier_tuple elems) a_orig)) nestProjBinds j
+    | .array elem len, a_orig, nestProjBinds, j =>
+      let xs : List (ctx.carrier elem) := cast (ctx.carrier_array elem len) a_orig
+      if xs.length == len then
+        ownPipeNestedElemList env ctx bridge opaqueSpec γt ρ shrPool ticket subTk ℓ_sub
+          elem xs nestProjBinds j
+      else none
+    | .slice elem, a_orig, nestProjBinds, j =>
+      let xs : List (ctx.carrier elem) := cast (ctx.carrier_slice elem) a_orig
+      ownPipeNestedElemList env ctx bridge opaqueSpec γt ρ shrPool ticket subTk ℓ_sub
+        elem xs nestProjBinds j
+    | .ref ρ' innerU .Mut, a_orig, nestProjBinds, j =>
+      some (OwnPipeLeafSlot env ctx bridge γt (ticket j)
+          innerU innerU (cast (ctx.carrier_ref ρ' innerU .Mut) a_orig) opaqueSpec shrPool subTk ℓ_sub,
+        nestProjBinds, j + 1)
+    | .adt id rs ts cs trs, a_orig, [], j =>
+      match opaqueSpec.ownProjSlot? ctx γt ρ id rs ts cs trs (.adt id rs ts cs trs) a_orig [] with
+      | some P_op => some (P_op, [], j)
+      | none => none
+    | .adt id rs ts cs trs, a_orig, bs :: nestProjRest, j =>
+      match opaqueSpec.ownProjSlot? ctx γt ρ id rs ts cs trs (.adt id rs ts cs trs) a_orig bs with
+      | some P_op => some (P_op, nestProjRest, j + bs.length)
+      | none =>
+        match extractProjAdtMutSlotsAt env.krate ctx ρ 32 (.adt id rs ts cs trs) a_orig with
+        | some extracted =>
+          let P_hd : IProp GF := iprop([∗list] i ↦ p ∈ extracted, OwnPipeLeafSlot env ctx bridge γt
+            (ticket (j + i)) p.1 p.1 p.2 opaqueSpec shrPool subTk ℓ_sub)
+          some (P_hd, nestProjRest, j + extracted.length)
+        | none => none
+    | _, _, _, _ => none
+  termination_by τ _ _ _ => (sizeOf τ, 0, 0)
+  decreasing_by
+    all_goals simp_wf
+    all_goals try omega
+    all_goals try exact Nat.lt_of_lt_of_le (SymTy.mem_tuple_sizeOf_lt _) (by omega)
+
+  noncomputable def ownPipeNestedList {krate : Crate} {fd : FunDecl}
+      (env : HiTypeEnv T GF Eff pc) (ctx : PolyTyCtx Eff krate fd) (bridge : HiCarrierBridge env ctx)
+      (opaqueSpec : OpaqueBorrowAdtSpec T GF Eff pc) (γt : LLBCThreadId) (ρ : RegionVar)
+      (shrPool : RegionVar → List (ShrPlaceBind T GF Eff pc))
+      (ticket : Nat → MrPlace → IProp GF)
+      (subTk : RegionVar → LLBC.Loan → Nat → MrPlace → IProp GF) (ℓ_sub : LLBC.Loan) :
+      List SymTy → List (Σ τ : SymTy, ctx.carrier τ) →
+      List (List (MutPlaceBind T GF Eff pc)) → Nat →
+      Option (IProp GF × List (List (MutPlaceBind T GF Eff pc)) × Nat)
+    | [], [], nestProjBinds, j => some (iprop(emp), nestProjBinds, j)
+    | τ :: τs, ⟨τ', a⟩ :: as', nestProjBinds, j =>
+      if h : τ' = τ then
+        match ownPipeNestedVal env ctx bridge opaqueSpec γt ρ shrPool ticket subTk ℓ_sub
+            τ (cast (congrArg ctx.carrier h) a) nestProjBinds j with
+        | none => none
+        | some (P₁, nestProj₁, j₁) =>
+          match ownPipeNestedList env ctx bridge opaqueSpec γt ρ shrPool ticket subTk ℓ_sub
+              τs as' nestProj₁ j₁ with
+          | none => none
+          | some (P₂, nestProj₂, j₂) => some (iprop(P₁ ∗ P₂), nestProj₂, j₂)
+      else none
+    | _, _, _, _ => none
+  termination_by τs _ _ _ => (sizeOf τs, 1, 0)
+  decreasing_by
+    all_goals simp_wf
+    · apply Prod.Lex.left; omega
+    · apply Prod.Lex.left; omega
+
+  noncomputable def ownPipeNestedElemList {krate : Crate} {fd : FunDecl}
+      (env : HiTypeEnv T GF Eff pc) (ctx : PolyTyCtx Eff krate fd) (bridge : HiCarrierBridge env ctx)
+      (opaqueSpec : OpaqueBorrowAdtSpec T GF Eff pc) (γt : LLBCThreadId) (ρ : RegionVar)
+      (shrPool : RegionVar → List (ShrPlaceBind T GF Eff pc))
+      (ticket : Nat → MrPlace → IProp GF)
+      (subTk : RegionVar → LLBC.Loan → Nat → MrPlace → IProp GF) (ℓ_sub : LLBC.Loan)
+      (elem : SymTy) :
+      List (ctx.carrier elem) →
+      List (List (MutPlaceBind T GF Eff pc)) → Nat →
+      Option (IProp GF × List (List (MutPlaceBind T GF Eff pc)) × Nat)
+    | [], nestProjBinds, j => some (iprop(emp), nestProjBinds, j)
+    | x :: xs, nestProjBinds, j =>
+      match ownPipeNestedVal env ctx bridge opaqueSpec γt ρ shrPool ticket subTk ℓ_sub
+          elem x nestProjBinds j with
+      | none => none
+      | some (P₁, nestProj₁, j₁) =>
+        match ownPipeNestedElemList env ctx bridge opaqueSpec γt ρ shrPool ticket subTk ℓ_sub
+            elem xs nestProj₁ j₁ with
+        | none => none
+        | some (P₂, nestProj₂, j₂) => some (iprop(P₁ ∗ P₂), nestProj₂, j₂)
+  termination_by xs _ _ => (sizeOf elem, 1, xs.length)
+  decreasing_by
+    all_goals simp_wf
+    · apply Prod.Lex.right; apply Prod.Lex.left; omega
+    · apply Prod.Lex.right; apply Prod.Lex.right; omega
+end
 
 /-- Pipe input nested-borrow ownership pairing `(ℓ_outer, inner_orig)` from `collectOuterMutLoansForInner`
     with `nestProjBinds`, per-leaf index `j : Nat` (`[P2-1]`), and `(pipeInSlotTysAt info ρ).take inNestLen`. -/
@@ -1833,49 +2282,16 @@ noncomputable def OwnPipeInNestedSlots {krate : Crate} {fd : FunDecl}
     (shrPool : RegionVar → List (ShrPlaceBind T GF Eff pc) := fun _ => []) → IProp GF
   | [], [], [], _ => iprop(emp)
   | (ℓ_outer, inner_orig) :: ls, nestProjBinds, ⟨τ_slot, a_slot⟩ :: slots, shrPool =>
-    match inner_orig with
-    | .ref _ innerU .Mut =>
-      if !innerU.hasBorrows then
-        iprop(OwnPipeLeafSlot env ctx bridge γt (wirePreds.nestedInTicket ρ ℓ_outer 0)
-            innerU τ_slot a_slot opaqueSpec shrPool wirePreds.nestedInTicket ℓ_outer ∗
-          OwnPipeInNestedSlots env ctx bridge opaqueSpec wirePreds γt ρ ls nestProjBinds slots shrPool)
-      else
-        if he : τ_slot.eraseSlotTy = inner_orig.eraseSlotTy then
-          let a_orig : ctx.carrier inner_orig := cast (ctx.carrier_eq_of_eraseSlotTy_eq he) a_slot
-          match extractProjAdtMutSlotsAt env.krate ctx ρ 32 inner_orig a_orig with
-          | some extracted =>
-            iprop(([∗list] j ↦ p ∈ extracted, OwnPipeLeafSlot env ctx bridge γt
-                (wirePreds.nestedInTicket ρ ℓ_outer j) p.1 p.1 p.2 opaqueSpec shrPool wirePreds.nestedInTicket ℓ_outer) ∗
-              OwnPipeInNestedSlots env ctx bridge opaqueSpec wirePreds γt ρ ls nestProjBinds slots shrPool)
-          | none => iprop(⌜False⌝)
-        else iprop(⌜False⌝)
-    | .adt id rs ts cs trs =>
-      match nestProjBinds with
-      | [] => iprop(⌜False⌝)
-      | bs :: nestProjRest =>
-        let P_hd : IProp GF :=
-          match opaqueSpec.ownProjSlot? ctx γt ρ id rs ts cs trs τ_slot a_slot bs with
-          | some P_op => P_op
-          | none =>
-            if he : τ_slot.eraseSlotTy = inner_orig.eraseSlotTy then
-              let a_orig : ctx.carrier inner_orig := cast (ctx.carrier_eq_of_eraseSlotTy_eq he) a_slot
-              match extractProjAdtMutSlotsAt env.krate ctx ρ 32 inner_orig a_orig with
-              | some extracted =>
-                iprop([∗list] j ↦ p ∈ extracted, OwnPipeLeafSlot env ctx bridge γt
-                  (wirePreds.nestedInTicket ρ ℓ_outer j) p.1 p.1 p.2 opaqueSpec shrPool wirePreds.nestedInTicket ℓ_outer)
-              | none => iprop(⌜False⌝)
-            else iprop(⌜False⌝)
-        iprop(P_hd ∗ OwnPipeInNestedSlots env ctx bridge opaqueSpec wirePreds γt ρ ls nestProjRest slots shrPool)
-    | _ =>
-      if he : τ_slot.eraseSlotTy = inner_orig.eraseSlotTy then
-        let a_orig : ctx.carrier inner_orig := cast (ctx.carrier_eq_of_eraseSlotTy_eq he) a_slot
-        match extractProjAdtMutSlotsAt env.krate ctx ρ 32 inner_orig a_orig with
-        | some extracted =>
-          iprop(([∗list] j ↦ p ∈ extracted, OwnPipeLeafSlot env ctx bridge γt
-              (wirePreds.nestedInTicket ρ ℓ_outer j) p.1 p.1 p.2 opaqueSpec shrPool wirePreds.nestedInTicket ℓ_outer) ∗
-            OwnPipeInNestedSlots env ctx bridge opaqueSpec wirePreds γt ρ ls nestProjBinds slots shrPool)
-        | none => iprop(⌜False⌝)
-      else iprop(⌜False⌝)
+    if he : τ_slot.eraseSlotTy = inner_orig.eraseSlotTy then
+      let a_orig : ctx.carrier inner_orig := cast (ctx.carrier_eq_of_eraseSlotTy_eq he) a_slot
+      match ownPipeNestedVal env ctx bridge opaqueSpec γt ρ shrPool
+          (wirePreds.nestedInTicket ρ ℓ_outer) wirePreds.nestedInTicket ℓ_outer
+          inner_orig a_orig nestProjBinds 0 with
+      | some (P_hd, nestProjRest, _) =>
+        iprop(P_hd ∗ OwnPipeInNestedSlots env ctx bridge opaqueSpec wirePreds γt ρ
+          ls nestProjRest slots shrPool)
+      | none => iprop(⌜False⌝)
+    else iprop(⌜False⌝)
   | _, _, _, _ => iprop(⌜False⌝)
 
 /-- Pipe output nested-borrow ownership pairing `k ↦ inner_orig` from `nestedMutOrigInnerTysAt ρ`
@@ -1890,49 +2306,15 @@ noncomputable def OwnPipeOutNestedSlots {krate : Crate} {fd : FunDecl}
   | _, [], [], [], _ => iprop(emp)
   | k, inner_orig :: us, nestProjBinds, ⟨τ_slot, a_slot⟩ :: slots, shrPool =>
     let subTk : RegionVar → LLBC.Loan → Nat → MrPlace → IProp GF := fun r _ j p => wirePreds.nestedOutTicket r k j p
-    match inner_orig with
-    | .ref _ innerU .Mut =>
-      if !innerU.hasBorrows then
-        iprop(OwnPipeLeafSlot env ctx bridge γt (wirePreds.nestedOutTicket ρ k 0)
-            innerU τ_slot a_slot opaqueSpec shrPool subTk 0 ∗
-          OwnPipeOutNestedSlots env ctx bridge opaqueSpec wirePreds γt ρ (k + 1) us nestProjBinds slots shrPool)
-      else
-        if he : τ_slot.eraseSlotTy = inner_orig.eraseSlotTy then
-          let a_orig : ctx.carrier inner_orig := cast (ctx.carrier_eq_of_eraseSlotTy_eq he) a_slot
-          match extractProjAdtMutSlotsAt env.krate ctx ρ 32 inner_orig a_orig with
-          | some extracted =>
-            iprop(([∗list] j ↦ p ∈ extracted, OwnPipeLeafSlot env ctx bridge γt
-                (wirePreds.nestedOutTicket ρ k j) p.1 p.1 p.2 opaqueSpec shrPool subTk 0) ∗
-              OwnPipeOutNestedSlots env ctx bridge opaqueSpec wirePreds γt ρ (k + 1) us nestProjBinds slots shrPool)
-          | none => iprop(⌜False⌝)
-        else iprop(⌜False⌝)
-    | .adt id rs ts cs trs =>
-      match nestProjBinds with
-      | [] => iprop(⌜False⌝)
-      | bs :: nestProjRest =>
-        let P_hd : IProp GF :=
-          match opaqueSpec.ownProjSlot? ctx γt ρ id rs ts cs trs τ_slot a_slot bs with
-          | some P_op => P_op
-          | none =>
-            if he : τ_slot.eraseSlotTy = inner_orig.eraseSlotTy then
-              let a_orig : ctx.carrier inner_orig := cast (ctx.carrier_eq_of_eraseSlotTy_eq he) a_slot
-              match extractProjAdtMutSlotsAt env.krate ctx ρ 32 inner_orig a_orig with
-              | some extracted =>
-                iprop([∗list] j ↦ p ∈ extracted, OwnPipeLeafSlot env ctx bridge γt
-                  (wirePreds.nestedOutTicket ρ k j) p.1 p.1 p.2 opaqueSpec shrPool subTk 0)
-              | none => iprop(⌜False⌝)
-            else iprop(⌜False⌝)
-        iprop(P_hd ∗ OwnPipeOutNestedSlots env ctx bridge opaqueSpec wirePreds γt ρ (k + 1) us nestProjRest slots shrPool)
-    | _ =>
-      if he : τ_slot.eraseSlotTy = inner_orig.eraseSlotTy then
-        let a_orig : ctx.carrier inner_orig := cast (ctx.carrier_eq_of_eraseSlotTy_eq he) a_slot
-        match extractProjAdtMutSlotsAt env.krate ctx ρ 32 inner_orig a_orig with
-        | some extracted =>
-          iprop(([∗list] j ↦ p ∈ extracted, OwnPipeLeafSlot env ctx bridge γt
-              (wirePreds.nestedOutTicket ρ k j) p.1 p.1 p.2 opaqueSpec shrPool subTk 0) ∗
-            OwnPipeOutNestedSlots env ctx bridge opaqueSpec wirePreds γt ρ (k + 1) us nestProjBinds slots shrPool)
-        | none => iprop(⌜False⌝)
-      else iprop(⌜False⌝)
+    if he : τ_slot.eraseSlotTy = inner_orig.eraseSlotTy then
+      let a_orig : ctx.carrier inner_orig := cast (ctx.carrier_eq_of_eraseSlotTy_eq he) a_slot
+      match ownPipeNestedVal env ctx bridge opaqueSpec γt ρ shrPool
+          (wirePreds.nestedOutTicket ρ k) subTk 0 inner_orig a_orig nestProjBinds 0 with
+      | some (P_hd, nestProjRest, _) =>
+        iprop(P_hd ∗ OwnPipeOutNestedSlots env ctx bridge opaqueSpec wirePreds γt ρ
+          (k + 1) us nestProjRest slots shrPool)
+      | none => iprop(⌜False⌝)
+    else iprop(⌜False⌝)
   | _, _, _, _, _ => iprop(⌜False⌝)
 
 /-- Nested-borrow pipe closure specification in consuming `wpWith` polarity with linear
@@ -2038,6 +2420,14 @@ mutual
         | .tuple elems =>
           ownOpaqueShrAdtInputsList ctx opaqueSpec γt ρ_target underMut elems
             (unpackRightProd ctx elems (cast (ctx.carrier_tuple elems) a_l1)) cur underShr
+        | .array elem len =>
+          let xs : List (ctx.carrier elem) := cast (ctx.carrier_array elem len) a_l1
+          if xs.length == len then
+            ownOpaqueShrAdtInputsElemList ctx opaqueSpec γt ρ_target underMut elem xs cur underShr
+          else iprop(emp)
+        | .slice elem =>
+          let xs : List (ctx.carrier elem) := cast (ctx.carrier_slice elem) a_l1
+          ownOpaqueShrAdtInputsElemList ctx opaqueSpec γt ρ_target underMut elem xs cur underShr
         | .ref ρ inner .Mut =>
           if (ρ == .erased) || !inner.hasBorrows then iprop(emp)
           else
@@ -2069,7 +2459,7 @@ mutual
             | _ => iprop(emp)
           else iprop(emp)
         | _ => iprop(emp)
-  termination_by _ τ _ _ _ => (sizeOf τ, 0)
+  termination_by _ τ _ _ _ => (sizeOf τ, 0, 0)
   decreasing_by
     all_goals simp_wf
     all_goals try exact Nat.lt_of_lt_of_le (SymTy.mem_tuple_sizeOf_lt _) (by omega)
@@ -2090,8 +2480,25 @@ mutual
         iprop(P_hd ∗ P_tl)
       else iprop(emp)
     | _, _, _, _, _ => iprop(emp)
-  termination_by _ elems _ _ _ => (sizeOf elems, 1)
+  termination_by _ elems _ _ _ => (sizeOf elems, 1, 0)
   decreasing_by all_goals simp_wf; omega
+
+  noncomputable def ownOpaqueShrAdtInputsElemList {krate : Crate} {fd : FunDecl}
+      (ctx : PolyTyCtx Eff krate fd) (opaqueSpec : OpaqueBorrowAdtSpec T GF Eff pc)
+      (γt : LLBCThreadId) (ρ_target : RegionVar) :
+      Bool → (elem : SymTy) → List (ctx.carrier elem) →
+      CallBindCursor T GF Eff pc → (underShr : Option RegionVar := none) → IProp GF
+    | _, _, [], _, _ => iprop(emp)
+    | underMut, elem, x :: xs, cur, underShr =>
+      let P_hd := ownOpaqueShrAdtInputsVal ctx opaqueSpec γt ρ_target underMut elem x cur underShr
+      let cur₁ := (popCallValBindsVal ctx opaqueSpec γt underMut elem x cur underShr).2
+      let P_tl := ownOpaqueShrAdtInputsElemList ctx opaqueSpec γt ρ_target underMut elem xs cur₁ underShr
+      iprop(P_hd ∗ P_tl)
+  termination_by _ elem xs _ _ => (sizeOf elem, 1, xs.length)
+  decreasing_by
+    all_goals simp_wf
+    · apply Prod.Lex.right; apply Prod.Lex.left; omega
+    · apply Prod.Lex.right; apply Prod.Lex.right; omega
 end
 
 /-- Crate-fixed `opaqueSpec.ownShrAdt?` resources restored by `ShrReturnWands` at region `ρ`,
@@ -2575,6 +2982,8 @@ structure CrateFnEnv (T : Type) [Target T] (GF : BundledGFunctors) {hlc : HasLC}
   shallowBoxDrops : List CrateShallowBoxDropEntry := []
   rawUnsafeSpecs  : List (FnName × LFnSpec GF) := []
   opaqueSpec      : OpaqueBorrowAdtSpec T GF Eff pc := OpaqueBorrowAdtSpec.empty
+  instValid       : ∀ {fd adtMap aliasFuel l1Env},
+    ValidHiInst T GF Eff pc krate fd adtMap aliasFuel l1Env → Prop := fun _ => True
 
 /-- Adapter running `CrateMode2FnEntry.fModel` at `hvalid.ctx` when `hvalid.ctx.adtMap = e.adtMap`. -/
 noncomputable def CrateMode2FnEntry.evalWith {krate : Crate} (e : CrateMode2FnEntry Eff krate)
@@ -2616,6 +3025,7 @@ noncomputable def CrateFnSpecsCharon (pc : ProgCtx T) (tbl : MonoTables)
   iprop(□ (
     (∀ (e : CratePolyFnEntry Eff krate) (_he : e ∈ fnEnv.safeFns)
         (hvalid : ValidHiInst T GF Eff pc krate e.fd e.adtMap e.aliasFuel e.l1Env)
+        (_hinst : fnEnv.instValid hvalid)
         (hadt : hvalid.ctx.adtMap = e.adtMap)
         (fnName : FnName) (mfn : Function)
         (binds : AeneasCallBinds T GF Eff pc hvalid.ctx e.info),
@@ -2624,6 +3034,7 @@ noncomputable def CrateFnSpecsCharon (pc : ProgCtx T) (tbl : MonoTables)
       lfn_spec pc TermPost mfn (aeneasPolyFnSpec MSpecs TermPost hvalid e.info e.hinf e.fModel binds hadt fnEnv.opaqueSpec)) ∧
     (∀ (e : CratePolyFnEntry Eff krate) (_he : e ∈ fnEnv.externFns)
         (hvalid : ValidHiInst T GF Eff pc krate e.fd e.adtMap e.aliasFuel e.l1Env)
+        (_hinst : fnEnv.instValid hvalid)
         (hadt : hvalid.ctx.adtMap = e.adtMap)
         (fnName : FnName) (mfn : Function)
         (binds : AeneasCallBinds T GF Eff pc hvalid.ctx e.info),
@@ -2632,6 +3043,7 @@ noncomputable def CrateFnSpecsCharon (pc : ProgCtx T) (tbl : MonoTables)
       lfn_spec pc TermPost mfn (aeneasPolyFnSpec MSpecs TermPost hvalid e.info e.hinf e.fModel binds hadt fnEnv.opaqueSpec)) ∧
     (∀ (e : CrateMode2FnEntry Eff krate) (_he : e ∈ fnEnv.mode2Fns)
         (hvalid : ValidHiInst T GF Eff pc krate e.fd_inst e.adtMap e.aliasFuel e.l1Env)
+        (_hinst : fnEnv.instValid hvalid)
         (hadt : hvalid.ctx.adtMap = e.adtMap)
         (mfn : Function)
         (binds : AeneasCallBinds T GF Eff pc hvalid.ctx
@@ -2667,6 +3079,7 @@ theorem CrateFnSpecsCharon_loeb (pc : ProgCtx T) (tbl : MonoTables)
     □ (▷ CrateFnSpecsCharon pc tbl TermPost MSpecs krate fnEnv -∗
       (∀ (e : CratePolyFnEntry Eff krate) (_he : e ∈ fnEnv.safeFns)
           (hvalid : ValidHiInst T GF Eff pc krate e.fd e.adtMap e.aliasFuel e.l1Env)
+          (_hinst : fnEnv.instValid hvalid)
           (hadt : hvalid.ctx.adtMap = e.adtMap)
           (fnName : FnName) (mfn : Function)
           (binds : AeneasCallBinds T GF Eff pc hvalid.ctx e.info),
@@ -2675,6 +3088,7 @@ theorem CrateFnSpecsCharon_loeb (pc : ProgCtx T) (tbl : MonoTables)
         lfn_wp pc TermPost mfn (aeneasPolyFnSpec MSpecs TermPost hvalid e.info e.hinf e.fModel binds hadt fnEnv.opaqueSpec)) ∧
       (∀ (e : CratePolyFnEntry Eff krate) (_he : e ∈ fnEnv.externFns)
           (hvalid : ValidHiInst T GF Eff pc krate e.fd e.adtMap e.aliasFuel e.l1Env)
+          (_hinst : fnEnv.instValid hvalid)
           (hadt : hvalid.ctx.adtMap = e.adtMap)
           (fnName : FnName) (mfn : Function)
           (binds : AeneasCallBinds T GF Eff pc hvalid.ctx e.info),
@@ -2683,6 +3097,7 @@ theorem CrateFnSpecsCharon_loeb (pc : ProgCtx T) (tbl : MonoTables)
         lfn_wp pc TermPost mfn (aeneasPolyFnSpec MSpecs TermPost hvalid e.info e.hinf e.fModel binds hadt fnEnv.opaqueSpec)) ∧
       (∀ (e : CrateMode2FnEntry Eff krate) (_he : e ∈ fnEnv.mode2Fns)
           (hvalid : ValidHiInst T GF Eff pc krate e.fd_inst e.adtMap e.aliasFuel e.l1Env)
+          (_hinst : fnEnv.instValid hvalid)
           (hadt : hvalid.ctx.adtMap = e.adtMap)
           (mfn : Function)
           (binds : AeneasCallBinds T GF Eff pc hvalid.ctx
@@ -2713,9 +3128,9 @@ theorem CrateFnSpecsCharon_loeb (pc : ProgCtx T) (tbl : MonoTables)
   ihave H3 := BI.and_elim_l $$ Hall3; ihave Hall4 := BI.and_elim_r $$ Hall3
   ihave H4 := BI.and_elim_l $$ Hall4; ihave Hall5 := BI.and_elim_r $$ Hall4
   ihave H5 := BI.and_elim_l $$ Hall5; ihave H6 := BI.and_elim_r $$ Hall5
-  isplit; · iintro %e %he %hvalid %hadt %fnName %mfn %binds %hp; unfold lfn_spec; imodintro; iapply H1 $$ %e %he %hvalid %hadt %fnName %mfn %binds []; ipureintro; exact hp
-  isplit; · iintro %e %he %hvalid %hadt %fnName %mfn %binds %hp; unfold lfn_spec; imodintro; iapply H2 $$ %e %he %hvalid %hadt %fnName %mfn %binds []; ipureintro; exact hp
-  isplit; · iintro %e %he %hvalid %hadt %mfn %binds %hp; unfold lfn_spec; imodintro; iapply H3 $$ %e %he %hvalid %hadt %mfn %binds []; ipureintro; exact hp
+  isplit; · iintro %e %he %hvalid %hinst %hadt %fnName %mfn %binds %hp; unfold lfn_spec; imodintro; iapply H1 $$ %e %he %hvalid %hinst %hadt %fnName %mfn %binds []; ipureintro; exact hp
+  isplit; · iintro %e %he %hvalid %hinst %hadt %fnName %mfn %binds %hp; unfold lfn_spec; imodintro; iapply H2 $$ %e %he %hvalid %hinst %hadt %fnName %mfn %binds []; ipureintro; exact hp
+  isplit; · iintro %e %he %hvalid %hinst %hadt %mfn %binds %hp; unfold lfn_spec; imodintro; iapply H3 $$ %e %he %hvalid %hinst %hadt %mfn %binds []; ipureintro; exact hp
   isplit; · iintro %e %he %mfn %p %a %Ψ %hp; unfold lfn_spec; imodintro; iapply H4 $$ %e %he %mfn %p %a %Ψ []; ipureintro; exact hp
   isplit; · iintro %e %he %mfn %p_b %hp; unfold lfn_spec; imodintro; iapply H5 $$ %e %he %mfn %p_b []; ipureintro; exact hp
   · iintro %fnName %spec %hp %mfn %hfn; unfold lfn_spec; imodintro; iapply H6 $$ %fnName %spec %hp %mfn []; ipureintro; exact hfn
@@ -2729,26 +3144,29 @@ variable (pc : ProgCtx T) (tbl : MonoTables) (TermPost : TerminationInfo → IPr
 
 theorem CrateFnSpecsCharon.lookup_safe {e : CratePolyFnEntry Eff krate} (he : e ∈ fnEnv.safeFns)
     (hvalid : ValidHiInst T GF Eff pc krate e.fd e.adtMap e.aliasFuel e.l1Env)
+    (hinst : fnEnv.instValid hvalid)
     {fnName : FnName} {mfn : Function} (binds : AeneasCallBinds T GF Eff pc hvalid.ctx e.info)
     (hkey : tbl.fnOfKey { funId := e.funId, env := hvalid.hκ.monoEnv } = some fnName)
     (hfn : pc.env.prog.functions.get fnName = some mfn) (hadt : hvalid.ctx.adtMap = e.adtMap) :
     CrateFnSpecsCharon pc tbl TermPost MSpecs krate fnEnv ⊢@{IProp GF}
       lfn_spec pc TermPost mfn (aeneasPolyFnSpec MSpecs TermPost hvalid e.info e.hinf e.fModel binds hadt fnEnv.opaqueSpec) := by
   unfold CrateFnSpecsCharon; iintro #Hall; icases Hall with ⟨#Hc, _⟩
-  iapply Hc $$ %e %he %hvalid %hadt %fnName %mfn %binds []; ipureintro; exact ⟨hkey, hfn⟩
+  iapply Hc $$ %e %he %hvalid %hinst %hadt %fnName %mfn %binds []; ipureintro; exact ⟨hkey, hfn⟩
 
 theorem CrateFnSpecsCharon.lookup_extern {e : CratePolyFnEntry Eff krate} (he : e ∈ fnEnv.externFns)
     (hvalid : ValidHiInst T GF Eff pc krate e.fd e.adtMap e.aliasFuel e.l1Env)
+    (hinst : fnEnv.instValid hvalid)
     {fnName : FnName} {mfn : Function} (binds : AeneasCallBinds T GF Eff pc hvalid.ctx e.info)
     (hkey : tbl.fnOfKey { funId := e.funId, env := hvalid.hκ.monoEnv } = some fnName)
     (hfn : pc.env.prog.functions.get fnName = some mfn) (hadt : hvalid.ctx.adtMap = e.adtMap) :
     CrateFnSpecsCharon pc tbl TermPost MSpecs krate fnEnv ⊢@{IProp GF}
       lfn_spec pc TermPost mfn (aeneasPolyFnSpec MSpecs TermPost hvalid e.info e.hinf e.fModel binds hadt fnEnv.opaqueSpec) := by
   unfold CrateFnSpecsCharon; iintro #Hall; icases Hall with ⟨_, #Hc, _⟩
-  iapply Hc $$ %e %he %hvalid %hadt %fnName %mfn %binds []; ipureintro; exact ⟨hkey, hfn⟩
+  iapply Hc $$ %e %he %hvalid %hinst %hadt %fnName %mfn %binds []; ipureintro; exact ⟨hkey, hfn⟩
 
 theorem CrateFnSpecsCharon.lookup_mode2 {e : CrateMode2FnEntry Eff krate} (he : e ∈ fnEnv.mode2Fns)
     (hvalid : ValidHiInst T GF Eff pc krate e.fd_inst e.adtMap e.aliasFuel e.l1Env)
+    (hinst : fnEnv.instValid hvalid)
     {mfn : Function} (binds : AeneasCallBinds T GF Eff pc hvalid.ctx
       (mode2SigInfo e.sig_poly e.gs e.fd_poly.generics.numTraitClauses e.callerOutlives))
     (hfn : pc.env.prog.functions.get e.fnName = some mfn) (hadt : hvalid.ctx.adtMap = e.adtMap) :
@@ -2757,7 +3175,7 @@ theorem CrateFnSpecsCharon.lookup_mode2 {e : CrateMode2FnEntry Eff krate} (he : 
         (aeneasMode2FnSpec MSpecs TermPost hvalid e.sig_poly e.gs e.fd_poly.generics.numTraitClauses
           e.callerOutlives (e.evalWith pc hvalid hadt) binds fnEnv.opaqueSpec) := by
   unfold CrateFnSpecsCharon; iintro #Hall; icases Hall with ⟨_, _, #Hc, _⟩
-  iapply Hc $$ %e %he %hvalid %hadt %mfn %binds []; ipureintro; exact hfn
+  iapply Hc $$ %e %he %hvalid %hinst %hadt %mfn %binds []; ipureintro; exact hfn
 
 theorem CrateFnSpecsCharon.lookup_dropGlue {e : CrateDropGlueEntry T GF Eff pc} (he : e ∈ fnEnv.dropGlues)
     {mfn : Function} (p : MrPlace) (a : e.H.HiTy) (Ψ : Unit → IProp GF)
@@ -2818,6 +3236,7 @@ theorem CrateFnSpecsCharon.singleton_LAllFnSpecs_safe (pc : ProgCtx T) (tbl : Mo
     (krate : Crate) (fnEnv : CrateFnEnv T GF Eff pc krate)
     {e : CratePolyFnEntry Eff krate} (he : e ∈ fnEnv.safeFns)
     (hvalid : ValidHiInst T GF Eff pc krate e.fd e.adtMap e.aliasFuel e.l1Env)
+    (hinst : fnEnv.instValid hvalid)
     {fnName : FnName} {mfn : Function}
     (binds : AeneasCallBinds T GF Eff pc hvalid.ctx e.info)
     (hkey : tbl.fnOfKey { funId := e.funId, env := hvalid.hκ.monoEnv } = some fnName)
@@ -2826,7 +3245,7 @@ theorem CrateFnSpecsCharon.singleton_LAllFnSpecs_safe (pc : ProgCtx T) (tbl : Mo
     CrateFnSpecsCharon pc tbl TermPost MSpecs krate fnEnv ⊢@{IProp GF}
       LAllFnSpecs pc TermPost
         (singletonFnSpec fnName (aeneasPolyFnSpec MSpecs TermPost hvalid e.info e.hinf e.fModel binds hadt fnEnv.opaqueSpec)) :=
-  (CrateFnSpecsCharon.lookup_safe pc tbl TermPost MSpecs krate fnEnv he hvalid binds hkey hfn hadt).trans
+  (CrateFnSpecsCharon.lookup_safe pc tbl TermPost MSpecs krate fnEnv he hvalid hinst binds hkey hfn hadt).trans
     (lfn_spec_to_LAllFnSpecs_singleton pc TermPost fnName mfn _ hfn)
 
 theorem CrateFnSpecsCharon.singleton_LAllFnSpecs_dropGlue (pc : ProgCtx T) (tbl : MonoTables)
@@ -2862,8 +3281,8 @@ structure ExternFunCharon (T : Type) [Target T] (GF : BundledGFunctors) {hlc : H
     (tbl : MonoTables) (TermPost : TerminationInfo → IProp GF)
     (MSpecs : LLBCThreadId → MagicSpecs GF Eff)
     (krate : Crate) (fnEnv : CrateFnEnv T GF Eff pc krate) : Type 2 where
-  funId     : MiniRust.LLBC.FunDeclId
-  fd        : MiniRust.LLBC.FunDecl
+  funId     : FunDeclId
+  fd        : FunDecl
   hfind     : krate.funDecls[funId]? = some (some fd)
   adtMap    : AdtCarrierMap := fun _ _ _ => none
   aliasFuel : Nat := 64
@@ -2875,6 +3294,7 @@ structure ExternFunCharon (T : Type) [Target T] (GF : BundledGFunctors) {hlc : H
   hSound    :
     sglob.inv ∗ □ ▷ CrateFnSpecsCharon pc tbl TermPost MSpecs krate fnEnv ⊢@{IProp GF}
       ∀ (hvalid : ValidHiInst T GF Eff pc krate fd adtMap aliasFuel l1Env)
+        (_hinst : fnEnv.instValid hvalid)
         (hadt : hvalid.ctx.adtMap = adtMap)
         (fnName : FnName) (mfn : MiniRust.Function)
         (binds : AeneasCallBinds T GF Eff pc hvalid.ctx info),
@@ -2915,8 +3335,9 @@ def ValidHiInst.stdCtx {pc : ProgCtx T} {krate : Crate} {fd : FunDecl}
 
 /-- Body-level oracle soundness tying a caller's `CalleeSpecTable` (`dropOracle` + `callOracle`)
     under instantiation `hvalid` to concrete compiled entries in `fnEnv : CrateFnEnv` (`CrateFnSpecsCharon`),
-    explicitly linking `fnPtr` → `(fnName, mk)` in `dropSound` and `fnOp` → `mfn` + `callModel` via
-    `aeneasSigFnSpec` in `callSound` across `safeFns`, `externFns`, `mode2Fns`, and trait-clause calls (`[P1-5]`). -/
+    explicitly linking `fnPtr` → `(fnName, mk)` in `dropSound`, `fnOp` → `mfn` + `callModel` via
+    `aeneasSigFnSpec` in `callSound`, and `isShallowBoxDropCall` targets to `fnEnv.shallowBoxDrops` in
+    `shallowBoxDropSound` across `safeFns`, `externFns`, `mode2Fns`, and trait-clause calls (`[P1-5]`). -/
 structure CalleeSpecsSound
     {krate : Crate} {fd : FunDecl} {adtMap : AdtCarrierMap} {aliasFuel : Nat}
     {l1Env : CrateL1Env Eff krate fd adtMap aliasFuel}
@@ -2925,32 +3346,36 @@ structure CalleeSpecsSound
     (hvalid : ValidHiInst T GF Eff pc krate fd adtMap aliasFuel l1Env)
     (fnEnv : CrateFnEnv T GF Eff pc krate)
     (callees : CalleeSpecTable Eff krate fd adtMap aliasFuel) : Type 2 where
-  hstd : hvalid.ctx = hvalid.stdCtx
+  hstd : hvalid.ctx = hvalid.stdCtx := hvalid.hstd
+  dropNoopResolvesTo : FnPtr → SymTy → Prop
   dropCalleeResolvesTo : FnPtr → SymTy → FnName → PointerMetaKind → Prop
   callResolvesTo : FnOperand → FnName → Prop
   dropSound :
     ∀ (fnPtr : FnPtr) (τ : SymTy) (H : HiTyRel T GF Eff pc) (hres : hvalid.env.resolve? τ = some H),
-      if (callees.dropOracle (tyCarriers := hvalid.tyCarriers) (constVals := hvalid.constVals)
+      let oracle :=
+        callees.dropOracle (tyCarriers := hvalid.tyCarriers) (constVals := hvalid.constVals)
           (layouts := hvalid.layouts) (dicts := hvalid.dicts)
           (adtCodec := l1Env.adtCodecOf hvalid.tyCarriers hvalid.constVals hvalid.layouts hvalid.dicts)
-          (copyOracle := l1Env.copyOracleOf hvalid.tyCarriers hvalid.constVals hvalid.layouts hvalid.dicts)).isNoopDrop fnPtr τ then
-        HiPureDrop H
-      else
-        ∀ (fnName : FnName) (mk : PointerMetaKind) (mfn : Function),
-          dropCalleeResolvesTo fnPtr τ fnName mk →
-          pc.env.prog.functions.get fnName = some mfn →
-          ∃ e ∈ fnEnv.dropGlues,
-            e.fnName = fnName ∧ e.H = H ∧ e.metaKind = mk ∧
-            ∀ (a_l1 : hvalid.ctx.carrier τ) (a_hi : H.HiTy),
-              hvalid.bridge.rel τ H hres a_l1 a_hi →
-              (callees.dropOracle (tyCarriers := hvalid.tyCarriers) (constVals := hvalid.constVals)
-                (layouts := hvalid.layouts) (dicts := hvalid.dicts)
-                (adtCodec := l1Env.adtCodecOf hvalid.tyCarriers hvalid.constVals hvalid.layouts hvalid.dicts)
-                (copyOracle := l1Env.copyOracleOf hvalid.tyCarriers hvalid.constVals hvalid.layouts hvalid.dicts)).dropItree fnPtr τ
-                (cast (by rw [hstd]; rfl) a_l1) = H.dropItree a_hi
+          (copyOracle := l1Env.copyOracleOf hvalid.tyCarriers hvalid.constVals hvalid.layouts hvalid.dicts)
+      (dropNoopResolvesTo fnPtr τ →
+        HiPureDrop H ∧
+        ∀ (a_l1 : hvalid.ctx.carrier τ) (a_hi : H.HiTy),
+          hvalid.bridge.rel τ H hres a_l1 a_hi →
+          (if oracle.isNoopDrop fnPtr τ then pure ()
+           else oracle.dropItree fnPtr τ (cast (by rw [hstd]; rfl) a_l1)) = H.dropItree a_hi) ∧
+      (∀ (fnName : FnName) (mk : PointerMetaKind) (mfn : Function),
+        dropCalleeResolvesTo fnPtr τ fnName mk →
+        pc.env.prog.functions.get fnName = some mfn →
+        ∃ e ∈ fnEnv.dropGlues,
+          e.fnName = fnName ∧ e.H = H ∧ e.metaKind = mk ∧
+          ∀ (a_l1 : hvalid.ctx.carrier τ) (a_hi : H.HiTy),
+            hvalid.bridge.rel τ H hres a_l1 a_hi →
+            (if oracle.isNoopDrop fnPtr τ then pure ()
+             else oracle.dropItree fnPtr τ (cast (by rw [hstd]; rfl) a_l1)) = H.dropItree a_hi)
   callSound :
     ∀ (fnOp : FnOperand) (entry : CallSpecEntry Eff krate hvalid.stdCtx)
       (fnName : FnName) (mfn : Function),
+      fnEnv.instValid hvalid →
       callees.callOracle (tyCarriers := hvalid.tyCarriers) (constVals := hvalid.constVals)
         (layouts := hvalid.layouts) (dicts := hvalid.dicts)
         (adtCodec := l1Env.adtCodecOf hvalid.tyCarriers hvalid.constVals hvalid.layouts hvalid.dicts)
@@ -2968,384 +3393,20 @@ structure CalleeSpecsSound
                   (entry.callModel (cast (by simp [entry.hsigIn]) a_args)))
               binds fnEnv.opaqueSpec)
   shallowBoxDropSound :
-    ∀ (boxPointee : PointeeInfo) (boxTy innerTy : _root_.MiniRust.Ty),
-      ∃ (e : CrateShallowBoxDropEntry) (mfn : Function),
+    ∀ (fnOp : FnOperand) (fnName : FnName) (mfn : Function)
+      (innerSymTy : SymTy) (H_box H_in : HiTyRel T GF Eff pc),
+      isShallowBoxDropCall krate fnOp = true →
+      callResolvesTo fnOp fnName →
+      pc.env.prog.functions.get fnName = some mfn →
+      hvalid.env.resolve? (.box innerSymTy) = some H_box →
+      hvalid.env.resolve? innerSymTy = some H_in →
+      ∃ (e : CrateShallowBoxDropEntry),
         e ∈ fnEnv.shallowBoxDrops ∧
-        e.boxPointee = boxPointee ∧ e.boxTy = boxTy ∧ e.innerTy = innerTy ∧
-        pc.env.prog.functions.get e.fnName = some mfn
+        e.fnName = fnName ∧
+        e.boxPointee = H_box.semInterp.resolvedTy.pointee ∧
+        e.boxTy = H_box.semInterp.resolvedTy.ty ∧
+        e.innerTy = H_in.semInterp.resolvedTy.ty
 
 end CrateFnEnvAndCharonSpecs
-
-/-! ## Section 4: Silent Kernel Sanity Canaries (`private example`) -/
-
-section SanityCanaries
-
-private example {T : Type} [Target T] {GF : BundledGFunctors} {hlc : HasLC} [InvGS_gen hlc GF]
-    [BasicMemGS T GF] [OutputGS GF] [ThreadStatusGS GF] [ParLockGS GF] [LLBCBaseGS GF]
-    {Eff : _root_.ITree.Effect.{0}} (pc : ProgCtx T) (tbl : MonoTables)
-    (TermPost : TerminationInfo → IProp GF) (MSpecs : LLBCThreadId → MagicSpecs GF Eff)
-    (krate : Crate) (fnEnv : CrateFnEnv T GF Eff pc krate) :
-    Persistent (PROP := IProp GF) (CrateFnSpecsCharon pc tbl TermPost MSpecs krate fnEnv) := inferInstance
-
-private example {T : Type} [Target T] {GF : BundledGFunctors} {hlc : HasLC} [InvGS_gen hlc GF]
-    [BasicMemGS T GF] [OutputGS GF] [ThreadStatusGS GF] [ParLockGS GF] [LLBCBaseGS GF]
-    {Eff : _root_.ITree.Effect.{0}} (pc : ProgCtx T) (MSpecs : LLBCThreadId → MagicSpecs GF Eff)
-    (TermPost : TerminationInfo → IProp GF) (H : HiTyRel T GF Eff pc) [HiPureDrop H]
-    (_mk : PointerMetaKind) (_p : MrPlace) (a : H.HiTy) (γt : LLBCThreadId) (Ψ : Unit → IProp GF) :
-    Ψ () ⊢@{IProp GF} wpWith (MSpecs γt) ⊤ TermPost (H.dropItree a) Ψ :=
-  dropGlueFnSpec_pureDrop_wpWith MSpecs TermPost H γt a Ψ
-
-private example {T : Type} [Target T] {GF : BundledGFunctors} {hlc : HasLC} [InvGS_gen hlc GF]
-    [BasicMemGS T GF] [OutputGS GF] [ThreadStatusGS GF] [ParLockGS GF] [LLBCBaseGS GF]
-    {Eff : _root_.ITree.Effect.{0}} (pc : ProgCtx T) (tbl : MonoTables)
-    (TermPost : TerminationInfo → IProp GF) (MSpecs : LLBCThreadId → MagicSpecs GF Eff)
-    (krate : Crate) (fnEnv : CrateFnEnv T GF Eff pc krate)
-    {e : CrateDropGlueEntry T GF Eff pc} (he : e ∈ fnEnv.dropGlues)
-    {mfn : Function} (p : MrPlace) (a : e.H.HiTy) (Ψ : Unit → IProp GF)
-    (hfn : pc.env.prog.functions.get e.fnName = some mfn) :
-    CrateFnSpecsCharon pc tbl TermPost MSpecs krate fnEnv ⊢@{IProp GF}
-      LAllFnSpecs pc TermPost (singletonFnSpec e.fnName (dropGlueFnSpec pc MSpecs TermPost e.H e.metaKind p a Ψ)) :=
-  CrateFnSpecsCharon.singleton_LAllFnSpecs_dropGlue pc tbl TermPost MSpecs krate fnEnv he p a Ψ hfn
-
-private example {T : Type} [Target T] {GF : BundledGFunctors} {hlc : HasLC} [InvGS_gen hlc GF]
-    [BasicMemGS T GF] [OutputGS GF] [ThreadStatusGS GF] [ParLockGS GF] [LLBCBaseGS GF]
-    {Eff : _root_.ITree.Effect.{0}} {krate : Crate} (pc : ProgCtx T) (tbl : MonoTables)
-    (TermPost : TerminationInfo → IProp GF) (MSpecs : LLBCThreadId → MagicSpecs GF Eff)
-    (fnEnv : CrateFnEnv T GF Eff pc krate) {e : CratePolyFnEntry Eff krate} (he : e ∈ fnEnv.safeFns)
-    (hvalid : ValidHiInst T GF Eff pc krate e.fd e.adtMap e.aliasFuel e.l1Env) (hadt : hvalid.ctx.adtMap = e.adtMap)
-    {fnName : FnName} {mfn : Function} (binds : AeneasCallBinds T GF Eff pc hvalid.ctx e.info)
-    (hkey : tbl.fnOfKey { funId := e.funId, env := hvalid.hκ.monoEnv } = some fnName)
-    (hfn : pc.env.prog.functions.get fnName = some mfn) :
-    CrateFnSpecsCharon pc tbl TermPost MSpecs krate fnEnv ⊢@{IProp GF}
-      LAllFnSpecs pc TermPost (singletonFnSpec fnName (aeneasPolyFnSpec MSpecs TermPost hvalid e.info e.hinf e.fModel binds hadt fnEnv.opaqueSpec)) :=
-  CrateFnSpecsCharon.singleton_LAllFnSpecs_safe pc tbl TermPost MSpecs krate fnEnv he hvalid binds hkey hfn hadt
-
-/-- Canary 1 (`.Sized` & `.Slice` `PlaceInboundsFor`): verifies `PlaceInboundsFor_sized` / `_slice` + `SizedPlaceAddrBounds`. -/
-private example {T : Type} [Target T] {GF : BundledGFunctors} {hlc : HasLC}
-    [InvGS_gen hlc GF] [BasicMemGS T GF] [LLBCBaseGS GF]
-    {Eff : _root_.ITree.Effect.{0}} {pc : ProgCtx T}
-    (H : HiTyRel T GF Eff pc) (p : MrPlace) (elemSz : Size) (elemAl : Align)
-    (hlay : H.semInterp.resolvedTy.ty.layout? T = some (.Slice elemSz elemAl)) :
-    PlaceInboundsFor H p =
-      iprop(⌜elemAl.isAligned p.ptr.thin_pointer.addr = true⌝ ∗ SlicePlaceInbounds T p elemSz) :=
-  PlaceInboundsFor_slice hlay
-
-/-- Canary 2 (`[P1-1]` Nested `&'0 (&'1 u32)`): verifies `popCallValBinds` pops both
-    `compoundShrBinds (.free 0)` and `shrBinds (.free 1)` cleanly. -/
-private example {T : Type} [Target T] {GF : BundledGFunctors} {hlc : HasLC}
-    [InvGS_gen hlc GF] [BasicMemGS T GF] [LLBCBaseGS GF]
-    {Eff : _root_.ITree.Effect.{0}} {pc : ProgCtx T}
-    (b_a : CompoundShrPlaceBind T) (b_b : ShrPlaceBind T GF Eff pc) :
-    let u32Ty : SymTy := .scalar (.Integer (.Unsigned .U32))
-    let τ_nested : SymTy := .ref (.free 0) (.ref (.free 1) u32Ty .Shared) .Shared
-    let cur₀ : CallBindCursor T GF Eff pc :=
-      { compoundShrBinds := fun r => if r == .free 0 then [b_a] else []
-        shrBinds         := fun r => if r == .free 1 then [b_b] else [] }
-    (popCallValBinds false τ_nested cur₀).1 = true ∧
-      ∀ ρ, (popCallValBinds false τ_nested cur₀).2.shrBinds ρ = [] ∧
-           (popCallValBinds false τ_nested cur₀).2.compoundShrBinds ρ = [] := by
-  dsimp only
-  have h1 : (SymTy.ref (.free 0) (.ref (.free 1) (.scalar (.Integer (.Unsigned .U32))) .Shared) .Shared).hasBorrows = true := by
-    simp [SymTy.hasBorrows]
-  have h2 : (SymTy.ref (.free 1) (.scalar (.Integer (.Unsigned .U32))) .Shared).hasBorrows = true := by
-    simp [SymTy.hasBorrows]
-  have h3 : (SymTy.ref (.free 1) (.scalar (.Integer (.Unsigned .U32))) .Shared).canUnfoldShared = true := by
-    simp [SymTy.canUnfoldShared]
-  have h4 : (SymTy.scalar (.Integer (.Unsigned .U32))).hasBorrows = false := by
-    simp [SymTy.hasBorrows]
-  have hb0 : (SymTy.ref (.free 0) (.ref (.free 1) (.scalar (.Integer (.Unsigned .U32))) .Shared) .Shared).hasBoxTop = false := by simp [SymTy.hasBoxTop]
-  have hb1 : (SymTy.ref (.free 1) (.scalar (.Integer (.Unsigned .U32))) .Shared).hasBoxTop = false := by simp [SymTy.hasBoxTop]
-  have hne : (RegionVar.free 0 != RegionVar.erased) = true := rfl
-  rw [popCallValBinds.eq_def]
-  simp only [h1, hb0, Option.isSome_none, Bool.false_and, Bool.not_false, Bool.not_true,
-    Bool.false_eq_true, ↓reduceIte, h2, h3, hne, Bool.and_self, popCallCompoundShrBind, beq_self_eq_true]
-  rw [popCallValBinds.eq_def]
-  simp only [h2, hb1, Option.isSome_some, Bool.and_false, Bool.not_false, Bool.not_true, Bool.and_true,
-    Bool.false_eq_true, ↓reduceIte, h4, popCallShrBind, beq_self_eq_true, _root_.true_and]
-  intro ρ; split <;> simp_all
-
-/-- Canary 3 (`[P1-2]` Borrow-bearing `struct MutWrap<'0>(&'0 mut u32)`): verifies
-    `OwnProjAdtSlotsExact` unpacks `MutWrap<'0>` into `OwnMutBindPlace` (not `emp`)! -/
-private example {krate : Crate} {fd : FunDecl} {T : Type} [Target T] {GF : BundledGFunctors} {hlc : HasLC}
-    [InvGS_gen hlc GF] [BasicMemGS T GF] [LLBCBaseGS GF]
-    {Eff : _root_.ITree.Effect.{0}} {pc : ProgCtx T}
-    (env : HiTypeEnv T GF Eff pc) (ctx : PolyTyCtx Eff krate fd) (bridge : HiCarrierBridge env ctx)
-    (γt : LLBCThreadId) (id : TypeDeclId) (b_p : MutPlaceBind T GF Eff pc)
-    (a_slot : ctx.carrier (.adt id [.erased] [] [] []))
-    (a_u32 : ctx.carrier (.ref (.free 0) (.scalar (.Integer (.Unsigned .U32))) .Mut))
-    (hf : structFieldSymTys? env.krate id [.free 0] [] [] [] =
-      some [.ref (.free 0) (.scalar (.Integer (.Unsigned .U32))) .Mut])
-    (hunp : ctx.adtCodec.unpackStruct? id [.free 0] [] [] []
-      [.ref (.free 0) (.scalar (.Integer (.Unsigned .U32))) .Mut]
-      (cast (ctx.carrier_eq_of_eraseSlotTy_eq (by simp [SymTy.eraseSlotTy] :
-        (SymTy.adt id [.erased] [] [] []).eraseSlotTy =
-        (SymTy.adt id [.free 0] [] [] []).eraseSlotTy)) a_slot) = some a_u32) :
-    OwnProjAdtSlotsExact env ctx bridge OpaqueBorrowAdtSpec.empty γt (.free 0)
-      [.adt id [.free 0] [] [] []] [[b_p]] [⟨.adt id [.erased] [] [] [], a_slot⟩] =
-      iprop((OwnMutBindPlace env ctx bridge γt b_p (.scalar (.Integer (.Unsigned .U32)))
-          (cast (ctx.carrier_ref (.free 0) (.scalar (.Integer (.Unsigned .U32))) .Mut) a_u32) ∗ emp) ∗ emp) := by
-  have hbor_adt : (SymTy.adt id [.free 0] [] [] []).hasBorrows = true := by simp [SymTy.hasBorrows]
-  have hbor_ref : (SymTy.ref (.free 0) (.scalar (.Integer (.Unsigned .U32))) .Mut).hasBorrows = true := by
-    simp [SymTy.hasBorrows]
-  have hbor_u32 : (SymTy.scalar (.Integer (.Unsigned .U32))).hasBorrows = false := by
-    simp [SymTy.hasBorrows]
-  have her : (SymTy.adt id [.erased] [] [] []).eraseSlotTy = (SymTy.adt id [.free 0] [] [] []).eraseSlotTy := by
-    simp [SymTy.eraseSlotTy]
-  dsimp only [OwnProjAdtSlotsExact, OpaqueBorrowAdtSpec.empty]
-  rw [dite_eq_left her]
-  rw [extractProjAdtMutSlotsAt.eq_def]
-  simp only [hbor_adt, Bool.not_true, Bool.false_eq_true, ↓reduceIte, hf, hunp]
-  rw [extractProjAdtMutSlotsAtList.eq_def]
-  simp only [unpackRightProd, ↓reduceDIte]
-  rw [extractProjAdtMutSlotsAt.eq_def]
-  simp only [hbor_ref, Bool.not_true, Bool.false_eq_true, ↓reduceIte, beq_iff_eq,
-    reduceCtorEq, beq_self_eq_true, hbor_u32, Bool.not_false]
-  rw [extractProjAdtMutSlotsAtList.eq_def]
-  dsimp only [List.append_nil, OwnMutBindSlotsExact]
-  rfl
-
-/-- Canary 4 (`[P1-4b]` + `[P1-5]`): verifies positional index `k : Nat` on `DagWirePreds`
-    distinguishes two same-typed wire slots `[s, s]`, and `symTy_eq_slice_of_eraseSlotTy_eq_hasBorrows_false`
-    rules out `.ref ρ (.slice (.typeVar 0)) .Mut`. -/
-private example {krate : Crate} {fd : FunDecl} {T : Type} [Target T] {GF : BundledGFunctors} {hlc : HasLC}
-    [InvGS_gen hlc GF] [BasicMemGS T GF] [LLBCBaseGS GF]
-    {Eff : _root_.ITree.Effect.{0}} {pc : ProgCtx T}
-    (ctx : PolyTyCtx Eff krate fd) (P₀ P₁ : ctx.carrier (.typeVar 0) → IProp GF)
-    (t : SymTy) (hb : t.hasBorrows = false)
-    (her : t.eraseSlotTy = (SymTy.slice (.typeVar 0)).eraseSlotTy) :
-    let wp : DagWirePreds T GF Eff pc ctx :=
-      { mainInWire := fun _ k τ a =>
-          if h : τ = .typeVar 0 then
-            if k == 0 then P₀ (cast (congrArg ctx.carrier h) a)
-            else P₁ (cast (congrArg ctx.carrier h) a)
-          else iprop(emp) }
-    t = .slice (.typeVar 0) ∧
-      ∀ (a₀ a₁ : ctx.carrier (.typeVar 0)),
-        wp.mainInWire (.free 2) 0 (.typeVar 0) a₀ = P₀ a₀ ∧
-        wp.mainInWire (.free 2) 1 (.typeVar 0) a₁ = P₁ a₁ := by
-  refine ⟨?_, fun a₀ a₁ => ⟨by simp, by simp⟩⟩
-  obtain ⟨e, rfl, hbe, here⟩ :=
-    symTy_eq_slice_of_eraseSlotTy_eq_hasBorrows_false hb (by simpa [SymTy.eraseSlotTy] using her)
-  rw [symTy_eq_typeVar_of_eraseSlotTy_eq_hasBorrows_false hbe here]
-
-/-- Canary 5 (`[P1-1]` Shared `Box` under `&'a`): verifies `popCallValBinds` unfolds
-    `&'0 Box<&'1 u32>` via `underShr = some (.free 0)` and `compoundShrPlaceBindRes` holds fractional heap resources. -/
-private example {T : Type} [Target T] {GF : BundledGFunctors} {hlc : HasLC}
-    [InvGS_gen hlc GF] [BasicMemGS T GF] [LLBCBaseGS GF] {Eff : _root_.ITree.Effect.{0}} {pc : ProgCtx T}
-    (b_a : CompoundShrPlaceBind T) (bid : AllocId) (sz : Size) (al : Align) (p_box : MrPlace)
-    (ℓ_box : LLBC.Loan) (q : Qp) (mv_bx : MrValue) (ty_bx : _root_.MiniRust.Ty) (b_b : ShrPlaceBind T GF Eff pc) :
-    let u32Ty : SymTy := .scalar (.Integer (.Unsigned .U32))
-    let b_box : CompoundShrPlaceBind T :=
-      { innerTy := .ref (.free 1) u32Ty .Shared, place := p_box, loan := ℓ_box,
-        q := q, mv_in := mv_bx, ty_in := ty_bx, boxHeap? := some (bid, sz, al) }
-    let τ_box : SymTy := .ref (.free 0) (.box (.ref (.free 1) u32Ty .Shared)) .Shared
-    let cur₀ : CallBindCursor T GF Eff pc :=
-      { compoundShrBinds := fun r => if r == .free 0 then [b_a, b_box] else []
-        shrBinds         := fun r => if r == .free 1 then [b_b] else [] }
-    (popCallValBinds false τ_box cur₀).1 = true ∧
-      (∀ ρ, (popCallValBinds false τ_box cur₀).2.shrBinds ρ = [] ∧
-            (popCallValBinds false τ_box cur₀).2.compoundShrBinds ρ = []) ∧
-      (iprop(alloc_info (T := T) bid .Heap p_box.ptr.thin_pointer.addr sz al ∗
-        (if sz.bytesNat = 0 then alloc_alive (T := T) bid .Heap sz (.own q) else emp) ∗
-        live_place_pts T pc.env p_box (.own q) mv_bx ty_bx) ⊢@{IProp GF}
-        compoundShrPlaceBindRes pc b_box) := by
-  dsimp only
-  have h1 : (SymTy.ref (.free 0) (.box (.ref (.free 1) (.scalar (.Integer (.Unsigned .U32))) .Shared)) .Shared).hasBorrows = true := by simp [SymTy.hasBorrows]
-  have h2 : (SymTy.box (.ref (.free 1) (.scalar (.Integer (.Unsigned .U32))) .Shared)).hasBorrows = true := by simp [SymTy.hasBorrows]
-  have h3 : (SymTy.box (.ref (.free 1) (.scalar (.Integer (.Unsigned .U32))) .Shared)).canUnfoldShared = true := by simp [SymTy.canUnfoldShared]
-  have h4 : (SymTy.ref (.free 1) (.scalar (.Integer (.Unsigned .U32))) .Shared).hasBorrows = true := by simp [SymTy.hasBorrows]
-  have h5 : (SymTy.scalar (.Integer (.Unsigned .U32))).hasBorrows = false := by simp [SymTy.hasBorrows]
-  have hb0 : (SymTy.ref (.free 0) (.box (.ref (.free 1) (.scalar (.Integer (.Unsigned .U32))) .Shared)) .Shared).hasBoxTop = false := by simp [SymTy.hasBoxTop]
-  have hb : (SymTy.box (.ref (.free 1) (.scalar (.Integer (.Unsigned .U32))) .Shared)).hasBoxTop = true := by simp [SymTy.hasBoxTop]
-  have hb1 : (SymTy.ref (.free 1) (.scalar (.Integer (.Unsigned .U32))) .Shared).hasBoxTop = false := by simp [SymTy.hasBoxTop]
-  have hne : (RegionVar.free 0 != RegionVar.erased) = true := rfl
-  refine ⟨?_, ?_, ?_⟩
-  · rw [popCallValBinds.eq_def]
-    simp only [h1, hb0, Option.isSome_none, Bool.false_and, Bool.not_false, Bool.not_true,
-      Bool.false_eq_true, ↓reduceIte, h2, h3, hne, Bool.and_self, popCallCompoundShrBind, beq_self_eq_true]
-    rw [popCallValBinds.eq_def]
-    simp only [h2, hb, Option.isSome_some, Bool.true_and, Bool.not_true, ↓reduceIte,
-      popCallCompoundShrBind, beq_self_eq_true]
-    rw [popCallValBinds.eq_def]
-    simp only [h4, hb1, Option.isSome_some, Bool.and_false, Bool.not_false, Bool.not_true, Bool.and_true,
-      Bool.false_eq_true, ↓reduceIte, h5, popCallShrBind, beq_self_eq_true]
-  · intro ρ
-    rw [popCallValBinds.eq_def]
-    simp only [h1, hb0, Option.isSome_none, Bool.false_and, Bool.not_false, Bool.not_true,
-      Bool.false_eq_true, ↓reduceIte, h2, h3, hne, Bool.and_self, popCallCompoundShrBind, beq_self_eq_true]
-    rw [popCallValBinds.eq_def]
-    simp only [h2, hb, Option.isSome_some, Bool.true_and, Bool.not_true, ↓reduceIte,
-      popCallCompoundShrBind, beq_self_eq_true]
-    rw [popCallValBinds.eq_def]
-    simp only [h4, hb1, Option.isSome_some, Bool.and_false, Bool.not_false, Bool.not_true, Bool.and_true,
-      Bool.false_eq_true, ↓reduceIte, h5, popCallShrBind, beq_self_eq_true]
-    split <;> simp_all
-  · unfold compoundShrPlaceBindRes; exact .rfl
-
-/-- Canary 6 (`[P1-2]` + `[P2-1]`): verifies `OwnMutBindPlace` on `&'0 mut MutWrap<'1>`
-    unfolds transparently into satisfiable inner `ownHiPlace` + indexed `mutNestedTicket ... 0`. -/
-private example {krate : Crate} {fd : FunDecl} {T : Type} [Target T] {GF : BundledGFunctors} {hlc : HasLC}
-    [InvGS_gen hlc GF] [BasicMemGS T GF] [LLBCBaseGS GF] {Eff : _root_.ITree.Effect.{0}} {pc : ProgCtx T}
-    (env : HiTypeEnv T GF Eff pc) (ctx : PolyTyCtx Eff krate fd) (bridge : HiCarrierBridge env ctx)
-    (γt : LLBCThreadId) (id : TypeDeclId) (H_in H_u32 : HiTyRel T GF Eff pc) (thl : TupleHeadLayout)
-    (hres_u32 : env.resolve? (.scalar (.Integer (.Unsigned .U32))) = some H_u32)
-    (hnone_adt : env.resolve? (.adt id [.free 1] [] [] []) = none)
-    (hf : structFieldSymTys? env.krate id [.free 1] [] [] [] = some [.ref (.free 1) (.scalar (.Integer (.Unsigned .U32))) .Mut])
-    (p_outer p_inner : MrPlace) (ℓ_outer : LLBC.Loan) (v_inner : LLBCVal) (a_hi : H_u32.HiTy)
-    (a_slot : ctx.carrier (.adt id [.erased] [] [] []))
-    (a_u32 : ctx.carrier (.ref (.free 1) (.scalar (.Integer (.Unsigned .U32))) .Mut))
-    (hunp : ctx.adtCodec.unpackStruct? id [.free 1] [] [] [] [.ref (.free 1) (.scalar (.Integer (.Unsigned .U32))) .Mut]
-      (cast (ctx.carrier_eq_of_eraseSlotTy_eq (by simp [SymTy.eraseSlotTy] :
-        (SymTy.adt id [.erased] [] [] []).eraseSlotTy = (SymTy.adt id [.free 1] [] [] []).eraseSlotTy)) a_slot) = some a_u32)
-    (hal_out : p_outer.aligned = true) (hal_in : p_inner.aligned = true)
-    (hrel : bridge.rel (.scalar (.Integer (.Unsigned .U32))) H_u32 hres_u32
-      (cast (ctx.carrier_ref (.free 1) (.scalar (.Integer (.Unsigned .U32))) .Mut) a_u32) a_hi)
-    (mutNestedTicket : RegionVar → LLBC.Loan → Nat → MrPlace → IProp GF) :
-    let ty_wrap : _root_.MiniRust.Ty := .Tuple [(⟨0⟩, .Ptr (.Ref .Mutable H_u32.semInterp.resolvedTy.pointee))] thl none
-    let b : MutPlaceBind T GF Eff pc :=
-      { innerTy := .adt id [.free 1] [] [] [], H_in := H_in, place := p_outer, loan := ℓ_outer, ty_mr := ty_wrap }
-    iprop((ℓ_outer ↦addr p_outer) ∗ live_place_pts T pc.env p_outer (.own 1) (.Tuple [.Ptr p_inner.ptr]) ty_wrap ∗
-      PlaceInboundsForTy T ty_wrap p_outer ∗ H_u32.ownHiPlace γt p_inner a_hi v_inner ∗
-      PlaceInboundsFor H_u32 p_inner ∗ mutNestedTicket (.free 1) ℓ_outer 0 p_inner) ⊢@{IProp GF}
-      OwnMutBindPlace env ctx bridge γt b (.adt id [.erased] [] [] []) a_slot (mutNestedTicket := mutNestedTicket) := by
-  iintro ⟨#Haddr, Hpts, #Hinb_out, Hown_in, #Hinb_in, Htk⟩
-  unfold OwnMutBindPlace; dsimp only; split
-  · rename_i _ hx; rw [hnone_adt] at hx; cases hx
-  · have her : (SymTy.adt id [.erased] [] [] []).eraseSlotTy = (SymTy.adt id [.free 1] [] [] []).eraseSlotTy := by simp [SymTy.eraseSlotTy]
-    rw [dite_eq_left her]
-    iexists (.Tuple [.Ptr p_inner.ptr])
-    isplitr; · ipureintro; exact hal_out
-    isplitr; · iexact Haddr
-    isplitl [Hpts]; · iexact Hpts
-    isplitr; · iexact Hinb_out
-    have hbor_adt : (SymTy.adt id [.free 1] [] [] []).hasBorrows = true := by simp [SymTy.hasBorrows]
-    have hbor_ref : (SymTy.ref (.free 1) (.scalar (.Integer (.Unsigned .U32))) .Mut).hasBorrows = true := by simp [SymTy.hasBorrows]
-    have hbor_u32 : (SymTy.scalar (.Integer (.Unsigned .U32))).hasBorrows = false := by simp [SymTy.hasBorrows]
-    rw [ownNestedMutTargetValCore.eq_def]
-    simp only [hbor_adt, Bool.not_true, Bool.false_eq_true, ↓reduceIte, OpaqueBorrowAdtSpec.empty,
-      hf, hunp, mrTupleParts?, List.length_cons, List.length_nil, beq_self_eq_true, List.map_cons,
-      List.map_nil, List.zip_cons_cons, List.zip_nil_left, ↓reduceDIte, unpackRightProd]
-    rw [ownNestedMutTargetValCoreList.eq_def]; simp only [↓reduceDIte]
-    isplitl [Hown_in Htk]
-    · rw [ownNestedMutTargetValCore.eq_def]
-      simp only [hbor_ref, Bool.not_true, Bool.false_eq_true, ↓reduceIte, beq_iff_eq,
-        reduceCtorEq, hbor_u32, Bool.not_false]
-      split
-      · rename_i H_x hx; rw [hres_u32] at hx; cases hx
-        iexists p_inner, v_inner, a_hi; isplitr; · ipureintro; exact ⟨rfl, rfl, hal_in, hrel⟩
-        iframe Hown_in Htk Hinb_in
-      · rename_i hx; rw [hres_u32] at hx; cases hx
-    · rw [ownNestedMutTargetValCoreList.eq_def]; itrivial
-
-/-- Canary 7 (`[P1-2]` + `[P2-1]`): `&'0 mut (&'1 mut u32, &'1 mut u32)` indexes `0` and `1` distinctly. -/
-private example {krate : Crate} {fd : FunDecl} {T : Type} [Target T] {GF : BundledGFunctors} {hlc : HasLC}
-    [InvGS_gen hlc GF] [BasicMemGS T GF] [LLBCBaseGS GF] {Eff : _root_.ITree.Effect.{0}} {pc : ProgCtx T}
-    (env : HiTypeEnv T GF Eff pc) (ctx : PolyTyCtx Eff krate fd) (bridge : HiCarrierBridge env ctx)
-    (γt : LLBCThreadId) (H_in H_u32 : HiTyRel T GF Eff pc) (thl : TupleHeadLayout)
-    (hres_u32 : env.resolve? (.scalar (.Integer (.Unsigned .U32))) = some H_u32)
-    (hnone_tup : env.resolve? (.tuple [.ref (.free 1) (.scalar (.Integer (.Unsigned .U32))) .Mut,
-      .ref (.free 1) (.scalar (.Integer (.Unsigned .U32))) .Mut]) = none)
-    (p_out p₀ p₁ : MrPlace) (ℓ_out : LLBC.Loan) (v₀ v₁ : LLBCVal) (a₀ a₁ : H_u32.HiTy)
-    (a_slot : ctx.carrier (.tuple [.scalar (.Integer (.Unsigned .U32)), .scalar (.Integer (.Unsigned .U32))]))
-    (hal_out : p_out.aligned = true) (hal₀ : p₀.aligned = true) (hal₁ : p₁.aligned = true)
-    (hrel₀ : bridge.rel (.scalar (.Integer (.Unsigned .U32))) H_u32 hres_u32
-      (cast (ctx.carrier_ref (.free 1) (.scalar (.Integer (.Unsigned .U32))) .Mut)
-        (cast (ctx.carrier_tuple [.ref (.free 1) (.scalar (.Integer (.Unsigned .U32))) .Mut,
-          .ref (.free 1) (.scalar (.Integer (.Unsigned .U32))) .Mut]) (cast (by simp) a_slot)).1) a₀)
-    (hrel₁ : bridge.rel (.scalar (.Integer (.Unsigned .U32))) H_u32 hres_u32
-      (cast (ctx.carrier_ref (.free 1) (.scalar (.Integer (.Unsigned .U32))) .Mut)
-        (cast (ctx.carrier_tuple [.ref (.free 1) (.scalar (.Integer (.Unsigned .U32))) .Mut,
-          .ref (.free 1) (.scalar (.Integer (.Unsigned .U32))) .Mut]) (cast (by simp) a_slot)).2) a₁)
-    (tk : RegionVar → LLBC.Loan → Nat → MrPlace → IProp GF) :
-    let u32Ty : SymTy := .scalar (.Integer (.Unsigned .U32))
-    let rTy := _root_.MiniRust.Ty.Ptr (.Ref .Mutable H_u32.semInterp.resolvedTy.pointee)
-    let ty_tup : _root_.MiniRust.Ty := .Tuple [(⟨0⟩, rTy), (⟨8⟩, rTy)] thl none
-    let b : MutPlaceBind T GF Eff pc := { innerTy := .tuple [.ref (.free 1) u32Ty .Mut, .ref (.free 1) u32Ty .Mut], H_in := H_in, place := p_out, loan := ℓ_out, ty_mr := ty_tup }
-    iprop((ℓ_out ↦addr p_out) ∗ live_place_pts T pc.env p_out (.own 1) (.Tuple [.Ptr p₀.ptr, .Ptr p₁.ptr]) ty_tup ∗
-      PlaceInboundsForTy T ty_tup p_out ∗ H_u32.ownHiPlace γt p₀ a₀ v₀ ∗ PlaceInboundsFor H_u32 p₀ ∗ tk (.free 1) ℓ_out 0 p₀ ∗
-      H_u32.ownHiPlace γt p₁ a₁ v₁ ∗ PlaceInboundsFor H_u32 p₁ ∗ tk (.free 1) ℓ_out 1 p₁) ⊢@{IProp GF}
-      OwnMutBindPlace env ctx bridge γt b (.tuple [u32Ty, u32Ty]) a_slot (mutNestedTicket := tk) := by
-  iintro ⟨#Haddr, Hpts, #Hinb, H₀, #Hb₀, Ht₀, H₁, #Hb₁, Ht₁⟩
-  unfold OwnMutBindPlace; dsimp only; split
-  · rename_i _ hx; rw [hnone_tup] at hx; cases hx
-  · have her : (SymTy.tuple [.scalar (.Integer (.Unsigned .U32)), .scalar (.Integer (.Unsigned .U32))]).eraseSlotTy =
-        (SymTy.tuple [.ref (.free 1) (.scalar (.Integer (.Unsigned .U32))) .Mut, .ref (.free 1) (.scalar (.Integer (.Unsigned .U32))) .Mut]).eraseSlotTy := by simp [SymTy.eraseSlotTy]
-    rw [dite_eq_left her]
-    iexists (.Tuple [.Ptr p₀.ptr, .Ptr p₁.ptr])
-    isplitr; · ipureintro; exact hal_out
-    isplitr; · iexact Haddr
-    isplitl [Hpts]; · iexact Hpts
-    isplitr; · iexact Hinb
-    have hbt : (SymTy.tuple [.ref (.free 1) (.scalar (.Integer (.Unsigned .U32))) .Mut, .ref (.free 1) (.scalar (.Integer (.Unsigned .U32))) .Mut]).hasBorrows = true := by simp [SymTy.hasBorrows]
-    have hbr : (SymTy.ref (.free 1) (.scalar (.Integer (.Unsigned .U32))) .Mut).hasBorrows = true := by simp [SymTy.hasBorrows]
-    have hbu : (SymTy.scalar (.Integer (.Unsigned .U32))).hasBorrows = false := by simp [SymTy.hasBorrows]
-    have h_unp : ∀ (p : ctx.carrier (.ref (.free 1) (.scalar (.Integer (.Unsigned .U32))) .Mut) ×
-          ctx.carrier (.ref (.free 1) (.scalar (.Integer (.Unsigned .U32))) .Mut)),
-        unpackRightProd ctx [.ref (.free 1) (.scalar (.Integer (.Unsigned .U32))) .Mut,
-          .ref (.free 1) (.scalar (.Integer (.Unsigned .U32))) .Mut] p = [⟨_, p.1⟩, ⟨_, p.2⟩] := fun _ => rfl
-    rw [ownNestedMutTargetValCore.eq_def]
-    simp only [hbt, Bool.not_true, Bool.false_eq_true, ↓reduceIte, mrTupleParts?, List.length_cons, List.length_nil,
-      beq_self_eq_true, List.map_cons, List.map_nil, List.zip_cons_cons, List.zip_nil_left, ↓reduceDIte]
-    rw [h_unp, ownNestedMutTargetValCoreList.eq_def]; simp only [↓reduceDIte]
-    isplitl [H₀ Ht₀]
-    · rw [ownNestedMutTargetValCore.eq_def]
-      simp only [hbr, Bool.not_true, Bool.false_eq_true, ↓reduceIte, beq_iff_eq, reduceCtorEq, hbu, Bool.not_false]
-      split
-      · rename_i _ hx; rw [hres_u32] at hx; cases hx
-        iexists p₀, v₀, a₀; isplitr; · ipureintro; exact ⟨rfl, rfl, hal₀, hrel₀⟩
-        iframe H₀ Ht₀ Hb₀
-      · rename_i hx; rw [hres_u32] at hx; cases hx
-    · rw [countNestedMutLeaves.eq_def]
-      simp only [hbr, Bool.not_true, Bool.false_eq_true, ↓reduceIte, hbu, Bool.not_false]
-      rw [ownNestedMutTargetValCoreList.eq_def]; simp only [↓reduceDIte]
-      isplitl [H₁ Ht₁]
-      · rw [ownNestedMutTargetValCore.eq_def]
-        simp only [hbr, Bool.not_true, Bool.false_eq_true, ↓reduceIte, beq_iff_eq, reduceCtorEq, hbu, Bool.not_false]
-        split
-        · rename_i _ hx; rw [hres_u32] at hx; cases hx
-          iexists p₁, v₁, a₁; isplitr; · ipureintro; exact ⟨rfl, rfl, hal₁, hrel₁⟩
-          iframe H₁ Ht₁ Hb₁
-        · rename_i hx; rw [hres_u32] at hx; cases hx
-      · rw [ownNestedMutTargetValCoreList.eq_def]; itrivial
-
-/-- Canary 8 (`[P1-1]` + `[P1-2]`): `SymTy.hasBoxTop` on a nested tuple & 3-level `&'0 mut (&'1 mut (&'2 mut u32))` on `OwnPipeLeafSlot`. -/
-private example {krate : Crate} {fd : FunDecl} {T : Type} [Target T] {GF : BundledGFunctors} {hlc : HasLC}
-    [InvGS_gen hlc GF] [BasicMemGS T GF] [LLBCBaseGS GF] {Eff : _root_.ITree.Effect.{0}} {pc : ProgCtx T}
-    (env : HiTypeEnv T GF Eff pc) (ctx : PolyTyCtx Eff krate fd) (bridge : HiCarrierBridge env ctx)
-    (γt : LLBCThreadId) (H_pt H_u32 : HiTyRel T GF Eff pc) (hres_u32 : env.resolve? (.scalar (.Integer (.Unsigned .U32))) = some H_u32)
-    (p₁ p₂ : MrPlace) (ℓ_sub : LLBC.Loan) (v₂ : LLBCVal) (a_hi : H_u32.HiTy) (a_slot : ctx.carrier (.scalar (.Integer (.Unsigned .U32))))
-    (hal₁ : p₁.aligned = true) (hal₂ : p₂.aligned = true) (hpt_ty : H_pt.semInterp.resolvedTy.ty = .Ptr (.Ref .Mutable H_u32.semInterp.resolvedTy.pointee))
-    (hrel : bridge.rel (.scalar (.Integer (.Unsigned .U32))) H_u32 hres_u32
-      (cast (ctx.carrier_ref (.free 2) (.scalar (.Integer (.Unsigned .U32))) .Mut)
-        (cast (ctx.carrier_eq_of_eraseSlotTy_eq (by simp)) a_slot)) a_hi)
-    (tk : RegionVar → LLBC.Loan → Nat → MrPlace → IProp GF) :
-    let u32Ty : SymTy := .scalar (.Integer (.Unsigned .U32))
-    let u64Ty : SymTy := .scalar (.Integer (.Unsigned .U64))
-    (SymTy.tuple [.ref (.free 1) u32Ty .Shared, .tuple [.box u64Ty, u32Ty]]).hasBoxTop = true ∧
-      (iprop(live_place_pts T pc.env p₁ (.own 1) (.Ptr p₂.ptr) (.Ptr (.Ref .Mutable H_u32.semInterp.resolvedTy.pointee)) ∗
-        PlaceInboundsFor H_pt p₁ ∗ tk (.free 1) ℓ_sub 0 p₁ ∗ H_u32.ownHiPlace γt p₂ a_hi v₂ ∗
-        PlaceInboundsFor H_u32 p₂ ∗ tk (.free 2) ℓ_sub 0 p₂) ⊢@{IProp GF}
-        OwnPipeLeafSlot env ctx bridge γt (tk (.free 1) ℓ_sub 0) (.ref (.free 2) u32Ty .Mut) u32Ty a_slot
-          OpaqueBorrowAdtSpec.empty (fun _ => []) tk ℓ_sub) := by
-  refine ⟨by simp [SymTy.hasBoxTop], ?_⟩
-  iintro ⟨Hpts₁, #Hinb₁, Htk₁, Hown₂, #Hinb₂, Htk₂⟩
-  have hb_in : (SymTy.ref (.free 2) (.scalar (.Integer (.Unsigned .U32))) .Mut).hasBorrows = true := by simp [SymTy.hasBorrows]
-  have hb_u32 : (SymTy.scalar (.Integer (.Unsigned .U32))).hasBorrows = false := by simp [SymTy.hasBorrows]
-  have her : (SymTy.scalar (.Integer (.Unsigned .U32))).eraseSlotTy = (SymTy.ref (.free 2) (.scalar (.Integer (.Unsigned .U32))) .Mut).eraseSlotTy := by simp
-  unfold OwnPipeLeafSlot; simp only [hb_in, Bool.not_true, Bool.false_eq_true, ↓reduceIte, her, ↓reduceDIte]
-  iexists p₁, H_pt, (.Ptr p₂.ptr), (.Ptr (.Ref .Mutable H_u32.semInterp.resolvedTy.pointee))
-  isplitr; · ipureintro; exact ⟨hal₁, hpt_ty⟩
-  isplitl [Hpts₁]; · iexact Hpts₁
-  isplitr; · iexact Hinb₁
-  isplitl [Htk₁]; · iexact Htk₁
-  rw [ownNestedMutTargetValCore.eq_def]
-  simp only [hb_in, Bool.not_true, Bool.false_eq_true, ↓reduceIte, beq_iff_eq, reduceCtorEq, hb_u32, Bool.not_false]
-  split
-  · rename_i _ hx; rw [hres_u32] at hx; cases hx
-    iexists p₂, v₂, a_hi; isplitr; · ipureintro; exact ⟨rfl, rfl, hal₂, hrel⟩
-    iframe Hown₂ Htk₂ Hinb₂
-  · rename_i hx; rw [hres_u32] at hx; cases hx
-
-end SanityCanaries
 
 end Aeneas.IrisWP

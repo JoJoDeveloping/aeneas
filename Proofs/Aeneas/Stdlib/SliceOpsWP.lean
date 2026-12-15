@@ -17,7 +17,13 @@ namespace Aeneas.Stdlib
 
 open _root_.Iris _root_.Iris.Std _root_.Iris.Algebra _root_.Iris.BI _root_.Iris.ProofMode
 open _root_.IrisITree
-open _root_.Specr _root_.MiniRust _root_.MiniRust.Poly _root_.MiniRust.Iris _root_.MiniRust.LLBC
+open _root_.Specr _root_.MiniRust _root_.MiniRust.Poly _root_.MiniRust.Iris
+open _root_.MiniRust.LLBC (TypeDeclId FunDeclId GlobalDeclId TraitDeclId TraitImplId VariantId
+  FieldId LocalId BbId TypeVarId ConstVarId TraitClauseId AssocTypeId AssocConstId MethodId IntTy
+  UIntTy IntegerTy IntegerValue ScalarTy TargetInfo RefKind BuiltinTy DbVar OverflowMode BinOp
+  BorrowKind BuiltinFunId NullOp DropKind ItemMeta MarkerTraits GlobalReloc RawDiscriminator
+  RawReprOptions RuntimeChecks TypePattern FnPtr)
+open _root_.MiniRust.LLBC.Reg (Crate FunDecl TypeDecl)
 open _root_.LLBC _root_.LLBC.Poly _root_.LLBC.IrisExt _root_.LLBC.Showcases
 open _root_.Aeneas.Std _root_.Aeneas.HiRel _root_.Aeneas.IrisWP _root_.Aeneas.Sym _root_.Aeneas.ITree
 
@@ -519,7 +525,7 @@ theorem arrayIndexShr_aeneasPolyFnSpec_of_core
               hvalid.ctx.carrier (.scalar (.Integer (.Unsigned .Usize)))).1 binds.toCursor = (true, cur₁) := by
         rw [popCallValBindsVal_ref_shr_borrowFree _ _ _ _ _ _ _ _ hb_arr, hpop]; rfl
       obtain ⟨hshr_eq, hcomp_eq⟩ := slice_popCallShrBind_2arg_eq binds hstep1 hpop hpop_ok
-      irevert Htl; rw [hstep1, mem_ownCallValCore_borrowFree _ _ _ _ _ _ _ _ _ _ _ _ hb_u]; iintro Htl
+      irevert Htl; rw [hstep1, mem_ownCallValCore_borrowFree _ _ _ _ _ _ _ _ _ _ _ hb_u]; iintro Htl
       icases (mem_ownBorrowFreeArg_elim hvalid.env hvalid.ctx hvalid.bridge γt
           (.scalar (.Integer (.Unsigned .Usize))) _ mv1 ty1 hres_u) $$ Htl with
         ⟨%idx_raw, %⟨hty1, hrel_idx⟩, Hown_idx⟩
@@ -768,6 +774,7 @@ noncomputable def mkArrayIndexShrExternFunCharon
     (hCore :
       sglob.inv ∗ □ ▷ CrateFnSpecsCharon pc tbl TermPost MSpecs krate fnEnv ⊢@{IProp GF}
         ∀ (hvalid : ValidHiInst T GF Eff pc krate fd adtMap aliasFuel l1Env)
+          (_hinst : fnEnv.instValid hvalid)
           (fnName : FnName) (mfn : MiniRust.Function)
           (H_T : HiTyRel T GF Eff pc) (elemSz : Size) (elemAl : Align)
           (helay : H_T.semInterp.resolvedTy.ty.layout? T = some (.Sized elemSz elemAl))
@@ -781,6 +788,7 @@ noncomputable def mkArrayIndexShrExternFunCharon
             (arrayIndexShrLFnSpec MSpecs TermPost H_T N elemSz elemAl helay hwf_arr q p_arr xs ws us idx Ψ))
     (hResolved :
       ∀ (hvalid : ValidHiInst T GF Eff pc krate fd adtMap aliasFuel l1Env)
+        (_hinst : fnEnv.instValid hvalid)
         (_hadt : hvalid.ctx.adtMap = adtMap)
         (fnName : FnName) (mfn : MiniRust.Function),
         tbl.fnOfKey { funId := funId, env := hvalid.hκ.monoEnv } = some fnName →
@@ -794,16 +802,16 @@ noncomputable def mkArrayIndexShrExternFunCharon
   l1Env := l1Env; info := info; hinf := hinf; pureShrOk := true
   fModel := arrayIndexShrPolyITreeModel fd adtMap aliasFuel N hnt info hinf hsig
   hSound := by
-    iintro ⟨#Hsglob, #Hspecs⟩ %hvalid %hadt %fnName %mfn %binds ⟨%hkey, %hfn⟩
+    iintro ⟨#Hsglob, #Hspecs⟩ %hvalid %hinst %hadt %fnName %mfn %binds ⟨%hkey, %hfn⟩
     obtain ⟨H_T, elemSz, elemAl, _helay, _hwf_arr, a0, a1, hres_T, hargs_fn⟩ :=
-      hResolved hvalid hadt fnName mfn hkey hfn
+      hResolved hvalid hinst hadt fnName mfn hkey hfn
     iapply (arrayIndexShr_aeneasPolyFnSpec_of_core hptr8 MSpecs TermPost hvalid N info hinf hsig hnt hadt
       hres_T _helay _hwf_arr binds mfn ⟨a0, a1, hargs_fn⟩ fnEnv.opaqueSpec)
     iintro %q %p_arr %xs %ws %us %idx %Ψ
     ihave Hc := hCore $$ [Hsglob Hspecs]
     · isplitr; · iexact Hsglob
       iexact Hspecs
-    iapply Hc $$ %hvalid %fnName %mfn %H_T %elemSz %elemAl %_helay %_hwf_arr %q %p_arr %xs %ws %us %idx %Ψ []
+    iapply Hc $$ %hvalid %hinst %fnName %mfn %H_T %elemSz %elemAl %_helay %_hwf_arr %q %p_arr %xs %ws %us %idx %Ψ []
     ipureintro; exact ⟨hkey, hfn, hres_T⟩
 
 /-- Lift `arrayIndexMutLFnSpec` into `OwnStateSpecs.aeneasPolyFnSpec` (`<[T; N]>::index_mut`). -/
@@ -880,7 +888,7 @@ theorem arrayIndexMut_aeneasPolyFnSpec_of_core
         rw [popCallValBindsVal_ref_mut_borrowFree _ _ _ _ _ _ _ _ hne0 hb_arr, hpop]
       obtain ⟨hmut_eq, hnest_eq, hshr_eq, hcomp_eq, hproj_eq, hnest_proj_eq⟩ :=
         slice_popCallMutBind_2arg_eq binds hstep1 hpop hpop_ok
-      irevert Htl; rw [hstep1, mem_ownCallValCore_borrowFree _ _ _ _ _ _ _ _ _ _ _ _ hb_u]; iintro Htl
+      irevert Htl; rw [hstep1, mem_ownCallValCore_borrowFree _ _ _ _ _ _ _ _ _ _ _ hb_u]; iintro Htl
       icases (mem_ownBorrowFreeArg_elim hvalid.env hvalid.ctx hvalid.bridge γt
           (.scalar (.Integer (.Unsigned .Usize))) _ mv1 ty1 hres_u) $$ Htl with
         ⟨%idx_raw, %⟨hty1, hrel_idx⟩, Hown_idx⟩
@@ -1230,6 +1238,7 @@ noncomputable def mkArrayIndexMutExternFunCharon
     (hCore :
       sglob.inv ∗ □ ▷ CrateFnSpecsCharon pc tbl TermPost MSpecs krate fnEnv ⊢@{IProp GF}
         ∀ (hvalid : ValidHiInst T GF Eff pc krate fd adtMap aliasFuel l1Env)
+          (_hinst : fnEnv.instValid hvalid)
           (fnName : FnName) (mfn : MiniRust.Function)
           (H_T : HiTyRel T GF Eff pc) (elemSz : Size) (elemAl : Align)
           (helay : H_T.semInterp.resolvedTy.ty.layout? T = some (.Sized elemSz elemAl))
@@ -1243,6 +1252,7 @@ noncomputable def mkArrayIndexMutExternFunCharon
             (arrayIndexMutLFnSpec MSpecs TermPost H_T N elemSz elemAl helay hwf_arr p_arr xs vs idx Ψ))
     (hResolved :
       ∀ (hvalid : ValidHiInst T GF Eff pc krate fd adtMap aliasFuel l1Env)
+        (_hinst : fnEnv.instValid hvalid)
         (_hadt : hvalid.ctx.adtMap = adtMap)
         (fnName : FnName) (mfn : MiniRust.Function),
         tbl.fnOfKey { funId := funId, env := hvalid.hκ.monoEnv } = some fnName →
@@ -1256,16 +1266,16 @@ noncomputable def mkArrayIndexMutExternFunCharon
   l1Env := l1Env; info := info; hinf := hinf; pureShrOk := true
   fModel := arrayIndexMutPolyITreeModel fd adtMap aliasFuel N hnt info hinf hsig hinfo_eq
   hSound := by
-    iintro ⟨#Hsglob, #Hspecs⟩ %hvalid %hadt %fnName %mfn %binds ⟨%hkey, %hfn⟩
+    iintro ⟨#Hsglob, #Hspecs⟩ %hvalid %hinst %hadt %fnName %mfn %binds ⟨%hkey, %hfn⟩
     obtain ⟨H_T, elemSz, elemAl, _helay, _hwf_arr, a0, a1, hres_T, hargs_fn⟩ :=
-      hResolved hvalid hadt fnName mfn hkey hfn
+      hResolved hvalid hinst hadt fnName mfn hkey hfn
     iapply (arrayIndexMut_aeneasPolyFnSpec_of_core hptr8 MSpecs TermPost hvalid N info hinf hsig hinfo_eq
       hnt hadt hres_T _helay _hwf_arr binds mfn ⟨a0, a1, hargs_fn⟩ fnEnv.opaqueSpec)
     iintro %p_arr %xs %vs %idx %Ψ
     ihave Hc := hCore $$ [Hsglob Hspecs]
     · isplitr; · iexact Hsglob
       iexact Hspecs
-    iapply Hc $$ %hvalid %fnName %mfn %H_T %elemSz %elemAl %_helay %_hwf_arr %p_arr %xs %vs %idx %Ψ []
+    iapply Hc $$ %hvalid %hinst %fnName %mfn %H_T %elemSz %elemAl %_helay %_hwf_arr %p_arr %xs %vs %idx %Ψ []
     ipureintro; exact ⟨hkey, hfn, hres_T⟩
 
 end ArrayIndexSection
@@ -1428,8 +1438,8 @@ theorem slice_ownCallRet_tuple2_shr_intro {krate : Crate} {fd : FunDecl}
     rw [mem_popCallValListBindsVal_pair_eq ctx opaqueSpec γt rfl _ retCur]
     dsimp only; rw [hpop_stepL]; dsimp only; rw [hpop_stepR]
   have h_core_eq : ∀ (τ₁ τ₂ : SymTy) (hτ : τ₁ = τ₂) (a₁ : ctx.carrier τ₁) (a₂ : ctx.carrier τ₂),
-      HEq a₁ a₂ → ownCallValCore env ctx bridge opaqueSpec γt 32 false false τ₁ a₁ rv ty_ret retCur =
-        ownCallValCore env ctx bridge opaqueSpec γt 32 false false τ₂ a₂ rv ty_ret retCur := by
+      HEq a₁ a₂ → ownCallValCore env ctx bridge opaqueSpec γt 32 false τ₁ a₁ rv ty_ret retCur =
+        ownCallValCore env ctx bridge opaqueSpec γt 32 false τ₂ a₂ rv ty_ret retCur := by
     intro τ₁ τ₂ hτ a₁ a₂ he; subst hτ; cases he; rfl
   have h_mr : mrTupleParts? rv ty_ret = some [(.Ptr bL.place.ptr, refSlTy), (.Ptr bR.place.ptr, refSlTy)] := by
     rw [h_rv]; unfold mrTupleParts? ty_ret; rfl
@@ -1443,9 +1453,9 @@ theorem slice_ownCallRet_tuple2_shr_intro {krate : Crate} {fd : FunDecl}
   simp only [List.length, ↓reduceDIte]
   rw [mem_unpackRightProd_pair ctx (xs := [.ref (.free 0) (.slice (.typeVar 0)) .Shared,
     .ref (.free 0) (.slice (.typeVar 0)) .Shared]) rfl]
-  rw [ownCallValListCore.eq_def]; simp only [dite_eq_left, cast_eq, Bool.false_eq_true, ↓reduceIte]
+  rw [ownCallValListCore.eq_def]; simp only [dite_eq_left, cast_eq]
   rw [hpop_stepL]
-  rw [ownCallValListCore.eq_def]; simp only [dite_eq_left, cast_eq, Bool.false_eq_true, ↓reduceIte]
+  rw [ownCallValListCore.eq_def]; simp only [dite_eq_left, cast_eq]
   rw [ownCallValListCore.eq_def]; dsimp only
   isplitl [HaddrL HshrL]
   · rw [ownCallValCore.eq_def]
@@ -1562,8 +1572,8 @@ theorem slice_ownCallRet_tuple2_mut_intro {krate : Crate} {fd : FunDecl}
     rw [mem_popCallValListBindsVal_pair_eq ctx opaqueSpec γt rfl _ retCur]
     dsimp only; rw [hpop_stepL]; dsimp only; rw [hpop_stepR]
   have h_core_eq : ∀ (τ₁ τ₂ : SymTy) (hτ : τ₁ = τ₂) (a₁ : ctx.carrier τ₁) (a₂ : ctx.carrier τ₂),
-      HEq a₁ a₂ → ownCallValCore env ctx bridge opaqueSpec γt 32 false false τ₁ a₁ rv ty_ret retCur =
-        ownCallValCore env ctx bridge opaqueSpec γt 32 false false τ₂ a₂ rv ty_ret retCur := by
+      HEq a₁ a₂ → ownCallValCore env ctx bridge opaqueSpec γt 32 false τ₁ a₁ rv ty_ret retCur =
+        ownCallValCore env ctx bridge opaqueSpec γt 32 false τ₂ a₂ rv ty_ret retCur := by
     intro τ₁ τ₂ hτ a₁ a₂ he; subst hτ; cases he; rfl
   have h_mr : mrTupleParts? rv ty_ret = some [(.Ptr bL.place.ptr, refSlTy), (.Ptr bR.place.ptr, refSlTy)] := by
     rw [h_rv]; unfold mrTupleParts? ty_ret; rfl
@@ -1577,9 +1587,9 @@ theorem slice_ownCallRet_tuple2_mut_intro {krate : Crate} {fd : FunDecl}
   simp only [List.length, ↓reduceDIte]
   rw [mem_unpackRightProd_pair ctx (xs := [.ref (.free 0) (.slice (.typeVar 0)) .Mut,
     .ref (.free 0) (.slice (.typeVar 0)) .Mut]) rfl]
-  rw [ownCallValListCore.eq_def]; simp only [dite_eq_left, cast_eq, Bool.false_eq_true, ↓reduceIte]
+  rw [ownCallValListCore.eq_def]; simp only [dite_eq_left, cast_eq]
   rw [hpop_stepL]
-  rw [ownCallValListCore.eq_def]; simp only [dite_eq_left, cast_eq, Bool.false_eq_true, ↓reduceIte]
+  rw [ownCallValListCore.eq_def]; simp only [dite_eq_left, cast_eq]
   rw [ownCallValListCore.eq_def]; dsimp only
   isplitl [HaddrL HownL]
   · rw [mem_ownCallValCore_ref_mut_borrowFree _ _ _ _ _ _ _ _ _ _ _ _ hne0 hb_sl, hpopL]
@@ -1965,7 +1975,7 @@ theorem sliceSplitAt_aeneasPolyFnSpec_of_core
               hvalid.ctx.carrier (.scalar (.Integer (.Unsigned .Usize)))).1 binds.toCursor = (true, cur₁) := by
         rw [popCallValBindsVal_ref_shr_borrowFree _ _ _ _ _ _ _ _ hb_sl, hpop]; rfl
       obtain ⟨hshr_eq, hcomp_eq⟩ := slice_popCallShrBind_2arg_eq binds hstep1 hpop hpop_ok
-      irevert Htl; rw [hstep1, mem_ownCallValCore_borrowFree _ _ _ _ _ _ _ _ _ _ _ _ hb_u]; iintro Htl
+      irevert Htl; rw [hstep1, mem_ownCallValCore_borrowFree _ _ _ _ _ _ _ _ _ _ _ hb_u]; iintro Htl
       icases (mem_ownBorrowFreeArg_elim hvalid.env hvalid.ctx hvalid.bridge γt
           (.scalar (.Integer (.Unsigned .Usize))) _ mv1 ty1 hres_u) $$ Htl with
         ⟨%mid_raw, %⟨hty1, hrel_mid⟩, Hown_mid⟩
@@ -2275,6 +2285,7 @@ noncomputable def mkSliceSplitAtExternFunCharon
     (hCore :
       sglob.inv ∗ □ ▷ CrateFnSpecsCharon pc tbl TermPost MSpecs krate fnEnv ⊢@{IProp GF}
         ∀ (hvalid : ValidHiInst T GF Eff pc krate fd adtMap aliasFuel l1Env)
+          (_hinst : fnEnv.instValid hvalid)
           (fnName : FnName) (mfn : MiniRust.Function)
           (H_T : HiTyRel T GF Eff pc) (hsized : H_T.semInterp.resolvedTy.pointee.layout.isSized = true)
           (q : Qp) (p_slice : MrPlace) (xs : List H_T.HiTy) (ws : List H_T.ShrWit)
@@ -2285,6 +2296,7 @@ noncomputable def mkSliceSplitAtExternFunCharon
           lfn_wp pc TermPost mfn (sliceSplitAtLFnSpec MSpecs TermPost H_T hsized q p_slice xs ws us mid Ψ))
     (hResolved :
       ∀ (hvalid : ValidHiInst T GF Eff pc krate fd adtMap aliasFuel l1Env)
+        (_hinst : fnEnv.instValid hvalid)
         (_hadt : hvalid.ctx.adtMap = adtMap)
         (fnName : FnName) (mfn : MiniRust.Function),
         tbl.fnOfKey { funId := funId, env := hvalid.hκ.monoEnv } = some fnName →
@@ -2298,8 +2310,8 @@ noncomputable def mkSliceSplitAtExternFunCharon
   l1Env := l1Env; info := info; hinf := hinf; pureShrOk := true
   fModel := sliceSplitAtPolyITreeModel fd adtMap aliasFuel hnt info hinf hsig
   hSound := by
-    iintro ⟨#Hsglob, #Hspecs⟩ %hvalid %hadt %fnName %mfn %binds ⟨%hkey, %hfn⟩
-    obtain ⟨H_T, hsized, a0, a1, hres_T, hargs_fn⟩ := hResolved hvalid hadt fnName mfn hkey hfn
+    iintro ⟨#Hsglob, #Hspecs⟩ %hvalid %hinst %hadt %fnName %mfn %binds ⟨%hkey, %hfn⟩
+    obtain ⟨H_T, hsized, a0, a1, hres_T, hargs_fn⟩ := hResolved hvalid hinst hadt fnName mfn hkey hfn
     iapply (sliceSplitAt_aeneasPolyFnSpec_of_core hptr8 MSpecs TermPost hvalid info hinf hsig hnt hadt
       hres_T hsized (placeInboundsFor_slice_to_slicePlaceInboundsFor H_T hsized)
       binds mfn ⟨a0, a1, hargs_fn⟩ fnEnv.opaqueSpec)
@@ -2307,7 +2319,7 @@ noncomputable def mkSliceSplitAtExternFunCharon
     ihave Hc := hCore $$ [Hsglob Hspecs]
     · isplitr; · iexact Hsglob
       iexact Hspecs
-    iapply Hc $$ %hvalid %fnName %mfn %H_T %hsized %q %p_slice %xs %ws %us %mid %Ψ []
+    iapply Hc $$ %hvalid %hinst %fnName %mfn %H_T %hsized %q %p_slice %xs %ws %us %mid %Ψ []
     ipureintro; exact ⟨hkey, hfn, hres_T⟩
 
 /-- Lift `sliceSplitAtMutLFnSpec` cleanly into `OwnStateSpecs.aeneasPolyFnSpec`. -/
@@ -2383,7 +2395,7 @@ theorem sliceSplitAtMut_aeneasPolyFnSpec_of_core
         rw [popCallValBindsVal_ref_mut_borrowFree _ _ _ _ _ _ _ _ hne0 hb_sl, hpop]
       obtain ⟨hmut_eq, hnest_eq, hshr_eq, hcomp_eq, hproj_eq, hnest_proj_eq⟩ :=
         slice_popCallMutBind_2arg_eq binds hstep1 hpop hpop_ok
-      irevert Htl; rw [hstep1, mem_ownCallValCore_borrowFree _ _ _ _ _ _ _ _ _ _ _ _ hb_u]; iintro Htl
+      irevert Htl; rw [hstep1, mem_ownCallValCore_borrowFree _ _ _ _ _ _ _ _ _ _ _ hb_u]; iintro Htl
       icases (mem_ownBorrowFreeArg_elim hvalid.env hvalid.ctx hvalid.bridge γt
           (.scalar (.Integer (.Unsigned .Usize))) _ mv1 ty1 hres_u) $$ Htl with
         ⟨%mid_raw, %⟨hty1, hrel_mid⟩, Hown_mid⟩
@@ -2871,6 +2883,7 @@ noncomputable def mkSliceSplitAtMutExternFunCharon
     (hCore :
       sglob.inv ∗ □ ▷ CrateFnSpecsCharon pc tbl TermPost MSpecs krate fnEnv ⊢@{IProp GF}
         ∀ (hvalid : ValidHiInst T GF Eff pc krate fd adtMap aliasFuel l1Env)
+          (_hinst : fnEnv.instValid hvalid)
           (fnName : FnName) (mfn : MiniRust.Function)
           (H_T : HiTyRel T GF Eff pc) (hsized : H_T.semInterp.resolvedTy.pointee.layout.isSized = true)
           (p_slice : MrPlace) (xs : List H_T.HiTy) (vs : List LLBCVal) (mid : Usize64)
@@ -2882,6 +2895,7 @@ noncomputable def mkSliceSplitAtMutExternFunCharon
           lfn_wp pc TermPost mfn (sliceSplitAtMutLFnSpec MSpecs TermPost H_T hsized p_slice xs vs mid Ψ))
     (hResolved :
       ∀ (hvalid : ValidHiInst T GF Eff pc krate fd adtMap aliasFuel l1Env)
+        (_hinst : fnEnv.instValid hvalid)
         (_hadt : hvalid.ctx.adtMap = adtMap)
         (fnName : FnName) (mfn : MiniRust.Function),
         tbl.fnOfKey { funId := funId, env := hvalid.hκ.monoEnv } = some fnName →
@@ -2895,8 +2909,8 @@ noncomputable def mkSliceSplitAtMutExternFunCharon
   l1Env := l1Env; info := info; hinf := hinf; pureShrOk := true
   fModel := sliceSplitAtMutPolyITreeModel fd adtMap aliasFuel hnt info hinf hsig hinfo_eq
   hSound := by
-    iintro ⟨#Hsglob, #Hspecs⟩ %hvalid %hadt %fnName %mfn %binds ⟨%hkey, %hfn⟩
-    obtain ⟨H_T, hsized, a0, a1, hres_T, hargs_fn⟩ := hResolved hvalid hadt fnName mfn hkey hfn
+    iintro ⟨#Hsglob, #Hspecs⟩ %hvalid %hinst %hadt %fnName %mfn %binds ⟨%hkey, %hfn⟩
+    obtain ⟨H_T, hsized, a0, a1, hres_T, hargs_fn⟩ := hResolved hvalid hinst hadt fnName mfn hkey hfn
     iapply (sliceSplitAtMut_aeneasPolyFnSpec_of_core hptr8 MSpecs TermPost hvalid info hinf hsig hinfo_eq
       hnt hadt hres_T hsized (placeInboundsFor_slice_to_slicePlaceInboundsFor H_T hsized)
       binds mfn ⟨a0, a1, hargs_fn⟩ fnEnv.opaqueSpec)
@@ -2904,7 +2918,7 @@ noncomputable def mkSliceSplitAtMutExternFunCharon
     ihave Hc := hCore $$ [Hsglob Hspecs]
     · isplitr; · iexact Hsglob
       iexact Hspecs
-    iapply Hc $$ %hvalid %fnName %mfn %H_T %hsized %p_slice %xs %vs %mid %Ψ []
+    iapply Hc $$ %hvalid %hinst %fnName %mfn %H_T %hsized %p_slice %xs %vs %mid %Ψ []
     ipureintro; exact ⟨hkey, hfn, hres_T⟩
 
 end SliceSplitAtSection

@@ -1510,35 +1510,24 @@ theorem cellBool_noSafePtrs : cellBoolTy.hasNoSafePtrs = true := by cbv
     genuine `OracleEntry` fields. -/
 def myCellBoolUcOracleEntry : OracleEntry :=
   { declId := 4
-    name := "core::cell::UnsafeCell"
-    typeArgs := [.Bool]
-    typeArgPointees := [boolResolvedTy.pointee]
-    typeArgPointeeOnly := [false]
-    typeArgDynAssocValKeys := [[]]
-    typeArgNominalKeys := [.bool]
+    typeArgKeys := [.bool]
     constArgs := []
-    resolvedTraitArgs := [.Builtin 2 [] false, .NoopDestruct]
-    resolvedTraitArgWitnesses := []
+    traitArgKeys := []
+    name := "core::cell::UnsafeCell"
     monoTy := cellBoolUcTy
     pointeeInfo := some cellBoolPointee
     rawUnpin? := some true
     rawUnsafeUnpin? := some true
     markerTraitsExact := true }
 
-/-- Valid `OracleEntry` for `arc::MyCell<bool>` (`declId = 1`), including the `Sized → MetaSized`
-    parent witness in `resolvedTraitArgWitnesses` so `HasRepr` and `OracleDeclExactNonLegacy`
-    hold unconditionally. -/
+/-- Valid `OracleEntry` for `arc::MyCell<bool>` (`declId = 1`), using the 4-field canonical
+    oracle key so `HasRepr` and `OracleDeclExactNonLegacy` hold unconditionally. -/
 def myCellBoolMcOracleEntry : OracleEntry :=
   { declId := 1
-    name := "arc::MyCell"
-    typeArgs := [.Bool]
-    typeArgPointees := [boolResolvedTy.pointee]
-    typeArgPointeeOnly := [false]
-    typeArgDynAssocValKeys := [[]]
-    typeArgNominalKeys := [.bool]
+    typeArgKeys := [.bool]
     constArgs := []
-    resolvedTraitArgs := [.Builtin 0 [] false, .NoopDestruct]
-    resolvedTraitArgWitnesses := [.mk [(.Builtin 2 [] false, .empty)] [], .empty]
+    traitArgKeys := []
+    name := "arc::MyCell"
     monoTy := cellBoolTy
     pointeeInfo := some cellBoolPointee
     rawUnpin? := some true
@@ -1697,25 +1686,13 @@ def myCellBoolTbl : MonoTables :=
 
 /-! ### Unconditional `ProgCtx X86_64` Proofs for `(myCellBoolProg, myCellBoolBundle)` -/
 
-theorem myCellBoolBundle_withFreshClosures_eq :
-    myCellBoolBundle.withFreshClosures = myCellBoolBundle := by
-  have hpo : computePointeeOnlyClosure myCellBoolBundle.polyTypes myCellBoolBundle.adts myCellBoolBundle.oracle =
-      myCellBoolBundle.pointeeOnlyClosure := by decide +kernel
-  have hrc : computeReprCEnumClosure myCellBoolBundle.polyTypes myCellBoolBundle.adts =
-      myCellBoolBundle.reprCEnumClosure := by decide +kernel
-  have hpoB : (!myCellBoolBundle.pointeeOnlyClosure.isEmpty) = myCellBoolBundle.hasPointeeOnly := by decide +kernel
-  have hrcB : (!myCellBoolBundle.reprCEnumClosure.isEmpty) = myCellBoolBundle.hasReprCEnum := by decide +kernel
-  unfold PolyBundle.withFreshClosures
-  dsimp only
-  rw [hpo, hrc, hpoB, hrcB]
-
 set_option Elab.async false in
 theorem myCellBoolBundle_oracleValid :
     OracleValid X86_64 myCellBoolProg myCellBoolBundle :=
   MiniRust.Poly.checkBundleOracleFuel_sound X86_64 myCellBoolProg myCellBoolBundle 128 (by
     unfold MiniRust.Poly.checkBundleOracleFuel
     dsimp only
-    rw [myCellBoolBundle_withFreshClosures_eq, Bool.and_eq_true]
+    rw [Bool.and_eq_true]
     exact ⟨by arc_kernel_cbv, by arc_kernel_cbv⟩)
 
 theorem myCellBoolBundle_polyTysWf :
@@ -1731,132 +1708,10 @@ theorem myCellBoolBundle_noCycleStubs : OracleNoCycleStubs myCellBoolBundle := b
   simp only [Bool.and_eq_true, Bool.not_eq_true'] at h
   exact h
 
-private theorem myCellBool_resolvedTraitRefWf_transfer {tr : ResolvedTraitRef}
-    (hsimple : (match tr with
-      | .Builtin _ [] _ | .NoopDestruct | .UnknownDestruct => true
-      | _ => false) = true) :
-    ResolvedTraitRefWf X86_64 myCellBoolProg tr := by
-  cases tr with
-  | Builtin _ assocs _ =>
-    cases assocs with
-    | nil => unfold ResolvedTraitRefWf; rw [ResolvedTraitRefAll.eq_def]; intro p hp; cases hp
-    | cons _ _ => cases hsimple
-  | NoopDestruct => unfold ResolvedTraitRefWf; rw [ResolvedTraitRefAll.eq_def]; trivial
-  | UnknownDestruct => unfold ResolvedTraitRefWf; rw [ResolvedTraitRefAll.eq_def]; trivial
-  | _ => cases hsimple
-
 set_option Elab.async false in
 theorem myCellBoolBundle_oracleExact :
-    ∀ declId, OracleDeclExactNonLegacy X86_64 myCellBoolProg myCellBoolBundle declId := by
-  have hclauses : checkAllPolyAdtClausesBool myCellBoolBundle = true := by decide +kernel
-  have hmeta : checkOracleEntriesMetaBool X86_64 arcMonoProg myCellBoolBundle myCellBoolBundle = true := by
-    arc_kernel_cbv
-  have hsame4 : checkOracleSameByTypeArgs myCellBoolBundle 4 = true := by arc_kernel_cbv
-  have htr_simple : (myCellBoolBundle.oracle.entries.all fun e =>
-      e.resolvedTraitArgs.all fun tr =>
-        match tr with
-        | .Builtin _ [] _ | .NoopDestruct | .UnknownDestruct => true
-        | _ => false) = true := by decide +kernel
-  have hda_empty : (myCellBoolBundle.oracle.entries.all fun e =>
-      e.typeArgDynAssocs.isEmpty) = true := by decide +kernel
-  intro declId adt hadt
-  refine ⟨all_poly_adt_clauses_of_check hclauses hadt, fun entry hmem hdecl => ?_⟩
-  subst hdecl
-  obtain ⟨h1, h2, h3, h4, _, _⟩ :=
-    oracle_entry_meta_of_check myCellBoolBundle_withFreshClosures_eq hmeta hmem hadt
-  have h5 : ∀ tr ∈ entry.resolvedTraitArgs, ResolvedTraitRefWf X86_64 myCellBoolProg tr := by
-    intro tr htr
-    have he := (List.all_eq_true.mp htr_simple) entry hmem
-    exact myCellBool_resolvedTraitRefWf_transfer ((List.all_eq_true.mp he) tr htr)
-  have h6 : ∀ da ∈ entry.typeArgDynAssocs, DynAssocListAll (ResolvedTyCoreWf X86_64 myCellBoolProg) da := by
-    intro da hda
-    have he := List.isEmpty_iff.mp ((List.all_eq_true.mp hda_empty) entry hmem)
-    rw [he] at hda; cases hda
-  refine ⟨h1, h2, h3, h4, h5, h6, ?_⟩
-  intro rTys _ _ _ _ hcompat rTys' entryEnv _ fid r₁ r₂ hfid hr₁ hr₂
-  rw [myCellBoolBundle_withFreshClosures_eq] at hr₁
-  have hall_filt : (myCellBoolBundle.oracle.entries.all fun x =>
-      decide (x.declId ∈ ([0, 1, 4] : List Nat))) = true := by decide +kernel
-  have hmem_filt : entry.declId ∈ ([0, 1, 4] : List Nat) :=
-    of_decide_eq_true ((List.all_eq_true.mp hall_filt) entry hmem)
-  obtain ⟨hrlen, _, _⟩ := rTys_len_of_matchesKeyDestructCompat hcompat
-  simp only [List.mem_cons, List.not_mem_nil, _root_.or_false] at hmem_filt
-  rcases hmem_filt with hd | hd | hd
-  · -- declId = 0: `()` (0 fields)
-    rw [hd] at hadt
-    let adt0 := (myCellBoolBundle.adts.toList[0]?).get rfl
-    have hadt_eq : adt = adt0 := by
-      have h0 : findAdt? myCellBoolBundle 0 = .ok adt0 := findAdt?_of_take (n := 16) rfl
-      rw [h0] at hadt; exact Except.ok.inj hadt.symm
-    subst hadt_eq; cases hfid
-  · -- declId = 1: `MyCell<T>` (`Struct [UnsafeCell<T>]`)
-    rw [hd] at hadt
-    let adt1 := (myCellBoolBundle.adts.toList[1]?).get rfl
-    have hadt_eq : adt = adt1 := by
-      have h0 : findAdt? myCellBoolBundle 1 = .ok adt1 := findAdt?_of_take (n := 16) rfl
-      rw [h0] at hadt; exact Except.ok.inj hadt.symm
-    subst hadt_eq
-    have hta1 : entry.typeArgs.length = 1 := by
-      have hall1 : (myCellBoolBundle.oracle.entries.all fun e =>
-          if e.declId == 1 then e.typeArgs.length == 1 else true) = true := by decide +kernel
-      rw [List.all_eq_true] at hall1
-      have hx := hall1 entry hmem; simp [hd] at hx; exact hx
-    rw [hta1] at hrlen
-    rcases rTys with _ | ⟨r0, _ | _⟩ <;> simp at hrlen
-    let fs1 : List PolyTyId := match adt1.kind with | .Struct fs => fs | _ => []
-    have hlen_fs1 : fs1.length = 1 := rfl
-    let f1 := fs1.headD 0
-    have hfid_eq : fid = f1 := by
-      rcases hfs_eq : fs1 with _ | ⟨a, _ | _⟩ <;> simp [hfs_eq] at hlen_fs1
-      have hm : fid ∈ [a] := hfs_eq ▸ hfid
-      have ha : a = f1 := by dsimp only [f1]; simp [hfs_eq]
-      rw [ha] at hm; exact List.mem_singleton.mp hm
-    subst hfid_eq
-    let subAdt4 := (myCellBoolBundle.adts.toList[4]?).get rfl
-    let t0 : PolyTyId := match myCellBoolBundle.polyTypes.toList[f1]? with | some (.Adt _ (t :: _) _ _) => t | _ => 0
-    let trs : List TraitRefId := match myCellBoolBundle.polyTypes.toList[f1]? with | some (.Adt _ _ _ trs) => trs | _ => []
-    have hgp1 : getPolyTy? myCellBoolBundle f1 = .ok (.Adt 4 [t0] [] trs) := getPolyTy?_of_toList (by arc_kernel_rfl)
-    have hgpt0 : getPolyTy? myCellBoolBundle t0 = .ok (.TypeVar 0 0) := getPolyTy?_of_toList (by arc_kernel_rfl)
-    have hadt4 : findAdt? myCellBoolBundle 4 = .ok subAdt4 := findAdt?_of_take (n := 16) rfl
-    have hna4 : ∀ a, subAdt4.kind ≠ .Alias a := by
-      intro a ha; have hne : (match subAdt4.kind with | .Alias _ => false | _ => true) = true := rfl
-      rw [ha] at hne; cases hne
-    obtain ⟨e1, pi1, rArg1, hm1, hd1, hp1, hrArg1, hta_e1, hr1_ty, hr1_pi⟩ :=
-      resolvePoly?_adt1_oracle_entry hgp1 hadt4 hna4 hr₁
-    obtain ⟨e2, pi2, rArg2, hm2, hd2, hp2, hrArg2, hta_e2, hr2_ty, hr2_pi⟩ :=
-      resolvePoly?_adt1_oracle_entry hgp1 hadt4 hna4 hr₂
-    obtain ⟨hrArg1_ty, _⟩ := resolvePoly?_typeVar0_eq hgpt0 (by dsimp only [entryEnv, rTys']; rfl) hrArg1
-    obtain ⟨hrArg2_ty, _⟩ := resolvePoly?_typeVar0_eq hgpt0 (rArg := r0) rfl hrArg2
-    have hta_eq : e1.typeArgs = e2.typeArgs := by rw [hta_e1, hta_e2, hrArg1_ty, hrArg2_ty]
-    obtain ⟨hmty, hpi_eq⟩ := oracle_same_by_typeArgs_of_check hsame4 hm1 hm2 hd1 hd2 hta_eq hp1 hp2
-    exact ⟨hr1_ty.trans (hmty.trans hr2_ty.symm), hr1_pi.trans (hpi_eq.trans hr2_pi.symm)⟩
-  · -- declId = 4: `UnsafeCell<T>` (`Struct [T]`)
-    rw [hd] at hadt
-    let adt4 := (myCellBoolBundle.adts.toList[4]?).get rfl
-    have hadt_eq : adt = adt4 := by
-      have h0 : findAdt? myCellBoolBundle 4 = .ok adt4 := findAdt?_of_take (n := 16) rfl
-      rw [h0] at hadt; exact Except.ok.inj hadt.symm
-    subst hadt_eq
-    have hta1 : entry.typeArgs.length = 1 := by
-      have hall1 : (myCellBoolBundle.oracle.entries.all fun e =>
-          if e.declId == 4 then e.typeArgs.length == 1 else true) = true := by decide +kernel
-      rw [List.all_eq_true] at hall1
-      have hx := hall1 entry hmem; simp [hd] at hx; exact hx
-    rw [hta1] at hrlen
-    rcases rTys with _ | ⟨r0, _ | _⟩ <;> simp at hrlen
-    let fs4 : List PolyTyId := match adt4.kind with | .Struct fs => fs | _ => []
-    have hlen_fs4 : fs4.length = 1 := rfl
-    let f4_0 := fs4[0]'(by rw [hlen_fs4]; decide)
-    have hfid_eq : fid = f4_0 := by
-      rcases hfs_eq : fs4 with _ | ⟨a, _ | _⟩ <;> simp [hfs_eq] at hlen_fs4
-      have hm : fid ∈ [a] := hfs_eq ▸ hfid
-      have ha : a = f4_0 := by dsimp only [f4_0]; simp [hfs_eq]
-      rw [ha] at hm; exact List.mem_singleton.mp hm
-    subst hfid_eq
-    have hgp : getPolyTy? myCellBoolBundle f4_0 = .ok (.TypeVar 0 0) := getPolyTy?_of_toList (by arc_kernel_rfl)
-    obtain ⟨ht1, hp1⟩ := resolvePoly?_typeVar0_eq hgp (by dsimp only [entryEnv, rTys']; rfl) hr₁
-    obtain ⟨ht2, hp2⟩ := resolvePoly?_typeVar0_eq hgp (rArg := r0) rfl hr₂
-    exact ⟨ht1.trans ht2.symm, hp1.trans hp2.symm⟩
+    ∀ declId, OracleDeclExactNonLegacy X86_64 myCellBoolProg myCellBoolBundle declId :=
+  checkOracleDeclExactBool_sound (by arc_kernel_cbv)
 
 /-- Construct a `ProgCtx X86_64` over `{ arcProgBundle with oracle := myCellBoolValidOracle }`
     and `myCellBoolProg` for any `env : GlobalEnv (BasicMem X86_64)` with `env.prog = myCellBoolProg`,

@@ -30,7 +30,8 @@ and total certificate/table synthesizers connecting `MiniRust.Poly.PolyFunction`
 
 namespace LLBC
 
-open LLBC.Poly MiniRust.Poly Specr
+open LLBC.Poly Specr
+open MiniRust.Poly hiding ConstInst ArgInst StmtInst
 open MiniRust (IntType PointerMetaKind LayoutStrategy UnsafeCellStrategy PointeeInfo
   PtrType PrimPattern Discriminator Variant Ty TupleHeadLayout CallingConvention BbKind
   IntUnOp IntBinOp IntBinOpWithOverflow RelOp UnOp BinOp CastOp Constant Relocation
@@ -462,9 +463,9 @@ def checkConstInst (T : Type) [Target T] (bundle : PolyBundle) (prog : Program)
       if ty' != ty then false else
       match tArgs.mapM (resolvePoly? T bundle env · true),
             cArgs.mapM (resolveConstInt? T bundle env),
-            resolveTraitRefsWithParents? T bundle env trArgs with
-      | .ok rTys, .ok mConsts, .ok (rTrs, rTrParents) =>
-        let vtEnv : MonoEnv := { tyArgs := rTys, constArgs := mConsts, traitArgs := rTrs, traitArgParents := rTrParents }
+            trArgs.mapM (resolveTraitRef? T bundle env) with
+      | .ok rTys, .ok mConsts, .ok rTrs =>
+        let vtEnv : MonoEnv := { tyArgs := rTys, constArgs := mConsts, traitArgs := rTrs }
         tbl.vtOfKey { globalId, env := vtEnv } == some vtName && (prog.vtables.get vtName).isSome
       | _, _, _ => false
     | _ => false
@@ -715,15 +716,14 @@ theorem checkConstInst_sound (T : Type) [Target T]
             cases hc : cArgs.mapM (resolveConstInt? T bundle env) with
             | error _ => simp [ht, hc] at h
             | ok mConsts =>
-              cases htr : resolveTraitRefsWithParents? T bundle env trArgs with
+              cases htr : trArgs.mapM (resolveTraitRef? T bundle env) with
               | error _ => simp [ht, hc, htr] at h
-              | ok pr =>
-                rcases pr with ⟨rTrs, rTrParents⟩
+              | ok rTrs =>
                 simp only [ht, hc, htr, Bool.and_eq_true, beq_iff_eq] at h
                 obtain ⟨vt, hprog⟩ := Option.isSome_iff_exists.mp h.2
                 exact ConstInst.vtablePtr globalId tid tArgs cArgs trArgs
-                  { tyArgs := rTys, constArgs := mConsts, traitArgs := rTrs, traitArgParents := rTrParents } _ vtName vt
-                  ⟨rTys, mConsts, rTrs, ht, hc, Or.inr ⟨rTrParents, htr⟩, rfl, rfl, rfl⟩ h.1 hprog
+                  { tyArgs := rTys, constArgs := mConsts, traitArgs := rTrs } _ vtName vt
+                  ⟨rTys, mConsts, rTrs, ht, hc, htr, rfl, rfl, rfl⟩ h.1 hprog
         · simp [bne_iff_ne.mpr hty] at h
       | _ => cases h
     | _ => cases h
@@ -2674,9 +2674,9 @@ def buildMonoTablesForBundleProg (T : Type) [Target T] (bundle : PolyBundle) (pr
               let methodsOk (vt : VTable) : Bool := vtDecl.methods.all fun (slotIdx, mFun) =>
                 match mFun.typeArgs.mapM (resolvePoly? T bundle k.env · true),
                       mFun.constArgs.mapM (resolveConstInt? T bundle k.env),
-                      resolveTraitRefsWithParents? T bundle k.env mFun.traitRefs with
-                | .ok fTys, .ok fConsts, .ok (fTrs, fTrParents) =>
-                  match vt.methods.get ⟨mkName slotIdx⟩, fnOfKey { funId := mFun.funId, env := { tyArgs := fTys, constArgs := fConsts, traitArgs := fTrs, traitArgParents := fTrParents } } with
+                      mFun.traitRefs.mapM (resolveTraitRef? T bundle k.env) with
+                | .ok fTys, .ok fConsts, .ok fTrs =>
+                  match vt.methods.get ⟨mkName slotIdx⟩, fnOfKey { funId := mFun.funId, env := { tyArgs := fTys, constArgs := fConsts, traitArgs := fTrs } } with
                   | some fn1, some fn2 => fn1 == fn2 | _, _ => false
                 | _, _, _ => false
               (prog.vtables.entries.find? fun (_, vt) =>
@@ -2687,10 +2687,10 @@ def buildMonoTablesForBundleProg (T : Type) [Target T] (bundle : PolyBundle) (pr
           | .error _ => none
         | .error _ => none
     synthVtOf := fun implId env => (extraSynthVTables.find? (fun p => p.1 == (implId, env))).map Prod.snd
-    builtinVtOf := fun _ _ _ => none
+    builtinVtOf := fun _ _ _ _ => none
     dropShim := fun _ _ _ => none
     vtableMethodShim := fun _ _ _ _ _ => none
-    dynTrampoline := fun _ _ _ _ _ _ => none
+    dynTrampoline := fun _ => none
     superGetter := fun _ _ => none
     staticGetter := fun gid gTy => (prog.functions.entries.find? (fun p => matchStaticGetterFn gid gTy p.2)).map Prod.fst
     builtinCopyClone := fun _ _ => none
@@ -2729,8 +2729,8 @@ private def synthConstExpr? (T : Type) [Target T] (bundle : PolyBundle) (prog : 
   | .VTablePtr gid _ ts cs trs => do
     let rTys ← (ts.mapM (resolvePoly? T bundle env · true)).toOption
     let mCs ← (cs.mapM (resolveConstInt? T bundle env)).toOption
-    let (rTrs, rTrParents) ← (resolveTraitRefsWithParents? T bundle env trs).toOption
-    return .Constant (.VTablePointer (← tbl.vtOfKey { globalId := gid, env := { tyArgs := rTys, constArgs := mCs, traitArgs := rTrs, traitArgParents := rTrParents } })) ty
+    let rTrs ← (trs.mapM (resolveTraitRef? T bundle env)).toOption
+    return .Constant (.VTablePointer (← tbl.vtOfKey { globalId := gid, env := { tyArgs := rTys, constArgs := mCs, traitArgs := rTrs } })) ty
   | .TraitVTablePtr trId _ => do
     let .Impl implId ts cs trs ← (resolveTraitRef? T bundle env trId).toOption | none
     let timpl ← (findTraitImpl? bundle implId).toOption
@@ -2989,10 +2989,10 @@ private def dropSmokePt : PointeeInfo := { layout := .Sized (Size.fromBytesConst
 private def dropSmokeStructTy : Ty := .Tuple [(Size.ZERO, smokeU64Ty)] { «end» := Size.fromBytesConst 8, align := ⟨3⟩, packed_align := none } none
 private def dropSmokeBundle : PolyBundle := {
   crateName := "drop_smoke", targetTriple := "x86_64-unknown-linux-gnu", targetPtrBytes := 8
-  polyTypes := #[.Int smokeIntType, .Adt 0 [] [] [], .RawPtr 0, .RawPtr 1, .FnDef], monoTypes := #[], startFn := some 2, globals := #[], vtables := #[]
+  polyTypes := #[.Int smokeIntType, .Adt 0 [] [] [], .RawPtr (pointee := 0), .RawPtr (pointee := 1), .FnDef], monoTypes := #[], startFn := some 2, globals := #[], vtables := #[]
   traitRefs := #[.BuiltinOrAuto 0 true [] [] none false, .TraitImpl 0 0 [] [] []]
   adts := #[{ id := 0, name := "MyDrop", numTypeVars := 0, numConstVars := 0, numTraitClauses := 0, isUnsafeCell := false, isBox := false, kind := .Struct [0] }]
-  oracle := { entries := [{ declId := 0, name := "MyDrop", typeArgs := [], constArgs := [], monoTy := dropSmokeStructTy, pointeeInfo := some dropSmokePt, markerTraitsExact := true }] }
+  oracle := { entries := [{ declId := 0, name := "MyDrop", typeArgKeys := [], constArgs := [], monoTy := dropSmokeStructTy, pointeeInfo := some dropSmokePt, markerTraitsExact := true }] }
   traits := #[{ id := 0, name := "Destruct", methods := ["drop_glue"], langItem := some "Destruct" }]
   traitImpls := #[{ id := 0, name := "Destruct_MyDrop", traitId := 0, numTypeVars := 0, numConstVars := 0, numTraitClauses := 0, implTypeArgs := [1], methods := [(0, { funId := 1, typeArgs := [], constArgs := [], traitRefs := [] })] }]
   functions := #[
@@ -3021,12 +3021,12 @@ private theorem smoke_drop_astFunInst : AstFunInst MiniRust.X86_64 dropSmokeBund
 private def dynSmokeRefTy : Ty := .Ptr (.Ref .Immutable { layout := .TraitObject ⟨mkName 0⟩, inhabited := true, unsafe_cells := .TraitObject, freeze := true, unpin := true })
 private def dynSmokeBundle : PolyBundle := {
   crateName := "dyn_smoke", targetTriple := "x86_64-unknown-linux-gnu", targetPtrBytes := 8
-  polyTypes := #[.Int smokeIntType, .Adt 0 [] [] [], .Adt 1 [] [] [], .RawPtr 1, .RawPtr 2, .DynTrait 0 [] true true, .Ref .Immutable 5, .VTablePtr 0]
+  polyTypes := #[.Int smokeIntType, .Adt 0 [] [] [], .Adt 1 [] [] [], .RawPtr (pointee := 1), .RawPtr (pointee := 2), .DynTrait 0 [] true true, .Ref .Immutable 5, .VTablePtr 0]
   monoTypes := #[], traitRefs := #[], startFn := some 2, globals := #[], traitImpls := #[], traits := #[{ id := 0, name := "Eval", methods := ["eval"] }]
   adts := #[{ id := 0, name := "ConstVal", numTypeVars := 0, numConstVars := 0, numTraitClauses := 0, isUnsafeCell := false, isBox := false, kind := .Struct [0] },
             { id := 1, name := "DoubleVal", numTypeVars := 0, numConstVars := 0, numTraitClauses := 0, isUnsafeCell := false, isBox := false, kind := .Struct [0] }]
-  oracle := { entries := [{ declId := 0, name := "ConstVal", typeArgs := [], constArgs := [], monoTy := dropSmokeStructTy, pointeeInfo := some dropSmokePt, markerTraitsExact := true },
-                          { declId := 1, name := "DoubleVal", typeArgs := [], constArgs := [], monoTy := dropSmokeStructTy, pointeeInfo := some dropSmokePt, markerTraitsExact := true }] }
+  oracle := { entries := [{ declId := 0, name := "ConstVal", typeArgKeys := [], constArgs := [], monoTy := dropSmokeStructTy, pointeeInfo := some dropSmokePt, markerTraitsExact := true },
+                          { declId := 1, name := "DoubleVal", typeArgKeys := [], constArgs := [], monoTy := dropSmokeStructTy, pointeeInfo := some dropSmokePt, markerTraitsExact := true }] }
   vtables := #[{ id := 0, name := "vt_ConstVal", traitId := 0, numTypeVars := 0, numConstVars := 0, numTraitClauses := 0, selfTy := 1, methods := [(0, { funId := 0, typeArgs := [], constArgs := [], traitRefs := [] })] },
                { id := 1, name := "vt_DoubleVal", traitId := 0, numTypeVars := 0, numConstVars := 0, numTraitClauses := 0, selfTy := 2, methods := [(0, { funId := 1, typeArgs := [], constArgs := [], traitRefs := [] })] }]
   functions := #[

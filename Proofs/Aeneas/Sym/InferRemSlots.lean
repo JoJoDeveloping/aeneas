@@ -32,7 +32,14 @@ set_option relaxedAutoImplicit false
 
 namespace Aeneas.Sym
 
-open MiniRust.LLBC
+open MiniRust.LLBC (
+  TypeDeclId FunDeclId GlobalDeclId TraitDeclId TraitImplId VariantId FieldId
+  LocalId BbId TypeVarId ConstVarId TraitClauseId AssocTypeId AssocConstId MethodId
+  IntTy UIntTy IntegerTy IntegerValue ScalarTy TargetInfo RefKind BuiltinTy DbVar
+  OverflowMode BinOp BorrowKind BuiltinFunId NullOp DropKind ItemMeta MarkerTraits
+  GlobalReloc RawDiscriminator RawReprOptions RuntimeChecks
+)
+open MiniRust.LLBC.Reg
 
 /-! ## Section 1: `SymFunSig`, Region Normalization, & Slot-Type Erasure -/
 
@@ -136,8 +143,8 @@ namespace SymFunSig
 /-- Lower a `MiniRust.LLBC.FunDecl` signature into `SymFunSig`, normalizing top-level signature
     regions and dropping `'static` / `.erased` outlives endpoints (out-of-scope for function
     region abstractions). -/
-def ofFunDecl? (krate : MiniRust.LLBC.Crate) (aliasFuel : Nat)
-    (fd : MiniRust.LLBC.FunDecl) : Option SymFunSig := do
+def ofFunDecl? (krate : MiniRust.LLBC.Reg.Crate) (aliasFuel : Nat)
+    (fd : MiniRust.LLBC.Reg.FunDecl) : Option SymFunSig := do
   let ins ← SymTy.ofLLBCTyList? krate aliasFuel fd.signature.inputs
   let out ← SymTy.ofLLBCTy? krate aliasFuel fd.signature.output
   let norm := SymTy.substRegion RegionVar.normalizeSig
@@ -998,8 +1005,8 @@ def inferSigSlots (sig : SymFunSig) : InferredSigSlots :=
     isDag := isDagSig sig }
 
 /-- Infer `InferredSigSlots` directly from `fd : MiniRust.LLBC.FunDecl` inside `krate`. -/
-def inferSigSlots? (krate : MiniRust.LLBC.Crate) (aliasFuel : Nat)
-    (fd : MiniRust.LLBC.FunDecl) : Option InferredSigSlots :=
+def inferSigSlots? (krate : MiniRust.LLBC.Reg.Crate) (aliasFuel : Nat)
+    (fd : MiniRust.LLBC.Reg.FunDecl) : Option InferredSigSlots :=
   (SymFunSig.ofFunDecl? krate aliasFuel fd).map inferSigSlots
 
 namespace InferredSigSlots
@@ -1085,8 +1092,8 @@ theorem inferSigSlots_outlivesDagOrder_nodup (sig : SymFunSig) :
     (inferSigSlots sig).outlivesDagOrder.Nodup :=
   outlivesDagOrder_nodup sig
 
-theorem inferSigSlots?_outlivesDagOrder_nodup {krate : MiniRust.LLBC.Crate} {aliasFuel : Nat}
-    {fd : MiniRust.LLBC.FunDecl} {info : InferredSigSlots}
+theorem inferSigSlots?_outlivesDagOrder_nodup {krate : MiniRust.LLBC.Reg.Crate} {aliasFuel : Nat}
+    {fd : MiniRust.LLBC.Reg.FunDecl} {info : InferredSigSlots}
     (h : inferSigSlots? krate aliasFuel fd = some info) :
     info.outlivesDagOrder.Nodup := by
   simp only [inferSigSlots?, Option.map_eq_some_iff] at h

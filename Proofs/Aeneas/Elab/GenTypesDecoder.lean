@@ -1,12 +1,13 @@
 import Lean
-import LLBC.Import.Json
+import Tools.LlbcRegSyntax
+import Tools.LlbcRegions
 
 /-!
-# Safe (`compile := false`-Compatible, Zero-`unsafe`) `MiniRust.LLBC.Crate` Decoder (`Aeneas.Elab.GenTypesDecoder`)
+# Safe (`compile := false`-Compatible, Zero-`unsafe`) `MiniRust.LLBC.Reg.Crate` Decoder (`Aeneas.Elab.GenTypesDecoder`)
 
-Decodes reflected `MiniRust.LLBC.Crate` kernel expressions (including `listToBalancedExpr`
-`List.nil`/`cons`/`append`, `Array.mk`, `Option`, `Nat`, `Int`, `String`, and all `MiniRust.LLBC.*`
-AST constructors) in `MetaM` with zero `unsafe`, plus JSON `.llbc` loading via `parseLlbcJson`.
+Decodes reflected `MiniRust.LLBC.Reg.Crate` kernel expressions (including `listToBalancedExpr`
+`List.nil`/`cons`/`append`, `Array.mk`, `Option`, `Nat`, `Int`, `String`, and all `MiniRust.LLBC.Reg.*`
+AST constructors) in `MetaM` with zero `unsafe`, plus JSON `.llbc` loading via `parseLlbcRegJson`.
 -/
 
 set_option autoImplicit false
@@ -14,7 +15,15 @@ set_option relaxedAutoImplicit false
 
 namespace Aeneas.Elab
 
-open MiniRust.LLBC
+open MiniRust.LLBC (
+  TypeDeclId FunDeclId GlobalDeclId TraitDeclId TraitImplId VariantId FieldId
+  LocalId BbId TypeVarId ConstVarId TraitClauseId AssocTypeId AssocConstId MethodId
+  IntTy UIntTy IntegerTy IntegerValue ScalarTy TargetInfo RefKind BuiltinTy DbVar
+  OverflowMode BinOp BorrowKind BuiltinFunId NullOp DropKind ItemMeta MarkerTraits
+  GlobalReloc RawDiscriminator RawReprOptions RuntimeChecks
+  RawReprAlgorithm RawAlignmentModifier
+)
+open MiniRust.LLBC.Reg
 
 /-! ## Section 1: Safe `MetaM` `Crate` Expr Decoder & JSON Loader (Zero `unsafe`) -/
 
@@ -347,11 +356,11 @@ private partial def decodeItemMeta? (e : Expr) : MetaM (Option ItemMeta) := do
     let some hasRustcAllocatorAttr ← decodeBool? args[9]! | return none
     let some targetFeatures ← decodeList? decodeString? args[10]! | return none
     let some diagnosticItem? ← decodeOption? decodeString? args[11]! | return none
-    let some canonicalName ← decodeString? args[12]! | return none
+    let some crateRoot ← decodeString? args[12]! | return none
     let some isClosureOrCoroutine ← decodeBool? args[13]! | return none
-    let some sysrootCrate? ← decodeOption? decodeString? args[14]! | return none
+    let some hasTargetPathElem ← decodeBool? args[14]! | return none
     let some isPublic ← decodeBool? args[15]! | return none
-    return some { name := name, shortName := shortName, langItem := langItem, isLocal := isLocal, isExtern := isExtern, noWritable := noWritable, isPromotedConst := isPromotedConst, isBuiltinTuple := isBuiltinTuple, rustcAlign? := rustcAlign?, hasRustcAllocatorAttr := hasRustcAllocatorAttr, targetFeatures := targetFeatures, diagnosticItem? := diagnosticItem?, canonicalName := canonicalName, isClosureOrCoroutine := isClosureOrCoroutine, sysrootCrate? := sysrootCrate?, isPublic := isPublic }
+    return some { name := name, shortName := shortName, langItem := langItem, isLocal := isLocal, isExtern := isExtern, noWritable := noWritable, isPromotedConst := isPromotedConst, isBuiltinTuple := isBuiltinTuple, rustcAlign? := rustcAlign?, hasRustcAllocatorAttr := hasRustcAllocatorAttr, targetFeatures := targetFeatures, diagnosticItem? := diagnosticItem?, crateRoot := crateRoot, isClosureOrCoroutine := isClosureOrCoroutine, hasTargetPathElem := hasTargetPathElem, isPublic := isPublic }
   return none
 
 private partial def decodeMarkerTraits? (e : Expr) : MetaM (Option MarkerTraits) := do
@@ -435,56 +444,56 @@ mutual
       return some { id := id, generics := generics }
     return none
 
-  private partial def decodeTypePattern? (e : Expr) : MetaM (Option MiniRust.LLBC.TypePattern) := do
-    let e ← unfoldNonCtor [``MiniRust.LLBC.TypePattern.NotNull, ``MiniRust.LLBC.TypePattern.Range,
-      ``MiniRust.LLBC.TypePattern.OrPattern, ``MiniRust.LLBC.TypePattern.Other] e
+  private partial def decodeTypePattern? (e : Expr) : MetaM (Option MiniRust.LLBC.Reg.TypePattern) := do
+    let e ← unfoldNonCtor [``MiniRust.LLBC.Reg.TypePattern.NotNull, ``MiniRust.LLBC.Reg.TypePattern.Range,
+      ``MiniRust.LLBC.Reg.TypePattern.OrPattern, ``MiniRust.LLBC.Reg.TypePattern.Other] e
     let args := e.getAppArgs
     match e.getAppFn.constName? with
-    | some ``MiniRust.LLBC.TypePattern.NotNull => return some .NotNull
-    | some ``MiniRust.LLBC.TypePattern.Range =>
+    | some ``MiniRust.LLBC.Reg.TypePattern.NotNull => return some .NotNull
+    | some ``MiniRust.LLBC.Reg.TypePattern.Range =>
       if args.size == 2 then
         let some lo ← decodeOption? decodeConstExpr? args[0]! | return none
         let some hi ← decodeOption? decodeConstExpr? args[1]! | return none
         return some (.Range lo hi)
       else return none
-    | some ``MiniRust.LLBC.TypePattern.OrPattern =>
+    | some ``MiniRust.LLBC.Reg.TypePattern.OrPattern =>
       if args.size == 1 then return (← decodeList? decodeTypePattern? args[0]!).map .OrPattern else return none
-    | some ``MiniRust.LLBC.TypePattern.Other =>
+    | some ``MiniRust.LLBC.Reg.TypePattern.Other =>
       if args.size == 1 then return (← decodeString? args[0]!).map .Other else return none
     | _ => return none
 
-  private partial def decodeTy? (e : Expr) : MetaM (Option MiniRust.LLBC.Ty) := do
-    let e ← unfoldNonCtor [``MiniRust.LLBC.Ty.Scalar, ``MiniRust.LLBC.Ty.Array, ``MiniRust.LLBC.Ty.Slice,
-      ``MiniRust.LLBC.Ty.Adt, ``MiniRust.LLBC.Ty.Ref, ``MiniRust.LLBC.Ty.RawPtr, ``MiniRust.LLBC.Ty.FnDef,
-      ``MiniRust.LLBC.Ty.FnPtr, ``MiniRust.LLBC.Ty.DynTrait, ``MiniRust.LLBC.Ty.Pattern,
-      ``MiniRust.LLBC.Ty.Never, ``MiniRust.LLBC.Ty.TypeVar, ``MiniRust.LLBC.Ty.TraitType,
-      ``MiniRust.LLBC.Ty.PtrMetadata, ``MiniRust.LLBC.Ty.Error] e
+  private partial def decodeTy? (e : Expr) : MetaM (Option MiniRust.LLBC.Reg.Ty) := do
+    let e ← unfoldNonCtor [``MiniRust.LLBC.Reg.Ty.Scalar, ``MiniRust.LLBC.Reg.Ty.Array, ``MiniRust.LLBC.Reg.Ty.Slice,
+      ``MiniRust.LLBC.Reg.Ty.Adt, ``MiniRust.LLBC.Reg.Ty.Ref, ``MiniRust.LLBC.Reg.Ty.RawPtr, ``MiniRust.LLBC.Reg.Ty.FnDef,
+      ``MiniRust.LLBC.Reg.Ty.FnPtr, ``MiniRust.LLBC.Reg.Ty.DynTrait, ``MiniRust.LLBC.Reg.Ty.Pattern,
+      ``MiniRust.LLBC.Reg.Ty.Never, ``MiniRust.LLBC.Reg.Ty.TypeVar, ``MiniRust.LLBC.Reg.Ty.TraitType,
+      ``MiniRust.LLBC.Reg.Ty.PtrMetadata, ``MiniRust.LLBC.Reg.Ty.Error] e
     let args := e.getAppArgs
     match e.getAppFn.constName? with
-    | some ``MiniRust.LLBC.Ty.Scalar => if args.size == 1 then return (← decodeScalarTy? args[0]!).map .Scalar else return none
-    | some ``MiniRust.LLBC.Ty.Array =>
+    | some ``MiniRust.LLBC.Reg.Ty.Scalar => if args.size == 1 then return (← decodeScalarTy? args[0]!).map .Scalar else return none
+    | some ``MiniRust.LLBC.Reg.Ty.Array =>
       if args.size == 2 then
         let some elem ← decodeTy? args[0]! | return none
         let some len ← decodeConstExpr? args[1]! | return none
         return some (.Array elem len)
       else return none
-    | some ``MiniRust.LLBC.Ty.Slice => if args.size == 1 then return (← decodeTy? args[0]!).map .Slice else return none
-    | some ``MiniRust.LLBC.Ty.Adt => if args.size == 1 then return (← decodeTypeDeclRef? args[0]!).map .Adt else return none
-    | some ``MiniRust.LLBC.Ty.Ref =>
+    | some ``MiniRust.LLBC.Reg.Ty.Slice => if args.size == 1 then return (← decodeTy? args[0]!).map .Slice else return none
+    | some ``MiniRust.LLBC.Reg.Ty.Adt => if args.size == 1 then return (← decodeTypeDeclRef? args[0]!).map .Adt else return none
+    | some ``MiniRust.LLBC.Reg.Ty.Ref =>
       if args.size == 3 then
         let some p ← decodeTy? args[0]! | return none
         let some k ← decodeRefKind? args[1]! | return none
         let some r ← decodeRegion? args[2]! | return none
         return some (.Ref p k r)
       else return none
-    | some ``MiniRust.LLBC.Ty.RawPtr =>
+    | some ``MiniRust.LLBC.Reg.Ty.RawPtr =>
       if args.size == 2 then
         let some p ← decodeTy? args[0]! | return none
         let some k ← decodeRefKind? args[1]! | return none
         return some (.RawPtr p k)
       else return none
-    | some ``MiniRust.LLBC.Ty.FnDef => if args.size == 1 then return (← decodeFnPtr? args[0]!).map .FnDef else return none
-    | some ``MiniRust.LLBC.Ty.FnPtr =>
+    | some ``MiniRust.LLBC.Reg.Ty.FnDef => if args.size == 1 then return (← decodeFnPtr? args[0]!).map .FnDef else return none
+    | some ``MiniRust.LLBC.Reg.Ty.FnPtr =>
       if args.size == 7 then
         let some abi ← decodeString? args[0]! | return none
         let some recvTy? ← decodeOption? decodeTy? args[1]! | return none
@@ -495,7 +504,7 @@ mutual
         let some regionsOutlive ← decodeList? (decodeProd? decodeRegion? decodeRegion?) args[6]! | return none
         return some (.FnPtr abi recvTy? isVariadic inputs output? boundRegions regionsOutlive)
       else return none
-    | some ``MiniRust.LLBC.Ty.DynTrait =>
+    | some ``MiniRust.LLBC.Reg.Ty.DynTrait =>
       if args.size == 4 then
         let some vtableTraitId ← decodeOption? decodeNat? args[0]! | return none
         let some assocTypes ← decodeList? (decodeProd? decodeNat? (decodeProd? decodeNat? (decodeProd? (decodeList? decodeNat?) (decodeOption? decodeTy?)))) args[1]! | return none
@@ -503,23 +512,23 @@ mutual
         let some assocTraitArgs ← decodeList? (decodeOption? (decodeProd? (decodeList? decodeTy?) (decodeList? decodeConstExpr?))) args[3]! | return none
         return some (.DynTrait vtableTraitId assocTypes clauseTraitIds assocTraitArgs)
       else return none
-    | some ``MiniRust.LLBC.Ty.Pattern =>
+    | some ``MiniRust.LLBC.Reg.Ty.Pattern =>
       if args.size == 2 then
         let some b ← decodeTy? args[0]! | return none
         let some pat ← decodeTypePattern? args[1]! | return none
         return some (.Pattern b pat)
       else return none
-    | some ``MiniRust.LLBC.Ty.Never => return some .Never
-    | some ``MiniRust.LLBC.Ty.TypeVar => if args.size == 1 then return (← decodeDbVar? args[0]!).map .TypeVar else return none
-    | some ``MiniRust.LLBC.Ty.TraitType =>
+    | some ``MiniRust.LLBC.Reg.Ty.Never => return some .Never
+    | some ``MiniRust.LLBC.Reg.Ty.TypeVar => if args.size == 1 then return (← decodeDbVar? args[0]!).map .TypeVar else return none
+    | some ``MiniRust.LLBC.Reg.Ty.TraitType =>
       if args.size == 3 then
         let some tr ← decodeTraitRef? args[0]! | return none
         let some aid ← decodeNat? args[1]! | return none
         let some g ← decodeGenericArgs? args[2]! | return none
         return some (.TraitType tr aid g)
       else return none
-    | some ``MiniRust.LLBC.Ty.PtrMetadata => if args.size == 1 then return (← decodeTy? args[0]!).map .PtrMetadata else return none
-    | some ``MiniRust.LLBC.Ty.Error => if args.size == 1 then return (← decodeString? args[0]!).map .Error else return none
+    | some ``MiniRust.LLBC.Reg.Ty.PtrMetadata => if args.size == 1 then return (← decodeTy? args[0]!).map .PtrMetadata else return none
+    | some ``MiniRust.LLBC.Reg.Ty.Error => if args.size == 1 then return (← decodeString? args[0]!).map .Error else return none
     | _ => return none
 
   private partial def decodeTraitRefKind? (e : Expr) : MetaM (Option TraitRefKind) := do
@@ -581,10 +590,10 @@ mutual
     | some ``FnId.Builtin => if args.size == 1 then return (← decodeBuiltinFunId? args[0]!).map .Builtin else return none
     | _ => return none
 
-  private partial def decodeFnPtr? (e : Expr) : MetaM (Option MiniRust.LLBC.FnPtr) := do
-    let e ← unfoldNonCtor [``MiniRust.LLBC.FnPtr.mk] e
+  private partial def decodeFnPtr? (e : Expr) : MetaM (Option MiniRust.LLBC.Reg.FnPtr) := do
+    let e ← unfoldNonCtor [``MiniRust.LLBC.Reg.FnPtr.mk] e
     let args := e.getAppArgs
-    if e.getAppFn.isConstOf ``MiniRust.LLBC.FnPtr.mk && args.size == 2 then
+    if e.getAppFn.isConstOf ``MiniRust.LLBC.Reg.FnPtr.mk && args.size == 2 then
       let some kind ← decodeFnId? args[0]! | return none
       let some generics ← decodeGenericArgs? args[1]! | return none
       return some { kind := kind, generics := generics }
@@ -865,7 +874,7 @@ private partial def decodeTraitMethodSig? (e : Expr) : MetaM (Option TraitMethod
 private partial def decodeTraitDecl? (e : Expr) : MetaM (Option TraitDecl) := do
   let e ← unfoldNonCtor [``TraitDecl.mk] e
   let args := e.getAppArgs
-  if e.getAppFn.isConstOf ``TraitDecl.mk && args.size == 12 then
+  if e.getAppFn.isConstOf ``TraitDecl.mk && args.size == 13 then
     let some id ← decodeNat? args[0]! | return none
     let some itemMeta ← decodeItemMeta? args[1]! | return none
     let some methods ← decodeList? decodeString? args[2]! | return none
@@ -878,13 +887,14 @@ private partial def decodeTraitDecl? (e : Expr) : MetaM (Option TraitDecl) := do
     let some generics ← decodeGenericParams? args[9]! | return none
     let some traitClauses ← decodeList? decodeTraitDeclRef? args[10]! | return none
     let some traitClauseRegionBinders ← decodeList? (decodeProd? decodeNat? (decodeList? (decodeProd? decodeRegion? decodeRegion?))) args[11]! | return none
-    return some { id := id, itemMeta := itemMeta, methods := methods, vtableMethodSlots := vtableMethodSlots, methodSigs := methodSigs, vtableMethodMap := vtableMethodMap, superTraitSlots := superTraitSlots, dropSlot? := dropSlot?, impliedSelfClauses := impliedSelfClauses, generics := generics, traitClauses := traitClauses, traitClauseRegionBinders := traitClauseRegionBinders }
+    let some impliedClauses ← decodeList? decodeTraitDeclRef? args[12]! | return none
+    return some { id := id, itemMeta := itemMeta, methods := methods, vtableMethodSlots := vtableMethodSlots, methodSigs := methodSigs, vtableMethodMap := vtableMethodMap, superTraitSlots := superTraitSlots, dropSlot? := dropSlot?, impliedSelfClauses := impliedSelfClauses, generics := generics, traitClauses := traitClauses, traitClauseRegionBinders := traitClauseRegionBinders, impliedClauses := impliedClauses }
   return none
 
 private partial def decodeTraitImpl? (e : Expr) : MetaM (Option TraitImpl) := do
   let e ← unfoldNonCtor [``TraitImpl.mk] e
   let args := e.getAppArgs
-  if e.getAppFn.isConstOf ``TraitImpl.mk && args.size == 21 then
+  if e.getAppFn.isConstOf ``TraitImpl.mk && args.size == 22 then
     let some id ← decodeNat? args[0]! | return none
     let some itemMeta ← decodeItemMeta? args[1]! | return none
     let some traitId ← decodeNat? args[2]! | return none
@@ -906,7 +916,8 @@ private partial def decodeTraitImpl? (e : Expr) : MetaM (Option TraitImpl) := do
     let some typeRegionBinders ← decodeList? (decodeProd? decodeNat? (decodeProd? decodeNat? (decodeList? (decodeProd? decodeRegion? decodeRegion?)))) args[18]! | return none
     let some methodOutliveBinders ← decodeList? (decodeProd? decodeNat? (decodeList? decodeNat?)) args[19]! | return none
     let some typeOutliveBinders ← decodeList? (decodeProd? decodeNat? (decodeList? decodeNat?)) args[20]! | return none
-    return some { id := id, itemMeta := itemMeta, traitId := traitId, isBuiltin := isBuiltin, isNegative := isNegative, hasRegionOrTypeConstraint := hasRegionOrTypeConstraint, implTypeArgs := implTypeArgs, generics := generics, traitClauses := traitClauses, impliedTraitRefs := impliedTraitRefs, types := types, typeClauses := typeClauses, consts := consts, methods := methods, vtableGlobalId := vtableGlobalId, implRegions := implRegions, methodRegionBinders := methodRegionBinders, traitClauseRegionBinders := traitClauseRegionBinders, typeRegionBinders := typeRegionBinders, methodOutliveBinders := methodOutliveBinders, typeOutliveBinders := typeOutliveBinders }
+    let some implConstArgs ← decodeList? decodeConstExpr? args[21]! | return none
+    return some { id := id, itemMeta := itemMeta, traitId := traitId, isBuiltin := isBuiltin, isNegative := isNegative, hasRegionOrTypeConstraint := hasRegionOrTypeConstraint, implTypeArgs := implTypeArgs, generics := generics, traitClauses := traitClauses, impliedTraitRefs := impliedTraitRefs, types := types, typeClauses := typeClauses, consts := consts, methods := methods, vtableGlobalId := vtableGlobalId, implRegions := implRegions, methodRegionBinders := methodRegionBinders, traitClauseRegionBinders := traitClauseRegionBinders, typeRegionBinders := typeRegionBinders, methodOutliveBinders := methodOutliveBinders, typeOutliveBinders := typeOutliveBinders, implConstArgs := implConstArgs }
   return none
 
 private partial def decodeVTableSuperTarget? (e : Expr) : MetaM (Option VTableSuperTarget) := do
@@ -926,7 +937,7 @@ private partial def decodeVTableSuperTarget? (e : Expr) : MetaM (Option VTableSu
 private partial def decodeGlobalDecl? (e : Expr) : MetaM (Option GlobalDecl) := do
   let e ← unfoldNonCtor [``GlobalDecl.mk] e
   let args := e.getAppArgs
-  if e.getAppFn.isConstOf ``GlobalDecl.mk && args.size == 17 then
+  if e.getAppFn.isConstOf ``GlobalDecl.mk && args.size == 19 then
     let some id ← decodeNat? args[0]! | return none
     let some itemMeta ← decodeItemMeta? args[1]! | return none
     let some generics ← decodeGenericParams? args[2]! | return none
@@ -944,7 +955,9 @@ private partial def decodeGlobalDecl? (e : Expr) : MetaM (Option GlobalDecl) := 
     let some vtableSuperTraits ← decodeList? (decodeProd? decodeNat? (decodeProd? decodeNat? decodeVTableSuperTarget?)) args[14]! | return none
     let some initFun? ← decodeOption? decodeNat? args[15]! | return none
     let some initGenerics? ← decodeOption? decodeGenericArgs? args[16]! | return none
-    return some { id := id, itemMeta := itemMeta, generics := generics, ty := ty, bytes := bytes, relocations := relocations, align := align, ptrMetadata := ptrMetadata, isVTable := isVTable, isStatic := isStatic, isThreadLocal := isThreadLocal, vtableSelfTy := vtableSelfTy, vtableTraitDeclId := vtableTraitDeclId, vtableMethods := vtableMethods, vtableSuperTraits := vtableSuperTraits, initFun? := initFun?, initGenerics? := initGenerics? }
+    let some value? ← decodeOption? decodeConstExpr? args[17]! | return none
+    let some isCtfeOrRawMem ← decodeBool? args[18]! | return none
+    return some { id := id, itemMeta := itemMeta, generics := generics, ty := ty, bytes := bytes, relocations := relocations, align := align, ptrMetadata := ptrMetadata, isVTable := isVTable, isStatic := isStatic, isThreadLocal := isThreadLocal, vtableSelfTy := vtableSelfTy, vtableTraitDeclId := vtableTraitDeclId, vtableMethods := vtableMethods, vtableSuperTraits := vtableSuperTraits, initFun? := initFun?, initGenerics? := initGenerics?, value? := value?, isCtfeOrRawMem := isCtfeOrRawMem }
   return none
 
 private partial def decodeUnsizingMetadata? (e : Expr) : MetaM (Option UnsizingMetadata) := do
@@ -1099,10 +1112,10 @@ mutual
       else return none
     | _ => return none
 
-  private partial def decodePlace? (e : Expr) : MetaM (Option MiniRust.LLBC.Place) := do
-    let e ← unfoldNonCtor [``MiniRust.LLBC.Place.mk] e
+  private partial def decodePlace? (e : Expr) : MetaM (Option MiniRust.LLBC.Reg.Place) := do
+    let e ← unfoldNonCtor [``MiniRust.LLBC.Reg.Place.mk] e
     let args := e.getAppArgs
-    if e.getAppFn.isConstOf ``MiniRust.LLBC.Place.mk && args.size == 2 then
+    if e.getAppFn.isConstOf ``MiniRust.LLBC.Reg.Place.mk && args.size == 2 then
       let some kind ← decodePlaceKind? args[0]! | return none
       let some ty ← decodeTy? args[1]! | return none
       return some { kind := kind, ty := ty }
@@ -1200,10 +1213,10 @@ private partial def decodeFnOperand? (e : Expr) : MetaM (Option FnOperand) := do
   | some ``FnOperand.Const => if args.size == 1 then return (← decodeConstExpr? args[0]!).map .Const else return none
   | _ => return none
 
-private partial def decodeCall? (e : Expr) : MetaM (Option MiniRust.LLBC.Call) := do
-  let e ← unfoldNonCtor [``MiniRust.LLBC.Call.mk] e
+private partial def decodeCall? (e : Expr) : MetaM (Option MiniRust.LLBC.Reg.Call) := do
+  let e ← unfoldNonCtor [``MiniRust.LLBC.Reg.Call.mk] e
   let args := e.getAppArgs
-  if e.getAppFn.isConstOf ``MiniRust.LLBC.Call.mk && args.size == 2 then
+  if e.getAppFn.isConstOf ``MiniRust.LLBC.Reg.Call.mk && args.size == 2 then
     let some func ← decodeFnOperand? args[0]! | return none
     let some cargs ← decodeList? decodeOperand? args[1]! | return none
     return some { func := func, args := cargs }
@@ -1244,35 +1257,35 @@ mutual
       return (← decodeList? decodeStatement? args[0]!).map fun stmts => { statements := stmts }
     return none
 
-  private partial def decodeStatement? (e : Expr) : MetaM (Option MiniRust.LLBC.Statement) := do
-    let e ← unfoldNonCtor [``MiniRust.LLBC.Statement.Assign, ``MiniRust.LLBC.Statement.SetDiscriminant,
-      ``MiniRust.LLBC.Statement.StorageLive, ``MiniRust.LLBC.Statement.StorageDead,
-      ``MiniRust.LLBC.Statement.PlaceMention, ``MiniRust.LLBC.Statement.Drop,
-      ``MiniRust.LLBC.Statement.Assert, ``MiniRust.LLBC.Statement.Call,
-      ``MiniRust.LLBC.Statement.Panic, ``MiniRust.LLBC.Statement.Switch,
-      ``MiniRust.LLBC.Statement.Loop, ``MiniRust.LLBC.Statement.Break,
-      ``MiniRust.LLBC.Statement.Continue, ``MiniRust.LLBC.Statement.UnwindTerminate,
-      ``MiniRust.LLBC.Statement.UnwindResume, ``MiniRust.LLBC.Statement.Return,
-      ``MiniRust.LLBC.Statement.UndefinedBehavior, ``MiniRust.LLBC.Statement.Nop,
-      ``MiniRust.LLBC.Statement.Unsupported] e
+  private partial def decodeStatement? (e : Expr) : MetaM (Option MiniRust.LLBC.Reg.Statement) := do
+    let e ← unfoldNonCtor [``MiniRust.LLBC.Reg.Statement.Assign, ``MiniRust.LLBC.Reg.Statement.SetDiscriminant,
+      ``MiniRust.LLBC.Reg.Statement.StorageLive, ``MiniRust.LLBC.Reg.Statement.StorageDead,
+      ``MiniRust.LLBC.Reg.Statement.PlaceMention, ``MiniRust.LLBC.Reg.Statement.Drop,
+      ``MiniRust.LLBC.Reg.Statement.Assert, ``MiniRust.LLBC.Reg.Statement.Call,
+      ``MiniRust.LLBC.Reg.Statement.Panic, ``MiniRust.LLBC.Reg.Statement.Switch,
+      ``MiniRust.LLBC.Reg.Statement.Loop, ``MiniRust.LLBC.Reg.Statement.Break,
+      ``MiniRust.LLBC.Reg.Statement.Continue, ``MiniRust.LLBC.Reg.Statement.UnwindTerminate,
+      ``MiniRust.LLBC.Reg.Statement.UnwindResume, ``MiniRust.LLBC.Reg.Statement.Return,
+      ``MiniRust.LLBC.Reg.Statement.UndefinedBehavior, ``MiniRust.LLBC.Reg.Statement.Nop,
+      ``MiniRust.LLBC.Reg.Statement.Unsupported] e
     let args := e.getAppArgs
     match e.getAppFn.constName? with
-    | some ``MiniRust.LLBC.Statement.Assign =>
+    | some ``MiniRust.LLBC.Reg.Statement.Assign =>
       if args.size == 2 then
         let some d ← decodePlace? args[0]! | return none
         let some r ← decodeRvalue? args[1]! | return none
         return some (.Assign d r)
       else return none
-    | some ``MiniRust.LLBC.Statement.SetDiscriminant =>
+    | some ``MiniRust.LLBC.Reg.Statement.SetDiscriminant =>
       if args.size == 2 then
         let some d ← decodePlace? args[0]! | return none
         let some v ← decodeNat? args[1]! | return none
         return some (.SetDiscriminant d v)
       else return none
-    | some ``MiniRust.LLBC.Statement.StorageLive => if args.size == 1 then return (← decodeNat? args[0]!).map .StorageLive else return none
-    | some ``MiniRust.LLBC.Statement.StorageDead => if args.size == 1 then return (← decodeNat? args[0]!).map .StorageDead else return none
-    | some ``MiniRust.LLBC.Statement.PlaceMention => if args.size == 1 then return (← decodePlace? args[0]!).map .PlaceMention else return none
-    | some ``MiniRust.LLBC.Statement.Drop =>
+    | some ``MiniRust.LLBC.Reg.Statement.StorageLive => if args.size == 1 then return (← decodeNat? args[0]!).map .StorageLive else return none
+    | some ``MiniRust.LLBC.Reg.Statement.StorageDead => if args.size == 1 then return (← decodeNat? args[0]!).map .StorageDead else return none
+    | some ``MiniRust.LLBC.Reg.Statement.PlaceMention => if args.size == 1 then return (← decodePlace? args[0]!).map .PlaceMention else return none
+    | some ``MiniRust.LLBC.Reg.Statement.Drop =>
       if args.size == 4 then
         let some p ← decodePlace? args[0]! | return none
         let some fp ← decodeFnPtr? args[1]! | return none
@@ -1280,44 +1293,44 @@ mutual
         let some uw ← decodeBlock? args[3]! | return none
         return some (.Drop p fp k uw)
       else return none
-    | some ``MiniRust.LLBC.Statement.Assert =>
+    | some ``MiniRust.LLBC.Reg.Statement.Assert =>
       if args.size == 2 then
         let some d ← decodeAssertData? args[0]! | return none
         let some uw ← decodeBlock? args[1]! | return none
         return some (.Assert d uw)
       else return none
-    | some ``MiniRust.LLBC.Statement.Call =>
+    | some ``MiniRust.LLBC.Reg.Statement.Call =>
       if args.size == 3 then
         let some c ← decodeCall? args[0]! | return none
         let some d ← decodePlace? args[1]! | return none
         let some uw ← decodeBlock? args[2]! | return none
         return some (.Call c d uw)
       else return none
-    | some ``MiniRust.LLBC.Statement.Panic =>
+    | some ``MiniRust.LLBC.Reg.Statement.Panic =>
       if args.size == 2 then
         let some c ← decodeCall? args[0]! | return none
         let some uw ← decodeBlock? args[1]! | return none
         return some (.Panic c uw)
       else return none
-    | some ``MiniRust.LLBC.Statement.Switch =>
+    | some ``MiniRust.LLBC.Reg.Statement.Switch =>
       if args.size == 2 then
         let some d ← decodeSwitchData? args[0]! | return none
         let some bs ← decodeList? decodeBlock? args[1]! | return none
         return some (.Switch d bs)
       else return none
-    | some ``MiniRust.LLBC.Statement.Loop => if args.size == 1 then return (← decodeBlock? args[0]!).map .Loop else return none
-    | some ``MiniRust.LLBC.Statement.Break => if args.size == 1 then return (← decodeNat? args[0]!).map .Break else return none
-    | some ``MiniRust.LLBC.Statement.Continue => if args.size == 1 then return (← decodeNat? args[0]!).map .Continue else return none
-    | some ``MiniRust.LLBC.Statement.UnwindTerminate => if args.size == 1 then return (← decodeNat? args[0]!).map .UnwindTerminate else return none
-    | some ``MiniRust.LLBC.Statement.UnwindResume => return some .UnwindResume
-    | some ``MiniRust.LLBC.Statement.Return => return some .Return
-    | some ``MiniRust.LLBC.Statement.UndefinedBehavior => return some .UndefinedBehavior
-    | some ``MiniRust.LLBC.Statement.Nop => return some .Nop
-    | some ``MiniRust.LLBC.Statement.Unsupported => if args.size == 1 then return (← decodeString? args[0]!).map .Unsupported else return none
+    | some ``MiniRust.LLBC.Reg.Statement.Loop => if args.size == 1 then return (← decodeBlock? args[0]!).map .Loop else return none
+    | some ``MiniRust.LLBC.Reg.Statement.Break => if args.size == 1 then return (← decodeNat? args[0]!).map .Break else return none
+    | some ``MiniRust.LLBC.Reg.Statement.Continue => if args.size == 1 then return (← decodeNat? args[0]!).map .Continue else return none
+    | some ``MiniRust.LLBC.Reg.Statement.UnwindTerminate => if args.size == 1 then return (← decodeNat? args[0]!).map .UnwindTerminate else return none
+    | some ``MiniRust.LLBC.Reg.Statement.UnwindResume => return some .UnwindResume
+    | some ``MiniRust.LLBC.Reg.Statement.Return => return some .Return
+    | some ``MiniRust.LLBC.Reg.Statement.UndefinedBehavior => return some .UndefinedBehavior
+    | some ``MiniRust.LLBC.Reg.Statement.Nop => return some .Nop
+    | some ``MiniRust.LLBC.Reg.Statement.Unsupported => if args.size == 1 then return (← decodeString? args[0]!).map .Unsupported else return none
     | _ => return none
 end
 
-private partial def decodeLocalDecl? (e : Expr) : MetaM (Option MiniRust.LLBC.LocalDecl) := do
+private partial def decodeLocalDecl? (e : Expr) : MetaM (Option MiniRust.LLBC.Reg.LocalDecl) := do
   let e ← unfoldNonCtor [``LocalDecl.mk] e
   let args := e.getAppArgs
   if e.getAppFn.isConstOf ``LocalDecl.mk && args.size == 3 then
@@ -1352,7 +1365,7 @@ private partial def decodeFunSig? (e : Expr) : MetaM (Option FunSig) := do
 private partial def decodeFunDecl? (e : Expr) : MetaM (Option FunDecl) := do
   let e ← unfoldNonCtor [``FunDecl.mk] e
   let args := e.getAppArgs
-  if e.getAppFn.isConstOf ``FunDecl.mk && args.size == 14 then
+  if e.getAppFn.isConstOf ``FunDecl.mk && args.size == 16 then
     let some id ← decodeNat? args[0]! | return none
     let some itemMeta ← decodeItemMeta? args[1]! | return none
     let some generics ← decodeGenericParams? args[2]! | return none
@@ -1367,7 +1380,9 @@ private partial def decodeFunDecl? (e : Expr) : MetaM (Option FunDecl) := do
     let some traitImplId? ← decodeOption? decodeNat? args[11]! | return none
     let some traitDeclId? ← decodeOption? decodeNat? args[12]! | return none
     let some intrinsicFallbackIsSpec ← decodeBool? args[13]! | return none
-    return some { id := id, itemMeta := itemMeta, generics := generics, traitClauseIds := traitClauseIds, signature := signature, body := body, intrinsicName := intrinsicName, intrinsicFallback? := intrinsicFallback?, isGlobalInitializer := isGlobalInitializer, isVTableShim := isVTableShim, isLinkedCustomExtern := isLinkedCustomExtern, traitImplId? := traitImplId?, traitDeclId? := traitDeclId?, intrinsicFallbackIsSpec := intrinsicFallbackIsSpec }
+    let some isRustcStdInternalExtern ← decodeBool? args[14]! | return none
+    let some isUnlinkedExtern ← decodeBool? args[15]! | return none
+    return some { id := id, itemMeta := itemMeta, generics := generics, traitClauseIds := traitClauseIds, signature := signature, body := body, intrinsicName := intrinsicName, intrinsicFallback? := intrinsicFallback?, isGlobalInitializer := isGlobalInitializer, isVTableShim := isVTableShim, isLinkedCustomExtern := isLinkedCustomExtern, traitImplId? := traitImplId?, traitDeclId? := traitDeclId?, intrinsicFallbackIsSpec := intrinsicFallbackIsSpec, isRustcStdInternalExtern := isRustcStdInternalExtern, isUnlinkedExtern := isUnlinkedExtern }
   return none
 
 private partial def decodeRuntimeChecks? (e : Expr) : MetaM (Option RuntimeChecks) := do
@@ -1380,12 +1395,85 @@ private partial def decodeRuntimeChecks? (e : Expr) : MetaM (Option RuntimeCheck
     return some { ubChecks := ubChecks, overflowChecks := overflowChecks, contractChecks := contractChecks }
   return none
 
-/-- Safely decode a reflected `MiniRust.LLBC.Crate` kernel `Expr` in `MetaM` (zero `unsafe`,
-    works on `import_llbc (compile := false)` definitions). -/
+private partial def decodeConstPlaceRoot? (e : Expr) : MetaM (Option ConstPlaceRoot) := do
+  let e ← unfoldNonCtor [``ConstPlaceRoot.global, ``ConstPlaceRoot.value, ``ConstPlaceRoot.fnPtr] e
+  let args := e.getAppArgs
+  match e.getAppFn.constName? with
+  | some ``ConstPlaceRoot.global =>
+    if args.size == 2 then
+      let some id ← decodeNat? args[0]! | return none
+      let some g ← decodeGenericArgs? args[1]! | return none
+      return some (.global id g)
+    else return none
+  | some ``ConstPlaceRoot.value =>
+    if args.size == 1 then return (← decodeConstExpr? args[0]!).map .value else return none
+  | some ``ConstPlaceRoot.fnPtr =>
+    if args.size == 2 then
+      let some fn ← decodeFnPtr? args[0]! | return none
+      let some fnTy ← decodeTy? args[1]! | return none
+      return some (.fnPtr fn fnTy)
+    else return none
+  | _ => return none
+
+private partial def decodeConstProjElem? (e : Expr) : MetaM (Option ConstProjElem) := do
+  let e ← unfoldNonCtor [``ConstProjElem.field, ``ConstProjElem.index, ``ConstProjElem.subslice,
+    ``ConstProjElem.offset] e
+  let args := e.getAppArgs
+  match e.getAppFn.constName? with
+  | some ``ConstProjElem.field =>
+    if args.size == 2 then
+      let some v ← decodeOption? decodeNat? args[0]! | return none
+      let some f ← decodeNat? args[1]! | return none
+      return some (.field v f)
+    else return none
+  | some ``ConstProjElem.index =>
+    if args.size == 1 then return (← decodeInt? args[0]!).map .index else return none
+  | some ``ConstProjElem.subslice =>
+    if args.size == 3 then
+      let some f ← decodeInt? args[0]! | return none
+      let some t ← decodeInt? args[1]! | return none
+      let some fe ← decodeBool? args[2]! | return none
+      return some (.subslice f t fe)
+    else return none
+  | some ``ConstProjElem.offset =>
+    if args.size == 3 then
+      let some c ← decodeInt? args[0]! | return none
+      let some et ← decodeOption? decodeTy? args[1]! | return none
+      let some ib ← decodeBool? args[2]! | return none
+      return some (.offset c et ib)
+    else return none
+  | _ => return none
+
+private partial def decodeSynthConstUnsize? (e : Expr) : MetaM (Option SynthConstUnsize) := do
+  let e ← unfoldNonCtor [``SynthConstUnsize.mk] e
+  let args := e.getAppArgs
+  if e.getAppFn.isConstOf ``SynthConstUnsize.mk && args.size == 4 then
+    let some inner ← decodeConstExpr? args[0]! | return none
+    let some srcTy ← decodeTy? args[1]! | return none
+    let some dstTy ← decodeTy? args[2]! | return none
+    let some unsizeMeta ← decodeUnsizingMetadata? args[3]! | return none
+    return some { inner := inner, srcTy := srcTy, dstTy := dstTy, unsizeMeta := unsizeMeta }
+  return none
+
+private partial def decodeSynthConstPtr? (e : Expr) : MetaM (Option SynthConstPtr) := do
+  let e ← unfoldNonCtor [``SynthConstPtr.mk] e
+  let args := e.getAppArgs
+  if e.getAppFn.isConstOf ``SynthConstPtr.mk && args.size == 6 then
+    let some isRawPtr ← decodeBool? args[0]! | return none
+    let some mutability ← decodeRefKind? args[1]! | return none
+    let some root ← decodeConstPlaceRoot? args[2]! | return none
+    let some rootTy ← decodeTy? args[3]! | return none
+    let some projs ← decodeList? (decodeProd? decodeConstProjElem? decodeTy?) args[4]! | return none
+    let some unsizeMeta? ← decodeOption? decodeUnsizingMetadata? args[5]! | return none
+    return some { isRawPtr := isRawPtr, mutability := mutability, root := root, rootTy := rootTy, projs := projs, unsizeMeta? := unsizeMeta? }
+  return none
+
+/-- Safely decode a reflected `MiniRust.LLBC.Reg.Crate` kernel `Expr` in `MetaM` (zero `unsafe`,
+    works on `import_llbc (withRegions := true)` definitions). -/
 partial def decodeCrateExpr? (e : Expr) : MetaM (Option Crate) := do
   let e ← unfoldNonCtor [``Crate.mk] e
   let args := e.getAppArgs
-  if e.getAppFn.isConstOf ``Crate.mk && args.size == 20 then
+  if e.getAppFn.isConstOf ``Crate.mk && args.size == 18 then
     let some crateName ← decodeString? args[0]! | return none
     let some charonVersion ← decodeString? args[1]! | return none
     let some hasErrors ← decodeBool? args[2]! | return none
@@ -1402,14 +1490,12 @@ partial def decodeCrateExpr? (e : Expr) : MetaM (Option Crate) := do
     let some hasEntryPointField ← decodeBool? args[13]! | return none
     let some entryPoint? ← decodeOption? decodeNat? args[14]! | return none
     let some hasDefaultSpecialization ← decodeBool? args[15]! | return none
-    let some hasSysrootTags? ← decodeOption? decodeBool? args[16]! | return none
-    let some verifiedCoreRoots? ← decodeOption? (decodeList? decodeString?) args[17]! | return none
-    let some verifiedAllocRoots? ← decodeOption? (decodeList? decodeString?) args[18]! | return none
-    let some verifiedStdRoots? ← decodeOption? (decodeList? decodeString?) args[19]! | return none
-    return some { crateName := crateName, charonVersion := charonVersion, hasErrors := hasErrors, runtimeChecks := runtimeChecks, targets := targets, typeDecls := typeDecls, funDecls := funDecls, globalDecls := globalDecls, traitDecls := traitDecls, traitImpls := traitImpls, customUnpinImpls := customUnpinImpls, customUnsafeUnpinImpls := customUnsafeUnpinImpls, customFreezeImpls := customFreezeImpls, hasEntryPointField := hasEntryPointField, entryPoint? := entryPoint?, hasDefaultSpecialization := hasDefaultSpecialization, hasSysrootTags? := hasSysrootTags?, verifiedCoreRoots? := verifiedCoreRoots?, verifiedAllocRoots? := verifiedAllocRoots?, verifiedStdRoots? := verifiedStdRoots? }
+    let some synthConstPtrs ← decodeArray? decodeSynthConstPtr? args[16]! | return none
+    let some synthConstUnsizeCasts ← decodeArray? decodeSynthConstUnsize? args[17]! | return none
+    return some { crateName := crateName, charonVersion := charonVersion, hasErrors := hasErrors, runtimeChecks := runtimeChecks, targets := targets, typeDecls := typeDecls, funDecls := funDecls, globalDecls := globalDecls, traitDecls := traitDecls, traitImpls := traitImpls, customUnpinImpls := customUnpinImpls, customUnsafeUnpinImpls := customUnsafeUnpinImpls, customFreezeImpls := customFreezeImpls, hasEntryPointField := hasEntryPointField, entryPoint? := entryPoint?, hasDefaultSpecialization := hasDefaultSpecialization, synthConstPtrs := synthConstPtrs, synthConstUnsizeCasts := synthConstUnsizeCasts }
   return none
 
-/-- Safely decode a `MiniRust.LLBC.Crate` constant from the environment without `unsafe`. -/
+/-- Safely decode a `MiniRust.LLBC.Reg.Crate` constant from the environment without `unsafe`. -/
 def decodeCrateConst? (constName : Name) : MetaM (Option Crate) := do
   let env ← getEnv
   let some (.defnInfo val) := env.find? constName | return none
@@ -1438,13 +1524,13 @@ private def resolveLlbcFilePath (rawPath : String) : CommandElabM System.FilePat
       return c
   throwError "aeneas_gen_types: file not found `{rawPath}`; tried: {candidates.toList.map toString}"
 
-/-- Load a `MiniRust.LLBC.Crate` either from a reflected Lean constant (`Sum.inl constName`)
+/-- Load a `MiniRust.LLBC.Reg.Crate` either from a reflected Lean constant (`Sum.inl constName`)
     or from a `.llbc` JSON file on disk (`Sum.inr rawPath`). -/
 def loadCrateFromJsonOrConst (src : Sum Name String) : CommandElabM Crate := do
   match src with
   | .inl constName =>
     let some krate ← liftTermElabM (decodeCrateConst? constName)
-      | throwError "aeneas_gen_types: failed to safely decode `MiniRust.LLBC.Crate` constant `{constName}`"
+      | throwError "aeneas_gen_types: failed to safely decode `MiniRust.LLBC.Reg.Crate` constant `{constName}`"
     return krate
   | .inr rawPath =>
     let resolved ← resolveLlbcFilePath rawPath
@@ -1452,9 +1538,9 @@ def loadCrateFromJsonOrConst (src : Sum Name String) : CommandElabM Crate := do
     let json ← match Lean.Json.parse rawJson with
       | .ok j => pure j
       | .error err => throwError "aeneas_gen_types: JSON parse error in `{resolved}`: {err}"
-    match MiniRust.LLBC.parseLlbcJson json with
+    match MiniRust.LLBC.Reg.parseLlbcRegJson json with
     | .ok krate => return krate
-    | .error err => throwError "aeneas_gen_types: parseLlbcJson error in `{resolved}`: {err}"
+    | .error err => throwError "aeneas_gen_types: parseLlbcRegJson error in `{resolved}`: {err}"
 
 end SafeCrateDecoder
 

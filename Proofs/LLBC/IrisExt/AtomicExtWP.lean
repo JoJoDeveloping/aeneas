@@ -334,11 +334,9 @@ private theorem bool_checkValue_ret {T : Type} [Target T] (env : GlobalEnv (Basi
 
 private theorem boolU8Ty_layout (T : Type) [Target T] :
     (Ty.Int boolU8Ty).layout T = .ret (.Sized (Size.fromBytesConst 1) Align.ONE) := by
-  unfold Ty.layout IntType.align boolU8Ty
-  have hab : Align.fromBytes (Size.fromBytesConst 1).bytes = some Align.ONE := align_fromBytes_one
-  simp only [hab, Option.unwrapM, Pure.pure, Specr.ITree.pure]
-  change ITree.ret (LayoutStrategy.Sized (Size.fromBytesConst 1) (min Align.ONE (Target.intMaxAlign T))) = _
-  rw [align_one_min]
+  rw [Ty.layout_eq_ret_iff_layout?]
+  unfold Ty.layout? IntType.align? boolU8Ty
+  simp [align_fromBytes_one, align_one_min]
 
 private theorem boolU8Ty_layout? (T : Type) [Target T] :
     (Ty.Int boolU8Ty).layout? T = some (.Sized (Size.fromBytesConst 1) Align.ONE) := by
@@ -739,9 +737,9 @@ section AtomicPtrWP
 private theorem thin_ptr_layout (T : Type) [Target T] (pt : PtrType) (hmeta : pt.metaKind = .None) :
     (Ty.Ptr pt).layout T = .ret (.Sized (Target.ptrSize T) (Target.ptrAlign T)) := by
   have hmk : (pt.metaKind == .None) = true := by rw [hmeta]; rfl
-  unfold Ty.layout
-  simp only [hmk, ↓reduceIte]
-  rfl
+  rw [Ty.layout_eq_ret_iff_layout?]
+  unfold Ty.layout?
+  simp [hmk]
 
 private theorem thin_ptr_layout? (T : Type) [Target T] (pt : PtrType) (hmeta : pt.metaKind = .None) :
     (Ty.Ptr pt).layout? T = some (.Sized (Target.ptrSize T) (Target.ptrAlign T)) := by
@@ -1165,9 +1163,9 @@ private theorem usizeTy_layout (T : Type) [Target T] (atomicAlign : Align)
     (hab : Align.fromBytes (Target.ptrSize T).bytes = some atomicAlign) :
     (Ty.Int (IntType.usizeTy T)).layout T =
       .ret (.Sized (Target.ptrSize T) (min atomicAlign (Target.intMaxAlign T))) := by
-  unfold Ty.layout IntType.align IntType.usizeTy
-  simp only [hab, Option.unwrapM, Pure.pure, Specr.ITree.pure]
-  rfl
+  rw [Ty.layout_eq_ret_iff_layout?]
+  unfold Ty.layout? IntType.align? IntType.usizeTy
+  simp [hab]
 
 private theorem usizeTy_layout? (T : Type) [Target T] (atomicAlign : Align)
     (hab : Align.fromBytes (Target.ptrSize T).bytes = some atomicAlign) :

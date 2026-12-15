@@ -115,7 +115,7 @@ theorem validNonZstBoxLayout_of_sized_align (sz : Size) (al : Align)
   exact Nat.ne_of_gt (Int.ofNat_lt.mp hraw)
 
 /-- Canonical `RustLayout` extracted from a sized `Size` and `Align`. -/
-@[reducible] def rustLayoutOfSized (sz : Size) (al : Align) : RustLayout :=
+@[reducible] def boxRustLayoutOfSized (sz : Size) (al : Align) : RustLayout :=
   { size := sz.bytesNat, align := al.bytesNat }
 
 /-- Layer-1 `ITree` model for `Box::new(x)` (`R4-P1-3`):
@@ -435,9 +435,9 @@ private theorem boxNewCore_step_of_inner
     (MSpecs : LLBCThreadId → MagicSpecs GF Eff) (TermPost : TerminationInfo → IProp GF)
     (x : H_T.HiTy) (sz : Size) (al : Align) (Ψ : H_T.HiTy → IProp GF)
     (hlay_el : H_T.semInterp.resolvedTy.ty.layout? T = some (.Sized sz al))
-    (hvalid : validNonZstBoxLayout (rustLayoutOfSized sz al) = true)
+    (hvalid : validNonZstBoxLayout (boxRustLayoutOfSized sz al) = true)
     (γt : LLBCThreadId) (args : SpecList (MrValue × Ty)) :
-    (boxNewCoreSpec H_T boxSem br MSpecs TermPost x (rustLayoutOfSized sz al) Ψ).Pre γt args ⊢@{IProp GF}
+    (boxNewCoreSpec H_T boxSem br MSpecs TermPost x (boxRustLayoutOfSized sz al) Ψ).Pre γt args ⊢@{IProp GF}
       |={⊤}=> ∃ (in_mv : MrValue) (R : IProp GF),
         ⌜args = [(in_mv, H_T.semInterp.resolvedTy.ty)]⌝ ∗ R ∗
         (∀ rv,
@@ -449,11 +449,11 @@ private theorem boxNewCore_step_of_inner
             stackSlotTok T aid .Heap ptr.addr sz al ∗
             live_place_pts T pc.env { ptr := ptr.widen none, aligned := true } (.own 1) in_mv H_T.semInterp.resolvedTy.ty) ∗
           R ={⊤}=∗
-          (boxNewCoreSpec H_T boxSem br MSpecs TermPost x (rustLayoutOfSized sz al) Ψ).Post γt rv) := by
+          (boxNewCoreSpec H_T boxSem br MSpecs TermPost x (boxRustLayoutOfSized sz al) Ψ).Post γt rv) := by
   iunfold boxNewCoreSpec
   iintro ⟨%in_mv, %harg, Hhi, Hpool, Hwp⟩
   have hwp_eq : wpWith (MSpecs γt) ⊤ TermPost
-      (box_new_itree (Eff := Eff) (rustLayoutOfSized sz al) x) Ψ = iprop(|={⊤}=> Ψ x) :=
+      (box_new_itree (Eff := Eff) (boxRustLayoutOfSized sz al) x) Ψ = iprop(|={⊤}=> Ψ x) :=
     wpWith_box_new_itree_valid_eq x hvalid Ψ
   rw [hwp_eq]
   imod Hwp with Hψ
@@ -671,9 +671,9 @@ theorem boxNewExchangeMalloc_lfn_spec
               SpecInt.inBounds thin_ptr.addr .Unsigned (Target.ptrSize T) = true ∧ thin_ptr.addr ≠ 0⌝))
           (fun rv => iprop(⌜rv = .Ptr (thin_ptr.widen none)⌝))) ⊢@{IProp GF}
       lfn_spec pc TermPost func
-        (boxNewCoreSpec H_T boxSem br MSpecs TermPost x (rustLayoutOfSized sz al) Ψ) := by
+        (boxNewCoreSpec H_T boxSem br MSpecs TermPost x (boxRustLayoutOfSized sz al) Ψ) := by
   have hd : IsValidStdAlign d := by rw [hal_bytes]; exact ⟨al.log2, hal_lt, rfl⟩
-  have hvalid : validNonZstBoxLayout (rustLayoutOfSized sz al) = true :=
+  have hvalid : validNonZstBoxLayout (boxRustLayoutOfSized sz al) = true :=
     validNonZstBoxLayout_of_sized_align sz al hsz_pos hal_lt hle_bound
   iintro ⟨#Hsglob, #HlayIn, #HzstIn, #Hsz, #Hal, #Hmp⟩
   ihave #HlayLfn := sglob.prom4_layout_outer_lfn_spec hwide TermPost hcfg layoutFn layoutInnerFn
@@ -865,8 +865,8 @@ theorem boxNewAlloc_lfn_spec
           (fun rv => iprop(⌜rv = .Ptr (ptr.widen none)⌝ ∗
             live_place_pts T pc.env { ptr := ptr.widen none, aligned := true } (.own 1) inVal H_T.semInterp.resolvedTy.ty ∗ live_place_inbounds T { ptr := ptr.widen none, aligned := true } sz))) ⊢@{IProp GF}
       lfn_spec pc TermPost func
-        (boxNewCoreSpec H_T boxSem br MSpecs TermPost x (rustLayoutOfSized sz al) Ψ) := by
-  have hvalid : validNonZstBoxLayout (rustLayoutOfSized sz al) = true :=
+        (boxNewCoreSpec H_T boxSem br MSpecs TermPost x (boxRustLayoutOfSized sz al) Ψ) := by
+  have hvalid : validNonZstBoxLayout (boxRustLayoutOfSized sz al) = true :=
     validNonZstBoxLayout_of_sized_align sz al hsz_pos hal_lt hle_bound
   iintro ⟨#Hsglob, #HlayIn, #Hal, #HisNull, #Hwrite, #Hfrom⟩
   ihave #HlayLfn := sglob.prom4_layout_outer_lfn_spec hwide TermPost hcfg layoutFn layoutInnerFn

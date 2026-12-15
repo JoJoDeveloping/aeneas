@@ -3221,17 +3221,11 @@ private theorem int_ty_size_pos_of_layout_align (T : Type) [Target T] (int_ty : 
     | zero => simp [h] at hab
     | succ _ => simp
   have hsz : size = int_ty.size := by
-    unfold Ty.layout at hlay
-    cases ha : int_ty.align T with
-    | ret _ =>
-      change Specr.ITree.bind (int_ty.align T) _ = _ at hlay
-      rw [ha] at hlay
-      simp only [Specr.ITree.bind, Pure.pure, Specr.ITree.pure, Specr.ITree.ret.injEq,
-        LayoutStrategy.Sized.injEq] at hlay
-      exact hlay.1.symm
-    | vis _ _ =>
-      change Specr.ITree.bind (int_ty.align T) _ = _ at hlay
-      rw [ha] at hlay; cases hlay
+    rw [Ty.layout_eq_ret_iff_layout?] at hlay
+    unfold Ty.layout? at hlay
+    cases ha : int_ty.align? T with
+    | none => simp [ha] at hlay
+    | some al => simp [ha] at hlay; exact hlay.1.symm
   rw [← hsz]; unfold Size.isZero at hnz; simp only [beq_eq_false_iff_ne] at hnz; omega
 
 private theorem val_valid_int_of_canRepresent {T : Type} [Target T] {GF : BundledGFunctors}

@@ -3,7 +3,6 @@ import MiniRustSpec.Prelude.Target
 namespace MiniRust
 
 open Specr
-open Lean (Json ToJson FromJson toJson fromJson?)
 
 /-- Memory address as a mathematical integer (`spec/mem/pointer.md`). -/
 abbrev Address := Int
@@ -12,19 +11,19 @@ abbrev Address := Int
 structure ThinPointer (Prov : Type) where
   addr : Address
   provenance : Option Prov
-  deriving Repr, BEq, DecidableEq, Ord, FromJson, ToJson
+  deriving Repr, BEq, DecidableEq, Ord
 
 /-- Runtime metadata stored in a wide pointer. -/
 inductive PointerMeta (Prov : Type) where
   | ElementCount : Int → PointerMeta Prov
   | VTablePointer : ThinPointer Prov → PointerMeta Prov
-  deriving Repr, BEq, DecidableEq, Ord, FromJson, ToJson
+  deriving Repr, BEq, DecidableEq, Ord
 
 /-- Wide pointer consisting of a thin pointer and optional metadata. -/
 structure Pointer (Prov : Type) where
   thin_pointer : ThinPointer Prov
   metadata : Option (PointerMeta Prov)
-  deriving Repr, BEq, DecidableEq, Ord, FromJson, ToJson
+  deriving Repr, BEq, DecidableEq, Ord
 
 namespace ThinPointer
 
@@ -45,18 +44,12 @@ structure TraitName where
   raw : Name
   deriving Repr, BEq, DecidableEq, Ord, Hashable, Inhabited
 
-instance : ToJson TraitName where
-  toJson x := toJson x.raw
-
-instance : FromJson TraitName where
-  fromJson? j := TraitName.mk <$> fromJson? j
-
 /-- Layout description of the sized head of a tuple `(head.., tail)`. -/
 structure TupleHeadLayout where
   «end» : Offset
   align : Align
   packed_align : Option Align
-  deriving Repr, BEq, DecidableEq, Ord, Inhabited, FromJson, ToJson
+  deriving Repr, BEq, DecidableEq, Ord, Inhabited
 
 namespace TupleHeadLayout
 
@@ -89,7 +82,7 @@ inductive LayoutStrategy where
   | Slice : Size → Align → LayoutStrategy
   | TraitObject : TraitName → LayoutStrategy
   | Tuple (head : TupleHeadLayout) (tail : LayoutStrategy)
-  deriving Repr, BEq, DecidableEq, Ord, Inhabited, FromJson, ToJson
+  deriving Repr, BEq, DecidableEq, Ord, Inhabited
 
 /-- Locations of `UnsafeCell` inside a potentially unsized pointee. -/
 inductive UnsafeCellStrategy where
@@ -97,7 +90,7 @@ inductive UnsafeCellStrategy where
   | Slice (element_cells : SpecList (Offset × Size))
   | TraitObject
   | Tuple (head_cells : SpecList (Offset × Size)) (tail_cells : UnsafeCellStrategy)
-  deriving Repr, BEq, DecidableEq, Ord, FromJson, ToJson
+  deriving Repr, BEq, DecidableEq, Ord
 
 /-- Information known statically about data behind a pointer. -/
 structure PointeeInfo where
@@ -106,14 +99,14 @@ structure PointeeInfo where
   unsafe_cells : UnsafeCellStrategy
   freeze : Bool
   unpin : Bool
-  deriving Repr, BEq, DecidableEq, Ord, FromJson, ToJson
+  deriving Repr, BEq, DecidableEq, Ord
 
 /-- Statically known kind of metadata carried by a pointer. -/
 inductive PointerMetaKind where
   | None
   | ElementCount
   | VTablePointer : TraitName → PointerMetaKind
-  deriving Repr, BEq, DecidableEq, Ord, Inhabited, FromJson, ToJson
+  deriving Repr, BEq, DecidableEq, Ord, Inhabited
 
 /-- Representation of all pointer types (references, boxes, raw, fn, vtable). -/
 inductive PtrType where
@@ -122,7 +115,7 @@ inductive PtrType where
   | Raw (meta_kind : PointerMetaKind)
   | FnPtr
   | VTablePtr : TraitName → PtrType
-  deriving Repr, BEq, DecidableEq, Ord, FromJson, ToJson
+  deriving Repr, BEq, DecidableEq, Ord
 
 namespace LayoutStrategy
 
@@ -166,13 +159,13 @@ end PtrType
 structure ProvenanceFrag (Prov : Type) where
   provenance : Prov
   position : Int
-  deriving Repr, BEq, DecidableEq, Ord, FromJson, ToJson
+  deriving Repr, BEq, DecidableEq, Ord
 
 /-- Untyped unit of MiniRust memory (`spec/mem/interface.md`). -/
 inductive AbstractByte (Prov : Type) where
   | Uninit
   | Init : UInt8 → Option (ProvenanceFrag Prov) → AbstractByte Prov
-  deriving Repr, BEq, DecidableEq, Ord, FromJson, ToJson
+  deriving Repr, BEq, DecidableEq, Ord
 
 namespace AbstractByte
 
@@ -193,6 +186,6 @@ inductive AllocationKind where
   | Global
   | Function
   | VTable
-  deriving Repr, BEq, DecidableEq, Ord, Hashable, Inhabited, FromJson, ToJson
+  deriving Repr, BEq, DecidableEq, Ord, Hashable, Inhabited
 
 end MiniRust

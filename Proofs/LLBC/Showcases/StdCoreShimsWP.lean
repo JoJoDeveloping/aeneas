@@ -430,10 +430,7 @@ def ptrMetaValid (T : Type) [Target T] (mk : PointerMetaKind) (ptrMeta : Option 
   match mk with | .None => ptrMeta = none | .ElementCount => ∃ c, ptrMeta = some (.ElementCount c) ∧ (IntType.usizeTy T).canRepresent c = true | _ => False
 
 private theorem rawPtrTy_elem_layout (T : Type) [Target T] :
-    (Ty.Ptr (.Raw .ElementCount)).layout T = .ret (.Sized ((Target.ptrSize T).mulNat 2) (Target.ptrAlign T)) := by
-  have hmul2 : (Target.ptrSize T).mulM 2 = .ret ((Target.ptrSize T).mulNat 2) := by
-    unfold Size.mulM Size.fromBytes; have hnn : ¬ ((Target.ptrSize T).bytes * 2 < 0) := Int.not_lt.mpr (Int.mul_nonneg (Int.natCast_nonneg _) (by omega)); simp only [hnn, ↓reduceIte, Option.unwrapM, Pure.pure]; congr 1
-  unfold Ty.layout; rw [ite_eq_right (by intro h; cases h)]; change Specr.ITree.bind ((Target.ptrSize T).mulM 2) _ = _; rw [hmul2]; rfl
+    (Ty.Ptr (.Raw .ElementCount)).layout T = .ret (.Sized ((Target.ptrSize T).mulNat 2) (Target.ptrAlign T)) := rfl
 
 private theorem val_valid_rawPtr_of_bounds {T : Type} [Target T] {hlc : HasLC} {GF : BundledGFunctors} [InvGS_gen hlc GF] [BasicMemGS T GF]
     (env : GlobalEnv (BasicMem T)) (mk : PointerMetaKind) (thin_ptr : ThinPointer (BasicProvenance Unit)) (ptrMeta : Option (PointerMeta (BasicProvenance Unit))) (hmk : mk = .None ∨ mk = .ElementCount) (hmeta : ptrMetaValid T mk ptrMeta) (haddr : SpecInt.inBounds thin_ptr.addr .Unsigned (Target.ptrSize T) = true) :
@@ -457,7 +454,7 @@ private theorem rawPtr_encode_decode_exists (T : Type) [Target T] (hwide : Targe
       (Ty.Ptr (.Raw mk)).layout T = .ret (.Sized sz (Target.ptrAlign T)) := by
   rcases hmk with rfl | rfl
   · subst hmeta; obtain ⟨bs_u8, _, henc_raw, _⟩ := encodePtr_eq_ret T thin_ptr haddr; let bs : SpecList (AbstractByte (Memory.Provenance (BasicMem T))) := SpecList.mapWithIdx bs_u8 fun i b => AbstractByte.Init b (thin_ptr.provenance.map fun p => ⟨p, i⟩)
-    have hlay : (Ty.Ptr (.Raw .None)).layout T = .ret (.Sized (Target.ptrSize T) (Target.ptrAlign T)) := by simp [Ty.layout]; rfl
+    have hlay : (Ty.Ptr (.Raw .None)).layout T = .ret (.Sized (Target.ptrSize T) (Target.ptrAlign T)) := rfl
     have henc1 : (Ty.Ptr (.Raw .None)).encode T (.Ptr (thin_ptr.widen none)) = .ret bs := by
       unfold Ty.encode; have hwp : (PtrType.Raw .None).asWidePair T = .ret none := rfl; simp only [hwp, ThinPointer.widen, Option.isNone_none, assertM, ↓reduceIte, pure_bind]; exact henc_raw
     have hdec_ptr : OptionT.run (@decodePtr T _ (BasicProvenance Unit) instBEqProd bs) = .ret (some thin_ptr) :=
@@ -493,7 +490,7 @@ theorem live_wp_assign_transmute_nonNull_to_raw_uninit
   iapply (iwp_evalValue_unOp_cast_transmute_noSafePtrs (threadWP env TermPost) NoErrPost tid { stack := callers ++ [fr], state := .Enabled, unwind_payloads := up } env (.Ptr (.Raw mk)) (.Load (.Local src)) hno_dst _ P0)
   · iintro ⟨Hdst, Hsrc, Hk⟩; ihave Hld := iwp_evalValue_load_local_noSafePtrs_live (threadWP env TermPost) NoErrPost tid { stack := callers ++ [fr], state := .Enabled, unwind_payloads := up } env fr src (nonNullTy mk) src_ptr dq_src pVal (Thread.curFrame_append_singleton callers fr .Enabled up) hfsrc hsrc hwf_src hno_src $$ Hsrc; iapply IrisITree.wpi_wand $$ Hld; iintro %res2 ⟨%hres2, Hsrc'⟩; subst hres2; dsimp only; obtain ⟨sz, bs, henc, hdec, hlay⟩ := rawPtr_encode_decode_exists T hwide env.prog mk thin_ptr ptrMeta hwf_dst hmk hmeta haddr
     have henc' : (nonNullTy mk).encode T pVal = .ret bs := by unfold nonNullTy Ty.encode; exact henc
-    have hlay' : (nonNullTy mk).layout T = .ret (.Sized sz (Target.ptrAlign T)) := by unfold nonNullTy Ty.layout; exact hlay
+    have hlay' : (nonNullTy mk).layout T = .ret (.Sized sz (Target.ptrAlign T)) := by unfold nonNullTy Ty.layout Ty.layout?; exact hlay
     iexists (Target.ptrAlign T), (Target.ptrAlign T), sz, bs, pVal; isplitr; { ipureintro; exact ⟨hlay', hlay, henc', ty_decode_basicProv_to_mem _ _ _ hdec⟩ }; isplitr; { iapply (val_valid_rawPtr_of_bounds env mk thin_ptr ptrMeta hmk hmeta haddr) }; iintro _; isplitr; { ipureintro; exact ⟨rfl, hwide, hwf_dst⟩ }; isplitl [Hdst]; { iexact Hdst }; isplitr; { iapply (val_valid_rawPtr_of_bounds env mk thin_ptr ptrMeta hmk hmeta haddr) }; iintro Hdst'; iexists callers, fr; isplitr; { ipureintro; exact ⟨rfl, rfl⟩ }; iapply Hk $$ Hdst' Hsrc'
   · dsimp only [P0]; iframe Hdst Hsrc Hk
 
@@ -1611,7 +1608,7 @@ private theorem live_wp_assign_transmute_boxRaw_to_box_uninit
     unfold Ty.encode; dsimp only; rw [hhd0]; dsimp only; rw [show (assertM (none : Option Ty).isNone "encode of Type::Tuple with unsized field") = .ret () by rfl]; rw [show (assertM (SpecList.len [Value.Ptr ptr, allocVal] == SpecList.len [(Size.ZERO, nonNullTy .None), (off1, allocTy)]) "encode of Type::Tuple: values/fields length mismatch") = .ret () by rfl]; simp only [Ty.encodeTupleFields, Size.bytesNat, henc_nn, henc_al, Bind.bind, Specr.ITree.bind, hwb0, hwb1, Pure.pure]; rfl
   have hwp_box : (PtrType.Box pointee).asWidePair T = .ret none := by simp [PtrType.asWidePair, PtrType.metaKind, hmk]; rfl
   have hdec_box : OptionT.run (@Ty.decode T _ (BasicProvenance Unit) instBEqProd (.Ptr (.Box pointee)) bs) = .ret (some (.Ptr ptr)) := by unfold Ty.decode; rw [OptionT.run_bind, hwp_box]; unfold Ty.decode at hdec_raw; rw [OptionT.run_bind, show (PtrType.Raw .None).asWidePair T = .ret none from rfl] at hdec_raw; exact hdec_raw
-  have hlay_box : (Ty.Ptr (.Box pointee)).layout T = .ret (.Sized sz0 (Target.ptrAlign T)) := by simp only [Ty.layout, PtrType.metaKind, hmk] at hlay0 ⊢; exact hlay0
+  have hlay_box : (Ty.Ptr (.Box pointee)).layout T = .ret (.Sized sz0 (Target.ptrAlign T)) := by simp only [Ty.layout, Ty.layout?, PtrType.metaKind, hmk] at hlay0 ⊢; exact hlay0
   iexists al, (Target.ptrAlign T), sz0, bs, (.Ptr ptr), D; isplitr; { ipureintro; exact ⟨Ty.layout_eq_ret_of_layout? T _ _ hlay_br, hlay_box, henc_br, ty_decode_basicProv_to_mem _ _ _ hdec_box, hd_box⟩ }; isplitr; { iunfold val_valid; iexact Hpv_box }; isplitl [HD]; { iexact HD }; iintro ⟨#Hv_out, HD⟩; isplitr; { ipureintro; exact ⟨rfl, hwide, hwf_dst⟩ }; isplitl [Hdst]; { iexact Hdst }; isplitr; { iexact Hv_out }; iintro Hdst'; iexists callers, fr; isplitr; { ipureintro; exact ⟨rfl, rfl⟩ }; iapply Hk $$ Hdst' Hsrc' HD
 
 private theorem live_wp_assign_deref_handle_load_uninit_live
@@ -2104,7 +2101,7 @@ private theorem live_wp_assign_transmute_box_to_raw_uninit
     obtain ⟨sz0, bs, henc_raw, hdec_raw, hlay0⟩ := rawPtr_encode_decode_exists T hwide env.prog .None ptr.thin_pointer ptr.metadata hwf_dst (Or.inl rfl) hmeta haddr
     have hptr_eq : ptr.thin_pointer.widen ptr.metadata = ptr := by cases ptr; rfl
     rw [hptr_eq] at henc_raw hdec_raw
-    have hlay_box : (Ty.Ptr (.Box pointee)).layout T = .ret (.Sized sz0 (Target.ptrAlign T)) := by simp only [Ty.layout, PtrType.metaKind, hmk] at hlay0 ⊢; exact hlay0
+    have hlay_box : (Ty.Ptr (.Box pointee)).layout T = .ret (.Sized sz0 (Target.ptrAlign T)) := by simp only [Ty.layout, Ty.layout?, PtrType.metaKind, hmk] at hlay0 ⊢; exact hlay0
     have hwp_box : (PtrType.Box pointee).asWidePair T = .ret none := by simp [PtrType.asWidePair, PtrType.metaKind, hmk]; rfl
     have henc_box : (Ty.Ptr (.Box pointee)).encode T (.Ptr ptr) = .ret bs := by unfold Ty.encode; dsimp only; rw [hwp_box]; unfold Ty.encode at henc_raw; rw [show (PtrType.Raw .None).asWidePair T = .ret none from rfl] at henc_raw; exact henc_raw
     iexists (Target.ptrAlign T), (Target.ptrAlign T), sz0, bs, (.Ptr ptr); isplitr; { ipureintro; exact ⟨hlay_box, hlay0, henc_box, ty_decode_basicProv_to_mem _ _ _ hdec_raw⟩ }; isplitr; { rw [← hptr_eq]; iapply (val_valid_rawPtr_of_bounds env .None ptr.thin_pointer ptr.metadata (Or.inl rfl) hmeta haddr) }; iintro _; isplitr; { ipureintro; exact ⟨rfl, hwide, hwf_dst⟩ }

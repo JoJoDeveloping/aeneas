@@ -1393,7 +1393,6 @@ def sliceResolvedTy (T : Type) [Target T] (rElem : ResolvedTy) (sz : Size) (al :
     unpin := rElem.pointee.unpin
   }
   isPointeeOnly := rElem.isPointeeOnly
-  poTree := PointeeOnlyTree.mkArray rElem.poTree
   nominalKey := .slice rElem.nominalKey
   rawUnpin? := rElem.rawUnpin?
   rawUnsafeUnpin? := rElem.rawUnsafeUnpin?

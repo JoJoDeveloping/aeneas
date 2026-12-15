@@ -19,7 +19,13 @@ namespace Aeneas.IrisWP
 
 open _root_.Iris _root_.Iris.Std _root_.Iris.Algebra _root_.Iris.BI _root_.Iris.ProofMode
 open _root_.IrisITree
-open _root_.Specr _root_.MiniRust _root_.MiniRust.Poly _root_.MiniRust.Iris _root_.MiniRust.LLBC
+open _root_.Specr _root_.MiniRust _root_.MiniRust.Poly _root_.MiniRust.Iris
+open _root_.MiniRust.LLBC (TypeDeclId FunDeclId GlobalDeclId TraitDeclId TraitImplId VariantId
+  FieldId LocalId BbId TypeVarId ConstVarId TraitClauseId AssocTypeId AssocConstId MethodId IntTy
+  UIntTy IntegerTy IntegerValue ScalarTy TargetInfo RefKind BuiltinTy DbVar OverflowMode BinOp
+  BorrowKind BuiltinFunId NullOp DropKind ItemMeta MarkerTraits GlobalReloc RawDiscriminator
+  RawReprOptions RuntimeChecks TypePattern FnPtr)
+open _root_.MiniRust.LLBC.Reg (Crate FunDecl)
 open _root_.LLBC _root_.LLBC.Poly _root_.LLBC.IrisExt _root_.LLBC.Showcases
 open _root_.Aeneas.HiRel _root_.Aeneas.Stdlib _root_.Aeneas.Sym _root_.Aeneas.ITree
 
@@ -463,18 +469,20 @@ private theorem ovs_entryZero_of_borrowMut_noLB (env : HiTypeEnv T GF Eff pc)
         | .sub F_in => iprop(∃ (τ_v : SymTy) (v_llbc : LLBCVal),
             OwnValLoanFrac env L Γ Γ_symB S γt F_in v τ_v v_llbc)
         | _ => iprop(⌜False⌝) := by
-      cases v <;> try rfl
-      exact absurd rfl (hne _)
+      cases v
+      case ignored t => exact absurd rfl (hne t)
+      all_goals cases f <;> rfl
     rw [hmatch]
     cases f with
-    | none | shr _ => iintro %hf; cases hf
+    | none | parked | shr _ => iintro %hf; cases hf
     | sub F_in =>
       iintro _
       ipureintro; intro ℓ_phys
       have hval : absEntryFracVal S.ownsSnapFn L ℓ_phys (.borrowMut ℓ v) (.sub F_in) =
           valShrFracSum S.ownsSnapFn L F_in ℓ_phys v := by
-        cases v <;> try rfl
-        exact absurd rfl (hne _)
+        cases v
+        case ignored t => exact absurd rfl (hne t)
+        all_goals rfl
       rw [hval, valShrFracSum_zero_of_noLB S.ownsSnapFn L ℓ_phys F_in v hplain]
 
 /-- Explicit-fraction harvested shared/projected resources cancelled during `MergeAbs`. -/
@@ -578,7 +586,8 @@ theorem InterpAbsEntriesF_mergeAbs_shrCancel_step (env : HiTypeEnv T GF Eff pc)
     (S : ShrLoanPin T GF Eff pc) (γt : LLBCThreadId)
     (A₂ : RegionAbs) (ℓ : LLBC.Loan) (ty : SymTy) (pre₂ suf₂ : List AbsProjEntry)
     (fs₂ : List AbsEntryFrac) {pin : ShrLoanPinEntry T GF Eff pc} (hp : S.get? (L ℓ) = some pin)
-    (hes₂ : A₂.entries = pre₂ ++ [.borrowShr ℓ ty] ++ suf₂) :
+    (hes₂ : A₂.entries = pre₂ ++ [.borrowShr ℓ ty] ++ suf₂)
+    (hnp : ∀ f ∈ fs₂, f ≠ .parked) :
     InterpAbsEntriesF env L Γ Γ_symB S γt A₂.entries fs₂ ⊢@{IProp GF}
       ∃ (q : Qp) (fs₂' : List AbsEntryFrac),
         ⌜∀ ℓ_phys : LLBC.Loan,
@@ -590,10 +599,11 @@ theorem InterpAbsEntriesF_mergeAbs_shrCancel_step (env : HiTypeEnv T GF Eff pc)
   iintro H2
   irevert H2; rw [hes₂]; iintro H2
   icases (ovs_interpAbsEntriesF_extract_mid_split env L Γ Γ_symB S γt pre₂ (.borrowShr ℓ ty)
-    suf₂ fs₂) $$ H2 with ⟨%f, %fsp, %fss, %⟨_, _, hsum⟩, Hbor, H2'⟩
+    suf₂ fs₂) $$ H2 with ⟨%f, %fsp, %fss, %⟨hfs_eq, _, hsum⟩, Hbor, H2'⟩
   irevert Hbor; unfold InterpAbsEntryF; dsimp only; rw [hp]
   cases f with
   | none | sub _ => iintro %hf; cases hf
+  | parked => exact absurd rfl (hnp .parked (by rw [hfs_eq]; simp))
   | shr q =>
     iintro Htok
     iexists q, (fsp ++ fss)
@@ -1265,7 +1275,8 @@ private example {T : Type} [Target T] {GF : BundledGFunctors} {hlc : HasLC}
     (hfresh1 : ∀ ℓ', L ℓ' = L ℓ → v_snap.containsLoanShr ℓ' = false)
     (hfresh2 : ∀ ℓ', L ℓ' = L ℓ → v_snap.containsBorrowShrRes ℓ' = false)
     (hfresh_symB : ∀ σ e, v_snap.containsSymB σ = true → Γ_symB.get? σ = some e →
-      ∀ ℓ', L ℓ' = L ℓ → e.valSym.containsBorrowShrRes ℓ' = false) :
+      ∀ ℓ', L ℓ' = L ℓ →
+        e.valSym.containsBorrowShrRes ℓ' = false ∧ e.inner.containsBorrowShrRes ℓ' = false) :
     (L ℓ ↦addr p) ∗ OwnValPlace env L Γ Γ_symB S γt F p v_snap τ refPolyTy (.borrowShr (L ℓ₀)) ⊢@{IProp GF}
       |={⊤}=>
         let u_sh := LLBCVal.borrowShr (L ℓ₀)
@@ -1287,12 +1298,11 @@ private example {T : Type} [Target T] {GF : BundledGFunctors} {hlc : HasLC}
     (v_inner : SymVal) (ty_in : SymTy) (v_llbc : LLBCVal) (outerEs : List AbsProjEntry)
     (hcan : v_inner.canSplitPendingMut = true) (hok : splitPendingArgOK R v_inner ty_in = true)
     (hOrig : SymBOrigTyOk env.krate Γ_symB v_inner ty_in)
-    (hnoIn : ∀ σ e, v_inner.containsSymB σ = true → Γ_symB.get? σ = some e → e.innerSnap? = none)
     (hve : valToAbsEntries? (splitPendingByTy R v_inner ty_in).1 = some outerEs) :
     OwnValLoanFrac env L Γ Γ_symB S γt F v_inner ty_in v_llbc ⊢@{IProp GF}
       InterpAbsEntries env L Γ Γ_symB S γt outerEs ∗
         InterpAbsEntries env L Γ Γ_symB S γt (splitPendingByTy R v_inner ty_in).2 :=
-  OwnValSplitProj env L Γ Γ_symB S γt F R v_inner ty_in v_llbc outerEs hcan hok hOrig hnoIn hve
+  OwnValSplitProj env L Γ Γ_symB S γt F R v_inner ty_in v_llbc outerEs hcan hok hOrig hve
 
 private example {T : Type} [Target T] {GF : BundledGFunctors} {hlc : HasLC}
     [InvGS_gen hlc GF] [BasicMemGS T GF] [LLBCBaseGS GF]
@@ -1305,7 +1315,6 @@ private example {T : Type} [Target T] {GF : BundledGFunctors} {hlc : HasLC}
     (hcan : v_inner.canSplitPendingMut = true)
     (hok : splitPendingArgOKDag (targets.flatMap SplitPendingTarget.R_reg) v_inner ty_in = true)
     (hOrig : SymBOrigTyOk env.krate Γ_symB v_inner ty_in)
-    (hnoIn : ∀ σ e, v_inner.containsSymB σ = true → Γ_symB.get? σ = some e → e.innerSnap? = none)
     (hve : valToAbsEntries? (splitPendingByTyDag (targets.flatMap SplitPendingTarget.R_reg) v_inner ty_in).1 =
       some outerEs) :
     OwnValLoanFrac env L Γ Γ_symB S γt F v_inner ty_in v_llbc ⊢@{IProp GF}
@@ -1313,7 +1322,7 @@ private example {T : Type} [Target T] {GF : BundledGFunctors} {hlc : HasLC}
         [∗list] t ∈ targets,
           InterpAbsEntries env L Γ Γ_symB S γt (splitPendingByTyDag t.R_reg v_inner ty_in).2 :=
   OwnValLoanFrac_splitPendingByTyDag_multi env L Γ Γ_symB S γt F targets v_inner ty_in v_llbc
-    outerEs hdisj hcan hok hOrig hnoIn hve
+    outerEs hdisj hcan hok hOrig hve
 
 private example {T : Type} [Target T] {GF : BundledGFunctors} {hlc : HasLC}
     [InvGS_gen hlc GF] [BasicMemGS T GF] [LLBCBaseGS GF]
@@ -1338,7 +1347,7 @@ private example {T : Type} [Target T] {GF : BundledGFunctors} {hlc : HasLC}
     (hcanMove : v.canMove = true) (hmutPlain : v.mutBorrowPayloadsPlain = true)
     (hto : ToAbs krate opaqueAdts v As) :
     let hnl_false : v.hasLoans = false := by simpa [SymVal.hasNoLoans] using hnoLoans
-    let Γ_symB' := Γ_symB.insert σ ⟨v, ty, F.half, hnoSymB, hnl_false, hcanMove, none⟩
+    let Γ_symB' := Γ_symB.insert σ ⟨v, ty, F.half, hnoSymB, hnl_false, hcanMove, .none⟩
     OwnValLoanFrac env L Γ Γ_symB S γt F v ty v_llbc ⊢@{IProp GF}
       ∃ fs_new : List AbsEntryFrac,
         ⌜∀ ℓ_phys : LLBC.Loan,
@@ -1357,8 +1366,7 @@ private example {T : Type} [Target T] {GF : BundledGFunctors} {hlc : HasLC}
     (Γ : SymValTypedEnv T GF Eff pc) (Γ_symB : SymBValEnv) (S : ShrLoanPin T GF Eff pc)
     (γt : LLBCThreadId) (F : BorShrFracMap) {krate : Crate} {opaqueAdts : List TypeDeclId}
     {v : SymVal} {As : List RegionAbs} (hto : ToAbs krate opaqueAdts v As)
-    (τ : SymTy) (v_llbc : LLBCVal) (hOrig : SymBOrigTyOk env.krate Γ_symB v τ)
-    (hnoIn : ∀ σ e, v.containsSymB σ = true → Γ_symB.get? σ = some e → e.innerSnap? = none) :
+    (τ : SymTy) (v_llbc : LLBCVal) (hOrig : SymBOrigTyOk env.krate Γ_symB v τ) :
     OwnValLoanFrac env L Γ Γ_symB S γt F v τ v_llbc ⊢@{IProp GF}
       ∃ fs : List AbsEntryFrac,
         ⌜∀ ℓ_phys : LLBC.Loan,
@@ -1366,7 +1374,7 @@ private example {T : Type} [Target T] {GF : BundledGFunctors} {hlc : HasLC}
             valShrFracSum S.ownsSnapFn L F ℓ_phys v⌝ ∗
         InterpAbsEntriesF env L Γ Γ_symB S γt (As.flatMap RegionAbs.entries) fs ∗
         symValErasedComplBag env.krate L S γt Γ_symB v :=
-  OwnValLoanFrac_toAbsF env L Γ Γ_symB S γt F hto τ v_llbc hOrig hnoIn
+  OwnValLoanFrac_toAbsF env L Γ Γ_symB S γt F hto τ v_llbc hOrig
 
 private example {T : Type} [Target T] {GF : BundledGFunctors} {hlc : HasLC}
     [InvGS_gen hlc GF] [BasicMemGS T GF] [LLBCBaseGS GF]
@@ -1400,7 +1408,6 @@ private example {T : Type} [Target T] {GF : BundledGFunctors} {hlc : HasLC}
     (hcan : v_inner.canSplitPendingMut = true)
     (hok : splitPendingArgOKDag (targets.flatMap SplitPendingTarget.R_reg) v_inner ty_in = true)
     (hOrig : SymBOrigTyOk env.krate Γ_symB v_inner ty_in)
-    (hnoIn : ∀ σ e, v_inner.containsSymB σ = true → Γ_symB.get? σ = some e → e.innerSnap? = none)
     (hve : valToAbsEntries? (splitPendingByTyDag (targets.flatMap SplitPendingTarget.R_reg) v_inner ty_in).1 =
       some outerEs) :
     OwnValLoanFrac env L Γ Γ_symB S γt F v_inner ty_in v_llbc ⊢@{IProp GF}
@@ -1416,7 +1423,7 @@ private example {T : Type} [Target T] {GF : BundledGFunctors} {hlc : HasLC}
           InterpAbsEntriesF env L Γ Γ_symB S γt (splitPendingByTyDag p.1.R_reg v_inner ty_in).2 p.2) ∗
         symValErasedComplBag env.krate L S γt Γ_symB v_inner :=
   OwnValLoanFrac_splitPendingByTyDag_multiF env L Γ Γ_symB S γt F targets v_inner ty_in v_llbc
-    outerEs hdisj hR_ne hcan hok hOrig hnoIn hve
+    outerEs hdisj hR_ne hcan hok hOrig hve
 
 private example {T : Type} [Target T] {GF : BundledGFunctors} {hlc : HasLC}
     [InvGS_gen hlc GF] [BasicMemGS T GF] [LLBCBaseGS GF]

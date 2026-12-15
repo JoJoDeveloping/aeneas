@@ -85,39 +85,12 @@ section SpinMutexGuardBridges
 variable {T : Type} [Target T] {GF : BundledGFunctors} {hlc : HasLC} [InvGS_gen hlc GF] [BasicMemGS T GF]
   [LLBCBaseGS GF] {Eff₀ : _root_.ITree.Effect.{0}} {pc : ProgCtx T} {H_T : HiTyRel T GF Eff₀ pc}
 
-omit [InvGS_gen hlc GF] [LLBCBaseGS GF] in
-private theorem sm_live_place_pts_of_place_pts_zst (env : GlobalEnv (BasicMem T)) (p : MrPlace) (dq : DFrac)
-    (mv : MrValue) (ty : Ty) (sz : Size) (al : Align) (hlay : ty.layout? T = some (.Sized sz al)) (hz : sz.bytesNat = 0) :
-    place_pts T env p dq mv ty ⊢@{IProp GF} live_place_pts T env p dq mv ty := by
-  iintro Hpts
-  icases place_pts_decode T env p dq mv ty $$ Hpts with ⟨%bs, %hdec, Hraw, #Hv⟩
-  unfold live_place_pts; iexists bs; isplitr; { ipureintro; exact hdec }
-  isplitl [Hraw]
-  · iunfold place_pts_raw at Hraw; unfold live_place_pts_raw
-    icases Hraw with ⟨%id, %kind, %ba, %asz, %aal, %off, %sz', %al', %hp, #Hi, Hsl⟩
-    have hsz' : sz = sz' := by have h := hp.2.2.2.1; rw [hlay] at h; cases h; rfl
-    have hlen0 : bs.length = 0 := hp.2.2.2.2.2.2.trans (hsz' ▸ hz)
-    have hbs : bs = [] := List.length_eq_zero_iff.mp hlen0
-    subst hbs
-    iexists id, kind, ba, asz, aal, off, sz', al'; isplitr; { ipureintro; exact hp }
-    isplitr; { iexact Hi }; iapply (live_slice_pts_nil id off dq).mpr; itrivial
-  · iexact Hv
-
-omit [InvGS_gen hlc GF] [LLBCBaseGS GF] in
-private theorem sm_place_pts_of_live_place_pts (env : GlobalEnv (BasicMem T)) (p : MrPlace) (dq : DFrac)
-    (mv : MrValue) (ty : Ty) :
-    live_place_pts T env p dq mv ty ⊢@{IProp GF} place_pts T env p dq mv ty := by
-  iintro Hpts
-  icases live_place_pts_decode env p dq mv ty $$ Hpts with ⟨%bs, %hdec, Hraw, #Hv⟩
-  unfold place_pts; iexists bs; isplitr; { ipureintro; exact hdec }
-  isplitl [Hraw]; { iapply live_place_pts_raw_to_place_pts_raw; iexact Hraw }; iexact Hv
-
-/-- Open `spinMutexGuardRel` into `H_T.ownHiPlace γt (placeOffset p_mtx cfg.off_dt) x v_dt` whenever `q = 1 ∨ cfg.dtSz.bytesNat = 0`,
-    returning a 0-step restoring wand accepting updated `(x', v_dt')` and `Inv x'`. -/
-theorem spinMutexGuardRel_acc_hiOwnPlace (cfg : SpinMutexLayoutCfg T pc H_T) (dtBr : SpinMutexDtPlaceBridge cfg)
+/-- Open `spinMutexGuardRel` into `H_T.ownHiPlace γt (placeOffset p_mtx cfg.off_dt) x v_dt` at arbitrary `q : Qp`
+    (via full `live_place_pts (.own 1)` checked out from `pcellLiveInv`), returning a 0-step restoring wand accepting
+    updated `(x', v_dt')` and `Inv x'`. -/
+theorem spinMutexGuardRel_acc_hiOwnPlace (cfg : SpinMutexLayoutCfg T pc H_T) (_dtBr : SpinMutexDtPlaceBridge cfg)
     (Inv : H_T.HiTy → IProp GF) (γt_canon γt : LLBCThreadId) (q : Qp) (a : SpinMutexId) (u : LLBCVal) (p_mtx : MrPlace)
-    (x : H_T.HiTy) (mv_g : MrValue) (hfit_dt : cfg.off_dt.raw + cfg.dtSz.raw ≤ cfg.head.headSizeAndAlign.1.raw)
-    (hq_or_zst : q = 1 ∨ cfg.dtSz.bytesNat = 0) :
+    (x : H_T.HiTy) (mv_g : MrValue) (hfit_dt : cfg.off_dt.raw + cfg.dtSz.raw ≤ cfg.head.headSizeAndAlign.1.raw) :
     spinMutexGuardRel cfg Inv γt_canon γt q a u p_mtx x mv_g ⊢@{IProp GF}
       |={⊤}=> ∃ (v_dt : LLBCVal),
         ⌜mv_g = .Tuple [.Ptr p_mtx.ptr] ∧ p_mtx.aligned = true ∧ p_mtx.ptr.metadata = none⌝ ∗
@@ -130,69 +103,25 @@ theorem spinMutexGuardRel_acc_hiOwnPlace (cfg : SpinMutexLayoutCfg T pc H_T) (dt
   have hsized : H_T.semInterp.resolvedTy.pointee.layout.isSized = true := by
     have hl := H_T.semInterp.tyWf.layout_eq; rw [cfg.hT_lay] at hl; have h2 := Option.some.inj hl; rw [← h2]; rfl
   unfold spinMutexGuardRel
-  iintro ⟨%γ_sh_lk, %γ_sh_dt, %γ_co, %bs_dt_orig, %inner_mv, %id_m, %off_m, %id_dt, %off_dt, %kind_dt, %ba_dt, %asz_dt, %aal_dt,
-    %hpure, #Hinb, #Hm_m, Hlk_sh, Hgaps, Hdt_wrap_m, #Hm_dt, #Hi_dt, Hal_dt, #Hinv_dt, Hco_dt, Hpts_dt, Hx, HInv, #Hinv, Hco_tok⟩
+  iintro ⟨%γ_sh_lk, %γ_sh_dt, %γ_co, %bs_dt_orig, %inner_mv, %id_m, %off_m, %id_dt, %off_dt,
+    %hpure, #Hinb, #Hm_m, Hlk_sh, Hgaps, Hdt_wrap_m, #Hm_dt, #Hinv_dt, Hco_dt, Hpts_dt, Hx, HInv, #Hinv, Hco_tok⟩
   ihave #Hinb_dt := (live_place_inbounds_offset p_mtx cfg.head.headSizeAndAlign.1 cfg.off_dt cfg.dtSz hfit_dt) $$ Hinb
-  ihave Hpts_in := (dtBr.dt_place_pts_iff p_dt (.own 1) inner_mv).mp $$ Hpts_dt
-  by_cases hz : cfg.dtSz.bytesNat = 0
-  · ihave Hlive := sm_live_place_pts_of_place_pts_zst pc.env p_dt (.own 1) inner_mv H_T.semInterp.resolvedTy.ty cfg.dtSz cfg.dtAl cfg.hT_lay hz $$ Hpts_in
-    imod (H_T.hi_store_val_hiPlace γt p_dt x inner_mv ⊤ hsized CoPset.subseteq_top) $$ [Hlive Hx] with ⟨%v_dt, Hhi⟩; · iframe Hlive Hx
-    imodintro; iexists v_dt; isplitr; { ipureintro; exact ⟨hpure.1, hpure.2.2.1, hpure.2.2.2.1⟩ }
-    isplitl [Hhi]; { iexact Hhi }; isplitr; { iexact Hinb_dt }; isplitl [HInv]; { iexact HInv }
-    iintro %x' %v_dt' Hhi' HInv'
-    icases H_T.hi_load_val_hiPlace γt p_dt x' v_dt' hsized $$ Hhi' with ⟨%inner_mv', Hlive', _, Hx'⟩
-    ihave Hpts_in' := sm_place_pts_of_live_place_pts pc.env p_dt (.own 1) inner_mv' H_T.semInterp.resolvedTy.ty $$ Hlive'
-    ihave Hpts_wrap' := (dtBr.dt_place_pts_iff p_dt (.own 1) inner_mv').mpr $$ Hpts_in'
-    imodintro; iexists γ_sh_lk, γ_sh_dt, γ_co, bs_dt_orig, inner_mv', id_m, off_m, id_dt, off_dt, kind_dt, ba_dt, asz_dt, aal_dt
-    isplitr; { ipureintro; exact hpure }; iframe Hinb Hm_m Hlk_sh Hgaps Hdt_wrap_m Hm_dt Hi_dt Hal_dt Hinv_dt Hco_dt Hpts_wrap' Hx' HInv' Hinv Hco_tok
-  · have hq1 : q = 1 := by rcases hq_or_zst with rfl | hz'; rfl; exact absurd hz' hz
-    subst hq1
-    have hpos_dt : cfg.dtSz.bytesNat > 0 := Nat.pos_of_ne_zero hz
-    have hasz_dt : asz_dt.bytesNat > 0 := hpure.2.2.2.2.2 hpos_dt
-    irevert Hal_dt; rw [dite_eq_left_of_eq_true (eq_true hasz_dt)]; iintro Hal_dt
-    have hlive_mk : place_pts T pc.env p_dt (.own 1) inner_mv H_T.semInterp.resolvedTy.ty ∗
-        alloc_info (T := T) id_dt kind_dt ba_dt asz_dt aal_dt ∗
-        alloc_alive_nat T id_dt kind_dt asz_dt (.own 1) (qp_nat_inv asz_dt.bytesNat hasz_dt) cfg.dtSz.bytesNat ⊢@{IProp GF}
-        live_place_pts T pc.env p_dt (.own 1) inner_mv H_T.semInterp.resolvedTy.ty := by
-      iintro ⟨Hp_p, #Hi_in, Hal_p⟩
-      icases place_pts_decode T pc.env p_dt (.own 1) inner_mv H_T.semInterp.resolvedTy.ty $$ Hp_p with ⟨%bs, %hdec, Hraw, #Hv⟩
-      irevert Hal_p
-      rw [(alloc_alive_nat_pos id_dt kind_dt asz_dt (.own 1) (qp_nat_inv asz_dt.bytesNat hasz_dt) cfg.dtSz.bytesNat hpos_dt).to_eq]
-      rw [← qp_nat_inv_default_pos asz_dt.bytesNat hasz_dt]
-      iintro Hal_p
-      unfold live_place_pts; iexists bs; isplitr; { ipureintro; exact hdec }; isplitl [Hi_in Hraw Hal_p]; {
-        iapply (live_place_pts_raw_to_raw_and_alive pc.env p_dt (.own 1) bs H_T.semInterp.resolvedTy.ty cfg.dtSz cfg.dtAl cfg.hT_lay hpos_dt).mpr
-        iexists id_dt, kind_dt, ba_dt, asz_dt, aal_dt; isplitr; { ipureintro; exact ⟨hpure.2.2.2.2.1, hasz_dt⟩ }; isplitr; { iexact Hi_in }; isplitl [Hraw]; { iexact Hraw }; iexact Hal_p
-      }; iexact Hv
-    ihave Hlive := hlive_mk $$ [Hpts_in Hal_dt]; · isplitl [Hpts_in]; { iexact Hpts_in }; isplitr; { iexact Hi_dt }; iexact Hal_dt
-    imod (H_T.hi_store_val_hiPlace γt p_dt x inner_mv ⊤ hsized CoPset.subseteq_top) $$ [Hlive Hx] with ⟨%v_dt, Hhi⟩; · iframe Hlive Hx
-    imodintro; iexists v_dt; isplitr; { ipureintro; exact ⟨hpure.1, hpure.2.2.1, hpure.2.2.2.1⟩ }
-    isplitl [Hhi]; { iexact Hhi }; isplitr; { iexact Hinb_dt }; isplitl [HInv]; { iexact HInv }
-    iintro %x' %v_dt' Hhi' HInv'
-    icases H_T.hi_load_val_hiPlace γt p_dt x' v_dt' hsized $$ Hhi' with ⟨%inner_mv', Hlive', #Hv', Hx'⟩
-    icases live_place_pts_decode pc.env p_dt (.own 1) inner_mv' H_T.semInterp.resolvedTy.ty $$ Hlive' with ⟨%bs', %hdec', Hraw_live', _⟩
-    icases (live_place_pts_raw_to_raw_and_alive pc.env p_dt (.own 1) bs' H_T.semInterp.resolvedTy.ty cfg.dtSz cfg.dtAl cfg.hT_lay hpos_dt).mp $$ Hraw_live' with
-      ⟨%id2, %k2, %ba2, %asz2, %aal2, %hpa2, #Hi2, Hraw', Hal'⟩
-    have hid2 : id_dt = id2 := by have h := hpure.2.2.2.2.1; rw [hpa2.1] at h; cases h; rfl
-    subst hid2; ihave %heq := alloc_info_agree (T := T) id_dt kind_dt k2 ba_dt ba2 asz_dt asz2 aal_dt aal2 $$ Hi_dt Hi2
-    obtain ⟨rfl, rfl, rfl, rfl⟩ := heq
-    irevert Hal'
-    rw [qp_nat_inv_default_pos asz_dt.bytesNat hasz_dt, ← (alloc_alive_nat_pos id_dt kind_dt asz_dt (.own 1) (qp_nat_inv asz_dt.bytesNat hasz_dt) cfg.dtSz.bytesNat hpos_dt).to_eq]
-    iintro Hal'
-    ihave Hpts_in' : place_pts T pc.env p_dt (.own 1) inner_mv' H_T.semInterp.resolvedTy.ty $$ [Hraw']
-    · unfold place_pts; iexists bs'; isplitr; { ipureintro; exact hdec' }; isplitl [Hraw']; { iexact Hraw' }; iexact Hv'
-    ihave Hpts_wrap' := (dtBr.dt_place_pts_iff p_dt (.own 1) inner_mv').mpr $$ Hpts_in'
-    imodintro; iexists γ_sh_lk, γ_sh_dt, γ_co, bs_dt_orig, inner_mv', id_m, off_m, id_dt, off_dt, kind_dt, ba_dt, asz_dt, aal_dt
-    isplitr; { ipureintro; exact hpure }; isplitr; { iexact Hinb }; isplitr; { iexact Hm_m }; isplitl [Hlk_sh]; { iexact Hlk_sh }
-    isplitl [Hgaps]; { iexact Hgaps }; isplitl [Hdt_wrap_m]; { iexact Hdt_wrap_m }; isplitr; { iexact Hm_dt }; isplitr; { iexact Hi_dt }
-    isplitl [Hal']; { rw [dite_eq_left_of_eq_true (eq_true hasz_dt)]; iexact Hal' }; iframe Hinv_dt Hco_dt Hpts_wrap' Hx' HInv' Hinv Hco_tok
+  ihave Hlive := (cfg.hdt_live_pts_iff p_dt (.own 1) inner_mv).mp $$ Hpts_dt
+  imod (H_T.hi_store_val_hiPlace γt p_dt x inner_mv ⊤ hsized CoPset.subseteq_top) $$ [Hlive Hx] with ⟨%v_dt, Hhi⟩; · iframe Hlive Hx
+  imodintro; iexists v_dt; isplitr; { ipureintro; exact ⟨hpure.1, hpure.2.2.1, hpure.2.2.2⟩ }
+  isplitl [Hhi]; { iexact Hhi }; isplitr; { iexact Hinb_dt }; isplitl [HInv]; { iexact HInv }
+  iintro %x' %v_dt' Hhi' HInv'
+  icases H_T.hi_load_val_hiPlace γt p_dt x' v_dt' hsized $$ Hhi' with ⟨%inner_mv', Hlive', _, Hx'⟩
+  ihave Hpts_wrap' := (cfg.hdt_live_pts_iff p_dt (.own 1) inner_mv').mpr $$ Hlive'
+  imodintro; iexists γ_sh_lk, γ_sh_dt, γ_co, bs_dt_orig, inner_mv', id_m, off_m, id_dt, off_dt
+  isplitr; { ipureintro; exact hpure }; iframe Hinb Hm_m Hlk_sh Hgaps Hdt_wrap_m Hm_dt Hinv_dt Hco_dt Hpts_wrap' Hx' HInv' Hinv Hco_tok
 
-/-- Open `spinMutexGuardRel` into `H_T.shrHiPlace γt 1 (placeOffset p_mtx cfg.off_dt) x w_dt u_dt` whenever
-    `q = 1 ∨ cfg.dtSz.bytesNat = 0`, with a `NaPool`-threading restore wand back into `spinMutexGuardRel ... x`. -/
+/-- Open `spinMutexGuardRel` into `H_T.shrHiPlace γt 1 (placeOffset p_mtx cfg.off_dt) x w_dt u_dt` at arbitrary `q : Qp`,
+    with a `NaPool`-threading restore wand back into `spinMutexGuardRel ... x`. -/
 theorem spinMutexGuardRel_acc_hiShrPlace (cfg : SpinMutexLayoutCfg T pc H_T) (dtBr : SpinMutexDtPlaceBridge cfg)
     (Inv : H_T.HiTy → IProp GF) (γt_canon γt : LLBCThreadId) (q : Qp) (a : SpinMutexId) (u : LLBCVal) (p_mtx : MrPlace)
     (x : H_T.HiTy) (mv_g : MrValue) {F : CoPset}
-    (hfit_dt : cfg.off_dt.raw + cfg.dtSz.raw ≤ cfg.head.headSizeAndAlign.1.raw) (hq_or_zst : q = 1 ∨ cfg.dtSz.bytesNat = 0) :
+    (hfit_dt : cfg.off_dt.raw + cfg.dtSz.raw ≤ cfg.head.headSizeAndAlign.1.raw) :
     spinMutexGuardRel cfg Inv γt_canon γt q a u p_mtx x mv_g ∗ NaPool γt F ⊢@{IProp GF}
       |={⊤}=> ∃ (w_dt : H_T.ShrWit) (u_dt : LLBCVal),
         ⌜mv_g = .Tuple [.Ptr p_mtx.ptr] ∧ p_mtx.aligned = true ∧ p_mtx.ptr.metadata = none⌝ ∗
@@ -202,7 +131,7 @@ theorem spinMutexGuardRel_acc_hiShrPlace (cfg : SpinMutexLayoutCfg T pc H_T) (dt
           H_T.shrHiPlace γt 1 (placeOffset p_mtx cfg.off_dt) x w_dt u_dt -∗ NaPool γt F_end ={⊤}=∗
           spinMutexGuardRel cfg Inv γt_canon γt q a u p_mtx x mv_g ∗ NaPool γt F_end) := by
   iintro ⟨Hgd, Hpool⟩
-  imod (spinMutexGuardRel_acc_hiOwnPlace cfg dtBr Inv γt_canon γt q a u p_mtx x mv_g hfit_dt hq_or_zst) $$ Hgd with ⟨%v_dt, %hpure, Hown, #Hinb_dt, HInv, Hclose⟩
+  imod (spinMutexGuardRel_acc_hiOwnPlace cfg dtBr Inv γt_canon γt q a u p_mtx x mv_g hfit_dt) $$ Hgd with ⟨%v_dt, %hpure, Hown, #Hinb_dt, HInv, Hclose⟩
   imod (H_T.hi_share_hiPlace γt (placeOffset p_mtx cfg.off_dt) x v_dt ⊤ F CoPset.subseteq_top) $$ [Hown Hpool] with ⟨%w_dt, %u_dt, _, Hshr, Hpool'⟩; · iframe Hown Hpool
   imodintro; iexists w_dt, u_dt; isplitr; { ipureintro; exact hpure }; isplitl [Hshr]; { iexact Hshr }; isplitr; { iexact Hinb_dt }; isplitl [Hpool']; { iexact Hpool' }
   iintro %F_end Hshr' Hpool_e
@@ -621,10 +550,10 @@ theorem spinMutexGuardRel_dt_inbounds {T : Type} [Target T] {GF : BundledGFuncto
       live_place_inbounds T (placeOffset p_mtx cfg.off_dt) cfg.dtSz ∗
       spinMutexGuardRel cfg Inv γt_canon γt q a u p_mtx x mv_g := by
   unfold spinMutexGuardRel
-  iintro ⟨%g1, %g2, %gc, %bs, %imv, %im, %om, %id, %od, %kd, %bd, %ad, %ald, %hp, #Hinb, Hrest⟩
+  iintro ⟨%g1, %g2, %gc, %bs, %imv, %im, %om, %id, %od, %hp, #Hinb, Hrest⟩
   ihave #Hinb_dt := (live_place_inbounds_offset p_mtx cfg.head.headSizeAndAlign.1 cfg.off_dt cfg.dtSz hfit_dt) $$ Hinb
   isplitr; { iexact Hinb_dt }
-  iexists g1, g2, gc, bs, imv, im, om, id, od, kd, bd, ad, ald
+  iexists g1, g2, gc, bs, imv, im, om, id, od
   isplitr; { ipureintro; exact hp }; isplitr; { iexact Hinb }; iexact Hrest
 
 theorem spinMutexGuardRel_mtx_inbounds {T : Type} [Target T] {GF : BundledGFunctors} {hlc : HasLC}
@@ -636,9 +565,9 @@ theorem spinMutexGuardRel_mtx_inbounds {T : Type} [Target T] {GF : BundledGFunct
       live_place_inbounds T p_mtx cfg.head.headSizeAndAlign.1 ∗
       spinMutexGuardRel cfg Inv γt_canon γt q a u p_mtx x mv_g := by
   unfold spinMutexGuardRel
-  iintro ⟨%g1, %g2, %gc, %bs, %imv, %im, %om, %id, %od, %kd, %bd, %ad, %ald, %hp, #Hinb, Hrest⟩
+  iintro ⟨%g1, %g2, %gc, %bs, %imv, %im, %om, %id, %od, %hp, #Hinb, Hrest⟩
   isplitr; { iexact Hinb }
-  iexists g1, g2, gc, bs, imv, im, om, id, od, kd, bd, ad, ald
+  iexists g1, g2, gc, bs, imv, im, om, id, od
   isplitr; { ipureintro; exact hp }; isplitr; { iexact Hinb }; iexact Hrest
 
 end SpinMutexGuardInboundsHelpers
@@ -820,7 +749,7 @@ theorem spinMutexGuardDeref_hi_wp_lfn_wp_of_auth (cfg : SpinMutexLayoutCfg T pc 
     {Eff : _root_.ITree.Effect.{0}} [SpinMutexE H_T.HiTy -< Eff] (MSpecs : MagicSpecs GF Eff)
     (TermPost : TerminationInfo → IProp GF) (func : Function) (Φ : H_T.HiTy → IProp GF)
     (q : Qp) (p_gd p_mtx : MrPlace) (a : SpinMutexId) (u : LLBCVal) (x : H_T.HiTy)
-    (hfit_dt : cfg.off_dt.raw + cfg.dtSz.raw ≤ cfg.head.headSizeAndAlign.1.raw) (hq_or_zst : q = 1 ∨ cfg.dtSz.bytesNat = 0) :
+    (hfit_dt : cfg.off_dt.raw + cfg.dtSz.raw ≤ cfg.head.headSizeAndAlign.1.raw) :
     lfn_wp pc TermPost func (spinMutexGuardDerefAuthSpec cfg gcfg Inv γt_canon mtxSem br gdPt q p_gd p_mtx a u x) ⊢@{IProp GF}
       lfn_wp pc TermPost func (spinMutexGuardDerefHiWpSpec cfg gcfg Inv γt_canon mtxSem br gdPt MSpecs TermPost Φ q p_gd p_mtx a u x) := by
   refine lfn_wp_spinMutex_frame_fupd pc TermPost func _ _ (fun _ => Φ x) ?_ ?_
@@ -833,7 +762,7 @@ theorem spinMutexGuardDeref_hi_wp_lfn_wp_of_auth (cfg : SpinMutexLayoutCfg T pc 
   · intro γt rv; dsimp only [spinMutexGuardDerefHiWpSpec, spinMutexGuardDerefAuthSpec, spinMutexGuardDerefGenAuthSpec, spinMutexUnsyncSpec]
     iintro ⟨⟨⟨%inner_mv, %dq_dt, %hrv, Hpts_dt, Hpi_dt, Hx, HInv, #Hinb_dt, Hback⟩, Hpu⟩, HΦ⟩
     ihave ⟨Hgd_pts, Hgd_rel⟩ := Hback $$ %x %inner_mv Hpts_dt Hpi_dt Hx HInv
-    imod (spinMutexGuardRel_acc_hiShrPlace cfg dtBr Inv γt_canon γt q a u p_mtx x (.Tuple [.Ptr p_mtx.ptr]) hfit_dt hq_or_zst) $$ [Hgd_rel Hpu] with
+    imod (spinMutexGuardRel_acc_hiShrPlace cfg dtBr Inv γt_canon γt q a u p_mtx x (.Tuple [.Ptr p_mtx.ptr]) hfit_dt) $$ [Hgd_rel Hpu] with
       ⟨%w_dt, %u_dt, _, Hshr_dt, #Hinb_dt', Hpu', Hclose⟩; · iframe Hgd_rel Hpu
     imodintro; isplitr [Hpu']
     · iexists w_dt, u_dt; isplitr; { ipureintro; exact hrv }
@@ -873,7 +802,7 @@ theorem spinMutexGuardDerefMut_hi_back_wp_lfn_wp_of_auth (cfg : SpinMutexLayoutC
     {Eff : _root_.ITree.Effect.{0}} (MSpecs : MagicSpecs GF Eff) (TermPost : TerminationInfo → IProp GF)
     (func : Function) (Φ : (H_T.HiTy × (H_T.HiTy → _root_.ITree.ITree (termE ⊕ₑ Eff) (SpinMutexGuardVal H_T.HiTy))) → IProp GF)
     (q : Qp) (p_gd p_mtx : MrPlace) (a : SpinMutexId) (u : LLBCVal) (x : H_T.HiTy)
-    (hfit_dt : cfg.off_dt.raw + cfg.dtSz.raw ≤ cfg.head.headSizeAndAlign.1.raw) (hq_or_zst : q = 1 ∨ cfg.dtSz.bytesNat = 0) :
+    (hfit_dt : cfg.off_dt.raw + cfg.dtSz.raw ≤ cfg.head.headSizeAndAlign.1.raw) :
     lfn_wp pc TermPost func (spinMutexGuardDerefMutAuthSpec cfg gcfg Inv γt_canon mtxSem br gdPt q p_gd p_mtx a u x) ⊢@{IProp GF}
       lfn_wp pc TermPost func (spinMutexGuardDerefMutHiBackWpSpec cfg gcfg Inv γt_canon mtxSem br gdPt MSpecs TermPost Φ q p_gd p_mtx a u x) := by
   refine lfn_wp_spinMutex_frame_fupd pc TermPost func _ _
@@ -885,7 +814,7 @@ theorem spinMutexGuardDerefMut_hi_back_wp_lfn_wp_of_auth (cfg : SpinMutexLayoutC
   · intro γt rv; dsimp only [spinMutexGuardDerefMutHiBackWpSpec, spinMutexGuardDerefMutAuthSpec, spinMutexGuardDerefGenAuthSpec, spinMutexUnsyncSpec]
     iintro ⟨⟨⟨%inner_mv, %dq_dt, %hrv, Hpts_dt, Hpi_dt, Hx, HInv, _, Hback⟩, Hpu⟩, HΦ⟩
     ihave ⟨Hgd_pts, Hgd_rel⟩ := Hback $$ %x %inner_mv Hpts_dt Hpi_dt Hx HInv
-    imod (spinMutexGuardRel_acc_hiOwnPlace cfg dtBr Inv γt_canon γt q a u p_mtx x (.Tuple [.Ptr p_mtx.ptr]) hfit_dt hq_or_zst) $$ Hgd_rel with
+    imod (spinMutexGuardRel_acc_hiOwnPlace cfg dtBr Inv γt_canon γt q a u p_mtx x (.Tuple [.Ptr p_mtx.ptr]) hfit_dt) $$ Hgd_rel with
       ⟨%v_dt, _, Hown_dt, #Hinb_dt, HInv', Hclose⟩
     imodintro; isplitr [Hpu]
     · iexists v_dt; isplitr; { ipureintro; exact hrv }; isplitl [HΦ]; { iexact HΦ }
@@ -1246,7 +1175,6 @@ theorem spinMutexGuardDeref_hi_wp_lfn_wp (hwide : Target.WidePtrWf T) (cfg : Spi
     (TermPost : TerminationInfo → IProp GF) (func dtGetFn : Function) (dtGetName : FnName) (gdPt dtPt outPt : PointeeInfo)
     (ret a0 t_mtx_ref t_dt_ref t_dt_ptr uc0 : LocalName) (b0 b1 : BbName) (u1 : Option BbName)
     (b1_stmts : List Statement) (retagRet : Bool) (Φ : H_T.HiTy → IProp GF) (q : Qp) (p_gd p_mtx : MrPlace) (a : SpinMutexId) (u : LLBCVal) (x : H_T.HiTy)
-    (hq_or_zst : q = 1 ∨ cfg.dtSz.bytesNat = 0)
     (hgd_pt_lay : gdPt.layout = .Sized (Target.ptrSize T) (Target.ptrAlign T)) (hgd_pt_inh : gdPt.inhabited = true)
     (hdt_pt_lay : dtPt.layout = .Sized cfg.dtSz cfg.dtAl) (hdt_pt_inh : dtPt.inhabited = true)
     (hout_pt_lay : outPt.layout = .Sized cfg.dtSz cfg.dtAl) (hout_pt_inh : outPt.inhabited = true)
@@ -1287,7 +1215,7 @@ theorem spinMutexGuardDeref_hi_wp_lfn_wp (hwide : Target.WidePtrWf T) (cfg : Spi
         (fun _ rv => iprop(⌜rv = .Ptr (placeOffset p_mtx cfg.off_dt).ptr⌝ ∗
           ptr_inbounds_alive T (placeOffset p_mtx cfg.off_dt).ptr.thin_pointer cfg.dtSz.bytes dq_dt)))) :
     ⊢@{IProp GF} lfn_wp pc TermPost func (spinMutexGuardDerefHiWpSpec cfg gcfg Inv γt_canon mtxSem br gdPt MSpecs TermPost Φ q p_gd p_mtx a u x) := by
-  iapply (spinMutexGuardDeref_hi_wp_lfn_wp_of_auth cfg gcfg dtBr Inv γt_canon mtxSem br gdPt MSpecs TermPost func Φ q p_gd p_mtx a u x hfit_dt hq_or_zst)
+  iapply (spinMutexGuardDeref_hi_wp_lfn_wp_of_auth cfg gcfg dtBr Inv γt_canon mtxSem br gdPt MSpecs TermPost func Φ q p_gd p_mtx a u x hfit_dt)
   exact spinMutexGuardDeref_auth_lfn_wp hwide cfg gcfg dtBr Inv γt_canon mtxSem br TermPost func dtGetFn dtGetName gdPt dtPt outPt
     ret a0 t_mtx_ref t_dt_ref t_dt_ptr uc0 b0 b1 u1 b1_stmts retagRet q p_gd p_mtx a u x
     hgd_pt_lay hgd_pt_inh hdt_pt_lay hdt_pt_inh hout_pt_lay hout_pt_inh hlk_pos hgd_al hgd_meta
@@ -1406,7 +1334,6 @@ theorem spinMutexGuardDerefMut_hi_back_wp_lfn_wp (hwide : Target.WidePtrWf T) (c
     (ret a0 t_mtx_ref t_dt_ref t_dt_ptr uc0 : LocalName) (b0 b1 : BbName) (u1 : Option BbName)
     (b1_stmts : List Statement) (retagRet : Bool) (Φ : (H_T.HiTy × (H_T.HiTy → _root_.ITree.ITree (termE ⊕ₑ Eff) (SpinMutexGuardVal H_T.HiTy))) → IProp GF)
     (q : Qp) (p_gd p_mtx : MrPlace) (a : SpinMutexId) (u : LLBCVal) (x : H_T.HiTy)
-    (hq_or_zst : q = 1 ∨ cfg.dtSz.bytesNat = 0)
     (hgd_pt_lay : gdPt.layout = .Sized (Target.ptrSize T) (Target.ptrAlign T)) (hgd_pt_inh : gdPt.inhabited = true)
     (hdt_pt_lay : dtPt.layout = .Sized cfg.dtSz cfg.dtAl) (hdt_pt_inh : dtPt.inhabited = true)
     (hout_pt_lay : outPt.layout = .Sized cfg.dtSz cfg.dtAl) (hout_pt_inh : outPt.inhabited = true)
@@ -1447,7 +1374,7 @@ theorem spinMutexGuardDerefMut_hi_back_wp_lfn_wp (hwide : Target.WidePtrWf T) (c
         (fun _ rv => iprop(⌜rv = .Ptr (placeOffset p_mtx cfg.off_dt).ptr⌝ ∗
           ptr_inbounds_alive T (placeOffset p_mtx cfg.off_dt).ptr.thin_pointer cfg.dtSz.bytes dq_dt)))) :
     ⊢@{IProp GF} lfn_wp pc TermPost func (spinMutexGuardDerefMutHiBackWpSpec cfg gcfg Inv γt_canon mtxSem br gdPt MSpecs TermPost Φ q p_gd p_mtx a u x) := by
-  iapply (spinMutexGuardDerefMut_hi_back_wp_lfn_wp_of_auth cfg gcfg dtBr Inv γt_canon mtxSem br gdPt MSpecs TermPost func Φ q p_gd p_mtx a u x hfit_dt hq_or_zst)
+  iapply (spinMutexGuardDerefMut_hi_back_wp_lfn_wp_of_auth cfg gcfg dtBr Inv γt_canon mtxSem br gdPt MSpecs TermPost func Φ q p_gd p_mtx a u x hfit_dt)
   exact spinMutexGuardDerefMut_auth_lfn_wp hwide cfg gcfg dtBr Inv γt_canon mtxSem br TermPost func dtGetFn dtGetName gdPt dtPt outPt
     ret a0 t_mtx_ref t_dt_ref t_dt_ptr uc0 b0 b1 u1 b1_stmts retagRet q p_gd p_mtx a u x
     hgd_pt_lay hgd_pt_inh hdt_pt_lay hdt_pt_inh hout_pt_lay hout_pt_inh hlk_pos hgd_al hgd_meta
@@ -2551,13 +2478,13 @@ private theorem spinMutexGuard_canary_deref_hi {T : Type} [Target T] {GF : Bundl
     (cfg : SpinMutexLayoutCfg T pc H_T) (gcfg : SpinMutexGuardLayoutCfg T cfg) (dtBr : SpinMutexDtPlaceBridge cfg)
     (Inv : H_T.HiTy → IProp GF) (γt_canon : LLBCThreadId) (mtxSem : SemTyInterp T GF pc) (br : SpinMutexSemBridge cfg mtxSem)
     (gdPt : PointeeInfo) (TermPost : TerminationInfo → IProp GF) (func : Function) (Φ : H_T.HiTy → IProp GF)
-    (p_gd p_mtx : MrPlace) (a : SpinMutexId) (u : LLBCVal) (x : H_T.HiTy)
+    (q : Qp) (p_gd p_mtx : MrPlace) (a : SpinMutexId) (u : LLBCVal) (x : H_T.HiTy)
     (hfit_dt : cfg.off_dt.raw + cfg.dtSz.raw ≤ cfg.head.headSizeAndAlign.1.raw) :
-    lfn_wp pc TermPost func (spinMutexGuardDerefAuthSpec cfg gcfg Inv γt_canon mtxSem br gdPt 1 p_gd p_mtx a u x) ⊢@{IProp GF}
+    lfn_wp pc TermPost func (spinMutexGuardDerefAuthSpec cfg gcfg Inv γt_canon mtxSem br gdPt q p_gd p_mtx a u x) ⊢@{IProp GF}
       lfn_wp pc TermPost func (spinMutexGuardDerefHiWpSpec cfg gcfg Inv γt_canon mtxSem br gdPt
-        (spinMutexCoupledMagicSpecs H_T.HiTy) TermPost Φ 1 p_gd p_mtx a u x) :=
+        (spinMutexCoupledMagicSpecs H_T.HiTy) TermPost Φ q p_gd p_mtx a u x) :=
   spinMutexGuardDeref_hi_wp_lfn_wp_of_auth cfg gcfg dtBr Inv γt_canon mtxSem br gdPt
-    (spinMutexCoupledMagicSpecs H_T.HiTy) TermPost func Φ 1 p_gd p_mtx a u x hfit_dt (Or.inl rfl)
+    (spinMutexCoupledMagicSpecs H_T.HiTy) TermPost func Φ q p_gd p_mtx a u x hfit_dt
 
 private theorem spinMutexGuard_canary_derefMut_hiBack {T : Type} [Target T] {GF : BundledGFunctors} {hlc : HasLC}
     [InvGS_gen hlc GF] [BasicMemGS T GF] [OutputGS GF] [ThreadStatusGS GF] [ParLockGS GF] [LLBCBaseGS GF]
@@ -2566,13 +2493,13 @@ private theorem spinMutexGuard_canary_derefMut_hiBack {T : Type} [Target T] {GF 
     (Inv : H_T.HiTy → IProp GF) (γt_canon : LLBCThreadId) (mtxSem : SemTyInterp T GF pc) (br : SpinMutexSemBridge cfg mtxSem)
     (gdPt : PointeeInfo) (TermPost : TerminationInfo → IProp GF) (func : Function)
     (Φ : (H_T.HiTy × (H_T.HiTy → _root_.ITree.ITree (termE ⊕ₑ SpinMutexE H_T.HiTy) (SpinMutexGuardVal H_T.HiTy))) → IProp GF)
-    (p_gd p_mtx : MrPlace) (a : SpinMutexId) (u : LLBCVal) (x : H_T.HiTy)
+    (q : Qp) (p_gd p_mtx : MrPlace) (a : SpinMutexId) (u : LLBCVal) (x : H_T.HiTy)
     (hfit_dt : cfg.off_dt.raw + cfg.dtSz.raw ≤ cfg.head.headSizeAndAlign.1.raw) :
-    lfn_wp pc TermPost func (spinMutexGuardDerefMutAuthSpec cfg gcfg Inv γt_canon mtxSem br gdPt 1 p_gd p_mtx a u x) ⊢@{IProp GF}
+    lfn_wp pc TermPost func (spinMutexGuardDerefMutAuthSpec cfg gcfg Inv γt_canon mtxSem br gdPt q p_gd p_mtx a u x) ⊢@{IProp GF}
       lfn_wp pc TermPost func (spinMutexGuardDerefMutHiBackWpSpec cfg gcfg Inv γt_canon mtxSem br gdPt
-        (spinMutexCoupledMagicSpecs H_T.HiTy) TermPost Φ 1 p_gd p_mtx a u x) :=
+        (spinMutexCoupledMagicSpecs H_T.HiTy) TermPost Φ q p_gd p_mtx a u x) :=
   spinMutexGuardDerefMut_hi_back_wp_lfn_wp_of_auth cfg gcfg dtBr Inv γt_canon mtxSem br gdPt
-    (spinMutexCoupledMagicSpecs H_T.HiTy) TermPost func Φ 1 p_gd p_mtx a u x hfit_dt (Or.inl rfl)
+    (spinMutexCoupledMagicSpecs H_T.HiTy) TermPost func Φ q p_gd p_mtx a u x hfit_dt
 
 private theorem spinMutexGuard_canary_dropGlue_consume {T : Type} [Target T] {GF : BundledGFunctors} {hlc : HasLC}
     [InvGS_gen hlc GF] [BasicMemGS T GF] [OutputGS GF] [ThreadStatusGS GF] [ParLockGS GF] [LLBCBaseGS GF]

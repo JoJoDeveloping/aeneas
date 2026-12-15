@@ -21,12 +21,11 @@ namespace MiniRust.LLBC
 open Specr
 open MiniRust (IntType PointerMetaKind LayoutStrategy UnsafeCellStrategy PointeeInfo
   PtrType PrimPattern Discriminator Variant TupleHeadLayout Offset)
-open MiniRust.Poly (OracleEntry LayoutOracle ReprOptions TraitRefId ResolvedTy ResolvedTraitRef
-  TraitParentWitness PolyUnpinRule DynAssocVal normDynAssocs ReprCNicheTree normNicheTrees tySizeBytes? tyLayoutInhabited
-  tyHasEnum mergeIntervals scalarRangeAtOffsetWithTree? computeReprCEnumNicheTree computeMultiNicheEnumTree
-  NominalTyKey DynTraitArgKey normDynAssocArgKeys normDynAssocValKeys
-  normDynAssocArgKeysList normDynAssocValKeysList lookupDynAssocWithArgs? normRawMarkers
-  cutoffStubPointeeInfo opaqueWitnessTy)
+open MiniRust.Poly (OracleEntry LayoutOracle ReprOptions TraitRefId
+  PolyUnpinRule tySizeBytes? tyLayoutInhabited
+  mergeIntervals FnDefKey NominalTyKey TraitArgKey normTraitArgKeys
+  DynTraitArgKey normDynAssocArgKeys lookupDynAssocWithArgs? lookupDynAssocKey?
+  cutoffStubPointeeInfo opaqueWitnessTy applyPrimPattern)
 
 def getTypeDecl? (krate : Crate) (id : TypeDeclId) : Option TypeDecl :=
   (krate.typeDecls[id]?).join
@@ -89,18 +88,71 @@ def vtablePointeeTraitId? (krate : Crate) : Ty → Option TraitDeclId
 def TypeDecl.isGlobalAlloc (td : TypeDecl) : Bool :=
   td.itemMeta.langItem == some "GlobalAlloc"
 
+def TypeDecl.isOpaque (td : TypeDecl) : Bool :=
+  match td.kind with | .Opaque => true | _ => false
+
 def TypeDecl.isStdNonZero (td : TypeDecl) : Bool :=
+  !td.isOpaque &&
   !td.itemMeta.isLocal &&
   td.itemMeta.diagnosticItem? == some "NonZero" && (
     td.itemMeta.name == "core::num::nonzero::NonZero" ||
     td.itemMeta.name == "core::num::NonZero" ||
-    td.itemMeta.name == "std::num::NonZero")
+    td.itemMeta.name == "std::num::NonZero") &&
+  td.generics.numTypes == 1 && td.generics.numConsts == 0
+
+/-- True iff `td` is real `std::thread::JoinHandle<T>` extracted opaquely (`--opaque std::thread`).
+    In real `std`, `JoinHandle<T>` wraps `JoinInner<'static, T>` (thin thread handle + `Arc<Packet>`,
+    24 bytes / align 8 on `x86_64`), which is unconditionally `Freeze`, `Unpin`, and `UnsafeUnpin`. -/
+def TypeDecl.isRealStdJoinHandle (krate : Crate) (td : TypeDecl) : Bool :=
+  isRealStdItem krate td.itemMeta &&
+  (td.itemMeta.name == "std::thread::join_handle::JoinHandle" ||
+   td.itemMeta.name == "std::thread::JoinHandle") &&
+  td.isOpaque && td.generics.numTypes == 1 && td.generics.numConsts == 0
+
+/-- Concrete `(size, align)` carrier layout for opaque `std::thread::JoinHandle<T>` from `td.layouts`. -/
+def TypeDecl.joinHandleCarrierLayout? (krate : Crate) (ti : TargetInfo) (td : TypeDecl) :
+    Option (Nat × Nat) :=
+  if !td.isRealStdJoinHandle krate then none
+  else match td.layouts.find? (fun p => p.1 == ti.triple) with
+  | some (_, lay) =>
+    match lay.size, lay.align with
+    | some sz, some al =>
+      if sz >= 2 * ti.ptrSize && al >= ti.ptrSize then some (sz, al) else none
+    | _, _ => none
+  | none => none
+
+/-- True iff generic `td` has a concrete polymorphic-invariant `RawLayout` emitted by `rustc` in
+    `td.layouts` (e.g., pointer-indirected `DropGuard<'a, T, A>` or opaque `JoinHandle<T>`). -/
+def TypeDecl.concretePolyInvariantLayout? (krate : Crate) (triple : String) (td : TypeDecl) :
+    Option RawLayout :=
+  if !(td.generics.numTypes > 0 || td.generics.numConsts > 0 || td.generics.numTraitClauses > 0) then none
+  else match td.layouts.find? (fun p => p.1 == triple) with
+  | none => none
+  | some (_, lay) =>
+    if lay.size.isSome && lay.align.isSome then
+      if td.isRealStdJoinHandle krate then
+        some lay
+      else if !td.isUnsafeWrapper && !td.itemMeta.isBuiltinTuple && !td.isPhantomData &&
+              !td.isBox && !td.isNonNull && !td.isDynMetadata then
+        match td.kind with
+        | .Struct fs =>
+          match lay.variantLayouts with
+          | [some vl] =>
+            if vl.fieldOffsets.length == fs.length && vl.fieldOffsets.all (·.isSome) then
+              some lay
+            else none
+          | _ => none
+        | _ => none
+      else none
+    else none
 
 /-- Generic `core`/`alloc`/`std` wrappers with an unconditional manual `impl Unpin` in the Rust
     standard library (which Charon omits from `translated.trait_impls` when unreferenced while
     leaving `marker_traits = None` on generic ADTs, `R30-H1`, `R35C-L1`). `UnsafeUnpin` and `Freeze` remain
-    structural on their fields (except `NonZero<T>`, whose `ZeroablePrimitive` bound restricts `T` to primitive integers). -/
+    structural on their fields (except `NonZero<T>`, whose `ZeroablePrimitive` bound restricts `T` to primitive integers).
+    Gated on `!td.isOpaque` so `.Opaque` generic stdlib types have zero special-casing and fail closed. -/
 def TypeDecl.hasUnconditionalStdUnpin (krate : Crate) (td : TypeDecl) : Bool :=
+  !td.isOpaque && (
   td.isStdNonZero ||
   (isRealCoreItem krate td.itemMeta && (
     td.itemMeta.name == "core::future::ready::Ready" ||
@@ -124,7 +176,7 @@ def TypeDecl.hasUnconditionalStdUnpin (krate : Crate) (td : TypeDecl) : Bool :=
     td.itemMeta.name == "std::rc::Rc" ||
     td.itemMeta.name == "std::rc::UniqueRc" ||
     td.itemMeta.name == "std::sync::Arc" ||
-    td.itemMeta.name == "std::sync::UniqueArc"))
+    td.itemMeta.name == "std::sync::UniqueArc")))
 
 def TypeDecl.hasNonLtParams (td : TypeDecl) : Bool :=
   td.generics.numTypes > 0 || td.generics.numConsts > 0 || td.generics.numTraitClauses > 0
@@ -208,156 +260,128 @@ def dynTraitFreezeUnpin (krate : Crate) (clauseTids : List TraitDeclId) : Bool �
   let (f, u, uu) := dynTraitMarkers krate clauseTids
   (f, u && uu)
 
-private partial def shiftRegionDepth (delta cutoff : Nat) : Region → Region
-  | .Var v =>
-    if !v.isFree && v.depth >= cutoff then .Var { v with depth := v.depth + delta }
-    else .Var v
-  | .Intersection r1 r2 =>
-    .Intersection (shiftRegionDepth delta cutoff r1) (shiftRegionDepth delta cutoff r2)
-  | r => r
-
 mutual
-  partial def substRegion (env : GenericArgs) (r : Region) (regCutoff : Nat := 0) : Region :=
-    match r with
-    | .Static => .Static
-    | .Var v =>
-      if !v.isFree && v.depth == regCutoff then
-        match env.regions[v.id]? with
-        | some resolved =>
-          if regCutoff > 0 then shiftRegionDepth regCutoff 0 resolved else resolved
-        | none => .Var v
-      else .Var v
-    | .Body id => .Body id
-    | .Lub ty => .Lub (substTy env ty regCutoff)
-    | .Llo ty => .Llo (substTy env ty regCutoff)
-    | .Intersection r1 r2 =>
-      .Intersection (substRegion env r1 regCutoff) (substRegion env r2 regCutoff)
-    | .Erased => .Erased
-
-  partial def substGenericArgs (env : GenericArgs) (g : GenericArgs) (regCutoff : Nat := 0) :
+  partial def substGenericArgs (env : GenericArgs) (g : GenericArgs) :
       GenericArgs :=
-    { types := g.types.map (substTy env · regCutoff)
-      constGenerics := g.constGenerics.map (substConst env · regCutoff)
-      traitRefs := g.traitRefs.map (substTraitRef env · regCutoff)
-      regions := g.regions.map (substRegion env · regCutoff) }
+    { types := g.types.map (substTy env)
+      constGenerics := g.constGenerics.map (substConst env)
+      traitRefs := g.traitRefs.map (substTraitRef env) }
 
-  partial def substTypeDeclRef (env : GenericArgs) (r : TypeDeclRef) (regCutoff : Nat := 0) :
+  partial def substTypeDeclRef (env : GenericArgs) (r : TypeDeclRef) :
       TypeDeclRef :=
-    { r with generics := substGenericArgs env r.generics regCutoff }
+    { r with generics := substGenericArgs env r.generics }
 
-  partial def substPattern (env : GenericArgs) (p : TypePattern) (regCutoff : Nat := 0) :
+  partial def substPattern (env : GenericArgs) (p : TypePattern) :
       TypePattern :=
     match p with
     | .NotNull => .NotNull
     | .Range lo hi =>
-      .Range (lo.map (substConst env · regCutoff)) (hi.map (substConst env · regCutoff))
-    | .OrPattern ps => .OrPattern (ps.map (substPattern env · regCutoff))
+      .Range (lo.map (substConst env)) (hi.map (substConst env))
+    | .OrPattern ps => .OrPattern (ps.map (substPattern env))
     | .Other t => .Other t
 
-  partial def substTy (env : GenericArgs) (t : Ty) (regCutoff : Nat := 0) : Ty :=
+  partial def substTy (env : GenericArgs) (t : Ty) : Ty :=
     match t with
     | .Scalar s => .Scalar s
-    | .Array e l => .Array (substTy env e regCutoff) (substConst env l regCutoff)
-    | .Slice e => .Slice (substTy env e regCutoff)
-    | .Adt r => .Adt (substTypeDeclRef env r regCutoff)
-    | .Ref p k r => .Ref (substTy env p regCutoff) k (substRegion env r regCutoff)
-    | .RawPtr p k => .RawPtr (substTy env p regCutoff) k
-    | .FnDef fp => .FnDef (substFnPtr env fp regCutoff)
-    | .FnPtr abi r v ins out? br ols =>
-      let innerCutoff := if br > 0 then regCutoff + 1 else regCutoff
-      .FnPtr abi (r.map (substTy env · innerCutoff)) v
-        (ins.map (substTy env · innerCutoff))
-        (out?.map (substTy env · innerCutoff))
+    | .Array e l => .Array (substTy env e) (substConst env l)
+    | .Slice e => .Slice (substTy env e)
+    | .Adt r => .Adt (substTypeDeclRef env r)
+    | .Ref p k => .Ref (substTy env p) k
+    | .RawPtr p k => .RawPtr (substTy env p) k
+    | .FnDef fp => .FnDef (substFnPtr env fp)
+    | .FnPtr abi r v ins out? br =>
+      .FnPtr abi (r.map (substTy env)) v
+        (ins.map (substTy env))
+        (out?.map (substTy env))
         br
-        (ols.map fun (r1, r2) => (substRegion env r1 innerCutoff, substRegion env r2 innerCutoff))
     | .DynTrait tid assocs cs aargs =>
       .DynTrait tid
-        (assocs.map fun (t, a, sp, y?) => (t, a, sp, y?.map (substTy env · regCutoff))) cs
+        (assocs.map fun (t, a, sp, y?) => (t, a, sp, y?.map (substTy env))) cs
         (aargs.map fun p? => p?.map fun (ts, ks) =>
-          (ts.map (substTy env · regCutoff), ks.map (substConst env · regCutoff)))
-    | .Pattern b p => .Pattern (substTy env b regCutoff) (substPattern env p regCutoff)
+          (ts.map (substTy env), ks.map (substConst env)))
+    | .Pattern b p => .Pattern (substTy env b) (substPattern env p)
     | .Never => .Never
     | .TypeVar v =>
       if v.depth == 0 then (env.types[v.id]?).getD (.TypeVar v)
       else .TypeVar v
     | .TraitType tr aid g =>
-      .TraitType (substTraitRef env tr regCutoff) aid (substGenericArgs env g regCutoff)
-    | .PtrMetadata p => .PtrMetadata (substTy env p regCutoff)
+      .TraitType (substTraitRef env tr) aid (substGenericArgs env g)
+    | .PtrMetadata p => .PtrMetadata (substTy env p)
     | .Error m => .Error m
 
-  partial def substTraitRefKind (env : GenericArgs) (k : TraitRefKind) (regCutoff : Nat := 0) :
+  partial def substTraitRefKind (env : GenericArgs) (k : TraitRefKind) :
       TraitRefKind :=
     match k with
-    | .TraitImpl r => .TraitImpl { r with generics := substGenericArgs env r.generics regCutoff }
+    | .TraitImpl r => .TraitImpl { r with generics := substGenericArgs env r.generics }
     | .Clause v =>
       if v.depth == 0 then
         match env.traitRefs[v.id]? with
         | some tr => tr.kind
         | none => .Clause v
       else .Clause v
-    | .ParentClause b cid => .ParentClause (substTraitRef env b regCutoff) cid
+    | .ParentClause b cid => .ParentClause (substTraitRef env b) cid
     | .ItemClause b aid cid g =>
-      .ItemClause (substTraitRef env b regCutoff) aid cid (substGenericArgs env g regCutoff)
+      .ItemClause (substTraitRef env b) aid cid (substGenericArgs env g)
     | .SelfId => .SelfId
     | .BuiltinOrAuto b ps ts c =>
-      .BuiltinOrAuto b (ps.map (substTraitRef env · regCutoff))
-        (ts.map fun (aid, t) => (aid, substTy env t regCutoff)) c
+      .BuiltinOrAuto b (ps.map (substTraitRef env))
+        (ts.map fun (aid, t) => (aid, substTy env t)) c
     | .Dyn => .Dyn
     | .Unknown m => .Unknown m
 
-  partial def substTraitRef (env : GenericArgs) (tr : TraitRef) (regCutoff : Nat := 0) : TraitRef :=
+  partial def substTraitRef (env : GenericArgs) (tr : TraitRef) : TraitRef :=
     match tr.kind with
     | .Clause v =>
       if v.depth == 0 then
         match env.traitRefs[v.id]? with
         | some resolved => resolved
-        | none => { tr with traitGenerics := substGenericArgs env tr.traitGenerics regCutoff }
-      else { tr with traitGenerics := substGenericArgs env tr.traitGenerics regCutoff }
+        | none => { tr with traitGenerics := substGenericArgs env tr.traitGenerics }
+      else { tr with traitGenerics := substGenericArgs env tr.traitGenerics }
     | _ =>
       { tr with
-        kind := substTraitRefKind env tr.kind regCutoff
-        traitGenerics := substGenericArgs env tr.traitGenerics regCutoff }
+        kind := substTraitRefKind env tr.kind
+        traitGenerics := substGenericArgs env tr.traitGenerics }
 
-  partial def substFnId (env : GenericArgs) (id : FnId) (regCutoff : Nat := 0) : FnId :=
+  partial def substFnId (env : GenericArgs) (id : FnId) : FnId :=
     match id with
     | .Fun fid => .Fun fid
-    | .Trait tr mid => .Trait (substTraitRef env tr regCutoff) mid
+    | .Trait tr mid => .Trait (substTraitRef env tr) mid
     | .Builtin b => .Builtin b
 
-  partial def substFnPtr (env : GenericArgs) (fp : FnPtr) (regCutoff : Nat := 0) : FnPtr :=
-    { kind := substFnId env fp.kind regCutoff, generics := substGenericArgs env fp.generics regCutoff }
+  partial def substFnPtr (env : GenericArgs) (fp : FnPtr) : FnPtr :=
+    { kind := substFnId env fp.kind, generics := substGenericArgs env fp.generics }
 
-  partial def substConstKind (env : GenericArgs) (k : ConstExprKind) (regCutoff : Nat := 0) :
+  partial def substConstKind (env : GenericArgs) (k : ConstExprKind) :
       ConstExprKind :=
     match k with
-    | .FnDef fp => .FnDef (substFnPtr env fp regCutoff)
-    | .FnPtr fp => .FnPtr (substFnPtr env fp regCutoff)
+    | .FnDef fp => .FnDef (substFnPtr env fp)
+    | .FnPtr fp => .FnPtr (substFnPtr env fp)
     | .Var v =>
       if v.depth == 0 then
         match env.constGenerics[v.id]? with
         | some c => c.kind
         | none => .Var v
       else .Var v
-    | .Global id g => .Global id (substGenericArgs env g regCutoff)
-    | .SizeOf t => .SizeOf (substTy env t regCutoff)
-    | .AlignOf t => .AlignOf (substTy env t regCutoff)
-    | .OffsetOf r v f => .OffsetOf (substTypeDeclRef env r regCutoff) v f
-    | .Discriminant r v => .Discriminant (substTypeDeclRef env r regCutoff) v
-    | .RefGlobal id g => .RefGlobal id (substGenericArgs env g regCutoff)
-    | .VTableRef tr => .VTableRef (substTraitRef env tr regCutoff)
-    | .Adt vid fs => .Adt vid (fs.map (substConst env · regCutoff))
-    | .Repeat v cnt => .Repeat (substConst env v regCutoff) (substConst env cnt regCutoff)
-    | .Call fn args => .Call (substFnPtr env fn regCutoff) (args.map (substConst env · regCutoff))
-    | .TraitConst tr cid => .TraitConst (substTraitRef env tr regCutoff) cid
-    | .Cast c => .Cast (substConst env c regCutoff)
+    | .Global id g => .Global id (substGenericArgs env g)
+    | .SizeOf t => .SizeOf (substTy env t)
+    | .AlignOf t => .AlignOf (substTy env t)
+    | .OffsetOf r v f => .OffsetOf (substTypeDeclRef env r) v f
+    | .Discriminant r v => .Discriminant (substTypeDeclRef env r) v
+    | .RefGlobal id g => .RefGlobal id (substGenericArgs env g)
+    | .VTableRef tr => .VTableRef (substTraitRef env tr)
+    | .Adt vid fs => .Adt vid (fs.map (substConst env))
+    | .Repeat v cnt => .Repeat (substConst env v) (substConst env cnt)
+    | .Call fn args => .Call (substFnPtr env fn) (args.map (substConst env))
+    | .TraitConst tr cid => .TraitConst (substTraitRef env tr) cid
+    | .Cast c => .Cast (substConst env c)
     | other => other
 
-  partial def substConst (env : GenericArgs) (c : ConstExpr) (regCutoff : Nat := 0) : ConstExpr :=
+  partial def substConst (env : GenericArgs) (c : ConstExpr) : ConstExpr :=
     match c.kind with
     | .Var v =>
       if v.depth == 0 then (env.constGenerics[v.id]?).getD c
-      else { c with ty := substTy env c.ty regCutoff }
-    | _ => { kind := substConstKind env c.kind regCutoff, ty := substTy env c.ty regCutoff }
+      else { c with ty := substTy env c.ty }
+    | _ => { kind := substConstKind env c.kind, ty := substTy env c.ty }
 end
 
 private partial def expandConcreteTraitRef (krate : Crate) (tr : TraitRef)
@@ -393,7 +417,6 @@ private partial def expandConcreteTraitRef (krate : Crate) (tr : TraitRef)
               types := iref.generics.types ++ gatArgs.types
               constGenerics := iref.generics.constGenerics ++ gatArgs.constGenerics
               traitRefs := iref.generics.traitRefs ++ gatArgs.traitRefs
-              regions := iref.generics.regions ++ gatArgs.regions
             }
             expandConcreteTraitRef krate (substTraitRef combined p) (fuel - 1)
           | none => tr
@@ -462,7 +485,7 @@ def computePrimPattern (ptrSize : Nat) (base : Ty) (pat : TypePattern) :
   match pat with
   | .NotNull =>
     match base with
-    | .Ref _ _ _ | .RawPtr _ _ | .FnPtr .. => .ok (some .PatternedPtrNonNull)
+    | .Ref _ _ | .RawPtr _ _ | .FnPtr .. => .ok (some .PatternedPtrNonNull)
     | _ => .error s!"out-of-scope: pattern: unsupported TypePattern::NotNull on base type {repr base}"
   | .Range _ _ | .OrPattern _ =>
     match base with
@@ -492,6 +515,32 @@ def computePrimPattern (ptrSize : Nat) (base : Ty) (pat : TypePattern) :
           if !done then
             niches := niches ++ [(cur, upper)]
           if niches.isEmpty then .ok none else .ok (some (.PatternedInt niches))
+    | .Scalar .Char =>
+      let minV : Int := 0
+      let maxV : Int := 0x10FFFF
+      let upper : Int := 0x110000
+      match collectValidIntRanges minV maxV pat with
+      | none => .error s!"out-of-scope: pattern: unsupported char TypePattern {repr pat}"
+      | some raw =>
+        let clamped := raw.filter fun (lo, hi) => lo ≤ hi && hi ≥ minV && lo ≤ maxV
+        let sorted := clamped.foldr insertRangeSorted []
+        Id.run do
+          let mut excl : List (Int × Int) := []
+          let mut cur := minV
+          let mut done := false
+          for (lo, hi) in sorted do
+            if done then break
+            if lo > cur then
+              excl := excl ++ [(cur, lo)]
+            if hi ≥ maxV then
+              done := true
+            else if hi + 1 > cur then
+              cur := hi + 1
+          if !done then
+            excl := excl ++ [(cur, upper)]
+          let charBaseNiches : List (Int × Int) := [(0xD800, 0xE000), (0x110000, 0x100000000)]
+          let niches := mergeIntervals (excl ++ charBaseNiches)
+          if niches == charBaseNiches then .ok none else .ok (some (.PatternedInt niches))
     | _ => .error s!"out-of-scope: pattern: unsupported TypePattern {repr pat} on base type {repr base}"
   | .Other msg =>
     .error s!"out-of-scope: pattern: unsupported TypePattern `{msg}` on base type {repr base}"
@@ -512,6 +561,52 @@ private def llbcUnitTupleDeclId? (krate : Crate) : Option Nat :=
       if td.itemMeta.isBuiltinTuple && (match td.kind with | .Struct [] => true | _ => false) then
         some td.id
       else none
+
+def sortDedupNats (xs : List Nat) : List Nat :=
+  let rec insertSorted (x : Nat) : List Nat → List Nat
+    | [] => [x]
+    | y :: ys =>
+      if x < y then x :: y :: ys
+      else if x == y then y :: ys
+      else y :: insertSorted x ys
+  xs.foldl (fun acc x => insertSorted x acc) []
+
+/-- True iff `tid` is one of the standard `Fn`/`FnMut`/`FnOnce` traits. -/
+def isFnTraitDecl (krate : Crate) (tid : TraitDeclId) : Bool :=
+  match getTraitDecl? krate tid with
+  | some td =>
+    td.itemMeta.langItem == some "Fn" ||
+    td.itemMeta.langItem == some "FnMut" ||
+    td.itemMeta.langItem == some "FnOnce"
+  | none => false
+
+/-- True iff `recvTy?` is a `&dyn Fn*` / `*const dyn Fn*` vtable receiver for a `RustCall` fn ptr. -/
+def isFnTraitVTableFnPtr (krate : Crate) (recvTy? : Option Ty) : Bool :=
+  match recvTy? with
+  | some (.Ref (.DynTrait (some tid) _ _ _) _)
+  | some (.RawPtr (.DynTrait (some tid) _ _ _) _) => isFnTraitDecl krate tid
+  | _ => false
+
+def checkFnPtrAbi? (krate : Crate) (abi : String) (recvTy? : Option Ty) (isVariadic : Bool) : Except String Unit :=
+  if isVariadic then
+    throw "out-of-scope: c-variadic: C-variadic function pointer"
+  else if abi == "Rust" || abi == "C" ||
+      (abi == "RustCall" && isFnTraitVTableFnPtr krate recvTy?) then
+    return ()
+  else
+    throw s!"out-of-scope: abi: unsupported function pointer ABI `{abi}`"
+
+/-- Match `PolyBundle.isIgnoredClauseTrait` (`Phase 2`): marker/destruct traits without
+    associated types whose concrete `TraitRef` form normalizes to `none` in `TraitArgKey`. -/
+def isLayoutIrrelevantMarkerTrait (krate : Crate) (tid : TraitDeclId) : Bool :=
+  match getTraitDecl? krate tid with
+  | some td =>
+    match td.itemMeta.langItem with
+    | some "Destruct" | some "Sized" | some "MetaSized" | some "PointeeSized"
+    | some "Copy" | some "Unpin" | some "UnsafeUnpin"
+    | some "Freeze" | some "Send" | some "Sync" | some "Tuple" => true
+    | _ => false
+  | none => false
 
 mutual
   private partial def llbcMetaKindOpt (krate : Crate) (ty : Ty) (fuel : Nat := 16) :
@@ -534,21 +629,124 @@ mutual
             .VTablePointer ⟨⟨UInt32.ofNat tid⟩⟩
         | .InheritFrom inner =>
           llbcMetaKindOpt krate (substTy ref.generics inner) (fuel - 1)
-    | .Scalar _ | .Array _ _ | .Ref _ _ _ | .RawPtr _ _ | .FnDef _ | .FnPtr ..
+    | .Scalar _ | .Array _ _ | .Ref _ _ | .RawPtr _ _ | .FnDef _ | .FnPtr ..
     | .Never | .PtrMetadata _ => some .None
     | _ => none
 
-  /-- Compute the nominal type key of a concrete LLBC `Ty` (`R25-H3`), matching
-      `Poly/Monomorphize.lean:polyNominalTyKey` bit-for-bit. -/
-  private partial def llbcNominalTyKey (krate : Crate) (ptrSize : Nat) (ty : Ty)
-      (fuel : Nat := 16) : NominalTyKey :=
+  private partial def llbcTailDynTraitKey (krate : Crate) (ptrSize : Nat) (ty : Ty)
+      (fallbackTid : Nat) (fuel : Nat := 32) : NominalTyKey :=
+    if fuel == 0 then .dynTrait fallbackTid false false false false [] [] []
+    else match normalizeMonoTy krate ty (fuel - 1) with
+    | .DynTrait (some _) .. => llbcNominalTyKey krate ptrSize ty (fuel - 1)
+    | .Pattern b _ => llbcTailDynTraitKey krate ptrSize b fallbackTid (fuel - 1)
+    | .Adt ref =>
+      match getTypeDecl? krate ref.id with
+      | some td =>
+        match td.ptrMetadata with
+        | .VTable vtId =>
+          match (getTypeDecl? krate vtId).bind (·.vtableTraitId) with
+          | some tid => .dynTrait tid false false false false [] [] []
+          | none =>
+            match td.kind with
+            | .Struct fs =>
+              match fs.getLast? with
+              | some last => llbcTailDynTraitKey krate ptrSize (substTy ref.generics last.ty) fallbackTid (fuel - 1)
+              | none => .dynTrait fallbackTid false false false false [] [] []
+            | .Opaque =>
+              if td.isUnsafeWrapper then
+                match (effectiveTypeDeclGenerics td ref.generics).types[0]? with
+                | some inner => llbcTailDynTraitKey krate ptrSize inner fallbackTid (fuel - 1)
+                | none => .dynTrait fallbackTid false false false false [] [] []
+              else .dynTrait fallbackTid false false false false [] [] []
+            | _ => .dynTrait fallbackTid false false false false [] [] []
+        | .None | .Length => .dynTrait fallbackTid false false false false [] [] []
+        | .InheritFrom inner =>
+          llbcTailDynTraitKey krate ptrSize (substTy ref.generics inner) fallbackTid (fuel - 1)
+      | none => .dynTrait fallbackTid false false false false [] [] []
+    | _ => .dynTrait fallbackTid false false false false [] [] []
+
+  private partial def llbcPtrMetadataNominalKey (krate : Crate) (ptrSize : Nat)
+      (mk : PointerMetaKind) (pointee : Ty) (pointeeKey : NominalTyKey)
+      (fuel : Nat := 32) : NominalTyKey :=
+    match mk with
+    | .None =>
+      match llbcUnitTupleDeclId? krate with
+      | some uid => .adt uid [] []
+      | none => .ptrMetadata pointeeKey
+    | .ElementCount =>
+      .int { signed := .Unsigned, size := ⟨ptrSize⟩ } true
+    | .VTablePointer tn =>
+      .dynMetadata (llbcTailDynTraitKey krate ptrSize pointee tn.1.raw.toNat fuel)
+
+  private partial def llbcFnDefKey (krate : Crate) (ptrSize : Nat) (fp : FnPtr)
+      (fuel : Nat := 48) : FnDefKey :=
+    if fuel == 0 then .generic
+    else
+      match fp.generics.constGenerics.mapM constIntVal? with
+      | none => .generic
+      | some cs =>
+        let tks := fp.generics.types.map (llbcNominalTyKey krate ptrSize · (fuel - 1))
+        match fp.kind with
+        | .Fun fid => .fun fid tks cs
+        | .Trait tr mid =>
+          let tid := tr.traitDeclId
+          let selfKey? : Option NominalTyKey := match tr.traitGenerics.types[0]? with
+            | some sp => some (llbcNominalTyKey krate ptrSize sp (fuel - 1))
+            | none =>
+              let trExp := expandConcreteTraitRef krate tr
+              match trExp.kind with
+              | .TraitImpl iref =>
+                (getTraitImpl? krate iref.id).bind fun timpl =>
+                  timpl.implTypeArgs[0]?.map fun sp =>
+                    llbcNominalTyKey krate ptrSize (substTy iref.generics sp) (fuel - 1)
+              | .BuiltinOrAuto _ _ _ _ =>
+                match trExp.traitGenerics.types[0]? with
+                | some sp => some (llbcNominalTyKey krate ptrSize sp (fuel - 1))
+                | none => none
+              | .Dyn | .ItemClause _ _ _ _ | .ParentClause _ _ =>
+                match llbcTraitArgWithSelf? krate ptrSize tr (fuel - 1) with
+                | .ok (some (.dyn _ _ _, sk?)) => sk?
+                | _ => none
+              | _ => none
+          .trait tid mid selfKey? tks cs
+        | .Builtin _ => .generic
+
+  /-- Compute the nominal type key of a concrete LLBC `Ty` (`Phase 2`), matching
+      `Poly/Monomorphize.lean:evalNominalTyKey?` bit-for-bit. -/
+  partial def llbcNominalTyKey (krate : Crate) (ptrSize : Nat) (ty : Ty)
+      (fuel : Nat := 48) : NominalTyKey :=
     if fuel == 0 then .unknown
     else match normalizeMonoTy krate ty (fuel - 1) with
-    | .Scalar (.Integer it) => .int (it.toMini ptrSize)
+    | .Scalar (.Integer it) =>
+      .int (it.toMini ptrSize) (it matches .Signed .Isize | .Unsigned .Usize)
     | .Scalar .Bool => .bool
     | .Scalar .Char => .char
+    | .Scalar (.Float f) => .unsupported s!"out-of-scope: float: {f}"
     | .Never => .never
-    | .Ref p k _ => .ref k.toMini (llbcNominalTyKey krate ptrSize p (fuel - 1))
+    | .Ref p k =>
+      if let some vtTid := vtablePointeeTraitId? krate p then
+        .vtablePtr vtTid
+      else
+        .ref k.toMini (llbcNominalTyKey krate ptrSize p (fuel - 1))
+    | .RawPtr p k =>
+      if let some vtTid := vtablePointeeTraitId? krate p then
+        .vtablePtr vtTid
+      else
+        .rawPtr k.toMini (llbcNominalTyKey krate ptrSize p (fuel - 1))
+    | .FnDef fp =>
+      match fp.kind with
+      | .Builtin _ => .fnDef .generic
+      | _ => .fnDef (llbcFnDefKey krate ptrSize fp (fuel - 1))
+    | .FnPtr abi recvTy? isVariadic inputs output? boundRegions =>
+      if isVariadic then
+        .unsupported "out-of-scope: c-variadic: C-variadic function pointer"
+      else if abi == "Rust" || abi == "C" ||
+          (abi == "RustCall" && isFnTraitVTableFnPtr krate recvTy?) then
+        let inKeys := inputs.map (llbcNominalTyKey krate ptrSize · (fuel - 1))
+        let outKey? := output?.map (llbcNominalTyKey krate ptrSize · (fuel - 1))
+        .fnPtr abi inKeys outKey? boundRegions
+      else
+        .unsupported s!"out-of-scope: abi: unsupported function pointer ABI `{abi}`"
     | .Array e l =>
       match constIntVal? l with
       | some n => .array (llbcNominalTyKey krate ptrSize e (fuel - 1)) n
@@ -556,23 +754,35 @@ mutual
     | .Slice e => .slice (llbcNominalTyKey krate ptrSize e (fuel - 1))
     | .Pattern b pat =>
       match computePrimPattern ptrSize b pat with
-      | .ok pp => .pattern (llbcNominalTyKey krate ptrSize b (fuel - 1)) pp
-      | .error _ => .unknown
+      | .ok pp =>
+        match pp, normalizeMonoTy krate b (fuel - 1) with
+        | some .PatternedPtrNonNull, .RawPtr pt _ =>
+          if (vtablePointeeTraitId? krate pt).isSome then
+            .pattern (llbcNominalTyKey krate ptrSize b (fuel - 1)) pp
+          else
+            .nonNull (llbcNominalTyKey krate ptrSize pt (fuel - 1))
+        | _, _ => .pattern (llbcNominalTyKey krate ptrSize b (fuel - 1)) pp
+      | .error msg => .unsupported msg
     | .PtrMetadata p =>
-      -- Normalize `<T as Pointee>::Metadata` to Rust's canonical metadata type (`()`,
-      -- `usize`, or `DynMetadata<dyn Tr>`) so `Option<<dyn Tr as Pointee>::Metadata>` matches
-      -- `Option<DynMetadata<dyn Tr>>` identically in `LayoutOracle` (`r13_h1_iso`).
+      let pKey := llbcNominalTyKey krate ptrSize p (fuel - 1)
       match llbcMetaKindOpt krate p (fuel - 1) with
-      | some .None =>
-        match llbcUnitTupleDeclId? krate with
-        | some uid => .adt uid [] []
-        | none => .ptrMetadata (llbcNominalTyKey krate ptrSize p (fuel - 1))
-      | some .ElementCount => .int { signed := .Unsigned, size := ⟨ptrSize⟩ }
-      | some (.VTablePointer _) => .dynMetadata .unknown
-      | none => .ptrMetadata (llbcNominalTyKey krate ptrSize p (fuel - 1))
+      | some mk => llbcPtrMetadataNominalKey krate ptrSize mk p pKey (fuel - 1)
+      | none => .ptrMetadata pKey
+    | .DynTrait none _ _ _ =>
+      .unsupported "out-of-scope: dyn-auto-trait: DynTrait without principal trait"
+    | .DynTrait (some tid) assocs clauseTids assocTraitArgs =>
+      let (isFreeze, rawUnpin, rawUnsafeUnpin) := dynTraitMarkers krate clauseTids
+      let isPointeeUnpin := rawUnpin && rawUnsafeUnpin
+      let autoTraitIds := sortDedupNats clauseTids
+      let nomAssocs := assocs.map fun (trTid, aid, sp, pty?) =>
+        (trTid, aid, sp, pty?.map (llbcNominalTyKey krate ptrSize · (fuel - 1)))
+      let nomTraitArgs := normDynAssocArgKeys <| (List.range assocs.length).map fun i =>
+        (assocTraitArgs.getD i none).bind fun (ts, cs) =>
+          llbcDynTraitArgKey? krate ptrSize ts cs (fuel - 1)
+      .dynTrait tid isFreeze isPointeeUnpin rawUnpin rawUnsafeUnpin autoTraitIds nomAssocs nomTraitArgs
+    | .Error msg => .unsupported s!"type error: {msg}"
     | .Adt ref =>
-      if ref.builtin == some .Str then
-        .slice (.int { signed := .Unsigned, size := ⟨1⟩ })
+      if ref.builtin == some .Str then .str
       else
         let td? := getTypeDecl? krate ref.id
         let effGen := match td? with
@@ -593,11 +803,11 @@ mutual
         else if (td?.map TypeDecl.isNonNull |>.getD false) then
           match effGen.types.head? with
           | some pt => .nonNull (llbcNominalTyKey krate ptrSize pt (fuel - 1))
-          | none => .unknown
+          | none => .unsupported "NonNull missing type arg"
         else if (td?.map TypeDecl.isDynMetadata |>.getD false) then
           match effGen.types.head? with
           | some pt => .dynMetadata (llbcNominalTyKey krate ptrSize pt (fuel - 1))
-          | none => .unknown
+          | none => .unsupported "DynMetadata missing type arg"
         else match td?.map TypeDecl.kind with
         | some (.Alias inner) =>
           llbcNominalTyKey krate ptrSize (substTy ref.generics inner) (fuel - 1)
@@ -607,8 +817,8 @@ mutual
           | none => .unknown
     | _ => .unknown
 
-  private partial def llbcTraitArgKey? (krate : Crate) (ptrSize : Nat)
-      (tys : List Ty) (cs : List ConstExpr) (fuel : Nat := 16) : Option DynTraitArgKey :=
+  private partial def llbcDynTraitArgKey? (krate : Crate) (ptrSize : Nat)
+      (tys : List Ty) (cs : List ConstExpr) (fuel : Nat := 48) : Option DynTraitArgKey :=
     if fuel == 0 then none
     else
       let tks := tys.map (llbcNominalTyKey krate ptrSize · (fuel - 1))
@@ -616,13 +826,107 @@ mutual
         (cs.mapM constIntVal?).map fun cks => (tks, cks)
       else none
 
+  private partial def llbcTraitArgWithSelf? (krate : Crate) (ptrSize : Nat) (tr : TraitRef)
+      (fuel : Nat := 48) : Except String (Option (TraitArgKey × Option NominalTyKey)) := do
+    if fuel == 0 then throw "llbcTraitArgKey? fuel exhausted"
+    let trExp := expandConcreteTraitRef krate tr
+    let tid := trExp.traitDeclId
+    if isLayoutIrrelevantMarkerTrait krate tid && !(trExp.kind matches .TraitImpl _) then
+      return none
+    match trExp.kind with
+    | .TraitImpl iref =>
+      if let some timpl := getTraitImpl? krate iref.id then
+        if timpl.isNegative then
+          throw s!"cannot use negative TraitImpl `{timpl.itemMeta.name}` (#{iref.id}) as a positive trait witness"
+      if isLayoutIrrelevantMarkerTrait krate tid then
+        return none
+      let tyKeys := iref.generics.types.map (llbcNominalTyKey krate ptrSize · (fuel - 1))
+      let consts ← iref.generics.constGenerics.mapM fun c =>
+        match constIntVal? c with
+        | some v => Except.ok v
+        | none => Except.error "non-integer const arg"
+      let trKeys ← iref.generics.traitRefs.mapM (llbcTraitArgKey? krate ptrSize · (fuel - 1))
+      return some (.impl iref.id tyKeys consts (normTraitArgKeys trKeys), none)
+    | .Clause v =>
+      throw s!"cannot lower non-monomorphic TraitClause {repr v}"
+    | .BuiltinOrAuto isNoop _ assocTypes _ =>
+      if isNoop || isLayoutIrrelevantMarkerTrait krate tid then return none
+      let mut assocKeys : List (Nat × NominalTyKey) :=
+        assocTypes.map fun (aid, pty) => (aid, llbcNominalTyKey krate ptrSize pty (fuel - 1))
+      let langItem? := (getTraitDecl? krate tid).bind (·.itemMeta.langItem)
+      if assocKeys.isEmpty then
+        if let some selfTy := trExp.traitGenerics.types[0]? then
+          if langItem? == some "DiscriminantKind" then
+            if let some it := llbcDiscriminantIntegerTy? krate selfTy (fuel - 1) then
+              assocKeys := (0, .int (it.toMini ptrSize) (it matches .Signed .Isize | .Unsigned .Usize)) :: assocKeys
+          else if langItem? == some "PointeeTrait" then
+            if let some mk := llbcMetaKindOpt krate selfTy (fuel - 1) then
+              let pKey := llbcNominalTyKey krate ptrSize selfTy (fuel - 1)
+              assocKeys := (0, llbcPtrMetadataNominalKey krate ptrSize mk selfTy pKey (fuel - 1)) :: assocKeys
+      return some (.builtin tid assocKeys, none)
+    | .SelfId =>
+      return some (.builtin tid [], none)
+    | .Dyn =>
+      let nonSelfArgKey? := llbcDynTraitArgKey? krate ptrSize
+        (trExp.traitGenerics.types.drop 1) trExp.traitGenerics.constGenerics (fuel - 1)
+      let selfKey? := trExp.traitGenerics.types[0]?.map (llbcNominalTyKey krate ptrSize · (fuel - 1))
+      return some (.dyn tid [] nonSelfArgKey?, selfKey?)
+    | .ItemClause base assocId cid _ =>
+      let base? ← llbcTraitArgWithSelf? krate ptrSize base (fuel - 1)
+      match base? with
+      | some (.impl implId .., _) =>
+        throw s!"unsupported ItemClause (missing type_clause {cid} on TraitImpl #{implId})"
+      | some (.builtin _ _, _) =>
+        return some (.builtin tid [], none)
+      | some (.dyn baseTid superPath baseNonSelfArgKey?, selfKey?) =>
+        let nonSelfArgKey? := llbcDynTraitArgKey? krate ptrSize
+          (trExp.traitGenerics.types.drop 1) trExp.traitGenerics.constGenerics (fuel - 1)
+        let itemSelfKey? : Option NominalTyKey := match trExp.traitGenerics.types[0]? with
+          | some sp => some (llbcNominalTyKey krate ptrSize sp (fuel - 1))
+          | none =>
+            match selfKey? with
+            | some (.dynTrait _ _ _ _ _ _ assocs assocTraitArgs) =>
+              lookupDynAssocKey? assocs assocTraitArgs baseTid assocId superPath baseNonSelfArgKey?
+            | _ => none
+        match itemSelfKey? with
+        | some sk@(.dynTrait ..) => return some (.dyn tid [] nonSelfArgKey?, some sk)
+        | _ => return none
+      | none => return none
+    | .ParentClause base cid =>
+      let base? ← llbcTraitArgWithSelf? krate ptrSize base (fuel - 1)
+      match base? with
+      | some (.impl implId .., _) =>
+        throw s!"unsupported ParentClause (missing implied_trait_ref {cid} on TraitImpl #{implId})"
+      | some (.builtin _ _, _) =>
+        return some (.builtin tid [], none)
+      | some (.dyn baseTid superPath _, selfKey?) =>
+        let nonSelfArgKey? := llbcDynTraitArgKey? krate ptrSize
+          (trExp.traitGenerics.types.drop 1) trExp.traitGenerics.constGenerics (fuel - 1)
+        let isSelfSuper := isTraitSelfSuperClause krate baseTid cid
+        if isSelfSuper then
+          return some (.dyn tid (superPath ++ [cid]) nonSelfArgKey?, selfKey?)
+        else
+          let nextSelfKey? := match trExp.traitGenerics.types[0]? with
+            | some sp => some (llbcNominalTyKey krate ptrSize sp (fuel - 1))
+            | none => selfKey?
+          match nextSelfKey? with
+          | some sk@(.dynTrait ..) => return some (.dyn tid [] nonSelfArgKey?, some sk)
+          | _ => return none
+      | none => return none
+    | .Unknown msg => throw s!"unsupported TraitRef: {msg}"
+
+  partial def llbcTraitArgKey? (krate : Crate) (ptrSize : Nat) (tr : TraitRef)
+      (fuel : Nat := 48) : Except String (Option TraitArgKey) := do
+    if fuel == 0 then throw "llbcTraitArgKey? fuel exhausted"
+    return (← llbcTraitArgWithSelf? krate ptrSize tr (fuel - 1)).map Prod.fst
+
   /-- Resolve `<selfTy as core::marker::DiscriminantKind>::Discriminant` as an `LLBC.IntegerTy`,
       returning `none` when `selfTy` is non-monomorphic, opaque, coroutine, or an error (`C1-1`, `C3-M2`). -/
   private partial def llbcDiscriminantIntegerTy? (krate : Crate) (selfTy : Ty)
       (fuel : Nat := 16) : Option IntegerTy :=
     if fuel == 0 then none
     else match normalizeMonoTy krate selfTy (fuel - 1) with
-    | .Scalar _ | .Never | .Array _ _ | .Slice _ | .Ref _ _ _ | .RawPtr _ _
+    | .Scalar _ | .Never | .Array _ _ | .Slice _ | .Ref _ _ | .RawPtr _ _
     | .FnDef _ | .FnPtr .. | .DynTrait _ _ _ _ | .PtrMetadata _ =>
       some (.Unsigned .U8)
     | .Pattern base _ => llbcDiscriminantIntegerTy? krate base (fuel - 1)
@@ -661,7 +965,6 @@ mutual
               types := implRef.generics.types ++ gatArgs.types
               constGenerics := implRef.generics.constGenerics ++ gatArgs.constGenerics
               traitRefs := implRef.generics.traitRefs ++ gatArgs.traitRefs
-              regions := implRef.generics.regions ++ gatArgs.regions
             }
             normalizeMonoTy krate (substTy combined assocTy) (fuel - 1)
           | none => ty
@@ -693,10 +996,10 @@ mutual
             match normalizeMonoTy krate selfTy (fuel - 1) with
             | .DynTrait _ assocs _ aargs =>
               let ptrSz := kratePtrSize krate
-              let qArgKey? := llbcTraitArgKey? krate ptrSz
+              let qArgKey? := llbcDynTraitArgKey? krate ptrSz
                 (tr.traitGenerics.types.drop 1) tr.traitGenerics.constGenerics (fuel - 1)
               let argKeys := aargs.map fun p? => p?.bind fun (ts, ks) =>
-                llbcTraitArgKey? krate ptrSz ts ks (fuel - 1)
+                llbcDynTraitArgKey? krate ptrSz ts ks (fuel - 1)
               let valKeys := assocs.map fun (_, _, _, y?) => match y? with
                 | some y => llbcNominalTyKey krate ptrSz y (fuel - 1)
                 | none => .unknown
@@ -720,7 +1023,7 @@ mutual
         | .Alias inner => normalizeMonoTy krate (substTy normArgs inner) (fuel - 1)
         | _ => .Adt { ref with generics := normArgs }
       | none => .Adt { ref with generics := normArgs }
-    | .Ref p k r => .Ref (normalizeMonoTy krate p (fuel - 1)) k r
+    | .Ref p k => .Ref (normalizeMonoTy krate p (fuel - 1)) k
     | .RawPtr p k => .RawPtr (normalizeMonoTy krate p (fuel - 1)) k
     | .Array e l => .Array (normalizeMonoTy krate e (fuel - 1)) l
     | .Slice e => .Slice (normalizeMonoTy krate e (fuel - 1))
@@ -731,10 +1034,10 @@ mutual
         (assocs.map fun (t, a, sp, y?) => (t, a, sp, y?.map (normalizeMonoTy krate · (fuel - 1))))
         cs
         (aargs.map fun p? => p?.map fun (ts, ks) => (ts.map (normalizeMonoTy krate · (fuel - 1)), ks))
-    | .FnPtr abi r v ins out? br ols =>
+    | .FnPtr abi r v ins out? br =>
       .FnPtr abi (r.map (normalizeMonoTy krate · (fuel - 1))) v
         (ins.map (normalizeMonoTy krate · (fuel - 1)))
-        (out?.map (normalizeMonoTy krate · (fuel - 1))) br ols
+        (out?.map (normalizeMonoTy krate · (fuel - 1))) br
     | other => other
 end
 
@@ -772,29 +1075,6 @@ private def sameConstArgs : List ConstExpr → List ConstExpr → Bool
   | [], [] => true
   | a :: as, b :: bs => sameConstArg a b && sameConstArgs as bs
   | _, _ => false
-
-/-- Marker traits with no associated types whose concrete `TraitRef` form (`BuiltinOrAuto` vs
-    `TraitImpl` drop-glue vs `ParentClause`) cannot change an ADT's memory layout. -/
-private def isLayoutIrrelevantMarkerTrait (krate : Crate) (tid : TraitDeclId) : Bool :=
-  match getTraitDecl? krate tid with
-  | some td =>
-    match td.itemMeta.langItem with
-    | some "Destruct" | some "Sized" | some "MetaSized" | some "PointeeSized"
-    | some "Copy" | some "Unpin" | some "UnsafeUnpin"
-    | some "Freeze" | some "Send" | some "Sync" => true
-    | _ => false
-  | none => false
-
-/-- Non-`Destruct` builtin/auto marker traits matching `Poly/Monomorphize.lean:isDynBuiltinMarkerTrait` (`R18-M1`). -/
-private def isDynBuiltinMarkerTraitLLBC (krate : Crate) (tid : TraitDeclId) : Bool :=
-  match getTraitDecl? krate tid with
-  | some td =>
-    match td.itemMeta.langItem with
-    | some "Sized" | some "MetaSized" | some "PointeeSized"
-    | some "Copy" | some "Unpin" | some "UnsafeUnpin"
-    | some "Freeze" | some "Send" | some "Sync" => true
-    | _ => false
-  | none => false
 
 mutual
   private partial def sameMonoTyList (krate : Crate) (ts1 ts2 : List Ty) (fuel : Nat := 32) : Bool :=
@@ -898,12 +1178,12 @@ mutual
       | .Array e1 l1, .Array e2 l2 =>
         sameMonoTy krate e1 e2 (fuel - 1) && sameConstArg l1 l2
       | .Slice e1, .Slice e2 => sameMonoTy krate e1 e2 (fuel - 1)
-      | .Ref p1 k1 _, .Ref p2 k2 _ => k1 == k2 && sameMonoTy krate p1 p2 (fuel - 1)
+      | .Ref p1 k1, .Ref p2 k2 => k1 == k2 && sameMonoTy krate p1 p2 (fuel - 1)
       | .RawPtr p1 k1, .RawPtr p2 k2 => k1 == k2 && sameMonoTy krate p1 p2 (fuel - 1)
       | .Pattern b1 p1, .Pattern b2 p2 => sameMonoTy krate b1 b2 (fuel - 1) && beqPattern p1 p2
       | .PtrMetadata p1, .PtrMetadata p2 => sameMonoTy krate p1 p2 (fuel - 1)
       | .Scalar s1, .Scalar s2 => s1 == s2
-      | .FnPtr a1 r1 v1 in1 out1 br1 _, .FnPtr a2 r2 v2 in2 out2 br2 _ =>
+      | .FnPtr a1 r1 v1 in1 out1 br1, .FnPtr a2 r2 v2 in2 out2 br2 =>
         a1 == a2 && v1 == v2 && br1 == br2 &&
         (match r1, r2 with
           | none, none => true
@@ -934,7 +1214,7 @@ private def lookupRawLayout (krate : Crate) (triple : String) (td : TypeDecl)
         (ls.find? (fun p => p.1 == triple)).map Prod.snd
       else none
     match matching with
-    | [] => none
+    | [] => td.concretePolyInvariantLayout? krate triple
     | [lay] => some lay
     | first :: rest =>
       if rest.all (· == first) then some first
@@ -954,6 +1234,12 @@ private def arrayCells (elemSize : Nat) (count : Nat)
       for (o, s) in cells do
         out := out ++ [(⟨base + o.raw⟩, s)]
     return out
+
+private def emptyCellsStrategy : LayoutStrategy → UnsafeCellStrategy
+  | .Sized _ _ => .Sized []
+  | .Slice _ _ => .Slice []
+  | .Tuple _ tail => .Tuple [] (emptyCellsStrategy tail)
+  | .TraitObject _ => .TraitObject
 
 private def allCellsStrategy : LayoutStrategy → UnsafeCellStrategy
   | .Sized sz _ =>
@@ -988,6 +1274,66 @@ termination_by l => l.length
 private def normalizeCellIntervals (cells : List (Offset × Size)) : List (Offset × Size) :=
   let nonEmpty := cells.filter (fun c => c.2.raw != 0)
   coalesceCellIntervals (nonEmpty.foldr insertCellInterval [])
+
+private def discWitnessDataChunks (d : Discriminator) (fuel : Nat := 32) : List (Offset × Size) :=
+  match fuel with
+  | 0 => []
+  | fuel' + 1 =>
+    match d with
+    | .Known _ | .Invalid => []
+    | .Branch off vty fb ⟨children⟩ =>
+      (off, vty.size) :: discWitnessDataChunks fb fuel' ++
+        (children.foldl (fun acc (_, sub) => acc ++ discWitnessDataChunks sub fuel') [])
+termination_by structural fuel
+
+private def witnessTyDataChunks (ptrBytes : Nat) (ty : MiniRust.Ty) (fuel : Nat := 32) :
+    List (Offset × Size) :=
+  match fuel with
+  | 0 => []
+  | fuel' + 1 =>
+    match ty with
+    | .Int it =>
+      if it.size.raw > 0 then [(Size.ZERO, it.size)] else []
+    | .Bool =>
+      [(Size.ZERO, Size.fromBytesConst 1)]
+    | .Ptr pt =>
+      match tySizeBytes? ptrBytes (.Ptr pt) with
+      | some sz => if sz > 0 then [(Size.ZERO, ⟨sz.toNat⟩)] else []
+      | none => []
+    | .PatternedPrim base _ =>
+      witnessTyDataChunks ptrBytes base fuel'
+    | .Tuple fields _ none =>
+      normalizeCellIntervals (fields.foldl (fun acc (off, fty) =>
+        acc ++ (witnessTyDataChunks ptrBytes fty fuel').map (fun (o, s) => (⟨off.raw + o.raw⟩, s))) [])
+    | .Tuple _ _ (some _) | .Slice _ | .TraitObject _ => []
+    | .Array elem count =>
+      if count ≤ 0 then []
+      else
+        let ec := witnessTyDataChunks ptrBytes elem fuel'
+        let esz := ((tySizeBytes? ptrBytes elem).getD 0).toNat
+        if esz == 0 || ec.isEmpty then []
+        else if ec == [(Size.ZERO, ⟨esz⟩)] then [(Size.ZERO, ⟨esz * count.toNat⟩)]
+        else
+          normalizeCellIntervals ((List.range count.toNat).foldl (fun acc i =>
+            acc ++ ec.map (fun (o, s) => (⟨i * esz + o.raw⟩, s))) [])
+    | .Union _ chunks _ _ =>
+      normalizeCellIntervals chunks
+    | .Enum ⟨vEntries⟩ _ disc _ _ =>
+      let varTaggerChunks (v : Variant) : List (Offset × Size) :=
+        v.tagger.entries.map fun (off, (ity, _)) => (off, ity.size)
+      match disc with
+      | .Invalid =>
+        normalizeCellIntervals (vEntries.foldl (fun acc (_, v) =>
+          acc ++ witnessTyDataChunks ptrBytes v.ty fuel' ++ varTaggerChunks v) [])
+      | .Known d =>
+        match vEntries.find? (fun p => p.1 == d) with
+        | some (_, v) =>
+          normalizeCellIntervals (witnessTyDataChunks ptrBytes v.ty fuel' ++ varTaggerChunks v)
+        | none => []
+      | .Branch .. =>
+        normalizeCellIntervals (discWitnessDataChunks disc ++ vEntries.foldl (fun acc (_, v) =>
+          acc ++ witnessTyDataChunks ptrBytes v.ty fuel' ++ varTaggerChunks v) [])
+termination_by structural fuel
 
 private def tagFrontierPointeeErr (res : Except String (PointeeInfo × Bool)) :
     Except String (PointeeInfo × Bool) :=
@@ -1033,31 +1379,6 @@ def isSkippableMonoErr (msg : String) : Bool :=
   msg.startsWith "out-of-scope: simd:" ||
   msg.startsWith "out-of-scope: pattern:"
 
-/-- True iff `tid` is one of the standard `Fn`/`FnMut`/`FnOnce` traits. -/
-def isFnTraitDecl (krate : Crate) (tid : TraitDeclId) : Bool :=
-  match getTraitDecl? krate tid with
-  | some td =>
-    td.itemMeta.langItem == some "Fn" ||
-    td.itemMeta.langItem == some "FnMut" ||
-    td.itemMeta.langItem == some "FnOnce"
-  | none => false
-
-/-- True iff `recvTy?` is a `&dyn Fn*` / `*const dyn Fn*` vtable receiver for a `RustCall` fn ptr. -/
-def isFnTraitVTableFnPtr (krate : Crate) (recvTy? : Option Ty) : Bool :=
-  match recvTy? with
-  | some (.Ref (.DynTrait (some tid) _ _ _) _ _)
-  | some (.RawPtr (.DynTrait (some tid) _ _ _) _) => isFnTraitDecl krate tid
-  | _ => false
-
-def checkFnPtrAbi? (krate : Crate) (abi : String) (recvTy? : Option Ty) (isVariadic : Bool) : Except String Unit :=
-  if isVariadic then
-    throw "out-of-scope: c-variadic: C-variadic function pointer"
-  else if abi == "Rust" || abi == "C" ||
-      (abi == "RustCall" && isFnTraitVTableFnPtr krate recvTy?) then
-    return ()
-  else
-    throw s!"out-of-scope: abi: unsupported function pointer ABI `{abi}`"
-
 /-- Match a `TraitDeclId` against a marker trait's lang item. -/
 def isMarkerTraitId (krate : Crate) (tid : TraitDeclId) (langName : String)
     (_coreName : String := "") (_stdName : String := "") : Bool :=
@@ -1070,7 +1391,7 @@ def isMarkerTraitId (krate : Crate) (tid : TraitDeclId) (langName : String)
 partial def isMonoTySized? (krate : Crate) (ty : Ty) (fuel : Nat := 32) : Option Bool :=
   if fuel == 0 then none
   else match normalizeMonoTy krate ty with
-  | .Scalar _ | .Array _ _ | .Ref _ _ _ | .RawPtr _ _ | .FnDef _ | .FnPtr ..
+  | .Scalar _ | .Array _ _ | .Ref _ _ | .RawPtr _ _ | .FnDef _ | .FnPtr ..
   | .Never | .PtrMetadata _ => some true
   | .Slice _ | .DynTrait _ _ _ _ => some false
   | .Pattern b _ => isMonoTySized? krate b (fuel - 1)
@@ -1080,7 +1401,7 @@ partial def isMonoTySized? (krate : Crate) (ty : Ty) (fuel : Nat := 32) : Option
     else match getTypeDecl? krate ref.id with
       | none => none
       | some td =>
-        if td.isBox || td.isNonNull || td.isDynMetadata || td.isPhantomPinned then some true
+        if td.isBox || td.isNonNull || td.isDynMetadata || td.isPhantomData || td.isPhantomPinned || td.isGlobalAlloc then some true
         else if !td.hasNonLtParams && td.markerTraits.isSome then
           td.markerTraits.map (·.isSized)
         else match td.kind with
@@ -1128,7 +1449,7 @@ private partial def unifyPatConst (pat act : ConstExpr)
 private partial def tyHasErasedInfo (krate : Crate) (ty : Ty) (fuel : Nat := 32) : Bool :=
   if fuel == 0 then true
   else match ty with
-    | .FnPtr .. | .FnDef _ | .Ref _ _ _ | .DynTrait _ _ _ _ | .TraitType _ _ _ | .Error _ => true
+    | .FnPtr .. | .FnDef _ | .Ref _ _ | .DynTrait _ _ _ _ | .TraitType _ _ _ | .Error _ => true
     | .Array e _ | .Slice e | .RawPtr e _ | .Pattern e _ | .PtrMetadata e =>
       tyHasErasedInfo krate e (fuel - 1)
     | .Adt ref =>
@@ -1167,7 +1488,7 @@ private partial def unifyPatTy (krate : Crate) (pat act : Ty)
           match unifyPatTy krate e1 e2 tyB constB (fuel - 1) with
           | .matched tyB' constB' => unifyPatConst l1 l2 tyB' constB'
           | other => other
-        | .Ref p1 k1 _, .Ref p2 k2 _ =>
+        | .Ref p1 k1, .Ref p2 k2 =>
           if k1 == k2 then unifyPatTy krate p1 p2 tyB constB (fuel - 1) else .mismatch
         | .RawPtr p1 k1, .RawPtr p2 k2 =>
           if k1 == k2 then unifyPatTy krate p1 p2 tyB constB (fuel - 1) else .mismatch
@@ -1200,279 +1521,6 @@ private partial def unifyPatTy (krate : Crate) (pat act : Ty)
             | other => other
         | _, _ => .mismatch
 
-private def typeDeclRepr? (td : TypeDecl) : Option RawReprOptions :=
-  match td.layouts.head? with
-  | some (_, lay) => some lay.repr
-  | none =>
-    match td.monoLayouts.head? with
-    | some (_, ls) => (ls.head?).map (·.2.repr)
-    | none => none
-
-def krateHasReprCEnum (krate : Crate) : Bool :=
-  krate.typeDecls.any fun tdOpt =>
-    match tdOpt with
-    | some td =>
-      match td.kind with
-      | .Enum vs =>
-        vs.length ≥ 2 ||
-        ((typeDeclRepr? td).map (fun r => r.reprAlgo == .C || r.explicitDiscrType.isSome) |>.getD false)
-      | _ => false
-    | none => false
-
-/-- True iff `ty` is a 1-ZST (`size == 0 && align == 1`), used to determine `rustc_abi`'s
-    `absent` enum variants (`!inhabited && all fields are 1-ZSTs`, `C2-3`). -/
-private def is1ZstMiniTy (ptrBytes : Int) (ty : MiniRust.Ty) (fuel : Nat := 32) : Bool :=
-  match fuel with
-  | 0 => false
-  | fuel' + 1 =>
-    match ty with
-    | .Int _ | .Bool | .Ptr _ | .Slice _ | .TraitObject _ => false
-    | .PatternedPrim inner _ => is1ZstMiniTy ptrBytes inner fuel'
-    | .Tuple _ head none => head.«end».bytes == 0 && head.align.bytes == 1
-    | .Tuple _ _ (some _) => false
-    | .Union _ _ sz al => sz.bytes == 0 && al.bytes == 1
-    | .Enum _ _ _ sz al => sz.bytes == 0 && al.bytes == 1
-    | .Array elem cnt =>
-      let rec elemAlign1 (e : MiniRust.Ty) (af : Nat) : Bool :=
-        match af with
-        | 0 => false
-        | af' + 1 =>
-          match e with
-          | .Bool => true
-          | .Int it => it.size.bytes == 1
-          | .Ptr _ => ptrBytes == 1
-          | .PatternedPrim b _ => elemAlign1 b af'
-          | .Tuple _ h none => h.align.bytes == 1
-          | .Union _ _ _ al | .Enum _ _ _ _ al => al.bytes == 1
-          | .Array inner _ => elemAlign1 inner af'
-          | _ => false
-      if cnt == 0 then elemAlign1 elem fuel'
-      else is1ZstMiniTy ptrBytes elem fuel'
-
-private def isAbsentVariantMiniTy (ptrBytes : Int) (vty : MiniRust.Ty) : Bool :=
-  !tyLayoutInhabited vty &&
-  match vty with
-  | .Tuple flds _ none => flds.all fun (_, fty) => is1ZstMiniTy ptrBytes fty
-  | _ => false
-
-/-- Exact `rustc_abi::Niche::reserve` (`rustc_abi/src/lib.rs:2129-2195`) + `enum_layout.rs:604-615`
-    computation of `tag.valid_range` for a niche-encoded enum, including `!absent` uninhabited
-    niche variants (`C2-3`) as well as nested `untaggedPayloadTree` overrides. Collapses to `.none`
-    whenever the resulting `WrappingRange` agrees with `MiniRust.Ty` alone. -/
-private def computeNicheEnumTreeWithUninhab (ptrBytes : Int) (monoTy : MiniRust.Ty)
-    (orderedDiscs : List Int) (untaggedDisc : Int) (untaggedPayloadTree : ReprCNicheTree) :
-    ReprCNicheTree :=
-  if !tyLayoutInhabited monoTy then .none
-  else match monoTy with
-  | .Enum vmap _ (.Branch tagOff tagIntTy _ _) _ _ =>
-    let tagBytes := tagIntTy.size.bytes
-    let bits := 8 * tagBytes.toNat
-    if bits == 0 || bits > 128 then .none
-    else
-      match vmap.get untaggedDisc with
-      | none => .none
-      | some uvar =>
-        let modVal : Int := (2 : Int) ^ bits
-        let maxVal : Int := modVal - 1
-        match scalarRangeAtOffsetWithTree? ptrBytes uvar.ty untaggedPayloadTree tagOff.bytes tagBytes with
-        | none => .none
-        | some uWith =>
-          let bounds? : Option (Int × Int) := match uWith with
-            | [(lo, hi)] =>
-              if 0 ≤ lo && lo < hi && hi ≤ modVal then some (lo, hi - 1) else none
-            | [(0, end1), (start2, hi2)] =>
-              if hi2 == modVal && 0 < end1 && end1 < start2 && start2 < modVal then
-                some (start2, end1 - 1)
-              else none
-            | _ => none
-          match bounds? with
-          | none => .none
-          | some (vStart, vEnd) =>
-            let uIdx? := (orderedDiscs.zipIdx).findSome? fun (d, i) =>
-              if d == untaggedDisc then some i else none
-            match uIdx? with
-            | none => .none
-            | some uIdx =>
-              let nicheIdxs := (orderedDiscs.zipIdx).filterMap fun (d, i) =>
-                if i == uIdx then none
-                else match vmap.get d with
-                  | some var => if isAbsentVariantMiniTy ptrBytes var.ty then none else some i
-                  | none => none
-              match nicheIdxs.head?, nicheIdxs.getLast? with
-              | some firstIdx, some lastIdx =>
-                let count : Int := Int.ofNat (lastIdx - firstIdx + 1)
-                let available : Int := (((vStart - vEnd - 1) % modVal) + modVal) % modVal
-                if count ≤ 0 || count > available then .none
-                else
-                  let moveStart : Int × Int := ((((vStart - count) % modVal) + modVal) % modVal, vEnd)
-                  let moveEnd : Int × Int := (vStart, (vEnd + count) % modVal)
-                  let halfMod : Int := modVal / 2
-                  let signedAbs (u : Int) : Int :=
-                    let u' := ((u % modVal) + modVal) % modVal
-                    if u' ≥ halfMod then modVal - u' else u'
-                  let (newStart, newEnd) :=
-                    if count == 1 && !(vStart == 0 && vEnd == 1) then
-                      let nextUp := signedAbs (vEnd + 1)
-                      let nextDown := signedAbs (vStart - 1)
-                      if nextDown ≤ nextUp then moveStart else moveEnd
-                    else if vStart > vEnd then
-                      moveEnd
-                    else if vStart ≤ maxVal - vEnd then
-                      if count ≤ vStart then moveStart else moveEnd
-                    else
-                      let end' := (vEnd + count) % modVal
-                      if 1 ≤ end' && end' ≤ vEnd then moveStart else moveEnd
-                  let combWith : List (Int × Int) :=
-                    if newStart ≤ newEnd then [(newStart, newEnd + 1)]
-                    else mergeIntervals [(0, newEnd + 1), (newStart, modVal)]
-                  let mIvs := scalarRangeAtOffsetWithTree? ptrBytes monoTy .none tagOff.bytes tagBytes
-                  if some combWith == mIvs then .none
-                  else .nicheEnum tagOff.bytes tagBytes combWith
-              | _, _ => .none
-  | _ => .none
-
-/-- Compute the exact `ReprCNicheTree` for a concrete LLBC type `ty` paired with its already-lowered
-    `MiniRust.Ty` (`R16-H2`, `R16-H3`, `C2-3`). Calls the exact same shared helpers in `Poly/Syntax.lean`
-    as `Poly/Monomorphize.lean:resolvePoly?`, so oracle keys and monomorphization agree bit-for-bit.
-    Returns `.none` in O(1) when `krate` contains no candidate enums. -/
-private partial def monoReprCNicheTree (krate : Crate) (ti : TargetInfo) (hasReprCEnum : Bool)
-    (ty : Ty) (monoTy : MiniRust.Ty) (fuel : Nat := 64) : ReprCNicheTree :=
-  if !hasReprCEnum || fuel == 0 || !tyHasEnum monoTy then .none
-  else
-    let ptrBytes : Int := Int.ofNat ti.ptrSize
-    match normalizeMonoTy krate ty with
-    | .Array elem _ =>
-      match monoTy with
-      | .Array mElem cnt =>
-        if cnt == 0 then .none
-        else ReprCNicheTree.mkArray (monoReprCNicheTree krate ti hasReprCEnum elem mElem (fuel - 1))
-      | _ => .none
-    | .Pattern base _ =>
-      match monoTy with
-      | .PatternedPrim mBase _ => monoReprCNicheTree krate ti hasReprCEnum base mBase (fuel - 1)
-      | _ => .none
-    | .Adt ref =>
-      if ref.builtin == some .Str || ref.builtin == some .Box then .none
-      else if (match ref.builtin with | some (.Tuple _) => true | _ => false) then
-        match monoTy with
-        | .Tuple tFields _ none =>
-          if tFields.length != ref.generics.types.length then .none
-          else
-            let fts := (tFields.zip ref.generics.types).map fun ((foff, fty), pty) =>
-              (foff.bytes, (tySizeBytes? ptrBytes fty).getD 0,
-                if !tyHasEnum fty then .none
-                else monoReprCNicheTree krate ti hasReprCEnum pty fty (fuel - 1))
-            ReprCNicheTree.mkFields fts
-        | _ => .none
-      else match getTypeDecl? krate ref.id with
-      | none => .none
-      | some td =>
-        if td.isBox || td.isNonNull || td.isDynMetadata || td.isPhantomData || td.isPhantomPinned then .none
-        else match td.kind with
-        | .Alias inner =>
-          monoReprCNicheTree krate ti hasReprCEnum (substTy ref.generics inner) monoTy (fuel - 1)
-        | .Opaque =>
-          if td.isUnsafeWrapper then
-            match monoTy, (effectiveTypeDeclGenerics td ref.generics).types.head? with
-            | .Tuple [(foff, fty)] _ none, some inner =>
-              ReprCNicheTree.mkFields [(foff.bytes, (tySizeBytes? ptrBytes fty).getD 0,
-                if !tyHasEnum fty then .none
-                else monoReprCNicheTree krate ti hasReprCEnum inner fty (fuel - 1))]
-            | _, _ => .none
-          else .none
-        | .Union _ | .Error _ => .none
-        | .Struct fs =>
-          match monoTy with
-          | .Tuple tFields _ none =>
-            if tFields.length != fs.length then .none
-            else
-              let fts := (tFields.zip fs).map fun ((foff, fty), f) =>
-                (foff.bytes, (tySizeBytes? ptrBytes fty).getD 0,
-                  if !tyHasEnum fty then .none
-                  else monoReprCNicheTree krate ti hasReprCEnum (substTy ref.generics f.ty) fty (fuel - 1))
-              ReprCNicheTree.mkFields fts
-          | _ => .none
-        | .Enum vs =>
-          let orderedDiscs := vs.map (·.discriminant.value)
-          let repr? := typeDeclRepr? td
-          if (repr?.map (·.reprAlgo == .C)).getD false then
-            let fallbackTagTy? : Option IntType :=
-              ((repr?.bind (·.explicitDiscrType)).map (IntegerTy.toMini ti.ptrSize)) <|>
-              (vs.head?.map fun v => v.discriminant.ty.toMini ti.ptrSize)
-            computeReprCEnumNicheTree ptrBytes monoTy orderedDiscs fallbackTagTy?
-          else match monoTy with
-          | .Enum vmap _ disc _ _ =>
-            let inhabVars := vmap.entries.filter fun (_, v) => tyLayoutInhabited v.ty (fuel - 1)
-            if inhabVars.length == 1 && (disc matches .Known _) then
-              match inhabVars with
-              | [(liveDisc, liveVar)] =>
-                if liveVar.tagger.entries.isEmpty then
-                  match vs.find? (fun v => v.discriminant.value == liveDisc), liveVar.ty with
-                  | some vd, .Tuple tFields _ none =>
-                    if tFields.length != vd.fields.length then .none
-                    else
-                      let fts := (tFields.zip vd.fields).map fun ((foff, fty), f) =>
-                        (foff.bytes, (tySizeBytes? ptrBytes fty).getD 0,
-                          if !tyHasEnum fty then .none
-                          else monoReprCNicheTree krate ti hasReprCEnum (substTy ref.generics f.ty) fty (fuel - 1))
-                      ReprCNicheTree.mkSinglePayload (ReprCNicheTree.mkFields fts)
-                  | _, _ => .none
-                else .none
-              | _ => .none
-            else
-              match disc with
-              | .Branch tagOff tagIntTy fb children =>
-                let tagBytes := tagIntTy.size.bytes
-                let bits := 8 * tagBytes.toNat
-                let modVal : Int := (2 : Int) ^ bits
-                let untaggedDisc? : Option Int := match fb with
-                  | .Known ud => some ud
-                  | .Invalid =>
-                    -- `TagEncoding::Niche` whose `untagged_variant` is itself `!absent` uninhabited
-                    -- (`translate_types.rs:1053` sets `fallback = Invalid` while emitting `.Invalid`
-                    -- niche/complement ranges into `children`, whereas `TagEncoding::Direct` never emits
-                    -- `.Invalid` children).
-                    if bits == 0 || bits > 128 || !(children.entries.any fun (_, c) => c == .Invalid) then none
-                    else
-                      let cands : List (Int × Int) := orderedDiscs.filterMap fun d =>
-                        match vmap.get d with
-                        | some var =>
-                          if var.tagger.entries.isEmpty && !isAbsentVariantMiniTy ptrBytes var.ty then
-                            match scalarRangeAtOffsetWithTree? ptrBytes var.ty .none tagOff.bytes tagBytes with
-                            | some ivs =>
-                              let validCnt := ivs.foldl (fun acc (lo, hi) => acc + (hi - lo)) (0 : Int)
-                              if !ivs.isEmpty && ivs != [(0, modVal)] && 0 < validCnt && validCnt < modVal then
-                                some (d, validCnt)
-                              else none
-                            | none => none
-                          else none
-                        | none => none
-                      match cands with
-                      | [] => none
-                      | first :: rest =>
-                        some ((rest.foldl (fun (bestD, bestCnt) (d, cnt) =>
-                          if cnt < bestCnt then (d, cnt) else (bestD, bestCnt)) first).1)
-                  | _ => none
-                match untaggedDisc? with
-                | none => .none
-                | some untaggedDisc =>
-                  match vmap.get untaggedDisc, vs.find? (fun v => v.discriminant.value == untaggedDisc) with
-                  | some uvar, some vd =>
-                    match uvar.ty with
-                    | .Tuple tFields _ none =>
-                      if tFields.length != vd.fields.length then .none
-                      else
-                        let fts := (tFields.zip vd.fields).map fun ((foff, fty), f) =>
-                          (foff.bytes, (tySizeBytes? ptrBytes fty).getD 0,
-                            if !tyHasEnum fty then .none
-                            else monoReprCNicheTree krate ti hasReprCEnum (substTy ref.generics f.ty) fty (fuel - 1))
-                        computeNicheEnumTreeWithUninhab ptrBytes monoTy orderedDiscs untaggedDisc (ReprCNicheTree.mkFields fts)
-                    | _ => .none
-                  | _, _ => .none
-              | _ => .none
-          | _ => .none
-    | _ => .none
-
 mutual
   private def llbcTyMentionsTypeVar (vid : Nat) (ty : Ty) (fuel : Nat := 64) : Bool :=
     match fuel with
@@ -1481,9 +1529,9 @@ mutual
       match ty with
       | .TypeVar v => v.depth == 0 && v.id == vid
       | .Scalar _ | .Never | .Error _ => false
-      | .Ref pt _ _ | .RawPtr pt _ | .Array pt _ | .Slice pt | .Pattern pt _ | .PtrMetadata pt =>
+      | .Ref pt _ | .RawPtr pt _ | .Array pt _ | .Slice pt | .Pattern pt _ | .PtrMetadata pt =>
         llbcTyMentionsTypeVar vid pt fuel'
-      | .FnPtr _ ret? _ ins out? _ _ =>
+      | .FnPtr _ ret? _ ins out? _ =>
         (match ret? with | some r => llbcTyMentionsTypeVar vid r fuel' | none => false) ||
         llbcTyListMentionsTypeVar vid ins fuel' ||
         (match out? with | some o => llbcTyMentionsTypeVar vid o fuel' | none => false)
@@ -1593,7 +1641,7 @@ mutual
     | 0 => true
     | fuel' + 1 =>
       match ty with
-      | .TypeVar _ | .Scalar _ | .Ref _ _ _ | .RawPtr _ _ | .FnDef _ | .FnPtr ..
+      | .TypeVar _ | .Scalar _ | .Ref _ _ | .RawPtr _ _ | .FnDef _ | .FnPtr ..
       | .Never | .DynTrait _ _ _ _ | .PtrMetadata _ => false
       | .Array e _ | .Slice e | .Pattern e _ =>
         llbcTyMayProjectTypeArgs krate e fuel'
@@ -1678,7 +1726,7 @@ mutual
     | fuel' + 1 =>
       match ty with
       | .TypeVar v => v.depth == 0 && v.id == vid
-      | .Scalar _ | .Ref _ _ _ | .RawPtr _ _ | .FnDef _ | .FnPtr ..
+      | .Scalar _ | .Ref _ _ | .RawPtr _ _ | .FnDef _ | .FnPtr ..
       | .Never | .DynTrait _ _ _ _ | .PtrMetadata _ => false
       | .Array e len =>
         (includeZeroArray || constIntVal? len != some 0) &&
@@ -1758,7 +1806,7 @@ mutual
     | 0 => true
     | fuel' + 1 =>
       if td.isBox then paramIdx == 1
-      else if td.isNonNull || td.isDynMetadata then false
+      else if td.isNonNull || td.isDynMetadata || td.isPhantomData then false
       else if td.isUnsafeWrapper then paramIdx == 0
       else match td.kind with
       | .Struct fs | .Union fs => llbcFieldListUsesTypeVarByValue krate paramIdx fs fuel' includeZeroArray
@@ -1861,13 +1909,17 @@ private def computePolyMarkerRuleFromImpls (krate : Crate) (td : TypeDecl)
 
 private instance : Inhabited PolyUnpinRule := ⟨.Structural⟩
 
-private def mergeInhabDeps : List Nat → List Nat → List Nat
-  | [], ys => ys
-  | xs, [] => xs
-  | x :: xs, y :: ys =>
-    if x < y then x :: mergeInhabDeps xs (y :: ys)
-    else if y < x then y :: mergeInhabDeps (x :: xs) ys
-    else x :: mergeInhabDeps xs ys
+private def mergeInhabDepsFuel : Nat → List Nat → List Nat → List Nat
+  | 0, xs, ys => xs ++ ys
+  | _ + 1, [], ys => ys
+  | _ + 1, xs, [] => xs
+  | fuel' + 1, x :: xs, y :: ys =>
+    if x < y then x :: mergeInhabDepsFuel fuel' xs (y :: ys)
+    else if y < x then y :: mergeInhabDepsFuel fuel' (x :: xs) ys
+    else x :: mergeInhabDepsFuel fuel' xs ys
+
+private def mergeInhabDeps (xs ys : List Nat) : List Nat :=
+  mergeInhabDepsFuel (xs.length + ys.length) xs ys
 
 private def andInhabRes (a b : Option Bool × List Nat) : Option Bool × List Nat :=
   if (a.1 == some false && a.2.isEmpty) || (b.1 == some false && b.2.isEmpty) then
@@ -1900,30 +1952,16 @@ private def orInhabRes (a b : Option Bool × List Nat) : Option Bool × List Nat
 private abbrev InhabMemoMap :=
   Std.HashMap TypeDeclId (List (List Ty × List ConstExpr × List TraitRef × Option Bool × List Nat))
 
-private structure BoxScanRes where
-  fuelCut : Bool := false
-  cutDecls : List TypeDeclId := []
-  cutImpls : List TraitImplId := []
-  minAnc? : Option Nat := none
-
-private def insertDedupNat (x : Nat) (xs : List Nat) : List Nat :=
-  if xs.contains x then xs else x :: xs
-
-private def mergeDedupNat (xs ys : List Nat) : List Nat :=
-  ys.foldl (fun acc y => insertDedupNat y acc) xs
-
-private def mergeBoxScan (a b : BoxScanRes) : BoxScanRes :=
-  { fuelCut := a.fuelCut || b.fuelCut
-    cutDecls := mergeDedupNat a.cutDecls b.cutDecls
-    cutImpls := mergeDedupNat a.cutImpls b.cutImpls
-    minAnc? := match a.minAnc?, b.minAnc? with
-      | some x, some y => some (min x y)
-      | some x, none => some x
-      | none, some y => some y
-      | none, none => none }
-
-private abbrev BoxScanMemoTy := Ty × List (TypeDeclId × Nat) × List (TraitImplId × Nat)
-private abbrev BoxScanMemoTr := TraitRef × List (TypeDeclId × Nat) × List (TraitImplId × Nat)
+private def staticTailAlign : LayoutStrategy → Nat
+  | .Sized _ al => al.bytes.toNat
+  | .Slice _ al => al.bytes.toNat
+  | .Tuple head tail =>
+    let ta := staticTailAlign tail
+    let capped := match head.packed_align with
+      | some p => min ta p.bytes.toNat
+      | none => ta
+    max head.align.bytes.toNat capped
+  | .TraitObject _ => 1
 
 mutual
   /-- Compute the `PolyUnpinRule` for `core::marker::Unpin` on `td` from its concrete
@@ -1931,7 +1969,7 @@ mutual
   partial def computePolyUnpinRule (krate : Crate) (td : TypeDecl) : PolyUnpinRule := Id.run do
     if td.isPhantomPinned || td.isUnsafePinned then
       return .Always false
-    if td.hasUnconditionalStdUnpin krate || td.isBox || td.isNonNull || td.isDynMetadata || td.isGlobalAlloc then
+    if td.hasUnconditionalStdUnpin krate || td.isBox || td.isNonNull || td.isDynMetadata || td.isGlobalAlloc || td.isRealStdJoinHandle krate then
       return .Always true
     if td.isPhantomData then
       if td.generics.numTypes > 0 then
@@ -1951,7 +1989,10 @@ mutual
     if !td.hasNonLtParams && td.generics.numRegions == 0 then
       if let some mt := td.markerTraits then
         return .Always mt.isUnpin
-    return computePolyMarkerRuleFromImpls krate td krate.customUnpinImpls "Unpin"
+    let rule := computePolyMarkerRuleFromImpls krate td krate.customUnpinImpls "Unpin"
+    if td.isOpaque && !td.isUnsafeWrapper && rule == .Structural then
+      return .Unknown
+    return rule
 
   /-- Compute the `PolyUnpinRule` for `core::marker::UnsafeUnpin` on `td` (RFC 3467 `R28-H1`).
       Does NOT shortcut via Charon's `td.markerTraits`, which omits `UnsafeUnpin`. -/
@@ -1959,18 +2000,21 @@ mutual
     if td.isPhantomPinned || td.isUnsafePinned then
       return .Always false
     if td.isPhantomData || td.isStdNonZero ||
-        td.isBox || td.isNonNull || td.isDynMetadata || td.isGlobalAlloc then
+        td.isBox || td.isNonNull || td.isDynMetadata || td.isGlobalAlloc || td.isRealStdJoinHandle krate then
       return .Always true
     if !td.isUnsafeWrapper && krate.customFreezeImpls.any (fun ti => !ti.isBuiltin && implTargetsAdt ti td.id) then
       return .Unknown
-    return computePolyMarkerRuleFromImpls krate td krate.customUnsafeUnpinImpls "UnsafeUnpin"
+    let rule := computePolyMarkerRuleFromImpls krate td krate.customUnsafeUnpinImpls "UnsafeUnpin"
+    if td.isOpaque && !td.isUnsafeWrapper && rule == .Structural then
+      return .Unknown
+    return rule
 
   /-- Compute the `PolyUnpinRule` for `core::marker::Freeze` on `td`. -/
   partial def computePolyFreezeRule (krate : Crate) (td : TypeDecl) : PolyUnpinRule := Id.run do
     if td.isUnsafeWrapper then
       return .Always false
     if td.isBox || td.isNonNull || td.isDynMetadata || td.isGlobalAlloc ||
-        td.isStdNonZero || td.isPhantomPinned || td.isPhantomData then
+        td.isStdNonZero || td.isPhantomPinned || td.isPhantomData || td.isRealStdJoinHandle krate then
       return .Always true
     if krate.customFreezeImpls.any (fun ti => !ti.isBuiltin && implTargetsAdt ti td.id) then
       return .Unknown
@@ -1983,14 +2027,16 @@ mutual
 
   /-- True iff `td` is a non-alias, non-error ADT whose custom `Unpin`/`UnsafeUnpin`/`Freeze`
       impls lower to an unsupported `PolyUnpinRule.Unknown` (`R41C-H2`, `R42C-M1`), matching
-      `Poly/HasRepr.lean` (allowing `.Unknown` on `.Opaque` strictly for `freezeRule`). -/
+      `Poly/HasRepr.lean` (allowing `.Unknown` on 0-param `.Opaque` strictly for `unsafeUnpinRule`). -/
   partial def typeDeclHasComplexCustomMarkerImpl (krate : Crate) (td : TypeDecl) : Bool :=
     if td.isPhantomPinned || td.isUnsafePinned then false
     else match td.kind with
     | .Alias _ | .Error _ => false
     | .Opaque =>
       computePolyUnpinRule krate td == .Unknown ||
-      computePolyUnsafeUnpinRule krate td == .Unknown
+      computePolyFreezeRule krate td == .Unknown ||
+      ((td.hasNonLtParams || td.generics.numRegions > 0) && computePolyUnsafeUnpinRule krate td == .Unknown) ||
+      (!td.isUnsafeWrapper && krate.customFreezeImpls.any (fun ti => !ti.isBuiltin && implTargetsAdt ti td.id))
     | .Struct _ | .Enum _ | .Union _ =>
       computePolyUnpinRule krate td == .Unknown ||
       computePolyUnsafeUnpinRule krate td == .Unknown ||
@@ -2042,7 +2088,7 @@ mutual
     | .FnPtr abi recvTy? isVariadic .. =>
       checkFnPtrAbi? krate abi recvTy? isVariadic
       return .None
-    | .Scalar _ | .Array _ _ | .Ref _ _ _ | .RawPtr _ _ | .FnDef _
+    | .Scalar _ | .Array _ _ | .Ref _ _ | .RawPtr _ _ | .FnDef _
     | .Never | .PtrMetadata _ => return .None
     | other => throw s!"cannot lower non-monomorphic Ty {repr other}"
 
@@ -2076,7 +2122,7 @@ mutual
         | some (sz, al) => return .Sized ⟨sz⟩ (← mkAlign? al)
         | none => throw s!"unsupported float {f}"
       else throw s!"unsupported float {f}"
-    | .Ref pointee _ _ | .RawPtr pointee _ =>
+    | .Ref pointee _ | .RawPtr pointee _ =>
       let mk ← monoMetaKind? krate pointee (triple := ti.triple)
       let sz := match mk with | .None => ti.ptrSize | _ => ti.ptrSize * 2
       return .Sized ⟨sz⟩ ptrAl
@@ -2130,13 +2176,16 @@ mutual
           return .Sized ⟨sz⟩ ptrAl
       if td.isDynMetadata then
         return .Sized ⟨ti.ptrSize⟩ ptrAl
+      if td.isPhantomData || td.isPhantomPinned || td.isGlobalAlloc then
+        return .Sized Size.ZERO Align.ONE
       let some lay := overrideLay? <|> lookupRawLayout krate ti.triple td ref.generics
         | let isTup := td.itemMeta.isBuiltinTuple || (match ref.builtin with | some (.Tuple _) => true | _ => false)
-          match isTup, td.kind with
+          match isTup || td.isUnsafeWrapper, td.kind with
           | true, .Struct fs =>
             let mut off : Nat := 0
             let mut maxAl : Nat := 1
-            for f in fs do
+            let mut unsizedTail? : Option (Nat × LayoutStrategy) := none
+            for (f, idx) in fs.zipIdx do
               let fty := substTy ref.generics f.ty
               match ← monoLayoutStrategy? krate ti fty (fuel - 1) (allowFloat := allowFloat) with
               | .Sized fsz fal =>
@@ -2144,10 +2193,28 @@ mutual
                 let fOff := if al == 0 then off else ((off + al - 1) / al) * al
                 off := fOff + fsz.bytes.toNat
                 maxAl := max maxAl al
-              | _ => throw s!"missing layout for `{td.itemMeta.name}` (#{ref.id})"
-            let totalSz := if maxAl == 0 then off else ((off + maxAl - 1) / maxAl) * maxAl
-            return .Sized ⟨totalSz⟩ (← mkAlign? maxAl)
-          | _, _ => throw s!"missing layout for `{td.itemMeta.name}` (#{ref.id})"
+              | tail =>
+                if idx + 1 == fs.length then
+                  let tal := staticTailAlign tail
+                  let alignedOff := if tal == 0 then off else ((off + tal - 1) / tal) * tal
+                  unsizedTail? := some (alignedOff, tail)
+                else
+                  throw s!"missing layout for `{td.itemMeta.name}` (#{ref.id})"
+            match unsizedTail? with
+            | some (tailOff, tail) =>
+              return .Tuple { «end» := ⟨tailOff⟩, align := ← mkAlign? maxAl, packed_align := none } tail
+            | none =>
+              let totalSz := if maxAl == 0 then off else ((off + maxAl - 1) / maxAl) * maxAl
+              return .Sized ⟨totalSz⟩ (← mkAlign? maxAl)
+          | _, _ =>
+            if td.isUnsafeWrapper && td.isOpaque then
+              let some inner := effGen.types.head?
+                | throw s!"missing layout for `{td.itemMeta.name}` (#{ref.id})"
+              match ← monoLayoutStrategy? krate ti inner (fuel - 1) (allowFloat := allowFloat) with
+              | .Sized isz ial => return .Sized isz ial
+              | tail => return .Tuple { «end» := Size.ZERO, align := Align.ONE, packed_align := none } tail
+            else
+              throw s!"missing layout for `{td.itemMeta.name}` (#{ref.id})"
       let isNonStruct := match td.kind with | .Union _ | .Enum _ => true | _ => false
       if isNonStruct && (lay.repr.reprAlgo == .Simd || (td.rawReprOptions ti.triple).reprAlgo == .Simd) then
         throw "out-of-scope: simd: #[repr(simd)] types are not modeled"
@@ -2328,7 +2395,7 @@ mutual
     | .DynTrait _ _ clauseTids _ =>
       let (f, u, uu) := dynTraitMarkers krate clauseTids
       return { freeze := f, unpin := u, unsafeUnpin := uu }
-    | .Scalar _ | .Ref _ _ _ | .RawPtr _ _ | .FnDef _ | .FnPtr .. | .Never | .PtrMetadata _ =>
+    | .Scalar _ | .Ref _ _ | .RawPtr _ _ | .FnDef _ | .FnPtr .. | .Never | .PtrMetadata _ =>
       return { freeze := true, unpin := true, unsafeUnpin := true }
     | .Adt ref =>
       if ref.builtin == some .Str then
@@ -2347,7 +2414,7 @@ mutual
         return { freeze := true, unpin := true, unsafeUnpin := true }
       let some td := td? | return { freeze := false, unpin := false, unsafeUnpin := false,
                                      freezeExact := false, unpinExact := false, unsafeUnpinExact := false }
-      if td.isNonNull || td.isDynMetadata || td.isGlobalAlloc || td.isStdNonZero then
+      if td.isNonNull || td.isDynMetadata || td.isGlobalAlloc || td.isStdNonZero || td.isRealStdJoinHandle krate then
         return { freeze := true, unpin := true, unsafeUnpin := true }
       if td.isPhantomPinned then
         return { freeze := true, unpin := false, unsafeUnpin := false }
@@ -2453,8 +2520,11 @@ mutual
                  freezeExact := frEx, unpinExact := upEx, unsafeUnpinExact := uuEx }
         | .Alias inner =>
           monoMarkerTraits? krate (substTy ref.generics inner) (fuel - 1) structVisited' customImplVisited
-        -- Unknown/generic opaque types: conservatively assume !Freeze, !Unpin, !UnsafeUnpin
-        -- (most UB-avoiding) with `exact = false` so callers can emit an audit warning.
+        -- Remaining non-stdlib generic `.Opaque` types without extracted bodies or marker impls:
+        -- fall back to `!Freeze, !Unpin, !UnsafeUnpin` with `exact = false` so callers emit an
+        -- explicit audit warning (relaxing `&T` `Frozen` and `&mut T` `Unpin` protectors may miss
+        -- Tree Borrows aliasing/protector UB unless extracted with `--extract-opaque-bodies` /
+        -- `--extract-foreign-types`).
         | .Opaque | .Error _ =>
           pure { freeze := false, unpin := false, unsafeUnpin := false,
                  freezeExact := false, unpinExact := false, unsafeUnpinExact := false }
@@ -2480,6 +2550,12 @@ mutual
         match ← checkMarkerTraitImpls? krate ref td.itemMeta.name "UnsafeUnpin" krate.customUnsafeUnpinImpls (fuel - 1) structVisited' customImplVisited customImplVisited' with
         | some uuVal => pure (uuVal, true)
         | none => pure (base.unsafeUnpin, base.unsafeUnpinExact)
+      if td.isOpaque && !td.isUnsafeWrapper && !td.isPhantomPinned &&
+          !td.isBox && !td.isNonNull && !td.isDynMetadata &&
+          !td.isGlobalAlloc && !td.isPhantomData then
+        if !finalFrEx || !finalUpEx ||
+            ((td.hasNonLtParams || td.generics.numRegions > 0) && finalUp && !finalUUEx) then
+          throw s!"out-of-scope: opaque-generic-markers: generic opaque type `{td.itemMeta.name}` (#{ref.id}) has unknown Freeze/Unpin marker traits (extract with --extract-foreign-types / --extract-opaque-bodies)"
       return { freeze := finalFr, unpin := finalUp, unsafeUnpin := finalUU,
                freezeExact := finalFrEx, unpinExact := finalUpEx, unsafeUnpinExact := finalUUEx }
     | _ =>
@@ -2498,7 +2574,7 @@ mutual
       Except String UnsafeCellStrategy := do
     if fuel == 0 then throw "monoUnsafeCells? fuel exhausted"
     match normalizeMonoTy krate ty with
-    | .Scalar _ | .Ref _ _ _ | .RawPtr _ _ | .FnDef _ | .FnPtr .. | .Never | .PtrMetadata _ =>
+    | .Scalar _ | .Ref _ _ | .RawPtr _ _ | .FnDef _ | .FnPtr .. | .Never | .PtrMetadata _ =>
       return .Sized []
     | .DynTrait _ _ _ _ => return .TraitObject
     | .Pattern b _ => monoUnsafeCells? krate ti b (fuel - 1) (allowFloat := allowFloat)
@@ -2527,7 +2603,7 @@ mutual
       if td.isBox then
         checkBoxAlloc? krate ti effGen fuel
         return .Sized []
-      if td.isNonNull || td.isDynMetadata then return .Sized []
+      if td.isNonNull || td.isDynMetadata || td.isPhantomData || td.isPhantomPinned || td.isGlobalAlloc || td.isRealStdJoinHandle krate then return .Sized []
       if td.isUnsafeWrapper then
         return allCellsStrategy (← monoLayoutStrategy? krate ti ty (fuel - 1) overrideLay? (allowFloat := allowFloat))
       -- `monoFreezeAndUnpin?` defaults unknown `freeze` conservatively to `false`, so `.ok (true, _, _)`
@@ -2536,21 +2612,26 @@ mutual
       | .ok (true, _, _) =>
         match td.kind with
         | .Enum _ | .Union _ => return .Sized []
-        | .Struct _ | .Opaque =>
+        | .Struct _ =>
           if let .ok .None := monoMetaKind? krate ty (fuel - 1) (triple := ti.triple) then
             return .Sized []
+        | .Opaque =>
+          return emptyCellsStrategy (← monoLayoutStrategy? krate ti ty (fuel - 1) overrideLay? (allowFloat := allowFloat))
         | _ => pure ()
       | _ => pure ()
+      if td.isOpaque then
+        return allCellsStrategy (← monoLayoutStrategy? krate ti ty (fuel - 1) overrideLay? (allowFloat := allowFloat))
       let lay ← match overrideLay? <|> lookupRawLayout krate ti.triple td ref.generics with
         | some l => pure l
         | none =>
           let isTup := td.itemMeta.isBuiltinTuple || (match ref.builtin with | some (.Tuple _) => true | _ => false)
-          match isTup, td.kind with
+          match isTup || td.isUnsafeWrapper, td.kind with
           | true, .Struct fs =>
             let mut off : Nat := 0
             let mut maxAl : Nat := 1
             let mut fieldOffsets : List (Option Nat) := []
-            for f in fs do
+            let mut isUnsized : Bool := false
+            for (f, idx) in fs.zipIdx do
               let fty := substTy ref.generics f.ty
               match ← monoLayoutStrategy? krate ti fty (fuel - 1) (allowFloat := allowFloat) with
               | .Sized fsz fal =>
@@ -2559,11 +2640,18 @@ mutual
                 fieldOffsets := fieldOffsets ++ [some fOff]
                 off := fOff + fsz.bytes.toNat
                 maxAl := max maxAl al
-              | _ => throw s!"missing layout for cells of `{td.itemMeta.name}` (#{ref.id})"
+              | tail =>
+                if idx + 1 == fs.length then
+                  let tal := staticTailAlign tail
+                  let alignedOff := if tal == 0 then off else ((off + tal - 1) / tal) * tal
+                  fieldOffsets := fieldOffsets ++ [some alignedOff]
+                  isUnsized := true
+                else
+                  throw s!"missing layout for cells of `{td.itemMeta.name}` (#{ref.id})"
             let totalSz := if maxAl == 0 then off else ((off + maxAl - 1) / maxAl) * maxAl
             pure {
-              size := some totalSz
-              align := some maxAl
+              size := if isUnsized then none else some totalSz
+              align := if isUnsized then none else some maxAl
               discriminator := none
               inhabited := .True
               variantLayouts := [some { fieldOffsets, inhabited := .True, tagger := [] }]
@@ -2678,7 +2766,7 @@ mutual
     if fuel == 0 then return (none, [])
     else match normalizeMonoTy krate ty with
       | .Never => return (some false, [])
-      | .Ref p _ _ =>
+      | .Ref p _ =>
         if (vtablePointeeTraitId? krate p).isSome then return (some true, [])
         else monoInhabitedM krate ti p (fuel - 1) (refDepth + 1) active none
       | .Pattern b pat =>
@@ -2688,6 +2776,8 @@ mutual
           let patOk := match b, computePrimPattern ti.ptrSize b pat with
             | .Scalar (.Integer it), .ok (some pp) =>
               MiniRust.Ty.isInhabited (.PatternedPrim (.Int (it.toMini ti.ptrSize)) pp)
+            | .Scalar .Char, .ok (some pp) =>
+              MiniRust.Ty.isInhabited (applyPrimPattern IntType.charType pp)
             | _, _ => true
           return if patOk then rBase else (some false, [])
       | .Array elem len =>
@@ -2821,7 +2911,7 @@ mutual
     if fuel == 0 then none
     else match normalizeMonoTy krate ty with
       | .Never | .Slice _ | .DynTrait _ _ _ _ => some false
-      | .Scalar _ | .Ref _ _ _ | .RawPtr _ _ | .FnDef _ | .FnPtr .. | .PtrMetadata _ => some true
+      | .Scalar _ | .Ref _ _ | .RawPtr _ _ | .FnDef _ | .FnPtr .. | .PtrMetadata _ => some true
       | .Pattern b pat =>
         match monoLayoutInhabited krate ti b (fuel - 1) with
         | none => none
@@ -2830,6 +2920,8 @@ mutual
           some (match b, computePrimPattern ti.ptrSize b pat with
             | .Scalar (.Integer it), .ok (some pp) =>
               MiniRust.Ty.isInhabited (.PatternedPrim (.Int (it.toMini ti.ptrSize)) pp)
+            | .Scalar .Char, .ok (some pp) =>
+              MiniRust.Ty.isInhabited (applyPrimPattern IntType.charType pp)
             | _, _ => true)
       | .Array elem len =>
         match constIntVal? len with
@@ -2983,7 +3075,7 @@ mutual
       set ((fuel, ty) :: vTys, vTrs)
     match ty with
     | .Scalar (.Float _) => return true
-    | .Array e _ | .Slice e | .Ref e _ _ | .RawPtr e _ | .Pattern e _ | .PtrMetadata e =>
+    | .Array e _ | .Slice e | .Ref e _ | .RawPtr e _ | .Pattern e _ | .PtrMetadata e =>
       hasFloatInTyM krate e (fuel - 1)
     | .DynTrait _ assocs _ aargs =>
       for (_, _, _, y?) in assocs do
@@ -3092,7 +3184,7 @@ mutual
       checkRefPointeeValidM krate ti e (byValue && !isZero) (fuel - 1)
     | .Slice e | .Pattern e _ =>
       checkRefPointeeValidM krate ti e byValue (fuel - 1)
-    | .Ref inner _ _ | .RawPtr inner _ =>
+    | .Ref inner _ | .RawPtr inner _ =>
       if (vtablePointeeTraitId? krate inner).isNone then
         checkRefPointeeValidM krate ti inner false (fuel - 1)
     | .FnPtr abi recvTy? isVariadic .. =>
@@ -3122,6 +3214,10 @@ mutual
           checkRefPointeeValidM krate ti pt false (fuel - 1)
         return ()
       if td.isDynMetadata then return ()
+      if td.isPhantomData || td.isPhantomPinned || td.isGlobalAlloc then
+        for argT in ref.generics.types do
+          checkRefPointeeValidM krate ti argT false (fuel - 1)
+        return ()
       let isNonStruct := match td.kind with | .Union _ | .Enum _ => true | _ => false
       if isNonStruct && (td.rawReprOptions ti.triple).reprAlgo == .Simd then
         throw "frontier pointee: out-of-scope: simd: #[repr(simd)] types are not modeled"
@@ -3145,17 +3241,31 @@ mutual
         | .Opaque => !td.isUnsafeWrapper
         | _ => false
       for (argT, idx) in ref.generics.types.zipIdx do
-        let argByVal := !canRetryPo && llbcAdtUsesTypeVarByValue krate td idx
+        let argByVal :=
+          if !byValue && td.isOpaque && td.isUnsafeWrapper then false
+          else !canRetryPo && llbcAdtUsesTypeVarByValue krate td idx
         checkRefPointeeValidM krate ti argT argByVal (fuel - 1)
-      if !td.isUnsafeWrapper && (match td.kind with | .Opaque => true | _ => false) &&
-          (lookupRawLayout krate ti.triple td ref.generics).isNone then
-        throw s!"frontier pointee: missing layout for opaque TypeDecl `{td.itemMeta.name}`"
+      let isTup := td.itemMeta.isBuiltinTuple || (match ref.builtin with | some (.Tuple _) => true | _ => false)
+      let needsRawLayout :=
+        !td.isUnsafeWrapper && !isTup &&
+        (match td.kind with | .Struct _ | .Union _ | .Enum _ | .Opaque => true | _ => false)
+      if needsRawLayout && (lookupRawLayout krate ti.triple td ref.generics).isNone then
+        throw s!"frontier pointee: missing layout for TypeDecl `{td.itemMeta.name}` (#{ref.id})"
+      if !byValue && prevSameDecl == 0 && needsRawLayout then
+        if !(ref.generics.constGenerics.all fun c => (constIntVal? c).isSome) then
+          throw "frontier pointee: non-integer const arg"
       match td.kind with
       | .Struct fs | .Union fs =>
+        if !byValue && prevSameDecl == 0 && !isTup then
+          if let .error wErr := monoTy? krate ti (.Adt ref) (min (fuel - 1) 16) (witnessMode := true) then
+            throw s!"frontier pointee: {wErr}"
         if byValue || prevSameDecl < 2 then
           for f in fs do
             checkRefPointeeValidM krate ti (substTy ref.generics f.ty) byValue (fuel - 1)
       | .Enum vs =>
+        if !byValue && prevSameDecl == 0 && !isTup then
+          if let .error wErr := monoTy? krate ti (.Adt ref) (min (fuel - 1) 16) (witnessMode := true) then
+            throw s!"frontier pointee: {wErr}"
         if byValue || prevSameDecl < 2 then
           for v in vs do
             for f in v.fields do
@@ -3164,6 +3274,10 @@ mutual
         if td.isUnsafeWrapper then
           if let some inner := effGen.types.head? then
             checkRefPointeeValidM krate ti inner byValue (fuel - 1)
+        else if td.isRealStdJoinHandle krate then
+          if !byValue && prevSameDecl == 0 then
+            if let .error jErr := monoTy? krate ti (.Adt ref) (min (fuel - 1) 16) then
+              throw s!"frontier pointee: {jErr}"
         else if byValue then
           throw s!"frontier pointee: cannot lower opaque TypeDecl `{td.itemMeta.name}`"
       | .Alias inner =>
@@ -3179,183 +3293,80 @@ mutual
       throw "frontier pointee: unsupported float in pointee"
     (checkRefPointeeValidM krate ti pointee byValue (max fuel 36)).run' ([], fMemo0)
 
-  /-- Recursively validate custom `Box<T, A>` allocators appearing anywhere syntactically inside
-      an ADT instance's type arguments, trait refs, or field types (including inside
-      `PhantomData<Box<T, A>>` or cyclic wrappers), so dead ADTs referencing unsupported custom
-      allocators are skipped cleanly during oracle extraction rather than aborting whole-crate
-      `importLlbc?`. Visited set is keyed on `(declId, normTypes, constGenerics, traitRefs)` (`R24-H3`). -/
-  private partial def checkBoxAllocsInTraitRefM (krate : Crate) (ti : TargetInfo) (tr : TraitRef)
-      (activeTys : List (Nat × Ty) := []) (activeTrs : List (Nat × TraitRef) := [])
-      (depth : Nat := 0) (stackDecls : List TypeDeclId := []) (activeImpls : List TraitImplId := [])
-      (fuel : Nat := 256) :
-      StateT (List BoxScanMemoTy × List BoxScanMemoTr) (Except String) BoxScanRes := do
-    if fuel == 0 then
-      return { fuelCut := true }
-    let (_, vTrs) ← get
-    if let some (_, reqD, reqI) := vTrs.find? (fun (ctr, reqD, reqI) =>
-        beqTraitRef ctr tr &&
-        reqD.all (fun (d, minC) => (stackDecls.filter (· == d)).length >= minC) &&
-        reqI.all (fun (i, minC) => (activeImpls.filter (· == i)).length >= minC)) then
-      return { cutDecls := reqD.map Prod.fst, cutImpls := reqI.map Prod.fst }
-    if let some (ancD, _) := activeTrs.find? (fun (_, x) => beqTraitRef x tr) then
-      return { minAnc? := some ancD }
-    let activeTrs' := (depth, tr) :: activeTrs
-    let nextDepth := depth + 1
-    let mut res : BoxScanRes := {}
-    match tr.kind with
-    | .TraitImpl iref =>
-      for t in iref.generics.types do
-        res := mergeBoxScan res (← checkBoxAllocsInTyM krate ti t activeTys activeTrs' nextDepth stackDecls activeImpls (fuel - 1))
-      for sub in iref.generics.traitRefs do
-        res := mergeBoxScan res (← checkBoxAllocsInTraitRefM krate ti sub activeTys activeTrs' nextDepth stackDecls activeImpls (fuel - 1))
-      if (activeImpls.filter (· == iref.id)).length < 2 then
-        if let some timpl := getTraitImpl? krate iref.id then
-          let activeImpls' := iref.id :: activeImpls
-          for (_, assocTy) in timpl.types do
-            res := mergeBoxScan res (← checkBoxAllocsInTyM krate ti (substTy iref.generics assocTy) activeTys activeTrs' nextDepth stackDecls activeImpls' (fuel - 1))
-      else
-        res := mergeBoxScan res { cutImpls := [iref.id] }
-    | .ParentClause b _ =>
-      res := mergeBoxScan res (← checkBoxAllocsInTraitRefM krate ti b activeTys activeTrs' nextDepth stackDecls activeImpls (fuel - 1))
-    | .ItemClause b _ _ g =>
-      res := mergeBoxScan res (← checkBoxAllocsInTraitRefM krate ti b activeTys activeTrs' nextDepth stackDecls activeImpls (fuel - 1))
-      for t in g.types do
-        res := mergeBoxScan res (← checkBoxAllocsInTyM krate ti t activeTys activeTrs' nextDepth stackDecls activeImpls (fuel - 1))
-      for sub in g.traitRefs do
-        res := mergeBoxScan res (← checkBoxAllocsInTraitRefM krate ti sub activeTys activeTrs' nextDepth stackDecls activeImpls (fuel - 1))
-    | .BuiltinOrAuto _ ps ts _ =>
-      for p in ps do
-        res := mergeBoxScan res (← checkBoxAllocsInTraitRefM krate ti p activeTys activeTrs' nextDepth stackDecls activeImpls (fuel - 1))
-      for (_, t) in ts do
-        res := mergeBoxScan res (← checkBoxAllocsInTyM krate ti t activeTys activeTrs' nextDepth stackDecls activeImpls (fuel - 1))
-    | _ => pure ()
-    for t in tr.traitGenerics.types do
-      res := mergeBoxScan res (← checkBoxAllocsInTyM krate ti t activeTys activeTrs' nextDepth stackDecls activeImpls (fuel - 1))
-    for sub in tr.traitGenerics.traitRefs do
-      res := mergeBoxScan res (← checkBoxAllocsInTraitRefM krate ti sub activeTys activeTrs' nextDepth stackDecls activeImpls (fuel - 1))
-    let closedHere : Bool := !res.fuelCut && (match res.minAnc? with | none => true | some d => d >= depth)
-    if closedHere then
-      let (vTys', vTrs') ← get
-      let reqD := res.cutDecls.map fun d => (d, (stackDecls.filter (· == d)).length)
-      let reqI := res.cutImpls.map fun i => (i, (activeImpls.filter (· == i)).length)
-      let exactSame := vTrs'.any (fun (ctr, oldD, oldI) => beqTraitRef ctr tr && oldD == reqD && oldI == reqI)
-      if !exactSame && vTrs'.length < 4096 then
-        set (vTys', (tr, reqD, reqI) :: vTrs')
-    let outAnc? : Option Nat := match res.minAnc? with
-      | some d => if d < depth then some d else none
-      | none => none
-    return { res with minAnc? := outAnc? }
+  private partial def hasCustomBoxAllocInKey? (nk : NominalTyKey) (fuel : Nat := 32) : Option String :=
+    match fuel with
+    | 0 => none
+    | fuel' + 1 =>
+      match nk with
+      | .box _ (some ak) =>
+        some s!"out-of-scope: custom-box-allocator: only alloc::alloc::Global is supported for Box<T, A> (got {repr ak})"
+      | .box p none => hasCustomBoxAllocInKey? p fuel'
+      | .ref _ p | .rawPtr _ p | .nonNull p | .dynMetadata p
+      | .array p _ | .slice p | .pattern p _ | .ptrMetadata p => hasCustomBoxAllocInKey? p fuel'
+      | .fnDef (.fun _ ts _) | .fnDef (.builtin _ ts _) =>
+        ts.findSome? (hasCustomBoxAllocInKey? · fuel')
+      | .fnDef (.trait _ _ sk ts _) =>
+        (sk.bind (hasCustomBoxAllocInKey? · fuel')) <|> ts.findSome? (hasCustomBoxAllocInKey? · fuel')
+      | .fnPtr _ ins out? _ =>
+        ins.findSome? (hasCustomBoxAllocInKey? · fuel') <|> (out?.bind (hasCustomBoxAllocInKey? · fuel'))
+      | .dynTrait _ _ _ _ _ _ assocs ata =>
+        assocs.findSome? (fun (_, _, _, nk?) => nk?.bind (hasCustomBoxAllocInKey? · fuel')) <|>
+        ata.findSome? (fun a? => a?.bind fun (ts, _) => ts.findSome? (hasCustomBoxAllocInKey? · fuel'))
+      | .adt _ ts _ => ts.findSome? (hasCustomBoxAllocInKey? · fuel')
+      | _ => none
 
-  private partial def checkBoxAllocsInTyM (krate : Crate) (ti : TargetInfo) (ty : Ty)
-      (activeTys : List (Nat × Ty) := []) (activeTrs : List (Nat × TraitRef) := [])
-      (depth : Nat := 0) (stackDecls : List TypeDeclId := []) (activeImpls : List TraitImplId := [])
-      (fuel : Nat := 256) :
-      StateT (List BoxScanMemoTy × List BoxScanMemoTr) (Except String) BoxScanRes := do
-    if fuel == 0 then
-      return { fuelCut := true }
-    let (vTys, _) ← get
-    if let some (_, reqD, reqI) := vTys.find? (fun (ct, reqD, reqI) =>
-        beqTy ct ty &&
-        reqD.all (fun (d, minC) => (stackDecls.filter (· == d)).length >= minC) &&
-        reqI.all (fun (i, minC) => (activeImpls.filter (· == i)).length >= minC)) then
-      return { cutDecls := reqD.map Prod.fst, cutImpls := reqI.map Prod.fst }
-    if let some (ancD, _) := activeTys.find? (fun (_, t) => beqTy t ty) then
-      return { minAnc? := some ancD }
-    let activeTys' := (depth, ty) :: activeTys
-    let nextDepth := depth + 1
-    let mut res : BoxScanRes := {}
-    let normTy := normalizeMonoTy krate ty
-    match normTy with
-    | .Array e _ | .Slice e | .Ref e _ _ | .RawPtr e _ | .Pattern e _ | .PtrMetadata e =>
-      res := mergeBoxScan res (← checkBoxAllocsInTyM krate ti e activeTys' activeTrs nextDepth stackDecls activeImpls (fuel - 1))
-    | .DynTrait _ assocs _ aargs =>
-      for (_, _, _, aty?) in assocs do
-        if let some aty := aty? then
-          res := mergeBoxScan res (← checkBoxAllocsInTyM krate ti aty activeTys' activeTrs nextDepth stackDecls activeImpls (fuel - 1))
-      for p? in aargs do
-        if let some (ts, _) := p? then
-          for t in ts do
-            res := mergeBoxScan res (← checkBoxAllocsInTyM krate ti t activeTys' activeTrs nextDepth stackDecls activeImpls (fuel - 1))
-    | .TraitType tr _ g =>
-      res := mergeBoxScan res (← checkBoxAllocsInTraitRefM krate ti tr activeTys' activeTrs nextDepth stackDecls activeImpls (fuel - 1))
-      for t in g.types do
-        res := mergeBoxScan res (← checkBoxAllocsInTyM krate ti t activeTys' activeTrs nextDepth stackDecls activeImpls (fuel - 1))
-      for sub in g.traitRefs do
-        res := mergeBoxScan res (← checkBoxAllocsInTraitRefM krate ti sub activeTys' activeTrs nextDepth stackDecls activeImpls (fuel - 1))
-    | .Adt ref =>
-      let td? := getTypeDecl? krate ref.id
-      let effGen := match td? with
-        | some td => effectiveTypeDeclGenerics td ref.generics
-        | none => ref.generics
-      let isBox := ref.builtin == some .Box ||
-        (td?.map TypeDecl.isBox |>.getD false)
-      if isBox then
-        liftM (checkBoxAlloc? krate ti effGen fuel)
-      let scanGen :=
-        if isBox || (td?.map (fun td => td.isNonNull || td.isDynMetadata || td.isPhantomData || td.isUnsafeWrapper) |>.getD false) then
-          effGen
-        else ref.generics
-      for t in scanGen.types do
-        res := mergeBoxScan res (← checkBoxAllocsInTyM krate ti t activeTys' activeTrs nextDepth stackDecls activeImpls (fuel - 1))
-      for tr in scanGen.traitRefs do
-        res := mergeBoxScan res (← checkBoxAllocsInTraitRefM krate ti tr activeTys' activeTrs nextDepth stackDecls activeImpls (fuel - 1))
-      if !isBox && ref.builtin != some .Str then
-        if let some td := td? then
-          if !td.isNonNull && !td.isDynMetadata && !td.isPhantomData then
-            let prevSameDecl := (stackDecls.filter (· == ref.id)).length
-            let stackDecls' := ref.id :: stackDecls
-            match td.kind with
-            | .Struct fs | .Union fs =>
-              if prevSameDecl < 2 then
-                for f in fs do
-                  res := mergeBoxScan res (← checkBoxAllocsInTyM krate ti (substTy ref.generics f.ty) activeTys' activeTrs nextDepth stackDecls' activeImpls (fuel - 1))
-              else
-                res := mergeBoxScan res { cutDecls := [ref.id] }
-            | .Enum vs =>
-              if prevSameDecl < 2 then
-                for v in vs do
-                  for f in v.fields do
-                    res := mergeBoxScan res (← checkBoxAllocsInTyM krate ti (substTy ref.generics f.ty) activeTys' activeTrs nextDepth stackDecls' activeImpls (fuel - 1))
-              else
-                res := mergeBoxScan res { cutDecls := [ref.id] }
-            | .Alias inner =>
-              res := mergeBoxScan res (← checkBoxAllocsInTyM krate ti (substTy ref.generics inner) activeTys' activeTrs nextDepth stackDecls activeImpls (fuel - 1))
-            | _ => pure ()
-    | _ => pure ()
-    let closedHere : Bool := !res.fuelCut && (match res.minAnc? with | none => true | some d => d >= depth)
-    if closedHere then
-      let (vTys', vTrs') ← get
-      let reqD := res.cutDecls.map fun d => (d, (stackDecls.filter (· == d)).length)
-      let reqI := res.cutImpls.map fun i => (i, (activeImpls.filter (· == i)).length)
-      let exactSame := vTys'.any (fun (ct, oldD, oldI) => beqTy ct ty && oldD == reqD && oldI == reqI)
-      if !exactSame && vTys'.length < 4096 then
-        set ((ty, reqD, reqI) :: vTys', vTrs')
-    let outAnc? : Option Nat := match res.minAnc? with
-      | some d => if d < depth then some d else none
-      | none => none
-    return { res with minAnc? := outAnc? }
+  private partial def hasCustomBoxAllocInTraitKey? (tk : TraitArgKey) (fuel : Nat := 32) : Option String :=
+    match fuel with
+    | 0 => none
+    | fuel' + 1 =>
+      match tk with
+      | .impl _ ts _ trs =>
+        ts.findSome? (hasCustomBoxAllocInKey? ·) <|>
+        trs.findSome? (fun t? => t?.bind (hasCustomBoxAllocInTraitKey? · fuel'))
+      | .builtin _ assocs =>
+        assocs.findSome? (fun (_, nk) => hasCustomBoxAllocInKey? nk)
+      | .dyn _ _ nsa? =>
+        nsa?.bind fun (ts, _) => ts.findSome? (hasCustomBoxAllocInKey? ·)
 
-  partial def checkBoxAllocsInAdt? (krate : Crate) (ti : TargetInfo) (td : TypeDecl)
-      (g : GenericArgs) : Except String Unit :=
-    (do
-      let effGen :=
-        if td.isBox || td.isNonNull || td.isDynMetadata || td.isPhantomData || td.isUnsafeWrapper then
-          effectiveTypeDeclGenerics td g
-        else g
-      let initStack := [td.id]
-      for t in effGen.types do
-        let _ ← checkBoxAllocsInTyM krate ti t [] [] 0 initStack []
-      for tr in effGen.traitRefs do
-        let _ ← checkBoxAllocsInTraitRefM krate ti tr [] [] 0 initStack []
-      match td.kind with
-      | .Struct fs | .Union fs =>
-        for f in fs do
-          let _ ← checkBoxAllocsInTyM krate ti (substTy g f.ty) [] [] 0 initStack []
-      | .Enum vs =>
-        for v in vs do
-          for f in v.fields do
-            let _ ← checkBoxAllocsInTyM krate ti (substTy g f.ty) [] [] 0 initStack []
-      | _ => return ()).run' ([], [])
+  private partial def keyHasUnsupportedOrUnknown (nk : NominalTyKey) (fuel : Nat := 32) : Bool :=
+    match fuel with
+    | 0 => true
+    | fuel' + 1 =>
+      match nk with
+      | .unsupported _ | .unknown => true
+      | .int _ _ | .bool | .char | .rawByte | .never | .str | .vtablePtr _ | .float _ => false
+      | .ref _ p | .rawPtr _ p | .nonNull p | .dynMetadata p
+      | .array p _ | .slice p | .pattern p _ | .ptrMetadata p => keyHasUnsupportedOrUnknown p fuel'
+      | .box p a? =>
+        keyHasUnsupportedOrUnknown p fuel' || (a?.map (keyHasUnsupportedOrUnknown · fuel') |>.getD false)
+      | .fnDef .generic => false
+      | .fnDef (.fun _ ts _) | .fnDef (.builtin _ ts _) =>
+        ts.any (keyHasUnsupportedOrUnknown · fuel')
+      | .fnDef (.trait _ _ sk ts _) =>
+        (sk.map (keyHasUnsupportedOrUnknown · fuel') |>.getD false) ||
+        ts.any (keyHasUnsupportedOrUnknown · fuel')
+      | .fnPtr _ ins out? _ =>
+        ins.any (keyHasUnsupportedOrUnknown · fuel') ||
+        (out?.map (keyHasUnsupportedOrUnknown · fuel') |>.getD false)
+      | .dynTrait _ _ _ _ _ _ assocs ata =>
+        assocs.any (fun (_, _, _, nk?) => nk?.map (keyHasUnsupportedOrUnknown · fuel') |>.getD false) ||
+        ata.any (fun a? => match a? with | some (ts, _) => ts.any (keyHasUnsupportedOrUnknown · fuel') | none => false)
+      | .adt _ ts _ => ts.any (keyHasUnsupportedOrUnknown · fuel')
+
+  private partial def traitKeyHasUnsupportedOrUnknown (tk : TraitArgKey) (fuel : Nat := 32) : Bool :=
+    match fuel with
+    | 0 => true
+    | fuel' + 1 =>
+      match tk with
+      | .impl _ ts _ trs =>
+        ts.any (keyHasUnsupportedOrUnknown ·) ||
+        trs.any (fun t? => match t? with | some t => traitKeyHasUnsupportedOrUnknown t fuel' | none => false)
+      | .builtin _ assocs =>
+        assocs.any (fun (_, nk) => keyHasUnsupportedOrUnknown nk)
+      | .dyn _ _ nsa? =>
+        match nsa? with
+        | some (ts, _) => ts.any (keyHasUnsupportedOrUnknown ·)
+        | none => false
 
   /-- True iff a `pointeeOnly` element `ty` of `[ty; 0]` has exact marker traits (`R23-H2`) AND
       matches `buildConcreteOracle`'s emission rules so an enclosing full entry will pass `HasRepr`
@@ -3385,22 +3396,186 @@ mutual
           (match monoPointeeInfo? krate ti ty (fuel - 1) with | .ok (_, true) => true | _ => false)
         | .Struct _ | .Union _ =>
           !(ref.generics.types.any (hasFloatInTy krate) || ref.generics.traitRefs.any (hasFloatInTraitRef krate)) &&
-          (checkBoxAllocsInAdt? krate ti td ref.generics).isOk &&
+          !(ref.generics.types.any fun t => (hasCustomBoxAllocInKey? (llbcNominalTyKey krate ti.ptrSize t)).isSome) &&
           (lookupRawLayout krate ti.triple td ref.generics).isSome &&
           (match monoPointeeInfo? krate ti ty (fuel - 1) with | .ok (_, true) => true | _ => false) &&
           (ref.generics.constGenerics.all fun c => (constIntVal? c).isSome) &&
-          (ref.generics.traitRefs.all fun tr => (monoResolvedTraitRef? krate ti tr (fuel - 1)).isOk) &&
+          (ref.generics.traitRefs.all fun tr =>
+            match llbcTraitArgKey? krate ti.ptrSize tr (fuel - 1) with
+            | .ok (some tk) => (hasCustomBoxAllocInTraitKey? tk).isNone
+            | .ok none => true
+            | .error _ => false) &&
           (ref.generics.types.all fun t =>
             (monoTy? krate ti t (fuel - 1)).isOk || zeroLenElemCanBePointeeOnly? krate ti t (fuel - 1))
         | .Enum _ =>
           !(ref.generics.types.any (hasFloatInTy krate) || ref.generics.traitRefs.any (hasFloatInTraitRef krate)) &&
-          (checkBoxAllocsInAdt? krate ti td ref.generics).isOk &&
+          !(ref.generics.types.any fun t => (hasCustomBoxAllocInKey? (llbcNominalTyKey krate ti.ptrSize t)).isSome) &&
           (lookupRawLayout krate ti.triple td ref.generics).isSome &&
           (match monoPointeeInfo? krate ti ty (fuel - 1) with | .ok (_, true) => true | _ => false) &&
           (ref.generics.constGenerics.all fun c => (constIntVal? c).isSome) &&
-          (ref.generics.traitRefs.all fun tr => (monoResolvedTraitRef? krate ti tr (fuel - 1)).isOk) &&
+          (ref.generics.traitRefs.all fun tr =>
+            match llbcTraitArgKey? krate ti.ptrSize tr (fuel - 1) with
+            | .ok (some tk) => (hasCustomBoxAllocInTraitKey? tk).isNone
+            | .ok none => true
+            | .error _ => false) &&
           (ref.generics.types.all fun t => (monoTy? krate ti t (fuel - 1)).isOk)
     | _ => false
+
+  private partial def tyHasUnbackedOpaqueInhab (krate : Crate) (ti : TargetInfo) (ty : Ty) (fuel : Nat := 24) : Bool :=
+    if fuel == 0 then false
+    else match normalizeMonoTy krate ty with
+      | .Array elem len =>
+        if constIntVal? len == some 0 then false
+        else tyHasUnbackedOpaqueInhab krate ti elem (fuel - 1)
+      | .Pattern base _ => tyHasUnbackedOpaqueInhab krate ti base (fuel - 1)
+      | .Ref pt _ =>
+        if (vtablePointeeTraitId? krate pt).isSome then false
+        else tyHasUnbackedOpaqueInhab krate ti pt (fuel - 1)
+      | .Adt ref =>
+        if ref.builtin == some .Str then false
+        else
+          let td? := getTypeDecl? krate ref.id
+          let effGen := match td? with
+            | some td => effectiveTypeDeclGenerics td ref.generics
+            | none => ref.generics
+          if ref.builtin == some .Box then
+            let ptBad := match effGen.types.head? with
+              | some pt => tyHasUnbackedOpaqueInhab krate ti pt (fuel - 1)
+              | none => false
+            let allocBad := match effGen.types[1]? with
+              | some al => tyHasUnbackedOpaqueInhab krate ti al (fuel - 1)
+              | none => false
+            ptBad || allocBad
+          else match td? with
+            | none => true
+            | some td =>
+              if td.isBox then
+                let ptBad := match effGen.types.head? with
+                  | some pt => tyHasUnbackedOpaqueInhab krate ti pt (fuel - 1)
+                  | none => false
+                let allocBad := match effGen.types[1]? with
+                  | some al => tyHasUnbackedOpaqueInhab krate ti al (fuel - 1)
+                  | none => false
+                ptBad || allocBad
+              else if td.isNonNull || td.isDynMetadata || td.isPhantomPinned || td.isGlobalAlloc then
+                false
+              else if td.isUnsafeWrapper || td.isPhantomData then
+                match effGen.types.head? with
+                | some inner => tyHasUnbackedOpaqueInhab krate ti inner (fuel - 1)
+                | none => false
+              else if typeDeclHasComplexCustomMarkerImpl krate td then
+                true
+              else match td.kind with
+                | .Union _ => false
+                | .Alias inner => tyHasUnbackedOpaqueInhab krate ti (substTy ref.generics inner) (fuel - 1)
+                | .Struct fs =>
+                  fs.any fun f => tyHasUnbackedOpaqueInhab krate ti (substTy ref.generics f.ty) (fuel - 1)
+                | .Enum vs =>
+                  !(vs.any (·.fields.isEmpty)) &&
+                  vs.any fun v => v.fields.any fun f => tyHasUnbackedOpaqueInhab krate ti (substTy ref.generics f.ty) (fuel - 1)
+                | .Opaque =>
+                  let hasEntry :=
+                    !typeDeclHasComplexCustomMarkerImpl krate td &&
+                    !(ref.generics.types.any (hasFloatInTy krate) || ref.generics.traitRefs.any (hasFloatInTraitRef krate)) &&
+                    !(ref.generics.types.any fun t => (hasCustomBoxAllocInKey? (llbcNominalTyKey krate ti.ptrSize t)).isSome) &&
+                    (ref.generics.constGenerics.all fun c => (constIntVal? c).isSome) &&
+                    (ref.generics.traitRefs.all fun tr =>
+                      match llbcTraitArgKey? krate ti.ptrSize tr (fuel - 1) with
+                      | .ok (some tk) => (hasCustomBoxAllocInTraitKey? tk).isNone
+                      | .ok none => true
+                      | .error _ => false) &&
+                    (ref.generics.types.all fun argT =>
+                      (monoTy? krate ti argT (fuel - 1) (witnessMode := true)).isOk ||
+                      (monoPointeeInfo? krate ti argT (fuel - 1) (allowFloat := true)).isOk) &&
+                    match lookupRawLayout krate ti.triple td ref.generics with
+                    | none => false
+                    | some rawLay =>
+                      if td.isRealStdJoinHandle krate then
+                        (monoTy? krate ti (.Adt ref) (fuel - 1) (overrideLay? := some rawLay)).isOk &&
+                        (monoPointeeInfoWithStatus? krate ti (.Adt ref) (fuel - 1) (overrideLay? := some rawLay)).isOk
+                      else
+                        (monoPointeeInfoWithStatus? krate ti (.Adt ref) (fuel - 1) (overrideLay? := some rawLay)).isOk
+                  !hasEntry
+                | .Error _ => true
+      | .TypeVar _ | .Error _ => true
+      | _ => false
+
+  private partial def tyHasUnbackedOpaqueCutoff (krate : Crate) (ti : TargetInfo) (ty : Ty)
+      (needInhab : Bool := true) (needMarkers : Bool := true) (fuel : Nat := 24) : Bool :=
+    if !needInhab && !needMarkers then false
+    else if fuel == 0 then true
+    else match normalizeMonoTy krate ty with
+      | .Array elem len =>
+        let nextInhab := needInhab && !(constIntVal? len == some 0)
+        tyHasUnbackedOpaqueCutoff krate ti elem nextInhab needMarkers (fuel - 1)
+      | .Slice elem | .Pattern elem _ =>
+        tyHasUnbackedOpaqueCutoff krate ti elem needInhab needMarkers (fuel - 1)
+      | .Ref pt _ =>
+        if (vtablePointeeTraitId? krate pt).isSome || !needInhab then false
+        else tyHasUnbackedOpaqueCutoff krate ti pt true false (fuel - 1)
+      | .PtrMetadata pt =>
+        if !needInhab then false
+        else tyHasUnbackedOpaqueCutoff krate ti pt true false (fuel - 1)
+      | .Adt ref =>
+        if ref.builtin == some .Str then false
+        else
+          let td? := getTypeDecl? krate ref.id
+          let effGen := match td? with
+            | some td => effectiveTypeDeclGenerics td ref.generics
+            | none => ref.generics
+          if ref.builtin == some .Box then
+            if !needInhab then false
+            else
+              let ptBad := match effGen.types.head? with
+                | some pt => tyHasUnbackedOpaqueCutoff krate ti pt true false (fuel - 1)
+                | none => true
+              let allocBad := match effGen.types[1]? with
+                | some al => tyHasUnbackedOpaqueCutoff krate ti al true false (fuel - 1)
+                | none => false
+              ptBad || allocBad
+          else match td? with
+            | none => true
+            | some td =>
+              if td.isBox then
+                if !needInhab then false
+                else
+                  let ptBad := match effGen.types.head? with
+                    | some pt => tyHasUnbackedOpaqueCutoff krate ti pt true false (fuel - 1)
+                    | none => true
+                  let allocBad := match effGen.types[1]? with
+                    | some al => tyHasUnbackedOpaqueCutoff krate ti al true false (fuel - 1)
+                    | none => false
+                  ptBad || allocBad
+              else if td.isNonNull || td.isDynMetadata || td.isPhantomPinned || td.isGlobalAlloc then
+                false
+              else if td.isPhantomData then
+                if !needMarkers then false
+                else match effGen.types.head? with
+                  | some inner => tyHasUnbackedOpaqueCutoff krate ti inner false true (fuel - 1)
+                  | none => false
+              else if td.isUnsafeWrapper then
+                match effGen.types.head? with
+                | some inner => tyHasUnbackedOpaqueCutoff krate ti inner needInhab needMarkers (fuel - 1)
+                | none => true
+              else if typeDeclHasComplexCustomMarkerImpl krate td then
+                true
+              else match td.kind with
+                | .Alias inner =>
+                  tyHasUnbackedOpaqueCutoff krate ti (substTy ref.generics inner) needInhab needMarkers (fuel - 1)
+                | .Struct fs | .Union fs =>
+                  fs.any fun f =>
+                    tyHasUnbackedOpaqueCutoff krate ti (substTy ref.generics f.ty) needInhab needMarkers (fuel - 1)
+                | .Enum vs =>
+                  let nextInhab := needInhab && !(vs.any (·.fields.isEmpty))
+                  if !nextInhab && !needMarkers then false
+                  else
+                    vs.any fun v => v.fields.any fun f =>
+                      tyHasUnbackedOpaqueCutoff krate ti (substTy ref.generics f.ty) nextInhab needMarkers (fuel - 1)
+                | .Opaque =>
+                  tyHasUnbackedOpaqueInhab krate ti (.Adt ref) fuel
+                | .Error _ => true
+      | .Scalar (.Float _) | .TypeVar _ | .Error _ | .DynTrait .. | .TraitType .. => true
+      | _ => false
 
   partial def monoTy? (krate : Crate) (ti : TargetInfo) (ty : Ty) (fuel : Nat := 32)
       (overrideLay? : Option RawLayout := none) (witnessMode : Bool := false) :
@@ -3432,18 +3607,23 @@ mutual
         else
           throw err
     | .Slice elem => return .Slice (← monoTy? krate ti elem (fuel - 1) (witnessMode := witnessMode))
-    | .Ref pointee rk _ =>
+    | .Ref pointee rk =>
       if let some vtTid := vtablePointeeTraitId? krate pointee then
         return .Ptr (.VTablePtr ⟨⟨UInt32.ofNat vtTid⟩⟩)
       if witnessMode then
+        if tyHasUnbackedOpaqueInhab krate ti pointee 24 then
+          throw "frontier pointee: unbacked opaque in witness pointer target"
         match monoPointeeInfo? krate ti pointee (fuel - 1) with
         | .ok (pi, _) => return .Ptr (.Ref rk.toMini pi)
         | .error err =>
-          if isSkippableMonoErr err || err.startsWith "frontier pointee: " then
+          if (isSkippableMonoErr err || err.startsWith "frontier pointee: ") &&
+              !tyHasUnbackedOpaqueInhab krate ti pointee 24 then
             let mk ← monoMetaKind? krate pointee (triple := ti.triple)
             let some inh := monoInhabited? krate ti pointee 48
               | throw "frontier pointee: inhabitedness depth limit"
             return .Ptr (.Ref rk.toMini (cutoffStubPointeeInfo mk inh))
+          else if isSkippableMonoErr err || err.startsWith "frontier pointee: " then
+            throw s!"frontier pointee: {err}"
           else
             throw err
       else
@@ -3471,7 +3651,7 @@ mutual
     | .Pattern base pat =>
       let mBase ← monoTy? krate ti base (fuel - 1) (witnessMode := witnessMode)
       match ← computePrimPattern ti.ptrSize base pat with
-      | some pp => return .PatternedPrim mBase pp
+      | some pp => return applyPrimPattern mBase pp
       | none => return mBase
     | .Adt ref =>
       if !witnessMode && (ref.generics.types.any (hasFloatInTy krate) || ref.generics.traitRefs.any (hasFloatInTraitRef krate)) then
@@ -3486,14 +3666,19 @@ mutual
         if let some pt := effGen.types.head? then
           checkBoxAlloc? krate ti effGen fuel
           if witnessMode then
+            if tyHasUnbackedOpaqueInhab krate ti pt 24 then
+              throw "frontier pointee: unbacked opaque in witness pointer target"
             match monoPointeeInfo? krate ti pt (fuel - 1) with
             | .ok (pi, _) => return .Ptr (.Box pi)
             | .error err =>
-              if isSkippableMonoErr err || err.startsWith "frontier pointee: " then
+              if (isSkippableMonoErr err || err.startsWith "frontier pointee: ") &&
+                  !tyHasUnbackedOpaqueInhab krate ti pt 24 then
                 let mk ← monoMetaKind? krate pt (triple := ti.triple)
                 let some inh := monoInhabited? krate ti pt 48
                   | throw "frontier pointee: inhabitedness depth limit"
                 return .Ptr (.Box (cutoffStubPointeeInfo mk inh))
+              else if isSkippableMonoErr err || err.startsWith "frontier pointee: " then
+                throw s!"frontier pointee: {err}"
               else
                 throw err
           else
@@ -3505,14 +3690,19 @@ mutual
         if let some pt := effGen.types.head? then
           checkBoxAlloc? krate ti effGen fuel
           if witnessMode then
+            if tyHasUnbackedOpaqueInhab krate ti pt 24 then
+              throw "frontier pointee: unbacked opaque in witness pointer target"
             match monoPointeeInfo? krate ti pt (fuel - 1) with
             | .ok (pi, _) => return .Ptr (.Box pi)
             | .error err =>
-              if isSkippableMonoErr err || err.startsWith "frontier pointee: " then
+              if (isSkippableMonoErr err || err.startsWith "frontier pointee: ") &&
+                  !tyHasUnbackedOpaqueInhab krate ti pt 24 then
                 let mk ← monoMetaKind? krate pt (triple := ti.triple)
                 let some inh := monoInhabited? krate ti pt 48
                   | throw "frontier pointee: inhabitedness depth limit"
                 return .Ptr (.Box (cutoffStubPointeeInfo mk inh))
+              else if isSkippableMonoErr err || err.startsWith "frontier pointee: " then
+                throw s!"frontier pointee: {err}"
               else
                 throw err
           else
@@ -3525,6 +3715,8 @@ mutual
           return .PatternedPrim (.Ptr (.Raw mk)) .PatternedPtrNonNull
       if td.isDynMetadata then
         return .PatternedPrim (.Ptr (.Raw .None)) .PatternedPtrNonNull
+      if td.isPhantomData || td.isPhantomPinned || td.isGlobalAlloc then
+        return .Tuple [] { «end» := Size.ZERO, align := Align.ONE, packed_align := none } none
       if typeDeclHasComplexCustomMarkerImpl krate td then
         throw s!"out-of-scope: complex-marker-impl: unsupported custom marker trait impl for `{td.itemMeta.name}` (#{ref.id})"
       if !witnessMode then
@@ -3534,12 +3726,13 @@ mutual
         | some l => pure l
         | none =>
           let isTup := td.itemMeta.isBuiltinTuple || (match ref.builtin with | some (.Tuple _) => true | _ => false)
-          match isTup, td.kind with
+          match isTup || td.isUnsafeWrapper, td.kind with
           | true, .Struct fs =>
             let mut off : Nat := 0
             let mut maxAl : Nat := 1
             let mut fieldOffsets : List (Option Nat) := []
-            for f in fs do
+            let mut isUnsized : Bool := false
+            for (f, idx) in fs.zipIdx do
               let fty := substTy ref.generics f.ty
               match ← monoLayoutStrategy? krate ti fty (fuel - 1) (allowFloat := witnessMode) with
               | .Sized fsz fal =>
@@ -3548,18 +3741,38 @@ mutual
                 fieldOffsets := fieldOffsets ++ [some fOff]
                 off := fOff + fsz.bytes.toNat
                 maxAl := max maxAl al
-              | _ => throw s!"missing layout for `{td.itemMeta.name}` (#{ref.id})"
+              | tail =>
+                if idx + 1 == fs.length then
+                  let tal := staticTailAlign tail
+                  let alignedOff := if tal == 0 then off else ((off + tal - 1) / tal) * tal
+                  fieldOffsets := fieldOffsets ++ [some alignedOff]
+                  isUnsized := true
+                else
+                  throw s!"missing layout for `{td.itemMeta.name}` (#{ref.id})"
             let totalSz := if maxAl == 0 then off else ((off + maxAl - 1) / maxAl) * maxAl
             pure {
-              size := some totalSz
-              align := some maxAl
+              size := if isUnsized then none else some totalSz
+              align := if isUnsized then none else some maxAl
               discriminator := none
               inhabited := .True
               variantLayouts := [some { fieldOffsets, inhabited := .True, tagger := [] }]
               unionChunks := none
               repr := {}
             }
-          | _, _ => throw s!"missing layout for `{td.itemMeta.name}` (#{ref.id})"
+          | _, _ =>
+            if td.isUnsafeWrapper && td.isOpaque then
+              let some inner := effGen.types.head?
+                | throw s!"missing layout for `{td.itemMeta.name}` (#{ref.id})"
+              let innerMono ← monoTy? krate ti inner (fuel - 1) (witnessMode := witnessMode)
+              match ← monoLayoutStrategy? krate ti inner (fuel - 1) (allowFloat := witnessMode) with
+              | .Sized isz ial =>
+                return .Tuple [(⟨0⟩, innerMono)]
+                  { «end» := isz, align := ial, packed_align := none } none
+              | _ =>
+                return .Tuple []
+                  { «end» := Size.ZERO, align := Align.ONE, packed_align := none } (some innerMono)
+            else
+              throw s!"missing layout for `{td.itemMeta.name}` (#{ref.id})"
       let isNonStruct := match td.kind with | .Union _ | .Enum _ => true | _ => false
       if isNonStruct && (lay.repr.reprAlgo == .Simd || (td.rawReprOptions ti.triple).reprAlgo == .Simd) then
         throw "out-of-scope: simd: #[repr(simd)] types are not modeled"
@@ -3576,7 +3789,12 @@ mutual
           let some off := (vl.fieldOffsets[idx]?).join | throw "union missing field offset"
           let fty ← monoTy? krate ti (substTy ref.generics f.ty) (fuel - 1) (witnessMode := witnessMode)
           ufields := ufields ++ [(⟨off⟩, fty)]
-        let mchunks := chunks.map fun (o, s) => (⟨o⟩, ⟨s⟩)
+        let mchunks :=
+          if witnessMode then
+            normalizeCellIntervals (ufields.foldl (fun acc (off, fty) =>
+              acc ++ (witnessTyDataChunks ti.ptrSize fty).map (fun (o, s) => (⟨off.raw + o.raw⟩, s))) [])
+          else
+            chunks.map fun (o, s) => (⟨o⟩, ⟨s⟩)
         return .Union ufields mchunks ⟨sz⟩ (← mkAlign? al)
       | .Enum vs =>
         let some sz := lay.size | throw "enum missing size"
@@ -3602,7 +3820,23 @@ mutual
                 tagger := (tagger.insert ⟨toff⟩ (iv.ty.toMini ti.ptrSize, iv.value)).2
           vmap := (vmap.insert v.discriminant.value { ty := vty, tagger }).2
         let disc := sanitizeEnumDiscriminator inhabDiscs rawDisc
-        return .Enum vmap discTy disc ⟨sz⟩ (← mkAlign? al)
+        let enumTy : MiniRust.Ty := .Enum vmap discTy disc ⟨sz⟩ (← mkAlign? al)
+        if witnessMode && ti.ptrSize == 8 && ti.isLittleEndian then
+          let stubProg : MiniRust.Program := Id.run do
+            let mut traitsMap : SpecMap MiniRust.TraitName (SpecSet MiniRust.TraitMethodName) := SpecMap.empty
+            for tr? in krate.traitDecls do
+              if let some tr := tr? then
+                traitsMap := (traitsMap.insert ⟨⟨UInt32.ofNat tr.id⟩⟩ SpecSet.empty).2
+            return {
+              functions := SpecMap.empty
+              start := ⟨⟨0⟩⟩
+              globals := SpecMap.empty
+              traits := traitsMap
+              vtables := SpecMap.empty
+            }
+          if !(enumTy.checkWf MiniRust.X86_64 stubProg).isOk then
+            throw s!"frontier pointee: opaque niche erased in witnessMode for `{td.itemMeta.name}` (#{ref.id})"
+        return enumTy
       | .Alias inner => monoTy? krate ti (substTy ref.generics inner) (fuel - 1) (witnessMode := witnessMode)
       | .Opaque =>
         if td.isUnsafeWrapper then
@@ -3615,6 +3849,22 @@ mutual
           | _, _, _ =>
             return .Tuple []
               { «end» := Size.ZERO, align := Align.ONE, packed_align := none } (some innerMono)
+        else if td.isRealStdJoinHandle krate then
+          match lay.size, lay.align with
+          | some sz, some al =>
+            if sz >= 2 * ti.ptrSize && al >= ti.ptrSize then
+              let usizeIntTy : IntType := { signed := .Unsigned, size := ⟨ti.ptrSize⟩ }
+              let u8IntTy : IntType := { signed := .Unsigned, size := ⟨1⟩ }
+              let jhAl ← mkAlign? al
+              return .Tuple [
+                (Size.ZERO, .PatternedPrim (.Ptr (.Raw .None)) .PatternedPtrNonNull),
+                (⟨ti.ptrSize⟩, .Int usizeIntTy),
+                (⟨2 * ti.ptrSize⟩, .Array (.Int u8IntTy) (Int.ofNat (sz - 2 * ti.ptrSize)))
+              ] { «end» := ⟨sz⟩, align := jhAl, packed_align := none } none
+            else
+              throw s!"std::thread::JoinHandle layout too small (size={sz}, align={al})"
+          | _, _ =>
+            throw s!"std::thread::JoinHandle missing concrete size/align"
         else if witnessMode then
           let (opi, _) ← monoPointeeInfo? krate ti ty (fuel - 1) (overrideLay? := overrideLay?)
           return opaqueWitnessTy opi
@@ -3623,8 +3873,21 @@ mutual
       | .Error _ => throw s!"cannot lower error TypeDecl `{td.itemMeta.name}`"
     | other => throw s!"cannot lower non-monomorphic Ty {repr other}"
 
+  private partial def isDirectCutoffTargetAdt (krate : Crate) (ty : Ty) : Bool :=
+    match normalizeMonoTy krate ty with
+    | .Adt ref =>
+      if ref.builtin.isSome then false
+      else match getTypeDecl? krate ref.id with
+        | none => true
+        | some a =>
+          !a.isBox && !a.isNonNull && !a.isDynMetadata && !a.isUnsafeWrapper &&
+          !a.isPhantomData && !a.isPhantomPinned && !a.isGlobalAlloc &&
+          !a.itemMeta.isBuiltinTuple
+    | _ => false
+
   partial def monoTyOrPointee? (krate : Crate) (ti : TargetInfo) (ty : Ty)
-      (allowPointeeOnly : Bool) (fuel : Nat := 32) : Except String (MiniRust.Ty × Bool) := do
+      (allowPointeeOnly : Bool) (fuel : Nat := 32)
+      (allowTopOmittedStub : Bool := false) : Except String (MiniRust.Ty × Bool) := do
     if fuel == 0 then throw "monoTyOrPointee? fuel exhausted"
     if !allowPointeeOnly then
       return (← monoTy? krate ti ty fuel, false)
@@ -3639,9 +3902,9 @@ mutual
     | .Pattern base pat =>
       let (bTy, bPo) ← monoTyOrPointee? krate ti base true (fuel - 1)
       match ← computePrimPattern ti.ptrSize base pat with
-      | some pp => return (.PatternedPrim bTy pp, bPo)
+      | some pp => return (applyPrimPattern bTy pp, bPo)
       | none => return (bTy, bPo)
-    | .Ref pointee rk _ =>
+    | .Ref pointee rk =>
       match monoTy? krate ti ty fuel with
       | .ok mty => return (mty, false)
       | .error err =>
@@ -3661,6 +3924,16 @@ mutual
         | .ok mty => return (mty, false)
         | .error err =>
           if isSkippableMonoErr err || err.startsWith "frontier pointee: " then
+            let td? := getTypeDecl? krate ref.id
+            let effGen := match td? with
+              | some td => effectiveTypeDeclGenerics td ref.generics
+              | none => ref.generics
+            if let some pt := effGen.types.head? then
+              if let .ok () := checkBoxAlloc? krate ti effGen fuel then
+                if !tyHasUnbackedOpaqueInhab krate ti pt 24 then
+                  match monoPointeeInfo? krate ti pt (fuel - 1) with
+                  | .ok (pi, _) => return (.Ptr (.Box pi), false)
+                  | .error _ => pure ()
             return (← monoTy? krate ti ty fuel (witnessMode := true), true)
           else
             throw err
@@ -3674,9 +3947,13 @@ mutual
         if isSkippableMonoErr err || err.startsWith "frontier pointee: " then
           match monoTy? krate ti ty fuel (witnessMode := true) with
           | .ok wty => return (wty, true)
-          | .error _ =>
-            let (pi, _) ← monoPointeeInfo? krate ti ty fuel
-            return (opaqueWitnessTy pi, true)
+          | .error wErr =>
+            if allowTopOmittedStub && isDirectCutoffTargetAdt krate ty &&
+                !tyHasUnbackedOpaqueCutoff krate ti ty true true 24 then
+              let (pi, _) ← monoPointeeInfo? krate ti ty fuel
+              return (opaqueWitnessTy pi, true)
+            else
+              throw wErr
         else
           throw err
     | _ => return (← monoTy? krate ti ty fuel, false)
@@ -3689,7 +3966,7 @@ mutual
     if fuel == 0 then false
     else match normalizeMonoTy krate ty with
     | .Scalar (.Integer _) | .Scalar .Bool | .Scalar .Char => true
-    | .Ref _ .Shared _ => true
+    | .Ref _ .Shared => true
     | .RawPtr _ _ => true
     | .FnDef _ | .FnPtr .. | .Never | .PtrMetadata _ => true
     | .Pattern base _ => isProvablyBitwiseCloneTy krate base (fuel - 1)
@@ -3711,318 +3988,7 @@ mutual
             | _ => false
           else false
     | _ => false
-
-  private partial def monoDynAssocs? (krate : Crate) (ti : TargetInfo) (hasReprC : Bool)
-      (ty : Ty) (fuel : Nat := 32) :
-      List (Nat × Nat × List Nat × Option DynAssocVal) ×
-      List (Option DynTraitArgKey) ×
-      List NominalTyKey :=
-    if fuel == 0 then ([], [], [])
-    else match normalizeMonoTy krate ty with
-      | .DynTrait _ assocs _ aargs =>
-        let da := assocs.map fun (trTid, aid, sp, aty?) =>
-          match aty? with
-          | some aty =>
-            match monoResolvedTy? krate ti hasReprC aty (fuel - 1) with
-            | .ok r => (trTid, aid, sp, some r.toDynAssocVal)
-            | .error _ => (trTid, aid, sp, none)
-          | none => (trTid, aid, sp, none)
-        let argKeys := normDynAssocArgKeys <| aargs.map fun p? =>
-          p?.bind fun (ts, ks) => llbcTraitArgKey? krate ti.ptrSize ts ks (fuel - 1)
-        let valKeys := normDynAssocValKeys <| assocs.map fun (_, _, _, aty?) =>
-          match aty? with
-          | some aty => llbcNominalTyKey krate ti.ptrSize aty (fuel - 1)
-          | none => .unknown
-        (da, argKeys, valKeys)
-      | _ => ([], [], [])
-
-  private partial def monoResolvedTy? (krate : Crate) (ti : TargetInfo) (hasReprC : Bool)
-      (t : Ty) (fuel : Nat := 32) : Except String ResolvedTy := do
-    if fuel == 0 then throw "monoResolvedTy? fuel exhausted"
-    let (mty, isPo) ← monoTyOrPointee? krate ti t true (fuel - 1)
-    let (pi, _, rawUp, rawUU) ← monoPointeeInfoWithMarkers? krate ti t (fuel - 1)
-    let nt := if isPo then .none else monoReprCNicheTree krate ti hasReprC t mty
-    let (da, daArgKeys, daValKeys) := monoDynAssocs? krate ti hasReprC t (fuel - 1)
-    return {
-      ty := mty, pointee := pi, isPointeeOnly := isPo, nicheTree := nt,
-      dynAssocs := da, dynAssocArgKeys := daArgKeys, dynAssocValKeys := daValKeys,
-      nominalKey := llbcNominalTyKey krate ti.ptrSize t (fuel - 1),
-      rawUnpin? := if rawUp == pi.unpin then none else some rawUp,
-      rawUnsafeUnpin? := if rawUU == pi.unpin then none else some rawUU
-    }
-
-  partial def monoResolvedTraitRef? (krate : Crate) (ti : TargetInfo) (tr : TraitRef)
-      (fuel : Nat := 32) : Except String ResolvedTraitRef := do
-    if fuel == 0 then throw "monoResolvedTraitRef? fuel exhausted"
-    let hasReprC := krateHasReprCEnum krate
-    let tr := expandConcreteTraitRef krate tr
-    match tr.kind with
-    | .TraitImpl iref =>
-      let langItem? := (getTraitDecl? krate tr.traitDeclId).bind (·.itemMeta.langItem)
-      let isDestruct := langItem? == some "Destruct"
-      let isAssocFree := isDynBuiltinMarkerTraitLLBC krate tr.traitDeclId
-      let rTys ← match iref.generics.types.mapM (monoResolvedTy? krate ti hasReprC · (fuel - 1)) with
-        | .ok ts => pure ts
-        | .error err =>
-          if isSkippableMonoErr err || err.startsWith "frontier pointee: " then
-            if isDestruct then return .UnknownDestruct
-            else if isAssocFree then return .Builtin tr.traitDeclId
-            else throw err
-          else throw err
-      let mConsts ← iref.generics.constGenerics.mapM fun c =>
-        match constIntVal? c with
-        | some v => pure v
-        | none => throw "non-integer const arg"
-      let rTrs ← iref.generics.traitRefs.mapM (monoResolvedTraitRef? krate ti · (fuel - 1))
-      return .Impl iref.id rTys mConsts rTrs
-    | .BuiltinOrAuto isNoop _ assocTypes isBuiltinClone =>
-      if isNoop then return .NoopDestruct
-      else
-        let mut resolvedAssoc := assocTypes.filterMap fun (aid, aty) =>
-          match monoResolvedTy? krate ti hasReprC aty (fuel - 1) with
-          | .ok r => some (aid, r)
-          | .error _ => none
-        let langItem? := (getTraitDecl? krate tr.traitDeclId).bind (·.itemMeta.langItem)
-        if !(resolvedAssoc.any (·.1 == 0)) && langItem? == some "PointeeTrait" then
-          if let some selfTy := tr.traitGenerics.types.head? then
-            let pmTy : Ty := .PtrMetadata selfTy
-            match monoTyOrPointee? krate ti pmTy true (fuel - 1), monoPointeeInfo? krate ti pmTy (fuel - 1) with
-            | .ok (mty, isPo), .ok (pi, _) =>
-              resolvedAssoc := (0, {
-                ty := mty, pointee := pi, isPointeeOnly := isPo,
-                nominalKey := llbcNominalTyKey krate ti.ptrSize pmTy (fuel - 1)
-              }) :: resolvedAssoc
-            | _, _ => pure ()
-        if !(resolvedAssoc.any (·.1 == 0)) && langItem? == some "DiscriminantKind" then
-          if let some selfTy := tr.traitGenerics.types.head? then
-            if let some llbcIt := llbcDiscriminantIntegerTy? krate selfTy (fuel - 1) then
-              let discScalarTy : Ty := .Scalar (.Integer llbcIt)
-              let it := llbcIt.toMini ti.ptrSize
-              if let .ok (pi, _) := monoPointeeInfo? krate ti discScalarTy (fuel - 1) then
-                resolvedAssoc := (0, {
-                  ty := .Int it, pointee := pi, isPointeeOnly := false,
-                  nominalKey := .int it
-                }) :: resolvedAssoc
-        let isCopyClone := isBuiltinClone && match tr.traitGenerics.types.head? with
-          | some selfTy => isProvablyBitwiseCloneTy krate selfTy
-          | none => false
-        return .Builtin tr.traitDeclId resolvedAssoc isCopyClone
-    | .SelfId => return .Builtin tr.traitDeclId
-    | .Dyn =>
-      -- Extract `dynAssocs` strictly from `rTys[0]?` (`Self`, `R19-H2`, `R20-H2`) and preserve
-      -- `none` tombstones (`R19-H1`) plus arbitrarily nested inner `dyn` bindings (`R20-H2`, `R25-H3`).
-      let rTys ← tr.traitGenerics.types.mapM (monoResolvedTy? krate ti hasReprC · (fuel - 1))
-      let (dynAssocs, assocArgKeys, assocValKeys) :=
-        match rTys[0]? with
-        | some r0 =>
-          (r0.dynAssocs.map fun (trTid, aid, sp, v?) => (trTid, aid, sp, v?.map DynAssocVal.toResolvedTy),
-           r0.dynAssocArgKeys, r0.dynAssocValKeys)
-        | none => ([], [], [])
-      let mConsts ← tr.traitGenerics.constGenerics.mapM fun c => do
-        let some n := constIntVal? c
-          | throw s!"unsupported non-integer const arg in Dyn trait ref: {repr c}"
-        return n
-      let nonSelfArgKey? := llbcTraitArgKey? krate ti.ptrSize
-        (tr.traitGenerics.types.drop 1) tr.traitGenerics.constGenerics (fuel - 1)
-      return .Dyn tr.traitDeclId rTys mConsts dynAssocs [] [] assocArgKeys assocValKeys nonSelfArgKey?
-    | .ParentClause base cid =>
-      match ← monoResolvedTraitRef? krate ti base (fuel - 1) with
-      | .Dyn baseTid dynTys dynConsts dynAssocs _ dynSuperPath dynAssocArgKeys dynAssocValKeys _ =>
-        if isDynBuiltinMarkerTraitLLBC krate tr.traitDeclId then
-          return .Builtin tr.traitDeclId
-        let isDestruct := match getTraitDecl? krate tr.traitDeclId with
-          | some td => td.itemMeta.langItem == some "Destruct"
-          | none => false
-        let isSelfSuper := isTraitSelfSuperClause krate baseTid cid
-        let nonSelfArgKey? := llbcTraitArgKey? krate ti.ptrSize
-          (tr.traitGenerics.types.drop 1) tr.traitGenerics.constGenerics (fuel - 1)
-        match tr.traitGenerics.types[0]? with
-        | some selfTy =>
-          match normalizeMonoTy krate selfTy with
-          | dt@(.DynTrait _ _ _ _) =>
-            let rSelf ← monoResolvedTy? krate ti hasReprC dt (fuel - 1)
-            if isSelfSuper && dynTys[0]?.map (·.ty) == some rSelf.ty then
-              let selfEntry := dynTys[0]?.getD rSelf
-              if isDestruct == true then
-                return .Dyn tr.traitDeclId [selfEntry] [] dynAssocs [] (dynSuperPath ++ [cid]) dynAssocArgKeys dynAssocValKeys none
-              else
-                let extraTys ← (tr.traitGenerics.types.drop 1).mapM (monoResolvedTy? krate ti hasReprC · (fuel - 1))
-                let supConsts ← tr.traitGenerics.constGenerics.mapM fun c => do
-                  let some n := constIntVal? c
-                    | throw s!"unsupported non-integer const arg in ParentClause Dyn trait ref: {repr c}"
-                  return n
-                return .Dyn tr.traitDeclId (selfEntry :: extraTys) supConsts dynAssocs [] (dynSuperPath ++ [cid]) dynAssocArgKeys dynAssocValKeys nonSelfArgKey?
-            else
-              -- Clause on an associated type or non-`Self` parameter (`R17-H2`, `R19-M2`, `R20-H2`):
-              -- preserve its own `extraTys`/`supConsts` and extract `innerAssocs` from normalized `rSelf`.
-              if isDestruct == true then
-                return .Dyn tr.traitDeclId [rSelf] [] [] [] [] [] [] none
-              else
-                let extraTys ← (tr.traitGenerics.types.drop 1).mapM (monoResolvedTy? krate ti hasReprC · (fuel - 1))
-                let supConsts ← tr.traitGenerics.constGenerics.mapM fun c => do
-                  let some n := constIntVal? c
-                    | throw s!"unsupported non-integer const arg in ParentClause Dyn trait ref: {repr c}"
-                  return n
-                let innerAssocs := rSelf.dynAssocs.map fun (trTid, aid, sp, v?) =>
-                  (trTid, aid, sp, v?.map DynAssocVal.toResolvedTy)
-                return .Dyn tr.traitDeclId (rSelf :: extraTys) supConsts innerAssocs [] [] rSelf.dynAssocArgKeys rSelf.dynAssocValKeys nonSelfArgKey?
-          | _ =>
-            if isDestruct == true then return .UnknownDestruct
-            else return .UnsupportedDynAssocBound tr.traitDeclId
-        | none => return .Dyn tr.traitDeclId dynTys dynConsts dynAssocs [] (dynSuperPath ++ [cid]) dynAssocArgKeys dynAssocValKeys nonSelfArgKey?
-      | .UnsupportedDynAssocBound _ =>
-        if isDynBuiltinMarkerTraitLLBC krate tr.traitDeclId then
-          return .Builtin tr.traitDeclId
-        let isDestruct := match getTraitDecl? krate tr.traitDeclId with
-          | some td => td.itemMeta.langItem == some "Destruct"
-          | none => false
-        if isDestruct then return .UnknownDestruct
-        else return .UnsupportedDynAssocBound tr.traitDeclId
-      | _ => return .Builtin tr.traitDeclId
-    | .ItemClause base _ _ _ =>
-      match ← monoResolvedTraitRef? krate ti base (fuel - 1) with
-      | .Dyn _ _ _ _ _ _ _ _ _ =>
-        if isDynBuiltinMarkerTraitLLBC krate tr.traitDeclId then
-          return .Builtin tr.traitDeclId
-        let isDestruct := match getTraitDecl? krate tr.traitDeclId with
-          | some td => td.itemMeta.langItem == some "Destruct"
-          | none => false
-        let nonSelfArgKey? := llbcTraitArgKey? krate ti.ptrSize
-          (tr.traitGenerics.types.drop 1) tr.traitGenerics.constGenerics (fuel - 1)
-        match tr.traitGenerics.types[0]? with
-        | some selfTy =>
-          match normalizeMonoTy krate selfTy with
-          | dt@(.DynTrait _ _ _ _) =>
-            let rSelf ← monoResolvedTy? krate ti hasReprC dt (fuel - 1)
-            if isDestruct == true then
-              return .Dyn tr.traitDeclId [rSelf] [] [] [] [] [] [] none
-            else
-              let extraTys ← (tr.traitGenerics.types.drop 1).mapM (monoResolvedTy? krate ti hasReprC · (fuel - 1))
-              let supConsts ← tr.traitGenerics.constGenerics.mapM fun c => do
-                let some n := constIntVal? c
-                  | throw s!"unsupported non-integer const arg in ItemClause Dyn trait ref: {repr c}"
-                return n
-              let innerAssocs := rSelf.dynAssocs.map fun (trTid, aid, sp, v?) =>
-                (trTid, aid, sp, v?.map DynAssocVal.toResolvedTy)
-              return .Dyn tr.traitDeclId (rSelf :: extraTys) supConsts innerAssocs [] [] rSelf.dynAssocArgKeys rSelf.dynAssocValKeys nonSelfArgKey?
-          | _ =>
-            if isDestruct == true then return .UnknownDestruct
-            else return .UnsupportedDynAssocBound tr.traitDeclId
-        | none =>
-          if isDestruct == true then return .UnknownDestruct
-          else return .UnsupportedDynAssocBound tr.traitDeclId
-      | .UnsupportedDynAssocBound _ =>
-        if isDynBuiltinMarkerTraitLLBC krate tr.traitDeclId then
-          return .Builtin tr.traitDeclId
-        let isDestruct := match getTraitDecl? krate tr.traitDeclId with
-          | some td => td.itemMeta.langItem == some "Destruct"
-          | none => false
-        if isDestruct then return .UnknownDestruct
-        else return .UnsupportedDynAssocBound tr.traitDeclId
-      | _ => return .Builtin tr.traitDeclId
-    | .Clause v => throw s!"cannot lower non-monomorphic TraitClause {repr v}"
-    | .Unknown msg => throw s!"unsupported TraitRef: {msg}"
-
-  partial def monoResolvedTraitRefWithWitness? (krate : Crate) (ti : TargetInfo) (tr : TraitRef)
-      (fuel : Nat := 32) : Except String (ResolvedTraitRef × TraitParentWitness) := do
-    if fuel == 0 then throw "monoResolvedTraitRefWithWitness? fuel exhausted"
-    let r ← monoResolvedTraitRef? krate ti tr fuel
-    let trExp := expandConcreteTraitRef krate tr
-    match trExp.kind with
-    | .TraitImpl iref =>
-      if r matches .Impl .. then
-        let subPairs ← iref.generics.traitRefs.mapM (monoResolvedTraitRefWithWitness? krate ti · (fuel - 1))
-        return (r, TraitParentWitness.ofImpl (subPairs.map Prod.snd))
-      else
-        return (r, .empty)
-    | .BuiltinOrAuto isNoop parents _ _ =>
-      if isNoop then return (r, .empty)
-      else
-        let bp : List (ResolvedTraitRef × TraitParentWitness) :=
-          match parents.mapM (monoResolvedTraitRefWithWitness? krate ti · (fuel - 1)) with
-          | .ok ps => ps
-          | .error _ => []
-        return (r, TraitParentWitness.ofBuiltin bp)
-    | _ => return (r, .empty)
 end
-
-private def lowerInstanceTypeArgs? (krate : Crate) (ti : TargetInfo) (td : TypeDecl)
-    (hasReprC : Bool) (tys : List Ty) (forcePointeeOnly : Bool := false) :
-    Except String (List MiniRust.Ty × List PointeeInfo × List Bool × List ReprCNicheTree ×
-      List (List (Nat × Nat × List Nat × Option DynAssocVal)) ×
-      List (List (Option DynTraitArgKey)) ×
-      List (List NominalTyKey) ×
-      List NominalTyKey ×
-      List (Option (Bool × Bool))) := do
-  let mut typeArgs : List MiniRust.Ty := []
-  let mut typeArgPointees : List PointeeInfo := []
-  let mut typeArgPo : List Bool := []
-  let mut typeArgNt : List ReprCNicheTree := []
-  let mut typeArgDa : List (List (Nat × Nat × List Nat × Option DynAssocVal)) := []
-  let mut typeArgDaArgKeys : List (List (Option DynTraitArgKey)) := []
-  let mut typeArgDaValKeys : List (List NominalTyKey) := []
-  let mut typeArgNomKeys : List NominalTyKey := []
-  let mut typeArgRawM : List (Option (Bool × Bool)) := []
-  for (t, idx) in tys.zipIdx do
-    let byVal := llbcAdtUsesTypeVarByValue krate td idx (includeZeroArray := true)
-    let allowPo := forcePointeeOnly || !byVal
-    let (mty, isPo, pi, rawUp, rawUU) ←
-      match monoTyOrPointee? krate ti t allowPo, monoPointeeInfoWithMarkers? krate ti t with
-      | .ok (mty, isPo), .ok (pi, _, rawUp, rawUU) => pure (mty, isPo, pi, rawUp, rawUU)
-      | .error err, _ | _, .error err =>
-        if !byVal && forcePointeeOnly && (isSkippableMonoErr err || err.startsWith "frontier pointee: ") then
-          let mk ← monoMetaKind? krate t (triple := ti.triple)
-          let some inh := monoInhabited? krate ti t 48
-            | throw "frontier pointee: inhabitedness depth limit"
-          let ms ← monoMarkerTraits? krate t
-          let stubPi := cutoffStubPointeeInfo mk inh ms.freeze (ms.unpin && ms.unsafeUnpin)
-          pure (opaqueWitnessTy stubPi, true, stubPi, ms.unpin, ms.unsafeUnpin)
-        else
-          throw err
-    let nt := if isPo then .none else monoReprCNicheTree krate ti hasReprC t mty
-    let (da, daArgKeys, daValKeys) := monoDynAssocs? krate ti hasReprC t
-    let rawM : Option (Bool × Bool) :=
-      if rawUp == pi.unpin && rawUU == pi.unpin then none else some (rawUp, rawUU)
-    typeArgs := typeArgs ++ [mty]
-    typeArgPointees := typeArgPointees ++ [pi]
-    typeArgPo := typeArgPo ++ [isPo]
-    typeArgNt := typeArgNt ++ [nt]
-    typeArgDa := typeArgDa ++ [da]
-    typeArgDaArgKeys := typeArgDaArgKeys ++ [daArgKeys]
-    typeArgDaValKeys := typeArgDaValKeys ++ [daValKeys]
-    typeArgNomKeys := typeArgNomKeys ++ [llbcNominalTyKey krate ti.ptrSize t]
-    typeArgRawM := typeArgRawM ++ [rawM]
-  return (typeArgs, typeArgPointees, typeArgPo, normNicheTrees typeArgNt, normDynAssocs typeArgDa,
-    normDynAssocArgKeysList typeArgDaArgKeys, typeArgDaValKeys, typeArgNomKeys, normRawMarkers typeArgRawM)
-
-def lowerInstanceTypeArgsWithRetry? (krate : Crate) (ti : TargetInfo) (td : TypeDecl)
-    (hasReprC : Bool) (tys : List Ty) (allowPointeeFrontier : Bool) :
-    Except String (List MiniRust.Ty × List PointeeInfo × List Bool × List ReprCNicheTree ×
-      List (List (Nat × Nat × List Nat × Option DynAssocVal)) ×
-      List (List (Option DynTraitArgKey)) ×
-      List (List NominalTyKey) ×
-      List NominalTyKey ×
-      List (Option (Bool × Bool)) × Option String) :=
-  -- Retry enums as well as structs/unions/non-wrapper opaques with `forcePointeeOnly := true`:
-  -- every `OracleEntry` carries `typeArgNominalKeys` to disambiguate distinct enum instances,
-  -- and `forcedErr?.isSome` emits `pointeeOnly := true` entries verified by `checkPointeeOnlyEnumLayout?`.
-  let canRetry := allowPointeeFrontier && match td.kind with
-    | .Struct _ | .Union _ | .Enum _ => true
-    | .Opaque => !td.isUnsafeWrapper
-    | _ => false
-  match lowerInstanceTypeArgs? krate ti td hasReprC tys false with
-  | .ok (a, b, c, d, da, dak, dvk, nk, rm) => .ok (a, b, c, d, da, dak, dvk, nk, rm, none)
-  | .error err =>
-    if canRetry && (isSkippableMonoErr err || err.startsWith "frontier pointee: ") then
-      match lowerInstanceTypeArgs? krate ti td hasReprC tys true with
-      | .ok (a, b, c, d, da, dak, dvk, nk, rm) => .ok (a, b, c, d, da, dak, dvk, nk, rm, some err)
-      | .error err2 =>
-        if isSkippableMonoErr err2 || err2.startsWith "frontier pointee: " then
-          .error err
-        else
-          .error err2
-    else
-      .error err
 
 def oracleEntryRawMarkersEq (a b : OracleEntry) : Bool :=
   match a.pointeeInfo, b.pointeeInfo with
@@ -4059,9 +4025,7 @@ def rawStructFieldOffsets? (td : TypeDecl) (rawLay : RawLayout) : Option (List N
 private def insertOracleEntryChecked {m : Type → Type} [Monad m] [MonadExcept String m]
     (entries : List OracleEntry) (e : OracleEntry) : m (List OracleEntry) := do
   let sameKey (cur : OracleEntry) : Bool :=
-    cur.matchesKey e.declId e.typeArgs e.constArgs e.typeArgPointees e.resolvedTraitArgs
-      e.typeArgPointeeOnly e.typeArgNicheTrees e.typeArgDynAssocs e.typeArgDynAssocArgKeys
-      e.typeArgDynAssocValKeys e.typeArgNominalKeys e.typeArgRawMarkers
+    cur.matchesKey e.declId e.typeArgKeys e.constArgs e.traitArgKeys
   match entries.find? sameKey with
   | none => return entries ++ [e]
   | some prev =>
@@ -4086,104 +4050,7 @@ def monoWitnessTy? (krate : Crate) (ti : TargetInfo) (ty : Ty) (fuel : Nat := 32
     (overrideLay? : Option RawLayout := none) : Except String MiniRust.Ty :=
   monoTy? krate ti ty fuel overrideLay? (witnessMode := true)
 
-private def nominalKeyHasMissingAdt (krate : Crate) (entries : List OracleEntry)
-    (nk : NominalTyKey) (fuel : Nat := 32) : Bool :=
-  match fuel with
-  | 0 => false
-  | fuel' + 1 =>
-    match nk with
-    | .array elem _ | .slice elem | .pattern elem _ =>
-      nominalKeyHasMissingAdt krate entries elem fuel'
-    | .adt dId subNoms subConsts =>
-      match getTypeDecl? krate dId with
-      | none => true
-      | some td =>
-        if td.isBox || td.isPhantomData || td.isPhantomPinned || td.isGlobalAlloc then
-          false
-        else if td.isUnsafeWrapper then
-          subNoms.any (nominalKeyHasMissingAdt krate entries · fuel')
-        else if td.itemMeta.name.startsWith "Tuple" && (td.itemMeta.name.drop 5).all Char.isDigit then
-          subNoms.any (nominalKeyHasMissingAdt krate entries · fuel')
-        else
-          !(entries.any fun ae =>
-            !ae.isCycleStub && !ae.isCycleScratch &&
-            ae.declId == dId && ae.constArgs == subConsts &&
-            (if subNoms.isEmpty then ae.typeArgNominalKeys.isEmpty else ae.typeArgNominalKeys == subNoms))
-    | _ => false
-
-/-- For `pointeeOnly` entries whose pointer-only type argument refers to a frontier `.adt`
-    omitted from `entries`, normalize that type argument's `(typeArgs[idx], typeArgPointees[idx])`
-    to the canonical `(opaqueWitnessTy stubPi, cutoffStubPointeeInfo ...)` stub so `HasRepr`
-    verifies it without guessing omitted ADT layouts. -/
-def normalizeOmittedPointeeTypeArgs (krate : Crate) (entries : List OracleEntry) : List OracleEntry :=
-  entries.map fun e =>
-    if e.typeArgNominalKeys.isEmpty then e
-    else
-      match getTypeDecl? krate e.declId with
-      | none => e
-      | some td =>
-        if td.isBox || td.isUnsafeWrapper || (match td.kind with | .Opaque => true | _ => false) then e
-        else Id.run do
-          let mut tys := e.typeArgs
-          let mut pts := e.typeArgPointees
-          let mut pos := e.typeArgPointeeOnly
-          let mut nts := e.typeArgNicheTrees
-          let mut changed := false
-          for (nk, idx) in e.typeArgNominalKeys.zipIdx do
-            let byVal := llbcAdtUsesTypeVarByValue krate td idx (includeZeroArray := true)
-            if !byVal then
-              match nk with
-              | .adt dId subNoms subConsts =>
-                match getTypeDecl? krate dId with
-                | none =>
-                  if e.pointeeOnly then
-                    if let some pi := pts[idx]? then
-                      let stubPi := cutoffStubPointeeInfo pi.layout.metaKind pi.inhabited pi.freeze pi.unpin
-                      tys := tys.set idx (opaqueWitnessTy stubPi)
-                      pts := pts.set idx stubPi
-                      if idx < pos.length then pos := pos.set idx true
-                      if idx < nts.length then nts := nts.set idx .none
-                      changed := true
-                | some argTd =>
-                  if !(argTd.isBox || argTd.isNonNull || argTd.isDynMetadata || argTd.isUnsafeWrapper ||
-                      argTd.isPhantomData || argTd.isPhantomPinned || argTd.isGlobalAlloc ||
-                      (argTd.itemMeta.name.startsWith "Tuple" && (argTd.itemMeta.name.drop 5).all Char.isDigit)) then
-                    let argMatches := entries.filter fun ae =>
-                      !ae.isCycleStub && !ae.isCycleScratch &&
-                      ae.declId == dId && ae.constArgs == subConsts &&
-                      (if subNoms.isEmpty then ae.typeArgNominalKeys.isEmpty else ae.typeArgNominalKeys == subNoms)
-                    if argMatches.isEmpty then
-                      if e.pointeeOnly then
-                        if let some pi := pts[idx]? then
-                          let stubPi := cutoffStubPointeeInfo pi.layout.metaKind pi.inhabited pi.freeze pi.unpin
-                          tys := tys.set idx (opaqueWitnessTy stubPi)
-                          pts := pts.set idx stubPi
-                          if idx < pos.length then pos := pos.set idx true
-                          if idx < nts.length then nts := nts.set idx .none
-                          changed := true
-                    else if !(pos.getD idx false) && !(argMatches.any fun ae => !ae.pointeeOnly) then
-                      -- Target ADT only exists in `entries` with `pointeeOnly = true`; sync this
-                      -- non-by-value type argument's `(typeArgs[idx], typeArgPointeeOnly[idx])`
-                      -- to match the emitted `pointeeOnly` witness entry (`R69-C3-X2`).
-                      if let some poEntry := argMatches.head? then
-                        tys := tys.set idx poEntry.monoTy
-                        if let some poPi := poEntry.pointeeInfo then
-                          pts := pts.set idx poPi
-                        if idx < pos.length then pos := pos.set idx true
-                        else pos := (List.range e.typeArgs.length).map fun i =>
-                          if i == idx then true else pos.getD i false
-                        if idx < nts.length then nts := nts.set idx .none
-                        changed := true
-              | _ => pure ()
-          if changed then
-            return { e with
-              typeArgs := tys
-              typeArgPointees := pts
-              typeArgPointeeOnly := pos
-              typeArgNicheTrees := normNicheTrees nts }
-          else return e
-
-private def synthSizedTupleRawLayout? (krate : Crate) (ti : TargetInfo) (td : TypeDecl)
+private def synthTupleRawLayout? (krate : Crate) (ti : TargetInfo) (td : TypeDecl)
     (g : GenericArgs) (fuel : Nat := 32) (allowFloat : Bool := false) : Option RawLayout :=
   match td.kind with
   | .Struct fs =>
@@ -4191,7 +4058,8 @@ private def synthSizedTupleRawLayout? (krate : Crate) (ti : TargetInfo) (td : Ty
       let mut off : Nat := 0
       let mut maxAl : Nat := 1
       let mut fieldOffsets : List (Option Nat) := []
-      for f in fs do
+      let mut isUnsized : Bool := false
+      for (f, idx) in fs.zipIdx do
         let fty := substTy g f.ty
         match ← monoLayoutStrategy? krate ti fty fuel (allowFloat := allowFloat) with
         | .Sized fsz fal =>
@@ -4200,11 +4068,18 @@ private def synthSizedTupleRawLayout? (krate : Crate) (ti : TargetInfo) (td : Ty
           fieldOffsets := fieldOffsets ++ [some fOff]
           off := fOff + fsz.bytes.toNat
           maxAl := max maxAl al
-        | _ => throw "unsized"
+        | tail =>
+          if idx + 1 == fs.length then
+            let tal := staticTailAlign tail
+            let alignedOff := if tal == 0 then off else ((off + tal - 1) / tal) * tal
+            fieldOffsets := fieldOffsets ++ [some alignedOff]
+            isUnsized := true
+          else
+            throw "unsized non-last field"
       let totalSz := if maxAl == 0 then off else ((off + maxAl - 1) / maxAl) * maxAl
       return {
-        size := some totalSz
-        align := some maxAl
+        size := if isUnsized then none else some totalSz
+        align := if isUnsized then none else some maxAl
         discriminator := none
         inhabited := .True
         variantLayouts := [some { fieldOffsets, inhabited := .True, tagger := [] }]
@@ -4215,21 +4090,433 @@ private def synthSizedTupleRawLayout? (krate : Crate) (ti : TargetInfo) (td : Ty
     | .error _ => none
   | _ => none
 
-private def collectRefTuplesTy (krate : Crate) (ty : Ty) (fuel : Nat := 10) :
-    List (TypeDeclId × GenericArgs) :=
+private def synthUnsafeWrapperRawLayout? (krate : Crate) (ti : TargetInfo) (td : TypeDecl)
+    (g : GenericArgs) (fuel : Nat := 32) (allowFloat : Bool := false) : Option RawLayout :=
+  if td.isOpaque then
+    let effGen := effectiveTypeDeclGenerics td g
+    match effGen.types.head? with
+    | none => none
+    | some inner =>
+      match (monoLayoutStrategy? krate ti inner fuel (allowFloat := allowFloat)).toOption with
+      | some (.Sized isz ial) =>
+        some {
+          size := some isz.bytes.toNat
+          align := some ial.bytes.toNat
+          discriminator := none
+          inhabited := .True
+          variantLayouts := [some { fieldOffsets := [some 0], inhabited := .True, tagger := [] }]
+          unionChunks := none
+          repr := { transparent := true }
+        }
+      | some _ =>
+        some {
+          size := none
+          align := none
+          discriminator := none
+          inhabited := .True
+          variantLayouts := [some { fieldOffsets := [some 0], inhabited := .True, tagger := [] }]
+          unionChunks := none
+          repr := { transparent := true }
+        }
+      | none => none
+  else
+    synthTupleRawLayout? krate ti td g fuel allowFloat
+
+private def isConcreteConstExpr (c : ConstExpr) : Bool :=
+  match c.kind with
+  | .Var _ | .TraitConst _ _ => false
+  | _ => true
+
+mutual
+  private def isConcreteTraitRef (tr : TraitRef) (fuel : Nat) : Bool :=
+    match fuel with
+    | 0 => false
+    | fuel' + 1 =>
+      tr.traitGenerics.types.all (isConcreteTy · fuel') &&
+      tr.traitGenerics.constGenerics.all isConcreteConstExpr &&
+      tr.traitGenerics.traitRefs.all (isConcreteTraitRef · fuel') &&
+      match tr.kind with
+      | .Clause _ | .SelfId | .Unknown _ => false
+      | .ParentClause b _ => isConcreteTraitRef b fuel'
+      | .ItemClause b _ _ gatG =>
+        isConcreteTraitRef b fuel' &&
+        gatG.types.all (isConcreteTy · fuel') &&
+        gatG.constGenerics.all isConcreteConstExpr &&
+        gatG.traitRefs.all (isConcreteTraitRef · fuel')
+      | .TraitImpl r =>
+        r.generics.types.all (isConcreteTy · fuel') &&
+        r.generics.constGenerics.all isConcreteConstExpr &&
+        r.generics.traitRefs.all (isConcreteTraitRef · fuel')
+      | .BuiltinOrAuto _ ps ts _ =>
+        ps.all (isConcreteTraitRef · fuel') &&
+        ts.all (fun (_, t) => isConcreteTy t fuel')
+      | .Dyn => true
+  termination_by structural fuel
+
+  private def isConcreteTy (ty : Ty) (fuel : Nat := 16) : Bool :=
+    match fuel with
+    | 0 => false
+    | fuel' + 1 =>
+      match ty with
+      | .Scalar _ | .Never => true
+      | .TypeVar _ | .TraitType _ _ _ | .Error _ => false
+      | .Array elem len => isConcreteTy elem fuel' && isConcreteConstExpr len
+      | .Slice p | .Ref p _ | .RawPtr p _ | .Pattern p _ | .PtrMetadata p => isConcreteTy p fuel'
+      | .Adt ref =>
+        ref.generics.types.all (isConcreteTy · fuel') &&
+        ref.generics.constGenerics.all isConcreteConstExpr &&
+        ref.generics.traitRefs.all (isConcreteTraitRef · fuel')
+      | .FnDef fp =>
+        fp.generics.types.all (isConcreteTy · fuel') &&
+        fp.generics.constGenerics.all isConcreteConstExpr &&
+        fp.generics.traitRefs.all (isConcreteTraitRef · fuel')
+      | .FnPtr _ recvTy? _ inputs output? _ =>
+        (match recvTy? with | some r => isConcreteTy r fuel' | none => true) &&
+        inputs.all (isConcreteTy · fuel') &&
+        (match output? with | some o => isConcreteTy o fuel' | none => true)
+      | .DynTrait _ assocs _ _ =>
+        assocs.all fun (_, _, _, t?) => match t? with | some t => isConcreteTy t fuel' | none => true
+  termination_by structural fuel
+end
+
+private def collectConcreteInstsTy {α : Type}
+    (onAdt : TypeDeclId → TypeDecl → GenericArgs → Ty → Option α)
+    (krate : Crate) (ty : Ty) (fuel : Nat := 12) (recurseThroughPtr : Bool := true) : List α :=
   match fuel with
   | 0 => []
   | fuel' + 1 =>
     match ty with
     | .Adt ref =>
-      let sub := ref.generics.types.flatMap (collectRefTuplesTy krate · fuel')
-      if (getTypeDecl? krate ref.id).map (·.itemMeta.isBuiltinTuple) == some true &&
-          !ref.generics.types.isEmpty then
-        (ref.id, ref.generics) :: sub
-      else sub
-    | .Ref p _ _ | .RawPtr p _ | .Slice p | .Array p _ | .Pattern p _ | .PtrMetadata p =>
-      collectRefTuplesTy krate p fuel'
+      let sub := ref.generics.types.flatMap (collectConcreteInstsTy onAdt krate · fuel' recurseThroughPtr)
+      match getTypeDecl? krate ref.id with
+      | some td =>
+        match onAdt ref.id td ref.generics ty with
+        | some hit => hit :: sub
+        | none => sub
+      | none => sub
+    | .Slice p | .Array p _ | .Pattern p _ =>
+      collectConcreteInstsTy onAdt krate p fuel' recurseThroughPtr
+    | .Ref p _ | .RawPtr p _ | .PtrMetadata p =>
+      if recurseThroughPtr then collectConcreteInstsTy onAdt krate p fuel' true else []
+    | .FnPtr _ recvTy? _ inputs output? _ =>
+      let rSub := match recvTy? with
+        | some r => collectConcreteInstsTy onAdt krate r fuel' recurseThroughPtr
+        | none => []
+      let iSub := inputs.flatMap (collectConcreteInstsTy onAdt krate · fuel' recurseThroughPtr)
+      let oSub := match output? with
+        | some o => collectConcreteInstsTy onAdt krate o fuel' recurseThroughPtr
+        | none => []
+      rSub ++ iSub ++ oSub
     | _ => []
+
+/-- Collect concrete built-in tuple and `PhantomData<T>` instantiations embedded inside `ty`. -/
+def collectConcretePhantomAndTuplesTy (krate : Crate) (ty : Ty) (fuel : Nat := 12) :
+    List (TypeDeclId × GenericArgs × Bool) :=
+  collectConcreteInstsTy (fun id td g fullTy =>
+    if td.itemMeta.isBuiltinTuple && !g.types.isEmpty && isConcreteTy fullTy then
+      some (id, g, false)
+    else if td.isPhantomData && td.hasNonLtParams && !g.types.isEmpty && isConcreteTy fullTy then
+      some (id, g, true)
+    else none) krate ty fuel true
+
+/-- Collect concrete `UnsafeCell<T>` / `UnsafePinned<T>` instantiations embedded inside `ty`. -/
+private def collectConcreteUnsafeWrappersTy (krate : Crate) (ty : Ty) (fuel : Nat := 12) :
+    List (TypeDeclId × GenericArgs) :=
+  collectConcreteInstsTy (fun id td g fullTy =>
+    if td.isUnsafeWrapper && td.hasNonLtParams && !g.types.isEmpty && isConcreteTy fullTy then
+      some (id, g)
+    else none) krate ty fuel true
+
+/-- Collect concrete `.Adt` instantiations whose `TypeDecl` has a polymorphic-invariant concrete
+    `rustc` layout in `td.layouts` (such as `JoinHandle<T>` or pointer-indirected `DropGuard<T, A>`). -/
+def collectConcretePolyInvariantTy (krate : Crate) (triple : String) (ty : Ty) (fuel : Nat := 12) :
+    List (TypeDeclId × GenericArgs) :=
+  collectConcreteInstsTy (fun id td g fullTy =>
+    if (td.concretePolyInvariantLayout? krate triple).isSome && isConcreteTy fullTy then
+      some (id, g)
+    else none) krate ty fuel true
+
+private def collectDirectPolyInvariantTy (krate : Crate) (triple : String) (ty : Ty) (fuel : Nat := 12) :
+    List (TypeDeclId × GenericArgs) :=
+  collectConcreteInstsTy (fun id td g fullTy =>
+    if (td.concretePolyInvariantLayout? krate triple).isSome && isConcreteTy fullTy then
+      some (id, g)
+    else none) krate ty fuel false
+
+/-- For a polymorphic-invariant struct `td` (such as `alloc::slice::...::to_vec::DropGuard<'a, T, A>`),
+    if a pointer/ref field `&Inner<T0, ..., Tn>` forwards all of `td`'s type/const/trait parameters
+    to `Inner`, collect concrete `GenericArgs` from `Inner.monoLayouts` so `td.layouts` can be reused
+    without guessing any layout. -/
+def collectFieldProjectedPolyInvInstances (krate : Crate) (td : TypeDecl) : List GenericArgs :=
+  match td.kind with
+  | .Struct fs =>
+    fs.flatMap fun f =>
+      let innerTy := match f.ty with
+        | .Ref p _ | .RawPtr p _ => p
+        | other => other
+      match innerTy with
+      | .Adt innerRef =>
+        let tysMatch := innerRef.generics.types.length == td.generics.numTypes &&
+          (innerRef.generics.types.zipIdx).all fun (t, i) =>
+            match t with | .TypeVar v => v.depth == 0 && v.id == i | _ => false
+        let constsMatch := innerRef.generics.constGenerics.length == td.generics.numConsts &&
+          (innerRef.generics.constGenerics.zipIdx).all fun (c, i) =>
+            match c.kind with | .Var v => v.depth == 0 && v.id == i | _ => false
+        let clausesMatch := innerRef.generics.traitRefs.length == td.generics.numTraitClauses &&
+          (innerRef.generics.traitRefs.zipIdx).all fun (tr, i) =>
+            match tr.kind with | .Clause v => v.depth == 0 && v.id == i | _ => false
+        if tysMatch && constsMatch && clausesMatch then
+          match getTypeDecl? krate innerRef.id with
+          | some innerTd =>
+            innerTd.monoLayouts.filterMap fun (mg, _) =>
+              if mg.types.length == td.generics.numTypes &&
+                 mg.constGenerics.length == td.generics.numConsts &&
+                 mg.traitRefs.length == td.generics.numTraitClauses &&
+                 mg.types.all (isConcreteTy ·) then
+                some mg
+              else none
+          | none => []
+        else []
+      | _ => []
+  | _ => []
+
+/-- True iff a synthesized tuple layout is uniquely determined by `rustc` (0-tuple, 1-tuple,
+    or 1-ZST tuple), so declaration-order synthesis cannot disagree with `rustc`-baked CTFE/`RawMemory`. -/
+def isDeterministicSynthTuple (td : TypeDecl) (lay : RawLayout) : Bool :=
+  (match td.kind with | .Struct fs => fs.length <= 1 | _ => false) ||
+  (lay.size == some 0 && lay.align == some 1)
+
+mutual
+  private def constExprHasRawMem (c : ConstExpr) (fuel : Nat) : Bool :=
+    match fuel with
+    | 0 => false
+    | fuel' + 1 =>
+      tyHasRawMem c.ty fuel' ||
+      match c.kind with
+      | .RawMemory _ _ => true
+      | .FnDef fp | .FnPtr fp => fnPtrHasRawMem fp fuel'
+      | .Global _ g | .RefGlobal _ g => genericArgsHasRawMem g fuel'
+      | .SizeOf t | .AlignOf t | .TypeId t => tyHasRawMem t fuel'
+      | .OffsetOf tref _ _ | .Discriminant tref _ => genericArgsHasRawMem tref.generics fuel'
+      | .VTableRef tr | .TraitConst tr _ => traitRefHasRawMem tr fuel'
+      | .Adt _ fs => fs.any (constExprHasRawMem · fuel')
+      | .Repeat v cnt => constExprHasRawMem v fuel' || constExprHasRawMem cnt fuel'
+      | .Call fp args => fnPtrHasRawMem fp fuel' || args.any (constExprHasRawMem · fuel')
+      | .Cast inner => constExprHasRawMem inner fuel'
+      | _ => false
+  termination_by structural fuel
+
+  private def tyHasRawMem (t : Ty) (fuel : Nat) : Bool :=
+    match fuel with
+    | 0 => false
+    | fuel' + 1 =>
+      match t with
+      | .Adt ref => genericArgsHasRawMem ref.generics fuel'
+      | .Array elem len => tyHasRawMem elem fuel' || constExprHasRawMem len fuel'
+      | .Slice p | .Ref p _ | .RawPtr p _ | .Pattern p _ | .PtrMetadata p => tyHasRawMem p fuel'
+      | .TraitType tr _ gatArgs => traitRefHasRawMem tr fuel' || genericArgsHasRawMem gatArgs fuel'
+      | .FnDef fp => fnPtrHasRawMem fp fuel'
+      | .FnPtr _ recvTy? _ inputs output? _ =>
+        (match recvTy? with | some r => tyHasRawMem r fuel' | none => false) ||
+        inputs.any (tyHasRawMem · fuel') ||
+        (match output? with | some o => tyHasRawMem o fuel' | none => false)
+      | .DynTrait _ assocs _ _ =>
+        assocs.any fun (_, _, _, t?) => match t? with | some t' => tyHasRawMem t' fuel' | none => false
+      | _ => false
+  termination_by structural fuel
+
+  private def genericArgsHasRawMem (g : GenericArgs) (fuel : Nat) : Bool :=
+    match fuel with
+    | 0 => false
+    | fuel' + 1 =>
+      g.types.any (tyHasRawMem · fuel') ||
+      g.constGenerics.any (constExprHasRawMem · fuel') ||
+      g.traitRefs.any (traitRefHasRawMem · fuel')
+  termination_by structural fuel
+
+  private def traitRefHasRawMem (tr : TraitRef) (fuel : Nat) : Bool :=
+    match fuel with
+    | 0 => false
+    | fuel' + 1 =>
+      genericArgsHasRawMem tr.traitGenerics fuel' ||
+      match tr.kind with
+      | .TraitImpl ref => genericArgsHasRawMem ref.generics fuel'
+      | .ParentClause inner _ => traitRefHasRawMem inner fuel'
+      | .ItemClause inner _ _ gatArgs => traitRefHasRawMem inner fuel' || genericArgsHasRawMem gatArgs fuel'
+      | .BuiltinOrAuto _ parentTrs assocs _ =>
+        parentTrs.any (traitRefHasRawMem · fuel') || assocs.any (fun p => tyHasRawMem p.2 fuel')
+      | _ => false
+  termination_by structural fuel
+
+  private def fnPtrHasRawMem (fp : FnPtr) (fuel : Nat) : Bool :=
+    match fuel with
+    | 0 => false
+    | fuel' + 1 =>
+      genericArgsHasRawMem fp.generics fuel' ||
+      match fp.kind with
+      | .Trait tr _ => traitRefHasRawMem tr fuel'
+      | _ => false
+  termination_by structural fuel
+end
+
+private def unsizeMetaHasRawMem (um : UnsizingMetadata) (fuel : Nat := 64) : Bool :=
+  match um with
+  | .Length c => constExprHasRawMem c fuel
+  | .VTable tr c => traitRefHasRawMem tr fuel || constExprHasRawMem c fuel
+  | .UnsizeClause tr | .CoerceUnsizedClause tr => traitRefHasRawMem tr fuel
+  | _ => false
+
+mutual
+  private def placeHasRawMem (p : Place) (fuel : Nat) : Bool :=
+    match fuel with
+    | 0 => false
+    | fuel' + 1 =>
+      tyHasRawMem p.ty fuel' ||
+      match p.kind with
+      | .Local _ => false
+      | .Global _ g => genericArgsHasRawMem g fuel'
+      | .Projection base elem =>
+        placeHasRawMem base fuel' ||
+        match elem with
+        | .Index off _ => operandHasRawMem off fuel'
+        | .Subslice f t _ => operandHasRawMem f fuel' || operandHasRawMem t fuel'
+        | .Offset b _ => operandHasRawMem b fuel'
+        | _ => false
+  termination_by structural fuel
+
+  private def operandHasRawMem (op : Operand) (fuel : Nat) : Bool :=
+    match fuel with
+    | 0 => false
+    | fuel' + 1 =>
+      match op with
+      | .Copy p | .Move p => placeHasRawMem p fuel'
+      | .Const c => constExprHasRawMem c fuel'
+  termination_by structural fuel
+end
+
+private def rvalueHasRawMem (rv : Rvalue) (fuel : Nat := 64) : Bool :=
+  match rv with
+  | .Use op _ => operandHasRawMem op fuel
+  | .Ref p _ | .RawPtr p _ | .Discriminant p => placeHasRawMem p fuel
+  | .BinaryOp _ l r => operandHasRawMem l fuel || operandHasRawMem r fuel
+  | .UnaryOp uo op =>
+    operandHasRawMem op fuel ||
+    match uo with
+    | .Cast (.RawPtr t) | .Cast (.FnPtr t) | .Cast (.Transmute t) | .Cast (.Concretize t _) =>
+      tyHasRawMem t fuel
+    | .Cast (.Unsize t um _) => tyHasRawMem t fuel || unsizeMetaHasRawMem um fuel
+    | .VTableLookup tref _ => genericArgsHasRawMem tref.generics fuel
+    | _ => false
+  | .NullaryOp _ t => tyHasRawMem t fuel
+  | .Aggregate kind ops =>
+    ops.any (operandHasRawMem · fuel) ||
+    match kind with
+    | .Adt tref _ _ => genericArgsHasRawMem tref.generics fuel
+    | .Array elem len => tyHasRawMem elem fuel || constExprHasRawMem len fuel
+    | .RawPtr elem _ => tyHasRawMem elem fuel
+  | .Len p t sz? =>
+    placeHasRawMem p fuel || tyHasRawMem t fuel ||
+    (match sz? with | some c => constExprHasRawMem c fuel | none => false)
+  | .Repeat v elem cnt =>
+    operandHasRawMem v fuel || tyHasRawMem elem fuel || constExprHasRawMem cnt fuel
+  | .ShallowInitBox op t => operandHasRawMem op fuel || tyHasRawMem t fuel
+  | .Unsupported _ => false
+
+private def callHasRawMem (c : Call) (fuel : Nat := 64) : Bool :=
+  c.args.any (operandHasRawMem · fuel) ||
+  match c.func with
+  | .Regular fp => fnPtrHasRawMem fp fuel
+  | .Move p => placeHasRawMem p fuel
+  | .Const ce => constExprHasRawMem ce fuel
+
+private def blockHasRawMem (b : Block) (fuel : Nat) : Bool :=
+  match fuel with
+  | 0 => false
+  | fuel' + 1 =>
+    b.statements.any fun s =>
+      match s with
+      | .Assign dest rv => placeHasRawMem dest 64 || rvalueHasRawMem rv 64
+      | .SetDiscriminant dest _ | .PlaceMention dest => placeHasRawMem dest 64
+      | .Drop p fp _ uw => placeHasRawMem p 64 || fnPtrHasRawMem fp 64 || blockHasRawMem uw fuel'
+      | .Assert d uw => operandHasRawMem d.cond 64 || blockHasRawMem uw fuel'
+      | .Call c dest uw => callHasRawMem c 64 || placeHasRawMem dest 64 || blockHasRawMem uw fuel'
+      | .Panic c uw => callHasRawMem c 64 || blockHasRawMem uw fuel'
+      | .Switch d bs =>
+        operandHasRawMem d.scrutinee 64 ||
+        d.branches.any (fun p => constExprHasRawMem p.1 64) ||
+        bs.any (blockHasRawMem · fuel')
+      | .Loop body => blockHasRawMem body fuel'
+      | _ => false
+termination_by structural fuel
+
+/-- Returns `true` iff any `GlobalDecl` in `krate` is CTFE/`RawMemory`-backed (`isCtfeOrRawMem`)
+    or any `ConstExpr` anywhere in `krate` contains `ConstExprKind.RawMemory`. -/
+def krateHasCtfeOrRawMem (krate : Crate) : Bool :=
+  krate.globalDecls.any (fun gdOpt =>
+    match gdOpt with
+    | none => false
+    | some gd =>
+      gd.isCtfeOrRawMem ||
+      tyHasRawMem gd.ty 64 ||
+      (match gd.ptrMetadata with | some c => constExprHasRawMem c 64 | none => false) ||
+      (match gd.value? with | some c => constExprHasRawMem c 64 | none => false) ||
+      (match gd.initGenerics? with | some g => genericArgsHasRawMem g 64 | none => false) ||
+      (match gd.vtableSelfTy with | some t => tyHasRawMem t 64 | none => false)) ||
+  krate.funDecls.any (fun fdOpt =>
+    match fdOpt with
+    | none => false
+    | some fd =>
+      fd.signature.inputs.any (tyHasRawMem · 64) ||
+      tyHasRawMem fd.signature.output 64 ||
+      (match fd.intrinsicFallback? with | some (_, g) => genericArgsHasRawMem g 64 | none => false) ||
+      (match fd.body with
+       | none => false
+       | some b => b.locals.any (fun l => tyHasRawMem l.ty 64) || blockHasRawMem b.body 128)) ||
+  krate.typeDecls.any (fun tdOpt =>
+    match tdOpt with
+    | none => false
+    | some td =>
+      td.monoLayouts.any (fun (g, _) => genericArgsHasRawMem g 64) ||
+      td.traitClauses.any (fun tc => genericArgsHasRawMem tc.generics 64) ||
+      (match td.instantiatedGenerics? with | some g => genericArgsHasRawMem g 64 | none => false) ||
+      match td.kind with
+      | .Struct fs | .Union fs => fs.any (fun f => tyHasRawMem f.ty 64)
+      | .Enum vs => vs.any (fun v => v.fields.any (fun f => tyHasRawMem f.ty 64))
+      | .Alias inner => tyHasRawMem inner 64
+      | _ => false) ||
+  krate.traitDecls.any (fun tdOpt =>
+    match tdOpt with
+    | none => false
+    | some td =>
+      td.traitClauses.any (fun tc => genericArgsHasRawMem tc.generics 64) ||
+      td.impliedClauses.any (fun tc => genericArgsHasRawMem tc.generics 64) ||
+      td.methodSigs.any (fun msOpt =>
+        match msOpt with
+        | none => false
+        | some ms => ms.inputs.any (tyHasRawMem · 64) || tyHasRawMem ms.output 64)) ||
+  krate.traitImpls.any (fun tiOpt =>
+    match tiOpt with
+    | none => false
+    | some ti =>
+      ti.implTypeArgs.any (tyHasRawMem · 64) ||
+      ti.implConstArgs.any (constExprHasRawMem · 64) ||
+      ti.traitClauses.any (fun tc => genericArgsHasRawMem tc.generics 64) ||
+      ti.impliedTraitRefs.any (traitRefHasRawMem · 64) ||
+      ti.types.any (fun p => tyHasRawMem p.2 64) ||
+      ti.typeClauses.any (fun p => p.2.any (traitRefHasRawMem · 64)) ||
+      ti.consts.any (fun (_, _, g) => genericArgsHasRawMem g 64) ||
+      ti.methods.any (fun p => fnPtrHasRawMem p.2 64)) ||
+  krate.synthConstPtrs.any (fun sp =>
+    tyHasRawMem sp.rootTy 64 ||
+    (match sp.unsizeMeta? with | some um => unsizeMetaHasRawMem um 64 | none => false) ||
+    sp.projs.any (fun p => tyHasRawMem p.2 64) ||
+    match sp.root with
+    | .global _ g => genericArgsHasRawMem g 64
+    | .value c => constExprHasRawMem c 64
+    | .fnPtr fp t => fnPtrHasRawMem fp 64 || tyHasRawMem t 64) ||
+  krate.synthConstUnsizeCasts.any (fun su =>
+    constExprHasRawMem su.inner 64 || tyHasRawMem su.srcTy 64 ||
+    tyHasRawMem su.dstTy 64 || unsizeMetaHasRawMem su.unsizeMeta 64)
 
 /-- Extract a concrete `LayoutOracle` from Charon's `TypeDecl.layouts` and `TypeDecl.monoLayouts`.
     `internTraitRef` maps each concrete `LLBC.TraitRef` attached to a monomorphic instantiation
@@ -4237,16 +4524,139 @@ private def collectRefTuplesTy (krate : Crate) (ty : Ty) (fuel : Nat := 10) :
 def buildConcreteOracle {m : Type → Type} [Monad m] [MonadExcept String m]
     (krate : Crate) (ti : TargetInfo)
     (internTraitRef : TraitRef → m TraitRefId) : m LayoutOracle := do
-  let hasReprC := krateHasReprCEnum krate
-  let mut extraTupleMap : Std.HashMap TypeDeclId (List GenericArgs) := {}
+  let hasCtfeOrRawMem := krateHasCtfeOrRawMem krate
+  let addFromTy (allowPtrPolyInv : Bool) (t : Ty)
+      (tm : Std.HashMap TypeDeclId (List GenericArgs))
+      (pm : Std.HashMap TypeDeclId (List GenericArgs))
+      (wm : Std.HashMap TypeDeclId (List GenericArgs))
+      (im : Std.HashMap TypeDeclId (List GenericArgs)) :
+      Bool × Std.HashMap TypeDeclId (List GenericArgs) × Std.HashMap TypeDeclId (List GenericArgs) ×
+      Std.HashMap TypeDeclId (List GenericArgs) × Std.HashMap TypeDeclId (List GenericArgs) :=
+    let (chTP, tm1, pm1) := (collectConcretePhantomAndTuplesTy krate t).foldl
+      (fun (ch, accT, accP) (id, g, isPhantom) =>
+        if isPhantom then
+          let prev := accP.getD id []
+          if !prev.any (fun pg => pg.types == g.types) then
+            (true, accT, accP.insert id (prev ++ [g]))
+          else (ch, accT, accP)
+        else
+          let prev := accT.getD id []
+          if !prev.any (fun pg => pg.types == g.types) then
+            (true, accT.insert id (prev ++ [g]), accP)
+          else (ch, accT, accP)) (false, tm, pm)
+    let (chW, wm1) := (collectConcreteUnsafeWrappersTy krate t).foldl
+      (fun (ch, accW) (id, g) =>
+        let prev := accW.getD id []
+        if !prev.any (fun pg => pg.types == g.types) then
+          (true, accW.insert id (prev ++ [g]))
+        else (ch, accW)) (chTP, wm)
+    let polyList :=
+      if allowPtrPolyInv then collectConcretePolyInvariantTy krate ti.triple t
+      else collectDirectPolyInvariantTy krate ti.triple t
+    let (chI, im1) := polyList.foldl (fun (ch, accI) (id, g) =>
+      let prev := accI.getD id []
+      if !prev.any (fun pg => pg.types == g.types && pg.constGenerics == g.constGenerics) then
+        (true, accI.insert id (prev ++ [g]))
+      else (ch, accI)) (chW, im)
+    (chI, tm1, pm1, wm1, im1)
+  let mut maps : Std.HashMap TypeDeclId (List GenericArgs) ×
+      Std.HashMap TypeDeclId (List GenericArgs) ×
+      Std.HashMap TypeDeclId (List GenericArgs) ×
+      Std.HashMap TypeDeclId (List GenericArgs) := ({}, {}, {}, {})
+  let recordTy (allowPtrPolyInv : Bool) (t : Ty)
+      (st : Bool × Std.HashMap TypeDeclId (List GenericArgs) ×
+        Std.HashMap TypeDeclId (List GenericArgs) ×
+        Std.HashMap TypeDeclId (List GenericArgs) ×
+        Std.HashMap TypeDeclId (List GenericArgs)) :=
+    let (ch, tm', pm', wm', im') := addFromTy allowPtrPolyInv t st.2.1 st.2.2.1 st.2.2.2.1 st.2.2.2.2
+    (st.1 || ch, tm', pm', wm', im')
   for tdOpt in krate.typeDecls do
     let some td := tdOpt | continue
     for (g, _) in td.monoLayouts do
       for t in g.types do
-        for (tupId, tupG) in collectRefTuplesTy krate t do
-          let prev := extraTupleMap.getD tupId []
-          if !prev.any (fun pg => pg.types == tupG.types) then
-            extraTupleMap := extraTupleMap.insert tupId (prev ++ [tupG])
+        maps := (recordTy true t (false, maps)).2
+      match td.kind with
+      | .Struct fs | .Union fs =>
+        for f in fs do
+          maps := (recordTy true (substTy g f.ty) (false, maps)).2
+      | .Enum vs =>
+        for v in vs do
+          for f in v.fields do
+            maps := (recordTy true (substTy g f.ty) (false, maps)).2
+      | _ => pure ()
+    if !td.hasNonLtParams then
+      match td.kind with
+      | .Struct fs | .Union fs =>
+        for f in fs do
+          maps := (recordTy true f.ty (false, maps)).2
+      | .Enum vs =>
+        for v in vs do
+          for f in v.fields do
+            maps := (recordTy true f.ty (false, maps)).2
+      | _ => pure ()
+  for fdOpt in krate.funDecls do
+    let some fd := fdOpt | continue
+    if fd.generics.numTypes == 0 && fd.generics.numConsts == 0 && fd.generics.numTraitClauses == 0 then
+      for t in fd.signature.inputs do
+        maps := (recordTy true t (false, maps)).2
+      maps := (recordTy true fd.signature.output (false, maps)).2
+      if let some b := fd.body then
+        for loc in b.locals do
+          maps := (recordTy true loc.ty (false, maps)).2
+  for gdOpt in krate.globalDecls do
+    let some gd := gdOpt | continue
+    if gd.generics.numTypes == 0 && gd.generics.numConsts == 0 && gd.generics.numTraitClauses == 0 then
+      maps := (recordTy true gd.ty (false, maps)).2
+  for tiOpt in krate.traitImpls do
+    let some timpl := tiOpt | continue
+    if timpl.generics.numTypes == 0 && timpl.generics.numConsts == 0 && timpl.generics.numTraitClauses == 0 then
+      for t in timpl.implTypeArgs do
+        maps := (recordTy true t (false, maps)).2
+      for (_, t) in timpl.types do
+        maps := (recordTy true t (false, maps)).2
+  for round in [:4] do
+    let allowPtrPolyInv := round == 0
+    let mut changed := false
+    for tdOpt in krate.typeDecls do
+      let some td := tdOpt | continue
+      let (extraTupleMap, _, extraWrapperMap, extraPolyInvMap) := maps
+      let instLists : List GenericArgs :=
+        (if (td.concretePolyInvariantLayout? krate ti.triple).isSome then
+          (extraPolyInvMap.getD td.id []) ++ collectFieldProjectedPolyInvInstances krate td
+        else []) ++
+        (if td.itemMeta.isBuiltinTuple then extraTupleMap.getD td.id [] else []) ++
+        (if td.isUnsafeWrapper && td.hasNonLtParams then extraWrapperMap.getD td.id [] else [])
+      for eg in instLists do
+        match td.kind with
+        | .Struct fs | .Union fs =>
+          for f in fs do
+            let res := recordTy allowPtrPolyInv (substTy eg f.ty) (false, maps)
+            if res.1 then changed := true
+            maps := res.2
+        | .Enum vs =>
+          for v in vs do
+            for f in v.fields do
+              let res := recordTy allowPtrPolyInv (substTy eg f.ty) (false, maps)
+              if res.1 then changed := true
+              maps := res.2
+        | .Opaque =>
+          if td.isUnsafeWrapper then
+            for t in eg.types do
+              let res := recordTy allowPtrPolyInv t (false, maps)
+              if res.1 then changed := true
+              maps := res.2
+        | _ => pure ()
+    if !changed && round >= 1 then break
+  let (extraTupleMap, extraPhantomMap, extraWrapperMap, extraPolyInvMap) := maps
+  let unitRawLayout : RawLayout := {
+    size := some 0
+    align := some 1
+    discriminator := none
+    inhabited := .True
+    variantLayouts := [some { fieldOffsets := [], inhabited := .True, tagger := [] }]
+    unionChunks := none
+    repr := {}
+  }
   let mut entries : List OracleEntry := []
   for tdOpt in krate.typeDecls do
     let some td := tdOpt | continue
@@ -4260,11 +4670,7 @@ def buildConcreteOracle {m : Type → Type} [Monad m] [MonadExcept String m]
     if isDirectBuiltinPtr || isSkippableKind || typeDeclHasComplexCustomMarkerImpl krate td then
       continue
     let isNonCellOpaque := match td.kind with
-      | .Opaque => !td.isUnsafeWrapper
-      | _ => false
-    let allowPointeeFrontier := match td.kind with
-      | .Struct _ | .Union _ | .Enum _ => true
-      | .Opaque => !td.isUnsafeWrapper
+      | .Opaque => !td.isUnsafeWrapper && !td.isRealStdJoinHandle krate
       | _ => false
     let baseInstances : List (GenericArgs × RawLayout) :=
       if !td.hasNonLtParams then
@@ -4274,31 +4680,49 @@ def buildConcreteOracle {m : Type → Type} [Monad m] [MonadExcept String m]
       else
         td.monoLayouts.filterMap fun (g, ls) =>
           (ls.find? (fun p => p.1 == ti.triple)).map fun (_, lay) => (g, lay)
-    let instances : List (GenericArgs × RawLayout) :=
+    let instances : List (GenericArgs × RawLayout × Bool) :=
+      let baseMarked := baseInstances.map fun (g, lay) => (g, lay, false)
       if td.itemMeta.isBuiltinTuple then
         let extras := (extraTupleMap.getD td.id []).filterMap fun eg =>
           if baseInstances.any (fun (bg, _) => bg.types == eg.types) then none
-          else (synthSizedTupleRawLayout? krate ti td eg).map (eg, ·)
-        baseInstances ++ extras
-      else baseInstances
-    for (g, rawLay) in instances do
+          else match synthTupleRawLayout? krate ti td eg with
+            | some lay =>
+              if !hasCtfeOrRawMem || isDeterministicSynthTuple td lay then some (eg, lay, true)
+              else none
+            | none => none
+        baseMarked ++ extras
+      else if td.isPhantomData && td.hasNonLtParams then
+        let extras := (extraPhantomMap.getD td.id []).filterMap fun eg =>
+          if baseInstances.any (fun (bg, _) => bg.types == eg.types) then none
+          else some (eg, unitRawLayout, true)
+        baseMarked ++ extras
+      else if td.isUnsafeWrapper && td.hasNonLtParams then
+        let extras := (extraWrapperMap.getD td.id []).filterMap fun eg =>
+          if baseInstances.any (fun (bg, _) => bg.types == eg.types) then none
+          else (synthUnsafeWrapperRawLayout? krate ti td eg).map fun lay => (eg, lay, true)
+        baseMarked ++ extras
+      else if (td.isPhantomData || td.isPhantomPinned || td.isGlobalAlloc) && !td.hasNonLtParams && baseInstances.isEmpty then
+        [({ types := [], constGenerics := [], traitRefs := [] }, unitRawLayout, true)]
+      else match td.concretePolyInvariantLayout? krate ti.triple with
+        | some polyLay =>
+          let directExtras := extraPolyInvMap.getD td.id []
+          let projExtras := collectFieldProjectedPolyInvInstances krate td
+          let allExtras := (directExtras ++ projExtras).foldl (fun (acc : List GenericArgs) eg =>
+            if baseInstances.any (fun (bg, _) => bg.types == eg.types && bg.constGenerics == eg.constGenerics) ||
+               acc.any (fun pg => pg.types == eg.types && pg.constGenerics == eg.constGenerics) then acc
+            else acc ++ [eg]) []
+          baseMarked ++ allExtras.map fun eg => (eg, polyLay, false)
+        | none => baseMarked
+    for (g, rawLay, _isSynth) in instances do
       let isNonStruct := match td.kind with | .Union _ | .Enum _ => true | _ => false
       if isNonStruct && (rawLay.repr.reprAlgo == .Simd || (td.rawReprOptions ti.triple).reprAlgo == .Simd) then
         continue
       let selfTy : Ty := .Adt { id := td.id, generics := g }
       if g.types.any (hasFloatInTy krate) || g.traitRefs.any (hasFloatInTraitRef krate) then
         continue
-      match checkBoxAllocsInAdt? krate ti td g with
-      | .ok () => pure ()
-      | .error err =>
-        if isSkippableMonoErr err then continue
-        else pure ()
-      let (typeArgs, typeArgPointees, typeArgPo, typeArgNt, typeArgDa, typeArgDaArgKeys, typeArgDaValKeys, typeArgNomKeys, typeArgRawMarkers, forcedErr?) ←
-        match lowerInstanceTypeArgsWithRetry? krate ti td hasReprC g.types allowPointeeFrontier with
-        | .ok v => pure v
-        | .error err =>
-          if isSkippableMonoErr err || err.startsWith "frontier pointee: " then continue
-          else throw s!"failed to lower type args for `{td.itemMeta.name}` (#{td.id}): {err}"
+      let typeArgKeys := g.types.map (llbcNominalTyKey krate ti.ptrSize)
+      if typeArgKeys.any (fun nk => (hasCustomBoxAllocInKey? nk).isSome || keyHasUnsupportedOrUnknown nk) then
+        continue
       let constArgs? : Except String (List Int) := g.constGenerics.mapM fun c =>
         match constIntVal? c with
         | some v => Except.ok v
@@ -4308,16 +4732,18 @@ def buildConcreteOracle {m : Type → Type} [Monad m] [MonadExcept String m]
         | .error err =>
           if isSkippableMonoErr err then continue
           else throw s!"failed to lower const args for `{td.itemMeta.name}` (#{td.id}): {err}"
-      let (resolvedTraitArgs, resolvedTraitWitnesses) ←
-        match g.traitRefs.mapM (monoResolvedTraitRefWithWitness? krate ti) with
-        | .ok pairs =>
-          pure (pairs.map Prod.fst, TraitParentWitness.normList (pairs.map Prod.snd))
+      let traitArgKeys ←
+        match g.traitRefs.mapM (llbcTraitArgKey? krate ti.ptrSize) with
+        | .ok keys => pure (normTraitArgKeys keys)
         | .error err =>
           if isSkippableMonoErr err || err.startsWith "frontier pointee: " ||
-             err.startsWith "unsupported ItemClause" || err.startsWith "unsupported TraitRef:" then
+             err.startsWith "unsupported ItemClause" || err.startsWith "unsupported ParentClause" ||
+             err.startsWith "unsupported TraitRef:" || err.startsWith "cannot use negative TraitImpl" then
             continue
           else
             throw s!"failed to resolve trait args for `{td.itemMeta.name}` (#{td.id}): {err}"
+      if traitArgKeys.any (fun k? => match k? with | some k => (hasCustomBoxAllocInTraitKey? k).isSome || traitKeyHasUnsupportedOrUnknown k | none => false) then
+        continue
       let trIds ← g.traitRefs.mapM internTraitRef
       if isNonCellOpaque then
         -- Emit a `pointeeOnly` entry for opaque types that have a concrete `rustc` layout so
@@ -4327,20 +4753,11 @@ def buildConcreteOracle {m : Type → Type} [Monad m] [MonadExcept String m]
           let witnessTy := opaqueWitnessTy pi
           entries ← insertOracleEntryChecked entries {
             declId := td.id
-            name := td.itemMeta.name
-            typeArgs
-            typeArgPointees
-            typeArgPointeeOnly := typeArgPo
-            typeArgNicheTrees := typeArgNt
-            typeArgDynAssocs := typeArgDa
-            typeArgDynAssocArgKeys := typeArgDaArgKeys
-            typeArgDynAssocValKeys := typeArgDaValKeys
-            typeArgNominalKeys := typeArgNomKeys
-            typeArgRawMarkers
+            typeArgKeys
             constArgs
+            traitArgKeys
+            name := td.itemMeta.name
             traitRefs := trIds
-            resolvedTraitArgs
-            resolvedTraitArgWitnesses := resolvedTraitWitnesses
             monoTy := witnessTy
             pointeeInfo := some pi
             rawUnpin? := some ms.unpin
@@ -4355,62 +4772,17 @@ def buildConcreteOracle {m : Type → Type} [Monad m] [MonadExcept String m]
         | .error err =>
           if isSkippableMonoErr err || err.startsWith "frontier pointee: " then pure ()
           else throw s!"failed to compute PointeeInfo for opaque `{td.itemMeta.name}` (#{td.id}): {err}"
-      else if forcedErr?.isSome then
-        match monoWitnessTy? krate ti selfTy (overrideLay? := some rawLay),
-              monoPointeeInfoWithStatus? krate ti selfTy (overrideLay? := some rawLay) (allowFloat := true) with
-        | .ok witnessTy, .ok (pi, ms) =>
-          entries ← insertOracleEntryChecked entries {
-            declId := td.id
-            name := td.itemMeta.name
-            typeArgs
-            typeArgPointees
-            typeArgPointeeOnly := typeArgPo
-            typeArgNicheTrees := typeArgNt
-            typeArgDynAssocs := typeArgDa
-            typeArgDynAssocArgKeys := typeArgDaArgKeys
-            typeArgDynAssocValKeys := typeArgDaValKeys
-            typeArgNominalKeys := typeArgNomKeys
-            typeArgRawMarkers
-            constArgs
-            traitRefs := trIds
-            resolvedTraitArgs
-            resolvedTraitArgWitnesses := resolvedTraitWitnesses
-            monoTy := witnessTy
-            pointeeInfo := some pi
-            rawUnpin? := some ms.unpin
-            rawUnsafeUnpin? := some ms.unsafeUnpin
-            markerTraitsExact := ms.pointeeExact
-            freezeExact? := if ms.freezeExact == ms.pointeeExact then none else some ms.freezeExact
-            unpinExact? := if ms.unpinExact == ms.pointeeExact then none else some ms.unpinExact
-            unsafeUnpinExact? := if ms.unsafeUnpinExact == ms.pointeeExact then none else some ms.unsafeUnpinExact
-            pointeeOnly := true
-            pointeeFieldOffsets? := rawStructFieldOffsets? td rawLay
-          }
-        | .error err, _ | _, .error err =>
-          if isSkippableMonoErr err || err.startsWith "frontier pointee: " then
-            pure ()
-          else
-            throw s!"failed to compute witness/PointeeInfo for `{td.itemMeta.name}` (#{td.id}): {err}"
       else
         match monoTy? krate ti selfTy (overrideLay? := some rawLay),
               monoPointeeInfoWithStatus? krate ti selfTy (overrideLay? := some rawLay) with
         | .ok mty, .ok (pi, ms) =>
           entries ← insertOracleEntryChecked entries {
             declId := td.id
-            name := td.itemMeta.name
-            typeArgs
-            typeArgPointees
-            typeArgPointeeOnly := typeArgPo
-            typeArgNicheTrees := typeArgNt
-            typeArgDynAssocs := typeArgDa
-            typeArgDynAssocArgKeys := typeArgDaArgKeys
-            typeArgDynAssocValKeys := typeArgDaValKeys
-            typeArgNominalKeys := typeArgNomKeys
-            typeArgRawMarkers
+            typeArgKeys
             constArgs
+            traitArgKeys
+            name := td.itemMeta.name
             traitRefs := trIds
-            resolvedTraitArgs
-            resolvedTraitArgWitnesses := resolvedTraitWitnesses
             monoTy := mty
             pointeeInfo := some pi
             rawUnpin? := some ms.unpin
@@ -4430,20 +4802,11 @@ def buildConcreteOracle {m : Type → Type} [Monad m] [MonadExcept String m]
             | .ok witnessTy =>
               entries ← insertOracleEntryChecked entries {
                 declId := td.id
-                name := td.itemMeta.name
-                typeArgs
-                typeArgPointees
-                typeArgPointeeOnly := typeArgPo
-                typeArgNicheTrees := typeArgNt
-                typeArgDynAssocs := typeArgDa
-                typeArgDynAssocArgKeys := typeArgDaArgKeys
-                typeArgDynAssocValKeys := typeArgDaValKeys
-                typeArgNominalKeys := typeArgNomKeys
-                typeArgRawMarkers
+                typeArgKeys
                 constArgs
+                traitArgKeys
+                name := td.itemMeta.name
                 traitRefs := trIds
-                resolvedTraitArgs
-                resolvedTraitArgWitnesses := resolvedTraitWitnesses
                 monoTy := witnessTy
                 pointeeInfo := some pi
                 rawUnpin? := some ms.unpin
@@ -4469,20 +4832,11 @@ def buildConcreteOracle {m : Type → Type} [Monad m] [MonadExcept String m]
             | .ok witnessTy, .ok (pi, ms) =>
               entries ← insertOracleEntryChecked entries {
                 declId := td.id
-                name := td.itemMeta.name
-                typeArgs
-                typeArgPointees
-                typeArgPointeeOnly := typeArgPo
-                typeArgNicheTrees := typeArgNt
-                typeArgDynAssocs := typeArgDa
-                typeArgDynAssocArgKeys := typeArgDaArgKeys
-                typeArgDynAssocValKeys := typeArgDaValKeys
-                typeArgNominalKeys := typeArgNomKeys
-                typeArgRawMarkers
+                typeArgKeys
                 constArgs
+                traitArgKeys
+                name := td.itemMeta.name
                 traitRefs := trIds
-                resolvedTraitArgs
-                resolvedTraitArgWitnesses := resolvedTraitWitnesses
                 monoTy := witnessTy
                 pointeeInfo := some pi
                 rawUnpin? := some ms.unpin
@@ -4497,6 +4851,6 @@ def buildConcreteOracle {m : Type → Type} [Monad m] [MonadExcept String m]
             | _, _ => pure ()
           else
             throw s!"failed to compute PointeeInfo for `{td.itemMeta.name}` (#{td.id}): {err}"
-  return { entries := normalizeOmittedPointeeTypeArgs krate entries }
+  return { entries }
 
 end MiniRust.LLBC

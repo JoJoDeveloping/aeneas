@@ -26,7 +26,8 @@ namespace LLBC
 open _root_.Iris _root_.Iris.Std _root_.Iris.Algebra _root_.Iris.BI _root_.Iris.COFE _root_.Iris.ORA
 open _root_.Iris.ProofMode
 open _root_.IrisITree
-open _root_.Specr _root_.MiniRust _root_.MiniRust.Poly _root_.MiniRust.Iris _root_.LLBC.Poly
+open _root_.Specr _root_.MiniRust _root_.MiniRust.Iris _root_.LLBC.Poly
+open _root_.MiniRust.Poly hiding CalleeInst ConstInst PlaceInstCore ValueListInst ValueInst PlaceInst ArgInst StmtInst StmtListInst TermInst BlockInst StandardFunInst FunInst GlobalInst
 open LLBC.IrisExt
 
 section AstControlWP
@@ -492,8 +493,8 @@ private theorem scalarResolved_bind_ty_eq_ast (T' : Type) [Target T'] (ty : Ty) 
 
 private theorem valueInst_transmute_int_inv (T' : Type) [Target T'] (bundle : PolyBundle) (prog : Program)
     (tbl : MonoTables) (env : MonoEnv) (id : PolyTyId) (it : IntType)
-    (pOp : PolyValueExpr) (mRes : ValueExpr)
-    (hget : bundle.polyTypes[id]? = some (.Int it))
+    (pOp : PolyValueExpr) (mRes : ValueExpr) {isPtr : Bool}
+    (hget : bundle.polyTypes[id]? = some (.Int it isPtr))
     (hv : ValueInst T' bundle prog tbl env (.UnOp (.Cast (.Transmute id)) pOp) mRes) :
     ∃ mOp, ValueInst T' bundle prog tbl env pOp mOp ∧
       mRes = .UnOp (.Cast (.Transmute (.Int it))) mOp := by
@@ -514,7 +515,7 @@ private theorem valueInst_transmute_int_inv (T' : Type) [Target T'] (bundle : Po
           simp only [hrp, Functor.map, Except.map, Except.ok.injEq] at hres
           subst hres
           obtain ⟨hlt, helem⟩ := Array.getElem?_eq_some_iff.mp hget
-          have hgp : getPolyTy? bundle id = .ok (.Int it) := by
+          have hgp : getPolyTy? bundle id = .ok (.Int it isPtr) := by
             simp only [getPolyTy?, hlt, ↓reduceDIte, helem]
             rfl
           unfold MiniRust.Poly.resolvePoly? at hrp

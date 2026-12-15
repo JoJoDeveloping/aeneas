@@ -26,7 +26,13 @@ namespace Aeneas.IrisWP
 
 open _root_.Iris _root_.Iris.Std _root_.Iris.Algebra _root_.Iris.BI _root_.Iris.ProofMode
 open _root_.IrisITree
-open _root_.Specr _root_.MiniRust _root_.MiniRust.Poly _root_.MiniRust.Iris _root_.MiniRust.LLBC
+open _root_.Specr _root_.MiniRust _root_.MiniRust.Poly _root_.MiniRust.Iris
+open _root_.MiniRust.LLBC (TypeDeclId FunDeclId GlobalDeclId TraitDeclId TraitImplId VariantId
+  FieldId LocalId BbId TypeVarId ConstVarId TraitClauseId AssocTypeId AssocConstId MethodId IntTy
+  UIntTy IntegerTy IntegerValue ScalarTy TargetInfo RefKind BuiltinTy DbVar OverflowMode BinOp
+  BorrowKind BuiltinFunId NullOp DropKind ItemMeta MarkerTraits GlobalReloc RawDiscriminator
+  RawReprOptions RuntimeChecks TypePattern FnPtr)
+open _root_.MiniRust.LLBC.Reg (Crate FunDecl)
 open _root_.LLBC _root_.LLBC.Poly _root_.LLBC.IrisExt _root_.LLBC.Showcases
 open _root_.Aeneas.HiRel _root_.Aeneas.Stdlib _root_.Aeneas.Sym _root_.Aeneas.ITree
 
@@ -42,21 +48,26 @@ def dagSplitPending_wireKeys (ℓ_orig : LLBC.Loan) (regs : List RegionVar) (ty_
     List (BackSlotKey × SymTy) :=
   regs.filterMap fun r => (ty_in.giveBackSlotTy? [r]).map fun τ_s => (.loanInner ℓ_orig r, τ_s)
 
-/-- Remove resolved `(ℓ_orig, r, τ)` (`r ∈ t.R_reg`) from `ectx.innerOut t.pipeId`
+/-- Remove resolved `(ℓ_orig, r, τ)` (`r ∈ t.R_reg`, and when `ty_in? = some ty`,
+    `(ty.giveBackSlotTy? [r]).isSome = true`) from `ectx.innerOut t.pipeId`
     for every `t ∈ targets`. -/
 def dagSplitPending_ectx_removeInner {ctx : PolyTyCtx Eff krate fd}
-    (ectx : EdgeResCtx ctx GF) (ℓ_orig : LLBC.Loan) (targets : List SplitPendingTarget) :
+    (ectx : EdgeResCtx ctx GF) (ℓ_orig : LLBC.Loan) (targets : List SplitPendingTarget)
+    (ty_in? : Option SymTy := none) :
     EdgeResCtx ctx GF :=
   { ectx with
     innerOut := fun aid =>
       match targets.find? (fun t => t.pipeId == aid) with
-      | some t => (ectx.innerOut aid).filter (fun p => !(p.1 == ℓ_orig && t.R_reg.contains p.2.1))
+      | some t => (ectx.innerOut aid).filter (fun p =>
+          !(p.1 == ℓ_orig && t.R_reg.contains p.2.1 &&
+            match ty_in? with | some ty => (ty.giveBackSlotTy? [p.2.1]).isSome | none => true))
       | none => ectx.innerOut aid }
 
 theorem dagSplitPending_ectx_removeInner_scoped {ctx : PolyTyCtx Eff krate fd}
     {ectx : EdgeResCtx ctx GF} (ℓ_orig : LLBC.Loan) (targets : List SplitPendingTarget)
+    (ty_in? : Option SymTy := none)
     (h : EdgeResScoped ectx) :
-    EdgeResScoped (dagSplitPending_ectx_removeInner ectx ℓ_orig targets) := h
+    EdgeResScoped (dagSplitPending_ectx_removeInner ectx ℓ_orig targets ty_in?) := h
 
 private theorem dagSplitPending_erase_none_outside {ctx : PolyTyCtx Eff krate fd}
     (m : SlotValMap ctx) (k x : BackSlotKey) (hne : x ≠ k) :
@@ -647,7 +658,8 @@ theorem dagSplitPending_splitPendingPostMap_preserves_nonSpecial (ctx : PolyTyCt
           dsimp only
           exact dagSplitPending_relayAtSlot_nonSpecial ctx r
             (symValFuelSize v_inner + symTyFuelSize ty_in + 1) v_inner ty_in slotTy a_slot m0 k ⟨hk.1, hk.2.1⟩)
-    _).trans (dagSplitPending_foldl_erase_inner ℓ_orig k regs m_out hk.2.2)
+    _).trans (dagSplitPending_foldl_erase_inner ℓ_orig k _ m_out
+      (fun r hr => hk.2.2 r (List.mem_filter.mp hr).1))
 
 theorem dagSplitPending_splitPendingPostMap_preserves_edge (ctx : PolyTyCtx Eff krate fd)
     (ℓ_orig : LLBC.Loan) (regs : List RegionVar) (v_inner : SymVal) (ty_in : SymTy)
@@ -666,7 +678,8 @@ theorem dagSplitPending_splitPendingPostMap_preserves_outerToPipe (ctx : PolyTyC
 
 theorem dagSplitPending_splitPendingPostMap_erased_inner (ctx : PolyTyCtx Eff krate fd)
     (ℓ_orig : LLBC.Loan) (regs : List RegionVar) (v_inner : SymVal) (ty_in : SymTy)
-    (m_out : SlotValMap ctx) {r : RegionVar} (hr : r ∈ regs) :
+    (m_out : SlotValMap ctx) {r : RegionVar} (hr : r ∈ regs)
+    (hgb : (ty_in.giveBackSlotTy? [r]).isSome = true) :
     splitPendingPostMap ctx ℓ_orig regs v_inner ty_in m_out (.loanInner ℓ_orig r) = none := by
   dsimp only [splitPendingPostMap]
   have hkeep := dagSplitPending_foldl_nonSpecial regs (fun r' acc => match ty_in.giveBackSlotTy? [r'] with
@@ -676,7 +689,7 @@ theorem dagSplitPending_splitPendingPostMap_erased_inner (ctx : PolyTyCtx Eff kr
           v_inner ty_in slotTy a_slot acc
       | none => acc
     | none => acc) (.loanInner ℓ_orig r) (fun r' m0 => by
-      cases hgb : ty_in.giveBackSlotTy? [r'] with
+      cases hgb' : ty_in.giveBackSlotTy? [r'] with
       | none => rfl
       | some slotTy =>
         dsimp only
@@ -687,15 +700,17 @@ theorem dagSplitPending_splitPendingPostMap_erased_inner (ctx : PolyTyCtx Eff kr
           exact dagSplitPending_relayAtSlot_nonSpecial ctx r'
             (symValFuelSize v_inner + symTyFuelSize ty_in + 1) v_inner ty_in slotTy a_slot m0
             (.loanInner ℓ_orig r) ⟨(fun _ h => by cases h), (fun _ _ h => by cases h)⟩)
-    (regs.foldl (fun acc r' => acc.erase (.loanInner ℓ_orig r')) m_out)
-  exact hkeep.trans (dagSplitPending_foldl_erase_mem_none ℓ_orig r regs m_out hr)
+    ((regs.filter (fun r' => (ty_in.giveBackSlotTy? [r']).isSome)).foldl
+      (fun acc r' => acc.erase (.loanInner ℓ_orig r')) m_out)
+  exact hkeep.trans (dagSplitPending_foldl_erase_mem_none ℓ_orig r _ m_out
+    (List.mem_filter.mpr ⟨hr, hgb⟩))
 
 private theorem dagSplitPending_splitPendingPostMap_preserves_of_not_mem (ctx : PolyTyCtx Eff krate fd)
     (isDag : Bool) (ℓ_orig : LLBC.Loan) (regs : List RegionVar) (v_inner : SymVal) (ty_in : SymTy)
     (m_out : SlotValMap ctx) (k : BackSlotKey)
     (hnp : dagSplitPending_noPatternSplit v_inner ty_in = true)
     (hflat : isDag = false → splitPendingArgOK regs v_inner ty_in = true)
-    (hnot_inner : ∀ r ∈ regs, k ≠ .loanInner ℓ_orig r)
+    (hnot_inner : ∀ r ∈ regs, (ty_in.giveBackSlotTy? [r]).isSome = true → k ≠ .loanInner ℓ_orig r)
     (hnot_flat : k ∉ (((if isDag then splitPendingByTyDag regs v_inner ty_in else splitPendingByTy regs v_inner ty_in).2.flatMap
       absOutKeysOfEntry).map Prod.fst)) :
     splitPendingPostMap ctx ℓ_orig regs v_inner ty_in m_out k = m_out k := by
@@ -723,7 +738,8 @@ private theorem dagSplitPending_splitPendingPostMap_preserves_of_not_mem (ctx : 
             (symValFuelSize v_inner + symTyFuelSize ty_in + 1) v_inner ty_in slotTy a_slot m0 k
             (by simp [hgb]) hnp hflat hne
           exact hnot_flat hch
-  exact (h2 regs _ (fun _ h => h)).trans (dagSplitPending_foldl_erase_inner ℓ_orig k regs m_out hnot_inner)
+  exact (h2 regs _ (fun _ h => h)).trans (dagSplitPending_foldl_erase_inner ℓ_orig k _ m_out
+    fun r hr => let hf := List.mem_filter.mp hr; hnot_inner r hf.1 hf.2)
 
 theorem dagSplitPending_byTy_pipeEntries_absInKeys_nil (R : List RegionVar)
     (v : SymVal) (ty : SymTy) :
@@ -1666,18 +1682,19 @@ private theorem dagSplitPending_postMap_pipe
     (hlen_t : pipeEntries.length = fs_t.length)
     (hsc_e : EdgeResScoped ectx)
     (hsc_h : ∀ e ∈ edges, HandoffEdgeScoped e)
-    (hwire_perm : (((ectx.innerOut t.pipeId).filter (fun p => p.1 == ℓ_orig && t.R_reg.contains p.2.1)).map
+    (hwire_perm : (((ectx.innerOut t.pipeId).filter
+      (fun p => p.1 == ℓ_orig && t.R_reg.contains p.2.1 && (ty_in.giveBackSlotTy? [p.2.1]).isSome)).map
       (fun (o, r, τ) => (BackSlotKey.loanInner o r, τ))).Perm
       (dagSplitPending_wireKeys ℓ_orig t.R_reg ty_in))
     (hdisj_out : ∀ k ∈ (absOutKeys A_pipe ++
-      (dagSplitPending_ectx_removeInner ectx ℓ_orig [t]).outWiresOf t.pipeId).map Prod.fst,
+      (dagSplitPending_ectx_removeInner ectx ℓ_orig [t] (some ty_in)).outWiresOf t.pipeId).map Prod.fst,
       k ∉ (pipeEntries.flatMap absOutKeysOfEntry).map Prod.fst)
     (hrelay : ∀ m_out : SlotValMap ctx,
       P_t -∗
       WireSlotBag env ctx bridge L γt slotRes U (dagSplitPending_wireKeys ℓ_orig t.R_reg ty_in) m_out -∗
       |={⊤}=> InterpAbsOutEntries env ctx bridge L Γ Γ_symB S γt slotRes U
         (splitPendingPostMap ctx ℓ_orig t.R_reg v_inner ty_in m_out) pipeEntries fs_t) :
-    let ectx' := dagSplitPending_ectx_removeInner ectx ℓ_orig [t]
+    let ectx' := dagSplitPending_ectx_removeInner ectx ℓ_orig [t] (some ty_in)
     let g := splitPendingPostMap ctx ℓ_orig t.R_reg v_inner ty_in
     P_t -∗
     OwnAbsDagEntry env ctx bridge MSpecs L Γ Γ_symB S γt slotRes U ectx env_exec edges A_pipe fs -∗
@@ -1687,8 +1704,8 @@ private theorem dagSplitPending_postMap_pipe
   intro ectx' g
   let A_new := { A_pipe with entries := A_pipe.entries ++ pipeEntries }
   have hnot_inner_abs : ∀ k ∈ (absOutKeys A_pipe).map Prod.fst, ∀ r ∈ t.R_reg,
-      k ≠ .loanInner ℓ_orig r := by
-    intro k hk r _ heq
+      (ty_in.giveBackSlotTy? [r]).isSome = true → k ≠ .loanInner ℓ_orig r := by
+    intro k hk r _ _ heq
     simp only [absOutKeys, List.mem_map, List.mem_flatMap] at hk
     rcases hk with ⟨⟨k₀, τ₀⟩, ⟨e, _, hkt⟩, rfl⟩
     cases e with
@@ -1703,12 +1720,13 @@ private theorem dagSplitPending_postMap_pipe
       · rcases hkt with ⟨_, _, _, _, hkq⟩; rw [← hkq] at heq; cases heq
       · cases hkt
     | _ => simp [absOutKeysOfEntry] at hkt
-  have hkept_not_mem : ∀ p ∈ (ectx.innerOut t.pipeId).filter (fun p => !(p.1 == ℓ_orig && t.R_reg.contains p.2.1)),
+  have hkept_not_mem : ∀ p ∈ (ectx.innerOut t.pipeId).filter
+      (fun p => !(p.1 == ℓ_orig && t.R_reg.contains p.2.1 && (ty_in.giveBackSlotTy? [p.2.1]).isSome)),
       BackSlotKey.loanInner p.1 p.2.1 ∉ (pipeEntries.flatMap absOutKeysOfEntry).map Prod.fst :=
     fun p hp => hdisj_out _ (List.mem_map.mpr ⟨_, List.mem_append_right _ (List.mem_append_left _
       (List.mem_map.mpr ⟨p, by simpa [ectx', dagSplitPending_ectx_removeInner] using hp, rfl⟩)), rfl⟩)
   have hpres_g_key : ∀ (m_out : SlotValMap ctx) (k : BackSlotKey),
-      (∀ r ∈ t.R_reg, k ≠ .loanInner ℓ_orig r) →
+      (∀ r ∈ t.R_reg, (ty_in.giveBackSlotTy? [r]).isSome = true → k ≠ .loanInner ℓ_orig r) →
       k ∉ (pipeEntries.flatMap absOutKeysOfEntry).map Prod.fst →
       g m_out k = m_out k := fun m_out k hni hnm =>
     dagSplitPending_splitPendingPostMap_preserves_of_not_mem ctx isDag ℓ_orig t.R_reg v_inner ty_in
@@ -1747,7 +1765,8 @@ private theorem dagSplitPending_postMap_pipe
       (ectx.outerPipeOut t.pipeId).map (fun (o, r, τ) => (.outerToPipe o r, τ)) := rfl
   irevert Hwout; rw [hwout_eq]; iintro Hwout
   icases (WireSlotBag_append env ctx bridge L γt slotRes _ _ m_out).1 $$ Hwout with ⟨Hinner_out, Houter_out⟩
-  let P_pred : (LLBC.Loan × RegionVar × SymTy) → Bool := fun p => !(p.1 == ℓ_orig && t.R_reg.contains p.2.1)
+  let P_pred : (LLBC.Loan × RegionVar × SymTy) → Bool := fun p =>
+    !(p.1 == ℓ_orig && t.R_reg.contains p.2.1 && (ty_in.giveBackSlotTy? [p.2.1]).isSome)
   have hsplit_inner :
       WireSlotBag env ctx bridge L γt slotRes U
         ((ectx.innerOut t.pipeId).map (fun (o, r, τ) => (.loanInner o r, τ))) m_out ⊢@{IProp GF}
@@ -1772,7 +1791,8 @@ private theorem dagSplitPending_postMap_pipe
     exact (WireSlotBag_append env ctx bridge L γt slotRes _ _ m_out).1
   icases hsplit_inner $$ Hinner_out with ⟨Hkept_inner, Hcons_inner⟩
   have hcons_eq : (ectx.innerOut t.pipeId).filter (fun p => !P_pred p) =
-      (ectx.innerOut t.pipeId).filter (fun p => p.1 == ℓ_orig && t.R_reg.contains p.2.1) := by
+      (ectx.innerOut t.pipeId).filter
+        (fun p => p.1 == ℓ_orig && t.R_reg.contains p.2.1 && (ty_in.giveBackSlotTy? [p.2.1]).isSome) := by
     refine List.filter_congr fun p _ => by simp [P_pred]
   irevert Hcons_inner; rw [hcons_eq]; iintro Hcons_inner
   ihave Hwire_in := (dagSplitPending_wireSlotBag_perm env ctx bridge L γt slotRes hwire_perm m_out) $$ Hcons_inner
@@ -1786,10 +1806,10 @@ private theorem dagSplitPending_postMap_pipe
     · by_cases hmem_p : k ∈ (pipeEntries.flatMap absOutKeysOfEntry).map Prod.fst
       · simp only [A_new, absOutKeys, List.flatMap_append, List.map_append, List.mem_append]
         exact Or.inl (Or.inl (Or.inr hmem_p))
-      · have hnot_r : ∀ r ∈ t.R_reg, k ≠ .loanInner ℓ_orig r := by
-          intro r hr heq
+      · have hnot_r : ∀ r ∈ t.R_reg, (ty_in.giveBackSlotTy? [r]).isSome = true → k ≠ .loanInner ℓ_orig r := by
+          intro r hr hgb heq
           have he : (g m_out) (.loanInner ℓ_orig r) = none :=
-            dagSplitPending_splitPendingPostMap_erased_inner ctx ℓ_orig t.R_reg v_inner ty_in m_out hr
+            dagSplitPending_splitPendingPostMap_erased_inner ctx ℓ_orig t.R_reg v_inner ty_in m_out hr hgb
           rw [heq, he] at hs; simp at hs
         rw [hpres_g_key m_out k hnot_r hmem_p] at hs
         have h0 := hdom0.2 k hk hs
@@ -1806,12 +1826,12 @@ private theorem dagSplitPending_postMap_pipe
             rcases hi with ⟨q, ⟨p, hp, hqm⟩, rfl⟩
             refine ⟨(.loanInner p.1 p.2.1, p.2.2),
               ⟨p, List.mem_filter.mpr ⟨hp, ?_⟩, rfl⟩, congrArg Prod.fst hqm⟩
-            cases htrue : (p.1 == ℓ_orig && t.R_reg.contains p.2.1)
+            cases htrue : (p.1 == ℓ_orig && t.R_reg.contains p.2.1 && (ty_in.giveBackSlotTy? [p.2.1]).isSome)
             · rfl
             · simp only [Bool.and_eq_true, beq_iff_eq] at htrue
               have heq_in : q.1 = .loanInner ℓ_orig p.2.1 := by
-                rw [← congrArg Prod.fst hqm, htrue.1]
-              exact absurd heq_in (hnot_r p.2.1 (List.contains_iff_mem.mp htrue.2))
+                rw [← congrArg Prod.fst hqm, htrue.1.1]
+              exact absurd heq_in (hnot_r p.2.1 (List.contains_iff_mem.mp htrue.1.2) htrue.2)
           · refine Or.inl (Or.inr (Or.inr ?_))
             simp only [ectx', dagSplitPending_ectx_removeInner, List.mem_map] at ho ⊢
             rcases ho with ⟨q, ⟨p, hp, hqm⟩, rfl⟩
@@ -1833,11 +1853,12 @@ private theorem dagSplitPending_postMap_pipe
     simp only [List.mem_map] at hq
     rcases hq with ⟨p, hp, rfl⟩
     obtain ⟨_, hp_pred⟩ := List.mem_filter.mp hp
-    have hnot_r : ∀ r ∈ t.R_reg, BackSlotKey.loanInner p.1 p.2.1 ≠ .loanInner ℓ_orig r := fun r hr heq => by
+    have hnot_r : ∀ r ∈ t.R_reg, (ty_in.giveBackSlotTy? [r]).isSome = true →
+        BackSlotKey.loanInner p.1 p.2.1 ≠ .loanInner ℓ_orig r := fun r hr hgb heq => by
       have heq_o : p.1 = ℓ_orig := by injection heq
       have heq_r : p.2.1 = r := by injection heq
-      have hp_ne : !(p.1 == ℓ_orig && t.R_reg.contains p.2.1) = true := hp_pred
-      simp [heq_o, heq_r, hr] at hp_ne
+      have hp_ne : !(p.1 == ℓ_orig && t.R_reg.contains p.2.1 && (ty_in.giveBackSlotTy? [p.2.1]).isSome) = true := hp_pred
+      simp [heq_o, heq_r, hr, hgb] at hp_ne
     exact (hpres_g_key m_out _ hnot_r (hkept_not_mem p hp)).symm
   have Houter_pres :
       WireSlotBag env ctx bridge L γt slotRes U
@@ -2042,9 +2063,10 @@ private theorem dagSplitPending_ectx_wf_updateAbsEntries {ctx : PolyTyCtx Eff kr
 omit [LLBCBaseGS GF] in
 private theorem dagSplitPending_ectx_wf_removeInner {ctx : PolyTyCtx Eff krate fd}
     {Ω : SymState} {ectx : EdgeResCtx ctx GF} (ℓ_orig : LLBC.Loan) (ts : List SplitPendingTarget)
+    (ty_in? : Option SymTy := none)
     (hwf : EdgeResCtxWF Ω ectx) :
-    EdgeResCtxWF Ω (dagSplitPending_ectx_removeInner ectx ℓ_orig ts) := by
-  let ectx' := dagSplitPending_ectx_removeInner ectx ℓ_orig ts
+    EdgeResCtxWF Ω (dagSplitPending_ectx_removeInner ectx ℓ_orig ts ty_in?) := by
+  let ectx' := dagSplitPending_ectx_removeInner ectx ℓ_orig ts ty_in?
   have hout_sub : ∀ aid, (ectx'.outWiresOf aid).Sublist (ectx.outWiresOf aid) := fun aid => by
     simp only [ectx', dagSplitPending_ectx_removeInner, EdgeResCtx.outWiresOf]
     refine List.Sublist.append ?_ (.refl _)
@@ -2075,14 +2097,15 @@ omit [LLBCBaseGS GF] in
 private theorem dagSplitPending_ectx_usedOrigins_removeInner {ctx : PolyTyCtx Eff krate fd}
     {Ω : SymState} {ectx : EdgeResCtx ctx GF} {used : List LLBC.Loan}
     (ℓ_orig : LLBC.Loan) (ts : List SplitPendingTarget)
+    (ty_in? : Option SymTy := none)
     (hwire : ∀ A ∈ Ω.abs, ∀ o r τ,
       (o, r, τ) ∈ ectx.innerIn A.id ++ ectx.innerOut A.id ++ ectx.outerPipeIn A.id ++ ectx.outerPipeOut A.id →
       o ∈ used) :
     ∀ A ∈ Ω.abs, ∀ o r τ,
-      (o, r, τ) ∈ (dagSplitPending_ectx_removeInner ectx ℓ_orig ts).innerIn A.id ++
-        (dagSplitPending_ectx_removeInner ectx ℓ_orig ts).innerOut A.id ++
-        (dagSplitPending_ectx_removeInner ectx ℓ_orig ts).outerPipeIn A.id ++
-        (dagSplitPending_ectx_removeInner ectx ℓ_orig ts).outerPipeOut A.id →
+      (o, r, τ) ∈ (dagSplitPending_ectx_removeInner ectx ℓ_orig ts ty_in?).innerIn A.id ++
+        (dagSplitPending_ectx_removeInner ectx ℓ_orig ts ty_in?).innerOut A.id ++
+        (dagSplitPending_ectx_removeInner ectx ℓ_orig ts ty_in?).outerPipeIn A.id ++
+        (dagSplitPending_ectx_removeInner ectx ℓ_orig ts ty_in?).outerPipeOut A.id →
       o ∈ used := by
   intro A hA o r τ hm
   apply hwire A hA o r τ
@@ -2123,8 +2146,8 @@ private theorem dagSplitPending_projCoherent_mono_subset {Ω₁ Ω₂ : SymState
       · exact Or.inr (Or.inl ⟨u, v, by simpa [SymState.getAnon?, hanon] using hu, hv⟩)
       · obtain ⟨A₂, hA₂, he₂⟩ := hsub A hA e he
         exact Or.inr (Or.inr ⟨A₂, hA₂, e, he₂, hs⟩)
-  intro σ r τ₁ τ₂ h1 h2
-  exact hcoh σ r τ₁ τ₂ (hmem σ r τ₁ h1) (hmem σ r τ₂ h2)
+  intro σ r τ₁ τ₂ h1 h2 heq
+  exact hcoh σ r τ₁ τ₂ (hmem σ r τ₁ h1) (hmem σ r τ₂ h2) heq
 
 private theorem dagSplitPending_mutLoanCoherent_mono_subset
     {env : HiTypeEnv T GF Eff pc} {L : LLBC.Loan → LLBC.Loan} {U : LLBC.Loan → Option Nat}
@@ -2246,9 +2269,10 @@ private theorem dagSplitPending_updateAbsEntries_perm {Ω : SymState} {aid : Abs
 omit [LLBCBaseGS GF] in
 private theorem dagSplitPending_ectx_removeInner_cons_eq {ctx : PolyTyCtx Eff krate fd}
     (ectx : EdgeResCtx ctx GF) (ℓ_orig : LLBC.Loan) (t : SplitPendingTarget) (ts : List SplitPendingTarget)
+    (ty_in? : Option SymTy := none)
     (hnd : t.pipeId ∉ ts.map SplitPendingTarget.pipeId) :
-    dagSplitPending_ectx_removeInner (dagSplitPending_ectx_removeInner ectx ℓ_orig [t]) ℓ_orig ts =
-      dagSplitPending_ectx_removeInner ectx ℓ_orig (t :: ts) := by
+    dagSplitPending_ectx_removeInner (dagSplitPending_ectx_removeInner ectx ℓ_orig [t] ty_in?) ℓ_orig ts ty_in? =
+      dagSplitPending_ectx_removeInner ectx ℓ_orig (t :: ts) ty_in? := by
   cases ectx
   simp only [dagSplitPending_ectx_removeInner]
   congr 1
@@ -2263,9 +2287,10 @@ private theorem dagSplitPending_ectx_removeInner_cons_eq {ctx : PolyTyCtx Eff kr
 omit [LLBCBaseGS GF] in
 private theorem dagSplitPending_ectx_removeInner_outWiresOf_head {ctx : PolyTyCtx Eff krate fd}
     (ectx : EdgeResCtx ctx GF) (ℓ_orig : LLBC.Loan)
-    (t : SplitPendingTarget) (ts : List SplitPendingTarget) :
-    (dagSplitPending_ectx_removeInner ectx ℓ_orig [t]).outWiresOf t.pipeId =
-      (dagSplitPending_ectx_removeInner ectx ℓ_orig (t :: ts)).outWiresOf t.pipeId := by
+    (t : SplitPendingTarget) (ts : List SplitPendingTarget)
+    (ty_in? : Option SymTy := none) :
+    (dagSplitPending_ectx_removeInner ectx ℓ_orig [t] ty_in?).outWiresOf t.pipeId =
+      (dagSplitPending_ectx_removeInner ectx ℓ_orig (t :: ts) ty_in?).outWiresOf t.pipeId := by
   simp [dagSplitPending_ectx_removeInner, EdgeResCtx.outWiresOf, List.find?_cons]
 
 private def dagSplitPending_foldState (isDag : Bool) (Ω₀ : SymState) (targets : List SplitPendingTarget)
@@ -2454,11 +2479,12 @@ private theorem dagSplitPending_fold_targets
       (∀ t ∈ ts, (pipeEntriesOf t).length = (fs_t_of t).length) →
       (∀ t ∈ ts, F_fin t.pipeId = F₀ t.pipeId ++ fs_t_of t) →
       (∀ bid, (∀ t ∈ ts, bid ≠ t.pipeId) → F_fin bid = F₀ bid) →
-      (∀ t ∈ ts, (((ectx₀.innerOut t.pipeId).filter (fun p => p.1 == ℓ_orig && t.R_reg.contains p.2.1)).map
+      (∀ t ∈ ts, (((ectx₀.innerOut t.pipeId).filter
+        (fun p => p.1 == ℓ_orig && t.R_reg.contains p.2.1 && (ty_in.giveBackSlotTy? [p.2.1]).isSome)).map
         (fun (o, r, τ) => (BackSlotKey.loanInner o r, τ))).Perm
         (dagSplitPending_wireKeys ℓ_orig t.R_reg ty_in)) →
       (∀ t ∈ ts, ∀ A_p, Ω₀.findAbs? t.pipeId = some A_p →
-        ∀ k ∈ (absOutKeys A_p ++ (dagSplitPending_ectx_removeInner ectx₀ ℓ_orig ts).outWiresOf t.pipeId).map Prod.fst,
+        ∀ k ∈ (absOutKeys A_p ++ (dagSplitPending_ectx_removeInner ectx₀ ℓ_orig ts (some ty_in)).outWiresOf t.pipeId).map Prod.fst,
           k ∉ ((pipeEntriesOf t).flatMap absOutKeysOfEntry).map Prod.fst) →
       ProjSlotTyCoherent (dagSplitPending_foldState isDag Ω₀ ts v_inner ty_in) →
       MutLoanSlotTyCoherent env L U (dagSplitPending_foldState isDag Ω₀ ts v_inner ty_in) →
@@ -2473,14 +2499,14 @@ private theorem dagSplitPending_fold_targets
       ([∗list] t ∈ ts, P_target t) -∗
       InterpAbsDag env ctx bridge MSpecs L Γ Γ_symB S γt slotRes U ectx₀ edges F₀ Ω₀ env₀ -∗
       InterpAbsDag env ctx bridge MSpecs L Γ Γ_symB S γt slotRes U
-        (dagSplitPending_ectx_removeInner ectx₀ ℓ_orig ts) edges F_fin
+        (dagSplitPending_ectx_removeInner ectx₀ ℓ_orig ts (some ty_in)) edges F_fin
         (dagSplitPending_foldState isDag Ω₀ ts v_inner ty_in)
         (ts.foldl (fun envAcc t =>
           envAcc.postMapBack t.pipeId (splitPendingPostMap ctx ℓ_orig t.R_reg v_inner ty_in)) env₀)
   | [], Ω₀, env₀, ectx₀, F₀, F_fin, _, _, _, _, _, _, _, hFother, _, _, _, _, _, _, _ => by
     iintro _ Hdag
     have hFeq : F_fin = F₀ := funext fun bid => hFother bid (fun _ h => by cases h)
-    have hEeq : dagSplitPending_ectx_removeInner ectx₀ ℓ_orig [] = ectx₀ := by
+    have hEeq : dagSplitPending_ectx_removeInner ectx₀ ℓ_orig [] (some ty_in) = ectx₀ := by
       cases ectx₀; simp [dagSplitPending_ectx_removeInner]
     rw [hFeq, hEeq]
     simp only [dagSplitPending_foldState, List.foldl_nil]
@@ -2494,7 +2520,7 @@ private theorem dagSplitPending_fold_targets
                   else (splitPendingByTy t.R_reg v_inner ty_in).2
     let Ω₁ := Ω₀.updateAbsEntries t.pipeId (A_p.entries ++ pipeEs)
     let env₁ := env₀.postMapBack t.pipeId (splitPendingPostMap ctx ℓ_orig t.R_reg v_inner ty_in)
-    let ectx₁ := dagSplitPending_ectx_removeInner ectx₀ ℓ_orig [t]
+    let ectx₁ := dagSplitPending_ectx_removeInner ectx₀ ℓ_orig [t] (some ty_in)
     let F₁ : AbsId → List AbsEntryFrac := fun bid => if bid == t.pipeId then F_fin t.pipeId else F₀ bid
     have hpipe_in_nil : ∀ e ∈ pipeEs, absInKeysOfEntry e = [] := by
       simp only [pipeEs]
@@ -2511,10 +2537,10 @@ private theorem dagSplitPending_fold_targets
     icases InterpAbsDag_split_abs hfind_p huniq_p $$ Hdag with
       ⟨%⟨hwf_c₀, hwf_e₀, hEnv₀, _, _, _, hfr₀, _, hwire_u₀, hret_u₀⟩, HA_p, Hrest⟩
     have hdisj_p : ∀ k ∈ (absOutKeys A_p ++
-        (dagSplitPending_ectx_removeInner ectx₀ ℓ_orig [t]).outWiresOf t.pipeId).map Prod.fst,
+        (dagSplitPending_ectx_removeInner ectx₀ ℓ_orig [t] (some ty_in)).outWiresOf t.pipeId).map Prod.fst,
         k ∉ (pipeEs.flatMap absOutKeysOfEntry).map Prod.fst := by
       intro k hk
-      rw [dagSplitPending_ectx_removeInner_outWiresOf_head ectx₀ ℓ_orig t ts] at hk
+      rw [dagSplitPending_ectx_removeInner_outWiresOf_head ectx₀ ℓ_orig t ts (some ty_in)] at hk
       exact hdisj_o t (.head _) A_p hfind_p k hk
     ihave HA_p_new := dagSplitPending_postMap_pipe isDag ℓ_orig t v_inner ty_in pipeEs (fs_t_of t)
       (P_target t) hnp (hflat_all t (.head _)) hid_p hpipe_in_nil hpipe_eq (hlen_ts t (.head _))
@@ -2552,7 +2578,7 @@ private theorem dagSplitPending_fold_targets
       dagSplitPending_foldState_entry_subset isDag v_inner ty_in ts Ω₁ hnd.2 hall₁
     have hperm₁ := dagSplitPending_updateAbsEntries_perm (es' := A_p.entries ++ pipeEs) hfind_p huniq_p
     have hwf_c₁ : EdgeResCtxWF Ω₁ ectx₁ :=
-      dagSplitPending_ectx_wf_removeInner ℓ_orig [t] (dagSplitPending_ectx_wf_updateAbsEntries hwf_c₀)
+      dagSplitPending_ectx_wf_removeInner ℓ_orig [t] (some ty_in) (dagSplitPending_ectx_wf_updateAbsEntries hwf_c₀)
     have hwf_e₁ : HandoffEdgesWF Ω₁ edges := dagSplitPending_edges_wf_updateAbsEntries hwf_e₀
     have hcoh₁ : ProjSlotTyCoherent Ω₁ :=
       dagSplitPending_projCoherent_mono_subset hfields_fin.1.symm hfields_fin.2.1.symm hsub_fin hcoh_fin
@@ -2573,7 +2599,7 @@ private theorem dagSplitPending_fold_targets
     have hwire_u₁ : ∀ A ∈ Ω₁.abs, ∀ o r τ,
         (o, r, τ) ∈ ectx₁.innerIn A.id ++ ectx₁.innerOut A.id ++ ectx₁.outerPipeIn A.id ++ ectx₁.outerPipeOut A.id →
         o ∈ env₁.usedOrigins := by
-      refine dagSplitPending_ectx_usedOrigins_removeInner ℓ_orig [t] fun A hA o r τ hm => ?_
+      refine dagSplitPending_ectx_usedOrigins_removeInner ℓ_orig [t] (some ty_in) fun A hA o r τ hm => ?_
       simp only [Ω₁, SymState.updateAbsEntries, List.mem_map] at hA
       rcases hA with ⟨B, hB, rfl⟩
       have hBid : (if B.id == t.pipeId then { B with entries := A_p.entries ++ pipeEs } else B).id = B.id := by
@@ -2618,7 +2644,8 @@ private theorem dagSplitPending_fold_targets
           rcases List.mem_cons.mp ht' with rfl | htl
           · exact hbt
           · exact hnot t' htl
-    have hwire_p₁ : ∀ t' ∈ ts, (((ectx₁.innerOut t'.pipeId).filter (fun p => p.1 == ℓ_orig && t'.R_reg.contains p.2.1)).map
+    have hwire_p₁ : ∀ t' ∈ ts, (((ectx₁.innerOut t'.pipeId).filter
+        (fun p => p.1 == ℓ_orig && t'.R_reg.contains p.2.1 && (ty_in.giveBackSlotTy? [p.2.1]).isSome)).map
         (fun (o, r, τ) => (BackSlotKey.loanInner o r, τ))).Perm
         (dagSplitPending_wireKeys ℓ_orig t'.R_reg ty_in) := by
       intro t' ht'
@@ -2627,15 +2654,15 @@ private theorem dagSplitPending_fold_targets
         simp [ectx₁, dagSplitPending_ectx_removeInner, hne.symm]
       rw [hin_eq]; exact hwire_p t' (.tail _ ht')
     have hdisj_o₁ : ∀ t' ∈ ts, ∀ A', Ω₁.findAbs? t'.pipeId = some A' →
-        ∀ k ∈ (absOutKeys A' ++ (dagSplitPending_ectx_removeInner ectx₁ ℓ_orig ts).outWiresOf t'.pipeId).map Prod.fst,
+        ∀ k ∈ (absOutKeys A' ++ (dagSplitPending_ectx_removeInner ectx₁ ℓ_orig ts (some ty_in)).outWiresOf t'.pipeId).map Prod.fst,
           k ∉ ((if isDag then (splitPendingByTyDag t'.R_reg v_inner ty_in).2
             else (splitPendingByTy t'.R_reg v_inner ty_in).2).flatMap absOutKeysOfEntry).map Prod.fst := by
       intro t' ht' A' hfa' k hk
       have hne : t'.pipeId ≠ t.pipeId := fun heq => hnd.1 (List.mem_map.mpr ⟨t', ht', heq⟩)
       rw [dagSplitPending_updateAbsEntries_find_ne hne] at hfa'
-      rw [dagSplitPending_ectx_removeInner_cons_eq ectx₀ ℓ_orig t ts hnd.1] at hk
+      rw [dagSplitPending_ectx_removeInner_cons_eq ectx₀ ℓ_orig t ts (some ty_in) hnd.1] at hk
       exact hdisj_o t' (.tail _ ht') A' hfa' k hk
-    rw [← dagSplitPending_ectx_removeInner_cons_eq ectx₀ ℓ_orig t ts hnd.1, hstep_fold, List.foldl_cons]
+    rw [← dagSplitPending_ectx_removeInner_cons_eq ectx₀ ℓ_orig t ts (some ty_in) hnd.1, hstep_fold, List.foldl_cons]
     ihave Hfin := dagSplitPending_fold_targets isDag ℓ_orig v_inner ty_in hnp ts Ω₁ env₁ ectx₁ F₁ F_fin
         fs_t_of P_target hnd.2 (fun t' ht' => hflat_all t' (.tail _ ht')) hall₁
         (fun t' ht' => hlen_ts t' (.tail _ ht')) hFpipe₁ hFother₁ hwire_p₁ hdisj_o₁
@@ -2696,12 +2723,13 @@ theorem InterpAbsDag_splitPendingMutBorrowMulti
     (hF_pipe : ∀ t ∈ targets, F_abs' t.pipeId = F_abs t.pipeId ++ fs_t_of t)
     (hF_other : ∀ bid, bid ≠ outerId → (∀ t ∈ targets, bid ≠ t.pipeId) → F_abs' bid = F_abs bid)
     (hwire_perm : ∀ t ∈ targets,
-      (((ectx.innerOut t.pipeId).filter (fun p => p.1 == env_exec.innerOrigin ℓ && t.R_reg.contains p.2.1)).map
+      (((ectx.innerOut t.pipeId).filter
+        (fun p => p.1 == env_exec.innerOrigin ℓ && t.R_reg.contains p.2.1 && (ty_in.giveBackSlotTy? [p.2.1]).isSome)).map
         (fun (o, r, τ) => (BackSlotKey.loanInner o r, τ))).Perm
         (dagSplitPending_wireKeys (env_exec.innerOrigin ℓ) t.R_reg ty_in))
     (hdisj_out : ∀ t ∈ targets, ∀ A_p, Ω₂.findAbs? t.pipeId = some A_p →
       ∀ k ∈ (absOutKeys A_p ++
-        (dagSplitPending_ectx_removeInner ectx (env_exec.innerOrigin ℓ) targets).outWiresOf t.pipeId).map Prod.fst,
+        (dagSplitPending_ectx_removeInner ectx (env_exec.innerOrigin ℓ) targets (some ty_in)).outWiresOf t.pipeId).map Prod.fst,
         k ∉ ((splitPendingByTyDag t.R_reg v_inner ty_in).2.flatMap absOutKeysOfEntry).map Prod.fst)
     (hcoh_fin : ProjSlotTyCoherent (updateAbsListMultiSplit Ω₂ targets v_inner ty_in))
     (hmut_fin : MutLoanSlotTyCoherent env L U (updateAbsListMultiSplit Ω₂ targets v_inner ty_in))
@@ -2724,7 +2752,7 @@ theorem InterpAbsDag_splitPendingMutBorrowMulti
     let ℓ_orig := env_exec.innerOrigin ℓ
     let env_fin := targets.foldl (fun envAcc t =>
       envAcc.postMapBack t.pipeId (splitPendingPostMap ctx ℓ_orig t.R_reg v_inner ty_in)) env₁
-    let ectx' := dagSplitPending_ectx_removeInner ectx ℓ_orig targets
+    let ectx' := dagSplitPending_ectx_removeInner ectx ℓ_orig targets (some ty_in)
     LoanMutSlotPayload env ctx bridge L γt slotRes U (.loan ℓ) ty_in a -∗
     P_outer -∗
     ([∗list] t ∈ targets, P_target t) -∗
@@ -2967,11 +2995,12 @@ theorem InterpAbsDag_splitPendingMutBorrow
     (hF_outer : F_abs' outerId = (F_abs outerId).take idx ++ fs_outer ++ (F_abs outerId).drop (idx + 1))
     (hF_pipe : F_abs' pipeId = F_abs pipeId ++ fs_pipe)
     (hF_other : ∀ bid, bid ≠ outerId → bid ≠ pipeId → F_abs' bid = F_abs bid)
-    (hwire_perm : (((ectx.innerOut pipeId).filter (fun p => p.1 == env_exec.innerOrigin ℓ && R_reg.contains p.2.1)).map
+    (hwire_perm : (((ectx.innerOut pipeId).filter
+      (fun p => p.1 == env_exec.innerOrigin ℓ && R_reg.contains p.2.1 && (ty_in.giveBackSlotTy? [p.2.1]).isSome)).map
       (fun (o, r, τ) => (BackSlotKey.loanInner o r, τ))).Perm
       (dagSplitPending_wireKeys (env_exec.innerOrigin ℓ) R_reg ty_in))
     (hdisj_out : ∀ k ∈ (absOutKeys A_pipe ++
-      (dagSplitPending_ectx_removeInner ectx (env_exec.innerOrigin ℓ) [{ pipeId, R_reg }]).outWiresOf pipeId).map Prod.fst,
+      (dagSplitPending_ectx_removeInner ectx (env_exec.innerOrigin ℓ) [{ pipeId, R_reg }] (some ty_in)).outWiresOf pipeId).map Prod.fst,
       k ∉ ((splitPendingByTy R_reg v_inner ty_in).2.flatMap absOutKeysOfEntry).map Prod.fst)
     (hcoh_fin : ProjSlotTyCoherent (Ω₂.updateAbsEntries pipeId (A_pipe.entries ++ (splitPendingByTy R_reg v_inner ty_in).2)))
     (hmut_fin : MutLoanSlotTyCoherent env L U (Ω₂.updateAbsEntries pipeId (A_pipe.entries ++ (splitPendingByTy R_reg v_inner ty_in).2)))
@@ -2991,7 +3020,7 @@ theorem InterpAbsDag_splitPendingMutBorrow
       env_pa.postMapBack outerId (fun m_out => (splitPendingOuterMap ctx R_reg v_inner ty_in a).union m_out)
       else env_pa
     let env_fin := env₁.postMapBack pipeId (splitPendingPostMap ctx (env_exec.innerOrigin ℓ) R_reg v_inner ty_in)
-    let ectx' := dagSplitPending_ectx_removeInner ectx (env_exec.innerOrigin ℓ) [{ pipeId, R_reg }]
+    let ectx' := dagSplitPending_ectx_removeInner ectx (env_exec.innerOrigin ℓ) [{ pipeId, R_reg }] (some ty_in)
     LoanMutSlotPayload env ctx bridge L γt slotRes U (.loan ℓ) ty_in a -∗
     P_outer -∗
     P_pipe -∗
@@ -3264,12 +3293,13 @@ private example
     (hF_pipe : ∀ t ∈ targets, F_abs' t.pipeId = F_abs t.pipeId ++ fs_t_of t)
     (hF_other : ∀ bid, bid ≠ outerId → (∀ t ∈ targets, bid ≠ t.pipeId) → F_abs' bid = F_abs bid)
     (hwire_perm : ∀ t ∈ targets,
-      (((ectx.innerOut t.pipeId).filter (fun p => p.1 == env_exec.innerOrigin ℓ && t.R_reg.contains p.2.1)).map
+      (((ectx.innerOut t.pipeId).filter
+        (fun p => p.1 == env_exec.innerOrigin ℓ && t.R_reg.contains p.2.1 && (ty_in.giveBackSlotTy? [p.2.1]).isSome)).map
         (fun (o, r, τ) => (BackSlotKey.loanInner o r, τ))).Perm
         (dagSplitPending_wireKeys (env_exec.innerOrigin ℓ) t.R_reg ty_in))
     (hdisj_out : ∀ t ∈ targets, ∀ A_p, Ω₂.findAbs? t.pipeId = some A_p →
       ∀ k ∈ (absOutKeys A_p ++
-        (dagSplitPending_ectx_removeInner ectx (env_exec.innerOrigin ℓ) targets).outWiresOf t.pipeId).map Prod.fst,
+        (dagSplitPending_ectx_removeInner ectx (env_exec.innerOrigin ℓ) targets (some ty_in)).outWiresOf t.pipeId).map Prod.fst,
         k ∉ ((splitPendingByTyDag t.R_reg v_inner ty_in).2.flatMap absOutKeysOfEntry).map Prod.fst)
     (hcoh_fin : ProjSlotTyCoherent (updateAbsListMultiSplit Ω₂ targets v_inner ty_in))
     (hmut_fin : MutLoanSlotTyCoherent env L U (updateAbsListMultiSplit Ω₂ targets v_inner ty_in))
@@ -3294,7 +3324,7 @@ private example
     ([∗list] t ∈ targets, P_target t) -∗
     InterpAbsDag env ctx bridge MSpecs L Γ Γ_symB S γt slotRes U ectx edges F_abs Ω₁ env_exec -∗
     InterpAbsDag env ctx bridge MSpecs L Γ Γ_symB S γt slotRes U
-      (dagSplitPending_ectx_removeInner ectx (env_exec.innerOrigin ℓ) targets) edges F_abs'
+      (dagSplitPending_ectx_removeInner ectx (env_exec.innerOrigin ℓ) targets (some ty_in)) edges F_abs'
       (updateAbsListMultiSplit Ω₂ targets v_inner ty_in)
       (targets.foldl (fun envAcc t =>
         envAcc.postMapBack t.pipeId (splitPendingPostMap ctx (env_exec.innerOrigin ℓ) t.R_reg v_inner ty_in))
@@ -3345,11 +3375,12 @@ private example
     (hF_outer : F_abs' outerId = (F_abs outerId).take idx ++ fs_outer ++ (F_abs outerId).drop (idx + 1))
     (hF_pipe : F_abs' pipeId = F_abs pipeId ++ fs_pipe)
     (hF_other : ∀ bid, bid ≠ outerId → bid ≠ pipeId → F_abs' bid = F_abs bid)
-    (hwire_perm : (((ectx.innerOut pipeId).filter (fun p => p.1 == env_exec.innerOrigin ℓ && R_reg.contains p.2.1)).map
+    (hwire_perm : (((ectx.innerOut pipeId).filter
+      (fun p => p.1 == env_exec.innerOrigin ℓ && R_reg.contains p.2.1 && (ty_in.giveBackSlotTy? [p.2.1]).isSome)).map
       (fun (o, r, τ) => (BackSlotKey.loanInner o r, τ))).Perm
       (dagSplitPending_wireKeys (env_exec.innerOrigin ℓ) R_reg ty_in))
     (hdisj_out : ∀ k ∈ (absOutKeys A_pipe ++
-      (dagSplitPending_ectx_removeInner ectx (env_exec.innerOrigin ℓ) [{ pipeId, R_reg }]).outWiresOf pipeId).map Prod.fst,
+      (dagSplitPending_ectx_removeInner ectx (env_exec.innerOrigin ℓ) [{ pipeId, R_reg }] (some ty_in)).outWiresOf pipeId).map Prod.fst,
       k ∉ ((splitPendingByTy R_reg v_inner ty_in).2.flatMap absOutKeysOfEntry).map Prod.fst)
     (hcoh_fin : ProjSlotTyCoherent (Ω₂.updateAbsEntries pipeId (A_pipe.entries ++ (splitPendingByTy R_reg v_inner ty_in).2)))
     (hmut_fin : MutLoanSlotTyCoherent env L U (Ω₂.updateAbsEntries pipeId (A_pipe.entries ++ (splitPendingByTy R_reg v_inner ty_in).2)))
@@ -3373,7 +3404,7 @@ private example
     P_pipe -∗
     InterpAbsDag env ctx bridge MSpecs L Γ Γ_symB S γt slotRes U ectx edges F_abs Ω₁ env_exec -∗
     InterpAbsDag env ctx bridge MSpecs L Γ Γ_symB S γt slotRes U
-      (dagSplitPending_ectx_removeInner ectx (env_exec.innerOrigin ℓ) [{ pipeId, R_reg }]) edges F_abs'
+      (dagSplitPending_ectx_removeInner ectx (env_exec.innerOrigin ℓ) [{ pipeId, R_reg }] (some ty_in)) edges F_abs'
       (Ω₂.updateAbsEntries pipeId (A_pipe.entries ++ (splitPendingByTy R_reg v_inner ty_in).2))
       (env₁.postMapBack pipeId (splitPendingPostMap ctx (env_exec.innerOrigin ℓ) R_reg v_inner ty_in)) :=
   InterpAbsDag_splitPendingMutBorrow a fs_outer fs_pipe P_outer P_pipe hne

@@ -36,7 +36,14 @@ set_option relaxedAutoImplicit false
 
 namespace Aeneas.Sym
 
-open MiniRust.LLBC
+open MiniRust.LLBC (
+  TypeDeclId FunDeclId GlobalDeclId TraitDeclId TraitImplId VariantId FieldId
+  LocalId BbId TypeVarId ConstVarId TraitClauseId AssocTypeId AssocConstId MethodId
+  IntTy UIntTy IntegerTy IntegerValue ScalarTy TargetInfo RefKind BuiltinTy DbVar
+  OverflowMode BinOp BorrowKind BuiltinFunId NullOp DropKind ItemMeta MarkerTraits
+  GlobalReloc RawDiscriminator RawReprOptions RuntimeChecks
+)
+open MiniRust.LLBC.Reg
 
 /-! ## Shared `SymTy` / `SymTraitRef` Leaf-Region & Type-Variable Extractors -/
 
@@ -873,7 +880,7 @@ private def intToConstExpr (n : Int) : ConstExpr :=
   { kind := .Integer { ty := .Unsigned .Usize, value := n }
     ty := .Scalar (.Integer (.Unsigned .Usize)) }
 
-private def substLLBCConsts (cs : List Int) (ty : MiniRust.LLBC.Ty) : MiniRust.LLBC.Ty :=
+private def substLLBCConsts (cs : List Int) (ty : MiniRust.LLBC.Reg.Ty) : MiniRust.LLBC.Reg.Ty :=
   if cs.isEmpty then ty
   else substLLBCTy { types := [], constGenerics := cs.map intToConstExpr, traitRefs := [], regions := [] } ty
 
@@ -1288,7 +1295,7 @@ theorem erased_not_mem_fanoutRegionsOfFree (gs : GenSubst) {rid : Nat}
 end GenSubst
 
 /-- Extract `TypeVarId`s mentioned in a `MiniRust.LLBC.Ty` (for `GenericParams.typesOutlive`). -/
-def extractTypeVarsOfLLBCTy (krate : Crate) (ty : MiniRust.LLBC.Ty) : List TypeVarId :=
+def extractTypeVarsOfLLBCTy (krate : Crate) (ty : MiniRust.LLBC.Reg.Ty) : List TypeVarId :=
   match SymTy.ofLLBCTy? krate 16 ty with
   | some st => st.allTypeVars
   | none =>
@@ -1936,7 +1943,7 @@ variable {gs : GenSubst}
 @[simp] theorem GenValWF.bool (b : Bool) : GenValWF gs (.bool b) := by simp [GenValWF, symValGenWF]
 @[simp] theorem GenValWF.int (it : IntegerTy) (n : Int) : GenValWF gs (.int it n) := by simp [GenValWF, symValGenWF]
 @[simp] theorem GenValWF.char (c : Char) : GenValWF gs (.char c) := by simp [GenValWF, symValGenWF]
-@[simp] theorem GenValWF.fnDef (fp : FnPtr) : GenValWF gs (.fnDef fp) := by simp [GenValWF, symValGenWF]
+@[simp] theorem GenValWF.fnDef (fp : TcbFnPtr) : GenValWF gs (.fnDef fp) := by simp [GenValWF, symValGenWF]
 @[simp] theorem GenValWF.boxDerefPtr_iff (p : SymPlace) (ty : SymTy) : GenValWF gs (.boxDerefPtr p ty) ↔ p.isLocal = true ∧ GenTyWF gs ty := by simp [GenValWF, GenTyWF, symValGenWF]
 @[simp] theorem GenValWF.bot_iff (ty : SymTy) : GenValWF gs (.bot ty) ↔ GenTyWF gs ty := by simp [GenValWF, GenTyWF, symValGenWF]
 @[simp] theorem GenValWF.loanMut_iff (ℓ : LLBC.Loan) (ty : SymTy) : GenValWF gs (.loanMut ℓ ty) ↔ GenTyWF gs ty := by simp [GenValWF, GenTyWF, symValGenWF]

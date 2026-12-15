@@ -4,7 +4,7 @@ Released under Apache 2.0 license as described in the file LICENSE.
 Authors: MiniRust Contributors
 -/
 
-import LLBC.Import.Meta
+import Tools.ImportMeta
 import Proofs.LLBC.AstTactics
 import Proofs.LLBC.Showcases.StdBoxWP
 import Proofs.LLBC.Showcases.StdCoreAtomicWP
@@ -93,18 +93,18 @@ def gcRefShrStructU64Ty : MiniRust.Ty := .Ptr (.Ref .Immutable gcStructU64Pointe
 def isGcProgOracleEntry (e : OracleEntry) : Bool :=
   !e.pointeeOnly &&
   match e.declId with
-  | 0 | 1 | 2 | 5 | 20 | 47 => e.typeArgs.isEmpty
+  | 0 | 1 | 2 | 5 | 20 | 47 => e.typeArgKeys.isEmpty
   | 3 =>
-    match e.typeArgNominalKeys with
-    | [.int { signed := .Unsigned, size := { raw := 8 } }, .bool] => true
+    match e.typeArgKeys with
+    | [.int { signed := .Unsigned, size := { raw := 8 } } _, .bool] => true
     | _ => false
   | 8 =>
-    match e.typeArgNominalKeys with
-    | [.int { signed := .Unsigned, size := { raw := 8 } }] => true
+    match e.typeArgKeys with
+    | [.int { signed := .Unsigned, size := { raw := 8 } } _] => true
     | _ => false
   | 9 =>
-    match e.typeArgNominalKeys with
-    | [.adt 8 [.int { signed := .Unsigned, size := { raw := 8 } }] []] => true
+    match e.typeArgKeys with
+    | [.adt 8 [.int { signed := .Unsigned, size := { raw := 8 } } _] []] => true
     | _ => false
   | _ => false
 
@@ -114,7 +114,6 @@ noncomputable def containersProgOracle : LayoutOracle :=
 noncomputable def containersProgBundle : PolyBundle :=
   { containersBundle with
     oracle := containersProgOracle
-    pointeeOnlyClosure := #[]
     hasPointeeOnly := false }
 
 /-- Prefix-trimmed function view of `bundle` for fast `MonoTables` & `MonoKey` lookup on the crate's
@@ -158,28 +157,6 @@ theorem containersMonoProg_initOk : containersMonoProg.InitOk X86_64 = true := b
 theorem containers_widePtrWf : Target.WidePtrWf X86_64 := by
   unfold Target.WidePtrWf
   rfl
-
-private theorem containersProgBundle_poClosure_eq :
-    computePointeeOnlyClosure containersProgBundle.polyTypes containersProgBundle.adts
-      containersProgBundle.oracle = containersProgBundle.pointeeOnlyClosure := by
-  decide +kernel
-
-private theorem containersProgBundle_rcClosure_eq :
-    computeReprCEnumClosure containersProgBundle.polyTypes containersProgBundle.adts =
-      containersProgBundle.reprCEnumClosure := by
-  decide +kernel
-
-theorem containersProgBundle_withFreshClosures_eq :
-    containersProgBundle.withFreshClosures = containersProgBundle := by
-  have hpo := containersProgBundle_poClosure_eq
-  have hrc := containersProgBundle_rcClosure_eq
-  have hpoB : (!containersProgBundle.pointeeOnlyClosure.isEmpty) = containersProgBundle.hasPointeeOnly := by
-    decide +kernel
-  have hrcB : (!containersProgBundle.reprCEnumClosure.isEmpty) = containersProgBundle.hasReprCEnum := by
-    decide +kernel
-  unfold PolyBundle.withFreshClosures
-  dsimp only
-  rw [hpo, hrc, hpoB, hrcB]
 
 private theorem gc_boolRec_eq_true.{u} {R : Sort u} {c : Bool} (hc : c = true) (fB tB : R) :
     @Bool.rec (fun _ => R) fB tB c = tB := by
@@ -244,16 +221,13 @@ private def gcBuildWfBoolTmpls : MetaM (Array GcWfBoolTmpl) := do
     ``MiniRust.Ty.beq, ``MiniRust.Variant.beq, ``MiniRust.Ty.beqFields,
     ``MiniRust.Ty.beqOpt, ``MiniRust.Ty.beqVariantEntries,
     ``MiniRust.Discriminator.beq, ``MiniRust.Discriminator.beqChildren,
-    ``MiniRust.Poly.PointeeOnlyTree.beq, ``MiniRust.Poly.PointeeOnlyTree.beqList,
-    ``MiniRust.Poly.PointeeOnlyTree.beqVarList,
-    ``MiniRust.Poly.ReprCNicheTree.beq,
     ``MiniRust.Poly.NominalTyKey.beq, ``MiniRust.Poly.NominalTyKey.beqOpt,
-    ``MiniRust.Poly.NominalTyKey.beqList,
-    ``MiniRust.Poly.DynAssocVal.beq, ``MiniRust.Poly.DynAssocVal.beqList,
-    ``MiniRust.Poly.DynAssocVal.beqExact, ``MiniRust.Poly.DynAssocVal.beqListExact,
+    ``MiniRust.Poly.NominalTyKey.beqList, ``MiniRust.Poly.NominalTyKey.beqAssocList,
+    ``MiniRust.Poly.NominalTyKey.beqAssocTraitArgs,
+    ``MiniRust.Poly.TraitArgKey.beq, ``MiniRust.Poly.TraitArgKey.beqOpt,
+    ``MiniRust.Poly.TraitArgKey.beqOptList,
     ``MiniRust.Poly.ResolvedTraitRef.beq, ``MiniRust.Poly.ResolvedTraitRef.beqList,
-    ``MiniRust.Poly.ResolvedTraitRef.destructCompat,
-    ``MiniRust.Poly.ResolvedTraitRef.destructCompatList,
+    ``MiniRust.Poly.ResolvedTraitRef.beqExact, ``MiniRust.Poly.ResolvedTraitRef.beqListExact,
     ``MiniRust.ValueExpr.beq, ``MiniRust.PlaceExpr.beq, ``MiniRust.ValueExpr.beqList
   ]
   let mut out : Array GcWfBoolTmpl := #[]
@@ -509,7 +483,7 @@ theorem containersProgBundle_oracleValid :
   MiniRust.Poly.checkBundleOracleFuel_sound X86_64 containersMonoProg containersProgBundle 128 (by
     unfold MiniRust.Poly.checkBundleOracleFuel
     dsimp only
-    rw [containersProgBundle_withFreshClosures_eq, Bool.and_eq_true]
+    rw [Bool.and_eq_true]
     exact ⟨by gc_kernel_cbv, by gc_kernel_cbv⟩)
 
 theorem containersBundle_noCycleStubs : OracleNoCycleStubs containersBundle := by
@@ -532,7 +506,7 @@ def checkBundlePolyTysWfBool (T : Type) [Target T] (prog : Program) (bundle : Po
   TargetBasicWf T &&
   tys.all (fun p =>
     match p with
-    | .Int i => Target.validSize T i.size
+    | .Int i _ => Target.validSize T i.size
     | .DynTrait tid .. => prog.traits.containsKey ⟨mkName tid⟩
     | .VTablePtr tid => prog.traits.containsKey ⟨mkName tid⟩
     | .Pattern base patOpt =>
@@ -543,8 +517,8 @@ def checkBundlePolyTysWfBool (T : Type) [Target T] (prog : Program) (bundle : Po
         | none => false
         | some bdef =>
           match bdef with
-          | .Int it => (checkPatternCompat (.Int it) pat).isOk
-          | .RawPtr _ => pat == .PatternedPtrNonNull
+          | .Int it _ => (checkPatternCompat (.Int it) pat).isOk
+          | .RawPtr _ _ => pat == .PatternedPtrNonNull
           | _ => false
     | _ => true) &&
   bundle.adts.toList.all (fun a =>
@@ -555,14 +529,14 @@ def checkBundlePolyTysWfBool (T : Type) [Target T] (prog : Program) (bundle : Po
       | _ => true
     | none => true)
 
-private theorem except_bind_ok {ε α β : Type} {x : Except ε α} {f : α → Except ε β} {b : β}
+private theorem gc_except_bind_ok {ε α β : Type} {x : Except ε α} {f : α → Except ε β} {b : β}
     (h : (match x with | Except.error e => Except.error e | Except.ok a => f a) = Except.ok b) :
     ∃ a, x = Except.ok a ∧ f a = Except.ok b := by
   cases x with
   | error _ => cases h
   | ok a => exact ⟨a, rfl, h⟩
 
-private theorem scalarResolved_eq_ok (T : Type) [Target T] (ty : MiniRust.Ty) (inh : Bool) {r : ResolvedTy}
+private theorem gc_scalarResolved_eq_ok (T : Type) [Target T] (ty : MiniRust.Ty) (inh : Bool) {r : ResolvedTy}
     (hr : ((do
       let some layout := ty.layout? T | throw s!"cannot compute layout for {repr ty}"
       return ({ ty := ty, pointee := { layout := layout, inhabited := inh, unsafe_cells := .Sized [], freeze := true, unpin := true } } : ResolvedTy)) : Except String ResolvedTy) = .ok r) :
@@ -572,49 +546,44 @@ private theorem scalarResolved_eq_ok (T : Type) [Target T] (ty : MiniRust.Ty) (i
   | none => simp [hlay, throw, throwThe, MonadExceptOf.throw] at hr
   | some lay => simp only [hlay, Pure.pure, Except.pure, Except.ok.injEq] at hr; exact ⟨lay, rfl, hr.symm⟩
 
-private theorem resolvePoly?_int_ty_eq {T : Type} [Target T] {bundle : PolyBundle}
-    {env : MonoEnv} {base : PolyTyId} {it : IntType} {allowPo : Bool} {fuel : Nat}
-    {needSelfTrees needNicheTree : Bool} {r : ResolvedTy}
-    (hget : getPolyTy? bundle base = .ok (.Int it))
-    (hr : MiniRust.Poly.resolvePoly? T bundle env base allowPo fuel needSelfTrees needNicheTree = .ok r) :
+private theorem gc_resolvePoly?_int_ty_eq {T : Type} [Target T] {bundle : PolyBundle}
+    {env : MonoEnv} {base : PolyTyId} {it : IntType} {ps allowPo : Bool} {fuel : Nat} {r : ResolvedTy}
+    (hget : getPolyTy? bundle base = .ok (.Int it ps))
+    (hr : MiniRust.Poly.resolvePoly? T bundle env base allowPo fuel = .ok r) :
     r.ty = .Int it := by
   cases fuel with
   | zero =>
     unfold MiniRust.Poly.resolvePoly? at hr
-    cases hr
-  | succ f' =>
+    simp [throw, throwThe, MonadExceptOf.throw] at hr
+  | succ _ =>
     unfold MiniRust.Poly.resolvePoly? at hr
     rw [hget] at hr
     dsimp only [bind, Except.bind, Pure.pure, Except.pure] at hr
-    obtain ⟨v, hsr, hv⟩ := except_bind_ok hr
-    obtain ⟨_, _, rfl⟩ := scalarResolved_eq_ok T (.Int it) true hsr
-    injection hv with hv'
-    rw [← hv']
+    obtain ⟨v, hsr, hv⟩ := gc_except_bind_ok hr
+    obtain ⟨_, _, rfl⟩ := gc_scalarResolved_eq_ok T (.Int it) true hsr
+    simp only [Except.ok.injEq] at hv
+    rw [← hv]
 
-private theorem resolvePoly?_rawPtr_ty_exists {T : Type} [Target T] {bundle : PolyBundle}
-    {env : MonoEnv} {base inner : PolyTyId} {allowPo : Bool} {fuel : Nat}
-    {needSelfTrees needNicheTree : Bool} {r : ResolvedTy}
-    (hget : getPolyTy? bundle base = .ok (.RawPtr inner))
-    (hr : MiniRust.Poly.resolvePoly? T bundle env base allowPo fuel needSelfTrees needNicheTree = .ok r) :
+private theorem gc_resolvePoly?_rawPtr_ty_exists {T : Type} [Target T] {bundle : PolyBundle}
+    {env : MonoEnv} {base inner : PolyTyId} {mutbl : Mutability} {allowPo : Bool} {fuel : Nat} {r : ResolvedTy}
+    (hget : getPolyTy? bundle base = .ok (.RawPtr mutbl inner))
+    (hr : MiniRust.Poly.resolvePoly? T bundle env base allowPo fuel = .ok r) :
     ∃ mk, r.ty = .Ptr (.Raw mk) := by
   cases fuel with
   | zero =>
-    unfold MiniRust.Poly.resolvePoly? at hr
-    cases hr
-  | succ f' =>
-    unfold MiniRust.Poly.resolvePoly? at hr
-    rw [hget] at hr
+    unfold MiniRust.Poly.resolvePoly? at hr; cases hr
+  | succ _ =>
+    unfold MiniRust.Poly.resolvePoly? at hr; rw [hget] at hr
     dsimp only [bind, Except.bind, Pure.pure, Except.pure] at hr
-    obtain ⟨mk, _, hr'⟩ := except_bind_ok hr
-    obtain ⟨v, hsr, hv⟩ := except_bind_ok hr'
-    obtain ⟨_, _, rfl⟩ := scalarResolved_eq_ok T (.Ptr (.Raw mk)) true hsr
-    injection hv with hv'
-    rw [← hv']
-    exact ⟨mk, rfl⟩
+    obtain ⟨mk, _, hr1⟩ := gc_except_bind_ok hr
+    obtain ⟨v, hsr, hr2⟩ := gc_except_bind_ok hr1
+    obtain ⟨_, _, hv⟩ := gc_except_bind_ok hr2
+    obtain ⟨_, _, rfl⟩ := gc_scalarResolved_eq_ok T (.Ptr (.Raw mk)) true hsr
+    injection hv with hv'; rw [← hv']; exact ⟨mk, rfl⟩
 
-private theorem getPolyTy?_of_toList_some {b : PolyBundle} {id : PolyTyId} {d : PolyTyDef}
+private theorem gc_getPolyTy?_of_toList_some {b : PolyBundle} {id : PolyTyId} {d : PolyTyDef}
     (h : b.polyTypes.toList[id]? = some d) : getPolyTy? b id = .ok d := by
-  have ha : b.polyTypes[id]? = some d := Array.getElem?_toList.symm.trans h
+  have ha : b.polyTypes[id]? = some d := by rw [← Array.getElem?_toList]; exact h
   obtain ⟨hlt, hget⟩ := Array.getElem?_eq_some_iff.mp ha
   simp [getPolyTy?, hlt, hget, Pure.pure, Except.pure]
 
@@ -623,37 +592,32 @@ theorem checkBundlePolyTysWfBool_sound {T : Type} [Target T] {prog : Program} {b
     BundlePolyTysWf T prog bundle := by
   unfold checkBundlePolyTysWfBool at h
   dsimp only at h
-  simp only [Bool.and_eq_true, List.all_eq_true] at h
+  rw [Bool.and_eq_true, Bool.and_eq_true] at h
   rcases h with ⟨⟨htgt, hpoly⟩, hadts⟩
+  rw [List.all_eq_true] at hpoly hadts
   refine ⟨htgt, ?_, ?_, ?_, ?_, ?_⟩
-  · intro it hit
-    exact hpoly (.Int it) hit
-  · intro tid assocs isF isU assocT hmem
-    exact hpoly (.DynTrait tid assocs isF isU assocT) hmem
-  · intro tid hmem
-    exact hpoly (.VTablePtr tid) hmem
-  · intro adt tid hmem hpm
-    have ha := hadts adt hmem
-    rw [hpm] at ha
-    exact ha
-  · intro base pat hmem env allowPo fuel needSelfTrees r _ hr _
+  · intro it isPtrSized hit; exact hpoly (.Int it isPtrSized) hit
+  · intro tid assocs isF isU assocT rawU rawUU autoIds hmem
+    exact hpoly (.DynTrait tid assocs isF isU assocT rawU rawUU autoIds) hmem
+  · intro tid hmem; exact hpoly (.VTablePtr tid) hmem
+  · intro adt tid hmem hpm; have ha := hadts adt hmem; rw [hpm] at ha; exact ha
+  · intro base pat hmem env allowPo fuel r _ hr _
     have hp := hpoly (.Pattern base (some pat)) hmem
-    simp only at hp
+    dsimp only at hp
     cases hgb : bundle.polyTypes.toList[base]? with
     | none => rw [hgb] at hp; cases hp
     | some bdef =>
-      have hgb' := getPolyTy?_of_toList_some hgb
-      rw [hgb] at hp
+      have hgb' := gc_getPolyTy?_of_toList_some hgb
       cases bdef with
-      | Int it =>
-        rw [resolvePoly?_int_ty_eq hgb' hr]
-        exact except_isOk_eq_ok_unit hp
-      | RawPtr inner =>
-        simp only [beq_iff_eq] at hp
-        subst hp
-        obtain ⟨mk, hmk⟩ := resolvePoly?_rawPtr_ty_exists hgb' hr
-        rw [hmk]; rfl
-      | _ => cases hp
+      | Int it ps =>
+        rw [hgb] at hp; dsimp only at hp
+        rw [gc_resolvePoly?_int_ty_eq hgb' hr]; exact except_isOk_eq_ok_unit hp
+      | RawPtr mutbl inner =>
+        rw [hgb] at hp; dsimp only at hp
+        have hpat : pat = .PatternedPtrNonNull := beq_iff_eq.mp hp
+        obtain ⟨mk, hty⟩ := gc_resolvePoly?_rawPtr_ty_exists hgb' hr
+        rw [hpat, hty]; rfl
+      | _ => rw [hgb] at hp; cases hp
 
 private theorem checkBundlePolyTysWfBool_congr {T : Type} [Target T]
     (prog : Program) (b1 b2 : PolyBundle)
@@ -688,223 +652,6 @@ theorem containersProgBundle_polyTysWf :
     BundlePolyTysWf X86_64 containersMonoProg containersProgBundle :=
   containersProgBundle_polyTysWf_withOracle containersProgOracle
 
-/-- Fuel-bounded computable checker for `ResolvedTyWf` when `r.dynAssocs = []`. -/
-def checkResolvedTyWfSimple (T : Type) [Target T] (prog : Program) (r : ResolvedTy) : Bool :=
-  MiniRust.Poly.checkTyWfFuel T prog r.ty 128 &&
-  (r.ty.layout? T == some r.pointee.layout) &&
-  MiniRust.Poly.checkPointeeInfoWfFuel T prog r.pointee 128 &&
-  r.dynAssocs.isEmpty
-
-theorem checkResolvedTyWfSimple_sound {T : Type} [Target T] {prog : Program} {r : ResolvedTy}
-    (h : checkResolvedTyWfSimple T prog r = true) :
-    ResolvedTyWf T prog r := by
-  unfold checkResolvedTyWfSimple at h
-  simp only [Bool.and_eq_true, beq_iff_eq, List.isEmpty_iff] at h
-  rcases h with ⟨⟨⟨h1, h2⟩, h3⟩, h4⟩
-  refine ⟨MiniRust.Poly.checkTyWfFuel_sound T prog r.ty 128 h1, h2,
-    MiniRust.Poly.checkPointeeInfoWfFuel_sound T prog r.pointee 128 h3, ?_⟩
-  rw [h4]; trivial
-
-/-- Fuel-bounded computable checker for `ResolvedTraitRefWf`. -/
-def checkResolvedTraitRefWfFuel (T : Type) [Target T] (prog : Program) :
-    Nat → ResolvedTraitRef → Bool
-  | 0 => fun _ => false
-  | fuel + 1 => fun tr =>
-    match tr with
-    | .NoopDestruct => true
-    | .UnknownDestruct => true
-    | .UnsupportedDynAssocBound _ => true
-    | .Builtin _ assocs _ =>
-      assocs.all fun p => checkResolvedTyWfSimple T prog p.2
-    | .Impl _ tys _ trs =>
-      tys.all (checkResolvedTyWfSimple T prog) &&
-      trs.all (checkResolvedTraitRefWfFuel T prog fuel)
-    | .Dyn _ tys _ dynAssocs _ _ _ _ _ =>
-      tys.all (checkResolvedTyWfSimple T prog) &&
-      dynAssocs.all fun p =>
-        match p.2.2.2 with
-        | none => true
-        | some r => checkResolvedTyWfSimple T prog r
-
-private theorem checkResolvedTraitRefWfFuel_sound {T : Type} [Target T] {prog : Program} :
-    ∀ (fuel : Nat) (tr : ResolvedTraitRef),
-      checkResolvedTraitRefWfFuel T prog fuel tr = true →
-      ResolvedTraitRefWf T prog tr := by
-  intro fuel
-  induction fuel with
-  | zero => intro _ h; cases h
-  | succ fuel ih =>
-    intro tr h
-    cases tr with
-    | NoopDestruct | UnknownDestruct | UnsupportedDynAssocBound _ =>
-      unfold ResolvedTraitRefWf ResolvedTraitRefAll; trivial
-    | Builtin _ assocs _ =>
-      simp only [checkResolvedTraitRefWfFuel, List.all_eq_true] at h
-      unfold ResolvedTraitRefWf ResolvedTraitRefAll
-      intro p hp; exact checkResolvedTyWfSimple_sound (h p hp)
-    | Impl _ tys _ trs =>
-      simp only [checkResolvedTraitRefWfFuel, Bool.and_eq_true, List.all_eq_true] at h
-      unfold ResolvedTraitRefWf; rw [ResolvedTraitRefAll.eq_def]
-      exact ⟨fun r hr => checkResolvedTyWfSimple_sound (h.1 r hr),
-        fun sub hsub => ih sub (h.2 sub hsub)⟩
-    | Dyn _ tys _ dynAssocs _ _ _ _ _ =>
-      simp only [checkResolvedTraitRefWfFuel, Bool.and_eq_true, List.all_eq_true] at h
-      unfold ResolvedTraitRefWf ResolvedTraitRefAll
-      refine ⟨fun r hr => checkResolvedTyWfSimple_sound (h.1 r hr), fun p hp r hr => ?_⟩
-      have hd := h.2 p hp
-      rw [hr] at hd
-      exact checkResolvedTyWfSimple_sound hd
-
-def isScalarPolyTyDef : PolyTyDef → Bool
-  | .Bool | .Char | .Int _ | .RawByte | .Never | .FnDef | .FnPtr => true
-  | _ => false
-
-def isAliasAdtKind : PolyAdtKind → Bool
-  | .Alias _ => true
-  | _ => false
-
-def isRawScalarPolyTy (bundle : PolyBundle) (q : PolyTyId) : Bool :=
-  match getPolyTy? bundle q with
-  | .error _ => false
-  | .ok qdef => isScalarPolyTyDef qdef
-
-def isPatternBaseClosed (bundle : PolyBundle) (p : PolyTyId) : Bool :=
-  match getPolyTy? bundle p with
-  | .error _ => false
-  | .ok pb =>
-    if isScalarPolyTyDef pb then true
-    else match pb with
-      | .RawPtr q => isRawScalarPolyTy bundle q
-      | _ => false
-
-/-- Syntactic closedness check for simple 0-arg scalar/ADT types in `OracleDeclExactNonLegacy`:
-    `id` is a primitive scalar, thin raw pointer to a scalar, pattern over one, or 0-arg `.Adt d [] [] []`,
-    whose `resolvePoly? ... = .ok r` result is completely independent of `env`! -/
-def polyTySimpleClosed (bundle : PolyBundle) (_fuel : Nat) (id : PolyTyId) : Bool :=
-  match getPolyTy? bundle id with
-  | .error _ => false
-  | .ok pdef =>
-    if isScalarPolyTyDef pdef then true
-    else match pdef with
-      | .VTablePtr _ => true
-      | .RawPtr q => isRawScalarPolyTy bundle q
-      | .Pattern p _ => isPatternBaseClosed bundle p
-      | .Adt declId ts cs trs =>
-        ts.isEmpty && cs.isEmpty && trs.isEmpty &&
-        match findAdt? bundle declId with
-        | .ok adt => !isAliasAdtKind adt.kind
-        | .error _ => false
-      | _ => false
-
-private theorem lookup?_mem_decl_typeArgs {oracle : LayoutOracle} {declId : Nat}
-    {mTys : List MiniRust.Ty} {mConsts : List Int} {mPts : List PointeeInfo}
-    {rTraits : List ResolvedTraitRef} {mPo : List Bool} {mNt : List ReprCNicheTree}
-    {mDa : List (List (Nat × Nat × List Nat × Option DynAssocVal))}
-    {mDak : List (List (Option DynTraitArgKey))} {mDav : List (List NominalTyKey)}
-    {mNom : List NominalTyKey} {mRaw : List (Option (Bool × Bool))} {e : OracleEntry}
-    (hl : oracle.lookup? declId mTys mConsts mPts rTraits mPo mNt mDa mDak mDav mNom mRaw = some e) :
-    e ∈ oracle.entries ∧ e.declId = declId ∧ e.typeArgs = mTys := by
-  unfold LayoutOracle.lookup? at hl
-  cases hf : oracle.entries.find? (fun x => x.matchesKey declId mTys mConsts mPts rTraits mPo mNt mDa mDak mDav mNom mRaw) with
-  | some x =>
-    rw [hf] at hl; injection hl with hx; subst hx
-    have hmem := List.mem_of_find?_eq_some hf
-    have hp := List.find?_some hf
-    unfold OracleEntry.matchesKey at hp
-    simp only [Bool.and_eq_true, beq_iff_eq] at hp
-    exact ⟨hmem, hp.1.1.1.1.1.1.1.1.1.1.1, hp.1.1.1.1.1.1.1.1.1.1.2⟩
-  | none =>
-    rw [hf] at hl; dsimp only at hl
-    cases hflt : oracle.entries.filter (fun x => x.matchesKeyDestructCompat declId mTys mConsts mPts rTraits mPo mNt mDa mDak mDav mNom mRaw) with
-    | nil => rw [hflt] at hl; cases hl
-    | cons x xs =>
-      rw [hflt] at hl; dsimp only at hl
-      have hxe : x = e := by
-        cases hxp : x.pointeeInfo <;> rw [hxp] at hl <;> dsimp only at hl <;>
-          (split at hl; { injection hl }; { cases hl })
-      subst hxe
-      have hx : x ∈ oracle.entries.filter (fun y => y.matchesKeyDestructCompat declId mTys mConsts mPts rTraits mPo mNt mDa mDak mDav mNom mRaw) := by
-        rw [hflt]; exact List.mem_cons_self ..
-      rw [List.mem_filter] at hx
-      have hpair : x.declId = declId ∧ x.typeArgs = mTys := by
-        unfold OracleEntry.matchesKeyDestructCompat at hx
-        simp only [Bool.and_eq_true, beq_iff_eq] at hx
-        exact hx.2.1.1.1.1.1.1.1.1.1.1
-      exact ⟨hx.1, hpair.1, hpair.2⟩
-
-/-- Check whether every oracle entry for `(subDecl, subMonoTys)` agrees on `(monoTy, pointeeInfo)`. -/
-def checkSubAdtEntriesUnique (bundle : PolyBundle) (subDecl : Nat) (subMonoTys : List MiniRust.Ty) : Bool :=
-  match bundle.oracle.entries.filter (fun e => e.declId == subDecl && e.typeArgs == subMonoTys) with
-  | [] => true
-  | e0 :: rest => rest.all fun e => e.monoTy == e0.monoTy && e.pointeeInfo == e0.pointeeInfo
-
-def resolveSubAdtArgMonoTy? (bundle : PolyBundle) (entry : OracleEntry) (t : PolyTyId) :
-    Option MiniRust.Ty :=
-  match getPolyTy? bundle t with
-  | .ok pdef =>
-    match pdef with
-    | .TypeVar d idx =>
-      if d == 0 then entry.typeArgs[idx]?
-      else if polyTySimpleClosed bundle 4 t then
-        (MiniRust.Poly.resolvePoly? X86_64 bundle { tyArgs := [], constArgs := [], traitArgs := [] } t true 8 false false).toOption.map (·.ty)
-      else none
-    | _ =>
-      if polyTySimpleClosed bundle 4 t then
-        (MiniRust.Poly.resolvePoly? X86_64 bundle { tyArgs := [], constArgs := [], traitArgs := [] } t true 8 false false).toOption.map (·.ty)
-      else none
-  | .error _ => none
-
-/-- Computable field-coherence check for `OracleDeclExactNonLegacy` on a given `(bundle, entry, fid)`. -/
-def checkOracleFieldCoherent (bundle : PolyBundle) (entry : OracleEntry) : Nat → PolyTyId → Bool
-  | 0 => fun _ => false
-  | fuel + 1 => fun fid =>
-    if polyTySimpleClosed bundle 4 fid then true
-    else match getPolyTy? bundle fid with
-      | .error _ => false
-      | .ok pdef =>
-        match pdef with
-        | .TypeVar d idx => d == 0 && decide (idx < entry.typeArgs.length)
-        | .RawPtr inner =>
-          match getPolyTy? bundle inner with
-          | .error _ => false
-          | .ok idef =>
-            match idef with
-            | .TypeVar d idx => d == 0 && decide (idx < entry.typeArgs.length)
-            | _ => false
-        | .Pattern base _ => checkOracleFieldCoherent bundle entry fuel base
-        | .TraitType trId assocId ts cs trs =>
-          ts.isEmpty && cs.isEmpty && trs.isEmpty &&
-          match getTraitRefDef? bundle trId with
-          | .error _ => false
-          | .ok trDef =>
-            match trDef with
-            | .Clause d cid _ =>
-              d == 0 &&
-              match entry.resolvedTraitArgs[cid]? with
-              | none => false
-              | some rtr =>
-                match rtr with
-                | .Impl implId itys iconsts itrs =>
-                  itys.isEmpty && iconsts.isEmpty && itrs.isEmpty &&
-                  match findTraitImpl? bundle implId with
-                  | .error _ => false
-                  | .ok timpl =>
-                    match timpl.types.find? (·.1 == assocId) with
-                    | some (_, assocPty) => polyTySimpleClosed bundle 4 assocPty
-                    | none => false
-                | _ => false
-            | _ => false
-        | .Adt subDecl subTys cs _ =>
-          cs.isEmpty &&
-          match findAdt? bundle subDecl with
-          | .ok subAdt =>
-            !isAliasAdtKind subAdt.kind &&
-            match subTys.mapM (resolveSubAdtArgMonoTy? bundle entry) with
-            | some subMonoTys => checkSubAdtEntriesUnique bundle subDecl subMonoTys
-            | none => false
-          | .error _ => false
-        | _ => false
-
 def checkAllPolyAdtClausesBool (bundle : PolyBundle) : Bool :=
   bundle.polyTypes.toList.all fun p =>
     match p with
@@ -914,790 +661,124 @@ def checkAllPolyAdtClausesBool (bundle : PolyBundle) : Bool :=
       | .error _ => true
     | _ => true
 
-/-- Computable oracle-entries checker for `∀ declId, OracleDeclExactNonLegacy X86_64 prog bundle declId`. -/
-def checkOracleEntriesExactBool (prog : Program) (bundle : PolyBundle) : Bool :=
-  bundle.oracle.entries.all fun entry =>
+private def gcCheckResolvedTyWfBool (T : Type) [Target T] (prog : Program) (r : ResolvedTy) : Bool :=
+  MiniRust.Poly.checkTyWfFuel T prog r.ty 128 &&
+  (r.ty.layout? T == some r.pointee.layout) &&
+  MiniRust.Poly.checkPointeeInfoWfFuel T prog r.pointee 128
+
+private theorem gcCheckResolvedTyWfBool_sound {T : Type} [Target T] {prog : Program} {r : ResolvedTy}
+    (h : gcCheckResolvedTyWfBool T prog r = true) :
+    ResolvedTyWf T prog r := by
+  unfold gcCheckResolvedTyWfBool at h
+  simp only [Bool.and_eq_true, beq_iff_eq] at h
+  rcases h with ⟨⟨h1, h2⟩, h3⟩
+  exact ⟨MiniRust.Poly.checkTyWfFuel_sound T prog r.ty 128 h1, h2,
+    MiniRust.Poly.checkPointeeInfoWfFuel_sound T prog r.pointee 128 h3, dynAssocListAll_true _⟩
+
+private def gcCheckResolvedTraitRefWfFuel (T : Type) [Target T] (prog : Program) :
+    Nat → ResolvedTraitRef → Bool
+  | 0, _ => false
+  | _ + 1, .NoopDestruct
+  | _ + 1, .UnknownDestruct
+  | _ + 1, .UnsupportedDynAssocBound _ => true
+  | _ + 1, .Builtin _ assocs _ =>
+    assocs.all fun p => gcCheckResolvedTyWfBool T prog p.2
+  | fuel + 1, .Impl _ tys _ trs =>
+    tys.all (gcCheckResolvedTyWfBool T prog) &&
+    trs.all (gcCheckResolvedTraitRefWfFuel T prog fuel)
+  | _ + 1, .Dyn _ tys _ _ _ _ _ _ =>
+    tys.all (gcCheckResolvedTyWfBool T prog)
+
+private theorem gcCheckResolvedTraitRefWfFuel_sound {T : Type} [Target T] {prog : Program} :
+    ∀ (fuel : Nat) (tr : ResolvedTraitRef),
+      gcCheckResolvedTraitRefWfFuel T prog fuel tr = true →
+      ResolvedTraitRefWf T prog tr
+  | 0, _, h => by cases h
+  | _ + 1, .NoopDestruct, _ => by unfold ResolvedTraitRefWf; rw [ResolvedTraitRefAll.eq_def]; trivial
+  | _ + 1, .UnknownDestruct, _ => by unfold ResolvedTraitRefWf; rw [ResolvedTraitRefAll.eq_def]; trivial
+  | _ + 1, .UnsupportedDynAssocBound _, _ => by unfold ResolvedTraitRefWf; rw [ResolvedTraitRefAll.eq_def]; trivial
+  | _ + 1, .Builtin _ assocs _, h => by
+    simp only [gcCheckResolvedTraitRefWfFuel, List.all_eq_true] at h
+    unfold ResolvedTraitRefWf; rw [ResolvedTraitRefAll.eq_def]
+    exact fun p hp => gcCheckResolvedTyWfBool_sound (h p hp)
+  | fuel + 1, .Impl _ tys _ trs, h => by
+    simp only [gcCheckResolvedTraitRefWfFuel, Bool.and_eq_true, List.all_eq_true] at h
+    unfold ResolvedTraitRefWf; rw [ResolvedTraitRefAll.eq_def]
+    exact ⟨fun r hr => gcCheckResolvedTyWfBool_sound (h.1 r hr),
+      fun sub hsub => gcCheckResolvedTraitRefWfFuel_sound fuel sub (h.2 sub hsub)⟩
+  | _ + 1, .Dyn _ tys _ _ _ _ _ _, h => by
+    simp only [gcCheckResolvedTraitRefWfFuel, List.all_eq_true] at h
+    unfold ResolvedTraitRefWf; rw [ResolvedTraitRefAll.eq_def]
+    exact fun r hr => gcCheckResolvedTyWfBool_sound (h r hr)
+
+private def gcCheckMonoEnvWfBool (T : Type) [Target T] (prog : Program) (env : MonoEnv) : Bool :=
+  env.tyArgs.all (gcCheckResolvedTyWfBool T prog) &&
+  env.traitArgs.all (gcCheckResolvedTraitRefWfFuel T prog 8) &&
+  match env.selfTraitRef? with
+  | none => true
+  | some tr => gcCheckResolvedTraitRefWfFuel T prog 8 tr
+
+private theorem gcCheckMonoEnvWfBool_sound {T : Type} [Target T] {prog : Program} {env : MonoEnv}
+    (h : gcCheckMonoEnvWfBool T prog env = true) :
+    MonoEnvWf T prog env := by
+  unfold gcCheckMonoEnvWfBool at h
+  rw [Bool.and_eq_true, Bool.and_eq_true] at h
+  rcases h with ⟨⟨h1, h2⟩, h3⟩
+  rw [List.all_eq_true] at h1 h2
+  refine ⟨fun r hr => gcCheckResolvedTyWfBool_sound (h1 r hr),
+    fun tr htr => gcCheckResolvedTraitRefWfFuel_sound 8 tr (h2 tr htr), ?_⟩
+  intro tr hself
+  rw [hself] at h3
+  exact gcCheckResolvedTraitRefWfFuel_sound 8 tr h3
+
+private def gcCheckOracleDeclExactBool (T : Type) [Target T] (prog : Program) (bundle : PolyBundle) : Bool :=
+  checkAllPolyAdtClausesBool bundle &&
+  (bundle.oracle.entries.all fun entry =>
     match findAdt? bundle entry.declId with
-    | .error _ => false
+    | .error _ => true
     | .ok adt =>
-      entry.typeArgPointees.length == entry.typeArgs.length &&
-      entry.typeArgPointeeOnly.length == entry.typeArgs.length &&
-      entry.resolvedTraitArgs.length == adt.numTraitClauses &&
-      checkOracleEntryParentsCoherent X86_64 bundle adt entry &&
-      entry.resolvedTraitArgs.all (checkResolvedTraitRefWfFuel X86_64 prog 16) &&
-      entry.typeArgDynAssocs.all List.isEmpty &&
-      (match adt.kind with
-       | .Struct fs | .Union fs => fs.all (checkOracleFieldCoherent bundle entry 8)
-       | .Enum vs => vs.all fun (_, _, fs) => fs.all (checkOracleFieldCoherent bundle entry 8)
-       | .Opaque | .Alias _ => true)
+      (entry.typeArgKeys.length == adt.numTypeVars) &&
+      (entry.constArgs.length == adt.numConstVars) &&
+      if entry.pointeeOnly then true
+      else
+        match buildEntryEnv? T bundle entry with
+        | .error _ => true
+        | .ok entryEnv =>
+          gcCheckMonoEnvWfBool T prog entryEnv &&
+          entryEnv.tyArgs.all (fun x => !x.isCycleStub))
 
-private theorem resolvePoly?_scalar_ty_pointee_eq {bundle : PolyBundle}
-    {env₁ env₂ : MonoEnv} {id : PolyTyId} {pdef : PolyTyDef} {allowPo₁ allowPo₂ : Bool}
-    {f₁ f₂ : Nat} {nst₁ nnt₁ nst₂ nnt₂ : Bool} {r₁ r₂ : ResolvedTy}
-    (hget : getPolyTy? bundle id = .ok pdef)
-    (hp : pdef = .Bool ∨ pdef = .Char ∨ (∃ it, pdef = .Int it) ∨ pdef = .RawByte ∨
-      pdef = .Never ∨ pdef = .FnDef ∨ pdef = .FnPtr ∨ (∃ tid, pdef = .VTablePtr tid))
-    (hr₁ : MiniRust.Poly.resolvePoly? X86_64 bundle env₁ id allowPo₁ (f₁ + 1) nst₁ nnt₁ = .ok r₁)
-    (hr₂ : MiniRust.Poly.resolvePoly? X86_64 bundle env₂ id allowPo₂ (f₂ + 1) nst₂ nnt₂ = .ok r₂) :
-    r₁.ty = r₂.ty ∧ r₁.pointee = r₂.pointee := by
-  unfold MiniRust.Poly.resolvePoly? at hr₁ hr₂
-  rw [hget] at hr₁ hr₂
-  rcases hp with rfl | rfl | ⟨it, rfl⟩ | rfl | rfl | rfl | rfl | ⟨tid, rfl⟩
-  all_goals
-    dsimp only [bind, Except.bind, Pure.pure, Except.pure] at hr₁ hr₂
-    have heq := hr₁.symm.trans hr₂
-    injection heq with h; rw [h]; exact ⟨rfl, rfl⟩
-
-private theorem resolvePoly?_rawPtr_scalar_ty_pointee_eq {bundle : PolyBundle}
-    {env₁ env₂ : MonoEnv} {id q : PolyTyId} {qdef : PolyTyDef} {allowPo₁ allowPo₂ : Bool}
-    {f₁ f₂ : Nat} {nst₁ nnt₁ nst₂ nnt₂ : Bool} {r₁ r₂ : ResolvedTy}
-    (hget : getPolyTy? bundle id = .ok (.RawPtr q))
-    (hq : getPolyTy? bundle q = .ok qdef)
-    (hp : qdef = .Bool ∨ qdef = .Char ∨ (∃ it, qdef = .Int it) ∨ qdef = .RawByte ∨
-      qdef = .Never ∨ qdef = .FnDef ∨ qdef = .FnPtr)
-    (hr₁ : MiniRust.Poly.resolvePoly? X86_64 bundle env₁ id allowPo₁ (f₁ + 2) nst₁ nnt₁ = .ok r₁)
-    (hr₂ : MiniRust.Poly.resolvePoly? X86_64 bundle env₂ id allowPo₂ (f₂ + 2) nst₂ nnt₂ = .ok r₂) :
-    r₁.ty = r₂.ty ∧ r₁.pointee = r₂.pointee := by
-  unfold MiniRust.Poly.resolvePoly? at hr₁ hr₂
-  rw [hget] at hr₁ hr₂
-  dsimp only [bind, Except.bind, Pure.pure, Except.pure] at hr₁ hr₂
-  have hmk_eq : MiniRust.Poly.resolveMetaKind? X86_64 bundle env₁ q (f₁ + 1) =
-      MiniRust.Poly.resolveMetaKind? X86_64 bundle env₂ q (f₂ + 1) := by
-    unfold MiniRust.Poly.resolveMetaKind?
-    rw [hq]
-    rcases hp with rfl | rfl | ⟨it, rfl⟩ | rfl | rfl | rfl | rfl <;> rfl
-  rw [← hmk_eq] at hr₂
-  cases hm : MiniRust.Poly.resolveMetaKind? X86_64 bundle env₁ q (f₁ + 1) with
-  | error _ => rw [hm] at hr₁; cases hr₁
-  | ok mk =>
-    rw [hm] at hr₁ hr₂; dsimp only at hr₁ hr₂
-    obtain ⟨sr₁, hsr₁, hv₁⟩ := except_bind_ok hr₁
-    obtain ⟨sr₂, hsr₂, hv₂⟩ := except_bind_ok hr₂
-    obtain ⟨lay₁, hlay₁, rfl⟩ := scalarResolved_eq_ok X86_64 (.Ptr (.Raw mk)) true hsr₁
-    obtain ⟨lay₂, hlay₂, rfl⟩ := scalarResolved_eq_ok X86_64 (.Ptr (.Raw mk)) true hsr₂
-    have hlay_eq : lay₁ = lay₂ := Option.some.inj (hlay₁.symm.trans hlay₂)
-    subst hlay_eq
-    injection hv₁ with hv₁'; injection hv₂ with hv₂'
-    rw [← hv₁', ← hv₂']; exact ⟨rfl, rfl⟩
-
-private theorem isScalarPolyTyDef_cases {pdef : PolyTyDef} (h : isScalarPolyTyDef pdef = true) :
-    pdef = .Bool ∨ pdef = .Char ∨ (∃ it, pdef = .Int it) ∨ pdef = .RawByte ∨
-      pdef = .Never ∨ pdef = .FnDef ∨ pdef = .FnPtr := by
-  cases pdef <;> simp [isScalarPolyTyDef] at h ⊢
-
-private theorem resolvePoly?_simpleClosed_ty_pointee_eq {bundle : PolyBundle}
-    {env₁ env₂ : MonoEnv} {id : PolyTyId} {allowPo₁ allowPo₂ : Bool}
-    {f₁ f₂ : Nat} {nst₁ nnt₁ nst₂ nnt₂ : Bool} {r₁ r₂ : ResolvedTy}
-    (hcl : polyTySimpleClosed bundle 4 id = true)
-    (hr₁ : MiniRust.Poly.resolvePoly? X86_64 bundle env₁ id allowPo₁ (f₁ + 3) nst₁ nnt₁ = .ok r₁)
-    (hr₂ : MiniRust.Poly.resolvePoly? X86_64 bundle env₂ id allowPo₂ (f₂ + 3) nst₂ nnt₂ = .ok r₂) :
-    r₁.ty = r₂.ty ∧ r₁.pointee = r₂.pointee := by
-  unfold polyTySimpleClosed at hcl
-  cases hg : getPolyTy? bundle id with
-  | error _ => rw [hg] at hcl; cases hcl
-  | ok pdef =>
-    rw [hg] at hcl; dsimp only at hcl
-    by_cases hsc : isScalarPolyTyDef pdef = true
-    · rcases isScalarPolyTyDef_cases hsc with rfl | rfl | ⟨it, rfl⟩ | rfl | rfl | rfl | rfl
-      · exact resolvePoly?_scalar_ty_pointee_eq hg (Or.inl rfl) hr₁ hr₂
-      · exact resolvePoly?_scalar_ty_pointee_eq hg (Or.inr (Or.inl rfl)) hr₁ hr₂
-      · exact resolvePoly?_scalar_ty_pointee_eq hg (Or.inr (Or.inr (Or.inl ⟨it, rfl⟩))) hr₁ hr₂
-      · exact resolvePoly?_scalar_ty_pointee_eq hg (Or.inr (Or.inr (Or.inr (Or.inl rfl)))) hr₁ hr₂
-      · exact resolvePoly?_scalar_ty_pointee_eq hg (Or.inr (Or.inr (Or.inr (Or.inr (Or.inl rfl))))) hr₁ hr₂
-      · exact resolvePoly?_scalar_ty_pointee_eq hg (Or.inr (Or.inr (Or.inr (Or.inr (Or.inr (Or.inl rfl)))))) hr₁ hr₂
-      · exact resolvePoly?_scalar_ty_pointee_eq hg (Or.inr (Or.inr (Or.inr (Or.inr (Or.inr (Or.inr (Or.inl rfl))))))) hr₁ hr₂
-    · simp only [hsc, Bool.false_eq_true, ↓reduceIte] at hcl
-      cases pdef with
-      | VTablePtr tid =>
-        exact resolvePoly?_scalar_ty_pointee_eq hg (Or.inr (Or.inr (Or.inr (Or.inr (Or.inr (Or.inr (Or.inr ⟨tid, rfl⟩))))))) hr₁ hr₂
-      | RawPtr q =>
-        dsimp only at hcl
-        unfold isRawScalarPolyTy at hcl
-        cases hq : getPolyTy? bundle q with
-        | error _ => rw [hq] at hcl; cases hcl
-        | ok qdef =>
-          rw [hq] at hcl
-          exact resolvePoly?_rawPtr_scalar_ty_pointee_eq hg hq (isScalarPolyTyDef_cases hcl) hr₁ hr₂
-      | Pattern p patOpt =>
-        dsimp only at hcl
-        unfold isPatternBaseClosed at hcl
-        have hp_eq : ∀ {rb₁ rb₂ : ResolvedTy},
-            MiniRust.Poly.resolvePoly? X86_64 bundle env₁ p allowPo₁ (f₁ + 2) nst₁ nnt₁ = .ok rb₁ →
-            MiniRust.Poly.resolvePoly? X86_64 bundle env₂ p allowPo₂ (f₂ + 2) nst₂ nnt₂ = .ok rb₂ →
-            rb₁.ty = rb₂.ty ∧ rb₁.pointee = rb₂.pointee := by
-          intro rb₁ rb₂ h1 h2
-          cases hp : getPolyTy? bundle p with
-          | error _ => rw [hp] at hcl; cases hcl
-          | ok pb =>
-            rw [hp] at hcl; dsimp only at hcl
-            by_cases hpb : isScalarPolyTyDef pb = true
-            · rcases isScalarPolyTyDef_cases hpb with rfl | rfl | ⟨it, rfl⟩ | rfl | rfl | rfl | rfl
-              · exact resolvePoly?_scalar_ty_pointee_eq hp (Or.inl rfl) h1 h2
-              · exact resolvePoly?_scalar_ty_pointee_eq hp (Or.inr (Or.inl rfl)) h1 h2
-              · exact resolvePoly?_scalar_ty_pointee_eq hp (Or.inr (Or.inr (Or.inl ⟨it, rfl⟩))) h1 h2
-              · exact resolvePoly?_scalar_ty_pointee_eq hp (Or.inr (Or.inr (Or.inr (Or.inl rfl)))) h1 h2
-              · exact resolvePoly?_scalar_ty_pointee_eq hp (Or.inr (Or.inr (Or.inr (Or.inr (Or.inl rfl))))) h1 h2
-              · exact resolvePoly?_scalar_ty_pointee_eq hp (Or.inr (Or.inr (Or.inr (Or.inr (Or.inr (Or.inl rfl)))))) h1 h2
-              · exact resolvePoly?_scalar_ty_pointee_eq hp (Or.inr (Or.inr (Or.inr (Or.inr (Or.inr (Or.inr (Or.inl rfl))))))) h1 h2
-            · simp only [hpb, Bool.false_eq_true, ↓reduceIte] at hcl
-              cases pb with
-              | RawPtr q =>
-                dsimp only at hcl
-                unfold isRawScalarPolyTy at hcl
-                cases hq : getPolyTy? bundle q with
-                | error _ => rw [hq] at hcl; cases hcl
-                | ok qdef =>
-                  rw [hq] at hcl
-                  exact resolvePoly?_rawPtr_scalar_ty_pointee_eq hp hq (isScalarPolyTyDef_cases hcl) h1 h2
-              | _ => cases hcl
-        unfold MiniRust.Poly.resolvePoly? at hr₁ hr₂
-        rw [hg] at hr₁ hr₂
-        dsimp only [bind, Except.bind, Pure.pure, Except.pure] at hr₁ hr₂
-        cases hb₁ : MiniRust.Poly.resolvePoly? X86_64 bundle env₁ p allowPo₁ (f₁ + 2) nst₁ nnt₁ with
-        | error _ => rw [hb₁] at hr₁; cases hr₁
-        | ok rb₁ =>
-          cases hb₂ : MiniRust.Poly.resolvePoly? X86_64 bundle env₂ p allowPo₂ (f₂ + 2) nst₂ nnt₂ with
-          | error _ => rw [hb₂] at hr₂; cases hr₂
-          | ok rb₂ =>
-            rw [hb₁] at hr₁; rw [hb₂] at hr₂
-            obtain ⟨hty, hpt⟩ := hp_eq hb₁ hb₂
-            cases patOpt <;> (
-              dsimp only at hr₁ hr₂
-              injection hr₁ with h1; injection hr₂ with h2
-              rw [← h1, ← h2]; simp [hty, hpt])
-      | Adt declId tArgs cArgs trArgs =>
-        cases tArgs with
-        | cons _ _ => cases hcl
-        | nil =>
-          cases cArgs with
-          | cons _ _ => cases hcl
-          | nil =>
-            cases trArgs with
-            | cons _ _ => cases hcl
-            | nil =>
-              simp only [List.isEmpty_nil, Bool.true_and] at hcl
-              cases ha : findAdt? bundle declId with
-              | error _ => rw [ha] at hcl; cases hcl
-              | ok adt =>
-                rw [ha] at hcl
-                simp only [Bool.not_eq_true'] at hcl
-                have hnotAlias := hcl
-                unfold MiniRust.Poly.resolvePoly? at hr₁ hr₂
-                rw [hg] at hr₁ hr₂
-                dsimp only [bind, Except.bind, Pure.pure, Except.pure] at hr₁ hr₂
-                rw [ha] at hr₁ hr₂
-                have hzip_nil : ([] : List PolyTyId).zipIdx = [] := rfl
-                rw [hzip_nil] at hr₁ hr₂
-                dsimp only [List.forIn_nil, bind, Except.bind, Pure.pure, Except.pure] at hr₁ hr₂
-                cases hk : adt.kind with
-                | Alias _ => rw [hk] at hnotAlias; cases hnotAlias
-                | Struct _ | Union _ | Enum _ | Opaque =>
-                  rw [hk] at hr₁ hr₂; dsimp only [List.map] at hr₁ hr₂
-                  have hr₁ := if_throw_eq_ok hr₁
-                  have hr₂ := if_throw_eq_ok hr₂
-                  cases hlk : bundle.oracle.lookup? declId [] [] [] [] [] (normNicheTrees [])
-                      (normDynAssocs []) (normDynAssocArgKeysList []) [] [] (normRawMarkers []) with
-                  | none =>
-                    rw [hlk] at hr₁; dsimp only at hr₁
-                    have hr₁ := if_throw_eq_ok hr₁
-                    rcases ite_eq_ok hr₁ with hr₁ | hr₁
-                    · first
-                      | (obtain ⟨_, _, hr₁⟩ := except_bind_ok hr₁; split at hr₁ <;> cases hr₁)
-                      | (dsimp only [List.forIn_nil, bind, Except.bind, Pure.pure, Except.pure] at hr₁; split at hr₁ <;> cases hr₁)
-                    · split at hr₁ <;> cases hr₁
-                  | some subE =>
-                    rw [hlk] at hr₁ hr₂; dsimp only at hr₁ hr₂
-                    have hr₁ := if_throw_eq_ok hr₁
-                    have hr₂ := if_throw_eq_ok hr₂
-                    cases hpi : subE.pointeeInfo with
-                    | none => rw [hpi] at hr₁; cases hr₁
-                    | some pi =>
-                      rw [hpi] at hr₁ hr₂; dsimp only [List.head?] at hr₁ hr₂
-                      have h1 : r₁.ty = subE.monoTy ∧ r₁.pointee = pi := by
-                        rcases ite_eq_ok hr₁ with hr₁ | hr₁
-                        · injection hr₁ with h; rw [← h]; exact ⟨rfl, rfl⟩
-                        · rcases ite_eq_ok hr₁ with hr₁ | hr₁
-                          · injection hr₁ with h; rw [← h]; exact ⟨rfl, rfl⟩
-                          · rcases ite_eq_ok hr₁ with hr₁ | hr₁
-                            · rcases ite_eq_ok hr₁ with hr₁ | hr₁
-                              · injection hr₁ with h; rw [← h]; exact ⟨rfl, rfl⟩
-                              · first
-                                | (obtain ⟨_, _, hr₁⟩ := except_bind_ok hr₁; injection hr₁ with h; rw [← h]; exact ⟨rfl, rfl⟩)
-                                | (injection hr₁ with h; rw [← h]; exact ⟨rfl, rfl⟩)
-                            · injection hr₁ with h; rw [← h]; exact ⟨rfl, rfl⟩
-                      have h2 : r₂.ty = subE.monoTy ∧ r₂.pointee = pi := by
-                        rcases ite_eq_ok hr₂ with hr₂ | hr₂
-                        · injection hr₂ with h; rw [← h]; exact ⟨rfl, rfl⟩
-                        · rcases ite_eq_ok hr₂ with hr₂ | hr₂
-                          · injection hr₂ with h; rw [← h]; exact ⟨rfl, rfl⟩
-                          · rcases ite_eq_ok hr₂ with hr₂ | hr₂
-                            · rcases ite_eq_ok hr₂ with hr₂ | hr₂
-                              · injection hr₂ with h; rw [← h]; exact ⟨rfl, rfl⟩
-                              · first
-                                | (obtain ⟨_, _, hr₂⟩ := except_bind_ok hr₂; injection hr₂ with h; rw [← h]; exact ⟨rfl, rfl⟩)
-                                | (injection hr₂ with h; rw [← h]; exact ⟨rfl, rfl⟩)
-                            · injection hr₂ with h; rw [← h]; exact ⟨rfl, rfl⟩
-                      exact ⟨h1.1.trans h2.1.symm, h1.2.trans h2.2.symm⟩
-      | _ => cases hcl
-
-private theorem gc_forIn_yield_append_ok {α β : Type}
-    (g : α → Except String β)
-    (step : α → List β → Except String (ForInStep (List β)))
-    (h_ok : ∀ x s b, g x = .ok b → step x s = .ok (.yield (s ++ [b])))
-    (h_err : ∀ x s e v, g x = .error e → step x s ≠ .ok v) :
-    ∀ (xs : List α) (acc rs : List β),
-      forIn xs acc step = .ok rs →
-      ∃ ys, xs.mapM g = .ok ys ∧ rs = acc ++ ys := by
-  intro xs
-  induction xs with
-  | nil =>
-    intro acc rs h
-    simp only [List.forIn_nil, Pure.pure, Except.pure, Except.ok.injEq] at h
-    exact ⟨[], rfl, by rw [← h, List.append_nil]⟩
-  | cons x xs ih =>
-    intro acc rs h
-    simp only [List.forIn_cons] at h
-    cases hgx : g x with
-    | error e =>
-      cases hst : step x acc with
-      | error _ => rw [hst] at h; cases h
-      | ok v => exact False.elim (h_err x acc e v hgx hst)
-    | ok b =>
-      rw [h_ok x acc b hgx] at h
-      dsimp only [bind, Except.bind] at h
-      obtain ⟨ys, hmap, hrs⟩ := ih (acc ++ [b]) rs h
-      refine ⟨b :: ys, ?_, by rw [hrs, List.append_assoc]; rfl⟩
-      simp only [List.mapM_cons, hgx, hmap, bind, Except.bind, Pure.pure, Except.pure]
-
-private theorem checkSubAdtEntriesUnique_agree {bundle : PolyBundle} {subDecl : Nat}
-    {subMonoTys : List MiniRust.Ty} {e₁ e₂ : OracleEntry}
-    (hu : checkSubAdtEntriesUnique bundle subDecl subMonoTys = true)
-    (hm₁ : e₁ ∈ bundle.oracle.entries ∧ e₁.declId = subDecl ∧ e₁.typeArgs = subMonoTys)
-    (hm₂ : e₂ ∈ bundle.oracle.entries ∧ e₂.declId = subDecl ∧ e₂.typeArgs = subMonoTys) :
-    e₁.monoTy = e₂.monoTy ∧ e₁.pointeeInfo = e₂.pointeeInfo := by
-  unfold checkSubAdtEntriesUnique at hu
-  have hf₁ : e₁ ∈ bundle.oracle.entries.filter (fun e => e.declId == subDecl && e.typeArgs == subMonoTys) := by
-    rw [List.mem_filter]; exact ⟨hm₁.1, by simp [hm₁.2.1, hm₁.2.2]⟩
-  have hf₂ : e₂ ∈ bundle.oracle.entries.filter (fun e => e.declId == subDecl && e.typeArgs == subMonoTys) := by
-    rw [List.mem_filter]; exact ⟨hm₂.1, by simp [hm₂.2.1, hm₂.2.2]⟩
-  cases hflt : bundle.oracle.entries.filter (fun e => e.declId == subDecl && e.typeArgs == subMonoTys) with
-  | nil => rw [hflt] at hf₁; cases hf₁
-  | cons e0 rest =>
-    rw [hflt] at hu hf₁ hf₂; dsimp only at hu
-    rw [List.all_eq_true] at hu
-    have h1 : e₁.monoTy = e0.monoTy ∧ e₁.pointeeInfo = e0.pointeeInfo := by
-      rcases List.mem_cons.mp hf₁ with rfl | hmem
-      · exact ⟨rfl, rfl⟩
-      · have h := hu e₁ hmem; simp only [Bool.and_eq_true, beq_iff_eq] at h; exact h
-    have h2 : e₂.monoTy = e0.monoTy ∧ e₂.pointeeInfo = e0.pointeeInfo := by
-      rcases List.mem_cons.mp hf₂ with rfl | hmem
-      · exact ⟨rfl, rfl⟩
-      · have h := hu e₂ hmem; simp only [Bool.and_eq_true, beq_iff_eq] at h; exact h
-    exact ⟨h1.1.trans h2.1.symm, h1.2.trans h2.2.symm⟩
-
-private theorem resolvePoly?_typeVar0_ty_pt {bundle : PolyBundle} {env : MonoEnv}
-    {id idx : Nat} {allowPo : Bool} {f : Nat} {nst nnt : Bool} {r arg : ResolvedTy}
-    (hg : getPolyTy? bundle id = .ok (.TypeVar 0 idx))
-    (harg : env.tyArgs[idx]? = some arg)
-    (hr : MiniRust.Poly.resolvePoly? X86_64 bundle env id allowPo (f + 1) nst nnt = .ok r) :
-    r.ty = arg.ty ∧ r.pointee = arg.pointee := by
-  unfold MiniRust.Poly.resolvePoly? at hr
-  rw [hg] at hr; dsimp only [bind, Except.bind, Pure.pure, Except.pure] at hr
-  have hd0 : ((0 : Nat) != 0) = false := rfl
-  rw [hd0] at hr; simp only [Bool.false_eq_true, ↓reduceIte, harg] at hr
-  cases hpo : arg.isPointeeOnly <;> cases hap : allowPo <;>
-    simp [hpo, hap, Bool.false_eq_true, throw, throwThe, MonadExceptOf.throw] at hr
-  all_goals (rw [← hr]; exact ⟨rfl, rfl⟩)
-
-private theorem destructCompatList_getElem? {xs bs : List ResolvedTraitRef} {i : Nat} {a : ResolvedTraitRef}
-    (h : ResolvedTraitRef.destructCompatList xs bs = true)
-    (ha : xs[i]? = some a) :
-    ∃ b, bs[i]? = some b ∧ a.destructCompat b = true := by
-  induction xs generalizing bs i with
-  | nil => simp at ha
-  | cons a0 xs' ih =>
-    cases bs with
-    | nil => cases h
-    | cons b0 bs' =>
-      unfold ResolvedTraitRef.destructCompatList at h
-      simp only [Bool.and_eq_true] at h
-      cases i with
-      | zero =>
-        simp only [List.getElem?_cons_zero, Option.some.injEq] at ha; subst ha
-        exact ⟨b0, rfl, h.1⟩
-      | succ i' =>
-        simp only [List.getElem?_cons_succ] at ha ⊢
-        exact ih h.2 ha
-
-private theorem checkOracleFieldCoherent_sound {bundle : PolyBundle} {entry : OracleEntry}
-    {rTys rTys' : List ResolvedTy} {mConsts : List Int} {rTraits : List ResolvedTraitRef}
-    (htys_eq : entry.typeArgs = rTys.map (·.ty))
-    (_hpts_eq : entry.typeArgPointees = rTys.map (·.pointee))
-    (hprime_len : rTys'.length = rTys.length)
-    (hprime_ty : ∀ i (hi : i < rTys.length), (rTys'[i]'(hprime_len ▸ hi)).ty = (rTys[i]'hi).ty ∧
-      (rTys'[i]'(hprime_len ▸ hi)).pointee = (rTys[i]'hi).pointee)
-    (htrs_compat : ResolvedTraitRef.destructCompatList entry.resolvedTraitArgs rTraits = true) :
-    ∀ (cfuel : Nat) (k : Nat) (fid : PolyTyId) {allowPo : Bool} {nst₁ nnt₁ nst₂ nnt₂ : Bool} {r₁ r₂ : ResolvedTy},
-      checkOracleFieldCoherent bundle entry cfuel fid = true →
-      MiniRust.Poly.resolvePoly? X86_64 bundle { tyArgs := rTys', constArgs := mConsts, traitArgs := entry.resolvedTraitArgs }
-        fid allowPo (k + cfuel + 6) nst₁ nnt₁ = .ok r₁ →
-      MiniRust.Poly.resolvePoly? X86_64 bundle { tyArgs := rTys, constArgs := mConsts, traitArgs := rTraits }
-        fid allowPo (k + cfuel + 6) nst₂ nnt₂ = .ok r₂ →
-      r₁.ty = r₂.ty ∧ r₁.pointee = r₂.pointee := by
-  intro cfuel
-  induction cfuel with
-  | zero => intro _ _ _ _ _ _ _ _ _ hchk _ _; cases hchk
-  | succ cfuel ih =>
-    intro k fid allowPo nst₁ nnt₁ nst₂ nnt₂ r₁ r₂ hchk hr₁ hr₂
-    have hfuel_eq : k + (cfuel + 1) + 6 = (k + cfuel + 6) + 1 := by omega
-    rw [hfuel_eq] at hr₁ hr₂
-    unfold checkOracleFieldCoherent at hchk
-    by_cases hsc : polyTySimpleClosed bundle 4 fid = true
-    · have hf3 : (k + cfuel + 6) + 1 = (k + cfuel + 4) + 3 := by omega
-      rw [hf3] at hr₁ hr₂
-      exact resolvePoly?_simpleClosed_ty_pointee_eq hsc hr₁ hr₂
-    · simp only [hsc, Bool.false_eq_true, ↓reduceIte] at hchk
-      cases hg : getPolyTy? bundle fid with
-      | error _ => rw [hg] at hchk; cases hchk
-      | ok pdef =>
-        rw [hg] at hchk; dsimp only at hchk
-        cases pdef with
-        | TypeVar d idx =>
-          cases d with
-          | succ _ => cases hchk
-          | zero =>
-            simp only [beq_self_eq_true, Bool.true_and, decide_eq_true_eq] at hchk
-            have hlt : idx < rTys.length := by rw [htys_eq, List.length_map] at hchk; exact hchk
-            have hlt' : idx < rTys'.length := hprime_len ▸ hlt
-            obtain ⟨ht1, hp1⟩ := resolvePoly?_typeVar0_ty_pt hg (List.getElem?_eq_getElem hlt') hr₁
-            obtain ⟨ht2, hp2⟩ := resolvePoly?_typeVar0_ty_pt hg (List.getElem?_eq_getElem hlt) hr₂
-            obtain ⟨hte, hpe⟩ := hprime_ty idx hlt
-            exact ⟨ht1.trans (hte.trans ht2.symm), hp1.trans (hpe.trans hp2.symm)⟩
-        | RawPtr inner =>
-          dsimp only at hchk
-          cases hgi : getPolyTy? bundle inner with
-          | error _ => rw [hgi] at hchk; cases hchk
-          | ok idef =>
-            rw [hgi] at hchk; dsimp only at hchk
-            cases idef with
-            | TypeVar d idx =>
-              cases d with
-              | succ _ => cases hchk
-              | zero =>
-                simp only [beq_self_eq_true, Bool.true_and, decide_eq_true_eq] at hchk
-                have hlt : idx < rTys.length := by rw [htys_eq, List.length_map] at hchk; exact hchk
-                have hlt' : idx < rTys'.length := hprime_len ▸ hlt
-                unfold MiniRust.Poly.resolvePoly? at hr₁ hr₂
-                rw [hg] at hr₁ hr₂; dsimp only [bind, Except.bind, Pure.pure, Except.pure] at hr₁ hr₂
-                unfold MiniRust.Poly.resolveMetaKind? at hr₁ hr₂
-                rw [hgi] at hr₁ hr₂; dsimp only [bind, Except.bind, Pure.pure, Except.pure] at hr₁ hr₂
-                simp only [List.getElem?_eq_getElem hlt', List.getElem?_eq_getElem hlt,
-                  (hprime_ty idx hlt).2] at hr₁ hr₂
-                obtain ⟨sr₁, hsr₁, hv₁⟩ := except_bind_ok hr₁
-                obtain ⟨sr₂, hsr₂, hv₂⟩ := except_bind_ok hr₂
-                obtain ⟨lay₁, hlay₁, rfl⟩ := scalarResolved_eq_ok X86_64 (.Ptr (.Raw (rTys[idx]'hlt).pointee.layout.metaKind)) true hsr₁
-                obtain ⟨lay₂, hlay₂, rfl⟩ := scalarResolved_eq_ok X86_64 (.Ptr (.Raw (rTys[idx]'hlt).pointee.layout.metaKind)) true hsr₂
-                have hlay_eq : lay₁ = lay₂ := Option.some.inj (hlay₁.symm.trans hlay₂)
-                subst hlay_eq
-                simp only [Except.ok.injEq] at hv₁ hv₂
-                rw [← hv₁, ← hv₂]; exact ⟨rfl, rfl⟩
-            | _ => dsimp only at hchk; cases hchk
-        | Pattern base patOpt =>
-          dsimp only at hchk
-          unfold MiniRust.Poly.resolvePoly? at hr₁ hr₂
-          rw [hg] at hr₁ hr₂; dsimp only [bind, Except.bind, Pure.pure, Except.pure] at hr₁ hr₂
-          cases hb₁ : MiniRust.Poly.resolvePoly? X86_64 bundle _ base allowPo (k + cfuel + 6) nst₁ nnt₁ with
-          | error _ => rw [hb₁] at hr₁; cases hr₁
-          | ok rb₁ =>
-            cases hb₂ : MiniRust.Poly.resolvePoly? X86_64 bundle _ base allowPo (k + cfuel + 6) nst₂ nnt₂ with
-            | error _ => rw [hb₂] at hr₂; cases hr₂
-            | ok rb₂ =>
-              rw [hb₁] at hr₁; rw [hb₂] at hr₂
-              have hrb := ih k base hchk hb₁ hb₂
-              cases patOpt <;> (
-                dsimp only at hr₁ hr₂
-                injection hr₁ with h1; injection hr₂ with h2
-                rw [← h1, ← h2]; simp [hrb.1, hrb.2])
-        | TraitType trId assocId extraTys extraConsts extraTrs =>
-          cases extraTys <;> try (cases hchk; done)
-          cases extraConsts <;> try (cases hchk; done)
-          cases extraTrs <;> try (cases hchk; done)
-          simp only [List.isEmpty_nil, Bool.true_and] at hchk
-          cases hgtr : getTraitRefDef? bundle trId with
-          | error _ => rw [hgtr] at hchk; cases hchk
-          | ok trDef =>
-            rw [hgtr] at hchk; dsimp only at hchk
-            cases trDef <;> try (cases hchk; done)
-            next d cid _ =>
-              cases d <;> try (cases hchk; done)
-              simp only [beq_self_eq_true, Bool.true_and] at hchk
-              cases hcid : entry.resolvedTraitArgs[cid]? with
-              | none => rw [hcid] at hchk; cases hchk
-              | some rtr =>
-                rw [hcid] at hchk; dsimp only at hchk
-                cases rtr <;> try (cases hchk; done)
-                next implId itys iconsts itrs =>
-                  cases itys <;> try (cases hchk; done)
-                  cases iconsts <;> try (cases hchk; done)
-                  cases itrs <;> try (cases hchk; done)
-                  simp only [List.isEmpty_nil, Bool.true_and] at hchk
-                  cases hti : findTraitImpl? bundle implId with
-                  | error _ => rw [hti] at hchk; cases hchk
-                  | ok timpl =>
-                    rw [hti] at hchk; dsimp only at hchk
-                    cases hfa : timpl.types.find? (·.1 == assocId) with
-                    | none => rw [hfa] at hchk; cases hchk
-                    | some ap =>
-                      rw [hfa] at hchk
-                      rcases ap with ⟨_, assocPty⟩; dsimp only at hchk
-                      obtain ⟨btr, hbtr_get, hbtr_dc⟩ := destructCompatList_getElem? htrs_compat hcid
-                      unfold MiniRust.Poly.resolvePoly? at hr₁ hr₂
-                      rw [hg] at hr₁ hr₂; dsimp only [bind, Except.bind, Pure.pure, Except.pure] at hr₁ hr₂
-                      have hf1 : k + cfuel + 6 = (k + cfuel + 5) + 1 := by omega
-                      rw [hf1] at hr₁ hr₂
-                      unfold MiniRust.Poly.resolveTraitRef? MiniRust.Poly.resolveTraitRefWithParents? at hr₁ hr₂
-                      rw [hgtr] at hr₁ hr₂
-                      dsimp only [bind, Except.bind, Pure.pure, Except.pure] at hr₁ hr₂
-                      have hd0 : ((0 : Nat) != 0) = false := rfl
-                      rw [hd0] at hr₁ hr₂
-                      simp only [Bool.false_eq_true, ↓reduceIte, hcid, hbtr_get] at hr₁ hr₂
-                      cases btr with
-                      | NoopDestruct | UnknownDestruct | UnsupportedDynAssocBound _ =>
-                        simp [throw, throwThe, MonadExceptOf.throw] at hr₂
-                      | Builtin _ _ _ | Dyn _ _ _ _ _ _ _ _ _ =>
-                        unfold ResolvedTraitRef.destructCompat at hbtr_dc; simp [BEq.beq, ResolvedTraitRef.beq] at hbtr_dc
-                      | Impl id2 ts2 cs2 trs2 =>
-                        unfold ResolvedTraitRef.destructCompat at hbtr_dc
-                        simp only [Bool.and_eq_true, beq_iff_eq] at hbtr_dc
-                        rcases hbtr_dc with ⟨⟨⟨hid2, hts2⟩, hcs2⟩, _⟩
-                        subst hid2
-                        cases ts2 with
-                        | cons _ _ => cases hts2
-                        | nil =>
-                          cases cs2 with
-                          | cons _ _ => cases hcs2
-                          | nil =>
-                            dsimp only at hr₁ hr₂
-                            rw [hti] at hr₁ hr₂
-                            dsimp only [bind, Except.bind, Pure.pure, Except.pure] at hr₁ hr₂
-                            rw [hfa] at hr₁ hr₂
-                            simp only [List.forIn_nil, Pure.pure, Except.pure] at hr₁ hr₂
-                            have hf3 : (k + cfuel + 5) + 1 = (k + cfuel + 3) + 3 := by omega
-                            rw [hf3] at hr₁ hr₂
-                            exact resolvePoly?_simpleClosed_ty_pointee_eq hchk hr₁ hr₂
-        | Adt subDecl subTys subConsts subTrs =>
-          dsimp only at hchk
-          cases subConsts <;> try (cases hchk; done)
-          simp only [List.isEmpty_nil, Bool.true_and] at hchk
-          cases hsa : findAdt? bundle subDecl with
-          | error _ => rw [hsa] at hchk; cases hchk
-          | ok subAdt =>
-            rw [hsa] at hchk; dsimp only at hchk
-            simp only [Bool.and_eq_true] at hchk
-            rcases hchk with ⟨hnotAlias, hmap_ok⟩
-            cases hsubM : subTys.mapM (resolveSubAdtArgMonoTy? bundle entry) with
-            | none => rw [hsubM] at hmap_ok; cases hmap_ok
-            | some subMonoTys =>
-              rw [hsubM] at hmap_ok
-              unfold MiniRust.Poly.resolvePoly? at hr₁ hr₂
-              rw [hg] at hr₁ hr₂; dsimp only [bind, Except.bind, Pure.pure, Except.pure] at hr₁ hr₂
-              rw [hsa] at hr₁ hr₂; dsimp only [bind, Except.bind, Pure.pure, Except.pure] at hr₁ hr₂
-              let rawResolve (env0 : MonoEnv) (nst0 : Bool) (p : PolyTyId × Nat) : Except String ResolvedTy :=
-                MiniRust.Poly.resolvePoly? X86_64 bundle env0 p.1
-                  (allowPo || !adtUsesTypeVarByValue bundle subAdt p.2) (k + cfuel + 6)
-                  (nst0 && bundle.hasPointeeOnly && adtUsesTypeVarByValue bundle subAdt p.2 (includeZeroArray := true)) true
-              have hstep_ty : ∀ (env0 : MonoEnv) (nst0 : Bool),
-                  (∀ idx (hi : idx < rTys.length), ∃ arg, env0.tyArgs[idx]? = some arg ∧ arg.ty = (rTys[idx]'hi).ty) →
-                  ∀ (ts : List PolyTyId) (off : Nat) (mtys : List MiniRust.Ty) (rs : List ResolvedTy),
-                    ts.mapM (resolveSubAdtArgMonoTy? bundle entry) = some mtys →
-                    (ts.zipIdx off).mapM (rawResolve env0 nst0) = .ok rs →
-                    rs.map (·.ty) = mtys := by
-                intro env0 nst0 henv ts
-                induction ts with
-                | nil =>
-                  intro off mtys rs hm hrs
-                  simp only [List.mapM_nil, List.zipIdx_nil, Pure.pure, Except.pure,
-                    Option.some.injEq, Except.ok.injEq] at hm hrs
-                  rw [← hm, ← hrs]; rfl
-                | cons t ts' ih_ts =>
-                  intro off mtys rs hm hrs
-                  cases hm0 : resolveSubAdtArgMonoTy? bundle entry t with
-                  | none => simp [List.mapM_cons, hm0, bind, Option.bind] at hm
-                  | some m0 =>
-                    cases hms' : ts'.mapM (resolveSubAdtArgMonoTy? bundle entry) with
-                    | none => simp [List.mapM_cons, hm0, hms', bind, Option.bind] at hm
-                    | some ms' =>
-                      simp only [List.mapM_cons, hm0, hms', bind, Option.bind, Pure.pure, Option.some.injEq] at hm
-                      subst hm
-                      simp only [List.zipIdx_cons, List.mapM_cons, bind, Except.bind, Pure.pure, Except.pure] at hrs
-                      cases hrt : rawResolve env0 nst0 (t, off) with
-                      | error _ => rw [hrt] at hrs; cases hrs
-                      | ok rArg =>
-                        rw [hrt] at hrs; dsimp only at hrs
-                        cases hrs' : (ts'.zipIdx (off + 1)).mapM (rawResolve env0 nst0) with
-                        | error _ => rw [hrs'] at hrs; cases hrs
-                        | ok rs0 =>
-                          rw [hrs'] at hrs; injection hrs with hrs_eq; subst hrs_eq
-                          simp only [List.map_cons, ih_ts (off + 1) ms' rs0 hms' hrs', List.cons.injEq, _root_.and_true]
-                          dsimp only [rawResolve] at hrt
-                          have hf_t : k + cfuel + 6 = (k + cfuel + 3) + 3 := by omega
-                          unfold resolveSubAdtArgMonoTy? at hm0
-                          by_cases htv : ∃ idx, getPolyTy? bundle t = .ok (.TypeVar 0 idx)
-                          · rcases htv with ⟨idx, hgt⟩
-                            rw [hgt] at hm0; dsimp only [beq_self_eq_true, ↓reduceIte] at hm0
-                            have hlt : idx < rTys.length := by
-                              obtain ⟨hlt0, _⟩ := List.getElem?_eq_some_iff.mp hm0
-                              rwa [htys_eq, List.length_map] at hlt0
-                            obtain ⟨arg, harg, harg_ty⟩ := henv idx hlt
-                            have hm0_eq : m0 = (rTys[idx]'hlt).ty := by
-                              rw [htys_eq, List.getElem?_map, List.getElem?_eq_getElem hlt] at hm0
-                              exact (Option.some.inj hm0).symm
-                            have hf1 : k + cfuel + 6 = (k + cfuel + 5) + 1 := by omega
-                            rw [hf1] at hrt
-                            exact (resolvePoly?_typeVar0_ty_pt hgt harg hrt).1.trans (harg_ty.trans hm0_eq.symm)
-                          · have hsc_branch : (if polyTySimpleClosed bundle 4 t then
-                                (MiniRust.Poly.resolvePoly? X86_64 bundle { tyArgs := [], constArgs := [], traitArgs := [] } t true 8 false false).toOption.map (·.ty)
-                              else none) = some m0 := by
-                              cases hgt' : getPolyTy? bundle t with
-                              | error _ => rw [hgt'] at hm0; cases hm0
-                              | ok td =>
-                                rw [hgt'] at hm0
-                                cases td with
-                                | TypeVar d idx =>
-                                  cases d with
-                                  | zero => exact False.elim (htv ⟨idx, hgt'⟩)
-                                  | succ _ => exact hm0
-                                | _ => exact hm0
-                            by_cases hsc_t : polyTySimpleClosed bundle 4 t = true
-                            · simp only [hsc_t, ↓reduceIte] at hsc_branch
-                              cases hr_emp : MiniRust.Poly.resolvePoly? X86_64 bundle { tyArgs := [], constArgs := [], traitArgs := [] } t true 8 false false with
-                              | error _ => rw [hr_emp] at hsc_branch; cases hsc_branch
-                              | ok rEmp =>
-                                rw [hr_emp] at hsc_branch; dsimp only [Except.toOption, Option.map] at hsc_branch
-                                injection hsc_branch with hm0_eq; subst hm0_eq
-                                rw [hf_t] at hrt
-                                exact (resolvePoly?_simpleClosed_ty_pointee_eq (f₂ := 5) hsc_t hrt hr_emp).1
-                            · simp [hsc_t] at hsc_branch
-              obtain ⟨subRs₁, hfor₁, hr₁⟩ := except_bind_ok hr₁
-              obtain ⟨subRs₂, hfor₂, hr₂⟩ := except_bind_ok hr₂
-              obtain ⟨ys₁, hs₁, hys₁⟩ := gc_forIn_yield_append_ok
-                (rawResolve { tyArgs := rTys', constArgs := mConsts, traitArgs := entry.resolvedTraitArgs } nst₁) _
-                (fun x s b hgx => by
-                  change MiniRust.Poly.resolvePoly? _ _ _ _ _ _ _ _ = _ at hgx
-                  rw [hgx])
-                (fun x s e v hgx hbad => by
-                  change MiniRust.Poly.resolvePoly? _ _ _ _ _ _ _ _ = _ at hgx
-                  rw [hgx] at hbad; dsimp only at hbad
-                  split at hbad
-                  · split at hbad <;> cases hbad
-                  · cases hbad)
-                subTys.zipIdx [] subRs₁ hfor₁
-              obtain ⟨ys₂, hs₂, hys₂⟩ := gc_forIn_yield_append_ok
-                (rawResolve { tyArgs := rTys, constArgs := mConsts, traitArgs := rTraits } nst₂) _
-                (fun x s b hgx => by
-                  change MiniRust.Poly.resolvePoly? _ _ _ _ _ _ _ _ = _ at hgx
-                  rw [hgx])
-                (fun x s e v hgx hbad => by
-                  change MiniRust.Poly.resolvePoly? _ _ _ _ _ _ _ _ = _ at hgx
-                  rw [hgx] at hbad; dsimp only at hbad
-                  split at hbad
-                  · split at hbad <;> cases hbad
-                  · cases hbad)
-                subTys.zipIdx [] subRs₂ hfor₂
-              rw [List.nil_append] at hys₁ hys₂
-              rw [hys₁] at hr₁; rw [hys₂] at hr₂
-              have hmTys₁ : ys₁.map (·.ty) = subMonoTys :=
-                hstep_ty _ _ (fun idx hi => ⟨rTys'[idx]'(hprime_len ▸ hi), List.getElem?_eq_getElem (hprime_len ▸ hi), (hprime_ty idx hi).1⟩) subTys 0 subMonoTys ys₁ hsubM hs₁
-              have hmTys₂ : ys₂.map (·.ty) = subMonoTys :=
-                hstep_ty _ _ (fun idx hi => ⟨rTys[idx]'hi, List.getElem?_eq_getElem hi, rfl⟩) subTys 0 subMonoTys ys₂ hsubM hs₂
-              dsimp only [List.forIn_nil, bind, Except.bind, Pure.pure, Except.pure] at hr₁ hr₂
-              obtain ⟨trp₁, _, hr₁⟩ := except_bind_ok hr₁
-              obtain ⟨trp₂, _, hr₂⟩ := except_bind_ok hr₂
-              cases hsk : subAdt.kind with
-              | Alias _ => rw [hsk] at hnotAlias; cases hnotAlias
-              | Struct _ | Union _ | Enum _ | Opaque =>
-                rw [hsk] at hr₁ hr₂; dsimp only at hr₁ hr₂
-                have hr₁ := if_throw_eq_ok hr₁
-                have hr₂ := if_throw_eq_ok hr₂
-                obtain ⟨e₁, pi₁, hm₁, hd₁, ht₁, hpi₁, hty₁, hpt₁⟩ :
-                    ∃ subE pi, subE ∈ bundle.oracle.entries ∧ subE.declId = subDecl ∧
-                      subE.typeArgs = subMonoTys ∧ subE.pointeeInfo = some pi ∧
-                      r₁.ty = subE.monoTy ∧ r₁.pointee = pi := by
-                  cases hlk₁ : bundle.oracle.lookup? subDecl (ys₁.map (·.ty)) [] (ys₁.map (·.pointee)) trp₁.1
-                      (ys₁.map (·.isPointeeOnly)) (normNicheTrees (ys₁.map (·.nicheTree)))
-                      (normDynAssocs (ys₁.map (·.dynAssocs))) (normDynAssocArgKeysList (ys₁.map (·.dynAssocArgKeys)))
-                      (ys₁.map (·.dynAssocValKeys)) (ys₁.map (·.nominalKey))
-                      (normRawMarkers (ys₁.map ResolvedTy.rawMarkersOpt)) with
-                  | none =>
-                    rw [hlk₁] at hr₁; dsimp only at hr₁
-                    have hr₁ := if_throw_eq_ok hr₁
-                    obtain ⟨_, _, hr₁⟩ := except_bind_ok hr₁
-                    rcases ite_eq_ok hr₁ with hr₁ | hr₁
-                    · first
-                      | (obtain ⟨_, _, hr₁⟩ := except_bind_ok hr₁; split at hr₁ <;> cases hr₁)
-                      | (dsimp only [List.forIn_nil, bind, Except.bind, Pure.pure, Except.pure] at hr₁; split at hr₁ <;> cases hr₁)
-                    · split at hr₁ <;> cases hr₁
-                  | some subE =>
-                    rw [hlk₁] at hr₁; dsimp only at hr₁
-                    obtain ⟨hmem_e, hd_e, ht_e⟩ := lookup?_mem_decl_typeArgs hlk₁
-                    have hr₁ := if_throw_eq_ok hr₁
-                    cases hpi : subE.pointeeInfo with
-                    | none => rw [hpi] at hr₁; cases hr₁
-                    | some pi =>
-                      rw [hpi] at hr₁; dsimp only at hr₁
-                      have h1 : r₁.ty = subE.monoTy ∧ r₁.pointee = pi := by
-                        rcases ite_eq_ok hr₁ with hr₁ | hr₁
-                        · injection hr₁ with h; rw [← h]; exact ⟨rfl, rfl⟩
-                        · rcases ite_eq_ok hr₁ with hr₁ | hr₁
-                          · injection hr₁ with h; rw [← h]; exact ⟨rfl, rfl⟩
-                          · rcases ite_eq_ok hr₁ with hr₁ | hr₁
-                            · rcases ite_eq_ok hr₁ with hr₁ | hr₁
-                              · cases hhd : ys₁.head? <;> rw [hhd] at hr₁ <;>
-                                  (dsimp only at hr₁; injection hr₁ with h; rw [← h]; exact ⟨rfl, rfl⟩)
-                              · first
-                                | (obtain ⟨_, _, hr₁⟩ := except_bind_ok hr₁; injection hr₁ with h; rw [← h]; exact ⟨rfl, rfl⟩)
-                                | (injection hr₁ with h; rw [← h]; exact ⟨rfl, rfl⟩)
-                            · injection hr₁ with h; rw [← h]; exact ⟨rfl, rfl⟩
-                      exact ⟨subE, pi, hmem_e, hd_e, ht_e.trans hmTys₁, hpi, h1.1, h1.2⟩
-                obtain ⟨e₂, pi₂, hm₂, hd₂, ht₂, hpi₂, hty₂, hpt₂⟩ :
-                    ∃ subE pi, subE ∈ bundle.oracle.entries ∧ subE.declId = subDecl ∧
-                      subE.typeArgs = subMonoTys ∧ subE.pointeeInfo = some pi ∧
-                      r₂.ty = subE.monoTy ∧ r₂.pointee = pi := by
-                  cases hlk₂ : bundle.oracle.lookup? subDecl (ys₂.map (·.ty)) [] (ys₂.map (·.pointee)) trp₂.1
-                      (ys₂.map (·.isPointeeOnly)) (normNicheTrees (ys₂.map (·.nicheTree)))
-                      (normDynAssocs (ys₂.map (·.dynAssocs))) (normDynAssocArgKeysList (ys₂.map (·.dynAssocArgKeys)))
-                      (ys₂.map (·.dynAssocValKeys)) (ys₂.map (·.nominalKey))
-                      (normRawMarkers (ys₂.map ResolvedTy.rawMarkersOpt)) with
-                  | none =>
-                    rw [hlk₂] at hr₂; dsimp only at hr₂
-                    have hr₂ := if_throw_eq_ok hr₂
-                    obtain ⟨_, _, hr₂⟩ := except_bind_ok hr₂
-                    rcases ite_eq_ok hr₂ with hr₂ | hr₂
-                    · first
-                      | (obtain ⟨_, _, hr₂⟩ := except_bind_ok hr₂; split at hr₂ <;> cases hr₂)
-                      | (dsimp only [List.forIn_nil, bind, Except.bind, Pure.pure, Except.pure] at hr₂; split at hr₂ <;> cases hr₂)
-                    · split at hr₂ <;> cases hr₂
-                  | some subE =>
-                    rw [hlk₂] at hr₂; dsimp only at hr₂
-                    obtain ⟨hmem_e, hd_e, ht_e⟩ := lookup?_mem_decl_typeArgs hlk₂
-                    have hr₂ := if_throw_eq_ok hr₂
-                    cases hpi : subE.pointeeInfo with
-                    | none => rw [hpi] at hr₂; cases hr₂
-                    | some pi =>
-                      rw [hpi] at hr₂; dsimp only at hr₂
-                      have h2 : r₂.ty = subE.monoTy ∧ r₂.pointee = pi := by
-                        rcases ite_eq_ok hr₂ with hr₂ | hr₂
-                        · injection hr₂ with h; rw [← h]; exact ⟨rfl, rfl⟩
-                        · rcases ite_eq_ok hr₂ with hr₂ | hr₂
-                          · injection hr₂ with h; rw [← h]; exact ⟨rfl, rfl⟩
-                          · rcases ite_eq_ok hr₂ with hr₂ | hr₂
-                            · rcases ite_eq_ok hr₂ with hr₂ | hr₂
-                              · cases hhd : ys₂.head? <;> rw [hhd] at hr₂ <;>
-                                  (dsimp only at hr₂; injection hr₂ with h; rw [← h]; exact ⟨rfl, rfl⟩)
-                              · first
-                                | (obtain ⟨_, _, hr₂⟩ := except_bind_ok hr₂; injection hr₂ with h; rw [← h]; exact ⟨rfl, rfl⟩)
-                                | (injection hr₂ with h; rw [← h]; exact ⟨rfl, rfl⟩)
-                            · injection hr₂ with h; rw [← h]; exact ⟨rfl, rfl⟩
-                      exact ⟨subE, pi, hmem_e, hd_e, ht_e.trans hmTys₂, hpi, h2.1, h2.2⟩
-                obtain ⟨hmono_eq, hpi_eq⟩ := checkSubAdtEntriesUnique_agree hmap_ok ⟨hm₁, hd₁, ht₁⟩ ⟨hm₂, hd₂, ht₂⟩
-                rw [hpi₁, hpi₂] at hpi_eq; injection hpi_eq with hpi_eq'
-                exact ⟨hty₁.trans (hmono_eq.trans hty₂.symm), hpt₁.trans (hpi_eq'.trans hpt₂.symm)⟩
-        | _ => dsimp only at hchk; cases hchk
-
-private theorem zip_all_destructCompat_to_list {xs bs : List ResolvedTraitRef}
-    (hlen : xs.length = bs.length)
-    (hall : (xs.zip bs).all (fun (a, b) => a.destructCompat b) = true) :
-    ResolvedTraitRef.destructCompatList xs bs = true := by
-  induction xs generalizing bs with
-  | nil =>
-    cases bs with
-    | nil => rfl
-    | cons => simp at hlen
-  | cons a xs' ih =>
-    cases bs with
-    | nil => simp at hlen
-    | cons b bs' =>
-      simp only [List.length_cons, Nat.add_right_cancel_iff] at hlen
-      simp only [List.zip_cons_cons, List.all_cons, Bool.and_eq_true] at hall
-      unfold ResolvedTraitRef.destructCompatList
-      simp only [Bool.and_eq_true]
-      exact ⟨hall.1, ih hlen hall.2⟩
-
-theorem checkBundleOracleExactBool_sound {prog : Program} {bundle : PolyBundle}
-    (hfresh : bundle.withFreshClosures = bundle)
-    (hcl : checkAllPolyAdtClausesBool bundle = true)
-    (hentries : checkOracleEntriesExactBool prog bundle = true) :
-    ∀ declId, OracleDeclExactNonLegacy X86_64 prog bundle declId := by
-  unfold checkAllPolyAdtClausesBool at hcl
-  unfold checkOracleEntriesExactBool at hentries
-  rw [List.all_eq_true] at hcl hentries
+private theorem gcCheckOracleDeclExactBool_sound {T : Type} [Target T] {prog : Program} {bundle : PolyBundle}
+    (h : gcCheckOracleDeclExactBool T prog bundle = true) :
+    ∀ declId, OracleDeclExactNonLegacy T prog bundle declId := by
+  unfold gcCheckOracleDeclExactBool checkAllPolyAdtClausesBool at h
+  rw [Bool.and_eq_true] at h
+  rcases h with ⟨hclauses, hentries⟩
+  rw [List.all_eq_true] at hclauses hentries
   intro declId adt hadt
   refine ⟨?_, ?_⟩
-  · intro tArgs cArgs trArgs hmem_p
-    have hp := hcl (.Adt declId tArgs cArgs trArgs) hmem_p
-    dsimp only at hp
-    rw [hadt] at hp
+  · intro tArgs cArgs trArgs hmem
+    have hp := hclauses (.Adt declId tArgs cArgs trArgs) hmem
+    dsimp only at hp; rw [hadt] at hp
     exact beq_iff_eq.mp hp
-  · intro entry hmem_e hdecl_e
-    have he := hentries entry hmem_e
-    rw [hdecl_e, hadt] at he
+  · intro entry hmem hdecl
+    have he := hentries entry hmem
+    rw [hdecl, hadt] at he
     dsimp only at he
-    simp only [Bool.and_eq_true, beq_iff_eq, List.all_eq_true] at he
-    rcases he with ⟨⟨⟨⟨⟨⟨hl_pt, hl_po⟩, hl_tr⟩, hwit⟩, htr_wf⟩, hda_empty⟩, hf_coh⟩
-    refine ⟨hl_pt, hl_po, hl_tr, ?_, ?_, ?_, ?_⟩
-    · rw [hfresh]
-      exact checkOracleEntryParentsCoherent_sound hwit
-    · intro tr htr
-      exact checkResolvedTraitRefWfFuel_sound 16 tr (htr_wf tr htr)
-    · intro da hda
-      rw [List.isEmpty_iff.mp (hda_empty da hda)]
-      trivial
-    · intro rTys mConsts rTraits _ _ hcompat rTys' entryEnv adtEnv fid r₁ r₂ hfid hr₁ hr₂
-      rw [hfresh] at hr₁
-      unfold OracleEntry.matchesKeyDestructCompat at hcompat
-      simp only [Bool.and_eq_true, beq_iff_eq] at hcompat
-      have htys_eq : entry.typeArgs = rTys.map (·.ty) := hcompat.1.1.1.1.1.1.1.1.1.1.2
-      have hpts_eq : entry.typeArgPointees = rTys.map (·.pointee) := hcompat.1.1.1.1.1.1.1.1.2
-      have htr_len : entry.resolvedTraitArgs.length = rTraits.length := hcompat.1.1.1.1.1.1.1.2.1
-      have htr_zip : (entry.resolvedTraitArgs.zip rTraits).all (fun (a, b) => a.destructCompat b) = true :=
-        hcompat.1.1.1.1.1.1.1.2.2
-      have htrs_compat := zip_all_destructCompat_to_list htr_len htr_zip
-      have hprime_len : rTys'.length = rTys.length := by
-        dsimp only [rTys']; simp
-      have hprime_ty : ∀ i (hi : i < rTys.length),
-          (rTys'[i]'(hprime_len ▸ hi)).ty = (rTys[i]'hi).ty ∧
-          (rTys'[i]'(hprime_len ▸ hi)).pointee = (rTys[i]'hi).pointee := by
-        intro i hi
-        dsimp only [rTys']
-        simp only [List.getElem_map, List.getElem_zipIdx]
-        exact ⟨trivial, trivial⟩
-      have hfid_coh : checkOracleFieldCoherent bundle entry 8 fid = true := by
-        cases hk : adt.kind with
-        | Struct fs | Union fs =>
-          rw [hk] at hf_coh hfid
-          exact List.all_eq_true.mp hf_coh fid hfid
-        | Enum vs =>
-          rw [hk] at hf_coh hfid
-          rcases hfid with ⟨vn, vd, fs, hmem_v, hmem_f⟩
-          have hv := List.all_eq_true.mp hf_coh (vn, vd, fs) hmem_v
-          exact List.all_eq_true.mp hv fid hmem_f
-        | Opaque | Alias _ =>
-          rw [hk] at hfid; exact False.elim hfid
-      exact checkOracleFieldCoherent_sound htys_eq hpts_eq hprime_len hprime_ty htrs_compat
-        8 50 fid hfid_coh hr₁ hr₂
-
-private theorem containersProgBundle_allPolyAdtClauses :
-    checkAllPolyAdtClausesBool containersProgBundle = true := by
-  decide +kernel
-
-private theorem containersProgBundle_oracleEntriesExact :
-    checkOracleEntriesExactBool containersMonoProg containersProgBundle = true := by
-  gc_kernel_cbv
+    rw [Bool.and_eq_true, Bool.and_eq_true] at he
+    rcases he with ⟨⟨hlenT, hlenC⟩, hpo⟩
+    refine ⟨beq_iff_eq.mp hlenT, beq_iff_eq.mp hlenC, ?_⟩
+    intro hpoFalse entryEnv henv
+    rw [hpoFalse] at hpo
+    dsimp only at hpo
+    rw [henv] at hpo
+    dsimp only at hpo
+    rw [Bool.and_eq_true, List.all_eq_true] at hpo
+    exact ⟨gcCheckMonoEnvWfBool_sound hpo.1,
+      fun x hx => by simpa only [Bool.not_eq_true'] using hpo.2 x hx⟩
 
 theorem containersProgBundle_oracleExact :
     ∀ declId, OracleDeclExactNonLegacy X86_64 containersMonoProg containersProgBundle declId :=
-  checkBundleOracleExactBool_sound containersProgBundle_withFreshClosures_eq
-    containersProgBundle_allPolyAdtClauses containersProgBundle_oracleEntriesExact
+  gcCheckOracleDeclExactBool_sound (by gc_kernel_cbv)
 
 /-- Canonical `ProgCtx X86_64` over `containersProgBundle` for any `env` with `env.prog = containersMonoProg`. -/
 noncomputable def mkContainersProgCtx (env : GlobalEnv (BasicMem X86_64))
@@ -1741,7 +822,7 @@ private def gcDummyPf : PolyFunction :=
 private def gcDummyMfn : Function := makeStartFunction ⟨mkName 0⟩
 
 private def gcDummyFp : MiniRust.LLBC.FnPtr :=
-  { kind := .Fun 0, generics := { regions := [], types := [], constGenerics := [], traitRefs := [] } }
+  { kind := .Fun 0, generics := { types := [], constGenerics := [], traitRefs := [] } }
 
 private def gcDummyKey : MonoKey := { funId := 0, env := emptyMonoEnv }
 
@@ -2750,7 +1831,9 @@ def ovRawInt (iop : IntBinOpWithOverflow) (l r : Int) : Int :=
 @[reducible] def ovRaw (iop : IntBinOpWithOverflow) (x y : UInt64) : Int :=
   ovRawInt iop (Int.ofNat x.toNat) (Int.ofNat y.toNat)
 
-private theorem gc_u64_withOverflow : gcU64Int.withOverflow X86_64 = .ret gcTupleU64BoolTy := rfl
+private theorem gc_u64_withOverflow : gcU64Int.withOverflow X86_64 = .ret gcTupleU64BoolTy := by
+  have h : gcU64Int.withOverflow? X86_64 = some gcTupleU64BoolTy := rfl
+  simp [IntType.withOverflow, h, Option.unwrapM, pure, ITree.pure]
 
 private theorem lval_binOp_intWithOverflow_ov {hlc : HasLC} {GF : BundledGFunctors}
     [InvGS_gen hlc GF] [BasicMemGS X86_64 GF] [OutputGS GF] [ThreadStatusGS GF] [ParLockGS GF]

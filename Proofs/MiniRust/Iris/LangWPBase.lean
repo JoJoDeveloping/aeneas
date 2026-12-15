@@ -434,15 +434,18 @@ private theorem ptr_asWidePair_ret (T : Type) [Target T] (hwide : Target.WidePtr
     unfold PtrType.asWidePair
     cases hmk : ptr_ty.metaKind
     · exact absurd hmk hk
-    · simp only [PointerMetaKind.ty, Ty.layout, Bind.bind, Pure.pure, Specr.ITree.pure]
-      change ∃ res, (Specr.ITree.bind (Specr.ITree.bind (IntType.align T (IntType.usizeTy T)) _) _) = Specr.ITree.ret res
-      rw [hwide]
-      simp only [LayoutStrategy.expectSize, LayoutStrategy.expectAlign, IntType.usizeTy,
-        assertM, hmul, hsz_eq, hal_eq, ↓reduceIte, Pure.pure, Specr.ITree.pure, Specr.ITree.bind]
+    · have hwide? : (IntType.usizeTy T).align? T = some (Target.ptrAlign T) :=
+        (IntType.align_eq_ret_iff_align? T (IntType.usizeTy T) (Target.ptrAlign T)).mp hwide
+      have hlay_u : (Ty.Int (IntType.usizeTy T)).layout T =
+          .ret (.Sized (Target.ptrSize T) (Target.ptrAlign T)) := by
+        simp only [Ty.layout, Ty.layout?, hwide?, Option.unwrapM, Pure.pure, Specr.ITree.pure]
+        rfl
+      simp only [PointerMetaKind.ty, hlay_u, LayoutStrategy.expectSize, LayoutStrategy.expectAlign,
+        assertM, hmul, hsz_eq, hal_eq, ↓reduceIte, Bind.bind, Pure.pure, Specr.ITree.pure, Specr.ITree.bind]
       exact ⟨_, rfl⟩
     · have hnone_eq : (PointerMetaKind.None == PointerMetaKind.None) = true := rfl
-      simp only [PointerMetaKind.ty, Ty.layout, PtrType.metaKind, hnone_eq, ↓reduceIte,
-        LayoutStrategy.expectSize, LayoutStrategy.expectAlign, assertM, hmul,
+      simp only [PointerMetaKind.ty, Ty.layout, Ty.layout?, PtrType.metaKind, hnone_eq, ↓reduceIte,
+        Option.unwrapM, LayoutStrategy.expectSize, LayoutStrategy.expectAlign, assertM, hmul,
         hsz_eq, hal_eq, Bind.bind, Pure.pure, Specr.ITree.pure, Specr.ITree.bind]
       exact ⟨_, rfl⟩
   rcases hwp_ex with ⟨res, hwp⟩

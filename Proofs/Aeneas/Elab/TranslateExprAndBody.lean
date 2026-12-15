@@ -20,7 +20,14 @@ namespace Aeneas.Elab
 
 open Aeneas.Sym
 open Aeneas.Sym.Checker
-open MiniRust.LLBC
+open MiniRust.LLBC (
+  TypeDeclId FunDeclId GlobalDeclId TraitDeclId TraitImplId VariantId FieldId
+  LocalId BbId TypeVarId ConstVarId TraitClauseId AssocTypeId AssocConstId MethodId
+  IntTy UIntTy IntegerTy IntegerValue ScalarTy TargetInfo RefKind BuiltinTy DbVar
+  OverflowMode BinOp BorrowKind BuiltinFunId NullOp DropKind ItemMeta MarkerTraits
+  GlobalReloc RawDiscriminator RawReprOptions RuntimeChecks
+)
+open MiniRust.LLBC.Reg
 open Aeneas.Std
 open Aeneas.ITree
 open _root_.ITree (Effect ITree ITreeF)
@@ -64,7 +71,7 @@ noncomputable def canonicalPolyFnITreeModel {Eff : Effect.{0}} (krate : Crate) (
     let sglob := l1Env.sglobOf tyCarriers constVals layouts dicts
     match fd.body, mkInitSymResult? krate fd aliasFuel with
     | some sb, some initRes =>
-      match prepFinalSymDag? krate opaqueAdts initRes cert.preRetState cert.prepFuel with
+      match prepFinalSymDag? krate opaqueAdts initRes cert.preRetState cert.prepFuel (fdLocalSymTyHint? krate aliasFuel fd) with
       | some prepRes =>
         match evalSymStmtsITree? krate opaqueAdts ctx sglob
             calleeSpecs.dropOracle calleeSpecs.callOracle spec sb.argCount (some initRes)
@@ -279,18 +286,18 @@ end UniversalPackagers
 section CertSynthesizer
 
 /-- Collect strict `.Deref` target prefix places (`outermost` last) along `pl`. -/
-private def tebDerefPrefixesOfPlace : MiniRust.LLBC.Place → List MiniRust.LLBC.Place
+private def tebDerefPrefixesOfPlace : MiniRust.LLBC.Reg.Place → List MiniRust.LLBC.Reg.Place
   | { kind := .Projection base .Deref, .. } => tebDerefPrefixesOfPlace base ++ [base]
   | { kind := .Projection base _, .. } => tebDerefPrefixesOfPlace base
   | _ => []
 
 /-- Collect LLBC `Place`s referenced by an `Operand`. -/
-private def tebPlacesOfOperand : Operand → List MiniRust.LLBC.Place
+private def tebPlacesOfOperand : Operand → List MiniRust.LLBC.Reg.Place
   | .Copy pl | .Move pl => [pl]
   | .Const _ => []
 
 /-- Collect LLBC `Place`s referenced by an `Rvalue`. -/
-private def tebPlacesOfRval : Rvalue → List MiniRust.LLBC.Place
+private def tebPlacesOfRval : Rvalue → List MiniRust.LLBC.Reg.Place
   | .Use op _ | .UnaryOp _ op | .Repeat op _ _ | .ShallowInitBox op _ => tebPlacesOfOperand op
   | .BinaryOp _ l r => tebPlacesOfOperand l ++ tebPlacesOfOperand r
   | .Aggregate _ ops => ops.flatMap tebPlacesOfOperand
@@ -298,7 +305,7 @@ private def tebPlacesOfRval : Rvalue → List MiniRust.LLBC.Place
   | _ => []
 
 /-- Target LLBC `Place`s whose active loans may block a `Statement`. -/
-private def tebTargetPlacesOfStmt : Statement → List MiniRust.LLBC.Place
+private def tebTargetPlacesOfStmt : Statement → List MiniRust.LLBC.Reg.Place
   | .Assign dest rv => tebPlacesOfRval rv ++ [dest]
   | .SetDiscriminant dest _ | .Drop dest _ _ _ | .PlaceMention dest => [dest]
   | .Call c dest _ => dest :: c.args.flatMap tebPlacesOfOperand
@@ -322,7 +329,7 @@ def synthPreReorgForHole? (krate : Crate) (opaqueAdts : List TypeDeclId) (aliasF
 
 /-- Clear all loans/dead borrows on `pl` when `pl` evaluates to a `SymHole`. -/
 def synthPreReorgForPlace? (krate : Crate) (opaqueAdts : List TypeDeclId) (aliasFuel : Nat)
-    (Ω : SymState) (pl : MiniRust.LLBC.Place) : Option (SymState × List ReorgStep) :=
+    (Ω : SymState) (pl : MiniRust.LLBC.Reg.Place) : Option (SymState × List ReorgStep) :=
   match dagPrep_evalPlaceExpr? krate opaqueAdts aliasFuel Ω pl with
   | none => none
   | some (sp, Ω₁) =>
@@ -394,7 +401,7 @@ private def tebAlignArmJoinRels? :
   | some _ :: _, [] => none
 
 private def tebJoinSwitchArms? (krate : Crate) (opaqueAdts : List TypeDeclId) (aliasFuel : Nat)
-    (armEnds? : List (Option SymState)) :
+    (fd : FunDecl) (armEnds? : List (Option SymState)) :
     Option (Option SymState × List (List StateRelStep)) :=
   let falling := armEnds?.filterMap id
   match falling with
@@ -404,11 +411,11 @@ private def tebJoinSwitchArms? (krate : Crate) (opaqueAdts : List TypeDeclId) (a
       some (some Ω_j, armEnds?.map (fun _ => []))
     else none
   | _ :: _ :: _ =>
-    match joinBranchList? krate opaqueAdts falling 64 with
+    match joinBranchList? krate opaqueAdts falling 64 (fdLocalSymTyHint? krate aliasFuel fd) with
     | none => none
     | some res =>
       if !res.joined.checkBoxDerefPtrsAlive 16 then none
-      else if !checkJoinBranchesWithEnv? krate opaqueAdts aliasFuel (falling.zip res.traces) res.joined then none
+      else if !checkJoinBranchesWithEnv? krate opaqueAdts aliasFuel fd (falling.zip res.traces) res.joined then none
       else (tebAlignArmJoinRels? armEnds? res.traces).map (some res.joined, ·)
 
 /-- Block-level certificate synthesizer callback signature (reused by `M76` for loops). -/
@@ -497,12 +504,12 @@ def synthNonLoopStmtCert? (krate : Crate) (opaqueAdts : List TypeDeclId) (aliasF
           | some (.live v_ret) => if v_ret.isOwnedReturned then some (true, Ω₀) else none
           | _ => none
         | some initRes =>
-          match prepFinalSymDag? krate opaqueAdts initRes Ω₀ 16 with
+          match prepFinalSymDag? krate opaqueAdts initRes Ω₀ 16 (fdLocalSymTyHint? krate aliasFuel fd) with
           | some prepRes =>
             if (match prepRes.midState.getLocal? 0 with | some (.live v_ret) => v_ret.isOwnedReturned | _ => false) &&
                (match checkReorgTraceWithEnv? krate opaqueAdts aliasFuel Ω₀ prepRes.reorgTrace with
                 | some m => m.beq prepRes.midState | none => false) &&
-               (match checkStateRelTraceWithEnv? krate opaqueAdts aliasFuel prepRes.midState prepRes.stateRelTrace with
+               (match checkStateRelTraceWithEnv? krate opaqueAdts aliasFuel fd prepRes.midState prepRes.stateRelTrace with
                 | some e => e.beq prepRes.endState | none => false) then
               some (false, Ω₀)
             else none
@@ -517,7 +524,7 @@ def synthNonLoopStmtCert? (krate : Crate) (opaqueAdts : List TypeDeclId) (aliasF
       if Ω.beq Ω_b then some (.plain [] [] [], none, rest, none)
       else match solveStateRel? krate opaqueAdts Ω Ω_b 64 with
         | some preRel =>
-          match checkStateRelTraceWithEnv? krate opaqueAdts aliasFuel Ω preRel with
+          match checkStateRelTraceWithEnv? krate opaqueAdts aliasFuel fd Ω preRel with
           | some Ω₀ => if Ω₀.beq Ω_b then some (.plain [] preRel [], none, rest, none) else none
           | none => none
         | none => none
@@ -528,7 +535,7 @@ def synthNonLoopStmtCert? (krate : Crate) (opaqueAdts : List TypeDeclId) (aliasF
       if Ω.beq Ω_c then some (.plain [] [] [], none, rest, none)
       else match solveStateRel? krate opaqueAdts Ω Ω_c 64 with
         | some preRel =>
-          match checkStateRelTraceWithEnv? krate opaqueAdts aliasFuel Ω preRel with
+          match checkStateRelTraceWithEnv? krate opaqueAdts aliasFuel fd Ω preRel with
           | some Ω₀ => if Ω₀.beq Ω_c then some (.plain [] preRel [], none, rest, none) else none
           | none => none
         | none => none
@@ -581,7 +588,7 @@ def synthNonLoopStmtCert? (krate : Crate) (opaqueAdts : List TypeDeclId) (aliasF
           | some blkT, some blkF =>
             match synthBlock Ω₁ blkT.statements, synthBlock Ω₁ blkF.statements with
             | some (tCerts, tEnd?, rT?), some (fCerts, fEnd?, rF?) =>
-              match tebJoinSwitchArms? krate opaqueAdts aliasFuel [tEnd?, fEnd?] with
+              match tebJoinSwitchArms? krate opaqueAdts aliasFuel fd [tEnd?, fEnd?] with
               | some (join?, [tRel, fRel]) =>
                 let monoOk := match join? with
                   | some Ω_j => Ω_j.checkBoxDerefPtrsAlive 16 && tebStaticLoansMonoB Ω₀ Ω_j
@@ -600,7 +607,7 @@ def synthNonLoopStmtCert? (krate : Crate) (opaqueAdts : List TypeDeclId) (aliasF
           | some blkD =>
             match synthIntArmsAux? krate synthBlock branches Ω₁ data.branches, synthBlock Ω₁ blkD.statements with
             | some (armCerts, armEnds?, rA?), some (defCerts, defEnd?, rD?) =>
-              match tebJoinSwitchArms? krate opaqueAdts aliasFuel (armEnds? ++ [defEnd?]) with
+              match tebJoinSwitchArms? krate opaqueAdts aliasFuel fd (armEnds? ++ [defEnd?]) with
               | some (join?, rels) =>
                 let armRels := rels.take armEnds?.length
                 let defRel := (rels.drop armEnds?.length).headD []
@@ -632,7 +639,7 @@ def synthNonLoopStmtCert? (krate : Crate) (opaqueAdts : List TypeDeclId) (aliasF
                 | some enumBranches =>
                   match synthEnumArmsAux? krate synthBlock data.branches data.fallback branches enumBranches with
                   | some (armCerts, armEnds?, rE?) =>
-                    match tebJoinSwitchArms? krate opaqueAdts aliasFuel armEnds? with
+                    match tebJoinSwitchArms? krate opaqueAdts aliasFuel fd armEnds? with
                     | some (join?, armRels) =>
                       let monoOk := match join? with
                         | some Ω_j => Ω_j.checkBoxDerefPtrsAlive 16 && tebStaticLoansMonoB Ω₀ Ω_j
@@ -759,8 +766,8 @@ end CertSynthesizer
 
 section ElabCanaries
 
-private abbrev u64LLBC : MiniRust.LLBC.Ty := .Scalar (.Integer (.Unsigned .U64))
-private abbrev u32LLBC : MiniRust.LLBC.Ty := .Scalar (.Integer (.Unsigned .U32))
+private abbrev u64LLBC : MiniRust.LLBC.Reg.Ty := .Scalar (.Integer (.Unsigned .U64))
+private abbrev u32LLBC : MiniRust.LLBC.Reg.Ty := .Scalar (.Integer (.Unsigned .U32))
 private abbrev u64Sym : SymTy := .scalar (.Integer (.Unsigned .U64))
 private abbrev u32Sym : SymTy := .scalar (.Integer (.Unsigned .U32))
 private abbrev r0 : RegionVar := .free 0
@@ -793,7 +800,7 @@ private example :
 
 /-- Canary 2 (`&'0 mut u64` callee call): `fn caller(x: &mut u64) -> u64` calls
     `fn take_mut(r: &'0 mut u64) -> u64`, exercising `.Call` + `&mut` reborrow & back-closure. -/
-private def canMutRefLLBC : MiniRust.LLBC.Ty := .Ref u64LLBC .Mut (.Var { depth := 0, id := 0 })
+private def canMutRefLLBC : MiniRust.LLBC.Reg.Ty := .Ref u64LLBC .Mut (.Var { depth := 0, id := 0 })
 
 private def canCalleeInfo : InferredSigSlots :=
   inferSigSlots
@@ -886,7 +893,7 @@ private example :
                let trRel : List StateRelStep :=
                  [ .borToAbs (.localHole 1 .hole) 1 [] (.ref r0 u64Sym .Mut)
                  , .mergeAbs 0 1 0 ]
-               match checkStateRelTraceWithEnv? canEmptyCrate [] 64 Ω₃ trRel with
+               match checkStateRelTraceWithEnv? canEmptyCrate [] 64 canMutCallerFd Ω₃ trRel with
                | some Ω_end => (checkFinalSymDag? canEmptyCrate ir Ω_end []).isSome
                | none => false
              | none => false
@@ -913,7 +920,7 @@ private def canOptCrate : Crate :=
   { crateName := "m75_opt_canary", targets := [], typeDecls := #[some canOptTypeDecl],
     funDecls := #[], globalDecls := #[], traitDecls := #[], traitImpls := #[] }
 
-private def canOptRefU32LLBC : MiniRust.LLBC.Ty :=
+private def canOptRefU32LLBC : MiniRust.LLBC.Reg.Ty :=
   .Adt
     { id := 0
       generics :=
@@ -923,11 +930,11 @@ private def canOptRefU32LLBC : MiniRust.LLBC.Ty :=
           traitRefs := [] }
       builtin := none }
 
-private def canOptSomeFieldPlace : MiniRust.LLBC.Place :=
+private def canOptSomeFieldPlace : MiniRust.LLBC.Reg.Place :=
   { kind := .Projection { kind := .Local 1, ty := canOptRefU32LLBC } (.Field (some 1) 0)
     ty := .Ref u32LLBC .Mut (.Var { depth := 0, id := 0 }) }
 
-private def canOptSomeDerefPlace : MiniRust.LLBC.Place :=
+private def canOptSomeDerefPlace : MiniRust.LLBC.Reg.Place :=
   { kind := .Projection canOptSomeFieldPlace .Deref
     ty := u32LLBC }
 

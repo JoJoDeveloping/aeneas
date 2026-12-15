@@ -15,11 +15,12 @@
       `ownPlace_loanMut_iff`, `ownPlace_bot_iff`, `HiEnvPolyCoherent` + `ownPlace_to_hiSem` /
       `ownNoAddr_to_hiSem` / `shrPlace_to_hiSem`, and recursive cross-`TyApp` congruence
       `ownPlace_congr_of_eqUpToRegions` / `ownNoAddr_congr_of_eqUpToRegions`.
-  - **Section 3 (`[P1-2]`)**: `SymCtxTraversesSized`, `OwnValAtPlaceOrNoAddr`, persistent
-      place-derivation trace predicates `SymCtxPlaceTrace` and `SymCtxOptPlaceTrace`,
-      `SymCtxPlaceTrace_inbounds` / `SymCtxOptPlaceTrace_inbounds` (`LoanPlaceBounds` +
-      sub-place / `Box` bounds derivation), and shared `NonPackedTy` / `OwnValLoanFrac`
-      focusing helpers.
+  - **Section 3 (`[P1-2]` & `[P1-OPH-1]`)**: `SymCtxTraversesSized`, `OwnValAtPlaceOrNoAddr`,
+      persistent place-derivation trace predicates `SymCtxPlaceTrace` and `SymCtxOptPlaceTrace`,
+      non-vacuous finite-domain `HeapAllocPlaceBounds T heapTracked` (`empty`, `lookup`, `insert`) +
+      `LLBCVal.boxAllocsTracked`, `basicMemInterp_alloc_info_inBounds`,
+      `SymCtxPlaceTrace_inbounds` / `SymCtxOptPlaceTrace_inbounds` (plus `_noBox`, `_pureProj`,
+      and `_of_memInterp` specializations), and shared `NonPackedTy` / `OwnValLoanFrac` helpers.
   - **Section 4 (`[P3]`)**: Silent kernel sanity canaries (`0` banned tokens).
 -/
 import Proofs.Aeneas.IrisWP.OwnStateDagCore
@@ -32,11 +33,78 @@ set_option relaxedAutoImplicit false
 
 local stepindex Nat
 
+namespace LLBC.LLBCVal
+
+open _root_.MiniRust
+
+mutual
+/-- Every `.box p_heap inner_v` syntactically reachable in `v : LLBCVal` has its heap
+    provenance `bid` registered in `heapTracked : AllocId → Bool`. -/
+def boxAllocsTracked (heapTracked : AllocId → Bool) : LLBCVal → Bool
+  | .box p_heap inner_v =>
+    (match p_heap.ptr.thin_pointer.provenance with
+     | some (bid, ()) => heapTracked bid
+     | none => false) && boxAllocsTracked heapTracked inner_v
+  | .tuple vs | .variant _ vs | .array vs | .slice vs =>
+    boxAllocsTrackedList heapTracked vs
+  | .borrowMut _ v_in | .loanShr _ v_in =>
+    boxAllocsTracked heapTracked v_in
+  | _ => true
+
+def boxAllocsTrackedList (heapTracked : AllocId → Bool) : List LLBCVal → Bool
+  | [] => true
+  | v :: vs => boxAllocsTracked heapTracked v && boxAllocsTrackedList heapTracked vs
+end
+
+mutual
+theorem boxAllocsTracked_mono {h₁ h₂ : AllocId → Bool}
+    (himp : ∀ bid, h₁ bid = true → h₂ bid = true) :
+    ∀ v : LLBCVal, v.boxAllocsTracked h₁ = true → v.boxAllocsTracked h₂ = true
+  | .box p_heap inner_v, h => by
+    simp only [boxAllocsTracked, Bool.and_eq_true] at h ⊢
+    refine ⟨?_, boxAllocsTracked_mono himp inner_v h.2⟩
+    rcases h with ⟨h1, _⟩
+    cases hprov : p_heap.ptr.thin_pointer.provenance with
+    | none => simp [hprov] at h1
+    | some pr =>
+      rcases pr with ⟨bid, ⟨⟩⟩
+      simp only [hprov] at h1
+      exact himp bid h1
+  | .tuple vs, h | .variant _ vs, h | .array vs, h | .slice vs, h => by
+    simp only [boxAllocsTracked] at h ⊢
+    exact boxAllocsTrackedList_mono himp vs h
+  | .borrowMut _ v_in, h | .loanShr _ v_in, h => by
+    simp only [boxAllocsTracked] at h ⊢
+    exact boxAllocsTracked_mono himp v_in h
+  | .bool _, _ | .int _, _ | .char _, _ | .rawByte _, _ | .union _, _
+  | .fnDef, _ | .fnPtr _, _ | .rawPtr _, _ | .bot, _ | .loanMut _, _
+  | .borrowShr _, _ | .borrowRes _, _ | .unsafeCell _ _, _ | .unsafeCellShr _ _, _
+  | .adt _ _, _ | .adtShr _ _, _ | .dynObj _ _, _ => rfl
+
+theorem boxAllocsTrackedList_mono {h₁ h₂ : AllocId → Bool}
+    (himp : ∀ bid, h₁ bid = true → h₂ bid = true) :
+    ∀ vs : List LLBCVal,
+      boxAllocsTrackedList h₁ vs = true →
+      boxAllocsTrackedList h₂ vs = true
+  | [], _ => rfl
+  | v :: vs, h => by
+    simp only [boxAllocsTrackedList, Bool.and_eq_true] at h ⊢
+    exact ⟨boxAllocsTracked_mono himp v h.1, boxAllocsTrackedList_mono himp vs h.2⟩
+end
+
+end LLBC.LLBCVal
+
 namespace Aeneas.IrisWP
 
 open _root_.Iris _root_.Iris.Std _root_.Iris.Algebra _root_.Iris.BI _root_.Iris.ProofMode
 open _root_.IrisITree
-open _root_.Specr _root_.MiniRust _root_.MiniRust.Poly _root_.MiniRust.Iris _root_.MiniRust.LLBC
+open _root_.Specr _root_.MiniRust _root_.MiniRust.Poly _root_.MiniRust.Iris
+open _root_.MiniRust.LLBC (TypeDeclId FunDeclId GlobalDeclId TraitDeclId TraitImplId VariantId
+  FieldId LocalId BbId TypeVarId ConstVarId TraitClauseId AssocTypeId AssocConstId MethodId IntTy
+  UIntTy IntegerTy IntegerValue ScalarTy TargetInfo RefKind BuiltinTy DbVar OverflowMode BinOp
+  BorrowKind BuiltinFunId NullOp DropKind ItemMeta MarkerTraits GlobalReloc RawDiscriminator
+  RawReprOptions RuntimeChecks TypePattern FnPtr)
+open _root_.MiniRust.LLBC.Reg (Crate FunDecl)
 open _root_.LLBC _root_.LLBC.Poly _root_.LLBC.IrisExt _root_.LLBC.Showcases
 open _root_.Aeneas.HiRel _root_.Aeneas.Stdlib _root_.Aeneas.Sym _root_.Aeneas.ITree
 
@@ -202,13 +270,14 @@ theorem RegionShapeEq.trans {τ₁ τ₂ τ₃ : SymTy} (h₁₂ : RegionShapeEq
     (h₂₃ : RegionShapeEq τ₂ τ₃) : RegionShapeEq τ₁ τ₃ := Eq.trans h₁₂ h₂₃
 
 /-- Symbolic types that cannot be traversed past `.hole` by `SymCtxTraversesSized`:
-    true leaves, `.unit` (`.tuple []`), and opaque/cell ADTs with no transparent fields. -/
-def SymTyIsLeafOrOpaque (krate : Crate) : SymTy → Prop
+    true leaves, `.unit` (`.tuple []`), `opaqueAdts`, and cell ADTs with no transparent fields. -/
+def SymTyIsLeafOrOpaque (krate : Crate) (opaqueAdts : List TypeDeclId := []) : SymTy → Prop
   | .scalar _ | .tuple [] | .fnDef _ _ | .typeVar _ | .traitType _ _
   | .rawPtr _ _ | .fnPtr _ _ | .never | .ref _ _ .Shared | .slice _ => True
   | .adt id_s rs ts cs trs =>
-    structFieldSymTys? krate id_s rs ts cs trs = none ∧
-    ∀ vid d, enumVariantFieldSymTys? krate id_s vid d rs ts cs trs = none
+    id_s ∈ opaqueAdts ∨
+    (structFieldSymTys? krate id_s rs ts cs trs = none ∧
+     ∀ vid d, enumVariantFieldSymTys? krate id_s vid d rs ts cs trs = none)
   | _ => False
 
 /-- `SymTy` ↔ `TyApp` structural & semantic compatibility over `env : HiTypeEnv T GF Eff pc`:
@@ -217,7 +286,8 @@ def SymTyIsLeafOrOpaque (krate : Crate) : SymTy → Prop
       `.box` / `adt.isBox`) with `NonPackedTy` and sized child layout bounds.
     - Binds `HiTyRel`-resolved types via `.hiResolved` (up to `eqUpToRegions`) and binds
       non-`HiTyRel` leaves explicitly via `.refShr`, `.rawPtr`, `.fnPtr`, `.never`, `.slice`,
-      and `.unsafeCell` so `t : TyApp` is always well-resolved. -/
+      and `.unsafeCell` so `t : TyApp` is always well-resolved and carries
+      `TyApp.TraitRefsWf` + `TyAppNoCycleStubs`. -/
 inductive SymTyAppCompat (env : HiTypeEnv T GF Eff pc) : SymTy → TyApp → Prop where
   | typeVar {τ : SymTy} {id vid : Nat} {tyApps : List TyApp} {cArgs : List Int}
       {trArgs : List (TraitArg TyApp)} {a : TyApp} {rty : ResolvedTy} {rTys : List ResolvedTy}
@@ -230,6 +300,8 @@ inductive SymTyAppCompat (env : HiTypeEnv T GF Eff pc) : SymTy → TyApp → Pro
       TyApp.resolve? T pc env.hκ.toInstCtx a false 64 = .ok rty →
       rty.pointee.layout.isSized = true →
       SymTyAppCompat env τ a →
+      (TyApp.TraitRefsWf T pc.env.prog (.poly id tyApps cArgs trArgs) ∧
+        TyAppNoCycleStubs (.poly id tyApps cArgs trArgs)) →
       SymTyAppCompat env τ (.poly id tyApps cArgs trArgs)
   | adtAlias {τ : SymTy} {id : PolyTyId} {tyApps : List TyApp} {cArgs : List Int}
       {trArgs : List (TraitArg TyApp)} {rty : ResolvedTy} {rTys : List ResolvedTy}
@@ -270,6 +342,8 @@ inductive SymTyAppCompat (env : HiTypeEnv T GF Eff pc) : SymTy → TyApp → Pro
       SymTyAppCompat env τ
         (TyApp.poly inner (mkAdtSubApps pc.bundle adt tArgs tyApps cArgs trArgs) mConsts'
           (buildTraitArgs pc.bundle tyApps cArgs trArgs trArgs' rTraits')) →
+      (TyApp.TraitRefsWf T pc.env.prog (.poly id tyApps cArgs trArgs) ∧
+        TyAppNoCycleStubs (.poly id tyApps cArgs trArgs)) →
       SymTyAppCompat env τ (.poly id tyApps cArgs trArgs)
   | patternPoly {τ : SymTy} {id base : PolyTyId} {pat? : Option PrimPattern}
       {tyApps : List TyApp} {cArgs : List Int} {trArgs : List (TraitArg TyApp)}
@@ -290,6 +364,9 @@ inductive SymTyAppCompat (env : HiTypeEnv T GF Eff pc) : SymTy → TyApp → Pro
         (evalTyAppPreds env.hκ.toInstCtx (.poly id tyApps cArgs trArgs)).shrPlace γt' q p_a u ⊣⊢@{IProp GF}
           (evalTyAppPreds env.hκ.toInstCtx (.poly base tyApps cArgs trArgs)).shrPlace γt' q p_a u) →
       SymTyAppCompat env τ (.poly base tyApps cArgs trArgs) →
+      rty_b.pointee = rty.pointee →
+      (TyApp.TraitRefsWf T pc.env.prog (.poly id tyApps cArgs trArgs) ∧
+        TyAppNoCycleStubs (.poly id tyApps cArgs trArgs)) →
       SymTyAppCompat env τ (.poly id tyApps cArgs trArgs)
   | patternSym {base : SymTy} {pat : TypePattern} {t : TyApp} :
       (∀ e, ovsStripPatternsCore base ≠ .slice e) →
@@ -332,6 +409,9 @@ inductive SymTyAppCompat (env : HiTypeEnv T GF Eff pc) : SymTy → TyApp → Pro
           (mkAdtSubApps pc.bundle adt tArgs tyApps cArgs trArgs) mConsts'
           (buildTraitArgs pc.bundle tyApps cArgs trArgs trArgs' rTraits')))[i]? = some ti →
         SymTyAppCompat env τᵢ ti) →
+      Bool.or (adt.name.startsWith "Tuple") (Bool.or (adt.name == "()") (declId == 0)) = true →
+      (TyApp.TraitRefsWf T pc.env.prog (.poly id tyApps cArgs trArgs) ∧
+        TyAppNoCycleStubs (.poly id tyApps cArgs trArgs)) →
       SymTyAppCompat env (.tuple τs) (.poly id tyApps cArgs trArgs)
   | structAdt {id_s : TypeDeclId} {rs : List RegionVar} {ts : List SymTy}
       {cs : List Int} {trs : List SymTraitRef} {fTys : List SymTy}
@@ -374,6 +454,11 @@ inductive SymTyAppCompat (env : HiTypeEnv T GF Eff pc) : SymTy → TyApp → Pro
           (mkAdtSubApps pc.bundle adt tArgs tyApps cArgs trArgs) mConsts'
           (buildTraitArgs pc.bundle tyApps cArgs trArgs trArgs' rTraits')))[i]? = some ti →
         SymTyAppCompat env τᵢ ti) →
+      id_s ∉ env.opaqueAdts →
+      declId = id_s →
+      mConsts' = cs →
+      (TyApp.TraitRefsWf T pc.env.prog (.poly id tyApps cArgs trArgs) ∧
+        TyAppNoCycleStubs (.poly id tyApps cArgs trArgs)) →
       SymTyAppCompat env (.adt id_s rs ts cs trs) (.poly id tyApps cArgs trArgs)
   | enumAdt {id_s : TypeDeclId} {rs : List RegionVar} {ts : List SymTy}
       {cs : List Int} {trs : List SymTraitRef}
@@ -437,6 +522,11 @@ inductive SymTyAppCompat (env : HiTypeEnv T GF Eff pc) : SymTy → TyApp → Pro
             (mkAdtSubApps pc.bundle adt tArgs tyApps cArgs trArgs) mConsts'
             (buildTraitArgs pc.bundle tyApps cArgs trArgs trArgs' rTraits')))[i]? = some ti →
           SymTyAppCompat env τᵢ ti) →
+      id_s ∉ env.opaqueAdts →
+      declId = id_s →
+      mConsts' = cs →
+      (TyApp.TraitRefsWf T pc.env.prog (.poly id tyApps cArgs trArgs) ∧
+        TyAppNoCycleStubs (.poly id tyApps cArgs trArgs)) →
       SymTyAppCompat env (.adt id_s rs ts cs trs) (.poly id tyApps cArgs trArgs)
   | array {elemTy : SymTy} {len : Nat}
       {id : PolyTyId} {tyApps : List TyApp} {cArgs : List Int} {trArgs : List (TraitArg TyApp)}
@@ -456,6 +546,8 @@ inductive SymTyAppCompat (env : HiTypeEnv T GF Eff pc) : SymTy → TyApp → Pro
       rty_el.ty = mElem →
       len = mCount.toNat →
       SymTyAppCompat env elemTy (.poly elem tyApps cArgs trArgs) →
+      (TyApp.TraitRefsWf T pc.env.prog (.poly id tyApps cArgs trArgs) ∧
+        TyAppNoCycleStubs (.poly id tyApps cArgs trArgs)) →
       SymTyAppCompat env (.array elemTy len) (.poly id tyApps cArgs trArgs)
   | refMut {ρ : RegionVar} {innerTy : SymTy}
       {id : PolyTyId} {tyApps : List TyApp} {cArgs : List Int} {trArgs : List (TraitArg TyApp)}
@@ -467,6 +559,8 @@ inductive SymTyAppCompat (env : HiTypeEnv T GF Eff pc) : SymTy → TyApp → Pro
       getPolyTy? pc.bundle id = .ok (.Ref .Mutable inner) →
       rty.ty.layout? T = some (.Sized sz al) →
       SymTyAppCompat env innerTy (.poly inner tyApps cArgs trArgs) →
+      (TyApp.TraitRefsWf T pc.env.prog (.poly id tyApps cArgs trArgs) ∧
+        TyAppNoCycleStubs (.poly id tyApps cArgs trArgs)) →
       SymTyAppCompat env (.ref ρ innerTy .Mut) (.poly id tyApps cArgs trArgs)
   | box {innerTy : SymTy}
       {id : PolyTyId} {tyApps : List TyApp} {cArgs : List Int} {trArgs : List (TraitArg TyApp)}
@@ -478,6 +572,8 @@ inductive SymTyAppCompat (env : HiTypeEnv T GF Eff pc) : SymTy → TyApp → Pro
       getPolyTy? pc.bundle id = .ok (.Box inner alloc?) →
       rty.ty.layout? T = some (.Sized sz al) →
       SymTyAppCompat env innerTy (.poly inner tyApps cArgs trArgs) →
+      (TyApp.TraitRefsWf T pc.env.prog (.poly id tyApps cArgs trArgs) ∧
+        TyAppNoCycleStubs (.poly id tyApps cArgs trArgs)) →
       SymTyAppCompat env (.box innerTy) (.poly id tyApps cArgs trArgs)
   | adtBox {innerTy : SymTy}
       {id : PolyTyId} {tyApps : List TyApp} {cArgs : List Int} {trArgs : List (TraitArg TyApp)}
@@ -499,9 +595,11 @@ inductive SymTyAppCompat (env : HiTypeEnv T GF Eff pc) : SymTy → TyApp → Pro
       tArgs[0]? = some inner →
       rty.ty.layout? T = some (.Sized sz al) →
       SymTyAppCompat env innerTy (.poly inner tyApps cArgs trArgs) →
+      (TyApp.TraitRefsWf T pc.env.prog (.poly id tyApps cArgs trArgs) ∧
+        TyAppNoCycleStubs (.poly id tyApps cArgs trArgs)) →
       SymTyAppCompat env (.box innerTy) (.poly id tyApps cArgs trArgs)
   | hiResolved {τ₀ τ : SymTy} {t : TyApp} {H : HiTyRel T GF Eff pc} {rty : ResolvedTy} :
-      SymTyIsLeafOrOpaque env.krate τ₀ →
+      SymTyIsLeafOrOpaque env.krate env.opaqueAdts τ₀ →
       RegionShapeEq τ₀ τ →
       env.resolve? τ₀ = some H →
       H.semInterp.resolvedTy.pointee.layout.isSized = true →
@@ -514,6 +612,7 @@ inductive SymTyAppCompat (env : HiTypeEnv T GF Eff pc) : SymTy → TyApp → Pro
         H.semInterp.ownNoAddr γt v) →
       (∀ γt q p v, (evalTyAppPreds env.hκ.toInstCtx t).shrPlace γt q p v ⊣⊢@{IProp GF}
         H.semInterp.shrPlace γt q p v) →
+      (TyApp.TraitRefsWf T pc.env.prog t ∧ TyAppNoCycleStubs t) →
       SymTyAppCompat env τ t
   | refShr {ρ : RegionVar} {innerTy : SymTy}
       {id : PolyTyId} {tyApps : List TyApp} {cArgs : List Int} {trArgs : List (TraitArg TyApp)}
@@ -525,26 +624,34 @@ inductive SymTyAppCompat (env : HiTypeEnv T GF Eff pc) : SymTy → TyApp → Pro
       getPolyTy? pc.bundle id = .ok (.Ref .Immutable inner) →
       rty.ty.layout? T = some (.Sized sz al) →
       SymTyAppCompat env innerTy (.poly inner tyApps cArgs trArgs) →
+      (TyApp.TraitRefsWf T pc.env.prog (.poly id tyApps cArgs trArgs) ∧
+        TyAppNoCycleStubs (.poly id tyApps cArgs trArgs)) →
       SymTyAppCompat env (.ref ρ innerTy .Shared) (.poly id tyApps cArgs trArgs)
   | rawPtr {innerTy : SymTy} {pk : RefKind}
       {id : PolyTyId} {tyApps : List TyApp} {cArgs : List Int} {trArgs : List (TraitArg TyApp)}
       {rty : ResolvedTy} {rTys : List ResolvedTy} {rTrs : List ResolvedTraitRef}
-      {pointee : PolyTyId} {sz : Size} {al : Align} :
+      {mutbl : Mutability} {pointee : PolyTyId} {sz : Size} {al : Align} :
       TyApp.resolve? T pc env.hκ.toInstCtx (.poly id tyApps cArgs trArgs) false 64 = .ok rty →
       TyApp.resolveList? T pc env.hκ.toInstCtx tyApps true 64 = .ok rTys →
       TyApp.resolveTraitArgs? T pc env.hκ.toInstCtx trArgs = .ok rTrs →
-      getPolyTy? pc.bundle id = .ok (.RawPtr pointee) →
+      getPolyTy? pc.bundle id = .ok (.RawPtr mutbl pointee) →
       rty.ty.layout? T = some (.Sized sz al) →
+      rty.ty = .Ptr (.Raw (match ovsStripPatternsCore innerTy with | .slice _ => .ElementCount | _ => .None)) →
+      (TyApp.TraitRefsWf T pc.env.prog (.poly id tyApps cArgs trArgs) ∧
+        TyAppNoCycleStubs (.poly id tyApps cArgs trArgs)) →
       SymTyAppCompat env (.rawPtr innerTy pk) (.poly id tyApps cArgs trArgs)
   | fnPtr {ins : List SymTy} {out : SymTy}
       {id : PolyTyId} {tyApps : List TyApp} {cArgs : List Int} {trArgs : List (TraitArg TyApp)}
       {rty : ResolvedTy} {rTys : List ResolvedTy} {rTrs : List ResolvedTraitRef}
+      {abi : String} {pInputs : List PolyTyId} {pOutput? : Option PolyTyId} {pBoundRegions : Nat}
       {sz : Size} {al : Align} :
       TyApp.resolve? T pc env.hκ.toInstCtx (.poly id tyApps cArgs trArgs) false 64 = .ok rty →
       TyApp.resolveList? T pc env.hκ.toInstCtx tyApps true 64 = .ok rTys →
       TyApp.resolveTraitArgs? T pc env.hκ.toInstCtx trArgs = .ok rTrs →
-      getPolyTy? pc.bundle id = .ok .FnPtr →
+      getPolyTy? pc.bundle id = .ok (.FnPtr abi pInputs pOutput? pBoundRegions) →
       rty.ty.layout? T = some (.Sized sz al) →
+      (TyApp.TraitRefsWf T pc.env.prog (.poly id tyApps cArgs trArgs) ∧
+        TyAppNoCycleStubs (.poly id tyApps cArgs trArgs)) →
       SymTyAppCompat env (.fnPtr ins out) (.poly id tyApps cArgs trArgs)
   | never
       {id : PolyTyId} {tyApps : List TyApp} {cArgs : List Int} {trArgs : List (TraitArg TyApp)}
@@ -555,6 +662,8 @@ inductive SymTyAppCompat (env : HiTypeEnv T GF Eff pc) : SymTy → TyApp → Pro
       TyApp.resolveTraitArgs? T pc env.hκ.toInstCtx trArgs = .ok rTrs →
       getPolyTy? pc.bundle id = .ok .Never →
       rty.ty.layout? T = some (.Sized sz al) →
+      (TyApp.TraitRefsWf T pc.env.prog (.poly id tyApps cArgs trArgs) ∧
+        TyAppNoCycleStubs (.poly id tyApps cArgs trArgs)) →
       SymTyAppCompat env .never (.poly id tyApps cArgs trArgs)
   | slice {elemTy : SymTy}
       {id : PolyTyId} {tyApps : List TyApp} {cArgs : List Int} {trArgs : List (TraitArg TyApp)}
@@ -566,6 +675,8 @@ inductive SymTyAppCompat (env : HiTypeEnv T GF Eff pc) : SymTy → TyApp → Pro
       getPolyTy? pc.bundle id = .ok (.Slice elem) →
       (∀ e, RegionShapeEq e elemTy → isUnsizedTarget env (.slice e) = true) →
       SymTyAppCompat env elemTy (.poly elem tyApps cArgs trArgs) →
+      (TyApp.TraitRefsWf T pc.env.prog (.poly id tyApps cArgs trArgs) ∧
+        TyAppNoCycleStubs (.poly id tyApps cArgs trArgs)) →
       SymTyAppCompat env (.slice elemTy) (.poly id tyApps cArgs trArgs)
   | unsafeCell {id_s : TypeDeclId} {rs : List RegionVar} {ts : List SymTy}
       {cs : List Int} {trs : List SymTraitRef}
@@ -589,6 +700,13 @@ inductive SymTyAppCompat (env : HiTypeEnv T GF Eff pc) : SymTy → TyApp → Pro
       adt.isBox = false →
       (adt.isUnsafeCell || adt.isUnsafePinned) = true →
       rty.ty.layout? T = some (.Sized sz al) →
+      declId = id_s →
+      mConsts' = cs →
+      ts.length = tArgs.length →
+      (∀ (i : Nat) τᵢ pidᵢ, ts[i]? = some τᵢ → tArgs[i]? = some pidᵢ →
+        SymTyAppCompat env τᵢ (.poly pidᵢ tyApps cArgs trArgs)) →
+      (TyApp.TraitRefsWf T pc.env.prog (.poly id tyApps cArgs trArgs) ∧
+        TyAppNoCycleStubs (.poly id tyApps cArgs trArgs)) →
       SymTyAppCompat env (.adt id_s rs ts cs trs) (.poly id tyApps cArgs trArgs)
 
 /-- PolyTyId-indexed compatibility shorthand (`TyApp.ofPoly env.hκ.toInstCtx pty`). -/
@@ -598,7 +716,7 @@ abbrev SymPolyTyCompat (env : HiTypeEnv T GF Eff pc) (τ : SymTy) (pty : PolyTyI
 /-- Direct `.hiResolved` constructor when `env.resolve? τ = some H` holds on leaf/opaque `τ`. -/
 theorem SymTyAppCompat.ofHiResolved {env : HiTypeEnv T GF Eff pc}
     {τ : SymTy} {t : TyApp} {H : HiTyRel T GF Eff pc} {rty : ResolvedTy}
-    (hleaf : SymTyIsLeafOrOpaque env.krate τ)
+    (hleaf : SymTyIsLeafOrOpaque env.krate env.opaqueAdts τ)
     (hres_hi : env.resolve? τ = some H)
     (hsz_hi : H.semInterp.resolvedTy.pointee.layout.isSized = true)
     (hres_t : TyApp.resolve? T pc env.hκ.toInstCtx t false 64 = .ok rty)
@@ -609,9 +727,10 @@ theorem SymTyAppCompat.ofHiResolved {env : HiTypeEnv T GF Eff pc}
     (hna : ∀ γt v, (evalTyAppPreds env.hκ.toInstCtx t).ownNoAddr γt v ⊣⊢@{IProp GF}
       H.semInterp.ownNoAddr γt v)
     (hshr : ∀ γt q p v, (evalTyAppPreds env.hκ.toInstCtx t).shrPlace γt q p v ⊣⊢@{IProp GF}
-      H.semInterp.shrPlace γt q p v) :
+      H.semInterp.shrPlace γt q p v)
+    (hwf : TyApp.TraitRefsWf T pc.env.prog t ∧ TyAppNoCycleStubs t) :
     SymTyAppCompat env τ t :=
-  .hiResolved hleaf (RegionShapeEq.refl τ) hres_hi hsz_hi hres_t hty hpt hown hna hshr
+  .hiResolved hleaf (RegionShapeEq.refl τ) hres_hi hsz_hi hres_t hty hpt hown hna hshr hwf
 
 /-! ### 2.1 `RegionShapeEq`, `EqUpToRegions`, & `eqUpToRegions` Closure of `SymTyAppCompat` -/
 
@@ -815,6 +934,31 @@ private theorem oph_ovsStripPatternsCore_not_slice_of_shape :
       cases heq
     | _ => intro _ h; simp [ovsStripPatternsCore] at h
 
+private theorem oph_rawPtr_meta_of_shape :
+    ∀ {τ₁ τ₂ : SymTy},
+      RegionShapeEq τ₁ τ₂ →
+      (match ovsStripPatternsCore τ₁ with | .slice _ => _root_.MiniRust.PointerMetaKind.ElementCount | _ => .None) =
+        (match ovsStripPatternsCore τ₂ with | .slice _ => .ElementCount | _ => .None)
+  | .pattern b₁ _, τ₂, heq => by
+    cases τ₂ with
+    | pattern b₂ _ =>
+      unfold RegionShapeEq at heq; rw [ophShapeErase.eq_def, ophShapeErase.eq_def] at heq
+      injection heq with hb _
+      simpa [ovsStripPatternsCore] using oph_rawPtr_meta_of_shape hb
+    | _ => unfold RegionShapeEq at heq; rw [ophShapeErase.eq_def] at heq; rw [ophShapeErase.eq_def] at heq; cases heq
+  | .slice _, τ₂, heq => by
+    cases τ₂ with
+    | slice _ => rfl
+    | _ => unfold RegionShapeEq at heq; rw [ophShapeErase.eq_def] at heq; rw [ophShapeErase.eq_def] at heq; cases heq
+  | .scalar _, τ₂, heq | .tuple _, τ₂, heq | .array _ _, τ₂, heq
+  | .adt _ _ _ _ _, τ₂, heq | .box _, τ₂, heq | .ref _ _ _, τ₂, heq
+  | .rawPtr _ _, τ₂, heq | .fnDef _ _, τ₂, heq | .fnPtr _ _, τ₂, heq
+  | .typeVar _, τ₂, heq | .traitType _ _, τ₂, heq | .never, τ₂, heq => by
+    cases τ₂ with
+    | pattern _ _ | slice _ =>
+      unfold RegionShapeEq at heq; rw [ophShapeErase.eq_def] at heq; rw [ophShapeErase.eq_def] at heq; cases heq
+    | _ => rfl
+
 private theorem oph_structFieldSymTys?_shape (krate : Crate) (id : TypeDeclId)
     (rs₁ rs₂ : List RegionVar) (ts₁ ts₂ : List SymTy) (cs : List Int)
     (trs₁ trs₂ : List SymTraitRef)
@@ -827,15 +971,19 @@ private theorem oph_structFieldSymTys?_shape (krate : Crate) (id : TypeDeclId)
   | none => rfl
   | some td =>
     dsimp only
-    cases hk : td.kind with
-    | Struct fields =>
-      dsimp only
-      cases hraw : SymTy.ofLLBCTyList? krate 16 (fields.map fun f => substLLBCConstsSym cs f.ty) 0 with
-      | none => rfl
-      | some rawTys =>
-        simp only [Option.map_some, List.map_map, Function.comp_def]
-        exact congrArg some (List.map_congr_left fun raw _ => oph_substGenerics_shape hts htrs raw)
-    | _ => rfl
+    cases td.isUnsafeCell || td.isUnsafePinned with
+    | true => simp only [↓reduceIte]
+    | false =>
+      simp only [Bool.false_eq_true, ↓reduceIte]
+      cases hk : td.kind with
+      | Struct fields =>
+        dsimp only
+        cases hraw : SymTy.ofLLBCTyList? krate 16 (fields.map fun f => substLLBCConstsSym cs f.ty) 0 with
+        | none => rfl
+        | some rawTys =>
+          simp only [Option.map_some, List.map_map, Function.comp_def]
+          exact congrArg some (List.map_congr_left fun raw _ => oph_substGenerics_shape hts htrs raw)
+      | _ => rfl
 
 private theorem oph_enumVariantFieldSymTys?_shape (krate : Crate) (id : TypeDeclId)
     (vid : VariantId) (disc : Int)
@@ -850,22 +998,26 @@ private theorem oph_enumVariantFieldSymTys?_shape (krate : Crate) (id : TypeDecl
   | none => rfl
   | some td =>
     dsimp only
-    cases hk : td.kind with
-    | Enum variants =>
-      dsimp only
-      cases hv : variants[vid]? with
-      | none => rfl
-      | some vd =>
+    cases td.isUnsafeCell || td.isUnsafePinned with
+    | true => simp only [↓reduceIte]
+    | false =>
+      simp only [Bool.false_eq_true, ↓reduceIte]
+      cases hk : td.kind with
+      | Enum variants =>
         dsimp only
-        split
-        · cases hraw : SymTy.ofLLBCTyList? krate 16
-              (vd.fields.map fun f => substLLBCConstsSym cs f.ty) 0 with
-          | none => rfl
-          | some rawTys =>
-            simp only [Option.map_some, List.map_map, Function.comp_def]
-            exact congrArg some (List.map_congr_left fun raw _ => oph_substGenerics_shape hts htrs raw)
-        · rfl
-    | _ => rfl
+        cases hv : variants[vid]? with
+        | none => rfl
+        | some vd =>
+          dsimp only
+          split
+          · cases hraw : SymTy.ofLLBCTyList? krate 16
+                (vd.fields.map fun f => substLLBCConstsSym cs f.ty) 0 with
+            | none => rfl
+            | some rawTys =>
+              simp only [Option.map_some, List.map_map, Function.comp_def]
+              exact congrArg some (List.map_congr_left fun raw _ => oph_substGenerics_shape hts htrs raw)
+          · rfl
+      | _ => rfl
 
 private theorem oph_adt_shape_parts {i1 i2 : TypeDeclId} {r1 r2 : List RegionVar}
     {ts1 ts2 : List SymTy} {cs1 cs2 : List Int} {trs1 trs2 : List SymTraitRef}
@@ -889,12 +1041,12 @@ theorem SymTyAppCompat.of_regionShapeEq {env : HiTypeEnv T GF Eff pc}
     (hcomp : SymTyAppCompat env τ₁ t) (heq : RegionShapeEq τ₁ τ₂) :
     SymTyAppCompat env τ₂ t := by
   induction hcomp generalizing τ₂ with
-  | typeVar hres hrl htrs hgp harg hres_a hsz _ ih =>
-    exact .typeVar hres hrl htrs hgp harg hres_a hsz (ih heq)
-  | adtAlias hres hrl htrs hgp hadt hkind hct hres_mid hfOwn hfNA hfShr _ ih =>
-    exact .adtAlias hres hrl htrs hgp hadt hkind hct hres_mid hfOwn hfNA hfShr (ih heq)
-  | patternPoly hres hrl htrs hgp hres_b hty hfOwn hfNA hfShr _ ih =>
-    exact .patternPoly hres hrl htrs hgp hres_b hty hfOwn hfNA hfShr (ih heq)
+  | typeVar hres hrl htrs hgp harg hres_a hsz _ hwf ih =>
+    exact .typeVar hres hrl htrs hgp harg hres_a hsz (ih heq) hwf
+  | adtAlias hres hrl htrs hgp hadt hkind hct hres_mid hfOwn hfNA hfShr _ hwf ih =>
+    exact .adtAlias hres hrl htrs hgp hadt hkind hct hres_mid hfOwn hfNA hfShr (ih heq) hwf
+  | patternPoly hres hrl htrs hgp hres_b hty hfOwn hfNA hfShr _ hpt hwf ih =>
+    exact .patternPoly hres hrl htrs hgp hres_b hty hfOwn hfNA hfShr (ih heq) hpt hwf
   | patternSym hnsl _ ih =>
     cases τ₂ with
     | pattern b₂ p₂ =>
@@ -903,7 +1055,7 @@ theorem SymTyAppCompat.of_regionShapeEq {env : HiTypeEnv T GF Eff pc}
       exact .patternSym (oph_ovsStripPatternsCore_not_slice_of_shape hb hnsl) (ih hb)
     | _ => unfold RegionShapeEq at heq; rw [ophShapeErase.eq_def] at heq; rw [ophShapeErase.eq_def] at heq; cases heq
   | @structTuple τs₁ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _
-      hres hrl htrs hgp hadt hkind hct hnone hnb hnu htup hnp hlen1 hlen2 hlay _ ih =>
+      hres hrl htrs hgp hadt hkind hct hnone hnb hnu htup hnp hlen1 hlen2 hlay _ htupName hwf ih =>
     cases τ₂ with
     | tuple τs₂ =>
       unfold RegionShapeEq at heq; rw [ophShapeErase.eq_def, ophShapeErase.eq_def] at heq
@@ -914,6 +1066,7 @@ theorem SymTyAppCompat.of_regionShapeEq {env : HiTypeEnv T GF Eff pc}
       have hlen_eq : τs₁.length = τs₂.length := oph_map_eq_length hts
       refine .structTuple hres hrl htrs hgp hadt hkind hct hnone hnb hnu htup hnp
         (hlen_eq.symm.trans hlen1) (hlen_eq.symm.trans hlen2) hlay (fun i τ₂i ti hτ₂i hti => ?_)
+        htupName hwf
       have hg := oph_map_eq_getElem? hts i; rw [hτ₂i] at hg
       cases hτ₁i : τs₁[i]? with
       | none => simp [hτ₁i] at hg
@@ -922,7 +1075,8 @@ theorem SymTyAppCompat.of_regionShapeEq {env : HiTypeEnv T GF Eff pc}
         exact ih i τ₁i ti hτ₁i hti hg
     | _ => unfold RegionShapeEq at heq; rw [ophShapeErase.eq_def] at heq; rw [ophShapeErase.eq_def] at heq; cases heq
   | @structAdt id_s rs₁ ts₁ cs₁ trs₁ fTys₁ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _
-      hstruct₁ hres hrl htrs hgp hadt hkind hct hnone hnb hnu htup hnp hlen1 hlen2 hno_enum₁ hlay _ ih =>
+      hstruct₁ hres hrl htrs hgp hadt hkind hct hnone hnb hnu htup hnp hlen1 hlen2 hno_enum₁ hlay _
+      hnotOp hdecl hmc hwf ih =>
     cases τ₂ with
     | adt id₂ rs₂ ts₂ cs₂ trs₂ =>
       obtain ⟨rfl, rfl, hts, htr_eq⟩ := oph_adt_shape_parts heq
@@ -940,7 +1094,7 @@ theorem SymTyAppCompat.of_regionShapeEq {env : HiTypeEnv T GF Eff pc}
           cases he₂ : enumVariantFieldSymTys? env.krate id_s vid d rs₂ ts₂ cs₁ trs₂ <;> simp_all
         refine .structAdt hstruct₂ hres hrl htrs hgp hadt hkind hct hnone hnb hnu htup hnp
           (hlen_eq.symm.trans hlen1) (hlen_eq.symm.trans hlen2) hno_enum₂ hlay
-          (fun i τ₂i ti hτ₂i hti => ?_)
+          (fun i τ₂i ti hτ₂i hti => ?_) hnotOp hdecl hmc hwf
         have hg := oph_map_eq_getElem? hsf_eq i; rw [hτ₂i] at hg
         cases hτ₁i : fTys₁[i]? with
         | none => simp [hτ₁i] at hg
@@ -949,7 +1103,8 @@ theorem SymTyAppCompat.of_regionShapeEq {env : HiTypeEnv T GF Eff pc}
           exact ih i τ₁i ti hτ₁i hti hg
     | _ => unfold RegionShapeEq at heq; rw [ophShapeErase.eq_def] at heq; rw [ophShapeErase.eq_def] at heq; cases heq
   | @enumAdt id_s rs₁ ts₁ cs₁ trs₁ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _
-      hres hrl htrs hgp hadt hkind hct hnone hnb hnu henum hnp hno_struct₁ hvshape₁ hvlay₁ _ ih =>
+      hres hrl htrs hgp hadt hkind hct hnone hnb hnu henum hnp hno_struct₁ hvshape₁ hvlay₁ _
+      hnotOp hdecl hmc hwf ih =>
     cases τ₂ with
     | adt id₂ rs₂ ts₂ cs₂ trs₂ =>
       obtain ⟨rfl, rfl, hts, htr_eq⟩ := oph_adt_shape_parts heq
@@ -974,6 +1129,7 @@ theorem SymTyAppCompat.of_regionShapeEq {env : HiTypeEnv T GF Eff pc}
         (fun vid d vTys₂ he₂ => ?_)
         (fun vid d vTys₂ vName vFields var vSized vHead he₂ hvf hvm hvty => ?_)
         (fun vid d vTys₂ vName vFields var vSized vHead he₂ hvf hvm hvty i τ₂i ti hτ₂i hti => ?_)
+        hnotOp hdecl hmc hwf
       · obtain ⟨vTys₁, he₁, hmap_eq⟩ := hv_back vid d vTys₂ he₂
         have hlen_eq : vTys₁.length = vTys₂.length := oph_map_eq_length hmap_eq
         obtain ⟨vName, vFields, var, vSized, vHead, h1, h2, h3, h4, h5⟩ := hvshape₁ vid d vTys₁ he₁
@@ -989,80 +1145,88 @@ theorem SymTyAppCompat.of_regionShapeEq {env : HiTypeEnv T GF Eff pc}
           simp only [hτ₁i, Option.map_some, Option.some.injEq] at hg
           exact ih vid d vTys₁ vName vFields var vSized vHead he₁ hvf hvm hvty i τ₁i ti hτ₁i hti hg
     | _ => unfold RegionShapeEq at heq; rw [ophShapeErase.eq_def] at heq; rw [ophShapeErase.eq_def] at heq; cases heq
-  | array hres hrl htrs hgp harr hlay_a hlay_e hal hfit hres_el hty_el hlen _ ih =>
+  | array hres hrl htrs hgp harr hlay_a hlay_e hal hfit hres_el hty_el hlen _ hwf ih =>
     cases τ₂ with
     | array e₂ l₂ =>
       unfold RegionShapeEq at heq; rw [ophShapeErase.eq_def, ophShapeErase.eq_def] at heq
       injection heq with he hl; subst hl
-      exact .array hres hrl htrs hgp harr hlay_a hlay_e hal hfit hres_el hty_el hlen (ih he)
+      exact .array hres hrl htrs hgp harr hlay_a hlay_e hal hfit hres_el hty_el hlen (ih he) hwf
     | _ => unfold RegionShapeEq at heq; rw [ophShapeErase.eq_def] at heq; rw [ophShapeErase.eq_def] at heq; cases heq
-  | refMut hres hrl htrs hgp hlay _ ih =>
+  | refMut hres hrl htrs hgp hlay _ hwf ih =>
     cases τ₂ with
-    | ref ρ₂ e₂ rk₂ =>
+    | ref ρ₂ i₂ rk₂ =>
       unfold RegionShapeEq at heq; rw [ophShapeErase.eq_def, ophShapeErase.eq_def] at heq
-      injection heq with _ he hrk; subst hrk
-      exact .refMut hres hrl htrs hgp hlay (ih he)
+      injection heq with _ hi hrk; subst hrk
+      exact .refMut hres hrl htrs hgp hlay (ih hi) hwf
     | _ => unfold RegionShapeEq at heq; rw [ophShapeErase.eq_def] at heq; rw [ophShapeErase.eq_def] at heq; cases heq
-  | box hres hrl htrs hgp hlay _ ih =>
+  | box hres hrl htrs hgp hlay _ hwf ih =>
     cases τ₂ with
-    | box e₂ =>
+    | box i₂ =>
       unfold RegionShapeEq at heq; rw [ophShapeErase.eq_def, ophShapeErase.eq_def] at heq
-      injection heq with he
-      exact .box hres hrl htrs hgp hlay (ih he)
+      injection heq with hi
+      exact .box hres hrl htrs hgp hlay (ih hi) hwf
     | _ => unfold RegionShapeEq at heq; rw [ophShapeErase.eq_def] at heq; rw [ophShapeErase.eq_def] at heq; cases heq
-  | adtBox hres hrl htrs hgp hadt hna hct hnone hbox ht0 hlay _ ih =>
+  | adtBox hres hrl htrs hgp hadt hna hct hnone hbox ht0 hlay _ hwf ih =>
     cases τ₂ with
-    | box e₂ =>
+    | box i₂ =>
       unfold RegionShapeEq at heq; rw [ophShapeErase.eq_def, ophShapeErase.eq_def] at heq
-      injection heq with he
-      exact .adtBox hres hrl htrs hgp hadt hna hct hnone hbox ht0 hlay (ih he)
+      injection heq with hi
+      exact .adtBox hres hrl htrs hgp hadt hna hct hnone hbox ht0 hlay (ih hi) hwf
     | _ => unfold RegionShapeEq at heq; rw [ophShapeErase.eq_def] at heq; rw [ophShapeErase.eq_def] at heq; cases heq
-  | hiResolved hleaf₀ heq₀ hres_hi hsz_hi hres_t hty hpt hown hna hshr =>
-    exact .hiResolved hleaf₀ (heq₀.trans heq) hres_hi hsz_hi hres_t hty hpt hown hna hshr
-  | refShr hres hrl htrs hgp hlay _ ih =>
+  | hiResolved hleaf hsh hres_hi hsz_hi hres_t hty hpt hown hna hshr hwf =>
+    exact .hiResolved hleaf (hsh.trans heq) hres_hi hsz_hi hres_t hty hpt hown hna hshr hwf
+  | refShr hres hrl htrs hgp hlay _ hwf ih =>
     cases τ₂ with
-    | ref ρ₂ e₂ rk₂ =>
+    | ref ρ₂ i₂ rk₂ =>
       unfold RegionShapeEq at heq; rw [ophShapeErase.eq_def, ophShapeErase.eq_def] at heq
-      injection heq with _ he hrk; subst hrk
-      exact .refShr hres hrl htrs hgp hlay (ih he)
+      injection heq with _ hi hrk; subst hrk
+      exact .refShr hres hrl htrs hgp hlay (ih hi) hwf
     | _ => unfold RegionShapeEq at heq; rw [ophShapeErase.eq_def] at heq; rw [ophShapeErase.eq_def] at heq; cases heq
-  | rawPtr hres hrl htrs hgp hlay =>
+  | @rawPtr _ _ _ _ _ _ _ _ _ _ _ _ _ hres hrl htrs hgp hlay hty_raw hwf =>
     cases τ₂ with
-    | rawPtr e₂ pk₂ =>
+    | rawPtr e₂ _ =>
       unfold RegionShapeEq at heq; rw [ophShapeErase.eq_def, ophShapeErase.eq_def] at heq
-      injection heq with _ hpk; subst hpk
-      exact .rawPtr hres hrl htrs hgp hlay
+      injection heq with he hrk; subst hrk
+      exact .rawPtr hres hrl htrs hgp hlay (oph_rawPtr_meta_of_shape he ▸ hty_raw) hwf
     | _ => unfold RegionShapeEq at heq; rw [ophShapeErase.eq_def] at heq; rw [ophShapeErase.eq_def] at heq; cases heq
-  | fnPtr hres hrl htrs hgp hlay =>
+  | fnPtr hres hrl htrs hgp hlay hwf =>
     cases τ₂ with
-    | fnPtr _ _ => exact .fnPtr hres hrl htrs hgp hlay
+    | fnPtr _ _ => exact .fnPtr hres hrl htrs hgp hlay hwf
     | _ => unfold RegionShapeEq at heq; rw [ophShapeErase.eq_def] at heq; rw [ophShapeErase.eq_def] at heq; cases heq
-  | never hres hrl htrs hgp hlay =>
+  | never hres hrl htrs hgp hlay hwf =>
     cases τ₂ with
-    | never => exact .never hres hrl htrs hgp hlay
+    | never => exact .never hres hrl htrs hgp hlay hwf
     | _ => unfold RegionShapeEq at heq; rw [ophShapeErase.eq_def] at heq; rw [ophShapeErase.eq_def] at heq; cases heq
-  | slice hres hrl htrs hgp huns _ ih =>
+  | @slice e₁ _ _ _ _ _ _ _ _ hres hrl htrs hgp huns _ hwf ih =>
     cases τ₂ with
     | slice e₂ =>
       unfold RegionShapeEq at heq; rw [ophShapeErase.eq_def, ophShapeErase.eq_def] at heq
       injection heq with he
-      exact .slice hres hrl htrs hgp (fun e he' => huns e (he'.trans he.symm)) (ih he)
+      exact .slice hres hrl htrs hgp (fun e hsh => huns e (hsh.trans he.symm)) (ih he) hwf
     | _ => unfold RegionShapeEq at heq; rw [ophShapeErase.eq_def] at heq; rw [ophShapeErase.eq_def] at heq; cases heq
   | @unsafeCell id_s rs₁ ts₁ cs₁ trs₁ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _
-      hno_struct₁ hno_enum₁ hres hrl htrs hgp hadt hna hct hnone hnb huc hlay =>
+      hno_s₁ hno_e₁ hres hrl htrs hgp hadt hna hct hnone hnb huc hlay hdecl hmc hlen_ts _ hwf ih =>
     cases τ₂ with
     | adt id₂ rs₂ ts₂ cs₂ trs₂ =>
       obtain ⟨rfl, rfl, hts, htr_eq⟩ := oph_adt_shape_parts heq
-      have hno_struct₂ : structFieldSymTys? env.krate id_s rs₂ ts₂ cs₁ trs₂ = none := by
+      have hno_s₂ : structFieldSymTys? env.krate id_s rs₂ ts₂ cs₁ trs₂ = none := by
         have hsf := oph_structFieldSymTys?_shape env.krate id_s rs₁ rs₂ ts₁ ts₂ cs₁ trs₁ trs₂ hts htr_eq
-        rw [hno_struct₁] at hsf
+        rw [hno_s₁] at hsf
         cases hs₂ : structFieldSymTys? env.krate id_s rs₂ ts₂ cs₁ trs₂ <;> simp_all
-      have hno_enum₂ : ∀ vid d, enumVariantFieldSymTys? env.krate id_s vid d rs₂ ts₂ cs₁ trs₂ = none := by
+      have hno_e₂ : ∀ vid d, enumVariantFieldSymTys? env.krate id_s vid d rs₂ ts₂ cs₁ trs₂ = none := by
         intro vid d
         have hev := oph_enumVariantFieldSymTys?_shape env.krate id_s vid d rs₁ rs₂ ts₁ ts₂ cs₁ trs₁ trs₂ hts htr_eq
-        rw [hno_enum₁ vid d] at hev
+        rw [hno_e₁ vid d] at hev
         cases he₂ : enumVariantFieldSymTys? env.krate id_s vid d rs₂ ts₂ cs₁ trs₂ <;> simp_all
-      exact .unsafeCell hno_struct₂ hno_enum₂ hres hrl htrs hgp hadt hna hct hnone hnb huc hlay
+      have hlen_eq : ts₁.length = ts₂.length := oph_map_eq_length hts
+      refine .unsafeCell hno_s₂ hno_e₂ hres hrl htrs hgp hadt hna hct hnone hnb huc hlay
+        hdecl hmc (hlen_eq.symm.trans hlen_ts) (fun i τ₂i pidᵢ hτ₂i hpid => ?_) hwf
+      have hg := oph_map_eq_getElem? hts i; rw [hτ₂i] at hg
+      cases hτ₁i : ts₁[i]? with
+      | none => simp [hτ₁i] at hg
+      | some τ₁i =>
+        simp only [hτ₁i, Option.map_some, Option.some.injEq] at hg
+        exact ih i τ₁i pidᵢ hτ₁i hpid hg
     | _ => unfold RegionShapeEq at heq; rw [ophShapeErase.eq_def] at heq; rw [ophShapeErase.eq_def] at heq; cases heq
 
 mutual
@@ -1173,9 +1337,10 @@ theorem eqUpToRegions_to_regionShapeEq {τ₁ τ₂ : SymTy} (h : EqUpToRegions 
   unfold RegionShapeEq
   rw [← oph_substRegion_shape (fun _ => .erased) τ₁, h, oph_substRegion_shape (fun _ => .erased) τ₂]
 
-theorem SymTyIsLeafOrOpaque.of_regionShapeEq {krate : Crate} {τ₁ τ₂ : SymTy}
-    (h1 : SymTyIsLeafOrOpaque krate τ₁) (heq : RegionShapeEq τ₁ τ₂) :
-    SymTyIsLeafOrOpaque krate τ₂ := by
+theorem SymTyIsLeafOrOpaque.of_regionShapeEq {krate : Crate} {opaqueAdts : List TypeDeclId}
+    {τ₁ τ₂ : SymTy}
+    (h1 : SymTyIsLeafOrOpaque krate opaqueAdts τ₁) (heq : RegionShapeEq τ₁ τ₂) :
+    SymTyIsLeafOrOpaque krate opaqueAdts τ₂ := by
   cases τ₁ with
   | pattern _ _ | array _ _ | box _ => exact False.elim h1
   | tuple ts₁ =>
@@ -1202,11 +1367,13 @@ theorem SymTyIsLeafOrOpaque.of_regionShapeEq {krate : Crate} {τ₁ τ₂ : SymT
     cases τ₂ with
     | adt id₂ rs₂ ts₂ cs₂ trs₂ =>
       obtain ⟨rfl, rfl, hts, htr_eq⟩ := oph_adt_shape_parts heq
-      refine ⟨?_, fun vid d => ?_⟩
-      · have hsf := oph_structFieldSymTys?_shape krate id_s rs₁ rs₂ ts₁ ts₂ cs₁ trs₁ trs₂ hts htr_eq
-        rw [h1.1] at hsf; cases hs₂ : structFieldSymTys? krate id_s rs₂ ts₂ cs₁ trs₂ <;> simp_all
-      · have hev := oph_enumVariantFieldSymTys?_shape krate id_s vid d rs₁ rs₂ ts₁ ts₂ cs₁ trs₁ trs₂ hts htr_eq
-        rw [h1.2 vid d] at hev; cases he₂ : enumVariantFieldSymTys? krate id_s vid d rs₂ ts₂ cs₁ trs₂ <;> simp_all
+      rcases h1 with hop | h1
+      · exact Or.inl hop
+      · refine Or.inr ⟨?_, fun vid d => ?_⟩
+        · have hsf := oph_structFieldSymTys?_shape krate id_s rs₁ rs₂ ts₁ ts₂ cs₁ trs₁ trs₂ hts htr_eq
+          rw [h1.1] at hsf; cases hs₂ : structFieldSymTys? krate id_s rs₂ ts₂ cs₁ trs₂ <;> simp_all
+        · have hev := oph_enumVariantFieldSymTys?_shape krate id_s vid d rs₁ rs₂ ts₁ ts₂ cs₁ trs₁ trs₂ hts htr_eq
+          rw [h1.2 vid d] at hev; cases he₂ : enumVariantFieldSymTys? krate id_s vid d rs₂ ts₂ cs₁ trs₂ <;> simp_all
     | _ => unfold RegionShapeEq at heq; rw [ophShapeErase.eq_def] at heq; rw [ophShapeErase.eq_def] at heq; cases heq
   | scalar _ | fnDef _ _ | typeVar _ | traitType _ _ | rawPtr _ _ | fnPtr _ _ | never | slice _ =>
     cases τ₂ with
@@ -1228,6 +1395,30 @@ theorem SymTyAppCompat.of_eqUpToErasedRegions {env : HiTypeEnv T GF Eff pc}
   hcomp.of_eqUpToRegions ((eqUpToErasedRegions_iff τ₁ τ₂).mp heq)
 
 /-! ### 2.2 `[P1-1]` `resolve?_ok`, `sized_layout`, `ownPlace_loanMut_iff`, & `ownPlace_bot_iff` -/
+
+/-- Every `SymTyAppCompat` witness guarantees `TyApp.TraitRefsWf` and `TyAppNoCycleStubs`. -/
+theorem SymTyAppCompat.traitRefsWf_and_noCycleStubs {env : HiTypeEnv T GF Eff pc}
+    {τ : SymTy} {t : TyApp} (hcomp : SymTyAppCompat env τ t) :
+    TyApp.TraitRefsWf T pc.env.prog t ∧ TyAppNoCycleStubs t := by
+  induction hcomp with
+  | patternSym _ _ ih => exact ih
+  | typeVar _ _ _ _ _ _ _ _ hwf _
+  | adtAlias _ _ _ _ _ _ _ _ _ _ _ _ hwf _
+  | patternPoly _ _ _ _ _ _ _ _ _ _ _ hwf _
+  | structTuple _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ hwf _
+  | structAdt _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ hwf _
+  | enumAdt _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ hwf _
+  | array _ _ _ _ _ _ _ _ _ _ _ _ _ hwf _
+  | refMut _ _ _ _ _ _ hwf _
+  | box _ _ _ _ _ _ hwf _
+  | adtBox _ _ _ _ _ _ _ _ _ _ _ _ hwf _
+  | hiResolved _ _ _ _ _ _ _ _ _ _ hwf
+  | refShr _ _ _ _ _ _ hwf _
+  | rawPtr _ _ _ _ _ _ hwf
+  | fnPtr _ _ _ _ _ hwf
+  | never _ _ _ _ _ hwf
+  | slice _ _ _ _ _ _ hwf _
+  | unsafeCell _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ hwf _ => exact hwf
 
 /-- Every `SymTyAppCompat` witness guarantees `TyApp.resolve? ... t false 64 = .ok rty`. -/
 theorem SymTyAppCompat.resolve?_ok {env : HiTypeEnv T GF Eff pc} {τ : SymTy} {t : TyApp}
@@ -1382,13 +1573,13 @@ private theorem oph_ownPlace_bot_aux {env : HiTypeEnv T GF Eff pc}
       ((evalTyAppPreds env.hκ.toInstCtx t).ownPlace γt p .bot ⊣⊢@{IProp GF}
         live_place_pts_uninit T pc.env p (.own 1) rty.ty) := by
   induction hcomp with
-  | typeVar hres _ _ _ _ hres_a hsz_r _ ih =>
+  | typeVar hres _ _ _ _ hres_a hsz_r _ _ ih =>
     intro hc; obtain ⟨_, sz, al, hr, hl, _⟩ := ih hc; rw [hres_a] at hr; cases hr
     exact ⟨_, sz, al, hres, hl, oph_resolve_bot env.hκ.toInstCtx γt p _ hres hsz_r⟩
-  | adtAlias hres _ _ _ _ _ _ hres_mid _ _ _ _ ih =>
+  | adtAlias hres _ _ _ _ _ _ hres_mid _ _ _ _ _ ih =>
     intro hc; obtain ⟨_, sz, al, hr, hl, _⟩ := ih hc; rw [hres_mid] at hr; cases hr
     exact ⟨_, sz, al, hres, hl, oph_poly_bot env.hκ.toInstCtx γt p hres⟩
-  | patternPoly hres _ _ _ hres_b hty _ _ _ _ ih =>
+  | patternPoly hres _ _ _ hres_b hty _ _ _ _ _ _ ih =>
     intro hc; obtain ⟨_, sz, al, hr, hl, _⟩ := ih hc; rw [hres_b] at hr; cases hr
     exact ⟨_, sz, al, hres, hty ▸ hl, oph_poly_bot env.hκ.toInstCtx γt p hres⟩
   | patternSym hnsl _ ih => exact fun _ => ih (Or.inr hnsl)
@@ -1402,14 +1593,14 @@ private theorem oph_ownPlace_bot_aux {env : HiTypeEnv T GF Eff pc}
   | refMut hres _ _ _ hlay => exact fun _ => ⟨_, _, _, hres, hlay, oph_poly_bot env.hκ.toInstCtx γt p hres⟩
   | box hres _ _ _ hlay => exact fun _ => ⟨_, _, _, hres, hlay, oph_poly_bot env.hκ.toInstCtx γt p hres⟩
   | adtBox hres _ _ _ _ _ _ _ _ _ hlay => exact fun _ => ⟨_, _, _, hres, hlay, oph_poly_bot env.hκ.toInstCtx γt p hres⟩
-  | @hiResolved _ _ _ H rty _ _ _ hsz_hi hres_t hty _ hown _ _ =>
+  | @hiResolved _ _ _ H rty _ _ _ hsz_hi hres_t hty _ hown =>
     intro _; obtain ⟨sz, al, hl⟩ := oph_sized_layout_of_wf H.semInterp.tyWf hsz_hi
     exact ⟨rty, sz, al, hres_t, hty ▸ hl, (hown γt p .bot).trans (by rw [hty]; exact H.semInterp.ownPlace_bot γt p hsz_hi)⟩
   | refShr hres _ _ _ hlay => exact fun _ => ⟨_, _, _, hres, hlay, oph_poly_bot env.hκ.toInstCtx γt p hres⟩
   | rawPtr hres _ _ _ hlay => exact fun _ => ⟨_, _, _, hres, hlay, oph_poly_bot env.hκ.toInstCtx γt p hres⟩
   | fnPtr hres _ _ _ hlay => exact fun _ => ⟨_, _, _, hres, hlay, oph_poly_bot env.hκ.toInstCtx γt p hres⟩
   | never hres _ _ _ hlay => exact fun _ => ⟨_, _, _, hres, hlay, oph_poly_bot env.hκ.toInstCtx γt p hres⟩
-  | @slice elemTy _ _ _ _ _ _ _ _ _ _ _ _ huns _ _ =>
+  | @slice elemTy _ _ _ _ _ _ _ _ _ _ _ _ huns =>
     rintro (hf | hnsl)
     · rw [huns elemTy (RegionShapeEq.refl elemTy)] at hf; cases hf
     · exact False.elim (hnsl elemTy rfl)
@@ -1445,7 +1636,8 @@ theorem SymTyAppCompat.sized_layout {env : HiTypeEnv T GF Eff pc}
 
 /-- Coherence between `SymTyAppCompat env τ t` and `env.resolve? τ = some H`:
     every compatible `TyApp` `t` for a `HiTyRel`-resolved symbolic type `τ` agrees in
-    monomorphized layout and Layer-3 predicates (`ownPlace`, `ownNoAddr`, `shrPlace`). -/
+    monomorphized layout unconditionally and in Layer-3 predicates (`ownPlace`, `ownNoAddr`,
+    `shrPlace`) whenever `H.semInterp.resolvedTy.pointee.layout.isSized = true`. -/
 def HiEnvPolyCoherent (env : HiTypeEnv T GF Eff pc) : Prop :=
   ∀ (τ : SymTy) (t : TyApp) (H : HiTyRel T GF Eff pc),
     SymTyAppCompat env τ t →
@@ -1454,36 +1646,40 @@ def HiEnvPolyCoherent (env : HiTypeEnv T GF Eff pc) : Prop :=
       TyApp.resolve? T pc env.hκ.toInstCtx t false 64 = .ok rty ∧
       rty.ty = H.semInterp.resolvedTy.ty ∧
       rty.pointee = H.semInterp.resolvedTy.pointee) ∧
-    (∀ γt p v, (evalTyAppPreds env.hκ.toInstCtx t).ownPlace γt p v ⊣⊢@{IProp GF}
-      H.semInterp.ownPlace γt p v) ∧
-    (∀ γt v, (evalTyAppPreds env.hκ.toInstCtx t).ownNoAddr γt v ⊣⊢@{IProp GF}
-      H.semInterp.ownNoAddr γt v) ∧
-    (∀ γt q p v, (evalTyAppPreds env.hκ.toInstCtx t).shrPlace γt q p v ⊣⊢@{IProp GF}
-      H.semInterp.shrPlace γt q p v)
+    (H.semInterp.resolvedTy.pointee.layout.isSized = true →
+      (∀ γt p v, (evalTyAppPreds env.hκ.toInstCtx t).ownPlace γt p v ⊣⊢@{IProp GF}
+        H.semInterp.ownPlace γt p v) ∧
+      (∀ γt v, (evalTyAppPreds env.hκ.toInstCtx t).ownNoAddr γt v ⊣⊢@{IProp GF}
+        H.semInterp.ownNoAddr γt v) ∧
+      (∀ γt q p v, (evalTyAppPreds env.hκ.toInstCtx t).shrPlace γt q p v ⊣⊢@{IProp GF}
+        H.semInterp.shrPlace γt q p v))
 
 theorem SymTyAppCompat.ownPlace_to_hiSem {env : HiTypeEnv T GF Eff pc}
     (hcoh : HiEnvPolyCoherent env) {τ : SymTy} {t : TyApp} {H : HiTyRel T GF Eff pc}
     (hcomp : SymTyAppCompat env τ t) (hres_hi : env.resolve? τ = some H)
+    (hsz : H.semInterp.resolvedTy.pointee.layout.isSized = true)
     (γt : LLBCThreadId) (p : MrPlace) (v : LLBCVal) :
     (evalTyAppPreds env.hκ.toInstCtx t).ownPlace γt p v ⊣⊢@{IProp GF}
       H.semInterp.ownPlace γt p v :=
-  (hcoh τ t H hcomp hres_hi).2.1 γt p v
+  ((hcoh τ t H hcomp hres_hi).2 hsz).1 γt p v
 
 theorem SymTyAppCompat.ownNoAddr_to_hiSem {env : HiTypeEnv T GF Eff pc}
     (hcoh : HiEnvPolyCoherent env) {τ : SymTy} {t : TyApp} {H : HiTyRel T GF Eff pc}
     (hcomp : SymTyAppCompat env τ t) (hres_hi : env.resolve? τ = some H)
+    (hsz : H.semInterp.resolvedTy.pointee.layout.isSized = true)
     (γt : LLBCThreadId) (v : LLBCVal) :
     (evalTyAppPreds env.hκ.toInstCtx t).ownNoAddr γt v ⊣⊢@{IProp GF}
       H.semInterp.ownNoAddr γt v :=
-  (hcoh τ t H hcomp hres_hi).2.2.1 γt v
+  ((hcoh τ t H hcomp hres_hi).2 hsz).2.1 γt v
 
 theorem SymTyAppCompat.shrPlace_to_hiSem {env : HiTypeEnv T GF Eff pc}
     (hcoh : HiEnvPolyCoherent env) {τ : SymTy} {t : TyApp} {H : HiTyRel T GF Eff pc}
     (hcomp : SymTyAppCompat env τ t) (hres_hi : env.resolve? τ = some H)
+    (hsz : H.semInterp.resolvedTy.pointee.layout.isSized = true)
     (γt : LLBCThreadId) (q : Qp) (p : MrPlace) (v : LLBCVal) :
     (evalTyAppPreds env.hκ.toInstCtx t).shrPlace γt q p v ⊣⊢@{IProp GF}
       H.semInterp.shrPlace γt q p v :=
-  (hcoh τ t H hcomp hres_hi).2.2.2 γt q p v
+  ((hcoh τ t H hcomp hres_hi).2 hsz).2.2 γt q p v
 
 /-- Cross-`TyApp` region-erased congruence relation pairing two `TyApp`s `t₁, t₂` whose
     symbolic types satisfy `τ₁.eqUpToRegions τ₂ = true` and whose monomorphized MiniRust
@@ -1680,17 +1876,19 @@ theorem SymTyAppCompat.ownNoAddr_congr_of_eqUpToRegions {env : HiTypeEnv T GF Ef
     exact (h1 γt v).trans ((h12 γt v).trans (h2 γt v).symm)
 
 /-- Automatic `SymTyAppCongr.hiPair` builder under `HiEnvPolyCoherent` whenever both `τ₁` and `τ₂`
-    resolve to predicate-equivalent `HiTyRel`s. -/
+    resolve to sized, predicate-equivalent `HiTyRel`s. -/
 theorem SymTyAppCongr.of_hiPolyCoherent {env : HiTypeEnv T GF Eff pc}
     (hcoh : HiEnvPolyCoherent env) {τ₁ τ₂ : SymTy} {t₁ t₂ : TyApp}
     {H₁ H₂ : HiTyRel T GF Eff pc}
     (hc₁ : SymTyAppCompat env τ₁ t₁) (hc₂ : SymTyAppCompat env τ₂ t₂)
     (hr₁ : env.resolve? τ₁ = some H₁) (hr₂ : env.resolve? τ₂ = some H₂)
+    (hsz₁ : H₁.semInterp.resolvedTy.pointee.layout.isSized = true)
+    (hsz₂ : H₂.semInterp.resolvedTy.pointee.layout.isSized = true)
     (heq_pl : ∀ γt p v, H₁.semInterp.ownPlace γt p v ⊣⊢@{IProp GF} H₂.semInterp.ownPlace γt p v)
     (heq_na : ∀ γt v, H₁.semInterp.ownNoAddr γt v ⊣⊢@{IProp GF} H₂.semInterp.ownNoAddr γt v) :
     SymTyAppCongr env t₁ t₂ :=
-  .hiPair (hc₁.ownPlace_to_hiSem hcoh hr₁) (hc₂.ownPlace_to_hiSem hcoh hr₂) heq_pl
-    (hc₁.ownNoAddr_to_hiSem hcoh hr₁) (hc₂.ownNoAddr_to_hiSem hcoh hr₂) heq_na
+  .hiPair (hc₁.ownPlace_to_hiSem hcoh hr₁ hsz₁) (hc₂.ownPlace_to_hiSem hcoh hr₂ hsz₂) heq_pl
+    (hc₁.ownNoAddr_to_hiSem hcoh hr₁ hsz₁) (hc₂.ownNoAddr_to_hiSem hcoh hr₂ hsz₂) heq_na
 
 end SymTyAppCompatSection
 
@@ -1712,6 +1910,7 @@ def SymCtxTraversesSized (env : HiTypeEnv T GF Eff pc) (C : SymValCtx) (τ : Sym
     | some τ_mid => SymCtxTraversesSized env C_i τ_mid
     | none => False
   | .tuple pre C_i _, .adt id rs ts cs trs =>
+    id ∉ env.opaqueAdts ∧
     match structFieldSymTys? env.krate id rs ts cs trs with
     | some fTys =>
       match fTys[pre.length]? with
@@ -1719,6 +1918,7 @@ def SymCtxTraversesSized (env : HiTypeEnv T GF Eff pc) (C : SymValCtx) (τ : Sym
       | none => False
     | none => False
   | .variant tid vid disc pre C_i _, .adt id rs ts cs trs =>
+    id ∉ env.opaqueAdts ∧
     if tid = id then
       match enumVariantFieldSymTys? env.krate tid vid disc rs ts cs trs with
       | some vTys =>
@@ -1762,7 +1962,7 @@ theorem symCtxTraversesSized_nonContainer_false (env : HiTypeEnv T GF Eff pc)
 
 theorem symCtxTraversesSized_leafOrOpaque_false (env : HiTypeEnv T GF Eff pc)
     {C : SymValCtx} {τ : SymTy} (hne : C ≠ .hole)
-    (hlo : SymTyIsLeafOrOpaque env.krate τ) (hsz : SymCtxTraversesSized env C τ) : False := by
+    (hlo : SymTyIsLeafOrOpaque env.krate env.opaqueAdts τ) (hsz : SymCtxTraversesSized env C τ) : False := by
   cases τ with
   | pattern _ _ | array _ _ | box _ => exact False.elim hlo
   | tuple ts =>
@@ -1775,12 +1975,18 @@ theorem symCtxTraversesSized_leafOrOpaque_false (env : HiTypeEnv T GF Eff pc)
   | adt id_s rs ts cs trs =>
     cases C with
     | hole => exact absurd rfl hne
-    | tuple _ _ _ => unfold SymCtxTraversesSized at hsz; simp only [ovsStripPatternsCore, hlo.1] at hsz
+    | tuple _ _ _ =>
+      unfold SymCtxTraversesSized at hsz; dsimp only [ovsStripPatternsCore] at hsz
+      rcases hlo with hop | hlo
+      · exact hsz.1 hop
+      · simp [hlo.1] at hsz
     | variant tid vid disc _ _ _ =>
-      unfold SymCtxTraversesSized at hsz; simp only [ovsStripPatternsCore] at hsz
-      by_cases htid : tid = id_s
-      · subst htid; simp only [↓reduceIte, hlo.2 vid disc] at hsz
-      · simp only [htid, ↓reduceIte] at hsz
+      unfold SymCtxTraversesSized at hsz; dsimp only [ovsStripPatternsCore] at hsz
+      rcases hlo with hop | hlo
+      · exact hsz.1 hop
+      · by_cases htid : tid = id_s
+        · subst htid; simp [hlo.2 vid disc] at hsz
+        · simp [htid] at hsz
     | _ => unfold SymCtxTraversesSized at hsz; simp only [ovsStripPatternsCore] at hsz
   | ref _ _ rk =>
     cases rk with
@@ -1796,7 +2002,7 @@ theorem symCtxTraversesSized_tuple_adt_step (env : HiTypeEnv T GF Eff pc)
     (h : SymCtxTraversesSized env (.tuple pre C_i post) (.adt id_s rs ts cs trs))
     (hstruct : structFieldSymTys? env.krate id_s rs ts cs trs = some fTys)
     (hτ_mid : fTys[pre.length]? = some τ_mid) : SymCtxTraversesSized env C_i τ_mid := by
-  unfold SymCtxTraversesSized at h; simp [ovsStripPatternsCore, hstruct, hτ_mid] at h; exact h
+  unfold SymCtxTraversesSized at h; simp [ovsStripPatternsCore, hstruct, hτ_mid] at h; exact h.2
 
 theorem symCtxTraversesSized_variant_adt_step (env : HiTypeEnv T GF Eff pc)
     {tid : TypeDeclId} {vid : VariantId} {disc : Int}
@@ -1806,7 +2012,7 @@ theorem symCtxTraversesSized_variant_adt_step (env : HiTypeEnv T GF Eff pc)
     (h : SymCtxTraversesSized env (.variant tid vid disc pre C_i post) (.adt tid rs ts cs trs))
     (henum : enumVariantFieldSymTys? env.krate tid vid disc rs ts cs trs = some vTys)
     (hτ_mid : vTys[pre.length]? = some τ_mid) : SymCtxTraversesSized env C_i τ_mid := by
-  unfold SymCtxTraversesSized at h; simp [ovsStripPatternsCore, henum, hτ_mid] at h; exact h
+  unfold SymCtxTraversesSized at h; simp [ovsStripPatternsCore, henum, hτ_mid] at h; exact h.2
 
 theorem symCtxTraversesSized_array_step (env : HiTypeEnv T GF Eff pc)
     {et : SymTy} {pre : List SymVal} {C_i : SymValCtx} {post : List SymVal}
@@ -1827,16 +2033,154 @@ def _root_.Aeneas.Sym.SymValCtx.hasBoxHop : SymValCtx → Bool
   | .tuple _ C_i _ | .variant _ _ _ _ C_i _ | .array _ _ C_i _
   | .slice _ _ C_i _ | .borrowMut _ C_i | .loanShr _ C_i => C_i.hasBoxHop
 
-/-- Persistent heap-allocation upper-bound invariant (vacuous whenever `C.hasBoxHop = false`). -/
-def HeapAllocBounds (T : Type) [Target T] {GF : BundledGFunctors} {hlc : HasLC}
-    [InvGS_gen hlc GF] [BasicMemGS T GF] : IProp GF :=
+private theorem oph_boxAllocsTracked_goList_getElem? {heapTracked : AllocId → Bool}
+    {vs : List LLBCVal} {i : Nat} {v_mid : LLBCVal}
+    (hall : LLBCVal.boxAllocsTrackedList heapTracked vs = true)
+    (hget : vs[i]? = some v_mid) :
+    v_mid.boxAllocsTracked heapTracked = true := by
+  induction vs generalizing i with
+  | nil => simp at hget
+  | cons hd tl ih =>
+    simp only [LLBCVal.boxAllocsTrackedList, Bool.and_eq_true] at hall
+    cases i with
+    | zero => simp only [List.getElem?_cons_zero, Option.some.injEq] at hget; exact hget ▸ hall.1
+    | succ j => simp only [List.getElem?_cons_succ] at hget; exact ih hall.2 hget
+
+private theorem oph_boxAllocsTracked_goList_append_cons {heapTracked : AllocId → Bool}
+    (pre : List LLBCVal) (mid : LLBCVal) (post : List LLBCVal) :
+    LLBCVal.boxAllocsTrackedList heapTracked (pre ++ mid :: post) =
+      (LLBCVal.boxAllocsTrackedList heapTracked pre &&
+        mid.boxAllocsTracked heapTracked &&
+        LLBCVal.boxAllocsTrackedList heapTracked post) := by
+  induction pre with
+  | nil => simp [LLBCVal.boxAllocsTrackedList]
+  | cons hd tl ih =>
+    simp only [List.cons_append, LLBCVal.boxAllocsTrackedList, ih, Bool.and_assoc]
+
+theorem OwnValCtxShape.boxAllocsTracked_sub {env : HiTypeEnv T GF Eff pc}
+    {L : LLBC.Loan → LLBC.Loan} {S : ShrLoanPin T GF Eff pc}
+    {C : SymValCtx} {τ τ_sub : SymTy} {v_llbc v_sub : LLBCVal} {repl : LLBCVal → LLBCVal}
+    {heapTracked : AllocId → Bool}
+    (hsh : OwnValCtxShape env L S C τ v_llbc τ_sub v_sub repl)
+    (htr : v_llbc.boxAllocsTracked heapTracked = true) :
+    v_sub.boxAllocsTracked heapTracked = true := by
+  induction hsh with
+  | hole => exact htr
+  | pattern _ _ _ ih => exact ih htr
+  | tuple _ _ _ _ _ ih | struct _ _ _ _ _ _ ih | variant _ _ _ _ _ _ ih
+  | array _ _ _ ih | slice _ _ _ ih =>
+    simp only [LLBCVal.boxAllocsTracked, oph_boxAllocsTracked_goList_append_cons,
+      Bool.and_eq_true] at htr
+    exact ih htr.1.2
+  | box _ ih =>
+    simp only [LLBCVal.boxAllocsTracked, Bool.and_eq_true] at htr
+    exact ih htr.2
+  | borrowMut _ _ ih | loanShrUnpinned _ _ ih =>
+    simp only [LLBCVal.boxAllocsTracked] at htr
+    exact ih htr
+
+theorem OwnValCtxShape.boxAllocsTracked_repl {env : HiTypeEnv T GF Eff pc}
+    {L : LLBC.Loan → LLBC.Loan} {S : ShrLoanPin T GF Eff pc}
+    {C : SymValCtx} {τ τ_sub : SymTy} {v_llbc v_sub u : LLBCVal} {repl : LLBCVal → LLBCVal}
+    {heapTracked : AllocId → Bool}
+    (hsh : OwnValCtxShape env L S C τ v_llbc τ_sub v_sub repl)
+    (htr : v_llbc.boxAllocsTracked heapTracked = true)
+    (hu : u.boxAllocsTracked heapTracked = true) :
+    (repl u).boxAllocsTracked heapTracked = true := by
+  induction hsh with
+  | hole => exact hu
+  | pattern _ _ _ ih => exact ih htr
+  | tuple _ _ _ _ _ ih | struct _ _ _ _ _ _ ih | variant _ _ _ _ _ _ ih
+  | array _ _ _ ih | slice _ _ _ ih =>
+    simp only [LLBCVal.boxAllocsTracked, oph_boxAllocsTracked_goList_append_cons,
+      Bool.and_eq_true] at htr ⊢
+    exact ⟨⟨htr.1.1, ih htr.1.2⟩, htr.2⟩
+  | box _ ih =>
+    simp only [LLBCVal.boxAllocsTracked, Bool.and_eq_true] at htr ⊢
+    exact ⟨htr.1, ih htr.2⟩
+  | borrowMut _ _ ih | loanShrUnpinned _ _ ih =>
+    simp only [LLBCVal.boxAllocsTracked] at htr ⊢
+    exact ih htr
+
+/-- `[P1-OPH-1]` Finite-domain persistent heap-allocation upper-bound table indexed by
+    `heapTracked : AllocId → Bool` (the exact `AllocId` / `alloc_info_agree` counterpart of
+    `LoanPlaceBounds T loanTy?` in `OwnStateLedger.lean:33–39`).
+    100% non-vacuous in `uPred`: `HeapAllocPlaceBounds.empty` holds from `emp`, and
+    `HeapAllocPlaceBounds.insert` extends `heapTracked` at every heap allocation (`Box::new`,
+    `wpi_mem_allocate .Heap`, or function entry) using persistent `alloc_info` (`.discard` DFrac,
+    preserved by `core(x)`) + `alloc_info_agree`. -/
+def HeapAllocPlaceBounds (T : Type) [Target T] {GF : BundledGFunctors} {hlc : HasLC}
+    [InvGS_gen hlc GF] [BasicMemGS T GF]
+    (heapTracked : AllocId → Bool) : IProp GF :=
   iprop(□ ∀ (bid : AllocId) (ba : Address) (sz : Size) (al : Align),
+    ⌜heapTracked bid = true⌝ -∗
     alloc_info (T := T) bid .Heap ba sz al -∗
     ⌜SpecInt.inBounds (ba + sz.bytes) .Unsigned (Target.ptrSize T) = true⌝)
 
-instance instPersistentHeapAllocBounds :
-    Persistent (PROP := IProp GF) (HeapAllocBounds (GF := GF) T) := by
-  unfold HeapAllocBounds; infer_instance
+instance instPersistentHeapAllocPlaceBounds (heapTracked : AllocId → Bool) :
+    Persistent (PROP := IProp GF) (HeapAllocPlaceBounds (GF := GF) T heapTracked) := by
+  unfold HeapAllocPlaceBounds; infer_instance
+
+omit [LLBCBaseGS GF] in
+theorem HeapAllocPlaceBounds.empty :
+    ⊢@{IProp GF} HeapAllocPlaceBounds (GF := GF) (hlc := hlc) T (fun _ => false) := by
+  unfold HeapAllocPlaceBounds
+  imodintro; iintro %bid %ba %sz %al %h _
+  cases h
+
+omit [LLBCBaseGS GF] in
+theorem HeapAllocPlaceBounds.lookup {heapTracked : AllocId → Bool}
+    {bid : AllocId} {ba : Address} {sz : Size} {al : Align}
+    (htr : heapTracked bid = true) :
+    HeapAllocPlaceBounds (GF := GF) (hlc := hlc) T heapTracked -∗
+      alloc_info (T := T) bid .Heap ba sz al -∗
+      ⌜SpecInt.inBounds (ba + sz.bytes) .Unsigned (Target.ptrSize T) = true⌝ := by
+  unfold HeapAllocPlaceBounds
+  iintro #Hhb #Hinfo
+  iapply Hhb $$ %bid %ba %sz %al [] Hinfo
+  ipureintro; exact htr
+
+omit [LLBCBaseGS GF] in
+theorem HeapAllocPlaceBounds.insert {heapTracked : AllocId → Bool}
+    (bid₀ : AllocId) (ba₀ : Address) (sz₀ : Size) (al₀ : Align)
+    (hinb₀ : SpecInt.inBounds (ba₀ + sz₀.bytes) .Unsigned (Target.ptrSize T) = true) :
+    HeapAllocPlaceBounds (GF := GF) (hlc := hlc) T heapTracked -∗
+      alloc_info (T := T) bid₀ .Heap ba₀ sz₀ al₀ -∗
+      HeapAllocPlaceBounds (GF := GF) (hlc := hlc) T
+        (fun bid => if bid == bid₀ then true else heapTracked bid) := by
+  unfold HeapAllocPlaceBounds
+  iintro #Hhb #Hinfo₀
+  imodintro; iintro %bid %ba %sz %al %htr #Hinfo
+  by_cases heq : bid = bid₀
+  · subst heq
+    ihave %hagr := alloc_info_agree (T := T) bid .Heap .Heap ba ba₀ sz sz₀ al al₀ $$ Hinfo Hinfo₀
+    obtain ⟨_, rfl, rfl, _⟩ := hagr
+    ipureintro; exact hinb₀
+  · have hbf : (bid == bid₀) = false := beq_false_of_ne heq
+    simp only [hbf, Bool.false_eq_true, ↓reduceIte] at htr
+    iapply Hhb $$ %bid %ba %sz %al [] Hinfo
+    ipureintro; exact htr
+
+omit [InvGS_gen hlc GF] [LLBCBaseGS GF] in
+/-- Direct extraction of `SpecInt.inBounds (ba + sz.bytes) .Unsigned (Target.ptrSize T) = true`
+    from `basicMemInterp T shared` and `alloc_info` (`BasicMemWf` + `basicMem_lookup_info`). -/
+theorem basicMemInterp_alloc_info_inBounds
+    (shared : SharedMem (BasicMem T)) (id : AllocId) (kind : AllocationKind)
+    (ba : Address) (sz : Size) (al : Align) :
+    basicMemInterp T shared ∗ alloc_info (T := T) id kind ba sz al ⊢@{IProp GF}
+      basicMemInterp T shared ∗
+        ⌜SpecInt.inBounds (ba + sz.bytes) .Unsigned (Target.ptrSize T) = true⌝ := by
+  iintro ⟨Hmem, #Hinfo⟩
+  iunfold basicMemInterp at Hmem
+  icases Hmem with ⟨%hwf, Hbytes, HinfoM, Hfree, Hexp, HexpF, Htick⟩
+  ihave Hmem : basicMemInterp T shared $$ [Hbytes HinfoM Hfree Hexp HexpF Htick]
+  · unfold basicMemInterp; isplitr; · { ipureintro; exact hwf }; iframe Hbytes HinfoM Hfree Hexp HexpF Htick
+  ihave %hlk := basicMem_lookup_info T shared id kind ba sz al $$ Hmem Hinfo
+  obtain ⟨_, hlt, _, haddr, hsz, _⟩ := hlk
+  have hinb := (hwf id.id.toNat hlt).2.2.2.2
+  rw [haddr, hsz] at hinb
+  isplitl [Hmem]; · iexact Hmem
+  ipureintro; exact hinb
 
 /-- Single-step target `SymTy` along `C : SymValCtx` from `τ : SymTy` (matching `SymCtxTraversesSized`). -/
 def SymCtxStepTy? (krate : Crate) (C : SymValCtx) (τ : SymTy) : Option SymTy :=
@@ -2126,7 +2470,7 @@ noncomputable def TraversedLoanPlaceBounds (T : Type) [Target T] {GF : BundledGF
   | .borrowMut ℓ C_i =>
     iprop((□ ∀ (ty_mr : _root_.MiniRust.Ty) (p_mid : MrPlace),
         ⌜loanTy? (L ℓ) = some ty_mr⌝ -∗
-        ((L ℓ) ↦addr p_mid) -∗ PlaceInboundsForTy T ty_mr p_mid) ∗
+        ((L ℓ) ↦addr p_mid) -∗ (⌜p_mid.aligned = true⌝ ∗ PlaceInboundsForTy T ty_mr p_mid)) ∗
       TraversedLoanPlaceBounds T L loanTy? C_i)
 
 instance instPersistentTraversedLoanPlaceBounds
@@ -2137,13 +2481,14 @@ instance instPersistentTraversedLoanPlaceBounds
     unfold TraversedLoanPlaceBounds
     have _ := instPersistentTraversedLoanPlaceBounds L loanTy? C_i; infer_instance
 
-/-- Direct bridge from `LoanPlaceBounds T loanTy?` (`OwnStateLedger.lean:33–39`, definitionally the LHS)
+/-- Direct bridge from `LoanPlaceBounds T loanTy?` (`OwnStateLedger.lean:38–44`, definitionally the LHS)
     into `TraversedLoanPlaceBounds T L loanTy? C` for any context `C`. -/
 theorem TraversedLoanPlaceBounds_of_oracle
     (L : LLBC.Loan → LLBC.Loan) (loanTy? : LLBC.Loan → Option _root_.MiniRust.Ty)
     (C : SymValCtx) :
     (□ ∀ (ℓ_phys : LLBC.Loan) (ty_mr : _root_.MiniRust.Ty) (p : MrPlace),
-        ⌜loanTy? ℓ_phys = some ty_mr⌝ -∗ (ℓ_phys ↦addr p) -∗ PlaceInboundsForTy T ty_mr p)
+        ⌜loanTy? ℓ_phys = some ty_mr⌝ -∗ (ℓ_phys ↦addr p) -∗
+        (⌜p.aligned = true⌝ ∗ PlaceInboundsForTy T ty_mr p))
       ⊢@{IProp GF} TraversedLoanPlaceBounds T L loanTy? C := by
   induction C with
   | hole | slice _ _ _ _ | loanShr _ _ =>
@@ -2215,66 +2560,78 @@ private theorem oph_placeInboundsForTy_heap
   isplitr; · ipureintro; exact ⟨hpos, hal_sub, hinb_end⟩
   · iexact Hlive
 
-/-- `[P1-2]` Derive `PlaceInboundsForTy T rty'.ty p'` from `PlaceInboundsForTy T rty_root.ty p_root`,
-    `SymCtxPlaceTrace`, `TraversedLoanPlaceBounds T L loanTy?` (discharged by `LoanPlaceBounds T loanTy?`
-    via `TraversedLoanPlaceBounds_of_oracle`), `SymCtxLoanLayoutsMatch`, and
-    (only if `C.hasBoxHop = true`) `HeapAllocBounds T`. -/
+/-- `[P1-2]` & `[P1-OPH-1]` Derive `⌜p'.aligned = true⌝ ∗ PlaceInboundsForTy T rty'.ty p'` from
+    `⌜p_root.aligned = true⌝ ∗ PlaceInboundsForTy T rty_root.ty p_root`, `SymCtxPlaceTrace`,
+    `TraversedLoanPlaceBounds T L loanTy?` (discharged by `LoanPlaceBounds T loanTy?` via
+    `TraversedLoanPlaceBounds_of_oracle`), `SymCtxLoanLayoutsMatch`, and non-vacuous
+    finite-domain `HeapAllocPlaceBounds T heapTracked` (`hbox_tr` vacuous when `C.hasBoxHop = false`). -/
 theorem SymCtxPlaceTrace_inbounds (env : HiTypeEnv T GF Eff pc) (L : LLBC.Loan → LLBC.Loan)
     (loanTy? : LLBC.Loan → Option _root_.MiniRust.Ty)
+    (heapTracked : AllocId → Bool)
     (C : SymValCtx) {τ : SymTy} {t_root : TyApp} {p_root : MrPlace} {v_llbc : LLBCVal}
     {t' : TyApp} {p' : MrPlace} {v_sub : LLBCVal} {rty_root rty' : ResolvedTy}
     (hr_root : TyApp.resolve? T pc env.hκ.toInstCtx t_root false 64 = .ok rty_root)
     (hr' : TyApp.resolve? T pc env.hκ.toInstCtx t' false 64 = .ok rty')
-    (hmatch : SymCtxLoanLayoutsMatch env L loanTy? C τ) :
-    PlaceInboundsForTy T rty_root.ty p_root ∗
+    (hmatch : SymCtxLoanLayoutsMatch env L loanTy? C τ)
+    (hbox_tr : C.hasBoxHop = true → v_llbc.boxAllocsTracked heapTracked = true) :
+    (⌜p_root.aligned = true⌝ ∗ PlaceInboundsForTy T rty_root.ty p_root) ∗
       SymCtxPlaceTrace env L C τ t_root p_root v_llbc t' p' v_sub ∗
       TraversedLoanPlaceBounds T L loanTy? C ∗
-      (if C.hasBoxHop then HeapAllocBounds (GF := GF) T else iprop(emp)) ⊢@{IProp GF}
-    PlaceInboundsForTy T rty'.ty p' := by
+      HeapAllocPlaceBounds (GF := GF) T heapTracked ⊢@{IProp GF}
+    (⌜p'.aligned = true⌝ ∗ PlaceInboundsForTy T rty'.ty p') := by
   induction C generalizing τ t_root p_root v_llbc rty_root with
   | hole =>
-    unfold SymCtxPlaceTrace; iintro ⟨#Hinb, %⟨ht_eq, hp_eq, _⟩, _, _⟩
-    subst ht_eq; subst hp_eq; rw [hr_root] at hr'; injection hr' with hr_eq; subst hr_eq; iexact Hinb
+    unfold SymCtxPlaceTrace; iintro ⟨⟨%hal, #Hinb⟩, %⟨ht_eq, hp_eq, _⟩, _, _⟩
+    subst ht_eq; subst hp_eq; rw [hr_root] at hr'; injection hr' with hr_eq; subst hr_eq
+    isplitr; · { ipureintro; exact hal }; · iexact Hinb
   | slice _ _ _ _ | loanShr _ _ =>
     unfold SymCtxPlaceTrace; iintro ⟨_, %hf, _, _⟩; exact False.elim hf
   | tuple pre C_i post ih | variant _ _ _ pre C_i post ih =>
-    unfold SymCtxPlaceTrace TraversedLoanPlaceBounds SymValCtx.hasBoxHop
-    iintro ⟨#Hinb_p, ⟨%τ_mid, %t_mid, %off, %rty_p, %rty_c, %sz, %subSz, %al, %subAl, %vs, %v_mid,
-      %⟨hstep, _, _, hr_p, hr_c, hlay_p, hlay_c, hfit, hal_sub⟩, #Htr⟩, #Hloans, Hheap⟩
+    unfold SymCtxPlaceTrace TraversedLoanPlaceBounds
+    iintro ⟨⟨%hal_p, #Hinb_p⟩, ⟨%τ_mid, %t_mid, %off, %rty_p, %rty_c, %sz, %subSz, %al, %subAl, %vs, %v_mid,
+      %⟨hstep, hv_eq, hvi, hr_p, hr_c, hlay_p, hlay_c, hfit, hal_sub⟩, #Htr⟩, #Hloans, #Hheap⟩
     rw [hr_root] at hr_p; injection hr_p with he; subst he
     have hmatch_i : SymCtxLoanLayoutsMatch env L loanTy? C_i τ_mid := by
       intro ℓ' ty' hmem; apply hmatch ℓ' ty'; unfold SymCtxLoanTypes; simp only [hstep]; exact hmem
+    have hbox_i : C_i.hasBoxHop = true → v_mid.boxAllocsTracked heapTracked = true := fun hb => by
+      have hroot := hbox_tr hb; rw [hv_eq] at hroot; simp only [LLBCVal.boxAllocsTracked] at hroot
+      exact oph_boxAllocsTracked_goList_getElem? hroot hvi
     ihave #Hinb_c := oph_placeInboundsForTy_offset hlay_p hlay_c hfit (fun _ => hal_sub) $$ Hinb_p
-    iapply (ih hr_c hmatch_i); iframe Hinb_c Htr Hloans Hheap
+    iapply (ih (p_root := placeOffset p_root off) hr_c hmatch_i hbox_i)
+    isplitr [Htr Hloans Hheap]; · { isplitr; · { ipureintro; exact hal_p }; · iexact Hinb_c }
+    iframe Htr Hloans Hheap
   | array et pre C_i post ih =>
-    unfold SymCtxPlaceTrace TraversedLoanPlaceBounds SymValCtx.hasBoxHop
-    iintro ⟨#Hinb_p, ⟨%τ_mid, %t_mid, %off, %rty_p, %rty_c, %sz, %subSz, %al, %subAl, %vs, %v_mid,
-      %⟨hstep, _, _, _, hr_p, hr_c, hlay_p, hlay_c, hfit, hal_imp⟩, #Htr⟩, #Hloans, Hheap⟩
+    unfold SymCtxPlaceTrace TraversedLoanPlaceBounds
+    iintro ⟨⟨%hal_p, #Hinb_p⟩, ⟨%τ_mid, %t_mid, %off, %rty_p, %rty_c, %sz, %subSz, %al, %subAl, %vs, %v_mid,
+      %⟨hstep, hv_eq, hvi, _, hr_p, hr_c, hlay_p, hlay_c, hfit, hal_imp⟩, #Htr⟩, #Hloans, #Hheap⟩
     rw [hr_root] at hr_p; injection hr_p with he; subst he
     have hmatch_i : SymCtxLoanLayoutsMatch env L loanTy? C_i τ_mid := by
       intro ℓ' ty' hmem; apply hmatch ℓ' ty'; unfold SymCtxLoanTypes; simp only [hstep]; exact hmem
+    have hbox_i : C_i.hasBoxHop = true → v_mid.boxAllocsTracked heapTracked = true := fun hb => by
+      have hroot := hbox_tr hb; rw [hv_eq] at hroot; simp only [LLBCVal.boxAllocsTracked] at hroot
+      exact oph_boxAllocsTracked_goList_getElem? hroot hvi
     ihave #Hinb_c := oph_placeInboundsForTy_offset hlay_p hlay_c hfit hal_imp $$ Hinb_p
-    iapply (ih hr_c hmatch_i); iframe Hinb_c Htr Hloans Hheap
+    iapply (ih (p_root := placeOffset p_root off) hr_c hmatch_i hbox_i)
+    isplitr [Htr Hloans Hheap]; · { isplitr; · { ipureintro; exact hal_p }; · iexact Hinb_c }
+    iframe Htr Hloans Hheap
   | box C_i ih =>
-    unfold SymCtxPlaceTrace TraversedLoanPlaceBounds SymValCtx.hasBoxHop; simp only [↓reduceIte]
+    unfold SymCtxPlaceTrace TraversedLoanPlaceBounds
     iintro ⟨_, ⟨%τ_mid, %t_mid, %p_heap, %inner_v, %bid, %rty_c, %subSz, %subAl,
-      %⟨hstep, _, _, _, _, hpos, hal_sub, hr_c, hlay_c⟩, #Hinfo, #Hlive, #Htr⟩, #Hloans, #Hheap⟩
+      %⟨hstep, hv_eq, hprov, _, hal_heap, hpos, hal_sub, hr_c, hlay_c⟩, #Hinfo, #Hlive, #Htr⟩, #Hloans, #Hheap⟩
     have hmatch_i : SymCtxLoanLayoutsMatch env L loanTy? C_i τ_mid := by
       intro ℓ' ty' hmem; apply hmatch ℓ' ty'; unfold SymCtxLoanTypes; simp only [hstep]; exact hmem
-    iunfold HeapAllocBounds at Hheap
-    ihave %hinb_end := Hheap $$ %bid %p_heap.ptr.thin_pointer.addr %subSz %subAl Hinfo
+    have hroot_tr : (LLBCVal.box p_heap inner_v).boxAllocsTracked heapTracked = true :=
+      hv_eq ▸ hbox_tr rfl
+    simp only [LLBCVal.boxAllocsTracked, hprov, Bool.and_eq_true] at hroot_tr
+    ihave %hinb_end := HeapAllocPlaceBounds.lookup (GF := GF) hroot_tr.1 $$ Hheap Hinfo
     ihave #Hinb_c := oph_placeInboundsForTy_heap hlay_c hpos hal_sub hinb_end $$ Hlive
-    iapply (ih hr_c hmatch_i)
-    isplitr; · iexact Hinb_c
-    isplitr; · iexact Htr
-    isplitr; · iexact Hloans
-    cases C_i.hasBoxHop <;> simp only [Bool.false_eq_true, ↓reduceIte]
-    · itrivial
-    · unfold HeapAllocBounds; iexact Hheap
+    iapply (ih hr_c hmatch_i (fun _ => hroot_tr.2))
+    isplitr [Htr Hloans Hheap]; · { isplitr; · { ipureintro; exact hal_heap }; · iexact Hinb_c }
+    iframe Htr Hloans Hheap
   | borrowMut ℓ C_i ih =>
-    unfold SymCtxPlaceTrace TraversedLoanPlaceBounds SymValCtx.hasBoxHop
-    iintro ⟨_, ⟨%τ_mid, %t_mid, %p_mid, %v_in, %rty_c, %⟨hstep, hcomp_c, _, hr_c⟩, #Haddr, #Htr⟩,
-      ⟨#Hlk, #Hloans⟩, Hheap⟩
+    unfold SymCtxPlaceTrace TraversedLoanPlaceBounds
+    iintro ⟨_, ⟨%τ_mid, %t_mid, %p_mid, %v_in, %rty_c, %⟨hstep, hcomp_c, hv_eq, hr_c⟩, #Haddr, #Htr⟩,
+      ⟨#Hlk, #Hloans⟩, #Hheap⟩
     have hhead : (ℓ, τ_mid) ∈ SymCtxLoanTypes env.krate (.borrowMut ℓ C_i) τ := by
       unfold SymCtxLoanTypes; simp [hstep]
     obtain ⟨ty_mr, hloan_ty, hlay_fn⟩ := hmatch ℓ τ_mid hhead
@@ -2282,14 +2639,19 @@ theorem SymCtxPlaceTrace_inbounds (env : HiTypeEnv T GF Eff pc) (L : LLBC.Loan �
     have hmatch_i : SymCtxLoanLayoutsMatch env L loanTy? C_i τ_mid := by
       intro ℓ' ty' hmem; apply hmatch ℓ' ty'
       unfold SymCtxLoanTypes; simp only [hstep]; exact List.mem_cons_of_mem _ hmem
+    have hbox_i : C_i.hasBoxHop = true → v_in.boxAllocsTracked heapTracked = true := fun hb => by
+      have hroot := hbox_tr hb; rw [hv_eq] at hroot; simp only [LLBCVal.boxAllocsTracked] at hroot; exact hroot
     ihave Hpure_l : ⌜loanTy? (L ℓ) = some ty_mr⌝ $$ []
     · ipureintro; exact hloan_ty
-    ihave #Hinb_mr := Hlk $$ %ty_mr %p_mid Hpure_l Haddr
+    icases Hlk $$ %ty_mr %p_mid Hpure_l Haddr with ⟨%hal_mid, #Hinb_mr⟩
     ihave #Hinb_c := PlaceInboundsForTy_of_layout_eq hlay_eq p_mid $$ Hinb_mr
-    iapply (ih hr_c hmatch_i); iframe Hinb_c Htr Hloans Hheap
+    iapply (ih hr_c hmatch_i hbox_i)
+    isplitr [Htr Hloans Hheap]; · { isplitr; · { ipureintro; exact hal_mid }; · iexact Hinb_c }
+    iframe Htr Hloans Hheap
 
 /-- `.box`-free specialization of `SymCtxPlaceTrace_inbounds` requiring ONLY
-    `PlaceInboundsForTy` at the root and `TraversedLoanPlaceBounds` (`LoanPlaceBounds`). -/
+    `⌜p_root.aligned = true⌝ ∗ PlaceInboundsForTy` at the root and `TraversedLoanPlaceBounds` (`LoanPlaceBounds`),
+    discharging `HeapAllocPlaceBounds` via `HeapAllocPlaceBounds.empty` (`0` vacuity). -/
 theorem SymCtxPlaceTrace_inbounds_noBox (env : HiTypeEnv T GF Eff pc) (L : LLBC.Loan → LLBC.Loan)
     (loanTy? : LLBC.Loan → Option _root_.MiniRust.Ty)
     {C : SymValCtx} (hnb : C.hasBoxHop = false)
@@ -2298,28 +2660,28 @@ theorem SymCtxPlaceTrace_inbounds_noBox (env : HiTypeEnv T GF Eff pc) (L : LLBC.
     (hr_root : TyApp.resolve? T pc env.hκ.toInstCtx t_root false 64 = .ok rty_root)
     (hr' : TyApp.resolve? T pc env.hκ.toInstCtx t' false 64 = .ok rty')
     (hmatch : SymCtxLoanLayoutsMatch env L loanTy? C τ) :
-    PlaceInboundsForTy T rty_root.ty p_root ∗
+    (⌜p_root.aligned = true⌝ ∗ PlaceInboundsForTy T rty_root.ty p_root) ∗
       SymCtxPlaceTrace env L C τ t_root p_root v_llbc t' p' v_sub ∗
       TraversedLoanPlaceBounds T L loanTy? C ⊢@{IProp GF}
-      PlaceInboundsForTy T rty'.ty p' := by
-  iintro ⟨#Hinb, #Htr, #Hloans⟩; iapply (SymCtxPlaceTrace_inbounds env L loanTy? C hr_root hr' hmatch)
-  rw [hnb]; simp only [Bool.false_eq_true, ↓reduceIte]
-  isplitr; · iexact Hinb
-  isplitr; · iexact Htr
-  isplitr; · iexact Hloans
-  itrivial
+      (⌜p'.aligned = true⌝ ∗ PlaceInboundsForTy T rty'.ty p') := by
+  iintro ⟨#Hinb, #Htr, #Hloans⟩
+  ihave #Hheap : HeapAllocPlaceBounds (GF := GF) T (fun _ => false) $$ []
+  · iapply (HeapAllocPlaceBounds.empty (GF := GF) (hlc := hlc) (T := T))
+  iapply (SymCtxPlaceTrace_inbounds env L loanTy? (fun _ => false) C hr_root hr' hmatch
+    (fun hb => by rw [hnb] at hb; cases hb))
+  iframe Hinb Htr Hloans Hheap
 
 /-- Pure-projection specialization of `SymCtxPlaceTrace_inbounds` (`C.hasBoxHop = false` and
-    `C.insideBorrowMut = false`): requires NO `loanTy?`, NO `TraversedLoanPlaceBounds`, and NO `HeapAllocBounds`. -/
+    `C.insideBorrowMut = false`): requires NO `loanTy?`, NO `TraversedLoanPlaceBounds`, and NO `heapTracked`. -/
 theorem SymCtxPlaceTrace_inbounds_pureProj (env : HiTypeEnv T GF Eff pc) (L : LLBC.Loan → LLBC.Loan)
     {C : SymValCtx} (hnb : C.hasBoxHop = false) (hnm : C.insideBorrowMut = false)
     {τ : SymTy} {t_root : TyApp} {p_root : MrPlace} {v_llbc : LLBCVal}
     {t' : TyApp} {p' : MrPlace} {v_sub : LLBCVal} {rty_root rty' : ResolvedTy}
     (hr_root : TyApp.resolve? T pc env.hκ.toInstCtx t_root false 64 = .ok rty_root)
     (hr' : TyApp.resolve? T pc env.hκ.toInstCtx t' false 64 = .ok rty') :
-    PlaceInboundsForTy T rty_root.ty p_root ∗
+    (⌜p_root.aligned = true⌝ ∗ PlaceInboundsForTy T rty_root.ty p_root) ∗
       SymCtxPlaceTrace env L C τ t_root p_root v_llbc t' p' v_sub ⊢@{IProp GF}
-      PlaceInboundsForTy T rty'.ty p' := by
+      (⌜p'.aligned = true⌝ ∗ PlaceInboundsForTy T rty'.ty p') := by
   iintro ⟨#Hinb, #Htr⟩
   ihave #Hloans : TraversedLoanPlaceBounds T L (fun _ => none) C $$ []
   · iapply (TraversedLoanPlaceBounds_of_noBorrow L (fun _ => none) hnm)
@@ -2330,44 +2692,206 @@ theorem SymCtxPlaceTrace_inbounds_pureProj (env : HiTypeEnv T GF Eff pc) (L : LL
 /-- Unaddressed (`SymCtxOptPlaceTrace`) counterpart of `SymCtxPlaceTrace_inbounds`. -/
 theorem SymCtxOptPlaceTrace_inbounds (env : HiTypeEnv T GF Eff pc) (L : LLBC.Loan → LLBC.Loan)
     (loanTy? : LLBC.Loan → Option _root_.MiniRust.Ty)
+    (heapTracked : AllocId → Bool)
     (C : SymValCtx) {τ : SymTy} {t_root : TyApp} {v_llbc : LLBCVal}
     {t' : TyApp} {p' : MrPlace} {v_sub : LLBCVal} {rty' : ResolvedTy}
     (hr' : TyApp.resolve? T pc env.hκ.toInstCtx t' false 64 = .ok rty')
-    (hmatch : SymCtxLoanLayoutsMatch env L loanTy? C τ) :
+    (hmatch : SymCtxLoanLayoutsMatch env L loanTy? C τ)
+    (hbox_tr : C.hasBoxHop = true → v_llbc.boxAllocsTracked heapTracked = true) :
     SymCtxOptPlaceTrace env L C τ t_root v_llbc t' (some p') v_sub ∗
       TraversedLoanPlaceBounds T L loanTy? C ∗
-      (if C.hasBoxHop then HeapAllocBounds (GF := GF) T else iprop(emp)) ⊢@{IProp GF}
-    PlaceInboundsForTy T rty'.ty p' := by
+      HeapAllocPlaceBounds (GF := GF) T heapTracked ⊢@{IProp GF}
+    (⌜p'.aligned = true⌝ ∗ PlaceInboundsForTy T rty'.ty p') := by
   induction C generalizing τ t_root v_llbc with
   | hole => unfold SymCtxOptPlaceTrace; iintro ⟨%⟨_, hnone, _⟩, _, _⟩; cases hnone
   | slice _ _ _ _ | loanShr _ _ => unfold SymCtxOptPlaceTrace; iintro ⟨%hf, _, _⟩; exact False.elim hf
   | tuple _ C_i _ ih | variant _ _ _ _ C_i _ ih | array _ _ C_i _ ih =>
-    unfold SymCtxOptPlaceTrace TraversedLoanPlaceBounds SymValCtx.hasBoxHop
-    iintro ⟨⟨%τ_mid, %t_mid, %vs, %v_mid, %⟨hstep, _, _⟩, #Htr⟩, #Hloans, Hheap⟩
+    unfold SymCtxOptPlaceTrace TraversedLoanPlaceBounds
+    iintro ⟨⟨%τ_mid, %t_mid, %vs, %v_mid, %⟨hstep, hv_eq, hvi⟩, #Htr⟩, #Hloans, #Hheap⟩
     have hmatch_i : SymCtxLoanLayoutsMatch env L loanTy? C_i τ_mid := by
       intro ℓ' ty' hmem; apply hmatch ℓ' ty'; unfold SymCtxLoanTypes; simp only [hstep]; exact hmem
-    iapply (ih hmatch_i); iframe Htr Hloans Hheap
+    have hbox_i : C_i.hasBoxHop = true → v_mid.boxAllocsTracked heapTracked = true := fun hb => by
+      have hroot := hbox_tr hb; rw [hv_eq] at hroot; simp only [LLBCVal.boxAllocsTracked] at hroot
+      exact oph_boxAllocsTracked_goList_getElem? hroot hvi
+    iapply (ih hmatch_i hbox_i); iframe Htr Hloans Hheap
   | box C_i _ =>
-    unfold SymCtxOptPlaceTrace TraversedLoanPlaceBounds SymValCtx.hasBoxHop; simp only [↓reduceIte]
+    unfold SymCtxOptPlaceTrace TraversedLoanPlaceBounds
     iintro ⟨⟨%τ_mid, %t_mid, %p_heap, %p_out, %inner_v, %bid, %rty_c, %subSz, %subAl,
-      %⟨hstep, hp_eq, _, _, _, _, hpos, hal_sub, hr_c, hlay_c⟩, #Hinfo, #Hlive, #Htr⟩, #Hloans, #Hheap⟩
+      %⟨hstep, hp_eq, hv_eq, hprov, _, hal_heap, hpos, hal_sub, hr_c, hlay_c⟩, #Hinfo, #Hlive, #Htr⟩, #Hloans, #Hheap⟩
     injection hp_eq with hp'; subst hp'
     have hmatch_i : SymCtxLoanLayoutsMatch env L loanTy? C_i τ_mid := by
       intro ℓ' ty' hmem; apply hmatch ℓ' ty'; unfold SymCtxLoanTypes; simp only [hstep]; exact hmem
-    iunfold HeapAllocBounds at Hheap
-    ihave %hinb_end := Hheap $$ %bid %p_heap.ptr.thin_pointer.addr %subSz %subAl Hinfo
+    have hroot_tr : (LLBCVal.box p_heap inner_v).boxAllocsTracked heapTracked = true :=
+      hv_eq ▸ hbox_tr rfl
+    simp only [LLBCVal.boxAllocsTracked, hprov, Bool.and_eq_true] at hroot_tr
+    ihave %hinb_end := HeapAllocPlaceBounds.lookup (GF := GF) hroot_tr.1 $$ Hheap Hinfo
     ihave #Hinb_c := oph_placeInboundsForTy_heap hlay_c hpos hal_sub hinb_end $$ Hlive
-    iapply (SymCtxPlaceTrace_inbounds env L loanTy? C_i hr_c hr' hmatch_i)
-    isplitr; · iexact Hinb_c
-    isplitr; · iexact Htr
-    isplitr; · iexact Hloans
-    cases C_i.hasBoxHop <;> simp only [Bool.false_eq_true, ↓reduceIte]
-    · itrivial
-    · unfold HeapAllocBounds; iexact Hheap
+    iapply (SymCtxPlaceTrace_inbounds env L loanTy? heapTracked C_i hr_c hr' hmatch_i (fun _ => hroot_tr.2))
+    isplitr [Htr Hloans Hheap]; · { isplitr; · { ipureintro; exact hal_heap }; · iexact Hinb_c }
+    iframe Htr Hloans Hheap
   | borrowMut ℓ C_i _ =>
-    unfold SymCtxOptPlaceTrace TraversedLoanPlaceBounds SymValCtx.hasBoxHop
+    unfold SymCtxOptPlaceTrace TraversedLoanPlaceBounds
     iintro ⟨⟨%τ_mid, %t_mid, %p_mid, %p_out, %v_in, %rty_c,
-      %⟨hstep, hcomp_c, hp_eq, _, hr_c⟩, #Haddr, #Htr⟩, ⟨#Hlk, #Hloans⟩, Hheap⟩
+      %⟨hstep, hcomp_c, hp_eq, hv_eq, hr_c⟩, #Haddr, #Htr⟩, ⟨#Hlk, #Hloans⟩, #Hheap⟩
+    injection hp_eq with hp'; subst hp'
+    have hhead : (ℓ, τ_mid) ∈ SymCtxLoanTypes env.krate (.borrowMut ℓ C_i) τ := by
+      unfold SymCtxLoanTypes; simp [hstep]
+    obtain ⟨ty_mr, hloan_ty, hlay_fn⟩ := hmatch ℓ τ_mid hhead
+    have hlay_eq : ty_mr.layout? T = rty_c.ty.layout? T := hlay_fn t_mid rty_c hcomp_c hr_c
+    have hmatch_i : SymCtxLoanLayoutsMatch env L loanTy? C_i τ_mid := by
+      intro ℓ' ty' hmem; apply hmatch ℓ' ty'
+      unfold SymCtxLoanTypes; simp only [hstep]; exact List.mem_cons_of_mem _ hmem
+    have hbox_i : C_i.hasBoxHop = true → v_in.boxAllocsTracked heapTracked = true := fun hb => by
+      have hroot := hbox_tr hb; rw [hv_eq] at hroot; simp only [LLBCVal.boxAllocsTracked] at hroot; exact hroot
+    ihave Hpure_l : ⌜loanTy? (L ℓ) = some ty_mr⌝ $$ []
+    · ipureintro; exact hloan_ty
+    icases Hlk $$ %ty_mr %p_mid Hpure_l Haddr with ⟨%hal_mid, #Hinb_mr⟩
+    ihave #Hinb_c := PlaceInboundsForTy_of_layout_eq hlay_eq p_mid $$ Hinb_mr
+    iapply (SymCtxPlaceTrace_inbounds env L loanTy? heapTracked C_i hr_c hr' hmatch_i hbox_i)
+    isplitr [Htr Hloans Hheap]; · { isplitr; · { ipureintro; exact hal_mid }; · iexact Hinb_c }
+    iframe Htr Hloans Hheap
+
+/-- `.box`-free specialization of `SymCtxOptPlaceTrace_inbounds` requiring ZERO `heapTracked`. -/
+theorem SymCtxOptPlaceTrace_inbounds_noBox (env : HiTypeEnv T GF Eff pc) (L : LLBC.Loan → LLBC.Loan)
+    (loanTy? : LLBC.Loan → Option _root_.MiniRust.Ty)
+    {C : SymValCtx} (hnb : C.hasBoxHop = false)
+    {τ : SymTy} {t_root : TyApp} {v_llbc : LLBCVal}
+    {t' : TyApp} {p' : MrPlace} {v_sub : LLBCVal} {rty' : ResolvedTy}
+    (hr' : TyApp.resolve? T pc env.hκ.toInstCtx t' false 64 = .ok rty')
+    (hmatch : SymCtxLoanLayoutsMatch env L loanTy? C τ) :
+    SymCtxOptPlaceTrace env L C τ t_root v_llbc t' (some p') v_sub ∗
+      TraversedLoanPlaceBounds T L loanTy? C ⊢@{IProp GF}
+      (⌜p'.aligned = true⌝ ∗ PlaceInboundsForTy T rty'.ty p') := by
+  iintro ⟨#Htr, #Hloans⟩
+  ihave #Hheap : HeapAllocPlaceBounds (GF := GF) T (fun _ => false) $$ []
+  · iapply (HeapAllocPlaceBounds.empty (GF := GF) (hlc := hlc) (T := T))
+  iapply (SymCtxOptPlaceTrace_inbounds env L loanTy? (fun _ => false) C hr' hmatch
+    (fun hb => by rw [hnb] at hb; cases hb))
+  iframe Htr Hloans Hheap
+
+/-- Direct `basicMemInterp T shared` variant of `SymCtxPlaceTrace_inbounds` requiring ZERO
+    `heapTracked` / `HeapAllocPlaceBounds` (extracting `.box` upper bounds directly from
+    `basicMemInterp T shared` + the `alloc_info` already stored in `SymCtxPlaceTrace`). -/
+theorem SymCtxPlaceTrace_inbounds_of_memInterp (env : HiTypeEnv T GF Eff pc) (L : LLBC.Loan → LLBC.Loan)
+    (loanTy? : LLBC.Loan → Option _root_.MiniRust.Ty)
+    (shared : SharedMem (BasicMem T))
+    (C : SymValCtx) {τ : SymTy} {t_root : TyApp} {p_root : MrPlace} {v_llbc : LLBCVal}
+    {t' : TyApp} {p' : MrPlace} {v_sub : LLBCVal} {rty_root rty' : ResolvedTy}
+    (hr_root : TyApp.resolve? T pc env.hκ.toInstCtx t_root false 64 = .ok rty_root)
+    (hr' : TyApp.resolve? T pc env.hκ.toInstCtx t' false 64 = .ok rty')
+    (hmatch : SymCtxLoanLayoutsMatch env L loanTy? C τ) :
+    basicMemInterp T shared ∗
+      (⌜p_root.aligned = true⌝ ∗ PlaceInboundsForTy T rty_root.ty p_root) ∗
+      SymCtxPlaceTrace env L C τ t_root p_root v_llbc t' p' v_sub ∗
+      TraversedLoanPlaceBounds T L loanTy? C ⊢@{IProp GF}
+    basicMemInterp T shared ∗ (⌜p'.aligned = true⌝ ∗ PlaceInboundsForTy T rty'.ty p') := by
+  induction C generalizing τ t_root p_root v_llbc rty_root with
+  | hole =>
+    unfold SymCtxPlaceTrace; iintro ⟨Hmem, ⟨%hal, #Hinb⟩, %⟨ht_eq, hp_eq, _⟩, _⟩
+    subst ht_eq; subst hp_eq; rw [hr_root] at hr'; injection hr' with hr_eq; subst hr_eq
+    isplitl [Hmem]; · iexact Hmem
+    isplitr; · { ipureintro; exact hal }; · iexact Hinb
+  | slice _ _ _ _ | loanShr _ _ =>
+    unfold SymCtxPlaceTrace; iintro ⟨_, _, %hf, _⟩; exact False.elim hf
+  | tuple pre C_i post ih | variant _ _ _ pre C_i post ih =>
+    unfold SymCtxPlaceTrace TraversedLoanPlaceBounds
+    iintro ⟨Hmem, ⟨%hal_p, #Hinb_p⟩, ⟨%τ_mid, %t_mid, %off, %rty_p, %rty_c, %sz, %subSz, %al, %subAl, %vs, %v_mid,
+      %⟨hstep, _, _, hr_p, hr_c, hlay_p, hlay_c, hfit, hal_sub⟩, #Htr⟩, #Hloans⟩
+    rw [hr_root] at hr_p; injection hr_p with he; subst he
+    have hmatch_i : SymCtxLoanLayoutsMatch env L loanTy? C_i τ_mid := by
+      intro ℓ' ty' hmem; apply hmatch ℓ' ty'; unfold SymCtxLoanTypes; simp only [hstep]; exact hmem
+    ihave #Hinb_c := oph_placeInboundsForTy_offset hlay_p hlay_c hfit (fun _ => hal_sub) $$ Hinb_p
+    iapply (ih (p_root := placeOffset p_root off) hr_c hmatch_i)
+    isplitl [Hmem]; · iexact Hmem
+    isplitr [Htr Hloans]; · { isplitr; · { ipureintro; exact hal_p }; · iexact Hinb_c }
+    iframe Htr Hloans
+  | array et pre C_i post ih =>
+    unfold SymCtxPlaceTrace TraversedLoanPlaceBounds
+    iintro ⟨Hmem, ⟨%hal_p, #Hinb_p⟩, ⟨%τ_mid, %t_mid, %off, %rty_p, %rty_c, %sz, %subSz, %al, %subAl, %vs, %v_mid,
+      %⟨hstep, _, _, _, hr_p, hr_c, hlay_p, hlay_c, hfit, hal_imp⟩, #Htr⟩, #Hloans⟩
+    rw [hr_root] at hr_p; injection hr_p with he; subst he
+    have hmatch_i : SymCtxLoanLayoutsMatch env L loanTy? C_i τ_mid := by
+      intro ℓ' ty' hmem; apply hmatch ℓ' ty'; unfold SymCtxLoanTypes; simp only [hstep]; exact hmem
+    ihave #Hinb_c := oph_placeInboundsForTy_offset hlay_p hlay_c hfit hal_imp $$ Hinb_p
+    iapply (ih (p_root := placeOffset p_root off) hr_c hmatch_i)
+    isplitl [Hmem]; · iexact Hmem
+    isplitr [Htr Hloans]; · { isplitr; · { ipureintro; exact hal_p }; · iexact Hinb_c }
+    iframe Htr Hloans
+  | box C_i ih =>
+    unfold SymCtxPlaceTrace TraversedLoanPlaceBounds
+    iintro ⟨Hmem, _, ⟨%τ_mid, %t_mid, %p_heap, %inner_v, %bid, %rty_c, %subSz, %subAl,
+      %⟨hstep, _, _, _, hal_heap, hpos, hal_sub, hr_c, hlay_c⟩, #Hinfo, #Hlive, #Htr⟩, #Hloans⟩
+    have hmatch_i : SymCtxLoanLayoutsMatch env L loanTy? C_i τ_mid := by
+      intro ℓ' ty' hmem; apply hmatch ℓ' ty'; unfold SymCtxLoanTypes; simp only [hstep]; exact hmem
+    icases (basicMemInterp_alloc_info_inBounds (GF := GF)
+      shared bid .Heap p_heap.ptr.thin_pointer.addr subSz subAl) $$ [Hmem] with ⟨Hmem, %hinb_end⟩
+    · iframe Hmem Hinfo
+    ihave #Hinb_c := oph_placeInboundsForTy_heap hlay_c hpos hal_sub hinb_end $$ Hlive
+    iapply (ih hr_c hmatch_i)
+    isplitl [Hmem]; · iexact Hmem
+    isplitr [Htr Hloans]; · { isplitr; · { ipureintro; exact hal_heap }; · iexact Hinb_c }
+    iframe Htr Hloans
+  | borrowMut ℓ C_i ih =>
+    unfold SymCtxPlaceTrace TraversedLoanPlaceBounds
+    iintro ⟨Hmem, _, ⟨%τ_mid, %t_mid, %p_mid, %v_in, %rty_c, %⟨hstep, hcomp_c, _, hr_c⟩, #Haddr, #Htr⟩,
+      ⟨#Hlk, #Hloans⟩⟩
+    have hhead : (ℓ, τ_mid) ∈ SymCtxLoanTypes env.krate (.borrowMut ℓ C_i) τ := by
+      unfold SymCtxLoanTypes; simp [hstep]
+    obtain ⟨ty_mr, hloan_ty, hlay_fn⟩ := hmatch ℓ τ_mid hhead
+    have hlay_eq : ty_mr.layout? T = rty_c.ty.layout? T := hlay_fn t_mid rty_c hcomp_c hr_c
+    have hmatch_i : SymCtxLoanLayoutsMatch env L loanTy? C_i τ_mid := by
+      intro ℓ' ty' hmem; apply hmatch ℓ' ty'
+      unfold SymCtxLoanTypes; simp only [hstep]; exact List.mem_cons_of_mem _ hmem
+    ihave Hpure_l : ⌜loanTy? (L ℓ) = some ty_mr⌝ $$ []
+    · ipureintro; exact hloan_ty
+    icases Hlk $$ %ty_mr %p_mid Hpure_l Haddr with ⟨%hal_mid, #Hinb_mr⟩
+    ihave #Hinb_c := PlaceInboundsForTy_of_layout_eq hlay_eq p_mid $$ Hinb_mr
+    iapply (ih hr_c hmatch_i)
+    isplitl [Hmem]; · iexact Hmem
+    isplitr [Htr Hloans]; · { isplitr; · { ipureintro; exact hal_mid }; · iexact Hinb_c }
+    iframe Htr Hloans
+
+/-- Direct `basicMemInterp T shared` variant of `SymCtxOptPlaceTrace_inbounds` requiring ZERO
+    `heapTracked` / `HeapAllocPlaceBounds`. -/
+theorem SymCtxOptPlaceTrace_inbounds_of_memInterp (env : HiTypeEnv T GF Eff pc) (L : LLBC.Loan → LLBC.Loan)
+    (loanTy? : LLBC.Loan → Option _root_.MiniRust.Ty)
+    (shared : SharedMem (BasicMem T))
+    (C : SymValCtx) {τ : SymTy} {t_root : TyApp} {v_llbc : LLBCVal}
+    {t' : TyApp} {p' : MrPlace} {v_sub : LLBCVal} {rty' : ResolvedTy}
+    (hr' : TyApp.resolve? T pc env.hκ.toInstCtx t' false 64 = .ok rty')
+    (hmatch : SymCtxLoanLayoutsMatch env L loanTy? C τ) :
+    basicMemInterp T shared ∗
+      SymCtxOptPlaceTrace env L C τ t_root v_llbc t' (some p') v_sub ∗
+      TraversedLoanPlaceBounds T L loanTy? C ⊢@{IProp GF}
+    basicMemInterp T shared ∗ (⌜p'.aligned = true⌝ ∗ PlaceInboundsForTy T rty'.ty p') := by
+  induction C generalizing τ t_root v_llbc with
+  | hole => unfold SymCtxOptPlaceTrace; iintro ⟨_, %⟨_, hnone, _⟩, _⟩; cases hnone
+  | slice _ _ _ _ | loanShr _ _ => unfold SymCtxOptPlaceTrace; iintro ⟨_, %hf, _⟩; exact False.elim hf
+  | tuple _ C_i _ ih | variant _ _ _ _ C_i _ ih | array _ _ C_i _ ih =>
+    unfold SymCtxOptPlaceTrace TraversedLoanPlaceBounds
+    iintro ⟨Hmem, ⟨%τ_mid, %t_mid, %vs, %v_mid, %⟨hstep, _, _⟩, #Htr⟩, #Hloans⟩
+    have hmatch_i : SymCtxLoanLayoutsMatch env L loanTy? C_i τ_mid := by
+      intro ℓ' ty' hmem; apply hmatch ℓ' ty'; unfold SymCtxLoanTypes; simp only [hstep]; exact hmem
+    iapply (ih hmatch_i); iframe Hmem Htr Hloans
+  | box C_i _ =>
+    unfold SymCtxOptPlaceTrace TraversedLoanPlaceBounds
+    iintro ⟨Hmem, ⟨%τ_mid, %t_mid, %p_heap, %p_out, %inner_v, %bid, %rty_c, %subSz, %subAl,
+      %⟨hstep, hp_eq, _, _, _, hal_heap, hpos, hal_sub, hr_c, hlay_c⟩, #Hinfo, #Hlive, #Htr⟩, #Hloans⟩
+    injection hp_eq with hp'; subst hp'
+    have hmatch_i : SymCtxLoanLayoutsMatch env L loanTy? C_i τ_mid := by
+      intro ℓ' ty' hmem; apply hmatch ℓ' ty'; unfold SymCtxLoanTypes; simp only [hstep]; exact hmem
+    icases (basicMemInterp_alloc_info_inBounds (GF := GF)
+      shared bid .Heap p_heap.ptr.thin_pointer.addr subSz subAl) $$ [Hmem] with ⟨Hmem, %hinb_end⟩
+    · iframe Hmem Hinfo
+    ihave #Hinb_c := oph_placeInboundsForTy_heap hlay_c hpos hal_sub hinb_end $$ Hlive
+    iapply (SymCtxPlaceTrace_inbounds_of_memInterp env L loanTy? shared C_i hr_c hr' hmatch_i)
+    isplitl [Hmem]; · iexact Hmem
+    isplitr [Htr Hloans]; · { isplitr; · { ipureintro; exact hal_heap }; · iexact Hinb_c }
+    iframe Htr Hloans
+  | borrowMut ℓ C_i _ =>
+    unfold SymCtxOptPlaceTrace TraversedLoanPlaceBounds
+    iintro ⟨Hmem, ⟨%τ_mid, %t_mid, %p_mid, %p_out, %v_in, %rty_c,
+      %⟨hstep, hcomp_c, hp_eq, _, hr_c⟩, #Haddr, #Htr⟩, ⟨#Hlk, #Hloans⟩⟩
     injection hp_eq with hp'; subst hp'
     have hhead : (ℓ, τ_mid) ∈ SymCtxLoanTypes env.krate (.borrowMut ℓ C_i) τ := by
       unfold SymCtxLoanTypes; simp [hstep]
@@ -2378,10 +2902,12 @@ theorem SymCtxOptPlaceTrace_inbounds (env : HiTypeEnv T GF Eff pc) (L : LLBC.Loa
       unfold SymCtxLoanTypes; simp only [hstep]; exact List.mem_cons_of_mem _ hmem
     ihave Hpure_l : ⌜loanTy? (L ℓ) = some ty_mr⌝ $$ []
     · ipureintro; exact hloan_ty
-    ihave #Hinb_mr := Hlk $$ %ty_mr %p_mid Hpure_l Haddr
+    icases Hlk $$ %ty_mr %p_mid Hpure_l Haddr with ⟨%hal_mid, #Hinb_mr⟩
     ihave #Hinb_c := PlaceInboundsForTy_of_layout_eq hlay_eq p_mid $$ Hinb_mr
-    iapply (SymCtxPlaceTrace_inbounds env L loanTy? C_i hr_c hr' hmatch_i)
-    iframe Hinb_c Htr Hloans Hheap
+    iapply (SymCtxPlaceTrace_inbounds_of_memInterp env L loanTy? shared C_i hr_c hr' hmatch_i)
+    isplitl [Hmem]; · iexact Hmem
+    isplitr [Htr Hloans]; · { isplitr; · { ipureintro; exact hal_mid }; · iexact Hinb_c }
+    iframe Htr Hloans
 
 end SymCtxPlaceTraceAndHelpers
 
@@ -2406,7 +2932,8 @@ private example {T : Type} [Target T] {GF : BundledGFunctors} {hlc : HasLC}
 
 /-- Non-vacuity canary for `[P1-1]`: `LoanPlaceBounds T loanTy?` discharges
     `TraversedLoanPlaceBounds T L loanTy? (.borrowMut ℓ .hole)` and derives
-    `PlaceInboundsForTy T rty'.ty p'` along `C = .borrowMut ℓ .hole` querying ONLY `loanTy? (L ℓ)`. -/
+    `⌜p'.aligned = true⌝ ∗ PlaceInboundsForTy T rty'.ty p'` along `C = .borrowMut ℓ .hole`
+    querying ONLY `loanTy? (L ℓ)`. -/
 private example {T : Type} [Target T] {GF : BundledGFunctors} {hlc : HasLC}
     [InvGS_gen hlc GF] [BasicMemGS T GF] [LLBCBaseGS GF]
     {Eff : _root_.ITree.Effect.{0}} {pc : ProgCtx T}
@@ -2417,16 +2944,48 @@ private example {T : Type} [Target T] {GF : BundledGFunctors} {hlc : HasLC}
     (hr_root : TyApp.resolve? T pc env.hκ.toInstCtx t_root false 64 = .ok rty_root)
     (hr' : TyApp.resolve? T pc env.hκ.toInstCtx t' false 64 = .ok rty')
     (hmatch : SymCtxLoanLayoutsMatch env L loanTy? (.borrowMut ℓ .hole) (.ref ρ innerTy .Mut)) :
-    PlaceInboundsForTy T rty_root.ty p_root ∗
+    (⌜p_root.aligned = true⌝ ∗ PlaceInboundsForTy T rty_root.ty p_root) ∗
       SymCtxPlaceTrace env L (.borrowMut ℓ .hole) (.ref ρ innerTy .Mut)
         t_root p_root (.borrowMut (L ℓ) v_in) t' p' v_in ∗
       (□ ∀ (ℓ_phys : LLBC.Loan) (ty_mr : _root_.MiniRust.Ty) (p : MrPlace),
-        ⌜loanTy? ℓ_phys = some ty_mr⌝ -∗ (ℓ_phys ↦addr p) -∗ PlaceInboundsForTy T ty_mr p)
-      ⊢@{IProp GF} PlaceInboundsForTy T rty'.ty p' := by
+        ⌜loanTy? ℓ_phys = some ty_mr⌝ -∗ (ℓ_phys ↦addr p) -∗
+        (⌜p.aligned = true⌝ ∗ PlaceInboundsForTy T ty_mr p))
+      ⊢@{IProp GF} (⌜p'.aligned = true⌝ ∗ PlaceInboundsForTy T rty'.ty p') := by
   iintro ⟨#Hinb, #Htr, #Horacle⟩
   ihave #Hloans := TraversedLoanPlaceBounds_of_oracle L loanTy? (.borrowMut ℓ .hole) $$ Horacle
   iapply (SymCtxPlaceTrace_inbounds_noBox env L loanTy? rfl hr_root hr' hmatch)
   iframe Hinb Htr Hloans
+
+/-- Non-vacuity canary for `[P1-OPH-1]`: constructs `HeapAllocPlaceBounds` from `emp` via
+    `HeapAllocPlaceBounds.empty` + `HeapAllocPlaceBounds.insert` (NO `HeapAllocPlaceBounds` premise!)
+    and derives `⌜p'.aligned = true⌝ ∗ PlaceInboundsForTy T rty'.ty p'` across `C = .box .hole`. -/
+private example {T : Type} [Target T] {GF : BundledGFunctors} {hlc : HasLC}
+    [InvGS_gen hlc GF] [BasicMemGS T GF] [LLBCBaseGS GF]
+    {Eff : _root_.ITree.Effect.{0}} {pc : ProgCtx T}
+    (env : HiTypeEnv T GF Eff pc) (L : LLBC.Loan → LLBC.Loan)
+    (innerTy : SymTy) (bid : AllocId) (sz : Size) (al : Align)
+    {t_root t' : TyApp} {p_root p_heap p' : MrPlace} {rty_root rty' : ResolvedTy}
+    (hprov : p_heap.ptr.thin_pointer.provenance = some (bid, ()))
+    (hinb_alloc : SpecInt.inBounds (p_heap.ptr.thin_pointer.addr + sz.bytes) .Unsigned (Target.ptrSize T) = true)
+    (hr_root : TyApp.resolve? T pc env.hκ.toInstCtx t_root false 64 = .ok rty_root)
+    (hr' : TyApp.resolve? T pc env.hκ.toInstCtx t' false 64 = .ok rty') :
+    alloc_info (T := T) bid .Heap p_heap.ptr.thin_pointer.addr sz al ∗
+      (⌜p_root.aligned = true⌝ ∗ PlaceInboundsForTy T rty_root.ty p_root) ∗
+      SymCtxPlaceTrace env L (.box .hole) (.box innerTy)
+        t_root p_root (.box p_heap (.int 0)) t' p' (.int 0)
+      ⊢@{IProp GF} (⌜p'.aligned = true⌝ ∗ PlaceInboundsForTy T rty'.ty p') := by
+  iintro ⟨#Hinfo, #Hinb, #Htr⟩
+  ihave #Hhb0 : HeapAllocPlaceBounds (GF := GF) T (fun _ => false) $$ []
+  · iapply (HeapAllocPlaceBounds.empty (GF := GF) (hlc := hlc) (T := T))
+  ihave #Hhb := (HeapAllocPlaceBounds.insert (GF := GF) (hlc := hlc)
+    bid p_heap.ptr.thin_pointer.addr sz al hinb_alloc) $$ Hhb0 Hinfo
+  ihave #Hloans : TraversedLoanPlaceBounds T L (fun _ => none) (.box .hole) $$ []
+  · iapply (TraversedLoanPlaceBounds_of_noBorrow L (fun _ => none) rfl)
+  iapply (SymCtxPlaceTrace_inbounds (v_llbc := .box p_heap (.int 0)) env L (fun _ => none)
+    (fun b => if b == bid then true else false) (.box .hole) hr_root hr'
+    (SymCtxLoanLayoutsMatch_of_noBorrow env L (fun _ => none) rfl (.box innerTy))
+    (fun _ => by simp [LLBCVal.boxAllocsTracked, hprov]))
+  iframe Hinb Htr Hloans Hhb
 
 end CoreSanityCanaries
 

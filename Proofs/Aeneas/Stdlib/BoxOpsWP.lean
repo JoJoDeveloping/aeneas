@@ -30,7 +30,13 @@ namespace Aeneas.Stdlib
 
 open _root_.Iris _root_.Iris.Std _root_.Iris.Algebra _root_.Iris.BI _root_.Iris.ProofMode
 open _root_.IrisITree
-open _root_.Specr _root_.MiniRust _root_.MiniRust.Poly _root_.MiniRust.Iris _root_.MiniRust.LLBC
+open _root_.Specr _root_.MiniRust _root_.MiniRust.Poly _root_.MiniRust.Iris
+open _root_.MiniRust.LLBC (TypeDeclId FunDeclId GlobalDeclId TraitDeclId TraitImplId VariantId
+  FieldId LocalId BbId TypeVarId ConstVarId TraitClauseId AssocTypeId AssocConstId MethodId IntTy
+  UIntTy IntegerTy IntegerValue ScalarTy TargetInfo RefKind BuiltinTy DbVar OverflowMode BinOp
+  BorrowKind BuiltinFunId NullOp DropKind ItemMeta MarkerTraits GlobalReloc RawDiscriminator
+  RawReprOptions RuntimeChecks TypePattern FnPtr)
+open _root_.MiniRust.LLBC.Reg (Crate FunDecl TypeDecl)
 open _root_.LLBC _root_.LLBC.Poly _root_.LLBC.IrisExt _root_.LLBC.Showcases
 open _root_.Aeneas.HiRel _root_.Aeneas.IrisWP _root_.Aeneas.Sym _root_.Aeneas.ITree
 
@@ -212,17 +218,17 @@ private theorem ownCallValListCore_singleton_eq {krate : Crate} {fd : FunDecl}
     (opaqueSpec : OpaqueBorrowAdtSpec T GF Eff pc)
     (γt : LLBCThreadId) (τ₀ : SymTy) {xs : List SymTy} (h_in : xs = [τ₀])
     (a₀ : ctx.carrier τ₀) (args : SpecList (MrValue × _root_.MiniRust.Ty)) (cur₀ : CallBindCursor T GF Eff pc) :
-    ownCallValListCore env ctx bridge opaqueSpec γt 32 false false xs [⟨τ₀, a₀⟩] args cur₀ =
-      ownCallValListCore env ctx bridge opaqueSpec γt 32 false false [τ₀] [⟨τ₀, a₀⟩] args cur₀ := by
+    ownCallValListCore env ctx bridge opaqueSpec γt 32 false xs [⟨τ₀, a₀⟩] args cur₀ =
+      ownCallValListCore env ctx bridge opaqueSpec γt 32 false [τ₀] [⟨τ₀, a₀⟩] args cur₀ := by
   subst h_in; rfl
 
 private theorem ownCallValCore_borrowFree {krate : Crate} {fd : FunDecl}
     (env : HiTypeEnv T GF Eff pc) (ctx : PolyTyCtx Eff krate fd) (bridge : HiCarrierBridge env ctx)
     (opaqueSpec : OpaqueBorrowAdtSpec T GF Eff pc)
-    (γt : LLBCThreadId) (underMut inProjAdt : Bool) (τ : SymTy) (a_l1 : ctx.carrier τ)
+    (γt : LLBCThreadId) (underMut : Bool) (τ : SymTy) (a_l1 : ctx.carrier τ)
     (mv : MrValue) (ty_mr : _root_.MiniRust.Ty) (cur : CallBindCursor T GF Eff pc)
     (hnb : τ.hasBorrows = false) :
-    ownCallValCore env ctx bridge opaqueSpec γt 32 underMut inProjAdt τ a_l1 mv ty_mr cur =
+    ownCallValCore env ctx bridge opaqueSpec γt 32 underMut τ a_l1 mv ty_mr cur =
       OwnBorrowFreeArg env ctx bridge γt τ a_l1 mv ty_mr := by
   rw [ownCallValCore.eq_def]; simp [hnb]
 
@@ -233,7 +239,7 @@ private theorem ownCallValCore_ref_shr_borrowFree {krate : Crate} {fd : FunDecl}
     (a_l1 : ctx.carrier (.ref ρ inner .Shared))
     (mv : MrValue) (ty_mr : _root_.MiniRust.Ty) (cur : CallBindCursor T GF Eff pc)
     (hnb : inner.hasBorrows = false) :
-    ownCallValCore env ctx bridge opaqueSpec γt 32 underMut false (.ref ρ inner .Shared) a_l1 mv ty_mr cur =
+    ownCallValCore env ctx bridge opaqueSpec γt 32 underMut (.ref ρ inner .Shared) a_l1 mv ty_mr cur =
       let (ob, _) := popCallShrBind cur ρ
       match ob with
       | none => iprop(⌜False⌝)
@@ -265,7 +271,7 @@ private theorem ownCallValCore_ref_shr_elim {krate : Crate} {fd : FunDecl}
     (hnb : inner.hasBorrows = false)
     (hpop : popCallShrBind cur ρ = (some b, cur₁))
     {H_in : HiTyRel T GF Eff pc} (hres : env.resolve? inner = some H_in) :
-    ownCallValCore env ctx bridge opaqueSpec γt 32 false false (.ref ρ inner .Shared) a_l1 mv ty_mr cur ⊢@{IProp GF}
+    ownCallValCore env ctx bridge opaqueSpec γt 32 false (.ref ρ inner .Shared) a_l1 mv ty_mr cur ⊢@{IProp GF}
       iprop(∃ hH : b.H_in = H_in,
         ⌜mv = .Ptr b.place.ptr ∧
           ty_mr = .Ptr (.Ref .Immutable H_in.semInterp.resolvedTy.pointee) ∧
@@ -290,7 +296,7 @@ private theorem ownCallValCore_ref_shr_none_false {krate : Crate} {fd : FunDecl}
     (mv : MrValue) (ty_mr : _root_.MiniRust.Ty) (cur cur₁ : CallBindCursor T GF Eff pc)
     (hnb : inner.hasBorrows = false)
     (hpop : popCallShrBind cur ρ = (none, cur₁)) :
-    ownCallValCore env ctx bridge opaqueSpec γt 32 false false (.ref ρ inner .Shared) a_l1 mv ty_mr cur ⊢@{IProp GF}
+    ownCallValCore env ctx bridge opaqueSpec γt 32 false (.ref ρ inner .Shared) a_l1 mv ty_mr cur ⊢@{IProp GF}
       iprop(⌜False⌝) := by
   rw [ownCallValCore_ref_shr_borrowFree env ctx bridge opaqueSpec γt false ρ inner a_l1 mv ty_mr cur hnb, hpop]
 
@@ -301,7 +307,7 @@ private theorem ownCallValCore_ref_mut_borrowFree {krate : Crate} {fd : FunDecl}
     (a_l1 : ctx.carrier (.ref ρ inner .Mut))
     (mv : MrValue) (ty_mr : _root_.MiniRust.Ty) (cur : CallBindCursor T GF Eff pc)
     (hne : ρ ≠ .erased) (hnb : inner.hasBorrows = false) :
-    ownCallValCore env ctx bridge opaqueSpec γt 32 underMut false (.ref ρ inner .Mut) a_l1 mv ty_mr cur =
+    ownCallValCore env ctx bridge opaqueSpec γt 32 underMut (.ref ρ inner .Mut) a_l1 mv ty_mr cur =
       let (ob, _) := popCallMutBind underMut cur ρ
       match ob with
       | none => iprop(⌜False⌝)
@@ -335,7 +341,7 @@ private theorem ownCallValCore_ref_mut_elim {krate : Crate} {fd : FunDecl}
     (hne : ρ ≠ .erased) (hnb : inner.hasBorrows = false)
     (hpop : popCallMutBind false cur ρ = (some b, cur₁))
     {H_in : HiTyRel T GF Eff pc} (hres : env.resolve? inner = some H_in) :
-    ownCallValCore env ctx bridge opaqueSpec γt 32 false false (.ref ρ inner .Mut) a_l1 mv ty_mr cur ⊢@{IProp GF}
+    ownCallValCore env ctx bridge opaqueSpec γt 32 false (.ref ρ inner .Mut) a_l1 mv ty_mr cur ⊢@{IProp GF}
       iprop(∃ (v_in : LLBCVal) (a_hi : H_in.HiTy),
         ⌜mv = .Ptr b.place.ptr ∧
           ty_mr = .Ptr (.Ref .Mutable H_in.semInterp.resolvedTy.pointee) ∧
@@ -361,7 +367,7 @@ private theorem ownCallValCore_ref_mut_none_false {krate : Crate} {fd : FunDecl}
     (mv : MrValue) (ty_mr : _root_.MiniRust.Ty) (cur cur₁ : CallBindCursor T GF Eff pc)
     (hne : ρ ≠ .erased) (hnb : inner.hasBorrows = false)
     (hpop : popCallMutBind false cur ρ = (none, cur₁)) :
-    ownCallValCore env ctx bridge opaqueSpec γt 32 false false (.ref ρ inner .Mut) a_l1 mv ty_mr cur ⊢@{IProp GF}
+    ownCallValCore env ctx bridge opaqueSpec γt 32 false (.ref ρ inner .Mut) a_l1 mv ty_mr cur ⊢@{IProp GF}
       iprop(⌜False⌝) := by
   rw [ownCallValCore_ref_mut_borrowFree env ctx bridge opaqueSpec γt false ρ inner a_l1 mv ty_mr cur hne hnb, hpop]
 
@@ -392,7 +398,7 @@ private theorem ownCallArgs_singleton_args {krate : Crate} {fd : FunDecl}
          iprop(⌜ok = true ∧ ∀ ρ, cur_rem.mutBinds ρ = [] ∧ cur_rem.nestedMutBinds ρ = [] ∧
              cur_rem.shrBinds ρ = [] ∧ cur_rem.compoundShrBinds ρ = [] ∧
              cur_rem.projMutBinds ρ = [] ∧ cur_rem.nestedProjMutBinds ρ = []⌝ ∗
-           ownCallValCore env ctx bridge opaqueSpec γt 32 false false τ₀ a₀ mv ty_mr binds.toCursor)) := by
+           ownCallValCore env ctx bridge opaqueSpec γt 32 false τ₀ a₀ mv ty_mr binds.toCursor)) := by
   unfold OwnCallArgs
   dsimp only
   rw [unpackRightProd_singleton ctx h_in binds.a_args,
@@ -538,9 +544,9 @@ private theorem ownCallRet_ref_mut_intro {krate : Crate} {fd : FunDecl}
   have h_core_eq :
       ∀ (τ₁ τ₂ : SymTy) (hτ : τ₁ = τ₂) (a₁ : ctx.carrier τ₁) (a₂ : ctx.carrier τ₂),
         HEq a₁ a₂ →
-        ownCallValCore env ctx bridge opaqueSpec γt 32 false false τ₁ a₁ rv
+        ownCallValCore env ctx bridge opaqueSpec γt 32 false τ₁ a₁ rv
             (.Ptr (.Ref .Mutable H_T.semInterp.resolvedTy.pointee)) retCur =
-          ownCallValCore env ctx bridge opaqueSpec γt 32 false false τ₂ a₂ rv
+          ownCallValCore env ctx bridge opaqueSpec γt 32 false τ₂ a₂ rv
             (.Ptr (.Ref .Mutable H_T.semInterp.resolvedTy.pointee)) retCur := by
     intro τ₁ τ₂ hτ a₁ a₂ he
     subst hτ; cases he; rfl
@@ -622,14 +628,14 @@ private theorem ownCallRet_box_typeVar0_intro {krate : Crate} {fd : FunDecl}
   have h_core_eq :
       ∀ (τ₁ τ₂ : SymTy) (hτ : τ₁ = τ₂) (a₁ : ctx.carrier τ₁) (a₂ : ctx.carrier τ₂),
         HEq a₁ a₂ →
-        ownCallValCore env ctx bridge opaqueSpec γt 32 false false τ₁ a₁ rv
+        ownCallValCore env ctx bridge opaqueSpec γt 32 false τ₁ a₁ rv
             (boxHiTyRel H_T hsized).semInterp.resolvedTy.ty {} =
-          ownCallValCore env ctx bridge opaqueSpec γt 32 false false τ₂ a₂ rv
+          ownCallValCore env ctx bridge opaqueSpec γt 32 false τ₂ a₂ rv
             (boxHiTyRel H_T hsized).semInterp.resolvedTy.ty {} := by
     intro τ₁ τ₂ hτ a₁ a₂ he
     subst hτ; cases he; rfl
   rw [h_pop_eq, h_core_eq _ _ h_out a_ret (cast (by rw [h_out]) a_ret) (cast_heq _ _).symm,
-      ownCallValCore_borrowFree env ctx bridge opaqueSpec γt false false (.box (.typeVar 0)) _ rv _ {} hbx_nb]
+      ownCallValCore_borrowFree env ctx bridge opaqueSpec γt false (.box (.typeVar 0)) _ rv _ {} hbx_nb]
   dsimp only
   isplitr; · ipureintro; exact ⟨rfl, fun _ => ⟨rfl, rfl, rfl, rfl, rfl, rfl⟩⟩
   unfold OwnBorrowFreeArg
@@ -680,9 +686,9 @@ private theorem ownCallRet_ref_shr_intro {krate : Crate} {fd : FunDecl}
   have h_core_eq :
       ∀ (τ₁ τ₂ : SymTy) (hτ : τ₁ = τ₂) (a₁ : ctx.carrier τ₁) (a₂ : ctx.carrier τ₂),
         HEq a₁ a₂ →
-        ownCallValCore env ctx bridge opaqueSpec γt 32 false false τ₁ a₁ rv
+        ownCallValCore env ctx bridge opaqueSpec γt 32 false τ₁ a₁ rv
             (.Ptr (.Ref .Immutable H_T.semInterp.resolvedTy.pointee)) retCur =
-          ownCallValCore env ctx bridge opaqueSpec γt 32 false false τ₂ a₂ rv
+          ownCallValCore env ctx bridge opaqueSpec γt 32 false τ₂ a₂ rv
             (.Ptr (.Ref .Immutable H_T.semInterp.resolvedTy.pointee)) retCur := by
     intro τ₁ τ₂ hτ a₁ a₂ he
     subst hτ; cases he; rfl
@@ -1109,7 +1115,7 @@ private theorem boxNew_valid_ret_cast_eq
   have he := boxNew_itree_eq_core_of_valid hvalid info hinf hsigIn hsigOut hnoMut hnt hadt lay_T hlay_ctx a_args
   simpa [hvl] using he
 
-/-- Lift `boxNewCoreSpec` (for valid non-ZST `lay_T = rustLayoutOfSized sz al`) directly
+/-- Lift `boxNewCoreSpec` (for valid non-ZST `lay_T = boxRustLayoutOfSized sz al`) directly
     into `OwnStateSpecs.aeneasPolyFnSpec` for `boxNewPolyITreeModel`.
     Takes `hvalid : ValidHiInst` strictly as a parameter and projects fields (`hvalid.env`,
     `hvalid.ctx`, `hvalid.bridge`). -/
@@ -1129,14 +1135,14 @@ theorem boxNew_aeneasPolyFnSpec_of_core
     (hsized : H_T.semInterp.resolvedTy.pointee.layout.isSized = true)
     {sz : Size} {al : Align}
     (_hlay_el : H_T.semInterp.resolvedTy.ty.layout? T = some (.Sized sz al))
-    (hlay_ctx : hvalid.ctx.layouts ⟨0, hnt⟩ = rustLayoutOfSized sz al)
-    (hvl : validNonZstBoxLayout (rustLayoutOfSized sz al) = true)
+    (hlay_ctx : hvalid.ctx.layouts ⟨0, hnt⟩ = boxRustLayoutOfSized sz al)
+    (hvl : validNonZstBoxLayout (boxRustLayoutOfSized sz al) = true)
     (binds : AeneasCallBinds T GF Eff pc hvalid.ctx info)
     (func : Function)
     (opaqueSpec : OpaqueBorrowAdtSpec T GF Eff pc := OpaqueBorrowAdtSpec.empty) :
     (∀ (x : H_T.HiTy) (Ψ : H_T.HiTy → IProp GF),
       lfn_wp pc TermPost func
-        (boxNewBoxHiTyRelSpec H_T hsized MSpecs TermPost x (rustLayoutOfSized sz al) Ψ)) ⊢@{IProp GF}
+        (boxNewBoxHiTyRelSpec H_T hsized MSpecs TermPost x (boxRustLayoutOfSized sz al) Ψ)) ⊢@{IProp GF}
       lfn_wp pc TermPost func
         (aeneasPolyFnSpec MSpecs TermPost hvalid info hinf
           (boxNewPolyITreeModel info hinf hsigIn hsigOut hnoMut hnt) binds hadt opaqueSpec) := by
@@ -1153,7 +1159,7 @@ theorem boxNew_aeneasPolyFnSpec_of_core
     ⟨%in_mv, %ty_in, %hargs_eq, %_hrem, Harg_hd⟩
   subst hargs_eq
   irevert Harg_hd
-  rw [ownCallValCore_borrowFree hvalid.env hvalid.ctx hvalid.bridge opaqueSpec γt false false
+  rw [ownCallValCore_borrowFree hvalid.env hvalid.ctx hvalid.bridge opaqueSpec γt false
       (.typeVar 0) _ in_mv ty_in binds.toCursor hnb0]
   iintro Harg_hd
   icases (ownBorrowFreeArg_elim hvalid.env hvalid.ctx hvalid.bridge γt (.typeVar 0) _ in_mv ty_in hres_T) $$ Harg_hd with
@@ -1175,10 +1181,10 @@ theorem boxNew_aeneasPolyFnSpec_of_core
             (cast (box_paramTuple_eq_of_hinf hvalid hinf hadt).symm binds.a_args)))
         binds.Ψ =
       wpWith (MSpecs γt) ⊤ TermPost
-        (box_new_itree (Eff := Eff) (rustLayoutOfSized sz al) a_hi)
+        (box_new_itree (Eff := Eff) (boxRustLayoutOfSized sz al) a_hi)
         (fun _ => binds.Ψ res_val) := by
     rw [boxNew_valid_ret_cast_eq hvalid info hinf hsigIn hsigOut hnoMut hnt hadt
-      (rustLayoutOfSized sz al) hlay_ctx hvl binds.a_args]
+      (boxRustLayoutOfSized sz al) hlay_ctx hvl binds.a_args]
     rw [wpWith_pure, wpWith_box_new_itree_valid_eq a_hi hvl]
   irevert Hwp; rw [hwp_eq]; iintro Hwp
   ihave Hbx := Hcore $$ %a_hi %(fun _ => binds.Ψ res_val)
@@ -1251,6 +1257,7 @@ noncomputable def mkBoxNewExternFunCharon
     (hCoreValid :
       sglob.inv ∗ □ ▷ CrateFnSpecsCharon pc tbl TermPost MSpecs krate fnEnv ⊢@{IProp GF}
         ∀ (hvalid : ValidHiInst T GF Eff pc krate fd adtMap aliasFuel l1Env)
+          (_hinst : fnEnv.instValid hvalid)
           (fnName : FnName) (mfn : MiniRust.Function)
           (H_T : HiTyRel T GF Eff pc)
           (hsized : H_T.semInterp.resolvedTy.pointee.layout.isSized = true)
@@ -1259,14 +1266,15 @@ noncomputable def mkBoxNewExternFunCharon
             pc.env.prog.functions.get fnName = some mfn ∧
             hvalid.env.resolve? (.typeVar 0) = some H_T ∧
             H_T.semInterp.resolvedTy.ty.layout? T = some (.Sized sz al) ∧
-            hvalid.ctx.layouts ⟨0, hnt⟩ = rustLayoutOfSized sz al ∧
-            validNonZstBoxLayout (rustLayoutOfSized sz al) = true⌝ -∗
+            hvalid.ctx.layouts ⟨0, hnt⟩ = boxRustLayoutOfSized sz al ∧
+            validNonZstBoxLayout (boxRustLayoutOfSized sz al) = true⌝ -∗
           ∀ (x : H_T.HiTy) (Ψ : H_T.HiTy → IProp GF),
             lfn_wp pc TermPost mfn
-              (boxNewBoxHiTyRelSpec H_T hsized MSpecs TermPost x (rustLayoutOfSized sz al) Ψ))
+              (boxNewBoxHiTyRelSpec H_T hsized MSpecs TermPost x (boxRustLayoutOfSized sz al) Ψ))
     (hAbortBranch :
       sglob.inv ∗ □ ▷ CrateFnSpecsCharon pc tbl TermPost MSpecs krate fnEnv ⊢@{IProp GF}
         ∀ (hvalid : ValidHiInst T GF Eff pc krate fd adtMap aliasFuel l1Env)
+          (_hinst : fnEnv.instValid hvalid)
           (hadt : hvalid.ctx.adtMap = adtMap)
           (fnName : FnName) (mfn : MiniRust.Function)
           (binds : AeneasCallBinds T GF Eff pc hvalid.ctx info)
@@ -1276,13 +1284,14 @@ noncomputable def mkBoxNewExternFunCharon
             pc.env.prog.functions.get fnName = some mfn ∧
             hvalid.env.resolve? (.typeVar 0) = some H_T ∧
             H_T.semInterp.resolvedTy.ty.layout? T = some (.Sized sz al) ∧
-            hvalid.ctx.layouts ⟨0, hnt⟩ = rustLayoutOfSized sz al ∧
-            validNonZstBoxLayout (rustLayoutOfSized sz al) = false⌝ -∗
+            hvalid.ctx.layouts ⟨0, hnt⟩ = boxRustLayoutOfSized sz al ∧
+            validNonZstBoxLayout (boxRustLayoutOfSized sz al) = false⌝ -∗
           lfn_wp pc TermPost mfn
             (aeneasPolyFnSpec MSpecs TermPost hvalid info hinf
               (boxNewPolyITreeModel info hinf hsigIn hsigOut hnoMut hnt) binds hadt fnEnv.opaqueSpec))
     (hResolved :
       ∀ (hvalid : ValidHiInst T GF Eff pc krate fd adtMap aliasFuel l1Env)
+        (_hinst : fnEnv.instValid hvalid)
         (_hadt : hvalid.ctx.adtMap = adtMap) (fnName : FnName) (mfn : MiniRust.Function),
         tbl.fnOfKey { funId := funId, env := hvalid.hκ.monoEnv } = some fnName →
         pc.env.prog.functions.get fnName = some mfn →
@@ -1290,7 +1299,7 @@ noncomputable def mkBoxNewExternFunCharon
           (sz : Size) (al : Align),
           hvalid.env.resolve? (.typeVar 0) = some H_T ∧
           H_T.semInterp.resolvedTy.ty.layout? T = some (.Sized sz al) ∧
-          hvalid.ctx.layouts ⟨0, hnt⟩ = rustLayoutOfSized sz al) :
+          hvalid.ctx.layouts ⟨0, hnt⟩ = boxRustLayoutOfSized sz al) :
     ExternFunCharon T GF Eff pc sglob tbl TermPost MSpecs krate fnEnv where
   funId     := funId
   fd        := fd
@@ -1303,16 +1312,16 @@ noncomputable def mkBoxNewExternFunCharon
   pureShrOk := true
   fModel    := boxNewPolyITreeModel info hinf hsigIn hsigOut hnoMut hnt
   hSound    := by
-    iintro ⟨#Hsglob, #Hspecs⟩ %hvalid %hadt %fnName %mfn %binds ⟨%hkey, %hfn⟩
-    obtain ⟨H_T, hsized, sz, al, hres_T, hlay_el, hlay_ctx⟩ := hResolved hvalid hadt fnName mfn hkey hfn
-    cases hvl : validNonZstBoxLayout (rustLayoutOfSized sz al)
-    · iapply hAbortBranch $$ [Hsglob Hspecs] %hvalid %hadt %fnName %mfn %binds %H_T %sz %al []
+    iintro ⟨#Hsglob, #Hspecs⟩ %hvalid %hinst %hadt %fnName %mfn %binds ⟨%hkey, %hfn⟩
+    obtain ⟨H_T, hsized, sz, al, hres_T, hlay_el, hlay_ctx⟩ := hResolved hvalid hinst hadt fnName mfn hkey hfn
+    cases hvl : validNonZstBoxLayout (boxRustLayoutOfSized sz al)
+    · iapply hAbortBranch $$ [Hsglob Hspecs] %hvalid %hinst %hadt %fnName %mfn %binds %H_T %sz %al []
       · isplitr; · iexact Hsglob
         iexact Hspecs
       · ipureintro; exact ⟨hkey, hfn, hres_T, hlay_el, hlay_ctx, hvl⟩
     · iapply (boxNew_aeneasPolyFnSpec_of_core MSpecs TermPost hvalid info hinf hsigIn hsigOut
           hnoMut hactNil hnt hadt hres_T hsized hlay_el hlay_ctx hvl binds mfn fnEnv.opaqueSpec)
-      iapply hCoreValid $$ [Hsglob Hspecs] %hvalid %fnName %mfn %H_T %hsized %sz %al []
+      iapply hCoreValid $$ [Hsglob Hspecs] %hvalid %hinst %fnName %mfn %H_T %hsized %sz %al []
       · isplitr; · iexact Hsglob
         iexact Hspecs
       · ipureintro; exact ⟨hkey, hfn, hres_T, hlay_el, hlay_ctx, hvl⟩
@@ -2269,6 +2278,7 @@ noncomputable def mkBoxDerefExternFunCharon
     (hCore :
       sglob.inv ∗ □ ▷ CrateFnSpecsCharon pc tbl TermPost MSpecs krate fnEnv ⊢@{IProp GF}
         ∀ (hvalid : ValidHiInst T GF Eff pc krate fd adtMap aliasFuel l1Env)
+          (_hinst : fnEnv.instValid hvalid)
           (fnName : FnName) (mfn : MiniRust.Function)
           (H_T : HiTyRel T GF Eff pc)
           (hsized : H_T.semInterp.resolvedTy.pointee.layout.isSized = true),
@@ -2284,6 +2294,7 @@ noncomputable def mkBoxDerefExternFunCharon
                 (boxHiTyRel H_T hsized).semInterp.resolvedTy.pointee MSpecs TermPost p_b q x w u_box Ψ))
     (hResolved :
       ∀ (hvalid : ValidHiInst T GF Eff pc krate fd adtMap aliasFuel l1Env)
+        (_hinst : fnEnv.instValid hvalid)
         (_hadt : hvalid.ctx.adtMap = adtMap) (fnName : FnName) (mfn : MiniRust.Function),
         tbl.fnOfKey { funId := funId, env := hvalid.hκ.monoEnv } = some fnName →
         pc.env.prog.functions.get fnName = some mfn →
@@ -2302,11 +2313,11 @@ noncomputable def mkBoxDerefExternFunCharon
   pureShrOk := true
   fModel    := boxDerefShrPolyITreeModel info hinf ρ hsigIn hsigOut hnoMut hnt
   hSound    := by
-    iintro ⟨#Hsglob, #Hspecs⟩ %hvalid %hadt %fnName %mfn %binds ⟨%hkey, %hfn⟩
-    obtain ⟨H_T, hsized, argLoc, hres_T, hargs_fn⟩ := hResolved hvalid hadt fnName mfn hkey hfn
+    iintro ⟨#Hsglob, #Hspecs⟩ %hvalid %hinst %hadt %fnName %mfn %binds ⟨%hkey, %hfn⟩
+    obtain ⟨H_T, hsized, argLoc, hres_T, hargs_fn⟩ := hResolved hvalid hinst hadt fnName mfn hkey hfn
     iapply (boxDerefShr_aeneasPolyFnSpec_of_core MSpecs TermPost hvalid info hinf hne
       hsigIn hsigOut hnoMut hact hnt hadt hres_T hsized binds mfn ⟨argLoc, hargs_fn⟩ fnEnv.opaqueSpec)
-    iapply hCore $$ [Hsglob Hspecs] %hvalid %fnName %mfn %H_T %hsized []
+    iapply hCore $$ [Hsglob Hspecs] %hvalid %hinst %fnName %mfn %H_T %hsized []
     · isplitr; · iexact Hsglob
       iexact Hspecs
     · ipureintro; exact ⟨hkey, hfn, hres_T, argLoc, hargs_fn⟩
@@ -2330,6 +2341,7 @@ noncomputable def mkBoxDerefMutExternFunCharon
     (hCore :
       sglob.inv ∗ □ ▷ CrateFnSpecsCharon pc tbl TermPost MSpecs krate fnEnv ⊢@{IProp GF}
         ∀ (hvalid : ValidHiInst T GF Eff pc krate fd adtMap aliasFuel l1Env)
+          (_hinst : fnEnv.instValid hvalid)
           (fnName : FnName) (mfn : MiniRust.Function)
           (H_T : HiTyRel T GF Eff pc)
           (hsized : H_T.semInterp.resolvedTy.pointee.layout.isSized = true),
@@ -2345,6 +2357,7 @@ noncomputable def mkBoxDerefMutExternFunCharon
                 (boxHiTyRel H_T hsized).semInterp.resolvedTy.pointee MSpecs TermPost p_b x Ψ))
     (hResolved :
       ∀ (hvalid : ValidHiInst T GF Eff pc krate fd adtMap aliasFuel l1Env)
+        (_hinst : fnEnv.instValid hvalid)
         (_hadt : hvalid.ctx.adtMap = adtMap) (fnName : FnName) (mfn : MiniRust.Function),
         tbl.fnOfKey { funId := funId, env := hvalid.hκ.monoEnv } = some fnName →
         pc.env.prog.functions.get fnName = some mfn →
@@ -2363,11 +2376,11 @@ noncomputable def mkBoxDerefMutExternFunCharon
   pureShrOk := true
   fModel    := boxDerefMutPolyITreeModel info hinf hsig hinfo_eq hnt
   hSound    := by
-    iintro ⟨#Hsglob, #Hspecs⟩ %hvalid %hadt %fnName %mfn %binds ⟨%hkey, %hfn⟩
-    obtain ⟨H_T, hsized, argLoc, hres_T, hargs_fn⟩ := hResolved hvalid hadt fnName mfn hkey hfn
+    iintro ⟨#Hsglob, #Hspecs⟩ %hvalid %hinst %hadt %fnName %mfn %binds ⟨%hkey, %hfn⟩
+    obtain ⟨H_T, hsized, argLoc, hres_T, hargs_fn⟩ := hResolved hvalid hinst hadt fnName mfn hkey hfn
     iapply (boxDerefMut_aeneasPolyFnSpec_of_core MSpecs TermPost hvalid info hinf hsig hinfo_eq
       hnt hadt hres_T hsized binds mfn ⟨argLoc, hargs_fn⟩ fnEnv.opaqueSpec)
-    iapply hCore $$ [Hsglob Hspecs] %hvalid %fnName %mfn %H_T %hsized []
+    iapply hCore $$ [Hsglob Hspecs] %hvalid %hinst %fnName %mfn %H_T %hsized []
     · isplitr; · iexact Hsglob
       iexact Hspecs
     · ipureintro; exact ⟨hkey, hfn, hres_T, argLoc, hargs_fn⟩
@@ -2414,13 +2427,13 @@ private example {T : Type} [Target T] {GF : BundledGFunctors} {hlc : HasLC}
     (hsized : H_T.semInterp.resolvedTy.pointee.layout.isSized = true)
     {sz : Size} {al : Align}
     (hlay_el : H_T.semInterp.resolvedTy.ty.layout? T = some (.Sized sz al))
-    (hlay_ctx : hvalid.ctx.layouts ⟨0, hnt⟩ = rustLayoutOfSized sz al)
-    (hvl : validNonZstBoxLayout (rustLayoutOfSized sz al) = true)
+    (hlay_ctx : hvalid.ctx.layouts ⟨0, hnt⟩ = boxRustLayoutOfSized sz al)
+    (hvl : validNonZstBoxLayout (boxRustLayoutOfSized sz al) = true)
     (binds : AeneasCallBinds T GF Eff pc hvalid.ctx info)
     (func : Function) :
     (∀ (x : H_T.HiTy) (Ψ : H_T.HiTy → IProp GF),
       lfn_wp pc TermPost func
-        (boxNewBoxHiTyRelSpec H_T hsized MSpecs TermPost x (rustLayoutOfSized sz al) Ψ)) ⊢@{IProp GF}
+        (boxNewBoxHiTyRelSpec H_T hsized MSpecs TermPost x (boxRustLayoutOfSized sz al) Ψ)) ⊢@{IProp GF}
       lfn_wp pc TermPost func
         (aeneasPolyFnSpec MSpecs TermPost hvalid info hinf
           (boxNewPolyITreeModel info hinf hsigIn hsigOut hnoMut hnt) binds hadt) :=
@@ -2475,6 +2488,7 @@ private noncomputable def boxDerefMutCharonSanity {T : Type} [Target T] {GF : Bu
     (hCore :
       sglob.inv ∗ □ ▷ CrateFnSpecsCharon pc tbl TermPost MSpecs krate fnEnv ⊢@{IProp GF}
         ∀ (hvalid : ValidHiInst T GF Eff pc krate fd (fun _ _ _ => none) 64 {})
+          (_hinst : fnEnv.instValid hvalid)
           (fnName : FnName) (mfn : MiniRust.Function) (H_T : HiTyRel T GF Eff pc)
           (hsized : H_T.semInterp.resolvedTy.pointee.layout.isSized = true),
           ⌜tbl.fnOfKey { funId := funId, env := hvalid.hκ.monoEnv } = some fnName ∧
@@ -2489,6 +2503,7 @@ private noncomputable def boxDerefMutCharonSanity {T : Type} [Target T] {GF : Bu
                 (boxHiTyRel H_T hsized).semInterp.resolvedTy.pointee MSpecs TermPost p_b x Ψ))
     (hResolved :
       ∀ (hvalid : ValidHiInst T GF Eff pc krate fd (fun _ _ _ => none) 64 {})
+        (_hinst : fnEnv.instValid hvalid)
         (_hadt : hvalid.ctx.adtMap = (fun _ _ _ => none)) (fnName : FnName) (mfn : MiniRust.Function),
         tbl.fnOfKey { funId := funId, env := hvalid.hκ.monoEnv } = some fnName →
         pc.env.prog.functions.get fnName = some mfn →

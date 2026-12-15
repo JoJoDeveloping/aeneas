@@ -25,7 +25,9 @@ namespace LLBC
 
 open _root_.Iris _root_.Iris.Std _root_.Iris.Algebra _root_.Iris.BI _root_.Iris.COFE _root_.Iris.ORA
 open _root_.Iris.ProofMode
-open _root_.Specr _root_.MiniRust _root_.MiniRust.Poly _root_.MiniRust.Iris _root_.LLBC.Poly
+open _root_.Specr _root_.MiniRust _root_.MiniRust.Iris _root_.LLBC.Poly
+open _root_.MiniRust.Poly hiding CalleeInst ConstInst PlaceInstCore ValueListInst ValueInst
+  PlaceInst ArgInst StmtInst StmtListInst TermInst BlockInst StandardFunInst FunInst
 
 /-! ## Section 1: Program Context (`ProgCtx`) & Thread Pool (`NaPool`) -/
 
@@ -713,9 +715,9 @@ end SemAdtEntry
 
 /-- Associated-type coherence predicate for a resolved trait reference `resolvedRef` and its
     partial associated-type semantic map `assocSem`.
-    Relates `.ty` and `.pointee` (instead of full 11-field `ResolvedTy` metadata), quantifies
-    all 9 arguments of `ResolvedTraitRef.Dyn`, and matches `lookupDynAssocWithArgsKey?` from
-    `MiniRust/Poly/Syntax.lean` and `MiniRust/Poly/Monomorphize.lean`. -/
+    Relates `.ty` and `.pointee` (instead of full `ResolvedTy` metadata), quantifies
+    all 8 arguments of `ResolvedTraitRef.Dyn`, and matches `lookupDynAssocKey?` +
+    `resolveNominalTyKey?` from `PolyMiniRust/Resolve.lean`. -/
 def TraitAssocCoherent {T : Type} [Target T] {GF : BundledGFunctors} {hlc : HasLC}
     [InvGS_gen hlc GF] [BasicMemGS T GF] [LLBCBaseGS GF] (pc : ProgCtx T)
     (resolvedRef : MiniRust.Poly.ResolvedTraitRef)
@@ -724,22 +726,27 @@ def TraitAssocCoherent {T : Type} [Target T] {GF : BundledGFunctors} {hlc : HasL
     (∀ tid assocs isCopyClone, resolvedRef = ResolvedTraitRef.Builtin tid assocs isCopyClone →
       ∃ r, List.find? (fun p => p.1 == aid) assocs = some (aid, r) ∧
         semI.resolvedTy.ty = r.ty ∧ semI.resolvedTy.pointee = r.pointee) ∧
-    (∀ tid tys cs dynAssocs assocDestructs superPath assocArgKeys assocValKeys nonSelfArgKey?,
+    (∀ tid tys cs dynAssocs assocDestructs superPath assocTraitArgs nonSelfArgKey?,
       resolvedRef = ResolvedTraitRef.Dyn tid tys cs dynAssocs assocDestructs superPath
-        assocArgKeys assocValKeys nonSelfArgKey? →
-      ∃ r valKey,
-        lookupDynAssocWithArgsKey? ResolvedTy.beqExact dynAssocs assocArgKeys assocValKeys
-          tid aid superPath nonSelfArgKey? = some (r, valKey) ∧
-        semI.resolvedTy.ty = r.ty ∧ semI.resolvedTy.pointee = r.pointee) ∧
-    (∀ implId implTys implConsts implTrs timpl assocPolyTy allowPo fuel
-        needSelfTrees needNicheTree r,
+        assocTraitArgs nonSelfArgKey? →
+      let (effAssocs, effTraitArgs) := match (tys[0]?.map (·.nominalKey) : Option NominalTyKey) with
+        | some (.dynTrait _ _ _ _ _ _ nAssocs nTArgs) =>
+          (if dynAssocs.isEmpty then nAssocs else dynAssocs,
+           if assocTraitArgs.isEmpty then nTArgs else assocTraitArgs)
+        | _ => (dynAssocs, assocTraitArgs)
+      ∃ valKey,
+        lookupDynAssocKey? effAssocs effTraitArgs tid aid superPath nonSelfArgKey? = some valKey ∧
+        ∀ fuel r, 60 ≤ fuel →
+          resolveNominalTyKey? T pc.bundle valKey fuel true = some r →
+          semI.resolvedTy.ty = r.ty ∧ semI.resolvedTy.pointee = r.pointee) ∧
+    (∀ implId implTys implConsts implTrs timpl assocPolyTy allowPo fuel r,
       60 ≤ fuel →
       resolvedRef = ResolvedTraitRef.Impl implId implTys implConsts implTrs →
       findTraitImpl? pc.bundle implId = .ok timpl →
       timpl.types.find? (fun p => p.1 == aid) = some (aid, assocPolyTy) →
       MiniRust.Poly.resolvePoly? T pc.bundle
         { tyArgs := implTys, constArgs := implConsts, traitArgs := implTrs }
-        assocPolyTy allowPo fuel needSelfTrees needNicheTree = .ok r →
+        assocPolyTy allowPo fuel = .ok r →
       semI.resolvedTy.ty = r.ty ∧ semI.resolvedTy.pointee = r.pointee)
 
 /-- Supertrait parent-clause coherence predicate relating `resolvedRef` to each resolved parent
@@ -762,19 +769,18 @@ def TraitParentCoherent {T : Type} [Target T] (pc : ProgCtx T)
           parentId fuel = .ok rParent →
         pRef = rParent)) ∧
     (∀ baseTid dynTys dynConsts dynAssocs dynAssocDestructs dynSuperPath
-        dynAssocArgKeys dynAssocValKeys nonSelfArgKey?,
+        dynAssocTraitArgs nonSelfArgKey?,
       resolvedRef = ResolvedTraitRef.Dyn baseTid dynTys dynConsts dynAssocs dynAssocDestructs
-        dynSuperPath dynAssocArgKeys dynAssocValKeys nonSelfArgKey? →
+        dynSuperPath dynAssocTraitArgs nonSelfArgKey? →
       match pRef with
-      | .Dyn _ supTys _ supAssocs supDestructs supPath supArgKeys supValKeys _ =>
+      | .Dyn _ supTys _ supAssocs supDestructs supPath supTraitArgs _ =>
         if (match pc.bundle.traits.find? (·.id == baseTid) with
             | some td => (td.impliedSelfClauseIds.map (·.contains cid)).getD false
             | none => false) && (supTys[0]?.map (·.ty) == dynTys[0]?.map (·.ty)) then
           supPath = dynSuperPath ++ [cid] ∧
           supAssocs = dynAssocs ∧
           supDestructs = dynAssocDestructs ∧
-          supArgKeys = dynAssocArgKeys ∧
-          supValKeys = dynAssocValKeys ∧
+          supTraitArgs = dynAssocTraitArgs ∧
           (∀ r0 s0, dynTys[0]? = some r0 → supTys[0]? = some s0 →
             s0.ty = r0.ty ∧ s0.pointee = r0.pointee)
         else
@@ -1013,7 +1019,7 @@ private theorem traitRefAllTy_to_resolvedTraitRefAll {P : ResolvedTy → Prop} :
     exact ⟨h.1, fun tr htr => traitRefAllTy_to_resolvedTraitRefAll (h.2 tr htr)⟩
   | .Builtin _ _ _, h => by
     simpa only [LLBC.Poly.TraitRefAllTy, LLBC.Poly.ResolvedTraitRefAll] using h
-  | .Dyn _ _ _ _ _ _ _ _ _, h => by
+  | .Dyn _ _ _ _ _ _ _ _, h => by
     simpa only [LLBC.Poly.TraitRefAllTy, LLBC.Poly.ResolvedTraitRefAll] using h
   | .NoopDestruct, _ => by simp only [LLBC.Poly.ResolvedTraitRefAll]
   | .UnknownDestruct, _ => by simp only [LLBC.Poly.ResolvedTraitRefAll]
@@ -1160,7 +1166,7 @@ theorem resolvePoly?_struct_inv (κ : InstCtx T GF pc sem)
       (head : TupleHeadLayout) (unsizedField : Option Ty),
       let adtEnv : MonoEnv := { tyArgs := rTys, constArgs := mConsts, traitArgs := rTraits }
       LLBC.Poly.MonoEnvWf T pc.env.prog adtEnv ∧
-      fields.mapM (MiniRust.Poly.resolvePoly? T pc.bundle.withFreshClosures adtEnv) = Except.ok rFields ∧
+      fields.mapM (MiniRust.Poly.resolvePoly? T pc.bundle adtEnv) = Except.ok rFields ∧
       r.ty = .Tuple sizedFields head unsizedField ∧
       r.ty.Wf T pc.env.prog ∧
       r.ty.layout? T = some r.pointee.layout ∧
@@ -1196,26 +1202,23 @@ theorem resolvePoly?_struct_inv (κ : InstCtx T GF pc sem)
       (∀ x ∈ rTys, x.isCycleStub = false) ∧
       ∃ (rCallerTys : List ResolvedTy) (rCallerTraits : List ResolvedTraitRef),
         tArgs.zipIdx.mapM (fun (p : PolyTyId × Nat) =>
-          MiniRust.Poly.resolvePoly? T pc.bundle κ.monoEnv p.1 (!adtUsesTypeVarByValue pc.bundle adt p.2) fuel
-            (pc.bundle.hasPointeeOnly &&
-              adtUsesTypeVarByValue pc.bundle adt p.2 (includeZeroArray := true)) true) = .ok rCallerTys ∧
+          MiniRust.Poly.resolvePoly? T pc.bundle κ.monoEnv p.1 (!adtUsesTypeVarByValue pc.bundle adt p.2) fuel) = .ok rCallerTys ∧
         (∀ rc ∈ rCallerTys, rc.isCycleStub = false) ∧
         rTys.length = rCallerTys.length ∧
         rTys.map (·.ty) = rCallerTys.map (·.ty) ∧
         rTys.map (·.pointee) = rCallerTys.map (·.pointee) ∧
         rTys.map (·.isPointeeOnly) = rCallerTys.map (·.isPointeeOnly) ∧
-        rTys.map (·.nicheTree) = rCallerTys.map (·.nicheTree) ∧
-        trArgs.mapM (fun trId => Prod.fst <$> MiniRust.Poly.resolveTraitRefWithParents? T pc.bundle κ.monoEnv trId fuel) = .ok rCallerTraits ∧
+        trArgs.mapM (fun trId => MiniRust.Poly.resolveTraitRef? T pc.bundle κ.monoEnv trId fuel) = .ok rCallerTraits ∧
         rTraits.length = rCallerTraits.length ∧
         ResolvedTraitRef.destructCompatList rTraits rCallerTraits = true ∧
         (∀ fid r₁ r₂, fid ∈ fields →
-          MiniRust.Poly.resolvePoly? T pc.bundle.withFreshClosures adtEnv fid false 64 = .ok r₁ →
+          MiniRust.Poly.resolvePoly? T pc.bundle adtEnv fid false 64 = .ok r₁ →
           MiniRust.Poly.resolvePoly? T pc.bundle
             { tyArgs := rCallerTys, constArgs := mConsts, traitArgs := rCallerTraits } fid false 64 = .ok r₂ →
           r₁.ty = r₂.ty ∧ r₁.pointee = r₂.pointee) := by
   obtain ⟨rTys, mConsts, rTraits, rFields, sizedFields, head, unsizedField,
     h1, h2, h3, h4, h5, h6, h7, h8, h9, h10, h11, h12, h13, h14, h15,
-    hc, hns, rCT, rCTr, htMap, hlen, hty, hpt, hpo, hnt, htrMap, htrLen, hdc, hcongr⟩ :=
+    hc, hns, rCT, rCTr, htMap, hlen, hty, hpt, hpo, htrMap, htrLen, hdc, hcongr⟩ :=
     LLBC.Poly.resolvePoly?_struct_inv pc.oracleValid pc.polyTysWf κ.monoEnvWf
       hget hadt hnotBox hkind (pc.oracleExact declId) hres
   have hrc : ∀ rc ∈ rCT, rc.isCycleStub = false := fun rc hmem => by
@@ -1223,7 +1226,7 @@ theorem resolvePoly?_struct_inv (κ : InstCtx T GF pc sem)
     exact LLBC.Poly.resolvePoly?_isCycleStub_false pc.noCycleStubs κ.monoEnv_noCycleStubs.2 hp
   exact ⟨rTys, mConsts, rTraits, rFields, sizedFields, head, unsizedField,
     h1, h2, h3, h4, h5, h6, h7, h8, h9, h10, h11, h12, h13, h14, h15,
-    hc, hns, rCT, rCTr, htMap, hrc, hlen, hty, hpt, hpo, hnt, htrMap, htrLen, hdc, hcongr hrc⟩
+    hc, hns, rCT, rCTr, htMap, hrc, hlen, hty, hpt, hpo, htrMap, htrLen, hdc, hcongr hrc⟩
 
 theorem resolvePoly?_union_inv (κ : InstCtx T GF pc sem)
     {id : PolyTyId} {declId : Nat} {tArgs : List PolyTyId} {cArgs : List PolyConst}
@@ -1239,7 +1242,7 @@ theorem resolvePoly?_union_inv (κ : InstCtx T GF pc sem)
       (chunks : List (Offset × Size)) (size : Size) (align : Align),
       let adtEnv : MonoEnv := { tyArgs := rTys, constArgs := mConsts, traitArgs := rTraits }
       LLBC.Poly.MonoEnvWf T pc.env.prog adtEnv ∧
-      fields.mapM (MiniRust.Poly.resolvePoly? T pc.bundle.withFreshClosures adtEnv) = Except.ok rFields ∧
+      fields.mapM (MiniRust.Poly.resolvePoly? T pc.bundle adtEnv) = Except.ok rFields ∧
       r.ty = .Union uFields chunks size align ∧
       r.ty.Wf T pc.env.prog ∧
       r.ty.layout? T = some r.pointee.layout ∧
@@ -1257,26 +1260,23 @@ theorem resolvePoly?_union_inv (κ : InstCtx T GF pc sem)
       (∀ x ∈ rTys, x.isCycleStub = false) ∧
       ∃ (rCallerTys : List ResolvedTy) (rCallerTraits : List ResolvedTraitRef),
         tArgs.zipIdx.mapM (fun (p : PolyTyId × Nat) =>
-          MiniRust.Poly.resolvePoly? T pc.bundle κ.monoEnv p.1 (!adtUsesTypeVarByValue pc.bundle adt p.2) fuel
-            (pc.bundle.hasPointeeOnly &&
-              adtUsesTypeVarByValue pc.bundle adt p.2 (includeZeroArray := true)) true) = .ok rCallerTys ∧
+          MiniRust.Poly.resolvePoly? T pc.bundle κ.monoEnv p.1 (!adtUsesTypeVarByValue pc.bundle adt p.2) fuel) = .ok rCallerTys ∧
         (∀ rc ∈ rCallerTys, rc.isCycleStub = false) ∧
         rTys.length = rCallerTys.length ∧
         rTys.map (·.ty) = rCallerTys.map (·.ty) ∧
         rTys.map (·.pointee) = rCallerTys.map (·.pointee) ∧
         rTys.map (·.isPointeeOnly) = rCallerTys.map (·.isPointeeOnly) ∧
-        rTys.map (·.nicheTree) = rCallerTys.map (·.nicheTree) ∧
-        trArgs.mapM (fun trId => Prod.fst <$> MiniRust.Poly.resolveTraitRefWithParents? T pc.bundle κ.monoEnv trId fuel) = .ok rCallerTraits ∧
+        trArgs.mapM (fun trId => MiniRust.Poly.resolveTraitRef? T pc.bundle κ.monoEnv trId fuel) = .ok rCallerTraits ∧
         rTraits.length = rCallerTraits.length ∧
         ResolvedTraitRef.destructCompatList rTraits rCallerTraits = true ∧
         (∀ fid r₁ r₂, fid ∈ fields →
-          MiniRust.Poly.resolvePoly? T pc.bundle.withFreshClosures adtEnv fid false 64 = .ok r₁ →
+          MiniRust.Poly.resolvePoly? T pc.bundle adtEnv fid false 64 = .ok r₁ →
           MiniRust.Poly.resolvePoly? T pc.bundle
             { tyArgs := rCallerTys, constArgs := mConsts, traitArgs := rCallerTraits } fid false 64 = .ok r₂ →
           r₁.ty = r₂.ty ∧ r₁.pointee = r₂.pointee) := by
   obtain ⟨rTys, mConsts, rTraits, rFields, uFields, chunks, size, align,
     h1, h2, h3, h4, h5, h6, h7, h8, h9, h10, h11, h12, h13,
-    hc, hns, rCT, rCTr, htMap, hlen, hty, hpt, hpo, hnt, htrMap, htrLen, hdc, hcongr⟩ :=
+    hc, hns, rCT, rCTr, htMap, hlen, hty, hpt, hpo, htrMap, htrLen, hdc, hcongr⟩ :=
     LLBC.Poly.resolvePoly?_union_inv pc.oracleValid pc.polyTysWf κ.monoEnvWf
       hget hadt hnotBox hkind (pc.oracleExact declId) hres
   have hrc : ∀ rc ∈ rCT, rc.isCycleStub = false := fun rc hmem => by
@@ -1284,7 +1284,7 @@ theorem resolvePoly?_union_inv (κ : InstCtx T GF pc sem)
     exact LLBC.Poly.resolvePoly?_isCycleStub_false pc.noCycleStubs κ.monoEnv_noCycleStubs.2 hp
   exact ⟨rTys, mConsts, rTraits, rFields, uFields, chunks, size, align,
     h1, h2, h3, h4, h5, h6, h7, h8, h9, h10, h11, h12, h13,
-    hc, hns, rCT, rCTr, htMap, hrc, hlen, hty, hpt, hpo, hnt, htrMap, htrLen, hdc, hcongr hrc⟩
+    hc, hns, rCT, rCTr, htMap, hrc, hlen, hty, hpt, hpo, htrMap, htrLen, hdc, hcongr hrc⟩
 
 theorem resolvePoly?_enum_inv (κ : InstCtx T GF pc sem)
     {id : PolyTyId} {declId : Nat} {tArgs : List PolyTyId} {cArgs : List PolyConst}
@@ -1302,7 +1302,7 @@ theorem resolvePoly?_enum_inv (κ : InstCtx T GF pc sem)
       let adtEnv : MonoEnv := { tyArgs := rTys, constArgs := mConsts, traitArgs := rTraits }
       LLBC.Poly.MonoEnvWf T pc.env.prog adtEnv ∧
       variants.mapM (fun (_, disc, fs) => do
-        let rFs ← fs.mapM (MiniRust.Poly.resolvePoly? T pc.bundle.withFreshClosures adtEnv)
+        let rFs ← fs.mapM (MiniRust.Poly.resolvePoly? T pc.bundle adtEnv)
         pure (disc, rFs)) = Except.ok rVariants ∧
       r.ty = .Enum vmap discTy disc size align ∧
       r.ty.Wf T pc.env.prog ∧
@@ -1329,26 +1329,23 @@ theorem resolvePoly?_enum_inv (κ : InstCtx T GF pc sem)
       (∀ x ∈ rTys, x.isCycleStub = false) ∧
       ∃ (rCallerTys : List ResolvedTy) (rCallerTraits : List ResolvedTraitRef),
         tArgs.zipIdx.mapM (fun (p : PolyTyId × Nat) =>
-          MiniRust.Poly.resolvePoly? T pc.bundle κ.monoEnv p.1 (!adtUsesTypeVarByValue pc.bundle adt p.2) fuel
-            (pc.bundle.hasPointeeOnly &&
-              adtUsesTypeVarByValue pc.bundle adt p.2 (includeZeroArray := true)) true) = .ok rCallerTys ∧
+          MiniRust.Poly.resolvePoly? T pc.bundle κ.monoEnv p.1 (!adtUsesTypeVarByValue pc.bundle adt p.2) fuel) = .ok rCallerTys ∧
         (∀ rc ∈ rCallerTys, rc.isCycleStub = false) ∧
         rTys.length = rCallerTys.length ∧
         rTys.map (·.ty) = rCallerTys.map (·.ty) ∧
         rTys.map (·.pointee) = rCallerTys.map (·.pointee) ∧
         rTys.map (·.isPointeeOnly) = rCallerTys.map (·.isPointeeOnly) ∧
-        rTys.map (·.nicheTree) = rCallerTys.map (·.nicheTree) ∧
-        trArgs.mapM (fun trId => Prod.fst <$> MiniRust.Poly.resolveTraitRefWithParents? T pc.bundle κ.monoEnv trId fuel) = .ok rCallerTraits ∧
+        trArgs.mapM (fun trId => MiniRust.Poly.resolveTraitRef? T pc.bundle κ.monoEnv trId fuel) = .ok rCallerTraits ∧
         rTraits.length = rCallerTraits.length ∧
         ResolvedTraitRef.destructCompatList rTraits rCallerTraits = true ∧
         (∀ vn vd fs fid r₁ r₂, (vn, vd, fs) ∈ variants → fid ∈ fs →
-          MiniRust.Poly.resolvePoly? T pc.bundle.withFreshClosures adtEnv fid false 64 = .ok r₁ →
+          MiniRust.Poly.resolvePoly? T pc.bundle adtEnv fid false 64 = .ok r₁ →
           MiniRust.Poly.resolvePoly? T pc.bundle
             { tyArgs := rCallerTys, constArgs := mConsts, traitArgs := rCallerTraits } fid false 64 = .ok r₂ →
           r₁.ty = r₂.ty ∧ r₁.pointee = r₂.pointee) := by
   obtain ⟨rTys, mConsts, rTraits, rVariants, vmap, discTy, disc, size, align,
     h1, h2, h3, h4, h5, h6, h7, h8, h9, h10, h11, h12, h13,
-    hc, hns, rCT, rCTr, htMap, hlen, hty, hpt, hpo, hnt, htrMap, htrLen, hdc, hcongr⟩ :=
+    hc, hns, rCT, rCTr, htMap, hlen, hty, hpt, hpo, htrMap, htrLen, hdc, hcongr⟩ :=
     LLBC.Poly.resolvePoly?_enum_inv pc.oracleValid pc.polyTysWf κ.monoEnvWf
       hget hadt hnotBox hkind (pc.oracleExact declId) hres
   have hrc : ∀ rc ∈ rCT, rc.isCycleStub = false := fun rc hmem => by
@@ -1356,7 +1353,7 @@ theorem resolvePoly?_enum_inv (κ : InstCtx T GF pc sem)
     exact LLBC.Poly.resolvePoly?_isCycleStub_false pc.noCycleStubs κ.monoEnv_noCycleStubs.2 hp
   exact ⟨rTys, mConsts, rTraits, rVariants, vmap, discTy, disc, size, align,
     h1, h2, h3, h4, h5, h6, h7, h8, h9, h10, h11, h12, h13,
-    hc, hns, rCT, rCTr, htMap, hrc, hlen, hty, hpt, hpo, hnt, htrMap, htrLen, hdc, hcongr hrc⟩
+    hc, hns, rCT, rCTr, htMap, hrc, hlen, hty, hpt, hpo, htrMap, htrLen, hdc, hcongr hrc⟩
 
 end InstCtx
 

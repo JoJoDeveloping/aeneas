@@ -18,7 +18,13 @@ namespace Aeneas.Stdlib
 
 open _root_.Iris _root_.Iris.Std _root_.Iris.Algebra _root_.Iris.BI _root_.Iris.ProofMode
 open _root_.IrisITree
-open _root_.Specr _root_.MiniRust _root_.MiniRust.Poly _root_.MiniRust.Iris _root_.MiniRust.LLBC
+open _root_.Specr _root_.MiniRust _root_.MiniRust.Poly _root_.MiniRust.Iris
+open _root_.MiniRust.LLBC (TypeDeclId FunDeclId GlobalDeclId TraitDeclId TraitImplId VariantId
+  FieldId LocalId BbId TypeVarId ConstVarId TraitClauseId AssocTypeId AssocConstId MethodId IntTy
+  UIntTy IntegerTy IntegerValue ScalarTy TargetInfo RefKind BuiltinTy DbVar OverflowMode BinOp
+  BorrowKind BuiltinFunId NullOp DropKind ItemMeta MarkerTraits GlobalReloc RawDiscriminator
+  RawReprOptions RuntimeChecks TypePattern FnPtr)
+open _root_.MiniRust.LLBC.Reg (Crate FunDecl TypeDecl)
 open _root_.LLBC _root_.LLBC.Poly _root_.LLBC.IrisExt _root_.LLBC.Showcases
 open _root_.Aeneas.Std _root_.Aeneas.HiRel _root_.Aeneas.IrisWP _root_.Aeneas.Sym _root_.Aeneas.ITree
 
@@ -825,17 +831,6 @@ theorem memSwapMode2_slot_lists (gs : Gen.GenSubst) (ntc : Nat)
   · dsimp only [mode2SigInfo]; rw [hmain_out_gen ρ₁, hback1, beq_false_of_ne hdiff₁₂]; simp
 
 omit [OutputGS GF] [ThreadStatusGS GF] [ParLockGS GF] in
-theorem mem_popCallValBinds_ref_mut_nested {ρ : RegionVar} {inner : SymTy}
-    (cur : CallBindCursor T GF Eff pc) (hne : ρ ≠ .erased) (hbor : inner.hasBorrows = true)
-    {b : MutPlaceBind T GF Eff pc} {cur₁ : CallBindCursor T GF Eff pc}
-    (hpop : popCallMutBind false cur ρ = (some b, cur₁)) :
-    popCallValBinds false (.ref ρ inner .Mut) cur = popCallValBinds true inner cur₁ := by
-  have hne_er : (ρ == .erased) = false := beq_false_of_ne hne
-  have h_mut : (SymTy.ref ρ inner .Mut).hasBorrows = true := by rw [SymTy.hasBorrows.eq_def]
-  rw [popCallValBinds.eq_def]
-  simp [h_mut, hne_er, hpop, hbor]
-
-omit [OutputGS GF] [ThreadStatusGS GF] [ParLockGS GF] in
 theorem mem_popCallValBindsVal_ref_mut_nested {krate : Crate} {fd : FunDecl}
     (ctx : PolyTyCtx Eff krate fd) (opaqueSpec : OpaqueBorrowAdtSpec T GF Eff pc)
     (γt : LLBCThreadId) {ρ : RegionVar} {inner : SymTy}
@@ -859,7 +854,7 @@ theorem mem_ownCallValCore_ref_mut_nested {krate : Crate} {fd : FunDecl}
     (cur : CallBindCursor T GF Eff pc) (cur₁ : CallBindCursor T GF Eff pc)
     (b : MutPlaceBind T GF Eff pc) (hne : ρ ≠ .erased) (hbor : inner.hasBorrows = true)
     (hpop : popCallMutBind false cur ρ = (some b, cur₁)) :
-    ownCallValCore env ctx bridge opaqueSpec γt 32 false false (.ref ρ inner .Mut) a_l1 mv ty_mr cur ⊢@{IProp GF}
+    ownCallValCore env ctx bridge opaqueSpec γt 32 false (.ref ρ inner .Mut) a_l1 mv ty_mr cur ⊢@{IProp GF}
       ∃ (pt : PointeeInfo) (mv_in : MrValue),
         ⌜mv = .Ptr b.place.ptr ∧ ty_mr = .Ptr (.Ref .Mutable pt) ∧
           b.ty_mr.layout? T = some pt.layout ∧ b.place.aligned = true ∧
@@ -867,25 +862,15 @@ theorem mem_ownCallValCore_ref_mut_nested {krate : Crate} {fd : FunDecl}
           env.resolve? b.innerTy = none ∧
           b.H_in.semInterp.resolvedTy.ty.layout? T = some pt.layout⌝ ∗
         (b.loan ↦addr b.place) ∗
-        live_place_pts T pc.env b.place (.own 1) mv_in b.ty_mr ∗
+        liveOwnedPointeePts pc b.place mv_in b.ty_mr ∗
         PlaceInboundsForTy T b.ty_mr b.place ∗
-        ownCallValCore env ctx bridge opaqueSpec γt 32 true false inner
+        ownCallValCore env ctx bridge opaqueSpec γt 32 true inner
           (cast (ctx.carrier_ref ρ inner .Mut) a_l1) mv_in b.ty_mr cur₁ := by
   have hne_er : (ρ == .erased) = false := beq_false_of_ne hne
   have h_mut : (SymTy.ref ρ inner .Mut).hasBorrows = true := by rw [SymTy.hasBorrows.eq_def]
   rw [ownCallValCore.eq_def]
   simp only [h_mut, Bool.not_true, Bool.false_and, Bool.false_eq_true, ↓reduceIte, hne_er, hpop, hbor]
   exact .rfl
-
-omit [OutputGS GF] [ThreadStatusGS GF] [ParLockGS GF] in
-private theorem mem_popCallValBinds_ref_shr_borrowFree (underMut : Bool) {ρ : RegionVar} {inner : SymTy}
-    (cur : CallBindCursor T GF Eff pc) (hnb : inner.hasBorrows = false) :
-    popCallValBinds underMut (.ref ρ inner .Shared) cur =
-      let (ob, cur₁) := popCallShrBind cur ρ
-      (ob.isSome, cur₁) := by
-  have h_shr : (SymTy.ref ρ inner .Shared).hasBorrows = true := by rw [SymTy.hasBorrows.eq_def]
-  rw [popCallValBinds.eq_def]
-  simp [h_shr, hnb]
 
 omit [OutputGS GF] [ThreadStatusGS GF] [ParLockGS GF] in
 private theorem mem_popCallValBindsVal_ref_shr_borrowFree {krate : Crate} {fd : FunDecl}
@@ -908,7 +893,7 @@ private theorem mem_ownCallValCore_ref_shr_none_false {krate : Crate} {fd : FunD
     (a_l1 : ctx.carrier (.ref ρ inner .Shared)) (mv : MrValue) (ty_mr : _root_.MiniRust.Ty)
     (cur cur₁ : CallBindCursor T GF Eff pc)
     (hnb : inner.hasBorrows = false) (hpop : popCallShrBind cur ρ = (none, cur₁)) :
-    ownCallValCore env ctx bridge opaqueSpec γt 32 underMut false (.ref ρ inner .Shared) a_l1 mv ty_mr cur ⊢@{IProp GF}
+    ownCallValCore env ctx bridge opaqueSpec γt 32 underMut (.ref ρ inner .Shared) a_l1 mv ty_mr cur ⊢@{IProp GF}
       ⌜False⌝ := by
   have h_shr : (SymTy.ref ρ inner .Shared).hasBorrows = true := by rw [SymTy.hasBorrows.eq_def]
   rw [ownCallValCore.eq_def]
@@ -923,7 +908,7 @@ private theorem mem_ownCallValCore_ref_shr_elim {krate : Crate} {fd : FunDecl}
     (cur cur₁ : CallBindCursor T GF Eff pc) (b : ShrPlaceBind T GF Eff pc)
     (hnb : inner.hasBorrows = false) (hpop : popCallShrBind cur ρ = (some b, cur₁))
     {H_in : HiTyRel T GF Eff pc} (hres : env.resolve? inner = some H_in) :
-    ownCallValCore env ctx bridge opaqueSpec γt 32 underMut false (.ref ρ inner .Shared) a_l1 mv ty_mr cur ⊢@{IProp GF}
+    ownCallValCore env ctx bridge opaqueSpec γt 32 underMut (.ref ρ inner .Shared) a_l1 mv ty_mr cur ⊢@{IProp GF}
       ∃ hH : b.H_in = H_in,
         ⌜mv = .Ptr b.place.ptr ∧
           ty_mr = .Ptr (.Ref .Immutable H_in.semInterp.resolvedTy.pointee) ∧
@@ -951,7 +936,7 @@ theorem mem_ownCallValCore_ref_mut_underMut_elim {krate : Crate} {fd : FunDecl}
     (hne : ρ ≠ .erased) (hnb : inner.hasBorrows = false)
     (hpop : popCallMutBind true cur ρ = (some b, cur₁))
     {H_in : HiTyRel T GF Eff pc} (hres : env.resolve? inner = some H_in) :
-    ownCallValCore env ctx bridge opaqueSpec γt 32 true false (.ref ρ inner .Mut) a_l1 mv ty_mr cur ⊢@{IProp GF}
+    ownCallValCore env ctx bridge opaqueSpec γt 32 true (.ref ρ inner .Mut) a_l1 mv ty_mr cur ⊢@{IProp GF}
       ∃ (v_in : LLBCVal) (a_hi : H_in.HiTy),
         ⌜mv = .Ptr b.place.ptr ∧
           ty_mr = .Ptr (.Ref .Mutable H_in.semInterp.resolvedTy.pointee) ∧
@@ -979,7 +964,7 @@ theorem mem_ownCallValCore_ref_mut_underMut_none_false {krate : Crate} {fd : Fun
     (a_l1 : ctx.carrier (.ref ρ inner .Mut)) (mv : MrValue) (ty_mr : _root_.MiniRust.Ty)
     (cur cur₁ : CallBindCursor T GF Eff pc)
     (hne : ρ ≠ .erased) (hpop : popCallMutBind true cur ρ = (none, cur₁)) :
-    ownCallValCore env ctx bridge opaqueSpec γt 32 true false (.ref ρ inner .Mut) a_l1 mv ty_mr cur ⊢@{IProp GF}
+    ownCallValCore env ctx bridge opaqueSpec γt 32 true (.ref ρ inner .Mut) a_l1 mv ty_mr cur ⊢@{IProp GF}
       ⌜False⌝ := by
   have hne_er : (ρ == .erased) = false := beq_false_of_ne hne
   have h_mut : (SymTy.ref ρ inner .Mut).hasBorrows = true := by rw [SymTy.hasBorrows.eq_def]
@@ -994,7 +979,7 @@ theorem mem_ownCallValCore_ref_mut_nested_none_false {krate : Crate} {fd : FunDe
     (a_l1 : ctx.carrier (.ref ρ inner .Mut)) (mv : MrValue) (ty_mr : _root_.MiniRust.Ty)
     (cur cur₁ : CallBindCursor T GF Eff pc)
     (hne : ρ ≠ .erased) (hpop : popCallMutBind false cur ρ = (none, cur₁)) :
-    ownCallValCore env ctx bridge opaqueSpec γt 32 false false (.ref ρ inner .Mut) a_l1 mv ty_mr cur ⊢@{IProp GF}
+    ownCallValCore env ctx bridge opaqueSpec γt 32 false (.ref ρ inner .Mut) a_l1 mv ty_mr cur ⊢@{IProp GF}
       ⌜False⌝ := by
   have hne_er : (ρ == .erased) = false := beq_false_of_ne hne
   have h_mut : (SymTy.ref ρ inner .Mut).hasBorrows = true := by rw [SymTy.hasBorrows.eq_def]
@@ -1428,7 +1413,7 @@ theorem ownMutBindPlace_none_intro {krate : Crate} {fd : FunDecl}
     (hal : b.place.aligned = true)
     (mv_in : MrValue) :
     (b.loan ↦addr b.place) ∗
-      live_place_pts T pc.env b.place (.own 1) mv_in b.ty_mr ∗
+      liveOwnedPointeePts pc b.place mv_in b.ty_mr ∗
       PlaceInboundsForTy T b.ty_mr b.place ∗
       ownNestedMutTargetValCore env ctx bridge opaqueSpec shrPool mutNestedTicket γt b.loan
         32 b.innerTy (cast (ctx.carrier_eq_of_eraseSlotTy_eq he) a_slot) mv_in b.ty_mr (fun _ => 0) ⊢@{IProp GF}
@@ -1479,7 +1464,9 @@ private theorem ownMutBindPlace_restore_shrRef {krate : Crate} {fd : FunDecl}
   iapply (ownMutBindPlace_none_intro env ctx bridge γt _ _ _ shrPool mutNestedTicket opaqueSpec
     hres_none he hal (.Ptr b_shr.place.ptr))
   isplitl [Haddr]; · iexact Haddr
-  isplitl [Hpts]; · rw [hty_b]; iexact Hpts
+  isplitl [Hpts]
+  · dsimp only; rw [hty_b]; unfold liveOwnedPointeePts; dsimp only [Ty.layout?]
+    cases ((PtrType.Ref .Immutable H_U.semInterp.resolvedTy.pointee).metaKind == .None) <;> iexact Hpts
   isplitl [Hinb]; · iexact Hinb
   have hbor_sh : (SymTy.ref ρ_sh innerU .Shared).hasBorrows = true := by rw [SymTy.hasBorrows.eq_def]
   rw [ownNestedMutTargetValCore.eq_def]
@@ -2070,8 +2057,8 @@ theorem memSwap_shrRef_mode2FnSpec_of_core
                   iapply threadWP_fupd
                   imod Hwp with Hψ_it
                   imodintro
-                  irevert Hpts_x; rw [hty_ix]; iintro Hpts_x
-                  irevert Hpts_y; rw [hty_iy]; iintro Hpts_y
+                  irevert Hpts_x; rw [hty_ix]; dsimp only [liveOwnedPointeePts]; iintro Hpts_x
+                  irevert Hpts_y; rw [hty_iy]; dsimp only [liveOwnedPointeePts]; iintro Hpts_y
                   let Φ_p := (aeneasMode2FnSpec MSpecs TermPost hvalid memSwapPolySig gs ntc callerOutlives
                     (fun a_args =>
                       cast (mem_mode2_itree_eq hvalid hadt memSwapPolySig gs callerOutlives)
@@ -2448,6 +2435,7 @@ theorem mkMemSwapShrRefMode2Entry_sound {krate : Crate}
     (hCore :
       sglob.inv ∗ □ ▷ CrateFnSpecsCharon pc tbl TermPost MSpecs krate fnEnv ⊢@{IProp GF}
         ∀ (hvalid : ValidHiInst T GF Eff pc krate fd_inst adtMap aliasFuel l1Env)
+          (_hinst : fnEnv.instValid hvalid)
           (mfn : Function) (H_U H_T : HiTyRel T GF Eff pc)
           (hsized : H_T.semInterp.resolvedTy.pointee.layout.isSized = true)
           (p_x p_y : MrPlace) (a_x a_y : H_T.HiTy) (v_x v_y : LLBCVal)
@@ -2459,6 +2447,7 @@ theorem mkMemSwapShrRefMode2Entry_sound {krate : Crate}
           lfn_wp pc TermPost mfn (memSwapLFnSpec MSpecs TermPost H_T hsized p_x p_y a_x a_y v_x v_y Ψ))
     (hResolved :
       ∀ (hvalid : ValidHiInst T GF Eff pc krate fd_inst adtMap aliasFuel l1Env)
+        (_hinst : fnEnv.instValid hvalid)
         (_hadt : hvalid.ctx.adtMap = adtMap) (mfn : Function),
         pc.env.prog.functions.get fnName = some mfn →
         ∃ (H_U : HiTyRel T GF Eff pc) (hsized_U : H_U.semInterp.resolvedTy.pointee.layout.isSized = true)
@@ -2471,6 +2460,7 @@ theorem mkMemSwapShrRefMode2Entry_sound {krate : Crate}
       hbU hnoRegU aliasFuel l1Env
     sglob.inv ∗ □ ▷ CrateFnSpecsCharon pc tbl TermPost MSpecs krate fnEnv ⊢@{IProp GF}
       ∀ (hvalid : ValidHiInst T GF Eff pc krate e.fd_inst e.adtMap e.aliasFuel e.l1Env)
+        (_hinst : fnEnv.instValid hvalid)
         (hadt : hvalid.ctx.adtMap = e.adtMap) (mfn : Function)
         (binds : AeneasCallBinds T GF Eff pc hvalid.ctx
           (mode2SigInfo e.sig_poly e.gs e.fd_poly.generics.numTraitClauses e.callerOutlives)),
@@ -2480,8 +2470,8 @@ theorem mkMemSwapShrRefMode2Entry_sound {krate : Crate}
             e.callerOutlives (e.evalWith pc hvalid hadt) binds fnEnv.opaqueSpec) := by
   intro e
   dsimp only [e, mkMemSwapShrRefMode2Entry, CrateMode2FnEntry.evalWith]
-  iintro ⟨#Hsglob, #Hspecs⟩ %hvalid %hadt %mfn %binds %hfn
-  obtain ⟨H_U, hsized_U, a0, a1, hres_U, hElemInb, hargs_fn⟩ := hResolved hvalid hadt mfn hfn
+  iintro ⟨#Hsglob, #Hspecs⟩ %hvalid %hinst %hadt %mfn %binds %hfn
+  obtain ⟨H_U, hsized_U, a0, a1, hres_U, hElemInb, hargs_fn⟩ := hResolved hvalid hinst hadt mfn hfn
   iapply (memSwap_shrRef_mode2FnSpec_of_core MSpecs TermPost hvalid hadt gs callerOutlives
     ρ₀ ρ₁ ρ₂ innerU H_U hreg_nr hty_nt hreg₀ hreg₁ hty₀ hne₀ hne₁ hne₂ hdiff₀₁ hdiff₀₂ hdiff₁₂
     hbU hnoRegU hres_U hsized_U hElemInb binds mfn ⟨a0, a1, hargs_fn⟩ fnEnv.opaqueSpec)
@@ -2489,7 +2479,7 @@ theorem mkMemSwapShrRefMode2Entry_sound {krate : Crate}
   ihave Hc := hCore $$ [Hsglob Hspecs]
   · isplitr; · iexact Hsglob
     iexact Hspecs
-  iapply Hc $$ %hvalid %mfn %H_U %H_T %hsized %p_x %p_y %a_x %a_y %v_x %v_y %Ψ []
+  iapply Hc $$ %hvalid %hinst %mfn %H_U %H_T %hsized %p_x %p_y %a_x %a_y %v_x %v_y %Ψ []
   ipureintro; exact ⟨hfn, hres_U, hH_ty, hH_pt⟩
 
 end MemSwapMode2

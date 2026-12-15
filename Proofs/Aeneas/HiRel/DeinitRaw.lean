@@ -46,7 +46,7 @@ mutual
       | none =>
         let monoEnv : MonoEnv := { tyArgs := rTys, constArgs := cArgs, traitArgs := rTrs }
         match pty with
-        | .Int it =>
+        | .Int it _ =>
           iprop(∃ n : Int, ⌜v = .int n ∧ it.canRepresent n = true ∧
               OptionT.run (rty.ty.decode T bs) = ITree.ret (some (.Int n))⌝ ∗
             val_valid T pc.env (.Int n) rty.ty)
@@ -64,14 +64,14 @@ mutual
           iprop(∃ b : ByteVal, ⌜v = .rawByte b ∧
               OptionT.run (rty.ty.decode T bs) = ITree.ret (some (.Union [[b]]))⌝ ∗
             val_valid T pc.env (.Union [[b]]) rty.ty)
-        | .FnDef =>
+        | .FnDef _ =>
           iprop(⌜v = .fnDef ∧ OptionT.run (rty.ty.decode T bs) = ITree.ret (some (.Tuple []))⌝ ∗
             val_valid T pc.env (.Tuple []) rty.ty)
-        | .FnPtr =>
+        | .FnPtr _ _ _ _ =>
           iprop(∃ ptr : MrThinPtr, ⌜v = .fnPtr ptr ∧
               OptionT.run (rty.ty.decode T bs) = ITree.ret (some (.Ptr (ptr.widen none)))⌝ ∗
             val_valid T pc.env (.Ptr (ptr.widen none)) rty.ty)
-        | .RawPtr _ | .DynMetadata _ | .VTablePtr _ =>
+        | .RawPtr _ _ | .DynMetadata _ | .VTablePtr _ =>
           iprop(∃ ptr : MrPtr, ⌜v = .rawPtr ptr ∧
               OptionT.run (rty.ty.decode T bs) = ITree.ret (some (.Ptr ptr))⌝ ∗
             val_valid T pc.env (.Ptr ptr) rty.ty)
@@ -211,7 +211,7 @@ mutual
                       val_valid T pc.env (.Union cs) rty.ty)
                   | .Opaque | .Alias _ => iprop(⌜False⌝)
           | _, _ => iprop(⌜False⌝)
-        | .Slice _ | .DynTrait _ _ _ _ _ | .Unsupported _ => iprop(⌜False⌝)
+        | .Str | .Slice _ | .DynTrait _ _ _ _ _ _ _ _ | .Unsupported _ => iprop(⌜False⌝)
     | _, _, _, _ => iprop(⌜False⌝)
   termination_by (sizeOf v, aliasFuel, sizeOf (TyApp.polyWith nst id tyApps cArgs trArgs), 0)
   decreasing_by
@@ -905,7 +905,7 @@ private theorem adt_struct_raw_iff_dr (hFuel : BundleFuelStable T pc.bundle)
     (hres_f : TyApp.resolve? T pc κ (TyApp.polyWith nst id tyApps cArgs trArgs) false 64 = .ok rty')
     (hlist : TyApp.resolveList? T pc κ tyApps true 64 = .ok rTys) (htrs : TyApp.resolveTraitArgs? T pc κ trArgs = .ok rTrs)
     (hShareable : ShareableApp κ (TyApp.polyWith nst id tyApps cArgs trArgs)) (hget_p : getPolyTy? pc.bundle id = .ok (.Adt declId tArgs cArgs' trArgs'))
-    (hpoly : MiniRust.Poly.resolvePoly? T pc.bundle { tyArgs := rTys, constArgs := cArgs, traitArgs := rTrs } id false 64 nst true = .ok rty')
+    (hpoly : MiniRust.Poly.resolvePoly? T pc.bundle { tyArgs := rTys, constArgs := cArgs, traitArgs := rTrs } id false 64 = .ok rty')
     (hadt : findAdt? pc.bundle declId = .ok adt)
     (hct : resolveConstsAndTraitsLocal T pc.bundle { tyArgs := rTys, constArgs := cArgs, traitArgs := rTrs } cArgs' trArgs' 63 = .ok (mConsts', rTraits'))
     (henv_nc : LLBC.Poly.MonoEnvAll (fun r => r.isCycleStub = false) { tyArgs := rTys, constArgs := cArgs, traitArgs := rTrs })
@@ -949,8 +949,12 @@ private theorem adt_struct_raw_iff_dr (hFuel : BundleFuelStable T pc.bundle)
     · iintro %hf; cases hf
     · iintro ⟨%bs, _, %hf⟩; cases hf
   have hsubTrs : TyApp.resolveTraitArgs? T pc κ subTrArgs = .ok rTraits' := resolveTraitArgs?_buildTraitArgs κ htrs hct
+  have ⟨htr_ty, htr_tr⟩ := TyApp.traitRefsWf_polyWith.mp htr
+  have henv_wf : LLBC.Poly.MonoEnvWf T pc.env.prog { tyArgs := rTys, constArgs := cArgs, traitArgs := rTrs } :=
+    LLBC.Poly.MonoEnvWf.of_empty_parents rfl (TyApp.resolveList?_wf pc κ htr_ty hlist)
+      (TyApp.resolveTraitArgs?_wf pc κ htr_tr htrs) (fun _ h => by cases h)
   obtain ⟨rTys63, entryTys, mConsts63, rTraits63, entryTraits, rFields, sizedFields, head, unsizedField,
-    hforT, hct63, hmap, hcongr, hr_ty, hu_none⟩ := resolvePoly?_struct_fields_direct_dr henv_nc nst hget_p hadt hbox_f hkind2 hpoly
+    hforT, hct63, hmap, hcongr, hr_ty, hu_none⟩ := resolvePoly?_struct_fields_direct_dr henv_wf henv_nc hget_p hadt hbox_f hkind2 hpoly
   rw [hct] at hct63; cases hct63
   have hsub_list : TyApp.resolveList? T pc κ subApps true 64 = .ok rTys63 := by
     obtain ⟨rSub', hsubEq, hsubL⟩ := forIn_zipIdx_to_resolveList_dr hFuel κ hlist htrs adt nst tArgs 0 [] rTys63 hforT
@@ -1038,7 +1042,7 @@ private theorem adt_enum_raw_iff_dr (hFuel : BundleFuelStable T pc.bundle)
     (hres_f : TyApp.resolve? T pc κ (TyApp.polyWith nst id tyApps cArgs trArgs) false 64 = .ok rty')
     (hlist : TyApp.resolveList? T pc κ tyApps true 64 = .ok rTys) (htrs : TyApp.resolveTraitArgs? T pc κ trArgs = .ok rTrs)
     (hShareable : ShareableApp κ (TyApp.polyWith nst id tyApps cArgs trArgs)) (hget_p : getPolyTy? pc.bundle id = .ok (.Adt declId tArgs cArgs' trArgs'))
-    (hpoly : MiniRust.Poly.resolvePoly? T pc.bundle { tyArgs := rTys, constArgs := cArgs, traitArgs := rTrs } id false 64 nst true = .ok rty')
+    (hpoly : MiniRust.Poly.resolvePoly? T pc.bundle { tyArgs := rTys, constArgs := cArgs, traitArgs := rTrs } id false 64 = .ok rty')
     (hadt : findAdt? pc.bundle declId = .ok adt)
     (hct : resolveConstsAndTraitsLocal T pc.bundle { tyArgs := rTys, constArgs := cArgs, traitArgs := rTrs } cArgs' trArgs' 63 = .ok (mConsts', rTraits'))
     (henv_nc : LLBC.Poly.MonoEnvAll (fun r => r.isCycleStub = false) { tyArgs := rTys, constArgs := cArgs, traitArgs := rTrs })
@@ -1100,8 +1104,12 @@ private theorem adt_enum_raw_iff_dr (hFuel : BundleFuelStable T pc.bundle)
     · iintro %hf; cases hf
     · iintro ⟨%bs, _, %hf⟩; cases hf
   have hsubTrs : TyApp.resolveTraitArgs? T pc κ subTrArgs = .ok rTraits' := resolveTraitArgs?_buildTraitArgs κ htrs hct
+  have ⟨htr_ty, htr_tr⟩ := TyApp.traitRefsWf_polyWith.mp htr
+  have henv_wf : LLBC.Poly.MonoEnvWf T pc.env.prog { tyArgs := rTys, constArgs := cArgs, traitArgs := rTrs } :=
+    LLBC.Poly.MonoEnvWf.of_empty_parents rfl (TyApp.resolveList?_wf pc κ htr_ty hlist)
+      (TyApp.resolveTraitArgs?_wf pc κ htr_tr htrs) (fun _ h => by cases h)
   obtain ⟨rTys63, entryTys, mConsts63, rTraits63, entryTraits, rVariants, vmap, discTy, disc, size, align,
-    hforT, hct63, hmap, hcongr, hr_ty, hvar_inv⟩ := resolvePoly?_enum_fields_direct_dr henv_nc nst hget_p hadt hbox_f hkind2 hpoly
+    hforT, hct63, hmap, hcongr, hr_ty, hvar_inv⟩ := resolvePoly?_enum_fields_direct_dr henv_wf henv_nc hget_p hadt hbox_f hkind2 hpoly
   rw [hct] at hct63; cases hct63
   have hsub_list : TyApp.resolveList? T pc κ subApps true 64 = .ok rTys63 := by
     obtain ⟨rSub', hsubEq, hsubL⟩ := forIn_zipIdx_to_resolveList_dr hFuel κ hlist htrs adt nst tArgs 0 [] rTys63 hforT
@@ -1370,16 +1378,16 @@ mutual
           conv => rhs; arg 1; ext bs; arg 2; dsimp only
           cases hpty : pty with
           | Adt _ _ _ _ => exact absurd ⟨_, _, _, _, hpty⟩ hadt_ty
-          | Int it => dsimp only; exact raw_factor_ex2 (GF := GF) pc.env p rty'.ty Value.Int (fun n => v = .int n) (fun n => it.canRepresent n = true)
+          | Int it _ => dsimp only; exact raw_factor_ex2 (GF := GF) pc.env p rty'.ty Value.Int (fun n => v = .int n) (fun n => it.canRepresent n = true)
           | Bool => dsimp only; exact raw_factor_ex (GF := GF) pc.env p rty'.ty Value.Bool (fun b => v = .bool b)
           | Char =>
             dsimp only; exact raw_factor_ex2 (GF := GF) pc.env p rty'.ty (fun c : UInt32 => Value.Int (Int.ofNat c.toNat))
               (fun c => v = .char c) (fun c => [(0xD800, 0xE000), (0x110000, 0x100000000)].any (fun (s, e) => s ≤ Int.ofNat c.toNat && Int.ofNat c.toNat < e) = false)
           | RawByte => dsimp only; exact raw_factor_ex (GF := GF) pc.env p rty'.ty (fun b => Value.Union [[b]]) (fun b => v = .rawByte b)
-          | FnDef => dsimp only; exact raw_factor_pure_pt (GF := GF) pc.env p rty'.ty (.Tuple []) (v = .fnDef)
-          | FnPtr => dsimp only; exact raw_factor_ex (GF := GF) pc.env p rty'.ty (fun ptr : MrThinPtr => Value.Ptr (ptr.widen none)) (fun ptr => v = .fnPtr ptr)
-          | RawPtr _ | DynMetadata _ | VTablePtr _ => dsimp only; exact raw_factor_ex (GF := GF) pc.env p rty'.ty Value.Ptr (fun ptr => v = .rawPtr ptr)
-          | Never | Slice _ | DynTrait _ _ _ _ _ | Unsupported _ => dsimp only; exact hfalse
+          | FnDef _ => dsimp only; exact raw_factor_pure_pt (GF := GF) pc.env p rty'.ty (.Tuple []) (v = .fnDef)
+          | FnPtr _ _ _ _ => dsimp only; exact raw_factor_ex (GF := GF) pc.env p rty'.ty (fun ptr : MrThinPtr => Value.Ptr (ptr.widen none)) (fun ptr => v = .fnPtr ptr)
+          | RawPtr _ _ | DynMetadata _ | VTablePtr _ => dsimp only; exact raw_factor_ex (GF := GF) pc.env p rty'.ty Value.Ptr (fun ptr => v = .rawPtr ptr)
+          | Never | Str | Slice _ | DynTrait _ _ _ _ _ _ _ _ | Unsupported _ => dsimp only; exact hfalse
           | PtrMetadata _ => dsimp only; exact raw_factor_ex_mv (GF := GF) pc.env p rty'.ty (fun mv => concretizesApp κ (TyApp.polyWith nst id tyApps cArgs trArgs) v mv 64)
           | Ref mutbl inner =>
             cases mutbl with
@@ -1745,7 +1753,7 @@ private theorem adt_struct_deinit_dr (hFuel : BundleFuelStable T pc.bundle) (κ 
     (hres_f : TyApp.resolve? T pc κ (TyApp.polyWith nst id tyApps cArgs trArgs) false 64 = .ok rty')
     (hlist : TyApp.resolveList? T pc κ tyApps true 64 = .ok rTys) (htrs : TyApp.resolveTraitArgs? T pc κ trArgs = .ok rTrs)
     (hget_p : getPolyTy? pc.bundle id = .ok (.Adt declId tArgs cArgs' trArgs'))
-    (hpoly : MiniRust.Poly.resolvePoly? T pc.bundle { tyArgs := rTys, constArgs := cArgs, traitArgs := rTrs } id false 64 nst true = .ok rty')
+    (hpoly : MiniRust.Poly.resolvePoly? T pc.bundle { tyArgs := rTys, constArgs := cArgs, traitArgs := rTrs } id false 64 = .ok rty')
     (hadt : findAdt? pc.bundle declId = .ok adt)
     (hct : resolveConstsAndTraitsLocal T pc.bundle { tyArgs := rTys, constArgs := cArgs, traitArgs := rTrs } cArgs' trArgs' 63 = .ok (mConsts', rTraits'))
     (henv_nc : LLBC.Poly.MonoEnvAll (fun r => r.isCycleStub = false) { tyArgs := rTys, constArgs := cArgs, traitArgs := rTrs })
@@ -1776,8 +1784,12 @@ private theorem adt_struct_deinit_dr (hFuel : BundleFuelStable T pc.bundle) (κ 
      | _, _ => iprop(⌜False⌝)) ⊢@{IProp GF} live_place_pts_uninit T pc.env p (.own 1) rty'.ty := by
   intro subApps subTrArgs fieldApps
   have hsubTrs : TyApp.resolveTraitArgs? T pc κ subTrArgs = .ok rTraits' := resolveTraitArgs?_buildTraitArgs κ htrs hct
+  have ⟨htr_ty, htr_tr⟩ := TyApp.traitRefsWf_polyWith.mp htr
+  have henv_wf : LLBC.Poly.MonoEnvWf T pc.env.prog { tyArgs := rTys, constArgs := cArgs, traitArgs := rTrs } :=
+    LLBC.Poly.MonoEnvWf.of_empty_parents rfl (TyApp.resolveList?_wf pc κ htr_ty hlist)
+      (TyApp.resolveTraitArgs?_wf pc κ htr_tr htrs) (fun _ h => by cases h)
   obtain ⟨rTys63, entryTys, mConsts63, rTraits63, entryTraits, rFields, sizedFields, head, unsizedField,
-    hforT, hct63, hmap, hcongr, hr_ty, hu_none⟩ := resolvePoly?_struct_fields_direct_dr henv_nc nst hget_p hadt hbox_f hkind2 hpoly
+    hforT, hct63, hmap, hcongr, hr_ty, hu_none⟩ := resolvePoly?_struct_fields_direct_dr henv_wf henv_nc hget_p hadt hbox_f hkind2 hpoly
   rw [hct] at hct63; cases hct63
   have hsub_list : TyApp.resolveList? T pc κ subApps true 64 = .ok rTys63 := by
     obtain ⟨rSub', hsubEq, hsubL⟩ := forIn_zipIdx_to_resolveList_dr hFuel κ hlist htrs adt nst tArgs 0 [] rTys63 hforT
@@ -1837,7 +1849,7 @@ private theorem adt_enum_deinit_dr (hFuel : BundleFuelStable T pc.bundle) (κ : 
     (hres_f : TyApp.resolve? T pc κ (TyApp.polyWith nst id tyApps cArgs trArgs) false 64 = .ok rty')
     (hlist : TyApp.resolveList? T pc κ tyApps true 64 = .ok rTys) (htrs : TyApp.resolveTraitArgs? T pc κ trArgs = .ok rTrs)
     (hget_p : getPolyTy? pc.bundle id = .ok (.Adt declId tArgs cArgs' trArgs'))
-    (hpoly : MiniRust.Poly.resolvePoly? T pc.bundle { tyArgs := rTys, constArgs := cArgs, traitArgs := rTrs } id false 64 nst true = .ok rty')
+    (hpoly : MiniRust.Poly.resolvePoly? T pc.bundle { tyArgs := rTys, constArgs := cArgs, traitArgs := rTrs } id false 64 = .ok rty')
     (hadt : findAdt? pc.bundle declId = .ok adt)
     (hct : resolveConstsAndTraitsLocal T pc.bundle { tyArgs := rTys, constArgs := cArgs, traitArgs := rTrs } cArgs' trArgs' 63 = .ok (mConsts', rTraits'))
     (henv_nc : LLBC.Poly.MonoEnvAll (fun r => r.isCycleStub = false) { tyArgs := rTys, constArgs := cArgs, traitArgs := rTrs })
@@ -1878,8 +1890,12 @@ private theorem adt_enum_deinit_dr (hFuel : BundleFuelStable T pc.bundle) (κ : 
      | _, _ => iprop(⌜False⌝)) ⊢@{IProp GF} live_place_pts_uninit T pc.env p (.own 1) rty'.ty := by
   intro subApps subTrArgs
   have hsubTrs : TyApp.resolveTraitArgs? T pc κ subTrArgs = .ok rTraits' := resolveTraitArgs?_buildTraitArgs κ htrs hct
+  have ⟨htr_ty, htr_tr⟩ := TyApp.traitRefsWf_polyWith.mp htr
+  have henv_wf : LLBC.Poly.MonoEnvWf T pc.env.prog { tyArgs := rTys, constArgs := cArgs, traitArgs := rTrs } :=
+    LLBC.Poly.MonoEnvWf.of_empty_parents rfl (TyApp.resolveList?_wf pc κ htr_ty hlist)
+      (TyApp.resolveTraitArgs?_wf pc κ htr_tr htrs) (fun _ h => by cases h)
   obtain ⟨rTys63, entryTys, mConsts63, rTraits63, entryTraits, rVariants, vmap, discTy, disc, size, align,
-    hforT, hct63, hmap, hcongr, hr_ty, hvar_inv⟩ := resolvePoly?_enum_fields_direct_dr henv_nc nst hget_p hadt hbox_f hkind2 hpoly
+    hforT, hct63, hmap, hcongr, hr_ty, hvar_inv⟩ := resolvePoly?_enum_fields_direct_dr henv_wf henv_nc hget_p hadt hbox_f hkind2 hpoly
   rw [hct] at hct63; cases hct63
   have hsub_list : TyApp.resolveList? T pc κ subApps true 64 = .ok rTys63 := by
     obtain ⟨rSub', hsubEq, hsubL⟩ := forIn_zipIdx_to_resolveList_dr hFuel κ hlist htrs adt nst tArgs 0 [] rTys63 hforT
@@ -2056,10 +2072,10 @@ mutual
         · conv => lhs; rw [evalOwnPlace_polyWith (aliasFuel := _)]; unfold evalOwnPlacePoly; rw [hres_f, hlist, htrs, hget_p]
           dsimp only; clean_outer_loan_dr houter hne
           cases hpty : pty with
-          | Int _ | Bool | Char | RawByte | FnPtr | RawPtr _ | DynMetadata _ | VTablePtr _ =>
+          | Int _ _ | Bool | Char | RawByte | FnPtr _ _ _ _ | RawPtr _ _ | DynMetadata _ | VTablePtr _ =>
             dsimp only; iintro ⟨%x, _, Hpts⟩; iapply live_place_pts_to_uninit; iexact Hpts
-          | FnDef => dsimp only; iintro ⟨_, Hpts⟩; iapply live_place_pts_to_uninit; iexact Hpts
-          | Never | Slice _ | DynTrait _ _ _ _ _ | Unsupported _ => dsimp only; iintro %hf; exact False.elim hf
+          | FnDef _ => dsimp only; iintro ⟨_, Hpts⟩; iapply live_place_pts_to_uninit; iexact Hpts
+          | Never | Str | Slice _ | DynTrait _ _ _ _ _ _ _ _ | Unsupported _ => dsimp only; iintro %hf; exact False.elim hf
           | PtrMetadata _ => dsimp only; iintro ⟨%mv, Hpts, _⟩; iapply live_place_pts_to_uninit; iexact Hpts
           | Ref mutbl _ => cases mutbl with
             | Immutable => dsimp only; iintro ⟨%ℓ, %p', _, Hpts, _⟩; iapply live_place_pts_to_uninit; iexact Hpts

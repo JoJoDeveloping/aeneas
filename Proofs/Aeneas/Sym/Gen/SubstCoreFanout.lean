@@ -36,7 +36,14 @@ namespace Aeneas.Sym
 namespace Gen
 
 open Aeneas.Sym
-open MiniRust.LLBC
+open MiniRust.LLBC (
+  TypeDeclId FunDeclId GlobalDeclId TraitDeclId TraitImplId VariantId FieldId
+  LocalId BbId TypeVarId ConstVarId TraitClauseId AssocTypeId AssocConstId MethodId
+  IntTy UIntTy IntegerTy IntegerValue ScalarTy TargetInfo RefKind BuiltinTy DbVar
+  OverflowMode BinOp BorrowKind BuiltinFunId NullOp DropKind ItemMeta MarkerTraits
+  GlobalReloc RawDiscriminator RawReprOptions RuntimeChecks
+)
+open MiniRust.LLBC.Reg
 
 /-! ## Internal List & `SymVal` Helpers -/
 
@@ -686,7 +693,7 @@ def substGSymPlace (_gs : GenSubst) (_numTraitClauses : Nat := 0) (p : SymPlace)
 @[simp] theorem substGSymVal_bool (gs : GenSubst) (ntc : Nat) (b : Bool) : substGSymVal gs ntc (.bool b) = .bool b := by rw [substGSymVal]
 @[simp] theorem substGSymVal_int (gs : GenSubst) (ntc : Nat) (it : IntegerTy) (n : Int) : substGSymVal gs ntc (.int it n) = .int it n := by rw [substGSymVal]
 @[simp] theorem substGSymVal_char (gs : GenSubst) (ntc : Nat) (c : Char) : substGSymVal gs ntc (.char c) = .char c := by rw [substGSymVal]
-@[simp] theorem substGSymVal_fnDef (gs : GenSubst) (ntc : Nat) (fp : FnPtr) : substGSymVal gs ntc (.fnDef fp) = .fnDef fp := by rw [substGSymVal]
+@[simp] theorem substGSymVal_fnDef (gs : GenSubst) (ntc : Nat) (fp : TcbFnPtr) : substGSymVal gs ntc (.fnDef fp) = .fnDef fp := by rw [substGSymVal]
 @[simp] theorem substGSymVal_tuple (gs : GenSubst) (ntc : Nat) (fs : List SymVal) :
     substGSymVal gs ntc (.tuple fs) = .tuple (fs.map (substGSymVal gs ntc)) := by
   rw [substGSymVal]; congr 1; exact map_attach_eq fs _
@@ -2158,7 +2165,7 @@ theorem allocAnonAt_substGSymState (gs : GenSubst) (ntc : Nat)
   obtain ⟨v, hx, hnp, hno, hfr, rfl⟩ := SymState.allocAnonAt_spec ha
   have hnp' : (substGSymVal gs ntc v).isPlainOrBot = false :=
     substGSymVal_isPlainOrBot_false gs ntc (hsb v hx) hnp
-  have hno' : (substGSymVal gs ntc v).hasOuterLoan = false := by
+  have hno' : (substGSymVal gs ntc v).hasLoans = false := by
     simpa using hno
   have hnone : ((substGSymState gs ntc tyVarsOfReg Ω).getAnon? u).isNone = true := by
     have hgu : Ω.getAnon? u = none := hfr

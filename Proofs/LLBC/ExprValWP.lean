@@ -16,7 +16,9 @@ namespace LLBC
 open _root_.Iris _root_.Iris.Std _root_.Iris.Algebra _root_.Iris.BI _root_.Iris.COFE _root_.Iris.ORA
 open _root_.Iris.ProofMode
 open _root_.IrisITree
-open _root_.Specr _root_.MiniRust _root_.MiniRust.Poly _root_.MiniRust.Iris _root_.LLBC.Poly
+open _root_.Specr _root_.MiniRust _root_.MiniRust.Iris _root_.LLBC.Poly
+open _root_.MiniRust.Poly hiding CalleeInst ConstInst PlaceInstCore ValueListInst ValueInst
+  PlaceInst ArgInst StmtInst StmtListInst TermInst BlockInst StandardFunInst FunInst
 open LLBC.IrisExt
 
 /-! ## Section 5: Polymorphic `ConstInst`, `ValueListInst`, & `ValueInst` Wrappers -/
@@ -362,8 +364,7 @@ theorem lval_constInst_vtablePtr (κ : InstCtx T GF pc sem) (γt : LLBCThreadId)
           ⌜(∃ rTys mConsts rTrs,
               tArgs.mapM (resolvePoly? T pc.bundle κ.monoEnv · true) = .ok rTys ∧
               cArgs.mapM (resolveConstInt? T pc.bundle κ.monoEnv) = .ok mConsts ∧
-              (trArgs.mapM (resolveTraitRef? T pc.bundle κ.monoEnv) = .ok rTrs ∨
-                ∃ rTrParents, resolveTraitRefsWithParents? T pc.bundle κ.monoEnv trArgs = .ok (rTrs, rTrParents)) ∧
+              trArgs.mapM (resolveTraitRef? T pc.bundle κ.monoEnv) = .ok rTrs ∧
               vtEnv.tyArgs = rTys ∧ vtEnv.constArgs = mConsts ∧ vtEnv.traitArgs = rTrs) ∧
             tbl.vtOfKey { globalId, env := vtEnv } = some vtName ∧
             pc.env.prog.vtables.get vtName = some vt ∧

@@ -1,17 +1,6 @@
 /-
-  Wave-3C `M60` Companion: Control-Flow Interfaces, `LAstWPHdr` Loop Rules, & `wpWith` Helpers
-  (`Proofs.Aeneas.IrisWP.StmtSoundControlCore`).
-
-  Provides:
-  1. `CharonSimInvCtrl` (bundling strict No-UB `⌜∀ msg, TermPost (.Ub msg) ⊢ ⌜False⌝⌝`,
-     `CharonStateInterp`, and `NaPool ci.γt (↑unsyncN)`), 4-conjunct bridge, `charonCtrlAstPost`,
-     `CharonRetHandler`, `CharonStmtsExits`, `CharonStmtExits`, and `ControlLeafHyps`.
-  2. `charonCtrlAstPost_weaken`, `charonStmtsExits_weaken`, and `charonStmtExits_weaken`.
-  3. `LAstWPHdr` and structured loop/assert/panic/break/continue `▷ LUpd1` WP rules
-     (`last_loop_loeb_hdr`, `last_loop_div_loeb_hdr`, `last_loop_once_lupd`,
-     `last_assert_may_abort_lupd`, `last_panic_lupd`, `last_unwind*_lupd`,
-     `last_break_later_lupd`, `last_continue_later_lupd`).
-  4. `wpWith` sequencing, `.tau`-loop unfolding, switch join, and loop-body exit combinators.
+  Wave-3C `M60` Companion (Phase-2 Pre-Staged): Control-Flow Interfaces, `LAstWPHdr` Loop Rules,
+  & `wpWith` Helpers (`Proofs.Aeneas.IrisWP.StmtSoundControlCore`).
 -/
 import Proofs.Aeneas.IrisWP.OwnStateLedger
 import Proofs.Aeneas.IrisWP.OwnStateFrame
@@ -27,11 +16,26 @@ namespace Aeneas.IrisWP
 
 open _root_.Iris _root_.Iris.Std _root_.Iris.Algebra _root_.Iris.BI _root_.Iris.ProofMode
 open _root_.IrisITree
-open _root_.Specr _root_.MiniRust _root_.MiniRust.Poly _root_.MiniRust.Iris _root_.MiniRust.LLBC
+open _root_.Specr _root_.MiniRust _root_.MiniRust.Poly _root_.MiniRust.Iris
+open _root_.MiniRust.LLBC (TypeDeclId FunDeclId GlobalDeclId TraitDeclId TraitImplId VariantId FieldId
+  LocalId BbId TypeVarId ConstVarId TraitClauseId AssocTypeId AssocConstId MethodId IntTy UIntTy IntegerTy
+  IntegerValue ScalarTy TargetInfo RefKind BuiltinTy DbVar OverflowMode BinOp BorrowKind BuiltinFunId NullOp
+  DropKind ItemMeta MarkerTraits GlobalReloc RawDiscriminator RawReprOptions RuntimeChecks)
+open _root_.MiniRust.LLBC.Reg
+
+@[simp] theorem reg_eraseStatementList_eq_map :
+    ∀ (ss : List MiniRust.LLBC.Reg.Statement), eraseStatementList ss = ss.map Statement.erase
+  | [] => rfl
+  | s :: ss => congrArg (Statement.erase s :: ·) (reg_eraseStatementList_eq_map ss)
+
+@[simp] theorem reg_eraseBlockList_eq_map :
+    ∀ (bs : List MiniRust.LLBC.Reg.Block), eraseBlockList bs = bs.map Block.erase
+  | [] => rfl
+  | b :: bs => congrArg (Block.erase b :: ·) (reg_eraseBlockList_eq_map bs)
 open _root_.LLBC _root_.LLBC.Poly _root_.LLBC.IrisExt _root_.LLBC.Showcases
 open _root_.Aeneas.HiRel _root_.Aeneas.Stdlib _root_.Aeneas.Sym _root_.Aeneas.ITree
 
-/-! ## Section 1: `charonCtrlAstPost`, `CharonSimInvCtrl`, 4-Conjunct Bridge, & Leaf Contracts -/
+/-! ## Section 1: `CharonLocalDomInv`, `CharonSimInvCtrl`, `charonCtrlAstPost`, & Leaf Contracts -/
 
 section ControlInterfaces
 
@@ -40,96 +44,136 @@ variable {T : Type} [Target T] {GF : BundledGFunctors} {hlc : HasLC}
   [LLBCBaseGS GF]
   {Eff : _root_.ITree.Effect.{0}} {pc : ProgCtx T}
 
-/-- Combined Wave-3B/3C simulation invariant bundling strict No-UB
-    (`⌜∀ msg, TermPost (.Ub msg) ⊢ ⌜False⌝⌝`), `CharonStateInterp`, and `NaPool ci.γt (↑unsyncN)`. -/
+/-- Pure local-index & stack-frame domain invariant threaded from function entry through control
+    flow to `.Return` (`FnSoundDropGlue.SymEvalStmtsSoundHyp`), including allocation of return slot
+    `0` (`[P1-3]`). -/
+def CharonLocalDomInv (Ω : SymState) (fr : StackFrame (BasicMem T)) : Prop :=
+  (∀ x s, Ω.getLocal? x = some s → x < UInt32.size) ∧
+  (∀ l ptr, fr.locals.get l = some ptr → ∃ x s, Ω.getLocal? x = some s ∧ l = ⟨mkName x⟩) ∧
+  (∃ ret_ptr, fr.locals.get { raw := mkName 0 } = some ret_ptr)
+
+theorem CharonLocalDomInv.of_sameKeys {Ω Ω' : SymState} {fr : StackFrame (BasicMem T)}
+    (hdom : CharonLocalDomInv Ω fr)
+    (hkeys : ∀ x, (Ω'.getLocal? x).isSome = (Ω.getLocal? x).isSome) :
+    CharonLocalDomInv Ω' fr := by
+  refine ⟨fun x s hx => ?_, fun l ptr hget => ?_, hdom.2.2⟩
+  · have his : (Ω.getLocal? x).isSome = true := by rw [← hkeys x, hx]; rfl
+    obtain ⟨s₀, hs₀⟩ := Option.isSome_iff_exists.mp his
+    exact hdom.1 x s₀ hs₀
+  · obtain ⟨x, s₀, hs₀, rfl⟩ := hdom.2.1 l ptr hget
+    have his' : (Ω'.getLocal? x).isSome = true := by rw [hkeys x, hs₀]; rfl
+    obtain ⟨s', hs'⟩ := Option.isSome_iff_exists.mp his'
+    exact ⟨x, s', hs', rfl⟩
+
+/-- Combined Phase-2 Wave-3C control-flow simulation invariant bundling strict No-UB
+    (`⌜∀ msg, TermPost (.Ub msg) ⊢ ⌜False⌝⌝`), `⌜CharonLocalDomInv Ω fr⌝`,
+    `CharonStateInterp sc ci.γt ci.γf fr Ω env_exec extPin`, and `NaPool ci.γt (↑unsyncN)`. -/
 noncomputable def CharonSimInvCtrl
     {sem : SemCtx T GF pc} {krate : Crate} {fd : FunDecl}
     (sc : CharonStateCtx T GF Eff pc krate fd)
     {ctx : AstFunCtx T GF pc sem} (ci : AstCallerInfo T ctx)
     (TermPost : TerminationInfo → IProp GF)
     (fr : StackFrame (BasicMem T))
-    (Ω : SymState) (env_exec : SymExecEnv sc.ctx) : IProp GF :=
+    (Ω : SymState) (env_exec : SymExecEnv sc.ctx)
+    (extPin : CharonExtPinHook T GF sc := fun _ _ _ _ _ _ _ _ _ _ => True) : IProp GF :=
   iprop(⌜∀ msg, TermPost (.Ub msg) ⊢@{IProp GF} ⌜False⌝⌝ ∗
-    CharonStateInterp sc ci.γt ci.γf fr Ω env_exec ∗
+    ⌜CharonLocalDomInv Ω fr⌝ ∗
+    CharonStateInterp sc ci.γt ci.γf fr Ω env_exec extPin ∗
     NaPool ci.γt (↑unsyncN))
 
 /-- Extract the pure strict-No-UB obligation from `CharonSimInvCtrl` while retaining it. -/
-theorem charonSimInvCtrl_noUb
-    {sem : SemCtx T GF pc} {krate : Crate} {fd : FunDecl}
-    {sc : CharonStateCtx T GF Eff pc krate fd}
-    {ctx : AstFunCtx T GF pc sem} {ci : AstCallerInfo T ctx}
-    {TermPost : TerminationInfo → IProp GF}
-    {fr : StackFrame (BasicMem T)} {Ω : SymState} {env_exec : SymExecEnv sc.ctx} :
-    CharonSimInvCtrl sc ci TermPost fr Ω env_exec ⊢@{IProp GF}
-      ⌜∀ msg, TermPost (.Ub msg) ⊢@{IProp GF} ⌜False⌝⌝ ∗
-      CharonSimInvCtrl sc ci TermPost fr Ω env_exec := by
-  unfold CharonSimInvCtrl
-  iintro ⟨%hNoUb, Hcsi, Hpool⟩
+theorem charonSimInvCtrl_noUb {sem : SemCtx T GF pc} {krate : Crate} {fd : FunDecl}
+    {sc : CharonStateCtx T GF Eff pc krate fd} {ctx : AstFunCtx T GF pc sem} {ci : AstCallerInfo T ctx}
+    {TermPost : TerminationInfo → IProp GF} {fr : StackFrame (BasicMem T)} {Ω : SymState}
+    {env_exec : SymExecEnv sc.ctx} {extPin : CharonExtPinHook T GF sc} :
+    CharonSimInvCtrl sc ci TermPost fr Ω env_exec extPin ⊢@{IProp GF}
+      ⌜∀ msg, TermPost (.Ub msg) ⊢@{IProp GF} ⌜False⌝⌝ ∗ CharonSimInvCtrl sc ci TermPost fr Ω env_exec extPin := by
+  unfold CharonSimInvCtrl; iintro ⟨%hNoUb, %hdom, Hcsi, Hpool⟩
   isplitr; · ipureintro; exact hNoUb
   isplitr; · ipureintro; exact hNoUb
+  isplitr; · ipureintro; exact hdom
   iframe Hcsi Hpool
 
-/-- Direct 4-conjunct bridge connecting `StmtSoundBasic.CharonSimInv`
-    (`⌜∀ msg, TermPost (.Ub msg) ⊢ ⌜False⌝⌝ ∗ CharonStateInterp ∗ NaPool ∗ pinInv`)
-    1-to-1 with `CharonSimInvCtrl` + framed `pinInv`. -/
-theorem charonSimInvCtrl_bridge_4conj
-    {sem : SemCtx T GF pc} {krate : Crate} {fd : FunDecl}
-    (sc : CharonStateCtx T GF Eff pc krate fd)
-    {ctx : AstFunCtx T GF pc sem} (ci : AstCallerInfo T ctx)
+/-- Extract `CharonLocalDomInv Ω fr` from `CharonSimInvCtrl` while retaining it. -/
+theorem charonSimInvCtrl_localDom {sem : SemCtx T GF pc} {krate : Crate} {fd : FunDecl}
+    {sc : CharonStateCtx T GF Eff pc krate fd} {ctx : AstFunCtx T GF pc sem} {ci : AstCallerInfo T ctx}
+    {TermPost : TerminationInfo → IProp GF} {fr : StackFrame (BasicMem T)} {Ω : SymState}
+    {env_exec : SymExecEnv sc.ctx} {extPin : CharonExtPinHook T GF sc} :
+    CharonSimInvCtrl sc ci TermPost fr Ω env_exec extPin ⊢@{IProp GF}
+      ⌜CharonLocalDomInv Ω fr⌝ ∗ CharonSimInvCtrl sc ci TermPost fr Ω env_exec extPin := by
+  unfold CharonSimInvCtrl; iintro ⟨%hNoUb, %hdom, Hcsi, Hpool⟩
+  isplitr; · ipureintro; exact hdom
+  isplitr; · ipureintro; exact hNoUb
+  isplitr; · ipureintro; exact hdom
+  iframe Hcsi Hpool
+
+/-- Direct bridge connecting `StmtSoundBasic.CharonSimInv` + `⌜CharonLocalDomInv Ω fr⌝`
+    1-to-1 with `CharonSimInvCtrl ... extPin` + framed `pinInv`. -/
+theorem charonSimInvCtrl_bridge_4conj {sem : SemCtx T GF pc} {krate : Crate} {fd : FunDecl}
+    (sc : CharonStateCtx T GF Eff pc krate fd) {ctx : AstFunCtx T GF pc sem} (ci : AstCallerInfo T ctx)
     (TermPost : TerminationInfo → IProp GF) (pinInv : IProp GF)
-    (fr : StackFrame (BasicMem T)) (Ω : SymState) (env_exec : SymExecEnv sc.ctx) :
-    iprop(⌜∀ msg, TermPost (.Ub msg) ⊢@{IProp GF} ⌜False⌝⌝ ∗
-      CharonStateInterp sc ci.γt ci.γf fr Ω env_exec ∗
-      NaPool ci.γt (↑unsyncN) ∗
-      pinInv) ⊣⊢@{IProp GF}
-    iprop(CharonSimInvCtrl sc ci TermPost fr Ω env_exec ∗
-      pinInv) := by
-  unfold CharonSimInvCtrl
-  isplit
-  · iintro ⟨%hNoUb, Hcsi, Hpool, Hpin⟩
+    (fr : StackFrame (BasicMem T)) (Ω : SymState) (env_exec : SymExecEnv sc.ctx)
+    (extPin : CharonExtPinHook T GF sc := fun _ _ _ _ _ _ _ _ _ _ => True) :
+    iprop(⌜∀ msg, TermPost (.Ub msg) ⊢@{IProp GF} ⌜False⌝⌝ ∗ ⌜CharonLocalDomInv Ω fr⌝ ∗
+      CharonStateInterp sc ci.γt ci.γf fr Ω env_exec extPin ∗ NaPool ci.γt (↑unsyncN) ∗ pinInv) ⊣⊢@{IProp GF}
+    iprop(CharonSimInvCtrl sc ci TermPost fr Ω env_exec extPin ∗ pinInv) := by
+  unfold CharonSimInvCtrl; isplit
+  · iintro ⟨%hNoUb, %hdom, Hcsi, Hpool, Hpin⟩
     isplitl [Hcsi Hpool]
     · isplitr; · ipureintro; exact hNoUb
+      isplitr; · ipureintro; exact hdom
       iframe Hcsi Hpool
     · iexact Hpin
-  · iintro ⟨⟨%hNoUb, Hcsi, Hpool⟩, Hpin⟩
+  · iintro ⟨⟨%hNoUb, %hdom, Hcsi, Hpool⟩, Hpin⟩
     isplitr; · ipureintro; exact hNoUb
+    isplitr; · ipureintro; exact hdom
     iframe Hcsi Hpool Hpin
 
-/-- Transport `CharonSimInvCtrl` across `Thread.SameRuntime` (which preserves `fr.locals`). -/
-theorem charonSimInvCtrl_sameRuntime
-    {sem : SemCtx T GF pc} {krate : Crate} {fd : FunDecl}
-    {sc : CharonStateCtx T GF Eff pc krate fd}
-    {ctx : AstFunCtx T GF pc sem} {ci : AstCallerInfo T ctx}
-    {TermPost : TerminationInfo → IProp GF}
-    {fr : StackFrame (BasicMem T)} {th' : Thread (BasicMem T)}
-    {Ω : SymState} {env_exec : SymExecEnv sc.ctx}
+/-- Transport `CharonSimInvCtrl` across `Thread.SameRuntime` (which preserves `fr.locals` & `extPin`). -/
+theorem charonSimInvCtrl_sameRuntime {sem : SemCtx T GF pc} {krate : Crate} {fd : FunDecl}
+    {sc : CharonStateCtx T GF Eff pc krate fd} {ctx : AstFunCtx T GF pc sem} {ci : AstCallerInfo T ctx}
+    {TermPost : TerminationInfo → IProp GF} {fr : StackFrame (BasicMem T)} {th' : Thread (BasicMem T)}
+    {Ω : SymState} {env_exec : SymExecEnv sc.ctx} {extPin : CharonExtPinHook T GF sc}
     (hsame : Thread.SameRuntime
-      { stack := (ci.callers ++ [ci.caller_fr]) ++ [fr], state := .Enabled, unwind_payloads := ci.up }
-      th') :
-    CharonSimInvCtrl sc ci TermPost fr Ω env_exec ⊢@{IProp GF}
+      { stack := (ci.callers ++ [ci.caller_fr]) ++ [fr], state := .Enabled, unwind_payloads := ci.up } th') :
+    CharonSimInvCtrl sc ci TermPost fr Ω env_exec extPin ⊢@{IProp GF}
       ∃ fr' : StackFrame (BasicMem T),
-        ⌜th' = { stack := (ci.callers ++ [ci.caller_fr]) ++ [fr'],
-                 state := .Enabled, unwind_payloads := ci.up }⌝ ∗
-        CharonSimInvCtrl sc ci TermPost fr' Ω env_exec := by
+        ⌜th' = { stack := (ci.callers ++ [ci.caller_fr]) ++ [fr'], state := .Enabled, unwind_payloads := ci.up }⌝ ∗
+        CharonSimInvCtrl sc ci TermPost fr' Ω env_exec extPin := by
   rcases hsame with ⟨callers', fr₁, fr', up', h1, h2, hfunc, hloc, _, _⟩
   injection h1 with hstk1 _ hu1
-  have happ : callers' = ci.callers ++ [ci.caller_fr] ∧ [fr₁] = [fr] :=
-    List.append_inj' hstk1.symm rfl
-  rcases happ with ⟨hcall_eq, hfr⟩
-  subst hcall_eq
-  injection hfr with hfr_eq
-  cases hfr_eq
-  subst hu1
-  unfold CharonSimInvCtrl
-  iintro ⟨%hNoUb, Hcsi, Hpool⟩
-  iexists fr'
-  isplitr; · ipureintro; exact h2
+  rcases List.append_inj' hstk1.symm rfl with ⟨hcall_eq, hfr⟩
+  subst hcall_eq; injection hfr with hfr_eq; cases hfr_eq; subst hu1
+  unfold CharonSimInvCtrl; iintro ⟨%hNoUb, %hdom, Hcsi, Hpool⟩
+  iexists fr'; isplitr; · ipureintro; exact h2
   isplitr; · ipureintro; exact hNoUb
+  isplitr; · ipureintro; exact ⟨hdom.1, fun l ptr hg => hdom.2.1 l ptr (hloc ▸ hg), hloc ▸ hdom.2.2⟩
   isplitl [Hcsi]
   · iapply (CharonStateInterp_frame sc ci.γt ci.γf (fr := fr) (fr' := fr') Ω env_exec
-      (fun _ => by unfold FramePreservesLocal; rw [hfunc, hloc]; exact ⟨rfl, rfl⟩))
+      (fun _ => by unfold FramePreservesLocal; rw [hfunc, hloc]; exact ⟨rfl, rfl⟩) extPin)
     iexact Hcsi
   · iexact Hpool
+
+/-- Extract `(ret_ptr, hget0, fr.func = ctx.mfn, specMapSorted fr.locals)` from `AstState` + `CharonSimInvCtrl`. -/
+theorem charonSimInvCtrl_fr_ret0 {sem : SemCtx T GF pc} {krate : Crate} {fd : FunDecl}
+    {sc : CharonStateCtx T GF Eff pc krate fd} {ctx : AstFunCtx T GF pc sem} {ci : AstCallerInfo T ctx}
+    {TermPost : TerminationInfo → IProp GF} {ss : List MiniRust.LLBC.Statement} (st : AstState T ctx ci ss)
+    {fr : StackFrame (BasicMem T)} {Ω : SymState} {env_exec : SymExecEnv sc.ctx} {extPin : CharonExtPinHook T GF sc}
+    (hth : st.th = { stack := (ci.callers ++ [ci.caller_fr]) ++ [fr], state := .Enabled, unwind_payloads := ci.up }) :
+    CharonSimInvCtrl sc ci TermPost fr Ω env_exec extPin ⊢@{IProp GF}
+      ∃ ret_ptr : ThinPointer (BasicProvenance Unit),
+        ⌜fr.locals.get { raw := mkName 0 } = some ret_ptr ∧
+          fr.func = ctx.mfn ∧ LLBC.IrisExt.specMapSorted fr.locals⌝ ∗
+        CharonSimInvCtrl sc ci TermPost fr Ω env_exec extPin := by
+  obtain ⟨fr_s, hst_s, hfn_s, _, _, hsort_s, _⟩ := st.exists_frame
+  have h1 := congrArg (fun th : Thread (BasicMem T) => th.stack.reverse) (hth.symm.trans hst_s)
+  simp only [List.reverse_append, List.reverse_singleton, List.singleton_append, List.cons.injEq] at h1
+  rcases h1 with ⟨rfl, _⟩; unfold CharonSimInvCtrl; iintro ⟨%hNoUb, %hdom, Hcsi, Hpool⟩
+  obtain ⟨ret_ptr, hret0⟩ := hdom.2.2; iexists ret_ptr
+  isplitr; · ipureintro; exact ⟨hret0, hfn_s, hsort_s⟩
+  isplitr; · ipureintro; exact hNoUb
+  isplitr; · ipureintro; exact hdom
+  iframe Hcsi Hpool
 
 omit [OutputGS GF] [ThreadStatusGS GF] [ParLockGS GF] [LLBCBaseGS GF] in
 theorem ctrl_wpWith_pure_fupd
@@ -158,21 +202,21 @@ theorem wpWith_ub_exfalso_ctrl
   exact False.elim hf
 
 /-- Canonical `LAstPost T GF` routing `SymPost` outcomes (`cont_normal`, `brk d`, `cont_loop d`,
-    `ret`) into `CharonSimInvCtrl` + `Φ_ex` (`AstThreadAtEntry` for loops/jumps, `specMapSorted`
-    at `ret`). -/
+    `ret`) into `CharonSimInvCtrl ... extPin` + `Φ_ex`. -/
 @[reducible] noncomputable def charonCtrlAstPost
     {sem : SemCtx T GF pc} {krate : Crate} {fd : FunDecl}
     (sc : CharonStateCtx T GF Eff pc krate fd)
     (ctx : AstFunCtx T GF pc sem) (ci : AstCallerInfo T ctx)
     (TermPost : TerminationInfo → IProp GF)
-    (post : SymPost) (Φ_ex : SymExitVal (SymExecEnv sc.ctx) → IProp GF) : LAstPost T GF where
+    (post : SymPost) (Φ_ex : SymExitVal (SymExecEnv sc.ctx) → IProp GF)
+    (extPin : CharonExtPinHook T GF sc := fun _ _ _ _ _ _ _ _ _ _ => True) : LAstPost T GF where
   normal th' :=
     iprop(∃ (Ω' : SymState) (fr' : StackFrame (BasicMem T)) (env' : SymExecEnv sc.ctx),
       ⌜post.get .cont_normal = some Ω' ∧
         th' = { stack := (ci.callers ++ [ci.caller_fr]) ++ [fr'],
                 state := .Enabled, unwind_payloads := ci.up } ∧
         fr'.func = ctx.mfn ∧ LLBC.IrisExt.specMapSorted fr'.locals⌝ ∗
-      CharonSimInvCtrl sc ci TermPost fr' Ω' env' ∗
+      CharonSimInvCtrl sc ci TermPost fr' Ω' env' extPin ∗
       Φ_ex (.normal env'))
   ret th' :=
     iprop(∃ (Ω' : SymState) (fr' : StackFrame (BasicMem T)) (env' : SymExecEnv sc.ctx),
@@ -180,7 +224,7 @@ theorem wpWith_ub_exfalso_ctrl
         th' = { stack := (ci.callers ++ [ci.caller_fr]) ++ [fr'],
                 state := .Enabled, unwind_payloads := ci.up } ∧
         fr'.func = ctx.mfn ∧ LLBC.IrisExt.specMapSorted fr'.locals⌝ ∗
-      CharonSimInvCtrl sc ci TermPost fr' Ω' env' ∗
+      CharonSimInvCtrl sc ci TermPost fr' Ω' env' extPin ∗
       Φ_ex (.ret env'))
   abort _ := TermPost .Abort
   brk d th' :=
@@ -190,7 +234,7 @@ theorem wpWith_ub_exfalso_ctrl
                 state := .Enabled, unwind_payloads := ci.up } ∧
         AstThreadAtEntry ctx ci th' ∧
         fr'.func = ctx.mfn ∧ LLBC.IrisExt.specMapSorted fr'.locals⌝ ∗
-      CharonSimInvCtrl sc ci TermPost fr' Ω' env' ∗
+      CharonSimInvCtrl sc ci TermPost fr' Ω' env' extPin ∗
       Φ_ex (.brk d env'))
   cont d th' :=
     iprop(∃ (Ω' : SymState) (fr' : StackFrame (BasicMem T)) (env' : SymExecEnv sc.ctx),
@@ -199,44 +243,44 @@ theorem wpWith_ub_exfalso_ctrl
                 state := .Enabled, unwind_payloads := ci.up } ∧
         AstThreadAtEntry ctx ci th' ∧
         fr'.func = ctx.mfn ∧ LLBC.IrisExt.specMapSorted fr'.locals⌝ ∗
-      CharonSimInvCtrl sc ci TermPost fr' Ω' env' ∗
+      CharonSimInvCtrl sc ci TermPost fr' Ω' env' extPin ∗
       Φ_ex (.contLoop d env'))
 
 /-- Predicate classifying stepping basic statements delegated to `M59` (`StmtSoundBasic`).
     Zero-step parameter/return storage skips (`loc ≤ argCount`) are handled directly in `M60`. -/
-def isBasicCharonStmt (argCount : Nat) : MiniRust.LLBC.Statement → Prop
+def isBasicCharonStmt (argCount : Nat) : MiniRust.LLBC.Reg.Statement → Prop
   | .Assign .. | .SetDiscriminant .. | .PlaceMention .. => True
   | .StorageLive loc | .StorageDead loc => loc > argCount
   | _ => False
 
 /-- Computable classifier for 0-step structured LLBC statements (`Nop` and preallocated
     parameter/return `StorageLive`/`StorageDead` skips). -/
-def isZeroStepStmt (argCount : Nat) : MiniRust.LLBC.Statement → Bool
+def isZeroStepStmt (argCount : Nat) : MiniRust.LLBC.Reg.Statement → Bool
   | .Nop => true
   | .StorageLive loc | .StorageDead loc => Bool.or (loc == 0) (decide (loc ≤ argCount))
   | _ => false
 
 /-- Computable classifier for `.Return`. -/
-def isReturnCharonStmt : MiniRust.LLBC.Statement → Bool
+def isReturnCharonStmt : MiniRust.LLBC.Reg.Statement → Bool
   | .Return => true
   | _ => false
 
 /-- Computable check recognizing statement lists whose head executes 0 CFG steps before `.Return`. -/
-def stmtsNoStepReturn (argCount : Nat) : List MiniRust.LLBC.Statement → Bool
+def stmtsNoStepReturn (argCount : Nat) : List MiniRust.LLBC.Reg.Statement → Bool
   | [] => false
   | s :: ss =>
     isReturnCharonStmt s || (isZeroStepStmt argCount s && stmtsNoStepReturn argCount ss)
 
 /-- CPS return continuation consumed directly by `SymEval.return` (`last_return_general` /
     `stmtSound_return`), universally quantified over `laPost_r` so early `return`s inside
-    switches and loops (`LAstPost.switchBranch`, `astLoopPost`, `LAstPost.empty`) compose
-    without requiring `AstExitsMatch.ret`. -/
+    switches and loops compose without requiring `AstExitsMatch.ret`. -/
 @[reducible] noncomputable def CharonRetHandler
     {sem : SemCtx T GF pc} {krate : Crate} {fd : FunDecl}
     (sc : CharonStateCtx T GF Eff pc krate fd)
     (ctx : AstFunCtx T GF pc sem) (ci : AstCallerInfo T ctx)
     (TermPost : TerminationInfo → IProp GF)
-    (post : SymPost) (Φ_ex : SymExitVal (SymExecEnv sc.ctx) → IProp GF) : IProp GF :=
+    (post : SymPost) (Φ_ex : SymExitVal (SymExecEnv sc.ctx) → IProp GF)
+    (extPin : CharonExtPinHook T GF sc := fun _ _ _ _ _ _ _ _ _ _ => True) : IProp GF :=
   iprop(∀ (fr_end : StackFrame (BasicMem T)) (deadRest : List MiniRust.LLBC.Statement)
       (st_ret : AstState T ctx ci (.Return :: deadRest)) (env_end : SymExecEnv sc.ctx)
       (Ω_end : SymState) (laPost_r : LAstPost T GF),
@@ -244,25 +288,23 @@ def stmtsNoStepReturn (argCount : Nat) : List MiniRust.LLBC.Statement → Bool
       st_ret.th = { stack := (ci.callers ++ [ci.caller_fr]) ++ [fr_end],
                      state := .Enabled, unwind_payloads := ci.up } ∧
       fr_end.func = ctx.mfn ∧ LLBC.IrisExt.specMapSorted fr_end.locals⌝ -∗
-    CharonSimInvCtrl sc ci TermPost fr_end Ω_end env_end -∗
+    CharonSimInvCtrl sc ci TermPost fr_end Ω_end env_end extPin -∗
     Φ_ex (.ret env_end) -∗
     LAstWP ctx ci TermPost ci.entryMask (.Return :: deadRest) laPost_r st_ret)
 
-/-- 4-way additive (`∧`) exit handler bundle for a statement list (`normal`, `ret`, `brk`, `cont`):
-    at runtime at most one exit is taken, allowing a single spatial exit resource (such as
-    `caller_ret_ptr ↦ _` and `pinInv`, or a loop back-edge `Hback`) to be shared additively across
-    all four exit arms and threaded spatially through `InvLoop`. -/
+/-- 4-way additive (`∧`) exit handler bundle for a statement list (`normal`, `ret`, `brk`, `cont`). -/
 @[reducible] noncomputable def CharonStmtsExits
     {sem : SemCtx T GF pc} {krate : Crate} {fd : FunDecl}
     (sc : CharonStateCtx T GF Eff pc krate fd)
     (ctx : AstFunCtx T GF pc sem) (ci : AstCallerInfo T ctx)
     (TermPost : TerminationInfo → IProp GF)
     (post : SymPost) (laPost : LAstPost T GF)
-    (Φ_ex : SymExitVal (SymExecEnv sc.ctx) → IProp GF) : IProp GF :=
-  iprop((∀ th', (charonCtrlAstPost sc ctx ci TermPost post Φ_ex).normal th' -∗ laPost.normal th') ∧
-    CharonRetHandler sc ctx ci TermPost post Φ_ex ∧
-    (∀ d th', (charonCtrlAstPost sc ctx ci TermPost post Φ_ex).brk d th' -∗ laPost.brk d th') ∧
-    (∀ d th', (charonCtrlAstPost sc ctx ci TermPost post Φ_ex).cont d th' -∗ laPost.cont d th'))
+    (Φ_ex : SymExitVal (SymExecEnv sc.ctx) → IProp GF)
+    (extPin : CharonExtPinHook T GF sc := fun _ _ _ _ _ _ _ _ _ _ => True) : IProp GF :=
+  iprop((∀ th', (charonCtrlAstPost sc ctx ci TermPost post Φ_ex extPin).normal th' -∗ laPost.normal th') ∧
+    CharonRetHandler sc ctx ci TermPost post Φ_ex extPin ∧
+    (∀ d th', (charonCtrlAstPost sc ctx ci TermPost post Φ_ex extPin).brk d th' -∗ laPost.brk d th') ∧
+    (∀ d th', (charonCtrlAstPost sc ctx ci TermPost post Φ_ex extPin).cont d th' -∗ laPost.cont d th'))
 
 /-- 4-way additive (`∧`) exit handler bundle for a single statement (`Hk` normal continuation into
     `rest`, plus `ret`, `brk`, `cont`). -/
@@ -273,97 +315,112 @@ def stmtsNoStepReturn (argCount : Nat) : List MiniRust.LLBC.Statement → Bool
     (TermPost : TerminationInfo → IProp GF)
     (rest : List MiniRust.LLBC.Statement)
     (post : SymPost) (laPost : LAstPost T GF)
-    (Φ_s : SymExitVal (SymExecEnv sc.ctx) → IProp GF) : IProp GF :=
+    (Φ_s : SymExitVal (SymExecEnv sc.ctx) → IProp GF)
+    (extPin : CharonExtPinHook T GF sc := fun _ _ _ _ _ _ _ _ _ _ => True) : IProp GF :=
   iprop((∀ th' (st_rest : AstState T ctx ci rest),
       ⌜Thread.SameRuntime th' st_rest.th⌝ -∗
-      (charonCtrlAstPost sc ctx ci TermPost post Φ_s).normal th' -∗
+      (charonCtrlAstPost sc ctx ci TermPost post Φ_s extPin).normal th' -∗
       LAstWP ctx ci TermPost ci.entryMask rest laPost st_rest) ∧
-    CharonRetHandler sc ctx ci TermPost post Φ_s ∧
-    (∀ d th', (charonCtrlAstPost sc ctx ci TermPost post Φ_s).brk d th' -∗ laPost.brk d th') ∧
-    (∀ d th', (charonCtrlAstPost sc ctx ci TermPost post Φ_s).cont d th' -∗ laPost.cont d th'))
+    CharonRetHandler sc ctx ci TermPost post Φ_s extPin ∧
+    (∀ d th', (charonCtrlAstPost sc ctx ci TermPost post Φ_s extPin).brk d th' -∗ laPost.brk d th') ∧
+    (∀ d th', (charonCtrlAstPost sc ctx ci TermPost post Φ_s extPin).cont d th' -∗ laPost.cont d th'))
+
+/-- Sub-statement closure property for static statement-tree well-formedness predicates
+    threaded through `.Loop` and `.Switch` in `SymEval` induction. -/
+def StmtPredClosed (P : MiniRust.LLBC.Reg.Statement → Prop) : Prop :=
+  (∀ b, P (.Loop b) → ∀ s ∈ b.statements, P s) ∧
+  (∀ d brs, P (.Switch d brs) → ∀ b ∈ brs, ∀ s ∈ b.statements, P s)
+
+theorem stmtPredClosed_true : StmtPredClosed (fun _ => True) :=
+  ⟨fun _ _ _ _ => trivial, fun _ _ _ _ _ _ _ => trivial⟩
 
 /-- `SymEval` inductive hypothesis bundle covering `ReorgWithEnv`, `StateRelWithEnv`, stepping
-    basic statements (`M59`), drop statements & 2-statement `shallowBoxDrop` (`M61`), calls (`M62`/`M63`),
-    and `ExpandSymEnum` (`M56`) + switch scrutinee evaluation (`M57`).
-    Each stepping statement leaf consumes one `▷ LUpd1` across MiniRust's first CFG step. -/
+    basic statements (`M59`), drop statements & 2-statement `shallowBoxDrop` (`M61`), calls (`M63`),
+    and `ExpandSymEnum` (`M56`) + switch scrutinee evaluation (`M57`), threading `extPin` and
+    optional static statement-tree well-formedness `stmtWf`. -/
 structure ControlLeafHyps
     {sem : SemCtx T GF pc} {krate : Crate} {fd : FunDecl}
     (sc : CharonStateCtx T GF Eff pc krate fd)
     (ctx : AstFunCtx T GF pc sem) (ci : AstCallerInfo T ctx)
     (TermPost : TerminationInfo → IProp GF)
     (dropOracle : DropSpecOracle Eff krate sc.ctx)
-    (callOracle : CallSpecOracle Eff krate sc.ctx) : Type 2 where
+    (callOracle : CallSpecOracle Eff krate sc.ctx)
+    (extPin : CharonExtPinHook T GF sc := fun _ _ _ _ _ _ _ _ _ _ => True)
+    (P_ctx : IProp GF := iprop(emp))
+    (stmtWf : MiniRust.LLBC.Reg.Statement → Prop := fun _ => True) : Type 2 where
   reorg_sound :
     ∀ {Ω Ω' : SymState} {xf : SymExecEnv sc.ctx → _root_.ITree.ITree (termE ⊕ₑ Eff) (SymExecEnv sc.ctx)}
       (fr : StackFrame (BasicMem T)) (env_exec : SymExecEnv sc.ctx)
       (Φ : SymExecEnv sc.ctx → IProp GF),
       ReorgWithEnv krate sc.opaqueAdts sc.ctx sc.sglobSig Ω Ω' xf →
-      CharonSimInvCtrl sc ci TermPost fr Ω env_exec -∗
+      CharonSimInvCtrl sc ci TermPost fr Ω env_exec extPin -∗
       wpWith (sc.MSpecs ci.γt) ⊤ TermPost (xf env_exec) Φ -∗
       LUpd1 ctx.κ ci.γt ci.γf ⊤ ci.entryMask
-        iprop(∃ env', Φ env' ∗ CharonSimInvCtrl sc ci TermPost fr Ω' env')
+        iprop(∃ env', Φ env' ∗ CharonSimInvCtrl sc ci TermPost fr Ω' env' extPin)
 
   stateRel_sound :
     ∀ {Ω Ω' : SymState} {xf : SymExecEnv sc.ctx → _root_.ITree.ITree (termE ⊕ₑ Eff) (SymExecEnv sc.ctx)}
       (fr : StackFrame (BasicMem T)) (env_exec : SymExecEnv sc.ctx)
       (Φ : SymExecEnv sc.ctx → IProp GF),
       StateRelWithEnv krate sc.opaqueAdts sc.ctx sc.sglobSig Ω Ω' xf →
-      CharonSimInvCtrl sc ci TermPost fr Ω env_exec -∗
+      CharonSimInvCtrl sc ci TermPost fr Ω env_exec extPin -∗
       wpWith (sc.MSpecs ci.γt) ⊤ TermPost (xf env_exec) Φ -∗
       LUpd1 ctx.κ ci.γt ci.γf ⊤ ci.entryMask
-        iprop(∃ env', Φ env' ∗ CharonSimInvCtrl sc ci TermPost fr Ω' env')
+        iprop(∃ env', Φ env' ∗ CharonSimInvCtrl sc ci TermPost fr Ω' env' extPin)
 
   basic_stmt_sound :
-    ∀ {Ω : SymState} {s : MiniRust.LLBC.Statement} {post : SymPost}
+    ∀ {Ω : SymState} {s : MiniRust.LLBC.Reg.Statement} {post : SymPost}
       {it_s : SymExecEnv sc.ctx → _root_.ITree.ITree (termE ⊕ₑ Eff) (SymExitVal (SymExecEnv sc.ctx))}
       (fr : StackFrame (BasicMem T))
       (rest : List MiniRust.LLBC.Statement)
-      (st : AstState T ctx ci (s :: rest)) (laPost : LAstPost T GF)
+      (st : AstState T ctx ci (s.erase :: rest)) (laPost : LAstPost T GF)
       (Φ_s : SymExitVal (SymExecEnv sc.ctx) → IProp GF),
       isBasicCharonStmt ctx.sb.argCount s →
+      stmtWf s →
       st.th = { stack := (ci.callers ++ [ci.caller_fr]) ++ [fr],
                 state := .Enabled, unwind_payloads := ci.up } →
       SymEval krate sc.opaqueAdts sc.ctx sc.sglobSig dropOracle callOracle ctx.sb.argCount
         Ω (.stmt s) post it_s →
       ▷ LUpd1 ctx.κ ci.γt ci.γf ⊤ ci.entryMask
         iprop(∃ env_exec : SymExecEnv sc.ctx,
-          CharonSimInvCtrl sc ci TermPost fr Ω env_exec ∗
+          CharonSimInvCtrl sc ci TermPost fr Ω env_exec extPin ∗
           wpWith (sc.MSpecs ci.γt) ⊤ TermPost (it_s env_exec) Φ_s ∗
           (∀ th' (st_rest : AstState T ctx ci rest),
             ⌜Thread.SameRuntime th' st_rest.th⌝ -∗
-            (charonCtrlAstPost sc ctx ci TermPost post Φ_s).normal th' -∗
+            (charonCtrlAstPost sc ctx ci TermPost post Φ_s extPin).normal th' -∗
             LAstWP ctx ci TermPost ci.entryMask rest laPost st_rest)) -∗
-      LAstWP ctx ci TermPost ci.entryMask (s :: rest) laPost st
+      LAstWP ctx ci TermPost ci.entryMask (s.erase :: rest) laPost st
 
   drop_stmt_sound :
-    ∀ {Ω : SymState} {pl : MiniRust.LLBC.Place} {fnPtr : MiniRust.LLBC.FnPtr}
-      {kind : DropKind} {uw : MiniRust.LLBC.Block} {post : SymPost}
+    ∀ {Ω : SymState} {pl : MiniRust.LLBC.Reg.Place} {fnPtr : MiniRust.LLBC.Reg.FnPtr}
+      {kind : DropKind} {uw : MiniRust.LLBC.Reg.Block} {post : SymPost}
       {it_s : SymExecEnv sc.ctx → _root_.ITree.ITree (termE ⊕ₑ Eff) (SymExitVal (SymExecEnv sc.ctx))}
       (fr : StackFrame (BasicMem T))
       (rest : List MiniRust.LLBC.Statement)
-      (st : AstState T ctx ci (.Drop pl fnPtr kind uw :: rest)) (laPost : LAstPost T GF)
+      (st : AstState T ctx ci (.Drop pl.erase fnPtr.erase kind uw.erase :: rest)) (laPost : LAstPost T GF)
       (Φ_s : SymExitVal (SymExecEnv sc.ctx) → IProp GF),
+      stmtWf (.Drop pl fnPtr kind uw) →
       st.th = { stack := (ci.callers ++ [ci.caller_fr]) ++ [fr],
                 state := .Enabled, unwind_payloads := ci.up } →
       SymEval krate sc.opaqueAdts sc.ctx sc.sglobSig dropOracle callOracle ctx.sb.argCount
         Ω (.stmt (.Drop pl fnPtr kind uw)) post it_s →
+      □ P_ctx -∗
       ▷ LUpd1 ctx.κ ci.γt ci.γf ⊤ ci.entryMask
         iprop(∃ env_exec : SymExecEnv sc.ctx,
-          CharonSimInvCtrl sc ci TermPost fr Ω env_exec ∗
+          CharonSimInvCtrl sc ci TermPost fr Ω env_exec extPin ∗
           wpWith (sc.MSpecs ci.γt) ⊤ TermPost (it_s env_exec) Φ_s ∗
           (∀ th' (st_rest : AstState T ctx ci rest),
             ⌜Thread.SameRuntime th' st_rest.th⌝ -∗
-            (charonCtrlAstPost sc ctx ci TermPost post Φ_s).normal th' -∗
+            (charonCtrlAstPost sc ctx ci TermPost post Φ_s extPin).normal th' -∗
             LAstWP ctx ci TermPost ci.entryMask rest laPost st_rest)) -∗
-      LAstWP ctx ci TermPost ci.entryMask (.Drop pl fnPtr kind uw :: rest) laPost st
+      LAstWP ctx ci TermPost ci.entryMask (.Drop pl.erase fnPtr.erase kind uw.erase :: rest) laPost st
 
-  /-- 2-statement shallow `Box::drop` prefix contract matching `StmtSoundDropHyp.shallowBoxDrop_sound`. -/
   shallowBoxDrop_sound :
     ∀ (fr : StackFrame (BasicMem T))
       {Ω Ω_b Ω_tmp Ω₁ Ω₂ Ω_destPre Ω₃ : SymState}
-      {tmpPl bPl destPl : MiniRust.LLBC.Place} {c : MiniRust.LLBC.Call} {uw : MiniRust.LLBC.Block}
+      {tmpPl bPl destPl : MiniRust.LLBC.Reg.Place} {c : MiniRust.LLBC.Reg.Call} {uw : MiniRust.LLBC.Reg.Block}
       {rest : List MiniRust.LLBC.Statement} {laPost : LAstPost T GF}
-      (st : AstState T ctx ci (.Assign tmpPl (.Ref bPl .Mut) :: .Call c destPl uw :: rest))
+      (st : AstState T ctx ci (.Assign tmpPl.erase (.Ref bPl.erase .Mut) :: .Call c.erase destPl.erase uw.erase :: rest))
       {sp_b sp_dest : SymPlace} {tmpLoc : LocalId}
       {it_b it_tmp it_dest : SymExecEnv sc.ctx → _root_.ITree.ITree (termE ⊕ₑ Eff) (SymExecEnv sc.ctx)}
       {h_b h_tmp h_dest : SymHole} {innerTy : SymTy} {v_tmp_old v_dest_old : SymVal},
@@ -390,9 +447,10 @@ structure ControlLeafHyps
       h_dest.read? Ω_destPre = some v_dest_old → v_dest_old.hasNoLoansOrBorrows = true →
       h_dest.write? Ω_destPre (.tuple []) = some Ω₃ →
       ∀ (Φ : SymExecEnv sc.ctx → IProp GF),
+        □ P_ctx -∗
         ▷ LUpd1 ctx.κ ci.γt ci.γf ⊤ ci.entryMask
           iprop(∃ env_exec : SymExecEnv sc.ctx,
-            CharonSimInvCtrl sc ci TermPost fr Ω env_exec ∗
+            CharonSimInvCtrl sc ci TermPost fr Ω env_exec extPin ∗
             wpWith (sc.MSpecs ci.γt) ⊤ TermPost
               (do let env₁ ← it_b env_exec; let env₂ ← it_tmp env₁; it_dest env₂) Φ ∗
             (∀ env₃ (fr' : StackFrame (BasicMem T)) (st' : AstState T ctx ci rest),
@@ -400,52 +458,56 @@ structure ControlLeafHyps
                 st'.th = { stack := (ci.callers ++ [ci.caller_fr]) ++ [fr'],
                            state := .Enabled, unwind_payloads := ci.up }⌝ -∗
               Φ env₃ -∗
-              CharonSimInvCtrl sc ci TermPost fr' Ω₃ env₃ -∗
+              CharonSimInvCtrl sc ci TermPost fr' Ω₃ env₃ extPin -∗
               LAstWP ctx ci TermPost ci.entryMask rest laPost st')) -∗
         LAstWP ctx ci TermPost ci.entryMask
-          (.Assign tmpPl (.Ref bPl .Mut) :: .Call c destPl uw :: rest) laPost st
+          (.Assign tmpPl.erase (.Ref bPl.erase .Mut) :: .Call c.erase destPl.erase uw.erase :: rest) laPost st
 
   call_stmt_sound :
-    ∀ {Ω : SymState} {c : MiniRust.LLBC.Call} {dest : MiniRust.LLBC.Place}
-      {uw : MiniRust.LLBC.Block} {post : SymPost}
+    ∀ {Ω : SymState} {c : MiniRust.LLBC.Reg.Call} {dest : MiniRust.LLBC.Reg.Place}
+      {uw : MiniRust.LLBC.Reg.Block} {post : SymPost}
       {it_s : SymExecEnv sc.ctx → _root_.ITree.ITree (termE ⊕ₑ Eff) (SymExitVal (SymExecEnv sc.ctx))}
       (fr : StackFrame (BasicMem T))
       (rest : List MiniRust.LLBC.Statement)
-      (st : AstState T ctx ci (.Call c dest uw :: rest)) (laPost : LAstPost T GF)
+      (st : AstState T ctx ci (.Call c.erase dest.erase uw.erase :: rest)) (laPost : LAstPost T GF)
       (Φ_s : SymExitVal (SymExecEnv sc.ctx) → IProp GF),
+      stmtWf (.Call c dest uw) →
       st.th = { stack := (ci.callers ++ [ci.caller_fr]) ++ [fr],
                 state := .Enabled, unwind_payloads := ci.up } →
       SymEval krate sc.opaqueAdts sc.ctx sc.sglobSig dropOracle callOracle ctx.sb.argCount
         Ω (.stmt (.Call c dest uw)) post it_s →
+      □ P_ctx -∗
       ▷ LUpd1 ctx.κ ci.γt ci.γf ⊤ ci.entryMask
         iprop(∃ env_exec : SymExecEnv sc.ctx,
-          CharonSimInvCtrl sc ci TermPost fr Ω env_exec ∗
+          CharonSimInvCtrl sc ci TermPost fr Ω env_exec extPin ∗
           wpWith (sc.MSpecs ci.γt) ⊤ TermPost (it_s env_exec) Φ_s ∗
           (∀ th' (st_rest : AstState T ctx ci rest),
             ⌜Thread.SameRuntime th' st_rest.th⌝ -∗
-            (charonCtrlAstPost sc ctx ci TermPost post Φ_s).normal th' -∗
+            (charonCtrlAstPost sc ctx ci TermPost post Φ_s extPin).normal th' -∗
             LAstWP ctx ci TermPost ci.entryMask rest laPost st_rest)) -∗
-      LAstWP ctx ci TermPost ci.entryMask (.Call c dest uw :: rest) laPost st
+      LAstWP ctx ci TermPost ci.entryMask (.Call c.erase dest.erase uw.erase :: rest) laPost st
 
   evalBool_scrut_sound :
     ∀ (fr : StackFrame (BasicMem T)) (th : Thread (BasicMem T)),
       th = { stack := (ci.callers ++ [ci.caller_fr]) ++ [fr],
              state := .Enabled, unwind_payloads := ci.up } →
       ∀ (Ω Ω₁ : SymState) (env_exec : SymExecEnv sc.ctx)
-        (op : MiniRust.LLBC.Operand) (v_s : SymVal)
+        (op : MiniRust.LLBC.Reg.Operand) (v_s : SymVal)
         (it_s : SymExecEnv sc.ctx → _root_.ITree.ITree (termE ⊕ₑ Eff) (SymExecEnv sc.ctx × sc.ctx.carrier (.scalar .Bool)))
         (mOp : PolyValueExpr) (mmOp : ValueExpr),
         EvalOperand krate sc.opaqueAdts sc.ctx sc.sglobSig Ω op v_s (.scalar .Bool) Ω₁ it_s →
-        OperandLowers ctx.krate ctx.ptrSize pc.bundle op mOp →
+        ((∃ d brs, stmtWf (.Switch d brs) ∧ op = d.scrutinee) ∨
+          (∃ a uw, stmtWf (.Assert a uw) ∧ op = a.cond)) →
+        OperandLowers ctx.krate ctx.ptrSize pc.bundle op.erase mOp →
         ValueInst T pc.bundle pc.env.prog ctx.tbl ctx.κ.monoEnv mOp mmOp →
         ∀ (Φ : MrValue → _root_.MiniRust.Ty → IProp GF)
           (Ψ : (SymExecEnv sc.ctx × sc.ctx.carrier (.scalar .Bool)) → IProp GF),
-          CharonSimInvCtrl sc ci TermPost fr Ω env_exec -∗
+          CharonSimInvCtrl sc ci TermPost fr Ω env_exec extPin -∗
           wpWith (sc.MSpecs ci.γt) ⊤ TermPost (it_s env_exec) Ψ -∗
           (∀ env₁ a_b,
             ⌜v_s = .bool (cast sc.ctx.carrier_bool a_b) ∨ (∃ σ, v_s = .sym σ (.scalar .Bool))⌝ -∗
             Ψ (env₁, a_b) -∗
-            CharonSimInvCtrl sc ci TermPost fr Ω₁ env₁ -∗
+            CharonSimInvCtrl sc ci TermPost fr Ω₁ env₁ extPin -∗
             Φ (.Bool (cast sc.ctx.carrier_bool a_b)) .Bool) -∗
           LValWP ctx.κ ci.γt ci.γf (threadWP pc.env TermPost) _root_.MiniRust.Iris.NoErrPost ci.tid
             ⊤ ci.entryMask ci.entryMask th mmOp Φ
@@ -455,56 +517,55 @@ structure ControlLeafHyps
       th = { stack := (ci.callers ++ [ci.caller_fr]) ++ [fr],
              state := .Enabled, unwind_payloads := ci.up } →
       ∀ (Ω Ω₁ : SymState) (env_exec : SymExecEnv sc.ctx)
-        (op : MiniRust.LLBC.Operand) (v_s : SymVal) (ity : IntegerTy)
+        (op : MiniRust.LLBC.Reg.Operand) (v_s : SymVal) (ity : IntegerTy)
         (it_s : SymExecEnv sc.ctx → _root_.ITree.ITree (termE ⊕ₑ Eff) (SymExecEnv sc.ctx × sc.ctx.carrier (.scalar (.Integer ity))))
         (mScrut : PolyValueExpr) (mmScrut : ValueExpr),
         EvalOperand krate sc.opaqueAdts sc.ctx sc.sglobSig Ω op v_s (.scalar (.Integer ity)) Ω₁ it_s →
-        SwitchScrutLowers ctx.krate ctx.ptrSize pc.bundle op mScrut →
+        (∃ d brs, stmtWf (.Switch d brs) ∧ op = d.scrutinee) →
+        SwitchScrutLowers ctx.krate ctx.ptrSize pc.bundle op.erase mScrut →
         ValueInst T pc.bundle pc.env.prog ctx.tbl ctx.κ.monoEnv mScrut mmScrut →
         ∀ (Φ : MrValue → _root_.MiniRust.Ty → IProp GF)
           (Ψ : (SymExecEnv sc.ctx × sc.ctx.carrier (.scalar (.Integer ity))) → IProp GF),
-          CharonSimInvCtrl sc ci TermPost fr Ω env_exec -∗
+          CharonSimInvCtrl sc ci TermPost fr Ω env_exec extPin -∗
           wpWith (sc.MSpecs ci.γt) ⊤ TermPost (it_s env_exec) Ψ -∗
           (∀ env₁ a_i sv n,
             ⌜carrierToScalarVal? sc.ctx (.Integer ity) a_i = some sv ∧
               sv.intVal? = some n⌝ -∗
             Ψ (env₁, a_i) -∗
-            CharonSimInvCtrl sc ci TermPost fr Ω₁ env₁ -∗
+            CharonSimInvCtrl sc ci TermPost fr Ω₁ env₁ extPin -∗
             ∀ ty_m, Φ (.Int n) ty_m) -∗
           LValWP ctx.κ ci.γt ci.γf (threadWP pc.env TermPost) _root_.MiniRust.Iris.NoErrPost ci.tid
             ⊤ ci.entryMask ci.entryMask th mmScrut Φ
 
   evalEnumDiscr_concrete_sound :
     ∀ (fr : StackFrame (BasicMem T)) (th : Thread (BasicMem T)),
-      th = { stack := (ci.callers ++ [ci.caller_fr]) ++ [fr],
-             state := .Enabled, unwind_payloads := ci.up } →
+      th = { stack := (ci.callers ++ [ci.caller_fr]) ++ [fr], state := .Enabled, unwind_payloads := ci.up } →
       ∀ (Ω Ω₁ : SymState) (env_exec : SymExecEnv sc.ctx)
-        (pl : MiniRust.LLBC.Place) (sp : SymPlace) (t : SymReadTarget)
+        (pl : MiniRust.LLBC.Reg.Place) (sp : SymPlace) (t : SymReadTarget)
         (tyId : TypeDeclId) (vid : VariantId) (disc : Int) (fs : List SymVal) (adtTy : SymTy)
         (it_pl : SymExecEnv sc.ctx → _root_.ITree.ITree (termE ⊕ₑ Eff) (SymExecEnv sc.ctx))
         (mPlace : PolyPlaceExpr) (mmPlace : PlaceExpr),
         EvalPlaceExpr krate sc.opaqueAdts sc.ctx sc.sglobSig Ω pl sp Ω₁ it_pl →
-        PlaceBoundsOk Ω₁ sp →
-        ResolvePlaceRead Ω₁ sp t →
+        PlaceBoundsOk Ω₁ sp → ResolvePlaceRead Ω₁ sp t →
         ReadTargetVal krate sc.opaqueAdts sc.ctx sc.sglobSig Ω₁ t (.variant tyId vid disc fs) adtTy →
-        PlaceLowers ctx.krate ctx.ptrSize pc.bundle pl mPlace →
+        (∃ d brs, stmtWf (.Switch d brs) ∧ d.scrutinee = .Copy pl) →
+        isEnumPlaceTy ctx.krate pl.ty.erase = true →
+        PlaceLowers ctx.krate ctx.ptrSize pc.bundle pl.erase mPlace →
         PlaceInstCore T pc.bundle pc.env.prog ctx.tbl ctx.κ.monoEnv false mPlace mmPlace →
         ∀ (Φ : MrValue → _root_.MiniRust.Ty → IProp GF) (Ψ : SymExecEnv sc.ctx → IProp GF),
-          CharonSimInvCtrl sc ci TermPost fr Ω env_exec -∗
+          CharonSimInvCtrl sc ci TermPost fr Ω env_exec extPin -∗
           wpWith (sc.MSpecs ci.γt) ⊤ TermPost (it_pl env_exec) Ψ -∗
-          (∀ env₁, Ψ env₁ -∗ CharonSimInvCtrl sc ci TermPost fr Ω₁ env₁ -∗ ∀ ty_m, Φ (.Int disc) ty_m) -∗
+          (∀ env₁, Ψ env₁ -∗ CharonSimInvCtrl sc ci TermPost fr Ω₁ env₁ extPin -∗ ∀ ty_m, Φ (.Int disc) ty_m) -∗
           LValWP ctx.κ ci.γt ci.γf (threadWP pc.env TermPost) _root_.MiniRust.Iris.NoErrPost ci.tid
             ⊤ ci.entryMask ci.entryMask th (.GetDiscriminant mmPlace) Φ
 
   expandSymEnum_sound :
     ∀ (fr : StackFrame (BasicMem T)) (th : Thread (BasicMem T)),
-      th = { stack := (ci.callers ++ [ci.caller_fr]) ++ [fr],
-             state := .Enabled, unwind_payloads := ci.up } →
+      th = { stack := (ci.callers ++ [ci.caller_fr]) ++ [fr], state := .Enabled, unwind_payloads := ci.up } →
       ∀ (Ω Ω₁ : SymState) (env_exec : SymExecEnv sc.ctx)
-        (pl : MiniRust.LLBC.Place) (sp : SymPlace) (h_scrut : SymHole)
+        (pl : MiniRust.LLBC.Reg.Place) (sp : SymPlace) (h_scrut : SymHole)
         (tyId : TypeDeclId) (σ : SymId) (rs : List RegionVar) (ts : List SymTy)
-        (cs : List Int) (trs : List SymTraitRef)
-        (enumBranches : List ExpandEnumBranch)
+        (cs : List Int) (trs : List SymTraitRef) (enumBranches : List ExpandEnumBranch)
         (it_pl : SymExecEnv sc.ctx → _root_.ITree.ITree (termE ⊕ₑ Eff) (SymExecEnv sc.ctx))
         (mPlace : PolyPlaceExpr) (mmPlace : PlaceExpr),
         EvalPlaceExpr krate sc.opaqueAdts sc.ctx sc.sglobSig Ω pl sp Ω₁ it_pl →
@@ -512,13 +573,23 @@ structure ControlLeafHyps
         (h_scrut.read? Ω₁ = some (.sym σ (.adt tyId rs ts cs trs)) ∨
           h_scrut.read? Ω₁ = some (.symB σ (.adt tyId rs ts cs trs))) →
         ExpandSymEnum krate sc.opaqueAdts Ω₁ (.symHole h_scrut) tyId enumBranches →
-        PlaceLowers ctx.krate ctx.ptrSize pc.bundle pl mPlace →
+        (∃ d brs, stmtWf (.Switch d brs) ∧ d.scrutinee = .Copy pl) →
+        isEnumPlaceTy ctx.krate pl.ty.erase = true →
+        PlaceLowers ctx.krate ctx.ptrSize pc.bundle pl.erase mPlace →
         PlaceInstCore T pc.bundle pc.env.prog ctx.tbl ctx.κ.monoEnv false mPlace mmPlace →
         ∀ (Φ : MrValue → _root_.MiniRust.Ty → IProp GF) (Ψ : SymExecEnv sc.ctx → IProp GF),
-          CharonSimInvCtrl sc ci TermPost fr Ω env_exec -∗
+          (∀ env₁,
+            (env₁.vals σ (.adt tyId rs ts cs trs) = none ∨
+              (∃ a_enum, env₁.vals σ (.adt tyId rs ts cs trs) = some a_enum ∧
+                sc.ctx.adtCodec.unpackVariant? tyId rs ts cs trs a_enum = none) ∨
+              (∃ a_enum vid d p_ft,
+                env₁.vals σ (.adt tyId rs ts cs trs) = some a_enum ∧
+                sc.ctx.adtCodec.unpackVariant? tyId rs ts cs trs a_enum = some (vid, d, p_ft) ∧
+                enumBranches.find? (fun b => b.disc == d) = none)) →
+            Ψ env₁ ⊢@{IProp GF} |={⊤}=> ⌜False⌝) →
+          CharonSimInvCtrl sc ci TermPost fr Ω env_exec extPin -∗
           wpWith (sc.MSpecs ci.γt) ⊤ TermPost (it_pl env_exec) Ψ -∗
-          (∀ env₁ a_enum vid d p_ft
-             (br : ExpandEnumBranch) (Γ_br : SymValEnv sc.ctx),
+          (∀ env₁ a_enum vid d p_ft (br : ExpandEnumBranch) (Γ_br : SymValEnv sc.ctx),
             ⌜env₁.vals σ (.adt tyId rs ts cs trs) = some a_enum ∧
               sc.ctx.adtCodec.unpackVariant? tyId rs ts cs trs a_enum = some (vid, d, p_ft) ∧
               enumBranches.find? (fun b => b.disc == d) = some br ∧
@@ -534,18 +605,10 @@ structure ControlLeafHyps
               ((match h_scrut.read? Ω₁ with
                 | some (.symB _ _) =>
                   prePackAdtBacks sc.ctx Ω₁.abs σ tyId rs ts cs trs (some br.variantId) p_ft.1 p_ft.2 br.fields env₁
-                | _ => env₁).withVals (fun _ => Γ_br)) -∗
+                | _ => env₁).withVals (fun _ => Γ_br)) extPin -∗
             ∀ ty_m, Φ (.Int d) ty_m) -∗
           LValWP ctx.κ ci.γt ci.γf (threadWP pc.env TermPost) _root_.MiniRust.Iris.NoErrPost ci.tid
             ⊤ ci.entryMask ci.entryMask th (.GetDiscriminant mmPlace) Φ
-
-  symState_fr_ret0 :
-    ∀ (fr : StackFrame (BasicMem T)) (Ω : SymState) (env_exec : SymExecEnv sc.ctx),
-      CharonSimInvCtrl sc ci TermPost fr Ω env_exec ⊢@{IProp GF}
-        ∃ ret_ptr : ThinPointer (BasicProvenance Unit),
-          ⌜fr.locals.get { raw := mkName 0 } = some ret_ptr ∧
-            fr.func = ctx.mfn ∧ LLBC.IrisExt.specMapSorted fr.locals⌝ ∗
-          CharonSimInvCtrl sc ci TermPost fr Ω env_exec
 
 end ControlInterfaces
 
@@ -564,15 +627,16 @@ theorem charonCtrlAstPost_weaken
     (sc : CharonStateCtx T GF Eff pc krate fd)
     (ctx : AstFunCtx T GF pc sem) (ci : AstCallerInfo T ctx)
     (TermPost : TerminationInfo → IProp GF)
+    {extPin : CharonExtPinHook T GF sc}
     (relSound : ∀ {Ω Ω' : SymState}
         {xf : SymExecEnv sc.ctx → _root_.ITree.ITree (termE ⊕ₑ Eff) (SymExecEnv sc.ctx)}
         (fr : StackFrame (BasicMem T)) (env_exec : SymExecEnv sc.ctx)
         (Φ : SymExecEnv sc.ctx → IProp GF),
         StateRelWithEnv krate sc.opaqueAdts sc.ctx sc.sglobSig Ω Ω' xf →
-        CharonSimInvCtrl sc ci TermPost fr Ω env_exec -∗
+        CharonSimInvCtrl sc ci TermPost fr Ω env_exec extPin -∗
         wpWith (sc.MSpecs ci.γt) ⊤ TermPost (xf env_exec) Φ -∗
         LUpd1 ctx.κ ci.γt ci.γf ⊤ ci.entryMask
-          iprop(∃ env', Φ env' ∗ CharonSimInvCtrl sc ci TermPost fr Ω' env'))
+          iprop(∃ env', Φ env' ∗ CharonSimInvCtrl sc ci TermPost fr Ω' env' extPin))
     {post₁ post₂ : SymPost}
     {xf : SymOutcome → SymExecEnv sc.ctx → _root_.ITree.ITree (termE ⊕ₑ Eff) (SymExecEnv sc.ctx)}
     (hweak : SymPostRefines krate sc.opaqueAdts sc.ctx sc.sglobSig post₁ post₂ xf)
@@ -583,18 +647,18 @@ theorem charonCtrlAstPost_weaken
       | .brk d env' => wpWith (sc.MSpecs ci.γt) ⊤ TermPost (do let e'' ← xf (.brk d) env'; pure (.brk d e'')) Φ_ex
       | .contLoop d env' => wpWith (sc.MSpecs ci.γt) ⊤ TermPost (do let e'' ← xf (.cont_loop d) env'; pure (.contLoop d e'')) Φ_ex
       | .ret env' => wpWith (sc.MSpecs ci.γt) ⊤ TermPost (do let e'' ← xf .ret env'; pure (.ret e'')) Φ_ex
-    (∀ th', (charonCtrlAstPost sc ctx ci TermPost post₁ Φ_inner).normal th' ⊢@{IProp GF}
+    (∀ th', (charonCtrlAstPost sc ctx ci TermPost post₁ Φ_inner extPin).normal th' ⊢@{IProp GF}
       LUpd1 ctx.κ ci.γt ci.γf ⊤ ci.entryMask
-        ((charonCtrlAstPost sc ctx ci TermPost post₂ Φ_ex).normal th')) ∧
-    (∀ th', (charonCtrlAstPost sc ctx ci TermPost post₁ Φ_inner).ret th' ⊢@{IProp GF}
+        ((charonCtrlAstPost sc ctx ci TermPost post₂ Φ_ex extPin).normal th')) ∧
+    (∀ th', (charonCtrlAstPost sc ctx ci TermPost post₁ Φ_inner extPin).ret th' ⊢@{IProp GF}
       LUpd1 ctx.κ ci.γt ci.γf ⊤ ci.entryMask
-        ((charonCtrlAstPost sc ctx ci TermPost post₂ Φ_ex).ret th')) ∧
-    (∀ d th', (charonCtrlAstPost sc ctx ci TermPost post₁ Φ_inner).brk d th' ⊢@{IProp GF}
+        ((charonCtrlAstPost sc ctx ci TermPost post₂ Φ_ex extPin).ret th')) ∧
+    (∀ d th', (charonCtrlAstPost sc ctx ci TermPost post₁ Φ_inner extPin).brk d th' ⊢@{IProp GF}
       LUpd1 ctx.κ ci.γt ci.γf ⊤ ci.entryMask
-        ((charonCtrlAstPost sc ctx ci TermPost post₂ Φ_ex).brk d th')) ∧
-    (∀ d th', (charonCtrlAstPost sc ctx ci TermPost post₁ Φ_inner).cont d th' ⊢@{IProp GF}
+        ((charonCtrlAstPost sc ctx ci TermPost post₂ Φ_ex extPin).brk d th')) ∧
+    (∀ d th', (charonCtrlAstPost sc ctx ci TermPost post₁ Φ_inner extPin).cont d th' ⊢@{IProp GF}
       LUpd1 ctx.κ ci.γt ci.γf ⊤ ci.entryMask
-        ((charonCtrlAstPost sc ctx ci TermPost post₂ Φ_ex).cont d th')) := by
+        ((charonCtrlAstPost sc ctx ci TermPost post₂ Φ_ex extPin).cont d th')) := by
   intro Φ_inner
   refine ⟨?_, ?_, ?_, ?_⟩
   · intro th'
@@ -785,12 +849,12 @@ private theorem ctrl_nop_inv {krate : MiniRust.LLBC.Crate} {ptrSize : Nat}
 theorem last_zeroStep_skip_hdr {sem : SemCtx T GF pc}
     {ctx : AstFunCtx T GF pc sem} {ci : AstCallerInfo T ctx}
     {TermPost : TerminationInfo → IProp GF} {F : CoPset}
-    {s : MiniRust.LLBC.Statement} {rest : List MiniRust.LLBC.Statement}
-    {post : LAstPost T GF} {st : AstState T ctx ci (s :: rest)}
+    {s : MiniRust.LLBC.Reg.Statement} {rest : List MiniRust.LLBC.Statement}
+    {post : LAstPost T GF} {st : AstState T ctx ci (s.erase :: rest)}
     (hzero : isZeroStepStmt ctx.sb.argCount s = true) :
     (∀ st' : AstState T ctx ci rest, ⌜st'.th = st.th⌝ -∗
       LAstWPHdr ctx ci TermPost F rest post st') ⊢@{IProp GF}
-      LAstWPHdr ctx ci TermPost F (s :: rest) post st := by
+      LAstWPHdr ctx ci TermPost F (s.erase :: rest) post st := by
   unfold LAstWPHdr
   iintro Hrest %Rf %pos %outerExits %hallow HRf #Hexits Htail
   have hlower_rest : AstStmtsLower ctx.krate ctx.ptrSize pc.bundle ctx.pf ctx.sb.argCount
@@ -831,13 +895,13 @@ theorem last_later_lupd_false {sem : SemCtx T GF pc}
   exact False.elim hf
 
 private theorem ctrl_termInst_goto_eq {T' : Type} [Target T'] {bundle : PolyBundle} {prog : Program}
-    {tbl : MonoTables} {env : MonoEnv} {target : Nat} {mt : Terminator}
+    {tbl : MiniRust.Poly.MonoTables} {env : MonoEnv} {target : Nat} {mt : Terminator}
     (ht : TermInst T' bundle prog tbl env (.Goto target) mt) :
     mt = .Goto { raw := mkName target } := by
   cases ht; rfl
 
 private theorem ctrl_termInst_abort0_eq {T' : Type} [Target T'] {bundle : PolyBundle} {prog : Program}
-    {tbl : MonoTables} {env : MonoEnv} {mt : Terminator}
+    {tbl : MiniRust.Poly.MonoTables} {env : MonoEnv} {mt : Terminator}
     (ht : TermInst T' bundle prog tbl env
       (PolyTerminator.Intrinsic PolyIntrinsicOp.Abort [] (PolyPlaceExpr.Local 0) none) mt) :
     mt = Terminator.Intrinsic IntrinsicOp.Abort [] (.Local { raw := mkName 0 }) none := by
@@ -861,7 +925,7 @@ private theorem ctrl_lplace_localName {sem : SemCtx T GF pc}
   iintro HΦ Hframe Hpool
   have hcur : ({ stack := callers ++ [fr], state := .Enabled, unwind_payloads := up } :
       Thread (BasicMem T)).curFrame = .ret fr := by
-    simp [Thread.curFrame, SpecList.last, Option.unwrapM]; rfl
+    simp [Thread.curFrame, SpecList.last, _root_.Option.unwrapM]; rfl
   ihave Hwp := iwp_evalPlace_local SpawnOblig TermPost tid (Ms := ⊤)
     { stack := callers ++ [fr], state := .Enabled, unwind_payloads := up }
     pc.env loc fr ty ptr hcur hfty hget
@@ -1195,9 +1259,9 @@ private theorem ctrl_scalarResolved_bind_ty_eq (T' : Type) [Target T'] (ty : _ro
     subst hr0; rfl
 
 private theorem ctrl_valueInst_transmute_int_inv (T' : Type) [Target T'] (bundle : PolyBundle) (prog : Program)
-    (tbl : MonoTables) (env : MonoEnv) (id : PolyTyId) (it : IntType)
+    (tbl : MiniRust.Poly.MonoTables) (env : MonoEnv) (id : PolyTyId) (it : IntType) {isPtr : Bool}
     (pOp : PolyValueExpr) (mRes : ValueExpr)
-    (hget : bundle.polyTypes[id]? = some (.Int it))
+    (hget : bundle.polyTypes[id]? = some (.Int it isPtr))
     (hv : ValueInst T' bundle prog tbl env (.UnOp (.Cast (.Transmute id)) pOp) mRes) :
     ∃ mOp, ValueInst T' bundle prog tbl env pOp mOp ∧
       mRes = .UnOp (.Cast (.Transmute (.Int it))) mOp := by
@@ -1217,7 +1281,7 @@ private theorem ctrl_valueInst_transmute_int_inv (T' : Type) [Target T'] (bundle
           simp only [hrp, Functor.map, Except.map, Except.ok.injEq] at hres
           subst hres
           obtain ⟨hlt, helem⟩ := Array.getElem?_eq_some_iff.mp hget
-          have hgp : getPolyTy? bundle id = .ok (.Int it) := by
+          have hgp : getPolyTy? bundle id = .ok (.Int it isPtr) := by
             simp only [getPolyTy?, hlt, ↓reduceDIte, helem]; rfl
           unfold MiniRust.Poly.resolvePoly? at hrp
           rw [hgp] at hrp; dsimp only [Bind.bind, Except.bind] at hrp
@@ -1226,7 +1290,7 @@ private theorem ctrl_valueInst_transmute_int_inv (T' : Type) [Target T'] (bundle
       exact ⟨mOp, hvi, hlow.symm⟩
 
 private theorem ctrl_termInst_switch_inv {T' : Type} [Target T'] {bundle : PolyBundle} {prog : Program}
-    {tbl : MonoTables} {env : MonoEnv} {pVal : PolyValueExpr} {pCases : List (Int × Nat)}
+    {tbl : MiniRust.Poly.MonoTables} {env : MonoEnv} {pVal : PolyValueExpr} {pCases : List (Int × Nat)}
     {pFb : Nat} {mt : Terminator}
     (ht : TermInst T' bundle prog tbl env (.Switch pVal pCases pFb) mt) :
     ∃ mVal,
@@ -2079,12 +2143,13 @@ theorem ctrl_intro_later_lupd {sem : SemCtx T GF pc}
     (TermPost : TerminationInfo → IProp GF)
     (rest : List MiniRust.LLBC.Statement)
     (post_sw : SymPost) (laPost : LAstPost T GF)
-    (Φ_s : SymExitVal (SymExecEnv sc.ctx) → IProp GF) :
+    (Φ_s : SymExitVal (SymExecEnv sc.ctx) → IProp GF)
+    (extPin : CharonExtPinHook T GF sc := fun _ _ _ _ _ _ _ _ _ _ => True) :
     Thread (BasicMem T) → IProp GF := fun th' =>
-  iprop((charonCtrlAstPost sc ctx ci TermPost post_sw Φ_s).normal th' ∗
+  iprop((charonCtrlAstPost sc ctx ci TermPost post_sw Φ_s extPin).normal th' ∗
     (∀ th_b (st_rest : AstState T ctx ci rest),
       ⌜Thread.SameRuntime th_b st_rest.th⌝ -∗
-      (charonCtrlAstPost sc ctx ci TermPost post_sw Φ_s).normal th_b -∗
+      (charonCtrlAstPost sc ctx ci TermPost post_sw Φ_s extPin).normal th_b -∗
       LAstWP ctx ci TermPost ci.entryMask rest laPost st_rest))
 
 theorem stmtExits_to_switchBranch
@@ -2094,10 +2159,12 @@ theorem stmtExits_to_switchBranch
     (TermPost : TerminationInfo → IProp GF)
     (rest : List MiniRust.LLBC.Statement)
     (post_sw : SymPost) (laPost : LAstPost T GF)
-    (Φ_s : SymExitVal (SymExecEnv sc.ctx) → IProp GF) :
-    CharonStmtExits sc ctx ci TermPost rest post_sw laPost Φ_s ⊢@{IProp GF}
+    (Φ_s : SymExitVal (SymExecEnv sc.ctx) → IProp GF)
+    (extPin : CharonExtPinHook T GF sc := fun _ _ _ _ _ _ _ _ _ _ => True) :
+    CharonStmtExits sc ctx ci TermPost rest post_sw laPost Φ_s extPin ⊢@{IProp GF}
     CharonStmtsExits sc ctx ci TermPost post_sw
-      (LAstPost.switchBranch (charonSwitchJoin sc ctx ci TermPost rest post_sw laPost Φ_s) laPost) Φ_s := by
+      (LAstPost.switchBranch (charonSwitchJoin sc ctx ci TermPost rest post_sw laPost Φ_s extPin) laPost)
+      Φ_s extPin := by
   iintro Hex
   isplit
   · ihave Hk := ctrl_and4_1 $$ Hex
@@ -2125,22 +2192,23 @@ theorem charonStmtsExits_weaken
     (sc : CharonStateCtx T GF Eff pc krate fd)
     (ctx : AstFunCtx T GF pc sem) (ci : AstCallerInfo T ctx)
     (TermPost : TerminationInfo → IProp GF)
+    {extPin : CharonExtPinHook T GF sc}
     (relSound : ∀ {Ω Ω' : SymState}
         {xf : SymExecEnv sc.ctx → _root_.ITree.ITree (termE ⊕ₑ Eff) (SymExecEnv sc.ctx)}
         (fr : StackFrame (BasicMem T)) (env_exec : SymExecEnv sc.ctx)
         (Φ : SymExecEnv sc.ctx → IProp GF),
         StateRelWithEnv krate sc.opaqueAdts sc.ctx sc.sglobSig Ω Ω' xf →
-        CharonSimInvCtrl sc ci TermPost fr Ω env_exec -∗
+        CharonSimInvCtrl sc ci TermPost fr Ω env_exec extPin -∗
         wpWith (sc.MSpecs ci.γt) ⊤ TermPost (xf env_exec) Φ -∗
         LUpd1 ctx.κ ci.γt ci.γf ⊤ ci.entryMask
-          iprop(∃ env', Φ env' ∗ CharonSimInvCtrl sc ci TermPost fr Ω' env'))
+          iprop(∃ env', Φ env' ∗ CharonSimInvCtrl sc ci TermPost fr Ω' env' extPin))
     {post₁ post₂ : SymPost}
     {xf : SymOutcome → SymExecEnv sc.ctx → _root_.ITree.ITree (termE ⊕ₑ Eff) (SymExecEnv sc.ctx)}
     (hweak : SymPostRefines krate sc.opaqueAdts sc.ctx sc.sglobSig post₁ post₂ xf)
     (laPost : LAstPost T GF) (Φ_ex : SymExitVal (SymExecEnv sc.ctx) → IProp GF) :
-    CharonStmtsExits sc ctx ci TermPost post₂ laPost Φ_ex ⊢@{IProp GF}
+    CharonStmtsExits sc ctx ci TermPost post₂ laPost Φ_ex extPin ⊢@{IProp GF}
     CharonStmtsExits sc ctx ci TermPost post₁ (laPost.lupd ctx ci ci.entryMask)
-      (fun ex => wpWith (sc.MSpecs ci.γt) ⊤ TermPost (symWeakenCont xf ex) Φ_ex) := by
+      (fun ex => wpWith (sc.MSpecs ci.γt) ⊤ TermPost (symWeakenCont xf ex) Φ_ex) extPin := by
   have ⟨hnw, _, hbw, hcw⟩ := charonCtrlAstPost_weaken sc ctx ci TermPost relSound hweak Φ_ex
   iintro Hex
   isplit
@@ -2184,23 +2252,24 @@ theorem charonStmtExits_weaken
     (sc : CharonStateCtx T GF Eff pc krate fd)
     (ctx : AstFunCtx T GF pc sem) (ci : AstCallerInfo T ctx)
     (TermPost : TerminationInfo → IProp GF)
+    {extPin : CharonExtPinHook T GF sc}
     (relSound : ∀ {Ω Ω' : SymState}
         {xf : SymExecEnv sc.ctx → _root_.ITree.ITree (termE ⊕ₑ Eff) (SymExecEnv sc.ctx)}
         (fr : StackFrame (BasicMem T)) (env_exec : SymExecEnv sc.ctx)
         (Φ : SymExecEnv sc.ctx → IProp GF),
         StateRelWithEnv krate sc.opaqueAdts sc.ctx sc.sglobSig Ω Ω' xf →
-        CharonSimInvCtrl sc ci TermPost fr Ω env_exec -∗
+        CharonSimInvCtrl sc ci TermPost fr Ω env_exec extPin -∗
         wpWith (sc.MSpecs ci.γt) ⊤ TermPost (xf env_exec) Φ -∗
         LUpd1 ctx.κ ci.γt ci.γf ⊤ ci.entryMask
-          iprop(∃ env', Φ env' ∗ CharonSimInvCtrl sc ci TermPost fr Ω' env'))
+          iprop(∃ env', Φ env' ∗ CharonSimInvCtrl sc ci TermPost fr Ω' env' extPin))
     (rest : List MiniRust.LLBC.Statement)
     {post₁ post₂ : SymPost}
     {xf : SymOutcome → SymExecEnv sc.ctx → _root_.ITree.ITree (termE ⊕ₑ Eff) (SymExecEnv sc.ctx)}
     (hweak : SymPostRefines krate sc.opaqueAdts sc.ctx sc.sglobSig post₁ post₂ xf)
     (laPost : LAstPost T GF) (Φ_s : SymExitVal (SymExecEnv sc.ctx) → IProp GF) :
-    CharonStmtExits sc ctx ci TermPost rest post₂ laPost Φ_s ⊢@{IProp GF}
+    CharonStmtExits sc ctx ci TermPost rest post₂ laPost Φ_s extPin ⊢@{IProp GF}
     CharonStmtExits sc ctx ci TermPost rest post₁ (laPost.lupd ctx ci ci.entryMask)
-      (fun ex => wpWith (sc.MSpecs ci.γt) ⊤ TermPost (symWeakenCont xf ex) Φ_s) := by
+      (fun ex => wpWith (sc.MSpecs ci.γt) ⊤ TermPost (symWeakenCont xf ex) Φ_s) extPin := by
   have ⟨hnw, _, hbw, hcw⟩ := charonCtrlAstPost_weaken sc ctx ci TermPost relSound hweak Φ_s
   iintro Hex
   isplit
@@ -2245,5 +2314,1013 @@ theorem charonStmtExits_weaken
     iintro Hx'; iapply Hc $$ %d %th' Hx'
 
 end ControlCoreHelpers
+
+/-! ## Section 4: `SymEvalCanonical`, `Switch` Guard Predicates, & Pure AST Helpers -/
+
+section ControlSwitchAndCanonical
+
+variable {T : Type} [Target T] {GF : BundledGFunctors} {hlc : HasLC}
+  [InvGS_gen hlc GF] [BasicMemGS T GF] [OutputGS GF] [ThreadStatusGS GF] [ParLockGS GF]
+  [LLBCBaseGS GF]
+  {Eff : _root_.ITree.Effect.{0}} {pc : ProgCtx T}
+
+/-- Guarded bool-switch scrutinee type obligation (`Nonempty (AstState ...)`). -/
+@[reducible] def CharonSwitchBoolTyHyp
+    {sem : SemCtx T GF pc} {krate : Crate} {fd : FunDecl}
+    (sc : CharonStateCtx T GF Eff pc krate fd)
+    (ctx : AstFunCtx T GF pc sem) (ci : AstCallerInfo T ctx) : Prop :=
+  ∀ (data : SwitchData) (branches : List MiniRust.LLBC.Reg.Block)
+      (rest : List MiniRust.LLBC.Statement),
+    Nonempty (AstState T ctx ci ((Statement.Switch data branches).erase :: rest)) →
+    (∃ Ω Ω₁ it_s v_s,
+      EvalOperand krate sc.opaqueAdts sc.ctx sc.sglobSig Ω data.scrutinee v_s (.scalar .Bool) Ω₁ it_s) →
+    operandTy data.scrutinee.erase = .Scalar .Bool
+
+/-- Guarded bool-switch target-block alignment obligation (`Nonempty (AstState ...)` +
+    `operandTy data.scrutinee.erase = .Scalar .Bool`). -/
+@[reducible] def CharonSwitchBoolTgtHyp
+    {sem : SemCtx T GF pc}
+    (ctx : AstFunCtx T GF pc sem) (ci : AstCallerInfo T ctx)
+    (krate : Crate) : Prop :=
+  ∀ (data : SwitchData) (branches : List MiniRust.LLBC.Reg.Block)
+      (rest : List MiniRust.LLBC.Statement) (b : Bool) (blk : MiniRust.LLBC.Reg.Block),
+    Nonempty (AstState T ctx ci ((Statement.Switch data branches).erase :: rest)) →
+    operandTy data.scrutinee.erase = .Scalar .Bool →
+    branches[switchTargetIdx data.branches data.fallback (fun c =>
+      match constExprMatchInt? krate c with | some n => n == (if b then 1 else 0) | none => false)]? = some blk →
+    (eraseBlockList branches)[astSwitchTarget ctx.krate data.erase (if b then 1 else 0)]? = some blk.erase
+
+/-- Guarded int/enum-switch target-block alignment obligation (`Nonempty (AstState ...)`). -/
+@[reducible] def CharonSwitchIntTgtHyp
+    {sem : SemCtx T GF pc}
+    (ctx : AstFunCtx T GF pc sem) (ci : AstCallerInfo T ctx)
+    (krate : Crate) : Prop :=
+  ∀ (data : SwitchData) (branches : List MiniRust.LLBC.Reg.Block)
+      (rest : List MiniRust.LLBC.Statement) (iv : Int) (blk : MiniRust.LLBC.Reg.Block),
+    Nonempty (AstState T ctx ci ((Statement.Switch data branches).erase :: rest)) →
+    branches[switchTargetIdx data.branches data.fallback (fun c =>
+      match constExprMatchInt? krate c with | some n => n == iv | none => false)]? = some blk →
+    (eraseBlockList branches)[astSwitchTarget ctx.krate data.erase iv]? = some blk.erase
+
+/-- `CharonSimInvCtrl`-guarded enum-switch place type obligation (`[P1-SSC-VAC-1]`), tying
+    the concrete/symbolic `.adt`/`.variant` witness `Ω₀` to `CharonSimInvCtrl` so a synthetic
+    unbacked `Ω₀` cannot spoof an enum scrutinee on a bool/int switch. -/
+@[reducible] def CharonSwitchEnumTyHyp
+    {sem : SemCtx T GF pc} {krate : Crate} {fd : FunDecl}
+    (sc : CharonStateCtx T GF Eff pc krate fd)
+    (ctx : AstFunCtx T GF pc sem) (ci : AstCallerInfo T ctx)
+    (TermPost : TerminationInfo → IProp GF)
+    (extPin : CharonExtPinHook T GF sc := fun _ _ _ _ _ _ _ _ _ _ => True)
+    (stmtWf : MiniRust.LLBC.Reg.Statement → Prop := fun _ => True) : Prop :=
+  ∀ (data : SwitchData) (branches : List MiniRust.LLBC.Reg.Block)
+      (rest : List MiniRust.LLBC.Statement) (pl : MiniRust.LLBC.Reg.Place),
+    Nonempty (AstState T ctx ci ((Statement.Switch data branches).erase :: rest)) →
+    stmtWf (.Switch data branches) →
+    data.scrutinee = .Copy pl →
+    ∀ (fr : StackFrame (BasicMem T)) (Ω₀ : SymState) (env_exec : SymExecEnv sc.ctx),
+      ((∃ Ω₁ sp t tyId vid disc fs adtTy it_pl,
+          EvalPlaceExpr krate sc.opaqueAdts sc.ctx sc.sglobSig Ω₀ pl sp Ω₁ it_pl ∧
+          PlaceBoundsOk Ω₁ sp ∧ ResolvePlaceRead Ω₁ sp t ∧
+          ReadTargetVal krate sc.opaqueAdts sc.ctx sc.sglobSig Ω₁ t (.variant tyId vid disc fs) adtTy) ∨
+       (∃ Ω₁ sp h_scrut tyId σ rs ts cs trs enumBranches it_pl,
+          EvalPlaceExpr krate sc.opaqueAdts sc.ctx sc.sglobSig Ω₀ pl sp Ω₁ it_pl ∧
+          PlaceBoundsOk Ω₁ sp ∧ ResolvePlace Ω₁ sp h_scrut ∧
+          (h_scrut.read? Ω₁ = some (.sym σ (.adt tyId rs ts cs trs)) ∨
+           h_scrut.read? Ω₁ = some (.symB σ (.adt tyId rs ts cs trs))) ∧
+          ExpandSymEnum krate sc.opaqueAdts Ω₁ (.symHole h_scrut) tyId enumBranches)) →
+      CharonSimInvCtrl sc ci TermPost fr Ω₀ env_exec extPin ⊢@{IProp GF}
+        ⌜isEnumPlaceTy ctx.krate pl.ty.erase = true⌝
+
+/-- Guarded monomorphized enum lowering obligation (`Nonempty (AstState ...)` +
+    `stmtWf (.Switch data branches)` + `isEnumPlaceTy ctx.krate p.ty.erase = true`). -/
+@[reducible] def CharonSwitchEnumMHyp {sem : SemCtx T GF pc}
+    (ctx : AstFunCtx T GF pc sem) (ci : AstCallerInfo T ctx)
+    (stmtWf : MiniRust.LLBC.Reg.Statement → Prop := fun _ => True) : Prop :=
+  ∀ (data : SwitchData) (branches : List MiniRust.LLBC.Reg.Block)
+      (rest : List MiniRust.LLBC.Statement) (p : MiniRust.LLBC.Reg.Place) ptId mPt,
+    Nonempty (AstState T ctx ci ((Statement.Switch data branches).erase :: rest)) →
+    stmtWf (.Switch data branches) →
+    data.scrutinee = .Copy p →
+    isEnumPlaceTy ctx.krate p.ty.erase = true →
+    TyLowers ctx.krate ctx.ptrSize pc.bundle p.ty.erase ptId →
+    MiniRust.Poly.resolvePolyTy? T pc.bundle ctx.κ.monoEnv ptId = .ok mPt →
+    ∃ variants dt d sz al, mPt = .Enum variants dt d sz al
+
+/-- Target discriminator ensuring `reorgPre`, `stateRelPre`, and `postWeaken` only wrap `.stmt` or `.stmts`
+    (never discarding `xf` on ignored `.intArms`/`.enumArms` list builders). -/
+def isStmtOrStmtsTarget {krate : Crate} {fd : FunDecl}
+    {ctx : PolyTyCtx Eff krate fd} : SymEvalTarget ctx → Bool
+  | .stmt _ | .stmts _ => true
+  | .intArms .. | .enumArms .. => false
+
+/-- Canonical `SymEval` derivation in which `.intArms` and `.enumArms` are constructed purely from
+    `intArmsNil`/`intArmsCons` and `enumArmsNil`/`enumArmsCons` while `reorgPre`, `stateRelPre`,
+    and `postWeaken` wrap `.stmt` or `.stmts` (`htgt : isStmtOrStmtsTarget tgt = true`). -/
+inductive SymEvalCanonical (krate : Crate) (opaqueAdts : List TypeDeclId)
+    {fd : FunDecl} (ctx : PolyTyCtx Eff krate fd) (sglob : StaticGlobalSig Eff krate fd ctx)
+    (dropOracle : DropSpecOracle Eff krate ctx) (callOracle : CallSpecOracle Eff krate ctx)
+    (argCount : Nat) :
+    SymState → SymEvalTarget ctx → SymPost →
+    (SymExecEnv ctx → _root_.ITree.ITree (termE ⊕ₑ Eff) (SymExitVal (SymExecEnv ctx))) → Prop where
+  | basicLeaf {Ω : SymState} {s : MiniRust.LLBC.Reg.Statement} {post : SymPost}
+      {it_s : SymExecEnv ctx → _root_.ITree.ITree (termE ⊕ₑ Eff) (SymExitVal (SymExecEnv ctx))}
+      (hbasic : isBasicCharonStmt argCount s)
+      (hsym : SymEval krate opaqueAdts ctx sglob dropOracle callOracle argCount Ω (.stmt s) post it_s) :
+      SymEvalCanonical krate opaqueAdts ctx sglob dropOracle callOracle argCount Ω (.stmt s) post it_s
+  | storageLiveParam {Ω : SymState} {loc : LocalId} {v : SymVal} {post : SymPost}
+      (hle : loc ≤ argCount)
+      (hlive : Ω.getLocal? loc = some (.live v))
+      (hpost : post.get .cont_normal = some Ω) :
+      SymEvalCanonical krate opaqueAdts ctx sglob dropOracle callOracle argCount Ω
+        (.stmt (.StorageLive loc)) post (fun env => pure (.normal env))
+  | storageDeadParam {Ω : SymState} {loc : LocalId} {post : SymPost}
+      (hle : loc ≤ argCount)
+      (hpost : post.get .cont_normal = some Ω) :
+      SymEvalCanonical krate opaqueAdts ctx sglob dropOracle callOracle argCount Ω
+        (.stmt (.StorageDead loc)) post (fun env => pure (.normal env))
+  | dropLeaf {Ω : SymState} {pl : MiniRust.LLBC.Reg.Place} {fnPtr : MiniRust.LLBC.Reg.FnPtr}
+      {kind : DropKind} {uw : MiniRust.LLBC.Reg.Block} {post : SymPost}
+      {it_s : SymExecEnv ctx → _root_.ITree.ITree (termE ⊕ₑ Eff) (SymExitVal (SymExecEnv ctx))}
+      (hsym : SymEval krate opaqueAdts ctx sglob dropOracle callOracle argCount
+        Ω (.stmt (.Drop pl fnPtr kind uw)) post it_s) :
+      SymEvalCanonical krate opaqueAdts ctx sglob dropOracle callOracle argCount
+        Ω (.stmt (.Drop pl fnPtr kind uw)) post it_s
+  | callLeaf {Ω : SymState} {c : MiniRust.LLBC.Reg.Call} {dest : MiniRust.LLBC.Reg.Place}
+      {uw : MiniRust.LLBC.Reg.Block} {post : SymPost}
+      {it_s : SymExecEnv ctx → _root_.ITree.ITree (termE ⊕ₑ Eff) (SymExitVal (SymExecEnv ctx))}
+      (hsym : SymEval krate opaqueAdts ctx sglob dropOracle callOracle argCount
+        Ω (.stmt (.Call c dest uw)) post it_s) :
+      SymEvalCanonical krate opaqueAdts ctx sglob dropOracle callOracle argCount
+        Ω (.stmt (.Call c dest uw)) post it_s
+  | «assert» {Ω Ω₁ : SymState} {data : AssertData} {uw : MiniRust.LLBC.Reg.Block}
+      {v_c : SymVal} {it_c : SymExecEnv ctx → _root_.ITree.ITree (termE ⊕ₑ Eff) (SymExecEnv ctx × ctx.carrier (.scalar .Bool))}
+      {post : SymPost}
+      (hcond : EvalOperand krate opaqueAdts ctx sglob Ω data.cond v_c (.scalar .Bool) Ω₁ it_c)
+      (hpost : post.get .cont_normal = some Ω₁) :
+      SymEvalCanonical krate opaqueAdts ctx sglob dropOracle callOracle argCount Ω
+        (.stmt (.Assert data uw)) post
+        (fun env => do
+          let (env₁, a_b) ← it_c env
+          let b : Bool := cast ctx.carrier_bool a_b
+          if b == data.expected then pure (.normal env₁)
+          else if data.onFailureIsUb then Aeneas.ITree.ub "LLBC assert UB"
+          else Aeneas.ITree.panic)
+  | panicStmt {Ω : SymState} {c : MiniRust.LLBC.Reg.Call} {uw : MiniRust.LLBC.Reg.Block} {post : SymPost} :
+      SymEvalCanonical krate opaqueAdts ctx sglob dropOracle callOracle argCount Ω
+        (.stmt (.Panic c uw)) post (fun _ => Aeneas.ITree.panic)
+  | switchConcreteBool {Ω Ω₁ : SymState} {data : SwitchData} {branches : List MiniRust.LLBC.Reg.Block}
+      {v_s : SymVal} {b : Bool} {blk : MiniRust.LLBC.Reg.Block} {post : SymPost}
+      {it_s : SymExecEnv ctx → _root_.ITree.ITree (termE ⊕ₑ Eff) (SymExecEnv ctx × ctx.carrier (.scalar .Bool))}
+      {it_br : SymExecEnv ctx → _root_.ITree.ITree (termE ⊕ₑ Eff) (SymExitVal (SymExecEnv ctx))}
+      (hscrut : EvalOperand krate opaqueAdts ctx sglob Ω data.scrutinee v_s (.scalar .Bool) Ω₁ it_s)
+      (hbool : v_s = .bool b)
+      (hget : branches[switchTargetIdx data.branches data.fallback (fun c =>
+        match constExprMatchInt? krate c with | some n => n == (if b then 1 else 0) | none => false)]? = some blk)
+      (hbr : SymEvalCanonical krate opaqueAdts ctx sglob dropOracle callOracle argCount
+        Ω₁ (.stmts blk.statements) post it_br) :
+      SymEvalCanonical krate opaqueAdts ctx sglob dropOracle callOracle argCount Ω
+        (.stmt (.Switch data branches)) post
+        (fun env => do let (env₁, _) ← it_s env; it_br env₁)
+  | switchSymBool {Ω Ω₁ : SymState} {data : SwitchData} {branches : List MiniRust.LLBC.Reg.Block}
+      {σ : SymId} {blkT blkF : MiniRust.LLBC.Reg.Block} {post : SymPost}
+      {it_s : SymExecEnv ctx → _root_.ITree.ITree (termE ⊕ₑ Eff) (SymExecEnv ctx × ctx.carrier (.scalar .Bool))}
+      {it_T it_F : SymExecEnv ctx → _root_.ITree.ITree (termE ⊕ₑ Eff) (SymExitVal (SymExecEnv ctx))}
+      (hscrut : EvalOperand krate opaqueAdts ctx sglob Ω data.scrutinee (.sym σ (.scalar .Bool)) (.scalar .Bool) Ω₁ it_s)
+      (hgetT : branches[switchTargetIdx data.branches data.fallback (fun c =>
+        match constExprMatchInt? krate c with | some n => n == 1 | none => false)]? = some blkT)
+      (hgetF : branches[switchTargetIdx data.branches data.fallback (fun c =>
+        match constExprMatchInt? krate c with | some n => n == 0 | none => false)]? = some blkF)
+      (hbrT : SymEvalCanonical krate opaqueAdts ctx sglob dropOracle callOracle argCount Ω₁ (.stmts blkT.statements) post it_T)
+      (hbrF : SymEvalCanonical krate opaqueAdts ctx sglob dropOracle callOracle argCount Ω₁ (.stmts blkF.statements) post it_F) :
+      SymEvalCanonical krate opaqueAdts ctx sglob dropOracle callOracle argCount Ω
+        (.stmt (.Switch data branches)) post
+        (fun env => do
+          let (env₁, a_b) ← it_s env
+          let b : Bool := cast ctx.carrier_bool a_b
+          if b then it_T env₁ else it_F env₁)
+  | intArmsNil {Ω₁ : SymState} {allBranches : List MiniRust.LLBC.Reg.Block} {post : SymPost} :
+      SymEvalCanonical krate opaqueAdts ctx sglob dropOracle callOracle argCount Ω₁
+        (.intArms [] allBranches []) post (fun env => pure (.normal env))
+  | intArmsCons {Ω₁ : SymState} {c : ConstExpr} {brIdx : Nat} {rest : List (ConstExpr × Nat)}
+      {allBranches : List MiniRust.LLBC.Reg.Block} {k : Int} {blk : MiniRust.LLBC.Reg.Block} {post : SymPost}
+      {it_k it_rest : SymExecEnv ctx → _root_.ITree.ITree (termE ⊕ₑ Eff) (SymExitVal (SymExecEnv ctx))}
+      {restArms : List (Int × (SymExecEnv ctx → _root_.ITree.ITree (termE ⊕ₑ Eff) (SymExitVal (SymExecEnv ctx))))}
+      (hk : constExprMatchInt? krate c = some k)
+      (hblk : allBranches[brIdx]? = some blk)
+      (hbr : SymEvalCanonical krate opaqueAdts ctx sglob dropOracle callOracle argCount Ω₁ (.stmts blk.statements) post it_k)
+      (hrest : SymEvalCanonical krate opaqueAdts ctx sglob dropOracle callOracle argCount Ω₁
+        (.intArms rest allBranches restArms) post it_rest) :
+      SymEvalCanonical krate opaqueAdts ctx sglob dropOracle callOracle argCount Ω₁
+        (.intArms ((c, brIdx) :: rest) allBranches ((k, it_k) :: restArms)) post (fun env => pure (.normal env))
+  | switchInt {Ω Ω₁ : SymState} {data : SwitchData} {branches : List MiniRust.LLBC.Reg.Block}
+      {v_s : SymVal} {ity : IntegerTy} {post : SymPost}
+      {it_s : SymExecEnv ctx → _root_.ITree.ITree (termE ⊕ₑ Eff) (SymExecEnv ctx × ctx.carrier (.scalar (.Integer ity)))}
+      {it_arms : List (Int × (SymExecEnv ctx → _root_.ITree.ITree (termE ⊕ₑ Eff) (SymExitVal (SymExecEnv ctx))))}
+      {it_arms_ign it_def : SymExecEnv ctx → _root_.ITree.ITree (termE ⊕ₑ Eff) (SymExitVal (SymExecEnv ctx))}
+      {blk_d : MiniRust.LLBC.Reg.Block}
+      (hscrut : EvalOperand krate opaqueAdts ctx sglob Ω data.scrutinee v_s (.scalar (.Integer ity)) Ω₁ it_s)
+      (harms : SymEvalCanonical krate opaqueAdts ctx sglob dropOracle callOracle argCount Ω₁
+        (.intArms data.branches branches it_arms) post it_arms_ign)
+      (hget_d : branches[data.fallback]? = some blk_d)
+      (hdef : SymEvalCanonical krate opaqueAdts ctx sglob dropOracle callOracle argCount Ω₁ (.stmts blk_d.statements) post it_def) :
+      SymEvalCanonical krate opaqueAdts ctx sglob dropOracle callOracle argCount Ω
+        (.stmt (.Switch data branches)) post
+        (fun env => do
+          let (env₁, a_i) ← it_s env
+          match carrierToScalarVal? ctx (.Integer ity) a_i with
+          | some sv =>
+            match sv.intVal? with
+            | some n =>
+              match it_arms.find? (fun p => p.1 == n) with
+              | some (_, it_k) => it_k env₁
+              | none => it_def env₁
+            | none => Aeneas.ITree.ub "non-integer scalar in switchInt"
+          | none => Aeneas.ITree.ub "invalid scalar carrier in switchInt")
+  | switchEnumConcrete {Ω Ω₁ : SymState} {data : SwitchData} {branches : List MiniRust.LLBC.Reg.Block}
+      {pl : MiniRust.LLBC.Reg.Place} {sp : SymPlace}
+      {it_pl : SymExecEnv ctx → _root_.ITree.ITree (termE ⊕ₑ Eff) (SymExecEnv ctx)}
+      {t : SymReadTarget} {tyId : TypeDeclId} {vid : VariantId} {disc : Int} {fs : List SymVal}
+      {adtTy : SymTy} {blk : MiniRust.LLBC.Reg.Block} {post : SymPost}
+      {it_br : SymExecEnv ctx → _root_.ITree.ITree (termE ⊕ₑ Eff) (SymExitVal (SymExecEnv ctx))}
+      (hcopy : data.scrutinee = .Copy pl)
+      (hexpr : EvalPlaceExpr krate opaqueAdts ctx sglob Ω pl sp Ω₁ it_pl)
+      (hbounds : PlaceBoundsOk Ω₁ sp)
+      (hres : ResolvePlaceRead Ω₁ sp t)
+      (hread : ReadTargetVal krate opaqueAdts ctx sglob Ω₁ t (.variant tyId vid disc fs) adtTy)
+      (hget : branches[switchTargetIdx data.branches data.fallback (fun c =>
+        match constExprMatchInt? krate c with | some n => n == disc | none => false)]? = some blk)
+      (hbr : SymEvalCanonical krate opaqueAdts ctx sglob dropOracle callOracle argCount Ω₁ (.stmts blk.statements) post it_br) :
+      SymEvalCanonical krate opaqueAdts ctx sglob dropOracle callOracle argCount Ω
+        (.stmt (.Switch data branches)) post
+        (fun env => do let env₁ ← it_pl env; it_br env₁)
+  | enumArmsNil {Ω : SymState} (dataBranches : List (ConstExpr × Nat)) (fallback : Nat)
+      (allBranches : List MiniRust.LLBC.Reg.Block) {post : SymPost} :
+      SymEvalCanonical krate opaqueAdts ctx sglob dropOracle callOracle argCount Ω
+        (.enumArms [] dataBranches fallback allBranches []) post (fun env => pure (.normal env))
+  | enumArmsCons {Ω : SymState} {br : ExpandEnumBranch} {rest : List ExpandEnumBranch}
+      {dataBranches : List (ConstExpr × Nat)} {fallback : Nat} {allBranches : List MiniRust.LLBC.Reg.Block}
+      {blk : MiniRust.LLBC.Reg.Block} {post : SymPost}
+      {it_br it_rest : SymExecEnv ctx → _root_.ITree.ITree (termE ⊕ₑ Eff) (SymExitVal (SymExecEnv ctx))}
+      {restArms : List (Int × (List (Σ τ : SymTy, ctx.carrier τ) →
+        SymExecEnv ctx → _root_.ITree.ITree (termE ⊕ₑ Eff) (SymExitVal (SymExecEnv ctx))))}
+      (hblk : allBranches[switchTargetIdx dataBranches fallback (fun c =>
+        match constExprMatchInt? krate c with | some n => n == br.disc | none => false)]? = some blk)
+      (hbr : SymEvalCanonical krate opaqueAdts ctx sglob dropOracle callOracle argCount
+        br.state (.stmts blk.statements) post it_br)
+      (hrest : SymEvalCanonical krate opaqueAdts ctx sglob dropOracle callOracle argCount Ω
+        (.enumArms rest dataBranches fallback allBranches restArms) post it_rest) :
+      SymEvalCanonical krate opaqueAdts ctx sglob dropOracle callOracle argCount Ω
+        (.enumArms (br :: rest) dataBranches fallback allBranches
+          ((br.disc, fun fieldVals env =>
+            match bindSymPairsTyped? ctx br.fields fieldVals env.vals with
+            | some Γ_br => it_br (env.withVals (fun _ => Γ_br))
+            | none => Aeneas.ITree.ub "enum field mismatch") :: restArms)) post
+        (fun env => pure (.normal env))
+  | switchEnumSym {Ω Ω₁ : SymState} {data : SwitchData} {branches : List MiniRust.LLBC.Reg.Block}
+      {pl : MiniRust.LLBC.Reg.Place} {sp : SymPlace}
+      {it_pl : SymExecEnv ctx → _root_.ITree.ITree (termE ⊕ₑ Eff) (SymExecEnv ctx)}
+      {h_scrut : SymHole} {tyId : TypeDeclId}
+      {σ : SymId} {rs : List RegionVar} {ts : List SymTy} {cs : List Int} {trs : List SymTraitRef}
+      {enumBranches : List ExpandEnumBranch}
+      {it_arms : List (Int × (List (Σ τ : SymTy, ctx.carrier τ) →
+        SymExecEnv ctx → _root_.ITree.ITree (termE ⊕ₑ Eff) (SymExitVal (SymExecEnv ctx))))}
+      {it_arms_ign : SymExecEnv ctx → _root_.ITree.ITree (termE ⊕ₑ Eff) (SymExitVal (SymExecEnv ctx))}
+      {post : SymPost}
+      (hcopy : data.scrutinee = .Copy pl)
+      (hexpr : EvalPlaceExpr krate opaqueAdts ctx sglob Ω pl sp Ω₁ it_pl)
+      (hbounds : PlaceBoundsOk Ω₁ sp)
+      (hres : ResolvePlace Ω₁ sp h_scrut)
+      (hread : h_scrut.read? Ω₁ = some (.sym σ (.adt tyId rs ts cs trs)) ∨
+        h_scrut.read? Ω₁ = some (.symB σ (.adt tyId rs ts cs trs)))
+      (hexp : ExpandSymEnum krate opaqueAdts Ω₁ (.symHole h_scrut) tyId enumBranches)
+      (harms : SymEvalCanonical krate opaqueAdts ctx sglob dropOracle callOracle argCount Ω₁
+        (.enumArms enumBranches data.branches data.fallback branches it_arms) post it_arms_ign) :
+      SymEvalCanonical krate opaqueAdts ctx sglob dropOracle callOracle argCount Ω
+        (.stmt (.Switch data branches)) post
+        (fun env => do
+          let env₁ ← it_pl env
+          match env₁.vals σ (.adt tyId rs ts cs trs) with
+          | none => Aeneas.ITree.ub "missing sym enum"
+          | some a_enum =>
+            match ctx.adtCodec.unpackVariant? tyId rs ts cs trs a_enum with
+            | none => Aeneas.ITree.ub "invalid enum variant"
+            | some (_vid, d, ⟨fieldTys, tup⟩) =>
+              let env₁' := match h_scrut.read? Ω₁ with
+                | some (.symB _ _) =>
+                  match enumBranches.find? (fun br => br.disc == d) with
+                  | some br =>
+                    prePackAdtBacks ctx Ω₁.abs σ tyId rs ts cs trs (some br.variantId) fieldTys tup br.fields env₁
+                  | none => env₁
+                | _ => env₁
+              match it_arms.find? (fun p => p.1 == d) with
+              | some (_, it_br_fn) => it_br_fn (unpackRightProd ctx fieldTys tup) env₁'
+              | none => Aeneas.ITree.ub "missing sym enum arm")
+  | loop {Ω Ω_inv : SymState} {body : MiniRust.LLBC.Reg.Block} {post : SymPost}
+      {xf_init : SymExecEnv ctx → _root_.ITree.ITree (termE ⊕ₑ Eff) (SymExecEnv ctx)}
+      {it_body : SymExecEnv ctx → _root_.ITree.ITree (termE ⊕ₑ Eff) (SymExitVal (SymExecEnv ctx))}
+      (hinit : StateRelWithEnv krate opaqueAdts ctx sglob Ω Ω_inv xf_init)
+      (hbody : SymEvalCanonical krate opaqueAdts ctx sglob dropOracle callOracle argCount
+        Ω_inv (.stmts body.statements) (post.enterLoop Ω_inv) it_body) :
+      SymEvalCanonical krate opaqueAdts ctx sglob dropOracle callOracle argCount Ω
+        (.stmt (.Loop body)) post
+        (fun env => do
+          let env_inv ← xf_init env
+          Aeneas.ITree.loop (fun env_cur => do
+            match ← it_body env_cur with
+            | .normal env' => pure (.inl env')
+            | .contLoop 0 env' => pure (.inl env')
+            | .brk 0 env' => pure (.inr (.normal env'))
+            | .brk (d + 1) env' => pure (.inr (.brk d env'))
+            | .contLoop (d + 1) env' => pure (.inr (.contLoop d env'))
+            | .ret env' => pure (.inr (.ret env'))) env_inv)
+  | «break» {Ω : SymState} (d : Nat) {post : SymPost}
+      (hpost : post.get (.brk d) = some Ω) :
+      SymEvalCanonical krate opaqueAdts ctx sglob dropOracle callOracle argCount Ω
+        (.stmt (.Break d)) post (fun env => pure (.brk d env))
+  | «continue» {Ω : SymState} (d : Nat) {post : SymPost}
+      (hpost : post.get (.cont_loop d) = some Ω) :
+      SymEvalCanonical krate opaqueAdts ctx sglob dropOracle callOracle argCount Ω
+        (.stmt (.Continue d)) post (fun env => pure (.contLoop d env))
+  | «return» {Ω : SymState} {v_ret : SymVal} {post : SymPost}
+      (hlive : Ω.getLocal? 0 = some (.live v_ret))
+      (howned : v_ret.isOwnedReturned = true)
+      (hpost : post.get .ret = some Ω) :
+      SymEvalCanonical krate opaqueAdts ctx sglob dropOracle callOracle argCount Ω
+        (.stmt .Return) post (fun env => pure (.ret env))
+  | unwindTerminate {Ω : SymState} (fid : FunDeclId) {post : SymPost} :
+      SymEvalCanonical krate opaqueAdts ctx sglob dropOracle callOracle argCount Ω
+        (.stmt (.UnwindTerminate fid)) post (fun _ => Aeneas.ITree.panic)
+  | unwindResume {Ω : SymState} {post : SymPost} :
+      SymEvalCanonical krate opaqueAdts ctx sglob dropOracle callOracle argCount Ω
+        (.stmt .UnwindResume) post (fun _ => Aeneas.ITree.panic)
+  | undefinedBehavior {Ω : SymState} {post : SymPost} :
+      SymEvalCanonical krate opaqueAdts ctx sglob dropOracle callOracle argCount Ω
+        (.stmt .UndefinedBehavior) post (fun _ => Aeneas.ITree.ub "LLBC UndefinedBehavior")
+  | nop {Ω : SymState} {post : SymPost}
+      (hpost : post.get .cont_normal = some Ω) :
+      SymEvalCanonical krate opaqueAdts ctx sglob dropOracle callOracle argCount Ω
+        (.stmt .Nop) post (fun env => pure (.normal env))
+  | unsupported {Ω : SymState} (tag : String) {post : SymPost}
+      (hpost : post.normal? = none) :
+      SymEvalCanonical krate opaqueAdts ctx sglob dropOracle callOracle argCount Ω
+        (.stmt (.Unsupported tag)) post (fun _ => Aeneas.ITree.ub ("LLBC Unsupported: " ++ tag))
+  | nil {Ω : SymState} {post : SymPost}
+      (hpost : post.get .cont_normal = some Ω) :
+      SymEvalCanonical krate opaqueAdts ctx sglob dropOracle callOracle argCount
+        Ω (.stmts []) post (fun env => pure (.normal env))
+  | cons {Ω Ω_mid : SymState} {s : MiniRust.LLBC.Reg.Statement} {ss : List MiniRust.LLBC.Reg.Statement}
+      {post : SymPost}
+      {it_s it_ss : SymExecEnv ctx → _root_.ITree.ITree (termE ⊕ₑ Eff) (SymExitVal (SymExecEnv ctx))}
+      (hs : SymEvalCanonical krate opaqueAdts ctx sglob dropOracle callOracle argCount
+        Ω (.stmt s) (post.withNormal Ω_mid) it_s)
+      (hss : SymEvalCanonical krate opaqueAdts ctx sglob dropOracle callOracle argCount
+        Ω_mid (.stmts ss) post it_ss) :
+      SymEvalCanonical krate opaqueAdts ctx sglob dropOracle callOracle argCount
+        Ω (.stmts (s :: ss)) post
+        (fun env => do
+          match ← it_s env with
+          | .normal env' => it_ss env'
+          | .brk d env' => pure (.brk d env')
+          | .contLoop d env' => pure (.contLoop d env')
+          | .ret env' => pure (.ret env'))
+  | consDiverge {Ω : SymState} {s : MiniRust.LLBC.Reg.Statement} {ss : List MiniRust.LLBC.Reg.Statement}
+      {post : SymPost}
+      {it_s : SymExecEnv ctx → _root_.ITree.ITree (termE ⊕ₑ Eff) (SymExitVal (SymExecEnv ctx))}
+      (hs : SymEvalCanonical krate opaqueAdts ctx sglob dropOracle callOracle argCount
+        Ω (.stmt s) { post with normal? := none } it_s) :
+      SymEvalCanonical krate opaqueAdts ctx sglob dropOracle callOracle argCount
+        Ω (.stmts (s :: ss)) post it_s
+  | shallowBoxDrop {Ω Ω_b Ω_tmp Ω₁ Ω₂ Ω_destPre Ω₃ : SymState}
+      {tmpPl bPl destPl : MiniRust.LLBC.Reg.Place} {c : MiniRust.LLBC.Reg.Call} {uw : MiniRust.LLBC.Reg.Block}
+      {rest : List MiniRust.LLBC.Reg.Statement} {post : SymPost}
+      {sp_b sp_dest : SymPlace} {tmpLoc : LocalId}
+      {it_b it_tmp it_dest : SymExecEnv ctx → _root_.ITree.ITree (termE ⊕ₑ Eff) (SymExecEnv ctx)}
+      {h_b h_tmp h_dest : SymHole} {innerTy : SymTy} {v_tmp_old v_dest_old : SymVal}
+      {it_rest : SymExecEnv ctx → _root_.ITree.ITree (termE ⊕ₑ Eff) (SymExitVal (SymExecEnv ctx))}
+      (hdropCall : isShallowBoxDropCall krate c.func = true)
+      (hargs : c.args = [.Move tmpPl])
+      (hb_expr : EvalPlaceExpr krate opaqueAdts ctx sglob Ω bPl sp_b Ω_b it_b)
+      (hb_bounds : PlaceBoundsOk Ω_b sp_b) (hb_res : ResolvePlace Ω_b sp_b h_b)
+      (hb_box : noAliasedBoxDerefPtr Ω_b sp_b = true) (hb_notInShr : h_b.insideLoanShr = false)
+      (hb_ty : placeSymTy? krate ctx.aliasFuel bPl = some (.box innerTy))
+      (hb_read : h_b.read? Ω_b = some (.box (.bot innerTy)))
+      (htmp_expr : EvalPlaceExpr krate opaqueAdts ctx sglob Ω_b tmpPl (.ofLocal tmpLoc) Ω_tmp it_tmp)
+      (htmp_bounds : PlaceBoundsOk Ω_tmp (.ofLocal tmpLoc))
+      (htmp_res : ResolvePlace Ω_tmp (.ofLocal tmpLoc) h_tmp)
+      (htmp_box : noAliasedBoxDerefPtr Ω_tmp (.ofLocal tmpLoc) = true) (htmp_notInShr : h_tmp.insideLoanShr = false)
+      (htmp_ty : ∃ ρ, placeSymTy? krate ctx.aliasFuel tmpPl = some (.ref ρ (.box innerTy) .Mut))
+      (htmp_read : h_tmp.read? Ω_tmp = some v_tmp_old)
+      (htmp_noLB : v_tmp_old.hasNoLoansOrBorrows = true)
+      (hw_b : h_b.write? Ω_tmp (.bot (.box innerTy)) = some Ω₁)
+      (hw_tmp : h_tmp.write? Ω₁ (.bot (.ref .erased (.box innerTy) .Mut)) = some Ω₂)
+      (hdest_expr : EvalPlaceExpr krate opaqueAdts ctx sglob Ω₂ destPl sp_dest Ω_destPre it_dest)
+      (hdest_bounds : PlaceBoundsOk Ω_destPre sp_dest)
+      (hdest_res : ResolvePlace Ω_destPre sp_dest h_dest)
+      (hdest_box : noAliasedBoxDerefPtr Ω_destPre sp_dest = true) (hdest_notInShr : h_dest.insideLoanShr = false)
+      (hdest_ty : placeSymTy? krate ctx.aliasFuel destPl = some .unit)
+      (hdest_read : h_dest.read? Ω_destPre = some v_dest_old)
+      (hdest_noLB : v_dest_old.hasNoLoansOrBorrows = true)
+      (hw_dest : h_dest.write? Ω_destPre (.tuple []) = some Ω₃)
+      (hrest : SymEvalCanonical krate opaqueAdts ctx sglob dropOracle callOracle argCount
+        Ω₃ (.stmts rest) post it_rest) :
+      SymEvalCanonical krate opaqueAdts ctx sglob dropOracle callOracle argCount
+        Ω (.stmts (.Assign tmpPl (.Ref bPl .Mut) :: .Call c destPl uw :: rest)) post
+        (fun env => do
+          let env₁ ← it_b env
+          let env₂ ← it_tmp env₁
+          let env₃ ← it_dest env₂
+          it_rest env₃)
+  | reorgPre {Ω Ω' : SymState} {tgt : SymEvalTarget ctx} {post : SymPost}
+      {xf : SymExecEnv ctx → _root_.ITree.ITree (termE ⊕ₑ Eff) (SymExecEnv ctx)}
+      {it : SymExecEnv ctx → _root_.ITree.ITree (termE ⊕ₑ Eff) (SymExitVal (SymExecEnv ctx))}
+      (htgt : isStmtOrStmtsTarget tgt = true)
+      (hreorg : ReorgWithEnv krate opaqueAdts ctx sglob Ω Ω' xf)
+      (hrest : SymEvalCanonical krate opaqueAdts ctx sglob dropOracle callOracle argCount
+        Ω' tgt post it) :
+      SymEvalCanonical krate opaqueAdts ctx sglob dropOracle callOracle argCount
+        Ω tgt post (fun env => xf env >>= it)
+  | stateRelPre {Ω Ω' : SymState} {tgt : SymEvalTarget ctx} {post : SymPost}
+      {xf : SymExecEnv ctx → _root_.ITree.ITree (termE ⊕ₑ Eff) (SymExecEnv ctx)}
+      {it : SymExecEnv ctx → _root_.ITree.ITree (termE ⊕ₑ Eff) (SymExitVal (SymExecEnv ctx))}
+      (htgt : isStmtOrStmtsTarget tgt = true)
+      (hrel : StateRelWithEnv krate opaqueAdts ctx sglob Ω Ω' xf)
+      (hrest : SymEvalCanonical krate opaqueAdts ctx sglob dropOracle callOracle argCount
+        Ω' tgt post it) :
+      SymEvalCanonical krate opaqueAdts ctx sglob dropOracle callOracle argCount
+        Ω tgt post (fun env => xf env >>= it)
+  | postWeaken {Ω : SymState} {tgt : SymEvalTarget ctx} {post₁ post₂ : SymPost}
+      {xf : SymOutcome → SymExecEnv ctx → _root_.ITree.ITree (termE ⊕ₑ Eff) (SymExecEnv ctx)}
+      {it : SymExecEnv ctx → _root_.ITree.ITree (termE ⊕ₑ Eff) (SymExitVal (SymExecEnv ctx))}
+      (htgt : isStmtOrStmtsTarget tgt = true)
+      (hbody : SymEvalCanonical krate opaqueAdts ctx sglob dropOracle callOracle argCount
+        Ω tgt post₁ it)
+      (hweak : SymPostRefines krate opaqueAdts ctx sglob post₁ post₂ xf) :
+      SymEvalCanonical krate opaqueAdts ctx sglob dropOracle callOracle argCount
+        Ω tgt post₂
+        (fun env => do
+          match ← it env with
+          | .normal env' => do let env'' ← xf .cont_normal env'; pure (.normal env'')
+          | .brk d env' => do let env'' ← xf (.brk d) env'; pure (.brk d env'')
+          | .contLoop d env' => do let env'' ← xf (.cont_loop d) env'; pure (.contLoop d env'')
+          | .ret env' => do let env'' ← xf .ret env'; pure (.ret env''))
+
+/-- Every `SymEvalCanonical` derivation projects directly to `Aeneas.Sym.SymEval`. -/
+theorem SymEvalCanonical.toSymEval {krate : Crate} {opaqueAdts : List TypeDeclId}
+    {fd : FunDecl} {ctx : PolyTyCtx Eff krate fd} {sglob : StaticGlobalSig Eff krate fd ctx}
+    {dropOracle : DropSpecOracle Eff krate ctx} {callOracle : CallSpecOracle Eff krate ctx}
+    {argCount : Nat} {Ω : SymState} {tgt : SymEvalTarget ctx} {post : SymPost}
+    {it : SymExecEnv ctx → _root_.ITree.ITree (termE ⊕ₑ Eff) (SymExitVal (SymExecEnv ctx))}
+    (h : SymEvalCanonical krate opaqueAdts ctx sglob dropOracle callOracle argCount Ω tgt post it) :
+    SymEval krate opaqueAdts ctx sglob dropOracle callOracle argCount Ω tgt post it := by
+  have htgtRev : ∀ {t : SymEvalTarget ctx}, isStmtOrStmtsTarget t = true → t.isStmtOrStmts = true :=
+    fun {t} ht => by cases t <;> exact ht
+  induction h with
+  | basicLeaf _ hsym => exact hsym
+  | storageLiveParam hle hlive hpost => exact .storageLiveParam hle hlive hpost
+  | storageDeadParam hle hpost => exact .storageDeadParam hle hpost
+  | dropLeaf hsym => exact hsym
+  | callLeaf hsym => exact hsym
+  | «assert» hcond hpost => exact .assert hcond hpost
+  | panicStmt => exact .panicStmt
+  | switchConcreteBool hscrut hbool hget _ ih => exact .switchConcreteBool hscrut hbool hget ih
+  | switchSymBool hscrut hgetT hgetF _hbrT _hbrF ihT ihF => exact .switchSymBool hscrut hgetT hgetF ihT ihF
+  | intArmsNil => exact .intArmsNil
+  | intArmsCons hk hblk _ _ ih_br ih_rest => exact .intArmsCons hk hblk ih_br ih_rest
+  | switchInt hscrut _ hget_d _ ih_arms ih_def => exact .switchInt hscrut ih_arms hget_d ih_def
+  | switchEnumConcrete hcopy hexpr hbounds hres hread hget _ ih =>
+    exact .switchEnumConcrete hcopy hexpr hbounds hres hread hget ih
+  | enumArmsNil dB fb aB => exact .enumArmsNil dB fb aB
+  | enumArmsCons hblk _ _ ih_br ih_rest => exact .enumArmsCons hblk ih_br ih_rest
+  | switchEnumSym hcopy hexpr hbounds hres hread hexp _harms ih_arms =>
+    exact .switchEnumSym hcopy hexpr hbounds hres hread hexp ih_arms
+  | loop hinit _ ih_body => exact .loop hinit ih_body
+  | «break» d hpost => exact .break d hpost
+  | «continue» d hpost => exact .continue d hpost
+  | «return» hlive howned hpost => exact .return hlive howned hpost
+  | unwindTerminate fid => exact .unwindTerminate fid
+  | unwindResume => exact .unwindResume
+  | undefinedBehavior => exact .undefinedBehavior
+  | nop hpost => exact .nop hpost
+  | unsupported tag hpost => exact .unsupported tag hpost
+  | nil hpost => exact .nil hpost
+  | cons _ _ ih_s ih_ss => exact .cons ih_s ih_ss
+  | consDiverge _ ih_s => exact .consDiverge ih_s
+  | shallowBoxDrop a b c d e f g h0 i j k l m n o p q r s t u v w x y z aa ab _hrest ih_rest =>
+    exact .shallowBoxDrop a b c d e f g h0 i j k l m n o p q r s t u v w x y z aa ab ih_rest
+  | reorgPre htgt hreorg _ ih => exact .reorgPre hreorg ih (htgtRev htgt)
+  | stateRelPre htgt hrel _ ih => exact .stateRelPre hrel ih (htgtRev htgt)
+  | postWeaken htgt _ hweak ih => exact .postWeaken ih hweak (htgtRev htgt)
+
+/-- Every `Aeneas.Sym.SymEval` derivation converts directly to `SymEvalCanonical`
+    (since `SemanticsITreeStmts.SymEval` enforces `tgt.isStmtOrStmts = true` on `reorgPre`,
+    `stateRelPre`, and `postWeaken`). -/
+theorem SymEval.toCanonical {krate : Crate} {opaqueAdts : List TypeDeclId}
+    {fd : FunDecl} {ctx : PolyTyCtx Eff krate fd} {sglob : StaticGlobalSig Eff krate fd ctx}
+    {dropOracle : DropSpecOracle Eff krate ctx} {callOracle : CallSpecOracle Eff krate ctx}
+    {argCount : Nat} {Ω : SymState} {tgt : SymEvalTarget ctx} {post : SymPost}
+    {it : SymExecEnv ctx → _root_.ITree.ITree (termE ⊕ₑ Eff) (SymExitVal (SymExecEnv ctx))}
+    (h : SymEval krate opaqueAdts ctx sglob dropOracle callOracle argCount Ω tgt post it) :
+    SymEvalCanonical krate opaqueAdts ctx sglob dropOracle callOracle argCount Ω tgt post it := by
+  have htgtConv : ∀ {t : SymEvalTarget ctx}, t.isStmtOrStmts = true → isStmtOrStmtsTarget t = true :=
+    fun {t} ht => by cases t <;> exact ht
+  induction h with
+  | assign hs₀ hrv hexpr hb hr hbx hns hrd hnl hty heq hw hp hrel =>
+    exact .basicLeaf trivial (.assign hs₀ hrv hexpr hb hr hbx hns hrd hnl hty heq hw hp hrel)
+  | setDiscriminant hexpr hb hr hbx hns hrd hnl hdt hno htd hen hvd hfl hw hp hrel =>
+    exact .basicLeaf trivial (.setDiscriminant hexpr hb hr hbx hns hrd hnl hdt hno htd hen hvd hfl hw hp hrel)
+  | storageLiveExtra hgt hdead hpost hrel =>
+    exact .basicLeaf hgt (.storageLiveExtra hgt hdead hpost hrel)
+  | storageLiveParam hle hlive hpost =>
+    exact .storageLiveParam hle hlive hpost
+  | storageDead hgt hbox hty hdead hpost hrel =>
+    exact .basicLeaf hgt (.storageDead hgt hbox hty hdead hpost hrel)
+  | storageDeadParam hle hpost =>
+    exact .storageDeadParam hle hpost
+  | placeMention hexpr hbounds hpost =>
+    exact .basicLeaf trivial (.placeMention hexpr hbounds hpost)
+  | dropConditionalBot hexpr hb hr hbx hbot hp =>
+    exact .dropLeaf (.dropConditionalBot hexpr hb hr hbx hbot hp)
+  | dropActive valOf hexpr hb hr hbx hns hrd hnl hnb hty hnn hw hp hrel hval =>
+    exact .dropLeaf (.dropActive valOf hexpr hb hr hbx hns hrd hnl hnb hty hnn hw hp hrel hval)
+  | «assert» hcond hpost => exact .assert hcond hpost
+  | call hspec hexpr hb hrP hbx hnsP hrd hnl hty hd hargs hrPo hnsPo heq hw hp hrel =>
+    exact .callLeaf (.call hspec hexpr hb hrP hbx hnsP hrd hnl hty hd hargs hrPo hnsPo heq hw hp hrel)
+  | panicStmt => exact .panicStmt
+  | switchConcreteBool hscrut hbool hget _ ih => exact .switchConcreteBool hscrut hbool hget ih
+  | switchSymBool hscrut hgetT hgetF _ _ ihT ihF => exact .switchSymBool hscrut hgetT hgetF ihT ihF
+  | intArmsNil => exact .intArmsNil
+  | intArmsCons hk hblk _ _ ih_br ih_rest => exact .intArmsCons hk hblk ih_br ih_rest
+  | switchInt hscrut _ hget_d _ ih_arms ih_def => exact .switchInt hscrut ih_arms hget_d ih_def
+  | switchEnumConcrete hcopy hexpr hbounds hres hread hget _ ih =>
+    exact .switchEnumConcrete hcopy hexpr hbounds hres hread hget ih
+  | enumArmsNil dB fb aB => exact .enumArmsNil dB fb aB
+  | enumArmsCons hblk _ _ ih_br ih_rest => exact .enumArmsCons hblk ih_br ih_rest
+  | switchEnumSym hcopy hexpr hbounds hres hread hexp _ ih_arms =>
+    exact .switchEnumSym hcopy hexpr hbounds hres hread hexp ih_arms
+  | loop hinit _ ih_body => exact .loop hinit ih_body
+  | «break» d hpost => exact .break d hpost
+  | «continue» d hpost => exact .continue d hpost
+  | «return» hlive howned hpost => exact .return hlive howned hpost
+  | unwindTerminate fid => exact .unwindTerminate fid
+  | unwindResume => exact .unwindResume
+  | undefinedBehavior => exact .undefinedBehavior
+  | nop hpost => exact .nop hpost
+  | unsupported tag hpost => exact .unsupported tag hpost
+  | nil hpost => exact .nil hpost
+  | cons _ _ ih_s ih_ss => exact .cons ih_s ih_ss
+  | consDiverge _ ih_s => exact .consDiverge ih_s
+  | shallowBoxDrop a b c d e f g h0 i j k l m n o p q r s t u v w x y z aa ab _ ih_rest =>
+    exact .shallowBoxDrop a b c d e f g h0 i j k l m n o p q r s t u v w x y z aa ab ih_rest
+  | reorgPre hreorg _ htgt ih => exact .reorgPre (htgtConv htgt) hreorg ih
+  | stateRelPre hrel _ htgt ih => exact .stateRelPre (htgtConv htgt) hrel ih
+  | postWeaken _ hweak htgt ih => exact .postWeaken (htgtConv htgt) ih hweak
+
+theorem basicStmt_not_zeroOrRet {argCount : Nat} {s : MiniRust.LLBC.Reg.Statement}
+    (h : isBasicCharonStmt argCount s) :
+    (isZeroStepStmt argCount s || isReturnCharonStmt s) = false := by
+  cases s <;>
+    simp only [isBasicCharonStmt, isZeroStepStmt, isReturnCharonStmt, Bool.or_false,
+      Bool.or_eq_false_iff, beq_eq_false_iff_ne, decide_eq_false_iff_not] at h ⊢
+  all_goals first
+    | rfl
+    | exact False.elim h
+    | exact ⟨Nat.ne_of_gt (Nat.lt_of_le_of_lt (Nat.zero_le _) h), Nat.not_le_of_gt h⟩
+
+@[reducible] def basicOrDropOrCallMatch (s : MiniRust.LLBC.Reg.Statement) : Prop :=
+  match s with
+  | .Assign _ _ | .SetDiscriminant _ _ | .PlaceMention _
+  | .StorageLive _ | .StorageDead _ | .Drop _ _ _ _ | .Call _ _ _ => True
+  | _ => False
+
+theorem basicCharonStmt_isMatch {argCount : Nat} {s : MiniRust.LLBC.Reg.Statement}
+    (h : isBasicCharonStmt argCount s) : basicOrDropOrCallMatch s := by
+  cases s <;> simp only [isBasicCharonStmt, basicOrDropOrCallMatch] at h ⊢ <;> first | trivial | cases h
+
+theorem basicCharonStmt_canFallthrough {argCount : Nat} {s : MiniRust.LLBC.Reg.Statement}
+    (h : isBasicCharonStmt argCount s) :
+    stmtsCanFallthrough [s.erase] = true := by
+  cases s <;> simp [isBasicCharonStmt, Statement.erase, eraseStatement, stmtsCanFallthrough] at h ⊢
+
+omit [Target T] [BasicMemGS T GF] [OutputGS GF] [ThreadStatusGS GF] [ParLockGS GF] [LLBCBaseGS GF] in
+theorem wpWith_bind_pure_normal {A : Type}
+    {krate : Crate} {fd : FunDecl} {ctx : PolyTyCtx Eff krate fd}
+    (MSpecs : MagicSpecs GF Eff) (TermPost : TerminationInfo → IProp GF)
+    (t : _root_.ITree.ITree (termE ⊕ₑ Eff) A) (f : A → SymExitVal (SymExecEnv ctx))
+    {Φ Ψ : SymExitVal (SymExecEnv ctx) → IProp GF}
+    (h : ∀ a, Φ (f a) ⊢@{IProp GF} Ψ (f a)) :
+    wpWith MSpecs ⊤ TermPost (t >>= fun a => pure (f a)) Φ ⊢@{IProp GF}
+      wpWith MSpecs ⊤ TermPost (t >>= fun a => pure (f a)) Ψ := by
+  rw [wpWith_bind_eq, wpWith_bind_eq]; refine wpWith_mono fun a => ?_
+  rw [wpWith_pure, wpWith_pure]; iintro >H; imodintro; iapply (h a) $$ H
+
+omit [Target T] [BasicMemGS T GF] [OutputGS GF] [ThreadStatusGS GF] [ParLockGS GF] [LLBCBaseGS GF] in
+theorem wpWith_bind_bind_pure {A B : Type}
+    {krate : Crate} {fd : FunDecl} {ctx : PolyTyCtx Eff krate fd}
+    (MSpecs : MagicSpecs GF Eff) (TermPost : TerminationInfo → IProp GF)
+    (t : _root_.ITree.ITree (termE ⊕ₑ Eff) A)
+    (k : A → _root_.ITree.ITree (termE ⊕ₑ Eff) B)
+    (f : B → SymExitVal (SymExecEnv ctx))
+    {Φ Ψ : SymExitVal (SymExecEnv ctx) → IProp GF}
+    (h : ∀ b, Φ (f b) ⊢@{IProp GF} Ψ (f b)) :
+    wpWith MSpecs ⊤ TermPost (do let a ← t; let b ← k a; pure (f b)) Φ ⊢@{IProp GF}
+      wpWith MSpecs ⊤ TermPost (do let a ← t; let b ← k a; pure (f b)) Ψ := by
+  rw [wpWith_bind_eq, wpWith_bind_eq]
+  exact wpWith_mono fun a => wpWith_bind_pure_normal MSpecs TermPost (k a) f h
+
+theorem symEval_basicOrDropOrCall_normal_ne_none
+    {krate : Crate} {opaqueAdts : List TypeDeclId}
+    {fd : FunDecl} {ctx : PolyTyCtx Eff krate fd} {sglob : StaticGlobalSig Eff krate fd ctx}
+    {dropOracle : DropSpecOracle Eff krate ctx} {callOracle : CallSpecOracle Eff krate ctx}
+    {argCount : Nat} {Ω : SymState} {tgt : SymEvalTarget ctx} {post : SymPost}
+    {it_s : SymExecEnv ctx → _root_.ITree.ITree (termE ⊕ₑ Eff) (SymExitVal (SymExecEnv ctx))}
+    (hd : SymEval krate opaqueAdts ctx sglob dropOracle callOracle argCount Ω tgt post it_s) :
+    ∀ {s : MiniRust.LLBC.Reg.Statement},
+      tgt = .stmt s → basicOrDropOrCallMatch s → post.normal? = none → False := by
+  induction hd with
+  | assign _ _ _ _ _ _ _ _ _ _ _ _ hpost _ | setDiscriminant _ _ _ _ _ _ _ _ _ _ _ _ _ _ hpost _
+  | storageLiveExtra _ _ hpost _ | storageLiveParam _ _ hpost | storageDead _ _ _ _ hpost _
+  | storageDeadParam _ hpost | placeMention _ _ hpost | dropConditionalBot _ _ _ _ _ hpost
+  | dropActive _ _ _ _ _ _ _ _ _ _ _ _ hpost _ _ | call _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ hpost _ =>
+    intro _ _ _ hn; simp [SymPost.get, hn] at hpost
+  | reorgPre _ _ _ ih | stateRelPre _ _ _ ih =>
+    intro _ hteq hs hn; exact ih hteq hs hn
+  | @postWeaken _ _ post₁ _ _ _ _ hweak _ ih =>
+    intro _ hteq hs hn; refine ih hteq hs ?_
+    cases hp1 : post₁.normal? with
+    | none => rfl
+    | some Ω₁ => obtain ⟨Ω₂, hp2, _⟩ := hweak .cont_normal Ω₁ (by simpa [SymPost.get] using hp1); simp [SymPost.get, hn] at hp2
+  | _ => intro _ hteq hs _; cases hteq <;> simp [basicOrDropOrCallMatch] at hs
+
+omit [Target T] [BasicMemGS T GF] [OutputGS GF] [ThreadStatusGS GF] [ParLockGS GF] [LLBCBaseGS GF] in
+theorem wpWith_symEval_only_normal
+    {krate : Crate} {opaqueAdts : List TypeDeclId}
+    {fd : FunDecl} {ctx : PolyTyCtx Eff krate fd} {sglob : StaticGlobalSig Eff krate fd ctx}
+    {dropOracle : DropSpecOracle Eff krate ctx} {callOracle : CallSpecOracle Eff krate ctx}
+    {argCount : Nat} (MSpecs : MagicSpecs GF Eff) (TermPost : TerminationInfo → IProp GF)
+    {Ω : SymState} {tgt : SymEvalTarget ctx} {post : SymPost}
+    {it_s : SymExecEnv ctx → _root_.ITree.ITree (termE ⊕ₑ Eff) (SymExitVal (SymExecEnv ctx))}
+    (hd : SymEval krate opaqueAdts ctx sglob dropOracle callOracle argCount Ω tgt post it_s) :
+    ∀ {s : MiniRust.LLBC.Reg.Statement} (env : SymExecEnv ctx)
+      (Φ Ψ : SymExitVal (SymExecEnv ctx) → IProp GF),
+      tgt = .stmt s → basicOrDropOrCallMatch s →
+      (∀ e, Φ (.normal e) ⊢@{IProp GF} Ψ (.normal e)) →
+      wpWith MSpecs ⊤ TermPost (it_s env) Φ ⊢@{IProp GF} wpWith MSpecs ⊤ TermPost (it_s env) Ψ := by
+  induction hd with
+  | assign _ _ _ _ _ _ _ _ _ _ _ _ _ _ =>
+    intro _ env Φ Ψ _ _ h; rw [wpWith_bind_eq, wpWith_bind_eq]; exact wpWith_mono fun _ => wpWith_bind_bind_pure MSpecs TermPost _ _ .normal h
+  | setDiscriminant _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ =>
+    intro _ env Φ Ψ _ _ h; exact wpWith_bind_bind_pure MSpecs TermPost _ _ .normal h
+  | storageLiveExtra _ _ _ _ | storageDead _ _ _ _ _ _ | placeMention _ _ _ | dropConditionalBot _ _ _ _ _ _ =>
+    intro _ env Φ Ψ _ _ h; exact wpWith_bind_pure_normal MSpecs TermPost _ .normal h
+  | storageLiveParam _ _ _ | storageDeadParam _ _ =>
+    intro _ env Φ Ψ _ _ h; rw [wpWith_pure, wpWith_pure]; iintro >H; imodintro; iapply h $$ H
+  | dropActive valOf _ _ _ _ _ _ _ _ _ _ _ _ _ _ =>
+    intro _ env Φ Ψ _ _ h; rw [wpWith_bind_eq, wpWith_bind_eq]; refine wpWith_mono fun env₁ => ?_
+    split
+    · exact wpWith_bind_pure_normal MSpecs TermPost _ .normal h
+    · cases valOf env₁ with
+      | none => rw [wpWith_ub, wpWith_ub]
+      | some _ => exact wpWith_bind_bind_pure MSpecs TermPost _ _ .normal h
+  | call _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ =>
+    intro _ env Φ Ψ _ _ h
+    rw [wpWith_bind_eq, wpWith_bind_eq]; refine wpWith_mono fun _ => ?_
+    rw [wpWith_bind_eq, wpWith_bind_eq]; refine wpWith_mono fun _ => ?_
+    rw [wpWith_bind_eq, wpWith_bind_eq]; refine wpWith_mono fun _ => ?_
+    exact wpWith_bind_pure_normal MSpecs TermPost _ .normal h
+  | reorgPre _ _ _ ih | stateRelPre _ _ _ ih =>
+    intro _ env Φ Ψ hteq hs h; rw [wpWith_bind_eq, wpWith_bind_eq]; exact wpWith_mono fun env' => ih env' Φ Ψ hteq hs h
+  | @postWeaken _ _ _ _ _ it_w _ _ _ ih =>
+    intro _ env Φ Ψ hteq hs h
+    dsimp only; rw [wpWith_bind_eq, wpWith_bind_eq]
+    refine ih env _ _ hteq hs fun _ => ?_
+    dsimp only; rw [wpWith_bind_eq, wpWith_bind_eq]; refine wpWith_mono fun _ => ?_
+    rw [wpWith_pure, wpWith_pure]; iintro >H; imodintro; iapply h $$ H
+  | _ => intro _ _ _ _ hteq hs _; cases hteq <;> simp [basicOrDropOrCallMatch] at hs
+
+theorem stmtsCanFallthrough_cons_eq (s : MiniRust.LLBC.Statement) (ss : List MiniRust.LLBC.Statement) :
+    stmtsCanFallthrough (s :: ss) = (stmtsCanFallthrough [s] && stmtsCanFallthrough ss) := by
+  cases s with
+  | Loop body => rcases body with ⟨_⟩; simp [stmtsCanFallthrough]
+  | Switch _ _ => simp [stmtsCanFallthrough]
+  | _ => simp [stmtsCanFallthrough]
+
+theorem stmtsReachableBreakDepth_cons_eq (d : Nat) (s : MiniRust.LLBC.Statement) (ss : List MiniRust.LLBC.Statement) :
+    stmtsReachableBreakDepth d (s :: ss) =
+      (stmtsReachableBreakDepth d [s] || (stmtsCanFallthrough [s] && stmtsReachableBreakDepth d ss)) := by
+  cases s with
+  | Loop body => rcases body with ⟨_⟩; simp [stmtsReachableBreakDepth, stmtsCanFallthrough]
+  | _ => simp [stmtsReachableBreakDepth, stmtsCanFallthrough]
+
+theorem switchReach_of_fallback_false {d : Nat} {data : SwitchData}
+    {branches : List MiniRust.LLBC.Reg.Block} {rest : List MiniRust.LLBC.Statement}
+    (h : stmtsReachableBreakDepth d ((Statement.Switch data branches).erase :: rest) = false)
+    {blk : MiniRust.LLBC.Reg.Block} (hget : branches[data.fallback]? = some blk) :
+    stmtsReachableBreakDepth d (eraseStatementList blk.statements) = false := by
+  simp only [Statement.erase, eraseStatement, SwitchData.erase, reg_eraseBlockList_eq_map,
+    stmtsReachableBreakDepth, Bool.or_eq_false_iff, Bool.and_eq_false_iff] at h
+  simpa [List.getElem?_map, hget, Block.erase, eraseBlock] using h.1.1
+
+theorem switchReach_of_branch_false {d : Nat} {data : SwitchData}
+    {branches : List MiniRust.LLBC.Reg.Block} {rest : List MiniRust.LLBC.Statement}
+    (h : stmtsReachableBreakDepth d ((Statement.Switch data branches).erase :: rest) = false)
+    {c : ConstExpr} {brIdx : Nat} (hmem : (c, brIdx) ∈ data.branches)
+    {blk : MiniRust.LLBC.Reg.Block} (hget : branches[brIdx]? = some blk) :
+    stmtsReachableBreakDepth d (eraseStatementList blk.statements) = false := by
+  simp only [Statement.erase, eraseStatement, SwitchData.erase, reg_eraseBlockList_eq_map,
+    stmtsReachableBreakDepth, Bool.or_eq_false_iff, Bool.and_eq_false_iff, List.any_eq_false] at h
+  have hf := h.1.2 (c.erase, brIdx) (List.mem_map_of_mem (f := fun (c, bid) => (c.erase, bid)) hmem)
+  simp only [List.getElem?_map, List.getElem?_attach, hget, Option.map_some, Option.pmap_some,
+    Option.getD_some, Block.erase, eraseBlock] at hf
+  exact Bool.eq_false_iff.mpr hf
+
+theorem switchReach_of_targetIdx_false {d : Nat} {data : SwitchData}
+    {branches : List MiniRust.LLBC.Reg.Block} {rest : List MiniRust.LLBC.Statement}
+    (h : stmtsReachableBreakDepth d ((Statement.Switch data branches).erase :: rest) = false)
+    {pred : ConstExpr → Bool} {blk : MiniRust.LLBC.Reg.Block}
+    (hget : branches[switchTargetIdx data.branches data.fallback pred]? = some blk) :
+    stmtsReachableBreakDepth d (eraseStatementList blk.statements) = false := by
+  unfold switchTargetIdx at hget
+  cases hf : data.branches.find? (fun (c, _) => pred c) with
+  | none => rw [hf] at hget; exact switchReach_of_fallback_false h hget
+  | some p => rw [hf] at hget; exact switchReach_of_branch_false h (List.mem_of_find?_eq_some hf) hget
+
+theorem switchFall_of_fallback_false {data : SwitchData} {branches : List MiniRust.LLBC.Reg.Block}
+    (h : stmtsCanFallthrough [(Statement.Switch data branches).erase] = false)
+    {blk : MiniRust.LLBC.Reg.Block} (hget : branches[data.fallback]? = some blk) :
+    stmtsCanFallthrough (eraseStatementList blk.statements) = false := by
+  simp only [Statement.erase, eraseStatement, SwitchData.erase, reg_eraseBlockList_eq_map,
+    stmtsCanFallthrough, Bool.and_true, Bool.or_eq_false_iff] at h
+  simpa [List.getElem?_map, hget, Block.erase, eraseBlock] using h.1
+
+theorem switchFall_of_branch_false {data : SwitchData} {branches : List MiniRust.LLBC.Reg.Block}
+    (h : stmtsCanFallthrough [(Statement.Switch data branches).erase] = false)
+    {c : ConstExpr} {brIdx : Nat} (hmem : (c, brIdx) ∈ data.branches)
+    {blk : MiniRust.LLBC.Reg.Block} (hget : branches[brIdx]? = some blk) :
+    stmtsCanFallthrough (eraseStatementList blk.statements) = false := by
+  simp only [Statement.erase, eraseStatement, SwitchData.erase, reg_eraseBlockList_eq_map,
+    stmtsCanFallthrough, Bool.and_true, Bool.or_eq_false_iff, List.any_eq_false] at h
+  have hbr := h.2 (c.erase, brIdx) (List.mem_map_of_mem (f := fun (c, bid) => (c.erase, bid)) hmem)
+  simp only [List.getElem?_map, List.getElem?_attach, hget, Option.map_some, Option.pmap_some,
+    Option.getD_some, Block.erase, eraseBlock] at hbr
+  exact Bool.eq_false_iff.mpr hbr
+
+theorem switchFall_of_targetIdx_false {data : SwitchData} {branches : List MiniRust.LLBC.Reg.Block}
+    (h : stmtsCanFallthrough [(Statement.Switch data branches).erase] = false)
+    {pred : ConstExpr → Bool} {blk : MiniRust.LLBC.Reg.Block}
+    (hget : branches[switchTargetIdx data.branches data.fallback pred]? = some blk) :
+    stmtsCanFallthrough (eraseStatementList blk.statements) = false := by
+  unfold switchTargetIdx at hget
+  cases hfind : data.branches.find? (fun (c, _) => pred c) with
+  | none => rw [hfind] at hget; exact switchFall_of_fallback_false h hget
+  | some p => rw [hfind] at hget; exact switchFall_of_branch_false h (List.mem_of_find?_eq_some hfind) hget
+
+private theorem getTypeDecl?_erase_eq (krate : Crate) (id : TypeDeclId) :
+    _root_.LLBC.getTypeDecl? krate.erase id = ((krate.typeDecls[id]?).join).map TypeDecl.erase := by
+  simp only [_root_.LLBC.getTypeDecl?, Crate.erase, Array.getElem?_toList, List.getElem?_map]
+  cases krate.typeDecls[id]? <;> simp
+
+theorem constExprMatchInt?_eq_constSwitchInt? (krate : Crate) (c : ConstExpr) :
+    constExprMatchInt? krate c = constSwitchInt? krate.erase c.erase := by
+  rcases c with ⟨k, _⟩
+  cases k with
+  | Discriminant tref vid =>
+    rcases tref with ⟨id, g, b⟩
+    simp only [ConstExpr.erase, ConstExprKind.erase, TypeDeclRef.erase, constExprMatchInt?,
+      constSwitchInt?, getTypeDecl?_erase_eq]
+    cases (krate.typeDecls[id]?).join with
+    | none => rfl
+    | some td =>
+      cases td.kind with
+      | Enum vs =>
+        simp only [Option.map_some, TypeDecl.erase, TypeDeclKind.erase, List.getElem?_map, Option.map_map]; rfl
+      | _ => simp [TypeDecl.erase, TypeDeclKind.erase]
+  | _ => rfl
+
+theorem switchTargetIdx_eq_astSwitchTarget (krate : Crate) (data : SwitchData) (iv : Int) :
+    switchTargetIdx data.branches data.fallback
+      (fun c => match constExprMatchInt? krate c with | some n => n == iv | none => false) =
+    astSwitchTarget krate.erase data.erase iv := by
+  unfold switchTargetIdx astSwitchTarget
+  dsimp only [SwitchData.erase]
+  rw [List.find?_map]
+  have hpred :
+      (fun (p : ConstExpr × Nat) =>
+        match constExprMatchInt? krate p.1 with | some n => n == iv | none => false) =
+      ((fun (c, _) => constSwitchInt? krate.erase c == some iv) ∘ fun (c, bid) => (c.erase, bid)) := by
+    funext ⟨c, _⟩
+    dsimp only [Function.comp]
+    rw [constExprMatchInt?_eq_constSwitchInt? krate c]
+    cases constSwitchInt? krate.erase c.erase <;> rfl
+  rw [hpred]
+  cases data.branches.find? _ <;> rfl
+
+/-- `[P1-SSC-1]` Unconditional proof of `CharonSwitchIntTgtHyp` whenever `ctx.krate = krate.erase`. -/
+theorem charonSwitchIntTgtHyp_of_krate_eq
+    {sem : SemCtx T GF pc}
+    (ctx : AstFunCtx T GF pc sem) (ci : AstCallerInfo T ctx)
+    {krate : Crate} (hkrate : ctx.krate = krate.erase) :
+    CharonSwitchIntTgtHyp ctx ci krate := by
+  intro data branches _ iv blk _ hget
+  rw [hkrate, ← switchTargetIdx_eq_astSwitchTarget krate data iv, reg_eraseBlockList_eq_map,
+    List.getElem?_map, hget]; rfl
+
+/-- `[P1-SSC-1]` Unconditional proof of `CharonSwitchBoolTgtHyp` whenever `ctx.krate = krate.erase`. -/
+theorem charonSwitchBoolTgtHyp_of_krate_eq
+    {sem : SemCtx T GF pc}
+    (ctx : AstFunCtx T GF pc sem) (ci : AstCallerInfo T ctx)
+    {krate : Crate} (hkrate : ctx.krate = krate.erase) :
+    CharonSwitchBoolTgtHyp ctx ci krate := by
+  intro data branches _ b blk _ _ hget
+  rw [hkrate, ← switchTargetIdx_eq_astSwitchTarget krate data (if b then 1 else 0),
+    reg_eraseBlockList_eq_map, List.getElem?_map, hget]; rfl
+
+private theorem evalOperandWithRange_bool_inv
+    {krate : Crate} {opaqueAdts : List TypeDeclId}
+    {fd : FunDecl} {ctx : PolyTyCtx Eff krate fd} {sglob : StaticGlobalSig Eff krate fd ctx}
+    {evalPl : SymId → SymId → SymState → MiniRust.LLBC.Reg.Place → SymPlace → SymState →
+      (SymExecEnv ctx → _root_.ITree.ITree (termE ⊕ₑ Eff) (SymExecEnv ctx)) → Prop}
+    {s₀ s₁ : SymId} {Ω Ω₁ : SymState} {op : MiniRust.LLBC.Reg.Operand} {v_s : SymVal} {τ : SymTy}
+    {it_s : SymExecEnv ctx → _root_.ITree.ITree (termE ⊕ₑ Eff) (SymExecEnv ctx × ctx.carrier τ)}
+    (h : EvalOperandWithRange krate opaqueAdts ctx sglob evalPl s₀ s₁ Ω op v_s τ Ω₁ it_s)
+    (hτ : τ = .scalar .Bool) :
+    (∃ b, op = .Const ⟨.Bool b, .Scalar .Bool⟩) ∨
+    ∃ pl ty_pl, (op = .Copy pl ∨ op = .Move pl) ∧
+      placeSymTy? krate ctx.aliasFuel pl = some ty_pl ∧
+      (SymTy.scalar .Bool).eqUpToRegions ty_pl = true := by
+  cases h with
+  | copy _ _ _ _ _ htyPl =>
+    rcases htyPl with ⟨ty_pl, hpl, heq⟩; subst hτ; exact .inr ⟨_, ty_pl, .inl rfl, hpl, heq⟩
+  | copyStatic _ _ _ _ _ htyPl =>
+    rcases htyPl with ⟨ty_pl, hpl, heq⟩; rw [hτ] at heq; exact .inr ⟨_, ty_pl, .inl rfl, hpl, heq⟩
+  | copyDynStatic _ _ _ _ _ htyPl =>
+    rcases htyPl with ⟨ty_pl, hpl, heq⟩; subst hτ; exact .inr ⟨_, ty_pl, .inl rfl, hpl, heq⟩
+  | move _ _ _ _ _ _ _ _ _ _ _ hty =>
+    subst hτ; exact .inr ⟨_, .scalar .Bool, .inr rfl, hty, by rw [SymTy.eqUpToRegions.eq_def]; rfl⟩
+  | constBool _ b _ hty =>
+    subst hty; exact .inl ⟨b, rfl⟩
+  | constUInt | constSInt | constChar | constFn | constUnit | constRefGlobal | constStr =>
+    cases hτ
+
+private theorem eqUpToRegions_bool_subst_inv {τ₁ : SymTy} {f : RegionVar → RegionVar}
+    (heq : (SymTy.scalar .Bool).eqUpToRegions (τ₁.substRegion f) = true) :
+    τ₁ = .scalar .Bool := by
+  cases τ₁ with
+  | scalar s =>
+    rw [SymTy.substRegion, SymTy.eqUpToRegions.eq_def] at heq
+    cases s <;> first | rfl | cases heq
+  | _ =>
+    rw [SymTy.substRegion, SymTy.eqUpToRegions.eq_def] at heq
+    cases heq
+
+private theorem placeSymTy_bool_not_nonBool
+    {krate : Crate} {aliasFuel : Nat} {pl : MiniRust.LLBC.Reg.Place} {ty_pl : SymTy}
+    (hpl : placeSymTy? krate aliasFuel pl = some ty_pl)
+    (heq : (SymTy.scalar .Bool).eqUpToRegions ty_pl = true) :
+    pl.ty ≠ .Scalar .Char ∧
+    (∀ base pat, pl.ty ≠ .Pattern base pat) ∧
+    (∀ it, pl.ty ≠ .Scalar (.Integer it)) ∧
+    (∀ ref td vs, pl.ty = .Adt ref → (krate.typeDecls[ref.id]?).join = some td → td.kind ≠ .Enum vs) := by
+  unfold placeSymTy? at hpl
+  rcases Option.map_eq_some_iff.mp hpl with ⟨τ₁, hpl₁, rfl⟩
+  have hτ₁ := eqUpToRegions_bool_subst_inv heq
+  subst hτ₁
+  refine ⟨?_, ?_, ?_, ?_⟩
+  · intro hc; rw [hc, SymTy.ofLLBCTy?.eq_def] at hpl₁; cases hpl₁
+  · intro base pat hp; rw [hp, SymTy.ofLLBCTy?.eq_def] at hpl₁
+    rcases Option.map_eq_some_iff.mp hpl₁ with ⟨_, _, h⟩; cases h
+  · intro it hi; rw [hi, SymTy.ofLLBCTy?.eq_def] at hpl₁; cases hpl₁
+  · intro ⟨id, ⟨ts, cs, trs, rs⟩, b⟩ td vs hadt htd hkind
+    rw [hadt, SymTy.ofLLBCTy?.eq_def] at hpl₁
+    have htd' : (krate.typeDecls[id]?).join = some td := htd
+    cases b with
+    | some bt =>
+      cases bt with
+      | Tuple =>
+        dsimp only at hpl₁
+        rcases Option.map_eq_some_iff.mp hpl₁ with ⟨_, _, h⟩; cases h
+      | Str =>
+        dsimp only at hpl₁; cases hpl₁
+      | Box =>
+        dsimp only at hpl₁; simp only [Bool.false_eq_true, ↓reduceIte] at hpl₁
+        cases ts with
+        | nil => cases hpl₁
+        | cons pt _ => rcases Option.map_eq_some_iff.mp hpl₁ with ⟨_, _, h⟩; cases h
+      | Other s =>
+        have hs : (some (BuiltinTy.Other s) == some BuiltinTy.Str) = false := rfl
+        have hb : (some (BuiltinTy.Other s) == some BuiltinTy.Box) = false := rfl
+        dsimp only at hpl₁
+        simp only [hs, hb, htd', hkind, Option.map_some, Option.getD_some,
+          Bool.false_or, Bool.false_eq_true, ↓reduceIte] at hpl₁
+        by_cases hown : (td.itemMeta.langItem == some "OwnedBox") = true
+        · simp only [hown, ↓reduceIte] at hpl₁
+          cases ts with
+          | nil => cases hpl₁
+          | cons pt _ => rcases Option.map_eq_some_iff.mp hpl₁ with ⟨_, _, h⟩; cases h
+        · simp only [hown, Bool.false_eq_true, ↓reduceIte, bind, Pure.pure,
+            Option.bind_eq_some_iff, Option.some.injEq] at hpl₁
+          rcases hpl₁ with ⟨_, _, _, _, _, _, h⟩; cases h
+    | none =>
+      have hs : ((none : Option BuiltinTy) == some BuiltinTy.Str) = false := rfl
+      have hb : ((none : Option BuiltinTy) == some BuiltinTy.Box) = false := rfl
+      dsimp only at hpl₁
+      simp only [hs, hb, htd', hkind, Option.map_some, Option.getD_some,
+        Bool.false_or, Bool.false_eq_true, ↓reduceIte] at hpl₁
+      by_cases hown : (td.itemMeta.langItem == some "OwnedBox") = true
+      · simp only [hown, ↓reduceIte] at hpl₁
+        cases ts with
+        | nil => cases hpl₁
+        | cons pt _ => rcases Option.map_eq_some_iff.mp hpl₁ with ⟨_, _, h⟩; cases h
+      · simp only [hown, Bool.false_eq_true, ↓reduceIte, bind, Pure.pure,
+          Option.bind_eq_some_iff, Option.some.injEq] at hpl₁
+        rcases hpl₁ with ⟨_, _, _, _, _, _, h⟩; cases h
+
+private theorem switchScrutLowers_bool_of_placeSymTy
+    {krate : Crate} {ptrSize aliasFuel : Nat} {bundle : PolyBundle}
+    {op : MiniRust.LLBC.Reg.Operand} {mScrut : PolyValueExpr}
+    {pl : MiniRust.LLBC.Reg.Place} {ty_pl : SymTy}
+    (hlow : SwitchScrutLowers krate.erase ptrSize bundle op.erase mScrut)
+    (hop : op = .Copy pl ∨ op = .Move pl)
+    (hpl : placeSymTy? krate aliasFuel pl = some ty_pl)
+    (heq : (SymTy.scalar .Bool).eqUpToRegions ty_pl = true) :
+    operandTy op.erase = .Scalar .Bool := by
+  have ⟨hnoChar, hnoPat, hnoInt, hnoEnum⟩ := placeSymTy_bool_not_nonBool hpl heq
+  have hopTy : operandTy op.erase = pl.ty.erase := by rcases hop with rfl | rfl <;> rfl
+  cases hlow with
+  | boolTransmute _ _ _ hty _ _ => exact hty
+  | charTransmute _ _ _ hty _ _ =>
+    rw [hopTy] at hty
+    cases hpty : pl.ty <;> simp [hpty, Ty.erase, eraseTy] at hty
+    subst hty; exact absurd hpty hnoChar
+  | direct _ _ hex _ =>
+    rcases hex with ⟨it, hint⟩
+    rw [hopTy] at hint
+    cases hpty : pl.ty with
+    | Pattern base pat => exact absurd hpty (hnoPat base pat)
+    | Scalar s =>
+      rw [hpty] at hint
+      simp only [Ty.erase, eraseTy, unwrapPatternTy, MiniRust.LLBC.Ty.Scalar.injEq] at hint
+      subst hint; exact absurd hpty (hnoInt it)
+    | _ => rw [hpty] at hint; simp [Ty.erase, eraseTy, unwrapPatternTy] at hint
+  | enumDiscriminant p' isMove _ _ henum _ _ =>
+    have hp'_ty : p'.ty = pl.ty.erase := by rw [← hopTy]; cases isMove <;> rfl
+    rw [hp'_ty] at henum
+    unfold isEnumPlaceTy at henum
+    cases hpty : pl.ty with
+    | Adt ref =>
+      rcases ref with ⟨id, g, b⟩
+      rw [hpty] at henum
+      simp only [Ty.erase, eraseTy, TypeDeclRef.erase, getTypeDecl?_erase_eq] at henum
+      cases htd : (krate.typeDecls[id]?).join with
+      | none => simp [htd] at henum
+      | some td =>
+        simp only [htd, Option.map_some, TypeDecl.erase] at henum
+        cases hkind : td.kind with
+        | Enum vs => exact absurd hkind (hnoEnum ⟨id, g, b⟩ td vs hpty htd)
+        | _ => simp [hkind, TypeDeclKind.erase] at henum
+    | _ => rw [hpty] at henum; simp [Ty.erase, eraseTy] at henum
+
+/-- `[P1-SSC-2]` Unconditional proof of `CharonSwitchBoolTyHyp` whenever `ctx.krate = krate.erase`. -/
+theorem charonSwitchBoolTyHyp_of_krate_eq
+    {sem : SemCtx T GF pc} {krate : Crate} {fd : FunDecl}
+    (sc : CharonStateCtx T GF Eff pc krate fd)
+    (ctx : AstFunCtx T GF pc sem) (ci : AstCallerInfo T ctx)
+    (hkrate : ctx.krate = krate.erase) :
+    CharonSwitchBoolTyHyp sc ctx ci := by
+  intro data branches rest ⟨st⟩ ⟨Ω, Ω₁, it_s, v_s, s₀, s₁, _, n, hAt⟩
+  rcases evalOperandWithRange_bool_inv hAt rfl with ⟨_, hconst⟩ | ⟨pl, ty_pl, hop, hpl, heq⟩
+  · rw [hconst]; rfl
+  · rcases st.pos with ⟨_, ⟨pos⟩⟩
+    have hScrutLow : ∃ mScrut, SwitchScrutLowers krate.erase ctx.ptrSize pc.bundle data.scrutinee.erase mScrut := by
+      rcases astStmtsLower_switch_inv pos.hlower with
+        ⟨_, _, mScrut, _, _, _, _, _, hlow, _⟩ |
+        ⟨_, mScrut, _, _, _, _, _, hlow, _⟩
+      · exact ⟨mScrut, hkrate ▸ hlow⟩
+      · exact ⟨mScrut, hkrate ▸ hlow⟩
+    rcases hScrutLow with ⟨mScrut, hlow⟩
+    exact switchScrutLowers_bool_of_placeSymTy hlow hop hpl heq
+
+theorem isEnumPlaceTy_false_of_scalar_or_pat {krate : MiniRust.LLBC.Crate} {p : MiniRust.LLBC.Place} :
+    (p.ty = .Scalar .Bool ∨ p.ty = .Scalar .Char ∨
+      ∃ it, unwrapPatternTy p.ty = .Scalar (.Integer it)) →
+    isEnumPlaceTy krate p.ty = false := by
+  intro h
+  rcases h with h | h | ⟨it, h⟩
+  · simp [isEnumPlaceTy, h]
+  · simp [isEnumPlaceTy, h]
+  · cases hp : p.ty with
+    | Adt _ => rw [hp] at h; unfold unwrapPatternTy at h; cases h
+    | _ => simp [isEnumPlaceTy]
+
+theorem switchSymBool_pred_true {krate : Crate} :
+    (fun c => match constExprMatchInt? krate c with | some n => n == (if true then 1 else 0) | none => false) =
+    (fun c => match constExprMatchInt? krate c with | some n => n == 1 | none => false) :=
+  rfl
+
+theorem switchSymBool_pred_false {krate : Crate} :
+    (fun c => match constExprMatchInt? krate c with | some n => n == (if false then 1 else 0) | none => false) =
+    (fun c => match constExprMatchInt? krate c with | some n => n == 0 | none => false) :=
+  rfl
+
+end ControlSwitchAndCanonical
 
 end Aeneas.IrisWP

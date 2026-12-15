@@ -33,7 +33,8 @@ namespace LLBC
 open _root_.Iris _root_.Iris.Std _root_.Iris.Algebra _root_.Iris.BI _root_.Iris.COFE _root_.Iris.ORA
 open _root_.Iris.ProofMode
 open _root_.IrisITree
-open _root_.Specr _root_.MiniRust _root_.MiniRust.Poly _root_.MiniRust.Iris _root_.LLBC.Poly
+open _root_.Specr _root_.MiniRust _root_.MiniRust.Iris _root_.LLBC.Poly
+open _root_.MiniRust.Poly hiding CalleeInst ConstInst PlaceInstCore ValueListInst ValueInst PlaceInst ArgInst StmtInst StmtListInst TermInst BlockInst StandardFunInst FunInst GlobalInst
 open LLBC.IrisExt
 
 section AstCallDropWP
@@ -66,11 +67,11 @@ def RegularDirectCall (ctx : AstFunCtx T GF pc sem) (fp : MiniRust.LLBC.FnPtr) :
     FnPtrLowers ctx.krate ctx.ptrSize pc.bundle fp callee →
     resolveCalleeFull? T pc.bundle ctx.κ.monoEnv callee = .ok rc →
     rc ≠ .noopDestruct ∧
-    (∀ tid dt dc mid mt mc mtr da dad dsp dak davk dnsa,
-      rc = .dynDispatch tid dt dc mid mt mc mtr da dad dsp dak davk dnsa →
-      ∀ st0 fnName rawRecvTy st1,
-        internDynDispatchTrampoline? T pc.bundle tid dt dc mid mt mc mtr da dad dsp dak davk dnsa st0 ≠
-          .ok (fnName, some rawRecvTy, st1))
+    (∀ tid dt dc mid mt mc mtr da dad dsp data dnsa,
+      rc = .dynDispatch tid dt dc mid mt mc mtr da dad dsp data dnsa →
+      ∀ cacheKey rawRecvTy trampFn,
+        buildDynTrampolineSpec? T pc.bundle tid dt dc mid mt mc mtr da dad dsp data dnsa ≠
+          .ok (cacheKey, some rawRecvTy, trampFn))
 
 theorem regularDirectCall_of_funId (ctx : AstFunCtx T GF pc sem)
     {fid : MiniRust.LLBC.FunDeclId} {g : MiniRust.LLBC.GenericArgs} :
@@ -88,13 +89,13 @@ theorem regularDirectCall_of_funId (ctx : AstFunCtx T GF pc sem)
       simp [h1] at hres
     cases h2 : fref.constArgs.mapM (resolveConstInt? T pc.bundle ctx.κ.monoEnv) <;>
       simp [h2] at hres
-    cases h3 : resolveTraitRefsWithParents? T pc.bundle ctx.κ.monoEnv fref.traitRefs <;>
+    cases h3 : fref.traitRefs.mapM (resolveTraitRef? T pc.bundle ctx.κ.monoEnv) <;>
       simp [h3] at hres
     cases hres; exact ⟨_, rfl⟩
   rcases hmono with ⟨key, rfl⟩
   constructor
   · intro h; cases h
-  · intro _ _ _ _ _ _ _ _ _ _ _ _ _ h; cases h
+  · intro _ _ _ _ _ _ _ _ _ _ _ _ h; cases h
 
 /-- `Thread.ExtendsLocals th0 th1` expresses that `th1` preserves every existing local
     binding of `th0`'s top stack frame (used inside `last_drop_precise_call` and packed
@@ -226,10 +227,9 @@ private theorem termInst_call_direct_inv {ctx : AstFunCtx T GF pc sem}
     rcases hex with ⟨p, ptrTy, _, hcargs_eq, _, _⟩
     rw [hcargs_eq] at hcargs
     exact absurd hcargs callArgsLowers_not_byValue_addrOf
-  | callDynByVal _ _ _ _ _ _ tid dt dc mid mt mc mtr da dad dsp dak davk dnsa
-      fnName rawRecvTy _ _ _ _ hres hex_t _ _ _ =>
-    obtain ⟨st0, st1, _, htramp, _⟩ := hex_t
-    exact absurd htramp ((hdir callee _ hfp hres).2 tid dt dc mid mt mc mtr da dad dsp dak davk dnsa rfl st0 fnName rawRecvTy st1)
+  | callDynByVal _ _ _ _ _ _ tid dt dc mid mt mc mtr da dad dsp data dnsa
+      cacheKey _ rawRecvTy trampFn _ _ _ hres htramp _ _ _ _ =>
+    exact absurd htramp ((hdir callee _ hfp hres).2 tid dt dc mid mt mc mtr da dad dsp data dnsa rfl cacheKey rawRecvTy trampFn)
 
 private theorem termInst_callDynByVal_inv {ctx : AstFunCtx T GF pc sem}
     {fp : MiniRust.LLBC.FnPtr} {callArgs : List MiniRust.LLBC.Operand}
@@ -241,11 +241,11 @@ private theorem termInst_callDynByVal_inv {ctx : AstFunCtx T GF pc sem}
     (hdyn : ∀ callee rc,
       FnPtrLowers ctx.krate ctx.ptrSize pc.bundle fp callee →
       resolveCalleeFull? T pc.bundle ctx.κ.monoEnv callee = .ok rc →
-      ∃ tid dt dc mid mt mc mtr da dad dsp dak davk dnsa,
-        rc = .dynDispatch tid dt dc mid mt mc mtr da dad dsp dak davk dnsa ∧
-        ∀ st0 fnName st1,
-          internDynDispatchTrampoline? T pc.bundle tid dt dc mid mt mc mtr da dad dsp dak davk dnsa st0 ≠
-            .ok (fnName, none, st1))
+      ∃ tid dt dc mid mt mc mtr da dad dsp data dnsa,
+        rc = .dynDispatch tid dt dc mid mt mc mtr da dad dsp data dnsa ∧
+        ∀ cacheKey trampFn,
+          buildDynTrampolineSpec? T pc.bundle tid dt dc mid mt mc mtr da dad dsp data dnsa ≠
+            .ok (cacheKey, none, trampFn))
     (ht : TermInst T pc.bundle pc.env.prog ctx.tbl ctx.κ.monoEnv
       (.Call callee cc cargs callDest (some nextW) uwTgt?) mTerm) :
     ∃ (polyRecv : PolyPlaceExpr) (polyRest : List PolyArgumentExpr)
@@ -261,39 +261,37 @@ private theorem termInst_callDynByVal_inv {ctx : AstFunCtx T GF pc sem}
   | call _ _ _ _ _ _ fnName mArgs mRet hci _ _ =>
     cases hci with
     | mono key _ _ hres _ _ =>
-      rcases hdyn callee (.mono key) hfp hres with ⟨_, _, _, _, _, _, _, _, _, _, _, _, _, hEq, _⟩
+      rcases hdyn callee (.mono key) hfp hres with ⟨_, _, _, _, _, _, _, _, _, _, _, _, hEq, _⟩
       cases hEq
-    | dynDispatch tid dt dc mid mt mc mtr da dad dsp dak davk dnsa fnName fn hres hex _ =>
-      rcases hdyn callee _ hfp hres with ⟨_, _, _, _, _, _, _, _, _, _, _, _, _, hEq, hno⟩
+    | dynDispatch tid dt dc mid mt mc mtr da dad dsp data dnsa cacheKey fnName fn hres htr _ _ =>
+      rcases hdyn callee _ hfp hres with ⟨_, _, _, _, _, _, _, _, _, _, _, _, hEq, hno⟩
       cases hEq
-      obtain ⟨st0, st1, _, htr, _⟩ := hex
-      exact absurd htr (hno st0 fnName st1)
+      exact absurd htr (hno cacheKey fn)
     | builtinCopyClone isCloneFrom rSelf _ _ hres _ _ _ =>
       rcases hdyn callee (.builtinCopyClone isCloneFrom rSelf) hfp hres with
-        ⟨_, _, _, _, _, _, _, _, _, _, _, _, _, hEq, _⟩
+        ⟨_, _, _, _, _, _, _, _, _, _, _, _, hEq, _⟩
       cases hEq
     | staticGlobalGetter gid gTy _ _ _ hres _ _ _ _ =>
       rcases hdyn callee (.staticGlobalGetter gid gTy) hfp hres with
-        ⟨_, _, _, _, _, _, _, _, _, _, _, _, _, hEq, _⟩
+        ⟨_, _, _, _, _, _, _, _, _, _, _, _, hEq, _⟩
       cases hEq
     | staticInitAddr gid _ _ hres _ _ _ =>
       rcases hdyn callee (.staticInitAddr gid) hfp hres with
-        ⟨_, _, _, _, _, _, _, _, _, _, _, _, _, hEq, _⟩
+        ⟨_, _, _, _, _, _, _, _, _, _, _, _, hEq, _⟩
       cases hEq
   | callNoopDestruct _ _ _ _ _ _ _ hci _ =>
     cases hci with
     | noopDestruct hres =>
-      rcases hdyn callee .noopDestruct hfp hres with ⟨_, _, _, _, _, _, _, _, _, _, _, _, _, hEq, _⟩
+      rcases hdyn callee .noopDestruct hfp hres with ⟨_, _, _, _, _, _, _, _, _, _, _, _, hEq, _⟩
       cases hEq
   | callElidedDestructGoto _ _ _ _ _ _ hex =>
     rcases hex with ⟨p, ptrTy, _, hcargs_eq, _, _⟩
     rw [hcargs_eq] at hcargs
     exact absurd hcargs callArgsLowers_not_byValue_addrOf
-  | callDynByVal _ _ _ _ _ _ tid dt dc mid mt mc mtr da dad dsp dak davk dnsa
-      fnName rawRecvTy callee_fn recvPlace restArgs mmDest hres hex_t hfn_prog hargs_ip hdest_inst =>
-    obtain ⟨st0, st1, _, htramp, _⟩ := hex_t
-    obtain ⟨tn, htn⟩ := internDynDispatchTrampoline?_some_rawRecvTy pc.bundle _ _ _ _ _ _ _ _ _ _ _ _ _ _ _
-      fnName rawRecvTy htramp
+  | callDynByVal _ _ _ _ _ _ tid dt dc mid mt mc mtr da dad dsp data dnsa
+      cacheKey fnName rawRecvTy callee_fn recvPlace restArgs mmDest hres htramp _ hfn_prog hargs_ip hdest_inst =>
+    obtain ⟨tn, htn⟩ := buildDynTrampolineSpec?_some_rawRecvTy pc.bundle
+      tid dt dc mid mt mc mtr da dad dsp data dnsa cacheKey rawRecvTy callee_fn htramp
     subst htn
     have hcargs_ip : ∃ polyRecv polyRest, cargs = .InPlace polyRecv :: polyRest := by
       cases hargs_ip with
@@ -2651,11 +2649,11 @@ theorem last_call_dyn_byval_uninit {ctx : AstFunCtx T GF pc sem} {ci : AstCaller
     (hdyn : ∀ callee rc,
       FnPtrLowers ctx.krate ctx.ptrSize pc.bundle fp callee →
       resolveCalleeFull? T pc.bundle ctx.κ.monoEnv callee = .ok rc →
-      ∃ tid dt dc mid mt mc mtr da dad dsp dak davk dnsa,
-        rc = .dynDispatch tid dt dc mid mt mc mtr da dad dsp dak davk dnsa ∧
-        ∀ st0 fnName st1,
-          internDynDispatchTrampoline? T pc.bundle tid dt dc mid mt mc mtr da dad dsp dak davk dnsa st0 ≠
-            .ok (fnName, none, st1))
+      ∃ tid dt dc mid mt mc mtr da dad dsp data dnsa,
+        rc = .dynDispatch tid dt dc mid mt mc mtr da dad dsp data dnsa ∧
+        ∀ cacheKey trampFn,
+          buildDynTrampolineSpec? T pc.bundle tid dt dc mid mt mc mtr da dad dsp data dnsa ≠
+            .ok (cacheKey, none, trampFn))
     (hfn_dom : ∀ fnName,
       (∃ f, pc.env.prog.functions.get fnName = some f) →
       ∃ fnPtr, FnPtrDomValid pc.env fnName fnPtr)
@@ -2812,11 +2810,11 @@ theorem last_call_dyn_byval_live {ctx : AstFunCtx T GF pc sem} {ci : AstCallerIn
     (hdyn : ∀ callee rc,
       FnPtrLowers ctx.krate ctx.ptrSize pc.bundle fp callee →
       resolveCalleeFull? T pc.bundle ctx.κ.monoEnv callee = .ok rc →
-      ∃ tid dt dc mid mt mc mtr da dad dsp dak davk dnsa,
-        rc = .dynDispatch tid dt dc mid mt mc mtr da dad dsp dak davk dnsa ∧
-        ∀ st0 fnName st1,
-          internDynDispatchTrampoline? T pc.bundle tid dt dc mid mt mc mtr da dad dsp dak davk dnsa st0 ≠
-            .ok (fnName, none, st1))
+      ∃ tid dt dc mid mt mc mtr da dad dsp data dnsa,
+        rc = .dynDispatch tid dt dc mid mt mc mtr da dad dsp data dnsa ∧
+        ∀ cacheKey trampFn,
+          buildDynTrampolineSpec? T pc.bundle tid dt dc mid mt mc mtr da dad dsp data dnsa ≠
+            .ok (cacheKey, none, trampFn))
     (hfn_dom : ∀ fnName,
       (∃ f, pc.env.prog.functions.get fnName = some f) →
       ∃ fnPtr, FnPtrDomValid pc.env fnName fnPtr)
@@ -3321,7 +3319,7 @@ theorem last_call_noop_destruct {ctx : AstFunCtx T GF pc sem} {ci : AstCallerInf
     | call _ _ _ _ _ _ _ _ _ hci _ _ =>
       cases hci with
       | mono _ _ _ hres _ _ => exact absurd (hnoop callee _ hfp hres) False.elim
-      | dynDispatch _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ hres _ _ =>
+      | dynDispatch _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ hres _ _ _ =>
         exact absurd (hnoop callee _ hfp hres) False.elim
       | builtinCopyClone _ _ _ _ hres _ _ _ =>
         exact absurd (hnoop callee _ hfp hres) False.elim
@@ -3329,7 +3327,7 @@ theorem last_call_noop_destruct {ctx : AstFunCtx T GF pc sem} {ci : AstCallerInf
         exact absurd (hnoop callee _ hfp hres) False.elim
       | staticInitAddr _ _ _ hres _ _ _ =>
         exact absurd (hnoop callee _ hfp hres) False.elim
-    | callDynByVal _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ hres _ _ _ _ =>
+    | callDynByVal _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ hres _ _ _ _ _ =>
       exact absurd (hnoop callee _ hfp hres) False.elim
   have hth_eq := pos.hth_eq
   conv => rhs; rw [hth_eq]

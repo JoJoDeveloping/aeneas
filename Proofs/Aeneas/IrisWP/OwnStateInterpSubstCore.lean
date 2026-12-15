@@ -13,7 +13,13 @@ namespace Aeneas.IrisWP
 
 open _root_.Iris _root_.Iris.Std _root_.Iris.Algebra _root_.Iris.BI _root_.Iris.ProofMode
 open _root_.IrisITree
-open _root_.Specr _root_.MiniRust _root_.MiniRust.Poly _root_.MiniRust.Iris _root_.MiniRust.LLBC
+open _root_.Specr _root_.MiniRust _root_.MiniRust.Poly _root_.MiniRust.Iris
+open _root_.MiniRust.LLBC (TypeDeclId FunDeclId GlobalDeclId TraitDeclId TraitImplId VariantId
+  FieldId LocalId BbId TypeVarId ConstVarId TraitClauseId AssocTypeId AssocConstId MethodId IntTy
+  UIntTy IntegerTy IntegerValue ScalarTy TargetInfo RefKind BuiltinTy DbVar OverflowMode BinOp
+  BorrowKind BuiltinFunId NullOp DropKind ItemMeta MarkerTraits GlobalReloc RawDiscriminator
+  RawReprOptions RuntimeChecks TypePattern FnPtr)
+open _root_.MiniRust.LLBC.Reg (Crate FunDecl)
 open _root_.LLBC _root_.LLBC.Poly _root_.LLBC.IrisExt _root_.LLBC.Showcases
 open _root_.Aeneas.HiRel _root_.Aeneas.Stdlib _root_.Aeneas.Sym _root_.Aeneas.ITree
 
@@ -103,6 +109,38 @@ theorem osib_containsBorrowShrLeaf_substLoan (ℓ_new ℓ_old ℓ₀ : LLBC.Loan
   | variant hf _ ih => simp only [SymVal.substLoan, osib_map_attach_substLoan]; exact .variant (List.mem_map_of_mem hf) ih
   | array hf _ ih => simp only [SymVal.substLoan, osib_map_attach_substLoan]; exact .array (List.mem_map_of_mem hf) ih
   | slice hf _ ih => simp only [SymVal.substLoan, osib_map_attach_substLoan]; exact .slice (List.mem_map_of_mem hf) ih
+
+theorem osib_substLoan_containsBorrowShrTy (ℓ_new ℓ_old ℓ' : LLBC.Loan) (ty_b : SymTy) :
+    ∀ v : SymVal, symValContainsBorrowShrTy ℓ' ty_b (v.substLoan ℓ_new ℓ_old) →
+      ∃ ℓ₀, symValContainsBorrowShrTy ℓ₀ ty_b v ∧ ℓ' = (if ℓ₀ == ℓ_old then ℓ_new else ℓ₀) := by
+  intro v; induction v using SymVal.ind with
+  | borrowShr ℓ₀ _ => intro h; simp only [SymVal.substLoan] at h; cases h; exact ⟨ℓ₀, .borrowShr, rfl⟩
+  | box _ ih => intro h; simp only [SymVal.substLoan] at h; cases h; obtain ⟨ℓ₀, h0, he⟩ := ih ‹_›; exact ⟨ℓ₀, .box h0, he⟩
+  | borrowMut _ _ ih => intro h; simp only [SymVal.substLoan] at h; cases h; obtain ⟨ℓ₀, h0, he⟩ := ih ‹_›; exact ⟨ℓ₀, .borrowMut h0, he⟩
+  | loanShr _ _ ih => intro h; simp only [SymVal.substLoan] at h; cases h; obtain ⟨ℓ₀, h0, he⟩ := ih ‹_›; exact ⟨ℓ₀, .loanShr h0, he⟩
+  | tuple _ ih => intro h; simp only [SymVal.substLoan, osib_map_attach_substLoan] at h; cases h with | tuple hf hc => rcases List.mem_map.mp hf with ⟨g, hg, rfl⟩; obtain ⟨ℓ₀, h0, he⟩ := ih g hg hc; exact ⟨ℓ₀, .tuple hg h0, he⟩
+  | variant _ _ _ _ ih => intro h; simp only [SymVal.substLoan, osib_map_attach_substLoan] at h; cases h with | variant hf hc => rcases List.mem_map.mp hf with ⟨g, hg, rfl⟩; obtain ⟨ℓ₀, h0, he⟩ := ih g hg hc; exact ⟨ℓ₀, .variant hg h0, he⟩
+  | array _ _ ih => intro h; simp only [SymVal.substLoan, osib_map_attach_substLoan] at h; cases h with | array hf hc => rcases List.mem_map.mp hf with ⟨g, hg, rfl⟩; obtain ⟨ℓ₀, h0, he⟩ := ih g hg hc; exact ⟨ℓ₀, .array hg h0, he⟩
+  | slice _ _ ih => intro h; simp only [SymVal.substLoan, osib_map_attach_substLoan] at h; cases h with | slice hf hc => rcases List.mem_map.mp hf with ⟨g, hg, rfl⟩; obtain ⟨ℓ₀, h0, he⟩ := ih g hg hc; exact ⟨ℓ₀, .slice hg h0, he⟩
+  | bool _ | int _ _ | char _ | fnDef _ | boxDerefPtr _ _ | bot _
+  | loanMut _ _ | borrowRes _ _ | borrowFake _ | sym _ _ | symB _ _ | ignored _ =>
+    intro h; simp only [SymVal.substLoan] at h; cases h
+
+theorem osib_substLoan_containsBorrowResTy (ℓ_new ℓ_old ℓ' : LLBC.Loan) (ty_b : SymTy) :
+    ∀ v : SymVal, symValContainsBorrowResTy ℓ' ty_b (v.substLoan ℓ_new ℓ_old) →
+      ∃ ℓ₀, symValContainsBorrowResTy ℓ₀ ty_b v ∧ ℓ' = (if ℓ₀ == ℓ_old then ℓ_new else ℓ₀) := by
+  intro v; induction v using SymVal.ind with
+  | borrowRes ℓ₀ _ => intro h; simp only [SymVal.substLoan] at h; cases h; exact ⟨ℓ₀, .borrowRes, rfl⟩
+  | box _ ih => intro h; simp only [SymVal.substLoan] at h; cases h; obtain ⟨ℓ₀, h0, he⟩ := ih ‹_›; exact ⟨ℓ₀, .box h0, he⟩
+  | borrowMut _ _ ih => intro h; simp only [SymVal.substLoan] at h; cases h; obtain ⟨ℓ₀, h0, he⟩ := ih ‹_›; exact ⟨ℓ₀, .borrowMut h0, he⟩
+  | loanShr _ _ ih => intro h; simp only [SymVal.substLoan] at h; cases h; obtain ⟨ℓ₀, h0, he⟩ := ih ‹_›; exact ⟨ℓ₀, .loanShr h0, he⟩
+  | tuple _ ih => intro h; simp only [SymVal.substLoan, osib_map_attach_substLoan] at h; cases h with | tuple hf hc => rcases List.mem_map.mp hf with ⟨g, hg, rfl⟩; obtain ⟨ℓ₀, h0, he⟩ := ih g hg hc; exact ⟨ℓ₀, .tuple hg h0, he⟩
+  | variant _ _ _ _ ih => intro h; simp only [SymVal.substLoan, osib_map_attach_substLoan] at h; cases h with | variant hf hc => rcases List.mem_map.mp hf with ⟨g, hg, rfl⟩; obtain ⟨ℓ₀, h0, he⟩ := ih g hg hc; exact ⟨ℓ₀, .variant hg h0, he⟩
+  | array _ _ ih => intro h; simp only [SymVal.substLoan, osib_map_attach_substLoan] at h; cases h with | array hf hc => rcases List.mem_map.mp hf with ⟨g, hg, rfl⟩; obtain ⟨ℓ₀, h0, he⟩ := ih g hg hc; exact ⟨ℓ₀, .array hg h0, he⟩
+  | slice _ _ ih => intro h; simp only [SymVal.substLoan, osib_map_attach_substLoan] at h; cases h with | slice hf hc => rcases List.mem_map.mp hf with ⟨g, hg, rfl⟩; obtain ⟨ℓ₀, h0, he⟩ := ih g hg hc; exact ⟨ℓ₀, .slice hg h0, he⟩
+  | bool _ | int _ _ | char _ | fnDef _ | boxDerefPtr _ _ | bot _
+  | loanMut _ _ | borrowShr _ _ | borrowFake _ | sym _ _ | symB _ _ | ignored _ =>
+    intro h; simp only [SymVal.substLoan] at h; cases h
 
 private theorem osib_containsLoan_plug {C : SymValCtx} {v : SymVal} {ℓ : LLBC.Loan}
     (hc : v.containsLoan ℓ = true) : (C.plug v).containsLoan ℓ = true := by
@@ -1251,10 +1289,10 @@ mutual
       have hne : ℓ ≠ ℓ_old := fun heq => by subst heq; rw [hno_old_stat] at hst_get; cases hst_get
       simp only [SymVal.substLoan, beq_false_of_ne hne, Bool.false_eq_true, ↓reduceIte]
       exact .borrowShrStatic hsglob hloan heqTy heq
-    | _, _, _, .borrowShrDynStatic (ℓ := ℓ) hst_get hnotGlob hget heqTy heq, _ => by
-      have hne : ℓ ≠ ℓ_old := fun heq => by subst heq; rw [hno_old_stat] at hst_get; cases hst_get
+    | _, _, _, .borrowShrDynStatic (ℓ := ℓ) hst hnotGlob hget heqTy heq, _ => by
+      have hne : ℓ ≠ ℓ_old := fun heq0 => by subst heq0; rw [hno_old_stat] at hst; cases hst
       simp only [SymVal.substLoan, beq_false_of_ne hne, Bool.false_eq_true, ↓reduceIte]
-      exact .borrowShrDynStatic (by simpa [SymState.getStaticLoan?, SymState.substLoan] using hst_get) hnotGlob hget heqTy heq
+      exact .borrowShrDynStatic (by simpa [SymState.substLoan_getStaticLoan?] using hst) hnotGlob hget heqTy heq
     | _, _, _, .loanShr hsnap, hfr => by
       have h1 := hfr.1; have h2 := hfr.2
       simp only [SymVal.containsLoanShr, Bool.or_eq_false_iff] at h1
@@ -1357,32 +1395,647 @@ mutual
           fun g hg => hfr g (.tail _ hg))
 end
 
-/-- `SymEnvCoherence` preservation across `Ω.substLoan ℓ_new ℓ_old`, `Γ_symB.substLoan ℓ_new ℓ_old`,
-    and virtual-alias `L'`. -/
-theorem SymEnvCoherence_substLoan {krate : Crate} {fd : FunDecl}
+theorem osib_findLoanShr?_substLoan_withGhost {Ω : SymState}
+    (ext : Std.ExtTreeMap LLBC.Loan SymTy compare) {ℓ_new ℓ_old ℓ : LLBC.Loan}
+    {t : SymReadTarget} {snap : SymVal}
+    (huniq : Ω.UniqueLoanDefs) (hfresh : Ω.LoanFresh ℓ_new) (hne : ℓ ≠ ℓ_new)
+    (hfind : findLoanShr? (Ω.withGhostStaticLoans ext) ℓ = some t) (ht : t.isHoleTarget = true)
+    (hread : t.read? (Ω.withGhostStaticLoans ext) = some (.loanShr ℓ snap)) :
+    let ℓ' := if ℓ == ℓ_old then ℓ_new else ℓ
+    ∃ t' : SymReadTarget,
+      findLoanShr? ((Ω.withGhostStaticLoans ext).substLoan ℓ_new ℓ_old) ℓ' = some t' ∧
+      t'.isHoleTarget = true ∧
+      t'.read? ((Ω.withGhostStaticLoans ext).substLoan ℓ_new ℓ_old) =
+        some (.loanShr ℓ' (snap.substLoan ℓ_new ℓ_old)) := by
+  have hfind₀ := (SymState.withGhostStaticLoans_findLoanShr?_isHoleTarget_iff Ω ext ℓ ht).mp hfind
+  have hread₀ : t.read? Ω = some (.loanShr ℓ snap) :=
+    (SymState.withGhostStaticLoans_readTarget_read? Ω ext ht).symm.trans hread
+  obtain ⟨t', hfind', ht', hread'⟩ := osib_findLoanShr?_substLoan huniq hfresh hne hfind₀ ht hread₀
+  rw [SymState.withGhostStaticLoans_substLoan]
+  refine ⟨t', (SymState.withGhostStaticLoans_findLoanShr?_isHoleTarget_iff (Ω.substLoan ℓ_new ℓ_old) ext _ ht').mpr hfind',
+    ht', (SymState.withGhostStaticLoans_readTarget_read? (Ω.substLoan ℓ_new ℓ_old) ext ht').trans hread'⟩
+
+/-- Rename `ℓ_old ↦ ℓ_new` in a ghost retired-shared-loan map `ext` (`[P1-3a]`). -/
+def osibExtRenameLoan (ext : Std.ExtTreeMap LLBC.Loan SymTy compare)
+    (ℓ_new ℓ_old : LLBC.Loan) : Std.ExtTreeMap LLBC.Loan SymTy compare :=
+  match ext[ℓ_old]? with
+  | none => ext
+  | some τ => (ext.erase ℓ_old).insert ℓ_new τ
+
+theorem osibExtRenameLoan_getElem?_of_ne (ext : Std.ExtTreeMap LLBC.Loan SymTy compare)
+    {ℓ_new ℓ_old ℓ : LLBC.Loan} (hne_new : ℓ ≠ ℓ_new) (hne_old : ℓ ≠ ℓ_old) :
+    (osibExtRenameLoan ext ℓ_new ℓ_old)[ℓ]? = ext[ℓ]? := by
+  unfold osibExtRenameLoan
+  cases ext[ℓ_old]? with
+  | none => rfl
+  | some τ =>
+    simp [Std.ExtTreeMap.getElem?_insert, Std.ExtTreeMap.getElem?_erase,
+      Ne.symm hne_new, Ne.symm hne_old]
+
+theorem osibExtRenameLoan_getElem?_self_of_some (ext : Std.ExtTreeMap LLBC.Loan SymTy compare)
+    {ℓ_new ℓ_old : LLBC.Loan} {τ : SymTy} (hold : ext[ℓ_old]? = some τ) :
+    (osibExtRenameLoan ext ℓ_new ℓ_old)[ℓ_new]? = some τ := by
+  simp [osibExtRenameLoan, hold]
+
+/-- Rename `ℓ_old ↦ ℓ_new` in `Γ.stat` (`Γ.sym` unchanged, `[P1-3a]`). -/
+def _root_.Aeneas.Sym.SymValEnv.renameStatLoan {Eff : _root_.ITree.Effect.{0}}
+    {krate : Crate} {fd : FunDecl} {ctx : PolyTyCtx Eff krate fd}
+    (Γ : SymValEnv ctx) (ℓ_new ℓ_old : LLBC.Loan) : SymValEnv ctx :=
+  { Γ with
+    stat := fun ℓ =>
+      if ℓ == ℓ_new then Γ.stat ℓ_old
+      else if ℓ == ℓ_old then (fun _ => none)
+      else Γ.stat ℓ }
+
+@[simp] theorem SymValEnv.renameStatLoan_sym {krate : Crate} {fd : FunDecl}
+    {ctx : PolyTyCtx Eff krate fd} (Γ : SymValEnv ctx) (ℓ_new ℓ_old : LLBC.Loan) :
+    (Γ.renameStatLoan ℓ_new ℓ_old).sym = Γ.sym := rfl
+
+theorem SymValEnv.StatTypeUniq.renameStatLoan {krate : Crate} {fd : FunDecl}
+    {ctx : PolyTyCtx Eff krate fd} {Γ : SymValEnv ctx}
+    (h : Γ.StatTypeUniq) (ℓ_new ℓ_old : LLBC.Loan) :
+    (Γ.renameStatLoan ℓ_new ℓ_old).StatTypeUniq := by
+  intro ℓ τ₁ τ₂ h₁ h₂
+  dsimp only [SymValEnv.renameStatLoan] at h₁ h₂
+  by_cases hn : ℓ == ℓ_new
+  · simp only [hn, ↓reduceIte] at h₁ h₂; exact h ℓ_old τ₁ τ₂ h₁ h₂
+  · simp only [hn, Bool.false_eq_true, ↓reduceIte] at h₁ h₂
+    by_cases ho : ℓ == ℓ_old
+    · simp only [ho, ↓reduceIte] at h₁; exact absurd rfl h₁
+    · simp only [ho, Bool.false_eq_true, ↓reduceIte] at h₁ h₂; exact h ℓ τ₁ τ₂ h₁ h₂
+
+mutual
+  theorem EvalSymVal_substLoan_withGhost_gen {krate : Crate} {opaqueAdts : List TypeDeclId}
+      {fd : FunDecl} {ctx : PolyTyCtx Eff krate fd}
+      {sglob : StaticGlobalSig Eff krate fd ctx} {Ω : SymState}
+      (ext ext' : Std.ExtTreeMap LLBC.Loan SymTy compare) {Γ Γ' : SymValEnv ctx}
+      (ℓ_new ℓ_old : LLBC.Loan) (huniq : Ω.UniqueLoanDefs) (hfresh : Ω.LoanFresh ℓ_new)
+      (hstat : StaticGlobalSigValid Ω sglob) (hno_old_stat : Ω.getStaticLoan? ℓ_old = none)
+      (hsym : Γ'.sym = Γ.sym)
+      (hdyn : ∀ ℓ ty_s a_s, ℓ ≠ ℓ_new →
+        (Ω.withGhostStaticLoans ext).getStaticLoan? ℓ = some ty_s →
+        (∀ gid entry, sglob gid = some entry → entry.loanId ≠ ℓ) →
+        Γ.stat ℓ ty_s = some a_s →
+        let ℓ' := if ℓ == ℓ_old then ℓ_new else ℓ
+        ((Ω.substLoan ℓ_new ℓ_old).withGhostStaticLoans ext').getStaticLoan? ℓ' = some ty_s ∧
+        (∀ gid entry, sglob gid = some entry → entry.loanId ≠ ℓ') ∧
+        Γ'.stat ℓ' ty_s = some a_s) :
+      ∀ {v : SymVal} {τ : SymTy} {a : ctx.carrier τ},
+        EvalSymVal krate opaqueAdts ctx sglob (Ω.withGhostStaticLoans ext) Γ v τ a →
+        v.containsLoanShr ℓ_new = false ∧ v.containsBorrowShrRes ℓ_new = false →
+        EvalSymVal krate opaqueAdts ctx sglob ((Ω.substLoan ℓ_new ℓ_old).withGhostStaticLoans ext') Γ'
+          (v.substLoan ℓ_new ℓ_old) τ a
+    | _, _, _, .bool b, _ => by simp only [SymVal.substLoan]; exact .bool b
+    | _, _, _, .uint uty n u hu, _ => by simp only [SymVal.substLoan]; exact .uint uty n u hu
+    | _, _, _, .sint ity n i hi, _ => by simp only [SymVal.substLoan]; exact .sint ity n i hi
+    | _, _, _, .char c, _ => by simp only [SymVal.substLoan]; exact .char c
+    | _, _, _, .fnDef hfp heq, _ => by simp only [SymVal.substLoan]; exact .fnDef hfp heq
+    | _, _, _, .boxDerefPtr heqTy heq, _ => by simp only [SymVal.substLoan]; exact .boxDerefPtr heqTy heq
+    | _, _, _, .sym hget heqTy heq, _ => by
+      simp only [SymVal.substLoan]
+      exact .sym (by change Γ'.sym _ _ = _; rw [hsym]; exact hget) heqTy heq
+    | _, _, _, .symB hget heqTy heq, _ => by
+      simp only [SymVal.substLoan]
+      exact .symB (by change Γ'.sym _ _ = _; rw [hsym]; exact hget) heqTy heq
+    | _, _, _, .symSliceAsArray hget heqTy heq, _ => by
+      simp only [SymVal.substLoan]
+      exact .symSliceAsArray (by change Γ'.sym _ _ = _; rw [hsym]; exact hget) heqTy heq
+    | _, _, _, .symBSliceAsArray hget heqTy heq, _ => by
+      simp only [SymVal.substLoan]
+      exact .symBSliceAsArray (by change Γ'.sym _ _ = _; rw [hsym]; exact hget) heqTy heq
+    | _, _, _, .box hinner, hfr => by
+      simp only [SymVal.substLoan]
+      exact .box (EvalSymVal_substLoan_withGhost_gen ext ext' ℓ_new ℓ_old huniq hfresh hstat hno_old_stat hsym hdyn hinner
+        ⟨by simpa [SymVal.containsLoanShr] using hfr.1, by simpa [SymVal.containsBorrowShrRes] using hfr.2⟩)
+    | _, _, _, .borrowMut hinner, hfr => by
+      simp only [SymVal.substLoan]
+      exact .borrowMut (EvalSymVal_substLoan_withGhost_gen ext ext' ℓ_new ℓ_old huniq hfresh hstat hno_old_stat hsym hdyn hinner
+        ⟨by simpa [SymVal.containsLoanShr] using hfr.1, by simpa [SymVal.containsBorrowShrRes] using hfr.2⟩)
+    | _, _, _, .borrowShrLocal (ℓ := ℓ) (t_loan := t) (snap := snap) hfind ht hread hsnap, hfr => by
+      have hne : ℓ ≠ ℓ_new := by
+        have hb := hfr.2; simp only [SymVal.containsBorrowShrRes, beq_eq_false_iff_ne] at hb; exact hb.symm
+      have hfind₀ := (SymState.withGhostStaticLoans_findLoanShr?_isHoleTarget_iff Ω ext ℓ ht).mp hfind
+      have hread₀ : t.read? Ω = some (.loanShr ℓ snap) :=
+        (SymState.withGhostStaticLoans_readTarget_read? Ω ext ht).symm.trans hread
+      obtain ⟨t', hfind', ht', hread'⟩ := osib_findLoanShr?_substLoan huniq hfresh hne hfind₀ ht hread₀
+      have hfr_t := osib_readTarget_read?_fresh hfresh ht hread₀
+      simp only [SymVal.containsLoan, Bool.or_eq_false_iff] at hfr_t
+      simp only [SymVal.substLoan]
+      exact .borrowShrLocal
+        ((SymState.withGhostStaticLoans_findLoanShr?_isHoleTarget_iff (Ω.substLoan ℓ_new ℓ_old) ext' _ ht').mpr hfind')
+        ht'
+        ((SymState.withGhostStaticLoans_readTarget_read? (Ω.substLoan ℓ_new ℓ_old) ext' ht').trans hread')
+        (EvalSymVal_substLoan_withGhost_gen ext ext' ℓ_new ℓ_old huniq hfresh hstat hno_old_stat hsym hdyn hsnap
+          ⟨Bool.eq_false_iff.mpr (fun h => by have hc := SymVal.containsLoan_of_containsLoanShr h; rw [hfr_t.2] at hc; cases hc),
+           Bool.eq_false_iff.mpr (fun h => by have hc := SymVal.containsLoan_of_containsBorrowShrRes h; rw [hfr_t.2] at hc; cases hc)⟩)
+    | _, _, _, .borrowRes (ℓ := ℓ) (t_loan := t) (snap := snap) hfind ht hread hsnap, hfr => by
+      have hne : ℓ ≠ ℓ_new := by
+        have hb := hfr.2; simp only [SymVal.containsBorrowShrRes, beq_eq_false_iff_ne] at hb; exact hb.symm
+      have hfind₀ := (SymState.withGhostStaticLoans_findLoanShr?_isHoleTarget_iff Ω ext ℓ ht).mp hfind
+      have hread₀ : t.read? Ω = some (.loanShr ℓ snap) :=
+        (SymState.withGhostStaticLoans_readTarget_read? Ω ext ht).symm.trans hread
+      obtain ⟨t', hfind', ht', hread'⟩ := osib_findLoanShr?_substLoan huniq hfresh hne hfind₀ ht hread₀
+      have hfr_t := osib_readTarget_read?_fresh hfresh ht hread₀
+      simp only [SymVal.containsLoan, Bool.or_eq_false_iff] at hfr_t
+      simp only [SymVal.substLoan]
+      exact .borrowRes
+        ((SymState.withGhostStaticLoans_findLoanShr?_isHoleTarget_iff (Ω.substLoan ℓ_new ℓ_old) ext' _ ht').mpr hfind')
+        ht'
+        ((SymState.withGhostStaticLoans_readTarget_read? (Ω.substLoan ℓ_new ℓ_old) ext' ht').trans hread')
+        (EvalSymVal_substLoan_withGhost_gen ext ext' ℓ_new ℓ_old huniq hfresh hstat hno_old_stat hsym hdyn hsnap
+          ⟨Bool.eq_false_iff.mpr (fun h => by have hc := SymVal.containsLoan_of_containsLoanShr h; rw [hfr_t.2] at hc; cases hc),
+           Bool.eq_false_iff.mpr (fun h => by have hc := SymVal.containsLoan_of_containsBorrowShrRes h; rw [hfr_t.2] at hc; cases hc)⟩)
+    | _, _, _, .borrowShrStatic (ℓ := ℓ) hsglob hloan heqTy heq, _ => by
+      have ⟨hst_get, _⟩ := hstat _ _ hsglob
+      rw [hloan] at hst_get
+      have hne : ℓ ≠ ℓ_old := fun heq => by subst heq; rw [hno_old_stat] at hst_get; cases hst_get
+      simp only [SymVal.substLoan, beq_false_of_ne hne, Bool.false_eq_true, ↓reduceIte]
+      exact .borrowShrStatic hsglob hloan heqTy heq
+    | _, _, _, .borrowShrDynStatic (ℓ := ℓ) hst hnotGlob hget heqTy heq, hfr => by
+      have hne_new : ℓ ≠ ℓ_new := by
+        have hb := hfr.2; simp only [SymVal.containsBorrowShrRes, beq_eq_false_iff_ne] at hb; exact hb.symm
+      obtain ⟨hst', hnotGlob', hget'⟩ := hdyn ℓ _ _ hne_new hst hnotGlob hget
+      simp only [SymVal.substLoan]
+      exact .borrowShrDynStatic hst' hnotGlob' hget' heqTy heq
+    | _, _, _, .loanShr hsnap, hfr => by
+      have h1 := hfr.1; have h2 := hfr.2
+      simp only [SymVal.containsLoanShr, Bool.or_eq_false_iff] at h1
+      simp only [SymVal.containsBorrowShrRes] at h2
+      simp only [SymVal.substLoan]
+      exact .loanShr (EvalSymVal_substLoan_withGhost_gen ext ext' ℓ_new ℓ_old huniq hfresh hstat hno_old_stat hsym hdyn hsnap ⟨h1.2, h2⟩)
+    | _, _, _, .array heqTy hlen helems, hfr => by
+      have h1 := hfr.1; have h2 := hfr.2
+      rw [SymVal.containsLoanShr] at h1; rw [SymVal.containsBorrowShrRes] at h2
+      have hm1 := osib_containsLoanShr_list_false h1
+      have hm2 := osib_containsBorrowShrRes_list_false h2
+      simp only [SymVal.substLoan, osib_map_attach_substLoan]
+      exact .array heqTy (by simp [hlen])
+        (EvalSymValList_substLoan_withGhost_gen ext ext' ℓ_new ℓ_old huniq hfresh hstat hno_old_stat hsym hdyn
+          helems fun e he => ⟨hm1 e he, hm2 e he⟩)
+    | _, _, _, .slice heqTy helems, hfr => by
+      have h1 := hfr.1; have h2 := hfr.2
+      rw [SymVal.containsLoanShr] at h1; rw [SymVal.containsBorrowShrRes] at h2
+      have hm1 := osib_containsLoanShr_list_false h1
+      have hm2 := osib_containsBorrowShrRes_list_false h2
+      simp only [SymVal.substLoan, osib_map_attach_substLoan]
+      exact .slice heqTy
+        (EvalSymValList_substLoan_withGhost_gen ext ext' ℓ_new ℓ_old huniq hfresh hstat hno_old_stat hsym hdyn
+          helems fun e he => ⟨hm1 e he, hm2 e he⟩)
+    | _, _, _, .arrayAsSlice heqTy helems, hfr => by
+      have h1 := hfr.1; have h2 := hfr.2
+      rw [SymVal.containsLoanShr] at h1; rw [SymVal.containsBorrowShrRes] at h2
+      have hm1 := osib_containsLoanShr_list_false h1
+      have hm2 := osib_containsBorrowShrRes_list_false h2
+      simp only [SymVal.substLoan, osib_map_attach_substLoan]
+      exact .arrayAsSlice heqTy
+        (EvalSymValList_substLoan_withGhost_gen ext ext' ℓ_new ℓ_old huniq hfresh hstat hno_old_stat hsym hdyn
+          helems fun e he => ⟨hm1 e he, hm2 e he⟩)
+    | _, _, _, .sliceAsArray heqTy hlen helems, hfr => by
+      have h1 := hfr.1; have h2 := hfr.2
+      rw [SymVal.containsLoanShr] at h1; rw [SymVal.containsBorrowShrRes] at h2
+      have hm1 := osib_containsLoanShr_list_false h1
+      have hm2 := osib_containsBorrowShrRes_list_false h2
+      simp only [SymVal.substLoan, osib_map_attach_substLoan]
+      exact .sliceAsArray heqTy (by simp [hlen])
+        (EvalSymValList_substLoan_withGhost_gen ext ext' ℓ_new ℓ_old huniq hfresh hstat hno_old_stat hsym hdyn
+          helems fun e he => ⟨hm1 e he, hm2 e he⟩)
+    | _, _, _, .tuple htup heq ha, hfr => by
+      have h1 := hfr.1; have h2 := hfr.2
+      rw [SymVal.containsLoanShr] at h1; rw [SymVal.containsBorrowShrRes] at h2
+      have hm1 := osib_containsLoanShr_list_false h1
+      have hm2 := osib_containsBorrowShrRes_list_false h2
+      simp only [SymVal.substLoan, osib_map_attach_substLoan]
+      exact .tuple (EvalSymValTuple_substLoan_withGhost_gen ext ext' ℓ_new ℓ_old huniq hfresh hstat hno_old_stat hsym hdyn
+        htup fun v hv => ⟨hm1 v hv, hm2 v hv⟩) heq ha
+    | _, _, _, .pattern hbase heq, hfr =>
+      .pattern (EvalSymVal_substLoan_withGhost_gen ext ext' ℓ_new ℓ_old huniq hfresh hstat hno_old_stat hsym hdyn hbase hfr) heq
+    | _, _, _, .structAdt hfields htup hpack, hfr => by
+      have h1 := hfr.1; have h2 := hfr.2
+      rw [SymVal.containsLoanShr] at h1; rw [SymVal.containsBorrowShrRes] at h2
+      have hm1 := osib_containsLoanShr_list_false h1
+      have hm2 := osib_containsBorrowShrRes_list_false h2
+      simp only [SymVal.substLoan, osib_map_attach_substLoan]
+      exact .structAdt hfields
+        (EvalSymValTuple_substLoan_withGhost_gen ext ext' ℓ_new ℓ_old huniq hfresh hstat hno_old_stat hsym hdyn
+          htup fun v hv => ⟨hm1 v hv, hm2 v hv⟩) hpack
+    | _, _, _, .enumAdt hfields htup hpack, hfr => by
+      have h1 := hfr.1; have h2 := hfr.2
+      rw [SymVal.containsLoanShr] at h1; rw [SymVal.containsBorrowShrRes] at h2
+      have hm1 := osib_containsLoanShr_list_false h1
+      have hm2 := osib_containsBorrowShrRes_list_false h2
+      simp only [SymVal.substLoan, osib_map_attach_substLoan]
+      exact .enumAdt hfields
+        (EvalSymValTuple_substLoan_withGhost_gen ext ext' ℓ_new ℓ_old huniq hfresh hstat hno_old_stat hsym hdyn
+          htup fun v hv => ⟨hm1 v hv, hm2 v hv⟩) hpack
+
+  theorem EvalSymValList_substLoan_withGhost_gen {krate : Crate} {opaqueAdts : List TypeDeclId}
+      {fd : FunDecl} {ctx : PolyTyCtx Eff krate fd}
+      {sglob : StaticGlobalSig Eff krate fd ctx} {Ω : SymState}
+      (ext ext' : Std.ExtTreeMap LLBC.Loan SymTy compare) {Γ Γ' : SymValEnv ctx}
+      (ℓ_new ℓ_old : LLBC.Loan) (huniq : Ω.UniqueLoanDefs) (hfresh : Ω.LoanFresh ℓ_new)
+      (hstat : StaticGlobalSigValid Ω sglob) (hno_old_stat : Ω.getStaticLoan? ℓ_old = none)
+      (hsym : Γ'.sym = Γ.sym)
+      (hdyn : ∀ ℓ ty_s a_s, ℓ ≠ ℓ_new →
+        (Ω.withGhostStaticLoans ext).getStaticLoan? ℓ = some ty_s →
+        (∀ gid entry, sglob gid = some entry → entry.loanId ≠ ℓ) →
+        Γ.stat ℓ ty_s = some a_s →
+        let ℓ' := if ℓ == ℓ_old then ℓ_new else ℓ
+        ((Ω.substLoan ℓ_new ℓ_old).withGhostStaticLoans ext').getStaticLoan? ℓ' = some ty_s ∧
+        (∀ gid entry, sglob gid = some entry → entry.loanId ≠ ℓ') ∧
+        Γ'.stat ℓ' ty_s = some a_s) :
+      ∀ {es : List SymVal} {elemTy : SymTy} {as' : List (ctx.carrier elemTy)},
+        EvalSymValList krate opaqueAdts ctx sglob (Ω.withGhostStaticLoans ext) Γ es elemTy as' →
+        (∀ e ∈ es, e.containsLoanShr ℓ_new = false ∧ e.containsBorrowShrRes ℓ_new = false) →
+        EvalSymValList krate opaqueAdts ctx sglob ((Ω.substLoan ℓ_new ℓ_old).withGhostStaticLoans ext') Γ'
+          (es.map (SymVal.substLoan ℓ_new ℓ_old)) elemTy as'
+    | _, _, _, .nil elemTy, _ => .nil elemTy
+    | _, _, _, .cons hhd htl, hfr =>
+      .cons (EvalSymVal_substLoan_withGhost_gen ext ext' ℓ_new ℓ_old huniq hfresh hstat hno_old_stat hsym hdyn hhd (hfr _ (.head _)))
+        (EvalSymValList_substLoan_withGhost_gen ext ext' ℓ_new ℓ_old huniq hfresh hstat hno_old_stat hsym hdyn htl
+          fun g hg => hfr g (.tail _ hg))
+
+  theorem EvalSymValTuple_substLoan_withGhost_gen {krate : Crate} {opaqueAdts : List TypeDeclId}
+      {fd : FunDecl} {ctx : PolyTyCtx Eff krate fd}
+      {sglob : StaticGlobalSig Eff krate fd ctx} {Ω : SymState}
+      (ext ext' : Std.ExtTreeMap LLBC.Loan SymTy compare) {Γ Γ' : SymValEnv ctx}
+      (ℓ_new ℓ_old : LLBC.Loan) (huniq : Ω.UniqueLoanDefs) (hfresh : Ω.LoanFresh ℓ_new)
+      (hstat : StaticGlobalSigValid Ω sglob) (hno_old_stat : Ω.getStaticLoan? ℓ_old = none)
+      (hsym : Γ'.sym = Γ.sym)
+      (hdyn : ∀ ℓ ty_s a_s, ℓ ≠ ℓ_new →
+        (Ω.withGhostStaticLoans ext).getStaticLoan? ℓ = some ty_s →
+        (∀ gid entry, sglob gid = some entry → entry.loanId ≠ ℓ) →
+        Γ.stat ℓ ty_s = some a_s →
+        let ℓ' := if ℓ == ℓ_old then ℓ_new else ℓ
+        ((Ω.substLoan ℓ_new ℓ_old).withGhostStaticLoans ext').getStaticLoan? ℓ' = some ty_s ∧
+        (∀ gid entry, sglob gid = some entry → entry.loanId ≠ ℓ') ∧
+        Γ'.stat ℓ' ty_s = some a_s) :
+      ∀ {vs : List SymVal} {τs : List SymTy} {tup : rightProdType (τs.map ctx.carrier)},
+        EvalSymValTuple krate opaqueAdts ctx sglob (Ω.withGhostStaticLoans ext) Γ vs τs tup →
+        (∀ v ∈ vs, v.containsLoanShr ℓ_new = false ∧ v.containsBorrowShrRes ℓ_new = false) →
+        EvalSymValTuple krate opaqueAdts ctx sglob ((Ω.substLoan ℓ_new ℓ_old).withGhostStaticLoans ext') Γ'
+          (vs.map (SymVal.substLoan ℓ_new ℓ_old)) τs tup
+    | _, _, _, .nil, _ => .nil
+    | _, _, _, .single ha, hfr =>
+      .single (EvalSymVal_substLoan_withGhost_gen ext ext' ℓ_new ℓ_old huniq hfresh hstat hno_old_stat hsym hdyn ha (hfr _ (.head _)))
+    | _, _, _, .cons hhd htl, hfr =>
+      .cons (EvalSymVal_substLoan_withGhost_gen ext ext' ℓ_new ℓ_old huniq hfresh hstat hno_old_stat hsym hdyn hhd (hfr _ (.head _)))
+        (EvalSymValTuple_substLoan_withGhost_gen ext ext' ℓ_new ℓ_old huniq hfresh hstat hno_old_stat hsym hdyn htl
+          fun g hg => hfr g (.tail _ hg))
+end
+
+theorem EvalSymVal_substLoan_withGhost {krate : Crate} {opaqueAdts : List TypeDeclId}
+    {fd : FunDecl} {ctx : PolyTyCtx Eff krate fd}
+    {sglob : StaticGlobalSig Eff krate fd ctx} {Ω : SymState}
+    (ext : Std.ExtTreeMap LLBC.Loan SymTy compare) {Γ : SymValEnv ctx}
+    (ℓ_new ℓ_old : LLBC.Loan) (huniq : Ω.UniqueLoanDefs) (hfresh : Ω.LoanFresh ℓ_new)
+    (hstat : StaticGlobalSigValid Ω sglob) (hno_old_stat : Ω.getStaticLoan? ℓ_old = none)
+    (_hext_new : ext[ℓ_new]? = none) (hext_old : ext[ℓ_old]? = none)
+    {v : SymVal} {τ : SymTy} {a : ctx.carrier τ}
+    (hev : EvalSymVal krate opaqueAdts ctx sglob (Ω.withGhostStaticLoans ext) Γ v τ a)
+    (hfr : v.containsLoanShr ℓ_new = false ∧ v.containsBorrowShrRes ℓ_new = false) :
+    EvalSymVal krate opaqueAdts ctx sglob ((Ω.withGhostStaticLoans ext).substLoan ℓ_new ℓ_old) Γ
+      (v.substLoan ℓ_new ℓ_old) τ a := by
+  refine EvalSymVal_substLoan_withGhost_gen ext ext ℓ_new ℓ_old huniq hfresh hstat hno_old_stat rfl ?_ hev hfr
+  intro ℓ ty_s a_s _ hst hnotGlob hget
+  have hno_g := SymState.withGhostStaticLoans_getStaticLoan?_none Ω ext hno_old_stat hext_old
+  have hne : ℓ ≠ ℓ_old := fun heq => by subst heq; rw [hno_g] at hst; cases hst
+  simp only [beq_false_of_ne hne, Bool.false_eq_true, ↓reduceIte]
+  exact ⟨by simpa [← SymState.withGhostStaticLoans_substLoan, SymState.substLoan_getStaticLoan?] using hst, hnotGlob, hget⟩
+
+theorem EvalSymVal_substLoan_withGhost_renameExt {krate : Crate} {opaqueAdts : List TypeDeclId}
+    {fd : FunDecl} {ctx : PolyTyCtx Eff krate fd}
+    {sglob : StaticGlobalSig Eff krate fd ctx} {Ω : SymState}
+    (ext : Std.ExtTreeMap LLBC.Loan SymTy compare) {Γ : SymValEnv ctx}
+    (ℓ_new ℓ_old : LLBC.Loan) (huniq : Ω.UniqueLoanDefs) (hfresh : Ω.LoanFresh ℓ_new)
+    (hstat : StaticGlobalSigValid Ω sglob) (hno_old_stat : Ω.getStaticLoan? ℓ_old = none)
+    {v : SymVal} {τ : SymTy} {a : ctx.carrier τ}
+    (hev : EvalSymVal krate opaqueAdts ctx sglob (Ω.withGhostStaticLoans ext) Γ v τ a)
+    (hfr : v.containsLoanShr ℓ_new = false ∧ v.containsBorrowShrRes ℓ_new = false) :
+    EvalSymVal krate opaqueAdts ctx sglob
+      ((Ω.substLoan ℓ_new ℓ_old).withGhostStaticLoans (osibExtRenameLoan ext ℓ_new ℓ_old))
+      (Γ.renameStatLoan ℓ_new ℓ_old)
+      (v.substLoan ℓ_new ℓ_old) τ a := by
+  refine EvalSymVal_substLoan_withGhost_gen ext (osibExtRenameLoan ext ℓ_new ℓ_old)
+    (Γ := Γ) (Γ' := Γ.renameStatLoan ℓ_new ℓ_old)
+    ℓ_new ℓ_old huniq hfresh hstat hno_old_stat rfl ?_ hev hfr
+  intro ℓ ty_s a_s hne_new hst hnotGlob hget
+  have hno_new_stat : Ω.getStaticLoan? ℓ_new = none := hfresh.getStaticLoan?_eq_none
+  by_cases ho : ℓ = ℓ_old
+  · subst ho
+    simp only [beq_self_eq_true, ↓reduceIte]
+    have hext_old : ext[ℓ]? = some ty_s := by
+      cases hx : ext[ℓ]? with
+      | none =>
+        have hn := SymState.withGhostStaticLoans_getStaticLoan?_none Ω ext hno_old_stat hx
+        rw [hn] at hst; cases hst
+      | some τ₀ =>
+        have hs := SymState.withGhostStaticLoans_getStaticLoan?_of_mem Ω ext hno_old_stat hx
+        rw [hs] at hst; exact hst
+    refine ⟨SymState.withGhostStaticLoans_getStaticLoan?_of_mem (Ω.substLoan ℓ_new ℓ) _
+      (by simpa [SymState.substLoan_getStaticLoan?] using hno_new_stat)
+      (osibExtRenameLoan_getElem?_self_of_some ext hext_old), ?_, ?_⟩
+    · intro gid entry hsg heq
+      have hst_g := (hstat gid entry hsg).1
+      rw [heq, hno_new_stat] at hst_g; cases hst_g
+    · dsimp only [SymValEnv.renameStatLoan]; simp [hget]
+  · simp only [beq_false_of_ne ho, Bool.false_eq_true, ↓reduceIte]
+    refine ⟨?_, hnotGlob, ?_⟩
+    · cases hΩ : Ω.getStaticLoan? ℓ with
+      | some τ₀ =>
+        have hs := SymState.withGhostStaticLoans_getStaticLoan?_preserved Ω ext hΩ
+        rw [hs] at hst; injection hst with hEq; subst hEq
+        exact SymState.withGhostStaticLoans_getStaticLoan?_preserved (Ω.substLoan ℓ_new ℓ_old) _
+          (by simpa [SymState.substLoan_getStaticLoan?] using hΩ)
+      | none =>
+        have hext_ℓ : ext[ℓ]? = some ty_s := by
+          cases hx : ext[ℓ]? with
+          | none =>
+            have hn := SymState.withGhostStaticLoans_getStaticLoan?_none Ω ext hΩ hx
+            rw [hn] at hst; cases hst
+          | some τ₀ =>
+            have hs := SymState.withGhostStaticLoans_getStaticLoan?_of_mem Ω ext hΩ hx
+            rw [hs] at hst; exact hst
+        exact SymState.withGhostStaticLoans_getStaticLoan?_of_mem (Ω.substLoan ℓ_new ℓ_old) _
+          (by simpa [SymState.substLoan_getStaticLoan?] using hΩ)
+          (by rw [osibExtRenameLoan_getElem?_of_ne ext hne_new ho, hext_ℓ])
+    · dsimp only [SymValEnv.renameStatLoan]; simp [beq_false_of_ne hne_new, beq_false_of_ne ho, hget]
+
+private theorem osib_inner_substLoan_containsSymTy_rev (ℓ_new ℓ_old : LLBC.Loan) (σ : SymId) (τ₀ : SymTy) :
+    ∀ s : SymBInnerSnap, SymBInnerContainsSymTy σ τ₀ (s.substLoan ℓ_new ℓ_old) →
+      SymBInnerContainsSymTy σ τ₀ s
+  | .none, h => by simp [SymBInnerSnap.substLoan_none, SymBInnerContainsSymTy] at h
+  | .shr v_in F_in sub _ _ _, h => by
+    rw [SymBInnerSnap.substLoan.eq_def, SymBInnerContainsSymTy] at h
+    rw [SymBInnerContainsSymTy]
+    rcases h with hv | hs
+    · exact Or.inl ((osib_substLoan_containsSymTy_iff ℓ_new ℓ_old σ τ₀ v_in).mp hv)
+    · exact Or.inr (osib_inner_substLoan_containsSymTy_rev ℓ_new ℓ_old σ τ₀ sub hs)
+  | .fields ss, h => by
+    rw [SymBInnerSnap.substLoan.eq_def] at h; dsimp only at h
+    have hmap := SymBInnerSnap.map_attach_substLoan ℓ_new ℓ_old ss
+    rw [hmap, SymBInnerContainsSymTy] at h
+    rw [SymBInnerContainsSymTy]
+    rcases h with ⟨s', hs', hcs'⟩; rcases List.mem_map.mp hs' with ⟨s, hs, rfl⟩
+    have _hsz : sizeOf s < sizeOf ss := list_mem_sizeOf_lt hs
+    exact ⟨s, hs, osib_inner_substLoan_containsSymTy_rev ℓ_new ℓ_old σ τ₀ s hcs'⟩
+termination_by s => sizeOf s
+decreasing_by all_goals simp_wf; all_goals omega
+
+private theorem osib_containsLoanShr_false_of_hasLoans_false {ℓ : LLBC.Loan} :
+    ∀ {v : SymVal}, v.hasLoans = false → v.containsLoanShr ℓ = false
+  | .loanMut _ _, h | .loanShr _ _, h => by
+    simp [SymVal.hasLoans] at h
+  | .box inner, h | .borrowMut _ inner, h => by
+    have h' : inner.hasLoans = false := by simpa [SymVal.hasLoans] using h
+    simpa [SymVal.containsLoanShr] using osib_containsLoanShr_false_of_hasLoans_false h'
+  | .tuple fs, h | .variant _ _ _ fs, h | .array _ fs, h | .slice _ fs, h => by
+    rw [SymVal.hasLoans, List.any_eq_false] at h
+    rw [SymVal.containsLoanShr, List.any_eq_false]
+    rintro ⟨f, hf⟩ _; dsimp only; simp only [Bool.not_eq_true]
+    have _hsz : sizeOf f < sizeOf fs := list_mem_sizeOf_lt hf
+    have hf_nl : f.hasLoans = false :=
+      Bool.eq_false_iff.mpr fun ht => h ⟨f, hf⟩ (List.mem_attach _ _) (by simp [ht])
+    exact osib_containsLoanShr_false_of_hasLoans_false hf_nl
+  | .bool _, _ | .int _ _, _ | .char _, _ | .fnDef _, _ | .boxDerefPtr _ _, _
+  | .bot _, _ | .borrowShr _ _, _ | .borrowRes _ _, _ | .borrowFake _, _
+  | .sym _ _, _ | .symB _ _, _ | .ignored _, _ => by
+    simp [SymVal.containsLoanShr]
+termination_by v => sizeOf v
+decreasing_by all_goals simp_wf; all_goals omega
+
+private theorem osib_substLoan_containsSymB_rev (ℓ_new ℓ_old : LLBC.Loan) {Ω : SymState} {σ_b : SymId}
+    (hΩ' : (Ω.substLoan ℓ_new ℓ_old).containsSymB σ_b) : Ω.containsSymB σ_b := by
+  rcases hΩ' with ⟨x, v', hx, hs⟩ | ⟨u, v', hu, hs⟩ | ⟨A', hA', hc⟩
+  · simp only [SymState.substLoan_getLocal?] at hx
+    cases hx₀ : Ω.getLocal? x <;> simp only [hx₀] at hx <;> try contradiction
+    rename_i s₀; cases s₀ with | dead _ => simp [LocalSlot.substLoan] at hx | live v₀ =>
+      simp only [Option.map_some, LocalSlot.substLoan, Option.some.injEq, LocalSlot.live.injEq] at hx; subst hx
+      exact Or.inl ⟨x, v₀, hx₀, by rwa [← osib_substLoan_containsSymB_iff ℓ_new ℓ_old σ_b v₀]⟩
+  · simp only [SymState.substLoan_getAnon?] at hu
+    cases hu₀ : Ω.getAnon? u <;> simp only [hu₀] at hu <;> try contradiction
+    rename_i v₀; injection hu with hEq; subst hEq
+    exact Or.inr (Or.inl ⟨u, v₀, hu₀, by rwa [← osib_substLoan_containsSymB_iff ℓ_new ℓ_old σ_b v₀]⟩)
+  · simp only [SymState.substLoan] at hA'
+    obtain ⟨A, hA, rfl⟩ := List.mem_map.mp hA'
+    rw [RegionAbs.containsSymB, List.any_eq_true] at hc
+    rcases hc with ⟨en', hen', hce'⟩
+    simp only [RegionAbs.substLoan, List.mem_map] at hen'
+    rcases hen' with ⟨en, hen, rfl⟩
+    refine Or.inr (Or.inr ⟨A, hA, List.any_eq_true.mpr ⟨en, hen, ?_⟩⟩)
+    cases en with
+    | borrowMut _ v₀ | loanShr _ v₀ =>
+      simpa [AbsProjEntry.substLoan, AbsProjEntry.containsSymB,
+        osib_substLoan_containsSymB_iff ℓ_new ℓ_old σ_b v₀] using hce'
+    | loanMut _ _ | borrowShr _ _ =>
+      simp [AbsProjEntry.substLoan, AbsProjEntry.containsSymB] at hce'
+    | projLoans _ _ _ | projBorrows _ _ _ | symProj _ _ _ _ =>
+      simp [AbsProjEntry.substLoan, AbsProjEntry.containsSymB] at hce' ⊢; exact hce'
+
+mutual
+  private theorem osib_symBInnerCoherent_substLoan_gen {krate : Crate} {fd : FunDecl}
+      {opaqueAdts : List TypeDeclId} {ctx : PolyTyCtx Eff krate fd}
+      {sglob : StaticGlobalSig Eff krate fd ctx} {Ω : SymState}
+      (ext ext' : Std.ExtTreeMap LLBC.Loan SymTy compare) {vals vals' : SymValEnv ctx}
+      (ℓ_new ℓ_old : LLBC.Loan)
+      (heval_tr : ∀ {v : SymVal} {τ : SymTy} {a : ctx.carrier τ},
+        EvalSymVal krate opaqueAdts ctx sglob (Ω.withGhostStaticLoans ext) vals v τ a →
+        v.containsLoanShr ℓ_new = false ∧ v.containsBorrowShrRes ℓ_new = false →
+        EvalSymVal krate opaqueAdts ctx sglob ((Ω.substLoan ℓ_new ℓ_old).withGhostStaticLoans ext') vals'
+          (v.substLoan ℓ_new ℓ_old) τ a) :
+      ∀ (snap : SymBInnerSnap) (v_sym : SymVal) (τ : SymTy),
+        SymBInnerCoherent opaqueAdts ctx sglob (Ω.withGhostStaticLoans ext) vals snap v_sym τ →
+        snap.containsLoanShr ℓ_new = false → snap.containsBorrowShrRes ℓ_new = false →
+        SymBInnerCoherent opaqueAdts ctx sglob ((Ω.substLoan ℓ_new ℓ_old).withGhostStaticLoans ext') vals'
+          (snap.substLoan ℓ_new ℓ_old) (v_sym.substLoan ℓ_new ℓ_old) τ
+    | .none, _, _, _, _, _ => by simp [SymBInnerSnap.substLoan_none, SymBInnerCoherent.eq_def]
+    | .shr v_in F_in sub _ hnl _, _, τ, hcoh, hls, hbs => by
+      rw [SymBInnerSnap.containsLoanShr.eq_def, Bool.or_eq_false_iff] at hls
+      rw [SymBInnerSnap.containsBorrowShrRes.eq_def, Bool.or_eq_false_iff] at hbs
+      rw [SymBInnerSnap.substLoan.eq_def, SymBInnerCoherent.eq_def]
+      rw [SymBInnerCoherent.eq_def] at hcoh
+      dsimp only at hcoh ⊢
+      cases hs : ovsStripPatternsCore τ with
+      | ref _ innerTy k =>
+        rw [hs] at hcoh
+        cases k with
+        | Mut => trivial
+        | Shared =>
+          dsimp only at hcoh ⊢
+          obtain ⟨⟨a_in, hev_in⟩, hsub⟩ := hcoh
+          refine ⟨⟨a_in, heval_tr hev_in ⟨osib_containsLoanShr_false_of_hasLoans_false hnl, hbs.1⟩⟩,
+            osib_symBInnerCoherent_substLoan_gen ext ext' ℓ_new ℓ_old heval_tr sub v_in innerTy hsub hls.2 hbs.2⟩
+      | _ => trivial
+    | .fields ss, v_sym, τ, hcoh, hls, hbs => by
+      have hls_ss := SymBInnerSnap.containsLoanShr_fields_false hls
+      have hbs_ss := SymBInnerSnap.containsBorrowShrRes_fields_false hbs
+      rw [SymBInnerSnap.substLoan.eq_def]; dsimp only
+      have hmap := SymBInnerSnap.map_attach_substLoan ℓ_new ℓ_old ss
+      rw [hmap, SymBInnerCoherent.eq_def]
+      rw [SymBInnerCoherent.eq_def] at hcoh; dsimp only at hcoh ⊢
+      cases v_sym with
+      | tuple fs =>
+        simp only [SymVal.substLoan, osib_map_attach_substLoan]
+        cases hs : ovsStripPatternsCore τ with
+        | tuple τs =>
+          rw [hs] at hcoh; dsimp only at hcoh ⊢; simp only [List.length_map]
+          cases hc : (ss.length == fs.length && fs.length == τs.length)
+          · simp only [Bool.false_eq_true, ↓reduceIte]
+          · simp only [hc, ↓reduceIte] at hcoh ⊢
+            exact osib_symBInnerCoherentList_substLoan_gen ext ext' ℓ_new ℓ_old heval_tr ss fs τs hcoh hls_ss hbs_ss
+        | adt id rs ts cs trs =>
+          rw [hs] at hcoh; dsimp only at hcoh ⊢
+          cases hst : structFieldSymTys? krate id rs ts cs trs with
+          | none => trivial
+          | some fTys =>
+            rw [hst] at hcoh; dsimp only at hcoh ⊢; simp only [List.length_map]
+            cases hc : (ss.length == fs.length && fs.length == fTys.length)
+            · simp only [Bool.false_eq_true, ↓reduceIte]
+            · simp only [hc, ↓reduceIte] at hcoh ⊢
+              exact osib_symBInnerCoherentList_substLoan_gen ext ext' ℓ_new ℓ_old heval_tr ss fs fTys hcoh hls_ss hbs_ss
+        | _ => trivial
+      | variant tyId vid disc fs =>
+        simp only [SymVal.substLoan, osib_map_attach_substLoan]
+        cases hs : ovsStripPatternsCore τ with
+        | adt tyId' rs ts cs trs =>
+          rw [hs] at hcoh; dsimp only at hcoh ⊢
+          by_cases hty : tyId == tyId'
+          · simp only [hty, ↓reduceIte] at hcoh ⊢
+            cases hen : enumVariantFieldSymTys? krate tyId vid disc rs ts cs trs with
+            | none => trivial
+            | some vTys =>
+              rw [hen] at hcoh; dsimp only at hcoh ⊢; simp only [List.length_map]
+              cases hc : (ss.length == fs.length && fs.length == vTys.length)
+              · simp only [Bool.false_eq_true, ↓reduceIte]
+              · simp only [hc, ↓reduceIte] at hcoh ⊢
+                exact osib_symBInnerCoherentList_substLoan_gen ext ext' ℓ_new ℓ_old heval_tr ss fs vTys hcoh hls_ss hbs_ss
+          · simp only [hty, Bool.false_eq_true, ↓reduceIte]
+        | _ => trivial
+      | array _ es =>
+        simp only [SymVal.substLoan, osib_map_attach_substLoan]
+        cases hs : ovsStripPatternsCore τ with
+        | array elemTy' _ =>
+          rw [hs] at hcoh; dsimp only at hcoh ⊢; simp only [List.length_map]
+          cases hc : (ss.length == es.length)
+          · simp only [Bool.false_eq_true, ↓reduceIte]
+          · simp only [hc, ↓reduceIte] at hcoh ⊢
+            exact osib_symBInnerCoherentList_substLoan_gen ext ext' ℓ_new ℓ_old heval_tr ss es _ hcoh hls_ss hbs_ss
+        | _ => trivial
+      | slice _ es =>
+        simp only [SymVal.substLoan, osib_map_attach_substLoan]
+        cases hs : ovsStripPatternsCore τ with
+        | slice elemTy' =>
+          rw [hs] at hcoh; dsimp only at hcoh ⊢; simp only [List.length_map]
+          cases hc : (ss.length == es.length)
+          · simp only [Bool.false_eq_true, ↓reduceIte]
+          · simp only [hc, ↓reduceIte] at hcoh ⊢
+            exact osib_symBInnerCoherentList_substLoan_gen ext ext' ℓ_new ℓ_old heval_tr ss es _ hcoh hls_ss hbs_ss
+        | array elemTy' _ =>
+          rw [hs] at hcoh; dsimp only at hcoh ⊢; simp only [List.length_map]
+          cases hc : (ss.length == es.length)
+          · simp only [Bool.false_eq_true, ↓reduceIte]
+          · simp only [hc, ↓reduceIte] at hcoh ⊢
+            exact osib_symBInnerCoherentList_substLoan_gen ext ext' ℓ_new ℓ_old heval_tr ss es _ hcoh hls_ss hbs_ss
+        | _ => trivial
+      | box inner =>
+        simp only [SymVal.substLoan]
+        cases hs : ovsStripPatternsCore τ with
+        | box innerTy =>
+          rw [hs] at hcoh; dsimp only at hcoh ⊢
+          cases h1 : ss with
+          | nil => trivial
+          | cons s ss' =>
+            cases h2 : ss' with
+            | nil =>
+              have _hsz : sizeOf s < sizeOf ss := by subst h2 h1; simp_wf; omega
+              rw [h1, h2] at hcoh; dsimp only [List.map] at hcoh ⊢
+              exact osib_symBInnerCoherent_substLoan_gen ext ext' ℓ_new ℓ_old heval_tr s inner innerTy hcoh
+                (hls_ss s (by subst h2 h1; exact .head _)) (hbs_ss s (by subst h2 h1; exact .head _))
+            | cons _ _ => trivial
+        | _ => trivial
+      | borrowMut _ inner =>
+        simp only [SymVal.substLoan]
+        cases hs : ovsStripPatternsCore τ with
+        | ref _ innerTy k =>
+          rw [hs] at hcoh
+          cases k with
+          | Shared => trivial
+          | Mut =>
+            dsimp only at hcoh ⊢
+            cases h1 : ss with
+            | nil => trivial
+            | cons s ss' =>
+              cases h2 : ss' with
+              | nil =>
+                have _hsz : sizeOf s < sizeOf ss := by subst h2 h1; simp_wf; omega
+                rw [h1, h2] at hcoh; dsimp only [List.map] at hcoh ⊢
+                exact osib_symBInnerCoherent_substLoan_gen ext ext' ℓ_new ℓ_old heval_tr s inner innerTy hcoh
+                  (hls_ss s (by subst h2 h1; exact .head _)) (hbs_ss s (by subst h2 h1; exact .head _))
+              | cons _ _ => trivial
+        | _ => trivial
+      | _ => rw [SymVal.substLoan.eq_def]; cases ovsStripPatternsCore τ <;> exact True.intro
+  termination_by snap _ _ => (sizeOf snap, 0)
+  decreasing_by all_goals simp_wf; all_goals omega
+
+  private theorem osib_symBInnerCoherentList_substLoan_gen {krate : Crate} {fd : FunDecl}
+      {opaqueAdts : List TypeDeclId} {ctx : PolyTyCtx Eff krate fd}
+      {sglob : StaticGlobalSig Eff krate fd ctx} {Ω : SymState}
+      (ext ext' : Std.ExtTreeMap LLBC.Loan SymTy compare) {vals vals' : SymValEnv ctx}
+      (ℓ_new ℓ_old : LLBC.Loan)
+      (heval_tr : ∀ {v : SymVal} {τ : SymTy} {a : ctx.carrier τ},
+        EvalSymVal krate opaqueAdts ctx sglob (Ω.withGhostStaticLoans ext) vals v τ a →
+        v.containsLoanShr ℓ_new = false ∧ v.containsBorrowShrRes ℓ_new = false →
+        EvalSymVal krate opaqueAdts ctx sglob ((Ω.substLoan ℓ_new ℓ_old).withGhostStaticLoans ext') vals'
+          (v.substLoan ℓ_new ℓ_old) τ a) :
+      ∀ (ss : List SymBInnerSnap) (fs : List SymVal) (τs : List SymTy),
+        SymBInnerCoherentList opaqueAdts ctx sglob (Ω.withGhostStaticLoans ext) vals ss fs τs →
+        (∀ s ∈ ss, s.containsLoanShr ℓ_new = false) → (∀ s ∈ ss, s.containsBorrowShrRes ℓ_new = false) →
+        SymBInnerCoherentList opaqueAdts ctx sglob ((Ω.substLoan ℓ_new ℓ_old).withGhostStaticLoans ext') vals'
+          (ss.map (SymBInnerSnap.substLoan ℓ_new ℓ_old)) (fs.map (SymVal.substLoan ℓ_new ℓ_old)) τs
+    | [], [], [], _, _, _ => by simp [SymBInnerCoherentList.eq_def]
+    | s :: ss, f :: fs, t :: ts, hcoh, hls, hbs => by
+      simp only [List.map_cons]
+      rw [SymBInnerCoherentList.eq_def]; rw [SymBInnerCoherentList.eq_def] at hcoh
+      exact ⟨osib_symBInnerCoherent_substLoan_gen ext ext' ℓ_new ℓ_old heval_tr s f t hcoh.1 (hls s (.head _)) (hbs s (.head _)),
+        osib_symBInnerCoherentList_substLoan_gen ext ext' ℓ_new ℓ_old heval_tr ss fs ts hcoh.2
+          (fun z hz => hls z (.tail _ hz)) (fun z hz => hbs z (.tail _ hz))⟩
+    | [], _ :: _, _, _, _, _ | [], [], _ :: _, _, _, _
+    | _ :: _, [], _, _, _, _ | _ :: _, _ :: _, [], _, _, _ => by
+      simp only [List.map_nil, List.map_cons]; rw [SymBInnerCoherentList.eq_def]; trivial
+  termination_by ss _ _ => (sizeOf ss, 1)
+  decreasing_by all_goals simp_wf; all_goals omega
+end
+
+private theorem SymEnvCoherence_substLoan_gen {krate : Crate} {fd : FunDecl}
     {opaqueAdts : List TypeDeclId}
     {env : HiTypeEnv T GF Eff pc} {ctx : PolyTyCtx Eff krate fd}
     {bridge : HiCarrierBridge env ctx}
     {sglob : StaticGlobalEnv T GF Eff pc} {sglobSig : StaticGlobalSig Eff krate fd ctx}
     {Ω : SymState} {Γ : SymValTypedEnv T GF Eff pc} {Γ_symB : SymBValEnv}
     {S : ShrLoanPin T GF Eff pc} {L L' : LLBC.Loan → LLBC.Loan}
-    {env_exec : SymExecEnv ctx}
-    (coh : SymEnvCoherence opaqueAdts env ctx bridge sglob sglobSig Ω Γ Γ_symB S L env_exec)
+    {env_exec : SymExecEnv ctx} {vals_symB vals_symB' : SymValEnv ctx}
+    {extShrLoans extShrLoans' : Std.ExtTreeMap LLBC.Loan SymTy compare}
+    (coh : SymEnvCoherence opaqueAdts env ctx bridge sglob sglobSig Ω Γ Γ_symB S L env_exec vals_symB extShrLoans)
     (ℓ_new ℓ_old : LLBC.Loan) (huniq : Ω.UniqueLoanDefs) (hfresh : Ω.LoanFresh ℓ_new)
     (hL_new : L' ℓ_new = L ℓ_old) (hL_ne : ∀ ℓ, ℓ ≠ ℓ_new → L' ℓ = L ℓ)
     (hno_old_stat : Ω.getStaticLoan? ℓ_old = none)
-    (hfresh_symB : ∀ σ e v,
-      ((∃ x, Ω.getLocal? x = some (.live v)) ∨ (∃ u, Ω.getAnon? u = some v)) →
-      v.containsSymB σ = true → Γ_symB.get? σ = some e →
-      e.valSym.containsLoanShr ℓ_new = false ∧ e.valSym.containsBorrowShrRes ℓ_new = false) :
+    (hfresh_symB : ∀ σ e, Ω.containsSymB σ → Γ_symB.get? σ = some e →
+      (e.valSym.containsLoanShr ℓ_new = false ∧ e.valSym.containsBorrowShrRes ℓ_new = false) ∧
+      (e.inner.containsLoanShr ℓ_new = false ∧ e.inner.containsBorrowShrRes ℓ_new = false))
+    (hsym : vals_symB'.sym = vals_symB.sym)
+    (heval_tr : ∀ {v : SymVal} {τ : SymTy} {a : ctx.carrier τ},
+      EvalSymVal krate opaqueAdts ctx sglobSig (Ω.withGhostStaticLoans extShrLoans) vals_symB v τ a →
+      v.containsLoanShr ℓ_new = false ∧ v.containsBorrowShrRes ℓ_new = false →
+      EvalSymVal krate opaqueAdts ctx sglobSig ((Ω.substLoan ℓ_new ℓ_old).withGhostStaticLoans extShrLoans') vals_symB'
+        (v.substLoan ℓ_new ℓ_old) τ a) :
     SymEnvCoherence opaqueAdts env ctx bridge sglob sglobSig
-      (Ω.substLoan ℓ_new ℓ_old) Γ (Γ_symB.substLoan ℓ_new ℓ_old) S L' env_exec where
+      (Ω.substLoan ℓ_new ℓ_old) Γ (Γ_symB.substLoan ℓ_new ℓ_old) S L' env_exec vals_symB' extShrLoans' where
   staticSigValid := fun gid entry hsg => by
     simp only [SymState.substLoan_getStaticLoan?]; exact coh.staticSigValid gid entry hsg
-  staticLoansWf := coh.staticLoansWf
+  staticLoansWf := by
+    simp only [SymState.substLoan]; exact coh.staticLoansWf
   symCoherent := fun σ τ' hc => by
     apply coh.symCoherent σ τ'
-    rcases hc with ⟨x, v', hx, hs⟩ | ⟨u, v', hu, hs⟩
+    rcases hc with ⟨x, v', hx, hs⟩ | ⟨u, v', hu, hs⟩ | ⟨A', hA', ⟨ℓ', v', hbm', hs⟩ | ⟨ℓ', snap', hsn', hs⟩⟩
     · simp only [SymState.substLoan_getLocal?] at hx
       cases hx₀ : Ω.getLocal? x <;> simp only [hx₀] at hx <;> try contradiction
       rename_i s₀; cases s₀ with | dead _ => simp [LocalSlot.substLoan] at hx | live v₀ =>
@@ -1391,10 +2044,30 @@ theorem SymEnvCoherence_substLoan {krate : Crate} {fd : FunDecl}
     · simp only [SymState.substLoan_getAnon?] at hu
       cases hu₀ : Ω.getAnon? u <;> simp only [hu₀] at hu <;> try contradiction
       rename_i v₀; injection hu with hEq; subst hEq
-      exact Or.inr ⟨u, v₀, hu₀, (osib_substLoan_containsSymTy_iff ℓ_new ℓ_old σ τ' v₀).mp hs⟩
+      exact Or.inr (Or.inl ⟨u, v₀, hu₀, (osib_substLoan_containsSymTy_iff ℓ_new ℓ_old σ τ' v₀).mp hs⟩)
+    · simp only [SymState.substLoan] at hA'
+      obtain ⟨A, hA, rfl⟩ := List.mem_map.mp hA'
+      simp only [RegionAbs.substLoan, List.mem_map] at hbm'
+      obtain ⟨e, he, heq⟩ := hbm'
+      cases e with
+      | borrowMut ℓ₀ v₀ =>
+        simp only [AbsProjEntry.substLoan, AbsProjEntry.borrowMut.injEq] at heq
+        rcases heq with ⟨_, rfl⟩
+        exact Or.inr (Or.inr ⟨A, hA, Or.inl ⟨ℓ₀, v₀, he, (osib_substLoan_containsSymTy_iff ℓ_new ℓ_old σ τ' v₀).mp hs⟩⟩)
+      | _ => simp [AbsProjEntry.substLoan] at heq
+    · simp only [SymState.substLoan] at hA'
+      obtain ⟨A, hA, rfl⟩ := List.mem_map.mp hA'
+      simp only [RegionAbs.substLoan, List.mem_map] at hsn'
+      obtain ⟨e, he, heq⟩ := hsn'
+      cases e with
+      | loanShr ℓ₀ snap₀ =>
+        simp only [AbsProjEntry.substLoan, AbsProjEntry.loanShr.injEq] at heq
+        rcases heq with ⟨_, rfl⟩
+        exact Or.inr (Or.inr ⟨A, hA, Or.inr ⟨ℓ₀, snap₀, he, (osib_substLoan_containsSymTy_iff ℓ_new ℓ_old σ τ' snap₀).mp hs⟩⟩)
+      | _ => simp [AbsProjEntry.substLoan] at heq
   symBCoherent := fun σ τ' hc => by
     have hin : SymStateContainsEnvSymBTy Ω σ τ' := by
-      rcases hc with ⟨x, v', hx, hs⟩ | ⟨u, v', hu, hs⟩
+      rcases hc with ⟨x, v', hx, hs⟩ | ⟨u, v', hu, hs⟩ | ⟨A', hA', ⟨ℓ', v', hbm', hs⟩ | ⟨ℓ', snap', hsn', hs⟩⟩
       · simp only [SymState.substLoan_getLocal?] at hx
         cases hx₀ : Ω.getLocal? x <;> simp only [hx₀] at hx <;> try contradiction
         rename_i s₀; cases s₀ with | dead _ => simp [LocalSlot.substLoan] at hx | live v₀ =>
@@ -1403,16 +2076,67 @@ theorem SymEnvCoherence_substLoan {krate : Crate} {fd : FunDecl}
       · simp only [SymState.substLoan_getAnon?] at hu
         cases hu₀ : Ω.getAnon? u <;> simp only [hu₀] at hu <;> try contradiction
         rename_i v₀; injection hu with hEq; subst hEq
-        exact Or.inr ⟨u, v₀, hu₀, (osib_substLoan_containsSymBTy_iff ℓ_new ℓ_old σ τ' v₀).mp hs⟩
-    obtain ⟨e, a_l1, heq, hget, hvis, heval⟩ := coh.symBCoherent σ τ' hin
-    have hsb_fr : e.valSym.containsLoanShr ℓ_new = false ∧
-        e.valSym.containsBorrowShrRes ℓ_new = false := by
-      rcases hin with ⟨x, v, hx, hs⟩ | ⟨u, v, hu, hs⟩
-      · exact hfresh_symB σ e v (Or.inl ⟨x, hx⟩) (osib_containsSymB_of_containsSymBTy hs) hget
-      · exact hfresh_symB σ e v (Or.inr ⟨u, hu⟩) (osib_containsSymB_of_containsSymBTy hs) hget
-    refine ⟨e.substLoan ℓ_new ℓ_old, a_l1, heq, ?_, hvis, ?_⟩
-    · simp only [SymBValEnv.get?_substLoan, hget, Option.map_some]
-    · exact EvalSymVal_substLoan ℓ_new ℓ_old huniq hfresh coh.staticSigValid hno_old_stat heval hsb_fr
+        exact Or.inr (Or.inl ⟨u, v₀, hu₀, (osib_substLoan_containsSymBTy_iff ℓ_new ℓ_old σ τ' v₀).mp hs⟩)
+      · simp only [SymState.substLoan] at hA'
+        obtain ⟨A, hA, rfl⟩ := List.mem_map.mp hA'
+        simp only [RegionAbs.substLoan, List.mem_map] at hbm'
+        obtain ⟨e, he, heq⟩ := hbm'
+        cases e with
+        | borrowMut ℓ₀ v₀ =>
+          simp only [AbsProjEntry.substLoan, AbsProjEntry.borrowMut.injEq] at heq
+          rcases heq with ⟨_, rfl⟩
+          exact Or.inr (Or.inr ⟨A, hA, Or.inl ⟨ℓ₀, v₀, he, (osib_substLoan_containsSymBTy_iff ℓ_new ℓ_old σ τ' v₀).mp hs⟩⟩)
+        | _ => simp [AbsProjEntry.substLoan] at heq
+      · simp only [SymState.substLoan] at hA'
+        obtain ⟨A, hA, rfl⟩ := List.mem_map.mp hA'
+        simp only [RegionAbs.substLoan, List.mem_map] at hsn'
+        obtain ⟨e, he, heq⟩ := hsn'
+        cases e with
+        | loanShr ℓ₀ snap₀ =>
+          simp only [AbsProjEntry.substLoan, AbsProjEntry.loanShr.injEq] at heq
+          rcases heq with ⟨_, rfl⟩
+          exact Or.inr (Or.inr ⟨A, hA, Or.inr ⟨ℓ₀, snap₀, he, (osib_substLoan_containsSymBTy_iff ℓ_new ℓ_old σ τ' snap₀).mp hs⟩⟩)
+        | _ => simp [AbsProjEntry.substLoan] at heq
+    have hΩ_sb : Ω.containsSymB σ := by
+      rcases hin with ⟨x, v, hx, hs⟩ | ⟨u, v, hu, hs⟩ | ⟨A, hA, ⟨ℓ₀, v₀, he, hs⟩ | ⟨ℓ₀, snap₀, he, hs⟩⟩
+      · exact Or.inl ⟨x, v, hx, osib_containsSymB_of_containsSymBTy hs⟩
+      · exact Or.inr (Or.inl ⟨u, v, hu, osib_containsSymB_of_containsSymBTy hs⟩)
+      · exact Or.inr (Or.inr ⟨A, hA, List.any_eq_true.mpr
+          ⟨.borrowMut ℓ₀ v₀, he, by simpa [AbsProjEntry.containsSymB] using osib_containsSymB_of_containsSymBTy hs⟩⟩)
+      · exact Or.inr (Or.inr ⟨A, hA, List.any_eq_true.mpr
+          ⟨.loanShr ℓ₀ snap₀, he, by simpa [AbsProjEntry.containsSymB] using osib_containsSymB_of_containsSymBTy hs⟩⟩)
+    rcases coh.symBCoherent σ τ' hin with
+      ⟨e, a_l1, heq, hget, heq_orig, hvis, heval⟩ |
+      ⟨elemTy', len, e, a_sl, a_arr, heq, rfl, heq_orig, hget, hsl, harr, hlen, hca, heval⟩
+    · have hsb_fr : e.valSym.containsLoanShr ℓ_new = false ∧
+          e.valSym.containsBorrowShrRes ℓ_new = false := (hfresh_symB σ e hΩ_sb hget).1
+      refine Or.inl ⟨e.substLoan ℓ_new ℓ_old, a_l1, heq, ?_, heq_orig, hvis, heval_tr heval hsb_fr⟩
+      simp only [SymBValEnv.get?_substLoan, hget, Option.map_some]
+    · have hsb_fr : e.valSym.containsLoanShr ℓ_new = false ∧
+          e.valSym.containsBorrowShrRes ℓ_new = false := (hfresh_symB σ e hΩ_sb hget).1
+      refine Or.inr ⟨elemTy', len, e.substLoan ℓ_new ℓ_old, a_sl, a_arr, heq, rfl, heq_orig, ?_,
+        hsl, harr, hlen, hca, heval_tr heval hsb_fr⟩
+      simp only [SymBValEnv.get?_substLoan, hget, Option.map_some]
+  symBPlainSymCoherent := fun σ_b e' σ τ₀ hΩ' hget' hcs' => by
+    have hΩ := osib_substLoan_containsSymB_rev ℓ_new ℓ_old hΩ'
+    rw [SymBValEnv.get?_substLoan, Option.map_eq_some_iff] at hget'
+    rcases hget' with ⟨e, hget, rfl⟩
+    have hres := coh.symBPlainSymCoherent σ_b e σ τ₀ hΩ hget (hcs'.imp
+      (osib_substLoan_containsSymTy_iff ℓ_new ℓ_old σ τ₀ e.valSym).mp
+      (osib_inner_substLoan_containsSymTy_rev ℓ_new ℓ_old σ τ₀ e.inner))
+    rcases hres with ⟨H, hr, a_hi, a_l1, hb, hv, hrel⟩ |
+      ⟨elemTy', len, H, hr, a_hi, a_sl, a_arr, rfl, hb, hsl, harr, hlen, hca, hrel⟩
+    · exact Or.inl ⟨H, hr, a_hi, a_l1, hb, by change vals_symB'.sym _ _ = _; rw [hsym]; exact hv, hrel⟩
+    · exact Or.inr ⟨elemTy', len, H, hr, a_hi, a_sl, a_arr, rfl, hb,
+        by change vals_symB'.sym _ _ = _; rw [hsym]; exact hsl,
+        by change vals_symB'.sym _ _ = _; rw [hsym]; exact harr, hlen, hca, hrel⟩
+  symBInnerCoherent := fun σ_b e' hΩ' hget' => by
+    have hΩ := osib_substLoan_containsSymB_rev ℓ_new ℓ_old hΩ'
+    rw [SymBValEnv.get?_substLoan, Option.map_eq_some_iff] at hget'
+    rcases hget' with ⟨e, hget, rfl⟩
+    have hfr := (hfresh_symB σ_b e hΩ hget).2
+    exact osib_symBInnerCoherent_substLoan_gen extShrLoans extShrLoans' ℓ_new ℓ_old heval_tr
+      e.inner e.valSym e.origTy (coh.symBInnerCoherent σ_b e hΩ hget) hfr.1 hfr.2
   pinCoherent := fun ℓ_root' snap' H a_hi w u ⟨h', hr'⟩ hpin => by
     obtain ⟨h, v, hr, _, hw⟩ := osib_hole_read?_substLoan_rev hr'
     cases v <;> simp only [SymVal.substLoan] at hw <;> try contradiction
@@ -1434,31 +2158,86 @@ theorem SymEnvCoherence_substLoan {krate : Crate} {fd : FunDecl}
     rw [hloan] at hst
     have hne : eg.staticLoan ≠ ℓ_new := fun heq => by subst heq; exact hfresh (Or.inr (Or.inr (Or.inl (by simp [hst]))))
     exact ⟨eg, hsym, hlook, hloan, by rw [hL_ne eg.staticLoan hne, hL], hbr⟩
-  shrLoanSnapEval := fun ℓ' τ hor => by
+  shrLoanSnapEval := fun ℓ' ty_b τ hor heqTyB hcar => by
     have hex0 : ∃ ℓ₀, ℓ₀ ≠ ℓ_new ∧ ℓ' = (if ℓ₀ == ℓ_old then ℓ_new else ℓ₀) ∧
-        ((∃ x v, Ω.getLocal? x = some (.live v) ∧ symValContainsBorrowShrLeaf ℓ₀ v) ∨
-         (∃ u v, Ω.getAnon? u = some v ∧ symValContainsBorrowShrLeaf ℓ₀ v)) := by
-      rcases hor with ⟨x, v', hx, hs⟩ | ⟨u, v', hu, hs⟩
+        ((∃ x v, Ω.getLocal? x = some (.live v) ∧ symValContainsBorrowShrTy ℓ₀ ty_b v) ∨
+         (∃ u v, Ω.getAnon? u = some v ∧ symValContainsBorrowShrTy ℓ₀ ty_b v) ∨
+         (∃ A ∈ Ω.abs,
+           (.borrowShr ℓ₀ ty_b ∈ A.entries) ∨
+           (∃ ℓ_e v, .loanShr ℓ_e v ∈ A.entries ∧ symValContainsBorrowShrTy ℓ₀ ty_b v) ∨
+           (∃ ℓ_e v, .borrowMut ℓ_e v ∈ A.entries ∧ symValContainsBorrowShrTy ℓ₀ ty_b v))) := by
+      rcases hor with ⟨x, v', hx, hs⟩ | ⟨u, v', hu, hs⟩ | ⟨A', hA', hm'⟩
       · simp only [SymState.substLoan_getLocal?] at hx
         cases hx₀ : Ω.getLocal? x <;> simp only [hx₀] at hx <;> try contradiction
         rename_i s₀; cases s₀ with | dead _ => simp [LocalSlot.substLoan] at hx | live v₀ =>
           simp only [Option.map_some, LocalSlot.substLoan, Option.some.injEq, LocalSlot.live.injEq] at hx; subst hx
-          obtain ⟨ℓ₀, hs₀, heq⟩ := osib_substLoan_containsBorrowShrLeaf ℓ_new ℓ_old ℓ' v₀ hs
+          obtain ⟨ℓ₀, hs₀, heq⟩ := osib_substLoan_containsBorrowShrTy ℓ_new ℓ_old ℓ' ty_b v₀ hs
           have hne₀ : ℓ₀ ≠ ℓ_new := fun h0 => by
             subst h0; exact hfresh (Or.inl ⟨x, v₀, hx₀,
-              osib_containsBorrowShrLeaf_implies_containsLoan hs₀⟩)
+              osib_containsBorrowShrTy_implies_containsLoan hs₀⟩)
           exact ⟨ℓ₀, hne₀, heq, Or.inl ⟨x, v₀, hx₀, hs₀⟩⟩
       · simp only [SymState.substLoan_getAnon?] at hu
         cases hu₀ : Ω.getAnon? u <;> simp only [hu₀] at hu <;> try contradiction
         rename_i v₀; injection hu with hEq; subst hEq
-        obtain ⟨ℓ₀, hs₀, heq⟩ := osib_substLoan_containsBorrowShrLeaf ℓ_new ℓ_old ℓ' v₀ hs
+        obtain ⟨ℓ₀, hs₀, heq⟩ := osib_substLoan_containsBorrowShrTy ℓ_new ℓ_old ℓ' ty_b v₀ hs
         have hne₀ : ℓ₀ ≠ ℓ_new := fun h0 => by
           subst h0; exact hfresh (Or.inr (Or.inl ⟨u, v₀, hu₀,
-            osib_containsBorrowShrLeaf_implies_containsLoan hs₀⟩))
-        exact ⟨ℓ₀, hne₀, heq, Or.inr ⟨u, v₀, hu₀, hs₀⟩⟩
+            osib_containsBorrowShrTy_implies_containsLoan hs₀⟩))
+        exact ⟨ℓ₀, hne₀, heq, Or.inr (Or.inl ⟨u, v₀, hu₀, hs₀⟩)⟩
+      · simp only [SymState.substLoan] at hA'
+        obtain ⟨A, hA, rfl⟩ := List.mem_map.mp hA'
+        rcases hm' with hm' | ⟨ℓ_e, v', hm_ls, hs'⟩ | ⟨ℓ_e, v', hm_bm, hs'⟩
+        · simp only [RegionAbs.substLoan, List.mem_map] at hm'
+          obtain ⟨e, he, heq_e⟩ := hm'
+          cases e with
+          | borrowShr ℓ₀ ty₀ =>
+            simp only [AbsProjEntry.substLoan] at heq_e
+            injection heq_e with hℓ hty; subst hty
+            have hne₀ : ℓ₀ ≠ ℓ_new := fun h0 => by
+              subst h0
+              exact hfresh (Or.inr (Or.inr (Or.inr ⟨A, hA,
+                List.any_eq_true.mpr ⟨_, he, by simp [AbsProjEntry.containsLoan]⟩⟩)))
+            exact ⟨ℓ₀, hne₀, hℓ.symm, Or.inr (Or.inr ⟨A, hA, Or.inl he⟩)⟩
+          | loanMut _ _ | borrowMut _ _ | loanShr _ _
+          | projLoans _ _ _ | projBorrows _ _ _ | symProj _ _ _ _ =>
+            simp [AbsProjEntry.substLoan] at heq_e
+        · simp only [RegionAbs.substLoan, List.mem_map] at hm_ls
+          obtain ⟨e, he, heq_e⟩ := hm_ls
+          cases e with
+          | loanShr ℓ_0 v₀ =>
+            simp only [AbsProjEntry.substLoan] at heq_e
+            injection heq_e with _ hv_eq; subst hv_eq
+            obtain ⟨ℓ₀, hs₀, heq⟩ := osib_substLoan_containsBorrowShrTy ℓ_new ℓ_old ℓ' ty_b v₀ hs'
+            have hne₀ : ℓ₀ ≠ ℓ_new := fun h0 => by
+              subst h0
+              exact hfresh (Or.inr (Or.inr (Or.inr ⟨A, hA,
+                List.any_eq_true.mpr ⟨_, he, by
+                  simp [AbsProjEntry.containsLoan, osib_containsBorrowShrTy_implies_containsLoan hs₀]⟩⟩)))
+            exact ⟨ℓ₀, hne₀, heq, Or.inr (Or.inr ⟨A, hA, Or.inr (Or.inl ⟨ℓ_0, v₀, he, hs₀⟩)⟩)⟩
+          | loanMut _ _ | borrowMut _ _ | borrowShr _ _
+          | projLoans _ _ _ | projBorrows _ _ _ | symProj _ _ _ _ =>
+            simp [AbsProjEntry.substLoan] at heq_e
+        · simp only [RegionAbs.substLoan, List.mem_map] at hm_bm
+          obtain ⟨e, he, heq_e⟩ := hm_bm
+          cases e with
+          | borrowMut ℓ_0 v₀ =>
+            simp only [AbsProjEntry.substLoan] at heq_e
+            injection heq_e with _ hv_eq; subst hv_eq
+            obtain ⟨ℓ₀, hs₀, heq⟩ := osib_substLoan_containsBorrowShrTy ℓ_new ℓ_old ℓ' ty_b v₀ hs'
+            have hne₀ : ℓ₀ ≠ ℓ_new := fun h0 => by
+              subst h0
+              exact hfresh (Or.inr (Or.inr (Or.inr ⟨A, hA,
+                List.any_eq_true.mpr ⟨_, he, by
+                  simp [AbsProjEntry.containsLoan, osib_containsBorrowShrTy_implies_containsLoan hs₀]⟩⟩)))
+            exact ⟨ℓ₀, hne₀, heq, Or.inr (Or.inr ⟨A, hA, Or.inr (Or.inr ⟨ℓ_0, v₀, he, hs₀⟩)⟩)⟩
+          | loanMut _ _ | loanShr _ _ | borrowShr _ _
+          | projLoans _ _ _ | projBorrows _ _ _ | symProj _ _ _ _ =>
+            simp [AbsProjEntry.substLoan] at heq_e
     obtain ⟨ℓ₀, hne₀, rfl, hor₀⟩ := hex0
-    rcases coh.shrLoanSnapEval ℓ₀ τ hor₀ with
-      ⟨t_loan, snap, hfind, ht, hread, a_snap, heval⟩ | ⟨gid, entry, hsg, hloan, heqTy, heqC⟩
+    rcases coh.shrLoanSnapEval ℓ₀ ty_b τ hor₀ heqTyB hcar with
+      ⟨t_loan, snap, hfind, ht, hread, a_snap, heval⟩ |
+      ⟨gid, entry, hsg, hloan, heqTy, heqC⟩ |
+      ⟨ty_s, a_st, hst, hnotGlob, hget, heqTy, heqC⟩
     · obtain ⟨t', hfind', ht', hread'⟩ := osib_findLoanShr?_substLoan huniq hfresh hne₀ hfind ht hread
       have hfr_t := osib_readTarget_read?_fresh hfresh ht hread
       simp only [SymVal.containsLoan, Bool.or_eq_false_iff] at hfr_t
@@ -1470,31 +2249,34 @@ theorem SymEnvCoherence_substLoan {krate : Crate} {fd : FunDecl}
       rw [hloan] at hst
       have hne_old : ℓ₀ ≠ ℓ_old := fun heq => by subst heq; rw [hno_old_stat] at hst; cases hst
       simp only [beq_false_of_ne hne_old, Bool.false_eq_true, ↓reduceIte]
-      exact Or.inr ⟨gid, entry, hsg, hloan, heqTy, heqC⟩
-  resLoanSnapEval := fun ℓ' τ hor => by
+      exact Or.inr (Or.inl ⟨gid, entry, hsg, hloan, heqTy, heqC⟩)
+    · have hne_old : ℓ₀ ≠ ℓ_old := fun heq0 => by subst heq0; rw [hno_old_stat] at hst; cases hst
+      simp only [beq_false_of_ne hne_old, Bool.false_eq_true, ↓reduceIte]
+      exact Or.inr (Or.inr ⟨ty_s, a_st, by simpa [SymState.substLoan_getStaticLoan?] using hst, hnotGlob, hget, heqTy, heqC⟩)
+  resLoanSnapEval := fun ℓ' ty_b τ hor heqTyB hcar => by
     have hex0 : ∃ ℓ₀, ℓ₀ ≠ ℓ_new ∧ ℓ' = (if ℓ₀ == ℓ_old then ℓ_new else ℓ₀) ∧
-        ((∃ x v, Ω.getLocal? x = some (.live v) ∧ v.containsBorrowRes ℓ₀ = true) ∨
-         (∃ u v, Ω.getAnon? u = some v ∧ v.containsBorrowRes ℓ₀ = true)) := by
+        ((∃ x v, Ω.getLocal? x = some (.live v) ∧ symValContainsBorrowResTy ℓ₀ ty_b v) ∨
+         (∃ u v, Ω.getAnon? u = some v ∧ symValContainsBorrowResTy ℓ₀ ty_b v)) := by
       rcases hor with ⟨x, v', hx, hs⟩ | ⟨u, v', hu, hs⟩
       · simp only [SymState.substLoan_getLocal?] at hx
         cases hx₀ : Ω.getLocal? x <;> simp only [hx₀] at hx <;> try contradiction
         rename_i s₀; cases s₀ with | dead _ => simp [LocalSlot.substLoan] at hx | live v₀ =>
           simp only [Option.map_some, LocalSlot.substLoan, Option.some.injEq, LocalSlot.live.injEq] at hx; subst hx
-          obtain ⟨ℓ₀, hs₀, heq⟩ := osib_substLoan_containsBorrowRes ℓ_new ℓ_old ℓ' v₀ hs
+          obtain ⟨ℓ₀, hs₀, heq⟩ := osib_substLoan_containsBorrowResTy ℓ_new ℓ_old ℓ' ty_b v₀ hs
           have hne₀ : ℓ₀ ≠ ℓ_new := fun h0 => by
             subst h0; exact hfresh (Or.inl ⟨x, v₀, hx₀,
-              SymVal.containsLoan_of_containsBorrowShrRes (SymVal.containsBorrowShrRes_of_containsBorrowRes hs₀)⟩)
+              osib_containsBorrowResTy_implies_containsLoan hs₀⟩)
           exact ⟨ℓ₀, hne₀, heq, Or.inl ⟨x, v₀, hx₀, hs₀⟩⟩
       · simp only [SymState.substLoan_getAnon?] at hu
         cases hu₀ : Ω.getAnon? u <;> simp only [hu₀] at hu <;> try contradiction
         rename_i v₀; injection hu with hEq; subst hEq
-        obtain ⟨ℓ₀, hs₀, heq⟩ := osib_substLoan_containsBorrowRes ℓ_new ℓ_old ℓ' v₀ hs
+        obtain ⟨ℓ₀, hs₀, heq⟩ := osib_substLoan_containsBorrowResTy ℓ_new ℓ_old ℓ' ty_b v₀ hs
         have hne₀ : ℓ₀ ≠ ℓ_new := fun h0 => by
           subst h0; exact hfresh (Or.inr (Or.inl ⟨u, v₀, hu₀,
-            SymVal.containsLoan_of_containsBorrowShrRes (SymVal.containsBorrowShrRes_of_containsBorrowRes hs₀)⟩))
+            osib_containsBorrowResTy_implies_containsLoan hs₀⟩))
         exact ⟨ℓ₀, hne₀, heq, Or.inr ⟨u, v₀, hu₀, hs₀⟩⟩
     obtain ⟨ℓ₀, hne₀, rfl, hor₀⟩ := hex0
-    obtain ⟨t_loan, snap, hfind, ht, hread, a_snap, heval⟩ := coh.resLoanSnapEval ℓ₀ τ hor₀
+    obtain ⟨t_loan, snap, hfind, ht, hread, a_snap, heval⟩ := coh.resLoanSnapEval ℓ₀ ty_b τ hor₀ heqTyB hcar
     obtain ⟨t', hfind', ht', hread'⟩ := osib_findLoanShr?_substLoan huniq hfresh hne₀ hfind ht hread
     have hfr_t := osib_readTarget_read?_fresh hfresh ht hread
     simp only [SymVal.containsLoan, Bool.or_eq_false_iff] at hfr_t
@@ -1511,26 +2293,81 @@ where
     | _, _, _, .tuple hf h | _, _, _, .variant hf h | _, _, _, .array hf h | _, _, _, .slice hf h => by
       simp only [SymVal.containsSymB, List.any_eq_true, List.mem_attach, _root_.true_and, Subtype.exists]
       exact ⟨_, hf, osib_containsSymB_of_containsSymBTy h⟩
-  osib_containsBorrowShrLeaf_implies_containsLoan :
-      ∀ {ℓ : LLBC.Loan} {v : SymVal}, symValContainsBorrowShrLeaf ℓ v → v.containsLoan ℓ = true
-    | _, _, .borrowShr => by simp [SymVal.containsLoan]
-    | _, _, .box h => by simpa [SymVal.containsLoan] using osib_containsBorrowShrLeaf_implies_containsLoan h
-    | _, _, .borrowMut h => by simp [SymVal.containsLoan, osib_containsBorrowShrLeaf_implies_containsLoan h]
-    | _, _, .loanShr h => by simp [SymVal.containsLoan, osib_containsBorrowShrLeaf_implies_containsLoan h]
-    | _, _, .tuple hf h => by
+  osib_containsBorrowShrTy_implies_containsLoan :
+      ∀ {ℓ : LLBC.Loan} {ty_b : SymTy} {v : SymVal}, symValContainsBorrowShrTy ℓ ty_b v → v.containsLoan ℓ = true
+    | _, _, _, .borrowShr => by simp [SymVal.containsLoan]
+    | _, _, _, .box h => by simpa [SymVal.containsLoan] using osib_containsBorrowShrTy_implies_containsLoan h
+    | _, _, _, .borrowMut h => by simp [SymVal.containsLoan, osib_containsBorrowShrTy_implies_containsLoan h]
+    | _, _, _, .loanShr h => by simp [SymVal.containsLoan, osib_containsBorrowShrTy_implies_containsLoan h]
+    | _, _, _, .tuple hf h | _, _, _, .variant hf h | _, _, _, .array hf h | _, _, _, .slice hf h => by
       simp only [SymVal.containsLoan, List.any_eq_true, List.mem_attach, _root_.true_and, Subtype.exists]
-      exact ⟨_, hf, osib_containsBorrowShrLeaf_implies_containsLoan h⟩
-    | _, _, .variant hf h => by
+      exact ⟨_, hf, osib_containsBorrowShrTy_implies_containsLoan h⟩
+  osib_containsBorrowResTy_implies_containsLoan :
+      ∀ {ℓ : LLBC.Loan} {ty_b : SymTy} {v : SymVal}, symValContainsBorrowResTy ℓ ty_b v → v.containsLoan ℓ = true
+    | _, _, _, .borrowRes => by simp [SymVal.containsLoan]
+    | _, _, _, .box h => by simpa [SymVal.containsLoan] using osib_containsBorrowResTy_implies_containsLoan h
+    | _, _, _, .borrowMut h => by simp [SymVal.containsLoan, osib_containsBorrowResTy_implies_containsLoan h]
+    | _, _, _, .loanShr h => by simp [SymVal.containsLoan, osib_containsBorrowResTy_implies_containsLoan h]
+    | _, _, _, .tuple hf h | _, _, _, .variant hf h | _, _, _, .array hf h | _, _, _, .slice hf h => by
       simp only [SymVal.containsLoan, List.any_eq_true, List.mem_attach, _root_.true_and, Subtype.exists]
-      exact ⟨_, hf, osib_containsBorrowShrLeaf_implies_containsLoan h⟩
-    | _, _, .array hf h => by
-      simp only [SymVal.containsLoan, List.any_eq_true, List.mem_attach, _root_.true_and, Subtype.exists]
-      exact ⟨_, hf, osib_containsBorrowShrLeaf_implies_containsLoan h⟩
-    | _, _, .slice hf h => by
-      simp only [SymVal.containsLoan, List.any_eq_true, List.mem_attach, _root_.true_and, Subtype.exists]
-      exact ⟨_, hf, osib_containsBorrowShrLeaf_implies_containsLoan h⟩
+      exact ⟨_, hf, osib_containsBorrowResTy_implies_containsLoan h⟩
 
-private theorem osib_boxDerefPtrPlacesInVal_substLoan (ℓ_new ℓ_old : LLBC.Loan) :
+/-- `SymEnvCoherence` preservation across `Ω.substLoan ℓ_new ℓ_old`, `Γ_symB.substLoan ℓ_new ℓ_old`,
+    and virtual-alias `L'` (when neither `ℓ_new` nor `ℓ_old` is in `extShrLoans`). -/
+theorem SymEnvCoherence_substLoan {krate : Crate} {fd : FunDecl}
+    {opaqueAdts : List TypeDeclId}
+    {env : HiTypeEnv T GF Eff pc} {ctx : PolyTyCtx Eff krate fd}
+    {bridge : HiCarrierBridge env ctx}
+    {sglob : StaticGlobalEnv T GF Eff pc} {sglobSig : StaticGlobalSig Eff krate fd ctx}
+    {Ω : SymState} {Γ : SymValTypedEnv T GF Eff pc} {Γ_symB : SymBValEnv}
+    {S : ShrLoanPin T GF Eff pc} {L L' : LLBC.Loan → LLBC.Loan}
+    {env_exec : SymExecEnv ctx} {vals_symB : SymValEnv ctx}
+    {extShrLoans : Std.ExtTreeMap LLBC.Loan SymTy compare}
+    (coh : SymEnvCoherence opaqueAdts env ctx bridge sglob sglobSig Ω Γ Γ_symB S L env_exec vals_symB extShrLoans)
+    (ℓ_new ℓ_old : LLBC.Loan) (huniq : Ω.UniqueLoanDefs) (hfresh : Ω.LoanFresh ℓ_new)
+    (hL_new : L' ℓ_new = L ℓ_old) (hL_ne : ∀ ℓ, ℓ ≠ ℓ_new → L' ℓ = L ℓ)
+    (hno_old_stat : Ω.getStaticLoan? ℓ_old = none)
+    (hfresh_symB : ∀ σ e, Ω.containsSymB σ → Γ_symB.get? σ = some e →
+      (e.valSym.containsLoanShr ℓ_new = false ∧ e.valSym.containsBorrowShrRes ℓ_new = false) ∧
+      (e.inner.containsLoanShr ℓ_new = false ∧ e.inner.containsBorrowShrRes ℓ_new = false))
+    (hext_new : extShrLoans[ℓ_new]? = none := by simp)
+    (hext_old : extShrLoans[ℓ_old]? = none := by simp) :
+    SymEnvCoherence opaqueAdts env ctx bridge sglob sglobSig
+      (Ω.substLoan ℓ_new ℓ_old) Γ (Γ_symB.substLoan ℓ_new ℓ_old) S L' env_exec vals_symB extShrLoans :=
+  SymEnvCoherence_substLoan_gen coh ℓ_new ℓ_old huniq hfresh hL_new hL_ne hno_old_stat hfresh_symB rfl
+    fun hev hfr => by
+      rw [← SymState.withGhostStaticLoans_substLoan]
+      exact EvalSymVal_substLoan_withGhost extShrLoans ℓ_new ℓ_old huniq hfresh coh.staticSigValid
+        hno_old_stat hext_new hext_old hev hfr
+
+/-- `SymEnvCoherence` preservation across `Ω.substLoan ℓ_new ℓ_old`, renaming `ℓ_old ↦ ℓ_new`
+    in `(extShrLoans, vals_symB.stat)` so retired local shared loans in `extShrLoans` survive
+    loan substitution (`[P1-3a]`). -/
+theorem SymEnvCoherence_substLoan_renameExt {krate : Crate} {fd : FunDecl}
+    {opaqueAdts : List TypeDeclId}
+    {env : HiTypeEnv T GF Eff pc} {ctx : PolyTyCtx Eff krate fd}
+    {bridge : HiCarrierBridge env ctx}
+    {sglob : StaticGlobalEnv T GF Eff pc} {sglobSig : StaticGlobalSig Eff krate fd ctx}
+    {Ω : SymState} {Γ : SymValTypedEnv T GF Eff pc} {Γ_symB : SymBValEnv}
+    {S : ShrLoanPin T GF Eff pc} {L L' : LLBC.Loan → LLBC.Loan}
+    {env_exec : SymExecEnv ctx} {vals_symB : SymValEnv ctx}
+    {extShrLoans : Std.ExtTreeMap LLBC.Loan SymTy compare}
+    (coh : SymEnvCoherence opaqueAdts env ctx bridge sglob sglobSig Ω Γ Γ_symB S L env_exec vals_symB extShrLoans)
+    (ℓ_new ℓ_old : LLBC.Loan) (huniq : Ω.UniqueLoanDefs) (hfresh : Ω.LoanFresh ℓ_new)
+    (hL_new : L' ℓ_new = L ℓ_old) (hL_ne : ∀ ℓ, ℓ ≠ ℓ_new → L' ℓ = L ℓ)
+    (hno_old_stat : Ω.getStaticLoan? ℓ_old = none)
+    (hfresh_symB : ∀ σ e, Ω.containsSymB σ → Γ_symB.get? σ = some e →
+      (e.valSym.containsLoanShr ℓ_new = false ∧ e.valSym.containsBorrowShrRes ℓ_new = false) ∧
+      (e.inner.containsLoanShr ℓ_new = false ∧ e.inner.containsBorrowShrRes ℓ_new = false)) :
+    SymEnvCoherence opaqueAdts env ctx bridge sglob sglobSig
+      (Ω.substLoan ℓ_new ℓ_old) Γ (Γ_symB.substLoan ℓ_new ℓ_old) S L' env_exec
+      (vals_symB.renameStatLoan ℓ_new ℓ_old) (osibExtRenameLoan extShrLoans ℓ_new ℓ_old) :=
+  SymEnvCoherence_substLoan_gen coh ℓ_new ℓ_old huniq hfresh hL_new hL_ne hno_old_stat hfresh_symB rfl
+    fun hev hfr =>
+      EvalSymVal_substLoan_withGhost_renameExt extShrLoans ℓ_new ℓ_old huniq hfresh coh.staticSigValid
+        hno_old_stat hev hfr
+
+theorem osib_boxDerefPtrPlacesInVal_substLoan (ℓ_new ℓ_old : LLBC.Loan) :
     ∀ v : SymVal, boxDerefPtrPlacesInVal (v.substLoan ℓ_new ℓ_old) = boxDerefPtrPlacesInVal v := by
   intro v; induction v using SymVal.ind with
   | boxDerefPtr _ _ => simp [SymVal.substLoan]
@@ -1551,6 +2388,23 @@ private theorem osib_boxDerefPtrPlacesInVal_substLoan (ℓ_new ℓ_old : LLBC.Lo
   | bool _ | int _ _ | char _ | fnDef _ | bot _ | loanMut _ _
   | borrowShr _ _ | borrowRes _ _ | borrowFake _ | sym _ _ | symB _ _ | ignored _ =>
     simp [SymVal.substLoan, boxDerefPtrPlacesInVal]
+
+theorem osib_substLoan_hasBorrows (ℓ_new ℓ_old : LLBC.Loan) :
+    ∀ v : SymVal, (v.substLoan ℓ_new ℓ_old).hasBorrows = v.hasBorrows := by
+  intro v; induction v using SymVal.ind with
+  | borrowMut _ _ _ | borrowShr _ _ | borrowRes _ _ | borrowFake _ => simp [SymVal.substLoan, SymVal.hasBorrows]
+  | loanShr _ _ ih | box _ ih => simpa [SymVal.substLoan, SymVal.hasBorrows] using ih
+  | tuple fs ih | variant _ _ _ fs ih | array _ fs ih | slice _ fs ih =>
+    simp only [SymVal.substLoan, osib_map_attach_substLoan, SymVal.hasBorrows]
+    have hany : ∀ gs : List SymVal, (gs.attach.any fun x => x.val.hasBorrows) = gs.any SymVal.hasBorrows := by
+      intro gs; induction gs with | nil => rfl | cons g gs _ => simp [List.attach_cons]
+    rw [hany, hany]
+    induction fs with
+    | nil => rfl
+    | cons x xs ih_xs =>
+      simp only [List.map_cons, List.any_cons, ih x (.head _), ih_xs (fun y hy => ih y (.tail _ hy))]
+  | bool _ | int _ _ | char _ | fnDef _ | boxDerefPtr _ _ | bot _ | loanMut _ _ | sym _ _ | symB _ _ | ignored _ =>
+    simp [SymVal.substLoan, SymVal.hasBorrows]
 
 private theorem osib_ctx_substLoan_comp (ℓ_new ℓ_old : LLBC.Loan) (C₁ C₂ : SymValCtx) :
     (C₁.comp C₂).substLoan ℓ_new ℓ_old = (C₁.substLoan ℓ_new ℓ_old).comp (C₂.substLoan ℓ_new ℓ_old) := by
@@ -1718,32 +2572,32 @@ termination_by v => sizeOf v
 
 private theorem osib_substLoan_slice_match_iff (ℓ_new ℓ_old : LLBC.Loan) (v : SymVal) (N : Nat) :
     (match v.substLoan ℓ_new ℓ_old with
-      | .slice _ es => es.length = N | .sym _ _ | .symB _ _ | .ignored _ => True | _ => False) ↔
+      | .slice _ es => es.length = N | _ => True) ↔
       (match v with
-      | .slice _ es => es.length = N | .sym _ _ | .symB _ _ | .ignored _ => True | _ => False) := by
+      | .slice _ es => es.length = N | _ => True) := by
   cases v <;> simp [SymVal.substLoan]
 
 private theorem osib_ownVal_substLoan_noSymB (env : HiTypeEnv T GF Eff pc)
     {L L' : LLBC.Loan → LLBC.Loan} (Γ : SymValTypedEnv T GF Eff pc)
-    (Γ_symB : SymBValEnv) (S : ShrLoanPin T GF Eff pc) (γt : LLBCThreadId)
+    (Γ_symB : SymBValEnv) (S : ShrLoanPin T GF Eff pc) (allowSymB : Bool) (γt : LLBCThreadId)
     {F F' : BorShrFracMap} (v_sym : SymVal) (τ : SymTy) (v_llbc : LLBCVal)
     (ℓ_new ℓ_old : LLBC.Loan)
     (hL_new : L' ℓ_new = L ℓ_old) (hL_ne : ∀ ℓ, ℓ ≠ ℓ_new → L' ℓ = L ℓ)
     (hfresh : v_sym.containsLoan ℓ_new = false) (hno : v_sym.hasNoSymB = true)
     (hF : ∀ p ℓ, ℓ ≠ ℓ_new → F'.get? p (if ℓ == ℓ_old then ℓ_new else ℓ) = F.get? p ℓ) :
-    OwnValLoanFrac env L' Γ (Γ_symB.substLoan ℓ_new ℓ_old) S γt F'
+    ownValLoanFracCore env L' Γ (Γ_symB.substLoan ℓ_new ℓ_old) S γt allowSymB F'
         (v_sym.substLoan ℓ_new ℓ_old) τ v_llbc ⊣⊢@{IProp GF}
-      OwnValLoanFrac env L Γ Γ_symB S γt F v_sym τ v_llbc := by
+      ownValLoanFracCore env L Γ Γ_symB S γt allowSymB F v_sym τ v_llbc := by
   have hno' := osib_substLoan_hasNoSymB ℓ_new ℓ_old v_sym hno
-  refine (OwnValLoanFrac_congr_ctx env
+  refine (ownValLoanFracCore_congr_ctx env
     (L₁ := L') (L₂ := L') (Γ₁ := Γ) (Γ₂ := Γ)
     (Γ_symB₁ := Γ_symB.substLoan ℓ_new ℓ_old) (Γ_symB₂ := Γ_symB) (S₁ := S) (S₂ := S)
-    γt (F₁ := F') (F₂ := F') (v_sym := v_sym.substLoan ℓ_new ℓ_old) (τ := τ) (v_llbc := v_llbc)
+    γt allowSymB (F₁ := F') (F₂ := F') (v_sym := v_sym.substLoan ℓ_new ℓ_old) (τ := τ) (v_llbc := v_llbc)
     (fun _ _ => rfl) (fun _ _ => rfl)
     (fun σ hs => False.elim (by have hc := osib_containsSymB_false_of_hasNoSymB _ hno' σ; rw [hc] at hs; cases hs))
     (fun σ _ hs _ => False.elim (by have hc := osib_containsSymB_false_of_hasNoSymB _ hno' σ; rw [hc] at hs; cases hs))
     (fun _ _ => rfl) (fun _ _ => rfl)).trans ?_
-  exact OwnValLoanFrac_substLoan env Γ Γ_symB S γt v_sym τ v_llbc ℓ_new ℓ_old hL_new hL_ne hfresh
+  exact ownValLoanFracCore_substLoan env Γ Γ_symB S γt allowSymB v_sym τ v_llbc ℓ_new ℓ_old hL_new hL_ne hfresh
     (fun σ _ hs _ => False.elim (by have hc := osib_containsSymB_false_of_hasNoSymB v_sym hno σ; rw [hc] at hs; cases hs)) hF
 
 mutual
@@ -1755,62 +2609,80 @@ mutual
       ∀ (F F' : BorShrFracMap) (v_sym : SymVal) (τ : SymTy) (v_llbc : LLBCVal),
         v_sym.containsLoan ℓ_new = false →
         (∀ σ e, v_sym.containsSymB σ = true → Γ_symB.get? σ = some e →
-          e.valSym.containsLoan ℓ_new = false) →
+          e.valSym.containsLoan ℓ_new = false ∧ e.inner.containsLoan ℓ_new = false) →
         (∀ p ℓ, ℓ ≠ ℓ_new → F'.get? p (if ℓ == ℓ_old then ℓ_new else ℓ) = F.get? p ℓ) →
         OwnValLoanFrac env L' Γ (Γ_symB.substLoan ℓ_new ℓ_old) S γt F'
             (v_sym.substLoan ℓ_new ℓ_old) τ v_llbc ⊣⊢@{IProp GF}
           OwnValLoanFrac env L Γ Γ_symB S γt F v_sym τ v_llbc
-    | _, _, .bool b, τ, v_llbc, hfresh, _, hF =>
-      osib_ownVal_substLoan_noSymB env Γ Γ_symB S γt (.bool b) τ v_llbc ℓ_new ℓ_old hL_new hL_ne hfresh (by simp [SymVal.hasNoSymB]) hF
-    | _, _, .int it n, τ, v_llbc, hfresh, _, hF =>
-      osib_ownVal_substLoan_noSymB env Γ Γ_symB S γt (.int it n) τ v_llbc ℓ_new ℓ_old hL_new hL_ne hfresh (by simp [SymVal.hasNoSymB]) hF
-    | _, _, .char c, τ, v_llbc, hfresh, _, hF =>
-      osib_ownVal_substLoan_noSymB env Γ Γ_symB S γt (.char c) τ v_llbc ℓ_new ℓ_old hL_new hL_ne hfresh (by simp [SymVal.hasNoSymB]) hF
-    | _, _, .fnDef fp, τ, v_llbc, hfresh, _, hF =>
-      osib_ownVal_substLoan_noSymB env Γ Γ_symB S γt (.fnDef fp) τ v_llbc ℓ_new ℓ_old hL_new hL_ne hfresh (by simp [SymVal.hasNoSymB]) hF
-    | _, _, .boxDerefPtr bp it, τ, v_llbc, hfresh, _, hF =>
-      osib_ownVal_substLoan_noSymB env Γ Γ_symB S γt (.boxDerefPtr bp it) τ v_llbc ℓ_new ℓ_old hL_new hL_ne hfresh (by simp [SymVal.hasNoSymB]) hF
-    | _, _, .bot ty_b, τ, v_llbc, hfresh, _, hF =>
-      osib_ownVal_substLoan_noSymB env Γ Γ_symB S γt (.bot ty_b) τ v_llbc ℓ_new ℓ_old hL_new hL_ne hfresh (by simp [SymVal.hasNoSymB]) hF
-    | _, _, .loanMut ℓ ty_b, τ, v_llbc, hfresh, _, hF =>
-      osib_ownVal_substLoan_noSymB env Γ Γ_symB S γt (.loanMut ℓ ty_b) τ v_llbc ℓ_new ℓ_old hL_new hL_ne hfresh (by simp [SymVal.hasNoSymB]) hF
-    | _, _, .borrowShr ℓ ty_b, τ, v_llbc, hfresh, _, hF =>
-      osib_ownVal_substLoan_noSymB env Γ Γ_symB S γt (.borrowShr ℓ ty_b) τ v_llbc ℓ_new ℓ_old hL_new hL_ne hfresh (by simp [SymVal.hasNoSymB]) hF
-    | _, _, .borrowRes ℓ ty_b, τ, v_llbc, hfresh, _, hF =>
-      osib_ownVal_substLoan_noSymB env Γ Γ_symB S γt (.borrowRes ℓ ty_b) τ v_llbc ℓ_new ℓ_old hL_new hL_ne hfresh (by simp [SymVal.hasNoSymB]) hF
-    | _, _, .borrowFake ty_b, τ, v_llbc, hfresh, _, hF =>
-      osib_ownVal_substLoan_noSymB env Γ Γ_symB S γt (.borrowFake ty_b) τ v_llbc ℓ_new ℓ_old hL_new hL_ne hfresh (by simp [SymVal.hasNoSymB]) hF
-    | _, _, .sym σ ty_b, τ, v_llbc, hfresh, _, hF =>
-      osib_ownVal_substLoan_noSymB env Γ Γ_symB S γt (.sym σ ty_b) τ v_llbc ℓ_new ℓ_old hL_new hL_ne hfresh (by simp [SymVal.hasNoSymB]) hF
-    | _, _, .ignored ty_b, τ, v_llbc, hfresh, _, hF =>
-      osib_ownVal_substLoan_noSymB env Γ Γ_symB S γt (.ignored ty_b) τ v_llbc ℓ_new ℓ_old hL_new hL_ne hfresh (by simp [SymVal.hasNoSymB]) hF
+    | _, _, .bool b, τ, v_llbc, hfresh, _, hF => by
+      unfold OwnValLoanFrac; exact osib_ownVal_substLoan_noSymB env Γ Γ_symB S true γt (.bool b) τ v_llbc ℓ_new ℓ_old hL_new hL_ne hfresh (by simp [SymVal.hasNoSymB]) hF
+    | _, _, .int it n, τ, v_llbc, hfresh, _, hF => by
+      unfold OwnValLoanFrac; exact osib_ownVal_substLoan_noSymB env Γ Γ_symB S true γt (.int it n) τ v_llbc ℓ_new ℓ_old hL_new hL_ne hfresh (by simp [SymVal.hasNoSymB]) hF
+    | _, _, .char c, τ, v_llbc, hfresh, _, hF => by
+      unfold OwnValLoanFrac; exact osib_ownVal_substLoan_noSymB env Γ Γ_symB S true γt (.char c) τ v_llbc ℓ_new ℓ_old hL_new hL_ne hfresh (by simp [SymVal.hasNoSymB]) hF
+    | _, _, .fnDef fp, τ, v_llbc, hfresh, _, hF => by
+      unfold OwnValLoanFrac; exact osib_ownVal_substLoan_noSymB env Γ Γ_symB S true γt (.fnDef fp) τ v_llbc ℓ_new ℓ_old hL_new hL_ne hfresh (by simp [SymVal.hasNoSymB]) hF
+    | _, _, .boxDerefPtr bp it, τ, v_llbc, hfresh, _, hF => by
+      unfold OwnValLoanFrac; exact osib_ownVal_substLoan_noSymB env Γ Γ_symB S true γt (.boxDerefPtr bp it) τ v_llbc ℓ_new ℓ_old hL_new hL_ne hfresh (by simp [SymVal.hasNoSymB]) hF
+    | _, _, .bot ty_b, τ, v_llbc, hfresh, _, hF => by
+      unfold OwnValLoanFrac; exact osib_ownVal_substLoan_noSymB env Γ Γ_symB S true γt (.bot ty_b) τ v_llbc ℓ_new ℓ_old hL_new hL_ne hfresh (by simp [SymVal.hasNoSymB]) hF
+    | _, _, .loanMut ℓ ty_b, τ, v_llbc, hfresh, _, hF => by
+      unfold OwnValLoanFrac; exact osib_ownVal_substLoan_noSymB env Γ Γ_symB S true γt (.loanMut ℓ ty_b) τ v_llbc ℓ_new ℓ_old hL_new hL_ne hfresh (by simp [SymVal.hasNoSymB]) hF
+    | _, _, .borrowShr ℓ ty_b, τ, v_llbc, hfresh, _, hF => by
+      unfold OwnValLoanFrac; exact osib_ownVal_substLoan_noSymB env Γ Γ_symB S true γt (.borrowShr ℓ ty_b) τ v_llbc ℓ_new ℓ_old hL_new hL_ne hfresh (by simp [SymVal.hasNoSymB]) hF
+    | _, _, .borrowRes ℓ ty_b, τ, v_llbc, hfresh, _, hF => by
+      unfold OwnValLoanFrac; exact osib_ownVal_substLoan_noSymB env Γ Γ_symB S true γt (.borrowRes ℓ ty_b) τ v_llbc ℓ_new ℓ_old hL_new hL_ne hfresh (by simp [SymVal.hasNoSymB]) hF
+    | _, _, .borrowFake ty_b, τ, v_llbc, hfresh, _, hF => by
+      unfold OwnValLoanFrac; exact osib_ownVal_substLoan_noSymB env Γ Γ_symB S true γt (.borrowFake ty_b) τ v_llbc ℓ_new ℓ_old hL_new hL_ne hfresh (by simp [SymVal.hasNoSymB]) hF
+    | _, _, .sym σ ty_b, τ, v_llbc, hfresh, _, hF => by
+      unfold OwnValLoanFrac; exact osib_ownVal_substLoan_noSymB env Γ Γ_symB S true γt (.sym σ ty_b) τ v_llbc ℓ_new ℓ_old hL_new hL_ne hfresh (by simp [SymVal.hasNoSymB]) hF
+    | _, _, .ignored ty_b, τ, v_llbc, hfresh, _, hF => by
+      unfold OwnValLoanFrac; exact osib_ownVal_substLoan_noSymB env Γ Γ_symB S true γt (.ignored ty_b) τ v_llbc ℓ_new ℓ_old hL_new hL_ne hfresh (by simp [SymVal.hasNoSymB]) hF
     | F, F', .symB σ τ_b, τ, v_llbc, _, hfresh_symB, _ => by
       simp only [SymVal.substLoan]
       refine (OwnValLoanFrac_symB_iff env L' Γ (Γ_symB.substLoan ℓ_new ℓ_old) S γt F' σ τ_b τ v_llbc).trans ?_
       refine .trans ?_ (OwnValLoanFrac_symB_iff env L Γ Γ_symB S γt F σ τ_b τ v_llbc).symm
       simp only [SymBValEnv.get?_substLoan]
       isplit
-      · iintro ⟨%e', %he', H⟩
+      · iintro ⟨%e', %he', H, Hin⟩
         rcases Option.map_eq_some_iff.mp he' with ⟨e, hget, rfl⟩
+        irevert H Hin; dsimp only [SymBValEntry.substLoan]; iintro H Hin
+        have hfr := hfresh_symB σ e (by simp [SymVal.containsSymB]) hget
         iexists e; isplitr; · { ipureintro; exact hget }
-        have hstep := osib_ownVal_substLoan_noSymB env Γ Γ_symB S γt
+        have hstep := osib_ownVal_substLoan_noSymB env Γ Γ_symB S false γt
           (F := e.fracMap) (F' := e.fracMap.renameLoan ℓ_new ℓ_old) e.valSym τ v_llbc ℓ_new ℓ_old hL_new hL_ne
-          (hfresh_symB σ e (by simp [SymVal.containsSymB]) hget) e.noSymB fun p ℓ hne => by
+          hfr.1 e.noSymB fun p ℓ hne => by
             by_cases h0 : ℓ = ℓ_old
             · subst h0; simp
             · simp [beq_false_of_ne h0, beq_false_of_ne hne]
-        dsimp only [SymBValEntry.substLoan]
-        iapply hstep.mp; iexact H
-      · iintro ⟨%e, %hget, H⟩
+        isplitl [H]
+        · iapply hstep.mp; iexact H
+        · iapply (OwnSymBInner_substLoan env Γ Γ_symB S γt ℓ_new ℓ_old hL_new hL_ne
+            e.inner e.valSym e.origTy hfr.2).mp
+          iapply (OwnSymBInner_congr_ctx env (L₁ := L') (L₂ := L') (Γ₁ := Γ) (Γ₂ := Γ)
+            (Γ_symB₁ := Γ_symB.substLoan ℓ_new ℓ_old) (Γ_symB₂ := Γ_symB) (S₁ := S) (S₂ := S) γt
+            (e.inner.substLoan ℓ_new ℓ_old) (e.valSym.substLoan ℓ_new ℓ_old) e.origTy
+            (fun _ _ => rfl) (fun _ _ => rfl) (fun _ _ => rfl)).mp
+          iexact Hin
+      · iintro ⟨%e, %hget, H, Hin⟩
+        have hfr := hfresh_symB σ e (by simp [SymVal.containsSymB]) hget
         iexists e.substLoan ℓ_new ℓ_old; isplitr; · { ipureintro; simp [hget] }
-        have hstep := osib_ownVal_substLoan_noSymB env Γ Γ_symB S γt
+        have hstep := osib_ownVal_substLoan_noSymB env Γ Γ_symB S false γt
           (F := e.fracMap) (F' := e.fracMap.renameLoan ℓ_new ℓ_old) e.valSym τ v_llbc ℓ_new ℓ_old hL_new hL_ne
-          (hfresh_symB σ e (by simp [SymVal.containsSymB]) hget) e.noSymB fun p ℓ hne => by
+          hfr.1 e.noSymB fun p ℓ hne => by
             by_cases h0 : ℓ = ℓ_old
             · subst h0; simp
             · simp [beq_false_of_ne h0, beq_false_of_ne hne]
         dsimp only [SymBValEntry.substLoan]
-        iapply hstep.mpr; iexact H
+        isplitl [H]
+        · iapply hstep.mpr; iexact H
+        · iapply (OwnSymBInner_congr_ctx env (L₁ := L') (L₂ := L') (Γ₁ := Γ) (Γ₂ := Γ)
+            (Γ_symB₁ := Γ_symB.substLoan ℓ_new ℓ_old) (Γ_symB₂ := Γ_symB) (S₁ := S) (S₂ := S) γt
+            (e.inner.substLoan ℓ_new ℓ_old) (e.valSym.substLoan ℓ_new ℓ_old) e.origTy
+            (fun _ _ => rfl) (fun _ _ => rfl) (fun _ _ => rfl)).mpr
+          iapply (OwnSymBInner_substLoan env Γ Γ_symB S γt ℓ_new ℓ_old hL_new hL_ne
+            e.inner e.valSym e.origTy hfr.2).mpr
+          iexact Hin
     | F, F', .box inner, τ, v_llbc, hfresh, hfresh_symB, hF => by
       have hnot₁ : ∀ t ℓ σ snap, (SymVal.box inner).substLoan ℓ_new ℓ_old ≠ .bot t ∧
           (SymVal.box inner).substLoan ℓ_new ℓ_old ≠ .loanMut ℓ t ∧
@@ -1866,7 +2738,8 @@ mutual
         | Shared => unfold OwnValLoanFrac; rw [ownValLoanFracCore.eq_def, ownValLoanFracCore.eq_def]; exact .rfl
         | Mut =>
           have hL_eq := osib_substLoan_loan_eq hL_new hL_ne hne
-          have hfr_sb' : ∀ σ e, inner.containsSymB σ = true → Γ_symB.get? σ = some e → e.valSym.containsLoan ℓ_new = false :=
+          have hfr_sb' : ∀ σ e, inner.containsSymB σ = true → Γ_symB.get? σ = some e →
+              e.valSym.containsLoan ℓ_new = false ∧ e.inner.containsLoan ℓ_new = false :=
             fun σ e hs => hfresh_symB σ e (by simp [SymVal.containsSymB, hs])
           have ih := fun v_in => osib_ownVal_substLoan_symB_aux env L L' Γ Γ_symB S γt ℓ_new ℓ_old hL_new hL_ne
             F.atInner F'.atInner inner innerTy v_in hfresh.2 hfr_sb' (fun p ℓ' hne' => hF (0 :: p) ℓ' hne')
@@ -1894,7 +2767,7 @@ mutual
               isplit <;> iintro ⟨%ℓ_w, %p', %v_in, %hv, #Ha, Hdisj, Hpl, Hrec⟩ <;>
                 iexists ℓ_w, p', v_in <;> (isplitr; · { ipureintro; exact hv }) <;> (isplitr; · iexact Ha)
               · isplitl [Hdisj]
-                · icases Hdisj with ⟨%heq | ⟨%p_thin, %N, %arrMiniTy, %id, %off, #Ht, #Hpm, %hmeta, %hw, %hal, %hlen, %harrTy⟩⟩
+                · icases Hdisj with ⟨%heq | ⟨%p_thin, %N, %arrMiniTy, %id, %off, #Ht, #Hpm, %⟨hmeta, hw, hal, hlen, harrTy⟩⟩⟩
                   · ileft; ipureintro; exact heq
                   · iright; iexists p_thin, N, arrMiniTy, id, off
                     isplitr; · iexact Ht
@@ -1903,7 +2776,7 @@ mutual
                 isplitl [Hpl]; · iexact Hpl
                 iapply (ih v_in).mp; iexact Hrec
               · isplitl [Hdisj]
-                · icases Hdisj with ⟨%heq | ⟨%p_thin, %N, %arrMiniTy, %id, %off, #Ht, #Hpm, %hmeta, %hw, %hal, %hlen, %harrTy⟩⟩
+                · icases Hdisj with ⟨%heq | ⟨%p_thin, %N, %arrMiniTy, %id, %off, #Ht, #Hpm, %⟨hmeta, hw, hal, hlen, harrTy⟩⟩⟩
                   · ileft; ipureintro; exact heq
                   · iright; iexists p_thin, N, arrMiniTy, id, off
                     isplitr; · iexact Ht
@@ -1916,7 +2789,8 @@ mutual
       simp only [SymVal.containsLoan, Bool.or_eq_false_iff, beq_eq_false_iff_ne] at hfresh
       have hne : ℓ ≠ ℓ_new := hfresh.1.symm
       have hL_eq := osib_substLoan_loan_eq hL_new hL_ne hne
-      have hfr_sb' : ∀ σ e, snap.containsSymB σ = true → Γ_symB.get? σ = some e → e.valSym.containsLoan ℓ_new = false :=
+      have hfr_sb' : ∀ σ e, snap.containsSymB σ = true → Γ_symB.get? σ = some e →
+          e.valSym.containsLoan ℓ_new = false ∧ e.inner.containsLoan ℓ_new = false :=
         fun σ e hs => hfresh_symB σ e (by simp [SymVal.containsSymB, hs])
       rw [SymVal.substLoan.eq_def]
       cases hp : S.get? (L ℓ) with
@@ -1950,7 +2824,7 @@ mutual
       rw [SymVal.containsLoan] at hfresh
       have hm := osib_containsLoan_list_false hfresh
       have hfrB : ∀ f ∈ fs, ∀ σ e, f.containsSymB σ = true → Γ_symB.get? σ = some e →
-          e.valSym.containsLoan ℓ_new = false :=
+          e.valSym.containsLoan ℓ_new = false ∧ e.inner.containsLoan ℓ_new = false :=
         fun f hf σ e hs => hfresh_symB σ e (by
           simp only [SymVal.containsSymB, List.any_eq_true, List.mem_attach, _root_.true_and, Subtype.exists]
           exact ⟨f, hf, hs⟩)
@@ -2000,7 +2874,7 @@ mutual
       rw [SymVal.containsLoan] at hfresh
       have hm := osib_containsLoan_list_false hfresh
       have hfrB : ∀ f ∈ fs, ∀ σ e, f.containsSymB σ = true → Γ_symB.get? σ = some e →
-          e.valSym.containsLoan ℓ_new = false :=
+          e.valSym.containsLoan ℓ_new = false ∧ e.inner.containsLoan ℓ_new = false :=
         fun f hf σ e hs => hfresh_symB σ e (by
           simp only [SymVal.containsSymB, List.any_eq_true, List.mem_attach, _root_.true_and, Subtype.exists]
           exact ⟨f, hf, hs⟩)
@@ -2049,7 +2923,7 @@ mutual
       rw [SymVal.containsLoan] at hfresh
       have hm := osib_containsLoan_list_false hfresh
       have hfrB : ∀ f ∈ es, ∀ σ e, f.containsSymB σ = true → Γ_symB.get? σ = some e →
-          e.valSym.containsLoan ℓ_new = false :=
+          e.valSym.containsLoan ℓ_new = false ∧ e.inner.containsLoan ℓ_new = false :=
         fun f hf σ e hs => hfresh_symB σ e (by
           simp only [SymVal.containsSymB, List.any_eq_true, List.mem_attach, _root_.true_and, Subtype.exists]
           exact ⟨f, hf, hs⟩)
@@ -2085,7 +2959,7 @@ mutual
       rw [SymVal.containsLoan] at hfresh
       have hm := osib_containsLoan_list_false hfresh
       have hfrB : ∀ f ∈ es, ∀ σ e, f.containsSymB σ = true → Γ_symB.get? σ = some e →
-          e.valSym.containsLoan ℓ_new = false :=
+          e.valSym.containsLoan ℓ_new = false ∧ e.inner.containsLoan ℓ_new = false :=
         fun f hf σ e hs => hfresh_symB σ e (by
           simp only [SymVal.containsSymB, List.any_eq_true, List.mem_attach, _root_.true_and, Subtype.exists]
           exact ⟨f, hf, hs⟩)
@@ -2138,7 +3012,7 @@ mutual
       ∀ (F F' : BorShrFracMap) (k : Nat) (fs : List SymVal) (τs : List SymTy) (vs : List LLBCVal),
         (∀ f ∈ fs, f.containsLoan ℓ_new = false) →
         (∀ f ∈ fs, ∀ σ e, f.containsSymB σ = true → Γ_symB.get? σ = some e →
-          e.valSym.containsLoan ℓ_new = false) →
+          e.valSym.containsLoan ℓ_new = false ∧ e.inner.containsLoan ℓ_new = false) →
         (∀ p ℓ, ℓ ≠ ℓ_new → F'.get? p (if ℓ == ℓ_old then ℓ_new else ℓ) = F.get? p ℓ) →
         OwnValLoanFracList env L' Γ (Γ_symB.substLoan ℓ_new ℓ_old) S γt F' k
             (fs.map (SymVal.substLoan ℓ_new ℓ_old)) τs vs ⊣⊢@{IProp GF}
@@ -2184,7 +3058,7 @@ theorem OwnValLoanFrac_substLoan_symB (env : HiTypeEnv T GF Eff pc)
     (hL_new : L' ℓ_new = L ℓ_old) (hL_ne : ∀ ℓ, ℓ ≠ ℓ_new → L' ℓ = L ℓ)
     (hfresh : v_sym.containsLoan ℓ_new = false)
     (hfresh_symB : ∀ σ e, v_sym.containsSymB σ = true → Γ_symB.get? σ = some e →
-      e.valSym.containsLoan ℓ_new = false)
+      e.valSym.containsLoan ℓ_new = false ∧ e.inner.containsLoan ℓ_new = false)
     (hF : ∀ p ℓ, ℓ ≠ ℓ_new → F'.get? p (if ℓ == ℓ_old then ℓ_new else ℓ) = F.get? p ℓ) :
     OwnValLoanFrac env L' Γ (Γ_symB.substLoan ℓ_new ℓ_old) S γt F'
         (v_sym.substLoan ℓ_new ℓ_old) τ v_llbc ⊣⊢@{IProp GF}
@@ -2200,7 +3074,7 @@ theorem OwnValLoanFracList_substLoan_symB (env : HiTypeEnv T GF Eff pc)
     (F F' : BorShrFracMap) (k : Nat) (fs : List SymVal) (τs : List SymTy) (vs : List LLBCVal)
     (hfresh : ∀ f ∈ fs, f.containsLoan ℓ_new = false)
     (hfresh_symB : ∀ f ∈ fs, ∀ σ e, f.containsSymB σ = true → Γ_symB.get? σ = some e →
-      e.valSym.containsLoan ℓ_new = false)
+      e.valSym.containsLoan ℓ_new = false ∧ e.inner.containsLoan ℓ_new = false)
     (hF : ∀ p ℓ, ℓ ≠ ℓ_new → F'.get? p (if ℓ == ℓ_old then ℓ_new else ℓ) = F.get? p ℓ) :
     OwnValLoanFracList env L' Γ (Γ_symB.substLoan ℓ_new ℓ_old) S γt F' k
         (fs.map (SymVal.substLoan ℓ_new ℓ_old)) τs vs ⊣⊢@{IProp GF}
@@ -2216,7 +3090,7 @@ theorem OwnValLoanFrac_substLoan_rename_symB (env : HiTypeEnv T GF Eff pc)
     (hL_new : L' ℓ_new = L ℓ_old) (hL_ne : ∀ ℓ, ℓ ≠ ℓ_new → L' ℓ = L ℓ)
     (hfresh : v_sym.containsLoan ℓ_new = false)
     (hfresh_symB : ∀ σ e, v_sym.containsSymB σ = true → Γ_symB.get? σ = some e →
-      e.valSym.containsLoan ℓ_new = false) :
+      e.valSym.containsLoan ℓ_new = false ∧ e.inner.containsLoan ℓ_new = false) :
     OwnValLoanFrac env L' Γ (Γ_symB.substLoan ℓ_new ℓ_old) S γt (F.renameLoan ℓ_new ℓ_old)
         (v_sym.substLoan ℓ_new ℓ_old) τ v_llbc ⊣⊢@{IProp GF}
       OwnValLoanFrac env L Γ Γ_symB S γt F v_sym τ v_llbc :=
@@ -2236,7 +3110,7 @@ theorem DropGlueRootSlot_substLoan (env : HiTypeEnv T GF Eff pc)
     (hptr_ne_old : cfg.ptrLoan ≠ ℓ_old) (hptr_ne_new : cfg.ptrLoan ≠ ℓ_new)
     (hfresh : slot.containsLoan ℓ_new = false)
     (hfresh_symB : ∀ σ e v, slot = .live v → v.containsSymB σ = true →
-      Γ_symB.get? σ = some e → e.valSym.containsLoan ℓ_new = false) :
+      Γ_symB.get? σ = some e → e.valSym.containsLoan ℓ_new = false ∧ e.inner.containsLoan ℓ_new = false) :
     DropGlueRootSlot env L' Γ (Γ_symB.substLoan ℓ_new ℓ_old) S γt γf fr (F_1.renameLoan ℓ_new ℓ_old) cfg
         (slot.substLoan ℓ_new ℓ_old) ⊣⊢@{IProp GF}
       DropGlueRootSlot env L Γ Γ_symB S γt γf fr F_1 cfg slot := by
@@ -2252,10 +3126,11 @@ theorem DropGlueRootSlot_substLoan (env : HiTypeEnv T GF Eff pc)
       · subst hℓ_eq; simp only [beq_false_of_ne hptr_ne_old, Bool.false_eq_true, ↓reduceIte]
         have hfr_in : v_in.containsLoan ℓ_new = false := by
           simpa [LocalSlot.containsLoan, SymVal.containsLoan, beq_false_of_ne hptr_ne_new.symm] using hfresh
-        have hfr_sb : ∀ σ e, v_in.containsSymB σ = true → Γ_symB.get? σ = some e → e.valSym.containsLoan ℓ_new = false :=
+        have hfr_sb : ∀ σ e, v_in.containsSymB σ = true → Γ_symB.get? σ = some e →
+            e.valSym.containsLoan ℓ_new = false ∧ e.inner.containsLoan ℓ_new = false :=
           fun σ e hs hg => hfresh_symB σ e (.borrowMut cfg.ptrLoan v_in) rfl (by simpa [SymVal.containsSymB] using hs) hg
         exact BI.sep_congr .rfl (BI.exists_congr fun v_llbc => BI.sep_congr .rfl
-          (OwnValLoanFrac_substLoan_rename_symB env Γ Γ_symB S γt F_1 v_in cfg.innerSymTy v_llbc
+          (OwnValLoanFrac_substLoan_rename_symB env Γ Γ_symB S γt F_1.atInner v_in cfg.innerSymTy v_llbc
             ℓ_new ℓ_old hL_new hL_ne hfr_in hfr_sb))
       · have hne_sub : (if ℓ == ℓ_old then ℓ_new else ℓ) ≠ cfg.ptrLoan := by
           split; exact hptr_ne_new.symm; exact hℓ_eq
@@ -2279,7 +3154,7 @@ theorem OwnLocalSlot_substLoan (env : HiTypeEnv T GF Eff pc)
     (hptr_ne : ∀ cfg, dropRoot? = some cfg → cfg.ptrLoan ≠ ℓ_old ∧ cfg.ptrLoan ≠ ℓ_new)
     (hfresh : slot.containsLoan ℓ_new = false)
     (hfresh_symB : ∀ σ e v, slot = .live v → v.containsSymB σ = true →
-      Γ_symB.get? σ = some e → e.valSym.containsLoan ℓ_new = false) :
+      Γ_symB.get? σ = some e → e.valSym.containsLoan ℓ_new = false ∧ e.inner.containsLoan ℓ_new = false) :
     OwnLocalSlot env L' Γ (Γ_symB.substLoan ℓ_new ℓ_old) S γt γf fr localTy? localPty? argCount
         (fun y => (F_loc y).renameLoan ℓ_new ℓ_old) dropRoot? llbcLoc x (slot.substLoan ℓ_new ℓ_old) ⊣⊢@{IProp GF}
       OwnLocalSlot env L Γ Γ_symB S γt γf fr localTy? localPty? argCount F_loc dropRoot? llbcLoc x slot := by
@@ -2324,7 +3199,7 @@ theorem OwnLocalSlots_substLoan (env : HiTypeEnv T GF Eff pc)
     (hfresh : ∀ x s, Ω.getLocal? x = some s → s.containsLoan ℓ_new = false)
     (hfresh_symB : ∀ x v, Ω.getLocal? x = some (.live v) →
       ∀ σ e, v.containsSymB σ = true → Γ_symB.get? σ = some e →
-        e.valSym.containsLoan ℓ_new = false) :
+        e.valSym.containsLoan ℓ_new = false ∧ e.inner.containsLoan ℓ_new = false) :
     OwnLocalSlots env L' Γ (Γ_symB.substLoan ℓ_new ℓ_old) S γt γf fr localTy? localPty? argCount
         (fun y => (F_loc y).renameLoan ℓ_new ℓ_old) dropRoot? llbcLoc (Ω.substLoan ℓ_new ℓ_old) ⊣⊢@{IProp GF}
       OwnLocalSlots env L Γ Γ_symB S γt γf fr localTy? localPty? argCount F_loc dropRoot? llbcLoc Ω := by
@@ -2349,7 +3224,7 @@ theorem OwnAnonSlot_substLoan (env : HiTypeEnv T GF Eff pc)
     (hL_new : L' ℓ_new = L ℓ_old) (hL_ne : ∀ ℓ, ℓ ≠ ℓ_new → L' ℓ = L ℓ)
     (hfresh : v_sym.containsLoan ℓ_new = false)
     (hfresh_symB : ∀ σ e, v_sym.containsSymB σ = true → Γ_symB.get? σ = some e →
-      e.valSym.containsLoan ℓ_new = false) :
+      e.valSym.containsLoan ℓ_new = false ∧ e.inner.containsLoan ℓ_new = false) :
     OwnAnonSlot env L' Γ (Γ_symB.substLoan ℓ_new ℓ_old) S γt anonTy?
         (fun w => (F_anon w).renameLoan ℓ_new ℓ_old) llbcAnon u (v_sym.substLoan ℓ_new ℓ_old) ⊣⊢@{IProp GF}
       OwnAnonSlot env L Γ Γ_symB S γt anonTy? F_anon llbcAnon u v_sym := by
@@ -2369,7 +3244,7 @@ theorem OwnAnonSlots_substLoan (env : HiTypeEnv T GF Eff pc)
     (hfresh : ∀ u v, Ω.getAnon? u = some v → v.containsLoan ℓ_new = false)
     (hfresh_symB : ∀ u v, Ω.getAnon? u = some v →
       ∀ σ e, v.containsSymB σ = true → Γ_symB.get? σ = some e →
-        e.valSym.containsLoan ℓ_new = false) :
+        e.valSym.containsLoan ℓ_new = false ∧ e.inner.containsLoan ℓ_new = false) :
     OwnAnonSlots env L' Γ (Γ_symB.substLoan ℓ_new ℓ_old) S γt anonTy?
         (fun w => (F_anon w).renameLoan ℓ_new ℓ_old) llbcAnon (Ω.substLoan ℓ_new ℓ_old) ⊣⊢@{IProp GF}
       OwnAnonSlots env L Γ Γ_symB S γt anonTy? F_anon llbcAnon Ω := by
@@ -2396,6 +3271,23 @@ private example {T : Type} [Target T] {GF : BundledGFunctors} {hlc : HasLC} [Inv
     BoxDerefPtrCoherence ctx.env fr ctx.localPty? llbcLoc llbcAnon Ω ⊢@{IProp GF}
       BoxDerefPtrCoherence ctx.env fr ctx.localPty? llbcLoc llbcAnon (Ω.substLoan ℓ_new ℓ_old) :=
   BoxDerefPtrCoherence_substLoan ctx.env fr ctx.localPty? llbcLoc llbcAnon Ω ℓ_new ℓ_old
+
+private example {Eff : _root_.ITree.Effect.{0}} {krate : Crate} {opaqueAdts : List TypeDeclId}
+    {fd : FunDecl} {ctx : PolyTyCtx Eff krate fd} {sglob : StaticGlobalSig Eff krate fd ctx}
+    {Ω : SymState} {Γ : SymValEnv ctx} (ℓ_new ℓ_old ℓ : LLBC.Loan) (ρ : RegionVar)
+    (ty_b τ ty_s : SymTy) {a' : ctx.carrier ty_s}
+    (huniq : Ω.UniqueLoanDefs) (hfresh : Ω.LoanFresh ℓ_new)
+    (hstat : StaticGlobalSigValid Ω sglob) (hno_old_stat : Ω.getStaticLoan? ℓ_old = none)
+    (hst : Ω.getStaticLoan? ℓ = some ty_s)
+    (hnotGlob : ∀ gid entry, sglob gid = some entry → entry.loanId ≠ ℓ)
+    (hget : Γ.stat ℓ ty_s = some a') (heqTy : ty_s.eqUpToRegions τ = true)
+    (heq : ctx.carrier ty_s = ctx.carrier τ) :
+    EvalSymVal krate opaqueAdts ctx sglob (Ω.substLoan ℓ_new ℓ_old) Γ
+      ((SymVal.borrowShr ℓ ty_b).substLoan ℓ_new ℓ_old) (.ref ρ τ .Shared)
+      (cast ((ctx.carrier_ref ρ τ .Shared).trans heq.symm).symm a') :=
+  EvalSymVal_substLoan ℓ_new ℓ_old huniq hfresh hstat hno_old_stat
+    (.borrowShrDynStatic hst hnotGlob hget heqTy heq)
+    ⟨by simp [SymVal.containsLoanShr], by simp [SymVal.containsBorrowShrRes]; intro heq0; subst heq0; exact hfresh (Or.inr (Or.inr (Or.inl (by simp [hst]))))⟩
 
 end SubstCoreCanaries
 

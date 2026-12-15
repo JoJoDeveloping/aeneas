@@ -33,7 +33,13 @@ namespace Aeneas.IrisWP
 
 open _root_.Iris _root_.Iris.Std _root_.Iris.Algebra _root_.Iris.BI _root_.Iris.ProofMode
 open _root_.IrisITree
-open _root_.Specr _root_.MiniRust _root_.MiniRust.Poly _root_.MiniRust.Iris _root_.MiniRust.LLBC
+open _root_.Specr _root_.MiniRust _root_.MiniRust.Poly _root_.MiniRust.Iris
+open _root_.MiniRust.LLBC (TypeDeclId FunDeclId GlobalDeclId TraitDeclId TraitImplId VariantId
+  FieldId LocalId BbId TypeVarId ConstVarId TraitClauseId AssocTypeId AssocConstId MethodId IntTy
+  UIntTy IntegerTy IntegerValue ScalarTy TargetInfo RefKind BuiltinTy DbVar OverflowMode BinOp
+  BorrowKind BuiltinFunId NullOp DropKind ItemMeta MarkerTraits GlobalReloc RawDiscriminator
+  RawReprOptions RuntimeChecks TypePattern FnPtr)
+open _root_.MiniRust.LLBC.Reg (Crate FunDecl)
 open _root_.LLBC _root_.LLBC.Poly _root_.LLBC.IrisExt _root_.LLBC.Showcases
 open _root_.Aeneas.HiRel _root_.Aeneas.Stdlib _root_.Aeneas.Sym _root_.Aeneas.ITree
 
@@ -299,7 +305,7 @@ noncomputable def DropGlueRootSlot (env : HiTypeEnv T GF Eff pc) (L : LLBC.Loan 
       iprop(⌜ℓ = cfg.ptrLoan⌝ ∗
         ∃ v_in_llbc : LLBCVal,
           cfg.H_ty.semInterp.ownPlace γt cfg.p_target v_in_llbc ∗
-          OwnValLoanFrac env L Γ Γ_symB S γt F_1 v_in cfg.innerSymTy v_in_llbc)
+          OwnValLoanFrac env L Γ Γ_symB S γt F_1.atInner v_in cfg.innerSymTy v_in_llbc)
     | .live (.bot _) => cfg.H_ty.deinitPlace cfg.p_target
     | .dead _ => cfg.H_ty.deinitPlace cfg.p_target
     | _ => iprop(⌜False⌝))
@@ -321,7 +327,7 @@ theorem DropGlueRootSlot_live_borrowMut_iff (env : HiTypeEnv T GF Eff pc)
       ⌜ℓ = cfg.ptrLoan⌝ ∗
       (∃ v_in_llbc : LLBCVal,
         cfg.H_ty.semInterp.ownPlace γt cfg.p_target v_in_llbc ∗
-        OwnValLoanFrac env L Γ Γ_symB S γt F_1 v_in cfg.innerSymTy v_in_llbc) := by
+        OwnValLoanFrac env L Γ Γ_symB S γt F_1.atInner v_in cfg.innerSymTy v_in_llbc) := by
   unfold DropGlueRootSlot; exact .rfl
 
 /-- Construct `DropGlueRootSlot` at `drop_glue` entry (`InitSymDropGlue`: `.live (.borrowMut cfg.ptrLoan v_in)`). -/
@@ -337,7 +343,7 @@ theorem DropGlueRootSlot_of_init (env : HiTypeEnv T GF Eff pc) (L : LLBC.Loan �
       locOwn (GF := GF) γf (.alloc id₁) cfg.rawPtrPty (.rawPtr cfg.p_target.ptr) -∗
       (L cfg.ptrLoan ↦addr cfg.p_target) -∗
       cfg.H_ty.semInterp.ownPlace γt cfg.p_target v_in_llbc -∗
-      OwnValLoanFrac env L Γ Γ_symB S γt F_1 v_in cfg.innerSymTy v_in_llbc -∗
+      OwnValLoanFrac env L Γ Γ_symB S γt F_1.atInner v_in cfg.innerSymTy v_in_llbc -∗
       DropGlueRootSlot env L Γ Γ_symB S γt γf fr F_1 cfg (.live (.borrowMut cfg.ptrLoan v_in)) := by
   iintro #Hloc Hown #Haddr Hin Hfrac
   iapply (DropGlueRootSlot_live_borrowMut_iff env L Γ Γ_symB S γt γf fr F_1 cfg cfg.ptrLoan v_in).mpr
@@ -370,7 +376,7 @@ theorem DropGlueRootSlot_extract_final_deinit (env : HiTypeEnv T GF Eff pc)
       cfg.H_ty.deinitPlace cfg.p_target := by
   refine (DropGlueRootSlot_live_borrowMut_iff env L Γ Γ_symB S γt γf fr F_1 cfg ℓ (.bot ty_b)).1.trans ?_
   iintro ⟨Hphys, #Haddr, %hℓ, %v_llbc, Hpl, Hfrac⟩
-  icases (OwnValLoanFrac_bot_iff env L Γ Γ_symB S γt F_1 ty_b cfg.innerSymTy v_llbc).mp $$ Hfrac with %hv
+  icases (OwnValLoanFrac_bot_iff env L Γ Γ_symB S γt F_1.atInner ty_b cfg.innerSymTy v_llbc).mp $$ Hfrac with %hv
   subst hv
   isplitl [Hphys]; · iexact Hphys
   isplitr; · iexact Haddr
@@ -405,9 +411,11 @@ theorem DropGlueRootSlot_congr_ctx (env : HiTypeEnv T GF Eff pc)
     (hΓ : ∀ σ, slot.containsSym σ = true → Γ₁.get? σ = Γ₂.get? σ)
     (hΓ_symB : ∀ σ v, slot = .live v → v.containsSymB σ = true → Γ_symB₁.get? σ = Γ_symB₂.get? σ)
     (hSymB_ext : ∀ σ e v, slot = .live v → v.containsSymB σ = true → Γ_symB₁.get? σ = some e →
-      (∀ ℓ, e.valSym.containsLoan ℓ = true → L₁ ℓ = L₂ ℓ) ∧
-      (∀ σ', e.valSym.containsSym σ' = true → Γ₁.get? σ' = Γ₂.get? σ') ∧
-      (∀ ℓ, (e.valSym.containsLoanShr ℓ = true ∨ e.valSym.containsBorrowShrRes ℓ = true) →
+      (∀ ℓ, (e.valSym.containsLoan ℓ = true ∨ e.inner.containsLoan ℓ = true) → L₁ ℓ = L₂ ℓ) ∧
+      (∀ σ', (e.valSym.containsSym σ' = true ∨ e.inner.containsPlainSym σ' = true) →
+        Γ₁.get? σ' = Γ₂.get? σ') ∧
+      (∀ ℓ, (e.valSym.containsLoanShr ℓ = true ∨ e.valSym.containsBorrowShrRes ℓ = true ∨
+          e.inner.containsLoanShr ℓ = true ∨ e.inner.containsBorrowShrRes ℓ = true) →
         S₁.get? (L₁ ℓ) = S₂.get? (L₂ ℓ)))
     (hS : ∀ ℓ v, slot = .live v → (v.containsLoanShr ℓ = true ∨ v.containsBorrowShrRes ℓ = true) →
       S₁.get? (L₁ ℓ) = S₂.get? (L₂ ℓ))
@@ -431,7 +439,7 @@ theorem DropGlueRootSlot_congr_ctx (env : HiTypeEnv T GF Eff pc)
         (fun ℓ' ho => hS ℓ' (.borrowMut ℓ v_in) rfl
           (ho.elim (fun h => Or.inl (by simp [SymVal.containsLoanShr, h]))
             (fun h => Or.inr (by simp [SymVal.containsBorrowShrRes, h]))))
-        hF
+        (fun p ℓ => hF (0 :: p) ℓ)
     | bot _ => exact .rfl
     | bool _ | int _ _ | char _ | fnDef _ | tuple _ | variant _ _ _ _ | array _ _
     | slice _ _ | box _ | boxDerefPtr _ _ | loanMut _ _ | loanShr _ _
@@ -447,7 +455,8 @@ theorem DropGlueRootSlot_substLoan_rename (env : HiTypeEnv T GF Eff pc)
     (hptr_ne_old : cfg.ptrLoan ≠ ℓ_old) (hptr_ne_new : cfg.ptrLoan ≠ ℓ_new)
     (hfresh : slot.containsLoan ℓ_new = false)
     (hfresh_symB : ∀ σ e v, slot = .live v → v.containsSymB σ = true →
-      Γ_symB.get? σ = some e → e.valSym.containsLoan ℓ_new = false) :
+      Γ_symB.get? σ = some e →
+      e.valSym.containsLoan ℓ_new = false ∧ e.inner.containsLoan ℓ_new = false) :
     DropGlueRootSlot env L' Γ Γ_symB S γt γf fr (F_1.renameLoan ℓ_new ℓ_old) cfg
         (slot.substLoan ℓ_new ℓ_old) ⊣⊢@{IProp GF}
       DropGlueRootSlot env L Γ Γ_symB S γt γf fr F_1 cfg slot := by
@@ -466,11 +475,11 @@ theorem DropGlueRootSlot_substLoan_rename (env : HiTypeEnv T GF Eff pc)
         have hfr_in : v_in.containsLoan ℓ_new = false := by
           simpa [LocalSlot.containsLoan, SymVal.containsLoan, beq_false_of_ne hptr_ne_new.symm] using hfresh
         have hfr_sb : ∀ σ e, v_in.containsSymB σ = true → Γ_symB.get? σ = some e →
-            e.valSym.containsLoan ℓ_new = false :=
+            e.valSym.containsLoan ℓ_new = false ∧ e.inner.containsLoan ℓ_new = false :=
           fun σ e hs hg => hfresh_symB σ e (.borrowMut cfg.ptrLoan v_in) rfl
             (by simpa [SymVal.containsSymB] using hs) hg
         exact BI.sep_congr .rfl (BI.exists_congr fun v_llbc => BI.sep_congr .rfl
-          (OwnValLoanFrac_substLoan_rename env Γ Γ_symB S γt F_1 v_in cfg.innerSymTy v_llbc
+          (OwnValLoanFrac_substLoan_rename env Γ Γ_symB S γt F_1.atInner v_in cfg.innerSymTy v_llbc
             ℓ_new ℓ_old hL_new hL_ne hfr_in hfr_sb))
       · have hne_sub : (if ℓ == ℓ_old then ℓ_new else ℓ) ≠ cfg.ptrLoan := by
           split
@@ -510,7 +519,7 @@ theorem lupd_dropGlueRootSlot_acc (env : HiTypeEnv T GF Eff pc)
           (L cfg.ptrLoan ↦addr cfg.p_target) ∗
           (∃ v_in_llbc : LLBCVal,
             cfg.H_ty.semInterp.ownPlace γt cfg.p_target v_in_llbc ∗
-            OwnValLoanFrac env L Γ Γ_symB S γt F_1 v_in cfg.innerSymTy v_in_llbc) ∗
+            OwnValLoanFrac env L Γ Γ_symB S γt F_1.atInner v_in cfg.innerSymTy v_in_llbc) ∗
           (∀ (L' : LLBC.Loan → LLBC.Loan) (Γ' : SymValTypedEnv T GF Eff pc)
              (Γ_symB' : SymBValEnv) (S' : ShrLoanPin T GF Eff pc)
              (fr' : StackFrame (BasicMem T)) (F_1' : BorShrFracMap)
@@ -518,7 +527,7 @@ theorem lupd_dropGlueRootSlot_acc (env : HiTypeEnv T GF Eff pc)
             ⌜L' cfg.ptrLoan = L cfg.ptrLoan ∧ FramePreservesLocal fr fr' 1⌝ -∗
             ownValPlace env.hκ.toInstCtx γt (stackPlace id₁ ba₁) cfg.rawPtrPty (.rawPtr cfg.p_target.ptr) -∗
             cfg.H_ty.semInterp.ownPlace γt cfg.p_target v_in_llbc' -∗
-            OwnValLoanFrac env L' Γ' Γ_symB' S' γt F_1' v_in' cfg.innerSymTy v_in_llbc' -∗
+            OwnValLoanFrac env L' Γ' Γ_symB' S' γt F_1'.atInner v_in' cfg.innerSymTy v_in_llbc' -∗
             LUpd1 env.hκ.toInstCtx γt γf E' F'
               (DropGlueRootSlot env L' Γ' Γ_symB' S' γt γf fr' F_1' cfg
                 (.live (.borrowMut cfg.ptrLoan v_in')))))) := by
@@ -757,9 +766,11 @@ theorem OwnLocalSlot_congr_ctx (env : HiTypeEnv T GF Eff pc)
     (hΓ : ∀ σ, slot.containsSym σ = true → Γ₁.get? σ = Γ₂.get? σ)
     (hΓ_symB : ∀ σ v, slot = .live v → v.containsSymB σ = true → Γ_symB₁.get? σ = Γ_symB₂.get? σ)
     (hSymB_ext : ∀ σ e v, slot = .live v → v.containsSymB σ = true → Γ_symB₁.get? σ = some e →
-      (∀ ℓ, e.valSym.containsLoan ℓ = true → L₁ ℓ = L₂ ℓ) ∧
-      (∀ σ', e.valSym.containsSym σ' = true → Γ₁.get? σ' = Γ₂.get? σ') ∧
-      (∀ ℓ, (e.valSym.containsLoanShr ℓ = true ∨ e.valSym.containsBorrowShrRes ℓ = true) →
+      (∀ ℓ, (e.valSym.containsLoan ℓ = true ∨ e.inner.containsLoan ℓ = true) → L₁ ℓ = L₂ ℓ) ∧
+      (∀ σ', (e.valSym.containsSym σ' = true ∨ e.inner.containsPlainSym σ' = true) →
+        Γ₁.get? σ' = Γ₂.get? σ') ∧
+      (∀ ℓ, (e.valSym.containsLoanShr ℓ = true ∨ e.valSym.containsBorrowShrRes ℓ = true ∨
+          e.inner.containsLoanShr ℓ = true ∨ e.inner.containsBorrowShrRes ℓ = true) →
         S₁.get? (L₁ ℓ) = S₂.get? (L₂ ℓ)))
     (hS : ∀ ℓ v, slot = .live v → (v.containsLoanShr ℓ = true ∨ v.containsBorrowShrRes ℓ = true) →
       S₁.get? (L₁ ℓ) = S₂.get? (L₂ ℓ))
@@ -807,7 +818,8 @@ theorem OwnLocalSlot_substLoan_rename (env : HiTypeEnv T GF Eff pc)
     (hptr_ne : ∀ cfg, dropRoot? = some cfg → cfg.ptrLoan ≠ ℓ_old ∧ cfg.ptrLoan ≠ ℓ_new)
     (hfresh : slot.containsLoan ℓ_new = false)
     (hfresh_symB : ∀ σ e v, slot = .live v → v.containsSymB σ = true →
-      Γ_symB.get? σ = some e → e.valSym.containsLoan ℓ_new = false) :
+      Γ_symB.get? σ = some e →
+      e.valSym.containsLoan ℓ_new = false ∧ e.inner.containsLoan ℓ_new = false) :
     OwnLocalSlot env L' Γ Γ_symB S γt γf fr localTy? localPty? argCount
         (fun y => (F_loc y).renameLoan ℓ_new ℓ_old) dropRoot? llbcLoc x (slot.substLoan ℓ_new ℓ_old) ⊣⊢@{IProp GF}
       OwnLocalSlot env L Γ Γ_symB S γt γf fr localTy? localPty? argCount F_loc dropRoot? llbcLoc x slot := by
@@ -981,9 +993,11 @@ theorem OwnLocalSlots_congr_ctx (env : HiTypeEnv T GF Eff pc)
       ∀ σ, v.containsSymB σ = true → Γ_symB₁.get? σ = Γ_symB₂.get? σ)
     (hSymB_ext : ∀ x v, Ω.getLocal? x = some (.live v) →
       ∀ σ e, v.containsSymB σ = true → Γ_symB₁.get? σ = some e →
-        (∀ ℓ, e.valSym.containsLoan ℓ = true → L₁ ℓ = L₂ ℓ) ∧
-        (∀ σ', e.valSym.containsSym σ' = true → Γ₁.get? σ' = Γ₂.get? σ') ∧
-        (∀ ℓ, (e.valSym.containsLoanShr ℓ = true ∨ e.valSym.containsBorrowShrRes ℓ = true) →
+        (∀ ℓ, (e.valSym.containsLoan ℓ = true ∨ e.inner.containsLoan ℓ = true) → L₁ ℓ = L₂ ℓ) ∧
+        (∀ σ', (e.valSym.containsSym σ' = true ∨ e.inner.containsPlainSym σ' = true) →
+          Γ₁.get? σ' = Γ₂.get? σ') ∧
+        (∀ ℓ, (e.valSym.containsLoanShr ℓ = true ∨ e.valSym.containsBorrowShrRes ℓ = true ∨
+            e.inner.containsLoanShr ℓ = true ∨ e.inner.containsBorrowShrRes ℓ = true) →
           S₁.get? (L₁ ℓ) = S₂.get? (L₂ ℓ)))
     (hS : ∀ x v, Ω.getLocal? x = some (.live v) →
       ∀ ℓ, (v.containsLoanShr ℓ = true ∨ v.containsBorrowShrRes ℓ = true) →
@@ -1015,7 +1029,7 @@ theorem OwnLocalSlots_substLoan_rename (env : HiTypeEnv T GF Eff pc)
     (hfresh : ∀ x s, Ω.getLocal? x = some s → s.containsLoan ℓ_new = false)
     (hfresh_symB : ∀ x v, Ω.getLocal? x = some (.live v) →
       ∀ σ e, v.containsSymB σ = true → Γ_symB.get? σ = some e →
-        e.valSym.containsLoan ℓ_new = false) :
+        e.valSym.containsLoan ℓ_new = false ∧ e.inner.containsLoan ℓ_new = false) :
     OwnLocalSlots env L' Γ Γ_symB S γt γf fr localTy? localPty? argCount
         (fun y => (F_loc y).renameLoan ℓ_new ℓ_old) dropRoot? llbcLoc (Ω.substLoan ℓ_new ℓ_old) ⊣⊢@{IProp GF}
       OwnLocalSlots env L Γ Γ_symB S γt γf fr localTy? localPty? argCount F_loc dropRoot? llbcLoc Ω := by
@@ -1312,9 +1326,11 @@ theorem OwnAnonSlot_congr_ctx (env : HiTypeEnv T GF Eff pc)
     (hΓ : ∀ σ, v_sym.containsSym σ = true → Γ₁.get? σ = Γ₂.get? σ)
     (hΓ_symB : ∀ σ, v_sym.containsSymB σ = true → Γ_symB₁.get? σ = Γ_symB₂.get? σ)
     (hSymB_ext : ∀ σ e, v_sym.containsSymB σ = true → Γ_symB₁.get? σ = some e →
-      (∀ ℓ, e.valSym.containsLoan ℓ = true → L₁ ℓ = L₂ ℓ) ∧
-      (∀ σ', e.valSym.containsSym σ' = true → Γ₁.get? σ' = Γ₂.get? σ') ∧
-      (∀ ℓ, (e.valSym.containsLoanShr ℓ = true ∨ e.valSym.containsBorrowShrRes ℓ = true) →
+      (∀ ℓ, (e.valSym.containsLoan ℓ = true ∨ e.inner.containsLoan ℓ = true) → L₁ ℓ = L₂ ℓ) ∧
+      (∀ σ', (e.valSym.containsSym σ' = true ∨ e.inner.containsPlainSym σ' = true) →
+        Γ₁.get? σ' = Γ₂.get? σ') ∧
+      (∀ ℓ, (e.valSym.containsLoanShr ℓ = true ∨ e.valSym.containsBorrowShrRes ℓ = true ∨
+          e.inner.containsLoanShr ℓ = true ∨ e.inner.containsBorrowShrRes ℓ = true) →
         S₁.get? (L₁ ℓ) = S₂.get? (L₂ ℓ)))
     (hS : ∀ ℓ, (v_sym.containsLoanShr ℓ = true ∨ v_sym.containsBorrowShrRes ℓ = true) →
       S₁.get? (L₁ ℓ) = S₂.get? (L₂ ℓ))
@@ -1335,7 +1351,7 @@ theorem OwnAnonSlot_substLoan_rename (env : HiTypeEnv T GF Eff pc)
     (hL_new : L' ℓ_new = L ℓ_old) (hL_ne : ∀ ℓ, ℓ ≠ ℓ_new → L' ℓ = L ℓ)
     (hfresh : v_sym.containsLoan ℓ_new = false)
     (hfresh_symB : ∀ σ e, v_sym.containsSymB σ = true → Γ_symB.get? σ = some e →
-      e.valSym.containsLoan ℓ_new = false) :
+      e.valSym.containsLoan ℓ_new = false ∧ e.inner.containsLoan ℓ_new = false) :
     OwnAnonSlot env L' Γ Γ_symB S γt anonTy?
         (fun w => (F_anon w).renameLoan ℓ_new ℓ_old) llbcAnon u (v_sym.substLoan ℓ_new ℓ_old) ⊣⊢@{IProp GF}
       OwnAnonSlot env L Γ Γ_symB S γt anonTy? F_anon llbcAnon u v_sym := by
@@ -1436,9 +1452,11 @@ theorem OwnAnonSlots_congr_ctx (env : HiTypeEnv T GF Eff pc)
       ∀ σ, v.containsSymB σ = true → Γ_symB₁.get? σ = Γ_symB₂.get? σ)
     (hSymB_ext : ∀ u v, Ω.getAnon? u = some v →
       ∀ σ e, v.containsSymB σ = true → Γ_symB₁.get? σ = some e →
-        (∀ ℓ, e.valSym.containsLoan ℓ = true → L₁ ℓ = L₂ ℓ) ∧
-        (∀ σ', e.valSym.containsSym σ' = true → Γ₁.get? σ' = Γ₂.get? σ') ∧
-        (∀ ℓ, (e.valSym.containsLoanShr ℓ = true ∨ e.valSym.containsBorrowShrRes ℓ = true) →
+        (∀ ℓ, (e.valSym.containsLoan ℓ = true ∨ e.inner.containsLoan ℓ = true) → L₁ ℓ = L₂ ℓ) ∧
+        (∀ σ', (e.valSym.containsSym σ' = true ∨ e.inner.containsPlainSym σ' = true) →
+          Γ₁.get? σ' = Γ₂.get? σ') ∧
+        (∀ ℓ, (e.valSym.containsLoanShr ℓ = true ∨ e.valSym.containsBorrowShrRes ℓ = true ∨
+            e.inner.containsLoanShr ℓ = true ∨ e.inner.containsBorrowShrRes ℓ = true) →
           S₁.get? (L₁ ℓ) = S₂.get? (L₂ ℓ)))
     (hS : ∀ u v, Ω.getAnon? u = some v →
       ∀ ℓ, (v.containsLoanShr ℓ = true ∨ v.containsBorrowShrRes ℓ = true) →
@@ -1465,7 +1483,7 @@ theorem OwnAnonSlots_substLoan_rename (env : HiTypeEnv T GF Eff pc)
     (hfresh : ∀ u v, Ω.getAnon? u = some v → v.containsLoan ℓ_new = false)
     (hfresh_symB : ∀ u v, Ω.getAnon? u = some v →
       ∀ σ e, v.containsSymB σ = true → Γ_symB.get? σ = some e →
-        e.valSym.containsLoan ℓ_new = false) :
+        e.valSym.containsLoan ℓ_new = false ∧ e.inner.containsLoan ℓ_new = false) :
     OwnAnonSlots env L' Γ Γ_symB S γt anonTy?
         (fun w => (F_anon w).renameLoan ℓ_new ℓ_old) llbcAnon (Ω.substLoan ℓ_new ℓ_old) ⊣⊢@{IProp GF}
       OwnAnonSlots env L Γ Γ_symB S γt anonTy? F_anon llbcAnon Ω := by
@@ -2049,11 +2067,11 @@ theorem lupd_locals_dropGlueRootSlot_acc (env : HiTypeEnv T GF Eff pc)
           (L cfg.ptrLoan ↦addr cfg.p_target) ∗
           (∃ v_in_llbc : LLBCVal,
             cfg.H_ty.semInterp.ownPlace γt cfg.p_target v_in_llbc ∗
-            OwnValLoanFrac env L Γ Γ_symB S γt (F_loc 1) v_in cfg.innerSymTy v_in_llbc) ∗
+            OwnValLoanFrac env L Γ Γ_symB S γt (F_loc 1).atInner v_in cfg.innerSymTy v_in_llbc) ∗
           (∀ (v_in' : SymVal) (v_in_llbc' : LLBCVal) (E' F' : CoPset),
             ownValPlace env.hκ.toInstCtx γt (stackPlace id₁ ba₁) cfg.rawPtrPty (.rawPtr cfg.p_target.ptr) -∗
             cfg.H_ty.semInterp.ownPlace γt cfg.p_target v_in_llbc' -∗
-            OwnValLoanFrac env L Γ Γ_symB S γt (F_loc 1) v_in' cfg.innerSymTy v_in_llbc' -∗
+            OwnValLoanFrac env L Γ Γ_symB S γt (F_loc 1).atInner v_in' cfg.innerSymTy v_in_llbc' -∗
             LUpd1 env.hκ.toInstCtx γt γf E' F'
               (OwnLocalSlots env L Γ Γ_symB S γt γf fr localTy? localPty? argCount
                 F_loc (some cfg) llbcLoc (Ω.setLocal 1 (.live (.borrowMut cfg.ptrLoan v_in'))))))) := by
@@ -2166,6 +2184,25 @@ private example {T : Type} [Target T] {GF : BundledGFunctors} {hlc : HasLC}
         OwnAnonSlots env L Γ Γ_symB S γt anonTy? F_anon
           (fun w => if w = u then v_llbc' else llbcAnon w) (Ω.setAnon u v')) :=
   OwnAnonSlots_update env L Γ Γ_symB S γt anonTy? F_anon llbcAnon Ω hsome
+
+private example {T : Type} [Target T] {GF : BundledGFunctors} {hlc : HasLC}
+    [InvGS_gen hlc GF] [BasicMemGS T GF] [LLBCBaseGS GF]
+    {Eff : _root_.ITree.Effect.{0}} {pc : ProgCtx T}
+    (env : HiTypeEnv T GF Eff pc) {L L' : LLBC.Loan → LLBC.Loan}
+    (Γ : SymValTypedEnv T GF Eff pc) (Γ_symB : SymBValEnv)
+    (S : ShrLoanPin T GF Eff pc) (γt : LLBCThreadId)
+    (anonTy? : LLBC.Unnamed → Option SymTy) (F_anon : LLBC.Unnamed → BorShrFracMap)
+    (llbcAnon : LLBC.Unnamed → LLBCVal) (Ω : SymState) (ℓ_new ℓ_old : LLBC.Loan)
+    (hL_new : L' ℓ_new = L ℓ_old) (hL_ne : ∀ ℓ, ℓ ≠ ℓ_new → L' ℓ = L ℓ)
+    (hfresh : ∀ u v, Ω.getAnon? u = some v → v.containsLoan ℓ_new = false)
+    (hfresh_symB : ∀ u v, Ω.getAnon? u = some v →
+      ∀ σ e, v.containsSymB σ = true → Γ_symB.get? σ = some e →
+        e.valSym.containsLoan ℓ_new = false ∧ e.inner.containsLoan ℓ_new = false) :
+    OwnAnonSlots env L' Γ Γ_symB S γt anonTy?
+        (fun w => (F_anon w).renameLoan ℓ_new ℓ_old) llbcAnon (Ω.substLoan ℓ_new ℓ_old) ⊣⊢@{IProp GF}
+      OwnAnonSlots env L Γ Γ_symB S γt anonTy? F_anon llbcAnon Ω :=
+  OwnAnonSlots_substLoan_rename env Γ Γ_symB S γt anonTy? F_anon llbcAnon Ω ℓ_new ℓ_old
+    hL_new hL_ne hfresh hfresh_symB
 
 private example {T : Type} [Target T] {GF : BundledGFunctors} {hlc : HasLC}
     [InvGS_gen hlc GF] [BasicMemGS T GF] [LLBCBaseGS GF]

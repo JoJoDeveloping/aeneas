@@ -5,7 +5,14 @@ set_option relaxedAutoImplicit false
 
 namespace Aeneas.Sym
 
-open MiniRust.LLBC
+open MiniRust.LLBC (
+  TypeDeclId FunDeclId GlobalDeclId TraitDeclId TraitImplId VariantId FieldId
+  LocalId BbId TypeVarId ConstVarId TraitClauseId AssocTypeId AssocConstId MethodId
+  IntTy UIntTy IntegerTy IntegerValue ScalarTy TargetInfo RefKind BuiltinTy DbVar
+  OverflowMode BinOp BorrowKind BuiltinFunId NullOp DropKind ItemMeta MarkerTraits
+  GlobalReloc RawDiscriminator RawReprOptions RuntimeChecks
+)
+open MiniRust.LLBC.Reg
 open Aeneas.Std
 open Aeneas.ITree
 open _root_.ITree (Effect ITree)
@@ -794,7 +801,9 @@ inductive ReorgOneWithEnv {Eff : Effect.{0}} (krate : Crate) (opaqueAdts : List 
       (hbor : h_bor.read? Ω = some (.borrowMut ℓ v_inner))
       (hnotInBor : h_bor.insideBorrowMut = false ∧ h_bor.insideLoanShr = false)
       (hborTy : ty_in.hasBorrows = true ∧ ty_in.flatMut = true)
-      (hvalid : v_inner.canSplitPendingMut = true) (hsplitOK : splitPendingArgOK R_reg v_inner ty_in = true)
+      (hvalid : v_inner.canSplitPendingMut = true ∧
+        (boxDerefPtrPlacesInVal v_inner).isEmpty = true ∧ noBoxDerefIntoMutHole Ω h_bor = true)
+      (hsplitOK : splitPendingArgOK R_reg v_inner ty_in = true)
       (hreg : R_reg.Nodup ∧ .erased ∉ R_reg)
       (hupd₁ : h_bor.write? Ω (.bot (.ref .erased ty_in .Mut)) = some Ω₁)
       (huniqBor : ¬ Ω₁.containsBorrowMut ℓ)
@@ -837,7 +846,8 @@ inductive ReorgOneWithEnv {Eff : Effect.{0}} (krate : Crate) (opaqueAdts : List 
       (hbor : h_bor.read? Ω = some (.borrowMut ℓ v_inner))
       (hnotInBor : h_bor.insideBorrowMut = false ∧ h_bor.insideLoanShr = false)
       (hborTy : ty_in.hasBorrows = true ∧ ty_in.nestedMutShapeOk = true)
-      (hvalid : v_inner.canSplitPendingMut = true)
+      (hvalid : v_inner.canSplitPendingMut = true ∧
+        (boxDerefPtrPlacesInVal v_inner).isEmpty = true ∧ noBoxDerefIntoMutHole Ω h_bor = true)
       (hsplitOK : splitPendingArgOKDag (targets.flatMap SplitPendingTarget.R_reg) v_inner ty_in = true)
       (htargetNoOverlap : ∀ t ∈ targets, splitPendingTargetNoOverlap t.R_reg v_inner ty_in = true)
       (hupd₁ : h_bor.write? Ω (.bot (.ref .erased ty_in .Mut)) = some Ω₁)
@@ -908,7 +918,7 @@ inductive ReorgOneWithEnv {Eff : Effect.{0}} (krate : Crate) (opaqueAdts : List 
       (hlook : t.read? Ω = some (.sym σ (.tuple elemTys)))
       (huniq : ∀ aid, t.absId? = some aid → Ω.UniqueAbsAt aid)
       (hnonHole : ∀ aid idx C, t = .absHole aid idx C → C ≠ .hole)
-      (hnoBor : ∀ ty ∈ elemTys, ty.hasBorrows = false)
+      (hnoBor : ∀ ty ∈ elemTys, ty.hasBorrows = false ∧ ty.isSlice = false)
       (hlen : σs.length = elemTys.length)
       (hnodup : σs.Nodup)
       (hfresh : ∀ σ' ∈ σs, Ω.SymFresh σ')
@@ -930,7 +940,8 @@ inductive ReorgOneWithEnv {Eff : Effect.{0}} (krate : Crate) (opaqueAdts : List 
       (hnodup : σs.Nodup)
       (hfresh : ∀ σ' ∈ σs, Ω.SymFresh σ')
       (halign : ∀ A ∈ Ω.abs, ∀ e ∈ A.entries, e.symId? = some σ → e.isActiveLoan = true →
-        (∃ ts', e.ty? = some (.tuple ts') ∧ e.kind = .projLoans) ∧
+        (∃ ts', e.ty? = some (.tuple ts') ∧ e.kind = .projLoans ∧
+          (SymTy.tuple ts').eqUpToRegions (.tuple elemTys) = true) ∧
         (∀ ρ ∈ e.regions, (SymTy.tuple elemTys).containsRegion ρ = true))
       (hupd : t.replaceWithVal? Ω
         (.tuple ((σs.zip elemTys).map fun (σ', ty) => SymVal.mkSym σ' ty)) = some Ω₁) :
@@ -950,9 +961,11 @@ inductive ReorgOneWithEnv {Eff : Effect.{0}} (krate : Crate) (opaqueAdts : List 
       {σs : List SymId}
       (hlook : t.read? Ω = some (.sym σ (.adt id rs ts cs trs)))
       (huniq : ∀ aid, t.absId? = some aid → Ω.UniqueAbsAt aid)
-      (hnonHole : ∀ aid idx C, t = .absHole aid idx C → C ≠ .hole)
+      (hnonHole : (∀ aid idx C, t = .absHole aid idx C → C ≠ .hole) ∧
+        (∀ aid idx ℓ C_in, t ≠ .absHole aid idx (.borrowMut ℓ C_in)))
       (hadt : structAdtFields? krate opaqueAdts id rs ts cs trs = some (var?, fieldTys))
-      (hnoBor : ∀ ty ∈ fieldTys, ty.hasBorrows = false)
+      (hnoBor : (SymTy.adt id rs ts cs trs).hasBorrows = false ∧
+        ∀ ty ∈ fieldTys, ty.hasBorrows = false ∧ ty.isSlice = false)
       (hlen : σs.length = fieldTys.length)
       (hnodup : σs.Nodup)
       (hfresh : ∀ σ' ∈ σs, Ω.SymFresh σ')
@@ -984,7 +997,8 @@ inductive ReorgOneWithEnv {Eff : Effect.{0}} (krate : Crate) (opaqueAdts : List 
       {σs : List SymId}
       (hlook : t.read? Ω = some (.symB σ (.adt id rs ts cs trs)))
       (huniq : ∀ aid, t.absId? = some aid → Ω.UniqueAbsAt aid)
-      (hnonHole : ∀ aid idx C, t = .absHole aid idx C → C ≠ .hole)
+      (hnonHole : (∀ aid idx C, t = .absHole aid idx C → C ≠ .hole) ∧
+        (∀ aid idx ℓ C_in, t ≠ .absHole aid idx (.borrowMut ℓ C_in)))
       (hadt : structAdtFields? krate opaqueAdts id rs ts cs trs = some (var?, fieldTys))
       (hlen : σs.length = fieldTys.length)
       (hnodup : σs.Nodup)
@@ -992,7 +1006,8 @@ inductive ReorgOneWithEnv {Eff : Effect.{0}} (krate : Crate) (opaqueAdts : List 
       (hsub : ∀ tᵢ ∈ fieldTys, ∀ ρ ∈ tᵢ.allRegions,
         ρ = .erased ∨ (SymTy.adt id rs ts cs trs).containsRegion ρ = true)
       (halign : ∀ A ∈ Ω.abs, ∀ e ∈ A.entries, e.symId? = some σ → e.isActiveLoan = true →
-        (∃ id' rs' ts' cs' trs', e.ty? = some (.adt id' rs' ts' cs' trs') ∧ e.kind = .projLoans) ∧
+        (∃ id' rs' ts' cs' trs', e.ty? = some (.adt id' rs' ts' cs' trs') ∧ e.kind = .projLoans ∧
+          (SymTy.adt id' rs' ts' cs' trs').eqUpToRegions (.adt id rs ts cs trs) = true) ∧
         (∀ ρ ∈ e.regions, (SymTy.tuple fieldTys).containsRegion ρ = true))
       (hupd : t.replaceWithVal? Ω
         (let fs := (σs.zip fieldTys).map fun (σ', ty) => SymVal.mkSym σ' ty
@@ -1025,7 +1040,7 @@ inductive ReorgOneWithEnv {Eff : Effect.{0}} (krate : Crate) (opaqueAdts : List 
       (hlook : t.read? Ω = some (.sym σ (.box innerTy)))
       (huniq : ∀ aid, t.absId? = some aid → Ω.UniqueAbsAt aid)
       (hnonHole : ∀ aid idx C, t = .absHole aid idx C → C ≠ .hole)
-      (hnoBor : innerTy.hasBorrows = false)
+      (hnoBor : innerTy.hasBorrows = false ∧ innerTy.isSlice = false)
       (hfresh : Ω.SymFresh σ')
       (hupd : t.replaceWithVal? Ω (.box (.sym σ' innerTy)) = some Ω') :
       ReorgOneWithEnv krate opaqueAdts ctx sglob Ω Ω'
@@ -1038,7 +1053,8 @@ inductive ReorgOneWithEnv {Eff : Effect.{0}} (krate : Crate) (opaqueAdts : List 
       (hnonHole : ∀ aid idx C, t = .absHole aid idx C → C ≠ .hole)
       (hfresh : Ω.SymFresh σ')
       (halign : ∀ A ∈ Ω.abs, ∀ e ∈ A.entries, e.symId? = some σ → e.isActiveLoan = true →
-        (∃ bt, e.ty? = some (.box bt) ∧ e.kind = .projLoans) ∧
+        (∃ bt, e.ty? = some (.box bt) ∧ e.kind = .projLoans ∧
+          (SymTy.box bt).eqUpToRegions (.box innerTy) = true) ∧
         (∀ ρ ∈ e.regions, innerTy.containsRegion ρ = true))
       (hupd : t.replaceWithVal? Ω (.box (SymVal.mkSym σ' innerTy)) = some Ω₁) :
       ReorgOneWithEnv krate opaqueAdts ctx sglob Ω
@@ -1056,7 +1072,8 @@ inductive ReorgOneWithEnv {Eff : Effect.{0}} (krate : Crate) (opaqueAdts : List 
       (hreg : ρ ≠ .erased)
       (hinnerRegs : ∀ r ∈ innerTy.allRegions, r = .erased ∨ r = ρ)
       (hfreshLoan : Ω.LoanFresh ℓ) (hfreshSym : Ω.SymFresh σ_in) (hfreshAbs : Ω.AbsIdFresh aid)
-      (hupd : h.write? Ω (.borrowMut ℓ (.sym σ_in innerTy)) = some Ω₁) :
+      (hupd : h.write? Ω (.borrowMut ℓ (.sym σ_in innerTy)) = some Ω₁)
+      (hready : expandSymRefMutReady Ω σ = true) :
       ReorgOneWithEnv krate opaqueAdts ctx sglob Ω
         (Ω₁.pushAbs (RegionAbs.mk aid [ρ] [] [.projBorrows σ (.ref ρ innerTy .Mut) [ρ], .loanMut ℓ innerTy] true))
         (fun env => match env.vals σ (.ref ρ innerTy .Mut) with
@@ -1130,22 +1147,30 @@ theorem ReorgOneWithEnv.to_reorgOne {Eff : Effect.{0}} {krate : Crate} {opaqueAd
   | endShrBorHole h1 h2 h3 h4 => exact .endShrBorHole h1 h2 h3 h4
   | activateResBor h1 h2 hc h3 h4 h5 h6 h7 h8 h9 h10 => exact .activateResBor h1 h2 hc h3 h4 h5 h6 h7 h8 h9 h10
   | splitPendingMutBorrow _ h1 h2 h3 h4 h5 h6 h7 h8 h9 h10 h11 h12 h13 h14 h15 hu _ _ _ _ =>
-    exact .splitPendingMutBorrow h1 h2 h3 h4 h5 h6 h7 h8 h9 h10 h11 h12 h13 h14 h15 hu
+    exact .splitPendingMutBorrow h1 h2 h3 h4 h5 h6 h7.1 h8 h9 h10 h11 h12 h13 h14 h15 hu
   | splitPendingMutBorrowMulti _ h1 h2 h3 h4 h5 h6 h7 h8 h9 h10 h11 h12 h13 h14 h15 h16 h17 hu _ _ _ _ =>
-    exact .splitPendingMutBorrowMulti h1 h2 h3 h4 h5 h6 h7 h8 h9 h10 h11 h12 h13 h14 h15 h16 h17 hu
+    exact .splitPendingMutBorrowMulti h1 h2 h3 h4 h5 h6 h7 h8 h9 h10 h11.1 h12 h13 h14 h15 h16 h17 hu
   | endMutLoanLocal hloc hl hb hns hnb hv hco hu₁ hub hu₂ =>
     exact .endMutLoan hl hb hns hnb hv (fun aid ha => by rw [hloc] at ha; cases ha)
       (fun ha => by cases ‹SymLoanTarget› <;> simp [SymLoanTarget.insideAbs, SymLoanTarget.absId?] at ha hloc)
       hco hu₁ hub hu₂
   | endMutLoanAbs _ hl hb hns hnb hv hu hp hco hu₁ hub hu₂ _ =>
     exact .endMutLoan hl hb hns hnb hv (fun aid ha => by cases ha; exact hu) (fun _ => hp) hco hu₁ hub hu₂
-  | expandSymTuple h1 h2 h3 h4 h5 h6 h7 h8 => exact .expandSymTuple h1 h2 h3 h4 h5 h6 h7 h8
-  | expandSymBTuple h1 h2 h3 h4 h5 h6 h7 h8 => exact .expandSymBTuple h1 h2 h3 h4 h5 h6 h7 h8
-  | expandSymStruct h1 h2 h3 h4 h5 h6 h7 h8 h9 => exact .expandSymStruct h1 h2 h3 h4 h5 h6 h7 h8 h9
-  | expandSymBStruct h1 h2 h3 h4 h5 h6 h7 h8 h9 h10 => exact .expandSymBStruct h1 h2 h3 h4 h5 h6 h7 h8 h9 h10
-  | expandSymBox h1 h2 h3 h4 h5 h6 => exact .expandSymBox h1 h2 h3 h4 h5 h6
-  | expandSymBBox h1 h2 h3 h4 h5 h6 => exact .expandSymBBox h1 h2 h3 h4 h5 h6
-  | expandSymRefMut h1 h2 h3 h4 h5 h6 h7 h8 h9 => exact .expandSymRefMut h1 h2 h3 h4 h5 h6 h7 h8 h9
+  | expandSymTuple h1 h2 h3 h4 h5 h6 h7 h8 =>
+    exact .expandSymTuple h1 h2 h3 (fun ty h => (h4 ty h).1) h5 h6 h7 h8
+  | expandSymBTuple h1 h2 h3 h4 h5 h6 h7 h8 =>
+    exact .expandSymBTuple h1 h2 h3 h4 h5 h6
+      (fun A hA e he hs ha => let ⟨⟨ts', ht, hk, _⟩, hr⟩ := h7 A hA e he hs ha; ⟨⟨ts', ht, hk⟩, hr⟩) h8
+  | expandSymStruct h1 h2 h3 h4 h5 h6 h7 h8 h9 =>
+    exact .expandSymStruct h1 h2 h3 h4 (fun ty h => (h5.2 ty h).1) h6 h7 h8 h9
+  | expandSymBStruct h1 h2 h3 h4 h5 h6 h7 h8 h9 h10 =>
+    exact .expandSymBStruct h1 h2 h3 h4 h5 h6 h7 h8
+      (fun A hA e he hs ha => let ⟨⟨i', r', t', c', tr', ht, hk, _⟩, hr⟩ := h9 A hA e he hs ha; ⟨⟨i', r', t', c', tr', ht, hk⟩, hr⟩) h10
+  | expandSymBox h1 h2 h3 h4 h5 h6 => exact .expandSymBox h1 h2 h3 h4.1 h5 h6
+  | expandSymBBox h1 h2 h3 h4 h5 h6 =>
+    exact .expandSymBBox h1 h2 h3 h4
+      (fun A hA e he hs ha => let ⟨⟨bt, ht, hk, _⟩, hr⟩ := h5 A hA e he hs ha; ⟨⟨bt, ht, hk⟩, hr⟩) h6
+  | expandSymRefMut h1 h2 h3 h4 h5 h6 h7 h8 h9 _ => exact .expandSymRefMut h1 h2 h3 h4 h5 h6 h7 h8 h9
   | expandSymRefShr h1 h2 h3 h4 h5 h6 h7 h8 h9 h10 => exact .expandSymRefShr h1 h2 h3 h4 h5 h6 h7 h8 h9 h10
   | endAbsFlat h1 h2 h3 h4 h5 => exact .endAbsFlat h1 h2 h3 h4 h5.to_release
   | endAbsDag h1 h2 h3 h4 => exact .endAbsDag h1 h2 h3 h4.to_release
@@ -1322,6 +1347,7 @@ mutual
     | mutBorrowPlain (aid : AbsId) (regions : List RegionVar) (ℓ : LLBC.Loan)
         (v : SymVal) (ty : SymTy) (valOf : SymExecEnv ctx → Option (ctx.carrier ty))
         (hplain : v.hasNoLoansOrBorrows = true)
+        (hbox_empty : (boxDerefPtrPlacesInVal v).isEmpty = true)
         (hval : ∀ env a, valOf env = some a ↔ EvalSymVal krate opaqueAdts ctx sglob Ω env.vals v ty a) :
         ToAbsBackSync krate opaqueAdts ctx sglob Ω (.borrowMut ℓ v)
           [{ id := aid, regions, entries := [.borrowMut ℓ (.ignored ty)] }]
@@ -1585,12 +1611,6 @@ def noOrphanNestedMutCancel (Ω : SymState) (A₁ A₂ A_merged : RegionAbs) : B
   else
     !Ω.abs.any (fun C => C.id != A₁.id && C.id != A₂.id && C.parents.contains A₂.id)
 
-def SymValCtx.hasNoSlice : SymValCtx → Bool
-  | .hole => true
-  | .box c | .borrowMut _ c | .loanShr _ c => c.hasNoSlice
-  | .tuple _ c _ | .variant _ _ _ _ c _ | .array _ _ c _ => c.hasNoSlice
-  | .slice _ _ _ _ => false
-
 mutual
   def _root_.Aeneas.Sym.SymVal.isMoveToAnonModeBOk : SymVal → Bool
     | .borrowMut _ _ | .borrowShr _ _ | .borrowRes _ _ | .borrowFake _
@@ -1636,7 +1656,12 @@ def PureStateRelStepOk (Ω Ω' : SymState) : StateRelStep → Prop
     | .anonHole _ C, some v =>
       C = .hole ∧ v.hasLoans = false ∧ (mutBorrowsInVal v).all Ω.hasLoanMut = true
     | _, none => False
+  | .splitProjTuple .. => checkProjSlotTyCoherentWith SymTy.eqUpToRegions Ω' = true
+  | .freshSharedBorrow .. => False
   | _ => True
+
+abbrev checkProjSlotTyCoherent (Ω : SymState) : Bool :=
+  checkProjSlotTyCoherentWith SymTy.eqUpToRegions Ω
 
 /-- Single-step `ITree`-coupled state coarsening (`StateRelStepWithEnv`), updating `SymExecEnv`
     genuinely on `valToSym`, `valToSymB`, `substSymB`, `substLoan`, `ToAbs`, `reborrow*`, `splitProjAdt`, `clearAbs`, and `mergeAbs*`. -/
@@ -1648,16 +1673,27 @@ inductive StateRelStepWithEnv {Eff : Effect.{0}} (krate : Crate) (opaqueAdts : L
       (hstep : StateRelStepRel krate opaqueAdts Ω step Ω')
       (hpure : match step with
         | .weakenToBot .. | .moveToAnon .. | .eraseAnon .. | .eraseAllAnons
-        | .freshSharedBorrow ..
         | .splitProjTuple .. | .splitProjRegions ..
         | .absEndSharedLoanDrop .. | .absEndDupSharedBorrow ..
         | .absPerm .. | .pushEmptyAbs .. => True
         | _ => False)
       (hpureOk : PureStateRelStepOk Ω Ω' step) :
       StateRelStepWithEnv krate opaqueAdts ctx sglob Ω step Ω' (fun env => pure env)
+  | freshSharedBorrow {Ω : SymState} {h : SymHole} {ℓ : LLBC.Loan} {snap : SymVal}
+      {u : LLBC.Unnamed} {ty : SymTy}
+      (valOf : SymExecEnv ctx → Option (ctx.carrier ty))
+      (hstep : StateRelStepRel krate opaqueAdts Ω (.freshSharedBorrow h ℓ u ty) (Ω.setAnon u (.borrowShr ℓ ty)))
+      (hlook : h.read? Ω = some (.loanShr ℓ snap))
+      (hnotInShr : h.insideLoanShr = false)
+      (hval : ∀ env a, valOf env = some a ↔ EvalSymVal krate opaqueAdts ctx sglob Ω env.vals snap ty a) :
+      StateRelStepWithEnv krate opaqueAdts ctx sglob Ω (.freshSharedBorrow h ℓ u ty)
+        (Ω.setAnon u (.borrowShr ℓ ty))
+        (fun env => match valOf env with
+          | some _ => pure env
+          | none => Aeneas.ITree.ub "freshSharedBorrow snapshot eval failed")
   | freshSharedLoan {Ω Ω' : SymState} {h : SymHole} {v : SymVal} {ℓ_new : LLBC.Loan}
-      (hread : h.read? Ω = some v) (hphys : h.hasPhysicalPlace = true)
-      (hnotInShr : h.insideLoanShr = false) (hnotLoanShr : v.isLoanShr = false)
+      (hread : h.read? Ω = some v) (hloc : h.isLocal = true) (hnoSlice : h.ctx.hasNoSlice = true)
+      (hnotInShr : h.insideLoanShr = false ∧ Ω'.boxDerefPtrsAlive) (hnotLoanShr : v.isLoanShr = false)
       (hnoLoans : v.hasLoans = false) (hnoBot : v.srHasNoBot = true)
       (hnoRes : v.hasResBorrow = false) (hnoIgn : v.hasIgnored = false)
       (hnoSymB : v.hasNoSymB = true)
@@ -1675,15 +1711,20 @@ inductive StateRelStepWithEnv {Eff : Effect.{0}} (krate : Crate) (opaqueAdts : L
       {pre suf repl : List AbsProjEntry}
       (hA : Ω.findAbs? A.id = some A) (huniq : Ω.UniqueAbsAt A.id)
       (hes : A.entries = pre ++ [e] ++ suf) (hlen : pre.length = idx)
-      (hsplit : splitProjAdtEntry? krate opaqueAdts 16 e = some repl) :
+      (hsplit : splitProjAdtEntry? krate opaqueAdts 16 e = some repl)
+      (hprojCoh : checkProjSlotTyCoherent (Ω.updateAbsEntries A.id (pre ++ repl ++ suf)) = true) :
       StateRelStepWithEnv krate opaqueAdts ctx sglob Ω (.splitProjAdt A.id idx)
         (Ω.updateAbsEntries A.id (pre ++ repl ++ suf))
         (splitProjAdtBackWrap krate opaqueAdts ctx A.id e)
   | valToSym {Ω Ω' : SymState} {h : SymHole} {v : SymVal} {σ : SymId} {ty : SymTy}
       (valOf : SymExecEnv ctx → Option (ctx.carrier ty))
       (hread : h.read? Ω = some v) (hnoLB : v.hasNoLoansOrBorrows = true)
-      (hplain : v.isPlain = true) (hnoBorTy : ty.hasBorrows = false)
-      (hty : valMatchesErasedTy krate opaqueAdts v ty = true)
+      (hbox_empty : (boxDerefPtrPlacesInVal v).isEmpty = true)
+      (hplain : v.isPlain = true ∧ Ω'.boxDerefPtrsAlive ∧
+        (h.insideLoanShr = false ∨ ∃ σ_cur, v = .sym σ_cur ty ∧ ty.isSlice = false))
+      (hnoBorTy : ty.hasBorrows = false)
+      (hty : valMatchesErasedTy krate opaqueAdts v ty = true ∧
+        fdHoleMatchesStaticTy krate ctx.aliasFuel fd h ty = true)
       (hfresh : Ω.SymFresh σ) (hwrite : h.write? Ω (.sym σ ty) = some Ω')
       (hval : ∀ env a, valOf env = some a ↔ EvalSymVal krate opaqueAdts ctx sglob Ω env.vals v ty a) :
       StateRelStepWithEnv krate opaqueAdts ctx sglob Ω (.valToSym h σ ty) Ω'
@@ -1694,12 +1735,15 @@ inductive StateRelStepWithEnv {Eff : Effect.{0}} (krate : Crate) (opaqueAdts : L
       {aid : AbsId} {regions : List RegionVar} {As : List RegionAbs}
       (valOf : SymExecEnv ctx → Option (ctx.carrier ty))
       (hread : h.read? Ω = some v) (hnotInBor : h.insideBorrowMut = false)
-      (hnotInShr : h.insideLoanShr = false) (hnoLoans : v.hasNoLoans = true)
+      (hnotInShr : h.insideLoanShr = false ∧ Ω_mid.boxDerefPtrsAlive) (hnoLoans : v.hasNoLoans = true)
+      (hbox_empty : (boxDerefPtrPlacesInVal v).isEmpty = true)
       (hnoSymB : v.hasNoSymB = true) (hmutPlain : v.mutBorrowPayloadsPlain = true)
       (hcanMove : v.canMove = true) (hbor : ty.hasBorrows = true)
       (hproj : ty.projRegions ≠ [])
       (hflat : ty.flatMut = true) (hnoErased : regions.all (· != .erased) = true)
-      (hty : valMatchesErasedTy krate opaqueAdts v ty = true)
+      (htyNoErased : ty.allRegions.all (· != .erased) = true)
+      (hty : valMatchesErasedTy krate opaqueAdts v ty = true ∧
+        fdHoleMatchesStaticTy krate ctx.aliasFuel fd h ty = true)
       (hbackedMut : (mutBorrowsInVal v).all Ω.hasLoanMut = true)
       (hfreshSym : Ω.SymFresh σ) (hfreshAbs : Ω.AbsIdFresh aid)
       (htoAbs : ToAbs krate opaqueAdts v As) (hwrite : h.write? Ω (.symB σ ty) = some Ω_mid)
@@ -1726,7 +1770,8 @@ inductive StateRelStepWithEnv {Eff : Effect.{0}} (krate : Crate) (opaqueAdts : L
   | anonToAbs {Ω : SymState} {u : LLBC.Unnamed} {v : SymVal} {aidBase : AbsId}
       {regions : List RegionVar} {As : List RegionAbs}
       {xf : SymExecEnv ctx → ITree (termE ⊕ₑ Eff) (SymExecEnv ctx)}
-      (hlook : Ω.getAnon? u = some v) (hnoErased : regions.all (· != .erased) = true)
+      (hlook : Ω.getAnon? u = some v) (hbox_empty : (boxDerefPtrPlacesInVal v).isEmpty = true)
+      (hnoErased : regions.all (· != .erased) = true)
       (htoAbs : ToAbs krate opaqueAdts v As) (hfresh : ∀ A ∈ As, Ω.AbsIdFresh A.id)
       (hsync : ToAbsBackSync krate opaqueAdts ctx sglob Ω v As xf)
       (hcompat : absListLoanCompat ((Ω.eraseAnon u).pushAbsList As) As = true) :
@@ -1735,9 +1780,12 @@ inductive StateRelStepWithEnv {Eff : Effect.{0}} (krate : Crate) (opaqueAdts : L
   | borToAbs {Ω Ω₁ : SymState} {h : SymHole} {v : SymVal} {aidBase : AbsId}
       {regions : List RegionVar} {ty : SymTy} {As : List RegionAbs}
       {xf : SymExecEnv ctx → ITree (termE ⊕ₑ Eff) (SymExecEnv ctx)}
-      (hread : h.read? Ω = some v) (hnoOut : v.hasOuterLoan = false) (hnotBot : v.isBot = false)
-      (hnotInBor : h.insideBorrowMut = false) (hnotInShr : h.insideLoanShr = false)
-      (hnoErased : regions.all (· != .erased) = true) (hty : valMatchesErasedTy krate opaqueAdts v ty = true)
+      (hread : h.read? Ω = some v) (hbox_empty : (boxDerefPtrPlacesInVal v).isEmpty = true)
+      (hnoOut : v.hasOuterLoan = false) (hnotBot : v.isBot = false)
+      (hnotInBor : h.insideBorrowMut = false) (hnotInShr : h.insideLoanShr = false ∧ Ω₁.boxDerefPtrsAlive)
+      (hnoErased : regions.all (· != .erased) = true)
+      (hty : valMatchesErasedTy krate opaqueAdts v ty = true ∧
+        fdHoleMatchesStaticTy krate ctx.aliasFuel fd h ty = true)
       (hbackedMut : (mutBorrowsInVal v).all Ω.hasLoanMut = true)
       (htoAbs : ToAbs krate opaqueAdts v As) (hfresh : ∀ A ∈ As, Ω.AbsIdFresh A.id)
       (hwrite : h.write? Ω (.bot ty) = some Ω₁)
@@ -1749,9 +1797,11 @@ inductive StateRelStepWithEnv {Eff : Effect.{0}} (krate : Crate) (opaqueAdts : L
       {aid : AbsId} {regions : List RegionVar} {ty? : Option SymTy} {ty : SymTy}
       (valOf : SymExecEnv ctx → Option (ctx.carrier ty))
       (hread : h.read? Ω = some v) (hphys : h.hasPhysicalPlace = true)
-      (hnotInShr : h.insideLoanShr = false) (hplain : v.isPlain = true)
+      (hnotInShr : h.insideLoanShr = false ∧ Ω₁.boxDerefPtrsAlive) (hplain : v.isPlain = true)
+      (hbox_empty : (boxDerefPtrPlacesInVal v).isEmpty = true)
       (hty : ty?.orElse (fun _ => v.ty?) = some ty) (hnoBorTy : ty.hasBorrows = false)
-      (hmatch : valMatchesErasedTy krate opaqueAdts v ty = true)
+      (hmatch : valMatchesErasedTy krate opaqueAdts v ty = true ∧
+        fdHoleMatchesStaticTy krate ctx.aliasFuel fd h ty = true)
       (hnoErased : regions.all (· != .erased) = true)
       (hfreshLoan : Ω.LoanFresh ℓ_new) (hfreshAbs : Ω.AbsIdFresh aid)
       (hwrite : h.write? Ω (.loanMut ℓ_new ty) = some Ω₁)
@@ -1857,20 +1907,20 @@ theorem StateRelStepWithEnv.to_stepRel {Eff : Effect.{0}} {krate : Crate} {opaqu
     (h : StateRelStepWithEnv krate opaqueAdts ctx sglob Ω step Ω' xf) :
     StateRelStepRel krate opaqueAdts Ω step Ω' := by
   cases h with
-  | pureStep hs _ _ | mergeAbs _ _ hs _ _ _ _ _ _ _ | mergeParentChild _ _ hs _ _ _ _ _ _ _ _ _ => exact hs
-  | freshSharedLoan h1 h2 h3 h4 h5 h6 h7 h8 h9 _ h10 h11 =>
-    exact .freshSharedLoan h1 h2 h3 h4 h5 h6 h7 h8 h9 h10 h11
+  | pureStep hs _ _ | freshSharedBorrow _ hs _ _ _ | mergeAbs _ _ hs _ _ _ _ _ _ _ | mergeParentChild _ _ hs _ _ _ _ _ _ _ _ _ => exact hs
+  | freshSharedLoan h1 hloc _ h3 h4 h5 h6 h7 h8 h9 _ h10 h11 =>
+    exact .freshSharedLoan h1 (by simp [SymHole.hasPhysicalPlace, hloc]) h3.1 h4 h5 h6 h7 h8 h9 h10 h11
   | clearAbs h1 h2 h3 h4 h5 h6 => exact .clearAbs h1 h2 h3 h4 h5 h6
-  | splitProjAdt h1 h2 h3 h4 h5 => exact .splitProjAdt h1 h2 h3 h4 h5
-  | valToSym _ h1 h2 h3 h4 h5 h6 h7 _ => exact .valToSym h1 h2 h3 h4 h5 h6 h7
-  | valToSymB _ h1 h2 h3 h4 h5 h6 h7 h8 h9 h10 h11 h12 _ h13 h14 h15 h16 _ _ =>
-    exact .valToSymB h1 h2 h3 h4 h5 h6 h7 h8 h9 h10 h11 h12 h13 h14 h15 h16
+  | splitProjAdt h1 h2 h3 h4 h5 _ => exact .splitProjAdt h1 h2 h3 h4 h5
+  | valToSym _ h1 h2 _ h3 h4 h5 h6 h7 _ => exact .valToSym h1 h2 h3.1 h4 h5.1 h6 h7
+  | valToSymB _ h1 h2 h3 h4 _ h5 h6 h7 h8 h9 h10 h11 _ h12 _ h13 h14 h15 h16 _ _ =>
+    exact .valToSymB h1 h2 h3.1 h4 h5 h6 h7 h8 h9 h10 h11 h12.1 h13 h14 h15 h16
   | substSymB h1 h2 h3 => exact .substSymB h1 h2 h3
   | substLoan h1 h2 h3 => exact .substLoan h1 h2 h3
-  | anonToAbs h1 h2 h3 h4 _ _ => exact .anonToAbs h1 h2 h3 h4
-  | borToAbs h1 h2 h3 h4 h5 h6 h7 _ h8 h9 h10 _ _ => exact .borToAbs h1 h2 h3 h4 h5 h6 h7 h8 h9 h10
-  | freshMutLoanAbs _ h1 h2 h3 h4 h5 h6 h7 h8 h9 h10 h11 _ =>
-    exact .freshMutLoanAbs h1 h2 h3 h4 h5 h6 h7 h8 h9 h10 h11
+  | anonToAbs h1 _ h2 h3 h4 _ _ => exact .anonToAbs h1 h2 h3 h4
+  | borToAbs h1 _ h2 h3 h4 h5 h6 h7 _ h8 h9 h10 _ _ => exact .borToAbs h1 h2 h3 h4 h5.1 h6 h7.1 h8 h9 h10
+  | freshMutLoanAbs _ h1 h2 h3 h4 _ h5 h6 h7 h8 h9 h10 h11 _ =>
+    exact .freshMutLoanAbs h1 h2 h3.1 h4 h5 h6 h7.1 h8 h9 h10 h11
   | reborrowMutBorAbs h1 h2 h3 h4 h5 h6 h7 _ h8 h9 h10 _ =>
     exact .reborrowMutBorAbs h1 h2 h3 h4 h5 h6 h7 h8 h9 h10
   | reborrowMutLoanAbs h1 h2 h3 h4 h5 h6 h7 h8 =>
@@ -1975,12 +2025,13 @@ mutual
         (hbor : τ.hasBorrows = true)
         (hinner : CallArgToAbs krate opaqueAdts Ω_in τ v A P) :
         CallArgToAbs krate opaqueAdts Ω_in (.box τ) (.box v) A P
-    | pattern {τ : SymTy} {pat : TypePattern} {v : SymVal} {A P : RegionVar → List AbsProjEntry}
+    | pattern {τ : SymTy} {pat : TcbTypePattern} {v : SymVal} {A P : RegionVar → List AbsProjEntry}
         (hbor : τ.hasBorrows = true)
         (hinner : CallArgToAbs krate opaqueAdts Ω_in τ v A P) :
         CallArgToAbs krate opaqueAdts Ω_in (.pattern τ pat) v A P
     | sharedStatic {τ ty' : SymTy} {ℓ : LLBC.Loan}
-        (hnoBor : τ.hasBorrows = false) (heq : τ.eqUpToRegions ty' = true) :
+        (hnoBor : τ.hasBorrows = false)
+        (heq : τ.eqUpToRegions ty' = true ∧ (Ω_in.getStaticLoan? ℓ).isSome = true) :
         CallArgToAbs krate opaqueAdts Ω_in (.ref .erased τ .Shared) (.borrowShr ℓ ty')
           (fun _ => []) (fun _ => [])
     | shared {ρ : RegionVar} {τ ty' : SymTy} {ℓ : LLBC.Loan}
@@ -2009,7 +2060,7 @@ mutual
         (hne : ρ' ≠ .erased) (hbor : τ_in.hasBorrows = true)
         (hshape : τ_in.nestedMutShapeOk = true)
         (hnoSelf : τ_in.containsRegion ρ' = false) (hnoSelfRec : τ_in.dagNoSelfNestedMut = true)
-        (hnoRefInRef : τ_in.noRefInRef = true) (heq : τ_in.eqUpToRegions τ_sv = true) :
+        (hnoRefInRef : τ_in.noRefInRef = true) (heq : τ_in = τ_sv) :
         CallArgToAbs krate opaqueAdts Ω_in (.ref ρ' τ_in .Mut) (.borrowMut ℓ (.symB σ τ_sv))
           (fun ρ => (if ρ == ρ' then [.borrowMut ℓ (.ignored τ_in)] else []) ++
                     (if ρ != .erased && τ_in.containsRegion ρ then [.projBorrows σ τ_in [ρ]] else []))
@@ -2017,7 +2068,7 @@ mutual
     | symProj {τ τ_sv : SymTy} {σ : SymId}
         (hbor : τ.hasBorrows = true) (hflat : τ.flatMut = true)
         (hhead : τ.isSymProjHeadDag = true) (hnoRefInRef : τ.noRefInRef = true)
-        (heq : τ.eqUpToRegions τ_sv = true) :
+        (heq : τ = τ_sv) :
         CallArgToAbs krate opaqueAdts Ω_in τ (.symB σ τ_sv)
           (fun ρ => if ρ != .erased && τ.containsRegion ρ then [.projBorrows σ τ [ρ]] else [])
           (fun _ => [])
@@ -2034,14 +2085,27 @@ mutual
           (fun ρ => Ah ρ ++ At ρ) (fun ρ => Ph ρ ++ Pt ρ)
 end
 
-/-- Caller-side outlives satisfaction check for callee signature `outlives` constraints (`[P1-3]`). -/
+/-- Fuel-bounded transitive reachability along normalized `fd.generics.regionsOutlive` pairs (`rl : rs`). -/
+def fdRegionsOutliveReachableAux (edges : List (MiniRust.LLBC.Reg.Region × MiniRust.LLBC.Reg.Region)) :
+    Nat → RegionVar → RegionVar → Bool
+  | 0, _, _ => false
+  | fuel + 1, cur, dst =>
+    edges.any fun p =>
+      (RegionVar.ofLLBCRegion p.1).normalizeSig == cur &&
+      ((RegionVar.ofLLBCRegion p.2).normalizeSig == dst ||
+        fdRegionsOutliveReachableAux edges fuel (RegionVar.ofLLBCRegion p.2).normalizeSig dst)
+
+def fdRegionsOutliveReachable (edges : List (MiniRust.LLBC.Reg.Region × MiniRust.LLBC.Reg.Region))
+    (rl rs : RegionVar) : Bool :=
+  fdRegionsOutliveReachableAux edges (edges.length + 1) rl rs
+
+/-- Caller-side outlives satisfaction check for callee signature `outlives` constraints (`[P1-3]`, `[P1-B112-4]`, `[P2-B112-3]`). -/
 def CallerOutlivesOk (fd : FunDecl) (Ω : SymState) (rl rs : RegionVar) : Prop :=
+  (match rs with | .body _ => true | _ => false) = true ∨
   rl = rs ∨ rs = .erased ∨
-  (∃ p ∈ fd.generics.regionsOutlive,
-    (RegionVar.ofLLBCRegion p.1).normalizeSig = rl ∧
-    (RegionVar.ofLLBCRegion p.2).normalizeSig = rs) ∨
+  fdRegionsOutliveReachable fd.generics.regionsOutlive rl rs = true ∨
   (∃ A_l A_s, A_l ∈ Ω.abs ∧ A_s ∈ Ω.abs ∧ rl ∈ A_l.regions ∧ rs ∈ A_s.regions ∧
-    Ω.parentsReachable A_s.id A_l.id = true)
+    Ω.parentsReachable A_l.id A_s.id = true)
 
 /-- Bind fresh `SymId`s created in `ProjOutputDag` (`v_ret`, `A_out`) from the callee return carrier `a_ret`. -/
 def bindProjOutput {Eff : Effect.{0}} {krate : Crate} {fd : FunDecl}
@@ -2421,7 +2485,7 @@ inductive SymEval {Eff : Effect.{0}} (krate : Crate) (opaqueAdts : List TypeDecl
     (argCount : Nat) :
     SymState → SymEvalTarget ctx → SymPost →
     (SymExecEnv ctx → ITree (termE ⊕ₑ Eff) (SymExitVal (SymExecEnv ctx))) → Prop where
-  | assign {Ω Ω₁ Ω₂ Ω₃ Ω₄ : SymState} {dest : MiniRust.LLBC.Place} {rv : Rvalue}
+  | assign {Ω Ω₁ Ω₂ Ω₃ Ω₄ : SymState} {dest : MiniRust.LLBC.Reg.Place} {rv : Rvalue}
       {sp : SymPlace} {it_pl : SymExecEnv ctx → ITree (termE ⊕ₑ Eff) (SymExecEnv ctx)}
       {v_new v_old : SymVal} {τ_new τ_dest : SymTy} {h_dest : SymHole}
       {it_rv : SymExecEnv ctx → ITree (termE ⊕ₑ Eff) (SymExecEnv ctx × ctx.carrier τ_new)}
@@ -2431,7 +2495,7 @@ inductive SymEval {Eff : Effect.{0}} (krate : Crate) (opaqueAdts : List TypeDecl
       (hexpr : EvalPlaceExprRange krate opaqueAdts ctx sglob s₁ s₂ Ω₁ dest sp Ω₂ it_pl)
       (hbounds : PlaceBoundsOk Ω₂ sp)
       (hres : ResolvePlace Ω₂ sp h_dest)
-      (hbox : noAliasedBoxDerefPtr Ω₂ sp = true)
+      (hbox : noAliasedBoxDerefPtr Ω₂ sp = true ∧ noAliasedBoxDerefPtrInVal v_new sp = true)
       (hnotInShr : h_dest.insideLoanShr = false)
       (hread : h_dest.read? Ω₂ = some v_old)
       (hnoLB : v_old.hasNoLoansOrBorrows = true)
@@ -2447,7 +2511,7 @@ inductive SymEval {Eff : Effect.{0}} (krate : Crate) (opaqueAdts : List TypeDecl
           let env₂ ← it_pl env₁
           let env₃ ← xf_rel env₂
           pure (.normal env₃))
-  | setDiscriminant {Ω Ω₁ Ω₂ Ω₃ : SymState} {dest : MiniRust.LLBC.Place} {vid : VariantId}
+  | setDiscriminant {Ω Ω₁ Ω₂ Ω₃ : SymState} {dest : MiniRust.LLBC.Reg.Place} {vid : VariantId}
       {sp : SymPlace} {it_pl : SymExecEnv ctx → ITree (termE ⊕ₑ Eff) (SymExecEnv ctx)}
       {h_dest : SymHole} {v_old : SymVal}
       {tid : TypeDeclId} {rs : List RegionVar} {ts : List SymTy} {cs : List Int} {trs : List SymTraitRef}
@@ -2504,14 +2568,14 @@ inductive SymEval {Eff : Effect.{0}} (krate : Crate) (opaqueAdts : List TypeDecl
       (hpost : post.get .cont_normal = some Ω) :
       SymEval krate opaqueAdts ctx sglob dropOracle callOracle argCount Ω
         (.stmt (.StorageDead loc)) post (fun env => pure (.normal env))
-  | placeMention {Ω Ω₁ : SymState} {pl : MiniRust.LLBC.Place} {sp : SymPlace}
+  | placeMention {Ω Ω₁ : SymState} {pl : MiniRust.LLBC.Reg.Place} {sp : SymPlace}
       {it_pl : SymExecEnv ctx → ITree (termE ⊕ₑ Eff) (SymExecEnv ctx)} {post : SymPost}
       (hexpr : EvalPlaceExpr krate opaqueAdts ctx sglob Ω pl sp Ω₁ it_pl)
       (hbounds : PlaceBoundsOk Ω₁ sp)
       (hpost : post.get .cont_normal = some Ω₁) :
       SymEval krate opaqueAdts ctx sglob dropOracle callOracle argCount Ω
         (.stmt (.PlaceMention pl)) post (fun env => do let env₁ ← it_pl env; pure (.normal env₁))
-  | dropConditionalBot {Ω Ω₁ : SymState} {pl : MiniRust.LLBC.Place} {fnPtr : FnPtr}
+  | dropConditionalBot {Ω Ω₁ : SymState} {pl : MiniRust.LLBC.Reg.Place} {fnPtr : FnPtr}
       {uw : Block} {sp : SymPlace}
       {it_pl : SymExecEnv ctx → ITree (termE ⊕ₑ Eff) (SymExecEnv ctx)}
       {h_pl : SymHole} {ty : SymTy} {post : SymPost}
@@ -2524,7 +2588,7 @@ inductive SymEval {Eff : Effect.{0}} (krate : Crate) (opaqueAdts : List TypeDecl
       SymEval krate opaqueAdts ctx sglob dropOracle callOracle argCount Ω
         (.stmt (.Drop pl fnPtr .Conditional uw)) post
         (fun env => do let env₁ ← it_pl env; pure (.normal env₁))
-  | dropActive {Ω Ω₁ Ω₂ Ω₃ : SymState} {pl : MiniRust.LLBC.Place} {fnPtr : FnPtr}
+  | dropActive {Ω Ω₁ Ω₂ Ω₃ : SymState} {pl : MiniRust.LLBC.Reg.Place} {fnPtr : FnPtr}
       {kind : DropKind} {uw : Block} {sp : SymPlace}
       {it_pl : SymExecEnv ctx → ITree (termE ⊕ₑ Eff) (SymExecEnv ctx)}
       {h_pl : SymHole} {v : SymVal} {ty : SymTy} {post : SymPost}
@@ -2540,7 +2604,8 @@ inductive SymEval {Eff : Effect.{0}} (krate : Crate) (opaqueAdts : List TypeDecl
       (hnotBot : v.isBot = false)
       (hty : placeSymTy? krate ctx.aliasFuel pl = some ty)
       (hnonNoop : dropOracle.isNoopDrop fnPtr ty = false →
-        v.srHasNoBot = true ∧ valMatchesErasedTy krate opaqueAdts v ty = true)
+        v.srHasNoBot = true ∧ valMatchesErasedTy krate opaqueAdts v ty = true ∧
+        (boxDerefPtrPlacesInVal v).isEmpty = true)
       (hwrite : h_pl.write? Ω₁ (.bot ty) = some Ω₂)
       (hpost : post.get .cont_normal = some Ω₃)
       (hrel : StateRelWithEnv krate opaqueAdts ctx sglob Ω₂ Ω₃ xf_rel)
@@ -2574,7 +2639,7 @@ inductive SymEval {Eff : Effect.{0}} (krate : Crate) (opaqueAdts : List TypeDecl
           else if data.onFailureIsUb then Aeneas.ITree.ub "LLBC assert UB"
           else Aeneas.ITree.panic)
   | call {Ω Ω_destPre Ω_preArgs Ω_args Ω_mid Ω_dest Ω_fin : SymState} {c : Call}
-      {dest : MiniRust.LLBC.Place} {uw : Block}
+      {dest : MiniRust.LLBC.Reg.Place} {uw : Block}
       {entry : CallSpecEntry Eff krate ctx}
       {sp_dest : SymPlace} {it_dest : SymExecEnv ctx → ITree (termE ⊕ₑ Eff) (SymExecEnv ctx)}
       {h_destPre h_destPost : SymHole} {v_old : SymVal} {τ_dest : SymTy}
@@ -2697,7 +2762,7 @@ inductive SymEval {Eff : Effect.{0}} (krate : Crate) (opaqueAdts : List TypeDecl
             | none => Aeneas.ITree.ub "non-integer scalar in switchInt"
           | none => Aeneas.ITree.ub "invalid scalar carrier in switchInt")
   | switchEnumConcrete {Ω Ω₁ : SymState} {data : SwitchData} {branches : List Block}
-      {pl : MiniRust.LLBC.Place} {sp : SymPlace}
+      {pl : MiniRust.LLBC.Reg.Place} {sp : SymPlace}
       {it_pl : SymExecEnv ctx → ITree (termE ⊕ₑ Eff) (SymExecEnv ctx)}
       {t : SymReadTarget} {tyId : TypeDeclId} {vid : VariantId} {disc : Int} {fs : List SymVal}
       {adtTy : SymTy} {blk : Block} {post : SymPost}
@@ -2737,7 +2802,7 @@ inductive SymEval {Eff : Effect.{0}} (krate : Crate) (opaqueAdts : List TypeDecl
             | none => Aeneas.ITree.ub "enum field mismatch") :: restArms)) post
         (fun env => pure (.normal env))
   | switchEnumSym {Ω Ω₁ : SymState} {data : SwitchData} {branches : List Block}
-      {pl : MiniRust.LLBC.Place} {sp : SymPlace}
+      {pl : MiniRust.LLBC.Reg.Place} {sp : SymPlace}
       {it_pl : SymExecEnv ctx → ITree (termE ⊕ₑ Eff) (SymExecEnv ctx)}
       {h_scrut : SymHole} {tyId : TypeDeclId}
       {σ : SymId} {rs : List RegionVar} {ts : List SymTy} {cs : List Int} {trs : List SymTraitRef}
@@ -2849,7 +2914,7 @@ inductive SymEval {Eff : Effect.{0}} (krate : Crate) (opaqueAdts : List TypeDecl
       SymEval krate opaqueAdts ctx sglob dropOracle callOracle argCount
         Ω (.stmts (s :: ss)) post it_s
   | shallowBoxDrop {Ω Ω_b Ω_tmp Ω₁ Ω₂ Ω_destPre Ω₃ : SymState}
-      {tmpPl bPl destPl : MiniRust.LLBC.Place} {c : Call} {uw : Block}
+      {tmpPl bPl destPl : MiniRust.LLBC.Reg.Place} {c : Call} {uw : Block}
       {rest : List Statement} {post : SymPost}
       {sp_b sp_dest : SymPlace} {tmpLoc : LocalId}
       {it_b it_tmp it_dest : SymExecEnv ctx → ITree (termE ⊕ₑ Eff) (SymExecEnv ctx)}

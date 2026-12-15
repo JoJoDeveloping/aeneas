@@ -1676,8 +1676,7 @@ theorem iwp_evalValue_cast_transmute_ptr_to_raw {T : Type} [Target T] (hwide : T
   obtain ⟨sz', al', _, hlay_raw⟩ := ty_layout_sized_of_valid T env.prog
     (.Ptr (.Raw pt.metaKind)) (.Ptr ptr) hwf_raw hvv_raw
   have hsz_eq : sz' = sz ∧ al' = al := by
-    have h1 : (Ty.Ptr (.Raw pt.metaKind)).layout T = (Ty.Ptr pt).layout T := by
-      simp [Ty.layout, PtrType.metaKind]
+    have h1 : (Ty.Ptr (.Raw pt.metaKind)).layout T = (Ty.Ptr pt).layout T := rfl
     have h2 : ITree.ret (LayoutStrategy.Sized sz' al') = ITree.ret (LayoutStrategy.Sized sz al) :=
       hlay_raw.symm.trans (h1.trans hlay_pt)
     exact LayoutStrategy.Sized.inj (ITree.ret.inj h2)
@@ -1749,8 +1748,7 @@ theorem iwp_evalValue_cast_transmute_raw_to_patterned {T : Type} [Target T] (hwi
   obtain ⟨sz', al', _, hlay_pat⟩ := ty_layout_sized_of_valid T env.prog
     (.PatternedPrim (.Ptr upt) pat) (.Ptr ptr) hwf_pat hvv_pat
   have hsz_eq : sz' = sz ∧ al' = al := by
-    have h1 : (Ty.PatternedPrim (.Ptr upt) pat).layout T = (Ty.Ptr (.Raw upt.metaKind)).layout T := by
-      simp [Ty.layout, PtrType.metaKind]
+    have h1 : (Ty.PatternedPrim (.Ptr upt) pat).layout T = (Ty.Ptr (.Raw upt.metaKind)).layout T := rfl
     have h2 : ITree.ret (LayoutStrategy.Sized sz' al') = ITree.ret (LayoutStrategy.Sized sz al) :=
       hlay_pat.symm.trans (h1.trans hlay_raw)
     exact LayoutStrategy.Sized.inj (ITree.ret.inj h2)

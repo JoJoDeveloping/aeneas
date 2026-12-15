@@ -19,7 +19,14 @@ set_option relaxedAutoImplicit false
 
 namespace Aeneas.Sym
 
-open MiniRust.LLBC
+open MiniRust.LLBC (
+  TypeDeclId FunDeclId GlobalDeclId TraitDeclId TraitImplId VariantId FieldId
+  LocalId BbId TypeVarId ConstVarId TraitClauseId AssocTypeId AssocConstId MethodId
+  IntTy UIntTy IntegerTy IntegerValue ScalarTy TargetInfo RefKind BuiltinTy DbVar
+  OverflowMode BinOp BorrowKind BuiltinFunId NullOp DropKind ItemMeta MarkerTraits
+  GlobalReloc RawDiscriminator RawReprOptions RuntimeChecks
+)
+open MiniRust.LLBC.Reg
 open Aeneas.Std
 open Aeneas.ITree
 open _root_.ITree (Effect ITree)
@@ -117,8 +124,8 @@ theorem EvalOperandsRange.length_eq {Eff : Effect.{0}} {krate : Crate} {opaqueAd
     vs.length = τs.length ∧ vs.length = ops.length := by
   induction h with
   | nil _ => simp
-  | single _ => simp
-  | cons _ _ ih => exact ⟨by simp [ih.1], by simp [ih.2]⟩
+  | single _ _ _ => simp
+  | cons _ _ _ _ ih => exact ⟨by simp [ih.1], by simp [ih.2]⟩
 
 theorem EvalOperands.length_eq {Eff : Effect.{0}} {krate : Crate} {opaqueAdts : List TypeDeclId}
     {fd : FunDecl} {ctx : PolyTyCtx Eff krate fd} {sglob : StaticGlobalSig Eff krate fd ctx}
@@ -130,7 +137,7 @@ theorem EvalOperands.length_eq {Eff : Effect.{0}} {krate : Crate} {opaqueAdts : 
 
 private theorem leafPlain_copy_props {krate : Crate} (v : SymVal)
     (hl : (match v with
-      | .bool _ | .int _ _ | .char _ | .fnDef _ | .boxDerefPtr _ _
+      | .bool _ | .int _ _ | .char _ | .fnDef _
       | .borrowShr _ _ | .borrowFake _ => true
       | _ => false) = true) :
     symsInVal v = [] ∧ ([] : List SymId).Nodup ∧ (∀ σ ∈ ([] : List SymId), False) ∧
@@ -375,7 +382,7 @@ private theorem stateWFWithPending_evalRangeAt {Eff : Effect.{0}} {krate : Crate
       | copy _ hexpr _ _ _ _ _ _ _ _ _ _ => cases hexpr
       | copyStatic hexpr _ _ _ _ _ _ _ _ => cases hexpr
       | copyDynStatic hexpr _ _ _ _ _ _ _ _ => cases hexpr
-      | move _ hexpr _ _ _ _ _ _ _ _ _ _ _ _ => cases hexpr
+      | move _ hexpr _ _ _ _ _ _ _ _ _ _ _ _ _ => cases hexpr
       | constBool _ _ _ | constUInt _ _ _ _ _ _ | constSInt _ _ _ _ _ _ | constChar _ _ _ =>
         exact ⟨hwf, by simp [SymVal.hasLoans], by simp [SymVal.hasBorrows], fun _ => Iff.rfl⟩
       | constFn _ _ _ _ _ | constUnit _ _ | constRefGlobal _ _ _ _ _ _ _ => cases hτ
@@ -423,7 +430,7 @@ private theorem stateWFWithPending_evalRangeAt {Eff : Effect.{0}} {krate : Crate
       | copyDynStatic hexpr _ _ _ _ _ _ _ _ =>
         obtain ⟨hwf₁, hl₁⟩ := hPlace hexpr hwf
         exact ⟨hwf₁, by simp [SymVal.hasLoans], by simp [SymVal.hasBorrows], hl₁⟩
-      | move _ hexpr _ _ _ _ hread hnoLoans _ _ _ htym hwrite _ =>
+      | move _ hexpr _ _ _ _ hread hnoLoans _ _ _ _ htym hwrite _ =>
         obtain ⟨hwf₁, hl₁⟩ := hPlace hexpr hwf
         subst hτ
         have hrp := pushPendingAnons_read?_hole hread pending
@@ -626,7 +633,7 @@ theorem StateWFWithPending.evalOperandRange {Eff : Effect.{0}} {krate : Crate} {
           rw [symsInVal_sym, List.mem_singleton] at hm
           rw [hm]; exact symFresh_pushPendingAnons hfresh (hhyp.1 σ_new (by simp [symsInVal_sym])))
         (fun _ hm => by rw [shrBorrowsInVal_leaf _ trivial] at hm; cases hm))
-    (fun {s₁ Ω Ω_pl Ω' pl sp it_pl h v τ} valOf hexpr hbounds hres hbox hnotInShr hread hnoLoans hnoBot hnoIgn
+    (fun {s₁ Ω Ω_pl Ω' pl sp it_pl h v τ} valOf hexpr hbounds hres hbox hnotInShr hread hnoLoans hnoBot hnoIgn _
         hty htym hwrite hval hwf _ =>
       (hwf.evalPlaceExprRange ⟨n, hexpr⟩).hole_move_out hread hwrite)
     (fun {s₁} _ {Ω} b ty _ hwf _ =>
@@ -650,7 +657,7 @@ theorem StateWFWithPending.evalOperandRange {Eff : Effect.{0}} {krate : Crate} {
         (fun _ hm => by rw [symsInVal_leaf _ trivial] at hm; cases hm)
         (fun _ hm => by rw [shrBorrowsInVal_leaf _ trivial] at hm; cases hm))
     (fun {s₁} _ {Ω} fp ty rs heq hwf _ =>
-      hwf.push_copy (ValWF.fnDef fp) (by simp [SymVal.hasLoans]) (by simp [SymVal.hasMutOrResBorrows])
+      hwf.push_copy (ValWF.fnDef fp.erase) (by simp [SymVal.hasLoans]) (by simp [SymVal.hasMutOrResBorrows])
         (symVal_countSymBRegion_leaf _ trivial) (by rw [symsInVal_leaf _ trivial]; exact .nil)
         (fun _ hm => by rw [symsInVal_leaf _ trivial] at hm; cases hm)
         (fun _ hm => by rw [shrBorrowsInVal_leaf _ trivial] at hm; cases hm))
@@ -757,7 +764,7 @@ private theorem evalRangeAt_freshSym_le {Eff : Effect.{0}} {krate : Crate} {opaq
     ⟨hPlace, (fun {s₀ s₁ Ω Ω' op v τ it} hop => by
       cases hop with
       | copy _ hexpr | copyStatic hexpr | copyDynStatic hexpr => exact hPlace hexpr
-      | move _ hexpr _ _ _ _ hread _ _ _ _ _ hwrite _ =>
+      | move _ hexpr _ _ _ _ hread _ _ _ _ _ _ hwrite _ =>
         exact Nat.le_trans (symHole_write?_bot_freshSym_le hread hwrite) (hPlace hexpr)
       | _ => exact Nat.le_refl _)⟩
 
@@ -784,12 +791,12 @@ theorem StateWFWithPending.evalOperandsRange {Eff : Effect.{0}} {krate : Crate} 
         EvalOperandsWFHyp krate opaqueAdts ctx sglob ext pending Ω ops vs Ω' →
         StateWFWithPending krate opaqueAdts ext Ω' (pending ++ vs))
     (fun _ _ _ pending hwf _ => by simpa using hwf)
-    (fun {s₀ s₁ Ω Ω₁ op v τ it} hop hs0 pending hwf hhyp => by
+    (fun {s₀ s₁ Ω Ω₁ op v τ' τ it} hop _ _ hs0 pending hwf hhyp => by
       cases hhyp with | single h1 => exact hwf.evalOperand ⟨s₀, s₁, hs0, hop⟩ h1)
-    (fun {s₀ s₁ s₂ Ω Ω₁ Ω₂ op₁ op₂ ops v₁ v₂ vs τ₁ τ₂ τs it₁ it₂} hop hrest ihRest hs0 pending hwf hhyp => by
+    (fun {s₀ s₁ s₂ Ω Ω₁ Ω₂ op₁ op₂ ops v₁ v₂ vs τ₁' τ₁ τ₂ τs it₁ it₂} hop _ _ _ ihRest hs0 pending hwf hhyp => by
       cases hhyp with
       | cons h1 htl =>
-        have hop' : EvalOperand krate opaqueAdts ctx sglob Ω op₁ v₁ τ₁ Ω₁ it₁ := ⟨s₀, s₁, hs0, hop⟩
+        have hop' : EvalOperand krate opaqueAdts ctx sglob Ω op₁ v₁ τ₁' Ω₁ it₁ := ⟨s₀, s₁, hs0, hop⟩
         have hs1 : Ω₁.freshSym ≤ s₁ :=
           Nat.le_trans hop.freshSym_le (Nat.le_trans hs0 hop.le)
         simpa [List.append_assoc] using ihRest hs1 (pending ++ [v₁]) (hwf.evalOperand hop' (h1 hop')) (htl hop'))
@@ -951,7 +958,7 @@ theorem StateWFWithPending.evalRvalRange {Eff : Effect.{0}} {krate : Crate} {opa
         (symVal_countSymBRegion_leaf _ trivial) (by rw [symsInVal_leaf _ trivial]; exact .nil)
         (fun _ hm => by rw [symsInVal_leaf _ trivial] at hm; cases hm)
         (fun _ hm => by rw [shrBorrowsInVal_leaf _ trivial] at hm; cases hm))
-    (fun {s₁ Ω Ω₁ target umeta path op ℓ ρ elemTy len it_op} hop _ hwf hhyp => by
+    (fun {s₁ Ω Ω₁ target umeta path op ℓ ρ elemTy len it_op} hop _ _ _ hwf hhyp => by
       dsimp only [EvalRvalWFHyp] at hhyp
       have h1 := hwf.evalOperandRange hop (hhyp len)
       exact h1.repack_tail (ValWF.borrowShr _ _)
@@ -965,7 +972,7 @@ theorem StateWFWithPending.evalRvalRange {Eff : Effect.{0}} {krate : Crate} {opa
           simp only [List.map_singleton, List.sum_singleton]
           rw [symVal_countSymBRegion_leaf (.borrowShr ℓ (.slice elemTy)) trivial,
             symVal_countSymBRegion_leaf (.borrowShr ℓ (.array elemTy len)) trivial]))
-    (fun {s₁ Ω Ω₁ target umeta path op ℓ ρ elemTy len es it_op} hop _ hwf hhyp => by
+    (fun {s₁ Ω Ω₁ target umeta path op ℓ ρ elemTy len es it_op} hop _ _ _ hwf hhyp => by
       dsimp only [EvalRvalWFHyp] at hhyp
       have h1 := hwf.evalOperandRange hop hhyp
       have hv_arr : ValWF krate false (.borrowMut ℓ (.array elemTy es)) :=
@@ -983,7 +990,7 @@ theorem StateWFWithPending.evalRvalRange {Eff : Effect.{0}} {krate : Crate} {opa
           simp only [List.map_singleton, List.sum_singleton]
           rw [symVal_countSymBRegion_borrowMut, symVal_countSymBRegion_borrowMut,
             symVal_countSymBRegion_slice, symVal_countSymBRegion_array]))
-    (fun {s₁ Ω Ω₁ target umeta path op ℓ ρ elemTy len it_op} hop _ hwf hhyp => by
+    (fun {s₁ Ω Ω₁ target umeta path op ℓ ρ elemTy len it_op} hop _ _ _ hwf hhyp => by
       dsimp only [EvalRvalWFHyp] at hhyp
       have h1 := hwf.evalOperandRange hop (hhyp len)
       exact h1.repack_tail ((ValWF.borrowRes_iff ℓ (.slice elemTy)).mpr rfl)
@@ -1261,7 +1268,7 @@ theorem EvalOperandRange.hasLoans_false {Eff : Effect.{0}} {krate : Crate} {opaq
     (fun _ _ _ _ _ _ _ _ _ _ hrefresh _ => (refreshCopyValRange_props hrefresh).2.2.2.1)
     (fun _ _ _ _ _ _ _ _ _ => by simp [SymVal.hasLoans])
     (fun _ _ _ _ _ _ _ _ _ => by simp [SymVal.hasLoans])
-    (fun _ _ _ _ _ _ _ hnoLoans _ _ _ _ _ _ => hnoLoans)
+    (fun _ _ _ _ _ _ _ hnoLoans _ _ _ _ _ _ _ => hnoLoans)
     (fun _ _ _ => by simp [SymVal.hasLoans])
     (fun _ _ _ _ _ _ => by simp [SymVal.hasLoans])
     (fun _ _ _ _ _ _ => by simp [SymVal.hasLoans])
@@ -1288,8 +1295,8 @@ theorem EvalOperands.hasLoans_false {Eff : Effect.{0}} {krate : Crate} {opaqueAd
   refine EvalOperandsRange.rec
     (motive := fun _ _ _ _ vs _ _ _ _ => ∀ v ∈ vs, v.hasLoans = false)
     (fun _ _ _ hm => by cases hm)
-    (fun hop w hw => by simp only [List.mem_singleton] at hw; subst hw; exact hop.hasLoans_false)
-    (fun hop _ ih w hw => by
+    (fun hop _ _ w hw => by simp only [List.mem_singleton] at hw; subst hw; exact hop.hasLoans_false)
+    (fun hop _ _ _ ih w hw => by
       rcases List.mem_cons.mp hw with rfl | htl
       · exact hop.hasLoans_false
       · exact ih w htl)

@@ -1,21 +1,13 @@
 /-
   Wave-3B Reorganization Helper Companion (`Aeneas.IrisWP.OwnValReorgAux`, `M47c` Pre-Pass).
 
-  Imports ONLY `OwnStateCore` and `LLBC.ValOwnHoles` (zero dependency on `OwnState.olean`),
-  supplying the `OwnVal*` / `HiCarrierBridge` / `SymValCtx` lemmas needed by `M48..M56`:
-  - **Section 1 (`SymValCtx` -> `ValHole`, `OwnValCtxShape_of_OwnValLoanFrac`, `OwnTyAppPlace`,
-      `OwnPolyVal_focus_ctx`, `OwnValPlace_focus_ctx`)**: 1-hole focus/reassembly for both placed
-      (`localHole`) and unplaced (`anonHole`) symbolic values, bridging `OwnValCtxShape` and
-      `LLBC.ownPolyPlace_hole_acc`.
-  - **Section 2 (`AdtCodecBridgeCoh` & Plain `expandSym` Lemmas)**: `AdtCodec` struct/variant
-      bridge coherence and `OwnValLoanFrac_expandSym{Tuple,Struct,Variant,Box}`.
-  - **Section 3 (Unsized `endMutLoan`, Unsized `expandSymRefMut`, & `EvalSymVal` -> `HiTyRel`)**:
-      `OwnValLoanFrac_endMutLoan_unsize_{sym,symB}_to_array`, `OwnValLoanFrac_expandSymRefMut_unsized`,
-      and `OwnValLoanFrac_evalSymVal_to_hiOwnRel`.
+  Imports `OwnValReorgAuxCore` (re-exporting Sections 1–3a) and supplies:
+  - **Section 3b (`EvalSymVal` -> `HiTyRel`)**: `OwnValLoanFrac_evalSymVal_to_hiOwnRel` and
+      Phase-2 `OwnValLoanFrac_evalSymVal_symB_to_hiOwnRel` (covering `symB`, `symBSliceAsArray`,
+      and `pattern` with zero `e.origTy = τ` or `hnoSliceCoerce` premises).
   - **Section 4**: Silent surface sanity canaries (`0` banned tokens, `0` `sorry`).
 -/
-import Proofs.Aeneas.IrisWP.OwnStateCore
-import Proofs.LLBC.ValOwnHoles
+import Proofs.Aeneas.IrisWP.OwnValReorgAuxCore
 
 set_option autoImplicit false
 set_option relaxedAutoImplicit false
@@ -26,1526 +18,21 @@ namespace Aeneas.IrisWP
 
 open _root_.Iris _root_.Iris.Std _root_.Iris.Algebra _root_.Iris.BI _root_.Iris.ProofMode
 open _root_.IrisITree
-open _root_.Specr _root_.MiniRust _root_.MiniRust.Poly _root_.MiniRust.Iris _root_.MiniRust.LLBC
+open _root_.Specr _root_.MiniRust _root_.MiniRust.Poly _root_.MiniRust.Iris
+open _root_.MiniRust.LLBC (TypeDeclId FunDeclId GlobalDeclId TraitDeclId TraitImplId VariantId
+  FieldId LocalId BbId TypeVarId ConstVarId TraitClauseId AssocTypeId AssocConstId MethodId IntTy
+  UIntTy IntegerTy IntegerValue ScalarTy TargetInfo RefKind BuiltinTy DbVar OverflowMode BinOp
+  BorrowKind BuiltinFunId NullOp DropKind ItemMeta MarkerTraits GlobalReloc RawDiscriminator
+  RawReprOptions RuntimeChecks TypePattern FnPtr)
+open _root_.MiniRust.LLBC.Reg (Crate FunDecl)
 open _root_.LLBC _root_.LLBC.Poly _root_.LLBC.IrisExt _root_.LLBC.Showcases
 open _root_.Aeneas.HiRel _root_.Aeneas.Stdlib _root_.Aeneas.Sym _root_.Aeneas.ITree
-
-/-! ## Section 1: `SymValCtx` -> `ValHole`, `OwnValCtxShape` Extraction, & Context Focusing -/
-
-section CtxShapeAndPolyFocus
-
-variable {T : Type} [Target T] {GF : BundledGFunctors} {hlc : HasLC}
-  [InvGS_gen hlc GF] [BasicMemGS T GF] [LLBCBaseGS GF]
-  {Eff : _root_.ITree.Effect.{0}} {pc : ProgCtx T}
-
-/-- Translate a symbolic 1-hole context `C : SymValCtx` to its Layer-3 `LLBC.ValHole` path. -/
-def _root_.Aeneas.Sym.SymValCtx.toValHole : SymValCtx → LLBC.ValHole
-  | .hole => []
-  | .tuple pre C _ => .field pre.length :: C.toValHole
-  | .variant _ _ disc pre C _ => .downcast disc :: .field pre.length :: C.toValHole
-  | .array _ pre C _ => .index pre.length :: C.toValHole
-  | .slice _ pre C _ => .index pre.length :: C.toValHole
-  | .box C => .box :: C.toValHole
-  | .borrowMut _ C => .borrowMut :: C.toValHole
-  | .loanShr _ C => .loanShr :: C.toValHole
-
-@[simp] theorem _root_.Aeneas.Sym.SymValCtx.toValHole_hole : SymValCtx.hole.toValHole = [] := rfl
-
-theorem _root_.Aeneas.Sym.SymValCtx.toValHole_comp (C₁ C₂ : SymValCtx) :
-    (C₁.comp C₂).toValHole = C₁.toValHole ++ C₂.toValHole := by
-  induction C₁ with
-  | hole => rfl
-  | tuple _ C _ ih | array _ _ C _ ih | slice _ _ C _ ih
-  | box C ih | borrowMut _ C ih | loanShr _ C ih =>
-    simp [SymValCtx.comp, SymValCtx.toValHole, ih]
-  | variant _ _ _ _ C _ ih =>
-    simp [SymValCtx.comp, SymValCtx.toValHole, ih, List.cons_append]
-
-private theorem ovr_listGet?_append_cons {α : Type} (l₁ l₂ : List α) (x : α) :
-    LLBC.listGet? (l₁ ++ x :: l₂) l₁.length = some x := by
-  simp [LLBC.listGet?]
-
-private theorem ovr_listSet?_append_cons {α : Type} (l₁ l₂ : List α) (x u : α) :
-    LLBC.listSet? (l₁ ++ x :: l₂) l₁.length u = some (l₁ ++ u :: l₂) := by
-  simp [LLBC.listSet?]
-
-/-- Every `OwnValCtxShape` derivation extracts `v_sub` along `C.toValHole` via `LLBC.getHole`. -/
-theorem OwnValCtxShape.getHole_toValHole {env : HiTypeEnv T GF Eff pc}
-    {L : LLBC.Loan → LLBC.Loan} {S : ShrLoanPin T GF Eff pc}
-    {C : SymValCtx} {τ : SymTy} {v_llbc : LLBCVal}
-    {τ_sub : SymTy} {v_sub : LLBCVal} {repl : LLBCVal → LLBCVal}
-    (h : OwnValCtxShape env L S C τ v_llbc τ_sub v_sub repl) :
-    LLBC.getHole v_llbc C.toValHole = some v_sub := by
-  induction h with
-  | hole _ _ => rfl
-  | pattern _ _ _ ih => exact ih
-  | @tuple pre _ _ _ _ _ vs_pre v_mid vs_post _ _ _ _ _ hvs_pre _ _ ih =>
-    dsimp only [SymValCtx.toValHole, LLBC.getHole]
-    rw [← hvs_pre, ovr_listGet?_append_cons]; exact ih
-  | @struct _ _ _ _ _ pre _ _ _ _ _ vs_pre v_mid vs_post _ _ _ _ _ _ hvs_pre _ _ ih =>
-    dsimp only [SymValCtx.toValHole, LLBC.getHole]
-    rw [← hvs_pre, ovr_listGet?_append_cons]; exact ih
-  | @variant _ _ _ _ _ _ _ pre _ _ _ _ _ vs_pre v_mid vs_post _ _ _ _ _ _ hvs_pre _ _ ih =>
-    dsimp only [SymValCtx.toValHole, LLBC.getHole]
-    simp only [beq_self_eq_true, ↓reduceIte]
-    change LLBC.getHole (.tuple (vs_pre ++ v_mid :: vs_post)) (.field pre.length :: _) = some _
-    dsimp only [LLBC.getHole]
-    rw [← hvs_pre, ovr_listGet?_append_cons]; exact ih
-  | @array _ _ pre _ _ vs_pre v_mid vs_post _ _ _ hvs_pre _ _ ih =>
-    dsimp only [SymValCtx.toValHole, LLBC.getHole]
-    rw [← hvs_pre, ovr_listGet?_append_cons]; exact ih
-  | @slice _ _ pre _ _ vs_pre v_mid vs_post _ _ _ hvs_pre _ _ ih =>
-    dsimp only [SymValCtx.toValHole, LLBC.getHole]
-    rw [← hvs_pre, ovr_listGet?_append_cons]; exact ih
-  | box _ ih => dsimp only [SymValCtx.toValHole, LLBC.getHole]; exact ih
-  | borrowMut _ _ ih => dsimp only [SymValCtx.toValHole, LLBC.getHole]; exact ih
-  | loanShrUnpinned _ _ ih => dsimp only [SymValCtx.toValHole, LLBC.getHole]; exact ih
-
-/-- Every `OwnValCtxShape` derivation plugs `repl u` along `C.toValHole` via `LLBC.setHole`. -/
-theorem OwnValCtxShape.setHole_toValHole_eq_repl {env : HiTypeEnv T GF Eff pc}
-    {L : LLBC.Loan → LLBC.Loan} {S : ShrLoanPin T GF Eff pc}
-    {C : SymValCtx} {τ : SymTy} {v_llbc : LLBCVal}
-    {τ_sub : SymTy} {v_sub : LLBCVal} {repl : LLBCVal → LLBCVal}
-    (h : OwnValCtxShape env L S C τ v_llbc τ_sub v_sub repl) :
-    ∀ u : LLBCVal, LLBC.setHole v_llbc C.toValHole u = some (repl u) := by
-  induction h with
-  | hole _ _ => intro _; rfl
-  | pattern _ _ _ ih => exact ih
-  | @tuple pre _ _ _ _ _ vs_pre v_mid vs_post _ _ _ _ _ hvs_pre _ _ ih =>
-    intro u; dsimp only [SymValCtx.toValHole, LLBC.setHole]
-    rw [← hvs_pre, ovr_listGet?_append_cons]; dsimp only
-    rw [ih u]; dsimp only; rw [ovr_listSet?_append_cons]; rfl
-  | @struct _ _ _ _ _ pre _ _ _ _ _ vs_pre v_mid vs_post _ _ _ _ _ _ hvs_pre _ _ ih =>
-    intro u; dsimp only [SymValCtx.toValHole, LLBC.setHole]
-    rw [← hvs_pre, ovr_listGet?_append_cons]; dsimp only
-    rw [ih u]; dsimp only; rw [ovr_listSet?_append_cons]; rfl
-  | @variant _ _ disc _ _ _ _ pre _ C_i _ _ _ vs_pre v_mid vs_post _ _ repl_i _ _ _ hvs_pre _ _ ih =>
-    intro u; dsimp only [SymValCtx.toValHole]
-    have hsub : LLBC.setHole (.tuple (vs_pre ++ v_mid :: vs_post))
-        (.field pre.length :: C_i.toValHole) u = some (.tuple (vs_pre ++ repl_i u :: vs_post)) := by
-      dsimp only [LLBC.setHole]
-      rw [← hvs_pre, ovr_listGet?_append_cons]; dsimp only
-      rw [ih u]; dsimp only; rw [ovr_listSet?_append_cons]; rfl
-    change (if disc == disc then
-      match LLBC.setHole (.tuple (vs_pre ++ v_mid :: vs_post))
-          (.field pre.length :: C_i.toValHole) u with
-      | some (.tuple fs') => some (LLBCVal.variant disc fs')
-      | _ => none
-      else none) = some (LLBCVal.variant disc (vs_pre ++ repl_i u :: vs_post))
-    simp only [beq_self_eq_true, ↓reduceIte, hsub]
-  | @array _ _ pre _ _ vs_pre v_mid vs_post _ _ _ hvs_pre _ _ ih =>
-    intro u; dsimp only [SymValCtx.toValHole, LLBC.setHole]
-    rw [← hvs_pre, ovr_listGet?_append_cons]; dsimp only
-    rw [ih u]; dsimp only; rw [ovr_listSet?_append_cons]; rfl
-  | @slice _ _ pre _ _ vs_pre v_mid vs_post _ _ _ hvs_pre _ _ ih =>
-    intro u; dsimp only [SymValCtx.toValHole, LLBC.setHole]
-    rw [← hvs_pre, ovr_listGet?_append_cons]; dsimp only
-    rw [ih u]; dsimp only; rw [ovr_listSet?_append_cons]; rfl
-  | box _ ih => intro u; dsimp only [SymValCtx.toValHole, LLBC.setHole]; rw [ih u]; rfl
-  | borrowMut _ _ ih => intro u; dsimp only [SymValCtx.toValHole, LLBC.setHole]; rw [ih u]; rfl
-  | loanShrUnpinned _ _ ih => intro u; dsimp only [SymValCtx.toValHole, LLBC.setHole]; rw [ih u]; rfl
-
-/-- Structural check ensuring every `.slice` hop in `C` corresponds to `LLBCVal.slice` in `v_llbc`
-    (never an unsized `.slice` at an `.array` type). Automatically satisfied whenever
-    `C.insideBorrowMut = false`, `C.insideLoanShr = false`, and `C.noSlice = true`. -/
-def OvsCtxNoSliceAtArray : SymValCtx → LLBCVal → Prop
-  | .hole, _ => True
-  | .tuple pre C _, .tuple vs =>
-    ∃ v_mid, vs[pre.length]? = some v_mid ∧ OvsCtxNoSliceAtArray C v_mid
-  | .variant _ _ disc pre C _, .variant d' vs =>
-    disc = d' ∧ ∃ v_mid, vs[pre.length]? = some v_mid ∧ OvsCtxNoSliceAtArray C v_mid
-  | .array _ pre C _, .array vs =>
-    ∃ v_mid, vs[pre.length]? = some v_mid ∧ OvsCtxNoSliceAtArray C v_mid
-  | .slice _ pre C _, .slice vs =>
-    ∃ v_mid, vs[pre.length]? = some v_mid ∧ OvsCtxNoSliceAtArray C v_mid
-  | .box C, .box _ inner => OvsCtxNoSliceAtArray C inner
-  | .borrowMut _ C, .borrowMut _ inner => OvsCtxNoSliceAtArray C inner
-  | .loanShr _ C, .loanShr _ snap => OvsCtxNoSliceAtArray C snap
-  | _, _ => False
-
-/-- Pure syntactic check that `C` contains no `.slice` hop. -/
-def _root_.Aeneas.Sym.SymValCtx.noSlice : SymValCtx → Bool
-  | .hole => true
-  | .slice _ _ _ _ => false
-  | .tuple _ C _ | .variant _ _ _ _ C _ | .array _ _ C _
-  | .box C | .borrowMut _ C | .loanShr _ C => C.noSlice
-
-omit [LLBCBaseGS GF] in
-private theorem ovr_false_keep {A B : IProp GF} :
-    iprop(⌜False⌝ : IProp GF) ⊢@{IProp GF} A ∗ B := by
-  iintro %hf; exact False.elim hf
-
-private theorem ovr_list_split_lengths {pre post : List SymVal} {τs : List SymTy}
-    {vs : List LLBCVal} {v_mid_sym : SymVal}
-    (hlen : (pre ++ v_mid_sym :: post).length = τs.length ∧
-      vs.length = (pre ++ v_mid_sym :: post).length) :
-    ∃ (τ_pre : List SymTy) (τ_mid : SymTy) (τ_post : List SymTy)
-      (vs_pre : List LLBCVal) (v_mid : LLBCVal) (vs_post : List LLBCVal),
-      τs = τ_pre ++ τ_mid :: τ_post ∧ vs = vs_pre ++ v_mid :: vs_post ∧
-      τ_pre.length = pre.length ∧ τ_post.length = post.length ∧
-      vs_pre.length = pre.length ∧ vs_post.length = post.length := by
-  have h1 : τs.length = pre.length + 1 + post.length := by
-    rw [← hlen.1]; simp only [List.length_append, List.length_cons]; omega
-  have h2 : vs.length = pre.length + 1 + post.length := by
-    rw [hlen.2]; simp only [List.length_append, List.length_cons]; omega
-  obtain ⟨τ_pre, τ_mid, τ_post, rfl, htp1, htp2⟩ := ovs_list_split_append h1
-  obtain ⟨vs_pre, v_mid, vs_post, rfl, hvp1, hvp2⟩ := ovs_list_split_append h2
-  exact ⟨τ_pre, τ_mid, τ_post, vs_pre, v_mid, vs_post, rfl, rfl, htp1, htp2, hvp1, hvp2⟩
-
-private theorem ovr_getElem?_append_cons {α : Type} (l₁ l₂ : List α) (x : α) :
-    (l₁ ++ x :: l₂)[l₁.length]? = some x := by simp
-
-/-- Derive `OvsCtxNoSliceAtArray C v_llbc` non-destructively when `C.noSlice = true`,
-    `C.insideBorrowMut = false`, `C.insideLoanShr = false`, and `OwnValLoanFrac` holds. -/
-theorem ovsCtxNoSliceAtArray_of_noSlice (env : HiTypeEnv T GF Eff pc)
-    (L : LLBC.Loan → LLBC.Loan) (Γ : SymValTypedEnv T GF Eff pc) (Γ_symB : SymBValEnv)
-    (S : ShrLoanPin T GF Eff pc) (γt : LLBCThreadId) :
-    ∀ (C : SymValCtx) (τ : SymTy) (F : BorShrFracMap) (v_hole : SymVal) (v_llbc : LLBCVal),
-      C.insideBorrowMut = false → C.insideLoanShr = false → C.noSlice = true →
-      OwnValLoanFrac env L Γ Γ_symB S γt F (C.plug v_hole) τ v_llbc ⊢@{IProp GF}
-        OwnValLoanFrac env L Γ Γ_symB S γt F (C.plug v_hole) τ v_llbc ∗
-          ⌜OvsCtxNoSliceAtArray C v_llbc⌝
-  | .hole, _, _, _, _, _, _, _ => by iintro H; isplitl [H]; · { iexact H }; ipureintro; trivial
-  | .borrowMut _ _, _, _, _, _, hnb, _, _ => by simp [SymValCtx.insideBorrowMut] at hnb
-  | .loanShr _ _, _, _, _, _, _, hns, _ => by simp [SymValCtx.insideLoanShr] at hns
-  | .slice _ _ _ _, _, _, _, _, _, _, hnsl => by simp [SymValCtx.noSlice] at hnsl
-  | .tuple pre C_i post, τ, F, v_hole, v_llbc, hnb, hns, hnsl => by
-    simp only [SymValCtx.insideBorrowMut, SymValCtx.insideLoanShr, SymValCtx.noSlice] at hnb hns hnsl
-    cases τ with
-    | pattern base pat =>
-      have hne_hole : SymValCtx.tuple pre C_i post ≠ .hole := by intro h; cases h
-      have hne_ls : ∀ ℓ C', SymValCtx.tuple pre C_i post ≠ .loanShr ℓ C' := by intro _ _ h; cases h
-      have hnot := ovs_pattern_hnot_of_plug (v_hole := v_hole) hne_hole hne_ls
-      iintro Hfrac
-      have hpiff := OwnValLoanFrac_pattern_iff env L Γ Γ_symB S γt F ((SymValCtx.tuple pre C_i post).plug v_hole) base pat v_llbc hnot
-      ihave Hbase0 := hpiff.1 $$ Hfrac
-      icases (ovsCtxNoSliceAtArray_of_noSlice env L Γ Γ_symB S γt (.tuple pre C_i post) base F v_hole v_llbc hnb hns hnsl) $$
-          Hbase0 with ⟨Hbase, %hrec⟩
-      isplitl [Hbase]; · { iapply hpiff.2; iexact Hbase }; ipureintro; exact hrec
-    | tuple τs =>
-      cases v_llbc with
-      | tuple vs =>
-        iintro Hfrac
-        irevert Hfrac; dsimp only [SymValCtx.plug]; iintro Hfrac
-        icases (OwnValLoanFrac_tuple_iff env L Γ Γ_symB S γt F (pre ++ C_i.plug v_hole :: post) τs vs).1 $$ Hfrac with
-          ⟨%hlen, Hlist⟩
-        obtain ⟨τ_pre, τ_mid, τ_post, vs_pre, v_mid, vs_post, rfl, rfl, htp1, _, hvp1, _⟩ :=
-          ovr_list_split_lengths hlen
-        icases (ovsOwnValLoanFracList_focus_at env L Γ Γ_symB S γt F 0 pre (C_i.plug v_hole) post
-          τ_pre τ_mid τ_post vs_pre v_mid vs_post htp1 hvp1).mp $$ Hlist with ⟨Hmid, Hpre, Hpost⟩
-        icases (ovsCtxNoSliceAtArray_of_noSlice env L Γ Γ_symB S γt C_i τ_mid _ v_hole v_mid hnb hns hnsl) $$ Hmid with
-          ⟨Hmid', %hrec⟩
-        isplitl [Hmid' Hpre Hpost]
-        · iapply (OwnValLoanFrac_tuple_iff env L Γ Γ_symB S γt F (pre ++ C_i.plug v_hole :: post)
-            (τ_pre ++ τ_mid :: τ_post) (vs_pre ++ v_mid :: vs_post)).2
-          isplitr; · ipureintro; exact hlen
-          iapply (ovsOwnValLoanFracList_focus_at env L Γ Γ_symB S γt F 0 pre (C_i.plug v_hole) post
-            τ_pre τ_mid τ_post vs_pre v_mid vs_post htp1 hvp1).mpr
-          isplitl [Hmid']; · iexact Hmid'
-          iframe Hpre Hpost
-        · ipureintro; refine ⟨v_mid, ?_, hrec⟩; rw [← hvp1]; exact ovr_getElem?_append_cons vs_pre vs_post v_mid
-      | _ => dsimp only [SymValCtx.plug]; unfold OwnValLoanFrac; rw [ownValLoanFracCore.eq_def]; exact ovr_false_keep
-    | adt id rs ts cs trs =>
-      cases v_llbc with
-      | tuple vs =>
-        cases hst : structFieldSymTys? env.krate id rs ts cs trs with
-        | none =>
-          dsimp only [SymValCtx.plug]; unfold OwnValLoanFrac; rw [ownValLoanFracCore.eq_def]
-          dsimp only; rw [hst]; exact ovr_false_keep
-        | some fTys =>
-          iintro Hfrac
-          irevert Hfrac; dsimp only [SymValCtx.plug]; iintro Hfrac
-          icases (OwnValLoanFrac_struct_iff env L Γ Γ_symB S γt F (pre ++ C_i.plug v_hole :: post)
-            id rs ts cs trs vs hst).1 $$ Hfrac with ⟨%hlen, Hlist⟩
-          obtain ⟨τ_pre, τ_mid, τ_post, vs_pre, v_mid, vs_post, rfl, rfl, htp1, _, hvp1, _⟩ :=
-            ovr_list_split_lengths hlen
-          icases (ovsOwnValLoanFracList_focus_at env L Γ Γ_symB S γt F 0 pre (C_i.plug v_hole) post
-            τ_pre τ_mid τ_post vs_pre v_mid vs_post htp1 hvp1).mp $$ Hlist with ⟨Hmid, Hpre, Hpost⟩
-          icases (ovsCtxNoSliceAtArray_of_noSlice env L Γ Γ_symB S γt C_i τ_mid _ v_hole v_mid hnb hns hnsl) $$ Hmid with
-            ⟨Hmid', %hrec⟩
-          isplitl [Hmid' Hpre Hpost]
-          · iapply (OwnValLoanFrac_struct_iff env L Γ Γ_symB S γt F (pre ++ C_i.plug v_hole :: post)
-              id rs ts cs trs (vs_pre ++ v_mid :: vs_post) hst).2
-            isplitr; · ipureintro; exact hlen
-            iapply (ovsOwnValLoanFracList_focus_at env L Γ Γ_symB S γt F 0 pre (C_i.plug v_hole) post
-              τ_pre τ_mid τ_post vs_pre v_mid vs_post htp1 hvp1).mpr
-            isplitl [Hmid']; · iexact Hmid'
-            iframe Hpre Hpost
-          · ipureintro; refine ⟨v_mid, ?_, hrec⟩; rw [← hvp1]; exact ovr_getElem?_append_cons vs_pre vs_post v_mid
-      | _ => dsimp only [SymValCtx.plug]; unfold OwnValLoanFrac; rw [ownValLoanFracCore.eq_def]; exact ovr_false_keep
-    | _ => dsimp only [SymValCtx.plug]; unfold OwnValLoanFrac; rw [ownValLoanFracCore.eq_def]; exact ovr_false_keep
-  | .variant tyId vid disc pre C_i post, τ, F, v_hole, v_llbc, hnb, hns, hnsl => by
-    simp only [SymValCtx.insideBorrowMut, SymValCtx.insideLoanShr, SymValCtx.noSlice] at hnb hns hnsl
-    cases τ with
-    | pattern base pat =>
-      have hne_hole : SymValCtx.variant tyId vid disc pre C_i post ≠ .hole := by intro h; cases h
-      have hne_ls : ∀ ℓ C', SymValCtx.variant tyId vid disc pre C_i post ≠ .loanShr ℓ C' := by intro _ _ h; cases h
-      have hnot := ovs_pattern_hnot_of_plug (v_hole := v_hole) hne_hole hne_ls
-      iintro Hfrac
-      have hpiff := OwnValLoanFrac_pattern_iff env L Γ Γ_symB S γt F ((SymValCtx.variant tyId vid disc pre C_i post).plug v_hole) base pat v_llbc hnot
-      ihave Hbase0 := hpiff.1 $$ Hfrac
-      icases (ovsCtxNoSliceAtArray_of_noSlice env L Γ Γ_symB S γt (.variant tyId vid disc pre C_i post) base F v_hole v_llbc hnb hns hnsl) $$
-          Hbase0 with ⟨Hbase, %hrec⟩
-      isplitl [Hbase]; · { iapply hpiff.2; iexact Hbase }; ipureintro; exact hrec
-    | adt tyId' rs ts cs trs =>
-      cases v_llbc with
-      | variant d' vs =>
-        by_cases hcond : tyId = tyId' ∧ disc = d'
-        · rcases hcond with ⟨rfl, rfl⟩
-          cases hen : enumVariantFieldSymTys? env.krate tyId vid disc rs ts cs trs with
-          | none =>
-            dsimp only [SymValCtx.plug]; unfold OwnValLoanFrac; rw [ownValLoanFracCore.eq_def]
-            simp only [beq_self_eq_true, Bool.and_self, ↓reduceIte, hen]; exact ovr_false_keep
-          | some vTys =>
-            iintro Hfrac
-            irevert Hfrac; dsimp only [SymValCtx.plug]; iintro Hfrac
-            icases (OwnValLoanFrac_variant_iff env L Γ Γ_symB S γt F tyId vid disc
-              (pre ++ C_i.plug v_hole :: post) rs ts cs trs vs hen).1 $$ Hfrac with ⟨%hlen, Hlist⟩
-            obtain ⟨τ_pre, τ_mid, τ_post, vs_pre, v_mid, vs_post, rfl, rfl, htp1, _, hvp1, _⟩ :=
-              ovr_list_split_lengths hlen
-            icases (ovsOwnValLoanFracList_focus_at env L Γ Γ_symB S γt F 0 pre (C_i.plug v_hole) post
-              τ_pre τ_mid τ_post vs_pre v_mid vs_post htp1 hvp1).mp $$ Hlist with ⟨Hmid, Hpre, Hpost⟩
-            icases (ovsCtxNoSliceAtArray_of_noSlice env L Γ Γ_symB S γt C_i τ_mid _ v_hole v_mid hnb hns hnsl) $$ Hmid with
-              ⟨Hmid', %hrec⟩
-            isplitl [Hmid' Hpre Hpost]
-            · iapply (OwnValLoanFrac_variant_iff env L Γ Γ_symB S γt F tyId vid disc
-                (pre ++ C_i.plug v_hole :: post) rs ts cs trs (vs_pre ++ v_mid :: vs_post) hen).2
-              isplitr; · ipureintro; exact hlen
-              iapply (ovsOwnValLoanFracList_focus_at env L Γ Γ_symB S γt F 0 pre (C_i.plug v_hole) post
-                τ_pre τ_mid τ_post vs_pre v_mid vs_post htp1 hvp1).mpr
-              isplitl [Hmid']; · iexact Hmid'
-              iframe Hpre Hpost
-            · ipureintro; refine ⟨rfl, v_mid, ?_, hrec⟩; rw [← hvp1]; exact ovr_getElem?_append_cons vs_pre vs_post v_mid
-        · dsimp only [SymValCtx.plug]; unfold OwnValLoanFrac; rw [ownValLoanFracCore.eq_def]
-          have hf : (tyId == tyId' && disc == d') = false := by
-            apply Bool.eq_false_iff.mpr; intro hc; simp only [Bool.and_eq_true, beq_iff_eq] at hc; exact hcond hc
-          simp only [hf, Bool.false_eq_true, ↓reduceIte]; exact ovr_false_keep
-      | _ => dsimp only [SymValCtx.plug]; unfold OwnValLoanFrac; rw [ownValLoanFracCore.eq_def]; exact ovr_false_keep
-    | _ => dsimp only [SymValCtx.plug]; unfold OwnValLoanFrac; rw [ownValLoanFracCore.eq_def]; exact ovr_false_keep
-  | .array elemTy pre C_i post, τ, F, v_hole, v_llbc, hnb, hns, hnsl => by
-    simp only [SymValCtx.insideBorrowMut, SymValCtx.insideLoanShr, SymValCtx.noSlice] at hnb hns hnsl
-    cases τ with
-    | pattern base pat =>
-      have hne_hole : SymValCtx.array elemTy pre C_i post ≠ .hole := by intro h; cases h
-      have hne_ls : ∀ ℓ C', SymValCtx.array elemTy pre C_i post ≠ .loanShr ℓ C' := by intro _ _ h; cases h
-      have hnot := ovs_pattern_hnot_of_plug (v_hole := v_hole) hne_hole hne_ls
-      iintro Hfrac
-      have hpiff := OwnValLoanFrac_pattern_iff env L Γ Γ_symB S γt F ((SymValCtx.array elemTy pre C_i post).plug v_hole) base pat v_llbc hnot
-      ihave Hbase0 := hpiff.1 $$ Hfrac
-      icases (ovsCtxNoSliceAtArray_of_noSlice env L Γ Γ_symB S γt (.array elemTy pre C_i post) base F v_hole v_llbc hnb hns hnsl) $$
-          Hbase0 with ⟨Hbase, %hrec⟩
-      isplitl [Hbase]; · { iapply hpiff.2; iexact Hbase }; ipureintro; exact hrec
-    | array elemTy' len =>
-      cases v_llbc with
-      | array vs =>
-        iintro Hfrac
-        irevert Hfrac; dsimp only [SymValCtx.plug]; iintro Hfrac
-        icases (OwnValLoanFrac_array_iff env L Γ Γ_symB S γt F elemTy elemTy' (pre ++ C_i.plug v_hole :: post) len vs).1 $$ Hfrac with
-          ⟨%hlen, Hlist⟩
-        have hlen_rep : (pre ++ C_i.plug v_hole :: post).length = pre.length + 1 + post.length := by simp; omega
-        have hlen_eq : len = pre.length + 1 + post.length := hlen.1.symm.trans hlen_rep
-        subst hlen_eq
-        irevert Hlist
-        rw [hlen_rep, ovs_replicate_split elemTy' pre.length post.length]
-        iintro Hlist
-        obtain ⟨vs_pre, v_mid, vs_post, rfl, hvp1, _⟩ := ovs_list_split_append (by rw [hlen.2, hlen_rep])
-        icases (ovsOwnValLoanFracList_focus_at env L Γ Γ_symB S γt F 0 pre (C_i.plug v_hole) post
-          (List.replicate pre.length elemTy') elemTy' (List.replicate post.length elemTy')
-          vs_pre v_mid vs_post (by simp) hvp1).mp $$ Hlist with ⟨Hmid, Hpre, Hpost⟩
-        icases (ovsCtxNoSliceAtArray_of_noSlice env L Γ Γ_symB S γt C_i elemTy' _ v_hole v_mid hnb hns hnsl) $$ Hmid with
-          ⟨Hmid', %hrec⟩
-        isplitl [Hmid' Hpre Hpost]
-        · iapply (OwnValLoanFrac_array_iff env L Γ Γ_symB S γt F elemTy elemTy' (pre ++ C_i.plug v_hole :: post)
-            (pre.length + 1 + post.length) (vs_pre ++ v_mid :: vs_post)).2
-          isplitr; · ipureintro; exact hlen
-          rw [hlen_rep, ovs_replicate_split elemTy' pre.length post.length]
-          iapply (ovsOwnValLoanFracList_focus_at env L Γ Γ_symB S γt F 0 pre (C_i.plug v_hole) post
-            (List.replicate pre.length elemTy') elemTy' (List.replicate post.length elemTy')
-            vs_pre v_mid vs_post (by simp) hvp1).mpr
-          isplitl [Hmid']; · iexact Hmid'
-          iframe Hpre Hpost
-        · ipureintro; refine ⟨v_mid, ?_, hrec⟩; rw [← hvp1]; exact ovr_getElem?_append_cons vs_pre vs_post v_mid
-      | _ => dsimp only [SymValCtx.plug]; unfold OwnValLoanFrac; rw [ownValLoanFracCore.eq_def]; exact ovr_false_keep
-    | _ => dsimp only [SymValCtx.plug]; unfold OwnValLoanFrac; rw [ownValLoanFracCore.eq_def]; exact ovr_false_keep
-  | .box C_i, τ, F, v_hole, v_llbc, hnb, hns, hnsl => by
-    simp only [SymValCtx.insideBorrowMut, SymValCtx.insideLoanShr, SymValCtx.noSlice] at hnb hns hnsl
-    cases τ with
-    | pattern base pat =>
-      have hne_hole : SymValCtx.box C_i ≠ .hole := by intro h; cases h
-      have hne_ls : ∀ ℓ C', SymValCtx.box C_i ≠ .loanShr ℓ C' := by intro _ _ h; cases h
-      have hnot := ovs_pattern_hnot_of_plug (v_hole := v_hole) hne_hole hne_ls
-      iintro Hfrac
-      have hpiff := OwnValLoanFrac_pattern_iff env L Γ Γ_symB S γt F ((SymValCtx.box C_i).plug v_hole) base pat v_llbc hnot
-      ihave Hbase0 := hpiff.1 $$ Hfrac
-      icases (ovsCtxNoSliceAtArray_of_noSlice env L Γ Γ_symB S γt (.box C_i) base F v_hole v_llbc hnb hns hnsl) $$
-          Hbase0 with ⟨Hbase, %hrec⟩
-      isplitl [Hbase]; · { iapply hpiff.2; iexact Hbase }; ipureintro; exact hrec
-    | box innerTy =>
-      cases v_llbc with
-      | box p_heap inner_v =>
-        iintro Hfrac
-        irevert Hfrac; dsimp only [SymValCtx.plug]; iintro Hfrac
-        have hbiff := OwnValLoanFrac_box_iff env L Γ Γ_symB S γt F (C_i.plug v_hole) innerTy p_heap inner_v
-        ihave Hin0 := hbiff.1 $$ Hfrac
-        icases (ovsCtxNoSliceAtArray_of_noSlice env L Γ Γ_symB S γt C_i innerTy F.atInner v_hole inner_v hnb hns hnsl) $$
-            Hin0 with ⟨Hin, %hrec⟩
-        isplitl [Hin]; · { iapply hbiff.2; iexact Hin }; ipureintro; exact hrec
-      | _ => dsimp only [SymValCtx.plug]; unfold OwnValLoanFrac; rw [ownValLoanFracCore.eq_def]; exact ovr_false_keep
-    | _ => dsimp only [SymValCtx.plug]; unfold OwnValLoanFrac; rw [ownValLoanFracCore.eq_def]; exact ovr_false_keep
-termination_by C τ => (C.depth, sizeOf τ)
-decreasing_by
-  all_goals simp_wf
-  all_goals first
-    | (apply Prod.Lex.right; omega)
-    | (apply Prod.Lex.left; simp [SymValCtx.depth])
-
-/-- Non-destructive primary `OwnValCtxShape` extraction from `OwnValLoanFrac` for any 1-hole context `C`
-    satisfying `C.insideBorrowMut = false`, `C.insideLoanShr = false`, and `OvsCtxNoSliceAtArray C v_llbc`. -/
-theorem OwnValCtxShape_of_OwnValLoanFrac (env : HiTypeEnv T GF Eff pc)
-    (L : LLBC.Loan → LLBC.Loan) (Γ : SymValTypedEnv T GF Eff pc) (Γ_symB : SymBValEnv)
-    (S : ShrLoanPin T GF Eff pc) (γt : LLBCThreadId) :
-    ∀ (C : SymValCtx) (τ : SymTy) (F : BorShrFracMap) (v_hole : SymVal) (v_llbc : LLBCVal),
-      C.insideBorrowMut = false → C.insideLoanShr = false →
-      OvsCtxNoSliceAtArray C v_llbc →
-      OwnValLoanFrac env L Γ Γ_symB S γt F (C.plug v_hole) τ v_llbc ⊢@{IProp GF}
-        OwnValLoanFrac env L Γ Γ_symB S γt F (C.plug v_hole) τ v_llbc ∗
-          ∃ (τ_sub : SymTy) (v_sub : LLBCVal) (repl : LLBCVal → LLBCVal),
-            ⌜OwnValCtxShape env L S C τ v_llbc τ_sub v_sub repl⌝
-  | .hole, τ, _, _, v_llbc, _, _, _ => by
-    iintro H; isplitl [H]; · { iexact H }; iexists τ, v_llbc, id; ipureintro; exact .hole τ v_llbc
-  | .borrowMut _ _, _, _, _, _, hnb, _, _ => by
-    simp [SymValCtx.insideBorrowMut] at hnb
-  | .loanShr _ _, _, _, _, _, _, hns, _ => by
-    simp [SymValCtx.insideLoanShr] at hns
-  | .tuple pre C_i post, τ, F, v_hole, v_llbc, hnb, hns, hnsaa => by
-    simp only [SymValCtx.insideBorrowMut, SymValCtx.insideLoanShr] at hnb hns
-    cases τ with
-    | pattern base pat =>
-      have hne_hole : SymValCtx.tuple pre C_i post ≠ .hole := by intro h; cases h
-      have hne_ls : ∀ ℓ C', SymValCtx.tuple pre C_i post ≠ .loanShr ℓ C' := by intro _ _ h; cases h
-      have hnot := ovs_pattern_hnot_of_plug (v_hole := v_hole) hne_hole hne_ls
-      iintro Hfrac
-      have hpiff := OwnValLoanFrac_pattern_iff env L Γ Γ_symB S γt F ((SymValCtx.tuple pre C_i post).plug v_hole) base pat v_llbc hnot
-      ihave Hbase0 := hpiff.1 $$ Hfrac
-      icases (OwnValCtxShape_of_OwnValLoanFrac env L Γ Γ_symB S γt (.tuple pre C_i post)
-          base F v_hole v_llbc hnb hns hnsaa) $$ Hbase0 with
-        ⟨Hbase, %τ_sub, %v_sub, %repl, %hshape⟩
-      isplitl [Hbase]; · { iapply hpiff.2; iexact Hbase }
-      iexists τ_sub, v_sub, repl; ipureintro; exact .pattern hne_hole hne_ls hshape
-    | tuple τs =>
-      cases v_llbc with
-      | tuple vs =>
-        iintro Hfrac
-        irevert Hfrac; dsimp only [SymValCtx.plug]; iintro Hfrac
-        icases (OwnValLoanFrac_tuple_iff env L Γ Γ_symB S γt F (pre ++ C_i.plug v_hole :: post) τs vs).1 $$ Hfrac with
-          ⟨%hlen, Hlist⟩
-        obtain ⟨τ_pre, τ_mid, τ_post, vs_pre, v_mid, vs_post, rfl, rfl, htp1, htp2, hvp1, hvp2⟩ :=
-          ovr_list_split_lengths hlen
-        have hnsaa_i : OvsCtxNoSliceAtArray C_i v_mid := by
-          obtain ⟨w, hw1, hw2⟩ := hnsaa
-          rw [← hvp1, ovr_getElem?_append_cons] at hw1; cases hw1; exact hw2
-        icases (ovsOwnValLoanFracList_focus_at env L Γ Γ_symB S γt F 0 pre (C_i.plug v_hole) post
-          τ_pre τ_mid τ_post vs_pre v_mid vs_post htp1 hvp1).mp $$ Hlist with ⟨Hmid, Hpre, Hpost⟩
-        icases (OwnValCtxShape_of_OwnValLoanFrac env L Γ Γ_symB S γt C_i τ_mid _ v_hole v_mid hnb hns hnsaa_i) $$ Hmid with
-          ⟨Hmid', %τ_sub, %v_sub, %repl_i, %hshape_i⟩
-        isplitl [Hmid' Hpre Hpost]
-        · iapply (OwnValLoanFrac_tuple_iff env L Γ Γ_symB S γt F (pre ++ C_i.plug v_hole :: post)
-            (τ_pre ++ τ_mid :: τ_post) (vs_pre ++ v_mid :: vs_post)).2
-          isplitr; · ipureintro; exact hlen
-          iapply (ovsOwnValLoanFracList_focus_at env L Γ Γ_symB S γt F 0 pre (C_i.plug v_hole) post
-            τ_pre τ_mid τ_post vs_pre v_mid vs_post htp1 hvp1).mpr
-          isplitl [Hmid']; · iexact Hmid'
-          iframe Hpre Hpost
-        · iexists τ_sub, v_sub, (fun u => .tuple (vs_pre ++ repl_i u :: vs_post))
-          ipureintro; exact .tuple htp1 htp2 hvp1 hvp2 hshape_i
-      | _ => dsimp only [SymValCtx.plug]; unfold OwnValLoanFrac; rw [ownValLoanFracCore.eq_def]; exact ovr_false_keep
-    | adt id rs ts cs trs =>
-      cases v_llbc with
-      | tuple vs =>
-        cases hst : structFieldSymTys? env.krate id rs ts cs trs with
-        | none =>
-          dsimp only [SymValCtx.plug]; unfold OwnValLoanFrac; rw [ownValLoanFracCore.eq_def]
-          dsimp only; rw [hst]; exact ovr_false_keep
-        | some fTys =>
-          iintro Hfrac
-          irevert Hfrac; dsimp only [SymValCtx.plug]; iintro Hfrac
-          icases (OwnValLoanFrac_struct_iff env L Γ Γ_symB S γt F (pre ++ C_i.plug v_hole :: post)
-            id rs ts cs trs vs hst).1 $$ Hfrac with ⟨%hlen, Hlist⟩
-          obtain ⟨τ_pre, τ_mid, τ_post, vs_pre, v_mid, vs_post, rfl, rfl, htp1, htp2, hvp1, hvp2⟩ :=
-            ovr_list_split_lengths hlen
-          have hnsaa_i : OvsCtxNoSliceAtArray C_i v_mid := by
-            obtain ⟨w, hw1, hw2⟩ := hnsaa
-            rw [← hvp1, ovr_getElem?_append_cons] at hw1; cases hw1; exact hw2
-          icases (ovsOwnValLoanFracList_focus_at env L Γ Γ_symB S γt F 0 pre (C_i.plug v_hole) post
-            τ_pre τ_mid τ_post vs_pre v_mid vs_post htp1 hvp1).mp $$ Hlist with ⟨Hmid, Hpre, Hpost⟩
-          icases (OwnValCtxShape_of_OwnValLoanFrac env L Γ Γ_symB S γt C_i τ_mid _ v_hole v_mid hnb hns hnsaa_i) $$ Hmid with
-            ⟨Hmid', %τ_sub, %v_sub, %repl_i, %hshape_i⟩
-          isplitl [Hmid' Hpre Hpost]
-          · iapply (OwnValLoanFrac_struct_iff env L Γ Γ_symB S γt F (pre ++ C_i.plug v_hole :: post)
-              id rs ts cs trs (vs_pre ++ v_mid :: vs_post) hst).2
-            isplitr; · ipureintro; exact hlen
-            iapply (ovsOwnValLoanFracList_focus_at env L Γ Γ_symB S γt F 0 pre (C_i.plug v_hole) post
-              τ_pre τ_mid τ_post vs_pre v_mid vs_post htp1 hvp1).mpr
-            isplitl [Hmid']; · iexact Hmid'
-            iframe Hpre Hpost
-          · iexists τ_sub, v_sub, (fun u => .tuple (vs_pre ++ repl_i u :: vs_post))
-            ipureintro; exact .struct hst htp1 htp2 hvp1 hvp2 hshape_i
-      | _ => dsimp only [SymValCtx.plug]; unfold OwnValLoanFrac; rw [ownValLoanFracCore.eq_def]; exact ovr_false_keep
-    | _ => dsimp only [SymValCtx.plug]; unfold OwnValLoanFrac; rw [ownValLoanFracCore.eq_def]; exact ovr_false_keep
-  | .variant tyId vid disc pre C_i post, τ, F, v_hole, v_llbc, hnb, hns, hnsaa => by
-    simp only [SymValCtx.insideBorrowMut, SymValCtx.insideLoanShr] at hnb hns
-    cases τ with
-    | pattern base pat =>
-      have hne_hole : SymValCtx.variant tyId vid disc pre C_i post ≠ .hole := by intro h; cases h
-      have hne_ls : ∀ ℓ C', SymValCtx.variant tyId vid disc pre C_i post ≠ .loanShr ℓ C' := by intro _ _ h; cases h
-      have hnot := ovs_pattern_hnot_of_plug (v_hole := v_hole) hne_hole hne_ls
-      iintro Hfrac
-      have hpiff := OwnValLoanFrac_pattern_iff env L Γ Γ_symB S γt F ((SymValCtx.variant tyId vid disc pre C_i post).plug v_hole) base pat v_llbc hnot
-      ihave Hbase0 := hpiff.1 $$ Hfrac
-      icases (OwnValCtxShape_of_OwnValLoanFrac env L Γ Γ_symB S γt (.variant tyId vid disc pre C_i post)
-          base F v_hole v_llbc hnb hns hnsaa) $$ Hbase0 with
-        ⟨Hbase, %τ_sub, %v_sub, %repl, %hshape⟩
-      isplitl [Hbase]; · { iapply hpiff.2; iexact Hbase }
-      iexists τ_sub, v_sub, repl; ipureintro; exact .pattern hne_hole hne_ls hshape
-    | adt tyId' rs ts cs trs =>
-      cases v_llbc with
-      | variant d' vs =>
-        by_cases hcond : tyId = tyId' ∧ disc = d'
-        · rcases hcond with ⟨rfl, rfl⟩
-          cases hen : enumVariantFieldSymTys? env.krate tyId vid disc rs ts cs trs with
-          | none =>
-            dsimp only [SymValCtx.plug]; unfold OwnValLoanFrac; rw [ownValLoanFracCore.eq_def]
-            simp only [beq_self_eq_true, Bool.and_self, ↓reduceIte, hen]; exact ovr_false_keep
-          | some vTys =>
-            iintro Hfrac
-            irevert Hfrac; dsimp only [SymValCtx.plug]; iintro Hfrac
-            icases (OwnValLoanFrac_variant_iff env L Γ Γ_symB S γt F tyId vid disc
-              (pre ++ C_i.plug v_hole :: post) rs ts cs trs vs hen).1 $$ Hfrac with ⟨%hlen, Hlist⟩
-            obtain ⟨τ_pre, τ_mid, τ_post, vs_pre, v_mid, vs_post, rfl, rfl, htp1, htp2, hvp1, hvp2⟩ :=
-              ovr_list_split_lengths hlen
-            have hnsaa_i : OvsCtxNoSliceAtArray C_i v_mid := by
-              obtain ⟨_, w, hw1, hw2⟩ := hnsaa
-              rw [← hvp1, ovr_getElem?_append_cons] at hw1; cases hw1; exact hw2
-            icases (ovsOwnValLoanFracList_focus_at env L Γ Γ_symB S γt F 0 pre (C_i.plug v_hole) post
-              τ_pre τ_mid τ_post vs_pre v_mid vs_post htp1 hvp1).mp $$ Hlist with ⟨Hmid, Hpre, Hpost⟩
-            icases (OwnValCtxShape_of_OwnValLoanFrac env L Γ Γ_symB S γt C_i τ_mid _ v_hole v_mid hnb hns hnsaa_i) $$ Hmid with
-              ⟨Hmid', %τ_sub, %v_sub, %repl_i, %hshape_i⟩
-            isplitl [Hmid' Hpre Hpost]
-            · iapply (OwnValLoanFrac_variant_iff env L Γ Γ_symB S γt F tyId vid disc
-                (pre ++ C_i.plug v_hole :: post) rs ts cs trs (vs_pre ++ v_mid :: vs_post) hen).2
-              isplitr; · ipureintro; exact hlen
-              iapply (ovsOwnValLoanFracList_focus_at env L Γ Γ_symB S γt F 0 pre (C_i.plug v_hole) post
-                τ_pre τ_mid τ_post vs_pre v_mid vs_post htp1 hvp1).mpr
-              isplitl [Hmid']; · iexact Hmid'
-              iframe Hpre Hpost
-            · iexists τ_sub, v_sub, (fun u => .variant disc (vs_pre ++ repl_i u :: vs_post))
-              ipureintro; exact .variant hen htp1 htp2 hvp1 hvp2 hshape_i
-        · dsimp only [SymValCtx.plug]; unfold OwnValLoanFrac; rw [ownValLoanFracCore.eq_def]
-          have hf : (tyId == tyId' && disc == d') = false := by
-            apply Bool.eq_false_iff.mpr; intro hc; simp only [Bool.and_eq_true, beq_iff_eq] at hc; exact hcond hc
-          simp only [hf, Bool.false_eq_true, ↓reduceIte]; exact ovr_false_keep
-      | _ => dsimp only [SymValCtx.plug]; unfold OwnValLoanFrac; rw [ownValLoanFracCore.eq_def]; exact ovr_false_keep
-    | _ => dsimp only [SymValCtx.plug]; unfold OwnValLoanFrac; rw [ownValLoanFracCore.eq_def]; exact ovr_false_keep
-  | .array elemTy pre C_i post, τ, F, v_hole, v_llbc, hnb, hns, hnsaa => by
-    simp only [SymValCtx.insideBorrowMut, SymValCtx.insideLoanShr] at hnb hns
-    cases τ with
-    | pattern base pat =>
-      have hne_hole : SymValCtx.array elemTy pre C_i post ≠ .hole := by intro h; cases h
-      have hne_ls : ∀ ℓ C', SymValCtx.array elemTy pre C_i post ≠ .loanShr ℓ C' := by intro _ _ h; cases h
-      have hnot := ovs_pattern_hnot_of_plug (v_hole := v_hole) hne_hole hne_ls
-      iintro Hfrac
-      have hpiff := OwnValLoanFrac_pattern_iff env L Γ Γ_symB S γt F ((SymValCtx.array elemTy pre C_i post).plug v_hole) base pat v_llbc hnot
-      ihave Hbase0 := hpiff.1 $$ Hfrac
-      icases (OwnValCtxShape_of_OwnValLoanFrac env L Γ Γ_symB S γt (.array elemTy pre C_i post)
-          base F v_hole v_llbc hnb hns hnsaa) $$ Hbase0 with
-        ⟨Hbase, %τ_sub, %v_sub, %repl, %hshape⟩
-      isplitl [Hbase]; · { iapply hpiff.2; iexact Hbase }
-      iexists τ_sub, v_sub, repl; ipureintro; exact .pattern hne_hole hne_ls hshape
-    | array elemTy' len =>
-      cases v_llbc with
-      | array vs =>
-        iintro Hfrac
-        irevert Hfrac; dsimp only [SymValCtx.plug]; iintro Hfrac
-        icases (OwnValLoanFrac_array_iff env L Γ Γ_symB S γt F elemTy elemTy' (pre ++ C_i.plug v_hole :: post) len vs).1 $$ Hfrac with
-          ⟨%hlen, Hlist⟩
-        have hlen_rep : (pre ++ C_i.plug v_hole :: post).length = pre.length + 1 + post.length := by simp; omega
-        have hlen_eq : len = pre.length + 1 + post.length := hlen.1.symm.trans hlen_rep
-        subst hlen_eq
-        irevert Hlist
-        rw [hlen_rep, ovs_replicate_split elemTy' pre.length post.length]
-        iintro Hlist
-        obtain ⟨vs_pre, v_mid, vs_post, rfl, hvp1, hvp2⟩ := ovs_list_split_append (by rw [hlen.2, hlen_rep])
-        have hnsaa_i : OvsCtxNoSliceAtArray C_i v_mid := by
-          obtain ⟨w, hw1, hw2⟩ := hnsaa
-          rw [← hvp1, ovr_getElem?_append_cons] at hw1; cases hw1; exact hw2
-        icases (ovsOwnValLoanFracList_focus_at env L Γ Γ_symB S γt F 0 pre (C_i.plug v_hole) post
-          (List.replicate pre.length elemTy') elemTy' (List.replicate post.length elemTy')
-          vs_pre v_mid vs_post (by simp) hvp1).mp $$ Hlist with ⟨Hmid, Hpre, Hpost⟩
-        icases (OwnValCtxShape_of_OwnValLoanFrac env L Γ Γ_symB S γt C_i elemTy' _ v_hole v_mid hnb hns hnsaa_i) $$ Hmid with
-          ⟨Hmid', %τ_sub, %v_sub, %repl_i, %hshape_i⟩
-        isplitl [Hmid' Hpre Hpost]
-        · iapply (OwnValLoanFrac_array_iff env L Γ Γ_symB S γt F elemTy elemTy' (pre ++ C_i.plug v_hole :: post)
-            (pre.length + 1 + post.length) (vs_pre ++ v_mid :: vs_post)).2
-          isplitr; · ipureintro; exact hlen
-          rw [hlen_rep, ovs_replicate_split elemTy' pre.length post.length]
-          iapply (ovsOwnValLoanFracList_focus_at env L Γ Γ_symB S γt F 0 pre (C_i.plug v_hole) post
-            (List.replicate pre.length elemTy') elemTy' (List.replicate post.length elemTy')
-            vs_pre v_mid vs_post (by simp) hvp1).mpr
-          isplitl [Hmid']; · iexact Hmid'
-          iframe Hpre Hpost
-        · iexists τ_sub, v_sub, (fun u => .array (vs_pre ++ repl_i u :: vs_post))
-          ipureintro; exact .array hvp1 hvp2 hshape_i
-      | _ => dsimp only [SymValCtx.plug]; unfold OwnValLoanFrac; rw [ownValLoanFracCore.eq_def]; exact ovr_false_keep
-    | _ => dsimp only [SymValCtx.plug]; unfold OwnValLoanFrac; rw [ownValLoanFracCore.eq_def]; exact ovr_false_keep
-  | .slice elemTy pre C_i post, τ, F, v_hole, v_llbc, hnb, hns, hnsaa => by
-    simp only [SymValCtx.insideBorrowMut, SymValCtx.insideLoanShr] at hnb hns
-    cases τ with
-    | pattern base pat =>
-      have hne_hole : SymValCtx.slice elemTy pre C_i post ≠ .hole := by intro h; cases h
-      have hne_ls : ∀ ℓ C', SymValCtx.slice elemTy pre C_i post ≠ .loanShr ℓ C' := by intro _ _ h; cases h
-      have hnot := ovs_pattern_hnot_of_plug (v_hole := v_hole) hne_hole hne_ls
-      iintro Hfrac
-      have hpiff := OwnValLoanFrac_pattern_iff env L Γ Γ_symB S γt F ((SymValCtx.slice elemTy pre C_i post).plug v_hole) base pat v_llbc hnot
-      ihave Hbase0 := hpiff.1 $$ Hfrac
-      icases (OwnValCtxShape_of_OwnValLoanFrac env L Γ Γ_symB S γt (.slice elemTy pre C_i post)
-          base F v_hole v_llbc hnb hns hnsaa) $$ Hbase0 with
-        ⟨Hbase, %τ_sub, %v_sub, %repl, %hshape⟩
-      isplitl [Hbase]; · { iapply hpiff.2; iexact Hbase }
-      iexists τ_sub, v_sub, repl; ipureintro; exact .pattern hne_hole hne_ls hshape
-    | slice elemTy' =>
-      cases v_llbc with
-      | slice vs =>
-        iintro Hfrac
-        irevert Hfrac; dsimp only [SymValCtx.plug]; iintro Hfrac
-        icases (OwnValLoanFrac_slice_iff env L Γ Γ_symB S γt F elemTy elemTy' (pre ++ C_i.plug v_hole :: post) vs).1 $$ Hfrac with
-          ⟨%hlen, Hlist⟩
-        have hlen_rep : (pre ++ C_i.plug v_hole :: post).length = pre.length + 1 + post.length := by simp; omega
-        irevert Hlist
-        rw [hlen_rep, ovs_replicate_split elemTy' pre.length post.length]
-        iintro Hlist
-        obtain ⟨vs_pre, v_mid, vs_post, rfl, hvp1, hvp2⟩ := ovs_list_split_append (by rw [hlen, hlen_rep])
-        have hnsaa_i : OvsCtxNoSliceAtArray C_i v_mid := by
-          obtain ⟨w, hw1, hw2⟩ := hnsaa
-          rw [← hvp1, ovr_getElem?_append_cons] at hw1; cases hw1; exact hw2
-        icases (ovsOwnValLoanFracList_focus_at env L Γ Γ_symB S γt F 0 pre (C_i.plug v_hole) post
-          (List.replicate pre.length elemTy') elemTy' (List.replicate post.length elemTy')
-          vs_pre v_mid vs_post (by simp) hvp1).mp $$ Hlist with ⟨Hmid, Hpre, Hpost⟩
-        icases (OwnValCtxShape_of_OwnValLoanFrac env L Γ Γ_symB S γt C_i elemTy' _ v_hole v_mid hnb hns hnsaa_i) $$ Hmid with
-          ⟨Hmid', %τ_sub, %v_sub, %repl_i, %hshape_i⟩
-        isplitl [Hmid' Hpre Hpost]
-        · iapply (OwnValLoanFrac_slice_iff env L Γ Γ_symB S γt F elemTy elemTy' (pre ++ C_i.plug v_hole :: post)
-            (vs_pre ++ v_mid :: vs_post)).2
-          isplitr; · ipureintro; exact hlen
-          rw [hlen_rep, ovs_replicate_split elemTy' pre.length post.length]
-          iapply (ovsOwnValLoanFracList_focus_at env L Γ Γ_symB S γt F 0 pre (C_i.plug v_hole) post
-            (List.replicate pre.length elemTy') elemTy' (List.replicate post.length elemTy')
-            vs_pre v_mid vs_post (by simp) hvp1).mpr
-          isplitl [Hmid']; · iexact Hmid'
-          iframe Hpre Hpost
-        · iexists τ_sub, v_sub, (fun u => .slice (vs_pre ++ repl_i u :: vs_post))
-          ipureintro; exact .slice hvp1 hvp2 hshape_i
-      | _ => dsimp only [SymValCtx.plug]; unfold OwnValLoanFrac; rw [ownValLoanFracCore.eq_def]; exact ovr_false_keep
-    | array _ _ =>
-      cases v_llbc with
-      | slice _ => dsimp only [SymValCtx.plug]; unfold OwnValLoanFrac; rw [ownValLoanFracCore.eq_def]; exact ovr_false_keep
-      | _ => cases hnsaa
-    | _ => dsimp only [SymValCtx.plug]; unfold OwnValLoanFrac; rw [ownValLoanFracCore.eq_def]; exact ovr_false_keep
-  | .box C_i, τ, F, v_hole, v_llbc, hnb, hns, hnsaa => by
-    simp only [SymValCtx.insideBorrowMut, SymValCtx.insideLoanShr] at hnb hns
-    cases τ with
-    | pattern base pat =>
-      have hne_hole : SymValCtx.box C_i ≠ .hole := by intro h; cases h
-      have hne_ls : ∀ ℓ C', SymValCtx.box C_i ≠ .loanShr ℓ C' := by intro _ _ h; cases h
-      have hnot := ovs_pattern_hnot_of_plug (v_hole := v_hole) hne_hole hne_ls
-      iintro Hfrac
-      have hpiff := OwnValLoanFrac_pattern_iff env L Γ Γ_symB S γt F ((SymValCtx.box C_i).plug v_hole) base pat v_llbc hnot
-      ihave Hbase0 := hpiff.1 $$ Hfrac
-      icases (OwnValCtxShape_of_OwnValLoanFrac env L Γ Γ_symB S γt (.box C_i)
-          base F v_hole v_llbc hnb hns hnsaa) $$ Hbase0 with
-        ⟨Hbase, %τ_sub, %v_sub, %repl, %hshape⟩
-      isplitl [Hbase]; · { iapply hpiff.2; iexact Hbase }
-      iexists τ_sub, v_sub, repl; ipureintro; exact .pattern hne_hole hne_ls hshape
-    | box innerTy =>
-      cases v_llbc with
-      | box p_heap inner_v =>
-        iintro Hfrac
-        irevert Hfrac; dsimp only [SymValCtx.plug]; iintro Hfrac
-        have hbiff := OwnValLoanFrac_box_iff env L Γ Γ_symB S γt F (C_i.plug v_hole) innerTy p_heap inner_v
-        ihave Hin0 := hbiff.1 $$ Hfrac
-        icases (OwnValCtxShape_of_OwnValLoanFrac env L Γ Γ_symB S γt C_i innerTy F.atInner v_hole inner_v hnb hns hnsaa) $$
-            Hin0 with ⟨Hin, %τ_sub, %v_sub, %repl_i, %hshape_i⟩
-        isplitl [Hin]; · { iapply hbiff.2; iexact Hin }
-        iexists τ_sub, v_sub, (fun u => .box p_heap (repl_i u))
-        ipureintro; exact .box hshape_i
-      | _ => dsimp only [SymValCtx.plug]; unfold OwnValLoanFrac; rw [ownValLoanFracCore.eq_def]; exact ovr_false_keep
-    | _ => dsimp only [SymValCtx.plug]; unfold OwnValLoanFrac; rw [ownValLoanFracCore.eq_def]; exact ovr_false_keep
-termination_by C τ => (C.depth, sizeOf τ)
-decreasing_by
-  all_goals simp_wf
-  all_goals first
-    | (apply Prod.Lex.right; omega)
-    | (apply Prod.Lex.left; simp [SymValCtx.depth])
-
-/-- Non-destructive `OwnValCtxShape` extraction from `OwnValLoanFrac` for any `C.noSlice = true`
-    context with `C.insideBorrowMut = false` and `C.insideLoanShr = false`. -/
-theorem OwnValCtxShape_of_OwnValLoanFrac_noSlice (env : HiTypeEnv T GF Eff pc)
-    (L : LLBC.Loan → LLBC.Loan) (Γ : SymValTypedEnv T GF Eff pc) (Γ_symB : SymBValEnv)
-    (S : ShrLoanPin T GF Eff pc) (γt : LLBCThreadId)
-    (C : SymValCtx) (τ : SymTy) (F : BorShrFracMap) (v_hole : SymVal) (v_llbc : LLBCVal)
-    (hnb : C.insideBorrowMut = false) (hns : C.insideLoanShr = false) (hnsl : C.noSlice = true) :
-    OwnValLoanFrac env L Γ Γ_symB S γt F (C.plug v_hole) τ v_llbc ⊢@{IProp GF}
-      OwnValLoanFrac env L Γ Γ_symB S γt F (C.plug v_hole) τ v_llbc ∗
-        ∃ (τ_sub : SymTy) (v_sub : LLBCVal) (repl : LLBCVal → LLBCVal),
-          ⌜OwnValCtxShape env L S C τ v_llbc τ_sub v_sub repl⌝ := by
-  iintro Hfrac
-  icases (ovsCtxNoSliceAtArray_of_noSlice env L Γ Γ_symB S γt C τ F v_hole v_llbc hnb hns hnsl) $$ Hfrac with
-    ⟨Hfrac', %hnsaa⟩
-  iapply (OwnValCtxShape_of_OwnValLoanFrac env L Γ Γ_symB S γt C τ F v_hole v_llbc hnb hns hnsaa)
-  iexact Hfrac'
-
-/-- Combined `OwnValLoanFrac` + `(evalTyAppPreds κ t).ownPlace` at arbitrary `t : TyApp`,
-    generalizing `OwnValPlace` (`t = TyApp.ofPoly κ polyTy`) to inner `ValHole` target `TyApp`s. -/
-noncomputable def OwnTyAppPlace (env : HiTypeEnv T GF Eff pc) (L : LLBC.Loan → LLBC.Loan)
-    (Γ : SymValTypedEnv T GF Eff pc) (Γ_symB : SymBValEnv) (S : ShrLoanPin T GF Eff pc)
-    (γt : LLBCThreadId) (F : BorShrFracMap) (p : MrPlace)
-    (v_sym : SymVal) (τ : SymTy) (t : TyApp) (v_llbc : LLBCVal) : IProp GF :=
-  iprop(OwnValLoanFrac env L Γ Γ_symB S γt F v_sym τ v_llbc ∗
-    (evalTyAppPreds env.hκ.toInstCtx t).ownPlace γt p v_llbc)
-
-theorem OwnValPlace_eq_OwnTyAppPlace (env : HiTypeEnv T GF Eff pc) (L : LLBC.Loan → LLBC.Loan)
-    (Γ : SymValTypedEnv T GF Eff pc) (Γ_symB : SymBValEnv) (S : ShrLoanPin T GF Eff pc)
-    (γt : LLBCThreadId) (F : BorShrFracMap) (p : MrPlace)
-    (v_sym : SymVal) (τ : SymTy) (polyTy : PolyTyId) (v_llbc : LLBCVal) :
-    OwnValPlace env L Γ Γ_symB S γt F p v_sym τ polyTy v_llbc =
-      OwnTyAppPlace env L Γ Γ_symB S γt F p v_sym τ (TyApp.ofPoly env.hκ.toInstCtx polyTy) v_llbc :=
-  rfl
-
-/-- Context-flexible 1-hole focus & plug for `OwnTyAppPlace`, pairing `OwnValLoanFrac_focus_ctx`
-    with `LLBC.ownValPlace_hole_acc` and `OwnValCtxShape.setHole_toValHole_eq_repl` (`C ≠ .hole`). -/
-theorem OwnPolyVal_focus_ctx (env : HiTypeEnv T GF Eff pc)
-    {L : LLBC.Loan → LLBC.Loan} {S : ShrLoanPin T GF Eff pc}
-    {C : SymValCtx} {τ : SymTy} {v_llbc : LLBCVal}
-    {τ_sub : SymTy} {v_sub : LLBCVal} {repl : LLBCVal → LLBCVal}
-    (hshape : OwnValCtxShape env L S C τ v_llbc τ_sub v_sub repl)
-    (Γ : SymValTypedEnv T GF Eff pc) (Γ_symB : SymBValEnv)
-    (γt : LLBCThreadId) (F : BorShrFracMap) (v_hole : SymVal)
-    (t : TyApp) (p : MrPlace) (t' : TyApp) (p' : MrPlace) :
-    LLBC.HasHolePlace env.hκ.toInstCtx t p v_llbc C.toValHole t' p' v_sub -∗
-    OwnTyAppPlace env L Γ Γ_symB S γt F p (C.plug v_hole) τ t v_llbc -∗
-      OwnTyAppPlace env L Γ Γ_symB S γt (F.atCtx C) p' v_hole τ_sub t' v_sub ∗
-      (∀ (L' : LLBC.Loan → LLBC.Loan) (Γ' : SymValTypedEnv T GF Eff pc)
-         (Γ_symB' : SymBValEnv) (S' : ShrLoanPin T GF Eff pc)
-         (F_hole' : BorShrFracMap) (v_hole' : SymVal) (v_sub' : LLBCVal),
-        ⌜OvsCtxPreserves C L L' Γ Γ' Γ_symB Γ_symB' S S'⌝ -∗
-        OwnTyAppPlace env L' Γ' Γ_symB' S' γt F_hole' p' v_hole' τ_sub t' v_sub' -∗
-        OwnTyAppPlace env L' Γ' Γ_symB' S' γt (F.plugCtx C F_hole') p (C.plug v_hole') τ t (repl v_sub')) := by
-  unfold OwnTyAppPlace
-  iintro Hhole ⟨Hfrac, Hpl⟩
-  icases (OwnValLoanFrac_focus_ctx hshape Γ Γ_symB γt F v_hole) $$ Hfrac with ⟨Hfrac_sub, Hwand_frac⟩
-  icases (LLBC.ownValPlace_hole_acc env.hκ.toInstCtx) $$ Hhole Hpl with ⟨Hpl_sub, Hwand_pl⟩
-  isplitl [Hfrac_sub Hpl_sub]
-  · iframe Hfrac_sub Hpl_sub
-  · iintro %L' %Γ' %Γ_symB' %S' %F_hole' %v_hole' %v_sub' %hctx ⟨Hfrac', Hpl'⟩
-    isplitl [Hfrac' Hwand_frac]
-    · iapply Hwand_frac $$ %L' %Γ' %Γ_symB' %S' %F_hole' %v_hole' %v_sub'
-      · ipureintro; exact hctx
-      · iexact Hfrac'
-    · iapply Hwand_pl $$ %v_sub' %(repl v_sub')
-      · ipureintro; exact hshape.setHole_toValHole_eq_repl v_sub'
-      · iexact Hpl'
-
-/-- Placed 1-hole focus & plug on `OwnValPlace` (`polyTy : PolyTyId`) via `LLBC.ownPolyPlace_hole_acc`. -/
-theorem OwnValPlace_focus_ctx (env : HiTypeEnv T GF Eff pc)
-    {L : LLBC.Loan → LLBC.Loan} {S : ShrLoanPin T GF Eff pc}
-    {C : SymValCtx} {τ : SymTy} {v_llbc : LLBCVal}
-    {τ_sub : SymTy} {v_sub : LLBCVal} {repl : LLBCVal → LLBCVal}
-    (hshape : OwnValCtxShape env L S C τ v_llbc τ_sub v_sub repl)
-    (Γ : SymValTypedEnv T GF Eff pc) (Γ_symB : SymBValEnv)
-    (γt : LLBCThreadId) (F : BorShrFracMap) (v_hole : SymVal)
-    (polyTy : PolyTyId) (p : MrPlace) (t' : TyApp) (p' : MrPlace) :
-    LLBC.HasHolePlace env.hκ.toInstCtx (TyApp.ofPoly env.hκ.toInstCtx polyTy) p v_llbc C.toValHole t' p' v_sub -∗
-    OwnValPlace env L Γ Γ_symB S γt F p (C.plug v_hole) τ polyTy v_llbc -∗
-      OwnTyAppPlace env L Γ Γ_symB S γt (F.atCtx C) p' v_hole τ_sub t' v_sub ∗
-      (∀ (L' : LLBC.Loan → LLBC.Loan) (Γ' : SymValTypedEnv T GF Eff pc)
-         (Γ_symB' : SymBValEnv) (S' : ShrLoanPin T GF Eff pc)
-         (F_hole' : BorShrFracMap) (v_hole' : SymVal) (v_sub' : LLBCVal),
-        ⌜OvsCtxPreserves C L L' Γ Γ' Γ_symB Γ_symB' S S'⌝ -∗
-        OwnTyAppPlace env L' Γ' Γ_symB' S' γt F_hole' p' v_hole' τ_sub t' v_sub' -∗
-        OwnValPlace env L' Γ' Γ_symB' S' γt (F.plugCtx C F_hole') p (C.plug v_hole') τ polyTy (repl v_sub')) :=
-  OwnPolyVal_focus_ctx env hshape Γ Γ_symB γt F v_hole (TyApp.ofPoly env.hκ.toInstCtx polyTy) p t' p'
-
-/-- Same-context `OwnValPlace` 1-hole focus & plug preserving `(L, Γ, Γ_symB, S, F)` in-place. -/
-theorem OwnValPlace_focus_ctx_same (env : HiTypeEnv T GF Eff pc)
-    {L : LLBC.Loan → LLBC.Loan} {S : ShrLoanPin T GF Eff pc}
-    {C : SymValCtx} {τ : SymTy} {v_llbc : LLBCVal}
-    {τ_sub : SymTy} {v_sub : LLBCVal} {repl : LLBCVal → LLBCVal}
-    (hshape : OwnValCtxShape env L S C τ v_llbc τ_sub v_sub repl)
-    (Γ : SymValTypedEnv T GF Eff pc) (Γ_symB : SymBValEnv)
-    (γt : LLBCThreadId) (F : BorShrFracMap) (v_hole : SymVal)
-    (polyTy : PolyTyId) (p : MrPlace) (t' : TyApp) (p' : MrPlace) :
-    LLBC.HasHolePlace env.hκ.toInstCtx (TyApp.ofPoly env.hκ.toInstCtx polyTy) p v_llbc C.toValHole t' p' v_sub -∗
-    OwnValPlace env L Γ Γ_symB S γt F p (C.plug v_hole) τ polyTy v_llbc -∗
-      OwnTyAppPlace env L Γ Γ_symB S γt (F.atCtx C) p' v_hole τ_sub t' v_sub ∗
-      (∀ (v_hole' : SymVal) (v_sub' : LLBCVal),
-        OwnTyAppPlace env L Γ Γ_symB S γt (F.atCtx C) p' v_hole' τ_sub t' v_sub' -∗
-        OwnValPlace env L Γ Γ_symB S γt F p (C.plug v_hole') τ polyTy (repl v_sub')) := by
-  iintro Hhole Hpl
-  icases (OwnValPlace_focus_ctx env hshape Γ Γ_symB γt F v_hole polyTy p t' p') $$ Hhole Hpl with ⟨Hsub, Hwand⟩
-  isplitl [Hsub]; · iexact Hsub
-  iintro %v_hole' %v_sub' Hsub'
-  have hpres : OvsCtxPreserves C L L Γ Γ Γ_symB Γ_symB S S :=
-    ⟨fun _ _ => rfl, fun _ _ => rfl, fun _ _ => rfl,
-     fun _ _ _ _ => ⟨fun _ _ => rfl, fun _ _ => rfl, fun _ _ => rfl⟩, fun _ _ => rfl⟩
-  have hfr_eq : (F.plugCtx C (F.atCtx C)) = F := by
-    cases F with | mk g =>
-      apply congrArg BorShrFracMap.mk
-      funext p0 ℓ0; exact BorShrFracMap.plugCtx_atCtx_self C ⟨g⟩ p0 ℓ0
-  conv => rhs; rw [← hfr_eq]
-  iapply Hwand $$ %L %Γ %Γ_symB %S %(F.atCtx C) %v_hole' %v_sub'
-  · ipureintro; exact hpres
-  · iexact Hsub'
-
-end CtxShapeAndPolyFocus
-
-/-! ## Section 2: `AdtCodecBridgeCoh` & Plain Symbolic Expansion (`expandSym*`) -/
-
-section PlainExpandAndAdtCodec
-
-variable {T : Type} [Target T] {GF : BundledGFunctors} {hlc : HasLC}
-  [InvGS_gen hlc GF] [BasicMemGS T GF] [LLBCBaseGS GF]
-  {Eff : _root_.ITree.Effect.{0}} {pc : ProgCtx T}
-
-/-- Predicate stating that `Γ` binds every `(σᵢ, τᵢ)` to `(Hᵢ, aᵢ)` matching `fs` and `a_hi : fs.HiTy`. -/
-def BindSymFieldHiList (env : HiTypeEnv T GF Eff pc) (Γ : SymValTypedEnv T GF Eff pc) :
-    List SymId → (τs : List SymTy) → (fs : FieldHiList T GF Eff pc) → fs.HiTy → Prop
-  | [], [], .nil, () => True
-  | σ :: σs, _ :: τs, .cons H rest, (a, a_rest) =>
-    Γ.Binds σ H a ∧ BindSymFieldHiList env Γ σs τs rest a_rest
-  | _, _, _, _ => False
-
-/-- Coherence bundle connecting `ctx.adtCodec` (`unpackStruct?`/`packStruct?`/`unpackVariant?`/`packVariant?`),
-    `HiCarrierBridge.rel`, `tupleHiTyRelWithSem`, `enumHiTyRelWithSem`, and `.pattern` (`M48`, `M49`). -/
-structure AdtCodecBridgeCoh {krate : Crate} {fd : FunDecl}
-    (opaqueAdts : List TypeDeclId)
-    (env : HiTypeEnv T GF Eff pc) (ctx : PolyTyCtx Eff krate fd)
-    (bridge : HiCarrierBridge env ctx) : Type 2 where
-  tuple_pack_rel :
-    ∀ (elems : List SymTy) (fs : FieldHiList T GF Eff pc) (tupSem : SemTyInterp T GF pc)
-      (br : TupleSemBridge pc fs tupSem) (hres_fs : FieldHiListResolved env elems fs)
-      (hres_tup : env.resolve? (.tuple elems) = some (tupleHiTyRelWithSem fs tupSem br))
-      (a : ctx.carrier (.tuple elems)) (b : fs.HiTy),
-      FieldHiListCarrierRel env ctx bridge.rel elems fs hres_fs (cast (ctx.carrier_tuple elems) a) b →
-      bridge.rel (.tuple elems) (tupleHiTyRelWithSem fs tupSem br) hres_tup a b
-  struct_unpack_rel :
-    ∀ (id : TypeDeclId) (rs : List RegionVar) (ts : List SymTy) (cs : List Int)
-      (trs : List SymTraitRef) (fieldTys : List SymTy)
-      (fs : FieldHiList T GF Eff pc) (tupSem : SemTyInterp T GF pc)
-      (br : TupleSemBridge pc fs tupSem)
-      (_hstruct : structFieldSymTys? env.krate id rs ts cs trs = some fieldTys)
-      (hres_fs : FieldHiListResolved env fieldTys fs)
-      (hres_adt : env.resolve? (.adt id rs ts cs trs) = some (tupleHiTyRelWithSem fs tupSem br))
-      (a_adt : ctx.carrier (.adt id rs ts cs trs)) (a_hi : fs.HiTy),
-      bridge.rel (.adt id rs ts cs trs) (tupleHiTyRelWithSem fs tupSem br) hres_adt a_adt a_hi →
-      ∃ tup : rightProdType (fieldTys.map ctx.carrier),
-        ctx.adtCodec.unpackStruct? id rs ts cs trs fieldTys a_adt = some tup ∧
-        FieldHiListCarrierRel env ctx bridge.rel fieldTys fs hres_fs tup a_hi
-  struct_pack_rel :
-    ∀ (id : TypeDeclId) (rs : List RegionVar) (ts : List SymTy) (cs : List Int)
-      (trs : List SymTraitRef) (fieldTys : List SymTy)
-      (fs : FieldHiList T GF Eff pc) (tupSem : SemTyInterp T GF pc)
-      (br : TupleSemBridge pc fs tupSem)
-      (_hfields : structAdtFields? krate opaqueAdts id rs ts cs trs ctx.aliasFuel = some (none, fieldTys))
-      (_hstruct : structFieldSymTys? env.krate id rs ts cs trs = some fieldTys)
-      (hres_fs : FieldHiListResolved env fieldTys fs)
-      (hres_adt : env.resolve? (.adt id rs ts cs trs) = some (tupleHiTyRelWithSem fs tupSem br))
-      (tup : rightProdType (fieldTys.map ctx.carrier)) (a_adt : ctx.carrier (.adt id rs ts cs trs))
-      (_hpack : ctx.adtCodec.packStruct? id rs ts cs trs fieldTys tup = some a_adt)
-      (b_hi : fs.HiTy),
-      FieldHiListCarrierRel env ctx bridge.rel fieldTys fs hres_fs tup b_hi →
-      bridge.rel (.adt id rs ts cs trs) (tupleHiTyRelWithSem fs tupSem br) hres_adt a_adt b_hi
-  variant_unpack_rel :
-    ∀ (id : TypeDeclId) (vid : VariantId) (disc : Int)
-      (rs : List RegionVar) (ts : List SymTy) (cs : List Int) (trs : List SymTraitRef)
-      (fieldTys : List SymTy)
-      (vars : List (EnumVariantHiSpec T GF Eff pc)) (hne : 0 < vars.length)
-      (enumSem : SemTyInterp T GF pc)
-      (br : EnumSemBridge pc vars enumSem) (vidFin : Fin vars.length)
-      (_hdisc : (vars[vidFin]).disc = disc)
-      (_henum : enumVariantFieldSymTys? env.krate id vid disc rs ts cs trs = some fieldTys)
-      (hres_fs : FieldHiListResolved env fieldTys (vars[vidFin]).fields)
-      (hres_adt : env.resolve? (.adt id rs ts cs trs) = some (enumHiTyRelWithSem vars hne enumSem br))
-      (a_adt : ctx.carrier (.adt id rs ts cs trs)) (a_hi : EnumHiCarrier vars),
-      bridge.rel (.adt id rs ts cs trs) (enumHiTyRelWithSem vars hne enumSem br) hres_adt a_adt a_hi →
-      ∃ (hvid : a_hi.1 = vidFin) (tup : rightProdType (fieldTys.map ctx.carrier)),
-        ctx.adtCodec.unpackVariant? id rs ts cs trs a_adt = some (vid, disc, ⟨fieldTys, tup⟩) ∧
-        FieldHiListCarrierRel env ctx bridge.rel fieldTys (vars[vidFin]).fields hres_fs tup
-          (cast (congrArg (fun k : Fin vars.length => (vars[k]).fields.HiTy) hvid) a_hi.2)
-  variant_pack_rel :
-    ∀ (id : TypeDeclId) (vid : VariantId) (disc : Int)
-      (rs : List RegionVar) (ts : List SymTy) (cs : List Int) (trs : List SymTraitRef)
-      (fieldTys : List SymTy)
-      (vars : List (EnumVariantHiSpec T GF Eff pc)) (hne : 0 < vars.length)
-      (enumSem : SemTyInterp T GF pc)
-      (br : EnumSemBridge pc vars enumSem) (vidFin : Fin vars.length)
-      (_hdisc : (vars[vidFin]).disc = disc)
-      (_henum : enumVariantFieldSymTys? env.krate id vid disc rs ts cs trs = some fieldTys)
-      (hres_fs : FieldHiListResolved env fieldTys (vars[vidFin]).fields)
-      (hres_adt : env.resolve? (.adt id rs ts cs trs) = some (enumHiTyRelWithSem vars hne enumSem br))
-      (tup : rightProdType (fieldTys.map ctx.carrier)) (a_adt : ctx.carrier (.adt id rs ts cs trs))
-      (_hpack : ctx.adtCodec.packVariant? id rs ts cs trs vid fieldTys tup = some a_adt)
-      (b_hi : (vars[vidFin]).fields.HiTy),
-      FieldHiListCarrierRel env ctx bridge.rel fieldTys (vars[vidFin]).fields hres_fs tup b_hi →
-      bridge.rel (.adt id rs ts cs trs) (enumHiTyRelWithSem vars hne enumSem br) hres_adt a_adt ⟨vidFin, b_hi⟩
-  pattern_pack_rel :
-    ∀ (γt : LLBCThreadId) (base : SymTy) (pat : TypePattern)
-      (H_base H_pat : HiTyRel T GF Eff pc)
-      (hres_b : env.resolve? base = some H_base)
-      (hres_p : env.resolve? (.pattern base pat) = some H_pat)
-      (a_base : ctx.carrier base) (b_base : H_base.HiTy) (v_llbc : LLBCVal),
-      bridge.rel base H_base hres_b a_base b_base →
-      H_base.ownRel γt b_base v_llbc ⊢@{IProp GF}
-        ∃ b_pat : H_pat.HiTy,
-          ⌜bridge.rel (.pattern base pat) H_pat hres_p (cast (ctx.carrier_pattern base pat).symm a_base) b_pat⌝ ∗
-          H_pat.ownRel γt b_pat v_llbc
-
-private theorem ovr_bindSymFieldHiList_insert_ne {env : HiTypeEnv T GF Eff pc}
-    {Γ : SymValTypedEnv T GF Eff pc} {σ : SymId} {H : HiTyRel T GF Eff pc} {a : H.HiTy} :
-    ∀ {σs : List SymId} {τs : List SymTy} {fs : FieldHiList T GF Eff pc} {a_hi : fs.HiTy},
-      σ ∉ σs → σs.length = τs.length → BindSymFieldHiList env Γ σs τs fs a_hi →
-      BindSymFieldHiList env (Γ.insert σ H a) σs τs fs a_hi
-  | [], [], .nil, (), _, _, _ => trivial
-  | [], _ :: _, _, _, _, hlen, _ | _ :: _, [], _, _, _, hlen, _ => by simp at hlen
-  | _ :: _, _ :: _, .nil, _, _, _, hb => False.elim hb
-  | [], [], .cons _ _, _, _, _, hb => False.elim hb
-  | s :: ss, _ :: ts, .cons H₀ rest, (a₀, ar₀), hnot, hlen, ⟨hb₀, hbr₀⟩ =>
-    ⟨(SymValTypedEnv.binds_insert_ne Γ (fun (heq : s = σ) => hnot (heq ▸ .head _)) H a).mpr hb₀,
-     ovr_bindSymFieldHiList_insert_ne (fun hm => hnot (.tail _ hm)) (by simp at hlen; exact hlen) hbr₀⟩
-
-/-- Helper inserting `(σᵢ, Hᵢ, aᵢ)` along a `FieldHiList` to build `OwnValLoanFracList` of `.sym`s. -/
-theorem ovs_insertSymFieldHiList (env : HiTypeEnv T GF Eff pc) (L : LLBC.Loan → LLBC.Loan)
-    (Γ : SymValTypedEnv T GF Eff pc) (Γ_symB : SymBValEnv) (S : ShrLoanPin T GF Eff pc)
-    (γt : LLBCThreadId) (F : BorShrFracMap) :
-    ∀ (k : Nat) (σs : List SymId) (τs : List SymTy) (fs : FieldHiList T GF Eff pc)
-      (a_hi : fs.HiTy) (vs : List LLBCVal),
-      σs.Nodup →
-      σs.length = τs.length →
-      FieldHiListResolved env τs fs →
-      fs.ownRelList γt a_hi vs ⊢@{IProp GF}
-        ∃ Γ' : SymValTypedEnv T GF Eff pc,
-          ⌜(∀ s, s ∉ σs → Γ'.get? s = Γ.get? s) ∧
-            BindSymFieldHiList env Γ' σs τs fs a_hi ∧
-            vs.length = σs.length⌝ ∗
-          OwnValLoanFracList env L Γ' Γ_symB S γt F k
-            ((σs.zip τs).map fun (σ', ty) => .sym σ' ty) τs vs
-  | k, [], [], .nil, (), [], _, _, _ => by
-    iintro _
-    iexists Γ
-    isplitr; · ipureintro; exact ⟨fun _ _ => rfl, trivial, rfl⟩
-    simp only [List.zip_nil_left, List.map_nil]
-    iapply (OwnValLoanFracList_nil_iff env L Γ Γ_symB S γt F k).mpr; itrivial
-  | _, [], [], .nil, (), _ :: _, _, _, _ => by
-    dsimp only [FieldHiList.ownRelList]
-    iintro %hf; exact False.elim hf
-  | _, _ :: _, [], _, _, _, _, hlen, _ | _, [], _ :: _, _, _, _, _, hlen, _ => by
-    simp at hlen
-  | _, _ :: _, _ :: _, .nil, _, _, _, _, hres => by cases hres
-  | _, [], [], .cons _ _, _, _, _, _, hres => by cases hres
-  | k, σ :: σs, τ :: τs, .cons H rest, (a, a_rest), [], _, _, _ => by
-    dsimp only [FieldHiList.ownRelList]
-    iintro %hf; exact False.elim hf
-  | k, σ :: σs, τ :: τs, .cons H rest, (a, a_rest), v :: vs, hnd, hlen, hres => by
-    simp only [List.length_cons, Nat.succ.injEq] at hlen
-    simp only [List.nodup_cons] at hnd
-    rcases hres with ⟨hres_hd, hres_tl⟩
-    dsimp only [FieldHiList.ownRelList]
-    iintro ⟨Hhd, Htl⟩
-    icases (ovs_insertSymFieldHiList env L Γ Γ_symB S γt F (k + 1) σs τs rest a_rest vs
-      hnd.2 hlen hres_tl) $$ Htl with ⟨%Γ₁, %⟨hpres₁, hbind₁, hvlen₁⟩, Hlist₁⟩
-    let Γ' := Γ₁.insert σ H a
-    iexists Γ'
-    isplitr
-    · ipureintro
-      refine ⟨fun s hs => ?_, ⟨SymValTypedEnv.binds_insert_self Γ₁ σ H a, ?_⟩, by simp [hvlen₁]⟩
-      · have hne : s ≠ σ := fun heq => hs (heq ▸ .head _)
-        have hnot' : s ∉ σs := fun hm => hs (.tail _ hm)
-        exact (SymValTypedEnv.get?_insert_ne Γ₁ hne H a).trans (hpres₁ s hnot')
-      · exact ovr_bindSymFieldHiList_insert_ne hnd.1 hlen hbind₁
-    · simp only [List.zip_cons_cons, List.map_cons]
-      iapply (OwnValLoanFracList_cons_iff env L Γ' Γ_symB S γt F k (.sym σ τ)
-        ((σs.zip τs).map fun (σ', ty) => .sym σ' ty) τ τs v vs).mpr
-      isplitl [Hhd]
-      · iapply (OwnValLoanFrac_sym_iff env L Γ' Γ_symB S γt (F.atIdx k) σ τ τ v a hres_hd
-          (SymValTypedEnv.binds_insert_self Γ₁ σ H a)).mpr
-        iexact Hhd
-      · iapply (OwnValLoanFracList_congr_ctx env γt (L₁ := L) (L₂ := L) (Γ₁ := Γ₁) (Γ₂ := Γ')
-          (Γ_symB₁ := Γ_symB) (Γ_symB₂ := Γ_symB) (S₁ := S) (S₂ := S) (F₁ := F) (F₂ := F)
-          (k + 1) ((σs.zip τs).map fun (σ', ty) => .sym σ' ty) τs vs
-          (fun _ _ _ _ => rfl)
-          (fun g hg s hs => by
-            simp only [List.mem_map, Prod.exists] at hg
-            rcases hg with ⟨s₀, t₀, hmem, rfl⟩
-            simp only [SymVal.containsSym, beq_iff_eq] at hs; subst hs
-            have hne : s ≠ σ := fun heq => hnd.1 (heq ▸ (List.of_mem_zip hmem).1)
-            exact (SymValTypedEnv.get?_insert_ne Γ₁ hne H a).symm)
-          (fun g hg s hs => by
-            rcases List.mem_map.mp hg with ⟨⟨_, _⟩, _, rfl⟩
-            simp [SymVal.containsSymB] at hs)
-          (fun g hg s e hs => by
-            rcases List.mem_map.mp hg with ⟨⟨_, _⟩, _, rfl⟩
-            simp [SymVal.containsSymB] at hs)
-          (fun _ _ _ _ => rfl) (fun _ _ _ _ => rfl)).mp
-        iexact Hlist₁
-
-/-- Pure carrier helper connecting `FieldHiListCarrierRel`, `BindSymFieldHiList`, and `bindSymsRightProd?`:
-    for every index `i` (`σs[i]? = some σᵢ`, `τs[i]? = some τᵢ`), `vals' σᵢ τᵢ = some a_l1` satisfies
-    `bridge.rel τᵢ Hᵢ hres_i a_l1 aᵢ` whenever `Γ.Binds σᵢ Hᵢ aᵢ`. -/
-theorem bindSymsRightProd?_field_match {krate : Crate} {fd : FunDecl}
-    {env : HiTypeEnv T GF Eff pc} {ctx : PolyTyCtx Eff krate fd}
-    {bridge : HiCarrierBridge env ctx} {Γ : SymValTypedEnv T GF Eff pc} :
-    ∀ (σs : List SymId) (τs : List SymTy) (fs : FieldHiList T GF Eff pc)
-      (hres : FieldHiListResolved env τs fs)
-      (tup : rightProdType (τs.map ctx.carrier)) (a_hi : fs.HiTy)
-      (vals vals' : SymValEnv ctx),
-      σs.Nodup → σs.length = τs.length →
-      FieldHiListCarrierRel env ctx bridge.rel τs fs hres tup a_hi →
-      BindSymFieldHiList env Γ σs τs fs a_hi →
-      bindSymsRightProd? ctx σs τs tup vals = some vals' →
-      (∀ s τ, s ∉ σs → vals' s τ = vals s τ) ∧
-      (∀ (i : Nat) (σᵢ : SymId) (τᵢ : SymTy),
-        σs[i]? = some σᵢ → τs[i]? = some τᵢ →
-        ∃ (Hᵢ : HiTyRel T GF Eff pc) (hres_i : env.resolve? τᵢ = some Hᵢ)
-          (aᵢ : Hᵢ.HiTy) (a_l1 : ctx.carrier τᵢ),
-          Γ.Binds σᵢ Hᵢ aᵢ ∧ vals' σᵢ τᵢ = some a_l1 ∧ bridge.rel τᵢ Hᵢ hres_i a_l1 aᵢ) := by
-  intro σs
-  induction σs with
-  | nil =>
-    intro τs fs hres tup a_hi vals vals' _ hlen _ _ hbind
-    cases τs with
-    | nil =>
-      simp only [bindSymsRightProd?, Option.some.injEq] at hbind; subst hbind
-      exact ⟨fun _ _ _ => rfl, fun _ _ _ hs => by simp at hs⟩
-    | cons _ _ => simp at hlen
-  | cons σ₁ σs ih =>
-    intro τs fs hres tup a_hi vals vals' hnd hlen hrel hbind_sym hbind
-    rw [List.nodup_cons] at hnd
-    cases τs with
-    | nil => simp at hlen
-    | cons τ₁ τs =>
-      cases fs with
-      | nil => cases hres
-      | cons H₁ rest =>
-        rcases a_hi with ⟨a₁, a_rest⟩
-        rcases hres with ⟨hres₁, hres_rest⟩
-        rcases hbind_sym with ⟨hb₁, hb_rest⟩
-        cases σs with
-        | nil =>
-          cases τs with
-          | cons _ _ => simp at hlen
-          | nil =>
-            cases rest with
-            | cons _ _ => cases hb_rest
-            | nil =>
-              simp only [bindSymsRightProd?, Option.some.injEq] at hbind; subst hbind
-              refine ⟨fun s τ hs => SymValEnv.insert_ne vals τ₁ τ tup (Or.inl fun heq => hs (heq ▸ .head _)),
-                fun i σᵢ τᵢ hs ht => ?_⟩
-              cases i with
-              | zero =>
-                simp only [List.getElem?_cons_zero, Option.some.injEq] at hs ht; subst hs ht
-                exact ⟨H₁, hres₁, a₁, tup, hb₁, SymValEnv.insert_self vals σ₁ τ₁ tup, hrel⟩
-              | succ j => simp at hs
-        | cons σ₂ σs =>
-          cases τs with
-          | nil => simp at hlen
-          | cons τ₂ τs =>
-            cases rest with
-            | nil => cases hres_rest
-            | cons H₂ rest₂ =>
-              rcases tup with ⟨a₁_l1, tup_tl⟩
-              dsimp only [bindSymsRightProd?] at hbind
-              obtain ⟨hpres_tl, hmatch_tl⟩ := ih (τ₂ :: τs) (.cons H₂ rest₂) hres_rest tup_tl a_rest
-                (vals.insert σ₁ τ₁ a₁_l1) vals' hnd.2 (by simp at hlen; simp [hlen]) hrel.2 hb_rest hbind
-              refine ⟨fun s τ hs => ?_, fun i σᵢ τᵢ hs ht => ?_⟩
-              · have h1 : s ≠ σ₁ := fun heq => hs (heq ▸ .head _)
-                have htl : s ∉ σ₂ :: σs := fun hm => hs (.tail _ hm)
-                exact (hpres_tl s τ htl).trans (SymValEnv.insert_ne vals τ₁ τ a₁_l1 (Or.inl h1))
-              · cases i with
-                | zero =>
-                  simp only [List.getElem?_cons_zero, Option.some.injEq] at hs ht; subst hs ht
-                  have hne1 : σ₁ ∉ σ₂ :: σs := hnd.1
-                  rw [hpres_tl σ₁ τ₁ hne1, SymValEnv.insert_self]
-                  exact ⟨H₁, hres₁, a₁, a₁_l1, hb₁, rfl, hrel.1⟩
-                | succ j =>
-                  simp only [List.getElem?_cons_succ] at hs ht
-                  exact hmatch_tl j σᵢ τᵢ hs ht
-
-private theorem ovr_symList_frac_irrel (env : HiTypeEnv T GF Eff pc) (L : LLBC.Loan → LLBC.Loan)
-    (Γ : SymValTypedEnv T GF Eff pc) (Γ_symB : SymBValEnv) (S : ShrLoanPin T GF Eff pc)
-    (γt : LLBCThreadId) (F₁ F₂ : BorShrFracMap) :
-    ∀ (σs : List SymId) (k : Nat) (tys : List SymTy) (vs : List LLBCVal),
-      OwnValLoanFracList env L Γ Γ_symB S γt F₁ k
-        ((σs.zip tys).map fun (σ', ty) => .sym σ' ty) tys vs ⊣⊢@{IProp GF}
-      OwnValLoanFracList env L Γ Γ_symB S γt F₂ k
-        ((σs.zip tys).map fun (σ', ty) => .sym σ' ty) tys vs
-  | [] => fun k tys vs => by
-    simp only [List.zip_nil_left, List.map_nil]
-    cases tys <;> cases vs <;> unfold OwnValLoanFracList <;>
-      rw [ownValLoanFracListCore.eq_def, ownValLoanFracListCore.eq_def] <;> exact .rfl
-  | σ :: σs => fun k tys vs => by
-    cases tys with
-    | nil =>
-      simp only [List.zip_nil_right, List.map_nil]
-      cases vs <;> unfold OwnValLoanFracList <;>
-        rw [ownValLoanFracListCore.eq_def, ownValLoanFracListCore.eq_def] <;> exact .rfl
-    | cons ty tys =>
-      cases vs with
-      | nil =>
-        unfold OwnValLoanFracList
-        rw [ownValLoanFracListCore.eq_def, ownValLoanFracListCore.eq_def]; exact .rfl
-      | cons v vs =>
-        simp only [List.zip_cons_cons, List.map_cons]
-        have hih := ovr_symList_frac_irrel env L Γ Γ_symB S γt F₁ F₂ σs (k + 1) tys vs
-        have hhd : OwnValLoanFrac env L Γ Γ_symB S γt (F₁.atIdx k) (.sym σ ty) ty v ⊣⊢@{IProp GF}
-            OwnValLoanFrac env L Γ Γ_symB S γt (F₂.atIdx k) (.sym σ ty) ty v := by
-          unfold OwnValLoanFrac; rw [ownValLoanFracCore.eq_def, ownValLoanFracCore.eq_def]
-          exact .rfl
-        refine (OwnValLoanFracList_cons_iff env L Γ Γ_symB S γt F₁ k
-          (.sym σ ty) ((σs.zip tys).map fun (σ', ty) => .sym σ' ty) ty tys v vs).trans ?_
-        refine BI.BiEntails.trans ⟨BI.sep_mono hhd.1 hih.1, BI.sep_mono hhd.2 hih.2⟩ ?_
-        exact (OwnValLoanFracList_cons_iff env L Γ Γ_symB S γt F₂ k
-          (.sym σ ty) ((σs.zip tys).map fun (σ', ty) => .sym σ' ty) ty tys v vs).symm
-
-/-- Plain `expandSymTuple` helper for the empty `0`-tuple case (`unitHiTyRel pc`). -/
-theorem OwnValLoanFrac_expandSymTuple_unit (env : HiTypeEnv T GF Eff pc) (L : LLBC.Loan → LLBC.Loan)
-    (Γ : SymValTypedEnv T GF Eff pc) (Γ_symB : SymBValEnv) (S : ShrLoanPin T GF Eff pc)
-    (γt : LLBCThreadId) (F F' : BorShrFracMap) (σ : SymId) (v_llbc : LLBCVal) :
-    OwnValLoanFrac env L Γ Γ_symB S γt F (.sym σ (.tuple [])) (.tuple []) v_llbc ⊢@{IProp GF}
-      OwnValLoanFrac env L Γ Γ_symB S γt F' (.tuple []) (.tuple []) v_llbc := by
-  have hres : env.resolve? (.tuple []) = some (unitHiTyRel pc) := resolveSymHiTyRel?_unit env
-  refine (OwnValLoanFrac_sym_of_resolve_iff env L Γ Γ_symB S γt F σ (.tuple []) (.tuple []) v_llbc hres).1.trans ?_
-  iintro ⟨%a, _, Hown⟩
-  cases a
-  irevert Hown; rw [unitHiTyRel_ownRel]; iintro %heq
-  subst heq
-  rw [show (LLBCVal.unit : LLBCVal) = .tuple [] from rfl]
-  iapply (OwnValLoanFrac_tuple_iff env L Γ Γ_symB S γt F' [] [] []).mpr
-  isplitr; · ipureintro; exact ⟨rfl, rfl⟩
-  iapply (OwnValLoanFracList_nil_iff env L Γ Γ_symB S γt F' 0).mpr; itrivial
-
-/-- Expand plain `.sym σ (.tuple elemTys)` (`expandSymTuple`) into `.tuple (σᵢ ↦ .sym σᵢ tyᵢ)`
-    over extended `Γ'`, preserving all symbols outside `σs` and binding `BindSymFieldHiList`. -/
-theorem OwnValLoanFrac_expandSymTuple (env : HiTypeEnv T GF Eff pc) (L : LLBC.Loan → LLBC.Loan)
-    (Γ : SymValTypedEnv T GF Eff pc) (Γ_symB : SymBValEnv) (S : ShrLoanPin T GF Eff pc)
-    (γt : LLBCThreadId) (F F' : BorShrFracMap) (σ : SymId)
-    (elemTys : List SymTy) (σs : List SymId) (v_llbc : LLBCVal)
-    {fs : FieldHiList T GF Eff pc} {tupSem : SemTyInterp T GF pc}
-    (br : TupleSemBridge pc fs tupSem)
-    (hres : env.resolve? (.tuple elemTys) = some (tupleHiTyRelWithSem fs tupSem br))
-    (hres_fs : FieldHiListResolved env elemTys fs)
-    (hnd : σs.Nodup) (hlen : σs.length = elemTys.length) :
-    OwnValLoanFrac env L Γ Γ_symB S γt F (.sym σ (.tuple elemTys)) (.tuple elemTys) v_llbc ⊢@{IProp GF}
-      ∃ (Γ' : SymValTypedEnv T GF Eff pc) (a_hi : fs.HiTy),
-        ⌜Γ.Binds σ (tupleHiTyRelWithSem fs tupSem br) a_hi ∧
-          (∀ s, s ∉ σs → Γ'.get? s = Γ.get? s) ∧
-          BindSymFieldHiList env Γ' σs elemTys fs a_hi⌝ ∗
-        OwnValLoanFrac env L Γ' Γ_symB S γt F'
-          (.tuple ((σs.zip elemTys).map fun (σ', ty) => .sym σ' ty)) (.tuple elemTys) v_llbc := by
-  refine (OwnValLoanFrac_sym_of_resolve_iff env L Γ Γ_symB S γt F σ (.tuple elemTys) (.tuple elemTys)
-    v_llbc hres).1.trans ?_
-  iintro ⟨%a_hi, %hb_σ, Hown⟩
-  cases v_llbc with
-  | tuple vs =>
-    irevert Hown; dsimp only [tupleHiTyRelWithSem]; iintro Hown
-    icases (ovs_insertSymFieldHiList env L Γ Γ_symB S γt F' 0 σs elemTys fs a_hi vs hnd hlen hres_fs) $$
-        Hown with ⟨%Γ', %⟨hpres, hbind, hvlen⟩, Hlist'⟩
-    iexists Γ', a_hi
-    isplitr; · ipureintro; exact ⟨hb_σ, hpres, hbind⟩
-    iapply (OwnValLoanFrac_tuple_iff env L Γ' Γ_symB S γt F'
-      ((σs.zip elemTys).map fun (σ', ty) => .sym σ' ty) elemTys vs).mpr
-    isplitr; · ipureintro; simp [hlen, hvlen]
-    iexact Hlist'
-  | _ => irevert Hown; dsimp only [tupleHiTyRelWithSem]; iintro %hf; cases hf
-
-/-- Expand plain `.sym σ (.adt id rs ts cs trs)` (`expandSymStruct`, `var? = none`) into
-    `.tuple (σᵢ ↦ .sym σᵢ fieldTyᵢ)` over extended `Γ'`. -/
-theorem OwnValLoanFrac_expandSymStruct (env : HiTypeEnv T GF Eff pc) (L : LLBC.Loan → LLBC.Loan)
-    (Γ : SymValTypedEnv T GF Eff pc) (Γ_symB : SymBValEnv) (S : ShrLoanPin T GF Eff pc)
-    (γt : LLBCThreadId) (F F' : BorShrFracMap) (σ : SymId)
-    (id : TypeDeclId) (rs : List RegionVar) (ts : List SymTy) (cs : List Int)
-    (trs : List SymTraitRef) (fieldTys : List SymTy) (σs : List SymId) (v_llbc : LLBCVal)
-    {fs : FieldHiList T GF Eff pc} {tupSem : SemTyInterp T GF pc}
-    (br : TupleSemBridge pc fs tupSem)
-    (hstruct : structFieldSymTys? env.krate id rs ts cs trs = some fieldTys)
-    (hres : env.resolve? (.adt id rs ts cs trs) = some (tupleHiTyRelWithSem fs tupSem br))
-    (hres_fs : FieldHiListResolved env fieldTys fs)
-    (hnd : σs.Nodup) (hlen : σs.length = fieldTys.length) :
-    OwnValLoanFrac env L Γ Γ_symB S γt F (.sym σ (.adt id rs ts cs trs)) (.adt id rs ts cs trs) v_llbc ⊢@{IProp GF}
-      ∃ (Γ' : SymValTypedEnv T GF Eff pc) (a_hi : fs.HiTy),
-        ⌜Γ.Binds σ (tupleHiTyRelWithSem fs tupSem br) a_hi ∧
-          (∀ s, s ∉ σs → Γ'.get? s = Γ.get? s) ∧
-          BindSymFieldHiList env Γ' σs fieldTys fs a_hi⌝ ∗
-        OwnValLoanFrac env L Γ' Γ_symB S γt F'
-          (.tuple ((σs.zip fieldTys).map fun (σ', ty) => .sym σ' ty)) (.adt id rs ts cs trs) v_llbc := by
-  refine (OwnValLoanFrac_sym_of_resolve_iff env L Γ Γ_symB S γt F σ
-    (.adt id rs ts cs trs) (.adt id rs ts cs trs) v_llbc hres).1.trans ?_
-  iintro ⟨%a_hi, %hb_σ, Hown⟩
-  cases v_llbc with
-  | tuple vs =>
-    irevert Hown; dsimp only [tupleHiTyRelWithSem]; iintro Hown
-    icases (ovs_insertSymFieldHiList env L Γ Γ_symB S γt F' 0 σs fieldTys fs a_hi vs hnd hlen hres_fs) $$
-        Hown with ⟨%Γ', %⟨hpres, hbind, hvlen⟩, Hlist'⟩
-    iexists Γ', a_hi
-    isplitr; · ipureintro; exact ⟨hb_σ, hpres, hbind⟩
-    iapply (OwnValLoanFrac_struct_iff env L Γ' Γ_symB S γt F'
-      ((σs.zip fieldTys).map fun (σ', ty) => .sym σ' ty) id rs ts cs trs vs hstruct).mpr
-    isplitr; · ipureintro; simp [hlen, hvlen]
-    iexact Hlist'
-  | _ => irevert Hown; dsimp only [tupleHiTyRelWithSem]; iintro %hf; cases hf
-
-/-- Expand plain `.sym σ (.adt id rs ts cs trs)` (`expandSymStruct`, single-variant enum
-    `var? = some (vid, disc)`) into `.variant id vid disc (σᵢ ↦ .sym σᵢ fieldTyᵢ)` over extended `Γ'`. -/
-theorem OwnValLoanFrac_expandSymVariant (env : HiTypeEnv T GF Eff pc) (L : LLBC.Loan → LLBC.Loan)
-    (Γ : SymValTypedEnv T GF Eff pc) (Γ_symB : SymBValEnv) (S : ShrLoanPin T GF Eff pc)
-    (γt : LLBCThreadId) (F F' : BorShrFracMap) (σ : SymId)
-    (id : TypeDeclId) (vid : VariantId) (disc : Int) (rs : List RegionVar) (ts : List SymTy)
-    (cs : List Int) (trs : List SymTraitRef) (fieldTys : List SymTy) (σs : List SymId) (v_llbc : LLBCVal)
-    {vars : List (EnumVariantHiSpec T GF Eff pc)} {hne : 0 < vars.length} {enumSem : SemTyInterp T GF pc}
-    (br : EnumSemBridge pc vars enumSem) (vidFin : Fin vars.length)
-    (hdisc : (vars[vidFin]).disc = disc)
-    (henum : enumVariantFieldSymTys? env.krate id vid disc rs ts cs trs = some fieldTys)
-    (hres : env.resolve? (.adt id rs ts cs trs) = some (enumHiTyRelWithSem vars hne enumSem br))
-    (hres_fs : FieldHiListResolved env fieldTys (vars[vidFin]).fields)
-    (hnd : σs.Nodup) (hlen : σs.length = fieldTys.length)
-    (hvid : ∀ (a_hi : EnumHiCarrier vars), Γ.Binds σ (enumHiTyRelWithSem vars hne enumSem br) a_hi → a_hi.1 = vidFin) :
-    OwnValLoanFrac env L Γ Γ_symB S γt F (.sym σ (.adt id rs ts cs trs)) (.adt id rs ts cs trs) v_llbc ⊢@{IProp GF}
-      ∃ (Γ' : SymValTypedEnv T GF Eff pc) (a_hi : EnumHiCarrier vars) (hveq : a_hi.1 = vidFin),
-        ⌜Γ.Binds σ (enumHiTyRelWithSem vars hne enumSem br) a_hi ∧
-          (∀ s, s ∉ σs → Γ'.get? s = Γ.get? s) ∧
-          BindSymFieldHiList env Γ' σs fieldTys (vars[vidFin]).fields
-            (cast (congrArg (fun k : Fin vars.length => (vars[k]).fields.HiTy) hveq) a_hi.2)⌝ ∗
-        OwnValLoanFrac env L Γ' Γ_symB S γt F'
-          (.variant id vid disc ((σs.zip fieldTys).map fun (σ', ty) => .sym σ' ty))
-          (.adt id rs ts cs trs) v_llbc := by
-  refine (OwnValLoanFrac_sym_of_resolve_iff env L Γ Γ_symB S γt F σ
-    (.adt id rs ts cs trs) (.adt id rs ts cs trs) v_llbc hres).1.trans ?_
-  iintro ⟨%a_hi, %hb_σ, Hown⟩
-  have hveq : a_hi.1 = vidFin := hvid a_hi hb_σ
-  cases v_llbc with
-  | variant d' vs =>
-    irevert Hown; dsimp only [enumHiTyRelWithSem, enumOwnRel]; iintro Hown
-    by_cases hdeq : ((vars[a_hi.1]).disc == d') = true
-    · irevert Hown; simp only [hdeq, ↓reduceIte]; iintro Hown
-      have hd_eq : disc = d' := by
-        have h1 : (vars[a_hi.1]).disc = d' := beq_iff_eq.mp hdeq
-        rw [← hdisc, ← h1]; cases hveq; rfl
-      subst hd_eq
-      let a_vid : (vars[vidFin]).fields.HiTy :=
-        cast (congrArg (fun k : Fin vars.length => (vars[k]).fields.HiTy) hveq) a_hi.2
-      have Hown' : (vars[a_hi.1]).fields.ownRelList γt a_hi.2 vs =
-          (vars[vidFin]).fields.ownRelList γt a_vid vs := by
-        cases a_hi with | mk k v => dsimp only at hveq; subst hveq; rfl
-      irevert Hown; rw [Hown']; iintro Hown
-      icases (ovs_insertSymFieldHiList env L Γ Γ_symB S γt F' 0 σs fieldTys (vars[vidFin]).fields
-          a_vid vs hnd hlen hres_fs) $$ Hown with ⟨%Γ', %⟨hpres, hbind, hvlen⟩, Hlist'⟩
-      iexists Γ', a_hi, hveq
-      isplitr; · ipureintro; exact ⟨hb_σ, hpres, hbind⟩
-      iapply (OwnValLoanFrac_variant_iff env L Γ' Γ_symB S γt F' id vid disc
-        ((σs.zip fieldTys).map fun (σ', ty) => .sym σ' ty) rs ts cs trs vs henum).mpr
-      isplitr; · ipureintro; simp [hlen, hvlen]
-      iexact Hlist'
-    · irevert Hown; simp only [hdeq, Bool.false_eq_true, ↓reduceIte]; iintro %hf; cases hf
-  | _ => irevert Hown; dsimp only [enumHiTyRelWithSem, enumOwnRel]; iintro %hf; cases hf
-
-/-- Expand plain `.sym σ (.box innerTy)` (`expandSymBox`) into `.box (.sym σ' innerTy)` over
-    `Γ.insert σ' H_in a_box`. -/
-theorem OwnValLoanFrac_expandSymBox (env : HiTypeEnv T GF Eff pc) (L : LLBC.Loan → LLBC.Loan)
-    (Γ : SymValTypedEnv T GF Eff pc) (Γ_symB : SymBValEnv) (S : ShrLoanPin T GF Eff pc)
-    (γt : LLBCThreadId) (F F' : BorShrFracMap) (σ σ' : SymId) (innerTy : SymTy) (v_llbc : LLBCVal)
-    {H_in : HiTyRel T GF Eff pc} {boxSem : SemTyInterp T GF pc}
-    (br : BoxSemBridge pc H_in.semInterp boxSem)
-    (hres_in : env.resolve? innerTy = some H_in)
-    (hres_box : env.resolve? (.box innerTy) = some (boxHiTyRelWithSem H_in boxSem br)) :
-    OwnValLoanFrac env L Γ Γ_symB S γt F (.sym σ (.box innerTy)) (.box innerTy) v_llbc ⊢@{IProp GF}
-      ∃ a_box : H_in.HiTy,
-        ⌜Γ.Binds σ (boxHiTyRelWithSem H_in boxSem br) a_box⌝ ∗
-        OwnValLoanFrac env L (Γ.insert σ' H_in a_box) Γ_symB S γt F'
-          (.box (.sym σ' innerTy)) (.box innerTy) v_llbc := by
-  refine (OwnValLoanFrac_sym_of_resolve_iff env L Γ Γ_symB S γt F σ
-    (.box innerTy) (.box innerTy) v_llbc hres_box).1.trans ?_
-  iintro ⟨%a_box, %hb_σ, Hown⟩
-  cases v_llbc with
-  | box p_heap inner_v =>
-    irevert Hown; dsimp only [boxHiTyRelWithSem, boxOwnRel]; iintro Hown
-    iexists a_box
-    isplitr; · ipureintro; exact hb_σ
-    iapply (OwnValLoanFrac_box_iff env L (Γ.insert σ' H_in a_box) Γ_symB S γt F'
-      (.sym σ' innerTy) innerTy p_heap inner_v).mpr
-    iapply (OwnValLoanFrac_sym_iff env L (Γ.insert σ' H_in a_box) Γ_symB S γt F'.atInner
-      σ' innerTy innerTy inner_v (H_τ := H_in) a_box hres_in
-      (SymValTypedEnv.binds_insert_self Γ σ' H_in a_box)).mpr
-    iexact Hown
-  | _ => irevert Hown; dsimp only [boxHiTyRelWithSem, boxOwnRel]; iintro %hf; cases hf
-
-end PlainExpandAndAdtCodec
-
-/-! ## Section 3: Unsized `endMutLoan`, Unsized `expandSymRefMut`, & `EvalSymVal` -> `HiTyRel` -/
 
 section UnsizedEndAndEvalSymVal
 
 variable {T : Type} [Target T] {GF : BundledGFunctors} {hlc : HasLC}
   [InvGS_gen hlc GF] [BasicMemGS T GF] [LLBCBaseGS GF]
   {Eff : _root_.ITree.Effect.{0}} {pc : ProgCtx T}
-
-private theorem ovr_bigSepL2_to_arrayOwnRelList {H_elem : HiTyRel T GF Eff pc} {γt : LLBCThreadId} :
-    ∀ (xs : List H_elem.HiTy) (vs : List LLBCVal),
-      ([∗list] a_i; v_i ∈ xs; vs, H_elem.ownRel γt a_i v_i) ⊢@{IProp GF}
-        arrayOwnRelList H_elem γt xs vs
-  | [], [] => by dsimp only [arrayOwnRelList]; exact (BigSepL2.bigSepL2_nil (PROP := IProp GF)).1
-  | [], _ :: _ | _ :: _, [] => by
-    iintro H; ihave %hl := BigSepL2.bigSepL2_length $$ H; simp at hl
-  | a :: xs, v :: vs => by
-    rw [BigSepL2.bigSepL2_cons.to_eq]; dsimp only [arrayOwnRelList]
-    iintro ⟨Hh, Ht⟩
-    isplitl [Hh]; · iexact Hh
-    · iapply (ovr_bigSepL2_to_arrayOwnRelList xs vs); iexact Ht
-
-private theorem ovr_arrayOwnRelList_to_bigSepL2 {H_elem : HiTyRel T GF Eff pc} {γt : LLBCThreadId} :
-    ∀ (xs : List H_elem.HiTy) (vs : List LLBCVal),
-      arrayOwnRelList H_elem γt xs vs ⊢@{IProp GF}
-        ([∗list] a_i; v_i ∈ xs; vs, H_elem.ownRel γt a_i v_i)
-  | [], [] => by dsimp only [arrayOwnRelList]; exact (BigSepL2.bigSepL2_nil (PROP := IProp GF)).2
-  | [], _ :: _ | _ :: _, [] => by
-    dsimp only [arrayOwnRelList]; iintro %hf; exact False.elim hf
-  | a :: xs, v :: vs => by
-    rw [BigSepL2.bigSepL2_cons.to_eq]; dsimp only [arrayOwnRelList]
-    iintro ⟨Hh, Ht⟩
-    isplitl [Hh]; · iexact Hh
-    · iapply (ovr_arrayOwnRelList_to_bigSepL2 xs vs); iexact Ht
-
-/-- Reverse `endMutLoan` bridge for `&mut [T; N] -> &mut [T]` when the slice pointee was
-    abstracted as `.sym σ (.slice elemTy_v)`: recovers `ownValPlace` on thin `[T; N]` at
-    `p_thin` paired with `OwnValLoanFrac` on `.sym σ (.array elemTy N)` at `.array elemTy N`
-    under `Γ' := Γ.insert σ (arrayHiTyRel ...) ⟨xs_hi, hlen⟩`. -/
-theorem OwnValLoanFrac_endMutLoan_unsize_sym_to_array (env : HiTypeEnv T GF Eff pc)
-    (L : LLBC.Loan → LLBC.Loan) (Γ : SymValTypedEnv T GF Eff pc) (Γ_symB : SymBValEnv)
-    (S : ShrLoanPin T GF Eff pc) (γt : LLBCThreadId) (F F' : BorShrFracMap)
-    (ℓ : LLBC.Loan) (σ : SymId) (elemTy_v elemTy : SymTy) (N : Nat)
-    (ρ' : RegionVar) (p_thin : MrPlace) (v_llbc : LLBCVal)
-    {arrPty elemPty : PolyTyId} {arrRty : ResolvedTy} {count : PolyConst}
-    {H_elem : HiTyRel T GF Eff pc} {I_slice : SemTyInterp T GF pc}
-    (br : SliceSemBridge pc H_elem.semInterp I_slice)
-    (hsem : env.resolveSem? (.slice elemTy) = some I_slice)
-    (hres_sl : env.resolve? (.slice elemTy) = some (sliceHiTyRelWithSem H_elem I_slice br))
-    (hunsized : I_slice.resolvedTy.pointee.layout.isSized = false)
-    (hres_arr : env.hκ.toInstCtx.resolvePoly? arrPty false 64 = .ok arrRty)
-    (hgp : getPolyTy? pc.bundle arrPty = .ok (.Array elemPty count))
-    (hres_elem : env.hκ.toInstCtx.resolvePoly? elemPty false 64 = .ok H_elem.semInterp.resolvedTy)
-    (harr : arrRty.ty = .Array H_elem.semInterp.resolvedTy.ty (Int.ofNat N))
-    (hsliceTy : I_slice.resolvedTy.ty = .Slice H_elem.semInterp.resolvedTy.ty)
-    {elemSz : Size} {elemAl : Align}
-    (helay : H_elem.semInterp.resolvedTy.ty.layout? T = some (.Sized elemSz elemAl))
-    (hwf_arr : (Ty.Array H_elem.semInterp.resolvedTy.ty (Int.ofNat N)).Wf T pc.env.prog)
-    (hres_sym_arr : env.resolve? (.array elemTy N) = some (arrayHiTyRel H_elem N elemSz elemAl helay hwf_arr))
-    (hOwnToVal : ∀ γt' p' v', H_elem.semInterp.ownPlace γt' p' v' ⊢@{IProp GF}
-      ownValPlace env.hκ.toInstCtx γt' p' elemPty v')
-    (hmeta : p_thin.ptr.metadata = none)
-    (hlen_xs : ∀ xs_hi : List H_elem.HiTy,
-      Γ.Binds σ (sliceHiTyRelWithSem H_elem I_slice br) xs_hi → xs_hi.length = N) :
-    (L ℓ ↦addr p_thin) ∗
-      OwnValLoanFrac env L Γ Γ_symB S γt F (.borrowMut ℓ (.sym σ (.slice elemTy_v)))
-        (.ref ρ' (.slice elemTy) .Mut) v_llbc ⊢@{IProp GF}
-      ∃ (xs_hi : List H_elem.HiTy) (hx : xs_hi.length = N) (vs : List LLBCVal),
-        ⌜Γ.Binds σ (sliceHiTyRelWithSem H_elem I_slice br) xs_hi⌝ ∗
-        ownValPlace env.hκ.toInstCtx γt p_thin arrPty (.array vs) ∗
-        OwnValLoanFrac env L
-          (Γ.insert σ (arrayHiTyRel H_elem N elemSz elemAl helay hwf_arr) ⟨xs_hi, hx⟩)
-          Γ_symB S γt F' (.sym σ (.array elemTy N)) (.array elemTy N) (.array vs) := by
-  iintro ⟨#Haddr_thin, Hfrac⟩
-  icases (OwnValLoanFrac_borrowMut_unsized_iff env L Γ Γ_symB S γt F ℓ (.sym σ (.slice elemTy_v)) ρ'
-      (.slice elemTy) v_llbc hsem hunsized).mp $$ Hfrac with
-    ⟨%ℓ_w, %p', %v_in, _, #Haddr_w, Hdisj, Hpl, Hin⟩
-  icases (OwnValLoanFrac_sym_of_resolve_iff env L Γ Γ_symB S γt F.atInner σ (.slice elemTy_v)
-      (.slice elemTy) v_in hres_sl).mp $$ Hin with ⟨%xs_hi, %hb, Hsl_own_rel⟩
-  have hxsN : xs_hi.length = N := hlen_xs xs_hi hb
-  cases v_in with
-  | slice vs =>
-    irevert Hsl_own_rel; dsimp only [sliceHiTyRelWithSem, sliceOwnRel]; iintro Hsl_own_rel
-    icases ((BI.and_intro (BigSepL2.bigSepL2_length (PROP := IProp GF) (l1 := xs_hi) (l2 := vs)
-        (Φ := fun _ a_i v_i => H_elem.ownRel γt a_i v_i)) .rfl).trans
-      BI.persistent_and_sep_mp) $$ Hsl_own_rel with ⟨%hlen_vs, Hsl_own_rel⟩
-    have hvsN : vs.length = N := hlen_vs.symm.trans hxsN
-    have hvs_int : Int.ofNat vs.length = Int.ofNat N := congrArg Int.ofNat hvsN
-    ihave Hsl_own := (br.ownPlace_slice_iff γt p' vs).mp $$ Hpl
-    iunfold sliceOwnPlace at Hsl_own
-    icases Hsl_own with ⟨%⟨hpm', hal', hal_addr', hnz', husize'⟩, Helems⟩
-    icases Hdisj with ⟨%heq_w | ⟨%p_thin', %N', %arrMiniTy, %id, %off, #Ha_thin', #Hpm, %⟨_, hw', hal_eq', _, harrTy⟩⟩⟩
-    · subst heq_w
-      ihave %hp_eq := loanAddrTok_agree_wand $$ Haddr_w Haddr_thin
-      subst hp_eq; rw [hmeta] at hpm'; cases hpm'
-    · ihave %hp_thin_eq := loanAddrTok_agree_wand $$ Ha_thin' Haddr_thin
-      have heq_N : N' = N := by
-        have hm1 : p'.ptr.metadata = some (.ElementCount (Int.ofNat N')) := by
-          rw [hw']; simp [ThinPointer.widen]
-        rw [hm1, hvs_int] at hpm'
-        exact Int.ofNat.inj (_root_.MiniRust.PointerMeta.ElementCount.inj (Option.some.inj hpm'))
-      have harr_eq : arrMiniTy = arrRty.ty :=
-        (harrTy H_elem.semInterp.resolvedTy.ty hsliceTy).trans (by rw [heq_N, harr])
-      rw [hp_thin_eq] at hw' hal_eq'
-      rw [heq_N] at hw'
-      have hnz_thin : p_thin.ptr.thin_pointer.addr ≠ 0 := by
-        have htp : p'.ptr.thin_pointer = p_thin.ptr.thin_pointer := by rw [hw']; simp [ThinPointer.widen]
-        rw [← htp]; exact hnz'
-      have husize_N : (IntType.usizeTy T).canRepresent (Int.ofNat N) = true := by
-        rw [← hvs_int]; exact husize'
-      have hp_wide_eq :
-          { p_thin with ptr := p_thin.ptr.thin_pointer.widen (some (.ElementCount (Int.ofNat N))) } = p' := by
-        cases p_thin; cases p'; dsimp only at hw' hal_eq'; subst hw' hal_eq'; rfl
-      have helay_eq : br.elem_sz = elemSz ∧ br.elem_al = elemAl := by
-        have h := Option.some.inj (br.elem_layout.symm.trans helay); cases h; exact ⟨rfl, rfl⟩
-      obtain ⟨rfl, rfl⟩ := helay_eq
-      iexists xs_hi, hxsN, vs
-      isplitr; · ipureintro; exact hb
-      isplitl [Helems]
-      · iapply (LLBC.ownValPlace_array_iff_ownSlicePlace env.hκ.toInstCtx hres_arr hgp hres_elem harr
-            br.elem_layout γt p_thin vs hnz_thin husize_N).mpr
-        isplitr; · ipureintro; exact ⟨hvsN, hvs_int⟩
-        isplitr
-        · iexists id, off; rw [hp_thin_eq, harr_eq]; iexact Hpm
-        · rw [hp_wide_eq]
-          unfold LLBC.ownSlicePlace
-          iexists H_elem.semInterp.resolvedTy, br.elem_sz, br.elem_al
-          isplitr; · ipureintro; exact ⟨hres_elem, br.elem_layout, hpm', hal', hal_addr', hnz', husize'⟩
-          · iapply BigSepL.bigSepL_mono; · { intro i v _; exact hOwnToVal γt _ v }
-            iexact Helems
-      · let arrH := arrayHiTyRel H_elem N br.elem_sz br.elem_al helay hwf_arr
-        let arrVal : arrH.HiTy := ⟨xs_hi, hxsN⟩
-        iapply (OwnValLoanFrac_sym_iff env L (Γ.insert σ arrH arrVal)
-            Γ_symB S γt F' σ (.array elemTy N) (.array elemTy N) (.array vs) arrVal
-            hres_sym_arr (SymValTypedEnv.binds_insert_self Γ σ arrH arrVal)).mpr
-        dsimp only [arrH, arrVal, arrayHiTyRel, arrayHiTyRelWithSem]
-        iapply (ovr_bigSepL2_to_arrayOwnRelList xs_hi vs); iexact Hsl_own_rel
-  | _ => irevert Hsl_own_rel; dsimp only [sliceHiTyRelWithSem, sliceOwnRel]; iintro %hf; cases hf
-
-/-- Reverse `endMutLoan` bridge for `&mut [T; N] -> &mut [T]` when the slice pointee was
-    abstracted as `.symB σ (.slice elemTy_v)` whose entry `e` holds `.slice` or `.sym`:
-    recovers `ownValPlace` on thin `[T; N]` at `p_thin` paired with `OwnValLoanFrac` on
-    `.symB σ (.array elemTy N)` at `.array elemTy N` (`Γ_symB'`, optional `Γ'`). -/
-theorem OwnValLoanFrac_endMutLoan_unsize_symB_to_array (env : HiTypeEnv T GF Eff pc)
-    (L : LLBC.Loan → LLBC.Loan) (Γ : SymValTypedEnv T GF Eff pc) (Γ_symB : SymBValEnv)
-    (S : ShrLoanPin T GF Eff pc) (γt : LLBCThreadId) (F F' : BorShrFracMap)
-    (ℓ : LLBC.Loan) (σ : SymId) (elemTy_v elemTy : SymTy) (N : Nat)
-    (ρ' : RegionVar) (p_thin : MrPlace) (v_llbc : LLBCVal)
-    {arrPty elemPty : PolyTyId} {arrRty : ResolvedTy} {count : PolyConst}
-    {H_elem : HiTyRel T GF Eff pc} {I_slice : SemTyInterp T GF pc}
-    (_br : SliceSemBridge pc H_elem.semInterp I_slice)
-    (hsem : env.resolveSem? (.slice elemTy) = some I_slice)
-    (hunsized : I_slice.resolvedTy.pointee.layout.isSized = false)
-    (_hres_arr : env.hκ.toInstCtx.resolvePoly? arrPty false 64 = .ok arrRty)
-    (_hgp : getPolyTy? pc.bundle arrPty = .ok (.Array elemPty count))
-    (_hres_elem : env.hκ.toInstCtx.resolvePoly? elemPty false 64 = .ok H_elem.semInterp.resolvedTy)
-    (_harr : arrRty.ty = .Array H_elem.semInterp.resolvedTy.ty (Int.ofNat N))
-    (_hsliceTy : I_slice.resolvedTy.ty = .Slice H_elem.semInterp.resolvedTy.ty)
-    (_hOwnToVal : ∀ γt' p' v', H_elem.semInterp.ownPlace γt' p' v' ⊢@{IProp GF}
-      ownValPlace env.hκ.toInstCtx γt' p' elemPty v')
-    (_hmeta : p_thin.ptr.metadata = none)
-    {e : SymBValEntry} (hget : Γ_symB.get? σ = some e)
-    (hinner_unsize : ∀ v_in,
-      (L ℓ ↦addr p_thin) ∗
-        (∃ ℓ_w p', ⌜v_llbc = .borrowRes ℓ_w⌝ ∗ (ℓ_w ↦addr p') ∗
-          (⌜ℓ_w = L ℓ⌝ ∨ ∃ p_thin' N' arrMiniTy id off,
-            (L ℓ ↦addr p_thin') ∗ place_meta T p_thin' arrMiniTy id off ∗
-            ⌜p_thin'.ptr.metadata = none ∧
-              p'.ptr = ThinPointer.widen p_thin'.ptr.thin_pointer (some (.ElementCount (Int.ofNat N'))) ∧
-              p'.aligned = p_thin'.aligned ∧
-              (match SymVal.symB σ (.slice elemTy_v) with | .slice _ es => es.length = N' | .sym _ _ | .symB _ _ | .ignored _ => True | _ => False) ∧
-              (∀ elemMiniTy, I_slice.resolvedTy.ty = .Slice elemMiniTy → arrMiniTy = .Array elemMiniTy (Int.ofNat N'))⌝) ∗
-          I_slice.ownPlace γt p' v_in ∗
-          OwnValLoanFrac env L Γ Γ_symB S γt e.fracMap e.valSym (.slice elemTy) v_in) ⊢@{IProp GF}
-        ∃ (Γ' : SymValTypedEnv T GF Eff pc) (e_new_val : SymVal) (vs : List LLBCVal)
-          (hnoB : e_new_val.hasNoSymB = true) (hnoL : e_new_val.hasLoans = false) (hcm : e_new_val.canMove = true),
-          ⌜vs.length = N ∧ (∀ s', s' ≠ σ → (Γ_symB.insert σ ⟨e_new_val, .array elemTy N, e.fracMap, hnoB, hnoL, hcm, none⟩).get? s' = Γ_symB.get? s')⌝ ∗
-          ownValPlace env.hκ.toInstCtx γt p_thin arrPty (.array vs) ∗
-          OwnValLoanFrac env L Γ'
-            (Γ_symB.insert σ ⟨e_new_val, .array elemTy N, e.fracMap, hnoB, hnoL, hcm, none⟩)
-            S γt e.fracMap e_new_val (.array elemTy N) (.array vs)) :
-    (L ℓ ↦addr p_thin) ∗
-      OwnValLoanFrac env L Γ Γ_symB S γt F (.borrowMut ℓ (.symB σ (.slice elemTy_v)))
-        (.ref ρ' (.slice elemTy) .Mut) v_llbc ⊢@{IProp GF}
-      ∃ (Γ' : SymValTypedEnv T GF Eff pc) (e' : SymBValEntry) (vs : List LLBCVal),
-        ⌜vs.length = N ∧ e'.fracMap = e.fracMap ∧ e'.origTy = .array elemTy N⌝ ∗
-        ownValPlace env.hκ.toInstCtx γt p_thin arrPty (.array vs) ∗
-        OwnValLoanFrac env L Γ' (Γ_symB.insert σ e') S γt F'
-          (.symB σ (.array elemTy N)) (.array elemTy N) (.array vs) := by
-  iintro ⟨#Haddr_thin, Hfrac⟩
-  icases (OwnValLoanFrac_borrowMut_unsized_iff env L Γ Γ_symB S γt F ℓ (.symB σ (.slice elemTy_v)) ρ'
-      (.slice elemTy) v_llbc hsem hunsized).mp $$ Hfrac with
-    ⟨%ℓ_w, %p', %v_in, %hv, #Haddr_w, Hdisj, Hpl, Hin⟩
-  icases (OwnValLoanFrac_symB_of_get?_iff env L Γ Γ_symB S γt F.atInner σ (.slice elemTy_v)
-      (.slice elemTy) v_in hget).mp $$ Hin with Hinner
-  icases hinner_unsize v_in $$ [Haddr_thin Hdisj Hpl Hinner] with
-    ⟨%Γ', %e_new_val, %vs, %hnoB, %hnoL, %hcm, %⟨hvlen, _⟩, Harr_pl, Hnew_frac⟩
-  · isplitr; · iexact Haddr_thin
-    iexists ℓ_w, p'; isplitr; · { ipureintro; exact hv }
-    isplitr; · iexact Haddr_w
-    isplitl [Hdisj]
-    · icases Hdisj with ⟨%heq | ⟨%p_thin', %N', %arrMiniTy, %id, %off, #Ha_thin, #Hpm, %⟨hm, hw, hal, _, haTy⟩⟩⟩
-      · ileft; ipureintro; exact heq
-      · iright; iexists p_thin', N', arrMiniTy, id, off
-        isplitr; · iexact Ha_thin
-        isplitr; · iexact Hpm
-        ipureintro; exact ⟨hm, hw, hal, trivial, haTy⟩
-    · iframe Hpl Hinner
-  let e' : SymBValEntry := ⟨e_new_val, .array elemTy N, e.fracMap, hnoB, hnoL, hcm, none⟩
-  iexists Γ', e', vs
-  isplitr; · ipureintro; exact ⟨hvlen, rfl, rfl⟩
-  isplitl [Harr_pl]; · iexact Harr_pl
-  iapply (OwnValLoanFrac_symB_of_get?_iff env L Γ' (Γ_symB.insert σ e') S γt F' σ
-    (.array elemTy N) (.array elemTy N) (.array vs) (SymBValEnv.get?_insert_self Γ_symB σ e')).mpr
-  iexact Hnew_frac
-
-/-- Expand `.symB σ (.ref ρ innerTy .Mut)` into `.borrowMut ℓ (.sym σ_in innerTy)` when
-    `isUnsizedTarget env innerTy = true` (companion to `OwnValLoanFrac_expandSymRefMut`). -/
-theorem OwnValLoanFrac_expandSymRefMut_unsized (env : HiTypeEnv T GF Eff pc)
-    (L : LLBC.Loan → LLBC.Loan) (Γ : SymValTypedEnv T GF Eff pc) (Γ_symB : SymBValEnv)
-    (S : ShrLoanPin T GF Eff pc) (γt : LLBCThreadId) (F F' : BorShrFracMap)
-    (σ σ_in : SymId) (ρ : RegionVar) (innerTy : SymTy) (ℓ ℓ_old : LLBC.Loan) (v_llbc : LLBCVal)
-    {e : SymBValEntry} {inner : SymVal} {H_in : HiTyRel T GF Eff pc}
-    (hget : Γ_symB.get? σ = some e) (he : e.valSym = .borrowMut ℓ_old inner)
-    (hsem : env.resolveSem? innerTy = some H_in.semInterp)
-    (hunsized : H_in.semInterp.resolvedTy.pointee.layout.isSized = false)
-    (hres : env.resolve? innerTy = some H_in)
-    (hex : ∀ F_f v, OwnValLoanFrac env L Γ Γ_symB S γt F_f inner innerTy v ⊢@{IProp GF}
-      ∃ a : H_in.HiTy, H_in.ownRel γt a v) :
-    let L' := fun ℓ' => if ℓ' == ℓ then L ℓ_old else L ℓ'
-    OwnValLoanFrac env L Γ Γ_symB S γt F (.symB σ (.ref ρ innerTy .Mut)) (.ref ρ innerTy .Mut) v_llbc ⊢@{IProp GF}
-      ∃ a_in : H_in.HiTy,
-        OwnValLoanFrac env L' (Γ.insert σ_in H_in a_in) Γ_symB S γt F'
-          (.borrowMut ℓ (.sym σ_in innerTy)) (.ref ρ innerTy .Mut) v_llbc := by
-  intro L'
-  have hL'_self : L' ℓ = L ℓ_old := by simp [L']
-  refine (OwnValLoanFrac_symB_of_get?_iff env L Γ Γ_symB S γt F σ (.ref ρ innerTy .Mut)
-    (.ref ρ innerTy .Mut) v_llbc hget).1.trans ?_
-  rw [he]
-  refine (OwnValLoanFrac_borrowMut_unsized_iff env L Γ Γ_symB S γt e.fracMap ℓ_old inner ρ innerTy
-    v_llbc hsem hunsized).1.trans ?_
-  iintro ⟨%ℓ_w, %p', %v_in, %hv, #Haddr_w, Hdisj, Hpl, Hin⟩
-  icases hex e.fracMap.atInner v_in $$ Hin with ⟨%a_in, Hown⟩
-  iexists a_in
-  iapply (OwnValLoanFrac_borrowMut_unsized_iff env L' (Γ.insert σ_in H_in a_in) Γ_symB S γt F'
-    ℓ (.sym σ_in innerTy) ρ innerTy v_llbc hsem hunsized).mpr
-  iexists ℓ_w, p', v_in
-  isplitr; · ipureintro; exact hv
-  isplitr; · iexact Haddr_w
-  isplitl [Hdisj]
-  · icases Hdisj with ⟨%heqw | ⟨%p_thin, %N, %arrMiniTy, %id, %off, #Ha_thin, #Hpm, %⟨hm, hw, hal, _, haTy⟩⟩⟩
-    · ileft; ipureintro; rw [hL'_self]; exact heqw
-    · iright; iexists p_thin, N, arrMiniTy, id, off
-      isplitr; · rw [hL'_self]; iexact Ha_thin
-      isplitr; · iexact Hpm
-      ipureintro; exact ⟨hm, hw, hal, trivial, haTy⟩
-  isplitl [Hpl]; · iexact Hpl
-  iapply (OwnValLoanFrac_sym_iff env L' (Γ.insert σ_in H_in a_in) Γ_symB S γt F'.atInner
-    σ_in innerTy innerTy v_in a_in hres (SymValTypedEnv.binds_insert_self Γ σ_in H_in a_in)).mpr
-  iexact Hown
 
 private theorem ovr_cast_uScalar_val {b₁ b₂ : Nat} {uty : MiniRust.LLBC.UIntTy}
     (h : b₁ = b₂) (u : _root_.Aeneas.Std.UScalar b₁ uty) :
@@ -1583,15 +70,32 @@ private theorem ovr_resolve_slice_ty {env : HiTypeEnv T GF Eff pc} {el : SymTy}
     · simp only [Option.some.injEq] at hr; subst hr; exact ⟨H_el.semInterp.resolvedTy.ty, rfl⟩
     · cases hr
 
+private abbrev OvrSymBindingCoh {krate : Crate} {fd : FunDecl}
+    (env : HiTypeEnv T GF Eff pc) (ctx : PolyTyCtx Eff krate fd)
+    (bridge : HiCarrierBridge env ctx)
+    (Γ : SymValTypedEnv T GF Eff pc) (vals : SymValEnv ctx)
+    (σ : SymId) (τ' : SymTy) : Prop :=
+  (∃ (H : HiTyRel T GF Eff pc) (hres : env.resolve? τ' = some H)
+    (a_hi : H.HiTy) (a_l1 : ctx.carrier τ'),
+    Γ.Binds σ H a_hi ∧ vals σ τ' = some a_l1 ∧ bridge.rel τ' H hres a_l1 a_hi) ∨
+  (∃ (elemTy' : SymTy) (len : Nat)
+    (H : HiTyRel T GF Eff pc) (hres : env.resolve? (.array elemTy' len) = some H)
+    (a_hi : H.HiTy) (a_sl : ctx.carrier (.slice elemTy')) (a_arr : ctx.carrier (.array elemTy' len)),
+    τ' = .slice elemTy' ∧
+    Γ.Binds σ H a_hi ∧
+    vals σ (.slice elemTy') = some a_sl ∧
+    vals σ (.array elemTy' len) = some a_arr ∧
+    (cast (ctx.carrier_slice elemTy') a_sl).length = len ∧
+    cast (ctx.carrier_array elemTy' len) a_arr = cast (ctx.carrier_slice elemTy') a_sl ∧
+    bridge.rel (.array elemTy' len) H hres a_arr a_hi)
+
 private theorem ovr_evalSymVal_sym_aux {krate : Crate} {fd : FunDecl}
     (opaqueAdts : List TypeDeclId)
     (env : HiTypeEnv T GF Eff pc) (ctx : PolyTyCtx Eff krate fd)
     (bridge : HiCarrierBridge env ctx) (adtCoh : AdtCodecBridgeCoh opaqueAdts env ctx bridge)
-    (sglob : StaticGlobalEnv T GF Eff pc) (sglobSig : StaticGlobalSig Eff krate fd ctx)
-    (Ω : SymState) (Γ : SymValTypedEnv T GF Eff pc) (Γ_symB : SymBValEnv)
-    (S : ShrLoanPin T GF Eff pc) (L : LLBC.Loan → LLBC.Loan)
-    (env_exec : SymExecEnv ctx) (γt : LLBCThreadId)
-    (coh : SymEnvCoherence opaqueAdts env ctx bridge sglob sglobSig Ω Γ Γ_symB S L env_exec)
+    (sglobSig : StaticGlobalSig Eff krate fd ctx)
+    (Ω : SymState) (Γ : SymValTypedEnv T GF Eff pc)
+    (vals : SymValEnv ctx) (γt : LLBCThreadId)
     (hEraseRes : ∀ {τ₁ τ₂ : SymTy}, τ₁.eqUpToErasedRegions τ₂ = true → env.resolve? τ₁ = env.resolve? τ₂)
     (hEraseCoh : ∀ {τ₁ τ₂ : SymTy} (_heq : τ₁.eqUpToErasedRegions τ₂ = true)
       (hcar : ctx.carrier τ₁ = ctx.carrier τ₂) (H : HiTyRel T GF Eff pc)
@@ -1602,23 +106,23 @@ private theorem ovr_evalSymVal_sym_aux {krate : Crate} {fd : FunDecl}
       env.resolve? base = some H_b → env.resolve? (.pattern base pat) = some H_p →
       H_p.semInterp.resolvedTy.ty = H_b.semInterp.resolvedTy.ty)
     {v : SymVal} {τ : SymTy} {a_l1 : ctx.carrier τ}
-    (heval : EvalSymVal krate opaqueAdts ctx sglobSig Ω env_exec.vals v τ a_l1) :
+    (heval : EvalSymVal krate opaqueAdts ctx sglobSig Ω vals v τ a_l1) :
     ∀ (σ : SymId) (τ_b : SymTy), v = .sym σ τ_b →
+      OvrSymBindingCoh env ctx bridge Γ vals σ τ_b →
       ∀ (b : SymValBinding T GF Eff pc) (v_llbc : LLBCVal)
         (H_τ : HiTyRel T GF Eff pc) (hres_τ : env.resolve? τ = some H_τ),
         Γ.get? σ = some b →
-        SymStateContainsEnvSymTy Ω σ τ_b →
         b.H.semInterp.resolvedTy.ty = H_τ.semInterp.resolvedTy.ty →
         b.H.ownRel γt b.val v_llbc ⊢@{IProp GF}
           ∃ a_hi : H_τ.HiTy, ⌜bridge.rel τ H_τ hres_τ a_l1 a_hi⌝ ∗ H_τ.ownRel γt a_hi v_llbc := by
   refine
-    @EvalSymVal.rec Eff krate opaqueAdts fd ctx sglobSig Ω env_exec.vals
+    @EvalSymVal.rec Eff krate opaqueAdts fd ctx sglobSig Ω vals
       (fun v τ a_l1 _ =>
         ∀ (σ : SymId) (τ_b : SymTy), v = .sym σ τ_b →
+          OvrSymBindingCoh env ctx bridge Γ vals σ τ_b →
           ∀ (b : SymValBinding T GF Eff pc) (v_llbc : LLBCVal)
             (H_τ : HiTyRel T GF Eff pc) (hres_τ : env.resolve? τ = some H_τ),
             Γ.get? σ = some b →
-            SymStateContainsEnvSymTy Ω σ τ_b →
             b.H.semInterp.resolvedTy.ty = H_τ.semInterp.resolvedTy.ty →
             b.H.ownRel γt b.val v_llbc ⊢@{IProp GF}
               ∃ a_hi : H_τ.HiTy, ⌜bridge.rel τ H_τ hres_τ a_l1 a_hi⌝ ∗ H_τ.ownRel γt a_hi v_llbc)
@@ -1635,8 +139,8 @@ private theorem ovr_evalSymVal_sym_aux {krate : Crate} {fd : FunDecl}
   · -- `sym`
     intro σ₀ τ' τ₀ a' hget heqTy heq_car σ τ_b hv
     obtain ⟨rfl, rfl⟩ := SymVal.sym.inj hv
-    intro b v_llbc H_τ hres_τ hgb hc hty_eq
-    rcases coh.symCoherent σ₀ τ' hc with
+    intro hc b v_llbc H_τ hres_τ hgb hty_eq
+    rcases hc with
       ⟨H', hres', a_hi', a_l1', hb', hget', hrel'⟩ |
       ⟨elemTy', len, H_arr, hres_arr, _, _, _, hτ', hb_arr, _, _, _, _, _⟩
     · obtain ⟨b', hgb', rfl, rfl⟩ := hb'
@@ -1671,8 +175,8 @@ private theorem ovr_evalSymVal_sym_aux {krate : Crate} {fd : FunDecl}
   · -- `symSliceAsArray`
     intro σ₀ elemTy' elemTy len a' hget heqTy heq_car σ τ_b hv
     obtain ⟨rfl, rfl⟩ := SymVal.sym.inj hv
-    intro b v_llbc H_τ hres_τ hgb hc hty_eq
-    rcases coh.symCoherent σ₀ (.slice elemTy') hc with
+    intro hc b v_llbc H_τ hres_τ hgb hty_eq
+    rcases hc with
       ⟨H_sl, hres_sl, _, _, hb_sl, _, _⟩ |
       ⟨elemTy₁, len₁, H₁, hres₁, _, _, a_arr, hτ_eq, hb₁, _, hget_arr, _, _, hrel₁⟩
     · obtain ⟨b', hgb', hH', rfl⟩ := hb_sl
@@ -1722,14 +226,14 @@ private theorem ovr_evalSymVal_sym_aux {krate : Crate} {fd : FunDecl}
   · intros; contradiction
   · intros; contradiction
   · -- `pattern`
-    intro v₀ base pat a₀ hbase heq_pat ih σ τ_b hv b v_llbc H_τ hres_τ hgb hc hty_eq
+    intro v₀ base pat a₀ hbase heq_pat ih σ τ_b hv hc b v_llbc H_τ hres_τ hgb hty_eq
     have hres0 := hres_τ
     dsimp only [HiTypeEnv.resolve?] at hres0; rw [resolveSymHiTyRel?_pattern] at hres0
     cases hb : resolveSymHiTyRel? env base with
     | none => rw [hb] at hres0; cases hres0
     | some H_base =>
       have hpty := hPatternTy base pat H_base H_τ hb hres_τ
-      refine (ih σ τ_b hv b v_llbc H_base hb hgb hc (hty_eq.trans hpty)).trans ?_
+      refine (ih σ τ_b hv hc b v_llbc H_base hb hgb (hty_eq.trans hpty)).trans ?_
       iintro ⟨%b_base, %hrel_base, Hown_base⟩
       have hcast_eq : cast heq_pat a₀ = cast (ctx.carrier_pattern base pat).symm a₀ := rfl
       rw [hcast_eq]
@@ -1747,11 +251,10 @@ private theorem ovr_ownValLoanFrac_evalSymVal_rec {krate : Crate} {fd : FunDecl}
     (opaqueAdts : List TypeDeclId)
     (env : HiTypeEnv T GF Eff pc) (ctx : PolyTyCtx Eff krate fd)
     (bridge : HiCarrierBridge env ctx) (adtCoh : AdtCodecBridgeCoh opaqueAdts env ctx bridge)
-    (sglob : StaticGlobalEnv T GF Eff pc) (sglobSig : StaticGlobalSig Eff krate fd ctx)
+    (sglobSig : StaticGlobalSig Eff krate fd ctx)
     (Ω : SymState) (Γ : SymValTypedEnv T GF Eff pc) (Γ_symB : SymBValEnv)
     (S : ShrLoanPin T GF Eff pc) (L : LLBC.Loan → LLBC.Loan)
-    (env_exec : SymExecEnv ctx) (γt : LLBCThreadId)
-    (coh : SymEnvCoherence opaqueAdts env ctx bridge sglob sglobSig Ω Γ Γ_symB S L env_exec)
+    (vals : SymValEnv ctx) (γt : LLBCThreadId)
     (hEraseRes : ∀ {τ₁ τ₂ : SymTy}, τ₁.eqUpToErasedRegions τ₂ = true → env.resolve? τ₁ = env.resolve? τ₂)
     (hEraseCoh : ∀ {τ₁ τ₂ : SymTy} (_heq : τ₁.eqUpToErasedRegions τ₂ = true)
       (hcar : ctx.carrier τ₁ = ctx.carrier τ₂) (H : HiTyRel T GF Eff pc)
@@ -1771,7 +274,8 @@ private theorem ovr_ownValLoanFrac_evalSymVal_rec {krate : Crate} {fd : FunDecl}
       ∃ (fs : FieldHiList T GF Eff pc) (tupSem : SemTyInterp T GF pc)
         (br : TupleSemBridge pc fs tupSem),
         structFieldSymTys? env.krate id rs ts cs trs = some fieldTys ∧
-        H = tupleHiTyRelWithSem fs tupSem br ∧ FieldHiListResolved env fieldTys fs)
+        ∃ (_iso : HiTyRelIso H (tupleHiTyRelWithSem fs tupSem br)),
+          FieldHiListResolved env fieldTys fs)
     (hEnumResolves : ∀ id vid disc rs ts cs trs vd fieldTys H,
       enumAdtVariantFields? krate opaqueAdts id rs ts cs trs vid (some disc) ctx.aliasFuel = some (vd, fieldTys) →
       env.resolve? (.adt id rs ts cs trs) = some H →
@@ -1779,28 +283,29 @@ private theorem ovr_ownValLoanFrac_evalSymVal_rec {krate : Crate} {fd : FunDecl}
         (enumSem : SemTyInterp T GF pc) (br : EnumSemBridge pc vars enumSem) (vidFin : Fin vars.length),
         (vars[vidFin]).disc = disc ∧
         enumVariantFieldSymTys? env.krate id vid disc rs ts cs trs = some fieldTys ∧
-        H = enumHiTyRelWithSem vars hne enumSem br ∧ FieldHiListResolved env fieldTys (vars[vidFin]).fields) :
+        ∃ (_iso : HiTyRelIso H (enumHiTyRelWithSem vars hne enumSem br)),
+          FieldHiListResolved env fieldTys (vars[vidFin]).fields) :
     ∀ {v : SymVal} {τ : SymTy} {a_l1 : ctx.carrier τ},
-      EvalSymVal krate opaqueAdts ctx sglobSig Ω env_exec.vals v τ a_l1 →
+      EvalSymVal krate opaqueAdts ctx sglobSig Ω vals v τ a_l1 →
       v.isPlain = true → boxDerefPtrPlacesInVal v = [] →
-    (∀ σ₀ τ₀, symValContainsSymTy σ₀ τ₀ v → SymStateContainsEnvSymTy Ω σ₀ τ₀) →
+    (∀ σ₀ τ₀, symValContainsSymTy σ₀ τ₀ v → OvrSymBindingCoh env ctx bridge Γ vals σ₀ τ₀) →
     ∀ (F : BorShrFracMap) (v_llbc : LLBCVal) (H : HiTyRel T GF Eff pc)
       (hres : env.resolve? τ = some H),
       OwnValLoanFrac env L Γ Γ_symB S γt F v τ v_llbc ⊢@{IProp GF}
         ∃ a_hi : H.HiTy, ⌜bridge.rel τ H hres a_l1 a_hi⌝ ∗ H.ownRel γt a_hi v_llbc := by
   intro v τ a_l1 heval
   refine
-    @EvalSymVal.rec Eff krate opaqueAdts fd ctx sglobSig Ω env_exec.vals
+    @EvalSymVal.rec Eff krate opaqueAdts fd ctx sglobSig Ω vals
       (fun v τ a_l1 _ =>
         v.isPlain = true → boxDerefPtrPlacesInVal v = [] →
-        (∀ σ₀ τ₀, symValContainsSymTy σ₀ τ₀ v → SymStateContainsEnvSymTy Ω σ₀ τ₀) →
+        (∀ σ₀ τ₀, symValContainsSymTy σ₀ τ₀ v → OvrSymBindingCoh env ctx bridge Γ vals σ₀ τ₀) →
         ∀ (F : BorShrFracMap) (v_llbc : LLBCVal) (H : HiTyRel T GF Eff pc)
           (hres : env.resolve? τ = some H),
           OwnValLoanFrac env L Γ Γ_symB S γt F v τ v_llbc ⊢@{IProp GF}
             ∃ a_hi : H.HiTy, ⌜bridge.rel τ H hres a_l1 a_hi⌝ ∗ H.ownRel γt a_hi v_llbc)
       (fun es elemTy elems' _ =>
         (∀ e ∈ es, e.isPlain = true ∧ boxDerefPtrPlacesInVal e = []) →
-        (∀ e ∈ es, ∀ σ₀ τ₀, symValContainsSymTy σ₀ τ₀ e → SymStateContainsEnvSymTy Ω σ₀ τ₀) →
+        (∀ e ∈ es, ∀ σ₀ τ₀, symValContainsSymTy σ₀ τ₀ e → OvrSymBindingCoh env ctx bridge Γ vals σ₀ τ₀) →
         ∀ (F : BorShrFracMap) (k : Nat) (vs : List LLBCVal) (H_el : HiTyRel T GF Eff pc)
           (hres_el : env.resolve? elemTy = some H_el),
           OwnValLoanFracList env L Γ Γ_symB S γt F k es (List.replicate es.length elemTy) vs ⊢@{IProp GF}
@@ -1809,7 +314,7 @@ private theorem ovr_ownValLoanFrac_evalSymVal_rec {krate : Crate} {fd : FunDecl}
               ([∗list] a_i; v_i ∈ xs_hi; vs, H_el.ownRel γt a_i v_i))
       (fun vs τs tup _ =>
         (∀ v ∈ vs, v.isPlain = true ∧ boxDerefPtrPlacesInVal v = []) →
-        (∀ v ∈ vs, ∀ σ₀ τ₀, symValContainsSymTy σ₀ τ₀ v → SymStateContainsEnvSymTy Ω σ₀ τ₀) →
+        (∀ v ∈ vs, ∀ σ₀ τ₀, symValContainsSymTy σ₀ τ₀ v → OvrSymBindingCoh env ctx bridge Γ vals σ₀ τ₀) →
         ∀ (F : BorShrFracMap) (k : Nat) (v_llbc_s : List LLBCVal)
           (fs : FieldHiList T GF Eff pc) (hres_fs : FieldHiListResolved env τs fs),
           OwnValLoanFracList env L Γ Γ_symB S γt F k vs τs v_llbc_s ⊢@{IProp GF}
@@ -1890,16 +395,16 @@ private theorem ovr_ownValLoanFrac_evalSymVal_rec {krate : Crate} {fd : FunDecl}
     isplitr
     · ipureintro; exact (bridge.rel_fnDef fp' rs hres (cast heq.symm ()) ()).mpr trivial
     · rw [fnDefHiTyRel_ownRel]; ipureintro; rfl
-  · -- `boxDerefPtr` (excluded by `boxDerefPtrPlacesInVal = []`)
+  · -- `boxDerefPtr`
     intro bp _ _ _ _ _ _ hnbd; simp [boxDerefPtrPlacesInVal] at hnbd
   · -- `sym`
     intro σ τ' τ a' hget heqTy heq_car _ _ hSyms F v_llbc H hres
     refine (OwnValLoanFrac_sym_of_resolve_iff env L Γ Γ_symB S γt F σ τ' τ v_llbc hres).1.trans ?_
     iintro ⟨%a_hi, %hb, Hown⟩
     obtain ⟨b, hgb, rfl, rfl⟩ := hb
-    iapply (ovr_evalSymVal_sym_aux opaqueAdts env ctx bridge adtCoh sglob sglobSig Ω Γ Γ_symB S L
-      env_exec γt coh hEraseRes hEraseCoh hPatternTy (.sym hget heqTy heq_car) σ τ' rfl b v_llbc
-      b.H hres hgb (hSyms σ τ' .sym) rfl)
+    iapply (ovr_evalSymVal_sym_aux opaqueAdts env ctx bridge adtCoh sglobSig Ω Γ
+      vals γt hEraseRes hEraseCoh hPatternTy (.sym hget heqTy heq_car) σ τ' rfl
+      (hSyms σ τ' .sym) b v_llbc b.H hres hgb rfl)
     iexact Hown
   · -- `symB`
     intro _ _ _ _ _ _ _ hpl; simp [SymVal.isPlain] at hpl
@@ -1909,9 +414,9 @@ private theorem ovr_ownValLoanFrac_evalSymVal_rec {krate : Crate} {fd : FunDecl}
       (.array elemTy len) v_llbc hres).1.trans ?_
     iintro ⟨%a_hi, %hb, Hown⟩
     obtain ⟨b, hgb, rfl, rfl⟩ := hb
-    iapply (ovr_evalSymVal_sym_aux opaqueAdts env ctx bridge adtCoh sglob sglobSig Ω Γ Γ_symB S L
-      env_exec γt coh hEraseRes hEraseCoh hPatternTy (.symSliceAsArray hget heqTy heq_car) σ
-      (.slice elemTy') rfl b v_llbc b.H hres hgb (hSyms σ (.slice elemTy') .sym) rfl)
+    iapply (ovr_evalSymVal_sym_aux opaqueAdts env ctx bridge adtCoh sglobSig Ω Γ
+      vals γt hEraseRes hEraseCoh hPatternTy (.symSliceAsArray hget heqTy heq_car) σ
+      (.slice elemTy') rfl (hSyms σ (.slice elemTy') .sym) b v_llbc b.H hres hgb rfl)
     iexact Hown
   · -- `symBSliceAsArray`
     intro _ _ _ _ _ _ _ _ hpl; simp [SymVal.isPlain] at hpl
@@ -1973,13 +478,10 @@ private theorem ovr_ownValLoanFrac_evalSymVal_rec {krate : Crate} {fd : FunDecl}
       | array vs =>
         refine (OwnValLoanFrac_array_iff env L Γ Γ_symB S γt F elemTy elemTy' es len vs).1.trans ?_
         iintro ⟨%hlens, Hlist⟩
-        have hes_len : es.length = len := hlens.1
         icases (ih (fun e he => ⟨hpl ⟨e, he⟩, hnbd_mem e he⟩)
             (fun e he σ₀ τ₀ hs => hSyms σ₀ τ₀ (.array he hs)) F 0 vs H_el h_el) $$ Hlist with
           ⟨%xs_hi, %⟨hl1, hfa⟩, Hbig⟩
-        have hlen_xs : xs_hi.length = len := by
-          have hl2 := hfa.length_eq
-          omega
+        have hlen_xs : xs_hi.length = len := by have hl2 := hfa.length_eq; omega
         iexists ⟨xs_hi, hlen_xs⟩
         isplitr
         · ipureintro
@@ -2017,7 +519,7 @@ private theorem ovr_ownValLoanFrac_evalSymVal_rec {krate : Crate} {fd : FunDecl}
             (cast (ctx.carrier_slice elemTy').symm elems') xs_hi).mpr (by simpa using hfa)
         · dsimp only [sliceHiTyRel, sliceHiTyRelWithSem, sliceOwnRel]; iexact Hbig
       | _ => unfold OwnValLoanFrac; rw [ownValLoanFracCore.eq_def]; iintro %hf; cases hf
-  · -- `arrayAsSlice` (impossible in `OwnValLoanFrac`: `.array` never matches `.slice`)
+  · -- `arrayAsSlice`
     intro _ _ _ _ _ _ _ _ _ _ F v_llbc _ _
     cases v_llbc <;> (unfold OwnValLoanFrac; rw [ownValLoanFracCore.eq_def]; iintro %hf; cases hf)
   · -- `sliceAsArray`
@@ -2044,9 +546,7 @@ private theorem ovr_ownValLoanFrac_evalSymVal_rec {krate : Crate} {fd : FunDecl}
         icases (ih (fun e he => ⟨hpl ⟨e, he⟩, hnbd_mem e he⟩)
             (fun e he σ₀ τ₀ hs => hSyms σ₀ τ₀ (.slice he hs)) F 0 vs H_el h_el) $$ Hlist with
           ⟨%xs_hi, %⟨hl1, hfa⟩, Hbig⟩
-        have hlen_xs : xs_hi.length = len := by
-          have hl2 := hfa.length_eq
-          omega
+        have hlen_xs : xs_hi.length = len := by have hl2 := hfa.length_eq; omega
         iexists ⟨xs_hi, hlen_xs⟩
         isplitr
         · ipureintro
@@ -2105,9 +605,9 @@ private theorem ovr_ownValLoanFrac_evalSymVal_rec {krate : Crate} {fd : FunDecl}
           (.pattern base pat) v_llbc hres).1.trans ?_
         iintro ⟨%a_hi, %hbinds, Hown⟩
         obtain ⟨b, hgb, rfl, rfl⟩ := hbinds
-        iapply (ovr_evalSymVal_sym_aux opaqueAdts env ctx bridge adtCoh sglob sglobSig Ω Γ Γ_symB S L
-          env_exec γt coh hEraseRes hEraseCoh hPatternTy (.pattern hbase heq_pat) σ τ_b rfl b v_llbc
-          b.H hres hgb (hSyms σ τ_b .sym) rfl)
+        iapply (ovr_evalSymVal_sym_aux opaqueAdts env ctx bridge adtCoh sglobSig Ω Γ
+          vals γt hEraseRes hEraseCoh hPatternTy (.pattern hbase heq_pat) σ τ_b rfl
+          (hSyms σ τ_b .sym) b v_llbc b.H hres hgb rfl)
         iexact Hown
       · have hnot : ∀ t ℓ σ snap, v ≠ .bot t ∧ v ≠ .loanMut ℓ t ∧ v ≠ .ignored t ∧
             v ≠ .sym σ t ∧ v ≠ .symB σ t ∧ v ≠ .loanShr ℓ snap := by
@@ -2133,7 +633,7 @@ private theorem ovr_ownValLoanFrac_evalSymVal_rec {krate : Crate} {fd : FunDecl}
       have h0 : boxDerefPtrPlacesInVal (SymVal.tuple vs) = [] := hnbd
       rw [boxDerefPtrPlacesInVal, List.flatMap_eq_nil_iff] at h0
       exact h0 ⟨v, hv⟩ (List.mem_attach _ _)
-    obtain ⟨fs, tupSem, br, hstruct, rfl, hres_fs⟩ := hStructResolves id rs ts cs trs fieldTys H hfields hres
+    obtain ⟨fs, tupSem, br, hstruct, iso, hres_fs⟩ := hStructResolves id rs ts cs trs fieldTys H hfields hres
     cases v_llbc with
     | tuple v_llbc_s =>
       refine (OwnValLoanFrac_struct_iff env L Γ Γ_symB S γt F vs id rs ts cs trs v_llbc_s hstruct).1.trans ?_
@@ -2141,12 +641,13 @@ private theorem ovr_ownValLoanFrac_evalSymVal_rec {krate : Crate} {fd : FunDecl}
       icases (ih (fun v hv => ⟨hpl ⟨v, hv⟩, hnbd_mem v hv⟩)
           (fun v hv σ₀ τ₀ hs => hSyms σ₀ τ₀ (.tuple hv hs)) F 0 v_llbc_s fs hres_fs) $$ Hlist with
         ⟨%b_hi, %hrel_fs, Hown_fs⟩
-      iexists b_hi
+      iexists (iso.invFun b_hi)
       isplitr
       · ipureintro
-        exact adtCoh.struct_pack_rel id rs ts cs trs fieldTys fs tupSem br hfields hstruct
+        exact adtCoh.struct_pack_rel id rs ts cs trs fieldTys H fs tupSem br iso hfields hstruct
           hres_fs hres tup a_adt hpack b_hi hrel_fs
-      · dsimp only [tupleHiTyRelWithSem]; iexact Hown_fs
+      · iapply (iso.ownRel_inv_iff γt b_hi (.tuple v_llbc_s)).mpr
+        dsimp only [tupleHiTyRelWithSem]; iexact Hown_fs
     | _ => unfold OwnValLoanFrac; rw [ownValLoanFracCore.eq_def]; iintro %hf; cases hf
   · -- `enumAdt`
     intro id rs ts cs trs vid disc vs vd fieldTys tup a_adt hfields htup hpack ih hpl hnbd hSyms F v_llbc H hres
@@ -2155,7 +656,7 @@ private theorem ovr_ownValLoanFrac_evalSymVal_rec {krate : Crate} {fd : FunDecl}
       have h0 : boxDerefPtrPlacesInVal (SymVal.variant id vid disc vs) = [] := hnbd
       rw [boxDerefPtrPlacesInVal, List.flatMap_eq_nil_iff] at h0
       exact h0 ⟨v, hv⟩ (List.mem_attach _ _)
-    obtain ⟨vars, hne_vars, enumSem, br, vidFin, hdisc, henum, rfl, hres_fs⟩ :=
+    obtain ⟨vars, hne_vars, enumSem, br, vidFin, hdisc, henum, iso, hres_fs⟩ :=
       hEnumResolves id vid disc rs ts cs trs vd fieldTys H hfields hres
     cases v_llbc with
     | variant d' v_llbc_s =>
@@ -2166,12 +667,13 @@ private theorem ovr_ownValLoanFrac_evalSymVal_rec {krate : Crate} {fd : FunDecl}
         icases (ih (fun v hv => ⟨hpl ⟨v, hv⟩, hnbd_mem v hv⟩)
             (fun v hv σ₀ τ₀ hs => hSyms σ₀ τ₀ (.variant hv hs)) F 0 v_llbc_s (vars[vidFin]).fields hres_fs) $$ Hlist with
           ⟨%b_hi, %hrel_fs, Hown_fs⟩
-        iexists ⟨vidFin, b_hi⟩
+        iexists (iso.invFun ⟨vidFin, b_hi⟩)
         isplitr
         · ipureintro
-          exact adtCoh.variant_pack_rel id vid disc rs ts cs trs fieldTys vars hne_vars enumSem br vidFin hdisc
+          exact adtCoh.variant_pack_rel id vid disc rs ts cs trs fieldTys H vars hne_vars enumSem br iso vidFin hdisc
             henum hres_fs hres tup a_adt hpack b_hi hrel_fs
-        · dsimp only [enumHiTyRelWithSem, enumOwnRel]
+        · iapply (iso.ownRel_inv_iff γt ⟨vidFin, b_hi⟩ (.variant disc v_llbc_s)).mpr
+          dsimp only [enumHiTyRelWithSem, enumOwnRel]
           rw [show (vars[vidFin].disc == disc) = true from beq_iff_eq.mpr hdisc]
           simp only [↓reduceIte]; iexact Hown_fs
       · unfold OwnValLoanFrac; rw [ownValLoanFracCore.eq_def]; simp [beq_false_of_ne hd]; iintro %hf; cases hf
@@ -2280,8 +782,9 @@ theorem OwnValLoanFrac_evalSymVal_to_hiOwnRel {krate : Crate} {fd : FunDecl}
     (sglob : StaticGlobalEnv T GF Eff pc) (sglobSig : StaticGlobalSig Eff krate fd ctx)
     (Ω : SymState) (Γ : SymValTypedEnv T GF Eff pc) (Γ_symB : SymBValEnv)
     (S : ShrLoanPin T GF Eff pc) (L : LLBC.Loan → LLBC.Loan)
-    (env_exec : SymExecEnv ctx) (γt : LLBCThreadId)
-    (coh : SymEnvCoherence opaqueAdts env ctx bridge sglob sglobSig Ω Γ Γ_symB S L env_exec)
+    (env_exec : SymExecEnv ctx) {vals_symB : SymValEnv ctx} (γt : LLBCThreadId)
+    {extShrLoans : Std.ExtTreeMap LLBC.Loan SymTy compare}
+    (coh : SymEnvCoherence opaqueAdts env ctx bridge sglob sglobSig Ω Γ Γ_symB S L env_exec vals_symB extShrLoans)
     (hEraseRes : ∀ {τ₁ τ₂ : SymTy}, τ₁.eqUpToErasedRegions τ₂ = true → env.resolve? τ₁ = env.resolve? τ₂)
     (hEraseCoh : ∀ {τ₁ τ₂ : SymTy} (_heq : τ₁.eqUpToErasedRegions τ₂ = true)
       (hcar : ctx.carrier τ₁ = ctx.carrier τ₂) (H : HiTyRel T GF Eff pc)
@@ -2301,7 +804,8 @@ theorem OwnValLoanFrac_evalSymVal_to_hiOwnRel {krate : Crate} {fd : FunDecl}
       ∃ (fs : FieldHiList T GF Eff pc) (tupSem : SemTyInterp T GF pc)
         (br : TupleSemBridge pc fs tupSem),
         structFieldSymTys? env.krate id rs ts cs trs = some fieldTys ∧
-        H = tupleHiTyRelWithSem fs tupSem br ∧ FieldHiListResolved env fieldTys fs)
+        ∃ (_iso : HiTyRelIso H (tupleHiTyRelWithSem fs tupSem br)),
+          FieldHiListResolved env fieldTys fs)
     (hEnumResolves : ∀ id vid disc rs ts cs trs vd fieldTys H,
       enumAdtVariantFields? krate opaqueAdts id rs ts cs trs vid (some disc) ctx.aliasFuel = some (vd, fieldTys) →
       env.resolve? (.adt id rs ts cs trs) = some H →
@@ -2309,7 +813,8 @@ theorem OwnValLoanFrac_evalSymVal_to_hiOwnRel {krate : Crate} {fd : FunDecl}
         (enumSem : SemTyInterp T GF pc) (br : EnumSemBridge pc vars enumSem) (vidFin : Fin vars.length),
         (vars[vidFin]).disc = disc ∧
         enumVariantFieldSymTys? env.krate id vid disc rs ts cs trs = some fieldTys ∧
-        H = enumHiTyRelWithSem vars hne enumSem br ∧ FieldHiListResolved env fieldTys (vars[vidFin]).fields)
+        ∃ (_iso : HiTyRelIso H (enumHiTyRelWithSem vars hne enumSem br)),
+          FieldHiListResolved env fieldTys (vars[vidFin]).fields)
     {v : SymVal} {τ : SymTy} {a_l1 : ctx.carrier τ}
     (heval : EvalSymVal krate opaqueAdts ctx sglobSig Ω env_exec.vals v τ a_l1)
     (hpl : v.isPlain = true) (hnbd : boxDerefPtrPlacesInVal v = [])
@@ -2318,9 +823,2192 @@ theorem OwnValLoanFrac_evalSymVal_to_hiOwnRel {krate : Crate} {fd : FunDecl}
     (hres : env.resolve? τ = some H) :
     OwnValLoanFrac env L Γ Γ_symB S γt F v τ v_llbc ⊢@{IProp GF}
       ∃ a_hi : H.HiTy, ⌜bridge.rel τ H hres a_l1 a_hi⌝ ∗ H.ownRel γt a_hi v_llbc :=
-  (ovr_ownValLoanFrac_evalSymVal_rec opaqueAdts env ctx bridge adtCoh sglob sglobSig Ω Γ Γ_symB S L
+  ovr_ownValLoanFrac_evalSymVal_rec opaqueAdts env ctx bridge adtCoh sglobSig Ω Γ Γ_symB S L
+    env_exec.vals γt hEraseRes hEraseCoh hPatternTy hTupResolves hStructResolves hEnumResolves
+    heval hpl hnbd (fun σ₀ τ₀ h => coh.symCoherent σ₀ τ₀ (hSyms σ₀ τ₀ h)) F v_llbc H hres
+
+private theorem ovr_map_attach_substRegion {α β : Type _} (xs : List α) (f : α → β) :
+    (xs.attach.map fun ⟨x, _⟩ => f x) = xs.map f := by
+  induction xs with | nil => rfl | cons x xs ih =>
+    simp only [List.attach_cons, List.map_cons, List.map_map, Function.comp_def]; exact congrArg (f x :: ·) ih
+
+private theorem ovr_map_attach_snd_substRegion {α β γ : Type _} (xs : List (α × β)) (f : β → γ) :
+    (xs.attach.map fun ⟨⟨a, b⟩, _⟩ => (a, f b)) = xs.map fun (a, b) => (a, f b) := by
+  induction xs with | nil => rfl | cons p xs ih =>
+    simp only [List.attach_cons, List.map_cons, List.map_map, Function.comp_def]; exact congrArg ((p.1, f p.2) :: ·) ih
+
+mutual
+  private theorem ovr_eraseTraitRegions_idem (tr : SymTraitRef) :
+      (tr.substRegion (fun _ => .erased)).substRegion (fun _ => .erased) = tr.substRegion (fun _ => .erased) := by
+    cases tr with
+    | clause _ | selfId => simp [SymTraitRef.substRegion]
+    | parentClause b _ | itemClause b _ _ => simp [SymTraitRef.substRegion, ovr_eraseTraitRegions_idem b]
+    | traitImpl id rs ts cs trs =>
+      simp only [SymTraitRef.substRegion, ovr_map_attach_substRegion, List.map_map, Function.comp_def]
+      exact congr (congrArg (fun x => SymTraitRef.traitImpl id (rs.map fun _ => .erased) x cs)
+          (List.map_congr_left fun t ht => have := @SymTraitRef.mem_traitImpl_types_sizeOf_lt id rs ts cs trs t ht; ovr_eraseAllRegions_idem t))
+        (List.map_congr_left fun r hr => have := @SymTraitRef.mem_traitImpl_traitRefs_sizeOf_lt id rs ts cs trs r hr; ovr_eraseTraitRegions_idem r)
+    | builtinOrAuto tid assocTys =>
+      simp only [SymTraitRef.substRegion, ovr_map_attach_snd_substRegion, List.map_map, Function.comp_def]; congr 1
+      refine List.map_congr_left fun ⟨a, t⟩ ht => ?_
+      have h1 := SymTraitRef.mem_builtinOrAuto_assocTys_sizeOf_lt (tid := tid) ht
+      have : sizeOf t < 1 + tid + sizeOf assocTys := by simp only [SymTraitRef.builtinOrAuto.sizeOf_spec] at h1; exact h1
+      exact Prod.ext rfl (ovr_eraseAllRegions_idem t)
+  termination_by sizeOf tr
+
+  private theorem ovr_eraseAllRegions_idem (t : SymTy) :
+      t.eraseAllRegions.eraseAllRegions = t.eraseAllRegions := by
+    cases t with
+    | scalar _ | fnDef _ _ | typeVar _ | never => simp [SymTy.eraseAllRegions, SymTy.substRegion]
+    | tuple elems =>
+      simp only [SymTy.eraseAllRegions, SymTy.substRegion, ovr_map_attach_substRegion, List.map_map, Function.comp_def]
+      congr 1; exact List.map_congr_left fun e he => have := SymTy.mem_tuple_sizeOf_lt he; ovr_eraseAllRegions_idem e
+    | array e _ | slice e | box e | ref _ e _ | rawPtr e _ | pattern e _ =>
+      have ih := ovr_eraseAllRegions_idem e; simp only [SymTy.eraseAllRegions] at ih
+      simp [SymTy.eraseAllRegions, SymTy.substRegion, ih]
+    | fnPtr inputs output =>
+      simp only [SymTy.eraseAllRegions, SymTy.substRegion, ovr_map_attach_substRegion, List.map_map, Function.comp_def]
+      exact congr (congrArg SymTy.fnPtr (List.map_congr_left fun e he =>
+        have := @SymTy.mem_fnPtr_inputs_sizeOf_lt inputs output e he; ovr_eraseAllRegions_idem e)) (ovr_eraseAllRegions_idem output)
+    | adt id rs ts cs trs =>
+      simp only [SymTy.eraseAllRegions, SymTy.substRegion, ovr_map_attach_substRegion, List.map_map, Function.comp_def]; congr 1
+      · exact List.map_congr_left fun e he => have := @SymTy.mem_adt_types_sizeOf_lt id rs ts cs trs e he; ovr_eraseAllRegions_idem e
+      · exact List.map_congr_left fun r hr => have := @SymTy.mem_adt_traitRefs_sizeOf_lt id rs ts cs trs r hr; ovr_eraseTraitRegions_idem r
+    | traitType tr _ => simp [SymTy.eraseAllRegions, SymTy.substRegion, ovr_eraseTraitRegions_idem tr]
+  termination_by sizeOf t
+end
+
+mutual
+  private theorem ovr_eraseTraitRegions_substGenerics (rs : List RegionVar) (ts : List SymTy) (trs : List SymTraitRef) (tr : SymTraitRef) :
+      (tr.substGenerics (rs.map fun _ => .erased) (ts.map SymTy.eraseAllRegions) (trs.map (SymTraitRef.substRegion fun _ => .erased))).substRegion (fun _ => .erased) =
+        (tr.substGenerics rs ts trs).substRegion (fun _ => .erased) := by
+    cases tr with
+    | clause cid =>
+      simp only [SymTraitRef.substGenerics, List.getElem?_map]
+      cases trs[cid]? <;> simp [SymTraitRef.substRegion, ovr_eraseTraitRegions_idem]
+    | selfId => simp [SymTraitRef.substGenerics, SymTraitRef.substRegion]
+    | parentClause b _ | itemClause b _ _ =>
+      simp [SymTraitRef.substGenerics, SymTraitRef.substRegion, ovr_eraseTraitRegions_substGenerics rs ts trs b]
+    | traitImpl id rs' ts' cs' trs' =>
+      simp only [SymTraitRef.substGenerics, SymTraitRef.substRegion, ovr_map_attach_substRegion, List.map_map, Function.comp_def]; congr 1
+      · exact List.map_congr_left fun t ht => have := @SymTraitRef.mem_traitImpl_types_sizeOf_lt id rs' ts' cs' trs' t ht; ovr_eraseAllRegions_substGenerics rs ts trs t
+      · exact List.map_congr_left fun r hr => have := @SymTraitRef.mem_traitImpl_traitRefs_sizeOf_lt id rs' ts' cs' trs' r hr; ovr_eraseTraitRegions_substGenerics rs ts trs r
+    | builtinOrAuto tid assocTys =>
+      simp only [SymTraitRef.substGenerics, SymTraitRef.substRegion, ovr_map_attach_snd_substRegion, List.map_map, Function.comp_def]; congr 1
+      exact List.map_congr_left fun ⟨a, t⟩ ht =>
+        have h1 := SymTraitRef.mem_builtinOrAuto_assocTys_sizeOf_lt (tid := tid) ht
+        have : sizeOf t < 1 + tid + sizeOf assocTys := by simp only [SymTraitRef.builtinOrAuto.sizeOf_spec] at h1; exact h1
+        Prod.ext rfl (ovr_eraseAllRegions_substGenerics rs ts trs t)
+  termination_by sizeOf tr
+
+  private theorem ovr_eraseAllRegions_substGenerics (rs : List RegionVar) (ts : List SymTy) (trs : List SymTraitRef) (t : SymTy) :
+      (t.substGenerics (rs.map fun _ => .erased) (ts.map SymTy.eraseAllRegions) (trs.map (SymTraitRef.substRegion fun _ => .erased))).eraseAllRegions =
+        (t.substGenerics rs ts trs).eraseAllRegions := by
+    cases t with
+    | scalar _ | fnDef _ _ | never => simp [SymTy.substGenerics, SymTy.eraseAllRegions, SymTy.substRegion]
+    | typeVar vid =>
+      simp only [SymTy.substGenerics, List.getElem?_map]
+      cases ts[vid]? with
+      | none => simp [SymTy.eraseAllRegions, SymTy.substRegion]
+      | some val =>
+        have ih := ovr_eraseAllRegions_idem val; simp only [SymTy.eraseAllRegions] at ih
+        simp [SymTy.eraseAllRegions, ih]
+    | tuple elems =>
+      simp only [SymTy.substGenerics, SymTy.eraseAllRegions, SymTy.substRegion, ovr_map_attach_substRegion, List.map_map, Function.comp_def]
+      congr 1; exact List.map_congr_left fun e he => have := SymTy.mem_tuple_sizeOf_lt he; ovr_eraseAllRegions_substGenerics rs ts trs e
+    | array e _ | slice e | box e | ref _ e _ | rawPtr e _ | pattern e _ =>
+      have ih := ovr_eraseAllRegions_substGenerics rs ts trs e
+      simp only [SymTy.eraseAllRegions] at ih ⊢
+      simp [SymTy.substGenerics, SymTy.substRegion, ih]
+    | fnPtr inputs output =>
+      simp only [SymTy.substGenerics, SymTy.eraseAllRegions, SymTy.substRegion, ovr_map_attach_substRegion, List.map_map, Function.comp_def]
+      exact congr (congrArg SymTy.fnPtr (List.map_congr_left fun e he =>
+        have := @SymTy.mem_fnPtr_inputs_sizeOf_lt inputs output e he; ovr_eraseAllRegions_substGenerics rs ts trs e)) (ovr_eraseAllRegions_substGenerics rs ts trs output)
+    | adt id rs' ts' cs' trs' =>
+      simp only [SymTy.substGenerics, SymTy.eraseAllRegions, SymTy.substRegion, ovr_map_attach_substRegion, List.map_map, Function.comp_def]; congr 1
+      · exact List.map_congr_left fun e he => have := @SymTy.mem_adt_types_sizeOf_lt id rs' ts' cs' trs' e he; ovr_eraseAllRegions_substGenerics rs ts trs e
+      · exact List.map_congr_left fun r hr => have := @SymTy.mem_adt_traitRefs_sizeOf_lt id rs' ts' cs' trs' r hr; ovr_eraseTraitRegions_substGenerics rs ts trs r
+    | traitType tr _ => simp [SymTy.substGenerics, SymTy.eraseAllRegions, SymTy.substRegion, ovr_eraseTraitRegions_substGenerics rs ts trs tr]
+  termination_by sizeOf t
+end
+
+private theorem ovr_eqUpToErasedRegions_structFieldSymTys? (krate : Crate)
+    {id : TypeDeclId} {rs₁ rs₂ : List RegionVar} {ts₁ ts₂ : List SymTy} {cs : List Int} {trs₁ trs₂ : List SymTraitRef}
+    (hrs : rs₁.map (fun _ => RegionVar.erased) = rs₂.map (fun _ => RegionVar.erased))
+    (hts : ts₁.map SymTy.eraseAllRegions = ts₂.map SymTy.eraseAllRegions)
+    (htrs : trs₁.map (SymTraitRef.substRegion fun _ => .erased) = trs₂.map (SymTraitRef.substRegion fun _ => .erased)) :
+    (structFieldSymTys? krate id rs₁ ts₁ cs trs₁).isSome = (structFieldSymTys? krate id rs₂ ts₂ cs trs₂).isSome ∧
+    ∀ fTys₁ fTys₂, structFieldSymTys? krate id rs₁ ts₁ cs trs₁ = some fTys₁ →
+      structFieldSymTys? krate id rs₂ ts₂ cs trs₂ = some fTys₂ →
+      List.Forall₂ (fun t₁ t₂ => t₁.eqUpToErasedRegions t₂ = true) fTys₁ fTys₂ := by
+  unfold structFieldSymTys?
+  cases (krate.typeDecls[id]?).join with
+  | none => simp
+  | some td =>
+    dsimp only
+    cases td.isUnsafeCell || td.isUnsafePinned with
+    | true => simp
+    | false =>
+      simp only [Bool.false_eq_true, ↓reduceIte]
+      cases td.kind with
+    | Struct fields =>
+      dsimp only
+      cases SymTy.ofLLBCTyList? krate 16 (fields.map fun f => substLLBCConstsSym cs f.ty) 0 with
+      | none => simp
+      | some rawTys =>
+        dsimp only
+        refine ⟨rfl, fun fTys₁ fTys₂ h1 h2 => ?_⟩
+        simp only [Option.some.injEq] at h1 h2; subst h1 h2
+        induction rawTys with | nil => exact .nil | cons r rs ih =>
+          refine .cons ?_ ih
+          rw [eqUpToErasedRegions_iff, EqUpToRegions]
+          rw [← ovr_eraseAllRegions_substGenerics rs₁ ts₁ trs₁ r,
+              ← ovr_eraseAllRegions_substGenerics rs₂ ts₂ trs₂ r, hrs, hts, htrs]
+    | _ => simp
+
+private theorem ovr_eqUpToErasedRegions_enumVariantFieldSymTys? (krate : Crate)
+    {id : TypeDeclId} {vid : VariantId} {disc : Int}
+    {rs₁ rs₂ : List RegionVar} {ts₁ ts₂ : List SymTy} {cs : List Int} {trs₁ trs₂ : List SymTraitRef}
+    (hrs : rs₁.map (fun _ => RegionVar.erased) = rs₂.map (fun _ => RegionVar.erased))
+    (hts : ts₁.map SymTy.eraseAllRegions = ts₂.map SymTy.eraseAllRegions)
+    (htrs : trs₁.map (SymTraitRef.substRegion fun _ => .erased) = trs₂.map (SymTraitRef.substRegion fun _ => .erased)) :
+    (enumVariantFieldSymTys? krate id vid disc rs₁ ts₁ cs trs₁).isSome =
+      (enumVariantFieldSymTys? krate id vid disc rs₂ ts₂ cs trs₂).isSome ∧
+    ∀ fTys₁ fTys₂, enumVariantFieldSymTys? krate id vid disc rs₁ ts₁ cs trs₁ = some fTys₁ →
+      enumVariantFieldSymTys? krate id vid disc rs₂ ts₂ cs trs₂ = some fTys₂ →
+      List.Forall₂ (fun t₁ t₂ => t₁.eqUpToErasedRegions t₂ = true) fTys₁ fTys₂ := by
+  unfold enumVariantFieldSymTys?
+  cases (krate.typeDecls[id]?).join with
+  | none => simp
+  | some td =>
+    dsimp only
+    cases td.isUnsafeCell || td.isUnsafePinned with
+    | true => simp
+    | false =>
+      simp only [Bool.false_eq_true, ↓reduceIte]
+      cases td.kind with
+    | Enum variants =>
+      dsimp only
+      cases variants[vid]? with
+      | none => simp
+      | some vd =>
+        dsimp only
+        split
+        · cases SymTy.ofLLBCTyList? krate 16 (vd.fields.map fun f => substLLBCConstsSym cs f.ty) 0 with
+          | none => simp
+          | some rawTys =>
+            dsimp only
+            refine ⟨rfl, fun fTys₁ fTys₂ h1 h2 => ?_⟩
+            simp only [Option.some.injEq] at h1 h2; subst h1 h2
+            induction rawTys with | nil => exact .nil | cons r rs ih =>
+              refine .cons ?_ ih
+              rw [eqUpToErasedRegions_iff, EqUpToRegions]
+              rw [← ovr_eraseAllRegions_substGenerics rs₁ ts₁ trs₁ r,
+                  ← ovr_eraseAllRegions_substGenerics rs₂ ts₂ trs₂ r, hrs, hts, htrs]
+        · simp
+    | _ => simp
+
+private theorem ovr_eqUpToErasedRegions_forall₂_list :
+    ∀ {τs₁ τs₂ : List SymTy}, τs₁.map SymTy.eraseAllRegions = τs₂.map SymTy.eraseAllRegions →
+      List.Forall₂ (fun t₁ t₂ => t₁.eqUpToErasedRegions t₂ = true) τs₁ τs₂
+  | [], [], _ => .nil
+  | _ :: _, [], h => by simp at h
+  | [], _ :: _, h => by simp at h
+  | t₁ :: ts₁, t₂ :: ts₂, h => by
+    simp only [List.map_cons, List.cons.injEq] at h
+    exact .cons (eqUpToErasedRegions_iff t₁ t₂ |>.mpr h.1) (ovr_eqUpToErasedRegions_forall₂_list h.2)
+
+private theorem ovr_eqUpToErasedRegions_pattern_left {base₁ : SymTy} {pat : TypePattern} {τ₂ : SymTy}
+    (heq : (SymTy.pattern base₁ pat).eqUpToErasedRegions τ₂ = true) :
+    ∃ base₂, τ₂ = .pattern base₂ pat ∧ base₁.eqUpToErasedRegions base₂ = true := by
+  rw [eqUpToErasedRegions_iff, EqUpToRegions] at heq
+  cases τ₂ with
+  | pattern b₂ p₂ =>
+    simp only [SymTy.eraseAllRegions, SymTy.substRegion, SymTy.pattern.injEq] at heq
+    exact ⟨b₂, congrArg (SymTy.pattern b₂) heq.2.symm, eqUpToErasedRegions_iff _ _ |>.mpr heq.1⟩
+  | _ => simp [SymTy.eraseAllRegions, SymTy.substRegion] at heq
+
+private theorem ovr_eqUpToErasedRegions_pattern_right {τ₁ base₂ : SymTy} {pat : TypePattern}
+    (heq : τ₁.eqUpToErasedRegions (.pattern base₂ pat) = true) :
+    ∃ base₁, τ₁ = .pattern base₁ pat ∧ base₁.eqUpToErasedRegions base₂ = true := by
+  rw [eqUpToErasedRegions_iff, EqUpToRegions] at heq
+  cases τ₁ with
+  | pattern b₁ p₁ =>
+    simp only [SymTy.eraseAllRegions, SymTy.substRegion, SymTy.pattern.injEq] at heq
+    exact ⟨b₁, congrArg (SymTy.pattern b₁) heq.2, eqUpToErasedRegions_iff _ _ |>.mpr heq.1⟩
+  | _ => simp [SymTy.eraseAllRegions, SymTy.substRegion] at heq
+
+@[elab_as_elim, induction_eliminator]
+private theorem ovr_symTy_pat_elim {motive : SymTy → Prop}
+    (scalar : ∀ s, motive (.scalar s))
+    (tuple : ∀ ts, motive (.tuple ts))
+    (array : ∀ t n, motive (.array t n))
+    (slice : ∀ t, motive (.slice t))
+    (adt : ∀ id rs ts cs trs, motive (.adt id rs ts cs trs))
+    (box : ∀ t, motive (.box t))
+    (ref : ∀ ρ t k, motive (.ref ρ t k))
+    (rawPtr : ∀ t k, motive (.rawPtr t k))
+    (fnDef : ∀ fp rs, motive (.fnDef fp rs))
+    (fnPtr : ∀ ins out, motive (.fnPtr ins out))
+    (typeVar : ∀ v, motive (.typeVar v))
+    (traitType : ∀ tr name, motive (.traitType tr name))
+    (never : motive .never)
+    (pattern : ∀ b pat, motive b → motive (.pattern b pat)) :
+    ∀ τ, motive τ
+  | .scalar s => scalar s
+  | .tuple ts => tuple ts
+  | .array t n => array t n
+  | .slice t => slice t
+  | .adt id rs ts cs trs => adt id rs ts cs trs
+  | .box t => box t
+  | .ref ρ t k => ref ρ t k
+  | .rawPtr t k => rawPtr t k
+  | .fnDef fp rs => fnDef fp rs
+  | .fnPtr ins out => fnPtr ins out
+  | .typeVar v => typeVar v
+  | .traitType tr name => traitType tr name
+  | .never => never
+  | .pattern b pat =>
+    pattern b pat (ovr_symTy_pat_elim scalar tuple array slice adt box ref rawPtr fnDef fnPtr typeVar traitType never pattern b)
+termination_by τ => sizeOf τ
+
+private theorem ovr_ownValLoanFrac_scalarFn_eqUpToErasedRegions (env : HiTypeEnv T GF Eff pc)
+    (L : LLBC.Loan → LLBC.Loan) (Γ : SymValTypedEnv T GF Eff pc) (Γ_symB : SymBValEnv)
+    (S : ShrLoanPin T GF Eff pc) (γt : LLBCThreadId) (F : BorShrFracMap)
+    (v : SymVal)
+    (hv : (∃ b, v = .bool b) ∨ (∃ it n, v = .int it n) ∨ (∃ c, v = .char c) ∨ (∃ fp, v = .fnDef fp)) :
+    ∀ (τ₁ τ₂ : SymTy) (v_llbc : LLBCVal),
+      τ₁.eqUpToErasedRegions τ₂ = true →
+      OwnValLoanFrac env L Γ Γ_symB S γt F v τ₁ v_llbc ⊢@{IProp GF}
+        OwnValLoanFrac env L Γ Γ_symB S γt F v τ₂ v_llbc := by
+  intro τ₁; induction τ₁ with
+  | pattern b₁ pat ih_p =>
+    intro τ₂ v_llbc heq
+    obtain ⟨b₂, rfl, hbeq⟩ := ovr_eqUpToErasedRegions_pattern_left heq
+    have hnot : ∀ t ℓ σ snap, v ≠ .bot t ∧ v ≠ .loanMut ℓ t ∧
+        v ≠ .ignored t ∧ v ≠ .sym σ t ∧ v ≠ .symB σ t ∧ v ≠ .loanShr ℓ snap := by
+      rcases hv with ⟨b, rfl⟩ | ⟨it, n, rfl⟩ | ⟨c, rfl⟩ | ⟨fp, rfl⟩ <;>
+        exact fun _ _ _ _ => ⟨fun h => (by cases h), fun h => (by cases h), fun h => (by cases h),
+          fun h => (by cases h), fun h => (by cases h), fun h => (by cases h)⟩
+    refine (OwnValLoanFrac_pattern_iff env L Γ Γ_symB S γt F v b₁ pat v_llbc hnot).1.trans ?_
+    refine .trans ?_ (OwnValLoanFrac_pattern_iff env L Γ Γ_symB S γt F v b₂ pat v_llbc hnot).2
+    exact ih_p b₂ v_llbc hbeq
+  | scalar s₁ =>
+    intro τ₂ v_llbc heq
+    cases τ₂ with
+    | pattern _ _ => obtain ⟨_, h, _⟩ := ovr_eqUpToErasedRegions_pattern_right heq; cases h
+    | scalar s₂ =>
+      rw [eqUpToErasedRegions_iff, EqUpToRegions] at heq
+      simp only [SymTy.eraseAllRegions, SymTy.substRegion, SymTy.scalar.injEq] at heq
+      subst heq; exact .rfl
+    | _ =>
+      rw [eqUpToErasedRegions_iff, EqUpToRegions] at heq
+      simp [SymTy.eraseAllRegions, SymTy.substRegion] at heq
+  | fnDef fp₁ rs₁ =>
+    intro τ₂ v_llbc heq
+    cases τ₂ with
+    | pattern _ _ => obtain ⟨_, h, _⟩ := ovr_eqUpToErasedRegions_pattern_right heq; cases h
+    | fnDef fp₂ rs₂ =>
+      rcases hv with ⟨b, rfl⟩ | ⟨it, n, rfl⟩ | ⟨c, rfl⟩ | ⟨fp, rfl⟩ <;>
+        (unfold OwnValLoanFrac; (conv => lhs; rw [ownValLoanFracCore.eq_def]); (conv => rhs; rw [ownValLoanFracCore.eq_def]); try exact .rfl)
+    | _ =>
+      rw [eqUpToErasedRegions_iff, EqUpToRegions] at heq
+      simp [SymTy.eraseAllRegions, SymTy.substRegion] at heq
+  | _ =>
+    intro τ₂ v_llbc heq
+    cases τ₂ with
+    | pattern _ _ => obtain ⟨_, h, _⟩ := ovr_eqUpToErasedRegions_pattern_right heq; cases h
+    | scalar _ | fnDef _ _ =>
+      rw [eqUpToErasedRegions_iff, EqUpToRegions] at heq
+      simp [SymTy.eraseAllRegions, SymTy.substRegion] at heq
+    | _ =>
+      rcases hv with ⟨b, rfl⟩ | ⟨it, n, rfl⟩ | ⟨c, rfl⟩ | ⟨fp, rfl⟩ <;>
+        (unfold OwnValLoanFrac; (conv => lhs; rw [ownValLoanFracCore.eq_def]); (conv => rhs; rw [ownValLoanFracCore.eq_def]); try exact .rfl)
+
+private theorem ovr_ownValLoanFrac_plain_eqUpToErasedRegions (env : HiTypeEnv T GF Eff pc)
+    (L : LLBC.Loan → LLBC.Loan) (Γ : SymValTypedEnv T GF Eff pc) (Γ_symB : SymBValEnv)
+    (S : ShrLoanPin T GF Eff pc) (γt : LLBCThreadId)
+    (hEraseRes : ∀ {τ₁ τ₂ : SymTy}, τ₁.eqUpToErasedRegions τ₂ = true → env.resolve? τ₁ = env.resolve? τ₂) :
+    ∀ (v : SymVal), v.isPlain = true → boxDerefPtrPlacesInVal v = [] →
+      ∀ (F : BorShrFracMap) (τ₁ τ₂ : SymTy) (v_llbc : LLBCVal),
+        τ₁.eqUpToErasedRegions τ₂ = true →
+        OwnValLoanFrac env L Γ Γ_symB S γt F v τ₁ v_llbc ⊢@{IProp GF}
+          OwnValLoanFrac env L Γ Γ_symB S γt F v τ₂ v_llbc := by
+  intro v; induction v using SymVal.ind with
+  | sym σ tb =>
+    intro _ _ F τ₁ τ₂ v_llbc heq
+    unfold OwnValLoanFrac; (conv => lhs; rw [ownValLoanFracCore.eq_def]); (conv => rhs; rw [ownValLoanFracCore.eq_def])
+    dsimp only; rw [hEraseRes heq]; try exact .rfl
+  | box inner ih =>
+    intro hpl hnbd F τ₁ τ₂ v_llbc heq
+    simp only [SymVal.isPlain] at hpl; simp only [boxDerefPtrPlacesInVal] at hnbd
+    induction τ₁ generalizing τ₂ with
+    | pattern b₁ pat ih_p =>
+      obtain ⟨b₂, rfl, hbeq⟩ := ovr_eqUpToErasedRegions_pattern_left heq
+      have hnot : ∀ t ℓ σ snap, SymVal.box inner ≠ .bot t ∧ SymVal.box inner ≠ .loanMut ℓ t ∧
+          SymVal.box inner ≠ .ignored t ∧ SymVal.box inner ≠ .sym σ t ∧
+          SymVal.box inner ≠ .symB σ t ∧ SymVal.box inner ≠ .loanShr ℓ snap := fun _ _ _ _ =>
+        ⟨fun h => (by cases h), fun h => (by cases h), fun h => (by cases h),
+         fun h => (by cases h), fun h => (by cases h), fun h => (by cases h)⟩
+      refine (OwnValLoanFrac_pattern_iff env L Γ Γ_symB S γt F (.box inner) b₁ pat v_llbc hnot).1.trans ?_
+      refine .trans ?_ (OwnValLoanFrac_pattern_iff env L Γ Γ_symB S γt F (.box inner) b₂ pat v_llbc hnot).2
+      exact ih_p b₂ hbeq
+    | box i₁ =>
+      cases τ₂ with
+      | pattern _ _ => obtain ⟨_, h, _⟩ := ovr_eqUpToErasedRegions_pattern_right heq; cases h
+      | box i₂ =>
+        rw [eqUpToErasedRegions_iff, EqUpToRegions] at heq
+        simp only [SymTy.eraseAllRegions, SymTy.substRegion, SymTy.box.injEq] at heq
+        cases v_llbc with
+        | box p_heap inner_v =>
+          refine (OwnValLoanFrac_box_iff env L Γ Γ_symB S γt F inner i₁ p_heap inner_v).1.trans ?_
+          refine .trans ?_ (OwnValLoanFrac_box_iff env L Γ Γ_symB S γt F inner i₂ p_heap inner_v).2
+          exact ih hpl hnbd F.atInner i₁ i₂ inner_v (eqUpToErasedRegions_iff _ _ |>.mpr heq)
+        | _ => unfold OwnValLoanFrac; (conv => lhs; rw [ownValLoanFracCore.eq_def]); (conv => rhs; rw [ownValLoanFracCore.eq_def]); try exact .rfl
+      | _ => rw [eqUpToErasedRegions_iff, EqUpToRegions] at heq; simp [SymTy.eraseAllRegions, SymTy.substRegion] at heq
+    | _ =>
+      unfold OwnValLoanFrac; (conv => lhs; rw [ownValLoanFracCore.eq_def]); iintro %hf; cases hf
+  | bool b =>
+    intro _ _ F τ₁ τ₂ v_llbc heq
+    exact ovr_ownValLoanFrac_scalarFn_eqUpToErasedRegions env L Γ Γ_symB S γt F (.bool b)
+      (Or.inl ⟨b, rfl⟩) τ₁ τ₂ v_llbc heq
+  | int it n =>
+    intro _ _ F τ₁ τ₂ v_llbc heq
+    exact ovr_ownValLoanFrac_scalarFn_eqUpToErasedRegions env L Γ Γ_symB S γt F (.int it n)
+      (Or.inr (Or.inl ⟨it, n, rfl⟩)) τ₁ τ₂ v_llbc heq
+  | char c =>
+    intro _ _ F τ₁ τ₂ v_llbc heq
+    exact ovr_ownValLoanFrac_scalarFn_eqUpToErasedRegions env L Γ Γ_symB S γt F (.char c)
+      (Or.inr (Or.inr (Or.inl ⟨c, rfl⟩))) τ₁ τ₂ v_llbc heq
+  | fnDef fp =>
+    intro _ _ F τ₁ τ₂ v_llbc heq
+    exact ovr_ownValLoanFrac_scalarFn_eqUpToErasedRegions env L Γ Γ_symB S γt F (.fnDef fp)
+      (Or.inr (Or.inr (Or.inr ⟨fp, rfl⟩))) τ₁ τ₂ v_llbc heq
+  | boxDerefPtr _ _ => intro _ hnbd; simp [boxDerefPtrPlacesInVal] at hnbd
+  | tuple fs ih =>
+    intro hpl hnbd F τ₁ τ₂ v_llbc heq
+    simp only [SymVal.isPlain, List.all_eq_true, List.mem_attach, true_implies] at hpl
+    have hnbd_mem : ∀ f ∈ fs, boxDerefPtrPlacesInVal f = [] := fun f hf => by
+      have h0 : boxDerefPtrPlacesInVal (SymVal.tuple fs) = [] := hnbd
+      rw [boxDerefPtrPlacesInVal, List.flatMap_eq_nil_iff] at h0; exact h0 ⟨f, hf⟩ (List.mem_attach _ _)
+    have hrec : ∀ g ∈ fs, ∀ (F' : BorShrFracMap) (t₁ t₂ : SymTy) (v' : LLBCVal),
+        t₁.eqUpToErasedRegions t₂ = true →
+        OwnValLoanFrac env L Γ Γ_symB S γt F' g t₁ v' ⊢@{IProp GF}
+          OwnValLoanFrac env L Γ Γ_symB S γt F' g t₂ v' :=
+      fun g hg => ih g hg (hpl ⟨g, hg⟩) (hnbd_mem g hg)
+    have hlist : ∀ (k : Nat) (ts₁ ts₂ : List SymTy) (vs : List LLBCVal),
+        List.Forall₂ (fun t₁ t₂ => t₁.eqUpToErasedRegions t₂ = true) ts₁ ts₂ →
+        OwnValLoanFracList env L Γ Γ_symB S γt F k fs ts₁ vs ⊢@{IProp GF}
+          OwnValLoanFracList env L Γ Γ_symB S γt F k fs ts₂ vs := by
+      clear ih hpl hnbd hnbd_mem heq τ₁ τ₂ v_llbc; intro k ts₁ ts₂ vs hfa
+      induction fs generalizing k ts₁ ts₂ vs with
+      | nil =>
+        cases hfa with
+        | nil => exact .rfl
+        | cons _ _ =>
+          unfold OwnValLoanFracList
+          conv => lhs; rw [ownValLoanFracListCore.eq_def]
+          conv => rhs; rw [ownValLoanFracListCore.eq_def]
+          try exact .rfl
+      | cons f gs ihg =>
+        cases hfa with
+        | nil => simp
+        | cons hhd htl =>
+          cases vs with
+          | nil =>
+            refine (OwnValLoanFracList_mismatch_len_false env L Γ Γ_symB S γt F k _ _ _ (by simp)).1.trans ?_
+            iintro %hf; cases hf
+          | cons v₀ vs₀ =>
+            refine (OwnValLoanFracList_cons_iff env L Γ Γ_symB S γt F k f gs _ _ v₀ vs₀).1.trans ?_
+            refine .trans ?_ (OwnValLoanFracList_cons_iff env L Γ Γ_symB S γt F k f gs _ _ v₀ vs₀).2
+            exact BI.sep_mono (hrec f (.head _) (F.atIdx k) _ _ v₀ hhd)
+              (ihg (fun g hg => hrec g (.tail _ hg)) (k + 1) _ _ vs₀ htl)
+    induction τ₁ generalizing τ₂ with
+    | pattern b₁ pat ih_p =>
+      obtain ⟨b₂, rfl, hbeq⟩ := ovr_eqUpToErasedRegions_pattern_left heq
+      have hnot : ∀ t ℓ σ snap, SymVal.tuple fs ≠ .bot t ∧ SymVal.tuple fs ≠ .loanMut ℓ t ∧
+          SymVal.tuple fs ≠ .ignored t ∧ SymVal.tuple fs ≠ .sym σ t ∧
+          SymVal.tuple fs ≠ .symB σ t ∧ SymVal.tuple fs ≠ .loanShr ℓ snap := fun _ _ _ _ =>
+        ⟨fun h => (by cases h), fun h => (by cases h), fun h => (by cases h),
+         fun h => (by cases h), fun h => (by cases h), fun h => (by cases h)⟩
+      refine (OwnValLoanFrac_pattern_iff env L Γ Γ_symB S γt F (.tuple fs) b₁ pat v_llbc hnot).1.trans ?_
+      refine .trans ?_ (OwnValLoanFrac_pattern_iff env L Γ Γ_symB S γt F (.tuple fs) b₂ pat v_llbc hnot).2
+      exact ih_p b₂ hbeq
+    | tuple ts₁ =>
+      cases τ₂ with
+      | pattern _ _ => obtain ⟨_, h, _⟩ := ovr_eqUpToErasedRegions_pattern_right heq; cases h
+      | tuple ts₂ =>
+        rw [eqUpToErasedRegions_iff, EqUpToRegions] at heq
+        simp only [SymTy.eraseAllRegions, SymTy.substRegion, ovr_map_attach_substRegion, SymTy.tuple.injEq] at heq
+        have hfa := ovr_eqUpToErasedRegions_forall₂_list heq
+        cases v_llbc with
+        | tuple vs =>
+          refine (OwnValLoanFrac_tuple_iff env L Γ Γ_symB S γt F fs ts₁ vs).1.trans ?_
+          iintro ⟨%hlen, Hl⟩
+          iapply (OwnValLoanFrac_tuple_iff env L Γ Γ_symB S γt F fs ts₂ vs).2
+          isplitr; · ipureintro; exact ⟨hlen.1.trans hfa.length_eq, hlen.2⟩
+          iapply hlist 0 ts₁ ts₂ vs hfa; iexact Hl
+        | _ => unfold OwnValLoanFrac; (conv => lhs; rw [ownValLoanFracCore.eq_def]); (conv => rhs; rw [ownValLoanFracCore.eq_def]); try exact .rfl
+      | _ => rw [eqUpToErasedRegions_iff, EqUpToRegions] at heq; simp [SymTy.eraseAllRegions, SymTy.substRegion] at heq
+    | adt id rs₁ ts₁ cs trs₁ =>
+      cases τ₂ with
+      | pattern _ _ => obtain ⟨_, h, _⟩ := ovr_eqUpToErasedRegions_pattern_right heq; cases h
+      | adt id₂ rs₂ ts₂ cs₂ trs₂ =>
+        rw [eqUpToErasedRegions_iff, EqUpToRegions] at heq
+        simp only [SymTy.eraseAllRegions, SymTy.substRegion, ovr_map_attach_substRegion, SymTy.adt.injEq] at heq
+        rcases heq with ⟨rfl, hrs, hts, rfl, htrs⟩
+        cases v_llbc with
+        | tuple vs =>
+          have hst := ovr_eqUpToErasedRegions_structFieldSymTys? env.krate (id := id) (cs := cs) hrs hts htrs
+          cases h1 : structFieldSymTys? env.krate id rs₁ ts₁ cs trs₁ <;>
+            cases h2 : structFieldSymTys? env.krate id rs₂ ts₂ cs trs₂
+          · unfold OwnValLoanFrac; (conv => lhs; rw [ownValLoanFracCore.eq_def]); (conv => rhs; rw [ownValLoanFracCore.eq_def]); simp [h1, h2]
+          · have hs := hst.1; rw [h1, h2] at hs; cases hs
+          · have hs := hst.1; rw [h1, h2] at hs; cases hs
+          · have hfa := hst.2 _ _ h1 h2
+            refine (OwnValLoanFrac_struct_iff env L Γ Γ_symB S γt F fs id rs₁ ts₁ cs trs₁ vs h1).1.trans ?_
+            iintro ⟨%hlen, Hl⟩
+            iapply (OwnValLoanFrac_struct_iff env L Γ Γ_symB S γt F fs id rs₂ ts₂ cs trs₂ vs h2).2
+            isplitr; · ipureintro; exact ⟨hlen.1.trans hfa.length_eq, hlen.2⟩
+            iapply hlist 0 _ _ vs hfa; iexact Hl
+        | _ => unfold OwnValLoanFrac; (conv => lhs; rw [ownValLoanFracCore.eq_def]); (conv => rhs; rw [ownValLoanFracCore.eq_def]); try exact .rfl
+      | _ => rw [eqUpToErasedRegions_iff, EqUpToRegions] at heq; simp [SymTy.eraseAllRegions, SymTy.substRegion] at heq
+    | _ =>
+      unfold OwnValLoanFrac; (conv => lhs; rw [ownValLoanFracCore.eq_def]); iintro %hf; cases hf
+  | variant tyId vid disc fs ih =>
+    intro hpl hnbd F τ₁ τ₂ v_llbc heq
+    simp only [SymVal.isPlain, List.all_eq_true, List.mem_attach, true_implies] at hpl
+    have hnbd_mem : ∀ f ∈ fs, boxDerefPtrPlacesInVal f = [] := fun f hf => by
+      have h0 : boxDerefPtrPlacesInVal (SymVal.variant tyId vid disc fs) = [] := hnbd
+      rw [boxDerefPtrPlacesInVal, List.flatMap_eq_nil_iff] at h0; exact h0 ⟨f, hf⟩ (List.mem_attach _ _)
+    have hrec : ∀ g ∈ fs, ∀ (F' : BorShrFracMap) (t₁ t₂ : SymTy) (v' : LLBCVal),
+        t₁.eqUpToErasedRegions t₂ = true →
+        OwnValLoanFrac env L Γ Γ_symB S γt F' g t₁ v' ⊢@{IProp GF}
+          OwnValLoanFrac env L Γ Γ_symB S γt F' g t₂ v' :=
+      fun g hg => ih g hg (hpl ⟨g, hg⟩) (hnbd_mem g hg)
+    have hlist : ∀ (k : Nat) (ts₁ ts₂ : List SymTy) (vs : List LLBCVal),
+        List.Forall₂ (fun t₁ t₂ => t₁.eqUpToErasedRegions t₂ = true) ts₁ ts₂ →
+        OwnValLoanFracList env L Γ Γ_symB S γt F k fs ts₁ vs ⊢@{IProp GF}
+          OwnValLoanFracList env L Γ Γ_symB S γt F k fs ts₂ vs := by
+      clear ih hpl hnbd hnbd_mem heq τ₁ τ₂ v_llbc; intro k ts₁ ts₂ vs hfa
+      induction fs generalizing k ts₁ ts₂ vs with
+      | nil =>
+        cases hfa with
+        | nil => exact .rfl
+        | cons _ _ =>
+          unfold OwnValLoanFracList
+          conv => lhs; rw [ownValLoanFracListCore.eq_def]
+          conv => rhs; rw [ownValLoanFracListCore.eq_def]
+          try exact .rfl
+      | cons f gs ihg =>
+        cases hfa with
+        | nil => simp
+        | cons hhd htl =>
+          cases vs with
+          | nil =>
+            refine (OwnValLoanFracList_mismatch_len_false env L Γ Γ_symB S γt F k _ _ _ (by simp)).1.trans ?_
+            iintro %hf; cases hf
+          | cons v₀ vs₀ =>
+            refine (OwnValLoanFracList_cons_iff env L Γ Γ_symB S γt F k f gs _ _ v₀ vs₀).1.trans ?_
+            refine .trans ?_ (OwnValLoanFracList_cons_iff env L Γ Γ_symB S γt F k f gs _ _ v₀ vs₀).2
+            exact BI.sep_mono (hrec f (.head _) (F.atIdx k) _ _ v₀ hhd)
+              (ihg (fun g hg => hrec g (.tail _ hg)) (k + 1) _ _ vs₀ htl)
+    induction τ₁ generalizing τ₂ with
+    | pattern b₁ pat ih_p =>
+      obtain ⟨b₂, rfl, hbeq⟩ := ovr_eqUpToErasedRegions_pattern_left heq
+      have hnot : ∀ t ℓ σ snap, SymVal.variant tyId vid disc fs ≠ .bot t ∧ SymVal.variant tyId vid disc fs ≠ .loanMut ℓ t ∧
+          SymVal.variant tyId vid disc fs ≠ .ignored t ∧ SymVal.variant tyId vid disc fs ≠ .sym σ t ∧
+          SymVal.variant tyId vid disc fs ≠ .symB σ t ∧ SymVal.variant tyId vid disc fs ≠ .loanShr ℓ snap := fun _ _ _ _ =>
+        ⟨fun h => (by cases h), fun h => (by cases h), fun h => (by cases h),
+         fun h => (by cases h), fun h => (by cases h), fun h => (by cases h)⟩
+      refine (OwnValLoanFrac_pattern_iff env L Γ Γ_symB S γt F (.variant tyId vid disc fs) b₁ pat v_llbc hnot).1.trans ?_
+      refine .trans ?_ (OwnValLoanFrac_pattern_iff env L Γ Γ_symB S γt F (.variant tyId vid disc fs) b₂ pat v_llbc hnot).2
+      exact ih_p b₂ hbeq
+    | adt id₂ rs₁ ts₁ cs trs₁ =>
+      cases τ₂ with
+      | pattern _ _ => obtain ⟨_, h, _⟩ := ovr_eqUpToErasedRegions_pattern_right heq; cases h
+      | adt id₂' rs₂ ts₂ cs₂ trs₂ =>
+        rw [eqUpToErasedRegions_iff, EqUpToRegions] at heq
+        simp only [SymTy.eraseAllRegions, SymTy.substRegion, ovr_map_attach_substRegion, SymTy.adt.injEq] at heq
+        rcases heq with ⟨rfl, hrs, hts, rfl, htrs⟩
+        cases v_llbc with
+        | variant d' vs =>
+          by_cases hcond : tyId = id₂ ∧ disc = d'
+          · rcases hcond with ⟨rfl, rfl⟩
+            have hen := ovr_eqUpToErasedRegions_enumVariantFieldSymTys? env.krate (id := tyId) (vid := vid) (disc := disc) (cs := cs) hrs hts htrs
+            cases h1 : enumVariantFieldSymTys? env.krate tyId vid disc rs₁ ts₁ cs trs₁ <;>
+              cases h2 : enumVariantFieldSymTys? env.krate tyId vid disc rs₂ ts₂ cs trs₂
+            · unfold OwnValLoanFrac; (conv => lhs; rw [ownValLoanFracCore.eq_def]); (conv => rhs; rw [ownValLoanFracCore.eq_def]); simp [h1, h2]
+            · have hs := hen.1; rw [h1, h2] at hs; cases hs
+            · have hs := hen.1; rw [h1, h2] at hs; cases hs
+            · have hfa := hen.2 _ _ h1 h2
+              refine (OwnValLoanFrac_variant_iff env L Γ Γ_symB S γt F tyId vid disc fs rs₁ ts₁ cs trs₁ vs h1).1.trans ?_
+              iintro ⟨%hlen, Hl⟩
+              iapply (OwnValLoanFrac_variant_iff env L Γ Γ_symB S γt F tyId vid disc fs rs₂ ts₂ cs trs₂ vs h2).2
+              isplitr; · ipureintro; exact ⟨hlen.1.trans hfa.length_eq, hlen.2⟩
+              iapply hlist 0 _ _ vs hfa; iexact Hl
+          · unfold OwnValLoanFrac; (conv => lhs; rw [ownValLoanFracCore.eq_def]); (conv => rhs; rw [ownValLoanFracCore.eq_def]); simp [hcond]
+        | _ => unfold OwnValLoanFrac; (conv => lhs; rw [ownValLoanFracCore.eq_def]); (conv => rhs; rw [ownValLoanFracCore.eq_def]); try exact .rfl
+      | _ => rw [eqUpToErasedRegions_iff, EqUpToRegions] at heq; simp [SymTy.eraseAllRegions, SymTy.substRegion] at heq
+    | _ =>
+      unfold OwnValLoanFrac; (conv => lhs; rw [ownValLoanFracCore.eq_def]); iintro %hf; cases hf
+  | array et es ih =>
+    intro hpl hnbd F τ₁ τ₂ v_llbc heq
+    simp only [SymVal.isPlain, List.all_eq_true, List.mem_attach, true_implies] at hpl
+    have hnbd_mem : ∀ e ∈ es, boxDerefPtrPlacesInVal e = [] := fun e he => by
+      have h0 : boxDerefPtrPlacesInVal (SymVal.array et es) = [] := hnbd
+      rw [boxDerefPtrPlacesInVal, List.flatMap_eq_nil_iff] at h0; exact h0 ⟨e, he⟩ (List.mem_attach _ _)
+    have hrec : ∀ g ∈ es, ∀ (F' : BorShrFracMap) (t₁ t₂ : SymTy) (v' : LLBCVal),
+        t₁.eqUpToErasedRegions t₂ = true →
+        OwnValLoanFrac env L Γ Γ_symB S γt F' g t₁ v' ⊢@{IProp GF}
+          OwnValLoanFrac env L Γ Γ_symB S γt F' g t₂ v' :=
+      fun g hg => ih g hg (hpl ⟨g, hg⟩) (hnbd_mem g hg)
+    have hlist : ∀ (k : Nat) (el₁ el₂ : SymTy) (vs : List LLBCVal), el₁.eqUpToErasedRegions el₂ = true →
+        OwnValLoanFracList env L Γ Γ_symB S γt F k es (List.replicate es.length el₁) vs ⊢@{IProp GF}
+          OwnValLoanFracList env L Γ Γ_symB S γt F k es (List.replicate es.length el₂) vs := by
+      clear ih hpl hnbd hnbd_mem heq τ₁ τ₂ v_llbc; intro k el₁ el₂ vs hce
+      induction es generalizing k vs with
+      | nil => cases vs <;> exact .rfl
+      | cons e es' ihg =>
+        cases vs with
+        | nil =>
+          refine (OwnValLoanFracList_mismatch_len_false env L Γ Γ_symB S γt F k _ _ _ (by simp)).1.trans ?_
+          iintro %hf; cases hf
+        | cons v₀ vs₀ =>
+          refine (OwnValLoanFracList_cons_iff env L Γ Γ_symB S γt F k e es' el₁ (List.replicate es'.length el₁) v₀ vs₀).1.trans ?_
+          refine .trans ?_ (OwnValLoanFracList_cons_iff env L Γ Γ_symB S γt F k e es' el₂ (List.replicate es'.length el₂) v₀ vs₀).2
+          exact BI.sep_mono (hrec e (.head _) (F.atIdx k) el₁ el₂ v₀ hce)
+            (ihg (fun g hg => hrec g (.tail _ hg)) (k + 1) vs₀)
+    induction τ₁ generalizing τ₂ with
+    | pattern b₁ pat ih_p =>
+      obtain ⟨b₂, rfl, hbeq⟩ := ovr_eqUpToErasedRegions_pattern_left heq
+      have hnot : ∀ t ℓ σ snap, SymVal.array et es ≠ .bot t ∧ SymVal.array et es ≠ .loanMut ℓ t ∧
+          SymVal.array et es ≠ .ignored t ∧ SymVal.array et es ≠ .sym σ t ∧
+          SymVal.array et es ≠ .symB σ t ∧ SymVal.array et es ≠ .loanShr ℓ snap := fun _ _ _ _ =>
+        ⟨fun h => (by cases h), fun h => (by cases h), fun h => (by cases h),
+         fun h => (by cases h), fun h => (by cases h), fun h => (by cases h)⟩
+      refine (OwnValLoanFrac_pattern_iff env L Γ Γ_symB S γt F (.array et es) b₁ pat v_llbc hnot).1.trans ?_
+      refine .trans ?_ (OwnValLoanFrac_pattern_iff env L Γ Γ_symB S γt F (.array et es) b₂ pat v_llbc hnot).2
+      exact ih_p b₂ hbeq
+    | array el₁ len =>
+      cases τ₂ with
+      | pattern _ _ => obtain ⟨_, h, _⟩ := ovr_eqUpToErasedRegions_pattern_right heq; cases h
+      | array el₂ len₂ =>
+        rw [eqUpToErasedRegions_iff, EqUpToRegions] at heq
+        simp only [SymTy.eraseAllRegions, SymTy.substRegion, SymTy.array.injEq] at heq
+        rcases heq with ⟨hel, rfl⟩
+        cases v_llbc with
+        | array vs =>
+          refine (OwnValLoanFrac_array_iff env L Γ Γ_symB S γt F et el₁ es len vs).1.trans ?_
+          iintro ⟨%hl, Hl⟩
+          iapply (OwnValLoanFrac_array_iff env L Γ Γ_symB S γt F et el₂ es len vs).2
+          isplitr; · ipureintro; exact hl
+          iapply hlist 0 el₁ el₂ vs (eqUpToErasedRegions_iff _ _ |>.mpr hel); iexact Hl
+        | _ => unfold OwnValLoanFrac; (conv => lhs; rw [ownValLoanFracCore.eq_def]); (conv => rhs; rw [ownValLoanFracCore.eq_def]); try exact .rfl
+      | _ => rw [eqUpToErasedRegions_iff, EqUpToRegions] at heq; simp [SymTy.eraseAllRegions, SymTy.substRegion] at heq
+    | _ =>
+      unfold OwnValLoanFrac; (conv => lhs; rw [ownValLoanFracCore.eq_def]); iintro %hf; cases hf
+  | slice et es ih =>
+    intro hpl hnbd F τ₁ τ₂ v_llbc heq
+    simp only [SymVal.isPlain, List.all_eq_true, List.mem_attach, true_implies] at hpl
+    have hnbd_mem : ∀ e ∈ es, boxDerefPtrPlacesInVal e = [] := fun e he => by
+      have h0 : boxDerefPtrPlacesInVal (SymVal.slice et es) = [] := hnbd
+      rw [boxDerefPtrPlacesInVal, List.flatMap_eq_nil_iff] at h0; exact h0 ⟨e, he⟩ (List.mem_attach _ _)
+    have hrec : ∀ g ∈ es, ∀ (F' : BorShrFracMap) (t₁ t₂ : SymTy) (v' : LLBCVal),
+        t₁.eqUpToErasedRegions t₂ = true →
+        OwnValLoanFrac env L Γ Γ_symB S γt F' g t₁ v' ⊢@{IProp GF}
+          OwnValLoanFrac env L Γ Γ_symB S γt F' g t₂ v' :=
+      fun g hg => ih g hg (hpl ⟨g, hg⟩) (hnbd_mem g hg)
+    have hlist : ∀ (k : Nat) (el₁ el₂ : SymTy) (vs : List LLBCVal), el₁.eqUpToErasedRegions el₂ = true →
+        OwnValLoanFracList env L Γ Γ_symB S γt F k es (List.replicate es.length el₁) vs ⊢@{IProp GF}
+          OwnValLoanFracList env L Γ Γ_symB S γt F k es (List.replicate es.length el₂) vs := by
+      clear ih hpl hnbd hnbd_mem heq τ₁ τ₂ v_llbc; intro k el₁ el₂ vs hce
+      induction es generalizing k vs with
+      | nil => cases vs <;> exact .rfl
+      | cons e es' ihg =>
+        cases vs with
+        | nil =>
+          refine (OwnValLoanFracList_mismatch_len_false env L Γ Γ_symB S γt F k _ _ _ (by simp)).1.trans ?_
+          iintro %hf; cases hf
+        | cons v₀ vs₀ =>
+          refine (OwnValLoanFracList_cons_iff env L Γ Γ_symB S γt F k e es' el₁ (List.replicate es'.length el₁) v₀ vs₀).1.trans ?_
+          refine .trans ?_ (OwnValLoanFracList_cons_iff env L Γ Γ_symB S γt F k e es' el₂ (List.replicate es'.length el₂) v₀ vs₀).2
+          exact BI.sep_mono (hrec e (.head _) (F.atIdx k) el₁ el₂ v₀ hce)
+            (ihg (fun g hg => hrec g (.tail _ hg)) (k + 1) vs₀)
+    induction τ₁ generalizing τ₂ with
+    | pattern b₁ pat ih_p =>
+      obtain ⟨b₂, rfl, hbeq⟩ := ovr_eqUpToErasedRegions_pattern_left heq
+      have hnot : ∀ t ℓ σ snap, SymVal.slice et es ≠ .bot t ∧ SymVal.slice et es ≠ .loanMut ℓ t ∧
+          SymVal.slice et es ≠ .ignored t ∧ SymVal.slice et es ≠ .sym σ t ∧
+          SymVal.slice et es ≠ .symB σ t ∧ SymVal.slice et es ≠ .loanShr ℓ snap := fun _ _ _ _ =>
+        ⟨fun h => (by cases h), fun h => (by cases h), fun h => (by cases h),
+         fun h => (by cases h), fun h => (by cases h), fun h => (by cases h)⟩
+      refine (OwnValLoanFrac_pattern_iff env L Γ Γ_symB S γt F (.slice et es) b₁ pat v_llbc hnot).1.trans ?_
+      refine .trans ?_ (OwnValLoanFrac_pattern_iff env L Γ Γ_symB S γt F (.slice et es) b₂ pat v_llbc hnot).2
+      exact ih_p b₂ hbeq
+    | slice el₁ =>
+      cases τ₂ with
+      | pattern _ _ => obtain ⟨_, h, _⟩ := ovr_eqUpToErasedRegions_pattern_right heq; cases h
+      | slice el₂ =>
+        rw [eqUpToErasedRegions_iff, EqUpToRegions] at heq
+        simp only [SymTy.eraseAllRegions, SymTy.substRegion, SymTy.slice.injEq] at heq
+        cases v_llbc with
+        | slice vs =>
+          refine (OwnValLoanFrac_slice_iff env L Γ Γ_symB S γt F et el₁ es vs).1.trans ?_
+          iintro ⟨%hl, Hl⟩
+          iapply (OwnValLoanFrac_slice_iff env L Γ Γ_symB S γt F et el₂ es vs).2
+          isplitr; · ipureintro; exact hl
+          iapply hlist 0 el₁ el₂ vs (eqUpToErasedRegions_iff _ _ |>.mpr heq); iexact Hl
+        | _ => unfold OwnValLoanFrac; (conv => lhs; rw [ownValLoanFracCore.eq_def]); (conv => rhs; rw [ownValLoanFracCore.eq_def]); try exact .rfl
+      | _ => rw [eqUpToErasedRegions_iff, EqUpToRegions] at heq; simp [SymTy.eraseAllRegions, SymTy.substRegion] at heq
+    | array el₁ len =>
+      cases τ₂ with
+      | pattern _ _ => obtain ⟨_, h, _⟩ := ovr_eqUpToErasedRegions_pattern_right heq; cases h
+      | array el₂ len₂ =>
+        rw [eqUpToErasedRegions_iff, EqUpToRegions] at heq
+        simp only [SymTy.eraseAllRegions, SymTy.substRegion, SymTy.array.injEq] at heq
+        rcases heq with ⟨hel, rfl⟩
+        cases v_llbc with
+        | array vs =>
+          refine (OwnValLoanFrac_slice_at_array_iff env L Γ Γ_symB S γt F et el₁ es len vs).1.trans ?_
+          iintro ⟨%hl, Hl⟩
+          iapply (OwnValLoanFrac_slice_at_array_iff env L Γ Γ_symB S γt F et el₂ es len vs).2
+          isplitr; · ipureintro; exact hl
+          iapply hlist 0 el₁ el₂ vs (eqUpToErasedRegions_iff _ _ |>.mpr hel); iexact Hl
+        | _ => unfold OwnValLoanFrac; (conv => lhs; rw [ownValLoanFracCore.eq_def]); (conv => rhs; rw [ownValLoanFracCore.eq_def]); try exact .rfl
+      | _ => rw [eqUpToErasedRegions_iff, EqUpToRegions] at heq; simp [SymTy.eraseAllRegions, SymTy.substRegion] at heq
+    | _ =>
+      unfold OwnValLoanFrac; (conv => lhs; rw [ownValLoanFracCore.eq_def]); iintro %hf; cases hf
+  | _ => intro hpl; simp [SymVal.isPlain] at hpl
+
+private theorem ovr_ovsStripPatternsCore_eqUpToErasedRegions' (t₁ t₂ : SymTy)
+    (heq : t₁.eqUpToErasedRegions t₂ = true) :
+    (ovsStripPatternsCore t₁).eqUpToErasedRegions (ovsStripPatternsCore t₂) = true := by
+  induction t₁ generalizing t₂ with
+  | pattern b₁ pat ih =>
+    obtain ⟨b₂, rfl, hbeq⟩ := ovr_eqUpToErasedRegions_pattern_left heq
+    simpa [ovsStripPatternsCore] using ih b₂ hbeq
+  | _ =>
+    cases t₂ with
+    | pattern _ _ => obtain ⟨_, h, _⟩ := ovr_eqUpToErasedRegions_pattern_right heq; cases h
+    | _ => simpa [ovsStripPatternsCore] using heq
+
+private theorem ovr_isUnsizedTarget_eqUpToErasedRegions (env : HiTypeEnv T GF Eff pc)
+    (hEraseSem : ∀ {τ₁ τ₂ : SymTy}, τ₁.eqUpToErasedRegions τ₂ = true → env.resolveSem? τ₁ = env.resolveSem? τ₂)
+    {τ₁ τ₂ : SymTy} (heq : τ₁.eqUpToErasedRegions τ₂ = true) :
+    isUnsizedTarget env τ₁ = isUnsizedTarget env τ₂ := by
+  unfold isUnsizedTarget
+  rw [hEraseSem heq]
+  cases env.resolveSem? τ₂ with
+  | some _ => rfl
+  | none =>
+    have hs := ovr_ovsStripPatternsCore_eqUpToErasedRegions' τ₁ τ₂ heq
+    rw [eqUpToErasedRegions_iff, EqUpToRegions] at hs
+    cases h1 : ovsStripPatternsCore τ₁ <;> cases h2 : ovsStripPatternsCore τ₂ <;> try rfl
+    all_goals (rw [h1, h2, SymTy.eraseAllRegions, SymTy.eraseAllRegions,
+      SymTy.substRegion.eq_def, SymTy.substRegion.eq_def] at hs; cases hs)
+
+private theorem ovr_dagEqUpToErasedRegions_congr_right {a b c : SymTy}
+    (hbc : b.eqUpToErasedRegions c = true) :
+    a.dagEqUpToErasedRegions b = a.dagEqUpToErasedRegions c := by
+  simp only [SymTy.dagEqUpToErasedRegions, SymTy.dagEraseAllRegions]
+  rw [eqUpToErasedRegions_iff, EqUpToRegions] at hbc
+  simpa [SymTy.eraseAllRegions] using congrArg (fun x => a.substRegion (fun _ => .erased) == x) hbc
+
+private theorem ovr_eqUpToErasedRegions_list_mem {v₀ : SymVal} {fs : List SymVal} (hv₀ : v₀ ∈ fs) :
+    sizeOf v₀ < sizeOf fs :=
+  list_mem_sizeOf_lt hv₀
+
+mutual
+  theorem ownValLoanFracCore_eqUpToErasedRegions (env : HiTypeEnv T GF Eff pc)
+      (L : LLBC.Loan → LLBC.Loan) (Γ : SymValTypedEnv T GF Eff pc) (Γ_symB : SymBValEnv)
+      (S : ShrLoanPin T GF Eff pc) (γt : LLBCThreadId)
+      (hEraseRes : ∀ {τ₁ τ₂ : SymTy}, τ₁.eqUpToErasedRegions τ₂ = true → env.resolve? τ₁ = env.resolve? τ₂)
+      (hEraseSem : ∀ {τ₁ τ₂ : SymTy}, τ₁.eqUpToErasedRegions τ₂ = true → env.resolveSem? τ₁ = env.resolveSem? τ₂) :
+      ∀ (allowSymB : Bool) (F : BorShrFracMap) (v : SymVal) (τ₁ τ₂ : SymTy) (v_llbc : LLBCVal),
+        τ₁.eqUpToErasedRegions τ₂ = true →
+        ownValLoanFracCore env L Γ Γ_symB S γt allowSymB F v τ₁ v_llbc ⊢@{IProp GF}
+          ownValLoanFracCore env L Γ Γ_symB S γt allowSymB F v τ₂ v_llbc
+    | _, _, .bot _, _, _, _, _ | _, _, .loanMut _ _, _, _, _, _ | _, _, .ignored _, _, _, _, _ => by
+      rw [ownValLoanFracCore.eq_def, ownValLoanFracCore.eq_def]
+    | _, _, .sym _ _, _, _, _, heq => by
+      rw [ownValLoanFracCore.eq_def, ownValLoanFracCore.eq_def]; dsimp only; rw [hEraseRes heq]
+    | false, _, .symB _ _, _, _, _, _ => by
+      (conv => lhs; rw [ownValLoanFracCore.eq_def]); (conv => rhs; rw [ownValLoanFracCore.eq_def]); try exact .rfl
+    | true, F, .symB σ _, τ₁, τ₂, v_llbc, heq => by
+      rw [ownValLoanFracCore.eq_def, ownValLoanFracCore.eq_def]; dsimp only
+      cases Γ_symB.get? σ with
+      | none => exact .rfl
+      | some e =>
+        exact BI.sep_mono
+          (ownValLoanFracCore_eqUpToErasedRegions env L Γ Γ_symB S γt hEraseRes hEraseSem
+            false e.fracMap e.valSym τ₁ τ₂ v_llbc heq) .rfl
+    | allowSymB, F, .loanShr ℓ snap, τ₁, τ₂, v_llbc, heq => by
+      rw [ownValLoanFracCore.eq_def, ownValLoanFracCore.eq_def]; dsimp only
+      cases S.get? (L ℓ) with
+      | none =>
+        iintro ⟨%u_s, H1, H2⟩; iexists u_s; isplitl [H1]; (· iexact H1)
+        iapply (ownValLoanFracCore_eqUpToErasedRegions env L Γ Γ_symB S γt hEraseRes hEraseSem
+          allowSymB F.atInner snap τ₁ τ₂ u_s heq) $$ H2
+      | some e =>
+        dsimp only; cases e.ownsSnap
+        · exact BI.sep_mono .rfl (ownValLoanFracCore_eqUpToErasedRegions env L Γ Γ_symB S γt hEraseRes hEraseSem
+            allowSymB F.atInner snap τ₁ τ₂ e.valLlbc heq)
+        · exact .rfl
+    | allowSymB, F, .bool b, τ₁, τ₂, v_llbc, heq => by
+      have h := ovr_ownValLoanFrac_plain_eqUpToErasedRegions env L Γ Γ_symB S γt hEraseRes (.bool b) (by simp [SymVal.isPlain]) (by simp [boxDerefPtrPlacesInVal]) F τ₁ τ₂ v_llbc heq
+      unfold OwnValLoanFrac at h
+      cases allowSymB
+      · rw [ownValLoanFracCore_allowSymB_irrel env L Γ Γ_symB S γt F (.bool b) τ₁ v_llbc (by simp [SymVal.hasNoSymB]) (fun _ => by simp [SymVal.containsBorrowMut]),
+            ownValLoanFracCore_allowSymB_irrel env L Γ Γ_symB S γt F (.bool b) τ₂ v_llbc (by simp [SymVal.hasNoSymB]) (fun _ => by simp [SymVal.containsBorrowMut])]
+        exact h
+      · exact h
+    | allowSymB, F, .int it n, τ₁, τ₂, v_llbc, heq => by
+      have h := ovr_ownValLoanFrac_plain_eqUpToErasedRegions env L Γ Γ_symB S γt hEraseRes (.int it n) (by simp [SymVal.isPlain]) (by simp [boxDerefPtrPlacesInVal]) F τ₁ τ₂ v_llbc heq
+      unfold OwnValLoanFrac at h
+      cases allowSymB
+      · rw [ownValLoanFracCore_allowSymB_irrel env L Γ Γ_symB S γt F (.int it n) τ₁ v_llbc (by simp [SymVal.hasNoSymB]) (fun _ => by simp [SymVal.containsBorrowMut]),
+            ownValLoanFracCore_allowSymB_irrel env L Γ Γ_symB S γt F (.int it n) τ₂ v_llbc (by simp [SymVal.hasNoSymB]) (fun _ => by simp [SymVal.containsBorrowMut])]
+        exact h
+      · exact h
+    | allowSymB, F, .char c, τ₁, τ₂, v_llbc, heq => by
+      have h := ovr_ownValLoanFrac_plain_eqUpToErasedRegions env L Γ Γ_symB S γt hEraseRes (.char c) (by simp [SymVal.isPlain]) (by simp [boxDerefPtrPlacesInVal]) F τ₁ τ₂ v_llbc heq
+      unfold OwnValLoanFrac at h
+      cases allowSymB
+      · rw [ownValLoanFracCore_allowSymB_irrel env L Γ Γ_symB S γt F (.char c) τ₁ v_llbc (by simp [SymVal.hasNoSymB]) (fun _ => by simp [SymVal.containsBorrowMut]),
+            ownValLoanFracCore_allowSymB_irrel env L Γ Γ_symB S γt F (.char c) τ₂ v_llbc (by simp [SymVal.hasNoSymB]) (fun _ => by simp [SymVal.containsBorrowMut])]
+        exact h
+      · exact h
+    | allowSymB, F, .fnDef fp, τ₁, τ₂, v_llbc, heq => by
+      have h := ovr_ownValLoanFrac_plain_eqUpToErasedRegions env L Γ Γ_symB S γt hEraseRes (.fnDef fp) (by simp [SymVal.isPlain]) (by simp [boxDerefPtrPlacesInVal]) F τ₁ τ₂ v_llbc heq
+      unfold OwnValLoanFrac at h
+      cases allowSymB
+      · rw [ownValLoanFracCore_allowSymB_irrel env L Γ Γ_symB S γt F (.fnDef fp) τ₁ v_llbc (by simp [SymVal.hasNoSymB]) (fun _ => by simp [SymVal.containsBorrowMut]),
+            ownValLoanFracCore_allowSymB_irrel env L Γ Γ_symB S γt F (.fnDef fp) τ₂ v_llbc (by simp [SymVal.hasNoSymB]) (fun _ => by simp [SymVal.containsBorrowMut])]
+        exact h
+      · exact h
+    | allowSymB, F, .boxDerefPtr bp innerTy, τ₁, τ₂, v_llbc, heq => by
+      induction τ₁ generalizing τ₂ v_llbc with
+      | pattern b₁ _ ih =>
+        obtain ⟨b₂, rfl, hbeq⟩ := ovr_eqUpToErasedRegions_pattern_left heq
+        rw [ownValLoanFracCore.eq_def, ownValLoanFracCore.eq_def]; exact ih b₂ v_llbc hbeq
+      | rawPtr inner₁' _ =>
+        cases τ₂ with
+        | pattern _ _ => obtain ⟨_, h, _⟩ := ovr_eqUpToErasedRegions_pattern_right heq; cases h
+        | rawPtr inner₂' _ =>
+          rw [eqUpToErasedRegions_iff, EqUpToRegions] at heq
+          simp only [SymTy.eraseAllRegions, SymTy.substRegion, SymTy.rawPtr.injEq] at heq
+          have hce : inner₁'.eqUpToErasedRegions inner₂' = true := (eqUpToErasedRegions_iff _ _).mpr heq.1
+          rw [ownValLoanFracCore.eq_def, ownValLoanFracCore.eq_def]; dsimp only
+          rw [ovr_dagEqUpToErasedRegions_congr_right hce]
+        | _ => rw [eqUpToErasedRegions_iff, EqUpToRegions] at heq; simp [SymTy.eraseAllRegions, SymTy.substRegion] at heq
+      | _ => rw [ownValLoanFracCore.eq_def]; iintro %hf; cases hf
+    | allowSymB, F, .borrowShr ℓ tb, τ₁, τ₂, v_llbc, heq => by
+      induction τ₁ generalizing τ₂ v_llbc with
+      | pattern b₁ _ ih =>
+        obtain ⟨b₂, rfl, hbeq⟩ := ovr_eqUpToErasedRegions_pattern_left heq
+        rw [ownValLoanFracCore.eq_def, ownValLoanFracCore.eq_def]; exact ih b₂ v_llbc hbeq
+      | ref _ innerTy₁ k₁ =>
+        cases τ₂ with
+        | pattern _ _ => obtain ⟨_, h, _⟩ := ovr_eqUpToErasedRegions_pattern_right heq; cases h
+        | ref _ innerTy₂ _ =>
+          rw [eqUpToErasedRegions_iff, EqUpToRegions] at heq
+          simp only [SymTy.eraseAllRegions, SymTy.substRegion, SymTy.ref.injEq] at heq
+          rcases heq with ⟨_, hin_eq, rfl⟩
+          cases k₁ with
+          | Mut => rw [ownValLoanFracCore.eq_def]; iintro %hf; cases hf
+          | Shared =>
+            have hus := ovr_isUnsizedTarget_eqUpToErasedRegions env hEraseSem ((eqUpToErasedRegions_iff _ _).mpr hin_eq)
+            rw [ownValLoanFracCore.eq_def, ownValLoanFracCore.eq_def]; dsimp only; rw [hus]
+        | _ => rw [eqUpToErasedRegions_iff, EqUpToRegions] at heq; simp [SymTy.eraseAllRegions, SymTy.substRegion] at heq
+      | _ => rw [ownValLoanFracCore.eq_def]; iintro %hf; cases hf
+    | allowSymB, F, .borrowRes ℓ tb, τ₁, τ₂, v_llbc, heq => by
+      induction τ₁ generalizing τ₂ v_llbc with
+      | pattern b₁ _ ih =>
+        obtain ⟨b₂, rfl, hbeq⟩ := ovr_eqUpToErasedRegions_pattern_left heq
+        rw [ownValLoanFracCore.eq_def, ownValLoanFracCore.eq_def]; exact ih b₂ v_llbc hbeq
+      | ref _ innerTy₁ k₁ =>
+        cases τ₂ with
+        | pattern _ _ => obtain ⟨_, h, _⟩ := ovr_eqUpToErasedRegions_pattern_right heq; cases h
+        | ref _ innerTy₂ _ =>
+          rw [eqUpToErasedRegions_iff, EqUpToRegions] at heq
+          simp only [SymTy.eraseAllRegions, SymTy.substRegion, SymTy.ref.injEq] at heq
+          rcases heq with ⟨_, hin_eq, rfl⟩
+          cases k₁ with
+          | Shared => rw [ownValLoanFracCore.eq_def]; iintro %hf; cases hf
+          | Mut =>
+            have hus := ovr_isUnsizedTarget_eqUpToErasedRegions env hEraseSem ((eqUpToErasedRegions_iff _ _).mpr hin_eq)
+            rw [ownValLoanFracCore.eq_def, ownValLoanFracCore.eq_def]; dsimp only; rw [hus]
+        | _ => rw [eqUpToErasedRegions_iff, EqUpToRegions] at heq; simp [SymTy.eraseAllRegions, SymTy.substRegion] at heq
+      | _ => rw [ownValLoanFracCore.eq_def]; iintro %hf; cases hf
+    | allowSymB, F, .borrowFake tb, τ₁, τ₂, v_llbc, heq => by
+      induction τ₁ generalizing τ₂ v_llbc with
+      | pattern b₁ _ ih =>
+        obtain ⟨b₂, rfl, hbeq⟩ := ovr_eqUpToErasedRegions_pattern_left heq
+        rw [ownValLoanFracCore.eq_def, ownValLoanFracCore.eq_def]; exact ih b₂ v_llbc hbeq
+      | ref _ _ _ =>
+        cases τ₂ with
+        | pattern _ _ => obtain ⟨_, h, _⟩ := ovr_eqUpToErasedRegions_pattern_right heq; cases h
+        | ref _ _ _ => (conv => lhs; rw [ownValLoanFracCore.eq_def]); (conv => rhs; rw [ownValLoanFracCore.eq_def]); try exact .rfl
+        | _ => rw [eqUpToErasedRegions_iff, EqUpToRegions] at heq; simp [SymTy.eraseAllRegions, SymTy.substRegion] at heq
+      | _ => rw [ownValLoanFracCore.eq_def]; iintro %hf; cases hf
+    | allowSymB, F, .box inner, τ₁, τ₂, v_llbc, heq => by
+      induction τ₁ generalizing τ₂ v_llbc with
+      | pattern b₁ _ ih =>
+        obtain ⟨b₂, rfl, hbeq⟩ := ovr_eqUpToErasedRegions_pattern_left heq
+        rw [ownValLoanFracCore.eq_def, ownValLoanFracCore.eq_def]; exact ih b₂ v_llbc hbeq
+      | box i₁ =>
+        cases τ₂ with
+        | pattern _ _ => obtain ⟨_, h, _⟩ := ovr_eqUpToErasedRegions_pattern_right heq; cases h
+        | box i₂ =>
+          rw [eqUpToErasedRegions_iff, EqUpToRegions] at heq
+          simp only [SymTy.eraseAllRegions, SymTy.substRegion, SymTy.box.injEq] at heq
+          rw [ownValLoanFracCore.eq_def, ownValLoanFracCore.eq_def]; dsimp only
+          cases v_llbc with
+          | box _ inner_v =>
+            exact ownValLoanFracCore_eqUpToErasedRegions env L Γ Γ_symB S γt hEraseRes hEraseSem allowSymB F.atInner inner i₁ i₂ inner_v (eqUpToErasedRegions_iff _ _ |>.mpr heq)
+          | _ => exact .rfl
+        | _ => rw [eqUpToErasedRegions_iff, EqUpToRegions] at heq; simp [SymTy.eraseAllRegions, SymTy.substRegion] at heq
+      | _ => rw [ownValLoanFracCore.eq_def]; iintro %hf; cases hf
+    | allowSymB, F, .borrowMut ℓ inner, τ₁, τ₂, v_llbc, heq => by
+      induction τ₁ generalizing τ₂ v_llbc with
+      | pattern b₁ _ ih =>
+        obtain ⟨b₂, rfl, hbeq⟩ := ovr_eqUpToErasedRegions_pattern_left heq
+        rw [ownValLoanFracCore.eq_def, ownValLoanFracCore.eq_def]; exact ih b₂ v_llbc hbeq
+      | ref _ innerTy₁ k₁ =>
+        cases τ₂ with
+        | pattern _ _ => obtain ⟨_, h, _⟩ := ovr_eqUpToErasedRegions_pattern_right heq; cases h
+        | ref _ innerTy₂ _ =>
+          rw [eqUpToErasedRegions_iff, EqUpToRegions] at heq
+          simp only [SymTy.eraseAllRegions, SymTy.substRegion, SymTy.ref.injEq] at heq
+          rcases heq with ⟨_, hin_eq, rfl⟩
+          cases k₁ with
+          | Shared => rw [ownValLoanFracCore.eq_def]; iintro %hf; cases hf
+          | Mut =>
+            have hce : innerTy₁.eqUpToErasedRegions innerTy₂ = true := (eqUpToErasedRegions_iff _ _).mpr hin_eq
+            have hus := ovr_isUnsizedTarget_eqUpToErasedRegions env hEraseSem hce
+            have hsem_eq := hEraseSem hce
+            rw [ownValLoanFracCore.eq_def, ownValLoanFracCore.eq_def]; dsimp only
+            rw [hus, hsem_eq]; split
+            · cases env.resolveSem? innerTy₂ with
+              | none => exact .rfl
+              | some I =>
+                iintro ⟨%ℓ_w, %p', %v_in, H1, H2, H3, H4, Hrec⟩
+                iexists ℓ_w, p', v_in; iframe H1 H2 H3 H4
+                iapply (ownValLoanFracCore_eqUpToErasedRegions env L Γ Γ_symB S γt hEraseRes hEraseSem allowSymB F.atInner inner innerTy₁ innerTy₂ v_in hce) $$ Hrec
+            · cases v_llbc with
+              | borrowMut _ v_in =>
+                exact BI.sep_mono .rfl (ownValLoanFracCore_eqUpToErasedRegions env L Γ Γ_symB S γt hEraseRes hEraseSem allowSymB F.atInner inner innerTy₁ innerTy₂ v_in hce)
+              | borrowRes _ =>
+                cases allowSymB
+                · simp only [Bool.not_false, ↓reduceDIte]
+                  cases env.resolveSem? innerTy₂ with
+                  | none => exact .rfl
+                  | some I =>
+                    iintro ⟨%p', %v_in, H1, H2, H3, Hrec⟩
+                    iexists p', v_in; iframe H1 H2 H3
+                    iapply (ownValLoanFracCore_eqUpToErasedRegions env L Γ Γ_symB S γt hEraseRes hEraseSem false F.atInner inner innerTy₁ innerTy₂ v_in hce) $$ Hrec
+                · simp only [Bool.not_true, Bool.false_eq_true, ↓reduceDIte]; exact .rfl
+              | _ => exact .rfl
+        | _ => rw [eqUpToErasedRegions_iff, EqUpToRegions] at heq; simp [SymTy.eraseAllRegions, SymTy.substRegion] at heq
+      | _ => rw [ownValLoanFracCore.eq_def]; iintro %hf; cases hf
+    | allowSymB, F, .tuple fs, τ₁, τ₂, v_llbc, heq => by
+      induction τ₁ generalizing τ₂ v_llbc with
+      | pattern b₁ _ ih =>
+        obtain ⟨b₂, rfl, hbeq⟩ := ovr_eqUpToErasedRegions_pattern_left heq
+        rw [ownValLoanFracCore.eq_def, ownValLoanFracCore.eq_def]; exact ih b₂ v_llbc hbeq
+      | tuple ts₁ =>
+        cases τ₂ with
+        | pattern _ _ => obtain ⟨_, h, _⟩ := ovr_eqUpToErasedRegions_pattern_right heq; cases h
+        | tuple ts₂ =>
+          rw [eqUpToErasedRegions_iff, EqUpToRegions] at heq
+          simp only [SymTy.eraseAllRegions, SymTy.substRegion, ovr_map_attach_substRegion, SymTy.tuple.injEq] at heq
+          have hfa := ovr_eqUpToErasedRegions_forall₂_list heq
+          rw [ownValLoanFracCore.eq_def, ownValLoanFracCore.eq_def]; dsimp only
+          cases v_llbc with
+          | tuple vs =>
+            dsimp only; rw [hfa.length_eq]
+            cases (fs.length == ts₂.length && vs.length == fs.length)
+            · simp only [Bool.false_eq_true, ↓reduceIte]; exact .rfl
+            · simp only [↓reduceIte]; exact ownValLoanFracListCore_eqUpToErasedRegions env L Γ Γ_symB S γt hEraseRes hEraseSem allowSymB F 0 fs ts₁ ts₂ vs hfa
+          | _ => dsimp only; exact .rfl
+        | _ => rw [eqUpToErasedRegions_iff, EqUpToRegions] at heq; simp [SymTy.eraseAllRegions, SymTy.substRegion] at heq
+      | adt id rs₁ ts₁ cs trs₁ =>
+        cases τ₂ with
+        | pattern _ _ => obtain ⟨_, h, _⟩ := ovr_eqUpToErasedRegions_pattern_right heq; cases h
+        | adt id₂ rs₂ ts₂ cs₂ trs₂ =>
+          rw [eqUpToErasedRegions_iff, EqUpToRegions] at heq
+          simp only [SymTy.eraseAllRegions, SymTy.substRegion, ovr_map_attach_substRegion, SymTy.adt.injEq] at heq
+          rcases heq with ⟨rfl, hrs, hts, rfl, htrs⟩
+          rw [ownValLoanFracCore.eq_def, ownValLoanFracCore.eq_def]; dsimp only
+          cases v_llbc with
+          | tuple vs =>
+            dsimp only
+            have hst := ovr_eqUpToErasedRegions_structFieldSymTys? env.krate (id := id) (cs := cs) hrs hts htrs
+            cases h1 : structFieldSymTys? env.krate id rs₁ ts₁ cs trs₁ <;>
+              cases h2 : structFieldSymTys? env.krate id rs₂ ts₂ cs trs₂
+            · exact .rfl
+            · have hs := hst.1; rw [h1, h2] at hs; cases hs
+            · have hs := hst.1; rw [h1, h2] at hs; cases hs
+            · rename_i fTys₁ fTys₂
+              have hfa := hst.2 _ _ h1 h2
+              dsimp only; rw [hfa.length_eq]
+              cases (fs.length == fTys₂.length && vs.length == fs.length)
+              · simp only [Bool.false_eq_true, ↓reduceIte]; exact .rfl
+              · simp only [↓reduceIte]; exact ownValLoanFracListCore_eqUpToErasedRegions env L Γ Γ_symB S γt hEraseRes hEraseSem allowSymB F 0 fs _ _ vs hfa
+          | _ => dsimp only; exact .rfl
+        | _ => rw [eqUpToErasedRegions_iff, EqUpToRegions] at heq; simp [SymTy.eraseAllRegions, SymTy.substRegion] at heq
+      | _ => rw [ownValLoanFracCore.eq_def]; iintro %hf; cases hf
+    | allowSymB, F, .variant tyId vid disc fs, τ₁, τ₂, v_llbc, heq => by
+      induction τ₁ generalizing τ₂ v_llbc with
+      | pattern b₁ _ ih =>
+        obtain ⟨b₂, rfl, hbeq⟩ := ovr_eqUpToErasedRegions_pattern_left heq
+        rw [ownValLoanFracCore.eq_def, ownValLoanFracCore.eq_def]; exact ih b₂ v_llbc hbeq
+      | adt id₂ rs₁ ts₁ cs trs₁ =>
+        cases τ₂ with
+        | pattern _ _ => obtain ⟨_, h, _⟩ := ovr_eqUpToErasedRegions_pattern_right heq; cases h
+        | adt id₂' rs₂ ts₂ cs₂ trs₂ =>
+          rw [eqUpToErasedRegions_iff, EqUpToRegions] at heq
+          simp only [SymTy.eraseAllRegions, SymTy.substRegion, ovr_map_attach_substRegion, SymTy.adt.injEq] at heq
+          rcases heq with ⟨rfl, hrs, hts, rfl, htrs⟩
+          rw [ownValLoanFracCore.eq_def, ownValLoanFracCore.eq_def]; dsimp only
+          cases v_llbc with
+          | variant d' vs =>
+            dsimp only
+            by_cases hcond : (tyId == id₂ && disc == d') = true
+            · simp only [hcond, ↓reduceIte]
+              have htid : tyId = id₂ := by simpa [Bool.and_eq_true, beq_iff_eq] using And.left (Bool.and_eq_true _ _ |>.mp hcond)
+              subst htid
+              have hen := ovr_eqUpToErasedRegions_enumVariantFieldSymTys? env.krate (id := tyId) (vid := vid) (disc := disc) (cs := cs) hrs hts htrs
+              cases h1 : enumVariantFieldSymTys? env.krate tyId vid disc rs₁ ts₁ cs trs₁ <;>
+                cases h2 : enumVariantFieldSymTys? env.krate tyId vid disc rs₂ ts₂ cs trs₂
+              · exact .rfl
+              · have hs := hen.1; rw [h1, h2] at hs; cases hs
+              · have hs := hen.1; rw [h1, h2] at hs; cases hs
+              · rename_i vTys₁ vTys₂
+                have hfa := hen.2 _ _ h1 h2
+                dsimp only; rw [hfa.length_eq]
+                cases (fs.length == vTys₂.length && vs.length == fs.length)
+                · simp only [Bool.false_eq_true, ↓reduceIte]; exact .rfl
+                · simp only [↓reduceIte]; exact ownValLoanFracListCore_eqUpToErasedRegions env L Γ Γ_symB S γt hEraseRes hEraseSem allowSymB F 0 fs _ _ vs hfa
+            · simp only [Bool.eq_false_iff.mpr hcond, Bool.false_eq_true, ↓reduceIte]; exact .rfl
+          | _ => dsimp only; exact .rfl
+        | _ => rw [eqUpToErasedRegions_iff, EqUpToRegions] at heq; simp [SymTy.eraseAllRegions, SymTy.substRegion] at heq
+      | _ => rw [ownValLoanFracCore.eq_def]; iintro %hf; cases hf
+    | allowSymB, F, .array et es, τ₁, τ₂, v_llbc, heq => by
+      induction τ₁ generalizing τ₂ v_llbc with
+      | pattern b₁ _ ih =>
+        obtain ⟨b₂, rfl, hbeq⟩ := ovr_eqUpToErasedRegions_pattern_left heq
+        rw [ownValLoanFracCore.eq_def, ownValLoanFracCore.eq_def]; exact ih b₂ v_llbc hbeq
+      | array el₁ len =>
+        cases τ₂ with
+        | pattern _ _ => obtain ⟨_, h, _⟩ := ovr_eqUpToErasedRegions_pattern_right heq; cases h
+        | array el₂ len₂ =>
+          rw [eqUpToErasedRegions_iff, EqUpToRegions] at heq
+          simp only [SymTy.eraseAllRegions, SymTy.substRegion, SymTy.array.injEq] at heq
+          rcases heq with ⟨hel, rfl⟩
+          have hfa : List.Forall₂ (fun t₁ t₂ => t₁.eqUpToErasedRegions t₂ = true)
+              (List.replicate es.length el₁) (List.replicate es.length el₂) := by
+            have hce := (eqUpToErasedRegions_iff _ _).mpr hel
+            have hrep : ∀ n, List.Forall₂ (fun t₁ t₂ => t₁.eqUpToErasedRegions t₂ = true)
+                (List.replicate n el₁) (List.replicate n el₂) := fun n => by
+              induction n with | zero => exact .nil | succ _ ih => exact .cons hce ih
+            exact hrep es.length
+          rw [ownValLoanFracCore.eq_def, ownValLoanFracCore.eq_def]; dsimp only
+          cases v_llbc with
+          | array vs =>
+            dsimp only
+            cases (es.length == len && vs.length == es.length)
+            · simp only [Bool.false_eq_true, ↓reduceIte]; exact .rfl
+            · simp only [↓reduceIte]; exact ownValLoanFracListCore_eqUpToErasedRegions env L Γ Γ_symB S γt hEraseRes hEraseSem allowSymB F 0 es _ _ vs hfa
+          | _ => dsimp only; exact .rfl
+        | _ => rw [eqUpToErasedRegions_iff, EqUpToRegions] at heq; simp [SymTy.eraseAllRegions, SymTy.substRegion] at heq
+      | _ => rw [ownValLoanFracCore.eq_def]; iintro %hf; cases hf
+    | allowSymB, F, .slice et es, τ₁, τ₂, v_llbc, heq => by
+      induction τ₁ generalizing τ₂ v_llbc with
+      | pattern b₁ _ ih =>
+        obtain ⟨b₂, rfl, hbeq⟩ := ovr_eqUpToErasedRegions_pattern_left heq
+        rw [ownValLoanFracCore.eq_def, ownValLoanFracCore.eq_def]; exact ih b₂ v_llbc hbeq
+      | slice el₁ =>
+        cases τ₂ with
+        | pattern _ _ => obtain ⟨_, h, _⟩ := ovr_eqUpToErasedRegions_pattern_right heq; cases h
+        | slice el₂ =>
+          rw [eqUpToErasedRegions_iff, EqUpToRegions] at heq
+          simp only [SymTy.eraseAllRegions, SymTy.substRegion, SymTy.slice.injEq] at heq
+          have hfa : List.Forall₂ (fun t₁ t₂ => t₁.eqUpToErasedRegions t₂ = true)
+              (List.replicate es.length el₁) (List.replicate es.length el₂) := by
+            have hce := (eqUpToErasedRegions_iff _ _).mpr heq
+            have hrep : ∀ n, List.Forall₂ (fun t₁ t₂ => t₁.eqUpToErasedRegions t₂ = true)
+                (List.replicate n el₁) (List.replicate n el₂) := fun n => by
+              induction n with | zero => exact .nil | succ _ ih => exact .cons hce ih
+            exact hrep es.length
+          rw [ownValLoanFracCore.eq_def, ownValLoanFracCore.eq_def]; dsimp only
+          cases v_llbc with
+          | slice vs =>
+            dsimp only
+            cases (vs.length == es.length)
+            · simp only [Bool.false_eq_true, ↓reduceIte]; exact .rfl
+            · simp only [↓reduceIte]; exact ownValLoanFracListCore_eqUpToErasedRegions env L Γ Γ_symB S γt hEraseRes hEraseSem allowSymB F 0 es _ _ vs hfa
+          | _ => dsimp only; exact .rfl
+        | _ => rw [eqUpToErasedRegions_iff, EqUpToRegions] at heq; simp [SymTy.eraseAllRegions, SymTy.substRegion] at heq
+      | array el₁ len =>
+        cases τ₂ with
+        | pattern _ _ => obtain ⟨_, h, _⟩ := ovr_eqUpToErasedRegions_pattern_right heq; cases h
+        | array el₂ len₂ =>
+          rw [eqUpToErasedRegions_iff, EqUpToRegions] at heq
+          simp only [SymTy.eraseAllRegions, SymTy.substRegion, SymTy.array.injEq] at heq
+          rcases heq with ⟨hel, rfl⟩
+          have hfa : List.Forall₂ (fun t₁ t₂ => t₁.eqUpToErasedRegions t₂ = true)
+              (List.replicate es.length el₁) (List.replicate es.length el₂) := by
+            have hce := (eqUpToErasedRegions_iff _ _).mpr hel
+            have hrep : ∀ n, List.Forall₂ (fun t₁ t₂ => t₁.eqUpToErasedRegions t₂ = true)
+                (List.replicate n el₁) (List.replicate n el₂) := fun n => by
+              induction n with | zero => exact .nil | succ _ ih => exact .cons hce ih
+            exact hrep es.length
+          rw [ownValLoanFracCore.eq_def, ownValLoanFracCore.eq_def]; dsimp only
+          cases v_llbc with
+          | array vs =>
+            dsimp only
+            cases (es.length == len && vs.length == es.length)
+            · simp only [Bool.false_eq_true, ↓reduceIte]; exact .rfl
+            · simp only [↓reduceIte]; exact ownValLoanFracListCore_eqUpToErasedRegions env L Γ Γ_symB S γt hEraseRes hEraseSem allowSymB F 0 es _ _ vs hfa
+          | _ => dsimp only; exact .rfl
+        | _ => rw [eqUpToErasedRegions_iff, EqUpToRegions] at heq; simp [SymTy.eraseAllRegions, SymTy.substRegion] at heq
+      | _ => rw [ownValLoanFracCore.eq_def]; iintro %hf; cases hf
+  termination_by allowSymB _ v _ _ _ => (if allowSymB then 1 else 0, sizeOf v, 0)
+  decreasing_by
+    all_goals simp_wf
+    all_goals first
+      | (apply Prod.Lex.left; decide)
+      | (apply Prod.Lex.right; apply Prod.Lex.left; omega)
+
+  theorem ownValLoanFracListCore_eqUpToErasedRegions (env : HiTypeEnv T GF Eff pc)
+      (L : LLBC.Loan → LLBC.Loan) (Γ : SymValTypedEnv T GF Eff pc) (Γ_symB : SymBValEnv)
+      (S : ShrLoanPin T GF Eff pc) (γt : LLBCThreadId)
+      (hEraseRes : ∀ {τ₁ τ₂ : SymTy}, τ₁.eqUpToErasedRegions τ₂ = true → env.resolve? τ₁ = env.resolve? τ₂)
+      (hEraseSem : ∀ {τ₁ τ₂ : SymTy}, τ₁.eqUpToErasedRegions τ₂ = true → env.resolveSem? τ₁ = env.resolveSem? τ₂) :
+      ∀ (allowSymB : Bool) (F : BorShrFracMap) (k : Nat) (fs : List SymVal) (ts₁ ts₂ : List SymTy) (vs : List LLBCVal),
+        List.Forall₂ (fun t₁ t₂ => t₁.eqUpToErasedRegions t₂ = true) ts₁ ts₂ →
+        ownValLoanFracListCore env L Γ Γ_symB S γt allowSymB F k fs ts₁ vs ⊢@{IProp GF}
+          ownValLoanFracListCore env L Γ Γ_symB S γt allowSymB F k fs ts₂ vs
+    | _, _, _, [], [], [], _, _ => .rfl
+    | _, _, _, [], _ :: _, _ :: _, _, _ => by
+      (conv => lhs; rw [ownValLoanFracListCore.eq_def]); (conv => rhs; rw [ownValLoanFracListCore.eq_def]); try exact .rfl
+    | _, _, _, _ :: _, [], [], _, _ => .rfl
+    | _, _, _, [], [], _ :: _, _, hfa | _, _, _, _ :: _, [], _ :: _, _, hfa => by cases hfa
+    | _, _, _, [], _ :: _, [], _, hfa | _, _, _, _ :: _, _ :: _, [], _, hfa => by cases hfa
+    | _, _, _, _ :: _, _ :: _, _ :: _, [], _ => by
+      (conv => lhs; rw [ownValLoanFracListCore.eq_def]); (conv => rhs; rw [ownValLoanFracListCore.eq_def]); try exact .rfl
+    | allowSymB, F, k, f :: fs, t₁ :: ts₁, t₂ :: ts₂, v :: vs, .cons hhd htl => by
+      rw [ownValLoanFracListCore.eq_def, ownValLoanFracListCore.eq_def]
+      exact BI.sep_mono
+        (ownValLoanFracCore_eqUpToErasedRegions env L Γ Γ_symB S γt hEraseRes hEraseSem allowSymB (F.atIdx k) f t₁ t₂ v hhd)
+        (ownValLoanFracListCore_eqUpToErasedRegions env L Γ Γ_symB S γt hEraseRes hEraseSem allowSymB F (k + 1) fs ts₁ ts₂ vs htl)
+  termination_by allowSymB _ _ fs _ _ _ => (if allowSymB then 1 else 0, sizeOf fs, 1)
+  decreasing_by all_goals simp_wf; all_goals (apply Prod.Lex.right; apply Prod.Lex.left; omega)
+end
+
+/-- General region-erasure transport for `OwnValLoanFrac` over all `v : SymVal`
+    (including `.symB`, `.borrowMut`, `.borrowShr`, `.borrowRes`, `.loanShr`, `[P1-XM-3]`). -/
+theorem OwnValLoanFrac_eqUpToErasedRegions (env : HiTypeEnv T GF Eff pc)
+    (L : LLBC.Loan → LLBC.Loan) (Γ : SymValTypedEnv T GF Eff pc) (Γ_symB : SymBValEnv)
+    (S : ShrLoanPin T GF Eff pc) (γt : LLBCThreadId)
+    (hEraseRes : ∀ {τ₁ τ₂ : SymTy}, τ₁.eqUpToErasedRegions τ₂ = true → env.resolve? τ₁ = env.resolve? τ₂)
+    (hEraseSem : ∀ {τ₁ τ₂ : SymTy}, τ₁.eqUpToErasedRegions τ₂ = true → env.resolveSem? τ₁ = env.resolveSem? τ₂)
+    (F : BorShrFracMap) (v : SymVal) (τ₁ τ₂ : SymTy) (v_llbc : LLBCVal)
+    (heq : τ₁.eqUpToErasedRegions τ₂ = true) :
+    OwnValLoanFrac env L Γ Γ_symB S γt F v τ₁ v_llbc ⊢@{IProp GF}
+      OwnValLoanFrac env L Γ Γ_symB S γt F v τ₂ v_llbc := by
+  unfold OwnValLoanFrac
+  exact ownValLoanFracCore_eqUpToErasedRegions env L Γ Γ_symB S γt hEraseRes hEraseSem true F v τ₁ τ₂ v_llbc heq
+
+/-- Symmetric bi-entailment `OwnValLoanFrac_eqUpToErasedRegions_iff` (`[P1-XM-3]`). -/
+theorem OwnValLoanFrac_eqUpToErasedRegions_iff (env : HiTypeEnv T GF Eff pc)
+    (L : LLBC.Loan → LLBC.Loan) (Γ : SymValTypedEnv T GF Eff pc) (Γ_symB : SymBValEnv)
+    (S : ShrLoanPin T GF Eff pc) (γt : LLBCThreadId)
+    (hEraseRes : ∀ {τ₁ τ₂ : SymTy}, τ₁.eqUpToErasedRegions τ₂ = true → env.resolve? τ₁ = env.resolve? τ₂)
+    (hEraseSem : ∀ {τ₁ τ₂ : SymTy}, τ₁.eqUpToErasedRegions τ₂ = true → env.resolveSem? τ₁ = env.resolveSem? τ₂)
+    (F : BorShrFracMap) (v : SymVal) (τ₁ τ₂ : SymTy) (v_llbc : LLBCVal)
+    (heq : τ₁.eqUpToErasedRegions τ₂ = true) :
+    OwnValLoanFrac env L Γ Γ_symB S γt F v τ₁ v_llbc ⊣⊢@{IProp GF}
+      OwnValLoanFrac env L Γ Γ_symB S γt F v τ₂ v_llbc :=
+  ⟨OwnValLoanFrac_eqUpToErasedRegions env L Γ Γ_symB S γt hEraseRes hEraseSem F v τ₁ τ₂ v_llbc heq,
+   OwnValLoanFrac_eqUpToErasedRegions env L Γ Γ_symB S γt hEraseRes hEraseSem F v τ₂ τ₁ v_llbc
+     ((eqUpToErasedRegions_iff _ _).mpr ((eqUpToErasedRegions_iff _ _).mp heq).symm)⟩
+
+private abbrev ovrSymBType? : SymVal → Option SymTy
+  | .symB _ ty_s => some ty_s
+  | _ => none
+
+private abbrev ovrLoanShrSnap? : SymVal → Option SymVal
+  | .loanShr _ snap => some snap
+  | _ => none
+
+/-- Restore leaf types at `.symB σ ty_s` inside `τ : SymTy` (`[P1-XM-3]`). -/
+def restoreValRegions (krate : Crate) (v : SymVal) (τ : SymTy) : SymTy :=
+  match τ with
+  | .pattern base pat =>
+    match ovrSymBType? v with
+    | some ty_s =>
+      if ty_s.eqUpToErasedRegions (.pattern base pat) then ty_s
+      else .pattern (restoreValRegions krate v base) pat
+    | none => .pattern (restoreValRegions krate v base) pat
+  | _ =>
+    match v, τ with
+    | .symB _ ty_s, _ => ty_s
+    | .box inner, .box innerTy => .box (restoreValRegions krate inner innerTy)
+    | .borrowMut _ inner, .ref ρ innerTy .Mut =>
+      .ref ρ (restoreValRegions krate inner innerTy) .Mut
+    | .loanShr _ snap, _ => restoreValRegions krate snap τ
+    | .tuple fs, .tuple τs =>
+      if fs.length == τs.length then
+        .tuple ((fs.attach.zip τs).map fun ⟨⟨f, hf⟩, t⟩ =>
+          have := list_mem_sizeOf_lt hf
+          restoreValRegions krate f t)
+      else τ
+    | .array _ (e₀ :: _), .array et' len =>
+      .array (restoreValRegions krate e₀ et') len
+    | .slice _ (e₀ :: _), .slice et' =>
+      .slice (restoreValRegions krate e₀ et')
+    | .slice _ (e₀ :: _), .array et' len =>
+      .array (restoreValRegions krate e₀ et') len
+    | _, _ => τ
+termination_by (sizeOf v, sizeOf τ)
+decreasing_by
+  all_goals simp_wf
+  all_goals first
+    | (apply Prod.Lex.right; omega)
+    | (apply Prod.Lex.left; omega)
+
+private theorem ovr_eqUpToErasedRegions_refl (τ : SymTy) : τ.eqUpToErasedRegions τ = true := by
+  rw [eqUpToErasedRegions_iff, EqUpToRegions]
+
+private theorem ovr_eqUpToErasedRegions_of_eqErasedRegionsB {t₁ t₂ : SymTy}
+    (h : eqErasedRegionsB t₁ t₂ = true) : t₁.eqUpToErasedRegions t₂ = true := by
+  simpa [eqErasedRegionsB, SymTy.eqUpToErasedRegions, SymTy.eraseAllRegions] using h
+
+private theorem ovr_restoreValRegions_zip_map (krate : Crate) (fs : List SymVal) (τs : List SymTy) :
+    ((fs.attach.zip τs).map fun (p : {x : SymVal // x ∈ fs} × SymTy) => restoreValRegions krate p.1.1 p.2) =
+      (fs.zip τs).map fun p => restoreValRegions krate p.1 p.2 := by
+  induction fs generalizing τs with
+  | nil => simp
+  | cons f fs ih =>
+    cases τs with
+    | nil => simp
+    | cons t ts =>
+      simp only [List.attach_cons, List.zip_cons_cons, List.map_cons]
+      congr 1; simp only [List.zip_map_left, List.map_map, Function.comp_def]; exact ih ts
+
+private theorem ovr_restoreValRegions_leaf_eq (krate : Crate) (v : SymVal)
+    (h : match v with | .bot _ | .loanMut _ _ | .sym _ _ | .ignored _ => True | _ => False) :
+    ∀ τ : SymTy, restoreValRegions krate v τ = τ
+  | .pattern b p => by
+    rw [restoreValRegions.eq_def]
+    cases v with
+    | bot _ | loanMut _ _ | sym _ _ | ignored _ =>
+      exact congrArg (SymTy.pattern · p) (ovr_restoreValRegions_leaf_eq krate _ trivial b)
+    | _ => simp at h
+  | .scalar _ | .tuple _ | .array _ _ | .slice _ | .adt _ _ _ _ _
+  | .box _ | .ref _ _ _ | .rawPtr _ _ | .fnDef _ _ | .fnPtr _ _
+  | .typeVar _ | .traitType _ _ | .never => by
+    rw [restoreValRegions.eq_def]
+    cases v with
+    | bot _ | loanMut _ _ | sym _ _ | ignored _ => rfl
+    | _ => simp at h
+
+theorem restoreValRegions_eqUpToErasedRegions {krate : Crate} {opaqueAdts : List TypeDeclId} :
+    ∀ {fuel : Nat} {v : SymVal} {τ : SymTy},
+      valMatchesErasedTy krate opaqueAdts v τ fuel = true →
+      (restoreValRegions krate v τ).eqUpToErasedRegions τ = true
+  | 0, _, _, hm => by simp [valMatchesErasedTy] at hm
+  | fuel' + 1, v, .pattern base pat, hm => by
+    rw [valMatchesErasedTy.eq_def] at hm; dsimp only at hm
+    rw [restoreValRegions.eq_def]; dsimp only
+    cases v with
+    | symB σ ty_s =>
+      dsimp only
+      cases hd : ty_s.eqUpToErasedRegions (.pattern base pat) with
+      | true => exact hd
+      | false =>
+        simp only [Bool.false_eq_true, ↓reduceIte]
+        have hf : eqErasedRegionsB ty_s (.pattern base pat) = false := by
+          rw [eqErasedRegionsB]; simpa [SymTy.eqUpToErasedRegions, SymTy.eraseAllRegions] using hd
+        simp only [hf, Bool.false_or] at hm
+        have ih := restoreValRegions_eqUpToErasedRegions (fuel := fuel') hm
+        rw [eqUpToErasedRegions_iff, EqUpToRegions] at ih ⊢
+        simpa [SymTy.eraseAllRegions, SymTy.substRegion] using ih
+    | bot t => rw [ovr_restoreValRegions_leaf_eq krate (.bot t) trivial base]; exact ovr_eqUpToErasedRegions_refl _
+    | loanMut ℓ t => rw [ovr_restoreValRegions_leaf_eq krate (.loanMut ℓ t) trivial base]; exact ovr_eqUpToErasedRegions_refl _
+    | sym σ t => rw [ovr_restoreValRegions_leaf_eq krate (.sym σ t) trivial base]; exact ovr_eqUpToErasedRegions_refl _
+    | ignored t => rw [ovr_restoreValRegions_leaf_eq krate (.ignored t) trivial base]; exact ovr_eqUpToErasedRegions_refl _
+    | _ =>
+      simp only [Bool.false_or] at hm
+      have ih := restoreValRegions_eqUpToErasedRegions (fuel := fuel') hm
+      rw [eqUpToErasedRegions_iff, EqUpToRegions] at ih ⊢
+      simpa [SymTy.eraseAllRegions, SymTy.substRegion] using ih
+  | fuel' + 1, v, .box innerTy, hm => by
+    cases v with
+    | symB _ ty_s =>
+      rw [valMatchesErasedTy.eq_def] at hm; rw [restoreValRegions.eq_def]
+      exact ovr_eqUpToErasedRegions_of_eqErasedRegionsB hm
+    | box inner =>
+      rw [valMatchesErasedTy.eq_def] at hm; rw [restoreValRegions.eq_def]
+      have ih := restoreValRegions_eqUpToErasedRegions (fuel := fuel') hm
+      rw [eqUpToErasedRegions_iff, EqUpToRegions] at ih ⊢
+      simpa [SymTy.eraseAllRegions, SymTy.substRegion] using ih
+    | loanShr _ snap =>
+      rw [valMatchesErasedTy.eq_def] at hm; rw [restoreValRegions.eq_def]
+      exact restoreValRegions_eqUpToErasedRegions (fuel := fuel') hm
+    | _ => (try cases ‹List SymVal›) <;> (rw [restoreValRegions.eq_def]; dsimp only; exact ovr_eqUpToErasedRegions_refl _)
+  | fuel' + 1, v, .ref ρ innerTy rk, hm => by
+    cases v with
+    | symB _ ty_s =>
+      rw [valMatchesErasedTy.eq_def] at hm; rw [restoreValRegions.eq_def]
+      exact ovr_eqUpToErasedRegions_of_eqErasedRegionsB hm
+    | borrowMut _ inner =>
+      cases rk with
+      | Shared => rw [restoreValRegions.eq_def]; dsimp only; exact ovr_eqUpToErasedRegions_refl _
+      | Mut =>
+        rw [valMatchesErasedTy.eq_def] at hm; rw [restoreValRegions.eq_def]
+        have ih := restoreValRegions_eqUpToErasedRegions (fuel := fuel') hm
+        rw [eqUpToErasedRegions_iff, EqUpToRegions] at ih ⊢
+        simpa [SymTy.eraseAllRegions, SymTy.substRegion] using ih
+    | loanShr _ snap =>
+      rw [valMatchesErasedTy.eq_def] at hm; rw [restoreValRegions.eq_def]
+      exact restoreValRegions_eqUpToErasedRegions (fuel := fuel') hm
+    | _ => (try cases ‹List SymVal›) <;> (rw [restoreValRegions.eq_def]; dsimp only; exact ovr_eqUpToErasedRegions_refl _)
+  | fuel' + 1, v, .tuple τs, hm => by
+    cases v with
+    | symB _ ty_s =>
+      rw [valMatchesErasedTy.eq_def] at hm; rw [restoreValRegions.eq_def]
+      exact ovr_eqUpToErasedRegions_of_eqErasedRegionsB hm
+    | tuple fs =>
+      rw [valMatchesErasedTy.eq_def] at hm; simp only [Bool.and_eq_true, beq_iff_eq] at hm
+      rw [restoreValRegions.eq_def]; simp only [hm.1, beq_self_eq_true, ↓reduceIte, ovr_restoreValRegions_zip_map]
+      rw [eqUpToErasedRegions_iff, EqUpToRegions]
+      simp only [SymTy.eraseAllRegions, SymTy.substRegion, ovr_map_attach_substRegion, SymTy.tuple.injEq, List.map_map, Function.comp_def]
+      have hlen0 : fs.length = τs.length := hm.1
+      have hm_all : ∀ p ∈ fs.zip τs, valMatchesErasedTy krate opaqueAdts p.1 p.2 fuel' = true :=
+        fun p hp => List.all_eq_true.mp hm.2 p hp
+      clear hm
+      induction fs generalizing τs with
+      | nil => cases τs with | nil => rfl | cons _ _ => simp at hlen0
+      | cons f fs ih_f =>
+        cases τs with
+        | nil => simp at hlen0
+        | cons t ts =>
+          have hlen : fs.length = ts.length := Nat.succ.inj hlen0
+          simp only [List.zip_cons_cons, List.map_cons, List.cons.injEq]
+          have ih1 := restoreValRegions_eqUpToErasedRegions (fuel := fuel') (hm_all (f, t) (.head _))
+          rw [eqUpToErasedRegions_iff, EqUpToRegions] at ih1
+          exact ⟨ih1, ih_f ts hlen (fun p hp => hm_all p (.tail _ hp))⟩
+    | loanShr _ snap =>
+      rw [valMatchesErasedTy.eq_def] at hm; rw [restoreValRegions.eq_def]
+      exact restoreValRegions_eqUpToErasedRegions (fuel := fuel') hm
+    | _ => (try cases ‹List SymVal›) <;> (rw [restoreValRegions.eq_def]; dsimp only; exact ovr_eqUpToErasedRegions_refl _)
+  | fuel' + 1, v, .array et' len, hm => by
+    cases v with
+    | symB _ ty_s =>
+      rw [valMatchesErasedTy.eq_def] at hm; rw [restoreValRegions.eq_def]
+      exact ovr_eqUpToErasedRegions_of_eqErasedRegionsB hm
+    | array _ es =>
+      cases es with
+      | nil => rw [restoreValRegions.eq_def]; dsimp only; exact ovr_eqUpToErasedRegions_refl _
+      | cons e₀ es' =>
+        rw [valMatchesErasedTy.eq_def] at hm; simp only [Bool.and_eq_true, List.all_eq_true] at hm
+        rw [restoreValRegions.eq_def]; dsimp only
+        have ih := restoreValRegions_eqUpToErasedRegions (fuel := fuel') (hm.2 e₀ (.head _))
+        rw [eqUpToErasedRegions_iff, EqUpToRegions] at ih ⊢
+        simpa [SymTy.eraseAllRegions, SymTy.substRegion] using ih
+    | slice _ _ => rw [valMatchesErasedTy.eq_def] at hm; simp at hm
+    | loanShr _ snap =>
+      rw [valMatchesErasedTy.eq_def] at hm; rw [restoreValRegions.eq_def]
+      exact restoreValRegions_eqUpToErasedRegions (fuel := fuel') hm
+    | _ => (try cases ‹List SymVal›) <;> (rw [restoreValRegions.eq_def]; dsimp only; exact ovr_eqUpToErasedRegions_refl _)
+  | fuel' + 1, v, .slice et', hm => by
+    cases v with
+    | symB _ ty_s =>
+      rw [valMatchesErasedTy.eq_def] at hm; rw [restoreValRegions.eq_def]
+      exact ovr_eqUpToErasedRegions_of_eqErasedRegionsB hm
+    | slice _ es =>
+      cases es with
+      | nil => rw [restoreValRegions.eq_def]; dsimp only; exact ovr_eqUpToErasedRegions_refl _
+      | cons e₀ es' =>
+        rw [valMatchesErasedTy.eq_def] at hm; simp only [Bool.and_eq_true, List.all_eq_true] at hm
+        rw [restoreValRegions.eq_def]; dsimp only
+        have ih := restoreValRegions_eqUpToErasedRegions (fuel := fuel') (hm.2 e₀ (.head _))
+        rw [eqUpToErasedRegions_iff, EqUpToRegions] at ih ⊢
+        simpa [SymTy.eraseAllRegions, SymTy.substRegion] using ih
+    | loanShr _ snap =>
+      rw [valMatchesErasedTy.eq_def] at hm; rw [restoreValRegions.eq_def]
+      exact restoreValRegions_eqUpToErasedRegions (fuel := fuel') hm
+    | _ => (try cases ‹List SymVal›) <;> (rw [restoreValRegions.eq_def]; dsimp only; exact ovr_eqUpToErasedRegions_refl _)
+  | fuel' + 1, v, .scalar _, hm | fuel' + 1, v, .adt _ _ _ _ _, hm | fuel' + 1, v, .rawPtr _ _, hm
+  | fuel' + 1, v, .fnDef _ _, hm | fuel' + 1, v, .fnPtr _ _, hm | fuel' + 1, v, .typeVar _, hm
+  | fuel' + 1, v, .traitType _ _, hm | fuel' + 1, v, .never, hm => by
+    cases v with
+    | symB _ ty_s =>
+      rw [valMatchesErasedTy.eq_def] at hm; rw [restoreValRegions.eq_def]
+      exact ovr_eqUpToErasedRegions_of_eqErasedRegionsB hm
+    | loanShr _ snap =>
+      rw [valMatchesErasedTy.eq_def] at hm; rw [restoreValRegions.eq_def]
+      exact restoreValRegions_eqUpToErasedRegions (fuel := fuel') hm
+    | _ => (try cases ‹List SymVal›) <;> (rw [restoreValRegions.eq_def]; dsimp only; exact ovr_eqUpToErasedRegions_refl _)
+termination_by fuel v _ => (fuel, sizeOf v)
+
+/-- Strip outer `.loanShr` wrappers to inspect the underlying value constructor. -/
+def unwrapLoanShr : SymVal → SymVal
+  | .loanShr _ snap => unwrapLoanShr snap
+  | v => v
+
+/-- Compatibility side-condition on `.adt`/`.array`/`.slice`/`.pattern` nodes for `symBOrigTyOk_restoreValRegions`
+    (satisfied automatically when `v.hasNoSymB = true` or `.symB` lives under top-level/`.box`/`.borrowMut`/`.loanShr`/`.tuple`). -/
+def RestoreValRegionsAdtArrCompat (krate : Crate) (v : SymVal) (τ : SymTy) : Prop :=
+  match τ with
+  | .pattern base pat =>
+    match ovrSymBType? v, ovrLoanShrSnap? v with
+    | some ty_s, _ => ty_s.eqUpToErasedRegions (.pattern base pat) = true
+    | none, some snap =>
+      (∀ σ ty_s, unwrapLoanShr snap ≠ .symB σ ty_s) ∧
+        RestoreValRegionsAdtArrCompat krate v base
+    | none, none => RestoreValRegionsAdtArrCompat krate v base
+  | _ =>
+    match v, τ with
+    | .box inner, .box innerTy => RestoreValRegionsAdtArrCompat krate inner innerTy
+    | .borrowMut _ inner, .ref _ innerTy .Mut => RestoreValRegionsAdtArrCompat krate inner innerTy
+    | .loanShr _ snap, _ => RestoreValRegionsAdtArrCompat krate snap τ
+    | .tuple fs, .tuple τs =>
+      fs.length = τs.length ∧
+      ∀ p ∈ fs.attach.zip τs,
+        have := list_mem_sizeOf_lt p.1.2
+        RestoreValRegionsAdtArrCompat krate p.1.1 p.2
+    | .tuple fs, .adt id rs ts cs trs =>
+      match structFieldSymTys? krate id rs ts cs trs with
+      | some fTys =>
+        ∀ p ∈ fs.attach.zip fTys,
+          have := list_mem_sizeOf_lt p.1.2
+          p.1.1.hasNoSymB = true ∨ (RestoreValRegionsAdtArrCompat krate p.1.1 p.2 ∧ restoreValRegions krate p.1.1 p.2 = p.2)
+      | none => True
+    | .variant tyId vid disc fs, .adt tyId' rs ts cs trs =>
+      if tyId == tyId' then
+        match enumVariantFieldSymTys? krate tyId vid disc rs ts cs trs with
+        | some vTys =>
+          ∀ p ∈ fs.attach.zip vTys,
+            have := list_mem_sizeOf_lt p.1.2
+            p.1.1.hasNoSymB = true ∨ (RestoreValRegionsAdtArrCompat krate p.1.1 p.2 ∧ restoreValRegions krate p.1.1 p.2 = p.2)
+        | none => True
+      else True
+    | .array et (e₀ :: es'), .array et' _ =>
+      have : sizeOf e₀ < 1 + sizeOf et + (1 + sizeOf e₀ + sizeOf es') := by omega
+      RestoreValRegionsAdtArrCompat krate e₀ et' ∧
+      ∀ e : {x : SymVal // x ∈ es'},
+        have : sizeOf e.1 < 1 + sizeOf et + (1 + sizeOf e₀ + sizeOf es') := by
+          have := list_mem_sizeOf_lt e.2; omega
+        e.1.hasNoSymB = true ∨ (RestoreValRegionsAdtArrCompat krate e.1 et' ∧ restoreValRegions krate e.1 et' = restoreValRegions krate e₀ et')
+    | .slice et (e₀ :: es'), .slice et' | .slice et (e₀ :: es'), .array et' _ =>
+      have : sizeOf e₀ < 1 + sizeOf et + (1 + sizeOf e₀ + sizeOf es') := by omega
+      RestoreValRegionsAdtArrCompat krate e₀ et' ∧
+      ∀ e : {x : SymVal // x ∈ es'},
+        have : sizeOf e.1 < 1 + sizeOf et + (1 + sizeOf e₀ + sizeOf es') := by
+          have := list_mem_sizeOf_lt e.2; omega
+        e.1.hasNoSymB = true ∨ (RestoreValRegionsAdtArrCompat krate e.1 et' ∧ restoreValRegions krate e.1 et' = restoreValRegions krate e₀ et')
+    | _, _ => True
+termination_by (sizeOf v, sizeOf τ)
+decreasing_by
+  all_goals simp_wf
+  all_goals first
+    | (apply Prod.Lex.right; omega)
+    | (apply Prod.Lex.left; (try simp only [SymVal.array.sizeOf_spec, SymVal.slice.sizeOf_spec, List.cons.sizeOf_spec]); omega)
+
+private theorem ovr_mem_attach_zip {α β : Type} :
+    ∀ (xs : List α) (ys : List β) (x : α) (y : β), (x, y) ∈ xs.zip ys →
+      ∃ hx : x ∈ xs, (⟨x, hx⟩, y) ∈ xs.attach.zip ys
+  | [], _, _, _, hp => by simp at hp
+  | _, [], _, _, hp => by simp at hp
+  | _ :: xs, _ :: ys, x, y, hp => by
+    simp only [List.zip_cons_cons, List.mem_cons] at hp
+    rcases hp with ⟨rfl, rfl⟩ | htl
+    · refine ⟨List.Mem.head _, ?_⟩; simp
+    · obtain ⟨hx, hmem⟩ := ovr_mem_attach_zip xs ys x y htl
+      refine ⟨List.Mem.tail _ hx, ?_⟩
+      simp only [List.attach_cons, List.zip_cons_cons, List.mem_cons]
+      refine Or.inr ?_; rw [List.zip_map_left]; exact List.mem_map_of_mem hmem
+
+private theorem ovr_symBOrigTyOk_pattern_iff (krate : Crate) (Γ_symB : SymBValEnv) :
+    ∀ (v : SymVal) (base : SymTy) (pat : TypePattern),
+      (∀ σ ty_s, unwrapLoanShr v ≠ .symB σ ty_s) →
+      (SymBOrigTyOk krate Γ_symB v (.pattern base pat) ↔ SymBOrigTyOk krate Γ_symB v base)
+  | .symB σ ty_s, _, _, h => False.elim (h σ ty_s rfl)
+  | .loanShr _ snap, base, pat, h => by
+    conv => lhs; rw [SymBOrigTyOk.eq_def]
+    conv => rhs; rw [SymBOrigTyOk.eq_def]
+    exact ovr_symBOrigTyOk_pattern_iff krate Γ_symB snap base pat h
+  | .box _, _, _, _ | .borrowMut _ _, _, _, _ | .tuple _, _, _, _ | .variant _ _ _ _, _, _, _
+  | .array _ _, _, _, _ | .slice _ _, _, _, _ | .bot _, _, _, _ | .loanMut _ _, _, _, _
+  | .ignored _, _, _, _ | .sym _ _, _, _, _ | .bool _, _, _, _ | .int _ _, _, _, _
+  | .char _, _, _, _ | .fnDef _, _, _, _ | .boxDerefPtr _ _, _, _, _ | .borrowShr _ _, _, _, _
+  | .borrowRes _ _, _, _, _ | .borrowFake _, _, _, _ => by
+    conv => lhs; rw [SymBOrigTyOk.eq_def]
+    conv => rhs; rw [SymBOrigTyOk.eq_def]
+    try dsimp only [ovsStripPatterns, ovsStripPatternsCore]
+    try exact Iff.rfl
+
+theorem symBOrigTyOk_restoreValRegions (krate : Crate) (Γ_symB : SymBValEnv) :
+    ∀ (v : SymVal) (τ : SymTy),
+      RestoreValRegionsAdtArrCompat krate v τ →
+      (∀ σ ty_s, symValContainsSymBTy σ ty_s v → ∀ e, Γ_symB.get? σ = some e → e.origTy = ty_s) →
+      SymBOrigTyOk krate Γ_symB v (restoreValRegions krate v τ)
+  | .symB σ ty_s, τ, hcompat, hB => by
+    have heq : restoreValRegions krate (.symB σ ty_s) τ = ty_s := by
+      cases τ with
+      | pattern base pat =>
+        rw [RestoreValRegionsAdtArrCompat] at hcompat; try dsimp only at hcompat
+        rw [restoreValRegions.eq_def]; try dsimp only
+        simp only [hcompat, ↓reduceIte]
+      | _ => rw [restoreValRegions.eq_def]
+    rw [heq, SymBOrigTyOk.eq_def]; try dsimp only
+    exact hB σ ty_s .symB
+  | .loanShr ℓ snap, τ, hcompat, hB => by
+    induction τ with
+    | pattern base pat ih =>
+      rw [RestoreValRegionsAdtArrCompat] at hcompat; try dsimp only at hcompat
+      have hres : restoreValRegions krate (.loanShr ℓ snap) (.pattern base pat) =
+          .pattern (restoreValRegions krate (.loanShr ℓ snap) base) pat := by
+        rw [restoreValRegions.eq_def]
+      rw [hres, ovr_symBOrigTyOk_pattern_iff krate Γ_symB (.loanShr ℓ snap) _ pat hcompat.1]
+      exact ih hcompat.2
+    | _ =>
+      rw [RestoreValRegionsAdtArrCompat.eq_def] at hcompat; try dsimp only at hcompat
+      rw [restoreValRegions.eq_def, SymBOrigTyOk.eq_def]; try dsimp only
+      exact symBOrigTyOk_restoreValRegions krate Γ_symB snap _ hcompat (fun σ ty_s hs => hB σ ty_s (.loanShr hs))
+  | .box inner, τ, hcompat, hB => by
+    induction τ with
+    | pattern base pat ih =>
+      rw [RestoreValRegionsAdtArrCompat] at hcompat; try dsimp only at hcompat
+      have hres : restoreValRegions krate (.box inner) (.pattern base pat) =
+          .pattern (restoreValRegions krate (.box inner) base) pat := by rw [restoreValRegions.eq_def]
+      rw [hres, ovr_symBOrigTyOk_pattern_iff krate Γ_symB (.box inner) _ pat (fun _ _ h => by cases h)]
+      exact ih hcompat
+    | box innerTy =>
+      rw [RestoreValRegionsAdtArrCompat] at hcompat; try dsimp only at hcompat
+      have hres : restoreValRegions krate (.box inner) (.box innerTy) =
+          .box (restoreValRegions krate inner innerTy) := by rw [restoreValRegions.eq_def]
+      rw [hres, SymBOrigTyOk.eq_def]; try dsimp only [ovsStripPatterns, ovsStripPatternsCore]
+      exact symBOrigTyOk_restoreValRegions krate Γ_symB inner innerTy hcompat (fun σ ty_s hs => hB σ ty_s (.box hs))
+    | _ =>
+      rw [restoreValRegions.eq_def, SymBOrigTyOk.eq_def]; try dsimp only [ovsStripPatterns, ovsStripPatternsCore]; try trivial
+  | .borrowMut ℓ inner, τ, hcompat, hB => by
+    induction τ with
+    | pattern base pat ih =>
+      rw [RestoreValRegionsAdtArrCompat] at hcompat; try dsimp only at hcompat
+      have hres : restoreValRegions krate (.borrowMut ℓ inner) (.pattern base pat) =
+          .pattern (restoreValRegions krate (.borrowMut ℓ inner) base) pat := by rw [restoreValRegions.eq_def]
+      rw [hres, ovr_symBOrigTyOk_pattern_iff krate Γ_symB (.borrowMut ℓ inner) _ pat (fun _ _ h => by cases h)]
+      exact ih hcompat
+    | ref ρ innerTy rk =>
+      cases rk with
+      | Shared =>
+        have hres : restoreValRegions krate (.borrowMut ℓ inner) (.ref ρ innerTy .Shared) = .ref ρ innerTy .Shared := by rw [restoreValRegions.eq_def]
+        rw [hres, SymBOrigTyOk.eq_def]; try dsimp only [ovsStripPatterns, ovsStripPatternsCore]; try trivial
+      | Mut =>
+        rw [RestoreValRegionsAdtArrCompat] at hcompat; try dsimp only at hcompat
+        have hres : restoreValRegions krate (.borrowMut ℓ inner) (.ref ρ innerTy .Mut) =
+            .ref ρ (restoreValRegions krate inner innerTy) .Mut := by rw [restoreValRegions.eq_def]
+        rw [hres, SymBOrigTyOk.eq_def]; try dsimp only [ovsStripPatterns, ovsStripPatternsCore]
+        exact symBOrigTyOk_restoreValRegions krate Γ_symB inner innerTy hcompat (fun σ ty_s hs => hB σ ty_s (.borrowMut hs))
+    | _ =>
+      rw [restoreValRegions.eq_def, SymBOrigTyOk.eq_def]; try dsimp only [ovsStripPatterns, ovsStripPatternsCore]; try trivial
+  | .tuple fs, τ, hcompat, hB => by
+    induction τ with
+    | pattern base pat ih =>
+      rw [RestoreValRegionsAdtArrCompat] at hcompat; try dsimp only at hcompat
+      have hres : restoreValRegions krate (.tuple fs) (.pattern base pat) =
+          .pattern (restoreValRegions krate (.tuple fs) base) pat := by rw [restoreValRegions.eq_def]
+      rw [hres, ovr_symBOrigTyOk_pattern_iff krate Γ_symB (.tuple fs) _ pat (fun _ _ h => by cases h)]
+      exact ih hcompat
+    | tuple τs =>
+      rw [RestoreValRegionsAdtArrCompat] at hcompat; try dsimp only at hcompat
+      rcases hcompat with ⟨hlen, hcm⟩
+      have hres : restoreValRegions krate (.tuple fs) (.tuple τs) =
+          .tuple ((fs.zip τs).map fun p => restoreValRegions krate p.1 p.2) := by
+        rw [restoreValRegions.eq_def]; simp only [hlen, beq_self_eq_true, ↓reduceIte, ovr_restoreValRegions_zip_map]
+      rw [hres, SymBOrigTyOk.eq_def]; try dsimp only [ovsStripPatterns, ovsStripPatternsCore]
+      have hrec : ∀ p ∈ fs.zip τs, SymBOrigTyOk krate Γ_symB p.1 (restoreValRegions krate p.1 p.2) := fun ⟨f, t⟩ hp => by
+        obtain ⟨hf, hp'⟩ := ovr_mem_attach_zip fs τs f t hp
+        have _hsz : sizeOf f < sizeOf fs := list_mem_sizeOf_lt hf
+        exact symBOrigTyOk_restoreValRegions krate Γ_symB f t (hcm (⟨f, hf⟩, t) hp') (fun σ ty_s hs => hB σ ty_s (.tuple hf hs))
+      clear hres hlen hcm hB
+      induction fs generalizing τs with
+      | nil => cases τs <;> simp [SymBOrigTyOkList]
+      | cons f gs ih_l =>
+        cases τs with
+        | nil => simp [SymBOrigTyOkList]
+        | cons t ts =>
+          simp only [List.zip_cons_cons, List.map_cons, SymBOrigTyOkList]
+          exact ⟨hrec (f, t) (.head _), ih_l ts (fun p hp => hrec p (.tail _ hp))⟩
+    | adt id rs ts cs trs =>
+      rw [RestoreValRegionsAdtArrCompat] at hcompat; try dsimp only at hcompat
+      have hres : restoreValRegions krate (.tuple fs) (.adt id rs ts cs trs) = .adt id rs ts cs trs := by rw [restoreValRegions.eq_def]
+      rw [hres, SymBOrigTyOk.eq_def]; try dsimp only [ovsStripPatterns, ovsStripPatternsCore]
+      cases hf : structFieldSymTys? krate id rs ts cs trs with
+      | none => try trivial
+      | some fTys =>
+        rw [hf] at hcompat; try dsimp only at hcompat ⊢
+        have hrec : ∀ p ∈ fs.zip fTys, SymBOrigTyOk krate Γ_symB p.1 p.2 := fun ⟨f, t⟩ hp => by
+          obtain ⟨hf_mem, hp'⟩ := ovr_mem_attach_zip fs fTys f t hp
+          have _hsz : sizeOf f < sizeOf fs := list_mem_sizeOf_lt hf_mem
+          rcases hcompat (⟨f, hf_mem⟩, t) hp' with hno | ⟨hc, he⟩
+          · exact symBOrigTyOk_of_hasNoSymB krate Γ_symB f t hno
+          · exact he ▸ symBOrigTyOk_restoreValRegions krate Γ_symB f t hc (fun σ ty_s hs => hB σ ty_s (.tuple hf_mem hs))
+        clear hres hf hcompat hB
+        induction fs generalizing fTys with
+        | nil => cases fTys <;> simp [SymBOrigTyOkList]
+        | cons f gs ih_l =>
+          cases fTys with
+          | nil => simp [SymBOrigTyOkList]
+          | cons t ts =>
+            rw [SymBOrigTyOkList]
+            exact ⟨hrec (f, t) (.head _), ih_l ts (fun p hp => hrec p (.tail _ hp))⟩
+    | _ =>
+      rw [restoreValRegions.eq_def, SymBOrigTyOk.eq_def]; try dsimp only [ovsStripPatterns, ovsStripPatternsCore]; try trivial
+  | .variant tyId vid disc fs, τ, hcompat, hB => by
+    induction τ with
+    | pattern base pat ih =>
+      rw [RestoreValRegionsAdtArrCompat] at hcompat; try dsimp only at hcompat
+      have hres : restoreValRegions krate (.variant tyId vid disc fs) (.pattern base pat) =
+          .pattern (restoreValRegions krate (.variant tyId vid disc fs) base) pat := by rw [restoreValRegions.eq_def]
+      rw [hres, ovr_symBOrigTyOk_pattern_iff krate Γ_symB (.variant tyId vid disc fs) _ pat (fun _ _ h => by cases h)]
+      exact ih hcompat
+    | adt tyId' rs ts cs trs =>
+      rw [RestoreValRegionsAdtArrCompat] at hcompat; try dsimp only at hcompat
+      have hres : restoreValRegions krate (.variant tyId vid disc fs) (.adt tyId' rs ts cs trs) = .adt tyId' rs ts cs trs := by rw [restoreValRegions.eq_def]
+      rw [hres, SymBOrigTyOk.eq_def]; try dsimp only [ovsStripPatterns, ovsStripPatternsCore]
+      by_cases hty : (tyId == tyId') = true
+      · simp only [hty, ↓reduceIte] at hcompat ⊢
+        cases hen : enumVariantFieldSymTys? krate tyId vid disc rs ts cs trs with
+        | none => try trivial
+        | some vTys =>
+          rw [hen] at hcompat; try dsimp only at hcompat ⊢
+          have hrec : ∀ p ∈ fs.zip vTys, SymBOrigTyOk krate Γ_symB p.1 p.2 := fun ⟨f, t⟩ hp => by
+            obtain ⟨hf_mem, hp'⟩ := ovr_mem_attach_zip fs vTys f t hp
+            have _hsz : sizeOf f < sizeOf fs := list_mem_sizeOf_lt hf_mem
+            rcases hcompat (⟨f, hf_mem⟩, t) hp' with hno | ⟨hc, he⟩
+            · exact symBOrigTyOk_of_hasNoSymB krate Γ_symB f t hno
+            · exact he ▸ symBOrigTyOk_restoreValRegions krate Γ_symB f t hc (fun σ ty_s hs => hB σ ty_s (.variant hf_mem hs))
+          clear hres hen hcompat hB
+          induction fs generalizing vTys with
+          | nil => cases vTys <;> simp [SymBOrigTyOkList]
+          | cons f gs ih_l =>
+            cases vTys with
+            | nil => simp [SymBOrigTyOkList]
+            | cons t ts =>
+              rw [SymBOrigTyOkList]
+              exact ⟨hrec (f, t) (.head _), ih_l ts (fun p hp => hrec p (.tail _ hp))⟩
+      · have hf : (tyId == tyId') = false := Bool.eq_false_iff.mpr hty
+        simp only [hf, Bool.false_eq_true, ↓reduceIte]; try trivial
+    | _ =>
+      rw [restoreValRegions.eq_def, SymBOrigTyOk.eq_def]; try dsimp only [ovsStripPatterns, ovsStripPatternsCore]; try trivial
+  | .array et es, τ, hcompat, hB => by
+    induction τ with
+    | pattern base pat ih =>
+      rw [RestoreValRegionsAdtArrCompat] at hcompat; try dsimp only at hcompat
+      have hres : restoreValRegions krate (.array et es) (.pattern base pat) =
+          .pattern (restoreValRegions krate (.array et es) base) pat := by rw [restoreValRegions.eq_def]
+      rw [hres, ovr_symBOrigTyOk_pattern_iff krate Γ_symB (.array et es) _ pat (fun _ _ h => by cases h)]
+      exact ih hcompat
+    | array et' len =>
+      cases hes : es with
+      | nil =>
+        have hres : restoreValRegions krate (.array et []) (.array et' len) = .array et' len := by rw [restoreValRegions.eq_def]
+        rw [hres, SymBOrigTyOk.eq_def]; try dsimp only [ovsStripPatterns, ovsStripPatternsCore]; simp [SymBOrigTyOkList]
+      | cons e₀ es' =>
+        have _hsz0 : sizeOf e₀ < sizeOf es := by subst hes; simp_wf; omega
+        rw [hes, RestoreValRegionsAdtArrCompat.eq_def] at hcompat; try dsimp only at hcompat
+        have hres : restoreValRegions krate (.array et (e₀ :: es')) (.array et' len) =
+            .array (restoreValRegions krate e₀ et') len := by rw [restoreValRegions.eq_def]
+        rw [hres, SymBOrigTyOk.eq_def]; try dsimp only [ovsStripPatterns, ovsStripPatternsCore]
+        rw [List.length_cons, List.replicate_succ, SymBOrigTyOkList]
+        refine ⟨symBOrigTyOk_restoreValRegions krate Γ_symB e₀ et' hcompat.1
+          (fun σ ty_s hs => hB σ ty_s (hes ▸ .array (.head _) hs)), ?_⟩
+        have hrec : ∀ e ∈ es', SymBOrigTyOk krate Γ_symB e (restoreValRegions krate e₀ et') := fun e he => by
+          have _hsz : sizeOf e < sizeOf es := by have := list_mem_sizeOf_lt he; subst hes; simp_wf; omega
+          rcases hcompat.2 ⟨e, he⟩ with hno | ⟨hc, heq⟩
+          · exact symBOrigTyOk_of_hasNoSymB krate Γ_symB e _ hno
+          · exact heq ▸ symBOrigTyOk_restoreValRegions krate Γ_symB e et' hc
+              (fun σ ty_s hs => hB σ ty_s (hes ▸ .array (.tail _ he) hs))
+        clear hres hcompat hB hes _hsz0
+        induction es' with
+        | nil => simp [SymBOrigTyOkList]
+        | cons e es'' ih_l =>
+          rw [List.length_cons, List.replicate_succ, SymBOrigTyOkList]
+          exact ⟨hrec e (.head _), ih_l (fun g hg => hrec g (.tail _ hg))⟩
+    | _ =>
+      cases es <;> (rw [restoreValRegions.eq_def, SymBOrigTyOk.eq_def]; try dsimp only [ovsStripPatterns, ovsStripPatternsCore]; try trivial)
+  | .slice et es, τ, hcompat, hB => by
+    induction τ with
+    | pattern base pat ih =>
+      rw [RestoreValRegionsAdtArrCompat] at hcompat; try dsimp only at hcompat
+      have hres : restoreValRegions krate (.slice et es) (.pattern base pat) =
+          .pattern (restoreValRegions krate (.slice et es) base) pat := by rw [restoreValRegions.eq_def]
+      rw [hres, ovr_symBOrigTyOk_pattern_iff krate Γ_symB (.slice et es) _ pat (fun _ _ h => by cases h)]
+      exact ih hcompat
+    | slice et' =>
+      cases hes : es with
+      | nil =>
+        have hres : restoreValRegions krate (.slice et []) (.slice et') = .slice et' := by rw [restoreValRegions.eq_def]
+        rw [hres, SymBOrigTyOk.eq_def]; try dsimp only [ovsStripPatterns, ovsStripPatternsCore]; simp [SymBOrigTyOkList]
+      | cons e₀ es' =>
+        have _hsz0 : sizeOf e₀ < sizeOf es := by subst hes; simp_wf; omega
+        rw [hes, RestoreValRegionsAdtArrCompat.eq_def] at hcompat; try dsimp only at hcompat
+        have hres : restoreValRegions krate (.slice et (e₀ :: es')) (.slice et') =
+            .slice (restoreValRegions krate e₀ et') := by rw [restoreValRegions.eq_def]
+        rw [hres, SymBOrigTyOk.eq_def]; try dsimp only [ovsStripPatterns, ovsStripPatternsCore]
+        rw [List.length_cons, List.replicate_succ, SymBOrigTyOkList]
+        refine ⟨symBOrigTyOk_restoreValRegions krate Γ_symB e₀ et' hcompat.1
+          (fun σ ty_s hs => hB σ ty_s (hes ▸ .slice (.head _) hs)), ?_⟩
+        have hrec : ∀ e ∈ es', SymBOrigTyOk krate Γ_symB e (restoreValRegions krate e₀ et') := fun e he => by
+          have _hsz : sizeOf e < sizeOf es := by have := list_mem_sizeOf_lt he; subst hes; simp_wf; omega
+          rcases hcompat.2 ⟨e, he⟩ with hno | ⟨hc, heq⟩
+          · exact symBOrigTyOk_of_hasNoSymB krate Γ_symB e _ hno
+          · exact heq ▸ symBOrigTyOk_restoreValRegions krate Γ_symB e et' hc
+              (fun σ ty_s hs => hB σ ty_s (hes ▸ .slice (.tail _ he) hs))
+        clear hres hcompat hB hes _hsz0
+        induction es' with
+        | nil => simp [SymBOrigTyOkList]
+        | cons e es'' ih_l =>
+          rw [List.length_cons, List.replicate_succ, SymBOrigTyOkList]
+          exact ⟨hrec e (.head _), ih_l (fun g hg => hrec g (.tail _ hg))⟩
+    | array et' len =>
+      cases hes : es with
+      | nil =>
+        have hres : restoreValRegions krate (.slice et []) (.array et' len) = .array et' len := by rw [restoreValRegions.eq_def]
+        rw [hres, SymBOrigTyOk.eq_def]; try dsimp only [ovsStripPatterns, ovsStripPatternsCore]; simp [SymBOrigTyOkList]
+      | cons e₀ es' =>
+        have _hsz0 : sizeOf e₀ < sizeOf es := by subst hes; simp_wf; omega
+        rw [hes, RestoreValRegionsAdtArrCompat.eq_def] at hcompat; try dsimp only at hcompat
+        have hres : restoreValRegions krate (.slice et (e₀ :: es')) (.array et' len) =
+            .array (restoreValRegions krate e₀ et') len := by rw [restoreValRegions.eq_def]
+        rw [hres, SymBOrigTyOk.eq_def]; try dsimp only [ovsStripPatterns, ovsStripPatternsCore]
+        rw [List.length_cons, List.replicate_succ, SymBOrigTyOkList]
+        refine ⟨symBOrigTyOk_restoreValRegions krate Γ_symB e₀ et' hcompat.1
+          (fun σ ty_s hs => hB σ ty_s (hes ▸ .slice (.head _) hs)), ?_⟩
+        have hrec : ∀ e ∈ es', SymBOrigTyOk krate Γ_symB e (restoreValRegions krate e₀ et') := fun e he => by
+          have _hsz : sizeOf e < sizeOf es := by have := list_mem_sizeOf_lt he; subst hes; simp_wf; omega
+          rcases hcompat.2 ⟨e, he⟩ with hno | ⟨hc, heq⟩
+          · exact symBOrigTyOk_of_hasNoSymB krate Γ_symB e _ hno
+          · exact heq ▸ symBOrigTyOk_restoreValRegions krate Γ_symB e et' hc
+              (fun σ ty_s hs => hB σ ty_s (hes ▸ .slice (.tail _ he) hs))
+        clear hres hcompat hB hes _hsz0
+        induction es' with
+        | nil => simp [SymBOrigTyOkList]
+        | cons e es'' ih_l =>
+          rw [List.length_cons, List.replicate_succ, SymBOrigTyOkList]
+          exact ⟨hrec e (.head _), ih_l (fun g hg => hrec g (.tail _ hg))⟩
+    | _ =>
+      cases es <;> (rw [restoreValRegions.eq_def, SymBOrigTyOk.eq_def]; try dsimp only [ovsStripPatterns, ovsStripPatternsCore]; try trivial)
+  | .bot _, τ, _, _ | .loanMut _ _, τ, _, _ | .ignored _, τ, _, _ | .sym _ _, τ, _, _
+  | .bool _, τ, _, _ | .int _ _, τ, _, _ | .char _, τ, _, _ | .fnDef _, τ, _, _
+  | .boxDerefPtr _ _, τ, _, _ | .borrowShr _ _, τ, _, _ | .borrowRes _ _, τ, _, _ | .borrowFake _, τ, _, _ => by
+    rw [SymBOrigTyOk.eq_def]; try dsimp only; try trivial
+termination_by v τ => (sizeOf v, sizeOf τ)
+decreasing_by
+  all_goals simp_wf
+  all_goals first
+    | (apply Prod.Lex.right; omega)
+    | (apply Prod.Lex.left; (try simp only [SymVal.tuple.sizeOf_spec, SymVal.variant.sizeOf_spec,
+        SymVal.array.sizeOf_spec, SymVal.slice.sizeOf_spec, List.cons.sizeOf_spec]); omega)
+
+private theorem ovr_eqUpToErasedRegions_trans {t₁ t₂ t₃ : SymTy}
+    (h12 : t₁.eqUpToErasedRegions t₂ = true) (h23 : t₂.eqUpToErasedRegions t₃ = true) :
+    t₁.eqUpToErasedRegions t₃ = true :=
+  (eqUpToErasedRegions_iff _ _).mpr (((eqUpToErasedRegions_iff _ _).mp h12).trans ((eqUpToErasedRegions_iff _ _).mp h23))
+
+private theorem ovr_ovsStripPatternsCore_eqUpToErasedRegions (t₁ t₂ : SymTy)
+    (heq : t₁.eqUpToErasedRegions t₂ = true) :
+    (ovsStripPatternsCore t₁).eqUpToErasedRegions (ovsStripPatternsCore t₂) = true := by
+  induction t₁ generalizing t₂ with
+  | pattern b₁ pat ih =>
+    obtain ⟨b₂, rfl, hbeq⟩ := ovr_eqUpToErasedRegions_pattern_left heq
+    simpa [ovsStripPatternsCore] using ih b₂ hbeq
+  | _ =>
+    cases t₂ with
+    | pattern _ _ => obtain ⟨_, h, _⟩ := ovr_eqUpToErasedRegions_pattern_right heq; cases h
+    | _ => simpa [ovsStripPatternsCore] using heq
+
+private theorem ovr_eqUpToErasedRegions_symm {t₁ t₂ : SymTy}
+    (h : t₁.eqUpToErasedRegions t₂ = true) : t₂.eqUpToErasedRegions t₁ = true :=
+  (eqUpToErasedRegions_iff _ _).mpr ((eqUpToErasedRegions_iff _ _).mp h).symm
+
+private theorem ovr_not_slice_eqUpToErasedRegions_array {el₁ el₂ : SymTy} {len : Nat}
+    (h : (SymTy.slice el₁).eqUpToErasedRegions (.array el₂ len) = true) : False := by
+  rw [eqUpToErasedRegions_iff, EqUpToRegions] at h; simp [SymTy.eraseAllRegions, SymTy.substRegion] at h
+
+private theorem ovr_isPlain_noSymB_noBorrowMut :
+    ∀ {v : SymVal}, v.isPlain = true → v.hasNoSymB = true ∧ ∀ ℓ, v.containsBorrowMut ℓ = false := by
+  intro v; induction v using SymVal.ind with
+  | bool _ | int _ _ | char _ | fnDef _ | boxDerefPtr _ _ | sym _ _ =>
+    intro _; exact ⟨by simp [SymVal.hasNoSymB], fun _ => by simp [SymVal.containsBorrowMut]⟩
+  | bot _ | ignored _ | loanMut _ _ | loanShr _ _ _ | borrowMut _ _ _ | borrowShr _ _
+  | borrowRes _ _ | borrowFake _ | symB _ _ =>
+    intro h; simp [SymVal.isPlain] at h
+  | box inner ih =>
+    intro h; have ⟨h1, h2⟩ := ih (by simpa [SymVal.isPlain] using h)
+    exact ⟨by simpa [SymVal.hasNoSymB] using h1, fun ℓ => by simpa [SymVal.containsBorrowMut] using h2 ℓ⟩
+  | tuple fs ih | variant _ _ _ fs ih | array _ fs ih | slice _ fs ih =>
+    intro h; simp only [SymVal.isPlain, List.all_eq_true, List.mem_attach, true_implies] at h
+    refine ⟨?_, fun ℓ => ?_⟩
+    · simp only [SymVal.hasNoSymB, Bool.not_eq_true', List.any_eq_false, List.mem_attach, Bool.not_eq_false, true_implies]
+      intro ⟨f, hf⟩; exact (ih f hf (h ⟨f, hf⟩)).1
+    · simp only [SymVal.containsBorrowMut, List.any_eq_false, List.mem_attach, Bool.not_eq_true, true_implies]
+      intro ⟨f, hf⟩; exact (ih f hf (h ⟨f, hf⟩)).2 ℓ
+
+private theorem ovr_array_eqUpToErasedRegions_len {el₁ el₂ : SymTy} {len₁ len₂ : Nat}
+    (h : (SymTy.array el₁ len₁).eqUpToErasedRegions (.array el₂ len₂) = true) : len₁ = len₂ := by
+  rw [eqUpToErasedRegions_iff, EqUpToRegions] at h
+  simp only [SymTy.eraseAllRegions, SymTy.substRegion, SymTy.array.injEq] at h; exact h.2
+
+private theorem ovr_cast_trans_symm {A B C : Type} (h₁ : A = B) (h₂ : B = C) (x : B) :
+    cast (h₁.trans h₂) (cast h₁.symm x) = cast h₂ x :=
+  eq_of_heq ((cast_heq _ _).trans ((cast_heq _ _).trans (cast_heq _ _).symm))
+
+private theorem ovr_evalSymVal_symB_symLeaf_aux {krate : Crate} {fd : FunDecl}
+    (opaqueAdts : List TypeDeclId)
+    (env : HiTypeEnv T GF Eff pc) (ctx : PolyTyCtx Eff krate fd)
+    (bridge : HiCarrierBridge env ctx) (adtCoh : AdtCodecBridgeCoh opaqueAdts env ctx bridge)
+    (sglob : StaticGlobalEnv T GF Eff pc) (sglobSig : StaticGlobalSig Eff krate fd ctx)
+    (Ω : SymState) (Γ : SymValTypedEnv T GF Eff pc) (Γ_symB : SymBValEnv)
+    (S : ShrLoanPin T GF Eff pc) (L : LLBC.Loan → LLBC.Loan)
+    (env_exec : SymExecEnv ctx) {vals_symB : SymValEnv ctx} (γt : LLBCThreadId)
+    {extShrLoans : Std.ExtTreeMap LLBC.Loan SymTy compare}
+    (coh : SymEnvCoherence opaqueAdts env ctx bridge sglob sglobSig Ω Γ Γ_symB S L env_exec vals_symB extShrLoans)
+    (hEraseRes : ∀ {τ₁ τ₂ : SymTy}, τ₁.eqUpToErasedRegions τ₂ = true → env.resolve? τ₁ = env.resolve? τ₂)
+    (hEraseCoh : ∀ {τ₁ τ₂ : SymTy} (_heq : τ₁.eqUpToErasedRegions τ₂ = true)
+      (hcar : ctx.carrier τ₁ = ctx.carrier τ₂) (H : HiTyRel T GF Eff pc)
+      (h₁ : env.resolve? τ₁ = some H) (h₂ : env.resolve? τ₂ = some H)
+      (a₁ : ctx.carrier τ₁) (b : H.HiTy),
+      bridge.rel τ₁ H h₁ a₁ b → bridge.rel τ₂ H h₂ (cast hcar a₁) b)
+    (hPatternTy : ∀ (base : SymTy) (pat : TypePattern) (H_b H_p : HiTyRel T GF Eff pc),
+      env.resolve? base = some H_b → env.resolve? (.pattern base pat) = some H_p →
+      H_p.semInterp.resolvedTy.ty = H_b.semInterp.resolvedTy.ty)
+    {v : SymVal} {τ : SymTy} {a_l1 : ctx.carrier τ}
+    (heval : EvalSymVal krate opaqueAdts ctx sglobSig Ω env_exec.vals v τ a_l1) :
+    ∀ (σ σ₁ : SymId) (τ_b τ₁ : SymTy), v = .symB σ τ_b →
+      SymStateContainsEnvSymBTy Ω σ τ_b → Ω.containsSymB σ →
+      ∀ (e : SymBValEntry), Γ_symB.get? σ = some e → e.valSym = .sym σ₁ τ₁ →
+      (ovsStripPatternsCore e.origTy).eqUpToErasedRegions (ovsStripPatternsCore τ) = true →
+      ∀ (b : SymValBinding T GF Eff pc) (v_llbc : LLBCVal)
+        (H_τ : HiTyRel T GF Eff pc) (hres_τ : env.resolve? τ = some H_τ),
+        Γ.get? σ₁ = some b →
+        b.H.semInterp.resolvedTy.ty = H_τ.semInterp.resolvedTy.ty →
+        b.H.ownRel γt b.val v_llbc ⊢@{IProp GF}
+          ∃ a_hi : H_τ.HiTy, ⌜bridge.rel τ H_τ hres_τ a_l1 a_hi⌝ ∗ H_τ.ownRel γt a_hi v_llbc := by
+  refine
+    @EvalSymVal.rec Eff krate opaqueAdts fd ctx sglobSig Ω env_exec.vals
+      (fun v τ a_l1 _ =>
+        ∀ (σ σ₁ : SymId) (τ_b τ₁ : SymTy), v = .symB σ τ_b →
+          SymStateContainsEnvSymBTy Ω σ τ_b → Ω.containsSymB σ →
+          ∀ (e : SymBValEntry), Γ_symB.get? σ = some e → e.valSym = .sym σ₁ τ₁ →
+          (ovsStripPatternsCore e.origTy).eqUpToErasedRegions (ovsStripPatternsCore τ) = true →
+          ∀ (b : SymValBinding T GF Eff pc) (v_llbc : LLBCVal)
+            (H_τ : HiTyRel T GF Eff pc) (hres_τ : env.resolve? τ = some H_τ),
+            Γ.get? σ₁ = some b →
+            b.H.semInterp.resolvedTy.ty = H_τ.semInterp.resolvedTy.ty →
+            b.H.ownRel γt b.val v_llbc ⊢@{IProp GF}
+              ∃ a_hi : H_τ.HiTy, ⌜bridge.rel τ H_τ hres_τ a_l1 a_hi⌝ ∗ H_τ.ownRel γt a_hi v_llbc)
+      (fun _ _ _ _ => True)
+      (fun _ _ _ _ => True)
+      ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_
+      v τ a_l1 heval
+  · intros; contradiction
+  · intros; contradiction
+  · intros; contradiction
+  · intros; contradiction
+  · intros; contradiction
+  · intros; contradiction
+  · intros; contradiction
+  · -- `symB`
+    intro σ τ' τ₀ a' hget heqTy heq_car σ' σ₁ τ_b τ₁ hv hc hΩ_sb e hget_e hev_sym hst_eq b v_llbc H_τ hres_τ hgb hty_eq
+    obtain ⟨rfl, rfl⟩ := SymVal.symB.inj hv
+    rcases coh.symBCoherent σ τ' hc with
+      ⟨e₀, a_b, heq_e, hget_e₀, heq_orig, henv_b, hev_e⟩ |
+      ⟨elemTy', len, e₀, _, _, _, rfl, heq_orig, hget_e₀, _, _, _, _, _⟩
+    · rw [hget_e] at hget_e₀; cases hget_e₀
+      rw [henv_b] at hget; injection hget with ha'; subst a_b
+      have heq_eτ : e.origTy.eqUpToErasedRegions τ₀ = true := heq_orig ▸ heqTy
+      have hres_orig : env.resolve? e.origTy = some H_τ := (hEraseRes heq_eτ).trans hres_τ
+      have hev_sym_cast : EvalSymVal krate opaqueAdts ctx sglobSig (Ω.withGhostStaticLoans extShrLoans) vals_symB (.sym σ₁ τ₁) e.origTy (cast heq_e.symm a') := by
+        rw [← hev_sym]; exact hev_e
+      have hsb_coh : OvrSymBindingCoh env ctx bridge Γ vals_symB σ₁ τ₁ :=
+        coh.symBPlainSymCoherent σ e σ₁ τ₁ hΩ_sb hget_e (Or.inl (by rw [hev_sym]; exact .sym))
+      refine (ovr_evalSymVal_sym_aux opaqueAdts env ctx bridge adtCoh sglobSig (Ω.withGhostStaticLoans extShrLoans) Γ vals_symB γt
+        hEraseRes hEraseCoh hPatternTy hev_sym_cast σ₁ τ₁ rfl hsb_coh b v_llbc H_τ hres_orig hgb hty_eq).trans ?_
+      iintro ⟨%a_hi, %hrel_o, Hown⟩
+      iexists a_hi; isplitr
+      · ipureintro; rw [← ovr_cast_trans_symm heq_e heq_car a']
+        exact hEraseCoh heq_eτ (heq_e.trans heq_car) H_τ hres_orig hres_τ (cast heq_e.symm a') a_hi hrel_o
+      · iexact Hown
+    · rw [hget_e] at hget_e₀; cases hget_e₀
+      have hs1 := ovr_ovsStripPatternsCore_eqUpToErasedRegions _ _ heq_orig
+      have hs2 := ovr_ovsStripPatternsCore_eqUpToErasedRegions _ _ heqTy
+      have hs3 := ovr_eqUpToErasedRegions_trans (ovr_eqUpToErasedRegions_symm hs1) (ovr_eqUpToErasedRegions_trans hst_eq (ovr_eqUpToErasedRegions_symm hs2))
+      exact False.elim (ovr_not_slice_eqUpToErasedRegions_array (ovr_eqUpToErasedRegions_symm hs3))
+  · intros; contradiction
+  · -- `symBSliceAsArray`
+    intro σ elemTy' elemTy len a' hget heqTy heq_car σ' σ₁ τ_b τ₁ hv hc hΩ_sb e hget_e hev_sym hst_eq b v_llbc H_τ hres_τ hgb hty_eq
+    obtain ⟨rfl, rfl⟩ := SymVal.symB.inj hv
+    rcases coh.symBCoherent σ (.slice elemTy') hc with
+      ⟨e₀, _, _, hget_e₀, heq_orig, _, _⟩ |
+      ⟨elemTy₀, len₀, e₀, _, a_arr, heq_e, hs_eq, heq_orig, hget_e₀, _, harr, _, _, hev_e⟩
+    · rw [hget_e] at hget_e₀; cases hget_e₀
+      rw [heq_orig] at hst_eq
+      exact False.elim (ovr_not_slice_eqUpToErasedRegions_array hst_eq)
+    · rw [hget_e] at hget_e₀; cases hget_e₀
+      cases hs_eq
+      have hlen_eq : len₀ = len := by
+        have hs1 := ovr_ovsStripPatternsCore_eqUpToErasedRegions _ _ heq_orig
+        have hs3 := ovr_eqUpToErasedRegions_trans (ovr_eqUpToErasedRegions_symm hs1) hst_eq
+        exact ovr_array_eqUpToErasedRegions_len hs3
+      subst hlen_eq
+      rw [harr] at hget; injection hget with ha'; subst ha'
+      have heq_arr : (SymTy.array elemTy' len₀).eqUpToErasedRegions (.array elemTy len₀) = true := by
+        simp only [SymTy.eqUpToErasedRegions, SymTy.eraseAllRegions, SymTy.substRegion, beq_iff_eq]
+        congr 1; exact (eqUpToErasedRegions_iff _ _).mp heqTy
+      have heq_eτ : e.origTy.eqUpToErasedRegions (.array elemTy len₀) = true :=
+        ovr_eqUpToErasedRegions_trans heq_orig heq_arr
+      have hres_orig : env.resolve? e.origTy = some H_τ := (hEraseRes heq_eτ).trans hres_τ
+      have hev_sym_cast : EvalSymVal krate opaqueAdts ctx sglobSig (Ω.withGhostStaticLoans extShrLoans) vals_symB (.sym σ₁ τ₁) e.origTy (cast heq_e.symm a_arr) := by
+        rw [← hev_sym]; exact hev_e
+      have hsb_coh : OvrSymBindingCoh env ctx bridge Γ vals_symB σ₁ τ₁ :=
+        coh.symBPlainSymCoherent σ e σ₁ τ₁ hΩ_sb hget_e (Or.inl (by rw [hev_sym]; exact .sym))
+      refine (ovr_evalSymVal_sym_aux opaqueAdts env ctx bridge adtCoh sglobSig (Ω.withGhostStaticLoans extShrLoans) Γ vals_symB γt
+        hEraseRes hEraseCoh hPatternTy hev_sym_cast σ₁ τ₁ rfl hsb_coh b v_llbc H_τ hres_orig hgb hty_eq).trans ?_
+      iintro ⟨%a_hi, %hrel_o, Hown⟩
+      iexists a_hi; isplitr
+      · ipureintro; rw [← ovr_cast_trans_symm heq_e heq_car a_arr]
+        exact hEraseCoh heq_eτ (heq_e.trans heq_car) H_τ hres_orig hres_τ (cast heq_e.symm a_arr) a_hi hrel_o
+      · iexact Hown
+  · intros; contradiction
+  · intros; contradiction
+  · intros; contradiction
+  · intros; contradiction
+  · intros; contradiction
+  · intros; contradiction
+  · intros; contradiction
+  · intros; contradiction
+  · intros; contradiction
+  · intros; contradiction
+  · intros; contradiction
+  · intros; contradiction
+  · -- `pattern`
+    intro v₀ base pat a₀ hbase heq_pat ih σ σ₁ τ_b τ₁ hv hc hΩ_sb e hget_e hev_sym hst_eq b v_llbc H_τ hres_τ hgb hty_eq
+    have hres0 := hres_τ
+    dsimp only [HiTypeEnv.resolve?] at hres0; rw [resolveSymHiTyRel?_pattern] at hres0
+    cases hb : resolveSymHiTyRel? env base with
+    | none => rw [hb] at hres0; cases hres0
+    | some H_base =>
+      have hpty := hPatternTy base pat H_base H_τ hb hres_τ
+      have hst_base : (ovsStripPatternsCore e.origTy).eqUpToErasedRegions (ovsStripPatternsCore base) = true := by
+        simpa [ovsStripPatternsCore] using hst_eq
+      refine (ih σ σ₁ τ_b τ₁ hv hc hΩ_sb e hget_e hev_sym hst_base b v_llbc H_base hb hgb (hty_eq.trans hpty)).trans ?_
+      iintro ⟨%b_base, %hrel_base, Hown_base⟩
+      have hcast_eq : cast heq_pat a₀ = cast (ctx.carrier_pattern base pat).symm a₀ := rfl
+      rw [hcast_eq]
+      iapply (adtCoh.pattern_pack_rel γt base pat H_base H_τ hb hres_τ a₀ b_base v_llbc hrel_base)
+      iexact Hown_base
+  · intros; contradiction
+  · intros; contradiction
+  · intros; trivial
+  · intros; trivial
+  · intros; trivial
+  · intros; trivial
+  · intros; trivial
+
+private theorem ovr_evalSymVal_symB_aux {krate : Crate} {fd : FunDecl}
+    (opaqueAdts : List TypeDeclId)
+    (env : HiTypeEnv T GF Eff pc) (ctx : PolyTyCtx Eff krate fd)
+    (bridge : HiCarrierBridge env ctx) (adtCoh : AdtCodecBridgeCoh opaqueAdts env ctx bridge)
+    (sglob : StaticGlobalEnv T GF Eff pc) (sglobSig : StaticGlobalSig Eff krate fd ctx)
+    (Ω : SymState) (Γ : SymValTypedEnv T GF Eff pc) (Γ_symB : SymBValEnv)
+    (S : ShrLoanPin T GF Eff pc) (L : LLBC.Loan → LLBC.Loan)
+    (env_exec : SymExecEnv ctx) {vals_symB : SymValEnv ctx} (γt : LLBCThreadId)
+    {extShrLoans : Std.ExtTreeMap LLBC.Loan SymTy compare}
+    (coh : SymEnvCoherence opaqueAdts env ctx bridge sglob sglobSig Ω Γ Γ_symB S L env_exec vals_symB extShrLoans)
+    (hEraseRes : ∀ {τ₁ τ₂ : SymTy}, τ₁.eqUpToErasedRegions τ₂ = true → env.resolve? τ₁ = env.resolve? τ₂)
+    (hEraseCoh : ∀ {τ₁ τ₂ : SymTy} (_heq : τ₁.eqUpToErasedRegions τ₂ = true)
+      (hcar : ctx.carrier τ₁ = ctx.carrier τ₂) (H : HiTyRel T GF Eff pc)
+      (h₁ : env.resolve? τ₁ = some H) (h₂ : env.resolve? τ₂ = some H)
+      (a₁ : ctx.carrier τ₁) (b : H.HiTy),
+      bridge.rel τ₁ H h₁ a₁ b → bridge.rel τ₂ H h₂ (cast hcar a₁) b)
+    (hPatternTy : ∀ (base : SymTy) (pat : TypePattern) (H_b H_p : HiTyRel T GF Eff pc),
+      env.resolve? base = some H_b → env.resolve? (.pattern base pat) = some H_p →
+      H_p.semInterp.resolvedTy.ty = H_b.semInterp.resolvedTy.ty)
+    (hTupResolves : ∀ elems H, elems ≠ [] → env.resolve? (.tuple elems) = some H →
+      ∃ (fs : FieldHiList T GF Eff pc) (tupSem : SemTyInterp T GF pc)
+        (br : TupleSemBridge pc fs tupSem),
+        H = tupleHiTyRelWithSem fs tupSem br ∧ FieldHiListResolved env elems fs)
+    (hStructResolves : ∀ id rs ts cs trs fieldTys H,
+      structAdtFields? krate opaqueAdts id rs ts cs trs ctx.aliasFuel = some (none, fieldTys) →
+      env.resolve? (.adt id rs ts cs trs) = some H →
+      ∃ (fs : FieldHiList T GF Eff pc) (tupSem : SemTyInterp T GF pc)
+        (br : TupleSemBridge pc fs tupSem),
+        structFieldSymTys? env.krate id rs ts cs trs = some fieldTys ∧
+        ∃ (_iso : HiTyRelIso H (tupleHiTyRelWithSem fs tupSem br)),
+          FieldHiListResolved env fieldTys fs)
+    (hEnumResolves : ∀ id vid disc rs ts cs trs vd fieldTys H,
+      enumAdtVariantFields? krate opaqueAdts id rs ts cs trs vid (some disc) ctx.aliasFuel = some (vd, fieldTys) →
+      env.resolve? (.adt id rs ts cs trs) = some H →
+      ∃ (vars : List (EnumVariantHiSpec T GF Eff pc)) (hne : 0 < vars.length)
+        (enumSem : SemTyInterp T GF pc) (br : EnumSemBridge pc vars enumSem) (vidFin : Fin vars.length),
+        (vars[vidFin]).disc = disc ∧
+        enumVariantFieldSymTys? env.krate id vid disc rs ts cs trs = some fieldTys ∧
+        ∃ (_iso : HiTyRelIso H (enumHiTyRelWithSem vars hne enumSem br)),
+          FieldHiListResolved env fieldTys (vars[vidFin]).fields)
+    {v : SymVal} {τ : SymTy} {a_l1 : ctx.carrier τ}
+    (heval : EvalSymVal krate opaqueAdts ctx sglobSig Ω env_exec.vals v τ a_l1) :
+    ∀ (σ : SymId) (τ_b : SymTy), v = .symB σ τ_b →
+      SymStateContainsEnvSymBTy Ω σ τ_b →
+      Ω.containsSymB σ →
+      (∀ e : SymBValEntry, Γ_symB.get? σ = some e →
+        e.valSym.isPlain = true ∧ boxDerefPtrPlacesInVal e.valSym = [] ∧
+        (ovsStripPatternsCore e.origTy).eqUpToErasedRegions (ovsStripPatternsCore τ) = true) →
+      ∀ (F : BorShrFracMap) (v_llbc : LLBCVal) (H : HiTyRel T GF Eff pc)
+        (hres : env.resolve? τ = some H),
+        OwnValLoanFrac env L Γ Γ_symB S γt F (.symB σ τ_b) τ v_llbc ⊢@{IProp GF}
+          ∃ a_hi : H.HiTy, ⌜bridge.rel τ H hres a_l1 a_hi⌝ ∗ H.ownRel γt a_hi v_llbc := by
+  refine
+    @EvalSymVal.rec Eff krate opaqueAdts fd ctx sglobSig Ω env_exec.vals
+      (fun v τ a_l1 _ =>
+        ∀ (σ : SymId) (τ_b : SymTy), v = .symB σ τ_b →
+          SymStateContainsEnvSymBTy Ω σ τ_b →
+          Ω.containsSymB σ →
+          (∀ e : SymBValEntry, Γ_symB.get? σ = some e →
+            e.valSym.isPlain = true ∧ boxDerefPtrPlacesInVal e.valSym = [] ∧
+            (ovsStripPatternsCore e.origTy).eqUpToErasedRegions (ovsStripPatternsCore τ) = true) →
+          ∀ (F : BorShrFracMap) (v_llbc : LLBCVal) (H : HiTyRel T GF Eff pc)
+            (hres : env.resolve? τ = some H),
+            OwnValLoanFrac env L Γ Γ_symB S γt F (.symB σ τ_b) τ v_llbc ⊢@{IProp GF}
+              ∃ a_hi : H.HiTy, ⌜bridge.rel τ H hres a_l1 a_hi⌝ ∗ H.ownRel γt a_hi v_llbc)
+      (fun _ _ _ _ => True)
+      (fun _ _ _ _ => True)
+      ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_
+      v τ a_l1 heval
+  · intros; contradiction
+  · intros; contradiction
+  · intros; contradiction
+  · intros; contradiction
+  · intros; contradiction
+  · intros; contradiction
+  · intros; contradiction
+  · -- `symB`
+    intro σ τ' τ₀ a' hget heqTy heq_car σ' τ_b hv hc hΩ_sb hpl F v_llbc H hres
+    obtain ⟨rfl, rfl⟩ := SymVal.symB.inj hv
+    rcases coh.symBCoherent σ τ' hc with
+      ⟨e, a_b, heq_e, hget_e, heq_orig, henv_b, hev_e⟩ |
+      ⟨elemTy', len, e, _, _, _, rfl, heq_orig, hget_e, _, _, _, _, _⟩
+    · rw [henv_b] at hget; injection hget with ha'; subst a_b
+      obtain ⟨h_isPl, h_nbd, _⟩ := hpl e hget_e
+      have heq_eτ : e.origTy.eqUpToErasedRegions τ₀ = true :=
+        heq_orig ▸ heqTy
+      have hres_orig : env.resolve? e.origTy = some H := (hEraseRes heq_eτ).trans hres
+      refine (OwnValLoanFrac_symB_iff env L Γ Γ_symB S γt F σ τ' τ₀ v_llbc).1.trans ?_
+      iintro ⟨%e', %hget', Hinner_core, _Hsb⟩
+      rw [hget_e] at hget'; cases hget'
+      ihave Hinner := (ownValLoanFracCore_false_iff_of_noBorrowMut env L Γ Γ_symB S γt e.fracMap e.valSym τ₀ v_llbc
+        (ovr_isPlain_noSymB_noBorrowMut h_isPl).1 (ovr_isPlain_noSymB_noBorrowMut h_isPl).2).1 $$ Hinner_core
+      ihave Horig := ovr_ownValLoanFrac_plain_eqUpToErasedRegions env L Γ Γ_symB S γt
+        hEraseRes e.valSym h_isPl h_nbd e.fracMap τ₀ e.origTy v_llbc
+        (ovr_eqUpToErasedRegions_symm heq_eτ) $$ Hinner
+      icases (ovr_ownValLoanFrac_evalSymVal_rec opaqueAdts env ctx bridge adtCoh sglobSig (Ω.withGhostStaticLoans extShrLoans) Γ Γ_symB S L
+        vals_symB γt hEraseRes hEraseCoh hPatternTy hTupResolves hStructResolves hEnumResolves
+        hev_e h_isPl h_nbd (fun σ₁ τ₁ hs => coh.symBPlainSymCoherent σ e σ₁ τ₁ hΩ_sb hget_e (Or.inl hs))
+        e.fracMap v_llbc H hres_orig) $$ Horig with ⟨%a_hi, %hrel_o, Hown⟩
+      iexists a_hi; isplitr
+      · ipureintro; rw [← ovr_cast_trans_symm heq_e heq_car a']
+        exact hEraseCoh heq_eτ (heq_e.trans heq_car) H hres_orig hres (cast heq_e.symm a') a_hi hrel_o
+      · iexact Hown
+    · have hs1 := ovr_ovsStripPatternsCore_eqUpToErasedRegions _ _ heq_orig
+      have hs2 := ovr_ovsStripPatternsCore_eqUpToErasedRegions _ _ heqTy
+      have hs3 := ovr_eqUpToErasedRegions_trans (ovr_eqUpToErasedRegions_symm hs1)
+        (ovr_eqUpToErasedRegions_trans (hpl e hget_e).2.2 (ovr_eqUpToErasedRegions_symm hs2))
+      exact False.elim (ovr_not_slice_eqUpToErasedRegions_array (ovr_eqUpToErasedRegions_symm hs3))
+  · intros; contradiction
+  · -- `symBSliceAsArray`
+    intro σ elemTy' elemTy len a' hget heqTy heq_car σ' τ_b hv hc hΩ_sb hpl F v_llbc H hres
+    obtain ⟨rfl, rfl⟩ := SymVal.symB.inj hv
+    rcases coh.symBCoherent σ (.slice elemTy') hc with
+      ⟨e, _, _, hget_e, heq_orig, _, _⟩ |
+      ⟨elemTy₀, len₀, e, _, a_arr, heq_e, hs_eq, heq_orig, hget_e, _, harr, _, _, hev_e⟩
+    · have hs3 := heq_orig ▸ (hpl e hget_e).2.2
+      exact False.elim (ovr_not_slice_eqUpToErasedRegions_array hs3)
+    · cases hs_eq
+      have hlen_eq : len₀ = len := by
+        have hs1 := ovr_ovsStripPatternsCore_eqUpToErasedRegions _ _ heq_orig
+        have hs3 := ovr_eqUpToErasedRegions_trans (ovr_eqUpToErasedRegions_symm hs1) (hpl e hget_e).2.2
+        exact ovr_array_eqUpToErasedRegions_len hs3
+      subst hlen_eq
+      rw [harr] at hget; injection hget with ha'; subst ha'
+      obtain ⟨h_isPl, h_nbd, _⟩ := hpl e hget_e
+      have heq_arr : (SymTy.array elemTy' len₀).eqUpToErasedRegions (.array elemTy len₀) = true := by
+        simp only [SymTy.eqUpToErasedRegions, SymTy.eraseAllRegions, SymTy.substRegion, beq_iff_eq]
+        congr 1; exact (eqUpToErasedRegions_iff _ _).mp heqTy
+      have heq_eτ : e.origTy.eqUpToErasedRegions (.array elemTy len₀) = true :=
+        ovr_eqUpToErasedRegions_trans heq_orig heq_arr
+      have hres_orig : env.resolve? e.origTy = some H := (hEraseRes heq_eτ).trans hres
+      refine (OwnValLoanFrac_symB_iff env L Γ Γ_symB S γt F σ (.slice elemTy') (.array elemTy len₀) v_llbc).1.trans ?_
+      iintro ⟨%e', %hget', Hinner_core, _Hsb⟩
+      rw [hget_e] at hget'; cases hget'
+      ihave Hinner := (ownValLoanFracCore_false_iff_of_noBorrowMut env L Γ Γ_symB S γt e.fracMap e.valSym (.array elemTy len₀) v_llbc
+        (ovr_isPlain_noSymB_noBorrowMut h_isPl).1 (ovr_isPlain_noSymB_noBorrowMut h_isPl).2).1 $$ Hinner_core
+      ihave Horig := ovr_ownValLoanFrac_plain_eqUpToErasedRegions env L Γ Γ_symB S γt
+        hEraseRes e.valSym h_isPl h_nbd e.fracMap (.array elemTy len₀) e.origTy v_llbc
+        (ovr_eqUpToErasedRegions_symm heq_eτ) $$ Hinner
+      icases (ovr_ownValLoanFrac_evalSymVal_rec opaqueAdts env ctx bridge adtCoh sglobSig (Ω.withGhostStaticLoans extShrLoans) Γ Γ_symB S L
+        vals_symB γt hEraseRes hEraseCoh hPatternTy hTupResolves hStructResolves hEnumResolves
+        hev_e h_isPl h_nbd (fun σ₁ τ₁ hs => coh.symBPlainSymCoherent σ e σ₁ τ₁ hΩ_sb hget_e (Or.inl hs))
+        e.fracMap v_llbc H hres_orig) $$ Horig with ⟨%a_hi, %hrel_o, Hown⟩
+      iexists a_hi; isplitr
+      · ipureintro; rw [← ovr_cast_trans_symm heq_e heq_car a_arr]
+        exact hEraseCoh heq_eτ (heq_e.trans heq_car) H hres_orig hres (cast heq_e.symm a_arr) a_hi hrel_o
+      · iexact Hown
+  · intros; contradiction
+  · intros; contradiction
+  · intros; contradiction
+  · intros; contradiction
+  · intros; contradiction
+  · intros; contradiction
+  · intros; contradiction
+  · intros; contradiction
+  · intros; contradiction
+  · intros; contradiction
+  · intros; contradiction
+  · intros; contradiction
+  · -- `pattern`
+    intro v₀ base pat a₀ hbase heq_pat ih σ τ_b hv hc hΩ_sb hpl F v_llbc H hres
+    refine (OwnValLoanFrac_symB_iff env L Γ Γ_symB S γt F σ τ_b (.pattern base pat) v_llbc).1.trans ?_
+    iintro ⟨%e', %hget', Hinner_core, Hsb⟩
+    obtain ⟨h_isPl, h_nbd, hst_eq⟩ := hpl e' hget'
+    ihave Hinner := (ownValLoanFracCore_false_iff_of_noBorrowMut env L Γ Γ_symB S γt e'.fracMap e'.valSym (.pattern base pat) v_llbc
+      (ovr_isPlain_noSymB_noBorrowMut h_isPl).1 (ovr_isPlain_noSymB_noBorrowMut h_isPl).2).1 $$ Hinner_core
+    by_cases hsym : ∃ σ₁ τ₁, e'.valSym = .sym σ₁ τ₁
+    · rcases hsym with ⟨σ₁, τ₁, he_sym⟩
+      irevert Hinner; rw [he_sym]; iintro Hinner
+      icases (OwnValLoanFrac_sym_of_resolve_iff env L Γ Γ_symB S γt e'.fracMap σ₁ τ₁ (.pattern base pat) v_llbc hres).1 $$ Hinner with
+        ⟨%a_hi, %hb_p, Hown⟩
+      obtain ⟨b, hgb, rfl, rfl⟩ := hb_p
+      iapply (ovr_evalSymVal_symB_symLeaf_aux opaqueAdts env ctx bridge adtCoh sglob sglobSig Ω Γ Γ_symB S L
+        env_exec γt coh hEraseRes hEraseCoh hPatternTy (.pattern hbase heq_pat) σ σ₁ τ_b τ₁
+        hv hc hΩ_sb e' hget' he_sym hst_eq b v_llbc b.H hres hgb rfl)
+      iexact Hown
+    · have hnot : ∀ t ℓ σ₀ snap, e'.valSym ≠ .bot t ∧ e'.valSym ≠ .loanMut ℓ t ∧ e'.valSym ≠ .ignored t ∧
+          e'.valSym ≠ .sym σ₀ t ∧ e'.valSym ≠ .symB σ₀ t ∧ e'.valSym ≠ .loanShr ℓ snap := by
+        intro t ℓ σ₀ snap
+        refine ⟨?_, ?_, ?_, ?_, ?_, ?_⟩ <;> intro h <;> rw [h] at h_isPl
+        · simp [SymVal.isPlain] at h_isPl
+        · simp [SymVal.isPlain] at h_isPl
+        · simp [SymVal.isPlain] at h_isPl
+        · exact hsym ⟨σ₀, t, h⟩
+        · simp [SymVal.isPlain] at h_isPl
+        · simp [SymVal.isPlain] at h_isPl
+      have hres0 := hres
+      dsimp only [HiTypeEnv.resolve?] at hres0; rw [resolveSymHiTyRel?_pattern] at hres0
+      cases hb : resolveSymHiTyRel? env base with
+      | none => rw [hb] at hres0; cases hres0
+      | some H_base =>
+        ihave Hbase_v := (OwnValLoanFrac_pattern_iff env L Γ Γ_symB S γt e'.fracMap e'.valSym base pat v_llbc hnot).1 $$ Hinner
+        ihave Hbase_v_core := OwnValLoanFrac_to_core_false env L Γ Γ_symB S γt e'.fracMap e'.valSym base v_llbc
+          (ovr_isPlain_noSymB_noBorrowMut h_isPl).1 $$ Hbase_v
+        ihave Hbase_sb := (OwnValLoanFrac_symB_of_get?_iff env L Γ Γ_symB S γt F σ τ_b base v_llbc hget').2 $$ [Hbase_v_core Hsb]
+        · iframe Hbase_v_core Hsb
+        have hpl_base : ∀ e : SymBValEntry, Γ_symB.get? σ = some e →
+            e.valSym.isPlain = true ∧ boxDerefPtrPlacesInVal e.valSym = [] ∧
+            (ovsStripPatternsCore e.origTy).eqUpToErasedRegions (ovsStripPatternsCore base) = true := fun e hg => by
+          have hh := hpl e hg; exact ⟨hh.1, hh.2.1, by simpa [ovsStripPatternsCore] using hh.2.2⟩
+        icases (ih σ τ_b hv hc hΩ_sb hpl_base F v_llbc H_base hb) $$ Hbase_sb with ⟨%b_base, %hrel_base, Hown_base⟩
+        have hcast_eq : cast heq_pat a₀ = cast (ctx.carrier_pattern base pat).symm a₀ := rfl
+        rw [hcast_eq]
+        iapply (adtCoh.pattern_pack_rel γt base pat H_base H hb hres a₀ b_base v_llbc hrel_base)
+        iexact Hown_base
+  · intros; contradiction
+  · intros; contradiction
+  · intros; trivial
+  · intros; trivial
+  · intros; trivial
+  · intros; trivial
+  · intros; trivial
+
+/-- Bridge `.symB σ τ_b` under `SymEnvCoherence ... env_exec vals_symB` (using `coh.symBCoherent`,
+    `coh.symBPlainSymCoherent` on `vals_symB`, and region-erasure invariance) to `(a_hi : H.HiTy)`
+    satisfying `bridge.rel τ H hres a_l1 a_hi` and `H.ownRel γt a_hi v_llbc` (covering `symB`,
+    `symBSliceAsArray` after unsized `endMutLoan`, and `pattern` with zero `e.origTy = τ` or
+    `hnoSliceCoerce` premises). -/
+theorem OwnValLoanFrac_evalSymVal_symB_to_hiOwnRel {krate : Crate} {fd : FunDecl}
+    (opaqueAdts : List TypeDeclId)
+    (env : HiTypeEnv T GF Eff pc) (ctx : PolyTyCtx Eff krate fd)
+    (bridge : HiCarrierBridge env ctx) (adtCoh : AdtCodecBridgeCoh opaqueAdts env ctx bridge)
+    (sglob : StaticGlobalEnv T GF Eff pc) (sglobSig : StaticGlobalSig Eff krate fd ctx)
+    (Ω : SymState) (Γ : SymValTypedEnv T GF Eff pc) (Γ_symB : SymBValEnv)
+    (S : ShrLoanPin T GF Eff pc) (L : LLBC.Loan → LLBC.Loan)
+    (env_exec : SymExecEnv ctx) {vals_symB : SymValEnv ctx} (γt : LLBCThreadId)
+    {extShrLoans : Std.ExtTreeMap LLBC.Loan SymTy compare}
+    (coh : SymEnvCoherence opaqueAdts env ctx bridge sglob sglobSig Ω Γ Γ_symB S L env_exec vals_symB extShrLoans)
+    (hEraseRes : ∀ {τ₁ τ₂ : SymTy}, τ₁.eqUpToErasedRegions τ₂ = true → env.resolve? τ₁ = env.resolve? τ₂)
+    (hEraseCoh : ∀ {τ₁ τ₂ : SymTy} (_heq : τ₁.eqUpToErasedRegions τ₂ = true)
+      (hcar : ctx.carrier τ₁ = ctx.carrier τ₂) (H : HiTyRel T GF Eff pc)
+      (h₁ : env.resolve? τ₁ = some H) (h₂ : env.resolve? τ₂ = some H)
+      (a₁ : ctx.carrier τ₁) (b : H.HiTy),
+      bridge.rel τ₁ H h₁ a₁ b → bridge.rel τ₂ H h₂ (cast hcar a₁) b)
+    (hPatternTy : ∀ (base : SymTy) (pat : TypePattern) (H_b H_p : HiTyRel T GF Eff pc),
+      env.resolve? base = some H_b → env.resolve? (.pattern base pat) = some H_p →
+      H_p.semInterp.resolvedTy.ty = H_b.semInterp.resolvedTy.ty)
+    (hTupResolves : ∀ elems H, elems ≠ [] → env.resolve? (.tuple elems) = some H →
+      ∃ (fs : FieldHiList T GF Eff pc) (tupSem : SemTyInterp T GF pc)
+        (br : TupleSemBridge pc fs tupSem),
+        H = tupleHiTyRelWithSem fs tupSem br ∧ FieldHiListResolved env elems fs)
+    (hStructResolves : ∀ id rs ts cs trs fieldTys H,
+      structAdtFields? krate opaqueAdts id rs ts cs trs ctx.aliasFuel = some (none, fieldTys) →
+      env.resolve? (.adt id rs ts cs trs) = some H →
+      ∃ (fs : FieldHiList T GF Eff pc) (tupSem : SemTyInterp T GF pc)
+        (br : TupleSemBridge pc fs tupSem),
+        structFieldSymTys? env.krate id rs ts cs trs = some fieldTys ∧
+        ∃ (_iso : HiTyRelIso H (tupleHiTyRelWithSem fs tupSem br)),
+          FieldHiListResolved env fieldTys fs)
+    (hEnumResolves : ∀ id vid disc rs ts cs trs vd fieldTys H,
+      enumAdtVariantFields? krate opaqueAdts id rs ts cs trs vid (some disc) ctx.aliasFuel = some (vd, fieldTys) →
+      env.resolve? (.adt id rs ts cs trs) = some H →
+      ∃ (vars : List (EnumVariantHiSpec T GF Eff pc)) (hne : 0 < vars.length)
+        (enumSem : SemTyInterp T GF pc) (br : EnumSemBridge pc vars enumSem) (vidFin : Fin vars.length),
+        (vars[vidFin]).disc = disc ∧
+        enumVariantFieldSymTys? env.krate id vid disc rs ts cs trs = some fieldTys ∧
+        ∃ (_iso : HiTyRelIso H (enumHiTyRelWithSem vars hne enumSem br)),
+          FieldHiListResolved env fieldTys (vars[vidFin]).fields)
+    {σ : SymId} {τ_b τ : SymTy} {a_l1 : ctx.carrier τ}
+    (heval : EvalSymVal krate opaqueAdts ctx sglobSig Ω env_exec.vals (.symB σ τ_b) τ a_l1)
+    (hc : SymStateContainsEnvSymBTy Ω σ τ_b)
+    (hpl : ∀ e : SymBValEntry, Γ_symB.get? σ = some e →
+      e.valSym.isPlain = true ∧ boxDerefPtrPlacesInVal e.valSym = [] ∧
+      (ovsStripPatternsCore e.origTy).eqUpToErasedRegions (ovsStripPatternsCore τ) = true)
+    (F : BorShrFracMap) (v_llbc : LLBCVal) {H : HiTyRel T GF Eff pc}
+    (hres : env.resolve? τ = some H) :
+    OwnValLoanFrac env L Γ Γ_symB S γt F (.symB σ τ_b) τ v_llbc ⊢@{IProp GF}
+      ∃ a_hi : H.HiTy, ⌜bridge.rel τ H hres a_l1 a_hi⌝ ∗ H.ownRel γt a_hi v_llbc := by
+  have hΩ_sb : Ω.containsSymB σ := by
+    have toSB : ∀ {v : SymVal}, symValContainsSymBTy σ τ_b v → v.containsSymB σ = true := by
+      intro v hv; induction hv with
+      | symB => simp [SymVal.containsSymB]
+      | box _ ih | borrowMut _ ih | loanShr _ ih => simpa [SymVal.containsSymB] using ih
+      | tuple hm _ ih | variant hm _ ih | array hm _ ih | slice hm _ ih =>
+        simp only [SymVal.containsSymB, List.any_eq_true, List.mem_attach, true_and, Subtype.exists]
+        exact ⟨_, hm, ih⟩
+    rcases hc with ⟨x, v, hx, hv⟩ | ⟨u, v, hu, hv⟩ | ⟨A, hA, ⟨ℓ, v, hbm, hv⟩ | ⟨ℓ, snap, hsn, hv⟩⟩
+    · exact Or.inl ⟨x, v, hx, toSB hv⟩
+    · exact Or.inr (Or.inl ⟨u, v, hu, toSB hv⟩)
+    · exact Or.inr (Or.inr ⟨A, hA, List.any_eq_true.mpr
+        ⟨.borrowMut ℓ v, hbm, by simpa [AbsProjEntry.containsSymB] using toSB hv⟩⟩)
+    · exact Or.inr (Or.inr ⟨A, hA, List.any_eq_true.mpr
+        ⟨.loanShr ℓ snap, hsn, by simpa [AbsProjEntry.containsSymB] using toSB hv⟩⟩)
+  exact ovr_evalSymVal_symB_aux opaqueAdts env ctx bridge adtCoh sglob sglobSig Ω Γ Γ_symB S L
     env_exec γt coh hEraseRes hEraseCoh hPatternTy hTupResolves hStructResolves hEnumResolves
-    heval hpl hnbd hSyms F v_llbc H hres)
+    heval σ τ_b rfl hc hΩ_sb hpl F v_llbc H hres
 
 end UnsizedEndAndEvalSymVal
 
@@ -2384,8 +3072,9 @@ private example {T : Type} [Target T] {GF : BundledGFunctors} {hlc : HasLC}
       (sglob : StaticGlobalEnv T GF Eff pc) (sglobSig : StaticGlobalSig Eff krate fd ctx)
       (Ω : SymState) (Γ : SymValTypedEnv T GF Eff pc) (Γ_symB : SymBValEnv)
       (S : ShrLoanPin T GF Eff pc) (L : LLBC.Loan → LLBC.Loan)
-      (env_exec : SymExecEnv ctx) (γt : LLBCThreadId),
-      SymEnvCoherence opaqueAdts env ctx bridge sglob sglobSig Ω Γ Γ_symB S L env_exec →
+      (env_exec : SymExecEnv ctx) (vals_symB : SymValEnv ctx) (γt : LLBCThreadId)
+      {extShrLoans : Std.ExtTreeMap LLBC.Loan SymTy compare},
+      SymEnvCoherence opaqueAdts env ctx bridge sglob sglobSig Ω Γ Γ_symB S L env_exec vals_symB extShrLoans →
       (∀ {τ₁ τ₂ : SymTy}, τ₁.eqUpToErasedRegions τ₂ = true → env.resolve? τ₁ = env.resolve? τ₂) →
       (∀ {τ₁ τ₂ : SymTy} (_heq : τ₁.eqUpToErasedRegions τ₂ = true)
         (hcar : ctx.carrier τ₁ = ctx.carrier τ₂) (H : HiTyRel T GF Eff pc)
@@ -2405,7 +3094,8 @@ private example {T : Type} [Target T] {GF : BundledGFunctors} {hlc : HasLC}
         ∃ (fs : FieldHiList T GF Eff pc) (tupSem : SemTyInterp T GF pc)
           (br : TupleSemBridge pc fs tupSem),
           structFieldSymTys? env.krate id rs ts cs trs = some fieldTys ∧
-          H = tupleHiTyRelWithSem fs tupSem br ∧ FieldHiListResolved env fieldTys fs) →
+          ∃ (_iso : HiTyRelIso H (tupleHiTyRelWithSem fs tupSem br)),
+            FieldHiListResolved env fieldTys fs) →
       (∀ id vid disc rs ts cs trs vd fieldTys H,
         enumAdtVariantFields? krate opaqueAdts id rs ts cs trs vid (some disc) ctx.aliasFuel = some (vd, fieldTys) →
         env.resolve? (.adt id rs ts cs trs) = some H →
@@ -2413,7 +3103,8 @@ private example {T : Type} [Target T] {GF : BundledGFunctors} {hlc : HasLC}
           (enumSem : SemTyInterp T GF pc) (br : EnumSemBridge pc vars enumSem) (vidFin : Fin vars.length),
           (vars[vidFin]).disc = disc ∧
           enumVariantFieldSymTys? env.krate id vid disc rs ts cs trs = some fieldTys ∧
-          H = enumHiTyRelWithSem vars hne enumSem br ∧ FieldHiListResolved env fieldTys (vars[vidFin]).fields) →
+          ∃ (_iso : HiTyRelIso H (enumHiTyRelWithSem vars hne enumSem br)),
+            FieldHiListResolved env fieldTys (vars[vidFin]).fields) →
       ∀ {v : SymVal} {τ : SymTy} {a_l1 : ctx.carrier τ},
         EvalSymVal krate opaqueAdts ctx sglobSig Ω env_exec.vals v τ a_l1 →
         v.isPlain = true → boxDerefPtrPlacesInVal v = [] →
@@ -2422,10 +3113,67 @@ private example {T : Type} [Target T] {GF : BundledGFunctors} {hlc : HasLC}
           (hres : env.resolve? τ = some H),
           OwnValLoanFrac env L Γ Γ_symB S γt F v τ v_llbc ⊢@{IProp GF}
             ∃ a_hi : H.HiTy, ⌜bridge.rel τ H hres a_l1 a_hi⌝ ∗ H.ownRel γt a_hi v_llbc :=
-  fun _ _ _ env ctx bridge adtCoh sglob sglobSig Ω Γ Γ_symB S L env_exec γt
+  fun _ _ _ env ctx bridge adtCoh sglob sglobSig Ω Γ Γ_symB S L env_exec _ γt {_}
       coh hEraseRes hEraseCoh hPatternTy hTup hStruct hEnum _ _ _ heval hpl hnbd hSyms F v_llbc _ hres =>
     OwnValLoanFrac_evalSymVal_to_hiOwnRel _ env ctx bridge adtCoh sglob sglobSig Ω Γ Γ_symB S L
       env_exec γt coh hEraseRes hEraseCoh hPatternTy hTup hStruct hEnum heval hpl hnbd hSyms F v_llbc hres
+
+private example {T : Type} [Target T] {GF : BundledGFunctors} {hlc : HasLC}
+    [InvGS_gen hlc GF] [BasicMemGS T GF] [LLBCBaseGS GF]
+    {Eff : _root_.ITree.Effect.{0}} {pc : ProgCtx T} :
+    ∀ (krate : Crate) (fd : FunDecl) (opaqueAdts : List TypeDeclId)
+      (env : HiTypeEnv T GF Eff pc) (ctx : PolyTyCtx Eff krate fd)
+      (bridge : HiCarrierBridge env ctx) (_adtCoh : AdtCodecBridgeCoh opaqueAdts env ctx bridge)
+      (sglob : StaticGlobalEnv T GF Eff pc) (sglobSig : StaticGlobalSig Eff krate fd ctx)
+      (Ω : SymState) (Γ : SymValTypedEnv T GF Eff pc) (Γ_symB : SymBValEnv)
+      (S : ShrLoanPin T GF Eff pc) (L : LLBC.Loan → LLBC.Loan)
+      (env_exec : SymExecEnv ctx) (vals_symB : SymValEnv ctx) (γt : LLBCThreadId)
+      {extShrLoans : Std.ExtTreeMap LLBC.Loan SymTy compare},
+      SymEnvCoherence opaqueAdts env ctx bridge sglob sglobSig Ω Γ Γ_symB S L env_exec vals_symB extShrLoans →
+      (∀ {τ₁ τ₂ : SymTy}, τ₁.eqUpToErasedRegions τ₂ = true → env.resolve? τ₁ = env.resolve? τ₂) →
+      (∀ {τ₁ τ₂ : SymTy} (_heq : τ₁.eqUpToErasedRegions τ₂ = true)
+        (hcar : ctx.carrier τ₁ = ctx.carrier τ₂) (H : HiTyRel T GF Eff pc)
+        (h₁ : env.resolve? τ₁ = some H) (h₂ : env.resolve? τ₂ = some H)
+        (a₁ : ctx.carrier τ₁) (b : H.HiTy),
+        bridge.rel τ₁ H h₁ a₁ b → bridge.rel τ₂ H h₂ (cast hcar a₁) b) →
+      (∀ (base : SymTy) (pat : TypePattern) (H_b H_p : HiTyRel T GF Eff pc),
+        env.resolve? base = some H_b → env.resolve? (.pattern base pat) = some H_p →
+        H_p.semInterp.resolvedTy.ty = H_b.semInterp.resolvedTy.ty) →
+      (∀ elems H, elems ≠ [] → env.resolve? (.tuple elems) = some H →
+        ∃ (fs : FieldHiList T GF Eff pc) (tupSem : SemTyInterp T GF pc)
+          (br : TupleSemBridge pc fs tupSem),
+          H = tupleHiTyRelWithSem fs tupSem br ∧ FieldHiListResolved env elems fs) →
+      (∀ id rs ts cs trs fieldTys H,
+        structAdtFields? krate opaqueAdts id rs ts cs trs ctx.aliasFuel = some (none, fieldTys) →
+        env.resolve? (.adt id rs ts cs trs) = some H →
+        ∃ (fs : FieldHiList T GF Eff pc) (tupSem : SemTyInterp T GF pc)
+          (br : TupleSemBridge pc fs tupSem),
+          structFieldSymTys? env.krate id rs ts cs trs = some fieldTys ∧
+          ∃ (_iso : HiTyRelIso H (tupleHiTyRelWithSem fs tupSem br)),
+            FieldHiListResolved env fieldTys fs) →
+      (∀ id vid disc rs ts cs trs vd fieldTys H,
+        enumAdtVariantFields? krate opaqueAdts id rs ts cs trs vid (some disc) ctx.aliasFuel = some (vd, fieldTys) →
+        env.resolve? (.adt id rs ts cs trs) = some H →
+        ∃ (vars : List (EnumVariantHiSpec T GF Eff pc)) (hne : 0 < vars.length)
+          (enumSem : SemTyInterp T GF pc) (br : EnumSemBridge pc vars enumSem) (vidFin : Fin vars.length),
+          (vars[vidFin]).disc = disc ∧
+          enumVariantFieldSymTys? env.krate id vid disc rs ts cs trs = some fieldTys ∧
+          ∃ (_iso : HiTyRelIso H (enumHiTyRelWithSem vars hne enumSem br)),
+            FieldHiListResolved env fieldTys (vars[vidFin]).fields) →
+      ∀ {σ : SymId} {τ_b τ : SymTy} {a_l1 : ctx.carrier τ},
+        EvalSymVal krate opaqueAdts ctx sglobSig Ω env_exec.vals (.symB σ τ_b) τ a_l1 →
+        SymStateContainsEnvSymBTy Ω σ τ_b →
+        (∀ e : SymBValEntry, Γ_symB.get? σ = some e →
+          e.valSym.isPlain = true ∧ boxDerefPtrPlacesInVal e.valSym = [] ∧
+          (ovsStripPatternsCore e.origTy).eqUpToErasedRegions (ovsStripPatternsCore τ) = true) →
+        ∀ (F : BorShrFracMap) (v_llbc : LLBCVal) {H : HiTyRel T GF Eff pc}
+          (hres : env.resolve? τ = some H),
+          OwnValLoanFrac env L Γ Γ_symB S γt F (.symB σ τ_b) τ v_llbc ⊢@{IProp GF}
+            ∃ a_hi : H.HiTy, ⌜bridge.rel τ H hres a_l1 a_hi⌝ ∗ H.ownRel γt a_hi v_llbc :=
+  fun _ _ _ env ctx bridge adtCoh sglob sglobSig Ω Γ Γ_symB S L env_exec _ γt {_}
+      coh hEraseRes hEraseCoh hPatternTy hTup hStruct hEnum {_} {_} {_} {_} heval hc hpl F v_llbc {_} hres =>
+    OwnValLoanFrac_evalSymVal_symB_to_hiOwnRel _ env ctx bridge adtCoh sglob sglobSig Ω Γ Γ_symB S L
+      env_exec γt coh hEraseRes hEraseCoh hPatternTy hTup hStruct hEnum heval hc hpl F v_llbc hres
 
 end SurfaceCanaries
 

@@ -3,7 +3,6 @@ import MiniRustSpec.Lang.Types
 namespace MiniRust
 
 open Specr
-open Lean (Json ToJson FromJson toJson fromJson?)
 
 /-- High-level mathematical values of MiniRust (`spec/lang/values.md`). -/
 inductive Value (Prov : Type) where
@@ -13,7 +12,7 @@ inductive Value (Prov : Type) where
   | Tuple : List (Value Prov) → Value Prov
   | Variant (discriminant : Int) (data : Value Prov)
   | Union : List (List (AbstractByte Prov)) → Value Prov
-  deriving Repr, FromJson, ToJson
+  deriving Repr
 
 mutual
   def Value.beq {Prov : Type} [BEq Prov] : Value Prov → Value Prov → _root_.Bool
@@ -37,7 +36,7 @@ instance {Prov : Type} [BEq Prov] : BEq (Value Prov) := ⟨Value.beq⟩
 structure Place (Prov : Type) where
   ptr : Pointer Prov
   aligned : Bool
-  deriving Repr, BEq, Ord, FromJson, ToJson
+  deriving Repr, BEq, Ord
 
 def unitValue {Prov : Type} : Value Prov :=
   .Tuple []

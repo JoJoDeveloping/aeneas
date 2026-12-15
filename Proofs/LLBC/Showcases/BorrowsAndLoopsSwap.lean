@@ -306,9 +306,9 @@ theorem borrows_resolvePolyTy_refShrU64 (monoEnv : MonoEnv) :
     resolvePolyTy? X86_64 borrowsBundle monoEnv 17 = .ok refShrU64Ty := by
   rfl
 
-theorem borrows_tyLowers_refMutU64 {reg : MiniRust.LLBC.Region} {pt : PolyTyId}
+theorem borrows_tyLowers_refMutU64 {pt : PolyTyId}
     (h : TyLowers borrowsCrate 8 borrowsBundle
-      (.Ref (.Scalar (.Integer (.Unsigned .U64))) .Mut reg) pt) :
+      (.Ref (.Scalar (.Integer (.Unsigned .U64))) .Mut) pt) :
     pt = 7 := by
   dsimp only [TyLowers, checkTyLowers] at h
   unfold checkTyLowersAux at h
@@ -348,9 +348,8 @@ theorem borrows_stackPlace_widen_eq (id : AllocId) (ba : Address) :
 @[reducible] private def llbcLocalU64 (n : Nat) : MiniRust.LLBC.Place :=
   { kind := .Local n, ty := llbcU64 }
 
-@[reducible] private def llbcDerefLocalU64 (r : Nat) (rk : MiniRust.LLBC.RefKind)
-    (reg : MiniRust.LLBC.Region := .Erased) : MiniRust.LLBC.Place :=
-  { kind := .Projection { kind := .Local r, ty := .Ref llbcU64 rk reg } .Deref, ty := llbcU64 }
+@[reducible] private def llbcDerefLocalU64 (r : Nat) (rk : MiniRust.LLBC.RefKind) : MiniRust.LLBC.Place :=
+  { kind := .Projection { kind := .Local r, ty := .Ref llbcU64 rk } .Deref, ty := llbcU64 }
 
 @[reducible] private def llbcUnitPlace (n : Nat) : MiniRust.LLBC.Place :=
   { kind := .Local n, ty := .Adt llbcUnitRef }
@@ -364,9 +363,9 @@ theorem borrows_step_copyDeref_u64 {hlc : HasLC} {GF : BundledGFunctors}
     {rest : List MiniRust.LLBC.Statement} {post : LAstPost X86_64 GF}
     (hbundle : pc.bundle = borrowsBundle) (hprog : pc.env.prog = borrowsMonoProg)
     (hcb : ctx.krate = borrowsCrate ∧ ctx.ptrSize = 8)
-    (dst r : Nat) (rk : MiniRust.LLBC.RefKind) {reg : MiniRust.LLBC.Region} (withRetag : Bool)
+    (dst r : Nat) (rk : MiniRust.LLBC.RefKind) (withRetag : Bool)
     {st : AstState X86_64 ctx ci
-      (.Assign (llbcLocalU64 dst) (.Use (.Copy (llbcDerefLocalU64 r rk reg)) withRetag) :: rest)}
+      (.Assign (llbcLocalU64 dst) (.Use (.Copy (llbcDerefLocalU64 r rk)) withRetag) :: rest)}
     (fr : StackFrame (BasicMem X86_64)) (hcur : st.th.curFrame = .ret fr)
     (id_dst : AllocId) (ba_dst : Address) (sz_dst : Specr.Size) (al_dst : Specr.Align)
     (id_r : AllocId) (ba_r : Address) (sz_r : Specr.Size) (al_r : Specr.Align)
@@ -384,7 +383,7 @@ theorem borrows_step_copyDeref_u64 {hlc : HasLC} {GF : BundledGFunctors}
       live_place_pts X86_64 pc.env pl_tgt (.own 1) (.Int v_tgt) u64Ty -∗
       ∀ st', ⌜Thread.SameRuntime st.th st'.th⌝ -∗ LAstWP ctx ci TermPost F rest post st') -∗
       LAstWP ctx ci TermPost F
-        (.Assign (llbcLocalU64 dst) (.Use (.Copy (llbcDerefLocalU64 r rk reg)) withRetag) :: rest) post st) := by
+        (.Assign (llbcLocalU64 dst) (.Use (.Copy (llbcDerefLocalU64 r rk)) withRetag) :: rest) post st) := by
   rcases hcb with ⟨hk, hp⟩
   iintro #Hlp_d #Hlp_r Hun_d Hpt_r Hpt_t #Hinb Hcont
   last_assign_uninit
@@ -487,7 +486,7 @@ theorem borrows_step_copyDeref_u64 {hlc : HasLC} {GF : BundledGFunctors}
     isplitr; · (ipureintro; exact ⟨rfl, borrows_widePtrWf, by rw [hprog]; exact borrows_u64_wf _⟩)
     isplitl [Hun_d]; · iexact Hun_d
     isplitr; · (unfold val_valid u64Ty; ipureintro; exact hval)
-    rw [hk, show rvalueNeedsRetag (.Use (.Copy (llbcDerefLocalU64 r rk reg)) withRetag) = withRetag from rfl,
+    rw [hk, show rvalueNeedsRetag (.Use (.Copy (llbcDerefLocalU64 r rk)) withRetag) = withRetag from rfl,
       show tyDefinitelyNoRetag borrowsCrate (llbcLocalU64 dst).ty = true from rfl]
     simp only [Bool.not_true, Bool.and_false, Bool.false_eq_true, ↓reduceIte]
     iintro Hpt_d'
@@ -502,9 +501,9 @@ theorem borrows_step_derefStore_u64 {hlc : HasLC} {GF : BundledGFunctors}
     {rest : List MiniRust.LLBC.Statement} {post : LAstPost X86_64 GF}
     (hbundle : pc.bundle = borrowsBundle) (hprog : pc.env.prog = borrowsMonoProg)
     (hcb : ctx.krate = borrowsCrate ∧ ctx.ptrSize = 8)
-    (r src : Nat) (rk : MiniRust.LLBC.RefKind) {reg : MiniRust.LLBC.Region} (withRetag : Bool)
+    (r src : Nat) (rk : MiniRust.LLBC.RefKind) (withRetag : Bool)
     {st : AstState X86_64 ctx ci
-      (.Assign (llbcDerefLocalU64 r rk reg) (.Use (.Move (llbcLocalU64 src)) withRetag) :: rest)}
+      (.Assign (llbcDerefLocalU64 r rk) (.Use (.Move (llbcLocalU64 src)) withRetag) :: rest)}
     (fr : StackFrame (BasicMem X86_64)) (hcur : st.th.curFrame = .ret fr)
     (id_r : AllocId) (ba_r : Address) (sz_r : Specr.Size) (al_r : Specr.Align)
     (id_s : AllocId) (ba_s : Address) (sz_s : Specr.Size) (al_s : Specr.Align)
@@ -522,7 +521,7 @@ theorem borrows_step_derefStore_u64 {hlc : HasLC} {GF : BundledGFunctors}
       live_place_pts_uninit X86_64 pc.env (stackPlace id_s ba_s) (.own 1) u64Ty -∗
       ∀ st', ⌜Thread.SameRuntime st.th st'.th⌝ -∗ LAstWP ctx ci TermPost F rest post st') -∗
       LAstWP ctx ci TermPost F
-        (.Assign (llbcDerefLocalU64 r rk reg) (.Use (.Move (llbcLocalU64 src)) withRetag) :: rest) post st) := by
+        (.Assign (llbcDerefLocalU64 r rk) (.Use (.Move (llbcLocalU64 src)) withRetag) :: rest) post st) := by
   rcases hcb with ⟨hk, hp⟩
   subst hpt
   iintro #Hlp_r #Hlp_s Hpt_r Hpt_t #Hinb Hpt_s Hcont
@@ -616,7 +615,7 @@ theorem borrows_step_derefStore_u64 {hlc : HasLC} {GF : BundledGFunctors}
   isplitl [Ht2]; · iexact Ht2
   isplitr; · (unfold val_valid u64Ty; ipureintro; exact hval)
   rw [hk, show rvalueNeedsRetag (.Use (.Move (llbcLocalU64 src)) withRetag) = withRetag from rfl,
-    show tyDefinitelyNoRetag borrowsCrate (llbcDerefLocalU64 r rk reg).ty = true from rfl]
+    show tyDefinitelyNoRetag borrowsCrate (llbcDerefLocalU64 r rk).ty = true from rfl]
   simp only [Bool.not_true, Bool.and_false, Bool.false_eq_true, ↓reduceIte]
   iintro Ht3
   ihave Hun_s := live_place_pts_to_uninit pc.env _ (.own 1) (.Int v_new) u64Ty $$ Hs2
@@ -847,11 +846,10 @@ private theorem swapU64_tail {hlc : HasLC} {GF : BundledGFunctors}
     (hprov1 : p1.provenance = some (id1, ()))
     (hprov2 : p2.provenance = some (id2, ()))
     (fr0 fr7 : StackFrame (BasicMem X86_64))
-    {reg2 : MiniRust.LLBC.Region}
     (st7 : AstState X86_64 ctx ci
       [ .StorageLive 5,
         .Assign (llbcLocalU64 5) (.Use (.Copy (llbcLocalU64 3)) true),
-        .Assign (llbcDerefLocalU64 2 .Mut reg2) (.Use (.Move (llbcLocalU64 5)) true),
+        .Assign (llbcDerefLocalU64 2 .Mut) (.Use (.Move (llbcLocalU64 5)) true),
         .StorageDead 5,
         .Assign (llbcUnitPlace 0) (.Aggregate (.Adt llbcUnitRef none none) []),
         .StorageDead 3,
@@ -886,7 +884,7 @@ private theorem swapU64_tail {hlc : HasLC} {GF : BundledGFunctors}
     LAstWP ctx ci TermPost ci.entryMask
       [ .StorageLive 5,
         .Assign (llbcLocalU64 5) (.Use (.Copy (llbcLocalU64 3)) true),
-        .Assign (llbcDerefLocalU64 2 .Mut reg2) (.Use (.Move (llbcLocalU64 5)) true),
+        .Assign (llbcDerefLocalU64 2 .Mut) (.Use (.Move (llbcLocalU64 5)) true),
         .StorageDead 5,
         .Assign (llbcUnitPlace 0) (.Aggregate (.Adt llbcUnitRef none none) []),
         .StorageDead 3,
@@ -1948,10 +1946,6 @@ theorem borrows_tyLowers_var0 {o : LayoutOracle} {pt : PolyTyId}
 
 private theorem borrows_getPolyTy0 (o : LayoutOracle) :
     getPolyTy? { borrowsBundle with oracle := o } 0 = .ok (.TypeVar 0 0) := rfl
-
-private theorem borrows_fresh_getPolyTy0 (o : LayoutOracle) :
-    getPolyTy? ({ borrowsBundle with oracle := o } : PolyBundle).withFreshClosures 0 = .ok (.TypeVar 0 0) := by
-  unfold getPolyTy?; simp [PolyBundle.withFreshClosures]; rfl
 
 private theorem resolvePoly?_borrows_var0_fresh_elim {b : PolyBundle}
     {env : MonoEnv} {r0 : ResolvedTy} {rest : List ResolvedTy} {r : ResolvedTy}

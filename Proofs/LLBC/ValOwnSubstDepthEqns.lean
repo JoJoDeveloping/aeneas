@@ -32,8 +32,8 @@ section LeafConstructors
 
 theorem TyApp.evalAliasDepthLe_int (bundle : PolyBundle) (nst : Bool) (id : PolyTyId)
     (tyApps : List TyApp) (cArgs : List Int) (trArgs : List (TraitArg TyApp))
-    (k : Nat) (adtC : Nat → Option Bool) (sf : Nat) {intTy : IntType}
-    (hpty : getPolyTy? bundle id = .ok (.Int intTy)) :
+    (k : Nat) (adtC : Nat → Option Bool) (sf : Nat) {intTy : IntType} {isPtrSized : Bool}
+    (hpty : getPolyTy? bundle id = .ok (.Int intTy isPtrSized)) :
     TyApp.evalAliasDepthLe bundle (TyApp.polyWith nst id tyApps cArgs trArgs) k adtC sf = true := by
   rw [TyApp.evalAliasDepthLe_polyWith]; unfold TyApp.evalAliasDepthLe; rw [hpty]
 
@@ -58,6 +58,13 @@ theorem TyApp.evalAliasDepthLe_rawByte (bundle : PolyBundle) (nst : Bool) (id : 
     TyApp.evalAliasDepthLe bundle (TyApp.polyWith nst id tyApps cArgs trArgs) k adtC sf = true := by
   rw [TyApp.evalAliasDepthLe_polyWith]; unfold TyApp.evalAliasDepthLe; rw [hpty]
 
+theorem TyApp.evalAliasDepthLe_str (bundle : PolyBundle) (nst : Bool) (id : PolyTyId)
+    (tyApps : List TyApp) (cArgs : List Int) (trArgs : List (TraitArg TyApp))
+    (k : Nat) (adtC : Nat → Option Bool) (sf : Nat)
+    (hpty : getPolyTy? bundle id = .ok .Str) :
+    TyApp.evalAliasDepthLe bundle (TyApp.polyWith nst id tyApps cArgs trArgs) k adtC sf = true := by
+  rw [TyApp.evalAliasDepthLe_polyWith]; unfold TyApp.evalAliasDepthLe; rw [hpty]
+
 theorem TyApp.evalAliasDepthLe_ref_immutable (bundle : PolyBundle) (nst : Bool) (id : PolyTyId)
     (tyApps : List TyApp) (cArgs : List Int) (trArgs : List (TraitArg TyApp))
     (k : Nat) (adtC : Nat → Option Bool) (sf : Nat) {inner : PolyTyId}
@@ -67,22 +74,23 @@ theorem TyApp.evalAliasDepthLe_ref_immutable (bundle : PolyBundle) (nst : Bool) 
 
 theorem TyApp.evalAliasDepthLe_rawPtr (bundle : PolyBundle) (nst : Bool) (id : PolyTyId)
     (tyApps : List TyApp) (cArgs : List Int) (trArgs : List (TraitArg TyApp))
-    (k : Nat) (adtC : Nat → Option Bool) (sf : Nat) {pointee : PolyTyId}
-    (hpty : getPolyTy? bundle id = .ok (.RawPtr pointee)) :
+    (k : Nat) (adtC : Nat → Option Bool) (sf : Nat) {mutbl : Mutability} {pointee : PolyTyId}
+    (hpty : getPolyTy? bundle id = .ok (.RawPtr mutbl pointee)) :
     TyApp.evalAliasDepthLe bundle (TyApp.polyWith nst id tyApps cArgs trArgs) k adtC sf = true := by
   rw [TyApp.evalAliasDepthLe_polyWith]; unfold TyApp.evalAliasDepthLe; rw [hpty]
 
 theorem TyApp.evalAliasDepthLe_fnDef (bundle : PolyBundle) (nst : Bool) (id : PolyTyId)
     (tyApps : List TyApp) (cArgs : List Int) (trArgs : List (TraitArg TyApp))
-    (k : Nat) (adtC : Nat → Option Bool) (sf : Nat)
-    (hpty : getPolyTy? bundle id = .ok .FnDef) :
+    (k : Nat) (adtC : Nat → Option Bool) (sf : Nat) {callee? : Option PolyCallee}
+    (hpty : getPolyTy? bundle id = .ok (.FnDef callee?)) :
     TyApp.evalAliasDepthLe bundle (TyApp.polyWith nst id tyApps cArgs trArgs) k adtC sf = true := by
   rw [TyApp.evalAliasDepthLe_polyWith]; unfold TyApp.evalAliasDepthLe; rw [hpty]
 
 theorem TyApp.evalAliasDepthLe_fnPtr (bundle : PolyBundle) (nst : Bool) (id : PolyTyId)
     (tyApps : List TyApp) (cArgs : List Int) (trArgs : List (TraitArg TyApp))
     (k : Nat) (adtC : Nat → Option Bool) (sf : Nat)
-    (hpty : getPolyTy? bundle id = .ok .FnPtr) :
+    {abi : String} {inputs : List PolyTyId} {output? : Option PolyTyId} {boundRegions : Nat}
+    (hpty : getPolyTy? bundle id = .ok (.FnPtr abi inputs output? boundRegions)) :
     TyApp.evalAliasDepthLe bundle (TyApp.polyWith nst id tyApps cArgs trArgs) k adtC sf = true := by
   rw [TyApp.evalAliasDepthLe_polyWith]; unfold TyApp.evalAliasDepthLe; rw [hpty]
 
@@ -105,7 +113,9 @@ theorem TyApp.evalAliasDepthLe_dynTrait (bundle : PolyBundle) (nst : Bool) (id :
     (k : Nat) (adtC : Nat → Option Bool) (sf : Nat)
     {traitId : Nat} {assocTypes : List (Nat × Nat × List Nat × Option PolyTyId)}
     {isFreeze isUnpin : Bool} {assocTraitArgs : List (Option (List PolyTyId × List PolyConst))}
-    (hpty : getPolyTy? bundle id = .ok (.DynTrait traitId assocTypes isFreeze isUnpin assocTraitArgs)) :
+    {rawUnpin rawUnsafeUnpin : Bool} {autoTraitIds : List Nat}
+    (hpty : getPolyTy? bundle id = .ok (.DynTrait traitId assocTypes isFreeze isUnpin assocTraitArgs
+      rawUnpin rawUnsafeUnpin autoTraitIds)) :
     TyApp.evalAliasDepthLe bundle (TyApp.polyWith nst id tyApps cArgs trArgs) k adtC sf = true := by
   rw [TyApp.evalAliasDepthLe_polyWith]; unfold TyApp.evalAliasDepthLe; rw [hpty]
 
@@ -843,8 +853,8 @@ theorem TyApp.evalAliasDepthLe_congr_adtC (bundle : PolyBundle)
                   | Opaque =>
                     rw [TyApp.evalAliasDepthLe_adt_opaque _ _ _ _ _ _ _ _ hpty hadt hk2 hac1 hboxf,
                       TyApp.evalAliasDepthLe_adt_opaque _ _ _ _ _ _ _ _ hpty hadt hk2 hac hboxf]
-      | Int _ | Bool | Char | RawByte | FnDef | FnPtr | RawPtr _ | DynMetadata _ | VTablePtr _
-      | Never | PtrMetadata _ | Slice _ | DynTrait _ _ _ _ _ | Unsupported _ =>
+      | Int _ _ | Bool | Char | RawByte | Str | FnDef _ | FnPtr _ _ _ _ | RawPtr _ _ | DynMetadata _ | VTablePtr _
+      | Never | PtrMetadata _ | Slice _ | DynTrait _ _ _ _ _ _ _ _ | Unsupported _ =>
         unfold TyApp.evalAliasDepthLe; rw [hpty]
 termination_by k sf t => (k, sf, sizeOf t)
 decreasing_by
@@ -1047,8 +1057,8 @@ theorem TyApp.evalAliasDepthLe_mono (bundle : PolyBundle) (adtC : Nat → Option
                         exact evalAliasDepthLe_mono bundle adtC k₁ k₂ sf₁' sf₂' _ hleK (by omega) (List.all_eq_true.mp (h x hx) fid hfid)
                   | Union fields => exact TyApp.evalAliasDepthLe_adt_union _ _ _ _ _ _ _ _ hpty hadt hk2 hac hboxf
                   | Opaque => exact TyApp.evalAliasDepthLe_adt_opaque _ _ _ _ _ _ _ _ hpty hadt hk2 hac hboxf
-      | Int _ | Bool | Char | RawByte | FnDef | FnPtr | RawPtr _ | DynMetadata _ | VTablePtr _
-      | Never | PtrMetadata _ | Slice _ | DynTrait _ _ _ _ _ | Unsupported _ =>
+      | Int _ _ | Bool | Char | RawByte | Str | FnDef _ | FnPtr _ _ _ _ | RawPtr _ _ | DynMetadata _ | VTablePtr _
+      | Never | PtrMetadata _ | Slice _ | DynTrait _ _ _ _ _ _ _ _ | Unsupported _ =>
         unfold TyApp.evalAliasDepthLe; rw [hpty]
 termination_by k₁ _ sf₁ _ t => (k₁, sf₁, sizeOf t)
 decreasing_by

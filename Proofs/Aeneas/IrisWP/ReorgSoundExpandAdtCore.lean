@@ -1,11 +1,14 @@
 /-
-  Wave-3B Soundness Core Helpers for ADT / Tuple / Box Symbolic Expansions
+  Phase-2 Wave-3B Soundness Core Helpers for ADT / Tuple / Box Symbolic Expansions
   (`Aeneas.IrisWP.ReorgSoundExpandAdtCore`, Milestone `M49a`).
 
-  Sections 1–3:
-  1. `ExpandAdtEnvCoherent`, `expand_focus_ctx`, & `BoxDerefPtrCoherence_write_symExpand`
-  2. `OwnValLoanFrac_expandSym{Box,Tuple,Struct}` & `valSymBShrFracSum_expandSymB*`
-  3. `expandProjEntriesF`, `InterpAbsShrDag_expandProjEntries`, & `expandAdt_prePack*Backs`
+  Sections 1–3 (`≤ 3,450` LoC, `0` `sorry`s, `0` banned tokens):
+  1. `ExpandAdtEnvCoherent`, `expand_focus_ctx` (with `e.inner.containsPlainSym`),
+     & `BoxDerefPtrCoherence_write_symExpand`
+  2. `OwnValLoanFrac_expandSym{Box,Tuple,Struct}` & Phase-2 `valSymBShrFracSum_expandSymB*`
+     (`SymBValEntry.inner : SymBInnerSnap`)
+  3. `expandProjEntriesF`, `InterpAbsShrDagEager_expandProjEntries`,
+     `CallShrWandsBag.remapProjExpand` (`fAbsFreeCoherent`), & `expandAdt_prePack*Backs`
 -/
 import Proofs.Aeneas.IrisWP.OwnStateLedger
 import Proofs.Aeneas.IrisWP.OwnStateDagCombinators
@@ -20,7 +23,9 @@ namespace Aeneas.IrisWP
 
 open _root_.Iris _root_.Iris.Std _root_.Iris.Algebra _root_.Iris.BI _root_.Iris.ProofMode
 open _root_.IrisITree
-open _root_.Specr _root_.MiniRust _root_.MiniRust.Poly _root_.MiniRust.Iris _root_.MiniRust.LLBC
+open _root_.Specr _root_.MiniRust _root_.MiniRust.Iris _root_.MiniRust.LLBC.Reg (Crate FunDecl TypeDecl TraitRef VariantDecl FieldDecl)
+open _root_.MiniRust.Poly hiding CalleeInst ConstInst PlaceInstCore ValueListInst ValueInst PlaceInst ArgInst StmtInst StmtListInst TermInst BlockInst StandardFunInst FunInst GlobalInst
+open _root_.MiniRust.LLBC (TypeDeclId FunDeclId GlobalDeclId TraitDeclId TraitImplId VariantId FieldId LocalId BbId TypeVarId ConstVarId TraitClauseId AssocTypeId AssocConstId MethodId IntTy UIntTy IntegerTy IntegerValue ScalarTy TargetInfo RefKind BuiltinTy DbVar OverflowMode BinOp BorrowKind BuiltinFunId NullOp DropKind ItemMeta MarkerTraits GlobalReloc RawDiscriminator RawReprOptions RuntimeChecks TypePattern FnPtr)
 open _root_.LLBC _root_.LLBC.Poly _root_.LLBC.IrisExt _root_.LLBC.Showcases
 open _root_.Aeneas.HiRel _root_.Aeneas.Stdlib _root_.Aeneas.Sym _root_.Aeneas.ITree
 
@@ -39,14 +44,13 @@ structure ExpandAdtEnvCoherent (sc : CharonStateCtx T GF Eff pc krate fd) : Type
     ∀ (elems : List SymTy) (H_tup : HiTyRel T GF Eff pc)
       (hres : sc.env.resolve? (.tuple elems) = some H_tup),
       elems ≠ [] →
-      ∀ (γt : LLBCThreadId) (a_l1 : sc.ctx.carrier (.tuple elems)) (a_hi : H_tup.HiTy)
-        (v_llbc : LLBCVal),
+      ∀ (γt : LLBCThreadId) (a_l1 : sc.ctx.carrier (.tuple elems)) (a_hi : H_tup.HiTy),
         sc.bridge.rel (.tuple elems) H_tup hres a_l1 a_hi →
         ∃ (fs : FieldHiList T GF Eff pc) (hres_fs : FieldHiListResolved sc.env elems fs)
           (b_fs : fs.HiTy),
           FieldHiListCarrierRel sc.env sc.ctx sc.bridge.rel elems fs hres_fs
             (cast (sc.ctx.carrier_tuple elems) a_l1) b_fs ∧
-          (H_tup.ownRel γt a_hi v_llbc ⊢@{IProp GF}
+          (∀ v_llbc : LLBCVal, H_tup.ownRel γt a_hi v_llbc ⊢@{IProp GF}
             ∃ vs : List LLBCVal, ⌜v_llbc = .tuple vs ∧ vs.length = elems.length⌝ ∗
               fs.ownRelList γt b_fs vs)
   adt_ok :
@@ -55,8 +59,7 @@ structure ExpandAdtEnvCoherent (sc : CharonStateCtx T GF Eff pc krate fd) : Type
       (H_adt : HiTyRel T GF Eff pc)
       (_hadt : structAdtFields? krate sc.opaqueAdts id rs ts cs trs = some (var?, fieldTys))
       (hres : sc.env.resolve? (.adt id rs ts cs trs) = some H_adt)
-      (γt : LLBCThreadId) (a_l1 : sc.ctx.carrier (.adt id rs ts cs trs)) (a_hi : H_adt.HiTy)
-      (v_llbc : LLBCVal),
+      (γt : LLBCThreadId) (a_l1 : sc.ctx.carrier (.adt id rs ts cs trs)) (a_hi : H_adt.HiTy),
       sc.bridge.rel (.adt id rs ts cs trs) H_adt hres a_l1 a_hi →
       match var? with
       | none =>
@@ -64,7 +67,7 @@ structure ExpandAdtEnvCoherent (sc : CharonStateCtx T GF Eff pc krate fd) : Type
           (hres_fs : FieldHiListResolved sc.env fieldTys fs) (b_fs : fs.HiTy),
           sc.ctx.adtCodec.unpackStruct? id rs ts cs trs fieldTys a_l1 = some tup ∧
           FieldHiListCarrierRel sc.env sc.ctx sc.bridge.rel fieldTys fs hres_fs tup b_fs ∧
-          (H_adt.ownRel γt a_hi v_llbc ⊢@{IProp GF}
+          (∀ v_llbc : LLBCVal, H_adt.ownRel γt a_hi v_llbc ⊢@{IProp GF}
             ∃ vs : List LLBCVal, ⌜v_llbc = .tuple vs ∧ vs.length = fieldTys.length⌝ ∗
               fs.ownRelList γt b_fs vs)
       | some (vid, disc) =>
@@ -72,7 +75,7 @@ structure ExpandAdtEnvCoherent (sc : CharonStateCtx T GF Eff pc krate fd) : Type
           (hres_fs : FieldHiListResolved sc.env fieldTys fs) (b_fs : fs.HiTy),
           sc.ctx.adtCodec.unpackVariant? id rs ts cs trs a_l1 = some (vid, disc, ⟨fieldTys, tup⟩) ∧
           FieldHiListCarrierRel sc.env sc.ctx sc.bridge.rel fieldTys fs hres_fs tup b_fs ∧
-          (H_adt.ownRel γt a_hi v_llbc ⊢@{IProp GF}
+          (∀ v_llbc : LLBCVal, H_adt.ownRel γt a_hi v_llbc ⊢@{IProp GF}
             ∃ vs : List LLBCVal, ⌜v_llbc = .variant disc vs ∧ vs.length = fieldTys.length⌝ ∗
               fs.ownRelList γt b_fs vs)
   struct_fields_eq :
@@ -83,36 +86,6 @@ structure ExpandAdtEnvCoherent (sc : CharonStateCtx T GF Eff pc krate fd) : Type
     ∀ id vid disc rs ts cs trs fieldTys,
       structAdtFields? krate sc.opaqueAdts id rs ts cs trs = some (some (vid, disc), fieldTys) →
       enumVariantFieldSymTys? sc.env.krate id vid disc rs ts cs trs = some fieldTys
-  resolve_box_shape :
-    ∀ (τ_h innerTy : SymTy) (H : HiTyRel T GF Eff pc),
-      sc.env.resolve? (.box innerTy) = some H → sc.env.resolve? τ_h = some H →
-      ∃ innerTy', ovsStripPatternsCore τ_h = .box innerTy' ∧ sc.env.resolve? innerTy' = sc.env.resolve? innerTy
-  resolve_tuple_shape :
-    ∀ (τ_h : SymTy) (elems : List SymTy) (H : HiTyRel T GF Eff pc),
-      sc.env.resolve? (.tuple elems) = some H → sc.env.resolve? τ_h = some H →
-      (∃ elems', ovsStripPatternsCore τ_h = .tuple elems' ∧ elems'.length = elems.length ∧
-        ∀ i (h1 : i < elems'.length) (h2 : i < elems.length), sc.env.resolve? elems'[i] = sc.env.resolve? elems[i]) ∨
-      (∃ id rs ts cs trs fTys, ovsStripPatternsCore τ_h = .adt id rs ts cs trs ∧
-        structFieldSymTys? sc.env.krate id rs ts cs trs = some fTys ∧ fTys.length = elems.length ∧
-        ∀ i (h1 : i < fTys.length) (h2 : i < elems.length), sc.env.resolve? fTys[i] = sc.env.resolve? elems[i])
-  resolve_struct_shape :
-    ∀ (τ_h : SymTy) (id : TypeDeclId) (rs : List RegionVar) (ts : List SymTy) (cs : List Int) (trs : List SymTraitRef)
-      (fieldTys : List SymTy) (H : HiTyRel T GF Eff pc),
-      structAdtFields? krate sc.opaqueAdts id rs ts cs trs = some (none, fieldTys) →
-      sc.env.resolve? (.adt id rs ts cs trs) = some H → sc.env.resolve? τ_h = some H →
-      (∃ elems', ovsStripPatternsCore τ_h = .tuple elems' ∧ elems'.length = fieldTys.length ∧
-        ∀ i (h1 : i < elems'.length) (h2 : i < fieldTys.length), sc.env.resolve? elems'[i] = sc.env.resolve? fieldTys[i]) ∨
-      (∃ id' rs' ts' cs' trs' fTys', ovsStripPatternsCore τ_h = .adt id' rs' ts' cs' trs' ∧
-        structFieldSymTys? sc.env.krate id' rs' ts' cs' trs' = some fTys' ∧ fTys'.length = fieldTys.length ∧
-        ∀ i (h1 : i < fTys'.length) (h2 : i < fieldTys.length), sc.env.resolve? fTys'[i] = sc.env.resolve? fieldTys[i])
-  resolve_enum_shape :
-    ∀ (τ_h : SymTy) (id : TypeDeclId) (vid : VariantId) (disc : Int) (rs : List RegionVar) (ts : List SymTy)
-      (cs : List Int) (trs : List SymTraitRef) (fieldTys : List SymTy) (H : HiTyRel T GF Eff pc),
-      structAdtFields? krate sc.opaqueAdts id rs ts cs trs = some (some (vid, disc), fieldTys) →
-      sc.env.resolve? (.adt id rs ts cs trs) = some H → sc.env.resolve? τ_h = some H →
-      ∃ rs' ts' cs' trs' vTys', ovsStripPatternsCore τ_h = .adt id rs' ts' cs' trs' ∧
-        enumVariantFieldSymTys? sc.env.krate id vid disc rs' ts' cs' trs' = some vTys' ∧ vTys'.length = fieldTys.length ∧
-        ∀ i (h1 : i < vTys'.length) (h2 : i < fieldTys.length), sc.env.resolve? vTys'[i] = sc.env.resolve? fieldTys[i]
 
 /-- Enclosing `.loanShr ℓ _` loan IDs along a 1-hole `SymValCtx` path. -/
 def ctxEnclosesLoanShr (ℓ : LLBC.Loan) : SymValCtx → Bool
@@ -180,6 +153,83 @@ theorem tupleHiTyRel_satisfies_tuple_ok
     icases hlen_own fs a_hi vs $$ Hown with %hl; iexists vs; isplitr; · { ipureintro; exact ⟨rfl, hl.trans (hlen_fs hres_fs)⟩ }; iexact Hown
   | _ => dsimp only [tupleHiTyRel, tupleHiTyRelWithSem]; iintro %hf; cases hf
 
+/-- Bridge `structAdtFields?` (`Reorg.lean`) to `structFieldSymTys?` / `enumVariantFieldSymTys?` (`OwnValCore.lean`). -/
+theorem structAdtFields?_to_fieldSymTys
+    {krateEnv : Crate} {opaqueAdts : List TypeDeclId}
+    {id : TypeDeclId} {rs : List RegionVar} {ts : List SymTy} {cs : List Int}
+    {trs : List SymTraitRef} {var? : Option (VariantId × Int)} {fieldTys : List SymTy}
+    (hadt : structAdtFields? krateEnv opaqueAdts id rs ts cs trs = some (var?, fieldTys)) :
+    match var? with
+    | none => structFieldSymTys? krateEnv id rs ts cs trs = some fieldTys
+    | some (vid, disc) => enumVariantFieldSymTys? krateEnv id vid disc rs ts cs trs = some fieldTys := by
+  have hadt' := hadt
+  dsimp only [structAdtFields?] at hadt'
+  cases hop : opaqueAdts.contains id <;> simp only [hop, Bool.false_eq_true, ↓reduceIte, bind, Option.bind] at hadt'
+  · cases htd : (krateEnv.typeDecls[id]?).join <;> simp only [htd] at hadt'
+    · cases hadt'
+    · rename_i td
+      split at hadt'; · cases hadt'
+      split at hadt'; · cases hadt'
+      cases hkind : td.kind with
+      | Struct fields =>
+        rw [hkind] at hadt'; dsimp only at hadt'
+        split at hadt'; · cases hadt'
+        rename_i rawTys hmap
+        dsimp only at hadt'
+        split at hadt'; · cases hadt'
+        rename_i hns
+        simp only [Pure.pure] at hadt'
+        rcases hadt' with ⟨rfl, rfl⟩
+        have hlist : SymTy.ofLLBCTyList? krateEnv 16 (fields.map fun f => substLLBCConstsSym cs f.ty) 0 = some rawTys := by
+          clear htd hkind hadt hns
+          induction fields generalizing rawTys with
+          | nil => cases hmap; rw [SymTy.ofLLBCTyList?.eq_def]; rfl
+          | cons f fs ih =>
+            rw [List.map_cons, SymTy.ofLLBCTyList?.eq_def]; dsimp only
+            change Option.bind (SymTy.ofLLBCTy? krateEnv 16 (substLLBCConstsSym cs f.ty))
+              (fun y => Option.bind _ (fun ys => some (y :: ys))) = some rawTys at hmap
+            cases hy : SymTy.ofLLBCTy? krateEnv 16 (substLLBCConstsSym cs f.ty) with
+            | none => rw [hy] at hmap; cases hmap
+            | some y =>
+              rw [hy] at hmap; dsimp only [Option.bind] at hmap
+              split at hmap; · cases hmap
+              rename_i ys hys; cases hmap; simp [ih ys hys, Pure.pure]
+        simp only [structFieldSymTys?, htd, hkind, hlist]
+      | Enum vs =>
+        rw [hkind] at hadt'
+        cases vs with
+        | nil => cases hadt'
+        | cons vd tl =>
+          cases tl with
+          | cons _ _ => cases hadt'
+          | nil =>
+            dsimp only at hadt'
+            split at hadt'; · cases hadt'
+            rename_i rawTys hmap
+            dsimp only at hadt'
+            split at hadt'; · cases hadt'
+            rename_i hns
+            simp only [Pure.pure] at hadt'
+            rcases hadt' with ⟨rfl, rfl⟩
+            have hlist : SymTy.ofLLBCTyList? krateEnv 16 (vd.fields.map fun f => substLLBCConstsSym cs f.ty) 0 = some rawTys := by
+              clear htd hkind hadt hns
+              generalize vd.fields = vfs at hmap ⊢
+              induction vfs generalizing rawTys with
+              | nil => cases hmap; rw [SymTy.ofLLBCTyList?.eq_def]; rfl
+              | cons f fs ih =>
+                rw [List.map_cons, SymTy.ofLLBCTyList?.eq_def]; dsimp only
+                change Option.bind (SymTy.ofLLBCTy? krateEnv 16 (substLLBCConstsSym cs f.ty))
+                  (fun y => Option.bind _ (fun ys => some (y :: ys))) = some rawTys at hmap
+                cases hy : SymTy.ofLLBCTy? krateEnv 16 (substLLBCConstsSym cs f.ty) with
+                | none => rw [hy] at hmap; cases hmap
+                | some y =>
+                  rw [hy] at hmap; dsimp only [Option.bind] at hmap
+                  split at hmap; · cases hmap
+                  rename_i ys hys; cases hmap; simp [ih ys hys, Pure.pure]
+            simp only [enumVariantFieldSymTys?, htd, hkind, List.getElem?_cons_zero, beq_self_eq_true, ↓reduceIte, hlist]
+      | Union _ | Opaque | Alias _ | Error _ => rw [hkind] at hadt'; cases hadt'
+  · cases hadt'
+
 /-! ### Generalized 1-Hole Focus/Plug (`expand_focus_ctx`) for Any `SymValCtx` -/
 
 private theorem expand_focus_pattern_step {env : HiTypeEnv T GF Eff pc} {L : LLBC.Loan → LLBC.Loan}
@@ -193,7 +243,7 @@ private theorem expand_focus_pattern_step {env : HiTypeEnv T GF Eff pc} {L : LLB
           ⌜(∀ σ, σ ∈ symsInCtx C → Γ'.get? σ = Γ.get? σ) ∧
            (∀ σ, σ ∈ symBsInCtx C → Γ_symB'.get? σ = Γ_symB.get? σ) ∧
            (∀ σ e, σ ∈ symBsInCtx C → Γ_symB.get? σ = some e →
-             ∀ σ', e.valSym.containsSym σ' = true → Γ'.get? σ' = Γ.get? σ') ∧
+             ∀ σ', (e.valSym.containsSym σ' = true ∨ e.inner.containsPlainSym σ' = true) → Γ'.get? σ' = Γ.get? σ') ∧
            (∀ ℓ, ctxEnclosesLoanShr ℓ C = true → S.ownsSnapFn (L ℓ) = false) ∧
            (isUnsizedTarget env τ_sub = false ∨ match v_hole' with | .sym _ _ | .symB _ _ | .ignored _ => True | _ => False)⌝ -∗
           OwnValLoanFrac env L Γ' Γ_symB' S γt (F.atCtx C) v_hole' τ_sub v_sub -∗
@@ -205,7 +255,7 @@ private theorem expand_focus_pattern_step {env : HiTypeEnv T GF Eff pc} {L : LLB
           ⌜(∀ σ, σ ∈ symsInCtx C → Γ'.get? σ = Γ.get? σ) ∧
            (∀ σ, σ ∈ symBsInCtx C → Γ_symB'.get? σ = Γ_symB.get? σ) ∧
            (∀ σ e, σ ∈ symBsInCtx C → Γ_symB.get? σ = some e →
-             ∀ σ', e.valSym.containsSym σ' = true → Γ'.get? σ' = Γ.get? σ') ∧
+             ∀ σ', (e.valSym.containsSym σ' = true ∨ e.inner.containsPlainSym σ' = true) → Γ'.get? σ' = Γ.get? σ') ∧
            (∀ ℓ, ctxEnclosesLoanShr ℓ C = true → S.ownsSnapFn (L ℓ) = false) ∧
            (isUnsizedTarget env τ_sub = false ∨ match v_hole' with | .sym _ _ | .symB _ _ | .ignored _ => True | _ => False)⌝ -∗
           OwnValLoanFrac env L Γ' Γ_symB' S γt (F.atCtx C) v_hole' τ_sub v_sub -∗
@@ -232,7 +282,7 @@ private theorem expand_focus_list_step {env : HiTypeEnv T GF Eff pc} {L : LLBC.L
           ⌜(∀ σ, σ ∈ symsInCtx C_i → Γ'.get? σ = Γ.get? σ) ∧
            (∀ σ, σ ∈ symBsInCtx C_i → Γ_symB'.get? σ = Γ_symB.get? σ) ∧
            (∀ σ e, σ ∈ symBsInCtx C_i → Γ_symB.get? σ = some e →
-             ∀ σ', e.valSym.containsSym σ' = true → Γ'.get? σ' = Γ.get? σ') ∧
+             ∀ σ', (e.valSym.containsSym σ' = true ∨ e.inner.containsPlainSym σ' = true) → Γ'.get? σ' = Γ.get? σ') ∧
            (∀ ℓ, ctxEnclosesLoanShr ℓ C_i = true → S.ownsSnapFn (L ℓ) = false) ∧
            (isUnsizedTarget env τ_sub = false ∨ match v_hole' with | .sym _ _ | .symB _ _ | .ignored _ => True | _ => False)⌝ -∗
           OwnValLoanFrac env L Γ' Γ_symB' S γt ((F.atIdx pre.length).atCtx C_i) v_hole' τ_sub v_sub -∗
@@ -250,7 +300,7 @@ private theorem expand_focus_list_step {env : HiTypeEnv T GF Eff pc} {L : LLBC.L
           ⌜(∀ σ, σ ∈ symsInCtx C_wrap → Γ'.get? σ = Γ.get? σ) ∧
            (∀ σ, σ ∈ symBsInCtx C_wrap → Γ_symB'.get? σ = Γ_symB.get? σ) ∧
            (∀ σ e, σ ∈ symBsInCtx C_wrap → Γ_symB.get? σ = some e →
-             ∀ σ', e.valSym.containsSym σ' = true → Γ'.get? σ' = Γ.get? σ') ∧
+             ∀ σ', (e.valSym.containsSym σ' = true ∨ e.inner.containsPlainSym σ' = true) → Γ'.get? σ' = Γ.get? σ') ∧
            (∀ ℓ, ctxEnclosesLoanShr ℓ C_wrap = true → S.ownsSnapFn (L ℓ) = false) ∧
            (isUnsizedTarget env τ_sub = false ∨ match v_hole' with | .sym _ _ | .symB _ _ | .ignored _ => True | _ => False)⌝ -∗
           OwnValLoanFrac env L Γ' Γ_symB' S γt ((F.atIdx pre.length).atCtx C_i) v_hole' τ_sub v_sub -∗
@@ -303,7 +353,7 @@ private theorem expand_focus_list_wrap {env : HiTypeEnv T GF Eff pc} {L : LLBC.L
         ∃ (τ_sub : SymTy) (v_sub : LLBCVal), OwnValLoanFrac env L Γ Γ_symB S γt ((F.atIdx pre.length).atCtx C_i) v_hole τ_sub v_sub ∗
           (∀ (Γ' : SymValTypedEnv T GF Eff pc) (Γ_symB' : SymBValEnv) (v_hole' : SymVal),
             ⌜(∀ σ, σ ∈ symsInCtx C_i → Γ'.get? σ = Γ.get? σ) ∧ (∀ σ, σ ∈ symBsInCtx C_i → Γ_symB'.get? σ = Γ_symB.get? σ) ∧
-             (∀ σ e, σ ∈ symBsInCtx C_i → Γ_symB.get? σ = some e → ∀ σ', e.valSym.containsSym σ' = true → Γ'.get? σ' = Γ.get? σ') ∧
+             (∀ σ e, σ ∈ symBsInCtx C_i → Γ_symB.get? σ = some e → ∀ σ', (e.valSym.containsSym σ' = true ∨ e.inner.containsPlainSym σ' = true) → Γ'.get? σ' = Γ.get? σ') ∧
              (∀ ℓ, ctxEnclosesLoanShr ℓ C_i = true → S.ownsSnapFn (L ℓ) = false) ∧
              (isUnsizedTarget env τ_sub = false ∨ match v_hole' with | .sym _ _ | .symB _ _ | .ignored _ => True | _ => False)⌝ -∗
             OwnValLoanFrac env L Γ' Γ_symB' S γt ((F.atIdx pre.length).atCtx C_i) v_hole' τ_sub v_sub -∗
@@ -318,7 +368,7 @@ private theorem expand_focus_list_wrap {env : HiTypeEnv T GF Eff pc} {L : LLBC.L
       ∃ (τ_sub : SymTy) (v_sub : LLBCVal), OwnValLoanFrac env L Γ Γ_symB S γt (F.atCtx C_wrap) v_hole τ_sub v_sub ∗
         (∀ (Γ' : SymValTypedEnv T GF Eff pc) (Γ_symB' : SymBValEnv) (v_hole' : SymVal),
           ⌜(∀ σ, σ ∈ symsInCtx C_wrap → Γ'.get? σ = Γ.get? σ) ∧ (∀ σ, σ ∈ symBsInCtx C_wrap → Γ_symB'.get? σ = Γ_symB.get? σ) ∧
-           (∀ σ e, σ ∈ symBsInCtx C_wrap → Γ_symB.get? σ = some e → ∀ σ', e.valSym.containsSym σ' = true → Γ'.get? σ' = Γ.get? σ') ∧
+           (∀ σ e, σ ∈ symBsInCtx C_wrap → Γ_symB.get? σ = some e → ∀ σ', (e.valSym.containsSym σ' = true ∨ e.inner.containsPlainSym σ' = true) → Γ'.get? σ' = Γ.get? σ') ∧
            (∀ ℓ, ctxEnclosesLoanShr ℓ C_wrap = true → S.ownsSnapFn (L ℓ) = false) ∧
            (isUnsizedTarget env τ_sub = false ∨ match v_hole' with | .sym _ _ | .symB _ _ | .ignored _ => True | _ => False)⌝ -∗
           OwnValLoanFrac env L Γ' Γ_symB' S γt (F.atCtx C_wrap) v_hole' τ_sub v_sub -∗
@@ -342,7 +392,7 @@ private theorem expand_focus_array_step {env : HiTypeEnv T GF Eff pc} {L : LLBC.
         ∃ (τ_sub : SymTy) (v_sub : LLBCVal), OwnValLoanFrac env L Γ Γ_symB S γt ((F.atIdx pre.length).atCtx C_i) v_hole τ_sub v_sub ∗
           (∀ (Γ' : SymValTypedEnv T GF Eff pc) (Γ_symB' : SymBValEnv) (v_hole' : SymVal),
             ⌜(∀ σ, σ ∈ symsInCtx C_i → Γ'.get? σ = Γ.get? σ) ∧ (∀ σ, σ ∈ symBsInCtx C_i → Γ_symB'.get? σ = Γ_symB.get? σ) ∧
-             (∀ σ e, σ ∈ symBsInCtx C_i → Γ_symB.get? σ = some e → ∀ σ', e.valSym.containsSym σ' = true → Γ'.get? σ' = Γ.get? σ') ∧
+             (∀ σ e, σ ∈ symBsInCtx C_i → Γ_symB.get? σ = some e → ∀ σ', (e.valSym.containsSym σ' = true ∨ e.inner.containsPlainSym σ' = true) → Γ'.get? σ' = Γ.get? σ') ∧
              (∀ ℓ, ctxEnclosesLoanShr ℓ C_i = true → S.ownsSnapFn (L ℓ) = false) ∧
              (isUnsizedTarget env τ_sub = false ∨ match v_hole' with | .sym _ _ | .symB _ _ | .ignored _ => True | _ => False)⌝ -∗
             OwnValLoanFrac env L Γ' Γ_symB' S γt ((F.atIdx pre.length).atCtx C_i) v_hole' τ_sub v_sub -∗
@@ -354,7 +404,7 @@ private theorem expand_focus_array_step {env : HiTypeEnv T GF Eff pc} {L : LLBC.
           ⌜(∀ σ, σ ∈ symsInCtx (.array elemTy pre C_i post) → Γ'.get? σ = Γ.get? σ) ∧
            (∀ σ, σ ∈ symBsInCtx (.array elemTy pre C_i post) → Γ_symB'.get? σ = Γ_symB.get? σ) ∧
            (∀ σ e, σ ∈ symBsInCtx (.array elemTy pre C_i post) → Γ_symB.get? σ = some e →
-             ∀ σ', e.valSym.containsSym σ' = true → Γ'.get? σ' = Γ.get? σ') ∧
+             ∀ σ', (e.valSym.containsSym σ' = true ∨ e.inner.containsPlainSym σ' = true) → Γ'.get? σ' = Γ.get? σ') ∧
            (∀ ℓ, ctxEnclosesLoanShr ℓ (.array elemTy pre C_i post) = true → S.ownsSnapFn (L ℓ) = false) ∧
            (isUnsizedTarget env τ_sub = false ∨ match v_hole' with | .sym _ _ | .symB _ _ | .ignored _ => True | _ => False)⌝ -∗
           OwnValLoanFrac env L Γ' Γ_symB' S γt (F.atCtx (.array elemTy pre C_i post)) v_hole' τ_sub v_sub -∗
@@ -396,7 +446,7 @@ private theorem expand_focus_slice_step {env : HiTypeEnv T GF Eff pc} {L : LLBC.
         ∃ (τ_sub : SymTy) (v_sub : LLBCVal), OwnValLoanFrac env L Γ Γ_symB S γt ((F.atIdx pre.length).atCtx C_i) v_hole τ_sub v_sub ∗
           (∀ (Γ' : SymValTypedEnv T GF Eff pc) (Γ_symB' : SymBValEnv) (v_hole' : SymVal),
             ⌜(∀ σ, σ ∈ symsInCtx C_i → Γ'.get? σ = Γ.get? σ) ∧ (∀ σ, σ ∈ symBsInCtx C_i → Γ_symB'.get? σ = Γ_symB.get? σ) ∧
-             (∀ σ e, σ ∈ symBsInCtx C_i → Γ_symB.get? σ = some e → ∀ σ', e.valSym.containsSym σ' = true → Γ'.get? σ' = Γ.get? σ') ∧
+             (∀ σ e, σ ∈ symBsInCtx C_i → Γ_symB.get? σ = some e → ∀ σ', (e.valSym.containsSym σ' = true ∨ e.inner.containsPlainSym σ' = true) → Γ'.get? σ' = Γ.get? σ') ∧
              (∀ ℓ, ctxEnclosesLoanShr ℓ C_i = true → S.ownsSnapFn (L ℓ) = false) ∧
              (isUnsizedTarget env τ_sub = false ∨ match v_hole' with | .sym _ _ | .symB _ _ | .ignored _ => True | _ => False)⌝ -∗
             OwnValLoanFrac env L Γ' Γ_symB' S γt ((F.atIdx pre.length).atCtx C_i) v_hole' τ_sub v_sub -∗
@@ -408,7 +458,7 @@ private theorem expand_focus_slice_step {env : HiTypeEnv T GF Eff pc} {L : LLBC.
           ⌜(∀ σ, σ ∈ symsInCtx (.slice elemTy pre C_i post) → Γ'.get? σ = Γ.get? σ) ∧
            (∀ σ, σ ∈ symBsInCtx (.slice elemTy pre C_i post) → Γ_symB'.get? σ = Γ_symB.get? σ) ∧
            (∀ σ e, σ ∈ symBsInCtx (.slice elemTy pre C_i post) → Γ_symB.get? σ = some e →
-             ∀ σ', e.valSym.containsSym σ' = true → Γ'.get? σ' = Γ.get? σ') ∧
+             ∀ σ', (e.valSym.containsSym σ' = true ∨ e.inner.containsPlainSym σ' = true) → Γ'.get? σ' = Γ.get? σ') ∧
            (∀ ℓ, ctxEnclosesLoanShr ℓ (.slice elemTy pre C_i post) = true → S.ownsSnapFn (L ℓ) = false) ∧
            (isUnsizedTarget env τ_sub = false ∨ match v_hole' with | .sym _ _ | .symB _ _ | .ignored _ => True | _ => False)⌝ -∗
           OwnValLoanFrac env L Γ' Γ_symB' S γt (F.atCtx (.slice elemTy pre C_i post)) v_hole' τ_sub v_sub -∗
@@ -471,7 +521,7 @@ private theorem expand_focus_tuple_step {env : HiTypeEnv T GF Eff pc} {L : LLBC.
         ∃ (τ_sub : SymTy) (v_sub : LLBCVal), OwnValLoanFrac env L Γ Γ_symB S γt ((F.atIdx pre.length).atCtx C_i) v_hole τ_sub v_sub ∗
           (∀ (Γ' : SymValTypedEnv T GF Eff pc) (Γ_symB' : SymBValEnv) (v_hole' : SymVal),
             ⌜(∀ σ, σ ∈ symsInCtx C_i → Γ'.get? σ = Γ.get? σ) ∧ (∀ σ, σ ∈ symBsInCtx C_i → Γ_symB'.get? σ = Γ_symB.get? σ) ∧
-             (∀ σ e, σ ∈ symBsInCtx C_i → Γ_symB.get? σ = some e → ∀ σ', e.valSym.containsSym σ' = true → Γ'.get? σ' = Γ.get? σ') ∧
+             (∀ σ e, σ ∈ symBsInCtx C_i → Γ_symB.get? σ = some e → ∀ σ', (e.valSym.containsSym σ' = true ∨ e.inner.containsPlainSym σ' = true) → Γ'.get? σ' = Γ.get? σ') ∧
              (∀ ℓ, ctxEnclosesLoanShr ℓ C_i = true → S.ownsSnapFn (L ℓ) = false) ∧
              (isUnsizedTarget env τ_sub = false ∨ match v_hole' with | .sym _ _ | .symB _ _ | .ignored _ => True | _ => False)⌝ -∗
             OwnValLoanFrac env L Γ' Γ_symB' S γt ((F.atIdx pre.length).atCtx C_i) v_hole' τ_sub v_sub -∗
@@ -483,7 +533,7 @@ private theorem expand_focus_tuple_step {env : HiTypeEnv T GF Eff pc} {L : LLBC.
           ⌜(∀ σ, σ ∈ symsInCtx (.tuple pre C_i post) → Γ'.get? σ = Γ.get? σ) ∧
            (∀ σ, σ ∈ symBsInCtx (.tuple pre C_i post) → Γ_symB'.get? σ = Γ_symB.get? σ) ∧
            (∀ σ e, σ ∈ symBsInCtx (.tuple pre C_i post) → Γ_symB.get? σ = some e →
-             ∀ σ', e.valSym.containsSym σ' = true → Γ'.get? σ' = Γ.get? σ') ∧
+             ∀ σ', (e.valSym.containsSym σ' = true ∨ e.inner.containsPlainSym σ' = true) → Γ'.get? σ' = Γ.get? σ') ∧
            (∀ ℓ, ctxEnclosesLoanShr ℓ (.tuple pre C_i post) = true → S.ownsSnapFn (L ℓ) = false) ∧
            (isUnsizedTarget env τ_sub = false ∨ match v_hole' with | .sym _ _ | .symB _ _ | .ignored _ => True | _ => False)⌝ -∗
           OwnValLoanFrac env L Γ' Γ_symB' S γt (F.atCtx (.tuple pre C_i post)) v_hole' τ_sub v_sub -∗
@@ -543,7 +593,7 @@ private theorem expand_focus_variant_step {env : HiTypeEnv T GF Eff pc} {L : LLB
         ∃ (τ_sub : SymTy) (v_sub : LLBCVal), OwnValLoanFrac env L Γ Γ_symB S γt ((F.atIdx pre.length).atCtx C_i) v_hole τ_sub v_sub ∗
           (∀ (Γ' : SymValTypedEnv T GF Eff pc) (Γ_symB' : SymBValEnv) (v_hole' : SymVal),
             ⌜(∀ σ, σ ∈ symsInCtx C_i → Γ'.get? σ = Γ.get? σ) ∧ (∀ σ, σ ∈ symBsInCtx C_i → Γ_symB'.get? σ = Γ_symB.get? σ) ∧
-             (∀ σ e, σ ∈ symBsInCtx C_i → Γ_symB.get? σ = some e → ∀ σ', e.valSym.containsSym σ' = true → Γ'.get? σ' = Γ.get? σ') ∧
+             (∀ σ e, σ ∈ symBsInCtx C_i → Γ_symB.get? σ = some e → ∀ σ', (e.valSym.containsSym σ' = true ∨ e.inner.containsPlainSym σ' = true) → Γ'.get? σ' = Γ.get? σ') ∧
              (∀ ℓ, ctxEnclosesLoanShr ℓ C_i = true → S.ownsSnapFn (L ℓ) = false) ∧
              (isUnsizedTarget env τ_sub = false ∨ match v_hole' with | .sym _ _ | .symB _ _ | .ignored _ => True | _ => False)⌝ -∗
             OwnValLoanFrac env L Γ' Γ_symB' S γt ((F.atIdx pre.length).atCtx C_i) v_hole' τ_sub v_sub -∗
@@ -555,7 +605,7 @@ private theorem expand_focus_variant_step {env : HiTypeEnv T GF Eff pc} {L : LLB
           ⌜(∀ σ, σ ∈ symsInCtx (.variant tyId vid disc pre C_i post) → Γ'.get? σ = Γ.get? σ) ∧
            (∀ σ, σ ∈ symBsInCtx (.variant tyId vid disc pre C_i post) → Γ_symB'.get? σ = Γ_symB.get? σ) ∧
            (∀ σ e, σ ∈ symBsInCtx (.variant tyId vid disc pre C_i post) → Γ_symB.get? σ = some e →
-             ∀ σ', e.valSym.containsSym σ' = true → Γ'.get? σ' = Γ.get? σ') ∧
+             ∀ σ', (e.valSym.containsSym σ' = true ∨ e.inner.containsPlainSym σ' = true) → Γ'.get? σ' = Γ.get? σ') ∧
            (∀ ℓ, ctxEnclosesLoanShr ℓ (.variant tyId vid disc pre C_i post) = true → S.ownsSnapFn (L ℓ) = false) ∧
            (isUnsizedTarget env τ_sub = false ∨ match v_hole' with | .sym _ _ | .symB _ _ | .ignored _ => True | _ => False)⌝ -∗
           OwnValLoanFrac env L Γ' Γ_symB' S γt (F.atCtx (.variant tyId vid disc pre C_i post)) v_hole' τ_sub v_sub -∗
@@ -610,7 +660,7 @@ theorem expand_focus_ctx {env : HiTypeEnv T GF Eff pc} {L : LLBC.Loan → LLBC.L
             ⌜(∀ σ, σ ∈ symsInCtx C → Γ'.get? σ = Γ.get? σ) ∧
              (∀ σ, σ ∈ symBsInCtx C → Γ_symB'.get? σ = Γ_symB.get? σ) ∧
              (∀ σ e, σ ∈ symBsInCtx C → Γ_symB.get? σ = some e →
-               ∀ σ', e.valSym.containsSym σ' = true → Γ'.get? σ' = Γ.get? σ') ∧
+               ∀ σ', (e.valSym.containsSym σ' = true ∨ e.inner.containsPlainSym σ' = true) → Γ'.get? σ' = Γ.get? σ') ∧
              (∀ ℓ, ctxEnclosesLoanShr ℓ C = true → S.ownsSnapFn (L ℓ) = false) ∧
              (isUnsizedTarget env τ_sub = false ∨ match v_hole' with | .sym _ _ | .symB _ _ | .ignored _ => True | _ => False)⌝ -∗
             OwnValLoanFrac env L Γ' Γ_symB' S γt (F.atCtx C) v_hole' τ_sub v_sub -∗
@@ -697,7 +747,7 @@ theorem expand_focus_ctx {env : HiTypeEnv T GF Eff pc} {L : LLBC.Loan → LLBC.L
                   | hole => exact absurd rfl hC
                   | slice _ pre _ post => simp [SymValCtx.plug] at hmatch ⊢; exact hmatch
                   | box _ | borrowMut _ _ | loanShr _ _ | tuple _ _ _ | variant _ _ _ _ _ _ | array _ _ _ _ =>
-                    simp [SymValCtx.plug] at hmatch
+                    simp [SymValCtx.plug] at hmatch ⊢
               isplitl [Hpl]; · iexact Hpl
               iapply Hwand $$ %Γ' %Γ_symB' %v_hole' [] Hsub'; ipureintro; exact ⟨fun σ hs => hctx.1 σ (by simpa [symsInCtx, collectInCtx] using hs),
                 fun σ hs => hctx.2.1 σ (by simpa [symBsInCtx, collectInCtx] using hs), fun σ e hs => hctx.2.2.1 σ e (by simpa [symBsInCtx, collectInCtx] using hs), hctx.2.2.2⟩
@@ -1642,9 +1692,9 @@ theorem expandAdt_expandSymTuple
       iapply (OwnValLoanFrac_tuple_iff sc.env L Γ Γ_symB S γt F [] [] []).2; isplitr; · { ipureintro; exact ⟨rfl, rfl⟩ }
       iapply (OwnValLoanFracList_nil_iff sc.env L Γ Γ_symB S γt F 0).2; itrivial
   | cons e es =>
-    obtain ⟨fs, hres_fs, b_fs, hrel_fs, hown_fs⟩ := hcoh_env.tuple_ok (e :: es) H_tup hres_tup (by simp) γt a_tup_l1 a_tup_hi v_llbc hrel_tup
+    obtain ⟨fs, hres_fs, b_fs, hrel_fs, hown_fs⟩ := hcoh_env.tuple_ok (e :: es) H_tup hres_tup (by simp) γt a_tup_l1 a_tup_hi hrel_tup
     refine (OwnValLoanFrac_sym_iff sc.env L Γ Γ_symB S γt F σ (.tuple (e :: es)) (.tuple (e :: es)) v_llbc a_tup_hi hres_tup hb).1.trans ?_
-    refine hown_fs.trans ?_; iintro ⟨%vs, %hv_pair, Hlist⟩; rcases hv_pair with ⟨hv, hvlen⟩; subst hv
+    refine (hown_fs v_llbc).trans ?_; iintro ⟨%vs, %hv_pair, Hlist⟩; rcases hv_pair with ⟨hv, hvlen⟩; subst hv
     icases insertFieldHiListSym 0 σs (e :: es) fs (cast (sc.ctx.carrier_tuple (e :: es)) a_tup_l1) b_fs vs Γ Γ_l1
       hres_fs hnodup hlen hvlen hrel_fs $$ Hlist with ⟨%Γ', %Γ_l1', %hmeta, Hfrac_list⟩
     iexists Γ', Γ_l1'; isplitr; · ipureintro; exact hmeta
@@ -1678,13 +1728,13 @@ theorem expandAdt_expandSymStruct
         OwnValLoanFrac sc.env L Γ' Γ_symB S γt F
           (let fs := (σs.zip fieldTys).map fun (σ', ty) => .sym σ' ty
            match var? with | none => .tuple fs | some (vid, disc) => .variant id vid disc fs) (.adt id rs ts cs trs) v_llbc := by
-  have hadt_ok := hcoh_env.adt_ok id rs ts cs trs var? fieldTys H_adt hadt hres_adt γt a_adt_l1 a_adt_hi v_llbc hrel_adt
+  have hadt_ok := hcoh_env.adt_ok id rs ts cs trs var? fieldTys H_adt hadt hres_adt γt a_adt_l1 a_adt_hi hrel_adt
   refine (OwnValLoanFrac_sym_iff sc.env L Γ Γ_symB S γt F σ (.adt id rs ts cs trs) (.adt id rs ts cs trs) v_llbc a_adt_hi hres_adt hb).1.trans ?_
   cases var? with
   | none =>
     have hfs_sym := hcoh_env.struct_fields_eq id rs ts cs trs fieldTys hadt
     obtain ⟨tup, fs, hres_fs, b_fs, hunp, hrel_fs, hown_fs⟩ := hadt_ok
-    refine hown_fs.trans ?_; iintro ⟨%vs, %hv_pair, Hlist⟩; rcases hv_pair with ⟨hv, hvlen⟩; subst hv
+    refine (hown_fs v_llbc).trans ?_; iintro ⟨%vs, %hv_pair, Hlist⟩; rcases hv_pair with ⟨hv, hvlen⟩; subst hv
     icases insertFieldHiListSym 0 σs fieldTys fs tup b_fs vs Γ Γ_l1
       hres_fs hnodup hlen hvlen hrel_fs $$ Hlist with ⟨%Γ', %Γ_l1', %hmeta, Hfrac_list⟩
     iexists Γ', Γ_l1'; isplitr; · ipureintro; exact ⟨⟨tup, hunp, hmeta.1⟩, hmeta.2⟩
@@ -1694,7 +1744,7 @@ theorem expandAdt_expandSymStruct
     rcases p with ⟨vid, disc⟩
     have hfs_sym := hcoh_env.enum_fields_eq id vid disc rs ts cs trs fieldTys hadt
     obtain ⟨tup, fs, hres_fs, b_fs, hunp, hrel_fs, hown_fs⟩ := hadt_ok
-    refine hown_fs.trans ?_; iintro ⟨%vs, %hv_pair, Hlist⟩; rcases hv_pair with ⟨hv, hvlen⟩; subst hv
+    refine (hown_fs v_llbc).trans ?_; iintro ⟨%vs, %hv_pair, Hlist⟩; rcases hv_pair with ⟨hv, hvlen⟩; subst hv
     icases insertFieldHiListSym 0 σs fieldTys fs tup b_fs vs Γ Γ_l1
       hres_fs hnodup hlen hvlen hrel_fs $$ Hlist with ⟨%Γ', %Γ_l1', %hmeta, Hfrac_list⟩
     iexists Γ', Γ_l1'; isplitr
@@ -1703,63 +1753,111 @@ theorem expandAdt_expandSymStruct
     iapply (OwnValLoanFrac_variant_iff sc.env L Γ' Γ_symB S γt F id vid disc ((σs.zip fieldTys).map fun (σ', ty) => .sym σ' ty) rs ts cs trs vs hfs_sym).2
     isplitr; · { ipureintro; simp [hlen, hvlen] }; iexact Hfrac_list
 
-/-- Conservation of `valSymBShrFracSum` across `expandSymBBox`. -/
+omit [Target T] [InvGS_gen hlc GF] [BasicMemGS T GF] [LLBCBaseGS GF] in
+/-- Phase-2 conservation of `valSymBShrFracSum` across `expandSymBBox` (supporting both `.none` and `.fields [s_in]`). -/
 theorem valSymBShrFracSum_expandSymBBox_eq (ownsSnap : LLBC.Loan → Bool) (L : LLBC.Loan → LLBC.Loan)
     (ℓ_phys : LLBC.Loan) (Γ_symB Γ_symB' : SymBValEnv) (σ σ' : SymId) (innerTy : SymTy)
-    {e : SymBValEntry} {inner : SymVal} (hget : Γ_symB.get? σ = some e) (he : e.valSym = .box inner)
-    (hcase : (innerTy.hasBorrows = true ∧ ∃ e', Γ_symB'.get? σ' = some e' ∧ e'.valSym = inner ∧ e'.fracMap = e.fracMap.atInner) ∨
-      (innerTy.hasBorrows = false ∧ inner.hasNoLoansOrBorrows = true)) :
+    {e : SymBValEntry} {inner : SymVal} {s_in : SymBInnerSnap}
+    (hget : Γ_symB.get? σ = some e) (he : e.valSym = .box inner)
+    (hinn : (e.inner = .none ∧ s_in = .none) ∨ e.inner = .fields [s_in])
+    (hcase : (innerTy.hasBorrows = true ∧ ∃ e', Γ_symB'.get? σ' = some e' ∧ e'.valSym = inner ∧
+        e'.fracMap = e.fracMap.atInner ∧ e'.inner = s_in) ∨
+      (innerTy.hasBorrows = false ∧ inner.hasNoLoansOrBorrows = true ∧ s_in.shrFracSum ownsSnap L ℓ_phys = 0)) :
     valSymBShrFracSum ownsSnap Γ_symB' L ℓ_phys (.box (SymVal.mkSym σ' innerTy)) =
       valSymBShrFracSum ownsSnap Γ_symB L ℓ_phys (.symB σ (.box innerTy)) := by
-  rw [valSymBShrFracSum.eq_def, valSymBShrFracSum.eq_def]; dsimp only; rw [hget]; dsimp only; rw [he, valShrFracSum.eq_def]; dsimp only
-  rcases hcase with ⟨ht, e', hg', hv', hf'⟩ | ⟨hf, hnl⟩
-  · simp only [SymVal.mkSym, ht, ↓reduceIte]; rw [valSymBShrFracSum.eq_def]; dsimp only [BorShrFracMap.atInner]; rw [hg']; dsimp only; rw [hv', hf']; rfl
-  · simp only [SymVal.mkSym, hf, Bool.false_eq_true, ↓reduceIte]; rw [valSymBShrFracSum.eq_def]
-    exact (valShrFracSum_zero_of_noLB ownsSnap L ℓ_phys e.fracMap.atInner inner hnl).symm
+  have hsum_in : e.inner.shrFracSum ownsSnap L ℓ_phys = s_in.shrFracSum ownsSnap L ℓ_phys := by
+    rcases hinn with ⟨h1, h2⟩ | h1
+    · rw [h1, h2]
+    · rw [h1, SymBInnerSnap.shrFracSum.eq_def]; dsimp only
+      rw [SymBInnerSnap.shrFracSumList.eq_def]; dsimp only
+      rw [SymBInnerSnap.shrFracSumList.eq_def]; dsimp only; rw [Rat.add_zero]
+  rw [valSymBShrFracSum.eq_def, valSymBShrFracSum.eq_def]; dsimp only
+  rw [hget]; dsimp only; rw [he, valShrFracSum.eq_def, hsum_in]; dsimp only
+  rcases hcase with ⟨ht, e', hg', hv', hf', hi'⟩ | ⟨hf, hnl, hs0⟩
+  · simp only [SymVal.mkSym, ht, ↓reduceIte]; rw [valSymBShrFracSum.eq_def]; dsimp only
+    rw [hg']; dsimp only; rw [hv', hf', hi']
+  · simp only [SymVal.mkSym, hf, Bool.false_eq_true, ↓reduceIte]
+    rw [valSymBShrFracSum.eq_def]
+    rw [valShrFracSum_zero_of_noLB ownsSnap L ℓ_phys e.fracMap.atInner inner hnl, hs0, Rat.add_zero]
 
-/-- Conservation of `valSymBShrFracSum` across `expandSymBTuple` / `expandSymBStruct`. -/
+omit [Target T] [InvGS_gen hlc GF] [BasicMemGS T GF] [LLBCBaseGS GF] in
+private theorem symBInnerSnap_shrFracSumList_eq_zero (ownsSnap : LLBC.Loan → Bool) (L : LLBC.Loan → LLBC.Loan)
+    (ℓ_phys : LLBC.Loan) : ∀ n, SymBInnerSnap.shrFracSumList ownsSnap L ℓ_phys (List.replicate n .none) = 0
+  | 0 => by rw [SymBInnerSnap.shrFracSumList.eq_def]; rfl
+  | n + 1 => by
+    rw [List.replicate_succ, SymBInnerSnap.shrFracSumList.eq_def]; dsimp only
+    rw [SymBInnerSnap.shrFracSum_none, symBInnerSnap_shrFracSumList_eq_zero ownsSnap L ℓ_phys n, Rat.add_zero]
+
+omit [Target T] [InvGS_gen hlc GF] [BasicMemGS T GF] [LLBCBaseGS GF] in
+/-- Phase-2 conservation of `valSymBShrFracSum` across `expandSymBTuple` / `expandSymBStruct`
+    (supporting both `e.inner = .none` and `e.inner = .fields ss`). -/
 theorem valSymBShrFracSum_expandSymBList_eq (ownsSnap : LLBC.Loan → Bool) (L : LLBC.Loan → LLBC.Loan)
     (ℓ_phys : LLBC.Loan) (Γ_symB Γ_symB' : SymBValEnv) (σ : SymId) (τ_b : SymTy)
-    (σs : List SymId) (tys : List SymTy) {e : SymBValEntry} {fs : List SymVal}
+    (σs : List SymId) (tys : List SymTy) {e : SymBValEntry} {fs : List SymVal} {ss_in : List SymBInnerSnap}
     (hget : Γ_symB.get? σ = some e) (he : e.valSym = .tuple fs ∨ ∃ tid vid disc, e.valSym = .variant tid vid disc fs)
+    (hinn : (e.inner = .none ∧ ss_in = List.replicate tys.length .none) ∨
+      (e.inner = .fields ss_in ∧ ss_in.length = tys.length))
     (hlen : σs.length = tys.length) (hflen : fs.length = tys.length)
-    (hmk : ∀ i σᵢ tyᵢ fᵢ, σs[i]? = some σᵢ → tys[i]? = some tyᵢ → fs[i]? = some fᵢ →
-      (tyᵢ.hasBorrows = true → ∃ eᵢ, Γ_symB'.get? σᵢ = some eᵢ ∧ eᵢ.valSym = fᵢ ∧ eᵢ.fracMap = e.fracMap.atIdx i) ∧
-      (tyᵢ.hasBorrows = false → fᵢ.hasNoLoansOrBorrows = true)) :
+    (hmk : ∀ i σᵢ tyᵢ fᵢ sᵢ, σs[i]? = some σᵢ → tys[i]? = some tyᵢ → fs[i]? = some fᵢ → ss_in[i]? = some sᵢ →
+      (tyᵢ.hasBorrows = true → ∃ eᵢ, Γ_symB'.get? σᵢ = some eᵢ ∧ eᵢ.valSym = fᵢ ∧ eᵢ.fracMap = e.fracMap.atIdx i ∧ eᵢ.inner = sᵢ) ∧
+      (tyᵢ.hasBorrows = false → fᵢ.hasNoLoansOrBorrows = true ∧ sᵢ.shrFracSum ownsSnap L ℓ_phys = 0)) :
     valSymBShrFracSumList ownsSnap Γ_symB' L ℓ_phys ((σs.zip tys).map fun (σ', ty) => SymVal.mkSym σ' ty) =
       valSymBShrFracSum ownsSnap Γ_symB L ℓ_phys (.symB σ τ_b) := by
-  have hrhs : valSymBShrFracSum ownsSnap Γ_symB L ℓ_phys (.symB σ τ_b) = valShrFracSumList ownsSnap L e.fracMap ℓ_phys 0 fs := by
-    rw [valSymBShrFracSum.eq_def]; dsimp only; rw [hget]; dsimp only; rcases he with h1 | ⟨_, _, _, h1⟩ <;> rw [h1, valShrFracSum.eq_def]
+  have hslen : ss_in.length = tys.length := by
+    rcases hinn with ⟨_, rfl⟩ | ⟨_, h⟩
+    · simp
+    · exact h
+  have hsum_in : e.inner.shrFracSum ownsSnap L ℓ_phys = SymBInnerSnap.shrFracSumList ownsSnap L ℓ_phys ss_in := by
+    rcases hinn with ⟨h1, rfl⟩ | ⟨h1, _⟩
+    · rw [h1, SymBInnerSnap.shrFracSum_none, symBInnerSnap_shrFracSumList_eq_zero]
+    · rw [h1, SymBInnerSnap.shrFracSum.eq_def]
+  have hrhs : valSymBShrFracSum ownsSnap Γ_symB L ℓ_phys (.symB σ τ_b) =
+      valShrFracSumList ownsSnap L e.fracMap ℓ_phys 0 fs + SymBInnerSnap.shrFracSumList ownsSnap L ℓ_phys ss_in := by
+    rw [valSymBShrFracSum.eq_def]; dsimp only; rw [hget]; dsimp only; rw [hsum_in]
+    rcases he with h1 | ⟨_, _, _, h1⟩ <;> rw [h1, valShrFracSum.eq_def]
   rw [hrhs]
-  suffices aux : ∀ (k : Nat) (ss : List SymId) (ts : List SymTy) (gs : List SymVal),
-      ss.length = ts.length → gs.length = ts.length →
-      (∀ i σᵢ tyᵢ gᵢ, ss[i]? = some σᵢ → ts[i]? = some tyᵢ → gs[i]? = some gᵢ →
-        (tyᵢ.hasBorrows = true → ∃ eᵢ, Γ_symB'.get? σᵢ = some eᵢ ∧ eᵢ.valSym = gᵢ ∧ eᵢ.fracMap = e.fracMap.atIdx (k + i)) ∧
-        (tyᵢ.hasBorrows = false → gᵢ.hasNoLoansOrBorrows = true)) →
+  suffices aux : ∀ (k : Nat) (ss : List SymId) (ts : List SymTy) (gs : List SymVal) (snaps : List SymBInnerSnap),
+      ss.length = ts.length → gs.length = ts.length → snaps.length = ts.length →
+      (∀ i σᵢ tyᵢ gᵢ sᵢ, ss[i]? = some σᵢ → ts[i]? = some tyᵢ → gs[i]? = some gᵢ → snaps[i]? = some sᵢ →
+        (tyᵢ.hasBorrows = true → ∃ eᵢ, Γ_symB'.get? σᵢ = some eᵢ ∧ eᵢ.valSym = gᵢ ∧ eᵢ.fracMap = e.fracMap.atIdx (k + i) ∧ eᵢ.inner = sᵢ) ∧
+        (tyᵢ.hasBorrows = false → gᵢ.hasNoLoansOrBorrows = true ∧ sᵢ.shrFracSum ownsSnap L ℓ_phys = 0)) →
       valSymBShrFracSumList ownsSnap Γ_symB' L ℓ_phys ((ss.zip ts).map fun (σ', ty) => SymVal.mkSym σ' ty) =
-        valShrFracSumList ownsSnap L e.fracMap ℓ_phys k gs from
-    aux 0 σs tys fs hlen hflen (fun i σᵢ tyᵢ fᵢ hs ht hf => by simpa using hmk i σᵢ tyᵢ fᵢ hs ht hf)
-  intro k ss ts gs hl1 hl2 hbind; induction ss generalizing k ts gs with
-  | nil => cases ts <;> cases gs <;> simp at hl1 hl2 ⊢; rw [valSymBShrFracSumList.eq_def, valShrFracSumList.eq_def]
+        valShrFracSumList ownsSnap L e.fracMap ℓ_phys k gs + SymBInnerSnap.shrFracSumList ownsSnap L ℓ_phys snaps from
+    aux 0 σs tys fs ss_in hlen hflen hslen (fun i σᵢ tyᵢ fᵢ sᵢ hs ht hf hsn => by simpa using hmk i σᵢ tyᵢ fᵢ sᵢ hs ht hf hsn)
+  intro k ss ts gs snaps hl1 hl2 hl3 hbind
+  induction ss generalizing k ts gs snaps with
+  | nil =>
+    cases ts <;> cases gs <;> cases snaps <;> simp at hl1 hl2 hl3 ⊢
+    rw [valSymBShrFracSumList.eq_def, valShrFracSumList.eq_def, SymBInnerSnap.shrFracSumList.eq_def]; dsimp only
+    exact (Rat.add_zero 0).symm
   | cons s ss ih =>
-    cases ts with | nil => simp at hl1 | cons t ts => cases gs with | nil => simp at hl2 | cons g gs =>
-      simp only [List.length_cons, Nat.succ.injEq] at hl1 hl2; simp only [List.zip_cons_cons, List.map_cons]
-      rw [valSymBShrFracSumList.eq_def, valShrFracSumList.eq_def]; dsimp only
-      have hhd := hbind 0 s t g rfl rfl rfl
-      have hhd_eq : valSymBShrFracSum ownsSnap Γ_symB' L ℓ_phys (SymVal.mkSym s t) = valShrFracSum ownsSnap L (e.fracMap.atIdx k) ℓ_phys g := by
+    cases ts with | nil => simp at hl1 | cons t ts =>
+    cases gs with | nil => simp at hl2 | cons g gs =>
+    cases snaps with | nil => simp at hl3 | cons sn snaps =>
+      simp only [List.length_cons, Nat.succ.injEq] at hl1 hl2 hl3; simp only [List.zip_cons_cons, List.map_cons]
+      rw [valSymBShrFracSumList.eq_def, valShrFracSumList.eq_def, SymBInnerSnap.shrFracSumList.eq_def]; dsimp only
+      have hhd := hbind 0 s t g sn rfl rfl rfl rfl
+      have hhd_eq : valSymBShrFracSum ownsSnap Γ_symB' L ℓ_phys (SymVal.mkSym s t) =
+          valShrFracSum ownsSnap L (e.fracMap.atIdx k) ℓ_phys g + sn.shrFracSum ownsSnap L ℓ_phys := by
         cases ht : t.hasBorrows with
-        | true => obtain ⟨e₀, hg₀, hv₀, hf₀⟩ := hhd.1 ht; simp only [SymVal.mkSym, ht, ↓reduceIte]; rw [valSymBShrFracSum.eq_def]; dsimp only; rw [hg₀]; dsimp only; rw [hv₀, hf₀]; rfl
-        | false => simp only [SymVal.mkSym, ht, Bool.false_eq_true, ↓reduceIte]; rw [valSymBShrFracSum.eq_def]
-                   exact (valShrFracSum_zero_of_noLB ownsSnap L ℓ_phys (e.fracMap.atIdx k) g (hhd.2 ht)).symm
-      have htl_eq := ih (k + 1) ts gs hl1 hl2 (fun j σⱼ tyⱼ gⱼ hs ht hg => by
-        have hb := hbind (j + 1) σⱼ tyⱼ gⱼ hs ht hg
-        refine ⟨fun hbt => ?_, hb.2⟩; obtain ⟨eⱼ, hgⱼ, hvⱼ, hfⱼ⟩ := hb.1 hbt
-        exact ⟨eⱼ, hgⱼ, hvⱼ, hfⱼ.trans (congrArg (fun n => e.fracMap.atIdx n) (by omega))⟩)
-      rw [hhd_eq, htl_eq]
+        | true =>
+          obtain ⟨e₀, hg₀, hv₀, hf₀, hi₀⟩ := hhd.1 ht
+          simp only [Nat.add_zero] at hf₀
+          simp only [SymVal.mkSym, ht, ↓reduceIte]; rw [valSymBShrFracSum.eq_def]; dsimp only
+          rw [hg₀]; dsimp only; rw [hv₀, hf₀, hi₀]
+        | false =>
+          obtain ⟨hnl, hs0⟩ := hhd.2 ht
+          simp only [SymVal.mkSym, ht, Bool.false_eq_true, ↓reduceIte]; rw [valSymBShrFracSum.eq_def]
+          rw [valShrFracSum_zero_of_noLB ownsSnap L ℓ_phys (e.fracMap.atIdx k) g hnl, hs0, Rat.add_zero]
+      have htl_eq := ih (k + 1) ts gs snaps hl1 hl2 hl3 (fun j σⱼ tyⱼ gⱼ sⱼ hs ht hg hsn => by
+        have hb := hbind (j + 1) σⱼ tyⱼ gⱼ sⱼ hs ht hg hsn
+        refine ⟨fun hbt => ?_, hb.2⟩; obtain ⟨eⱼ, hgⱼ, hvⱼ, hfⱼ, hiⱼ⟩ := hb.1 hbt
+        exact ⟨eⱼ, hgⱼ, hvⱼ, hfⱼ.trans (congrArg (fun n => e.fracMap.atIdx n) (by omega)), hiⱼ⟩)
+      rw [hhd_eq, htl_eq]; grind
 
 end ExpandSymAndFracConservation
 
-/-! ## Section 3: `expandProjEntriesF`, `InterpAbsShrDag_expandProjEntries`, & `prePack*Backs` DAG Combinators -/
+/-! ## Section 3: `expandProjEntriesF`, `InterpAbsShrDagEager_expandProjEntries`, `CallShrWandsBag.remapProjExpand`, & `prePack*Backs` -/
 
 section DagPrePackAndEntries
 
@@ -1823,6 +1921,21 @@ theorem expandProjEntriesF_len (pred : AbsProjEntry → Bool) (rep : AbsProjEntr
   | _ :: _, [], h | [], _ :: _, h => by simp at h
 
 omit [Target T] [InvGS_gen hlc GF] [BasicMemGS T GF] [LLBCBaseGS GF] in
+theorem expandProjEntriesF_not_parked (pred : AbsProjEntry → Bool) (rep : AbsProjEntry → List AbsProjEntry) :
+    ∀ (es : List AbsProjEntry) (fs : List AbsEntryFrac),
+      (∀ f ∈ fs, f ≠ .parked) →
+      ∀ f ∈ expandProjEntriesF pred rep es fs, f ≠ .parked
+  | [], _, _, _, hm => by cases hm
+  | _ :: _, [], _, _, hm => by cases hm
+  | e :: es, f :: fs, hnp, g, hg => by
+    simp only [expandProjEntriesF, List.mem_append] at hg
+    rcases hg with h1 | h2
+    · cases hp : pred e <;> simp only [hp, Bool.false_eq_true, ↓reduceIte, List.mem_singleton, List.mem_map] at h1
+      · exact h1 ▸ hnp f (.head _)
+      · rcases h1 with ⟨_, _, rfl⟩; intro hc; cases hc
+    · exact expandProjEntriesF_not_parked pred rep es fs (fun z hz => hnp z (.tail _ hz)) g h2
+
+omit [Target T] [InvGS_gen hlc GF] [BasicMemGS T GF] [LLBCBaseGS GF] in
 theorem abs_find_of_mem_nodup {Ω : SymState} {A : RegionAbs}
     (hnd : (Ω.abs.map RegionAbs.id).Nodup) (hA : A ∈ Ω.abs) : Ω.findAbs? A.id = some A := by
   cases hf : Ω.findAbs? A.id with
@@ -1859,8 +1972,43 @@ private theorem expandProjEntriesF_congr_rep (pred : AbsProjEntry → Bool)
     · simp [expandProjEntriesF_congr_rep pred h es fs]
     · simp [h e hp, expandProjEntriesF_congr_rep pred h es fs]
 
-/-- `InterpAbsShrDag` preservation across any `.projLoans`-only entry expansion (`expandSym{Box,Tuple,Struct}InEntries`). -/
-theorem InterpAbsShrDag_expandProjEntries
+omit [Target T] [InvGS_gen hlc GF] [BasicMemGS T GF] [LLBCBaseGS GF] in
+private theorem expandProj_filter_isLoanShr_eq (pred : AbsProjEntry → Bool) (rep : AbsProjEntry → List AbsProjEntry)
+    (hpred : ∀ e, pred e = true → ∃ σ τ rs, e = .projLoans σ τ rs)
+    (hrep : ∀ e, pred e = true → ∀ e' ∈ rep e, ∃ σ τ rs, e' = .projLoans σ τ rs) :
+    ∀ (es : List AbsProjEntry) (fs : List AbsEntryFrac), es.length = fs.length →
+      ((es.flatMap fun e => if pred e then rep e else [e]).zip (expandProjEntriesF pred rep es fs)).filter (fun p => p.1.isLoanShr) =
+        (es.zip fs).filter (fun p => p.1.isLoanShr)
+  | [], [], _ => rfl
+  | e :: es, f :: fs, hlen => by
+    have ih := expandProj_filter_isLoanShr_eq pred rep hpred hrep es fs (Nat.succ.inj hlen)
+    simp only [List.flatMap_cons, expandProjEntriesF]
+    cases hp : pred e with
+    | false =>
+      simp only [Bool.false_eq_true, ↓reduceIte, List.singleton_append, List.zip_cons_cons, List.filter_cons]
+      cases e.isLoanShr <;> simp [ih]
+    | true =>
+      obtain ⟨σ, τ, rs, rfl⟩ := hpred e hp
+      have hzip : (rep (.projLoans σ τ rs)).zip ((rep (.projLoans σ τ rs)).map fun _ => AbsEntryFrac.none) =
+          (rep (.projLoans σ τ rs)).map fun x => (x, AbsEntryFrac.none) := by
+        induction rep (.projLoans σ τ rs) with | nil => rfl | cons x xs ihx => simp [ihx]
+      have hnone : ((rep (.projLoans σ τ rs)).map fun x => (x, AbsEntryFrac.none)).filter (fun p => p.1.isLoanShr) = [] := by
+        rw [List.filter_eq_nil_iff]
+        intro p hp_m
+        rcases List.mem_map.mp hp_m with ⟨x, hx, rfl⟩
+        obtain ⟨_, _, _, rfl⟩ := hrep _ hp x hx
+        simp [AbsProjEntry.isLoanShr]
+      simp only [↓reduceIte]
+      have hzip_len : (rep (.projLoans σ τ rs)).length = ((rep (.projLoans σ τ rs)).map fun _ => AbsEntryFrac.none).length := by simp
+      rw [List.zip_append hzip_len, hzip]
+      change ((rep (.projLoans σ τ rs)).map (fun x => (x, AbsEntryFrac.none)) ++ _).filter (fun p => p.1.isLoanShr) = _
+      rw [List.filter_append, hnone, List.nil_append, List.zip_cons_cons, List.filter_cons]
+      simp only [AbsProjEntry.isLoanShr]; exact ih
+  | _ :: _, [], h | [], _ :: _, h => by simp at h
+
+/-- Phase-2 `InterpAbsShrDagEager` preservation across any `.projLoans`-only entry expansion
+    (`expandSym{Box,Tuple,Struct}InEntries`). -/
+theorem InterpAbsShrDagEager_expandProjEntries
     {env : HiTypeEnv T GF Eff pc} {L : LLBC.Loan → LLBC.Loan}
     {Γ : SymValTypedEnv T GF Eff pc} {Γ_symB : SymBValEnv}
     {S : ShrLoanPin T GF Eff pc} {γt : LLBCThreadId}
@@ -1873,8 +2021,8 @@ theorem InterpAbsShrDag_expandProjEntries
     let F_abs' : AbsId → List AbsEntryFrac := fun aid =>
       match Ω.findAbs? aid with | some A => expandProjEntriesF pred rep A.entries (F_abs aid) | none => F_abs aid
     (Ω.abs.map RegionAbs.id).Nodup →
-    InterpAbsShrDag env L Γ Γ_symB S γt shrReqs F_abs Ω ⊢@{IProp GF}
-      InterpAbsShrDag env L Γ Γ_symB S γt shrReqs F_abs' Ω' := by
+    InterpAbsShrDagEager env L Γ Γ_symB S γt shrReqs F_abs Ω ⊢@{IProp GF}
+      InterpAbsShrDagEager env L Γ Γ_symB S γt shrReqs F_abs' Ω' := by
   intro stepE Ω' F_abs' hnd
   have hent_proj : ∀ (σ : SymId) (τ : SymTy) (rs : List RegionVar) (f : AbsEntryFrac),
       InterpAbsEntryF env L Γ Γ_symB S γt (.projLoans σ τ rs) f ⊣⊢@{IProp GF} ⌜f = .none⌝ := fun _ _ _ _ => by
@@ -1882,63 +2030,437 @@ theorem InterpAbsShrDag_expandProjEntries
     isplit
     · iintro ⟨%hf, _⟩; ipureintro; exact hf
     · iintro %hf; isplitr; · { ipureintro; exact hf }; · itrivial
-  have hent_list : ∀ (es : List AbsProjEntry) (fs : List AbsEntryFrac), es.length = fs.length →
-      InterpAbsEntriesF env L Γ Γ_symB S γt es fs ⊢@{IProp GF} InterpAbsEntriesF env L Γ Γ_symB S γt (stepE es) (expandProjEntriesF pred rep es fs) := fun es fs hlen => by
-    have haux : ∀ (es : List AbsProjEntry) (fs : List AbsEntryFrac), es.length = fs.length →
-        ([∗list] p ∈ es.zip fs, InterpAbsEntryF env L Γ Γ_symB S γt p.1 p.2) ⊢@{IProp GF} ([∗list] p ∈ (stepE es).zip (expandProjEntriesF pred rep es fs), InterpAbsEntryF env L Γ Γ_symB S γt p.1 p.2) := by
-      intro es; induction es with
-      | nil => intro fs h; cases fs with | nil => exact .rfl | cons _ _ => cases h
-      | cons e es ih =>
-        intro fs h; cases fs with | nil => cases h | cons f fs =>
-          simp only [List.zip_cons_cons, stepE, List.flatMap_cons, expandProjEntriesF]; have h1 := ih fs (Nat.succ.inj h); cases hp : pred e with
-          | false =>
-            simp only [Bool.false_eq_true, ↓reduceIte, List.singleton_append, List.zip_cons_cons]
-            iintro H; icases (BigSepL.bigSepL_cons (PROP := IProp GF)).1 $$ H with ⟨Hhd, Htl⟩
+  have hnon_shr_list : ∀ (es : List AbsProjEntry) (fs : List AbsEntryFrac), es.length = fs.length →
+      ([∗list] p ∈ (es.zip fs).filter (fun p => !p.1.isLoanShr), InterpAbsEntryF env L Γ Γ_symB S γt p.1 p.2) ⊢@{IProp GF}
+        ([∗list] p ∈ ((stepE es).zip (expandProjEntriesF pred rep es fs)).filter (fun p => !p.1.isLoanShr),
+          InterpAbsEntryF env L Γ Γ_symB S γt p.1 p.2) := by
+    intro es; induction es with
+    | nil => intro fs h; cases fs with | nil => exact .rfl | cons _ _ => cases h
+    | cons e es ih =>
+      intro fs h; cases fs with | nil => cases h | cons f fs =>
+        have h1 := ih fs (Nat.succ.inj h)
+        simp only [List.zip_cons_cons, List.filter_cons, stepE, List.flatMap_cons, expandProjEntriesF]
+        cases hp : pred e with
+        | false =>
+          simp only [Bool.false_eq_true, ↓reduceIte, List.singleton_append, List.zip_cons_cons, List.filter_cons]
+          cases e.isLoanShr <;> simp only [Bool.not_true, Bool.not_false, Bool.false_eq_true, ↓reduceIte]
+          · iintro H; icases (BigSepL.bigSepL_cons (PROP := IProp GF)).1 $$ H with ⟨Hhd, Htl⟩
             iapply (BigSepL.bigSepL_cons (PROP := IProp GF)).mpr; isplitl [Hhd]; · iexact Hhd
             iapply h1; iexact Htl
-          | true =>
-            simp only [↓reduceIte]; obtain ⟨σ, τ, rs, rfl⟩ := hpred e hp
-            have hzip : (rep (.projLoans σ τ rs)).zip ((rep (.projLoans σ τ rs)).map fun _ => AbsEntryFrac.none) = (rep (.projLoans σ τ rs)).map fun x => (x, AbsEntryFrac.none) := by
-              induction rep (.projLoans σ τ rs) with | nil => rfl | cons x xs ihx => simp [ihx]
-            rw [List.zip_append (by simp), hzip]
-            have hemp_rep : iprop(emp) ⊢@{IProp GF} ([∗list] p ∈ (rep (.projLoans σ τ rs)).map fun x => (x, AbsEntryFrac.none), InterpAbsEntryF env L Γ Γ_symB S γt p.1 p.2) := by
-              rw [BigSepL.bigSepL_map]
-              suffices hs : ∀ xs : List AbsProjEntry, (∀ x ∈ xs, ∃ σ τ rs, x = .projLoans σ τ rs) →
-                  iprop(emp) ⊢@{IProp GF} ([∗list] x ∈ xs, InterpAbsEntryF env L Γ Γ_symB S γt x AbsEntryFrac.none) from hs _ (hrep _ hp)
-              intro xs hxs; induction xs with
-              | nil => iintro _; iapply (BigSepL.bigSepL_nil (PROP := IProp GF)).mpr; itrivial
-              | cons x xs ihx =>
-                obtain ⟨σ', τ', rs', rfl⟩ := hxs x (.head _)
-                iintro Hemp; iapply (BigSepL.bigSepL_cons (PROP := IProp GF)).mpr; isplitl []
-                · iapply (hent_proj σ' τ' rs' .none).2; ipureintro; rfl
-                · iapply (ihx fun y hy => hxs y (.tail _ hy)); iexact Hemp
-            iintro H; icases (BigSepL.bigSepL_cons (PROP := IProp GF)).1 $$ H with ⟨_, Htl⟩
-            iapply (BigSepL.bigSepL_append (PROP := IProp GF)).mpr; isplitl []
-            · iapply hemp_rep; itrivial
-            · iapply h1; iexact Htl
-    unfold InterpAbsEntriesF; iintro ⟨%_, H⟩; isplitr; · { ipureintro; dsimp only [stepE]; exact expandProjEntriesF_len pred rep es fs hlen }
-    iapply (haux es fs hlen); iexact H
-  unfold InterpAbsShrDag; iintro ⟨%⟨hnd_req, hmem_req, hfr_req⟩, Hlist⟩; isplitr
+          · exact h1
+        | true =>
+          simp only [↓reduceIte]; obtain ⟨σ, τ, rs, rfl⟩ := hpred e hp
+          simp only [AbsProjEntry.isLoanShr, Bool.not_false, ↓reduceIte]
+          have hzip : (rep (.projLoans σ τ rs)).zip ((rep (.projLoans σ τ rs)).map fun _ => AbsEntryFrac.none) =
+              (rep (.projLoans σ τ rs)).map fun x => (x, AbsEntryFrac.none) := by
+            induction rep (.projLoans σ τ rs) with | nil => rfl | cons x xs ihx => simp [ihx]
+          have hfilt : ((rep (.projLoans σ τ rs)).map fun x => (x, AbsEntryFrac.none)).filter (fun p => !p.1.isLoanShr) =
+              (rep (.projLoans σ τ rs)).map fun x => (x, AbsEntryFrac.none) := by
+            rw [List.filter_eq_self]; intro p hp_m
+            rcases List.mem_map.mp hp_m with ⟨x, hx, rfl⟩
+            obtain ⟨_, _, _, rfl⟩ := hrep _ hp x hx
+            rfl
+          have hzip_len : (rep (.projLoans σ τ rs)).length = ((rep (.projLoans σ τ rs)).map fun _ => AbsEntryFrac.none).length := by simp
+          have hza0 : (rep (.projLoans σ τ rs) ++ stepE es).zip
+              (List.map (fun _ => AbsEntryFrac.none) (rep (.projLoans σ τ rs)) ++ expandProjEntriesF pred rep es fs) =
+              (rep (.projLoans σ τ rs)).zip (List.map (fun _ => AbsEntryFrac.none) (rep (.projLoans σ τ rs))) ++
+                (stepE es).zip (expandProjEntriesF pred rep es fs) := List.zip_append hzip_len
+          have hza := congrArg (List.filter fun p : AbsProjEntry × AbsEntryFrac => !p.1.isLoanShr) hza0
+          rw [hzip, List.filter_append, hfilt] at hza
+          change ([∗list] p ∈ (AbsProjEntry.projLoans σ τ rs, f) :: List.filter (fun p => !p.fst.isLoanShr) (es.zip fs), _) ⊢
+            [∗list] p ∈ List.filter (fun p => !p.fst.isLoanShr)
+              ((rep (.projLoans σ τ rs) ++ stepE es).zip (List.map (fun x => AbsEntryFrac.none) (rep (.projLoans σ τ rs)) ++ expandProjEntriesF pred rep es fs)), _
+          rw [hza]
+          have hemp_rep : iprop(emp) ⊢@{IProp GF} ([∗list] p ∈ (rep (.projLoans σ τ rs)).map fun x => (x, AbsEntryFrac.none),
+              InterpAbsEntryF env L Γ Γ_symB S γt p.1 p.2) := by
+            rw [BigSepL.bigSepL_map]
+            suffices hs : ∀ xs : List AbsProjEntry, (∀ x ∈ xs, ∃ σ τ rs, x = .projLoans σ τ rs) →
+                iprop(emp) ⊢@{IProp GF} ([∗list] x ∈ xs, InterpAbsEntryF env L Γ Γ_symB S γt x AbsEntryFrac.none) from hs _ (hrep _ hp)
+            intro xs hxs; induction xs with
+            | nil => iintro _; iapply (BigSepL.bigSepL_nil (PROP := IProp GF)).mpr; itrivial
+            | cons x xs ihx =>
+              obtain ⟨σ', τ', rs', rfl⟩ := hxs x (.head _)
+              iintro Hemp; iapply (BigSepL.bigSepL_cons (PROP := IProp GF)).mpr; isplitl []
+              · iapply (hent_proj σ' τ' rs' .none).2; ipureintro; rfl
+              · iapply (ihx fun y hy => hxs y (.tail _ hy)); iexact Hemp
+          iintro H; icases (BigSepL.bigSepL_cons (PROP := IProp GF)).1 $$ H with ⟨_, Htl⟩
+          iapply (BigSepL.bigSepL_append (PROP := IProp GF)).mpr; isplitl []
+          · iapply hemp_rep; itrivial
+          · iapply h1; iexact Htl
+  unfold InterpAbsShrDagEager; iintro ⟨%⟨hnd_req, hmem_req, hfr_req⟩, Hlist⟩; isplitr
   · ipureintro; refine ⟨by simpa [Ω', List.flatMap_map] using hnd_req, fun B hB p hp => ?_, fun aid haid => ?_⟩
     · obtain ⟨A, hA, rfl⟩ := List.mem_map.mp hB; obtain ⟨snap, hsn⟩ := hmem_req A hA p hp
-      refine ⟨snap, List.mem_flatMap.mpr ⟨.loanShr p.1 snap, hsn, ?_⟩⟩; cases hc : pred (.loanShr p.1 snap) with | false => simp | true => obtain ⟨_, _, _, hno⟩ := hpred _ hc; cases hno
+      refine ⟨snap, List.mem_flatMap.mpr ⟨.loanShr p.1 snap, hsn, ?_⟩⟩
+      cases hc : pred (.loanShr p.1 snap) with
+      | false => simp
+      | true => obtain ⟨_, _, _, hno⟩ := hpred _ hc; cases hno
     · exact hfr_req aid fun ⟨A, hA, hid⟩ => haid ⟨{ A with entries := stepE A.entries }, List.mem_map.mpr ⟨A, hA, rfl⟩, hid⟩
   · dsimp only [Ω']; rw [BigSepL.bigSepL_map]; refine (BI.entails_trans ?_ .rfl); clear hnd_req hmem_req hfr_req
     refine expandCore_bigSepL_mono_mem fun A hA => ?_
-    have hfA : F_abs' A.id = expandProjEntriesF pred rep A.entries (F_abs A.id) := by dsimp only [F_abs']; rw [abs_find_of_mem_nodup hnd hA]
-    rw [hfA]; cases hrs : shrReqs A.id with
-    | nil =>
-      rw [OwnAbsShrEntry_nil, OwnAbsShrEntry_nil]
-      iintro H; irevert H; unfold InterpAbsEntriesF; iintro ⟨%hlen, H'⟩
-      have he := hent_list A.entries (F_abs A.id) hlen
-      unfold InterpAbsEntriesF at he; dsimp only
-      iapply he; isplitr; · { ipureintro; exact hlen }; iexact H'
-    | cons r rs =>
-      unfold OwnAbsShrEntry; iintro H Hpool Hreqs; imod H $$ Hpool Hreqs with ⟨Hpool', Hent⟩; imodintro; isplitl [Hpool']; · iexact Hpool'
-      irevert Hent; unfold InterpAbsEntriesF; iintro ⟨%hlen, H'⟩
-      have he := hent_list A.entries (F_abs A.id) hlen
-      unfold InterpAbsEntriesF at he; dsimp only
-      iapply he; isplitr; · { ipureintro; exact hlen }; iexact H'
+    have hfA : F_abs' A.id = expandProjEntriesF pred rep A.entries (F_abs A.id) := by
+      dsimp only [F_abs']; rw [abs_find_of_mem_nodup hnd hA]
+    rw [hfA]; unfold OwnAbsShrEntryEager
+    iintro ⟨%hlen, Hshr0, Hnl0⟩
+    isplitr; · ipureintro; exact expandProjEntriesF_len pred rep A.entries (F_abs A.id) hlen
+    isplitl [Hshr0]
+    · rw [expandProj_filter_isLoanShr_eq pred rep hpred hrep A.entries (F_abs A.id) hlen]; iexact Hshr0
+    · cases hrs : shrReqs A.id with
+      | nil => iapply (hnon_shr_list A.entries (F_abs A.id) hlen); iexact Hnl0
+      | cons r rs =>
+        iintro Hpool Hreqs; ihave Hnl := Hnl0 $$ Hpool Hreqs; imod Hnl with ⟨Hpool', Hent⟩
+        imodintro; isplitl [Hpool']; · iexact Hpool'
+        iapply (hnon_shr_list A.entries (F_abs A.id) hlen); iexact Hent
+
+/-! ### Phase-2 `CallShrWandsBag` & `fAbsFreeCoherent` Across `expandProjEntriesF` -/
+
+/-- Exact index-remapping function tracking every `pred`-false entry through
+    `es.flatMap fun e => if pred e then rep e else [e]`. -/
+def expandProjMapIdx (pred : AbsProjEntry → Bool) (rep : AbsProjEntry → List AbsProjEntry) :
+    List AbsProjEntry → Nat → Nat
+  | [], k => k
+  | _ :: _, 0 => 0
+  | e :: es, k + 1 => (if pred e then (rep e).length else 1) + expandProjMapIdx pred rep es k
+
+omit [Target T] [InvGS_gen hlc GF] [BasicMemGS T GF] [LLBCBaseGS GF] in
+theorem expandProjMapIdx_getElem? (pred : AbsProjEntry → Bool) (rep : AbsProjEntry → List AbsProjEntry) :
+    ∀ (es : List AbsProjEntry) (fs : List AbsEntryFrac) (idx : Nat) (e : AbsProjEntry),
+      es.length = fs.length → es[idx]? = some e → pred e = false →
+      (es.flatMap fun x => if pred x then rep x else [x])[expandProjMapIdx pred rep es idx]? = some e ∧
+      (expandProjEntriesF pred rep es fs)[expandProjMapIdx pred rep es idx]? = fs[idx]?
+  | [], _, _, _, _, h, _ => by simp at h
+  | _ :: _, [], _, _, hlen, _, _ => by simp at hlen
+  | e₀ :: es, f₀ :: fs, 0, e, _, hget, hnf => by
+    simp only [List.getElem?_cons_zero, Option.some.injEq] at hget; subst hget
+    simp [expandProjMapIdx, List.flatMap_cons, expandProjEntriesF, hnf]
+  | e₀ :: es, f₀ :: fs, idx + 1, e, hlen, hget, hnf => by
+    simp only [List.length_cons, Nat.succ.injEq] at hlen
+    simp only [List.getElem?_cons_succ] at hget
+    obtain ⟨h1, h2⟩ := expandProjMapIdx_getElem? pred rep es fs idx e hlen hget hnf
+    simp only [expandProjMapIdx, List.flatMap_cons, expandProjEntriesF]
+    have hl_p : (if pred e₀ then rep e₀ else [e₀]).length = if pred e₀ then (rep e₀).length else 1 := by
+      cases pred e₀ <;> rfl
+    have hl_f : (if pred e₀ then (rep e₀).map (fun _ => AbsEntryFrac.none) else [f₀]).length =
+        if pred e₀ then (rep e₀).length else 1 := by
+      cases pred e₀ <;> simp
+    rw [List.getElem?_append_right (by omega), List.getElem?_append_right (by omega)]
+    simpa [hl_p, hl_f] using ⟨h1, h2⟩
+
+omit [Target T] [InvGS_gen hlc GF] [BasicMemGS T GF] [LLBCBaseGS GF] in
+theorem expandProjMapIdx_inj (pred : AbsProjEntry → Bool) (rep : AbsProjEntry → List AbsProjEntry) :
+    ∀ (es : List AbsProjEntry) (i₁ i₂ : Nat) (e₁ e₂ : AbsProjEntry),
+      es[i₁]? = some e₁ → pred e₁ = false →
+      es[i₂]? = some e₂ → pred e₂ = false →
+      expandProjMapIdx pred rep es i₁ = expandProjMapIdx pred rep es i₂ → i₁ = i₂
+  | [], _, _, _, _, h1, _, _, _, _ => by simp at h1
+  | _ :: _, 0, 0, _, _, _, _, _, _, _ => rfl
+  | e₀ :: _, 0, k₂ + 1, e₁, _, h1, hp1, _, _, heq => by
+    simp only [List.getElem?_cons_zero, Option.some.injEq] at h1; subst h1
+    simp [expandProjMapIdx, hp1] at heq; omega
+  | e₀ :: _, k₁ + 1, 0, _, e₂, _, _, h2, hp2, heq => by
+    simp only [List.getElem?_cons_zero, Option.some.injEq] at h2; subst h2
+    simp [expandProjMapIdx, hp2] at heq
+  | e₀ :: es, k₁ + 1, k₂ + 1, e₁, e₂, h1, hp1, h2, hp2, heq => by
+    simp only [expandProjMapIdx, Nat.add_left_cancel_iff] at heq
+    exact congrArg Nat.succ (expandProjMapIdx_inj pred rep es k₁ k₂ e₁ e₂ h1 hp1 h2 hp2 heq)
+
+omit [Target T] [InvGS_gen hlc GF] [BasicMemGS T GF] [LLBCBaseGS GF] in
+theorem expandProjEntries_orig_of_nonPred (pred : AbsProjEntry → Bool) (rep : AbsProjEntry → List AbsProjEntry)
+    (hrep : ∀ e, pred e = true → ∀ e' ∈ rep e, ∃ σ τ rs, e' = .projLoans σ τ rs) :
+    ∀ (es : List AbsProjEntry) (idx' : Nat) (e' : AbsProjEntry),
+      (es.flatMap fun e => if pred e then rep e else [e])[idx']? = some e' →
+      (∀ σ τ rs, e' ≠ .projLoans σ τ rs) →
+      ∃ idx, es[idx]? = some e' ∧ pred e' = false ∧ idx' = expandProjMapIdx pred rep es idx
+  | [], idx', _, h, _ => by simp at h
+  | e₀ :: es, idx', e', hget, hne => by
+    simp only [List.flatMap_cons] at hget
+    cases hp₀ : pred e₀ with
+    | true =>
+      simp only [hp₀, ↓reduceIte] at hget
+      by_cases hlt : idx' < (rep e₀).length
+      · rw [List.getElem?_append_left hlt] at hget
+        obtain ⟨σ, τ, rs, hc⟩ := hrep e₀ hp₀ e' (List.mem_of_getElem? hget)
+        exact absurd hc (hne σ τ rs)
+      · have hle : (rep e₀).length ≤ idx' := Nat.le_of_not_lt hlt
+        rw [List.getElem?_append_right hle] at hget
+        obtain ⟨k, hk, hnk, hik⟩ := expandProjEntries_orig_of_nonPred pred rep hrep es (idx' - (rep e₀).length) e' hget hne
+        exact ⟨k + 1, hk, hnk, by simp [expandProjMapIdx, hp₀]; omega⟩
+    | false =>
+      simp only [hp₀, Bool.false_eq_true, ↓reduceIte] at hget
+      cases idx' with
+      | zero =>
+        simp only [List.singleton_append, List.getElem?_cons_zero, Option.some.injEq] at hget
+        subst hget; exact ⟨0, rfl, hp₀, rfl⟩
+      | succ j =>
+        simp only [List.singleton_append, List.getElem?_cons_succ] at hget
+        obtain ⟨k, hk, hnk, hik⟩ := expandProjEntries_orig_of_nonPred pred rep hrep es j e' hget hne
+        exact ⟨k + 1, hk, hnk, by simp [expandProjMapIdx, hp₀, hik, Nat.add_comm]⟩
+
+omit [Target T] [InvGS_gen hlc GF] [BasicMemGS T GF] [LLBCBaseGS GF] in
+theorem expandProjEntriesF_rep_getElem? (pred : AbsProjEntry → Bool) (rep : AbsProjEntry → List AbsProjEntry)
+    (hpred : ∀ e, pred e = true → ∃ σ τ rs, e = .projLoans σ τ rs) :
+    ∀ (es : List AbsProjEntry) (fs₁ fs₂ : List AbsEntryFrac) (idx' : Nat) (σ : SymId) (τ : SymTy) (rs : List RegionVar),
+      es.length = fs₁.length → es.length = fs₂.length →
+      (es.flatMap fun e => if pred e then rep e else [e])[idx']? = some (AbsProjEntry.projLoans σ τ rs) →
+      (∀ idx : Nat, es[idx]? = some (AbsProjEntry.projLoans σ τ rs) → pred (AbsProjEntry.projLoans σ τ rs) = false → fs₁[idx]? = fs₂[idx]?) →
+      (expandProjEntriesF pred rep es fs₁)[idx']? = (expandProjEntriesF pred rep es fs₂)[idx']?
+  | [], _, _, _, _, _, _, h1, _, hg, _ => by simp at hg
+  | _ :: _, [], _, _, _, _, _, h1, _, _, _ => by simp at h1
+  | _ :: _, _, [], _, _, _, _, _, h2, _, _ => by simp at h2
+  | e₀ :: es, f₁ :: fs₁, f₂ :: fs₂, idx', σ, τ, rs, hl1, hl2, hg, heq => by
+    simp only [List.length_cons, Nat.succ.injEq] at hl1 hl2
+    simp only [List.flatMap_cons, expandProjEntriesF] at hg ⊢
+    cases hp₀ : pred e₀ with
+    | true =>
+      simp only [hp₀, ↓reduceIte] at hg ⊢
+      by_cases hlt : idx' < (rep e₀).length
+      · have hlt1 : idx' < ((rep e₀).map fun _ => AbsEntryFrac.none).length := by simp [hlt]
+        rw [List.getElem?_append_left hlt1, List.getElem?_append_left hlt1]
+      · have hle : (rep e₀).length ≤ idx' := Nat.le_of_not_lt hlt
+        have hle1 : ((rep e₀).map fun _ => AbsEntryFrac.none).length ≤ idx' := by simp [hle]
+        rw [List.getElem?_append_right hle] at hg
+        rw [List.getElem?_append_right hle1, List.getElem?_append_right hle1]
+        simp only [List.length_map]
+        exact expandProjEntriesF_rep_getElem? pred rep hpred es fs₁ fs₂ (idx' - (rep e₀).length) σ τ rs hl1 hl2 hg
+          fun (idx : Nat) hidx hnf => heq (idx + 1) hidx hnf
+    | false =>
+      simp only [hp₀, Bool.false_eq_true, ↓reduceIte] at hg ⊢
+      cases idx' with
+      | zero =>
+        simp only [List.singleton_append, List.getElem?_cons_zero, Option.some.injEq] at hg ⊢
+        subst hg; exact Option.some.inj (heq 0 rfl hp₀)
+      | succ j =>
+        simp only [List.singleton_append, List.getElem?_cons_succ] at hg ⊢
+        exact expandProjEntriesF_rep_getElem? pred rep hpred es fs₁ fs₂ j σ τ rs hl1 hl2 hg
+          fun idx hidx hnf => heq (idx + 1) hidx hnf
+
+omit [Target T] [InvGS_gen hlc GF] [BasicMemGS T GF] [LLBCBaseGS GF] in
+theorem expandProjMapIdx_set_nonPred (pred : AbsProjEntry → Bool) (rep : AbsProjEntry → List AbsProjEntry) :
+    ∀ (es : List AbsProjEntry) (idx_t : Nat) (e_new : AbsProjEntry) (idx : Nat),
+      (∀ e₀, es[idx_t]? = some e₀ → pred e₀ = false) → pred e_new = false →
+      expandProjMapIdx pred rep (es.set idx_t e_new) idx = expandProjMapIdx pred rep es idx
+  | [], _, _, _, _, _ => by simp
+  | e₀ :: es, 0, e_new, idx, h0, hnew => by
+    cases idx with
+    | zero => rfl
+    | succ k => simp [expandProjMapIdx, List.set_cons_zero, h0 e₀ rfl, hnew]
+  | e₀ :: es, idx_t + 1, e_new, idx, h0, hnew => by
+    cases idx with
+    | zero => rfl
+    | succ k =>
+      simp only [List.set_cons_succ, expandProjMapIdx]
+      rw [expandProjMapIdx_set_nonPred pred rep es idx_t e_new k (fun x hx => h0 x hx) hnew]
+
+/-- Remap active `w.parkedIn` indices across `expandProjEntriesF pred rep` on `Ω₁`. -/
+def CallShrWandsBag.remapProjExpand {S : ShrLoanPin T GF Eff pc} {L : LLBC.Loan → LLBC.Loan}
+    {γt : LLBCThreadId} (bag : CallShrWandsBag T GF Eff pc S L γt)
+    (pred : AbsProjEntry → Bool) (rep : AbsProjEntry → List AbsProjEntry) (Ω₁ : SymState) :
+    CallShrWandsBag T GF Eff pc S L γt :=
+  { bag with
+    wands := bag.wands.map fun w =>
+      { w with
+        parkedIn := w.parkedIn.map fun p =>
+          if !p.isCancelled then
+            match Ω₁.findAbs? p.aid with
+            | some A => { p with idx := expandProjMapIdx pred rep A.entries p.idx }
+            | none => p
+          else p
+        hinTokens := by
+          have hm : (w.parkedIn.map fun p =>
+              if !p.isCancelled then
+                match Ω₁.findAbs? p.aid with
+                | some A => { p with idx := expandProjMapIdx pred rep A.entries p.idx }
+                | none => p
+              else p).map (fun p => (p.ℓ_in, p.q_in)) = w.parkedIn.map (fun p => (p.ℓ_in, p.q_in)) := by
+            rw [List.map_map]; apply List.map_congr_left; intro p _
+            dsimp only [Function.comp_def]; split; · cases Ω₁.findAbs? p.aid <;> rfl
+            · rfl
+          rw [hm]; exact w.hinTokens } }
+
+theorem CallShrWandsBag.remapProjExpand_inv {S : ShrLoanPin T GF Eff pc} {L : LLBC.Loan → LLBC.Loan}
+    {γt : LLBCThreadId} (bag : CallShrWandsBag T GF Eff pc S L γt)
+    (pred : AbsProjEntry → Bool) (rep : AbsProjEntry → List AbsProjEntry) (Ω₁ : SymState) :
+    (bag.remapProjExpand pred rep Ω₁).inv ⊣⊢@{IProp GF} bag.inv := by
+  unfold CallShrWandsBag.inv CallShrWandsBag.remapProjExpand; dsimp only
+  refine BI.sep_congr ?_ .rfl
+  rw [BigSepL.bigSepL_map]
+  exact ⟨BigSepL.bigSepL_mono (fun {_ _} _ => .rfl), BigSepL.bigSepL_mono (fun {_ _} _ => .rfl)⟩
+
+theorem CallShrWandsBag.remapProjExpand_cancelledFracSym {S : ShrLoanPin T GF Eff pc}
+    {L : LLBC.Loan → LLBC.Loan} {γt : LLBCThreadId} (bag : CallShrWandsBag T GF Eff pc S L γt)
+    (pred : AbsProjEntry → Bool) (rep : AbsProjEntry → List AbsProjEntry) (Ω₁ : SymState)
+    (ℓ_root : LLBC.Loan) :
+    (bag.remapProjExpand pred rep Ω₁).cancelledFracSym ℓ_root = bag.cancelledFracSym ℓ_root := by
+  unfold CallShrWandsBag.cancelledFracSym CallShrWandsBag.cancelledFracWs CallShrWandsBag.remapProjExpand
+  dsimp only; congr 1
+  induction bag.wands with | nil => rfl | cons w ws ih =>
+    simp only [List.map_cons, List.flatMap_cons, ih]; congr 1
+    rw [List.map_map]; apply List.map_congr_left; intro p _; dsimp only [Function.comp_def]
+    split; · cases Ω₁.findAbs? p.aid <;> rfl
+    · rfl
+
+theorem fAbsFreeCoherent_remapProjExpand {S : ShrLoanPin T GF Eff pc} {L : LLBC.Loan → LLBC.Loan}
+    {γt : LLBCThreadId} {Ω₁ : SymState} {F_abs F_abs_free : AbsId → List AbsEntryFrac}
+    {bag : CallShrWandsBag T GF Eff pc S L γt}
+    (pred : AbsProjEntry → Bool) (rep : AbsProjEntry → List AbsProjEntry)
+    (hpred : ∀ e, pred e = true → ∃ σ τ rs, e = .projLoans σ τ rs)
+    (hrep : ∀ e, pred e = true → ∀ e' ∈ rep e, ∃ σ τ rs, e' = .projLoans σ τ rs)
+    (hnd : (Ω₁.abs.map RegionAbs.id).Nodup)
+    (hf : CallShrWandsBag.fAbsFreeCoherent Ω₁ F_abs F_abs_free bag) :
+    let stepE : List AbsProjEntry → List AbsProjEntry := List.flatMap fun e => if pred e then rep e else [e]
+    let Ω' : SymState := { Ω₁ with abs := Ω₁.abs.map fun A => { A with entries := stepE A.entries } }
+    let F_abs' : AbsId → List AbsEntryFrac := fun aid => match Ω₁.findAbs? aid with | some A => expandProjEntriesF pred rep A.entries (F_abs aid) | none => F_abs aid
+    let F_abs_free' : AbsId → List AbsEntryFrac := fun aid => match Ω₁.findAbs? aid with | some A => expandProjEntriesF pred rep A.entries (F_abs_free aid) | none => F_abs_free aid
+    CallShrWandsBag.fAbsFreeCoherent Ω' F_abs' F_abs_free' (bag.remapProjExpand pred rep Ω₁) := by
+  intro stepE Ω' F_abs' F_abs_free'
+  rcases hf with ⟨hp_ok, ⟨hrel_nd, hrel_ok⟩, hA_ok, hwf⟩
+  have hnot_pred_bs : ∀ ℓ ty, pred (.borrowShr ℓ ty) = false := fun ℓ ty => by
+    cases hp : pred (.borrowShr ℓ ty) with
+    | false => rfl
+    | true => obtain ⟨_, _, _, hno⟩ := hpred _ hp; cases hno
+  refine ⟨fun w hw p hp hnc => ?_, ⟨hrel_nd, fun r hr => ?_⟩, fun A' hA' => ?_, ?_⟩
+  · dsimp only [CallShrWandsBag.remapProjExpand] at hw
+    rcases List.mem_map.mp hw with ⟨w₀, hw₀, rfl⟩
+    rcases List.mem_map.mp hp with ⟨p₀, hp₀, rfl⟩
+    by_cases hc₀ : p₀.isCancelled = true
+    · simp [hc₀] at hnc
+    · have hnc₀ : p₀.isCancelled = false := Bool.eq_false_iff.mpr hc₀
+      obtain ⟨A₀, hA₀, hid₀, ty, hget₀⟩ := hp_ok w₀ hw₀ p₀ hp₀ hnc₀
+      have hfa : Ω₁.findAbs? p₀.aid = some A₀ := hid₀ ▸ abs_find_of_mem_nodup hnd hA₀
+      simp only [hnc₀, Bool.not_false, ↓reduceIte, hfa] at hnc ⊢
+      have hm_get := (expandProjMapIdx_getElem? pred rep A₀.entries (F_abs A₀.id) p₀.idx (.borrowShr p₀.ℓ_in ty)
+        (hA_ok A₀ hA₀).2.1.symm hget₀ (hnot_pred_bs p₀.ℓ_in ty)).1
+      exact ⟨{ A₀ with entries := stepE A₀.entries }, List.mem_map.mpr ⟨A₀, hA₀, rfl⟩, hid₀, ty, hm_get⟩
+  · obtain ⟨hnl, hsum⟩ := hrel_ok r hr
+    refine ⟨?_, ?_⟩
+    · intro hl; apply hnl
+      rw [← mem_allLoans_iff_containsLoan] at hl ⊢
+      simp only [SymState.allLoans, List.mem_append, List.mem_flatMap, List.mem_map, Ω'] at hl ⊢
+      rcases hl with ((⟨p, hp, hpl⟩ | ⟨p, hp, hpl⟩) | ⟨p, hp, hpl⟩) | ⟨B', hB', ha⟩
+      · exact Or.inl (Or.inl (Or.inl ⟨p, hp, hpl⟩))
+      · exact Or.inl (Or.inl (Or.inr ⟨p, hp, hpl⟩))
+      · exact Or.inl (Or.inr ⟨p, hp, hpl⟩)
+      · obtain ⟨B, hB, rfl⟩ := hB'
+        simp only [loansInAbs] at ha; obtain ⟨e', he', hc'⟩ := List.mem_flatMap.mp ha
+        obtain ⟨e₀, he₀, hm⟩ := List.mem_flatMap.mp he'
+        cases hp : pred e₀ with
+        | false => simp [hp] at hm; subst hm; exact Or.inr ⟨B, hB, List.mem_flatMap.mpr ⟨e', he₀, hc'⟩⟩
+        | true =>
+          simp [hp] at hm; obtain ⟨_, _, _, rfl⟩ := hrep e₀ hp e' hm
+          cases hc'
+    · rw [CallShrWandsBag.remapProjExpand_cancelledFracSym]; exact hsum
+  · obtain ⟨A, hA, rfl⟩ := List.mem_map.mp hA'
+    obtain ⟨hnp, hl1, hl2, hidx_loop⟩ := hA_ok A hA
+    have hfa : Ω₁.findAbs? A.id = some A := abs_find_of_mem_nodup hnd hA
+    have hfa_f : F_abs' A.id = expandProjEntriesF pred rep A.entries (F_abs A.id) := by dsimp only [F_abs']; rw [hfa]
+    have hff_f : F_abs_free' A.id = expandProjEntriesF pred rep A.entries (F_abs_free A.id) := by dsimp only [F_abs_free']; rw [hfa]
+    refine ⟨hfa_f ▸ expandProjEntriesF_not_parked pred rep A.entries (F_abs A.id) hnp,
+      by rw [hfa_f]; exact (expandProjEntriesF_len pred rep A.entries (F_abs A.id) hl1.symm).symm,
+      by rw [hff_f]; exact (expandProjEntriesF_len pred rep A.entries (F_abs_free A.id) hl2.symm).symm, ?_⟩
+    intro idx' e' he'
+    by_cases hpl : ∃ σ τ rs, e' = AbsProjEntry.projLoans σ τ rs
+    · obtain ⟨σ, τ, rs, rfl⟩ := hpl
+      dsimp only; rw [hff_f, hfa_f]
+      exact expandProjEntriesF_rep_getElem? pred rep hpred A.entries (F_abs_free A.id) (F_abs A.id) idx' σ τ rs hl2.symm hl1.symm he'
+        fun idx hidx _ => (hidx_loop idx (.projLoans σ τ rs) hidx)
+    · have hne : ∀ σ τ rs, e' ≠ AbsProjEntry.projLoans σ τ rs := fun σ τ rs h => hpl ⟨σ, τ, rs, h⟩
+      obtain ⟨idx, hidx, hnp_e, hidx_eq⟩ := expandProjEntries_orig_of_nonPred pred rep hrep A.entries idx' e' he' hne
+      subst hidx_eq
+      have hg_f := (expandProjMapIdx_getElem? pred rep A.entries (F_abs A.id) idx e' hl1.symm hidx hnp_e).2
+      have hg_ff := (expandProjMapIdx_getElem? pred rep A.entries (F_abs_free A.id) idx e' hl2.symm hidx hnp_e).2
+      have horig := hidx_loop idx e' hidx
+      cases hce : e' with
+      | borrowShr ℓ_in ty =>
+        subst hce; dsimp only at horig ⊢
+        have hsum_eq : (bag.remapProjExpand pred rep Ω₁).parkedActiveFracAt A.id (expandProjMapIdx pred rep A.entries idx) =
+            bag.parkedActiveFracAt A.id idx := by
+          unfold CallShrWandsBag.parkedActiveFracAt CallShrWandsBag.remapProjExpand; dsimp only
+          congr 1
+          suffices hws : ∀ ws : List (CallShrRegionWand T GF Eff pc S L γt), (∀ w ∈ ws, w ∈ bag.wands) →
+              (ws.map fun (w : CallShrRegionWand T GF Eff pc S L γt) => { w with
+                parkedIn := w.parkedIn.map fun (p : CallParkedBorrow) =>
+                  if !p.isCancelled then match Ω₁.findAbs? p.aid with | some A => { p with idx := expandProjMapIdx pred rep A.entries p.idx } | none => p else p
+                hinTokens := by
+                  have hm : (w.parkedIn.map fun (p : CallParkedBorrow) =>
+                      if !p.isCancelled then match Ω₁.findAbs? p.aid with | some A => { p with idx := expandProjMapIdx pred rep A.entries p.idx } | none => p else p).map
+                      (fun p => (p.ℓ_in, p.q_in)) = w.parkedIn.map (fun p => (p.ℓ_in, p.q_in)) := by
+                    rw [List.map_map]; apply List.map_congr_left; intro p _; dsimp only [Function.comp_def]
+                    split; · cases Ω₁.findAbs? p.aid <;> rfl
+                    · rfl
+                  rw [hm]; exact w.hinTokens }).flatMap
+                (fun w => w.parkedIn.map fun p => if !p.isCancelled && p.aid == A.id && p.idx == expandProjMapIdx pred rep A.entries idx then p.q_in.val else 0) =
+              ws.flatMap (fun w => w.parkedIn.map fun p => if !p.isCancelled && p.aid == A.id && p.idx == idx then p.q_in.val else 0) from
+            hws bag.wands fun _ h => h
+          intro ws hws_mem; induction ws with | nil => rfl | cons w ws ih =>
+            simp only [List.map_cons, List.flatMap_cons, ih fun z hz => hws_mem z (.tail _ hz)]; congr 1
+            rw [List.map_map]; apply List.map_congr_left; intro p hp_m
+            dsimp only [Function.comp_def]
+            by_cases hc : p.isCancelled = true
+            · simp [hc]
+            · have hnc : p.isCancelled = false := Bool.eq_false_iff.mpr hc
+              obtain ⟨B, hB, hidB, tyB, hgetB⟩ := hp_ok w (hws_mem w (.head _)) p hp_m hnc
+              have hfb : Ω₁.findAbs? p.aid = some B := hidB ▸ abs_find_of_mem_nodup hnd hB
+              simp only [hnc, Bool.not_false, ↓reduceIte, hfb]
+              by_cases haid : p.aid = A.id
+              · have hBA : B = A := by rw [haid, hfa] at hfb; cases hfb; rfl
+                rw [hBA] at hgetB ⊢; simp only [haid, beq_self_eq_true, Bool.true_and]
+                have hbeq : (expandProjMapIdx pred rep A.entries p.idx == expandProjMapIdx pred rep A.entries idx) = (p.idx == idx) := by
+                  apply Bool.eq_iff_iff.mpr; simp only [beq_iff_eq]
+                  exact ⟨expandProjMapIdx_inj pred rep A.entries p.idx idx (.borrowShr p.ℓ_in tyB) (.borrowShr ℓ_in ty)
+                    hgetB (hnot_pred_bs p.ℓ_in tyB) hidx hnp_e, fun h => h ▸ rfl⟩
+                simp only [hbeq]
+              · simp [haid]
+        rw [hsum_eq]; refine ⟨fun w hw p hp hnc hpa hpi => ?_, ?_⟩
+        · dsimp only [CallShrWandsBag.remapProjExpand] at hw
+          rcases List.mem_map.mp hw with ⟨w₀, hw₀, rfl⟩
+          rcases List.mem_map.mp hp with ⟨p₀, hp₀, rfl⟩
+          by_cases hc₀ : p₀.isCancelled = true
+          · simp [hc₀] at hnc
+          · have hnc₀ : p₀.isCancelled = false := Bool.eq_false_iff.mpr hc₀
+            obtain ⟨B, hB, hidB, tyB, hgetB⟩ := hp_ok w₀ hw₀ p₀ hp₀ hnc₀
+            have hfb : Ω₁.findAbs? p₀.aid = some B := hidB ▸ abs_find_of_mem_nodup hnd hB
+            simp only [hnc₀, Bool.not_false, ↓reduceIte, hfb] at hpa hpi ⊢
+            have hBA : B = A := by rw [hpa, hfa] at hfb; cases hfb; rfl
+            rw [hBA] at hgetB hpi
+            have hpi₀ := expandProjMapIdx_inj pred rep A.entries p₀.idx idx (.borrowShr p₀.ℓ_in tyB) (.borrowShr ℓ_in ty)
+              hgetB (hnot_pred_bs p₀.ℓ_in tyB) hidx hnp_e hpi
+            exact horig.1 w₀ hw₀ p₀ hp₀ hnc₀ hpa hpi₀
+        · rw [hff_f, hfa_f, hg_ff, hg_f]; exact horig.2
+      | _ => subst hce; dsimp only at horig ⊢; rw [hff_f, hfa_f, hg_ff, hg_f]; exact horig
+  · clear hA_ok hp_ok hrel_nd hrel_ok
+    suffices hwf_gen : ∀ (ws : List (CallShrRegionWand T GF Eff pc S L γt)), CallShrWandsBag.WandListWf Ω₁ ws bag.relays →
+        CallShrWandsBag.WandListWf Ω' (ws.map fun w => { w with
+          parkedIn := w.parkedIn.map fun p => if !p.isCancelled then match Ω₁.findAbs? p.aid with | some A => { p with idx := expandProjMapIdx pred rep A.entries p.idx } | none => p else p
+          hinTokens := by
+            have hm : (w.parkedIn.map fun p => if !p.isCancelled then match Ω₁.findAbs? p.aid with | some A => { p with idx := expandProjMapIdx pred rep A.entries p.idx } | none => p else p).map
+                (fun p => (p.ℓ_in, p.q_in)) = w.parkedIn.map (fun p => (p.ℓ_in, p.q_in)) := by
+              rw [List.map_map]; apply List.map_congr_left; intro p _; dsimp only [Function.comp_def]; split; · cases Ω₁.findAbs? p.aid <;> rfl
+              · rfl
+            rw [hm]; exact w.hinTokens }) bag.relays from hwf_gen bag.wands hwf
+    intro ws; induction ws with | nil => intro _; trivial | cons w ws ih =>
+      intro hwf_c; unfold CallShrWandsBag.WandListWf at hwf_c ⊢; rcases hwf_c with ⟨h1, h2, h3, h4, h5, h6, h7, h8, htl⟩
+      refine ⟨h1, fun p hp w' hw' => by rcases List.mem_map.mp hw' with ⟨w₀, hw₀, rfl⟩; exact h2 p hp w₀ hw₀,
+        fun p hp => ⟨fun q hq => by
+          rcases List.mem_map.mp hq with ⟨q₀, hq₀, rfl⟩; by_cases hc : q₀.isCancelled = true
+          · simp [hc, (h3 p hp).1 q₀ hq₀]
+          · simp only [hc, Bool.not_false, ↓reduceIte]; cases Ω₁.findAbs? q₀.aid <;> exact (h3 p hp).1 q₀ hq₀,
+          fun w' hw' q hq => by
+          rcases List.mem_map.mp hw' with ⟨w₀, hw₀, rfl⟩; rcases List.mem_map.mp hq with ⟨q₀, hq₀, rfl⟩; by_cases hc : q₀.isCancelled = true
+          · simp [hc, (h3 p hp).2 w₀ hw₀ q₀ hq₀]
+          · simp only [hc, Bool.not_false, ↓reduceIte]; cases Ω₁.findAbs? q₀.aid <;> exact (h3 p hp).2 w₀ hw₀ q₀ hq₀⟩,
+        fun q hq hnc => by
+          rcases List.mem_map.mp hq with ⟨q₀, hq₀, rfl⟩; by_cases hc : q₀.isCancelled = true
+          · simp [hc] at hnc
+          · simp only [hc, Bool.not_false, ↓reduceIte] at hnc ⊢; cases Ω₁.findAbs? q₀.aid <;> exact h4 q₀ hq₀ (Bool.eq_false_iff.mpr hc),
+        fun q hq hqc => by
+          rcases List.mem_map.mp hq with ⟨q₀, hq₀, rfl⟩
+          have hc : q₀.isCancelled = true := by cases hcn : q₀.isCancelled; exfalso; simp [hcn] at hqc; cases hΩ : Ω₁.findAbs? q₀.aid <;> simp [hΩ, hcn] at hqc; rfl
+          simp only [hc, Bool.not_true, Bool.false_eq_true, ↓reduceIte]; obtain ⟨hloc, hown⟩ := h5 q₀ hq₀ hc
+          refine ⟨hloc.imp (fun ⟨A, hA, hid, sn, hsn⟩ => ⟨{ A with entries := stepE A.entries }, List.mem_map.mpr ⟨A, hA, rfl⟩, hid, sn,
+            List.mem_flatMap.mpr ⟨.loanShr q₀.ℓ_in sn, hsn, by cases hpr : pred (.loanShr q₀.ℓ_in sn) with | false => simp | true => obtain ⟨_, _, _, hno⟩ := hpred _ hpr; cases hno⟩⟩) id,
+            fun w' hw' => by rcases List.mem_map.mp hw' with ⟨w₀, hw₀, rfl⟩; exact hown w₀ hw₀⟩,
+        h6, h7, fun p hp hnc => (h8 p hp hnc).imp (fun ⟨A, hA, hid, sn, hsn⟩ => ⟨{ A with entries := stepE A.entries }, List.mem_map.mpr ⟨A, hA, rfl⟩, hid, sn,
+          List.mem_flatMap.mpr ⟨.loanShr p.1 sn, hsn, by cases hpr : pred (.loanShr p.1 sn) with | false => simp | true => obtain ⟨_, _, _, hno⟩ := hpred _ hpr; cases hno⟩⟩) id,
+        ih htl⟩
 
 omit [Target T] [InvGS_gen hlc GF] [BasicMemGS T GF] [LLBCBaseGS GF] in
 private theorem foldl_preMapBack_pres {krate : Crate} {fd : FunDecl} {ctx : PolyTyCtx Eff krate fd}
@@ -2568,22 +3090,25 @@ theorem expandAdt_prePackTupleBacks {krate : Crate} {fd : FunDecl}
     {env : HiTypeEnv T GF Eff pc} {ctx : PolyTyCtx Eff krate fd} {bridge : HiCarrierBridge env ctx}
     {MSpecs : LLBCThreadId → MagicSpecs GF Eff} {L : LLBC.Loan → LLBC.Loan}
     {Γ : SymValTypedEnv T GF Eff pc} {Γ_symB : SymBValEnv} {S : ShrLoanPin T GF Eff pc} {γt : LLBCThreadId}
-    {slotRes : SlotResMap ctx GF} {U : LLBC.Loan → Option Nat} {ectx : EdgeResCtx ctx GF}
+    {slotRes₁ slotRes₂ : SlotResMap ctx GF} {U : LLBC.Loan → Option Nat} {ectx : EdgeResCtx ctx GF}
     {edges : List (HandoffEdge ctx GF)} {F_abs : AbsId → List AbsEntryFrac} {Ω₁ : SymState} {env_exec : SymExecEnv ctx}
     (σ : SymId) (σs : List SymId) (elemTys : List SymTy) (origTup : rightProdType (elemTys.map ctx.carrier))
     (hnotin : σ ∉ σs)
+    (hsr_fn : SlotResEraseCoherent ctx slotRes₁ L U (· ∈ Ω₁.allLoans) → SlotResEraseCoherent ctx slotRes₂ L U (· ∈ Ω₁.allLoans))
+    (hslot_A : ∀ A ∈ Ω₁.abs, ∀ p ∈ absInKeys A ++ ectx.inWiresOf A.id ++ absOutKeys A ++ ectx.outWiresOf A.id,
+      ∀ a : ctx.carrier p.2, (slotRes₁ p.1 p.2 a ⊢@{IProp GF} slotRes₂ p.1 p.2 a) ∧ (slotRes₂ p.1 p.2 a ⊢@{IProp GF} slotRes₁ p.1 p.2 a))
     (halign : ∀ A ∈ Ω₁.abs, ∀ e ∈ A.entries, e.symId? = some σ → e.isActiveLoan = true → ∃ ts' R, e = .projLoans σ (.tuple ts') R)
     (hproj_coh : ∀ A ∈ Ω₁.abs, ∀ ts' R r, .projLoans σ (.tuple ts') R ∈ A.entries → r ∈ R →
       (SymTy.tuple ts').giveBackSlotTy? [r] = (SymTy.tuple elemTys).giveBackSlotTy? [r])
-    (hpack : ExpandAdtTupleSlotRes env ctx bridge L γt slotRes U Ω₁.abs σ σs elemTys origTup)
+    (hpack : ExpandAdtTupleSlotRes env ctx bridge L γt slotRes₂ U Ω₁.abs σ σs elemTys origTup)
     (hproj_after : ProjSlotTyCoherent { Ω₁ with abs := Ω₁.abs.map fun A => { A with entries := expandSymTupleInEntries σ σs elemTys A.entries } }) :
     let Ω' : SymState := { Ω₁ with abs := Ω₁.abs.map fun A => { A with entries := expandSymTupleInEntries σ σs elemTys A.entries } }
     let pred : AbsProjEntry → Bool := fun | .projLoans σ₀ (.tuple _) _ => σ₀ == σ | _ => false
     let rep : AbsProjEntry → List AbsProjEntry := fun e => (σs.zip elemTys).filterMap fun (σᵢ, tᵢ) =>
       let Rᵢ := e.regions.filter (tᵢ.containsRegion ·); if tᵢ.hasBorrows && !Rᵢ.isEmpty then some (.projLoans σᵢ tᵢ Rᵢ) else none
     let F_abs' : AbsId → List AbsEntryFrac := fun aid => match Ω₁.findAbs? aid with | some A => expandProjEntriesF pred rep A.entries (F_abs aid) | none => F_abs aid
-    InterpAbsDag env ctx bridge MSpecs L Γ Γ_symB S γt slotRes U ectx edges F_abs Ω₁ env_exec ⊢@{IProp GF}
-      InterpAbsDag env ctx bridge MSpecs L Γ Γ_symB S γt slotRes U ectx edges F_abs' Ω' (prePackTupleBacks ctx Ω₁.abs σ σs elemTys origTup env_exec) := by
+    InterpAbsDag env ctx bridge MSpecs L Γ Γ_symB S γt slotRes₁ U ectx edges F_abs Ω₁ env_exec ⊢@{IProp GF}
+      InterpAbsDag env ctx bridge MSpecs L Γ Γ_symB S γt slotRes₂ U ectx edges F_abs' Ω' (prePackTupleBacks ctx Ω₁.abs σ σs elemTys origTup env_exec) := by
   let pred : AbsProjEntry → Bool := fun | .projLoans σ₀ (.tuple _) _ => σ₀ == σ | _ => false
   let stepR := fun (r : RegionVar) (m : SlotValMap ctx) => packActiveProjTuple ctx σ r (σs.zip elemTys) (unpackRightProd ctx elemTys origTup) m
   have hcol : ∀ r m₁ m₂, (∀ s ∈ σs, ∀ r₀, m₁ (.proj s r₀) = m₂ (.proj s r₀)) →
@@ -2670,10 +3195,10 @@ theorem expandAdt_prePackTupleBacks {krate : Crate} {fd : FunDecl}
           | none => simp
           | some _ => simp [SlotValMap.insert]
   have hmain := InterpAbsDag_prePackProjList (env := env) (ctx := ctx) (bridge := bridge) (MSpecs := MSpecs) (L := L)
-    (Γ := Γ) (Γ_symB := Γ_symB) (S := S) (γt := γt) (slotRes₁ := slotRes) (slotRes₂ := slotRes) (U := U) (ectx := ectx) (edges := edges)
+    (Γ := Γ) (Γ_symB := Γ_symB) (S := S) (γt := γt) (slotRes₁ := slotRes₁) (slotRes₂ := slotRes₂) (U := U) (ectx := ectx) (edges := edges)
     (F_abs := F_abs) (Ω₁ := Ω₁) (env_exec := env_exec) σ σs elemTys (.tuple elemTys) pred stepR
     (fun e h => by cases e with | projLoans σ₀ bt R => (cases bt with | tuple _ => simp [pred] at h; subst h; exact ⟨_, R, rfl⟩ | _ => simp [pred] at h) | _ => simp [pred] at h)
-    hnotin _root_.id (fun _ _ _ _ _ => ⟨.rfl, .rfl⟩) (fun A hA e he hs ha => by obtain ⟨ts', R, rfl⟩ := halign A hA e he hs ha; simp [pred])
+    hnotin hsr_fn hslot_A (fun A hA e he hs ha => by obtain ⟨ts', R, rfl⟩ := halign A hA e he hs ha; simp [pred])
     honly hcongr hidem (fun A hA pat R r hm hp hr => by cases pat with | tuple ts' => exact hproj_coh A hA ts' R r hm hr | _ => simp [pred] at hp)
     (fun A hA pat R hm hp => by cases pat with | tuple ts' => exact hpack A hA ts' R hm | _ => simp [pred] at hp)
     (by simp only [← heq_step]; exact hproj_after)
@@ -2725,21 +3250,24 @@ theorem expandAdt_prePackAdtBacks {krate : Crate} {fd : FunDecl}
     {env : HiTypeEnv T GF Eff pc} {ctx : PolyTyCtx Eff krate fd} {bridge : HiCarrierBridge env ctx}
     {MSpecs : LLBCThreadId → MagicSpecs GF Eff} {L : LLBC.Loan → LLBC.Loan}
     {Γ : SymValTypedEnv T GF Eff pc} {Γ_symB : SymBValEnv} {S : ShrLoanPin T GF Eff pc} {γt : LLBCThreadId}
-    {slotRes : SlotResMap ctx GF} {U : LLBC.Loan → Option Nat} {ectx : EdgeResCtx ctx GF}
+    {slotRes₁ slotRes₂ : SlotResMap ctx GF} {U : LLBC.Loan → Option Nat} {ectx : EdgeResCtx ctx GF}
     {edges : List (HandoffEdge ctx GF)} {F_abs : AbsId → List AbsEntryFrac} {Ω₁ : SymState} {env_exec : SymExecEnv ctx}
     (σ : SymId) (id : TypeDeclId) (rs : List RegionVar) (ts : List SymTy) (cs : List Int) (trs : List SymTraitRef)
     (vid? : Option VariantId) (fieldTys : List SymTy) (origTup : rightProdType (fieldTys.map ctx.carrier)) (σs : List SymId)
     (hnotin : σ ∉ σs)
+    (hsr_fn : SlotResEraseCoherent ctx slotRes₁ L U (· ∈ Ω₁.allLoans) → SlotResEraseCoherent ctx slotRes₂ L U (· ∈ Ω₁.allLoans))
+    (hslot_A : ∀ A ∈ Ω₁.abs, ∀ p ∈ absInKeys A ++ ectx.inWiresOf A.id ++ absOutKeys A ++ ectx.outWiresOf A.id,
+      ∀ a : ctx.carrier p.2, (slotRes₁ p.1 p.2 a ⊢@{IProp GF} slotRes₂ p.1 p.2 a) ∧ (slotRes₂ p.1 p.2 a ⊢@{IProp GF} slotRes₁ p.1 p.2 a))
     (halign : ∀ A ∈ Ω₁.abs, ∀ e ∈ A.entries, e.symId? = some σ → e.isActiveLoan = true → ∃ id' rs' ts' cs' trs' R, e = .projLoans σ (.adt id' rs' ts' cs' trs') R)
-    (hready : ExpandAdtPrePackAdtReady env ctx bridge L γt slotRes U Ω₁.abs σ id rs ts cs trs vid? fieldTys origTup σs)
+    (hready : ExpandAdtPrePackAdtReady env ctx bridge L γt slotRes₂ U Ω₁.abs σ id rs ts cs trs vid? fieldTys origTup σs)
     (hproj_after : ProjSlotTyCoherent { Ω₁ with abs := Ω₁.abs.map fun A => { A with entries := expandSymStructInEntries σ σs fieldTys A.entries } }) :
     let Ω' : SymState := { Ω₁ with abs := Ω₁.abs.map fun A => { A with entries := expandSymStructInEntries σ σs fieldTys A.entries } }
     let pred : AbsProjEntry → Bool := fun | .projLoans σ₀ (.adt _ _ _ _ _) _ => σ₀ == σ | _ => false
     let rep : AbsProjEntry → List AbsProjEntry := fun e => (σs.zip fieldTys).filterMap fun (σᵢ, tᵢ) =>
       let Rᵢ := e.regions.filter (tᵢ.containsRegion ·); if tᵢ.hasBorrows && !Rᵢ.isEmpty then some (.projLoans σᵢ tᵢ Rᵢ) else none
     let F_abs' : AbsId → List AbsEntryFrac := fun aid => match Ω₁.findAbs? aid with | some A => expandProjEntriesF pred rep A.entries (F_abs aid) | none => F_abs aid
-    InterpAbsDag env ctx bridge MSpecs L Γ Γ_symB S γt slotRes U ectx edges F_abs Ω₁ env_exec ⊢@{IProp GF}
-      InterpAbsDag env ctx bridge MSpecs L Γ Γ_symB S γt slotRes U ectx edges F_abs' Ω'
+    InterpAbsDag env ctx bridge MSpecs L Γ Γ_symB S γt slotRes₁ U ectx edges F_abs Ω₁ env_exec ⊢@{IProp GF}
+      InterpAbsDag env ctx bridge MSpecs L Γ Γ_symB S γt slotRes₂ U ectx edges F_abs' Ω'
         (prePackAdtBacks ctx Ω₁.abs σ id rs ts cs trs vid? fieldTys origTup (σs.zip fieldTys) env_exec) := by
   let adtTy : SymTy := .adt id rs ts cs trs; let origVals := unpackRightProd ctx fieldTys origTup
   let pred : AbsProjEntry → Bool := fun | .projLoans σ₀ (.adt _ _ _ _ _) _ => σ₀ == σ | _ => false
@@ -2860,72 +3388,37 @@ theorem expandAdt_prePackAdtBacks {krate : Crate} {fd : FunDecl}
       rw [hhead]; exact ih _ fun B hB => hsub B (.tail _ hB)
   have honly : ∀ r acc k, k ≠ .proj σ r → stepR r acc k = acc k := fun r acc k hnk => by
     dsimp only [stepR]
-    cases h1 : adtTy.giveBackSlotTy? [r] with
-    | none => rfl
-    | some slotAdtTy =>
-      dsimp only
-      cases h2 : collectAdtUpdFields? ctx r acc ((σs.zip fieldTys).zip origVals) with
-      | none => rfl
-      | some updVals =>
-        dsimp only
-        cases h3 : rightProdOfTypedList? ctx fieldTys updVals with
-        | none => rfl
-        | some tup' =>
-          dsimp only
-          cases h4 : (match vid? with | none => ctx.adtCodec.packStruct? id rs ts cs trs fieldTys tup' | some vid => ctx.adtCodec.packVariant? id rs ts cs trs vid fieldTys tup') with
-          | none => rfl
-          | some a_new =>
-            dsimp only; split
-            · simp [SlotValMap.insert, beq_false_of_ne hnk]
-            · rfl
+    cases h1 : adtTy.giveBackSlotTy? [r] with | none => rfl | some slotAdtTy =>
+    dsimp only; cases h2 : collectAdtUpdFields? ctx r acc ((σs.zip fieldTys).zip origVals) with | none => rfl | some updVals =>
+    dsimp only; cases h3 : rightProdOfTypedList? ctx fieldTys updVals with | none => rfl | some tup' =>
+    dsimp only; cases h4 : (match vid? with | none => ctx.adtCodec.packStruct? id rs ts cs trs fieldTys tup' | some vid => ctx.adtCodec.packVariant? id rs ts cs trs vid fieldTys tup') with
+    | none => rfl | some a_new => dsimp only; split <;> simp [SlotValMap.insert, beq_false_of_ne hnk]
   have hcongr : ∀ r m₁ m₂, (∀ s ∈ σs, ∀ r₀, m₁ (.proj s r₀) = m₂ (.proj s r₀)) → m₁ (.proj σ r) = m₂ (.proj σ r) → stepR r m₁ (.proj σ r) = stepR r m₂ (.proj σ r) := fun r m₁ m₂ hm hsame => by
     dsimp only [stepR]; rw [hcol r m₁ m₂ ((σs.zip fieldTys).zip origVals) hm fun p hp => (List.of_mem_zip (List.of_mem_zip hp).1).1]
-    cases h1 : adtTy.giveBackSlotTy? [r] with
+    cases h1 : adtTy.giveBackSlotTy? [r] with | none => exact hsame | some slotAdtTy =>
+    dsimp only; cases h2 : collectAdtUpdFields? ctx r m₂ ((σs.zip fieldTys).zip origVals) with | none => exact hsame | some updVals =>
+    dsimp only; cases h3 : rightProdOfTypedList? ctx fieldTys updVals with | none => exact hsame | some tup' =>
+    dsimp only; cases h4 : (match vid? with | none => ctx.adtCodec.packStruct? id rs ts cs trs fieldTys tup' | some vid => ctx.adtCodec.packVariant? id rs ts cs trs vid fieldTys tup') with
     | none => exact hsame
-    | some slotAdtTy =>
-      dsimp only
-      cases h2 : collectAdtUpdFields? ctx r m₂ ((σs.zip fieldTys).zip origVals) with
-      | none => exact hsame
-      | some updVals =>
-        dsimp only
-        cases h3 : rightProdOfTypedList? ctx fieldTys updVals with
-        | none => exact hsame
-        | some tup' =>
-          dsimp only
-          cases h4 : (match vid? with | none => ctx.adtCodec.packStruct? id rs ts cs trs fieldTys tup' | some vid => ctx.adtCodec.packVariant? id rs ts cs trs vid fieldTys tup') with
-          | none => exact hsame
-          | some a_new =>
-            dsimp only; split
-            · simp [SlotValMap.insert]
-            · exact hsame
+    | some a_new =>
+      dsimp only; split
+      · simp [SlotValMap.insert]
+      · exact hsame
   have hidem : ∀ r m, stepR r (stepR r m) (.proj σ r) = stepR r m (.proj σ r) := fun r m => by
     have hinv : ∀ s ∈ σs, ∀ r₀, (stepR r m) (.proj s r₀) = m (.proj s r₀) := fun s hs r₀ =>
       honly r m (.proj s r₀) fun he => hnotin (by cases he; exact hs)
     have hcol_e := hcol r (stepR r m) m ((σs.zip fieldTys).zip origVals) hinv fun p hp => (List.of_mem_zip (List.of_mem_zip hp).1).1
     dsimp only [stepR] at hcol_e ⊢; rw [hcol_e]
-    cases h1 : adtTy.giveBackSlotTy? [r] with
-    | none => simp
-    | some slotAdtTy =>
-      dsimp only
-      cases h2 : collectAdtUpdFields? ctx r m ((σs.zip fieldTys).zip origVals) with
-      | none => simp
-      | some updVals =>
-        dsimp only
-        cases h3 : rightProdOfTypedList? ctx fieldTys updVals with
-        | none => simp
-        | some tup' =>
-          dsimp only
-          cases h4 : (match vid? with | none => ctx.adtCodec.packStruct? id rs ts cs trs fieldTys tup' | some vid => ctx.adtCodec.packVariant? id rs ts cs trs vid fieldTys tup') with
-          | none => simp
-          | some a_new =>
-            dsimp only; split
-            · simp [*, SlotValMap.insert]
-            · simp [*]
+    cases h1 : adtTy.giveBackSlotTy? [r] with | none => simp | some slotAdtTy =>
+    dsimp only; cases h2 : collectAdtUpdFields? ctx r m ((σs.zip fieldTys).zip origVals) with | none => simp | some updVals =>
+    dsimp only; cases h3 : rightProdOfTypedList? ctx fieldTys updVals with | none => simp | some tup' =>
+    dsimp only; cases h4 : (match vid? with | none => ctx.adtCodec.packStruct? id rs ts cs trs fieldTys tup' | some vid => ctx.adtCodec.packVariant? id rs ts cs trs vid fieldTys tup') with
+    | none => simp | some a_new => dsimp only; split <;> simp [*, SlotValMap.insert]
   have hmain := InterpAbsDag_prePackProjList (env := env) (ctx := ctx) (bridge := bridge) (MSpecs := MSpecs) (L := L)
-    (Γ := Γ) (Γ_symB := Γ_symB) (S := S) (γt := γt) (slotRes₁ := slotRes) (slotRes₂ := slotRes) (U := U) (ectx := ectx) (edges := edges)
+    (Γ := Γ) (Γ_symB := Γ_symB) (S := S) (γt := γt) (slotRes₁ := slotRes₁) (slotRes₂ := slotRes₂) (U := U) (ectx := ectx) (edges := edges)
     (F_abs := F_abs) (Ω₁ := Ω₁) (env_exec := env_exec) σ σs fieldTys adtTy pred stepR
     (fun e h => by cases e with | projLoans σ₀ bt R => (cases bt with | adt _ _ _ _ _ => simp [pred] at h; subst h; exact ⟨_, R, rfl⟩ | _ => simp [pred] at h) | _ => simp [pred] at h)
-    hnotin _root_.id (fun _ _ _ _ _ => ⟨.rfl, .rfl⟩)
+    hnotin hsr_fn hslot_A
     (fun A hA e he hs ha => by obtain ⟨_, _, _, _, _, R, rfl⟩ := halign A hA e he hs ha; simp [pred])
     honly hcongr hidem
     (fun A hA pat R r hm hp hr => by

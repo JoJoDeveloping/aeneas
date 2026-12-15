@@ -18,7 +18,14 @@ set_option relaxedAutoImplicit false
 namespace Aeneas.Sym.Checker
 
 open Aeneas.Sym
-open MiniRust.LLBC
+open MiniRust.LLBC (
+  TypeDeclId FunDeclId GlobalDeclId TraitDeclId TraitImplId VariantId FieldId
+  LocalId BbId TypeVarId ConstVarId TraitClauseId AssocTypeId AssocConstId MethodId
+  IntTy UIntTy IntegerTy IntegerValue ScalarTy TargetInfo RefKind BuiltinTy DbVar
+  OverflowMode BinOp BorrowKind BuiltinFunId NullOp DropKind ItemMeta MarkerTraits
+  GlobalReloc RawDiscriminator RawReprOptions RuntimeChecks
+)
+open MiniRust.LLBC.Reg
 
 section BodyAndFunctionChecker
 
@@ -51,21 +58,51 @@ theorem CalleeSpecTableMatches_default {Eff : Effect.{0}} {krate : Crate} {fd : 
     CalleeSpecTableMatches ({} : SymOracleSpec) ({} : CalleeSpecTable Eff krate fd adtMap aliasFuel) :=
   fun _ _ _ _ _ _ => ⟨fun _ _ => rfl, fun _ => rfl⟩
 
-/-- `copyOracle`-independent `Copy` check on `SymTy` (sound for ALL `ctx.copyOracle`). -/
-def dagPrep_isAlwaysCopyable (τ : SymTy) (fuel : Nat := 16) : Bool :=
+/-- `copyOracle`-independent `Copy` check on `SymTy` (sound for ALL `ctx.copyOracle`,
+    including `#[derive(Copy)]` structs and enums via `hasCopyTraitImpl`). -/
+def dagPrep_isAlwaysCopyable (krate : Crate) (opaqueAdts : List TypeDeclId) (aliasFuel : Nat)
+    (τ : SymTy) (fuel : Nat := 16) : Bool :=
   match fuel with
   | 0 => false
   | fuel' + 1 =>
     match τ with
     | .scalar _ | .rawPtr _ _ | .fnDef _ _ | .fnPtr _ _ | .never | .ref _ _ .Shared => true
-    | .pattern base _ | .array base _ => dagPrep_isAlwaysCopyable base fuel'
-    | .tuple elems => elems.all (dagPrep_isAlwaysCopyable · fuel')
+    | .pattern base _ | .array base _ =>
+      dagPrep_isAlwaysCopyable krate opaqueAdts aliasFuel base fuel'
+    | .tuple elems => elems.all (dagPrep_isAlwaysCopyable krate opaqueAdts aliasFuel · fuel')
+    | .adt id rs ts cs trs =>
+      if opaqueAdts.contains id then false
+      else match (krate.typeDecls[id]?).join with
+        | none => false
+        | some td =>
+          if semIsOpaqueOrPackedAdt td then false
+          else if rs.length != td.generics.numRegions || ts.length != td.generics.numTypes ||
+                  cs.length != td.generics.numConsts || trs.length != td.generics.numTraitClauses then false
+          else if !hasCopyTraitImpl krate id then false
+          else match td.kind with
+            | .Struct fields =>
+              match SymTy.ofLLBCTyList? krate aliasFuel
+                  (fields.map (semSubstLLBCConsts cs ∘ FieldDecl.ty)) 0 with
+              | some rawTys =>
+                (rawTys.map (SymTy.substGenerics rs ts trs)).all
+                  (dagPrep_isAlwaysCopyable krate opaqueAdts aliasFuel · fuel')
+              | none => false
+            | .Enum variants =>
+              variants.all fun vd =>
+                match SymTy.ofLLBCTyList? krate aliasFuel
+                    (vd.fields.map (semSubstLLBCConsts cs ∘ FieldDecl.ty)) 0 with
+                | some rawTys =>
+                  (rawTys.map (SymTy.substGenerics rs ts trs)).all
+                    (dagPrep_isAlwaysCopyable krate opaqueAdts aliasFuel · fuel')
+                | none => false
+            | _ => false
     | _ => false
 
 theorem dagPrep_isAlwaysCopyable_sound {Eff : Effect.{0}} {krate : Crate}
     {opaqueAdts : List TypeDeclId} {fd : FunDecl} (ctx : PolyTyCtx Eff krate fd) :
     ∀ (fuel : Nat) (τ : SymTy),
-      dagPrep_isAlwaysCopyable τ fuel = true → τ.isCopyable krate opaqueAdts ctx fuel = true
+      dagPrep_isAlwaysCopyable krate opaqueAdts ctx.aliasFuel τ fuel = true →
+      τ.isCopyable krate opaqueAdts ctx fuel = true
   | 0, _, h => by simp [dagPrep_isAlwaysCopyable] at h
   | fuel' + 1, τ, h => by
     cases τ with
@@ -77,7 +114,56 @@ theorem dagPrep_isAlwaysCopyable_sound {Eff : Effect.{0}} {krate : Crate}
       simp only [dagPrep_isAlwaysCopyable, List.all_eq_true] at h
       simp only [SymTy.isCopyable, List.all_eq_true]
       exact fun e he => dagPrep_isAlwaysCopyable_sound ctx fuel' e (h e he)
-    | slice _ | box _ | adt _ _ _ _ _ | typeVar _ | traitType _ _ =>
+    | adt id rs ts cs trs =>
+      rw [dagPrep_isAlwaysCopyable.eq_def] at h
+      rw [SymTy.isCopyable.eq_def]
+      dsimp only at h ⊢
+      split at h
+      · cases h
+      · rename_i hop
+        simp only [hop]
+        cases htd : (krate.typeDecls[id]?).join with
+        | none => rw [htd] at h; cases h
+        | some td =>
+          rw [htd] at h; dsimp only at h ⊢
+          split at h
+          · cases h
+          · rename_i hpk
+            simp only [hpk]
+            split at h
+            · cases h
+            · rename_i har
+              simp only [har]
+              split at h
+              · cases h
+              · rename_i hcp
+                have hcpT : hasCopyTraitImpl krate id = true := by
+                  cases hc : hasCopyTraitImpl krate id <;> simp_all
+                simp only [hcpT, Bool.true_or, Bool.not_true, Bool.false_eq_true, ↓reduceIte]
+                cases hkind : td.kind with
+                | Struct fields =>
+                  rw [hkind] at h; dsimp only at h ⊢
+                  cases hraw : SymTy.ofLLBCTyList? krate ctx.aliasFuel
+                      (fields.map (semSubstLLBCConsts cs ∘ FieldDecl.ty)) 0 with
+                  | none => rw [hraw] at h; cases h
+                  | some rawTys =>
+                    rw [hraw] at h; dsimp only at h ⊢
+                    rw [List.all_eq_true] at h ⊢
+                    exact fun e he => dagPrep_isAlwaysCopyable_sound ctx fuel' e (h e he)
+                | Enum variants =>
+                  rw [hkind] at h; dsimp only at h ⊢
+                  rw [List.all_eq_true] at h ⊢
+                  intro vd hvd
+                  specialize h vd hvd
+                  cases hraw : SymTy.ofLLBCTyList? krate ctx.aliasFuel
+                      (vd.fields.map (semSubstLLBCConsts cs ∘ FieldDecl.ty)) 0 with
+                  | none => rw [hraw] at h; cases h
+                  | some rawTys =>
+                    rw [hraw] at h; dsimp only at h ⊢
+                    rw [List.all_eq_true] at h ⊢
+                    exact fun e he => dagPrep_isAlwaysCopyable_sound ctx fuel' e (h e he)
+                | Opaque | Union _ | Alias _ | Error _ => rw [hkind] at h; cases h
+    | slice _ | box _ | typeVar _ | traitType _ _ =>
       simp [dagPrep_isAlwaysCopyable] at h
 
 /-- Refresh `.sym` leaves inside a copyable `SymVal` using monotonically allocated `σ ≥ nextSym`. -/
@@ -86,7 +172,6 @@ def dagPrep_refreshCopyVal? (nextSym : SymId) : SymVal → Option (SymVal × Lis
   | .int it n => some (.int it n, [], nextSym)
   | .char c => some (.char c, [], nextSym)
   | .fnDef fp => some (.fnDef fp, [], nextSym)
-  | .boxDerefPtr bp ty => some (.boxDerefPtr bp ty, [], nextSym)
   | .borrowShr ℓ ty => some (.borrowShr ℓ ty, [], nextSym)
   | .borrowFake ty => some (.borrowFake ty, [], nextSym)
   | .sym _ τ => some (.sym nextSym τ, [nextSym], nextSym + 1)
@@ -131,7 +216,7 @@ private theorem dagPrep_refreshCopyVal?_spec {Eff : Effect.{0}} {krate : Crate} 
       RefreshCopyValRange krate ctx Ω nextSym nextSym' v v' ns (dagPrep_applyCopyUpd ctx nextSym v) := by
   intro v
   induction v using SymVal.ind with
-  | bool b | int _ _ | char _ | fnDef _ | boxDerefPtr _ _ | borrowShr _ _ | borrowFake _ =>
+  | bool b | int _ _ | char _ | fnDef _ | borrowShr _ _ | borrowFake _ =>
     intro v' ns₀ ns₁ ns hfr h
     simp only [dagPrep_refreshCopyVal?, Option.some.injEq, Prod.mk.injEq] at h
     rcases h with ⟨rfl, rfl, rfl⟩
@@ -375,7 +460,7 @@ theorem symHole_write?_symFresh_of_sub {Ω Ω' : SymState} {h : SymHole} {v_old 
 mutual
   /-- Computable `EvalPlaceExprRange` step indexed by `n : Nat` threading `nextSym`. -/
   def dagPrep_evalPlaceExprAtRange? (krate : Crate) (opaqueAdts : List TypeDeclId) (aliasFuel : Nat) :
-      Nat → SymId → SymState → MiniRust.LLBC.Place → Option (SymPlace × SymState × SymId)
+      Nat → SymId → SymState → MiniRust.LLBC.Reg.Place → Option (SymPlace × SymState × SymId)
     | 0, _, _, _ => none
     | _ + 1, nextSym, Ω, ⟨.Local x, _⟩ => some (.ofLocal x, Ω, nextSym)
     | _ + 1, nextSym, Ω, ⟨.Global gid _, _⟩ => some (.ofGlobal gid, Ω, nextSym)
@@ -436,7 +521,7 @@ mutual
         match c.ty with
         | .Scalar .Char => some (.char ch, .scalar .Char, Ω, nextSym)
         | _ => none
-      | .FnDef fp => some (.fnDef fp, .fnDef fp [], Ω, nextSym)
+      | .FnDef fp => some (.fnDef fp.erase, .fnDef fp.erase [], Ω, nextSym)
       | .Adt none [] => some (.tuple [], .unit, Ω, nextSym)
       | _ => none
     | n, nextSym, Ω, .Copy pl =>
@@ -453,7 +538,7 @@ mutual
             let v := v_raw.stripLoans
             if semValMatchesErasedTy krate opaqueAdts v τ && τ.eqUpToRegions τ &&
                !v.hasLoans && !v.hasMutOrResBorrows && v.hasNoBot &&
-               dagPrep_isAlwaysCopyable τ 16 &&
+               dagPrep_isAlwaysCopyable krate opaqueAdts aliasFuel τ 16 &&
                dagPrep_canEvalFn krate opaqueAdts Ω_pl aliasFuel 32 v τ then
               (dagPrep_refreshCopyVal? s_pl v).map fun (v_copy, _, s₁) => (v_copy, τ, Ω_pl, s₁)
             else none
@@ -469,7 +554,7 @@ mutual
           if !noAliasedBoxDerefPtr Ω_pl sp || h.insideLoanShr then none
           else match h.read? Ω_pl, placeSymTy? krate aliasFuel pl with
           | some v, some τ =>
-            if !v.hasLoans && v.srHasNoBot && !v.hasIgnored &&
+            if !v.hasLoans && v.srHasNoBot && !v.hasIgnored && (boxDerefPtrPlacesInVal v).isEmpty &&
                semValMatchesErasedTy krate opaqueAdts v τ &&
                dagPrep_canEvalFn krate opaqueAdts Ω_pl aliasFuel 32 v τ then
               (h.write? Ω_pl (.bot τ)).map fun Ω' => (v, τ, Ω', s₁)
@@ -481,7 +566,7 @@ end
 mutual
   private theorem dagPrep_evalPlaceExprAtRange?_staticLoans_eq {krate : Crate} {opaqueAdts : List TypeDeclId}
       {aliasFuel : Nat} :
-      ∀ (n : Nat) (s₀ : SymId) (Ω : SymState) (pl : MiniRust.LLBC.Place) (sp : SymPlace) (Ω' : SymState) (s₁ : SymId),
+      ∀ (n : Nat) (s₀ : SymId) (Ω : SymState) (pl : MiniRust.LLBC.Reg.Place) (sp : SymPlace) (Ω' : SymState) (s₁ : SymId),
         dagPrep_evalPlaceExprAtRange? krate opaqueAdts aliasFuel n s₀ Ω pl = some (sp, Ω', s₁) →
         StaticLoansMono Ω Ω'
     | 0, _, _, _, _, _, _, h => by simp [dagPrep_evalPlaceExprAtRange?] at h
@@ -645,7 +730,7 @@ mutual
   private theorem dagPrep_evalPlaceExprAtRange?_sound {Eff : Effect.{0}} {krate : Crate}
       {opaqueAdts : List TypeDeclId} {fd : FunDecl} (ctx : PolyTyCtx Eff krate fd)
       {sglob : StaticGlobalSig Eff krate fd ctx} :
-      ∀ (n : Nat) (s₀ : SymId) (Ω : SymState) (pl : MiniRust.LLBC.Place) (sp : SymPlace) (Ω' : SymState) (s₁ : SymId),
+      ∀ (n : Nat) (s₀ : SymId) (Ω : SymState) (pl : MiniRust.LLBC.Reg.Place) (sp : SymPlace) (Ω' : SymState) (s₁ : SymId),
         StaticGlobalSigValid Ω sglob →
         (∀ σ, s₀ ≤ σ → Ω.SymFresh σ) →
         dagPrep_evalPlaceExprAtRange? krate opaqueAdts ctx.aliasFuel n s₀ Ω pl = some (sp, Ω', s₁) →
@@ -805,7 +890,7 @@ mutual
       | FnDef fp =>
         simp only [dagPrep_evalOperandAtRange?, Option.some.injEq, Prod.mk.injEq] at h
         rcases h with ⟨rfl, rfl, rfl, rfl⟩
-        exact ⟨Nat.le_refl _, hfr, _, .constFn (Nat.le_refl _) fp ty [] (ctx.carrier_fnDef fp [])⟩
+        exact ⟨Nat.le_refl _, hfr, _, .constFn (Nat.le_refl _) fp ty [] (ctx.carrier_fnDef fp.erase [])⟩
       | Adt var? args =>
         cases var? <;> cases args <;> simp only [dagPrep_evalOperandAtRange?, Option.some.injEq, Prod.mk.injEq] at h <;> try contradiction
         rcases h with ⟨rfl, rfl, rfl, rfl⟩
@@ -872,7 +957,7 @@ mutual
               rw [hread, hty] at h; dsimp only at h
               obtain ⟨hcond, h⟩ := dp_ite_some h
               simp only [Bool.and_eq_true, Bool.not_eq_true'] at hcond
-              rcases hcond with ⟨⟨⟨⟨hnl, hnb⟩, hni⟩, htym⟩, hcan⟩
+              rcases hcond with ⟨⟨⟨⟨⟨hnl, hnb⟩, hni⟩, hnbp⟩, htym⟩, hcan⟩
               simp only [Option.map_eq_some_iff, Prod.mk.injEq] at h
               rcases h with ⟨Ωw, hw, rfl, rfl, rfl, rfl⟩
               have hs₁ := StaticGlobalSigValid.mono hsglob
@@ -884,12 +969,12 @@ mutual
                   (fun hm => by simp [symsInVal, collectInVal] at hm) (hfr_pl σ hle), _,
                 .move (fun env => evalSymValFn? krate opaqueAdts ctx Ω_pl env.vals 32 v₀ τ₀)
                   hitp (dagPrep_checkPlaceBounds_sound hbndT) (resolvePlace?_sound hres)
-                  hal'.1 hal'.2 hread hnl hnb hni hty htym hw (fun env a => hval env.vals a)⟩
+                  hal'.1 hal'.2 hread hnl hnb hni hnbp hty htym hw (fun env a => hval env.vals a)⟩
   termination_by n _ _ op => (n, sizeOf op)
 end
 
 def dagPrep_evalPlaceExprRange? (krate : Crate) (opaqueAdts : List TypeDeclId) (aliasFuel : Nat)
-    (nextSym : SymId) (Ω : SymState) (pl : MiniRust.LLBC.Place) : Option (SymPlace × SymState × SymId) :=
+    (nextSym : SymId) (Ω : SymState) (pl : MiniRust.LLBC.Reg.Place) : Option (SymPlace × SymState × SymId) :=
   dagPrep_evalPlaceExprAtRange? krate opaqueAdts aliasFuel 16 nextSym Ω pl
 
 def dagPrep_evalOperandRange? (krate : Crate) (opaqueAdts : List TypeDeclId) (aliasFuel : Nat)
@@ -897,7 +982,7 @@ def dagPrep_evalOperandRange? (krate : Crate) (opaqueAdts : List TypeDeclId) (al
   dagPrep_evalOperandAtRange? krate opaqueAdts aliasFuel 16 nextSym Ω op
 
 def dagPrep_evalPlaceExpr? (krate : Crate) (opaqueAdts : List TypeDeclId) (aliasFuel : Nat)
-    (Ω : SymState) (pl : MiniRust.LLBC.Place) : Option (SymPlace × SymState) :=
+    (Ω : SymState) (pl : MiniRust.LLBC.Reg.Place) : Option (SymPlace × SymState) :=
   (dagPrep_evalPlaceExprRange? krate opaqueAdts aliasFuel Ω.freshSym Ω pl).map fun (sp, Ω', _) => (sp, Ω')
 
 def dagPrep_evalOperand? (krate : Crate) (opaqueAdts : List TypeDeclId) (aliasFuel : Nat)
@@ -906,7 +991,7 @@ def dagPrep_evalOperand? (krate : Crate) (opaqueAdts : List TypeDeclId) (aliasFu
 
 theorem dagPrep_evalPlaceExprRange?_sound {Eff : Effect.{0}} {krate : Crate} {opaqueAdts : List TypeDeclId}
     {fd : FunDecl} (ctx : PolyTyCtx Eff krate fd) {sglob : StaticGlobalSig Eff krate fd ctx}
-    {s₀ s₁ : SymId} {Ω : SymState} {pl : MiniRust.LLBC.Place} {sp : SymPlace} {Ω' : SymState}
+    {s₀ s₁ : SymId} {Ω : SymState} {pl : MiniRust.LLBC.Reg.Place} {sp : SymPlace} {Ω' : SymState}
     (hsglob : StaticGlobalSigValid Ω sglob)
     (hfr : ∀ σ, s₀ ≤ σ → Ω.SymFresh σ)
     (h : dagPrep_evalPlaceExprRange? krate opaqueAdts ctx.aliasFuel s₀ Ω pl = some (sp, Ω', s₁)) :
@@ -928,7 +1013,7 @@ theorem dagPrep_evalOperandRange?_sound {Eff : Effect.{0}} {krate : Crate} {opaq
 
 theorem dagPrep_evalPlaceExpr?_sound {Eff : Effect.{0}} {krate : Crate} {opaqueAdts : List TypeDeclId}
     {fd : FunDecl} (ctx : PolyTyCtx Eff krate fd) {sglob : StaticGlobalSig Eff krate fd ctx}
-    {Ω : SymState} {pl : MiniRust.LLBC.Place} {sp : SymPlace} {Ω' : SymState}
+    {Ω : SymState} {pl : MiniRust.LLBC.Reg.Place} {sp : SymPlace} {Ω' : SymState}
     (hsglob : StaticGlobalSigValid Ω sglob)
     (h : dagPrep_evalPlaceExpr? krate opaqueAdts ctx.aliasFuel Ω pl = some (sp, Ω')) :
     StaticLoansMono Ω Ω' ∧ ∃ it, EvalPlaceExpr krate opaqueAdts ctx sglob Ω pl sp Ω' it := by
@@ -959,7 +1044,7 @@ def dagPrep_evalOperandsRange? (krate : Crate) (opaqueAdts : List TypeDeclId) (a
   | nextSym, Ω, op :: ops, τ :: τs =>
     match dagPrep_evalOperandRange? krate opaqueAdts aliasFuel nextSym Ω op with
     | some (v, τ', Ω₁, s₁) =>
-      if τ' == τ then
+      if τ'.eqUpToRegions τ && τ'.eqUpToErasedRegions τ then
         (dagPrep_evalOperandsRange? krate opaqueAdts aliasFuel s₁ Ω₁ ops τs).map fun (vs, Ω₂, s₂) => (v :: vs, Ω₂, s₂)
       else none
     | none => none
@@ -988,11 +1073,12 @@ theorem dagPrep_evalOperandsRange?_sound {Eff : Effect.{0}} {krate : Crate} {opa
     | some p =>
       rcases p with ⟨v, τ', Ω₁, s₁'⟩; rw [ho] at h; dsimp only at h
       split at h <;> try contradiction
-      rename_i heq; simp only [beq_iff_eq] at heq; subst heq
+      rename_i heq; simp only [Bool.and_eq_true] at heq
       simp only [Option.map_some, Option.some.injEq, Prod.mk.injEq] at h
       rcases h with ⟨rfl, rfl, rfl⟩
       obtain ⟨hm, hle, hfr', it, hev⟩ := dagPrep_evalOperandRange?_sound ctx hsglob hfr ho
-      exact ⟨hm, hle, hfr', it, .single hev⟩
+      exact ⟨hm, hle, hfr', _, .single hev heq.1
+        (ctx.carrier_eq_of_eraseSlotTy_eq (eqUpToErasedRegions_imp_eraseSlotTy_eq heq.2))⟩
   | op₁ :: op₂ :: ops, τ₁ :: τ₂ :: τs, s₀, s₂, Ω, Ω', vs, hsglob, hfr, h => by
     dsimp only [dagPrep_evalOperandsRange?] at h
     cases ho : dagPrep_evalOperandRange? krate opaqueAdts ctx.aliasFuel s₀ Ω op₁ with
@@ -1000,7 +1086,7 @@ theorem dagPrep_evalOperandsRange?_sound {Eff : Effect.{0}} {krate : Crate} {opa
     | some p =>
       rcases p with ⟨v₁, τ₁', Ω₁, s₁⟩; rw [ho] at h; dsimp only at h
       split at h <;> try contradiction
-      rename_i heq; simp only [beq_iff_eq] at heq; subst heq
+      rename_i heq; simp only [Bool.and_eq_true] at heq
       simp only [Option.map_eq_some_iff] at h
       rcases h with ⟨⟨vs', Ω₂, s₂'⟩, hrest, hEq⟩
       injection hEq with hvs hrestEq
@@ -1008,9 +1094,11 @@ theorem dagPrep_evalOperandsRange?_sound {Eff : Effect.{0}} {krate : Crate} {opa
       obtain ⟨hm₁, hle₁, hfr₁, it₁, hev₁⟩ := dagPrep_evalOperandRange?_sound ctx hsglob hfr ho
       obtain ⟨hm₂, hle₂, hfr₂, it₂, hev₂⟩ := dagPrep_evalOperandsRange?_sound ctx (op₂ :: ops) (τ₂ :: τs)
         s₁ s₂' Ω₁ Ω₂ vs' (StaticGlobalSigValid.mono hsglob hm₁) hfr₁ hrest
-      cases hev₂ with
-      | single h2 => exact ⟨hm₁.trans hm₂, Nat.le_trans hle₁ hle₂, hfr₂, _, .cons hev₁ (.single h2)⟩
-      | cons h2 h3 => exact ⟨hm₁.trans hm₂, Nat.le_trans hle₁ hle₂, hfr₂, _, .cons hev₁ (.cons h2 h3)⟩
+      cases vs' with
+      | nil => cases hev₂
+      | cons v₂ vs =>
+        exact ⟨hm₁.trans hm₂, Nat.le_trans hle₁ hle₂, hfr₂, _, .cons hev₁ hev₂ heq.1
+          (ctx.carrier_eq_of_eraseSlotTy_eq (eqUpToErasedRegions_imp_eraseSlotTy_eq heq.2))⟩
   | [], _ :: _, _, _, _, _, _, _, _, h | _ :: _, [], _, _, _, _, _, _, _, h => by
     simp [dagPrep_evalOperandsRange?] at h
   | [_], _ :: _ :: _, _, _, _, _, _, _, _, h => by
@@ -1038,7 +1126,7 @@ theorem dagPrep_evalOperands?_sound {Eff : Effect.{0}} {krate : Crate} {opaqueAd
   exact ⟨hm, it, Ω.freshSym, s₁, Nat.le_refl _, hit⟩
 
 def dagPrep_evalRefSharedReuse? (krate : Crate) (opaqueAdts : List TypeDeclId)
-    (aliasFuel : Nat) (Ω₁ : SymState) (sp : SymPlace) (pl : MiniRust.LLBC.Place)
+    (aliasFuel : Nat) (Ω₁ : SymState) (sp : SymPlace) (pl : MiniRust.LLBC.Reg.Place)
     (destTy? : Option SymTy) : Option (SymVal × SymTy × SymState) :=
   let ρ := match destTy? with | some (.ref r _ .Shared) => r | _ => .erased
   match resolvePlaceRead? Ω₁ sp 16 with
@@ -1055,19 +1143,19 @@ def dagPrep_evalRefSharedReuse? (krate : Crate) (opaqueAdts : List TypeDeclId)
   | none => none
 
 def dagPrep_evalRefSharedAlloc? (krate : Crate) (opaqueAdts : List TypeDeclId)
-    (aliasFuel : Nat) (Ω₁ : SymState) (sp : SymPlace) (pl : MiniRust.LLBC.Place)
+    (aliasFuel : Nat) (Ω₁ : SymState) (sp : SymPlace) (pl : MiniRust.LLBC.Reg.Place)
     (destTy? : Option SymTy) : Option (SymVal × SymTy × SymState) :=
   let ρ := match destTy? with | some (.ref r _ .Shared) => r | _ => .erased
   match resolvePlace? Ω₁ sp 16 with
   | none => none
   | some h =>
-    if !h.hasPhysicalPlace || h.insideLoanShr then none
+    if !noAliasedBoxDerefPtr Ω₁ sp || !h.hasPhysicalPlace || h.insideLoanShr then none
     else match h.read? Ω₁, placeSymTy? krate aliasFuel pl with
     | some v, some ty_pl =>
       let ty := match destTy? with | some (.ref _ t_d .Shared) => t_d | _ => ty_pl
       if ty.eqUpToRegions ty_pl && semValMatchesErasedTy krate opaqueAdts v ty &&
          !v.isLoanShr && !v.hasLoans && v.srHasNoBot && !v.hasResBorrow &&
-         !v.hasIgnored && v.hasNoSymB &&
+         !v.hasIgnored && v.hasNoSymB && (boxDerefPtrPlacesInVal v).isEmpty &&
          dagPrep_canEvalFn krate opaqueAdts Ω₁ aliasFuel 32 v ty then
         let ℓ := Ω₁.freshLoan
         (h.write? Ω₁ (.loanShr ℓ v)).map fun Ω' => (.borrowShr ℓ ty, .ref ρ ty .Shared, Ω')
@@ -1103,6 +1191,7 @@ def dagPrep_evalRvalRange? (krate : Crate) (opaqueAdts : List TypeDeclId) (alias
           let ty := match destTy? with | some (.ref _ t_d .Mut) => t_d | _ => ty_pl
           if ty.eqUpToRegions ty_pl && semValMatchesErasedTy krate opaqueAdts v ty &&
              !v.hasLoans && v.srHasNoBot && !v.hasResBorrow && !v.hasIgnored &&
+             (boxDerefPtrPlacesInVal v).isEmpty &&
              dagPrep_canEvalFn krate opaqueAdts Ω₁ aliasFuel 32 v ty then
             let ℓ := Ω₁.freshLoan
             (h.write? Ω₁ (.loanMut ℓ ty)).map fun Ω' => (.borrowMut ℓ v, .ref ρ ty .Mut, Ω', s₁)
@@ -1123,6 +1212,7 @@ def dagPrep_evalRvalRange? (krate : Crate) (opaqueAdts : List TypeDeclId) (alias
           let ty := match destTy? with | some (.ref _ t_d .Mut) => t_d | _ => ty_pl
           if ty.eqUpToRegions ty_pl && semValMatchesErasedTy krate opaqueAdts v ty &&
              !v.isLoanShr && !v.hasLoans && v.srHasNoBot && !v.hasResBorrow && !v.hasIgnored &&
+             (boxDerefPtrPlacesInVal v).isEmpty &&
              dagPrep_canEvalFn krate opaqueAdts Ω₁ aliasFuel 32 v ty then
             let ℓ := Ω₁.freshLoan
             (h.write? Ω₁ (.loanShr ℓ v)).map fun Ω' => (.borrowRes ℓ ty, .ref ρ ty .Mut, Ω', s₁)
@@ -1171,15 +1261,15 @@ def dagPrep_evalRvalRange? (krate : Crate) (opaqueAdts : List TypeDeclId) (alias
       | .Unsize _ _ _ =>
         match dagPrep_evalOperandRange? krate opaqueAdts aliasFuel nextSym Ω op with
         | some (.borrowShr ℓ (.array elemTy len), .ref ρ (.array elemTy' len') .Shared, Ω₁, s₁) =>
-          if elemTy == elemTy' && len == len' then
+          if elemTy == elemTy' && len == len' && !elemTy.hasBorrows && Ω₁.hasLoanShrArray ℓ len then
             some (.borrowShr ℓ (.slice elemTy), .ref ρ (.slice elemTy) .Shared, Ω₁, s₁)
           else none
-        | some (.borrowMut ℓ (.array elemTy es), .ref ρ (.array elemTy' _len) .Mut, Ω₁, s₁) =>
-          if elemTy == elemTy' then
+        | some (.borrowMut ℓ (.array elemTy es), .ref ρ (.array elemTy' len) .Mut, Ω₁, s₁) =>
+          if elemTy == elemTy' && !elemTy.hasBorrows && Ω₁.hasLoanMutArray ℓ len then
             some (.borrowMut ℓ (.slice elemTy es), .ref ρ (.slice elemTy) .Mut, Ω₁, s₁)
           else none
         | some (.borrowRes ℓ (.array elemTy len), .ref ρ (.array elemTy' len') .Mut, Ω₁, s₁) =>
-          if elemTy == elemTy' && len == len' then
+          if elemTy == elemTy' && len == len' && !elemTy.hasBorrows && Ω₁.hasLoanShrArray ℓ len then
             some (.borrowRes ℓ (.slice elemTy), .ref ρ (.slice elemTy) .Mut, Ω₁, s₁)
           else none
         | _ => none
@@ -1328,7 +1418,7 @@ def dagPrep_evalRvalRange? (krate : Crate) (opaqueAdts : List TypeDeclId) (alias
       | none => none
       | some (v, elemTy, Ω', s_op) =>
         if n == 1 then some (.array elemTy [v], .array elemTy n, Ω', s_op)
-        else if dagPrep_isAlwaysCopyable elemTy 16 && op.isNonMoving then
+        else if dagPrep_isAlwaysCopyable krate opaqueAdts aliasFuel elemTy 16 && op.isNonMoving then
           (dagPrep_refreshCopyVal?.dagPrep_refreshCopyList? s_op (List.replicate n v)).map
             fun (vs, _, s₁) => (.array elemTy vs, .array elemTy n, Ω', s₁)
         else none
@@ -1405,8 +1495,9 @@ theorem dagPrep_evalRvalRange?_sound {Eff : Effect.{0}} {krate : Crate} {opaqueA
           | some hHole =>
             rw [hres] at hbody; dsimp only at hbody
             obtain ⟨hcond1, hbody⟩ := dp_ite_none_some hbody
-            have hcond1' : hHole.hasPhysicalPlace = true ∧ hHole.insideLoanShr = false := by
-              cases h1 : hHole.hasPhysicalPlace <;> cases h2 : hHole.insideLoanShr <;> simp_all
+            have hcond1' : noAliasedBoxDerefPtr Ω₁ sp = true ∧ hHole.hasPhysicalPlace = true ∧ hHole.insideLoanShr = false := by
+              cases h1 : noAliasedBoxDerefPtr Ω₁ sp <;> cases h2 : hHole.hasPhysicalPlace <;>
+                cases h3 : hHole.insideLoanShr <;> simp_all
             cases hread : hHole.read? Ω₁ with
             | none => rw [hread] at hbody; cases hbody
             | some v₁ =>
@@ -1416,7 +1507,7 @@ theorem dagPrep_evalRvalRange?_sound {Eff : Effect.{0}} {krate : Crate} {opaqueA
                 rw [hread, hplTy] at hbody; dsimp only at hbody
                 obtain ⟨hcond2, hbody⟩ := dp_ite_some hbody
                 simp only [Bool.and_eq_true, Bool.not_eq_true'] at hcond2
-                rcases hcond2 with ⟨⟨⟨⟨⟨⟨⟨⟨heqTy, htym⟩, hnlS⟩, hnl⟩, hnb⟩, hnr⟩, hni⟩, hnsb⟩, hcan⟩
+                rcases hcond2 with ⟨⟨⟨⟨⟨⟨⟨⟨⟨heqTy, htym⟩, hnlS⟩, hnl⟩, hnb⟩, hnr⟩, hni⟩, hnsb⟩, hnbp⟩, hcan⟩
                 simp only [Option.map_eq_some_iff, Prod.mk.injEq] at hbody
                 rcases hbody with ⟨Ωw, hw, rfl, rfl, rfl⟩
                 have hval := evalSymValFn?_spec hs₁ hcan
@@ -1426,7 +1517,7 @@ theorem dagPrep_evalRvalRange?_sound {Eff : Effect.{0}} {krate : Crate} {opaqueA
                 exact ⟨hm₁.trans (staticLoans_eq_imp_mono (SymHole.write?_staticLoans_eq hw)), hle₁, hfrW, _,
                   .refSharedAlloc (fun env => evalSymValFn? krate opaqueAdts ctx Ω₁ env.vals 32 v₁ _)
                     hev₁ (dagPrep_checkPlaceBounds_sound hbnd) (resolvePlace?_sound hres)
-                    hcond1'.1 hcond1'.2 hread ⟨ty_pl, hplTy, heqTy⟩ htym hnlS hnl hnb hnr hni hnsb
+                    hcond1'.2.1 hcond1'.2.2 hread ⟨⟨ty_pl, hplTy, heqTy⟩, hcond1'.1, hnbp⟩ htym hnlS hnl hnb hnr hni hnsb
                     Ω₁.freshLoan_isFresh hw (fun env a => hval env.vals a)⟩
         | some r =>
           rw [hreuse, Option.orElse_some, Option.some.injEq] at hbody
@@ -1482,7 +1573,7 @@ theorem dagPrep_evalRvalRange?_sound {Eff : Effect.{0}} {krate : Crate} {opaqueA
               rw [hread, hplTy] at h; dsimp only at h
               obtain ⟨hcond2, h⟩ := dp_ite_some h
               simp only [Bool.and_eq_true, Bool.not_eq_true'] at hcond2
-              rcases hcond2 with ⟨⟨⟨⟨⟨⟨heqTy, htym⟩, hnl⟩, hnb⟩, hnr⟩, hni⟩, hcan⟩
+              rcases hcond2 with ⟨⟨⟨⟨⟨⟨⟨heqTy, htym⟩, hnl⟩, hnb⟩, hnr⟩, hni⟩, hnbp⟩, hcan⟩
               simp only [Option.map_eq_some_iff, Prod.mk.injEq] at h
               rcases h with ⟨Ωw, hw, rfl, rfl, rfl, rfl⟩
               obtain ⟨hm₁, hle₁, hfr₁, itp, hev₁⟩ := dagPrep_evalPlaceExprRange?_sound ctx hsglob hfr hp
@@ -1494,7 +1585,7 @@ theorem dagPrep_evalRvalRange?_sound {Eff : Effect.{0}} {krate : Crate} {opaqueA
                 .refMut (fun env => evalSymValFn? krate opaqueAdts ctx Ω₁ env.vals 32 v₀ _)
                   (by first | exact .inl rfl | exact .inr rfl)
                   hev₁ (dagPrep_checkPlaceBounds_sound hbnd) (resolvePlace?_sound hres)
-                  hcond1'.1 hcond1'.2.1 hcond1'.2.2 hread ⟨ty_pl, hplTy, heqTy⟩ htym hnl hnb hnr hni
+                  hcond1'.1 hcond1'.2.1 hcond1'.2.2 hread ⟨⟨ty_pl, hplTy, heqTy⟩, hnbp⟩ htym hnl hnb hnr hni
                   Ω₁.freshLoan_isFresh hw (fun env a => hval env.vals a)⟩
     | TwoPhaseMut =>
       dsimp only [dagPrep_evalRvalRange?] at h
@@ -1521,7 +1612,7 @@ theorem dagPrep_evalRvalRange?_sound {Eff : Effect.{0}} {krate : Crate} {opaqueA
               rw [hread, hplTy] at h; dsimp only at h
               obtain ⟨hcond2, h⟩ := dp_ite_some h
               simp only [Bool.and_eq_true, Bool.not_eq_true'] at hcond2
-              rcases hcond2 with ⟨⟨⟨⟨⟨⟨⟨heqTy, htym⟩, hnlS⟩, hnl⟩, hnb⟩, hnr⟩, hni⟩, hcan⟩
+              rcases hcond2 with ⟨⟨⟨⟨⟨⟨⟨⟨heqTy, htym⟩, hnlS⟩, hnl⟩, hnb⟩, hnr⟩, hni⟩, hnbp⟩, hcan⟩
               simp only [Option.map_eq_some_iff, Prod.mk.injEq] at h
               rcases h with ⟨Ωw, hw, rfl, rfl, rfl, rfl⟩
               obtain ⟨hm₁, hle₁, hfr₁, itp, hev₁⟩ := dagPrep_evalPlaceExprRange?_sound ctx hsglob hfr hp
@@ -1532,7 +1623,7 @@ theorem dagPrep_evalRvalRange?_sound {Eff : Effect.{0}} {krate : Crate} {opaqueA
               exact ⟨hm₁.trans (staticLoans_eq_imp_mono (SymHole.write?_staticLoans_eq hw)), hle₁, hfrW, _,
                 .refTwoPhase (fun env => evalSymValFn? krate opaqueAdts ctx Ω₁ env.vals 32 v₀ _)
                   hev₁ (dagPrep_checkPlaceBounds_sound hbnd) (resolvePlace?_sound hres)
-                  hcond1'.1 hcond1'.2.1 hcond1'.2.2 hread ⟨ty_pl, hplTy, heqTy⟩ htym hnlS hnl hnb hnr hni
+                  hcond1'.1 hcond1'.2.1 hcond1'.2.2 hread ⟨⟨ty_pl, hplTy, heqTy⟩, hnbp⟩ htym hnlS hnl hnb hnr hni
                   Ω₁.freshLoan_isFresh hw (fun env a => hval env.vals a)⟩
     | Shallow | Fake =>
       dsimp only [dagPrep_evalRvalRange?] at h
@@ -1644,12 +1735,12 @@ theorem dagPrep_evalRvalRange?_sound {Eff : Effect.{0}} {krate : Crate} {opaqueA
                     | Shared =>
                       dsimp only at h
                       obtain ⟨hc, h1⟩ := dp_ite_some h
-                      simp only [Bool.and_eq_true, beq_iff_eq] at hc
-                      rcases hc with ⟨rfl, rfl⟩
+                      simp only [Bool.and_eq_true, beq_iff_eq, Bool.not_eq_true'] at hc
+                      rcases hc with ⟨⟨⟨rfl, rfl⟩, hnoBor⟩, hshrArr⟩
                       simp only [Option.some.injEq, Prod.mk.injEq] at h1
                       rcases h1 with ⟨rfl, rfl, rfl, rfl⟩
                       obtain ⟨hm₁, hle₁, hfr₁, ito, hev₁⟩ := dagPrep_evalOperandRange?_sound ctx hsglob hfr ho
-                      exact ⟨hm₁, hle₁, hfr₁, _, .unsizeArrayShr hev₁⟩
+                      exact ⟨hm₁, hle₁, hfr₁, _, .unsizeArrayShr hev₁ hnoBor hshrArr⟩
                     | Mut => cases h
                   | _ => cases h
                 | _ => cases h
@@ -1664,12 +1755,13 @@ theorem dagPrep_evalRvalRange?_sound {Eff : Effect.{0}} {krate : Crate} {opaqueA
                     cases rk with
                     | Mut =>
                       dsimp only at h
-                      obtain ⟨heq, h1⟩ := dp_ite_some h
-                      simp only [beq_iff_eq] at heq; subst heq
+                      obtain ⟨hc, h1⟩ := dp_ite_some h
+                      simp only [Bool.and_eq_true, beq_iff_eq, Bool.not_eq_true'] at hc
+                      rcases hc with ⟨⟨rfl, hnoBor⟩, hloanArr⟩
                       simp only [Option.some.injEq, Prod.mk.injEq] at h1
                       rcases h1 with ⟨rfl, rfl, rfl, rfl⟩
                       obtain ⟨hm₁, hle₁, hfr₁, ito, hev₁⟩ := dagPrep_evalOperandRange?_sound ctx hsglob hfr ho
-                      exact ⟨hm₁, hle₁, hfr₁, _, .unsizeArrayMut hev₁⟩
+                      exact ⟨hm₁, hle₁, hfr₁, _, .unsizeArrayMut hev₁ hnoBor hloanArr⟩
                     | Shared => cases h
                   | _ => cases h
                 | _ => cases h
@@ -1685,12 +1777,12 @@ theorem dagPrep_evalRvalRange?_sound {Eff : Effect.{0}} {krate : Crate} {opaqueA
                     | Mut =>
                       dsimp only at h
                       obtain ⟨hc, h1⟩ := dp_ite_some h
-                      simp only [Bool.and_eq_true, beq_iff_eq] at hc
-                      rcases hc with ⟨rfl, rfl⟩
+                      simp only [Bool.and_eq_true, beq_iff_eq, Bool.not_eq_true'] at hc
+                      rcases hc with ⟨⟨⟨rfl, rfl⟩, hnoBor⟩, hshrArr⟩
                       simp only [Option.some.injEq, Prod.mk.injEq] at h1
                       rcases h1 with ⟨rfl, rfl, rfl, rfl⟩
                       obtain ⟨hm₁, hle₁, hfr₁, ito, hev₁⟩ := dagPrep_evalOperandRange?_sound ctx hsglob hfr ho
-                      exact ⟨hm₁, hle₁, hfr₁, _, .unsizeArrayRes hev₁⟩
+                      exact ⟨hm₁, hle₁, hfr₁, _, .unsizeArrayRes hev₁ hnoBor hshrArr⟩
                     | Shared => cases h
                   | _ => cases h
                 | _ => cases h

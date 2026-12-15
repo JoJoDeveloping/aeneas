@@ -548,8 +548,8 @@ def TyAppSendPolyStep (κ : InstCtx T GF pc sem) (spec : SemCtxSendSyncSpec)
         getPolyTy? pc.bundle id with
   | .ok rty, .ok rTys, .ok rTrs, .ok pty =>
     match pty with
-    | .Int _ | .Bool | .Char | .RawByte | .FnDef | .FnPtr
-    | .RawPtr _ | .DynMetadata _ | .VTablePtr _ | .Never | .PtrMetadata _
+    | .Int _ _ | .Bool | .Char | .RawByte | .FnDef _ | .FnPtr _ _ _ _
+    | .RawPtr _ _ | .DynMetadata _ | .VTablePtr _ | .Never | .PtrMetadata _
     | .Ref .Immutable _ => True
     | .Ref .Mutable inner => S_send (.poly inner tyApps cArgs trArgs)
     | .Box inner _ => S_send (.poly inner tyApps cArgs trArgs)
@@ -564,7 +564,7 @@ def TyAppSendPolyStep (κ : InstCtx T GF pc sem) (spec : SemCtxSendSyncSpec)
     | .Adt declId tArgs cArgs' trArgs' =>
       AdtSendSyncStep κ spec AdtSendSyncSpec.reqSend S_send S_sync S_send nst
         rTys tyApps cArgs rTrs trArgs declId tArgs cArgs' trArgs'
-    | .Slice _ | .DynTrait _ _ _ _ _ | .Unsupported _ => False
+    | .Str | .Slice _ | .DynTrait _ _ _ _ _ _ _ _ | .Unsupported _ => False
   | _, _, _, _ => False
 
 /-- One-step `Send` closure condition on a `TyApp` given candidate `(S_send, S_sync)`. -/
@@ -591,8 +591,8 @@ def TyAppSyncPolyStep (κ : InstCtx T GF pc sem) (spec : SemCtxSendSyncSpec)
         getPolyTy? pc.bundle id with
   | .ok rty, .ok rTys, .ok rTrs, .ok pty =>
     match pty with
-    | .Int _ | .Bool | .Char | .RawByte | .FnDef | .FnPtr
-    | .RawPtr _ | .DynMetadata _ | .VTablePtr _ | .Never | .PtrMetadata _
+    | .Int _ _ | .Bool | .Char | .RawByte | .FnDef _ | .FnPtr _ _ _ _
+    | .RawPtr _ _ | .DynMetadata _ | .VTablePtr _ | .Never | .PtrMetadata _
     | .Ref .Immutable _ | .Pattern _ _ => True
     | .Ref .Mutable inner => S_sync (.poly inner tyApps cArgs trArgs)
     | .Box inner _ => S_sync (.poly inner tyApps cArgs trArgs)
@@ -606,7 +606,7 @@ def TyAppSyncPolyStep (κ : InstCtx T GF pc sem) (spec : SemCtxSendSyncSpec)
     | .Adt declId tArgs cArgs' trArgs' =>
       AdtSendSyncStep κ spec AdtSendSyncSpec.reqSync S_send S_sync S_sync nst
         rTys tyApps cArgs rTrs trArgs declId tArgs cArgs' trArgs'
-    | .Slice _ | .DynTrait _ _ _ _ _ | .Unsupported _ => False
+    | .Str | .Slice _ | .DynTrait _ _ _ _ _ _ _ _ | .Unsupported _ => False
   | _, _, _, _ => False
 
 /-- One-step `Sync` closure condition on a `TyApp` given candidate `(S_send, S_sync)`. -/
@@ -881,8 +881,8 @@ theorem tyAppSend_prim_polyWith {κ : InstCtx T GF pc sem} {spec : SemCtxSendSyn
     (htrs : TyApp.resolveTraitArgs? T pc κ trArgs = .ok rTrs)
     (hgp : getPolyTy? pc.bundle id = .ok pty)
     (hprim : match pty with
-      | .Int _ | .Bool | .Char | .RawByte | .FnDef | .FnPtr
-      | .RawPtr _ | .DynMetadata _ | .VTablePtr _ | .Never | .PtrMetadata _
+      | .Int _ _ | .Bool | .Char | .RawByte | .FnDef _ | .FnPtr _ _ _ _
+      | .RawPtr _ _ | .DynMetadata _ | .VTablePtr _ | .Never | .PtrMetadata _
       | .Ref .Immutable _ => True
       | _ => False) :
     TyAppSend κ spec (TyApp.polyWith nst id tyApps cArgs trArgs) := by
@@ -891,7 +891,7 @@ theorem tyAppSend_prim_polyWith {κ : InstCtx T GF pc sem} {spec : SemCtxSendSyn
   unfold TyAppSendPolyStep
   rw [hres, hrl, htrs, hgp]
   cases pty with
-  | Int _ | Bool | Char | RawByte | FnDef | FnPtr | RawPtr _ | DynMetadata _
+  | Int _ _ | Bool | Char | RawByte | FnDef _ | FnPtr _ _ _ _ | RawPtr _ _ | DynMetadata _
   | VTablePtr _ | Never | PtrMetadata _ => trivial
   | Ref rk _ => cases rk with | Immutable => trivial | Mutable => cases hprim
   | _ => cases hprim
@@ -905,8 +905,8 @@ theorem tyAppSync_prim_polyWith {κ : InstCtx T GF pc sem} {spec : SemCtxSendSyn
     (htrs : TyApp.resolveTraitArgs? T pc κ trArgs = .ok rTrs)
     (hgp : getPolyTy? pc.bundle id = .ok pty)
     (hprim : match pty with
-      | .Int _ | .Bool | .Char | .RawByte | .FnDef | .FnPtr
-      | .RawPtr _ | .DynMetadata _ | .VTablePtr _ | .Never | .PtrMetadata _
+      | .Int _ _ | .Bool | .Char | .RawByte | .FnDef _ | .FnPtr _ _ _ _
+      | .RawPtr _ _ | .DynMetadata _ | .VTablePtr _ | .Never | .PtrMetadata _
       | .Ref .Immutable _ | .Pattern _ _ => True
       | _ => False) :
     TyAppSync κ spec (TyApp.polyWith nst id tyApps cArgs trArgs) := by
@@ -915,7 +915,7 @@ theorem tyAppSync_prim_polyWith {κ : InstCtx T GF pc sem} {spec : SemCtxSendSyn
   unfold TyAppSyncPolyStep
   rw [hres, hrl, htrs, hgp]
   cases pty with
-  | Int _ | Bool | Char | RawByte | FnDef | FnPtr | RawPtr _ | DynMetadata _
+  | Int _ _ | Bool | Char | RawByte | FnDef _ | FnPtr _ _ _ _ | RawPtr _ _ | DynMetadata _
   | VTablePtr _ | Never | PtrMetadata _ | Pattern _ _ => trivial
   | Ref rk _ => cases rk with | Immutable => trivial | Mutable => cases hprim
   | _ => cases hprim
@@ -928,8 +928,8 @@ theorem tyAppSend_prim {κ : InstCtx T GF pc sem} {spec : SemCtxSendSyncSpec}
     (htrs : TyApp.resolveTraitArgs? T pc κ trArgs = .ok rTrs)
     (hgp : getPolyTy? pc.bundle id = .ok pty)
     (hprim : match pty with
-      | .Int _ | .Bool | .Char | .RawByte | .FnDef | .FnPtr
-      | .RawPtr _ | .DynMetadata _ | .VTablePtr _ | .Never | .PtrMetadata _
+      | .Int _ _ | .Bool | .Char | .RawByte | .FnDef _ | .FnPtr _ _ _ _
+      | .RawPtr _ _ | .DynMetadata _ | .VTablePtr _ | .Never | .PtrMetadata _
       | .Ref .Immutable _ => True
       | _ => False) :
     TyAppSend κ spec (.poly id tyApps cArgs trArgs) :=
@@ -943,8 +943,8 @@ theorem tyAppSync_prim {κ : InstCtx T GF pc sem} {spec : SemCtxSendSyncSpec}
     (htrs : TyApp.resolveTraitArgs? T pc κ trArgs = .ok rTrs)
     (hgp : getPolyTy? pc.bundle id = .ok pty)
     (hprim : match pty with
-      | .Int _ | .Bool | .Char | .RawByte | .FnDef | .FnPtr
-      | .RawPtr _ | .DynMetadata _ | .VTablePtr _ | .Never | .PtrMetadata _
+      | .Int _ _ | .Bool | .Char | .RawByte | .FnDef _ | .FnPtr _ _ _ _
+      | .RawPtr _ _ | .DynMetadata _ | .VTablePtr _ | .Never | .PtrMetadata _
       | .Ref .Immutable _ | .Pattern _ _ => True
       | _ => False) :
     TyAppSync κ spec (.poly id tyApps cArgs trArgs) :=

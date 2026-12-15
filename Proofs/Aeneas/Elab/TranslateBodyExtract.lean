@@ -19,7 +19,14 @@ namespace Aeneas.Elab
 
 open Aeneas.Sym
 open Aeneas.Sym.Checker
-open MiniRust.LLBC
+open MiniRust.LLBC (
+  TypeDeclId FunDeclId GlobalDeclId TraitDeclId TraitImplId VariantId FieldId
+  LocalId BbId TypeVarId ConstVarId TraitClauseId AssocTypeId AssocConstId MethodId
+  IntTy UIntTy IntegerTy IntegerValue ScalarTy TargetInfo RefKind BuiltinTy DbVar
+  OverflowMode BinOp BorrowKind BuiltinFunId NullOp DropKind ItemMeta MarkerTraits
+  GlobalReloc RawDiscriminator RawReprOptions RuntimeChecks
+)
+open MiniRust.LLBC.Reg
 open Aeneas.Std
 open Aeneas.ITree
 open _root_.ITree (Effect ITree ITreeF)
@@ -32,7 +39,7 @@ section BodyITreeExtractor
 /-- Extract Layer-1 `ITree` components for the 2-statement shallow `Box::drop` idiom. -/
 def extractShallowBoxDropITree? {Eff : Effect.{0}} (krate : Crate) (opaqueAdts : List TypeDeclId)
     {fd : FunDecl} (ctx : PolyTyCtx Eff krate fd) (Ω : SymState)
-    (tmpPl bPl destPl : MiniRust.LLBC.Place) (c : Call) :
+    (tmpPl bPl destPl : MiniRust.LLBC.Reg.Place) (c : Call) :
     Option (SymState ×
       (SymExecEnv ctx → ITree (termE ⊕ₑ Eff) (SymExecEnv ctx)) ×
       (SymExecEnv ctx → ITree (termE ⊕ₑ Eff) (SymExecEnv ctx)) ×
@@ -89,7 +96,7 @@ def extractShallowBoxDropITree? {Eff : Effect.{0}} (krate : Crate) (opaqueAdts :
   | _ => none
 
 def tebCheckShallowBoxDrop? (krate : Crate) (opaqueAdts : List TypeDeclId) (aliasFuel : Nat)
-    (Ω : SymState) (tmpPl bPl destPl : MiniRust.LLBC.Place) (c : Call) : Option SymState :=
+    (Ω : SymState) (tmpPl bPl destPl : MiniRust.LLBC.Reg.Place) (c : Call) : Option SymState :=
   if !isShallowBoxDropCall krate c.func then none
   else match c.args with
   | [.Move tmpPl'] =>
@@ -143,7 +150,7 @@ theorem extractShallowBoxDropITree?_sound {Eff : Effect.{0}} {krate : Crate}
     {opaqueAdts : List TypeDeclId} {fd : FunDecl} {ctx : PolyTyCtx Eff krate fd}
     {sglob : StaticGlobalSig Eff krate fd ctx}
     (dropOracle : DropSpecOracle Eff krate ctx) (callOracle : CallSpecOracle Eff krate ctx)
-    {argCount : Nat} {Ω Ω₃ : SymState} {tmpPl bPl destPl : MiniRust.LLBC.Place} {c : Call}
+    {argCount : Nat} {Ω Ω₃ : SymState} {tmpPl bPl destPl : MiniRust.LLBC.Reg.Place} {c : Call}
     {uw : Block} {rest : List Statement} {post : SymPost}
     {it_rest : SymExecEnv ctx → ITree (termE ⊕ₑ Eff) (SymExitVal (SymExecEnv ctx))}
     (hsglob : StaticGlobalSigValid Ω sglob)
@@ -344,7 +351,7 @@ theorem extractArmWithJoinITree?_sound {Eff : Effect.{0}} {krate : Crate}
        | some Ω_join, some Ω_e =>
          Ω_e.checkBoxDerefPtrsAlive 16 && tebStaticLoansMonoB Ω_in Ω_e &&
          checkArm (post.withNormal Ω_e) &&
-         match checkStateRelTraceWithEnv? krate opaqueAdts ctx.aliasFuel Ω_e joinRel with
+         match checkStateRelTraceWithEnv? krate opaqueAdts ctx.aliasFuel fd Ω_e joinRel with
          | some Ω_end => Ω_end.beq Ω_join
          | none => false
        | _, _ => checkArm { post with normal? := none }) = true)
@@ -388,7 +395,7 @@ theorem extractArmWithJoinITree?_sound {Eff : Effect.{0}} {krate : Crate}
     | some Ω_e =>
       simp only [Bool.and_eq_true] at hchk
       rcases hchk with ⟨⟨⟨halE, hmonoE⟩, hcArm⟩, htr⟩
-      cases hrel : checkStateRelTraceWithEnv? krate opaqueAdts ctx.aliasFuel Ω_e joinRel with
+      cases hrel : checkStateRelTraceWithEnv? krate opaqueAdts ctx.aliasFuel fd Ω_e joinRel with
       | none => rw [hrel] at htr; cases htr
       | some Ω_end =>
         rw [hrel] at htr
@@ -492,7 +499,7 @@ mutual
           | .retPrep _ _ prepFuel =>
             match initRes?, post.ret? with
             | some initRes, some Ω_end =>
-              match prepFinalSymDag? krate opaqueAdts initRes Ω₀ prepFuel with
+              match prepFinalSymDag? krate opaqueAdts initRes Ω₀ prepFuel (fdLocalSymTyHint? krate ctx.aliasFuel fd) with
               | some prepRes =>
                 if prepRes.endState.beq Ω_end then
                   match extractReorgTraceITree? krate opaqueAdts ctx Ω₀ prepRes.reorgTrace with
@@ -809,18 +816,18 @@ mutual
 end
 
 def tebRunPre? (krate : Crate) (opaqueAdts : List TypeDeclId) (aliasFuel : Nat)
-    (Ω : SymState) (preReorg : List ReorgStep) (preRel : List StateRelStep) : Option SymState :=
+    (fd : FunDecl) (Ω : SymState) (preReorg : List ReorgStep) (preRel : List StateRelStep) : Option SymState :=
   (checkReorgTraceWithEnv? krate opaqueAdts aliasFuel Ω preReorg).bind
-    (checkStateRelTraceWithEnv? krate opaqueAdts aliasFuel · preRel)
+    (checkStateRelTraceWithEnv? krate opaqueAdts aliasFuel fd · preRel)
 
 def tebCheckArmWithJoin? (krate : Crate) (opaqueAdts : List TypeDeclId) (aliasFuel : Nat)
-    (Ω_in : SymState) (joinState? armEnd? : Option SymState) (joinRel : List StateRelStep)
+    (fd : FunDecl) (Ω_in : SymState) (joinState? armEnd? : Option SymState) (joinRel : List StateRelStep)
     (post : SymPost) (checkArm : SymPost → Bool) : Bool :=
   match joinState?, armEnd? with
   | some Ω_join, some Ω_e =>
     Ω_e.checkBoxDerefPtrsAlive 16 && tebStaticLoansMonoB Ω_in Ω_e &&
     checkArm (post.withNormal Ω_e) &&
-    match checkStateRelTraceWithEnv? krate opaqueAdts aliasFuel Ω_e joinRel with
+    match checkStateRelTraceWithEnv? krate opaqueAdts aliasFuel fd Ω_e joinRel with
     | some Ω_end => Ω_end.beq Ω_join
     | none => false
   | _, _ => checkArm { post with normal? := none }
@@ -832,7 +839,7 @@ def tebRunStraightWithPostRel? (krate : Crate) (opaqueAdts : List TypeDeclId) (a
   | none => none
   | some Ω_mid =>
     if tebStaticLoansMonoB Ω₀ Ω_mid then
-      checkStateRelTraceWithEnv? krate opaqueAdts aliasFuel Ω_mid postRel
+      checkStateRelTraceWithEnv? krate opaqueAdts aliasFuel fd Ω_mid postRel
     else none
 
 private theorem tebRunPre?_sound {Eff : Effect.{0}} {krate : Crate}
@@ -842,7 +849,7 @@ private theorem tebRunPre?_sound {Eff : Effect.{0}} {krate : Crate}
     {preReorg : List ReorgStep} {preRel : List StateRelStep}
     {tgt : SymEvalTarget ctx} {post : SymPost}
     (hsglob : StaticGlobalSigValid Ω sglob)
-    (hpre : tebRunPre? krate opaqueAdts ctx.aliasFuel Ω preReorg preRel = some Ω')
+    (hpre : tebRunPre? krate opaqueAdts ctx.aliasFuel fd Ω preReorg preRel = some Ω')
     (htgt : tgt.isStmtOrStmts = true := by rfl) :
     ∃ xfR xfS,
       extractPreITree? krate opaqueAdts ctx Ω preReorg preRel = some (Ω', xfR, xfS) ∧
@@ -890,7 +897,7 @@ private theorem tebCheckArmWithJoin?_sound {Eff : Effect.{0}} {krate : Crate}
     {extractArm : SymPost → Option (SymExecEnv ctx → ITree (termE ⊕ₑ Eff) (SymExitVal (SymExecEnv ctx)))}
     (halive : SymPostAlive (match joinState? with | some Ω_j => post.withNormal Ω_j | none => { post with normal? := none }))
     (hsglob : StaticGlobalSigValid Ω_in sglob)
-    (hchk : tebCheckArmWithJoin? krate opaqueAdts ctx.aliasFuel Ω_in joinState? armEnd? joinRel post checkArm = true)
+    (hchk : tebCheckArmWithJoin? krate opaqueAdts ctx.aliasFuel fd Ω_in joinState? armEnd? joinRel post checkArm = true)
     (harm : ∀ post', SymPostAlive post' → checkArm post' = true →
       ∃ it, extractArm post' = some it ∧
         SymEval krate opaqueAdts ctx sglob dropOracle callOracle argCount Ω_in (.stmts ss) post' it) :
@@ -916,7 +923,7 @@ private theorem tebCheckArmWithJoin?_sound {Eff : Effect.{0}} {krate : Crate}
 mutual
   private theorem extractPlaceExprAtRangeITree?_to_dagPrep {Eff : Effect.{0}} {krate : Crate}
       {opaqueAdts : List TypeDeclId} {fd : FunDecl} (ctx : PolyTyCtx Eff krate fd) :
-      ∀ (n : Nat) (s₀ : SymId) (Ω : SymState) (pl : MiniRust.LLBC.Place) (sp : SymPlace)
+      ∀ (n : Nat) (s₀ : SymId) (Ω : SymState) (pl : MiniRust.LLBC.Reg.Place) (sp : SymPlace)
         (Ω' : SymState) (s₁ : SymId)
         (it : SymExecEnv ctx → ITree (termE ⊕ₑ Eff) (SymExecEnv ctx)),
         extractPlaceExprAtRangeITree? krate opaqueAdts ctx n s₀ Ω pl = some (sp, Ω', s₁, it) →
@@ -1058,7 +1065,7 @@ end
 private theorem tebCheckShallowBoxDrop?_staticLoansMono {Eff : Effect.{0}} {krate : Crate}
     {opaqueAdts : List TypeDeclId} {fd : FunDecl} (ctx : PolyTyCtx Eff krate fd)
     {sglob : StaticGlobalSig Eff krate fd ctx} {Ω Ω₃ : SymState}
-    {tmpPl bPl destPl : MiniRust.LLBC.Place} {c : Call} (uw : Block)
+    {tmpPl bPl destPl : MiniRust.LLBC.Reg.Place} {c : Call} (uw : Block)
     (hsglob : StaticGlobalSigValid Ω sglob)
     (hsh : tebCheckShallowBoxDrop? krate opaqueAdts ctx.aliasFuel Ω tmpPl bPl destPl c = some Ω₃) :
     StaticLoansMono Ω Ω₃ := by
@@ -1129,21 +1136,21 @@ private theorem tebEvalReturn_sound {Eff : Effect.{0}} {krate : Crate}
          match Ω₀.getLocal? 0, post.ret? with
          | some (.live v_ret), some Ω_end =>
            v_ret.isOwnedReturned &&
-           match checkStateRelTraceWithEnv? krate opaqueAdts ctx.aliasFuel Ω₀ postRel with
+           match checkStateRelTraceWithEnv? krate opaqueAdts ctx.aliasFuel fd Ω₀ postRel with
            | some Ω' => Ω'.beq Ω_end
            | none => false
          | _, _ => false
        | .retPrep _ _ prepFuel =>
          match initRes?, post.ret? with
          | some initRes, some Ω_end =>
-           match prepFinalSymDag? krate opaqueAdts initRes Ω₀ prepFuel with
+           match prepFinalSymDag? krate opaqueAdts initRes Ω₀ prepFuel (fdLocalSymTyHint? krate ctx.aliasFuel fd) with
            | some prepRes =>
              prepRes.endState.beq Ω_end &&
              (match checkReorgTraceWithEnv? krate opaqueAdts ctx.aliasFuel Ω₀ prepRes.reorgTrace with
               | some m => m.beq prepRes.midState | none => false) &&
              (match prepRes.midState.getLocal? 0 with
               | some (.live v_ret) => v_ret.isOwnedReturned | _ => false) &&
-             (match checkStateRelTraceWithEnv? krate opaqueAdts ctx.aliasFuel prepRes.midState prepRes.stateRelTrace with
+             (match checkStateRelTraceWithEnv? krate opaqueAdts ctx.aliasFuel fd prepRes.midState prepRes.stateRelTrace with
               | some e => e.beq prepRes.endState | none => false)
            | none => false
          | _, _ => false
@@ -1168,7 +1175,7 @@ private theorem tebEvalReturn_sound {Eff : Effect.{0}} {krate : Crate}
           | none => simp [h0, hrp] at hpre'
           | some Ω_end =>
             simp only [h0, hrp, Bool.and_eq_true] at hpre'
-            cases hrel : checkStateRelTraceWithEnv? krate opaqueAdts ctx.aliasFuel Ω₀ postRel with
+            cases hrel : checkStateRelTraceWithEnv? krate opaqueAdts ctx.aliasFuel fd Ω₀ postRel with
             | none => simp [hrel] at hpre'
             | some Ω' =>
               simp only [hrel] at hpre'
@@ -1197,7 +1204,7 @@ private theorem tebEvalReturn_sound {Eff : Effect.{0}} {krate : Crate}
         | none => simp [hrp] at hpre'
         | some Ω_end =>
           simp only [hrp] at hpre'
-          cases hpr : prepFinalSymDag? krate opaqueAdts initRes Ω₀ prepFuel with
+          cases hpr : prepFinalSymDag? krate opaqueAdts initRes Ω₀ prepFuel (fdLocalSymTyHint? krate ctx.aliasFuel fd) with
           | none => simp [hpr] at hpre'
           | some prepRes =>
             simp only [hpr, Bool.and_eq_true] at hpre'
@@ -1215,7 +1222,7 @@ private theorem tebEvalReturn_sound {Eff : Effect.{0}} {krate : Crate}
                 | dead _ => simp [hl0] at hloc
                 | live v_ret =>
                   simp only [hl0] at hloc
-                  cases hsrt : checkStateRelTraceWithEnv? krate opaqueAdts ctx.aliasFuel prepRes.midState prepRes.stateRelTrace with
+                  cases hsrt : checkStateRelTraceWithEnv? krate opaqueAdts ctx.aliasFuel fd prepRes.midState prepRes.stateRelTrace with
                   | none => simp [hsrt] at hsr
                   | some e' =>
                     simp only [hsrt] at hsr
@@ -1265,7 +1272,7 @@ private theorem tebEvalSwitchConcreteBool_sound {Eff : Effect.{0}} {krate : Crat
     (ho : dagPrep_evalOperand? krate opaqueAdts ctx.aliasFuel Ω₀ data.scrutinee = some (.bool b, .scalar .Bool, Ω₁))
     (hg : branches[switchTargetIdx data.branches data.fallback fun c =>
       match constExprMatchInt? krate c with | some n => n == (if b then 1 else 0) | none => false]? = some blk)
-    (hArm : tebCheckArmWithJoin? krate opaqueAdts ctx.aliasFuel Ω₁ joinState? armEnd? joinRel post
+    (hArm : tebCheckArmWithJoin? krate opaqueAdts ctx.aliasFuel fd Ω₁ joinState? armEnd? joinRel post
       (checkSymStmts? krate opaqueAdts ctx.aliasFuel fd spec argCount initRes? Ω₁ blk.statements armCerts) = true)
     (harm : ∀ (post' : SymPost), StaticGlobalSigValid Ω₁ sglob → SymPostAlive post' →
       checkSymStmts? krate opaqueAdts ctx.aliasFuel fd spec argCount initRes? Ω₁ blk.statements armCerts post' = true →
@@ -1353,7 +1360,7 @@ private theorem tebEvalSwitchConcreteEnum_sound {Eff : Effect.{0}} {krate : Crat
     {p1 : List ReorgStep} {p2 : List StateRelStep}
     {armCerts : List SymStmtCert} {armEnd? joinState? : Option SymState} {joinRel : List StateRelStep}
     {cs : List SymStmtCert} {post : SymPost}
-    {pl : MiniRust.LLBC.Place} {sp : SymPlace} {t : SymReadTarget} {v_raw : SymVal} {adtTy : SymTy}
+    {pl : MiniRust.LLBC.Reg.Place} {sp : SymPlace} {t : SymReadTarget} {v_raw : SymVal} {adtTy : SymTy}
     {tyId : TypeDeclId} {vid : VariantId} {disc : Int} {fs : List SymVal} {blk : Block}
     {xfR xfS : SymExecEnv ctx → ITree (termE ⊕ₑ Eff) (SymExecEnv ctx)}
     (halive : SymPostAlive post) (hs0 : StaticGlobalSigValid Ω₀ sglob)
@@ -1383,7 +1390,7 @@ private theorem tebEvalSwitchConcreteEnum_sound {Eff : Effect.{0}} {krate : Crat
     (htym : valMatchesErasedTy krate opaqueAdts (.variant tyId vid disc fs) adtTy = true)
     (hg : branches[switchTargetIdx data.branches data.fallback fun c =>
       match constExprMatchInt? krate c with | some n => n == disc | none => false]? = some blk)
-    (hArm : tebCheckArmWithJoin? krate opaqueAdts ctx.aliasFuel Ω₁ joinState? armEnd? joinRel post
+    (hArm : tebCheckArmWithJoin? krate opaqueAdts ctx.aliasFuel fd Ω₁ joinState? armEnd? joinRel post
       (checkSymStmts? krate opaqueAdts ctx.aliasFuel fd spec argCount initRes? Ω₁ blk.statements armCerts) = true)
     (harm : ∀ (post' : SymPost), StaticGlobalSigValid Ω₁ sglob → SymPostAlive post' →
       checkSymStmts? krate opaqueAdts ctx.aliasFuel fd spec argCount initRes? Ω₁ blk.statements armCerts post' = true →
@@ -1511,7 +1518,7 @@ mutual
         split at h
         · cases h
         · rename_i Ω₀ hpre_dp
-          have hpre : tebRunPre? krate opaqueAdts ctx.aliasFuel Ω (tebPreReorgOf c) (tebPreRelOf c) = some Ω₀ := by
+          have hpre : tebRunPre? krate opaqueAdts ctx.aliasFuel fd Ω (tebPreReorgOf c) (tebPreRelOf c) = some Ω₀ := by
             cases c <;> exact hpre_dp
           have hpre' := h
           obtain ⟨xfR, xfS, hexPre, hm0, wrapPre⟩ := tebRunPre?_sound (tgt := .stmts (s :: ss')) (post := post) hsglob hpre
@@ -1909,7 +1916,7 @@ mutual
               dsimp only at hpre'
               simp only [Bool.and_eq_true] at hpre'
               rcases hpre' with ⟨⟨hcInit, hcCont⟩, hcBody⟩
-              cases hrl : checkStateRelTraceWithEnv? krate opaqueAdts ctx.aliasFuel Ω₀ initRel with
+              cases hrl : checkStateRelTraceWithEnv? krate opaqueAdts ctx.aliasFuel fd Ω₀ initRel with
               | none => rw [hrl] at hcInit; cases hcInit
               | some Ω_i =>
                 rw [hrl] at hcInit

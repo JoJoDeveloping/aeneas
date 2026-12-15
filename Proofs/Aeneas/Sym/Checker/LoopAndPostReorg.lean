@@ -35,7 +35,14 @@ set_option relaxedAutoImplicit false
 namespace Aeneas.Sym.Checker
 
 open Aeneas.Sym
-open MiniRust.LLBC
+open MiniRust.LLBC (
+  TypeDeclId FunDeclId GlobalDeclId TraitDeclId TraitImplId VariantId FieldId
+  LocalId BbId TypeVarId ConstVarId TraitClauseId AssocTypeId AssocConstId MethodId
+  IntTy UIntTy IntegerTy IntegerValue ScalarTy TargetInfo RefKind BuiltinTy DbVar
+  OverflowMode BinOp BorrowKind BuiltinFunId NullOp DropKind ItemMeta MarkerTraits
+  GlobalReloc RawDiscriminator RawReprOptions RuntimeChecks
+)
+open MiniRust.LLBC.Reg
 
 /-! ## Section 1: Hole-Targeted `endShrBorHole`, Pre-Reorg Loan Clearing, & `Break 0` Post-Reorg -/
 
@@ -288,6 +295,45 @@ private def lprFirstActiveLoanInEntries? : List AbsProjEntry → Option LLBC.Loa
   | .loanMut ℓ _ :: _ | .loanShr ℓ _ :: _ => some ℓ
   | _ :: rest => lprFirstActiveLoanInEntries? rest
 
+private def lprFirstProjLoanSymInEntries? : List AbsProjEntry → Option SymId
+  | [] => none
+  | .projLoans σ _ _ :: _ | .symProj σ _ _ true :: _ => some σ
+  | _ :: rest => lprFirstProjLoanSymInEntries? rest
+
+private def lprAbsHasProjBorrow (A : RegionAbs) (σ : SymId) : Bool :=
+  A.entries.any fun
+    | .projBorrows σ' _ _ | .symProj σ' _ _ false => σ' == σ
+    | _ => false
+
+private def lprFindSymBHole? (Ω : SymState) (σ : SymId) (allowLocal0 : Bool) : Option (SymHole × SymTy) :=
+  let rec findInVal (fuel : Nat) (ctx : SymValCtx) (v : SymVal) : Option (SymValCtx × SymTy) :=
+    match fuel with
+    | 0 => none
+    | fuel' + 1 =>
+      match v with
+      | .symB σ' ty => if σ' == σ then some (ctx, ty) else none
+      | .borrowMut ℓ' inner => findInVal fuel' (ctx.comp (.borrowMut ℓ' .hole)) inner
+      | .loanShr ℓ' snap => findInVal fuel' (ctx.comp (.loanShr ℓ' .hole)) snap
+      | .box inner => findInVal fuel' (ctx.comp (.box .hole)) inner
+      | .tuple fs =>
+        lprFindSomeZipIdx? fs fun pre f post => findInVal fuel' (ctx.comp (.tuple pre .hole post)) f
+      | .variant tid vid disc fs =>
+        lprFindSomeZipIdx? fs fun pre f post =>
+          findInVal fuel' (ctx.comp (.variant tid vid disc pre .hole post)) f
+      | .array et es =>
+        lprFindSomeZipIdx? es fun pre e post => findInVal fuel' (ctx.comp (.array et pre .hole post)) e
+      | .slice et es =>
+        lprFindSomeZipIdx? es fun pre e post => findInVal fuel' (ctx.comp (.slice et pre .hole post)) e
+      | _ => none
+  let loc? := Ω.locals.toList.findSome? fun (x, s) =>
+    if !allowLocal0 && x == 0 then none
+    else match s with
+    | .dead _ => none
+    | .live v => (findInVal 32 .hole v).map fun (C, ty) => (.localHole x C, ty)
+  loc?.orElse fun _ =>
+    Ω.anons.toList.findSome? fun (u, v) =>
+      (findInVal 32 .hole v).map fun (C, ty) => (.anonHole u C, ty)
+
 private def lprPickStepForLoanOrAbs? (krate : Crate) (opaqueAdts : List TypeDeclId)
     (Ω : SymState) (allowLocal0 : Bool) (regionlessOnly : Bool) :
     Nat → Sum LLBC.Loan AbsId → Option (ReorgStep × SymState)
@@ -304,7 +350,22 @@ private def lprPickStepForLoanOrAbs? (krate : Crate) (opaqueAdts : List TypeDecl
         match lprFirstActiveLoanInEntries? A.entries with
         | some ℓ_sub =>
           lprPickStepForLoanOrAbs? krate opaqueAdts Ω allowLocal0 regionlessOnly depth (.inl ℓ_sub)
-        | none => lprTryEndAbsStep? krate opaqueAdts Ω aid
+        | none =>
+          match lprFirstProjLoanSymInEntries? A.entries with
+          | some σ_proj =>
+            match Ω.abs.find? (fun B => B.id != aid && lprAbsHasProjBorrow B σ_proj) with
+            | some B =>
+              lprPickStepForLoanOrAbs? krate opaqueAdts Ω allowLocal0 regionlessOnly depth (.inr B.id)
+            | none =>
+              match lprFindSymBHole? Ω σ_proj allowLocal0 with
+              | some (h_sb, .ref _ _ .Mut) =>
+                let step := ReorgStep.expandSymRefMut h_sb
+                (applyReorgStep? krate opaqueAdts Ω step).map (step, ·)
+              | some (h_sb, .ref _ _ .Shared) =>
+                let step := ReorgStep.expandSymRefShr (.symHole h_sb)
+                (applyReorgStep? krate opaqueAdts Ω step).map (step, ·)
+              | _ => lprTryEndAbsStep? krate opaqueAdts Ω aid
+          | none => lprTryEndAbsStep? krate opaqueAdts Ω aid
   | depth + 1, .inl ℓ =>
     match lprFindLoanTarget? Ω ℓ allowLocal0 with
     | none => none
@@ -527,6 +588,10 @@ private def lprPickBrkStepAux? (krate : Crate) (opaqueAdts : List TypeDeclId)
             else
               let step := ReorgStep.endShrLoan h_loan
               if (applyReorgStep? krate opaqueAdts Ω step).isSome then some step else none
+          | .projLoans σ_proj _ _ | .symProj σ_proj _ _ true =>
+            match Ω.abs.find? (fun B => B.id != aid && B.regions.isEmpty && B.canEnd && lprAbsHasProjBorrow B σ_proj) with
+            | some B => lprPickBrkStepAux? krate opaqueAdts Ω deadLocals depth B.id
+            | none => none
           | _ => none
 
 /-- Pick a `Break 0` post-reorg step tearing down an eligible regionless (`A.regions == [] &&
@@ -661,11 +726,20 @@ private def lprFindNonRetSymBHoleInVal? (fuel : Nat) (ctx : SymValCtx) (v : SymV
         lprFindNonRetSymBHoleInVal? fuel' (ctx.comp (.slice et pre .hole post)) e
     | _ => none
 
+private def lprExpandSymRefMutReady (Ω : SymState) (σ : SymId) : Bool :=
+  Ω.abs.all fun A =>
+    if A.entries.any (fun e => e.isActiveLoan && e.symId? == some σ) then
+      !A.canEnd || (A.parents.isEmpty && A.entries.all (fun e => !e.isActiveLoan || e.symId? == some σ))
+    else true
+
 private def lprPickNonStructExpandStep? (krate : Crate) (opaqueAdts : List TypeDeclId)
     (Ω : SymState) (h : SymHole) (ty : SymTy) : Option (ReorgStep × SymState) :=
   let step? : Option ReorgStep :=
     match ty with
-    | .ref _ _ .Mut => some (.expandSymRefMut h)
+    | .ref _ _ .Mut =>
+      match h.read? Ω with
+      | some (.symB σ _) => if lprExpandSymRefMutReady Ω σ then some (.expandSymRefMut h) else none
+      | _ => none
     | .ref _ _ .Shared => some (.expandSymRefShr (.symHole h))
     | .tuple _ => some (.expandSymBTuple (.symHole h))
     | .box _ => some (.expandSymBBox (.symHole h))
@@ -1048,7 +1122,8 @@ private theorem lprRunBreakReorgs?_sound {krate : Crate} {opaqueAdts : List Type
         exact .cons (synthBreakPostReorg?_sound hbrk).2 (ih htl)
 
 private def lprBuildPostBreak? (krate : Crate) (opaqueAdts : List TypeDeclId)
-    (deadLocals : List LocalId) (brkStates : List SymState) (collapseFuel : Nat) :
+    (deadLocals : List LocalId) (brkStates : List SymState) (collapseFuel : Nat)
+    (localTyHint? : LocalId → Option SymTy := fun _ => none) :
     Option (Option (SymState × List (SymState × List StateRelStep)) × List (List ReorgStep)) :=
   match brkStates with
   | [] => some (none, [])
@@ -1058,7 +1133,7 @@ private def lprBuildPostBreak? (krate : Crate) (opaqueAdts : List TypeDeclId)
     | some reorgPairs =>
       let postStates := reorgPairs.map Prod.fst
       let reorgTraces := reorgPairs.map Prod.snd
-      match joinBranchList? krate opaqueAdts postStates collapseFuel with
+      match joinBranchList? krate opaqueAdts postStates collapseFuel localTyHint? with
       | none => none
       | some jres =>
         let pairs := postStates.zip jres.traces
@@ -1073,7 +1148,8 @@ private def lprBuildPostBreak? (krate : Crate) (opaqueAdts : List TypeDeclId)
 def tryAcceptLoopInvariant? (krate : Crate) (opaqueAdts : List TypeDeclId := [])
     (evalBody? : SymState → Option LoopBodySummary)
     (Ω₀ Ω_cand : SymState) (deadLocals : List LocalId := [])
-    (relFuel : Nat := 64) (collapseFuel : Nat := 64) : Option CertifiedLoopInvariant :=
+    (relFuel : Nat := 64) (collapseFuel : Nat := 64)
+    (localTyHint? : LocalId → Option SymTy := fun _ => none) : Option CertifiedLoopInvariant :=
   match solveStateRel? krate opaqueAdts Ω₀ Ω_cand relFuel with
   | none => none
   | some initTrace =>
@@ -1083,7 +1159,7 @@ def tryAcceptLoopInvariant? (krate : Crate) (opaqueAdts : List TypeDeclId := [])
       match lprSolveContTraces? krate opaqueAdts summary.contStates Ω_cand relFuel with
       | none => none
       | some contTraces =>
-        match lprBuildPostBreak? krate opaqueAdts deadLocals summary.brk0States collapseFuel with
+        match lprBuildPostBreak? krate opaqueAdts deadLocals summary.brk0States collapseFuel localTyHint? with
         | none => none
         | some (postBreak?, breakReorgs) =>
           some { Ω_inv := Ω_cand, initTrace, bodySummary := summary, contTraces, postBreak?, breakReorgs }
@@ -1104,8 +1180,9 @@ private theorem forall₂_zip_map_left {α β γ : Type} {R : α → β → Prop
 theorem tryAcceptLoopInvariant?_sound {krate : Crate} {opaqueAdts : List TypeDeclId}
     {evalBody? : SymState → Option LoopBodySummary}
     {Ω₀ Ω_cand : SymState} {deadLocals : List LocalId} {relFuel collapseFuel : Nat}
+    {localTyHint? : LocalId → Option SymTy}
     {cert : CertifiedLoopInvariant}
-    (h : tryAcceptLoopInvariant? krate opaqueAdts evalBody? Ω₀ Ω_cand deadLocals relFuel collapseFuel = some cert) :
+    (h : tryAcceptLoopInvariant? krate opaqueAdts evalBody? Ω₀ Ω_cand deadLocals relFuel collapseFuel localTyHint? = some cert) :
     StateRel krate opaqueAdts Ω₀ cert.Ω_inv ∧
     evalBody? cert.Ω_inv = some cert.bodySummary ∧
     (∀ Ω_b ∈ cert.bodySummary.contStates, StateRel krate opaqueAdts Ω_b cert.Ω_inv) ∧
@@ -1128,7 +1205,7 @@ theorem tryAcceptLoopInvariant?_sound {krate : Crate} {opaqueAdts : List TypeDec
       | none => simp [hcont] at h
       | some contTrs =>
         simp only [hcont] at h
-        cases hbrk : lprBuildPostBreak? krate opaqueAdts deadLocals summary.brk0States collapseFuel with
+        cases hbrk : lprBuildPostBreak? krate opaqueAdts deadLocals summary.brk0States collapseFuel localTyHint? with
         | none => simp [hbrk] at h
         | some pb =>
           rcases pb with ⟨postB?, reorgTrs⟩
@@ -1145,7 +1222,7 @@ theorem tryAcceptLoopInvariant?_sound {krate : Crate} {opaqueAdts : List TypeDec
             | none => simp [hreorgs] at hbrk
             | some reorgPairs =>
               simp only [hreorgs] at hbrk
-              cases hjoin : joinBranchList? krate opaqueAdts (reorgPairs.map Prod.fst) collapseFuel with
+              cases hjoin : joinBranchList? krate opaqueAdts (reorgPairs.map Prod.fst) collapseFuel localTyHint? with
               | none => simp [hjoin] at hbrk
               | some jres =>
                 simp only [hjoin] at hbrk
@@ -1169,13 +1246,17 @@ theorem tryAcceptLoopInvariant?_sound {krate : Crate} {opaqueAdts : List TypeDec
                   exact hsub hfa
                 exact ⟨hjb, forall₂_zip_map_left hfaMap hlen⟩
 
-private def lprPlainFallbackCandidate? (Ω : SymState) : Option SymState :=
+private def lprPlainFallbackCandidate? (krate : Crate) (opaqueAdts : List TypeDeclId)
+    (localTyHint? : LocalId → Option SymTy) (Ω : SymState) : Option SymState :=
   let (locs', _, changed) := Ω.locals.toList.foldl (fun (acc, σ, chg) (x, slot) =>
     match slot with
     | .dead _ => (acc, σ, chg)
     | .live v =>
       if v.isPlain && !v.isSym then
-        match v.ty? with
+        let hinted? := match localTyHint? x with
+          | some th => if valMatchesErasedTy krate opaqueAdts v th then some th else none
+          | none => none
+        match hinted?.orElse (fun _ => v.ty?) with
         | some ty =>
           if !ty.hasBorrows then (acc.insert x (.live (.sym σ ty)), σ + 1, true)
           else (acc, σ, chg)
@@ -1185,37 +1266,38 @@ private def lprPlainFallbackCandidate? (Ω : SymState) : Option SymState :=
 
 private def lprLoopSynthAux? (krate : Crate) (opaqueAdts : List TypeDeclId)
     (evalBody? : SymState → Option LoopBodySummary)
-    (Ω₀ : SymState) (deadLocals : List LocalId) (relFuel collapseFuel : Nat) :
+    (Ω₀ : SymState) (deadLocals : List LocalId) (relFuel collapseFuel : Nat)
+    (localTyHint? : LocalId → Option SymTy) :
     Nat → SymState → Option CertifiedLoopInvariant
   | 0, Ω_cand =>
-    match tryAcceptLoopInvariant? krate opaqueAdts evalBody? Ω₀ Ω_cand deadLocals relFuel collapseFuel with
+    match tryAcceptLoopInvariant? krate opaqueAdts evalBody? Ω₀ Ω_cand deadLocals relFuel collapseFuel localTyHint? with
     | some cert => some cert
     | none =>
-      match lprPlainFallbackCandidate? Ω_cand with
+      match lprPlainFallbackCandidate? krate opaqueAdts localTyHint? Ω_cand with
       | some Ω_plain =>
-        tryAcceptLoopInvariant? krate opaqueAdts evalBody? Ω₀ Ω_plain deadLocals relFuel collapseFuel
+        tryAcceptLoopInvariant? krate opaqueAdts evalBody? Ω₀ Ω_plain deadLocals relFuel collapseFuel localTyHint?
       | none => none
   | k + 1, Ω_cand =>
-    match tryAcceptLoopInvariant? krate opaqueAdts evalBody? Ω₀ Ω_cand deadLocals relFuel collapseFuel with
+    match tryAcceptLoopInvariant? krate opaqueAdts evalBody? Ω₀ Ω_cand deadLocals relFuel collapseFuel localTyHint? with
     | some cert => some cert
     | none =>
       match evalBody? Ω_cand with
       | none =>
-        match lprPlainFallbackCandidate? Ω_cand with
+        match lprPlainFallbackCandidate? krate opaqueAdts localTyHint? Ω_cand with
         | some Ω_plain =>
-          lprLoopSynthAux? krate opaqueAdts evalBody? Ω₀ deadLocals relFuel collapseFuel k Ω_plain
+          lprLoopSynthAux? krate opaqueAdts evalBody? Ω₀ deadLocals relFuel collapseFuel localTyHint? k Ω_plain
         | none => none
       | some summary =>
-        match joinBranchList? krate opaqueAdts (Ω₀ :: Ω_cand :: summary.contStates) collapseFuel with
+        match joinBranchList? krate opaqueAdts (Ω₀ :: Ω_cand :: summary.contStates) collapseFuel localTyHint? with
         | some jres =>
-          lprLoopSynthAux? krate opaqueAdts evalBody? Ω₀ deadLocals relFuel collapseFuel k jres.joined
+          lprLoopSynthAux? krate opaqueAdts evalBody? Ω₀ deadLocals relFuel collapseFuel localTyHint? k jres.joined
         | none =>
-          match lprPlainFallbackCandidate? Ω_cand with
+          match lprPlainFallbackCandidate? krate opaqueAdts localTyHint? Ω_cand with
           | some Ω_plain =>
-            match tryAcceptLoopInvariant? krate opaqueAdts evalBody? Ω₀ Ω_plain deadLocals relFuel collapseFuel with
+            match tryAcceptLoopInvariant? krate opaqueAdts evalBody? Ω₀ Ω_plain deadLocals relFuel collapseFuel localTyHint? with
             | some cert => some cert
             | none =>
-              lprLoopSynthAux? krate opaqueAdts evalBody? Ω₀ deadLocals relFuel collapseFuel k Ω_plain
+              lprLoopSynthAux? krate opaqueAdts evalBody? Ω₀ deadLocals relFuel collapseFuel localTyHint? k Ω_plain
           | none => none
 
 /-- **4-Pass Verified Fixed-Point Loop Invariant Synthesis (`[AU-2]`, `§4.3` item 3.1)**:
@@ -1229,17 +1311,19 @@ private def lprLoopSynthAux? (krate : Crate) (opaqueAdts : List TypeDeclId)
 def synthesizeLoopInvariant? (krate : Crate) (opaqueAdts : List TypeDeclId := [])
     (evalBody? : SymState → Option LoopBodySummary)
     (Ω₀ : SymState) (deadLocals : List LocalId := [])
-    (iterFuel : Nat := 4) (relFuel : Nat := 64) (collapseFuel : Nat := 64) :
+    (iterFuel : Nat := 4) (relFuel : Nat := 64) (collapseFuel : Nat := 64)
+    (localTyHint? : LocalId → Option SymTy := fun _ => none) :
     Option CertifiedLoopInvariant :=
   let Ω_cand₀ := lprPreNormalizeLoopEntry? krate opaqueAdts Ω₀
-  lprLoopSynthAux? krate opaqueAdts evalBody? Ω₀ deadLocals relFuel collapseFuel iterFuel Ω_cand₀
+  lprLoopSynthAux? krate opaqueAdts evalBody? Ω₀ deadLocals relFuel collapseFuel localTyHint? iterFuel Ω_cand₀
 
 /-- Soundness certificate for `synthesizeLoopInvariant?` (`[AU-2]`). -/
 theorem synthesizeLoopInvariant?_sound {krate : Crate} {opaqueAdts : List TypeDeclId}
     {evalBody? : SymState → Option LoopBodySummary}
     {Ω₀ : SymState} {deadLocals : List LocalId} {iterFuel relFuel collapseFuel : Nat}
+    {localTyHint? : LocalId → Option SymTy}
     {cert : CertifiedLoopInvariant}
-    (h : synthesizeLoopInvariant? krate opaqueAdts evalBody? Ω₀ deadLocals iterFuel relFuel collapseFuel = some cert) :
+    (h : synthesizeLoopInvariant? krate opaqueAdts evalBody? Ω₀ deadLocals iterFuel relFuel collapseFuel localTyHint? = some cert) :
     StateRel krate opaqueAdts Ω₀ cert.Ω_inv ∧
     evalBody? cert.Ω_inv = some cert.bodySummary ∧
     (∀ Ω_b ∈ cert.bodySummary.contStates, StateRel krate opaqueAdts Ω_b cert.Ω_inv) ∧
@@ -1250,7 +1334,7 @@ theorem synthesizeLoopInvariant?_sound {krate : Crate} {opaqueAdts : List TypeDe
        List.Forall₂ (fun Ω_brk p => Reorg krate opaqueAdts Ω_brk p.1)
          cert.bodySummary.brk0States pairs) := by
   have haux : ∀ (k : Nat) (Ω_cand : SymState),
-      lprLoopSynthAux? krate opaqueAdts evalBody? Ω₀ deadLocals relFuel collapseFuel k Ω_cand = some cert →
+      lprLoopSynthAux? krate opaqueAdts evalBody? Ω₀ deadLocals relFuel collapseFuel localTyHint? k Ω_cand = some cert →
       StateRel krate opaqueAdts Ω₀ cert.Ω_inv ∧
       evalBody? cert.Ω_inv = some cert.bodySummary ∧
       (∀ Ω_b ∈ cert.bodySummary.contStates, StateRel krate opaqueAdts Ω_b cert.Ω_inv) ∧
@@ -1265,13 +1349,13 @@ theorem synthesizeLoopInvariant?_sound {krate : Crate} {opaqueAdts : List TypeDe
     | zero =>
       intro Ω_cand h0
       simp only [lprLoopSynthAux?] at h0
-      cases ha : tryAcceptLoopInvariant? krate opaqueAdts evalBody? Ω₀ Ω_cand deadLocals relFuel collapseFuel with
+      cases ha : tryAcceptLoopInvariant? krate opaqueAdts evalBody? Ω₀ Ω_cand deadLocals relFuel collapseFuel localTyHint? with
       | some c =>
         simp only [ha, Option.some.injEq] at h0; subst h0
         exact tryAcceptLoopInvariant?_sound ha
       | none =>
         simp only [ha] at h0
-        cases hp : lprPlainFallbackCandidate? Ω_cand with
+        cases hp : lprPlainFallbackCandidate? krate opaqueAdts localTyHint? Ω_cand with
         | none => simp [hp] at h0
         | some Ω_p =>
           simp only [hp] at h0
@@ -1279,7 +1363,7 @@ theorem synthesizeLoopInvariant?_sound {krate : Crate} {opaqueAdts : List TypeDe
     | succ k ih =>
       intro Ω_cand hs
       simp only [lprLoopSynthAux?] at hs
-      cases ha : tryAcceptLoopInvariant? krate opaqueAdts evalBody? Ω₀ Ω_cand deadLocals relFuel collapseFuel with
+      cases ha : tryAcceptLoopInvariant? krate opaqueAdts evalBody? Ω₀ Ω_cand deadLocals relFuel collapseFuel localTyHint? with
       | some c =>
         simp only [ha, Option.some.injEq] at hs; subst hs
         exact tryAcceptLoopInvariant?_sound ha
@@ -1288,20 +1372,20 @@ theorem synthesizeLoopInvariant?_sound {krate : Crate} {opaqueAdts : List TypeDe
         cases hev : evalBody? Ω_cand with
         | none =>
           simp only [hev] at hs
-          cases hp : lprPlainFallbackCandidate? Ω_cand with
+          cases hp : lprPlainFallbackCandidate? krate opaqueAdts localTyHint? Ω_cand with
           | none => simp [hp] at hs
           | some Ω_p => simp only [hp] at hs; exact ih Ω_p hs
         | some summary =>
           simp only [hev] at hs
-          cases hj : joinBranchList? krate opaqueAdts (Ω₀ :: Ω_cand :: summary.contStates) collapseFuel with
+          cases hj : joinBranchList? krate opaqueAdts (Ω₀ :: Ω_cand :: summary.contStates) collapseFuel localTyHint? with
           | some jres => simp only [hj] at hs; exact ih jres.joined hs
           | none =>
             simp only [hj] at hs
-            cases hp : lprPlainFallbackCandidate? Ω_cand with
+            cases hp : lprPlainFallbackCandidate? krate opaqueAdts localTyHint? Ω_cand with
             | none => simp [hp] at hs
             | some Ω_p =>
               simp only [hp] at hs
-              cases ha2 : tryAcceptLoopInvariant? krate opaqueAdts evalBody? Ω₀ Ω_p deadLocals relFuel collapseFuel with
+              cases ha2 : tryAcceptLoopInvariant? krate opaqueAdts evalBody? Ω₀ Ω_p deadLocals relFuel collapseFuel localTyHint? with
               | some c =>
                 simp only [ha2, Option.some.injEq] at hs; subst hs
                 exact tryAcceptLoopInvariant?_sound ha2

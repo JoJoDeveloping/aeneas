@@ -390,9 +390,9 @@ theorem TyApp.evalAliasDepthLe_implies_aliasDepthLe (bundle : PolyBundle)
                   intro s hs
                   exact evalAliasDepthLe_implies_aliasDepthLe bundle adtIsContractive? k' sf s (h s hs)
             | none => dsimp only; split <;> rfl
-      | Int _ | Bool | Char | RawByte | FnDef | FnPtr | RawPtr _ | DynMetadata _ | VTablePtr _ | Never
+      | Int _ _ | Bool | Char | RawByte | Str | FnDef _ | FnPtr _ _ _ _ | RawPtr _ _ | DynMetadata _ | VTablePtr _ | Never
       | PtrMetadata _ | Ref _ _ | Box _ _
-      | Slice _ | DynTrait _ _ _ _ _ | Unsupported _ =>
+      | Slice _ | DynTrait _ _ _ _ _ _ _ _ | Unsupported _ =>
         unfold TyApp.aliasDepthLe; rw [hpty]
 termination_by k sf t _ => (k, sf, sizeOf t)
 decreasing_by
@@ -766,9 +766,9 @@ theorem TyApp.evalAliasDepthLe_stripMeta (bundle : PolyBundle)
                       evalAliasDepthLe_stripMeta bundle adtIsContractive? k sf' (.poly inner tyApps cArgs trArgs)
               · have hboxf : adt.isBox = false := Bool.eq_false_iff.mpr hbox
                 simp only [hboxf, Bool.false_eq_true, ↓reduceIte]
-      | Int _ | Bool | Char | RawByte | FnDef | FnPtr | RawPtr _ | DynMetadata _ | VTablePtr _ | Never
+      | Int _ _ | Bool | Char | RawByte | Str | FnDef _ | FnPtr _ _ _ _ | RawPtr _ _ | DynMetadata _ | VTablePtr _ | Never
       | PtrMetadata _
-      | Slice _ | DynTrait _ _ _ _ _ | Unsupported _ =>
+      | Slice _ | DynTrait _ _ _ _ _ _ _ _ | Unsupported _ =>
         conv => lhs; unfold TyApp.evalAliasDepthLe; rw [hpty]
         conv => rhs; unfold TyApp.evalAliasDepthLe; rw [hpty]
 termination_by k sf t => (k, sf, sizeOf t)

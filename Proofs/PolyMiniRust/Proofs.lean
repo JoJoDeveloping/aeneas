@@ -1,5 +1,6 @@
 import PolyMiniRust.HasRepr
-import PolyMiniRust.Monomorphize
+import PolyMiniRust.Resolve
+import PolyMiniRust.MonoSpec
 
 /-!
 # Kernel-Checked Soundness Theorems for `PolyMiniRust`
@@ -10,7 +11,6 @@ All non-upstream theorems previously embedded in `tcb/PolyMiniRust/` live here
 - `checkNoConflictingOracleEntries_sound`, `OracleNoConflicts.lookup_eq_of_mem`
 - `checkBundleOracle_sound`, `verifyFixedOracle_sound`
 - `reprCFields_length`
-- `monomorphize?_sound`
 - `checkProgramWfFuel_sound` (fast kernel-reducible `Program.Wf` checker)
 - `checkAdtHasReprFuel_sound`, `checkBundleOracleFuel_sound`, `verifyFixedOracleFuel_sound`,
   `OracleValid.of_traits_eq`
@@ -581,10 +581,7 @@ private theorem oracleEntryRawMarkersCompat_refl (e : OracleEntry) :
 private theorem checkNoConflictingOracleEntries_loop_sound (e : OracleEntry)
     (rest : List OracleEntry) (v : Unit)
     (h : (forIn rest () (fun other _ =>
-      if e.matchesKey other.declId other.typeArgs other.constArgs
-          other.typeArgPointees other.resolvedTraitArgs other.typeArgPointeeOnly other.typeArgNicheTrees other.typeArgDynAssocs other.typeArgDynAssocArgKeys other.typeArgDynAssocValKeys other.typeArgNominalKeys other.typeArgRawMarkers ||
-          e.matchesKeyDestructCompat other.declId other.typeArgs other.constArgs
-          other.typeArgPointees other.resolvedTraitArgs other.typeArgPointeeOnly other.typeArgNicheTrees other.typeArgDynAssocs other.typeArgDynAssocArgKeys other.typeArgDynAssocValKeys other.typeArgNominalKeys other.typeArgRawMarkers then
+      if e.matchesKey other.declId other.typeArgKeys other.constArgs other.traitArgKeys then
         if e.monoTy != other.monoTy || e.pointeeInfo != other.pointeeInfo ||
             e.pointeeOnly != other.pointeeOnly || e.markerTraitsExact != other.markerTraitsExact ||
             !oracleEntryRawMarkersCompat e other then
@@ -594,10 +591,7 @@ private theorem checkNoConflictingOracleEntries_loop_sound (e : OracleEntry)
         else pure (ForInStep.yield ())
       else pure (ForInStep.yield ())) : Except String Unit) = .ok v) :
     ∀ other ∈ rest,
-      (e.matchesKey other.declId other.typeArgs other.constArgs
-        other.typeArgPointees other.resolvedTraitArgs other.typeArgPointeeOnly other.typeArgNicheTrees other.typeArgDynAssocs other.typeArgDynAssocArgKeys other.typeArgDynAssocValKeys other.typeArgNominalKeys other.typeArgRawMarkers ||
-       e.matchesKeyDestructCompat other.declId other.typeArgs other.constArgs
-        other.typeArgPointees other.resolvedTraitArgs other.typeArgPointeeOnly other.typeArgNicheTrees other.typeArgDynAssocs other.typeArgDynAssocArgKeys other.typeArgDynAssocValKeys other.typeArgNominalKeys other.typeArgRawMarkers) = true →
+      e.matchesKey other.declId other.typeArgKeys other.constArgs other.traitArgKeys = true →
       e.monoTy = other.monoTy ∧ e.pointeeInfo = other.pointeeInfo ∧
         e.pointeeOnly = other.pointeeOnly ∧ e.markerTraitsExact = other.markerTraitsExact ∧
         oracleEntryRawMarkersCompat e other = true := by
@@ -608,10 +602,7 @@ private theorem checkNoConflictingOracleEntries_loop_sound (e : OracleEntry)
   | cons hd tl ih =>
     intro other hmem hkey
     simp only [List.forIn_cons, bind, Except.bind] at h
-    cases hmatch : (e.matchesKey hd.declId hd.typeArgs hd.constArgs
-        hd.typeArgPointees hd.resolvedTraitArgs hd.typeArgPointeeOnly hd.typeArgNicheTrees hd.typeArgDynAssocs hd.typeArgDynAssocArgKeys hd.typeArgDynAssocValKeys hd.typeArgNominalKeys hd.typeArgRawMarkers ||
-        e.matchesKeyDestructCompat hd.declId hd.typeArgs hd.constArgs
-        hd.typeArgPointees hd.resolvedTraitArgs hd.typeArgPointeeOnly hd.typeArgNicheTrees hd.typeArgDynAssocs hd.typeArgDynAssocArgKeys hd.typeArgDynAssocValKeys hd.typeArgNominalKeys hd.typeArgRawMarkers) with
+    cases hmatch : e.matchesKey hd.declId hd.typeArgKeys hd.constArgs hd.traitArgKeys with
     | false =>
       simp only [hmatch, Bool.false_eq_true, ↓reduceIte, pure, Except.pure] at h
       cases hmem with
@@ -664,10 +655,8 @@ theorem checkNoConflictingOracleEntries_sound (es : List OracleEntry)
 theorem OracleNoConflicts.lookup_eq_of_mem (oracle : LayoutOracle)
     (hNoConf : OracleNoConflicts oracle.entries)
     {e e' : OracleEntry} (hmem : e ∈ oracle.entries)
-    (hself : e.matchesKey e.declId e.typeArgs e.constArgs
-      e.typeArgPointees e.resolvedTraitArgs e.typeArgPointeeOnly e.typeArgNicheTrees e.typeArgDynAssocs e.typeArgDynAssocArgKeys e.typeArgDynAssocValKeys e.typeArgNominalKeys e.typeArgRawMarkers = true)
-    (hlookup : oracle.lookup? e.declId e.typeArgs e.constArgs
-      e.typeArgPointees e.resolvedTraitArgs e.typeArgPointeeOnly e.typeArgNicheTrees e.typeArgDynAssocs e.typeArgDynAssocArgKeys e.typeArgDynAssocValKeys e.typeArgNominalKeys e.typeArgRawMarkers = some e') :
+    (hself : e.matchesKey e.declId e.typeArgKeys e.constArgs e.traitArgKeys = true)
+    (hlookup : oracle.lookup? e.declId e.typeArgKeys e.constArgs e.traitArgKeys = some e') :
     e'.monoTy = e.monoTy ∧ e'.pointeeInfo = e.pointeeInfo ∧
       e'.pointeeOnly = e.pointeeOnly ∧ e'.markerTraitsExact = e.markerTraitsExact ∧
       oracleEntryRawMarkersCompat e' e = true := by
@@ -675,13 +664,11 @@ theorem OracleNoConflicts.lookup_eq_of_mem (oracle : LayoutOracle)
   suffices ∀ entries : List OracleEntry,
       OracleNoConflicts entries →
       e ∈ entries →
-      entries.find? (fun o => o.matchesKey e.declId e.typeArgs e.constArgs
-        e.typeArgPointees e.resolvedTraitArgs e.typeArgPointeeOnly e.typeArgNicheTrees e.typeArgDynAssocs e.typeArgDynAssocArgKeys e.typeArgDynAssocValKeys e.typeArgNominalKeys e.typeArgRawMarkers) = some e' →
+      entries.find? (fun o => o.matchesKey e.declId e.typeArgKeys e.constArgs e.traitArgKeys) = some e' →
       e'.monoTy = e.monoTy ∧ e'.pointeeInfo = e.pointeeInfo ∧
         e'.pointeeOnly = e.pointeeOnly ∧ e'.markerTraitsExact = e.markerTraitsExact ∧
         oracleEntryRawMarkersCompat e' e = true by
-    cases hfind : oracle.entries.find? (fun o => o.matchesKey e.declId e.typeArgs e.constArgs
-        e.typeArgPointees e.resolvedTraitArgs e.typeArgPointeeOnly e.typeArgNicheTrees e.typeArgDynAssocs e.typeArgDynAssocArgKeys e.typeArgDynAssocValKeys e.typeArgNominalKeys e.typeArgRawMarkers) with
+    cases hfind : oracle.entries.find? (fun o => o.matchesKey e.declId e.typeArgKeys e.constArgs e.traitArgKeys) with
     | some found =>
       simp [hfind] at hlookup
       subst hlookup
@@ -695,8 +682,7 @@ theorem OracleNoConflicts.lookup_eq_of_mem (oracle : LayoutOracle)
   | nil => cases hM
   | cons hd tl ih =>
     simp only [List.find?] at hF
-    cases hm : hd.matchesKey e.declId e.typeArgs e.constArgs
-        e.typeArgPointees e.resolvedTraitArgs e.typeArgPointeeOnly e.typeArgNicheTrees e.typeArgDynAssocs e.typeArgDynAssocArgKeys e.typeArgDynAssocValKeys e.typeArgNominalKeys e.typeArgRawMarkers with
+    cases hm : hd.matchesKey e.declId e.typeArgKeys e.constArgs e.traitArgKeys with
     | true =>
       simp [hm] at hF
       subst hF
@@ -711,9 +697,9 @@ theorem OracleNoConflicts.lookup_eq_of_mem (oracle : LayoutOracle)
       | tail _ htail =>
         exact ih (List.pairwise_cons.mp hP).2 htail hF
 
-private theorem checkBundleOracleAuxFresh_sound (T : Type) [Target T] (prog : Program)
+private theorem checkBundleOracleAux_sound (T : Type) [Target T] (prog : Program)
     (bundle : PolyBundle) (es : List OracleEntry)
-    (h : checkBundleOracleAuxFresh T prog bundle.withFreshClosures es = .ok ()) :
+    (h : checkBundleOracleAux T prog bundle es = .ok ()) :
     ∀ entry ∈ es,
       ∃ spec r, buildEntrySpec? T bundle entry = .ok (spec, r) ∧
         AdtHasRepr T prog spec r bundle.cEnumMinBytes := by
@@ -723,24 +709,24 @@ private theorem checkBundleOracleAuxFresh_sound (T : Type) [Target T] (prog : Pr
     cases hmem
   | cons e rest ih =>
     intro entry hmem
-    simp only [checkBundleOracleAuxFresh, bind, Except.bind] at h
-    cases he : checkOracleEntryHasReprFresh T prog bundle.withFreshClosures e with
+    simp only [checkBundleOracleAux, bind, Except.bind] at h
+    cases he : checkOracleEntryHasRepr T prog bundle e with
     | error err => simp [he] at h
     | ok _ =>
       simp [he] at h
       cases hmem with
       | head =>
-        unfold checkOracleEntryHasReprFresh at he
-        cases hb : buildEntrySpecFresh? T bundle.withFreshClosures e with
+        unfold checkOracleEntryHasRepr at he
+        cases hb : buildEntrySpec? T bundle e with
         | error err => simp [hb, bind, Except.bind] at he
         | ok sr =>
           rcases sr with ⟨spec, r⟩
           simp only [hb, bind, Except.bind] at he
-          cases hc : checkAdtHasRepr T prog spec r bundle.withFreshClosures.cEnumMinBytes with
+          cases hc : checkAdtHasRepr T prog spec r bundle.cEnumMinBytes with
           | error err =>
             simp [hc, throw, throwThe, MonadExceptOf.throw] at he
           | ok _ =>
-            exact ⟨spec, r, hb, checkAdtHasRepr_sound T prog spec r bundle.cEnumMinBytes hc⟩
+            exact ⟨spec, r, rfl, checkAdtHasRepr_sound T prog spec r bundle.cEnumMinBytes hc⟩
       | tail _ htail =>
         exact ih h entry htail
 
@@ -753,10 +739,9 @@ theorem checkBundleOracle_sound (T : Type) [Target T] (prog : Program)
   | ok _ =>
     simp only [hc, bind, Except.bind] at h
     exact ⟨checkNoConflictingOracleEntries_sound bundle.oracle.entries hc,
-      checkBundleOracleAuxFresh_sound T prog bundle bundle.oracle.entries h⟩
+      checkBundleOracleAux_sound T prog bundle bundle.oracle.entries h⟩
 
-/-- Non-vacuity helper: sequential `#[repr(C)]` layout satisfies `checkTupleReprC`
-    (and `checkTupleReasonablyAligned` when unpacked) on any sized field list. -/
+/-- Length-preservation helper: `reprCFields` produces one offset per sized field in `fs`. -/
 theorem reprCFields_length (packed : Option Nat) (initOff minAlign : Nat)
     (fs : List (Nat × Nat)) :
     (reprCFields packed initOff minAlign fs).1.length = fs.length := by
@@ -778,12 +763,6 @@ theorem verifyFixedOracle_sound (T : Type) [Target T] (bundle : PolyBundle)
     (h : verifyFixedOracle T bundle = .ok ()) :
     OracleValid T (traitsStubProgram bundle) bundle :=
   checkBundleOracle_sound T (traitsStubProgram bundle) bundle h
-
-
-theorem monomorphize?_sound (T : Type) [Target T] (bundle : PolyBundle) (mono : Program)
-    (hmono : monomorphize? T bundle = .ok mono) (hwf : mono.Wf T) :
-    MonoInst T bundle mono :=
-  ⟨hmono, hwf⟩
 
 
 /-! ## Fast Kernel-Reducible `Program.Wf` Checker
@@ -3757,10 +3736,9 @@ theorem checkAdtHasReprFuel_sound (T : Type) [Target T] (prog : Program)
 def checkBundleOracleFuel (T : Type) [Target T] (prog : Program) (bundle : PolyBundle)
     (fuel : Nat := 128) : Bool :=
   (checkNoConflictingOracleEntries bundle.oracle.entries).isOk &&
-  let fresh := bundle.withFreshClosures
-  fresh.oracle.entries.all fun e =>
-    match buildEntrySpecFresh? T fresh e with
-    | .ok (spec, r) => checkAdtHasReprFuel T prog spec r fresh.cEnumMinBytes fuel
+  bundle.oracle.entries.all fun e =>
+    match buildEntrySpec? T bundle e with
+    | .ok (spec, r) => checkAdtHasReprFuel T prog spec r bundle.cEnumMinBytes fuel
     | .error _ => false
 
 theorem checkBundleOracleFuel_sound (T : Type) [Target T] (prog : Program)
@@ -3771,14 +3749,13 @@ theorem checkBundleOracleFuel_sound (T : Type) [Target T] (prog : Program)
   rcases h with ⟨hnoConf, hentries⟩
   refine ⟨checkNoConflictingOracleEntries_sound bundle.oracle.entries (wfM_ok_of_isOk hnoConf), ?_⟩
   intro entry hmem
-  have hmemFresh : entry ∈ bundle.withFreshClosures.oracle.entries := hmem
-  have he := hentries entry hmemFresh
-  cases hb : buildEntrySpecFresh? T bundle.withFreshClosures entry with
+  have he := hentries entry hmem
+  cases hb : buildEntrySpec? T bundle entry with
   | error _ => simp [hb] at he
   | ok sr =>
     rcases sr with ⟨spec, r⟩
     simp only [hb] at he
-    exact ⟨spec, r, hb, checkAdtHasReprFuel_sound T prog spec r bundle.cEnumMinBytes fuel he⟩
+    exact ⟨spec, r, rfl, checkAdtHasReprFuel_sound T prog spec r bundle.cEnumMinBytes fuel he⟩
 
 def verifyFixedOracleFuel (T : Type) [Target T] (bundle : PolyBundle)
     (fuel : Nat := 128) : Bool :=

@@ -19,7 +19,13 @@ namespace Aeneas.IrisWP
 
 open _root_.Iris _root_.Iris.Std _root_.Iris.Algebra _root_.Iris.BI _root_.Iris.ProofMode
 open _root_.IrisITree
-open _root_.Specr _root_.MiniRust _root_.MiniRust.Poly _root_.MiniRust.Iris _root_.MiniRust.LLBC
+open _root_.Specr _root_.MiniRust _root_.MiniRust.Poly _root_.MiniRust.Iris
+open _root_.MiniRust.LLBC (TypeDeclId FunDeclId GlobalDeclId TraitDeclId TraitImplId VariantId
+  FieldId LocalId BbId TypeVarId ConstVarId TraitClauseId AssocTypeId AssocConstId MethodId IntTy
+  UIntTy IntegerTy IntegerValue ScalarTy TargetInfo RefKind BuiltinTy DbVar OverflowMode BinOp
+  BorrowKind BuiltinFunId NullOp DropKind ItemMeta MarkerTraits GlobalReloc RawDiscriminator
+  RawReprOptions RuntimeChecks TypePattern FnPtr)
+open _root_.MiniRust.LLBC.Reg (Crate FunDecl)
 open _root_.LLBC _root_.LLBC.Poly _root_.LLBC.IrisExt _root_.LLBC.Showcases
 open _root_.Aeneas.HiRel _root_.Aeneas.Stdlib _root_.Aeneas.Sym _root_.Aeneas.ITree
 
@@ -52,6 +58,19 @@ private theorem dagEnd_allLoans_subset_of_findAbs
       (Or.inr (Or.inr (Or.inr ⟨A, hA_mem, List.any_eq_true.mpr ⟨e, he, hce⟩⟩)))
   exact dagEnd_allLoans_subset_release hrel hsub_rem hes_mem
 
+omit [Target T] [InvGS_gen hlc GF] [BasicMemGS T GF] [LLBCBaseGS GF] in
+private theorem dagEnd_bindReleasedMutSyms?_stat {ctx : PolyTyCtx Eff krate fd}
+    (m : SlotValMap ctx) (Γ Γ' : SymValEnv ctx)
+    (outSyms : List (LLBC.Loan × SymId × SymTy))
+    (hb : bindReleasedMutSyms? ctx m Γ outSyms = some Γ') :
+    Γ'.stat = Γ.stat := by
+  induction outSyms generalizing Γ with
+  | nil => cases hb; rfl
+  | cons p rest ih =>
+    simp only [bindReleasedMutSyms?] at hb
+    cases hm : m.getTyped? (.loan p.1) p.2.2 <;> rw [hm] at hb <;> try cases hb
+    exact ih (Γ.insert p.2.1 p.2.2 _) hb
+
 /-- Flat abstraction ending (`ReorgOneWithEnv.endAbsFlat`): executes `env_exec.backs aid` once,
     binds released mutable borrow symbols into `Γ'`, discharges `projLinks` onto ancestor abstractions,
     returns linear `LoanMutSlotPayload`s for `outSyms`, and preserves the full `InterpAbsDag` header,
@@ -82,7 +101,7 @@ theorem InterpAbsDag_endAbsFlat_fire
     Aeneas.ITree.wpWith (MSpecs γt) ⊤ TermPost
       (execEndAbsBack ctx aid outSyms projLinks [] env_exec) Ψ -∗
     |={⊤}=> ∃ (Γ' : SymValEnv ctx) (env' : SymExecEnv ctx) (F_abs' : AbsId → List AbsEntryFrac),
-      ⌜env'.vals = Γ' ∧ env'.innerOrigin = env_exec.innerOrigin ∧
+      ⌜env'.vals = Γ' ∧ Γ'.stat = env_exec.vals.stat ∧ env'.innerOrigin = env_exec.innerOrigin ∧
        env'.usedOrigins = env_exec.usedOrigins ∧
        (∀ σ τ, (∀ p ∈ outSyms, p.2.1 ≠ σ) → Γ' σ τ = env_exec.vals σ τ) ∧
        Ω'.abs.map RegionAbs.id = (Ω.removeAbs aid).abs.map RegionAbs.id ∧
@@ -319,7 +338,8 @@ theorem InterpAbsDag_endAbsFlat_fire
   iexists Γ', env₂, F_abs'
   isplitr
   · ipureintro
-    exact ⟨hvals2, hio2, hused2, hpres_vals, hmap_id, (fun B hB => hF' B (hdep_id ▸ hB)),
+    exact ⟨hvals2, dagEnd_bindReleasedMutSyms?_stat m_out env_exec.vals Γ' outSyms hbind,
+      hio2, hused2, hpres_vals.2, hmap_id, (fun B hB => hF' B (hdep_id ▸ hB)),
       (fun B hB B₀ hB₀ hid => hzip_p B (hdep_id ▸ hB) B₀ hB₀ hid),
       (fun B hB B₀ hB₀ hid => hshr_p B (hdep_id ▸ hB) B₀ hB₀ hid),
       (fun B hB B₀ hB₀ hid p hp ha => hact_p B (hdep_id ▸ hB) B₀ hB₀ hid p hp ha),
@@ -1374,8 +1394,8 @@ private theorem dagEnd_slotRes'_coherent {ctx : PolyTyCtx Eff krate fd}
     (hsr : SlotResEraseCoherent ctx slotRes L U act₁) :
     SlotResEraseCoherent ctx (dagEnd_slotRes' slotRes innerOrigin outSyms) L U act₂ := by
   refine ⟨fun k τ₁ τ₂ hact heq her a₁ => ?_,
-    fun ℓ e₁ e₂ len hact heq her a₁ a₂ hU hlen hcast =>
-      hsr.2 ℓ e₁ e₂ len (hmono ℓ hact) heq her a₁ a₂ hU hlen hcast⟩
+    fun ℓ e₁ e₂ len hact heq her hnb a₁ a₂ hU hlen hcast =>
+      hsr.2 ℓ e₁ e₂ len (hmono ℓ hact) heq her hnb a₁ a₂ hU hlen hcast⟩
   have hact' : ∀ ℓ, k = .loan ℓ → act₁ ℓ := fun ℓ hk => hmono ℓ (hact ℓ hk)
   cases k with
   | loan _ | loanInner _ _ | outerToPipe _ _ | edge _ _ _ =>
@@ -2381,7 +2401,7 @@ theorem InterpAbsDag_endAbsDag_fire
     |={⊤}=> ∃ (Γ' : SymValEnv ctx) (env' : SymExecEnv ctx) (slotRes' : SlotResMap ctx GF)
         (ectx' : EdgeResCtx ctx GF) (edges' : List (HandoffEdge ctx GF))
         (F_abs' : AbsId → List AbsEntryFrac),
-      ⌜env'.vals = Γ' ∧ env'.innerOrigin = env_exec.innerOrigin ∧
+      ⌜env'.vals = Γ' ∧ Γ'.stat = env_exec.vals.stat ∧ env'.innerOrigin = env_exec.innerOrigin ∧
        env'.usedOrigins = env_exec.usedOrigins ∧
        ectx' = dagEnd_ectx' ectx aid childIds env_exec.innerOrigin outSyms ∧
        slotRes' = dagEnd_slotRes' slotRes env_exec.innerOrigin outSyms ∧
@@ -2759,7 +2779,8 @@ theorem InterpAbsDag_endAbsDag_fire
   iexists Γ', env₃, slotRes', ectx', edges', F_abs'
   isplitr
   · ipureintro
-    exact ⟨hvals3, hio3, hused3, rfl, rfl, rfl, hpres_vals, hfin_map_id, hlen_fin,
+    exact ⟨hvals3, dagEnd_bindReleasedMutSyms?_stat m_out env_exec.vals Γ' outSyms hbind,
+      hio3, hused3, rfl, rfl, rfl, hpres_vals.2, hfin_map_id, hlen_fin,
       hzip_fin, hshr_fin, hact_fin, hsr'_pres, hnoSym_fin⟩
   iframe Hpool' HoutSyms'
   isplitl [Hdag_list]

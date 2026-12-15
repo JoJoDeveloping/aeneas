@@ -697,9 +697,9 @@ mutual
               cases mutbl with
               | Mutable => cases v <;> rfl
               | Immutable => rfl
-            | Int _ | Bool | Char | RawByte | FnDef | FnPtr | RawPtr _ | DynMetadata _ | VTablePtr _ | Never
+            | Int _ _ | Bool | Char | Str | RawByte | FnDef _ | FnPtr _ _ _ _ | RawPtr _ _ | DynMetadata _ | VTablePtr _ | Never
             | PtrMetadata _ | Box _ _
-            | Slice _ | DynTrait _ _ _ _ _ | Unsupported _ => rfl
+            | Slice _ | DynTrait _ _ _ _ _ _ _ _ | Unsupported _ => rfl
   termination_by (k, structFuel, sizeOf (TyApp.polyWith nst id tyApps cArgs trArgs), 0)
   decreasing_by
     all_goals
@@ -1003,9 +1003,9 @@ mutual
                 | Mutable => cases v <;> rfl
                 | Immutable => rfl
               | Box _ _ => cases v <;> rfl
-              | Int _ | Bool | Char | RawByte | FnDef | FnPtr | RawPtr _ | DynMetadata _ | VTablePtr _ | Never
+              | Int _ _ | Bool | Char | Str | RawByte | FnDef _ | FnPtr _ _ _ _ | RawPtr _ _ | DynMetadata _ | VTablePtr _ | Never
               | PtrMetadata _
-              | Slice _ | DynTrait _ _ _ _ _ | Unsupported _ => rfl
+              | Slice _ | DynTrait _ _ _ _ _ _ _ _ | Unsupported _ => rfl
   termination_by (k, structFuel, sizeOf (TyApp.polyWith nst id tyApps cArgs trArgs), 0)
   decreasing_by
     all_goals
@@ -1349,9 +1349,9 @@ mutual
                 | Mutable => cases v <;> rfl
                 | Immutable => rfl
               | Box _ _ => cases v <;> rfl
-              | Int _ | Bool | Char | RawByte | FnDef | FnPtr | RawPtr _ | DynMetadata _ | VTablePtr _ | Never
+              | Int _ _ | Bool | Char | Str | RawByte | FnDef _ | FnPtr _ _ _ _ | RawPtr _ _ | DynMetadata _ | VTablePtr _ | Never
               | PtrMetadata _
-              | Slice _ | DynTrait _ _ _ _ _ | Unsupported _ => rfl
+              | Slice _ | DynTrait _ _ _ _ _ _ _ _ | Unsupported _ => rfl
   termination_by (k, structFuel, 1, sizeOf (TyApp.polyWith nst id tyApps cArgs trArgs), 0)
   decreasing_by
     all_goals
@@ -1704,9 +1704,9 @@ mutual
               | Mutable => cases v <;> rfl
               | Immutable => rfl
             | Box _ _ => cases v <;> rfl
-            | Int _ | Bool | Char | RawByte | FnDef | FnPtr | RawPtr _ | DynMetadata _ | VTablePtr _ | Never
+            | Int _ _ | Bool | Char | Str | RawByte | FnDef _ | FnPtr _ _ _ _ | RawPtr _ _ | DynMetadata _ | VTablePtr _ | Never
             | PtrMetadata _
-            | Slice _ | DynTrait _ _ _ _ _ | Unsupported _ => rfl
+            | Slice _ | DynTrait _ _ _ _ _ _ _ _ | Unsupported _ => rfl
   termination_by (k, structFuel, 1, sizeOf (TyApp.polyWith nst id tyApps cArgs trArgs), 0)
   decreasing_by
     all_goals

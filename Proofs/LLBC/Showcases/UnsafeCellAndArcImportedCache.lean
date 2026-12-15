@@ -2236,7 +2236,10 @@ private theorem arc_addOverflowUsize_isizeMax1_live_fn_spec {hlc : HasLC} {GF : 
       dsimp only [u64Ty, GlobalEnv.evalBinOpLang, Bind.bind, Pure.pure, ExceptT.run, ExceptT.mk,
         ExceptT.bind, ExceptT.pure, ExceptT.bindCont, ExceptT.lift, liftM, monadLift, MonadLift.monadLift,
         Specr.ITree.bind, Specr.ITree.pure, Specr.ITree.liftPanic]
-      have hwo : u64IntTy.withOverflow (Memory.T (BasicMem X86_64)) = .ret arcTupleU64BoolTy := rfl
+      have hwo : u64IntTy.withOverflow (Memory.T (BasicMem X86_64)) = .ret arcTupleU64BoolTy := by
+        change u64IntTy.withOverflow X86_64 = .ret arcTupleU64BoolTy
+        have h : u64IntTy.withOverflow? X86_64 = some arcTupleU64BoolTy := rfl
+        simp [IntType.withOverflow, h, Option.unwrapM, pure, Specr.ITree.pure]
       have hrep : u64IntTy.canRepresent (9223372036854775807 + 1) = true := by dc
       have hb : u64IntTy.bringInBounds (9223372036854775807 + 1) = 9223372036854775808 := by dc
       rw [hrep, hb, hwo]; rfl)

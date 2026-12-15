@@ -41,7 +41,8 @@ local stepindex Nat
 namespace LLBC
 
 open _root_.Iris _root_.Iris.Std _root_.Iris.BI _root_.Iris.ProofMode
-open _root_.MiniRust _root_.MiniRust.Poly _root_.MiniRust.Iris _root_.LLBC.Poly
+open _root_.MiniRust _root_.MiniRust.Iris _root_.LLBC.Poly
+open _root_.MiniRust.Poly hiding CalleeInst ConstInst PlaceInstCore ValueListInst ValueInst PlaceInst ArgInst StmtInst StmtListInst TermInst BlockInst StandardFunInst FunInst GlobalInst
 open LLBC.IrisExt
 
 section AstWPSmokeTests

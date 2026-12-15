@@ -36,7 +36,14 @@ set_option relaxedAutoImplicit false
 
 namespace Aeneas.Sym
 
-open MiniRust.LLBC
+open MiniRust.LLBC (
+  TypeDeclId FunDeclId GlobalDeclId TraitDeclId TraitImplId VariantId FieldId
+  LocalId BbId TypeVarId ConstVarId TraitClauseId AssocTypeId AssocConstId MethodId
+  IntTy UIntTy IntegerTy IntegerValue ScalarTy TargetInfo RefKind BuiltinTy DbVar
+  OverflowMode BinOp BorrowKind BuiltinFunId NullOp DropKind ItemMeta MarkerTraits
+  GlobalReloc RawDiscriminator RawReprOptions RuntimeChecks
+)
+open MiniRust.LLBC.Reg
 
 /-! ## Section 1: List Max Helpers & `ExtTreeMap` Bridges -/
 
@@ -1233,7 +1240,7 @@ def storageLiveLocal? (Ω : SymState) (x : LocalId) : Option SymState :=
 def allocAnonAt (Ω : SymState) (x : LocalId) (u : LLBC.Unnamed) (ty : SymTy) : Option SymState :=
   match Ω.getLocal? x with
   | some (.live v) =>
-    if !v.isPlainOrBot && !v.hasOuterLoan && (Ω.getAnon? u).isNone then
+    if !v.isPlainOrBot && !v.hasLoans && (Ω.getAnon? u).isNone then
       some ((Ω.setAnon u v).setLocal x (.live (.bot ty)))
     else none
   | _ => none
@@ -1252,7 +1259,7 @@ def killLocal (Ω : SymState) (x : LocalId) (ty : SymTy) : Option SymState :=
 /-- Full 3-part `StorageDead x` over `SymState`:
     1. If already `.dead _`: no-op (`some Ω`).
     2. If `.live v` and `v.isPlainOrBot`: `killLocal` directly to `.dead ty`.
-    3. If `.live v` with `!v.isPlainOrBot` and `!v.hasOuterLoan`: `allocAnon` to `Ω.anons[u]` then `killLocal`. -/
+    3. If `.live v` with `!v.isPlainOrBot` and `!v.hasLoans`: `allocAnon` to `Ω.anons[u]` then `killLocal`. -/
 def storageDead (Ω : SymState) (x : LocalId) (ty : SymTy) : Option SymState :=
   match Ω.getLocal? x with
   | some (.dead _) => some Ω
@@ -1272,7 +1279,7 @@ theorem storageLive_symFresh {Ω : SymState} {x : LocalId} {ty : SymTy} {σ : Sy
 theorem allocAnonAt_spec {Ω Ω' : SymState} {x : LocalId} {u : LLBC.Unnamed} {ty : SymTy}
     (h : Ω.allocAnonAt x u ty = some Ω') :
     ∃ v, Ω.getLocal? x = some (.live v) ∧
-      v.isPlainOrBot = false ∧ v.hasOuterLoan = false ∧ Ω.AnonFresh u ∧
+      v.isPlainOrBot = false ∧ v.hasLoans = false ∧ Ω.AnonFresh u ∧
       Ω' = (Ω.setAnon u v).setLocal x (.live (.bot ty)) := by
   unfold allocAnonAt at h
   cases hx : Ω.getLocal? x with
@@ -1293,7 +1300,7 @@ theorem allocAnon_spec {Ω Ω' : SymState} {x : LocalId} {u : LLBC.Unnamed} {ty 
     (h : Ω.allocAnon x ty = some (u, Ω')) :
     u = Ω.freshAnon ∧ Ω.AnonFresh u ∧
     ∃ v, Ω.getLocal? x = some (.live v) ∧
-      v.isPlainOrBot = false ∧ v.hasOuterLoan = false ∧
+      v.isPlainOrBot = false ∧ v.hasLoans = false ∧
       Ω' = (Ω.setAnon u v).setLocal x (.live (.bot ty)) := by
   simp only [allocAnon, Option.map_eq_some_iff, Prod.mk.injEq] at h
   rcases h with ⟨Ω₁, ha, rfl, rfl⟩
@@ -1321,7 +1328,7 @@ theorem storageDead_eq_some_cases {Ω Ω' : SymState} {x : LocalId} {ty : SymTy}
     (∃ ty₀, Ω.getLocal? x = some (.dead ty₀) ∧ Ω' = Ω) ∨
     (∃ v, Ω.getLocal? x = some (.live v) ∧ v.isPlainOrBot = true ∧ Ω' = Ω.setLocal x (.dead ty)) ∨
     (∃ v u Ω₁, Ω.getLocal? x = some (.live v) ∧ v.isPlainOrBot = false ∧
-      v.hasOuterLoan = false ∧ Ω.allocAnon x ty = some (u, Ω₁) ∧
+      v.hasLoans = false ∧ Ω.allocAnon x ty = some (u, Ω₁) ∧
       Ω' = ((Ω.setAnon u v).setLocal x (.dead ty))) := by
   unfold storageDead at h
   cases hx : Ω.getLocal? x with
@@ -1579,18 +1586,18 @@ end InferLoanRegion
 
 section LitmusCanary
 
-private abbrev u64Ty : MiniRust.LLBC.Ty := .Scalar (.Integer (.Unsigned .U64))
+private abbrev u64Ty : MiniRust.LLBC.Reg.Ty := .Scalar (.Integer (.Unsigned .U64))
 private abbrev u64Sym : SymTy := .scalar (.Integer (.Unsigned .U64))
-private abbrev emptyCanaryCrate : MiniRust.LLBC.Crate :=
+private abbrev emptyCanaryCrate : MiniRust.LLBC.Reg.Crate :=
   { crateName := "canary", targets := [], typeDecls := #[], funDecls := #[],
     globalDecls := #[], traitDecls := #[], traitImpls := #[] }
 
 /-- Canary (a): `SymTy.ofLLBCTy?` on `u64 -> u64` and higher-ranked `for<'r> fn(&'r u64) -> &'a u64`. -/
 private example :
-    let fnU64 : MiniRust.LLBC.Ty := .FnPtr "Rust" none false [u64Ty] (some u64Ty) 0 []
-    let rBound0 : MiniRust.LLBC.Region := .Var { depth := 0, id := 0, isFree := false }
-    let rFreeA : MiniRust.LLBC.Region := .Var { depth := 0, id := 0, isFree := true }
-    let fnHRTB : MiniRust.LLBC.Ty :=
+    let fnU64 : MiniRust.LLBC.Reg.Ty := .FnPtr "Rust" none false [u64Ty] (some u64Ty) 0 []
+    let rBound0 : MiniRust.LLBC.Reg.Region := .Var { depth := 0, id := 0, isFree := false }
+    let rFreeA : MiniRust.LLBC.Reg.Region := .Var { depth := 0, id := 0, isFree := true }
+    let fnHRTB : MiniRust.LLBC.Reg.Ty :=
       .FnPtr "Rust" none false [.Ref u64Ty .Shared rBound0] (some (.Ref u64Ty .Shared rFreeA)) 1 []
     SymTy.ofLLBCTy? emptyCanaryCrate 4 fnU64 = some (.fnPtr [u64Sym] u64Sym) ∧
     SymTy.ofLLBCTy? emptyCanaryCrate 4 fnHRTB =

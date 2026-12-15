@@ -35,7 +35,14 @@ set_option relaxedAutoImplicit false
 
 namespace Aeneas.Sym
 
-open MiniRust.LLBC
+open MiniRust.LLBC (
+  TypeDeclId FunDeclId GlobalDeclId TraitDeclId TraitImplId VariantId FieldId
+  LocalId BbId TypeVarId ConstVarId TraitClauseId AssocTypeId AssocConstId MethodId
+  IntTy UIntTy IntegerTy IntegerValue ScalarTy TargetInfo RefKind BuiltinTy DbVar
+  OverflowMode BinOp BorrowKind BuiltinFunId NullOp DropKind ItemMeta MarkerTraits
+  GlobalReloc RawDiscriminator RawReprOptions RuntimeChecks
+)
+open MiniRust.LLBC.Reg
 
 /-! ## Section 1: `SymTy` Equivalence, `SymVal` Predicates, & `SymState` Boolean Helpers -/
 
@@ -1800,6 +1807,10 @@ inductive ExpandSymEnum (krate : Crate) (opaqueAdts : List TypeDeclId := [])
       (harity : regArgs.length = td.generics.numRegions ∧ tyArgs.length = td.generics.numTypes ∧
         constArgs.length = td.generics.numConsts ∧ trArgs.length = td.generics.numTraitClauses)
       (henum : td.kind = .Enum variants)
+      (halignA : ∀ A ∈ Ω.abs, ∀ e ∈ A.entries, e.symId? = some σ →
+        e.kind = .projLoans ∧
+        e.ty?.any (·.eqUpToErasedRegions (.adt tyId regArgs tyArgs constArgs trArgs)) = true ∧
+        ∀ r ∈ e.regions, (SymTy.adt tyId regArgs tyArgs constArgs trArgs).containsRegion r = true)
       (hlen : branches.length = variants.length)
       (hbranches : ∀ (i : Nat) (hi : i < variants.length) (br : ExpandEnumBranch),
         branches[i]? = some br →
@@ -1880,16 +1891,21 @@ def expandSymEnum? (krate : Crate) (opaqueAdts : List TypeDeclId := [])
       match (krate.typeDecls[tyId]?).join with
       | none => none
       | some td =>
+        let adtTy := SymTy.adt tyId regArgs tyArgs constArgs trArgs
+        let alignOk := !isSymB || Ω.abs.all fun A => A.entries.all fun e =>
+          e.symId? != some σ || (e.kind == .projLoans &&
+            e.ty?.any (·.eqUpToErasedRegions adtTy) && e.regions.all adtTy.containsRegion)
         if srIsOpaqueOrPackedAdt td ||
            regArgs.length != td.generics.numRegions || tyArgs.length != td.generics.numTypes ||
            constArgs.length != td.generics.numConsts || trArgs.length != td.generics.numTraitClauses then none
+        else if !alignOk then none
         else match td.kind with
           | .Enum variants =>
-            expandSymEnumVariantsAux krate Ω t tyId (.adt tyId regArgs tyArgs constArgs trArgs)
+            expandSymEnumVariantsAux krate Ω t tyId adtTy
               σ isSymB regArgs tyArgs constArgs trArgs Ω.freshSym 0 variants
           | _ => none
 
-private theorem ofLLBCTyList?_length {krate : Crate} {fuel : Nat} {tys : List MiniRust.LLBC.Ty}
+private theorem ofLLBCTyList?_length {krate : Crate} {fuel : Nat} {tys : List MiniRust.LLBC.Reg.Ty}
     {regDepth : Nat} {out : List SymTy}
     (h : SymTy.ofLLBCTyList? krate fuel tys regDepth = some out) : out.length = tys.length := by
   induction tys generalizing out with
@@ -2003,7 +2019,7 @@ theorem expandSymEnum?_sound {krate : Crate} {opaqueAdts : List TypeDeclId}
           cs.length != td.generics.numConsts || trs.length != td.generics.numTraitClauses) with
       | true => rw [hchk] at hex; cases hex
       | false =>
-        simp only [hchk, Bool.false_eq_true, ↓reduceIte] at hex
+        simp only [hchk, Bool.not_false, Bool.true_or, Bool.not_true, Bool.false_eq_true, ↓reduceIte] at hex
         simp only [Bool.or_eq_false_iff, bne_eq_false_iff_eq] at hchk
         rcases hchk with ⟨⟨⟨⟨hnotOpTd, hr⟩, hty⟩, hcs⟩, htr⟩
         cases hkind : td.kind <;> simp only [hkind] at hex <;> try contradiction
@@ -2028,12 +2044,29 @@ theorem expandSymEnum?_sound {krate : Crate} {opaqueAdts : List TypeDeclId}
         simp only [hchk, Bool.false_eq_true, ↓reduceIte] at hex
         simp only [Bool.or_eq_false_iff, bne_eq_false_iff_eq] at hchk
         rcases hchk with ⟨⟨⟨⟨hnotOpTd, hr⟩, hty⟩, hcs⟩, htr⟩
-        cases hkind : td.kind <;> simp only [hkind] at hex <;> try contradiction
-        rename_i variants
-        obtain ⟨hlen, hsp⟩ := expandSymEnumVariantsAux_spec hbase 0 variants branches hex
-        refine .expandSymB hread huniq hnonHole hnotOpId htd hnotOpTd ⟨hr, hty, hcs, htr⟩ hkind hlen (fun i hi br hget => ?_)
-        obtain ⟨h1, h2, h3, h4, h5, h6, _, Ω_mid, hw, hst⟩ := hsp i hi br hget
-        simp only [Nat.zero_add] at h1 h2 hw hst; exact ⟨h1, h2, h3, h4, h5, h6, Ω_mid, hw, hst⟩
+        cases halignB : (Ω.abs.all fun A => A.entries.all fun e =>
+            e.symId? != some σ || (e.kind == .projLoans &&
+              e.ty?.any (·.eqUpToErasedRegions (.adt id rs ts cs trs)) &&
+              e.regions.all (SymTy.adt id rs ts cs trs).containsRegion)) with
+        | false => simp [halignB] at hex
+        | true =>
+          simp only [Bool.not_true, Bool.false_or, halignB, Bool.false_eq_true, ↓reduceIte] at hex
+          have halignA : ∀ A ∈ Ω.abs, ∀ e ∈ A.entries, e.symId? = some σ →
+              e.kind = .projLoans ∧
+              e.ty?.any (·.eqUpToErasedRegions (.adt id rs ts cs trs)) = true ∧
+              ∀ r ∈ e.regions, (SymTy.adt id rs ts cs trs).containsRegion r = true := by
+            intro A hA e he hsym
+            have h1 := (List.all_eq_true.mp halignB) A hA
+            have h2 := (List.all_eq_true.mp h1) e he
+            simp only [hsym, bne_self_eq_false, Bool.false_or, Bool.and_eq_true, beq_iff_eq,
+              List.all_eq_true] at h2
+            exact ⟨h2.1.1, h2.1.2, h2.2⟩
+          cases hkind : td.kind <;> simp only [hkind] at hex <;> try contradiction
+          rename_i variants
+          obtain ⟨hlen, hsp⟩ := expandSymEnumVariantsAux_spec hbase 0 variants branches hex
+          refine .expandSymB hread huniq hnonHole hnotOpId htd hnotOpTd ⟨hr, hty, hcs, htr⟩ hkind halignA hlen (fun i hi br hget => ?_)
+          obtain ⟨h1, h2, h3, h4, h5, h6, _, Ω_mid, hw, hst⟩ := hsp i hi br hget
+          simp only [Nat.zero_add] at h1 h2 hw hst; exact ⟨h1, h2, h3, h4, h5, h6, Ω_mid, hw, hst⟩
     | _ => simp at hex
 
 end SplitProjAndExpandEnum
@@ -2910,7 +2943,7 @@ end StateRelSection
 
 section CanaryExamples
 
-private abbrev m19U64Ty : MiniRust.LLBC.Ty := .Scalar (.Integer (.Unsigned .U64))
+private abbrev m19U64Ty : MiniRust.LLBC.Reg.Ty := .Scalar (.Integer (.Unsigned .U64))
 private abbrev u64Sym : SymTy := .scalar (.Integer (.Unsigned .U64))
 private abbrev r0 : RegionVar := .free 0
 private abbrev r1 : RegionVar := .free 1

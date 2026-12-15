@@ -1,6 +1,7 @@
 import LLBC.Import.Oracle
 import LLBC.Import.Lower
-import PolyMiniRust.Monomorphize
+import PolyMiniRust.Resolve
+import Tools.Monomorphize
 import Tools.LayoutCompute
 
 /-!
@@ -18,10 +19,7 @@ open Specr
 open MiniRust (IntType PointerMetaKind LayoutStrategy UnsafeCellStrategy PointeeInfo
   PtrType PrimPattern Discriminator Variant Ty TupleHeadLayout Offset)
 open MiniRust.Poly (OracleEntry LayoutOracle ReprOptions TraitRefId ResolvedTy ResolvedTraitRef
-  TraitParentWitness DynAssocVal normDynAssocs ReprCNicheTree normNicheTrees tySizeBytes? tyLayoutInhabited tyHasEnum
-  computeReprCEnumNicheTree computeMultiNicheEnumTree
-  NominalTyKey DynTraitArgKey normDynAssocArgKeys normDynAssocValKeys
-  normDynAssocArgKeysList normDynAssocValKeysList lookupDynAssocWithArgs? normRawMarkers
+  NominalTyKey TraitArgKey normTraitArgKeys tySizeBytes? tyLayoutInhabited
   cutoffStubPointeeInfo opaqueWitnessTy)
 
 structure AuditEvent where
@@ -47,7 +45,18 @@ structure OracleAuditStats where
   errors : Array AuditEvent := #[]
   deriving Repr
 
-private def synthSizedTupleRawLayoutAudit? (krate : Crate) (ti : TargetInfo) (td : TypeDecl)
+private def staticTailAlignAudit : LayoutStrategy → Nat
+  | .Sized _ al => al.bytes.toNat
+  | .Slice _ al => al.bytes.toNat
+  | .Tuple head tail =>
+    let ta := staticTailAlignAudit tail
+    let capped := match head.packed_align with
+      | some p => min ta p.bytes.toNat
+      | none => ta
+    max head.align.bytes.toNat capped
+  | .TraitObject _ => 1
+
+private def synthTupleRawLayoutAudit? (krate : Crate) (ti : TargetInfo) (td : TypeDecl)
     (g : GenericArgs) (fuel : Nat := 32) (allowFloat : Bool := false) : Option RawLayout :=
   match td.kind with
   | .Struct fs =>
@@ -55,7 +64,8 @@ private def synthSizedTupleRawLayoutAudit? (krate : Crate) (ti : TargetInfo) (td
       let mut off : Nat := 0
       let mut maxAl : Nat := 1
       let mut fieldOffsets : List (Option Nat) := []
-      for f in fs do
+      let mut isUnsized : Bool := false
+      for (f, idx) in fs.zipIdx do
         let fty := substTy g f.ty
         match ← monoLayoutStrategy? krate ti fty fuel (allowFloat := allowFloat) with
         | .Sized fsz fal =>
@@ -64,11 +74,18 @@ private def synthSizedTupleRawLayoutAudit? (krate : Crate) (ti : TargetInfo) (td
           fieldOffsets := fieldOffsets ++ [some fOff]
           off := fOff + fsz.bytes.toNat
           maxAl := max maxAl al
-        | _ => throw "unsized"
+        | tail =>
+          if idx + 1 == fs.length then
+            let tal := staticTailAlignAudit tail
+            let alignedOff := if tal == 0 then off else ((off + tal - 1) / tal) * tal
+            fieldOffsets := fieldOffsets ++ [some alignedOff]
+            isUnsized := true
+          else
+            throw "unsized non-last field"
       let totalSz := if maxAl == 0 then off else ((off + maxAl - 1) / maxAl) * maxAl
       return {
-        size := some totalSz
-        align := some maxAl
+        size := if isUnsized then none else some totalSz
+        align := if isUnsized then none else some maxAl
         discriminator := none
         inhabited := .True
         variantLayouts := [some { fieldOffsets, inhabited := .True, tagger := [] }]
@@ -79,21 +96,80 @@ private def synthSizedTupleRawLayoutAudit? (krate : Crate) (ti : TargetInfo) (td
     | .error _ => none
   | _ => none
 
-private def collectRefTuplesTyAudit (krate : Crate) (ty : Ty) (fuel : Nat := 10) :
-    List (TypeDeclId × GenericArgs) :=
+private partial def hasCustomBoxAllocInKeyAudit? (nk : NominalTyKey) (fuel : Nat := 32) : Option String :=
   match fuel with
-  | 0 => []
+  | 0 => none
   | fuel' + 1 =>
-    match ty with
-    | .Adt ref =>
-      let sub := ref.generics.types.flatMap (collectRefTuplesTyAudit krate · fuel')
-      if (getTypeDecl? krate ref.id).map (·.itemMeta.isBuiltinTuple) == some true &&
-          !ref.generics.types.isEmpty then
-        (ref.id, ref.generics) :: sub
-      else sub
-    | .Ref p _ _ | .RawPtr p _ | .Slice p | .Array p _ | .Pattern p _ | .PtrMetadata p =>
-      collectRefTuplesTyAudit krate p fuel'
-    | _ => []
+    match nk with
+    | .box _ (some ak) =>
+      some s!"out-of-scope: custom-box-allocator: only alloc::alloc::Global is supported for Box<T, A> (got {repr ak})"
+    | .box p none => hasCustomBoxAllocInKeyAudit? p fuel'
+    | .ref _ p | .rawPtr _ p | .nonNull p | .dynMetadata p
+    | .array p _ | .slice p | .pattern p _ | .ptrMetadata p => hasCustomBoxAllocInKeyAudit? p fuel'
+    | .fnDef (.fun _ ts _) | .fnDef (.builtin _ ts _) =>
+      ts.findSome? (hasCustomBoxAllocInKeyAudit? · fuel')
+    | .fnDef (.trait _ _ sk ts _) =>
+      (sk.bind (hasCustomBoxAllocInKeyAudit? · fuel')) <|> ts.findSome? (hasCustomBoxAllocInKeyAudit? · fuel')
+    | .fnPtr _ ins out? _ =>
+      ins.findSome? (hasCustomBoxAllocInKeyAudit? · fuel') <|> (out?.bind (hasCustomBoxAllocInKeyAudit? · fuel'))
+    | .dynTrait _ _ _ _ _ _ assocs ata =>
+      assocs.findSome? (fun (_, _, _, nk?) => nk?.bind (hasCustomBoxAllocInKeyAudit? · fuel')) <|>
+      ata.findSome? (fun a? => a?.bind fun (ts, _) => ts.findSome? (hasCustomBoxAllocInKeyAudit? · fuel'))
+    | .adt _ ts _ => ts.findSome? (hasCustomBoxAllocInKeyAudit? · fuel')
+    | _ => none
+
+private partial def hasCustomBoxAllocInTraitKeyAudit? (tk : TraitArgKey) (fuel : Nat := 32) : Option String :=
+  match fuel with
+  | 0 => none
+  | fuel' + 1 =>
+    match tk with
+    | .impl _ ts _ trs =>
+      ts.findSome? (hasCustomBoxAllocInKeyAudit? ·) <|>
+      trs.findSome? (fun t? => t?.bind (hasCustomBoxAllocInTraitKeyAudit? · fuel'))
+    | .builtin _ assocs =>
+      assocs.findSome? (fun (_, nk) => hasCustomBoxAllocInKeyAudit? nk)
+    | .dyn _ _ nsa? =>
+      nsa?.bind fun (ts, _) => ts.findSome? (hasCustomBoxAllocInKeyAudit? ·)
+
+private partial def keyHasUnsupportedOrUnknownAudit (nk : NominalTyKey) (fuel : Nat := 32) : Bool :=
+  match fuel with
+  | 0 => true
+  | fuel' + 1 =>
+    match nk with
+    | .unsupported _ | .unknown => true
+    | .int _ _ | .bool | .char | .rawByte | .never | .str | .vtablePtr _ | .float _ => false
+    | .ref _ p | .rawPtr _ p | .nonNull p | .dynMetadata p
+    | .array p _ | .slice p | .pattern p _ | .ptrMetadata p => keyHasUnsupportedOrUnknownAudit p fuel'
+    | .box p a? =>
+      keyHasUnsupportedOrUnknownAudit p fuel' || (a?.map (keyHasUnsupportedOrUnknownAudit · fuel') |>.getD false)
+    | .fnDef .generic => false
+    | .fnDef (.fun _ ts _) | .fnDef (.builtin _ ts _) =>
+      ts.any (keyHasUnsupportedOrUnknownAudit · fuel')
+    | .fnDef (.trait _ _ sk ts _) =>
+      (sk.map (keyHasUnsupportedOrUnknownAudit · fuel') |>.getD false) ||
+      ts.any (keyHasUnsupportedOrUnknownAudit · fuel')
+    | .fnPtr _ ins out? _ =>
+      ins.any (keyHasUnsupportedOrUnknownAudit · fuel') ||
+      (out?.map (keyHasUnsupportedOrUnknownAudit · fuel') |>.getD false)
+    | .dynTrait _ _ _ _ _ _ assocs ata =>
+      assocs.any (fun (_, _, _, nk?) => nk?.map (keyHasUnsupportedOrUnknownAudit · fuel') |>.getD false) ||
+      ata.any (fun a? => match a? with | some (ts, _) => ts.any (keyHasUnsupportedOrUnknownAudit · fuel') | none => false)
+    | .adt _ ts _ => ts.any (keyHasUnsupportedOrUnknownAudit · fuel')
+
+private partial def traitKeyHasUnsupportedOrUnknownAudit (tk : TraitArgKey) (fuel : Nat := 32) : Bool :=
+  match fuel with
+  | 0 => true
+  | fuel' + 1 =>
+    match tk with
+    | .impl _ ts _ trs =>
+      ts.any (keyHasUnsupportedOrUnknownAudit ·) ||
+      trs.any (fun t? => match t? with | some t => traitKeyHasUnsupportedOrUnknownAudit t fuel' | none => false)
+    | .builtin _ assocs =>
+      assocs.any (fun (_, nk) => keyHasUnsupportedOrUnknownAudit nk)
+    | .dyn _ _ nsa? =>
+      match nsa? with
+      | some (ts, _) => ts.any (keyHasUnsupportedOrUnknownAudit ·)
+      | none => false
 
 /-- Non-fail-fast variant of `buildConcreteOracle` that records every verified, frontier,
     skipped (`isSkippableMonoErr`), and hard-error instantiation for corpus auditing. -/
@@ -101,25 +177,104 @@ def buildConcreteOracleAudit {m : Type → Type} [Monad m]
     (krate : Crate) (ti : TargetInfo)
     (internTraitRef : TraitRef → m (Except String TraitRefId)) :
     m (LayoutOracle × OracleAuditStats) := do
-  let hasReprC := krateHasReprCEnum krate
+  let hasCtfeOrRawMem := krateHasCtfeOrRawMem krate
   let mut extraTupleMap : Std.HashMap TypeDeclId (List GenericArgs) := {}
+  let mut extraPhantomMap : Std.HashMap TypeDeclId (List GenericArgs) := {}
+  let mut extraPolyInvMap : Std.HashMap TypeDeclId (List GenericArgs) := {}
+  let addFromTy (t : Ty)
+      (tm : Std.HashMap TypeDeclId (List GenericArgs))
+      (pm : Std.HashMap TypeDeclId (List GenericArgs))
+      (im : Std.HashMap TypeDeclId (List GenericArgs)) :
+      Std.HashMap TypeDeclId (List GenericArgs) × Std.HashMap TypeDeclId (List GenericArgs) ×
+      Std.HashMap TypeDeclId (List GenericArgs) :=
+    let (tm1, pm1) := (collectConcretePhantomAndTuplesTy krate t).foldl (fun (accT, accP) (id, g, isPhantom) =>
+      if isPhantom then
+        let prev := accP.getD id []
+        if !prev.any (fun pg => pg.types == g.types) then
+          (accT, accP.insert id (prev ++ [g]))
+        else (accT, accP)
+      else
+        let prev := accT.getD id []
+        if !prev.any (fun pg => pg.types == g.types) then
+          (accT.insert id (prev ++ [g]), accP)
+        else (accT, accP)) (tm, pm)
+    let im1 := (collectConcretePolyInvariantTy krate ti.triple t).foldl (fun accI (id, g) =>
+      let prev := accI.getD id []
+      if !prev.any (fun pg => pg.types == g.types && pg.constGenerics == g.constGenerics) then
+        accI.insert id (prev ++ [g])
+      else accI) im
+    (tm1, pm1, im1)
   for tdOpt in krate.typeDecls do
     let some td := tdOpt | continue
     for (g, _) in td.monoLayouts do
       for t in g.types do
-        for (tupId, tupG) in collectRefTuplesTyAudit krate t do
-          let prev := extraTupleMap.getD tupId []
-          if !prev.any (fun pg => pg.types == tupG.types) then
-            extraTupleMap := extraTupleMap.insert tupId (prev ++ [tupG])
+        let (tm', pm', im') := addFromTy t extraTupleMap extraPhantomMap extraPolyInvMap
+        extraTupleMap := tm'; extraPhantomMap := pm'; extraPolyInvMap := im'
+      match td.kind with
+      | .Struct fs | .Union fs =>
+        for f in fs do
+          let (tm', pm', im') := addFromTy (substTy g f.ty) extraTupleMap extraPhantomMap extraPolyInvMap
+          extraTupleMap := tm'; extraPhantomMap := pm'; extraPolyInvMap := im'
+      | .Enum vs =>
+        for v in vs do
+          for f in v.fields do
+            let (tm', pm', im') := addFromTy (substTy g f.ty) extraTupleMap extraPhantomMap extraPolyInvMap
+            extraTupleMap := tm'; extraPhantomMap := pm'; extraPolyInvMap := im'
+      | _ => pure ()
+    if !td.hasNonLtParams then
+      match td.kind with
+      | .Struct fs | .Union fs =>
+        for f in fs do
+          let (tm', pm', im') := addFromTy f.ty extraTupleMap extraPhantomMap extraPolyInvMap
+          extraTupleMap := tm'; extraPhantomMap := pm'; extraPolyInvMap := im'
+      | .Enum vs =>
+        for v in vs do
+          for f in v.fields do
+            let (tm', pm', im') := addFromTy f.ty extraTupleMap extraPhantomMap extraPolyInvMap
+            extraTupleMap := tm'; extraPhantomMap := pm'; extraPolyInvMap := im'
+      | _ => pure ()
+  for fdOpt in krate.funDecls do
+    let some fd := fdOpt | continue
+    if fd.generics.numTypes == 0 && fd.generics.numConsts == 0 && fd.generics.numTraitClauses == 0 then
+      for t in fd.signature.inputs do
+        let (tm', pm', im') := addFromTy t extraTupleMap extraPhantomMap extraPolyInvMap
+        extraTupleMap := tm'; extraPhantomMap := pm'; extraPolyInvMap := im'
+      let (tm', pm', im') := addFromTy fd.signature.output extraTupleMap extraPhantomMap extraPolyInvMap
+      extraTupleMap := tm'; extraPhantomMap := pm'; extraPolyInvMap := im'
+      if let some b := fd.body then
+        for loc in b.locals do
+          let (tm', pm', im') := addFromTy loc.ty extraTupleMap extraPhantomMap extraPolyInvMap
+          extraTupleMap := tm'; extraPhantomMap := pm'; extraPolyInvMap := im'
+  for gdOpt in krate.globalDecls do
+    let some gd := gdOpt | continue
+    if gd.generics.numTypes == 0 && gd.generics.numConsts == 0 && gd.generics.numTraitClauses == 0 then
+      let (tm', pm', im') := addFromTy gd.ty extraTupleMap extraPhantomMap extraPolyInvMap
+      extraTupleMap := tm'; extraPhantomMap := pm'; extraPolyInvMap := im'
+  for tiOpt in krate.traitImpls do
+    let some timpl := tiOpt | continue
+    if timpl.generics.numTypes == 0 && timpl.generics.numConsts == 0 && timpl.generics.numTraitClauses == 0 then
+      for t in timpl.implTypeArgs do
+        let (tm', pm', im') := addFromTy t extraTupleMap extraPhantomMap extraPolyInvMap
+        extraTupleMap := tm'; extraPhantomMap := pm'; extraPolyInvMap := im'
+      for (_, t) in timpl.types do
+        let (tm', pm', im') := addFromTy t extraTupleMap extraPhantomMap extraPolyInvMap
+        extraTupleMap := tm'; extraPhantomMap := pm'; extraPolyInvMap := im'
+  let unitRawLayout : RawLayout := {
+    size := some 0
+    align := some 1
+    discriminator := none
+    inhabited := .True
+    variantLayouts := [some { fieldOffsets := [], inhabited := .True, tagger := [] }]
+    unionChunks := none
+    repr := {}
+  }
   let mut entriesRev : List OracleEntry := []
   let mut stats : OracleAuditStats := {}
   let insertEntry (isLoc : Bool) (nm : String) (e : OracleEntry)
       (rev : List OracleEntry) (st : OracleAuditStats) :
       List OracleEntry × OracleAuditStats :=
     let sameKey (cur : OracleEntry) : Bool :=
-      cur.matchesKey e.declId e.typeArgs e.constArgs e.typeArgPointees e.resolvedTraitArgs
-        e.typeArgPointeeOnly e.typeArgNicheTrees e.typeArgDynAssocs e.typeArgDynAssocArgKeys
-        e.typeArgDynAssocValKeys e.typeArgNominalKeys e.typeArgRawMarkers
+      cur.matchesKey e.declId e.typeArgKeys e.constArgs e.traitArgKeys
     match rev.find? sameKey with
     | none => (e :: rev, st)
     | some prev =>
@@ -165,11 +320,7 @@ def buildConcreteOracleAudit {m : Type → Type} [Monad m]
       } }
       continue
     let isNonCellOpaque := match td.kind with
-      | .Opaque => !td.isUnsafeWrapper
-      | _ => false
-    let allowPointeeFrontier := match td.kind with
-      | .Struct _ | .Union _ | .Enum _ => true
-      | .Opaque => !td.isUnsafeWrapper
+      | .Opaque => !td.isUnsafeWrapper && !td.isRealStdJoinHandle krate
       | _ => false
     let baseInstances : List (GenericArgs × RawLayout) :=
       if !td.hasNonLtParams then
@@ -179,19 +330,40 @@ def buildConcreteOracleAudit {m : Type → Type} [Monad m]
       else
         td.monoLayouts.filterMap fun (g, ls) =>
           (ls.find? (fun p => p.1 == ti.triple)).map fun (_, lay) => (g, lay)
-    let instances : List (GenericArgs × RawLayout) :=
+    let instances : List (GenericArgs × RawLayout × Bool) :=
+      let baseMarked := baseInstances.map fun (g, lay) => (g, lay, false)
       if td.itemMeta.isBuiltinTuple then
         let extras := (extraTupleMap.getD td.id []).filterMap fun eg =>
           if baseInstances.any (fun (bg, _) => bg.types == eg.types) then none
-          else (synthSizedTupleRawLayoutAudit? krate ti td eg).map (eg, ·)
-        baseInstances ++ extras
-      else baseInstances
+          else match synthTupleRawLayoutAudit? krate ti td eg with
+            | some lay =>
+              if !hasCtfeOrRawMem || isDeterministicSynthTuple td lay then some (eg, lay, true)
+              else none
+            | none => none
+        baseMarked ++ extras
+      else if td.isPhantomData && td.hasNonLtParams then
+        let extras := (extraPhantomMap.getD td.id []).filterMap fun eg =>
+          if baseInstances.any (fun (bg, _) => bg.types == eg.types) then none
+          else some (eg, unitRawLayout, true)
+        baseMarked ++ extras
+      else if (td.isPhantomData || td.isPhantomPinned || td.isGlobalAlloc) && !td.hasNonLtParams && baseInstances.isEmpty then
+        [({ types := [], constGenerics := [], traitRefs := [] }, unitRawLayout, true)]
+      else match td.concretePolyInvariantLayout? krate ti.triple with
+        | some polyLay =>
+          let directExtras := extraPolyInvMap.getD td.id []
+          let projExtras := collectFieldProjectedPolyInvInstances krate td
+          let allExtras := (directExtras ++ projExtras).foldl (fun (acc : List GenericArgs) eg =>
+            if baseInstances.any (fun (bg, _) => bg.types == eg.types && bg.constGenerics == eg.constGenerics) ||
+               acc.any (fun pg => pg.types == eg.types && pg.constGenerics == eg.constGenerics) then acc
+            else acc ++ [eg]) []
+          baseMarked ++ allExtras.map fun eg => (eg, polyLay, false)
+        | none => baseMarked
     if instances.isEmpty then
       stats := { stats with
         skippedTypeDeclsNoLayout := stats.skippedTypeDeclsNoLayout + 1
         localSkippedTypeDeclsNoLayout := stats.localSkippedTypeDeclsNoLayout + (if isLoc then 1 else 0) }
       continue
-    for (g, rawLay) in instances do
+    for (g, rawLay, _) in instances do
       stats := { stats with
         candidateInstances := stats.candidateInstances + 1
         localCandidateInstances := stats.localCandidateInstances + (if isLoc then 1 else 0) }
@@ -205,22 +377,13 @@ def buildConcreteOracleAudit {m : Type → Type} [Monad m]
       if g.types.any (hasFloatInTy krate) || g.traitRefs.any (hasFloatInTraitRef krate) then
         stats := { stats with skipped := stats.skipped.push { isLocal := isLoc, itemName := nm, message := "unsupported float in generic args" } }
         continue
-      match checkBoxAllocsInAdt? krate ti td g with
-      | .ok () => pure ()
-      | .error err =>
-        if isSkippableMonoErr err then
-          stats := { stats with skipped := stats.skipped.push { isLocal := isLoc, itemName := nm, message := err } }
-          continue
-        else pure ()
-      let (typeArgs, typeArgPointees, typeArgPo, typeArgNt, typeArgDa, typeArgDaArgKeys, typeArgDaValKeys, typeArgNomKeys, typeArgRawMarkers, forcedErr?) ←
-        match lowerInstanceTypeArgsWithRetry? krate ti td hasReprC g.types allowPointeeFrontier with
-        | .ok v => pure v
-        | .error err =>
-          if isSkippableMonoErr err || err.startsWith "frontier pointee: " then
-            stats := { stats with skipped := stats.skipped.push { isLocal := isLoc, itemName := nm, message := s!"type arg: {err}" } }
-          else
-            stats := { stats with errors := stats.errors.push { isLocal := isLoc, itemName := nm, message := s!"failed to lower type args for `{nm}` (#{td.id}): {err}" } }
-          continue
+      let typeArgKeys := g.types.map (llbcNominalTyKey krate ti.ptrSize)
+      if let some boxErr := typeArgKeys.findSome? (hasCustomBoxAllocInKeyAudit? ·) then
+        stats := { stats with skipped := stats.skipped.push { isLocal := isLoc, itemName := nm, message := boxErr } }
+        continue
+      if typeArgKeys.any (keyHasUnsupportedOrUnknownAudit ·) then
+        stats := { stats with skipped := stats.skipped.push { isLocal := isLoc, itemName := nm, message := "type arg: unsupported/unknown nominal key" } }
+        continue
       let constArgs? : Except String (List Int) := g.constGenerics.mapM fun c =>
         match constIntVal? c with
         | some v => Except.ok v
@@ -233,17 +396,23 @@ def buildConcreteOracleAudit {m : Type → Type} [Monad m]
           else
             stats := { stats with errors := stats.errors.push { isLocal := isLoc, itemName := nm, message := s!"failed to lower const args for `{nm}` (#{td.id}): {err}" } }
           continue
-      let (resolvedTraitArgs, resolvedTraitWitnesses) ←
-        match g.traitRefs.mapM (monoResolvedTraitRefWithWitness? krate ti) with
-        | .ok pairs =>
-          pure (pairs.map Prod.fst, TraitParentWitness.normList (pairs.map Prod.snd))
+      let traitArgKeys ←
+        match g.traitRefs.mapM (llbcTraitArgKey? krate ti.ptrSize) with
+        | .ok keys => pure (normTraitArgKeys keys)
         | .error err =>
           if isSkippableMonoErr err || err.startsWith "frontier pointee: " ||
-             err.startsWith "unsupported ItemClause" || err.startsWith "unsupported TraitRef:" then
+             err.startsWith "unsupported ItemClause" || err.startsWith "unsupported ParentClause" ||
+             err.startsWith "unsupported TraitRef:" || err.startsWith "cannot use negative TraitImpl" then
             stats := { stats with skipped := stats.skipped.push { isLocal := isLoc, itemName := nm, message := s!"trait arg: {err}" } }
           else
             stats := { stats with errors := stats.errors.push { isLocal := isLoc, itemName := nm, message := s!"failed to resolve trait args for `{nm}` (#{td.id}): {err}" } }
           continue
+      if let some boxErr := traitArgKeys.findSome? (fun k? => k?.bind (hasCustomBoxAllocInTraitKeyAudit? ·)) then
+        stats := { stats with skipped := stats.skipped.push { isLocal := isLoc, itemName := nm, message := boxErr } }
+        continue
+      if traitArgKeys.any (fun k? => match k? with | some k => traitKeyHasUnsupportedOrUnknownAudit k | none => false) then
+        stats := { stats with skipped := stats.skipped.push { isLocal := isLoc, itemName := nm, message := "trait arg: unsupported/unknown trait key" } }
+        continue
       let mut trIds : List TraitRefId := []
       let mut trErr : Option String := none
       for tr in g.traitRefs do
@@ -261,20 +430,11 @@ def buildConcreteOracleAudit {m : Type → Type} [Monad m]
           let witnessTy := opaqueWitnessTy pi
           let (rev', st') := insertEntry isLoc nm {
             declId := td.id
-            name := nm
-            typeArgs
-            typeArgPointees
-            typeArgPointeeOnly := typeArgPo
-            typeArgNicheTrees := typeArgNt
-            typeArgDynAssocs := typeArgDa
-            typeArgDynAssocArgKeys := typeArgDaArgKeys
-            typeArgDynAssocValKeys := typeArgDaValKeys
-            typeArgNominalKeys := typeArgNomKeys
-            typeArgRawMarkers
+            typeArgKeys
             constArgs
+            traitArgKeys
+            name := nm
             traitRefs := trIds
-            resolvedTraitArgs
-            resolvedTraitArgWitnesses := resolvedTraitWitnesses
             monoTy := witnessTy
             pointeeInfo := some pi
             rawUnpin? := some ms.unpin
@@ -295,71 +455,17 @@ def buildConcreteOracleAudit {m : Type → Type} [Monad m]
             stats := { stats with skipped := stats.skipped.push { isLocal := isLoc, itemName := nm, message := s!"opaque PointeeInfo: {err}" } }
           else
             stats := { stats with errors := stats.errors.push { isLocal := isLoc, itemName := nm, message := s!"failed to compute PointeeInfo for opaque `{nm}` (#{td.id}): {err}" } }
-      else if let some err := forcedErr? then
-        match monoWitnessTy? krate ti selfTy (overrideLay? := some rawLay),
-              monoPointeeInfoWithStatus? krate ti selfTy (overrideLay? := some rawLay) (allowFloat := true) with
-        | .ok witnessTy, .ok (pi, ms) =>
-          let (rev', st') := insertEntry isLoc nm {
-            declId := td.id
-            name := nm
-            typeArgs
-            typeArgPointees
-            typeArgPointeeOnly := typeArgPo
-            typeArgNicheTrees := typeArgNt
-            typeArgDynAssocs := typeArgDa
-            typeArgDynAssocArgKeys := typeArgDaArgKeys
-            typeArgDynAssocValKeys := typeArgDaValKeys
-            typeArgNominalKeys := typeArgNomKeys
-            typeArgRawMarkers
-            constArgs
-            traitRefs := trIds
-            resolvedTraitArgs
-            resolvedTraitArgWitnesses := resolvedTraitWitnesses
-            monoTy := witnessTy
-            pointeeInfo := some pi
-            rawUnpin? := some ms.unpin
-            rawUnsafeUnpin? := some ms.unsafeUnpin
-            markerTraitsExact := ms.pointeeExact
-            freezeExact? := if ms.freezeExact == ms.pointeeExact then none else some ms.freezeExact
-            unpinExact? := if ms.unpinExact == ms.pointeeExact then none else some ms.unpinExact
-            unsafeUnpinExact? := if ms.unsafeUnpinExact == ms.pointeeExact then none else some ms.unsafeUnpinExact
-            pointeeOnly := true
-            pointeeFieldOffsets? := rawStructFieldOffsets? td rawLay
-          } entriesRev stats
-          entriesRev := rev'
-          if err.startsWith "frontier pointee: " then
-            stats := { st' with
-              recursionFrontierEntries := st'.recursionFrontierEntries + 1
-              localRecursionFrontierEntries := st'.localRecursionFrontierEntries + (if isLoc then 1 else 0) }
-          else
-            stats := { st' with
-              opaqueFrontierEntries := st'.opaqueFrontierEntries + 1
-              localOpaqueFrontierEntries := st'.localOpaqueFrontierEntries + (if isLoc then 1 else 0) }
-        | .error piErr, _ | _, .error piErr =>
-          if isSkippableMonoErr piErr || piErr.startsWith "frontier pointee: " then
-            stats := { stats with skipped := stats.skipped.push { isLocal := isLoc, itemName := nm, message := s!"PointeeInfo: {piErr}" } }
-          else
-            stats := { stats with errors := stats.errors.push { isLocal := isLoc, itemName := nm, message := s!"failed to compute witness/PointeeInfo for `{nm}` (#{td.id}): {piErr}" } }
       else
         match monoTy? krate ti selfTy (overrideLay? := some rawLay),
               monoPointeeInfoWithStatus? krate ti selfTy (overrideLay? := some rawLay) with
         | .ok mty, .ok (pi, ms) =>
           let (rev', st') := insertEntry isLoc nm {
             declId := td.id
-            name := nm
-            typeArgs
-            typeArgPointees
-            typeArgPointeeOnly := typeArgPo
-            typeArgNicheTrees := typeArgNt
-            typeArgDynAssocs := typeArgDa
-            typeArgDynAssocArgKeys := typeArgDaArgKeys
-            typeArgDynAssocValKeys := typeArgDaValKeys
-            typeArgNominalKeys := typeArgNomKeys
-            typeArgRawMarkers
+            typeArgKeys
             constArgs
+            traitArgKeys
+            name := nm
             traitRefs := trIds
-            resolvedTraitArgs
-            resolvedTraitArgWitnesses := resolvedTraitWitnesses
             monoTy := mty
             pointeeInfo := some pi
             rawUnpin? := some ms.unpin
@@ -380,20 +486,11 @@ def buildConcreteOracleAudit {m : Type → Type} [Monad m]
             | .ok witnessTy =>
               let (rev', st') := insertEntry isLoc nm {
                 declId := td.id
-                name := nm
-                typeArgs
-                typeArgPointees
-                typeArgPointeeOnly := typeArgPo
-                typeArgNicheTrees := typeArgNt
-                typeArgDynAssocs := typeArgDa
-                typeArgDynAssocArgKeys := typeArgDaArgKeys
-                typeArgDynAssocValKeys := typeArgDaValKeys
-                typeArgNominalKeys := typeArgNomKeys
-                typeArgRawMarkers
+                typeArgKeys
                 constArgs
+                traitArgKeys
+                name := nm
                 traitRefs := trIds
-                resolvedTraitArgs
-                resolvedTraitArgWitnesses := resolvedTraitWitnesses
                 monoTy := witnessTy
                 pointeeInfo := some pi
                 rawUnpin? := some ms.unpin
@@ -428,20 +525,11 @@ def buildConcreteOracleAudit {m : Type → Type} [Monad m]
             | .ok witnessTy, .ok (pi, ms) =>
               let (rev', st') := insertEntry isLoc nm {
                 declId := td.id
-                name := nm
-                typeArgs
-                typeArgPointees
-                typeArgPointeeOnly := typeArgPo
-                typeArgNicheTrees := typeArgNt
-                typeArgDynAssocs := typeArgDa
-                typeArgDynAssocArgKeys := typeArgDaArgKeys
-                typeArgDynAssocValKeys := typeArgDaValKeys
-                typeArgNominalKeys := typeArgNomKeys
-                typeArgRawMarkers
+                typeArgKeys
                 constArgs
+                traitArgKeys
+                name := nm
                 traitRefs := trIds
-                resolvedTraitArgs
-                resolvedTraitArgWitnesses := resolvedTraitWitnesses
                 monoTy := witnessTy
                 pointeeInfo := some pi
                 rawUnpin? := some ms.unpin
@@ -466,7 +554,7 @@ def buildConcreteOracleAudit {m : Type → Type} [Monad m]
               stats := { stats with skipped := stats.skipped.push { isLocal := isLoc, itemName := nm, message := s!"PointeeInfo: {err}" } }
           else
             stats := { stats with errors := stats.errors.push { isLocal := isLoc, itemName := nm, message := s!"failed to compute PointeeInfo for `{nm}` (#{td.id}): {err}" } }
-  return ({ entries := normalizeOmittedPointeeTypeArgs krate entriesRev.reverse }, stats)
+  return ({ entries := entriesRev.reverse }, stats)
 
 
 end MiniRust.LLBC
@@ -490,13 +578,12 @@ private def containsSubstr (s pat : String) : Bool :=
 
 private def isOutOfScopeError (err : String) : Bool :=
   containsSubstr err "out-of-scope:" ||
-  containsSubstr err "float F32" ||
-  containsSubstr err "float F64" ||
-  containsSubstr err "Coroutine" ||
-  containsSubstr err "InlineAsm"
+  err.startsWith "unsupported float"
 
 structure MonoRootAuditReport where
+  rootsCandidates : Nat := 0
   rootsTotal : Nat := 0
+  rootsTruncated : Bool := false
   rootsMonomorphized : Nat := 0
   rootsWfOk : Nat := 0
   rootsOutOfScope : Nat := 0
@@ -558,13 +645,59 @@ private def checkDeltaWf? (T : Type) [Target T] (candProg : Program)
         throw "Program: invalid global pointer value"
       Relocation.checkWf relocation candProg.globals
 
+mutual
+  private def collectValFnRefs (vtableMap : VTableName → Option VTable) : ValueExpr → List FnName
+    | .Constant (.FnPointer fn) _ => [fn]
+    | .Constant (.VTablePointer vtName) _ =>
+      match vtableMap vtName with
+      | some vt => vt.methods.entries.map Prod.snd
+      | none => []
+    | .Constant _ _ => []
+    | .Tuple es _ => collectValFnRefsList vtableMap es
+    | .Union _ e _ | .Variant _ e _ | .UnOp _ e => collectValFnRefs vtableMap e
+    | .GetDiscriminant p | .Load p | .AddrOf p _ => collectPlaceFnRefs vtableMap p
+    | .BinOp _ l r => collectValFnRefs vtableMap l ++ collectValFnRefs vtableMap r
+
+  private def collectValFnRefsList (vtableMap : VTableName → Option VTable) : List ValueExpr → List FnName
+    | [] => []
+    | e :: es => collectValFnRefs vtableMap e ++ collectValFnRefsList vtableMap es
+
+  private def collectPlaceFnRefs (vtableMap : VTableName → Option VTable) : PlaceExpr → List FnName
+    | .Local _ => []
+    | .Deref e _ => collectValFnRefs vtableMap e
+    | .Field p _ | .Downcast p _ => collectPlaceFnRefs vtableMap p
+    | .Index p i => collectPlaceFnRefs vtableMap p ++ collectValFnRefs vtableMap i
+end
+
+private def collectFnDirectCallees (vtableMap : VTableName → Option VTable) (fn : Function) : List FnName := Id.run do
+  let mut acc : List FnName := []
+  for (_, blk) in fn.blocks.entries do
+    for s in blk.statements do
+      match s with
+      | .Assign d src => acc := collectPlaceFnRefs vtableMap d ++ collectValFnRefs vtableMap src ++ acc
+      | .PlaceMention p | .SetDiscriminant p _ | .Validate p _ | .Deinit p =>
+        acc := collectPlaceFnRefs vtableMap p ++ acc
+      | .StorageLive _ | .StorageDead _ => pure ()
+    match blk.terminator with
+    | .Switch v _ _ | .StartUnwind v _ => acc := collectValFnRefs vtableMap v ++ acc
+    | .Intrinsic _ args ret _ =>
+      acc := collectValFnRefsList vtableMap args ++ collectPlaceFnRefs vtableMap ret ++ acc
+    | .Call callee _ args ret _ _ =>
+      acc := collectValFnRefs vtableMap callee ++ collectPlaceFnRefs vtableMap ret ++ acc
+      for a in args do
+        match a with
+        | .ByValue v => acc := collectValFnRefs vtableMap v ++ acc
+        | .InPlace p => acc := collectPlaceFnRefs vtableMap p ++ acc
+    | _ => pure ()
+  return acc
+
 /-- Exhaustive, incremental, TCB-verified monomorphization audit over all monomorphic local
     functions in `bundle`. Each root is monomorphized transactionally and checked with TCB
     `Function.checkWf` (plus newly materialized globals and vtables) before committing to the
     accumulated `Program`, followed by a final TCB `Program.checkWf` on the full program. -/
 def auditMonoRoots (T : Type) [Target T] (bundle : PolyBundle)
     (localFunIds : Std.HashSet Nat)
-    (perRootFuel : Nat := 4000) (maxRoots : Nat := 5000)
+    (perRootFuel : Nat := 4000) (maxRoots? : Option Nat := none)
     (completeOracle? : PolyBundle → Nat → Option PolyBundle := fun _ _ => none)
     (completeAtKey? : PolyBundle → MonoKey → PolyBundle := fun b _ => b) :
     MonoRootAuditReport :=
@@ -584,8 +717,12 @@ def auditMonoRoots (T : Type) [Target T] (bundle : PolyBundle)
     let allCandidates := bundle.functions.filter fun pf =>
       localFunIds.contains pf.id && pf.numTypeVars == 0 &&
       pf.numConstVars == 0 && pf.numTraitClauses == 0
-    let roots := if allCandidates.size > maxRoots then allCandidates.extract 0 maxRoots else allCandidates
+    let rootsCandidates := allCandidates.size
+    let roots := match maxRoots? with
+      | some cap => if allCandidates.size > cap then allCandidates.extract 0 cap else allCandidates
+      | none => allCandidates
     let rootsTotal := roots.size
+    let rootsTruncated := rootsTotal < rootsCandidates
 
     let dummyStartName : FnName := ⟨mkName 0⟩
     let dummyStartFn := makeDummyStartFunction
@@ -613,6 +750,53 @@ def auditMonoRoots (T : Type) [Target T] (bundle : PolyBundle)
     let mut goodNextVTableId : Nat := 0
     let mut goodNextPromotedGlobalId : Nat := 1 + bundle.globals.foldl (fun m g => max m g.id) 0
     let mut failedKeys : Std.HashMap Nat (List (MonoKey × String)) := {}
+    let mut goodCheckedRustcCompat : Bool := false
+    let mut goodFnCallees : Std.HashMap FnName (List FnName) := {}
+    let mut goodCompatTaintedFns : Std.HashSet FnName := {}
+    let mut goodNonCompatFns : Std.HashSet FnName := {}
+    let mut compatBundle : PolyBundle := bundle
+    let mut curOracleVerified : Bool := (verifyFixedOracle T curBundle).isOk
+    let mut curCompatClean : Bool := (checkRustcLayoutsCompat? T curBundle "auditMonoRoots").isOk
+    let mut compatGlobals : SpecMap GlobalName Global := SpecMap.empty
+    let mut compatGlobalIds : Std.HashSet Nat := {}
+    let mut compatAssigned : List (MonoKey × FnName) := []
+    let mut compatAssignedByFun : Std.HashMap Nat (List (MonoKey × FnName)) := {}
+    let mut compatVtableAssigned : List (VTableMonoKey × VTableName) := []
+    let mut compatSynthVTables : List ((Nat × MonoEnv) × VTableName) := []
+    let mut compatBuiltinSizedVTables : List ((Nat × PointeeInfo × Option ResolvedTraitRef) × VTableName) := []
+    let mut compatDropShims : List ((Nat × Ty × ResolvedTraitRef) × FnName) := []
+    let mut compatVtableMethodShims : List ((Nat × FnName × Ty × CallingConvention × Bool) × FnName) := []
+    let mut compatSuperGetters : List ((VTableName × Nat) × FnName) := []
+    let mut compatDynTrampolines : List ((Nat × Nat × Nat × List (Nat × Nat) × List Ty × Ty) × FnName) := []
+    let mut compatBuiltinCopyClones : List ((Bool × ResolvedTy) × FnName) := []
+    let mut compatStaticGlobalGetters : List ((Nat × Ty) × FnName) := []
+    let mut compatStaticInitData : List (Nat × GlobalName × GlobalName) := []
+    let mut compatStaticInitAddrs : List ((Nat × Bool) × FnName) := []
+    let mut compatConstInitCaches : List ((Nat × MonoEnv) × GlobalName × GlobalName) := []
+    let emptyGlobalEnvInit : MonoEnv := { tyArgs := [], constArgs := [], traitArgs := [] }
+    let rawMemGlobalIds : Std.HashSet Nat :=
+      bundle.globals.foldl (fun s g =>
+        if g.isTypeErasedRawMem ||
+            polyTyUsesRawMemTraitConst T bundle emptyGlobalEnvInit g.ty 32 then
+          s.insert g.id
+        else s) {}
+    let compatTaintedGlobalIds : Std.HashSet Nat := Id.run do
+      let mut revRelocs : Std.HashMap Nat (List Nat) := {}
+      for g in bundle.globals do
+        for r in g.relocations do
+          revRelocs := revRelocs.insert r.globalId (g.id :: revRelocs.getD r.globalId [])
+      let mut tainted : Std.HashSet Nat := rawMemGlobalIds
+      let mut q : List Nat := rawMemGlobalIds.toList
+      for _ in [0:bundle.globals.size + 1] do
+        match q with
+        | [] => break
+        | gid :: rest =>
+          q := rest
+          for parent in revRelocs.getD gid [] do
+            if !tainted.contains parent then
+              tainted := tainted.insert parent
+              q := parent :: q
+      return tainted
 
     let mut rootsMonomorphized : Nat := 0
     let mut rootsWfOk : Nat := 0
@@ -636,37 +820,55 @@ def auditMonoRoots (T : Type) [Target T] (bundle : PolyBundle)
         rootsWfOk := rootsWfOk + 1
         continue
 
+      let mut rootBundle := curBundle
+      let mut rootOracleChanged := false
+      let mut resetToBase := false
       let mut completedThisRoot := false
       let mut triedAtKeys : List MonoKey := []
       let maxOracleRetries : Nat := 64
       for attempt in [0:maxOracleRetries] do
         let rootFnName : FnName := ⟨mkName goodNextFnId⟩
+        let baseAssigned := if resetToBase then compatAssigned else goodAssigned
+        let baseAssignedByFun := if resetToBase then compatAssignedByFun else goodAssignedByFun
+        let baseVtableAssigned := if resetToBase then compatVtableAssigned else goodVtableAssigned
+        let baseSynthVTables := if resetToBase then compatSynthVTables else goodSynthVTables
+        let baseBuiltinSizedVTables := if resetToBase then compatBuiltinSizedVTables else goodBuiltinSizedVTables
+        let baseDropShims := if resetToBase then compatDropShims else goodDropShims
+        let baseVtableMethodShims := if resetToBase then compatVtableMethodShims else goodVtableMethodShims
+        let baseSuperGetters := if resetToBase then compatSuperGetters else goodSuperGetters
+        let baseDynTrampolines := if resetToBase then compatDynTrampolines else goodDynTrampolines
+        let baseBuiltinCopyClones := if resetToBase then compatBuiltinCopyClones else goodBuiltinCopyClones
+        let baseStaticGlobalGetters := if resetToBase then compatStaticGlobalGetters else goodStaticGlobalGetters
+        let baseStaticInitData := if resetToBase then compatStaticInitData else goodStaticInitData
+        let baseStaticInitAddrs := if resetToBase then compatStaticInitAddrs else goodStaticInitAddrs
+        let baseConstInitCaches := if resetToBase then compatConstInitCaches else goodConstInitCaches
         let mut st : MonoState := {
           worklist := [(rootKey, rootFnName)]
-          assigned := (rootKey, rootFnName) :: goodAssigned
-          assignedByFun := goodAssignedByFun.insert pf.id ((rootKey, rootFnName) :: goodAssignedByFun.getD pf.id [])
+          assigned := (rootKey, rootFnName) :: baseAssigned
+          assignedByFun := baseAssignedByFun.insert pf.id ((rootKey, rootFnName) :: baseAssignedByFun.getD pf.id [])
           functions := SpecMap.empty
           nextFnId := goodNextFnId + 1
           usedGlobals := []
-          vtableAssigned := goodVtableAssigned
-          synthVTables := goodSynthVTables
-          builtinSizedVTables := goodBuiltinSizedVTables
-          dropShims := goodDropShims
-          vtableMethodShims := goodVtableMethodShims
-          superGetters := goodSuperGetters
+          vtableAssigned := baseVtableAssigned
+          synthVTables := baseSynthVTables
+          builtinSizedVTables := baseBuiltinSizedVTables
+          dropShims := baseDropShims
+          vtableMethodShims := baseVtableMethodShims
+          superGetters := baseSuperGetters
           vtables := goodVtables
           nextVTableId := goodNextVTableId
-          dynTrampolines := goodDynTrampolines
-          builtinCopyClones := goodBuiltinCopyClones
-          staticGlobalGetters := goodStaticGlobalGetters
+          dynTrampolines := baseDynTrampolines
+          builtinCopyClones := baseBuiltinCopyClones
+          staticGlobalGetters := baseStaticGlobalGetters
           staticInitLockGlobal? := goodStaticInitLockGlobal?
-          staticInitData := goodStaticInitData
-          staticInitAddrs := goodStaticInitAddrs
-          constInitCaches := goodConstInitCaches
+          staticInitData := baseStaticInitData
+          staticInitAddrs := baseStaticInitAddrs
+          constInitCaches := baseConstInitCaches
           nextPromotedGlobalId := goodNextPromotedGlobalId
           warnings := []
         }
         let mut deltaFns : List (FnName × Function) := []
+        let mut directCompatFns : List FnName := []
         let mut monoErr? : Option String := none
         let mut lastFailedKey? : Option MonoKey := none
 
@@ -675,7 +877,7 @@ def auditMonoRoots (T : Type) [Target T] (bundle : PolyBundle)
           | [] => break
           | (key, fname) :: rest =>
             st := { st with worklist := rest }
-            if (goodAssignedByFun.getD key.funId []).any (fun p => p.1 == key) then
+            if (baseAssignedByFun.getD key.funId []).any (fun p => p.1 == key) then
               continue
             if let some (_, cachedErr) := (failedKeys.getD key.funId []).find? (fun p => p.1 == key) then
               monoErr? := some cachedErr
@@ -687,14 +889,29 @@ def auditMonoRoots (T : Type) [Target T] (bundle : PolyBundle)
                 failedKeys := failedKeys.insert key.funId ((key, err) :: failedKeys.getD key.funId [])
                 monoErr? := some err
                 break
-            match instantiatePolyFunction? T curBundle pfun key st with
+            let prevUsed := st.usedGlobals
+            let prevCompat := st.checkedRustcCompat
+            match instantiatePolyFunction? T rootBundle pfun key { st with checkedRustcCompat := false, usedGlobals := [] } with
             | .ok (fn, st') =>
-              st := st'
+              let fnTouchedCompat := st'.checkedRustcCompat || st'.usedGlobals.any (compatTaintedGlobalIds.contains ·)
+              if fnTouchedCompat then
+                directCompatFns := fname :: directCompatFns
+              st := { st' with
+                checkedRustcCompat := prevCompat || st'.checkedRustcCompat
+                usedGlobals := st'.usedGlobals.foldl (fun acc g => if acc.contains g then acc else g :: acc) prevUsed }
               deltaFns := (fname, fn) :: deltaFns
             | .error err =>
-              if !err.startsWith "LayoutOracle missing" then
+              let retriable :=
+                err.startsWith "LayoutOracle missing" ||
+                ((err.splitOn "pointee-only").length > 1 &&
+                 (err.splitOn "pointee-only rustc layout").length == 1)
+              let isCompatErr :=
+                (err.splitOn "without rustc layout").length > 1 ||
+                (err.splitOn "pointee-only rustc layout").length > 1 ||
+                (err.splitOn "incompatible with changed").length > 1
+              if !retriable && !isCompatErr then
                 failedKeys := failedKeys.insert key.funId ((key, err) :: failedKeys.getD key.funId [])
-              else
+              else if retriable then
                 lastFailedKey? := some key
               monoErr? := some err
               break
@@ -704,13 +921,18 @@ def auditMonoRoots (T : Type) [Target T] (bundle : PolyBundle)
 
         let mut deltaGlobals : List (GlobalName × Global) := []
         let mut deltaGlobalIds : List Nat := []
+        let mut rootTouchesCompat : Bool := st.checkedRustcCompat
+        let mut deltaFnCallees : List (FnName × List FnName) := []
         if monoErr?.isNone then
-          let mut gQueue : List Nat := st.usedGlobals.filter (fun gid => !goodGlobalIds.contains gid)
+          let baseGlobalIds := if resetToBase then compatGlobalIds else goodGlobalIds
+          let mut gQueue : List Nat := []
           let mut seenNew : Std.HashSet Nat := {}
-          for gid in gQueue do
-            seenNew := seenNew.insert gid
+          for gid in st.usedGlobals do
+            if !baseGlobalIds.contains gid && !seenNew.contains gid then
+              seenNew := seenNew.insert gid
+              gQueue := gid :: gQueue
           let mut newGlobalsToCheck : List PolyGlobalDecl := []
-          for _ in [0:curBundle.globals.size + 1] do
+          for _ in [0:rootBundle.globals.size + 1] do
             match gQueue with
             | [] => break
             | gid :: rest =>
@@ -720,12 +942,22 @@ def auditMonoRoots (T : Type) [Target T] (bundle : PolyBundle)
                   break
               newGlobalsToCheck := g :: newGlobalsToCheck
               for r in g.relocations do
-                if !goodGlobalIds.contains r.globalId && !seenNew.contains r.globalId then
+                if !baseGlobalIds.contains r.globalId && !seenNew.contains r.globalId then
                   seenNew := seenNew.insert r.globalId
                   gQueue := r.globalId :: gQueue
+          if monoErr?.isNone && !gQueue.isEmpty then
+            monoErr? := some "auditMonoRoots: global relocation BFS exceeded bound"
           if monoErr?.isNone then
+            let emptyGlobalEnv : MonoEnv := { tyArgs := [], constArgs := [], traitArgs := [] }
             for g in newGlobalsToCheck do
-              match materializeGlobal? T curBundle g true with
+              if st.staticInitData.any (·.1 == g.id) ||
+                  st.promotedGlobals.any (fun p => p.1 == ⟨mkName g.id⟩) then
+                deltaGlobalIds := g.id :: deltaGlobalIds
+                continue
+              if g.isTypeErasedRawMem ||
+                  (!st.checkedRustcCompat && polyTyUsesRawMemTraitConst T rootBundle emptyGlobalEnv g.ty 32) then
+                st := { st with checkedRustcCompat := true }
+              match materializeGlobal? T rootBundle g true st.staticInitData with
               | .ok (some mg) =>
                 deltaGlobals := (⟨mkName g.id⟩, mg) :: deltaGlobals
                 deltaGlobalIds := g.id :: deltaGlobalIds
@@ -737,22 +969,101 @@ def auditMonoRoots (T : Type) [Target T] (bundle : PolyBundle)
                 break
           if monoErr?.isNone then
             deltaGlobals := st.promotedGlobals ++ deltaGlobals
+            rootTouchesCompat := st.checkedRustcCompat || st.usedGlobals.any (compatTaintedGlobalIds.contains ·)
+            let allDeltaFnsForRefs := st.functions.entries ++ deltaFns
+            let vtableMap (vtName : VTableName) : Option VTable :=
+              st.vtables.get vtName <|> goodVtables.get vtName
+            let mut deltaCalleeMap : Std.HashMap FnName (List FnName) := {}
+            for (fnName, fn) in allDeltaFnsForRefs do
+              let cs := collectFnDirectCallees vtableMap fn
+              deltaFnCallees := (fnName, cs) :: deltaFnCallees
+              deltaCalleeMap := deltaCalleeMap.insert fnName cs
+            let mut reachesNonCompatCachedFn := false
+            if (!rootTouchesCompat && !goodCompatTaintedFns.isEmpty) ||
+                (!resetToBase && !goodNonCompatFns.isEmpty) then
+              let mut fQueue : List FnName := [rootFnName]
+              let mut fSeen : Std.HashSet FnName := ({} : Std.HashSet FnName).insert rootFnName
+              let maxBfs := allDeltaFnsForRefs.length + goodFnCallees.size + 1
+              for _ in [0:maxBfs] do
+                match fQueue with
+                | [] => break
+                | f :: rest =>
+                  fQueue := rest
+                  if goodCompatTaintedFns.contains f then
+                    rootTouchesCompat := true
+                  if !resetToBase && goodNonCompatFns.contains f then
+                    reachesNonCompatCachedFn := true
+                  let cs := match deltaCalleeMap.get? f with
+                    | some l => l
+                    | none => goodFnCallees.getD f []
+                  for c in cs do
+                    if !fSeen.contains c then
+                      fSeen := fSeen.insert c
+                      fQueue := c :: fQueue
+            let mut reachesNonCompatCachedGlobal := false
+            if monoErr?.isNone && rootTouchesCompat && !resetToBase then
+              let mut gCheckQ : List Nat := []
+              let mut gCheckSeen : Std.HashSet Nat := {}
+              for gid in st.usedGlobals do
+                if !gCheckSeen.contains gid then
+                  gCheckSeen := gCheckSeen.insert gid
+                  gCheckQ := gid :: gCheckQ
+              for _ in [0:rootBundle.globals.size + 1] do
+                match gCheckQ with
+                | [] => break
+                | gid :: rest =>
+                  gCheckQ := rest
+                  if goodGlobalIds.contains gid && !compatGlobalIds.contains gid then
+                    reachesNonCompatCachedGlobal := true
+                    break
+                  if let some g := globalMap.get? gid then
+                    for r in g.relocations do
+                      if !gCheckSeen.contains r.globalId then
+                        gCheckSeen := gCheckSeen.insert r.globalId
+                        gCheckQ := r.globalId :: gCheckQ
+            if monoErr?.isNone && rootTouchesCompat && !resetToBase &&
+                (reachesNonCompatCachedFn || reachesNonCompatCachedGlobal) then
+              monoErr? := some "auditMonoRoots: compat root reaches non-compat cached function without rustc layout"
+          if monoErr?.isNone && rootTouchesCompat then
+            match checkRustcLayoutsCompat? T rootBundle s!"auditMonoRoots ({pf.name})" with
+            | .error err => monoErr? := some err
+            | .ok () => pure ()
 
         if let some err := monoErr? then
-          if attempt + 1 < maxOracleRetries && err.startsWith "LayoutOracle missing" then
+          let isCompatErr :=
+            (err.splitOn "without rustc layout").length > 1 ||
+            (err.splitOn "pointee-only rustc layout").length > 1 ||
+            (err.splitOn "incompatible with changed").length > 1
+          let reachesNonCompatErr :=
+            err == "auditMonoRoots: compat root reaches non-compat cached function without rustc layout"
+          if attempt + 1 < maxOracleRetries && isCompatErr && !resetToBase &&
+              (reachesNonCompatErr || !oracleEntriesEq rootBundle.oracle.entries compatBundle.oracle.entries) then
+            resetToBase := true
+            rootBundle := { compatBundle with polyTypes := curBundle.polyTypes, traitRefs := curBundle.traitRefs }
+            rootOracleChanged := true
+            triedAtKeys := []
+            completedThisRoot := false
+            continue
+          let retriable :=
+            err.startsWith "LayoutOracle missing" ||
+            ((err.splitOn "pointee-only").length > 1 &&
+             (err.splitOn "pointee-only rustc layout").length == 1)
+          if attempt + 1 < maxOracleRetries && retriable then
             let mut retried := false
             if let some fk := lastFailedKey? then
               if !triedAtKeys.any (· == fk) then
                 triedAtKeys := fk :: triedAtKeys
-                let b1 := completeAtKey? curBundle fk
-                if b1.oracle.entries.length > curBundle.oracle.entries.length then
-                  curBundle := b1
+                let b1 := completeAtKey? rootBundle fk
+                if !oracleEntriesEq b1.oracle.entries rootBundle.oracle.entries then
+                  rootBundle := { b1 with hasPointeeOnly := b1.oracle.entries.any (·.pointeeOnly) }
+                  rootOracleChanged := true
                   retried := true
             if retried then
               continue
             if !completedThisRoot then
-              if let some b' := completeOracle? curBundle pf.id then
-                curBundle := b'
+              if let some b' := completeOracle? rootBundle pf.id then
+                rootBundle := { b' with hasPointeeOnly := b'.oracle.entries.any (·.pointeeOnly) }
+                rootOracleChanged := true
                 completedThisRoot := true
                 continue
           if isOutOfScopeError err then
@@ -766,6 +1077,52 @@ def auditMonoRoots (T : Type) [Target T] (bundle : PolyBundle)
             monoErrors := monoErrors.push { itemName := pf.name, message := err }
           break
         else
+          let nextCandBundle :=
+            if rootOracleChanged then
+              { rootBundle with hasPointeeOnly := rootBundle.oracle.entries.any (·.pointeeOnly) }
+            else rootBundle
+          let candVerified :=
+            if !rootOracleChanged then curOracleVerified
+            else (verifyFixedOracle T nextCandBundle).isOk
+          if !candVerified && attempt + 1 < maxOracleRetries && !completedThisRoot then
+            if let some b' := completeOracle? (if resetToBase then { compatBundle with polyTypes := curBundle.polyTypes, traitRefs := curBundle.traitRefs } else curBundle) pf.id then
+              let bNorm := { b' with hasPointeeOnly := b'.oracle.entries.any (·.pointeeOnly) }
+              if (verifyFixedOracle T bNorm).isOk then
+                rootBundle := bNorm
+                rootOracleChanged := true
+                completedThisRoot := true
+                continue
+          let committedBundle? : Option PolyBundle :=
+            if candVerified then some nextCandBundle else none
+          let nextCurBundle? : Option PolyBundle :=
+            match committedBundle? with
+            | none => none
+            | some cb =>
+              if !resetToBase then some cb
+              else if oracleEntriesEq cb.oracle.entries compatBundle.oracle.entries then
+                some { curBundle with polyTypes := cb.polyTypes, traitRefs := cb.traitRefs }
+              else
+                let mergedEntries := cb.oracle.entries.foldl (fun acc e =>
+                  if acc.any (fun x => x.matchesKey e.declId e.typeArgKeys e.constArgs e.traitArgKeys &&
+                      x.monoTy == e.monoTy && x.pointeeInfo == e.pointeeInfo &&
+                      x.pointeeOnly == e.pointeeOnly) then acc
+                  else acc ++ [e]) curBundle.oracle.entries
+                let mergedCand :=
+                  { curBundle with
+                    polyTypes := cb.polyTypes
+                    traitRefs := cb.traitRefs
+                    oracle := { entries := mergedEntries }
+                    hasPointeeOnly := mergedEntries.any (·.pointeeOnly) }
+                if (verifyFixedOracle T mergedCand).isOk then some mergedCand else none
+          match committedBundle?, nextCurBundle? with
+          | none, _ | _, none =>
+            rootsMonoErr := rootsMonoErr + 1
+            monoErrors := monoErrors.push {
+              itemName := pf.name
+              message := s!"auditMonoRoots: oracle verification failed after completing root `{pf.name}`"
+            }
+            break
+          | some cb, some nextCur =>
           rootsMonomorphized := rootsMonomorphized + 1
           let allDeltaFns := st.functions.entries ++ deltaFns
           let candFunctions := allDeltaFns.foldl (fun m (k, v) => (m.insert k v).2) goodFunctions
@@ -779,30 +1136,126 @@ def auditMonoRoots (T : Type) [Target T] (bundle : PolyBundle)
           }
           match checkDeltaWf? T candProg allDeltaFns deltaGlobals goodNextVTableId st.nextVTableId with
           | .ok () =>
-            let deltaAssigned := (st.assigned.take (st.assigned.length - goodAssigned.length)).reverse
+            let deltaAssignedFwd := st.assigned.take (st.assigned.length - baseAssigned.length)
+            let deltaAssigned := deltaAssignedFwd.reverse
+            let deltaVtableAssigned := st.vtableAssigned.take (st.vtableAssigned.length - baseVtableAssigned.length)
+            let deltaSynthVTables := st.synthVTables.take (st.synthVTables.length - baseSynthVTables.length)
+            let deltaBuiltinSizedVTables := st.builtinSizedVTables.take (st.builtinSizedVTables.length - baseBuiltinSizedVTables.length)
+            let deltaDropShims := st.dropShims.take (st.dropShims.length - baseDropShims.length)
+            let deltaVtableMethodShims := st.vtableMethodShims.take (st.vtableMethodShims.length - baseVtableMethodShims.length)
+            let deltaSuperGetters := st.superGetters.take (st.superGetters.length - baseSuperGetters.length)
+            let deltaDynTrampolines := st.dynTrampolines.take (st.dynTrampolines.length - baseDynTrampolines.length)
+            let deltaBuiltinCopyClones := st.builtinCopyClones.take (st.builtinCopyClones.length - baseBuiltinCopyClones.length)
+            let deltaStaticGlobalGetters := st.staticGlobalGetters.take (st.staticGlobalGetters.length - baseStaticGlobalGetters.length)
+            let deltaStaticInitData := st.staticInitData.take (st.staticInitData.length - baseStaticInitData.length)
+            let deltaStaticInitAddrs := st.staticInitAddrs.take (st.staticInitAddrs.length - baseStaticInitAddrs.length)
+            let deltaConstInitCaches := st.constInitCaches.take (st.constInitCaches.length - baseConstInitCaches.length)
             goodFunctions := candFunctions
             goodGlobals := candGlobals
             for gid in deltaGlobalIds do
               goodGlobalIds := goodGlobalIds.insert gid
+            for (fnName, cs) in deltaFnCallees do
+              goodFnCallees := goodFnCallees.insert fnName cs
             goodVtables := st.vtables
-            goodAssigned := st.assigned
-            goodAssignedByFun := st.assignedByFun
-            goodVtableAssigned := st.vtableAssigned
-            goodSynthVTables := st.synthVTables
-            goodBuiltinSizedVTables := st.builtinSizedVTables
-            goodDropShims := st.dropShims
-            goodVtableMethodShims := st.vtableMethodShims
-            goodSuperGetters := st.superGetters
-            goodDynTrampolines := st.dynTrampolines
-            goodBuiltinCopyClones := st.builtinCopyClones
-            goodStaticGlobalGetters := st.staticGlobalGetters
+            if !resetToBase then
+              goodAssigned := st.assigned
+              goodAssignedByFun := st.assignedByFun
+              goodVtableAssigned := st.vtableAssigned
+              goodSynthVTables := st.synthVTables
+              goodBuiltinSizedVTables := st.builtinSizedVTables
+              goodDropShims := st.dropShims
+              goodVtableMethodShims := st.vtableMethodShims
+              goodSuperGetters := st.superGetters
+              goodDynTrampolines := st.dynTrampolines
+              goodBuiltinCopyClones := st.builtinCopyClones
+              goodStaticGlobalGetters := st.staticGlobalGetters
+              goodStaticInitData := st.staticInitData
+              goodStaticInitAddrs := st.staticInitAddrs
+              goodConstInitCaches := st.constInitCaches
+            else
+              goodAssigned := deltaAssignedFwd ++ goodAssigned
+              for (k, fn) in deltaAssignedFwd do
+                goodAssignedByFun := goodAssignedByFun.insert k.funId ((k, fn) :: goodAssignedByFun.getD k.funId [])
+              goodVtableAssigned := deltaVtableAssigned ++ goodVtableAssigned
+              goodSynthVTables := deltaSynthVTables ++ goodSynthVTables
+              goodBuiltinSizedVTables := deltaBuiltinSizedVTables ++ goodBuiltinSizedVTables
+              goodDropShims := deltaDropShims ++ goodDropShims
+              goodVtableMethodShims := deltaVtableMethodShims ++ goodVtableMethodShims
+              goodSuperGetters := deltaSuperGetters ++ goodSuperGetters
+              goodDynTrampolines := deltaDynTrampolines ++ goodDynTrampolines
+              goodBuiltinCopyClones := deltaBuiltinCopyClones ++ goodBuiltinCopyClones
+              goodStaticGlobalGetters := deltaStaticGlobalGetters ++ goodStaticGlobalGetters
+              goodStaticInitData := deltaStaticInitData ++ goodStaticInitData
+              goodStaticInitAddrs := deltaStaticInitAddrs ++ goodStaticInitAddrs
+              goodConstInitCaches := deltaConstInitCaches ++ goodConstInitCaches
             goodStaticInitLockGlobal? := st.staticInitLockGlobal?
-            goodStaticInitData := st.staticInitData
-            goodStaticInitAddrs := st.staticInitAddrs
-            goodConstInitCaches := st.constInitCaches
             goodNextFnId := st.nextFnId
             goodNextVTableId := st.nextVTableId
             goodNextPromotedGlobalId := st.nextPromotedGlobalId
+            if rootTouchesCompat then
+              goodCheckedRustcCompat := true
+              goodCompatTaintedFns := goodCompatTaintedFns.insert rootFnName
+              for df in directCompatFns do
+                goodCompatTaintedFns := goodCompatTaintedFns.insert df
+            for ((gid, _), getterFn) in st.staticGlobalGetters do
+              if compatTaintedGlobalIds.contains gid then
+                goodCompatTaintedFns := goodCompatTaintedFns.insert getterFn
+            for ((gid, _), addrFn) in st.staticInitAddrs do
+              if compatTaintedGlobalIds.contains gid then
+                goodCompatTaintedFns := goodCompatTaintedFns.insert addrFn
+            curBundle := nextCur
+            curOracleVerified := true
+            let rootCompatOk : Bool :=
+              if !rootOracleChanged then curCompatClean
+              else (checkRustcLayoutsCompat? T rootBundle "auditMonoRoots").isOk
+            if rootOracleChanged then
+              curCompatClean := (checkRustcLayoutsCompat? T nextCur "auditMonoRoots").isOk
+            let rootIsCompatClean : Bool :=
+              if rootTouchesCompat then true
+              else rootCompatOk
+            if rootIsCompatClean then
+              compatGlobals := deltaGlobals.foldl (fun m (k, v) => (m.insert k v).2) compatGlobals
+              for gid in deltaGlobalIds do
+                compatGlobalIds := compatGlobalIds.insert gid
+              for gid in st.usedGlobals do
+                compatGlobalIds := compatGlobalIds.insert gid
+              if resetToBase then
+                compatAssigned := st.assigned
+                compatAssignedByFun := st.assignedByFun
+                compatVtableAssigned := st.vtableAssigned
+                compatSynthVTables := st.synthVTables
+                compatBuiltinSizedVTables := st.builtinSizedVTables
+                compatDropShims := st.dropShims
+                compatVtableMethodShims := st.vtableMethodShims
+                compatSuperGetters := st.superGetters
+                compatDynTrampolines := st.dynTrampolines
+                compatBuiltinCopyClones := st.builtinCopyClones
+                compatStaticGlobalGetters := st.staticGlobalGetters
+                compatStaticInitData := st.staticInitData
+                compatStaticInitAddrs := st.staticInitAddrs
+                compatConstInitCaches := st.constInitCaches
+              else
+                compatAssigned := deltaAssignedFwd ++ compatAssigned
+                for (k, fn) in deltaAssignedFwd do
+                  compatAssignedByFun := compatAssignedByFun.insert k.funId ((k, fn) :: compatAssignedByFun.getD k.funId [])
+                compatVtableAssigned := deltaVtableAssigned ++ compatVtableAssigned
+                compatSynthVTables := deltaSynthVTables ++ compatSynthVTables
+                compatBuiltinSizedVTables := deltaBuiltinSizedVTables ++ compatBuiltinSizedVTables
+                compatDropShims := deltaDropShims ++ compatDropShims
+                compatVtableMethodShims := deltaVtableMethodShims ++ compatVtableMethodShims
+                compatSuperGetters := deltaSuperGetters ++ compatSuperGetters
+                compatDynTrampolines := deltaDynTrampolines ++ compatDynTrampolines
+                compatBuiltinCopyClones := deltaBuiltinCopyClones ++ compatBuiltinCopyClones
+                compatStaticGlobalGetters := deltaStaticGlobalGetters ++ compatStaticGlobalGetters
+                compatStaticInitData := deltaStaticInitData ++ compatStaticInitData
+                compatStaticInitAddrs := deltaStaticInitAddrs ++ compatStaticInitAddrs
+                compatConstInitCaches := deltaConstInitCaches ++ compatConstInitCaches
+              if rootCompatOk then
+                compatBundle := cb
+            else
+              goodNonCompatFns := goodNonCompatFns.insert rootFnName
+              for (fnName, _) in allDeltaFns do
+                goodNonCompatFns := goodNonCompatFns.insert fnName
             for w in st.warnings.reverse do
               warnings := warnings.push { itemName := pf.name, message := w }
             let mut rootSynthWarns : List String := st.warnings
@@ -825,12 +1278,28 @@ def auditMonoRoots (T : Type) [Target T] (bundle : PolyBundle)
       traits := traitsMap
       vtables := goodVtables
     }
+    let finalBundle := { curBundle with hasPointeeOnly := curBundle.oracle.entries.any (·.pointeeOnly) }
+    let finalCompatBundle := { compatBundle with hasPointeeOnly := compatBundle.oracle.entries.any (·.pointeeOnly) }
     let (finalProgramWfOk, finalProgramWfError) :=
       match Program.checkWf T finalProg with
-      | .ok () => (true, none)
       | .error err => (false, some err)
+      | .ok () =>
+        match verifyFixedOracle T finalBundle with
+        | .error err => (false, some s!"auditMonoRoots oracle verification failed: {err}")
+        | .ok () =>
+          match checkBundleOracle T finalProg finalBundle with
+          | .error err => (false, some s!"auditMonoRoots checkBundleOracle failed: {err}")
+          | .ok () =>
+            if goodCheckedRustcCompat then
+              match checkRustcLayoutsCompat? T finalCompatBundle "auditMonoRoots" with
+              | .error err => (false, some s!"auditMonoRoots rustc layout compat check failed: {err}")
+              | .ok () => (true, none)
+            else
+              (true, none)
     return {
+      rootsCandidates
       rootsTotal
+      rootsTruncated
       rootsMonomorphized
       rootsWfOk
       rootsOutOfScope
@@ -861,6 +1330,9 @@ open MiniRust.Poly (PolyTyId TraitRefId PolyTyDef PolyAdtKind PolyAdtDecl PolyTr
 
 structure CrateAuditReport where
   crateName : String
+  charonVersion : String := ""
+  hasCharonErrors : Bool := false
+  hasDefaultSpecialization : Bool := false
   targetTriple : String
   hasStartFn : Bool
   totalTypeDecls : Nat
@@ -926,7 +1398,7 @@ private def computeUnsupportedTyFlags (polyTypes : Array PolyTyDef) : Array Bool
       let u := match d with
         | .Unsupported _ => true
         | .Array e c => getFlag flags e || constUnsup flags c
-        | .Slice e | .Ref _ e | .RawPtr e | .PtrMetadata e | .DynMetadata e | .Pattern e _ => getFlag flags e
+        | .Slice e | .Ref _ e | .RawPtr _ e | .PtrMetadata e | .DynMetadata e | .Pattern e _ => getFlag flags e
         | .Box e alloc? => getFlag flags e || (alloc?.map (getFlag flags) |>.getD false)
         | .Adt _ ts cs _ => ts.any (getFlag flags) || cs.any (constUnsup flags)
         | .TraitType _ _ ts cs _ => ts.any (getFlag flags) || cs.any (constUnsup flags)
@@ -934,57 +1406,48 @@ private def computeUnsupportedTyFlags (polyTypes : Array PolyTyDef) : Array Bool
       flags := flags.push u
     return flags
 
-private def sameOracleEntry (a b : MiniRust.Poly.OracleEntry) : Bool :=
-  a.matchesKey b.declId b.typeArgs b.constArgs b.typeArgPointees b.resolvedTraitArgs
-    b.typeArgPointeeOnly b.typeArgNicheTrees b.typeArgDynAssocs b.typeArgDynAssocArgKeys
-    b.typeArgDynAssocValKeys b.typeArgNominalKeys b.typeArgRawMarkers &&
-  a.monoTy == b.monoTy &&
-  a.pointeeInfo == b.pointeeInfo &&
-  a.pointeeOnly == b.pointeeOnly &&
-  (!a.pointeeOnly || a.pointeeFieldOffsets? == b.pointeeFieldOffsets?) &&
-  a.rawUnpin? == b.rawUnpin? &&
-  a.rawUnsafeUnpin? == b.rawUnsafeUnpin? &&
-  a.freezeExact? == b.freezeExact? &&
-  a.unpinExact? == b.unpinExact? &&
-  a.unsafeUnpinExact? == b.unsafeUnpinExact? &&
-  a.markerTraitsExact == b.markerTraitsExact &&
-  a.isCycleStub == b.isCycleStub &&
-  a.isCycleScratch == b.isCycleScratch
-
 @[nospecialize] private def completeAndVerifyAuditOracle (T : Type) [Target T]
     (krate : Crate) (bundle : PolyBundle) :
     PolyBundle × Nat × Nat × Nat × Nat × Nat × Array AuditEvent × Option String := Id.run do
-  let stubProg := MiniRust.Poly.traitsStubProgram bundle
-  let origEntries := bundle.oracle.entries
-  let mut curBundle := bundle
+  let sameEntryKey (a b : MiniRust.Poly.OracleEntry) : Bool :=
+    a.matchesKey b.declId b.typeArgKeys b.constArgs b.traitArgKeys
+  let mut curBundle := { bundle with hasPointeeOnly := bundle.oracle.entries.any (·.pointeeOnly) }
+  let stubProg := MiniRust.Poly.traitsStubProgram curBundle
+  let initEntries := curBundle.oracle.entries
   let mut synthesizedOracleEntries : Nat := 0
   let mut hasReprOk : Nat := 0
   let mut localHasReprOk : Nat := 0
   let mut hasReprFrontierOk : Nat := 0
   let mut localHasReprFrontierOk : Nat := 0
   let mut hasReprErrors : Array AuditEvent := #[]
-  let mut erroredOrig : List MiniRust.Poly.OracleEntry := []
-  for e in origEntries do
-    let isLoc := ((getTypeDecl? krate e.declId).map (·.itemMeta.isLocal)).getD false
-    match MiniRust.Poly.checkOracleEntryHasRepr T stubProg curBundle e with
-    | .ok () => pure ()
-    | .error msg =>
-      if msg.startsWith "LayoutOracle missing entry for Adt " then
-        match MiniRust.Poly.completeMissingDepsForEntry? T stubProg curBundle e with
-        | .ok (b', _) =>
-          match MiniRust.Poly.checkOracleEntryHasRepr T stubProg b' e with
-          | .ok () =>
+  let mut synthFailedEntries : List MiniRust.Poly.OracleEntry := []
+  for _pass in [0:2] do
+    let mut progressed := false
+    let snap := curBundle.oracle.entries
+    for e in snap do
+      if synthFailedEntries.any (sameEntryKey · e) then continue
+      let isLoc := ((getTypeDecl? krate e.declId).map (·.itemMeta.isLocal)).getD false
+      match MiniRust.Poly.checkOracleEntryHasRepr T stubProg curBundle e with
+      | .ok () => pure ()
+      | .error msg =>
+        let isMissingDep :=
+          msg.startsWith "LayoutOracle missing entry for Adt " ||
+          (msg.splitOn "missing expected").length > 1 ||
+          (msg.splitOn "missing matching witness").length > 1
+        if isMissingDep then
+          let prevEntries := curBundle.oracle.entries
+          match MiniRust.Poly.completeMissingDepsForEntry? T stubProg curBundle e with
+          | .ok (b', _) =>
             curBundle := b'
-          | .error msg2 =>
-            erroredOrig := e :: erroredOrig
-            hasReprErrors := hasReprErrors.push { isLocal := isLoc, itemName := e.name, message := msg2 }
-        | .error synthErr =>
-          erroredOrig := e :: erroredOrig
-          hasReprErrors := hasReprErrors.push { isLocal := isLoc, itemName := e.name, message := s!"{msg} (synthesis failed: {synthErr})" }
-      else
-        erroredOrig := e :: erroredOrig
-        hasReprErrors := hasReprErrors.push { isLocal := isLoc, itemName := e.name, message := msg }
-  curBundle := curBundle.withFreshClosures
+            if !MiniRust.Poly.oracleEntriesEq curBundle.oracle.entries prevEntries then
+              progressed := true
+          | .error synthErr =>
+            synthFailedEntries := e :: synthFailedEntries
+            hasReprErrors := hasReprErrors.push { isLocal := isLoc, itemName := e.name, message := s!"{msg} (synthesis failed: {synthErr})" }
+        else
+          pure ()
+    if !progressed then break
+  curBundle := { curBundle with hasPointeeOnly := curBundle.oracle.entries.any (·.pointeeOnly) }
   for se in curBundle.oracle.entries do
     let isLoc := ((getTypeDecl? krate se.declId).map (·.itemMeta.isLocal)).getD false
     if se.isCycleStub || se.isCycleScratch then
@@ -993,8 +1456,11 @@ private def sameOracleEntry (a b : MiniRust.Poly.OracleEntry) : Bool :=
         itemName := se.name
         message := "completeOracleEntries? internal error: leaked cycle stub/scratch oracle entry"
       }
-    else if !origEntries.any (sameOracleEntry · se) then
-      synthesizedOracleEntries := synthesizedOracleEntries + 1
+    else if synthFailedEntries.any (sameEntryKey · se) then
+      pure ()
+    else
+      if !(initEntries.any (sameEntryKey · se)) then
+        synthesizedOracleEntries := synthesizedOracleEntries + 1
       match MiniRust.Poly.checkOracleEntryHasRepr T stubProg curBundle se with
       | .ok () =>
         if se.pointeeOnly then
@@ -1005,13 +1471,6 @@ private def sameOracleEntry (a b : MiniRust.Poly.OracleEntry) : Bool :=
           if isLoc then localHasReprOk := localHasReprOk + 1
       | .error msg =>
         hasReprErrors := hasReprErrors.push { isLocal := isLoc, itemName := se.name, message := msg }
-    else if !erroredOrig.any (sameOracleEntry · se) then
-      if se.pointeeOnly then
-        hasReprFrontierOk := hasReprFrontierOk + 1
-        if isLoc then localHasReprFrontierOk := localHasReprFrontierOk + 1
-      else
-        hasReprOk := hasReprOk + 1
-        if isLoc then localHasReprOk := localHasReprOk + 1
   let oracleConflictError : Option String :=
     match MiniRust.Poly.checkNoConflictingOracleEntries curBundle.oracle.entries with
     | .ok () =>
@@ -1024,12 +1483,31 @@ private def sameOracleEntry (a b : MiniRust.Poly.OracleEntry) : Bool :=
   return (curBundle, synthesizedOracleEntries, hasReprOk, localHasReprOk,
     hasReprFrontierOk, localHasReprFrontierOk, hasReprErrors, oracleConflictError)
 
+def checkSingleTargetCrate? (krate : Crate) : Except String Unit := do
+  if krate.targets.length != 1 then
+    throw s!"out-of-scope: multi-target: LLBC crate `{krate.crateName}` has {krate.targets.length} target triples (expected 1; multi-target `--targets` .llbc files are not supported)"
+  let checkMeta (im : ItemMeta) : Except String Unit :=
+    if im.hasTargetPathElem then
+      throw s!"out-of-scope: multi-target: item `{im.name}` carries target-gated `PathElem::Target` segment"
+    else pure ()
+  for td? in krate.typeDecls do
+    if let some td := td? then checkMeta td.itemMeta
+  for fd? in krate.funDecls do
+    if let some fd := fd? then checkMeta fd.itemMeta
+  for gd? in krate.globalDecls do
+    if let some gd := gd? then checkMeta gd.itemMeta
+  for trd? in krate.traitDecls do
+    if let some trd := trd? then checkMeta trd.itemMeta
+  for tri? in krate.traitImpls do
+    if let some tri := tri? then checkMeta tri.itemMeta
+
 /-- Non-fail-fast corpus audit of a parsed Charon `LLBC.Crate`: lowers every ADT, trait impl,
     global, and function independently, builds the concrete oracle tracking skipped/frontier
     instantiations, and checks `HasRepr` on every emitted oracle entry. -/
 @[nospecialize] def auditLlbcCrateWithBundle (T : Type) [Target T] (krate : Crate)
     (targetTriple? : Option String := none) (runMonoAudit : Bool := true) :
     Except String (CrateAuditReport × PolyBundle × Std.HashSet Nat) := do
+  checkSingleTargetCrate? krate
   let ti ← selectTarget krate targetTriple?
   validateTargetInfo T krate ti
   let mut st : LowerState := { ti }
@@ -1058,9 +1536,23 @@ private def sameOracleEntry (a b : MiniRust.Poly.OracleEntry) : Bool :=
            (match td.kind with | .Opaque => true | _ => false) then
           (effectiveTypeDeclGenerics td emptyGen).types.head?
         else none
-      let kind : PolyAdtKind ← match monoWrapperInner? with
-        | some innerLlbcTy => pure (.Struct [← lowerPolyTy krate ti.ptrSize innerLlbcTy])
-        | none =>
+      let jhCarrier? : Option (Nat × Nat) := td.joinHandleCarrierLayout? krate ti
+      let kind : PolyAdtKind ← match monoWrapperInner?, jhCarrier? with
+        | some innerLlbcTy, _ => pure (.Struct [← lowerPolyTy krate ti.ptrSize innerLlbcTy])
+        | none, some (jhSz, _) =>
+          let usizeTy : Ty := .Scalar (.Integer (.Unsigned .Usize))
+          let u8Ty : Ty := .Scalar (.Integer (.Unsigned .U8))
+          let nonNullU8Ty : Ty := .Pattern (.RawPtr u8Ty .Mut) .NotNull
+          let padArrTy : Ty := .Array u8Ty {
+            kind := .Integer { ty := .Unsigned .Usize, value := Int.ofNat (jhSz - 2 * ti.ptrSize) }
+            ty := usizeTy
+          }
+          pure (.Struct [
+            ← lowerPolyTy krate ti.ptrSize nonNullU8Ty,
+            ← lowerPolyTy krate ti.ptrSize usizeTy,
+            ← lowerPolyTy krate ti.ptrSize padArrTy
+          ])
+        | none, none =>
           match td.kind with
           | .Struct fs => pure (.Struct (← fs.mapM fun f => lowerPolyTy krate ti.ptrSize f.ty))
           | .Union fs => pure (.Union (← fs.mapM fun f => lowerPolyTy krate ti.ptrSize f.ty))
@@ -1092,7 +1584,13 @@ private def sameOracleEntry (a b : MiniRust.Poly.OracleEntry) : Bool :=
           pure (some (.InheritFrom (← lowerPolyTy krate ti.ptrSize inner)))
       let repr : MiniRust.Poly.ReprOptions :=
         if monoWrapperInner?.isSome then { transparent := true }
-        else td.reprOptions ti.triple ti.ptrSize
+        else match jhCarrier? with
+        | some (_, jhAl) => if jhAl > ti.ptrSize then { alignModif := some (.Align jhAl) } else {}
+        | none => td.reprOptions ti.triple ti.ptrSize
+      let traitClauseSpecs ← td.traitClauses.mapM fun tc => do
+        let ts ← tc.generics.types.mapM (lowerPolyTy krate ti.ptrSize)
+        let cs ← tc.generics.constGenerics.mapM (lowerPolyConst krate ti.ptrSize)
+        return (tc.id, ts, cs)
       return {
         id := td.id
         name := td.itemMeta.name
@@ -1118,6 +1616,7 @@ private def sameOracleEntry (a b : MiniRust.Poly.OracleEntry) : Bool :=
         enumDiscrTy
         enumDiscrIsPtrSized
         kind
+        traitClauseSpecs
       }
     match runIsolated st act with
     | .ok (decl, st') =>
@@ -1166,6 +1665,17 @@ private def sameOracleEntry (a b : MiniRust.Poly.OracleEntry) : Bool :=
   let mut globalOk : Nat := 0
   let mut localGlobalOk : Nat := 0
   let mut globalErrors : Array AuditEvent := #[]
+  let mut krate := krate
+  match runIsolated st (synthesizeGlobalValueInits krate ti.ptrSize) with
+  | .ok (k', st') =>
+    krate := k'
+    st := st'
+  | .error err =>
+    globalErrors := globalErrors.push {
+      isLocal := false
+      itemName := "<synthesizeGlobalValueInits>"
+      message := err
+    }
   for gOpt in krate.globalDecls do
     let some g := gOpt | continue
     let isLoc := g.itemMeta.isLocal
@@ -1232,7 +1742,7 @@ private def sameOracleEntry (a b : MiniRust.Poly.OracleEntry) : Bool :=
       let reason :=
         if fd.itemMeta.isExtern then
           s!"out-of-scope: ffi-extern: extern `{fd.itemMeta.name}`"
-        else if fd.itemMeta.name.startsWith "core::core_arch::" then
+        else if isRealCoreItem krate fd.itemMeta && fd.itemMeta.name.startsWith "core::core_arch::" then
           s!"out-of-scope: core-arch: `{fd.itemMeta.name}`"
         else if let some iname := fd.intrinsicName then
           if iname.startsWith "simd_" then
@@ -1245,10 +1755,12 @@ private def sameOracleEntry (a b : MiniRust.Poly.OracleEntry) : Bool :=
             s!"out-of-scope: volatile: bodyless volatile intrinsic `{iname}`"
           else
             s!"out-of-scope: unmodelled-intrinsic: bodyless intrinsic `{iname}`"
-        else if fd.itemMeta.name == "core::any::type_name" ||
-            fd.itemMeta.name.startsWith "core::any::TypeId::" then
+        else if isRealCoreItem krate fd.itemMeta &&
+            (fd.itemMeta.name == "core::any::type_name" ||
+             fd.itemMeta.name.startsWith "core::any::TypeId::") then
           s!"out-of-scope: type-id: `{fd.itemMeta.name}`"
-        else if fd.itemMeta.name.startsWith "std::sys::" ||
+        else if (isRealStdItem krate fd.itemMeta && (
+            fd.itemMeta.name.startsWith "std::sys::" ||
             fd.itemMeta.name.startsWith "std::os::" ||
             fd.itemMeta.name.startsWith "std::rt::" ||
             fd.itemMeta.name.startsWith "std::thread::" ||
@@ -1261,7 +1773,12 @@ private def sameOracleEntry (a b : MiniRust.Poly.OracleEntry) : Bool :=
             fd.itemMeta.name.startsWith "std::panic::" ||
             fd.itemMeta.shortName == "__rust_start_panic" ||
             fd.itemMeta.shortName == "__rust_panic_cleanup" ||
-            fd.itemMeta.shortName == "catch_unwind" then
+            fd.itemMeta.shortName == "catch_unwind")) ||
+            (!fd.itemMeta.isLocal &&
+             (fd.itemMeta.crateRoot == "panic_unwind" ||
+              fd.itemMeta.crateRoot == "panic_abort") &&
+             (fd.itemMeta.shortName == "__rust_start_panic" ||
+              fd.itemMeta.shortName == "__rust_panic_cleanup")) then
           s!"out-of-scope: std-runtime: `{fd.itemMeta.name}`"
         else
           "no MIR body (missing Charon extraction)"
@@ -1273,7 +1790,9 @@ private def sameOracleEntry (a b : MiniRust.Poly.OracleEntry) : Bool :=
 
   if krate.hasEntryPointField then
     if let some epId := krate.entryPoint? then
-      if !functions.any (fun (_, pf) => pf.id == epId) then
+      if ((krate.funDecls[epId]?).join).isNone then
+        startFn := none
+      else if !functions.any (fun (_, pf) => pf.id == epId) then
         startFn := none
         if !failedFunIds.contains epId then
           let epFd? := (krate.funDecls[epId]?).join
@@ -1295,7 +1814,12 @@ private def sameOracleEntry (a b : MiniRust.Poly.OracleEntry) : Bool :=
     st := stSynth
     traitImpls := traitImpls'
     functions := functions ++ extraDiscFns.map (false, ·)
-  | .error _ => pure ()
+  | .error err =>
+    traitImplErrors := traitImplErrors.push {
+      isLocal := false
+      itemName := "<synthesizeDiscriminantIntTraitImpls>"
+      message := err
+    }
 
   -- Mirror `lowerCrateToPoly`: collect rustc-certified `NoopDestruct` witnesses from
   -- `TypeDecl.monoLayouts` before oracle filtering (`R18-L1`).
@@ -1334,11 +1858,13 @@ private def sameOracleEntry (a b : MiniRust.Poly.OracleEntry) : Bool :=
     if let .Unsupported msg := d then
       unsupportedTraitRefs := unsupportedTraitRefs.push msg
 
-  let reprCEnumClosure := MiniRust.Poly.computeReprCEnumClosure st.polyTypes adts
-  let hasReprCEnum := !reprCEnumClosure.isEmpty
-  let pointeeOnlyClosure := MiniRust.Poly.computePointeeOnlyClosure st.polyTypes adts oracle
-  let hasPointeeOnly := !pointeeOnlyClosure.isEmpty
-  let bundle : PolyBundle := {
+  let hasPointeeOnly := oracle.entries.any (·.pointeeOnly)
+  let hasTypeErasedRawMem := (globals ++ st.rawMemGlobals).any (fun g => g.isTypeErasedRawMem)
+  let rustcOracleEntries : List MiniRust.Poly.OracleEntry :=
+    if hasTypeErasedRawMem then
+      oracle.entries.filter fun re => !re.isCycleStub && !re.isCycleScratch
+    else []
+  let rawBundle : PolyBundle := {
     crateName := krate.crateName
     targetTriple := ti.triple
     targetPtrBytes := ti.ptrSize
@@ -1352,19 +1878,16 @@ private def sameOracleEntry (a b : MiniRust.Poly.OracleEntry) : Bool :=
     traitImpls
     globals := globals ++ st.rawMemGlobals
     vtables
-    functions := functions.map Prod.snd
+    functions := functions.map Prod.snd ++ st.synthPromotedFns
     skippedFns
     startFn
-    hasReprCEnum
-    reprCEnumClosure
     hasPointeeOnly
-    pointeeOnlyClosure
     noopDestructAdtIds := st.noopDestructAdtIds
-    dynExtraMarkers := st.dynExtraMarkers.toList
+    rustcOracleEntries
   }
   let (curBundle, synthesizedOracleEntries, hasReprOk, localHasReprOk,
       hasReprFrontierOk, localHasReprFrontierOk, hasReprErrors, oracleConflictError) :=
-    completeAndVerifyAuditOracle T krate bundle
+    completeAndVerifyAuditOracle T krate rawBundle
 
   let mut localFunIds : Std.HashSet Nat := {}
   for (isLoc, pf) in functions do
@@ -1384,9 +1907,12 @@ private def sameOracleEntry (a b : MiniRust.Poly.OracleEntry) : Bool :=
   let layoutsOnlyOk :=
     adtErrors.isEmpty && traitImplErrors.isEmpty && globalErrors.isEmpty &&
     oracleStats.errors.isEmpty && oracleConflictError.isNone && hasReprErrors.isEmpty
-  let fullImportOk := layoutsOnlyOk && funErrors.isEmpty
+  let fullImportOk := !krate.hasErrors && layoutsOnlyOk && funErrors.isEmpty
   let report : CrateAuditReport := {
     crateName := krate.crateName
+    charonVersion := krate.charonVersion
+    hasCharonErrors := krate.hasErrors
+    hasDefaultSpecialization := krate.hasDefaultSpecialization
     targetTriple := ti.triple
     hasStartFn := startFn.isSome
     totalTypeDecls

@@ -13,7 +13,13 @@ namespace Aeneas.IrisWP
 
 open _root_.Iris _root_.Iris.Std _root_.Iris.Algebra _root_.Iris.BI _root_.Iris.ProofMode
 open _root_.IrisITree
-open _root_.Specr _root_.MiniRust _root_.MiniRust.Poly _root_.MiniRust.Iris _root_.MiniRust.LLBC
+open _root_.Specr _root_.MiniRust _root_.MiniRust.Poly _root_.MiniRust.Iris
+open _root_.MiniRust.LLBC (TypeDeclId FunDeclId GlobalDeclId TraitDeclId TraitImplId VariantId
+  FieldId LocalId BbId TypeVarId ConstVarId TraitClauseId AssocTypeId AssocConstId MethodId IntTy
+  UIntTy IntegerTy IntegerValue ScalarTy TargetInfo RefKind BuiltinTy DbVar OverflowMode BinOp
+  BorrowKind BuiltinFunId NullOp DropKind ItemMeta MarkerTraits GlobalReloc RawDiscriminator
+  RawReprOptions RuntimeChecks TypePattern FnPtr)
+open _root_.MiniRust.LLBC.Reg (Crate FunDecl)
 open _root_.LLBC _root_.LLBC.Poly _root_.LLBC.IrisExt _root_.LLBC.Showcases
 open _root_.Aeneas.HiRel _root_.Aeneas.Stdlib _root_.Aeneas.Sym _root_.Aeneas.ITree
 
@@ -183,41 +189,40 @@ private theorem ovs_splitPendingByTy_core (env : HiTypeEnv T GF Eff pc)
       v.canSplitPendingMut = true →
       splitPendingArgOK R v ty = true →
       SymBOrigTyOk env.krate Γ_symB v ty →
-      (∀ σ e, v.containsSymB σ = true → Γ_symB.get? σ = some e → e.innerSnap? = none) →
       OwnValLoanFrac env L Γ Γ_symB S γt F v ty v_llbc ⊢@{IProp GF}
         (∃ outerEs : List AbsProjEntry,
           ⌜valToAbsEntries? (splitPendingByTy R v ty).1 = some outerEs⌝ ∗
           InterpAbsEntries env L Γ Γ_symB S γt outerEs) ∗
         InterpAbsEntries env L Γ Γ_symB S γt (splitPendingByTy R v ty).2
-  | .bool b, ty, F, v_llbc, _, hok, _, _ => by
+  | .bool b, ty, F, v_llbc, _, hok, _ => by
     cases ty <;> try simp [splitPendingArgOK] at hok
     simp only [splitPendingByTy]
     iintro _
     isplitl []
     · iexists []; isplitr; · { ipureintro; rw [valToAbsEntries?] }; iapply (InterpAbsEntries_nil ..).mpr; itrivial
     · iapply (InterpAbsEntries_nil ..).mpr; itrivial
-  | .int it n, ty, F, v_llbc, _, hok, _, _ => by
+  | .int it n, ty, F, v_llbc, _, hok, _ => by
     cases ty <;> try simp [splitPendingArgOK] at hok
     simp only [splitPendingByTy]
     iintro _
     isplitl []
     · iexists []; isplitr; · { ipureintro; rw [valToAbsEntries?] }; iapply (InterpAbsEntries_nil ..).mpr; itrivial
     · iapply (InterpAbsEntries_nil ..).mpr; itrivial
-  | .char c, ty, F, v_llbc, _, hok, _, _ => by
+  | .char c, ty, F, v_llbc, _, hok, _ => by
     cases ty <;> try simp [splitPendingArgOK] at hok
     simp only [splitPendingByTy]
     iintro _
     isplitl []
     · iexists []; isplitr; · { ipureintro; rw [valToAbsEntries?] }; iapply (InterpAbsEntries_nil ..).mpr; itrivial
     · iapply (InterpAbsEntries_nil ..).mpr; itrivial
-  | .fnDef fp, ty, F, v_llbc, _, hok, _, _ => by
+  | .fnDef fp, ty, F, v_llbc, _, hok, _ => by
     cases ty <;> try simp [splitPendingArgOK] at hok
     simp only [splitPendingByTy]
     iintro _
     isplitl []
     · iexists []; isplitr; · { ipureintro; rw [valToAbsEntries?] }; iapply (InterpAbsEntries_nil ..).mpr; itrivial
     · iapply (InterpAbsEntries_nil ..).mpr; itrivial
-  | .sym σ ty_s, ty, F, v_llbc, _, hok, _, _ => by
+  | .sym σ ty_s, ty, F, v_llbc, _, hok, _ => by
     have hsp : splitPendingByTy R (.sym σ ty_s) ty = (.sym σ ty_s, []) := by
       cases ty <;> simp [splitPendingByTy]
     rw [hsp]
@@ -225,7 +230,7 @@ private theorem ovs_splitPendingByTy_core (env : HiTypeEnv T GF Eff pc)
     isplitl []
     · iexists []; isplitr; · { ipureintro; rw [valToAbsEntries?] }; iapply (InterpAbsEntries_nil ..).mpr; itrivial
     · iapply (InterpAbsEntries_nil ..).mpr; itrivial
-  | .loanMut ℓ ty_r, ty, F, v_llbc, _, _, _, _ => by
+  | .loanMut ℓ ty_r, ty, F, v_llbc, _, _, _ => by
     have hsp : splitPendingByTy R (.loanMut ℓ ty_r) ty = (.loanMut ℓ ty_r, []) := by
       cases ty <;> simp [splitPendingByTy]
     rw [hsp]
@@ -236,7 +241,7 @@ private theorem ovs_splitPendingByTy_core (env : HiTypeEnv T GF Eff pc)
       isplitl []; · { unfold InterpAbsEntry; itrivial }
       iapply (InterpAbsEntries_nil ..).mpr; itrivial
     · iapply (InterpAbsEntries_nil ..).mpr; itrivial
-  | .borrowShr ℓ ty_v, ty, F, v_llbc, _, hok, _, _ => by
+  | .borrowShr ℓ ty_v, ty, F, v_llbc, _, hok, _ => by
     cases ty with
     | ref ρ' ty' k =>
       cases k with
@@ -255,17 +260,16 @@ private theorem ovs_splitPendingByTy_core (env : HiTypeEnv T GF Eff pc)
         · iexists []; isplitr; · { ipureintro; rw [valToAbsEntries?] }; iapply (InterpAbsEntries_nil ..).mpr; itrivial
         · iexact Hpipe
     | _ => simp [splitPendingArgOK] at hok
-  | .symB σ ty_s, ty, F, v_llbc, _, _, hOrig, hnoIn => by
+  | .symB σ ty_s, ty, F, v_llbc, _, _, hOrig => by
     have hsp : splitPendingByTy R (.symB σ ty_s) ty =
         (if ty.containsAnyRegion R then (.ignored ty, [.projBorrows σ ty (R.filter ty.containsRegion)])
          else (.symB σ ty, [])) := by
       cases ty <;> simp [splitPendingByTy]
     rw [hsp]
     refine (OwnValLoanFrac_symB_iff env L Γ Γ_symB S γt F σ ty_s ty v_llbc).1.trans ?_
-    iintro ⟨%e, %hget, Hval⟩
+    iintro ⟨%e, %hget, Hval, Hinner⟩
     rw [SymBOrigTyOk] at hOrig
     have horig : e.origTy = ty := hOrig e hget
-    have hnone : e.innerSnap? = none := hnoIn σ e (by simp [SymVal.containsSymB]) hget
     cases hreg : ty.containsAnyRegion R
     · simp only [Bool.false_eq_true, ↓reduceIte]
       by_cases hem : (ty.allRegions.eraseDups.filter (· != .erased)).isEmpty = true
@@ -276,27 +280,27 @@ private theorem ovs_splitPendingByTy_core (env : HiTypeEnv T GF Eff pc)
         · iapply (InterpAbsEntries_nil ..).mpr; itrivial
       · have hnem : (ty.allRegions.eraseDups.filter (· != .erased)).isEmpty = false :=
           Bool.eq_false_iff.mpr hem
-        isplitl [Hval]
+        isplitl [Hval Hinner]
         · iexists [.projBorrows σ ty (ty.allRegions.eraseDups.filter (· != .erased))]
           isplitr
           · ipureintro; rw [valToAbsEntries?]; simp only [hnem, Bool.false_eq_true, ↓reduceIte]
           · iapply (InterpAbsEntries_cons ..).mpr
-            isplitl [Hval]
-            · unfold InterpAbsEntry; dsimp only; rw [hget]; dsimp only; rw [horig]
-              isplitl [Hval]; · iapply OwnValLoanFrac_to_typedValShrTokBag; iexact Hval
-              unfold symBInnerTokBag; rw [hnone]; itrivial
+            isplitl [Hval Hinner]
+            · unfold InterpAbsEntry; dsimp only; rw [hget]; dsimp only
+              isplitl [Hval]; · rw [horig]; iapply ownValLoanFracCore_to_typedValShrTokBag; iexact Hval
+              · iapply OwnSymBInner_to_symBInnerTokBag; iexact Hinner
             · iapply (InterpAbsEntries_nil ..).mpr; itrivial
         · iapply (InterpAbsEntries_nil ..).mpr; itrivial
     · simp only [↓reduceIte]
       isplitl []
       · iexists []; isplitr; · { ipureintro; rw [valToAbsEntries?] }; iapply (InterpAbsEntries_nil ..).mpr; itrivial
       · iapply (InterpAbsEntries_cons ..).mpr
-        isplitl [Hval]
-        · unfold InterpAbsEntry; dsimp only; rw [hget]; dsimp only; rw [horig]
-          isplitl [Hval]; · iapply OwnValLoanFrac_to_typedValShrTokBag; iexact Hval
-          unfold symBInnerTokBag; rw [hnone]; itrivial
+        isplitl [Hval Hinner]
+        · unfold InterpAbsEntry; dsimp only; rw [hget]; dsimp only
+          isplitl [Hval]; · rw [horig]; iapply ownValLoanFracCore_to_typedValShrTokBag; iexact Hval
+          · iapply OwnSymBInner_to_symBInnerTokBag; iexact Hinner
         · iapply (InterpAbsEntries_nil ..).mpr; itrivial
-  | .box w, ty, F, v_llbc, hcan, hok, hOrig, hnoIn => by
+  | .box w, ty, F, v_llbc, hcan, hok, hOrig => by
     cases ty with
     | box ty' =>
       cases v_llbc with
@@ -305,18 +309,16 @@ private theorem ovs_splitPendingByTy_core (env : HiTypeEnv T GF Eff pc)
         simp only [splitPendingArgOK] at hok
         have hOrig' : SymBOrigTyOk env.krate Γ_symB w ty' := by
           simpa [SymBOrigTyOk, ovsStripPatterns] using hOrig
-        have hnoIn' : ∀ σ e, w.containsSymB σ = true → Γ_symB.get? σ = some e → e.innerSnap? = none :=
-          fun σ e h => hnoIn σ e (by simpa [SymVal.containsSymB] using h)
         rw [splitPendingByTy]; dsimp only
         refine (OwnValLoanFrac_box_iff env L Γ Γ_symB S γt F w ty' p_heap inner_v).1.trans ?_
-        refine (ovs_splitPendingByTy_core env L Γ Γ_symB S γt R w ty' F.atInner inner_v hcan hok hOrig' hnoIn').trans ?_
+        refine (ovs_splitPendingByTy_core env L Γ Γ_symB S γt R w ty' F.atInner inner_v hcan hok hOrig').trans ?_
         iintro ⟨⟨%outerEs, %hve, Hout⟩, Hpipe⟩
         isplitl [Hout]
         · iexists outerEs; isplitr; · { ipureintro; rw [valToAbsEntries?]; exact hve }; iexact Hout
         · iexact Hpipe
       | _ => unfold OwnValLoanFrac; rw [ownValLoanFracCore.eq_def]; iintro %hf; cases hf
     | _ => simp [splitPendingArgOK] at hok
-  | .borrowMut ℓ w, ty, F, v_llbc, hcan, hok, hOrig, hnoIn => by
+  | .borrowMut ℓ w, ty, F, v_llbc, hcan, hok, hOrig => by
     cases ty with
     | ref ρ' ty' k =>
       cases k with
@@ -326,12 +328,10 @@ private theorem ovs_splitPendingByTy_core (env : HiTypeEnv T GF Eff pc)
         simp only [splitPendingArgOK, Bool.and_eq_true] at hok
         have hOrig' : SymBOrigTyOk env.krate Γ_symB w ty' := by
           simpa [SymBOrigTyOk, ovsStripPatterns] using hOrig
-        have hnoIn' : ∀ σ e, w.containsSymB σ = true → Γ_symB.get? σ = some e → e.innerSnap? = none :=
-          fun σ e h => hnoIn σ e (by simpa [SymVal.containsSymB] using h)
         rw [splitPendingByTy]; dsimp only; simp only [hok.1.1, ↓reduceIte]
         refine (ovs_OwnValLoanFrac_borrowMut_inner env L Γ Γ_symB S γt F ℓ w ρ' ty' v_llbc).trans ?_
         iintro ⟨%v_in, Hw⟩
-        have hrec := ovs_splitPendingByTy_core env L Γ Γ_symB S γt R w ty' F.atInner v_in hcan hok.2 hOrig' hnoIn'
+        have hrec := ovs_splitPendingByTy_core env L Γ Γ_symB S γt R w ty' F.atInner v_in hcan hok.2 hOrig'
         icases hrec $$ Hw with ⟨⟨%outerEs, %hve, Hout⟩, _⟩
         isplitl [Hout]
         · iexists outerEs; isplitr; · { ipureintro; exact hve }; iexact Hout
@@ -339,7 +339,7 @@ private theorem ovs_splitPendingByTy_core (env : HiTypeEnv T GF Eff pc)
           isplitl []; · { unfold InterpAbsEntry; itrivial }
           iapply (InterpAbsEntries_nil ..).mpr; itrivial
     | _ => simp [splitPendingArgOK] at hok
-  | .tuple vs, ty, F, v_llbc, hcan, hok, hOrig, hnoIn => by
+  | .tuple vs, ty, F, v_llbc, hcan, hok, hOrig => by
     cases ty with
     | tuple ts =>
       cases v_llbc with
@@ -401,19 +401,10 @@ private theorem ovs_splitPendingByTy_core (env : HiTypeEnv T GF Eff pc)
               ihave Htail_tup := (OwnValLoanFrac_tuple_iff env L Γ Γ_symB S γt (ovsShiftFrac 1 F)
                 vs' ts' vl').mpr $$ [Hsh]
               · isplitr; · { ipureintro; exact ⟨hl1, hl2⟩ }; iexact Hsh
-              have hnoIn_split : (∀ σ e, v.containsSymB σ = true → Γ_symB.get? σ = some e → e.innerSnap? = none) ∧
-                  (∀ σ e, (SymVal.tuple vs').containsSymB σ = true → Γ_symB.get? σ = some e → e.innerSnap? = none) :=
-                ⟨fun σ e hs => hnoIn σ e (by
-                    simp only [SymVal.containsSymB]
-                    exact List.any_eq_true.mpr ⟨⟨v, .head _⟩, List.mem_attach _ _, hs⟩),
-                  fun σ e hs => hnoIn σ e (by
-                    simp only [SymVal.containsSymB, List.any_eq_true] at hs ⊢
-                    obtain ⟨⟨x, hx⟩, _, hxs⟩ := hs
-                    exact ⟨⟨x, .tail _ hx⟩, List.mem_attach _ _, hxs⟩)⟩
               have hrec_hd := ovs_splitPendingByTy_core env L Γ Γ_symB S γt R v t (F.atIdx 0) v_l
-                hcan_split.1 hok_split.1 hOrig_split.1 hnoIn_split.1
+                hcan_split.1 hok_split.1 hOrig_split.1
               have hrec_tl := ovs_splitPendingByTy_core env L Γ Γ_symB S γt R (.tuple vs') (.tuple ts')
-                (ovsShiftFrac 1 F) (.tuple vl') hcan_split.2 hok_split.2 hOrig_split.2 hnoIn_split.2
+                (ovsShiftFrac 1 F) (.tuple vl') hcan_split.2 hok_split.2 hOrig_split.2
               icases hrec_hd $$ Hhd with ⟨⟨%es0, %hve0, Hout0⟩, Hpipe0⟩
               icases hrec_tl $$ Htail_tup with ⟨⟨%es_tl, %hve_tl, Hout_tl⟩, Hpipe_tl⟩
               rw [ovs_splitPendingByTy_tuple_unfold]
@@ -433,7 +424,7 @@ private theorem ovs_splitPendingByTy_core (env : HiTypeEnv T GF Eff pc)
               · iapply (InterpAbsEntries_append ..).mpr; iframe Hpipe0 Hpipe_tl
       | _ => unfold OwnValLoanFrac; rw [ownValLoanFracCore.eq_def]; iintro %hf; cases hf
     | _ => simp [splitPendingArgOK] at hok
-  | .array elemTy vs, ty, F, v_llbc, hcan, hok, hOrig, hnoIn => by
+  | .array elemTy vs, ty, F, v_llbc, hcan, hok, hOrig => by
     cases ty with
     | array ty' len =>
       cases v_llbc with
@@ -487,19 +478,10 @@ private theorem ovs_splitPendingByTy_core (env : HiTypeEnv T GF Eff pc)
             ihave Htail_arr := (OwnValLoanFrac_array_iff env L Γ Γ_symB S γt (ovsShiftFrac 1 F)
               elemTy ty' vs' vs'.length vl').mpr $$ [Hsh]
             · isplitr; · { ipureintro; exact ⟨rfl, hl2⟩ }; iexact Hsh
-            have hnoIn_split : (∀ σ e, v.containsSymB σ = true → Γ_symB.get? σ = some e → e.innerSnap? = none) ∧
-                (∀ σ e, (SymVal.array elemTy vs').containsSymB σ = true → Γ_symB.get? σ = some e → e.innerSnap? = none) :=
-              ⟨fun σ e hs => hnoIn σ e (by
-                  simp only [SymVal.containsSymB]
-                  exact List.any_eq_true.mpr ⟨⟨v, .head _⟩, List.mem_attach _ _, hs⟩),
-                fun σ e hs => hnoIn σ e (by
-                  simp only [SymVal.containsSymB, List.any_eq_true] at hs ⊢
-                  obtain ⟨⟨x, hx⟩, _, hxs⟩ := hs
-                  exact ⟨⟨x, .tail _ hx⟩, List.mem_attach _ _, hxs⟩)⟩
             have hrec_hd := ovs_splitPendingByTy_core env L Γ Γ_symB S γt R v ty' (F.atIdx 0) v_l
-              hcan_split.1 hok_split.1 hOrig_split.1 hnoIn_split.1
+              hcan_split.1 hok_split.1 hOrig_split.1
             have hrec_tl := ovs_splitPendingByTy_core env L Γ Γ_symB S γt R (.array elemTy vs')
-              (.array ty' vs'.length) (ovsShiftFrac 1 F) (.array vl') hcan_split.2 hok_split.2 hOrig_split.2 hnoIn_split.2
+              (.array ty' vs'.length) (ovsShiftFrac 1 F) (.array vl') hcan_split.2 hok_split.2 hOrig_split.2
             icases hrec_hd $$ Hhd with ⟨⟨%es0, %hve0, Hout0⟩, Hpipe0⟩
             icases hrec_tl $$ Htail_arr with ⟨⟨%es_tl, %hve_tl, Hout_tl⟩, Hpipe_tl⟩
             rw [ovs_splitPendingByTy_array_unfold]
@@ -519,7 +501,7 @@ private theorem ovs_splitPendingByTy_core (env : HiTypeEnv T GF Eff pc)
             · iapply (InterpAbsEntries_append ..).mpr; iframe Hpipe0 Hpipe_tl
       | _ => unfold OwnValLoanFrac; rw [ownValLoanFracCore.eq_def]; iintro %hf; cases hf
     | _ => simp [splitPendingArgOK] at hok
-  | .slice elemTy vs, ty, F, v_llbc, hcan, hok, hOrig, hnoIn => by
+  | .slice elemTy vs, ty, F, v_llbc, hcan, hok, hOrig => by
     cases ty with
     | slice ty' =>
       cases v_llbc with
@@ -572,19 +554,10 @@ private theorem ovs_splitPendingByTy_core (env : HiTypeEnv T GF Eff pc)
             ihave Htail_sl := (OwnValLoanFrac_slice_iff env L Γ Γ_symB S γt (ovsShiftFrac 1 F)
               elemTy ty' vs' vl').mpr $$ [Hsh]
             · isplitr; · { ipureintro; exact hl }; iexact Hsh
-            have hnoIn_split : (∀ σ e, v.containsSymB σ = true → Γ_symB.get? σ = some e → e.innerSnap? = none) ∧
-                (∀ σ e, (SymVal.slice elemTy vs').containsSymB σ = true → Γ_symB.get? σ = some e → e.innerSnap? = none) :=
-              ⟨fun σ e hs => hnoIn σ e (by
-                  simp only [SymVal.containsSymB]
-                  exact List.any_eq_true.mpr ⟨⟨v, .head _⟩, List.mem_attach _ _, hs⟩),
-                fun σ e hs => hnoIn σ e (by
-                  simp only [SymVal.containsSymB, List.any_eq_true] at hs ⊢
-                  obtain ⟨⟨x, hx⟩, _, hxs⟩ := hs
-                  exact ⟨⟨x, .tail _ hx⟩, List.mem_attach _ _, hxs⟩)⟩
             have hrec_hd := ovs_splitPendingByTy_core env L Γ Γ_symB S γt R v ty' (F.atIdx 0) v_l
-              hcan_split.1 hok_split.1 hOrig_split.1 hnoIn_split.1
+              hcan_split.1 hok_split.1 hOrig_split.1
             have hrec_tl := ovs_splitPendingByTy_core env L Γ Γ_symB S γt R (.slice elemTy vs')
-              (.slice ty') (ovsShiftFrac 1 F) (.slice vl') hcan_split.2 hok_split.2 hOrig_split.2 hnoIn_split.2
+              (.slice ty') (ovsShiftFrac 1 F) (.slice vl') hcan_split.2 hok_split.2 hOrig_split.2
             icases hrec_hd $$ Hhd with ⟨⟨%es0, %hve0, Hout0⟩, Hpipe0⟩
             icases hrec_tl $$ Htail_sl with ⟨⟨%es_tl, %hve_tl, Hout_tl⟩, Hpipe_tl⟩
             rw [ovs_splitPendingByTy_slice_unfold]
@@ -604,19 +577,19 @@ private theorem ovs_splitPendingByTy_core (env : HiTypeEnv T GF Eff pc)
             · iapply (InterpAbsEntries_append ..).mpr; iframe Hpipe0 Hpipe_tl
       | _ => unfold OwnValLoanFrac; rw [ownValLoanFracCore.eq_def]; iintro %hf; cases hf
     | _ => simp [splitPendingArgOK] at hok
-  | .boxDerefPtr _ _, _, _, _, _, hok, _, _ | .variant _ _ _ _, _, _, _, _, hok, _, _ => by
+  | .boxDerefPtr _ _, _, _, _, _, hok, _ | .variant _ _ _ _, _, _, _, _, hok, _ => by
     simp [splitPendingArgOK] at hok
-  | .bot _, _, _, _, hcan, _, _, _ | .loanShr _ _, _, _, _, hcan, _, _, _
-  | .borrowRes _ _, _, _, _, hcan, _, _, _ | .ignored _, _, _, _, hcan, _, _, _ => by
+  | .bot _, _, _, _, hcan, _, _ | .loanShr _ _, _, _, _, hcan, _, _
+  | .borrowRes _ _, _, _, _, hcan, _, _ | .ignored _, _, _, _, hcan, _, _ => by
     simp [SymVal.canSplitPendingMut] at hcan
-  | .borrowFake _, ty, _, _, _, hok, _, _ => by cases ty <;> simp [splitPendingArgOK] at hok
+  | .borrowFake _, ty, _, _, _, hok, _ => by cases ty <;> simp [splitPendingArgOK] at hok
 termination_by v _ _ _ => sizeOf v
 decreasing_by
   all_goals (try subst_vars)
   all_goals simp_wf
   all_goals omega
 
-/-- `splitPendingByTy` resource splitting (`ReorgOne.splitPendingMutBorrow`):
+/-- `splitPendingByTy` resource splitting (`ReorgOne.splitPendingMutBorrow`, `[P1-1]`):
     splits `OwnValLoanFrac` at `(v_inner, ty_in)` into `InterpAbsEntries` for `outerEs`
     (`valToAbsEntries? (splitPendingByTy R v_inner ty_in).1 = some outerEs`) and `pipeEntries`. -/
 theorem OwnValLoanFrac_splitPendingByTy_abs (env : HiTypeEnv T GF Eff pc)
@@ -627,12 +600,11 @@ theorem OwnValLoanFrac_splitPendingByTy_abs (env : HiTypeEnv T GF Eff pc)
     (hcan : v_inner.canSplitPendingMut = true)
     (hok : splitPendingArgOK R v_inner ty_in = true)
     (hOrig : SymBOrigTyOk env.krate Γ_symB v_inner ty_in)
-    (hnoIn : ∀ σ e, v_inner.containsSymB σ = true → Γ_symB.get? σ = some e → e.innerSnap? = none)
     (hve : valToAbsEntries? (splitPendingByTy R v_inner ty_in).1 = some outerEs) :
     OwnValLoanFrac env L Γ Γ_symB S γt F v_inner ty_in v_llbc ⊢@{IProp GF}
       InterpAbsEntries env L Γ Γ_symB S γt outerEs ∗
         InterpAbsEntries env L Γ Γ_symB S γt (splitPendingByTy R v_inner ty_in).2 := by
-  refine (ovs_splitPendingByTy_core env L Γ Γ_symB S γt R v_inner ty_in F v_llbc hcan hok hOrig hnoIn).trans ?_
+  refine (ovs_splitPendingByTy_core env L Γ Γ_symB S γt R v_inner ty_in F v_llbc hcan hok hOrig).trans ?_
   iintro ⟨⟨%es', %hve', Hout⟩, Hpipe⟩
   rw [hve] at hve'; cases hve'
   iframe Hout Hpipe
@@ -732,31 +704,33 @@ private theorem ovs_bigSepL_targets_append (env : HiTypeEnv T GF Eff pc)
 private theorem ovs_bigSepL_symB_targets (env : HiTypeEnv T GF Eff pc)
     (L : LLBC.Loan → LLBC.Loan) (Γ : SymValTypedEnv T GF Eff pc) (Γ_symB : SymBValEnv)
     (S : ShrLoanPin T GF Eff pc) (γt : LLBCThreadId) (σ : SymId) (ty_s ty : SymTy)
-    {e : SymBValEntry} (hget : Γ_symB.get? σ = some e) (hnone : e.innerSnap? = none) :
+    {e : SymBValEntry} (hget : Γ_symB.get? σ = some e) :
     ∀ targets : List SplitPendingTarget,
       ([∗list] t ∈ targets,
-        typedValShrTokBag env.krate L S γt (t.R_reg.filter ty.containsRegion) e.fracMap e.valSym e.origTy) ⊢@{IProp GF}
+        typedValShrTokBag env.krate L S γt (t.R_reg.filter ty.containsRegion) e.fracMap e.valSym e.origTy) ∗
+      ([∗list] t ∈ targets,
+        symBInnerTokBag env.krate L S γt (t.R_reg.filter ty.containsRegion) e) ⊢@{IProp GF}
         [∗list] t ∈ targets,
           InterpAbsEntries env L Γ Γ_symB S γt (splitPendingByTyDag t.R_reg (.symB σ ty_s) ty).2
-  | [] => BigSepL.bigSepL_nil.1.trans BigSepL.bigSepL_nil.2
+  | [] => by iintro _; iapply BigSepL.bigSepL_nil.mpr; itrivial
   | t :: ts => by
-    iintro H
-    icases (BigSepL.bigSepL_cons (PROP := IProp GF)).mp $$ H with ⟨Hh, Ht⟩
+    iintro ⟨H1, H2⟩
+    icases (BigSepL.bigSepL_cons (PROP := IProp GF)).mp $$ H1 with ⟨Hh1, Ht1⟩
+    icases (BigSepL.bigSepL_cons (PROP := IProp GF)).mp $$ H2 with ⟨Hh2, Ht2⟩
     iapply (BigSepL.bigSepL_cons (PROP := IProp GF)).mpr
     have hsp : splitPendingByTyDag t.R_reg (.symB σ ty_s) ty =
         (if ty.containsAnyRegion t.R_reg then (.ignored ty, [.projBorrows σ ty (t.R_reg.filter ty.containsRegion)])
          else (.symB σ ty, [])) := by
       cases ty <;> simp [splitPendingByTyDag]
-    isplitl [Hh]
+    isplitl [Hh1 Hh2]
     · rw [hsp]; split
       · iapply (InterpAbsEntries_cons ..).mpr
-        isplitl [Hh]
-        · unfold InterpAbsEntry; dsimp only; rw [hget]; dsimp only
-          isplitl [Hh]; · iexact Hh
-          unfold symBInnerTokBag; rw [hnone]; itrivial
+        isplitl [Hh1 Hh2]
+        · unfold InterpAbsEntry; dsimp only; rw [hget]; dsimp only; iframe Hh1 Hh2
         · iapply (InterpAbsEntries_nil ..).mpr; itrivial
       · iapply (InterpAbsEntries_nil ..).mpr; itrivial
-    · iapply (ovs_bigSepL_symB_targets env L Γ Γ_symB S γt σ ty_s ty hget hnone ts); iexact Ht
+    · iapply (ovs_bigSepL_symB_targets env L Γ Γ_symB S γt σ ty_s ty hget ts)
+      iframe Ht1 Ht2
 
 private theorem ovs_splitPendingByTyDag_multi_core (env : HiTypeEnv T GF Eff pc)
     (L : LLBC.Loan → LLBC.Loan) (Γ : SymValTypedEnv T GF Eff pc) (Γ_symB : SymBValEnv)
@@ -766,41 +740,40 @@ private theorem ovs_splitPendingByTyDag_multi_core (env : HiTypeEnv T GF Eff pc)
       v.canSplitPendingMut = true →
       splitPendingArgOKDag (targets.flatMap SplitPendingTarget.R_reg) v ty = true →
       SymBOrigTyOk env.krate Γ_symB v ty →
-      (∀ σ e, v.containsSymB σ = true → Γ_symB.get? σ = some e → e.innerSnap? = none) →
       OwnValLoanFrac env L Γ Γ_symB S γt F v ty v_llbc ⊢@{IProp GF}
         (∃ outerEs : List AbsProjEntry,
           ⌜valToAbsEntries? (splitPendingByTyDag (targets.flatMap SplitPendingTarget.R_reg) v ty).1 =
             some outerEs⌝ ∗
           InterpAbsEntries env L Γ Γ_symB S γt outerEs) ∗
         ([∗list] t ∈ targets, InterpAbsEntries env L Γ Γ_symB S γt (splitPendingByTyDag t.R_reg v ty).2)
-  | .bool b, ty, _, _, _, hok, _, _ => by
+  | .bool b, ty, _, _, _, hok, _ => by
     cases ty <;> try simp [splitPendingArgOKDag] at hok
     simp only [splitPendingByTyDag]; iintro _; isplitl []
     · iexists []; isplitr; · { ipureintro; rw [valToAbsEntries?] }; iapply (InterpAbsEntries_nil ..).mpr; itrivial
     · iapply (ovs_bigSepL_targets_emp env L Γ Γ_symB S γt targets _); intro _ _; iapply (InterpAbsEntries_nil ..).mpr; itrivial
-  | .int it n, ty, _, _, _, hok, _, _ => by
+  | .int it n, ty, _, _, _, hok, _ => by
     cases ty <;> try simp [splitPendingArgOKDag] at hok
     simp only [splitPendingByTyDag]; iintro _; isplitl []
     · iexists []; isplitr; · { ipureintro; rw [valToAbsEntries?] }; iapply (InterpAbsEntries_nil ..).mpr; itrivial
     · iapply (ovs_bigSepL_targets_emp env L Γ Γ_symB S γt targets _); intro _ _; iapply (InterpAbsEntries_nil ..).mpr; itrivial
-  | .char c, ty, _, _, _, hok, _, _ => by
+  | .char c, ty, _, _, _, hok, _ => by
     cases ty <;> try simp [splitPendingArgOKDag] at hok
     simp only [splitPendingByTyDag]; iintro _; isplitl []
     · iexists []; isplitr; · { ipureintro; rw [valToAbsEntries?] }; iapply (InterpAbsEntries_nil ..).mpr; itrivial
     · iapply (ovs_bigSepL_targets_emp env L Γ Γ_symB S γt targets _); intro _ _; iapply (InterpAbsEntries_nil ..).mpr; itrivial
-  | .fnDef fp, ty, _, _, _, hok, _, _ => by
+  | .fnDef fp, ty, _, _, _, hok, _ => by
     cases ty <;> try simp [splitPendingArgOKDag] at hok
     simp only [splitPendingByTyDag]; iintro _; isplitl []
     · iexists []; isplitr; · { ipureintro; rw [valToAbsEntries?] }; iapply (InterpAbsEntries_nil ..).mpr; itrivial
     · iapply (ovs_bigSepL_targets_emp env L Γ Γ_symB S γt targets _); intro _ _; iapply (InterpAbsEntries_nil ..).mpr; itrivial
-  | .sym σ ty_s, ty, _, _, _, _, _, _ => by
+  | .sym σ ty_s, ty, _, _, _, _, _ => by
     have hsp (R' : List RegionVar) : splitPendingByTyDag R' (.sym σ ty_s) ty = (.sym σ ty_s, []) := by
       cases ty <;> simp [splitPendingByTyDag]
     rw [hsp]; iintro _; isplitl []
     · iexists []; isplitr; · { ipureintro; rw [valToAbsEntries?] }; iapply (InterpAbsEntries_nil ..).mpr; itrivial
     · iapply (ovs_bigSepL_targets_emp env L Γ Γ_symB S γt targets _)
       intro t _; rw [hsp t.R_reg]; iapply (InterpAbsEntries_nil ..).mpr; itrivial
-  | .loanMut ℓ ty_r, ty, _, _, _, _, _, _ => by
+  | .loanMut ℓ ty_r, ty, _, _, _, _, _ => by
     have hsp (R' : List RegionVar) : splitPendingByTyDag R' (.loanMut ℓ ty_r) ty = (.loanMut ℓ ty_r, []) := by
       cases ty <;> simp [splitPendingByTyDag]
     rw [hsp]; iintro _; isplitl []
@@ -809,7 +782,7 @@ private theorem ovs_splitPendingByTyDag_multi_core (env : HiTypeEnv T GF Eff pc)
       iapply (InterpAbsEntries_nil ..).mpr; itrivial
     · iapply (ovs_bigSepL_targets_emp env L Γ Γ_symB S γt targets _)
       intro t _; rw [hsp t.R_reg]; iapply (InterpAbsEntries_nil ..).mpr; itrivial
-  | .borrowShr ℓ ty_v, ty, F, v_llbc, _, hok, _, _ => by
+  | .borrowShr ℓ ty_v, ty, F, v_llbc, _, hok, _ => by
     cases ty with
     | ref ρ' ty' k =>
       cases k with
@@ -828,17 +801,16 @@ private theorem ovs_splitPendingByTyDag_multi_core (env : HiTypeEnv T GF Eff pc)
         · iexists []; isplitr; · { ipureintro; rw [valToAbsEntries?] }; iapply (InterpAbsEntries_nil ..).mpr; itrivial
         · iapply (ovs_bigSepL_disjoint_borrowShr env L Γ Γ_symB S γt ℓ ty_v ty' ρ' targets hdisj); iexact H
     | _ => simp [splitPendingArgOKDag] at hok
-  | .symB σ ty_s, ty, F, v_llbc, _, _, hOrig, hnoIn => by
+  | .symB σ ty_s, ty, F, v_llbc, _, _, hOrig => by
     have hsp (R' : List RegionVar) : splitPendingByTyDag R' (.symB σ ty_s) ty =
         (if ty.containsAnyRegion R' then (.ignored ty, [.projBorrows σ ty (R'.filter ty.containsRegion)])
          else (.symB σ ty, [])) := by
       cases ty <;> simp [splitPendingByTyDag]
     rw [hsp]
     refine (OwnValLoanFrac_symB_iff env L Γ Γ_symB S γt F σ ty_s ty v_llbc).1.trans ?_
-    iintro ⟨%e, %hget, Hval⟩
+    iintro ⟨%e, %hget, Hval, Hinner⟩
     rw [SymBOrigTyOk] at hOrig
     have horig : e.origTy = ty := hOrig e hget
-    have hnone : e.innerSnap? = none := hnoIn σ e (by simp [SymVal.containsSymB]) hget
     cases hreg : ty.containsAnyRegion (targets.flatMap SplitPendingTarget.R_reg)
     · simp only [Bool.false_eq_true, ↓reduceIte]
       have hemp_pipe : ∀ t ∈ targets,
@@ -861,15 +833,15 @@ private theorem ovs_splitPendingByTyDag_multi_core (env : HiTypeEnv T GF Eff pc)
         · iapply (ovs_bigSepL_targets_emp env L Γ Γ_symB S γt targets _ hemp_pipe)
       · have hnem : (ty.allRegions.eraseDups.filter (· != .erased)).isEmpty = false :=
           Bool.eq_false_iff.mpr hem
-        isplitl [Hval]
+        isplitl [Hval Hinner]
         · iexists [.projBorrows σ ty (ty.allRegions.eraseDups.filter (· != .erased))]
           isplitr
           · ipureintro; rw [valToAbsEntries?]; simp only [hnem, Bool.false_eq_true, ↓reduceIte]
           · iapply (InterpAbsEntries_cons ..).mpr
-            isplitl [Hval]
-            · unfold InterpAbsEntry; dsimp only; rw [hget]; dsimp only; rw [horig]
-              isplitl [Hval]; · iapply OwnValLoanFrac_to_typedValShrTokBag; iexact Hval
-              unfold symBInnerTokBag; rw [hnone]; itrivial
+            isplitl [Hval Hinner]
+            · unfold InterpAbsEntry; dsimp only; rw [hget]; dsimp only
+              isplitl [Hval]; · rw [horig]; iapply ownValLoanFracCore_to_typedValShrTokBag; iexact Hval
+              · iapply OwnSymBInner_to_symBInnerTokBag; iexact Hinner
             · iapply (InterpAbsEntries_nil ..).mpr; itrivial
         · iapply (ovs_bigSepL_targets_emp env L Γ Γ_symB S γt targets _ hemp_pipe)
     · simp only [↓reduceIte]
@@ -878,11 +850,11 @@ private theorem ovs_splitPendingByTyDag_multi_core (env : HiTypeEnv T GF Eff pc)
       · have hdisj_regs : (targets.map fun t => t.R_reg.filter ty.containsRegion).Pairwise List.Disjoint :=
           List.pairwise_map.mpr (hdisj.imp fun h r hr1 hr2 =>
             h (List.mem_filter.mp hr1).1 (List.mem_filter.mp hr2).1)
-        have hbag_all : OwnValLoanFrac env L Γ Γ_symB S γt e.fracMap e.valSym ty v_llbc ⊢@{IProp GF}
+        have hbag_all : ownValLoanFracCore env L Γ Γ_symB S γt false e.fracMap e.valSym ty v_llbc ⊢@{IProp GF}
             [∗list] t ∈ targets,
               typedValShrTokBag env.krate L S γt (t.R_reg.filter ty.containsRegion)
                 e.fracMap e.valSym e.origTy := by
-          refine (OwnValLoanFrac_to_typedValShrTokBag env L Γ Γ_symB S γt
+          refine (ownValLoanFracCore_to_typedValShrTokBag env L Γ Γ_symB S γt false
             (targets.map fun t => t.R_reg.filter ty.containsRegion).flatten e.fracMap e.valSym ty v_llbc).trans ?_
           refine (typedValShrTokBag_split_pairwise env.krate L S γt e.fracMap e.valSym ty
             (targets.map fun t => t.R_reg.filter ty.containsRegion) hdisj_regs).1.trans ?_
@@ -892,9 +864,19 @@ private theorem ovs_splitPendingByTyDag_multi_core (env : HiTypeEnv T GF Eff pc)
               (fun t : SplitPendingTarget =>
               typedValShrTokBag env.krate L S γt (t.R_reg.filter ty.containsRegion) e.fracMap e.valSym e.origTy) from
             funext fun _ => congrArg _ horig.symm]
-        iapply (ovs_bigSepL_symB_targets env L Γ Γ_symB S γt σ ty_s ty hget hnone targets)
-        iapply hbag_all; iexact Hval
-  | .box w, ty, F, v_llbc, hcan, hok, hOrig, hnoIn => by
+        have hin_all : OwnSymBInner env L Γ Γ_symB S γt e.inner e.valSym e.origTy ⊢@{IProp GF}
+            [∗list] t ∈ targets,
+              symBInnerTokBag env.krate L S γt (t.R_reg.filter ty.containsRegion) e := by
+          refine (OwnSymBInner_to_symBInnerTokBag env L Γ Γ_symB S γt
+            (targets.map fun t => t.R_reg.filter ty.containsRegion).flatten e).trans ?_
+          refine (symBInnerTokBag_split_pairwise env.krate L S γt e
+            (targets.map fun t => t.R_reg.filter ty.containsRegion) hdisj_regs).1.trans ?_
+          rw [BigSepL.bigSepL_map]
+        iapply (ovs_bigSepL_symB_targets env L Γ Γ_symB S γt σ ty_s ty hget targets)
+        isplitl [Hval]
+        · iapply hbag_all; iexact Hval
+        · iapply hin_all; iexact Hinner
+  | .box w, ty, F, v_llbc, hcan, hok, hOrig => by
     cases ty with
     | box ty' =>
       cases v_llbc with
@@ -902,15 +884,13 @@ private theorem ovs_splitPendingByTyDag_multi_core (env : HiTypeEnv T GF Eff pc)
         simp only [SymVal.canSplitPendingMut] at hcan; simp only [splitPendingArgOKDag] at hok
         have hOrig' : SymBOrigTyOk env.krate Γ_symB w ty' := by
           simpa [SymBOrigTyOk, ovsStripPatterns] using hOrig
-        have hnoIn' : ∀ σ e, w.containsSymB σ = true → Γ_symB.get? σ = some e → e.innerSnap? = none :=
-          fun σ e h => hnoIn σ e (by simpa [SymVal.containsSymB] using h)
         have hbox (R' : List RegionVar) : splitPendingByTyDag R' (.box w) (.box ty') =
             ((splitPendingByTyDag R' w ty').1.box, (splitPendingByTyDag R' w ty').2) := by
           rw [splitPendingByTyDag]
         rw [hbox]
         refine (OwnValLoanFrac_box_iff env L Γ Γ_symB S γt F w ty' p_heap inner_v).1.trans ?_
         refine (ovs_splitPendingByTyDag_multi_core env L Γ Γ_symB S γt targets hdisj w ty'
-          F.atInner inner_v hcan hok hOrig' hnoIn').trans ?_
+          F.atInner inner_v hcan hok hOrig').trans ?_
         iintro ⟨⟨%outerEs, %hve, Hout⟩, Hpipe⟩
         isplitl [Hout]
         · iexists outerEs; isplitr; · { ipureintro; rw [valToAbsEntries?]; exact hve }; iexact Hout
@@ -921,7 +901,7 @@ private theorem ovs_splitPendingByTyDag_multi_core (env : HiTypeEnv T GF Eff pc)
           iexact Hpipe
       | _ => unfold OwnValLoanFrac; rw [ownValLoanFracCore.eq_def]; iintro %hf; cases hf
     | _ => simp [splitPendingArgOKDag] at hok
-  | .borrowMut ℓ w, ty, F, v_llbc, hcan, hok, hOrig, hnoIn => by
+  | .borrowMut ℓ w, ty, F, v_llbc, hcan, hok, hOrig => by
     cases ty with
     | ref ρ' ty' k =>
       cases k with
@@ -930,13 +910,11 @@ private theorem ovs_splitPendingByTyDag_multi_core (env : HiTypeEnv T GF Eff pc)
         simp only [SymVal.canSplitPendingMut] at hcan; simp only [splitPendingArgOKDag, Bool.and_eq_true] at hok
         have hOrig' : SymBOrigTyOk env.krate Γ_symB w ty' := by
           simpa [SymBOrigTyOk, ovsStripPatterns] using hOrig
-        have hnoIn' : ∀ σ e, w.containsSymB σ = true → Γ_symB.get? σ = some e → e.innerSnap? = none :=
-          fun σ e h => hnoIn σ e (by simpa [SymVal.containsSymB] using h)
         rw [splitPendingByTyDag]; dsimp only; simp only [hok.1.1, ↓reduceIte]
         refine (ovs_OwnValLoanFrac_borrowMut_inner env L Γ Γ_symB S γt F ℓ w ρ' ty' v_llbc).trans ?_
         iintro ⟨%v_in, Hw⟩
         have hrec := ovs_splitPendingByTyDag_multi_core env L Γ Γ_symB S γt targets hdisj
-          w ty' F.atInner v_in hcan hok.2 hOrig' hnoIn'
+          w ty' F.atInner v_in hcan hok.2 hOrig'
         icases hrec $$ Hw with ⟨⟨%outerEs, %hve, Hout⟩, Hpipes⟩
         isplitl [Hout]
         · iexists outerEs; isplitr; · { ipureintro; exact hve }; iexact Hout
@@ -952,7 +930,7 @@ private theorem ovs_splitPendingByTyDag_multi_core (env : HiTypeEnv T GF Eff pc)
             targets)
           iexact Hpipes
     | _ => simp [splitPendingArgOKDag] at hok
-  | .tuple vs, ty, F, v_llbc, hcan, hok, hOrig, hnoIn => by
+  | .tuple vs, ty, F, v_llbc, hcan, hok, hOrig => by
     cases ty with
     | tuple ts =>
       cases v_llbc with
@@ -1003,19 +981,10 @@ private theorem ovs_splitPendingByTyDag_multi_core (env : HiTypeEnv T GF Eff pc)
               ihave Hsh := ovs_OwnValLoanFracList_shift env L Γ Γ_symB S γt F 0 vs' ts' vl' $$ Htl
               ihave Htail := (OwnValLoanFrac_tuple_iff env L Γ Γ_symB S γt (ovsShiftFrac 1 F) vs' ts' vl').mpr $$ [Hsh]
               · isplitr; · { ipureintro; exact ⟨hl1, hl2⟩ }; iexact Hsh
-              have hnoIn_split : (∀ σ e, v.containsSymB σ = true → Γ_symB.get? σ = some e → e.innerSnap? = none) ∧
-                  (∀ σ e, (SymVal.tuple vs').containsSymB σ = true → Γ_symB.get? σ = some e → e.innerSnap? = none) :=
-                ⟨fun σ e hs => hnoIn σ e (by
-                    simp only [SymVal.containsSymB]
-                    exact List.any_eq_true.mpr ⟨⟨v, .head _⟩, List.mem_attach _ _, hs⟩),
-                  fun σ e hs => hnoIn σ e (by
-                    simp only [SymVal.containsSymB, List.any_eq_true] at hs ⊢
-                    obtain ⟨⟨x, hx⟩, _, hxs⟩ := hs
-                    exact ⟨⟨x, .tail _ hx⟩, List.mem_attach _ _, hxs⟩)⟩
               icases (ovs_splitPendingByTyDag_multi_core env L Γ Γ_symB S γt targets hdisj
-                v t (F.atIdx 0) v_l hcan_split.1 hok_split.1 hOrig_split.1 hnoIn_split.1) $$ Hhd with ⟨⟨%es0, %hve0, Hout0⟩, Hpipe0⟩
+                v t (F.atIdx 0) v_l hcan_split.1 hok_split.1 hOrig_split.1) $$ Hhd with ⟨⟨%es0, %hve0, Hout0⟩, Hpipe0⟩
               icases (ovs_splitPendingByTyDag_multi_core env L Γ Γ_symB S γt targets hdisj
-                (.tuple vs') (.tuple ts') (ovsShiftFrac 1 F) (.tuple vl') hcan_split.2 hok_split.2 hOrig_split.2 hnoIn_split.2) $$ Htail with
+                (.tuple vs') (.tuple ts') (ovsShiftFrac 1 F) (.tuple vl') hcan_split.2 hok_split.2 hOrig_split.2) $$ Htail with
                 ⟨⟨%es_tl, %hve_tl, Hout_tl⟩, Hpipe_tl⟩
               rw [ovs_splitPendingByTyDag_tuple_unfold]; rw [ovs_splitPendingByTyDag_tuple_unfold] at hve_tl
               simp only [List.zip_cons_cons, List.map_cons]
@@ -1042,7 +1011,7 @@ private theorem ovs_splitPendingByTyDag_multi_core (env : HiTypeEnv T GF Eff pc)
                 iexact Hcomb
       | _ => unfold OwnValLoanFrac; rw [ownValLoanFracCore.eq_def]; iintro %hf; cases hf
     | _ => simp [splitPendingArgOKDag] at hok
-  | .array elemTy vs, ty, F, v_llbc, hcan, hok, hOrig, hnoIn => by
+  | .array elemTy vs, ty, F, v_llbc, hcan, hok, hOrig => by
     cases ty with
     | array ty' len =>
       cases v_llbc with
@@ -1084,19 +1053,10 @@ private theorem ovs_splitPendingByTyDag_multi_core (env : HiTypeEnv T GF Eff pc)
             ihave Hsh := ovs_OwnValLoanFracList_shift env L Γ Γ_symB S γt F 0 vs' (List.replicate vs'.length ty') vl' $$ Htl
             ihave Htail := (OwnValLoanFrac_array_iff env L Γ Γ_symB S γt (ovsShiftFrac 1 F) elemTy ty' vs' vs'.length vl').mpr $$ [Hsh]
             · isplitr; · { ipureintro; exact ⟨rfl, hl2⟩ }; iexact Hsh
-            have hnoIn_split : (∀ σ e, v.containsSymB σ = true → Γ_symB.get? σ = some e → e.innerSnap? = none) ∧
-                (∀ σ e, (SymVal.array elemTy vs').containsSymB σ = true → Γ_symB.get? σ = some e → e.innerSnap? = none) :=
-              ⟨fun σ e hs => hnoIn σ e (by
-                  simp only [SymVal.containsSymB]
-                  exact List.any_eq_true.mpr ⟨⟨v, .head _⟩, List.mem_attach _ _, hs⟩),
-                fun σ e hs => hnoIn σ e (by
-                  simp only [SymVal.containsSymB, List.any_eq_true] at hs ⊢
-                  obtain ⟨⟨x, hx⟩, _, hxs⟩ := hs
-                  exact ⟨⟨x, .tail _ hx⟩, List.mem_attach _ _, hxs⟩)⟩
             icases (ovs_splitPendingByTyDag_multi_core env L Γ Γ_symB S γt targets hdisj
-              v ty' (F.atIdx 0) v_l hcan_split.1 hok_split.1 hOrig_split.1 hnoIn_split.1) $$ Hhd with ⟨⟨%es0, %hve0, Hout0⟩, Hpipe0⟩
+              v ty' (F.atIdx 0) v_l hcan_split.1 hok_split.1 hOrig_split.1) $$ Hhd with ⟨⟨%es0, %hve0, Hout0⟩, Hpipe0⟩
             icases (ovs_splitPendingByTyDag_multi_core env L Γ Γ_symB S γt targets hdisj
-              (.array elemTy vs') (.array ty' vs'.length) (ovsShiftFrac 1 F) (.array vl') hcan_split.2 hok_split.2 hOrig_split.2 hnoIn_split.2) $$ Htail with
+              (.array elemTy vs') (.array ty' vs'.length) (ovsShiftFrac 1 F) (.array vl') hcan_split.2 hok_split.2 hOrig_split.2) $$ Htail with
               ⟨⟨%es_tl, %hve_tl, Hout_tl⟩, Hpipe_tl⟩
             rw [ovs_splitPendingByTyDag_array_unfold]; rw [ovs_splitPendingByTyDag_array_unfold] at hve_tl
             simp only [List.map_cons]
@@ -1123,7 +1083,7 @@ private theorem ovs_splitPendingByTyDag_multi_core (env : HiTypeEnv T GF Eff pc)
               iexact Hcomb
       | _ => unfold OwnValLoanFrac; rw [ownValLoanFracCore.eq_def]; iintro %hf; cases hf
     | _ => simp [splitPendingArgOKDag] at hok
-  | .slice elemTy vs, ty, F, v_llbc, hcan, hok, hOrig, hnoIn => by
+  | .slice elemTy vs, ty, F, v_llbc, hcan, hok, hOrig => by
     cases ty with
     | slice ty' =>
       cases v_llbc with
@@ -1165,19 +1125,10 @@ private theorem ovs_splitPendingByTyDag_multi_core (env : HiTypeEnv T GF Eff pc)
             ihave Hsh := ovs_OwnValLoanFracList_shift env L Γ Γ_symB S γt F 0 vs' (List.replicate vs'.length ty') vl' $$ Htl
             ihave Htail := (OwnValLoanFrac_slice_iff env L Γ Γ_symB S γt (ovsShiftFrac 1 F) elemTy ty' vs' vl').mpr $$ [Hsh]
             · isplitr; · { ipureintro; exact hl }; iexact Hsh
-            have hnoIn_split : (∀ σ e, v.containsSymB σ = true → Γ_symB.get? σ = some e → e.innerSnap? = none) ∧
-                (∀ σ e, (SymVal.slice elemTy vs').containsSymB σ = true → Γ_symB.get? σ = some e → e.innerSnap? = none) :=
-              ⟨fun σ e hs => hnoIn σ e (by
-                  simp only [SymVal.containsSymB]
-                  exact List.any_eq_true.mpr ⟨⟨v, .head _⟩, List.mem_attach _ _, hs⟩),
-                fun σ e hs => hnoIn σ e (by
-                  simp only [SymVal.containsSymB, List.any_eq_true] at hs ⊢
-                  obtain ⟨⟨x, hx⟩, _, hxs⟩ := hs
-                  exact ⟨⟨x, .tail _ hx⟩, List.mem_attach _ _, hxs⟩)⟩
             icases (ovs_splitPendingByTyDag_multi_core env L Γ Γ_symB S γt targets hdisj
-              v ty' (F.atIdx 0) v_l hcan_split.1 hok_split.1 hOrig_split.1 hnoIn_split.1) $$ Hhd with ⟨⟨%es0, %hve0, Hout0⟩, Hpipe0⟩
+              v ty' (F.atIdx 0) v_l hcan_split.1 hok_split.1 hOrig_split.1) $$ Hhd with ⟨⟨%es0, %hve0, Hout0⟩, Hpipe0⟩
             icases (ovs_splitPendingByTyDag_multi_core env L Γ Γ_symB S γt targets hdisj
-              (.slice elemTy vs') (.slice ty') (ovsShiftFrac 1 F) (.slice vl') hcan_split.2 hok_split.2 hOrig_split.2 hnoIn_split.2) $$ Htail with
+              (.slice elemTy vs') (.slice ty') (ovsShiftFrac 1 F) (.slice vl') hcan_split.2 hok_split.2 hOrig_split.2) $$ Htail with
               ⟨⟨%es_tl, %hve_tl, Hout_tl⟩, Hpipe_tl⟩
             rw [ovs_splitPendingByTyDag_slice_unfold]; rw [ovs_splitPendingByTyDag_slice_unfold] at hve_tl
             simp only [List.map_cons]
@@ -1204,19 +1155,19 @@ private theorem ovs_splitPendingByTyDag_multi_core (env : HiTypeEnv T GF Eff pc)
               iexact Hcomb
       | _ => unfold OwnValLoanFrac; rw [ownValLoanFracCore.eq_def]; iintro %hf; cases hf
     | _ => simp [splitPendingArgOKDag] at hok
-  | .boxDerefPtr _ _, _, _, _, _, hok, _, _ | .variant _ _ _ _, _, _, _, _, hok, _, _ => by
+  | .boxDerefPtr _ _, _, _, _, _, hok, _ | .variant _ _ _ _, _, _, _, _, hok, _ => by
     simp [splitPendingArgOKDag] at hok
-  | .bot _, _, _, _, hcan, _, _, _ | .loanShr _ _, _, _, _, hcan, _, _, _
-  | .borrowRes _ _, _, _, _, hcan, _, _, _ | .ignored _, _, _, _, hcan, _, _, _ => by
+  | .bot _, _, _, _, hcan, _, _ | .loanShr _ _, _, _, _, hcan, _, _
+  | .borrowRes _ _, _, _, _, hcan, _, _ | .ignored _, _, _, _, hcan, _, _ => by
     simp [SymVal.canSplitPendingMut] at hcan
-  | .borrowFake _, ty, _, _, _, hok, _, _ => by cases ty <;> simp [splitPendingArgOKDag] at hok
+  | .borrowFake _, ty, _, _, _, hok, _ => by cases ty <;> simp [splitPendingArgOKDag] at hok
 termination_by v _ _ _ => sizeOf v
 decreasing_by
   all_goals (try subst_vars)
   all_goals simp_wf
   all_goals omega
 
-/-- Multi-target DAG `splitPendingByTyDag` splitting (`ReorgOne.splitPendingMutBorrowMulti`). -/
+/-- Multi-target DAG `splitPendingByTyDag` splitting (`ReorgOne.splitPendingMutBorrowMulti`, `[P1-1]`). -/
 theorem OwnValLoanFrac_splitPendingByTyDag_multi (env : HiTypeEnv T GF Eff pc)
     (L : LLBC.Loan → LLBC.Loan) (Γ : SymValTypedEnv T GF Eff pc) (Γ_symB : SymBValEnv)
     (S : ShrLoanPin T GF Eff pc) (γt : LLBCThreadId) (F : BorShrFracMap)
@@ -1226,7 +1177,6 @@ theorem OwnValLoanFrac_splitPendingByTyDag_multi (env : HiTypeEnv T GF Eff pc)
     (hcan : v_inner.canSplitPendingMut = true)
     (hok : splitPendingArgOKDag (targets.flatMap SplitPendingTarget.R_reg) v_inner ty_in = true)
     (hOrig : SymBOrigTyOk env.krate Γ_symB v_inner ty_in)
-    (hnoIn : ∀ σ e, v_inner.containsSymB σ = true → Γ_symB.get? σ = some e → e.innerSnap? = none)
     (hve : valToAbsEntries? (splitPendingByTyDag (targets.flatMap SplitPendingTarget.R_reg) v_inner ty_in).1 =
       some outerEs) :
     OwnValLoanFrac env L Γ Γ_symB S γt F v_inner ty_in v_llbc ⊢@{IProp GF}
@@ -1234,12 +1184,12 @@ theorem OwnValLoanFrac_splitPendingByTyDag_multi (env : HiTypeEnv T GF Eff pc)
         [∗list] t ∈ targets,
           InterpAbsEntries env L Γ Γ_symB S γt (splitPendingByTyDag t.R_reg v_inner ty_in).2 := by
   refine (ovs_splitPendingByTyDag_multi_core env L Γ Γ_symB S γt targets hdisj v_inner ty_in F
-    v_llbc hcan hok hOrig hnoIn).trans ?_
+    v_llbc hcan hok hOrig).trans ?_
   iintro ⟨⟨%es', %hve', Hout⟩, Hpipes⟩
   rw [hve] at hve'; cases hve'
   iframe Hout Hpipes
 
-/-- Single-target DAG `splitPendingByTyDag` resource splitting (corollary of `_multi`). -/
+/-- Single-target DAG `splitPendingByTyDag` resource splitting (corollary of `_multi`, `[P1-1]`). -/
 theorem OwnValLoanFrac_splitPendingByTyDag_abs (env : HiTypeEnv T GF Eff pc)
     (L : LLBC.Loan → LLBC.Loan) (Γ : SymValTypedEnv T GF Eff pc) (Γ_symB : SymBValEnv)
     (S : ShrLoanPin T GF Eff pc) (γt : LLBCThreadId) (F : BorShrFracMap)
@@ -1248,18 +1198,16 @@ theorem OwnValLoanFrac_splitPendingByTyDag_abs (env : HiTypeEnv T GF Eff pc)
     (hcan : v_inner.canSplitPendingMut = true)
     (hok : splitPendingArgOKDag R v_inner ty_in = true)
     (hOrig : SymBOrigTyOk env.krate Γ_symB v_inner ty_in)
-    (hnoIn : ∀ σ e, v_inner.containsSymB σ = true → Γ_symB.get? σ = some e → e.innerSnap? = none)
     (hve : valToAbsEntries? (splitPendingByTyDag R v_inner ty_in).1 = some outerEs) :
     OwnValLoanFrac env L Γ Γ_symB S γt F v_inner ty_in v_llbc ⊢@{IProp GF}
       InterpAbsEntries env L Γ Γ_symB S γt outerEs ∗
         InterpAbsEntries env L Γ Γ_symB S γt (splitPendingByTyDag R v_inner ty_in).2 := by
   have hm := OwnValLoanFrac_splitPendingByTyDag_multi env L Γ Γ_symB S γt F [{ pipeId := 0, R_reg := R }]
-    v_inner ty_in v_llbc outerEs (List.pairwise_singleton _ _) hcan (by simpa using hok) hOrig hnoIn (by simpa using hve)
+    v_inner ty_in v_llbc outerEs (List.pairwise_singleton _ _) hcan (by simpa using hok) hOrig (by simpa using hve)
   refine hm.trans ?_
   iintro ⟨Hout, Hlist⟩
   icases (BigSepL.bigSepL_cons (PROP := IProp GF)).mp $$ Hlist with ⟨Hpipe, _⟩
   iframe Hout Hpipe
-
 
 end PendingSplitHelpers
 

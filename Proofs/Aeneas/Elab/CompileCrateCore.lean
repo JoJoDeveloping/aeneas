@@ -1,4 +1,4 @@
-import Proofs.Aeneas.Elab.GenTypes
+import Proofs.Aeneas.Elab.GenTypesCore
 import Proofs.Aeneas.Elab.TranslateDagAndLoops
 import Proofs.Aeneas.Sym.Gen.SubstInstSigFanout
 
@@ -33,7 +33,14 @@ namespace Aeneas.Elab
 
 open Aeneas.Sym
 open Aeneas.Sym.Checker
-open MiniRust.LLBC
+open MiniRust.LLBC (
+  TypeDeclId FunDeclId GlobalDeclId TraitDeclId TraitImplId VariantId FieldId
+  LocalId BbId TypeVarId ConstVarId TraitClauseId AssocTypeId AssocConstId MethodId
+  IntTy UIntTy IntegerTy IntegerValue ScalarTy TargetInfo RefKind BuiltinTy DbVar
+  OverflowMode BinOp BorrowKind BuiltinFunId NullOp DropKind ItemMeta MarkerTraits
+  GlobalReloc RawDiscriminator RawReprOptions RuntimeChecks
+)
+open MiniRust.LLBC.Reg
 open Aeneas.Std
 open Aeneas.ITree
 open _root_.ITree (Effect ITree ITreeF)
@@ -381,7 +388,7 @@ private theorem ccc_evalHiCarrierCore_builtinOrAuto {Eff : Effect.{0}}
   rw [evalHiCarrierCore.eq_def]
 
 private theorem ccc_evalHiCarrierCore_substGenerics_noClauses {Eff : _root_.ITree.Effect.{0}}
-    (krate : MiniRust.LLBC.Crate) {nt_p nc_p nt_c nc_c : Nat}
+    (krate : MiniRust.LLBC.Reg.Crate) {nt_p nc_p nt_c nc_c : Nat}
     (tyCarriers_p : Fin nt_p → Type) (constVals_p : Fin nc_p → Int) (layouts_p : Fin nt_p → RustLayout)
     (clauseDict_p? : TraitClauseId → Option (TraitClauseDict Eff krate tyCarriers_p constVals_p layouts_p))
     (tyCarriers_c : Fin nt_c → Type) (constVals_c : Fin nc_c → Int) (layouts_c : Fin nt_c → RustLayout)
@@ -501,7 +508,7 @@ private theorem ccc_evalHiCarrierCore_substGenerics_noClauses {Eff : _root_.ITre
 termination_by sizeOf t
 
 private theorem ccc_evalHiCarrier_substSymTy_noClauses {Eff : _root_.ITree.Effect.{0}}
-    (krate : MiniRust.LLBC.Crate) (fd_poly fd_inst : MiniRust.LLBC.FunDecl) (gs : Gen.GenSubst)
+    (krate : MiniRust.LLBC.Reg.Crate) (fd_poly fd_inst : MiniRust.LLBC.Reg.FunDecl) (gs : Gen.GenSubst)
     (hnt_le : fd_poly.generics.numTypes ≤ gs.numTypes)
     (tyCarriers_c : Fin fd_inst.generics.numTypes → Type) (constVals_c : Fin fd_inst.generics.numConsts → Int)
     (layouts_c : Fin fd_inst.generics.numTypes → RustLayout) (dicts_c : TraitDictTuple Eff krate fd_inst tyCarriers_c constVals_c layouts_c)
@@ -895,6 +902,15 @@ def mkCrateL1Env {Eff : Effect.{0}} (krate : Crate) (fd : FunDecl)
     (aliasFuel : Nat := 64) :
     CrateL1Env Eff krate fd (mkCrateAdtCarrierMap krate 16) aliasFuel where
   adtCodecOf := fun tc cv _ dicts => mkCrateAdtCodec krate 16 fd tc cv dicts
+  copyOracleOf := fun _ _ _ _ _ => false
+  sglobOf := fun _ _ _ _ => StaticGlobalSig.empty _
+
+/-- Build the crate-level `CrateL1Env` with an external container carrier map `extAdtMap`
+    (e.g. `stdAocExtAdtMap krate` for `VecDeque`, `BinaryHeap`, `HashMap`, `BTreeMap`). -/
+def mkCrateL1EnvWithExt {Eff : Effect.{0}} (krate : Crate) (fd : FunDecl)
+    (extAdtMap : AdtCarrierMap := fun _ _ _ => none) (aliasFuel : Nat := 64) :
+    CrateL1Env Eff krate fd (mkCrateAdtCarrierMapWithExt krate 16 extAdtMap) aliasFuel where
+  adtCodecOf := fun tc cv _ dicts => mkCrateAdtCodecWithExt krate 16 extAdtMap fd tc cv dicts
   copyOracleOf := fun _ _ _ _ _ => false
   sglobOf := fun _ _ _ _ => StaticGlobalSig.empty _
 
@@ -1646,11 +1662,13 @@ mutual
         let it ← cccSymTyTerm fuel' i; let kt ← cccRefKindTerm k
         `(Aeneas.Sym.SymTy.rawPtr $it $kt)
       | .pattern b p => do
-        let bt ← cccSymTyTerm fuel' b; let pt ← Lean.PrettyPrinter.delab (toExpr p)
-        `(Aeneas.Sym.SymTy.pattern $bt $pt)
+        let bt ← cccSymTyTerm fuel' b
+        let pt ← withOptions (fun o => o.setBool `pp.fullNames true) (Lean.PrettyPrinter.delab (toExpr p))
+        `(Aeneas.Sym.SymTy.pattern $bt ($pt : _root_.MiniRust.LLBC.TypePattern))
       | .fnDef fp rs => do
-        let fpt ← Lean.PrettyPrinter.delab (toExpr fp); let rst ← cccRegionListTerm rs
-        `(Aeneas.Sym.SymTy.fnDef $fpt $rst)
+        let fpt ← withOptions (fun o => o.setBool `pp.fullNames true) (Lean.PrettyPrinter.delab (toExpr fp))
+        let rst ← cccRegionListTerm rs
+        `(Aeneas.Sym.SymTy.fnDef ($fpt : _root_.MiniRust.LLBC.FnPtr) $rst)
       | .fnPtr ins out => do
         let inst ← cccListTerm (← ins.mapM (cccSymTyTerm fuel'))
         let outt ← cccSymTyTerm fuel' out
@@ -1692,7 +1710,9 @@ private def cccSymValTerm (fuel : Nat) (v : SymVal) : TermElabM Term := do
       let itt ← cccIntegerTyTerm it; let nt ← cccIntTerm n
       `(Aeneas.Sym.SymVal.int $itt $nt)
     | .char c => do let cl := cccNatTerm c.toNat; `(Aeneas.Sym.SymVal.char (Char.ofNat $cl))
-    | .fnDef fp => do let fpt ← Lean.PrettyPrinter.delab (toExpr fp); `(Aeneas.Sym.SymVal.fnDef $fpt)
+    | .fnDef fp => do
+      let fpt ← withOptions (fun o => o.setBool `pp.fullNames true) (Lean.PrettyPrinter.delab (toExpr fp))
+      `(Aeneas.Sym.SymVal.fnDef ($fpt : _root_.MiniRust.LLBC.FnPtr))
     | .tuple fs => do
       let fst ← cccListTerm (← fs.mapM (cccSymValTerm fuel'))
       `(Aeneas.Sym.SymVal.tuple $fst)
@@ -2044,7 +2064,10 @@ private def emitCertifyCrateCommands (krate : Crate)
 
   let crateTerm : Term ← match crateSource with
     | .inl cid => pure cid
-    | .inr _ => liftTermElabM (Lean.PrettyPrinter.delab (toExpr krate))
+    | .inr _ =>
+      let stx ← liftTermElabM (withOptions (fun o => o.setBool `pp.fullNames true)
+        (Lean.PrettyPrinter.delab (toExpr krate)))
+      liftMacroM ``(($stx : _root_.MiniRust.LLBC.Reg.Crate))
 
   let safeFunIds := match safeFunIds? with
     | some ids => ids
@@ -2066,7 +2089,7 @@ private def emitCertifyCrateCommands (krate : Crate)
     let cert : SymBodyCert :=
       match mkInitSymResult? krate fd 64 with
       | some initRes =>
-        match prepFinalSymDag? krate opaqueAdts initRes cert₀.preRetState cert₀.prepFuel with
+        match prepFinalSymDag? krate opaqueAdts initRes cert₀.preRetState cert₀.prepFuel (fdLocalSymTyHint? krate 64 fd) with
         | some prepRes =>
           match cert₀.stmts.reverse with
           | .retPrep preReorg [] _ :: restRev =>
@@ -2095,10 +2118,10 @@ private def emitCertifyCrateCommands (krate : Crate)
 
   let mut cmds : Array (TSyntax `command) := #[]
   cmds := cmds.push (← liftMacroM `(command|
-    def $specId:ident (fd_caller : MiniRust.LLBC.FunDecl) : Aeneas.Sym.Checker.SymOracleSpec :=
+    def $specId:ident (fd_caller : MiniRust.LLBC.Reg.FunDecl) : Aeneas.Sym.Checker.SymOracleSpec :=
       Aeneas.Elab.mkCrateSymOracleSpec $crateTerm fd_caller 64 $opaqueFunsTerm $orderTerm))
   cmds := cmds.push (← liftMacroM `(command|
-    def $l1EnvId:ident {$effId:ident : _root_.ITree.Effect.{0}} (fd : MiniRust.LLBC.FunDecl) :
+    def $l1EnvId:ident {$effId:ident : _root_.ITree.Effect.{0}} (fd : MiniRust.LLBC.Reg.FunDecl) :
         Aeneas.Sym.CrateL1Env $effId $crateTerm fd $adtMapId 64 :=
       Aeneas.Elab.mkCrateL1Env $crateTerm fd 64))
 
@@ -2122,7 +2145,7 @@ private def emitCertifyCrateCommands (krate : Crate)
     let priorListTerm ← liftMacroM ``([$[$priorModelTerms],*])
 
     cmds := cmds.push (← liftMacroM `(command|
-      def $declId:ident : MiniRust.LLBC.FunDecl :=
+      def $declId:ident : MiniRust.LLBC.Reg.FunDecl :=
         Aeneas.Elab.cccGetFunDecl $crateTerm $fidLit))
     cmds := cmds.push (← liftMacroM `(command|
       private theorem $declEqId:ident :
@@ -2169,7 +2192,7 @@ private def emitCertifyCrateCommands (krate : Crate)
   let crateCalleeSpecsId := mkIdent `crateCalleeSpecs
   cmds := cmds.push (← liftMacroM `(command|
     noncomputable def $crateCalleeSpecsId:ident ($effId:ident : _root_.ITree.Effect.{0})
-        (fd_caller : MiniRust.LLBC.FunDecl) :
+        (fd_caller : MiniRust.LLBC.Reg.FunDecl) :
         Aeneas.Sym.CalleeSpecTable $effId $crateTerm fd_caller $adtMapId 64 :=
       Aeneas.Elab.mkCrateCalleeSpecTable $crateTerm fd_caller $adtMapId 64 $opaqueFunsTerm
         (fun _ _ => true) (fun {_ _ _ _ _ _} _ _ _ => pure ())
@@ -2218,15 +2241,15 @@ end CertifyCrateElab
 
 section MultiFnCrateCanaries
 
-private abbrev cccU64LLBC : MiniRust.LLBC.Ty := .Scalar (.Integer (.Unsigned .U64))
-private abbrev cccU32LLBC : MiniRust.LLBC.Ty := .Scalar (.Integer (.Unsigned .U32))
-private abbrev cccIsizeLLBC : MiniRust.LLBC.Ty := .Scalar (.Integer (.Signed .Isize))
-private abbrev cccUnitLLBC : MiniRust.LLBC.Ty :=
+private abbrev cccU64LLBC : MiniRust.LLBC.Reg.Ty := .Scalar (.Integer (.Unsigned .U64))
+private abbrev cccU32LLBC : MiniRust.LLBC.Reg.Ty := .Scalar (.Integer (.Unsigned .U32))
+private abbrev cccIsizeLLBC : MiniRust.LLBC.Reg.Ty := .Scalar (.Integer (.Signed .Isize))
+private abbrev cccUnitLLBC : MiniRust.LLBC.Reg.Ty :=
   .Adt { id := 9, generics := { regions := [], types := [], constGenerics := [], traitRefs := [] }, builtin := some (.Tuple 0) }
-private abbrev cccR (i : Nat) : MiniRust.LLBC.Region := .Var { depth := 0, id := i, isFree := true }
-private abbrev cccMut (r : MiniRust.LLBC.Region) (t : MiniRust.LLBC.Ty) : MiniRust.LLBC.Ty := .Ref t .Mut r
-private abbrev cccLoc (i : LocalId) (t : MiniRust.LLBC.Ty) : MiniRust.LLBC.Place := { kind := .Local i, ty := t }
-private abbrev cccDeref (p : MiniRust.LLBC.Place) (t : MiniRust.LLBC.Ty) : MiniRust.LLBC.Place :=
+private abbrev cccR (i : Nat) : MiniRust.LLBC.Reg.Region := .Var { depth := 0, id := i, isFree := true }
+private abbrev cccMut (r : MiniRust.LLBC.Reg.Region) (t : MiniRust.LLBC.Reg.Ty) : MiniRust.LLBC.Reg.Ty := .Ref t .Mut r
+private abbrev cccLoc (i : LocalId) (t : MiniRust.LLBC.Reg.Ty) : MiniRust.LLBC.Reg.Place := { kind := .Local i, ty := t }
+private abbrev cccDeref (p : MiniRust.LLBC.Reg.Place) (t : MiniRust.LLBC.Reg.Ty) : MiniRust.LLBC.Reg.Place :=
   { kind := .Projection p .Deref, ty := t }
 
 private def cccUnitRval : Rvalue :=
@@ -2237,9 +2260,9 @@ private def cccOptTref : TypeDeclRef :=
     generics := { regions := [], types := [cccMut (cccR 0) cccU32LLBC], constGenerics := [], traitRefs := [] }
     builtin := none }
 
-private def cccOptMutU32LLBC : MiniRust.LLBC.Ty := .Adt cccOptTref
+private def cccOptMutU32LLBC : MiniRust.LLBC.Reg.Ty := .Adt cccOptTref
 
-private def cccOptSomeFieldPl : MiniRust.LLBC.Place :=
+private def cccOptSomeFieldPl : MiniRust.LLBC.Reg.Place :=
   { kind := .Projection (cccLoc 1 cccOptMutU32LLBC) (.Field (some 1) 0)
     ty := cccMut (cccR 0) cccU32LLBC }
 
@@ -2267,7 +2290,7 @@ private def cccMultiFnCrate : Crate :=
   let tMutU32 := cccMut r0 cccU32LLBC
   let tMutU32R1 := cccMut r1 cccU32LLBC
   let tIn64 := cccMut r0 cccU64LLBC; let tOut64 := cccMut r2 cccU64LLBC
-  let tVar0 : MiniRust.LLBC.Ty := .TypeVar { depth := 0, id := 0 }
+  let tVar0 : MiniRust.LLBC.Reg.Ty := .TypeVar { depth := 0, id := 0 }
   let bumpFd : FunDecl :=
     { id := 0
       itemMeta := { name := "crate::bump_u32", shortName := "bump_u32", isLocal := true }

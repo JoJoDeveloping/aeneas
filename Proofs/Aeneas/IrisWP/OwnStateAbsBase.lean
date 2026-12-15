@@ -31,7 +31,7 @@ local stepindex Nat
 
 namespace Aeneas.Sym
 
-open _root_.MiniRust.LLBC
+open _root_.MiniRust.LLBC.Reg (Crate FunDecl)
 
 /-- Swap `ℓ₁ ↔ ℓ₂` on a single `BackSlotKey` (`.loan`, `.loanInner`, `.outerToPipe`). -/
 def BackSlotKey.swapLoan (ℓ₁ ℓ₂ : LLBC.Loan) : BackSlotKey → BackSlotKey
@@ -237,7 +237,13 @@ namespace Aeneas.IrisWP
 
 open _root_.Iris _root_.Iris.Std _root_.Iris.Algebra _root_.Iris.BI _root_.Iris.ProofMode
 open _root_.IrisITree
-open _root_.Specr _root_.MiniRust _root_.MiniRust.Poly _root_.MiniRust.Iris _root_.MiniRust.LLBC
+open _root_.Specr _root_.MiniRust _root_.MiniRust.Poly _root_.MiniRust.Iris
+open _root_.MiniRust.LLBC (TypeDeclId FunDeclId GlobalDeclId TraitDeclId TraitImplId VariantId
+  FieldId LocalId BbId TypeVarId ConstVarId TraitClauseId AssocTypeId AssocConstId MethodId IntTy
+  UIntTy IntegerTy IntegerValue ScalarTy TargetInfo RefKind BuiltinTy DbVar OverflowMode BinOp
+  BorrowKind BuiltinFunId NullOp DropKind ItemMeta MarkerTraits GlobalReloc RawDiscriminator
+  RawReprOptions RuntimeChecks TypePattern FnPtr)
+open _root_.MiniRust.LLBC.Reg (Crate FunDecl)
 open _root_.LLBC _root_.LLBC.Poly _root_.LLBC.IrisExt _root_.LLBC.Showcases
 open _root_.Aeneas.HiRel _root_.Aeneas.Stdlib _root_.Aeneas.Sym _root_.Aeneas.ITree
 
@@ -1129,6 +1135,7 @@ def SlotResEraseCoherent {krate : Crate} {fd : FunDecl}
   (∀ (ℓ : LLBC.Loan) (e₁ e₂ : SymTy) (len : Nat),
     activeLoan ℓ →
     (_heq : e₁.eqUpToRegions e₂ = true) → (her : e₁.eraseSlotTy = e₂.eraseSlotTy) →
+    (_hnb : e₂.hasBorrows = false) →
     ∀ (a₁ : ctx.carrier (.slice e₁)) (a₂ : ctx.carrier (.array e₂ len)),
       U (L ℓ) = some len →
       (cast (ctx.carrier_slice e₁) a₁).length = len →
@@ -1142,7 +1149,7 @@ theorem SlotResEraseCoherent_emp {krate : Crate} {fd : FunDecl}
     (ctx : PolyTyCtx Eff krate fd) (L : LLBC.Loan → LLBC.Loan) (U : LLBC.Loan → Option Nat)
     (activeLoan : LLBC.Loan → Prop := fun _ => True) :
     SlotResEraseCoherent (GF := GF) ctx (fun _ _ _ => iprop(emp)) L U activeLoan :=
-  ⟨fun _ _ _ _ _ _ _ => .rfl, fun _ _ _ _ _ _ _ _ _ _ _ _ => .rfl⟩
+  ⟨fun _ _ _ _ _ _ _ => .rfl, fun _ _ _ _ _ _ _ _ _ _ _ _ _ => .rfl⟩
 
 omit [Target T] [InvGS_gen hlc GF] [BasicMemGS T GF] [LLBCBaseGS GF] in
 theorem SlotResEraseCoherent.mono_active {krate : Crate} {fd : FunDecl}
@@ -1153,8 +1160,8 @@ theorem SlotResEraseCoherent.mono_active {krate : Crate} {fd : FunDecl}
     (h : SlotResEraseCoherent ctx slotRes L U act₁) :
     SlotResEraseCoherent ctx slotRes L U act₂ :=
   ⟨fun k τ₁ τ₂ hact heq her a₁ => h.1 k τ₁ τ₂ (fun ℓ hk => hmono ℓ (hact ℓ hk)) heq her a₁,
-   fun ℓ e₁ e₂ len hact heq her a₁ a₂ hU hlen hcast =>
-     h.2 ℓ e₁ e₂ len (hmono ℓ hact) heq her a₁ a₂ hU hlen hcast⟩
+   fun ℓ e₁ e₂ len hact heq her hnb a₁ a₂ hU hlen hcast =>
+     h.2 ℓ e₁ e₂ len (hmono ℓ hact) heq her hnb a₁ a₂ hU hlen hcast⟩
 
 omit [Target T] [InvGS_gen hlc GF] [BasicMemGS T GF] [LLBCBaseGS GF] in
 theorem SlotResEraseCoherent.precomp {krate : Crate} {fd : FunDecl}
@@ -1166,7 +1173,7 @@ theorem SlotResEraseCoherent.precomp {krate : Crate} {fd : FunDecl}
     (hf_loan : ∀ k ℓ', f k = .loan ℓ' → ∃ ℓ, k = .loan ℓ) :
     SlotResEraseCoherent ctx (slotRes.precomp f) L' U act₂ := by
   refine ⟨fun k τ₁ τ₂ hact heq her a₁ => h.1 (f k) τ₁ τ₂ (fun ℓ' hfk => ?_) (fun ℓ' hfk => ?_) her a₁,
-    fun ℓ e₁ e₂ len hact heq her a₁ a₂ hU hlen hcast => ?_⟩
+    fun ℓ e₁ e₂ len hact heq her hnb a₁ a₂ hU hlen hcast => ?_⟩
   · obtain ⟨ℓ, rfl⟩ := hf_loan k ℓ' hfk
     obtain ⟨ℓ'', ha'', hfl, _⟩ := hf ℓ (hact ℓ rfl)
     rw [hfk] at hfl; cases hfl; exact ha''
@@ -1174,7 +1181,7 @@ theorem SlotResEraseCoherent.precomp {krate : Crate} {fd : FunDecl}
     exact heq ℓ rfl
   · obtain ⟨ℓ', ha', hfl, hLl⟩ := hf ℓ hact
     dsimp only [SlotResMap.precomp]; rw [hfl]
-    exact h.2 ℓ' e₁ e₂ len ha' heq her a₁ a₂ (hLl ▸ hU) hlen hcast
+    exact h.2 ℓ' e₁ e₂ len ha' heq her hnb a₁ a₂ (hLl ▸ hU) hlen hcast
 
 private def loanSliceLenGuard {Eff : _root_.ITree.Effect.{0}} {krate : Crate} {fd : FunDecl}
     (ctx : PolyTyCtx Eff krate fd) (u : Option Nat) : (τ : SymTy) → ctx.carrier τ → Prop
@@ -1924,13 +1931,13 @@ theorem SlotResEntry_mutLoan_compat {krate : Crate} {fd : FunDecl}
       (τ₂.eqUpToRegions ty = true ∧ τ₂.eraseSlotTy = ty.eraseSlotTy) ∨
       (∃ e₁ e₂ len, τ₂ = .slice e₁ ∧ ty = .array e₂ len ∧
         e₁.eqUpToRegions e₂ = true ∧ e₁.eraseSlotTy = e₂.eraseSlotTy ∧
-        U (L ℓ) = some len ∧
+        e₂.hasBorrows = false ∧ U (L ℓ) = some len ∧
         (∀ H_elem, env.resolve? e₂ = some H_elem →
           (_root_.MiniRust.Ty.Array H_elem.semInterp.resolvedTy.ty (Int.ofNat len)).Wf T pc.env.prog)))
     (hact : activeLoan ℓ := by trivial) :
     SlotResEntry env ctx bridge L γt slotRes U (.loan ℓ) τ₂ m ⊢@{IProp GF}
       SlotResEntry env ctx bridge L γt slotRes U (.loan ℓ) ty m := by
-  rcases hcompat with ⟨heq, her⟩ | ⟨e₁, e₂, len, rfl, rfl, heq_el, her_el, hU_some, hwf_arr⟩
+  rcases hcompat with ⟨heq, her⟩ | ⟨e₁, e₂, len, rfl, rfl, heq_el, her_el, hnb_e2, hU_some, hwf_arr⟩
   · have href : (∀ e len, τ₂ ≠ .array e len) ∨ (∀ ρ inner kd, ty ≠ .ref ρ inner kd) := by
       cases τ₂ with
       | array e len =>
@@ -1991,7 +1998,7 @@ theorem SlotResEntry_mutLoan_compat {krate : Crate} {fd : FunDecl}
       rw [LoanMutSlotPayload_loan_none_eq env ctx bridge L γt slotRes U ℓ (.array e₂ len) a₂ hres_arr_none]
       dsimp only [loanSliceLenGuard]
       isplitr; · ipureintro; trivial
-      iapply (hRes.2 ℓ e₁ e₂ len hact heq_el her_el a₁ a₂ hU_some hlen_a1 ha2_cast); iexact Hs
+      iapply (hRes.2 ℓ e₁ e₂ len hact heq_el her_el hnb_e2 a₁ a₂ hU_some hlen_a1 ha2_cast); iexact Hs
     | some H_sl =>
       have h1 := resolveSymHiTyRel?_slice env e₁
       dsimp only [HiTypeEnv.resolve?] at hres_sl
@@ -2751,6 +2758,7 @@ theorem bindReleasedMutSyms?_some_of_outSymsSlotBag {krate : Crate} {fd : FunDec
       outSymsSlotBag env ctx bridge L γt slotRes U m outSyms ⊢@{IProp GF}
         ∃ Γ' : SymValEnv ctx,
           ⌜bindReleasedMutSyms? ctx m Γ outSyms = some Γ' ∧
+            Γ'.stat = Γ.stat ∧
             (∀ σ τ, (∀ p ∈ outSyms, p.2.1 ≠ σ) → Γ' σ τ = Γ σ τ)⌝ ∗
           ([∗list] p ∈ outSyms, ∃ a_l1 : ctx.carrier p.2.2,
             ⌜Γ' p.2.1 p.2.2 = some a_l1 ∧ SlotCarrierBridgeRel env ctx bridge p.2.2 a_l1⌝ ∗
@@ -2758,7 +2766,7 @@ theorem bindReleasedMutSyms?_some_of_outSymsSlotBag {krate : Crate} {fd : FunDec
   | [], Γ, _ => by
     iintro _; iexists Γ
     isplitr
-    · ipureintro; exact ⟨rfl, fun _ _ _ => rfl⟩
+    · ipureintro; exact ⟨rfl, rfl, fun _ _ _ => rfl⟩
     · iapply (BigSepL.bigSepL_nil (PROP := IProp GF)).mpr; itrivial
   | (ℓ, σ, ty) :: rest, Γ, hnd => by
     rw [List.map_cons, List.nodup_cons] at hnd
@@ -2774,11 +2782,11 @@ theorem bindReleasedMutSyms?_some_of_outSymsSlotBag {krate : Crate} {fd : FunDec
     have htl_entails := bindReleasedMutSyms?_some_of_outSymsSlotBag
       (env := env) (ctx := ctx) (bridge := bridge) (L := L) (γt := γt)
       (slotRes := slotRes) (U := U) (m := m) rest (Γ.insert σ ty a) hnd.2
-    icases htl_entails $$ Htl with ⟨%Γ', %⟨hb_tl, hpres_tl⟩, Hlist_tl⟩
+    icases htl_entails $$ Htl with ⟨%Γ', %⟨hb_tl, hstat_tl, hpres_tl⟩, Hlist_tl⟩
     iexists Γ'
     isplitr
     · ipureintro
-      refine ⟨?_, ?_⟩
+      refine ⟨?_, hstat_tl, ?_⟩
       · simp only [bindReleasedMutSyms?, hg]; exact hb_tl
       · intro σ₀ τ hne
         have hne_hd : σ₀ ≠ σ := fun heq => hne (ℓ, σ, ty) (.head _) heq.symm
@@ -2818,6 +2826,7 @@ theorem InterpAbsOutEntries_to_bindReleasedMutSyms? {krate : Crate} {fd : FunDec
     InterpAbsOutEntries env ctx bridge L Γ_t Γ_symB S γt slotRes U m es fs ⊢@{IProp GF}
       ∃ Γ' : SymValEnv ctx,
         ⌜bindReleasedMutSyms? ctx m Γ outSyms = some Γ' ∧
+          Γ'.stat = Γ.stat ∧
           (∀ σ τ, (∀ p ∈ outSyms, p.2.1 ≠ σ) → Γ' σ τ = Γ σ τ)⌝ ∗
         ([∗list] p ∈ outSyms, ∃ a_l1 : ctx.carrier p.2.2,
           ⌜Γ' p.2.1 p.2.2 = some a_l1 ∧ SlotCarrierBridgeRel env ctx bridge p.2.2 a_l1⌝ ∗

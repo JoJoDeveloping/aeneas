@@ -31,7 +31,14 @@ set_option relaxedAutoImplicit false
 namespace Aeneas.Sym.Checker
 
 open Aeneas.Sym
-open MiniRust.LLBC
+open MiniRust.LLBC (
+  TypeDeclId FunDeclId GlobalDeclId TraitDeclId TraitImplId VariantId FieldId
+  LocalId BbId TypeVarId ConstVarId TraitClauseId AssocTypeId AssocConstId MethodId
+  IntTy UIntTy IntegerTy IntegerValue ScalarTy TargetInfo RefKind BuiltinTy DbVar
+  OverflowMode BinOp BorrowKind BuiltinFunId NullOp DropKind ItemMeta MarkerTraits
+  GlobalReloc RawDiscriminator RawReprOptions RuntimeChecks
+)
+open MiniRust.LLBC.Reg
 
 /-! ## Section 1: Fresh ID Supply, `SymHole`/`MarkedSymState` Utilities, & Trace Helpers -/
 
@@ -156,14 +163,14 @@ def findLoanShrSymHole? (Ω : SymState) (ℓ : LLBC.Loan) : Option (SymHole × S
       (findLoanShrInVal? ℓ v).bind fun C =>
         let h := SymHole.localHole x C
         match h.read? Ω with
-        | some (.loanShr ℓ' snap) => if ℓ' == ℓ then some (h, snap) else none
+        | some (.loanShr ℓ' snap) => if ℓ' == ℓ && !h.insideLoanShr then some (h, snap) else none
         | _ => none
   loc?.orElse fun _ =>
     Ω.anons.toList.findSome? fun (u, v) =>
       (findLoanShrInVal? ℓ v).bind fun C =>
         let h := SymHole.anonHole u C
         match h.read? Ω with
-        | some (.loanShr ℓ' snap) => if ℓ' == ℓ then some (h, snap) else none
+        | some (.loanShr ℓ' snap) => if ℓ' == ℓ && !h.insideLoanShr then some (h, snap) else none
         | _ => none
 
 theorem findLoanShrSymHole?_spec {Ω : SymState} {ℓ : LLBC.Loan} {h : SymHole} {snap : SymVal}
@@ -177,7 +184,7 @@ theorem findLoanShrSymHole?_spec {Ω : SymState} {ℓ : LLBC.Loan} {h : SymHole}
       (findLoanShrInVal? ℓ v).bind fun C =>
         let h := SymHole.localHole x C
         match h.read? Ω with
-        | some (.loanShr ℓ' snap) => if ℓ' == ℓ then some (h, snap) else none
+        | some (.loanShr ℓ' snap) => if ℓ' == ℓ && !h.insideLoanShr then some (h, snap) else none
         | _ => none) with
   | some p =>
     rw [hloc] at hf; simp only [Option.orElse_some, Option.some.injEq] at hf; subst hf
@@ -190,7 +197,7 @@ theorem findLoanShrSymHole?_spec {Ω : SymState} {ℓ : LLBC.Loan} {h : SymHole}
       split at hread <;> try contradiction
       rename_i ℓ' snap' hr
       split at hread <;> try contradiction
-      rename_i heq; simp only [beq_iff_eq] at heq; subst heq
+      rename_i heq; simp only [Bool.and_eq_true, beq_iff_eq] at heq; rcases heq with ⟨rfl, _⟩
       injection hread with hEq; cases hEq; exact hr
   | none =>
     rw [hloc] at hf; simp only [Option.orElse_none] at hf
@@ -200,7 +207,7 @@ theorem findLoanShrSymHole?_spec {Ω : SymState} {ℓ : LLBC.Loan} {h : SymHole}
     split at hread <;> try contradiction
     rename_i ℓ' snap' hr
     split at hread <;> try contradiction
-    rename_i heq; simp only [beq_iff_eq] at heq; subst heq
+    rename_i heq; simp only [Bool.and_eq_true, beq_iff_eq] at heq; rcases heq with ⟨rfl, _⟩
     injection hread with hEq; cases hEq; exact hr
 
 theorem runStateRelTrace?_append {krate : Crate} {opaqueAdts : List TypeDeclId}
@@ -246,196 +253,6 @@ def mergeRegionVar (r₁ r₂ : RegionVar) : Option RegionVar :=
   else if r₂ == .erased then some r₁
   else none
 
-mutual
-  /-- Unify two `SymTraitRef`s up to `.erased` regions. -/
-  def mergeSymTraitRef? : SymTraitRef → SymTraitRef → Option SymTraitRef
-    | .clause c₁, .clause c₂ => if c₁ == c₂ then some (.clause c₁) else none
-    | .parentClause b₁ c₁, .parentClause b₂ c₂ =>
-      if c₁ == c₂ then (mergeSymTraitRef? b₁ b₂).map (.parentClause · c₁) else none
-    | .itemClause b₁ a₁ c₁, .itemClause b₂ a₂ c₂ =>
-      if a₁ == a₂ && c₁ == c₂ then (mergeSymTraitRef? b₁ b₂).map (.itemClause · a₁ c₁) else none
-    | .traitImpl i₁ rs₁ ts₁ cs₁ trs₁, .traitImpl i₂ rs₂ ts₂ cs₂ trs₂ =>
-      if i₁ == i₂ && cs₁ == cs₂ && rs₁.length == rs₂.length then do
-        let rs ← mergeRegionList? rs₁ rs₂
-        let ts ← mergeSymTyList? ts₁ ts₂
-        let trs ← mergeSymTraitRefList? trs₁ trs₂
-        return .traitImpl i₁ rs ts cs₁ trs
-      else none
-    | .builtinOrAuto t₁ as₁, .builtinOrAuto t₂ as₂ =>
-      if t₁ == t₂ then (mergeAssocList? as₁ as₂).map (.builtinOrAuto t₁ ·) else none
-    | .selfId, .selfId => some .selfId
-    | _, _ => none
-  termination_by tr => sizeOf tr
-
-  /-- Merge two `SymTy`s preserving non-erased region annotations from either side. -/
-  def mergeSymTy? : SymTy → SymTy → Option SymTy
-    | .scalar s₁, .scalar s₂ => if s₁ == s₂ then some (.scalar s₁) else none
-    | .tuple es₁, .tuple es₂ => (mergeSymTyList? es₁ es₂).map .tuple
-    | .array e₁ l₁, .array e₂ l₂ =>
-      if l₁ == l₂ then (mergeSymTy? e₁ e₂).map (.array · l₁) else none
-    | .slice e₁, .slice e₂ => (mergeSymTy? e₁ e₂).map .slice
-    | .adt i₁ rs₁ ts₁ cs₁ trs₁, .adt i₂ rs₂ ts₂ cs₂ trs₂ =>
-      if i₁ == i₂ && cs₁ == cs₂ && rs₁.length == rs₂.length then do
-        let rs ← mergeRegionList? rs₁ rs₂
-        let ts ← mergeSymTyList? ts₁ ts₂
-        let trs ← mergeSymTraitRefList? trs₁ trs₂
-        return .adt i₁ rs ts cs₁ trs
-      else none
-    | .box e₁, .box e₂ => (mergeSymTy? e₁ e₂).map .box
-    | .ref r₁ e₁ k₁, .ref r₂ e₂ k₂ =>
-      if k₁ == k₂ then do
-        let r ← mergeRegionVar r₁ r₂
-        let e ← mergeSymTy? e₁ e₂
-        return .ref r e k₁
-      else none
-    | .rawPtr e₁ k₁, .rawPtr e₂ k₂ =>
-      if k₁ == k₂ then (mergeSymTy? e₁ e₂).map (.rawPtr · k₁) else none
-    | .pattern b₁ p₁, .pattern b₂ p₂ =>
-      if p₁ == p₂ then (mergeSymTy? b₁ b₂).map (.pattern · p₁) else none
-    | .fnDef f₁ rs₁, .fnDef f₂ rs₂ =>
-      if f₁ == f₂ then (mergeRegionList? rs₁ rs₂).map (.fnDef f₁ ·) else none
-    | .fnPtr ins₁ o₁, .fnPtr ins₂ o₂ => do
-      let ins ← mergeSymTyList? ins₁ ins₂
-      let o ← mergeSymTy? o₁ o₂
-      return .fnPtr ins o
-    | .typeVar v₁, .typeVar v₂ => if v₁ == v₂ then some (.typeVar v₁) else none
-    | .traitType tr₁ a₁, .traitType tr₂ a₂ =>
-      if a₁ == a₂ then (mergeSymTraitRef? tr₁ tr₂).map (.traitType · a₁) else none
-    | .never, .never => some .never
-    | _, _ => none
-  termination_by t => sizeOf t
-
-  private def mergeRegionList? : List RegionVar → List RegionVar → Option (List RegionVar)
-    | [], [] => some []
-    | r₁ :: rs₁, r₂ :: rs₂ => do
-      return (← mergeRegionVar r₁ r₂) :: (← mergeRegionList? rs₁ rs₂)
-    | _, _ => none
-
-  private def mergeSymTyList? : List SymTy → List SymTy → Option (List SymTy)
-    | [], [] => some []
-    | t₁ :: ts₁, t₂ :: ts₂ => do
-      return (← mergeSymTy? t₁ t₂) :: (← mergeSymTyList? ts₁ ts₂)
-    | _, _ => none
-  termination_by xs => sizeOf xs
-
-  private def mergeSymTraitRefList? : List SymTraitRef → List SymTraitRef → Option (List SymTraitRef)
-    | [], [] => some []
-    | r₁ :: rs₁, r₂ :: rs₂ => do
-      return (← mergeSymTraitRef? r₁ r₂) :: (← mergeSymTraitRefList? rs₁ rs₂)
-    | _, _ => none
-  termination_by xs => sizeOf xs
-
-  private def mergeAssocList? :
-      List (AssocTypeId × SymTy) → List (AssocTypeId × SymTy) → Option (List (AssocTypeId × SymTy))
-    | [], [] => some []
-    | (a₁, t₁) :: xs₁, (a₂, t₂) :: xs₂ =>
-      if a₁ == a₂ then do
-        return (a₁, ← mergeSymTy? t₁ t₂) :: (← mergeAssocList? xs₁ xs₂)
-      else none
-    | _, _ => none
-  termination_by xs => sizeOf xs
-end
-
-/-- Partial generic bindings extracted from matching variant/struct field templates against inferred types. -/
-structure PartialAdtBinding where
-  regs : Std.ExtTreeMap Nat RegionVar compare := ∅
-  tys  : Std.ExtTreeMap TypeVarId SymTy compare := ∅
-
-private def PartialAdtBinding.bindRegion (b : PartialAdtBinding) (id : Nat) (r : RegionVar) :
-    Option PartialAdtBinding :=
-  match b.regs[id]? with
-  | none => some { b with regs := b.regs.insert id r }
-  | some r₀ => (mergeRegionVar r₀ r).map fun r' => { b with regs := b.regs.insert id r' }
-
-private def PartialAdtBinding.bindType (b : PartialAdtBinding) (vid : TypeVarId) (ty : SymTy) :
-    Option PartialAdtBinding :=
-  match b.tys[vid]? with
-  | none => some { b with tys := b.tys.insert vid ty }
-  | some ty₀ => (mergeSymTy? ty₀ ty).map fun ty' => { b with tys := b.tys.insert vid ty' }
-
-private def matchTemplateRegion (tmpl concrete : RegionVar) (b : PartialAdtBinding) :
-    Option PartialAdtBinding :=
-  match tmpl with
-  | .free id | .bound 0 id => b.bindRegion id concrete
-  | .erased => some b
-  | _ => if tmpl == concrete then some b else none
-
-private def unifyTemplateRegionList :
-    List RegionVar → List RegionVar → PartialAdtBinding → Option PartialAdtBinding
-  | [], [], b => some b
-  | r₁ :: rs₁, r₂ :: rs₂, b => (matchTemplateRegion r₁ r₂ b).bind (unifyTemplateRegionList rs₁ rs₂)
-  | _, _, _ => none
-
-mutual
-  /-- Unify a generic field template `tmpl` (with `.typeVar` / `.free` parameters) against a
-      concrete `SymTy` to extract `PartialAdtBinding`. -/
-  def unifyTemplateTy (tmpl concrete : SymTy) (b : PartialAdtBinding) : Option PartialAdtBinding :=
-    match tmpl, concrete with
-    | .typeVar vid, _ => b.bindType vid concrete
-    | .scalar s₁, .scalar s₂ => if s₁ == s₂ then some b else none
-    | .never, .never => some b
-    | .box t₁, .box t₂ => unifyTemplateTy t₁ t₂ b
-    | .slice t₁, .slice t₂ => unifyTemplateTy t₁ t₂ b
-    | .array t₁ l₁, .array t₂ l₂ => if l₁ == l₂ then unifyTemplateTy t₁ t₂ b else none
-    | .rawPtr t₁ k₁, .rawPtr t₂ k₂ => if k₁ == k₂ then unifyTemplateTy t₁ t₂ b else none
-    | .pattern t₁ p₁, .pattern t₂ p₂ => if p₁ == p₂ then unifyTemplateTy t₁ t₂ b else none
-    | .ref r₁ t₁ k₁, .ref r₂ t₂ k₂ =>
-      if k₁ == k₂ then (matchTemplateRegion r₁ r₂ b).bind (unifyTemplateTy t₁ t₂) else none
-    | .tuple ts₁, .tuple ts₂ => unifyTemplateList ts₁ ts₂ b
-    | .adt i₁ rs₁ ts₁ cs₁ _, .adt i₂ rs₂ ts₂ cs₂ _ =>
-      if i₁ == i₂ && cs₁ == cs₂ && rs₁.length == rs₂.length && ts₁.length == ts₂.length then
-        (unifyTemplateRegionList rs₁ rs₂ b).bind (unifyTemplateList ts₁ ts₂)
-      else none
-    | _, _ => if tmpl.eqUpToRegions concrete then some b else none
-  termination_by sizeOf tmpl
-
-  private def unifyTemplateList : List SymTy → List SymTy → PartialAdtBinding → Option PartialAdtBinding
-    | [], [], b => some b
-    | t₁ :: ts₁, t₂ :: ts₂, b =>
-      (unifyTemplateTy t₁ t₂ b).bind (unifyTemplateList ts₁ ts₂)
-    | _, _, _ => none
-  termination_by ts => sizeOf ts
-end
-
-/-- Merge two `PartialAdtBinding`s across two branches. -/
-def mergeAdtBindings? (b₁ b₂ : PartialAdtBinding) : Option PartialAdtBinding := do
-  let mut acc := b₁
-  for (id, r) in b₂.regs.toList do
-    acc ← acc.bindRegion id r
-  for (vid, ty) in b₂.tys.toList do
-    acc ← acc.bindType vid ty
-  return acc
-
-/-- Materialize an `.adt` `SymTy` from `td : TypeDecl` and `PartialAdtBinding`, using `tyHint?` for
-    any unconstrained type/region arguments. -/
-def finalizeAdtTy? (td : TypeDecl) (tyId : TypeDeclId) (b : PartialAdtBinding)
-    (tyHint? : Option SymTy := none) : Option SymTy := do
-  let hintRs := match tyHint? with | some (.adt id' rs _ _ _) => if id' == tyId then rs else [] | _ => []
-  let hintTs := match tyHint? with | some (.adt id' _ ts _ _) => if id' == tyId then ts else [] | _ => []
-  let hintCs := match tyHint? with | some (.adt id' _ _ cs _) => if id' == tyId then cs else [] | _ => []
-  let hintTrs := match tyHint? with | some (.adt id' _ _ _ trs) => if id' == tyId then trs else [] | _ => []
-  let regArgs := (List.range td.generics.numRegions).map fun i =>
-    ((b.regs[i]?).orElse (fun _ => hintRs[i]?)).getD .erased
-  let rec collectTys : List Nat → Option (List SymTy)
-    | [] => some []
-    | i :: rest => do
-      let ty ← (b.tys[i]?).orElse (fun _ => hintTs[i]?)
-      let tl ← collectTys rest
-      return ty :: tl
-  let tyArgs ← collectTys (List.range td.generics.numTypes)
-  if hintCs.length == td.generics.numConsts && hintTrs.length == td.generics.numTraitClauses then
-    return .adt tyId regArgs tyArgs hintCs hintTrs
-  else if td.generics.numConsts == 0 && td.generics.numTraitClauses == 0 then
-    return .adt tyId regArgs tyArgs [] []
-  else none
-
-private def unifyFieldPairs? :
-    List SymTy → List SymTy → PartialAdtBinding → Option PartialAdtBinding
-  | [], [], acc => some acc
-  | tmpl :: ts, infTy :: is', acc =>
-    (unifyTemplateTy tmpl infTy acc).bind (unifyFieldPairs? ts is')
-  | _, _, _ => none
-
 private def jcIntToConstExpr (n : Int) : ConstExpr :=
   { kind := .Integer { ty := .Unsigned .Usize, value := n }, ty := .Scalar (.Integer (.Unsigned .Usize)) }
 
@@ -463,74 +280,405 @@ private def jcIsOpaqueOrPackedAdt (td : TypeDecl) : Bool :=
      td.itemMeta.name == "core::pin::UnsafePinned")) ||
   jcIsPackedTypeDecl td
 
+private def jcStructFieldTemplates? (krate : Crate) (opaqueAdts : List TypeDeclId)
+    (tyId : TypeDeclId) (cs : List Int) : Option (TypeDecl × List SymTy) := do
+  if opaqueAdts.contains tyId then none
+  let td ← (krate.typeDecls[tyId]?).join
+  if jcIsOpaqueOrPackedAdt td then none
+  match td.kind with
+  | .Struct fields =>
+    if cs.length != td.generics.numConsts then none
+    let tmpls ← SymTy.ofLLBCTyList? krate 16
+      (fields.map (jcSubstLLBCConsts cs ∘ FieldDecl.ty)) 0
+    return (td, tmpls)
+  | _ => none
+
+private def mergeRegionList? : List RegionVar → List RegionVar → Option (List RegionVar)
+  | [], [] => some []
+  | r₁ :: rs₁, r₂ :: rs₂ => do
+    return (← mergeRegionVar r₁ r₂) :: (← mergeRegionList? rs₁ rs₂)
+  | _, _ => none
+
+/-- Partial generic bindings extracted from matching variant/struct field templates against inferred types. -/
+structure PartialAdtBinding where
+  regs : Std.ExtTreeMap Nat RegionVar compare := ∅
+  tys  : Std.ExtTreeMap TypeVarId SymTy compare := ∅
+
+private def PartialAdtBinding.bindRegion (b : PartialAdtBinding) (id : Nat) (r : RegionVar) :
+    Option PartialAdtBinding :=
+  match b.regs[id]? with
+  | none => some { b with regs := b.regs.insert id r }
+  | some r₀ => (mergeRegionVar r₀ r).map fun r' => { b with regs := b.regs.insert id r' }
+
+private def matchTemplateRegion (tmpl concrete : RegionVar) (b : PartialAdtBinding) :
+    Option PartialAdtBinding :=
+  match tmpl with
+  | .free id | .bound 0 id => b.bindRegion id concrete
+  | .erased => some b
+  | _ => if tmpl == concrete then some b else none
+
+private def unifyTemplateRegionList :
+    List RegionVar → List RegionVar → PartialAdtBinding → Option PartialAdtBinding
+  | [], [], b => some b
+  | r₁ :: rs₁, r₂ :: rs₂, b => (matchTemplateRegion r₁ r₂ b).bind (unifyTemplateRegionList rs₁ rs₂)
+  | _, _, _ => none
+
+/-- Materialize an `.adt` `SymTy` from `td : TypeDecl` and `PartialAdtBinding`, using `tyHint?` for
+    any unconstrained type/region arguments. -/
+def finalizeAdtTy? (td : TypeDecl) (tyId : TypeDeclId) (b : PartialAdtBinding)
+    (tyHint? : Option SymTy := none) : Option SymTy := do
+  let hintStripped? := tyHint?.map SymTy.stripPatterns
+  let hintRs := match hintStripped? with | some (.adt id' rs _ _ _) => if id' == tyId then rs else [] | _ => []
+  let hintTs := match hintStripped? with | some (.adt id' _ ts _ _) => if id' == tyId then ts else [] | _ => []
+  let hintCs := match hintStripped? with | some (.adt id' _ _ cs _) => if id' == tyId then cs else [] | _ => []
+  let hintTrs := match hintStripped? with | some (.adt id' _ _ _ trs) => if id' == tyId then trs else [] | _ => []
+  let regArgs := (List.range td.generics.numRegions).map fun i =>
+    ((b.regs[i]?).orElse (fun _ => hintRs[i]?)).getD .erased
+  let rec collectTys : List Nat → Option (List SymTy)
+    | [] => some []
+    | i :: rest => do
+      let ty ← (b.tys[i]?).orElse (fun _ => hintTs[i]?)
+      let tl ← collectTys rest
+      return ty :: tl
+  let tyArgs ← collectTys (List.range td.generics.numTypes)
+  if hintCs.length == td.generics.numConsts && hintTrs.length == td.generics.numTraitClauses then
+    return .adt tyId regArgs tyArgs hintCs hintTrs
+  else if td.generics.numConsts == 0 && td.generics.numTraitClauses == 0 then
+    return .adt tyId regArgs tyArgs [] []
+  else none
+
+mutual
+  /-- Unify two `SymTraitRef`s up to `.erased` regions. -/
+  def mergeSymTraitRef? (krate : Crate) (opaqueAdts : List TypeDeclId := []) (fuel : Nat := 32) :
+      SymTraitRef → SymTraitRef → Option SymTraitRef
+    | tr₁, tr₂ =>
+      match fuel with
+      | 0 => none
+      | fuel' + 1 =>
+        match tr₁, tr₂ with
+        | .clause c₁, .clause c₂ => if c₁ == c₂ then some (.clause c₁) else none
+        | .parentClause b₁ c₁, .parentClause b₂ c₂ =>
+          if c₁ == c₂ then (mergeSymTraitRef? krate opaqueAdts fuel' b₁ b₂).map (.parentClause · c₁) else none
+        | .itemClause b₁ a₁ c₁, .itemClause b₂ a₂ c₂ =>
+          if a₁ == a₂ && c₁ == c₂ then (mergeSymTraitRef? krate opaqueAdts fuel' b₁ b₂).map (.itemClause · a₁ c₁) else none
+        | .traitImpl i₁ rs₁ ts₁ cs₁ trs₁, .traitImpl i₂ rs₂ ts₂ cs₂ trs₂ =>
+          if i₁ == i₂ && cs₁ == cs₂ && rs₁.length == rs₂.length then do
+            let rs ← mergeRegionList? rs₁ rs₂
+            let ts ← mergeSymTyList? krate opaqueAdts fuel' ts₁ ts₂
+            let trs ← mergeSymTraitRefList? krate opaqueAdts fuel' trs₁ trs₂
+            return .traitImpl i₁ rs ts cs₁ trs
+          else none
+        | .builtinOrAuto t₁ as₁, .builtinOrAuto t₂ as₂ =>
+          if t₁ == t₂ then (mergeAssocList? krate opaqueAdts fuel' as₁ as₂).map (.builtinOrAuto t₁ ·) else none
+        | .selfId, .selfId => some .selfId
+        | _, _ => none
+  termination_by fuel
+
+  /-- Merge two `SymTy`s preserving non-erased region annotations and struct/pattern hints
+      (`[P2-B112-1]`, `[P3-B116-1]`). -/
+  def mergeSymTy? (krate : Crate) (opaqueAdts : List TypeDeclId := []) (fuel : Nat := 32) :
+      SymTy → SymTy → Option SymTy
+    | t₁, t₂ =>
+      match fuel with
+      | 0 => none
+      | fuel' + 1 =>
+        match t₁, t₂ with
+        | .scalar s₁, .scalar s₂ => if s₁ == s₂ then some (.scalar s₁) else none
+        | .tuple es₁, .tuple es₂ => (mergeSymTyList? krate opaqueAdts fuel' es₁ es₂).map .tuple
+        | .array e₁ l₁, .array e₂ l₂ =>
+          if l₁ == l₂ then (mergeSymTy? krate opaqueAdts fuel' e₁ e₂).map (.array · l₁) else none
+        | .slice e₁, .slice e₂ => (mergeSymTy? krate opaqueAdts fuel' e₁ e₂).map .slice
+        | .adt i₁ rs₁ ts₁ cs₁ trs₁, .adt i₂ rs₂ ts₂ cs₂ trs₂ =>
+          if i₁ == i₂ && cs₁ == cs₂ && rs₁.length == rs₂.length then do
+            let rs ← mergeRegionList? rs₁ rs₂
+            let ts ← mergeSymTyList? krate opaqueAdts fuel' ts₁ ts₂
+            let trs ← mergeSymTraitRefList? krate opaqueAdts fuel' trs₁ trs₂
+            return .adt i₁ rs ts cs₁ trs
+          else none
+        | .tuple es₁, adt₂@(.adt tyId rs₂ ts₂ cs₂ trs₂) => do
+          let (td, tmpls) ← jcStructFieldTemplates? krate opaqueAdts tyId cs₂
+          if rs₂.length != td.generics.numRegions || ts₂.length != td.generics.numTypes ||
+             trs₂.length != td.generics.numTraitClauses || tmpls.length != es₁.length then none
+          let merged ← mergeSymTyList? krate opaqueAdts fuel' es₁ (tmpls.map (SymTy.substGenerics rs₂ ts₂ trs₂))
+          jcLiftTupleToHintAdtAux? krate opaqueAdts fuel' merged (some adt₂)
+        | adt₁@(.adt tyId rs₁ ts₁ cs₁ trs₁), .tuple es₂ => do
+          let (td, tmpls) ← jcStructFieldTemplates? krate opaqueAdts tyId cs₁
+          if rs₁.length != td.generics.numRegions || ts₁.length != td.generics.numTypes ||
+             trs₁.length != td.generics.numTraitClauses || tmpls.length != es₂.length then none
+          let merged ← mergeSymTyList? krate opaqueAdts fuel' (tmpls.map (SymTy.substGenerics rs₁ ts₁ trs₁)) es₂
+          jcLiftTupleToHintAdtAux? krate opaqueAdts fuel' merged (some adt₁)
+        | .box e₁, .box e₂ => (mergeSymTy? krate opaqueAdts fuel' e₁ e₂).map .box
+        | .ref r₁ e₁ k₁, .ref r₂ e₂ k₂ =>
+          if k₁ == k₂ then do
+            let r ← mergeRegionVar r₁ r₂
+            let e ← mergeSymTy? krate opaqueAdts fuel' e₁ e₂
+            return .ref r e k₁
+          else none
+        | .rawPtr e₁ k₁, .rawPtr e₂ k₂ =>
+          if k₁ == k₂ then (mergeSymTy? krate opaqueAdts fuel' e₁ e₂).map (.rawPtr · k₁) else none
+        | .pattern b₁ p₁, .pattern b₂ p₂ =>
+          if p₁ == p₂ then (mergeSymTy? krate opaqueAdts fuel' b₁ b₂).map (.pattern · p₁) else none
+        | .pattern b₁ p₁, o₂ => (mergeSymTy? krate opaqueAdts fuel' b₁ o₂).map (.pattern · p₁)
+        | o₁, .pattern b₂ p₂ => (mergeSymTy? krate opaqueAdts fuel' o₁ b₂).map (.pattern · p₂)
+        | .fnDef f₁ rs₁, .fnDef f₂ rs₂ =>
+          if f₁ == f₂ then (mergeRegionList? rs₁ rs₂).map (.fnDef f₁ ·) else none
+        | .fnPtr ins₁ o₁, .fnPtr ins₂ o₂ => do
+          let ins ← mergeSymTyList? krate opaqueAdts fuel' ins₁ ins₂
+          let o ← mergeSymTy? krate opaqueAdts fuel' o₁ o₂
+          return .fnPtr ins o
+        | .typeVar v₁, .typeVar v₂ => if v₁ == v₂ then some (.typeVar v₁) else none
+        | .traitType tr₁ a₁, .traitType tr₂ a₂ =>
+          if a₁ == a₂ then (mergeSymTraitRef? krate opaqueAdts fuel' tr₁ tr₂).map (.traitType · a₁) else none
+        | .never, .never => some .never
+        | _, _ => none
+  termination_by fuel
+
+  private def mergeSymTyList? (krate : Crate) (opaqueAdts : List TypeDeclId) (fuel : Nat) :
+      List SymTy → List SymTy → Option (List SymTy)
+    | [], [] => some []
+    | t₁ :: ts₁, t₂ :: ts₂ =>
+      match fuel with
+      | 0 => none
+      | fuel' + 1 => do
+        return (← mergeSymTy? krate opaqueAdts fuel' t₁ t₂) :: (← mergeSymTyList? krate opaqueAdts fuel' ts₁ ts₂)
+    | _, _ => none
+  termination_by fuel
+
+  private def mergeSymTraitRefList? (krate : Crate) (opaqueAdts : List TypeDeclId) (fuel : Nat) :
+      List SymTraitRef → List SymTraitRef → Option (List SymTraitRef)
+    | [], [] => some []
+    | r₁ :: rs₁, r₂ :: rs₂ =>
+      match fuel with
+      | 0 => none
+      | fuel' + 1 => do
+        return (← mergeSymTraitRef? krate opaqueAdts fuel' r₁ r₂) :: (← mergeSymTraitRefList? krate opaqueAdts fuel' rs₁ rs₂)
+    | _, _ => none
+  termination_by fuel
+
+  private def mergeAssocList? (krate : Crate) (opaqueAdts : List TypeDeclId) (fuel : Nat) :
+      List (AssocTypeId × SymTy) → List (AssocTypeId × SymTy) → Option (List (AssocTypeId × SymTy))
+    | [], [] => some []
+    | (a₁, t₁) :: xs₁, (a₂, t₂) :: xs₂ =>
+      match fuel with
+      | 0 => none
+      | fuel' + 1 =>
+        if a₁ == a₂ then do
+          return (a₁, ← mergeSymTy? krate opaqueAdts fuel' t₁ t₂) :: (← mergeAssocList? krate opaqueAdts fuel' xs₁ xs₂)
+        else none
+    | _, _ => none
+  termination_by fuel
+
+  private def jcBindType (krate : Crate) (opaqueAdts : List TypeDeclId) (fuel : Nat)
+      (b : PartialAdtBinding) (vid : TypeVarId) (ty : SymTy) : Option PartialAdtBinding :=
+    match fuel with
+    | 0 => none
+    | fuel' + 1 =>
+      match b.tys[vid]? with
+      | none => some { b with tys := b.tys.insert vid ty }
+      | some ty₀ => (mergeSymTy? krate opaqueAdts fuel' ty₀ ty).map fun ty' => { b with tys := b.tys.insert vid ty' }
+  termination_by fuel
+
+  private def unifyTemplateTyAux (krate : Crate) (opaqueAdts : List TypeDeclId) (fuel : Nat)
+      (tmpl concrete : SymTy) (b : PartialAdtBinding) : Option PartialAdtBinding :=
+    match fuel with
+    | 0 => none
+    | fuel' + 1 =>
+      match tmpl, concrete with
+      | .typeVar vid, _ => jcBindType krate opaqueAdts fuel' b vid concrete
+      | .scalar s₁, .scalar s₂ => if s₁ == s₂ then some b else none
+      | .never, .never => some b
+      | .box t₁, .box t₂ => unifyTemplateTyAux krate opaqueAdts fuel' t₁ t₂ b
+      | .slice t₁, .slice t₂ => unifyTemplateTyAux krate opaqueAdts fuel' t₁ t₂ b
+      | .array t₁ l₁, .array t₂ l₂ => if l₁ == l₂ then unifyTemplateTyAux krate opaqueAdts fuel' t₁ t₂ b else none
+      | .rawPtr t₁ k₁, .rawPtr t₂ k₂ => if k₁ == k₂ then unifyTemplateTyAux krate opaqueAdts fuel' t₁ t₂ b else none
+      | .pattern t₁ p₁, .pattern t₂ p₂ => if p₁ == p₂ then unifyTemplateTyAux krate opaqueAdts fuel' t₁ t₂ b else none
+      | .ref r₁ t₁ k₁, .ref r₂ t₂ k₂ =>
+        if k₁ == k₂ then (matchTemplateRegion r₁ r₂ b).bind (unifyTemplateTyAux krate opaqueAdts fuel' t₁ t₂) else none
+      | .tuple ts₁, .tuple ts₂ => unifyTemplateListAux krate opaqueAdts fuel' ts₁ ts₂ b
+      | .adt i₁ rs₁ ts₁ cs₁ _, .adt i₂ rs₂ ts₂ cs₂ _ =>
+        if i₁ == i₂ && cs₁ == cs₂ && rs₁.length == rs₂.length && ts₁.length == ts₂.length then
+          (unifyTemplateRegionList rs₁ rs₂ b).bind (unifyTemplateListAux krate opaqueAdts fuel' ts₁ ts₂)
+        else none
+      | _, _ => if tmpl.eqUpToRegions concrete then some b else none
+  termination_by fuel
+
+  private def unifyTemplateListAux (krate : Crate) (opaqueAdts : List TypeDeclId) (fuel : Nat) :
+      List SymTy → List SymTy → PartialAdtBinding → Option PartialAdtBinding
+    | [], [], b => some b
+    | t₁ :: ts₁, t₂ :: ts₂, b =>
+      match fuel with
+      | 0 => none
+      | fuel' + 1 =>
+        (unifyTemplateTyAux krate opaqueAdts fuel' t₁ t₂ b).bind
+          (unifyTemplateListAux krate opaqueAdts fuel' ts₁ ts₂)
+    | _, _, _ => none
+  termination_by fuel
+
+  private def jcLiftTupleToHintAdtAux? (krate : Crate) (opaqueAdts : List TypeDeclId) (fuel : Nat)
+      (infTys : List SymTy) (tyHint? : Option SymTy) : Option SymTy :=
+    match fuel with
+    | 0 => none
+    | fuel' + 1 => do
+      match tyHint?.map SymTy.stripPatterns with
+      | some (adtHint@(.adt tyId _ _ cs _)) =>
+        let (td, tmpls) ← jcStructFieldTemplates? krate opaqueAdts tyId cs
+        if tmpls.length != infTys.length then none
+        let b ← unifyTemplateListAux krate opaqueAdts fuel' tmpls infTys {}
+        finalizeAdtTy? td tyId b (some adtHint)
+      | _ => none
+  termination_by fuel
+end
+
+private def PartialAdtBinding.bindType (krate : Crate) (opaqueAdts : List TypeDeclId)
+    (b : PartialAdtBinding) (vid : TypeVarId) (ty : SymTy) : Option PartialAdtBinding :=
+  jcBindType krate opaqueAdts 32 b vid ty
+
+/-- Unify a generic field template `tmpl` (with `.typeVar` / `.free` parameters) against a
+    concrete `SymTy` to extract `PartialAdtBinding`. -/
+def unifyTemplateTy (krate : Crate) (opaqueAdts : List TypeDeclId)
+    (tmpl concrete : SymTy) (b : PartialAdtBinding) : Option PartialAdtBinding :=
+  unifyTemplateTyAux krate opaqueAdts 32 tmpl concrete b
+
+/-- Merge two `PartialAdtBinding`s across two branches. -/
+def mergeAdtBindings? (krate : Crate) (opaqueAdts : List TypeDeclId := [])
+    (b₁ b₂ : PartialAdtBinding) : Option PartialAdtBinding := do
+  let mut acc := b₁
+  for (id, r) in b₂.regs.toList do
+    acc ← acc.bindRegion id r
+  for (vid, ty) in b₂.tys.toList do
+    acc ← acc.bindType krate opaqueAdts vid ty
+  return acc
+
+private def unifyFieldPairs? (krate : Crate) (opaqueAdts : List TypeDeclId)
+    (ts is' : List SymTy) (acc : PartialAdtBinding) : Option PartialAdtBinding :=
+  unifyTemplateListAux krate opaqueAdts 32 ts is' acc
+
+private def jcTupleFieldHints (krate : Crate) (opaqueAdts : List TypeDeclId)
+    (tyHint? : Option SymTy) : List SymTy :=
+  match tyHint?.map SymTy.stripPatterns with
+  | some (.tuple ts) => ts
+  | some (.adt tyId rs ts cs trs) =>
+    match jcStructFieldTemplates? krate opaqueAdts tyId cs with
+    | some (td, tmpls) =>
+      if rs.length == td.generics.numRegions && ts.length == td.generics.numTypes &&
+         trs.length == td.generics.numTraitClauses then
+        tmpls.map (SymTy.substGenerics rs ts trs)
+      else []
+    | none => []
+  | _ => []
+
+private def jcLiftTupleToHintAdt? (krate : Crate) (opaqueAdts : List TypeDeclId)
+    (infTys : List SymTy) (tyHint? : Option SymTy) : Option SymTy :=
+  jcLiftTupleToHintAdtAux? krate opaqueAdts 32 infTys tyHint?
+
+private def jcRewrapPatternsFromHint : SymTy → SymTy → SymTy
+  | .pattern base pat, res =>
+    if res.eqUpToErasedRegions (.pattern base pat) then res
+    else .pattern (jcRewrapPatternsFromHint base res) pat
+  | _, res => res
+
+private def jcCanEvalAtPattern : SymVal → Bool
+  | .sym _ _ | .symB _ _ | .loanShr _ _ => false
+  | _ => true
+
+private def jcApplyPatternHint (krate : Crate) (opaqueAdts : List TypeDeclId)
+    (v : SymVal) (tyHint? : Option SymTy) (res : SymTy) : SymTy :=
+  match tyHint? with
+  | some (h@(.pattern _ _)) =>
+    if jcCanEvalAtPattern v then
+      let cand := jcRewrapPatternsFromHint h res
+      if cand.eqUpToErasedRegions h && valMatchesErasedTy krate opaqueAdts v cand then cand
+      else res
+    else res
+  | _ => res
+
+private def jcApplyPatternHint2 (krate : Crate) (opaqueAdts : List TypeDeclId)
+    (v₁ v₂ : SymVal) (tyHint? : Option SymTy) (res : SymTy) : SymTy :=
+  match tyHint? with
+  | some (h@(.pattern _ _)) =>
+    if jcCanEvalAtPattern v₁ && jcCanEvalAtPattern v₂ then
+      let cand := jcRewrapPatternsFromHint h res
+      if cand.eqUpToErasedRegions h &&
+         valMatchesErasedTy krate opaqueAdts v₁ cand &&
+         valMatchesErasedTy krate opaqueAdts v₂ cand then cand
+      else res
+    else res
+  | _ => res
+
 mutual
   /-- Infer a region-preserving `SymTy` for `v` in state `Ω` using `State.inferLoanRegion?` BFS
-      on borrow leaves and `krate.typeDecls` on enum variants. -/
+      on borrow leaves and `krate.typeDecls` / `tyHint?` on struct & enum ADTs (`[P2-B112-1]`). -/
   def inferValSymTy? (krate : Crate) (opaqueAdts : List TypeDeclId := [])
       (Ω : SymState) (v : SymVal) (tyHint? : Option SymTy := none) : Option SymTy :=
-    match v with
-    | .bool _ => some (.scalar .Bool)
-    | .int it _ => some (.scalar (.Integer it))
-    | .char _ => some (.scalar .Char)
-    | .fnDef fp => some (.fnDef fp (fp.generics.regions.map RegionVar.ofLLBCRegion))
-    | .boxDerefPtr _ innerTy => some (.rawPtr innerTy .Mut)
-    | .bot ty | .loanMut _ ty | .sym _ ty | .symB _ ty | .ignored ty => some ty
-    | .borrowMut ℓ inner => do
-      let hintInner? := match tyHint? with | some (.ref _ t .Mut) => some t | _ => none
-      let innerTy ← inferValSymTy? krate opaqueAdts Ω inner hintInner?
-      let hintReg := match tyHint? with | some (.ref r _ .Mut) => r | _ => .erased
-      let r := (inferLoanRegion? Ω ℓ).getD hintReg
-      return .ref r innerTy .Mut
-    | .loanShr _ snap => inferValSymTy? krate opaqueAdts Ω snap tyHint?
-    | .borrowShr ℓ ty =>
-      let hintReg := match tyHint? with | some (.ref r _ .Shared) => r | _ => .erased
-      let r := (inferLoanRegion? Ω ℓ).getD hintReg
-      some (.ref r ty .Shared)
-    | .borrowRes ℓ ty =>
-      let hintReg := match tyHint? with | some (.ref r _ .Mut) => r | _ => .erased
-      let r := (inferLoanRegion? Ω ℓ).getD hintReg
-      some (.ref r ty .Mut)
-    | .borrowFake ty => some (.ref .erased ty .Shared)
-    | .box inner =>
-      let hintInner? := match tyHint? with | some (.box t) => some t | _ => none
-      (inferValSymTy? krate opaqueAdts Ω inner hintInner?).map .box
-    | .array elemTy es => some (.array elemTy es.length)
-    | .slice elemTy _ => some (.slice elemTy)
-    | .tuple fs =>
-      let hintElems := match tyHint? with | some (.tuple ts) => ts | _ => []
-      (inferValSymTyList? krate opaqueAdts Ω fs hintElems).map .tuple
-    | .variant tyId vid _ fs =>
-      if opaqueAdts.contains tyId then none
-      else match (krate.typeDecls[tyId]?).join with
-      | none => none
-      | some td =>
-        if jcIsOpaqueOrPackedAdt td then none
-        else match td.kind with
-        | .Enum variants =>
-          match variants[vid]? with
-          | none => none
-          | some vd =>
-            let constArgs := match tyHint? with
-              | some (.adt id' _ _ cs _) =>
-                if id' == tyId && cs.length == td.generics.numConsts then cs else []
-              | _ => []
-            if constArgs.length != td.generics.numConsts then none
-            else
-              match SymTy.ofLLBCTyList? krate 16
-                (vd.fields.map (jcSubstLLBCConsts constArgs ∘ FieldDecl.ty)) 0 with
-              | none => none
-              | some tmpls =>
-                if tmpls.length != fs.length then none
-                else
-                  let hintArgs := match tyHint? with
-                    | some (.adt id' rs ts _ trs) =>
-                      if id' == tyId then tmpls.map (SymTy.substGenerics rs ts trs) else []
-                    | _ => []
-                  match inferValSymTyList? krate opaqueAdts Ω fs hintArgs with
-                  | none => none
-                  | some infTys =>
-                    (unifyFieldPairs? tmpls infTys {}).bind (finalizeAdtTy? td tyId · tyHint?)
-        | _ => none
+    let strippedHint? := tyHint?.map SymTy.stripPatterns
+    let raw? : Option SymTy :=
+      match v with
+      | .bool _ => some (.scalar .Bool)
+      | .int it _ => some (.scalar (.Integer it))
+      | .char _ => some (.scalar .Char)
+      | .fnDef fp => some (.fnDef fp [])
+      | .boxDerefPtr _ innerTy => some (.rawPtr innerTy .Mut)
+      | .bot ty | .loanMut _ ty | .sym _ ty | .symB _ ty | .ignored ty => some ty
+      | .borrowMut ℓ inner => do
+        let hintInner? := match strippedHint? with
+          | some (.ref _ t .Mut) | some (.rawPtr t .Mut) => some t
+          | _ => none
+        let innerTy ← inferValSymTy? krate opaqueAdts Ω inner hintInner?
+        let hintReg := match strippedHint? with | some (.ref r _ .Mut) => r | _ => .erased
+        let r := (inferLoanRegion? Ω ℓ).getD hintReg
+        return .ref r innerTy .Mut
+      | .loanShr _ snap => inferValSymTy? krate opaqueAdts Ω snap tyHint?
+      | .borrowShr ℓ ty =>
+        let hintReg := match strippedHint? with | some (.ref r _ .Shared) => r | _ => .erased
+        let r := (inferLoanRegion? Ω ℓ).getD hintReg
+        some (.ref r ty .Shared)
+      | .borrowRes ℓ ty =>
+        let hintReg := match strippedHint? with | some (.ref r _ .Mut) => r | _ => .erased
+        let r := (inferLoanRegion? Ω ℓ).getD hintReg
+        some (.ref r ty .Mut)
+      | .borrowFake ty => some (.ref .erased ty .Shared)
+      | .box inner =>
+        let hintInner? := match strippedHint? with | some (.box t) => some t | _ => none
+        (inferValSymTy? krate opaqueAdts Ω inner hintInner?).map .box
+      | .array elemTy es => some (.array elemTy es.length)
+      | .slice elemTy _ => some (.slice elemTy)
+      | .tuple fs =>
+        let hintElems := jcTupleFieldHints krate opaqueAdts tyHint?
+        (inferValSymTyList? krate opaqueAdts Ω fs hintElems).map fun infTys =>
+          (jcLiftTupleToHintAdt? krate opaqueAdts infTys tyHint?).getD (.tuple infTys)
+      | .variant tyId vid _ fs =>
+        if opaqueAdts.contains tyId then none
+        else match (krate.typeDecls[tyId]?).join with
+        | none => none
+        | some td =>
+          if jcIsOpaqueOrPackedAdt td then none
+          else match td.kind with
+          | .Enum variants =>
+            match variants[vid]? with
+            | none => none
+            | some vd =>
+              let constArgs := match strippedHint? with
+                | some (.adt id' _ _ cs _) =>
+                  if id' == tyId && cs.length == td.generics.numConsts then cs else []
+                | _ => []
+              if constArgs.length != td.generics.numConsts then none
+              else
+                match SymTy.ofLLBCTyList? krate 16
+                  (vd.fields.map (jcSubstLLBCConsts constArgs ∘ FieldDecl.ty)) 0 with
+                | none => none
+                | some tmpls =>
+                  if tmpls.length != fs.length then none
+                  else
+                    let hintArgs := match strippedHint? with
+                      | some (.adt id' rs ts _ trs) =>
+                        if id' == tyId then tmpls.map (SymTy.substGenerics rs ts trs) else []
+                      | _ => []
+                    match inferValSymTyList? krate opaqueAdts Ω fs hintArgs with
+                    | none => none
+                    | some infTys =>
+                      (unifyFieldPairs? krate opaqueAdts tmpls infTys {}).bind (finalizeAdtTy? td tyId · strippedHint?)
+          | _ => none
+    raw?.map (jcApplyPatternHint krate opaqueAdts v tyHint?)
   termination_by sizeOf v
 
   private def inferValSymTyList? (krate : Crate) (opaqueAdts : List TypeDeclId := [])
@@ -573,7 +721,7 @@ private def inferBranchVariantBinding? (krate : Crate) (opaqueAdts : List TypeDe
         | tmpl :: ts', f :: vs' =>
           match inferValSymTy? krate opaqueAdts Ω f hs.head? with
           | some infTy =>
-            (unifyTemplateTy tmpl infTy acc).bind (go ts' vs' (hs.drop 1))
+            (unifyTemplateTy krate opaqueAdts tmpl infTy acc).bind (go ts' vs' (hs.drop 1))
           | none =>
             match tmpl with
             | .typeVar _ => go ts' vs' (hs.drop 1) acc
@@ -592,61 +740,72 @@ def inferJoinSymBTy (krate : Crate) (opaqueAdts : List TypeDeclId := [])
   match fuel with
   | 0 => none
   | fuel' + 1 =>
-    match v₁, v₂ with
-    | .symB _ τ₁, .symB _ τ₂ => if τ₁ == τ₂ then some τ₁ else none
-    | .symB _ τ₁, _ =>
-      if valMatchesErasedTy krate opaqueAdts v₂ τ₁ then some τ₁ else none
-    | _, .symB _ τ₂ =>
-      if valMatchesErasedTy krate opaqueAdts v₁ τ₂ then some τ₂ else none
-    | .loanShr _ w₁, .loanShr _ w₂ => inferJoinSymBTy krate opaqueAdts Ω₁ Ω₂ w₁ w₂ tyHint? fuel'
-    | .loanShr _ w₁, _ => inferJoinSymBTy krate opaqueAdts Ω₁ Ω₂ w₁ v₂ tyHint? fuel'
-    | _, .loanShr _ w₂ => inferJoinSymBTy krate opaqueAdts Ω₁ Ω₂ v₁ w₂ tyHint? fuel'
-    | .variant tyId₁ vid₁ _ fs₁, .variant tyId₂ vid₂ _ fs₂ =>
-      if tyId₁ != tyId₂ then none
-      else do
-        let td ← (krate.typeDecls[tyId₁]?).join
-        let b₁ ← inferBranchVariantBinding? krate opaqueAdts Ω₁ tyId₁ vid₁ fs₁ tyHint?
-        let b₂ ← inferBranchVariantBinding? krate opaqueAdts Ω₂ tyId₂ vid₂ fs₂ tyHint?
-        let b ← mergeAdtBindings? b₁ b₂
-        finalizeAdtTy? td tyId₁ b tyHint?
-    | .tuple fs₁, .tuple fs₂ =>
-      if fs₁.length != fs₂.length then none
-      else
-        let hints := match tyHint? with | some (.tuple ts) => ts | _ => []
-        let rec go : List SymVal → List SymVal → List SymTy → Option (List SymTy)
-          | [], [], _ => some []
-          | a :: as', b :: bs', hs => do
-            let t ← inferJoinSymBTy krate opaqueAdts Ω₁ Ω₂ a b hs.head? fuel'
-            let ts ← go as' bs' (hs.drop 1)
-            return t :: ts
-          | _, _, _ => none
-        (go fs₁ fs₂ hints).map .tuple
-    | .box w₁, .box w₂ =>
-      let hint? := match tyHint? with | some (.box t) => some t | _ => none
-      (inferJoinSymBTy krate opaqueAdts Ω₁ Ω₂ w₁ w₂ hint? fuel').map .box
-    | .borrowMut ℓ₁ w₁, .borrowMut ℓ₂ w₂ => do
-      let hintInner? := match tyHint? with | some (.ref _ t .Mut) => some t | _ => none
-      let hintReg := match tyHint? with | some (.ref r _ .Mut) => r | _ => .erased
-      let r := ((inferLoanRegion? Ω₁ ℓ₁).orElse (fun _ => inferLoanRegion? Ω₂ ℓ₂)).getD hintReg
-      let innerTy ← inferJoinSymBTy krate opaqueAdts Ω₁ Ω₂ w₁ w₂ hintInner? fuel'
-      return .ref r innerTy .Mut
-    | .borrowShr ℓ₁ tb₁, .borrowShr ℓ₂ tb₂ => do
-      let hintReg := match tyHint? with | some (.ref r _ .Shared) => r | _ => .erased
-      let r := ((inferLoanRegion? Ω₁ ℓ₁).orElse (fun _ => inferLoanRegion? Ω₂ ℓ₂)).getD hintReg
-      let tb ← mergeSymTy? tb₁ tb₂
-      return .ref r tb .Shared
-    | .borrowRes ℓ₁ tb₁, .borrowRes ℓ₂ tb₂ => do
-      let hintReg := match tyHint? with | some (.ref r _ .Mut) => r | _ => .erased
-      let r := ((inferLoanRegion? Ω₁ ℓ₁).orElse (fun _ => inferLoanRegion? Ω₂ ℓ₂)).getD hintReg
-      let tb ← mergeSymTy? tb₁ tb₂
-      return .ref r tb .Mut
-    | _, _ =>
-      match inferValSymTy? krate opaqueAdts Ω₁ v₁ tyHint?,
-            inferValSymTy? krate opaqueAdts Ω₂ v₂ tyHint? with
-      | some t₁, some t₂ => mergeSymTy? t₁ t₂
-      | some t₁, none => if valMatchesErasedTy krate opaqueAdts v₂ t₁ then some t₁ else none
-      | none, some t₂ => if valMatchesErasedTy krate opaqueAdts v₁ t₂ then some t₂ else none
-      | none, none => none
+    let effHint? := tyHint?.orElse fun _ =>
+      match v₁.ty?, v₂.ty? with
+      | some (t@(.adt ..)), _ | _, some (t@(.adt ..))
+      | some (t@(.pattern ..)), _ | _, some (t@(.pattern ..)) => some t
+      | _, _ => none
+    let strippedHint? := effHint?.map SymTy.stripPatterns
+    let raw? : Option SymTy :=
+      match v₁, v₂ with
+      | .symB _ τ₁, .symB _ τ₂ => if τ₁ == τ₂ then some τ₁ else none
+      | .symB _ τ₁, _ =>
+        if valMatchesErasedTy krate opaqueAdts v₂ τ₁ then some τ₁ else none
+      | _, .symB _ τ₂ =>
+        if valMatchesErasedTy krate opaqueAdts v₁ τ₂ then some τ₂ else none
+      | .loanShr _ w₁, .loanShr _ w₂ => inferJoinSymBTy krate opaqueAdts Ω₁ Ω₂ w₁ w₂ effHint? fuel'
+      | .loanShr _ w₁, _ => inferJoinSymBTy krate opaqueAdts Ω₁ Ω₂ w₁ v₂ effHint? fuel'
+      | _, .loanShr _ w₂ => inferJoinSymBTy krate opaqueAdts Ω₁ Ω₂ v₁ w₂ effHint? fuel'
+      | .variant tyId₁ vid₁ _ fs₁, .variant tyId₂ vid₂ _ fs₂ =>
+        if tyId₁ != tyId₂ then none
+        else do
+          let td ← (krate.typeDecls[tyId₁]?).join
+          let b₁ ← inferBranchVariantBinding? krate opaqueAdts Ω₁ tyId₁ vid₁ fs₁ strippedHint?
+          let b₂ ← inferBranchVariantBinding? krate opaqueAdts Ω₂ tyId₂ vid₂ fs₂ strippedHint?
+          let b ← mergeAdtBindings? krate opaqueAdts b₁ b₂
+          finalizeAdtTy? td tyId₁ b strippedHint?
+      | .tuple fs₁, .tuple fs₂ =>
+        if fs₁.length != fs₂.length then none
+        else
+          let hints := jcTupleFieldHints krate opaqueAdts effHint?
+          let rec go : List SymVal → List SymVal → List SymTy → Option (List SymTy)
+            | [], [], _ => some []
+            | a :: as', b :: bs', hs => do
+              let t ← inferJoinSymBTy krate opaqueAdts Ω₁ Ω₂ a b hs.head? fuel'
+              let ts ← go as' bs' (hs.drop 1)
+              return t :: ts
+            | _, _, _ => none
+          (go fs₁ fs₂ hints).map fun infTys =>
+            (jcLiftTupleToHintAdt? krate opaqueAdts infTys effHint?).getD (.tuple infTys)
+      | .box w₁, .box w₂ =>
+        let hint? := match strippedHint? with | some (.box t) => some t | _ => none
+        (inferJoinSymBTy krate opaqueAdts Ω₁ Ω₂ w₁ w₂ hint? fuel').map .box
+      | .borrowMut ℓ₁ w₁, .borrowMut ℓ₂ w₂ => do
+        let hintInner? := match strippedHint? with
+          | some (.ref _ t .Mut) | some (.rawPtr t .Mut) => some t
+          | _ => none
+        let hintReg := match strippedHint? with | some (.ref r _ .Mut) => r | _ => .erased
+        let r := ((inferLoanRegion? Ω₁ ℓ₁).orElse (fun _ => inferLoanRegion? Ω₂ ℓ₂)).getD hintReg
+        let innerTy ← inferJoinSymBTy krate opaqueAdts Ω₁ Ω₂ w₁ w₂ hintInner? fuel'
+        return .ref r innerTy .Mut
+      | .borrowShr ℓ₁ tb₁, .borrowShr ℓ₂ tb₂ => do
+        let hintReg := match strippedHint? with | some (.ref r _ .Shared) => r | _ => .erased
+        let r := ((inferLoanRegion? Ω₁ ℓ₁).orElse (fun _ => inferLoanRegion? Ω₂ ℓ₂)).getD hintReg
+        let tb ← mergeSymTy? krate opaqueAdts 32 tb₁ tb₂
+        return .ref r tb .Shared
+      | .borrowRes ℓ₁ tb₁, .borrowRes ℓ₂ tb₂ => do
+        let hintReg := match strippedHint? with | some (.ref r _ .Mut) => r | _ => .erased
+        let r := ((inferLoanRegion? Ω₁ ℓ₁).orElse (fun _ => inferLoanRegion? Ω₂ ℓ₂)).getD hintReg
+        let tb ← mergeSymTy? krate opaqueAdts 32 tb₁ tb₂
+        return .ref r tb .Mut
+      | _, _ =>
+        match inferValSymTy? krate opaqueAdts Ω₁ v₁ effHint?,
+              inferValSymTy? krate opaqueAdts Ω₂ v₂ effHint? with
+        | some t₁, some t₂ => mergeSymTy? krate opaqueAdts 32 t₁ t₂
+        | some t₁, none => if valMatchesErasedTy krate opaqueAdts v₂ t₁ then some t₁ else none
+        | none, some t₂ => if valMatchesErasedTy krate opaqueAdts v₁ t₂ then some t₂ else none
+        | none, none => none
+    raw?.map (jcApplyPatternHint2 krate opaqueAdts v₁ v₂ effHint?)
 
 end TypeRecovery
 
@@ -861,6 +1020,8 @@ private def joinValLeafStep? (krate : Crate) (opaqueAdts : List TypeDeclId := []
       match inferJoinSymBTy krate opaqueAdts Ω₁ Ω₂ v₁ v₂ tyHint? with
       | some τ =>
         if !τ.hasBorrows &&
+           (!h₁.insideLoanShr || (match v₁, τ with | .sym _ _, .slice _ => false | .sym _ ty₁, _ => ty₁ == τ | _, _ => false)) &&
+           (!h₂.insideLoanShr || (match v₂, τ with | .sym _ _, .slice _ => false | .sym _ ty₂, _ => ty₂ == τ | _, _ => false)) &&
            valMatchesErasedTy krate opaqueAdts v₁ τ &&
            valMatchesErasedTy krate opaqueAdts v₂ τ then
           let (σ_j, sup') := sup.allocSym
@@ -920,9 +1081,13 @@ private def joinValLeafStep? (krate : Crate) (opaqueAdts : List TypeDeclId := []
         if ℓ₁ == ℓ₂ then
           if w₁ == w₂ then some (.loanShr ℓ₁ w₁, [], [], [], sup)
           else if w₁.isPlain && w₂.isPlain && w₁.hasNoLoansOrBorrows && w₂.hasNoLoansOrBorrows then
-            match inferJoinSymBTy krate opaqueAdts Ω₁ Ω₂ w₁ w₂ with
+            match inferJoinSymBTy krate opaqueAdts Ω₁ Ω₂ w₁ w₂ tyHint? with
             | some τ =>
               if !τ.hasBorrows &&
+                 (match w₁, w₂, τ with
+                  | _, _, .slice _ => false
+                  | .sym _ ty₁, .sym _ ty₂, _ => ty₁ == τ && ty₂ == τ
+                  | _, _, _ => false) &&
                  valMatchesErasedTy krate opaqueAdts w₁ τ &&
                  valMatchesErasedTy krate opaqueAdts w₂ τ then
                 let (σ_j, sup') := sup.allocSym
@@ -934,7 +1099,7 @@ private def joinValLeafStep? (krate : Crate) (opaqueAdts : List TypeDeclId := []
           else none
         else none
       | .loanShr ℓ₀ w₀, _ =>
-        if h₁.hasPhysicalPlace && h₂.hasPhysicalPlace &&
+        if h₁.hasPhysicalPlace && h₂.isLocal && h₂.ctx.hasNoSlice &&
            !v₂.isLoanShr && !v₂.isBot && !v₂.hasLoans && v₂.isPlain &&
            v₂.srHasNoBot && !v₂.hasResBorrow && !v₂.hasIgnored && v₂.hasNoSymB &&
            !h₁.insideLoanShr && !h₂.insideLoanShr && !Ω₂.hasLoan ℓ₀ &&
@@ -942,9 +1107,10 @@ private def joinValLeafStep? (krate : Crate) (opaqueAdts : List TypeDeclId := []
           if w₀ == v₂ then
             some (.loanShr ℓ₀ w₀, [], [], [.freshSharedLoan h₂ ℓ₀], sup)
           else
-            match inferJoinSymBTy krate opaqueAdts Ω₁ Ω₂ w₀ v₂ with
+            match inferJoinSymBTy krate opaqueAdts Ω₁ Ω₂ w₀ v₂ tyHint? with
             | some τ =>
               if !τ.hasBorrows &&
+                 (match w₀, τ with | _, .slice _ => false | .sym _ ty₀, _ => ty₀ == τ | _, _ => false) &&
                  valMatchesErasedTy krate opaqueAdts w₀ τ &&
                  valMatchesErasedTy krate opaqueAdts v₂ τ then
                 let (σ_j, sup') := sup.allocSym
@@ -955,7 +1121,7 @@ private def joinValLeafStep? (krate : Crate) (opaqueAdts : List TypeDeclId := []
             | none => none
         else none
       | _, .loanShr ℓ₀ w₀ =>
-        if h₁.hasPhysicalPlace && h₂.hasPhysicalPlace &&
+        if h₁.isLocal && h₁.ctx.hasNoSlice && h₂.hasPhysicalPlace &&
            !v₁.isLoanShr && !v₁.isBot && !v₁.hasLoans && v₁.isPlain &&
            v₁.srHasNoBot && !v₁.hasResBorrow && !v₁.hasIgnored && v₁.hasNoSymB &&
            !h₁.insideLoanShr && !h₂.insideLoanShr && !Ω₁.hasLoan ℓ₀ &&
@@ -963,9 +1129,10 @@ private def joinValLeafStep? (krate : Crate) (opaqueAdts : List TypeDeclId := []
           if v₁ == w₀ then
             some (.loanShr ℓ₀ w₀, [], [.freshSharedLoan h₁ ℓ₀], [], sup)
           else
-            match inferJoinSymBTy krate opaqueAdts Ω₁ Ω₂ v₁ w₀ with
+            match inferJoinSymBTy krate opaqueAdts Ω₁ Ω₂ v₁ w₀ tyHint? with
             | some τ =>
               if !τ.hasBorrows &&
+                 (match w₀, τ with | _, .slice _ => false | .sym _ ty₀, _ => ty₀ == τ | _, _ => false) &&
                  valMatchesErasedTy krate opaqueAdts v₁ τ &&
                  valMatchesErasedTy krate opaqueAdts w₀ τ then
                 let (σ_j, sup') := sup.allocSym
@@ -991,7 +1158,9 @@ mutual
         | fuel' + 1 =>
           match v₁, v₂ with
           | .borrowMut ℓ₁ w₁, .borrowMut ℓ₂ w₂ =>
-            let innerHint? := match tyHint? with | some (.ref _ t .Mut) => some t | _ => none
+            let innerHint? := match tyHint?.map SymTy.stripPatterns with
+              | some (.ref _ t .Mut) | some (.rawPtr t .Mut) => some t
+              | _ => none
             match joinVal? krate opaqueAdts fuel' sup Ω₁ Ω₂
                     (h₁.comp (.borrowMut ℓ₁ .hole)) (h₂.comp (.borrowMut ℓ₂ .hole))
                     w₁ w₂ innerHint? with
@@ -1023,13 +1192,14 @@ mutual
                 | _, _ => none
             | none => none
           | .box w₁, .box w₂ =>
-            let innerHint? := match tyHint? with | some (.box t) => some t | _ => none
+            let innerHint? := match tyHint?.map SymTy.stripPatterns with | some (.box t) => some t | _ => none
             (joinVal? krate opaqueAdts fuel' sup Ω₁ Ω₂ (h₁.comp (.box .hole)) (h₂.comp (.box .hole))
               w₁ w₂ innerHint?).map fun (w_j, absIn, tr₁In, tr₂In, sup1) =>
               (.box w_j, absIn, tr₁In, tr₂In, sup1)
+
           | .tuple fs₁, .tuple fs₂ =>
             if fs₁.length == fs₂.length then
-              let hints := match tyHint? with | some (.tuple ts) => ts | _ => []
+              let hints := jcTupleFieldHints krate opaqueAdts tyHint?
               let mkCtx (pre post : List SymVal) := SymValCtx.tuple pre .hole post
               (joinValList? krate opaqueAdts fuel' sup Ω₁ Ω₂ h₁ h₂ mkCtx [] fs₁ fs₂ hints).map
                 fun (fs_j, absAll, tr₁All, tr₂All, sup') =>
@@ -1042,7 +1212,7 @@ mutual
               | some td =>
                 if jcIsOpaqueOrPackedAdt td then none
                 else
-                  let hints := match tyHint? with
+                  let hints := match tyHint?.map SymTy.stripPatterns with
                     | some (.adt id' rs ts cs trs) =>
                       if id' == tid₁ && rs.length == td.generics.numRegions &&
                          ts.length == td.generics.numTypes && cs.length == td.generics.numConsts &&
@@ -1097,7 +1267,19 @@ mutual
   termination_by (fuel, sizeOf as')
 end
 
-private def joinLocalsAux? (krate : Crate) (opaqueAdts : List TypeDeclId := []) :
+/-- Look up the normalized static `SymTy` declared for local `x` in `fd.body` (`[P2-B112-1]`),
+    erasing body-local lifetime placeholders (`.body _ ↦ .erased`) while preserving signature regions. -/
+def fdLocalSymTyHint? (krate : Crate) (aliasFuel : Nat) (fd : FunDecl) (x : LocalId) : Option SymTy :=
+  fd.body.bind fun body =>
+    (body.locals.find? (·.index == x)).bind fun l =>
+      (SymTy.ofLLBCTy? krate aliasFuel l.ty).map fun ty =>
+        ty.substRegion fun
+          | .bound 0 id => .free id
+          | .body _ => .erased
+          | r => r
+
+private def joinLocalsAux? (krate : Crate) (opaqueAdts : List TypeDeclId := [])
+    (localTyHint? : LocalId → Option SymTy := fun _ => none) :
     SymState → SymState → List MarkedRegionAbs → List StateRelStep → List StateRelStep →
     FreshSupply → List (LocalId × LocalSlot) →
     Option (SymState × SymState × MarkedSymState × List StateRelStep × List StateRelStep × FreshSupply)
@@ -1113,10 +1295,10 @@ private def joinLocalsAux? (krate : Crate) (opaqueAdts : List TypeDeclId := []) 
     | some slot₂ =>
       match slot₁, slot₂ with
       | .dead ty₁, .dead ty₂ =>
-        if ty₁ == ty₂ then joinLocalsAux? krate opaqueAdts cur₁ cur₂ absAcc trace₁ trace₂ s rest else none
+        if ty₁ == ty₂ then joinLocalsAux? krate opaqueAdts localTyHint? cur₁ cur₂ absAcc trace₁ trace₂ s rest else none
       | .live v₁, .live v₂ =>
         let h := SymHole.localHole x .hole
-        match joinVal? krate opaqueAdts 16 s cur₁ cur₂ h h v₁ v₂ with
+        match joinVal? krate opaqueAdts 16 s cur₁ cur₂ h h v₁ v₂ (localTyHint? x) with
         | none => none
         | some (_, newAbs, stepTr₁, stepTr₂, s') =>
           match applyStepsAcc? krate opaqueAdts cur₁ trace₁ stepTr₁,
@@ -1124,19 +1306,20 @@ private def joinLocalsAux? (krate : Crate) (opaqueAdts : List TypeDeclId := []) 
           | some (Ω₁', tr₁'), some (Ω₂', tr₂') =>
             let absAcc' := absAcc ++ newAbs
             let s'' := s'.syncWithStates Ω₁' Ω₂' (absAcc'.map MarkedRegionAbs.id)
-            joinLocalsAux? krate opaqueAdts Ω₁' Ω₂' absAcc' tr₁' tr₂' s'' rest
+            joinLocalsAux? krate opaqueAdts localTyHint? Ω₁' Ω₂' absAcc' tr₁' tr₂' s'' rest
           | _, _ => none
       | _, _ => none
 
 /-- Join all live/dead local slots of `Ω₁` and `Ω₂`, updating `Ω₁`, `Ω₂`, and `MarkedSymState`. -/
 def joinLocals? (krate : Crate) (opaqueAdts : List TypeDeclId := [])
     (sup : FreshSupply) (Ω₁ Ω₂ : SymState)
-    (markedAbs : List MarkedRegionAbs) (tr₁ tr₂ : List StateRelStep) :
+    (markedAbs : List MarkedRegionAbs) (tr₁ tr₂ : List StateRelStep)
+    (localTyHint? : LocalId → Option SymTy := fun _ => none) :
     Option (SymState × SymState × MarkedSymState × List StateRelStep × List StateRelStep × FreshSupply) :=
   let locs₁ := Ω₁.locals.toList
   let locs₂ := Ω₂.locals.toList
   if locs₁.length != locs₂.length then none
-  else joinLocalsAux? krate opaqueAdts Ω₁ Ω₂ markedAbs tr₁ tr₂ sup locs₁
+  else joinLocalsAux? krate opaqueAdts localTyHint? Ω₁ Ω₂ markedAbs tr₁ tr₂ sup locs₁
 
 end ValueAndEnvJoin
 
@@ -1567,12 +1750,13 @@ structure JoinBranchResult where
     returning `joined` plus certified `StateRelStep` traces `(trace₁, trace₂)` verified by
     `checkJoinBranches?`. -/
 def joinTwoStates? (krate : Crate) (opaqueAdts : List TypeDeclId := [])
-    (Ω₁ Ω₂ : SymState) (collapseFuel : Nat := 64) :
+    (Ω₁ Ω₂ : SymState) (collapseFuel : Nat := 64)
+    (localTyHint? : LocalId → Option SymTy := fun _ => none) :
     Option JoinTwoResult :=
   match prepareJoinStates? krate opaqueAdts Ω₁ Ω₂ with
   | none => none
   | some (Ω₁_pre, Ω₂_pre, initMarkedAbs, tr₁_pre, tr₂_pre, sup1) =>
-    match joinLocals? krate opaqueAdts sup1 Ω₁_pre Ω₂_pre initMarkedAbs tr₁_pre tr₂_pre with
+    match joinLocals? krate opaqueAdts sup1 Ω₁_pre Ω₂_pre initMarkedAbs tr₁_pre tr₂_pre localTyHint? with
     | none => none
     | some (st₁_val, st₂_val, marked0, tr₁_val, tr₂_val, sup2) =>
       let cs0 : CollapseState :=
@@ -1593,8 +1777,8 @@ def joinTwoStates? (krate : Crate) (opaqueAdts : List TypeDeclId := [])
             else none
 
 theorem joinTwoStates?_check {krate : Crate} {opaqueAdts : List TypeDeclId}
-    {Ω₁ Ω₂ : SymState} {collapseFuel : Nat}
-    {res : JoinTwoResult} (h : joinTwoStates? krate opaqueAdts Ω₁ Ω₂ collapseFuel = some res) :
+    {Ω₁ Ω₂ : SymState} {collapseFuel : Nat} {localTyHint? : LocalId → Option SymTy}
+    {res : JoinTwoResult} (h : joinTwoStates? krate opaqueAdts Ω₁ Ω₂ collapseFuel localTyHint? = some res) :
     checkJoinBranches? krate opaqueAdts [(Ω₁, res.trace₁), (Ω₂, res.trace₂)] res.joined = true := by
   dsimp only [joinTwoStates?] at h
   cases hp : prepareJoinStates? krate opaqueAdts Ω₁ Ω₂ with
@@ -1602,7 +1786,7 @@ theorem joinTwoStates?_check {krate : Crate} {opaqueAdts : List TypeDeclId}
   | some p =>
     rcases p with ⟨Ω₁_pre, Ω₂_pre, initMarkedAbs, tr₁_pre, tr₂_pre, sup1⟩
     simp only [hp] at h
-    cases hj : joinLocals? krate opaqueAdts sup1 Ω₁_pre Ω₂_pre initMarkedAbs tr₁_pre tr₂_pre with
+    cases hj : joinLocals? krate opaqueAdts sup1 Ω₁_pre Ω₂_pre initMarkedAbs tr₁_pre tr₂_pre localTyHint? with
     | none => simp [hj] at h
     | some q =>
       rcases q with ⟨st₁_val, st₂_val, marked0, tr₁_val, tr₂_val, sup2⟩
@@ -1619,48 +1803,51 @@ theorem joinTwoStates?_check {krate : Crate} {opaqueAdts : List TypeDeclId}
 /-- Soundness certificate for `joinTwoStates?`: both input states refine to `res.joined`
     under `StateRel`. -/
 theorem joinTwoStates?_sound_fuel {krate : Crate} {opaqueAdts : List TypeDeclId}
-    {Ω₁ Ω₂ : SymState} {collapseFuel : Nat}
-    {res : JoinTwoResult} (h : joinTwoStates? krate opaqueAdts Ω₁ Ω₂ collapseFuel = some res) :
+    {Ω₁ Ω₂ : SymState} {collapseFuel : Nat} {localTyHint? : LocalId → Option SymTy}
+    {res : JoinTwoResult} (h : joinTwoStates? krate opaqueAdts Ω₁ Ω₂ collapseFuel localTyHint? = some res) :
     StateRel krate opaqueAdts Ω₁ res.joined ∧ StateRel krate opaqueAdts Ω₂ res.joined := by
   have hjb := checkJoinBranches?_sound (joinTwoStates?_check h)
   exact ⟨hjb Ω₁ (by simp), hjb Ω₂ (by simp)⟩
 
 /-- Soundness certificate for `joinTwoStates?` at the default fuel. -/
 theorem joinTwoStates?_sound {krate : Crate} {opaqueAdts : List TypeDeclId}
-    {Ω₁ Ω₂ : SymState} {res : JoinTwoResult}
-    (h : joinTwoStates? krate opaqueAdts Ω₁ Ω₂ = some res) :
+    {Ω₁ Ω₂ : SymState} {localTyHint? : LocalId → Option SymTy} {res : JoinTwoResult}
+    (h : joinTwoStates? krate opaqueAdts Ω₁ Ω₂ 64 localTyHint? = some res) :
     StateRel krate opaqueAdts Ω₁ res.joined ∧ StateRel krate opaqueAdts Ω₂ res.joined :=
   joinTwoStates?_sound_fuel h
 
-private def joinBranchListFold? (krate : Crate) (opaqueAdts : List TypeDeclId := []) (collapseFuel : Nat) :
+private def joinBranchListFold? (krate : Crate) (opaqueAdts : List TypeDeclId := []) (collapseFuel : Nat)
+    (localTyHint? : LocalId → Option SymTy := fun _ => none) :
     SymState → List (List StateRelStep) → List SymState → Option JoinBranchResult
   | Ω_acc, accTraces, [] => some { joined := Ω_acc, traces := accTraces }
   | Ω_acc, accTraces, Ω_next :: rest =>
-    match joinTwoStates? krate opaqueAdts Ω_acc Ω_next collapseFuel with
+    match joinTwoStates? krate opaqueAdts Ω_acc Ω_next collapseFuel localTyHint? with
     | none => none
     | some res =>
       let accTraces' := accTraces.map (· ++ res.trace₁) ++ [res.trace₂]
-      joinBranchListFold? krate opaqueAdts collapseFuel res.joined accTraces' rest
+      joinBranchListFold? krate opaqueAdts collapseFuel localTyHint? res.joined accTraces' rest
 
 /-- $N$-way branch join & collapse (`joinBranchList?`): folds `joinTwoStates?` across a non-empty
     list of branch states, emitting one certified `List StateRelStep` trace per branch. -/
 def joinBranchList? (krate : Crate) (opaqueAdts : List TypeDeclId := [])
-    (branches : List SymState) (collapseFuel : Nat := 64) :
+    (branches : List SymState) (collapseFuel : Nat := 64)
+    (localTyHint? : LocalId → Option SymTy := fun _ => none) :
     Option JoinBranchResult :=
   match branches with
   | [] => none
   | [Ω₀] => some { joined := Ω₀, traces := [[]] }
   | Ω₀ :: Ω₁ :: rest =>
-    match joinTwoStates? krate opaqueAdts Ω₀ Ω₁ collapseFuel with
+    match joinTwoStates? krate opaqueAdts Ω₀ Ω₁ collapseFuel localTyHint? with
     | none => none
     | some res₀ =>
-      joinBranchListFold? krate opaqueAdts collapseFuel res₀.joined [res₀.trace₁, res₀.trace₂] rest
+      joinBranchListFold? krate opaqueAdts collapseFuel localTyHint? res₀.joined [res₀.trace₁, res₀.trace₂] rest
 
 private theorem joinBranchListFold?_sound {krate : Crate} {opaqueAdts : List TypeDeclId} {collapseFuel : Nat}
+    {localTyHint? : LocalId → Option SymTy}
     (rest : List SymState) (Ω_acc : SymState) (accTraces : List (List StateRelStep))
     (pref : List SymState) (hpref : ∀ Ω ∈ pref, StateRel krate opaqueAdts Ω Ω_acc)
     {res : JoinBranchResult}
-    (h : joinBranchListFold? krate opaqueAdts collapseFuel Ω_acc accTraces rest = some res) :
+    (h : joinBranchListFold? krate opaqueAdts collapseFuel localTyHint? Ω_acc accTraces rest = some res) :
     ∀ Ω ∈ pref ++ rest, StateRel krate opaqueAdts Ω res.joined := by
   induction rest generalizing Ω_acc accTraces pref with
   | nil =>
@@ -1668,7 +1855,7 @@ private theorem joinBranchListFold?_sound {krate : Crate} {opaqueAdts : List Typ
     subst h; simpa using hpref
   | cons Ω_next tl ih =>
     simp only [joinBranchListFold?] at h
-    cases hr : joinTwoStates? krate opaqueAdts Ω_acc Ω_next collapseFuel with
+    cases hr : joinTwoStates? krate opaqueAdts Ω_acc Ω_next collapseFuel localTyHint? with
     | none => simp [hr] at h
     | some r =>
       simp only [hr] at h
@@ -1684,8 +1871,8 @@ private theorem joinBranchListFold?_sound {krate : Crate} {opaqueAdts : List Typ
 /-- Soundness certificate for `joinBranchList?`: every branch state `Ω_i ∈ branches` refines to
     `res.joined` under `StateRel` (`JoinBranches krate opaqueAdts branches res.joined`). -/
 theorem joinBranchList?_sound {krate : Crate} {opaqueAdts : List TypeDeclId}
-    {branches : List SymState} {collapseFuel : Nat}
-    {res : JoinBranchResult} (h : joinBranchList? krate opaqueAdts branches collapseFuel = some res) :
+    {branches : List SymState} {collapseFuel : Nat} {localTyHint? : LocalId → Option SymTy}
+    {res : JoinBranchResult} (h : joinBranchList? krate opaqueAdts branches collapseFuel localTyHint? = some res) :
     JoinBranches krate opaqueAdts branches res.joined := by
   cases branches with
   | nil => simp [joinBranchList?] at h
@@ -1696,7 +1883,7 @@ theorem joinBranchList?_sound {krate : Crate} {opaqueAdts : List TypeDeclId}
       subst h; intro Ω hmem; simp only [List.mem_singleton] at hmem; subst hmem; exact .nil _
     | cons Ω₁ rest =>
       simp only [joinBranchList?] at h
-      cases hr₀ : joinTwoStates? krate opaqueAdts Ω₀ Ω₁ collapseFuel with
+      cases hr₀ : joinTwoStates? krate opaqueAdts Ω₀ Ω₁ collapseFuel localTyHint? with
       | none => simp [hr₀] at h
       | some r₀ =>
         simp only [hr₀] at h
@@ -1710,15 +1897,16 @@ theorem joinBranchList?_sound {krate : Crate} {opaqueAdts : List TypeDeclId}
         exact hs Ω (by simpa using hmem)
 
 private theorem joinBranchListFold?_length {krate : Crate} {opaqueAdts : List TypeDeclId} {collapseFuel : Nat}
+    {localTyHint? : LocalId → Option SymTy}
     (rest : List SymState) (Ω_acc : SymState) (accTraces : List (List StateRelStep))
     {res : JoinBranchResult}
-    (h : joinBranchListFold? krate opaqueAdts collapseFuel Ω_acc accTraces rest = some res) :
+    (h : joinBranchListFold? krate opaqueAdts collapseFuel localTyHint? Ω_acc accTraces rest = some res) :
     res.traces.length = accTraces.length + rest.length := by
   induction rest generalizing Ω_acc accTraces with
   | nil => simp only [joinBranchListFold?, Option.some.injEq] at h; subst h; simp
   | cons Ω_next tl ih =>
     simp only [joinBranchListFold?] at h
-    cases hr : joinTwoStates? krate opaqueAdts Ω_acc Ω_next collapseFuel with
+    cases hr : joinTwoStates? krate opaqueAdts Ω_acc Ω_next collapseFuel localTyHint? with
     | none => simp [hr] at h
     | some r =>
       simp only [hr] at h
@@ -1726,8 +1914,8 @@ private theorem joinBranchListFold?_length {krate : Crate} {opaqueAdts : List Ty
       simp [this]; omega
 
 theorem joinBranchList?_traces_length {krate : Crate} {opaqueAdts : List TypeDeclId}
-    {branches : List SymState} {collapseFuel : Nat}
-    {res : JoinBranchResult} (h : joinBranchList? krate opaqueAdts branches collapseFuel = some res) :
+    {branches : List SymState} {collapseFuel : Nat} {localTyHint? : LocalId → Option SymTy}
+    {res : JoinBranchResult} (h : joinBranchList? krate opaqueAdts branches collapseFuel localTyHint? = some res) :
     res.traces.length = branches.length := by
   cases branches with
   | nil => simp [joinBranchList?] at h
@@ -1736,7 +1924,7 @@ theorem joinBranchList?_traces_length {krate : Crate} {opaqueAdts : List TypeDec
     | nil => simp only [joinBranchList?, Option.some.injEq] at h; subst h; rfl
     | cons Ω₁ rest =>
       simp only [joinBranchList?] at h
-      cases hr₀ : joinTwoStates? krate opaqueAdts Ω₀ Ω₁ collapseFuel with
+      cases hr₀ : joinTwoStates? krate opaqueAdts Ω₀ Ω₁ collapseFuel localTyHint? with
       | none => simp [hr₀] at h
       | some r₀ =>
         simp only [hr₀] at h
@@ -1756,12 +1944,13 @@ private theorem symState_beq_refl (Ω : SymState) : Ω.beq Ω = true := by
   simp [SymState.beq]
 
 private theorem joinBranchListFold?_check {krate : Crate} {opaqueAdts : List TypeDeclId} {collapseFuel : Nat}
+    {localTyHint? : LocalId → Option SymTy}
     (rest : List SymState) (Ω_acc : SymState) (accTraces : List (List StateRelStep))
     (pref : List SymState) (hlen : accTraces.length = pref.length)
     (hpref : ∀ p ∈ pref.zip accTraces,
       ∃ Ω_end, runStateRelTrace? krate opaqueAdts p.1 p.2 = some Ω_end ∧ Ω_end.beq Ω_acc = true)
     {res : JoinBranchResult}
-    (h : joinBranchListFold? krate opaqueAdts collapseFuel Ω_acc accTraces rest = some res) :
+    (h : joinBranchListFold? krate opaqueAdts collapseFuel localTyHint? Ω_acc accTraces rest = some res) :
     checkJoinBranches? krate opaqueAdts ((pref ++ rest).zip res.traces) res.joined = true := by
   induction rest generalizing Ω_acc accTraces pref with
   | nil =>
@@ -1769,7 +1958,7 @@ private theorem joinBranchListFold?_check {krate : Crate} {opaqueAdts : List Typ
     simpa using checkJoinBranches?_of_all hpref
   | cons Ω_next tl ih =>
     simp only [joinBranchListFold?] at h
-    cases hr : joinTwoStates? krate opaqueAdts Ω_acc Ω_next collapseFuel with
+    cases hr : joinTwoStates? krate opaqueAdts Ω_acc Ω_next collapseFuel localTyHint? with
     | none => simp [hr] at h
     | some r =>
       simp only [hr] at h
@@ -1807,8 +1996,8 @@ private theorem joinBranchListFold?_check {krate : Crate} {opaqueAdts : List Typ
           simpa [List.append_assoc] using ih r.joined (accTraces.map (· ++ r.trace₁) ++ [r.trace₂]) (pref ++ [Ω_next]) hlen' hpref' h
 
 theorem joinBranchList?_check {krate : Crate} {opaqueAdts : List TypeDeclId}
-    {branches : List SymState} {collapseFuel : Nat}
-    {res : JoinBranchResult} (h : joinBranchList? krate opaqueAdts branches collapseFuel = some res) :
+    {branches : List SymState} {collapseFuel : Nat} {localTyHint? : LocalId → Option SymTy}
+    {res : JoinBranchResult} (h : joinBranchList? krate opaqueAdts branches collapseFuel localTyHint? = some res) :
     checkJoinBranches? krate opaqueAdts (branches.zip res.traces) res.joined = true := by
   cases branches with
   | nil => simp [joinBranchList?] at h
@@ -1819,7 +2008,7 @@ theorem joinBranchList?_check {krate : Crate} {opaqueAdts : List TypeDeclId}
       simp [checkJoinBranches?, runStateRelTrace?, symState_beq_refl]
     | cons Ω₁ rest =>
       simp only [joinBranchList?] at h
-      cases hr₀ : joinTwoStates? krate opaqueAdts Ω₀ Ω₁ collapseFuel with
+      cases hr₀ : joinTwoStates? krate opaqueAdts Ω₀ Ω₁ collapseFuel localTyHint? with
       | none => simp [hr₀] at h
       | some r₀ =>
         simp only [hr₀] at h

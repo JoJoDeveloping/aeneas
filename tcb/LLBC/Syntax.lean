@@ -163,9 +163,9 @@ structure ItemMeta where
   hasRustcAllocatorAttr : Bool := false
   targetFeatures : List String := []
   diagnosticItem? : Option String := none
-  canonicalName : String := ""
+  crateRoot : String := ""
   isClosureOrCoroutine : Bool := false
-  sysrootCrate? : Option String := none
+  hasTargetPathElem : Bool := false
   isPublic : Bool := true
   deriving Repr, BEq
 
@@ -186,21 +186,10 @@ structure GlobalReloc where
 /-! ## Mutually Recursive Types, Constants, Trait Proofs, and Patterns -/
 
 mutual
-  inductive Region where
-    | Static
-    | Var          (v : DbVar)
-    | Body         (id : Nat)
-    | Lub          (ty : Ty)
-    | Llo          (ty : Ty)
-    | Intersection (r₁ r₂ : Region)
-    | Erased
-    deriving Repr
-
   structure GenericArgs where
     types : List Ty
     constGenerics : List ConstExpr
     traitRefs : List TraitRef
-    regions : List Region := by exact []
     deriving Repr
 
   structure TypeDeclRef where
@@ -231,12 +220,12 @@ mutual
     | Array (elem : Ty) (len : ConstExpr)
     | Slice (elem : Ty)
     | Adt (ref : TypeDeclRef)
-    | Ref (pointee : Ty) (kind : RefKind) (region : Region := by exact .Erased)
+    | Ref (pointee : Ty) (kind : RefKind)
     | RawPtr (pointee : Ty) (kind : RefKind)
     | FnDef (fnPtr : FnPtr)
     | FnPtr (abi : String := "Rust") (recvTy? : Option Ty) (isVariadic : Bool := false)
         (inputs : List Ty := by exact []) (output? : Option Ty := by exact none)
-        (boundRegions : Nat := 0) (regionsOutlive : List (Region × Region) := by exact [])
+        (boundRegions : Nat := 0)
     | DynTrait (vtableTraitId : Option TraitDeclId)
         (assocTypes : List (TraitDeclId × AssocTypeId × List TraitClauseId × Option Ty))
         (clauseTraitIds : List TraitDeclId := [])
@@ -313,12 +302,6 @@ mutual
     deriving Repr
 end
 
-structure RegionBinder (α : Type) where
-  numRegions : Nat := 0
-  regionsOutlive : List (Region × Region) := []
-  val : α
-  deriving Repr
-
 /-! ## Raw Charon Layouts (for `Oracle.lean`) -/
 
 inductive InhabitedPred where
@@ -379,11 +362,6 @@ structure GenericParams where
   numTypes : Nat := 0
   numConsts : Nat := 0
   numTraitClauses : Nat := 0
-  regionsOutlive : List (Region × Region) := []
-  typesOutlive : List (Ty × Region) := []
-  traitClauseRegionBinders : List (Nat × List (Region × Region)) := []
-  regionsOutliveBinders : List Nat := []
-  typesOutliveBinders : List Nat := []
   deriving Repr
 
 structure FieldDecl where
@@ -437,9 +415,6 @@ structure TraitMethodSig where
   abi : String := "Rust"
   isVariadic : Bool := false
   rustcAlign? : Option Nat := none
-  boundRegions : Nat := 0
-  regionsOutlive : List (Region × Region) := []
-  regionsOutliveBinders : List Nat := []
   numTypes : Nat := 0
   numConsts : Nat := 0
   numTraitClauses : Nat := 0
@@ -459,7 +434,7 @@ structure TraitDecl where
   impliedSelfClauses : List (Nat × TraitDeclId) := []
   generics : GenericParams := {}
   traitClauses : List TraitDeclRef := []
-  traitClauseRegionBinders : List (Nat × List (Region × Region)) := []
+  impliedClauses : List TraitDeclRef := []
   deriving Repr
 
 structure TraitImpl where
@@ -479,12 +454,7 @@ structure TraitImpl where
   consts : List (Nat × GlobalDeclId × GenericArgs) := []
   methods : List (MethodId × FnPtr)
   vtableGlobalId : Option GlobalDeclId := none
-  implRegions : List Region := []
-  methodRegionBinders : List (MethodId × Nat × List (Region × Region)) := []
-  traitClauseRegionBinders : List (Nat × List (Region × Region)) := []
-  typeRegionBinders : List (AssocTypeId × Nat × List (Region × Region)) := []
-  methodOutliveBinders : List (MethodId × List Nat) := []
-  typeOutliveBinders : List (AssocTypeId × List Nat) := []
+  implConstArgs : List ConstExpr := []
   deriving Repr
 
 inductive VTableSuperTarget where
@@ -510,6 +480,8 @@ structure GlobalDecl where
   vtableSuperTraits : List (Nat × TraitDeclId × VTableSuperTarget) := []
   initFun? : Option FunDeclId := none
   initGenerics? : Option GenericArgs := none
+  value? : Option ConstExpr := none
+  isCtfeOrRawMem : Bool := false
   deriving Repr
 
 /-! ## Structured LLBC Places, Expressions, and Statements -/
@@ -690,6 +662,37 @@ structure FunDecl where
   traitImplId? : Option TraitImplId := none
   traitDeclId? : Option TraitDeclId := none
   intrinsicFallbackIsSpec : Bool := false
+  isRustcStdInternalExtern : Bool := false
+  isUnlinkedExtern : Bool := false
+  deriving Repr
+
+inductive ConstPlaceRoot where
+  | global (id : GlobalDeclId) (generics : GenericArgs)
+  | value (val : ConstExpr)
+  | fnPtr (fn : FnPtr) (fnTy : Ty)
+  deriving Repr
+
+inductive ConstProjElem where
+  | field (variant : Option Nat) (fieldId : Nat)
+  | index (idx : Int)
+  | subslice (fromIdx toIdx : Int) (fromEnd : Bool)
+  | offset (count : Int) (elemTy? : Option Ty) (inBounds : Bool)
+  deriving Repr
+
+structure SynthConstUnsize where
+  inner : ConstExpr
+  srcTy : Ty
+  dstTy : Ty
+  unsizeMeta : UnsizingMetadata
+  deriving Repr
+
+structure SynthConstPtr where
+  isRawPtr : Bool
+  mutability : RefKind
+  root : ConstPlaceRoot
+  rootTy : Ty
+  projs : List (ConstProjElem × Ty)
+  unsizeMeta? : Option UnsizingMetadata
   deriving Repr
 
 structure RuntimeChecks where
@@ -718,118 +721,21 @@ structure Crate where
   hasEntryPointField : Bool := false
   entryPoint? : Option FunDeclId := none
   hasDefaultSpecialization : Bool := false
-  hasSysrootTags? : Option Bool := none
-  verifiedCoreRoots? : Option (List String) := none
-  verifiedAllocRoots? : Option (List String) := none
-  verifiedStdRoots? : Option (List String) := none
+  synthConstPtrs : Array SynthConstPtr := #[]
+  synthConstUnsizeCasts : Array SynthConstUnsize := #[]
   deriving Repr
 
-/-- Extract the leading length-prefixed `[len:payload]` canonical path atom from
-    `ItemMeta.canonicalName`, identifying the defining crate `(name, disambiguator)`. -/
-def leadingCanonAtom? (s : String) : Option String :=
-  match s.toList with
-  | '[' :: rest =>
-    let digits := rest.takeWhile Char.isDigit
-    if digits.isEmpty then none
-    else match (String.ofList digits).toNat?, rest.drop digits.length with
-      | some n, ':' :: afterColon =>
-        if afterColon.length > n && afterColon[n]? == some ']' then
-          some (String.ofList (afterColon.take n))
-        else none
-      | _, _ => none
-  | _ => none
+/-- Return `true` iff `im` is a non-local item originating from the `core` crate. -/
+def isRealCoreItem (_krate : Crate) (im : ItemMeta) : Bool :=
+  !im.isLocal && im.crateRoot == "core"
 
-def computeCrateHasSysrootTags (krate : Crate) : Bool :=
-  krate.typeDecls.any (fun d => (d.map (·.itemMeta.sysrootCrate?.isSome)).getD false) ||
-  krate.funDecls.any (fun d => (d.map (·.itemMeta.sysrootCrate?.isSome)).getD false) ||
-  krate.globalDecls.any (fun d => (d.map (·.itemMeta.sysrootCrate?.isSome)).getD false) ||
-  krate.traitDecls.any (fun d => (d.map (·.itemMeta.sysrootCrate?.isSome)).getD false) ||
-  krate.traitImpls.any (fun d => (d.map (·.itemMeta.sysrootCrate?.isSome)).getD false)
+/-- Return `true` iff `im` is a non-local item originating from the `alloc` crate. -/
+def isRealAllocItem (_krate : Crate) (im : ItemMeta) : Bool :=
+  !im.isLocal && im.crateRoot == "alloc"
 
-def crateHasSysrootTags (krate : Crate) : Bool :=
-  match krate.hasSysrootTags? with
-  | some b => b
-  | none => computeCrateHasSysrootTags krate
-
-/-- Return `true` iff a leading canonical path atom `r` (either Charon's
-    `[5:Ident][<len>:<crate>][<len>:<disamb>]` encoding or a synthetic `<crate>` / `<crate>@...`
-    root) identifies crate `expectedName`. -/
-def canonRootMatchesCrate (r : String) (expectedName : String) : Bool :=
-  r == expectedName ||
-  r.startsWith (expectedName ++ "@") ||
-  r.startsWith s!"[5:Ident][{expectedName.length}:{expectedName}]["
-
-/-- Collect distinct leading canonical crate roots matching `expectedName` (either exact
-    `expectedName` or `expectedName@<disambiguator>`) that carry at least one compiler-gated
-    marker attribute (`lang_item`, `diagnostic_item`, `rustc_allocator`, `rustc_no_writable`,
-    `intrinsicName`, or `isThreadLocal`) among non-local items in `krate`. -/
-def computeVerifiedCrateRoots (krate : Crate) (expectedName : String) : List String :=
-  let addIf (acc : List String) (im : ItemMeta) (extra : Bool) : List String :=
-    if im.isLocal then acc
-    else if !(im.langItem.isSome || im.diagnosticItem?.isSome || im.hasRustcAllocatorAttr ||
-              im.noWritable || extra) then acc
-    else match leadingCanonAtom? im.canonicalName with
-      | some r =>
-        if canonRootMatchesCrate r expectedName && !acc.contains r then r :: acc
-        else acc
-      | none => acc
-  let acc := krate.typeDecls.foldl (init := []) fun acc d? =>
-    match d? with | some d => addIf acc d.itemMeta false | none => acc
-  let acc := krate.funDecls.foldl (init := acc) fun acc d? =>
-    match d? with | some d => addIf acc d.itemMeta d.intrinsicName.isSome | none => acc
-  let acc := krate.globalDecls.foldl (init := acc) fun acc d? =>
-    match d? with | some d => addIf acc d.itemMeta d.isThreadLocal | none => acc
-  krate.traitDecls.foldl (init := acc) fun acc d? =>
-    match d? with | some d => addIf acc d.itemMeta false | none => acc
-
-def verifiedCrateRoots (krate : Crate) (expectedName : String) : List String :=
-  match expectedName with
-  | "core" => krate.verifiedCoreRoots?.getD (computeVerifiedCrateRoots krate "core")
-  | "alloc" => krate.verifiedAllocRoots?.getD (computeVerifiedCrateRoots krate "alloc")
-  | "std" => krate.verifiedStdRoots?.getD (computeVerifiedCrateRoots krate "std")
-  | _ => computeVerifiedCrateRoots krate expectedName
-
-/-- Return `true` iff `im` is a non-local item originating from the genuine rustc sysroot
-    `core` crate, anchored by both `sysrootCrate?` and `verifiedCrateRoots`. -/
-def isRealCoreItem (krate : Crate) (im : ItemMeta) : Bool :=
-  if im.isLocal then false
-  else match leadingCanonAtom? im.canonicalName with
-    | none => false
-    | some r =>
-      if !canonRootMatchesCrate r "core" then false
-      else
-        let hasTags := crateHasSysrootTags krate
-        if hasTags && im.sysrootCrate? != some "core" then false
-        else
-          let roots := verifiedCrateRoots krate "core"
-          if !roots.isEmpty then roots == [r] else hasTags
-
-/-- Return `true` iff `im` is a non-local item originating from the genuine rustc sysroot
-    `alloc` crate, anchored by both `sysrootCrate?` and `verifiedCrateRoots`. -/
-def isRealAllocItem (krate : Crate) (im : ItemMeta) : Bool :=
-  if im.isLocal then false
-  else match leadingCanonAtom? im.canonicalName with
-    | none => false
-    | some r =>
-      if !canonRootMatchesCrate r "alloc" then false
-      else
-        let hasTags := crateHasSysrootTags krate
-        if hasTags && im.sysrootCrate? != some "alloc" then false
-        else
-          let roots := verifiedCrateRoots krate "alloc"
-          if !roots.isEmpty then roots == [r] else hasTags
-
-/-- Return `true` iff `im` is a non-local item originating from the genuine rustc sysroot
-    `std` crate, anchored by both `sysrootCrate?` and `verifiedCrateRoots`. -/
-def isRealStdItem (krate : Crate) (im : ItemMeta) : Bool :=
-  if im.isLocal || im.sysrootCrate? != some "std" then false
-  else match leadingCanonAtom? im.canonicalName with
-    | none => false
-    | some r =>
-      if !canonRootMatchesCrate r "std" then false
-      else
-        let roots := verifiedCrateRoots krate "std"
-        if !roots.isEmpty then roots == [r] else true
+/-- Return `true` iff `im` is a non-local item originating from the `std` crate. -/
+def isRealStdItem (_krate : Crate) (im : ItemMeta) : Bool :=
+  !im.isLocal && im.crateRoot == "std"
 
 /-! ## Structural Equality & De Bruijn Shifting Helpers on `Ty` / `ConstExpr` / `TraitRef` -/
 
@@ -903,10 +809,10 @@ mutual
     | .Array e1 l1, .Array e2 l2 => beqTy e1 e2 && beqConst l1 l2
     | .Slice e1, .Slice e2 => beqTy e1 e2
     | .Adt r1, .Adt r2 => r1.id == r2.id && beqGenericArgs r1.generics r2.generics
-    | .Ref p1 k1 _, .Ref p2 k2 _ => k1 == k2 && beqTy p1 p2
+    | .Ref p1 k1, .Ref p2 k2 => k1 == k2 && beqTy p1 p2
     | .RawPtr p1 k1, .RawPtr p2 k2 => k1 == k2 && beqTy p1 p2
     | .FnDef f1, .FnDef f2 => beqFnPtr f1 f2
-    | .FnPtr a1 r1 v1 in1 out1 br1 _, .FnPtr a2 r2 v2 in2 out2 br2 _ =>
+    | .FnPtr a1 r1 v1 in1 out1 br1, .FnPtr a2 r2 v2 in2 out2 br2 =>
       a1 == a2 && v1 == v2 && br1 == br2 && beqOptTy r1 r2 && beqTyList in1 in2 && beqOptTy out1 out2
     | .DynTrait a as1 cs1 aa1, .DynTrait b as2 cs2 aa2 =>
       a == b && cs1 == cs2 && beqAssocTypes as1 as2 && beqAssocTraitArgs aa1 aa2
@@ -977,56 +883,16 @@ mutual
 
   partial def beqConst (a b : ConstExpr) : Bool :=
     beqConstKind a.kind b.kind && beqTy a.ty b.ty
-
-  partial def beqRegion : Region → Region → Bool
-    | .Static, .Static => true
-    | .Var v1, .Var v2 => v1 == v2
-    | .Body a, .Body b => a == b
-    | .Lub t1, .Lub t2 => beqTy t1 t2
-    | .Llo t1, .Llo t2 => beqTy t1 t2
-    | .Intersection a1 a2, .Intersection b1 b2 => beqRegion a1 b1 && beqRegion a2 b2
-    | .Erased, .Erased => true
-    | _, _ => false
-
-  partial def beqRegionList : List Region → List Region → Bool
-    | [], [] => true
-    | x :: xs, y :: ys => beqRegion x y && beqRegionList xs ys
-    | _, _ => false
 end
 
 instance : BEq Ty := ⟨beqTy⟩
 instance : BEq ConstExpr := ⟨beqConst⟩
 instance : BEq TraitRef := ⟨beqTraitRef⟩
 instance : BEq GenericArgs := ⟨beqGenericArgs⟩
-instance : BEq Region := ⟨beqRegion⟩
-
-def beqRegionPairList : List (Region × Region) → List (Region × Region) → Bool
-  | [], [] => true
-  | (a1, b1) :: xs, (a2, b2) :: ys =>
-    beqRegion a1 a2 && beqRegion b1 b2 && beqRegionPairList xs ys
-  | _, _ => false
-
-def beqTyRegionPairList : List (Ty × Region) → List (Ty × Region) → Bool
-  | [], [] => true
-  | (t1, r1) :: xs, (t2, r2) :: ys =>
-    beqTy t1 t2 && beqRegion r1 r2 && beqTyRegionPairList xs ys
-  | _, _ => false
-
-def beqRegionBinderPairList :
-    List (Nat × List (Region × Region)) → List (Nat × List (Region × Region)) → Bool
-  | [], [] => true
-  | (n1, ols1) :: xs, (n2, ols2) :: ys =>
-    n1 == n2 && beqRegionPairList ols1 ols2 && beqRegionBinderPairList xs ys
-  | _, _ => false
 
 def beqGenericParams (a b : GenericParams) : Bool :=
   a.numRegions == b.numRegions && a.numTypes == b.numTypes &&
-  a.numConsts == b.numConsts && a.numTraitClauses == b.numTraitClauses &&
-  beqRegionPairList a.regionsOutlive b.regionsOutlive &&
-  beqTyRegionPairList a.typesOutlive b.typesOutlive &&
-  beqRegionBinderPairList a.traitClauseRegionBinders b.traitClauseRegionBinders &&
-  a.regionsOutliveBinders == b.regionsOutliveBinders &&
-  a.typesOutliveBinders == b.typesOutliveBinders
+  a.numConsts == b.numConsts && a.numTraitClauses == b.numTraitClauses
 
 instance : BEq GenericParams := ⟨beqGenericParams⟩
 
@@ -1083,125 +949,97 @@ instance : BEq RawLayout := ⟨beqRawLayout⟩
 def DbVar.unshift (v : DbVar) : DbVar :=
   if v.isFree then v else { v with depth := v.depth - 1 }
 
-/-- Shift De Bruijn depths `> cutoff` down by 1 (preserving bound variables at `depth <= cutoff`). -/
-def DbVar.unshiftAbove (cutoff : Nat) (v : DbVar) : DbVar :=
-  if v.isFree || v.depth <= cutoff then v else { v with depth := v.depth - 1 }
-
 mutual
-  partial def unshiftRegion (r : Region) (unshiftReg : Bool := true) (regCutoff : Nat := 0) : Region :=
-    match r with
-    | .Static => .Static
-    | .Var v => .Var (if unshiftReg then v.unshiftAbove regCutoff else v)
-    | .Body id => .Body id
-    | .Lub ty => .Lub (unshiftTy ty unshiftReg regCutoff)
-    | .Llo ty => .Llo (unshiftTy ty unshiftReg regCutoff)
-    | .Intersection r1 r2 =>
-      .Intersection (unshiftRegion r1 unshiftReg regCutoff) (unshiftRegion r2 unshiftReg regCutoff)
-    | .Erased => .Erased
+  partial def unshiftGenericArgs (g : GenericArgs) : GenericArgs :=
+    { types := g.types.map unshiftTy
+      constGenerics := g.constGenerics.map unshiftConst
+      traitRefs := g.traitRefs.map unshiftTraitRef }
 
-  partial def unshiftGenericArgs (g : GenericArgs) (unshiftReg : Bool := true) (regCutoff : Nat := 0) :
-      GenericArgs :=
-    { types := g.types.map (unshiftTy · unshiftReg regCutoff)
-      constGenerics := g.constGenerics.map (unshiftConst · unshiftReg regCutoff)
-      traitRefs := g.traitRefs.map (unshiftTraitRef · unshiftReg regCutoff)
-      regions := g.regions.map (unshiftRegion · unshiftReg regCutoff) }
+  partial def unshiftTypeDeclRef (r : TypeDeclRef) : TypeDeclRef :=
+    { r with generics := unshiftGenericArgs r.generics }
 
-  partial def unshiftTypeDeclRef (r : TypeDeclRef) (unshiftReg : Bool := true) (regCutoff : Nat := 0) :
-      TypeDeclRef :=
-    { r with generics := unshiftGenericArgs r.generics unshiftReg regCutoff }
-
-  partial def unshiftPattern (p : TypePattern) (unshiftReg : Bool := true) (regCutoff : Nat := 0) :
-      TypePattern :=
+  partial def unshiftPattern (p : TypePattern) : TypePattern :=
     match p with
     | .NotNull => .NotNull
-    | .Range lo hi =>
-      .Range (lo.map (unshiftConst · unshiftReg regCutoff))
-        (hi.map (unshiftConst · unshiftReg regCutoff))
-    | .OrPattern ps => .OrPattern (ps.map (unshiftPattern · unshiftReg regCutoff))
+    | .Range lo hi => .Range (lo.map unshiftConst) (hi.map unshiftConst)
+    | .OrPattern ps => .OrPattern (ps.map unshiftPattern)
     | .Other t => .Other t
 
-  partial def unshiftTy (t : Ty) (unshiftReg : Bool := true) (regCutoff : Nat := 0) : Ty :=
+  partial def unshiftTy (t : Ty) : Ty :=
     match t with
     | .Scalar s => .Scalar s
-    | .Array e l => .Array (unshiftTy e unshiftReg regCutoff) (unshiftConst l unshiftReg regCutoff)
-    | .Slice e => .Slice (unshiftTy e unshiftReg regCutoff)
-    | .Adt r => .Adt (unshiftTypeDeclRef r unshiftReg regCutoff)
-    | .Ref p k r => .Ref (unshiftTy p unshiftReg regCutoff) k (unshiftRegion r unshiftReg regCutoff)
-    | .RawPtr p k => .RawPtr (unshiftTy p unshiftReg regCutoff) k
-    | .FnDef fp => .FnDef (unshiftFnPtr fp unshiftReg regCutoff)
-    | .FnPtr abi r v ins out? br ols =>
-      let innerCutoff := if br > 0 then regCutoff + 1 else regCutoff
-      .FnPtr abi (r.map (unshiftTy · unshiftReg innerCutoff)) v
-        (ins.map (unshiftTy · unshiftReg innerCutoff))
-        (out?.map (unshiftTy · unshiftReg innerCutoff))
-        br
-        (ols.map fun (r1, r2) => (unshiftRegion r1 unshiftReg innerCutoff, unshiftRegion r2 unshiftReg innerCutoff))
+    | .Array e l => .Array (unshiftTy e) (unshiftConst l)
+    | .Slice e => .Slice (unshiftTy e)
+    | .Adt r => .Adt (unshiftTypeDeclRef r)
+    | .Ref p k => .Ref (unshiftTy p) k
+    | .RawPtr p k => .RawPtr (unshiftTy p) k
+    | .FnDef fp => .FnDef (unshiftFnPtr fp)
+    | .FnPtr abi r v ins out? br =>
+      .FnPtr abi (r.map unshiftTy) v (ins.map unshiftTy) (out?.map unshiftTy) br
     | .DynTrait tid assocs cs aargs =>
       .DynTrait tid
-        (assocs.map fun (t, a, sp, y?) => (t, a, sp, y?.map (unshiftTy · unshiftReg regCutoff))) cs
+        (assocs.map fun (t, a, sp, y?) => (t, a, sp, y?.map unshiftTy)) cs
         (aargs.map fun p? => p?.map fun (ts, ks) =>
-          (ts.map (unshiftTy · unshiftReg regCutoff), ks.map (unshiftConst · unshiftReg regCutoff)))
-    | .Pattern b p => .Pattern (unshiftTy b unshiftReg regCutoff) (unshiftPattern p unshiftReg regCutoff)
+          (ts.map unshiftTy, ks.map unshiftConst))
+    | .Pattern b p => .Pattern (unshiftTy b) (unshiftPattern p)
     | .Never => .Never
     | .TypeVar v => .TypeVar v.unshift
     | .TraitType tr aid g =>
-      .TraitType (unshiftTraitRef tr unshiftReg regCutoff) aid (unshiftGenericArgs g unshiftReg regCutoff)
-    | .PtrMetadata p => .PtrMetadata (unshiftTy p unshiftReg regCutoff)
+      .TraitType (unshiftTraitRef tr) aid (unshiftGenericArgs g)
+    | .PtrMetadata p => .PtrMetadata (unshiftTy p)
     | .Error m => .Error m
 
-  partial def unshiftTraitRefKind (k : TraitRefKind) (unshiftReg : Bool := true) (regCutoff : Nat := 0) :
-      TraitRefKind :=
+  partial def unshiftTraitRefKind (k : TraitRefKind) : TraitRefKind :=
     match k with
-    | .TraitImpl r => .TraitImpl { r with generics := unshiftGenericArgs r.generics unshiftReg regCutoff }
+    | .TraitImpl r => .TraitImpl { r with generics := unshiftGenericArgs r.generics }
     | .Clause v => .Clause v.unshift
-    | .ParentClause b cid => .ParentClause (unshiftTraitRef b unshiftReg regCutoff) cid
+    | .ParentClause b cid => .ParentClause (unshiftTraitRef b) cid
     | .ItemClause b aid cid g =>
-      .ItemClause (unshiftTraitRef b unshiftReg regCutoff) aid cid (unshiftGenericArgs g unshiftReg regCutoff)
+      .ItemClause (unshiftTraitRef b) aid cid (unshiftGenericArgs g)
     | .SelfId => .SelfId
     | .BuiltinOrAuto b ps ts c =>
-      .BuiltinOrAuto b (ps.map (unshiftTraitRef · unshiftReg regCutoff))
-        (ts.map fun (aid, t) => (aid, unshiftTy t unshiftReg regCutoff)) c
+      .BuiltinOrAuto b (ps.map unshiftTraitRef)
+        (ts.map fun (aid, t) => (aid, unshiftTy t)) c
     | .Dyn => .Dyn
     | .Unknown m => .Unknown m
 
-  partial def unshiftTraitRef (tr : TraitRef) (unshiftReg : Bool := true) (regCutoff : Nat := 0) : TraitRef :=
+  partial def unshiftTraitRef (tr : TraitRef) : TraitRef :=
     { tr with
-      kind := unshiftTraitRefKind tr.kind unshiftReg regCutoff
-      traitGenerics := unshiftGenericArgs tr.traitGenerics unshiftReg regCutoff }
+      kind := unshiftTraitRefKind tr.kind
+      traitGenerics := unshiftGenericArgs tr.traitGenerics }
 
-  partial def unshiftFnId (id : FnId) (unshiftReg : Bool := true) (regCutoff : Nat := 0) : FnId :=
+  partial def unshiftFnId (id : FnId) : FnId :=
     match id with
     | .Fun fid => .Fun fid
-    | .Trait tr mid => .Trait (unshiftTraitRef tr unshiftReg regCutoff) mid
+    | .Trait tr mid => .Trait (unshiftTraitRef tr) mid
     | .Builtin b => .Builtin b
 
-  partial def unshiftFnPtr (fp : FnPtr) (unshiftReg : Bool := true) (regCutoff : Nat := 0) : FnPtr :=
-    { kind := unshiftFnId fp.kind unshiftReg regCutoff
-      generics := unshiftGenericArgs fp.generics unshiftReg regCutoff }
+  partial def unshiftFnPtr (fp : FnPtr) : FnPtr :=
+    { kind := unshiftFnId fp.kind
+      generics := unshiftGenericArgs fp.generics }
 
-  partial def unshiftConstKind (k : ConstExprKind) (unshiftReg : Bool := true) (regCutoff : Nat := 0) :
-      ConstExprKind :=
+  partial def unshiftConstKind (k : ConstExprKind) : ConstExprKind :=
     match k with
-    | .FnDef fp => .FnDef (unshiftFnPtr fp unshiftReg regCutoff)
-    | .FnPtr fp => .FnPtr (unshiftFnPtr fp unshiftReg regCutoff)
+    | .FnDef fp => .FnDef (unshiftFnPtr fp)
+    | .FnPtr fp => .FnPtr (unshiftFnPtr fp)
     | .Var v => .Var v.unshift
-    | .Global id g => .Global id (unshiftGenericArgs g unshiftReg regCutoff)
-    | .SizeOf t => .SizeOf (unshiftTy t unshiftReg regCutoff)
-    | .AlignOf t => .AlignOf (unshiftTy t unshiftReg regCutoff)
-    | .OffsetOf r v f => .OffsetOf (unshiftTypeDeclRef r unshiftReg regCutoff) v f
-    | .Discriminant r v => .Discriminant (unshiftTypeDeclRef r unshiftReg regCutoff) v
-    | .RefGlobal id g => .RefGlobal id (unshiftGenericArgs g unshiftReg regCutoff)
-    | .VTableRef tr => .VTableRef (unshiftTraitRef tr unshiftReg regCutoff)
-    | .Adt vid fs => .Adt vid (fs.map (unshiftConst · unshiftReg regCutoff))
-    | .Repeat v c => .Repeat (unshiftConst v unshiftReg regCutoff) (unshiftConst c unshiftReg regCutoff)
-    | .Call fp args => .Call (unshiftFnPtr fp unshiftReg regCutoff) (args.map (unshiftConst · unshiftReg regCutoff))
-    | .TraitConst tr cid => .TraitConst (unshiftTraitRef tr unshiftReg regCutoff) cid
-    | .Cast c => .Cast (unshiftConst c unshiftReg regCutoff)
-    | .TypeId t => .TypeId (unshiftTy t unshiftReg regCutoff)
+    | .Global id g => .Global id (unshiftGenericArgs g)
+    | .SizeOf t => .SizeOf (unshiftTy t)
+    | .AlignOf t => .AlignOf (unshiftTy t)
+    | .OffsetOf r v f => .OffsetOf (unshiftTypeDeclRef r) v f
+    | .Discriminant r v => .Discriminant (unshiftTypeDeclRef r) v
+    | .RefGlobal id g => .RefGlobal id (unshiftGenericArgs g)
+    | .VTableRef tr => .VTableRef (unshiftTraitRef tr)
+    | .Adt vid fs => .Adt vid (fs.map unshiftConst)
+    | .Repeat v c => .Repeat (unshiftConst v) (unshiftConst c)
+    | .Call fp args => .Call (unshiftFnPtr fp) (args.map unshiftConst)
+    | .TraitConst tr cid => .TraitConst (unshiftTraitRef tr) cid
+    | .Cast c => .Cast (unshiftConst c)
+    | .TypeId t => .TypeId (unshiftTy t)
     | other => other
 
-  partial def unshiftConst (c : ConstExpr) (unshiftReg : Bool := true) (regCutoff : Nat := 0) : ConstExpr :=
-    { kind := unshiftConstKind c.kind unshiftReg regCutoff, ty := unshiftTy c.ty unshiftReg regCutoff }
+  partial def unshiftConst (c : ConstExpr) : ConstExpr :=
+    { kind := unshiftConstKind c.kind, ty := unshiftTy c.ty }
 end
 
 /-- Flatten a child binder (e.g. a `TraitImpl` method or GAT `Binder<...>`) into its enclosing
@@ -1214,293 +1052,115 @@ def DbVar.flattenBinder (nOuter : Nat) (v : DbVar) : DbVar :=
   else { depth := v.depth - 1, id := v.id }
 
 mutual
-  partial def flattenBinderRegion (nTy nConst nClause : Nat) (r : Region)
-      (nReg? : Option Nat := none) (regCutoff : Nat := 0) : Region :=
-    match r with
-    | .Static => .Static
-    | .Var v =>
-      match nReg? with
-      | none => .Var v
-      | some nOuter =>
-        if nOuter == 0 then .Var (v.unshiftAbove regCutoff)
-        else if v.isFree || v.depth < regCutoff then .Var v
-        else if v.depth == regCutoff then .Var { depth := v.depth, id := nOuter + v.id }
-        else .Var { depth := v.depth - 1, id := v.id }
-    | .Body id => .Body id
-    | .Lub ty => .Lub (flattenBinderTy nTy nConst nClause ty nReg? regCutoff)
-    | .Llo ty => .Llo (flattenBinderTy nTy nConst nClause ty nReg? regCutoff)
-    | .Intersection r1 r2 =>
-      .Intersection
-        (flattenBinderRegion nTy nConst nClause r1 nReg? regCutoff)
-        (flattenBinderRegion nTy nConst nClause r2 nReg? regCutoff)
-    | .Erased => .Erased
+  partial def flattenBinderGenericArgs (nTy nConst nClause : Nat) (g : GenericArgs) : GenericArgs :=
+    { types := g.types.map (flattenBinderTy nTy nConst nClause)
+      constGenerics := g.constGenerics.map (flattenBinderConst nTy nConst nClause)
+      traitRefs := g.traitRefs.map (flattenBinderTraitRef nTy nConst nClause) }
 
-  partial def flattenBinderGenericArgs (nTy nConst nClause : Nat) (g : GenericArgs)
-      (nReg? : Option Nat := none) (regCutoff : Nat := 0) : GenericArgs :=
-    { types := g.types.map (flattenBinderTy nTy nConst nClause · nReg? regCutoff)
-      constGenerics := g.constGenerics.map (flattenBinderConst nTy nConst nClause · nReg? regCutoff)
-      traitRefs := g.traitRefs.map (flattenBinderTraitRef nTy nConst nClause · nReg? regCutoff)
-      regions := g.regions.map (flattenBinderRegion nTy nConst nClause · nReg? regCutoff) }
+  partial def flattenBinderTypeDeclRef (nTy nConst nClause : Nat) (r : TypeDeclRef) : TypeDeclRef :=
+    { r with generics := flattenBinderGenericArgs nTy nConst nClause r.generics }
 
-  partial def flattenBinderTypeDeclRef (nTy nConst nClause : Nat) (r : TypeDeclRef)
-      (nReg? : Option Nat := none) (regCutoff : Nat := 0) : TypeDeclRef :=
-    { r with generics := flattenBinderGenericArgs nTy nConst nClause r.generics nReg? regCutoff }
-
-  partial def flattenBinderPattern (nTy nConst nClause : Nat) (p : TypePattern)
-      (nReg? : Option Nat := none) (regCutoff : Nat := 0) : TypePattern :=
+  partial def flattenBinderPattern (nTy nConst nClause : Nat) (p : TypePattern) : TypePattern :=
     match p with
     | .NotNull => .NotNull
     | .Range lo hi =>
-      .Range (lo.map (flattenBinderConst nTy nConst nClause · nReg? regCutoff))
-        (hi.map (flattenBinderConst nTy nConst nClause · nReg? regCutoff))
-    | .OrPattern ps => .OrPattern (ps.map (flattenBinderPattern nTy nConst nClause · nReg? regCutoff))
+      .Range (lo.map (flattenBinderConst nTy nConst nClause))
+        (hi.map (flattenBinderConst nTy nConst nClause))
+    | .OrPattern ps => .OrPattern (ps.map (flattenBinderPattern nTy nConst nClause))
     | .Other t => .Other t
 
-  partial def flattenBinderTy (nTy nConst nClause : Nat) (t : Ty)
-      (nReg? : Option Nat := none) (regCutoff : Nat := 0) : Ty :=
+  partial def flattenBinderTy (nTy nConst nClause : Nat) (t : Ty) : Ty :=
     match t with
     | .Scalar s => .Scalar s
     | .Array e l =>
-      .Array (flattenBinderTy nTy nConst nClause e nReg? regCutoff)
-        (flattenBinderConst nTy nConst nClause l nReg? regCutoff)
-    | .Slice e => .Slice (flattenBinderTy nTy nConst nClause e nReg? regCutoff)
-    | .Adt r => .Adt (flattenBinderTypeDeclRef nTy nConst nClause r nReg? regCutoff)
-    | .Ref p k r =>
-      .Ref (flattenBinderTy nTy nConst nClause p nReg? regCutoff) k
-        (flattenBinderRegion nTy nConst nClause r nReg? regCutoff)
-    | .RawPtr p k => .RawPtr (flattenBinderTy nTy nConst nClause p nReg? regCutoff) k
-    | .FnDef fp => .FnDef (flattenBinderFnPtr nTy nConst nClause fp nReg? regCutoff)
-    | .FnPtr abi r v ins out? br ols =>
-      let innerCutoff := if br > 0 then regCutoff + 1 else regCutoff
-      .FnPtr abi (r.map (flattenBinderTy nTy nConst nClause · nReg? innerCutoff)) v
-        (ins.map (flattenBinderTy nTy nConst nClause · nReg? innerCutoff))
-        (out?.map (flattenBinderTy nTy nConst nClause · nReg? innerCutoff))
+      .Array (flattenBinderTy nTy nConst nClause e) (flattenBinderConst nTy nConst nClause l)
+    | .Slice e => .Slice (flattenBinderTy nTy nConst nClause e)
+    | .Adt r => .Adt (flattenBinderTypeDeclRef nTy nConst nClause r)
+    | .Ref p k => .Ref (flattenBinderTy nTy nConst nClause p) k
+    | .RawPtr p k => .RawPtr (flattenBinderTy nTy nConst nClause p) k
+    | .FnDef fp => .FnDef (flattenBinderFnPtr nTy nConst nClause fp)
+    | .FnPtr abi r v ins out? br =>
+      .FnPtr abi (r.map (flattenBinderTy nTy nConst nClause)) v
+        (ins.map (flattenBinderTy nTy nConst nClause))
+        (out?.map (flattenBinderTy nTy nConst nClause))
         br
-        (ols.map fun (r1, r2) =>
-          (flattenBinderRegion nTy nConst nClause r1 nReg? innerCutoff,
-           flattenBinderRegion nTy nConst nClause r2 nReg? innerCutoff))
     | .DynTrait tid assocs cs aargs =>
       .DynTrait tid
         (assocs.map fun (t, a, sp, y?) =>
-          (t, a, sp, y?.map (flattenBinderTy nTy nConst nClause · nReg? regCutoff))) cs
+          (t, a, sp, y?.map (flattenBinderTy nTy nConst nClause))) cs
         (aargs.map fun p? => p?.map fun (ts, ks) =>
-          (ts.map (flattenBinderTy nTy nConst nClause · nReg? regCutoff),
-           ks.map (flattenBinderConst nTy nConst nClause · nReg? regCutoff)))
+          (ts.map (flattenBinderTy nTy nConst nClause),
+           ks.map (flattenBinderConst nTy nConst nClause)))
     | .Pattern b p =>
-      .Pattern (flattenBinderTy nTy nConst nClause b nReg? regCutoff)
-        (flattenBinderPattern nTy nConst nClause p nReg? regCutoff)
+      .Pattern (flattenBinderTy nTy nConst nClause b) (flattenBinderPattern nTy nConst nClause p)
     | .Never => .Never
     | .TypeVar v => .TypeVar (v.flattenBinder nTy)
     | .TraitType tr aid g =>
-      .TraitType (flattenBinderTraitRef nTy nConst nClause tr nReg? regCutoff) aid
-        (flattenBinderGenericArgs nTy nConst nClause g nReg? regCutoff)
-    | .PtrMetadata p => .PtrMetadata (flattenBinderTy nTy nConst nClause p nReg? regCutoff)
+      .TraitType (flattenBinderTraitRef nTy nConst nClause tr) aid
+        (flattenBinderGenericArgs nTy nConst nClause g)
+    | .PtrMetadata p => .PtrMetadata (flattenBinderTy nTy nConst nClause p)
     | .Error m => .Error m
 
-  partial def flattenBinderTraitRefKind (nTy nConst nClause : Nat) (k : TraitRefKind)
-      (nReg? : Option Nat := none) (regCutoff : Nat := 0) : TraitRefKind :=
-    match k with
-    | .TraitImpl r =>
-      .TraitImpl { r with generics := flattenBinderGenericArgs nTy nConst nClause r.generics nReg? regCutoff }
-    | .Clause v => .Clause (v.flattenBinder nClause)
-    | .ParentClause b cid =>
-      .ParentClause (flattenBinderTraitRef nTy nConst nClause b nReg? regCutoff) cid
-    | .ItemClause b aid cid g =>
-      .ItemClause (flattenBinderTraitRef nTy nConst nClause b nReg? regCutoff) aid cid
-        (flattenBinderGenericArgs nTy nConst nClause g nReg? regCutoff)
-    | .SelfId => .SelfId
-    | .BuiltinOrAuto b ps ts c =>
-      .BuiltinOrAuto b (ps.map (flattenBinderTraitRef nTy nConst nClause · nReg? regCutoff))
-        (ts.map fun (aid, t) => (aid, flattenBinderTy nTy nConst nClause t nReg? regCutoff)) c
-    | .Dyn => .Dyn
-    | .Unknown m => .Unknown m
-
-  partial def flattenBinderTraitRef (nTy nConst nClause : Nat) (tr : TraitRef)
-      (nReg? : Option Nat := none) (regCutoff : Nat := 0) : TraitRef :=
-    { tr with
-      kind := flattenBinderTraitRefKind nTy nConst nClause tr.kind nReg? regCutoff
-      traitGenerics := flattenBinderGenericArgs nTy nConst nClause tr.traitGenerics nReg? regCutoff }
-
-  partial def flattenBinderFnId (nTy nConst nClause : Nat) (id : FnId)
-      (nReg? : Option Nat := none) (regCutoff : Nat := 0) : FnId :=
-    match id with
-    | .Fun fid => .Fun fid
-    | .Trait tr mid => .Trait (flattenBinderTraitRef nTy nConst nClause tr nReg? regCutoff) mid
-    | .Builtin b => .Builtin b
-
-  partial def flattenBinderFnPtr (nTy nConst nClause : Nat) (fp : FnPtr)
-      (nReg? : Option Nat := none) (regCutoff : Nat := 0) : FnPtr :=
-    { kind := flattenBinderFnId nTy nConst nClause fp.kind nReg? regCutoff
-      generics := flattenBinderGenericArgs nTy nConst nClause fp.generics nReg? regCutoff }
-
-  partial def flattenBinderConstKind (nTy nConst nClause : Nat) (k : ConstExprKind)
-      (nReg? : Option Nat := none) (regCutoff : Nat := 0) : ConstExprKind :=
-    match k with
-    | .FnDef fp => .FnDef (flattenBinderFnPtr nTy nConst nClause fp nReg? regCutoff)
-    | .FnPtr fp => .FnPtr (flattenBinderFnPtr nTy nConst nClause fp nReg? regCutoff)
-    | .Var v => .Var (v.flattenBinder nConst)
-    | .Global id g => .Global id (flattenBinderGenericArgs nTy nConst nClause g nReg? regCutoff)
-    | .SizeOf t => .SizeOf (flattenBinderTy nTy nConst nClause t nReg? regCutoff)
-    | .AlignOf t => .AlignOf (flattenBinderTy nTy nConst nClause t nReg? regCutoff)
-    | .OffsetOf r v f =>
-      .OffsetOf (flattenBinderTypeDeclRef nTy nConst nClause r nReg? regCutoff) v f
-    | .Discriminant r v =>
-      .Discriminant (flattenBinderTypeDeclRef nTy nConst nClause r nReg? regCutoff) v
-    | .RefGlobal id g => .RefGlobal id (flattenBinderGenericArgs nTy nConst nClause g nReg? regCutoff)
-    | .VTableRef tr => .VTableRef (flattenBinderTraitRef nTy nConst nClause tr nReg? regCutoff)
-    | .Adt vid fs => .Adt vid (fs.map (flattenBinderConst nTy nConst nClause · nReg? regCutoff))
-    | .Repeat v c =>
-      .Repeat (flattenBinderConst nTy nConst nClause v nReg? regCutoff)
-        (flattenBinderConst nTy nConst nClause c nReg? regCutoff)
-    | .Call fp args =>
-      .Call (flattenBinderFnPtr nTy nConst nClause fp nReg? regCutoff)
-        (args.map (flattenBinderConst nTy nConst nClause · nReg? regCutoff))
-    | .TraitConst tr cid =>
-      .TraitConst (flattenBinderTraitRef nTy nConst nClause tr nReg? regCutoff) cid
-    | .Cast c => .Cast (flattenBinderConst nTy nConst nClause c nReg? regCutoff)
-    | .TypeId t => .TypeId (flattenBinderTy nTy nConst nClause t nReg? regCutoff)
-    | other => other
-
-  partial def flattenBinderConst (nTy nConst nClause : Nat) (c : ConstExpr)
-      (nReg? : Option Nat := none) (regCutoff : Nat := 0) : ConstExpr :=
-    { kind := flattenBinderConstKind nTy nConst nClause c.kind nReg? regCutoff
-      ty := flattenBinderTy nTy nConst nClause c.ty nReg? regCutoff }
-end
-
-/-- Close an erased `RegionBinder` at De Bruijn depth `cutoff`:
-    - `depth < cutoff` (bound by an inner explicit binder such as `Ty.FnPtr` with `boundRegions > 0`): unchanged
-    - `depth == cutoff` (bound by the erased binder): replaced with `Region.Erased` (`none`)
-    - `depth > cutoff` (from enclosing scopes): unshifted to `depth - 1` -/
-def DbVar.closeErasedRegion (cutoff : Nat) (v : DbVar) : Option DbVar :=
-  if v.isFree || v.depth < cutoff then some v
-  else if v.depth == cutoff then none
-  else some { v with depth := v.depth - 1 }
-
-mutual
-  partial def closeErasedRegionBinderRegion (r : Region) (cutoff : Nat := 0) : Region :=
-    match r with
-    | .Static => .Static
-    | .Var v =>
-      match v.closeErasedRegion cutoff with
-      | some v' => .Var v'
-      | none => .Erased
-    | .Body id => .Body id
-    | .Lub ty => .Lub (closeErasedRegionBinderTy ty cutoff)
-    | .Llo ty => .Llo (closeErasedRegionBinderTy ty cutoff)
-    | .Intersection r1 r2 =>
-      .Intersection (closeErasedRegionBinderRegion r1 cutoff) (closeErasedRegionBinderRegion r2 cutoff)
-    | .Erased => .Erased
-
-  partial def closeErasedRegionBinderGenericArgs (g : GenericArgs) (cutoff : Nat := 0) : GenericArgs :=
-    { types := g.types.map (closeErasedRegionBinderTy · cutoff)
-      constGenerics := g.constGenerics.map (closeErasedRegionBinderConst · cutoff)
-      traitRefs := g.traitRefs.map (closeErasedRegionBinderTraitRef · cutoff)
-      regions := g.regions.map (closeErasedRegionBinderRegion · cutoff) }
-
-  partial def closeErasedRegionBinderTypeDeclRef (r : TypeDeclRef) (cutoff : Nat := 0) : TypeDeclRef :=
-    { r with generics := closeErasedRegionBinderGenericArgs r.generics cutoff }
-
-  partial def closeErasedRegionBinderPattern (p : TypePattern) (cutoff : Nat := 0) : TypePattern :=
-    match p with
-    | .NotNull => .NotNull
-    | .Range lo hi =>
-      .Range (lo.map (closeErasedRegionBinderConst · cutoff))
-        (hi.map (closeErasedRegionBinderConst · cutoff))
-    | .OrPattern ps => .OrPattern (ps.map (closeErasedRegionBinderPattern · cutoff))
-    | .Other t => .Other t
-
-  partial def closeErasedRegionBinderTy (t : Ty) (cutoff : Nat := 0) : Ty :=
-    match t with
-    | .Scalar s => .Scalar s
-    | .Array e l => .Array (closeErasedRegionBinderTy e cutoff) (closeErasedRegionBinderConst l cutoff)
-    | .Slice e => .Slice (closeErasedRegionBinderTy e cutoff)
-    | .Adt r => .Adt (closeErasedRegionBinderTypeDeclRef r cutoff)
-    | .Ref p k r =>
-      .Ref (closeErasedRegionBinderTy p cutoff) k (closeErasedRegionBinderRegion r cutoff)
-    | .RawPtr p k => .RawPtr (closeErasedRegionBinderTy p cutoff) k
-    | .FnDef fp => .FnDef (closeErasedRegionBinderFnPtr fp cutoff)
-    | .FnPtr abi r v ins out? br ols =>
-      let innerCutoff := if br > 0 then cutoff + 1 else cutoff
-      .FnPtr abi (r.map (closeErasedRegionBinderTy · innerCutoff)) v
-        (ins.map (closeErasedRegionBinderTy · innerCutoff))
-        (out?.map (closeErasedRegionBinderTy · innerCutoff))
-        br
-        (ols.map fun (r1, r2) =>
-          (closeErasedRegionBinderRegion r1 innerCutoff,
-           closeErasedRegionBinderRegion r2 innerCutoff))
-    | .DynTrait tid assocs cs aargs =>
-      .DynTrait tid
-        (assocs.map fun (t, a, sp, y?) => (t, a, sp, y?.map (closeErasedRegionBinderTy · cutoff))) cs
-        (aargs.map fun p? => p?.map fun (ts, ks) =>
-          (ts.map (closeErasedRegionBinderTy · cutoff), ks.map (closeErasedRegionBinderConst · cutoff)))
-    | .Pattern b p =>
-      .Pattern (closeErasedRegionBinderTy b cutoff) (closeErasedRegionBinderPattern p cutoff)
-    | .Never => .Never
-    | .TypeVar v => .TypeVar v
-    | .TraitType tr aid g =>
-      .TraitType (closeErasedRegionBinderTraitRef tr cutoff) aid
-        (closeErasedRegionBinderGenericArgs g cutoff)
-    | .PtrMetadata p => .PtrMetadata (closeErasedRegionBinderTy p cutoff)
-    | .Error m => .Error m
-
-  partial def closeErasedRegionBinderTraitRefKind (k : TraitRefKind) (cutoff : Nat := 0) :
+  partial def flattenBinderTraitRefKind (nTy nConst nClause : Nat) (k : TraitRefKind) :
       TraitRefKind :=
     match k with
     | .TraitImpl r =>
-      .TraitImpl { r with generics := closeErasedRegionBinderGenericArgs r.generics cutoff }
-    | .Clause v => .Clause v
-    | .ParentClause b cid => .ParentClause (closeErasedRegionBinderTraitRef b cutoff) cid
+      .TraitImpl { r with generics := flattenBinderGenericArgs nTy nConst nClause r.generics }
+    | .Clause v => .Clause (v.flattenBinder nClause)
+    | .ParentClause b cid =>
+      .ParentClause (flattenBinderTraitRef nTy nConst nClause b) cid
     | .ItemClause b aid cid g =>
-      .ItemClause (closeErasedRegionBinderTraitRef b cutoff) aid cid
-        (closeErasedRegionBinderGenericArgs g cutoff)
+      .ItemClause (flattenBinderTraitRef nTy nConst nClause b) aid cid
+        (flattenBinderGenericArgs nTy nConst nClause g)
     | .SelfId => .SelfId
     | .BuiltinOrAuto b ps ts c =>
-      .BuiltinOrAuto b (ps.map (closeErasedRegionBinderTraitRef · cutoff))
-        (ts.map fun (aid, t) => (aid, closeErasedRegionBinderTy t cutoff)) c
+      .BuiltinOrAuto b (ps.map (flattenBinderTraitRef nTy nConst nClause))
+        (ts.map fun (aid, t) => (aid, flattenBinderTy nTy nConst nClause t)) c
     | .Dyn => .Dyn
     | .Unknown m => .Unknown m
 
-  partial def closeErasedRegionBinderTraitRef (tr : TraitRef) (cutoff : Nat := 0) : TraitRef :=
+  partial def flattenBinderTraitRef (nTy nConst nClause : Nat) (tr : TraitRef) : TraitRef :=
     { tr with
-      kind := closeErasedRegionBinderTraitRefKind tr.kind cutoff
-      traitGenerics := closeErasedRegionBinderGenericArgs tr.traitGenerics cutoff }
+      kind := flattenBinderTraitRefKind nTy nConst nClause tr.kind
+      traitGenerics := flattenBinderGenericArgs nTy nConst nClause tr.traitGenerics }
 
-  partial def closeErasedRegionBinderFnId (id : FnId) (cutoff : Nat := 0) : FnId :=
+  partial def flattenBinderFnId (nTy nConst nClause : Nat) (id : FnId) : FnId :=
     match id with
     | .Fun fid => .Fun fid
-    | .Trait tr mid => .Trait (closeErasedRegionBinderTraitRef tr cutoff) mid
+    | .Trait tr mid => .Trait (flattenBinderTraitRef nTy nConst nClause tr) mid
     | .Builtin b => .Builtin b
 
-  partial def closeErasedRegionBinderFnPtr (fp : FnPtr) (cutoff : Nat := 0) : FnPtr :=
-    { kind := closeErasedRegionBinderFnId fp.kind cutoff
-      generics := closeErasedRegionBinderGenericArgs fp.generics cutoff }
+  partial def flattenBinderFnPtr (nTy nConst nClause : Nat) (fp : FnPtr) : FnPtr :=
+    { kind := flattenBinderFnId nTy nConst nClause fp.kind
+      generics := flattenBinderGenericArgs nTy nConst nClause fp.generics }
 
-  partial def closeErasedRegionBinderConstKind (k : ConstExprKind) (cutoff : Nat := 0) :
+  partial def flattenBinderConstKind (nTy nConst nClause : Nat) (k : ConstExprKind) :
       ConstExprKind :=
     match k with
-    | .FnDef fp => .FnDef (closeErasedRegionBinderFnPtr fp cutoff)
-    | .FnPtr fp => .FnPtr (closeErasedRegionBinderFnPtr fp cutoff)
-    | .Global id g => .Global id (closeErasedRegionBinderGenericArgs g cutoff)
-    | .SizeOf t => .SizeOf (closeErasedRegionBinderTy t cutoff)
-    | .AlignOf t => .AlignOf (closeErasedRegionBinderTy t cutoff)
-    | .OffsetOf r v f => .OffsetOf (closeErasedRegionBinderTypeDeclRef r cutoff) v f
-    | .Discriminant r v => .Discriminant (closeErasedRegionBinderTypeDeclRef r cutoff) v
-    | .RefGlobal id g => .RefGlobal id (closeErasedRegionBinderGenericArgs g cutoff)
-    | .VTableRef tr => .VTableRef (closeErasedRegionBinderTraitRef tr cutoff)
-    | .Adt vid fs => .Adt vid (fs.map (closeErasedRegionBinderConst · cutoff))
+    | .FnDef fp => .FnDef (flattenBinderFnPtr nTy nConst nClause fp)
+    | .FnPtr fp => .FnPtr (flattenBinderFnPtr nTy nConst nClause fp)
+    | .Var v => .Var (v.flattenBinder nConst)
+    | .Global id g => .Global id (flattenBinderGenericArgs nTy nConst nClause g)
+    | .SizeOf t => .SizeOf (flattenBinderTy nTy nConst nClause t)
+    | .AlignOf t => .AlignOf (flattenBinderTy nTy nConst nClause t)
+    | .OffsetOf r v f => .OffsetOf (flattenBinderTypeDeclRef nTy nConst nClause r) v f
+    | .Discriminant r v => .Discriminant (flattenBinderTypeDeclRef nTy nConst nClause r) v
+    | .RefGlobal id g => .RefGlobal id (flattenBinderGenericArgs nTy nConst nClause g)
+    | .VTableRef tr => .VTableRef (flattenBinderTraitRef nTy nConst nClause tr)
+    | .Adt vid fs => .Adt vid (fs.map (flattenBinderConst nTy nConst nClause))
     | .Repeat v c =>
-      .Repeat (closeErasedRegionBinderConst v cutoff) (closeErasedRegionBinderConst c cutoff)
+      .Repeat (flattenBinderConst nTy nConst nClause v) (flattenBinderConst nTy nConst nClause c)
     | .Call fp args =>
-      .Call (closeErasedRegionBinderFnPtr fp cutoff)
-        (args.map (closeErasedRegionBinderConst · cutoff))
-    | .TraitConst tr cid => .TraitConst (closeErasedRegionBinderTraitRef tr cutoff) cid
-    | .Cast c => .Cast (closeErasedRegionBinderConst c cutoff)
-    | .TypeId t => .TypeId (closeErasedRegionBinderTy t cutoff)
+      .Call (flattenBinderFnPtr nTy nConst nClause fp)
+        (args.map (flattenBinderConst nTy nConst nClause))
+    | .TraitConst tr cid => .TraitConst (flattenBinderTraitRef nTy nConst nClause tr) cid
+    | .Cast c => .Cast (flattenBinderConst nTy nConst nClause c)
+    | .TypeId t => .TypeId (flattenBinderTy nTy nConst nClause t)
     | other => other
 
-  partial def closeErasedRegionBinderConst (c : ConstExpr) (cutoff : Nat := 0) : ConstExpr :=
-    { kind := closeErasedRegionBinderConstKind c.kind cutoff
-      ty := closeErasedRegionBinderTy c.ty cutoff }
+  partial def flattenBinderConst (nTy nConst nClause : Nat) (c : ConstExpr) : ConstExpr :=
+    { kind := flattenBinderConstKind nTy nConst nClause c.kind
+      ty := flattenBinderTy nTy nConst nClause c.ty }
 end
 
 end MiniRust.LLBC

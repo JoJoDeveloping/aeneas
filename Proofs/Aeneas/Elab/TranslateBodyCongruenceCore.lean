@@ -26,7 +26,14 @@ namespace Aeneas.Elab
 
 open Aeneas.Sym
 open Aeneas.Sym.Checker
-open MiniRust.LLBC
+open MiniRust.LLBC (
+  TypeDeclId FunDeclId GlobalDeclId TraitDeclId TraitImplId VariantId FieldId
+  LocalId BbId TypeVarId ConstVarId TraitClauseId AssocTypeId AssocConstId MethodId
+  IntTy UIntTy IntegerTy IntegerValue ScalarTy TargetInfo RefKind BuiltinTy DbVar
+  OverflowMode BinOp BorrowKind BuiltinFunId NullOp DropKind ItemMeta MarkerTraits
+  GlobalReloc RawDiscriminator RawReprOptions RuntimeChecks
+)
+open MiniRust.LLBC.Reg
 open Aeneas.Std
 open Aeneas.ITree
 open _root_.ITree (Effect ITree ITreeF)
@@ -1384,7 +1391,7 @@ theorem extractStraightStepITree?_congr {Eff : Effect.{0}} {krate : Crate}
     (hs : dagPrep_checkStraightStep? krate opaqueAdts ctx.aliasFuel fd spec argCount Ω s = some Ω_mid)
     (hmono : tebStaticLoansMonoB Ω Ω_mid = true)
     (hrelAgree : tebCheckStateRelTraceAgree? krate opaqueAdts ctx.aliasFuel Ω_mid postRel = true)
-    (hrel : checkStateRelTraceWithEnv? krate opaqueAdts ctx.aliasFuel Ω_mid postRel = some Ω_fin)
+    (hrel : checkStateRelTraceWithEnv? krate opaqueAdts ctx.aliasFuel fd Ω_mid postRel = some Ω_fin)
     (hcallOutNoPat : ∀ c' dest' uw' info', s = .Call c' dest' uw' → spec.callSig? c'.func = some info' →
       tebSymTyHasNoPattern info'.sig.output = true)
     (hex : extractStraightStepITree? krate opaqueAdts ctx dropOracle callOracle spec argCount Ω s postRel = some (Ω_fin, it))
@@ -1416,8 +1423,8 @@ theorem extractStraightStepITree?_congr {Eff : Effect.{0}} {krate : Crate}
         | some h_dest =>
           rw [hres] at hs; dsimp only at hs
           obtain ⟨hal, hs⟩ := dp_ite_none_some hs
-          have hal' : noAliasedBoxDerefPtr Ω₂ sp = true ∧ h_dest.insideLoanShr = false := by
-            cases h1 : noAliasedBoxDerefPtr Ω₂ sp <;> cases h2 : h_dest.insideLoanShr <;> simp_all
+          have hal' : (noAliasedBoxDerefPtr Ω₂ sp = true ∧ noAliasedBoxDerefPtrInVal v_new sp = true) ∧ h_dest.insideLoanShr = false := by
+            cases h1 : noAliasedBoxDerefPtr Ω₂ sp <;> cases h1v : noAliasedBoxDerefPtrInVal v_new sp <;> cases h2 : h_dest.insideLoanShr <;> simp_all
           cases hread : h_dest.read? Ω₂ with
           | none => rw [hread] at hs; cases hs
           | some v_old =>
@@ -1434,7 +1441,7 @@ theorem extractStraightStepITree?_congr {Eff : Effect.{0}} {krate : Crate}
                 extractPlaceExprRangeITree?_sound ctx (StaticGlobalSig.empty_valid ctx Ω₁) hfr1 hp
               dsimp only [extractStraightStepITree?] at hex
               rw [hex_rv] at hex; dsimp only at hex; rw [hex_pl] at hex
-              simp only [hbnd, Bool.not_true, Bool.false_eq_true, ↓reduceIte, hres, hal'.1, hal'.2,
+              simp only [hbnd, Bool.not_true, Bool.false_eq_true, ↓reduceIte, hres, hal'.1.1, hal'.1.2, hal'.2,
                 Bool.or_self, hread, hty, hc.1, hc.2, Bool.and_self, hw, hmono, hex_rel, Option.map_some,
                 Option.some.injEq, Prod.mk.injEq] at hex
               rcases hex with ⟨_, rfl⟩
@@ -1618,7 +1625,7 @@ theorem extractStraightStepITree?_congr {Eff : Effect.{0}} {krate : Crate}
                else match placeSymTy? krate ctx.aliasFuel pl with
                | some ty =>
                  if v.hasNoLoansOrBorrows && !v.isBot &&
-                    (spec.isNoopDrop fnPtr ty || (v.srHasNoBot && valMatchesErasedTy krate opaqueAdts v ty)) &&
+                    (spec.isNoopDrop fnPtr ty || (v.srHasNoBot && valMatchesErasedTy krate opaqueAdts v ty && (boxDerefPtrPlacesInVal v).isEmpty)) &&
                     dagPrep_canEvalFn krate opaqueAdts Ω₁ ctx.aliasFuel 32 v ty then
                    h_pl.write? Ω₁ (.bot ty)
                  else none
@@ -1631,7 +1638,7 @@ theorem extractStraightStepITree?_congr {Eff : Effect.{0}} {krate : Crate}
               (match placeSymTy? krate ctx.aliasFuel pl with
                | some ty =>
                  if v.hasNoLoansOrBorrows && !v.isBot &&
-                    (spec.isNoopDrop fnPtr ty || (v.srHasNoBot && valMatchesErasedTy krate opaqueAdts v ty)) &&
+                    (spec.isNoopDrop fnPtr ty || (v.srHasNoBot && valMatchesErasedTy krate opaqueAdts v ty && (boxDerefPtrPlacesInVal v).isEmpty)) &&
                     dagPrep_canEvalFn krate opaqueAdts Ω₁ ctx.aliasFuel 32 v ty then
                    match h_pl.write? Ω₁ (.bot ty) with
                    | none => none
@@ -1718,7 +1725,7 @@ theorem extractStraightStepITree?_congr {Eff : Effect.{0}} {krate : Crate}
                   else match placeSymTy? krate ctx.aliasFuel pl with
                   | some ty =>
                     if (v.hasNoLoansOrBorrows && !v.isBot &&
-                        (spec.isNoopDrop fnPtr ty || v.srHasNoBot && valMatchesErasedTy krate opaqueAdts v ty) &&
+                        (spec.isNoopDrop fnPtr ty || v.srHasNoBot && valMatchesErasedTy krate opaqueAdts v ty && (boxDerefPtrPlacesInVal v).isEmpty) &&
                         dagPrep_canEvalFn krate opaqueAdts Ω₁ ctx.aliasFuel 32 v ty) = true then
                       h_pl.write? Ω₁ (.bot ty)
                     else none
@@ -1739,7 +1746,7 @@ theorem extractStraightStepITree?_congr {Eff : Effect.{0}} {krate : Crate}
                   else match placeSymTy? krate ctx.aliasFuel pl with
                   | some ty =>
                     if (v.hasNoLoansOrBorrows && !v.isBot &&
-                        (spec.isNoopDrop fnPtr ty || v.srHasNoBot && valMatchesErasedTy krate opaqueAdts v ty) &&
+                        (spec.isNoopDrop fnPtr ty || v.srHasNoBot && valMatchesErasedTy krate opaqueAdts v ty && (boxDerefPtrPlacesInVal v).isEmpty) &&
                         dagPrep_canEvalFn krate opaqueAdts Ω₁ ctx.aliasFuel 32 v ty) = true then
                       match h_pl.write? Ω₁ (.bot ty) with
                       | none => none
@@ -1970,7 +1977,7 @@ theorem extractStraightStepITree?_congr {Eff : Effect.{0}} {krate : Crate}
     simp [dagPrep_checkStraightStep?] at hs
 
 def tebCheckShallowBoxDropAgreeOk (krate : Crate) (opaqueAdts : List TypeDeclId) (aliasFuel : Nat)
-    (Ω : SymState) (tmpPl bPl destPl : MiniRust.LLBC.Place) : Bool :=
+    (Ω : SymState) (tmpPl bPl destPl : MiniRust.LLBC.Reg.Place) : Bool :=
   tebPlaceExprAgreeOk krate opaqueAdts aliasFuel Ω bPl &&
   match dagPrep_evalPlaceExpr? krate opaqueAdts aliasFuel Ω bPl with
   | some (sp_b, Ω_b) =>
@@ -1994,7 +2001,7 @@ def tebCheckShallowBoxDropAgreeOk (krate : Crate) (opaqueAdts : List TypeDeclId)
 
 private theorem tebExtractPlaceExprITree?_to_dagPrep' {Eff : Effect.{0}} {krate : Crate}
     {opaqueAdts : List TypeDeclId} {fd : FunDecl} (ctx : PolyTyCtx Eff krate fd)
-    {Ω : SymState} {pl : MiniRust.LLBC.Place} {sp : SymPlace} {Ω' : SymState}
+    {Ω : SymState} {pl : MiniRust.LLBC.Reg.Place} {sp : SymPlace} {Ω' : SymState}
     {it : SymExecEnv ctx → ITree (termE ⊕ₑ Eff) (SymExecEnv ctx)}
     (hex : extractPlaceExprITree? krate opaqueAdts ctx Ω pl = some (sp, Ω', it)) :
     dagPrep_evalPlaceExpr? krate opaqueAdts ctx.aliasFuel Ω pl = some (sp, Ω') := by
@@ -2007,7 +2014,7 @@ private theorem tebExtractPlaceExprITree?_to_dagPrep' {Eff : Effect.{0}} {krate 
 
 theorem extractShallowBoxDropITree?_congr {Eff : Effect.{0}} {krate : Crate}
     {opaqueAdts : List TypeDeclId} {fd : FunDecl} (ctx : PolyTyCtx Eff krate fd)
-    {Ω Ω₃ : SymState} {tmpPl bPl destPl : MiniRust.LLBC.Place} {c : Call}
+    {Ω Ω₃ : SymState} {tmpPl bPl destPl : MiniRust.LLBC.Reg.Place} {c : Call}
     {it_b it_tmp it_dest : SymExecEnv ctx → ITree (termE ⊕ₑ Eff) (SymExecEnv ctx)}
     (hshOk : tebCheckShallowBoxDropAgreeOk krate opaqueAdts ctx.aliasFuel Ω tmpPl bPl destPl = true)
     (hex : extractShallowBoxDropITree? krate opaqueAdts ctx Ω tmpPl bPl destPl c = some (Ω₃, it_b, it_tmp, it_dest))
@@ -2260,25 +2267,25 @@ theorem tebStateTypedSymsIn_sound {Ω : SymState} {v_init : SymVal} {σ : SymId}
   · exact .inr ⟨A, hA, e, he, tebEntryTypedSyms_complete hte⟩
 
 def tebCheckPreRelAgree? (krate : Crate) (opaqueAdts : List TypeDeclId) (aliasFuel : Nat)
-    (Ω : SymState) (preReorg : List ReorgStep) (preRel : List StateRelStep) : Option SymState :=
+    (fd : FunDecl) (Ω : SymState) (preReorg : List ReorgStep) (preRel : List StateRelStep) : Option SymState :=
   if tebCheckReorgTraceAgree? krate opaqueAdts aliasFuel Ω preReorg then
     match checkReorgTraceWithEnv? krate opaqueAdts aliasFuel Ω preReorg with
     | none => none
     | some Ω₁ =>
       if tebCheckStateRelTraceAgree? krate opaqueAdts aliasFuel Ω₁ preRel then
-        checkStateRelTraceWithEnv? krate opaqueAdts aliasFuel Ω₁ preRel
+        checkStateRelTraceWithEnv? krate opaqueAdts aliasFuel fd Ω₁ preRel
       else none
   else none
 
 def tebCheckArmCompat? (krate : Crate) (opaqueAdts : List TypeDeclId) (aliasFuel : Nat)
-    (Ω_in : SymState) (joinState? armEnd? : Option SymState) (joinRel : List StateRelStep)
+    (fd : FunDecl) (Ω_in : SymState) (joinState? armEnd? : Option SymState) (joinRel : List StateRelStep)
     (post : SymPost) (compatArm : SymPost → Bool) : Bool :=
   match joinState?, armEnd? with
   | some Ω_join, some Ω_e =>
     Ω_e.checkBoxDerefPtrsAlive 16 && tebStaticLoansMonoB Ω_in Ω_e &&
     compatArm (post.withNormal Ω_e) &&
     tebCheckStateRelTraceAgree? krate opaqueAdts aliasFuel Ω_e joinRel &&
-    match checkStateRelTraceWithEnv? krate opaqueAdts aliasFuel Ω_e joinRel with
+    match checkStateRelTraceWithEnv? krate opaqueAdts aliasFuel fd Ω_e joinRel with
     | some Ω_end => Ω_end.beq Ω_join
     | none => false
   | _, _ => compatArm { post with normal? := none }
@@ -2293,7 +2300,7 @@ mutual
       | some Ω_tgt => Ω.beq Ω_tgt
       | none => false
     | s :: ss', c :: cs' =>
-      match tebCheckPreRelAgree? krate opaqueAdts aliasFuel Ω (tebPreReorgOf c) (tebPreRelOf c) with
+      match tebCheckPreRelAgree? krate opaqueAdts aliasFuel fd Ω (tebPreReorgOf c) (tebPreRelOf c) with
       | none => false
       | some Ω₀ =>
         match s with
@@ -2314,7 +2321,7 @@ mutual
             | some Ω_mid =>
               tebStaticLoansMonoB Ω₀ Ω_mid &&
               tebCheckStateRelTraceAgree? krate opaqueAdts aliasFuel Ω_mid postRel &&
-              match checkStateRelTraceWithEnv? krate opaqueAdts aliasFuel Ω_mid postRel with
+              match checkStateRelTraceWithEnv? krate opaqueAdts aliasFuel fd Ω_mid postRel with
               | some Ω_fin =>
                 tebCheckSymStmtsCompat? krate opaqueAdts aliasFuel fd spec argCount initRes? Ω_fin ss' cs' post
               | none => false
@@ -2335,7 +2342,7 @@ mutual
             | some Ω_mid =>
               tebStaticLoansMonoB Ω₀ Ω_mid &&
               tebCheckStateRelTraceAgree? krate opaqueAdts aliasFuel Ω_mid postRel &&
-              match checkStateRelTraceWithEnv? krate opaqueAdts aliasFuel Ω_mid postRel with
+              match checkStateRelTraceWithEnv? krate opaqueAdts aliasFuel fd Ω_mid postRel with
               | some Ω_fin =>
                 tebCheckSymStmtsCompat? krate opaqueAdts aliasFuel fd spec argCount initRes? Ω_fin ss' cs' post
               | none => false
@@ -2350,7 +2357,7 @@ mutual
           | .retPrep _ _ prepFuel =>
             match initRes?, post.ret? with
             | some initRes, some Ω_end =>
-              match prepFinalSymDag? krate opaqueAdts initRes Ω₀ prepFuel with
+              match prepFinalSymDag? krate opaqueAdts initRes Ω₀ prepFuel (fdLocalSymTyHint? krate aliasFuel fd) with
               | some prepRes =>
                 prepRes.endState.beq Ω_end &&
                 tebCheckReorgTraceAgree? krate opaqueAdts aliasFuel Ω₀ prepRes.reorgTrace &&
@@ -2381,7 +2388,7 @@ mutual
                   have : sizeOf blk.statements < 1 + sizeOf data + sizeOf branches := teb_sizeOf_blk_lt_stmt hblk
                   some (tebOperandAgreeOk krate opaqueAdts aliasFuel Ω₀ data.scrutinee &&
                     checkCont joinState? &&
-                    tebCheckArmCompat? krate opaqueAdts aliasFuel Ω₁ joinState? armEnd? joinRel post
+                    tebCheckArmCompat? krate opaqueAdts aliasFuel fd Ω₁ joinState? armEnd? joinRel post
                       (tebCheckSymStmtsCompat? krate opaqueAdts aliasFuel fd spec argCount initRes? Ω₁ blk.statements armCerts))
                 | none => none
               | _ => none
@@ -2407,7 +2414,7 @@ mutual
                             have : sizeOf blk.statements < 1 + sizeOf data + sizeOf branches := teb_sizeOf_blk_lt_stmt hblk
                             tebPlaceExprAgreeOk krate opaqueAdts aliasFuel Ω₀ pl &&
                             checkCont joinState? &&
-                            tebCheckArmCompat? krate opaqueAdts aliasFuel Ω₁ joinState? armEnd? joinRel post
+                            tebCheckArmCompat? krate opaqueAdts aliasFuel fd Ω₁ joinState? armEnd? joinRel post
                               (tebCheckSymStmtsCompat? krate opaqueAdts aliasFuel fd spec argCount initRes? Ω₁ blk.statements armCerts)
                           | none => false
                       | _ => false
@@ -2431,9 +2438,9 @@ mutual
                 have : sizeOf blkF.statements < 1 + sizeOf data + sizeOf branches := teb_sizeOf_blk_lt_stmt hF
                 tebOperandAgreeOk krate opaqueAdts aliasFuel Ω₀ data.scrutinee &&
                 checkCont joinState? &&
-                tebCheckArmCompat? krate opaqueAdts aliasFuel Ω₁ joinState? tEnd? tRel post
+                tebCheckArmCompat? krate opaqueAdts aliasFuel fd Ω₁ joinState? tEnd? tRel post
                   (tebCheckSymStmtsCompat? krate opaqueAdts aliasFuel fd spec argCount initRes? Ω₁ blkT.statements tCerts) &&
-                tebCheckArmCompat? krate opaqueAdts aliasFuel Ω₁ joinState? fEnd? fRel post
+                tebCheckArmCompat? krate opaqueAdts aliasFuel fd Ω₁ joinState? fEnd? fRel post
                   (tebCheckSymStmtsCompat? krate opaqueAdts aliasFuel fd spec argCount initRes? Ω₁ blkF.statements fCerts)
               | _, _ => false
             | _ => false
@@ -2448,7 +2455,7 @@ mutual
                 checkCont joinState? &&
                 tebCheckSymIntArmsCompat? krate opaqueAdts aliasFuel fd spec argCount initRes?
                   Ω₁ data.branches branches armCerts armEnds? joinState? armRels post &&
-                tebCheckArmCompat? krate opaqueAdts aliasFuel Ω₁ joinState? defEnd? defRel post
+                tebCheckArmCompat? krate opaqueAdts aliasFuel fd Ω₁ joinState? defEnd? defRel post
                   (tebCheckSymStmtsCompat? krate opaqueAdts aliasFuel fd spec argCount initRes? Ω₁ blkD.statements defCerts)
               | none => false
             | _ => false
@@ -2480,7 +2487,7 @@ mutual
           match c with
           | .loop _ _ invState initRel bodyCerts brk0Join? =>
             tebCheckStateRelTraceAgree? krate opaqueAdts aliasFuel Ω₀ initRel &&
-            match checkStateRelTraceWithEnv? krate opaqueAdts aliasFuel Ω₀ initRel with
+            match checkStateRelTraceWithEnv? krate opaqueAdts aliasFuel fd Ω₀ initRel with
             | some Ω_i =>
               Ω_i.beq invState &&
               (match brk0Join? with
@@ -2510,7 +2517,7 @@ mutual
       | some _, some blk =>
         have : sizeOf blk.statements < sizeOf allBranches := by
           have := teb_sizeOf_getElem?_lt hblk; cases blk; simp +arith at *; omega
-        tebCheckArmCompat? krate opaqueAdts aliasFuel Ω₁ joinState? ae ar post
+        tebCheckArmCompat? krate opaqueAdts aliasFuel fd Ω₁ joinState? ae ar post
           (tebCheckSymStmtsCompat? krate opaqueAdts aliasFuel fd spec argCount initRes? Ω₁ blk.statements ac) &&
         tebCheckSymIntArmsCompat? krate opaqueAdts aliasFuel fd spec argCount initRes?
           Ω₁ rest allBranches acs aes joinState? ars post
@@ -2535,7 +2542,7 @@ mutual
         have : sizeOf blk.statements < sizeOf allBranches := by
           have := teb_sizeOf_getElem?_lt hblk; cases blk; simp +arith at *; omega
         tebStaticLoansMonoB Ω₁ br.state &&
-        tebCheckArmCompat? krate opaqueAdts aliasFuel br.state joinState? ae ar post
+        tebCheckArmCompat? krate opaqueAdts aliasFuel fd br.state joinState? ae ar post
           (tebCheckSymStmtsCompat? krate opaqueAdts aliasFuel fd spec argCount initRes? br.state blk.statements ac) &&
         tebCheckSymEnumArmsCompat? krate opaqueAdts aliasFuel fd spec argCount initRes?
           Ω₁ rest dataBranches fallback allBranches acs aes joinState? ars post
@@ -2556,7 +2563,7 @@ def tebCheckCharonExtractCompat? (krate : Crate) (fd : FunDecl)
     match mkInitSymResult? krate fd aliasFuel with
     | none => false
     | some initRes =>
-      match prepFinalSymDag? krate opaqueAdts initRes cert.preRetState cert.prepFuel with
+      match prepFinalSymDag? krate opaqueAdts initRes cert.preRetState cert.prepFuel (fdLocalSymTyHint? krate aliasFuel fd) with
       | none => false
       | some prepRes =>
         tebNoSliceAsArrayFn krate opaqueAdts aliasFuel prepRes.endState (cert.prepFuel + 16)

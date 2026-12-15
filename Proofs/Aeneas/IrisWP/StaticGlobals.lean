@@ -2,9 +2,10 @@
   Wave-3A `'static` Global Environment (`Aeneas.IrisWP.StaticGlobals`).
 
   Implements `M46`: the unified `'static` global registry and invariant (`StaticGlobalEnv T GF Eff pc`)
-  for both compile-time byte-literal globals (`g.bytes = some bs`) and lazy-initializer statics /
-  promoted constants (`g.initFun? = some fid`), together with optional crate-level `PromotedCache4Cfg`
-  (`LAYOUT`, `ZST`, `isize::MAX`, `usize::MAX`) for stdlib `Box`/`Vec` shims.
+  for both compile-time byte-literal globals (`g.bytes = some bs`, including unsized `[u8]`/`str`
+  globals with pointer metadata `meta?` and relocation-bearing globals `g.relocations ≠ []`) and
+  lazy-initializer statics / promoted constants (`g.initFun? = some fid`), together with optional
+  crate-level `PromotedCache4Cfg` (`LAYOUT`, `ZST`, `isize::MAX`, `usize::MAX`) for stdlib `Box`/`Vec` shims.
 
   Design summary (§5.2.5):
   - `'static` region abstractions are out of scope; globals mint read-only shared loans tracked
@@ -13,7 +14,10 @@
     `H.hi_share_hiPlace` + `lazyHiSyncPayload_alloc` (`PromotedCache4.lean`), factoring
     `H.shrHiPlace` into `#Hspine` + `inv vaultN (∃ q_rem, Hcore q_rem)` (`Timeless`).
     Any thread `γt` accesses a literal static in **0 steps** (`|={⊤}=>` with **0 `▷` laters**) via
-    `StaticGlobalEnv.access_literal`.
+    `StaticGlobalEnv.access_literal`. Unsized `[u8]`/`str` literal globals carry
+    `meta? := some (.ElementCount (Int.ofNat N))` so `place := { ptr := ptr.widen meta?, aligned := true }`
+    matches `SlicePlacePure` (`[P1-1]`). Startup extraction uses `matchStaticGlobals` (`staticGlobEntryEq`)
+    to preserve `g.relocations` (`[P1-2]`).
   - **Lazy initializer statics / promoted constants**: backed by `promotedCacheNInv` +
     `lazyHiSyncEntryHi` (`PromotedCache4.lean`), accessed via `StaticGlobalEnv.access_lazy`
     (wrapping `promotedCache_lazyHiSync_outer_mint_shrHiPlace`) and `StaticGlobalEnv.access_lazy_atomicLoad`.
@@ -21,7 +25,7 @@
     (`promotedCache4_extend_alloc_exact` / `promotedCache4Inv`).
 
   Sections:
-  1. Namespaces & Low-Level `global_init_res` / `initGlobalBytes` Helpers
+  1. Namespaces (`⊆ syncN`), Relocation-Preserving `matchStaticGlobals`, & Low-Level Helpers
   2. `StaticGlobalEntry` & `StaticGlobalEnv` Definitions, Lookups, & Persistent `inv`
   3. Startup Allocation (`alloc_literals`, `alloc_literals_and_prom4`, `alloc_all`) & `decode` Helpers
   4. 0-Step Literal Global Access (`access_literal`, `eval_literal_place`)
@@ -49,7 +53,7 @@ open _root_.Aeneas.HiRel _root_.Aeneas.ITree _root_.Aeneas.Stdlib _root_.Aeneas.
 
 section NamespacesAndHelpers
 
-/-- Root Iris invariant namespace for `'static` global vaults and `STATIC_INIT_LOCK`. -/
+/-- Root Iris invariant namespace for `'static` global vaults and `STATIC_INIT_LOCK` (under `libSyncN ⊆ syncN`). -/
 def staticN : Namespace := libSyncN .@ "static"
 
 /-- Default Iris invariant namespace for the crate's `STATIC_INIT_LOCK` in `StaticGlobalEnv`. -/
@@ -67,6 +71,10 @@ def staticProm4N : Namespace := staticN .@ "prom4"
 private theorem coPset_disjoint_mono_left {E₁ E₂ E₃ : CoPset}
     (hsub : E₁ ⊆ E₂) (hdisj : E₂ ## E₃) : E₁ ## E₃ :=
   LawfulSet.disjoint_subset_left hsub hdisj
+
+private theorem coPset_disjoint_mono_both {E₁ E₂ E₃ E₄ : CoPset}
+    (h1 : E₁ ⊆ E₂) (h2 : E₃ ⊆ E₄) (hdisj : E₂ ## E₄) : E₁ ## E₃ :=
+  LawfulSet.disjoint_subset_right h2 (LawfulSet.disjoint_subset_left h1 hdisj)
 
 theorem staticN_sub_libSyncN : (↑staticN : CoPset) ⊆ (↑libSyncN : CoPset) :=
   nclose_subseteq _ _
@@ -91,6 +99,20 @@ theorem staticLazyN_sub_staticN (gid : MiniRust.LLBC.GlobalDeclId) :
 theorem staticProm4N_sub_staticN : (↑staticProm4N : CoPset) ⊆ (↑staticN : CoPset) :=
   nclose_subseteq _ _
 
+theorem staticLockN_sub_syncN : (↑staticLockN : CoPset) ⊆ (↑syncN : CoPset) :=
+  CoPset.subseteq_trans staticLockN_sub_staticN staticN_sub_syncN
+
+theorem staticLitN_sub_syncN (gid : MiniRust.LLBC.GlobalDeclId) :
+    (↑(staticLitN gid) : CoPset) ⊆ (↑syncN : CoPset) :=
+  CoPset.subseteq_trans (staticLitN_sub_staticN gid) staticN_sub_syncN
+
+theorem staticLazyN_sub_syncN (gid : MiniRust.LLBC.GlobalDeclId) :
+    (↑(staticLazyN gid) : CoPset) ⊆ (↑syncN : CoPset) :=
+  CoPset.subseteq_trans (staticLazyN_sub_staticN gid) staticN_sub_syncN
+
+theorem staticProm4N_sub_syncN : (↑staticProm4N : CoPset) ⊆ (↑syncN : CoPset) :=
+  CoPset.subseteq_trans staticProm4N_sub_staticN staticN_sub_syncN
+
 theorem staticLitN_disj_of_ne {gid₁ gid₂ : MiniRust.LLBC.GlobalDeclId} (hne : gid₁ ≠ gid₂) :
     staticLitN gid₁ ## staticLitN gid₂ :=
   ndot_ne_disjoint (staticN .@ "lit") hne
@@ -104,12 +126,229 @@ theorem staticLitN_disj_staticLockN (gid : MiniRust.LLBC.GlobalDeclId) :
   have h1 : (staticN .@ "lit") ## staticLockN := ndot_ne_disjoint staticN (by decide)
   exact coPset_disjoint_mono_left (nclose_subseteq (staticN .@ "lit") gid) h1
 
+theorem staticLazyN_disj_staticLockN (gid : MiniRust.LLBC.GlobalDeclId) :
+    staticLazyN gid ## staticLockN := by
+  have h1 : (staticN .@ "lazy") ## staticLockN := ndot_ne_disjoint staticN (by decide)
+  exact coPset_disjoint_mono_left (nclose_subseteq (staticN .@ "lazy") gid) h1
+
+theorem staticLitN_disj_staticLazyN (gid₁ gid₂ : MiniRust.LLBC.GlobalDeclId) :
+    staticLitN gid₁ ## staticLazyN gid₂ := by
+  have h1 : (staticN .@ "lit") ## (staticN .@ "lazy") := ndot_ne_disjoint staticN (by decide)
+  exact coPset_disjoint_mono_both (nclose_subseteq (staticN .@ "lit") gid₁)
+    (nclose_subseteq (staticN .@ "lazy") gid₂) h1
+
+theorem staticN_disj_lazyHiVaultN : staticN ## lazyHiVaultN :=
+  ndot_ne_disjoint libSyncN (by decide)
+
+theorem staticLitN_disj_lazyHiVaultN (gid : MiniRust.LLBC.GlobalDeclId) :
+    staticLitN gid ## lazyHiVaultN :=
+  coPset_disjoint_mono_left (staticLitN_sub_staticN gid) staticN_disj_lazyHiVaultN
+
+theorem staticLazyN_disj_lazyHiVaultN (gid : MiniRust.LLBC.GlobalDeclId) :
+    staticLazyN gid ## lazyHiVaultN :=
+  coPset_disjoint_mono_left (staticLazyN_sub_staticN gid) staticN_disj_lazyHiVaultN
+
+theorem staticLockN_disj_lazyHiVaultN : staticLockN ## lazyHiVaultN :=
+  coPset_disjoint_mono_left staticLockN_sub_staticN staticN_disj_lazyHiVaultN
+
 theorem staticLitN_disj_unsyncN (gid : MiniRust.LLBC.GlobalDeclId) :
     staticLitN gid ## unsyncN :=
   coPset_disjoint_mono_left (staticLitN_sub_staticN gid) staticN_disj_unsyncN
 
+theorem staticLazyN_disj_unsyncN (gid : MiniRust.LLBC.GlobalDeclId) :
+    staticLazyN gid ## unsyncN :=
+  coPset_disjoint_mono_left (staticLazyN_sub_staticN gid) staticN_disj_unsyncN
+
+theorem staticLockN_disj_unsyncN : staticLockN ## unsyncN :=
+  coPset_disjoint_mono_left staticLockN_sub_staticN staticN_disj_unsyncN
+
 theorem inv_coPset_sub_top_sg (N : Namespace) : (↑N : CoPset) ⊆ (⊤ : CoPset) := by
   intro _ _; exact CoPset.mem_full
+
+private instance : LawfulBEq Relocation where
+  rfl {x} := by rcases x with ⟨n, o⟩; change (n == n && o == o) = true; simp
+  eq_of_beq {x y} h := by
+    rcases x with ⟨n1, o1⟩; rcases y with ⟨n2, o2⟩
+    change (n1 == n2 && o1 == o2) = true at h
+    simp only [Bool.and_eq_true, beq_iff_eq] at h
+    rw [h.1, h.2]
+
+/-- Decidable syntactic equality on `(GlobalName × Global)` pairs preserving relocations
+    (`static REF_X: &'static u32 = &X`, `static S: &'static str = "hi"`, `[P1-2]`). -/
+def staticGlobEntryEq (a b : GlobalName × Global) : Bool :=
+  a.1 == b.1 && a.2.bytes == b.2.bytes &&
+    a.2.relocations == b.2.relocations && a.2.align == b.2.align
+
+theorem staticGlobEntryEq_eq {a b : GlobalName × Global}
+    (h : staticGlobEntryEq a b = true) : a = b := by
+  rcases a with ⟨an, ab, ar, aa⟩
+  rcases b with ⟨bn, bb, br, ba⟩
+  simp only [staticGlobEntryEq, Bool.and_eq_true, beq_iff_eq] at h
+  rcases h with ⟨⟨⟨rfl, rfl⟩, rfl⟩, rfl⟩
+  rfl
+
+theorem staticGlobEntryEq_refl (a : GlobalName × Global) : staticGlobEntryEq a a = true := by
+  rcases a with ⟨an, ab, ar, aa⟩
+  simp [staticGlobEntryEq]
+
+theorem staticGlobEntryEq_of_globEntryEq {a b : GlobalName × Global}
+    (h : globEntryEq a b = true) : staticGlobEntryEq a b = true := by
+  rw [globEntryEq_eq h]
+  exact staticGlobEntryEq_refl b
+
+theorem staticGlobEntryEq_eq_globEntryEq_of_noReloc (a b : GlobalName × Global)
+    (hrel : b.2.relocations = []) : staticGlobEntryEq a b = globEntryEq a b := by
+  cases h : globEntryEq a b with
+  | true => exact staticGlobEntryEq_of_globEntryEq h
+  | false =>
+    cases hs : staticGlobEntryEq a b with
+    | false => rfl
+    | true =>
+      have heq := staticGlobEntryEq_eq hs
+      rw [heq] at h
+      rw [globEntryEq_refl_of_noReloc hrel] at h
+      cases h
+
+/-- Decidable check that every required global entry in `reqs` (including relocation-bearing
+    static globals) appears distinctly in `entries` (`[P1-2]`). -/
+def matchStaticGlobals (entries reqs : List (GlobalName × Global)) : Bool :=
+  match reqs with
+  | [] => true
+  | r :: rs =>
+      entries.any (staticGlobEntryEq · r) &&
+        matchStaticGlobals (entries.filter (!staticGlobEntryEq · r)) rs
+
+/-- Remaining global entries after removing `reqs` in `matchStaticGlobals` order (`[P1-2]`). -/
+def remainingStaticGlobals (entries reqs : List (GlobalName × Global)) :
+    List (GlobalName × Global) :=
+  match reqs with
+  | [] => entries
+  | r :: rs => remainingStaticGlobals (entries.filter (!staticGlobEntryEq · r)) rs
+
+theorem matchStaticGlobals_append (entries reqs₁ reqs₂ : List (GlobalName × Global)) :
+    matchStaticGlobals entries (reqs₁ ++ reqs₂) =
+      (matchStaticGlobals entries reqs₁ &&
+        matchStaticGlobals (remainingStaticGlobals entries reqs₁) reqs₂) := by
+  induction reqs₁ generalizing entries with
+  | nil => simp [matchStaticGlobals, remainingStaticGlobals]
+  | cons r rs ih =>
+    simp only [List.cons_append, matchStaticGlobals, remainingStaticGlobals, Bool.and_assoc]
+    rw [ih]
+
+theorem matchStaticGlobals_eq_matchRequiredGlobals_of_noReloc
+    (entries reqs : List (GlobalName × Global))
+    (hrel : ∀ r ∈ reqs, r.2.relocations = []) :
+    matchStaticGlobals entries reqs = matchRequiredGlobals entries reqs := by
+  induction reqs generalizing entries with
+  | nil => rfl
+  | cons r rs ih =>
+    have hr : r.2.relocations = [] := hrel r (.head _)
+    have hfun : (fun x => staticGlobEntryEq x r) = (fun x => globEntryEq x r) := by
+      funext x; exact staticGlobEntryEq_eq_globEntryEq_of_noReloc x r hr
+    have hfunNot : (fun x => !staticGlobEntryEq x r) = (fun x => !globEntryEq x r) := by
+      funext x; simp [staticGlobEntryEq_eq_globEntryEq_of_noReloc x r hr]
+    simp only [matchStaticGlobals, matchRequiredGlobals, hfun, hfunNot]
+    rw [ih (entries.filter (!globEntryEq · r)) (fun r' hr' => hrel r' (.tail _ hr'))]
+
+theorem remainingStaticGlobals_eq_remainingGlobals_of_noReloc
+    (entries reqs : List (GlobalName × Global))
+    (hrel : ∀ r ∈ reqs, r.2.relocations = []) :
+    remainingStaticGlobals entries reqs = remainingGlobals entries reqs := by
+  induction reqs generalizing entries with
+  | nil => rfl
+  | cons r rs ih =>
+    have hr : r.2.relocations = [] := hrel r (.head _)
+    have hfunNot : (fun x => !staticGlobEntryEq x r) = (fun x => !globEntryEq x r) := by
+      funext x; simp [staticGlobEntryEq_eq_globEntryEq_of_noReloc x r hr]
+    simp only [remainingStaticGlobals, remainingGlobals, hfunNot]
+    exact ih (entries.filter (!globEntryEq · r)) (fun r' hr' => hrel r' (.tail _ hr'))
+
+private theorem matchRequiredGlobals_noReloc :
+    ∀ (entries reqs : List (GlobalName × Global)),
+      matchRequiredGlobals entries reqs = true →
+      ∀ r ∈ reqs, r.2.relocations = []
+  | _, [], _, _, hr => by cases hr
+  | entries, r :: rs, h, r', hr' => by
+    simp only [matchRequiredGlobals, Bool.and_eq_true, List.any_eq_true] at h
+    rcases h with ⟨⟨y, _, hy⟩, hrest⟩
+    rcases List.mem_cons.mp hr' with rfl | hr''
+    · have heq := globEntryEq_eq hy
+      subst heq
+      simp only [globEntryEq, Bool.and_eq_true, List.isEmpty_iff] at hy
+      exact hy.1.1.2
+    · exact matchRequiredGlobals_noReloc (entries.filter (!globEntryEq · r)) rs hrest r' hr''
+
+theorem matchStaticGlobals_of_matchRequiredGlobals
+    (entries reqs : List (GlobalName × Global))
+    (h : matchRequiredGlobals entries reqs = true) :
+    matchStaticGlobals entries reqs = true := by
+  rw [matchStaticGlobals_eq_matchRequiredGlobals_of_noReloc entries reqs
+    (matchRequiredGlobals_noReloc entries reqs h)]
+  exact h
+
+/-- Extract a single matching global entry `x` from `listSep Φ l` using `staticGlobEntryEq`. -/
+theorem listSep_extract_staticGlob {GF : BundledGFunctors}
+    (Φ : GlobalName × Global → IProp GF) :
+    ∀ (l : List (GlobalName × Global)) (x : GlobalName × Global),
+      (l.any (staticGlobEntryEq · x)) = true →
+      listSep Φ l ⊢@{IProp GF} Φ x ∗ listSep Φ (l.filter (!staticGlobEntryEq · x))
+  | [], _, h => by cases h
+  | y :: ys, x, h => by
+    dsimp only [listSep, List.filter]
+    cases hyx : staticGlobEntryEq y x
+    · have hys : (ys.any (staticGlobEntryEq · x)) = true := by
+        simpa [List.any_cons, hyx] using h
+      simp only [Bool.not_false]
+      iintro ⟨Hy, Hys⟩
+      icases listSep_extract_staticGlob Φ ys x hys $$ Hys with ⟨Hx, Hrest⟩
+      dsimp only [listSep]
+      isplitl [Hx]; · iexact Hx
+      isplitl [Hy]; · iexact Hy
+      iexact Hrest
+    · rw [staticGlobEntryEq_eq hyx]
+      simp only [Bool.not_true]
+      iintro ⟨Hx, Hys⟩
+      isplitl [Hx]; · iexact Hx
+      clear h hyx
+      istop
+      induction ys with
+      | nil => dsimp only [List.filter, listSep]; exact .rfl
+      | cons z zs ih =>
+        dsimp only [List.filter, listSep]
+        cases staticGlobEntryEq z x
+        · simp only [Bool.not_false, listSep]
+          iintro ⟨Hz, Hzs⟩
+          isplitl [Hz]; · iexact Hz
+          iapply ih; iexact Hzs
+        · simp only [Bool.not_true]
+          iintro ⟨_, Hzs⟩
+          iapply ih; iexact Hzs
+
+/-- Extract an arbitrary list `reqs` of global initializers (including relocation-bearing
+    static globals) from `listSep Φ entries`, preserving `listSep Φ (remainingStaticGlobals entries reqs)`. -/
+theorem listSep_extract_requiredStaticGlobals {GF : BundledGFunctors}
+    (Φ : GlobalName × Global → IProp GF) :
+    ∀ (entries reqs : List (GlobalName × Global)),
+      matchStaticGlobals entries reqs = true →
+      listSep Φ entries ⊢@{IProp GF}
+        listSep Φ reqs ∗ listSep Φ (remainingStaticGlobals entries reqs)
+  | entries, [], _ => by
+    dsimp only [listSep, remainingStaticGlobals]
+    iintro H
+    isplitr; · itrivial
+    iexact H
+  | entries, r :: rs, hmatch => by
+    simp only [matchStaticGlobals, Bool.and_eq_true] at hmatch
+    rcases hmatch with ⟨hany, hrest⟩
+    dsimp only [listSep, remainingStaticGlobals]
+    iintro Hentries
+    icases listSep_extract_staticGlob Φ entries r hany $$ Hentries with ⟨Hr, Hfilt⟩
+    icases listSep_extract_requiredStaticGlobals Φ (entries.filter (!staticGlobEntryEq · r)) rs hrest $$
+        Hfilt with ⟨Hrs, Hrem⟩
+    isplitl [Hr Hrs]
+    · isplitl [Hr]; · iexact Hr
+      iexact Hrs
+    · iexact Hrem
 
 private theorem specInt_inBounds_pos_raw_sg {x : Int} {signed : Signedness} {sz : Size}
     (h : SpecInt.inBounds x signed sz = true) : 0 < sz.raw := by
@@ -285,6 +524,92 @@ theorem global_init_res_to_live_place_pts_raw {T : Type} [Target T] {GF : Bundle
 
 end NamespacesAndHelpers
 
+/-! ## Section 1b: Static Place-Inbounds & LoanPlaceBounds Predicates -/
+
+section StaticPlaceBounds
+
+/-- Pure non-wrapping, aligned, non-null address bounds for a sized place `p` of layout `(sz, al)`
+    (matching `OwnStateSpecs.SizedPlaceAddrBounds`). -/
+def StaticSizedPlaceAddrBounds (T : Type) [Target T] (p : MrPlace) (sz : Size) (al : Align) : Prop :=
+  0 < p.ptr.thin_pointer.addr ∧
+  al.isAligned p.ptr.thin_pointer.addr = true ∧
+  SpecInt.inBounds (p.ptr.thin_pointer.addr + sz.bytes) .Unsigned (Target.ptrSize T) = true
+
+/-- Pure slice pointer and total-byte-size bounds (matching `OwnStateSpecs.SlicePlaceAddrBounds`). -/
+def StaticSlicePlaceAddrBounds (T : Type) [Target T] (p : MrPlace) (elemSz : Size) (len : Nat) : Prop :=
+  0 < p.ptr.thin_pointer.addr ∧
+  SpecInt.inBounds p.ptr.thin_pointer.addr .Unsigned (Target.ptrSize T) = true ∧
+  SpecInt.inBounds (elemSz.bytes * Int.ofNat len) .Signed (Target.ptrSize T) = true ∧
+  SpecInt.inBounds (p.ptr.thin_pointer.addr + elemSz.bytes * Int.ofNat len) .Unsigned (Target.ptrSize T) = true
+
+/-- Persistent allocation-bounds witness for a slice place `p` (matching `OwnStateSpecs.SlicePlaceInbounds`). -/
+noncomputable def StaticSlicePlaceInbounds (T : Type) [Target T] {GF : BundledGFunctors}
+    [BasicMemGS T GF] (p : MrPlace) (elemSz : Size) : IProp GF :=
+  match p.ptr.metadata with
+  | some (.ElementCount cnt) =>
+    iprop(⌜0 ≤ cnt ∧ StaticSlicePlaceAddrBounds T p elemSz cnt.toNat⌝ ∗
+      live_place_inbounds T p ⟨cnt.toNat * elemSz.raw⟩)
+  | _ => iprop(⌜False⌝)
+
+instance instPersistentStaticSlicePlaceInbounds {T : Type} [Target T] {GF : BundledGFunctors}
+    [BasicMemGS T GF] (p : MrPlace) (elemSz : Size) :
+    Persistent (PROP := IProp GF) (StaticSlicePlaceInbounds T p elemSz) := by
+  unfold StaticSlicePlaceInbounds
+  cases p.ptr.metadata with
+  | none => infer_instance
+  | some md => cases md <;> infer_instance
+
+/-- Persistent allocation-bounds witness for `p` at a raw MiniRust type `ty`
+    (matching `OwnStateSpecs.PlaceInboundsForTy`). -/
+noncomputable def StaticPlaceInboundsForTy (T : Type) [Target T] {GF : BundledGFunctors}
+    [BasicMemGS T GF] (ty : Ty) (p : MrPlace) : IProp GF :=
+  match ty.layout? T with
+  | some (.Sized sz al) =>
+    iprop(⌜StaticSizedPlaceAddrBounds T p sz al⌝ ∗ live_place_inbounds T p sz)
+  | some (.Slice elemSz elemAl) =>
+    iprop(⌜elemAl.isAligned p.ptr.thin_pointer.addr = true⌝ ∗ StaticSlicePlaceInbounds T p elemSz)
+  | some (.TraitObject _) | some (.Tuple _ _) | none => iprop(emp)
+
+instance instPersistentStaticPlaceInboundsForTy {T : Type} [Target T] {GF : BundledGFunctors}
+    [BasicMemGS T GF] (ty : Ty) (p : MrPlace) :
+    Persistent (PROP := IProp GF) (StaticPlaceInboundsForTy T ty p) := by
+  unfold StaticPlaceInboundsForTy
+  cases ty.layout? T with
+  | none => infer_instance
+  | some lay => cases lay <;> infer_instance
+
+/-- Persistent allocation-bounds witness for `p` at `H`'s resolved MiniRust type
+    (matching `OwnStateSpecs.PlaceInboundsFor`). -/
+noncomputable def StaticPlaceInboundsFor {T : Type} [Target T] {GF : BundledGFunctors} {hlc : HasLC}
+    [InvGS_gen hlc GF] [BasicMemGS T GF] [LLBCBaseGS GF]
+    {Eff : _root_.ITree.Effect.{0}} {pc : ProgCtx T}
+    (H : HiTyRel T GF Eff pc) (p : MrPlace) : IProp GF :=
+  StaticPlaceInboundsForTy T H.semInterp.resolvedTy.ty p
+
+instance instPersistentStaticPlaceInboundsFor {T : Type} [Target T] {GF : BundledGFunctors} {hlc : HasLC}
+    [InvGS_gen hlc GF] [BasicMemGS T GF] [LLBCBaseGS GF]
+    {Eff : _root_.ITree.Effect.{0}} {pc : ProgCtx T}
+    (H : HiTyRel T GF Eff pc) (p : MrPlace) :
+    Persistent (PROP := IProp GF) (StaticPlaceInboundsFor H p) := by
+  unfold StaticPlaceInboundsFor; infer_instance
+
+/-- Persistent place-bounds & alignment invariant mapping `loanTy? ℓ_phys = some ty_mr` and
+    `(ℓ_phys ↦addr p)` to `⌜p.aligned = true⌝ ∗ StaticPlaceInboundsForTy T ty_mr p`
+    (matching `OwnStateLedgerCore.LoanPlaceBounds`). -/
+noncomputable def StaticLoanPlaceBounds (T : Type) [Target T] {GF : BundledGFunctors}
+    [BasicMemGS T GF] [LLBCBaseGS GF] (loanTy? : LLBC.Loan → Option Ty) : IProp GF :=
+  iprop(□ ∀ (ℓ_phys : LLBC.Loan) (ty_mr : Ty) (p : MrPlace),
+    ⌜loanTy? ℓ_phys = some ty_mr⌝ -∗
+    (ℓ_phys ↦addr p) -∗
+    (⌜p.aligned = true⌝ ∗ StaticPlaceInboundsForTy T ty_mr p))
+
+instance instPersistentStaticLoanPlaceBounds {T : Type} [Target T] {GF : BundledGFunctors}
+    [BasicMemGS T GF] [LLBCBaseGS GF] (loanTy? : LLBC.Loan → Option Ty) :
+    Persistent (PROP := IProp GF) (StaticLoanPlaceBounds T loanTy?) := by
+  unfold StaticLoanPlaceBounds; infer_instance
+
+end StaticPlaceBounds
+
 /-! ## Section 2: `StaticGlobalEntry` & `StaticGlobalEnv` -/
 
 section StaticGlobalEnvDefs
@@ -304,11 +629,13 @@ inductive StaticGlobalBacking (T : Type) [Target T] (GF : BundledGFunctors) {hlc
       (pointee    : PointeeInfo)
       (hlay_pt    : pointee.layout.metaKind = .None)
       (InitRes    : IProp GF)
-      (vaultN     : Namespace := lazyHiVaultN)
+      (vaultN     : Namespace := staticN .@ "lazy")
 
 /-- Registered `'static` global entry in `StaticGlobalEnv`.
     `'static` region abstractions are out of scope: globals mint persistent read-only shared
-    loans (`staticLoan ↦addr place`) paired with `[HiSync H]` fractional shared place ownership. -/
+    loans (`staticLoan ↦addr place`) paired with `[HiSync H]` fractional shared place ownership.
+    Thin sized globals have `meta? = none`; unsized `[u8]`/`str` string-literal globals carry
+    `meta? = some (.ElementCount (Int.ofNat N))` (`[P1-1]`). -/
 structure StaticGlobalEntry (T : Type) [Target T] (GF : BundledGFunctors) {hlc : HasLC}
     [InvGS_gen hlc GF] [BasicMemGS T GF] [LLBCBaseGS GF]
     (Eff : _root_.ITree.Effect.{0}) (pc : ProgCtx T) : Type 1 where
@@ -320,6 +647,7 @@ structure StaticGlobalEntry (T : Type) [Target T] (GF : BundledGFunctors) {hlc :
   place      : MrPlace
   staticLoan : LLBC.Loan
   backing    : StaticGlobalBacking T GF Eff pc
+  meta?      : Option (PointerMeta (BasicProvenance Unit)) := none
 
 attribute [instance] StaticGlobalEntry.hiSync
 
@@ -369,21 +697,25 @@ theorem toPromotedEntryHi?_map_toCacheEntry {e : StaticGlobalEntry T GF Eff pc} 
   cases e.backing <;> rfl
 
 /-- Persistent per-entry Iris invariant stored inside `StaticGlobalEnv.inv`.
-    - For `.literal`: persistent `staticLoan ↦addr place`, global pointer validity facts, and
-      the allocated `lazyHiSyncPayload` vault (zero `▷` laters on access).
-    - For `.lazy`: persistent `staticLoan ↦addr place` (its `lazyHiSyncPayload` is published
-      into `promotedCacheNInv` upon first initialization). -/
+    - For `.literal`: persistent `staticLoan ↦addr place`, global pointer validity facts
+      (`e.place.ptr.metadata = e.meta?`), `StaticPlaceInboundsFor e.H e.place`, and the allocated
+      `lazyHiSyncPayload` vault (zero `▷` laters on access).
+    - For `.lazy`: persistent `staticLoan ↦addr place`, `⌜e.place.aligned = true⌝`, and
+      `StaticPlaceInboundsFor e.H e.place` (its `lazyHiSyncPayload` is published into
+      `promotedCacheNInv` upon first initialization). -/
 noncomputable def entryInv (e : StaticGlobalEntry T GF Eff pc) : IProp GF :=
   match e.backing with
   | .literal gName vaultN =>
       iprop((e.staticLoan ↦addr e.place) ∗
         ⌜pc.env.global_ptrs.get gName = some e.place.ptr.thin_pointer ∧
-          e.place.ptr.metadata = none ∧
+          e.place.ptr.metadata = e.meta? ∧
           e.place.aligned = true ∧
           SpecInt.inBounds e.place.ptr.thin_pointer.addr .Unsigned (Target.ptrSize T) = true⌝ ∗
+        StaticPlaceInboundsFor e.H e.place ∗
         lazyHiSyncPayload e.H e.place e.hiVal vaultN)
   | .lazy _ _ _ _ _ _ =>
-      iprop(e.staticLoan ↦addr e.place)
+      iprop((e.staticLoan ↦addr e.place) ∗ ⌜e.place.aligned = true⌝ ∗
+        StaticPlaceInboundsFor e.H e.place)
 
 instance instPersistentEntryInv (e : StaticGlobalEntry T GF Eff pc) :
     Persistent (PROP := IProp GF) e.entryInv := by
@@ -562,8 +894,53 @@ theorem loanAddr_of_inv (sglob : StaticGlobalEnv T GF Eff pc)
     | literal _ _ =>
       iintro ⟨#Haddr, _⟩; iexact Haddr
     | lazy _ _ _ _ _ _ =>
-      iintro #Haddr; iexact Haddr
+      iintro ⟨#Haddr, _⟩; iexact Haddr
   iapply h1 $$ He
+
+/-- Extract `(e.staticLoan ↦addr e.place) ∗ ⌜e.place.aligned = true⌝ ∗ StaticPlaceInboundsFor e.H e.place`
+    for any registered global `e ∈ sglob.entries` (`[P1-SG-1]`, both `.literal` and `.lazy`). -/
+theorem entryBounds_of_inv (sglob : StaticGlobalEnv T GF Eff pc)
+    {e : StaticGlobalEntry T GF Eff pc} (hmem : e ∈ sglob.entries) :
+    sglob.inv ⊢@{IProp GF}
+      (e.staticLoan ↦addr e.place) ∗ ⌜e.place.aligned = true⌝ ∗
+        StaticPlaceInboundsFor e.H e.place := by
+  iintro #Hinv
+  ihave #He := sglob.entryInv_of_inv hmem $$ Hinv
+  have h1 : e.entryInv ⊢@{IProp GF}
+      (e.staticLoan ↦addr e.place) ∗ ⌜e.place.aligned = true⌝ ∗
+        StaticPlaceInboundsFor e.H e.place := by
+    unfold StaticGlobalEntry.entryInv
+    cases e.backing with
+    | literal _ _ =>
+      iintro ⟨#Haddr, %⟨_, _, hal, _⟩, #Hinb, _⟩
+      isplitr; · iexact Haddr
+      isplitr; · ipureintro; exact hal
+      iexact Hinb
+    | lazy _ _ _ _ _ _ =>
+      iintro ⟨#Haddr, %hal, #Hinb⟩
+      isplitr; · iexact Haddr
+      isplitr; · ipureintro; exact hal
+      iexact Hinb
+  iapply h1 $$ He
+
+/-- Derive `StaticLoanPlaceBounds` for all registered globals `sglob.lookupByLoan?` from `sglob.inv`. -/
+theorem loanPlaceBounds (sglob : StaticGlobalEnv T GF Eff pc) :
+    sglob.inv ⊢@{IProp GF}
+      StaticLoanPlaceBounds T (fun ℓ => (sglob.lookupByLoan? ℓ).map (·.H.semInterp.resolvedTy.ty)) := by
+  iintro #Hinv
+  unfold StaticLoanPlaceBounds
+  imodintro; iintro %ℓ %ty %p %hget #Haddr
+  rw [Option.map_eq_some_iff] at hget
+  rcases hget with ⟨e, hlook, rfl⟩
+  have hmem := sglob.lookupByLoan?_some_mem hlook
+  have hloan := sglob.lookupByLoan?_some_loan hlook
+  subst hloan
+  icases sglob.entryBounds_of_inv hmem $$ Hinv with ⟨#Haddr0, %hal, #Hinb⟩
+  ihave %hp := loanAddrTok_agree_wand $$ Haddr Haddr0
+  subst hp
+  isplitr; · ipureintro; exact hal
+  iunfold StaticPlaceInboundsFor at Hinb
+  iexact Hinb
 
 /-- Extract `sglob.cacheInv` from `sglob.inv`. -/
 theorem cacheInv_of_inv (sglob : StaticGlobalEnv T GF Eff pc) :
@@ -611,8 +988,10 @@ section StartupAllocation
 
 /-- Pre-allocation specification for a compile-time literal static global (`g.bytes = some bs`),
     pairing its LLBC declaration ID, `SymTy`, `[HiSync H]`, high-level value `hiVal`, MiniRust
-    `(gName, g)` global record, and a startup initialization proof turning `global_init_res` into
-    `H.ownHiPlace γt₀ (cachePlace ptr) hiVal v`. -/
+    `(gName, g)` global record, optional pointer metadata `meta?` (`none` for thin sized globals,
+    `some (.ElementCount (Int.ofNat N))` for `[u8]`/`str` string-literal globals, `[P1-1]`),
+    and a startup initialization proof turning `global_init_res` into
+    `H.ownHiPlace γt₀ { ptr := ptr.widen meta?, aligned := true } hiVal v`. -/
 structure LiteralGlobalInitSpec (T : Type) [Target T] (GF : BundledGFunctors) {hlc : HasLC}
     [InvGS_gen hlc GF] [BasicMemGS T GF] [LLBCBaseGS GF]
     (Eff : _root_.ITree.Effect.{0}) (pc : ProgCtx T)
@@ -625,12 +1004,14 @@ structure LiteralGlobalInitSpec (T : Type) [Target T] (GF : BundledGFunctors) {h
   gName   : GlobalName
   g       : Global
   vaultN  : Namespace := staticLitN gid
+  meta?   : Option (PointerMeta (BasicProvenance Unit)) := none
   initOwn :
     global_init_res T pc.env (gName, g) ∗ NaPool γt₀ F ⊢@{IProp GF}
       |={⊤}=> ∃ (ptr : ThinPointer (BasicProvenance Unit)) (v : LLBCVal),
         ⌜pc.env.global_ptrs.get gName = some ptr ∧
           SpecInt.inBounds ptr.addr .Unsigned (Target.ptrSize T) = true⌝ ∗
-        H.ownHiPlace γt₀ (cachePlace ptr) hiVal v ∗ NaPool γt₀ F
+        StaticPlaceInboundsFor H { ptr := ptr.widen meta?, aligned := true } ∗
+        H.ownHiPlace γt₀ { ptr := ptr.widen meta?, aligned := true } hiVal v ∗ NaPool γt₀ F
 
 attribute [instance] LiteralGlobalInitSpec.hiSync
 
@@ -648,7 +1029,7 @@ variable {T : Type} [Target T] {GF : BundledGFunctors} {hlc : HasLC}
 def matchesEntry (s : LiteralGlobalInitSpec T GF Eff pc γt₀ F)
     (e : StaticGlobalEntry T GF Eff pc) : Prop :=
   e.gid = s.gid ∧ e.symTy = s.symTy ∧ e.H = s.H ∧ HEq e.hiVal s.hiVal ∧
-    e.backing = .literal s.gName s.vaultN
+    e.backing = .literal s.gName s.vaultN ∧ e.meta? = s.meta?
 
 /-- Construct a `LiteralGlobalInitSpec` automatically for any sized `[HiSync H]` global whose
     relocated bytes `bs` decode to a `mv : MrValue` satisfying `val_valid` and `H.hiOwnVal`. -/
@@ -672,11 +1053,12 @@ def ofDecode
   gName   := gName
   g       := g
   vaultN  := vaultN
+  meta?   := none
   initOwn := by
     iintro ⟨Hinit, Hpool⟩
     icases global_init_res_to_live_place_pts_raw pc.env gName g
         H.semInterp.resolvedTy.ty sz al hlay hsz hal $$ Hinit with
-      ⟨%ptr, %id, %bs, %⟨hget, _, _, _, _, _, hinb0, hinitBs, _⟩, _, Hraw, _⟩
+      ⟨%ptr, %id, %bs, %⟨hget, hprov, hpos, _, hal_ty, hinb_end, hinb0, hinitBs, _⟩, #Hinfo, Hraw, _⟩
     obtain ⟨mv, hdecMv, hvalidOwn⟩ := hdec bs hinitBs
     ihave ⟨#Hval, HhiOwn⟩ := hvalidOwn
     ihave Hpts := live_place_pts_of_decode pc.env (cachePlace ptr) (.own 1) mv bs
@@ -687,9 +1069,28 @@ def ofDecode
       [Hpts HhiOwn] with ⟨%v, Hown⟩
     · isplitl [Hpts]; · iexact Hpts
       iexact HhiOwn
+    have hsz_b : sz.bytes = (g.bytes.length : Int) := by
+      change (sz.raw : Int) = (g.bytes.length : Int)
+      exact congrArg Int.ofNat hsz
+    have hinb_sz : SpecInt.inBounds ((cachePlace ptr).ptr.thin_pointer.addr + sz.bytes)
+        .Unsigned (Target.ptrSize T) = true := by
+      simpa [cachePlace, ThinPointer.widen, hsz_b] using hinb_end
+    have hhal : al.isAligned (cachePlace ptr).ptr.thin_pointer.addr = true := by
+      simpa [cachePlace, ThinPointer.widen] using hal_ty
+    have hpos_p : 0 < (cachePlace ptr).ptr.thin_pointer.addr := by
+      simpa [cachePlace, ThinPointer.widen] using hpos
+    have hp_eq : (⟨⟨⟨ptr.addr, some (id, ())⟩, .none⟩, true⟩ : MrPlace) = cachePlace ptr := by
+      cases ptr with | mk addr prov =>
+      dsimp only at hprov; subst hprov; rfl
+    ihave #Hlive_inb := (live_place_inbounds_of_whole_alloc (GF := GF) id .Global ptr.addr sz g.align) $$ Hinfo
     imodintro
     iexists ptr, v
     isplitr; · ipureintro; exact ⟨hget, hinb0⟩
+    isplitr
+    · unfold StaticPlaceInboundsFor StaticPlaceInboundsForTy
+      rw [hlay]
+      isplitr; · ipureintro; exact ⟨hpos_p, hhal, hinb_sz⟩
+      dsimp only [cachePlace] at hp_eq; rw [← hp_eq]; iexact Hlive_inb
     isplitl [Hown]; · iexact Hown
     iexact Hpool
 
@@ -727,7 +1128,8 @@ structure LazyGlobalInitSpec (T : Type) [Target T] (GF : BundledGFunctors) {hlc 
   targetGlobals : List (GlobalName × Global) := []
   unpackTarget  :
     listSep (global_init_res T pc.env) targetGlobals ⊢@{IProp GF}
-      |={⊤}=> ∃ (place : MrPlace) (InitRes : MrPlace → IProp GF), InitRes place
+      |={⊤}=> ∃ (place : MrPlace) (InitRes : MrPlace → IProp GF),
+        ⌜place.aligned = true⌝ ∗ StaticPlaceInboundsFor H place ∗ InitRes place
 
 attribute [instance] LazyGlobalInitSpec.hiSync
 
@@ -795,35 +1197,39 @@ private theorem listSep_append_sg {α : Type} (Φ : α → IProp GF) :
       iexact Hys
 
 /-- Allocate a single literal global entry, minting a fresh `staticLoan ∉ usedLoans` and
-    `lazyHiSyncPayload` in `|={⊤}=>` (zero `▷` laters). -/
+    `lazyHiSyncPayload` in `|={⊤}=>` (zero `▷` laters), widening `ptr` with `s.meta?`. -/
 private theorem alloc_single_literal_aux {γt₀ : LLBCThreadId} {F : CoPset}
     (s : LiteralGlobalInitSpec T GF Eff pc γt₀ F) (usedLoans : List LLBC.Loan) :
     global_init_res T pc.env s.requiredGlobal ∗ NaPool γt₀ F ⊢@{IProp GF}
       |={⊤}=> ∃ (e : StaticGlobalEntry T GF Eff pc),
         ⌜s.matchesEntry e ∧ e.staticLoan ∉ usedLoans⌝ ∗
         e.entryInv ∗ NaPool γt₀ F := by
+  let mkPlace (ptr : ThinPointer (BasicProvenance Unit)) : MrPlace :=
+    { ptr := ptr.widen s.meta?, aligned := true }
   iintro ⟨Hinit, Hpool⟩
-  imod s.initOwn $$ [Hinit Hpool] with ⟨%ptr, %v, %⟨hget, hinb⟩, Hown, Hpool'⟩
+  imod s.initOwn $$ [Hinit Hpool] with ⟨%ptr, %v, %⟨hget, hinb⟩, #Hinb_p, Hown, Hpool'⟩
   · isplitl [Hinit]; · iexact Hinit
     iexact Hpool
-  imod (lazyHiSyncPayload_alloc s.H (cachePlace ptr) s.hiVal s.vaultN ⊤ F γt₀ v
+  imod (lazyHiSyncPayload_alloc s.H (mkPlace ptr) s.hiVal s.vaultN ⊤ F γt₀ v
       CoPset.subseteq_top) $$ [Hown Hpool'] with ⟨#Hpay, Hpool''⟩
   · isplitl [Hown]; · iexact Hown
     iexact Hpool'
-  imod (loanAddrTok_alloc_cofinite (GF := GF) usedLoans (cachePlace ptr)) with ⟨%ℓ, %hnot, #Haddr⟩
+  imod (loanAddrTok_alloc_cofinite (GF := GF) usedLoans (mkPlace ptr)) with ⟨%ℓ, %hnot, #Haddr⟩
   imodintro
   let e : StaticGlobalEntry T GF Eff pc :=
     { gid := s.gid, symTy := s.symTy, H := s.H, hiVal := s.hiVal,
-      place := cachePlace ptr, staticLoan := ℓ, backing := .literal s.gName s.vaultN }
+      place := mkPlace ptr, staticLoan := ℓ, backing := .literal s.gName s.vaultN,
+      meta? := s.meta? }
   iexists e
   isplitr
   · ipureintro
-    refine ⟨⟨rfl, rfl, rfl, HEq.rfl, rfl⟩, hnot⟩
+    refine ⟨⟨rfl, rfl, rfl, HEq.rfl, rfl, rfl⟩, hnot⟩
   isplitr
   · unfold StaticGlobalEntry.entryInv
-    dsimp only [e]
+    dsimp only [e, mkPlace]
     isplitr; · iexact Haddr
     isplitr; · ipureintro; exact ⟨hget, rfl, rfl, hinb⟩
+    isplitr; · iexact Hinb_p
     iexact Hpay
   · iexact Hpool''
 
@@ -868,10 +1274,10 @@ private theorem alloc_literal_entries_exact {γt₀ : LLBCThreadId} {F : CoPset}
       · exact hnot
       · exact fun h => hfresh ℓ hmem' (List.mem_cons_of_mem _ h)
     have hfilt_e : e.toPromotedEntryHi? = none := by
-      rcases hmat with ⟨_, _, _, _, hbak⟩
+      rcases hmat with ⟨_, _, _, _, hbak, _⟩
       simp [StaticGlobalEntry.toPromotedEntryHi?, hbak]
     have hlit_e : e.isLiteral = true := by
-      rcases hmat with ⟨_, _, _, _, hbak⟩
+      rcases hmat with ⟨_, _, _, _, hbak, _⟩
       simp [StaticGlobalEntry.isLiteral, hbak]
     isplitr
     · ipureintro
@@ -885,14 +1291,14 @@ private theorem alloc_literal_entries_exact {γt₀ : LLBCThreadId} {F : CoPset}
     · iexact Hpool''
 
 /-- **Primary Literal Startup Allocation Theorem (`StaticGlobalEnv.alloc_literals`)**:
-    Extracts all literal globals `specs` from `globals` (typically `prog.globals.entries`),
-    runs each `initOwn` + `H.hi_share_hiPlace` + `lazyHiSyncPayload_alloc` + `loanAddrTok_alloc_cofinite`
-    in `|={⊤}=>` (before any machine step, so there are **0 `▷` laters**), and returns
-    `sglob : StaticGlobalEnv`, `sglob.inv`, `NaPool γt₀ F`, and the remaining `global_init_res` entries. -/
+    Extracts all literal globals `specs` (including relocation-bearing and `[u8]`/`str` globals)
+    from `globals` via `matchStaticGlobals`, runs each `initOwn` + `H.hi_share_hiPlace` +
+    `lazyHiSyncPayload_alloc` + `loanAddrTok_alloc_cofinite` in `|={⊤}=>` (zero `▷` laters),
+    and returns `sglob : StaticGlobalEnv`, `sglob.inv`, `NaPool γt₀ F`, and `remainingStaticGlobals`. -/
 theorem StaticGlobalEnv.alloc_literals {γt₀ : LLBCThreadId} {F : CoPset}
     (globals : List (GlobalName × Global))
     (specs : List (LiteralGlobalInitSpec T GF Eff pc γt₀ F))
-    (hmatch : matchRequiredGlobals globals (specs.map (·.requiredGlobal)) = true) :
+    (hmatch : matchStaticGlobals globals (specs.map (·.requiredGlobal)) = true) :
     listSep (global_init_res T pc.env) globals ∗ NaPool γt₀ F ⊢@{IProp GF}
       |={⊤}=> ∃ (sglob : StaticGlobalEnv T GF Eff pc),
         ⌜AllLiteralSpecsMatch specs sglob.entries ∧
@@ -902,9 +1308,9 @@ theorem StaticGlobalEnv.alloc_literals {γt₀ : LLBCThreadId} {F : CoPset}
         sglob.inv ∗
         NaPool γt₀ F ∗
         listSep (global_init_res T pc.env)
-          (remainingGlobals globals (specs.map (·.requiredGlobal))) := by
+          (remainingStaticGlobals globals (specs.map (·.requiredGlobal))) := by
   iintro ⟨Hglobs, Hpool⟩
-  icases (listSep_extract_requiredGlobals (global_init_res T pc.env) globals
+  icases (listSep_extract_requiredStaticGlobals (global_init_res T pc.env) globals
       (specs.map (·.requiredGlobal)) hmatch) $$ Hglobs with ⟨Hreq, Hrem⟩
   imod (alloc_literal_entries_exact specs []) $$ [Hreq Hpool] with
     ⟨%entries, %⟨hmats, _, hfilt, hnodup, _⟩, #HentriesInv, Hpool'⟩
@@ -955,7 +1361,7 @@ private theorem alloc_lazy_entries_exact :
     iunfold LazyGlobalInitSpec.requiredGlobals at Hs
     icases (listSep_append_sg (global_init_res T pc.env) s.targetGlobals s.cacheRequiredGlobals).mp $$
         Hs with ⟨Htgt, Hcache⟩
-    imod s.unpackTarget $$ Htgt with ⟨%place, %InitResOf, HinitRes⟩
+    imod s.unpackTarget $$ Htgt with ⟨%place, %InitResOf, %hal_p, #Hinb_p, HinitRes⟩
     let InitRes := InitResOf place
     imod (loanAddrTok_alloc_cofinite (GF := GF) usedLoans place) with ⟨%ℓ, %hnot, #Haddr⟩
     let e : StaticGlobalEntry T GF Eff pc :=
@@ -984,7 +1390,10 @@ private theorem alloc_lazy_entries_exact :
     isplitr
     · iapply (BigSepL.bigSepL_cons (PROP := IProp GF)).mpr
       isplitr
-      · unfold StaticGlobalEntry.entryInv; dsimp only [e]; iexact Haddr
+      · unfold StaticGlobalEntry.entryInv; dsimp only [e]
+        isplitr; · iexact Haddr
+        isplitr; · ipureintro; exact hal_p
+        iexact Hinb_p
       · iexact HesInv
     rw [List.filterMap_cons, hpe]
     dsimp only
@@ -1011,7 +1420,8 @@ private theorem alloc_lazy_entries_exact :
   | none, none => litGlobs
 
 /-- **Full Unified Crate Startup Allocation (`StaticGlobalEnv.alloc_all`)**:
-    Allocates literal globals, lazy-initializer globals, and optional crate `PromotedCache4Cfg`
+    Allocates literal globals (including relocation-bearing & unsized slice globals via
+    `matchStaticGlobals`), lazy-initializer globals, and optional crate `PromotedCache4Cfg`
     (sharing `STATIC_INIT_LOCK`) in a single `|={⊤}=>` view-shift from `listSep (global_init_res T pc.env) globals`. -/
 theorem StaticGlobalEnv.alloc_all {γt₀ : LLBCThreadId} {F : CoPset}
     (globals : List (GlobalName × Global))
@@ -1022,7 +1432,7 @@ theorem StaticGlobalEnv.alloc_all {γt₀ : LLBCThreadId} {F : CoPset}
     (prom4Cfg? : Option PromotedCache4Cfg := none)
     (hLockCfg : ∀ cfg, prom4Cfg? = some cfg → lockName? = some cfg.lockName)
     (hlazyLock : lazySpecs ≠ [] → lockName?.isSome = true)
-    (hmatch : matchRequiredGlobals globals
+    (hmatch : matchStaticGlobals globals
       (StaticGlobalEnv.allRequiredGlobals litSpecs lazySpecs lockName? prom4Cfg?) = true) :
     listSep (global_init_res T pc.env) globals ∗ NaPool γt₀ F ⊢@{IProp GF}
       |={⊤}=> ∃ (sglob : StaticGlobalEnv T GF Eff pc),
@@ -1035,7 +1445,7 @@ theorem StaticGlobalEnv.alloc_all {γt₀ : LLBCThreadId} {F : CoPset}
         sglob.inv ∗
         NaPool γt₀ F ∗
         listSep (global_init_res T pc.env)
-          (remainingGlobals globals
+          (remainingStaticGlobals globals
             (StaticGlobalEnv.allRequiredGlobals litSpecs lazySpecs lockName? prom4Cfg?)) := by
   have hlit_len : ∀ (ss : List (LiteralGlobalInitSpec T GF Eff pc γt₀ F))
       (es : List (StaticGlobalEntry T GF Eff pc)),
@@ -1053,7 +1463,7 @@ theorem StaticGlobalEnv.alloc_all {γt₀ : LLBCThreadId} {F : CoPset}
         litSpecs.map (·.requiredGlobal) ++ (cfg.requiredGlobals T ++ lazySpecs.flatMap (·.requiredGlobals)) := by
       simp [StaticGlobalEnv.allRequiredGlobals, List.append_assoc]
     iintro ⟨Hglobs, Hpool⟩
-    icases (listSep_extract_requiredGlobals (global_init_res T pc.env) globals
+    icases (listSep_extract_requiredStaticGlobals (global_init_res T pc.env) globals
         (StaticGlobalEnv.allRequiredGlobals litSpecs lazySpecs (some cfg.lockName) (some cfg)) hmatch) $$
         Hglobs with ⟨Hreq, Hrem⟩
     rw [hreq_eq]
@@ -1116,7 +1526,7 @@ theorem StaticGlobalEnv.alloc_all {γt₀ : LLBCThreadId} {F : CoPset}
       have hreq_eq : StaticGlobalEnv.allRequiredGlobals litSpecs [] none none =
           litSpecs.map (·.requiredGlobal) := rfl
       iintro ⟨Hglobs, Hpool⟩
-      icases (listSep_extract_requiredGlobals (global_init_res T pc.env) globals
+      icases (listSep_extract_requiredStaticGlobals (global_init_res T pc.env) globals
           (StaticGlobalEnv.allRequiredGlobals litSpecs [] none none) hmatch) $$
           Hglobs with ⟨Hreq, Hrem⟩
       rw [hreq_eq]
@@ -1150,7 +1560,7 @@ theorem StaticGlobalEnv.alloc_all {γt₀ : LLBCThreadId} {F : CoPset}
           litSpecs.map (·.requiredGlobal) ++ ([(lockName, cacheZeroFlagGlobal)] ++ lazySpecs.flatMap (·.requiredGlobals)) := by
         simp [StaticGlobalEnv.allRequiredGlobals, List.append_assoc]
       iintro ⟨Hglobs, Hpool⟩
-      icases (listSep_extract_requiredGlobals (global_init_res T pc.env) globals
+      icases (listSep_extract_requiredStaticGlobals (global_init_res T pc.env) globals
           (StaticGlobalEnv.allRequiredGlobals litSpecs lazySpecs (some lockName) none) hmatch) $$
           Hglobs with ⟨Hreq, Hrem⟩
       rw [hreq_eq]
@@ -1204,12 +1614,12 @@ theorem StaticGlobalEnv.alloc_all {γt₀ : LLBCThreadId} {F : CoPset}
       iexact Hrem
 
 /-- Startup allocation for literal globals together with stdlib `PromotedCache4Cfg` (`LAYOUT`, `ZST`,
-    `isize::MAX`, `usize::MAX`). -/
+    `isize::MAX`, `usize::MAX`), using `matchStaticGlobals` so relocation-bearing literals are supported. -/
 theorem StaticGlobalEnv.alloc_literals_and_prom4 {γt₀ : LLBCThreadId} {F : CoPset}
     (globals : List (GlobalName × Global))
     (litSpecs : List (LiteralGlobalInitSpec T GF Eff pc γt₀ F))
     (cfg : PromotedCache4Cfg) (lockN : Namespace := staticLockN)
-    (hmatch : matchRequiredGlobals globals
+    (hmatch : matchStaticGlobals globals
       (litSpecs.map (·.requiredGlobal) ++ cfg.requiredGlobals T) = true) :
     listSep (global_init_res T pc.env) globals ∗ NaPool γt₀ F ⊢@{IProp GF}
       |={⊤}=> ∃ (sglob : StaticGlobalEnv T GF Eff pc),
@@ -1221,13 +1631,13 @@ theorem StaticGlobalEnv.alloc_literals_and_prom4 {γt₀ : LLBCThreadId} {F : Co
         sglob.inv ∗
         NaPool γt₀ F ∗
         listSep (global_init_res T pc.env)
-          (remainingGlobals globals (litSpecs.map (·.requiredGlobal) ++ cfg.requiredGlobals T)) := by
+          (remainingStaticGlobals globals (litSpecs.map (·.requiredGlobal) ++ cfg.requiredGlobals T)) := by
   have hreq_eq :
       StaticGlobalEnv.allRequiredGlobals litSpecs [] (some cfg.lockName) (some cfg) =
         litSpecs.map (·.requiredGlobal) ++ cfg.requiredGlobals T := by
     simp [StaticGlobalEnv.allRequiredGlobals]
   have hmatch' :
-      matchRequiredGlobals globals
+      matchStaticGlobals globals
         (StaticGlobalEnv.allRequiredGlobals litSpecs [] (some cfg.lockName) (some cfg)) = true := by
     rw [hreq_eq]; exact hmatch
   iintro H
@@ -1247,6 +1657,51 @@ theorem StaticGlobalEnv.alloc_literals_and_prom4 {γt₀ : LLBCThreadId} {F : Co
   isplitl [Hpool]; · iexact Hpool
   rw [hreq_eq]
   iexact Hrem
+
+/-- Split-matching variant of `StaticGlobalEnv.alloc_literals_and_prom4` using `matchStaticGlobals`
+    on `litSpecs` and `PromotedCache4.matchRequiredGlobals` on `cfg.requiredGlobals T` (`[P1-2]`). -/
+theorem StaticGlobalEnv.alloc_literals_and_prom4_split {γt₀ : LLBCThreadId} {F : CoPset}
+    (globals : List (GlobalName × Global))
+    (litSpecs : List (LiteralGlobalInitSpec T GF Eff pc γt₀ F))
+    (cfg : PromotedCache4Cfg) (lockN : Namespace := staticLockN)
+    (hmatch_lit : matchStaticGlobals globals (litSpecs.map (·.requiredGlobal)) = true)
+    (hmatch_prom4 : matchRequiredGlobals
+      (remainingStaticGlobals globals (litSpecs.map (·.requiredGlobal)))
+      (cfg.requiredGlobals T) = true) :
+    listSep (global_init_res T pc.env) globals ∗ NaPool γt₀ F ⊢@{IProp GF}
+      |={⊤}=> ∃ (sglob : StaticGlobalEnv T GF Eff pc),
+        ⌜AllLiteralSpecsMatch litSpecs sglob.entries ∧
+          sglob.LoansNodup ∧
+          sglob.lockN = lockN ∧
+          sglob.lockName? = some cfg.lockName ∧
+          sglob.prom4Cfg? = some cfg⌝ ∗
+        sglob.inv ∗
+        NaPool γt₀ F ∗
+        listSep (global_init_res T pc.env)
+          (remainingGlobals
+            (remainingStaticGlobals globals (litSpecs.map (·.requiredGlobal)))
+            (cfg.requiredGlobals T)) := by
+  have hprom_rel : ∀ r ∈ cfg.requiredGlobals T, r.2.relocations = [] := by
+    intro r hr
+    simp only [PromotedCache4Cfg.requiredGlobals, List.mem_cons, List.not_mem_nil, or_false] at hr
+    rcases hr with rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl <;> rfl
+  have hmatch_all : matchStaticGlobals globals
+      (litSpecs.map (·.requiredGlobal) ++ cfg.requiredGlobals T) = true := by
+    rw [matchStaticGlobals_append, Bool.and_eq_true]
+    exact ⟨hmatch_lit, (matchStaticGlobals_eq_matchRequiredGlobals_of_noReloc _ _ hprom_rel).trans hmatch_prom4⟩
+  have hrem_eq : remainingStaticGlobals globals (litSpecs.map (·.requiredGlobal) ++ cfg.requiredGlobals T) =
+      remainingGlobals (remainingStaticGlobals globals (litSpecs.map (·.requiredGlobal)))
+        (cfg.requiredGlobals T) := by
+    have happ : ∀ (xs r1 r2 : List (GlobalName × Global)),
+        remainingStaticGlobals xs (r1 ++ r2) =
+          remainingStaticGlobals (remainingStaticGlobals xs r1) r2 := by
+      intro xs r1 r2
+      induction r1 generalizing xs with
+      | nil => rfl
+      | cons r rs ih => exact ih _
+    rw [happ, remainingStaticGlobals_eq_remainingGlobals_of_noReloc _ _ hprom_rel]
+  rw [← hrem_eq]
+  exact StaticGlobalEnv.alloc_literals_and_prom4 globals litSpecs cfg lockN hmatch_all
 
 end AllocProofs
 
@@ -1268,7 +1723,7 @@ theorem StaticGlobalEnv.literal_facts_of_inv (sglob : StaticGlobalEnv T GF Eff p
     sglob.inv ⊢@{IProp GF}
       (e.staticLoan ↦addr e.place) ∗
       ⌜pc.env.global_ptrs.get gName = some e.place.ptr.thin_pointer ∧
-        e.place.ptr.metadata = none ∧
+        e.place.ptr.metadata = e.meta? ∧
         e.place.aligned = true ∧
         SpecInt.inBounds e.place.ptr.thin_pointer.addr .Unsigned (Target.ptrSize T) = true⌝ ∗
       lazyHiSyncPayload e.H e.place e.hiVal vaultN := by
@@ -1277,12 +1732,16 @@ theorem StaticGlobalEnv.literal_facts_of_inv (sglob : StaticGlobalEnv T GF Eff p
   have h1 : e.entryInv ⊢@{IProp GF}
       (e.staticLoan ↦addr e.place) ∗
       ⌜pc.env.global_ptrs.get gName = some e.place.ptr.thin_pointer ∧
-        e.place.ptr.metadata = none ∧
+        e.place.ptr.metadata = e.meta? ∧
         e.place.aligned = true ∧
         SpecInt.inBounds e.place.ptr.thin_pointer.addr .Unsigned (Target.ptrSize T) = true⌝ ∗
       lazyHiSyncPayload e.H e.place e.hiVal vaultN := by
     unfold StaticGlobalEntry.entryInv
     rw [hbak]
+    iintro ⟨#Haddr, %hfacts, _, #Hpay⟩
+    isplitr; · iexact Haddr
+    isplitr; · ipureintro; exact hfacts
+    iexact Hpay
   iapply h1 $$ He
 
 /-- **0-Step Literal Global Access View-Shift (mask-general)**:
@@ -1303,6 +1762,17 @@ theorem StaticGlobalEnv.access_literal_mask (sglob : StaticGlobalEnv T GF Eff pc
   iexists q, w, u
   isplitr; · iexact Haddr
   iexact Hshr
+
+/-- **0-Step Literal Global Access View-Shift under `↑syncN ⊆ E` (`StaticGlobalEnv.access_literal_syncN`)**
+    for any vault namespace `vaultN` placed under `syncN` (e.g. `staticLitN e.gid`). -/
+theorem StaticGlobalEnv.access_literal_syncN (sglob : StaticGlobalEnv T GF Eff pc)
+    {e : StaticGlobalEntry T GF Eff pc} {gName : GlobalName} {vaultN : Namespace}
+    (hmem : e ∈ sglob.entries) (hbak : e.backing = .literal gName vaultN)
+    (E : CoPset) (hvault : ↑vaultN ⊆ (↑syncN : CoPset)) (hsub : ↑syncN ⊆ E) (γt : LLBCThreadId) :
+    sglob.inv ⊢@{IProp GF}
+      |={E}=> ∃ (q : Qp) (w : e.H.ShrWit) (u : LLBCVal),
+        (e.staticLoan ↦addr e.place) ∗ e.H.shrHiPlace γt q e.place e.hiVal w u :=
+  sglob.access_literal_mask hmem hbak E (CoPset.subseteq_trans hvault hsub) γt
 
 /-- **0-Step Literal Global Access View-Shift at `⊤` (`StaticGlobalEnv.access_literal`)**:
     From `sglob.inv`, any thread `γt` mints `(e.staticLoan ↦addr e.place) ∗ e.H.shrHiPlace γt q e.place e.hiVal w u`
@@ -1327,7 +1797,7 @@ theorem StaticGlobalEnv.access_literal_lookup (sglob : StaticGlobalEnv T GF Eff 
         (e.staticLoan ↦addr e.place) ∗ e.H.shrHiPlace γt q e.place e.hiVal w u :=
   sglob.access_literal (sglob.lookup?_some_mem hlook) hbak γt
 
-/-- Evaluate a literal global place `.Deref (.Constant (.GlobalPointer { name := gName, offset := 0 }) _)`
+/-- Evaluate a thin literal global place `.Deref (.Constant (.GlobalPointer { name := gName, offset := 0 }) _)`
     to `e.place` inside `LPlaceWP` using `sglob.inv` (`lplace_global` bridge). -/
 theorem StaticGlobalEnv.eval_literal_place (sglob : StaticGlobalEnv T GF Eff pc)
     [OutputGS GF] [ThreadStatusGS GF] [ParLockGS GF]
@@ -1337,6 +1807,7 @@ theorem StaticGlobalEnv.eval_literal_place (sglob : StaticGlobalEnv T GF Eff pc)
     (tid : ThreadId) {E F : CoPset} (self : Thread (BasicMem T))
     {e : StaticGlobalEntry T GF Eff pc} {gName : GlobalName} {vaultN : Namespace}
     (hmem : e ∈ sglob.entries) (hbak : e.backing = .literal gName vaultN)
+    (hmeta_none : e.meta? = none)
     (gty : Ty) (tyLay : LayoutStrategy) (tyAlign : Align)
     (hlay : gty.layout T = .ret tyLay)
     (hal : pc.env.computeAlign tyLay none = .ret tyAlign)
@@ -1349,6 +1820,7 @@ theorem StaticGlobalEnv.eval_literal_place (sglob : StaticGlobalEnv T GF Eff pc)
   iintro #Hinv
   icases sglob.literal_facts_of_inv hmem hbak $$ Hinv with
     ⟨_, %⟨hptr, hmeta, hplaceAl, hinb⟩, _⟩
+  rw [hmeta_none] at hmeta
   have hplace_eq :
       ({ ptr := e.place.ptr.thin_pointer.widen none,
          aligned := tyAlign.isAligned e.place.ptr.thin_pointer.addr } : MrPlace) = e.place := by
@@ -1868,6 +2340,17 @@ example {T : Type} [Target T] {hlc : HasLC} {GF : BundledGFunctors}
     {Eff : _root_.ITree.Effect.{0}} {pc : ProgCtx T} :
     ⊢@{IProp GF} (StaticGlobalEnv.empty (T := T) (GF := GF) (Eff := Eff) (pc := pc)).inv :=
   StaticGlobalEnv.inv_empty
+
+example (gid : MiniRust.LLBC.GlobalDeclId) :
+    (↑(staticLitN gid) : CoPset) ⊆ (↑syncN : CoPset) :=
+  staticLitN_sub_syncN gid
+
+example (gid : MiniRust.LLBC.GlobalDeclId) :
+    (↑(staticLazyN gid) : CoPset) ⊆ (↑syncN : CoPset) :=
+  staticLazyN_sub_syncN gid
+
+example : staticN ## lazyHiVaultN :=
+  staticN_disj_lazyHiVaultN
 
 end SanityChecks
 

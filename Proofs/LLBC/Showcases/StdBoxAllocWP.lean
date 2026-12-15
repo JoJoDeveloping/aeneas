@@ -1880,7 +1880,7 @@ private theorem box_assign_transmute_box_to_raw_uninit {T : Type} [Target T] {hl
     have hdec_raw : OptionT.run (@Ty.decode T _ (Memory.Provenance (BasicMem T)) instBEqOfDecidableEq (.Ptr (.Raw .None)) bs) = .ret (some (.Ptr ptr)) := by
       rw [(std_basicProv_beq_eq (T := T)), ← hptr_eq]; unfold Ty.decode; have hwp0 : (PtrType.Raw .None).asWidePair T = .ret none := rfl; rw [box_opt_bind_some _ none _ (box_opt_lift_ret _ none hwp0)]; dsimp only; rw [OptionT.run_bind, hdec_ptr]; rfl
     have hlay_raw : stdThinRawTy.layout T = .ret (.Sized (Target.ptrSize T) (Target.ptrAlign T)) := rfl
-    have hlay_box : (stdBoxTy pointee).layout T = .ret (.Sized (Target.ptrSize T) (Target.ptrAlign T)) := by simp only [Ty.layout, PtrType.metaKind, hmk]; rfl
+    have hlay_box : (stdBoxTy pointee).layout T = .ret (.Sized (Target.ptrSize T) (Target.ptrAlign T)) := by simp only [stdBoxTy, Ty.layout, Ty.layout?, PtrType.metaKind, hmk]; rfl
     have hwp_box : (PtrType.Box pointee).asWidePair T = .ret none := by simp [PtrType.asWidePair, PtrType.metaKind, hmk]; rfl
     have henc_box : (stdBoxTy pointee).encode T (.Ptr ptr) = .ret bs := by
       rw [← hptr_eq]; unfold stdBoxTy Ty.encode; dsimp only; rw [hwp_box]; simp only [ThinPointer.widen, Option.isNone_none, assertM, ↓reduceIte, pure_bind]; exact henc_raw
@@ -2428,7 +2428,7 @@ private theorem box_assign_transmute_raw_to_box_uninit {T : Type} [Target T] {hl
     have hdec_box : OptionT.run (@Ty.decode T _ (Memory.Provenance (BasicMem T)) instBEqOfDecidableEq (stdBoxTy pointee) bs) = .ret (some (.Ptr (thin_ptr.widen none))) := by
       unfold stdBoxTy; rw [(std_basicProv_beq_eq (T := T)), box_decode_ptr_none (.Box pointee) bs hmk, ← (std_basicProv_beq_eq (T := T))]; exact hdec_raw
     have hlay_raw : stdThinRawTy.layout T = .ret (.Sized (Target.ptrSize T) (Target.ptrAlign T)) := rfl
-    have hlay_box : (stdBoxTy pointee).layout T = .ret (.Sized (Target.ptrSize T) (Target.ptrAlign T)) := by simp only [Ty.layout, PtrType.metaKind, hmk]; rfl
+    have hlay_box : (stdBoxTy pointee).layout T = .ret (.Sized (Target.ptrSize T) (Target.ptrAlign T)) := by simp only [stdBoxTy, Ty.layout, Ty.layout?, PtrType.metaKind, hmk]; rfl
     have henc_raw' : stdThinRawTy.encode T (.Ptr (thin_ptr.widen none)) = .ret bs := by
       unfold stdThinRawTy Ty.encode; have hwp0 : (PtrType.Raw .None).asWidePair T = .ret none := rfl; simp only [ThinPointer.widen, hwp0, Option.isNone_none, assertM, ↓reduceIte, pure_bind]; exact henc_raw
     iexists (Target.ptrAlign T), (Target.ptrAlign T), (Target.ptrSize T), bs, (.Ptr (thin_ptr.widen none)), D

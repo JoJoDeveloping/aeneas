@@ -37,7 +37,14 @@ namespace Aeneas.Sym
 namespace Gen
 
 open Aeneas.Sym
-open MiniRust.LLBC
+open MiniRust.LLBC (
+  TypeDeclId FunDeclId GlobalDeclId TraitDeclId TraitImplId VariantId FieldId
+  LocalId BbId TypeVarId ConstVarId TraitClauseId AssocTypeId AssocConstId MethodId
+  IntTy UIntTy IntegerTy IntegerValue ScalarTy TargetInfo RefKind BuiltinTy DbVar
+  OverflowMode BinOp BorrowKind BuiltinFunId NullOp DropKind ItemMeta MarkerTraits
+  GlobalReloc RawDiscriminator RawReprOptions RuntimeChecks
+)
+open MiniRust.LLBC.Reg
 
 /-! ## Helpers & Structural Bridges -/
 
@@ -90,8 +97,8 @@ private theorem substRegArg_substBodyRegion_eq (gs : GenSubst) (ρ : RegionVar) 
   | erased => change SymTy.ref .erased .never .Mut = _; simp [GenSubst.mapRegionSingle]
 
 private theorem map_substRegArg_substBodyRegion (gs : GenSubst) (rs : List RegionVar) :
-    ((SymTy.fnDef ⟨.Fun 0, ⟨[], [], [], []⟩⟩ rs).substRegion gs.substBodyRegion).substGenerics
-        gs.regArgs gs.tyArgs [] = .fnDef ⟨.Fun 0, ⟨[], [], [], []⟩⟩ (rs.map gs.mapRegionSingle) := by
+    ((SymTy.fnDef ⟨.Fun 0, ⟨[], [], []⟩⟩ rs).substRegion gs.substBodyRegion).substGenerics
+        gs.regArgs gs.tyArgs [] = .fnDef ⟨.Fun 0, ⟨[], [], []⟩⟩ (rs.map gs.mapRegionSingle) := by
   induction rs with
   | nil => simp [SymTy.substRegion, SymTy.substGenerics]
   | cons r rs ih =>
@@ -134,9 +141,9 @@ private theorem reorg_mapRegionSingle_ne_erased {gs : GenSubst}
   simp only [GenSubst.substSymTy, SymTy.substRegion, SymTy.substGenerics]; congr 1; exact h.1
 @[simp] private theorem reorg_substSymTy_rawPtr (gs : GenSubst) (ntc : Nat) (inner : SymTy) (k : RefKind) :
     gs.substSymTy ntc (.rawPtr inner k) = .rawPtr (gs.substSymTy ntc inner) k := by simp [GenSubst.substSymTy, SymTy.substRegion, SymTy.substGenerics]
-@[simp] private theorem reorg_substSymTy_pattern (gs : GenSubst) (ntc : Nat) (base : SymTy) (pat : TypePattern) :
+@[simp] private theorem reorg_substSymTy_pattern (gs : GenSubst) (ntc : Nat) (base : SymTy) (pat : TcbTypePattern) :
     gs.substSymTy ntc (.pattern base pat) = .pattern (gs.substSymTy ntc base) pat := by simp [GenSubst.substSymTy, SymTy.substRegion, SymTy.substGenerics]
-@[simp] private theorem reorg_substSymTy_fnDef (gs : GenSubst) (ntc : Nat) (fp : FnPtr) (rs : List RegionVar) :
+@[simp] private theorem reorg_substSymTy_fnDef (gs : GenSubst) (ntc : Nat) (fp : TcbFnPtr) (rs : List RegionVar) :
     gs.substSymTy ntc (.fnDef fp rs) = .fnDef fp (rs.map gs.mapRegionSingle) := by
   have h := map_substRegArg_substBodyRegion gs rs
   simp only [SymTy.substRegion, SymTy.substGenerics, SymTy.fnDef.injEq, true_and] at h
@@ -829,6 +836,12 @@ def substGSymLoanTargetInState (gs : GenSubst) (ntc : Nat)
 @[simp] theorem isNonTopAbsHole_substGSymLoanTargetInState (gs : GenSubst) (ntc : Nat)
     (tyVarsOfReg : RegionVar → List TypeVarId) (Ω : SymState) (t : SymLoanTarget) :
     (substGSymLoanTargetInState gs ntc tyVarsOfReg Ω t).isNonTopAbsHole = t.isNonTopAbsHole := by
+  cases t with
+  | symHole _ => rfl
+  | absHole aid _ C => dsimp only [substGSymLoanTargetInState]; cases Ω.findAbs? aid <;> cases C <;> rfl
+@[simp] theorem notAbsBorrowMutTarget_substGSymLoanTargetInState (gs : GenSubst) (ntc : Nat)
+    (tyVarsOfReg : RegionVar → List TypeVarId) (Ω : SymState) (t : SymLoanTarget) :
+    (substGSymLoanTargetInState gs ntc tyVarsOfReg Ω t).notAbsBorrowMutTarget = t.notAbsBorrowMutTarget := by
   cases t with
   | symHole _ => rfl
   | absHole aid _ C => dsimp only [substGSymLoanTargetInState]; cases Ω.findAbs? aid <;> cases C <;> rfl
@@ -1916,7 +1929,8 @@ theorem expandSymStruct_substGSymState {krate : Crate} {opaqueAdts : List TypeDe
     {σs : List SymId}
     (hlook : t.read? Ω = some (.sym σ (.adt id rs ts cs trs)))
     (huniq : ∀ aid, t.absId? = some aid → Ω.UniqueAbsAt aid)
-    (hnonHole : ∀ aid idx C, t = .absHole aid idx C → C ≠ .hole)
+    (hnonHole : (∀ aid idx C, t = .absHole aid idx C → C ≠ .hole) ∧
+      (∀ aid idx ℓ C_in, t ≠ .absHole aid idx (.borrowMut ℓ C_in)))
     (hadt' : structAdtFields? krate opaqueAdts id
       (rs.map gs.mapRegionSingle) (ts.map (gs.substSymTy ntc)) cs
       (trs.map (gs.reorgSubstSymTraitRef ntc)) =
@@ -1947,13 +1961,16 @@ theorem expandSymStruct_substGSymState {krate : Crate} {opaqueAdts : List TypeDe
     else
       ReorgOne krate opaqueAdts Ω_inst Ω'_inst := by
   intro Ω_inst fieldTys' Ω'_inst
-  have hnt : t.isNonTopAbsHole = true := SymLoanTarget.isNonTopAbsHole_iff.mpr hnonHole
+  have hnt : t.isNonTopAbsHole = true := SymLoanTarget.isNonTopAbsHole_iff.mpr hnonHole.1
+  have hnbm : t.notAbsBorrowMutTarget = true := SymLoanTarget.notAbsBorrowMutTarget_iff.mpr hnonHole.2
   have hlook' := read?_substGSymLoanTargetInState gs ntc tyVarsOfReg hlook
   simp only [substGSymVal_sym, reorg_substSymTy_adt] at hlook'
   have huniq' := uniqueAbsAt_substGSymLoanTargetInState gs ntc tyVarsOfReg huniq
-  have hnonHole' : ∀ aid idx C,
-      substGSymLoanTargetInState gs ntc tyVarsOfReg Ω t = .absHole aid idx C → C ≠ .hole :=
-    SymLoanTarget.isNonTopAbsHole_iff.mp (by simpa using hnt)
+  have hnonHole' :
+      (∀ aid idx C, substGSymLoanTargetInState gs ntc tyVarsOfReg Ω t = .absHole aid idx C → C ≠ .hole) ∧
+      (∀ aid idx ℓ C_in, substGSymLoanTargetInState gs ntc tyVarsOfReg Ω t ≠ .absHole aid idx (.borrowMut ℓ C_in)) :=
+    ⟨SymLoanTarget.isNonTopAbsHole_iff.mp (by simpa using hnt),
+     SymLoanTarget.notAbsBorrowMutTarget_iff.mp (by simpa using hnbm)⟩
   have hlen' : σs.length = fieldTys'.length := by simp [fieldTys', hlen]
   have hfresh' : ∀ σ' ∈ σs, Ω_inst.SymFresh σ' := fun σ' hσ =>
     symFresh_substGSymState gs ntc tyVarsOfReg (hfresh σ' hσ)
@@ -2113,7 +2130,8 @@ theorem expandSymBStruct_substGSymState {krate : Crate} {opaqueAdts : List TypeD
     {σs : List SymId}
     (hlook : t.read? Ω = some (.symB σ (.adt id rs ts cs trs)))
     (huniq : ∀ aid, t.absId? = some aid → Ω.UniqueAbsAt aid)
-    (hnonHole : ∀ aid idx C, t = .absHole aid idx C → C ≠ .hole)
+    (hnonHole : (∀ aid idx C, t = .absHole aid idx C → C ≠ .hole) ∧
+      (∀ aid idx ℓ C_in, t ≠ .absHole aid idx (.borrowMut ℓ C_in)))
     (hbor : (SymTy.adt id rs ts cs trs).hasBorrows = true)
     (hadt' : structAdtFields? krate opaqueAdts id
       (rs.map gs.mapRegionSingle) (ts.map (gs.substSymTy ntc)) cs
@@ -2138,7 +2156,8 @@ theorem expandSymBStruct_substGSymState {krate : Crate} {opaqueAdts : List TypeD
       { Ω₁_inst with abs := Ω₁_inst.abs.map fun A =>
         { A with entries := expandSymStructInEntries σ σs fieldTys' A.entries } } := by
   intro Ω_inst fieldTys' Ω₁_inst
-  have hnt : t.isNonTopAbsHole = true := SymLoanTarget.isNonTopAbsHole_iff.mpr hnonHole
+  have hnt : t.isNonTopAbsHole = true := SymLoanTarget.isNonTopAbsHole_iff.mpr hnonHole.1
+  have hnbm : t.notAbsBorrowMutTarget = true := SymLoanTarget.notAbsBorrowMutTarget_iff.mpr hnonHole.2
   have hlook' := read?_substGSymLoanTargetInState gs ntc tyVarsOfReg hlook
   have hbor' := gs.hasBorrows_substSymTy ntc hbor
   simp only [substGSymVal_symB, reorg_substSymTy_adt] at hlook' hbor'
@@ -2148,9 +2167,11 @@ theorem expandSymBStruct_substGSymState {krate : Crate} {opaqueAdts : List TypeD
       (trs.map (gs.reorgSubstSymTraitRef ntc))) := by simp [SymVal.mkSym]; exact hbor'
   rw [hmk] at hlook'
   have huniq' := uniqueAbsAt_substGSymLoanTargetInState gs ntc tyVarsOfReg huniq
-  have hnonHole' : ∀ aid idx C,
-      substGSymLoanTargetInState gs ntc tyVarsOfReg Ω t = .absHole aid idx C → C ≠ .hole :=
-    SymLoanTarget.isNonTopAbsHole_iff.mp (by simpa using hnt)
+  have hnonHole' :
+      (∀ aid idx C, substGSymLoanTargetInState gs ntc tyVarsOfReg Ω t = .absHole aid idx C → C ≠ .hole) ∧
+      (∀ aid idx ℓ C_in, substGSymLoanTargetInState gs ntc tyVarsOfReg Ω t ≠ .absHole aid idx (.borrowMut ℓ C_in)) :=
+    ⟨SymLoanTarget.isNonTopAbsHole_iff.mp (by simpa using hnt),
+     SymLoanTarget.notAbsBorrowMutTarget_iff.mp (by simpa using hnbm)⟩
   have hlen' : σs.length = fieldTys'.length := by simp [fieldTys', hlen]
   have hfresh' : ∀ σ' ∈ σs, Ω_inst.SymFresh σ' := fun σ' hσ =>
     symFresh_substGSymState gs ntc tyVarsOfReg (hfresh σ' hσ)

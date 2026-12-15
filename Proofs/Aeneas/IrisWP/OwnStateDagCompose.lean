@@ -20,7 +20,13 @@ namespace Aeneas.IrisWP
 
 open _root_.Iris _root_.Iris.Std _root_.Iris.Algebra _root_.Iris.BI _root_.Iris.ProofMode
 open _root_.IrisITree
-open _root_.Specr _root_.MiniRust _root_.MiniRust.Poly _root_.MiniRust.Iris _root_.MiniRust.LLBC
+open _root_.Specr _root_.MiniRust _root_.MiniRust.Poly _root_.MiniRust.Iris
+open _root_.MiniRust.LLBC (TypeDeclId FunDeclId GlobalDeclId TraitDeclId TraitImplId VariantId
+  FieldId LocalId BbId TypeVarId ConstVarId TraitClauseId AssocTypeId AssocConstId MethodId IntTy
+  UIntTy IntegerTy IntegerValue ScalarTy TargetInfo RefKind BuiltinTy DbVar OverflowMode BinOp
+  BorrowKind BuiltinFunId NullOp DropKind ItemMeta MarkerTraits GlobalReloc RawDiscriminator
+  RawReprOptions RuntimeChecks TypePattern FnPtr)
+open _root_.MiniRust.LLBC.Reg (Crate FunDecl)
 open _root_.LLBC _root_.LLBC.Poly _root_.LLBC.IrisExt _root_.LLBC.Showcases
 open _root_.Aeneas.HiRel _root_.Aeneas.Stdlib _root_.Aeneas.Sym _root_.Aeneas.ITree
 
@@ -107,6 +113,357 @@ private theorem dagCompose_proj_compat_of_coh {krate : Crate} {fd : FunDecl}
     isplitl [Hr]; · rw [← hagree r (.head _)]; iexact Hr
     · iapply ih; iexact Hrest
 
+omit [LLBCBaseGS GF] in
+private theorem dagCompose_outputKeyDom_merged {krate : Crate} {fd : FunDecl}
+    {ctx : PolyTyCtx Eff krate fd} {ectx : EdgeResCtx ctx GF}
+    {Ω : SymState} {A₁ A₂ B₁ A_merged : RegionAbs}
+    {m_out₁ m_out₂ : SlotValMap ctx}
+    (hcoh : ProjSlotTyCoherent Ω)
+    (hA₁_mem : A₁ ∈ Ω.abs) (hA₂_mem : A₂ ∈ Ω.abs)
+    (hB₁_id : B₁.id = A₁.id) (hB₁_ent : B₁.entries = A₁.entries)
+    (hmerge : MergeAbs B₁ A₂ A_merged)
+    (hnoUncancMut : ∀ ℓ, A₁.containsLoanMut ℓ = true → A₂.containsBorrowMut ℓ = true →
+      A_merged.containsLoanMut ℓ = false)
+    (hnoDupMut : ∀ ℓ, A₁.containsLoanMut ℓ = true → A_merged.containsLoanMut ℓ = false →
+      A_merged.containsLoan ℓ = false)
+    (hbor_proj_eq : ∀ σ r τ₁ τ₂,
+      (∃ A ∈ [A₁, A₂], ∃ e ∈ A.entries,
+        ∃ R, (e = .projBorrows σ τ₁ R ∨ e = .symProj σ τ₁ R false) ∧ r ∈ R) →
+      (∃ A ∈ [A₁, A₂], ∃ e ∈ A.entries,
+        ∃ R, (e = .projBorrows σ τ₂ R ∨ e = .symProj σ τ₂ R false) ∧ r ∈ R) →
+      τ₁.eqUpToRegions τ₂ = true)
+    (hret_absKey_not_mem : ∀ P ∈ Ω.abs, ∀ k, ((∃ ℓ, k = .loan ℓ) ∨ (∃ σ r, k = .proj σ r)) →
+      k ∉ ectx.retiredWires P.id)
+    (hdom₁ : OutputKeyDom A₁ (ectx.outWiresOf A₁.id) (ectx.retiredWires A₁.id) m_out₁)
+    (hdom₂ : OutputKeyDom A₂ (ectx.outWiresOf A₂.id) (ectx.retiredWires A₂.id) m_out₂) :
+    let ectx' := dagCompose_ectx ectx B₁ A₂ A_merged.id
+    OutputKeyDom A_merged (ectx'.outWiresOf A_merged.id) (ectx'.retiredWires A_merged.id)
+      (SlotValMap.mergeEdgeOut A₁.id A₂.id A_merged.id m_out₁ m_out₂ (keepMergedNonEdge A_merged)) := by
+  intro ectx'
+  let newId := A_merged.id
+  refine OutputKeyDom_mergeEdgeOut (keepMergedNonEdge A_merged) rfl hdom₁ hdom₂ fun k hk hkeep hor => ?_
+  have hsrc_abs : ∀ (A : RegionAbs) (σ : SymId) (r : RegionVar),
+      A ∈ Ω.abs →
+      (.proj σ r) ∈ (absOutKeys A ++ ectx.outWiresOf A.id).map Prod.fst ++ ectx.retiredWires A.id →
+      ∃ τ_s, (.proj σ r, τ_s) ∈ absOutKeys A := fun A σ r hA hmem => by
+    simp only [List.mem_append, List.map_append, List.mem_map] at hmem
+    rcases hmem with (⟨p, hp, hpk⟩ | ⟨p, hp, hpk⟩) | hret
+    · exact ⟨p.2, hpk ▸ (by rcases p with ⟨pk, pv⟩; exact hp)⟩
+    · simp only [EdgeResCtx.outWiresOf, List.mem_append, List.mem_map] at hp
+      rcases hp with ⟨⟨_, _, _⟩, _, rfl⟩ | ⟨⟨_, _, _⟩, _, rfl⟩ <;> cases hpk
+    · exact absurd hret (hret_absKey_not_mem A hA _ (Or.inr ⟨σ, r, rfl⟩))
+  have hmem_out_new : ∀ x ∈ ectx.innerOut A₁.id, (BackSlotKey.loanInner x.1 x.2.1) ∈ (ectx'.outWiresOf newId).map Prod.fst :=
+    fun x hx => List.mem_map.mpr ⟨(.loanInner x.1 x.2.1, x.2.2), by
+      simp only [ectx', dagCompose_ectx, EdgeResCtx.outWiresOf, newId, beq_self_eq_true, ↓reduceIte, hB₁_id]
+      exact List.mem_append_left _ (List.mem_map.mpr ⟨x, List.mem_append_left _ hx, rfl⟩), rfl⟩
+  have hmem_pipe_new : ∀ x ∈ ectx.outerPipeOut A₁.id, (BackSlotKey.outerToPipe x.1 x.2.1) ∈ (ectx'.outWiresOf newId).map Prod.fst :=
+    fun x hx => List.mem_map.mpr ⟨(.outerToPipe x.1 x.2.1, x.2.2), by
+      simp only [ectx', dagCompose_ectx, EdgeResCtx.outWiresOf, newId, beq_self_eq_true, ↓reduceIte, hB₁_id]
+      exact List.mem_append_right _ (List.mem_map.mpr ⟨x, List.mem_append_left _ hx, rfl⟩), rfl⟩
+  cases k with
+  | edge p c i => exact absurd rfl (hk p c i)
+  | loan ℓ =>
+    simp only [keepMergedNonEdge, List.any_eq_true] at hkeep
+    obtain ⟨e, he, hbe⟩ := hkeep
+    cases e with
+    | borrowMut ℓ' v =>
+      have hℓ : ℓ' = ℓ := beq_iff_eq.mp hbe; subst hℓ
+      have hsrc_loan : ∃ τ_s, (.loan ℓ', τ_s) ∈ absOutKeys A₁ ∨ (.loan ℓ', τ_s) ∈ absOutKeys A₂ := by
+        rcases hor with h1 | h2
+        · simp only [List.mem_append, List.map_append, List.mem_map] at h1
+          rcases h1 with (⟨p, hp, hpk⟩ | ⟨p, hp, hpk⟩) | hret
+          · exact ⟨p.2, Or.inl (hpk ▸ (by rcases p with ⟨pk, pv⟩; exact hp))⟩
+          · simp only [EdgeResCtx.outWiresOf, List.mem_append, List.mem_map] at hp
+            rcases hp with ⟨⟨_, _, _⟩, _, rfl⟩ | ⟨⟨_, _, _⟩, _, rfl⟩ <;> cases hpk
+          · exact absurd hret (hret_absKey_not_mem A₁ hA₁_mem _ (Or.inl ⟨ℓ', rfl⟩))
+        · simp only [List.mem_append, List.map_append, List.mem_map] at h2
+          rcases h2 with (⟨p, hp, hpk⟩ | ⟨p, hp, hpk⟩) | hret
+          · exact ⟨p.2, Or.inr (hpk ▸ (by rcases p with ⟨pk, pv⟩; exact hp))⟩
+          · simp only [EdgeResCtx.outWiresOf, List.mem_append, List.mem_map] at hp
+            rcases hp with ⟨⟨_, _, _⟩, _, rfl⟩ | ⟨⟨_, _, _⟩, _, rfl⟩ <;> cases hpk
+          · exact absurd hret (hret_absKey_not_mem A₂ hA₂_mem _ (Or.inl ⟨ℓ', rfl⟩))
+      obtain ⟨τ_s, hτ_s⟩ := hsrc_loan
+      have hmem_m : (.loan ℓ', τ_s) ∈ absOutKeys A_merged := by
+        have hex : ∃ v_s, (.borrowMut ℓ' v_s ∈ A₁.entries ∨ .borrowMut ℓ' v_s ∈ A₂.entries) ∧
+            v_s.absBorrowMutPointeeTy? = some τ_s := by
+          rcases hτ_s with hm | hm <;> obtain ⟨e_s, he_s, hpe_s⟩ := List.mem_flatMap.mp hm <;> cases e_s with
+            | borrowMut ℓ_s v_s =>
+              simp only [absOutKeysOfEntry, List.mem_map, Option.mem_toList] at hpe_s
+              rcases hpe_s with ⟨τ', hτ', hk'⟩
+              injection hk' with hkey hτ_eq; injection hkey with hℓ_eq; subst hℓ_eq; subst hτ_eq
+              exact ⟨v_s, by first | exact Or.inl he_s | exact Or.inr he_s, hτ'⟩
+            | projBorrows _ _ _ =>
+              simp only [absOutKeysOfEntry, List.mem_filterMap, Option.map_eq_some_iff] at hpe_s
+              rcases hpe_s with ⟨_, _, _, _, h⟩; cases h
+            | symProj _ _ _ isLoan =>
+              cases isLoan
+              · simp only [absOutKeysOfEntry, List.mem_filterMap, Option.map_eq_some_iff] at hpe_s
+                rcases hpe_s with ⟨_, _, _, _, h⟩; cases h
+              · simp [absOutKeysOfEntry] at hpe_s
+            | _ => simp [absOutKeysOfEntry] at hpe_s
+        obtain ⟨v_s, hvs, hτ_vs⟩ := hex
+        rcases hvs with h1 | h2
+        · exact List.mem_flatMap.mpr ⟨.borrowMut ℓ' v_s,
+            dagCompose_B1_borrowMut_mem_merged hmerge (hB₁_ent ▸ h1), by simp [absOutKeysOfEntry, hτ_vs]⟩
+        · rcases dagCompose_A2_borrowMut_mem_or_cancelled hmerge h2 with hm | ⟨hB1_lm, hA2_bm⟩
+          · exact List.mem_flatMap.mpr ⟨.borrowMut ℓ' v_s, hm, by simp [absOutKeysOfEntry, hτ_vs]⟩
+          · have hA1_lm : A₁.containsLoanMut ℓ' = true := by
+              dsimp only [RegionAbs.containsLoanMut] at hB1_lm ⊢; rw [← hB₁_ent]; exact hB1_lm
+            have hno_lm : A_merged.containsLoanMut ℓ' = false := hnoUncancMut ℓ' hA1_lm hA2_bm
+            have hno_l : A_merged.containsLoan ℓ' = false := hnoDupMut ℓ' hA1_lm hno_lm
+            have hc_l : A_merged.containsLoan ℓ' = true :=
+              List.any_eq_true.mpr ⟨.borrowMut ℓ' v, he, by simp [AbsProjEntry.containsLoan]⟩
+            rw [hno_l] at hc_l; cases hc_l
+      refine List.mem_append_left _ ?_
+      rw [List.map_append]
+      exact List.mem_append_left _ (List.mem_map.mpr ⟨(BackSlotKey.loan ℓ', τ_s), hmem_m, rfl⟩)
+    | _ => simp at hbe
+  | proj σ r =>
+    have hsrc : ∃ (A_src : RegionAbs), A_src ∈ Ω.abs ∧ A_src ∈ [A₁, A₂] ∧ ∃ (τ_s : SymTy),
+        (.proj σ r, τ_s) ∈ absOutKeys A_src := by
+      rcases hor with h1 | h2
+      · obtain ⟨τ_s, hτ⟩ := hsrc_abs A₁ σ r hA₁_mem h1
+        exact ⟨A₁, hA₁_mem, List.mem_cons_self, τ_s, hτ⟩
+      · obtain ⟨τ_s, hτ⟩ := hsrc_abs A₂ σ r hA₂_mem h2
+        exact ⟨A₂, hA₂_mem, .tail _ List.mem_cons_self, τ_s, hτ⟩
+    obtain ⟨A_src, hA_src, hA_src_12, τ_s, hτ_src⟩ := hsrc
+    have hcoh_src : ∃ τ_src, SymStateProjTyAt Ω σ r τ_src ∧ τ_src.giveBackSlotTy? [r] = some τ_s ∧
+        (∃ A ∈ [A₁, A₂], ∃ e ∈ A.entries,
+          ∃ R, (e = .projBorrows σ τ_src R ∨ e = .symProj σ τ_src R false) ∧ r ∈ R) := by
+      obtain ⟨e_s, he_s, hpe_s⟩ := List.mem_flatMap.mp hτ_src
+      cases e_s with
+      | borrowMut _ v =>
+        simp only [absOutKeysOfEntry, List.mem_map, Option.mem_toList] at hpe_s
+        rcases hpe_s with ⟨_, _, h⟩; cases h
+      | projBorrows σ' τ_src rs =>
+        simp only [absOutKeysOfEntry, List.mem_filterMap, Option.map_eq_some_iff] at hpe_s
+        rcases hpe_s with ⟨r', hr', ⟨τ', hτ', hk'⟩⟩
+        injection hk' with h1 h2; injection h1 with hσ hr; subst h2
+        exact ⟨τ_src, Or.inl ⟨A_src, hA_src, .projBorrows σ' τ_src rs, he_s, hσ, hr ▸ hr', rfl⟩,
+          hr ▸ hτ', ⟨A_src, hA_src_12, .projBorrows σ' τ_src rs, he_s, rs, Or.inl (by rw [hσ]), hr ▸ hr'⟩⟩
+      | symProj σ' τ_src rs isLoan =>
+        cases isLoan
+        · simp only [absOutKeysOfEntry, List.mem_filterMap, Option.map_eq_some_iff] at hpe_s
+          rcases hpe_s with ⟨r', hr', ⟨τ', hτ', hk'⟩⟩
+          injection hk' with h1 h2; injection h1 with hσ hr; subst h2
+          exact ⟨τ_src, Or.inl ⟨A_src, hA_src, .symProj σ' τ_src rs false, he_s, hσ, hr ▸ hr', rfl⟩,
+            hr ▸ hτ', ⟨A_src, hA_src_12, .symProj σ' τ_src rs false, he_s, rs, Or.inr (by rw [hσ]), hr ▸ hr'⟩⟩
+        · simp [absOutKeysOfEntry] at hpe_s
+      | _ => simp [absOutKeysOfEntry] at hpe_s
+    obtain ⟨τ_src, hty_src, hgb_src, hsrc_bor⟩ := hcoh_src
+    simp only [keepMergedNonEdge, List.any_eq_true] at hkeep
+    obtain ⟨e_m, he_m, hbm⟩ := hkeep
+    have hsub_em : e_m ∈ A₁.entries ∨ e_m ∈ A₂.entries := by
+      rcases dagCompose_mergeAbs_entries_sub hmerge _ he_m with h | h
+      · exact Or.inl (hB₁_ent ▸ h)
+      · exact Or.inr h
+    have hmk_proj : ∀ (τ_m : SymTy) (R_m : List RegionVar),
+        SymStateProjTyAt Ω σ r τ_m →
+        (∃ A ∈ [A₁, A₂], ∃ e ∈ A.entries,
+          ∃ R, (e = .projBorrows σ τ_m R ∨ e = .symProj σ τ_m R false) ∧ r ∈ R) →
+        (∀ hgb : τ_m.giveBackSlotTy? [r] = some τ_s,
+          (.proj σ r, τ_s) ∈ absOutKeysOfEntry e_m) →
+        (.proj σ r) ∈ (absOutKeys A_merged ++ ectx'.outWiresOf newId).map Prod.fst ++ ectx'.retiredWires newId :=
+      fun τ_m _ hty_m hm_bor hmem_m => by
+        have heq_ty : τ_m.eqUpToRegions τ_src = true := hbor_proj_eq σ r τ_m τ_src hm_bor hsrc_bor
+        have hgb_m : τ_m.giveBackSlotTy? [r] = some τ_s := (hcoh σ r τ_m τ_src hty_m hty_src heq_ty).trans hgb_src
+        refine List.mem_append_left _ ?_
+        rw [List.map_append]
+        exact List.mem_append_left _ (List.mem_map.mpr ⟨(BackSlotKey.proj σ r, τ_s),
+          List.mem_flatMap.mpr ⟨e_m, he_m, hmem_m hgb_m⟩, rfl⟩)
+    cases e_m with
+    | projBorrows σ' τ_m R_m =>
+      simp only [Bool.and_eq_true, beq_iff_eq, List.contains_iff_mem] at hbm
+      rcases hbm with ⟨rfl, hr_m⟩
+      have hty_m : SymStateProjTyAt Ω σ' r τ_m := hsub_em.elim
+        (fun h => Or.inl ⟨A₁, hA₁_mem, _, h, rfl, hr_m, rfl⟩)
+        (fun h => Or.inl ⟨A₂, hA₂_mem, _, h, rfl, hr_m, rfl⟩)
+      have hm_bor : ∃ A ∈ [A₁, A₂], ∃ e ∈ A.entries,
+          ∃ R, (e = .projBorrows σ' τ_m R ∨ e = .symProj σ' τ_m R false) ∧ r ∈ R :=
+        hsub_em.elim
+          (fun h => ⟨A₁, List.mem_cons_self, _, h, R_m, Or.inl rfl, hr_m⟩)
+          (fun h => ⟨A₂, .tail _ List.mem_cons_self, _, h, R_m, Or.inl rfl, hr_m⟩)
+      exact hmk_proj τ_m R_m hty_m hm_bor fun hgb => by
+        simp only [absOutKeysOfEntry, List.mem_filterMap, Option.map_eq_some_iff]
+        exact ⟨r, hr_m, τ_s, hgb, rfl⟩
+    | symProj σ' τ_m R_m isLoan =>
+      cases isLoan
+      · simp only [Bool.and_eq_true, beq_iff_eq, List.contains_iff_mem] at hbm
+        rcases hbm with ⟨rfl, hr_m⟩
+        have hty_m : SymStateProjTyAt Ω σ' r τ_m := hsub_em.elim
+          (fun h => Or.inl ⟨A₁, hA₁_mem, _, h, rfl, hr_m, rfl⟩)
+          (fun h => Or.inl ⟨A₂, hA₂_mem, _, h, rfl, hr_m, rfl⟩)
+        have hm_bor : ∃ A ∈ [A₁, A₂], ∃ e ∈ A.entries,
+            ∃ R, (e = .projBorrows σ' τ_m R ∨ e = .symProj σ' τ_m R false) ∧ r ∈ R :=
+          hsub_em.elim
+            (fun h => ⟨A₁, List.mem_cons_self, _, h, R_m, Or.inr rfl, hr_m⟩)
+            (fun h => ⟨A₂, .tail _ List.mem_cons_self, _, h, R_m, Or.inr rfl, hr_m⟩)
+        exact hmk_proj τ_m R_m hty_m hm_bor fun hgb => by
+          simp only [absOutKeysOfEntry, List.mem_filterMap, Option.map_eq_some_iff]
+          exact ⟨r, hr_m, τ_s, hgb, rfl⟩
+      · simp at hbm
+    | _ => simp at hbm
+  | loanInner o r =>
+    rcases hor with h1 | h2
+    · simp only [List.mem_append, List.map_append, List.mem_map] at h1
+      rcases h1 with (⟨p, hp, hpk⟩ | ⟨p, hp, hpk⟩) | hret
+      · rcases dagCompose_absOut_isLoanOrProj hp with ⟨_, h⟩ | ⟨_, _, h⟩ <;>
+          rw [h] at hpk <;> cases hpk
+      · simp only [EdgeResCtx.outWiresOf, List.mem_append, List.mem_map] at hp
+        rcases hp with ⟨x, hx, rfl⟩ | ⟨x, _, rfl⟩
+        · dsimp only [BackSlotKey.loanInner.injEq] at hpk; rcases hpk with ⟨rfl, rfl⟩
+          exact List.mem_append_left _ (by rw [List.map_append]; exact List.mem_append_right _ (hmem_out_new x hx))
+        · cases hpk
+      · refine List.mem_append_right _ ?_
+        simp only [ectx', dagCompose_ectx, beq_self_eq_true, ↓reduceIte, hB₁_id]
+        exact List.mem_append_left _ (List.mem_append_left _ (List.mem_append_left _ hret))
+    · simp only [List.mem_append, List.map_append, List.mem_map] at h2
+      rcases h2 with (⟨p, hp, hpk⟩ | ⟨p, hp, hpk⟩) | hret
+      · rcases dagCompose_absOut_isLoanOrProj hp with ⟨_, h⟩ | ⟨_, _, h⟩ <;>
+          rw [h] at hpk <;> cases hpk
+      · simp only [EdgeResCtx.outWiresOf, List.mem_append, List.mem_map] at hp
+        rcases hp with ⟨x, hx, rfl⟩ | ⟨x, _, rfl⟩
+        · dsimp only [BackSlotKey.loanInner.injEq] at hpk; rcases hpk with ⟨rfl, rfl⟩
+          by_cases hc : (ectx.innerIn B₁.id).contains x
+          · refine List.mem_append_right _ ?_
+            simp only [ectx', dagCompose_ectx, beq_self_eq_true, ↓reduceIte, List.mem_append, List.mem_map, List.mem_filter]
+            exact Or.inl (Or.inr ⟨x, ⟨hx, hc⟩, rfl⟩)
+          · refine List.mem_append_left _ ?_
+            rw [List.map_append]
+            refine List.mem_append_right _ (List.mem_map.mpr ⟨(BackSlotKey.loanInner x.1 x.2.1, x.2.2), ?_, rfl⟩)
+            simp only [ectx', dagCompose_ectx, EdgeResCtx.outWiresOf, beq_self_eq_true, ↓reduceIte]
+            exact List.mem_append_left _ (List.mem_map.mpr ⟨x, List.mem_append_right _
+              (List.mem_filter.mpr ⟨hx, by simpa using fun h => hc (List.contains_iff_mem.mpr h)⟩), rfl⟩)
+        · cases hpk
+      · refine List.mem_append_right _ ?_
+        simp only [ectx', dagCompose_ectx, beq_self_eq_true, ↓reduceIte]
+        exact List.mem_append_left _ (List.mem_append_left _ (List.mem_append_right _ hret))
+  | outerToPipe o r =>
+    rcases hor with h1 | h2
+    · simp only [List.mem_append, List.map_append, List.mem_map] at h1
+      rcases h1 with (⟨p, hp, hpk⟩ | ⟨p, hp, hpk⟩) | hret
+      · rcases dagCompose_absOut_isLoanOrProj hp with ⟨_, h⟩ | ⟨_, _, h⟩ <;>
+          rw [h] at hpk <;> cases hpk
+      · simp only [EdgeResCtx.outWiresOf, List.mem_append, List.mem_map] at hp
+        rcases hp with ⟨x, _, rfl⟩ | ⟨x, hx, rfl⟩
+        · cases hpk
+        · dsimp only [BackSlotKey.outerToPipe.injEq] at hpk; rcases hpk with ⟨rfl, rfl⟩
+          exact List.mem_append_left _ (by rw [List.map_append]; exact List.mem_append_right _ (hmem_pipe_new x hx))
+      · refine List.mem_append_right _ ?_
+        simp only [ectx', dagCompose_ectx, beq_self_eq_true, ↓reduceIte, hB₁_id]
+        exact List.mem_append_left _ (List.mem_append_left _ (List.mem_append_left _ hret))
+    · simp only [List.mem_append, List.map_append, List.mem_map] at h2
+      rcases h2 with (⟨p, hp, hpk⟩ | ⟨p, hp, hpk⟩) | hret
+      · rcases dagCompose_absOut_isLoanOrProj hp with ⟨_, h⟩ | ⟨_, _, h⟩ <;>
+          rw [h] at hpk <;> cases hpk
+      · simp only [EdgeResCtx.outWiresOf, List.mem_append, List.mem_map] at hp
+        rcases hp with ⟨x, _, rfl⟩ | ⟨x, hx, rfl⟩
+        · cases hpk
+        · dsimp only [BackSlotKey.outerToPipe.injEq] at hpk; rcases hpk with ⟨rfl, rfl⟩
+          by_cases hc : (ectx.outerPipeIn B₁.id).contains x
+          · refine List.mem_append_right _ ?_
+            simp only [ectx', dagCompose_ectx, beq_self_eq_true, ↓reduceIte, List.mem_append, List.mem_map, List.mem_filter]
+            exact Or.inr ⟨x, ⟨hx, hc⟩, rfl⟩
+          · refine List.mem_append_left _ ?_
+            rw [List.map_append]
+            refine List.mem_append_right _ (List.mem_map.mpr ⟨(BackSlotKey.outerToPipe x.1 x.2.1, x.2.2), ?_, rfl⟩)
+            simp only [ectx', dagCompose_ectx, EdgeResCtx.outWiresOf, beq_self_eq_true, ↓reduceIte]
+            exact List.mem_append_right _ (List.mem_map.mpr ⟨x, List.mem_append_right _
+              (List.mem_filter.mpr ⟨hx, by simpa using fun h => hc (List.contains_iff_mem.mpr h)⟩), rfl⟩)
+      · refine List.mem_append_right _ ?_
+        simp only [ectx', dagCompose_ectx, beq_self_eq_true, ↓reduceIte]
+        exact List.mem_append_left _ (List.mem_append_left _ (List.mem_append_right _ hret))
+
+omit [LLBCBaseGS GF] in
+private theorem dagCompose_consumers_merged {krate : Crate} {fd : FunDecl}
+    {ctx : PolyTyCtx Eff krate fd} {ectx : EdgeResCtx ctx GF}
+    {Ω : SymState} {A₁ A₂ B₁ A_merged : RegionAbs}
+    {m_out₁ m_out₂ : SlotValMap ctx}
+    (hwf_c : EdgeResCtxWF Ω ectx)
+    (hA₁_mem : A₁ ∈ Ω.abs) (hA₂_mem : A₂ ∈ Ω.abs) (hne : A₁.id ≠ A₂.id)
+    (hfresh : ((Ω.removeAbs A₁.id).removeAbs A₂.id).AbsIdFresh A_merged.id)
+    (hB₁_id : B₁.id = A₁.id)
+    (hno_self : ∀ B ∈ Ω.abs, B.id ∉ B.parents) :
+    let ectx' := dagCompose_ectx ectx B₁ A₂ A_merged.id
+    let m_out := SlotValMap.mergeEdgeOut A₁.id A₂.id A_merged.id m_out₁ m_out₂ (keepMergedNonEdge A_merged)
+    ([∗list] cid ∈ (ectx.consumers A₁.id).filter (· != A₂.id), ectx.edgeRes A₁.id cid m_out₁) ∗
+      ([∗list] cid ∈ (ectx.consumers A₂.id).filter (· != A₁.id), ectx.edgeRes A₂.id cid m_out₂) ⊢@{IProp GF}
+      ([∗list] cid ∈ ectx'.consumers A_merged.id, ectx'.edgeRes A_merged.id cid m_out) := by
+  intro ectx' m_out
+  let newId := A_merged.id
+  let cs := ectx'.consumers newId
+  have hcs_nd : cs.Nodup := by
+    dsimp only [cs, ectx', dagCompose_ectx, newId]
+    simp only [beq_self_eq_true, ↓reduceIte]
+    exact cntNoDup_eraseDups _ _ (Nat.le_refl _)
+  have hnd_c1 : ((ectx.consumers A₁.id).filter (· != A₂.id)).Nodup := (hwf_c.2.2.1 A₁ hA₁_mem).1.filter _
+  have hnd_c2 : ((ectx.consumers A₂.id).filter (· != A₁.id)).Nodup := (hwf_c.2.2.1 A₂ hA₂_mem).1.filter _
+  have hcs_mem_c1 : ∀ cid ∈ (ectx.consumers A₁.id).filter (· != A₂.id), cid ∈ cs := fun cid hc => by
+    simp only [List.mem_filter, bne_iff_ne] at hc
+    obtain ⟨C, hC, hCid, hcpar⟩ := ((hwf_c.2.2.1 A₁ hA₁_mem).2 cid).mp hc.1
+    have hc1 : cid ≠ A₁.id := fun h => by
+      have hCA := hwf_c.abs_unique hC hA₁_mem (hCid.trans h)
+      exact hno_self A₁ hA₁_mem (by rw [← hCA]; exact hCid ▸ h ▸ hcpar)
+    have hc_rem : C ∈ ((Ω.removeAbs A₁.id).removeAbs A₂.id).abs :=
+      List.mem_filter.mpr ⟨List.mem_filter.mpr ⟨hC, bne_iff_ne.mpr (hCid ▸ hc1)⟩, bne_iff_ne.mpr (hCid ▸ hc.2)⟩
+    have hcn : cid ≠ newId := fun h => hfresh ⟨C, hc_rem, hCid.trans h⟩
+    dsimp only [cs, ectx', dagCompose_ectx, newId]
+    simp only [beq_self_eq_true, ↓reduceIte, List.mem_eraseDups, List.mem_filter, List.mem_append,
+      Bool.and_eq_true, bne_iff_ne, hB₁_id]
+    exact ⟨Or.inl hc.1, ⟨hc1, hc.2⟩, hcn⟩
+  have hcs_mem_c2 : ∀ cid ∈ (ectx.consumers A₂.id).filter (· != A₁.id), cid ∈ cs := fun cid hc => by
+    simp only [List.mem_filter, bne_iff_ne] at hc
+    obtain ⟨C, hC, hCid, hcpar⟩ := ((hwf_c.2.2.1 A₂ hA₂_mem).2 cid).mp hc.1
+    have hc2 : cid ≠ A₂.id := fun h => by
+      have hCA := hwf_c.abs_unique hC hA₂_mem (hCid.trans h)
+      exact hno_self A₂ hA₂_mem (by rw [← hCA]; exact hCid ▸ h ▸ hcpar)
+    have hc_rem : C ∈ ((Ω.removeAbs A₁.id).removeAbs A₂.id).abs :=
+      List.mem_filter.mpr ⟨List.mem_filter.mpr ⟨hC, bne_iff_ne.mpr (hCid ▸ hc.2)⟩, bne_iff_ne.mpr (hCid ▸ hc2)⟩
+    have hcn : cid ≠ newId := fun h => hfresh ⟨C, hc_rem, hCid.trans h⟩
+    dsimp only [cs, ectx', dagCompose_ectx, newId]
+    simp only [beq_self_eq_true, ↓reduceIte, List.mem_eraseDups, List.mem_filter, List.mem_append,
+      Bool.and_eq_true, bne_iff_ne, hB₁_id]
+    exact ⟨Or.inr hc.1, ⟨hc.2, hc2⟩, hcn⟩
+  have hcs_sub : ∀ cid ∈ cs, cid ≠ A₁.id ∧ cid ≠ A₂.id ∧ cid ≠ newId ∧
+      (cid ∈ (ectx.consumers A₁.id).filter (· != A₂.id) ∨ cid ∈ (ectx.consumers A₂.id).filter (· != A₁.id)) := by
+    intro cid hc
+    dsimp only [cs, ectx', dagCompose_ectx, newId] at hc
+    simp only [beq_self_eq_true, ↓reduceIte, List.mem_eraseDups, List.mem_filter, List.mem_append,
+      Bool.and_eq_true, bne_iff_ne, hB₁_id] at hc
+    refine ⟨hc.2.1.1, hc.2.1.2, hc.2.2, ?_⟩
+    rcases hc.1 with h | h
+    · exact Or.inl (List.mem_filter.mpr ⟨h, bne_iff_ne.mpr hc.2.1.2⟩)
+    · exact Or.inr (List.mem_filter.mpr ⟨h, bne_iff_ne.mpr hc.2.1.1⟩)
+  have h1_trans := dagCompose_bigSepL_ite_merge (ectx.consumers A₁.id).contains
+    (fun cid => ectx.edgeRes A₁.id cid (m_out.remapChildEdgeIn A₁.id A₂.id newId cid))
+    hcs_nd hnd_c1 (fun x => ⟨fun hx => ⟨hcs_mem_c1 x hx, List.contains_iff_mem.mpr (List.mem_filter.mp hx).1⟩,
+      fun ⟨h1, h2⟩ => List.mem_filter.mpr ⟨List.contains_iff_mem.mp h2, bne_iff_ne.mpr (hcs_sub x h1).2.1⟩⟩)
+  have h2_trans := dagCompose_bigSepL_ite_merge (ectx.consumers A₂.id).contains
+    (fun cid => ectx.edgeRes A₂.id cid (m_out.remapChildEdgeIn A₁.id A₂.id newId cid))
+    hcs_nd hnd_c2 (fun x => ⟨fun hx => ⟨hcs_mem_c2 x hx, List.contains_iff_mem.mpr (List.mem_filter.mp hx).1⟩,
+      fun ⟨h1, h2⟩ => List.mem_filter.mpr ⟨List.contains_iff_mem.mp h2, bne_iff_ne.mpr (hcs_sub x h1).1⟩⟩)
+  iintro ⟨H1, H2⟩
+  have h1_c := (dagCompose_bigSepL_congr fun cid hc => by
+    have hne_all := hcs_sub cid (hcs_mem_c1 cid hc)
+    exact hwf_c.2.1 A₁.id cid m_out₁ (m_out.remapChildEdgeIn A₁.id A₂.id newId cid) fun k v hv => by
+      dsimp only [m_out]
+      rw [SlotValMap.remapChildEdgeIn_left,
+        SlotValMap.mergeEdgeOut_even _ _ _ _ _ _ _ hne_all.1 hne_all.2.1 hne_all.2.2.1 (keepMergedNonEdge A_merged)]
+      exact hv).trans h1_trans
+  have h2_c := (dagCompose_bigSepL_congr fun cid hc => by
+    have hne_all := hcs_sub cid (hcs_mem_c2 cid hc)
+    exact hwf_c.2.1 A₂.id cid m_out₂ (m_out.remapChildEdgeIn A₁.id A₂.id newId cid) fun k v hv => by
+      dsimp only [m_out]
+      rw [SlotValMap.remapChildEdgeIn_right _ _ _ _ _ _ hne,
+        SlotValMap.mergeEdgeOut_odd _ _ _ _ _ _ _ hne_all.1 hne_all.2.1 hne_all.2.2.1 (keepMergedNonEdge A_merged)]
+      exact hv).trans h2_trans
+  ihave H1t := h1_c $$ H1
+  ihave H2t := h2_c $$ H2
+  iapply (dagCompose_bigSepL_congr fun cid _ => by
+    dsimp only [ectx', dagCompose_ectx, newId]; simp only [beq_self_eq_true, ↓reduceIte, hB₁_id]; exact .rfl)
+  iapply (BigSepL.bigSepL_sep_eqv (PROP := IProp GF)).2
+  iframe H1t H2t
+
 private theorem dagCompose_backMerged_entry {krate : Crate} {fd : FunDecl}
     {env : HiTypeEnv T GF Eff pc} {ctx : PolyTyCtx Eff krate fd}
     {bridge : HiCarrierBridge env ctx} {MSpecs : LLBCThreadId → MagicSpecs GF Eff}
@@ -145,7 +502,13 @@ private theorem dagCompose_backMerged_entry {krate : Crate} {fd : FunDecl}
     (hdisj_in1_out2 : ∀ k ∈ (absInKeys A₁).map Prod.fst, k ∈ (absInKeys A_merged).map Prod.fst →
       k ∉ (absOutKeys A₂).map Prod.fst)
     (hdisj_out1_out2 : ∀ k ∈ (absOutKeys A₂).map Prod.fst, k ∈ (absOutKeys A_merged).map Prod.fst →
-      k ∉ (absOutKeys A₁).map Prod.fst) :
+      k ∉ (absOutKeys A₁).map Prod.fst)
+    (hbor_proj_eq : ∀ σ r τ₁ τ₂,
+      (∃ A ∈ [A₁, A₂], ∃ e ∈ A.entries,
+        ∃ R, (e = .projBorrows σ τ₁ R ∨ e = .symProj σ τ₁ R false) ∧ r ∈ R) →
+      (∃ A ∈ [A₁, A₂], ∃ e ∈ A.entries,
+        ∃ R, (e = .projBorrows σ τ₂ R ∨ e = .symProj σ τ₂ R false) ∧ r ∈ R) →
+      τ₁.eqUpToRegions τ₂ = true) :
     let ectx' := dagCompose_ectx ectx B₁ A₂ A_merged.id
     let edges' := dagCompose_edges A₁.id A₂.id A_merged.id edges
     OwnAbsDagEntry env ctx bridge MSpecs L Γ Γ_symB S γt slotRes U ectx env_exec edges A₁ fs₁ ∗
@@ -220,9 +583,12 @@ private theorem dagCompose_backMerged_entry {krate : Crate} {fd : FunDecl}
       (fun r hr => List.contains_iff_mem.mp (by rw [← dagCompose_projMaskMatch_R_eq hmatch r]; exact List.contains_iff_mem.mpr hr))
       (fun r hr => by
         have hr2 := List.contains_iff_mem.mp (by rw [← dagCompose_projMaskMatch_R_eq hmatch r]; exact List.contains_iff_mem.mpr hr)
+        have heq_ty : τ₁.eqUpToRegions τ₂ = true := by
+          simp only [projMaskMatch, Bool.and_eq_true] at hmatch; exact hmatch.1.1.1
         exact (hcoh σ r τ₁ τ₂
           (Or.inl ⟨A₁, hA₁_mem, .projLoans σ τ₁ R₁, h1', rfl, hr, rfl⟩)
-          (Or.inl ⟨A₂, hA₂_mem, .projBorrows σ τ₂ R₂, h2, rfl, hr2, rfl⟩)).symm)
+          (Or.inl ⟨A₂, hA₂_mem, .projBorrows σ τ₂ R₂, h2, rfl, hr2, rfl⟩)
+          heq_ty).symm)
   obtain ⟨surv₁, surv₂, hm_eq, h1in, h1out, h2in, h2out, h_in2, h_step, h_out1⟩ :=
     dagCompose_mergeAbs_entries env ctx bridge L γt slotRes U hmerge hnoUncancMut_B hmut_B hproj_B
   have hlen_m' : surv₁.length + surv₂.length = fs_m.length := by
@@ -674,219 +1040,8 @@ private theorem dagCompose_backMerged_entry {krate : Crate} {fd : FunDecl}
   imodintro; iexists m_out
   isplitr
   · ipureintro
-    refine OutputKeyDom_mergeEdgeOut (keepMergedNonEdge A_merged) rfl hdom₁ hdom₂ fun k hk hkeep hor => ?_
-    have hsrc_abs : ∀ (A : RegionAbs) (σ : SymId) (r : RegionVar),
-        A ∈ Ω.abs →
-        (.proj σ r) ∈ (absOutKeys A ++ ectx.outWiresOf A.id).map Prod.fst ++ ectx.retiredWires A.id →
-        ∃ τ_s, (.proj σ r, τ_s) ∈ absOutKeys A := fun A σ r hA hmem => by
-      simp only [List.mem_append, List.map_append, List.mem_map] at hmem
-      rcases hmem with (⟨p, hp, hpk⟩ | ⟨p, hp, hpk⟩) | hret
-      · exact ⟨p.2, hpk ▸ (by rcases p with ⟨pk, pv⟩; exact hp)⟩
-      · simp only [EdgeResCtx.outWiresOf, List.mem_append, List.mem_map] at hp
-        rcases hp with ⟨⟨_, _, _⟩, _, rfl⟩ | ⟨⟨_, _, _⟩, _, rfl⟩ <;> cases hpk
-      · exact absurd hret (hret_absKey_not_mem A hA _ (Or.inr ⟨σ, r, rfl⟩))
-    have hmem_out_new : ∀ x ∈ ectx.innerOut A₁.id, (BackSlotKey.loanInner x.1 x.2.1) ∈ (ectx'.outWiresOf newId).map Prod.fst :=
-      fun x hx => List.mem_map.mpr ⟨(.loanInner x.1 x.2.1, x.2.2), by
-        simp only [ectx', dagCompose_ectx, EdgeResCtx.outWiresOf, newId, beq_self_eq_true, ↓reduceIte, hB₁_id]
-        exact List.mem_append_left _ (List.mem_map.mpr ⟨x, List.mem_append_left _ hx, rfl⟩), rfl⟩
-    have hmem_pipe_new : ∀ x ∈ ectx.outerPipeOut A₁.id, (BackSlotKey.outerToPipe x.1 x.2.1) ∈ (ectx'.outWiresOf newId).map Prod.fst :=
-      fun x hx => List.mem_map.mpr ⟨(.outerToPipe x.1 x.2.1, x.2.2), by
-        simp only [ectx', dagCompose_ectx, EdgeResCtx.outWiresOf, newId, beq_self_eq_true, ↓reduceIte, hB₁_id]
-        exact List.mem_append_right _ (List.mem_map.mpr ⟨x, List.mem_append_left _ hx, rfl⟩), rfl⟩
-    cases k with
-    | edge p c i => exact absurd rfl (hk p c i)
-    | loan ℓ =>
-      simp only [keepMergedNonEdge, List.any_eq_true] at hkeep
-      obtain ⟨e, he, hbe⟩ := hkeep
-      cases e with
-      | borrowMut ℓ' v =>
-        have hℓ : ℓ' = ℓ := beq_iff_eq.mp hbe; subst hℓ
-        have hsrc_loan : ∃ τ_s, (.loan ℓ', τ_s) ∈ absOutKeys A₁ ∨ (.loan ℓ', τ_s) ∈ absOutKeys A₂ := by
-          rcases hor with h1 | h2
-          · simp only [List.mem_append, List.map_append, List.mem_map] at h1
-            rcases h1 with (⟨p, hp, hpk⟩ | ⟨p, hp, hpk⟩) | hret
-            · exact ⟨p.2, Or.inl (hpk ▸ (by rcases p with ⟨pk, pv⟩; exact hp))⟩
-            · simp only [EdgeResCtx.outWiresOf, List.mem_append, List.mem_map] at hp
-              rcases hp with ⟨⟨_, _, _⟩, _, rfl⟩ | ⟨⟨_, _, _⟩, _, rfl⟩ <;> cases hpk
-            · exact absurd hret (hret_absKey_not_mem A₁ hA₁_mem _ (Or.inl ⟨ℓ', rfl⟩))
-          · simp only [List.mem_append, List.map_append, List.mem_map] at h2
-            rcases h2 with (⟨p, hp, hpk⟩ | ⟨p, hp, hpk⟩) | hret
-            · exact ⟨p.2, Or.inr (hpk ▸ (by rcases p with ⟨pk, pv⟩; exact hp))⟩
-            · simp only [EdgeResCtx.outWiresOf, List.mem_append, List.mem_map] at hp
-              rcases hp with ⟨⟨_, _, _⟩, _, rfl⟩ | ⟨⟨_, _, _⟩, _, rfl⟩ <;> cases hpk
-            · exact absurd hret (hret_absKey_not_mem A₂ hA₂_mem _ (Or.inl ⟨ℓ', rfl⟩))
-        obtain ⟨τ_s, hτ_s⟩ := hsrc_loan
-        have hmem_m : (.loan ℓ', τ_s) ∈ absOutKeys A_merged := by
-          have hex : ∃ v_s, (.borrowMut ℓ' v_s ∈ A₁.entries ∨ .borrowMut ℓ' v_s ∈ A₂.entries) ∧
-              v_s.absBorrowMutPointeeTy? = some τ_s := by
-            rcases hτ_s with hm | hm <;> obtain ⟨e_s, he_s, hpe_s⟩ := List.mem_flatMap.mp hm <;> cases e_s with
-              | borrowMut ℓ_s v_s =>
-                simp only [absOutKeysOfEntry, List.mem_map, Option.mem_toList] at hpe_s
-                rcases hpe_s with ⟨τ', hτ', hk'⟩
-                injection hk' with hkey hτ_eq; injection hkey with hℓ_eq; subst hℓ_eq; subst hτ_eq
-                exact ⟨v_s, by first | exact Or.inl he_s | exact Or.inr he_s, hτ'⟩
-              | projBorrows _ _ _ =>
-                simp only [absOutKeysOfEntry, List.mem_filterMap, Option.map_eq_some_iff] at hpe_s
-                rcases hpe_s with ⟨_, _, _, _, h⟩; cases h
-              | symProj _ _ _ isLoan =>
-                cases isLoan
-                · simp only [absOutKeysOfEntry, List.mem_filterMap, Option.map_eq_some_iff] at hpe_s
-                  rcases hpe_s with ⟨_, _, _, _, h⟩; cases h
-                · simp [absOutKeysOfEntry] at hpe_s
-              | _ => simp [absOutKeysOfEntry] at hpe_s
-          obtain ⟨v_s, hvs, hτ_vs⟩ := hex
-          rcases hvs with h1 | h2
-          · exact List.mem_flatMap.mpr ⟨.borrowMut ℓ' v_s,
-              dagCompose_B1_borrowMut_mem_merged hmerge (hB₁_ent ▸ h1), by simp [absOutKeysOfEntry, hτ_vs]⟩
-          · rcases dagCompose_A2_borrowMut_mem_or_cancelled hmerge h2 with hm | ⟨hB1_lm, hA2_bm⟩
-            · exact List.mem_flatMap.mpr ⟨.borrowMut ℓ' v_s, hm, by simp [absOutKeysOfEntry, hτ_vs]⟩
-            · have hA1_lm : A₁.containsLoanMut ℓ' = true := by
-                dsimp only [RegionAbs.containsLoanMut] at hB1_lm ⊢; rw [← hB₁_ent]; exact hB1_lm
-              have hno_lm : A_merged.containsLoanMut ℓ' = false := hnoUncancMut ℓ' hA1_lm hA2_bm
-              have hno_l : A_merged.containsLoan ℓ' = false := hnoDupMut ℓ' hA1_lm hno_lm
-              have hc_l : A_merged.containsLoan ℓ' = true :=
-                List.any_eq_true.mpr ⟨.borrowMut ℓ' v, he, by simp [AbsProjEntry.containsLoan]⟩
-              rw [hno_l] at hc_l; cases hc_l
-        refine List.mem_append_left _ ?_
-        rw [List.map_append]
-        exact List.mem_append_left _ (List.mem_map.mpr ⟨(BackSlotKey.loan ℓ', τ_s), hmem_m, rfl⟩)
-      | _ => simp at hbe
-    | proj σ r =>
-      have hsrc : ∃ (A_src : RegionAbs) (hA_src : A_src ∈ Ω.abs) (τ_s : SymTy),
-          (.proj σ r, τ_s) ∈ absOutKeys A_src := by
-        rcases hor with h1 | h2
-        · obtain ⟨τ_s, hτ⟩ := hsrc_abs A₁ σ r hA₁_mem h1; exact ⟨A₁, hA₁_mem, τ_s, hτ⟩
-        · obtain ⟨τ_s, hτ⟩ := hsrc_abs A₂ σ r hA₂_mem h2; exact ⟨A₂, hA₂_mem, τ_s, hτ⟩
-      obtain ⟨A_src, hA_src, τ_s, hτ_src⟩ := hsrc
-      have hcoh_src : ∃ τ_src, SymStateProjTyAt Ω σ r τ_src ∧ τ_src.giveBackSlotTy? [r] = some τ_s := by
-        obtain ⟨e_s, he_s, hpe_s⟩ := List.mem_flatMap.mp hτ_src
-        cases e_s with
-        | borrowMut _ v =>
-          simp only [absOutKeysOfEntry, List.mem_map, Option.mem_toList] at hpe_s
-          rcases hpe_s with ⟨_, _, h⟩; cases h
-        | projBorrows σ' τ_src rs =>
-          simp only [absOutKeysOfEntry, List.mem_filterMap, Option.map_eq_some_iff] at hpe_s
-          rcases hpe_s with ⟨r', hr', ⟨τ', hτ', hk'⟩⟩
-          injection hk' with h1 h2; injection h1 with hσ hr; subst h2
-          exact ⟨τ_src, Or.inl ⟨A_src, hA_src, .projBorrows σ' τ_src rs, he_s, hσ, hr ▸ hr', rfl⟩, hr ▸ hτ'⟩
-        | symProj σ' τ_src rs isLoan =>
-          cases isLoan
-          · simp only [absOutKeysOfEntry, List.mem_filterMap, Option.map_eq_some_iff] at hpe_s
-            rcases hpe_s with ⟨r', hr', ⟨τ', hτ', hk'⟩⟩
-            injection hk' with h1 h2; injection h1 with hσ hr; subst h2
-            exact ⟨τ_src, Or.inl ⟨A_src, hA_src, .symProj σ' τ_src rs false, he_s, hσ, hr ▸ hr', rfl⟩, hr ▸ hτ'⟩
-          · simp [absOutKeysOfEntry] at hpe_s
-        | _ => simp [absOutKeysOfEntry] at hpe_s
-      obtain ⟨τ_src, hty_src, hgb_src⟩ := hcoh_src
-      simp only [keepMergedNonEdge, List.any_eq_true] at hkeep
-      obtain ⟨e_m, he_m, hbm⟩ := hkeep
-      have hsub_em : e_m ∈ A₁.entries ∨ e_m ∈ A₂.entries := by
-        rcases dagCompose_mergeAbs_entries_sub hmerge _ he_m with h | h
-        · exact Or.inl (hB₁_ent ▸ h)
-        · exact Or.inr h
-      have hmk_proj : ∀ (τ_m : SymTy) (R_m : List RegionVar),
-          SymStateProjTyAt Ω σ r τ_m →
-          (∀ hgb : τ_m.giveBackSlotTy? [r] = some τ_s,
-            (.proj σ r, τ_s) ∈ absOutKeysOfEntry e_m) →
-          (.proj σ r) ∈ (absOutKeys A_merged ++ ectx'.outWiresOf newId).map Prod.fst ++ ectx'.retiredWires newId :=
-        fun τ_m _ hty_m hmem_m => by
-          have hgb_m : τ_m.giveBackSlotTy? [r] = some τ_s := (hcoh σ r τ_m τ_src hty_m hty_src).trans hgb_src
-          refine List.mem_append_left _ ?_
-          rw [List.map_append]
-          exact List.mem_append_left _ (List.mem_map.mpr ⟨(BackSlotKey.proj σ r, τ_s),
-            List.mem_flatMap.mpr ⟨e_m, he_m, hmem_m hgb_m⟩, rfl⟩)
-      cases e_m with
-      | projBorrows σ' τ_m R_m =>
-        simp only [Bool.and_eq_true, beq_iff_eq, List.contains_iff_mem] at hbm
-        rcases hbm with ⟨rfl, hr_m⟩
-        have hty_m : SymStateProjTyAt Ω σ' r τ_m := hsub_em.elim
-          (fun h => Or.inl ⟨A₁, hA₁_mem, _, h, rfl, hr_m, rfl⟩)
-          (fun h => Or.inl ⟨A₂, hA₂_mem, _, h, rfl, hr_m, rfl⟩)
-        exact hmk_proj τ_m R_m hty_m fun hgb => by
-          simp only [absOutKeysOfEntry, List.mem_filterMap, Option.map_eq_some_iff]
-          exact ⟨r, hr_m, τ_s, hgb, rfl⟩
-      | symProj σ' τ_m R_m isLoan =>
-        cases isLoan
-        · simp only [Bool.and_eq_true, beq_iff_eq, List.contains_iff_mem] at hbm
-          rcases hbm with ⟨rfl, hr_m⟩
-          have hty_m : SymStateProjTyAt Ω σ' r τ_m := hsub_em.elim
-            (fun h => Or.inl ⟨A₁, hA₁_mem, _, h, rfl, hr_m, rfl⟩)
-            (fun h => Or.inl ⟨A₂, hA₂_mem, _, h, rfl, hr_m, rfl⟩)
-          exact hmk_proj τ_m R_m hty_m fun hgb => by
-            simp only [absOutKeysOfEntry, List.mem_filterMap, Option.map_eq_some_iff]
-            exact ⟨r, hr_m, τ_s, hgb, rfl⟩
-        · simp at hbm
-      | _ => simp at hbm
-    | loanInner o r =>
-      rcases hor with h1 | h2
-      · simp only [List.mem_append, List.map_append, List.mem_map] at h1
-        rcases h1 with (⟨p, hp, hpk⟩ | ⟨p, hp, hpk⟩) | hret
-        · rcases dagCompose_absOut_isLoanOrProj hp with ⟨_, h⟩ | ⟨_, _, h⟩ <;>
-            rw [h] at hpk <;> cases hpk
-        · simp only [EdgeResCtx.outWiresOf, List.mem_append, List.mem_map] at hp
-          rcases hp with ⟨x, hx, rfl⟩ | ⟨x, _, rfl⟩
-          · dsimp only [BackSlotKey.loanInner.injEq] at hpk; rcases hpk with ⟨rfl, rfl⟩
-            exact List.mem_append_left _ (by rw [List.map_append]; exact List.mem_append_right _ (hmem_out_new x hx))
-          · cases hpk
-        · refine List.mem_append_right _ ?_
-          simp only [ectx', dagCompose_ectx, beq_self_eq_true, ↓reduceIte, hB₁_id]
-          exact List.mem_append_left _ (List.mem_append_left _ (List.mem_append_left _ hret))
-      · simp only [List.mem_append, List.map_append, List.mem_map] at h2
-        rcases h2 with (⟨p, hp, hpk⟩ | ⟨p, hp, hpk⟩) | hret
-        · rcases dagCompose_absOut_isLoanOrProj hp with ⟨_, h⟩ | ⟨_, _, h⟩ <;>
-            rw [h] at hpk <;> cases hpk
-        · simp only [EdgeResCtx.outWiresOf, List.mem_append, List.mem_map] at hp
-          rcases hp with ⟨x, hx, rfl⟩ | ⟨x, _, rfl⟩
-          · dsimp only [BackSlotKey.loanInner.injEq] at hpk; rcases hpk with ⟨rfl, rfl⟩
-            by_cases hc : (ectx.innerIn B₁.id).contains x
-            · refine List.mem_append_right _ ?_
-              simp only [ectx', dagCompose_ectx, beq_self_eq_true, ↓reduceIte, List.mem_append, List.mem_map, List.mem_filter]
-              exact Or.inl (Or.inr ⟨x, ⟨hx, hc⟩, rfl⟩)
-            · refine List.mem_append_left _ ?_
-              rw [List.map_append]
-              refine List.mem_append_right _ (List.mem_map.mpr ⟨(BackSlotKey.loanInner x.1 x.2.1, x.2.2), ?_, rfl⟩)
-              simp only [ectx', dagCompose_ectx, EdgeResCtx.outWiresOf, beq_self_eq_true, ↓reduceIte]
-              exact List.mem_append_left _ (List.mem_map.mpr ⟨x, List.mem_append_right _
-                (List.mem_filter.mpr ⟨hx, by simpa using fun h => hc (List.contains_iff_mem.mpr h)⟩), rfl⟩)
-          · cases hpk
-        · refine List.mem_append_right _ ?_
-          simp only [ectx', dagCompose_ectx, beq_self_eq_true, ↓reduceIte]
-          exact List.mem_append_left _ (List.mem_append_left _ (List.mem_append_right _ hret))
-    | outerToPipe o r =>
-      rcases hor with h1 | h2
-      · simp only [List.mem_append, List.map_append, List.mem_map] at h1
-        rcases h1 with (⟨p, hp, hpk⟩ | ⟨p, hp, hpk⟩) | hret
-        · rcases dagCompose_absOut_isLoanOrProj hp with ⟨_, h⟩ | ⟨_, _, h⟩ <;>
-            rw [h] at hpk <;> cases hpk
-        · simp only [EdgeResCtx.outWiresOf, List.mem_append, List.mem_map] at hp
-          rcases hp with ⟨x, _, rfl⟩ | ⟨x, hx, rfl⟩
-          · cases hpk
-          · dsimp only [BackSlotKey.outerToPipe.injEq] at hpk; rcases hpk with ⟨rfl, rfl⟩
-            exact List.mem_append_left _ (by rw [List.map_append]; exact List.mem_append_right _ (hmem_pipe_new x hx))
-        · refine List.mem_append_right _ ?_
-          simp only [ectx', dagCompose_ectx, beq_self_eq_true, ↓reduceIte, hB₁_id]
-          exact List.mem_append_left _ (List.mem_append_left _ (List.mem_append_left _ hret))
-      · simp only [List.mem_append, List.map_append, List.mem_map] at h2
-        rcases h2 with (⟨p, hp, hpk⟩ | ⟨p, hp, hpk⟩) | hret
-        · rcases dagCompose_absOut_isLoanOrProj hp with ⟨_, h⟩ | ⟨_, _, h⟩ <;>
-            rw [h] at hpk <;> cases hpk
-        · simp only [EdgeResCtx.outWiresOf, List.mem_append, List.mem_map] at hp
-          rcases hp with ⟨x, _, rfl⟩ | ⟨x, hx, rfl⟩
-          · cases hpk
-          · dsimp only [BackSlotKey.outerToPipe.injEq] at hpk; rcases hpk with ⟨rfl, rfl⟩
-            by_cases hc : (ectx.outerPipeIn B₁.id).contains x
-            · refine List.mem_append_right _ ?_
-              simp only [ectx', dagCompose_ectx, beq_self_eq_true, ↓reduceIte, List.mem_append, List.mem_map, List.mem_filter]
-              exact Or.inr ⟨x, ⟨hx, hc⟩, rfl⟩
-            · refine List.mem_append_left _ ?_
-              rw [List.map_append]
-              refine List.mem_append_right _ (List.mem_map.mpr ⟨(BackSlotKey.outerToPipe x.1 x.2.1, x.2.2), ?_, rfl⟩)
-              simp only [ectx', dagCompose_ectx, EdgeResCtx.outWiresOf, beq_self_eq_true, ↓reduceIte]
-              exact List.mem_append_right _ (List.mem_map.mpr ⟨x, List.mem_append_right _
-                (List.mem_filter.mpr ⟨hx, by simpa using fun h => hc (List.contains_iff_mem.mpr h)⟩), rfl⟩)
-        · refine List.mem_append_right _ ?_
-          simp only [ectx', dagCompose_ectx, beq_self_eq_true, ↓reduceIte]
-          exact List.mem_append_left _ (List.mem_append_left _ (List.mem_append_right _ hret))
+    exact dagCompose_outputKeyDom_merged hcoh hA₁_mem hA₂_mem hB₁_id hB₁_ent hmerge
+      hnoUncancMut hnoDupMut hbor_proj_eq hret_absKey_not_mem hdom₁ hdom₂
   iframe Hpool'' Hψ
   ihave Hout₁_bag := (InterpAbsOutEntries_equiv_wireSlotBag env ctx bridge L Γ Γ_symB S γt slotRes
     m_out₁ A₁.entries fs₁ hl₁).1 $$ Hout₁_raw
@@ -1024,83 +1179,9 @@ private theorem dagCompose_backMerged_entry {krate : Crate} {fd : FunDecl}
     refine (dagCompose_bigSepL_split_pred (· != A₂.id) _ _).trans ?_
     iintro ⟨H1, _⟩; iexact H1
   ihave Hcons₁' := hcons₁_surv $$ Hcons₁
-  have hcons_new : ([∗list] cid ∈ (ectx.consumers A₁.id).filter (· != A₂.id), ectx.edgeRes A₁.id cid m_out₁) ∗
-      ([∗list] cid ∈ (ectx.consumers A₂.id).filter (· != A₁.id), ectx.edgeRes A₂.id cid m_out₂) ⊢@{IProp GF}
-      ([∗list] cid ∈ ectx'.consumers newId, ectx'.edgeRes newId cid m_out) := by
-    let cs := ectx'.consumers newId
-    have hcs_nd : cs.Nodup := by
-      dsimp only [cs, ectx', dagCompose_ectx, newId]
-      simp only [beq_self_eq_true, ↓reduceIte]
-      exact cntNoDup_eraseDups _ _ (Nat.le_refl _)
-    have hnd_c1 : ((ectx.consumers A₁.id).filter (· != A₂.id)).Nodup := (hwf_c.2.2.1 A₁ hA₁_mem).1.filter _
-    have hnd_c2 : ((ectx.consumers A₂.id).filter (· != A₁.id)).Nodup := (hwf_c.2.2.1 A₂ hA₂_mem).1.filter _
-    have hcs_mem_c1 : ∀ cid ∈ (ectx.consumers A₁.id).filter (· != A₂.id), cid ∈ cs := fun cid hc => by
-      simp only [List.mem_filter, bne_iff_ne] at hc
-      obtain ⟨C, hC, hCid, hcpar⟩ := ((hwf_c.2.2.1 A₁ hA₁_mem).2 cid).mp hc.1
-      have hc1 : cid ≠ A₁.id := fun h => by
-        have hCA := hwf_c.abs_unique hC hA₁_mem (hCid.trans h)
-        exact hno_self A₁ hA₁_mem (by rw [← hCA]; exact hCid ▸ h ▸ hcpar)
-      have hc_rem : C ∈ ((Ω.removeAbs A₁.id).removeAbs A₂.id).abs :=
-        List.mem_filter.mpr ⟨List.mem_filter.mpr ⟨hC, bne_iff_ne.mpr (hCid ▸ hc1)⟩, bne_iff_ne.mpr (hCid ▸ hc.2)⟩
-      have hcn : cid ≠ newId := fun h => hfresh ⟨C, hc_rem, hCid.trans h⟩
-      dsimp only [cs, ectx', dagCompose_ectx, newId]
-      simp only [beq_self_eq_true, ↓reduceIte, List.mem_eraseDups, List.mem_filter, List.mem_append,
-        Bool.and_eq_true, bne_iff_ne, hB₁_id]
-      exact ⟨Or.inl hc.1, ⟨hc1, hc.2⟩, hcn⟩
-    have hcs_mem_c2 : ∀ cid ∈ (ectx.consumers A₂.id).filter (· != A₁.id), cid ∈ cs := fun cid hc => by
-      simp only [List.mem_filter, bne_iff_ne] at hc
-      obtain ⟨C, hC, hCid, hcpar⟩ := ((hwf_c.2.2.1 A₂ hA₂_mem).2 cid).mp hc.1
-      have hc2 : cid ≠ A₂.id := fun h => by
-        have hCA := hwf_c.abs_unique hC hA₂_mem (hCid.trans h)
-        exact hno_self A₂ hA₂_mem (by rw [← hCA]; exact hCid ▸ h ▸ hcpar)
-      have hc_rem : C ∈ ((Ω.removeAbs A₁.id).removeAbs A₂.id).abs :=
-        List.mem_filter.mpr ⟨List.mem_filter.mpr ⟨hC, bne_iff_ne.mpr (hCid ▸ hc.2)⟩, bne_iff_ne.mpr (hCid ▸ hc2)⟩
-      have hcn : cid ≠ newId := fun h => hfresh ⟨C, hc_rem, hCid.trans h⟩
-      dsimp only [cs, ectx', dagCompose_ectx, newId]
-      simp only [beq_self_eq_true, ↓reduceIte, List.mem_eraseDups, List.mem_filter, List.mem_append,
-        Bool.and_eq_true, bne_iff_ne, hB₁_id]
-      exact ⟨Or.inr hc.1, ⟨hc.2, hc2⟩, hcn⟩
-    have hcs_sub : ∀ cid ∈ cs, cid ≠ A₁.id ∧ cid ≠ A₂.id ∧ cid ≠ newId ∧
-        (cid ∈ (ectx.consumers A₁.id).filter (· != A₂.id) ∨ cid ∈ (ectx.consumers A₂.id).filter (· != A₁.id)) := by
-      intro cid hc
-      dsimp only [cs, ectx', dagCompose_ectx, newId] at hc
-      simp only [beq_self_eq_true, ↓reduceIte, List.mem_eraseDups, List.mem_filter, List.mem_append,
-        Bool.and_eq_true, bne_iff_ne, hB₁_id] at hc
-      refine ⟨hc.2.1.1, hc.2.1.2, hc.2.2, ?_⟩
-      rcases hc.1 with h | h
-      · exact Or.inl (List.mem_filter.mpr ⟨h, bne_iff_ne.mpr hc.2.1.2⟩)
-      · exact Or.inr (List.mem_filter.mpr ⟨h, bne_iff_ne.mpr hc.2.1.1⟩)
-    have h1_trans := dagCompose_bigSepL_ite_merge (ectx.consumers A₁.id).contains
-      (fun cid => ectx.edgeRes A₁.id cid (m_out.remapChildEdgeIn A₁.id A₂.id newId cid))
-      hcs_nd hnd_c1 (fun x => ⟨fun hx => ⟨hcs_mem_c1 x hx, List.contains_iff_mem.mpr (List.mem_filter.mp hx).1⟩,
-        fun ⟨h1, h2⟩ => List.mem_filter.mpr ⟨List.contains_iff_mem.mp h2, bne_iff_ne.mpr (hcs_sub x h1).2.1⟩⟩)
-    have h2_trans := dagCompose_bigSepL_ite_merge (ectx.consumers A₂.id).contains
-      (fun cid => ectx.edgeRes A₂.id cid (m_out.remapChildEdgeIn A₁.id A₂.id newId cid))
-      hcs_nd hnd_c2 (fun x => ⟨fun hx => ⟨hcs_mem_c2 x hx, List.contains_iff_mem.mpr (List.mem_filter.mp hx).1⟩,
-        fun ⟨h1, h2⟩ => List.mem_filter.mpr ⟨List.contains_iff_mem.mp h2, bne_iff_ne.mpr (hcs_sub x h1).1⟩⟩)
-    iintro ⟨H1, H2⟩
-    have h1_c := (dagCompose_bigSepL_congr fun cid hc => by
-      have hne_all := hcs_sub cid (hcs_mem_c1 cid hc)
-      exact hwf_c.2.1 A₁.id cid m_out₁ (m_out.remapChildEdgeIn A₁.id A₂.id newId cid) fun k v hv => by
-        dsimp only [m_out]
-        rw [SlotValMap.remapChildEdgeIn_left,
-          SlotValMap.mergeEdgeOut_even _ _ _ _ _ _ _ hne_all.1 hne_all.2.1 hne_all.2.2.1 (keepMergedNonEdge A_merged)]
-        exact hv).trans h1_trans
-    have h2_c := (dagCompose_bigSepL_congr fun cid hc => by
-      have hne_all := hcs_sub cid (hcs_mem_c2 cid hc)
-      exact hwf_c.2.1 A₂.id cid m_out₂ (m_out.remapChildEdgeIn A₁.id A₂.id newId cid) fun k v hv => by
-        dsimp only [m_out]
-        rw [SlotValMap.remapChildEdgeIn_right _ _ _ _ _ _ hne,
-          SlotValMap.mergeEdgeOut_odd _ _ _ _ _ _ _ hne_all.1 hne_all.2.1 hne_all.2.2.1 (keepMergedNonEdge A_merged)]
-        exact hv).trans h2_trans
-    ihave H1t := h1_c $$ H1
-    ihave H2t := h2_c $$ H2
-    iapply (dagCompose_bigSepL_congr fun cid _ => by
-      dsimp only [ectx', dagCompose_ectx, newId]; simp only [beq_self_eq_true, ↓reduceIte, hB₁_id]; exact .rfl)
-    iapply (BigSepL.bigSepL_sep_eqv (PROP := IProp GF)).2
-    iframe H1t H2t
   isplitl [Hcons₁' Hcons₂_surv]
-  · iapply hcons_new; iframe Hcons₁' Hcons₂_surv
+  · iapply (dagCompose_consumers_merged hwf_c hA₁_mem hA₂_mem hne hfresh hB₁_id hno_self)
+    iframe Hcons₁' Hcons₂_surv
   -- 8d: `edgesExtraOut edges' newId`
   have hexOut₁_surv : ([∗list] p ∈ edgesExtraOut edges A₁.id, p.2 m_out₁) ⊢@{IProp GF}
       ([∗list] p ∈ (edgesExtraOut edges A₁.id).filter (fun q => q.1 != A₂.id), p.2 m_out₁) := by
@@ -1627,7 +1708,13 @@ theorem InterpAbsDag_merge_aux {krate : Crate} {fd : FunDecl}
       A_merged.containsLoan ℓ = false)
     (hnoConflict : noSelfProjConflict A_merged = true)
     (hdisj_out1_out2 : ∀ k ∈ (absOutKeys A₂).map Prod.fst, k ∈ (absOutKeys A_merged).map Prod.fst →
-      k ∉ (absOutKeys A₁).map Prod.fst) :
+      k ∉ (absOutKeys A₁).map Prod.fst)
+    (hbor_proj_eq : ∀ σ r τ₁ τ₂,
+      (∃ A ∈ [A₁, A₂], ∃ e ∈ A.entries,
+        ∃ R, (e = .projBorrows σ τ₁ R ∨ e = .symProj σ τ₁ R false) ∧ r ∈ R) →
+      (∃ A ∈ [A₁, A₂], ∃ e ∈ A.entries,
+        ∃ R, (e = .projBorrows σ τ₂ R ∨ e = .symProj σ τ₂ R false) ∧ r ∈ R) →
+      τ₁.eqUpToRegions τ₂ = true) :
     let childIds := ((Ω.abs.filter (fun B =>
       B.id != A₁.id && B.id != A₂.id &&
       (B.parents.contains A₁.id || B.parents.contains A₂.id))).map RegionAbs.id).eraseDups
@@ -1702,8 +1789,8 @@ theorem InterpAbsDag_merge_aux {krate : Crate} {fd : FunDecl}
         · exact Or.inr (Or.inl ⟨u, v, hu, hv⟩)
         · obtain ⟨A, hA, he'⟩ := habs_sub A' hA' e he
           exact Or.inr (Or.inr ⟨A, hA, e, he', hsub⟩)
-    intro σ r τ₁ τ₂ h1 h2
-    exact hcoh σ r τ₁ τ₂ (hmem σ r τ₁ h1) (hmem σ r τ₂ h2)
+    intro σ r τ₁ τ₂ h1 h2 heq
+    exact hcoh σ r τ₁ τ₂ (hmem σ r τ₁ h1) (hmem σ r τ₂ h2) heq
   have hhas_sub : ∀ ℓ ty, hasLoanMutAt Ω' ℓ ty → hasLoanMutAt Ω ℓ ty := fun ℓ ty hl => by
     rw [← hΩ'_eq] at hl
     rcases hl with ⟨x, v, hx, hv⟩ | ⟨u, v, hu, hv⟩ | ⟨A', hA', e, he, hsub⟩
@@ -1896,7 +1983,7 @@ theorem InterpAbsDag_merge_aux {krate : Crate} {fd : FunDecl}
     iapply (dagCompose_backMerged_entry (fs₁ := F_abs A₁.id) (fs₂ := F_abs A₂.id) (fs_m := fs_m)
       hwf_c hwf_e hEnv hcoh hmut hsr hA₁_mem hA₂_mem hne hfresh hB₁_id hB₁_ent hB₁_par
       hmerge hlen_m hpar_wf hpar_nd hno_self hproj_nd
-      hback_m hnoUncancMut hnoDupMut hdisj_in1_out2 hdisj_out1_out2)
+      hback_m hnoUncancMut hnoDupMut hdisj_in1_out2 hdisj_out1_out2 hbor_proj_eq)
     isplitl [HA₁]
     · iexact HA₁
     · iexact HA₂
@@ -1929,7 +2016,13 @@ theorem InterpAbsDag_mergeAbs {krate : Crate} {fd : FunDecl}
       A_merged.containsLoan ℓ = false)
     (hnoConflict : noSelfProjConflict A_merged = true)
     (hdisj_out1_out2 : ∀ k ∈ (absOutKeys A₂).map Prod.fst, k ∈ (absOutKeys A_merged).map Prod.fst →
-      k ∉ (absOutKeys A₁).map Prod.fst) :
+      k ∉ (absOutKeys A₁).map Prod.fst)
+    (hbor_proj_eq : ∀ σ r τ₁ τ₂,
+      (∃ A ∈ [A₁, A₂], ∃ e ∈ A.entries,
+        ∃ R, (e = .projBorrows σ τ₁ R ∨ e = .symProj σ τ₁ R false) ∧ r ∈ R) →
+      (∃ A ∈ [A₁, A₂], ∃ e ∈ A.entries,
+        ∃ R, (e = .projBorrows σ τ₂ R ∨ e = .symProj σ τ₂ R false) ∧ r ∈ R) →
+      τ₁.eqUpToRegions τ₂ = true) :
     let childIds := ((Ω.abs.filter (fun B =>
       B.id != A₁.id && B.id != A₂.id &&
       (B.parents.contains A₁.id || B.parents.contains A₂.id))).map RegionAbs.id).eraseDups
@@ -1945,7 +2038,7 @@ theorem InterpAbsDag_mergeAbs {krate : Crate} {fd : FunDecl}
       InterpAbsDag env ctx bridge MSpecs L Γ Γ_symB S γt slotRes U ectx' edges' F_abs' Ω' env' :=
   InterpAbsDag_merge_aux hA₁ hA₂ hne huniq₁ huniq₂ hfresh rfl rfl (Or.inl rfl) hmerge hlen_m
     hpar_wf hpar_nd hno_self hproj_nd hdisj_cp
-    hnoUncancMut hnoUncancProj hnoDupMut hnoConflict hdisj_out1_out2
+    hnoUncancMut hnoUncancProj hnoDupMut hnoConflict hdisj_out1_out2 hbor_proj_eq
 
 /-- One-way `InterpAbsDag` composition theorem for `StateRelStepWithEnv.mergeParentChild`. -/
 theorem InterpAbsDag_mergeParentChild {krate : Crate} {fd : FunDecl}
@@ -1975,7 +2068,13 @@ theorem InterpAbsDag_mergeParentChild {krate : Crate} {fd : FunDecl}
       A_merged.containsLoan ℓ = false)
     (hnoConflict : noSelfProjConflict A_merged = true)
     (hdisj_out1_out2 : ∀ k ∈ (absOutKeys A₂).map Prod.fst, k ∈ (absOutKeys A_merged).map Prod.fst →
-      k ∉ (absOutKeys A₁).map Prod.fst) :
+      k ∉ (absOutKeys A₁).map Prod.fst)
+    (hbor_proj_eq : ∀ σ r τ₁ τ₂,
+      (∃ A ∈ [A₁, A₂], ∃ e ∈ A.entries,
+        ∃ R, (e = .projBorrows σ τ₁ R ∨ e = .symProj σ τ₁ R false) ∧ r ∈ R) →
+      (∃ A ∈ [A₁, A₂], ∃ e ∈ A.entries,
+        ∃ R, (e = .projBorrows σ τ₂ R ∨ e = .symProj σ τ₂ R false) ∧ r ∈ R) →
+      τ₁.eqUpToRegions τ₂ = true) :
     let childIds := ((Ω.abs.filter (fun B =>
       B.id != A₁.id && B.id != A₂.id &&
       (B.parents.contains A₁.id || B.parents.contains A₂.id))).map RegionAbs.id).eraseDups
@@ -1991,7 +2090,7 @@ theorem InterpAbsDag_mergeParentChild {krate : Crate} {fd : FunDecl}
       InterpAbsDag env ctx bridge MSpecs L Γ Γ_symB S γt slotRes U ectx' edges' F_abs' Ω' env' :=
   InterpAbsDag_merge_aux hA₁ hA₂ hne huniq₁ huniq₂ hfresh rfl rfl (Or.inr rfl) hmerge hlen_m
     hpar_wf hpar_nd hno_self hproj_nd hdisj_cp
-    hnoUncancMut hnoUncancProj hnoDupMut hnoConflict hdisj_out1_out2
+    hnoUncancMut hnoUncancProj hnoDupMut hnoConflict hdisj_out1_out2 hbor_proj_eq
 
 end DagComposeExports
 

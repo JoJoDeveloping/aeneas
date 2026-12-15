@@ -17,7 +17,14 @@ set_option relaxedAutoImplicit false
 
 namespace Aeneas.Sym
 
-open MiniRust.LLBC
+open MiniRust.LLBC (
+  TypeDeclId FunDeclId GlobalDeclId TraitDeclId TraitImplId VariantId FieldId
+  LocalId BbId TypeVarId ConstVarId TraitClauseId AssocTypeId AssocConstId MethodId
+  IntTy UIntTy IntegerTy IntegerValue ScalarTy TargetInfo RefKind BuiltinTy DbVar
+  OverflowMode BinOp BorrowKind BuiltinFunId NullOp DropKind ItemMeta MarkerTraits
+  GlobalReloc RawDiscriminator RawReprOptions RuntimeChecks
+)
+open MiniRust.LLBC.Reg
 
 /-! ## Section 4: Guarded `CountingWF` Preservation (Pending Pass B2-5 Mask/Region Filtering) -/
 
@@ -2292,9 +2299,11 @@ private theorem reorgWF_variantShapeOk_of_structAdtFields? {krate : Crate}
     split at hadt <;> try contradiction
     split at hadt <;> try contradiction
     split at hadt <;> try contradiction
-    · obtain ⟨_, _, heq⟩ := Option.bind_eq_some_iff.mp hadt; cases heq
+    · obtain ⟨_, _, heq⟩ := Option.bind_eq_some_iff.mp hadt
+      split at heq <;> cases heq
     · rename_i vd hkind
       obtain ⟨rawTys, hraw, heq⟩ := Option.bind_eq_some_iff.mp hadt
+      split at heq <;> try contradiction
       simp only [Option.some.injEq, Prod.mk.injEq] at heq
       rcases heq with ⟨⟨rfl, rfl⟩, rfl⟩
       have hlen := reorgWF_optMapM_length hraw rfl (fun x xs => ⟨_, rfl⟩)
@@ -2913,15 +2922,15 @@ theorem PartialStateWF.reorgOne {krate : Crate} {opaqueAdts : List TypeDeclId}
     have hvar : ∀ vid disc, var? = some (vid, disc) → variantShapeOk krate _ vid disc _ = true :=
       fun _ _ heq => reorgWF_variantShapeOk_of_structAdtFields? (heq ▸ hadt)
     cases var? with
-    | none => exact hwf.expandSymStruct_guarded h2 h3 h1 h6 h7 h8 hvar h9
-    | some p => cases p; exact hwf.expandSymStruct_guarded h2 h3 h1 h6 h7 h8 hvar h9
+    | none => exact hwf.expandSymStruct_guarded h2 h3.1 h1 h6 h7 h8 hvar h9
+    | some p => cases p; exact hwf.expandSymStruct_guarded h2 h3.1 h1 h6 h7 h8 hvar h9
   | expandSymBStruct =>
     rename_i var? _ _ h1 h2 h3 hadt h5 h6 h7 _ _ h10
     have hvar : ∀ vid disc, var? = some (vid, disc) → variantShapeOk krate _ vid disc _ = true :=
       fun _ _ heq => reorgWF_variantShapeOk_of_structAdtFields? (heq ▸ hadt)
     cases var? with
-    | none => exact hwf.expandSymBStruct h2 h3 h1 h5 h6 h7 hvar h10
-    | some p => cases p; exact hwf.expandSymBStruct h2 h3 h1 h5 h6 h7 hvar h10
+    | none => exact hwf.expandSymBStruct h2 h3.1 h1 h5 h6 h7 hvar h10
+    | some p => cases p; exact hwf.expandSymBStruct h2 h3.1 h1 h5 h6 h7 hvar h10
   | expandSymBox => exact hwf.expandSymBox ‹_› ‹_› ‹_› ‹_› ‹_›
   | expandSymBBox => exact hwf.expandSymBBox ‹_› ‹_› ‹_› ‹_› ‹_›
   | expandSymRefMut => exact hwf.expandSymRefMut ‹_› ‹_› ‹_› ‹_› ‹_› ‹_›
@@ -2958,8 +2967,8 @@ theorem CountingWF.reorgOne {krate : Crate} {opaqueAdts : List TypeDeclId}
         (SymTy.adt id rs ts cs trs).containsRegion ρ = true := fun tᵢ htᵢ ρ hne htr =>
       (hsub tᵢ htᵢ ρ (List.contains_iff_mem.mp htr)).elim (fun h => absurd h hne) _root_.id
     cases var? with
-    | none => exact hc.expandSymBStruct_guarded (var? := none) h2 h3 h1 h5 h6 h7 hupd hτ_sub halign
-    | some p => rcases p with ⟨vid, disc⟩; exact hc.expandSymBStruct_guarded (var? := some (vid, disc)) h2 h3 h1 h5 h6 h7 hupd hτ_sub halign
+    | none => exact hc.expandSymBStruct_guarded (var? := none) h2 h3.1 h1 h5 h6 h7 hupd hτ_sub halign
+    | some p => rcases p with ⟨vid, disc⟩; exact hc.expandSymBStruct_guarded (var? := some (vid, disc)) h2 h3.1 h1 h5 h6 h7 hupd hτ_sub halign
   | expandSymBox => exact hc.expandSymBox ‹_› ‹_› ‹_›
   | expandSymBBox =>
     rename_i h1 _ _ _ _ _

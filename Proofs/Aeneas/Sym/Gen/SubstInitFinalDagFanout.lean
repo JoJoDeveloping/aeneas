@@ -38,7 +38,14 @@ namespace Aeneas.Sym
 namespace Gen
 
 open Aeneas.Sym
-open MiniRust.LLBC
+open MiniRust.LLBC (
+  TypeDeclId FunDeclId GlobalDeclId TraitDeclId TraitImplId VariantId FieldId
+  LocalId BbId TypeVarId ConstVarId TraitClauseId AssocTypeId AssocConstId MethodId
+  IntTy UIntTy IntegerTy IntegerValue ScalarTy TargetInfo RefKind BuiltinTy DbVar
+  OverflowMode BinOp BorrowKind BuiltinFunId NullOp DropKind ItemMeta MarkerTraits
+  GlobalReloc RawDiscriminator RawReprOptions RuntimeChecks
+)
+open MiniRust.LLBC.Reg
 
 /-! ## Internal List Helpers -/
 
@@ -661,7 +668,7 @@ section SubstSymTyAndFlatShapes
   simp [GenSubst.substSymTy, SymTy.substRegion, SymTy.substGenerics]
 
 @[simp] private theorem initFinal_substSymTy_pattern (gs : GenSubst) (ntc : Nat) (base : SymTy)
-    (pat : TypePattern) :
+    (pat : TcbTypePattern) :
     gs.substSymTy ntc (.pattern base pat) = .pattern (gs.substSymTy ntc base) pat := by
   simp [GenSubst.substSymTy, SymTy.substRegion, SymTy.substGenerics]
 
@@ -2270,14 +2277,14 @@ private def emptyTestCrate : Crate :=
 
 private abbrev cU32 : SymTy := .scalar (.Integer (.Unsigned .U32))
 private abbrev cU64 : SymTy := .scalar (.Integer (.Unsigned .U64))
-private abbrev cU32LLBC : MiniRust.LLBC.Ty := .Scalar (.Integer (.Unsigned .U32))
-private abbrev cU64LLBC : MiniRust.LLBC.Ty := .Scalar (.Integer (.Unsigned .U64))
+private abbrev cU32LLBC : MiniRust.LLBC.Reg.Ty := .Scalar (.Integer (.Unsigned .U32))
+private abbrev cU64LLBC : MiniRust.LLBC.Reg.Ty := .Scalar (.Integer (.Unsigned .U64))
 private abbrev cr0 : RegionVar := .free 0
 private abbrev cr2 : RegionVar := .free 2
 private abbrev cr3 : RegionVar := .free 3
-private abbrev r0LLBC : MiniRust.LLBC.Region := .Var { depth := 0, id := 0, isFree := true }
-private abbrev r2LLBC : MiniRust.LLBC.Region := .Var { depth := 0, id := 2, isFree := true }
-private abbrev r3LLBC : MiniRust.LLBC.Region := .Var { depth := 0, id := 3, isFree := true }
+private abbrev r0LLBC : MiniRust.LLBC.Reg.Region := .Var { depth := 0, id := 0, isFree := true }
+private abbrev r2LLBC : MiniRust.LLBC.Reg.Region := .Var { depth := 0, id := 2, isFree := true }
+private abbrev r3LLBC : MiniRust.LLBC.Reg.Region := .Var { depth := 0, id := 3, isFree := true }
 
 private abbrev idGenGenerics : GenericParams :=
   { numRegions := 0, numTypes := 1, numConsts := 0, numTraitClauses := 0 }
@@ -2294,7 +2301,7 @@ private abbrev swapGenGenerics : GenericParams :=
 -- verifies concrete `mkInitSymResult?` (`canEnd = false`), `combineTupleBackTy [cr2] T = some (u32, u64)`,
 -- and `checkFinalSymDag?` / `checkSubstGFinalSymDag?` returning a `2`-component back closure on `'2`.
 private def idInstMutTupleFd : FunDecl :=
-  let pairLLBC : MiniRust.LLBC.Ty :=
+  let pairLLBC : MiniRust.LLBC.Reg.Ty :=
     .Adt ⟨0, ⟨[.Ref cU32LLBC .Mut r2LLBC, .Ref cU64LLBC .Mut r2LLBC], [], [], []⟩, some (.Tuple 2)⟩
   { id := 0, itemMeta := { name := "id_mut_pair", shortName := "id_mut_pair" }
     generics := { numRegions := 3 }
@@ -2335,7 +2342,7 @@ private example : testCanary1 = true := by cbv
 -- verifies `isZeroHiTyLinkShape T = true`, `combineTupleBackTy [cr2] T = none` (`0` `HiTy` back slots),
 -- `InternalLink.slotTy cr2 (.symProj 1 T) = none`, and `checkSubstGFinalSymDag?` succeeding with `0` `HiTy` slots.
 private def idInstShrTupleFd : FunDecl :=
-  let pairLLBC : MiniRust.LLBC.Ty :=
+  let pairLLBC : MiniRust.LLBC.Reg.Ty :=
     .Adt ⟨0, ⟨[.Ref cU32LLBC .Shared r2LLBC, .Ref cU64LLBC .Shared r2LLBC], [], [], []⟩, some (.Tuple 2)⟩
   { id := 1, itemMeta := { name := "id_shr_pair", shortName := "id_shr_pair" }
     generics := { numRegions := 3 }
@@ -2378,9 +2385,9 @@ private example : testCanary2 = true := by cbv
 -- (`'2 : '0`, `'3 : '0`) verifies `(pipe_'2, main_'2, pipe_'3, main_'3, main_'0)` `mkInitSymResult?`
 -- (`canEnd = false`) and `checkFinalSymDag?` / `checkSubstGFinalSymDag?`!
 private def swapInstFd : FunDecl :=
-  let pairLLBC : MiniRust.LLBC.Ty :=
+  let pairLLBC : MiniRust.LLBC.Reg.Ty :=
     .Adt ⟨0, ⟨[.Ref cU32LLBC .Mut r2LLBC, .Ref cU64LLBC .Mut r3LLBC], [], [], []⟩, some (.Tuple 2)⟩
-  let refPairLLBC : MiniRust.LLBC.Ty := .Ref pairLLBC .Mut r0LLBC
+  let refPairLLBC : MiniRust.LLBC.Reg.Ty := .Ref pairLLBC .Mut r0LLBC
   { id := 2, itemMeta := { name := "swap_inst", shortName := "swap_inst" }
     generics :=
       { numRegions := 4

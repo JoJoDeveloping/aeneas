@@ -26,7 +26,14 @@ set_option relaxedAutoImplicit false
 
 namespace Aeneas.Sym
 
-open MiniRust.LLBC
+open MiniRust.LLBC (
+  TypeDeclId FunDeclId GlobalDeclId TraitDeclId TraitImplId VariantId FieldId
+  LocalId BbId TypeVarId ConstVarId TraitClauseId AssocTypeId AssocConstId MethodId
+  IntTy UIntTy IntegerTy IntegerValue ScalarTy TargetInfo RefKind BuiltinTy DbVar
+  OverflowMode BinOp BorrowKind BuiltinFunId NullOp DropKind ItemMeta MarkerTraits
+  GlobalReloc RawDiscriminator RawReprOptions RuntimeChecks
+)
+open MiniRust.LLBC.Reg
 
 /-! ## Section 1: Exit-Predicate & `mkFinalSymState` Local-Map Bridges -/
 
@@ -653,9 +660,10 @@ theorem StateWF.of_checkFinalSymDag? {krate : Crate} {opaqueAdts : List TypeDecl
 /-- End-to-end `StateWF` preservation through `Checker.prepFinalSymDag?` (`Reorg` + `StateRel` + `FinalSymDag`). -/
 theorem StateWF.prepFinalSymDag? {krate : Crate} {opaqueAdts : List TypeDeclId}
     {ext : ExtSigEnv} {initRes : InitSymResult} {Ω_pre : SymState} {fuel : Nat}
+    {localTyHint? : LocalId → Option SymTy}
     {prepRes : Checker.FinalSymPrepResult}
     (hwf : StateWF krate opaqueAdts ext Ω_pre)
-    (h : Checker.prepFinalSymDag? krate opaqueAdts initRes Ω_pre fuel = some prepRes) :
+    (h : Checker.prepFinalSymDag? krate opaqueAdts initRes Ω_pre fuel localTyHint? = some prepRes) :
     StateWF krate opaqueAdts ext prepRes.midState ∧
     StateWF krate opaqueAdts ext prepRes.endState ∧
     StateWF krate opaqueAdts ext prepRes.finalState ∧
@@ -820,7 +828,7 @@ private def finCanCrate : Crate :=
     globalDecls := #[], traitDecls := #[], traitImpls := #[] }
 
 private def finCanFdU64 : FunDecl :=
-  let u64 := MiniRust.LLBC.Ty.Scalar (.Integer (.Unsigned .U64))
+  let u64 := MiniRust.LLBC.Reg.Ty.Scalar (.Integer (.Unsigned .U64))
   { id := 0, itemMeta := { name := "id_u64", shortName := "id_u64" },
     generics := {}, signature := { inputs := [u64], output := u64 },
     body := some { argCount := 1, locals := [{ index := 0, ty := u64 }, { index := 1, ty := u64 }],

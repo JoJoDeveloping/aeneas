@@ -45,7 +45,14 @@ namespace Aeneas.Sym
 namespace Gen
 
 open Aeneas.Sym
-open MiniRust.LLBC
+open MiniRust.LLBC (
+  TypeDeclId FunDeclId GlobalDeclId TraitDeclId TraitImplId VariantId FieldId
+  LocalId BbId TypeVarId ConstVarId TraitClauseId AssocTypeId AssocConstId MethodId
+  IntTy UIntTy IntegerTy IntegerValue ScalarTy TargetInfo RefKind BuiltinTy DbVar
+  OverflowMode BinOp BorrowKind BuiltinFunId NullOp DropKind ItemMeta MarkerTraits
+  GlobalReloc RawDiscriminator RawReprOptions RuntimeChecks
+)
+open MiniRust.LLBC.Reg
 
 /-! ## Internal Helpers (`expCall_*`) -/
 
@@ -2300,12 +2307,12 @@ private def ecTestCrate : Crate :=
 
 private abbrev ecU32 : SymTy := .scalar (.Integer (.Unsigned .U32))
 private abbrev ecU64 : SymTy := .scalar (.Integer (.Unsigned .U64))
-private abbrev ecU32LLBC : MiniRust.LLBC.Ty := .Scalar (.Integer (.Unsigned .U32))
-private abbrev ecU64LLBC : MiniRust.LLBC.Ty := .Scalar (.Integer (.Unsigned .U64))
+private abbrev ecU32LLBC : MiniRust.LLBC.Reg.Ty := .Scalar (.Integer (.Unsigned .U32))
+private abbrev ecU64LLBC : MiniRust.LLBC.Reg.Ty := .Scalar (.Integer (.Unsigned .U64))
 private abbrev ecR2 : RegionVar := .free 2
 private abbrev ecR3 : RegionVar := .free 3
-private abbrev ecR2LLBC : MiniRust.LLBC.Region := .Var { depth := 0, id := 2, isFree := true }
-private abbrev ecR3LLBC : MiniRust.LLBC.Region := .Var { depth := 0, id := 3, isFree := true }
+private abbrev ecR2LLBC : MiniRust.LLBC.Reg.Region := .Var { depth := 0, id := 2, isFree := true }
+private abbrev ecR3LLBC : MiniRust.LLBC.Reg.Region := .Var { depth := 0, id := 3, isFree := true }
 
 private abbrev ecApplyTwiceGenFd : FunDecl :=
   { id := 0, itemMeta := { name := "apply_id_twice", shortName := "apply_id_twice" }
@@ -2337,7 +2344,7 @@ private def ecCanary1Bool : Bool :=
   let T : SymTy := .ref ecR2 ecU32 .Mut
   let gs : GenSubst := { numRegions := 0, numTypes := 1, tySubst := fun _ => T }
   let fdInst : FunDecl :=
-    let rLLBC : MiniRust.LLBC.Ty := .Ref ecU32LLBC .Mut ecR2LLBC
+    let rLLBC : MiniRust.LLBC.Reg.Ty := .Ref ecU32LLBC .Mut ecR2LLBC
     { id := 1, itemMeta := { name := "apply_id_twice_mut_u32", shortName := "apply_id_twice_mut_u32" }
       generics := { numRegions := 3 }, signature := { inputs := [rLLBC], output := rLLBC } }
   match lowerExpandCallMode2Cert? ecTestCrate [] fdInst gs 0 (fun _ => [0]) [] []
@@ -2356,7 +2363,7 @@ private example : ecCanary1Bool = true := by cbv
 private def ecCanary2Bool : Bool :=
   let T : SymTy := .tuple [.ref ecR2 ecU32 .Mut, .ref ecR3 ecU64 .Mut]
   let gs : GenSubst := { numRegions := 0, numTypes := 1, tySubst := fun _ => T }
-  let pairLLBC : MiniRust.LLBC.Ty :=
+  let pairLLBC : MiniRust.LLBC.Reg.Ty :=
     .Adt ⟨0, ⟨[.Ref ecU32LLBC .Mut ecR2LLBC, .Ref ecU64LLBC .Mut ecR3LLBC], [], [], []⟩, some (.Tuple 2)⟩
   let fdInst : FunDecl :=
     { id := 2, itemMeta := { name := "apply_id_twice_mut_pair_2_3", shortName := "apply_id_twice_mut_pair_2_3" }
@@ -2403,7 +2410,7 @@ private example : ecCanary2Bool = true := by cbv
 private def ecCanary3Bool : Bool :=
   let T : SymTy := .tuple [.ref ecR2 ecU32 .Mut, .ref ecR2 ecU64 .Mut]
   let gs : GenSubst := { numRegions := 0, numTypes := 1, tySubst := fun _ => T }
-  let pairLLBC : MiniRust.LLBC.Ty :=
+  let pairLLBC : MiniRust.LLBC.Reg.Ty :=
     .Adt ⟨0, ⟨[.Ref ecU32LLBC .Mut ecR2LLBC, .Ref ecU64LLBC .Mut ecR2LLBC], [], [], []⟩, some (.Tuple 2)⟩
   let fdInst : FunDecl :=
     { id := 3, itemMeta := { name := "apply_id_twice_mut_pair_rep", shortName := "apply_id_twice_mut_pair_rep" }
@@ -2424,7 +2431,7 @@ private example : ecCanary3Bool = true := by cbv
 private def ecCanary4Bool : Bool :=
   let T : SymTy := .ref ecR2 ecU32 .Shared
   let gs : GenSubst := { numRegions := 0, numTypes := 1, tySubst := fun _ => T }
-  let shrLLBC : MiniRust.LLBC.Ty := .Ref ecU32LLBC .Shared ecR2LLBC
+  let shrLLBC : MiniRust.LLBC.Reg.Ty := .Ref ecU32LLBC .Shared ecR2LLBC
   let fdInst : FunDecl :=
     { id := 4, itemMeta := { name := "apply_id_twice_shr_u32", shortName := "apply_id_twice_shr_u32" }
       generics := { numRegions := 3 }, signature := { inputs := [shrLLBC], output := shrLLBC } }

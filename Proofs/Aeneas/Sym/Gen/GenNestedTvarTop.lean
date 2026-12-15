@@ -37,7 +37,14 @@ namespace Aeneas.Sym
 namespace Gen
 
 open Aeneas.Sym
-open MiniRust.LLBC
+open MiniRust.LLBC (
+  TypeDeclId FunDeclId GlobalDeclId TraitDeclId TraitImplId VariantId FieldId
+  LocalId BbId TypeVarId ConstVarId TraitClauseId AssocTypeId AssocConstId MethodId
+  IntTy UIntTy IntegerTy IntegerValue ScalarTy TargetInfo RefKind BuiltinTy DbVar
+  OverflowMode BinOp BorrowKind BuiltinFunId NullOp DropKind ItemMeta MarkerTraits
+  GlobalReloc RawDiscriminator RawReprOptions RuntimeChecks
+)
+open MiniRust.LLBC.Reg
 
 /-! ## Internal Helpers (`nest2G*`) -/
 
@@ -324,7 +331,7 @@ termination_by v => sizeOf v
     substGNested2Val gs ntc m (.int it n) = .int it n := by rw [substGNested2Val]
 @[simp] theorem substGNested2Val_char (gs : GenSubst) (ntc : Nat) (m : Nested2ParamMap) (c : Char) :
     substGNested2Val gs ntc m (.char c) = .char c := by rw [substGNested2Val]
-@[simp] theorem substGNested2Val_fnDef (gs : GenSubst) (ntc : Nat) (m : Nested2ParamMap) (fp : FnPtr) :
+@[simp] theorem substGNested2Val_fnDef (gs : GenSubst) (ntc : Nat) (m : Nested2ParamMap) (fp : TcbFnPtr) :
     substGNested2Val gs ntc m (.fnDef fp) = .fnDef fp := by rw [substGNested2Val]
 @[simp] theorem substGNested2Val_tuple (gs : GenSubst) (ntc : Nat) (m : Nested2ParamMap) (fs : List SymVal) :
     substGNested2Val gs ntc m (.tuple fs) = .tuple (fs.map (substGNested2Val gs ntc m)) := by
@@ -1571,16 +1578,16 @@ private def n2TestCrate : Crate :=
 
 private abbrev nU32 : SymTy := .scalar (.Integer (.Unsigned .U32))
 private abbrev nU64 : SymTy := .scalar (.Integer (.Unsigned .U64))
-private abbrev nU32LLBC : MiniRust.LLBC.Ty := .Scalar (.Integer (.Unsigned .U32))
-private abbrev nU64LLBC : MiniRust.LLBC.Ty := .Scalar (.Integer (.Unsigned .U64))
+private abbrev nU32LLBC : MiniRust.LLBC.Reg.Ty := .Scalar (.Integer (.Unsigned .U32))
+private abbrev nU64LLBC : MiniRust.LLBC.Reg.Ty := .Scalar (.Integer (.Unsigned .U64))
 private abbrev nr2 : RegionVar := .free 2
 private abbrev nr3 : RegionVar := .free 3
 private abbrev nr4 : RegionVar := .free 4
-private abbrev r0LLBC : MiniRust.LLBC.Region := .Var { depth := 0, id := 0, isFree := true }
-private abbrev r1LLBC : MiniRust.LLBC.Region := .Var { depth := 0, id := 1, isFree := true }
-private abbrev r2LLBC : MiniRust.LLBC.Region := .Var { depth := 0, id := 2, isFree := true }
-private abbrev tvar0LLBC : MiniRust.LLBC.Ty := .TypeVar { depth := 0, id := 0 }
-private abbrev tvar1LLBC : MiniRust.LLBC.Ty := .TypeVar { depth := 0, id := 1 }
+private abbrev r0LLBC : MiniRust.LLBC.Reg.Region := .Var { depth := 0, id := 0, isFree := true }
+private abbrev r1LLBC : MiniRust.LLBC.Reg.Region := .Var { depth := 0, id := 1, isFree := true }
+private abbrev r2LLBC : MiniRust.LLBC.Reg.Region := .Var { depth := 0, id := 2, isFree := true }
+private abbrev tvar0LLBC : MiniRust.LLBC.Reg.Ty := .TypeVar { depth := 0, id := 0 }
+private abbrev tvar1LLBC : MiniRust.LLBC.Reg.Ty := .TypeVar { depth := 0, id := 1 }
 
 private def idPolyFd : FunDecl :=
   { id := 0, itemMeta := { name := "id", shortName := "id" }
@@ -1588,24 +1595,24 @@ private def idPolyFd : FunDecl :=
     signature := { inputs := [tvar0LLBC], output := tvar0LLBC } }
 
 private def idInstNested2Fd : FunDecl :=
-  let innerLLBC : MiniRust.LLBC.Ty := .Ref nU32LLBC .Mut r1LLBC
-  let outerLLBC : MiniRust.LLBC.Ty := .Ref innerLLBC .Mut r0LLBC
+  let innerLLBC : MiniRust.LLBC.Reg.Ty := .Ref nU32LLBC .Mut r1LLBC
+  let outerLLBC : MiniRust.LLBC.Reg.Ty := .Ref innerLLBC .Mut r0LLBC
   { id := 1, itemMeta := { name := "id_nested2", shortName := "id_nested2" }
     generics := { numRegions := 2, regionsOutlive := [(r1LLBC, r0LLBC)] }
     signature := { inputs := [outerLLBC], output := outerLLBC } }
 
 private def pairSwapPolyFd : FunDecl :=
-  let pairLLBC : MiniRust.LLBC.Ty :=
+  let pairLLBC : MiniRust.LLBC.Reg.Ty :=
     .Adt ⟨0, ⟨[tvar1LLBC, tvar0LLBC], [], [], []⟩, some (.Tuple 2)⟩
   { id := 2, itemMeta := { name := "pair_swap", shortName := "pair_swap" }
     generics := { numTypes := 2 }
     signature := { inputs := [tvar0LLBC, tvar1LLBC], output := pairLLBC } }
 
 private def pairSwapInstFd : FunDecl :=
-  let innerLLBC : MiniRust.LLBC.Ty := .Ref nU32LLBC .Mut r1LLBC
-  let tLLBC : MiniRust.LLBC.Ty := .Ref innerLLBC .Mut r0LLBC
-  let uLLBC : MiniRust.LLBC.Ty := .Ref nU64LLBC .Mut r2LLBC
-  let outPairLLBC : MiniRust.LLBC.Ty := .Adt ⟨0, ⟨[uLLBC, tLLBC], [], [], []⟩, some (.Tuple 2)⟩
+  let innerLLBC : MiniRust.LLBC.Reg.Ty := .Ref nU32LLBC .Mut r1LLBC
+  let tLLBC : MiniRust.LLBC.Reg.Ty := .Ref innerLLBC .Mut r0LLBC
+  let uLLBC : MiniRust.LLBC.Reg.Ty := .Ref nU64LLBC .Mut r2LLBC
+  let outPairLLBC : MiniRust.LLBC.Reg.Ty := .Adt ⟨0, ⟨[uLLBC, tLLBC], [], [], []⟩, some (.Tuple 2)⟩
   { id := 3, itemMeta := { name := "pair_swap_inst", shortName := "pair_swap_inst" }
     generics := { numRegions := 3, regionsOutlive := [(r1LLBC, r0LLBC)] }
     signature := { inputs := [tLLBC, uLLBC], output := outPairLLBC } }

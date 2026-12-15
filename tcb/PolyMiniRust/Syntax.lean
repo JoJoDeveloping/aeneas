@@ -12,6 +12,12 @@ abbrev PolyTyId := Nat
 abbrev MonoTyId := Nat
 abbrev TraitRefId := Nat
 
+def u8IntTy : IntType :=
+  { signed := .Unsigned, size := Specr.Size.fromBytesConst 1 }
+
+def rawByteTy : Ty :=
+  .Union [] [(Size.ZERO, Size.fromBytesConst 1)] (Size.fromBytesConst 1) Align.ONE
+
 instance : Hashable PrimPattern where
   hash
     | .PatternedInt niches => mixHash 1 (hash niches)
@@ -36,7 +42,38 @@ inductive PolyConst where
   | TypeId (ty : PolyTyId)
   | OffsetOf (adtTy : PolyTyId) (variantIdx? : Option Nat) (fieldIdx : Nat)
   | Unsupported (msg : String)
-  deriving Repr, BEq
+  deriving Repr
+
+mutual
+  def PolyConst.beq : PolyConst → PolyConst → _root_.Bool
+    | .Bool b1, .Bool b2 => b1 == b2
+    | .Int v1 t1, .Int v2 t2 => v1 == v2 && t1 == t2
+    | .Var d1 i1, .Var d2 i2 => d1 == d2 && i1 == i2
+    | .SizeOf t1, .SizeOf t2 => t1 == t2
+    | .AlignOf t1, .AlignOf t2 => t1 == t2
+    | .FnPtr f1 ts1 cs1 trs1, .FnPtr f2 ts2 cs2 trs2 =>
+      f1 == f2 && ts1 == ts2 && PolyConst.beqList cs1 cs2 && trs1 == trs2
+    | .TraitFnPtr tr1 m1 ts1 cs1 trs1 s1, .TraitFnPtr tr2 m2 ts2 cs2 trs2 s2 =>
+      tr1 == tr2 && m1 == m2 && ts1 == ts2 && PolyConst.beqList cs1 cs2 && trs1 == trs2 && s1 == s2
+    | .PtrNoProvenance a1, .PtrNoProvenance a2 => a1 == a2
+    | .GlobalRef d1 ts1 cs1, .GlobalRef d2 ts2 cs2 =>
+      d1 == d2 && ts1 == ts2 && PolyConst.beqList cs1 cs2
+    | .VTablePtr g1 t1 ts1 cs1 trs1, .VTablePtr g2 t2 ts2 cs2 trs2 =>
+      g1 == g2 && t1 == t2 && ts1 == ts2 && PolyConst.beqList cs1 cs2 && trs1 == trs2
+    | .TraitVTablePtr tr1 t1, .TraitVTablePtr tr2 t2 => tr1 == tr2 && t1 == t2
+    | .TraitConst tr1 c1, .TraitConst tr2 c2 => tr1 == tr2 && c1 == c2
+    | .TypeId t1, .TypeId t2 => t1 == t2
+    | .OffsetOf a1 v1 f1, .OffsetOf a2 v2 f2 => a1 == a2 && v1 == v2 && f1 == f2
+    | .Unsupported m1, .Unsupported m2 => m1 == m2
+    | _, _ => false
+
+  def PolyConst.beqList : List PolyConst → List PolyConst → _root_.Bool
+    | [], [] => true
+    | a :: as, b :: bs => PolyConst.beq a b && PolyConst.beqList as bs
+    | _, _ => false
+end
+
+instance : BEq PolyConst := ⟨PolyConst.beq⟩
 
 mutual
   private def hashPolyConst : PolyConst → UInt64
@@ -82,16 +119,27 @@ structure PolyGlobalRef where
   traitRefs : List TraitRefId := []
   deriving Repr, BEq, Hashable
 
+inductive PolyCallee where
+  | Fun (funRef : PolyFunRef)
+  | Trait (traitRef : TraitRefId) (methodId : Nat)
+      (typeArgs : List PolyTyId) (constArgs : List PolyConst) (traitRefs : List TraitRefId)
+      (selfTy? : Option PolyTyId := none)
+  | TraitConstInit (traitRef : TraitRefId) (constId : Nat)
+  | StaticInitAddr (globalId : Nat)
+  deriving Repr, BEq, Hashable
+
 inductive PolyTyDef where
-  | Int (intTy : IntType)
+  | Int (intTy : IntType) (isPtrSized : Bool := false)
   | Bool
   | Char
   | RawByte
+  | Str
   | Ref (mutbl : Mutability) (pointee : PolyTyId)
   | Box (pointee : PolyTyId) (alloc : Option PolyTyId := none)
-  | RawPtr (pointee : PolyTyId)
-  | FnDef
-  | FnPtr
+  | RawPtr (mutbl : Mutability := .Immutable) (pointee : PolyTyId)
+  | FnDef (callee? : Option PolyCallee := none)
+  | FnPtr (abi : String := "Rust") (inputs : List PolyTyId := [])
+      (output? : Option PolyTyId := none) (boundRegions : Nat := 0)
   | Never
   | Array (elem : PolyTyId) (count : PolyConst)
   | Slice (elem : PolyTyId)
@@ -100,6 +148,7 @@ inductive PolyTyDef where
   | DynTrait (traitId : Nat) (assocTypes : List (Nat × Nat × List Nat × Option PolyTyId) := [])
       (isFreeze : Bool := false) (isUnpin : Bool := false)
       (assocTraitArgs : List (Option (List PolyTyId × List PolyConst)) := [])
+      (rawUnpin : Bool := false) (rawUnsafeUnpin : Bool := false) (autoTraitIds : List Nat := [])
   | PtrMetadata (pointee : PolyTyId)
   | DynMetadata (pointee : PolyTyId)
   | VTablePtr (traitId : Nat)
@@ -127,15 +176,6 @@ inductive PolyTraitRefDef where
   | Dyn (traitId : Nat) (typeArgs : List PolyTyId := []) (constArgs : List PolyConst := [])
   | Unsupported (msg : String)
   deriving Repr, BEq, Hashable
-
-inductive PolyCallee where
-  | Fun (funRef : PolyFunRef)
-  | Trait (traitRef : TraitRefId) (methodId : Nat)
-      (typeArgs : List PolyTyId) (constArgs : List PolyConst) (traitRefs : List TraitRefId)
-      (selfTy? : Option PolyTyId := none)
-  | TraitConstInit (traitRef : TraitRefId) (constId : Nat)
-  | StaticInitAddr (globalId : Nat)
-  deriving Repr, BEq
 
 inductive PolyAdtKind where
   | Struct (fields : List PolyTyId)
@@ -246,6 +286,7 @@ structure PolyTraitDecl where
   isLocal : Bool := false
   langItem : Option String := none
   isSysrootCore : Bool := false
+  parentClauseSpecs : List (Nat × List PolyTyId × List PolyConst) := []
   deriving Repr, BEq
 
 /-- Nominal tag identifying concrete 0-arg `TraitImpl` self types that match `Pointee::Metadata`
@@ -282,6 +323,10 @@ structure PolyTraitImpl where
   isNegative : Bool := false
   pointeeSelfKind? : Option PointeeSelfKind := none
   discSelfKind? : Option DiscSelfKind := none
+  /-- Const generic arguments of the implemented trait (`R70-C2-F1e`). -/
+  implConstArgs : List PolyConst := []
+  /-- Per-`where`-clause `(traitDeclId, typeArgs, constArgs)` specifications (`R70-C2-F1a`). -/
+  clauseSpecs : List (Nat × List PolyTyId × List PolyConst) := []
   deriving Repr, BEq
 
 structure PolyVTableDecl where
@@ -320,6 +365,7 @@ structure PolyGlobalDecl where
   initTraitRefs : List TraitRefId := []
   isLocal : Bool := false
   isStdSizedTypeProp : Bool := false
+  isTypeErasedRawMem : Bool := false
   deriving Repr, BEq
 
 inductive SafetyKind where
@@ -494,99 +540,6 @@ structure PolyFunction where
   targetFeatures : List String := []
   synthWarning? : Option String := none
   deriving Repr
-
-/-- Structural tree tracking `pointeeOnly` placeholder positions through zero-length arrays,
-    structs, tuples, unions, and enums (`R16-H1`). Self-collapses to `.plain` whenever no
-    `pointeeOnly` leaf occurs anywhere inside. -/
-inductive PointeeOnlyTree where
-  | plain
-  | pointeeOnly
-  | array (elem : PointeeOnlyTree)
-  | fields (fs : List PointeeOnlyTree)
-  | variants (vs : List (Int × List PointeeOnlyTree))
-  deriving Repr
-
-mutual
-  def PointeeOnlyTree.beq : PointeeOnlyTree → PointeeOnlyTree → Bool
-    | .plain, .plain => true
-    | .pointeeOnly, .pointeeOnly => true
-    | .array a, .array b => PointeeOnlyTree.beq a b
-    | .fields a, .fields b => PointeeOnlyTree.beqList a b
-    | .variants a, .variants b => PointeeOnlyTree.beqVarList a b
-    | _, _ => false
-
-  def PointeeOnlyTree.beqList : List PointeeOnlyTree → List PointeeOnlyTree → Bool
-    | [], [] => true
-    | a :: as, b :: bs => PointeeOnlyTree.beq a b && PointeeOnlyTree.beqList as bs
-    | _, _ => false
-
-  def PointeeOnlyTree.beqVarList : List (Int × List PointeeOnlyTree) → List (Int × List PointeeOnlyTree) → Bool
-    | [], [] => true
-    | (d1, fs1) :: as, (d2, fs2) :: bs =>
-      d1 == d2 && PointeeOnlyTree.beqList fs1 fs2 && PointeeOnlyTree.beqVarList as bs
-    | _, _ => false
-end
-
-instance : BEq PointeeOnlyTree := ⟨PointeeOnlyTree.beq⟩
-instance : Inhabited PointeeOnlyTree := ⟨.plain⟩
-
-def PointeeOnlyTree.mkArray : PointeeOnlyTree → PointeeOnlyTree
-  | .plain => .plain
-  | t => .array t
-
-def PointeeOnlyTree.mkFields (fs : List PointeeOnlyTree) : PointeeOnlyTree :=
-  if fs.all (· == .plain) then .plain else .fields fs
-
-def PointeeOnlyTree.mkVariants (vs : List (Int × List PointeeOnlyTree)) : PointeeOnlyTree :=
-  if vs.all (fun (_, fs) => fs.all (· == .plain)) then .plain else .variants vs
-
-/-- Structural tree recording `#[repr(C)]` enum `WrappingRange` overrides wherever an
-    uninhabited variant makes `#[repr(C)]`'s `rustc` scalar `WrappingRange` differ from the
-    inhabited-only `MiniRust.Ty` (`R16-H2`, `R16-H3`). Self-collapses to `.none` on all types
-    containing no such `#[repr(C)]` enum (zero overhead on ordinary Rust types). -/
-inductive ReprCNicheTree where
-  | none
-  | enumTag (tagOff : Int) (tagBytes : Int) (ivs : List (Int × Int))
-  | array (elem : ReprCNicheTree)
-  | fields (fs : List (Int × Int × ReprCNicheTree))
-  | singlePayload (inner : ReprCNicheTree)
-  | nicheEnum (tagOff : Int) (tagBytes : Int) (ivs : List (Int × Int))
-  deriving Repr
-
-mutual
-  def ReprCNicheTree.beq : ReprCNicheTree → ReprCNicheTree → Bool
-    | .none, .none => true
-    | .enumTag o1 s1 i1, .enumTag o2 s2 i2 => o1 == o2 && s1 == s2 && i1 == i2
-    | .array a, .array b => ReprCNicheTree.beq a b
-    | .fields a, .fields b => ReprCNicheTree.beqFieldList a b
-    | .singlePayload a, .singlePayload b => ReprCNicheTree.beq a b
-    | .nicheEnum o1 s1 i1, .nicheEnum o2 s2 i2 => o1 == o2 && s1 == s2 && i1 == i2
-    | _, _ => false
-
-  def ReprCNicheTree.beqFieldList :
-      List (Int × Int × ReprCNicheTree) → List (Int × Int × ReprCNicheTree) → Bool
-    | [], [] => true
-    | (o1, s1, t1) :: as, (o2, s2, t2) :: bs =>
-      o1 == o2 && s1 == s2 && ReprCNicheTree.beq t1 t2 && ReprCNicheTree.beqFieldList as bs
-    | _, _ => false
-end
-
-instance : BEq ReprCNicheTree := ⟨ReprCNicheTree.beq⟩
-instance : Inhabited ReprCNicheTree := ⟨.none⟩
-
-def ReprCNicheTree.mkArray : ReprCNicheTree → ReprCNicheTree
-  | .none => .none
-  | t => .array t
-
-def ReprCNicheTree.mkFields (fs : List (Int × Int × ReprCNicheTree)) : ReprCNicheTree :=
-  if fs.all (fun (_, _, t) => t == .none) then .none else .fields fs
-
-def ReprCNicheTree.mkSinglePayload : ReprCNicheTree → ReprCNicheTree
-  | .none => .none
-  | t => .singlePayload t
-
-def normNicheTrees (ts : List ReprCNicheTree) : List ReprCNicheTree :=
-  if ts.all (· == .none) then [] else ts
 
 /-- Pure byte-size helper for `MiniRust.Ty` parameterized only by pointer width in bytes
     (shared by `LLBC/Oracle.lean` and `Poly/Monomorphize.lean`). -/
@@ -806,371 +759,6 @@ def discTargetInhabited? (variants : SpecMap Int Variant) (d : Discriminator)
           | _ => none
         | some false => discTargetInhabited? variants c fuel') init
 
-/-- Compute `rustc`'s `Scalar` `WrappingRange` (as normalized unsigned `[lo, hi)` intervals
-    in `[0, 2^(8*size))`) for the scalar occupying byte range `[off, off + size)` inside `ty`,
-    honoring any `ReprCNicheTree` overrides from `#[repr(C)]` / niche enums with uninhabited variants
-    (`R15-M2`, `R16-H2`, `C2-3`). -/
-def scalarRangeAtOffsetWithTree? (ptrBytes : Int) (ty : Ty) (tree : ReprCNicheTree)
-    (off size : Int) (fuel : Nat := 64) : Option (List (Int × Int)) :=
-  match fuel with
-  | 0 => none
-  | fuel' + 1 =>
-    if size ≤ 0 || size > 16 then none
-    else
-      let bits : Nat := (8 * size).toNat
-      let modVal : Int := (2 : Int) ^ bits
-      match tree with
-      | .enumTag tOff tSz ivs | .nicheEnum tOff tSz ivs =>
-        if tOff == off && tSz == size then some ivs
-        else scalarRangeAtOffsetWithTree? ptrBytes ty .none off size fuel'
-      | _ =>
-        match ty with
-        | .Int it =>
-          if off == 0 && it.size.bytes == size then some [(0, modVal)] else none
-        | .Bool =>
-          if off == 0 && size == 1 then some [(0, 2)] else none
-        | .Ptr pt =>
-          if off == 0 && size == ptrBytes then
-            match pt with
-            | .Raw .None | .Raw .ElementCount | .Raw (.VTablePointer _) => some [(0, modVal)]
-            | .Ref _ _ | .Box _ | .FnPtr | .VTablePtr _ => some [(1, modVal)]
-          else if off == ptrBytes && size == ptrBytes then
-            match pt with
-            | .Raw (.VTablePointer _)
-            | .Ref _ { layout := .TraitObject _, .. }
-            | .Box { layout := .TraitObject _, .. } => some [(1, modVal)]
-            | .Raw .ElementCount | .Ref _ _ | .Box _ => some [(0, modVal)]
-            | _ => none
-          else none
-        | .PatternedPrim inner pat =>
-          match scalarRangeAtOffsetWithTree? ptrBytes inner tree off size fuel' with
-          | none => none
-          | some baseIvs =>
-            let after := match pat with
-              | .PatternedPtrNonNull =>
-                if off == 0 && size == ptrBytes then subtractInterval baseIvs 0 1 else baseIvs
-              | .PatternedInt niches =>
-                niches.foldl (fun acc (lo, hi) =>
-                  (normSignedRange modVal lo hi).foldl (fun a (nlo, nhi) => subtractInterval a nlo nhi) acc) baseIvs
-            some (wrappingRangeIntervals modVal after)
-        | .Union _ _ sz _ =>
-          if 0 ≤ off && off + size ≤ sz.bytes then some [(0, modVal)] else none
-        | .Tuple flds _ none =>
-          let fieldTrees? : Option (List (Int × Int × ReprCNicheTree)) := match tree with
-            | .fields fs => if fs.length == flds.length then some fs else none
-            | _ => none
-          (flds.zipIdx).findSome? fun ((foff, fty), idx) =>
-            match tySizeBytes? ptrBytes fty with
-            | some fsz =>
-              if foff.bytes ≤ off && off + size ≤ foff.bytes + fsz then
-                let fTree := match fieldTrees? with
-                  | some fs => (fs[idx]?).map (·.2.2) |>.getD .none
-                  | none => .none
-                scalarRangeAtOffsetWithTree? ptrBytes fty fTree (off - foff.bytes) size fuel'
-              else none
-            | none => none
-        | .Array elem cnt =>
-          match tySizeBytes? ptrBytes elem with
-          | some esz =>
-            if cnt > 0 && esz > 0 then
-              let idx := off / esz
-              let rem := off % esz
-              if 0 ≤ off && idx < cnt && rem + size ≤ esz then
-                let eTree := match tree with | .array et => et | _ => .none
-                scalarRangeAtOffsetWithTree? ptrBytes elem eTree rem size fuel'
-              else none
-            else none
-          | none => none
-        | .Enum vmap _ disc _ _ =>
-          let inhabVars? := vmap.entries.foldr (fun entry acc =>
-            match acc, tyLayoutInhabited? entry.2.ty fuel' with
-            | some rest, some true => some (entry :: rest)
-            | some rest, some false => some rest
-            | _, _ => none) (some [])
-          match inhabVars? with
-          | none => none
-          | some inhabVars =>
-            if inhabVars.isEmpty then
-              match disc with
-              | .Branch dOff dTy .Invalid _ =>
-                if dOff.bytes == off && dTy.size.bytes == size then some [(0, 1)] else some []
-              | _ => some []
-            else if inhabVars.length == 1 && (disc matches .Known _) then
-              match inhabVars with
-              | [(_, v)] =>
-                if v.tagger.entries.isEmpty then
-                  let innerTree := match tree with | .singlePayload it => it | _ => .none
-                  scalarRangeAtOffsetWithTree? ptrBytes v.ty innerTree off size fuel'
-                else
-                  match v.tagger.entries.find? fun (toff, (ity, _)) => toff.bytes == off && ity.size.bytes == size with
-                  | some (_, (_, tv)) =>
-                    let u := ((tv % modVal) + modVal) % modVal
-                    some [(u, u + 1)]
-                  | none => scalarRangeAtOffsetWithTree? ptrBytes v.ty .none off size fuel'
-              | _ => none
-            else
-              match inhabVars, disc with
-              | [(_, v)], _ =>
-                if !v.tagger.entries.isEmpty then
-                  match v.tagger.entries.find? fun (toff, (ity, _)) => toff.bytes == off && ity.size.bytes == size with
-                  | some (_, (_, tv)) =>
-                    let u := ((tv % modVal) + modVal) % modVal
-                    some [(u, u + 1)]
-                  | none => scalarRangeAtOffsetWithTree? ptrBytes v.ty .none off size fuel'
-                else
-                  match disc with
-                  | .Branch dOff dTy fb children =>
-                    if dOff.bytes == off && dTy.size.bytes == size then
-                      let childIvs? := children.entries.foldlM (fun acc ((lo, hi), child) =>
-                        match discTargetInhabited? vmap child fuel' with
-                        | some true => some (acc ++ normSignedRange modVal lo hi)
-                        | some false => some acc
-                        | none => none) []
-                      match childIvs? with
-                      | none => none
-                      | some childIvs =>
-                        match fb with
-                        | .Invalid => some (wrappingRangeIntervals modVal childIvs)
-                        | .Known ud =>
-                          match vmap.get ud with
-                          | some uvar =>
-                            match tyLayoutInhabited? uvar.ty fuel' with
-                            | none => none
-                            | some false => some (wrappingRangeIntervals modVal childIvs)
-                            | some true =>
-                              match scalarRangeAtOffsetWithTree? ptrBytes uvar.ty .none off size fuel' with
-                              | some uIvs => some (wrappingRangeIntervals modVal (uIvs ++ childIvs))
-                              | none => none
-                          | none => some (wrappingRangeIntervals modVal childIvs)
-                        | _ => none
-                    else none
-                  | _ => none
-              | _, .Branch dOff dTy fb children =>
-                if dOff.bytes == off && dTy.size.bytes == size then
-                  let childIvs? := children.entries.foldlM (fun acc ((lo, hi), child) =>
-                    match discTargetInhabited? vmap child fuel' with
-                    | some true => some (acc ++ normSignedRange modVal lo hi)
-                    | some false => some acc
-                    | none => none) []
-                  match childIvs? with
-                  | none => none
-                  | some childIvs =>
-                    match fb with
-                    | .Invalid => some (wrappingRangeIntervals modVal childIvs)
-                    | .Known ud =>
-                      match vmap.get ud with
-                      | some uvar =>
-                        match tyLayoutInhabited? uvar.ty fuel' with
-                        | none => none
-                        | some false => some (wrappingRangeIntervals modVal childIvs)
-                        | some true =>
-                          match scalarRangeAtOffsetWithTree? ptrBytes uvar.ty .none off size fuel' with
-                          | some uIvs => some (wrappingRangeIntervals modVal (uIvs ++ childIvs))
-                          | none => none
-                      | none => some (wrappingRangeIntervals modVal childIvs)
-                    | _ => none
-                else none
-              | _, _ => none
-        | _ => none
-
-/-- Compute the `ReprCNicheTree` for a `#[repr(C)]` enum from its `MiniRust.Ty` and ALL
-    declared discriminants (including uninhabited variants). Collapses to `.none` when the
-    declared-discriminant `WrappingRange` matches the inhabited-only `MiniRust.Ty` range. -/
-def computeReprCEnumNicheTree (ptrBytes : Int) (monoTy : Ty)
-    (declaredDiscs : List Int) (fallbackTagTy? : Option IntType) : ReprCNicheTree :=
-  if !tyLayoutInhabited monoTy then .none
-  else match monoTy with
-  | .Enum vmap discTy disc _ _ =>
-    let tagInfo? : Option (Int × IntType) := match disc with
-      | .Branch tOff it _ _ => some (tOff.bytes, it)
-      | _ =>
-        let inhabVars := vmap.entries.filter fun (_, v) => tyLayoutInhabited v.ty
-        match inhabVars with
-        | [(_, v)] =>
-          match v.tagger.entries with
-          | (tOff, (it, _)) :: _ => some (tOff.bytes, it)
-          | [] => (fallbackTagTy? <|> some discTy).map fun it => (0, it)
-        | _ => (fallbackTagTy? <|> some discTy).map fun it => (0, it)
-    match tagInfo? with
-    | none => .none
-    | some (tagOff, tagIntTy) =>
-      let tagBytes := tagIntTy.size.bytes
-      let bits := 8 * tagBytes.toNat
-      if bits == 0 || bits > 128 then .none
-      else
-        let modVal : Int := (2 : Int) ^ bits
-        let declIvs := declaredDiscs.map fun tv =>
-          let u := ((tv % modVal) + modVal) % modVal
-          (u, u + 1)
-        let cIvs := wrappingRangeIntervals modVal declIvs
-        let mIvs := scalarRangeAtOffsetWithTree? ptrBytes monoTy .none tagOff tagBytes
-        if some cIvs == mIvs then .none
-        else .enumTag tagOff tagBytes cIvs
-  | _ => .none
-
-/-- Compute the `ReprCNicheTree` for a multi-variant niche-encoded enum whose untagged variant's
-    payload has `untaggedPayloadTree != .none`. Collapses to `.none` when the resulting
-    `WrappingRange` at `tagOff` agrees with `MiniRust.Ty` alone. -/
-def computeMultiNicheEnumTree (ptrBytes : Int) (monoTy : Ty)
-    (untaggedPayloadTree : ReprCNicheTree) : ReprCNicheTree :=
-  if untaggedPayloadTree == .none then .none
-  else match monoTy with
-  | .Enum vmap _ (.Branch tagOff tagIntTy (.Known untaggedDisc) children) _ _ =>
-    let tagBytes := tagIntTy.size.bytes
-    let bits := 8 * tagBytes.toNat
-    if bits == 0 || bits > 128 then .none
-    else
-      match vmap.get untaggedDisc with
-      | none => .none
-      | some uvar =>
-        if !tyLayoutInhabited uvar.ty then .none
-        else
-          let modVal : Int := (2 : Int) ^ bits
-          let childIvs := children.entries.foldl (fun acc ((lo, hi), child) =>
-            if discTargetInhabited vmap child then
-              acc ++ normSignedRange modVal lo hi
-            else acc) []
-          match scalarRangeAtOffsetWithTree? ptrBytes uvar.ty untaggedPayloadTree tagOff.bytes tagBytes with
-          | none => .none
-          | some uWith =>
-            let combWith := wrappingRangeIntervals modVal (uWith ++ childIvs)
-            let combPlain? := (scalarRangeAtOffsetWithTree? ptrBytes uvar.ty .none tagOff.bytes tagBytes).map
-              fun uPlain => wrappingRangeIntervals modVal (uPlain ++ childIvs)
-            if some combWith == combPlain? then .none
-            else .nicheEnum tagOff.bytes tagBytes combWith
-  | _ => .none
-
-/-- Model of `rustc`'s `check_validity_requirement(ValidityRequirement::Zero)` /
-    `TyAndLayout::might_permit_raw_init(InitKind::Zero)` (`R13-H3`, `R14-H1`, `R15-M2`, `R16-H2`),
-    using `ReprCNicheTree` for exact `#[repr(C)]` uninhabited-variant `WrappingRange` semantics
-    across arbitrary struct/array/tuple/single-enum/nested-niche-enum compositions. -/
-def tyMightPermitZeroInitWithTree (ptrBytes : Int) (ty : Ty) (tree : ReprCNicheTree)
-    (fuel : Nat := 64) : Option Bool :=
-  match fuel with
-  | 0 => none
-  | fuel' + 1 =>
-    match tyLayoutInhabited? ty fuel with
-    | none => none
-    | some false => some false
-    | some true =>
-      match tree with
-      | .enumTag _ _ ivs | .nicheEnum _ _ ivs =>
-        some (ivs.any fun (lo, hi) => lo == 0 && 0 < hi)
-      | _ =>
-        match ty with
-        | .Int _ | .Bool | .Union _ _ _ _ => some true
-        | .Ptr pt =>
-          match pt with
-          | .Raw .None | .Raw .ElementCount => some true
-          | .Raw (.VTablePointer _) | .Ref _ _ | .Box _ | .FnPtr | .VTablePtr _ => some false
-        | .PatternedPrim inner pat =>
-          match tyMightPermitZeroInitWithTree ptrBytes inner tree fuel' with
-          | some false => some false
-          | none => none
-          | some true =>
-            match pat with
-            | .PatternedPtrNonNull => some false
-            | .PatternedInt niches => some (!(niches.any fun (lo, hi) => lo ≤ 0 && 0 < hi))
-        | .Array _ _ => some true
-        | .Tuple fields _ unsized =>
-          if unsized.isSome then none
-          else
-            let fieldTrees? : Option (List (Int × Int × ReprCNicheTree)) := match tree with
-              | .fields fs => if fs.length == fields.length then some fs else none
-              | _ => none
-            (fields.zipIdx).foldl (fun acc ((_, fty), idx) =>
-              match acc with
-              | some false => some false
-              | none => none
-              | some true =>
-                let fTree := match fieldTrees? with
-                  | some fs => (fs[idx]?).map (·.2.2) |>.getD .none
-                  | none => .none
-                tyMightPermitZeroInitWithTree ptrBytes fty fTree fuel') (some true)
-        | .Enum variants _ disc _ _ =>
-          let inhabVars? := variants.entries.foldr (fun entry acc =>
-            match acc, tyLayoutInhabited? entry.2.ty fuel' with
-            | some rest, some true => some (entry :: rest)
-            | some rest, some false => some rest
-            | _, _ => none) (some [])
-          match inhabVars? with
-          | none => none
-          | some inhabVars =>
-            if inhabVars.isEmpty then
-              some false
-            else if inhabVars.length == 1 && (disc matches .Known _) then
-              match inhabVars with
-              | [(_, v)] =>
-                if v.tagger.entries.isEmpty then
-                  let innerTree := match tree with | .singlePayload it => it | _ => .none
-                  tyMightPermitZeroInitWithTree ptrBytes v.ty innerTree fuel'
-                else
-                  some (v.tagger.entries.all fun (_, (_, tv)) => tv == 0)
-              | _ => some false
-            else
-              let evalBranch (tagOff : Offset) (tagIntTy : IntType) (fb : Discriminator)
-                  (children : SpecMap (Int × Int) Discriminator) : Option Bool :=
-                let explicitZeroInhab? : Option Bool :=
-                  match children.entries.find? (fun ((lo, hi), _) => lo ≤ 0 && 0 < hi) with
-                  | some (_, child) =>
-                    match evalDiscZeroFuel? child fuel' with
-                    | none => none
-                    | some none => some false
-                    | some (some d) =>
-                      match variants.get d with
-                      | some v => tyLayoutInhabited? v.ty fuel'
-                      | none => some false
-                  | none => some false
-                match explicitZeroInhab? with
-                | none => none
-                | some true => some true
-                | some false =>
-                  let bits := 8 * tagIntTy.size.bytes.toNat
-                  if bits == 0 || bits > 128 then some true
-                  else
-                    let modVal : Int := (2 : Int) ^ bits
-                    let childIvs? := children.entries.foldlM (fun acc ((lo, hi), child) =>
-                      match discTargetInhabited? variants child fuel' with
-                      | some true => some (acc ++ normSignedRange modVal lo hi)
-                      | some false => some acc
-                      | none => none) []
-                    match childIvs? with
-                    | none => none
-                    | some childIvs =>
-                      match fb with
-                      | .Invalid => some (wrappingRangeIntervalsPermitsZero tagIntTy childIvs)
-                      | .Known untaggedDisc =>
-                        match variants.get untaggedDisc with
-                        | some uvar =>
-                          match tyLayoutInhabited? uvar.ty fuel' with
-                          | none => none
-                          | some false => some (wrappingRangeIntervalsPermitsZero tagIntTy childIvs)
-                          | some true =>
-                            match scalarRangeAtOffsetWithTree? ptrBytes uvar.ty .none tagOff.bytes tagIntTy.size.bytes fuel' with
-                            | some uIvs => some (wrappingRangeIntervalsPermitsZero tagIntTy (uIvs ++ childIvs))
-                            | none => some true
-                        | none => some (wrappingRangeIntervalsPermitsZero tagIntTy childIvs)
-                      | _ => some true
-              let evalZeroDisc : Option Bool :=
-                match evalDiscZeroFuel? disc fuel' with
-                | none => none
-                | some none => some false
-                | some (some d) =>
-                  match variants.get d with
-                  | some v => tyLayoutInhabited? v.ty fuel'
-                  | none => some false
-              match inhabVars, disc with
-              | [(_, v)], _ =>
-                if !v.tagger.entries.isEmpty then
-                  some (v.tagger.entries.all fun (_, (_, tv)) => tv == 0)
-                else
-                  match disc with
-                  | .Branch tagOff tagIntTy fb children => evalBranch tagOff tagIntTy fb children
-                  | _ => evalZeroDisc
-              | _, .Branch tagOff tagIntTy fb children => evalBranch tagOff tagIntTy fb children
-              | _, _ => evalZeroDisc
-        | .Slice _ | .TraitObject _ => none
-
 /-- Statically certified `core::marker::Destruct` witness for an associated type binding
     `Trait::Assoc = ConcreteTy` inside a `dyn Trait<Assoc = ConcreteTy>` trait object. -/
 inductive AssocDestructInfo where
@@ -1179,45 +767,91 @@ inductive AssocDestructInfo where
   | unknown
   deriving Repr, Inhabited, BEq
 
-/-- Nominal type key shared identically between `LLBC/Oracle.lean` and `Poly/Monomorphize.lean`
-    to disambiguate diamond `dyn` generic supertraits (`Base<u8>` vs `Base<u64>`, `Base<Tag1>`
-    vs `Base<Tag2>`, `R25-H3`). Erased/untracked constructs (`FnDef`, `FnPtr`, `RawPtr`,
-    `DynTrait`, floats, unresolved projections) map to `.unknown`. -/
-inductive NominalTyKey where
-  | int (it : IntType)
-  | bool
-  | char
-  | rawByte
-  | never
-  | ref (mutbl : Mutability) (pointee : NominalTyKey)
-  | box (pointee : NominalTyKey) (alloc : Option NominalTyKey)
-  | nonNull (pointee : NominalTyKey)
-  | dynMetadata (pointee : NominalTyKey)
-  | array (elem : NominalTyKey) (len : Int)
-  | slice (elem : NominalTyKey)
-  | pattern (base : NominalTyKey) (pat : Option PrimPattern)
-  | ptrMetadata (pointee : NominalTyKey)
-  | adt (declId : Nat) (tyArgs : List NominalTyKey) (constArgs : List Int)
-  | unknown
-  deriving Repr, Inhabited
+mutual
+  inductive FnDefKey where
+    | fun (funId : Nat) (tyArgs : List NominalTyKey) (constArgs : List Int)
+    | trait (traitId : Nat) (methodId : Nat) (selfKey : Option NominalTyKey)
+            (tyArgs : List NominalTyKey) (constArgs : List Int)
+    | builtin (tag : String) (tyArgs : List NominalTyKey) (constArgs : List Int)
+    | generic
+    deriving Repr
+
+  /-- Complete collision-free nominal type key shared between `LLBC/Oracle.lean` and
+      `Poly/Monomorphize.lean` (`Phase 2`). -/
+  inductive NominalTyKey where
+    | int (it : IntType) (isPtrSized : Bool := false)
+    | bool
+    | char
+    | rawByte
+    | never
+    | str
+    | ref (mutbl : Mutability) (pointee : NominalTyKey)
+    | rawPtr (mutbl : Mutability) (pointee : NominalTyKey)
+    | box (pointee : NominalTyKey) (alloc : Option NominalTyKey)
+    | nonNull (pointee : NominalTyKey)
+    | dynMetadata (pointee : NominalTyKey)
+    | vtablePtr (traitId : Nat)
+    | fnDef (key : FnDefKey)
+    | fnPtr (abi : String) (inputs : List NominalTyKey) (output? : Option NominalTyKey)
+            (boundRegions : Nat := 0)
+    | array (elem : NominalTyKey) (len : Int)
+    | slice (elem : NominalTyKey)
+    | pattern (base : NominalTyKey) (pat : Option PrimPattern)
+    | ptrMetadata (pointee : NominalTyKey)
+    | dynTrait (traitId : Nat)
+               (isFreeze : Bool) (isUnpin : Bool)
+               (rawUnpin : Bool) (rawUnsafeUnpin : Bool)
+               (autoTraitIds : List Nat)
+               (assocs : List (Nat × Nat × List Nat × Option NominalTyKey))
+               (assocTraitArgs : List (Option (List NominalTyKey × List Int)))
+    | adt (declId : Nat) (tyArgs : List NominalTyKey) (constArgs : List Int)
+    | float (name : String)
+    | unsupported (msg : String)
+    | unknown
+    deriving Repr
+end
+
+instance : Inhabited FnDefKey := ⟨.generic⟩
+instance : Inhabited NominalTyKey := ⟨.unknown⟩
 
 mutual
+  def FnDefKey.beq : FnDefKey → FnDefKey → Bool
+    | .fun f1 ts1 cs1, .fun f2 ts2 cs2 =>
+      f1 == f2 && cs1 == cs2 && NominalTyKey.beqList ts1 ts2
+    | .trait t1 m1 s1 ts1 cs1, .trait t2 m2 s2 ts2 cs2 =>
+      t1 == t2 && m1 == m2 && NominalTyKey.beqOpt s1 s2 && cs1 == cs2 && NominalTyKey.beqList ts1 ts2
+    | .builtin g1 ts1 cs1, .builtin g2 ts2 cs2 =>
+      g1 == g2 && cs1 == cs2 && NominalTyKey.beqList ts1 ts2
+    | .generic, .generic => true
+    | _, _ => false
+
   def NominalTyKey.beq : NominalTyKey → NominalTyKey → Bool
-    | .int a, .int b => a == b
+    | .int a pa, .int b pb => a == b && pa == pb
     | .bool, .bool => true
     | .char, .char => true
     | .rawByte, .rawByte => true
     | .never, .never => true
+    | .str, .str => true
     | .ref m1 p1, .ref m2 p2 => m1 == m2 && NominalTyKey.beq p1 p2
+    | .rawPtr m1 p1, .rawPtr m2 p2 => m1 == m2 && NominalTyKey.beq p1 p2
     | .box p1 a1, .box p2 a2 => NominalTyKey.beq p1 p2 && NominalTyKey.beqOpt a1 a2
     | .nonNull p1, .nonNull p2 => NominalTyKey.beq p1 p2
     | .dynMetadata p1, .dynMetadata p2 => NominalTyKey.beq p1 p2
+    | .vtablePtr t1, .vtablePtr t2 => t1 == t2
+    | .fnDef k1, .fnDef k2 => FnDefKey.beq k1 k2
+    | .fnPtr a1 i1 o1 b1, .fnPtr a2 i2 o2 b2 =>
+      a1 == a2 && b1 == b2 && NominalTyKey.beqList i1 i2 && NominalTyKey.beqOpt o1 o2
     | .array e1 l1, .array e2 l2 => l1 == l2 && NominalTyKey.beq e1 e2
     | .slice e1, .slice e2 => NominalTyKey.beq e1 e2
     | .pattern b1 p1, .pattern b2 p2 => p1 == p2 && NominalTyKey.beq b1 b2
     | .ptrMetadata p1, .ptrMetadata p2 => NominalTyKey.beq p1 p2
+    | .dynTrait t1 f1 u1 ru1 ruu1 at1 as1 ata1, .dynTrait t2 f2 u2 ru2 ruu2 at2 as2 ata2 =>
+      t1 == t2 && f1 == f2 && u1 == u2 && ru1 == ru2 && ruu1 == ruu2 && at1 == at2 &&
+      NominalTyKey.beqAssocList as1 as2 && NominalTyKey.beqAssocTraitArgs ata1 ata2
     | .adt d1 ts1 cs1, .adt d2 ts2 cs2 =>
       d1 == d2 && cs1 == cs2 && NominalTyKey.beqList ts1 ts2
+    | .float n1, .float n2 => n1 == n2
+    | .unsupported m1, .unsupported m2 => m1 == m2
     | .unknown, .unknown => true
     | _, _ => false
 
@@ -1230,138 +864,204 @@ mutual
     | [], [] => true
     | a :: as, b :: bs => NominalTyKey.beq a b && NominalTyKey.beqList as bs
     | _, _ => false
+
+  def NominalTyKey.beqAssocList :
+      List (Nat × Nat × List Nat × Option NominalTyKey) →
+      List (Nat × Nat × List Nat × Option NominalTyKey) → Bool
+    | [], [] => true
+    | (t1, a1, sp1, v1) :: r1, (t2, a2, sp2, v2) :: r2 =>
+      t1 == t2 && a1 == a2 && sp1 == sp2 && NominalTyKey.beqOpt v1 v2 && NominalTyKey.beqAssocList r1 r2
+    | _, _ => false
+
+  def NominalTyKey.beqAssocTraitArgs :
+      List (Option (List NominalTyKey × List Int)) →
+      List (Option (List NominalTyKey × List Int)) → Bool
+    | [], [] => true
+    | none :: r1, none :: r2 => NominalTyKey.beqAssocTraitArgs r1 r2
+    | some (ts1, cs1) :: r1, some (ts2, cs2) :: r2 =>
+      cs1 == cs2 && NominalTyKey.beqList ts1 ts2 && NominalTyKey.beqAssocTraitArgs r1 r2
+    | _, _ => false
 end
 
+instance : BEq FnDefKey := ⟨FnDefKey.beq⟩
 instance : BEq NominalTyKey := ⟨NominalTyKey.beq⟩
 
 mutual
+  def FnDefKey.hash : FnDefKey → UInt64
+    | .fun fid ts cs => mixHash 1 (mixHash (hash fid) (mixHash (NominalTyKey.hashList ts) (hash cs)))
+    | .trait tid mid sk ts cs =>
+      mixHash 2 (mixHash (hash tid) (mixHash (hash mid) (mixHash (NominalTyKey.hashOpt sk) (mixHash (NominalTyKey.hashList ts) (hash cs)))))
+    | .builtin tag ts cs => mixHash 3 (mixHash (hash tag) (mixHash (NominalTyKey.hashList ts) (hash cs)))
+    | .generic => 4
+
+  def NominalTyKey.hash : NominalTyKey → UInt64
+    | .int it ps => mixHash 1 (mixHash (hash it) (hash ps))
+    | .bool => 2
+    | .char => 3
+    | .rawByte => 4
+    | .never => 5
+    | .str => 6
+    | .ref m p => mixHash 7 (mixHash (hash m) (NominalTyKey.hash p))
+    | .rawPtr m p => mixHash 8 (mixHash (hash m) (NominalTyKey.hash p))
+    | .box p a => mixHash 9 (mixHash (NominalTyKey.hash p) (NominalTyKey.hashOpt a))
+    | .nonNull p => mixHash 10 (NominalTyKey.hash p)
+    | .dynMetadata p => mixHash 11 (NominalTyKey.hash p)
+    | .vtablePtr tid => mixHash 12 (hash tid)
+    | .fnDef k => mixHash 13 (FnDefKey.hash k)
+    | .fnPtr abi ins out br =>
+      mixHash 14 (mixHash (hash abi) (mixHash (NominalTyKey.hashList ins) (mixHash (NominalTyKey.hashOpt out) (hash br))))
+    | .array e l => mixHash 15 (mixHash (NominalTyKey.hash e) (hash l))
+    | .slice e => mixHash 16 (NominalTyKey.hash e)
+    | .pattern b p => mixHash 17 (mixHash (NominalTyKey.hash b) (hash p))
+    | .ptrMetadata p => mixHash 18 (NominalTyKey.hash p)
+    | .dynTrait tid f u ru ruu ats as ata =>
+      mixHash 19 (mixHash (hash tid) (mixHash (hash f) (mixHash (hash u) (mixHash (hash ru) (mixHash (hash ruu)
+        (mixHash (hash ats) (mixHash (NominalTyKey.hashAssocList as) (NominalTyKey.hashAssocTraitArgs ata))))))))
+    | .adt did ts cs => mixHash 20 (mixHash (hash did) (mixHash (NominalTyKey.hashList ts) (hash cs)))
+    | .float n => mixHash 21 (hash n)
+    | .unsupported m => mixHash 22 (hash m)
+    | .unknown => 23
+
+  def NominalTyKey.hashOpt : Option NominalTyKey → UInt64
+    | none => 0
+    | some k => mixHash 1 (NominalTyKey.hash k)
+
+  def NominalTyKey.hashList : List NominalTyKey → UInt64
+    | [] => 0
+    | k :: ks => mixHash (NominalTyKey.hash k) (NominalTyKey.hashList ks)
+
+  def NominalTyKey.hashAssocList : List (Nat × Nat × List Nat × Option NominalTyKey) → UInt64
+    | [] => 0
+    | (t, a, sp, v) :: rest =>
+      mixHash (mixHash (hash t) (mixHash (hash a) (mixHash (hash sp) (NominalTyKey.hashOpt v))))
+        (NominalTyKey.hashAssocList rest)
+
+  def NominalTyKey.hashAssocTraitArgs : List (Option (List NominalTyKey × List Int)) → UInt64
+    | [] => 0
+    | none :: rest => mixHash 1 (NominalTyKey.hashAssocTraitArgs rest)
+    | some (ts, cs) :: rest =>
+      mixHash (mixHash 2 (mixHash (NominalTyKey.hashList ts) (hash cs))) (NominalTyKey.hashAssocTraitArgs rest)
+end
+
+instance : Hashable FnDefKey := ⟨FnDefKey.hash⟩
+instance : Hashable NominalTyKey := ⟨NominalTyKey.hash⟩
+
+mutual
+  def FnDefKey.isConcrete : FnDefKey → Bool
+    | .generic => false
+    | .fun _ ts _ | .builtin _ ts _ => NominalTyKey.allConcrete ts
+    | .trait _ _ sk ts _ =>
+      (match sk with | some s => s.isConcrete | none => true) && NominalTyKey.allConcrete ts
+
   def NominalTyKey.isConcrete : NominalTyKey → Bool
-    | .unknown => false
-    | .int _ | .bool | .char | .rawByte | .never => true
-    | .ref _ p | .nonNull p | .dynMetadata p | .array p _ | .slice p
+    | .unknown | .unsupported _ => false
+    | .int _ _ | .bool | .char | .rawByte | .never | .str | .vtablePtr _ | .float _ => true
+    | .ref _ p | .rawPtr _ p | .nonNull p | .dynMetadata p | .array p _ | .slice p
     | .pattern p _ | .ptrMetadata p => p.isConcrete
     | .box p a? => p.isConcrete && match a? with | some a => a.isConcrete | none => true
+    | .fnDef k => k.isConcrete
+    | .fnPtr _ ins out? _ =>
+      NominalTyKey.allConcrete ins && match out? with | some o => o.isConcrete | none => true
+    | .dynTrait _ _ _ _ _ _ as ata =>
+      NominalTyKey.allAssocConcrete as && NominalTyKey.allAssocTraitArgsConcrete ata
     | .adt _ ts _ => NominalTyKey.allConcrete ts
 
   def NominalTyKey.allConcrete : List NominalTyKey → Bool
     | [] => true
     | t :: rest => t.isConcrete && NominalTyKey.allConcrete rest
+
+  def NominalTyKey.allAssocConcrete :
+      List (Nat × Nat × List Nat × Option NominalTyKey) → Bool
+    | [] => true
+    | (_, _, _, v?) :: rest =>
+      (match v? with | some v => v.isConcrete | none => false) &&
+      NominalTyKey.allAssocConcrete rest
+
+  def NominalTyKey.allAssocTraitArgsConcrete :
+      List (Option (List NominalTyKey × List Int)) → Bool
+    | [] => true
+    | none :: rest => NominalTyKey.allAssocTraitArgsConcrete rest
+    | some (ts, _) :: rest =>
+      NominalTyKey.allConcrete ts && NominalTyKey.allAssocTraitArgsConcrete rest
 end
+
+inductive TraitArgKey where
+  | impl (implId : Nat) (tyArgs : List NominalTyKey) (constArgs : List Int)
+         (traitArgs : List (Option TraitArgKey))
+  | builtin (traitId : Nat) (assocs : List (Nat × NominalTyKey))
+  | dyn (traitId : Nat) (superPath : List Nat) (nonSelfArgs? : Option (List NominalTyKey × List Int))
+  deriving Repr
+
+instance : Inhabited TraitArgKey := ⟨.builtin 0 []⟩
+
+mutual
+  def TraitArgKey.beq : TraitArgKey → TraitArgKey → Bool
+    | .impl i1 ts1 cs1 trs1, .impl i2 ts2 cs2 trs2 =>
+      i1 == i2 && ts1 == ts2 && cs1 == cs2 && TraitArgKey.beqOptList trs1 trs2
+    | .builtin t1 as1, .builtin t2 as2 => t1 == t2 && as1 == as2
+    | .dyn t1 sp1 nsa1, .dyn t2 sp2 nsa2 => t1 == t2 && sp1 == sp2 && nsa1 == nsa2
+    | _, _ => false
+
+  def TraitArgKey.beqOpt : Option TraitArgKey → Option TraitArgKey → Bool
+    | none, none => true
+    | some a, some b => TraitArgKey.beq a b
+    | _, _ => false
+
+  def TraitArgKey.beqOptList : List (Option TraitArgKey) → List (Option TraitArgKey) → Bool
+    | [], [] => true
+    | a :: as, b :: bs => TraitArgKey.beqOpt a b && TraitArgKey.beqOptList as bs
+    | _, _ => false
+end
+
+instance : BEq TraitArgKey := ⟨TraitArgKey.beq⟩
+
+mutual
+  def TraitArgKey.hash : TraitArgKey → UInt64
+    | .impl iid ts cs trs =>
+      mixHash 1 (mixHash (Hashable.hash iid) (mixHash (Hashable.hash ts) (mixHash (Hashable.hash cs) (TraitArgKey.hashOptList trs))))
+    | .builtin tid as => mixHash 2 (mixHash (Hashable.hash tid) (Hashable.hash as))
+    | .dyn tid sp nsa => mixHash 3 (mixHash (Hashable.hash tid) (mixHash (Hashable.hash sp) (Hashable.hash nsa)))
+
+  def TraitArgKey.hashOpt : Option TraitArgKey → UInt64
+    | none => 0
+    | some k => mixHash 1 (TraitArgKey.hash k)
+
+  def TraitArgKey.hashOptList : List (Option TraitArgKey) → UInt64
+    | [] => 0
+    | k :: ks => mixHash (TraitArgKey.hashOpt k) (TraitArgKey.hashOptList ks)
+end
+
+instance : Hashable TraitArgKey := ⟨TraitArgKey.hash⟩
+
+/-- Strip trailing `none`s so entries with 0 clauses and entries whose clauses are all
+    ignored marker/destruct traits normalize identically to `[]`. -/
+def normTraitArgKeys (xs : List (Option TraitArgKey)) : List (Option TraitArgKey) :=
+  (xs.reverse.dropWhile Option.isNone).reverse
 
 abbrev DynTraitArgKey := List NominalTyKey × List Int
 
 def normDynAssocArgKeys (xs : List (Option DynTraitArgKey)) : List (Option DynTraitArgKey) :=
   if xs.all Option.isNone then [] else xs
 
-def normDynAssocValKeys (xs : List NominalTyKey) : List NominalTyKey :=
-  if xs.all (· == .unknown) then [] else xs
-
-def normDynAssocArgKeysList (xs : List (List (Option DynTraitArgKey))) :
-    List (List (Option DynTraitArgKey)) :=
-  if xs.all (fun ys => ys.all Option.isNone) then [] else xs
-
-def normDynAssocValKeysList (xs : List (List NominalTyKey)) :
-    List (List NominalTyKey) :=
-  if xs.all (fun ys => ys.all (· == .unknown)) then [] else xs
-
 private def dynAssocArgKeysMatch (a b : List (Option DynTraitArgKey)) : Bool :=
   normDynAssocArgKeys a == normDynAssocArgKeys b
-
-private def dynAssocValKeysMatch (a b : List NominalTyKey) : Bool :=
-  normDynAssocValKeys a == normDynAssocValKeys b
-
-/-- Recursive associated-type binding value carried inside `ResolvedTy.dynAssocs` whenever
-    `ty` is `.TraitObject _` (`R20-H2`, `R25-H3`). Enables arbitrarily nested
-    `dyn Wrap<Inner = dyn Base<Val = T>>` without erasing inner `dyn` bindings or colliding
-    `OracleEntry` / `MonoKey` keys. -/
-inductive DynAssocVal where
-  | val
-      (ty : Ty)
-      (pointee : PointeeInfo)
-      (isPointeeOnly : Bool)
-      (nicheTree : ReprCNicheTree)
-      (poTree : PointeeOnlyTree)
-      (dynAssocs : List (Nat × Nat × List Nat × Option DynAssocVal))
-      (dynAssocDestructs : List (Nat × Nat × List Nat × AssocDestructInfo))
-      (dynAssocArgKeys : List (Option DynTraitArgKey) := [])
-      (dynAssocValKeys : List NominalTyKey := [])
-      (nominalKey : NominalTyKey := .unknown)
-      (rawUnpin? : Option Bool := none)
-      (rawUnsafeUnpin? : Option Bool := none)
-  deriving Repr
-
-mutual
-  def DynAssocVal.beq : DynAssocVal → DynAssocVal → Bool
-    | .val t1 p1 po1 nt1 _ da1 _ ak1 vk1 nk1 ru1 ruu1, .val t2 p2 po2 nt2 _ da2 _ ak2 vk2 nk2 ru2 ruu2 =>
-      t1 == t2 && p1 == p2 && po1 == po2 && nt1 == nt2 &&
-      DynAssocVal.beqList da1 da2 && dynAssocArgKeysMatch ak1 ak2 &&
-      dynAssocValKeysMatch vk1 vk2 && nk1 == nk2 &&
-      ru1.getD p1.unpin == ru2.getD p2.unpin && ruu1.getD p1.unpin == ruu2.getD p2.unpin
-
-  def DynAssocVal.beqOpt : Option DynAssocVal → Option DynAssocVal → Bool
-    | none, none => true
-    | some a, some b => DynAssocVal.beq a b
-    | _, _ => false
-
-  def DynAssocVal.beqList :
-      List (Nat × Nat × List Nat × Option DynAssocVal) →
-      List (Nat × Nat × List Nat × Option DynAssocVal) → Bool
-    | [], [] => true
-    | (a1, b1, sp1, v1) :: r1, (a2, b2, sp2, v2) :: r2 =>
-      a1 == a2 && b1 == b2 && sp1 == sp2 && DynAssocVal.beqOpt v1 v2 && DynAssocVal.beqList r1 r2
-    | _, _ => false
-end
-
-instance : BEq DynAssocVal := ⟨DynAssocVal.beq⟩
-
-mutual
-  def DynAssocVal.beqExact : DynAssocVal → DynAssocVal → Bool
-    | .val t1 p1 po1 nt1 pt1 da1 dd1 ak1 vk1 nk1 ru1 ruu1, .val t2 p2 po2 nt2 pt2 da2 dd2 ak2 vk2 nk2 ru2 ruu2 =>
-      t1 == t2 && p1 == p2 && po1 == po2 && nt1 == nt2 && pt1 == pt2 &&
-      DynAssocVal.beqListExact da1 da2 && dd1 == dd2 &&
-      dynAssocArgKeysMatch ak1 ak2 && dynAssocValKeysMatch vk1 vk2 && nk1 == nk2 &&
-      ru1.getD p1.unpin == ru2.getD p2.unpin && ruu1.getD p1.unpin == ruu2.getD p2.unpin
-
-  def DynAssocVal.beqOptExact : Option DynAssocVal → Option DynAssocVal → Bool
-    | none, none => true
-    | some a, some b => DynAssocVal.beqExact a b
-    | _, _ => false
-
-  def DynAssocVal.beqListExact :
-      List (Nat × Nat × List Nat × Option DynAssocVal) →
-      List (Nat × Nat × List Nat × Option DynAssocVal) → Bool
-    | [], [] => true
-    | (a1, b1, sp1, v1) :: r1, (a2, b2, sp2, v2) :: r2 =>
-      a1 == a2 && b1 == b2 && sp1 == sp2 && DynAssocVal.beqOptExact v1 v2 && DynAssocVal.beqListExact r1 r2
-    | _, _ => false
-end
 
 structure ResolvedTy where
   ty : Ty
   pointee : PointeeInfo
   isPointeeOnly : Bool := false
-  /-- Structural `#[repr(C)]` uninhabited-variant `WrappingRange` tree (`R16-H2`, `R16-H3`).
-      Included in both `BEq ResolvedTy` and `OracleEntry.typeArgNicheTrees` so `#[repr(C)]`
-      and `#[repr(int)]` enums with identical `MiniRust.Ty` never collide in `LayoutOracle`,
-      `MonoKey`, vtables, or const caches. -/
-  nicheTree : ReprCNicheTree := .none
   /-- True ONLY for temporary Pass-1 cycle stubs inserted by `LayoutCompute.lean` (never for real
       `pointeeOnly` oracle entries, `R15-H1`). -/
   isCycleStub : Bool := false
-  /-- Structural `pointeeOnly` placeholder tree through zero-length arrays/structs/unions/enums
-      (`R16-H1`). Included in `ResolvedTy.beqExact` for monomorphization keys/caches. -/
-  poTree : PointeeOnlyTree := .plain
   /-- Associated-type bindings of a `.TraitObject _` (`dyn Trait<Assoc = T>`, `R20-H2`), empty for
       all non-`dyn` types. Included in both `BEq ResolvedTy` and `ResolvedTy.beqExact`. -/
-  dynAssocs : List (Nat × Nat × List Nat × Option DynAssocVal) := []
+  dynAssocs : List (Nat × Nat × List Nat × Option NominalTyKey) := []
   /-- Statically certified `Destruct` witnesses for `.TraitObject _` associated types (`R20-H2`).
       Ignored in `BEq ResolvedTy` (matching `ResolvedTraitRef.Dyn`) and included in `beqExact`. -/
   dynAssocDestructs : List (Nat × Nat × List Nat × AssocDestructInfo) := []
   /-- Non-Self trait generic argument keys parallel to `dynAssocs` for disambiguating diamond
       generic supertraits (`Base<u8>` vs `Base<u64>`, `R25-H3`). Empty means all `none`. -/
-  dynAssocArgKeys : List (Option DynTraitArgKey) := []
-  /-- Nominal type keys of the bound values parallel to `dynAssocs` (`R25-H3`). Empty means all `.unknown`. -/
-  dynAssocValKeys : List NominalTyKey := []
+  dynAssocTraitArgs : List (Option DynTraitArgKey) := []
   /-- Nominal type key of this resolved type for preserving type identity across `TypeVar`
       instantiations inside generic `dyn` supertrait args (`R25-H3`, `R26-H3`). Included in
       both `BEq ResolvedTy` and `ResolvedTy.beqExact`. -/
@@ -1383,34 +1083,18 @@ def ResolvedTy.rawMarkersOpt (r : ResolvedTy) : Option (Bool × Bool) :=
   let uu := r.isRawUnsafeUnpin
   if u == r.pointee.unpin && uu == r.pointee.unpin then none else some (u, uu)
 
-def ResolvedTy.toDynAssocVal (r : ResolvedTy) : DynAssocVal :=
-  .val r.ty r.pointee r.isPointeeOnly r.nicheTree r.poTree r.dynAssocs r.dynAssocDestructs
-    r.dynAssocArgKeys r.dynAssocValKeys r.nominalKey r.rawUnpin? r.rawUnsafeUnpin?
-
-def DynAssocVal.toResolvedTy : DynAssocVal → ResolvedTy
-  | .val ty pointee isPointeeOnly nicheTree poTree dynAssocs dynAssocDestructs dynAssocArgKeys dynAssocValKeys nominalKey rawUnpin? rawUnsafeUnpin? =>
-    { ty, pointee, isPointeeOnly, nicheTree, poTree, dynAssocs, dynAssocDestructs,
-      dynAssocArgKeys, dynAssocValKeys, nominalKey, rawUnpin?, rawUnsafeUnpin? }
-
-def normDynAssocs (xs : List (List (Nat × Nat × List Nat × Option DynAssocVal))) :
-    List (List (Nat × Nat × List Nat × Option DynAssocVal)) :=
-  if xs.all List.isEmpty then [] else xs
-
 instance : BEq ResolvedTy where
   beq a b :=
     a.ty == b.ty && a.pointee == b.pointee && a.isPointeeOnly == b.isPointeeOnly &&
-    a.nicheTree == b.nicheTree && DynAssocVal.beqList a.dynAssocs b.dynAssocs &&
-    dynAssocArgKeysMatch a.dynAssocArgKeys b.dynAssocArgKeys &&
-    dynAssocValKeysMatch a.dynAssocValKeys b.dynAssocValKeys &&
+    a.dynAssocs == b.dynAssocs &&
+    dynAssocArgKeysMatch a.dynAssocTraitArgs b.dynAssocTraitArgs &&
     a.nominalKey == b.nominalKey &&
     a.isRawUnpin == b.isRawUnpin && a.isRawUnsafeUnpin == b.isRawUnsafeUnpin
 
 def ResolvedTy.beqExact (a b : ResolvedTy) : Bool :=
   a.ty == b.ty && a.pointee == b.pointee && a.isPointeeOnly == b.isPointeeOnly &&
-  a.nicheTree == b.nicheTree && a.poTree == b.poTree &&
-  DynAssocVal.beqListExact a.dynAssocs b.dynAssocs && a.dynAssocDestructs == b.dynAssocDestructs &&
-  dynAssocArgKeysMatch a.dynAssocArgKeys b.dynAssocArgKeys &&
-  dynAssocValKeysMatch a.dynAssocValKeys b.dynAssocValKeys &&
+  a.dynAssocs == b.dynAssocs && a.dynAssocDestructs == b.dynAssocDestructs &&
+  dynAssocArgKeysMatch a.dynAssocTraitArgs b.dynAssocTraitArgs &&
   a.nominalKey == b.nominalKey &&
   a.isRawUnpin == b.isRawUnpin && a.isRawUnsafeUnpin == b.isRawUnsafeUnpin
 
@@ -1424,26 +1108,13 @@ private def assocListBeqExactAux : List (Nat × ResolvedTy) → List (Nat × Res
   | (k1, v1) :: as, (k2, v2) :: bs => k1 == k2 && v1.beqExact v2 && assocListBeqExactAux as bs
   | _, _ => false
 
-private def optResolvedTyBeqExact : Option ResolvedTy → Option ResolvedTy → Bool
-  | none, none => true
-  | some a, some b => a.beqExact b
-  | _, _ => false
-
-private def dynAssocListBeqExactAux :
-    List (Nat × Nat × List Nat × Option ResolvedTy) → List (Nat × Nat × List Nat × Option ResolvedTy) → Bool
-  | [], [] => true
-  | (a1, b1, sp1, v1) :: as, (a2, b2, sp2, v2) :: bs =>
-    a1 == a2 && b1 == b2 && sp1 == sp2 && optResolvedTyBeqExact v1 v2 && dynAssocListBeqExactAux as bs
-  | _, _ => false
-
 inductive ResolvedTraitRef where
   | Impl (implId : Nat) (tyArgs : List ResolvedTy) (constArgs : List Int)
       (traitArgs : List ResolvedTraitRef)
   | NoopDestruct
   /-- Concrete `core::marker::Destruct` clause projected out of an associated type of a `dyn Trait`
       whose drop glue cannot be statically certified (e.g., generic/opaque/boxed/unwitnessed ADT).
-      Compatible with any `Destruct` witness in `LayoutOracle` fallback matching (`destructCompat`),
-      and fails closed if ever dropped or queried by `needs_drop`. -/
+      Fails closed if ever dropped or queried by `needs_drop`. -/
   | UnknownDestruct
   /-- Non-marker, non-`Destruct` trait bound on a concrete associated type of a `dyn Trait`
       (`trait HasMagic { type Item: Magic; }` with `dyn HasMagic<Item = ConcreteTy>`, `R20-M1`).
@@ -1453,11 +1124,10 @@ inductive ResolvedTraitRef where
   | UnsupportedDynAssocBound (traitId : Nat)
   | Builtin (traitId : Nat) (assocTypes : List (Nat × ResolvedTy) := []) (isCopyClone : Bool := false)
   | Dyn (traitId : Nat) (typeArgs : List ResolvedTy := []) (constArgs : List Int := [])
-      (assocTypes : List (Nat × Nat × List Nat × Option ResolvedTy) := [])
+      (assocTypes : List (Nat × Nat × List Nat × Option NominalTyKey) := [])
       (assocDestructs : List (Nat × Nat × List Nat × AssocDestructInfo) := [])
       (superPath : List Nat := [])
-      (assocArgKeys : List (Option DynTraitArgKey) := [])
-      (assocValKeys : List NominalTyKey := [])
+      (assocTraitArgs : List (Option DynTraitArgKey) := [])
       (nonSelfArgKey? : Option DynTraitArgKey := none)
   deriving Repr
 
@@ -1532,6 +1202,14 @@ def lookupDynAssocWithArgs? {α : Type} (eq : α → α → Bool)
     (tid aid : Nat) (superPath : List Nat) (queryArgs? : Option DynTraitArgKey) : Option α :=
   (lookupDynAssocWithArgsKey? eq entries argKeys valKeys tid aid superPath queryArgs?).map Prod.fst
 
+def lookupDynAssocKey?
+    (entries : List (Nat × Nat × List Nat × Option NominalTyKey))
+    (argKeys : List (Option DynTraitArgKey))
+    (tid aid : Nat) (superPath : List Nat) (queryArgs? : Option DynTraitArgKey) :
+    Option NominalTyKey :=
+  let valKeys := entries.map fun (_, _, _, nk?) => nk?.getD .unknown
+  lookupDynAssocWithArgs? (· == ·) entries argKeys valKeys tid aid superPath queryArgs?
+
 /-- Look up `(traitId, assocId)` in a `dyn` `AssocDestructInfo` list, treating `.unknown` as a
     tombstone (`none`) so an uncertified sibling supertrait binding never silently falls back to
     another sibling's `.noop` or `.concreteImpl` (`R19-H1`). -/
@@ -1565,9 +1243,9 @@ mutual
     | .UnsupportedDynAssocBound t1, .UnsupportedDynAssocBound t2 => t1 == t2
     | .Builtin tid1 as1 cc1, .Builtin tid2 as2 cc2 =>
       tid1 == tid2 && as1 == as2 && cc1 == cc2
-    | .Dyn tid1 ts1 cs1 as1 _ sp1 ak1 vk1 nsk1, .Dyn tid2 ts2 cs2 as2 _ sp2 ak2 vk2 nsk2 =>
+    | .Dyn tid1 ts1 cs1 as1 _ sp1 ak1 nsk1, .Dyn tid2 ts2 cs2 as2 _ sp2 ak2 nsk2 =>
       tid1 == tid2 && ts1 == ts2 && cs1 == cs2 && as1 == as2 && sp1 == sp2 &&
-      dynAssocArgKeysMatch ak1 ak2 && dynAssocValKeysMatch vk1 vk2 && nsk1 == nsk2
+      dynAssocArgKeysMatch ak1 ak2 && nsk1 == nsk2
     | _, _ => false
 
   def ResolvedTraitRef.beqList : List ResolvedTraitRef → List ResolvedTraitRef → Bool
@@ -1577,10 +1255,9 @@ mutual
 end
 
 mutual
-  /-- Exact equality on `ResolvedTraitRef` including `ResolvedTy.nicheTree`, `poTree`,
-      `Dyn.assocDestructs`, `Dyn.superPath`, and `Dyn.assocArgKeys`/`assocValKeys`
-      (`R15-H2`, `R16-H1`, `R16-H3`, `R18-H1`, `R18-H3`, `R25-H3`),
-      used for monomorphization keys, vtable caches, drop shims, and const-init caches. -/
+  /-- Exact equality on `ResolvedTraitRef` including `Dyn.assocDestructs`, `Dyn.superPath`,
+      and `Dyn.assocTraitArgs`, used for monomorphization keys, vtable caches, drop shims, and
+      const-init caches. -/
   def ResolvedTraitRef.beqExact : ResolvedTraitRef → ResolvedTraitRef → Bool
     | .Impl id1 ts1 cs1 trs1, .Impl id2 ts2 cs2 trs2 =>
       id1 == id2 && resolvedTyListBeqExactAux ts1 ts2 && cs1 == cs2 && ResolvedTraitRef.beqListExact trs1 trs2
@@ -1589,10 +1266,10 @@ mutual
     | .UnsupportedDynAssocBound t1, .UnsupportedDynAssocBound t2 => t1 == t2
     | .Builtin tid1 as1 cc1, .Builtin tid2 as2 cc2 =>
       tid1 == tid2 && assocListBeqExactAux as1 as2 && cc1 == cc2
-    | .Dyn tid1 ts1 cs1 as1 ad1 sp1 ak1 vk1 nsk1, .Dyn tid2 ts2 cs2 as2 ad2 sp2 ak2 vk2 nsk2 =>
+    | .Dyn tid1 ts1 cs1 as1 ad1 sp1 ak1 nsk1, .Dyn tid2 ts2 cs2 as2 ad2 sp2 ak2 nsk2 =>
       tid1 == tid2 && resolvedTyListBeqExactAux ts1 ts2 && cs1 == cs2 &&
-      dynAssocListBeqExactAux as1 as2 && ad1 == ad2 && sp1 == sp2 &&
-      dynAssocArgKeysMatch ak1 ak2 && dynAssocValKeysMatch vk1 vk2 && nsk1 == nsk2
+      as1 == as2 && ad1 == ad2 && sp1 == sp2 &&
+      dynAssocArgKeysMatch ak1 ak2 && nsk1 == nsk2
     | _, _ => false
 
   def ResolvedTraitRef.beqListExact : List ResolvedTraitRef → List ResolvedTraitRef → Bool
@@ -1601,116 +1278,17 @@ mutual
     | _, _ => false
 end
 
-mutual
-  def ResolvedTraitRef.sameWitnessSkeleton : ResolvedTraitRef → ResolvedTraitRef → Bool
-    | .Impl id1 _ _ trs1, .Impl id2 _ _ trs2 =>
-      id1 == id2 && ResolvedTraitRef.sameWitnessSkeletonList trs1 trs2
-    | .Builtin tid1 _ _, .Builtin tid2 _ _ => tid1 == tid2
-    | .Dyn tid1 _ _ _ _ _ _ _ _, .Dyn tid2 _ _ _ _ _ _ _ _ => tid1 == tid2
-    | .NoopDestruct, .NoopDestruct => true
-    | .UnknownDestruct, .UnknownDestruct => true
-    | .UnsupportedDynAssocBound t1, .UnsupportedDynAssocBound t2 => t1 == t2
-    | _, _ => false
-
-  def ResolvedTraitRef.sameWitnessSkeletonList : List ResolvedTraitRef → List ResolvedTraitRef → Bool
-    | [], [] => true
-    | a :: as, b :: bs => a.sameWitnessSkeleton b && ResolvedTraitRef.sameWitnessSkeletonList as bs
-    | _, _ => false
-end
-
 instance : BEq ResolvedTraitRef := ⟨ResolvedTraitRef.beq⟩
 
-/-- Recursive witness tree preserving `BuiltinOrAuto.parentTraitRefs` across `TraitImpl`
-    arguments, `.Clause`, `.ParentClause`, `.ItemClause`, and `OracleEntry` boundaries
-    without altering `ResolvedTraitRef` constructor arities (`R44-C3-1`, `R44C2-3`). -/
-inductive TraitParentWitness where
-  | empty
-  | mk (builtinParents : List (ResolvedTraitRef × TraitParentWitness))
-       (implArgs : List TraitParentWitness)
-  deriving Repr
-
-namespace TraitParentWitness
-
-mutual
-  def isEmpty : TraitParentWitness → Bool
-    | .empty => true
-    | .mk bp ia => bp.isEmpty && listIsEmpty ia
-
-  def listIsEmpty : List TraitParentWitness → Bool
-    | [] => true
-    | w :: ws => isEmpty w && listIsEmpty ws
-end
-
-def builtinParentsList : TraitParentWitness → List (ResolvedTraitRef × TraitParentWitness)
-  | .empty => []
-  | .mk bp _ => bp
-
-def implArgsList : TraitParentWitness → List TraitParentWitness
-  | .empty => []
-  | .mk _ ia => ia
-
-def normList (ws : List TraitParentWitness) : List TraitParentWitness :=
-  if listIsEmpty ws then [] else ws
-
-def ofBuiltin (bp : List (ResolvedTraitRef × TraitParentWitness)) : TraitParentWitness :=
-  if bp.isEmpty then .empty else .mk bp []
-
-def ofImpl (ia : List TraitParentWitness) : TraitParentWitness :=
-  let ia' := normList ia
-  if ia'.isEmpty then .empty else .mk [] ia'
-
-mutual
-  def beqExact : TraitParentWitness → TraitParentWitness → Bool
-    | .empty, w2 => isEmpty w2
-    | .mk bp1 ia1, .empty => bp1.isEmpty && listIsEmpty ia1
-    | .mk bp1 ia1, .mk bp2 ia2 =>
-      beqBuiltinList bp1 bp2 && beqListExact ia1 ia2
-
-  def beqBuiltinList :
-      List (ResolvedTraitRef × TraitParentWitness) →
-      List (ResolvedTraitRef × TraitParentWitness) → Bool
-    | [], [] => true
-    | (r1, w1) :: rest1, (r2, w2) :: rest2 =>
-      r1.beqExact r2 && beqExact w1 w2 && beqBuiltinList rest1 rest2
-    | _, _ => false
-
-  def beqListExact : List TraitParentWitness → List TraitParentWitness → Bool
-    | [], ys => listIsEmpty ys
-    | xs, [] => listIsEmpty xs
-    | x :: xs, y :: ys => beqExact x y && beqListExact xs ys
-end
-
-end TraitParentWitness
-
-instance : BEq TraitParentWitness := ⟨TraitParentWitness.beqExact⟩
-instance : Inhabited TraitParentWitness := ⟨.empty⟩
-
 structure OracleEntry where
+  -- 4-field canonical lookup key:
   declId : Nat
-  name : String
-  typeArgs : List Ty
-  typeArgPointees : List PointeeInfo := []
-  typeArgPointeeOnly : List Bool := []
-  /-- Per-type-arg `ReprCNicheTree` descriptors distinguishing `#[repr(C)]` vs `#[repr(int)]`
-      enums with uninhabited variants that share identical `MiniRust.Ty` (`R16-H3`). Empty means
-      all `.none`. -/
-  typeArgNicheTrees : List ReprCNicheTree := []
-  /-- Per-type-arg nested `dyn` associated-type bindings distinguishing `dyn Trait<Assoc = T1>`
-      vs `dyn Trait<Assoc = T2>` in `OracleEntry` keys (`R20-H2`). Empty means all `[]`. -/
-  typeArgDynAssocs : List (List (Nat × Nat × List Nat × Option DynAssocVal)) := []
-  /-- Per-type-arg `dyn` non-Self trait generic arg keys distinguishing `dyn Sub<u8, u64>` vs
-      `dyn Sub<u64, u8>` (`R25-H3`). Empty means all `[]` / `none`. -/
-  typeArgDynAssocArgKeys : List (List (Option DynTraitArgKey)) := []
-  /-- Per-type-arg `dyn` nominal value keys parallel to `typeArgDynAssocs` for `HasRepr` (`R25-H3`). -/
-  typeArgDynAssocValKeys : List (List NominalTyKey) := []
-  /-- Per-type-arg nominal keys for `HasRepr`'s `buildEntryEnv?` and `matchesKey` (`R25-H3`, `R26-H3`). -/
-  typeArgNominalKeys : List NominalTyKey := []
-  /-- Per-type-arg `(rawUnpin, rawUnsafeUnpin)` markers when distinct (RFC 3467 `R28-H1`). Empty means all `none`. -/
-  typeArgRawMarkers : List (Option (Bool × Bool)) := []
+  typeArgKeys : List NominalTyKey
   constArgs : List Int
+  traitArgKeys : List (Option TraitArgKey) := []
+  -- Non-key metadata / payload:
+  name : String
   traitRefs : List TraitRefId := []
-  resolvedTraitArgs : List ResolvedTraitRef := []
-  resolvedTraitArgWitnesses : List TraitParentWitness := []
   monoTy : Ty
   pointeeInfo : Option PointeeInfo
   /-- Raw `core::marker::Unpin` status when distinct from `pointeeInfo.unpin` (RFC 3467 `R28-H1`). -/
@@ -1728,9 +1306,7 @@ structure OracleEntry where
   pointeeFieldOffsets? : Option (List Nat) := none
   /-- True ONLY for temporary Pass-1 cycle stubs inserted by `LayoutCompute.lean` (`R15-H1`). -/
   isCycleStub : Bool := false
-  /-- True ONLY for Pass-1 cycle-tainted scratch entries in `LayoutCompute.lean`, so Pass 2/3 can
-      discard cycle-stub-tainted entries while preserving genuinely acyclic field dependencies
-      (such as `#[repr(C)]` enum fields needed to compute cyclic `nicheTree` keys, `R22-H1`). -/
+  /-- True ONLY for Pass-1 cycle-tainted scratch entries in `LayoutCompute.lean`. -/
   isCycleScratch : Bool := false
   deriving Repr
 
@@ -1738,175 +1314,23 @@ def OracleEntry.isFreezeExact (e : OracleEntry) : Bool := e.freezeExact?.getD e.
 def OracleEntry.isUnpinExact (e : OracleEntry) : Bool := e.unpinExact?.getD e.markerTraitsExact
 def OracleEntry.isUnsafeUnpinExact (e : OracleEntry) : Bool := e.unsafeUnpinExact?.getD e.markerTraitsExact
 
-mutual
-  /-- Structural compatibility allowing `rustc`'s concrete `NoopDestruct` simplification to match
-      a polymorphic `core::marker::Destruct` glue `TraitImpl` at the same positional clause index.
-      (A `NoopDestruct` witness only ever inhabits a `core::marker::Destruct` clause, which carries
-      no associated types.) -/
-  def ResolvedTraitRef.destructCompat : ResolvedTraitRef → ResolvedTraitRef → Bool
-    | .NoopDestruct, .NoopDestruct => true
-    | .NoopDestruct, .Impl _ _ _ _ => true
-    | .Impl _ _ _ _, .NoopDestruct => true
-    | .NoopDestruct, .Builtin _ [] _ => true
-    | .Builtin _ [] _, .NoopDestruct => true
-    | .UnknownDestruct, .UnknownDestruct => true
-    | .UnknownDestruct, .NoopDestruct => true
-    | .NoopDestruct, .UnknownDestruct => true
-    | .UnknownDestruct, .Impl _ _ _ _ => true
-    | .Impl _ _ _ _, .UnknownDestruct => true
-    | .UnknownDestruct, .Builtin _ [] _ => true
-    | .Builtin _ [] _, .UnknownDestruct => true
-    | .Builtin tid1 as1 _, .Builtin tid2 as2 _ => tid1 == tid2 && as1 == as2
-    | .Impl id1 ts1 cs1 trs1, .Impl id2 ts2 cs2 trs2 =>
-      id1 == id2 && ts1 == ts2 && cs1 == cs2 &&
-      ResolvedTraitRef.destructCompatList trs1 trs2
-    | a, b => a == b
-
-  def ResolvedTraitRef.destructCompatList : List ResolvedTraitRef → List ResolvedTraitRef → Bool
-    | [], [] => true
-    | a :: as, b :: bs => a.destructCompat b && ResolvedTraitRef.destructCompatList as bs
-    | _, _ => false
-end
-
-private def pointeeOnlyFlagsMatch (a b : List Bool) : Bool :=
-  if a.isEmpty then b.all (!·)
-  else if b.isEmpty then a.all (!·)
-  else a == b
-
-private def nicheTreesMatch (a b : List ReprCNicheTree) : Bool :=
-  if a.isEmpty then b.all (· == .none)
-  else if b.isEmpty then a.all (· == .none)
-  else a == b
-
-private def dynAssocsListsEq :
-    List (List (Nat × Nat × List Nat × Option DynAssocVal)) →
-    List (List (Nat × Nat × List Nat × Option DynAssocVal)) → Bool
-  | [], [] => true
-  | x :: xs, y :: ys => DynAssocVal.beqList x y && dynAssocsListsEq xs ys
-  | _, _ => false
-
-private def dynAssocsListsMatch (a b : List (List (Nat × Nat × List Nat × Option DynAssocVal))) : Bool :=
-  if a.isEmpty then b.all List.isEmpty
-  else if b.isEmpty then a.all List.isEmpty
-  else dynAssocsListsEq a b
-
-private def dynAssocArgKeysListsEq :
-    List (List (Option DynTraitArgKey)) → List (List (Option DynTraitArgKey)) → Bool
-  | [], [] => true
-  | x :: xs, y :: ys => dynAssocArgKeysMatch x y && dynAssocArgKeysListsEq xs ys
-  | _, _ => false
-
-private def dynAssocArgKeysListsMatch (a b : List (List (Option DynTraitArgKey))) : Bool :=
-  if a.isEmpty then b.all (fun ys => ys.all Option.isNone)
-  else if b.isEmpty then a.all (fun ys => ys.all Option.isNone)
-  else dynAssocArgKeysListsEq a b
-
-private def dynAssocValKeysListsEq :
-    List (List NominalTyKey) → List (List NominalTyKey) → Bool
-  | [], [] => true
-  | x :: xs, y :: ys => dynAssocValKeysMatch x y && dynAssocValKeysListsEq xs ys
-  | _, _ => false
-
-private def dynAssocValKeysListsMatch (a b : List (List NominalTyKey)) : Bool :=
-  if a.isEmpty then b.all (fun ys => ys.all (· == .unknown))
-  else if b.isEmpty then a.all (fun ys => ys.all (· == .unknown))
-  else dynAssocValKeysListsEq a b
-
-def normRawMarkers (xs : List (Option (Bool × Bool))) : List (Option (Bool × Bool)) :=
-  if xs.all Option.isNone then [] else xs
-
-private def rawMarkersMatch (a b : List (Option (Bool × Bool))) : Bool :=
-  normRawMarkers a == normRawMarkers b
-
-/-- Exact key match for an `OracleEntry` against `(declId, typeArgs, constArgs,
-    typeArgPointees, resolvedTraitArgs, typeArgPointeeOnly, typeArgNicheTrees, typeArgDynAssocs,
-    typeArgDynAssocArgKeys, typeArgDynAssocValKeys, typeArgNominalKeys, typeArgRawMarkers)`.
-    Normalized canonical-empty lists: `[]` for `typeArgPointeeOnly` means all `false`, `[]` for
-    `typeArgNicheTrees` means all `.none`, `[]` for `typeArgDynAssocs` / `typeArgDynAssocArgKeys` /
-    `typeArgDynAssocValKeys` means all empty/unknown, and `[]` for `typeArgRawMarkers` means all
-    `none`. `typeArgPointees`, `resolvedTraitArgs`, and `typeArgNominalKeys` match strictly. -/
+/-- Exact 4-field canonical key match for an `OracleEntry`. -/
 def OracleEntry.matchesKey (e : OracleEntry) (declId : Nat)
-    (typeArgs : List Ty) (constArgs : List Int)
-    (typeArgPointees : List PointeeInfo := [])
-    (traitArgs : List ResolvedTraitRef := [])
-    (typeArgPointeeOnly : List Bool := [])
-    (typeArgNicheTrees : List ReprCNicheTree := [])
-    (typeArgDynAssocs : List (List (Nat × Nat × List Nat × Option DynAssocVal)) := [])
-    (typeArgDynAssocArgKeys : List (List (Option DynTraitArgKey)) := [])
-    (typeArgDynAssocValKeys : List (List NominalTyKey) := [])
-    (typeArgNominalKeys : List NominalTyKey := [])
-    (typeArgRawMarkers : List (Option (Bool × Bool)) := []) : Bool :=
+    (typeArgKeys : List NominalTyKey) (constArgs : List Int)
+    (traitArgKeys : List (Option TraitArgKey) := []) : Bool :=
   e.declId == declId &&
-  e.typeArgs == typeArgs &&
+  e.typeArgKeys == typeArgKeys &&
   e.constArgs == constArgs &&
-  e.typeArgPointees == typeArgPointees &&
-  e.resolvedTraitArgs == traitArgs &&
-  pointeeOnlyFlagsMatch e.typeArgPointeeOnly typeArgPointeeOnly &&
-  nicheTreesMatch e.typeArgNicheTrees typeArgNicheTrees &&
-  dynAssocsListsMatch e.typeArgDynAssocs typeArgDynAssocs &&
-  dynAssocArgKeysListsMatch e.typeArgDynAssocArgKeys typeArgDynAssocArgKeys &&
-  dynAssocValKeysListsMatch e.typeArgDynAssocValKeys typeArgDynAssocValKeys &&
-  e.typeArgNominalKeys == typeArgNominalKeys &&
-  rawMarkersMatch e.typeArgRawMarkers typeArgRawMarkers
-
-/-- Secondary key match permitting `NoopDestruct` ↔ `Destruct` glue `TraitImpl` equivalence. -/
-def OracleEntry.matchesKeyDestructCompat (e : OracleEntry) (declId : Nat)
-    (typeArgs : List Ty) (constArgs : List Int)
-    (typeArgPointees : List PointeeInfo := [])
-    (traitArgs : List ResolvedTraitRef := [])
-    (typeArgPointeeOnly : List Bool := [])
-    (typeArgNicheTrees : List ReprCNicheTree := [])
-    (typeArgDynAssocs : List (List (Nat × Nat × List Nat × Option DynAssocVal)) := [])
-    (typeArgDynAssocArgKeys : List (List (Option DynTraitArgKey)) := [])
-    (typeArgDynAssocValKeys : List (List NominalTyKey) := [])
-    (typeArgNominalKeys : List NominalTyKey := [])
-    (typeArgRawMarkers : List (Option (Bool × Bool)) := []) : Bool :=
-  e.declId == declId &&
-  e.typeArgs == typeArgs &&
-  e.constArgs == constArgs &&
-  e.typeArgPointees == typeArgPointees &&
-  (e.resolvedTraitArgs.length == traitArgs.length &&
-    (e.resolvedTraitArgs.zip traitArgs).all (fun (a, b) => a.destructCompat b)) &&
-  pointeeOnlyFlagsMatch e.typeArgPointeeOnly typeArgPointeeOnly &&
-  nicheTreesMatch e.typeArgNicheTrees typeArgNicheTrees &&
-  dynAssocsListsMatch e.typeArgDynAssocs typeArgDynAssocs &&
-  dynAssocArgKeysListsMatch e.typeArgDynAssocArgKeys typeArgDynAssocArgKeys &&
-  dynAssocValKeysListsMatch e.typeArgDynAssocValKeys typeArgDynAssocValKeys &&
-  e.typeArgNominalKeys == typeArgNominalKeys &&
-  rawMarkersMatch e.typeArgRawMarkers typeArgRawMarkers
+  normTraitArgKeys e.traitArgKeys == normTraitArgKeys traitArgKeys
 
 structure LayoutOracle where
   entries : List OracleEntry
   deriving Repr
 
 def LayoutOracle.lookup? (oracle : LayoutOracle) (declId : Nat)
-    (typeArgs : List Ty) (constArgs : List Int)
-    (typeArgPointees : List PointeeInfo := [])
-    (traitArgs : List ResolvedTraitRef := [])
-    (typeArgPointeeOnly : List Bool := [])
-    (typeArgNicheTrees : List ReprCNicheTree := [])
-    (typeArgDynAssocs : List (List (Nat × Nat × List Nat × Option DynAssocVal)) := [])
-    (typeArgDynAssocArgKeys : List (List (Option DynTraitArgKey)) := [])
-    (typeArgDynAssocValKeys : List (List NominalTyKey) := [])
-    (typeArgNominalKeys : List NominalTyKey := [])
-    (typeArgRawMarkers : List (Option (Bool × Bool)) := []) : Option OracleEntry :=
-  match oracle.entries.find? (fun e => e.matchesKey declId typeArgs constArgs typeArgPointees traitArgs typeArgPointeeOnly typeArgNicheTrees typeArgDynAssocs typeArgDynAssocArgKeys typeArgDynAssocValKeys typeArgNominalKeys typeArgRawMarkers) with
-  | some e => some e
-  | none =>
-    let compat := oracle.entries.filter fun e =>
-      e.matchesKeyDestructCompat declId typeArgs constArgs typeArgPointees traitArgs typeArgPointeeOnly typeArgNicheTrees typeArgDynAssocs typeArgDynAssocArgKeys typeArgDynAssocValKeys typeArgNominalKeys typeArgRawMarkers
-    match compat with
-    | e :: rest =>
-      if rest.all (fun o => o.monoTy == e.monoTy && o.pointeeInfo == e.pointeeInfo &&
-          o.pointeeOnly == e.pointeeOnly && o.markerTraitsExact == e.markerTraitsExact &&
-          o.isFreezeExact == e.isFreezeExact && o.isUnpinExact == e.isUnpinExact &&
-          o.isUnsafeUnpinExact == e.isUnsafeUnpinExact &&
-          (match e.pointeeInfo with
-           | some pi => o.rawUnpin?.getD pi.unpin == e.rawUnpin?.getD pi.unpin &&
-               o.rawUnsafeUnpin?.getD pi.unpin == e.rawUnsafeUnpin?.getD pi.unpin
-           | none => o.rawUnpin? == e.rawUnpin? && o.rawUnsafeUnpin? == e.rawUnsafeUnpin?)) then some e
-      else none
-    | [] => none
+    (typeArgKeys : List NominalTyKey) (constArgs : List Int)
+    (traitArgKeys : List (Option TraitArgKey) := []) : Option OracleEntry :=
+  oracle.entries.find? (·.matchesKey declId typeArgKeys constArgs traitArgKeys)
 
 structure PolyBundle where
   crateName : String
@@ -1925,92 +1349,29 @@ structure PolyBundle where
   functions : Array PolyFunction
   skippedFns : Array (Nat × String × Bool × String) := #[]
   startFn : Option Nat
-  hasReprCEnum : Bool := false
-  /-- ADT IDs that are `#[repr(C)]` enums or transitively contain one by value (used as an O(1)
-      fast-path filter for `ResolvedTy.nicheTree`). -/
-  reprCEnumClosure : Array Nat := #[]
   hasPointeeOnly : Bool := false
-  /-- ADT IDs that have a `pointeeOnly` oracle entry or transitively mention one in a field
-      (used as an O(1) fast-path filter for `ResolvedTy.poTree`, `R16-H1`). -/
-  pointeeOnlyClosure : Array Nat := #[]
   /-- Concrete 0-arg ADT IDs for which `rustc`/Charon emitted a positive `NoopDestruct` witness. -/
   noopDestructAdtIds : Array Nat := #[]
-  /-- Per-`DynTrait` `(polyTyId, rawUnpin, rawUnsafeUnpin)` extra marker overrides (RFC 3467 `R28-H1`). -/
-  dynExtraMarkers : List (PolyTyId × Bool × Bool) := []
+  /-- Full non-cycle `OracleEntry` records (including `pointeeOnly == true`) from `krate`'s
+      `rustcOracle`, used by `checkRustcLayoutsCompat?` to verify layout and `PointeeInfo`
+      compatibility of both concrete and `pointeeOnly` ADTs when type-erased `RawMemory` or
+      CTFE-evaluated globals are materialized (`R74`). -/
+  rustcOracleEntries : List OracleEntry := []
   deriving Repr
 
-private def polyTyMentionsAdtInSet (polyTypes : Array PolyTyDef) (targets : Array Nat)
-    (id : PolyTyId) (fuel : Nat := 64) : Bool :=
-  match fuel with
-  | 0 => true
-  | fuel' + 1 =>
-    match polyTypes[id]? with
-    | none => false
-    | some d =>
-      match d with
-      | .Array e _ | .Slice e | .Pattern e _ => polyTyMentionsAdtInSet polyTypes targets e fuel'
-      | .Adt declId tArgs _ _ =>
-        targets.contains declId || tArgs.any fun t => polyTyMentionsAdtInSet polyTypes targets t fuel'
-      | .TraitType .. => true
-      | _ => false
-
-/-- Compute all ADT IDs that are `#[repr(C)]` enums or transitively contain one by value. -/
-def computeReprCEnumClosure (polyTypes : Array PolyTyDef) (adts : Array PolyAdtDecl) : Array Nat := Id.run do
-  let mut ids : Array Nat := #[]
-  for a in adts do
-    if let .Enum vs := a.kind then
-      if a.repr.reprAlgo == .C || a.repr.explicitDiscrType.isSome || vs.length ≥ 2 then
-        ids := ids.push a.id
-  if ids.isEmpty then return #[]
-  let mut changed := true
-  for _ in [:adts.size + 1] do
-    if changed then
-      changed := false
-      for a in adts do
-        if !ids.contains a.id then
-          let touches := match a.kind with
-            | .Struct fs => fs.any fun f => polyTyMentionsAdtInSet polyTypes ids f
-            | .Enum vs => vs.any fun (_, _, fs) => fs.any fun f => polyTyMentionsAdtInSet polyTypes ids f
-            | .Alias inner => polyTyMentionsAdtInSet polyTypes ids inner
-            | _ => false
-          if touches then
-            ids := ids.push a.id
-            changed := true
-  return ids
-
-/-- Compute all ADT IDs that have a real `pointeeOnly` oracle entry or transitively contain
-    one inside a struct, union, enum, or alias field (`R16-H1`). -/
-def computePointeeOnlyClosure (polyTypes : Array PolyTyDef) (adts : Array PolyAdtDecl)
-    (oracle : LayoutOracle) : Array Nat := Id.run do
-  let mut ids : Array Nat := #[]
-  for e in oracle.entries do
-    if e.pointeeOnly && !e.isCycleStub && !ids.contains e.declId then
-      ids := ids.push e.declId
-  if ids.isEmpty then return #[]
-  let mut changed := true
-  for _ in [:adts.size + 1] do
-    if changed then
-      changed := false
-      for a in adts do
-        if !ids.contains a.id then
-          let touches := match a.kind with
-            | .Struct fs | .Union fs => fs.any fun f => polyTyMentionsAdtInSet polyTypes ids f
-            | .Enum vs => vs.any fun (_, _, fs) => fs.any fun f => polyTyMentionsAdtInSet polyTypes ids f
-            | .Alias inner => polyTyMentionsAdtInSet polyTypes ids inner
-            | _ => false
-          if touches then
-            ids := ids.push a.id
-            changed := true
-  return ids
-
-def PolyBundle.withFreshClosures (bundle : PolyBundle) : PolyBundle :=
-  let poClosure := computePointeeOnlyClosure bundle.polyTypes bundle.adts bundle.oracle
-  let rcClosure := computeReprCEnumClosure bundle.polyTypes bundle.adts
-  { bundle with
-    hasPointeeOnly := !poClosure.isEmpty
-    pointeeOnlyClosure := poClosure
-    hasReprCEnum := !rcClosure.isEmpty
-    reprCEnumClosure := rcClosure }
+/-- Shared trait-clause classification: returns `true` iff `traitId` is one of the 11
+    layout-irrelevant marker/destruct traits (`Destruct`, `Sized`, `MetaSized`, `PointeeSized`,
+    `Copy`, `Freeze`, `Unpin`, `UnsafeUnpin`, `Send`, `Sync`, `Tuple`) that normalize to `none`
+    in `OracleEntry.traitArgKeys`. -/
+def PolyBundle.isIgnoredClauseTrait (bundle : PolyBundle) (traitId : Nat) : Bool :=
+  match bundle.traits.find? (·.id == traitId) with
+  | some td =>
+    match td.langItem with
+    | some "Destruct" | some "Sized" | some "MetaSized" | some "PointeeSized"
+    | some "Copy" | some "Freeze" | some "Unpin" | some "UnsafeUnpin"
+    | some "Send" | some "Sync" | some "Tuple" => true
+    | _ => false
+  | none => false
 
 def PolyBundle.formatSkippedFun (name : String) (isBodyless : Bool) (reason : String) : String :=
   if reason.startsWith "out-of-scope: " then s!"{reason} (callee {name})"
@@ -2033,8 +1394,21 @@ mutual
       if h : id < bundle.polyTypes.size then
         match bundle.polyTypes[id] with
         | .TypeVar d v => d == 0 && v == vid
-        | .Int _ | .Bool | .Char | .RawByte | .FnDef | .FnPtr | .Never | .VTablePtr _ | .Unsupported _ => false
-        | .Ref _ pt | .RawPtr pt | .Array pt _ | .Slice pt | .Pattern pt _
+        | .Int _ _ | .Bool | .Char | .RawByte | .Str | .FnPtr _ _ _ _ | .Never | .VTablePtr _ | .Unsupported _ => false
+        | .FnDef callee? =>
+          match callee? with
+          | none => false
+          | some (.Fun fref) =>
+            polyTyListMentionsTypeVar bundle vid fref.typeArgs fuel' ||
+            polyTraitRefListMentionsTypeVar bundle vid fref.traitRefs fuel'
+          | some (.Trait trId _ tArgs _ trArgs selfTy?) =>
+            polyTraitRefMentionsTypeVar bundle vid trId fuel' ||
+            polyTyListMentionsTypeVar bundle vid tArgs fuel' ||
+            polyTraitRefListMentionsTypeVar bundle vid trArgs fuel' ||
+            (match selfTy? with | some st => polyTyMentionsTypeVar bundle vid st fuel' | none => false)
+          | some (.TraitConstInit trId _) => polyTraitRefMentionsTypeVar bundle vid trId fuel'
+          | some (.StaticInitAddr _) => false
+        | .Ref _ pt | .RawPtr _ pt | .Array pt _ | .Slice pt | .Pattern pt _
         | .PtrMetadata pt | .DynMetadata pt =>
           polyTyMentionsTypeVar bundle vid pt fuel'
         | .Box pt alloc? =>
@@ -2042,7 +1416,7 @@ mutual
           match alloc? with
           | some a => polyTyMentionsTypeVar bundle vid a fuel'
           | none => false
-        | .DynTrait _ assocs _ _ aargs =>
+        | .DynTrait _ assocs _ _ aargs _ _ _ =>
           polyDynAssocsMentionTypeVar bundle vid assocs fuel' ||
           polyDynAssocTraitArgsMentionTypeVar bundle vid aargs fuel'
         | .Adt _ tArgs _ trArgs =>
@@ -2161,8 +1535,8 @@ mutual
     | fuel' + 1 =>
       if h : id < bundle.polyTypes.size then
         match bundle.polyTypes[id] with
-        | .TypeVar _ _ | .Int _ | .Bool | .Char | .RawByte | .Ref _ _ | .RawPtr _
-        | .FnDef | .FnPtr | .Never | .DynTrait _ _ _ _ _ | .PtrMetadata _ | .DynMetadata _ | .VTablePtr _ => false
+        | .TypeVar _ _ | .Int _ _ | .Bool | .Char | .RawByte | .Str | .Ref _ _ | .RawPtr _ _
+        | .FnDef _ | .FnPtr _ _ _ _ | .Never | .DynTrait .. | .PtrMetadata _ | .DynMetadata _ | .VTablePtr _ => false
         | .Box _ alloc? =>
           match alloc? with
           | some a => tyMayProjectTypeArgs bundle a fuel'
@@ -2241,8 +1615,8 @@ mutual
       if h : id < bundle.polyTypes.size then
         match bundle.polyTypes[id] with
         | .TypeVar d v => d == 0 && v == vid
-        | .Int _ | .Bool | .Char | .RawByte | .Ref _ _ | .RawPtr _
-        | .FnDef | .FnPtr | .Never | .DynTrait _ _ _ _ _ | .PtrMetadata _ | .DynMetadata _ | .VTablePtr _ | .Unsupported _ => false
+        | .Int _ _ | .Bool | .Char | .RawByte | .Str | .Ref _ _ | .RawPtr _ _
+        | .FnDef _ | .FnPtr _ _ _ _ | .Never | .DynTrait .. | .PtrMetadata _ | .DynMetadata _ | .VTablePtr _ | .Unsupported _ => false
         | .Box _ alloc? =>
           match alloc? with
           | some a => tyUsesTypeVarByValue bundle vid a fuel' includeZeroArray
@@ -2396,20 +1770,6 @@ mutual
   termination_by structural fuel
 end
 
-/-- True iff `ty` contains any by-value `.Enum` node (non-empty arrays, tuples, patterned prims).
-    Any `MiniRust.Ty` with `tyHasEnum ty = false` is guaranteed to have `ReprCNicheTree.none`,
-    breaking `nicheTree` recursion at pointer wrappers (`NonNull`, `&Option`, `Box<Option>`, `R22-H1`). -/
-def tyHasEnum (ty : Ty) (fuel : Nat := 64) : Bool :=
-  match fuel with
-  | 0 => true
-  | fuel' + 1 =>
-    match ty with
-    | .Enum .. => true
-    | .Tuple fs _ uf => fs.any (fun p => tyHasEnum p.2 fuel') || (uf.map (tyHasEnum · fuel') |>.getD false)
-    | .Array e n => n != 0 && tyHasEnum e fuel'
-    | .PatternedPrim b _ => tyHasEnum b fuel'
-    | _ => false
-
 /-- Minimal well-formed `PointeeInfo` for a pointer-cutoff stub (`&T` / `Box<T>`),
     carrying exact `(metaKind, inhabited)` plus marker flags. -/
 def cutoffStubPointeeInfo (mk : PointerMetaKind) (inhabited : Bool)
@@ -2441,5 +1801,14 @@ private def opaqueWitnessTyAux (inhabited : Bool) : LayoutStrategy → Ty
     `isInhabited == pi.inhabited`. -/
 def opaqueWitnessTy (pi : PointeeInfo) : Ty :=
   opaqueWitnessTyAux pi.inhabited pi.layout
+
+/-- Apply a `PrimPattern` to a lowered base `Ty` without ever nesting `.PatternedPrim`
+    inside `.PatternedPrim` (e.g. `NonZero<char>` merges excluded integer ranges with
+    `IntType.charType`'s base `.Int IntType.U32`). -/
+def applyPrimPattern (baseTy : MiniRust.Ty) (pp : PrimPattern) : MiniRust.Ty :=
+  match baseTy, pp with
+  | .PatternedPrim innerBase (.PatternedInt bNiches), .PatternedInt pNiches =>
+    .PatternedPrim innerBase (.PatternedInt (mergeIntervals (bNiches ++ pNiches)))
+  | _, _ => .PatternedPrim baseTy pp
 
 end MiniRust.Poly

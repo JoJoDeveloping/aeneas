@@ -795,9 +795,9 @@ theorem std_live_wp_assign_transmute_rawPtr_to_u64_uninit {T : Type} [Target T] 
     dst src (.Ptr ptr_ty) u64Ty dst_ptr src_ptr dq v (.Int thin_ptr.addr) (Target.ptrAlign T)
     (min ⟨3⟩ (Target.intMaxAlign T)) (Target.ptrSize T) bs hblk hne hstmt hfdst hdst hfsrc hsrc
     hwf_u64 hwf_src (by simp [Ty.hasNoSafePtrs, hsafe]) (by simp [u64Ty, Ty.hasNoSafePtrs])
-    (by simp [Ty.layout, hmk]; rfl)
-    (by unfold u64Ty Ty.layout IntType.align
-        simp only [show Align.fromBytes u64IntTy.size.bytes = some ⟨3⟩ from rfl, Option.unwrapM, pure_bind]; rw [hptrSize]; rfl)
+    (by unfold Ty.layout Ty.layout?; simp [hmk]; rfl)
+    (by unfold u64Ty Ty.layout Ty.layout? IntType.align?
+        simp only [show Align.fromBytes u64IntTy.size.bytes = some ⟨3⟩ from rfl, Option.unwrapM, Pure.pure]; rw [hptrSize]; rfl)
     (by unfold Ty.encode; simp only [v, hwp, ThinPointer.widen, Option.isNone_none, assertM, ↓reduceIte, pure_bind]; exact henc_raw)
     hdec_u64 (by iintro _; unfold val_valid; ipureintro; simpa [u64IntTy, hptrSize, IntType.canRepresent] using haddr)
 
@@ -840,7 +840,7 @@ theorem std_live_wp_assign_transmute_rawPtr_to_nonNull_uninit {T : Type} [Target
     dst src (.Ptr ptr_ty) stdNonNullThinTy dst_ptr src_ptr dq v v (Target.ptrAlign T)
     (Target.ptrAlign T) (Target.ptrSize T) bs hblk hne hstmt hfdst hdst hfsrc hsrc
     hwf_dst hwf_src (by simp [Ty.hasNoSafePtrs, hsafe]) stdNonNullThinTy_hasNoSafePtrs
-    (by simp [Ty.layout, hmk]; rfl) rfl
+    (by unfold Ty.layout Ty.layout?; simp [hmk]; rfl) rfl
     (by unfold Ty.encode; simp only [v, hwp, ThinPointer.widen, Option.isNone_none, assertM, ↓reduceIte, pure_bind]; exact henc_raw)
     hdec_nn ?_
   iintro _; unfold val_valid; isplitr
@@ -884,7 +884,7 @@ theorem std_live_wp_assign_transmute_nonNull_to_rawPtr_uninit {T : Type} [Target
     dst src stdNonNullThinTy (.Ptr new_ptr_ty) dst_ptr src_ptr dq v v (Target.ptrAlign T)
     (Target.ptrAlign T) (Target.ptrSize T) bs hblk hne hstmt hfdst hdst hfsrc hsrc
     hwf_dst hwf_src stdNonNullThinTy_hasNoSafePtrs (by simp [Ty.hasNoSafePtrs, hnew_safe])
-    rfl (by simp [Ty.layout, hnew_mk]; rfl)
+    rfl (by unfold Ty.layout Ty.layout?; simp [hnew_mk]; rfl)
     (by unfold stdNonNullThinTy; rw [Ty.encode]; unfold Ty.encode
         have hwp0 : (PtrType.Raw .None).asWidePair T = .ret none := rfl
         simp only [v, hwp0, ThinPointer.widen, Option.isNone_none, assertM, ↓reduceIte, pure_bind]; exact henc_raw)
@@ -1621,7 +1621,7 @@ theorem std_live_wp_assign_transmute_u64_to_align_uninit {T : Type} [Target T] {
   refine std_live_wp_assign_transmute_local_core hwide env TermPost tid exits callers fr up blk
     dst src u64Ty stdAlignTy dst_ptr src_ptr dq (.Int d) (stdAlignVal d) (min ⟨3⟩ (Target.intMaxAlign T)) ⟨3⟩ ⟨8⟩ bs
     hblk hne hstmt hfdst hdst hfsrc hsrc hwf_dst hwf_src (by simp [u64Ty, Ty.hasNoSafePtrs]) stdAlignTy_hasNoSafePtrs
-    (by unfold u64Ty Ty.layout IntType.align; simp only [show Align.fromBytes u64IntTy.size.bytes = some ⟨3⟩ from rfl, Option.unwrapM, pure_bind]; rfl)
+    (by unfold u64Ty Ty.layout Ty.layout? IntType.align?; simp only [show Align.fromBytes u64IntTy.size.bytes = some ⟨3⟩ from rfl, Option.unwrapM, Pure.pure]; rfl)
     rfl (by unfold u64Ty; rw [Ty.encode]; exact henc_int) (stdAlignTy_decode_u64_bytes T bs hd hlen8 hdec_int) (stdAlignTy_val_valid (GF := GF) env hd)
 
 /-- Evaluate `UnOp.Cast (.Transmute u64Ty) (.Load (.Local alLoc))` where `alLoc : stdAlignTy` holds `stdAlignVal d`. -/
@@ -1646,7 +1646,7 @@ theorem std_iwp_evalValue_transmute_align_to_u64 {T : Type} [Target T] {hlc : Ha
   let u64Al : Align := min ⟨3⟩ (Target.intMaxAlign T)
   have hdec_int := decodeIntBytes_encodeIntBytes_ret T u64IntTy d bs ((runPanic_eq_ok_iff _ _).mpr henc_int)
   iexists ⟨3⟩, u64Al, ⟨8⟩, bs, (.Int d)
-  isplitr; · ipureintro; exact ⟨rfl, by unfold u64Ty Ty.layout IntType.align; simp only [show Align.fromBytes u64IntTy.size.bytes = some ⟨3⟩ from rfl, Option.unwrapM, pure_bind]; rfl,
+  isplitr; · ipureintro; exact ⟨rfl, by unfold u64Ty Ty.layout Ty.layout? IntType.align?; simp only [show Align.fromBytes u64IntTy.size.bytes = some ⟨3⟩ from rfl, Option.unwrapM, Pure.pure]; rfl,
     by rw [stdAlignTy_encode_eq_u64 T hd]; unfold u64Ty; rw [Ty.encode]; exact henc_int,
     std_ty_decode_basicProv_to_mem u64Ty bs _ (by unfold u64Ty Ty.decode; simp only [OptionT.run_bind, hdec_int, Pure.pure, Option.elimM]; rfl)⟩
   isplitr; · unfold val_valid; ipureintro; exact hrep
@@ -2042,13 +2042,12 @@ theorem std_live_wp_assign_transmute_nonNullSlice_to_rawSlice_uninit {T : Type} 
     unfold Size.mulM Size.fromBytes
     have hnn : ¬ ((Target.ptrSize T).bytes * 2 < 0) := Int.not_lt.mpr (Int.mul_nonneg (Int.natCast_nonneg _) (by omega))
     simp only [hnn, ↓reduceIte, Option.unwrapM, Pure.pure]; congr 1
-  have hlay : (Ty.Ptr (.Raw .ElementCount)).layout T = .ret (.Sized ((Target.ptrSize T).mulNat 2) (Target.ptrAlign T)) := by
-    unfold Ty.layout; rw [ite_eq_right (by intro h; cases h)]; change Specr.ITree.bind ((Target.ptrSize T).mulM 2) _ = _; rw [hmul2]; rfl
+  have hlay : (Ty.Ptr (.Raw .ElementCount)).layout T = .ret (.Sized ((Target.ptrSize T).mulNat 2) (Target.ptrAlign T)) := rfl
   refine std_live_wp_assign_transmute_local_core hwide env TermPost tid exits callers fr up blk
     dst src stdNonNullSliceTy (.Ptr (.Raw .ElementCount)) dst_ptr src_ptr dq v v (Target.ptrAlign T)
     (Target.ptrAlign T) ((Target.ptrSize T).mulNat 2) bs hblk hne hstmt hfdst hdst hfsrc hsrc
     hwf_dst hwf_src stdNonNullSliceTy_hasNoSafePtrs (by simp [Ty.hasNoSafePtrs, PtrType.safePointee])
-    (by unfold stdNonNullSliceTy Ty.layout; exact hlay) hlay (by unfold stdNonNullSliceTy Ty.encode; exact henc) hdec' ?_
+    (by unfold stdNonNullSliceTy Ty.layout Ty.layout?; exact hlay) hlay (by unfold stdNonNullSliceTy Ty.encode; exact henc) hdec' ?_
   iintro _; unfold val_valid ptr_valid; isplitr; · ipureintro; exact haddr
   isplitr; · ipureintro; exact hcnt
   dsimp only [PtrType.safePointee]; itrivial

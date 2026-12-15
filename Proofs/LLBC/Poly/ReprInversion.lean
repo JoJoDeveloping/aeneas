@@ -1,5 +1,5 @@
 import PolyMiniRust.HasRepr
-import Tools.LayoutCompute
+import PolyMiniRust.Resolve
 import Proofs.PolyMiniRust.Proofs
 
 /-!
@@ -3182,41 +3182,39 @@ private theorem checkEnumRepr_c_finish {T : Type} [Target T]
       rw [hoff_j]; exact Nat.dvd_add hdvd_pa hdvd_rel
     exact ⟨align_le_iff_bytesNat_le.mpr hle_al, align_bytes_dvd_iff.mpr (Nat.mod_eq_zero_of_dvd hdvd_off)⟩
 
-private theorem checkEnumRepr_strip_disc_guards
-    {discTy : IntType} {expDisc? explicit? : Option IntType}
+private theorem checkEnumRepr_strip_single_disc_guard
+    {discTy : IntType} {expDisc? : Option IntType}
     {k : Except String Unit}
     (h : (do
       if let some expDisc := expDisc? then
         if discTy != expDisc then
           throw s!"enum discriminant type {repr discTy} != expected {repr expDisc}"
+      k) = .ok ()) :
+    k = .ok () := by
+  cases hed : expDisc? with
+  | none => rw [hed] at h; exact h
+  | some ed =>
+    rw [hed] at h; dsimp only at h
+    cases hd : (discTy != ed) with
+    | true => simp [hd, throw, throwThe, MonadExceptOf.throw, bind, Except.bind] at h
+    | false => simp only [hd, Bool.false_eq_true, ↓reduceIte] at h; exact h
+
+private theorem checkEnumRepr_strip_explicit_disc_guard
+    {discTy : IntType} {explicit? : Option IntType}
+    {k : Except String Unit}
+    (h : (do
       if let some expDisc := explicit? then
         if discTy != expDisc then
           throw s!"enum discriminant type {repr discTy} != explicit {repr expDisc}"
       k) = .ok ()) :
     k = .ok () := by
-  cases hed1 : expDisc? with
-  | none =>
-    rw [hed1] at h; dsimp only at h
-    cases hed2 : explicit? with
-    | none => rw [hed2] at h; exact h
-    | some ed2 =>
-      rw [hed2] at h; dsimp only at h
-      cases hd2 : (discTy != ed2) with
-      | true => simp [hd2, throw, throwThe, MonadExceptOf.throw, bind, Except.bind] at h
-      | false => simp only [hd2, Bool.false_eq_true, ↓reduceIte] at h; exact h
-  | some ed1 =>
-    rw [hed1] at h; dsimp only at h
-    cases hd1 : (discTy != ed1) with
-    | true => simp [hd1, throw, throwThe, MonadExceptOf.throw, bind, Except.bind] at h
-    | false =>
-      simp only [hd1, Bool.false_eq_true, ↓reduceIte] at h
-      cases hed2 : explicit? with
-      | none => rw [hed2] at h; exact h
-      | some ed2 =>
-        rw [hed2] at h; dsimp only at h
-        cases hd2 : (discTy != ed2) with
-        | true => simp [hd2, throw, throwThe, MonadExceptOf.throw, bind, Except.bind] at h
-        | false => simp only [hd2, Bool.false_eq_true, ↓reduceIte] at h; exact h
+  cases hed : explicit? with
+  | none => rw [hed] at h; exact h
+  | some ed =>
+    rw [hed] at h; dsimp only at h
+    cases hd : (discTy != ed) with
+    | true => simp [hd, throw, throwThe, MonadExceptOf.throw, bind, Except.bind] at h
+    | false => simp only [hd, Bool.false_eq_true, ↓reduceIte] at h; exact h
 
 private theorem checkEnumRepr_c_none_tag {cEnumMinBytes : Nat}
     {mapped : List (Int × List ResolvedTy × Variant × List (Offset × Ty) × TupleHeadLayout)}
@@ -3271,9 +3269,9 @@ private theorem checkEnumRepr_c_none_tag {cEnumMinBytes : Nat}
 private theorem checkEnumRepr_non_trans_align {T : Type} [Target T]
     {specVariants : List (Int × List ResolvedTy)}
     {mapped : List (Int × List ResolvedTy × Variant × List (Offset × Ty) × TupleHeadLayout)}
-    {reprOpts : ReprOptions} {discTy : IntType} {expDisc? : Option IntType}
+    {reprOpts : ReprOptions} {discTy : IntType}
     {size : Size} {align : Align} {cEnumMinBytes minAlign : Nat}
-    {restRustNone : Except String Unit}
+    {inhabCond : Bool} {restRustNone : Except String Unit}
     (hmin_pow : isPow2Nat minAlign = true)
     (hm_len : mapped.length = specVariants.length)
     (hm_spec : ∀ i (hi : i < specVariants.length) (hm : i < mapped.length),
@@ -3285,11 +3283,13 @@ private theorem checkEnumRepr_non_trans_align {T : Type} [Target T]
     (hbody : (do
       let sz := size.bytes.toNat
       let al := align.bytes.toNat
-      if al < minAlign then
+      if mapped.isEmpty && minAlign > 1 then
+        throw s!"zero-variant enum cannot have repr(align({minAlign}))"
+      else if inhabCond then
+        if sz != 0 || al != 1 then
+          throw s!"uninhabited all-1-ZST repr(Rust) enum must have size=0, align=1 (got size={sz}, align={al})"
+      else if al < minAlign then
         throw s!"enum align {al} < repr(align({minAlign}))"
-      if let some expDisc := expDisc? then
-        if discTy != expDisc then
-          throw s!"enum discriminant type {repr discTy} != expected {repr expDisc}"
       if let some expDisc := reprOpts.explicitDiscrType then
         if discTy != expDisc then
           throw s!"enum discriminant type {repr discTy} != explicit {repr expDisc}"
@@ -3396,76 +3396,191 @@ private theorem checkEnumRepr_non_trans_align {T : Type} [Target T]
         fty.layout? T = some (.Sized fsz fal) →
         fal ≤ align ∧ fal.bytes ∣ off.bytes := by
   dsimp only at hbody
-  cases hlt : decide (align.bytes.toNat < minAlign) with
-  | true =>
-    have hlt' := of_decide_eq_true hlt
-    simp [hlt', throw, throwThe, MonadExceptOf.throw, bind, Except.bind] at hbody
-  | false =>
-    have hle' := of_decide_eq_false hlt
-    simp only [hle', ↓reduceIte] at hbody
-    have hbody4 := checkEnumRepr_strip_disc_guards hbody
-    cases halg : reprOpts.reprAlgo with
-    | Simd => rw [halg] at hbody4; simp [throw, throwThe, MonadExceptOf.throw] at hbody4
-    | Rust =>
-      rw [halg] at hbody4
-      cases hed2 : reprOpts.explicitDiscrType with
-      | none =>
-        rw [hed2] at hbody4
-        obtain ⟨u, hfor_ra, _⟩ := except_bind_ok hbody4
-        exact checkEnumRepr_rust_none_finish hfor_ra (fun x _ st0 hst0 => by
-          cases hc : checkTupleReasonablyAligned T x.2.2.2.1 align.bytes.toNat with
-          | error _ => simp [hc, Functor.map, Except.map] at hst0
-          | ok u =>
-            cases u
-            simp only [hc, bind, Except.bind, pure, Except.pure, Except.ok.injEq] at hst0
-            exact ⟨hst0.symm, rfl⟩)
-      | some ed2 =>
-        rw [hed2] at hbody4
-        cases hemp : mapped.isEmpty with
-        | true => simp [hemp, throw, throwThe, MonadExceptOf.throw] at hbody4
+  have hbody' : (do
+      if let some expDisc := reprOpts.explicitDiscrType then
+        if discTy != expDisc then
+          throw s!"enum discriminant type {repr discTy} != explicit {repr expDisc}"
+      match reprOpts.reprAlgo with
+      | .Simd => throw "out-of-scope: simd: repr(simd) is not supported on enums"
+      | .Rust =>
+        match reprOpts.explicitDiscrType with
+        | none =>
+          for (_, _, _, vSized, _) in mapped do
+            checkTupleReasonablyAligned T vSized align.bytes.toNat
+          restRustNone
+        | some tagTy =>
+          if mapped.isEmpty then
+            throw "zero-variant enum cannot have a primitive representation"
+          else
+            let some tagAl := tagTy.align? T
+              | throw s!"invalid explicit discriminant alignment for {repr tagTy}"
+            let tagSz := tagTy.size.bytes.toNat
+            let mut accAl := max minAlign tagAl.bytes.toNat
+            let mut maxEnd := tagSz
+            for (disc, vFields, var, vSized, _) in mapped do
+              let vLayoutInhab := vFields.all (fun sf => tyLayoutInhabited sf.ty)
+              let tagOk := if vLayoutInhab then var.tagger.entries == [(Size.ZERO, (tagTy, disc))]
+                else var.tagger.entries.isEmpty
+              if !tagOk then
+                throw s!"repr(prim) variant {disc} tagger mismatch"
+              let mut fsas : List (Nat × Nat) := []
+              for (_, fty) in vSized do
+                let some sa := sizedLayoutOf? T fty
+                  | throw s!"expected sized variant field {repr fty}"
+                fsas := fsas ++ [sa]
+              let (expOffs, cursor, varAl) := reprCFields none tagSz tagAl.bytes.toNat fsas
+              for ((off, _), expOff) in vSized.zip expOffs do
+                if off.bytes.toNat != expOff then
+                  throw s!"repr(prim) variant {disc} field offset {off.bytes} != expected {expOff}"
+              accAl := max accAl varAl
+              maxEnd := max maxEnd cursor
+            let expSz := alignUp maxEnd accAl
+            if align.bytes.toNat != accAl || size.bytes.toNat != expSz then
+              throw s!"repr(prim) enum (sz={size.bytes.toNat}, al={align.bytes.toNat}) != expected (sz={expSz}, al={accAl})"
+      | .C =>
+        if mapped.isEmpty then
+          throw "zero-variant enum cannot have repr(C)"
+        else
+          let discs := mapped.map (·.1)
+          let tagTy ← match reprOpts.explicitDiscrType with
+            | some expTag => pure expTag
+            | none =>
+              let expC ← cEnumTagTy? cEnumMinBytes discs
+              let tagSrc? := mapped.find? fun (_, vf, var, _, _) =>
+                vf.all (fun sf => tyLayoutInhabited sf.ty) || !var.tagger.entries.isEmpty
+              match tagSrc? with
+              | some (_, _, firstVar, _, _) =>
+                match firstVar.tagger.entries with
+                | [(off, (actualTag, _))] =>
+                  if off != Size.ZERO || actualTag.size != expC.size || !discs.all actualTag.canRepresent then
+                    throw s!"repr(C) tag type {repr actualTag} incompatible with expected C enum size {expC.size.bytes} for discriminants {discs}"
+                  pure actualTag
+                | _ => throw "repr(C) variant missing single tagger entry at offset 0"
+              | none => pure expC
+          let some tagAl := tagTy.align? T
+            | throw s!"invalid repr(C) tag alignment for {repr tagTy}"
+          let tagSz := tagTy.size.bytes.toNat
+          let allFieldless := mapped.all fun (_, vf, _, _, _) => vf.isEmpty
+          if allFieldless then
+            for (disc, _, var, _, _) in mapped do
+              if var.tagger.entries != [(Size.ZERO, (tagTy, disc))] then
+                throw s!"fieldless repr(C) variant {disc} tagger mismatch"
+            let expAl := max minAlign tagAl.bytes.toNat
+            let expSz := alignUp tagSz expAl
+            if align.bytes.toNat != expAl || size.bytes.toNat != expSz then
+              throw s!"fieldless repr(C) enum (sz={size.bytes.toNat}, al={align.bytes.toNat}) != expected (sz={expSz}, al={expAl})"
+          else
+            let mut varLayouts : List (Int × List ResolvedTy × Variant × List (Offset × Ty) × List Nat × Nat) := []
+            let mut payloadAlign := 1
+            let mut maxPayloadSize := 0
+            for (disc, vFields, var, vSized, _) in mapped do
+              let mut fsas : List (Nat × Nat) := []
+              for (_, fty) in vSized do
+                let some sa := sizedLayoutOf? T fty
+                  | throw s!"expected sized variant field {repr fty}"
+                fsas := fsas ++ [sa]
+              let (relOffs, cursor, varAl) := reprCFields none 0 1 fsas
+              let varSz := alignUp cursor varAl
+              payloadAlign := max payloadAlign varAl
+              maxPayloadSize := max maxPayloadSize varSz
+              varLayouts := varLayouts ++ [(disc, vFields, var, vSized, relOffs, varAl)]
+            let payloadOff := alignUp tagSz payloadAlign
+            let expAl := max minAlign (max tagAl.bytes.toNat payloadAlign)
+            let expSz := alignUp (payloadOff + maxPayloadSize) expAl
+            for (disc, vFields, var, vSized, relOffs, _) in varLayouts do
+              let vLayoutInhab := vFields.all (fun sf => tyLayoutInhabited sf.ty)
+              let tagOk := if vLayoutInhab then var.tagger.entries == [(Size.ZERO, (tagTy, disc))]
+                else var.tagger.entries.isEmpty
+              if !tagOk then
+                throw s!"repr(C) variant {disc} tagger mismatch"
+              for ((off, _), relOff) in vSized.zip relOffs do
+                if off.bytes.toNat != payloadOff + relOff then
+                  throw s!"repr(C) variant {disc} field offset {off.bytes} != expected {payloadOff + relOff}"
+            if align.bytes.toNat != expAl || size.bytes.toNat != expSz then
+              throw s!"repr(C) enum (sz={size.bytes.toNat}, al={align.bytes.toNat}) != expected (sz={expSz}, al={expAl})" : Except String Unit) = .ok () := by
+    cases h1 : (mapped.isEmpty && decide (minAlign > 1)) with
+    | true => simp [h1, throw, throwThe, MonadExceptOf.throw, bind, Except.bind] at hbody
+    | false =>
+      simp only [h1, Bool.false_eq_true, ↓reduceIte] at hbody
+      cases h2 : inhabCond with
+      | true =>
+        simp only [h2, ↓reduceIte] at hbody
+        cases h3 : (size.bytes.toNat != 0 || align.bytes.toNat != 1) with
+        | true => simp [h3, throw, throwThe, MonadExceptOf.throw, bind, Except.bind] at hbody
+        | false => simp only [h3, Bool.false_eq_true, ↓reduceIte] at hbody; exact hbody
+      | false =>
+        simp only [h2, Bool.false_eq_true, ↓reduceIte] at hbody
+        cases hlt : decide (align.bytes.toNat < minAlign) with
+        | true =>
+          have hlt' := of_decide_eq_true hlt
+          simp [hlt', throw, throwThe, MonadExceptOf.throw, bind, Except.bind] at hbody
         | false =>
-          simp only [hemp, Bool.false_eq_true, ↓reduceIte] at hbody4
-          cases hta : ed2.align? T with
-          | none => simp [hta, throw, throwThe, MonadExceptOf.throw] at hbody4
-          | some tagAl =>
-            rw [hta] at hbody4
-            obtain ⟨finalState, hfor_p, hchk⟩ := except_bind_ok hbody4
-            have hal_eq : align.bytes.toNat = finalState.1 := by
-              cases hne : (align.bytes.toNat != finalState.1 || size.bytes.toNat != alignUp finalState.2 finalState.1) with
-              | true => simp [hne, throw, throwThe, MonadExceptOf.throw] at hchk
-              | false => exact Nat.eq_of_beq_eq_true (eq_of_bne_false _ _ (Bool.or_eq_false_iff.mp hne).1)
-            have hmin_max : isPow2Nat (max minAlign tagAl.bytes.toNat) = true :=
-              isPow2Nat_max hmin_pow (isPow2Nat_align tagAl)
-            have hpa := checkEnumRepr_reprPrim_align hmin_max hfor_p
-            intro elem hm_el off fty fsz fal hm_off hlay
-            obtain ⟨hle, hdvd⟩ := hpa.2 elem hm_el off fty fsz fal hm_off hlay
-            rw [← hal_eq, align_bytesNat_eq] at hle
-            exact ⟨align_le_iff_bytesNat_le.mpr hle, align_bytes_dvd_iff.mpr (Nat.mod_eq_zero_of_dvd hdvd)⟩
-    | C =>
-      rw [halg] at hbody4
+          have hle' := of_decide_eq_false hlt
+          simp only [hle', ↓reduceIte] at hbody
+          exact hbody
+  have hbody4 := checkEnumRepr_strip_explicit_disc_guard hbody'
+  cases halg : reprOpts.reprAlgo with
+  | Simd => rw [halg] at hbody4; simp [throw, throwThe, MonadExceptOf.throw] at hbody4
+  | Rust =>
+    rw [halg] at hbody4
+    cases hed2 : reprOpts.explicitDiscrType with
+    | none =>
+      rw [hed2] at hbody4
+      obtain ⟨u, hfor_ra, _⟩ := except_bind_ok hbody4
+      exact checkEnumRepr_rust_none_finish hfor_ra (fun x _ st0 hst0 => by
+        cases hc : checkTupleReasonablyAligned T x.2.2.2.1 align.bytes.toNat with
+        | error _ => simp [hc, Functor.map, Except.map] at hst0
+        | ok u =>
+          cases u
+          simp only [hc, bind, Except.bind, pure, Except.pure, Except.ok.injEq] at hst0
+          exact ⟨hst0.symm, rfl⟩)
+    | some ed2 =>
+      rw [hed2] at hbody4
       cases hemp : mapped.isEmpty with
       | true => simp [hemp, throw, throwThe, MonadExceptOf.throw] at hbody4
       | false =>
         simp only [hemp, Bool.false_eq_true, ↓reduceIte] at hbody4
-        cases hedc : reprOpts.explicitDiscrType with
-        | some expTag =>
-          rw [hedc] at hbody4
-          obtain ⟨tagTy, _, hbody5⟩ := except_bind_ok hbody4
-          cases hta : tagTy.align? T with
-          | none => simp [hta, throw, throwThe, MonadExceptOf.throw] at hbody5
-          | some tagAl =>
-            rw [hta] at hbody5
-            exact checkEnumRepr_c_finish hm_len
-              (fun i hi hm => by have h0 := hm_spec i hi hm; exact ⟨h0.1, h0.2.1, h0.2.2.1⟩) hbody5
-        | none =>
-          rw [hedc] at hbody4
-          obtain ⟨tagTy, hbody5⟩ := checkEnumRepr_c_none_tag hbody4
-          cases hta : tagTy.align? T with
-          | none => simp [hta, throw, throwThe, MonadExceptOf.throw] at hbody5
-          | some tagAl =>
-            rw [hta] at hbody5
-            exact checkEnumRepr_c_finish hm_len
-              (fun i hi hm => by have h0 := hm_spec i hi hm; exact ⟨h0.1, h0.2.1, h0.2.2.1⟩) hbody5
+        cases hta : ed2.align? T with
+        | none => simp [hta, throw, throwThe, MonadExceptOf.throw] at hbody4
+        | some tagAl =>
+          rw [hta] at hbody4
+          obtain ⟨finalState, hfor_p, hchk⟩ := except_bind_ok hbody4
+          have hal_eq : align.bytes.toNat = finalState.1 := by
+            cases hne : (align.bytes.toNat != finalState.1 || size.bytes.toNat != alignUp finalState.2 finalState.1) with
+            | true => simp [hne, throw, throwThe, MonadExceptOf.throw] at hchk
+            | false => exact Nat.eq_of_beq_eq_true (eq_of_bne_false _ _ (Bool.or_eq_false_iff.mp hne).1)
+          have hmin_max : isPow2Nat (max minAlign tagAl.bytes.toNat) = true :=
+            isPow2Nat_max hmin_pow (isPow2Nat_align tagAl)
+          have hpa := checkEnumRepr_reprPrim_align hmin_max hfor_p
+          intro elem hm_el off fty fsz fal hm_off hlay
+          obtain ⟨hle, hdvd⟩ := hpa.2 elem hm_el off fty fsz fal hm_off hlay
+          rw [← hal_eq, align_bytesNat_eq] at hle
+          exact ⟨align_le_iff_bytesNat_le.mpr hle, align_bytes_dvd_iff.mpr (Nat.mod_eq_zero_of_dvd hdvd)⟩
+  | C =>
+    rw [halg] at hbody4
+    cases hemp : mapped.isEmpty with
+    | true => simp [hemp, throw, throwThe, MonadExceptOf.throw] at hbody4
+    | false =>
+      simp only [hemp, Bool.false_eq_true, ↓reduceIte] at hbody4
+      cases hedc : reprOpts.explicitDiscrType with
+      | some expTag =>
+        rw [hedc] at hbody4
+        obtain ⟨tagTy, _, hbody5⟩ := except_bind_ok hbody4
+        cases hta : tagTy.align? T with
+        | none => simp [hta, throw, throwThe, MonadExceptOf.throw] at hbody5
+        | some tagAl =>
+          rw [hta] at hbody5
+          exact checkEnumRepr_c_finish hm_len
+            (fun i hi hm => by have h0 := hm_spec i hi hm; exact ⟨h0.1, h0.2.1, h0.2.2.1⟩) hbody5
+      | none =>
+        rw [hedc] at hbody4
+        obtain ⟨tagTy, hbody5⟩ := checkEnumRepr_c_none_tag hbody4
+        cases hta : tagTy.align? T with
+        | none => simp [hta, throw, throwThe, MonadExceptOf.throw] at hbody5
+        | some tagAl =>
+          rw [hta] at hbody5
+          exact checkEnumRepr_c_finish hm_len
+            (fun i hi hm => by have h0 := hm_spec i hi hm; exact ⟨h0.1, h0.2.1, h0.2.2.1⟩) hbody5
 
 private theorem checkEnumRepr_strip_inhab_guard {c : Bool} {k : Except String Unit}
     (h : (if (!c) = true then do throw "enum discriminator can reach an uninhabited variant"; k else k) = .ok ()) :
@@ -3532,6 +3647,7 @@ private theorem checkEnumRepr_align {T : Type} [Target T]
       have h0 := hm_spec i hi hm
       exact ⟨h0.1, h0.2.1, h0.2.2.2.2.2.2.1, h0.2.2.2.2.2.2.2⟩
     have hrest := checkEnumRepr_strip_inhab_guard hrest
+    have hrest := checkEnumRepr_strip_single_disc_guard hrest
     cases htr : reprOpts.transparent with
     | true =>
       simp only [htr, ↓reduceIte] at hrest
@@ -3545,15 +3661,22 @@ private theorem checkEnumRepr_align {T : Type} [Target T]
           rcases hd with ⟨d0, rFs0, var0, vSized0, vHead0⟩
           rw [hmv] at hmat
           dsimp only at hmat
+          have hmat' : (if (!var0.tagger.entries.isEmpty) = true then do
+                throw "repr(transparent) enum variant must have empty tagger"
+                checkTupleTransparent T reprOpts vSized0 vHead0 none
+              else checkTupleTransparent T reprOpts vSized0 vHead0 none) = .ok () := by
+            split at hmat
+            · simp [throw, throwThe, MonadExceptOf.throw, bind, Except.bind] at hmat
+            · exact hmat
           cases htag : var0.tagger.entries.isEmpty with
-          | false => simp [htag, throw, throwThe, MonadExceptOf.throw, bind, Except.bind] at hmat
+          | false => simp [htag, throw, throwThe, MonadExceptOf.throw, bind, Except.bind] at hmat'
           | true =>
-            simp only [htag, Bool.not_true, Bool.false_eq_true, ↓reduceIte] at hmat
+            simp only [htag, Bool.not_true, Bool.false_eq_true, ↓reduceIte] at hmat'
             have hhal : vHead0.align = align := by
               have hm_spec' := hm_spec
               rw [hmv] at hm_spec'
               exact (hm_spec' 0 (by rw [← hm_len, hmv]; simp) (by simp)).2.2.2.2.2.1
-            have hta := checkTupleTransparent_align hmat
+            have hta := checkTupleTransparent_align hmat'
             intro elem hm_el off fty fsz fal hm_off hlay
             rw [List.mem_singleton] at hm_el
             subst hm_el

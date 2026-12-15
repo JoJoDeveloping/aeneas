@@ -4,6 +4,7 @@ import LLBC.Import.Destructure
 import LLBC.Import.Oracle
 import LLBC.Import.Lower
 import PolyMiniRust.HasRepr
+import Tools.Monomorphize
 import Tools.LayoutCompute
 import Tools.CorpusAudit
 import Proofs.MiniRust.Run
@@ -102,54 +103,42 @@ private def collectReferencedAdts (bundle : PolyBundle) : Std.HashSet Nat :=
       | .adt declId tyArgs _ =>
         modify fun s => { s with referenced := s.referenced.insert declId }
         for t in tyArgs do walkNominalKey fuel t
-      | .ref _ p | .nonNull p | .dynMetadata p | .array p _ | .slice p
+      | .ref _ p | .rawPtr _ p | .nonNull p | .dynMetadata p | .array p _ | .slice p
       | .pattern p _ | .ptrMetadata p =>
         walkNominalKey fuel p
       | .box p a? =>
         walkNominalKey fuel p
         if let some a := a? then walkNominalKey fuel a
+      | .fnDef (.fun _ ts _) | .fnDef (.builtin _ ts _) =>
+        for t in ts do walkNominalKey fuel t
+      | .fnDef (.trait _ _ sk? ts _) =>
+        if let some sk := sk? then walkNominalKey fuel sk
+        for t in ts do walkNominalKey fuel t
+      | .fnPtr _ ins out? _ =>
+        for t in ins do walkNominalKey fuel t
+        if let some o := out? then walkNominalKey fuel o
+      | .dynTrait _ _ _ _ _ _ assocs ata =>
+        for (_, _, _, v?) in assocs do
+          if let some v := v? then walkNominalKey fuel v
+        for ak? in ata do
+          if let some (ts, _) := ak? then
+            for t in ts do walkNominalKey fuel t
       | _ => pure ()
-  let walkAssocDestruct : AssocDestructInfo → StateM RefWalkState Unit
-    | .concreteImpl implId => pushImpl implId
-    | _ => pure ()
-  let walkDynArgKey (fuel : Nat) (dk? : Option DynTraitArgKey) : StateM RefWalkState Unit := do
-    if let some (ts, _) := dk? then
-      for t in ts do walkNominalKey fuel t
-  let rec walkResolvedTy (fuel : Nat) (r : ResolvedTy) : StateM RefWalkState Unit := do
+  let rec walkTraitArgKey (fuel : Nat) (tk : TraitArgKey) : StateM RefWalkState Unit := do
     match fuel with
     | 0 => pure ()
     | fuel + 1 =>
-      walkNominalKey fuel r.nominalKey
-      for (_, _, _, v?) in r.dynAssocs do
-        if let some v := v? then walkResolvedTy fuel v.toResolvedTy
-      for (_, _, _, ad) in r.dynAssocDestructs do
-        walkAssocDestruct ad
-      for ak? in r.dynAssocArgKeys do
-        walkDynArgKey fuel ak?
-      for vk in r.dynAssocValKeys do
-        walkNominalKey fuel vk
-  let rec walkResolvedTraitRef (fuel : Nat) (rtr : ResolvedTraitRef) : StateM RefWalkState Unit := do
-    match fuel with
-    | 0 => pure ()
-    | fuel + 1 =>
-      match rtr with
-      | .Impl (implId := implId) (tyArgs := tyArgs) (traitArgs := trs) .. =>
+      match tk with
+      | .impl implId tyArgs _ trs =>
         pushImpl implId
-        for t in tyArgs do walkResolvedTy fuel t
-        for tr in trs do walkResolvedTraitRef fuel tr
-      | .Builtin (assocTypes := assocTypes) .. =>
-        for (_, rty) in assocTypes do walkResolvedTy fuel rty
-      | .Dyn (typeArgs := typeArgs) (assocTypes := assocTypes)
-          (assocDestructs := assocDestructs) (assocArgKeys := assocArgKeys)
-          (assocValKeys := assocValKeys) (nonSelfArgKey? := nonSelfArgKey?) .. =>
-        for t in typeArgs do walkResolvedTy fuel t
-        for (_, _, _, rty?) in assocTypes do
-          if let some rty := rty? then walkResolvedTy fuel rty
-        for (_, _, _, ad) in assocDestructs do walkAssocDestruct ad
-        for ak? in assocArgKeys do walkDynArgKey fuel ak?
-        for vk in assocValKeys do walkNominalKey fuel vk
-        walkDynArgKey fuel nonSelfArgKey?
-      | _ => pure ()
+        for t in tyArgs do walkNominalKey fuel t
+        for tr? in trs do
+          if let some tr := tr? then walkTraitArgKey fuel tr
+      | .builtin _ assocs =>
+        for (_, t) in assocs do walkNominalKey fuel t
+      | .dyn _ _ nsa? =>
+        if let some (ts, _) := nsa? then
+          for t in ts do walkNominalKey fuel t
   let run : StateM RefWalkState (Std.HashSet Nat) := do
     -- Seed (a): every field of every ADT in `bundle.adts` (including aliases).
     for adt in bundle.adts do
@@ -173,15 +162,9 @@ private def collectReferencedAdts (bundle : PolyBundle) : Std.HashSet Nat :=
     -- helpers (`R29-M2`).
     for e in bundle.oracle.entries do
       for tr in e.traitRefs do pushTr tr
-      for rtr in e.resolvedTraitArgs do walkResolvedTraitRef 64 rtr
-      for nk in e.typeArgNominalKeys do walkNominalKey 64 nk
-      for daList in e.typeArgDynAssocs do
-        for (_, _, _, v?) in daList do
-          if let some v := v? then walkResolvedTy 64 v.toResolvedTy
-      for akList in e.typeArgDynAssocArgKeys do
-        for ak? in akList do walkDynArgKey 64 ak?
-      for vkList in e.typeArgDynAssocValKeys do
-        for vk in vkList do walkNominalKey 64 vk
+      for nk in e.typeArgKeys do walkNominalKey 64 nk
+      for tk? in e.traitArgKeys do
+        if let some tk := tk? then walkTraitArgKey 64 tk
     -- Bounded DFS over all reachable `PolyTyId`s, `TraitRefId`s, and `PolyTraitImpl` IDs
     -- (each ID is pushed at most once).
     let maxSteps :=
@@ -199,7 +182,7 @@ private def collectReferencedAdts (bundle : PolyBundle) : Std.HashSet Nat :=
             for t in tArgs do pushTy t
             pushConsts cArgs
             for tr in trArgs do pushTr tr
-          | .Ref _ p | .RawPtr p | .Slice p | .PtrMetadata p | .DynMetadata p | .Pattern p _ =>
+          | .Ref _ p | .RawPtr _ p | .Slice p | .PtrMetadata p | .DynMetadata p | .Pattern p _ =>
             pushTy p
           | .Array p count =>
             pushTy p
@@ -207,7 +190,22 @@ private def collectReferencedAdts (bundle : PolyBundle) : Std.HashSet Nat :=
           | .Box p alloc? =>
             pushTy p
             if let some a := alloc? then pushTy a
-          | .DynTrait _ assocs _ _ assocTraitArgs =>
+          | .FnDef (some (.Fun fref)) =>
+            for t in fref.typeArgs do pushTy t
+            pushConsts fref.constArgs
+            for tr in fref.traitRefs do pushTr tr
+          | .FnDef (some (.Trait tr _ tArgs cArgs trArgs selfTy?)) =>
+            pushTr tr
+            for t in tArgs do pushTy t
+            pushConsts cArgs
+            for tr2 in trArgs do pushTr tr2
+            if let some st := selfTy? then pushTy st
+          | .FnDef (some (.TraitConstInit tr _)) =>
+            pushTr tr
+          | .FnPtr _ ins out? _ =>
+            for t in ins do pushTy t
+            if let some o := out? then pushTy o
+          | .DynTrait _ assocs _ _ assocTraitArgs _ _ _ =>
             for (_, _, _, pty?) in assocs do
               if let some pty := pty? then pushTy pty
             for entry? in assocTraitArgs do
@@ -285,9 +283,8 @@ private def padReprRustOracle (bundle : PolyBundle) : LayoutOracle :=
     else if referencedDecls.contains e.declId || unsizedDecls.contains e.declId then e
     else
       let usedByOther := all.any fun other =>
-        (other.declId != e.declId || other.typeArgs != e.typeArgs || other.constArgs != e.constArgs) &&
-          (other.typeArgs.any (tyMentions e.monoTy e.pointeeInfo) ||
-           tyStrictlyContains e.monoTy e.pointeeInfo other.monoTy)
+        !other.matchesKey e.declId e.typeArgKeys e.constArgs e.traitArgKeys &&
+          tyStrictlyContains e.monoTy e.pointeeInfo other.monoTy
       let selfRef := match e.monoTy with
         | .Tuple sf _ uf =>
           sf.any (fun p => tyMentions e.monoTy e.pointeeInfo p.2) ||
@@ -400,6 +397,9 @@ private def countLocal (evs : Array AuditEvent) : Nat :=
 private def auditReportToJson (r : CrateAuditReport) : Json :=
   Json.mkObj [
     ("crate_name", Json.str r.crateName),
+    ("charon_version", Json.str r.charonVersion),
+    ("has_errors", Json.bool r.hasCharonErrors),
+    ("has_default_specialization", Json.bool r.hasDefaultSpecialization),
     ("target_triple", Json.str r.targetTriple),
     ("has_start_fn", Json.bool r.hasStartFn),
     ("layouts_only_ok", Json.bool r.layoutsOnlyOk),
@@ -487,7 +487,9 @@ private def auditReportToJson (r : CrateAuditReport) : Json :=
       ("has_repr_error_buckets", groupEventsJson r.hasReprErrors)
     ]),
     ("mono", Json.mkObj [
+      ("roots_candidates", Json.num r.monoAudit.rootsCandidates),
       ("roots_total", Json.num r.monoAudit.rootsTotal),
+      ("roots_truncated", Json.bool r.monoAudit.rootsTruncated),
       ("roots_monomorphized", Json.num r.monoAudit.rootsMonomorphized),
       ("roots_wf_ok", Json.num r.monoAudit.rootsWfOk),
       ("roots_out_of_scope", Json.num r.monoAudit.rootsOutOfScope),
@@ -510,10 +512,40 @@ private def auditReportToJson (r : CrateAuditReport) : Json :=
 private def hasSubstr (hay needle : String) : Bool :=
   needle.isEmpty || (hay.splitOn needle).length > 1
 
+private inductive TestCandidate where
+  | lowered (pf : PolyFunction)
+  | lowerFailed (name : String) (err : String)
+
+private def TestCandidate.name : TestCandidate → String
+  | .lowered pf => pf.name
+  | .lowerFailed nm _ => nm
+
+private def isLlbcUnitTy (krate : Crate) (ty : MiniRust.LLBC.Ty) (fuel : Nat := 16) : Bool :=
+  match fuel with
+  | 0 => false
+  | fuel' + 1 =>
+    match ty with
+    | .Adt ref =>
+      if ref.builtin == some (.Tuple 0) && ref.generics.types.isEmpty && ref.generics.constGenerics.isEmpty then
+        true
+      else match (krate.typeDecls[ref.id]?).join with
+        | some td =>
+          match td.kind with
+          | .Alias inner =>
+            if td.generics.numTypes == 0 && td.generics.numConsts == 0 && td.generics.numTraitClauses == 0 &&
+               ref.generics.types.isEmpty && ref.generics.constGenerics.isEmpty then
+              isLlbcUnitTy krate inner fuel'
+            else false
+          | .Struct [] =>
+            td.itemMeta.isBuiltinTuple && ref.generics.types.isEmpty && ref.generics.constGenerics.isEmpty
+          | _ => false
+        | none => false
+    | _ => false
+
 private def selectTestCands (krate : Crate) (preferredTarget? : Option String)
     (rustTestsOnly : Bool) (filterOpt : Option String)
-    (onlyNames? : Option (List String)) (maxTests : Nat)
-    (shardOpt : Option (Nat × Nat)) : Except String (PolyBundle × Array PolyFunction) := do
+    (onlyNames? : Option (List String)) (maxTests? : Option Nat)
+    (shardOpt : Option (Nat × Nat)) : Except String (PolyBundle × Array TestCandidate × Nat × Bool) := do
   let (report, bundle, localFunIds) ← auditLlbcCrateWithBundle X86_64 krate preferredTarget? (runMonoAudit := false)
   let formatSample (evs : Array AuditEvent) : String :=
     let msgs := (evs.toList.take 3).map fun ev => s!"{ev.itemName}: {ev.message}"
@@ -563,48 +595,87 @@ private def selectTestCands (krate : Crate) (preferredTarget? : Option String)
           if let some td := (krate.typeDecls[tref.id]?).join then
             if td.itemMeta.name.endsWith "::TestDescAndFn" then
               rustTestNames := rustTestNames.insert gd.itemMeta.name
-  let allCands := bundle.functions.filter fun pf =>
-    localFunIds.contains pf.id && pf.numTypeVars == 0 && pf.numConstVars == 0 &&
-    pf.numTraitClauses == 0 && pf.args.isEmpty && pf.callingConvention == .Rust &&
-    some pf.id != bundle.startFn &&
-    (!rustTestsOnly || rustTestNames.contains pf.name) &&
-    (match filterOpt with | some sub => hasSubstr pf.name sub | none => true) &&
-    isUnitRet pf
-  let orderedCands : Array PolyFunction := match onlyNames? with
-    | none => allCands
+  let mut loweredById : Std.HashMap Nat PolyFunction := {}
+  for pf in bundle.functions do
+    if localFunIds.contains pf.id && pf.numTypeVars == 0 && pf.numConstVars == 0 &&
+       pf.numTraitClauses == 0 && pf.args.isEmpty && pf.callingConvention == .Rust &&
+       some pf.id != bundle.startFn &&
+       (!rustTestsOnly || rustTestNames.contains pf.name) &&
+       (match filterOpt with | some sub => hasSubstr pf.name sub | none => true) &&
+       isUnitRet pf then
+      loweredById := loweredById.insert pf.id pf
+  let mut skippedById : Std.HashMap Nat String := {}
+  for (fid, _, isBodyless, reason) in bundle.skippedFns do
+    if !isBodyless || rustTestsOnly then
+      skippedById := skippedById.insert fid reason
+  let mut allCands : Array TestCandidate := #[]
+  for fdOpt in krate.funDecls do
+    let some fd := fdOpt | continue
+    if let some pf := loweredById[fd.id]? then
+      allCands := allCands.push (.lowered pf)
+    else if fd.itemMeta.isLocal &&
+        fd.generics.numTypes == 0 && fd.generics.numConsts == 0 && fd.generics.numTraitClauses == 0 &&
+        fd.signature.inputs.isEmpty && fd.signature.abi == "Rust" &&
+        some fd.id != bundle.startFn &&
+        (!rustTestsOnly || rustTestNames.contains fd.itemMeta.name) &&
+        (match filterOpt with | some sub => hasSubstr fd.itemMeta.name sub | none => true) &&
+        isLlbcUnitTy krate fd.signature.output then
+      if let some err := skippedById[fd.id]? then
+        allCands := allCands.push (.lowerFailed fd.itemMeta.name err)
+  let orderedCands : Array TestCandidate ← match onlyNames? with
+    | none => pure allCands
     | some onlyNames =>
-      let byName : Std.HashMap String PolyFunction :=
-        allCands.foldl (fun m pf => if m.contains pf.name then m else m.insert pf.name pf) {}
-      (onlyNames.filterMap fun nm => byName[nm]?).toArray
-  let cappedCands := if orderedCands.size > maxTests then orderedCands.extract 0 maxTests else orderedCands
+      let byName : Std.HashMap String TestCandidate :=
+        allCands.foldl (fun m c => if m.contains c.name then m else m.insert c.name c) {}
+      let mut picked : Array TestCandidate := #[]
+      for nm in onlyNames do
+        match byName[nm]? with
+        | some c => picked := picked.push c
+        | none => throw s!"--only-file: unknown or non-candidate test function `{nm}`"
+      pure picked
+  let totalMatching := orderedCands.size
+  let cappedCands := match maxTests? with
+    | some maxTests => if orderedCands.size > maxTests then orderedCands.extract 0 maxTests else orderedCands
+    | none => orderedCands
+  let truncated := cappedCands.size < totalMatching
   let cands := match shardOpt with
     | none => cappedCands
     | some (k, n) =>
-      (cappedCands.toList.zipIdx.filterMap fun (p : PolyFunction × Nat) =>
+      (cappedCands.toList.zipIdx.filterMap fun (p : TestCandidate × Nat) =>
         if p.2 % n == k then some p.1 else none).toArray
-  return (bundle, cands)
+  return (bundle, cands, totalMatching, truncated)
 
-private def runSingleTest (curBundle : PolyBundle) (treeBorrows fastMem : Bool)
+private def runSingleTest (baseBundle curBundle : PolyBundle) (treeBorrows fastMem : Bool)
     (maxSteps : Nat) (pf : PolyFunction) :
-    PolyBundle × String × Nat × Nat × Option String :=
+    PolyBundle × String × Nat × Nat × Option String × List String :=
   let b : PolyBundle := { curBundle with startFn := some pf.id }
-  let monoRes : Except String (Option PolyBundle × MiniRust.Program) :=
-    match monomorphize? X86_64 b (fuel := 4000) with
-    | .ok p => .ok (none, p)
+  let monoRes : Except String (Option PolyBundle × MiniRust.Program × List String) :=
+    match monomorphizeWithWarnings? X86_64 b (fuel := 4000) with
+    | .ok (p, ws) => .ok (none, p, ws)
     | .error err =>
-      if hasSubstr err "LayoutOracle missing" then
-        (monomorphize3Tier? X86_64 b (fuel := 4000)).map fun (b', p) => (some b', p)
+      let isRetriablePo := hasSubstr err "pointee-only" && !hasSubstr err "pointee-only rustc layout"
+      if hasSubstr err "LayoutOracle missing" || isRetriablePo then
+        match (monomorphize3TierWithWarnings? X86_64 b (fuel := 4000)).map (fun (b', p, ws) => (some b', p, ws)) with
+        | .ok res => .ok res
+        | .error _ =>
+          let bBase : PolyBundle := { baseBundle with startFn := some pf.id }
+          (monomorphize3TierWithWarnings? X86_64 bBase (fuel := 4000)).map fun (b', p, ws) => (some b', p, ws)
+      else if hasSubstr err "without rustc layout" || hasSubstr err "pointee-only rustc layout" || hasSubstr err "incompatible with changed" then
+        let bBase : PolyBundle := { baseBundle with startFn := some pf.id }
+        (monomorphize3TierWithWarnings? X86_64 bBase (fuel := 4000)).map fun (b', p, ws) => (some b', p, ws)
       else
         .error err
   match monoRes with
-  | .error err => (curBundle, "mono_err", 0, 0, some err)
-  | .ok (b'?, prog) =>
+  | .error err => (curBundle, "mono_err", 0, 0, some err, [])
+  | .ok (b'?, prog, ws) =>
     let nextBundle := match b'? with
-      | some b' => { b' with startFn := none }
+      | some b' =>
+        let cand := { b' with startFn := none }
+        if (verifyFixedOracle X86_64 cand).isOk then cand else curBundle
       | none => curBundle
     let monoFns := prog.functions.entries.length
     match prog.checkWf X86_64 with
-    | .error msg => (nextBundle, "wf_err", 0, monoFns, some msg)
+    | .error msg => (nextBundle, "wf_err", 0, monoFns, some msg, ws)
     | .ok () =>
       let res :=
         if treeBorrows then
@@ -623,15 +694,19 @@ private def runSingleTest (curBundle : PolyBundle) (treeBorrows fastMem : Bool)
         | .FuelExhausted => ("fuel_exhausted", none)
         | .SpecPanic msg => ("spec_panic", some msg)
         | .StuckPick msg => ("stuck_pick", some msg)
-      (nextBundle, status, res.steps, monoFns, detail?)
+      (nextBundle, status, res.steps, monoFns, detail?, ws)
 
 private def runTestsIO (krate : Crate) (preferredTarget? : Option String)
     (treeBorrows fastMem rustTestsOnly streamMode : Bool) (filterOpt : Option String)
-    (onlyNames? : Option (List String)) (maxTests maxSteps : Nat)
+    (onlyNames? : Option (List String)) (maxTests? : Option Nat) (maxSteps : Nat)
     (shardOpt : Option (Nat × Nat)) : IO (Except String Unit) := do
-  let (bundle, cands) ← match selectTestCands krate preferredTarget? rustTestsOnly filterOpt onlyNames? maxTests shardOpt with
+  let (bundle, cands, totalMatching, truncated) ←
+    match selectTestCands krate preferredTarget? rustTestsOnly filterOpt onlyNames? maxTests? shardOpt with
     | .ok r => pure r
     | .error err => return .error err
+  if truncated then
+    if let some cap := maxTests? then
+      IO.eprintln s!"warning: --max-tests {cap} truncated {totalMatching} matching test candidates to {cap}"
   let mut curBundle := bundle
   let mut passed : Nat := 0
   let mut aborted : Nat := 0
@@ -643,24 +718,31 @@ private def runTestsIO (krate : Crate) (preferredTarget? : Option String)
   let mut otherErr : Nat := 0
   let mut totalSteps : Nat := 0
   let mut results : Array Json := #[]
-  let mkResultFields (name status : String) (steps monoFns : Nat) (detail? : Option String) :
-      List (String × Json) :=
+  let mkResultFields (name status : String) (steps monoFns : Nat) (detail? : Option String)
+      (ws : List String) : List (String × Json) :=
     let base : List (String × Json) := [
       ("name", Json.str name),
       ("status", Json.str status),
       ("steps", Json.num steps),
       ("mono_fns", Json.num monoFns)
     ]
-    match detail? with
-    | some d => base ++ [("detail", Json.str d)]
-    | none => base
+    let withDetail := match detail? with
+      | some d => base ++ [("detail", Json.str d)]
+      | none => base
+    if ws.isEmpty then withDetail
+    else withDetail ++ [("warnings", Json.arr (ws.map Json.str).toArray)]
   let stdout ← IO.getStdout
-  for pf in cands do
+  for cand in cands do
     let t0 ← if streamMode then IO.monoMsNow else pure 0
-    let (nextBundle, status, steps, monoFns, detail?) :=
-      runSingleTest curBundle treeBorrows fastMem maxSteps pf
+    let (nextBundle, status, steps, monoFns, detail?, ws) := match cand with
+      | .lowered pf => runSingleTest bundle curBundle treeBorrows fastMem maxSteps pf
+      | .lowerFailed _ err => (curBundle, "mono_err", 0, 0, some err, [])
     curBundle := nextBundle
-    let fields := mkResultFields pf.name status steps monoFns detail?
+    let candName := cand.name
+    let dedupWs := ws.foldl (fun acc w => if acc.contains w then acc else acc ++ [w]) []
+    for w in dedupWs do
+      IO.eprintln s!"warning [{candName}]: {w}"
+    let fields := mkResultFields candName status steps monoFns detail? dedupWs
     let baseObj := Json.mkObj fields
     if streamMode then
       -- Force evaluation of baseObj before reading end timestamp.
@@ -685,7 +767,9 @@ private def runTestsIO (krate : Crate) (preferredTarget? : Option String)
   if !streamMode then
     let outJson := Json.mkObj [
       ("crate_name", Json.str krate.crateName),
+      ("total_candidates", Json.num totalMatching),
       ("candidates", Json.num cands.size),
+      ("truncated", Json.bool truncated),
       ("passed", Json.num passed),
       ("aborted", Json.num aborted),
       ("ub", Json.num ub),
@@ -715,8 +799,8 @@ def main (args : List String) : IO UInt32 := do
   let mut streamMode := false
   let mut filterOpt : Option String := none
   let mut onlyFileOpt : Option String := none
-  let mut maxTests : Nat := 500
-  let mut maxSteps : Nat := 200000
+  let mut maxTests? : Option Nat := none
+  let mut maxSteps? : Option Nat := none
   let mut shardOpt : Option (Nat × Nat) := none
   let mut pathOpt : Option String := none
   let argArr := args.toArray
@@ -763,7 +847,7 @@ def main (args : List String) : IO UInt32 := do
       if i + 1 < argArr.size then
         i := i + 1
         match argArr[i]!.toNat? with
-        | some n => maxTests := n
+        | some n => maxTests? := some n
         | none =>
           IO.eprintln s!"--max-tests expects a natural number, got: {argArr[i]!}"
           return 1
@@ -774,7 +858,7 @@ def main (args : List String) : IO UInt32 := do
       if i + 1 < argArr.size then
         i := i + 1
         match argArr[i]!.toNat? with
-        | some n => maxSteps := n
+        | some n => maxSteps? := some n
         | none =>
           IO.eprintln s!"--max-steps expects a natural number, got: {argArr[i]!}"
           return 1
@@ -811,6 +895,23 @@ def main (args : List String) : IO UInt32 := do
     | do
       IO.eprintln "usage: llbc-json-test [--run] [--tree-borrows] [--fast-mem] [--alt-repr-rust] [--drop-rustc-layouts] [--check-layouts-only] [--stats] [--allow-charon-errors] [--run-tests] [--rust-tests] [--stream] [--only-file <path>] [--filter <substr>] [--max-tests <N>] [--max-steps <N>] [--shard <k>/<n>] <crate.llbc>"
       return 1
+  let primaryModes :=
+    (if runExec then 1 else 0) +
+    (if runTests then 1 else 0) +
+    (if statsMode then 1 else 0) +
+    (if layoutsOnly then 1 else 0)
+  if primaryModes > 1 then
+    IO.eprintln "error: --run, --run-tests, --stats, and --check-layouts-only are mutually exclusive"
+    return 1
+  if (treeBorrows || fastMem || maxSteps?.isSome) && !runExec && !runTests then
+    IO.eprintln "error: --tree-borrows, --fast-mem, and --max-steps require --run or --run-tests"
+    return 1
+  if (rustTestsOnly || streamMode || onlyFileOpt.isSome || filterOpt.isSome || maxTests?.isSome || shardOpt.isSome) && !runTests then
+    IO.eprintln "error: --rust-tests, --stream, --only-file, --filter, --max-tests, and --shard require --run-tests"
+    return 1
+  if (altLayout || dropRustcLayouts) && (runTests || statsMode || layoutsOnly) then
+    IO.eprintln "error: --alt-repr-rust and --drop-rustc-layouts cannot be combined with --run-tests, --stats, or --check-layouts-only"
+    return 1
   let text ← IO.FS.readFile path
   let j ← match Json.parse text with
     | .ok j => pure j
@@ -822,6 +923,9 @@ def main (args : List String) : IO UInt32 := do
     | .error err =>
       IO.eprintln s!"parseLlbcJson error: {err}"
       return 1
+  if let .error err := checkSingleTargetCrate? krate then
+    IO.eprintln s!"error: {err}"
+    return 1
   for w in krate.importWarnings do
     IO.eprintln s!"warning: {w}"
   if krate.hasErrors && !statsMode && !allowCharonErrors then
@@ -830,6 +934,9 @@ def main (args : List String) : IO UInt32 := do
   let preferredTarget? : Option String :=
     (krate.targets.find? fun t => t.triple.startsWith "x86_64").map (·.triple)
     <|> (krate.targets.find? fun t => t.ptrSize == 8).map (·.triple)
+  if treeBorrows && fastMem then
+    IO.eprintln "--fast-mem cannot be combined with --tree-borrows"
+    return 1
   if runTests then
     let onlyNames? ← match onlyFileOpt with
       | none => pure none
@@ -837,7 +944,7 @@ def main (args : List String) : IO UInt32 := do
         let onlyText ← IO.FS.readFile onlyPath
         let lines := (onlyText.splitOn "\n").map (·.trimAscii.toString) |>.filter (· != "")
         pure (some lines)
-    match ← runTestsIO krate preferredTarget? treeBorrows fastMem rustTestsOnly streamMode filterOpt onlyNames? maxTests maxSteps shardOpt with
+    match ← runTestsIO krate preferredTarget? treeBorrows fastMem rustTestsOnly streamMode filterOpt onlyNames? maxTests? (maxSteps?.getD 200000) shardOpt with
     | .ok () => return 0
     | .error err =>
       IO.eprintln s!"runTests error: {err}"
@@ -858,33 +965,86 @@ def main (args : List String) : IO UInt32 := do
     | .error err =>
       IO.eprintln s!"importLlbc? error: {err}"
       return 1
-  if layoutsOnly || (importedBundle.startFn.isNone && !runExec) then
+  if layoutsOnly then
     let frontierCount := importedBundle.oracle.entries.foldl (fun acc e => if e.pointeeOnly then acc + 1 else acc) 0
-    let tag := if layoutsOnly then "layouts-only" else "import-only (no main)"
-    IO.println s!"OK {path} [{tag}]: oracle={importedBundle.oracle.entries.length} (rustc={importedBundle.oracle.entries.length}, frontier={frontierCount}) oracle_wf=ok"
+    IO.println s!"OK {path} [layouts-only]: oracle={importedBundle.oracle.entries.length} (rustc={importedBundle.oracle.entries.length}, frontier={frontierCount}) oracle_wf=ok"
+    return 0
+  if importedBundle.startFn.isNone && !runExec then
+    let rootIds := (importedBundle.functions.filter fun pf =>
+      pf.numTypeVars == 0 && pf.numConstVars == 0 && pf.numTraitClauses == 0 &&
+      ((krate.funDecls[pf.id]?).join.map (·.itemMeta.isLocal) == some true)).toList.map (·.id)
+    if rootIds.isEmpty then
+      let frontierCount := importedBundle.oracle.entries.foldl (fun acc e => if e.pointeeOnly then acc + 1 else acc) 0
+      IO.println s!"OK {path} [import-only (no main)]: oracle={importedBundle.oracle.entries.length} (rustc={importedBundle.oracle.entries.length}, frontier={frontierCount}) oracle_wf=ok"
+      return 0
+    let (bundle, monoProg, monoWarnings) ←
+      match monomorphizeRootsWithWarnings? X86_64 importedBundle rootIds 8000 with
+      | .ok (p, ws) => pure (importedBundle, p, ws)
+      | .error err =>
+        let completed : Except String PolyBundle := do
+          let mut cur := importedBundle
+          for fid in rootIds do
+            cur ← completeBundleOracle? X86_64 { cur with startFn := some fid }
+          return { cur with startFn := none, hasPointeeOnly := cur.oracle.entries.any (·.pointeeOnly) }
+        match completed with
+        | .ok b' =>
+          match monomorphizeRootsWithWarnings? X86_64 b' rootIds 8000 with
+          | .ok (p, ws) => pure (b', p, ws)
+          | .error err' =>
+            IO.eprintln s!"monomorphizeRootsWithWarnings? error: {err'}"
+            return 1
+        | .error _ =>
+          IO.eprintln s!"monomorphizeRootsWithWarnings? error: {err}"
+          return 1
+    for w in monoWarnings.reverse do
+      IO.eprintln s!"warning: {w}"
+    match monoProg.checkWf X86_64 with
+    | .error msg =>
+      IO.eprintln s!"checkWf ill-formed: {msg}"
+      return 1
+    | .ok () => pure ()
+    match checkBundleOracle X86_64 monoProg bundle with
+    | .error msg =>
+      IO.eprintln s!"oracle HasRepr error: {msg}"
+      return 1
+    | .ok () => pure ()
+    let frontierCount := bundle.oracle.entries.foldl (fun acc e => if e.pointeeOnly then acc + 1 else acc) 0
+    IO.println s!"OK {path} [library-roots ({rootIds.length})]: oracle={bundle.oracle.entries.length} (rustc={importedBundle.oracle.entries.length}, frontier={frontierCount}) mono_fns={monoProg.functions.len} wf=ok oracle_wf=ok"
     return 0
   let rustcCount := if dropRustcLayouts then 0 else importedBundle.oracle.entries.length
-  let (bundle, monoProg, monoWarnings) ←
+  let (bundle, monoProg, monoWarnings, effRustcCount) ←
     if dropRustcLayouts then
       let clientOracle := if altLayout then padReprRustOracle importedBundle else { entries := [] }
       match monomorphizeLlbcWithOracleWarnings? X86_64 krate { entries := [] } clientOracle preferredTarget? with
-      | .ok bpw => pure bpw
+      | .ok (b, p, ws) => pure (b, p, ws, 0)
       | .error err =>
         IO.eprintln s!"monomorphizeLlbcWithOracleWarnings? error: {err}"
         return 1
     else if altLayout then
       let altOracle := padReprRustOracle importedBundle
-      match monomorphize3TierWithWarnings? X86_64 ({ importedBundle with oracle := altOracle }.withFreshClosures) with
-      | .ok bpw => pure bpw
+      match monomorphize3TierWithWarnings? X86_64 { importedBundle with oracle := altOracle, hasPointeeOnly := altOracle.entries.any (·.pointeeOnly) } with
+      | .ok (b, p, ws) => pure (b, p, ws, rustcCount)
       | .error err =>
         IO.eprintln s!"monomorphize3TierWithWarnings? error: {err}"
         return 1
     else
       match monomorphize3TierWithWarnings? X86_64 importedBundle with
-      | .ok bpw => pure bpw
+      | .ok (b, p, ws) => pure (b, p, ws, rustcCount)
       | .error err =>
-        IO.eprintln s!"monomorphize3TierWithWarnings? error: {err}"
-        return 1
+        let strictFallback : Except String _ :=
+          if hasSubstr err "without rustc layout" || hasSubstr err "pointee-only rustc layout" || hasSubstr err "incompatible with changed" then
+            match importLlbcStrict? X86_64 krate preferredTarget? with
+            | .ok strictB =>
+              match monomorphize3TierWithWarnings? X86_64 strictB with
+              | .ok (b, p, ws) => .ok (b, p, ws, strictB.oracle.entries.length)
+              | .error _ => .error err
+            | .error _ => .error err
+          else .error err
+        match strictFallback with
+        | .ok res => pure res
+        | .error err' =>
+          IO.eprintln s!"monomorphize3TierWithWarnings? error: {err'}"
+          return 1
   for w in monoWarnings.reverse do
     IO.eprintln s!"warning: {w}"
   match monoProg.checkWf X86_64 with
@@ -898,7 +1058,7 @@ def main (args : List String) : IO UInt32 := do
       return 1
     | .ok () => pure ()
     let frontierCount := bundle.oracle.entries.foldl (fun acc e => if e.pointeeOnly then acc + 1 else acc) 0
-    let synthCount := bundle.oracle.entries.length - rustcCount
+    let synthCount := bundle.oracle.entries.length - effRustcCount
     let safeCount := bundle.functions.foldl (fun acc f => if f.safety == .Safe then acc + 1 else acc) 0
     let unsafeCount := bundle.functions.foldl (fun acc f => if f.safety == .Unsafe then acc + 1 else acc) 0
     let mode :=
@@ -906,13 +1066,16 @@ def main (args : List String) : IO UInt32 := do
       else if dropRustcLayouts then "no-rustc (tier2+tier3)"
       else if altLayout then "alt-repr-rust"
       else "rustc-oracle"
-    IO.println s!"OK {path} [{mode}]: poly_fns={bundle.functions.size} (safe={safeCount}, unsafe={unsafeCount}) oracle={bundle.oracle.entries.length} (rustc={rustcCount}, computed={synthCount}, frontier={frontierCount}) mono_fns={monoProg.functions.len} wf=ok oracle_wf=ok"
+    IO.println s!"OK {path} [{mode}]: poly_fns={bundle.functions.size} (safe={safeCount}, unsafe={unsafeCount}) oracle={bundle.oracle.entries.length} (rustc={effRustcCount}, computed={synthCount}, frontier={frontierCount}) mono_fns={monoProg.functions.len} wf=ok oracle_wf=ok"
     if !runExec then
       return 0
+    let runMaxSteps := maxSteps?.getD 2000000
     let res ← if treeBorrows then
-        runTreeBorrowsProgramIO X86_64 monoProg
+        runTreeBorrowsProgramIO X86_64 monoProg (maxSteps := runMaxSteps)
+      else if fastMem then
+        runFastBasicProgramIO X86_64 monoProg (maxSteps := runMaxSteps)
       else
-        runBasicProgramIO X86_64 monoProg
+        runBasicProgramIO X86_64 monoProg (maxSteps := runMaxSteps)
     match res.outcome with
     | .Terminated .MachineStop => return 0
     | .Terminated info =>

@@ -26,7 +26,13 @@ namespace Aeneas.Stdlib
 
 open _root_.Iris _root_.Iris.Std _root_.Iris.Algebra _root_.Iris.BI _root_.Iris.ProofMode
 open _root_.IrisITree
-open _root_.Specr _root_.MiniRust _root_.MiniRust.Poly _root_.MiniRust.Iris _root_.MiniRust.LLBC
+open _root_.Specr _root_.MiniRust _root_.MiniRust.Poly _root_.MiniRust.Iris
+open _root_.MiniRust.LLBC (TypeDeclId FunDeclId GlobalDeclId TraitDeclId TraitImplId VariantId
+  FieldId LocalId BbId TypeVarId ConstVarId TraitClauseId AssocTypeId AssocConstId MethodId IntTy
+  UIntTy IntegerTy IntegerValue ScalarTy TargetInfo RefKind BuiltinTy DbVar OverflowMode BinOp
+  BorrowKind BuiltinFunId NullOp DropKind ItemMeta MarkerTraits GlobalReloc RawDiscriminator
+  RawReprOptions RuntimeChecks TypePattern FnPtr)
+open _root_.MiniRust.LLBC.Reg (Crate FunDecl TypeDecl)
 open _root_.LLBC _root_.LLBC.Poly _root_.LLBC.IrisExt _root_.LLBC.Showcases
 open _root_.Aeneas.HiRel _root_.Aeneas.IrisWP _root_.Aeneas.Sym _root_.Aeneas.ITree
 
@@ -661,13 +667,13 @@ private theorem ownCallArgs_congr_sigInputs {krate : Crate} {fd : FunDecl}
     iprop(⌜ok₁ = true ∧ ∀ ρ, cur_rem₁.mutBinds ρ = [] ∧ cur_rem₁.nestedMutBinds ρ = [] ∧
         cur_rem₁.shrBinds ρ = [] ∧ cur_rem₁.compoundShrBinds ρ = [] ∧
         cur_rem₁.projMutBinds ρ = [] ∧ cur_rem₁.nestedProjMutBinds ρ = []⌝ ∗
-      ownCallValListCore env ctx bridge opaqueSpec γt 32 false false τs₁ (unpackRightProd ctx τs₁ a₁) args cur₀) =
+      ownCallValListCore env ctx bridge opaqueSpec γt 32 false τs₁ (unpackRightProd ctx τs₁ a₁) args cur₀) =
     let (ok₂, cur_rem₂) := popCallValListBindsVal ctx opaqueSpec γt false τs₂
       (unpackRightProd ctx τs₂ (cast (by rw [hτ]) a₁)) cur₀
     iprop(⌜ok₂ = true ∧ ∀ ρ, cur_rem₂.mutBinds ρ = [] ∧ cur_rem₂.nestedMutBinds ρ = [] ∧
         cur_rem₂.shrBinds ρ = [] ∧ cur_rem₂.compoundShrBinds ρ = [] ∧
         cur_rem₂.projMutBinds ρ = [] ∧ cur_rem₂.nestedProjMutBinds ρ = []⌝ ∗
-      ownCallValListCore env ctx bridge opaqueSpec γt 32 false false τs₂
+      ownCallValListCore env ctx bridge opaqueSpec γt 32 false τs₂
         (unpackRightProd ctx τs₂ (cast (by rw [hτ]) a₁)) args cur₀) := by
   subst hτ; rfl
 
@@ -986,7 +992,7 @@ private theorem ownCallValListCore_vecPush_unpack {krate : Crate} {fd : FunDecl}
     (cur₀ : CallBindCursor T GF Eff pc)
     (a₀ : ctx.carrier (.ref (.free 0) vecTy .Mut)) (a₁ : ctx.carrier (.typeVar 0))
     (args : SpecList (MrValue × _root_.MiniRust.Ty)) :
-    ownCallValListCore env ctx bridge opaqueSpec γt 32 false false
+    ownCallValListCore env ctx bridge opaqueSpec γt 32 false
         [.ref (.free 0) vecTy .Mut, .typeVar 0]
         [⟨.ref (.free 0) vecTy .Mut, a₀⟩, ⟨.typeVar 0, a₁⟩] args cur₀ ⊢@{IProp GF}
       ∃ (mv₀ mv₁ : MrValue) (ty₀ ty₁ : _root_.MiniRust.Ty)
@@ -1191,7 +1197,7 @@ theorem vecPush_aeneasPolyFnSpec_of_core
       iprop(⌜ok₂ = true ∧ ∀ ρ, cur_rem₂.mutBinds ρ = [] ∧ cur_rem₂.nestedMutBinds ρ = [] ∧
           cur_rem₂.shrBinds ρ = [] ∧ cur_rem₂.compoundShrBinds ρ = [] ∧
           cur_rem₂.projMutBinds ρ = [] ∧ cur_rem₂.nestedProjMutBinds ρ = []⌝ ∗
-        ownCallValListCore hvalid.env hvalid.ctx hvalid.bridge opaqueSpec γt 32 false false
+        ownCallValListCore hvalid.env hvalid.ctx hvalid.bridge opaqueSpec γt 32 false
           [.ref (.free 0) vecTy .Mut, .typeVar 0]
           [⟨.ref (.free 0) vecTy .Mut, a_prod.1⟩, ⟨.typeVar 0, a_prod.2⟩] args binds.toCursor) := by
     dsimp only [OwnCallArgs]; rw [hown_rw, h_unp]
@@ -1202,7 +1208,7 @@ theorem vecPush_aeneasPolyFnSpec_of_core
       iprop(⌜ok₂ = true ∧ ∀ ρ, cur_rem₂.mutBinds ρ = [] ∧ cur_rem₂.nestedMutBinds ρ = [] ∧
           cur_rem₂.shrBinds ρ = [] ∧ cur_rem₂.compoundShrBinds ρ = [] ∧
           cur_rem₂.projMutBinds ρ = [] ∧ cur_rem₂.nestedProjMutBinds ρ = []⌝ ∗
-        ownCallValListCore hvalid.env hvalid.ctx hvalid.bridge opaqueSpec γt 32 false false
+        ownCallValListCore hvalid.env hvalid.ctx hvalid.bridge opaqueSpec γt 32 false
           [.ref (.free 0) vecTy .Mut, .typeVar 0]
           [⟨.ref (.free 0) vecTy .Mut, a_prod.1⟩, ⟨.typeVar 0, a_prod.2⟩] args binds.toCursor) := by
     rw [h_own_eq]
@@ -2089,6 +2095,7 @@ noncomputable def mkVecPushExternFunCharon
     (hCore :
       sglob.inv ∗ □ ▷ CrateFnSpecsCharon pc tbl TermPost MSpecs krate fnEnv ⊢@{IProp GF}
         ∀ (hvalid : ValidHiInst T GF Eff pc krate fd adtMap aliasFuel l1Env)
+          (_hinst : fnEnv.instValid hvalid)
           (hadt : hvalid.ctx.adtMap = adtMap) (fnName : FnName) (mfn : MiniRust.Function)
           (rw : VecPushInstResolved vecTy hnt hvec_car hvalid hadt),
           ⌜tbl.fnOfKey { funId := funId, env := hvalid.hκ.monoEnv } = some fnName ∧
@@ -2100,6 +2107,7 @@ noncomputable def mkVecPushExternFunCharon
                 (.Ref .Mutable rw.H_vec.semInterp.resolvedTy.pointee) MSpecs TermPost p_v xs x Ψ))
     (hResolved :
       ∀ (hvalid : ValidHiInst T GF Eff pc krate fd adtMap aliasFuel l1Env)
+        (_hinst : fnEnv.instValid hvalid)
         (hadt : hvalid.ctx.adtMap = adtMap) (fnName : FnName) (mfn : MiniRust.Function),
         tbl.fnOfKey { funId := funId, env := hvalid.hκ.monoEnv } = some fnName →
         pc.env.prog.functions.get fnName = some mfn →
@@ -2122,13 +2130,13 @@ noncomputable def mkVecPushExternFunCharon
   pureShrOk := true
   fModel    := vecPushPolyITreeModel info hinf vecTy hsig hinfo_eq hvec_nobor hnt hvec_car
   hSound    := by
-    iintro ⟨#Hsglob, #Hspecs⟩ %hvalid %hadt %fnName %mfn %binds ⟨%hkey, %hfn⟩
-    let rw := hResolved hvalid hadt fnName mfn hkey hfn
+    iintro ⟨#Hsglob, #Hspecs⟩ %hvalid %hinst %hadt %fnName %mfn %binds ⟨%hkey, %hfn⟩
+    let rw := hResolved hvalid hinst hadt fnName mfn hkey hfn
     iapply (vecPush_aeneasPolyFnSpec_of_core MSpecs TermPost hvalid info hinf vecTy hsig hinfo_eq
       hvec_nobor hnt hadt hvec_car rw.hres_T rw.hres_vec rw.elemSz rw.elemAl rw.hlay_ctx
       rw.vecSem rw.br rw.hZst rw.hH_vec rw.vecAl rw.hlay_vec rw.hbr_vec rw.her_vec binds mfn
       (hargs_fn hvalid fnName mfn hkey hfn) fnEnv.opaqueSpec)
-    iapply hCore $$ [Hsglob Hspecs] %hvalid %hadt %fnName %mfn %rw []
+    iapply hCore $$ [Hsglob Hspecs] %hvalid %hinst %hadt %fnName %mfn %rw []
     · isplitr; · iexact Hsglob
       iexact Hspecs
     · ipureintro; exact ⟨hkey, hfn⟩
@@ -2161,6 +2169,7 @@ noncomputable def mkVecPushExternFunCharon_threePath
     (hBranches :
       sglob.inv ∗ □ ▷ CrateFnSpecsCharon pc tbl TermPost MSpecs krate fnEnv ⊢@{IProp GF}
         ∀ (hvalid : ValidHiInst T GF Eff pc krate fd adtMap aliasFuel l1Env)
+          (_hinst : fnEnv.instValid hvalid)
           (hadt : hvalid.ctx.adtMap = adtMap) (fnName : FnName) (mfn : MiniRust.Function)
           (rw : VecPushInstResolved vecTy hnt hvec_car hvalid hadt),
           ⌜tbl.fnOfKey { funId := funId, env := hvalid.hκ.monoEnv } = some fnName ∧
@@ -2219,6 +2228,7 @@ noncomputable def mkVecPushExternFunCharon_threePath
               ldiverging_fn_spec pc TermPost mfn (fun _ _ => iprop(TermPost .Abort))))
     (hResolved :
       ∀ (hvalid : ValidHiInst T GF Eff pc krate fd adtMap aliasFuel l1Env)
+        (_hinst : fnEnv.instValid hvalid)
         (hadt : hvalid.ctx.adtMap = adtMap) (fnName : FnName) (mfn : MiniRust.Function),
         tbl.fnOfKey { funId := funId, env := hvalid.hκ.monoEnv } = some fnName →
         pc.env.prog.functions.get fnName = some mfn →
@@ -2233,8 +2243,8 @@ noncomputable def mkVecPushExternFunCharon_threePath
   mkVecPushExternFunCharon sglob tbl TermPost MSpecs krate fnEnv funId fd hfind adtMap aliasFuel
     l1Env info hinf vecTy hsig hinfo_eq hvec_nobor hnt hvec_car
     (by
-      iintro ⟨#Hsglob, #Hspecs⟩ %hvalid %hadt %fnName %mfn %rw %hp %p_v %xs %x %Ψ
-      ihave Hbr := hBranches $$ [Hsglob Hspecs] %hvalid %hadt %fnName %mfn %rw [] %p_v %xs %x
+      iintro ⟨#Hsglob, #Hspecs⟩ %hvalid %hinst %hadt %fnName %mfn %rw %hp %p_v %xs %x %Ψ
+      ihave Hbr := hBranches $$ [Hsglob Hspecs] %hvalid %hinst %hadt %fnName %mfn %rw [] %p_v %xs %x
       · isplitr; · iexact Hsglob
         iexact Hspecs
       · ipureintro; exact hp
@@ -2444,6 +2454,7 @@ private noncomputable def vecPushCharonSanity {T : Type} [Target T] {GF : Bundle
     (hCore :
       sglob.inv ∗ □ ▷ CrateFnSpecsCharon pc tbl TermPost MSpecs krate fnEnv ⊢@{IProp GF}
         ∀ (hvalid : ValidHiInst T GF Eff pc krate fd (fun _ _ _ => none) 64 {})
+          (_hinst : fnEnv.instValid hvalid)
           (hadt : hvalid.ctx.adtMap = (fun _ _ _ => none)) (fnName : FnName) (mfn : MiniRust.Function)
           (rw : VecPushInstResolved vecTy hnt hvec_car hvalid hadt),
           ⌜tbl.fnOfKey { funId := funId, env := hvalid.hκ.monoEnv } = some fnName ∧
@@ -2455,6 +2466,7 @@ private noncomputable def vecPushCharonSanity {T : Type} [Target T] {GF : Bundle
                 (.Ref .Mutable rw.H_vec.semInterp.resolvedTy.pointee) MSpecs TermPost p_v xs x Ψ))
     (hResolved :
       ∀ (hvalid : ValidHiInst T GF Eff pc krate fd (fun _ _ _ => none) 64 {})
+        (_hinst : fnEnv.instValid hvalid)
         (hadt : hvalid.ctx.adtMap = (fun _ _ _ => none)) (fnName : FnName) (mfn : MiniRust.Function),
         tbl.fnOfKey { funId := funId, env := hvalid.hκ.monoEnv } = some fnName →
         pc.env.prog.functions.get fnName = some mfn →

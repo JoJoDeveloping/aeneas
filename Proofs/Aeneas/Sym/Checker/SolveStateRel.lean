@@ -33,7 +33,14 @@ set_option relaxedAutoImplicit false
 namespace Aeneas.Sym.Checker
 
 open Aeneas.Sym
-open MiniRust.LLBC
+open MiniRust.LLBC (
+  TypeDeclId FunDeclId GlobalDeclId TraitDeclId TraitImplId VariantId FieldId
+  LocalId BbId TypeVarId ConstVarId TraitClauseId AssocTypeId AssocConstId MethodId
+  IntTy UIntTy IntegerTy IntegerValue ScalarTy TargetInfo RefKind BuiltinTy DbVar
+  OverflowMode BinOp BorrowKind BuiltinFunId NullOp DropKind ItemMeta MarkerTraits
+  GlobalReloc RawDiscriminator RawReprOptions RuntimeChecks
+)
+open MiniRust.LLBC.Reg
 
 /-! ## Section 1: Bijection Discovery & Cycle-Safe `substLoan` / `substSymB` Synthesis -/
 
@@ -322,6 +329,7 @@ def synthHoleRefinementSteps? (krate : Crate) (opaqueAdts : List TypeDeclId := [
       else none
     | .sym σ_dst ty_dst =>
       if !ty_dst.hasBorrows && v_src.isPlain && v_src.hasNoLoansOrBorrows &&
+         (!h.insideLoanShr || (match v_src, ty_dst with | _, .slice _ => false | .sym _ ty_s, _ => ty_s == ty_dst | _, _ => false)) &&
          valMatchesErasedTy krate opaqueAdts v_src ty_dst then
         let (σ_use, sup1) := if !Ω.hasSym σ_dst then (σ_dst, sup) else sup.allocSym
         applyStepsAcc? krate opaqueAdts Ω tr [.valToSym h σ_use ty_dst] |>.map
@@ -340,6 +348,7 @@ def synthHoleRefinementSteps? (krate : Crate) (opaqueAdts : List TypeDeclId := [
       | _ =>
         if !h.insideBorrowMut && !h.insideLoanShr && v_src.hasNoLoans && v_src.hasNoSymB &&
            v_src.mutBorrowPayloadsPlain && v_src.canMove && ty_dst.hasBorrows && ty_dst.flatMut &&
+           ty_dst.allRegions.all (· != .erased) &&
            valMatchesErasedTy krate opaqueAdts v_src ty_dst then
           let (σ_use, sup1) := if !Ω.hasSym σ_dst then (σ_dst, sup) else sup.allocSym
           let (aid, sup2) := sup1.allocAbs
@@ -410,7 +419,7 @@ def synthHoleRefinementSteps? (krate : Crate) (opaqueAdts : List TypeDeclId := [
             else some (Ω₁, tr₁, sup1)
           | _ => none
       | _ =>
-        if h.hasPhysicalPlace && !h.insideLoanShr && !v_src.isLoanShr && !v_src.hasLoans &&
+        if h.isLocal && h.ctx.hasNoSlice && !h.insideLoanShr && !v_src.isLoanShr && !v_src.hasLoans &&
            v_src.srHasNoBot && !v_src.hasResBorrow && !v_src.hasIgnored && v_src.hasNoSymB then
           let refOpt :=
             if v_src == snap_dst then some (Ω, tr, sup)
@@ -522,7 +531,8 @@ private def alignSymLeavesAtHole? (krate : Crate) (opaqueAdts : List TypeDeclId 
     if v_cur == v_dst then some (Ω, tr)
     else match v_cur, v_dst with
     | .sym σ_cur ty_c, .sym σ_dst ty_d =>
-      if ty_c == ty_d && σ_cur != σ_dst && !Ω.hasSym σ_dst then
+      if ty_c == ty_d && σ_cur != σ_dst && !Ω.hasSym σ_dst &&
+         (match ty_d with | .slice _ => false | _ => true) then
         applyStepsAcc? krate opaqueAdts Ω tr [.valToSym h σ_dst ty_d]
       else some (Ω, tr)
     | .box w_c, .box w_d =>
@@ -691,8 +701,14 @@ private def pickSplitProjStep? (krate : Crate) (opaqueAdts : List TypeDeclId := 
         if keptUnsplit then none
         else
           let idx := pre.length
-          if (splitProjTupleEntry? e).isSome then some (.splitProjTuple A.id idx)
-          else if (splitProjAdtEntry? krate opaqueAdts 16 e).isSome then some (.splitProjAdt A.id idx)
+          let cohOk (stp : StateRelStep) : Bool :=
+            match applyStateRelStep? krate opaqueAdts Ω stp with
+            | some Ω' => checkProjSlotTyCoherentWith SymTy.eqUpToRegions Ω'
+            | none => false
+          if (splitProjTupleEntry? e).isSome && cohOk (.splitProjTuple A.id idx) then
+            some (.splitProjTuple A.id idx)
+          else if (splitProjAdtEntry? krate opaqueAdts 16 e).isSome && cohOk (.splitProjAdt A.id idx) then
+            some (.splitProjAdt A.id idx)
           else match e with
           | .projLoans σ ty rs | .projBorrows σ ty rs =>
             if rs.length ≤ 1 then none

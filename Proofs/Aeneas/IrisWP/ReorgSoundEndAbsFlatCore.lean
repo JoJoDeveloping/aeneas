@@ -24,7 +24,9 @@ namespace Aeneas.IrisWP
 
 open _root_.Iris _root_.Iris.Std _root_.Iris.Algebra _root_.Iris.BI _root_.Iris.ProofMode
 open _root_.IrisITree
-open _root_.Specr _root_.MiniRust _root_.MiniRust.Poly _root_.MiniRust.Iris _root_.MiniRust.LLBC
+open _root_.Specr _root_.MiniRust _root_.MiniRust.Iris _root_.MiniRust.LLBC.Reg (Crate FunDecl TypeDecl TraitRef VariantDecl FieldDecl)
+open _root_.MiniRust.Poly hiding CalleeInst ConstInst PlaceInstCore ValueListInst ValueInst PlaceInst ArgInst StmtInst StmtListInst TermInst BlockInst StandardFunInst FunInst GlobalInst
+open _root_.MiniRust.LLBC (TypeDeclId FunDeclId GlobalDeclId TraitDeclId TraitImplId VariantId FieldId LocalId BbId TypeVarId ConstVarId TraitClauseId AssocTypeId AssocConstId MethodId IntTy UIntTy IntegerTy IntegerValue ScalarTy TargetInfo RefKind BuiltinTy DbVar OverflowMode BinOp BorrowKind BuiltinFunId NullOp DropKind ItemMeta MarkerTraits GlobalReloc RawDiscriminator RawReprOptions RuntimeChecks TypePattern FnPtr)
 open _root_.LLBC _root_.LLBC.Poly _root_.LLBC.IrisExt _root_.LLBC.Showcases
 open _root_.Aeneas.HiRel _root_.Aeneas.Stdlib _root_.Aeneas.Sym _root_.Aeneas.ITree
 
@@ -199,7 +201,7 @@ theorem reaf_release_spec :
         | borMut ℓ' σ' ty' => rw [hk] at hm; exact hm
     · simp only [List.filterMap_cons, hfilt]
   | aid, Ω₀, Ω', .borrowMut ℓ v' :: es, (_, σ, ty) :: outSyms, projLinks,
-      .borrowMut (u := u) hty hclean hflat hfreshAnon hfreshSym hcover hrest => by
+      .borrowMut (u := u) hty hclean hflat hfreshAnon hfreshSym _hgtSym hcover hrest => by
     have hty_nb : ty.hasBorrows = false := hflat rfl
     simp only [hty_nb, Bool.false_eq_true, ↓reduceIte, SymVal.mkSym] at hrest
     have ih := reaf_release_spec hrest
@@ -1079,6 +1081,60 @@ private theorem reaf_findLoanShr?_isSome_of_has {Ω : SymState} {ℓ : LLBC.Loan
                 | none => simp only [hfv] at hf; exact ih htl (idx₀ + 1) hf
                 | some _ => simp only [hfv] at hf; cases hf
 
+private theorem reaf_findLoanShr_of_has {Ω : SymState} (hwf : PartialStateWF krate Ω)
+    {ℓ : LLBC.Loan} {snap : SymVal}
+    (hhas :
+      (∃ x v C, Ω.getLocal? x = some (.live v) ∧ SymValCtx.extract? C v = some (.loanShr ℓ snap)) ∨
+      (∃ u v C, Ω.getAnon? u = some v ∧ SymValCtx.extract? C v = some (.loanShr ℓ snap)) ∨
+      (∃ B ∈ Ω.abs, Ω.findAbs? B.id = some B ∧
+        ∃ e ∈ B.entries, ∃ v C, e.val? = some v ∧ SymValCtx.extract? C v = some (.loanShr ℓ snap))) :
+    ∃ t' : SymReadTarget,
+      findLoanShr? Ω ℓ = some t' ∧ t'.isHoleTarget = true ∧ t'.read? Ω = some (.loanShr ℓ snap) := by
+  obtain ⟨t', ht'⟩ := reaf_findLoanShr?_isSome_of_has hhas
+  have hsound := findLoanShr?_sound ht'
+  have hstatic_none : Ω.getStaticLoan? ℓ = none := by
+    cases hst : Ω.getStaticLoan? ℓ with
+    | none => rfl
+    | some staticTy =>
+      exfalso
+      rcases hhas with ⟨x, v, C, hx, hex⟩ | ⟨u, v, C, hu, hex⟩ | ⟨B, hB, _, e, he, v, C, hv, hex⟩
+      · have hall := reaf_count_allLoanDefs_eq Ω ℓ
+        have huniq_le := (nodup_iff_count_le_one Ω.allLoanDefs).mp hwf.uniqueLoanDefs ℓ
+        rw [hall] at huniq_le
+        have hm := (Ω.getLocal?_eq_some_iff_mem_toList x (.live v)).mp hx
+        have hc := List.count_pos_iff.mpr ((mem_shrLoansInVal_iff ℓ v).mpr (reaf_containsLoanShr_of_extract C v snap hex))
+        have hle := reaf_count_shrLoans_local_le ℓ hm
+        simp [hst] at huniq_le; omega
+      · have hall := reaf_count_allLoanDefs_eq Ω ℓ
+        have huniq_le := (nodup_iff_count_le_one Ω.allLoanDefs).mp hwf.uniqueLoanDefs ℓ
+        rw [hall] at huniq_le
+        have hm := (Ω.getAnon?_eq_some_iff_mem_toList u v).mp hu
+        have hc := List.count_pos_iff.mpr ((mem_shrLoansInVal_iff ℓ v).mpr (reaf_containsLoanShr_of_extract C v snap hex))
+        have hle := reaf_count_shrLoans_anon_le ℓ hm
+        simp [hst] at huniq_le; omega
+      · have hall := reaf_count_allLoanDefs_eq Ω ℓ
+        have huniq_le := (nodup_iff_count_le_one Ω.allLoanDefs).mp hwf.uniqueLoanDefs ℓ
+        rw [hall] at huniq_le
+        have hc := List.count_pos_iff.mpr ((mem_shrLoansInVal_iff ℓ v).mpr (reaf_containsLoanShr_of_extract C v snap hex))
+        have ha := ProjCoverageWF.cntLe_sum_of_mem (f := fun B₀ => (shrLoansInAbs B₀).count ℓ) hB
+        have he1 := reaf_count_shrLoans_abs_entry_le ℓ he
+        have hle : (shrLoansInVal v).count ℓ ≤ (shrLoansInAbsEntry e).count ℓ := by
+          cases e <;> simp [AbsProjEntry.val?] at hv <;> subst hv <;> (simp [shrLoansInAbsEntry]; try omega)
+        simp [hst] at huniq_le; omega
+  rcases hsound with ⟨ht'_hole, snap', hr'_snap⟩ | ⟨_, hst', _⟩
+  · have hsnap_eq : snap' = snap := by
+      rcases hhas with ⟨x, v, C, hx, hex⟩ | ⟨u, v, C, hu, hex⟩ | ⟨B, _, hfa, e, he, v, C, hv, hex⟩
+      · exact reaf_read?_unique_loanShr_snap hwf.uniqueLoanDefs ht'_hole hr'_snap
+          (t₂ := .symHole (.localHole x C)) rfl (by simp [SymReadTarget.read?, SymHole.read?, hx, hex])
+      · exact reaf_read?_unique_loanShr_snap hwf.uniqueLoanDefs ht'_hole hr'_snap
+          (t₂ := .symHole (.anonHole u C)) rfl (by simp [SymReadTarget.read?, SymHole.read?, hu, hex])
+      · obtain ⟨k, hk⟩ := List.mem_iff_getElem?.mp he
+        exact reaf_read?_unique_loanShr_snap hwf.uniqueLoanDefs ht'_hole hr'_snap
+          (t₂ := .absHole B.id k C) rfl (by simp [SymReadTarget.read?, hfa, hk, hv, hex])
+    subst hsnap_eq
+    exact ⟨t', ht', ht'_hole, hr'_snap⟩
+  · rw [hst'] at hstatic_none; cases hstatic_none
+
 theorem reaf_findLoanShr_pres {Ω Ω' : SymState} {aid : AbsId} {A : RegionAbs}
     {outSyms : List (LLBC.Loan × SymId × SymTy)}
     {projLinks : List (AbsId × SymId × List RegionVar)}
@@ -1090,126 +1146,181 @@ theorem reaf_findLoanShr_pres {Ω Ω' : SymState} {aid : AbsId} {A : RegionAbs}
     ∃ t' : SymReadTarget,
       findLoanShr? Ω' ℓ = some t' ∧ t'.isHoleTarget = true ∧ t'.read? Ω' = some (.loanShr ℓ snap) := by
   have ⟨hloc, hstat, han_pres, _, _, hcl_es, _, _, hid_map, habs_rel, _⟩ := reaf_release_spec hrel
-  have hhas :
-      (∃ x v C, Ω'.getLocal? x = some (.live v) ∧ SymValCtx.extract? C v = some (.loanShr ℓ snap)) ∨
-      (∃ u v C, Ω'.getAnon? u = some v ∧ SymValCtx.extract? C v = some (.loanShr ℓ snap)) ∨
-      (∃ B ∈ Ω'.abs, Ω'.findAbs? B.id = some B ∧
-        ∃ e ∈ B.entries, ∃ v C, e.val? = some v ∧ SymValCtx.extract? C v = some (.loanShr ℓ snap)) := by
-    cases t with
-    | staticLoan _ _ _ | global _ _ => simp [SymReadTarget.isHoleTarget] at ht
-    | symHole h =>
-      cases h with
-      | localHole x C =>
-        simp only [SymReadTarget.read?, SymHole.read?] at hread
-        cases hx : Ω.getLocal? x <;> simp only [hx] at hread <;> try contradiction
-        rename_i s; cases s <;> simp only at hread <;> try contradiction
-        rename_i v
-        exact Or.inl ⟨x, v, C, by rw [SymState.getLocal?, hloc]; exact hx, hread⟩
-      | anonHole u C =>
-        simp only [SymReadTarget.read?, SymHole.read?] at hread
-        cases hu : Ω.getAnon? u <;> simp only [hu] at hread <;> try contradiction
-        rename_i v
-        exact Or.inr (Or.inl ⟨u, v, C, han_pres u v hu, hread⟩)
-    | absHole aid₀ idx C =>
-      simp only [SymReadTarget.read?] at hread
-      cases hfa : Ω.findAbs? aid₀ <;> simp only [hfa] at hread <;> try contradiction
-      rename_i A₀; cases he : A₀.entries[idx]? <;> simp only [he] at hread <;> try contradiction
-      rename_i e; simp only [Option.bind_eq_some_iff] at hread
-      rcases hread with ⟨v, hv, hex⟩
-      have hA₀_mem := dagEnd_findAbs?_mem hfa
-      have he_mem : e ∈ A₀.entries := List.mem_of_getElem? he
-      have hne_aid : A₀.id ≠ aid := fun heq => by
-        have hEq := hwf.abs_eq_of_findAbs? hA hA₀_mem heq
-        subst hEq
-        cases e with
-        | loanShr _ _ => exact absurd (hnl _ he_mem) (by simp [AbsProjEntry.isActiveLoan])
-        | borrowMut ℓ' v_b =>
-          simp only [AbsProjEntry.val?, Option.some.injEq] at hv; subst hv
-          have hcl := (hcl_es ℓ' v_b he_mem).1
-          have hc_ls := reaf_containsLoanShr_of_extract C (.borrowMut ℓ' v_b) snap hex
-          rw [reaf_containsLoanShr_false_of_hasLoans_false (by simp [SymVal.hasLoans, hcl]) ℓ] at hc_ls
-          cases hc_ls
-        | _ => simp [AbsProjEntry.val?] at hv
-      have hA₀_rem : A₀ ∈ (Ω.removeAbs aid).abs := List.mem_filter.mpr ⟨hA₀_mem, bne_iff_ne.mpr hne_aid⟩
-      obtain ⟨B, hB, hid_b⟩ : ∃ B ∈ Ω'.abs, B.id = A₀.id := by
-        have hm : A₀.id ∈ Ω'.abs.map RegionAbs.id := by
-          rw [hid_map]; exact List.mem_map_of_mem hA₀_rem
-        rw [List.mem_map] at hm; rcases hm with ⟨B, hB, hid⟩; exact ⟨B, hB, hid⟩
-      obtain ⟨B₀, hB₀, hid₀, _, _, _, _, _, hls₀, hbm₀⟩ := habs_rel B hB
-      have hnd_rem : ((Ω.removeAbs aid).abs.map RegionAbs.id).Nodup :=
-        (List.nodup_cons.mp ((cntPerm_cons_removeAbs_of_findAbs? hA (hwf.uniqueAbsAt aid)).map RegionAbs.id |>.nodup_iff.mp hwf.allUniqueAbs)).2
-      have hB₀_eq : B₀ = A₀ := dagEnd_abs_eq_of_id_eq hnd_rem hB₀ hA₀_rem (hid₀.symm.trans hid_b)
-      subst hB₀_eq
-      have hfind_B : Ω'.findAbs? B.id = some B := by
-        have hnd' := hwf'.allUniqueAbs
-        dsimp only [SymState.findAbs?]
-        generalize hxs : Ω'.abs = xs
-        have hB' : B ∈ xs := hxs ▸ hB
-        have hnd_xs : (xs.map RegionAbs.id).Nodup := hxs ▸ hnd'
-        clear hxs hnd' hB
-        induction xs with
-        | nil => cases hB'
-        | cons X Xs ih =>
-          rw [List.map_cons, List.nodup_cons] at hnd_xs
-          rw [List.find?_cons]
-          rcases List.mem_cons.mp hB' with rfl | htl
-          · simp
-          · have hne : (X.id == B.id) = false := beq_false_of_ne fun h => hnd_xs.1 (h ▸ List.mem_map_of_mem htl)
-            simp [hne, ih htl hnd_xs.2]
-      refine Or.inr (Or.inr ⟨B, hB, hfind_B, e, ?_, v, C, hv, hex⟩)
+  refine reaf_findLoanShr_of_has hwf' ?_
+  cases t with
+  | staticLoan _ _ _ | global _ _ => simp [SymReadTarget.isHoleTarget] at ht
+  | symHole h =>
+    cases h with
+    | localHole x C =>
+      simp only [SymReadTarget.read?, SymHole.read?] at hread
+      cases hx : Ω.getLocal? x <;> simp only [hx] at hread <;> try contradiction
+      rename_i s; cases s <;> simp only at hread <;> try contradiction
+      rename_i v
+      exact Or.inl ⟨x, v, C, by rw [SymState.getLocal?, hloc]; exact hx, hread⟩
+    | anonHole u C =>
+      simp only [SymReadTarget.read?, SymHole.read?] at hread
+      cases hu : Ω.getAnon? u <;> simp only [hu] at hread <;> try contradiction
+      rename_i v
+      exact Or.inr (Or.inl ⟨u, v, C, han_pres u v hu, hread⟩)
+  | absHole aid₀ idx C =>
+    simp only [SymReadTarget.read?] at hread
+    cases hfa : Ω.findAbs? aid₀ <;> simp only [hfa] at hread <;> try contradiction
+    rename_i A₀; cases he : A₀.entries[idx]? <;> simp only [he] at hread <;> try contradiction
+    rename_i e; simp only [Option.bind_eq_some_iff] at hread
+    rcases hread with ⟨v, hv, hex⟩
+    have hA₀_mem := dagEnd_findAbs?_mem hfa
+    have he_mem : e ∈ A₀.entries := List.mem_of_getElem? he
+    have hne_aid : A₀.id ≠ aid := fun heq => by
+      have hEq := hwf.abs_eq_of_findAbs? hA hA₀_mem heq
+      subst hEq
       cases e with
-      | loanShr ℓ₁ snap₁ => exact (hls₀ ℓ₁ snap₁).mpr he_mem
-      | borrowMut ℓ₁ v₁ => exact (hbm₀ ℓ₁ v₁).mpr he_mem
+      | loanShr _ _ => exact absurd (hnl _ he_mem) (by simp [AbsProjEntry.isActiveLoan])
+      | borrowMut ℓ' v_b =>
+        simp only [AbsProjEntry.val?, Option.some.injEq] at hv; subst hv
+        have hcl := (hcl_es ℓ' v_b he_mem).1
+        have hc_ls := reaf_containsLoanShr_of_extract C (.borrowMut ℓ' v_b) snap hex
+        rw [reaf_containsLoanShr_false_of_hasLoans_false (by simp [SymVal.hasLoans, hcl]) ℓ] at hc_ls
+        cases hc_ls
       | _ => simp [AbsProjEntry.val?] at hv
-  obtain ⟨t', ht'⟩ := reaf_findLoanShr?_isSome_of_has hhas
-  have hsound := findLoanShr?_sound ht'
-  have hstatic_none : Ω'.getStaticLoan? ℓ = none := by
-    cases hst : Ω'.getStaticLoan? ℓ with
-    | none => rfl
-    | some staticTy =>
-      exfalso
-      rcases hhas with ⟨x, v, C, hx, hex⟩ | ⟨u, v, C, hu, hex⟩ | ⟨B, hB, _, e, he, v, C, hv, hex⟩
-      · have hall := reaf_count_allLoanDefs_eq Ω' ℓ
-        have huniq_le := (nodup_iff_count_le_one Ω'.allLoanDefs).mp hwf'.uniqueLoanDefs ℓ
-        rw [hall] at huniq_le
-        have hm := (Ω'.getLocal?_eq_some_iff_mem_toList x (.live v)).mp hx
-        have hc := List.count_pos_iff.mpr ((mem_shrLoansInVal_iff ℓ v).mpr (reaf_containsLoanShr_of_extract C v snap hex))
-        have hle := reaf_count_shrLoans_local_le ℓ hm
-        simp [hst] at huniq_le; omega
-      · have hall := reaf_count_allLoanDefs_eq Ω' ℓ
-        have huniq_le := (nodup_iff_count_le_one Ω'.allLoanDefs).mp hwf'.uniqueLoanDefs ℓ
-        rw [hall] at huniq_le
-        have hm := (Ω'.getAnon?_eq_some_iff_mem_toList u v).mp hu
-        have hc := List.count_pos_iff.mpr ((mem_shrLoansInVal_iff ℓ v).mpr (reaf_containsLoanShr_of_extract C v snap hex))
-        have hle := reaf_count_shrLoans_anon_le ℓ hm
-        simp [hst] at huniq_le; omega
-      · have hall := reaf_count_allLoanDefs_eq Ω' ℓ
-        have huniq_le := (nodup_iff_count_le_one Ω'.allLoanDefs).mp hwf'.uniqueLoanDefs ℓ
-        rw [hall] at huniq_le
-        have hc := List.count_pos_iff.mpr ((mem_shrLoansInVal_iff ℓ v).mpr (reaf_containsLoanShr_of_extract C v snap hex))
-        have ha := ProjCoverageWF.cntLe_sum_of_mem (f := fun B₀ => (shrLoansInAbs B₀).count ℓ) hB
-        have he1 := reaf_count_shrLoans_abs_entry_le ℓ he
-        have hle : (shrLoansInVal v).count ℓ ≤ (shrLoansInAbsEntry e).count ℓ := by
-          cases e <;> simp [AbsProjEntry.val?] at hv <;> subst hv <;> (simp [shrLoansInAbsEntry]; try omega)
-        simp [hst] at huniq_le; omega
-  rcases hsound with ⟨ht'_hole, snap', hr'_snap⟩ | ⟨_, hst', _⟩
-  · have hsnap_eq : snap' = snap := by
-      rcases hhas with ⟨x, v, C, hx, hex⟩ | ⟨u, v, C, hu, hex⟩ | ⟨B, _, hfa, e, he, v, C, hv, hex⟩
-      · exact reaf_read?_unique_loanShr_snap hwf'.uniqueLoanDefs ht'_hole hr'_snap
-          (t₂ := .symHole (.localHole x C)) rfl (by simp [SymReadTarget.read?, SymHole.read?, hx, hex])
-      · exact reaf_read?_unique_loanShr_snap hwf'.uniqueLoanDefs ht'_hole hr'_snap
-          (t₂ := .symHole (.anonHole u C)) rfl (by simp [SymReadTarget.read?, SymHole.read?, hu, hex])
-      · obtain ⟨k, hk⟩ := List.mem_iff_getElem?.mp he
-        exact reaf_read?_unique_loanShr_snap hwf'.uniqueLoanDefs ht'_hole hr'_snap
-          (t₂ := .absHole B.id k C) rfl (by simp [SymReadTarget.read?, hfa, hk, hv, hex])
-    subst hsnap_eq
-    exact ⟨t', ht', ht'_hole, hr'_snap⟩
-  · rw [hst'] at hstatic_none; cases hstatic_none
+    have hA₀_rem : A₀ ∈ (Ω.removeAbs aid).abs := List.mem_filter.mpr ⟨hA₀_mem, bne_iff_ne.mpr hne_aid⟩
+    obtain ⟨B, hB, hid_b⟩ : ∃ B ∈ Ω'.abs, B.id = A₀.id := by
+      have hm : A₀.id ∈ Ω'.abs.map RegionAbs.id := by
+        rw [hid_map]; exact List.mem_map_of_mem hA₀_rem
+      rw [List.mem_map] at hm; rcases hm with ⟨B, hB, hid⟩; exact ⟨B, hB, hid⟩
+    obtain ⟨B₀, hB₀, hid₀, _, _, _, _, _, hls₀, hbm₀⟩ := habs_rel B hB
+    have hnd_rem : ((Ω.removeAbs aid).abs.map RegionAbs.id).Nodup :=
+      (List.nodup_cons.mp ((cntPerm_cons_removeAbs_of_findAbs? hA (hwf.uniqueAbsAt aid)).map RegionAbs.id |>.nodup_iff.mp hwf.allUniqueAbs)).2
+    have hB₀_eq : B₀ = A₀ := dagEnd_abs_eq_of_id_eq hnd_rem hB₀ hA₀_rem (hid₀.symm.trans hid_b)
+    subst hB₀_eq
+    have hfind_B : Ω'.findAbs? B.id = some B := by
+      have hnd' := hwf'.allUniqueAbs
+      dsimp only [SymState.findAbs?]
+      generalize hxs : Ω'.abs = xs
+      have hB' : B ∈ xs := hxs ▸ hB
+      have hnd_xs : (xs.map RegionAbs.id).Nodup := hxs ▸ hnd'
+      clear hxs hnd' hB
+      induction xs with
+      | nil => cases hB'
+      | cons X Xs ih =>
+        rw [List.map_cons, List.nodup_cons] at hnd_xs
+        rw [List.find?_cons]
+        rcases List.mem_cons.mp hB' with rfl | htl
+        · simp
+        · have hne : (X.id == B.id) = false := beq_false_of_ne fun h => hnd_xs.1 (h ▸ List.mem_map_of_mem htl)
+          simp [hne, ih htl hnd_xs.2]
+    refine Or.inr (Or.inr ⟨B, hB, hfind_B, e, ?_, v, C, hv, hex⟩)
+    cases e with
+    | loanShr ℓ₁ snap₁ => exact (hls₀ ℓ₁ snap₁).mpr he_mem
+    | borrowMut ℓ₁ v₁ => exact (hbm₀ ℓ₁ v₁).mpr he_mem
+    | _ => simp [AbsProjEntry.val?] at hv
+
+theorem reaf_findLoanShr_pres_withGhostStaticLoans {Ω Ω' : SymState} {aid : AbsId} {A : RegionAbs}
+    {outSyms : List (LLBC.Loan × SymId × SymTy)}
+    {projLinks : List (AbsId × SymId × List RegionVar)}
+    (extShrLoans : Std.ExtTreeMap LLBC.Loan SymTy compare)
+    (hwf : PartialStateWF krate Ω) (hwf' : PartialStateWF krate Ω')
+    (hA : Ω.findAbs? aid = some A) (hnl : ∀ e ∈ A.entries, e.isActiveLoan = false)
+    (hrel : ReleaseAbsEntriesSyms false aid (Ω.removeAbs aid) A.entries outSyms projLinks Ω')
+    {ℓ : LLBC.Loan} {t : SymReadTarget} {snap : SymVal}
+    (ht : t.isHoleTarget = true)
+    (hread : t.read? (Ω.withGhostStaticLoans extShrLoans) = some (.loanShr ℓ snap)) :
+    ∃ t' : SymReadTarget,
+      findLoanShr? (Ω'.withGhostStaticLoans extShrLoans) ℓ = some t' ∧
+      t'.isHoleTarget = true ∧
+      t'.read? (Ω'.withGhostStaticLoans extShrLoans) = some (.loanShr ℓ snap) := by
+  have hread₀ : t.read? Ω = some (.loanShr ℓ snap) :=
+    (SymState.withGhostStaticLoans_readTarget_read? Ω extShrLoans ht).symm.trans hread
+  obtain ⟨t', hf', ht', hr'⟩ := reaf_findLoanShr_pres hwf hwf' hA hnl hrel ht hread₀
+  exact ⟨t', (SymState.withGhostStaticLoans_findLoanShr?_isHoleTarget_iff Ω' extShrLoans ℓ ht').mpr hf',
+    ht', (SymState.withGhostStaticLoans_readTarget_read? Ω' extShrLoans ht').trans hr'⟩
+
+theorem reaf_findLoanShr_rev {Ω Ω' : SymState} {aid : AbsId} {A : RegionAbs}
+    {outSyms : List (LLBC.Loan × SymId × SymTy)}
+    {projLinks : List (AbsId × SymId × List RegionVar)}
+    (hwf : PartialStateWF krate Ω)
+    (hrel : ReleaseAbsEntriesSyms false aid (Ω.removeAbs aid) A.entries outSyms projLinks Ω')
+    {ℓ : LLBC.Loan} {t' : SymReadTarget} {snap : SymVal}
+    (ht' : t'.isHoleTarget = true) (hread' : t'.read? Ω' = some (.loanShr ℓ snap)) :
+    ∃ t₀ : SymReadTarget,
+      findLoanShr? Ω ℓ = some t₀ ∧ t₀.isHoleTarget = true ∧ t₀.read? Ω = some (.loanShr ℓ snap) := by
+  have ⟨hloc, _, _, _, _, _, _, _, _, habs_rel, newAnons, _, _, hperm_na, _⟩ := reaf_release_spec hrel
+  dsimp only [SymState.removeAbs] at hloc habs_rel hperm_na
+  refine reaf_findLoanShr_of_has hwf ?_
+  cases t' with
+  | staticLoan _ _ _ | global _ _ => simp [SymReadTarget.isHoleTarget] at ht'
+  | symHole h =>
+    cases h with
+    | localHole x C =>
+      simp only [SymReadTarget.read?, SymHole.read?] at hread'
+      cases hx : Ω'.getLocal? x <;> simp only [hx] at hread' <;> try contradiction
+      rename_i s; cases s <;> simp only at hread' <;> try contradiction
+      rename_i v
+      exact Or.inl ⟨x, v, C, by simpa [SymState.getLocal?, hloc] using hx, hread'⟩
+    | anonHole u C =>
+      simp only [SymReadTarget.read?, SymHole.read?] at hread'
+      cases hu : Ω'.getAnon? u <;> simp only [hu] at hread' <;> try contradiction
+      rename_i v
+      rcases List.mem_append.mp (hperm_na.subset ((Ω'.getAnon?_eq_some_iff_mem_toList u v).mp hu)) with hna | hold
+      · rw [List.mem_map] at hna; rcases hna with ⟨⟨_, k₀⟩, _, heq⟩; cases heq
+        exfalso
+        cases k₀ with
+        | borShr _ _ => cases C <;> simp [ReafAnonKind.val, SymValCtx.extract?] at hread'
+        | borMut _ _ _ =>
+          cases C with
+          | hole => simp [ReafAnonKind.val, SymValCtx.extract?] at hread'
+          | borrowMut _ C' =>
+            simp only [ReafAnonKind.val, SymValCtx.extract?] at hread'; split at hread' <;> try cases hread'
+            cases C' <;> simp [SymValCtx.extract?] at hread'
+          | _ => simp [ReafAnonKind.val, SymValCtx.extract?] at hread'
+      · exact Or.inr (Or.inl ⟨u, v, C, (Ω.getAnon?_eq_some_iff_mem_toList u v).mpr hold, hread'⟩)
+  | absHole aid₀ idx C =>
+    simp only [SymReadTarget.read?] at hread'
+    cases hfa : Ω'.findAbs? aid₀ <;> simp only [hfa] at hread' <;> try contradiction
+    rename_i B; cases he : B.entries[idx]? <;> simp only [he] at hread' <;> try contradiction
+    rename_i e; simp only [Option.bind_eq_some_iff] at hread'
+    rcases hread' with ⟨v, hv, hex⟩
+    have hB_mem := dagEnd_findAbs?_mem hfa
+    have he_mem : e ∈ B.entries := List.mem_of_getElem? he
+    obtain ⟨B₀, hB₀, _, _, _, _, hsub, _⟩ := habs_rel B hB_mem
+    have hB₀_mem := (List.mem_filter.mp hB₀).1
+    have hfind_B₀ : Ω.findAbs? B₀.id = some B₀ := by
+      have hnd := hwf.allUniqueAbs
+      dsimp only [SymState.findAbs?]; generalize hxs : Ω.abs = xs
+      have hB' : B₀ ∈ xs := hxs ▸ hB₀_mem; have hnd_xs : (xs.map RegionAbs.id).Nodup := hxs ▸ hnd
+      clear hxs hnd hB₀_mem
+      induction xs with | nil => cases hB' | cons X Xs ih =>
+        rw [List.map_cons, List.nodup_cons] at hnd_xs; rw [List.find?_cons]
+        rcases List.mem_cons.mp hB' with rfl | htl
+        · simp
+        · have hne : (X.id == B₀.id) = false := beq_false_of_ne fun h => hnd_xs.1 (h ▸ List.mem_map_of_mem htl)
+          simp [hne, ih htl hnd_xs.2]
+    exact Or.inr (Or.inr ⟨B₀, hB₀_mem, hfind_B₀, e, hsub e he_mem, v, C, hv, hex⟩)
+
+theorem reaf_findLoanShr_rev_withGhostStaticLoans {Ω Ω' : SymState} {aid : AbsId} {A : RegionAbs}
+    {outSyms : List (LLBC.Loan × SymId × SymTy)}
+    {projLinks : List (AbsId × SymId × List RegionVar)}
+    (extShrLoans : Std.ExtTreeMap LLBC.Loan SymTy compare)
+    (hwf : PartialStateWF krate Ω)
+    (hrel : ReleaseAbsEntriesSyms false aid (Ω.removeAbs aid) A.entries outSyms projLinks Ω')
+    {ℓ : LLBC.Loan} {t' : SymReadTarget} {snap : SymVal}
+    (ht' : t'.isHoleTarget = true)
+    (hread' : t'.read? (Ω'.withGhostStaticLoans extShrLoans) = some (.loanShr ℓ snap)) :
+    ∃ t₀ : SymReadTarget,
+      findLoanShr? (Ω.withGhostStaticLoans extShrLoans) ℓ = some t₀ ∧
+      t₀.isHoleTarget = true ∧
+      t₀.read? (Ω.withGhostStaticLoans extShrLoans) = some (.loanShr ℓ snap) := by
+  have hread₀ : t'.read? Ω' = some (.loanShr ℓ snap) :=
+    (SymState.withGhostStaticLoans_readTarget_read? Ω' extShrLoans ht').symm.trans hread'
+  obtain ⟨t₀, hf₀, ht₀, hr₀⟩ := reaf_findLoanShr_rev hwf hrel ht' hread₀
+  exact ⟨t₀, (SymState.withGhostStaticLoans_findLoanShr?_isHoleTarget_iff Ω extShrLoans ℓ ht₀).mpr hf₀,
+    ht₀, (SymState.withGhostStaticLoans_readTarget_read? Ω extShrLoans ht₀).trans hr₀⟩
 
 mutual
   private theorem reaf_evalSymVal_pres {opaqueAdts : List TypeDeclId}
       {ctx : PolyTyCtx Eff krate fd} {sglobSig : StaticGlobalSig Eff krate fd ctx}
       {Ω Ω' : SymState} {Γ₁ Γ₂ : SymValEnv ctx}
+      (hstat_Ω : Ω'.staticLoans = Ω.staticLoans)
+      (hstat_Γ : Γ₂.stat = Γ₁.stat)
       (hfind_pres : ∀ {ℓ : LLBC.Loan} {t : SymReadTarget} {snap : SymVal},
         t.isHoleTarget = true → t.read? Ω = some (.loanShr ℓ snap) →
         ∃ t', findLoanShr? Ω' ℓ = some t' ∧ t'.isHoleTarget = true ∧ t'.read? Ω' = some (.loanShr ℓ snap))
@@ -1238,38 +1349,41 @@ mutual
     | _, _, _, .symBSliceAsArray hget heqTy heq, _, _, _, hΓb =>
       .symBSliceAsArray (by rw [hΓb _ _ _ (by simp [SymVal.containsSym])]; exact hget) heqTy heq
     | _, _, _, .box hinner, hΓ, hΓB, hΓa, hΓb =>
-      .box (reaf_evalSymVal_pres hfind_pres hsn_clean hinner
+      .box (reaf_evalSymVal_pres hstat_Ω hstat_Γ hfind_pres hsn_clean hinner
         (fun σ τ₀ hs => hΓ σ τ₀ (.box hs)) (fun σ τ₀ hs => hΓB σ τ₀ (.box hs))
         (fun σ el len hs => hΓa σ el len (by simpa [SymVal.containsSym] using hs))
         (fun σ el len hs => hΓb σ el len (by simpa [SymVal.containsSym] using hs)))
     | _, _, _, .borrowMut hinner, hΓ, hΓB, hΓa, hΓb =>
-      .borrowMut (reaf_evalSymVal_pres hfind_pres hsn_clean hinner
+      .borrowMut (reaf_evalSymVal_pres hstat_Ω hstat_Γ hfind_pres hsn_clean hinner
         (fun σ τ₀ hs => hΓ σ τ₀ (.borrowMut hs)) (fun σ τ₀ hs => hΓB σ τ₀ (.borrowMut hs))
         (fun σ el len hs => hΓa σ el len (by simpa [SymVal.containsSym] using hs))
         (fun σ el len hs => hΓb σ el len (by simpa [SymVal.containsSym] using hs)))
     | _, _, _, .borrowShrLocal (ℓ := ℓ) (snap := snap) hfind ht hread hsnap, _, _, _, _ => by
       obtain ⟨t', hfind', ht', hread'⟩ := hfind_pres ht hread
-      exact .borrowShrLocal hfind' ht' hread' (reaf_evalSymVal_pres hfind_pres hsn_clean hsnap
+      exact .borrowShrLocal hfind' ht' hread' (reaf_evalSymVal_pres hstat_Ω hstat_Γ hfind_pres hsn_clean hsnap
         (fun σ τ₀ hs => hsn_clean snap ⟨ℓ, _, ht, hread⟩ σ τ₀ (reaf_containsSym_symValContainsSymTy hs))
         (fun σ τ₀ hs => hsn_clean snap ⟨ℓ, _, ht, hread⟩ σ τ₀ (reaf_containsSym_symValContainsSymBTy hs))
         (fun σ el len hs => hsn_clean snap ⟨ℓ, _, ht, hread⟩ σ (.array el len) hs)
         (fun σ el len hs => hsn_clean snap ⟨ℓ, _, ht, hread⟩ σ (.array el len) hs))
     | _, _, _, .borrowRes (ℓ := ℓ) (snap := snap) hfind ht hread hsnap, _, _, _, _ => by
       obtain ⟨t', hfind', ht', hread'⟩ := hfind_pres ht hread
-      exact .borrowRes hfind' ht' hread' (reaf_evalSymVal_pres hfind_pres hsn_clean hsnap
+      exact .borrowRes hfind' ht' hread' (reaf_evalSymVal_pres hstat_Ω hstat_Γ hfind_pres hsn_clean hsnap
         (fun σ τ₀ hs => hsn_clean snap ⟨ℓ, _, ht, hread⟩ σ τ₀ (reaf_containsSym_symValContainsSymTy hs))
         (fun σ τ₀ hs => hsn_clean snap ⟨ℓ, _, ht, hread⟩ σ τ₀ (reaf_containsSym_symValContainsSymBTy hs))
         (fun σ el len hs => hsn_clean snap ⟨ℓ, _, ht, hread⟩ σ (.array el len) hs)
         (fun σ el len hs => hsn_clean snap ⟨ℓ, _, ht, hread⟩ σ (.array el len) hs))
     | _, _, _, .borrowShrStatic hsglob hloan heqTy heq, _, _, _, _ =>
       .borrowShrStatic hsglob hloan heqTy heq
+    | _, _, _, .borrowShrDynStatic hst hnot hget hty heq, _, _, _, _ =>
+      .borrowShrDynStatic (by simpa [SymState.getStaticLoan?, hstat_Ω] using hst) hnot
+        (by rw [hstat_Γ]; exact hget) hty heq
     | _, _, _, .loanShr hsnap, hΓ, hΓB, hΓa, hΓb =>
-      .loanShr (reaf_evalSymVal_pres hfind_pres hsn_clean hsnap
+      .loanShr (reaf_evalSymVal_pres hstat_Ω hstat_Γ hfind_pres hsn_clean hsnap
         (fun σ τ₀ hs => hΓ σ τ₀ (.loanShr hs)) (fun σ τ₀ hs => hΓB σ τ₀ (.loanShr hs))
         (fun σ el len hs => hΓa σ el len (by simpa [SymVal.containsSym] using hs))
         (fun σ el len hs => hΓb σ el len (by simpa [SymVal.containsSym] using hs)))
     | _, _, _, .array heqTy hlen helems, hΓ, hΓB, hΓa, hΓb =>
-      .array heqTy hlen (reaf_evalSymValList_pres hfind_pres hsn_clean helems
+      .array heqTy hlen (reaf_evalSymValList_pres hstat_Ω hstat_Γ hfind_pres hsn_clean helems
         (fun e he σ τ₀ hs => hΓ σ τ₀ (.array he hs))
         (fun e he σ τ₀ hs => hΓB σ τ₀ (.array he hs))
         (fun e he σ el len hs => hΓa σ el len (by
@@ -1279,7 +1393,7 @@ mutual
           simp only [SymVal.containsSym, List.any_eq_true, List.mem_attach, true_and, Subtype.exists]
           exact ⟨e, he, hs⟩)))
     | _, _, _, .slice heqTy helems, hΓ, hΓB, hΓa, hΓb =>
-      .slice heqTy (reaf_evalSymValList_pres hfind_pres hsn_clean helems
+      .slice heqTy (reaf_evalSymValList_pres hstat_Ω hstat_Γ hfind_pres hsn_clean helems
         (fun e he σ τ₀ hs => hΓ σ τ₀ (.slice he hs))
         (fun e he σ τ₀ hs => hΓB σ τ₀ (.slice he hs))
         (fun e he σ el len hs => hΓa σ el len (by
@@ -1289,7 +1403,7 @@ mutual
           simp only [SymVal.containsSym, List.any_eq_true, List.mem_attach, true_and, Subtype.exists]
           exact ⟨e, he, hs⟩)))
     | _, _, _, .arrayAsSlice heqTy helems, hΓ, hΓB, hΓa, hΓb =>
-      .arrayAsSlice heqTy (reaf_evalSymValList_pres hfind_pres hsn_clean helems
+      .arrayAsSlice heqTy (reaf_evalSymValList_pres hstat_Ω hstat_Γ hfind_pres hsn_clean helems
         (fun e he σ τ₀ hs => hΓ σ τ₀ (.array he hs))
         (fun e he σ τ₀ hs => hΓB σ τ₀ (.array he hs))
         (fun e he σ el len hs => hΓa σ el len (by
@@ -1299,7 +1413,7 @@ mutual
           simp only [SymVal.containsSym, List.any_eq_true, List.mem_attach, true_and, Subtype.exists]
           exact ⟨e, he, hs⟩)))
     | _, _, _, .sliceAsArray heqTy hlen helems, hΓ, hΓB, hΓa, hΓb =>
-      .sliceAsArray heqTy hlen (reaf_evalSymValList_pres hfind_pres hsn_clean helems
+      .sliceAsArray heqTy hlen (reaf_evalSymValList_pres hstat_Ω hstat_Γ hfind_pres hsn_clean helems
         (fun e he σ τ₀ hs => hΓ σ τ₀ (.slice he hs))
         (fun e he σ τ₀ hs => hΓB σ τ₀ (.slice he hs))
         (fun e he σ el len hs => hΓa σ el len (by
@@ -1309,7 +1423,7 @@ mutual
           simp only [SymVal.containsSym, List.any_eq_true, List.mem_attach, true_and, Subtype.exists]
           exact ⟨e, he, hs⟩)))
     | _, _, _, .tuple htup heq ha, hΓ, hΓB, hΓa, hΓb =>
-      .tuple (reaf_evalSymValTuple_pres hfind_pres hsn_clean htup
+      .tuple (reaf_evalSymValTuple_pres hstat_Ω hstat_Γ hfind_pres hsn_clean htup
         (fun e he σ τ₀ hs => hΓ σ τ₀ (.tuple he hs))
         (fun e he σ τ₀ hs => hΓB σ τ₀ (.tuple he hs))
         (fun e he σ el len hs => hΓa σ el len (by
@@ -1319,9 +1433,9 @@ mutual
           simp only [SymVal.containsSym, List.any_eq_true, List.mem_attach, true_and, Subtype.exists]
           exact ⟨e, he, hs⟩))) heq ha
     | _, _, _, .pattern hbase heq, hΓ, hΓB, hΓa, hΓb =>
-      .pattern (reaf_evalSymVal_pres hfind_pres hsn_clean hbase hΓ hΓB hΓa hΓb) heq
+      .pattern (reaf_evalSymVal_pres hstat_Ω hstat_Γ hfind_pres hsn_clean hbase hΓ hΓB hΓa hΓb) heq
     | _, _, _, .structAdt hfields htup hpack, hΓ, hΓB, hΓa, hΓb =>
-      .structAdt hfields (reaf_evalSymValTuple_pres hfind_pres hsn_clean htup
+      .structAdt hfields (reaf_evalSymValTuple_pres hstat_Ω hstat_Γ hfind_pres hsn_clean htup
         (fun e he σ τ₀ hs => hΓ σ τ₀ (.tuple he hs))
         (fun e he σ τ₀ hs => hΓB σ τ₀ (.tuple he hs))
         (fun e he σ el len hs => hΓa σ el len (by
@@ -1331,7 +1445,7 @@ mutual
           simp only [SymVal.containsSym, List.any_eq_true, List.mem_attach, true_and, Subtype.exists]
           exact ⟨e, he, hs⟩))) hpack
     | _, _, _, .enumAdt hfields htup hpack, hΓ, hΓB, hΓa, hΓb =>
-      .enumAdt hfields (reaf_evalSymValTuple_pres hfind_pres hsn_clean htup
+      .enumAdt hfields (reaf_evalSymValTuple_pres hstat_Ω hstat_Γ hfind_pres hsn_clean htup
         (fun e he σ τ₀ hs => hΓ σ τ₀ (.variant he hs))
         (fun e he σ τ₀ hs => hΓB σ τ₀ (.variant he hs))
         (fun e he σ el len hs => hΓa σ el len (by
@@ -1344,6 +1458,8 @@ mutual
   private theorem reaf_evalSymValList_pres {opaqueAdts : List TypeDeclId}
       {ctx : PolyTyCtx Eff krate fd} {sglobSig : StaticGlobalSig Eff krate fd ctx}
       {Ω Ω' : SymState} {Γ₁ Γ₂ : SymValEnv ctx}
+      (hstat_Ω : Ω'.staticLoans = Ω.staticLoans)
+      (hstat_Γ : Γ₂.stat = Γ₁.stat)
       (hfind_pres : ∀ {ℓ : LLBC.Loan} {t : SymReadTarget} {snap : SymVal},
         t.isHoleTarget = true → t.read? Ω = some (.loanShr ℓ snap) →
         ∃ t', findLoanShr? Ω' ℓ = some t' ∧ t'.isHoleTarget = true ∧ t'.read? Ω' = some (.loanShr ℓ snap))
@@ -1360,14 +1476,16 @@ mutual
     | _, _, _, .nil elemTy, _, _, _, _ => .nil elemTy
     | _, _, _, .cons hhd htl, hΓ, hΓB, hΓa, hΓb =>
       .cons
-        (reaf_evalSymVal_pres hfind_pres hsn_clean hhd (hΓ _ (.head _)) (hΓB _ (.head _)) (hΓa _ (.head _)) (hΓb _ (.head _)))
-        (reaf_evalSymValList_pres hfind_pres hsn_clean htl
+        (reaf_evalSymVal_pres hstat_Ω hstat_Γ hfind_pres hsn_clean hhd (hΓ _ (.head _)) (hΓB _ (.head _)) (hΓa _ (.head _)) (hΓb _ (.head _)))
+        (reaf_evalSymValList_pres hstat_Ω hstat_Γ hfind_pres hsn_clean htl
           (fun g hg => hΓ g (.tail _ hg)) (fun g hg => hΓB g (.tail _ hg))
           (fun g hg => hΓa g (.tail _ hg)) (fun g hg => hΓb g (.tail _ hg)))
 
   private theorem reaf_evalSymValTuple_pres {opaqueAdts : List TypeDeclId}
       {ctx : PolyTyCtx Eff krate fd} {sglobSig : StaticGlobalSig Eff krate fd ctx}
       {Ω Ω' : SymState} {Γ₁ Γ₂ : SymValEnv ctx}
+      (hstat_Ω : Ω'.staticLoans = Ω.staticLoans)
+      (hstat_Γ : Γ₂.stat = Γ₁.stat)
       (hfind_pres : ∀ {ℓ : LLBC.Loan} {t : SymReadTarget} {snap : SymVal},
         t.isHoleTarget = true → t.read? Ω = some (.loanShr ℓ snap) →
         ∃ t', findLoanShr? Ω' ℓ = some t' ∧ t'.isHoleTarget = true ∧ t'.read? Ω' = some (.loanShr ℓ snap))
@@ -1383,11 +1501,11 @@ mutual
         EvalSymValTuple krate opaqueAdts ctx sglobSig Ω' Γ₂ vs τs tup
     | _, _, _, .nil, _, _, _, _ => .nil
     | _, _, _, .single ha, hΓ, hΓB, hΓa, hΓb =>
-      .single (reaf_evalSymVal_pres hfind_pres hsn_clean ha (hΓ _ (.head _)) (hΓB _ (.head _)) (hΓa _ (.head _)) (hΓb _ (.head _)))
+      .single (reaf_evalSymVal_pres hstat_Ω hstat_Γ hfind_pres hsn_clean ha (hΓ _ (.head _)) (hΓB _ (.head _)) (hΓa _ (.head _)) (hΓb _ (.head _)))
     | _, _, _, .cons hhd htl, hΓ, hΓB, hΓa, hΓb =>
       .cons
-        (reaf_evalSymVal_pres hfind_pres hsn_clean hhd (hΓ _ (.head _)) (hΓB _ (.head _)) (hΓa _ (.head _)) (hΓb _ (.head _)))
-        (reaf_evalSymValTuple_pres hfind_pres hsn_clean htl
+        (reaf_evalSymVal_pres hstat_Ω hstat_Γ hfind_pres hsn_clean hhd (hΓ _ (.head _)) (hΓB _ (.head _)) (hΓa _ (.head _)) (hΓb _ (.head _)))
+        (reaf_evalSymValTuple_pres hstat_Ω hstat_Γ hfind_pres hsn_clean htl
           (fun g hg => hΓ g (.tail _ hg)) (fun g hg => hΓB g (.tail _ hg))
           (fun g hg => hΓa g (.tail _ hg)) (fun g hg => hΓb g (.tail _ hg)))
 end
@@ -1395,6 +1513,8 @@ end
 theorem reaf_evalSymVal_pres_clean {opaqueAdts : List TypeDeclId}
     {ctx : PolyTyCtx Eff krate fd} {sglobSig : StaticGlobalSig Eff krate fd ctx}
     {Ω Ω' : SymState} {Γ₁ Γ₂ : SymValEnv ctx}
+    (hstat_Ω : Ω'.staticLoans = Ω.staticLoans)
+    (hstat_Γ : Γ₂.stat = Γ₁.stat)
     (hfind_pres : ∀ {ℓ : LLBC.Loan} {t : SymReadTarget} {snap : SymVal},
       t.isHoleTarget = true → t.read? Ω = some (.loanShr ℓ snap) →
       ∃ t', findLoanShr? Ω' ℓ = some t' ∧ t'.isHoleTarget = true ∧ t'.read? Ω' = some (.loanShr ℓ snap))
@@ -1405,11 +1525,39 @@ theorem reaf_evalSymVal_pres_clean {opaqueAdts : List TypeDeclId}
       EvalSymVal krate opaqueAdts ctx sglobSig Ω Γ₁ v τ a →
       (∀ σ, v.containsSym σ = true → ∀ τ₀, Γ₂ σ τ₀ = Γ₁ σ τ₀) →
       EvalSymVal krate opaqueAdts ctx sglobSig Ω' Γ₂ v τ a :=
-  fun hev hσ => reaf_evalSymVal_pres hfind_pres hsn_clean hev
+  fun hev hσ => reaf_evalSymVal_pres hstat_Ω hstat_Γ hfind_pres hsn_clean hev
     (fun σ τ₀ hs => hσ σ (reaf_containsSym_symValContainsSymTy hs) τ₀)
     (fun σ τ₀ hs => hσ σ (reaf_containsSym_symValContainsSymBTy hs) τ₀)
     (fun σ el len hs => hσ σ hs (.array el len))
     (fun σ el len hs => hσ σ hs (.array el len))
+
+theorem reaf_evalSymVal_pres_clean_withGhostStaticLoans {opaqueAdts : List TypeDeclId}
+    {ctx : PolyTyCtx Eff krate fd} {sglobSig : StaticGlobalSig Eff krate fd ctx}
+    {Ω Ω' : SymState} {Γ₁ Γ₂ : SymValEnv ctx}
+    (extShrLoans : Std.ExtTreeMap LLBC.Loan SymTy compare)
+    (hstat_Ω : Ω'.staticLoans = Ω.staticLoans)
+    (hstat_Γ : Γ₂.stat = Γ₁.stat)
+    (hfind_pres : ∀ {ℓ : LLBC.Loan} {t : SymReadTarget} {snap : SymVal},
+      t.isHoleTarget = true → t.read? Ω = some (.loanShr ℓ snap) →
+      ∃ t', findLoanShr? Ω' ℓ = some t' ∧ t'.isHoleTarget = true ∧ t'.read? Ω' = some (.loanShr ℓ snap))
+    (hsn_clean : ∀ snap : SymVal, (∃ (ℓ : LLBC.Loan) (t : SymReadTarget),
+        t.isHoleTarget = true ∧ t.read? Ω = some (.loanShr ℓ snap)) →
+      ∀ σ τ, snap.containsSym σ = true → Γ₂ σ τ = Γ₁ σ τ) :
+    ∀ {v : SymVal} {τ : SymTy} {a : ctx.carrier τ},
+      EvalSymVal krate opaqueAdts ctx sglobSig (Ω.withGhostStaticLoans extShrLoans) Γ₁ v τ a →
+      (∀ σ, v.containsSym σ = true → ∀ τ₀, Γ₂ σ τ₀ = Γ₁ σ τ₀) →
+      EvalSymVal krate opaqueAdts ctx sglobSig (Ω'.withGhostStaticLoans extShrLoans) Γ₂ v τ a := by
+  refine reaf_evalSymVal_pres_clean (Ω := Ω.withGhostStaticLoans extShrLoans)
+    (Ω' := Ω'.withGhostStaticLoans extShrLoans)
+    (by simp only [SymState.withGhostStaticLoans, hstat_Ω]) hstat_Γ ?_ ?_
+  · intro ℓ t snap ht hr
+    have hr₀ : t.read? Ω = some (.loanShr ℓ snap) :=
+      (SymState.withGhostStaticLoans_readTarget_read? Ω extShrLoans ht).symm.trans hr
+    obtain ⟨t', hf', ht', hr'⟩ := hfind_pres ht hr₀
+    exact ⟨t', (SymState.withGhostStaticLoans_findLoanShr?_isHoleTarget_iff Ω' extShrLoans ℓ ht').mpr hf',
+      ht', (SymState.withGhostStaticLoans_readTarget_read? Ω' extShrLoans ht').trans hr'⟩
+  · intro snap ⟨ℓ, t, ht, hr⟩ σ τ hs
+    exact hsn_clean snap ⟨ℓ, t, ht, (SymState.withGhostStaticLoans_readTarget_read? Ω extShrLoans ht).symm.trans hr⟩ σ τ hs
 
 end PureReleaseEndAbsFlat
 
@@ -1463,7 +1611,7 @@ theorem reaf_release_anon_pres :
     by_cases heq : u = u₀
     · subst heq; rw [hfresh] at hu; cases hu
     · rw [SymState.getAnon?_setAnon_ne _ _ (Ne.symm heq)]; exact hu
-  | _, _, Ω₀, _, _, _, _, .borrowMut (u := u₀) _ _ _ hfresh _ _ hrest => fun u v hu => by
+  | _, _, Ω₀, _, _, _, _, .borrowMut (u := u₀) _ _ _ hfresh _ _ _ hrest => fun u v hu => by
     refine reaf_release_anon_pres hrest u v ?_
     have hnone : Ω₀.getAnon? u₀ = none := hfresh
     by_cases heq : u = u₀
@@ -1487,7 +1635,7 @@ theorem reaf_release_borrowShr_es :
     rcases List.mem_cons.mp hm with hc | htl
     · cases hc; exact ⟨u, reaf_release_anon_pres hrest u (.borrowShr ℓ₀ ty₀) (SymState.getAnon?_setAnon_self Ω₀ u _)⟩
     · exact reaf_release_borrowShr_es hrest ℓ ty htl
-  | _, _, _, .borrowMut _ _ :: _, _, _, .borrowMut _ _ _ _ _ _ hrest, ℓ, ty, hm => by
+  | _, _, _, .borrowMut _ _ :: _, _, _, .borrowMut _ _ _ _ _ _ _ hrest, ℓ, ty, hm => by
     rcases List.mem_cons.mp hm with hc | htl
     · cases hc
     · exact reaf_release_borrowShr_es hrest ℓ ty htl
@@ -1510,7 +1658,7 @@ theorem reaf_release_abs_borrowShr_iff :
   | _, _, _, [], _, _, .nil _ => fun B hB => ⟨B, hB, rfl, fun _ _ => .rfl⟩
   | _, _, _, .borrowShr _ _ :: _, _, _, .borrowShr _ hrest => fun B hB =>
     reaf_release_abs_borrowShr_iff hrest B hB
-  | _, _, _, .borrowMut _ _ :: _, _, _, .borrowMut _ _ hfl _ _ _ hrest => fun B hB => by
+  | _, _, _, .borrowMut _ _ :: _, _, _, .borrowMut _ _ hfl _ _ _ _ hrest => fun B hB => by
     have hfl' := hfl rfl
     simp only [hfl', Bool.false_eq_true, ↓reduceIte] at hrest
     exact reaf_release_abs_borrowShr_iff hrest B hB
@@ -1858,21 +2006,223 @@ private theorem reaf_typedValShrTokBag_extract_optPinToks (krate : Crate) (L : L
     rw [typedValShrTokBag.eq_def]
     exact reaf_optPinToks_empty S γt _ ℓs fun ℓ_p _ => by rw [typedValShrFracSum.eq_def]
 
+private theorem reaf_symBInnerTokBagCore_extract_optPinToks_aux (krate : Crate) (L : LLBC.Loan → LLBC.Loan)
+    (S : ShrLoanPin T GF Eff pc) (γt : LLBCThreadId) (R : List RegionVar)
+    (ℓs : List LLBC.Loan) (hnd : ℓs.Nodup) :
+    ∀ (snap : SymBInnerSnap) (v_sym : SymVal) (τ : SymTy),
+      symBInnerTokBagCore krate L S γt R snap v_sym τ ⊢@{IProp GF}
+        ([∗list] ℓ_p ∈ ℓs, reafOptPinTok S γt ℓ_p (symBInnerFracSumCore krate L R ℓ_p snap v_sym τ)) := by
+  have hlist :
+      ∀ (ss : List SymBInnerSnap) (fs : List SymVal) (τs : List SymTy),
+        (∀ s ∈ ss, ∀ w t, symBInnerTokBagCore krate L S γt R s w t ⊢@{IProp GF}
+          ([∗list] ℓ_p ∈ ℓs, reafOptPinTok S γt ℓ_p (symBInnerFracSumCore krate L R ℓ_p s w t))) →
+        symBInnerTokBagListCore krate L S γt R ss fs τs ⊢@{IProp GF}
+          ([∗list] ℓ_p ∈ ℓs, reafOptPinTok S γt ℓ_p (symBInnerFracSumListCore krate L R ℓ_p ss fs τs)) := by
+    intro ss; induction ss with
+    | nil =>
+      intro fs τs _
+      cases fs <;> cases τs <;> (
+        rw [symBInnerTokBagListCore.eq_def]
+        exact reaf_optPinToks_empty S γt _ ℓs fun _ _ => by rw [symBInnerFracSumListCore.eq_def])
+    | cons s ss ih =>
+      intro fs τs hrec
+      cases fs with
+      | nil =>
+        rw [symBInnerTokBagListCore.eq_def]
+        exact reaf_optPinToks_empty S γt _ ℓs fun _ _ => by rw [symBInnerFracSumListCore.eq_def]
+      | cons f fs =>
+        cases τs with
+        | nil =>
+          rw [symBInnerTokBagListCore.eq_def]
+          exact reaf_optPinToks_empty S γt _ ℓs fun _ _ => by rw [symBInnerFracSumListCore.eq_def]
+        | cons t ts =>
+          rw [symBInnerTokBagListCore.eq_def]
+          iintro ⟨Hh, Ht⟩
+          ihave Hh' := hrec s (.head _) f t $$ Hh
+          ihave Ht' := ih fs ts (fun z hz => hrec z (.tail _ hz)) $$ Ht
+          have heq_l := reaf_optPinToks_congr_fn S γt ℓs
+            (fun ℓ_p => symBInnerFracSumCore krate L R ℓ_p s f t +
+              symBInnerFracSumListCore krate L R ℓ_p ss fs ts)
+            (fun ℓ_p => symBInnerFracSumListCore krate L R ℓ_p (s :: ss) (f :: fs) (t :: ts))
+            (fun ℓ_p => by conv => rhs; rw [symBInnerFracSumListCore.eq_def])
+          rw [← heq_l]
+          iapply (reaf_optPinToks_add S γt
+            (fun ℓ_p => symBInnerFracSumCore krate L R ℓ_p s f t)
+            (fun ℓ_p => symBInnerFracSumListCore krate L R ℓ_p ss fs ts)
+            (fun ℓ_p => symBInnerFracSumCore_nonneg krate L R ℓ_p s f t)
+            (fun ℓ_p => symBInnerFracSumListCore_nonneg krate L R ℓ_p ss fs ts) ℓs)
+          iframe Hh' Ht'
+  intro snap
+  induction snap using SymBInnerSnap.ind with
+  | none =>
+    intro v_sym τ
+    rw [symBInnerTokBagCore.eq_def]
+    exact reaf_optPinToks_empty S γt _ ℓs fun _ _ => by rw [symBInnerFracSumCore.eq_def]
+  | shr v_in F_in sub _ _ _ ih =>
+    intro v_sym τ
+    rw [symBInnerTokBagCore.eq_def]; dsimp only
+    cases hst : ovsStripPatterns τ with
+    | ref _ innerTy k =>
+      cases k with
+      | Mut =>
+        exact reaf_optPinToks_empty S γt _ ℓs fun _ _ => by
+          rw [symBInnerFracSumCore.eq_def]; dsimp only; rw [hst]
+      | Shared =>
+        iintro ⟨H1, H2⟩
+        ihave H1' := reaf_typedValShrTokBag_extract_optPinToks krate L S γt R ℓs hnd F_in v_in innerTy $$ H1
+        ihave H2' := ih v_in innerTy $$ H2
+        have heq_l := reaf_optPinToks_congr_fn S γt ℓs
+          (fun ℓ_p => typedValShrFracSum krate L R F_in ℓ_p v_in innerTy +
+            symBInnerFracSumCore krate L R ℓ_p sub v_in innerTy)
+          (fun ℓ_p => symBInnerFracSumCore krate L R ℓ_p (.shr v_in F_in sub ‹_› ‹_› ‹_›) v_sym τ)
+          (fun ℓ_p => by conv => rhs; rw [symBInnerFracSumCore.eq_def]; dsimp only; rw [hst])
+        rw [← heq_l]
+        iapply (reaf_optPinToks_add S γt
+          (fun ℓ_p => typedValShrFracSum krate L R F_in ℓ_p v_in innerTy)
+          (fun ℓ_p => symBInnerFracSumCore krate L R ℓ_p sub v_in innerTy)
+          (fun ℓ_p => typedValShrFracSum_nonneg krate L R ℓ_p v_in F_in innerTy)
+          (fun ℓ_p => symBInnerFracSumCore_nonneg krate L R ℓ_p sub v_in innerTy) ℓs)
+        iframe H1' H2'
+    | _ =>
+      exact reaf_optPinToks_empty S γt _ ℓs fun _ _ => by
+        rw [symBInnerFracSumCore.eq_def]; dsimp only; rw [hst]
+  | fields ss ih =>
+    intro v_sym τ
+    rw [symBInnerTokBagCore.eq_def]; dsimp only
+    cases v_sym with
+    | box inner =>
+      cases hst : ovsStripPatterns τ with
+      | box innerTy =>
+        dsimp only; cases ss with
+        | nil => exact reaf_optPinToks_empty S γt _ ℓs fun _ _ => by rw [symBInnerFracSumCore.eq_def]; dsimp only; rw [hst]
+        | cons s ss' => cases ss' with
+          | nil =>
+            have heq_l := reaf_optPinToks_congr_fn S γt ℓs
+              (fun ℓ_p => symBInnerFracSumCore krate L R ℓ_p s inner innerTy)
+              (fun ℓ_p => symBInnerFracSumCore krate L R ℓ_p (.fields [s]) (.box inner) τ)
+              (fun ℓ_p => by conv => rhs; rw [symBInnerFracSumCore.eq_def]; dsimp only; rw [hst])
+            rw [← heq_l]; exact ih s (.head _) inner innerTy
+          | cons _ _ => exact reaf_optPinToks_empty S γt _ ℓs fun _ _ => by rw [symBInnerFracSumCore.eq_def]; dsimp only; rw [hst]
+      | _ => exact reaf_optPinToks_empty S γt _ ℓs fun _ _ => by rw [symBInnerFracSumCore.eq_def]; dsimp only; rw [hst]
+    | borrowMut ℓ_m inner =>
+      cases hst : ovsStripPatterns τ with
+      | ref _ innerTy k =>
+        cases k with
+        | Shared => exact reaf_optPinToks_empty S γt _ ℓs fun _ _ => by rw [symBInnerFracSumCore.eq_def]; dsimp only; rw [hst]
+        | Mut =>
+          dsimp only; cases ss with
+          | nil => exact reaf_optPinToks_empty S γt _ ℓs fun _ _ => by rw [symBInnerFracSumCore.eq_def]; dsimp only; rw [hst]
+          | cons s ss' => cases ss' with
+            | nil =>
+              have heq_l := reaf_optPinToks_congr_fn S γt ℓs
+                (fun ℓ_p => symBInnerFracSumCore krate L R ℓ_p s inner innerTy)
+                (fun ℓ_p => symBInnerFracSumCore krate L R ℓ_p (.fields [s]) (.borrowMut ℓ_m inner) τ)
+                (fun ℓ_p => by conv => rhs; rw [symBInnerFracSumCore.eq_def]; dsimp only; rw [hst])
+              rw [← heq_l]; exact ih s (.head _) inner innerTy
+            | cons _ _ => exact reaf_optPinToks_empty S γt _ ℓs fun _ _ => by rw [symBInnerFracSumCore.eq_def]; dsimp only; rw [hst]
+      | _ => exact reaf_optPinToks_empty S γt _ ℓs fun _ _ => by rw [symBInnerFracSumCore.eq_def]; dsimp only; rw [hst]
+    | tuple fs =>
+      cases hst : ovsStripPatterns τ with
+      | tuple τs =>
+        dsimp only
+        by_cases hl : (ss.length == fs.length && fs.length == τs.length) = true
+        · simp only [hl, ↓reduceIte]
+          have heq_l := reaf_optPinToks_congr_fn S γt ℓs
+            (fun ℓ_p => symBInnerFracSumListCore krate L R ℓ_p ss fs τs)
+            (fun ℓ_p => symBInnerFracSumCore krate L R ℓ_p (.fields ss) (.tuple fs) τ)
+            (fun ℓ_p => by conv => rhs; rw [symBInnerFracSumCore.eq_def]; dsimp only; rw [hst]; simp [hl])
+          rw [← heq_l]; exact hlist ss fs τs ih
+        · have hlf : (ss.length == fs.length && fs.length == τs.length) = false := Bool.eq_false_iff.mpr hl
+          simp only [hlf, Bool.false_eq_true, ↓reduceIte]
+          exact reaf_optPinToks_empty S γt _ ℓs fun _ _ => by
+            rw [symBInnerFracSumCore.eq_def]; dsimp only; rw [hst]; simp [hlf]
+      | adt id' rs ts cs trs =>
+        dsimp only
+        cases hf : structFieldSymTys? krate id' rs ts cs trs with
+        | none => exact reaf_optPinToks_empty S γt _ ℓs fun _ _ => by rw [symBInnerFracSumCore.eq_def]; dsimp only; rw [hst]; simp [hf]
+        | some fTys =>
+          dsimp only
+          by_cases hl : (ss.length == fs.length && fs.length == fTys.length) = true
+          · simp only [hl, ↓reduceIte]
+            have heq_l := reaf_optPinToks_congr_fn S γt ℓs
+              (fun ℓ_p => symBInnerFracSumListCore krate L R ℓ_p ss fs fTys)
+              (fun ℓ_p => symBInnerFracSumCore krate L R ℓ_p (.fields ss) (.tuple fs) τ)
+              (fun ℓ_p => by conv => rhs; rw [symBInnerFracSumCore.eq_def]; dsimp only; rw [hst]; simp [hf, hl])
+            rw [← heq_l]; exact hlist ss fs fTys ih
+          · have hlf : (ss.length == fs.length && fs.length == fTys.length) = false := Bool.eq_false_iff.mpr hl
+            simp only [hlf, Bool.false_eq_true, ↓reduceIte]
+            exact reaf_optPinToks_empty S γt _ ℓs fun _ _ => by
+              rw [symBInnerFracSumCore.eq_def]; dsimp only; rw [hst]; simp [hf, hlf]
+      | _ => exact reaf_optPinToks_empty S γt _ ℓs fun _ _ => by rw [symBInnerFracSumCore.eq_def]; dsimp only; rw [hst]
+    | variant tyId vid disc fs =>
+      cases hst : ovsStripPatterns τ with
+      | adt tyId' rs ts cs trs =>
+        dsimp only
+        by_cases htid : tyId = tyId'
+        · subst htid; simp only [beq_self_eq_true, ↓reduceIte]
+          cases hen : enumVariantFieldSymTys? krate tyId vid disc rs ts cs trs with
+          | none => exact reaf_optPinToks_empty S γt _ ℓs fun _ _ => by rw [symBInnerFracSumCore.eq_def]; dsimp only; rw [hst]; simp [hen]
+          | some vTys =>
+            dsimp only
+            by_cases hl : (ss.length == fs.length && fs.length == vTys.length) = true
+            · simp only [hl, ↓reduceIte]
+              have heq_l := reaf_optPinToks_congr_fn S γt ℓs
+                (fun ℓ_p => symBInnerFracSumListCore krate L R ℓ_p ss fs vTys)
+                (fun ℓ_p => symBInnerFracSumCore krate L R ℓ_p (.fields ss) (.variant tyId vid disc fs) τ)
+                (fun ℓ_p => by conv => rhs; rw [symBInnerFracSumCore.eq_def]; dsimp only; rw [hst]; simp [hen, hl])
+              rw [← heq_l]; exact hlist ss fs vTys ih
+            · have hlf : (ss.length == fs.length && fs.length == vTys.length) = false := Bool.eq_false_iff.mpr hl
+              simp only [hlf, Bool.false_eq_true, ↓reduceIte]
+              exact reaf_optPinToks_empty S γt _ ℓs fun _ _ => by
+                rw [symBInnerFracSumCore.eq_def]; dsimp only; rw [hst]; simp [hen, hlf]
+        · have htf : (tyId == tyId') = false := beq_false_of_ne htid
+          simp only [htf, Bool.false_eq_true, ↓reduceIte]
+          exact reaf_optPinToks_empty S γt _ ℓs fun _ _ => by
+            rw [symBInnerFracSumCore.eq_def]; dsimp only; rw [hst]; simp [htf]
+      | _ => exact reaf_optPinToks_empty S γt _ ℓs fun _ _ => by rw [symBInnerFracSumCore.eq_def]; dsimp only; rw [hst]
+    | array elemTy es =>
+      cases hst : ovsStripPatterns τ with
+      | array elemTy' _ =>
+        dsimp only
+        by_cases hl : (ss.length == es.length) = true
+        · simp only [hl, ↓reduceIte]
+          have heq_l := reaf_optPinToks_congr_fn S γt ℓs
+            (fun ℓ_p => symBInnerFracSumListCore krate L R ℓ_p ss es (List.replicate es.length elemTy'))
+            (fun ℓ_p => symBInnerFracSumCore krate L R ℓ_p (.fields ss) (.array elemTy es) τ)
+            (fun ℓ_p => by conv => rhs; rw [symBInnerFracSumCore.eq_def]; dsimp only; rw [hst]; simp [hl])
+          rw [← heq_l]; exact hlist ss es (List.replicate es.length elemTy') ih
+        · have hlf : (ss.length == es.length) = false := Bool.eq_false_iff.mpr hl
+          simp only [hlf, Bool.false_eq_true, ↓reduceIte]
+          exact reaf_optPinToks_empty S γt _ ℓs fun _ _ => by
+            rw [symBInnerFracSumCore.eq_def]; dsimp only; rw [hst]; simp [hlf]
+      | _ => exact reaf_optPinToks_empty S γt _ ℓs fun _ _ => by rw [symBInnerFracSumCore.eq_def]; dsimp only; rw [hst]
+    | slice elemTy es =>
+      cases hst : ovsStripPatterns τ with
+      | slice elemTy' | array elemTy' _ =>
+        dsimp only
+        by_cases hl : (ss.length == es.length) = true
+        · simp only [hl, ↓reduceIte]
+          have heq_l := reaf_optPinToks_congr_fn S γt ℓs
+            (fun ℓ_p => symBInnerFracSumListCore krate L R ℓ_p ss es (List.replicate es.length elemTy'))
+            (fun ℓ_p => symBInnerFracSumCore krate L R ℓ_p (.fields ss) (.slice elemTy es) τ)
+            (fun ℓ_p => by conv => rhs; rw [symBInnerFracSumCore.eq_def]; dsimp only; rw [hst]; simp [hl])
+          rw [← heq_l]; exact hlist ss es (List.replicate es.length elemTy') ih
+        · have hlf : (ss.length == es.length) = false := Bool.eq_false_iff.mpr hl
+          simp only [hlf, Bool.false_eq_true, ↓reduceIte]
+          exact reaf_optPinToks_empty S γt _ ℓs fun _ _ => by
+            rw [symBInnerFracSumCore.eq_def]; dsimp only; rw [hst]; simp [hlf]
+      | _ => exact reaf_optPinToks_empty S γt _ ℓs fun _ _ => by rw [symBInnerFracSumCore.eq_def]; dsimp only; rw [hst]
+    | bool _ | int _ _ | char _ | fnDef _ | boxDerefPtr _ _ | bot _
+    | loanMut _ _ | loanShr _ _ | borrowShr _ _ | borrowRes _ _
+    | borrowFake _ | sym _ _ | symB _ _ | ignored _ =>
+      cases hst : ovsStripPatterns τ <;> exact reaf_optPinToks_empty S γt _ ℓs fun _ _ => by rw [symBInnerFracSumCore.eq_def]
+
 private theorem reaf_symBInnerTokBag_extract_optPinToks (krate : Crate) (L : LLBC.Loan → LLBC.Loan)
     (S : ShrLoanPin T GF Eff pc) (γt : LLBCThreadId) (R : List RegionVar)
     (ℓs : List LLBC.Loan) (hnd : ℓs.Nodup) (e : SymBValEntry) :
     symBInnerTokBag krate L S γt R e ⊢@{IProp GF}
-      ([∗list] ℓ_p ∈ ℓs, reafOptPinTok S γt ℓ_p (symBInnerFracSum krate L R ℓ_p e)) := by
-  unfold symBInnerTokBag symBInnerFracSum
-  cases hs : e.innerSnap? with
-  | none => exact reaf_optPinToks_empty S γt _ ℓs fun _ _ => rfl
-  | some p =>
-    cases hst : ovsStripPatterns e.origTy with
-    | ref _ innerTy k =>
-      cases k with
-      | Mut => exact reaf_optPinToks_empty S γt _ ℓs fun _ _ => rfl
-      | Shared => exact reaf_typedValShrTokBag_extract_optPinToks krate L S γt R ℓs hnd p.2 p.1 innerTy
-    | _ => exact reaf_optPinToks_empty S γt _ ℓs fun _ _ => rfl
+      ([∗list] ℓ_p ∈ ℓs, reafOptPinTok S γt ℓ_p (symBInnerFracSum krate L R ℓ_p e)) :=
+  reaf_symBInnerTokBagCore_extract_optPinToks_aux krate L S γt R ℓs hnd e.inner e.valSym e.origTy
 
 theorem reaf_absProjBorrows_extract_optPinToks (env : HiTypeEnv T GF Eff pc)
     (L : LLBC.Loan → LLBC.Loan) (Γ : SymValTypedEnv T GF Eff pc) (Γ_symB : SymBValEnv)
@@ -1978,7 +2328,486 @@ theorem reaf_absProjBorrows_extract_optPinToks (env : HiTypeEnv T GF Eff pc)
       iapply (reaf_optPinToks_empty S γt _ ℓs fun ℓ_p _ => by simp [absProjBorrowsShrFracSum, Rat.add_zero])
       itrivial
 
-private theorem reaf_perm_filter {α : Type} (p : α → Bool) :
+private theorem reaf_optPinTok_split_le (S : ShrLoanPin T GF Eff pc) (γt : LLBCThreadId)
+    (ℓ_p : LLBC.Loan) {q_sub q_tot : Rat} (hsub_nn : 0 ≤ q_sub) (hle : q_sub ≤ q_tot) :
+    reafOptPinTok S γt ℓ_p q_tot ⊢@{IProp GF}
+      reafOptPinTok S γt ℓ_p q_sub ∗ reafOptPinTok S γt ℓ_p (q_tot - q_sub) := by
+  by_cases hs : 0 < q_sub
+  · have ht : 0 < q_tot := by grind
+    by_cases hrem : 0 < q_tot - q_sub
+    · unfold reafOptPinTok; simp only [hs, ht, hrem, ↓reduceDIte]
+      cases S.get? ℓ_p with
+      | none => iintro %hf; exact False.elim hf
+      | some pin =>
+        have hsum : (⟨q_sub, hs⟩ : Qp) + ⟨q_tot - q_sub, hrem⟩ = ⟨q_tot, ht⟩ :=
+          Subtype.ext (by dsimp only; grind)
+        rw [← hsum]
+        exact (pin.instFractionalTokOf γt ℓ_p).fractional _ _ |>.1
+    · have h_eq : q_sub = q_tot := by grind
+      subst h_eq
+      have h0 : ¬ 0 < q_sub - q_sub := by grind
+      unfold reafOptPinTok; simp only [hs, h0, ↓reduceDIte]
+      iintro H; isplitl [H]; · iexact H
+      · cases S.get? ℓ_p <;> itrivial
+  · have hs0 : q_sub = 0 := by grind
+    subst hs0
+    have hns : ¬ (0 : Rat) < 0 := by decide
+    have hsub0 : q_tot - 0 = q_tot := by grind
+    rw [hsub0]; unfold reafOptPinTok; simp only [hns, ↓reduceDIte]
+    iintro H; isplitr [H]
+    · cases S.get? ℓ_p <;> itrivial
+    · iexact H
+
+private theorem reaf_split_optPinTok_list (S : ShrLoanPin T GF Eff pc) (γt : LLBCThreadId)
+    (ℓ_p : LLBC.Loan) (f : LLBC.Loan → Rat) (hf_nn : ∀ r, 0 ≤ f r) :
+    ∀ (rs : List LLBC.Loan) (q_tot : Rat),
+      (rs.map f).sum ≤ q_tot →
+      reafOptPinTok S γt ℓ_p q_tot ⊢@{IProp GF}
+        [∗list] r ∈ rs, reafOptPinTok S γt ℓ_p (f r)
+  | [], q_tot, _ => by
+    iintro _; iapply (BigSepL.bigSepL_nil (PROP := IProp GF)).mpr; itrivial
+  | r :: rs, q_tot, hle => by
+    simp only [List.map_cons, List.sum_cons] at hle
+    have hrest_nn : 0 ≤ (rs.map f).sum := reaf_rat_sum_nonneg rs f (fun x _ => hf_nn x)
+    have hr_le : f r ≤ q_tot := by grind
+    have hrem_le : (rs.map f).sum ≤ q_tot - f r := by grind
+    iintro Htok
+    icases (reaf_optPinTok_split_le S γt ℓ_p (hf_nn r) hr_le) $$ Htok with ⟨Hhd, Hrem⟩
+    iapply (BigSepL.bigSepL_cons (PROP := IProp GF)).mpr
+    isplitl [Hhd]; · iexact Hhd
+    · iapply (reaf_split_optPinTok_list S γt ℓ_p f hf_nn rs (q_tot - f r) hrem_le); iexact Hrem
+
+private theorem reaf_rat_sum_map_add {α : Type} (xs : List α) (f g : α → Rat) :
+    (xs.map fun r => f r + g r).sum = (xs.map f).sum + (xs.map g).sum := by
+  induction xs with
+  | nil => simp [Rat.add_zero]
+  | cons _ _ ihr => simp only [List.map_cons, List.sum_cons, ihr]; grind
+
+private theorem reaf_rat_filter_pos_sum_le {α β : Type} (ps : List (α × β))
+    (f : α → Rat) (hnn : ∀ x, 0 ≤ f x) :
+    ((ps.filter (fun p => decide (0 < f p.1))).map (f ∘ Prod.fst)).sum ≤
+      ((ps.map Prod.fst).map f).sum := by
+  induction ps with
+  | nil => exact Rat.le_refl
+  | cons p ps ihp =>
+    by_cases hp : 0 < f p.1
+    · simp only [List.filter_cons, decide_eq_true_eq, hp, ↓reduceIte, List.map_cons, List.sum_cons]
+      dsimp only [Function.comp_apply]
+      grind
+    · simp only [List.filter_cons, decide_eq_true_eq, hp, ↓reduceIte, List.map_cons, List.sum_cons]
+      have := hnn p.1
+      grind
+
+private theorem reaf_typedValShrFracSum_roots_le (krate : Crate) (L : LLBC.Loan → LLBC.Loan)
+    (R : List RegionVar) (ℓ_p : LLBC.Loan) :
+    ∀ (F : BorShrFracMap) (v : SymVal) (τ : SymTy) (rs : List LLBC.Loan),
+      rs.Nodup → (∀ r ∈ rs, L r = ℓ_p) →
+      (rs.map fun r => typedValShrFracSum krate id R F r v τ).sum ≤
+        typedValShrFracSum krate L R F ℓ_p v τ := by
+  intro F v τ rs hnd hL
+  have hlist : ∀ (k : Nat) (gs : List SymVal) (τs : List SymTy) (F₀ : BorShrFracMap),
+      (∀ g ∈ gs, ∀ τ' F', (rs.map fun r => typedValShrFracSum krate id R F' r g τ').sum ≤
+        typedValShrFracSum krate L R F' ℓ_p g τ') →
+      (rs.map fun r => typedValShrFracSumList krate id R F₀ r k gs τs).sum ≤
+        typedValShrFracSumList krate L R F₀ ℓ_p k gs τs := by
+    intro k gs; induction gs generalizing k with
+    | nil => intro τs _ _; cases τs <;> (rw [typedValShrFracSumList.eq_def, reaf_rat_sum_eq_zero rs _ fun _ _ => by rw [typedValShrFracSumList.eq_def]]; exact Rat.le_refl)
+    | cons g gs ihg =>
+      intro τs F₀ hih; cases τs with
+      | nil => rw [typedValShrFracSumList.eq_def, reaf_rat_sum_eq_zero rs _ fun _ _ => by rw [typedValShrFracSumList.eq_def]]; exact Rat.le_refl
+      | cons t ts =>
+        rw [typedValShrFracSumList.eq_def (L := L)]; dsimp only
+        have hadd : (rs.map fun r => typedValShrFracSumList krate id R F₀ r k (g :: gs) (t :: ts)).sum =
+            (rs.map fun r => typedValShrFracSum krate id R (F₀.atIdx k) r g t).sum +
+            (rs.map fun r => typedValShrFracSumList krate id R F₀ r (k + 1) gs ts).sum :=
+          (reaf_rat_sum_eq rs _ (fun r => typedValShrFracSum krate id R (F₀.atIdx k) r g t +
+              typedValShrFracSumList krate id R F₀ r (k + 1) gs ts)
+            (fun r _ => by rw [typedValShrFracSumList.eq_def])).trans (reaf_rat_sum_map_add rs _ _)
+        rw [hadd]
+        have h1 := hih g (.head _) t (F₀.atIdx k)
+        have h2 := ihg (k + 1) ts F₀ (fun z hz => hih z (.tail _ hz))
+        grind
+  suffices h : ∀ (v : SymVal) (τ : SymTy) (F : BorShrFracMap),
+      (rs.map fun r => typedValShrFracSum krate id R F r v τ).sum ≤
+        typedValShrFracSum krate L R F ℓ_p v τ from h v τ F
+  intro v; induction v using SymVal.ind with
+  | borrowShr ℓ ty_s =>
+    intro τ F
+    rw [typedValShrFracSum.eq_def]
+    cases hτ : ovsStripPatterns τ with
+    | ref ρ innerTy kd =>
+      cases kd with
+      | Mut =>
+        rw [reaf_rat_sum_eq_zero rs _ fun r _ => by rw [typedValShrFracSum.eq_def]; dsimp only; rw [hτ]]
+        exact Rat.le_refl
+      | Shared =>
+        dsimp only
+        by_cases hR : R.contains ρ = true
+        · by_cases hℓp : L ℓ = ℓ_p
+          · have hcond : (R.contains ρ && (L ℓ == ℓ_p)) = true := by
+              simp only [hR, hℓp, beq_self_eq_true, Bool.and_self]
+            simp only [hcond, ↓reduceIte]
+            have hle_sum : ∀ (xs : List LLBC.Loan), xs.Nodup →
+                (xs.map fun r => if ℓ == r then optQpVal (F.get? [] ℓ) else 0).sum ≤
+                  optQpVal (F.get? [] ℓ) := by
+              intro xs hnx; induction xs with
+              | nil => exact optQpVal_nonneg _
+              | cons x xs ih =>
+                rw [List.nodup_cons] at hnx
+                simp only [List.map_cons, List.sum_cons]
+                by_cases hx : ℓ = x
+                · subst hx
+                  simp only [beq_self_eq_true, ↓reduceIte]
+                  have hz : (xs.map fun r => if ℓ == r then optQpVal (F.get? [] ℓ) else 0).sum = 0 :=
+                    reaf_rat_sum_eq_zero xs _ fun y hy => by
+                      have hne : ℓ ≠ y := fun he => hnx.1 (he ▸ hy)
+                      simp only [beq_false_of_ne hne, Bool.false_eq_true, ↓reduceIte]
+                  rw [hz, Rat.add_zero]
+                  exact Rat.le_refl
+                · simp only [beq_false_of_ne hx, Bool.false_eq_true, ↓reduceIte, Rat.zero_add]
+                  exact ih hnx.2
+            rw [reaf_rat_sum_eq rs _ (fun r => if ℓ == r then optQpVal (F.get? [] ℓ) else 0)
+              (fun r _ => by
+                rw [typedValShrFracSum.eq_def]; dsimp only; rw [hτ]
+                simp only [hR, Bool.true_and, id])]
+            exact hle_sum rs hnd
+          · have hcond : (R.contains ρ && (L ℓ == ℓ_p)) = false := by
+              simp [beq_false_of_ne hℓp]
+            simp only [hcond, Bool.false_eq_true, ↓reduceIte]
+            have hz : (rs.map fun r => typedValShrFracSum krate id R F r (.borrowShr ℓ ty_s) τ).sum = 0 :=
+              reaf_rat_sum_eq_zero rs _ fun r hr => by
+                rw [typedValShrFracSum.eq_def]; dsimp only; rw [hτ]
+                have hne : ℓ ≠ r := fun he => hℓp (he ▸ hL r hr)
+                simp [id, beq_false_of_ne hne]
+            rw [hz]; exact Rat.le_refl
+        · have hRf : R.contains ρ = false := Bool.eq_false_iff.mpr hR
+          have hcond : (R.contains ρ && (L ℓ == ℓ_p)) = false := by simp only [hRf, Bool.false_and]
+          simp only [hcond, Bool.false_eq_true, ↓reduceIte]
+          have hz : (rs.map fun r => typedValShrFracSum krate id R F r (.borrowShr ℓ ty_s) τ).sum = 0 :=
+            reaf_rat_sum_eq_zero rs _ fun r _ => by
+              rw [typedValShrFracSum.eq_def]; dsimp only; rw [hτ]
+              simp only [hRf, Bool.false_and, Bool.false_eq_true, ↓reduceIte]
+          rw [hz]; exact Rat.le_refl
+    | _ =>
+      have hz : (rs.map fun r => typedValShrFracSum krate id R F r (.borrowShr ℓ ty_s) τ).sum = 0 :=
+        reaf_rat_sum_eq_zero rs _ fun r _ => by rw [typedValShrFracSum.eq_def]; dsimp only; rw [hτ]
+      rw [hz]; exact Rat.le_refl
+  | box inner ih =>
+    intro τ F
+    rw [typedValShrFracSum.eq_def]
+    cases hτ : ovsStripPatterns τ with
+    | box iTy =>
+      rw [reaf_rat_sum_eq rs _ (fun r => typedValShrFracSum krate id R F.atInner r inner iTy)
+        (fun r _ => by rw [typedValShrFracSum.eq_def]; dsimp only; rw [hτ])]
+      exact ih iTy F.atInner
+    | _ =>
+      rw [reaf_rat_sum_eq_zero rs _ fun r _ => by rw [typedValShrFracSum.eq_def]; dsimp only; rw [hτ]]
+      exact Rat.le_refl
+  | tuple fs ih =>
+    intro τ F
+    rw [typedValShrFracSum.eq_def]
+    cases hτ : ovsStripPatterns τ with
+    | tuple τs =>
+      rw [reaf_rat_sum_eq rs _ (fun r => typedValShrFracSumList krate id R F r 0 fs τs)
+        (fun r _ => by rw [typedValShrFracSum.eq_def]; dsimp only; rw [hτ])]
+      exact hlist 0 fs τs F ih
+    | adt id' rs' ts' cs' trs' =>
+      dsimp only
+      cases hf : structFieldSymTys? krate id' rs' ts' cs' trs' with
+      | none =>
+        rw [reaf_rat_sum_eq_zero rs _ fun r _ => by rw [typedValShrFracSum.eq_def]; dsimp only; rw [hτ]; simp [hf]]
+        exact Rat.le_refl
+      | some fTys =>
+        rw [reaf_rat_sum_eq rs _ (fun r => typedValShrFracSumList krate id R F r 0 fs fTys)
+          (fun r _ => by rw [typedValShrFracSum.eq_def]; dsimp only; rw [hτ]; simp [hf])]
+        exact hlist 0 fs fTys F ih
+    | _ =>
+      rw [reaf_rat_sum_eq_zero rs _ fun r _ => by rw [typedValShrFracSum.eq_def]; dsimp only; rw [hτ]]
+      exact Rat.le_refl
+  | variant tyId vid disc fs ih =>
+    intro τ F
+    rw [typedValShrFracSum.eq_def]
+    cases hτ : ovsStripPatterns τ with
+    | adt tyId' rs' ts' cs' trs' =>
+      dsimp only; by_cases htid : (tyId == tyId') = true
+      · simp only [htid, ↓reduceIte]
+        cases hv : enumVariantFieldSymTys? krate tyId vid disc rs' ts' cs' trs' with
+        | none =>
+          rw [reaf_rat_sum_eq_zero rs _ fun r _ => by rw [typedValShrFracSum.eq_def]; dsimp only; rw [hτ]; simp [htid, hv]]
+          exact Rat.le_refl
+        | some vTys =>
+          rw [reaf_rat_sum_eq rs _ (fun r => typedValShrFracSumList krate id R F r 0 fs vTys)
+            (fun r _ => by rw [typedValShrFracSum.eq_def]; dsimp only; rw [hτ]; simp [htid, hv])]
+          exact hlist 0 fs vTys F ih
+      · have hf : (tyId == tyId') = false := Bool.eq_false_iff.mpr htid
+        simp only [hf, Bool.false_eq_true, ↓reduceIte]
+        rw [reaf_rat_sum_eq_zero rs _ fun r _ => by rw [typedValShrFracSum.eq_def]; dsimp only; rw [hτ]; simp [hf]]
+        exact Rat.le_refl
+    | _ =>
+      rw [reaf_rat_sum_eq_zero rs _ fun r _ => by rw [typedValShrFracSum.eq_def]; dsimp only; rw [hτ]]
+      exact Rat.le_refl
+  | array _ es ih =>
+    intro τ F
+    rw [typedValShrFracSum.eq_def]
+    cases hτ : ovsStripPatterns τ with
+    | array el' _ =>
+      rw [reaf_rat_sum_eq rs _ (fun r => typedValShrFracSumList krate id R F r 0 es (List.replicate es.length el'))
+        (fun r _ => by rw [typedValShrFracSum.eq_def]; dsimp only; rw [hτ])]
+      exact hlist 0 es _ F ih
+    | _ =>
+      rw [reaf_rat_sum_eq_zero rs _ fun r _ => by rw [typedValShrFracSum.eq_def]; dsimp only; rw [hτ]]
+      exact Rat.le_refl
+  | slice _ es ih =>
+    intro τ F
+    rw [typedValShrFracSum.eq_def]
+    cases hτ : ovsStripPatterns τ with
+    | slice el' | array el' _ =>
+      rw [reaf_rat_sum_eq rs _ (fun r => typedValShrFracSumList krate id R F r 0 es (List.replicate es.length el'))
+        (fun r _ => by rw [typedValShrFracSum.eq_def]; dsimp only; rw [hτ])]
+      exact hlist 0 es _ F ih
+    | _ =>
+      rw [reaf_rat_sum_eq_zero rs _ fun r _ => by rw [typedValShrFracSum.eq_def]; dsimp only; rw [hτ]]
+      exact Rat.le_refl
+  | bool _ | int _ _ | char _ | fnDef _ | boxDerefPtr _ _ | bot _
+  | loanMut _ _ | borrowMut _ _ | loanShr _ _ | borrowRes _ _
+  | borrowFake _ | sym _ _ | symB _ _ | ignored _ =>
+    intro τ F
+    rw [typedValShrFracSum.eq_def, reaf_rat_sum_eq_zero rs _ fun r _ => by rw [typedValShrFracSum.eq_def]]
+    exact Rat.le_refl
+
+private theorem reaf_symBInnerFracSumCore_roots_le (krate : Crate) (L : LLBC.Loan → LLBC.Loan)
+    (R : List RegionVar) (ℓ_p : LLBC.Loan) (rs : List LLBC.Loan) (hnd : rs.Nodup) (hL : ∀ r ∈ rs, L r = ℓ_p) :
+    ∀ (snap : SymBInnerSnap) (v_sym : SymVal) (τ : SymTy),
+      (rs.map fun r => symBInnerFracSumCore krate id R r snap v_sym τ).sum ≤
+        symBInnerFracSumCore krate L R ℓ_p snap v_sym τ := by
+  intro snap
+  induction snap using SymBInnerSnap.ind with
+  | none =>
+    intro v_sym τ
+    rw [symBInnerFracSumCore.eq_def, reaf_rat_sum_eq_zero rs _ fun _ _ => by rw [symBInnerFracSumCore.eq_def]]
+    exact Rat.le_refl
+  | shr v_in F_in sub _ _ _ ih =>
+    intro v_sym τ
+    rw [symBInnerFracSumCore.eq_def (L := L)]; dsimp only
+    cases hτ : ovsStripPatterns τ with
+    | ref _ innerTy rk =>
+      cases rk with
+      | Mut =>
+        rw [reaf_rat_sum_eq_zero rs _ fun r _ => by rw [symBInnerFracSumCore.eq_def]; dsimp only; rw [hτ]]
+        exact Rat.le_refl
+      | Shared =>
+        dsimp only
+        have hadd : (rs.map fun r => symBInnerFracSumCore krate id R r (.shr v_in F_in sub ‹_› ‹_› ‹_›) v_sym τ).sum =
+            (rs.map fun r => typedValShrFracSum krate id R F_in r v_in innerTy).sum +
+            (rs.map fun r => symBInnerFracSumCore krate id R r sub v_in innerTy).sum := by
+          rw [reaf_rat_sum_eq rs _ (fun r => typedValShrFracSum krate id R F_in r v_in innerTy +
+              symBInnerFracSumCore krate id R r sub v_in innerTy)
+            (fun r _ => by rw [symBInnerFracSumCore.eq_def]; dsimp only; rw [hτ])]
+          exact reaf_rat_sum_map_add rs _ _
+        rw [hadd]
+        have ha := reaf_typedValShrFracSum_roots_le krate L R ℓ_p F_in v_in innerTy rs hnd hL
+        have hb := ih v_in innerTy
+        grind
+    | _ =>
+      rw [reaf_rat_sum_eq_zero rs _ fun r _ => by rw [symBInnerFracSumCore.eq_def]; dsimp only; rw [hτ]]
+      exact Rat.le_refl
+  | fields ss ih =>
+    intro v_sym τ
+    have hlist : ∀ (xs : List SymBInnerSnap) (fs : List SymVal) (τs : List SymTy),
+        (∀ x ∈ xs, ∀ w t, (rs.map fun r => symBInnerFracSumCore krate id R r x w t).sum ≤
+          symBInnerFracSumCore krate L R ℓ_p x w t) →
+        (rs.map fun r => symBInnerFracSumListCore krate id R r xs fs τs).sum ≤
+          symBInnerFracSumListCore krate L R ℓ_p xs fs τs := by
+      intro xs; induction xs with
+      | nil => intro fs τs _; cases fs <;> cases τs <;> (rw [symBInnerFracSumListCore.eq_def, reaf_rat_sum_eq_zero rs _ fun _ _ => by rw [symBInnerFracSumListCore.eq_def]]; exact Rat.le_refl)
+      | cons x xs ihx =>
+        intro fs τs hih; cases fs with
+        | nil => cases τs <;> (rw [symBInnerFracSumListCore.eq_def, reaf_rat_sum_eq_zero rs _ fun _ _ => by rw [symBInnerFracSumListCore.eq_def]]; exact Rat.le_refl)
+        | cons f fs => cases τs with
+          | nil => rw [symBInnerFracSumListCore.eq_def, reaf_rat_sum_eq_zero rs _ fun _ _ => by rw [symBInnerFracSumListCore.eq_def]]; exact Rat.le_refl
+          | cons t ts =>
+            rw [symBInnerFracSumListCore.eq_def (L := L)]
+            have hadd : (rs.map fun r => symBInnerFracSumListCore krate id R r (x :: xs) (f :: fs) (t :: ts)).sum =
+                (rs.map fun r => symBInnerFracSumCore krate id R r x f t).sum +
+                (rs.map fun r => symBInnerFracSumListCore krate id R r xs fs ts).sum := by
+              rw [reaf_rat_sum_eq rs _ (fun r => symBInnerFracSumCore krate id R r x f t +
+                  symBInnerFracSumListCore krate id R r xs fs ts)
+                (fun r _ => by rw [symBInnerFracSumListCore.eq_def])]
+              exact reaf_rat_sum_map_add rs _ _
+            rw [hadd]
+            have h1 := hih x (.head _) f t
+            have h2 := ihx fs ts fun z hz => hih z (.tail _ hz)
+            grind
+    rw [symBInnerFracSumCore.eq_def (L := L)]; dsimp only
+    cases v_sym with
+    | box inner =>
+      cases hτ : ovsStripPatterns τ with
+      | box innerTy =>
+        dsimp only
+        cases ss with
+        | nil =>
+          rw [reaf_rat_sum_eq_zero rs _ fun r _ => by rw [symBInnerFracSumCore.eq_def]; dsimp only; rw [hτ]]
+          exact Rat.le_refl
+        | cons s ss' => cases ss' with
+          | nil =>
+            rw [reaf_rat_sum_eq rs _ (fun r => symBInnerFracSumCore krate id R r s inner innerTy)
+              (fun r _ => by rw [symBInnerFracSumCore.eq_def]; dsimp only; rw [hτ])]
+            exact ih s (.head _) inner innerTy
+          | cons _ _ =>
+            rw [reaf_rat_sum_eq_zero rs _ fun r _ => by rw [symBInnerFracSumCore.eq_def]; dsimp only; rw [hτ]]
+            exact Rat.le_refl
+      | _ => rw [reaf_rat_sum_eq_zero rs _ fun r _ => by rw [symBInnerFracSumCore.eq_def]; dsimp only; rw [hτ]]; exact Rat.le_refl
+    | borrowMut ℓ_m inner =>
+      cases hτ : ovsStripPatterns τ with
+      | ref _ innerTy k =>
+        cases k with
+        | Shared =>
+          rw [reaf_rat_sum_eq_zero rs _ fun r _ => by rw [symBInnerFracSumCore.eq_def]; dsimp only; rw [hτ]]
+          exact Rat.le_refl
+        | Mut =>
+          dsimp only
+          cases ss with
+          | nil =>
+            rw [reaf_rat_sum_eq_zero rs _ fun r _ => by rw [symBInnerFracSumCore.eq_def]; dsimp only; rw [hτ]]
+            exact Rat.le_refl
+          | cons s ss' => cases ss' with
+            | nil =>
+              rw [reaf_rat_sum_eq rs _ (fun r => symBInnerFracSumCore krate id R r s inner innerTy)
+                (fun r _ => by rw [symBInnerFracSumCore.eq_def]; dsimp only; rw [hτ])]
+              exact ih s (.head _) inner innerTy
+            | cons _ _ =>
+              rw [reaf_rat_sum_eq_zero rs _ fun r _ => by rw [symBInnerFracSumCore.eq_def]; dsimp only; rw [hτ]]
+              exact Rat.le_refl
+      | _ => rw [reaf_rat_sum_eq_zero rs _ fun r _ => by rw [symBInnerFracSumCore.eq_def]; dsimp only; rw [hτ]]; exact Rat.le_refl
+    | tuple fs =>
+      cases hτ : ovsStripPatterns τ with
+      | tuple τs =>
+        dsimp only; by_cases hl : (ss.length == fs.length && fs.length == τs.length) = true
+        · simp only [hl, ↓reduceIte]
+          rw [reaf_rat_sum_eq rs _ (fun r => symBInnerFracSumListCore krate id R r ss fs τs)
+            (fun r _ => by rw [symBInnerFracSumCore.eq_def]; dsimp only; rw [hτ]; simp [hl])]
+          exact hlist ss fs τs ih
+        · have hlf := Bool.eq_false_iff.mpr hl
+          simp only [hlf, Bool.false_eq_true, ↓reduceIte]
+          rw [reaf_rat_sum_eq_zero rs _ fun r _ => by rw [symBInnerFracSumCore.eq_def]; dsimp only; rw [hτ]; simp [hlf]]
+          exact Rat.le_refl
+      | adt id' rs' ts' cs' trs' =>
+        dsimp only
+        cases hf : structFieldSymTys? krate id' rs' ts' cs' trs' with
+        | none =>
+          rw [reaf_rat_sum_eq_zero rs _ fun r _ => by rw [symBInnerFracSumCore.eq_def]; dsimp only; rw [hτ]; simp [hf]]
+          exact Rat.le_refl
+        | some fTys =>
+          dsimp only; by_cases hl : (ss.length == fs.length && fs.length == fTys.length) = true
+          · simp only [hl, ↓reduceIte]
+            rw [reaf_rat_sum_eq rs _ (fun r => symBInnerFracSumListCore krate id R r ss fs fTys)
+              (fun r _ => by rw [symBInnerFracSumCore.eq_def]; dsimp only; rw [hτ]; simp [hf, hl])]
+            exact hlist ss fs fTys ih
+          · have hlf := Bool.eq_false_iff.mpr hl
+            simp only [hlf, Bool.false_eq_true, ↓reduceIte]
+            rw [reaf_rat_sum_eq_zero rs _ fun r _ => by rw [symBInnerFracSumCore.eq_def]; dsimp only; rw [hτ]; simp [hf, hlf]]
+            exact Rat.le_refl
+      | _ => rw [reaf_rat_sum_eq_zero rs _ fun r _ => by rw [symBInnerFracSumCore.eq_def]; dsimp only; rw [hτ]]; exact Rat.le_refl
+    | variant tyId vid disc fs =>
+      cases hτ : ovsStripPatterns τ with
+      | adt tyId' rs' ts' cs' trs' =>
+        dsimp only; by_cases htid : (tyId == tyId') = true
+        · simp only [htid, ↓reduceIte]
+          cases hen : enumVariantFieldSymTys? krate tyId vid disc rs' ts' cs' trs' with
+          | none =>
+            rw [reaf_rat_sum_eq_zero rs _ fun r _ => by rw [symBInnerFracSumCore.eq_def]; dsimp only; rw [hτ]; simp [htid, hen]]
+            exact Rat.le_refl
+          | some vTys =>
+            dsimp only; by_cases hl : (ss.length == fs.length && fs.length == vTys.length) = true
+            · simp only [hl, ↓reduceIte]
+              rw [reaf_rat_sum_eq rs _ (fun r => symBInnerFracSumListCore krate id R r ss fs vTys)
+                (fun r _ => by rw [symBInnerFracSumCore.eq_def]; dsimp only; rw [hτ]; simp [htid, hen, hl])]
+              exact hlist ss fs vTys ih
+            · have hlf := Bool.eq_false_iff.mpr hl
+              simp only [hlf, Bool.false_eq_true, ↓reduceIte]
+              rw [reaf_rat_sum_eq_zero rs _ fun r _ => by rw [symBInnerFracSumCore.eq_def]; dsimp only; rw [hτ]; simp [htid, hen, hlf]]
+              exact Rat.le_refl
+        · have htf := Bool.eq_false_iff.mpr htid
+          simp only [htf, Bool.false_eq_true, ↓reduceIte]
+          rw [reaf_rat_sum_eq_zero rs _ fun r _ => by rw [symBInnerFracSumCore.eq_def]; dsimp only; rw [hτ]; simp [htf]]
+          exact Rat.le_refl
+      | _ => rw [reaf_rat_sum_eq_zero rs _ fun r _ => by rw [symBInnerFracSumCore.eq_def]; dsimp only; rw [hτ]]; exact Rat.le_refl
+    | array elemTy es =>
+      cases hτ : ovsStripPatterns τ with
+      | array elemTy' _ =>
+        dsimp only; by_cases hl : (ss.length == es.length) = true
+        · simp only [hl, ↓reduceIte]
+          rw [reaf_rat_sum_eq rs _ (fun r => symBInnerFracSumListCore krate id R r ss es (List.replicate es.length elemTy'))
+            (fun r _ => by rw [symBInnerFracSumCore.eq_def]; dsimp only; rw [hτ]; simp [hl])]
+          exact hlist ss es (List.replicate es.length elemTy') ih
+        · have hlf := Bool.eq_false_iff.mpr hl
+          simp only [hlf, Bool.false_eq_true, ↓reduceIte]
+          rw [reaf_rat_sum_eq_zero rs _ fun r _ => by rw [symBInnerFracSumCore.eq_def]; dsimp only; rw [hτ]; simp [hlf]]
+          exact Rat.le_refl
+      | _ => rw [reaf_rat_sum_eq_zero rs _ fun r _ => by rw [symBInnerFracSumCore.eq_def]; dsimp only; rw [hτ]]; exact Rat.le_refl
+    | slice elemTy es =>
+      cases hτ : ovsStripPatterns τ with
+      | slice elemTy' | array elemTy' _ =>
+        dsimp only; by_cases hl : (ss.length == es.length) = true
+        · simp only [hl, ↓reduceIte]
+          rw [reaf_rat_sum_eq rs _ (fun r => symBInnerFracSumListCore krate id R r ss es (List.replicate es.length elemTy'))
+            (fun r _ => by rw [symBInnerFracSumCore.eq_def]; dsimp only; rw [hτ]; simp [hl])]
+          exact hlist ss es (List.replicate es.length elemTy') ih
+        · have hlf := Bool.eq_false_iff.mpr hl
+          simp only [hlf, Bool.false_eq_true, ↓reduceIte]
+          rw [reaf_rat_sum_eq_zero rs _ fun r _ => by rw [symBInnerFracSumCore.eq_def]; dsimp only; rw [hτ]; simp [hlf]]
+          exact Rat.le_refl
+      | _ => rw [reaf_rat_sum_eq_zero rs _ fun r _ => by rw [symBInnerFracSumCore.eq_def]; dsimp only; rw [hτ]]; exact Rat.le_refl
+    | bool _ | int _ _ | char _ | fnDef _ | boxDerefPtr _ _ | bot _
+    | loanMut _ _ | loanShr _ _ | borrowShr _ _ | borrowRes _ _
+    | borrowFake _ | sym _ _ | symB _ _ | ignored _ =>
+      cases hτ : ovsStripPatterns τ <;> (
+        rw [reaf_rat_sum_eq_zero rs _ fun r _ => by rw [symBInnerFracSumCore.eq_def]]
+        exact Rat.le_refl)
+
+theorem reaf_absProjBorrowsShrFracSum_roots_le (krate : Crate) (Γ_symB : SymBValEnv)
+    (L : LLBC.Loan → LLBC.Loan) (ℓ_p : LLBC.Loan) (es : List AbsProjEntry)
+    (rs : List LLBC.Loan) (hnd : rs.Nodup) (hL : ∀ r ∈ rs, L r = ℓ_p) :
+    (rs.map fun r => absProjBorrowsShrFracSum krate Γ_symB id r es).sum ≤
+      absProjBorrowsShrFracSum krate Γ_symB L ℓ_p es := by
+  induction es with
+  | nil => simp [absProjBorrowsShrFracSum, reaf_rat_sum_eq_zero]
+  | cons e es ih =>
+    have hcons : ∀ (L₀ : LLBC.Loan → LLBC.Loan) (ℓ₀ : LLBC.Loan),
+        absProjBorrowsShrFracSum krate Γ_symB L₀ ℓ₀ (e :: es) =
+          absProjBorrowsShrFracSum krate Γ_symB L₀ ℓ₀ [e] + absProjBorrowsShrFracSum krate Γ_symB L₀ ℓ₀ es := by
+      intro L₀ ℓ₀; simp [absProjBorrowsShrFracSum, Rat.add_zero]
+    rw [hcons L ℓ_p]
+    have hsplit : (rs.map fun r => absProjBorrowsShrFracSum krate Γ_symB id r (e :: es)).sum =
+        (rs.map fun r => absProjBorrowsShrFracSum krate Γ_symB id r [e]).sum +
+        (rs.map fun r => absProjBorrowsShrFracSum krate Γ_symB id r es).sum :=
+      (reaf_rat_sum_eq rs _ _ (fun r _ => hcons id r)).trans (reaf_rat_sum_map_add rs _ _)
+    rw [hsplit]
+    have h1 : (rs.map fun r => absProjBorrowsShrFracSum krate Γ_symB id r [e]).sum ≤
+        absProjBorrowsShrFracSum krate Γ_symB L ℓ_p [e] := by
+      cases e with
+      | projBorrows σ _ R =>
+        simp only [absProjBorrowsShrFracSum, List.map_cons, List.map_nil, List.sum_cons, List.sum_nil, Rat.add_zero]
+        cases hg : Γ_symB.get? σ with
+        | none => simp [reaf_rat_sum_eq_zero]
+        | some entry =>
+          dsimp only
+          have ha := reaf_typedValShrFracSum_roots_le krate L R ℓ_p entry.fracMap entry.valSym entry.origTy rs hnd hL
+          have hb : (rs.map fun r => symBInnerFracSum krate id R r entry).sum ≤
+              symBInnerFracSum krate L R ℓ_p entry :=
+            reaf_symBInnerFracSumCore_roots_le krate L R ℓ_p rs hnd hL entry.inner entry.valSym entry.origTy
+          have hadd_r : (rs.map fun r => typedValShrFracSum krate id R entry.fracMap r entry.valSym entry.origTy +
+              symBInnerFracSum krate id R r entry).sum =
+              (rs.map fun r => typedValShrFracSum krate id R entry.fracMap r entry.valSym entry.origTy).sum +
+              (rs.map fun r => symBInnerFracSum krate id R r entry).sum :=
+            reaf_rat_sum_map_add rs _ _
+          rw [hadd_r]; grind
+      | _ =>
+        simp only [absProjBorrowsShrFracSum, List.map_cons, List.map_nil, List.sum_cons, List.sum_nil, Rat.add_zero]
+        rw [reaf_rat_sum_eq_zero rs _ fun _ _ => rfl]; exact Rat.le_refl
+    grind
+
+theorem reaf_perm_filter {α : Type} (p : α → Bool) :
     ∀ xs : List α, xs.Perm (xs.filter p ++ xs.filter (fun x => !p x))
   | [] => .nil
   | x :: xs => by
@@ -1990,6 +2819,84 @@ private theorem reaf_perm_filter {α : Type} (p : α → Bool) :
     | false =>
       simp only [List.filter_cons, hp, Bool.false_eq_true, ↓reduceIte, Bool.not_false]
       exact (List.Perm.cons x ih).trans List.perm_middle.symm
+
+theorem reaf_split_pbSum_absLedger (krate : Crate) (Γ_symB : SymBValEnv)
+    (L : LLBC.Loan → LLBC.Loan) (S : ShrLoanPin T GF Eff pc) (γt : LLBCThreadId)
+    (es : List AbsProjEntry) :
+    let pbPhys : LLBC.Loan → Rat := fun ℓ_p => absProjBorrowsShrFracSum krate Γ_symB L ℓ_p es
+    let pbSym : LLBC.Loan → Rat := fun ℓ_r => absProjBorrowsShrFracSum krate Γ_symB id ℓ_r es
+    ∀ (ps : List (LLBC.Loan × LLBC.Loan)) (xs : List LLBC.Loan),
+      (ps.map Prod.fst).Nodup →
+      (∀ p ∈ ps, L p.1 = p.2) →
+      (∀ p ∈ ps, 0 < pbSym p.1 → p.2 ∈ xs) →
+      xs.Nodup →
+      (∀ ℓ_r, 0 ≤ pbSym ℓ_r) →
+      (∀ ℓ_p, 0 ≤ pbPhys ℓ_p) →
+      ([∗list] ℓ_p ∈ xs, reafOptPinTok S γt ℓ_p (pbPhys ℓ_p)) ⊢@{IProp GF}
+        ([∗list] p ∈ ps.filter (fun p => decide (0 < pbSym p.1)),
+          reafOptPinTok S γt p.2 (pbSym p.1)) := by
+  intro pbPhys pbSym ps xs hnd_ps hL_ps hcov_xs hnd_xs hsym_nn _hphys_nn
+  induction xs generalizing ps with
+  | nil =>
+    have hnil : ps.filter (fun p => decide (0 < pbSym p.1)) = [] := by
+      rw [List.filter_eq_nil_iff]
+      intro p hp hd
+      have hm := hcov_xs p hp (decide_eq_true_eq.mp hd)
+      cases hm
+    rw [hnil]
+    iintro _; iapply (BigSepL.bigSepL_nil (PROP := IProp GF)).mpr; itrivial
+  | cons ℓ_p xs' ih =>
+    rw [List.nodup_cons] at hnd_xs
+    let ps_here := ps.filter (fun p => p.2 == ℓ_p)
+    let ps_rest := ps.filter (fun p => p.2 != ℓ_p)
+    have hperm_ps : (ps.filter (fun p => decide (0 < pbSym p.1))).Perm
+        (ps_here.filter (fun p => decide (0 < pbSym p.1)) ++
+         ps_rest.filter (fun p => decide (0 < pbSym p.1))) := by
+      have hp := reaf_perm_filter (fun p : LLBC.Loan × LLBC.Loan => p.2 == ℓ_p)
+        (ps.filter (fun p => decide (0 < pbSym p.1)))
+      have h1 : (ps.filter (fun p => decide (0 < pbSym p.1))).filter (fun p => p.2 == ℓ_p) =
+          ps_here.filter (fun p => decide (0 < pbSym p.1)) := by
+        rw [List.filter_filter, List.filter_filter]
+        exact List.filter_congr fun p _ => Bool.and_comm _ _
+      have h2 : (ps.filter (fun p => decide (0 < pbSym p.1))).filter (fun p => !(p.2 == ℓ_p)) =
+          ps_rest.filter (fun p => decide (0 < pbSym p.1)) := by
+        rw [List.filter_filter, List.filter_filter]
+        exact List.filter_congr fun p _ => Bool.and_comm _ _
+      rwa [h1, h2] at hp
+    iintro Hxs
+    icases (BigSepL.bigSepL_cons (PROP := IProp GF)).1 $$ Hxs with ⟨Hhd, Htl⟩
+    have hnd_here : (ps_here.map Prod.fst).Nodup := hnd_ps.sublist (List.filter_sublist.map Prod.fst)
+    have hL_here : ∀ r ∈ ps_here.map Prod.fst, L r = ℓ_p := fun r hr => by
+      obtain ⟨p, hp, rfl⟩ := List.mem_map.mp hr
+      exact (hL_ps p (List.mem_filter.mp hp).1).trans (beq_iff_eq.mp (List.mem_filter.mp hp).2)
+    have hle_sum : ((ps_here.map Prod.fst).map pbSym).sum ≤ pbPhys ℓ_p :=
+      reaf_absProjBorrowsShrFracSum_roots_le krate Γ_symB L ℓ_p es (ps_here.map Prod.fst) hnd_here hL_here
+    have hsub_pos : ((ps_here.filter (fun p => decide (0 < pbSym p.1))).map (pbSym ∘ Prod.fst)).sum ≤
+        ((ps_here.map Prod.fst).map pbSym).sum :=
+      reaf_rat_filter_pos_sum_le ps_here pbSym hsym_nn
+    have htok_here : reafOptPinTok S γt ℓ_p (pbPhys ℓ_p) ⊢@{IProp GF}
+        ([∗list] p ∈ ps_here.filter (fun p => decide (0 < pbSym p.1)),
+          reafOptPinTok S γt p.2 (pbSym p.1)) := by
+      refine (reaf_split_optPinTok_list S γt ℓ_p pbSym hsym_nn
+        ((ps_here.filter (fun p => decide (0 < pbSym p.1))).map Prod.fst) (pbPhys ℓ_p)
+        (by rw [List.map_map]; grind)).trans ?_
+      rw [BigSepL.bigSepL_map]
+      apply BigSepL.bigSepL_mono; intro _ p hm
+      have hp_mem := (List.mem_filter.mp (List.mem_of_getElem? hm)).1
+      have heq_p : p.2 = ℓ_p := beq_iff_eq.mp (List.mem_filter.mp hp_mem).2
+      rw [heq_p]
+    ihave Hhere := htok_here $$ Hhd
+    have hcov_rest : ∀ p ∈ ps_rest, 0 < pbSym p.1 → p.2 ∈ xs' := fun p hp hpos => by
+      have hm := List.mem_filter.mp hp
+      have hm_xs := hcov_xs p hm.1 hpos
+      rcases List.mem_cons.mp hm_xs with rfl | htl
+      · simp at hm
+      · exact htl
+    ihave Hrest := ih ps_rest (hnd_ps.sublist (List.filter_sublist.map Prod.fst))
+      (fun p hp => hL_ps p (List.mem_filter.mp hp).1) hcov_rest hnd_xs.2 $$ Htl
+    iapply (BigSepL.bigSepL_perm (PROP := IProp GF) hperm_ps.symm).1
+    iapply (BigSepL.bigSepL_append (PROP := IProp GF)).mpr
+    iframe Hhere Hrest
 
 private theorem reaf_perm_absEntryFrac_partition (ps : List (AbsProjEntry × AbsEntryFrac)) :
     ps.Perm
@@ -2122,6 +3029,10 @@ theorem reaf_absEntries_sums_A_flat (env : HiTypeEnv T GF Eff pc)
         | some pin =>
           cases f with
           | none | sub _ => iintro %hf; cases hf
+          | parked =>
+            iintro H'
+            isplitr; · ipureintro; intro _ _ ℓ_phys; exact ⟨rfl, rfl, rfl⟩
+            iexact H'
           | shr q =>
             iintro H'
             isplitr; · ipureintro; intro _ _ ℓ_phys; exact ⟨rfl, rfl, rfl⟩
@@ -2153,7 +3064,7 @@ theorem reaf_absEntries_sums_A_flat (env : HiTypeEnv T GF Eff pc)
             absEntryResFracVal owns₀ L₀ ℓ_phys (.borrowMut ℓ v) f = 0 ∧
             absEntryFracVal owns₀ L₀ ℓ_phys (.borrowMut ℓ v) f = 0 := fun owns₀ L₀ ℓ_phys => by
           cases f with
-          | none | shr _ => cases v <;> exact ⟨rfl, rfl, rfl⟩
+          | none | parked | shr _ => cases v <;> exact ⟨rfl, rfl, rfl⟩
           | sub F_in =>
             have h0_1 := valShrFracSum_zero_of_noLB owns₀ L₀ ℓ_phys F_in v hv_nolb
             have h0_2 : valResFracSum owns₀ L₀ F_in ℓ_phys v = 0 := by
@@ -2289,7 +3200,7 @@ theorem reaf_release_borShr_filterMap :
     · simp only [List.filterMap_cons, hfm]
     · simp only [List.filterMap_cons, hfs]
   | aid, Ω₀, Ω', .borrowMut ℓ v' :: es, (_, σ, ty) :: outSyms, projLinks,
-      .borrowMut (u := u) hty hclean hflat hfreshAnon hfreshSym hcover hrest => by
+      .borrowMut (u := u) hty hclean hflat hfreshAnon hfreshSym _hgtSym hcover hrest => by
     have hty_nb : ty.hasBorrows = false := hflat rfl
     simp only [hty_nb, Bool.false_eq_true, ↓reduceIte, SymVal.mkSym] at hrest
     obtain ⟨newAnons, hnd, hnone, hperm, hmem, hfm, hfs⟩ := reaf_release_borShr_filterMap hrest
@@ -2344,6 +3255,7 @@ theorem reaf_newAnons_interp_and_sums_aux
       (outSyms : List (LLBC.Loan × SymId × SymTy)),
       (newAnons.map Prod.fst).Nodup →
       (∀ p ∈ shrPairs, ∃ ℓ ty, p.1 = .borrowShr ℓ ty) →
+      (∀ p ∈ shrPairs, p.2 ≠ .parked) →
       (newAnons.filterMap (fun p => match p.2 with | .borMut ℓ σ ty => some (ℓ, σ, ty) | .borShr _ _ => none) = outSyms) →
       (newAnons.filterMap (fun p => match p.2 with | .borShr ℓ ty => some (ℓ, ty) | .borMut _ _ _ => none) =
         shrPairs.filterMap (fun p => match p.1 with | .borrowShr ℓ ty => some (ℓ, ty) | _ => none)) →
@@ -2362,7 +3274,7 @@ theorem reaf_newAnons_interp_and_sums_aux
           (newAnons.map fun p => valResFracSum owns₀ L₀ (F_na p.1) ℓ_phys p.2.val).sum = 0)⌝ ∗
         ([∗list] p ∈ newAnons,
           OwnValLoanFrac env L Γ Γ_symB S γt (F_na p.1) p.2.val p.2.ty (llbc_na p.1))
-  | [], shrPairs, outSyms, _, hsp, hfm, hfs => by
+  | [], shrPairs, outSyms, _, hsp, _, hfm, hfs => by
     iintro Hsp Hout
     cases outSyms with
     | cons _ _ => simp at hfm
@@ -2376,7 +3288,7 @@ theorem reaf_newAnons_interp_and_sums_aux
         isplitr
         · ipureintro; exact ⟨fun _ _ _ => rfl, fun _ _ _ => ⟨rfl, rfl⟩⟩
         · iapply (BigSepL.bigSepL_nil (PROP := IProp GF)).mpr; itrivial
-  | (u, kind) :: rest, shrPairs, outSyms, hnd, hsp, hfm, hfs => by
+  | (u, kind) :: rest, shrPairs, outSyms, hnd, hsp, hnp, hfm, hfs => by
     rw [List.map_cons, List.nodup_cons] at hnd
     cases kind with
     | borShr ℓ ty =>
@@ -2390,7 +3302,7 @@ theorem reaf_newAnons_interp_and_sums_aux
         iintro Hsp Hout
         icases (BigSepL.bigSepL_cons (PROP := IProp GF)).1 $$ Hsp with ⟨Hsp_hd, Hsp_tl⟩
         icases reaf_newAnons_interp_and_sums_aux rest shrRest outSyms hnd.2
-          (fun p hp => hsp p (.tail _ hp)) hfm hfs' $$ Hsp_tl Hout with
+          (fun p hp => hsp p (.tail _ hp)) (fun p hp => hnp p (.tail _ hp)) hfm hfs' $$ Hsp_tl Hout with
           ⟨%F_tl, %ll_tl, %⟨hsum_tl, hzero_tl⟩, Hna_tl⟩
         irevert Hsp_hd; rw [hsp0]; unfold InterpAbsEntryF; dsimp only
         cases hp : S.get? (L ℓ) with
@@ -2398,6 +3310,7 @@ theorem reaf_newAnons_interp_and_sums_aux
         | some pin =>
           cases hsp2 : sp.2 with
           | none | sub _ => iintro %hf; cases hf
+          | parked => exact absurd hsp2 (hnp sp (.head _))
           | shr q =>
             iintro Htok
             let F_na : LLBC.Unnamed → BorShrFracMap := fun w =>
@@ -2460,7 +3373,7 @@ theorem reaf_newAnons_interp_and_sums_aux
         icases (BigSepL.bigSepL_cons (PROP := IProp GF)).1 $$ Hout with ⟨Hout_hd, Hout_tl⟩
         icases Hout_hd with ⟨%v_mut, Hout_hd⟩
         icases reaf_newAnons_interp_and_sums_aux rest shrPairs osRest hnd.2
-          hsp hfm' hfs $$ Hsp Hout_tl with ⟨%F_tl, %ll_tl, %⟨hsum_tl, hzero_tl⟩, Hna_tl⟩
+          hsp hnp hfm' hfs $$ Hsp Hout_tl with ⟨%F_tl, %ll_tl, %⟨hsum_tl, hzero_tl⟩, Hna_tl⟩
         let F_na : LLBC.Unnamed → BorShrFracMap := fun w =>
           if w = u then BorShrFracMap.empty else F_tl w
         let llbc_na : LLBC.Unnamed → LLBCVal := fun w =>

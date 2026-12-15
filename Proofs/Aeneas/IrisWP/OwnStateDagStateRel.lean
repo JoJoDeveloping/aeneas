@@ -1,14 +1,15 @@
 /-
-  Single-Wand DAG `ToAbsBackSync` & `Call` Push Adapters (`Aeneas.IrisWP.OwnStateDagStateRel`, Hybrid Approach C).
+  Phase-2 Pre-Stage Single-Wand DAG `ToAbsBackSync` & `Call` Push Adapters
+  (`Aeneas.IrisWP.OwnStateDagStateRel`, Hybrid Approach C).
 
-  Imports `OwnStateDagStateRelCore` (`valToSymBRelay`, `splitProj*`, `extractGiveBackSlotFromCarrier?_sound`)
-  and provides:
-  - **Section 3 (`ToAbsBackSync` Iris Soundness)**:
-      `ToAbsBackSyncHeld`, `ToAbsBackSyncWF`, `OwnAbsDagNoEdge_of_toAbsSymB_extract`,
-      `InterpAbsDag_of_toAbsListBackSync`, and `InterpAbsDag_of_toAbsBackSync`.
-  - **Section 4 (`Call` DAG Batch Push)**:
-      `EdgeResCtx.mergeDisjoint`, `EdgeResCtxWF_mergeDisjoint`, and `InterpAbsDag_pushCallDag`.
-  - **Section 5**: Silent kernel sanity canaries (`0` banned tokens).
+  Phase-2 Fixes over Phase 1 (`[P1-A1]`, `[P1-A2]`):
+  1. `[P1-A1]` `ToAbsBackSyncHeld` & `ToAbsListBackSyncHeld` take `As : List RegionAbs`:
+     the nested `.borrowMut ℓ (.borrowMut ℓ_in inner)` case guards `ty_outer` by
+     `⌜AbsProjEntry.borrowMut ℓ (.ignored ty_outer) ∈ As.flatMap RegionAbs.entries⌝`
+     instead of quantifying over arbitrary unconstrained `∀ (ty : SymTy)`.
+  2. `[P1-A2]` `ToAbsBackSyncWF.mutBorrowNested` replaces `τ_in.eqUpToRegions ty_outer = true`
+     with `∃ ρ_o τ_o mk_o, ovsStripPatternsCore ty_outer = .ref ρ_o τ_o mk_o`, discharging
+     `SlotCarrierBridgeRel env ctx bridge ty_outer a₂` unconditionally via `env.resolve? ty_outer = none`.
 -/
 import Proofs.Aeneas.IrisWP.OwnStateDagStateRelCore
 
@@ -21,7 +22,13 @@ namespace Aeneas.IrisWP
 
 open _root_.Iris _root_.Iris.Std _root_.Iris.Algebra _root_.Iris.BI _root_.Iris.ProofMode
 open _root_.IrisITree
-open _root_.Specr _root_.MiniRust _root_.MiniRust.Poly _root_.MiniRust.Iris _root_.MiniRust.LLBC
+open _root_.Specr _root_.MiniRust _root_.MiniRust.Poly _root_.MiniRust.Iris
+open _root_.MiniRust.LLBC (TypeDeclId FunDeclId GlobalDeclId TraitDeclId TraitImplId VariantId
+  FieldId LocalId BbId TypeVarId ConstVarId TraitClauseId AssocTypeId AssocConstId MethodId IntTy
+  UIntTy IntegerTy IntegerValue ScalarTy TargetInfo RefKind BuiltinTy DbVar OverflowMode BinOp
+  BorrowKind BuiltinFunId NullOp DropKind ItemMeta MarkerTraits GlobalReloc RawDiscriminator
+  RawReprOptions RuntimeChecks TypePattern FnPtr)
+open _root_.MiniRust.LLBC.Reg (Crate FunDecl)
 open _root_.LLBC _root_.LLBC.Poly _root_.LLBC.IrisExt _root_.LLBC.Showcases
 open _root_.Aeneas.HiRel _root_.Aeneas.Stdlib _root_.Aeneas.Sym _root_.Aeneas.ITree
 
@@ -31,54 +38,22 @@ variable {T : Type} [Target T] {GF : BundledGFunctors} {hlc : HasLC}
   [InvGS_gen hlc GF] [BasicMemGS T GF] [LLBCBaseGS GF]
   {Eff : _root_.ITree.Effect.{0}} {pc : ProgCtx T}
 
-private theorem dsr_slotCarrierBridgeRel_of_eqUpToRegions {krate : Crate} {fd : FunDecl}
-    {env : HiTypeEnv T GF Eff pc} {ctx : PolyTyCtx Eff krate fd} {bridge : HiCarrierBridge env ctx}
-    (hEnv : HiEnvEraseCoherent env ctx bridge) {τ₁ τ₂ : SymTy}
-    (heq : τ₁.eqUpToRegions τ₂ = true) (her : τ₁.eraseSlotTy = τ₂.eraseSlotTy)
-    {m : SlotValMap ctx} {k : BackSlotKey} {a₁ : ctx.carrier τ₁} {a₂ : ctx.carrier τ₂}
-    (h1 : m.getTyped? k τ₁ = some a₁) (h2 : m.getTyped? k τ₂ = some a₂)
-    (hrel : SlotCarrierBridgeRel env ctx bridge τ₁ a₁) :
-    SlotCarrierBridgeRel env ctx bridge τ₂ a₂ := by
-  have heq_a : a₂ = cast (ctx.carrier_eq_of_eraseSlotTy_eq her) a₁ := by
-    cases hm : m k with
-    | none => simp [SlotValMap.getTyped?, hm] at h1
-    | some p =>
-      rcases p with ⟨τ₀, a₀⟩
-      have hheq : ∀ {τ : SymTy} {a : ctx.carrier τ}, m.getTyped? k τ = some a → HEq a a₀ := fun {τ} {a} hg => by
-        by_cases e : τ₀ = τ
-        · subst e; simp only [SlotValMap.getTyped?, hm, ↓reduceDIte, Option.some.injEq] at hg; subst hg; exact HEq.rfl
-        · by_cases he : τ₀.eraseSlotTy = τ.eraseSlotTy
-          · simp only [SlotValMap.getTyped?, hm, e, ↓reduceDIte, he, Option.some.injEq] at hg; subst hg; exact cast_heq _ _
-          · unfold SlotValMap.getTyped? at hg; rw [hm] at hg; simp only [e, ↓reduceDIte, he] at hg
-            unfold SlotValMap.getTyped?.match_1 at hg; dsimp only at hg
-            cases τ with
-            | array e₂ len =>
-              dsimp only [SlotValMap.getTyped?._sparseCasesOn_2] at hg
-              have hgen : ∀ (t : SymTy) (f : ∀ elem : SymTy, τ₀.eraseSlotTy = .slice elem → Option (ctx.carrier (.array e₂ len)))
-                  (ht : τ₀.eraseSlotTy = t), @SlotValMap.getTyped?._sparseCasesOn_1
-                    (fun x => τ₀.eraseSlotTy = x → Option (ctx.carrier (.array e₂ len))) t f (fun _ _ => none) ht = some a →
-                  ∃ e₁', ∃ h_er1 : τ₀.eraseSlotTy = .slice e₁', f e₁' h_er1 = some a := fun t f ht => by
-                cases t with
-                | slice _ => intro hh; exact ⟨_, ht, hh⟩
-                | _ => intro hh; cases hh
-              obtain ⟨_, _, hh⟩ := hgen τ₀.eraseSlotTy _ rfl hg
-              split at hh
-              · split at hh
-                · simp only [Option.some.injEq] at hh; subst hh
-                  exact ((cast_heq _ _).trans (cast_heq _ _)).trans (cast_heq _ _)
-                · cases hh
-              · cases hh
-            | _ =>
-              dsimp only [SlotValMap.getTyped?._sparseCasesOn_2] at hg
-              have hgen : ∀ (t : SymTy) (ht : τ₀.eraseSlotTy = t), @SlotValMap.getTyped?._sparseCasesOn_1
-                  (fun x => τ₀.eraseSlotTy = x → Option (ctx.carrier _)) t (fun _ _ => none) (fun _ _ => none) ht = some a → False :=
-                fun t ht => by cases t <;> intro hh <;> cases hh
-              exact absurd (hgen τ₀.eraseSlotTy rfl hg) False.elim
-      exact eq_of_heq ((hheq h2).trans ((hheq h1).symm.trans (cast_heq _ _).symm))
-  subst heq_a; intro H hres₂
-  have hres₁ : env.resolve? τ₁ = some H := (hEnv heq her).1.trans hres₂
-  obtain ⟨a_hi, hbr⟩ := hrel H hres₁
-  exact ⟨a_hi, ((hEnv heq her).2 H hres₁ hres₂ a₁ a_hi).mp hbr⟩
+private theorem dsr_resolve?_none_of_stripPatterns_ref
+    (env : HiTypeEnv T GF Eff pc) :
+    ∀ {τ : SymTy} {ρ : RegionVar} {τ_o : SymTy} {rk : RefKind},
+      ovsStripPatternsCore τ = .ref ρ τ_o rk → env.resolve? τ = none
+  | .ref _ _ _, _, _, _, _ => by simp [HiTypeEnv.resolve?]
+  | .pattern base pat, ρ, τ_o, rk, h => by
+    simp only [ovsStripPatternsCore] at h
+    have ih := dsr_resolve?_none_of_stripPatterns_ref env h
+    change resolveSymHiTyRel? env (.pattern base pat) = none
+    rw [resolveSymHiTyRel?]
+    change (match env.resolve? base with | none => none | some H_base => env.patternResolver base pat H_base) = none
+    rw [ih]
+  | .scalar _, _, _, _, h | .rawPtr _ _, _, _, _, h | .fnDef _ _, _, _, _, h | .fnPtr _ _, _, _, _, h
+  | .tuple _, _, _, _, h | .array _ _, _, _, _, h | .slice _, _, _, _, h | .box _, _, _, _, h
+  | .typeVar _, _, _, _, h | .traitType _ _, _, _, _, h | .adt _ _ _ _ _, _, _, _, h | .never, _, _, _, h => by
+    simp [ovsStripPatternsCore] at h
 
 /-- Build `OwnAbsDagNoEdge` for `ToAbsBackSync.symB` using `dsr_toAbsSymBMap` and
     `extractGiveBackSlotFromCarrier?_sound`. -/
@@ -213,7 +188,8 @@ mutual
               | some a => pure ((SlotValMap.empty ctx).insert (.loan ℓ) ty a)
               | none => _root_.Aeneas.ITree.ub "missing ToAbs mutBorrowLoan input"))
     | mutBorrowNested (forbiddenIds : List AbsId) (aid : AbsId) (regions : List RegionVar) (ℓ ℓ_in : LLBC.Loan)
-        (ty_outer : SymTy) (inner : SymVal) (As_in : List RegionAbs)
+        (ty_outer : SymTy) (ρ_o : RegionVar) (τ_o : SymTy)
+        (hty_outer : ty_outer.stripPatterns = .ref ρ_o τ_o .Mut) (inner : SymVal) (As_in : List RegionAbs)
         (hrelay : As_in.any (fun A => A.entries.any (fun e => match e with | .borrowMut ℓ' _ => ℓ' == ℓ_in | _ => false)) = true)
         (xf_in : SymExecEnv ctx → _root_.ITree.ITree (_root_.MiniRust.Iris.termE ⊕ₑ Eff) (SymExecEnv ctx))
         (hnd_in : (As_in.map RegionAbs.id).Nodup)
@@ -221,8 +197,7 @@ mutual
         (hpw_in : As_in.Pairwise (fun A B =>
           (∀ p ∈ absInKeys B, p.1 ∉ (absOutKeys A).map Prod.fst) ∧
           (∀ q ∈ absOutKeys B, q.1 ∉ (absOutKeys A).map Prod.fst)))
-        (hmem_in : ∃ τ_in, (.loan ℓ_in, τ_in) ∈ As_in.flatMap absOutKeys ∧
-          τ_in.eqUpToRegions ty_outer = true ∧ τ_in.eraseSlotTy = ty_outer.eraseSlotTy)
+        (hmem_in : ∃ τ_in, (.loan ℓ_in, τ_in) ∈ As_in.flatMap absOutKeys ∧ τ_in.eraseSlotTy = τ_o.eraseSlotTy)
         (hnot_ell : ∀ q ∈ As_in.flatMap absOutKeys, q.1 ≠ .loan ℓ)
         (hinner : ToAbsBackSyncWF opaqueAdts ctx sglob Ω_sync vals isFresh (aid :: forbiddenIds) (.borrowMut ℓ_in inner) As_in xf_in) :
         ToAbsBackSyncWF opaqueAdts ctx sglob Ω_sync vals isFresh forbiddenIds (.borrowMut ℓ (.borrowMut ℓ_in inner))
@@ -237,8 +212,12 @@ mutual
             let env₂ := As_in.foldl (fun e A => e.removeBack A.id) env₁
             pure (env₂.insertBack aid fun m_in => do
               let m_out_in ← f_in m_in
-              match m_out_in.getTyped? (.loan ℓ_in) ty_outer with
-              | some a => pure (m_out_in.insert (.loan ℓ) ty_outer a)
+              match m_out_in.getTyped? (.loan ℓ_in) τ_o with
+              | some a =>
+                let a_ref : ctx.carrier (.ref ρ_o τ_o .Mut) := cast (ctx.carrier_ref ρ_o τ_o .Mut).symm a
+                let a_outer : ctx.carrier ty_outer :=
+                  ctx.castOfStripPatterns ty_outer (cast (congrArg ctx.carrier hty_outer.symm) a_ref)
+                pure (m_out_in.insert (.loan ℓ) ty_outer a_outer)
               | none => _root_.Aeneas.ITree.ub "missing ToAbs mutBorrowNested input"))
     | symB (forbiddenIds : List AbsId) (aid : AbsId) (regions : List RegionVar) (σ : SymId) (ty : SymTy)
         (hdepth : symTyFuelDepth ty ≤ 32) (hval : ∃ a, vals σ ty = some a) :
@@ -271,25 +250,30 @@ mutual
 end
 
 /- Iris linear/persistent resources required by `ToAbsBackSync` (`anonToAbs`/`borToAbs`),
-    defined by structural recursion on `SymVal` / `List SymVal`. -/
+    parameterized by `As : List RegionAbs` and defined by structural recursion on `SymVal` / `List SymVal`. -/
 mutual
   noncomputable def ToAbsBackSyncHeld {krate : Crate} {fd : FunDecl} (opaqueAdts : List TypeDeclId)
       (env : HiTypeEnv T GF Eff pc) (ctx : PolyTyCtx Eff krate fd) (bridge : HiCarrierBridge env ctx)
       (L : LLBC.Loan → LLBC.Loan) (γt : LLBCThreadId) (slotRes : SlotResMap ctx GF) (U : LLBC.Loan → Option Nat)
-      (sglob : StaticGlobalSig Eff krate fd ctx) (Ω_sync : SymState) (vals : SymValEnv ctx) :
+      (sglob : StaticGlobalSig Eff krate fd ctx) (Ω_sync : SymState) (vals : SymValEnv ctx)
+      (As : List RegionAbs) :
       SymVal → IProp GF
-    | .box inner => ToAbsBackSyncHeld opaqueAdts env ctx bridge L γt slotRes U sglob Ω_sync vals inner
+    | .box inner => ToAbsBackSyncHeld opaqueAdts env ctx bridge L γt slotRes U sglob Ω_sync vals As inner
     | .tuple fs | .variant _ _ _ fs | .array _ fs | .slice _ fs =>
-      ToAbsListBackSyncHeld opaqueAdts env ctx bridge L γt slotRes U sglob Ω_sync vals fs
+      ToAbsListBackSyncHeld opaqueAdts env ctx bridge L γt slotRes U sglob Ω_sync vals As fs
     | .borrowMut ℓ (.loanMut ℓ_in ty) =>
       iprop(⌜L ℓ_in = L ℓ⌝ ∗
         (∀ a : ctx.carrier ty, ⌜env.resolve? ty = none⌝ -∗ slotRes (.loan ℓ_in) ty a -∗ slotRes (.loan ℓ) ty a))
     | .borrowMut ℓ (.borrowMut ℓ_in inner) =>
-      iprop((∀ (ty : SymTy) (a : ctx.carrier ty), ⌜SlotCarrierBridgeRel env ctx bridge ty a⌝ -∗
-          LoanMutSlotPayload env ctx bridge L γt slotRes U (.loan ℓ) ty a) ∗
-        ToAbsBackSyncHeld opaqueAdts env ctx bridge L γt slotRes U sglob Ω_sync vals (.borrowMut ℓ_in inner))
+      iprop((∀ (ty_outer : SymTy),
+          ⌜AbsProjEntry.borrowMut ℓ (.ignored ty_outer) ∈ As.flatMap RegionAbs.entries⌝ -∗
+          ∀ (a : ctx.carrier ty_outer), ⌜SlotCarrierBridgeRel env ctx bridge ty_outer a⌝ -∗
+            LoanMutSlotPayload env ctx bridge L γt slotRes U (.loan ℓ) ty_outer a) ∗
+        ToAbsBackSyncHeld opaqueAdts env ctx bridge L γt slotRes U sglob Ω_sync vals As (.borrowMut ℓ_in inner))
     | .borrowMut ℓ v =>
-      iprop(∀ (ty : SymTy) (a : ctx.carrier ty), ⌜EvalSymVal krate opaqueAdts ctx sglob Ω_sync vals v ty a⌝ -∗
+      iprop(∀ (ty : SymTy) (a : ctx.carrier ty),
+        ⌜AbsProjEntry.borrowMut ℓ (.ignored ty) ∈ As.flatMap RegionAbs.entries ∧
+          EvalSymVal krate opaqueAdts ctx sglob Ω_sync vals v ty a⌝ -∗
         ⌜SlotCarrierBridgeRel env ctx bridge ty a⌝ ∗ LoanMutSlotPayload env ctx bridge L γt slotRes U (.loan ℓ) ty a)
     | .symB σ ty =>
       iprop(∃ a : ctx.carrier ty, ⌜vals σ ty = some a⌝ ∗
@@ -304,35 +288,96 @@ mutual
   noncomputable def ToAbsListBackSyncHeld {krate : Crate} {fd : FunDecl} (opaqueAdts : List TypeDeclId)
       (env : HiTypeEnv T GF Eff pc) (ctx : PolyTyCtx Eff krate fd) (bridge : HiCarrierBridge env ctx)
       (L : LLBC.Loan → LLBC.Loan) (γt : LLBCThreadId) (slotRes : SlotResMap ctx GF) (U : LLBC.Loan → Option Nat)
-      (sglob : StaticGlobalSig Eff krate fd ctx) (Ω_sync : SymState) (vals : SymValEnv ctx) :
+      (sglob : StaticGlobalSig Eff krate fd ctx) (Ω_sync : SymState) (vals : SymValEnv ctx)
+      (As : List RegionAbs) :
       List SymVal → IProp GF
     | [] => iprop(emp)
     | f :: fs =>
-      iprop(ToAbsBackSyncHeld opaqueAdts env ctx bridge L γt slotRes U sglob Ω_sync vals f ∗
-        ToAbsListBackSyncHeld opaqueAdts env ctx bridge L γt slotRes U sglob Ω_sync vals fs)
+      iprop(ToAbsBackSyncHeld opaqueAdts env ctx bridge L γt slotRes U sglob Ω_sync vals As f ∗
+        ToAbsListBackSyncHeld opaqueAdts env ctx bridge L γt slotRes U sglob Ω_sync vals As fs)
 end
+
+private theorem dsr_toAbsBackSyncHeld_mono_entries {krate : Crate} {fd : FunDecl}
+    (opaqueAdts : List TypeDeclId) (env : HiTypeEnv T GF Eff pc) (ctx : PolyTyCtx Eff krate fd)
+    (bridge : HiCarrierBridge env ctx) (L : LLBC.Loan → LLBC.Loan) (γt : LLBCThreadId)
+    (slotRes : SlotResMap ctx GF) (U : LLBC.Loan → Option Nat)
+    (sglob : StaticGlobalSig Eff krate fd ctx) (Ω_sync : SymState) (vals : SymValEnv ctx)
+    {As₁ As₂ : List RegionAbs}
+    (hsub : ∀ e ∈ As₁.flatMap RegionAbs.entries, e ∈ As₂.flatMap RegionAbs.entries) :
+    ∀ v : SymVal,
+      ToAbsBackSyncHeld opaqueAdts env ctx bridge L γt slotRes U sglob Ω_sync vals As₂ v ⊢@{IProp GF}
+        ToAbsBackSyncHeld opaqueAdts env ctx bridge L γt slotRes U sglob Ω_sync vals As₁ v := by
+  have hlist : ∀ gs : List SymVal,
+      (∀ g ∈ gs,
+        ToAbsBackSyncHeld opaqueAdts env ctx bridge L γt slotRes U sglob Ω_sync vals As₂ g ⊢@{IProp GF}
+          ToAbsBackSyncHeld opaqueAdts env ctx bridge L γt slotRes U sglob Ω_sync vals As₁ g) →
+      ToAbsListBackSyncHeld opaqueAdts env ctx bridge L γt slotRes U sglob Ω_sync vals As₂ gs ⊢@{IProp GF}
+        ToAbsListBackSyncHeld opaqueAdts env ctx bridge L γt slotRes U sglob Ω_sync vals As₁ gs := by
+    intro gs hgs; induction gs with
+    | nil => exact .rfl
+    | cons g gs ih =>
+      rw [ToAbsListBackSyncHeld.eq_def, ToAbsListBackSyncHeld.eq_def]
+      exact BI.sep_mono (hgs g (.head _)) (ih fun z hz => hgs z (.tail _ hz))
+  intro v; induction v using SymVal.ind with
+  | box inner ih => rw [ToAbsBackSyncHeld.eq_def, ToAbsBackSyncHeld.eq_def]; exact ih
+  | tuple fs ih | variant _ _ _ fs ih | array _ fs ih | slice _ fs ih =>
+    rw [ToAbsBackSyncHeld.eq_def, ToAbsBackSyncHeld.eq_def]; exact hlist fs ih
+  | borrowMut ℓ inner ih =>
+    rw [ToAbsBackSyncHeld.eq_def, ToAbsBackSyncHeld.eq_def]
+    cases inner with
+    | borrowMut ℓ_in inner' =>
+      refine BI.sep_mono ?_ ih
+      iintro Houter %ty_outer %hmem %a Hrel
+      have hm_p : ⊢@{IProp GF} ⌜AbsProjEntry.borrowMut ℓ (.ignored ty_outer) ∈ As₂.flatMap RegionAbs.entries⌝ := by
+        ipureintro; exact hsub _ hmem
+      ihave Hm := hm_p
+      iapply Houter $$ %ty_outer Hm %a Hrel
+    | loanMut _ _ => exact .rfl
+    | _ =>
+      iintro H %ty %a %⟨hmem, hev⟩
+      iapply H $$ %ty %a
+      ipureintro; exact ⟨hsub _ hmem, hev⟩
+  | _ => exact .rfl
+
+private theorem dsr_toAbsListBackSyncHeld_mono_entries {krate : Crate} {fd : FunDecl}
+    (opaqueAdts : List TypeDeclId) (env : HiTypeEnv T GF Eff pc) (ctx : PolyTyCtx Eff krate fd)
+    (bridge : HiCarrierBridge env ctx) (L : LLBC.Loan → LLBC.Loan) (γt : LLBCThreadId)
+    (slotRes : SlotResMap ctx GF) (U : LLBC.Loan → Option Nat)
+    (sglob : StaticGlobalSig Eff krate fd ctx) (Ω_sync : SymState) (vals : SymValEnv ctx)
+    {As₁ As₂ : List RegionAbs}
+    (hsub : ∀ e ∈ As₁.flatMap RegionAbs.entries, e ∈ As₂.flatMap RegionAbs.entries) :
+    ∀ fs : List SymVal,
+      ToAbsListBackSyncHeld opaqueAdts env ctx bridge L γt slotRes U sglob Ω_sync vals As₂ fs ⊢@{IProp GF}
+        ToAbsListBackSyncHeld opaqueAdts env ctx bridge L γt slotRes U sglob Ω_sync vals As₁ fs
+  | [] => by rw [ToAbsListBackSyncHeld.eq_def, ToAbsListBackSyncHeld.eq_def]
+  | f :: fs => by
+    rw [ToAbsListBackSyncHeld.eq_def, ToAbsListBackSyncHeld.eq_def]
+    exact BI.sep_mono
+      (dsr_toAbsBackSyncHeld_mono_entries opaqueAdts env ctx bridge L γt slotRes U sglob Ω_sync vals hsub f)
+      (dsr_toAbsListBackSyncHeld_mono_entries opaqueAdts env ctx bridge L γt slotRes U sglob Ω_sync vals hsub fs)
 
 private theorem dsr_toAbsListBackSyncHeld_equiv {krate : Crate} {fd : FunDecl}
     (opaqueAdts : List TypeDeclId) (env : HiTypeEnv T GF Eff pc) (ctx : PolyTyCtx Eff krate fd)
     (bridge : HiCarrierBridge env ctx) (L : LLBC.Loan → LLBC.Loan) (γt : LLBCThreadId)
     (slotRes : SlotResMap ctx GF) (U : LLBC.Loan → Option Nat)
-    (sglob : StaticGlobalSig Eff krate fd ctx) (Ω_sync : SymState) (vals : SymValEnv ctx) :
+    (sglob : StaticGlobalSig Eff krate fd ctx) (Ω_sync : SymState) (vals : SymValEnv ctx)
+    (As : List RegionAbs) :
     ∀ fs : List SymVal,
-      ToAbsListBackSyncHeld opaqueAdts env ctx bridge L γt slotRes U sglob Ω_sync vals fs ⊣⊢@{IProp GF}
-        [∗list] f ∈ fs, ToAbsBackSyncHeld opaqueAdts env ctx bridge L γt slotRes U sglob Ω_sync vals f
+      ToAbsListBackSyncHeld opaqueAdts env ctx bridge L γt slotRes U sglob Ω_sync vals As fs ⊣⊢@{IProp GF}
+        [∗list] f ∈ fs, ToAbsBackSyncHeld opaqueAdts env ctx bridge L γt slotRes U sglob Ω_sync vals As f
   | [] => (BigSepL.bigSepL_nil (PROP := IProp GF)).symm
-  | _ :: fs => (BI.sep_congr .rfl (dsr_toAbsListBackSyncHeld_equiv opaqueAdts env ctx bridge L γt slotRes U sglob Ω_sync vals fs)).trans
-      (BigSepL.bigSepL_cons (PROP := IProp GF) (Φ := fun _ x => ToAbsBackSyncHeld opaqueAdts env ctx bridge L γt slotRes U sglob Ω_sync vals x)).symm
+  | _ :: fs => (BI.sep_congr .rfl (dsr_toAbsListBackSyncHeld_equiv opaqueAdts env ctx bridge L γt slotRes U sglob Ω_sync vals As fs)).trans
+      (BigSepL.bigSepL_cons (PROP := IProp GF) (Φ := fun _ x => ToAbsBackSyncHeld opaqueAdts env ctx bridge L γt slotRes U sglob Ω_sync vals As x)).symm
 
 private theorem dsr_toAbsBackSyncHeld_list_unfold {krate : Crate} {fd : FunDecl}
     (opaqueAdts : List TypeDeclId) (env : HiTypeEnv T GF Eff pc) (ctx : PolyTyCtx Eff krate fd)
     (bridge : HiCarrierBridge env ctx) (L : LLBC.Loan → LLBC.Loan) (γt : LLBCThreadId)
     (slotRes : SlotResMap ctx GF) (U : LLBC.Loan → Option Nat)
     (sglob : StaticGlobalSig Eff krate fd ctx) (Ω_sync : SymState) (vals : SymValEnv ctx)
-    {v : SymVal} {fs : List SymVal}
+    (As : List RegionAbs) {v : SymVal} {fs : List SymVal}
     (hfs : v = .tuple fs ∨ (∃ tid vid disc, v = .variant tid vid disc fs) ∨ (∃ ty, v = .array ty fs) ∨ (∃ ty, v = .slice ty fs)) :
-    ToAbsBackSyncHeld opaqueAdts env ctx bridge L γt slotRes U sglob Ω_sync vals v ⊢@{IProp GF}
-      ToAbsListBackSyncHeld opaqueAdts env ctx bridge L γt slotRes U sglob Ω_sync vals fs := by
+    ToAbsBackSyncHeld opaqueAdts env ctx bridge L γt slotRes U sglob Ω_sync vals As v ⊢@{IProp GF}
+      ToAbsListBackSyncHeld opaqueAdts env ctx bridge L γt slotRes U sglob Ω_sync vals As fs := by
   rcases hfs with rfl | ⟨_, _, _, rfl⟩ | ⟨_, rfl⟩ | ⟨_, rfl⟩ <;> rw [ToAbsBackSyncHeld.eq_def]
 
 mutual
@@ -528,18 +573,19 @@ private theorem dsr_toAbsBackSyncHeld_congr_slotRes_vals {krate : Crate} {fd : F
     (bridge : HiCarrierBridge env ctx) (L : LLBC.Loan → LLBC.Loan) (γt : LLBCThreadId)
     {slotRes₁ slotRes₂ : SlotResMap ctx GF} (U : LLBC.Loan → Option Nat)
     (sglob : StaticGlobalSig Eff krate fd ctx) (Ω_sync : SymState) {vals₁ vals₂ : SymValEnv ctx}
+    (As : List RegionAbs)
     (hsr_loan : ∀ ℓ, slotRes₁ (.loan ℓ) = slotRes₂ (.loan ℓ))
     (hsr_proj : ∀ σ r, slotRes₁ (.proj σ r) = slotRes₂ (.proj σ r))
     (hvals : vals₁ = vals₂) :
     ∀ v : SymVal,
-      ToAbsBackSyncHeld opaqueAdts env ctx bridge L γt slotRes₁ U sglob Ω_sync vals₁ v =
-        ToAbsBackSyncHeld opaqueAdts env ctx bridge L γt slotRes₂ U sglob Ω_sync vals₂ v := by
+      ToAbsBackSyncHeld opaqueAdts env ctx bridge L γt slotRes₁ U sglob Ω_sync vals₁ As v =
+        ToAbsBackSyncHeld opaqueAdts env ctx bridge L γt slotRes₂ U sglob Ω_sync vals₂ As v := by
   subst hvals
   have hlist : ∀ gs : List SymVal,
-      (∀ g ∈ gs, ToAbsBackSyncHeld opaqueAdts env ctx bridge L γt slotRes₁ U sglob Ω_sync vals₁ g =
-        ToAbsBackSyncHeld opaqueAdts env ctx bridge L γt slotRes₂ U sglob Ω_sync vals₁ g) →
-      ToAbsListBackSyncHeld opaqueAdts env ctx bridge L γt slotRes₁ U sglob Ω_sync vals₁ gs =
-        ToAbsListBackSyncHeld opaqueAdts env ctx bridge L γt slotRes₂ U sglob Ω_sync vals₁ gs := by
+      (∀ g ∈ gs, ToAbsBackSyncHeld opaqueAdts env ctx bridge L γt slotRes₁ U sglob Ω_sync vals₁ As g =
+        ToAbsBackSyncHeld opaqueAdts env ctx bridge L γt slotRes₂ U sglob Ω_sync vals₁ As g) →
+      ToAbsListBackSyncHeld opaqueAdts env ctx bridge L γt slotRes₁ U sglob Ω_sync vals₁ As gs =
+        ToAbsListBackSyncHeld opaqueAdts env ctx bridge L γt slotRes₂ U sglob Ω_sync vals₁ As gs := by
     intro gs hgs; induction gs with
     | nil => rw [ToAbsListBackSyncHeld.eq_def, ToAbsListBackSyncHeld.eq_def]
     | cons g gs ih =>
@@ -733,7 +779,8 @@ private theorem dsr_interpAbsDag_mintFreshLoan_entries {krate : Crate} {fd : Fun
          (∀ id, ectx'.innerIn id = (ectx.innerIn id).map (fun (o, r, τ) => (sw o, r, τ)) ∧
            ectx'.innerOut id = (ectx.innerOut id).map (fun (o, r, τ) => (sw o, r, τ)) ∧
            ectx'.outerPipeIn id = (ectx.outerPipeIn id).map (fun (o, r, τ) => (sw o, r, τ)) ∧
-           ectx'.outerPipeOut id = (ectx.outerPipeOut id).map (fun (o, r, τ) => (sw o, r, τ)))⌝ ∗
+           ectx'.outerPipeOut id = (ectx.outerPipeOut id).map (fun (o, r, τ) => (sw o, r, τ))) ∧
+         ectx'.edgeRes = ectx.edgeRes ∧ (ectx.spWireInv ⊢@{IProp GF} ectx'.spWireInv)⌝ ∗
         ([∗list] B ∈ Ω.abs, OwnAbsDagEntry env ctx bridge MSpecs L Γ Γ_symB S γt slotRes' U ectx'
           (env_exec.mintFreshLoan liveLoans ℓ_fresh) edges B (F_abs B.id)) := by
   let env_bg : SymExecEnv ctx :=
@@ -766,12 +813,12 @@ private theorem dsr_interpAbsDag_mintFreshLoan_entries {krate : Crate} {fd : Fun
   iintro Hlist
   ihave Hdag_bg := Hdag_sub $$ Hlist
   icases InterpAbsDag_mintFreshLoan liveLoans ℓ_fresh $$ Hdag_bg with
-    ⟨%slotRes', %ectx', %⟨hsr_l, hsr_p, hsr_e, henv_m, _, ⟨sw, hinj_sw, hio_sw, _, hect_eq⟩⟩, Hdag'⟩
+    ⟨%slotRes', %ectx', %⟨hsr_l, hsr_p, hsr_e, henv_m, _, ⟨sw, hinj_sw, hio_sw, _, hect_eq⟩, hedg_eq, _, hsp_inv⟩, Hdag'⟩
   irevert Hdag'; unfold InterpAbsDag; iintro ⟨%⟨hwf_c', _, _, _, _, hsr', _, hio', hwire_u', hret_u'⟩, Hlist'⟩
   iexists slotRes', ectx', sw
   isplitr
   · ipureintro; dsimp only; rw [← hm_io, ← hm_used]
-    exact ⟨hwf_c', hsr', hio', hwire_u', hret_u', hsr_l, hsr_p, hsr_e, henv_m.2.2.1, hinj_sw, hio_sw, hect_eq⟩
+    exact ⟨hwf_c', hsr', hio', hwire_u', hret_u', hsr_l, hsr_p, hsr_e, henv_m.2.2.1, hinj_sw, hio_sw, hect_eq, hedg_eq, hsp_inv⟩
   · iapply (dsr_bigSepL_mono_mem fun B hB => OwnAbsDagEntry_congr_back (hm_eq B hB)); iexact Hlist'
 
 private theorem dsr_mintFreshLoan_innerOrigin_used {krate : Crate} {fd : FunDecl}
@@ -819,7 +866,7 @@ mutual
         NaPool γt (↑unsyncN) -∗
         ([∗list] B ∈ Ω_mid.abs, OwnAbsDagEntry env ctx bridge MSpecs L Γ Γ_symB S γt slotRes U ectx env_exec edges B (F_abs B.id)) -∗
         ([∗list] B ∈ As_pre, OwnAbsDagNoEdge env ctx bridge MSpecs L Γ Γ_symB S γt slotRes U ectx env_exec edges B (List.replicate B.entries.length .none)) -∗
-        ToAbsBackSyncHeld opaqueAdts env ctx bridge L γt slotRes U sglob Ω_sync env_exec.vals v -∗
+        ToAbsBackSyncHeld opaqueAdts env ctx bridge L γt slotRes U sglob Ω_sync env_exec.vals As v -∗
         _root_.Aeneas.ITree.wpWith (MSpecs γt) ⊤ TermPost (xf env_exec) Ψ -∗
         |={⊤}=> ∃ (env' : SymExecEnv ctx) (slotRes' : SlotResMap ctx GF) (ectx' : EdgeResCtx ctx GF) (sw : LLBC.Loan → LLBC.Loan),
           ⌜env'.vals = env_exec.vals ∧
@@ -834,10 +881,11 @@ mutual
             (∀ σ r, slotRes' (.proj σ r) = slotRes (.proj σ r)) ∧
             (∀ p c i, slotRes' (.edge p c i) = slotRes (.edge p c i)) ∧
             (∀ x ∈ Ω_mid.allLoans, (∀ A ∈ As, x ∉ loansInAbs A) → sw (env_exec.innerOrigin x) = env'.innerOrigin x) ∧
-            (∀ id, ectx'.innerIn id = (ectx.innerIn id).map (fun (o, r, τ) => (sw o, r, τ)) ∧
+            ((∀ id, ectx'.innerIn id = (ectx.innerIn id).map (fun (o, r, τ) => (sw o, r, τ)) ∧
               ectx'.innerOut id = (ectx.innerOut id).map (fun (o, r, τ) => (sw o, r, τ)) ∧
               ectx'.outerPipeIn id = (ectx.outerPipeIn id).map (fun (o, r, τ) => (sw o, r, τ)) ∧
               ectx'.outerPipeOut id = (ectx.outerPipeOut id).map (fun (o, r, τ) => (sw o, r, τ))) ∧
+              ectx'.edgeRes = ectx.edgeRes ∧ (ectx.spWireInv ⊢@{IProp GF} ectx'.spWireInv)) ∧
             (∀ aid, Ω_mid.AbsIdFresh aid → aid ∉ forbiddenIds → aid ∉ As.map RegionAbs.id →
               env'.backs aid = fun _ => pure (SlotValMap.empty ctx)) ∧
             (∀ x, env_exec.innerOrigin x ∈ env_exec.usedOrigins → env'.innerOrigin x ∈ env'.usedOrigins) ∧
@@ -852,7 +900,7 @@ mutual
       irevert Hwp; dsimp only; rw [_root_.Aeneas.ITree.wpWith_pure]; iintro Hwp; imod Hwp with Hψ
       imodintro; iexists env_exec, slotRes, ectx, id
       isplitr; · ipureintro; exact ⟨rfl, (fun _ h => h), hwf_c, hsr_mid, hio, hwire_u, hret_u,
-        fun _ _ h => h, fun _ => rfl, fun _ _ => rfl, fun _ _ _ => rfl, fun _ _ _ => rfl, fun _ => by simp,
+        fun _ _ h => h, fun _ => rfl, fun _ _ => rfl, fun _ _ _ => rfl, fun _ _ _ => rfl, ⟨fun _ => by simp, rfl, .rfl⟩,
         (fun aid ha hf _ => hfr aid ha hf), (fun _ hx => hx), fun B hB ℓ hℓ => by
           rcases List.mem_append.mp hB with h1 | h2; exact hloans_pre B h1 ℓ hℓ; cases h2⟩
       isplitl [Hpool]; · iexact Hpool
@@ -865,7 +913,7 @@ mutual
       irevert Hwp; dsimp only; rw [_root_.Aeneas.ITree.wpWith_pure]; iintro Hwp; imod Hwp with Hψ
       imodintro; iexists env_exec, slotRes, ectx, id
       isplitr; · ipureintro; exact ⟨rfl, (fun _ h => h), hwf_c, hsr_mid, hio, hwire_u, hret_u,
-        fun _ _ h => h, fun _ => rfl, fun _ _ => rfl, fun _ _ _ => rfl, fun _ _ _ => rfl, fun _ => by simp,
+        fun _ _ h => h, fun _ => rfl, fun _ _ => rfl, fun _ _ _ => rfl, fun _ _ _ => rfl, ⟨fun _ => by simp, rfl, .rfl⟩,
         (fun aid ha hf _ => hfr aid ha hf), (fun _ hx => hx), fun B hB ℓ hℓ => by
           rcases List.mem_append.mp hB with h1 | h2; exact hloans_pre B h1 ℓ hℓ; cases h2⟩
       isplitl [Hpool]; · iexact Hpool
@@ -882,7 +930,7 @@ mutual
       iexact Hres
     | _, _, _, _, slotRes, ectx, env_exec, .container hfs hlist, As_pre, Ψ, hwf_c, hsr_mid, hio, hwire_u, hret_u, hnd, hfresh, hpre_wf, hfr, hloans_pre, hloans_As => by
       iintro Hpool Hdag Hpre Hheld Hwp
-      ihave Hlist_held := dsr_toAbsBackSyncHeld_list_unfold opaqueAdts env ctx bridge L γt slotRes U sglob Ω_sync env_exec.vals hfs $$ Hheld
+      ihave Hlist_held := dsr_toAbsBackSyncHeld_list_unfold opaqueAdts env ctx bridge L γt slotRes U sglob Ω_sync env_exec.vals _ hfs $$ Hheld
       ihave Hres := dsr_toAbsListBackSync_step_core env ctx bridge MSpecs L Γ Γ_symB S γt U edges F_abs
         opaqueAdts sglob Ω_sync Ω_mid hEnv hwf_e hcoh_mid hmut_mid TermPost slotRes ectx env_exec hlist As_pre Ψ
         hwf_c hsr_mid hio hwire_u hret_u hnd hfresh hpre_wf hfr hloans_pre hloans_As $$ Hpool Hdag Hpre Hlist_held Hwp
@@ -896,7 +944,7 @@ mutual
         (fun A hA o r τ hm => hus _ (hwire_u A hA o r τ hm)),
         (fun A hA k hk o r hko => hus _ (hret_u A hA k hk o r hko)),
         fun _ _ h => h, fun _ => rfl, fun _ _ => rfl, fun _ _ _ => rfl,
-        (fun x _ _ => hio_eq ▸ rfl), fun _ => by simp, hfr',
+        (fun x _ _ => hio_eq ▸ rfl), ⟨fun _ => by simp, rfl, .rfl⟩, hfr',
         (fun x hx => by rw [hio_eq]; exact hus _ hx),
         fun B hB ℓ₀ hℓ₀ => by
           rw [hio_eq]; rcases List.mem_append.mp hB with h1 | h2
@@ -916,7 +964,7 @@ mutual
         (fun A hA o r τ hm => hus _ (hwire_u A hA o r τ hm)),
         (fun A hA k hk o r hko => hus _ (hret_u A hA k hk o r hko)),
         fun _ _ h => h, fun _ => rfl, fun _ _ => rfl, fun _ _ _ => rfl,
-        (fun x _ _ => hio_eq ▸ rfl), fun _ => by simp, hfr',
+        (fun x _ _ => hio_eq ▸ rfl), ⟨fun _ => by simp, rfl, .rfl⟩, hfr',
         (fun x hx => by rw [hio_eq]; exact hus _ hx),
         fun B hB ℓ₀ hℓ₀ => by
           rw [hio_eq]; rcases List.mem_append.mp hB with h1 | h2
@@ -936,7 +984,7 @@ mutual
         (fun A hA o r τ hm => hus _ (hwire_u A hA o r τ hm)),
         (fun A hA k hk o r hko => hus _ (hret_u A hA k hk o r hko)),
         fun _ _ h => h, fun _ => rfl, fun _ _ => rfl, fun _ _ _ => rfl,
-        (fun x _ _ => hio_eq ▸ rfl), fun _ => by simp, hfr',
+        (fun x _ _ => hio_eq ▸ rfl), ⟨fun _ => by simp, rfl, .rfl⟩, hfr',
         (fun x hx => by rw [hio_eq]; exact hus _ hx),
         fun B hB ℓ₀ hℓ₀ => by
           rw [hio_eq]; rcases List.mem_append.mp hB with h1 | h2
@@ -956,8 +1004,11 @@ mutual
       have hnot_lm_bm : (∀ ℓ' w, v ≠ .loanMut ℓ' w) ∧ (∀ ℓ' w, v ≠ .borrowMut ℓ' w) :=
         ⟨fun ℓ' w he => by subst he; simp [SymVal.hasNoLoansOrBorrows, SymVal.hasLoans] at hplain,
          fun ℓ' w he => by subst he; simp [SymVal.hasNoLoansOrBorrows, SymVal.hasBorrows] at hplain⟩
-      have h_held_eq : ToAbsBackSyncHeld opaqueAdts env ctx bridge L γt slotRes U sglob Ω_sync env_exec.vals (.borrowMut ℓ v) =
-          iprop(∀ (ty' : SymTy) (a' : ctx.carrier ty'), ⌜EvalSymVal krate opaqueAdts ctx sglob Ω_sync env_exec.vals v ty' a'⌝ -∗
+      have h_held_eq : ToAbsBackSyncHeld opaqueAdts env ctx bridge L γt slotRes U sglob Ω_sync env_exec.vals
+          [{ id := aid, regions, entries := [.borrowMut ℓ (.ignored ty)] }] (.borrowMut ℓ v) =
+          iprop(∀ (ty' : SymTy) (a' : ctx.carrier ty'),
+            ⌜AbsProjEntry.borrowMut ℓ (.ignored ty') ∈ ([{ id := aid, regions, entries := [.borrowMut ℓ (.ignored ty)] }] : List RegionAbs).flatMap RegionAbs.entries ∧
+              EvalSymVal krate opaqueAdts ctx sglob Ω_sync env_exec.vals v ty' a'⌝ -∗
             ⌜SlotCarrierBridgeRel env ctx bridge ty' a'⌝ ∗ LoanMutSlotPayload env ctx bridge L γt slotRes U (.loan ℓ) ty' a') := by
         cases v with
         | loanMut _ _ => exact absurd rfl (hnot_lm_bm.1 _ _)
@@ -967,14 +1018,16 @@ mutual
       irevert Hwp; dsimp only; rw [hval_eq]; dsimp only; rw [_root_.Aeneas.ITree.wpWith_pure]; iintro Hwp; imod Hwp with Hψ
       irevert Hheld; rw [h_held_eq]; iintro Hheld
       ihave Hspec := Hheld $$ %ty %a
-      have hev_p : ⊢@{IProp GF} ⌜EvalSymVal krate opaqueAdts ctx sglob Ω_sync env_exec.vals v ty a⌝ := by
-        ipureintro; exact heval
+      have hev_p : ⊢@{IProp GF}
+          ⌜AbsProjEntry.borrowMut ℓ (.ignored ty) ∈ ([{ id := aid, regions, entries := [.borrowMut ℓ (.ignored ty)] }] : List RegionAbs).flatMap RegionAbs.entries ∧
+            EvalSymVal krate opaqueAdts ctx sglob Ω_sync env_exec.vals v ty a⌝ := by
+        ipureintro; exact ⟨by simp, heval⟩
       ihave Hev := hev_p
       icases Hspec $$ Hev with ⟨%hrel, Hpay⟩
       imodintro; iexists env', slotRes, ectx, id
       isplitr
       · ipureintro; refine ⟨rfl, (fun _ h => h), hwf_c, hsr_mid, hio, hwire_u, hret_u,
-          fun _ _ h => h, fun _ => rfl, fun _ _ => rfl, fun _ _ _ => rfl, fun _ _ _ => rfl, fun _ => by simp, ?_, (fun _ hx => hx), ?_⟩
+          fun _ _ h => h, fun _ => rfl, fun _ _ => rfl, fun _ _ _ => rfl, fun _ _ _ => rfl, ⟨fun _ => by simp, rfl, .rfl⟩, ?_, (fun _ hx => hx), ?_⟩
         · intro id ha hf hm; have hne : id ≠ aid := fun he => hm (he ▸ .head _)
           simp [env', SymExecEnv.insertBack, hne, hfr id ha hf]
         · intro B hB ℓ₀ hℓ₀
@@ -1025,10 +1078,11 @@ mutual
               Function.Injective sw ∧ (∀ ℓ₀, slotRes' (.loan ℓ₀) = slotRes (.loan ℓ₀)) ∧
               (∀ σ r, slotRes' (.proj σ r) = slotRes (.proj σ r)) ∧ (∀ p c i, slotRes' (.edge p c i) = slotRes (.edge p c i)) ∧
               (∀ x ∈ Ω_mid.allLoans, (∀ A ∈ [A_mbl], x ∉ loansInAbs A) → sw (env_exec.innerOrigin x) = env₁.innerOrigin x) ∧
-              (∀ id, ectx'.innerIn id = (ectx.innerIn id).map (fun (o, r, τ) => (sw o, r, τ)) ∧
+              ((∀ id, ectx'.innerIn id = (ectx.innerIn id).map (fun (o, r, τ) => (sw o, r, τ)) ∧
                 ectx'.innerOut id = (ectx.innerOut id).map (fun (o, r, τ) => (sw o, r, τ)) ∧
                 ectx'.outerPipeIn id = (ectx.outerPipeIn id).map (fun (o, r, τ) => (sw o, r, τ)) ∧
                 ectx'.outerPipeOut id = (ectx.outerPipeOut id).map (fun (o, r, τ) => (sw o, r, τ))) ∧
+                ectx'.edgeRes = ectx.edgeRes ∧ (ectx.spWireInv ⊢@{IProp GF} ectx'.spWireInv)) ∧
               (∀ id, Ω_mid.AbsIdFresh id → id ∉ forbiddenIds → env₁.backs id = fun _ => pure (SlotValMap.empty ctx)) ∧
               (∀ x, env_exec.innerOrigin x ∈ env_exec.usedOrigins → env₁.innerOrigin x ∈ env₁.usedOrigins) ∧
               (∀ B ∈ As_pre ++ [A_mbl], ∀ ℓ₀ ∈ loansInAbs B, env₁.innerOrigin ℓ₀ ∈ env₁.usedOrigins)⌝ ∗
@@ -1039,7 +1093,7 @@ mutual
         · have heq1 : env₁ = env_exec := by simp [env₁, htb]
           rw [heq1]; iexists slotRes, ectx, id
           isplitr; · ipureintro; exact ⟨rfl, (fun _ h => h), hwf_c, hsr_mid, hio, hwire_u, hret_u,
-            fun _ _ h => h, fun _ => rfl, fun _ _ => rfl, fun _ _ _ => rfl, fun _ _ _ => rfl, fun _ => by simp, hfr,
+            fun _ _ h => h, fun _ => rfl, fun _ _ => rfl, fun _ _ _ => rfl, fun _ _ _ => rfl, ⟨fun _ => by simp, rfl, .rfl⟩, hfr,
             (fun _ hx => hx), fun B hB ℓ₀ hℓ₀ => by
               rcases List.mem_append.mp hB with h1 | h2
               · exact hloans_pre B h1 ℓ₀ hℓ₀
@@ -1057,7 +1111,7 @@ mutual
                   · simp only [beq_false_of_ne he, Bool.false_eq_true, ↓reduceIte]; exact .tail _ (hio ℓ₀ hℓ₀)),
                 (fun A hA o r τ hm => .tail _ (hwire_u A hA o r τ hm)),
                 (fun A hA k hk o r hko => .tail _ (hret_u A hA k hk o r hko)),
-                fun _ _ h => h, fun _ => rfl, fun _ _ => rfl, fun _ _ _ => rfl, ?_, fun _ => by simp, hfr, ?_, ?_⟩
+                fun _ _ h => h, fun _ => rfl, fun _ _ => rfl, fun _ _ _ => rfl, ?_, ⟨fun _ => by simp, rfl, .rfl⟩, hfr, ?_, ?_⟩
               · intro x hx hnl
                 have hne : x ≠ ℓ_in := fun he => by subst he; exact hnl A_mbl (.head _) (by simp [A_mbl, loansInAbs, loansInAbsEntry])
                 simp [SymExecEnv.aliasInnerLoan, hne]
@@ -1084,12 +1138,12 @@ mutual
             rw [heq1]
             icases dsr_interpAbsDag_mintFreshLoan_entries hwf_c hwf_e hEnv hcoh_mid hmut_mid hsr_mid hio hwire_u hret_u
                 (Ω_sync.allLoans.filter (· != ℓ_in)) ℓ_in $$ Hdag_s with
-              ⟨%slotRes', %ectx', %sw, %⟨hwf_c', hsr', hio', hwu', hru', hsl, hsp, hse, hus', hinj', hsw_io, hect'⟩, Hdag₁⟩
+              ⟨%slotRes', %ectx', %sw, %⟨hwf_c', hsr', hio', hwu', hru', hsl, hsp, hse, hus', hinj', hsw_io, hect', hedg', hsp'⟩, Hdag₁⟩
             iexists slotRes', ectx', sw
             isplitr
             · ipureintro; refine ⟨(by dsimp only [SymExecEnv.mintFreshLoan]; split <;> rfl), hus', hwf_c', hsr', hio', hwu', hru',
                 hinj', hsl, hsp, hse, (fun x hx hnl => hsw_io x hx fun he => by subst he; exact hnl A_mbl (.head _) (by simp [A_mbl, loansInAbs, loansInAbsEntry])),
-                hect', (fun id ha hf => ?_), (fun _ hx => dsr_mintFreshLoan_innerOrigin_used env_exec (Ω_sync.allLoans.filter (· != ℓ_in)) ℓ_in hx), fun B hB ℓ₀ hℓ₀ => ?_⟩
+                ⟨hect', hedg', hsp'⟩, (fun id ha hf => ?_), (fun _ hx => dsr_mintFreshLoan_innerOrigin_used env_exec (Ω_sync.allLoans.filter (· != ℓ_in)) ℓ_in hx), fun B hB ℓ₀ hℓ₀ => ?_⟩
               · dsimp only [SymExecEnv.mintFreshLoan]
                 split
                 · exact hfr id ha hf
@@ -1172,11 +1226,16 @@ mutual
         isplitl []; · rw [hexOut]; iapply (BigSepL.bigSepL_nil (PROP := IProp GF)).mpr; itrivial
         iexact Hψ_mbl
       · iexact Hψ
-    | forbiddenIds, _, _, _, slotRes, ectx, env_exec, .mutBorrowNested _ aid regions ℓ ℓ_in ty_outer inner As_in hrelay xf_in
+    | forbiddenIds, _, _, _, slotRes, ectx, env_exec, .mutBorrowNested _ aid regions ℓ ℓ_in ty_outer ρ_o τ_o hty_outer inner As_in hrelay xf_in
         hnd_in hfr_in hpw_in hmem_in hnot_ell hinner, As_pre, Ψ, hwf_c, hsr_mid, hio, hwire_u, hret_u, _, hfresh, hpre_wf, hfr, hloans_pre, hloans_As => by
-      obtain ⟨τ_in, hmem_in', heq_in, her_in⟩ := hmem_in
+      obtain ⟨τ_in, hmem_in', her_in⟩ := hmem_in
+      let A_outer : RegionAbs := { id := aid, regions, entries := .borrowMut ℓ (.ignored ty_outer) :: As_in.flatMap RegionAbs.entries }
       iintro Hpool Hdag Hpre Hheld Hwp
       irevert Hheld; rw [ToAbsBackSyncHeld.eq_def]; dsimp only; iintro ⟨Hpay_outer, Hheld_in⟩
+      ihave Hheld_in' := dsr_toAbsBackSyncHeld_mono_entries opaqueAdts env ctx bridge L γt slotRes U sglob
+        Ω_sync env_exec.vals (As₁ := As_in) (As₂ := [A_outer])
+        (fun e he => by simp only [A_outer, List.flatMap_singleton]; exact List.mem_cons_of_mem _ he)
+        (.borrowMut ℓ_in inner) $$ Hheld_in
       irevert Hwp; rw [_root_.Aeneas.ITree.wpWith_bind_eq]; iintro Hwp
       have hfr_rec : ∀ id, Ω_mid.AbsIdFresh id → id ∉ aid :: forbiddenIds →
           env_exec.backs id = fun _ => pure (SlotValMap.empty ctx) :=
@@ -1194,7 +1253,7 @@ mutual
         hwf_c hsr_mid hio hwire_u hret_u hnd_in
         (fun B hB => ⟨fun hm => by rcases List.mem_cons.mp hm with rfl | hfm; exact (hfr_in B hB).2.1 rfl; exact (hfr_in B hB).1 hfm, (hfr_in B hB).2.2⟩)
         (fun B hB => ⟨.tail _ (hpre_wf B hB).1, (hpre_wf B hB).2⟩)
-        hfr_rec hloans_pre hloans_in $$ Hpool Hdag Hpre Hheld_in Hwp with
+        hfr_rec hloans_pre hloans_in $$ Hpool Hdag Hpre Hheld_in' Hwp with
         ⟨%env₁, %slotRes₁, %ectx₁, %sw₁,
          %⟨hv1, hus1, hwf_c1, hsr_mid1, hio1, hwu1, hru1, hinj1, hsl1, hsp1, hse1, hsw_io1, hect1, hfr1, hio_m1, hloans1⟩,
          Hpool1, Hdag1, Hpre1, HAs_in, Hwp_cont⟩
@@ -1202,8 +1261,12 @@ mutual
       have hexOut := dsr_edgesExtraOut_nil_of_fresh hwf_e (hfresh _ (.head _)).2
       let back_outer : LocalBackClosure ctx := fun m_in => do
         let m_out_in ← As_in.foldl (fun accM A => do let m_acc ← accM; let m_a ← env₁.backs A.id (m_acc.union m_in); pure (m_a.union m_acc)) (pure (SlotValMap.empty ctx))
-        match m_out_in.getTyped? (.loan ℓ_in) ty_outer with
-        | some a => pure (m_out_in.insert (.loan ℓ) ty_outer a)
+        match m_out_in.getTyped? (.loan ℓ_in) τ_o with
+        | some a =>
+          let a_ref : ctx.carrier (.ref ρ_o τ_o .Mut) := cast (ctx.carrier_ref ρ_o τ_o .Mut).symm a
+          let a_outer : ctx.carrier ty_outer :=
+            ctx.castOfStripPatterns ty_outer (cast (congrArg ctx.carrier hty_outer.symm) a_ref)
+          pure (m_out_in.insert (.loan ℓ) ty_outer a_outer)
         | none => _root_.Aeneas.ITree.ub "missing ToAbs mutBorrowNested input"
       let env₂ := As_in.foldl (fun e A => e.removeBack A.id) env₁
       let env' := env₂.insertBack aid back_outer
@@ -1217,18 +1280,18 @@ mutual
         exact ⟨EdgeResCtx.inWiresOf_eq_nil_of_isClearedAt hcb, EdgeResCtx.outWiresOf_eq_nil_of_isClearedAt hcb,
           hcb.2.2.2.2.2, hparB, hcb.1, dsr_edgesExtraIn_nil_of_fresh hwf_e (hfr_in B hB).2.2,
           dsr_edgesExtraOut_nil_of_fresh hwf_e (hfr_in B hB).2.2⟩
-      have hcompat_in : ∀ (m : SlotValMap ctx) (a₁ : ctx.carrier τ_in) (a₂ : ctx.carrier ty_outer),
-          m.getTyped? (.loan ℓ_in) τ_in = some a₁ → m.getTyped? (.loan ℓ_in) ty_outer = some a₂ →
-          SlotCarrierBridgeRel env ctx bridge τ_in a₁ → SlotCarrierBridgeRel env ctx bridge ty_outer a₂ :=
-        fun m a₁ a₂ h1 h2 => dsr_slotCarrierBridgeRel_of_eqUpToRegions hEnv heq_in her_in h1 h2
       have hpay_fn : ∀ (a : ctx.carrier ty_outer), SlotCarrierBridgeRel env ctx bridge ty_outer a →
-          (∀ (ty : SymTy) (a' : ctx.carrier ty), ⌜SlotCarrierBridgeRel env ctx bridge ty a'⌝ -∗
-            LoanMutSlotPayload env ctx bridge L γt slotRes U (.loan ℓ) ty a') ⊢@{IProp GF}
+          (∀ (ty' : SymTy), ⌜AbsProjEntry.borrowMut ℓ (.ignored ty') ∈ [A_outer].flatMap RegionAbs.entries⌝ -∗
+            ∀ (a' : ctx.carrier ty'), ⌜SlotCarrierBridgeRel env ctx bridge ty' a'⌝ -∗
+              LoanMutSlotPayload env ctx bridge L γt slotRes U (.loan ℓ) ty' a') ⊢@{IProp GF}
             LoanMutSlotPayload env ctx bridge L γt slotRes₁ U (.loan ℓ) ty_outer a := fun a hrel => by
-        iintro Hpay_w; ihave Hpay_out := Hpay_w $$ %ty_outer %a
+        iintro Hpay_w
+        have hm_p : ⊢@{IProp GF} ⌜AbsProjEntry.borrowMut ℓ (.ignored ty_outer) ∈ [A_outer].flatMap RegionAbs.entries⌝ := by
+          ipureintro; simp [A_outer]
+        ihave Hm := hm_p
+        ihave Hpay_out := Hpay_w $$ %ty_outer Hm %a
         rw [dsr_loanMutSlotPayload_congr_slotRes (hsl1 ℓ)]
         iapply Hpay_out; ipureintro; exact hrel
-      let A_outer : RegionAbs := { id := aid, regions, entries := .borrowMut ℓ (.ignored ty_outer) :: As_in.flatMap RegionAbs.entries }
       let fs_outer : List AbsEntryFrac := .none :: As_in.flatMap (fun B => List.replicate B.entries.length AbsEntryFrac.none)
       have hfs_eq : fs_outer = List.replicate A_outer.entries.length .none := by
         dsimp only [fs_outer, A_outer]; rw [dsr_replicate_flatMap_none]; simp [List.replicate_succ]
@@ -1299,9 +1362,9 @@ mutual
           dsr_bigSepL_mono_mem fun B hB => by rw [← hF_in_eq B hB]
         ihave HAs_in' := hAs_in_sub $$ HAs_in
         ihave Hno := OwnAbsDagNoEdge_of_toAbsMutBorrowNested (U := U) env ctx bridge MSpecs L Γ Γ_symB S γt slotRes₁ ectx₁
-          env₁ env' edges F_in aid regions ℓ ℓ_in ty_outer τ_in As_in back_outer _
+          env₁ env' edges F_in aid regions ℓ ℓ_in ty_outer τ_in ρ_o τ_o hty_outer As_in back_outer _
           (fun B hB => by dsimp only [F_in]; rw [dsr_find?_id_of_nodup hnd_in hB]; simp)
-          hflat_in hpw_in hmem_in' her_in hcompat_in hnot_ell hpay_fn rfl (by simp [env', SymExecEnv.insertBack])
+          hflat_in hpw_in hmem_in' her_in hnot_ell hpay_fn rfl (by simp [env', SymExecEnv.insertBack])
           (EdgeResCtx.outWiresOf_eq_nil_of_isClearedAt hclr) hclr.1 hexOut $$ HAs_in' Hpay_outer
         irevert Hno; rw [hflat_F]; iintro Hno; iexact Hno
       · iexact Hψ
@@ -1318,7 +1381,7 @@ mutual
       imodintro; iexists env', slotRes, ectx, id
       isplitr
       · ipureintro; refine ⟨rfl, (fun _ h => h), hwf_c, hsr_mid, hio, hwire_u, hret_u,
-          fun _ _ h => h, fun _ => rfl, fun _ _ => rfl, fun _ _ _ => rfl, fun _ _ _ => rfl, fun _ => by simp, ?_, (fun _ hx => hx), ?_⟩
+          fun _ _ h => h, fun _ => rfl, fun _ _ => rfl, fun _ _ _ => rfl, fun _ _ _ => rfl, ⟨fun _ => by simp, rfl, .rfl⟩, ?_, (fun _ hx => hx), ?_⟩
         · intro id ha hf hm; have hne : id ≠ aid := fun he => hm (he ▸ .head _)
           simp [env', SymExecEnv.insertBack, hne, hfr id ha hf]
         · intro B hB ℓ₀ hℓ₀
@@ -1383,7 +1446,7 @@ mutual
         NaPool γt (↑unsyncN) -∗
         ([∗list] B ∈ Ω_mid.abs, OwnAbsDagEntry env ctx bridge MSpecs L Γ Γ_symB S γt slotRes U ectx env_exec edges B (F_abs B.id)) -∗
         ([∗list] B ∈ As_pre, OwnAbsDagNoEdge env ctx bridge MSpecs L Γ Γ_symB S γt slotRes U ectx env_exec edges B (List.replicate B.entries.length .none)) -∗
-        ToAbsListBackSyncHeld opaqueAdts env ctx bridge L γt slotRes U sglob Ω_sync env_exec.vals fs -∗
+        ToAbsListBackSyncHeld opaqueAdts env ctx bridge L γt slotRes U sglob Ω_sync env_exec.vals As fs -∗
         _root_.Aeneas.ITree.wpWith (MSpecs γt) ⊤ TermPost (xf env_exec) Ψ -∗
         |={⊤}=> ∃ (env' : SymExecEnv ctx) (slotRes' : SlotResMap ctx GF) (ectx' : EdgeResCtx ctx GF) (sw : LLBC.Loan → LLBC.Loan),
           ⌜env'.vals = env_exec.vals ∧
@@ -1398,10 +1461,11 @@ mutual
             (∀ σ r, slotRes' (.proj σ r) = slotRes (.proj σ r)) ∧
             (∀ p c i, slotRes' (.edge p c i) = slotRes (.edge p c i)) ∧
             (∀ x ∈ Ω_mid.allLoans, (∀ A ∈ As, x ∉ loansInAbs A) → sw (env_exec.innerOrigin x) = env'.innerOrigin x) ∧
-            (∀ id, ectx'.innerIn id = (ectx.innerIn id).map (fun (o, r, τ) => (sw o, r, τ)) ∧
+            ((∀ id, ectx'.innerIn id = (ectx.innerIn id).map (fun (o, r, τ) => (sw o, r, τ)) ∧
               ectx'.innerOut id = (ectx.innerOut id).map (fun (o, r, τ) => (sw o, r, τ)) ∧
               ectx'.outerPipeIn id = (ectx.outerPipeIn id).map (fun (o, r, τ) => (sw o, r, τ)) ∧
               ectx'.outerPipeOut id = (ectx.outerPipeOut id).map (fun (o, r, τ) => (sw o, r, τ))) ∧
+              ectx'.edgeRes = ectx.edgeRes ∧ (ectx.spWireInv ⊢@{IProp GF} ectx'.spWireInv)) ∧
             (∀ aid, Ω_mid.AbsIdFresh aid → aid ∉ forbiddenIds → aid ∉ As.map RegionAbs.id →
               env'.backs aid = fun _ => pure (SlotValMap.empty ctx)) ∧
             (∀ x, env_exec.innerOrigin x ∈ env_exec.usedOrigins → env'.innerOrigin x ∈ env'.usedOrigins) ∧
@@ -1416,7 +1480,7 @@ mutual
       irevert Hwp; dsimp only; rw [_root_.Aeneas.ITree.wpWith_pure]; iintro Hwp; imod Hwp with Hψ
       imodintro; iexists env_exec, slotRes, ectx, id
       isplitr; · ipureintro; exact ⟨rfl, (fun _ h => h), hwf_c, hsr_mid, hio, hwire_u, hret_u,
-        fun _ _ h => h, fun _ => rfl, fun _ _ => rfl, fun _ _ _ => rfl, fun _ _ _ => rfl, fun _ => by simp,
+        fun _ _ h => h, fun _ => rfl, fun _ _ => rfl, fun _ _ _ => rfl, fun _ _ _ => rfl, ⟨fun _ => by simp, rfl, .rfl⟩,
         (fun aid ha hf _ => hfr aid ha hf), (fun _ hx => hx), fun B hB ℓ hℓ => by
           rcases List.mem_append.mp hB with h1 | h2; exact hloans_pre B h1 ℓ hℓ; cases h2⟩
       isplitl [Hpool]; · iexact Hpool
@@ -1424,16 +1488,22 @@ mutual
       isplitl [Hpre]; · iexact Hpre
       isplitl []; · iapply (BigSepL.bigSepL_nil (PROP := IProp GF)).mpr; itrivial
       · iexact Hψ
-    | forbiddenIds, _, _, _, slotRes, ectx, env_exec, .cons (fs := fs_tl) (As₁ := As₁) (As₂ := As₂) (xf₂ := xf₂) hd tl, As_pre, Ψ, hwf_c, hsr_mid, hio, hwire_u, hret_u, hnd, hfresh, hpre_wf, hfr, hloans_pre, hloans_As => by
+    | forbiddenIds, _, _, _, slotRes, ectx, env_exec, .cons (f := f_hd) (fs := fs_tl) (As₁ := As₁) (As₂ := As₂) (xf₂ := xf₂) hd tl, As_pre, Ψ, hwf_c, hsr_mid, hio, hwire_u, hret_u, hnd, hfresh, hpre_wf, hfr, hloans_pre, hloans_As => by
       rw [List.map_append, List.nodup_append] at hnd; rcases hnd with ⟨hnd1, hnd2, hdisj⟩
       iintro Hpool Hdag Hpre Hfs Hwp
       irevert Hfs; rw [ToAbsListBackSyncHeld.eq_def]; iintro ⟨Hhd, Htl⟩
+      ihave Hhd' := dsr_toAbsBackSyncHeld_mono_entries opaqueAdts env ctx bridge L γt slotRes U sglob
+        Ω_sync env_exec.vals (As₁ := As₁) (As₂ := As₁ ++ As₂)
+        (fun e he => by rw [List.flatMap_append]; exact List.mem_append_left _ he) f_hd $$ Hhd
+      ihave Htl' := dsr_toAbsListBackSyncHeld_mono_entries opaqueAdts env ctx bridge L γt slotRes U sglob
+        Ω_sync env_exec.vals (As₁ := As₂) (As₂ := As₁ ++ As₂)
+        (fun e he => by rw [List.flatMap_append]; exact List.mem_append_right _ he) fs_tl $$ Htl
       irevert Hwp; dsimp only; rw [_root_.Aeneas.ITree.wpWith_bind_eq]; iintro Hwp
       imod dsr_toAbsBackSync_step_core env ctx bridge MSpecs L Γ Γ_symB S γt U edges F_abs
         opaqueAdts sglob Ω_sync Ω_mid hEnv hwf_e hcoh_mid hmut_mid _ slotRes ectx env_exec hd As_pre _
         hwf_c hsr_mid hio hwire_u hret_u hnd1 (fun A hA => hfresh A (List.mem_append_left _ hA)) hpre_wf hfr
         hloans_pre (fun A hA => hloans_As A (List.mem_append_left _ hA))
-        $$ Hpool Hdag Hpre Hhd Hwp with
+        $$ Hpool Hdag Hpre Hhd' Hwp with
         ⟨%env₁, %slotRes₁, %ectx₁, %sw₁,
          %⟨hv1, hus1, hwf_c1, hsr_mid1, hio1, hwu1, hru1, hinj1, hsl1, hsp1, hse1, hsw_io1, hect1, hfr1, hio_m1, hloans1⟩,
          Hpool1, Hdag1, Hpre1, HAs1, Hwp2⟩
@@ -1453,23 +1523,23 @@ mutual
       have hfr_rec2 : ∀ aid, Ω_mid.AbsIdFresh aid → aid ∉ As₁.map RegionAbs.id ++ forbiddenIds →
           env₁.backs aid = fun _ => pure (SlotValMap.empty ctx) := fun aid ha hm =>
         hfr1 aid ha (fun hf => hm (List.mem_append_right _ hf)) (fun hm1 => hm (List.mem_append_left _ hm1))
-      have htl_eq : ToAbsListBackSyncHeld opaqueAdts env ctx bridge L γt slotRes U sglob Ω_sync env_exec.vals fs_tl =
-          ToAbsListBackSyncHeld opaqueAdts env ctx bridge L γt slotRes₁ U sglob Ω_sync env₁.vals fs_tl := by
+      have htl_eq : ToAbsListBackSyncHeld opaqueAdts env ctx bridge L γt slotRes U sglob Ω_sync env_exec.vals As₂ fs_tl =
+          ToAbsListBackSyncHeld opaqueAdts env ctx bridge L γt slotRes₁ U sglob Ω_sync env₁.vals As₂ fs_tl := by
         generalize fs_tl = gs
         induction gs with
         | nil => rw [ToAbsListBackSyncHeld.eq_def, ToAbsListBackSyncHeld.eq_def]
         | cons g gs ih =>
           rw [ToAbsListBackSyncHeld.eq_def, ToAbsListBackSyncHeld.eq_def]; dsimp only
-          rw [dsr_toAbsBackSyncHeld_congr_slotRes_vals opaqueAdts env ctx bridge L γt U sglob Ω_sync
+          rw [dsr_toAbsBackSyncHeld_congr_slotRes_vals opaqueAdts env ctx bridge L γt U sglob Ω_sync As₂
             (fun ℓ => (hsl1 ℓ).symm) (fun σ r => (hsp1 σ r).symm) hv1.symm g, ih]
-      irevert Htl; rw [htl_eq]; iintro Htl
+      irevert Htl'; rw [htl_eq]; iintro Htl''
       ihave Hpre_cat := (BigSepL.bigSepL_append (PROP := IProp GF)).mpr $$ [HAs1 Hpre1]; · iframe HAs1 Hpre1
       imod dsr_toAbsListBackSync_step_core env ctx bridge MSpecs L Γ Γ_symB S γt U edges F_abs
         opaqueAdts sglob Ω_sync Ω_mid hEnv hwf_e hcoh_mid hmut_mid TermPost slotRes₁ ectx₁ env₁ htl' (As₁ ++ As_pre) Ψ
         hwf_c1 hsr_mid1 hio1 hwu1 hru1 hnd2 hfresh2 hpre2_wf hfr_rec2
         (fun B hB ℓ₀ hℓ₀ => hloans1 B (by rcases List.mem_append.mp hB with h1 | h2; exact List.mem_append_right _ h1; exact List.mem_append_left _ h2) ℓ₀ hℓ₀)
         (fun A hA ℓ₀ hℓ₀ => hio_m1 ℓ₀ (hloans_As A (List.mem_append_right _ hA) ℓ₀ hℓ₀))
-        $$ Hpool1 Hdag1 Hpre_cat Htl Hwp2 with
+        $$ Hpool1 Hdag1 Hpre_cat Htl'' Hwp2 with
         ⟨%env₂, %slotRes₂, %ectx₂, %sw₂,
          %⟨hv2, hus2, hwf_c2, hsr_mid2, hio2, hwu2, hru2, hinj2, hsl2, hsp2, hse2, hsw_io2, hect2, hfr2, hio_m2, hloans2⟩,
          Hpool2, Hdag2, Hpre_cat2, HAs2, Hψ⟩
@@ -1482,11 +1552,11 @@ mutual
         · intro x hx hnl; dsimp only [Function.comp_def]
           rw [hsw_io1 x hx (fun A hA => hnl A (List.mem_append_left _ hA))]
           exact hsw_io2 x hx (fun A hA => hnl A (List.mem_append_right _ hA))
-        · intro id; refine ⟨?_, ?_, ?_, ?_⟩
-          · rw [(hect2 id).1, (hect1 id).1, List.map_map]; rfl
-          · rw [(hect2 id).2.1, (hect1 id).2.1, List.map_map]; rfl
-          · rw [(hect2 id).2.2.1, (hect1 id).2.2.1, List.map_map]; rfl
-          · rw [(hect2 id).2.2.2, (hect1 id).2.2.2, List.map_map]; rfl
+        · refine ⟨fun id => ⟨?_, ?_, ?_, ?_⟩, hect2.2.1.trans hect1.2.1, hect1.2.2.trans hect2.2.2⟩
+          · rw [(hect2.1 id).1, (hect1.1 id).1, List.map_map]; rfl
+          · rw [(hect2.1 id).2.1, (hect1.1 id).2.1, List.map_map]; rfl
+          · rw [(hect2.1 id).2.2.1, (hect1.1 id).2.2.1, List.map_map]; rfl
+          · rw [(hect2.1 id).2.2.2, (hect1.1 id).2.2.2, List.map_map]; rfl
         · intro aid ha hf hm; simp only [List.map_append, List.mem_append, not_or] at hm
           exact hfr2 aid ha (fun hm0 => by rcases List.mem_append.mp hm0 with h1 | h2; exact hm.1 h1; exact hf h2) hm.2
         · intro B hB ℓ₀ hℓ₀
@@ -1651,7 +1721,7 @@ theorem InterpAbsDag_of_toAbsListBackSync {krate : Crate} {fd : FunDecl}
     (TermPost : TerminationInfo → IProp GF) (Ψ : SymExecEnv ctx → IProp GF) :
     ⊢@{IProp GF}
       (InterpAbsDag env ctx bridge MSpecs L Γ Γ_symB S γt slotRes U ectx edges F_abs Ω_mid env_exec -∗
-       NaPool γt (↑unsyncN) -∗ ToAbsListBackSyncHeld opaqueAdts env ctx bridge L γt slotRes U sglob Ω_sync env_exec.vals fs -∗
+       NaPool γt (↑unsyncN) -∗ ToAbsListBackSyncHeld opaqueAdts env ctx bridge L γt slotRes U sglob Ω_sync env_exec.vals As fs -∗
        _root_.Aeneas.ITree.wpWith (MSpecs γt) ⊤ TermPost (xf env_exec) Ψ -∗
        |={⊤}=> ∃ (env' : SymExecEnv ctx) (slotRes' : SlotResMap ctx GF) (ectx' : EdgeResCtx ctx GF) (sw : LLBC.Loan → LLBC.Loan),
          ⌜env'.vals = env_exec.vals ∧ (∀ o ∈ env_exec.usedOrigins, o ∈ env'.usedOrigins) ∧
@@ -1661,7 +1731,8 @@ theorem InterpAbsDag_of_toAbsListBackSync {krate : Crate} {fd : FunDecl}
            (∀ id, ectx'.innerIn id = (ectx.innerIn id).map (fun (o, r, τ) => (sw o, r, τ)) ∧
              ectx'.innerOut id = (ectx.innerOut id).map (fun (o, r, τ) => (sw o, r, τ)) ∧
              ectx'.outerPipeIn id = (ectx.outerPipeIn id).map (fun (o, r, τ) => (sw o, r, τ)) ∧
-             ectx'.outerPipeOut id = (ectx.outerPipeOut id).map (fun (o, r, τ) => (sw o, r, τ)))⌝ ∗
+             ectx'.outerPipeOut id = (ectx.outerPipeOut id).map (fun (o, r, τ) => (sw o, r, τ))) ∧
+           ectx'.edgeRes = ectx.edgeRes ∧ (ectx.spWireInv ⊢@{IProp GF} ectx'.spWireInv)⌝ ∗
          NaPool γt (↑unsyncN) ∗ InterpAbsDag env ctx bridge MSpecs L Γ Γ_symB S γt slotRes' U ectx' edges F_abs (Ω_mid.pushAbsList As) env' ∗ Ψ env') := by
   iintro Hdag Hpool Hheld Hwp
   icases dsr_interpAbsDag_peek_pure $$ Hdag with ⟨%⟨hwf_c, hwf_e, hEnv, hcoh_m, hmut_m, hsr_m, hfr, hio, hwu, hru⟩, Hdag⟩
@@ -1689,7 +1760,7 @@ theorem InterpAbsDag_of_toAbsListBackSync {krate : Crate} {fd : FunDecl}
     (dsr_toAbsBackSyncWF_parents_2 hwf_list) hno_child hcoh' hmut' hsr_fin
     (fun A hA ℓ hℓ => hloans' A (List.mem_append_right _ hA) ℓ hℓ) hF_none hio' hwu' hru' hfr_push $$ Hlist' HAs
   imodintro; iexists env', slotRes', ectx', sw
-  isplitr; · ipureintro; exact ⟨hv', hus', hinj', hsl', hsp', hse', hsw_io', hect'⟩
+  isplitr; · ipureintro; exact ⟨hv', hus', hinj', hsl', hsp', hse', hsw_io', hect'.1, hect'.2.1, hect'.2.2⟩
   isplitl [Hpool']; · iexact Hpool'
   isplitl [Hdag']; · irevert Hdag'; unfold InterpAbsDag; iintro Hdag'; iexact Hdag'
   · iexact Hψ
@@ -1713,7 +1784,7 @@ theorem InterpAbsDag_of_toAbsBackSync {krate : Crate} {fd : FunDecl}
     (TermPost : TerminationInfo → IProp GF) (Ψ : SymExecEnv ctx → IProp GF) :
     ⊢@{IProp GF}
       (InterpAbsDag env ctx bridge MSpecs L Γ Γ_symB S γt slotRes U ectx edges F_abs Ω_mid env_exec -∗
-       NaPool γt (↑unsyncN) -∗ ToAbsBackSyncHeld opaqueAdts env ctx bridge L γt slotRes U sglob Ω_sync env_exec.vals v -∗
+       NaPool γt (↑unsyncN) -∗ ToAbsBackSyncHeld opaqueAdts env ctx bridge L γt slotRes U sglob Ω_sync env_exec.vals As v -∗
        _root_.Aeneas.ITree.wpWith (MSpecs γt) ⊤ TermPost (xf env_exec) Ψ -∗
        |={⊤}=> ∃ (env' : SymExecEnv ctx) (slotRes' : SlotResMap ctx GF) (ectx' : EdgeResCtx ctx GF) (sw : LLBC.Loan → LLBC.Loan),
          ⌜env'.vals = env_exec.vals ∧ (∀ o ∈ env_exec.usedOrigins, o ∈ env'.usedOrigins) ∧
@@ -1723,7 +1794,8 @@ theorem InterpAbsDag_of_toAbsBackSync {krate : Crate} {fd : FunDecl}
            (∀ id, ectx'.innerIn id = (ectx.innerIn id).map (fun (o, r, τ) => (sw o, r, τ)) ∧
              ectx'.innerOut id = (ectx.innerOut id).map (fun (o, r, τ) => (sw o, r, τ)) ∧
              ectx'.outerPipeIn id = (ectx.outerPipeIn id).map (fun (o, r, τ) => (sw o, r, τ)) ∧
-             ectx'.outerPipeOut id = (ectx.outerPipeOut id).map (fun (o, r, τ) => (sw o, r, τ)))⌝ ∗
+             ectx'.outerPipeOut id = (ectx.outerPipeOut id).map (fun (o, r, τ) => (sw o, r, τ))) ∧
+           ectx'.edgeRes = ectx.edgeRes ∧ (ectx.spWireInv ⊢@{IProp GF} ectx'.spWireInv)⌝ ∗
          NaPool γt (↑unsyncN) ∗ InterpAbsDag env ctx bridge MSpecs L Γ Γ_symB S γt slotRes' U ectx' edges F_abs (Ω_mid.pushAbsList As) env' ∗ Ψ env') := by
   iintro Hdag Hpool Hheld Hwp
   icases dsr_interpAbsDag_peek_pure $$ Hdag with ⟨%⟨hwf_c, hwf_e, hEnv, hcoh_m, hmut_m, hsr_m, hfr, hio, hwu, hru⟩, Hdag⟩
@@ -1751,7 +1823,7 @@ theorem InterpAbsDag_of_toAbsBackSync {krate : Crate} {fd : FunDecl}
     (dsr_toAbsBackSyncWF_parents_1 hwf_sync) hno_child hcoh' hmut' hsr_fin
     (fun A hA ℓ hℓ => hloans' A (List.mem_append_right _ hA) ℓ hℓ) hF_none hio' hwu' hru' hfr_push $$ Hlist' HAs
   imodintro; iexists env', slotRes', ectx', sw
-  isplitr; · ipureintro; exact ⟨hv', hus', hinj', hsl', hsp', hse', hsw_io', hect'⟩
+  isplitr; · ipureintro; exact ⟨hv', hus', hinj', hsl', hsp', hse', hsw_io', hect'.1, hect'.2.1, hect'.2.2⟩
   isplitl [Hpool']; · iexact Hpool'
   isplitl [Hdag']; · irevert Hdag'; unfold InterpAbsDag; iintro Hdag'; iexact Hdag'
   · iexact Hψ
@@ -2036,7 +2108,7 @@ private example (F_abs : AbsId → List AbsEntryFrac) (opaqueAdts : List TypeDec
     ⊢@{IProp GF}
       (InterpAbsDag env ctx bridge MSpecs L Γ Γ_symB S γt slotRes U ectx edges F_abs Ω_mid env_exec -∗
        NaPool γt (↑unsyncN) -∗
-       ToAbsBackSyncHeld opaqueAdts env ctx bridge L γt slotRes U sglob Ω_sync env_exec.vals v -∗
+       ToAbsBackSyncHeld opaqueAdts env ctx bridge L γt slotRes U sglob Ω_sync env_exec.vals As v -∗
        _root_.Aeneas.ITree.wpWith (MSpecs γt) ⊤ TermPost (xf env_exec) Ψ -∗
        |={⊤}=> ∃ (env' : SymExecEnv ctx) (slotRes' : SlotResMap ctx GF) (ectx' : EdgeResCtx ctx GF) (sw : LLBC.Loan → LLBC.Loan),
          ⌜env'.vals = env_exec.vals ∧ (∀ o ∈ env_exec.usedOrigins, o ∈ env'.usedOrigins) ∧
@@ -2046,7 +2118,8 @@ private example (F_abs : AbsId → List AbsEntryFrac) (opaqueAdts : List TypeDec
            (∀ id, ectx'.innerIn id = (ectx.innerIn id).map (fun (o, r, τ) => (sw o, r, τ)) ∧
              ectx'.innerOut id = (ectx.innerOut id).map (fun (o, r, τ) => (sw o, r, τ)) ∧
              ectx'.outerPipeIn id = (ectx.outerPipeIn id).map (fun (o, r, τ) => (sw o, r, τ)) ∧
-             ectx'.outerPipeOut id = (ectx.outerPipeOut id).map (fun (o, r, τ) => (sw o, r, τ)))⌝ ∗
+             ectx'.outerPipeOut id = (ectx.outerPipeOut id).map (fun (o, r, τ) => (sw o, r, τ))) ∧
+           ectx'.edgeRes = ectx.edgeRes ∧ (ectx.spWireInv ⊢@{IProp GF} ectx'.spWireInv)⌝ ∗
          NaPool γt (↑unsyncN) ∗
          InterpAbsDag env ctx bridge MSpecs L Γ Γ_symB S γt slotRes' U ectx' edges F_abs (Ω_mid.pushAbsList As) env' ∗
          Ψ env') :=
@@ -2055,4 +2128,3 @@ private example (F_abs : AbsId → List AbsEntryFrac) (opaqueAdts : List TypeDec
 end SilentCanaries
 
 end Aeneas.IrisWP
-

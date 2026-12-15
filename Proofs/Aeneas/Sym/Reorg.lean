@@ -34,7 +34,14 @@ set_option relaxedAutoImplicit false
 
 namespace Aeneas.Sym
 
-open MiniRust.LLBC
+open MiniRust.LLBC (
+  TypeDeclId FunDeclId GlobalDeclId TraitDeclId TraitImplId VariantId FieldId
+  LocalId BbId TypeVarId ConstVarId TraitClauseId AssocTypeId AssocConstId MethodId
+  IntTy UIntTy IntegerTy IntegerValue ScalarTy TargetInfo RefKind BuiltinTy DbVar
+  OverflowMode BinOp BorrowKind BuiltinFunId NullOp DropKind ItemMeta MarkerTraits
+  GlobalReloc RawDiscriminator RawReprOptions RuntimeChecks
+)
+open MiniRust.LLBC.Reg
 
 /-! ## Section 1: `SymTy` / `SymVal` Reorganization Helpers & `SymState` Containment -/
 
@@ -264,14 +271,14 @@ private def substLLBCConsts (cs : List Int) (ty : Ty) : Ty :=
   if cs.isEmpty then ty
   else substLLBCTy { types := [], constGenerics := cs.map intToConstExpr, traitRefs := [], regions := [] } ty
 
-private def isReorgPackedTypeDecl (td : TypeDecl) : Bool :=
+def isReorgPackedTypeDecl (td : TypeDecl) : Bool :=
   td.layouts.any (fun (_, lay) =>
     match lay.repr.alignModif with | some (.Pack _) => true | _ => false) ||
   td.monoLayouts.any (fun (_, ls) =>
     ls.any (fun (_, lay) =>
       match lay.repr.alignModif with | some (.Pack _) => true | _ => false))
 
-private def isReorgOpaqueOrPackedAdt (td : TypeDecl) : Bool :=
+def isReorgOpaqueOrPackedAdt (td : TypeDecl) : Bool :=
   td.itemMeta.langItem == some "OwnedBox" ||
   td.itemMeta.langItem == some "owned_box" ||
   td.itemMeta.langItem == some "UnsafeCell" ||
@@ -303,12 +310,19 @@ def structAdtFields? (krate : Crate) (opaqueAdts : List TypeDeclId := [])
   | .Struct fields =>
     let rawTys ← mapMOptionLocal
       (fun f => SymTy.ofLLBCTy? krate aliasFuel (substLLBCConsts consts f.ty)) fields
-    return (none, rawTys.map (SymTy.substGenerics regions types traitRefs))
+    let fieldTys := rawTys.map (SymTy.substGenerics regions types traitRefs)
+    if fieldTys.any (fun ft => match ft.stripPatterns with | .slice _ => true | _ => false) then
+      none
+    else
+      return (none, fieldTys)
   | .Enum [vd] =>
     let rawTys ← mapMOptionLocal
       (fun f => SymTy.ofLLBCTy? krate aliasFuel (substLLBCConsts consts f.ty)) vd.fields
-    return (some (0, vd.discriminant.value),
-      rawTys.map (SymTy.substGenerics regions types traitRefs))
+    let fieldTys := rawTys.map (SymTy.substGenerics regions types traitRefs)
+    if fieldTys.any (fun ft => match ft.stripPatterns with | .slice _ => true | _ => false) then
+      none
+    else
+      return (some (0, vd.discriminant.value), fieldTys)
   | _ => none
 
 def eqErasedRegionsB (t₁ t₂ : SymTy) : Bool :=
@@ -730,6 +744,26 @@ theorem isNonTopAbsHole_iff {t : SymLoanTarget} :
   cases t with
   | symHole _ => simp [isNonTopAbsHole]
   | absHole aid idx C => cases C <;> simp [isNonTopAbsHole]
+
+def notAbsBorrowMutTarget : SymLoanTarget → Bool
+  | .absHole _ _ (.borrowMut _ _) => false
+  | _ => true
+
+theorem notAbsBorrowMutTarget_iff {t : SymLoanTarget} :
+    t.notAbsBorrowMutTarget = true ↔ ∀ aid idx ℓ C_in, t ≠ .absHole aid idx (.borrowMut ℓ C_in) := by
+  cases t with
+  | symHole _ => simp [notAbsBorrowMutTarget]
+  | absHole aid idx C => cases C <;> simp [notAbsBorrowMutTarget]
+
+end SymLoanTarget
+
+def SymValCtx.hasNoSlice : SymValCtx → Bool
+  | .hole => true
+  | .box c | .borrowMut _ c | .loanShr _ c => c.hasNoSlice
+  | .tuple _ c _ | .variant _ _ _ _ c _ | .array _ _ c _ => c.hasNoSlice
+  | .slice _ _ _ _ => false
+
+namespace SymLoanTarget
 
 def read? (Ω : SymState) : SymLoanTarget → Option SymVal
   | .symHole h => h.read? Ω
@@ -1281,7 +1315,8 @@ inductive ReorgOne (krate : Crate) (opaqueAdts : List TypeDeclId := []) :
       {σs : List SymId}
       (hlook : t.read? Ω = some (.sym σ (.adt id rs ts cs trs)))
       (huniq : ∀ aid, t.absId? = some aid → Ω.UniqueAbsAt aid)
-      (hnonHole : ∀ aid idx C, t = .absHole aid idx C → C ≠ .hole)
+      (hnonHole : (∀ aid idx C, t = .absHole aid idx C → C ≠ .hole) ∧
+        (∀ aid idx ℓ C_in, t ≠ .absHole aid idx (.borrowMut ℓ C_in)))
       (hadt : structAdtFields? krate opaqueAdts id rs ts cs trs = some (var?, fieldTys))
       (hnoBor : ∀ ty ∈ fieldTys, ty.hasBorrows = false)
       (hlen : σs.length = fieldTys.length)
@@ -1297,7 +1332,8 @@ inductive ReorgOne (krate : Crate) (opaqueAdts : List TypeDeclId := []) :
       {σs : List SymId}
       (hlook : t.read? Ω = some (.symB σ (.adt id rs ts cs trs)))
       (huniq : ∀ aid, t.absId? = some aid → Ω.UniqueAbsAt aid)
-      (hnonHole : ∀ aid idx C, t = .absHole aid idx C → C ≠ .hole)
+      (hnonHole : (∀ aid idx C, t = .absHole aid idx C → C ≠ .hole) ∧
+        (∀ aid idx ℓ C_in, t ≠ .absHole aid idx (.borrowMut ℓ C_in)))
       (hadt : structAdtFields? krate opaqueAdts id rs ts cs trs = some (var?, fieldTys))
       (hlen : σs.length = fieldTys.length)
       (hnodup : σs.Nodup)
@@ -1626,7 +1662,7 @@ def reorgExpandSymBTuple? (Ω : SymState) (t : SymLoanTarget) : Option SymState 
 /-- Computable `expandSymStruct` validator and applier. -/
 def reorgExpandSymStruct? (krate : Crate) (opaqueAdts : List TypeDeclId := [])
     (Ω : SymState) (t : SymLoanTarget) : Option SymState :=
-  if uniqAbsTargetBool Ω t && t.isNonTopAbsHole then
+  if uniqAbsTargetBool Ω t && (t.isNonTopAbsHole && t.notAbsBorrowMutTarget) then
     match t.read? Ω with
     | some (.sym _ (.adt id rs ts cs trs)) =>
       match structAdtFields? krate opaqueAdts id rs ts cs trs with
@@ -1644,7 +1680,7 @@ def reorgExpandSymStruct? (krate : Crate) (opaqueAdts : List TypeDeclId := [])
 /-- Computable `expandSymBStruct` validator and applier. -/
 def reorgExpandSymBStruct? (krate : Crate) (opaqueAdts : List TypeDeclId := [])
     (Ω : SymState) (t : SymLoanTarget) : Option SymState :=
-  if uniqAbsTargetBool Ω t && t.isNonTopAbsHole then
+  if uniqAbsTargetBool Ω t && (t.isNonTopAbsHole && t.notAbsBorrowMutTarget) then
     match t.read? Ω with
     | some (.symB σ (.adt id rs ts cs trs)) =>
       match structAdtFields? krate opaqueAdts id rs ts cs trs with
@@ -2206,7 +2242,8 @@ theorem applyReorgStep?_sound {krate : Crate} {opaqueAdts : List TypeDeclId}
     rename_i htg
     simp only [Bool.and_eq_true] at htg
     have huniq := uniqAbsTarget_of_bool htg.1
-    have hnh := SymLoanTarget.isNonTopAbsHole_iff.mp htg.2
+    have hnh := And.intro (SymLoanTarget.isNonTopAbsHole_iff.mp htg.2.1)
+      (SymLoanTarget.notAbsBorrowMutTarget_iff.mp htg.2.2)
     split at h <;> try contradiction
     rename_i σ id rs ts cs trs hlook
     split at h <;> try contradiction
@@ -2227,7 +2264,8 @@ theorem applyReorgStep?_sound {krate : Crate} {opaqueAdts : List TypeDeclId}
     rename_i htg
     simp only [Bool.and_eq_true] at htg
     have huniq := uniqAbsTarget_of_bool htg.1
-    have hnh := SymLoanTarget.isNonTopAbsHole_iff.mp htg.2
+    have hnh := And.intro (SymLoanTarget.isNonTopAbsHole_iff.mp htg.2.1)
+      (SymLoanTarget.notAbsBorrowMutTarget_iff.mp htg.2.2)
     split at h <;> try contradiction
     rename_i σ id rs ts cs trs hlook
     split at h <;> try contradiction

@@ -1443,8 +1443,7 @@ theorem std_live_fn_spec_nonNullNewUnchecked {T : Type} [Target T] (hwide : Targ
       unfold Size.mulM Size.fromBytes
       have hnn' : ¬ ((Target.ptrSize T).bytes * 2 < 0) := Int.not_lt.mpr (Int.mul_nonneg (Int.natCast_nonneg _) (by omega))
       simp only [hnn', ↓reduceIte, Option.unwrapM, Pure.pure]; congr 1
-    have hlay_el : (Ty.Ptr (.Raw .ElementCount)).layout T = .ret (.Sized ((Target.ptrSize T).mulNat 2) (Target.ptrAlign T)) := by
-      unfold Ty.layout; rw [ite_eq_right (by intro h; cases h)]; change Specr.ITree.bind ((Target.ptrSize T).mulM 2) _ = _; rw [hmul2]; rfl
+    have hlay_el : (Ty.Ptr (.Raw .ElementCount)).layout T = .ret (.Sized ((Target.ptrSize T).mulNat 2) (Target.ptrAlign T)) := rfl
     have hdec_nn : OptionT.run (Ty.decode T nnTy bs) = .ret (some v_sl) := by
       unfold OptionT.run at hdec'
       unfold nnTy OptionT.run Ty.decode

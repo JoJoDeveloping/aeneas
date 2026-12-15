@@ -1,5 +1,5 @@
 /-
-  Wave-3B Pre-Pack & ADT Projection-Split DAG Combinators (`Aeneas.IrisWP.OwnStateDagPrePack`).
+  Wave-3B Pre-Pack & ADT Projection-Split DAG Combinators (`Aeneas.IrisWP.OwnStateDagPrePack`, Phase-2 `[P1-1]`).
 
   Companion module layered cleanly on `OwnStateDagEndCore` (`0` edits to existing Seam-2
   modules), exposing zero-unfold `InterpAbsDag` lifting theorems for:
@@ -9,7 +9,8 @@
   3. `InterpAbsDag_prePackTupleBacks` & `InterpAbsDag_prePackTupleBacks_single`
      (`ReorgOneWithEnv.expandSymBTuple` for `M49`).
   4. `InterpAbsDag_prePackAdtBacks` (`ReorgOneWithEnv.expandSymBStruct` for `M49` &
-     `SymEval.switchEnumSym` / `ExpandSymEnum.expandSymB` for `M60`, `vid? = none | some vid`).
+     `SymEval.switchEnumSym` / `ExpandSymEnum.expandSymB` for `M60`, `vid? = none | some vid`),
+     with `[P1-1]` dropping the unused `(SymTy.tuple fieldTys).containsRegion ρ = true` conjunct.
   5. `InterpAbsDag_splitProjAdt_{projLoans,projBorrows}` & `InterpAbsDag_splitProjAdtBackWrap`
      (`StateRelStepWithEnv.splitProjAdt` for `M55`).
 -/
@@ -24,7 +25,13 @@ namespace Aeneas.IrisWP
 
 open _root_.Iris _root_.Iris.Std _root_.Iris.Algebra _root_.Iris.BI _root_.Iris.ProofMode
 open _root_.IrisITree
-open _root_.Specr _root_.MiniRust _root_.MiniRust.Poly _root_.MiniRust.Iris _root_.MiniRust.LLBC
+open _root_.Specr _root_.MiniRust _root_.MiniRust.Poly _root_.MiniRust.Iris
+open _root_.MiniRust.LLBC (TypeDeclId FunDeclId GlobalDeclId TraitDeclId TraitImplId VariantId
+  FieldId LocalId BbId TypeVarId ConstVarId TraitClauseId AssocTypeId AssocConstId MethodId IntTy
+  UIntTy IntegerTy IntegerValue ScalarTy TargetInfo RefKind BuiltinTy DbVar OverflowMode BinOp
+  BorrowKind BuiltinFunId NullOp DropKind ItemMeta MarkerTraits GlobalReloc RawDiscriminator
+  RawReprOptions RuntimeChecks TypePattern FnPtr)
+open _root_.MiniRust.LLBC.Reg (Crate FunDecl)
 open _root_.LLBC _root_.LLBC.Poly _root_.LLBC.IrisExt _root_.LLBC.Showcases
 open _root_.Aeneas.HiRel _root_.Aeneas.Stdlib _root_.Aeneas.Sym _root_.Aeneas.ITree
 
@@ -515,7 +522,7 @@ theorem LoanMutSlotPayload_mutLoan_compat {env : HiTypeEnv T GF Eff pc} {ctx : P
     (hEnv : HiEnvEraseCoherent env ctx bridge) (hRes : SlotResEraseCoherent ctx slotRes L U activeLoan) {ℓ : LLBC.Loan} {τ₂ ty : SymTy} {a₁ : ctx.carrier τ₂}
     (hcompat : (τ₂.eqUpToRegions ty = true ∧ τ₂.eraseSlotTy = ty.eraseSlotTy) ∨
       (∃ e₁ e₂ len, τ₂ = .slice e₁ ∧ ty = .array e₂ len ∧ e₁.eqUpToRegions e₂ = true ∧ e₁.eraseSlotTy = e₂.eraseSlotTy ∧
-        U (L ℓ) = some len ∧ (∀ H_elem, env.resolve? e₂ = some H_elem → (_root_.MiniRust.Ty.Array H_elem.semInterp.resolvedTy.ty (Int.ofNat len)).Wf T pc.env.prog)))
+        e₂.hasBorrows = false ∧ U (L ℓ) = some len ∧ (∀ H_elem, env.resolve? e₂ = some H_elem → (_root_.MiniRust.Ty.Array H_elem.semInterp.resolvedTy.ty (Int.ofNat len)).Wf T pc.env.prog)))
     (hact : activeLoan ℓ := by trivial) (hrel₁ : SlotCarrierBridgeRel env ctx bridge τ₂ a₁) :
     LoanMutSlotPayload env ctx bridge L γt slotRes U (.loan ℓ) τ₂ a₁ ⊢@{IProp GF}
       ∃ a₂ : ctx.carrier ty, ⌜((SlotValMap.empty ctx).insert (.loan ℓ) τ₂ a₁).getTyped? (.loan ℓ) ty = some a₂ ∧ SlotCarrierBridgeRel env ctx bridge ty a₂⌝ ∗
@@ -1664,7 +1671,7 @@ private theorem dagPre_packAdtStep_hit (ctx : PolyTyCtx Eff krate fd) (σ : SymI
           dagPre_packAdtOne_pres_ne ctx σ id rs ts cs trs vid? fieldTys origVals fields r₀ m (.proj p.1.1 r) fun heq => hnot_mem p.1 (List.of_mem_zip hp).1 (by cases heq; rfl)
       exact ih _ hnd.2 htl (hcongr.trans hcol)
 
-/-- Transport `InterpAbsDag` across `prePackAdtBacks`. -/
+/-- Transport `InterpAbsDag` across `prePackAdtBacks` (`[P1-1]` without unused `(SymTy.tuple fieldTys).containsRegion ρ`). -/
 theorem InterpAbsDag_prePackAdtBacks {env : HiTypeEnv T GF Eff pc} {ctx : PolyTyCtx Eff krate fd} {bridge : HiCarrierBridge env ctx}
     {MSpecs : LLBCThreadId → MagicSpecs GF Eff} {L : LLBC.Loan → LLBC.Loan} {Γ : SymValTypedEnv T GF Eff pc} {Γ_symB : SymBValEnv}
     {S : ShrLoanPin T GF Eff pc} {γt : LLBCThreadId} {slotRes slotRes' : SlotResMap ctx GF} {U : LLBC.Loan → Option Nat}
@@ -1679,7 +1686,7 @@ theorem InterpAbsDag_prePackAdtBacks {env : HiTypeEnv T GF Eff pc} {ctx : PolyTy
     (hfresh : ∀ p ∈ fields, Ω₁.SymFresh p.1)
     (halign : ∀ A ∈ Ω₁.abs, ∀ e ∈ A.entries, e.symId? = some σ → e.isActiveLoan = true →
       (∃ ty₀, e.ty? = some ty₀ ∧ ty₀.eqUpToErasedRegions (.adt id rs ts cs trs) = true ∧ e.kind = .projLoans) ∧
-      ∀ ρ ∈ e.regions, (SymTy.tuple fieldTys).containsRegion ρ = true ∧ (match e.ty? with | some ty₀ => ty₀.giveBackSlotTy? [ρ] = (SymTy.adt id rs ts cs trs).giveBackSlotTy? [ρ] | none => True))
+      ∀ ρ ∈ e.regions, (match e.ty? with | some ty₀ => ty₀.giveBackSlotTy? [ρ] = (SymTy.adt id rs ts cs trs).giveBackSlotTy? [ρ] | none => True))
     (hR_nd : ∀ A ∈ Ω₁.abs, ∀ ty R, .projLoans σ ty R ∈ A.entries → R.Nodup)
     (hproj_disj : ∀ A ∈ Ω₁.abs, A.entries.Pairwise fun e₁ e₂ => e₁.isActiveLoan = true → e₂.isActiveLoan = true → e₁.symId? = some σ → e₂.symId? = some σ → e₁.regions.Disjoint e₂.regions)
     (hcoh' : ProjSlotTyCoherent { Ω₁ with abs := Ω₁.abs.map fun A => { A with entries := rewriteEntries A.entries } })
@@ -1768,7 +1775,7 @@ theorem InterpAbsDag_prePackAdtBacks {env : HiTypeEnv T GF Eff pc} {ctx : PolyTy
           exact dagEnd_wireSlotBag_perm env ctx bridge L γt slotRes' (U := U) (dagPre_flatMap_filterMap_swap (fun x r => (x.2.giveBackSlotTy? [r]).map fun sTy => (BackSlotKey.proj x.1 r, sTy)) fields R) m_in
         ihave Hbag := hbag0 $$ Hhd; have hEntry_eq : entryRegs (.projLoans σ ty₀ R) = R := by simp [entryRegs, hty_eq]
         irevert HP_hd; rw [hEntry_eq]; iintro HP_hd
-        have hrec : ∀ (Rs : List RegionVar), (∀ ρ ∈ Rs, (SymTy.tuple fieldTys).containsRegion ρ = true ∧ ty₀.giveBackSlotTy? [ρ] = (SymTy.adt id rs ts cs trs).giveBackSlotTy? [ρ]) →
+        have hrec : ∀ (Rs : List RegionVar), (∀ ρ ∈ Rs, ty₀.giveBackSlotTy? [ρ] = (SymTy.adt id rs ts cs trs).giveBackSlotTy? [ρ]) →
             (∀ r ∈ Rs, r ∈ A.entries.flatMap entryRegs) → ([∗list] r ∈ Rs, P_of A.id r) -∗
             WireSlotBag env ctx bridge L γt slotRes' U (Rs.flatMap fun r => dagPre_adtActiveKeys r fields) m_in -∗
             |={⊤}=> InterpAbsInEntry env ctx bridge L γt slotRes U (stepM A m_in) (.projLoans σ ty₀ Rs) := by
@@ -1781,12 +1788,12 @@ theorem InterpAbsDag_prePackAdtBacks {env : HiTypeEnv T GF Eff pc} {ctx : PolyTy
             imod (ihr (fun r' hr' => hRs1 r' (.tail _ hr')) (fun r' hr' => hRs2 r' (.tail _ hr'))) $$ HPrs' Hrs_bag with Htl
             cases hgb : (SymTy.adt id rs ts cs trs).giveBackSlotTy? [r] with
             | none =>
-              imodintro; iapply (dagPre_interpIn_projLoans_cons (stepM A m_in) σ ty₀ r rs_tl).2; rw [(hRs1 r (.head _)).2, hgb]
+              imodintro; iapply (dagPre_interpIn_projLoans_cons (stepM A m_in) σ ty₀ r rs_tl).2; rw [hRs1 r (.head _), hgb]
               isplitl [Hr_bag HPr]; · { itrivial }; · iexact Htl
             | some slotAdtTy =>
               imod (hpack_res A hA r (hRs2 r (.head _)) m_in slotAdtTy hgb) $$ Hr_bag HPr with ⟨%updVals, %tup', %a_new, %⟨hcol, hrp, hpk, hrel_adt⟩, Hslot_adt⟩
               have hgt := dagPre_packAdtStep_hit ctx σ id rs ts cs trs vid? fieldTys origVals fields hnot_mem (A.entries.flatMap entryRegs) m_in hregs_nd (hRs2 r (.head _)) hgb hcol hrp hpk
-              imodintro; iapply (dagPre_interpIn_projLoans_cons (stepM A m_in) σ ty₀ r rs_tl).2; rw [(hRs1 r (.head _)).2, hgb]
+              imodintro; iapply (dagPre_interpIn_projLoans_cons (stepM A m_in) σ ty₀ r rs_tl).2; rw [hRs1 r (.head _), hgb]
               isplitl [Hslot_adt]; · { unfold SlotResEntry; iexists _; isplitr; · { ipureintro; exact ⟨hgt, hrel_adt⟩ }; unfold LoanMutSlotPayload; iexact Hslot_adt }; · iexact Htl
         ihave Hres := hrec R hhal.2 hR_sub $$ HP_hd Hbag; iexact Hres
       | _ => simp [isRep] at hr)
@@ -1857,6 +1864,7 @@ theorem dagPre_expandEnumAbsEntries_rewr_eq (σ : SymId) (adtTy : SymTy) (fields
       simp only [expandEnumAbsEntries, List.flatMap_cons, ih']; rfl
 
 end PrePackAdtSection
+
 
 /-! ## Section 6: `splitProjAdt` Combinators (`StateRelStepWithEnv.splitProjAdt` for `M55`) -/
 
@@ -1935,12 +1943,17 @@ private theorem dagPre_find?_of_countP_pos {α : Type} (p : α → Bool) : ∀ x
   | [], h => by simp at h | x :: xs, h => by simp only [List.countP_cons, List.find?_cons] at h ⊢; cases hx : p x with | true => exact ⟨x, rfl⟩ | false => rw [hx] at h; exact dagPre_find?_of_countP_pos p xs h
 
 private def dagPre_splitAdtLoanOne {ctx : PolyTyCtx Eff krate fd} (σ : SymId) (id : TypeDeclId) (rsArgs : List RegionVar) (tsArgs : List SymTy)
-    (csArgs : List Int) (trsArgs : List SymTraitRef) (fieldTys : List SymTy) (origVals : List (Σ τ : SymTy, ctx.carrier τ))
+    (csArgs : List Int) (trsArgs : List SymTraitRef) (fieldTys : List SymTy)
+    (a_orig : ctx.carrier (.adt id rsArgs tsArgs csArgs trsArgs)) (origVals : List (Σ τ : SymTy, ctx.carrier τ))
     (accM : SlotValMap ctx) (r : RegionVar) : SlotValMap ctx :=
   let adtTy : SymTy := .adt id rsArgs tsArgs csArgs trsArgs
   match fieldTys.find? (fun ty => ty.hasBorrows && ty.containsRegion r), adtTy.giveBackSlotTy? [r] with
   | some ty_f, some adtSlotTy => match ty_f.giveBackSlotTy? [r] with
-    | none => accM | some fSlotTy => match accM.getTyped? (.proj σ r) fSlotTy with
+    | none =>
+      if he : adtTy.eraseSlotTy = adtSlotTy.eraseSlotTy then
+        accM.insert (.proj σ r) adtSlotTy (cast (ctx.carrier_eq_of_eraseSlotTy_eq he) a_orig)
+      else accM
+    | some fSlotTy => match accM.getTyped? (.proj σ r) fSlotTy with
       | none => accM | some a_field => match splitProjAdtMergeFields? ctx r a_field (fieldTys.zip origVals) with
         | none => accM | some updVals => match rightProdOfTypedList? ctx fieldTys updVals with
           | none => accM | some tup' => match ctx.adtCodec.packStruct? id rsArgs tsArgs csArgs trsArgs fieldTys tup' with
@@ -1949,13 +1962,16 @@ private def dagPre_splitAdtLoanOne {ctx : PolyTyCtx Eff krate fd} (σ : SymId) (
 
 omit [Target T] [InvGS_gen hlc GF] [BasicMemGS T GF] [LLBCBaseGS GF] in
 private theorem dagPre_splitAdtLoanOne_pres_ne (ctx : PolyTyCtx Eff krate fd) (σ : SymId) (id : TypeDeclId) (rsArgs : List RegionVar)
-    (tsArgs : List SymTy) (csArgs : List Int) (trsArgs : List SymTraitRef) (fieldTys : List SymTy) (origVals : List (Σ τ : SymTy, ctx.carrier τ))
+    (tsArgs : List SymTy) (csArgs : List Int) (trsArgs : List SymTraitRef) (fieldTys : List SymTy)
+    (a_orig : ctx.carrier (.adt id rsArgs tsArgs csArgs trsArgs)) (origVals : List (Σ τ : SymTy, ctx.carrier τ))
     (r : RegionVar) (accM : SlotValMap ctx) (k : BackSlotKey) (hk : k ≠ .proj σ r) :
-    dagPre_splitAdtLoanOne σ id rsArgs tsArgs csArgs trsArgs fieldTys origVals accM r k = accM k := by
+    dagPre_splitAdtLoanOne σ id rsArgs tsArgs csArgs trsArgs fieldTys a_orig origVals accM r k = accM k := by
   dsimp [dagPre_splitAdtLoanOne]
   cases fieldTys.find? (fun ty => ty.hasBorrows && ty.containsRegion r) with | none => rfl | some ty_f =>
     cases (SymTy.adt id rsArgs tsArgs csArgs trsArgs).giveBackSlotTy? [r] with | none => rfl | some adtSlotTy =>
-      dsimp; cases ty_f.giveBackSlotTy? [r] with | none => rfl | some fSlotTy =>
+      dsimp; cases ty_f.giveBackSlotTy? [r] with
+      | none => dsimp; split <;> simp [SlotValMap.insert, beq_false_of_ne hk]
+      | some fSlotTy =>
         dsimp; cases accM.getTyped? (.proj σ r) fSlotTy with | none => rfl | some a_field =>
           dsimp; cases splitProjAdtMergeFields? ctx r a_field (fieldTys.zip origVals) with | none => rfl | some updVals =>
             dsimp; cases rightProdOfTypedList? ctx fieldTys updVals with | none => rfl | some tup' =>
@@ -1964,16 +1980,18 @@ private theorem dagPre_splitAdtLoanOne_pres_ne (ctx : PolyTyCtx Eff krate fd) (�
 
 omit [Target T] [InvGS_gen hlc GF] [BasicMemGS T GF] [LLBCBaseGS GF] in
 private theorem dagPre_splitProjLoanStep_pres_ne (ctx : PolyTyCtx Eff krate fd) (σ : SymId) (id : TypeDeclId) (rsArgs : List RegionVar)
-    (tsArgs : List SymTy) (csArgs : List Int) (trsArgs : List SymTraitRef) (fieldTys : List SymTy) (origVals : List (Σ τ : SymTy, ctx.carrier τ))
+    (tsArgs : List SymTy) (csArgs : List Int) (trsArgs : List SymTraitRef) (fieldTys : List SymTy)
+    (a_orig : ctx.carrier (.adt id rsArgs tsArgs csArgs trsArgs)) (origVals : List (Σ τ : SymTy, ctx.carrier τ))
     (k : BackSlotKey) : ∀ (rs : List RegionVar) (m : SlotValMap ctx), (∀ r ∈ rs, k ≠ .proj σ r) →
-      (rs.foldl (dagPre_splitAdtLoanOne σ id rsArgs tsArgs csArgs trsArgs fieldTys origVals) m) k = m k
+      (rs.foldl (dagPre_splitAdtLoanOne σ id rsArgs tsArgs csArgs trsArgs fieldTys a_orig origVals) m) k = m k
   | [], _, _ => rfl | r :: rs, m, hk => by
-    simp only [List.foldl_cons]; rw [dagPre_splitProjLoanStep_pres_ne ctx σ id rsArgs tsArgs csArgs trsArgs fieldTys origVals k rs _ fun r' hr' => hk r' (.tail _ hr'),
-      dagPre_splitAdtLoanOne_pres_ne ctx σ id rsArgs tsArgs csArgs trsArgs fieldTys origVals r m k (hk r (.head _))]
+    simp only [List.foldl_cons]; rw [dagPre_splitProjLoanStep_pres_ne ctx σ id rsArgs tsArgs csArgs trsArgs fieldTys a_orig origVals k rs _ fun r' hr' => hk r' (.tail _ hr'),
+      dagPre_splitAdtLoanOne_pres_ne ctx σ id rsArgs tsArgs csArgs trsArgs fieldTys a_orig origVals r m k (hk r (.head _))]
 
 omit [Target T] [InvGS_gen hlc GF] [BasicMemGS T GF] [LLBCBaseGS GF] in
 private theorem dagPre_splitProjLoanStep_hit (ctx : PolyTyCtx Eff krate fd) (σ : SymId) (id : TypeDeclId) (rsArgs : List RegionVar)
-    (tsArgs : List SymTy) (csArgs : List Int) (trsArgs : List SymTraitRef) (fieldTys : List SymTy) (origVals : List (Σ τ : SymTy, ctx.carrier τ))
+    (tsArgs : List SymTy) (csArgs : List Int) (trsArgs : List SymTraitRef) (fieldTys : List SymTy)
+    (a_orig : ctx.carrier (.adt id rsArgs tsArgs csArgs trsArgs)) (origVals : List (Σ τ : SymTy, ctx.carrier τ))
     {r : RegionVar} {ty_f fSlotTy adtSlotTy : SymTy} {a_field : ctx.carrier fSlotTy} {updVals : List (Σ τ : SymTy, ctx.carrier τ)}
     {tup' : rightProdType (fieldTys.map ctx.carrier)} {a_new : ctx.carrier (.adt id rsArgs tsArgs csArgs trsArgs)}
     (rs : List RegionVar) (m : SlotValMap ctx) (hnd : rs.Nodup) (hr : r ∈ rs)
@@ -1981,16 +1999,34 @@ private theorem dagPre_splitProjLoanStep_hit (ctx : PolyTyCtx Eff krate fd) (σ 
     (hga : (SymTy.adt id rsArgs tsArgs csArgs trsArgs).giveBackSlotTy? [r] = some adtSlotTy) (hget : m.getTyped? (.proj σ r) fSlotTy = some a_field)
     (hmg : splitProjAdtMergeFields? ctx r a_field (fieldTys.zip origVals) = some updVals) (hrp : rightProdOfTypedList? ctx fieldTys updVals = some tup')
     (hpk : ctx.adtCodec.packStruct? id rsArgs tsArgs csArgs trsArgs fieldTys tup' = some a_new) :
-    (rs.foldl (dagPre_splitAdtLoanOne σ id rsArgs tsArgs csArgs trsArgs fieldTys origVals) m).getTyped? (.proj σ r) adtSlotTy =
+    (rs.foldl (dagPre_splitAdtLoanOne σ id rsArgs tsArgs csArgs trsArgs fieldTys a_orig origVals) m).getTyped? (.proj σ r) adtSlotTy =
       some (cast (ctx.carrier_eq_of_eraseSlotTy_eq (dagPre_adt_giveBackSlotTy?_eraseSlotTy hga)) a_new) := by
   induction rs generalizing m with
   | nil => cases hr
   | cons r₀ rs ih =>
     rw [List.nodup_cons] at hnd; simp only [List.foldl_cons]; rcases List.mem_cons.mp hr with rfl | htl
-    · rw [SlotValMap.getTyped?_congr (dagPre_splitProjLoanStep_pres_ne ctx σ id rsArgs tsArgs csArgs trsArgs fieldTys origVals (.proj σ r) rs _ fun r' hr' heq => hnd.1 (by cases heq; exact hr'))]
+    · rw [SlotValMap.getTyped?_congr (dagPre_splitProjLoanStep_pres_ne ctx σ id rsArgs tsArgs csArgs trsArgs fieldTys a_orig origVals (.proj σ r) rs _ fun r' hr' heq => hnd.1 (by cases heq; exact hr'))]
       dsimp [dagPre_splitAdtLoanOne]; simp only [hfd, hga, hgf, hget, hmg, hrp, hpk]; rw [dite_eq_left_of_eq_true (eq_true (dagPre_adt_giveBackSlotTy?_eraseSlotTy hga)), SlotValMap.getTyped?_insert_self]
     · have hne : (.proj σ r : BackSlotKey) ≠ .proj σ r₀ := fun heq => hnd.1 (by cases heq; exact htl)
-      exact ih _ hnd.2 htl (by rw [SlotValMap.getTyped?_congr (dagPre_splitAdtLoanOne_pres_ne ctx σ id rsArgs tsArgs csArgs trsArgs fieldTys origVals r₀ m (.proj σ r) hne)]; exact hget)
+      exact ih _ hnd.2 htl (by rw [SlotValMap.getTyped?_congr (dagPre_splitAdtLoanOne_pres_ne ctx σ id rsArgs tsArgs csArgs trsArgs fieldTys a_orig origVals r₀ m (.proj σ r) hne)]; exact hget)
+
+omit [Target T] [InvGS_gen hlc GF] [BasicMemGS T GF] [LLBCBaseGS GF] in
+private theorem dagPre_splitProjLoanStep_hit_none (ctx : PolyTyCtx Eff krate fd) (σ : SymId) (id : TypeDeclId) (rsArgs : List RegionVar)
+    (tsArgs : List SymTy) (csArgs : List Int) (trsArgs : List SymTraitRef) (fieldTys : List SymTy)
+    (a_orig : ctx.carrier (.adt id rsArgs tsArgs csArgs trsArgs)) (origVals : List (Σ τ : SymTy, ctx.carrier τ))
+    {r : RegionVar} {ty_f adtSlotTy : SymTy}
+    (rs : List RegionVar) (m : SlotValMap ctx) (hnd : rs.Nodup) (hr : r ∈ rs)
+    (hfd : fieldTys.find? (fun ty => ty.hasBorrows && ty.containsRegion r) = some ty_f) (hgf : ty_f.giveBackSlotTy? [r] = none)
+    (hga : (SymTy.adt id rsArgs tsArgs csArgs trsArgs).giveBackSlotTy? [r] = some adtSlotTy) :
+    (rs.foldl (dagPre_splitAdtLoanOne σ id rsArgs tsArgs csArgs trsArgs fieldTys a_orig origVals) m).getTyped? (.proj σ r) adtSlotTy =
+      some (cast (ctx.carrier_eq_of_eraseSlotTy_eq (dagPre_adt_giveBackSlotTy?_eraseSlotTy hga)) a_orig) := by
+  induction rs generalizing m with
+  | nil => cases hr
+  | cons r₀ rs ih =>
+    rw [List.nodup_cons] at hnd; simp only [List.foldl_cons]; rcases List.mem_cons.mp hr with rfl | htl
+    · rw [SlotValMap.getTyped?_congr (dagPre_splitProjLoanStep_pres_ne ctx σ id rsArgs tsArgs csArgs trsArgs fieldTys a_orig origVals (.proj σ r) rs _ fun r' hr' heq => hnd.1 (by cases heq; exact hr'))]
+      dsimp [dagPre_splitAdtLoanOne]; simp only [hfd, hga, hgf]; rw [dite_eq_left_of_eq_true (eq_true (dagPre_adt_giveBackSlotTy?_eraseSlotTy hga)), SlotValMap.getTyped?_insert_self]
+    · exact ih _ hnd.2 htl
 
 /-- Transport `InterpAbsDag` across `splitProjAdt` on `.projLoans σ (.adt ...) rs` (`M55`). -/
 theorem InterpAbsDag_splitProjAdt_projLoans {env : HiTypeEnv T GF Eff pc} {ctx : PolyTyCtx Eff krate fd} {bridge : HiCarrierBridge env ctx}
@@ -2009,10 +2045,14 @@ theorem InterpAbsDag_splitProjAdt_projLoans {env : HiTypeEnv T GF Eff pc} {ctx :
     (hval_orig : env_exec.vals σ (.adt id rsArgs tsArgs csArgs trsArgs) = some a_orig)
     (hunpack : ctx.adtCodec.unpackStruct? id rsArgs tsArgs csArgs trsArgs fieldTys a_orig = some origTup)
     (hR_nd : rs.Nodup) (hne_in : ∀ r ∈ rs, ∀ p ∈ (pre ++ suf).flatMap absInKeysOfEntry, p.1 ≠ .proj σ r)
-    (hgb_loans : ∀ r ∈ rs, ∀ ty_f, fieldTys.find? (fun ty => ty.hasBorrows && ty.containsRegion r) = some ty_f →
-      ((SymTy.adt id rsArgs tsArgs csArgs trsArgs).giveBackSlotTy? [r]).isSome = true → (ty_f.giveBackSlotTy? [r]).isSome = true)
     (hcoh' : ProjSlotTyCoherent (Ω.updateAbsEntries aid (pre ++ repl ++ suf)))
     (hmut' : MutLoanSlotTyCoherent env L U (Ω.updateAbsEntries aid (pre ++ repl ++ suf)))
+    (hnone_res : ∀ r ∈ rs, ∀ ty_f adtSlotTy, fieldTys.find? (fun ty => ty.hasBorrows && ty.containsRegion r) = some ty_f →
+      ty_f.giveBackSlotTy? [r] = none → ∀ (hgb : (SymTy.adt id rsArgs tsArgs csArgs trsArgs).giveBackSlotTy? [r] = some adtSlotTy),
+        P_of r -∗
+        |={⊤}=>
+          ⌜SlotCarrierBridgeRel env ctx bridge adtSlotTy (cast (ctx.carrier_eq_of_eraseSlotTy_eq (dagPre_adt_giveBackSlotTy?_eraseSlotTy hgb)) a_orig)⌝ ∗
+            slotRes (.proj σ r) adtSlotTy (cast (ctx.carrier_eq_of_eraseSlotTy_eq (dagPre_adt_giveBackSlotTy?_eraseSlotTy hgb)) a_orig))
     (hpack_res : ∀ r ∈ rs, ∀ ty_f fSlotTy adtSlotTy, fieldTys.find? (fun ty => ty.hasBorrows && ty.containsRegion r) = some ty_f →
       ty_f.giveBackSlotTy? [r] = some fSlotTy → ∀ (hgb : (SymTy.adt id rsArgs tsArgs csArgs trsArgs).giveBackSlotTy? [r] = some adtSlotTy) (a_field : ctx.carrier fSlotTy),
         SlotCarrierBridgeRel env ctx bridge fSlotTy a_field → slotRes (.proj σ r) fSlotTy a_field -∗ P_of r -∗
@@ -2023,7 +2063,7 @@ theorem InterpAbsDag_splitProjAdt_projLoans {env : HiTypeEnv T GF Eff pc} {ctx :
              SlotCarrierBridgeRel env ctx bridge adtSlotTy (cast (ctx.carrier_eq_of_eraseSlotTy_eq (dagPre_adt_giveBackSlotTy?_eraseSlotTy hgb)) a_new)⌝ ∗
             slotRes (.proj σ r) adtSlotTy (cast (ctx.carrier_eq_of_eraseSlotTy_eq (dagPre_adt_giveBackSlotTy?_eraseSlotTy hgb)) a_new)) :
     let adtTy : SymTy := .adt id rsArgs tsArgs csArgs trsArgs
-    let f_loan : SlotValMap ctx → SlotValMap ctx := fun m_in => rs.foldl (dagPre_splitAdtLoanOne σ id rsArgs tsArgs csArgs trsArgs fieldTys (unpackRightProd ctx fieldTys origTup)) m_in
+    let f_loan : SlotValMap ctx → SlotValMap ctx := fun m_in => rs.foldl (dagPre_splitAdtLoanOne σ id rsArgs tsArgs csArgs trsArgs fieldTys a_orig (unpackRightProd ctx fieldTys origTup)) m_in
     let fs' := (F_abs aid).take idx ++ repl.map (fun _ => AbsEntryFrac.none) ++ (F_abs aid).drop (idx + 1)
     ([∗list] r ∈ rs, P_of r) -∗ InterpAbsDag env ctx bridge MSpecs L Γ Γ_symB S γt slotRes U ectx edges F_abs Ω env_exec -∗
     ⌜splitProjAdtBackWrap krate opaqueAdts ctx aid (.projLoans σ adtTy rs) env_exec = pure (env_exec.preMapBack aid f_loan)⌝ ∗
@@ -2053,7 +2093,7 @@ theorem InterpAbsDag_splitProjAdt_projLoans {env : HiTypeEnv T GF Eff pc} {ctx :
     have : A.entries.length = pre.length + 1 + suf.length := by rw [hes]; simp only [List.length_append, List.length_singleton]
     rw [hlenA, hlen] at this; omega
   have hback_aid : (env_exec.preMapBack aid f_loan).backs A'.id = fun m => env_exec.backs A.id (f_loan m) := by dsimp [SymExecEnv.preMapBack, SymExecEnv.insertBack, A']; rw [hAid]; simp
-  have hf_pres : ∀ k, (∀ r ∈ rs, k ≠ .proj σ r) → ∀ m, f_loan m k = m k := fun k hk m => dagPre_splitProjLoanStep_pres_ne ctx σ id rsArgs tsArgs csArgs trsArgs fieldTys _ k rs m hk
+  have hf_pres : ∀ k, (∀ r ∈ rs, k ≠ .proj σ r) → ∀ m, f_loan m k = m k := fun k hk m => dagPre_splitProjLoanStep_pres_ne ctx σ id rsArgs tsArgs csArgs trsArgs fieldTys a_orig _ k rs m hk
   have hstep : ([∗list] r ∈ rs, P_of r) -∗ OwnAbsDagEntry env ctx bridge MSpecs L Γ Γ_symB S γt slotRes U ectx env_exec edges A (F_abs aid) -∗
       OwnAbsDagEntry env ctx bridge MSpecs L Γ Γ_symB S γt slotRes U ectx (env_exec.preMapBack aid f_loan) edges A' fs' := by
     refine dagPre_preMap_fupd (A := A) (A' := A') (slotRes := slotRes) (slotRes' := slotRes) (ectx := ectx) (ectx' := ectx) (edges := edges) (edges' := edges)
@@ -2077,9 +2117,15 @@ theorem InterpAbsDag_splitProjAdt_projLoans {env : HiTypeEnv T GF Eff pc} {ctx :
           irevert Hbag_all; simp only [List.filterMap_cons, hfd]; cases hgf : ty_f.giveBackSlotTy? [r] with
           | none =>
             simp only [Option.map_none]; iintro Hbag_all
-            have hga_none : adtTy.giveBackSlotTy? [r] = none := by cases hga : adtTy.giveBackSlotTy? [r] with | none => rfl | some _ => have := hgb_loans r hr_mem ty_f hfd (by dsimp [adtTy] at hga; simp [hga]); rw [hgf] at this; cases this
-            imod (ih (fun r' hr' => hsub r' (.tail _ hr'))) $$ HPrs Hbag_all with Htl
-            imodintro; iapply (dagPre_interpIn_projLoans_cons (f_loan m_in) σ adtTy r rs_tl).2; rw [hga_none]; isplitl [HPr]; · { itrivial }; · iexact Htl
+            cases hga : adtTy.giveBackSlotTy? [r] with
+            | none =>
+              imod (ih (fun r' hr' => hsub r' (.tail _ hr'))) $$ HPrs Hbag_all with Htl
+              imodintro; iapply (dagPre_interpIn_projLoans_cons (f_loan m_in) σ adtTy r rs_tl).2; rw [hga]; isplitl [HPr]; · { itrivial }; · iexact Htl
+            | some adtSlotTy =>
+              imod (hnone_res r hr_mem ty_f adtSlotTy hfd hgf hga) $$ HPr with ⟨%hrel_adt, Hslot_adt⟩
+              have hgt := dagPre_splitProjLoanStep_hit_none ctx σ id rsArgs tsArgs csArgs trsArgs fieldTys a_orig (unpackRightProd ctx fieldTys origTup) rs m_in hR_nd hr_mem hfd hgf hga
+              imod (ih (fun r' hr' => hsub r' (.tail _ hr'))) $$ HPrs Hbag_all with Htl
+              imodintro; iapply (dagPre_interpIn_projLoans_cons (f_loan m_in) σ adtTy r rs_tl).2; rw [hga]; isplitl [Hslot_adt]; · { unfold SlotResEntry; iexists _; isplitr; · { ipureintro; exact ⟨hgt, hrel_adt⟩ }; unfold LoanMutSlotPayload; iexact Hslot_adt }; · iexact Htl
           | some fSlotTy =>
             simp only [Option.map_some]; iintro Hbag_all
             icases (WireSlotBag_cons env ctx bridge L γt slotRes (.proj σ r, fSlotTy) _ m_in).1 $$ Hbag_all with ⟨Hr_ent, Hbag_tl⟩
@@ -2088,7 +2134,7 @@ theorem InterpAbsDag_splitProjAdt_projLoans {env : HiTypeEnv T GF Eff pc} {ctx :
             | none => imod (ih (fun r' hr' => hsub r' (.tail _ hr'))) $$ HPrs Hbag_tl with Htl; imodintro; iapply (dagPre_interpIn_projLoans_cons (f_loan m_in) σ adtTy r rs_tl).2; rw [hga]; isplitl [Hpay_f HPr]; · { itrivial }; · iexact Htl
             | some adtSlotTy =>
               imod (hpack_res r hr_mem ty_f fSlotTy adtSlotTy hfd hgf hga a_field hrel_f) $$ Hpay_f HPr with ⟨%updVals, %tup', %a_new, %⟨hmg, hrp, hpk, hrel_adt⟩, Hslot_adt⟩
-              have hgt := dagPre_splitProjLoanStep_hit ctx σ id rsArgs tsArgs csArgs trsArgs fieldTys (unpackRightProd ctx fieldTys origTup) rs m_in hR_nd hr_mem hfd hgf hga hget hmg hrp hpk
+              have hgt := dagPre_splitProjLoanStep_hit ctx σ id rsArgs tsArgs csArgs trsArgs fieldTys a_orig (unpackRightProd ctx fieldTys origTup) rs m_in hR_nd hr_mem hfd hgf hga hget hmg hrp hpk
               imod (ih (fun r' hr' => hsub r' (.tail _ hr'))) $$ HPrs Hbag_tl with Htl
               imodintro; iapply (dagPre_interpIn_projLoans_cons (f_loan m_in) σ adtTy r rs_tl).2; rw [hga]; isplitl [Hslot_adt]; · { unfold SlotResEntry; iexists _; isplitr; · { ipureintro; exact ⟨hgt, hrel_adt⟩ }; unfold LoanMutSlotPayload; iexact Hslot_adt }; · iexact Htl
       imod (hmid_step rs (fun _ h => h)) $$ HP_rs Hrep_p with Hmid_out; imodintro
@@ -2379,7 +2425,12 @@ theorem InterpAbsDag_splitProjAdtBackWrap {env : HiTypeEnv T GF Eff pc} {ctx : P
       ∃ (fieldTys : List SymTy) (a_orig : ctx.carrier (.adt id rsArgs tsArgs csArgs trsArgs)) (origTup : rightProdType (fieldTys.map ctx.carrier)),
         _root_.Aeneas.Sym.structFieldSymTys? krate opaqueAdts 16 id rsArgs tsArgs csArgs trsArgs = some fieldTys ∧ env_exec.vals σ (.adt id rsArgs tsArgs csArgs trsArgs) = some a_orig ∧
         ctx.adtCodec.unpackStruct? id rsArgs tsArgs csArgs trsArgs fieldTys a_orig = some origTup ∧ (∀ r ∈ rs, ∀ p ∈ (pre ++ suf).flatMap absInKeysOfEntry, p.1 ≠ .proj σ r) ∧
-        (∀ r ∈ rs, ∀ ty_f, fieldTys.find? (fun ty => ty.hasBorrows && ty.containsRegion r) = some ty_f → ((SymTy.adt id rsArgs tsArgs csArgs trsArgs).giveBackSlotTy? [r]).isSome = true → (ty_f.giveBackSlotTy? [r]).isSome = true) ∧
+        (∀ r ∈ rs, ∀ ty_f adtSlotTy, fieldTys.find? (fun ty => ty.hasBorrows && ty.containsRegion r) = some ty_f → ty_f.giveBackSlotTy? [r] = none →
+          ∀ (hgb : (SymTy.adt id rsArgs tsArgs csArgs trsArgs).giveBackSlotTy? [r] = some adtSlotTy),
+            P_of r -∗
+            |={⊤}=>
+              ⌜SlotCarrierBridgeRel env ctx bridge adtSlotTy (cast (ctx.carrier_eq_of_eraseSlotTy_eq (dagPre_adt_giveBackSlotTy?_eraseSlotTy hgb)) a_orig)⌝ ∗
+                slotRes (.proj σ r) adtSlotTy (cast (ctx.carrier_eq_of_eraseSlotTy_eq (dagPre_adt_giveBackSlotTy?_eraseSlotTy hgb)) a_orig)) ∧
         (∀ r ∈ rs, ∀ ty_f fSlotTy adtSlotTy, fieldTys.find? (fun ty => ty.hasBorrows && ty.containsRegion r) = some ty_f → ty_f.giveBackSlotTy? [r] = some fSlotTy →
           ∀ (hgb : (SymTy.adt id rsArgs tsArgs csArgs trsArgs).giveBackSlotTy? [r] = some adtSlotTy) (a_field : ctx.carrier fSlotTy),
             SlotCarrierBridgeRel env ctx bridge fSlotTy a_field → slotRes (.proj σ r) fSlotTy a_field -∗ P_of r -∗
@@ -2407,9 +2458,9 @@ theorem InterpAbsDag_splitProjAdtBackWrap {env : HiTypeEnv T GF Eff pc} {ctx : P
   cases e with
   | projLoans σ ty rs => cases ty with
     | adt id rsArgs tsArgs csArgs trsArgs =>
-      obtain ⟨fieldTys, a_orig, origTup, hfields, hval_orig, hunpack, hne_in, hgb_loans, hpack⟩ := hloans_case σ id rsArgs tsArgs csArgs trsArgs rs rfl
+      obtain ⟨fieldTys, a_orig, origTup, hfields, hval_orig, hunpack, hne_in, hnone_res, hpack⟩ := hloans_case σ id rsArgs tsArgs csArgs trsArgs rs rfl
       intro fs'; iintro HP Hdag; irevert HP; dsimp [AbsProjEntry.regions]; iintro HP
-      icases InterpAbsDag_splitProjAdt_projLoans P_of hA huniq hes hlen hsplit hfields hval_orig hunpack hR_nd hne_in hgb_loans hcoh' hmut' hpack $$ HP Hdag with ⟨%hbw, Hdag'⟩
+      icases InterpAbsDag_splitProjAdt_projLoans P_of hA huniq hes hlen hsplit hfields hval_orig hunpack hR_nd hne_in hcoh' hmut' hnone_res hpack $$ HP Hdag with ⟨%hbw, Hdag'⟩
       iexists _; isplitr; · { ipureintro; exact hbw }; · iexact Hdag'
     | _ => simp [splitProjAdtEntry?] at hsplit
   | projBorrows σ ty rs => cases ty with

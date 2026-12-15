@@ -39,7 +39,14 @@ namespace Aeneas.Sym
 namespace Gen
 
 open Aeneas.Sym
-open MiniRust.LLBC
+open MiniRust.LLBC (
+  TypeDeclId FunDeclId GlobalDeclId TraitDeclId TraitImplId VariantId FieldId
+  LocalId BbId TypeVarId ConstVarId TraitClauseId AssocTypeId AssocConstId MethodId
+  IntTy UIntTy IntegerTy IntegerValue ScalarTy TargetInfo RefKind BuiltinTy DbVar
+  OverflowMode BinOp BorrowKind BuiltinFunId NullOp DropKind ItemMeta MarkerTraits
+  GlobalReloc RawDiscriminator RawReprOptions RuntimeChecks
+)
+open MiniRust.LLBC.Reg
 
 /-! ## Internal List & `GenSubst` Helpers -/
 
@@ -155,7 +162,7 @@ private theorem localSubstRegArg_substBodyRegion (gs : GenSubst) (r : RegionVar)
     gs.substSymTy ntc (.box inner) = .box (gs.substSymTy ntc inner) := by simp [GenSubst.substSymTy, SymTy.substRegion, SymTy.substGenerics]
 @[simp] theorem GenSubst.substSymTy_rawPtr (gs : GenSubst) (ntc : Nat) (inner : SymTy) (k : RefKind) :
     gs.substSymTy ntc (.rawPtr inner k) = .rawPtr (gs.substSymTy ntc inner) k := by simp [GenSubst.substSymTy, SymTy.substRegion, SymTy.substGenerics]
-@[simp] theorem GenSubst.substSymTy_pattern (gs : GenSubst) (ntc : Nat) (base : SymTy) (pat : TypePattern) :
+@[simp] theorem GenSubst.substSymTy_pattern (gs : GenSubst) (ntc : Nat) (base : SymTy) (pat : TcbTypePattern) :
     gs.substSymTy ntc (.pattern base pat) = .pattern (gs.substSymTy ntc base) pat := by simp [GenSubst.substSymTy, SymTy.substRegion, SymTy.substGenerics]
 
 theorem GenSubst.substSymTy_ref (gs : GenSubst) (ntc : Nat) (ρ : RegionVar) (inner : SymTy) (k : RefKind) :
@@ -2053,7 +2060,7 @@ private theorem findSome?_assoc_map {α : Type} (xs : List (AssocTypeId × α))
       exact ih (fun q hq => h q (.tail _ hq))
 
 private theorem resolveTraitDict?_substRegion {Eff : _root_.ITree.Effect.{0}}
-    {krate : MiniRust.LLBC.Crate} {nt nc : Nat} {tyCarriers : Fin nt → Type}
+    {krate : MiniRust.LLBC.Reg.Crate} {nt nc : Nat} {tyCarriers : Fin nt → Type}
     {constVals : Fin nc → Int} {layouts : Fin nt → RustLayout}
     (clauseDict? : TraitClauseId → Option (TraitClauseDict Eff krate tyCarriers constVals layouts))
     (f : RegionVar → RegionVar) :
@@ -2065,7 +2072,7 @@ private theorem resolveTraitDict?_substRegion {Eff : _root_.ITree.Effect.{0}}
   | .traitImpl _ _ _ _ _, h => by simp [instSigGTraitHasNoTraitImpl] at h
 
 private theorem evalHiCarrierCore_tuple {Eff : _root_.ITree.Effect.{0}}
-    (krate : MiniRust.LLBC.Crate) {nt nc : Nat} (tyC : Fin nt → Type) (cV : Fin nc → Int) (lay : Fin nt → RustLayout)
+    (krate : MiniRust.LLBC.Reg.Crate) {nt nc : Nat} (tyC : Fin nt → Type) (cV : Fin nc → Int) (lay : Fin nt → RustLayout)
     (cd? : TraitClauseId → Option (TraitClauseDict Eff krate tyC cV lay)) (adtMap : AdtCarrierMap) (fuel : Nat) (elems : List SymTy) :
     evalHiCarrierCore Eff krate tyC cV lay cd? adtMap fuel (.tuple elems) =
       rightProdType (elems.map (evalHiCarrierCore Eff krate tyC cV lay cd? adtMap fuel)) := by
@@ -2074,7 +2081,7 @@ private theorem evalHiCarrierCore_tuple {Eff : _root_.ITree.Effect.{0}}
     from by rw [evalHiCarrierCore.eq_def], map_attach_eq_sig]
 
 private theorem evalHiCarrierCore_fnPtr {Eff : _root_.ITree.Effect.{0}}
-    (krate : MiniRust.LLBC.Crate) {nt nc : Nat} (tyC : Fin nt → Type) (cV : Fin nc → Int) (lay : Fin nt → RustLayout)
+    (krate : MiniRust.LLBC.Reg.Crate) {nt nc : Nat} (tyC : Fin nt → Type) (cV : Fin nc → Int) (lay : Fin nt → RustLayout)
     (cd? : TraitClauseId → Option (TraitClauseDict Eff krate tyC cV lay)) (adtMap : AdtCarrierMap) (fuel : Nat) (inputs : List SymTy) (output : SymTy) :
     evalHiCarrierCore Eff krate tyC cV lay cd? adtMap fuel (.fnPtr inputs output) =
       (rightProdType (inputs.map (evalHiCarrierCore Eff krate tyC cV lay cd? adtMap fuel)) →
@@ -2085,7 +2092,7 @@ private theorem evalHiCarrierCore_fnPtr {Eff : _root_.ITree.Effect.{0}}
     from by rw [evalHiCarrierCore.eq_def], map_attach_eq_sig]
 
 private theorem evalHiCarrierCore_adt_congr {Eff : _root_.ITree.Effect.{0}}
-    (krate : MiniRust.LLBC.Crate) {nt₁ nc₁ nt₂ nc₂ : Nat}
+    (krate : MiniRust.LLBC.Reg.Crate) {nt₁ nc₁ nt₂ nc₂ : Nat}
     (tyC₁ : Fin nt₁ → Type) (cV₁ : Fin nc₁ → Int) (lay₁ : Fin nt₁ → RustLayout) (cd₁? : TraitClauseId → Option (TraitClauseDict Eff krate tyC₁ cV₁ lay₁))
     (tyC₂ : Fin nt₂ → Type) (cV₂ : Fin nc₂ → Int) (lay₂ : Fin nt₂ → RustLayout) (cd₂? : TraitClauseId → Option (TraitClauseDict Eff krate tyC₂ cV₂ lay₂))
     (adtMap : AdtCarrierMap) (fuel : Nat) (id : TypeDeclId) (rs₁ rs₂ : List RegionVar) (ts₁ ts₂ : List SymTy) (cs : List Int) (trs₁ trs₂ : List SymTraitRef)
@@ -2112,7 +2119,7 @@ private theorem evalHiCarrierCore_adt_congr {Eff : _root_.ITree.Effect.{0}}
   rw [h1, h2, h]
 
 private theorem evalHiCarrierCore_builtinOrAuto {Eff : _root_.ITree.Effect.{0}}
-    (krate : MiniRust.LLBC.Crate) {nt nc : Nat} (tyC : Fin nt → Type) (cV : Fin nc → Int) (lay : Fin nt → RustLayout)
+    (krate : MiniRust.LLBC.Reg.Crate) {nt nc : Nat} (tyC : Fin nt → Type) (cV : Fin nc → Int) (lay : Fin nt → RustLayout)
     (cd? : TraitClauseId → Option (TraitClauseDict Eff krate tyC cV lay)) (adtMap : AdtCarrierMap) (fuel : Nat) (tid : TraitDeclId)
     (assocTys : List (AssocTypeId × SymTy)) (aid : AssocTypeId) :
     evalHiCarrierCore Eff krate tyC cV lay cd? adtMap fuel (.traitType (.builtinOrAuto tid assocTys) aid) =
@@ -2120,7 +2127,7 @@ private theorem evalHiCarrierCore_builtinOrAuto {Eff : _root_.ITree.Effect.{0}}
   rw [evalHiCarrierCore.eq_def]
 
 private theorem evalHiCarrierCore_traitClause {Eff : _root_.ITree.Effect.{0}}
-    (krate : MiniRust.LLBC.Crate) {nt nc : Nat} (tyC : Fin nt → Type) (cV : Fin nc → Int) (lay : Fin nt → RustLayout)
+    (krate : MiniRust.LLBC.Reg.Crate) {nt nc : Nat} (tyC : Fin nt → Type) (cV : Fin nc → Int) (lay : Fin nt → RustLayout)
     (cd? : TraitClauseId → Option (TraitClauseDict Eff krate tyC cV lay)) (adtMap : AdtCarrierMap) (fuel : Nat)
     (tr : SymTraitRef) (aid : AssocTypeId)
     (h : match tr with | .clause _ | .parentClause _ _ | .itemClause _ _ _ => True | _ => False) :
@@ -2131,7 +2138,7 @@ private theorem evalHiCarrierCore_traitClause {Eff : _root_.ITree.Effect.{0}}
   | builtinOrAuto _ _ | traitImpl _ _ _ _ _ | selfId => contradiction
 
 theorem evalHiCarrierCore_substRegion {Eff : _root_.ITree.Effect.{0}}
-    (krate : MiniRust.LLBC.Crate) {nt nc : Nat} (tyCarriers : Fin nt → Type)
+    (krate : MiniRust.LLBC.Reg.Crate) {nt nc : Nat} (tyCarriers : Fin nt → Type)
     (constVals : Fin nc → Int) (layouts : Fin nt → RustLayout)
     (clauseDict? : TraitClauseId → Option (TraitClauseDict Eff krate tyCarriers constVals layouts))
     (adtMap : AdtCarrierMap) (fuel : Nat) (f : RegionVar → RegionVar)
@@ -2199,7 +2206,7 @@ theorem evalHiCarrierCore_substRegion {Eff : _root_.ITree.Effect.{0}}
 termination_by sizeOf t
 
 theorem evalHiCarrierCore_substGenerics {Eff : _root_.ITree.Effect.{0}}
-    (krate : MiniRust.LLBC.Crate) {nt_p nc_p nt_c nc_c : Nat}
+    (krate : MiniRust.LLBC.Reg.Crate) {nt_p nc_p nt_c nc_c : Nat}
     (tyCarriers_p : Fin nt_p → Type) (constVals_p : Fin nc_p → Int) (layouts_p : Fin nt_p → RustLayout)
     (clauseDict_p? : TraitClauseId → Option (TraitClauseDict Eff krate tyCarriers_p constVals_p layouts_p))
     (tyCarriers_c : Fin nt_c → Type) (constVals_c : Fin nc_c → Int) (layouts_c : Fin nt_c → RustLayout)
@@ -2302,7 +2309,7 @@ termination_by sizeOf t
     `gs.substSymTy fd_poly.generics.numTraitClauses τ` agrees with `evalHiCarrier` on `τ` using
     instantiated `tyCarriers' vid := evalHiCarrier krate fd_inst tyCarriers_c constVals_c dicts_c (gs.tySubst vid) adtMap fuel`. -/
 theorem evalHiCarrier_substSymTy {Eff : _root_.ITree.Effect.{0}}
-    (krate : MiniRust.LLBC.Crate) (fd_poly fd_inst : MiniRust.LLBC.FunDecl) (gs : GenSubst) (hnt_le : fd_poly.generics.numTypes ≤ gs.numTypes)
+    (krate : MiniRust.LLBC.Reg.Crate) (fd_poly fd_inst : MiniRust.LLBC.Reg.FunDecl) (gs : GenSubst) (hnt_le : fd_poly.generics.numTypes ≤ gs.numTypes)
     (tyCarriers_c : Fin fd_inst.generics.numTypes → Type) (constVals_c : Fin fd_inst.generics.numConsts → Int)
     (layouts_c : Fin fd_inst.generics.numTypes → RustLayout) (dicts_c : TraitDictTuple Eff krate fd_inst tyCarriers_c constVals_c layouts_c)
     (constVals_p : Fin fd_poly.generics.numConsts → Int) (layouts_p : Fin fd_poly.generics.numTypes → RustLayout)

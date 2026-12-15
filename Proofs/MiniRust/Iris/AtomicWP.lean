@@ -86,18 +86,10 @@ private theorem atomic_int_layout_size (T : Type) [Target T] (int_ty : IntType)
     (size : Size) (tyAlign : Align)
     (hlay : (Ty.Int int_ty).layout T = .ret (.Sized size tyAlign)) :
     size = int_ty.size := by
-  unfold Ty.layout at hlay
-  cases ha : int_ty.align T with
-  | ret al =>
-    change Specr.ITree.bind (int_ty.align T) _ = _ at hlay
-    rw [ha] at hlay
-    simp only [Specr.ITree.bind, Pure.pure, Specr.ITree.pure, Specr.ITree.ret.injEq,
-      LayoutStrategy.Sized.injEq] at hlay
-    exact hlay.1.symm
-  | vis e k =>
-    change Specr.ITree.bind (int_ty.align T) _ = _ at hlay
-    rw [ha] at hlay
-    cases hlay
+  rw [Ty.layout_eq_ret_iff_layout?] at hlay
+  unfold Ty.layout? at hlay
+  cases ha : int_ty.align? T <;> rw [ha] at hlay <;> cases hlay
+  rfl
 
 private theorem atomic_int_encode_exists (T : Type) [Target T] (int_ty : IntType) (v : Int)
     (hv : int_ty.canRepresent v = true) :

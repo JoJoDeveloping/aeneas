@@ -50,7 +50,14 @@ namespace Aeneas.Sym
 namespace Gen
 
 open Aeneas.Sym
-open MiniRust.LLBC
+open MiniRust.LLBC (
+  TypeDeclId FunDeclId GlobalDeclId TraitDeclId TraitImplId VariantId FieldId
+  LocalId BbId TypeVarId ConstVarId TraitClauseId AssocTypeId AssocConstId MethodId
+  IntTy UIntTy IntegerTy IntegerValue ScalarTy TargetInfo RefKind BuiltinTy DbVar
+  OverflowMode BinOp BorrowKind BuiltinFunId NullOp DropKind ItemMeta MarkerTraits
+  GlobalReloc RawDiscriminator RawReprOptions RuntimeChecks
+)
+open MiniRust.LLBC.Reg
 
 /-! ## Internal Helpers -/
 
@@ -1371,14 +1378,14 @@ private def fmTestCrate : Crate :=
 
 private abbrev fmU32 : SymTy := .scalar (.Integer (.Unsigned .U32))
 private abbrev fmU64 : SymTy := .scalar (.Integer (.Unsigned .U64))
-private abbrev fmU32LLBC : MiniRust.LLBC.Ty := .Scalar (.Integer (.Unsigned .U32))
-private abbrev fmU64LLBC : MiniRust.LLBC.Ty := .Scalar (.Integer (.Unsigned .U64))
+private abbrev fmU32LLBC : MiniRust.LLBC.Reg.Ty := .Scalar (.Integer (.Unsigned .U32))
+private abbrev fmU64LLBC : MiniRust.LLBC.Reg.Ty := .Scalar (.Integer (.Unsigned .U64))
 private abbrev fmR0 : RegionVar := .free 0
 private abbrev fmR2 : RegionVar := .free 2
 private abbrev fmR3 : RegionVar := .free 3
-private abbrev fmR0LLBC : MiniRust.LLBC.Region := .Var { depth := 0, id := 0, isFree := true }
-private abbrev fmR2LLBC : MiniRust.LLBC.Region := .Var { depth := 0, id := 2, isFree := true }
-private abbrev fmR3LLBC : MiniRust.LLBC.Region := .Var { depth := 0, id := 3, isFree := true }
+private abbrev fmR0LLBC : MiniRust.LLBC.Reg.Region := .Var { depth := 0, id := 0, isFree := true }
+private abbrev fmR2LLBC : MiniRust.LLBC.Reg.Region := .Var { depth := 0, id := 2, isFree := true }
+private abbrev fmR3LLBC : MiniRust.LLBC.Reg.Region := .Var { depth := 0, id := 3, isFree := true }
 
 private abbrev fmIdGenFd : FunDecl :=
   { id := 0, itemMeta := { name := "id_gen", shortName := "id_gen" }
@@ -1389,7 +1396,7 @@ private abbrev fmIdInfoGen : InferredSigSlots :=
   inferSigSlots { regions := [], inputs := [.typeVar 0], output := .typeVar 0, outlives := [] }
 
 private def fmIdMutTupleInstFd : FunDecl :=
-  let pairLLBC : MiniRust.LLBC.Ty :=
+  let pairLLBC : MiniRust.LLBC.Reg.Ty :=
     .Adt ⟨0, ⟨[.Ref fmU32LLBC .Mut fmR2LLBC, .Ref fmU64LLBC .Mut fmR2LLBC], [], [], []⟩, some (.Tuple 2)⟩
   { id := 1, itemMeta := { name := "id_mut_pair", shortName := "id_mut_pair" }
     generics := { numRegions := 3 }
@@ -1456,7 +1463,7 @@ private def fmCanary2Bool : Bool :=
   let gs : GenSubst :=
     { numRegions := 1, numTypes := 1, regSubst := fun _ => fmR0, tySubst := fun _ => T }
   let tv : RegionVar → List TypeVarId := fun _ => [0]
-  let pairLLBC : MiniRust.LLBC.Ty :=
+  let pairLLBC : MiniRust.LLBC.Reg.Ty :=
     .Adt ⟨0, ⟨[.Ref fmU32LLBC .Shared fmR2LLBC, .Ref fmU64LLBC .Shared fmR2LLBC], [], [], []⟩, some (.Tuple 2)⟩
   let fdInst : FunDecl :=
     { id := 2, itemMeta := { name := "id_shr_pair", shortName := "id_shr_pair" }
@@ -1512,9 +1519,9 @@ private example : fmCanary2Bool = true := by cbv
 private def fmCanary3Bool : Bool :=
   let T : SymTy := .tuple [.tuple [.ref fmR2 fmU32 .Mut, .ref fmR3 fmU32 .Mut], .ref fmR2 fmU64 .Mut]
   let gs : GenSubst := { numRegions := 0, numTypes := 1, tySubst := fun _ => T }
-  let innerPairLLBC : MiniRust.LLBC.Ty :=
+  let innerPairLLBC : MiniRust.LLBC.Reg.Ty :=
     .Adt ⟨0, ⟨[.Ref fmU32LLBC .Mut fmR2LLBC, .Ref fmU32LLBC .Mut fmR3LLBC], [], [], []⟩, some (.Tuple 2)⟩
-  let mixLLBC : MiniRust.LLBC.Ty :=
+  let mixLLBC : MiniRust.LLBC.Reg.Ty :=
     .Adt ⟨0, ⟨[innerPairLLBC, .Ref fmU64LLBC .Mut fmR2LLBC], [], [], []⟩, some (.Tuple 2)⟩
   let fdInst : FunDecl :=
     { id := 3, itemMeta := { name := "id_mix3", shortName := "id_mix3" }
@@ -1604,9 +1611,9 @@ private def fmCanary4Bool : Bool :=
     { numRegions := 1, numTypes := 1, regSubst := fun _ => fmR0, tySubst := fun _ => T }
   let tv : RegionVar → List TypeVarId := fun _ => [0]
   let swapGenFd : FunDecl :=
-    let r0L : MiniRust.LLBC.Region := .Var { depth := 0, id := 0, isFree := true }
-    let tv0 : MiniRust.LLBC.Ty := .TypeVar { depth := 0, id := 0 }
-    let refTv0 : MiniRust.LLBC.Ty := .Ref tv0 .Mut r0L
+    let r0L : MiniRust.LLBC.Reg.Region := .Var { depth := 0, id := 0, isFree := true }
+    let tv0 : MiniRust.LLBC.Reg.Ty := .TypeVar { depth := 0, id := 0 }
+    let refTv0 : MiniRust.LLBC.Reg.Ty := .Ref tv0 .Mut r0L
     { id := 4, itemMeta := { name := "swap_gen", shortName := "swap_gen" }
       generics :=
         { numRegions := 1, numTypes := 1
@@ -1620,8 +1627,8 @@ private def fmCanary4Bool : Bool :=
         inputs := [.ref fmR0 (.typeVar 0) .Mut, .ref fmR0 (.typeVar 0) .Mut]
         output := .unit
         outlives := [] }
-  let shrU32LLBC : MiniRust.LLBC.Ty := .Ref fmU32LLBC .Shared fmR2LLBC
-  let refShrLLBC : MiniRust.LLBC.Ty := .Ref shrU32LLBC .Mut fmR0LLBC
+  let shrU32LLBC : MiniRust.LLBC.Reg.Ty := .Ref fmU32LLBC .Shared fmR2LLBC
+  let refShrLLBC : MiniRust.LLBC.Reg.Ty := .Ref shrU32LLBC .Mut fmR0LLBC
   let swapInstFd : FunDecl :=
     { id := 5, itemMeta := { name := "swap_shr_inst", shortName := "swap_shr_inst" }
       generics := { numRegions := 3, regionsOutlive := [(fmR2LLBC, fmR0LLBC)] }

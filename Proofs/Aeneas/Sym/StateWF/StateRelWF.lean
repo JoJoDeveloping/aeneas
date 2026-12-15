@@ -5,7 +5,14 @@ set_option relaxedAutoImplicit false
 
 namespace Aeneas.Sym
 
-open MiniRust.LLBC
+open MiniRust.LLBC (
+  TypeDeclId FunDeclId GlobalDeclId TraitDeclId TraitImplId VariantId FieldId
+  LocalId BbId TypeVarId ConstVarId TraitClauseId AssocTypeId AssocConstId MethodId
+  IntTy UIntTy IntegerTy IntegerValue ScalarTy TargetInfo RefKind BuiltinTy DbVar
+  OverflowMode BinOp BorrowKind BuiltinFunId NullOp DropKind ItemMeta MarkerTraits
+  GlobalReloc RawDiscriminator RawReprOptions RuntimeChecks
+)
+open MiniRust.LLBC.Reg
 
 /-! ## Section 3: `StateRel`, `ExpandSymEnum`, & `JoinBranches` Preservation -/
 
@@ -501,7 +508,7 @@ theorem PartialStateWF.expandSymEnum {krate : Crate} {opaqueAdts : List TypeDecl
       hw.1 hw.2.1 ⟨hw.2.2.2.1, hw.2.2.2.2.1, hw.2.2.2.2.2.1, hw.2.2.2.2.2.2.1, hw.2.2.2.2.2.2.2.1⟩
       (by rw [hw.2.2.1]; exact hnd) (fun σ' hσ => by
         rw [hw.2.2.1] at hσ; obtain ⟨p, hp, rfl⟩ := List.mem_map.mp hσ; exact hfresh p hp)
-  | @expandSymB σ regArgs tyArgs constArgs trArgs td variants _ hread huniq hnonHole _ htd _ _ henum hlen hbranches =>
+  | @expandSymB σ regArgs tyArgs constArgs trArgs td variants _ hread huniq hnonHole _ htd _ _ henum _ hlen hbranches =>
     obtain ⟨i, hget⟩ := List.mem_iff_getElem?.mp hbr
     have hi : i < branches.length := (List.getElem?_eq_some_iff.mp hget).1
     have hi' : i < variants.length := hlen ▸ hi
@@ -1204,10 +1211,9 @@ theorem CountingWF.expandSymEnum {krate : Crate} {opaqueAdts : List TypeDeclId}
               rw [hcnts.2.2.2.2.2.2.2.1 σ' ρ, show projBorrowRegionCount br.state σ' ρ = projBorrowRegionCount Ω σ' ρ from by omega]
               exact hc.projCov.conservation σ' ρ hne }
         extMutShrDisj := hc.extMutShrDisj }
-  | @expandSymB σ regArgs tyArgs constArgs trArgs td variants _ hread huniq hnonHole _ htd _ _ henum hlen hbranches =>
+  | @expandSymB σ regArgs tyArgs constArgs trArgs td variants _ hread huniq hnonHole _ htd _ _ henum _ hlen hbranches =>
     obtain ⟨i, hget⟩ := List.mem_iff_getElem?.mp hbr
     have hi : i < branches.length := (List.getElem?_eq_some_iff.mp hget).1
-    have hi' : i < variants.length := hlen ▸ hi
     have hi' : i < variants.length := hlen ▸ hi
     obtain ⟨_, _, hflen, hnd, hfresh, _, Ω_mid, hrep, hst⟩ := hbranches i hi' br hget
     let adtTy := SymTy.adt tyId regArgs tyArgs constArgs trArgs

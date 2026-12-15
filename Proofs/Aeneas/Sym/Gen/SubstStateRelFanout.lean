@@ -31,7 +31,14 @@ namespace Aeneas.Sym
 namespace Gen
 
 open Aeneas.Sym
-open MiniRust.LLBC
+open MiniRust.LLBC (
+  TypeDeclId FunDeclId GlobalDeclId TraitDeclId TraitImplId VariantId FieldId
+  LocalId BbId TypeVarId ConstVarId TraitClauseId AssocTypeId AssocConstId MethodId
+  IntTy UIntTy IntegerTy IntegerValue ScalarTy TargetInfo RefKind BuiltinTy DbVar
+  OverflowMode BinOp BorrowKind BuiltinFunId NullOp DropKind ItemMeta MarkerTraits
+  GlobalReloc RawDiscriminator RawReprOptions RuntimeChecks
+)
+open MiniRust.LLBC.Reg
 
 /-! ## Helpers & `GenSubst.substSymTy` Bridges -/
 
@@ -112,9 +119,9 @@ private theorem stateRelG_mapRegionSingle_eq (gs : GenSubst) (r : RegionVar) :
   simp only [GenSubst.substSymTy, SymTy.substRegion, SymTy.substGenerics]; congr 1; exact h.1
 @[simp] theorem stateRelG_substSymTy_rawPtr (gs : GenSubst) (ntc : Nat) (inner : SymTy) (k : RefKind) :
     gs.substSymTy ntc (.rawPtr inner k) = .rawPtr (gs.substSymTy ntc inner) k := by simp [GenSubst.substSymTy, SymTy.substRegion, SymTy.substGenerics]
-@[simp] theorem stateRelG_substSymTy_pattern (gs : GenSubst) (ntc : Nat) (base : SymTy) (pat : TypePattern) :
+@[simp] theorem stateRelG_substSymTy_pattern (gs : GenSubst) (ntc : Nat) (base : SymTy) (pat : TcbTypePattern) :
     gs.substSymTy ntc (.pattern base pat) = .pattern (gs.substSymTy ntc base) pat := by simp [GenSubst.substSymTy, SymTy.substRegion, SymTy.substGenerics]
-@[simp] theorem stateRelG_substSymTy_fnDef (gs : GenSubst) (ntc : Nat) (fp : FnPtr) (rs : List RegionVar) :
+@[simp] theorem stateRelG_substSymTy_fnDef (gs : GenSubst) (ntc : Nat) (fp : TcbFnPtr) (rs : List RegionVar) :
     gs.substSymTy ntc (.fnDef fp rs) = .fnDef fp (rs.map gs.mapRegionSingle) := by
   simp only [GenSubst.substSymTy, SymTy.substRegion, SymTy.substGenerics, List.map_map, Function.comp_def]
   congr 1; refine List.map_congr_left fun r _ => ?_
@@ -2519,6 +2526,11 @@ theorem expandSymEnum_substG {krate : Crate} {opaqueAdts : List TypeDeclId}
       t.read? Ω = some (.sym σ (.adt tyId regArgs tyArgs constArgs trArgs)) ∨
         t.read? Ω = some (.symB σ (.adt tyId regArgs tyArgs constArgs trArgs)) →
       let adtTy' := gs.substSymTy ntc (.adt tyId regArgs tyArgs constArgs trArgs)
+      (adtTy'.hasBorrows = true →
+        ∀ A ∈ (substGSymState gs ntc tyVarsOfReg Ω).abs, ∀ e ∈ A.entries, e.symId? = some σ →
+          e.kind = .projLoans ∧
+          e.ty?.any (·.eqUpToErasedRegions adtTy') = true ∧
+          ∀ r ∈ e.regions, adtTy'.containsRegion r = true) →
       (adtTy'.hasBorrows = true ∨
         (t.read? Ω = some (.sym σ (.adt tyId regArgs tyArgs constArgs trArgs)) ∧
          ∀ br ∈ branches, ∀ p ∈ br.fields, (gs.substSymTy ntc p.2).hasBorrows = false)) →
@@ -2527,7 +2539,7 @@ theorem expandSymEnum_substG {krate : Crate} {opaqueAdts : List TypeDeclId}
         (branches.map (substGExpandEnumBranch gs ntc tyVarsOfReg
           (substGSymState gs ntc tyVarsOfReg Ω) (stateRelGSubstSymLoanTargetInState gs ntc tyVarsOfReg Ω t)
           tyId σ adtTy')) := by
-  intro σ regArgs tyArgs constArgs trArgs hσ adtTy' hmode
+  intro σ regArgs tyArgs constArgs trArgs hσ adtTy' halign' hmode
   cases hexp with
   | expandSym hread huniq hnonHole hnotOpaqueId htd hnotOpaqueTd harity henum hlen hbranches =>
     rcases hσ with h | h <;> rw [hread] at h <;> cases h
@@ -2535,8 +2547,10 @@ theorem expandSymEnum_substG {krate : Crate} {opaqueAdts : List TypeDeclId}
     rw [substGSymVal_sym, SymVal.mkSym, stateRelG_substSymTy_adt] at hread'
     obtain ⟨hnonHole', huniq'⟩ := stateRelG_target_props gs ntc tyVarsOfReg hnonHole huniq
     by_cases hbor : (gs.substSymTy ntc (.adt tyId regArgs tyArgs constArgs trArgs)).hasBorrows = true
-    · rw [stateRelG_substSymTy_adt] at hbor; simp only [hbor, ↓reduceIte] at hread'
-      refine .expandSymB hread' huniq' hnonHole' hnotOpaqueId htd hnotOpaqueTd (by simpa [List.length_map] using harity) henum (by simpa using hlen) fun i hi br' hget' => ?_
+    · have halignA' := halign' hbor
+      rw [stateRelG_substSymTy_adt] at hbor; dsimp only [adtTy'] at halignA'; rw [stateRelG_substSymTy_adt] at halignA'
+      simp only [hbor, ↓reduceIte] at hread'
+      refine .expandSymB hread' huniq' hnonHole' hnotOpaqueId htd hnotOpaqueTd (by simpa [List.length_map] using harity) henum halignA' (by simpa using hlen) fun i hi br' hget' => ?_
       rw [List.getElem?_map] at hget'; cases hget : branches[i]? <;> simp only [hget, Option.map_none, Option.map_some] at hget' <;> try contradiction
       rename_i br; obtain ⟨rfl⟩ := Option.some.inj hget'
       obtain ⟨hvid, hdisc, hflen, hnd, hfr, hraw_ex, _, hrep⟩ := hbranches i (by rw [← hlen]; simpa [hlen] using hi) br hget
@@ -2557,15 +2571,17 @@ theorem expandSymEnum_substG {krate : Crate} {opaqueAdts : List TypeDeclId}
         simp only [List.map_map, Function.comp_def] at hrep_inst
         simp only [substGExpandEnumBranch, adtTy', stateRelG_substSymTy_adt, List.map_map, Function.comp_def]
         rw [ite_eq_right (fun h => by rw [← stateRelG_substSymTy_adt] at h; exact hbor h)]; exact hrep_inst⟩
-  | expandSymB hread huniq hnonHole hnotOpaqueId htd hnotOpaqueTd harity henum hlen hbranches =>
+  | expandSymB hread huniq hnonHole hnotOpaqueId htd hnotOpaqueTd harity henum _ hlen hbranches =>
     rcases hσ with h | h <;> rw [hread] at h <;> cases h
     have hbor : (gs.substSymTy ntc (.adt tyId regArgs tyArgs constArgs trArgs)).hasBorrows = true := by
       rcases hmode with h | ⟨hs, _⟩; exact h; rw [hread] at hs; cases hs
+    have halignA' := halign' hbor
+    dsimp only [adtTy'] at halignA'; rw [stateRelG_substSymTy_adt] at halignA'
     have hread' := stateRelG_read?_substGSymLoanTargetInState gs ntc tyVarsOfReg hread
     rw [substGSymVal_symB, SymVal.mkSym, stateRelG_substSymTy_adt] at hread'
     rw [stateRelG_substSymTy_adt] at hbor; simp only [hbor, ↓reduceIte] at hread'
     obtain ⟨hnonHole', huniq'⟩ := stateRelG_target_props gs ntc tyVarsOfReg hnonHole huniq
-    refine .expandSymB hread' huniq' hnonHole' hnotOpaqueId htd hnotOpaqueTd (by simpa [List.length_map] using harity) henum (by simpa using hlen) fun i hi br' hget' => ?_
+    refine .expandSymB hread' huniq' hnonHole' hnotOpaqueId htd hnotOpaqueTd (by simpa [List.length_map] using harity) henum halignA' (by simpa using hlen) fun i hi br' hget' => ?_
     rw [List.getElem?_map] at hget'; cases hget : branches[i]? <;> simp only [hget, Option.map_none, Option.map_some] at hget' <;> try contradiction
     rename_i br; obtain ⟨rfl⟩ := Option.some.inj hget'
     obtain ⟨hvid, hdisc, hflen, hnd, hfr, hraw_ex, Ω_mid, hrep, _⟩ := hbranches i (by rw [← hlen]; simpa [hlen] using hi) br hget

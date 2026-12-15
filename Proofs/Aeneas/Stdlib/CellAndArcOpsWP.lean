@@ -30,7 +30,13 @@ namespace Aeneas.Stdlib
 
 open _root_.Iris _root_.Iris.Std _root_.Iris.Algebra _root_.Iris.BI _root_.Iris.ProofMode
 open _root_.IrisITree
-open _root_.Specr _root_.MiniRust _root_.MiniRust.Poly _root_.MiniRust.Iris _root_.MiniRust.LLBC
+open _root_.Specr _root_.MiniRust _root_.MiniRust.Poly _root_.MiniRust.Iris
+open _root_.MiniRust.LLBC (TypeDeclId FunDeclId GlobalDeclId TraitDeclId TraitImplId VariantId
+  FieldId LocalId BbId TypeVarId ConstVarId TraitClauseId AssocTypeId AssocConstId MethodId IntTy
+  UIntTy IntegerTy IntegerValue ScalarTy TargetInfo RefKind BuiltinTy DbVar OverflowMode BinOp
+  BorrowKind BuiltinFunId NullOp DropKind ItemMeta MarkerTraits GlobalReloc RawDiscriminator
+  RawReprOptions RuntimeChecks TypePattern FnPtr)
+open _root_.MiniRust.LLBC.Reg (Crate FunDecl TypeDecl)
 open _root_.LLBC _root_.LLBC.Poly _root_.LLBC.IrisExt _root_.LLBC.Lib _root_.LLBC.Showcases
 open _root_.Aeneas.HiRel _root_.Aeneas.IrisWP _root_.Aeneas.Sym
 open _root_.Aeneas.ITree hiding NoErrPost
@@ -138,8 +144,8 @@ theorem arc_ownCallRet_ref_shr_intro {krate : Crate} {fd : FunDecl}
     rfl
   have h_core_eq :
       ∀ (τ₁ τ₂ : SymTy) (hτ : τ₁ = τ₂) (a₁ : ctx.carrier τ₁) (a₂ : ctx.carrier τ₂), HEq a₁ a₂ →
-        ownCallValCore env ctx bridge opaqueSpec γt 32 false false τ₁ a₁ rv (.Ptr (.Ref .Immutable H_T.semInterp.resolvedTy.pointee)) retCur =
-          ownCallValCore env ctx bridge opaqueSpec γt 32 false false τ₂ a₂ rv (.Ptr (.Ref .Immutable H_T.semInterp.resolvedTy.pointee)) retCur := by
+        ownCallValCore env ctx bridge opaqueSpec γt 32 false τ₁ a₁ rv (.Ptr (.Ref .Immutable H_T.semInterp.resolvedTy.pointee)) retCur =
+          ownCallValCore env ctx bridge opaqueSpec γt 32 false τ₂ a₂ rv (.Ptr (.Ref .Immutable H_T.semInterp.resolvedTy.pointee)) retCur := by
     intro τ₁ τ₂ hτ a₁ a₂ he; subst hτ; cases he; rfl
   have hb_nb : b_ret.innerTy.hasBorrows = false := by rw [h_b_in]; exact helem_nb
   rw [h_pop_eq, h_core_eq _ _ h_out a_ret (cast (by rw [h_out]) a_ret) (cast_heq _ _).symm,
@@ -261,7 +267,7 @@ theorem arcNew_aeneasPolyFnSpec_of_core
   icases (cell_ownCallArgs_1 hvalid.env hvalid.ctx hvalid.bridge opaqueSpec binds γt args elemTy hsigIn) $$ HownArgs with
     ⟨%mv_in, %ty_in, %hargs_eq, %_hrem_pop, Harg_hd⟩; subst hargs_eq
   irevert Harg_hd
-  rw [cell_ownCallValCore_borrowFree hvalid.env hvalid.ctx hvalid.bridge opaqueSpec γt false false elemTy _ mv_in ty_in binds.toCursor helem_nb]
+  rw [cell_ownCallValCore_borrowFree hvalid.env hvalid.ctx hvalid.bridge opaqueSpec γt false elemTy _ mv_in ty_in binds.toCursor helem_nb]
   iintro Harg_hd
   icases (cell_ownBorrowFreeArg_elim hvalid.env hvalid.ctx hvalid.bridge γt elemTy _ mv_in ty_in hres_T) $$ Harg_hd with
     ⟨%a_hi, %⟨hty_in, hrel_x⟩, Hval_x⟩; subst hty_in
@@ -363,6 +369,7 @@ noncomputable def mkArcNewExternFunCharon
     (hCoreValid :
       sglob.inv ∗ □ ▷ CrateFnSpecsCharon pc tbl TermPost MSpecs krate fnEnv ⊢@{IProp GF}
         ∀ (hvalid : ValidHiInst T GF Eff pc krate fd adtMap aliasFuel l1Env)
+          (_hinst : fnEnv.instValid hvalid)
           (hadt : hvalid.ctx.adtMap = adtMap) (fnName : FnName) (mfn : MiniRust.Function)
           (rw : ArcInstResolved elemTy arcTy harc_elem_car hvalid hadt),
           ⌜tbl.fnOfKey { funId := funId, env := hvalid.hκ.monoEnv } = some fnName ∧
@@ -373,6 +380,7 @@ noncomputable def mkArcNewExternFunCharon
     (hAbortBranch :
       sglob.inv ∗ □ ▷ CrateFnSpecsCharon pc tbl TermPost MSpecs krate fnEnv ⊢@{IProp GF}
         ∀ (hvalid : ValidHiInst T GF Eff pc krate fd adtMap aliasFuel l1Env)
+          (_hinst : fnEnv.instValid hvalid)
           (hadt : hvalid.ctx.adtMap = adtMap) (fnName : FnName) (mfn : MiniRust.Function)
           (binds : AeneasCallBinds T GF Eff pc hvalid.ctx info)
           (rw : ArcInstResolved elemTy arcTy harc_elem_car hvalid hadt),
@@ -385,6 +393,7 @@ noncomputable def mkArcNewExternFunCharon
               binds hadt fnEnv.opaqueSpec))
     (hResolved :
       ∀ (hvalid : ValidHiInst T GF Eff pc krate fd adtMap aliasFuel l1Env)
+        (_hinst : fnEnv.instValid hvalid)
         (hadt : hvalid.ctx.adtMap = adtMap) (fnName : FnName) (mfn : MiniRust.Function),
         tbl.fnOfKey { funId := funId, env := hvalid.hκ.monoEnv } = some fnName →
         pc.env.prog.functions.get fnName = some mfn →
@@ -395,10 +404,10 @@ noncomputable def mkArcNewExternFunCharon
   l1Env := l1Env; info := info; hinf := hinf; pureShrOk := true
   fModel := arcNewPolyITreeModel info hinf elemTy arcTy hsigIn hsigOut hnoMut harc_elem_car validLay
   hSound := by
-    iintro ⟨#Hsglob, #Hspecs⟩ %hvalid %hadt %fnName %mfn %binds ⟨%hkey, %hfn⟩
-    obtain ⟨rw, hlay_eq⟩ := hResolved hvalid hadt fnName mfn hkey hfn
+    iintro ⟨#Hsglob, #Hspecs⟩ %hvalid %hinst %hadt %fnName %mfn %binds ⟨%hkey, %hfn⟩
+    obtain ⟨rw, hlay_eq⟩ := hResolved hvalid hinst hadt fnName mfn hkey hfn
     cases hvl : arcLayoutValid T rw.L
-    · iapply hAbortBranch $$ [Hsglob Hspecs] %hvalid %hadt %fnName %mfn %binds %rw []
+    · iapply hAbortBranch $$ [Hsglob Hspecs] %hvalid %hinst %hadt %fnName %mfn %binds %rw []
       · isplitr; · iexact Hsglob
         iexact Hspecs
       · ipureintro; exact ⟨hkey, hfn, hvl⟩
@@ -406,7 +415,7 @@ noncomputable def mkArcNewExternFunCharon
       iapply (arcNew_aeneasPolyFnSpec_of_core MSpecs TermPost hvalid info hinf
         elemTy arcTy hsigIn hsigOut hnoMut hact helem_nb harc_nb hadt harc_elem_car validLay
         rw.L rw.hres_T rw.hres_arc rw.arcSem rw.br rw.hH_arc hvl hv_lay rw.hbr_arc binds mfn fnEnv.opaqueSpec)
-      iapply hCoreValid $$ [Hsglob Hspecs] %hvalid %hadt %fnName %mfn %rw []
+      iapply hCoreValid $$ [Hsglob Hspecs] %hvalid %hinst %hadt %fnName %mfn %rw []
       · isplitr; · iexact Hsglob
         iexact Hspecs
       · ipureintro; exact ⟨hkey, hfn, hvl⟩
@@ -647,6 +656,7 @@ noncomputable def mkArcCloneExternFunCharon
     (hCore :
       sglob.inv ∗ □ ▷ CrateFnSpecsCharon pc tbl TermPost MSpecs krate fnEnv ⊢@{IProp GF}
         ∀ (hvalid : ValidHiInst T GF Eff pc krate fd adtMap aliasFuel l1Env)
+          (_hinst : fnEnv.instValid hvalid)
           (hadt : hvalid.ctx.adtMap = adtMap) (fnName : FnName) (mfn : MiniRust.Function)
           (rw : ArcInstResolved elemTy arcTy harc_elem_car hvalid hadt),
           ⌜tbl.fnOfKey { funId := funId, env := hvalid.hκ.monoEnv } = some fnName ∧
@@ -657,6 +667,7 @@ noncomputable def mkArcCloneExternFunCharon
               (arcCloneWpSpec rw.H_T rw.L rw.arcSem rw.br rw.arcSem.resolvedTy.pointee (MSpecs γt_call) TermPost Φ p q x w u))
     (hResolved :
       ∀ (hvalid : ValidHiInst T GF Eff pc krate fd adtMap aliasFuel l1Env)
+        (_hinst : fnEnv.instValid hvalid)
         (hadt : hvalid.ctx.adtMap = adtMap) (fnName : FnName) (mfn : MiniRust.Function),
         tbl.fnOfKey { funId := funId, env := hvalid.hκ.monoEnv } = some fnName →
         pc.env.prog.functions.get fnName = some mfn →
@@ -666,12 +677,12 @@ noncomputable def mkArcCloneExternFunCharon
   l1Env := l1Env; info := info; hinf := hinf; pureShrOk := true
   fModel := arcClonePolyITreeModel info hinf ρ arcTy hsigIn hsigOut hnoMut
   hSound := by
-    iintro ⟨#Hsglob, #Hspecs⟩ %hvalid %hadt %fnName %mfn %binds ⟨%hkey, %hfn⟩
-    obtain ⟨rw, ⟨argLoc, hargs_fn⟩⟩ := hResolved hvalid hadt fnName mfn hkey hfn
+    iintro ⟨#Hsglob, #Hspecs⟩ %hvalid %hinst %hadt %fnName %mfn %binds ⟨%hkey, %hfn⟩
+    obtain ⟨rw, ⟨argLoc, hargs_fn⟩⟩ := hResolved hvalid hinst hadt fnName mfn hkey hfn
     iapply (arcClone_aeneasPolyFnSpec_of_core MSpecs TermPost hallow hvalid info hinf ρ
       elemTy arcTy hsigIn hsigOut hnoMut hact harc_nb hadt harc_elem_car
       rw.L rw.hres_T rw.hres_arc rw.arcSem rw.br rw.hH_arc rw.harc_lay binds mfn ⟨argLoc, hargs_fn⟩ fnEnv.opaqueSpec)
-    iapply hCore $$ [Hsglob Hspecs] %hvalid %hadt %fnName %mfn %rw []
+    iapply hCore $$ [Hsglob Hspecs] %hvalid %hinst %hadt %fnName %mfn %rw []
     · isplitr; · iexact Hsglob
       iexact Hspecs
     · ipureintro; exact ⟨hkey, hfn⟩
@@ -978,6 +989,7 @@ noncomputable def mkArcDerefExternFunCharon
     (hCore :
       sglob.inv ∗ □ ▷ CrateFnSpecsCharon pc tbl TermPost MSpecs krate fnEnv ⊢@{IProp GF}
         ∀ (hvalid : ValidHiInst T GF Eff pc krate fd adtMap aliasFuel l1Env)
+          (_hinst : fnEnv.instValid hvalid)
           (hadt : hvalid.ctx.adtMap = adtMap) (fnName : FnName) (mfn : MiniRust.Function)
           (rw : ArcInstResolved elemTy arcTy harc_elem_car hvalid hadt)
           (dSz : Size) (dAl : Align),
@@ -990,6 +1002,7 @@ noncomputable def mkArcDerefExternFunCharon
               (arcDerefWpSpec rw.H_T rw.L rw.arcSem rw.br rw.arcSem.resolvedTy.pointee dSz (MSpecs γt_call) TermPost Φ p q x w u))
     (hResolved :
       ∀ (hvalid : ValidHiInst T GF Eff pc krate fd adtMap aliasFuel l1Env)
+        (_hinst : fnEnv.instValid hvalid)
         (hadt : hvalid.ctx.adtMap = adtMap) (fnName : FnName) (mfn : MiniRust.Function),
         tbl.fnOfKey { funId := funId, env := hvalid.hκ.monoEnv } = some fnName →
         pc.env.prog.functions.get fnName = some mfn →
@@ -1002,13 +1015,13 @@ noncomputable def mkArcDerefExternFunCharon
   l1Env := l1Env; info := info; hinf := hinf; pureShrOk := true
   fModel := arcDerefPolyITreeModel info hinf ρ elemTy arcTy hsigIn hsigOut hnoMut harc_elem_car
   hSound := by
-    iintro ⟨#Hsglob, #Hspecs⟩ %hvalid %hadt %fnName %mfn %binds ⟨%hkey, %hfn⟩
-    obtain ⟨rw, dSz, dAl, ⟨hlay_d⟩, ⟨argLoc, hargs_fn⟩⟩ := hResolved hvalid hadt fnName mfn hkey hfn
+    iintro ⟨#Hsglob, #Hspecs⟩ %hvalid %hinst %hadt %fnName %mfn %binds ⟨%hkey, %hfn⟩
+    obtain ⟨rw, dSz, dAl, ⟨hlay_d⟩, ⟨argLoc, hargs_fn⟩⟩ := hResolved hvalid hinst hadt fnName mfn hkey hfn
     iapply (arcDeref_aeneasPolyFnSpec_of_core MSpecs TermPost hvalid info hinf ρ
       elemTy arcTy hsigIn hsigOut hnoMut hact helem_nb harc_nb hadt harc_elem_car
       rw.L rw.hres_T rw.hres_arc rw.arcSem rw.br rw.hH_arc rw.hdata_eq rw.harc_lay dSz dAl hlay_d
       rw.hbr_arc binds mfn ⟨argLoc, hargs_fn⟩ fnEnv.opaqueSpec)
-    iapply hCore $$ [Hsglob Hspecs] %hvalid %hadt %fnName %mfn %rw %dSz %dAl []
+    iapply hCore $$ [Hsglob Hspecs] %hvalid %hinst %hadt %fnName %mfn %rw %dSz %dAl []
     · isplitr; · iexact Hsglob
       iexact Hspecs
     · ipureintro; exact ⟨hkey, hfn, hlay_d⟩
@@ -1124,6 +1137,7 @@ private noncomputable def arcDerefCharonSanity {T : Type} [Target T] {GF : Bundl
     (hCore :
       sglob.inv ∗ □ ▷ CrateFnSpecsCharon pc tbl TermPost MSpecs krate fnEnv ⊢@{IProp GF}
         ∀ (hvalid : ValidHiInst T GF Eff pc krate fd (fun _ _ _ => none) 64 {})
+          (_hinst : fnEnv.instValid hvalid)
           (hadt : hvalid.ctx.adtMap = (fun _ _ _ => none)) (fnName : FnName) (mfn : MiniRust.Function)
           (rw : ArcInstResolved elemTy arcTy harc_elem_car hvalid hadt)
           (dSz : Size) (dAl : Align),
@@ -1136,6 +1150,7 @@ private noncomputable def arcDerefCharonSanity {T : Type} [Target T] {GF : Bundl
               (arcDerefWpSpec rw.H_T rw.L rw.arcSem rw.br rw.arcSem.resolvedTy.pointee dSz (MSpecs γt_call) TermPost Φ p q x w u))
     (hResolved :
       ∀ (hvalid : ValidHiInst T GF Eff pc krate fd (fun _ _ _ => none) 64 {})
+        (_hinst : fnEnv.instValid hvalid)
         (hadt : hvalid.ctx.adtMap = (fun _ _ _ => none)) (fnName : FnName) (mfn : MiniRust.Function),
         tbl.fnOfKey { funId := funId, env := hvalid.hκ.monoEnv } = some fnName →
         pc.env.prog.functions.get fnName = some mfn →

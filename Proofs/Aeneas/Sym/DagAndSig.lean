@@ -21,7 +21,14 @@ set_option relaxedAutoImplicit false
 
 namespace Aeneas.Sym
 
-open MiniRust.LLBC
+open MiniRust.LLBC (
+  TypeDeclId FunDeclId GlobalDeclId TraitDeclId TraitImplId VariantId FieldId
+  LocalId BbId TypeVarId ConstVarId TraitClauseId AssocTypeId AssocConstId MethodId
+  IntTy UIntTy IntegerTy IntegerValue ScalarTy TargetInfo RefKind BuiltinTy DbVar
+  OverflowMode BinOp BorrowKind BuiltinFunId NullOp DropKind ItemMeta MarkerTraits
+  GlobalReloc RawDiscriminator RawReprOptions RuntimeChecks
+)
+open MiniRust.LLBC.Reg
 open Aeneas.Std
 open Aeneas.ITree
 
@@ -31,6 +38,15 @@ section Layer1Carriers
 
 /-- Open ADT carrier map `(id, elemCarriers, constArgs) ↦ Option Type`. -/
 abbrev AdtCarrierMap := TypeDeclId → List Type → List Int → Option Type
+
+def isRealCoreItem (_krate : Crate) (im : ItemMeta) : Bool :=
+  !im.isLocal && im.crateRoot == "core"
+
+def isRealAllocItem (_krate : Crate) (im : ItemMeta) : Bool :=
+  !im.isLocal && im.crateRoot == "alloc"
+
+def isRealStdItem (_krate : Crate) (im : ItemMeta) : Bool :=
+  !im.isLocal && im.crateRoot == "std"
 
 def isVecTypeDecl (krate : Crate) (td : TypeDecl) : Bool :=
   td.itemMeta.diagnosticItem? == some "Vec" ||
@@ -51,7 +67,7 @@ def isSpinMutexTypeDecl (_krate : Crate) (td : TypeDecl) : Bool :=
   td.itemMeta.diagnosticItem? == some "SpinMutex" || td.itemMeta.shortName == "SpinMutex"
 
 /-- Layer-1 dictionary witness for a single trait clause (`Type 1`). -/
-inductive TraitClauseDict (Eff : _root_.ITree.Effect.{0}) (krate : MiniRust.LLBC.Crate)
+inductive TraitClauseDict (Eff : _root_.ITree.Effect.{0}) (krate : MiniRust.LLBC.Reg.Crate)
     {numTypes numConsts : Nat} (tyCarriers : Fin numTypes → Type)
     (constVals : Fin numConsts → Int) (layouts : Fin numTypes → RustLayout) : Type 1 where
   | empty
@@ -63,7 +79,7 @@ inductive TraitClauseDict (Eff : _root_.ITree.Effect.{0}) (krate : MiniRust.LLBC
 
 namespace TraitClauseDict
 section Accessors
-variable {Eff : _root_.ITree.Effect.{0}} {krate : MiniRust.LLBC.Crate}
+variable {Eff : _root_.ITree.Effect.{0}} {krate : MiniRust.LLBC.Reg.Crate}
   {numTypes numConsts : Nat} {tyCarriers : Fin numTypes → Type}
   {constVals : Fin numConsts → Int} {layouts : Fin numTypes → RustLayout}
 instance : Inhabited (TraitClauseDict Eff krate tyCarriers constVals layouts) := ⟨.empty⟩
@@ -88,7 +104,7 @@ def ofAssoc (traitDeclId : Option TraitDeclId := none) (assocTy : AssocTypeId �
 end Accessors
 end TraitClauseDict
 
-@[reducible] def TraitDictTupleAux (Eff : _root_.ITree.Effect.{0}) (krate : MiniRust.LLBC.Crate)
+@[reducible] def TraitDictTupleAux (Eff : _root_.ITree.Effect.{0}) (krate : MiniRust.LLBC.Reg.Crate)
     {numTypes numConsts : Nat} (tyCarriers : Fin numTypes → Type)
     (constVals : Fin numConsts → Int) (layouts : Fin numTypes → RustLayout) : Nat → Type 1
   | 0 => PUnit.{2}
@@ -96,13 +112,13 @@ end TraitClauseDict
   | n + 2 => PProd (TraitClauseDict Eff krate tyCarriers constVals layouts)
       (TraitDictTupleAux Eff krate tyCarriers constVals layouts (n + 1))
 
-@[reducible] def TraitDictTuple (Eff : _root_.ITree.Effect.{0}) (krate : MiniRust.LLBC.Crate)
-    (fd : MiniRust.LLBC.FunDecl) (tyCarriers : Fin fd.generics.numTypes → Type)
+@[reducible] def TraitDictTuple (Eff : _root_.ITree.Effect.{0}) (krate : MiniRust.LLBC.Reg.Crate)
+    (fd : MiniRust.LLBC.Reg.FunDecl) (tyCarriers : Fin fd.generics.numTypes → Type)
     (constVals : Fin fd.generics.numConsts → Int)
     (layouts : Fin fd.generics.numTypes → RustLayout) : Type 1 :=
   TraitDictTupleAux Eff krate tyCarriers constVals layouts fd.generics.numTraitClauses
 
-def TraitDictTupleAux.get? {Eff : _root_.ITree.Effect.{0}} {krate : MiniRust.LLBC.Crate}
+def TraitDictTupleAux.get? {Eff : _root_.ITree.Effect.{0}} {krate : MiniRust.LLBC.Reg.Crate}
     {numTypes numConsts : Nat} {tyCarriers : Fin numTypes → Type}
     {constVals : Fin numConsts → Int} {layouts : Fin numTypes → RustLayout} :
     ∀ (n : Nat), TraitDictTupleAux Eff krate tyCarriers constVals layouts n →
@@ -110,7 +126,7 @@ def TraitDictTupleAux.get? {Eff : _root_.ITree.Effect.{0}} {krate : MiniRust.LLB
   | 0, _, _ => none | 1, d, 0 => some d | 1, _, _ + 1 => none
   | _ + 2, ds, 0 => some ds.1 | n + 2, ds, k + 1 => TraitDictTupleAux.get? (n + 1) ds.2 k
 
-def resolveTraitDict? {Eff : _root_.ITree.Effect.{0}} {krate : MiniRust.LLBC.Crate}
+def resolveTraitDict? {Eff : _root_.ITree.Effect.{0}} {krate : MiniRust.LLBC.Reg.Crate}
     {numTypes numConsts : Nat} {tyCarriers : Fin numTypes → Type}
     {constVals : Fin numConsts → Int} {layouts : Fin numTypes → RustLayout}
     (clauseDict? : TraitClauseId → Option (TraitClauseDict Eff krate tyCarriers constVals layouts)) :
@@ -131,7 +147,7 @@ private def dagSubstLLBCConsts (cs : List Int) (ty : Ty) : Ty :=
   else substLLBCTy { types := [], constGenerics := cs.map dagIntToConstExpr, traitRefs := [], regions := [] } ty
 
 /-- Core Layer-1 carrier interpreter mapping `SymTy` to `Type 0`. -/
-def evalHiCarrierCore (Eff : _root_.ITree.Effect.{0}) (krate : MiniRust.LLBC.Crate)
+def evalHiCarrierCore (Eff : _root_.ITree.Effect.{0}) (krate : MiniRust.LLBC.Reg.Crate)
     {numTypes numConsts : Nat} (tyCarriers : Fin numTypes → Type)
     (constVals : Fin numConsts → Int) (layouts : Fin numTypes → RustLayout)
     (clauseDict? : TraitClauseId → Option (TraitClauseDict Eff krate tyCarriers constVals layouts))
@@ -210,7 +226,7 @@ decreasing_by
          SymTy.traitType.sizeOf_spec, SymTraitRef.builtinOrAuto.sizeOf_spec, SymTy.adt.sizeOf_spec] at *)
        omega))
 
-def evalHiCarrier {Eff : _root_.ITree.Effect.{0}} (krate : MiniRust.LLBC.Crate) (fd : MiniRust.LLBC.FunDecl)
+def evalHiCarrier {Eff : _root_.ITree.Effect.{0}} (krate : MiniRust.LLBC.Reg.Crate) (fd : MiniRust.LLBC.Reg.FunDecl)
     (tyCarriers : Fin fd.generics.numTypes → Type) (constVals : Fin fd.generics.numConsts → Int)
     {layouts : Fin fd.generics.numTypes → RustLayout}
     (dicts : TraitDictTuple Eff krate fd tyCarriers constVals layouts)
@@ -219,7 +235,7 @@ def evalHiCarrier {Eff : _root_.ITree.Effect.{0}} (krate : MiniRust.LLBC.Crate) 
     (TraitDictTupleAux.get? fd.generics.numTraitClauses dicts) adtMap fuel ty
 
 section EvalHiCarrierSimp
-variable {Eff : _root_.ITree.Effect.{0}} {krate : MiniRust.LLBC.Crate} {fd : MiniRust.LLBC.FunDecl}
+variable {Eff : _root_.ITree.Effect.{0}} {krate : MiniRust.LLBC.Reg.Crate} {fd : MiniRust.LLBC.Reg.FunDecl}
   {tyCarriers : Fin fd.generics.numTypes → Type} {constVals : Fin fd.generics.numConsts → Int}
   {layouts : Fin fd.generics.numTypes → RustLayout} {dicts : TraitDictTuple Eff krate fd tyCarriers constVals layouts}
 @[simp] theorem evalHiCarrier_uint (uty : UIntTy) :
@@ -362,7 +378,7 @@ def mainOutSlotTysAt (info : InferredSigSlots) (ρ : RegionVar) : List SymTy :=
   (if info.sig.nestedInnerRegions.contains ρ then info.sig.inputs.flatMap (SymTy.nestedMutInnerSlotsAt ρ) else []) ++
   outerChildSlotTysAt info ρ
 
-@[reducible] def ParamTuple {Eff : _root_.ITree.Effect.{0}} (krate : MiniRust.LLBC.Crate) (fd : MiniRust.LLBC.FunDecl)
+@[reducible] def ParamTuple {Eff : _root_.ITree.Effect.{0}} (krate : MiniRust.LLBC.Reg.Crate) (fd : MiniRust.LLBC.Reg.FunDecl)
     (tyCarriers : Fin fd.generics.numTypes → Type) (constVals : Fin fd.generics.numConsts → Int)
     {layouts : Fin fd.generics.numTypes → RustLayout} (dicts : TraitDictTuple Eff krate fd tyCarriers constVals layouts)
     (adtMap : AdtCarrierMap := fun _ _ _ => none) (aliasFuel : Nat := 64) : Type :=
@@ -370,7 +386,7 @@ def mainOutSlotTysAt (info : InferredSigSlots) (ρ : RegionVar) : List SymTy :=
   | some info => rightProdType (info.sig.inputs.map (evalHiCarrier krate fd tyCarriers constVals dicts · adtMap))
   | none => Unit
 
-@[reducible] def BackSlotClosure (Eff : _root_.ITree.Effect.{0}) (krate : MiniRust.LLBC.Crate) (fd : MiniRust.LLBC.FunDecl)
+@[reducible] def BackSlotClosure (Eff : _root_.ITree.Effect.{0}) (krate : MiniRust.LLBC.Reg.Crate) (fd : MiniRust.LLBC.Reg.FunDecl)
     (tyCarriers : Fin fd.generics.numTypes → Type) (constVals : Fin fd.generics.numConsts → Int)
     {layouts : Fin fd.generics.numTypes → RustLayout} (dicts : TraitDictTuple Eff krate fd tyCarriers constVals layouts)
     (inSlots outSlots : List SymTy) (adtMap : AdtCarrierMap := fun _ _ _ => none) : Type :=
@@ -378,7 +394,7 @@ def mainOutSlotTysAt (info : InferredSigSlots) (ρ : RegionVar) : List SymTy :=
     _root_.ITree.ITree (MiniRust.Iris.termE ⊕ₑ Eff)
       (rightProdType (outSlots.map (evalHiCarrier krate fd tyCarriers constVals dicts · adtMap)))
 
-@[reducible] def BackRegionClosure (Eff : _root_.ITree.Effect.{0}) (krate : MiniRust.LLBC.Crate) (fd : MiniRust.LLBC.FunDecl)
+@[reducible] def BackRegionClosure (Eff : _root_.ITree.Effect.{0}) (krate : MiniRust.LLBC.Reg.Crate) (fd : MiniRust.LLBC.Reg.FunDecl)
     (tyCarriers : Fin fd.generics.numTypes → Type) (constVals : Fin fd.generics.numConsts → Int)
     {layouts : Fin fd.generics.numTypes → RustLayout} (dicts : TraitDictTuple Eff krate fd tyCarriers constVals layouts)
     (info : InferredSigSlots) (ρ : RegionVar) (adtMap : AdtCarrierMap := fun _ _ _ => none) : Type :=
@@ -387,13 +403,13 @@ def mainOutSlotTysAt (info : InferredSigSlots) (ρ : RegionVar) : List SymTy :=
     BackSlotClosure Eff krate fd tyCarriers constVals dicts (mainInSlotTysAt info ρ) (mainOutSlotTysAt info ρ) adtMap
   else BackSlotClosure Eff krate fd tyCarriers constVals dicts (mainInSlotTysAt info ρ) (mainOutSlotTysAt info ρ) adtMap
 
-@[reducible] def BackClosureTuple (Eff : _root_.ITree.Effect.{0}) (krate : MiniRust.LLBC.Crate) (fd : MiniRust.LLBC.FunDecl)
+@[reducible] def BackClosureTuple (Eff : _root_.ITree.Effect.{0}) (krate : MiniRust.LLBC.Reg.Crate) (fd : MiniRust.LLBC.Reg.FunDecl)
     (tyCarriers : Fin fd.generics.numTypes → Type) (constVals : Fin fd.generics.numConsts → Int)
     {layouts : Fin fd.generics.numTypes → RustLayout} (dicts : TraitDictTuple Eff krate fd tyCarriers constVals layouts)
     (info : InferredSigSlots) (adtMap : AdtCarrierMap := fun _ _ _ => none) : Type :=
   rightProdType (info.outlivesDagOrder.map (BackRegionClosure Eff krate fd tyCarriers constVals dicts info · adtMap))
 
-@[reducible] def ReturnAndBackTuple (Eff : _root_.ITree.Effect.{0}) (krate : MiniRust.LLBC.Crate) (fd : MiniRust.LLBC.FunDecl)
+@[reducible] def ReturnAndBackTuple (Eff : _root_.ITree.Effect.{0}) (krate : MiniRust.LLBC.Reg.Crate) (fd : MiniRust.LLBC.Reg.FunDecl)
     (tyCarriers : Fin fd.generics.numTypes → Type) (constVals : Fin fd.generics.numConsts → Int)
     {layouts : Fin fd.generics.numTypes → RustLayout} (dicts : TraitDictTuple Eff krate fd tyCarriers constVals layouts)
     (adtMap : AdtCarrierMap := fun _ _ _ => none) (aliasFuel : Nat := 64) : Type :=
@@ -404,7 +420,7 @@ def mainOutSlotTysAt (info : InferredSigSlots) (ρ : RegionVar) : List SymTy :=
   | none => Unit
 
 /-- Polymorphic Layer-1 `ITree` model of `fd` (`AENEAS_LLBC_PORT_PLAN.md` §5.2.3). -/
-def PolyFnITreeModel (Eff : _root_.ITree.Effect.{0}) (krate : MiniRust.LLBC.Crate) (fd : MiniRust.LLBC.FunDecl)
+def PolyFnITreeModel (Eff : _root_.ITree.Effect.{0}) (krate : MiniRust.LLBC.Reg.Crate) (fd : MiniRust.LLBC.Reg.FunDecl)
     (adtMap : AdtCarrierMap := fun _ _ _ => none) (aliasFuel : Nat := 64) : Type 1 :=
   ∀ (tyCarriers : Fin fd.generics.numTypes → Type) (constVals : Fin fd.generics.numConsts → Int)
     (layouts : Fin fd.generics.numTypes → RustLayout) (dicts : TraitDictTuple Eff krate fd tyCarriers constVals layouts),
@@ -519,7 +535,7 @@ mutual
     | box {τ : SymTy} {v : SymVal} {A_in P_in : RegionVar → List AbsProjEntry} {S_in : List (LLBC.Loan × SymTy)}
         (hbor : τ.hasBorrows = true) (hinner : ProjOutputDag Ω τ v A_in P_in S_in) :
         ProjOutputDag Ω (.box τ) (.box v) A_in P_in S_in
-    | pattern {τ : SymTy} {pat : TypePattern} {v : SymVal} {A_in P_in : RegionVar → List AbsProjEntry}
+    | pattern {τ : SymTy} {pat : TcbTypePattern} {v : SymVal} {A_in P_in : RegionVar → List AbsProjEntry}
         {S_in : List (LLBC.Loan × SymTy)} (hbor : τ.hasBorrows = true) (hinner : ProjOutputDag Ω τ v A_in P_in S_in) :
         ProjOutputDag Ω (.pattern τ pat) v A_in P_in S_in
     | sharedStatic {τ : SymTy} {ℓ : LLBC.Loan} (hnoBor : τ.hasBorrows = false) (hfreshLoan : Ω.LoanFresh ℓ) :
@@ -573,7 +589,7 @@ mutual
         InitExternDag Ω (.tuple τs) A P
     | box {τ : SymTy} {A_in P_in : RegionVar → List AbsProjEntry} (hbor : τ.hasBorrows = true)
         (hinner : InitExternDag Ω τ A_in P_in) : InitExternDag Ω (.box τ) A_in P_in
-    | pattern {τ : SymTy} {pat : TypePattern} {A_in P_in : RegionVar → List AbsProjEntry}
+    | pattern {τ : SymTy} {pat : TcbTypePattern} {A_in P_in : RegionVar → List AbsProjEntry}
         (hbor : τ.hasBorrows = true) (hinner : InitExternDag Ω τ A_in P_in) : InitExternDag Ω (.pattern τ pat) A_in P_in
     | sharedStatic {τ : SymTy} (hnoBor : τ.hasBorrows = false) :
         InitExternDag Ω (.ref .erased τ .Shared) (fun _ => []) (fun _ => [])
@@ -1978,7 +1994,7 @@ mutual
     | box {τ : SymTy} {v : SymVal} {A P : RegionVar → List AbsProjEntry} {S : List (LLBC.Loan × SymTy)}
         (hbor : τ.hasBorrows = true) (hinner : RetProjDag krate opaqueAdts Ω τ v A P S) :
         RetProjDag krate opaqueAdts Ω (.box τ) (.box v) A P S
-    | pattern {τ : SymTy} {pat : TypePattern} {v : SymVal} {A P : RegionVar → List AbsProjEntry}
+    | pattern {τ : SymTy} {pat : TcbTypePattern} {v : SymVal} {A P : RegionVar → List AbsProjEntry}
         {S : List (LLBC.Loan × SymTy)} (hbor : τ.hasBorrows = true) (hinner : RetProjDag krate opaqueAdts Ω τ v A P S) :
         RetProjDag krate opaqueAdts Ω (.pattern τ pat) v A P S
     | sharedStatic {τ : SymTy} {ℓ : LLBC.Loan} (hnoBor : τ.hasBorrows = false) (hstat : Ω.getStaticLoan? ℓ = some τ) :
@@ -2848,14 +2864,14 @@ private abbrev u64Sym : SymTy := .scalar (.Integer (.Unsigned .U64))
 private abbrev boolSym : SymTy := .scalar .Bool
 private abbrev r0 : RegionVar := .free 0
 private abbrev r1 : RegionVar := .free 1
-private abbrev u64LLBC : MiniRust.LLBC.Ty := .Scalar (.Integer (.Unsigned .U64))
-private abbrev boolLLBC : MiniRust.LLBC.Ty := .Scalar .Bool
+private abbrev u64LLBC : MiniRust.LLBC.Reg.Ty := .Scalar (.Integer (.Unsigned .U64))
+private abbrev boolLLBC : MiniRust.LLBC.Reg.Ty := .Scalar .Bool
 
-private def emptyTestCrate : MiniRust.LLBC.Crate :=
+private def emptyTestCrate : MiniRust.LLBC.Reg.Crate :=
   { crateName := "dag_sig_test", targets := [], typeDecls := #[], funDecls := #[],
     globalDecls := #[], traitDecls := #[], traitImpls := #[] }
 
-private def chooseOutlivesFd : MiniRust.LLBC.FunDecl :=
+private def chooseOutlivesFd : MiniRust.LLBC.Reg.FunDecl :=
   { id := 0, itemMeta := { name := "choose_outlives", shortName := "choose_outlives" }
     generics :=
       { numRegions := 2
@@ -2874,7 +2890,7 @@ private def chooseOutlivesFd : MiniRust.LLBC.FunDecl :=
                   , { index := 4, ty := u64LLBC } ]
         body := { statements := [.Return] } } }
 
-private def assocTypeFd : MiniRust.LLBC.FunDecl :=
+private def assocTypeFd : MiniRust.LLBC.Reg.FunDecl :=
   { id := 1, itemMeta := { name := "assoc_id", shortName := "assoc_id" }
     generics := { numTypes := 1, numTraitClauses := 1 }
     signature :=
@@ -2888,10 +2904,10 @@ private example : PolyFnITreeModel EmptyE emptyTestCrate assocTypeFd :=
     pure (cast h x)
 
 private example :
-    let vecDecl : MiniRust.LLBC.TypeDecl :=
+    let vecDecl : MiniRust.LLBC.Reg.TypeDecl :=
       { id := 0, itemMeta := { name := "alloc::vec::Vec", shortName := "Vec", diagnosticItem? := some "Vec" }
         generics := {}, kind := .Opaque, layouts := [], monoLayouts := [] }
-    let vecCrate : MiniRust.LLBC.Crate := { emptyTestCrate with typeDecls := #[some vecDecl] }
+    let vecCrate : MiniRust.LLBC.Reg.Crate := { emptyTestCrate with typeDecls := #[some vecDecl] }
     let d : TraitClauseDict EmptyE vecCrate (fun _ => Nat) (fun _ => 0) (fun _ => default) :=
       TraitClauseDict.ofAssoc (assocTy := fun _ => String)
     evalHiCarrier vecCrate assocTypeFd (fun _ => Nat) (fun _ => 0) d (.adt 0 [] [u64Sym] [] []) = List U64 ∧
@@ -2938,9 +2954,9 @@ private def testChooseFinal : Bool :=
 
 private example : testChooseFinal = true := by cbv
 
-private def dupShrFd : MiniRust.LLBC.FunDecl :=
-  let r0LLBC : MiniRust.LLBC.Region := .Var { depth := 0, id := 0, isFree := true }
-  let shrU64 : MiniRust.LLBC.Ty := .Ref u64LLBC .Shared r0LLBC
+private def dupShrFd : MiniRust.LLBC.Reg.FunDecl :=
+  let r0LLBC : MiniRust.LLBC.Reg.Region := .Var { depth := 0, id := 0, isFree := true }
+  let shrU64 : MiniRust.LLBC.Reg.Ty := .Ref u64LLBC .Shared r0LLBC
   { id := 2, itemMeta := { name := "dup_shr", shortName := "dup_shr" }
     generics := { numRegions := 1 }
     signature :=
@@ -2973,5 +2989,43 @@ private example :
     checkFinalSymDropGlue? (.tuple [u64Sym, .ref r0 u64Sym .Mut]) 3 v_init Ω' = true := by cbv
 
 end SanityChecks
+
+/-! ## Section 11: Computable `ProjSlotTyCoherent` Post-State Guard -/
+
+/-- Collect all `(σ, τ)` pairs of `.symB σ τ` sub-values inside `v`. -/
+def symBPairsInVal : SymVal → List (SymId × SymTy)
+  | .symB σ τ => [(σ, τ)]
+  | .box inner | .borrowMut _ inner | .loanShr _ inner => symBPairsInVal inner
+  | .tuple fs | .variant _ _ _ fs | .array _ fs | .slice _ fs =>
+    fs.attach.flatMap fun ⟨f, hf⟩ =>
+      have := list_mem_sizeOf_lt hf
+      symBPairsInVal f
+  | _ => []
+termination_by v => sizeOf v
+
+/-- Collect all `(σ, r, τ)` projector-slot triples in `Ω` (from `.projLoans`/`.projBorrows`/`.symProj`
+    entries in `Ω.abs` and `.symB σ τ` values in `locals`/`anons`/`abs`). -/
+def projTriplesOfState (Ω : SymState) : List (SymId × RegionVar × SymTy) :=
+  let fromAbsEntries := Ω.abs.flatMap fun A => A.entries.flatMap fun
+    | .projLoans σ τ rs | .projBorrows σ τ rs | .symProj σ τ rs _ => rs.map (σ, ·, τ)
+    | .borrowMut _ v | .loanShr _ v =>
+      (symBPairsInVal v).flatMap fun (σ, τ) => τ.allRegions.map (σ, ·, τ)
+    | _ => []
+  let fromLocals := Ω.locals.toList.flatMap fun (_, s) =>
+    match s with
+    | .dead _ => []
+    | .live v => (symBPairsInVal v).flatMap fun (σ, τ) => τ.allRegions.map (σ, ·, τ)
+  let fromAnons := Ω.anons.toList.flatMap fun (_, v) =>
+    (symBPairsInVal v).flatMap fun (σ, τ) => τ.allRegions.map (σ, ·, τ)
+  fromAbsEntries ++ fromLocals ++ fromAnons
+
+/-- Computable post-state `ProjSlotTyCoherent` guard ensuring any two projector/`.symB` occurrences
+    of `(σ, r)` in `Ω` with `eqReg τ₁ τ₂ = true` agree on `giveBackSlotTy? [r]`. -/
+def checkProjSlotTyCoherentWith (eqReg : SymTy → SymTy → Bool) (Ω : SymState) : Bool :=
+  let ts := projTriplesOfState Ω
+  ts.all fun (σ₁, r₁, τ₁) =>
+    ts.all fun (σ₂, r₂, τ₂) =>
+      !(σ₁ == σ₂ && r₁ == r₂ && eqReg τ₁ τ₂) ||
+      (τ₁.giveBackSlotTy? [r₁] == τ₂.giveBackSlotTy? [r₂])
 
 end Aeneas.Sym

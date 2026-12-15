@@ -364,19 +364,17 @@ mutual
       | .Array e1 l1, .Array e2 l2 => llbcTyEqAux e1 e2 fuel' && llbcConstExprEqAux l1 l2 fuel'
       | .Slice e1, .Slice e2 => llbcTyEqAux e1 e2 fuel'
       | .Adt r1, .Adt r2 => llbcTypeDeclRefEqAux r1 r2 fuel'
-      | .Ref p1 k1 r1, .Ref p2 k2 r2 =>
-        llbcTyEqAux p1 p2 fuel' && llbcRefKindEq k1 k2 && llbcRegionEqAux r1 r2 fuel'
+      | .Ref p1 k1, .Ref p2 k2 =>
+        llbcTyEqAux p1 p2 fuel' && llbcRefKindEq k1 k2
       | .RawPtr p1 k1, .RawPtr p2 k2 => llbcTyEqAux p1 p2 fuel' && llbcRefKindEq k1 k2
       | .FnDef f1, .FnDef f2 => llbcFnPtrEqAux f1 f2 fuel'
-      | .FnPtr a1 r1 v1 ins1 out1 br1 ols1, .FnPtr a2 r2 v2 ins2 out2 br2 ols2 =>
+      | .FnPtr a1 r1 v1 ins1 out1 br1, .FnPtr a2 r2 v2 ins2 out2 br2 =>
         a1 == a2 &&
         (match r1, r2 with | none, none => true | some x, some y => llbcTyEqAux x y fuel' | _, _ => false) &&
         v1 == v2 &&
         all2Bool (llbcTyEqAux · · fuel') ins1 ins2 &&
         (match out1, out2 with | none, none => true | some x, some y => llbcTyEqAux x y fuel' | _, _ => false) &&
-        br1 == br2 &&
-        all2Bool (fun (x1, y1) (x2, y2) =>
-          llbcRegionEqAux x1 x2 fuel' && llbcRegionEqAux y1 y2 fuel') ols1 ols2
+        br1 == br2
       | .DynTrait t1 as1 cs1 aas1, .DynTrait t2 as2 cs2 aas2 =>
         t1 == t2 &&
         all2Bool (fun (t1, a1, cs1, o1) (t2, a2, cs2, o2) =>
@@ -398,30 +396,13 @@ mutual
       | _, _ => false
   termination_by structural fuel
 
-  def llbcRegionEqAux (r1 r2 : MiniRust.LLBC.Region) (fuel : Nat) : Bool :=
-    match fuel with
-    | 0 => false
-    | fuel' + 1 =>
-      match r1, r2 with
-      | .Static, .Static => true
-      | .Var v1, .Var v2 => llbcDbVarEq v1 v2
-      | .Body id1, .Body id2 => id1 == id2
-      | .Lub t1, .Lub t2 => llbcTyEqAux t1 t2 fuel'
-      | .Llo t1, .Llo t2 => llbcTyEqAux t1 t2 fuel'
-      | .Intersection a1 b1, .Intersection a2 b2 =>
-        llbcRegionEqAux a1 a2 fuel' && llbcRegionEqAux b1 b2 fuel'
-      | .Erased, .Erased => true
-      | _, _ => false
-  termination_by structural fuel
-
   def llbcGenericArgsEqAux (g1 g2 : MiniRust.LLBC.GenericArgs) (fuel : Nat) : Bool :=
     match fuel with
     | 0 => false
     | fuel' + 1 =>
       all2Bool (llbcTyEqAux · · fuel') g1.types g2.types &&
       all2Bool (llbcConstExprEqAux · · fuel') g1.constGenerics g2.constGenerics &&
-      all2Bool (llbcTraitRefEqAux · · fuel') g1.traitRefs g2.traitRefs &&
-      all2Bool (llbcRegionEqAux · · fuel') g1.regions g2.regions
+      all2Bool (llbcTraitRefEqAux · · fuel') g1.traitRefs g2.traitRefs
   termination_by structural fuel
 
   def llbcTypeDeclRefEqAux (r1 r2 : MiniRust.LLBC.TypeDeclRef) (fuel : Nat) : Bool :=
@@ -513,7 +494,6 @@ mutual
 end
 
 def llbcTyEq (a b : MiniRust.LLBC.Ty) : Bool := llbcTyEqAux a b 64
-def llbcRegionEq (a b : MiniRust.LLBC.Region) : Bool := llbcRegionEqAux a b 64
 def llbcTyListEq : List MiniRust.LLBC.Ty → List MiniRust.LLBC.Ty → Bool := all2Bool llbcTyEq
 def llbcFnPtrEq (a b : MiniRust.LLBC.FnPtr) : Bool := llbcFnPtrEqAux a b 64
 def llbcConstExprEq (a b : MiniRust.LLBC.ConstExpr) : Bool := llbcConstExprEqAux a b 64
@@ -524,7 +504,6 @@ def llbcGenericArgsEq (a b : MiniRust.LLBC.GenericArgs) : Bool := llbcGenericArg
 
 private theorem llbcStructuralEqFuel_sound : ∀ fuel,
     (∀ a b, llbcTyEqAux a b fuel = true → a = b) ∧
-    (∀ a b, llbcRegionEqAux a b fuel = true → a = b) ∧
     (∀ a b, llbcGenericArgsEqAux a b fuel = true → a = b) ∧
     (∀ a b, llbcTypeDeclRefEqAux a b fuel = true → a = b) ∧
     (∀ a b, llbcTypePatternEqAux a b fuel = true → a = b) ∧
@@ -532,7 +511,6 @@ private theorem llbcStructuralEqFuel_sound : ∀ fuel,
     (∀ a b, llbcFnPtrEqAux a b fuel = true → a = b) ∧
     (∀ a b, llbcConstExprEqAux a b fuel = true → a = b)
   | 0 => ⟨fun _ _ h => by simp [llbcTyEqAux] at h,
-          fun _ _ h => by simp [llbcRegionEqAux] at h,
           fun _ _ h => by simp [llbcGenericArgsEqAux] at h,
           fun _ _ h => by simp [llbcTypeDeclRefEqAux] at h,
           fun _ _ h => by simp [llbcTypePatternEqAux] at h,
@@ -540,25 +518,20 @@ private theorem llbcStructuralEqFuel_sound : ∀ fuel,
           fun _ _ h => by simp [llbcFnPtrEqAux] at h,
           fun _ _ h => by simp [llbcConstExprEqAux] at h⟩
   | fuel' + 1 => by
-    obtain ⟨ihTy, ihReg, ihGa, ihRef, ihPat, ihTr, ihFn, ihC⟩ := llbcStructuralEqFuel_sound fuel'
-    refine ⟨?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_⟩
+    obtain ⟨ihTy, ihGa, ihRef, ihPat, ihTr, ihFn, ihC⟩ := llbcStructuralEqFuel_sound fuel'
+    refine ⟨?_, ?_, ?_, ?_, ?_, ?_, ?_⟩
     · intro a b h
       cases a <;> cases b <;> simp only [llbcTyEqAux, Bool.and_eq_true, beq_iff_eq] at h
       case Scalar.Scalar => rw [llbcScalarTyEq_sound h]
       case Array.Array => rw [ihTy _ _ h.1, ihC _ _ h.2]
       case Slice.Slice => rw [ihTy _ _ h]
       case Adt.Adt => rw [ihRef _ _ h]
-      case Ref.Ref => rw [ihTy _ _ h.1.1, llbcRefKindEq_sound h.1.2, ihReg _ _ h.2]
+      case Ref.Ref => rw [ihTy _ _ h.1, llbcRefKindEq_sound h.2]
       case RawPtr.RawPtr => rw [ihTy _ _ h.1, llbcRefKindEq_sound h.2]
       case FnDef.FnDef => rw [ihFn _ _ h]
       case FnPtr.FnPtr =>
-        rcases h with ⟨⟨⟨⟨⟨⟨rfl, ho⟩, rfl⟩, hins⟩, hout⟩, rfl⟩, hols⟩
-        have holsEq : ∀ (x y : MiniRust.LLBC.Region × MiniRust.LLBC.Region),
-            (llbcRegionEqAux x.1 y.1 fuel' && llbcRegionEqAux x.2 y.2 fuel') = true → x = y := by
-          rintro ⟨x1, y1⟩ ⟨x2, y2⟩ hx
-          simp only [Bool.and_eq_true] at hx
-          rw [ihReg _ _ hx.1, ihReg _ _ hx.2]
-        rw [all2Bool_eq ihTy hins, all2Bool_eq holsEq hols]
+        rcases h with ⟨⟨⟨⟨⟨rfl, ho⟩, rfl⟩, hins⟩, hout⟩, rfl⟩
+        rw [all2Bool_eq ihTy hins]
         congr 1
         · split at ho <;> simp_all; exact ihTy _ _ ho
         · split at hout <;> simp_all; exact ihTy _ _ hout
@@ -594,21 +567,10 @@ private theorem llbcStructuralEqFuel_sound : ∀ fuel,
       case PtrMetadata.PtrMetadata => rw [ihTy _ _ h]
       case Error.Error => subst h; rfl
       all_goals cases h
-    · intro r1 r2 h
-      cases r1 <;> cases r2 <;> simp only [llbcRegionEqAux, Bool.and_eq_true, beq_iff_eq] at h
-      case Static.Static => rfl
-      case Var.Var => rw [llbcDbVarEq_sound h]
-      case Body.Body => subst h; rfl
-      case Lub.Lub => rw [ihTy _ _ h]
-      case Llo.Llo => rw [ihTy _ _ h]
-      case Intersection.Intersection => rw [ihReg _ _ h.1, ihReg _ _ h.2]
-      case Erased.Erased => rfl
-      all_goals cases h
     · intro g1 g2 h
       cases g1; cases g2
       simp only [llbcGenericArgsEqAux, Bool.and_eq_true] at h
-      rw [all2Bool_eq ihTy h.1.1.1, all2Bool_eq ihC h.1.1.2, all2Bool_eq ihTr h.1.2,
-        all2Bool_eq ihReg h.2]
+      rw [all2Bool_eq ihTy h.1.1, all2Bool_eq ihC h.1.2, all2Bool_eq ihTr h.2]
     · intro r1 r2 h
       cases r1; cases r2
       simp only [llbcTypeDeclRefEqAux, Bool.and_eq_true, beq_iff_eq] at h
@@ -703,145 +665,12 @@ private theorem llbcStructuralEqFuel_sound : ∀ fuel,
 theorem llbcTyEq_sound {a b : MiniRust.LLBC.Ty} (h : llbcTyEq a b = true) : a = b :=
   (llbcStructuralEqFuel_sound 64).1 a b h
 
-theorem llbcRegionEq_sound {a b : MiniRust.LLBC.Region} (h : llbcRegionEq a b = true) : a = b :=
-  (llbcStructuralEqFuel_sound 64).2.1 a b h
-
 theorem llbcGenericArgsEq_sound {a b : MiniRust.LLBC.GenericArgs}
     (h : llbcGenericArgsEq a b = true) : a = b :=
-  (llbcStructuralEqFuel_sound 64).2.2.1 a b h
+  (llbcStructuralEqFuel_sound 64).2.1 a b h
 
-mutual
-  /-- Total fuel-structural region eraser on `MiniRust.LLBC.Ty`, replacing every `.Ref` region
-      with `.Erased`, clearing `GenericArgs.regions`, and clearing `.FnPtr` `regionsOutlive`. -/
-  def llbcEraseRegionsTyAux (t : MiniRust.LLBC.Ty) (fuel : Nat) : MiniRust.LLBC.Ty :=
-    match fuel with
-    | 0 => t
-    | fuel' + 1 =>
-      match t with
-      | .Scalar s => .Scalar s
-      | .Array e l => .Array (llbcEraseRegionsTyAux e fuel') (llbcEraseRegionsConstExprAux l fuel')
-      | .Slice e => .Slice (llbcEraseRegionsTyAux e fuel')
-      | .Adt r => .Adt (llbcEraseRegionsTypeDeclRefAux r fuel')
-      | .Ref p k _ => .Ref (llbcEraseRegionsTyAux p fuel') k .Erased
-      | .RawPtr p k => .RawPtr (llbcEraseRegionsTyAux p fuel') k
-      | .FnDef f => .FnDef (llbcEraseRegionsFnPtrAux f fuel')
-      | .FnPtr abi recv? isVar ins out? br _ =>
-        .FnPtr abi (recv?.map (llbcEraseRegionsTyAux · fuel')) isVar
-          (ins.map (llbcEraseRegionsTyAux · fuel')) (out?.map (llbcEraseRegionsTyAux · fuel')) br []
-      | .DynTrait tid as_ cs aas =>
-        .DynTrait tid
-          (as_.map fun (t1, a1, cs1, o1) => (t1, a1, cs1, o1.map (llbcEraseRegionsTyAux · fuel')))
-          cs
-          (aas.map fun x => x.map fun (ts1, cs1) =>
-            (ts1.map (llbcEraseRegionsTyAux · fuel'), cs1.map (llbcEraseRegionsConstExprAux · fuel')))
-      | .Pattern b p => .Pattern (llbcEraseRegionsTyAux b fuel') (llbcEraseRegionsTypePatternAux p fuel')
-      | .Never => .Never
-      | .TypeVar v => .TypeVar v
-      | .TraitType tr aid g =>
-        .TraitType (llbcEraseRegionsTraitRefAux tr fuel') aid (llbcEraseRegionsGenericArgsAux g fuel')
-      | .PtrMetadata p => .PtrMetadata (llbcEraseRegionsTyAux p fuel')
-      | .Error m => .Error m
-  termination_by structural fuel
-
-  def llbcEraseRegionsGenericArgsAux (g : MiniRust.LLBC.GenericArgs) (fuel : Nat) : MiniRust.LLBC.GenericArgs :=
-    match fuel with
-    | 0 => g
-    | fuel' + 1 =>
-      { regions := []
-        types := g.types.map (llbcEraseRegionsTyAux · fuel')
-        constGenerics := g.constGenerics.map (llbcEraseRegionsConstExprAux · fuel')
-        traitRefs := g.traitRefs.map (llbcEraseRegionsTraitRefAux · fuel') }
-  termination_by structural fuel
-
-  def llbcEraseRegionsTypeDeclRefAux (r : MiniRust.LLBC.TypeDeclRef) (fuel : Nat) : MiniRust.LLBC.TypeDeclRef :=
-    match fuel with
-    | 0 => r
-    | fuel' + 1 => { r with generics := llbcEraseRegionsGenericArgsAux r.generics fuel' }
-  termination_by structural fuel
-
-  def llbcEraseRegionsTypePatternAux (p : MiniRust.LLBC.TypePattern) (fuel : Nat) : MiniRust.LLBC.TypePattern :=
-    match fuel with
-    | 0 => p
-    | fuel' + 1 =>
-      match p with
-      | .NotNull => .NotNull
-      | .Range lo hi =>
-        .Range (lo.map (llbcEraseRegionsConstExprAux · fuel')) (hi.map (llbcEraseRegionsConstExprAux · fuel'))
-      | .OrPattern ps => .OrPattern (ps.map (llbcEraseRegionsTypePatternAux · fuel'))
-      | .Other m => .Other m
-  termination_by structural fuel
-
-  def llbcEraseRegionsTraitRefAux (tr : MiniRust.LLBC.TraitRef) (fuel : Nat) : MiniRust.LLBC.TraitRef :=
-    match fuel with
-    | 0 => tr
-    | fuel' + 1 =>
-      let kind' : MiniRust.LLBC.TraitRefKind :=
-        match tr.kind with
-        | .TraitImpl r => .TraitImpl { r with generics := llbcEraseRegionsGenericArgsAux r.generics fuel' }
-        | .Clause v => .Clause v
-        | .ParentClause b c => .ParentClause (llbcEraseRegionsTraitRefAux b fuel') c
-        | .ItemClause b a c g =>
-          .ItemClause (llbcEraseRegionsTraitRefAux b fuel') a c (llbcEraseRegionsGenericArgsAux g fuel')
-        | .SelfId => .SelfId
-        | .BuiltinOrAuto n ps as_ bc =>
-          .BuiltinOrAuto n (ps.map (llbcEraseRegionsTraitRefAux · fuel'))
-            (as_.map fun (aid, ty) => (aid, llbcEraseRegionsTyAux ty fuel')) bc
-        | .Dyn => .Dyn
-        | .Unknown m => .Unknown m
-      { tr with kind := kind', traitGenerics := llbcEraseRegionsGenericArgsAux tr.traitGenerics fuel' }
-  termination_by structural fuel
-
-  def llbcEraseRegionsFnPtrAux (f : MiniRust.LLBC.FnPtr) (fuel : Nat) : MiniRust.LLBC.FnPtr :=
-    match fuel with
-    | 0 => f
-    | fuel' + 1 =>
-      let kind' : MiniRust.LLBC.FnId :=
-        match f.kind with
-        | .Fun i => .Fun i
-        | .Trait tr m => .Trait (llbcEraseRegionsTraitRefAux tr fuel') m
-        | .Builtin b => .Builtin b
-      { kind := kind', generics := llbcEraseRegionsGenericArgsAux f.generics fuel' }
-  termination_by structural fuel
-
-  def llbcEraseRegionsConstExprAux (c : MiniRust.LLBC.ConstExpr) (fuel : Nat) : MiniRust.LLBC.ConstExpr :=
-    match fuel with
-    | 0 => c
-    | fuel' + 1 =>
-      let kind' : MiniRust.LLBC.ConstExprKind :=
-        match c.kind with
-        | .Bool b => .Bool b
-        | .Integer v => .Integer v
-        | .Char ch => .Char ch
-        | .Float n => .Float n
-        | .Str s => .Str s
-        | .ByteStr bs => .ByteStr bs
-        | .FnDef fn => .FnDef (llbcEraseRegionsFnPtrAux fn fuel')
-        | .FnPtr fn => .FnPtr (llbcEraseRegionsFnPtrAux fn fuel')
-        | .PtrNoProvenance a => .PtrNoProvenance a
-        | .Var v => .Var v
-        | .Global id g => .Global id (llbcEraseRegionsGenericArgsAux g fuel')
-        | .SizeOf ty => .SizeOf (llbcEraseRegionsTyAux ty fuel')
-        | .AlignOf ty => .AlignOf (llbcEraseRegionsTyAux ty fuel')
-        | .OffsetOf r v f => .OffsetOf (llbcEraseRegionsTypeDeclRefAux r fuel') v f
-        | .Discriminant r v => .Discriminant (llbcEraseRegionsTypeDeclRefAux r fuel') v
-        | .RawMemory bs rel => .RawMemory bs rel
-        | .RefGlobal id g => .RefGlobal id (llbcEraseRegionsGenericArgsAux g fuel')
-        | .VTableRef tr => .VTableRef (llbcEraseRegionsTraitRefAux tr fuel')
-        | .Adt v fs => .Adt v (fs.map (llbcEraseRegionsConstExprAux · fuel'))
-        | .Repeat v n => .Repeat (llbcEraseRegionsConstExprAux v fuel') (llbcEraseRegionsConstExprAux n fuel')
-        | .Call fn as_ => .Call (llbcEraseRegionsFnPtrAux fn fuel') (as_.map (llbcEraseRegionsConstExprAux · fuel'))
-        | .TraitConst tr cid => .TraitConst (llbcEraseRegionsTraitRefAux tr fuel') cid
-        | .Cast inner => .Cast (llbcEraseRegionsConstExprAux inner fuel')
-        | .TypeId ty => .TypeId (llbcEraseRegionsTyAux ty fuel')
-        | .Opaque m => .Opaque m
-      { kind := kind', ty := llbcEraseRegionsTyAux c.ty fuel' }
-  termination_by structural fuel
-end
-
-/-- Erase all regions inside an LLBC type (`Ref` regions → `.Erased`, `GenericArgs.regions` → `[]`,
-    `FnPtr.regionsOutlive` → `[]`). -/
-def _root_.MiniRust.LLBC.Ty.eraseRegions (t : MiniRust.LLBC.Ty) : MiniRust.LLBC.Ty :=
-  llbcEraseRegionsTyAux t 64
+/-- In the reduced TCB, `MiniRust.LLBC.Ty` is already region-free, so `eraseRegions` is `id`. -/
+def _root_.MiniRust.LLBC.Ty.eraseRegions (t : MiniRust.LLBC.Ty) : MiniRust.LLBC.Ty := t
 
 /-- Region-erased structural equality on `MiniRust.LLBC.Ty` (`[P1-A1]`). -/
 def llbcTyEqModRegions (a b : MiniRust.LLBC.Ty) : Bool :=
@@ -941,7 +770,7 @@ def isFnTraitFunDeclPure (krate : MiniRust.LLBC.Crate) (fd : MiniRust.LLBC.FunDe
 def isFnTraitVTableFnPtrPure (krate : MiniRust.LLBC.Crate)
     (recvTy? : Option MiniRust.LLBC.Ty) : Bool :=
   match recvTy? with
-  | some (.Ref (.DynTrait (some tid) _ _ _) _ _)
+  | some (.Ref (.DynTrait (some tid) _ _ _) _)
   | some (.RawPtr (.DynTrait (some tid) _ _ _) _) => isFnTraitDeclPure krate tid
   | _ => false
 
@@ -991,7 +820,7 @@ def unwrapPatternTy : MiniRust.LLBC.Ty → MiniRust.LLBC.Ty
   | t => t
 
 def derefPointeeTy? (krate : MiniRust.LLBC.Crate) : MiniRust.LLBC.Ty → Option MiniRust.LLBC.Ty
-  | .Ref pt _ _ | .RawPtr pt _ => some pt
+  | .Ref pt _ | .RawPtr pt _ => some pt
   | .Pattern inner _ => derefPointeeTy? krate inner
   | ty@(.Adt ref) =>
     if isLoweredBoxTy krate ty || isNonNullTy krate ty then ref.generics.types.head? else none
@@ -1002,13 +831,13 @@ def operandTy : MiniRust.LLBC.Operand → MiniRust.LLBC.Ty
   | .Const c => c.ty
 
 def isLeafPtrTy (krate : MiniRust.LLBC.Crate) : MiniRust.LLBC.Ty → Bool
-  | .Ref _ _ _ | .RawPtr _ _ => true
+  | .Ref _ _ | .RawPtr _ _ => true
   | .Pattern inner _ => isLeafPtrTy krate inner
   | ty@(.Adt _) => isLoweredBoxTy krate ty || isNonNullTy krate ty
   | _ => false
 
 def needsRawPtrWrap (krate : MiniRust.LLBC.Crate) : MiniRust.LLBC.Ty → Bool
-  | .Ref _ _ _ | .RawPtr _ _ => false
+  | .Ref _ _ | .RawPtr _ _ => false
   | ty@(.Adt _) => !isLoweredBoxTy krate ty
   | _ => true
 
@@ -1027,12 +856,12 @@ def substTyTotal (env : MiniRust.LLBC.GenericArgs) (ty : MiniRust.LLBC.Ty)
     | .Array e l => .Array (substTyTotal env e fuel') l
     | .Slice e => .Slice (substTyTotal env e fuel')
     | .Adt r => .Adt { r with generics := { r.generics with types := r.generics.types.map (substTyTotal env · fuel') } }
-    | .Ref p k reg => .Ref (substTyTotal env p fuel') k reg
+    | .Ref p k => .Ref (substTyTotal env p fuel') k
     | .RawPtr p k => .RawPtr (substTyTotal env p fuel') k
     | .FnDef fp => .FnDef fp
-    | .FnPtr abi r v ins out? br ols =>
+    | .FnPtr abi r v ins out? br =>
       .FnPtr abi (r.map (substTyTotal env · fuel')) v
-        (ins.map (substTyTotal env · fuel')) (out?.map (substTyTotal env · fuel')) br ols
+        (ins.map (substTyTotal env · fuel')) (out?.map (substTyTotal env · fuel')) br
     | .DynTrait tid assocs cs aargs => .DynTrait tid assocs cs aargs
     | .Pattern b p => .Pattern (substTyTotal env b fuel') p
     | .Never => .Never
@@ -1070,7 +899,7 @@ def tyDefinitelyNoRetag (krate : MiniRust.LLBC.Crate) (ty : MiniRust.LLBC.Ty)
   | 0 => false
   | fuel' + 1 =>
     match ty with
-    | .Scalar _ | .FnDef _ | .FnPtr _ _ _ _ _ _ _ | .RawPtr _ _ | .Never | .PtrMetadata _ => true
+    | .Scalar _ | .FnDef _ | .FnPtr _ _ _ _ _ _ | .RawPtr _ _ | .Never | .PtrMetadata _ => true
     | .Array e _ | .Slice e | .Pattern e _ => tyDefinitelyNoRetag krate e fuel'
     | .Adt ref =>
       if ref.builtin == some .Str then true
@@ -1286,7 +1115,7 @@ def computePrimPatternPure (ptrSize : Nat) (base : MiniRust.LLBC.Ty)
   match pat with
   | .NotNull =>
     match base with
-    | .Ref _ _ _ | .RawPtr _ _ | .FnPtr _ _ _ _ _ _ _ => some (some .PatternedPtrNonNull)
+    | .Ref _ _ | .RawPtr _ _ | .FnPtr _ _ _ _ _ _ => some (some .PatternedPtrNonNull)
     | _ => none
   | .Range _ _ | .OrPattern _ =>
     match base with
@@ -1314,9 +1143,9 @@ def isProvablyBitwiseCloneTyPure (krate : MiniRust.LLBC.Crate)
   | fuel' + 1 =>
     match ty with
     | .Scalar (.Integer _) | .Scalar .Bool | .Scalar .Char => true
-    | .Ref _ .Shared _ => true
+    | .Ref _ .Shared => true
     | .RawPtr _ _ => true
-    | .FnDef _ | .FnPtr _ _ _ _ _ _ _ | .Never | .PtrMetadata _ => true
+    | .FnDef _ | .FnPtr _ _ _ _ _ _ | .Never | .PtrMetadata _ => true
     | .Pattern base _ => isProvablyBitwiseCloneTyPure krate base fuel'
     | .Array elem _ => isProvablyBitwiseCloneTyPure krate elem fuel'
     | .TraitType tr assocId gatArgs =>
@@ -1443,7 +1272,7 @@ def isU32PolyTy (bundle : PolyBundle) (id : PolyTyId) : Bool :=
 
 def isUsizePolyTy (ptrSize : Nat) (bundle : PolyBundle) (id : PolyTyId) : Bool :=
   match bundle.polyTypes[id]? with
-  | some (.Int it) => it == usizeIntTy ptrSize
+  | some (.Int it _) => it == usizeIntTy ptrSize
   | _ => false
 
 theorem isU8PolyTy_sound {bundle : PolyBundle} {id : PolyTyId}
@@ -1510,7 +1339,7 @@ termination_by structural fuel
 
 def isUnitPolyTy (krate : MiniRust.LLBC.Crate) (bundle : PolyBundle) (id : PolyTyId) : Bool :=
   match bundle.polyTypes[id]? with
-  | some .FnDef => true
+  | some (.FnDef _) => true
   | some (.Adt 0 [] [] []) =>
     match getTypeDecl? krate 0 with
     | some td =>
@@ -1541,7 +1370,7 @@ mutual
       | none => false
       | some def_ =>
         match ty, def_ with
-        | .Scalar (.Integer it), .Int mit => mit == integerTyToMini ptrSize it
+        | .Scalar (.Integer it), .Int mit _ => mit == integerTyToMini ptrSize it
         | .Scalar .Bool, .Bool => true
         | .Scalar .Char, .Char => true
         | .Scalar (.Float _), .Unsupported _ => true
@@ -1550,37 +1379,35 @@ mutual
           checkConstLowersAux krate ptrSize bundle len c fuel'
         | .Slice elem, .Slice e =>
           checkTyLowersAux krate ptrSize bundle elem e fuel'
-        | .Ref pointee _ _, .VTablePtr vtTid =>
+        | .Ref pointee _, .VTablePtr vtTid =>
           vtablePointeeTraitId? krate pointee == some vtTid
-        | .Ref pointee rk _, .Ref mrk p =>
+        | .Ref pointee rk, .Ref mrk p =>
           mrk == refKindToMini rk &&
           (vtablePointeeTraitId? krate pointee).isNone &&
           checkTyLowersAux krate ptrSize bundle pointee p fuel'
         | .RawPtr pointee _, .VTablePtr vtTid =>
           vtablePointeeTraitId? krate pointee == some vtTid
-        | .RawPtr pointee _, .RawPtr p =>
+        | .RawPtr pointee _, .RawPtr _ p =>
           (vtablePointeeTraitId? krate pointee).isNone &&
           checkTyLowersAux krate ptrSize bundle pointee p fuel'
-        | .FnDef _, .FnDef => true
-        | .FnPtr abi recvTy? isVar _ _ _ _, .FnPtr =>
+        | .FnDef _, .FnDef _ => true
+        | .FnPtr abi recvTy? isVar _ _ _, .FnPtr _ _ _ _ =>
           !isVar && (abi == "Rust" || abi == "C" ||
             (abi == "RustCall" && isFnTraitVTableFnPtrPure krate recvTy?))
-        | .FnPtr abi recvTy? isVar _ _ _ _, .Unsupported _ =>
+        | .FnPtr abi recvTy? isVar _ _ _, .Unsupported _ =>
           isVar || !(abi == "Rust" || abi == "C" ||
             (abi == "RustCall" && isFnTraitVTableFnPtrPure krate recvTy?))
         | .Never, .Never => true
         | .DynTrait none _ _ _, .Unsupported _ => true
         | .DynTrait (some tid) assocs clauseTids assocTraitArgs,
-          .DynTrait ptid passocs pIsFreeze pIsUnpin passocTraitArgs =>
+          .DynTrait ptid passocs pIsFreeze pIsUnpin passocTraitArgs pRawUnpin pRawUnsafeUnpin _ =>
           let (expFreeze, rawUnpin, rawUnsafeUnpin) := dynTraitMarkersPure krate clauseTids
           let expUnpin := rawUnpin && rawUnsafeUnpin
-          let extraOk :=
-            if rawUnpin == rawUnsafeUnpin then true
-            else bundle.dynExtraMarkers.contains (ptyId, rawUnpin, rawUnsafeUnpin)
           tid == ptid &&
           pIsFreeze == expFreeze &&
           pIsUnpin == expUnpin &&
-          extraOk &&
+          pRawUnpin == rawUnpin &&
+          pRawUnsafeUnpin == rawUnsafeUnpin &&
           all2Bool (fun (trTid, aid, sp, ty?) (ptrTid, paid, psp, ptyId?) =>
             trTid == ptrTid && aid == paid && sp == psp &&
             match ty?, ptyId? with
@@ -1632,7 +1459,7 @@ mutual
             match def_, ref.generics.types.head? with
             | .Pattern rawPtrId (some .PatternedPtrNonNull), some pt =>
               match bundle.polyTypes[rawPtrId]? with
-              | some (.RawPtr p) => checkTyLowersAux krate ptrSize bundle pt p fuel'
+              | some (.RawPtr _ p) => checkTyLowersAux krate ptrSize bundle pt p fuel'
               | _ => false
             | _, _ => false
           else if isDynMetadataRef krate ref then
@@ -1641,6 +1468,7 @@ mutual
             | _, _ => false
           else if ref.builtin == some .Str then
             match def_ with
+            | .Str => true
             | .Slice u8Id => isU8PolyTy bundle u8Id
             | _ => false
           else
@@ -1873,21 +1701,21 @@ def FnPtrLowers (krate : MiniRust.LLBC.Crate) (ptrSize : Nat) (bundle : PolyBund
 def checkCoerceMetadataPtr (krate : MiniRust.LLBC.Crate) (ptrSize : Nat) (bundle : PolyBundle)
     (ty : MiniRust.LLBC.Ty) (inner expected : PolyValueExpr) : Bool :=
   match ty with
-  | .Ref _ _ _ | .RawPtr _ _ => polyExprEq inner expected
+  | .Ref _ _ | .RawPtr _ _ => polyExprEq inner expected
   | .Pattern _ _ =>
     let un := unwrapPatternTy ty
     match expected with
     | .UnOp (.Cast (.Transmute ptrTy)) e =>
       polyExprEq inner e &&
       match un with
-      | .Ref _ _ _ | .RawPtr _ _ => checkTyLowers krate ptrSize bundle un ptrTy
+      | .Ref _ _ | .RawPtr _ _ => checkTyLowers krate ptrSize bundle un ptrTy
       | _ =>
         if isLoweredBoxTy krate un || isNonNullTy krate un then
           checkTyLowers krate ptrSize bundle un ptrTy
         else
           let pt := (derefPointeeTy? krate un).getD un
           match bundle.polyTypes[ptrTy]? with
-          | some (.RawPtr p) => checkTyLowers krate ptrSize bundle pt p
+          | some (.RawPtr _ p) => checkTyLowers krate ptrSize bundle pt p
           | _ => false
     | _ => false
   | _ =>
@@ -1898,7 +1726,7 @@ def checkCoerceMetadataPtr (krate : MiniRust.LLBC.Crate) (ptrSize : Nat) (bundle
         | .UnOp (.Cast (.Transmute ptrTy)) e =>
           polyExprEq inner e &&
           match bundle.polyTypes[ptrTy]? with
-          | some (.RawPtr p) => checkTyLowers krate ptrSize bundle pt p
+          | some (.RawPtr _ p) => checkTyLowers krate ptrSize bundle pt p
           | _ => false
         | _ => false
       | none => polyExprEq inner expected
@@ -1940,7 +1768,7 @@ mutual
                 checkPlaceLowersAux krate ptrSize bundle base baseExpr fuel' &&
                 checkTyLowers krate ptrSize bundle p.ty fieldTy &&
                 (match bundle.polyTypes[tgt]?, bundle.polyTypes[basePtrTy]? with
-                 | some (.RawPtr fieldTy2), some (.RawPtr basePt) =>
+                 | some (.RawPtr _ fieldTy2), some (.RawPtr _ basePt) =>
                    fieldTy == fieldTy2 && checkTyLowers krate ptrSize bundle base.ty basePt
                  | _, _ => false)
               | _ => false
@@ -1955,7 +1783,7 @@ mutual
                 checkPlaceLowersAux krate ptrSize bundle base baseExpr fuel' &&
                 checkTyLowers krate ptrSize bundle p.ty fieldTy &&
                 (match bundle.polyTypes[tgt]?, bundle.polyTypes[basePtrTy]? with
-                 | some (.RawPtr fieldTy2), some (.RawPtr basePt) =>
+                 | some (.RawPtr _ fieldTy2), some (.RawPtr _ basePt) =>
                    fieldTy == fieldTy2 && checkTyLowers krate ptrSize bundle base.ty basePt
                  | _, _ => false)
               | _ => false
@@ -1984,7 +1812,7 @@ mutual
              | _, .UnOp .GetMetadata (.AddrOf baseExpr2 basePtrTy) =>
                polyPlaceEq baseExpr2 baseExpr &&
                (match bundle.polyTypes[basePtrTy]? with
-                | some (.RawPtr basePt) => checkTyLowers krate ptrSize bundle base.ty basePt
+                | some (.RawPtr _ basePt) => checkTyLowers krate ptrSize bundle base.ty basePt
                 | _ => false)
              | _, _ => false)
           | .Subslice fromOp toOp fromEnd, _ =>
@@ -1998,7 +1826,7 @@ mutual
                   polyExprEq ba baseAddr &&
                   checkPlaceLowersAux krate ptrSize bundle base baseExpr fuel' &&
                   (match bundle.polyTypes[basePtrTy]? with
-                   | some (.RawPtr basePt) => checkTyLowers krate ptrSize bundle base.ty basePt
+                   | some (.RawPtr _ basePt) => checkTyLowers krate ptrSize bundle base.ty basePt
                    | _ => false) &&
                   checkOperandLowersAux krate ptrSize bundle fromOp fromVal fuel' &&
                   checkTyLowers krate ptrSize bundle elemTy elemPolyId
@@ -2013,7 +1841,7 @@ mutual
                   polyExprEq fromVal2 fromVal &&
                   checkTyLowers krate ptrSize bundle p.ty resPt &&
                   (match bundle.polyTypes[resPtrTy]? with
-                   | some (.RawPtr rp) => rp == resPt
+                   | some (.RawPtr _ rp) => rp == resPt
                    | _ => false) &&
                   let lenOk : Bool :=
                     if !fromEnd then checkOperandLowersAux krate ptrSize bundle toOp endIdx fuel'
@@ -2044,7 +1872,7 @@ mutual
             inB == minB &&
             checkPlaceLowersAux krate ptrSize bundle base baseExpr fuel' &&
             (match bundle.polyTypes[basePtrTy]? with
-             | some (.RawPtr basePt) => checkTyLowers krate ptrSize bundle base.ty basePt
+             | some (.RawPtr _ basePt) => checkTyLowers krate ptrSize bundle base.ty basePt
              | _ => false) &&
             checkOperandLowersAux krate ptrSize bundle bytes byteVal fuel' &&
             checkTyLowers krate ptrSize bundle p.ty resPt
@@ -2205,7 +2033,7 @@ def checkUnsizeLeafLowers (krate : MiniRust.LLBC.Crate) (ptrSize : Nat) (bundle 
            | .UnOp (.Cast (.Transmute srcPtrId)) mOp =>
              checkOperandLowers krate ptrSize bundle op mOp &&
              match derefPointeeTy? krate srcTy, bundle.polyTypes[srcPtrId]? with
-             | some sPt, some (.RawPtr sp) => checkTyLowers krate ptrSize bundle sPt sp
+             | some sPt, some (.RawPtr _ sp) => checkTyLowers krate ptrSize bundle sPt sp
              | _, _ => false
            | _ => false
        | _ => false) &&
@@ -2244,7 +2072,7 @@ def checkUnsizeLeafLowers (krate : MiniRust.LLBC.Crate) (ptrSize : Nat) (bundle 
       | .UnOp (.Cast (.Transmute tgt)) (.BinOp (.ConstructWidePointer dstPtrId false) thin metaVal) =>
         checkWide thin metaVal tgt &&
         match derefPointeeTy? krate destTy, bundle.polyTypes[dstPtrId]? with
-        | some dPt, some (.RawPtr dp) => checkTyLowers krate ptrSize bundle dPt dp
+        | some dPt, some (.RawPtr _ dp) => checkTyLowers krate ptrSize bundle dPt dp
         | _, _ => false
       | _ => false
 
@@ -2281,7 +2109,7 @@ def checkCastLowers (krate : MiniRust.LLBC.Crate) (ptrSize : Nat) (bundle : Poly
       checkTyLowers krate ptrSize bundle destTy tgt &&
       checkOperandLowers krate ptrSize bundle op mOp &&
       match srcTy with
-      | .RawPtr srcPt _ | .Ref srcPt _ _ => checkTyLowers krate ptrSize bundle srcPt srcPtId
+      | .RawPtr srcPt _ | .Ref srcPt _ => checkTyLowers krate ptrSize bundle srcPt srcPtId
       | _ => false
     | .UnOp (.Cast (.Transmute tgt)) mOp =>
       checkTyLowers krate ptrSize bundle destTy tgt &&
@@ -2297,7 +2125,7 @@ def checkCastLowers (krate : MiniRust.LLBC.Crate) (ptrSize : Nat) (bundle : Poly
         | .UnOp (.Cast (.Transmute srcPtrId)) mOp =>
           checkOperandLowers krate ptrSize bundle op mOp &&
           match derefPointeeTy? krate srcTy, bundle.polyTypes[srcPtrId]? with
-          | some sPt, some (.RawPtr sp) => checkTyLowers krate ptrSize bundle sPt sp
+          | some sPt, some (.RawPtr _ sp) => checkTyLowers krate ptrSize bundle sPt sp
           | _, _ => false
         | _ => false
     | _ => false
@@ -2373,7 +2201,7 @@ def checkRvalueLowers (krate : MiniRust.LLBC.Crate) (ptrSize : Nat) (bundle : Po
     | .AddrOf target ptrTy =>
       checkPlaceLowers krate ptrSize bundle place target &&
       match bundle.polyTypes[ptrTy]? with
-      | some (.RawPtr pt) => checkTyLowers krate ptrSize bundle place.ty pt
+      | some (.RawPtr _ pt) => checkTyLowers krate ptrSize bundle place.ty pt
       | _ => false
     | _ => false
   | .Discriminant place =>
@@ -2443,10 +2271,15 @@ def checkRvalueLowers (krate : MiniRust.LLBC.Crate) (ptrSize : Nat) (bundle : Po
   | .UnaryOp op operand =>
     match op with
     | .Not =>
-      match operandTy operand, expr with
-      | .Scalar .Bool, .UnOp .BoolNot mOp => checkOperandLowers krate ptrSize bundle operand mOp
-      | _, .UnOp (.Int .BitNot) mOp => checkOperandLowers krate ptrSize bundle operand mOp
-      | _, _ => false
+      match operandTy operand with
+      | .Scalar .Bool =>
+        match expr with
+        | .UnOp .BoolNot mOp => checkOperandLowers krate ptrSize bundle operand mOp
+        | _ => false
+      | _ =>
+        match expr with
+        | .UnOp (.Int .BitNot) mOp => checkOperandLowers krate ptrSize bundle operand mOp
+        | _ => false
     | .Neg .Wrap =>
       match expr with
       | .UnOp (.Int .Neg) mOp => checkOperandLowers krate ptrSize bundle operand mOp
@@ -2455,7 +2288,7 @@ def checkRvalueLowers (krate : MiniRust.LLBC.Crate) (ptrSize : Nat) (bundle : Po
       match unwrapPatternTy (operandTy operand), expr with
       | .Scalar (.Integer it), .BinOp (.Int .SubUnchecked) (.Constant (.Int 0 mt) ity) mOp =>
         mt == integerTyToMini ptrSize it &&
-        bundle.polyTypes[ity]? == some (.Int mt) &&
+        (match bundle.polyTypes[ity]? with | some (.Int mt' _) => mt' == mt | _ => false) &&
         checkOperandLowers krate ptrSize bundle operand mOp
       | _, _ => false
     | .Neg .Panic => false
@@ -2485,7 +2318,7 @@ def checkRvalueLowers (krate : MiniRust.LLBC.Crate) (ptrSize : Nat) (bundle : Po
               | .UnOp (.VTableMethodLookup midx) vtExpr =>
                 midx == idx &&
                 let isAlreadyVtPtr : Bool := match operandTy operand, td.vtableTraitId with
-                  | .Ref pt _ _, some vtTid | .RawPtr pt _, some vtTid =>
+                  | .Ref pt _, some vtTid | .RawPtr pt _, some vtTid =>
                     vtablePointeeTraitId? krate pt == some vtTid
                   | _, _ => false
                 if isAlreadyVtPtr then
@@ -2500,7 +2333,7 @@ def checkRvalueLowers (krate : MiniRust.LLBC.Crate) (ptrSize : Nat) (bundle : Po
                   | none => checkOperandLowers krate ptrSize bundle operand vtExpr
               | _ => false
             match destTy with
-            | .FnPtr _ _ _ _ _ _ _ => checkLookup expr
+            | .FnPtr _ _ _ _ _ _ => checkLookup expr
             | _ =>
               match expr with
               | .UnOp (.Cast (.Transmute tgt)) inner =>
@@ -2559,7 +2392,7 @@ def checkRvalueLowers (krate : MiniRust.LLBC.Crate) (ptrSize : Nat) (bundle : Po
     | none, .UnOp .GetMetadata (.AddrOf mp ptrTy) =>
       checkPlaceLowers krate ptrSize bundle place mp &&
       match bundle.polyTypes[ptrTy]? with
-      | some (.RawPtr pt) => checkTyLowers krate ptrSize bundle place.ty pt
+      | some (.RawPtr _ pt) => checkTyLowers krate ptrSize bundle place.ty pt
       | _ => false
     | _, _ => false
   | .Repeat val _ count =>
@@ -2655,7 +2488,7 @@ theorem checkSwitchScrutLowers_sound {krate : MiniRust.LLBC.Crate} {ptrSize : Na
         rw [huty] at hi
         exact .direct op e ⟨it, huty⟩ hi
       | Bool | Char | Float _ => rw [huty] at hi; simp at hi
-    | Array _ _ | Slice _ | Adt _ | Ref _ _ _ | RawPtr _ _ | FnDef _ | FnPtr _ _ _ _ _ _ _
+    | Array _ _ | Slice _ | Adt _ | Ref _ _ | RawPtr _ _ | FnDef _ | FnPtr _ _ _ _ _ _
     | DynTrait _ _ _ _ | Pattern _ _ | Never | TypeVar _ | TraitType _ _ _
     | PtrMetadata _ | Error _ =>
       rw [huty] at hi; simp at hi
@@ -2679,7 +2512,7 @@ theorem checkSwitchScrutLowers_sound {krate : MiniRust.LLBC.Crate} {ptrSize : Na
       | Integer _ | Float _ =>
         rw [hty] at ht
         exact handleIntDirect op _ (by rw [hty]; exact ht)
-    | Array _ _ | Slice _ | Adt _ | Ref _ _ _ | RawPtr _ _ | FnDef _ | FnPtr _ _ _ _ _ _ _
+    | Array _ _ | Slice _ | Adt _ | Ref _ _ | RawPtr _ _ | FnDef _ | FnPtr _ _ _ _ _ _
     | DynTrait _ _ _ _ | Pattern _ _ | Never | TypeVar _ | TraitType _ _ _
     | PtrMetadata _ | Error _ =>
       rw [hty] at ht

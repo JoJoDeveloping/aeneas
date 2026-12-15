@@ -28,7 +28,13 @@ namespace Aeneas.IrisWP
 
 open _root_.Iris _root_.Iris.Std _root_.Iris.Algebra _root_.Iris.BI _root_.Iris.ProofMode
 open _root_.IrisITree
-open _root_.Specr _root_.MiniRust _root_.MiniRust.Poly _root_.MiniRust.Iris _root_.MiniRust.LLBC
+open _root_.Specr _root_.MiniRust _root_.MiniRust.Poly _root_.MiniRust.Iris
+open _root_.MiniRust.LLBC (TypeDeclId FunDeclId GlobalDeclId TraitDeclId TraitImplId VariantId
+  FieldId LocalId BbId TypeVarId ConstVarId TraitClauseId AssocTypeId AssocConstId MethodId IntTy
+  UIntTy IntegerTy IntegerValue ScalarTy TargetInfo RefKind BuiltinTy DbVar OverflowMode BinOp
+  BorrowKind BuiltinFunId NullOp DropKind ItemMeta MarkerTraits GlobalReloc RawDiscriminator
+  RawReprOptions RuntimeChecks TypePattern FnPtr)
+open _root_.MiniRust.LLBC.Reg (Crate FunDecl)
 open _root_.LLBC _root_.LLBC.Poly _root_.LLBC.IrisExt _root_.LLBC.Showcases
 open _root_.Aeneas.HiRel _root_.Aeneas.Stdlib _root_.Aeneas.Sym _root_.Aeneas.ITree
 
@@ -522,7 +528,7 @@ private theorem oph_place_focus_peel (env : HiTypeEnv T GF Eff pc)
     subst h; simp [SymValCtx.insideLoanShr] at hns
   have hnot := ovs_plug_not_outer_of_ne_hole (v_hole := v_hole) hne hns
   induction hcomp with
-  | typeVar hres hrl htrs hgp harg hres_a hsized _ ih =>
+  | typeVar hres hrl htrs hgp harg hres_a hsized _ _ ih =>
     iintro ⟨Hown, Hfrac⟩
     have hown_a := evalTyAppPreds_poly_ownPlace_typeVar_all env.hκ.toInstCtx
       hres hrl htrs hgp harg hres_a hsized γt p_root v_llbc
@@ -540,7 +546,7 @@ private theorem oph_place_focus_peel (env : HiTypeEnv T GF Eff pc)
         hres hrl htrs hgp harg hres_a hsized γt p_root (repl u)).mpr
       iapply Hw; iexact Hu
     · iexact Hfrac'
-  | adtAlias hres hrl htrs hgp hadt hkind hct hres_mid hfuelOwn _ _ _ ih =>
+  | adtAlias hres hrl htrs hgp hadt hkind hct hres_mid hfuelOwn _ _ _ _ ih =>
     iintro ⟨Hown, Hfrac⟩
     have hown_eq := evalTyAppPreds_poly_ownPlace_adtAlias_all env.hκ.toInstCtx
       hres hrl htrs hgp hadt hkind hct hres_mid γt p_root v_llbc
@@ -561,7 +567,7 @@ private theorem oph_place_focus_peel (env : HiTypeEnv T GF Eff pc)
       dsimp only at hown_u; rw [hown_u]
       iapply (hfuelOwn γt p_root (repl u)).mpr; iapply Hw; iexact Hu
     · iexact Hfrac'
-  | patternPoly hres _ _ _ hres_b hty hfOwn _ _ _ ih =>
+  | patternPoly hres _ _ _ hres_b hty hfOwn _ _ _ _ _ ih =>
     iintro ⟨Hown, Hfrac⟩
     icases ih hsz $$ [Hown Hfrac] with
       ⟨%t', %p', %τ_sub, %v_sub, %repl, %⟨hc', hsh'⟩, #Htr, Ht', Hw, Hfrac'⟩
@@ -591,7 +597,7 @@ private theorem oph_place_focus_peel (env : HiTypeEnv T GF Eff pc)
     · iapply (OwnValLoanFrac_pattern_iff env L Γ Γ_symB S γt F (C.plug v_hole) base pat v_llbc hnot).mpr
       iexact Hfrac_b'
   | @structTuple τs id tyApps cArgs trArgs _ _ _ _ _ _ _ _ _ _ _ _ _
-      hres hrl htrs hgp hadt hkind hct hnone hnb hnu htup hnp hlen1 hlen2 hlay hcf _ =>
+      hres hrl htrs hgp hadt hkind hct hnone hnb hnu htup hnp hlen1 hlen2 hlay hcf htupName hwf _ =>
     cases τs with
     | nil => exact False.elim (symCtxTraversesSized_leafOrOpaque_false env hne (τ := .tuple []) trivial hsz)
     | cons τ₀ τ_rest =>
@@ -600,61 +606,65 @@ private theorem oph_place_focus_peel (env : HiTypeEnv T GF Eff pc)
         (fun _ _ _ _ _ _ _ _ _ _ he h1 h2 => by
           cases he; rw [hgp] at h1; cases h1; rw [hadt] at h2; cases h2; rw [hkind]; intro hk; cases hk)
         (fun _ _ _ _ _ _ he h => by cases he; rw [hgp] at h; cases h)
-        hsz (.structTuple hres hrl htrs hgp hadt hkind hct hnone hnb hnu htup hnp hlen1 hlen2 hlay hcf)
+        hsz (.structTuple hres hrl htrs hgp hadt hkind hct hnone hnb hnu htup hnp hlen1 hlen2 hlay hcf htupName hwf)
   | @structAdt id_s rs ts cs trs fTys id tyApps cArgs trArgs _ _ _ _ _ _ _ _ _ _ _ _ _
-      hstruct hres hrl htrs hgp hadt hkind hct hnone hnb hnu htup hnp hlen1 hlen2 hno_enum hlay hcf _ =>
+      hstruct hres hrl htrs hgp hadt hkind hct hnone hnb hnu htup hnp hlen1 hlen2 hno_enum hlay hcf
+      hnotOp hdecl hmc hwf _ =>
     refine hbase (.adt id_s rs ts cs trs) (.poly id tyApps cArgs trArgs) (Or.inl (by simp [hstruct]))
       (fun _ _ _ _ _ he h => by cases he; rw [hgp] at h; cases h)
       (fun _ _ _ _ _ _ _ _ _ _ he h1 h2 => by
         cases he; rw [hgp] at h1; cases h1; rw [hadt] at h2; cases h2; rw [hkind]; intro hk; cases hk)
       (fun _ _ _ _ _ _ he h => by cases he; rw [hgp] at h; cases h)
-      hsz (.structAdt hstruct hres hrl htrs hgp hadt hkind hct hnone hnb hnu htup hnp hlen1 hlen2 hno_enum hlay hcf)
+      hsz (.structAdt hstruct hres hrl htrs hgp hadt hkind hct hnone hnb hnu htup hnp hlen1 hlen2
+        hno_enum hlay hcf hnotOp hdecl hmc hwf)
   | @enumAdt id_s rs ts cs trs id tyApps cArgs trArgs _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _
-      hres hrl htrs hgp hadt hkind hct hnone hnb hnu henum hnp hno_struct hex_v hlay_v hcompat_v _ =>
+      hres hrl htrs hgp hadt hkind hct hnone hnb hnu henum hnp hno_struct hex_v hlay_v hcompat_v
+      hnotOp hdecl hmc hwf _ =>
     by_cases hsome : ∃ vid d, (enumVariantFieldSymTys? env.krate id_s vid d rs ts cs trs).isSome = true
     · refine hbase (.adt id_s rs ts cs trs) (.poly id tyApps cArgs trArgs) (Or.inr hsome)
         (fun _ _ _ _ _ he h => by cases he; rw [hgp] at h; cases h)
         (fun _ _ _ _ _ _ _ _ _ _ he h1 h2 => by
           cases he; rw [hgp] at h1; cases h1; rw [hadt] at h2; cases h2; rw [hkind]; intro hk; cases hk)
         (fun _ _ _ _ _ _ he h => by cases he; rw [hgp] at h; cases h)
-        hsz (.enumAdt hres hrl htrs hgp hadt hkind hct hnone hnb hnu henum hnp hno_struct hex_v hlay_v hcompat_v)
+        hsz (.enumAdt hres hrl htrs hgp hadt hkind hct hnone hnb hnu henum hnp hno_struct hex_v
+          hlay_v hcompat_v hnotOp hdecl hmc hwf)
     · have hall_none : ∀ vid d, enumVariantFieldSymTys? env.krate id_s vid d rs ts cs trs = none := fun vid d => by
         cases he : enumVariantFieldSymTys? env.krate id_s vid d rs ts cs trs with
         | none => rfl | some _ => exact False.elim (hsome ⟨vid, d, by simp [he]⟩)
       exact False.elim (symCtxTraversesSized_leafOrOpaque_false env hne (τ := .adt id_s rs ts cs trs)
-        ⟨hno_struct, hall_none⟩ hsz)
-  | array hres hrl htrs hgp harr hlay_a hlay_e hal hfit hres_el hty_el hlen hcomp_el _ =>
+        (Or.inr ⟨hno_struct, hall_none⟩) hsz)
+  | array hres hrl htrs hgp harr hlay_a hlay_e hal hfit hres_el hty_el hlen hcomp_el hwf _ =>
     refine hbase _ _ trivial
       (fun _ _ _ _ _ he h => by cases he; rw [hgp] at h; cases h)
       (fun _ _ _ _ _ _ _ _ _ _ he h1 _ => by cases he; rw [hgp] at h1; cases h1)
       (fun _ _ _ _ _ _ he h => by cases he; rw [hgp] at h; cases h)
-      hsz (.array hres hrl htrs hgp harr hlay_a hlay_e hal hfit hres_el hty_el hlen hcomp_el)
-  | refMut hres hrl htrs hgp hlay hcomp_in _ =>
+      hsz (.array hres hrl htrs hgp harr hlay_a hlay_e hal hfit hres_el hty_el hlen hcomp_el hwf)
+  | refMut hres hrl htrs hgp hlay hcomp_in hwf _ =>
     refine hbase _ _ trivial
       (fun _ _ _ _ _ he h => by cases he; rw [hgp] at h; cases h)
       (fun _ _ _ _ _ _ _ _ _ _ he h1 _ => by cases he; rw [hgp] at h1; cases h1)
       (fun _ _ _ _ _ _ he h => by cases he; rw [hgp] at h; cases h)
-      hsz (.refMut hres hrl htrs hgp hlay hcomp_in)
-  | box hres hrl htrs hgp hlay hcomp_in _ =>
+      hsz (.refMut hres hrl htrs hgp hlay hcomp_in hwf)
+  | box hres hrl htrs hgp hlay hcomp_in hwf _ =>
     refine hbase _ _ trivial
       (fun _ _ _ _ _ he h => by cases he; rw [hgp] at h; cases h)
       (fun _ _ _ _ _ _ _ _ _ _ he h1 _ => by cases he; rw [hgp] at h1; cases h1)
       (fun _ _ _ _ _ _ he h => by cases he; rw [hgp] at h; cases h)
-      hsz (.box hres hrl htrs hgp hlay hcomp_in)
-  | adtBox hres hrl htrs hgp hadt hna hct hnone hbox ht0 hlay hcomp_in _ =>
+      hsz (.box hres hrl htrs hgp hlay hcomp_in hwf)
+  | adtBox hres hrl htrs hgp hadt hna hct hnone hbox ht0 hlay hcomp_in hwf _ =>
     refine hbase _ _ trivial
       (fun _ _ _ _ _ he h => by cases he; rw [hgp] at h; cases h)
       (fun _ _ _ _ _ _ _ _ _ _ he h1 h2 => by
         cases he; rw [hgp] at h1; cases h1; rw [hadt] at h2; cases h2; exact hna _)
       (fun _ _ _ _ _ _ he h => by cases he; rw [hgp] at h; cases h)
-      hsz (.adtBox hres hrl htrs hgp hadt hna hct hnone hbox ht0 hlay hcomp_in)
+      hsz (.adtBox hres hrl htrs hgp hadt hna hct hnone hbox ht0 hlay hcomp_in hwf)
   | hiResolved hleaf₀ heq₀ =>
     exact False.elim (symCtxTraversesSized_leafOrOpaque_false env hne (hleaf₀.of_regionShapeEq heq₀) hsz)
   | refShr | rawPtr | fnPtr | never | slice =>
     exact False.elim (symCtxTraversesSized_nonContainer_false env hne trivial hsz)
   | unsafeCell hno_s hno_e =>
     exact False.elim (symCtxTraversesSized_leafOrOpaque_false env hne
-      (τ := .adt _ _ _ _ _) ⟨hno_s, hno_e⟩ hsz)
+      (τ := .adt _ _ _ _ _) (Or.inr ⟨hno_s, hno_e⟩) hsz)
 
 private def OphPlaceFocusGoal (env : HiTypeEnv T GF Eff pc)
     (L : LLBC.Loan → LLBC.Loan) (Γ : SymValTypedEnv T GF Eff pc)
@@ -895,11 +905,13 @@ private theorem oph_place_step_variant (env : HiTypeEnv T GF Eff pc)
       unfold SymCtxTraversesSized at hsz_c; simp [ovsStripPatternsCore] at hsz_c
     | unsafeCell _ hno_e =>
       unfold SymCtxTraversesSized at hsz_c; dsimp only [ovsStripPatternsCore] at hsz_c
+      rcases hsz_c with ⟨_, hsz_c⟩
       split at hsz_c
       · rename_i htid; rw [htid] at hsz_c; simp [hno_e] at hsz_c
       · exact False.elim hsz_c
     | structAdt _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ hno_e =>
       unfold SymCtxTraversesSized at hsz_c; dsimp only [ovsStripPatternsCore] at hsz_c
+      rcases hsz_c with ⟨_, hsz_c⟩
       split at hsz_c
       · rename_i htid; rw [htid] at hsz_c; simp [hno_e] at hsz_c
       · exact False.elim hsz_c
@@ -1695,7 +1707,7 @@ private theorem oph_noAddr_focus_peel (env : HiTypeEnv T GF Eff pc)
     subst h; simp [SymValCtx.insideLoanShr] at hns
   have hnot := ovs_plug_not_outer_of_ne_hole (v_hole := v_hole) hne hns
   induction hcomp with
-  | typeVar hres hrl htrs hgp harg _ _ _ ih =>
+  | typeVar hres hrl htrs hgp harg _ _ _ _ ih =>
     iintro ⟨Hown, Hfrac⟩
     icases (ovs_ownValLoanFrac_ne_outer_peek env L Γ Γ_symB S γt hne hns _ F v_llbc) $$ Hfrac with
       ⟨%⟨hne_v, hno_v⟩, Hfrac⟩
@@ -1717,7 +1729,7 @@ private theorem oph_noAddr_focus_peel (env : HiTypeEnv T GF Eff pc)
         hrepl.1 hrepl.2).symm)
       iapply Hw; iexact Hu
     · iexact Hfrac'
-  | adtAlias hres hrl htrs hgp hadt hkind hct hres_mid _ hfuelNA _ _ ih =>
+  | adtAlias hres hrl htrs hgp hadt hkind hct hres_mid _ hfuelNA _ _ _ ih =>
     iintro ⟨Hown, Hfrac⟩
     icases (ovs_ownValLoanFrac_ne_outer_peek env L Γ Γ_symB S γt hne hns _ F v_llbc) $$ Hfrac with
       ⟨%⟨hne_v, hno_v⟩, Hfrac⟩
@@ -1742,7 +1754,7 @@ private theorem oph_noAddr_focus_peel (env : HiTypeEnv T GF Eff pc)
       iapply (ovs_eq_entails hown_u.symm)
       iapply (hfuelNA γt (repl u)).mpr; iapply Hw; iexact Hu
     · iexact Hfrac'
-  | patternPoly _ _ _ _ _ _ _ hfNA _ _ ih =>
+  | patternPoly _ _ _ _ _ _ _ hfNA _ _ _ _ ih =>
     iintro ⟨Hown, Hfrac⟩
     icases ih hsz $$ [Hown Hfrac] with
       ⟨%t', %p?, %τ_sub, %v_sub, %repl, %⟨hc', hsh'⟩, #Htr, Ht', Hw, Hfrac'⟩
@@ -1772,7 +1784,7 @@ private theorem oph_noAddr_focus_peel (env : HiTypeEnv T GF Eff pc)
     · iapply (OwnValLoanFrac_pattern_iff env L Γ Γ_symB S γt F (C.plug v_hole) base pat v_llbc hnot).mpr
       iexact Hfrac_b'
   | @structTuple τs id tyApps cArgs trArgs _ _ _ _ _ _ _ _ _ _ _ _ _
-      hres hrl htrs hgp hadt hkind hct hnone hnb hnu htup hnp hlen1 hlen2 hlay hcf _ =>
+      hres hrl htrs hgp hadt hkind hct hnone hnb hnu htup hnp hlen1 hlen2 hlay hcf htupName hwf _ =>
     cases τs with
     | nil => exact False.elim (symCtxTraversesSized_leafOrOpaque_false env hne (τ := .tuple []) trivial hsz)
     | cons τ₀ τ_rest =>
@@ -1781,61 +1793,65 @@ private theorem oph_noAddr_focus_peel (env : HiTypeEnv T GF Eff pc)
         (fun _ _ _ _ _ _ _ _ _ _ he h1 h2 => by
           cases he; rw [hgp] at h1; cases h1; rw [hadt] at h2; cases h2; rw [hkind]; intro hk; cases hk)
         (fun _ _ _ _ _ _ he h => by cases he; rw [hgp] at h; cases h)
-        hsz (.structTuple hres hrl htrs hgp hadt hkind hct hnone hnb hnu htup hnp hlen1 hlen2 hlay hcf)
+        hsz (.structTuple hres hrl htrs hgp hadt hkind hct hnone hnb hnu htup hnp hlen1 hlen2 hlay hcf htupName hwf)
   | @structAdt id_s rs ts cs trs _ id tyApps cArgs trArgs _ _ _ _ _ _ _ _ _ _ _ _ _
-      hstruct hres hrl htrs hgp hadt hkind hct hnone hnb hnu htup hnp hlen1 hlen2 hno_enum hlay hcf _ =>
+      hstruct hres hrl htrs hgp hadt hkind hct hnone hnb hnu htup hnp hlen1 hlen2 hno_enum hlay hcf
+      hnotOp hdecl hmc hwf _ =>
     refine hbase (.adt id_s rs ts cs trs) (.poly id tyApps cArgs trArgs) (Or.inl (by simp [hstruct]))
       (fun _ _ _ _ _ he h => by cases he; rw [hgp] at h; cases h)
       (fun _ _ _ _ _ _ _ _ _ _ he h1 h2 => by
         cases he; rw [hgp] at h1; cases h1; rw [hadt] at h2; cases h2; rw [hkind]; intro hk; cases hk)
       (fun _ _ _ _ _ _ he h => by cases he; rw [hgp] at h; cases h)
-      hsz (.structAdt hstruct hres hrl htrs hgp hadt hkind hct hnone hnb hnu htup hnp hlen1 hlen2 hno_enum hlay hcf)
+      hsz (.structAdt hstruct hres hrl htrs hgp hadt hkind hct hnone hnb hnu htup hnp hlen1 hlen2
+        hno_enum hlay hcf hnotOp hdecl hmc hwf)
   | @enumAdt id_s rs ts cs trs id tyApps cArgs trArgs _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _
-      hres hrl htrs hgp hadt hkind hct hnone hnb hnu henum hnp hno_struct hex_v hlay_v hcompat_v _ =>
+      hres hrl htrs hgp hadt hkind hct hnone hnb hnu henum hnp hno_struct hex_v hlay_v hcompat_v
+      hnotOp hdecl hmc hwf _ =>
     by_cases hsome : ∃ vid d, (enumVariantFieldSymTys? env.krate id_s vid d rs ts cs trs).isSome = true
     · refine hbase (.adt id_s rs ts cs trs) (.poly id tyApps cArgs trArgs) (Or.inr hsome)
         (fun _ _ _ _ _ he h => by cases he; rw [hgp] at h; cases h)
         (fun _ _ _ _ _ _ _ _ _ _ he h1 h2 => by
           cases he; rw [hgp] at h1; cases h1; rw [hadt] at h2; cases h2; rw [hkind]; intro hk; cases hk)
         (fun _ _ _ _ _ _ he h => by cases he; rw [hgp] at h; cases h)
-        hsz (.enumAdt hres hrl htrs hgp hadt hkind hct hnone hnb hnu henum hnp hno_struct hex_v hlay_v hcompat_v)
+        hsz (.enumAdt hres hrl htrs hgp hadt hkind hct hnone hnb hnu henum hnp hno_struct hex_v
+          hlay_v hcompat_v hnotOp hdecl hmc hwf)
     · have hall_none : ∀ vid d, enumVariantFieldSymTys? env.krate id_s vid d rs ts cs trs = none := fun vid d => by
         cases he : enumVariantFieldSymTys? env.krate id_s vid d rs ts cs trs with
         | none => rfl | some _ => exact False.elim (hsome ⟨vid, d, by simp [he]⟩)
       exact False.elim (symCtxTraversesSized_leafOrOpaque_false env hne (τ := .adt id_s rs ts cs trs)
-        ⟨hno_struct, hall_none⟩ hsz)
-  | array hres hrl htrs hgp harr hlay_a hlay_e hal hfit hres_el hty_el hlen hcomp_el _ =>
+        (Or.inr ⟨hno_struct, hall_none⟩) hsz)
+  | array hres hrl htrs hgp harr hlay_a hlay_e hal hfit hres_el hty_el hlen hcomp_el hwf _ =>
     refine hbase _ _ trivial
       (fun _ _ _ _ _ he h => by cases he; rw [hgp] at h; cases h)
       (fun _ _ _ _ _ _ _ _ _ _ he h1 _ => by cases he; rw [hgp] at h1; cases h1)
       (fun _ _ _ _ _ _ he h => by cases he; rw [hgp] at h; cases h)
-      hsz (.array hres hrl htrs hgp harr hlay_a hlay_e hal hfit hres_el hty_el hlen hcomp_el)
-  | refMut hres hrl htrs hgp hlay hcomp_in _ =>
+      hsz (.array hres hrl htrs hgp harr hlay_a hlay_e hal hfit hres_el hty_el hlen hcomp_el hwf)
+  | refMut hres hrl htrs hgp hlay hcomp_in hwf _ =>
     refine hbase _ _ trivial
       (fun _ _ _ _ _ he h => by cases he; rw [hgp] at h; cases h)
       (fun _ _ _ _ _ _ _ _ _ _ he h1 _ => by cases he; rw [hgp] at h1; cases h1)
       (fun _ _ _ _ _ _ he h => by cases he; rw [hgp] at h; cases h)
-      hsz (.refMut hres hrl htrs hgp hlay hcomp_in)
-  | box hres hrl htrs hgp hlay hcomp_in _ =>
+      hsz (.refMut hres hrl htrs hgp hlay hcomp_in hwf)
+  | box hres hrl htrs hgp hlay hcomp_in hwf _ =>
     refine hbase _ _ trivial
       (fun _ _ _ _ _ he h => by cases he; rw [hgp] at h; cases h)
       (fun _ _ _ _ _ _ _ _ _ _ he h1 _ => by cases he; rw [hgp] at h1; cases h1)
       (fun _ _ _ _ _ _ he h => by cases he; rw [hgp] at h; cases h)
-      hsz (.box hres hrl htrs hgp hlay hcomp_in)
-  | adtBox hres hrl htrs hgp hadt hna hct hnone hbox ht0 hlay hcomp_in _ =>
+      hsz (.box hres hrl htrs hgp hlay hcomp_in hwf)
+  | adtBox hres hrl htrs hgp hadt hna hct hnone hbox ht0 hlay hcomp_in hwf _ =>
     refine hbase _ _ trivial
       (fun _ _ _ _ _ he h => by cases he; rw [hgp] at h; cases h)
       (fun _ _ _ _ _ _ _ _ _ _ he h1 h2 => by
         cases he; rw [hgp] at h1; cases h1; rw [hadt] at h2; cases h2; exact hna _)
       (fun _ _ _ _ _ _ he h => by cases he; rw [hgp] at h; cases h)
-      hsz (.adtBox hres hrl htrs hgp hadt hna hct hnone hbox ht0 hlay hcomp_in)
+      hsz (.adtBox hres hrl htrs hgp hadt hna hct hnone hbox ht0 hlay hcomp_in hwf)
   | hiResolved hleaf₀ heq₀ =>
     exact False.elim (symCtxTraversesSized_leafOrOpaque_false env hne (hleaf₀.of_regionShapeEq heq₀) hsz)
   | refShr | rawPtr | fnPtr | never | slice =>
     exact False.elim (symCtxTraversesSized_nonContainer_false env hne trivial hsz)
   | unsafeCell hno_s hno_e =>
     exact False.elim (symCtxTraversesSized_leafOrOpaque_false env hne
-      (τ := .adt _ _ _ _ _) ⟨hno_s, hno_e⟩ hsz)
+      (τ := .adt _ _ _ _ _) (Or.inr ⟨hno_s, hno_e⟩) hsz)
 
 private def OphNoAddrFocusGoal (env : HiTypeEnv T GF Eff pc)
     (L : LLBC.Loan → LLBC.Loan) (Γ : SymValTypedEnv T GF Eff pc)
@@ -2018,8 +2034,7 @@ private theorem oph_noAddr_step_tuple (env : HiTypeEnv T GF Eff pc)
         · dsimp only [SymCtxOptPlaceTrace]
           iexists τ_mid, ti, (vs_pre ++ v_mid :: vs_post), v_mid
           isplitr
-          · ipureintro
-            exact ⟨by simp [SymCtxStepTy?, ovsStripPatternsCore, hstruct, hτ_mid], rfl, by simp [hvs_pre]⟩
+          · ipureintro; exact ⟨by simp [SymCtxStepTy?, ovsStripPatternsCore, hstruct, hτ_mid], rfl, by simp [hvs_pre]⟩
           iexact Htr_i
         isplitl [Ht']; · iexact Ht'
         isplitl [Hwand_outer Hw_i]
@@ -2066,11 +2081,13 @@ private theorem oph_noAddr_step_variant (env : HiTypeEnv T GF Eff pc)
       unfold SymCtxTraversesSized at hsz_c; simp [ovsStripPatternsCore] at hsz_c
     | unsafeCell _ hno_e =>
       unfold SymCtxTraversesSized at hsz_c; dsimp only [ovsStripPatternsCore] at hsz_c
+      rcases hsz_c with ⟨_, hsz_c⟩
       split at hsz_c
       · rename_i htid; rw [htid] at hsz_c; simp [hno_e] at hsz_c
       · exact False.elim hsz_c
     | structAdt _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ hno_e =>
       unfold SymCtxTraversesSized at hsz_c; dsimp only [ovsStripPatternsCore] at hsz_c
+      rcases hsz_c with ⟨_, hsz_c⟩
       split at hsz_c
       · rename_i htid; rw [htid] at hsz_c; simp [hno_e] at hsz_c
       · exact False.elim hsz_c
@@ -2688,29 +2705,29 @@ theorem OvsCtxPreserves_comp_split {C₁ C₂ : SymValCtx}
     · exact Or.inr (Or.inl (mr h2))
     · exact Or.inr (Or.inr (mr h3))
 
-private theorem oph_leafOrOpaque_not_strip_refMut {krate : Crate} {τ : SymTy}
-    (hlo : SymTyIsLeafOrOpaque krate τ) {ρ : RegionVar} {innerTy : SymTy}
+private theorem oph_leafOrOpaque_not_strip_refMut {krate : Crate} {opaqueAdts : List TypeDeclId}
+    {τ : SymTy} (hlo : SymTyIsLeafOrOpaque krate opaqueAdts τ) {ρ : RegionVar} {innerTy : SymTy}
     (h : ovsStripPatternsCore τ = .ref ρ innerTy .Mut) : False := by
   cases τ with
   | pattern _ _ => exact hlo
   | ref _ _ rk => cases rk with | Mut => exact hlo | Shared => cases h
   | _ => cases h
 
-private theorem oph_slice_match_pres (inner inner' : SymVal) (N : Nat) :
-    (match inner with | .slice _ es => es.length = N | .sym _ _ | .symB _ _ | .ignored _ => True | _ => False) →
-    (∀ elemTy es, inner = .slice elemTy es →
-      ∃ elemTy' es', inner' = .slice elemTy' es' ∧ es'.length = es.length) →
-    (((∃ σ ty, inner = .sym σ ty) ∨ (∃ σ ty, inner = .symB σ ty) ∨ (∃ ty, inner = .ignored ty)) →
-      (∃ σ' ty', inner' = .sym σ' ty') ∨ (∃ σ' ty', inner' = .symB σ' ty') ∨
-        (∃ ty', inner' = .ignored ty')) →
-    (match inner' with | .slice _ es => es.length = N | .sym _ _ | .symB _ _ | .ignored _ => True | _ => False) := by
-  intro h1 h2 h3
-  cases inner with
-  | slice elemTy es => obtain ⟨elemTy', es', rfl, heq⟩ := h2 elemTy es rfl; simpa [heq] using h1
-  | sym σ ty => rcases h3 (Or.inl ⟨σ, ty, rfl⟩) with ⟨_, _, rfl⟩ | ⟨_, _, rfl⟩ | ⟨_, rfl⟩ <;> trivial
-  | symB σ ty => rcases h3 (Or.inr (Or.inl ⟨σ, ty, rfl⟩)) with ⟨_, _, rfl⟩ | ⟨_, _, rfl⟩ | ⟨_, rfl⟩ <;> trivial
-  | ignored ty => rcases h3 (Or.inr (Or.inr ⟨ty, rfl⟩)) with ⟨_, _, rfl⟩ | ⟨_, _, rfl⟩ | ⟨_, rfl⟩ <;> trivial
-  | _ => cases h1
+private theorem oph_slice_match_of_eq_len (inner inner' : SymVal) (p' : MrPlace) (N : Nat) :
+    (match inner with | .slice _ es => es.length = N | _ => True) →
+    p'.ptr.metadata = some (.ElementCount (Int.ofNat N)) →
+    (∀ elemTy' es', inner' = .slice elemTy' es' →
+      (∃ elemTy es, inner = .slice elemTy es ∧ es'.length = es.length) ∨
+        p'.ptr.metadata = some (.ElementCount (Int.ofNat es'.length))) →
+    (match inner' with | .slice _ es => es.length = N | _ => True) := by
+  intro h1 hm h2
+  cases inner' with
+  | slice elemTy' es' =>
+    rcases h2 elemTy' es' rfl with ⟨elemTy, es, rfl, heq⟩ | hm'
+    · simpa [heq] using h1
+    · rw [hm] at hm'
+      exact (Int.ofNat.inj (_root_.MiniRust.PointerMeta.ElementCount.inj (Option.some.inj hm'))).symm
+  | _ => trivial
 
 /-- `[P2-1]` Unsized counterpart of `OwnAnonPolySlot_borrowMut_extract` for unaddressed
     `SymVal.borrowMut ℓ v_hole` anon entries with unsized pointee (`env.resolveSem? innerTy = some I`,
@@ -2741,7 +2758,7 @@ theorem OwnAnonPolySlot_borrowMut_unsized_extract (env : HiTypeEnv T GF Eff pc)
             ⌜p_thin.ptr.metadata = none ∧
               p_wide.ptr = ThinPointer.widen p_thin.ptr.thin_pointer (some (.ElementCount (Int.ofNat N))) ∧
               p_wide.aligned = p_thin.aligned ∧
-              (match v_hole with | .slice _ es => es.length = N | .sym _ _ | .symB _ _ | .ignored _ => True | _ => False) ∧
+              (match v_hole with | .slice _ es => es.length = N | _ => True) ∧
               (∀ elemMiniTy, I.resolvedTy.ty = .Slice elemMiniTy →
                 arrMiniTy = .Array elemMiniTy (Int.ofNat N))⌝) ∗
         I.ownPlace γt p_wide v_in ∗
@@ -2750,11 +2767,9 @@ theorem OwnAnonPolySlot_borrowMut_unsized_extract (env : HiTypeEnv T GF Eff pc)
            (Γ_symB' : SymBValEnv) (S' : ShrLoanPin T GF Eff pc)
            (F_in' : BorShrFracMap) (v_hole' : SymVal) (v_in' : LLBCVal),
           ⌜L' ℓ = L ℓ ∧
-            (∀ elemTy es, v_hole = .slice elemTy es →
-              ∃ elemTy' es', v_hole' = .slice elemTy' es' ∧ es'.length = es.length) ∧
-            (((∃ σ ty, v_hole = .sym σ ty) ∨ (∃ σ ty, v_hole = .symB σ ty) ∨ (∃ ty, v_hole = .ignored ty)) →
-              (∃ σ' ty', v_hole' = .sym σ' ty') ∨ (∃ σ' ty', v_hole' = .symB σ' ty') ∨
-                (∃ ty', v_hole' = .ignored ty'))⌝ -∗
+            (∀ elemTy' es', v_hole' = .slice elemTy' es' →
+              (∃ elemTy es, v_hole = .slice elemTy es ∧ es'.length = es.length) ∨
+                p_wide.ptr.metadata = some (.ElementCount (Int.ofNat es'.length)))⌝ -∗
           I.ownPlace γt p_wide v_in' -∗
           OwnValLoanFrac env L' Γ' Γ_symB' S' γt F_in' v_hole' innerTy v_in' -∗
           (evalTyAppPreds env.hκ.toInstCtx t_root).ownNoAddr γt (.borrowRes ℓ_w) ∗
@@ -2762,7 +2777,7 @@ theorem OwnAnonPolySlot_borrowMut_unsized_extract (env : HiTypeEnv T GF Eff pc)
             (.borrowMut ℓ v_hole') τ (.borrowRes ℓ_w)) := by
   have hnot_bm := ovs_plug_not_outer_of_ne_hole (C := .borrowMut ℓ .hole) (v_hole := v_hole) (by simp) rfl
   induction hcomp with
-  | @typeVar τ_a _ _ _ _ _ _ _ _ _ hres hrl htrs hgp harg _ _ _ ih =>
+  | @typeVar τ_a _ _ _ _ _ _ _ _ _ hres hrl htrs hgp harg _ _ _ _ ih =>
     iintro ⟨Hown, Hfrac⟩
     have hpeek := ovs_ownValLoanFrac_ne_outer_peek env L Γ Γ_symB S γt
       (C := .borrowMut ℓ .hole) (v_hole := v_hole) (by simp) rfl τ_a F v_llbc
@@ -2784,7 +2799,7 @@ theorem OwnAnonPolySlot_borrowMut_unsized_extract (env : HiTypeEnv T GF Eff pc)
         (v := .borrowRes ℓ_w) (by intro h; cases h) ⟨fun _ h => (by cases h), fun _ _ h => (by cases h)⟩).symm)
       iexact Hown'
     · iexact Hfr_out
-  | @adtAlias τ_a _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ hres hrl htrs hgp hadt hkind hct hres_mid _ hfuelNA _ _ ih =>
+  | @adtAlias τ_a _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ hres hrl htrs hgp hadt hkind hct hres_mid _ hfuelNA _ _ _ ih =>
     iintro ⟨Hown, Hfrac⟩
     have hpeek := ovs_ownValLoanFrac_ne_outer_peek env L Γ Γ_symB S γt
       (C := .borrowMut ℓ .hole) (v_hole := v_hole) (by simp) rfl τ_a F v_llbc
@@ -2808,7 +2823,7 @@ theorem OwnAnonPolySlot_borrowMut_unsized_extract (env : HiTypeEnv T GF Eff pc)
       dsimp only at hown_u; iapply (ovs_eq_entails hown_u.symm)
       iapply (hfuelNA γt (.borrowRes ℓ_w)).mpr; iexact Hown'
     · iexact Hfr_out
-  | patternPoly _ _ _ _ _ _ _ hfNA _ _ ih =>
+  | patternPoly _ _ _ _ _ _ _ hfNA _ _ _ _ ih =>
     iintro ⟨Hown, Hfrac⟩
     icases ih hstrip $$ [Hown Hfrac] with
       ⟨%ℓ_w, %p_wide, %t_in, %v_in, %⟨hc_in, hv_eq⟩, #Haddr, Hdisj, Hpl, Hfr, Hw⟩
@@ -2837,7 +2852,7 @@ theorem OwnAnonPolySlot_borrowMut_unsized_extract (env : HiTypeEnv T GF Eff pc)
         (F.plugCtx (.borrowMut ℓ .hole) F_in') (.borrowMut ℓ v_hole') base pat (.borrowRes ℓ_w)
         (ovs_plug_not_outer_of_ne_hole (C := .borrowMut ℓ .hole) (v_hole := v_hole') (by simp) rfl)).mpr
       iexact Hfr_out
-  | @refMut ρ₀ innerTy₀ id tyApps cArgs trArgs _ _ _ inner _ _ hres hrl htrs hgp _ hcomp_in _ =>
+  | @refMut ρ₀ innerTy₀ id tyApps cArgs trArgs _ _ _ inner _ _ hres hrl htrs hgp _ hcomp_in =>
     dsimp only [ovsStripPatternsCore] at hstrip
     injection hstrip with hρ hty; subst hρ hty
     iintro ⟨_, Hfrac⟩
@@ -2851,7 +2866,7 @@ theorem OwnAnonPolySlot_borrowMut_unsized_extract (env : HiTypeEnv T GF Eff pc)
     · isplitr; · { ileft; ipureintro; exact heq }
       isplitl [Hpl]; · iexact Hpl
       isplitl [Hin]; · iexact Hin
-      iintro %L' %Γ' %Γ_symB' %S' %F_in' %v_hole' %v_in' %⟨hLℓ, _, _⟩ Hpl' Hin'
+      iintro %L' %Γ' %Γ_symB' %S' %F_in' %v_hole' %v_in' %⟨hLℓ, _⟩ Hpl' Hin'
       isplitr [Hpl' Hin']
       · rw [evalTyAppPreds_poly_ownNoAddr_refMut_borrowRes env.hκ.toInstCtx hres hrl htrs hgp γt ℓ_w]
         itrivial
@@ -2872,11 +2887,13 @@ theorem OwnAnonPolySlot_borrowMut_unsized_extract (env : HiTypeEnv T GF Eff pc)
         ipureintro; exact hpw
       isplitl [Hpl]; · iexact Hpl
       isplitl [Hin]; · iexact Hin
-      iintro %L' %Γ' %Γ_symB' %S' %F_in' %v_hole' %v_in' %⟨hLℓ, hsliceLen, hsymPres⟩ Hpl' Hin'
+      iintro %L' %Γ' %Γ_symB' %S' %F_in' %v_hole' %v_in' %⟨hLℓ, hsliceLen⟩ Hpl' Hin'
       isplitr [Hpl' Hin']
       · rw [evalTyAppPreds_poly_ownNoAddr_refMut_borrowRes env.hκ.toInstCtx hres hrl htrs hgp γt ℓ_w]
         itrivial
-      · have hlen' := oph_slice_match_pres v_hole v_hole' N hpw.2.2.2.1 hsliceLen hsymPres
+      · have hpm_wide : p_wide.ptr.metadata = some (.ElementCount (Int.ofNat N)) := by
+          rw [hpw.2.1]; simp [ThinPointer.widen]
+        have hlen' := oph_slice_match_of_eq_len v_hole v_hole' p_wide N hpw.2.2.2.1 hpm_wide hsliceLen
         iapply (OwnValLoanFrac_borrowMut_unsized_of_wide env L' Γ' Γ_symB' S' γt
           (F.plugCtx (.borrowMut ℓ .hole) F_in') ℓ ℓ_w v_hole' ρ₀ innerTy₀ p_thin p_wide N
           arrMiniTy aid off v_in' hsem hunsized hpw.1 hpw.2.1 hpw.2.2.1 hlen' hpw.2.2.2.2)
@@ -2918,12 +2935,9 @@ theorem OwnPlacedBorrowMutUnsized_deref_acc (env : HiTypeEnv T GF Eff pc)
            (Γ_symB' : SymBValEnv) (S' : ShrLoanPin T GF Eff pc)
            (F_in' : BorShrFracMap) (v_in_sym' : SymVal) (v_in' : LLBCVal),
           ⌜L' ℓ = L ℓ ∧
-            (∀ elemTy es, v_in_sym = .slice elemTy es →
-              ∃ elemTy' es', v_in_sym' = .slice elemTy' es' ∧ es'.length = es.length) ∧
-            (((∃ σ ty, v_in_sym = .sym σ ty) ∨ (∃ σ ty, v_in_sym = .symB σ ty) ∨
-                (∃ ty, v_in_sym = .ignored ty)) →
-              (∃ σ' ty', v_in_sym' = .sym σ' ty') ∨ (∃ σ' ty', v_in_sym' = .symB σ' ty') ∨
-                (∃ ty', v_in_sym' = .ignored ty'))⌝ -∗
+            (∀ elemTy' es', v_in_sym' = .slice elemTy' es' →
+              (∃ elemTy es, v_in_sym = .slice elemTy es ∧ es'.length = es.length) ∨
+                p_wide.ptr.metadata = some (.ElementCount (Int.ofNat es'.length)))⌝ -∗
           I.ownPlace γt p_wide v_in' -∗
           OwnValLoanFrac env L' Γ' Γ_symB' S' γt F_in' v_in_sym' innerTy v_in' -∗
           (evalTyAppPreds env.hκ.toInstCtx t_ref).ownPlace γt p_ref (.borrowRes ℓ_w) ∗
@@ -2931,7 +2945,7 @@ theorem OwnPlacedBorrowMutUnsized_deref_acc (env : HiTypeEnv T GF Eff pc)
             (.borrowMut ℓ v_in_sym') τ_ref (.borrowRes ℓ_w)) := by
   have hnot_bm := ovs_plug_not_outer_of_ne_hole (C := .borrowMut ℓ .hole) (v_hole := v_in_sym) (by simp) rfl
   induction hcomp with
-  | typeVar hres hrl htrs hgp harg hres_a hsized _ ih =>
+  | typeVar hres hrl htrs hgp harg hres_a hsized _ _ ih =>
     iintro ⟨Hown, Hfrac⟩
     have hown_a := evalTyAppPreds_poly_ownPlace_typeVar_all env.hκ.toInstCtx
       hres hrl htrs hgp harg hres_a hsized γt p_ref v_ref
@@ -2947,7 +2961,7 @@ theorem OwnPlacedBorrowMutUnsized_deref_acc (env : HiTypeEnv T GF Eff pc)
     · iapply (evalTyAppPreds_poly_ownPlace_typeVar_all env.hκ.toInstCtx
         hres hrl htrs hgp harg hres_a hsized γt p_ref (.borrowRes ℓ_w)).mpr; iexact Hown'
     · iexact Hfr_out
-  | adtAlias hres hrl htrs hgp hadt hkind hct hres_mid hfuelOwn _ _ _ ih =>
+  | adtAlias hres hrl htrs hgp hadt hkind hct hres_mid hfuelOwn _ _ _ _ ih =>
     iintro ⟨Hown, Hfrac⟩
     have hown_eq := evalTyAppPreds_poly_ownPlace_adtAlias_all env.hκ.toInstCtx
       hres hrl htrs hgp hadt hkind hct hres_mid γt p_ref v_ref
@@ -2966,7 +2980,7 @@ theorem OwnPlacedBorrowMutUnsized_deref_acc (env : HiTypeEnv T GF Eff pc)
       dsimp only at hown_u; rw [hown_u]
       iapply (hfuelOwn γt p_ref (.borrowRes ℓ_w)).mpr; iexact Hown'
     · iexact Hfr_out
-  | patternPoly _ _ _ _ _ _ hfOwn _ _ _ ih =>
+  | patternPoly _ _ _ _ _ _ hfOwn _ _ _ _ _ ih =>
     iintro ⟨Hown, Hfrac⟩
     icases ih hstrip $$ [Hown Hfrac] with
       ⟨%ℓ_w, %p_wide, %t_in, %v_in, %⟨hc_in, hv_eq⟩, #Haddr, Hpl, Hfr, Hw⟩
@@ -2995,7 +3009,7 @@ theorem OwnPlacedBorrowMutUnsized_deref_acc (env : HiTypeEnv T GF Eff pc)
         (F.plugCtx (.borrowMut ℓ .hole) F_in') (.borrowMut ℓ v_in_sym') base pat (.borrowRes ℓ_w)
         (ovs_plug_not_outer_of_ne_hole (C := .borrowMut ℓ .hole) (v_hole := v_in_sym') (by simp) rfl)).mpr
       iexact Hfr_out
-  | @refMut ρ₀ innerTy₀ id tyApps cArgs trArgs _ _ _ inner _ _ hres hrl htrs hgp _ hcomp_in _ =>
+  | @refMut ρ₀ innerTy₀ id tyApps cArgs trArgs _ _ _ inner _ _ hres hrl htrs hgp _ hcomp_in =>
     dsimp only [ovsStripPatternsCore] at hstrip
     injection hstrip with hρ hty; subst hρ hty
     iintro ⟨Hown, Hfrac⟩
@@ -3216,20 +3230,14 @@ theorem OwnUnsizedSliceBorrow_elem_focus_acc (env : HiTypeEnv T GF Eff pc)
     %((((F.atCtx C_outer).atInner).atCtx (.slice et pre .hole post)).plugCtx C_inner F_hole')
     %(C_inner.plug v_hole') %(repl_in v_sub') %hctx_sl Hfr_el'
   have hpres_bm : L' ℓ_s = L ℓ_s ∧
-      (∀ elemTy₀ es₀,
-        SymVal.slice et (pre ++ C_inner.plug v_hole :: post) = .slice elemTy₀ es₀ →
-        ∃ elemTy' es',
-          SymVal.slice et (pre ++ C_inner.plug v_hole' :: post) = .slice elemTy' es' ∧
-          es'.length = es₀.length) ∧
-      (((∃ σ ty, SymVal.slice et (pre ++ C_inner.plug v_hole :: post) = .sym σ ty) ∨
-        (∃ σ ty, SymVal.slice et (pre ++ C_inner.plug v_hole :: post) = .symB σ ty) ∨
-        (∃ ty, SymVal.slice et (pre ++ C_inner.plug v_hole :: post) = .ignored ty)) →
-        (∃ σ' ty', SymVal.slice et (pre ++ C_inner.plug v_hole' :: post) = .sym σ' ty') ∨
-        (∃ σ' ty', SymVal.slice et (pre ++ C_inner.plug v_hole' :: post) = .symB σ' ty') ∨
-        (∃ ty', SymVal.slice et (pre ++ C_inner.plug v_hole' :: post) = .ignored ty')) := by
-    refine ⟨hL_s, fun _ _ he => ?_, fun h => ?_⟩
-    · injection he with _ hes; subst hes; exact ⟨et, _, rfl, by simp⟩
-    · rcases h with ⟨_, _, h⟩ | ⟨_, _, h⟩ | ⟨_, h⟩ <;> cases h
+      (∀ elemTy' es',
+        SymVal.slice et (pre ++ C_inner.plug v_hole' :: post) = .slice elemTy' es' →
+        (∃ elemTy es,
+          SymVal.slice et (pre ++ C_inner.plug v_hole :: post) = .slice elemTy es ∧
+          es'.length = es.length) ∨
+          p_wide.ptr.metadata = some (.ElementCount (Int.ofNat es'.length))) := by
+    refine ⟨hL_s, fun _ _ he => ?_⟩
+    injection he with _ hes; subst hes; exact Or.inl ⟨et, _, rfl, by simp⟩
   icases Hw_bm $$ %L' %Γ' %Γ_symB' %S'
     %(((F.atCtx C_outer).atInner).plugCtx (.slice et pre .hole post)
       ((((F.atCtx C_outer).atInner).atCtx (.slice et pre .hole post)).plugCtx C_inner F_hole'))
@@ -3274,6 +3282,10 @@ private example := @OwnAnonPolySlot_borrowMut_extract
 private example := @OwnAnonPolySlot_borrowMut_unsized_extract
 private example := @OwnPlacedBorrowMutUnsized_deref_acc
 private example := @OwnUnsizedSliceBorrow_elem_focus_acc
+private example := @HeapAllocPlaceBounds.empty
+private example := @HeapAllocPlaceBounds.insert
+private example := @SymCtxPlaceTrace_inbounds
+private example := @SymCtxOptPlaceTrace_inbounds
 
 end PlaceHoleSanityCanaries
 

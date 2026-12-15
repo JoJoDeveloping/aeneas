@@ -41,7 +41,14 @@ namespace Aeneas.Elab
 
 open Aeneas.Sym
 open Aeneas.Sym.Checker
-open MiniRust.LLBC
+open MiniRust.LLBC (
+  TypeDeclId FunDeclId GlobalDeclId TraitDeclId TraitImplId VariantId FieldId
+  LocalId BbId TypeVarId ConstVarId TraitClauseId AssocTypeId AssocConstId MethodId
+  IntTy UIntTy IntegerTy IntegerValue ScalarTy TargetInfo RefKind BuiltinTy DbVar
+  OverflowMode BinOp BorrowKind BuiltinFunId NullOp DropKind ItemMeta MarkerTraits
+  GlobalReloc RawDiscriminator RawReprOptions RuntimeChecks
+)
+open MiniRust.LLBC.Reg
 open Aeneas.Std
 open Aeneas.ITree
 open _root_.ITree (Effect ITree ITreeF)
@@ -84,7 +91,7 @@ private def tdlAlignArmJoinRels? :
   | some _ :: _, [] => none
 
 private def tdlJoinSwitchArms? (krate : Crate) (opaqueAdts : List TypeDeclId) (aliasFuel : Nat)
-    (armEnds? : List (Option SymState)) :
+    (fd : FunDecl) (armEnds? : List (Option SymState)) :
     Option (Option SymState × List (List StateRelStep)) :=
   let falling := armEnds?.filterMap id
   match falling with
@@ -94,15 +101,15 @@ private def tdlJoinSwitchArms? (krate : Crate) (opaqueAdts : List TypeDeclId) (a
       some (some Ω_j, armEnds?.map (fun _ => []))
     else none
   | _ :: _ :: _ =>
-    match joinBranchList? krate opaqueAdts falling 64 with
+    match joinBranchList? krate opaqueAdts falling 64 (fdLocalSymTyHint? krate aliasFuel fd) with
     | none => none
     | some res =>
       if !res.joined.checkBoxDerefPtrsAlive 16 then none
-      else if !checkJoinBranchesWithEnv? krate opaqueAdts aliasFuel (falling.zip res.traces) res.joined then none
+      else if !checkJoinBranchesWithEnv? krate opaqueAdts aliasFuel fd (falling.zip res.traces) res.joined then none
       else (tdlAlignArmJoinRels? armEnds? res.traces).map (some res.joined, ·)
 
 private def tdlSolveArmToTarget? (krate : Crate) (opaqueAdts : List TypeDeclId) (aliasFuel : Nat)
-    (Ω_tgt : SymState) : Option SymState → Option (List StateRelStep)
+    (fd : FunDecl) (Ω_tgt : SymState) : Option SymState → Option (List StateRelStep)
   | none => some []
   | some Ω_e =>
     if Ω_e.beq Ω_tgt then some []
@@ -110,27 +117,27 @@ private def tdlSolveArmToTarget? (krate : Crate) (opaqueAdts : List TypeDeclId) 
       | none => none
       | some tr =>
         if tebCheckStateRelTraceAgree? krate opaqueAdts aliasFuel Ω_e tr then
-          match checkStateRelTraceWithEnv? krate opaqueAdts aliasFuel Ω_e tr with
+          match checkStateRelTraceWithEnv? krate opaqueAdts aliasFuel fd Ω_e tr with
           | some Ω_end => if Ω_end.beq Ω_tgt then some tr else none
           | none => none
         else none
 
 private def tdlAlignSwitchTail? (krate : Crate) (opaqueAdts : List TypeDeclId) (aliasFuel : Nat)
-    (Ω₀ Ω_tgt : SymState) (c : SymStmtCert) : Option SymStmtCert :=
+    (fd : FunDecl) (Ω₀ Ω_tgt : SymState) (c : SymStmtCert) : Option SymStmtCert :=
   if !Ω_tgt.checkBoxDerefPtrsAlive 16 || !tebStaticLoansMonoB Ω₀ Ω_tgt then none
   else match c with
   | .switchConcrete preReorg preRel armCerts armEnd? joinState? _ =>
     match joinState? with
     | none => some c
     | some _ =>
-      (tdlSolveArmToTarget? krate opaqueAdts aliasFuel Ω_tgt armEnd?).map fun tr =>
+      (tdlSolveArmToTarget? krate opaqueAdts aliasFuel fd Ω_tgt armEnd?).map fun tr =>
         .switchConcrete preReorg preRel armCerts armEnd? (some Ω_tgt) tr
   | .switchSym preReorg preRel tc fc te? fe? joinState? _ _ =>
     match joinState? with
     | none => some c
     | some _ =>
-      match tdlSolveArmToTarget? krate opaqueAdts aliasFuel Ω_tgt te?,
-            tdlSolveArmToTarget? krate opaqueAdts aliasFuel Ω_tgt fe? with
+      match tdlSolveArmToTarget? krate opaqueAdts aliasFuel fd Ω_tgt te?,
+            tdlSolveArmToTarget? krate opaqueAdts aliasFuel fd Ω_tgt fe? with
       | some tRel, some fRel =>
         some (.switchSym preReorg preRel tc fc te? fe? (some Ω_tgt) tRel fRel)
       | _, _ => none
@@ -138,8 +145,8 @@ private def tdlAlignSwitchTail? (krate : Crate) (opaqueAdts : List TypeDeclId) (
     match joinState? with
     | none => some c
     | some _ =>
-      match aes?.mapM (tdlSolveArmToTarget? krate opaqueAdts aliasFuel Ω_tgt),
-            tdlSolveArmToTarget? krate opaqueAdts aliasFuel Ω_tgt de? with
+      match aes?.mapM (tdlSolveArmToTarget? krate opaqueAdts aliasFuel fd Ω_tgt),
+            tdlSolveArmToTarget? krate opaqueAdts aliasFuel fd Ω_tgt de? with
       | some armRels, some defRel =>
         some (.switchInt preReorg preRel ac dc aes? de? (some Ω_tgt) armRels defRel)
       | _, _ => none
@@ -147,7 +154,7 @@ private def tdlAlignSwitchTail? (krate : Crate) (opaqueAdts : List TypeDeclId) (
     match joinState? with
     | none => some c
     | some _ =>
-      (aes?.mapM (tdlSolveArmToTarget? krate opaqueAdts aliasFuel Ω_tgt)).map fun armRels =>
+      (aes?.mapM (tdlSolveArmToTarget? krate opaqueAdts aliasFuel fd Ω_tgt)).map fun armRels =>
         .switchEnumSym preReorg preRel ac aes? (some Ω_tgt) armRels
   | _ => some c
 
@@ -162,7 +169,7 @@ private def tdlPrependPreToCert (preReorg : List ReorgStep) (preRel : List State
   | .switchEnumSym r1 r2 ac ae j ar => .switchEnumSym (preReorg ++ r1) (preRel ++ r2) ac ae j ar
   | .loop r1 r2 inv init bc bj => .loop (preReorg ++ r1) (preRel ++ r2) inv init bc bj
 
-private def tdlDestPlaceOfStmt? : Statement → Option MiniRust.LLBC.Place
+private def tdlDestPlaceOfStmt? : Statement → Option MiniRust.LLBC.Reg.Place
   | .Assign dest _ => some dest
   | .Call _ dest _ => some dest
   | _ => none
@@ -240,8 +247,125 @@ mutual
   termination_by fs => sizeOf fs
 end
 
+private def tdlIsAdtOrPatternTy : SymTy → Bool
+  | .adt .. | .pattern .. => true
+  | _ => false
+
+private def tdlHasNestedBorrowMut (v : SymVal) (fuel : Nat := 32) : Bool :=
+  match fuel with
+  | 0 => false
+  | fuel' + 1 =>
+    match v with
+    | .borrowMut _ inner => inner.hasBorrows
+    | .box inner | .loanShr _ inner => tdlHasNestedBorrowMut inner fuel'
+    | .tuple fs | .variant _ _ _ fs | .array _ fs | .slice _ fs =>
+      fs.any fun f => tdlHasNestedBorrowMut f fuel'
+    | _ => false
+
+mutual
+  private def tdlCoarsenExpandedAdtsSteps? (krate : Crate) (opaqueAdts : List TypeDeclId)
+      (aliasFuel : Nat) (h : SymHole) (v : SymVal) (ty : SymTy) (nextSym : SymId)
+      (fuel : Nat := 64) :
+      List StateRelStep × SymVal × SymId :=
+    match fuel with
+    | 0 => ([], v, nextSym)
+    | fuel' + 1 =>
+      if h.insideLoanShr then ([], v, nextSym)
+      else if !v.hasLoans && !v.hasBorrows && v.isPlain && (boxDerefPtrPlacesInVal v).isEmpty then
+        let alreadyTypedSym := match v with | .sym _ t => t == ty | _ => false
+        if !alreadyTypedSym && !ty.hasBorrows && (tdlIsAdtOrPatternTy ty || v.ty?.isNone) &&
+           valMatchesErasedTy krate opaqueAdts v ty then
+          ([.valToSym h nextSym ty], .sym nextSym ty, nextSym + 1)
+        else match v, ty.stripPatterns with
+        | .box inner, .box innerTy =>
+          let (tr, inner', s') := tdlCoarsenExpandedAdtsSteps? krate opaqueAdts aliasFuel
+            (h.comp (.box .hole)) inner innerTy nextSym fuel'
+          (tr, .box inner', s')
+        | .tuple fs, .tuple ts =>
+          if fs.length != ts.length then ([], v, nextSym)
+          else
+            let (tr, fs', s') := tdlCoarsenExpandedAdtsList? krate opaqueAdts aliasFuel
+              (fun pre post => h.comp (.tuple pre .hole post)) [] fs ts nextSym fuel'
+            (tr, .tuple fs', s')
+        | _, _ => ([], v, nextSym)
+      else match v, ty.stripPatterns with
+      | .borrowMut ℓ inner, .ref _ innerTy .Mut =>
+        let (tr, inner', s') := tdlCoarsenExpandedAdtsSteps? krate opaqueAdts aliasFuel
+          (h.comp (.borrowMut ℓ .hole)) inner innerTy nextSym fuel'
+        (tr, .borrowMut ℓ inner', s')
+      | .box inner, .box innerTy =>
+        let (tr, inner', s') := tdlCoarsenExpandedAdtsSteps? krate opaqueAdts aliasFuel
+          (h.comp (.box .hole)) inner innerTy nextSym fuel'
+        (tr, .box inner', s')
+      | .tuple fs, .tuple ts =>
+        if fs.length != ts.length then ([], v, nextSym)
+        else
+          let (tr, fs', s') := tdlCoarsenExpandedAdtsList? krate opaqueAdts aliasFuel
+            (fun pre post => h.comp (.tuple pre .hole post)) [] fs ts nextSym fuel'
+          (tr, .tuple fs', s')
+      | .tuple fs, .adt id rs ts cs trs =>
+        match structAdtFields? krate opaqueAdts id rs ts cs trs aliasFuel with
+        | some (none, fieldTys) =>
+          if fs.length != fieldTys.length then ([], v, nextSym)
+          else
+            let (tr, fs', s') := tdlCoarsenExpandedAdtsList? krate opaqueAdts aliasFuel
+              (fun pre post => h.comp (.tuple pre .hole post)) [] fs fieldTys nextSym fuel'
+            (tr, .tuple fs', s')
+        | _ => ([], v, nextSym)
+      | .variant tid vid disc fs, .adt id rs ts cs trs =>
+        if tid != id then ([], v, nextSym)
+        else match enumAdtVariantFields? krate opaqueAdts id rs ts cs trs vid (some disc) aliasFuel with
+        | some (_, fieldTys) =>
+          if fs.length != fieldTys.length then ([], v, nextSym)
+          else
+            let (tr, fs', s') := tdlCoarsenExpandedAdtsList? krate opaqueAdts aliasFuel
+              (fun pre post => h.comp (.variant tid vid disc pre .hole post)) [] fs fieldTys nextSym fuel'
+            (tr, .variant tid vid disc fs', s')
+        | none => ([], v, nextSym)
+      | .array elemTy fs, .array elemTy' _ =>
+        let (tr, fs', s') := tdlCoarsenExpandedAdtsArr? krate opaqueAdts aliasFuel
+          (fun pre post => h.comp (.array elemTy pre .hole post)) [] fs elemTy' nextSym fuel'
+        (tr, .array elemTy fs', s')
+      | _, _ => ([], v, nextSym)
+
+  private def tdlCoarsenExpandedAdtsList? (krate : Crate) (opaqueAdts : List TypeDeclId)
+      (aliasFuel : Nat) (mkH : List SymVal → List SymVal → SymHole)
+      (revPre : List SymVal) :
+      List SymVal → List SymTy → SymId → Nat → List StateRelStep × List SymVal × SymId
+    | [], [], nextSym, _ => ([], [], nextSym)
+    | fs, _, nextSym, 0 => ([], fs, nextSym)
+    | f :: fs, t :: ts, nextSym, fuel' + 1 =>
+      let (tr1, f', s1) := tdlCoarsenExpandedAdtsSteps? krate opaqueAdts aliasFuel
+        (mkH revPre.reverse fs) f t nextSym fuel'
+      let (tr2, fs', s2) := tdlCoarsenExpandedAdtsList? krate opaqueAdts aliasFuel mkH
+        (f' :: revPre) fs ts s1 fuel'
+      (tr1 ++ tr2, f' :: fs', s2)
+    | fs, _, nextSym, _ => ([], fs, nextSym)
+
+  private def tdlCoarsenExpandedAdtsArr? (krate : Crate) (opaqueAdts : List TypeDeclId)
+      (aliasFuel : Nat) (mkH : List SymVal → List SymVal → SymHole)
+      (revPre : List SymVal) :
+      List SymVal → SymTy → SymId → Nat → List StateRelStep × List SymVal × SymId
+    | [], _, nextSym, _ => ([], [], nextSym)
+    | fs, _, nextSym, 0 => ([], fs, nextSym)
+    | f :: fs, elemTy, nextSym, fuel' + 1 =>
+      let (tr1, f', s1) := tdlCoarsenExpandedAdtsSteps? krate opaqueAdts aliasFuel
+        (mkH revPre.reverse fs) f elemTy nextSym fuel'
+      let (tr2, fs', s2) := tdlCoarsenExpandedAdtsArr? krate opaqueAdts aliasFuel mkH
+        (f' :: revPre) fs elemTy s1 fuel'
+      (tr1 ++ tr2, f' :: fs', s2)
+end
+
+private def tdlRunCheckedRelTrace? (krate : Crate) (opaqueAdts : List TypeDeclId)
+    (aliasFuel : Nat) (fd : FunDecl) (Ω : SymState) (tr : List StateRelStep) :
+    Option (SymState × List StateRelStep) :=
+  if tr.isEmpty then none
+  else if tebCheckStateRelTraceAgree? krate opaqueAdts aliasFuel Ω tr then
+    (checkStateRelTraceWithEnv? krate opaqueAdts aliasFuel fd Ω tr).map (·, tr)
+  else none
+
 private def tdlSynthMoveToAnonPreRel? (krate : Crate) (opaqueAdts : List TypeDeclId)
-    (aliasFuel : Nat) (Ω : SymState) (s : Statement) : Option (SymState × List StateRelStep) :=
+    (aliasFuel : Nat) (fd : FunDecl) (Ω : SymState) (s : Statement) : Option (SymState × List StateRelStep) :=
   match tdlDestPlaceOfStmt? s with
   | none => none
   | some dest =>
@@ -256,62 +380,209 @@ private def tdlSynthMoveToAnonPreRel? (krate : Crate) (opaqueAdts : List TypeDec
         | some v_old, some ty =>
           if v_old.hasBorrows && !v_old.isBot && !v_old.hasOuterLoan &&
              !h.insideBorrowMut && !h.insideLoanShr then
-            match tdlCollectMoveToAnonSteps? krate opaqueAdts aliasFuel h v_old ty Ω.freshAnon with
-            | some (tr, _, _) =>
-              if tr.isEmpty then none
-              else if tebCheckStateRelTraceAgree? krate opaqueAdts aliasFuel Ω tr then
-                (checkStateRelTraceWithEnv? krate opaqueAdts aliasFuel Ω tr).map (·, tr)
+            let ty_eff := (inferValSymTy? krate opaqueAdts Ω v_old (some ty)).getD ty
+            let (tr_c, _, _) := tdlCoarsenExpandedAdtsSteps? krate opaqueAdts aliasFuel h v_old ty_eff Ω.freshSym
+            let (Ω_c, tr_c_ok, v_c) :=
+              match tdlRunCheckedRelTrace? krate opaqueAdts aliasFuel fd Ω tr_c with
+              | some (Ω₁, tr₁) =>
+                match h.read? Ω₁ with
+                | some v₁ => (Ω₁, tr₁, v₁)
+                | none => (Ω, [], v_old)
+              | none => (Ω, [], v_old)
+            let moveAttempt? :=
+              match tdlCollectMoveToAnonSteps? krate opaqueAdts aliasFuel h v_c ty_eff Ω_c.freshAnon with
+              | some (tr_m, _, _) =>
+                tdlRunCheckedRelTrace? krate opaqueAdts aliasFuel fd Ω (tr_c_ok ++ tr_m)
+              | none => none
+            moveAttempt?.orElse fun _ =>
+              if !v_c.hasOuterLoan && !v_c.hasResBorrow then
+                tdlRunCheckedRelTrace? krate opaqueAdts aliasFuel fd Ω
+                  (tr_c_ok ++ [.borToAbs h Ω_c.freshAbsId [] ty_eff])
               else none
-            | none => none
           else none
         | _, _ => none
 
+private def tdlSynthStorageDeadPreRel? (krate : Crate) (opaqueAdts : List TypeDeclId)
+    (aliasFuel : Nat) (fd : FunDecl) (Ω : SymState) (loc : LocalId) :
+    Option (SymState × List StateRelStep) :=
+  let argCount := (fd.body.map (·.argCount)).getD 0
+  if loc ≤ argCount then none
+  else
+    match Ω.getLocal? loc, fdLocalSymTyHint? krate aliasFuel fd loc with
+    | some (.live v_old), some staticTy =>
+      if v_old.hasBorrows && !v_old.isBot && !v_old.hasOuterLoan then
+        let h := SymHole.localHole loc .hole
+        let ty_eff := (inferValSymTy? krate opaqueAdts Ω v_old (some staticTy)).getD staticTy
+        let (tr_c, _, _) := tdlCoarsenExpandedAdtsSteps? krate opaqueAdts aliasFuel h v_old ty_eff Ω.freshSym
+        let (Ω_c, tr_c_ok, v_c) :=
+          match tdlRunCheckedRelTrace? krate opaqueAdts aliasFuel fd Ω tr_c with
+          | some (Ω₁, tr₁) =>
+            match h.read? Ω₁ with
+            | some v₁ => (Ω₁, tr₁, v₁)
+            | none => (Ω, [], v_old)
+          | none => (Ω, [], v_old)
+        let allMutInAbs := (mutBorrowsInVal v_c).all fun ℓ => Ω_c.abs.any (·.containsLoanMut ℓ)
+        let borAttempt? :=
+          if allMutInAbs && !v_c.hasOuterLoan && !v_c.hasResBorrow &&
+             (tdlIsAdtOrPatternTy ty_eff || tdlHasNestedBorrowMut v_c) then
+            tdlRunCheckedRelTrace? krate opaqueAdts aliasFuel fd Ω
+              (tr_c_ok ++ [.borToAbs h Ω_c.freshAbsId [] ty_eff])
+          else none
+        borAttempt?.orElse fun _ =>
+          if !tr_c_ok.isEmpty then some (Ω_c, tr_c_ok) else none
+      else none
+    | _, _ => none
+
 private def tdlCheckPreRel? (krate : Crate) (opaqueAdts : List TypeDeclId) (aliasFuel : Nat)
-    (Ω : SymState) (preReorg : List ReorgStep) (preRel : List StateRelStep) : Option SymState :=
+    (fd : FunDecl) (Ω : SymState) (preReorg : List ReorgStep) (preRel : List StateRelStep) : Option SymState :=
   match checkReorgTraceWithEnv? krate opaqueAdts aliasFuel Ω preReorg with
   | none => none
   | some Ω₁ =>
     if tebCheckStateRelTraceAgree? krate opaqueAdts aliasFuel Ω₁ preRel then
-      checkStateRelTraceWithEnv? krate opaqueAdts aliasFuel Ω₁ preRel
+      checkStateRelTraceWithEnv? krate opaqueAdts aliasFuel fd Ω₁ preRel
     else none
 
+private def tdlPlacesOfOperand : Operand → List MiniRust.LLBC.Reg.Place
+  | .Copy pl | .Move pl => [pl]
+  | .Const _ => []
+
+private def tdlPlacesOfRval : Rvalue → List MiniRust.LLBC.Reg.Place
+  | .Use op _ | .UnaryOp _ op | .Repeat op _ _ | .ShallowInitBox op _ => tdlPlacesOfOperand op
+  | .BinaryOp _ l r => tdlPlacesOfOperand l ++ tdlPlacesOfOperand r
+  | .Aggregate _ ops => ops.flatMap tdlPlacesOfOperand
+  | .Ref pl _ | .Discriminant pl | .Len pl _ _ => [pl]
+  | _ => []
+
+private def tdlTargetPlacesOfStmt : Statement → List MiniRust.LLBC.Reg.Place
+  | .Assign dest rv => tdlPlacesOfRval rv ++ [dest]
+  | .SetDiscriminant dest _ | .Drop dest _ _ _ | .PlaceMention dest => [dest]
+  | .Call c dest _ => dest :: c.args.flatMap tdlPlacesOfOperand
+  | .Assert data _ => tdlPlacesOfOperand data.cond
+  | .Switch data _ => tdlPlacesOfOperand data.scrutinee
+  | .StorageDead loc => [{ kind := .Local loc, ty := .Error "local" }]
+  | _ => []
+
+private def tdlProjPrefixesOfPlace : MiniRust.LLBC.Reg.Place →
+    List (MiniRust.LLBC.Reg.Place × ProjectionElem)
+  | { kind := .Projection base pe, .. } => tdlProjPrefixesOfPlace base ++ [(base, pe)]
+  | _ => []
+
+private def tdlExpandStepForProj? (pe : ProjectionElem) (h : SymHole) (v : SymVal) :
+    Option ReorgStep :=
+  match pe with
+  | .Deref =>
+    match v with
+    | .symB _ (.ref _ _ .Mut) => some (.expandSymRefMut h)
+    | .sym _ ty =>
+      match ty.stripPatterns with
+      | .box _ => some (.expandSymBox (.symHole h))
+      | _ => none
+    | .symB _ ty =>
+      match ty.stripPatterns with
+      | .box _ => some (.expandSymBBox (.symHole h))
+      | _ => none
+    | _ => none
+  | .Field _ _ =>
+    match v with
+    | .sym _ ty =>
+      match ty.stripPatterns with
+      | .tuple _ => some (.expandSymTuple (.symHole h))
+      | .adt .. => some (.expandSymStruct (.symHole h))
+      | _ => none
+    | .symB _ ty =>
+      match ty.stripPatterns with
+      | .tuple _ => some (.expandSymBTuple (.symHole h))
+      | .adt .. => some (.expandSymBStruct (.symHole h))
+      | _ => none
+    | _ => none
+  | _ => none
+
+private def tdlSynthPreReorgForStmt? (krate : Crate) (opaqueAdts : List TypeDeclId) (aliasFuel : Nat)
+    (Ω : SymState) (s : Statement) : SymState × List ReorgStep :=
+  let (Ω₁, tr₁) := synthPreReorgForStmt? krate opaqueAdts aliasFuel Ω s
+  let prefixes := (tdlTargetPlacesOfStmt s).flatMap tdlProjPrefixesOfPlace
+  let (Ω₂, tr₂) := prefixes.foldl (fun (curΩ, accTr) (base, pe) =>
+    match dagPrep_evalPlaceExpr? krate opaqueAdts aliasFuel curΩ base with
+    | some (sp, Ω_pl) =>
+      if Ω_pl.beq curΩ then
+        match resolvePlace? Ω_pl sp 16 with
+        | some h =>
+          let (curΩ', accTr') :=
+            match h.read? curΩ with
+            | some v =>
+              if v.hasLoans then
+                match synthPreReorgForHole? krate opaqueAdts aliasFuel curΩ h with
+                | some (Ω_cl, tr_cl) => (Ω_cl, accTr ++ tr_cl)
+                | none => (curΩ, accTr)
+              else (curΩ, accTr)
+            | none => (curΩ, accTr)
+          match h.read? curΩ' with
+          | some v' =>
+            match tdlExpandStepForProj? pe h v' with
+            | some stp =>
+              match checkReorgStepWithEnv? krate opaqueAdts aliasFuel curΩ' stp with
+              | some Ω_next => (Ω_next, accTr' ++ [stp])
+              | none => (curΩ', accTr')
+            | none => (curΩ', accTr')
+          | none => (curΩ', accTr')
+        | none => (curΩ, accTr)
+      else (curΩ, accTr)
+    | none => (curΩ, accTr)) (Ω₁, tr₁)
+  let trAll :=
+    if tr₂.length > tr₁.length then
+      let (_, tr₃) := synthPreReorgForStmt? krate opaqueAdts aliasFuel Ω₂ s
+      tr₂ ++ tr₃
+    else tr₂
+  if trAll.isEmpty then (Ω, [])
+  else match checkReorgTraceWithEnv? krate opaqueAdts aliasFuel Ω trAll with
+    | some Ω_fin => (Ω_fin, trAll)
+    | none => (Ω₁, tr₁)
+
 private def tdlSynthWithPre? {α : Type} (krate : Crate) (opaqueAdts : List TypeDeclId)
-    (aliasFuel : Nat) (Ω : SymState) (s : Statement)
+    (aliasFuel : Nat) (fd : FunDecl) (Ω : SymState) (s : Statement)
     (attempt : SymState → Option α) :
     Option (List ReorgStep × List StateRelStep × SymState × α) :=
+  let preStorageDead? :=
+    match s with
+    | .StorageDead loc =>
+      match tdlSynthStorageDeadPreRel? krate opaqueAdts aliasFuel fd Ω loc with
+      | some (Ω₀, preRel) => (attempt Ω₀).map fun a => ([], preRel, Ω₀, a)
+      | none => none
+    | _ => none
+  preStorageDead?.orElse fun _ =>
   match attempt Ω with
   | some a => some ([], [], Ω, a)
   | none =>
-    let (Ω_re, preReorg) := synthPreReorgForStmt? krate opaqueAdts aliasFuel Ω s
+    let (Ω_re, preReorg) := tdlSynthPreReorgForStmt? krate opaqueAdts aliasFuel Ω s
     if !preReorg.isEmpty then
       match attempt Ω_re with
       | some a => some (preReorg, [], Ω_re, a)
       | none =>
-        match tdlSynthMoveToAnonPreRel? krate opaqueAdts aliasFuel Ω_re s with
+        match tdlSynthMoveToAnonPreRel? krate opaqueAdts aliasFuel fd Ω_re s with
         | some (Ω₀, preRel) =>
-          match tdlCheckPreRel? krate opaqueAdts aliasFuel Ω preReorg preRel with
+          match tdlCheckPreRel? krate opaqueAdts aliasFuel fd Ω preReorg preRel with
           | some Ω₀' =>
             if Ω₀'.beq Ω₀ then (attempt Ω₀').map fun a => (preReorg, preRel, Ω₀', a) else none
           | none => none
         | none => none
     else
-      match tdlSynthMoveToAnonPreRel? krate opaqueAdts aliasFuel Ω s with
+      match tdlSynthMoveToAnonPreRel? krate opaqueAdts aliasFuel fd Ω s with
       | some (Ω₀, preRel) =>
         match attempt Ω₀ with
         | some a => some ([], preRel, Ω₀, a)
         | none =>
-          let (Ω₁, preReorg₂) := synthPreReorgForStmt? krate opaqueAdts aliasFuel Ω₀ s
+          let (Ω₁, preReorg₂) := tdlSynthPreReorgForStmt? krate opaqueAdts aliasFuel Ω₀ s
           if preReorg₂.isEmpty then none
           else
-            match tdlSynthMoveToAnonPreRel? krate opaqueAdts aliasFuel Ω₁ s with
+            match tdlSynthMoveToAnonPreRel? krate opaqueAdts aliasFuel fd Ω₁ s with
             | _ =>
               -- Try reorg first if needed after moveToAnon? No: run preReorg₂ then moveToAnon on Ω!
               match checkReorgTraceWithEnv? krate opaqueAdts aliasFuel Ω preReorg₂ with
               | none => none
               | some Ω_r =>
-                match tdlSynthMoveToAnonPreRel? krate opaqueAdts aliasFuel Ω_r s with
+                match tdlSynthMoveToAnonPreRel? krate opaqueAdts aliasFuel fd Ω_r s with
                 | some (Ω_f, preRel₂) =>
-                  match tdlCheckPreRel? krate opaqueAdts aliasFuel Ω preReorg₂ preRel₂ with
+                  match tdlCheckPreRel? krate opaqueAdts aliasFuel fd Ω preReorg₂ preRel₂ with
                   | some Ω_chk =>
                     if Ω_chk.beq Ω_f then (attempt Ω_chk).map fun a => (preReorg₂, preRel₂, Ω_chk, a) else none
                   | none => none
@@ -319,7 +590,7 @@ private def tdlSynthWithPre? {α : Type} (krate : Crate) (opaqueAdts : List Type
       | none => none
 
 private def tdlTryRetPrepWithFuel? (krate : Crate) (opaqueAdts : List TypeDeclId) (aliasFuel : Nat)
-    (initRes? : Option InitSymResult) (Ω₀ : SymState) (prepFuel : Nat) :
+    (fd : FunDecl) (initRes? : Option InitSymResult) (Ω₀ : SymState) (prepFuel : Nat) :
     Option (Bool × Nat × SymState) :=
   match initRes? with
   | none =>
@@ -327,25 +598,25 @@ private def tdlTryRetPrepWithFuel? (krate : Crate) (opaqueAdts : List TypeDeclId
     | some (.live v_ret) => if v_ret.isOwnedReturned then some (true, prepFuel, Ω₀) else none
     | _ => none
   | some initRes =>
-    match prepFinalSymDag? krate opaqueAdts initRes Ω₀ prepFuel with
+    match prepFinalSymDag? krate opaqueAdts initRes Ω₀ prepFuel (fdLocalSymTyHint? krate aliasFuel fd) with
     | some prepRes =>
       if (match prepRes.midState.getLocal? 0 with | some (.live v_ret) => v_ret.isOwnedReturned | _ => false) &&
          (match checkReorgTraceWithEnv? krate opaqueAdts aliasFuel Ω₀ prepRes.reorgTrace with
           | some m => m.beq prepRes.midState | none => false) &&
          tebCheckStateRelTraceAgree? krate opaqueAdts aliasFuel prepRes.midState prepRes.stateRelTrace &&
-         (match checkStateRelTraceWithEnv? krate opaqueAdts aliasFuel prepRes.midState prepRes.stateRelTrace with
+         (match checkStateRelTraceWithEnv? krate opaqueAdts aliasFuel fd prepRes.midState prepRes.stateRelTrace with
           | some e => e.beq prepRes.endState | none => false) then
         some (false, prepFuel, Ω₀)
       else none
     | none => none
 
 private def tdlSynthRetCert? (krate : Crate) (opaqueAdts : List TypeDeclId) (aliasFuel : Nat)
-    (initRes? : Option InitSymResult) (Ω : SymState) :
+    (fd : FunDecl) (initRes? : Option InitSymResult) (Ω : SymState) :
     Option (SymStmtCert × Option SymState) :=
   let attempt (Ω₀ : SymState) : Option (Bool × Nat × SymState) :=
-    (tdlTryRetPrepWithFuel? krate opaqueAdts aliasFuel initRes? Ω₀ 16).orElse fun _ =>
-      tdlTryRetPrepWithFuel? krate opaqueAdts aliasFuel initRes? Ω₀ 32
-  match tdlSynthWithPre? krate opaqueAdts aliasFuel Ω .Return attempt with
+    (tdlTryRetPrepWithFuel? krate opaqueAdts aliasFuel fd initRes? Ω₀ 16).orElse fun _ =>
+      tdlTryRetPrepWithFuel? krate opaqueAdts aliasFuel fd initRes? Ω₀ 32
+  match tdlSynthWithPre? krate opaqueAdts aliasFuel fd Ω .Return attempt with
   | some (preReorg, preRel, _, isPlain, pf, Ω_preRet) =>
     if isPlain then some (.plain preReorg preRel [], some Ω_preRet)
     else some (.retPrep preReorg preRel pf, some Ω_preRet)
@@ -363,7 +634,7 @@ private def tdlSynthRetCert? (krate : Crate) (opaqueAdts : List TypeDeclId) (ali
     | _ => none
 
 private def tdlSynthBreakOrContinueCert? (krate : Crate) (opaqueAdts : List TypeDeclId)
-    (aliasFuel : Nat) (Ω : SymState) (tgt? : Option SymState) (allowBrkReorg : Bool) :
+    (aliasFuel : Nat) (fd : FunDecl) (Ω : SymState) (tgt? : Option SymState) (allowBrkReorg : Bool) :
     Option SymStmtCert :=
   match tgt? with
   | none => none
@@ -376,7 +647,7 @@ private def tdlSynthBreakOrContinueCert? (krate : Crate) (opaqueAdts : List Type
           | none => none
           | some preRel =>
             if tebCheckStateRelTraceAgree? krate opaqueAdts aliasFuel Ω_src preRel then
-              match checkStateRelTraceWithEnv? krate opaqueAdts aliasFuel Ω_src preRel with
+              match checkStateRelTraceWithEnv? krate opaqueAdts aliasFuel fd Ω_src preRel with
               | some Ω₀ => if Ω₀.beq Ω_tgt then some (.plain preReorg preRel []) else none
               | none => none
             else none
@@ -392,8 +663,8 @@ private def tdlSynthBreakOrContinueCert? (krate : Crate) (opaqueAdts : List Type
             | some Ω_re => tryRel Ω_re preReorg
 
 private def tdlCheckReturnSummary? (krate : Crate) (opaqueAdts : List TypeDeclId)
-    (aliasFuel : Nat) (initRes? : Option InitSymResult) (Ω : SymState) : Bool :=
-  (tdlSynthRetCert? krate opaqueAdts aliasFuel initRes? Ω).isSome ||
+    (aliasFuel : Nat) (fd : FunDecl) (initRes? : Option InitSymResult) (Ω : SymState) : Bool :=
+  (tdlSynthRetCert? krate opaqueAdts aliasFuel fd initRes? Ω).isSome ||
   (synthReturnTeardown? krate opaqueAdts Ω 8 64).isSome
 
 private def evalLoopSummaryIntArms? (krate : Crate)
@@ -447,28 +718,28 @@ private def evalLoopSummaryAux? (krate : Crate) (opaqueAdts : List TypeDeclId) (
     | .Assign tmpPl (.Ref bPl .Mut) =>
       match rest with
       | .Call cCall destPl _uw :: rest' =>
-        match tdlSynthWithPre? krate opaqueAdts aliasFuel Ω s (fun Ω₀ =>
+        match tdlSynthWithPre? krate opaqueAdts aliasFuel fd Ω s (fun Ω₀ =>
             tebCheckShallowBoxDrop? krate opaqueAdts aliasFuel Ω₀ tmpPl bPl destPl cCall) with
         | some (_, _, _, Ω₃) => evalSub Ω₃ rest'
         | none =>
-          match tdlSynthWithPre? krate opaqueAdts aliasFuel Ω s (fun Ω₀ =>
+          match tdlSynthWithPre? krate opaqueAdts aliasFuel fd Ω s (fun Ω₀ =>
               tebRunStraightWithPostRel? krate opaqueAdts aliasFuel fd spec argCount Ω₀ s []) with
           | some (_, _, _, Ω_fin) => evalSub Ω_fin rest
           | none => none
       | _ =>
-        match tdlSynthWithPre? krate opaqueAdts aliasFuel Ω s (fun Ω₀ =>
+        match tdlSynthWithPre? krate opaqueAdts aliasFuel fd Ω s (fun Ω₀ =>
             tebRunStraightWithPostRel? krate opaqueAdts aliasFuel fd spec argCount Ω₀ s []) with
         | some (_, _, _, Ω_fin) => evalSub Ω_fin rest
         | none => none
     | .Assign _ _ | .SetDiscriminant _ _ | .StorageLive _ | .StorageDead _
     | .PlaceMention _ | .Drop _ _ _ _ | .Assert _ _ | .Call _ _ _ | .Nop =>
-      match tdlSynthWithPre? krate opaqueAdts aliasFuel Ω s (fun Ω₀ =>
+      match tdlSynthWithPre? krate opaqueAdts aliasFuel fd Ω s (fun Ω₀ =>
           tebRunStraightWithPostRel? krate opaqueAdts aliasFuel fd spec argCount Ω₀ s []) with
       | some (_, _, _, Ω_fin) => evalSub Ω_fin rest
       | none => none
     | .Return =>
       if !rest.isEmpty then none
-      else if tdlCheckReturnSummary? krate opaqueAdts aliasFuel initRes? Ω then
+      else if tdlCheckReturnSummary? krate opaqueAdts aliasFuel fd initRes? Ω then
         some ({ contStates := [], brk0States := [] }, none)
       else none
     | .Break d =>
@@ -546,7 +817,7 @@ private def evalLoopSummaryAux? (krate : Crate) (opaqueAdts : List TypeDeclId) (
             | some blkT, some blkF =>
               match evalSub Ω₁ blkT.statements, evalSub Ω₁ blkF.statements with
               | some (sT, tEnd?), some (sF, fEnd?) =>
-                match tdlJoinSwitchArms? krate opaqueAdts aliasFuel [tEnd?, fEnd?] with
+                match tdlJoinSwitchArms? krate opaqueAdts aliasFuel fd [tEnd?, fEnd?] with
                 | some (join?, _) =>
                   let monoOk := match join? with
                     | some Ω_j => Ω_j.checkBoxDerefPtrsAlive 16 && tebStaticLoansMonoB Ω₀ Ω_j
@@ -568,7 +839,7 @@ private def evalLoopSummaryAux? (krate : Crate) (opaqueAdts : List TypeDeclId) (
               match evalLoopSummaryIntArms? krate evalSub branches Ω₁ data.branches,
                     evalSub Ω₁ blkD.statements with
               | some (sA, armEnds?), some (sD, defEnd?) =>
-                match tdlJoinSwitchArms? krate opaqueAdts aliasFuel (armEnds? ++ [defEnd?]) with
+                match tdlJoinSwitchArms? krate opaqueAdts aliasFuel fd (armEnds? ++ [defEnd?]) with
                 | some (join?, _) =>
                   let monoOk := match join? with
                     | some Ω_j => Ω_j.checkBoxDerefPtrsAlive 16 && tebStaticLoansMonoB Ω₀ Ω_j
@@ -599,7 +870,7 @@ private def evalLoopSummaryAux? (krate : Crate) (opaqueAdts : List TypeDeclId) (
                   | some enumBranches =>
                     match evalLoopSummaryEnumArms? krate evalSub data.branches data.fallback branches enumBranches with
                     | some (sE, armEnds?) =>
-                      match tdlJoinSwitchArms? krate opaqueAdts aliasFuel armEnds? with
+                      match tdlJoinSwitchArms? krate opaqueAdts aliasFuel fd armEnds? with
                       | some (join?, _) =>
                         let monoOk := match join? with
                           | some Ω_j => Ω_j.checkBoxDerefPtrsAlive 16 && tebStaticLoansMonoB Ω₀ Ω_j
@@ -615,7 +886,7 @@ private def evalLoopSummaryAux? (krate : Crate) (opaqueAdts : List TypeDeclId) (
         let _ := dummySynthBlock
         concreteBool?.orElse (fun _ => concreteEnum?.orElse (fun _ =>
           symBool?.orElse (fun _ => symInt?.orElse (fun _ => symEnum?))))
-      (tdlSynthWithPre? krate opaqueAdts aliasFuel Ω s attempt).bind fun (_, _, _, res) => some res
+      (tdlSynthWithPre? krate opaqueAdts aliasFuel fd Ω s attempt).bind fun (_, _, _, res) => some res
     | .Loop innerBody =>
       let innerEval? (Ω_c : SymState) : Option LoopBodySummary :=
         (evalLoopSummaryAux? krate opaqueAdts aliasFuel fd spec argCount initRes?
@@ -630,7 +901,8 @@ private def evalLoopSummaryAux? (krate : Crate) (opaqueAdts : List TypeDeclId) (
             match fall? with
             | some Ω_f => { sum with contStates := sum.contStates ++ [Ω_f] }
             | none => sum
-      match synthesizeLoopInvariant? krate opaqueAdts innerEval? Ω [] 4 64 64 with
+      match synthesizeLoopInvariant? krate opaqueAdts innerEval? Ω [] 4 64 64
+          (fdLocalSymTyHint? krate aliasFuel fd) with
       | none => none
       | some innerCert =>
         let brk0Join? := innerCert.postBreak?.map Prod.fst
@@ -675,13 +947,13 @@ private def tdlSynthStraightTail? (krate : Crate) (opaqueAdts : List TypeDeclId)
           | none => none
           | some postRel =>
             if tebCheckStateRelTraceAgree? krate opaqueAdts aliasFuel Ω_mid postRel then
-              match checkStateRelTraceWithEnv? krate opaqueAdts aliasFuel Ω_mid postRel with
+              match checkStateRelTraceWithEnv? krate opaqueAdts aliasFuel fd Ω_mid postRel with
               | some Ω_fin => if Ω_fin.beq Ω_tgt then some (postRel, Ω_fin) else none
               | none => none
             else none
       | _, _ =>
         if Ω_mid.checkBoxDerefPtrsAlive 16 then some ([], Ω_mid) else none
-  (tdlSynthWithPre? krate opaqueAdts aliasFuel Ω s attempt).map fun (preReorg, preRel, _, postRel, Ω_fin) =>
+  (tdlSynthWithPre? krate opaqueAdts aliasFuel fd Ω s attempt).map fun (preReorg, preRel, _, postRel, Ω_fin) =>
     (.plain preReorg preRel postRel, some Ω_fin)
 
 mutual
@@ -705,7 +977,7 @@ mutual
       | .Assign tmpPl (.Ref bPl .Mut) =>
         match rest with
         | .Call cCall destPl _uw :: rest' =>
-          let tryShallow? := tdlSynthWithPre? krate opaqueAdts aliasFuel Ω s fun Ω₀ =>
+          let tryShallow? := tdlSynthWithPre? krate opaqueAdts aliasFuel fd Ω s fun Ω₀ =>
             match tebCheckShallowBoxDrop? krate opaqueAdts aliasFuel Ω₀ tmpPl bPl destPl cCall with
             | none => none
             | some Ω₃ =>
@@ -726,18 +998,25 @@ mutual
           fun (c, next?) => (c, next?, rest, none)
       | .Return =>
         if !rest.isEmpty then none
-        else (tdlSynthRetCert? krate opaqueAdts aliasFuel initRes? Ω).map fun (c, pr?) => (c, none, [], pr?)
+        else (tdlSynthRetCert? krate opaqueAdts aliasFuel fd initRes? Ω).map fun (c, pr?) => (c, none, [], pr?)
       | .Break d =>
-        (tdlSynthBreakOrContinueCert? krate opaqueAdts aliasFuel Ω (brkPost d) (d == 0)).map
+        (tdlSynthBreakOrContinueCert? krate opaqueAdts aliasFuel fd Ω (brkPost d) (d == 0)).map
           fun c => (c, none, rest, none)
       | .Continue d =>
-        (tdlSynthBreakOrContinueCert? krate opaqueAdts aliasFuel Ω (contPost d) false).map
+        (tdlSynthBreakOrContinueCert? krate opaqueAdts aliasFuel fd Ω (contPost d) false).map
           fun c => (c, none, rest, none)
       | .Panic _ _ | .UnwindTerminate _ | .UnwindResume | .UndefinedBehavior | .Unsupported _ =>
         some (.plain [] [] [], none, rest, none)
       | .Switch _ _ =>
-        match synthNonLoopStmtCert? krate opaqueAdts aliasFuel fd spec argCount initRes?
-            synthArm Ω s rest brkPost contPost with
+        let rawSw? :=
+          (synthNonLoopStmtCert? krate opaqueAdts aliasFuel fd spec argCount initRes?
+              synthArm Ω s rest brkPost contPost).orElse fun _ =>
+            let (Ω_re, preReorg) := tdlSynthPreReorgForStmt? krate opaqueAdts aliasFuel Ω s
+            if preReorg.isEmpty then none
+            else (synthNonLoopStmtCert? krate opaqueAdts aliasFuel fd spec argCount initRes?
+                synthArm Ω_re s rest brkPost contPost).map fun (c, n?, rm, rt?) =>
+              (tdlPrependPreToCert preReorg [] c, n?, rm, rt?)
+        match rawSw? with
         | none => none
         | some (c, next?, rem, ret?) =>
           match rest.isEmpty, normalTarget? with
@@ -745,17 +1024,18 @@ mutual
             match next? with
             | none => some (c, none, rem, ret?)
             | some _ =>
-              (tdlAlignSwitchTail? krate opaqueAdts aliasFuel Ω Ω_tgt c).map fun c' =>
+              (tdlAlignSwitchTail? krate opaqueAdts aliasFuel fd Ω Ω_tgt c).map fun c' =>
                 (c', some Ω_tgt, rem, ret?)
           | _, _ => some (c, next?, rem, ret?)
       | .Loop body =>
         let evalBody? := evalLoopBodySummary? krate opaqueAdts aliasFuel fd spec argCount initRes?
           brkPost contPost loopFuel' body.statements
-        match synthesizeLoopInvariant? krate opaqueAdts evalBody? Ω [] 4 64 64 with
+        match synthesizeLoopInvariant? krate opaqueAdts evalBody? Ω [] 4 64 64
+            (fdLocalSymTyHint? krate aliasFuel fd) with
         | none => none
         | some cert =>
           if !tebCheckStateRelTraceAgree? krate opaqueAdts aliasFuel Ω cert.initTrace then none
-          else match checkStateRelTraceWithEnv? krate opaqueAdts aliasFuel Ω cert.initTrace with
+          else match checkStateRelTraceWithEnv? krate opaqueAdts aliasFuel fd Ω cert.initTrace with
           | none => none
           | some Ω_i =>
             if !Ω_i.beq cert.Ω_inv then none
@@ -1010,7 +1290,8 @@ def tdlInferAndInitFn? (krate : Crate) (fd : FunDecl)
     Option DagInferAndCertResult :=
   match initDagFnEntry? krate fd aliasFuel, synthBodyCert? krate fd opaqueAdts aliasFuel spec loopDepth with
   | some entry, some cert =>
-    (prepFinalSymDag? krate opaqueAdts entry.initRes cert.preRetState cert.prepFuel).map fun prepRes =>
+    (prepFinalSymDag? krate opaqueAdts entry.initRes cert.preRetState cert.prepFuel
+      (fdLocalSymTyHint? krate aliasFuel fd)).map fun prepRes =>
       { entry, cert, prepRes }
   | _, _ => none
 
@@ -1044,20 +1325,29 @@ theorem tdlInferAndInitFn?_sound {krate : Crate} {fd : FunDecl}
 
 end DagSigInferenceIntegration
 
+@[cbv_eval] theorem list_findSome?_cons_cbv {α β : Type _} (f : α → Option β) (a : α) (xs : List α) :
+    (a :: xs).findSome? f = (f a).orElse (fun _ => xs.findSome? f) := by
+  dsimp only [List.findSome?]
+  cases f a <;> rfl
+
 /-! ## Section 3: Kernel-Checked `by cbv` End-to-End & `BorrowChecksCharonGen` Canaries -/
 
 section M76Canaries
 
-private abbrev tdlU64LLBC : MiniRust.LLBC.Ty := .Scalar (.Integer (.Unsigned .U64))
-private abbrev tdlU32LLBC : MiniRust.LLBC.Ty := .Scalar (.Integer (.Unsigned .U32))
-private abbrev tdlIsizeLLBC : MiniRust.LLBC.Ty := .Scalar (.Integer (.Signed .Isize))
-private abbrev tdlUnitLLBC : MiniRust.LLBC.Ty :=
+@[cbv_eval] private theorem tdl_array_getElem?_toList {α : Type _} (a : Array α) (i : Nat) :
+    a[i]? = a.toList[i]? :=
+  Array.getElem?_toList.symm
+
+private abbrev tdlU64LLBC : MiniRust.LLBC.Reg.Ty := .Scalar (.Integer (.Unsigned .U64))
+private abbrev tdlU32LLBC : MiniRust.LLBC.Reg.Ty := .Scalar (.Integer (.Unsigned .U32))
+private abbrev tdlIsizeLLBC : MiniRust.LLBC.Reg.Ty := .Scalar (.Integer (.Signed .Isize))
+private abbrev tdlUnitLLBC : MiniRust.LLBC.Reg.Ty :=
   .Adt { id := 9, generics := { regions := [], types := [], constGenerics := [], traitRefs := [] }, builtin := some (.Tuple 0) }
 private abbrev tdlU64Sym : SymTy := .scalar (.Integer (.Unsigned .U64))
-private abbrev tdlR (i : Nat) : MiniRust.LLBC.Region := .Var { depth := 0, id := i, isFree := true }
-private abbrev tdlMut (r : MiniRust.LLBC.Region) (t : MiniRust.LLBC.Ty) : MiniRust.LLBC.Ty := .Ref t .Mut r
-private abbrev tdlLoc (i : LocalId) (t : MiniRust.LLBC.Ty) : MiniRust.LLBC.Place := { kind := .Local i, ty := t }
-private abbrev tdlDeref (p : MiniRust.LLBC.Place) (t : MiniRust.LLBC.Ty) : MiniRust.LLBC.Place :=
+private abbrev tdlR (i : Nat) : MiniRust.LLBC.Reg.Region := .Var { depth := 0, id := i, isFree := true }
+private abbrev tdlMut (r : MiniRust.LLBC.Reg.Region) (t : MiniRust.LLBC.Reg.Ty) : MiniRust.LLBC.Reg.Ty := .Ref t .Mut r
+private abbrev tdlLoc (i : LocalId) (t : MiniRust.LLBC.Reg.Ty) : MiniRust.LLBC.Reg.Place := { kind := .Local i, ty := t }
+private abbrev tdlDeref (p : MiniRust.LLBC.Reg.Place) (t : MiniRust.LLBC.Reg.Ty) : MiniRust.LLBC.Reg.Place :=
   { kind := .Projection p .Deref, ty := t }
 
 private def tdlUnitRval : Rvalue :=
@@ -1086,9 +1376,9 @@ private def tdlOptMutU32Tref : TypeDeclRef :=
     generics := { regions := [], types := [tdlMut (tdlR 0) tdlU32LLBC], constGenerics := [], traitRefs := [] }
     builtin := none }
 
-private def tdlOptMutU32LLBC : MiniRust.LLBC.Ty := .Adt tdlOptMutU32Tref
+private def tdlOptMutU32LLBC : MiniRust.LLBC.Reg.Ty := .Adt tdlOptMutU32Tref
 
-private def tdlOptSomeFieldPl : MiniRust.LLBC.Place :=
+private def tdlOptSomeFieldPl : MiniRust.LLBC.Reg.Place :=
   { kind := .Projection (tdlLoc 1 tdlOptMutU32LLBC) (.Field (some 1) 0)
     ty := tdlMut (tdlR 0) tdlU32LLBC }
 
@@ -1279,6 +1569,81 @@ private noncomputable def tdlCanDropGlueBorrowChecks? (Eff : Effect.{0}) :
     (SymState.empty.setLocal 0 (.live (.bot .unit))).setLocal 1 (.live (.borrowMut 1 (.sym 1 tdlU64Sym)))
   certifyCanonicalDropGlue? tdlCanEmptyCrate tdlCanDropGlueFd tdlU64Sym 1 (.sym 1 tdlU64Sym) Ω₀
 
-end M76Canaries
+/-- **Canary (e) (`[P2-B116-1]` End-to-End `write_wrap` & `overwrite_point` Synthesis)**:
+    1. `write_wrap_live`: `let w: Wrap<'_> = Wrap { r: p }; *w.r = 7; return;` (`w > argCount` live at `Return`).
+    2. `write_wrap_dead`: `StorageLive(w); w = Wrap { r: p }; *w.r = 7; StorageDead(w); return;` (`StorageDead(w)`).
+    3. `overwrite_point`: `r = &mut *p1; (*r).x = 10; r = &mut *p2; (*r).y = 20; StorageDead(r); return;`
+       (coarsens `.borrowMut ℓ (.tuple [10, sym_y])` to `.borrowMut ℓ (.sym σ Point)` via `.valToSym`). -/
+private def tdlCanPointDecl : TypeDecl :=
+  { id := 0, itemMeta := { name := "Point", shortName := "Point" }, generics := {},
+    kind := .Struct [{ name := "x", ty := tdlU32LLBC }, { name := "y", ty := tdlU32LLBC }],
+    layouts := [], monoLayouts := [] }
 
-end Aeneas.Elab
+private def tdlCanWrapDecl : TypeDecl :=
+  { id := 1, itemMeta := { name := "Wrap", shortName := "Wrap" },
+    generics := { numRegions := 1 },
+    kind := .Struct [{ name := "r", ty := tdlMut (tdlR 0) tdlU64LLBC }],
+    layouts := [], monoLayouts := [] }
+
+private def tdlCanWrapPointCrate : Crate :=
+  { tdlCanEmptyCrate with typeDecls := #[some tdlCanPointDecl, some tdlCanWrapDecl] }
+
+private example :
+    let tMutU64 := tdlMut (tdlR 0) tdlU64LLBC
+    let wrapErasedTref : TypeDeclRef :=
+      { id := 1, generics := { regions := [.Erased], types := [], constGenerics := [], traitRefs := [] }, builtin := none }
+    let tWrapErased : MiniRust.LLBC.Reg.Ty := .Adt wrapErasedTref
+    let tMutU64Erased := tdlMut .Erased tdlU64LLBC
+    let wField0 : MiniRust.LLBC.Reg.Place :=
+      { kind := .Projection (tdlLoc 2 tWrapErased) (.Field none 0), ty := tMutU64Erased }
+    let c7 : Operand := .Const { kind := .Integer { ty := .Unsigned .U64, value := 7 }, ty := tdlU64LLBC }
+    let mkWrapFd (fid : Nat) (withDead : Bool) : FunDecl :=
+      { id := fid, itemMeta := { name := "write_wrap", shortName := "write_wrap" }
+        generics := { numRegions := 1 }
+        signature := { inputs := [tMutU64], output := tdlUnitLLBC }
+        body := some
+          { argCount := 1
+            locals := [{ index := 0, ty := tdlUnitLLBC }, { index := 1, ty := tMutU64 }, { index := 2, ty := tWrapErased }]
+            body := { statements :=
+              [ .StorageLive 2
+              , .Assign (tdlLoc 2 tWrapErased) (.Aggregate (.Adt wrapErasedTref none none) [.Move (tdlLoc 1 tMutU64)])
+              , .Assign (tdlDeref wField0 tdlU64LLBC) (.Use c7 false)
+              , .Assign (tdlLoc 0 tdlUnitLLBC) tdlUnitRval ] ++
+              (if withDead then [.StorageDead 2, .Return] else [.Return]) } } }
+    let pointTref : TypeDeclRef :=
+      { id := 0, generics := { regions := [], types := [], constGenerics := [], traitRefs := [] }, builtin := none }
+    let tPoint : MiniRust.LLBC.Reg.Ty := .Adt pointTref
+    let tMutPoint := tdlMut (tdlR 0) tPoint
+    let tMutPointErased := tdlMut .Erased tPoint
+    let rDeref : MiniRust.LLBC.Reg.Place := tdlDeref (tdlLoc 3 tMutPointErased) tPoint
+    let rFieldX : MiniRust.LLBC.Reg.Place := { kind := .Projection rDeref (.Field none 0), ty := tdlU32LLBC }
+    let rFieldY : MiniRust.LLBC.Reg.Place := { kind := .Projection rDeref (.Field none 1), ty := tdlU32LLBC }
+    let c10 : Operand := .Const { kind := .Integer { ty := .Unsigned .U32, value := 10 }, ty := tdlU32LLBC }
+    let c20 : Operand := .Const { kind := .Integer { ty := .Unsigned .U32, value := 20 }, ty := tdlU32LLBC }
+    let overwritePointFd : FunDecl :=
+      { id := 72, itemMeta := { name := "overwrite_point", shortName := "overwrite_point" }
+        generics := { numRegions := 1 }
+        signature := { inputs := [tMutPoint, tMutPoint], output := tdlUnitLLBC }
+        body := some
+          { argCount := 2
+            locals := [ { index := 0, ty := tdlUnitLLBC }, { index := 1, ty := tMutPoint }
+                      , { index := 2, ty := tMutPoint }, { index := 3, ty := tMutPointErased } ]
+            body := { statements :=
+              [ .StorageLive 3
+              , .Assign (tdlLoc 3 tMutPointErased) (.Ref (tdlDeref (tdlLoc 1 tMutPoint) tPoint) .Mut)
+              , .Assign rFieldX (.Use c10 false)
+              , .Assign (tdlLoc 3 tMutPointErased) (.Ref (tdlDeref (tdlLoc 2 tMutPoint) tPoint) .Mut)
+              , .Assign rFieldY (.Use c20 false)
+              , .StorageDead 3
+              , .Assign (tdlLoc 0 tdlUnitLLBC) tdlUnitRval
+              , .Return ] } } }
+    let checkFn (fd : FunDecl) : Bool :=
+      match synthBodyCert? tdlCanWrapPointCrate fd with
+      | some cert =>
+        checkBorrowChecksCharon? tdlCanWrapPointCrate fd [] 64 {} cert &&
+        tebCheckCharonExtractCompat? tdlCanWrapPointCrate fd [] 64 {} cert
+      | none => false
+    (checkFn (mkWrapFd 70 false) && checkFn (mkWrapFd 71 true) && checkFn overwritePointFd) = true := by
+  cbv
+
+end M76Canaries

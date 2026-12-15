@@ -113,12 +113,12 @@ def checkCallIndirectAbi (argCount : Nat)
       | .Local lid => lid > argCount
       | _ => false
     match place.ty with
-    | .FnPtr abi _ isVar _ _ _ _ =>
+    | .FnPtr abi _ isVar _ _ _ =>
       !isVar && lowerAbiToCallingConv? abi allowRc == some cc
     | _ => cc == .Rust
   | .Const c =>
     match c.ty with
-    | .FnPtr abi _ isVar _ _ _ _ =>
+    | .FnPtr abi _ isVar _ _ _ =>
       !isVar && lowerAbiToCallingConv? abi false == some cc
     | _ => cc == .Rust
   | .Regular _ => false
@@ -1440,7 +1440,7 @@ private theorem checkAssertStmtStep_sound {krate : MiniRust.LLBC.Crate} {ptrSize
                       cases s with
                       | Bool => rfl
                       | Integer _ | Char | Float _ => rw [hct] at hcondTy; simp at hcondTy
-                    | Array _ _ | Slice _ | Adt _ | Ref _ _ _ | RawPtr _ _ | FnDef _ | FnPtr _ _ _ _ _ _ _
+                    | Array _ _ | Slice _ | Adt _ | Ref _ _ | RawPtr _ _ | FnDef _ | FnPtr _ _ _ _ _ _
                     | DynTrait _ _ _ _ | Pattern _ _ | Never | TypeVar _ | TraitType _ _ _
                     | PtrMetadata _ | Error _ => rw [hct] at hcondTy; simp at hcondTy
                   obtain rfl : expectedKind = kind := (bbKind_eq_of_beq' hk).symm
@@ -3140,8 +3140,8 @@ private def fnPtrLLBCTy : MiniRust.LLBC.Ty := .FnPtr "Rust" none false
 
 private def testPatternsBundle : PolyBundle :=
   { testGcdBundle with polyTypes := #[
-    .Int u64IntType, .Bool, .Int u8IntType, .Adt 0 [] [] [], .Box 0 none, .RawPtr 0,
-    .DynTrait 0 [] false false [], .RawPtr 6, .PtrMetadata 6, .VTablePtr 0, .FnPtr] }
+    .Int u64IntType, .Bool, .Int u8IntType, .Adt 0 [] [] [], .Box 0 none, .RawPtr .Mutable 0,
+    .DynTrait 0 [] false false [], .RawPtr .Mutable 6, .PtrMetadata 6, .VTablePtr 0, .FnPtr] }
 
 private def testPatternsFunDecl : MiniRust.LLBC.FunDecl :=
   { id := 2, itemMeta := { name := "patterns", shortName := "patterns", isLocal := true }, generics := {},
@@ -3349,14 +3349,13 @@ example : checkRvalueLowers testEnumSwitchCrate 8 testEnumSwitchBundle
     (.Discriminant (mkLocalPlace 1 optU64LLBCTy)) u8LLBCTy
     (.UnOp (.Cast (.IntToInt u8IntType)) (.GetDiscriminant (.Local 1) none)) = false := by decide
 
-/-- `[P1-A1]` Regression test: `fd.signature` uses signature-bound `Region.Var ⟨0, 0, false⟩`
-    while `sb.locals` uses body-scoped `Region.Body 1`. -/
+/-- `[P1-A1]` Regression test: `fd.signature` and `sb.locals` with `&mut u64` (`numRegions = 1`). -/
 private def testRegionSigBundle : PolyBundle :=
   { testGcdBundle with polyTypes := #[.Int u64IntType, .Ref .Mutable 0] }
 
 private def testRegionSigFunDecl : MiniRust.LLBC.FunDecl :=
-  let sigRefTy : MiniRust.LLBC.Ty := .Ref u64LLBCTy .Mut (.Var ⟨0, 0, false⟩)
-  let bodyRefTy : MiniRust.LLBC.Ty := .Ref u64LLBCTy .Mut (.Body 1)
+  let sigRefTy : MiniRust.LLBC.Ty := .Ref u64LLBCTy .Mut
+  let bodyRefTy : MiniRust.LLBC.Ty := .Ref u64LLBCTy .Mut
   { id := 8, itemMeta := { name := "id_mut", shortName := "id_mut", isLocal := true },
     generics := { numRegions := 1 },
     signature := { inputs := [sigRefTy], output := sigRefTy },

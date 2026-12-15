@@ -27,12 +27,6 @@ abbrev resolveConstsAndTraitsLocal (T : Type) [Target T] (bundle : PolyBundle) (
     Except String (List Int × List ResolvedTraitRef) :=
   resolveConstsAndTraits T bundle env cArgs trArgs fuel
 
-private theorem except_bind_ok_fix {ε α β : Type} {x : Except ε α} {f : α → Except ε β} {b : β}
-    (h : (x >>= f) = .ok b) : ∃ a, x = .ok a ∧ f a = .ok b := by
-  cases x with
-  | error e => simp [bind, Except.bind] at h
-  | ok a => exact ⟨a, rfl, h⟩
-
 private theorem traitRefAllTy_to_resolvedTraitRefAll_fix {P : ResolvedTy → Prop} :
     ∀ {tr : ResolvedTraitRef},
       LLBC.Poly.TraitRefAllTy P tr → LLBC.Poly.ResolvedTraitRefAll P tr
@@ -41,7 +35,7 @@ private theorem traitRefAllTy_to_resolvedTraitRefAll_fix {P : ResolvedTy → Pro
     exact ⟨h.1, fun tr htr => traitRefAllTy_to_resolvedTraitRefAll_fix (h.2 tr htr)⟩
   | .Builtin _ _ _, h => by
     simpa only [LLBC.Poly.TraitRefAllTy, LLBC.Poly.ResolvedTraitRefAll] using h
-  | .Dyn _ _ _ _ _ _ _ _ _, h => by
+  | .Dyn _ _ _ _ _ _ _ _, h => by
     simpa only [LLBC.Poly.TraitRefAllTy, LLBC.Poly.ResolvedTraitRefAll] using h
   | .NoopDestruct, _ => by simp only [LLBC.Poly.ResolvedTraitRefAll]
   | .UnknownDestruct, _ => by simp only [LLBC.Poly.ResolvedTraitRefAll]
@@ -59,7 +53,7 @@ private theorem resolvedTraitRefAll_to_traitRefAllTy_fix {P : ResolvedTy → Pro
     exact ⟨h.1, fun tr htr => resolvedTraitRefAll_to_traitRefAllTy_fix (h.2 tr htr)⟩
   | .Builtin _ _ _, h => by
     simpa only [LLBC.Poly.TraitRefAllTy, LLBC.Poly.ResolvedTraitRefAll] using h
-  | .Dyn _ _ _ _ _ _ _ _ _, h => by
+  | .Dyn _ _ _ _ _ _ _ _, h => by
     simpa only [LLBC.Poly.TraitRefAllTy, LLBC.Poly.ResolvedTraitRefAll] using h
   | .NoopDestruct, _ => by simp only [LLBC.Poly.TraitRefAllTy]
   | .UnknownDestruct, _ => by simp only [LLBC.Poly.TraitRefAllTy]
@@ -69,43 +63,13 @@ decreasing_by
   have := List.sizeOf_lt_of_mem (by assumption)
   decreasing_trivial
 
-private theorem forIn_resolveTraitRef_wf_fix {T : Type} [Target T] (pc : ProgCtx T)
-    (env : MonoEnv) (henv : LLBC.Poly.MonoEnvWf T pc.env.prog env) :
-    ∀ (trArgs : List TraitRefId) (acc res : List ResolvedTraitRef × List TraitParentWitness),
-      (∀ tr ∈ acc.1, LLBC.Poly.ResolvedTraitRefWf T pc.env.prog tr) →
-      (forIn trArgs acc fun tr acc => do
-        let (rtr, rps) ← resolveTraitRefWithParents? T pc.bundle env tr 63
-        return ForInStep.yield (acc.1 ++ [rtr], acc.2 ++ [rps])) = .ok res →
-      ∀ tr ∈ res.1, LLBC.Poly.ResolvedTraitRefWf T pc.env.prog tr
-  | [], acc, res, hacc, hfor => by
-    simp only [List.forIn_nil, Pure.pure, Except.pure, Except.ok.injEq] at hfor
-    subst hfor; exact hacc
-  | tr :: trs, acc, res, hacc, hfor => by
-    simp only [List.forIn_cons, bind, Except.bind, Pure.pure, Except.pure] at hfor
-    cases hr : resolveTraitRefWithParents? T pc.bundle env tr 63 with
-    | error _ => simp only [hr] at hfor; contradiction
-    | ok pr =>
-      rcases pr with ⟨r, w⟩
-      simp only [hr] at hfor
-      refine forIn_resolveTraitRef_wf_fix pc env henv trs (acc.1 ++ [r], acc.2 ++ [w]) res ?_ hfor
-      intro x hx
-      simp only [List.mem_append, List.mem_singleton] at hx
-      rcases hx with hx | rfl
-      · exact hacc x hx
-      · exact (LLBC.Poly.resolveTraitRefWithParents?_wf pc.oracleValid pc.polyTysWf henv hr).1
-
 theorem resolveConstsAndTraitsLocal_traitsWf {T : Type} [Target T] {pc : ProgCtx T}
     (env : MonoEnv) (henv : LLBC.Poly.MonoEnvWf T pc.env.prog env)
     (cArgs : List PolyConst) (trArgs : List TraitRefId)
     (mConsts : List Int) (rTraits : List ResolvedTraitRef)
     (h : resolveConstsAndTraitsLocal T pc.bundle env cArgs trArgs 63 = .ok (mConsts, rTraits)) :
-    ∀ tr ∈ rTraits, LLBC.Poly.ResolvedTraitRefWf T pc.env.prog tr := by
-  unfold resolveConstsAndTraitsLocal resolveConstsAndTraits at h
-  obtain ⟨_, _, hrest⟩ := except_bind_ok_fix h
-  obtain ⟨⟨rt, rw_list⟩, hfor, hret⟩ := except_bind_ok_fix hrest
-  simp only [Pure.pure, Except.pure, Except.ok.injEq, Prod.mk.injEq] at hret
-  rw [← hret.2]
-  exact forIn_resolveTraitRef_wf_fix pc env henv trArgs ([], []) (rt, rw_list) (fun _ hx => by cases hx) hfor
+    ∀ tr ∈ rTraits, LLBC.Poly.ResolvedTraitRefWf T pc.env.prog tr :=
+  resolveConstsAndTraits_wf pc.oracleValid pc.polyTysWf henv h
 
 theorem resolveConstsAndTraitsLocal_traitsNoCycleStubs {T : Type} [Target T] {pc : ProgCtx T}
     {env : MonoEnv} (henv : LLBC.Poly.MonoEnvAll (fun r => r.isCycleStub = false) env)
@@ -113,42 +77,11 @@ theorem resolveConstsAndTraitsLocal_traitsNoCycleStubs {T : Type} [Target T] {pc
     {mConsts : List Int} {rTraits : List ResolvedTraitRef}
     (h : resolveConstsAndTraitsLocal T pc.bundle env cArgs trArgs 63 = .ok (mConsts, rTraits)) :
     ∀ tr ∈ rTraits, LLBC.Poly.ResolvedTraitRefAll (fun x => x.isCycleStub = false) tr := by
-  unfold resolveConstsAndTraitsLocal resolveConstsAndTraits at h
-  obtain ⟨_, _, hrest⟩ := except_bind_ok_fix h
-  obtain ⟨⟨rt, rw_list⟩, hfor, hret⟩ := except_bind_ok_fix hrest
-  simp only [Pure.pure, Except.pure, Except.ok.injEq, Prod.mk.injEq] at hret
-  rw [← hret.2]
-  have henv' : LLBC.Poly.EnvNoCycleStubs env :=
-    ⟨henv.1, fun tr htr => resolvedTraitRefAll_to_traitRefAllTy_fix (henv.2.1 tr htr),
-     fun tr htr => resolvedTraitRefAll_to_traitRefAllTy_fix (henv.2.2.1 tr htr),
-     fun w hw => LLBC.Poly.TraitParentWitnessAll.mono
-       (fun _ => resolvedTraitRefAll_to_traitRefAllTy_fix) (henv.2.2.2 w hw)⟩
-  have hgen : ∀ (xs : List TraitRefId) (acc res : List ResolvedTraitRef × List TraitParentWitness),
-      (∀ tr ∈ acc.1, LLBC.Poly.ResolvedTraitRefAll (fun x => x.isCycleStub = false) tr) →
-      (forIn xs acc fun tr acc => do
-        let (rtr, rps) ← resolveTraitRefWithParents? T pc.bundle env tr 63
-        return ForInStep.yield (acc.1 ++ [rtr], acc.2 ++ [rps])) = .ok res →
-      ∀ tr ∈ res.1, LLBC.Poly.ResolvedTraitRefAll (fun x => x.isCycleStub = false) tr := by
-    intro xs; induction xs with
-    | nil =>
-      intro acc res hacc hf
-      simp only [List.forIn_nil, Pure.pure, Except.pure, Except.ok.injEq] at hf
-      subst hf; exact hacc
-    | cons tr xs ih =>
-      intro acc res hacc hf
-      simp only [List.forIn_cons, bind, Except.bind, Pure.pure, Except.pure] at hf
-      cases hr : resolveTraitRefWithParents? T pc.bundle env tr 63 with
-      | error _ => simp only [hr] at hf; contradiction
-      | ok pr =>
-        rcases pr with ⟨r, w⟩
-        simp only [hr] at hf
-        refine ih (acc.1 ++ [r], acc.2 ++ [w]) res (fun x hx => ?_) hf
-        simp only [List.mem_append, List.mem_singleton] at hx
-        rcases hx with hx | rfl
-        · exact hacc x hx
-        · exact traitRefAllTy_to_resolvedTraitRefAll_fix
-            (LLBC.Poly.resolveTraitRefWithParents?_noCycleStubs T pc.bundle pc.noCycleStubs env henv' tr 63 x w hr).1
-  exact hgen trArgs ([], []) (rt, rw_list) (fun _ hx => by cases hx) hfor
+  have henv' : LLBC.Poly.EnvNoCycleStubs env := by
+    refine ⟨henv.1, fun tr htr => resolvedTraitRefAll_to_traitRefAllTy_fix (henv.2.1 tr htr),
+      fun tr htr => resolvedTraitRefAll_to_traitRefAllTy_fix ?_⟩
+    first | exact henv.2.2 tr htr | exact henv.2.2.1 tr htr
+  exact resolveConstsAndTraits_noCycleStubs (pc := pc) henv' h
 
 /-- Pure resolution-agreement guard for `.Alias` ADT expansion in `evalOwn*` / `evalShrPlace`,
     matching `concretizesPolyApp`'s pure resolution side-condition while reducing definitionally
@@ -282,7 +215,7 @@ mutual
       | none =>
         let monoEnv : MonoEnv := { tyArgs := rTys, constArgs := cArgs, traitArgs := rTrs }
         match pty with
-        | .Int it => iprop(∃ n : Int, ⌜v = .int n ∧ it.canRepresent n = true⌝)
+        | .Int it _ => iprop(∃ n : Int, ⌜v = .int n ∧ it.canRepresent n = true⌝)
         | .Bool => iprop(∃ b : Bool, ⌜v = .bool b⌝)
         | .Char =>
           iprop(∃ c : UInt32,
@@ -290,11 +223,11 @@ mutual
               [(0xD800, 0xE000), (0x110000, 0x100000000)].any
                 (fun (s, e) => s ≤ Int.ofNat c.toNat && Int.ofNat c.toNat < e) = false⌝)
         | .RawByte => iprop(∃ b : ByteVal, ⌜v = .rawByte b⌝)
-        | .FnDef => iprop(⌜v = .fnDef⌝)
-        | .FnPtr =>
+        | .FnDef _ => iprop(⌜v = .fnDef⌝)
+        | .FnPtr .. =>
           iprop(∃ ptr : MrThinPtr, ⌜v = .fnPtr ptr⌝ ∗
             val_valid T pc.env (.Ptr (ptr.widen none)) rty.ty)
-        | .RawPtr _ | .DynMetadata _ | .VTablePtr _ =>
+        | .RawPtr _ _ | .DynMetadata _ | .VTablePtr _ =>
           iprop(∃ ptr : MrPtr, ⌜v = .rawPtr ptr⌝ ∗ val_valid T pc.env (.Ptr ptr) rty.ty)
         | .Never => iprop(⌜False⌝)
         | .PtrMetadata _ =>
@@ -441,7 +374,7 @@ mutual
                     iprop(∃ cs : List (List ByteVal), ⌜v = LLBCVal.union cs⌝)
                   | .Opaque | .Alias _ => iprop(⌜False⌝)
           | _, _ => iprop(⌜False⌝)
-        | .Slice _ | .DynTrait _ _ _ _ _ | .Unsupported _ => iprop(⌜False⌝)
+        | .Slice _ | .Str | .DynTrait .. | .Unsupported _ => iprop(⌜False⌝)
     | _, _, _, _ => iprop(⌜False⌝)
   termination_by (sizeOf v, aliasFuel, sizeOf (TyApp.polyWith nst id tyApps cArgs trArgs), 0)
   decreasing_by
@@ -503,7 +436,7 @@ mutual
       | none =>
         let monoEnv : MonoEnv := { tyArgs := rTys, constArgs := cArgs, traitArgs := rTrs }
         match pty with
-        | .Int it =>
+        | .Int it _ =>
           iprop(∃ n : Int, ⌜v = .int n ∧ it.canRepresent n = true⌝ ∗
             live_place_pts T pc.env p (.own 1) (.Int n) rty.ty)
         | .Bool =>
@@ -518,12 +451,12 @@ mutual
         | .RawByte =>
           iprop(∃ b : ByteVal, ⌜v = .rawByte b⌝ ∗
             live_place_pts T pc.env p (.own 1) (.Union [[b]]) rty.ty)
-        | .FnDef =>
+        | .FnDef _ =>
           iprop(⌜v = .fnDef⌝ ∗ live_place_pts T pc.env p (.own 1) (.Tuple []) rty.ty)
-        | .FnPtr =>
+        | .FnPtr .. =>
           iprop(∃ ptr : MrThinPtr, ⌜v = .fnPtr ptr⌝ ∗
             live_place_pts T pc.env p (.own 1) (.Ptr (ptr.widen none)) rty.ty)
-        | .RawPtr _ | .DynMetadata _ | .VTablePtr _ =>
+        | .RawPtr _ _ | .DynMetadata _ | .VTablePtr _ =>
           iprop(∃ ptr : MrPtr, ⌜v = .rawPtr ptr⌝ ∗
             live_place_pts T pc.env p (.own 1) (.Ptr ptr) rty.ty)
         | .Never => iprop(⌜False⌝)
@@ -717,7 +650,7 @@ mutual
                       live_place_pts T pc.env p (.own 1) (.Union cs) rty.ty)
                   | .Opaque | .Alias _ => iprop(⌜False⌝)
           | _, _ => iprop(⌜False⌝)
-        | .Slice _ | .DynTrait _ _ _ _ _ | .Unsupported _ => iprop(⌜False⌝)
+        | .Slice _ | .Str | .DynTrait .. | .Unsupported _ => iprop(⌜False⌝)
     | _, _, _, _ => iprop(⌜False⌝)
   termination_by (sizeOf v, aliasFuel, sizeOf (TyApp.polyWith nst id tyApps cArgs trArgs), 0)
   decreasing_by
@@ -771,7 +704,7 @@ mutual
     | .ok rty, .ok rTys, .ok rTrs, .ok pty =>
       let monoEnv : MonoEnv := { tyArgs := rTys, constArgs := cArgs, traitArgs := rTrs }
       match pty with
-      | .Int it =>
+      | .Int it _ =>
         iprop(∃ n : Int, ⌜v = .int n ∧ it.canRepresent n = true⌝ ∗
           live_place_pts T pc.env p (.own q) (.Int n) rty.ty)
       | .Bool =>
@@ -786,12 +719,12 @@ mutual
       | .RawByte =>
         iprop(∃ b : ByteVal, ⌜v = .rawByte b⌝ ∗
           live_place_pts T pc.env p (.own q) (.Union [[b]]) rty.ty)
-      | .FnDef =>
+      | .FnDef _ =>
         iprop(⌜v = .fnDef⌝ ∗ live_place_pts T pc.env p (.own q) (.Tuple []) rty.ty)
-      | .FnPtr =>
+      | .FnPtr .. =>
         iprop(∃ ptr : MrThinPtr, ⌜v = .fnPtr ptr⌝ ∗
           live_place_pts T pc.env p (.own q) (.Ptr (ptr.widen none)) rty.ty)
-      | .RawPtr _ | .DynMetadata _ | .VTablePtr _ =>
+      | .RawPtr _ _ | .DynMetadata _ | .VTablePtr _ =>
         iprop(∃ ptr : MrPtr, ⌜v = .rawPtr ptr⌝ ∗
           live_place_pts T pc.env p (.own q) (.Ptr ptr) rty.ty)
       | .Never => iprop(⌜False⌝)
@@ -986,7 +919,7 @@ mutual
                     live_place_pts T pc.env p (.own q) (.Union cs) rty.ty)
                 | .Opaque | .Alias _ => iprop(⌜False⌝)
         | _, _ => iprop(⌜False⌝)
-      | .Slice _ | .DynTrait _ _ _ _ _ | .Unsupported _ => iprop(⌜False⌝)
+      | .Slice _ | .Str | .DynTrait .. | .Unsupported _ => iprop(⌜False⌝)
     | _, _, _, _ => iprop(⌜False⌝)
   termination_by (sizeOf v, aliasFuel, sizeOf (TyApp.polyWith nst id tyApps cArgs trArgs), 0)
   decreasing_by
@@ -2298,7 +2231,7 @@ mutual
                   evalShrPlace_ne κ hdist innerApp γt q p' inner_v 64)
                 (fun ts fs vs _hlt => evalShrPlaceFieldList_ne κ hdist ts q p fs γt vs aliasFuel)
                 nst
-            | _ => dsimp only; exact .rfl
+            | _ => try dsimp only; exact .rfl
   termination_by (sizeOf v, aliasFuel, sizeOf (TyApp.polyWith nst id tyApps cArgs trArgs), 0)
   decreasing_by
     all_goals
@@ -2715,10 +2648,11 @@ theorem evalTyAppPreds_poly_shrPlace_bool (κ : InstCtx T GF pc sem)
 theorem evalTyAppPreds_poly_ownPlace_int (κ : InstCtx T GF pc sem)
     {id : PolyTyId} {tyApps : List TyApp} {cArgs : List Int} {trArgs : List (TraitArg TyApp)}
     {rty : ResolvedTy} {rTys : List ResolvedTy} {rTrs : List ResolvedTraitRef} {it : IntType}
+    {isPs : Bool}
     (hres : TyApp.resolve? T pc κ (.poly id tyApps cArgs trArgs) false 64 = .ok rty)
     (hrl : TyApp.resolveList? T pc κ tyApps true 64 = .ok rTys)
     (htrs : TyApp.resolveTraitArgs? T pc κ trArgs = .ok rTrs)
-    (hgp : getPolyTy? pc.bundle id = .ok (.Int it))
+    (hgp : getPolyTy? pc.bundle id = .ok (.Int it isPs))
     (γt : LLBCThreadId) (p : MrPlace) {v : LLBCVal} (hne : v ≠ .bot) (hno : v.hasOuterLoan = false) :
     (evalTyAppPreds κ (.poly id tyApps cArgs trArgs)).ownPlace γt p v =
       iprop(∃ n : Int, ⌜v = .int n ∧ it.canRepresent n = true⌝ ∗
@@ -2730,10 +2664,11 @@ theorem evalTyAppPreds_poly_ownPlace_int (κ : InstCtx T GF pc sem)
 theorem evalTyAppPreds_poly_shrPlace_int (κ : InstCtx T GF pc sem)
     {id : PolyTyId} {tyApps : List TyApp} {cArgs : List Int} {trArgs : List (TraitArg TyApp)}
     {rty : ResolvedTy} {rTys : List ResolvedTy} {rTrs : List ResolvedTraitRef} {it : IntType}
+    {isPs : Bool}
     (hres : TyApp.resolve? T pc κ (.poly id tyApps cArgs trArgs) false 64 = .ok rty)
     (hrl : TyApp.resolveList? T pc κ tyApps true 64 = .ok rTys)
     (htrs : TyApp.resolveTraitArgs? T pc κ trArgs = .ok rTrs)
-    (hgp : getPolyTy? pc.bundle id = .ok (.Int it))
+    (hgp : getPolyTy? pc.bundle id = .ok (.Int it isPs))
     (γt : LLBCThreadId) (q : Qp) (p : MrPlace) (v : LLBCVal) :
     (evalTyAppPreds κ (.poly id tyApps cArgs trArgs)).shrPlace γt q p v =
       iprop(∃ n : Int, ⌜v = .int n ∧ it.canRepresent n = true⌝ ∗
@@ -2777,10 +2712,11 @@ theorem evalTyAppPreds_poly_ownPlace_rawByte (κ : InstCtx T GF pc sem)
 theorem evalTyAppPreds_poly_ownPlace_fnDef (κ : InstCtx T GF pc sem)
     {id : PolyTyId} {tyApps : List TyApp} {cArgs : List Int} {trArgs : List (TraitArg TyApp)}
     {rty : ResolvedTy} {rTys : List ResolvedTy} {rTrs : List ResolvedTraitRef}
+    {callee? : Option PolyCallee}
     (hres : TyApp.resolve? T pc κ (.poly id tyApps cArgs trArgs) false 64 = .ok rty)
     (hrl : TyApp.resolveList? T pc κ tyApps true 64 = .ok rTys)
     (htrs : TyApp.resolveTraitArgs? T pc κ trArgs = .ok rTrs)
-    (hgp : getPolyTy? pc.bundle id = .ok .FnDef)
+    (hgp : getPolyTy? pc.bundle id = .ok (.FnDef callee?))
     (γt : LLBCThreadId) (p : MrPlace) {v : LLBCVal} (hne : v ≠ .bot) (hno : v.hasOuterLoan = false) :
     (evalTyAppPreds κ (.poly id tyApps cArgs trArgs)).ownPlace γt p v =
       iprop(⌜v = .fnDef⌝ ∗ live_place_pts T pc.env p (.own 1) (.Tuple []) rty.ty) := by
@@ -2791,10 +2727,11 @@ theorem evalTyAppPreds_poly_ownPlace_fnDef (κ : InstCtx T GF pc sem)
 theorem evalTyAppPreds_poly_ownPlace_fnPtr (κ : InstCtx T GF pc sem)
     {id : PolyTyId} {tyApps : List TyApp} {cArgs : List Int} {trArgs : List (TraitArg TyApp)}
     {rty : ResolvedTy} {rTys : List ResolvedTy} {rTrs : List ResolvedTraitRef}
+    {abi : String} {inputs : List PolyTyId} {output? : Option PolyTyId} {boundRegions : Nat}
     (hres : TyApp.resolve? T pc κ (.poly id tyApps cArgs trArgs) false 64 = .ok rty)
     (hrl : TyApp.resolveList? T pc κ tyApps true 64 = .ok rTys)
     (htrs : TyApp.resolveTraitArgs? T pc κ trArgs = .ok rTrs)
-    (hgp : getPolyTy? pc.bundle id = .ok .FnPtr)
+    (hgp : getPolyTy? pc.bundle id = .ok (.FnPtr abi inputs output? boundRegions))
     (γt : LLBCThreadId) (p : MrPlace) {v : LLBCVal} (hne : v ≠ .bot) (hno : v.hasOuterLoan = false) :
     (evalTyAppPreds κ (.poly id tyApps cArgs trArgs)).ownPlace γt p v =
       iprop(∃ ptr : MrThinPtr, ⌜v = .fnPtr ptr⌝ ∗
@@ -2805,11 +2742,12 @@ theorem evalTyAppPreds_poly_ownPlace_fnPtr (κ : InstCtx T GF pc sem)
 
 theorem evalTyAppPreds_poly_ownPlace_rawPtr (κ : InstCtx T GF pc sem)
     {id : PolyTyId} {tyApps : List TyApp} {cArgs : List Int} {trArgs : List (TraitArg TyApp)}
-    {rty : ResolvedTy} {rTys : List ResolvedTy} {rTrs : List ResolvedTraitRef} {pt : PolyTyId}
+    {rty : ResolvedTy} {rTys : List ResolvedTy} {rTrs : List ResolvedTraitRef}
+    {mutbl : Mutability} {pt : PolyTyId}
     (hres : TyApp.resolve? T pc κ (.poly id tyApps cArgs trArgs) false 64 = .ok rty)
     (hrl : TyApp.resolveList? T pc κ tyApps true 64 = .ok rTys)
     (htrs : TyApp.resolveTraitArgs? T pc κ trArgs = .ok rTrs)
-    (hgp : getPolyTy? pc.bundle id = .ok (.RawPtr pt))
+    (hgp : getPolyTy? pc.bundle id = .ok (.RawPtr mutbl pt))
     (γt : LLBCThreadId) (p : MrPlace) {v : LLBCVal} (hne : v ≠ .bot) (hno : v.hasOuterLoan = false) :
     (evalTyAppPreds κ (.poly id tyApps cArgs trArgs)).ownPlace γt p v =
       iprop(∃ ptr : MrPtr, ⌜v = .rawPtr ptr⌝ ∗
@@ -3675,7 +3613,8 @@ theorem ownValPlace_bool (κ : InstCtx T GF pc sem) {id : PolyTyId} {rty : Resol
     (resolveTraitArgs?_ofPoly_clause κ) hgp γt p hne hno
 
 theorem ownValPlace_int (κ : InstCtx T GF pc sem) {id : PolyTyId} {rty : ResolvedTy} {it : IntType}
-    (hres : κ.resolvePoly? id false 64 = .ok rty) (hgp : getPolyTy? pc.bundle id = .ok (.Int it))
+    {isPs : Bool}
+    (hres : κ.resolvePoly? id false 64 = .ok rty) (hgp : getPolyTy? pc.bundle id = .ok (.Int it isPs))
     (γt : LLBCThreadId) (p : MrPlace) {v : LLBCVal} (hne : v ≠ .bot) (hno : v.hasOuterLoan = false) :
     ownValPlace κ γt p id v =
       iprop(∃ n : Int, ⌜v = .int n ∧ it.canRepresent n = true⌝ ∗

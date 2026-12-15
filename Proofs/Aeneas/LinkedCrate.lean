@@ -7,11 +7,18 @@
     `StaticGlobalEnv.alloc_all`),
   - Safe Mode-1 / Mode-2 functions (`safeFns`, `mode2Fns`), verified stdlib `ExternFunCharon`
     shims (`Box`, `mem`, `Slice`, `Vec`, `Cell`, `Arc`, `SpinMutex`), `dropGlues` (`M65`),
-    `shallowBoxDrops` (`BoxOpsWP`), and `rawUnsafeSpecs`,
+    `shallowBoxDrops` (`BoxOpsWP`), and low-level `rawUnsafeSpecs`,
   - `M66` whole-crate mutual Löb fixpoint (`CrateFnSpecsCharon_sound`),
   emitting the verified entry point `lfn_spec pc TermPost hCerts.mainFn (aeneasPolyFnSpec ...)`
   for `M79` (`AeneasAdequacy`).
+
+  Phase-2 Sync (`[P1-4]`):
+  - `StdlibCrateRegistry` carries `instValid` (`:= fun _ => True`) forwarded into `CrateFnEnv`.
+  - `LinkedCharonCrate` adds `hmain_instValid : fnEnv.instValid hmain_valid.hvalid` and passes it
+    to `CrateFnSpecsCharon.lookup_safe` cleanly.
 -/
+import PolyMiniRust.MonoSpec
+import Tools.LlbcRegSyntax
 import Proofs.LLBC.Adequacy
 import Proofs.LLBC.AstTactics
 import Proofs.LLBC.AstMonoInst
@@ -27,7 +34,15 @@ namespace Aeneas.IrisWP
 
 open _root_.Iris _root_.Iris.Std _root_.Iris.Algebra _root_.Iris.BI _root_.Iris.ProofMode
 open _root_.IrisITree
-open _root_.Specr _root_.MiniRust _root_.MiniRust.Poly _root_.MiniRust.Iris _root_.MiniRust.LLBC
+open _root_.Specr _root_.MiniRust _root_.MiniRust.Poly _root_.MiniRust.Iris
+open _root_.MiniRust.LLBC (
+  TypeDeclId FunDeclId GlobalDeclId TraitDeclId TraitImplId VariantId FieldId
+  LocalId BbId TypeVarId ConstVarId TraitClauseId AssocTypeId AssocConstId MethodId
+  IntTy UIntTy IntegerTy IntegerValue ScalarTy TargetInfo RefKind BuiltinTy DbVar
+  OverflowMode BinOp BorrowKind BuiltinFunId NullOp DropKind ItemMeta MarkerTraits
+  GlobalReloc RawDiscriminator RawReprOptions RuntimeChecks
+)
+open _root_.MiniRust.LLBC.Reg
 open _root_.LLBC _root_.LLBC.Poly _root_.LLBC.IrisExt
 open _root_.Aeneas.HiRel _root_.Aeneas.Stdlib _root_.Aeneas.Sym _root_.Aeneas.ITree
 
@@ -40,20 +55,21 @@ variable {T : Type} [Target T] {GF : BundledGFunctors} {hlc : HasLC}
   [LLBCBaseGS GF]
 
 /-- Crate-level LLBC → `PolyBundle` → `Program` lowering and monomorphization certificates
-    required by `M78`/`M79` (`Plan §6.2`). Notice no un-kernel-reducible `monomorphize? = .ok prog`
-    equality is needed for concrete `import_llbc` adequacy. -/
+    required by `M78`/`M79` (`Plan §6.2`), compatible with both `MiniRust.Poly.MonoInstWith`
+    (`MonoTables.ofCert`) and per-key `AstFunInst` tables. -/
 structure CrateLoweringAndMonoCerts (T : Type) [Target T]
-    (krate : MiniRust.LLBC.Crate)
+    (krate : MiniRust.LLBC.Reg.Crate)
     (bundle : MiniRust.Poly.PolyBundle) (prog : MiniRust.Program)
     (safeFunIds : List MiniRust.LLBC.FunDeclId) where
   oracleValid    : MiniRust.Poly.OracleValid T prog bundle
   polyTysWf      : LLBC.Poly.BundlePolyTysWf T prog bundle
   oracleExact    : ∀ declId, LLBC.Poly.OracleDeclExactNonLegacy T prog bundle declId
   noCycleStubs   : LLBC.Poly.OracleNoCycleStubs bundle
-  tbl            : MonoTables
+  tbl            : MiniRust.Poly.MonoTables
   mainFunId      : MiniRust.LLBC.FunDeclId
   mainName       : FnName
   mainFn         : MiniRust.Function
+  monoInst?      : Option (MiniRust.Poly.MonoInstWith T bundle prog tbl mainFunId mainName) := none
   hEntry         : krate.entryPoint? = some mainFunId
   hMainKey       : tbl.fnOfKey
                      { funId := mainFunId, env := { tyArgs := [], constArgs := [], traitArgs := [] } } =
@@ -63,17 +79,57 @@ structure CrateLoweringAndMonoCerts (T : Type) [Target T]
   mainAbiOk      : MainFnAbiOk mainFn
   safeFunLowered : ∀ fid ∈ safeFunIds, ∃ fd pf,
     krate.funDecls[fid]? = some (some fd) ∧
-    AstFunLowered krate (Target.ptrSize T).bytesNat bundle fd pf ∧
+    AstFunLowered krate.erase (Target.ptrSize T).bytesNat bundle fd.erase pf ∧
     ∀ env fnName mfn,
       tbl.fnOfKey { funId := fid, env } = some fnName →
       prog.functions.get fnName = some mfn →
       LLBC.AstFunInst T bundle prog tbl pf env mfn
 
+/-- Construct `CrateLoweringAndMonoCerts` directly from a kernel-checked
+    `MiniRust.Poly.MonoInstWith` certificate (`MonoCert.lean`). -/
+def CrateLoweringAndMonoCerts.ofMonoInstWith {T : Type} [Target T]
+    {krate : MiniRust.LLBC.Reg.Crate}
+    {bundle : MiniRust.Poly.PolyBundle} {prog : MiniRust.Program}
+    {safeFunIds : List MiniRust.LLBC.FunDeclId}
+    {tbl : MiniRust.Poly.MonoTables}
+    {mainFunId : MiniRust.LLBC.FunDeclId} {mainName : FnName} {mainFn : MiniRust.Function}
+    (oracleValid : MiniRust.Poly.OracleValid T prog bundle)
+    (polyTysWf : LLBC.Poly.BundlePolyTysWf T prog bundle)
+    (oracleExact : ∀ declId, LLBC.Poly.OracleDeclExactNonLegacy T prog bundle declId)
+    (noCycleStubs : LLBC.Poly.OracleNoCycleStubs bundle)
+    (hmono : MiniRust.Poly.MonoInstWith T bundle prog tbl mainFunId mainName)
+    (hEntry : krate.entryPoint? = some mainFunId)
+    (hMainFn : prog.functions.get mainName = some mainFn)
+    (mainAbiOk : MainFnAbiOk mainFn)
+    (safeFunLowered : ∀ fid ∈ safeFunIds, ∃ fd pf,
+      krate.funDecls[fid]? = some (some fd) ∧
+      AstFunLowered krate.erase (Target.ptrSize T).bytesNat bundle fd.erase pf ∧
+      ∀ env fnName mfn,
+        tbl.fnOfKey { funId := fid, env } = some fnName →
+        prog.functions.get fnName = some mfn →
+        LLBC.AstFunInst T bundle prog tbl pf env mfn) :
+    CrateLoweringAndMonoCerts T krate bundle prog safeFunIds where
+  oracleValid    := oracleValid
+  polyTysWf      := polyTysWf
+  oracleExact    := oracleExact
+  noCycleStubs   := noCycleStubs
+  tbl            := tbl
+  mainFunId      := mainFunId
+  mainName       := mainName
+  mainFn         := mainFn
+  monoInst?      := some hmono
+  hEntry         := hEntry
+  hMainKey       := hmono.main_entry
+  hStartWrap     := hmono.start_fn
+  hMainFn        := hMainFn
+  mainAbiOk      := mainAbiOk
+  safeFunLowered := safeFunLowered
+
 /-- Abstract whole-crate verification contract matching `M66` (`crateFnSpecsCharon_sound`),
     decoupling `M78` cleanly from `FnSoundTop` so both compile independently. -/
 def CrateFnSpecsSoundHyp {Eff : _root_.ITree.Effect.{0}}
     (pc : ProgCtx T) (sglob : StaticGlobalEnv T GF Eff pc)
-    (tbl : MonoTables) (TermPost : TerminationInfo → IProp GF)
+    (tbl : MiniRust.Poly.MonoTables) (TermPost : TerminationInfo → IProp GF)
     (MSpecs : LLBCThreadId → MagicSpecs GF Eff)
     (krate : Crate) (fnEnv : CrateFnEnv T GF Eff pc krate) : Prop :=
   sglob.inv ⊢@{IProp GF} CrateFnSpecsCharon pc tbl TermPost MSpecs krate fnEnv
@@ -115,7 +171,7 @@ structure StaticGlobalInitBundle
   prom4Cfg?  : Option PromotedCache4Cfg := none
   hLockCfg   : ∀ cfg, prom4Cfg? = some cfg → lockName? = some cfg.lockName
   hlazyLock  : lazySpecs ≠ [] → lockName?.isSome = true
-  hmatch     : matchRequiredGlobals prog.globals.entries
+  hmatch     : matchStaticGlobals prog.globals.entries
                  (StaticGlobalEnv.allRequiredGlobals litSpecs lazySpecs lockName? prom4Cfg?) = true
 
 /-- Trivial empty `StaticGlobalInitBundle` for crates with zero verified static globals or
@@ -126,7 +182,7 @@ def StaticGlobalInitBundle.empty
     StaticGlobalInitBundle T GF Eff pc prog γt₀ F where
   hLockCfg := fun _ h => by cases h
   hlazyLock := fun h => False.elim (h rfl)
-  hmatch := by simp [StaticGlobalEnv.allRequiredGlobals, matchRequiredGlobals]
+  hmatch := by simp [StaticGlobalEnv.allRequiredGlobals, matchStaticGlobals]
 
 /-- Allocate all crate literal globals, lazy globals, and `PromotedCache4Cfg` from
     `listSep (global_init_res T pc.env) prog.globals.entries` in a single `|={⊤}=>` view-shift
@@ -145,7 +201,7 @@ theorem StaticGlobalInitBundle.alloc
         sglob.inv ∗
         NaPool γt₀ F ∗
         listSep (global_init_res T pc.env)
-          (remainingGlobals prog.globals.entries
+          (remainingStaticGlobals prog.globals.entries
             (StaticGlobalEnv.allRequiredGlobals gb.litSpecs gb.lazySpecs gb.lockName? gb.prom4Cfg?)) :=
   StaticGlobalEnv.alloc_all (T := T) (GF := GF) (Eff := Eff) (pc := pc) (γt₀ := γt₀) (F := F)
     prog.globals.entries gb.litSpecs gb.lazySpecs
@@ -281,6 +337,8 @@ structure StdlibCrateRegistry
   shallowBoxDrops : List CrateShallowBoxDropEntry := []
   rawUnsafeSpecs  : List (FnName × LFnSpec GF) := []
   opaqueSpec      : OpaqueBorrowAdtSpec T GF Eff pc := OpaqueBorrowAdtSpec.empty
+  instValid       : ∀ {fd adtMap aliasFuel l1Env},
+    ValidHiInst T GF Eff pc krate fd adtMap aliasFuel l1Env → Prop := fun _ => True
 
 def StdlibCrateRegistry.toCrateFnEnv
     {krate : Crate} (r : StdlibCrateRegistry T GF Eff pc krate) :
@@ -292,6 +350,7 @@ def StdlibCrateRegistry.toCrateFnEnv
   shallowBoxDrops := r.shallowBoxDrops
   rawUnsafeSpecs  := r.rawUnsafeSpecs
   opaqueSpec      := r.opaqueSpec
+  instValid       := r.instValid
 
 /-- End-to-end linked Charon crate package (`M78`), pairing compiled `fnEnv`, `CrateFnSpecsCharon`
     soundness (`crateFnSpecsCharon_sound`), and verified `fn main() -> ()` entry linking directly to
@@ -301,20 +360,21 @@ structure LinkedCharonCrate
     [InvGS_gen hlc GF] [BasicMemGS T GF] [OutputGS GF] [ThreadStatusGS GF] [ParLockGS GF]
     [LLBCBaseGS GF]
     (Eff : _root_.ITree.Effect.{0}) (pc : ProgCtx T)
-    (sglob : StaticGlobalEnv T GF Eff pc) (tbl : MonoTables)
+    (sglob : StaticGlobalEnv T GF Eff pc) (tbl : MiniRust.Poly.MonoTables)
     (TermPost : TerminationInfo → IProp GF) (MSpecs : LLBCThreadId → MagicSpecs GF Eff)
     (krate : Crate) (safeFunIds : List FunDeclId) : Type 2 where
-  fnEnv          : CrateFnEnv T GF Eff pc krate
-  allSpecsSound  : CrateFnSpecsSoundHyp pc sglob tbl TermPost MSpecs krate fnEnv
-  mainEntry      : CratePolyFnEntry Eff krate
-  hmain_in       : mainEntry ∈ fnEnv.safeFns
-  main_itree     : Unit → _root_.ITree.ITree (termE ⊕ₑ Eff) Unit
-  hmain_inputs   : mainEntry.info.sig.inputs = []
-  hmain_output   : mainEntry.info.sig.output = .unit
-  hmain_noMut    : mainEntry.info.sig.hasNonStaticMutSignature = false
-  hmain_valid    : MainValidHiInst T GF pc krate mainEntry.fd mainEntry.adtMap
-                     mainEntry.aliasFuel mainEntry.l1Env
-  hmain_model    :
+  fnEnv           : CrateFnEnv T GF Eff pc krate
+  allSpecsSound   : CrateFnSpecsSoundHyp pc sglob tbl TermPost MSpecs krate fnEnv
+  mainEntry       : CratePolyFnEntry Eff krate
+  hmain_in        : mainEntry ∈ fnEnv.safeFns
+  main_itree      : Unit → _root_.ITree.ITree (termE ⊕ₑ Eff) Unit
+  hmain_inputs    : mainEntry.info.sig.inputs = []
+  hmain_output    : mainEntry.info.sig.output = .unit
+  hmain_noMut     : mainEntry.info.sig.hasNonStaticMutSignature = false
+  hmain_valid     : MainValidHiInst T GF pc krate mainEntry.fd mainEntry.adtMap
+                      mainEntry.aliasFuel mainEntry.l1Env
+  hmain_instValid : fnEnv.instValid hmain_valid.hvalid
+  hmain_model     :
     cast (lc_itree_returnAndBack_eq_of_hinf (hvalid := hmain_valid.hvalid) mainEntry.hinf hmain_valid.hadt)
       (mainEntry.fModel hmain_valid.hvalid.ctx.tyCarriers hmain_valid.hvalid.ctx.constVals
         hmain_valid.hvalid.ctx.layouts hmain_valid.hvalid.ctx.dicts
@@ -326,13 +386,13 @@ structure LinkedCharonCrate
       simp only [hmain_noMut, Bool.false_eq_true, ↓reduceIte]
       exact congrArg (_root_.ITree.ITree (termE ⊕ₑ Eff)) hu.symm)
       (main_itree ())
-  mainItree?     : FunDeclId → Option (Unit → _root_.ITree.ITree (termE ⊕ₑ Eff) Unit) :=
+  mainItree?      : FunDeclId → Option (Unit → _root_.ITree.ITree (termE ⊕ₑ Eff) Unit) :=
     fun fid => if fid == mainEntry.funId then some main_itree else none
 
 /-- Extract `lfn_spec pc TermPost mainFn (aeneasPolyFnSpec ...)` for the linked `main` entry
     directly from `LinkedCharonCrate.allSpecsSound` (`sglob.inv`) via `CrateFnSpecsCharon.lookup_safe`. -/
 theorem LinkedCharonCrate.main_lfn_spec
-    {pc : ProgCtx T} {sglob : StaticGlobalEnv T GF Eff pc} {tbl : MonoTables}
+    {pc : ProgCtx T} {sglob : StaticGlobalEnv T GF Eff pc} {tbl : MiniRust.Poly.MonoTables}
     {TermPost : TerminationInfo → IProp GF} {MSpecs : LLBCThreadId → MagicSpecs GF Eff}
     {krate : Crate} {safeFunIds : List FunDeclId}
     (lc : LinkedCharonCrate T GF Eff pc sglob tbl TermPost MSpecs krate safeFunIds)
@@ -348,14 +408,14 @@ theorem LinkedCharonCrate.main_lfn_spec
           lc.hmain_valid.hadt lc.fnEnv.opaqueSpec) := by
   refine lc.allSpecsSound.trans ?_
   exact CrateFnSpecsCharon.lookup_safe pc tbl TermPost MSpecs krate lc.fnEnv
-    lc.hmain_in lc.hmain_valid.hvalid
+    lc.hmain_in lc.hmain_valid.hvalid lc.hmain_instValid
     (mainCallBinds TermPost lc.hmain_valid.hvalid lc.mainEntry.info lc.hmain_inputs)
     hkey hfn lc.hmain_valid.hadt
 
 /-- Package `wpWith ... (lc.main_itree ()) ...` + `sglob.inv` into `(aeneasPolyFnSpec ...).Pre`
     at `NaPool γt (↑unsyncN)` and `lfn_spec` ready for `M79` (`AeneasAdequacy`). -/
 theorem LinkedCharonCrate.main_pre_and_spec
-    {pc : ProgCtx T} {sglob : StaticGlobalEnv T GF Eff pc} {tbl : MonoTables}
+    {pc : ProgCtx T} {sglob : StaticGlobalEnv T GF Eff pc} {tbl : MiniRust.Poly.MonoTables}
     {TermPost : TerminationInfo → IProp GF} {MSpecs : LLBCThreadId → MagicSpecs GF Eff}
     {krate : Crate} {safeFunIds : List FunDeclId}
     (lc : LinkedCharonCrate T GF Eff pc sglob tbl TermPost MSpecs krate safeFunIds)
@@ -466,6 +526,58 @@ theorem LinkedCharonCrate.main_pre_and_spec
     iapply (mainCallBinds_post_to_exit MSpecs TermPost lc.hmain_valid.hvalid lc.fnEnv.opaqueSpec
       lc.mainEntry.info lc.mainEntry.hinf lc.mainEntry.fModel lc.hmain_valid.hadt
       lc.hmain_inputs γt rv) $$ Hpost
+
+/-- Compose `StaticGlobalInitBundle.alloc` (`∃ sglob`, `0` laters) with a crate linker
+    `hlink : ∀ sglob, ... → LinkedCharonCrate ...` and `LinkedCharonCrate.main_pre_and_spec`,
+    packaging `(mainSpec, lfn_spec, Pre, Post)` in the exact `|={⊤}=>` shape consumed by
+    `AeneasAdequacy.aeneas_imported_crate_adequacy_{gen,x86_64}` (`[P2-LC-1]`). -/
+theorem StaticGlobalInitBundle.to_main_init
+    {pc : ProgCtx T} {prog : MiniRust.Program} {γt : LLBCThreadId}
+    (gb : StaticGlobalInitBundle T GF Eff pc prog γt (↑unsyncN))
+    {tbl : MiniRust.Poly.MonoTables} {TermPost : TerminationInfo → IProp GF}
+    {MSpecs : LLBCThreadId → MagicSpecs GF Eff}
+    {krate : Crate} {safeFunIds : List FunDeclId}
+    {mainFunId : FunDeclId} {mainName : FnName} {mainFn : MiniRust.Function}
+    (hMainKey : tbl.fnOfKey
+      { funId := mainFunId, env := { tyArgs := [], constArgs := [], traitArgs := [] } } =
+      some mainName)
+    (hMainFn : pc.env.prog.functions.get mainName = some mainFn)
+    (mainItree : Unit → _root_.ITree.ITree (termE ⊕ₑ Eff) Unit)
+    (hlink : ∀ (sglob : StaticGlobalEnv T GF Eff pc),
+      AllLiteralSpecsMatch gb.litSpecs (sglob.entries.take gb.litSpecs.length) →
+      AllLazySpecsMatch gb.lazySpecs (sglob.entries.drop gb.litSpecs.length) →
+      sglob.LoansNodup →
+      sglob.lockN = gb.lockN →
+      sglob.lockName? = gb.lockName? →
+      sglob.prom4Cfg? = gb.prom4Cfg? →
+      Σ (lc : LinkedCharonCrate T GF Eff pc sglob tbl TermPost MSpecs krate safeFunIds),
+        PLift (lc.mainEntry.funId = mainFunId ∧ lc.main_itree = mainItree)) :
+    listSep (global_init_res T pc.env) prog.globals.entries ∗
+    NaPool γt (↑unsyncN) ∗
+    wpWith (MSpecs γt) ⊤ TermPost (mainItree ())
+      (fun () => iprop(TermPost .MachineStop ∧ TermPost .MemoryLeak)) ⊢@{IProp GF}
+      |={⊤}=> ∃ (mainSpec : LFnSpec GF),
+        lfn_spec pc TermPost mainFn mainSpec ∗
+        mainSpec.Pre γt [] ∗
+        (∀ rv, mainSpec.Post γt rv -∗
+          |={⊤}=> iprop(TermPost .MachineStop ∧ TermPost .MemoryLeak)) := by
+  iintro ⟨Hglobs, Hpool, Hwp⟩
+  imod gb.alloc $$ [Hglobs Hpool] with ⟨%sglob, %⟨hlit, hlazy, hnd, hlockN, hlockNm, hprom⟩, Hsglob, Hpool', _⟩
+  · iframe Hglobs Hpool
+  obtain ⟨lc, ⟨hmain_id, hmain_tree⟩⟩ := hlink sglob hlit hlazy hnd hlockN hlockNm hprom
+  have hkey :
+      tbl.fnOfKey { funId := lc.mainEntry.funId, env := lc.hmain_valid.hvalid.hκ.monoEnv } =
+        some mainName := by
+    rw [hmain_id, lc.hmain_valid.hmono_emp]
+    exact hMainKey
+  irevert Hwp
+  rw [← hmain_tree]
+  iintro Hwp
+  ihave ⟨Hspec, Hpre, Hpost⟩ := lc.main_pre_and_spec hkey hMainFn γt $$ [Hsglob Hpool' Hwp]
+  · iframe Hsglob Hpool' Hwp
+  imodintro
+  iexists _
+  iframe Hspec Hpre Hpost
 
 end LinkedCrateDefs
 

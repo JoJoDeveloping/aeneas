@@ -36,7 +36,14 @@ set_option relaxedAutoImplicit false
 namespace Aeneas.Sym.Checker
 
 open Aeneas.Sym
-open MiniRust.LLBC
+open MiniRust.LLBC (
+  TypeDeclId FunDeclId GlobalDeclId TraitDeclId TraitImplId VariantId FieldId
+  LocalId BbId TypeVarId ConstVarId TraitClauseId AssocTypeId AssocConstId MethodId
+  IntTy UIntTy IntegerTy IntegerValue ScalarTy TargetInfo RefKind BuiltinTy DbVar
+  OverflowMode BinOp BorrowKind BuiltinFunId NullOp DropKind ItemMeta MarkerTraits
+  GlobalReloc RawDiscriminator RawReprOptions RuntimeChecks
+)
+open MiniRust.LLBC.Reg
 
 /-! ## Section 1: `[AU-1]` DAG Outlives Return Prep (`prepFinalSymDag?`) -/
 
@@ -86,7 +93,8 @@ private def dagPrep_pickSplitPendingStep? (krate : Crate) (opaqueAdts : List Typ
           else holes.findSome? fun h_bor =>
             match h_bor.read? Ω with
             | some (.borrowMut ℓ' v_inner) =>
-              if ℓ' == ℓ && v_inner.canSplitPendingMut then
+              if ℓ' == ℓ && v_inner.canSplitPendingMut &&
+                 (boxDerefPtrPlacesInVal v_inner).isEmpty && noBoxDerefIntoMutHole Ω h_bor then
                 let candidates : List ReorgStep :=
                   let targets : List SplitPendingTarget :=
                     initRes.pipeAbsIds.filterMap fun (ρ_in, pipeId) =>
@@ -170,15 +178,22 @@ private def dagPrep_reorgLoop? (krate : Crate) (opaqueAdts : List TypeDeclId)
       | some (step, Ω') => dagPrep_reorgLoop? krate opaqueAdts initRes fuel Ω' (step :: tr)
       | none =>
         -- Fallback to safe single-step `endMutLoan`/`endShrLoan` on non-ret locals via `synthPreReorgForLoan?`
-        -- only for loans NOT returned in `local 0` and NOT borrowed by `pipeAbsIds`.
-        let retValLoans : List LLBC.Loan := match Ω.getLocal? 0 with
-          | some (.live v₀) => loansInVal v₀
+        -- only for loans NOT returned/borrowed in `local 0` and NOT borrowed by `pipeAbsIds`.
+        let retValLoansAndBors : List LLBC.Loan := match Ω.getLocal? 0 with
+          | some (.live v₀) => loansInVal v₀ ++ borrowsInVal v₀
           | _ => []
         let pipeBors : List LLBC.Loan := (dagPrep_pipeIds initRes).flatMap fun pid =>
           match Ω.findAbs? pid with
           | some A_p => borrowsInAbs A_p
           | none => []
-        let prot := retValLoans ++ pipeBors
+        let prot := retValLoansAndBors ++ pipeBors
+        let dagIds := dagPrep_allDagIds initRes
+        let stepSafeForRet (s : ReorgStep) : Bool :=
+          match s with
+          | .endMutLoan _ (.localHole 0 _) | .endShrBorHole (.localHole 0 _)
+          | .endShrLoan (.symHole (.localHole 0 _)) => false
+          | .endAbsFlat aid | .endAbsDag aid => !dagIds.contains aid
+          | _ => true
         let nonRetOnlyLoans : List LLBC.Loan :=
           (Ω.locals.toList.flatMap fun (x, s) =>
             if x == 0 then []
@@ -186,8 +201,10 @@ private def dagPrep_reorgLoop? (krate : Crate) (opaqueAdts : List TypeDeclId)
           (Ω.anons.toList.flatMap fun (_, v) => mutLoansInVal v ++ shrLoansInVal v)
         let cand? := (nonRetOnlyLoans.filter (!prot.contains ·)).findSome? fun ℓ =>
           match synthPreReorgForLoan? krate opaqueAdts Ω ℓ 16 with
-          | some (_, stp :: _) =>
-            (applyReorgStep? krate opaqueAdts Ω stp).map (stp, ·)
+          | some (_, stp :: restStps) =>
+            if (stp :: restStps).all stepSafeForRet then
+              (applyReorgStep? krate opaqueAdts Ω stp).map (stp, ·)
+            else none
           | _ => none
         match cand? with
         | some (step, Ω') => dagPrep_reorgLoop? krate opaqueAdts initRes fuel Ω' (step :: tr)
@@ -301,7 +318,49 @@ private def dagPrep_relayHoleAlongPath? (krate : Crate) (opaqueAdts : List TypeD
             go Ω₂ (curTr ++ [stepReb, stepMerge]) (sup2.syncWithStates Ω₂ Ω₂) (r_next :: rest)
   go Ω tr (sup.syncWithStates Ω Ω) path
 
-private def dagPrep_relayInnerHoleBeforeAbs? (krate : Crate) (opaqueAdts : List TypeDeclId)
+private def dagPrep_sinkChainAux (outlChildren : RegionVar → List RegionVar)
+    (reachesSink : RegionVar → Bool) (reachFuel : Nat) :
+    Nat → RegionVar → List RegionVar
+  | 0, r => [r]
+  | fuel + 1, r =>
+    match immediateActiveShorts outlChildren reachesSink reachFuel r with
+    | [r_next] => r :: dagPrep_sinkChainAux outlChildren reachesSink reachFuel fuel r_next
+    | _ => [r]
+
+private def dagPrep_sinkChainFrom? (info : InferredSigSlots) (r_from : RegionVar) :
+    Option (List RegionVar) :=
+  if info.sig.outlives.isEmpty then none
+  else
+    let regs := info.sig.activeRegions
+    let fuel := regs.length + 1
+    let outlChildren := outlivesChildrenFor info.sig
+    let hasLocalMutSink (r : RegionVar) : Bool :=
+      !(info.sig.output.flatDirectMutSlotsAt r).isEmpty ||
+      !(info.sig.inputs.flatMap (SymTy.nestedMutInnerSlotsAt r)).isEmpty
+    let reachesSink (r : RegionVar) : Bool :=
+      regs.any fun r' => hasLocalMutSink r' && outlReachableAux outlChildren r' fuel r
+    let chain := dagPrep_sinkChainAux outlChildren reachesSink fuel fuel r_from
+    if chain.length ≥ 2 then some chain else none
+
+private def dagPrep_collectNonRetBorHoles (fuel : Nat) (h : SymHole) (v : SymVal) : List SymHole :=
+  match fuel with
+  | 0 => []
+  | fuel' + 1 =>
+    let rec goList (mkCtx : List SymVal → List SymVal → SymValCtx) (pre : List SymVal) :
+        List SymVal → List SymHole
+      | [] => []
+      | f :: rest =>
+        dagPrep_collectNonRetBorHoles fuel' (h.comp (mkCtx pre rest)) f ++
+        goList mkCtx (pre ++ [f]) rest
+    match v with
+    | .borrowMut _ _ => [h]
+    | .box inner => dagPrep_collectNonRetBorHoles fuel' (h.comp (.box .hole)) inner
+    | .tuple fs => goList (fun pre rest => .tuple pre .hole rest) [] fs
+    | .variant tid vid disc fs => goList (fun pre rest => .variant tid vid disc pre .hole rest) [] fs
+    | .array elemTy fs => goList (fun pre rest => .array elemTy pre .hole rest) [] fs
+    | _ => []
+
+private def dagPrep_relaySingleBorHoleBeforeAbs (krate : Crate) (opaqueAdts : List TypeDeclId)
     (initRes : InitSymResult) (h_bor : SymHole)
     (Ω : SymState) (tr : List StateRelStep) (sup : FreshSupply) :
     SymState × List StateRelStep × FreshSupply :=
@@ -317,21 +376,47 @@ private def dagPrep_relayInnerHoleBeforeAbs? (krate : Crate) (opaqueAdts : List 
           | none => (Ω, tr, sup)
         | none => (Ω, tr, sup)
     | _, _ => (Ω, tr, sup)
+  | some (.borrowMut ℓ_src v_in) =>
+    if v_in.hasLoans then (Ω, tr, sup)
+    else
+      match dagPrep_findLoanMainRegion? initRes Ω ℓ_src,
+            (inferValSymTy? krate opaqueAdts Ω v_in none).orElse (fun _ => v_in.ty?) with
+      | some (r_src, _), some ty_in =>
+        match dagPrep_sinkChainFrom? initRes.info r_src with
+        | some path =>
+          match dagPrep_relayHoleAlongPath? krate opaqueAdts initRes h_bor ty_in path true Ω tr sup with
+          | some res => res
+          | none => (Ω, tr, sup)
+        | none => (Ω, tr, sup)
+      | _, _ => (Ω, tr, sup)
   | _ => (Ω, tr, sup)
 
-private def dagPrep_inferLocalTy? (initRes : InitSymResult) (_Ω : SymState) (x : LocalId) (v : SymVal) :
+private def dagPrep_relayInnerHoleBeforeAbs? (krate : Crate) (opaqueAdts : List TypeDeclId)
+    (initRes : InitSymResult) (h_root : SymHole)
+    (Ω : SymState) (tr : List StateRelStep) (sup : FreshSupply) :
+    SymState × List StateRelStep × FreshSupply :=
+  match h_root.read? Ω with
+  | some v =>
+    (dagPrep_collectNonRetBorHoles 16 h_root v).foldl
+      (fun (cΩ, cTr, cSup) h_bor =>
+        dagPrep_relaySingleBorHoleBeforeAbs krate opaqueAdts initRes h_bor cΩ cTr cSup)
+      (Ω, tr, sup)
+  | none => (Ω, tr, sup)
+
+private def dagPrep_inferLocalTy? (initRes : InitSymResult) (_Ω : SymState) (x : LocalId) (_v : SymVal) :
     Option SymTy :=
   if x == 0 then some initRes.info.sig.output
   else if x ≤ initRes.info.sig.inputs.length then
     initRes.info.sig.inputs[x - 1]?
-  else v.ty?
+  else none
 
 /-- **(a) `Ω.anons` Harvest & Non-Return Local Evacuation**:
     Pre-relays any multi-hop `.borrowMut ℓ_src (.loanMut ℓ_dst _)` in non-ret locals/anons,
     erases borrow/loan-free anons (`.eraseAllAnons` / `.eraseAnon`), harvests active anons into
     `canEnd = true` abstractions (`.anonToAbs`), and evacuates non-ret locals (`.weakenToBot` / `.borToAbs`). -/
 private def dagPrep_harvestAnonsAndLocals? (krate : Crate) (opaqueAdts : List TypeDeclId)
-    (initRes : InitSymResult) (Ω : SymState) (tr : List StateRelStep) (sup : FreshSupply) :
+    (initRes : InitSymResult) (Ω : SymState) (tr : List StateRelStep) (sup : FreshSupply)
+    (localTyHint? : LocalId → Option SymTy := fun _ => none) :
     Option (SymState × List StateRelStep × FreshSupply) := do
   -- 1. Pre-relay multi-hop borrow-loan chains in `anons` and non-return locals (`x > 0`).
   let (Ω₀, tr₀, sup0) :=
@@ -349,43 +434,21 @@ private def dagPrep_harvestAnonsAndLocals? (krate : Crate) (opaqueAdts : List Ty
     if Ω₁.anons.toList.any (fun (_, v) => v.hasNoLoansOrBorrows) then
       applyStepsAcc? krate opaqueAdts Ω₁ tr₁ [.eraseAllAnons]
     else some (Ω₁, tr₁)
-  -- 3. Harvest remaining `Ω.anons` via `.anonToAbs u aidBase []` (with `.borToAbs` + `.eraseAnon`
-  --    fallback when `.anonToAbs` fails or mismatches an existing `.loanMut ℓ τ_l` in `cur.abs`).
+  -- 3. Harvest remaining `Ω.anons` via `.anonToAbs u aidBase []`.
   let (Ω₃, tr₃, sup3) ← Ω₂.anons.toList.foldlM (fun (cur, trace, s) (u, v) => do
     if v.hasNoLoansOrBorrows then
       let (cur', trace') ← applyStepsAcc? krate opaqueAdts cur trace [.eraseAnon u]
       pure (cur', trace', s.syncWithStates cur' cur')
     else if !v.hasResBorrow then
       let aidBase := s.nextAbs
-      let anonAttempt? := do
-        let (As, nextAid) ← toAbs? krate opaqueAdts aidBase [] v none
-        if As.all (fun A => !cur.hasAbsId A.id) then
-          let (cur', trace') ← applyStepsAcc? krate opaqueAdts cur trace [.anonToAbs u aidBase []]
-          if absListLoanCompat cur' As then
-            let s' := { s with nextAbs := max s.nextAbs nextAid }
-            some (cur', trace', s'.syncWithStates cur' cur')
-          else none
+      let (As, nextAid) ← toAbs? krate opaqueAdts aidBase [] v none
+      if As.all (fun A => !cur.hasAbsId A.id) then
+        let (cur', trace') ← applyStepsAcc? krate opaqueAdts cur trace [.anonToAbs u aidBase []]
+        if absListLoanCompat cur' As then
+          let s' := { s with nextAbs := max s.nextAbs nextAid }
+          pure (cur', trace', s'.syncWithStates cur' cur')
         else none
-      match anonAttempt? with
-      | some res => pure res
-      | none =>
-        match v with
-        | .borrowMut ℓ _ =>
-          let τ_l ← cur.abs.findSome? fun A =>
-            A.entries.findSome? fun
-              | .loanMut ℓ' τ_l => if ℓ' == ℓ then some τ_l else none
-              | _ => none
-          let ty_bor := SymTy.ref .erased τ_l .Mut
-          let (As, nextAid) ← toAbs? krate opaqueAdts aidBase [] v (some ty_bor)
-          if As.all (fun A => !cur.hasAbsId A.id) then
-            let (cur', trace') ← applyStepsAcc? krate opaqueAdts cur trace
-              [.borToAbs (.anonHole u .hole) aidBase [] ty_bor, .eraseAnon u]
-            if absListLoanCompat cur' As then
-              let s' := { s with nextAbs := max s.nextAbs nextAid }
-              pure (cur', trace', s'.syncWithStates cur' cur')
-            else none
-          else none
-        | _ => none
+      else none
     else none) (Ω₂, tr₂, sup1.syncWithStates Ω₂ Ω₂)
   -- 4. Evacuate non-return live locals `x > 0` via `.weakenToBot` or `.borToAbs`.
   Ω₃.locals.toList.foldlM (fun (cur, trace, s) (x, slot) => do
@@ -394,8 +457,12 @@ private def dagPrep_harvestAnonsAndLocals? (krate : Crate) (opaqueAdts : List Ty
     | .dead _ => pure (cur, trace, s)
     | .live (.bot _) => pure (cur, trace, s)
     | .live v =>
-      let ty ← (dagPrep_inferLocalTy? initRes cur x v).orElse
-        (fun _ => inferValSymTy? krate opaqueAdts cur v)
+      let hint? := match dagPrep_inferLocalTy? initRes cur x v, localTyHint? x with
+        | some t₁, some t₂ => (mergeSymTy? krate opaqueAdts 32 t₁ t₂).orElse (fun _ => some t₁)
+        | some t₁, none => some t₁
+        | none, h₂ => h₂
+      let ty ← (inferValSymTy? krate opaqueAdts cur v hint?).orElse
+        (fun _ => hint?.orElse (fun _ => v.ty?))
       if v.hasNoLoansOrBorrows then
         let (cur', trace') ← applyStepsAcc? krate opaqueAdts cur trace [.weakenToBot (.localHole x .hole) ty]
         pure (cur', trace', s.syncWithStates cur' cur')
@@ -649,13 +716,14 @@ private def dagPrep_canonicalizeDagAbs? (krate : Crate) (opaqueAdts : List TypeD
     `.absPerm` (`mutBeforeSymProjDag`), and `Ω.abs` ordering, then replays both traces through
     `runReorgTrace?` and `runStateRelTrace?` and certifies via `checkFinalSymDag?`. -/
 def prepFinalSymDag? (krate : Crate) (opaqueAdts : List TypeDeclId := [])
-    (initRes : InitSymResult) (Ω : SymState) (fuel : Nat := 64) : Option FinalSymPrepResult :=
+    (initRes : InitSymResult) (Ω : SymState) (fuel : Nat := 64)
+    (localTyHint? : LocalId → Option SymTy := fun _ => none) : Option FinalSymPrepResult :=
   let (_, reorgTr) := dagPrep_reorgLoop? krate opaqueAdts initRes fuel Ω []
   match runReorgTrace? krate opaqueAdts Ω reorgTr with
   | none => none
   | some Ω_mid =>
     let sup0 : FreshSupply := FreshSupply.ofPair Ω_mid Ω_mid
-    match dagPrep_harvestAnonsAndLocals? krate opaqueAdts initRes Ω_mid [] sup0 with
+    match dagPrep_harvestAnonsAndLocals? krate opaqueAdts initRes Ω_mid [] sup0 localTyHint? with
     | none => none
     | some (Ω₁, tr₁, sup1) =>
       let (Ω₂, tr₂) := dagPrep_mergeCanEndLoop? krate opaqueAdts initRes fuel Ω₁ tr₁
@@ -676,8 +744,9 @@ def prepFinalSymDag? (krate : Crate) (opaqueAdts : List TypeDeclId := [])
 
 /-- Certified soundness theorem for `prepFinalSymDag?` (`Reorg`, `StateRel`, and `FinalSymDag`). -/
 theorem prepFinalSymDag?_sound {krate : Crate} {opaqueAdts : List TypeDeclId}
-    {initRes : InitSymResult} {Ω : SymState} {fuel : Nat} {res : FinalSymPrepResult}
-    (h : prepFinalSymDag? krate opaqueAdts initRes Ω fuel = some res) :
+    {initRes : InitSymResult} {Ω : SymState} {fuel : Nat}
+    {localTyHint? : LocalId → Option SymTy} {res : FinalSymPrepResult}
+    (h : prepFinalSymDag? krate opaqueAdts initRes Ω fuel localTyHint? = some res) :
     runReorgTrace? krate opaqueAdts Ω res.reorgTrace = some res.midState ∧
     runStateRelTrace? krate opaqueAdts res.midState res.stateRelTrace = some res.endState ∧
     Reorg krate opaqueAdts Ω res.midState ∧
@@ -1839,6 +1908,21 @@ theorem dagPrep_uniqAbsTarget_of_bool {Ω : SymState} {t : SymLoanTarget}
     ∀ aid, t.absId? = some aid → Ω.UniqueAbsAt aid := by
   intro aid ha; simpa [dagPrep_uniqAbsTargetBool, ha] using h
 
+def dagPrep_notAbsBorrowMutTopHole : SymLoanTarget → Bool :=
+  SymLoanTarget.notAbsBorrowMutTarget
+
+theorem dagPrep_notAbsBorrowMutTopHole_eq_true {t : SymLoanTarget}
+    (h : dagPrep_notAbsBorrowMutTopHole t = true) :
+    ∀ aid idx ℓ C_in, t ≠ .absHole aid idx (.borrowMut ℓ C_in) :=
+  SymLoanTarget.notAbsBorrowMutTarget_iff.mp h
+
+def dagPrep_projLoansTyEqOk (Ω : SymState) (σ : SymId) (ty_old : SymTy) : Bool :=
+  Ω.abs.all fun A => A.entries.all fun e =>
+    !(e.symId? == some σ && e.isActiveLoan) ||
+    match e with
+    | .projLoans _ ty _ => ty.eqUpToRegions ty_old
+    | _ => false
+
 /-- Extra `EvalSymVal` & public uniqueness guard ensuring a single `ReorgStep` lifts to `ReorgOneWithEnv`. -/
 def dagPrep_reorgStepWithEnvOk (krate : Crate) (opaqueAdts : List TypeDeclId) (aliasFuel : Nat)
     (Ω : SymState) : ReorgStep → Bool
@@ -1848,12 +1932,51 @@ def dagPrep_reorgStepWithEnvOk (krate : Crate) (opaqueAdts : List TypeDeclId) (a
     | some (.loanMut _ ty), some (.borrowMut _ v_in) =>
       v_in.isPlain && dagPrep_canEvalFn krate opaqueAdts Ω aliasFuel 32 v_in ty
     | _, _ => false
-  | .endShrLoan t | .expandSymTuple t | .expandSymBTuple t | .expandSymStruct t
-  | .expandSymBStruct t | .expandSymBox t | .expandSymBBox t | .expandSymRefShr t =>
+  | .endShrLoan t | .expandSymRefShr t =>
     dagPrep_uniqAbsTargetBool Ω t
+  | .expandSymTuple t =>
+    dagPrep_uniqAbsTargetBool Ω t &&
+    match t.read? Ω with
+    | some (.sym _ (.tuple elemTys)) => elemTys.all (!·.isSlice)
+    | _ => false
+  | .expandSymStruct t =>
+    dagPrep_uniqAbsTargetBool Ω t && dagPrep_notAbsBorrowMutTopHole t &&
+    match t.read? Ω with
+    | some (.sym _ (.adt id rs ts cs trs)) =>
+      !(SymTy.adt id rs ts cs trs).hasBorrows &&
+      match structAdtFields? krate opaqueAdts id rs ts cs trs with
+      | some (_, fieldTys) => fieldTys.all (!·.isSlice)
+      | none => false
+    | _ => false
+  | .expandSymBox t =>
+    dagPrep_uniqAbsTargetBool Ω t &&
+    match t.read? Ω with
+    | some (.sym _ (.box innerTy)) => !innerTy.isSlice
+    | _ => false
+  | .expandSymBTuple t =>
+    dagPrep_uniqAbsTargetBool Ω t &&
+    match t.read? Ω with
+    | some (.symB σ ty_old) => dagPrep_projLoansTyEqOk Ω σ ty_old
+    | _ => false
+  | .expandSymBStruct t =>
+    dagPrep_uniqAbsTargetBool Ω t && dagPrep_notAbsBorrowMutTopHole t &&
+    match t.read? Ω with
+    | some (.symB σ ty_old) => dagPrep_projLoansTyEqOk Ω σ ty_old
+    | _ => false
+  | .expandSymBBox t =>
+    dagPrep_uniqAbsTargetBool Ω t &&
+    match t.read? Ω with
+    | some (.symB σ ty_old) => dagPrep_projLoansTyEqOk Ω σ ty_old
+    | _ => false
+  | .expandSymRefMut h =>
+    match h.read? Ω with
+    | some (.symB σ _) => expandSymRefMutReady Ω σ
+    | _ => false
   | .splitPendingMutBorrow h_loan h_bor pipeId R_reg =>
     match h_loan, h_loan.read? Ω, h_bor.read? Ω with
     | .absHole outerId _ .hole, some (.loanMut _ ty_in), some (.borrowMut _ v_inner) =>
+      (boxDerefPtrPlacesInVal v_inner).isEmpty &&
+      noBoxDerefIntoMutHole Ω h_bor &&
       dagPrep_canEvalFn krate opaqueAdts Ω aliasFuel 32 v_inner ty_in &&
       (match Ω.findAbs? pipeId with
         | some A_p => R_reg.all (A_p.regions.contains ·)
@@ -1872,6 +1995,8 @@ def dagPrep_reorgStepWithEnvOk (krate : Crate) (opaqueAdts : List TypeDeclId) (a
     dagPrep_targetsDisjointBool targets &&
     match h_loan, h_loan.read? Ω, h_bor.read? Ω with
     | .absHole outerId _ .hole, some (.loanMut _ ty_in), some (.borrowMut _ v_inner) =>
+      (boxDerefPtrPlacesInVal v_inner).isEmpty &&
+      noBoxDerefIntoMutHole Ω h_bor &&
       dagPrep_canEvalFn krate opaqueAdts Ω aliasFuel 32 v_inner ty_in &&
       (match Ω.findAbs? outerId with
         | some A_outer =>
@@ -2003,8 +2128,10 @@ theorem checkReorgStepWithEnv?_sound {Eff : Effect.{0}} {krate : Crate}
     split at h <;> try contradiction
     rename_i σ elemTys hlook; split at h <;> try contradiction
     rename_i hnoBor; simp only [List.all_eq_true, Bool.not_eq_true'] at hnoBor
-    exact ⟨_, .expandSymTuple hlook (dagPrep_uniqAbsTarget_of_bool hok)
-      (SymLoanTarget.isNonTopAbsHole_iff.mp htg.2) hnoBor
+    simp only [dagPrep_reorgStepWithEnvOk, hlook, Bool.and_eq_true, List.all_eq_true, Bool.not_eq_true'] at hok
+    rcases hok with ⟨hokU, hnoSl⟩
+    exact ⟨_, .expandSymTuple hlook (dagPrep_uniqAbsTarget_of_bool hokU)
+      (SymLoanTarget.isNonTopAbsHole_iff.mp htg.2) (fun ty hty => ⟨hnoBor ty hty, hnoSl ty hty⟩)
       (SymState.freshSymsList_length _ _) (SymState.freshSymsList_nodup _ _)
       (SymState.freshSymsList_isFresh _ _) h⟩
   | expandSymBTuple t =>
@@ -2015,20 +2142,24 @@ theorem checkReorgStepWithEnv?_sound {Eff : Effect.{0}} {krate : Crate}
     rename_i σ elemTys hlook
     split at h <;> try contradiction
     rename_i halignB
+    simp only [dagPrep_reorgStepWithEnvOk, hlook, dagPrep_projLoansTyEqOk, Bool.and_eq_true] at hok
+    rcases hok with ⟨hokU, hokEq⟩
     have halign : ∀ A ∈ Ω.abs, ∀ e ∈ A.entries, e.symId? = some σ → e.isActiveLoan = true →
-        (∃ ts', e.ty? = some (.tuple ts') ∧ e.kind = .projLoans) ∧
+        (∃ ts', e.ty? = some (.tuple ts') ∧ e.kind = .projLoans ∧
+          (SymTy.tuple ts').eqUpToRegions (.tuple elemTys) = true) ∧
         (∀ ρ ∈ e.regions, (SymTy.tuple elemTys).containsRegion ρ = true) := by
       intro A hA e he hs ha
       have he' := List.all_eq_true.mp (List.all_eq_true.mp halignB A hA) e he
-      simp only [hs, ha, beq_self_eq_true, Bool.and_self, Bool.not_true, Bool.false_or] at he'
+      have heqB := List.all_eq_true.mp (List.all_eq_true.mp hokEq A hA) e he
+      simp only [hs, ha, beq_self_eq_true, Bool.and_self, Bool.not_true, Bool.false_or] at he' heqB
       cases e with
       | projLoans σ' ty R =>
         cases ty with
-        | tuple ts' => exact ⟨⟨ts', rfl, rfl⟩, fun ρ hρ => List.all_eq_true.mp he' ρ hρ⟩
+        | tuple ts' => exact ⟨⟨ts', rfl, rfl, heqB⟩, fun ρ hρ => List.all_eq_true.mp he' ρ hρ⟩
         | _ => cases he'
       | _ => cases he'
     simp only [Option.map_eq_some_iff] at h; rcases h with ⟨Ω₁, hupd, rfl⟩
-    exact ⟨_, .expandSymBTuple hlook (dagPrep_uniqAbsTarget_of_bool hok)
+    exact ⟨_, .expandSymBTuple hlook (dagPrep_uniqAbsTarget_of_bool hokU)
       (SymLoanTarget.isNonTopAbsHole_iff.mp htg.2)
       (SymState.freshSymsList_length _ _) (SymState.freshSymsList_nodup _ _)
       (SymState.freshSymsList_isFresh _ _) halign hupd⟩
@@ -2040,15 +2171,19 @@ theorem checkReorgStepWithEnv?_sound {Eff : Effect.{0}} {krate : Crate}
     rename_i σ id rs ts cs trs hlook; split at h <;> try contradiction
     rename_i var? fieldTys hadt; split at h <;> try contradiction
     rename_i hnoBor; simp only [List.all_eq_true, Bool.not_eq_true'] at hnoBor
+    simp only [dagPrep_reorgStepWithEnvOk, hlook, hadt, Bool.and_eq_true, List.all_eq_true, Bool.not_eq_true'] at hok
+    rcases hok with ⟨⟨hokU, hokNh⟩, hadtNoBor, hnoSl⟩
     cases var? with
     | none =>
-      exact ⟨_, .expandSymStruct hlook (dagPrep_uniqAbsTarget_of_bool hok)
-        (SymLoanTarget.isNonTopAbsHole_iff.mp htg.2) hadt hnoBor
+      exact ⟨_, .expandSymStruct hlook (dagPrep_uniqAbsTarget_of_bool hokU)
+        ⟨SymLoanTarget.isNonTopAbsHole_iff.mp htg.2.1, dagPrep_notAbsBorrowMutTopHole_eq_true hokNh⟩ hadt
+        ⟨hadtNoBor, fun ty hty => ⟨hnoBor ty hty, hnoSl ty hty⟩⟩
         (SymState.freshSymsList_length _ _) (SymState.freshSymsList_nodup _ _)
         (SymState.freshSymsList_isFresh _ _) h⟩
     | some _ =>
-      exact ⟨_, .expandSymStruct hlook (dagPrep_uniqAbsTarget_of_bool hok)
-        (SymLoanTarget.isNonTopAbsHole_iff.mp htg.2) hadt hnoBor
+      exact ⟨_, .expandSymStruct hlook (dagPrep_uniqAbsTarget_of_bool hokU)
+        ⟨SymLoanTarget.isNonTopAbsHole_iff.mp htg.2.1, dagPrep_notAbsBorrowMutTopHole_eq_true hokNh⟩ hadt
+        ⟨hadtNoBor, fun ty hty => ⟨hnoBor ty hty, hnoSl ty hty⟩⟩
         (SymState.freshSymsList_length _ _) (SymState.freshSymsList_nodup _ _)
         (SymState.freshSymsList_isFresh _ _) h⟩
   | expandSymBStruct t =>
@@ -2060,34 +2195,38 @@ theorem checkReorgStepWithEnv?_sound {Eff : Effect.{0}} {krate : Crate}
     rename_i var? fieldTys hadt
     split at h <;> try contradiction
     rename_i hcond; simp only [Bool.and_eq_true] at hcond
+    simp only [dagPrep_reorgStepWithEnvOk, hlook, dagPrep_projLoansTyEqOk, Bool.and_eq_true] at hok
+    rcases hok with ⟨⟨hokU, hokNh⟩, hokEq⟩
     have hsub : ∀ tᵢ ∈ fieldTys, ∀ ρ ∈ tᵢ.allRegions,
         ρ = .erased ∨ (SymTy.adt id rs ts cs trs).containsRegion ρ = true := by
       intro tᵢ htᵢ ρ hρ
       have hρ' := List.all_eq_true.mp (List.all_eq_true.mp hcond.1 tᵢ htᵢ) ρ hρ
       simpa [Bool.or_eq_true, beq_iff_eq] using hρ'
     have halign : ∀ A ∈ Ω.abs, ∀ e ∈ A.entries, e.symId? = some σ → e.isActiveLoan = true →
-        (∃ id' rs' ts' cs' trs', e.ty? = some (.adt id' rs' ts' cs' trs') ∧ e.kind = .projLoans) ∧
+        (∃ id' rs' ts' cs' trs', e.ty? = some (.adt id' rs' ts' cs' trs') ∧ e.kind = .projLoans ∧
+          (SymTy.adt id' rs' ts' cs' trs').eqUpToRegions (.adt id rs ts cs trs) = true) ∧
         (∀ ρ ∈ e.regions, (SymTy.tuple fieldTys).containsRegion ρ = true) := by
       intro A hA e he hs ha
       have he' := List.all_eq_true.mp (List.all_eq_true.mp hcond.2 A hA) e he
-      simp only [hs, ha, beq_self_eq_true, Bool.and_self, Bool.not_true, Bool.false_or] at he'
+      have heqB := List.all_eq_true.mp (List.all_eq_true.mp hokEq A hA) e he
+      simp only [hs, ha, beq_self_eq_true, Bool.and_self, Bool.not_true, Bool.false_or] at he' heqB
       cases e with
       | projLoans σ' ty R =>
         cases ty with
         | adt id' rs' ts' cs' trs' =>
-          exact ⟨⟨id', rs', ts', cs', trs', rfl, rfl⟩, fun ρ hρ => List.all_eq_true.mp he' ρ hρ⟩
+          exact ⟨⟨id', rs', ts', cs', trs', rfl, rfl, heqB⟩, fun ρ hρ => List.all_eq_true.mp he' ρ hρ⟩
         | _ => cases he'
       | _ => cases he'
     simp only [Option.map_eq_some_iff] at h; rcases h with ⟨Ω₁, hupd, rfl⟩
     cases var? with
     | none =>
-      exact ⟨_, .expandSymBStruct hlook (dagPrep_uniqAbsTarget_of_bool hok)
-        (SymLoanTarget.isNonTopAbsHole_iff.mp htg.2) hadt
+      exact ⟨_, .expandSymBStruct hlook (dagPrep_uniqAbsTarget_of_bool hokU)
+        ⟨SymLoanTarget.isNonTopAbsHole_iff.mp htg.2.1, dagPrep_notAbsBorrowMutTopHole_eq_true hokNh⟩ hadt
         (SymState.freshSymsList_length _ _) (SymState.freshSymsList_nodup _ _)
         (SymState.freshSymsList_isFresh _ _) hsub halign hupd⟩
     | some _ =>
-      exact ⟨_, .expandSymBStruct hlook (dagPrep_uniqAbsTarget_of_bool hok)
-        (SymLoanTarget.isNonTopAbsHole_iff.mp htg.2) hadt
+      exact ⟨_, .expandSymBStruct hlook (dagPrep_uniqAbsTarget_of_bool hokU)
+        ⟨SymLoanTarget.isNonTopAbsHole_iff.mp htg.2.1, dagPrep_notAbsBorrowMutTopHole_eq_true hokNh⟩ hadt
         (SymState.freshSymsList_length _ _) (SymState.freshSymsList_nodup _ _)
         (SymState.freshSymsList_isFresh _ _) hsub halign hupd⟩
   | expandSymBox t =>
@@ -2097,8 +2236,10 @@ theorem checkReorgStepWithEnv?_sound {Eff : Effect.{0}} {krate : Crate}
     split at h <;> try contradiction
     rename_i σ innerTy hlook; split at h <;> try contradiction
     rename_i hnoBor; simp only [Bool.not_eq_true'] at hnoBor
-    exact ⟨_, .expandSymBox hlook (dagPrep_uniqAbsTarget_of_bool hok)
-      (SymLoanTarget.isNonTopAbsHole_iff.mp htg.2) hnoBor Ω.freshSym_isFresh h⟩
+    simp only [dagPrep_reorgStepWithEnvOk, hlook, Bool.and_eq_true, Bool.not_eq_true'] at hok
+    rcases hok with ⟨hokU, hnoSl⟩
+    exact ⟨_, .expandSymBox hlook (dagPrep_uniqAbsTarget_of_bool hokU)
+      (SymLoanTarget.isNonTopAbsHole_iff.mp htg.2) ⟨hnoBor, hnoSl⟩ Ω.freshSym_isFresh h⟩
   | expandSymBBox t =>
     simp only [applyReorgStep?, reorgExpandSymBBox?] at h
     split at h <;> try contradiction
@@ -2107,20 +2248,24 @@ theorem checkReorgStepWithEnv?_sound {Eff : Effect.{0}} {krate : Crate}
     rename_i σ innerTy hlook
     split at h <;> try contradiction
     rename_i halignB
+    simp only [dagPrep_reorgStepWithEnvOk, hlook, dagPrep_projLoansTyEqOk, Bool.and_eq_true] at hok
+    rcases hok with ⟨hokU, hokEq⟩
     have halign : ∀ A ∈ Ω.abs, ∀ e ∈ A.entries, e.symId? = some σ → e.isActiveLoan = true →
-        (∃ bt, e.ty? = some (.box bt) ∧ e.kind = .projLoans) ∧
+        (∃ bt, e.ty? = some (.box bt) ∧ e.kind = .projLoans ∧
+          (SymTy.box bt).eqUpToRegions (.box innerTy) = true) ∧
         (∀ ρ ∈ e.regions, innerTy.containsRegion ρ = true) := by
       intro A hA e he hs ha
       have he' := List.all_eq_true.mp (List.all_eq_true.mp halignB A hA) e he
-      simp only [hs, ha, beq_self_eq_true, Bool.and_self, Bool.not_true, Bool.false_or] at he'
+      have heqB := List.all_eq_true.mp (List.all_eq_true.mp hokEq A hA) e he
+      simp only [hs, ha, beq_self_eq_true, Bool.and_self, Bool.not_true, Bool.false_or] at he' heqB
       cases e with
       | projLoans σ' ty R =>
         cases ty with
-        | box bt => exact ⟨⟨bt, rfl, rfl⟩, fun ρ hρ => List.all_eq_true.mp he' ρ hρ⟩
+        | box bt => exact ⟨⟨bt, rfl, rfl, heqB⟩, fun ρ hρ => List.all_eq_true.mp he' ρ hρ⟩
         | _ => cases he'
       | _ => cases he'
     simp only [Option.map_eq_some_iff] at h; rcases h with ⟨Ω₁, hupd, rfl⟩
-    exact ⟨_, .expandSymBBox hlook (dagPrep_uniqAbsTarget_of_bool hok)
+    exact ⟨_, .expandSymBBox hlook (dagPrep_uniqAbsTarget_of_bool hokU)
       (SymLoanTarget.isNonTopAbsHole_iff.mp htg.2) Ω.freshSym_isFresh halign hupd⟩
   | expandSymRefMut h_hole =>
     simp only [applyReorgStep?, reorgExpandSymRefMut?] at h
@@ -2128,11 +2273,12 @@ theorem checkReorgStepWithEnv?_sound {Eff : Effect.{0}} {krate : Crate}
     rename_i hns; split at h <;> try contradiction
     rename_i σ ρ innerTy hlook; split at h <;> try contradiction
     rename_i hcond; simp only [Bool.and_eq_true, Bool.not_eq_true', bne_iff_ne] at hcond
+    simp only [dagPrep_reorgStepWithEnvOk, hlook] at hok
     have hinnerRegs : ∀ r ∈ innerTy.allRegions, r = .erased ∨ r = ρ := fun r hr => by
       simpa [Bool.or_eq_true, beq_iff_eq] using List.all_eq_true.mp hcond.2 r hr
     simp only [Option.map_eq_some_iff] at h; rcases h with ⟨Ω₁, hupd, rfl⟩
     exact ⟨_, .expandSymRefMut hlook (Bool.eq_false_iff.mpr hns) hcond.1.1 hcond.1.2 hinnerRegs
-      Ω.freshLoan_isFresh Ω.freshSym_isFresh Ω.freshAbsId_isFresh hupd⟩
+      Ω.freshLoan_isFresh Ω.freshSym_isFresh Ω.freshAbsId_isFresh hupd hok⟩
   | expandSymRefShr t =>
     simp only [applyReorgStep?, reorgExpandSymRefShr?] at h
     split at h <;> try contradiction
@@ -2177,7 +2323,7 @@ theorem checkReorgStepWithEnv?_sound {Eff : Effect.{0}} {krate : Crate}
         rename_i ℓ_l ty_l ℓ_b v_in_b
         rw [hl, hb] at hok
         simp only [Bool.and_eq_true] at hok
-        rcases hok with ⟨⟨⟨hcan, hpr_b⟩, hcov_b⟩, hvo_ok⟩
+        rcases hok with ⟨⟨⟨⟨⟨hnbp, hnoInto⟩, hcan⟩, hpr_b⟩, hcov_b⟩, hvo_ok⟩
         have hval := evalSymValFn?_spec hsglob hcan
         have hpipe_regs : ∃ A_p, Ω.findAbs? pipeId = some A_p ∧ ∀ r ∈ R_reg, r ∈ A_p.regions := by
           cases hfp : Ω.findAbs? pipeId with
@@ -2213,7 +2359,7 @@ theorem checkReorgStepWithEnv?_sound {Eff : Effect.{0}} {krate : Crate}
           rename_i hc₂; simp only [Bool.and_eq_true, decide_eq_true_eq, List.contains_eq_mem] at hc₂
           injection h with hEq; subst hEq
           exact ⟨_, .splitPendingMutBorrow (fun env => evalSymValFn? krate opaqueAdts ctx Ω env.vals 32 v_in_b ty_l)
-            hne' hl huO hb ⟨hnb, hns⟩ ⟨hbt, hfm⟩ hv hok' ⟨hnd, hner'⟩ hu₁
+            hne' hl huO hb ⟨hnb, hns⟩ ⟨hbt, hfm⟩ ⟨hv, hnbp, hnoInto⟩ hok' ⟨hnd, hner'⟩ hu₁
             (SymState.not_containsBorrowMut_of_hasBorrowMut_false hnbm') hu₂ hAp hc₂.1 hc₂.2
             (fun r hr => beq_iff_eq.mpr (huniqPipeReg r hr)) hpipe_regs hcover_regs
             (fun outerEs hve => List.isEmpty_iff.mp (by simpa [hve] using hvo_ok))
@@ -2235,7 +2381,7 @@ theorem checkReorgStepWithEnv?_sound {Eff : Effect.{0}} {krate : Crate}
         rename_i v_b; cases v_b <;> try (simp only at h; contradiction)
         rename_i ℓ_l ty_l ℓ_b v_in_b
         simp only [hl, hb, Bool.and_eq_true] at hok
-        rcases hok with ⟨hdisjOk, ⟨⟨⟨⟨hcan, hcov_b⟩, hpr_b⟩, hvo_ok⟩, hpipesOk⟩⟩
+        rcases hok with ⟨hdisjOk, ⟨⟨⟨⟨⟨⟨hnbp, hnoInto⟩, hcan⟩, hcov_b⟩, hpr_b⟩, hvo_ok⟩, hpipesOk⟩⟩
         have hval := evalSymValFn?_spec hsglob hcan
         have hpipe_regs : ∀ t ∈ targets, ∃ A_p, Ω.findAbs? t.pipeId = some A_p ∧ ∀ r ∈ t.R_reg, r ∈ A_p.regions := by
           intro t ht
@@ -2285,7 +2431,7 @@ theorem checkReorgStepWithEnv?_sound {Eff : Effect.{0}} {krate : Crate}
           exact ⟨_, .splitPendingMutBorrowMulti
             (fun env => evalSymValFn? krate opaqueAdts ctx Ω env.vals 32 v_in_b ty_l)
             (fun hn => by simp [hn] at hne) hnd (dagPrep_targetsDisjoint_of_bool hdisjOk) htreg' hps.1 hl huO hb ⟨hnb, hns⟩ ⟨hbt, hnm⟩
-            hv hok' hnoov hu₁ (SymState.not_containsBorrowMut_of_hasBorrowMut_false hnbm') hu₂ hps.2
+            ⟨hv, hnbp, hnoInto⟩ hok' hnoov hu₁ (SymState.not_containsBorrowMut_of_hasBorrowMut_false hnbm') hu₂ hps.2
             (fun t ht r hr => beq_iff_eq.mpr (huniqPipeReg t ht r hr)) hpipe_regs hcover_regs
             (fun outerEs hve => List.isEmpty_iff.mp (by simpa [hve] using hvo_ok))
             (fun env a => hval env.vals a)⟩
@@ -2423,7 +2569,8 @@ def dagPrep_toAbsBackSyncRem? (krate : Crate) (opaqueAdts : List TypeDeclId)
       match esL with
       | (.borrowMut _ (.ignored ty) :: subEntries) :: rest =>
         if inner.hasNoLoansOrBorrows then
-          if dagPrep_canEvalFn krate opaqueAdts Ω aliasFuel 32 inner ty then some rest else none
+          if (boxDerefPtrPlacesInVal inner).isEmpty &&
+             dagPrep_canEvalFn krate opaqueAdts Ω aliasFuel 32 inner ty then some rest else none
         else match inner with
         | .loanMut _ ty' => if ty' == ty then some rest else none
         | .borrowMut ℓ_in _ =>
@@ -2555,12 +2702,18 @@ private theorem dagPrep_toAbsBackSyncRem?_plain {krate : Crate} {opaqueAdts : Li
 
 /-- Extra guards ensuring a `StateRelStep` lifts to `StateRelStepWithEnv`. -/
 def dagPrep_stateRelStepWithEnvOk (krate : Crate) (opaqueAdts : List TypeDeclId) (aliasFuel : Nat)
-    (Ω : SymState) : StateRelStep → Bool
-  | .freshMutLoanAbs h _ _ _ ty? =>
+    (fd : FunDecl) (Ω : SymState) : StateRelStep → Bool
+  | .freshMutLoanAbs h ℓ_new _ _ ty? =>
     match h.read? Ω with
     | some v =>
       match ty?.orElse (fun _ => v.ty?) with
-      | some ty => dagPrep_canEvalFn krate opaqueAdts Ω aliasFuel 32 v ty
+      | some ty =>
+        (boxDerefPtrPlacesInVal v).isEmpty &&
+        dagPrep_canEvalFn krate opaqueAdts Ω aliasFuel 32 v ty &&
+        fdHoleMatchesStaticTy krate aliasFuel fd h ty &&
+        match h.write? Ω (.loanMut ℓ_new ty) with
+        | some Ω₁ => Ω₁.checkBoxDerefPtrsAlive 16
+        | none => false
       | none => false
     | none => false
   | .weakenToBot h ty =>
@@ -2586,27 +2739,49 @@ def dagPrep_stateRelStepWithEnvOk (krate : Crate) (opaqueAdts : List TypeDeclId)
         | .anonHole _ C => match C with | .hole => true | _ => false
       | none => false
     | none => false
-  | .freshSharedLoan h _ =>
+  | .freshSharedBorrow h ℓ _ ty =>
+    !h.insideLoanShr &&
     match h.read? Ω with
-    | some v => (mutBorrowsInVal v).all Ω.hasLoanMut
-    | none => false
-  | .valToSym h _ ty =>
-    match h.read? Ω with
-    | some v => dagPrep_canEvalFn krate opaqueAdts Ω aliasFuel 32 v ty
-    | none => false
-  | .valToSymB h σ ty aid _ =>
+    | some (.loanShr ℓ' snap) =>
+      ℓ' == ℓ && dagPrep_canEvalFn krate opaqueAdts Ω aliasFuel 32 snap ty
+    | _ => false
+  | .freshSharedLoan h ℓ_new =>
+    h.isLocal && h.ctx.hasNoSlice &&
     match h.read? Ω with
     | some v =>
+      (mutBorrowsInVal v).all Ω.hasLoanMut &&
+      match h.write? Ω (.loanShr ℓ_new v) with
+      | some Ω' => Ω'.checkBoxDerefPtrsAlive 16
+      | none => false
+    | none => false
+  | .valToSym h σ ty =>
+    match h.read? Ω with
+    | some v =>
+      (boxDerefPtrPlacesInVal v).isEmpty &&
       dagPrep_canEvalFn krate opaqueAdts Ω aliasFuel 32 v ty &&
+      fdHoleMatchesStaticTy krate aliasFuel fd h ty &&
+      (!h.insideLoanShr || (match v with | .sym _ ty' => ty' == ty && !ty.isSlice | _ => false)) &&
+      match h.write? Ω (.sym σ ty) with
+      | some Ω' => Ω'.checkBoxDerefPtrsAlive 16
+      | none => false
+    | none => false
+  | .valToSymB h σ ty aid _ =>
+    ty.allRegions.all (· != .erased) &&
+    match h.read? Ω with
+    | some v =>
+      (boxDerefPtrPlacesInVal v).isEmpty &&
+      dagPrep_canEvalFn krate opaqueAdts Ω aliasFuel 32 v ty &&
+      fdHoleMatchesStaticTy krate aliasFuel fd h ty &&
       (mutBorrowsInVal v).all Ω.hasLoanMut &&
       match toAbs? krate opaqueAdts (aid + 1) [] v (some ty), h.write? Ω (.symB σ ty) with
-      | some (As, _), some Ω_mid => absListLoanCompat Ω_mid As
+      | some (As, _), some Ω_mid => Ω_mid.checkBoxDerefPtrsAlive 16 && absListLoanCompat Ω_mid As
       | _, _ => false
     | none => false
   | .substSymB _ σ_old => (dagPrep_findSymBTy? Ω σ_old).isSome
   | .anonToAbs u aidBase regions =>
     match Ω.getAnon? u with
     | some v =>
+      (boxDerefPtrPlacesInVal v).isEmpty &&
       match toAbs? krate opaqueAdts aidBase regions v none with
       | some (As, _) =>
         (dagPrep_toAbsBackSyncRem? krate opaqueAdts Ω aliasFuel 32 v (As.map RegionAbs.entries)).isSome &&
@@ -2616,9 +2791,12 @@ def dagPrep_stateRelStepWithEnvOk (krate : Crate) (opaqueAdts : List TypeDeclId)
   | .borToAbs h aidBase regions ty =>
     match h.read? Ω with
     | some v =>
+      (boxDerefPtrPlacesInVal v).isEmpty &&
+      fdHoleMatchesStaticTy krate aliasFuel fd h ty &&
       (mutBorrowsInVal v).all Ω.hasLoanMut &&
       match toAbs? krate opaqueAdts aidBase regions v (some ty), h.write? Ω (.bot ty) with
       | some (As, _), some Ω₁ =>
+        Ω₁.checkBoxDerefPtrsAlive 16 &&
         (dagPrep_toAbsBackSyncRem? krate opaqueAdts Ω aliasFuel 32 v (As.map RegionAbs.entries)).isSome &&
         absListLoanCompat (Ω₁.pushAbsList As) As
       | _, _ => false
@@ -2657,23 +2835,41 @@ def dagPrep_stateRelStepWithEnvOk (krate : Crate) (opaqueAdts : List TypeDeclId)
           noDualNestedMutBorPostCancel Ω A₁ A₂
       | none => false
     | _, _, _ => false
+  | .splitProjTuple aid idx =>
+    match applyStateRelStep? krate opaqueAdts Ω (.splitProjTuple aid idx) with
+    | some Ω' => checkProjSlotTyCoherent Ω'
+    | none => false
+  | .splitProjAdt aid idx =>
+    match applyStateRelStep? krate opaqueAdts Ω (.splitProjAdt aid idx) with
+    | some Ω' => checkProjSlotTyCoherent Ω'
+    | none => false
   | _ => true
 
 /-- Check and execute a single `StateRelStep` with `StateRelStepWithEnv` compatibility. -/
 def checkStateRelStepWithEnv? (krate : Crate) (opaqueAdts : List TypeDeclId) (aliasFuel : Nat)
-    (Ω : SymState) (step : StateRelStep) : Option SymState :=
-  if dagPrep_stateRelStepWithEnvOk krate opaqueAdts aliasFuel Ω step then
+    (fd : FunDecl) (Ω : SymState) (step : StateRelStep) : Option SymState :=
+  if dagPrep_stateRelStepWithEnvOk krate opaqueAdts aliasFuel fd Ω step then
     applyStateRelStep? krate opaqueAdts Ω step
   else none
 
 /-- Check and execute a `List StateRelStep` trace with `StateRelWithEnv` compatibility
     (enforcing `checkBoxDerefPtrsAlive` at the end). -/
 def checkStateRelTraceWithEnv? (krate : Crate) (opaqueAdts : List TypeDeclId) (aliasFuel : Nat)
-    (Ω : SymState) : List StateRelStep → Option SymState
+    (fd : FunDecl) (Ω : SymState) : List StateRelStep → Option SymState
   | [] => if Ω.checkBoxDerefPtrsAlive 16 then some Ω else none
   | step :: rest =>
-    (checkStateRelStepWithEnv? krate opaqueAdts aliasFuel Ω step).bind
-      (checkStateRelTraceWithEnv? krate opaqueAdts aliasFuel · rest)
+    (checkStateRelStepWithEnv? krate opaqueAdts aliasFuel fd Ω step).bind
+      (checkStateRelTraceWithEnv? krate opaqueAdts aliasFuel fd · rest)
+
+theorem dagPrep_valToSym_inShr_sound {h : SymHole} {v : SymVal} {ty : SymTy}
+    (hok : (!h.insideLoanShr || (match v with | .sym _ ty' => ty' == ty && !ty.isSlice | _ => false)) = true) :
+    h.insideLoanShr = false ∨ ∃ σ_cur, v = .sym σ_cur ty ∧ ty.isSlice = false := by
+  cases hin : h.insideLoanShr with
+  | false => exact .inl rfl
+  | true =>
+    rw [hin] at hok; cases v <;> simp only [Bool.not_true, Bool.false_or, Bool.and_eq_true,
+      beq_iff_eq, Bool.not_eq_true'] at hok <;> try contradiction
+    exact .inr ⟨_, congrArg (SymVal.sym _) hok.1, hok.2⟩
 
 theorem dagPrep_stateRelStepRel_staticLoans_eq {krate : Crate} {opaqueAdts : List TypeDeclId}
     {Ω Ω' : SymState} {step : StateRelStep} (h : StateRelStepRel krate opaqueAdts Ω step Ω') :
@@ -2770,13 +2966,14 @@ theorem dagPrep_toAbsBackSyncRem?_sound {Eff : Effect.{0}} {krate : Crate}
       split at hok
       · rename_i hpl
         split at hok <;> try contradiction
+        rename_i hbc; simp only [Bool.and_eq_true] at hbc
         simp only [Option.some.injEq] at hok; subst hok
         have hnil := dagPrep_toAbs_nil_of_hasNoLB v_in As_in hpl hinner
         subst hnil
-        have hval := evalSymValFn?_spec hsglob ‹_›
+        have hval := evalSymValFn?_spec hsglob hbc.2
         exact ⟨rfl, _, .mutBorrowPlain aid regions ℓ v_in ty
           (fun env => evalSymValFn? krate opaqueAdts ctx Ω env.vals 32 v_in ty)
-          hpl (fun env a => hval env.vals a)⟩
+          hpl hbc.1 (fun env a => hval env.vals a)⟩
       · cases v_in with
         | loanMut ℓ_in ty' =>
           dsimp only at hok
@@ -2840,7 +3037,7 @@ theorem checkStateRelStepWithEnv?_sound {Eff : Effect.{0}} {krate : Crate}
     {opaqueAdts : List TypeDeclId} {fd : FunDecl} {ctx : PolyTyCtx Eff krate fd}
     {sglob : StaticGlobalSig Eff krate fd ctx} {Ω Ω' : SymState} {step : StateRelStep}
     (hsglob : StaticGlobalSigValid Ω sglob)
-    (h : checkStateRelStepWithEnv? krate opaqueAdts ctx.aliasFuel Ω step = some Ω') :
+    (h : checkStateRelStepWithEnv? krate opaqueAdts ctx.aliasFuel fd Ω step = some Ω') :
     StaticLoansMono Ω Ω' ∧ ∃ xf, StateRelStepWithEnv krate opaqueAdts ctx sglob Ω step Ω' xf := by
   dsimp only [checkStateRelStepWithEnv?] at h
   split at h <;> try contradiction
@@ -2849,10 +3046,12 @@ theorem checkStateRelStepWithEnv?_sound {Eff : Effect.{0}} {krate : Crate}
   refine ⟨staticLoans_eq_imp_mono (dagPrep_stateRelStepRel_staticLoans_eq hrel), ?_⟩
   cases hrel with
   | valToSym h1 h2 h3 h4 h5 h6 h7 =>
-    simp only [dagPrep_stateRelStepWithEnvOk, h1] at hok
-    have hval := evalSymValFn?_spec hsglob hok
+    simp only [dagPrep_stateRelStepWithEnvOk, h1, h7, Bool.and_eq_true] at hok
+    rcases hok with ⟨⟨⟨⟨hbox, hcan⟩, hfd⟩, hinShr⟩, halive⟩
+    have hval := evalSymValFn?_spec hsglob hcan
     exact ⟨_, .valToSym (fun env => evalSymValFn? krate opaqueAdts ctx Ω env.vals 32 _ _)
-      h1 h2 h3 h4 h5 h6 h7 (fun env a => hval env.vals a)⟩
+      h1 h2 hbox ⟨h3, SymState.checkBoxDerefPtrsAlive_sound halive, dagPrep_valToSym_inShr_sound hinShr⟩
+      h4 ⟨h5, hfd⟩ h6 h7 (fun env a => hval env.vals a)⟩
   | valToSymB h1 h2 h3 h4 h5 h6 h7 h8 h9 h10 h11 h12 h13 h14 h15 h16 =>
     rename_i Ω_mid h_hole v σ ty aid regions As
     simp only [applyStateRelStep?, h1] at h
@@ -2865,16 +3064,17 @@ theorem checkStateRelStepWithEnv?_sound {Eff : Effect.{0}} {krate : Crate}
     have hflat : As'.flatMap RegionAbs.entries = As.flatMap RegionAbs.entries :=
       List.append_cancel_right hlast
     simp only [dagPrep_stateRelStepWithEnvOk, h1, hto?, h16, Bool.and_eq_true] at hok
-    have hval := evalSymValFn?_spec hsglob hok.1.1
+    rcases hok with ⟨htyNoEr, ⟨⟨⟨⟨hbox, hcan⟩, hfd⟩, hbacked⟩, halive, hcomp'⟩⟩
+    have hval := evalSymValFn?_spec hsglob hcan
     have hcomp : absListLoanCompat Ω_mid As = true := by
-      have hcomp' := hok.2
       simp only [absListLoanCompat, List.all_eq_true] at hcomp' ⊢
       intro A hA e he
       have he' : e ∈ As'.flatMap RegionAbs.entries := hflat ▸ List.mem_flatMap.mpr ⟨A, hA, he⟩
       obtain ⟨A', hA', heA'⟩ := List.mem_flatMap.mp he'
       exact hcomp' A' hA' e heA'
     exact ⟨_, .valToSymB (fun env => evalSymValFn? krate opaqueAdts ctx Ω env.vals 32 _ _)
-      h1 h2 h3 h4 h5 h6 h7 h8 h9 h10 h11 h12 hok.1.2 h13 h14 h15 h16 (fun env a => hval env.vals a) hcomp⟩
+      h1 h2 ⟨h3, SymState.checkBoxDerefPtrsAlive_sound halive⟩ h4 hbox h5 h6 h7 h8 h9 h10 h11 htyNoEr
+      ⟨h12, hfd⟩ hbacked h13 h14 h15 h16 (fun env a => hval env.vals a) hcomp⟩
   | substSymB h1 h2 h3 =>
     exact ⟨_, .substSymB h1 h2 h3⟩
   | anonToAbs h1 h2 h3 h4 =>
@@ -2891,11 +3091,12 @@ theorem checkStateRelStepWithEnv?_sound {Eff : Effect.{0}} {krate : Crate}
         (by simpa [SymState.pushAbsList] using congrArg SymState.abs h)
       subst hAs
       simp only [dagPrep_stateRelStepWithEnvOk, h1, hto?, Bool.and_eq_true] at hok
-      obtain ⟨rest, hok'⟩ := Option.isSome_iff_exists.mp hok.1
+      rcases hok with ⟨hbox, hsyncSome, hcompat⟩
+      obtain ⟨rest, hok'⟩ := Option.isSome_iff_exists.mp hsyncSome
       have hok'' : dagPrep_toAbsBackSyncRem? krate opaqueAdts Ω ctx.aliasFuel 32 v
           (As'.map RegionAbs.entries ++ []) = some rest := by simpa using hok'
       obtain ⟨_, xf, hxf⟩ := dagPrep_toAbsBackSyncRem?_sound hsglob 32 v As' [] rest h3 hok''
-      exact ⟨xf, .anonToAbs h1 h2 h3 h4 hxf hok.2⟩
+      exact ⟨xf, .anonToAbs h1 hbox h2 h3 h4 hxf hcompat⟩
   | borToAbs h1 h2 h3 h4 h5 h6 h7 h8 h9 h10 =>
     rename_i Ω₁ h_bor v aidBase regions ty As
     simp only [applyStateRelStep?, h1, h2, h3, h4, h5, h6, h7] at h
@@ -2909,16 +3110,20 @@ theorem checkStateRelStepWithEnv?_sound {Eff : Effect.{0}} {krate : Crate}
         (by simpa [SymState.pushAbsList] using congrArg SymState.abs (Option.some.inj h))
       subst hAs
       simp only [dagPrep_stateRelStepWithEnvOk, h1, hto?, h10, Bool.and_eq_true] at hok
-      obtain ⟨rest, hok'⟩ := Option.isSome_iff_exists.mp hok.2.1
+      rcases hok with ⟨⟨⟨hbox, hfd⟩, hbacked⟩, ⟨halive, hsyncSome⟩, hcompat⟩
+      obtain ⟨rest, hok'⟩ := Option.isSome_iff_exists.mp hsyncSome
       have hok'' : dagPrep_toAbsBackSyncRem? krate opaqueAdts Ω ctx.aliasFuel 32 v
           (As'.map RegionAbs.entries ++ []) = some rest := by simpa using hok'
       obtain ⟨_, xf, hxf⟩ := dagPrep_toAbsBackSyncRem?_sound hsglob 32 v As' [] rest h8 hok''
-      exact ⟨xf, .borToAbs h1 h2 h3 h4 h5 h6 h7 hok.1 h8 h9 h10 hxf hok.2.2⟩
+      exact ⟨xf, .borToAbs h1 hbox h2 h3 h4 ⟨h5, SymState.checkBoxDerefPtrsAlive_sound halive⟩ h6 ⟨h7, hfd⟩
+        hbacked h8 h9 h10 hxf hcompat⟩
   | freshMutLoanAbs h1 h2 h3 h4 h5 h6 h7 h8 h9 h10 h11 =>
-    simp only [dagPrep_stateRelStepWithEnvOk, h1, h5] at hok
-    have hval := evalSymValFn?_spec hsglob hok
+    simp only [dagPrep_stateRelStepWithEnvOk, h1, h5, h11, Bool.and_eq_true] at hok
+    rcases hok with ⟨⟨⟨hbox, hcan⟩, hfd⟩, halive⟩
+    have hval := evalSymValFn?_spec hsglob hcan
     exact ⟨_, .freshMutLoanAbs (fun env => evalSymValFn? krate opaqueAdts ctx Ω env.vals 32 _ _)
-      h1 h2 h3 h4 h5 h6 h7 h8 h9 h10 h11 (fun env a => hval env.vals a)⟩
+      h1 h2 ⟨h3, SymState.checkBoxDerefPtrsAlive_sound halive⟩ h4 hbox h5 h6 ⟨h7, hfd⟩
+      h8 h9 h10 h11 (fun env a => hval env.vals a)⟩
   | reborrowMutBorAbs h1 h2 h3 h4 h5 h6 h7 h8 h9 h10 =>
     simp only [dagPrep_stateRelStepWithEnvOk, h1, h4, Bool.and_eq_true] at hok
     exact ⟨_, .reborrowMutBorAbs h1 h2 h3 h4 h5 h6 h7 hok.1 h8 h9 h10 hok.2⟩
@@ -3015,13 +3220,23 @@ theorem checkStateRelStepWithEnv?_sound {Eff : Effect.{0}} {krate : Crate}
   | eraseAllAnons h1 =>
     exact ⟨_, .pureStep (.eraseAllAnons h1) trivial trivial⟩
   | freshSharedLoan h1 h2 h3 h4 h5 h6 h7 h8 h9 h10 h11 =>
-    simp only [dagPrep_stateRelStepWithEnvOk, h1] at hok
-    exact ⟨_, .freshSharedLoan h1 h2 h3 h4 h5 h6 h7 h8 h9 hok h10 h11⟩
+    simp only [dagPrep_stateRelStepWithEnvOk, h1, h11, Bool.and_eq_true] at hok
+    rcases hok with ⟨⟨hloc, hnoSl⟩, hbacked, halive⟩
+    exact ⟨_, .freshSharedLoan h1 hloc hnoSl ⟨h3, SymState.checkBoxDerefPtrsAlive_sound halive⟩
+      h4 h5 h6 h7 h8 h9 hbacked h10 h11⟩
   | freshSharedBorrow h1 h2 h3 =>
-    exact ⟨_, .pureStep (.freshSharedBorrow h1 h2 h3) trivial trivial⟩
+    simp only [dagPrep_stateRelStepWithEnvOk, h1, beq_self_eq_true, Bool.true_and,
+      Bool.and_eq_true, Bool.not_eq_true'] at hok
+    have hval := evalSymValFn?_spec hsglob hok.2
+    exact ⟨_, .freshSharedBorrow
+      (fun env => evalSymValFn? krate opaqueAdts ctx Ω env.vals 32 _ _)
+      (.freshSharedBorrow h1 h2 h3) h1 hok.1 (fun env a => hval env.vals a)⟩
   | splitProjTuple h1 h2 h3 h4 h5 =>
-    exact ⟨_, .pureStep (.splitProjTuple h1 h2 h3 h4 h5) trivial trivial⟩
-  | splitProjAdt h1 h2 h3 h4 h5 => exact .splitProjAdt h1 h2 h3 h4 h5 |> (⟨_, ·⟩)
+    simp only [dagPrep_stateRelStepWithEnvOk, h] at hok
+    exact ⟨_, .pureStep (.splitProjTuple h1 h2 h3 h4 h5) trivial hok⟩
+  | splitProjAdt h1 h2 h3 h4 h5 =>
+    simp only [dagPrep_stateRelStepWithEnvOk, h] at hok
+    exact ⟨_, .splitProjAdt h1 h2 h3 h4 h5 hok⟩
   | splitProjRegions h1 h2 h3 h4 h5 =>
     exact ⟨_, .pureStep (.splitProjRegions h1 h2 h3 h4 h5) trivial trivial⟩
   | absEndSharedLoanDrop h1 h2 h3 h4 h5 h6 h7 h8 h9 =>
@@ -3038,7 +3253,7 @@ theorem checkStateRelTraceWithEnv?_sound {Eff : Effect.{0}} {krate : Crate}
     {opaqueAdts : List TypeDeclId} {fd : FunDecl} {ctx : PolyTyCtx Eff krate fd}
     {sglob : StaticGlobalSig Eff krate fd ctx} {Ω Ω' : SymState} {tr : List StateRelStep}
     (hsglob : StaticGlobalSigValid Ω sglob)
-    (h : checkStateRelTraceWithEnv? krate opaqueAdts ctx.aliasFuel Ω tr = some Ω') :
+    (h : checkStateRelTraceWithEnv? krate opaqueAdts ctx.aliasFuel fd Ω tr = some Ω') :
     StaticLoansMono Ω Ω' ∧ ∃ xf, StateRelWithEnv krate opaqueAdts ctx sglob Ω Ω' xf := by
   induction tr generalizing Ω with
   | nil =>
