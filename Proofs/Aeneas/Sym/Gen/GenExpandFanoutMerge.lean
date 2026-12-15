@@ -316,9 +316,14 @@ private def fanMergeChainAbsAux (krate : Crate) (opaqueAdts : List TypeDeclId)
     let (step, Ω₁) ← mergeLeafAbsGroupStep? krate opaqueAdts Ω curId lastId targetId
     return ([step], Ω₁)
   | curId, nextId :: a₃ :: rest, nextFresh, Ω => do
-    let midId := max Ω.freshAbsId (max nextFresh (targetId + 1))
+    let keepCur := (Ω.findAbs? curId).map RegionAbs.canEnd == some false
+    let keepNext := (Ω.findAbs? nextId).map RegionAbs.canEnd == some false
+    let midId :=
+      if keepCur then curId
+      else if keepNext then nextId
+      else max Ω.freshAbsId (max nextFresh (targetId + 1))
     let (step, Ω₁) ← mergeLeafAbsGroupStep? krate opaqueAdts Ω curId nextId midId
-    let (restSteps, Ω_end) ← fanMergeChainAbsAux krate opaqueAdts targetId midId (a₃ :: rest) (midId + 1) Ω₁
+    let (restSteps, Ω_end) ← fanMergeChainAbsAux krate opaqueAdts targetId midId (a₃ :: rest) (max nextFresh (midId + 1)) Ω₁
     return (step :: restSteps, Ω_end)
 
 private theorem fanMergeChainAbsAux_sound (krate : Crate) (opaqueAdts : List TypeDeclId)

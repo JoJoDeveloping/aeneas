@@ -60,7 +60,7 @@ def arcOpsTbl : MonoTables :=
       else if k.funId == 23 then some boxFromRawInnerName else if k.funId == 48 then some boxDropGlueInnerName
       else arcProgTbl.fnOfKey k }
 
-def traitRefHeadFilter (tr : MiniRust.LLBC.TraitRef) (d : PolyTraitRefDef) : Bool :=
+private def opsTraitRefHeadFilter (tr : MiniRust.LLBC.TraitRef) (d : PolyTraitRefDef) : Bool :=
   match tr.kind, d with
   | .TraitImpl iref, .TraitImpl pid ptid _ _ _ => iref.id == pid && tr.traitDeclId == ptid
   | .TraitImpl _, _ => false
@@ -70,12 +70,12 @@ def traitRefHeadFilter (tr : MiniRust.LLBC.TraitRef) (d : PolyTraitRefDef) : Boo
   | .BuiltinOrAuto .., _ => false
   | _, _ => true
 
-theorem traitRefHeadFilter_of_lowers {krate : MiniRust.LLBC.Crate} {bundle : PolyBundle}
+private theorem opsTraitRefHeadFilter_of_lowers {krate : MiniRust.LLBC.Crate} {bundle : PolyBundle}
     {tr : MiniRust.LLBC.TraitRef} {trId : TraitRefId} {d : PolyTraitRefDef}
     (hlow : checkTraitRefLowers krate 8 bundle tr trId = true) (hget : bundle.traitRefs[trId]? = some d) :
-    traitRefHeadFilter tr d = true := by
+    opsTraitRefHeadFilter tr d = true := by
   dsimp only [checkTraitRefLowers] at hlow; rw [checkTraitRefLowersAux.eq_def] at hlow; dsimp only at hlow; rw [hget] at hlow
-  cases htk : tr.kind <;> rw [htk] at hlow <;> cases d <;> simp_all [traitRefHeadFilter]
+  cases htk : tr.kind <;> rw [htk] at hlow <;> cases d <;> simp_all [opsTraitRefHeadFilter]
 
 private theorem polyTypesScanLoop_at_local (p : Nat → PolyTyDef → Bool) :
     ∀ (ds : List PolyTyDef) (base i : Nat) (d : PolyTyDef),
@@ -127,7 +127,7 @@ theorem traitRefsScanLoop_at (p : Nat → PolyTraitRefDef → Bool) :
 def checkTraitRefUnique (krate : MiniRust.LLBC.Crate) (bundle : PolyBundle)
     (tr : MiniRust.LLBC.TraitRef) (expectedId : TraitRefId) : Bool :=
   traitRefsScanLoop (fun idx d =>
-    if traitRefHeadFilter tr d then if checkTraitRefLowers krate 8 bundle tr idx then idx == expectedId else true else true)
+    if opsTraitRefHeadFilter tr d then if checkTraitRefLowers krate 8 bundle tr idx then idx == expectedId else true else true)
     0 bundle.traitRefs.toList
 
 theorem traitRef_eq_of_unique {krate : MiniRust.LLBC.Crate} {bundle : PolyBundle}
@@ -139,7 +139,7 @@ theorem traitRef_eq_of_unique {krate : MiniRust.LLBC.Crate} {bundle : PolyBundle
   | some d =>
     have hgetL : bundle.traitRefs.toList[trId]? = some d := by rw [Array.getElem?_toList]; exact hget
     have hp := traitRefsScanLoop_at _ bundle.traitRefs.toList 0 trId d hchk hgetL
-    rw [Nat.zero_add, traitRefHeadFilter_of_lowers hlow hget, hlow] at hp
+    rw [Nat.zero_add, opsTraitRefHeadFilter_of_lowers hlow hget, hlow] at hp
     simpa [beq_iff_eq] using hp
 
 def checkTyListUnique (krate : MiniRust.LLBC.Crate) (bundle : PolyBundle) :
@@ -248,7 +248,7 @@ private theorem fnPtrLowers_fun {krate : MiniRust.LLBC.Crate} {bundle : PolyBund
   | Fun fref => simp only [Bool.and_eq_true, beq_iff_eq] at hfp; exact ⟨fref, rfl, hfp.1.1.1.symm⟩
   | _ => cases hfp
 
-theorem mkMyArcU64InstCtx_monoEnv {hlc : HasLC} {GF : BundledGFunctors}
+private theorem ops_mkMyArcU64InstCtx_monoEnv {hlc : HasLC} {GF : BundledGFunctors}
     [InvGS_gen hlc GF] [BasicMemGS X86_64 GF] [LLBCBaseGS GF] (pc : ProgCtx X86_64) :
     (mkMyArcU64InstCtx (GF := GF) pc).monoEnv = myArcU64Env := rfl
 
@@ -259,7 +259,7 @@ macro "ops_fast" : tactic =>
     | ops_kernel_rfl
     | (try dsimp +zetaDelta only [AstFunCtx.krate, AstFunCtx.ptrSize, AstFunCtx.tbl, AstFunCtx.mfn, AstFunCtx.sb,
          AstFunCtx.pf, AstFunCtx.fd, AstFunCtx.κ, ProgCtx.bundle, ProgCtx.env, GlobalEnv.prog,
-         mkMyArcU64InstCtx_monoEnv, InstCtx.monoEnv, InstCtx.tyArgs, InstCtx.constArgs, InstCtx.traitArgs,
+         ops_mkMyArcU64InstCtx_monoEnv, InstCtx.monoEnv, InstCtx.tyArgs, InstCtx.constArgs, InstCtx.traitArgs,
          mkMyArcU64InstCtx, semTyInterp_u64_arc, SemTyInterp.resolvedTy, TraitClauseSpec.ofRef,
          TraitClauseSpec.noopDestruct, TraitClauseSpec.resolvedRef, List.map]
        first | done | arc_fast_rfl | ops_kernel_rfl | decide +kernel | arc_kernel_cbv))

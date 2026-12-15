@@ -97,6 +97,53 @@ mutual
   termination_by xs => sizeOf xs
 end
 
+/-- Strip outer `.pattern` wrappers from a `SymTy`. -/
+def SymTy.stripPatterns : SymTy → SymTy
+  | .pattern base _ => base.stripPatterns
+  | ty => ty
+
+mutual
+  /-- Whether a `SymTraitRef` mentions any `.ref .erased _ _` inside its type/trait arguments. -/
+  def SymTraitRef.hasErasedRefRegion : SymTraitRef → Bool
+    | .clause _ | .selfId => false
+    | .parentClause b _ | .itemClause b _ _ => b.hasErasedRefRegion
+    | .traitImpl id rs ts cs trs =>
+      (ts.attach.any fun ⟨t, ht⟩ =>
+        have : sizeOf t < sizeOf (SymTraitRef.traitImpl id rs ts cs trs) :=
+          SymTraitRef.mem_traitImpl_types_sizeOf_lt ht
+        t.hasErasedRefRegion) ||
+      (trs.attach.any fun ⟨r, hr⟩ =>
+        have : sizeOf r < sizeOf (SymTraitRef.traitImpl id rs ts cs trs) :=
+          SymTraitRef.mem_traitImpl_traitRefs_sizeOf_lt hr
+        r.hasErasedRefRegion)
+    | .builtinOrAuto tid assocTys =>
+      assocTys.attach.any fun ⟨⟨_, t⟩, ht⟩ =>
+        have : sizeOf t < 1 + tid + sizeOf assocTys := by
+          have h := SymTraitRef.mem_builtinOrAuto_assocTys_sizeOf_lt (tid := tid) ht
+          simp only [SymTraitRef.builtinOrAuto.sizeOf_spec] at h; exact h
+        t.hasErasedRefRegion
+  termination_by tr => sizeOf tr
+
+  /-- Whether a `SymTy` contains any `.ref .erased _ _` node. -/
+  def SymTy.hasErasedRefRegion : SymTy → Bool
+    | .scalar _ | .rawPtr _ _ | .fnDef _ _ | .fnPtr _ _ | .typeVar _ | .never => false
+    | .tuple elems =>
+      elems.attach.any fun ⟨e, he⟩ =>
+        have : sizeOf e < sizeOf (SymTy.tuple elems) := SymTy.mem_tuple_sizeOf_lt he
+        e.hasErasedRefRegion
+    | .array elem _ | .slice elem | .box elem | .pattern elem _ => elem.hasErasedRefRegion
+    | .ref ρ inner _ => ρ == .erased || inner.hasErasedRefRegion
+    | .adt id rs ts cs trs =>
+      (ts.attach.any fun ⟨e, he⟩ =>
+        have : sizeOf e < sizeOf (SymTy.adt id rs ts cs trs) := SymTy.mem_adt_types_sizeOf_lt he
+        e.hasErasedRefRegion) ||
+      (trs.attach.any fun ⟨r, hr⟩ =>
+        have : sizeOf r < sizeOf (SymTy.adt id rs ts cs trs) := SymTy.mem_adt_traitRefs_sizeOf_lt hr
+        r.hasErasedRefRegion)
+    | .traitType tr _ => tr.hasErasedRefRegion
+  termination_by t => sizeOf t
+end
+
 /-- Region-position membership bitmask of `t : SymTy` relative to `R`. -/
 def SymTy.projPosMask (R : List RegionVar) : SymTy → List Bool
   | .ref ρ inner _ => R.contains ρ :: inner.projPosMask R
@@ -264,7 +311,7 @@ def structAdtFields? (krate : Crate) (opaqueAdts : List TypeDeclId := [])
       rawTys.map (SymTy.substGenerics regions types traitRefs))
   | _ => none
 
-private def eqErasedRegionsB (t₁ t₂ : SymTy) : Bool :=
+def eqErasedRegionsB (t₁ t₂ : SymTy) : Bool :=
   t₁.substRegion (fun _ => .erased) == t₂.substRegion (fun _ => .erased)
 
 theorem eqErasedRegionsB_refl (t : SymTy) :
@@ -1038,6 +1085,7 @@ def childProjRegs (ty : SymTy) (A_c : RegionAbs) : List RegionVar :=
 /-- Whether every non-erased region of `ty` is covered by a unique surviving child
     abstraction `A_c ∈ abs` with `aid ∈ A_c.parents`. -/
 def childProjLoansCover (aid : AbsId) (ty : SymTy) (abs : List RegionAbs) : Bool :=
+  !ty.hasErasedRefRegion &&
   ty.allRegions.all fun ρ =>
     ρ == .erased ||
     abs.countP (fun A_c => A_c.parents.contains aid && A_c.regions.contains ρ) == 1
@@ -1184,17 +1232,22 @@ inductive ReorgOne (krate : Crate) (opaqueAdts : List TypeDeclId := []) :
       (hupd : h_bor.write? Ω v_bot = some Ω') :
       ReorgOne krate opaqueAdts Ω Ω'
   | activateResBor {Ω Ω₁ Ω₂ Ω₃ Ω' : SymState} {h_loan h_bor : SymHole}
-      {ℓ : LLBC.Loan} {ty : SymTy} {v : SymVal}
+      {ℓ : LLBC.Loan} {ty_bor ty_loan : SymTy} {v v_bor : SymVal}
       (hloan : h_loan.read? Ω = some (.loanShr ℓ v))
-      (hbor : h_bor.read? Ω = some (.borrowRes ℓ ty))
+      (hbor : h_bor.read? Ω = some (.borrowRes ℓ ty_bor))
+      (hcompat : (ty_loan = ty_bor ∧ v_bor = v) ∨
+        ∃ elemTy elemTy' elemTy₀ es,
+          ty_bor = .slice elemTy' ∧ ty_loan = .array elemTy es.length ∧
+          v = .array elemTy₀ es ∧ v_bor = .slice elemTy₀ es ∧
+          elemTy'.eqUpToRegions elemTy = true)
       (hnotInShrLoan : h_loan.insideLoanShr = false)
       (hnotInBor : h_bor.insideBorrowMut = false ∧ h_bor.insideLoanShr = false)
       (hvalid : v.canEndMutBor = true)
-      (hclear₁ : h_bor.write? Ω (.bot (.ref .erased ty .Mut)) = some Ω₁)
+      (hclear₁ : h_bor.write? Ω (.bot (.ref .erased ty_bor .Mut)) = some Ω₁)
       (hclear₂ : h_loan.write? Ω₁ v = some Ω₂)
       (hfresh : Ω₂.LoanFresh ℓ)
-      (hupd₁ : h_bor.write? Ω (.borrowMut ℓ v) = some Ω₃)
-      (hupd₂ : h_loan.write? Ω₃ (.loanMut ℓ ty) = some Ω') :
+      (hupd₁ : h_bor.write? Ω (.borrowMut ℓ v_bor) = some Ω₃)
+      (hupd₂ : h_loan.write? Ω₃ (.loanMut ℓ ty_loan) = some Ω') :
       ReorgOne krate opaqueAdts Ω Ω'
   | expandSymTuple {Ω Ω' : SymState} {t : SymLoanTarget} {σ : SymId}
       {elemTys : List SymTy} {σs : List SymId}
@@ -1303,7 +1356,8 @@ inductive ReorgOne (krate : Crate) (opaqueAdts : List TypeDeclId := []) :
       (hflat : innerTy.flatMut = true ∧ innerTy.hasMutBorrow = false)
       (hreg : ρ ≠ .erased)
       (halign : ∀ A ∈ Ω.abs, ∀ e ∈ A.entries, e.symId? = some σ → e.isActiveLoan = true →
-        ∀ ρ' ∈ e.regions, ρ' = ρ ∨ innerTy.containsRegion ρ' = true)
+        (∀ ρ' ∈ e.regions, ρ' = ρ ∨ innerTy.containsRegion ρ' = true) ∧
+        (∃ ρ₀ inner₀, e.ty? = some (.ref ρ₀ inner₀ .Shared)))
       (hfreshLoan : Ω.LoanFresh ℓ)
       (hfreshSym : Ω.SymFresh σ_in)
       (hfreshAbs : Ω.AbsIdFresh aid)
@@ -1337,7 +1391,9 @@ inductive ReorgOne (krate : Crate) (opaqueAdts : List TypeDeclId := []) :
         (splitPendingByTy R_reg v_inner ty_in).1 = some Ω₂)
       (hpipe : Ω₂.findAbs? pipeId = some A_pipe)
       (huniqPipe : Ω₂.UniqueAbsAt pipeId)
-      (hparent : outerId ∈ A_pipe.parents) :
+      (hparent : outerId ∈ A_pipe.parents)
+      (huniqPipeReg : ∀ r ∈ R_reg,
+        (Ω.abs.countP fun P => P.parents.contains outerId && P.regions.contains r) == 1) :
       ReorgOne krate opaqueAdts Ω (Ω₂.updateAbsEntries pipeId
         (A_pipe.entries ++ (splitPendingByTy R_reg v_inner ty_in).2))
   | splitPendingMutBorrowMulti {Ω Ω₁ Ω₂ : SymState} {outerId : AbsId}
@@ -1362,7 +1418,9 @@ inductive ReorgOne (krate : Crate) (opaqueAdts : List TypeDeclId := []) :
       (hupd₂ : (SymLoanTarget.absHole outerId idx .hole).replaceWithVal? Ω₁
         (splitPendingByTyDag (targets.flatMap SplitPendingTarget.R_reg) v_inner ty_in).1 = some Ω₂)
       (hpipes : ∀ t ∈ targets, ∃ A_pipe,
-        Ω₂.findAbs? t.pipeId = some A_pipe ∧ Ω₂.UniqueAbsAt t.pipeId ∧ outerId ∈ A_pipe.parents) :
+        Ω₂.findAbs? t.pipeId = some A_pipe ∧ Ω₂.UniqueAbsAt t.pipeId ∧ outerId ∈ A_pipe.parents)
+      (huniqPipeReg : ∀ t ∈ targets, ∀ r ∈ t.R_reg,
+        (Ω.abs.countP fun P => P.parents.contains outerId && P.regions.contains r) == 1) :
       ReorgOne krate opaqueAdts Ω (updateAbsListMultiSplit Ω₂ targets v_inner ty_in)
   | endAbsFlat {Ω Ω' : SymState} {aid : AbsId} {A : RegionAbs}
       (hA : Ω.findAbs? aid = some A)
@@ -1478,24 +1536,58 @@ def reorgEndShrBorHole? (Ω : SymState) (h_bor : SymHole) : Option SymState :=
       h_bor.write? Ω (.bot (.ref .erased ty .Shared))
     | _ => none
 
+private def activateResBorPair? (ty_bor : SymTy) (v : SymVal) : Option (SymTy × SymVal) :=
+  match ty_bor, v with
+  | .slice elemTy', .array elemTy₀ es =>
+    if elemTy'.eqUpToRegions elemTy₀ then some (.array elemTy₀ es.length, .slice elemTy₀ es)
+    else none
+  | _, _ => some (ty_bor, v)
+
+theorem activateResBorPair?_spec {ty_bor ty_loan : SymTy} {v v_bor : SymVal}
+    (hp : activateResBorPair? ty_bor v = some (ty_loan, v_bor)) :
+    (ty_loan = ty_bor ∧ v_bor = v) ∨
+    ∃ elemTy elemTy' elemTy₀ es,
+      ty_bor = .slice elemTy' ∧ ty_loan = .array elemTy es.length ∧
+      v = .array elemTy₀ es ∧ v_bor = .slice elemTy₀ es ∧
+      elemTy'.eqUpToRegions elemTy = true := by
+  cases ty_bor with
+  | slice elemTy' =>
+    cases v with
+    | array elemTy₀ es =>
+      dsimp only [activateResBorPair?] at hp
+      split at hp <;> try contradiction
+      rename_i heq
+      injection hp with hpEq; injection hpEq with htl hvb
+      subst htl hvb
+      exact Or.inr ⟨elemTy₀, elemTy', elemTy₀, es, rfl, rfl, rfl, rfl, heq⟩
+    | _ =>
+      simp only [activateResBorPair?, Option.some.injEq, Prod.mk.injEq] at hp
+      exact Or.inl ⟨hp.1.symm, hp.2.symm⟩
+  | _ =>
+    simp only [activateResBorPair?, Option.some.injEq, Prod.mk.injEq] at hp
+    exact Or.inl ⟨hp.1.symm, hp.2.symm⟩
+
 /-- Computable `activateResBor` validator and applier. -/
 def reorgActivateResBor? (Ω : SymState) (h_loan h_bor : SymHole) : Option SymState :=
   if h_loan.insideLoanShr || h_bor.insideBorrowMut || h_bor.insideLoanShr then none
   else
     match h_loan.read? Ω, h_bor.read? Ω with
-    | some (.loanShr ℓ v), some (.borrowRes ℓ' ty) =>
+    | some (.loanShr ℓ v), some (.borrowRes ℓ' ty_bor) =>
       if ℓ == ℓ' && v.canEndMutBor then
-        match h_bor.write? Ω (.bot (.ref .erased ty .Mut)) with
-        | some Ω₁ =>
-          match h_loan.write? Ω₁ v with
-          | some Ω₂ =>
-            if !Ω₂.hasLoan ℓ then
-              match h_bor.write? Ω (.borrowMut ℓ v) with
-              | some Ω₃ => h_loan.write? Ω₃ (.loanMut ℓ ty)
-              | none => none
-            else none
-          | none => none
+        match activateResBorPair? ty_bor v with
         | none => none
+        | some (ty_loan, v_bor) =>
+          match h_bor.write? Ω (.bot (.ref .erased ty_bor .Mut)) with
+          | some Ω₁ =>
+            match h_loan.write? Ω₁ v with
+            | some Ω₂ =>
+              if !Ω₂.hasLoan ℓ then
+                match h_bor.write? Ω (.borrowMut ℓ v_bor) with
+                | some Ω₃ => h_loan.write? Ω₃ (.loanMut ℓ ty_loan)
+                | none => none
+              else none
+            | none => none
+          | none => none
       else none
     | _, _ => none
 
@@ -1635,7 +1727,8 @@ def reorgExpandSymRefShr? (Ω : SymState) (t : SymLoanTarget) : Option SymState 
       if innerTy.flatMut && !innerTy.hasMutBorrow && ρ != .erased &&
          Ω.abs.all (fun A => A.entries.all (fun e =>
            !(e.symId? == some σ && e.isActiveLoan) ||
-           e.regions.all (fun ρ' => ρ' == ρ || innerTy.containsRegion ρ'))) then
+           (e.regions.all (fun ρ' => ρ' == ρ || innerTy.containsRegion ρ') &&
+            match e.ty? with | some (.ref _ _ .Shared) => true | _ => false))) then
         let ℓ := Ω.freshLoan
         let σ_in := Ω.freshSym
         let aid := Ω.freshAbsId
@@ -1664,7 +1757,8 @@ def reorgSplitPendingMutBorrow? (Ω : SymState) (h_loan : SymLoanTarget) (h_bor 
          !h_bor.insideBorrowMut && !h_bor.insideLoanShr &&
          ty_in.hasBorrows && ty_in.flatMut && v_inner.canSplitPendingMut &&
          splitPendingArgOK R_reg v_inner ty_in &&
-         decide R_reg.Nodup && !R_reg.contains .erased then
+         decide R_reg.Nodup && !R_reg.contains .erased &&
+         R_reg.all (fun r => Ω.abs.countP (fun P => P.parents.contains outerId && P.regions.contains r) == 1) then
         match h_bor.write? Ω (.bot (.ref .erased ty_in .Mut)) with
         | some Ω₁ =>
           if !Ω₁.hasBorrowMut ℓ then
@@ -1746,7 +1840,9 @@ def reorgSplitPendingMutBorrowMulti? (Ω : SymState) (h_loan : SymLoanTarget) (h
          !h_bor.insideBorrowMut && !h_bor.insideLoanShr &&
          ty_in.hasBorrows && ty_in.nestedMutShapeOk && v_inner.canSplitPendingMut &&
          splitPendingArgOKDag R_all v_inner ty_in &&
-         targets.all (fun t => splitPendingTargetNoOverlap t.R_reg v_inner ty_in) then
+         targets.all (fun t => splitPendingTargetNoOverlap t.R_reg v_inner ty_in) &&
+         targets.all (fun t => t.R_reg.all fun r =>
+           Ω.abs.countP (fun P => P.parents.contains outerId && P.regions.contains r) == 1) then
         match h_bor.write? Ω (.bot (.ref .erased ty_in .Mut)) with
         | some Ω₁ =>
           if !Ω₁.hasBorrowMut ℓ then
@@ -2044,11 +2140,14 @@ theorem applyReorgStep?_sound {krate : Crate} {opaqueAdts : List TypeDeclId}
         ⟨Bool.eq_false_iff.mpr fun ht => hnb (Or.inl (Or.inr ht)),
          Bool.eq_false_iff.mpr fun ht => hnb (Or.inr ht)⟩
       split at h <;> try contradiction
-      rename_i ℓ v ℓ' ty hloan hbor
+      rename_i ℓ v ℓ' ty_bor hloan hbor
       split at h <;> try contradiction
       rename_i hcond
       simp only [Bool.and_eq_true, beq_iff_eq] at hcond
       rcases hcond with ⟨rfl, hvalid⟩
+      split at h <;> try contradiction
+      rename_i ty_loan v_bor hpair
+      have hcompat := activateResBorPair?_spec hpair
       split at h <;> try contradiction
       rename_i Ω₁ hc₁
       split at h <;> try contradiction
@@ -2058,7 +2157,7 @@ theorem applyReorgStep?_sound {krate : Crate} {opaqueAdts : List TypeDeclId}
       simp only [Bool.not_eq_true'] at hfr
       split at h <;> try contradiction
       rename_i Ω₃ hu₁
-      exact .activateResBor hloan hbor hnSl hnBb hvalid hc₁ hc₂
+      exact .activateResBor hloan hbor hcompat hnSl hnBb hvalid hc₁ hc₂
         (SymState.loanFresh_of_hasLoan_false hfr) hu₁ h
   | expandSymTuple t =>
     simp only [applyReorgStep?, reorgExpandSymTuple?] at h
@@ -2231,11 +2330,22 @@ theorem applyReorgStep?_sound {krate : Crate} {opaqueAdts : List TypeDeclId}
     rename_i hcond
     simp only [Bool.and_eq_true, Bool.not_eq_true', bne_iff_ne] at hcond
     have halign : ∀ A ∈ Ω.abs, ∀ e ∈ A.entries, e.symId? = some σ → e.isActiveLoan = true →
-        ∀ ρ' ∈ e.regions, ρ' = ρ ∨ innerTy.containsRegion ρ' = true := by
-      intro A hA e he hs ha ρ' hρ'
+        (∀ ρ' ∈ e.regions, ρ' = ρ ∨ innerTy.containsRegion ρ' = true) ∧
+        (∃ ρ₀ inner₀, e.ty? = some (.ref ρ₀ inner₀ .Shared)) := by
+      intro A hA e he hs ha
       have he' := List.all_eq_true.mp (List.all_eq_true.mp hcond.2 A hA) e he
-      simp only [hs, ha, beq_self_eq_true, Bool.and_self, Bool.not_true, Bool.false_or] at he'
-      simpa [Bool.or_eq_true, beq_iff_eq] using List.all_eq_true.mp he' ρ' hρ'
+      simp only [hs, ha, beq_self_eq_true, Bool.and_self, Bool.not_true, Bool.false_or,
+        Bool.and_eq_true] at he'
+      refine ⟨fun ρ' hρ' => by simpa [Bool.or_eq_true, beq_iff_eq] using List.all_eq_true.mp he'.1 ρ' hρ', ?_⟩
+      cases hty : e.ty? with
+      | none => simp [hty] at he'
+      | some ty₀ =>
+        cases ty₀ with
+        | ref ρ₀ inner₀ rk =>
+          cases rk with
+          | Shared => exact ⟨ρ₀, inner₀, rfl⟩
+          | Mut => simp [hty] at he'
+        | _ => simp [hty] at he'
     simp only [Option.map_eq_some_iff] at h
     rcases h with ⟨Ω₁, hupd, rfl⟩
     exact .expandSymRefShr hlook huniq hnh ⟨hcond.1.1.1, hcond.1.1.2⟩ hcond.1.2 halign
@@ -2252,8 +2362,9 @@ theorem applyReorgStep?_sound {krate : Crate} {opaqueAdts : List TypeDeclId}
         rename_i ℓ ty_in ℓ' v_inner hloan hbor
         split at h <;> try contradiction
         rename_i hcond
-        simp only [Bool.and_eq_true, Bool.not_eq_true', bne_iff_ne, beq_iff_eq, decide_eq_true_eq] at hcond
-        rcases hcond with ⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨hne, rfl⟩, huniqO⟩, hnb⟩, hns⟩, hbt⟩, hfm⟩, hv⟩, hok⟩, hnd⟩, hner⟩
+        simp only [Bool.and_eq_true, Bool.not_eq_true', bne_iff_ne, beq_iff_eq,
+          decide_eq_true_eq, List.all_eq_true] at hcond
+        rcases hcond with ⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨hne, rfl⟩, huniqO⟩, hnb⟩, hns⟩, hbt⟩, hfm⟩, hv⟩, hok⟩, hnd⟩, hner⟩, huniqPipeReg⟩
         have hner' : .erased ∉ R_reg := fun hm => by rw [List.contains_iff_mem.mpr hm] at hner; cases hner
         split at h <;> try contradiction
         rename_i Ω₁ hupd₁
@@ -2270,7 +2381,7 @@ theorem applyReorgStep?_sound {krate : Crate} {opaqueAdts : List TypeDeclId}
         injection h with hEq; subst hEq
         exact .splitPendingMutBorrow hne hloan huniqO hbor ⟨hnb, hns⟩ ⟨hbt, hfm⟩ hv hok ⟨hnd, hner'⟩
           hupd₁ (SymState.not_containsBorrowMut_of_hasBorrowMut_false hnbm) hupd₂
-          hpipe hcond₂.1 hcond₂.2
+          hpipe hcond₂.1 hcond₂.2 (fun r hr => beq_iff_eq.mpr (huniqPipeReg r hr))
       | _ => simp at h
   | splitPendingMutBorrowMulti h_loan h_bor targets =>
     simp only [applyReorgStep?, reorgSplitPendingMutBorrowMulti?] at h
@@ -2286,7 +2397,7 @@ theorem applyReorgStep?_sound {krate : Crate} {opaqueAdts : List TypeDeclId}
         rename_i hcond
         simp only [Bool.and_eq_true, Bool.not_eq_true', beq_iff_eq, decide_eq_true_eq,
           List.all_eq_true] at hcond
-        rcases hcond with ⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨hne, hnd⟩, hdisj⟩, htreg⟩, rfl⟩, huniqO⟩, hnb⟩, hns⟩, hbt⟩, hnm⟩, hv⟩, hok⟩, hnoov⟩
+        rcases hcond with ⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨hne, hnd⟩, hdisj⟩, htreg⟩, rfl⟩, huniqO⟩, hnb⟩, hns⟩, hbt⟩, hnm⟩, hv⟩, hok⟩, hnoov⟩, huniqPipeReg⟩
         have htreg' : ∀ t ∈ targets, t.R_reg.Nodup ∧ .erased ∉ t.R_reg := fun t ht => by
           have h' := htreg t ht
           exact ⟨h'.1, fun hm => by rw [List.contains_iff_mem.mpr hm] at h'; cases h'.2⟩
@@ -2305,6 +2416,7 @@ theorem applyReorgStep?_sound {krate : Crate} {opaqueAdts : List TypeDeclId}
           hnd (targetsDisjoint_of_bool hdisj) htreg' hps.1
           hloan huniqO hbor ⟨hnb, hns⟩ ⟨hbt, hnm⟩ hv hok hnoov hupd₁
           (SymState.not_containsBorrowMut_of_hasBorrowMut_false hnbm) hupd₂ hps.2
+          (fun t ht r hr => beq_iff_eq.mpr (huniqPipeReg t ht r hr))
       | _ => simp at h
   | endAbsFlat aid =>
     simp only [applyReorgStep?, reorgEndAbsFlat?] at h
@@ -2363,7 +2475,7 @@ theorem ReorgOne.staticLoans_eq {krate : Crate} {opaqueAdts : List TypeDeclId} {
     exact (SymLoanTarget.replaceWithVal?_staticLoans_eq hupd₂).trans (SymHole.write?_staticLoans_eq hupd₁)
   | endShrLoan _ _ _ _ hupd => exact SymLoanTarget.replaceWithVal?_staticLoans_eq hupd
   | endShrBorHole _ _ _ hupd => exact SymHole.write?_staticLoans_eq hupd
-  | activateResBor _ _ _ _ _ _ _ _ hupd₁ hupd₂ =>
+  | activateResBor _ _ _ _ _ _ _ _ _ hupd₁ hupd₂ =>
     exact (SymHole.write?_staticLoans_eq hupd₂).trans (SymHole.write?_staticLoans_eq hupd₁)
   | expandSymTuple _ _ _ _ _ _ _ hupd | expandSymStruct _ _ _ _ _ _ _ _ hupd
   | expandSymBox _ _ _ _ _ hupd =>
@@ -2373,9 +2485,9 @@ theorem ReorgOne.staticLoans_eq {krate : Crate} {opaqueAdts : List TypeDeclId} {
     simpa using SymLoanTarget.replaceWithVal?_staticLoans_eq hupd
   | expandSymRefMut _ _ _ _ _ _ _ _ hupd =>
     simpa using SymHole.write?_staticLoans_eq hupd
-  | splitPendingMutBorrow _ _ _ _ _ _ _ _ _ hupd₁ _ hupd₂ _ _ _ =>
+  | splitPendingMutBorrow _ _ _ _ _ _ _ _ _ hupd₁ _ hupd₂ _ _ _ _ =>
     exact (SymLoanTarget.replaceWithVal?_staticLoans_eq hupd₂).trans (SymHole.write?_staticLoans_eq hupd₁)
-  | splitPendingMutBorrowMulti _ _ _ _ _ _ _ _ _ _ _ _ _ hupd₁ _ hupd₂ _ =>
+  | splitPendingMutBorrowMulti _ _ _ _ _ _ _ _ _ _ _ _ _ hupd₁ _ hupd₂ _ _ =>
     exact (SymLoanTarget.replaceWithVal?_staticLoans_eq hupd₂).trans (SymHole.write?_staticLoans_eq hupd₁)
   | endAbsFlat _ _ _ _ hrel =>
     have hs := releaseAbsEntries_staticLoans_eq hrel

@@ -891,7 +891,8 @@ theorem expandSymB_reorg_shrRef {krate : Crate} {opaqueAdts : List TypeDeclId}
     (hflat : innerTy.flatMut = true ∧ innerTy.hasMutBorrow = false)
     (heqInner : innerTy.eqUpToRegions innerTy = true) (hreg : ρ ≠ .erased)
     (halign : ∀ A ∈ Ω.abs, ∀ e ∈ A.entries, e.symId? = some σ → e.isActiveLoan = true →
-      ∀ ρ' ∈ e.regions, ρ' = ρ ∨ innerTy.containsRegion ρ' = true)
+      (∀ ρ' ∈ e.regions, ρ' = ρ ∨ innerTy.containsRegion ρ' = true) ∧
+      (∃ ρ₀ inner₀, e.ty? = some (.ref ρ₀ inner₀ .Shared)))
     (hfreshLoan : Ω.LoanFresh ℓ) (hfreshSym : Ω.SymFresh σ_in) (hfreshAbs : Ω.AbsIdFresh aid)
     (hupd : t.replaceWithVal? Ω (.borrowShr ℓ innerTy) = some Ω₁) :
     let A_leaf : RegionAbs :=

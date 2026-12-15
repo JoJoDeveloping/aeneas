@@ -33,7 +33,7 @@ section UniversalPackagers
 private theorem tebEnvStateAgree_symm {Eff : Effect.{0}} {krate : Crate} {fd : FunDecl}
     {ctx : PolyTyCtx Eff krate fd} {Ω : SymState} {e₁ e₂ : SymExecEnv ctx}
     (h : EnvStateAgree Ω e₁ e₂) : EnvStateAgree Ω e₂ e₁ :=
-  ⟨h.1.symm, h.2.1.symm, fun s t ht => (h.2.2 s t ht).symm⟩
+  ⟨h.1.symm, h.2.1.symm, h.2.2.1.symm, fun s t ht => (h.2.2.2 s t ht).symm⟩
 
 private theorem tebSymExitValRel_ofRet_inv {Eff : Effect.{0}} {krate : Crate} {fd : FunDecl}
     {ctx : PolyTyCtx Eff krate fd} {Ω_end : SymState}
@@ -76,8 +76,9 @@ noncomputable def canonicalPolyFnITreeModel {Eff : Effect.{0}} (krate : Crate) (
                 cast (by simp only [ParamTuple, hinf]; rfl) args
               let env₀ : SymExecEnv ctx :=
                 { vals := buildInitParamValEnv krate opaqueAdts ctx initRes args',
-                  slots := SlotValMap.empty ctx,
-                  backs := initParamBacks ctx initRes }
+                  backs := initParamBacks ctx initRes,
+                  innerOrigin := id,
+                  usedOrigins := initRes.state.allLoans }
               let valOf := fun env : SymExecEnv ctx =>
                 evalSymValFn? krate opaqueAdts ctx prepRes.endState env.vals
                   (cert.prepFuel + 16) prepRes.contract.retVal prepRes.contract.info.sig.output
@@ -129,11 +130,15 @@ noncomputable def mkCanonicalBorrowChecksCharonGen {Eff : Effect.{0}} {krate : C
           dsimp only [checkBorrowChecksCharon?] at hchk
           simp only [hsb, hinit?, hprep?, Bool.and_eq_true] at hchk
           exact hchk.1.1.1
-        have hcomp : tebCheckSymStmtsCompat? krate opaqueAdts aliasFuel fd spec sb.argCount (some initRes)
-            initRes.state sb.body.statements cert.stmts (SymPost.ofRet prepRes.endState) = true := by
+        have hcompPair :
+            tebNoSliceAsArrayFn krate opaqueAdts aliasFuel prepRes.endState (cert.prepFuel + 16)
+              prepRes.contract.retVal prepRes.contract.info.sig.output = true ∧
+            tebCheckSymStmtsCompat? krate opaqueAdts aliasFuel fd spec sb.argCount (some initRes)
+              initRes.state sb.body.statements cert.stmts (SymPost.ofRet prepRes.endState) = true := by
           dsimp only [tebCheckCharonExtractCompat?] at hcompat
-          simp only [hsb, hinit?, hprep?] at hcompat
+          simp only [hsb, hinit?, hprep?, Bool.and_eq_true] at hcompat
           exact hcompat
+        rcases hcompPair with ⟨hnosa, hcomp⟩
         have hstmts := tebCheckSymStmtsCompat?_to_checkSymStmts? initRes.state sb.body.statements cert.stmts
           (SymPost.ofRet prepRes.endState) hcomp
         obtain ⟨hdrop, hcall⟩ := hspec tyCarriers constVals layouts dicts adtCodec copyOracle
@@ -152,8 +157,8 @@ noncomputable def mkCanonicalBorrowChecksCharonGen {Eff : Effect.{0}} {krate : C
           rw [hcEq]; exact hsig
         refine ⟨prepRes.endState, prepRes.finalState, prepRes.contract, it, valOf, hit, hfinDag,
           ⟨hinfC, fun env a => evalSymValFn?_spec (StaticGlobalSigValid.mono hsglob' hmono) hcan env.vals a⟩, ?_⟩
-        intro args env₀ hslots hbacks ⟨_, hparam⟩ hinfC'
-        have hagree := initParamEnv_agrees hinit? hsglob' hslots hbacks hparam
+        intro args env₀ hinner hused hbacks ⟨_, hparam⟩ hinfC'
+        have hagree := initParamEnv_agrees hinit? hsglob' hbacks hinner hused hparam
         dsimp only [canonicalPolyFnITreeModel]
         dsimp only [ctx, adtCodec, copyOracle, sglob] at hex
         simp only [hsb, hinit?, hprep?, hex]
@@ -164,7 +169,7 @@ noncomputable def mkCanonicalBorrowChecksCharonGen {Eff : Effect.{0}} {krate : C
             hcomp hex (tebEnvStateAgree_symm hagree))
           fun x y hxy => ?_)
         obtain ⟨e₁, e₂, rfl, rfl, hagreeEnd⟩ := tebSymExitValRel_ofRet_inv hxy
-        exact ITreeRel.of_eq (evalFinalRetAndBacks_congr ctx initRes hfinDag hinfC' (cert.prepFuel + 16) hagreeEnd) }
+        exact ITreeRel.of_eq (evalFinalRetAndBacks_congr ctx initRes hfinDag hinfC' (cert.prepFuel + 16) hnosa hagreeEnd) }
 
 /-- Deterministic canonical Layer-1 `drop_glue` model extracted from `(spec, cert)` (`M75` Part 2D). -/
 noncomputable def canonicalDropGlueModel {Eff : Effect.{0}} (krate : Crate) (fd : FunDecl)
@@ -195,8 +200,9 @@ noncomputable def canonicalDropGlueModel {Eff : Effect.{0}} (krate : Crate) (fd 
       | some it =>
         let env₀ : SymExecEnv ctx :=
           { vals := buildSymValEnvFromVal krate opaqueAdts ctx Ω₀ 1 v_init ty a_self (SymValEnv.empty ctx)
-            slots := SlotValMap.empty ctx
-            backs := fun _ m => pure m }
+            backs := fun _ _ => pure (SlotValMap.empty ctx)
+            innerOrigin := id
+            usedOrigins := Ω₀.allLoans }
         it env₀ >>= fun | .ret _ => pure () | _ => Aeneas.ITree.ub "non-return exit in drop_glue"
 
 /-- Package `(hspec, hchk, hcompat)` into a complete `BorrowChecksDropGlue` witness for
@@ -209,7 +215,7 @@ noncomputable def mkCanonicalBorrowChecksDropGlue {Eff : Effect.{0}} {krate : Cr
     {spec : SymOracleSpec} {cert : SymDropGlueCert}
     (hspec : CalleeSpecTableMatches spec calleeSpecs)
     (hchk : checkBorrowChecksDropGlue? krate fd ty ptrLoan v_init Ω₀ opaqueAdts aliasFuel spec cert = true)
-    (hcompat : tebCheckDropGlueExtractCompat? krate fd v_init Ω₀ opaqueAdts aliasFuel spec cert = true)
+    (hcompat : tebCheckDropGlueExtractCompat? krate fd ty v_init Ω₀ opaqueAdts aliasFuel spec cert = true)
     (hsglob : ∀ tyCarriers constVals layouts dicts,
         StaticGlobalSigValid Ω₀ (l1Env.sglobOf tyCarriers constVals layouts dicts) := by
       intros; exact StaticGlobalSig.empty_valid _ _) :
@@ -238,13 +244,14 @@ noncomputable def mkCanonicalBorrowChecksDropGlue {Eff : Effect.{0}} {krate : Cr
           exact hchk.1.1.2
         have hcompAll : tebNoLoanShr v_init = true ∧ tebStateStaticDisjLoanShrB Ω₀ = true ∧
             tebStateTypedSymsIn Ω₀ v_init = true ∧
+            tebNoSliceAsArrayFn krate opaqueAdts aliasFuel Ω₀ 1 v_init ty = true ∧
             tebCheckSymStmtsCompat? krate opaqueAdts aliasFuel fd spec sb.argCount none
               Ω₀ sb.body.statements cert.stmts (SymPost.ofRet cert.endState) = true := by
           dsimp only [tebCheckDropGlueExtractCompat?] at hcompat
           rw [hsb] at hcompat
           simp only [Bool.and_eq_true] at hcompat
-          exact ⟨hcompat.1.1.1, hcompat.1.1.2, hcompat.1.2, hcompat.2⟩
-        rcases hcompAll with ⟨_, hdisjB, hsymsIn, hcomp⟩
+          exact ⟨hcompat.1.1.1.1, hcompat.1.1.1.2, hcompat.1.1.2, hcompat.1.2, hcompat.2⟩
+        rcases hcompAll with ⟨_, hdisjB, hsymsIn, hnosa, hcomp⟩
         have hstmts := tebCheckSymStmtsCompat?_to_checkSymStmts? Ω₀ sb.body.statements cert.stmts
           (SymPost.ofRet cert.endState) hcomp
         obtain ⟨hdrop, hcall⟩ := hspec tyCarriers constVals layouts dicts adtCodec copyOracle
@@ -252,8 +259,8 @@ noncomputable def mkCanonicalBorrowChecksDropGlue {Eff : Effect.{0}} {krate : Cr
           hdrop hcall Ω₀ sb.body.statements cert.stmts (SymPost.ofRet cert.endState)
           hsglob' (SymPostAlive.ofRet (SymState.checkBoxDerefPtrsAlive_sound hal)) hstmts
         refine ⟨cert.endState, it, hit, hfin, ?_⟩
-        intro a_self env₀ hslots hbacks heval
-        have hagree := tebDropGlueInit_agrees ctx hsglob' hdisjB hsymsIn hslots hbacks heval
+        intro a_self env₀ hinner hused hbacks heval
+        have hagree := tebDropGlueInit_agrees ctx hsglob' hdisjB hsymsIn hinner hused hbacks hnosa heval
         dsimp only [canonicalDropGlueModel]
         dsimp only [ctx, adtCodec, copyOracle, sglob] at hex
         simp only [hsb, hex]
@@ -408,31 +415,31 @@ private def tebJoinSwitchArms? (krate : Crate) (opaqueAdts : List TypeDeclId) (a
 abbrev BlockSynthFn :=
   SymState → List Statement → Option (List SymStmtCert × Option SymState × Option SymState)
 
-private def synthIntArmsAux? (synthBlock : BlockSynthFn)
+private def synthIntArmsAux? (krate : Crate) (synthBlock : BlockSynthFn)
     (allBranches : List Block) (Ω₁ : SymState) :
     List (ConstExpr × Nat) →
     Option (List (List SymStmtCert) × List (Option SymState) × Option SymState)
   | [] => some ([], [], none)
   | (c, brIdx) :: rest =>
-    match constExprMatchInt? c, allBranches[brIdx]? with
+    match constExprMatchInt? krate c, allBranches[brIdx]? with
     | some _, some blk =>
-      match synthBlock Ω₁ blk.statements, synthIntArmsAux? synthBlock allBranches Ω₁ rest with
+      match synthBlock Ω₁ blk.statements, synthIntArmsAux? krate synthBlock allBranches Ω₁ rest with
       | some (ac, ae, ar?), some (acs, aes, rRest?) =>
         some (ac :: acs, ae :: aes, rRest?.orElse (fun _ => ar?))
       | _, _ => none
     | _, _ => none
 
-private def synthEnumArmsAux? (synthBlock : BlockSynthFn)
+private def synthEnumArmsAux? (krate : Crate) (synthBlock : BlockSynthFn)
     (dataBranches : List (ConstExpr × Nat)) (fallback : Nat) (allBranches : List Block) :
     List ExpandEnumBranch →
     Option (List (List SymStmtCert) × List (Option SymState) × Option SymState)
   | [] => some ([], [], none)
   | br :: rest =>
     let idx := switchTargetIdx dataBranches fallback fun c =>
-      match constExprMatchInt? c with | some n => n == br.disc | none => false
+      match constExprMatchInt? krate c with | some n => n == br.disc | none => false
     match allBranches[idx]? with
     | some blk =>
-      match synthBlock br.state blk.statements, synthEnumArmsAux? synthBlock dataBranches fallback allBranches rest with
+      match synthBlock br.state blk.statements, synthEnumArmsAux? krate synthBlock dataBranches fallback allBranches rest with
       | some (ac, ae, ar?), some (acs, aes, rRest?) =>
         some (ac :: acs, ae :: aes, rRest?.orElse (fun _ => ar?))
       | _, _ => none
@@ -533,7 +540,7 @@ def synthNonLoopStmtCert? (krate : Crate) (opaqueAdts : List TypeDeclId) (aliasF
         match dagPrep_evalOperand? krate opaqueAdts aliasFuel Ω₀ data.scrutinee with
         | some (.bool b, .scalar .Bool, Ω₁) =>
           let idx := switchTargetIdx data.branches data.fallback fun c =>
-            match constExprMatchInt? c with | some n => (n != 0) == b | none => false
+            match constExprMatchInt? krate c with | some n => n == (if b then 1 else 0) | none => false
           match branches[idx]? with
           | some blk => synthTryConcreteSwitch? synthBlock Ω₀ Ω₁ blk
           | none => none
@@ -554,7 +561,7 @@ def synthNonLoopStmtCert? (krate : Crate) (opaqueAdts : List TypeDeclId) (aliasF
                   if !valMatchesErasedTy krate opaqueAdts (.variant tyId vid disc fs) adtTy then none
                   else
                     let idx := switchTargetIdx data.branches data.fallback fun c =>
-                      match constExprMatchInt? c with | some n => n == disc | none => false
+                      match constExprMatchInt? krate c with | some n => n == disc | none => false
                     match branches[idx]? with
                     | some blk => synthTryConcreteSwitch? synthBlock Ω₀ Ω₁ blk
                     | none => none
@@ -567,9 +574,9 @@ def synthNonLoopStmtCert? (krate : Crate) (opaqueAdts : List TypeDeclId) (aliasF
         match dagPrep_evalOperand? krate opaqueAdts aliasFuel Ω₀ data.scrutinee with
         | some (.sym _ (.scalar .Bool), .scalar .Bool, Ω₁) =>
           let idxT := switchTargetIdx data.branches data.fallback fun c =>
-            match constExprMatchInt? c with | some n => n != 0 | none => false
+            match constExprMatchInt? krate c with | some n => n == 1 | none => false
           let idxF := switchTargetIdx data.branches data.fallback fun c =>
-            match constExprMatchInt? c with | some n => n == 0 | none => false
+            match constExprMatchInt? krate c with | some n => n == 0 | none => false
           match branches[idxT]?, branches[idxF]? with
           | some blkT, some blkF =>
             match synthBlock Ω₁ blkT.statements, synthBlock Ω₁ blkF.statements with
@@ -591,7 +598,7 @@ def synthNonLoopStmtCert? (krate : Crate) (opaqueAdts : List TypeDeclId) (aliasF
         | some (_, .scalar (.Integer _), Ω₁) =>
           match branches[data.fallback]? with
           | some blkD =>
-            match synthIntArmsAux? synthBlock branches Ω₁ data.branches, synthBlock Ω₁ blkD.statements with
+            match synthIntArmsAux? krate synthBlock branches Ω₁ data.branches, synthBlock Ω₁ blkD.statements with
             | some (armCerts, armEnds?, rA?), some (defCerts, defEnd?, rD?) =>
               match tebJoinSwitchArms? krate opaqueAdts aliasFuel (armEnds? ++ [defEnd?]) with
               | some (join?, rels) =>
@@ -623,7 +630,7 @@ def synthNonLoopStmtCert? (krate : Crate) (opaqueAdts : List TypeDeclId) (aliasF
               | some tyId =>
                 match expandSymEnum? krate opaqueAdts Ω₁ (.symHole h_scrut) tyId with
                 | some enumBranches =>
-                  match synthEnumArmsAux? synthBlock data.branches data.fallback branches enumBranches with
+                  match synthEnumArmsAux? krate synthBlock data.branches data.fallback branches enumBranches with
                   | some (armCerts, armEnds?, rE?) =>
                     match tebJoinSwitchArms? krate opaqueAdts aliasFuel armEnds? with
                     | some (join?, armRels) =>

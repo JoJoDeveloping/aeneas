@@ -321,81 +321,92 @@ variable {T : Type} [Target T] {GF : BundledGFunctors} {hlc : HasLC}
     tracks absence of dead/uninitialized/mut-loan/fake-borrow nodes, scalar integer representability,
     exact structural/ADT field matching, and ADT codec packability (`adtCodec`). -/
 inductive SymValTypedForEval {Eff : _root_.ITree.Effect.{0}} (krate : Crate)
-    (opaqueAdts : List TypeDeclId) {fd : FunDecl} (ctx : PolyTyCtx Eff krate fd) :
+    (opaqueAdts : List TypeDeclId) {fd : FunDecl} (ctx : PolyTyCtx Eff krate fd)
+    (Γ_l1 : SymValEnv ctx := SymValEnv.empty ctx) :
     SymVal → SymTy → Prop where
-  | bool (b : Bool) : SymValTypedForEval krate opaqueAdts ctx (.bool b) (.scalar .Bool)
+  | bool (b : Bool) : SymValTypedForEval krate opaqueAdts ctx Γ_l1 (.bool b) (.scalar .Bool)
   | uint (uty : UIntTy) (n : Int) (h : (_root_.Aeneas.Std.UScalar.ofInt? 64 uty n).isSome) :
-      SymValTypedForEval krate opaqueAdts ctx (.int (.Unsigned uty) n) (.scalar (.Integer (.Unsigned uty)))
+      SymValTypedForEval krate opaqueAdts ctx Γ_l1 (.int (.Unsigned uty) n) (.scalar (.Integer (.Unsigned uty)))
   | sint (ity : IntTy) (n : Int) (h : (_root_.Aeneas.Std.IScalar.ofInt? 64 ity n).isSome) :
-      SymValTypedForEval krate opaqueAdts ctx (.int (.Signed ity) n) (.scalar (.Integer (.Signed ity)))
-  | char (c : Char) : SymValTypedForEval krate opaqueAdts ctx (.char c) (.scalar .Char)
+      SymValTypedForEval krate opaqueAdts ctx Γ_l1 (.int (.Signed ity) n) (.scalar (.Integer (.Signed ity)))
+  | char (c : Char) : SymValTypedForEval krate opaqueAdts ctx Γ_l1 (.char c) (.scalar .Char)
   | fnDef (fp : FnPtr) (rs : List RegionVar) :
-      SymValTypedForEval krate opaqueAdts ctx (.fnDef fp) (.fnDef fp rs)
+      SymValTypedForEval krate opaqueAdts ctx Γ_l1 (.fnDef fp) (.fnDef fp rs)
   | boxDerefPtr (bp : SymPlace) (innerTy innerTy' : SymTy) (rk : RefKind)
       (heq : innerTy.eqUpToRegions innerTy' = true) :
-      SymValTypedForEval krate opaqueAdts ctx (.boxDerefPtr bp innerTy) (.rawPtr innerTy' rk)
+      SymValTypedForEval krate opaqueAdts ctx Γ_l1 (.boxDerefPtr bp innerTy) (.rawPtr innerTy' rk)
   | sym (σ : SymId) (τ' τ : SymTy) (heq : τ'.eqUpToErasedRegions τ = true)
       (hcar : ctx.carrier τ' = ctx.carrier τ) :
-      SymValTypedForEval krate opaqueAdts ctx (.sym σ τ') τ
+      SymValTypedForEval krate opaqueAdts ctx Γ_l1 (.sym σ τ') τ
   | symB (σ : SymId) (τ' τ : SymTy) (heq : τ'.eqUpToErasedRegions τ = true)
       (hcar : ctx.carrier τ' = ctx.carrier τ) :
-      SymValTypedForEval krate opaqueAdts ctx (.symB σ τ') τ
+      SymValTypedForEval krate opaqueAdts ctx Γ_l1 (.symB σ τ') τ
+  | symSliceAsArray (σ : SymId) (elemTy' elemTy : SymTy) (len : Nat)
+      (hbound : (Γ_l1 σ (.array elemTy' len)).isSome = true)
+      (heq : elemTy'.eqUpToErasedRegions elemTy = true)
+      (hcar : ctx.carrier (.array elemTy' len) = ctx.carrier (.array elemTy len)) :
+      SymValTypedForEval krate opaqueAdts ctx Γ_l1 (.sym σ (.slice elemTy')) (.array elemTy len)
+  | symBSliceAsArray (σ : SymId) (elemTy' elemTy : SymTy) (len : Nat)
+      (hbound : (Γ_l1 σ (.array elemTy' len)).isSome = true)
+      (heq : elemTy'.eqUpToErasedRegions elemTy = true)
+      (hcar : ctx.carrier (.array elemTy' len) = ctx.carrier (.array elemTy len)) :
+      SymValTypedForEval krate opaqueAdts ctx Γ_l1 (.symB σ (.slice elemTy')) (.array elemTy len)
   | box {inner : SymVal} {τ : SymTy}
-      (hinner : SymValTypedForEval krate opaqueAdts ctx inner τ) :
-      SymValTypedForEval krate opaqueAdts ctx (.box inner) (.box τ)
+      (hinner : SymValTypedForEval krate opaqueAdts ctx Γ_l1 inner τ) :
+      SymValTypedForEval krate opaqueAdts ctx Γ_l1 (.box inner) (.box τ)
   | borrowMut {ℓ : LLBC.Loan} {ρ : RegionVar} {inner : SymVal} {τ : SymTy}
-      (hinner : SymValTypedForEval krate opaqueAdts ctx inner τ) :
-      SymValTypedForEval krate opaqueAdts ctx (.borrowMut ℓ inner) (.ref ρ τ .Mut)
+      (hinner : SymValTypedForEval krate opaqueAdts ctx Γ_l1 inner τ) :
+      SymValTypedForEval krate opaqueAdts ctx Γ_l1 (.borrowMut ℓ inner) (.ref ρ τ .Mut)
   | borrowShr (ℓ : LLBC.Loan) (ρ : RegionVar) (ty_b τ : SymTy) :
-      SymValTypedForEval krate opaqueAdts ctx (.borrowShr ℓ ty_b) (.ref ρ τ .Shared)
+      SymValTypedForEval krate opaqueAdts ctx Γ_l1 (.borrowShr ℓ ty_b) (.ref ρ τ .Shared)
   | borrowRes (ℓ : LLBC.Loan) (ρ : RegionVar) (ty_b τ : SymTy) :
-      SymValTypedForEval krate opaqueAdts ctx (.borrowRes ℓ ty_b) (.ref ρ τ .Mut)
+      SymValTypedForEval krate opaqueAdts ctx Γ_l1 (.borrowRes ℓ ty_b) (.ref ρ τ .Mut)
   | loanShr (ℓ : LLBC.Loan) {snap : SymVal} {τ : SymTy}
-      (hsnap : SymValTypedForEval krate opaqueAdts ctx snap τ) :
-      SymValTypedForEval krate opaqueAdts ctx (.loanShr ℓ snap) τ
+      (hsnap : SymValTypedForEval krate opaqueAdts ctx Γ_l1 snap τ) :
+      SymValTypedForEval krate opaqueAdts ctx Γ_l1 (.loanShr ℓ snap) τ
   | array {elemTy elemTy' : SymTy} {es : List SymVal} {len : Nat}
       (heq : elemTy.eqUpToRegions elemTy' = true)
       (hlen : es.length = len)
-      (helems : ∀ e ∈ es, SymValTypedForEval krate opaqueAdts ctx e elemTy') :
-      SymValTypedForEval krate opaqueAdts ctx (.array elemTy es) (.array elemTy' len)
+      (helems : ∀ e ∈ es, SymValTypedForEval krate opaqueAdts ctx Γ_l1 e elemTy') :
+      SymValTypedForEval krate opaqueAdts ctx Γ_l1 (.array elemTy es) (.array elemTy' len)
   | slice {elemTy elemTy' : SymTy} {es : List SymVal}
       (heq : elemTy.eqUpToRegions elemTy' = true)
-      (helems : ∀ e ∈ es, SymValTypedForEval krate opaqueAdts ctx e elemTy') :
-      SymValTypedForEval krate opaqueAdts ctx (.slice elemTy es) (.slice elemTy')
+      (helems : ∀ e ∈ es, SymValTypedForEval krate opaqueAdts ctx Γ_l1 e elemTy') :
+      SymValTypedForEval krate opaqueAdts ctx Γ_l1 (.slice elemTy es) (.slice elemTy')
   | arrayAsSlice {elemTy elemTy' : SymTy} {es : List SymVal}
       (heq : elemTy.dagEqUpToErasedRegions elemTy' = true)
-      (helems : ∀ e ∈ es, SymValTypedForEval krate opaqueAdts ctx e elemTy') :
-      SymValTypedForEval krate opaqueAdts ctx (.array elemTy es) (.slice elemTy')
+      (helems : ∀ e ∈ es, SymValTypedForEval krate opaqueAdts ctx Γ_l1 e elemTy') :
+      SymValTypedForEval krate opaqueAdts ctx Γ_l1 (.array elemTy es) (.slice elemTy')
   | sliceAsArray {elemTy elemTy' : SymTy} {es : List SymVal} {len : Nat}
       (heq : elemTy.dagEqUpToErasedRegions elemTy' = true)
       (hlen : es.length = len)
-      (helems : ∀ e ∈ es, SymValTypedForEval krate opaqueAdts ctx e elemTy') :
-      SymValTypedForEval krate opaqueAdts ctx (.slice elemTy es) (.array elemTy' len)
+      (helems : ∀ e ∈ es, SymValTypedForEval krate opaqueAdts ctx Γ_l1 e elemTy') :
+      SymValTypedForEval krate opaqueAdts ctx Γ_l1 (.slice elemTy es) (.array elemTy' len)
   | tuple {vs : List SymVal} {τs : List SymTy}
       (hlen : vs.length = τs.length)
-      (helems : ∀ p ∈ vs.zip τs, SymValTypedForEval krate opaqueAdts ctx p.1 p.2) :
-      SymValTypedForEval krate opaqueAdts ctx (.tuple vs) (.tuple τs)
+      (helems : ∀ p ∈ vs.zip τs, SymValTypedForEval krate opaqueAdts ctx Γ_l1 p.1 p.2) :
+      SymValTypedForEval krate opaqueAdts ctx Γ_l1 (.tuple vs) (.tuple τs)
   | pattern {v : SymVal} {base : SymTy} {pat : TypePattern}
-      (hbase : SymValTypedForEval krate opaqueAdts ctx v base) :
-      SymValTypedForEval krate opaqueAdts ctx v (.pattern base pat)
+      (hbase : SymValTypedForEval krate opaqueAdts ctx Γ_l1 v base) :
+      SymValTypedForEval krate opaqueAdts ctx Γ_l1 v (.pattern base pat)
   | structAdt {id : TypeDeclId} {rs : List RegionVar} {ts : List SymTy}
       {cs : List Int} {trs : List SymTraitRef} {vs : List SymVal} {fieldTys : List SymTy}
       (hfields : structAdtFields? krate opaqueAdts id rs ts cs trs ctx.aliasFuel = some (none, fieldTys))
       (hlen : vs.length = fieldTys.length)
-      (helems : ∀ p ∈ vs.zip fieldTys, SymValTypedForEval krate opaqueAdts ctx p.1 p.2)
+      (helems : ∀ p ∈ vs.zip fieldTys, SymValTypedForEval krate opaqueAdts ctx Γ_l1 p.1 p.2)
       (hpack : ∀ tup : rightProdType (fieldTys.map ctx.carrier),
         (ctx.adtCodec.packStruct? id rs ts cs trs fieldTys tup).isSome = true) :
-      SymValTypedForEval krate opaqueAdts ctx (.tuple vs) (.adt id rs ts cs trs)
+      SymValTypedForEval krate opaqueAdts ctx Γ_l1 (.tuple vs) (.adt id rs ts cs trs)
   | enumAdt {id : TypeDeclId} {rs : List RegionVar} {ts : List SymTy}
       {cs : List Int} {trs : List SymTraitRef} {vid : VariantId} {disc : Int}
       {vs : List SymVal} {vd : VariantDecl} {fieldTys : List SymTy}
       (hfields : enumAdtVariantFields? krate opaqueAdts id rs ts cs trs vid (some disc) ctx.aliasFuel =
         some (vd, fieldTys))
       (hlen : vs.length = fieldTys.length)
-      (helems : ∀ p ∈ vs.zip fieldTys, SymValTypedForEval krate opaqueAdts ctx p.1 p.2)
+      (helems : ∀ p ∈ vs.zip fieldTys, SymValTypedForEval krate opaqueAdts ctx Γ_l1 p.1 p.2)
       (hpack : ∀ tup : rightProdType (fieldTys.map ctx.carrier),
         (ctx.adtCodec.packVariant? id rs ts cs trs vid fieldTys tup).isSome = true) :
-      SymValTypedForEval krate opaqueAdts ctx (.variant id vid disc vs) (.adt id rs ts cs trs)
+      SymValTypedForEval krate opaqueAdts ctx Γ_l1 (.variant id vid disc vs) (.adt id rs ts cs trs)
 
 /-- Occurrence predicate asserting `.sym σ τ'` occurs in a `SymVal`. -/
 inductive SymValContainsSymTy (σ : SymId) (τ' : SymTy) : SymVal → Prop where
@@ -472,11 +483,21 @@ structure SymEnvCoherence {krate : Crate} {fd : FunDecl}
   symCoherent :
     ∀ (σ : SymId) (τ' : SymTy),
       SymStateContainsEnvSymTy Ω σ τ' →
-      ∃ (H : HiTyRel T GF Eff pc) (hres : env.resolve? τ' = some H)
+      (∃ (H : HiTyRel T GF Eff pc) (hres : env.resolve? τ' = some H)
         (a_hi : H.HiTy) (a_l1 : ctx.carrier τ'),
         Γ.Binds σ H a_hi ∧
         env_exec.vals σ τ' = some a_l1 ∧
-        bridge.rel τ' H hres a_l1 a_hi
+        bridge.rel τ' H hres a_l1 a_hi) ∨
+      (∃ (elemTy' : SymTy) (len : Nat)
+        (H : HiTyRel T GF Eff pc) (hres : env.resolve? (.array elemTy' len) = some H)
+        (a_hi : H.HiTy) (a_sl : ctx.carrier (.slice elemTy')) (a_arr : ctx.carrier (.array elemTy' len)),
+        τ' = .slice elemTy' ∧
+        Γ.Binds σ H a_hi ∧
+        env_exec.vals σ (.slice elemTy') = some a_sl ∧
+        env_exec.vals σ (.array elemTy' len) = some a_arr ∧
+        (cast (ctx.carrier_slice elemTy') a_sl).length = len ∧
+        cast (ctx.carrier_array elemTy' len) a_arr = cast (ctx.carrier_slice elemTy') a_sl ∧
+        bridge.rel (.array elemTy' len) H hres a_arr a_hi)
   symBCoherent :
     ∀ (σ : SymId) (τ' : SymTy),
       SymStateContainsEnvSymBTy Ω σ τ' →
@@ -554,7 +575,7 @@ private theorem evalSymValTuple_of_forall {Eff : _root_.ITree.Effect.{0}} {krate
 private theorem evalSymVal_from_typed_aux {Eff : _root_.ITree.Effect.{0}} {krate : Crate}
     {opaqueAdts : List TypeDeclId} {fd : FunDecl} (ctx : PolyTyCtx Eff krate fd)
     (sglobSig : StaticGlobalSig Eff krate fd ctx) (Ω : SymState) (Γ_l1 : SymValEnv ctx)
-    (v : SymVal) (τ : SymTy) (hty : SymValTypedForEval krate opaqueAdts ctx v τ) :
+    (v : SymVal) (τ : SymTy) (hty : SymValTypedForEval krate opaqueAdts ctx Γ_l1 v τ) :
     (∀ σ τ₀, symValContainsSymTy σ τ₀ v → ∃ a', Γ_l1 σ τ₀ = some a') →
     (∀ σ τ₀, symValContainsSymBTy σ τ₀ v → ∃ a', Γ_l1 σ τ₀ = some a') →
     (∀ ℓ τ₀, symValContainsBorrowShrLeaf ℓ v →
@@ -591,6 +612,14 @@ private theorem evalSymVal_from_typed_aux {Eff : _root_.ITree.Effect.{0}} {krate
     intro _ hsymB _ _
     obtain ⟨a', hget⟩ := hsymB σ τ' .symB
     exact ⟨_, .symB hget heq hcar⟩
+  | symSliceAsArray σ elemTy' elemTy len hbound heq hcar =>
+    intro _ _ _ _
+    obtain ⟨a', hget⟩ := Option.isSome_iff_exists.mp hbound
+    exact ⟨_, .symSliceAsArray hget heq hcar⟩
+  | symBSliceAsArray σ elemTy' elemTy len hbound heq hcar =>
+    intro _ _ _ _
+    obtain ⟨a', hget⟩ := Option.isSome_iff_exists.mp hbound
+    exact ⟨_, .symBSliceAsArray hget heq hcar⟩
   | box _ ih =>
     intro hsym hsymB hshr hres
     obtain ⟨a, ha⟩ := ih (fun σ τ₀ h => hsym σ τ₀ (.box h)) (fun σ τ₀ h => hsymB σ τ₀ (.box h))
@@ -710,7 +739,7 @@ theorem SymEnvCoherence.evalSymVal_total {krate : Crate} {fd : FunDecl}
     (coh : SymEnvCoherence opaqueAdts env ctx bridge sglob sglobSig Ω Γ Γ_symB S L env_exec)
     {v : SymVal} {τ : SymTy}
     (hinΩ : (∃ x, Ω.getLocal? x = some (.live v)) ∨ (∃ u, Ω.getAnon? u = some v))
-    (hty : SymValTypedForEval krate opaqueAdts ctx v τ) :
+    (hty : SymValTypedForEval krate opaqueAdts ctx env_exec.vals v τ) :
     ∃ a_l1 : ctx.carrier τ,
       EvalSymVal krate opaqueAdts ctx sglobSig Ω env_exec.vals v τ a_l1 := by
   refine evalSymVal_from_typed_aux ctx sglobSig Ω env_exec.vals v τ hty
@@ -719,8 +748,11 @@ theorem SymEnvCoherence.evalSymVal_total {krate : Crate} {fd : FunDecl}
         rcases hinΩ with ⟨x, hx⟩ | ⟨u, hu⟩
         · exact Or.inl ⟨x, v, hx, hsym⟩
         · exact Or.inr ⟨u, v, hu, hsym⟩
-      obtain ⟨_, _, _, a_l1, _, hget, _⟩ := coh.symCoherent σ τ₀ hc
-      exact ⟨a_l1, hget⟩)
+      rcases coh.symCoherent σ τ₀ hc with
+        ⟨_, _, _, a_l1, _, hget, _⟩ |
+        ⟨_, _, _, _, _, a_sl, _, hτ, _, hget_sl, _, _, _, _⟩
+      · exact ⟨a_l1, hget⟩
+      · subst hτ; exact ⟨a_sl, hget_sl⟩)
     (fun σ τ₀ hsymB => by
       have hc : SymStateContainsEnvSymBTy Ω σ τ₀ := by
         rcases hinΩ with ⟨x, hx⟩ | ⟨u, hu⟩
@@ -738,7 +770,8 @@ theorem SymEnvCoherence.evalSymVal_total {krate : Crate} {fd : FunDecl}
       · exact Or.inr ⟨u, v, hu, hres⟩))
 
 /-- `SymEnvCoherence` bridge for `.sym σ τ`: yields `a_l1 : ctx.carrier τ` satisfying
-    `EvalSymVal ... (.sym σ τ) τ a_l1` paired with `Γ.Binds σ H a_hi` via `bridge.rel`. -/
+    `EvalSymVal ... (.sym σ τ) τ a_l1` paired with `Γ.Binds σ H a_hi` via `bridge.rel`
+    (assuming `Γ` does not bind `σ` at an unsized-coerced `.array` type when `τ = .slice _`). -/
 theorem SymEnvCoherence.evalSymVal_sym_rel {krate : Crate} {fd : FunDecl}
     {opaqueAdts : List TypeDeclId}
     {env : HiTypeEnv T GF Eff pc} {ctx : PolyTyCtx Eff krate fd}
@@ -749,14 +782,105 @@ theorem SymEnvCoherence.evalSymVal_sym_rel {krate : Crate} {fd : FunDecl}
     {S : ShrLoanPin T GF Eff pc} {L : LLBC.Loan → LLBC.Loan}
     {env_exec : SymExecEnv ctx}
     (coh : SymEnvCoherence opaqueAdts env ctx bridge sglob sglobSig Ω Γ Γ_symB S L env_exec)
-    {σ : SymId} {τ : SymTy} (hc : SymStateContainsEnvSymTy Ω σ τ) :
+    {σ : SymId} {τ : SymTy} (hc : SymStateContainsEnvSymTy Ω σ τ)
+    (hnotArr : ∀ elemTy' len (H_arr : HiTyRel T GF Eff pc),
+      τ = .slice elemTy' → env.resolve? (.array elemTy' len) = some H_arr →
+      ∀ a_hi, ¬ Γ.Binds σ H_arr a_hi) :
     ∃ (H : HiTyRel T GF Eff pc) (hres : env.resolve? τ = some H)
       (a_hi : H.HiTy) (a_l1 : ctx.carrier τ),
       Γ.Binds σ H a_hi ∧
       bridge.rel τ H hres a_l1 a_hi ∧
       EvalSymVal krate opaqueAdts ctx sglobSig Ω env_exec.vals (.sym σ τ) τ a_l1 := by
-  obtain ⟨H, hres, a_hi, a_l1, hb, hget, hrel⟩ := coh.symCoherent σ τ hc
-  exact ⟨H, hres, a_hi, a_l1, hb, hrel, .sym hget (by simp [SymTy.eqUpToErasedRegions]) rfl⟩
+  rcases coh.symCoherent σ τ hc with
+    ⟨H, hres, a_hi, a_l1, hb, hget, hrel⟩ |
+    ⟨elemTy', len, H_arr, hres_arr, a_hi, _, _, hτ, hb_arr, _, _, _, _, _⟩
+  · exact ⟨H, hres, a_hi, a_l1, hb, hrel, .sym hget (by simp [SymTy.eqUpToErasedRegions]) rfl⟩
+  · exact absurd hb_arr (hnotArr elemTy' len H_arr hτ hres_arr a_hi)
+
+/-- `SymEnvCoherence` companion for `EvalSymVal.symSliceAsArray`: when `Γ.Binds σ H_arr a_hi` at
+    `env.resolve? (.array elemTy len) = some H_arr` while `Ω` holds `.sym σ (.slice elemTy')`,
+    `env_exec.vals σ (.array elemTy' len)` is populated and `.sym σ (.slice elemTy')` evaluates at
+    `.array elemTy len`. -/
+theorem SymEnvCoherence.evalSymVal_symSliceAsArray_rel {krate : Crate} {fd : FunDecl}
+    {opaqueAdts : List TypeDeclId}
+    {env : HiTypeEnv T GF Eff pc} {ctx : PolyTyCtx Eff krate fd}
+    {bridge : HiCarrierBridge env ctx}
+    {sglob : StaticGlobalEnv T GF Eff pc}
+    {sglobSig : StaticGlobalSig Eff krate fd ctx}
+    {Ω : SymState} {Γ : SymValTypedEnv T GF Eff pc} {Γ_symB : SymBValEnv}
+    {S : ShrLoanPin T GF Eff pc} {L : LLBC.Loan → LLBC.Loan}
+    {env_exec : SymExecEnv ctx}
+    (coh : SymEnvCoherence opaqueAdts env ctx bridge sglob sglobSig Ω Γ Γ_symB S L env_exec)
+    {σ : SymId} {elemTy' elemTy : SymTy} {len : Nat}
+    (hc : SymStateContainsEnvSymTy Ω σ (.slice elemTy'))
+    (heq : elemTy'.eqUpToErasedRegions elemTy = true)
+    (hcar : ctx.carrier (.array elemTy' len) = ctx.carrier (.array elemTy len))
+    {H_arr : HiTyRel T GF Eff pc} {a_hi : H_arr.HiTy}
+    (hres_arr : env.resolve? (.array elemTy len) = some H_arr)
+    (hb_arr : Γ.Binds σ H_arr a_hi) :
+    ∃ (a_l1 : ctx.carrier (.array elemTy len))
+      (a_arr : ctx.carrier (.array elemTy' len))
+      (hres' : env.resolve? (.array elemTy' len) = some H_arr),
+      (env_exec.vals σ (.array elemTy' len)).isSome = true ∧
+      env_exec.vals σ (.array elemTy' len) = some a_arr ∧
+      a_l1 = cast hcar a_arr ∧
+      bridge.rel (.array elemTy' len) H_arr hres' a_arr a_hi ∧
+      EvalSymVal krate opaqueAdts ctx sglobSig Ω env_exec.vals
+        (.sym σ (.slice elemTy')) (.array elemTy len) a_l1 := by
+  have hres_arr_ty : ∀ {el : SymTy} {n : Nat} {H : HiTyRel T GF Eff pc},
+      env.resolve? (.array el n) = some H →
+      ∃ el_r, H.semInterp.resolvedTy.ty = .Array el_r (Int.ofNat n) := by
+    intro el n H hr
+    dsimp only [HiTypeEnv.resolve?] at hr
+    rw [resolveSymHiTyRel?_array] at hr
+    split at hr
+    · cases hr
+    · split at hr
+      · split at hr
+        · simp only [Option.some.injEq] at hr; subst hr
+          exact ⟨_, rfl⟩
+        · cases hr
+      · cases hr
+  have hres_sl_ty : ∀ {el : SymTy} {H : HiTyRel T GF Eff pc},
+      env.resolve? (.slice el) = some H →
+      ∃ el_r, H.semInterp.resolvedTy.ty = .Slice el_r := by
+    intro el H hr
+    dsimp only [HiTypeEnv.resolve?] at hr
+    rw [resolveSymHiTyRel?_slice] at hr
+    cases h0 : resolveSymHiTyRel? env el with
+    | none => simp [h0] at hr
+    | some H_el =>
+      simp only [h0] at hr
+      split at hr
+      · simp only [Option.some.injEq] at hr; subst hr
+        exact ⟨H_el.semInterp.resolvedTy.ty, rfl⟩
+      · cases hr
+  rcases coh.symCoherent σ (.slice elemTy') hc with
+    ⟨H_sl, hres_sl, a_hi_sl, _, hb_sl, _, _⟩ |
+    ⟨elemTy₁, len₁, H₁, hres₁, a_hi₁, _, a_arr, hτ, hb₁, _, hget_arr, _, _, hrel₁⟩
+  · exfalso
+    rcases hb_arr with ⟨b1, hg1, hH1, _⟩
+    rcases hb_sl with ⟨b2, hg2, hH2, _⟩
+    rw [hg1] at hg2; cases hg2
+    have hHeq : H_arr = H_sl := hH1.symm.trans hH2
+    obtain ⟨_, hta⟩ := hres_arr_ty hres_arr
+    obtain ⟨_, hts⟩ := hres_sl_ty hres_sl
+    rw [hHeq, hts] at hta; cases hta
+  · cases hτ
+    rcases hb_arr with ⟨b1, hg1, hH1, ha1⟩
+    rcases hb₁ with ⟨b2, hg2, hH2, ha2⟩
+    rw [hg1] at hg2; cases hg2
+    have hHeq : H₁ = H_arr := hH2.symm.trans hH1
+    subst hHeq
+    obtain ⟨_, hta⟩ := hres_arr_ty hres_arr
+    obtain ⟨_, ht1⟩ := hres_arr_ty hres₁
+    rw [hta] at ht1
+    have hlen_eq : len₁ = len := Int.ofNat.inj (MiniRust.Ty.Array.inj ht1).2.symm
+    subst hlen_eq
+    have ha_eq : a_hi₁ = a_hi := ha2.symm.trans ha1
+    subst ha_eq
+    exact ⟨cast hcar a_arr, a_arr, hres₁, by simp [hget_arr], hget_arr, rfl, hrel₁,
+      .symSliceAsArray hget_arr heq hcar⟩
 
 end SymEnvCoherenceSection
 
@@ -1530,6 +1654,7 @@ theorem typedValShrFracSum_nonneg (krate : Crate) (L : LLBC.Loan → LLBC.Loan)
           exact Rat.add_nonneg (hg g (.head _) _ _) (ihg (k + 1) ts F₀ (fun z hz => hg z (.tail _ hz)))
     cases ovsStripPatterns τ with
     | slice elemTy' => exact aux 0 es (List.replicate es.length elemTy') F ih
+    | array elemTy' _ => exact aux 0 es (List.replicate es.length elemTy') F ih
     | _ => exact Rat.le_refl
   | bool _ | int _ _ | char _ | fnDef _ | boxDerefPtr _ _ | bot _
   | loanMut _ _ | borrowMut _ _ | loanShr _ _ | borrowRes _ _
@@ -1684,6 +1809,7 @@ mutual
       rw [typedValShrFracSum.eq_def, typedValShrFracSum.eq_def]; dsimp only
       cases ovsStripPatterns τ with
       | slice elemTy' => exact typedValShrFracSumList_eq_of_set_eq krate L heq F ℓ_phys 0 es _
+      | array elemTy' _ => exact typedValShrFracSumList_eq_of_set_eq krate L heq F ℓ_phys 0 es _
       | _ => rfl
     | .bool _, _ | .int _ _, _ | .char _, _ | .fnDef _, _ | .boxDerefPtr _ _, _
     | .bot _, _ | .loanMut _ _, _ | .borrowMut _ _, _ | .loanShr _ _, _
@@ -2969,7 +3095,7 @@ private example {T : Type} [Target T] {GF : BundledGFunctors} {hlc : HasLC}
     (coh : SymEnvCoherence opaqueAdts env ctx bridge sglob sglobSig Ω Γ Γ_symB S L env_exec)
     {v : SymVal} {τ : SymTy}
     (hinΩ : (∃ x, Ω.getLocal? x = some (.live v)) ∨ (∃ u, Ω.getAnon? u = some v))
-    (hty : SymValTypedForEval krate opaqueAdts ctx v τ) :
+    (hty : SymValTypedForEval krate opaqueAdts ctx env_exec.vals v τ) :
     ∃ a_l1 : ctx.carrier τ,
       EvalSymVal krate opaqueAdts ctx sglobSig Ω env_exec.vals v τ a_l1 :=
   coh.evalSymVal_total hinΩ hty

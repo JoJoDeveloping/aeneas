@@ -161,25 +161,64 @@ end CarrierSimp
 
 end PolyTyCtx
 
-/-- Symbolic valuation environment `Γ` mapping `(σ, τ)` to its Layer-1 carrier `ctx.carrier τ`. -/
-abbrev SymValEnv {Eff : Effect.{0}} {krate : Crate} {fd : FunDecl}
-    (ctx : PolyTyCtx Eff krate fd) : Type :=
-  (σ : SymId) → (τ : SymTy) → Option (ctx.carrier τ)
+/-- Symbolic valuation environment `Γ` mapping `(σ, τ)` (and dynamic `'static` loans `(ℓ, τ)`)
+    to Layer-1 carriers `ctx.carrier τ`. -/
+structure SymValEnv {Eff : Effect.{0}} {krate : Crate} {fd : FunDecl}
+    (ctx : PolyTyCtx Eff krate fd) : Type where
+  sym  : (σ : SymId) → (τ : SymTy) → Option (ctx.carrier τ) := fun _ _ => none
+  stat : (ℓ : LLBC.Loan) → (τ : SymTy) → Option (ctx.carrier τ) := fun _ _ => none
+
+instance {Eff : Effect.{0}} {krate : Crate} {fd : FunDecl}
+    {ctx : PolyTyCtx Eff krate fd} :
+    CoeFun (SymValEnv ctx) (fun _ => (σ : SymId) → (τ : SymTy) → Option (ctx.carrier τ)) :=
+  ⟨SymValEnv.sym⟩
 
 namespace SymValEnv
 
 /-- Empty symbolic valuation environment. -/
 def empty {Eff : Effect.{0}} {krate : Crate} {fd : FunDecl}
     (ctx : PolyTyCtx Eff krate fd) : SymValEnv ctx :=
-  fun _ _ => none
+  {}
 
-/-- Bind `(σ, τ) ↦ a` in `Γ` (matching exact `SymTy` or equal-carrier region-erased keys). -/
+/-- Bind `(σ, τ) ↦ a` in `Γ.sym` (preserving `Γ.stat`). -/
 def insert {Eff : Effect.{0}} {krate : Crate} {fd : FunDecl}
     {ctx : PolyTyCtx Eff krate fd} (Γ : SymValEnv ctx)
     (σ : SymId) (τ : SymTy) (a : ctx.carrier τ) : SymValEnv ctx :=
-  fun σ' τ' =>
-    if h : σ' = σ ∧ τ' = τ then some (cast (congrArg ctx.carrier h.2.symm) a)
-    else Γ σ' τ'
+  { Γ with
+    sym := fun σ' τ' =>
+      if h : σ' = σ ∧ τ' = τ then some (cast (congrArg ctx.carrier h.2.symm) a)
+      else Γ.sym σ' τ' }
+
+/-- Bind dynamic `'static` loan `(ℓ, τ) ↦ a` in `Γ.stat` (preserving `Γ.sym`). -/
+def insertStat {Eff : Effect.{0}} {krate : Crate} {fd : FunDecl}
+    {ctx : PolyTyCtx Eff krate fd} (Γ : SymValEnv ctx)
+    (ℓ : LLBC.Loan) (τ : SymTy) (a : ctx.carrier τ) : SymValEnv ctx :=
+  { Γ with
+    stat := fun ℓ' τ' =>
+      if h : ℓ' = ℓ ∧ τ' = τ then some (cast (congrArg ctx.carrier h.2.symm) a)
+      else Γ.stat ℓ' τ' }
+
+/-- Alias `σ_new ↦ Γ.sym σ` across all `SymTy` (preserving `Γ.stat`). -/
+def aliasSym {Eff : Effect.{0}} {krate : Crate} {fd : FunDecl}
+    {ctx : PolyTyCtx Eff krate fd} (Γ : SymValEnv ctx)
+    (σ σ_new : SymId) : SymValEnv ctx :=
+  { Γ with sym := fun σ' τ₀ => if σ' == σ_new then Γ.sym σ τ₀ else Γ.sym σ' τ₀ }
+
+/-- Alias `σ_new ↦ Γ.sym σ` ONLY at types matching `τ` up to region erasure
+    (plus `.array et₀ len` when `τ = .slice et`), leaving all unrelated types untouched. -/
+def aliasSymTyped {Eff : Effect.{0}} {krate : Crate} {fd : FunDecl}
+    {ctx : PolyTyCtx Eff krate fd} (Γ : SymValEnv ctx)
+    (σ : SymId) (τ : SymTy) (σ_new : SymId) : SymValEnv ctx :=
+  { Γ with
+    sym := fun σ' τ₀ =>
+      if σ' == σ_new then
+        if τ.eqUpToErasedRegions τ₀ ||
+           (match τ, τ₀ with
+            | .slice et, .array et₀ _ => et.eqUpToErasedRegions et₀
+            | _, _ => false) then
+          Γ.sym σ τ₀
+        else Γ.sym σ' τ₀
+      else Γ.sym σ' τ₀ }
 
 /-- Bind a list of `(σ, τ, a)` entries left-to-right into `Γ`. -/
 def insertAll {Eff : Effect.{0}} {krate : Crate} {fd : FunDecl}
@@ -199,7 +238,76 @@ theorem insert_ne {Eff : Effect.{0}} {krate : Crate} {fd : FunDecl}
     {σ σ' : SymId} (τ τ' : SymTy) (a : ctx.carrier τ) (hne : σ' ≠ σ ∨ τ' ≠ τ) :
     (Γ.insert σ τ a) σ' τ' = Γ σ' τ' := by
   have hnot : ¬ (σ' = σ ∧ τ' = τ) := fun ⟨h1, h2⟩ => hne.elim (· h1) (· h2)
+  change (Γ.insert σ τ a).sym σ' τ' = Γ.sym σ' τ'
   simp [insert, hnot]
+
+@[simp] theorem insert_stat {Eff : Effect.{0}} {krate : Crate} {fd : FunDecl}
+    {ctx : PolyTyCtx Eff krate fd} (Γ : SymValEnv ctx)
+    (σ : SymId) (τ : SymTy) (a : ctx.carrier τ) :
+    (Γ.insert σ τ a).stat = Γ.stat := rfl
+
+@[simp] theorem insertStat_self {Eff : Effect.{0}} {krate : Crate} {fd : FunDecl}
+    {ctx : PolyTyCtx Eff krate fd} (Γ : SymValEnv ctx)
+    (ℓ : LLBC.Loan) (τ : SymTy) (a : ctx.carrier τ) :
+    (Γ.insertStat ℓ τ a).stat ℓ τ = some a := by
+  simp [insertStat]
+
+theorem insertStat_ne {Eff : Effect.{0}} {krate : Crate} {fd : FunDecl}
+    {ctx : PolyTyCtx Eff krate fd} (Γ : SymValEnv ctx)
+    {ℓ ℓ' : LLBC.Loan} (τ τ' : SymTy) (a : ctx.carrier τ) (hne : ℓ' ≠ ℓ ∨ τ' ≠ τ) :
+    (Γ.insertStat ℓ τ a).stat ℓ' τ' = Γ.stat ℓ' τ' := by
+  have hnot : ¬ (ℓ' = ℓ ∧ τ' = τ) := fun ⟨h1, h2⟩ => hne.elim (· h1) (· h2)
+  simp [insertStat, hnot]
+
+@[simp] theorem insertStat_sym {Eff : Effect.{0}} {krate : Crate} {fd : FunDecl}
+    {ctx : PolyTyCtx Eff krate fd} (Γ : SymValEnv ctx)
+    (ℓ : LLBC.Loan) (τ : SymTy) (a : ctx.carrier τ) :
+    (Γ.insertStat ℓ τ a).sym = Γ.sym := rfl
+
+@[simp] theorem empty_sym {Eff : Effect.{0}} {krate : Crate} {fd : FunDecl}
+    (ctx : PolyTyCtx Eff krate fd) (σ : SymId) (τ : SymTy) :
+    (SymValEnv.empty ctx) σ τ = none := rfl
+
+@[simp] theorem empty_stat {Eff : Effect.{0}} {krate : Crate} {fd : FunDecl}
+    (ctx : PolyTyCtx Eff krate fd) (ℓ : LLBC.Loan) (τ : SymTy) :
+    (SymValEnv.empty ctx).stat ℓ τ = none := rfl
+
+@[simp] theorem aliasSym_sym {Eff : Effect.{0}} {krate : Crate} {fd : FunDecl}
+    {ctx : PolyTyCtx Eff krate fd} (Γ : SymValEnv ctx) (σ σ_new σ' : SymId) (τ : SymTy) :
+    (Γ.aliasSym σ σ_new) σ' τ = if σ' == σ_new then Γ σ τ else Γ σ' τ := rfl
+
+@[simp] theorem aliasSym_stat {Eff : Effect.{0}} {krate : Crate} {fd : FunDecl}
+    {ctx : PolyTyCtx Eff krate fd} (Γ : SymValEnv ctx) (σ σ_new : SymId) :
+    (Γ.aliasSym σ σ_new).stat = Γ.stat := rfl
+
+@[simp] theorem aliasSymTyped_sym {Eff : Effect.{0}} {krate : Crate} {fd : FunDecl}
+    {ctx : PolyTyCtx Eff krate fd} (Γ : SymValEnv ctx) (σ : SymId) (τ : SymTy) (σ_new σ' : SymId) (τ₀ : SymTy) :
+    (Γ.aliasSymTyped σ τ σ_new) σ' τ₀ =
+      if σ' == σ_new then
+        if τ.eqUpToErasedRegions τ₀ ||
+           (match τ, τ₀ with
+            | .slice et, .array et₀ _ => et.eqUpToErasedRegions et₀
+            | _, _ => false) then
+          Γ σ τ₀
+        else Γ σ' τ₀
+      else Γ σ' τ₀ := rfl
+
+@[simp] theorem aliasSymTyped_stat {Eff : Effect.{0}} {krate : Crate} {fd : FunDecl}
+    {ctx : PolyTyCtx Eff krate fd} (Γ : SymValEnv ctx) (σ : SymId) (τ : SymTy) (σ_new : SymId) :
+    (Γ.aliasSymTyped σ τ σ_new).stat = Γ.stat := rfl
+
+/-- Copy all typed bindings `(σ_old, τ)` to `(σ_new, τ)` (preserving `stat`). -/
+def copyKey {Eff : Effect.{0}} {krate : Crate} {fd : FunDecl} {ctx : PolyTyCtx Eff krate fd}
+    (vals : SymValEnv ctx) (σ_new σ_old : SymId) : SymValEnv ctx :=
+  { vals with sym := fun s τ => if s == σ_new then vals.sym σ_old τ else vals.sym s τ }
+
+@[simp] theorem copyKey_sym {Eff : Effect.{0}} {krate : Crate} {fd : FunDecl}
+    {ctx : PolyTyCtx Eff krate fd} (vals : SymValEnv ctx) (σ_new σ_old s : SymId) (τ : SymTy) :
+    (vals.copyKey σ_new σ_old) s τ = if s == σ_new then vals σ_old τ else vals s τ := rfl
+
+@[simp] theorem copyKey_stat {Eff : Effect.{0}} {krate : Crate} {fd : FunDecl}
+    {ctx : PolyTyCtx Eff krate fd} (vals : SymValEnv ctx) (σ_new σ_old : SymId) :
+    (vals.copyKey σ_new σ_old).stat = vals.stat := rfl
 
 end SymValEnv
 
@@ -330,66 +438,365 @@ theorem PolyTyCtx.carrier_eq_of_eraseSlotTy_eq {Eff : Effect.{0}} {krate : Crate
   have h1 := evalHiCarrierCore_eraseSlotTy krate ctx.tyCarriers ctx.constVals ctx.layouts (TraitDictTupleAux.get? fd.generics.numTraitClauses ctx.dicts) ctx.adtMap 64 τ₁
   have h2 := evalHiCarrierCore_eraseSlotTy krate ctx.tyCarriers ctx.constVals ctx.layouts (TraitDictTupleAux.get? fd.generics.numTraitClauses ctx.dicts) ctx.adtMap 64 τ₂
   have hc := congrArg ctx.carrier h; simp only [PolyTyCtx.carrier, evalHiCarrier] at h1 h2 hc; exact h1.symm.trans (hc.trans h2)
+
+/-- Cast a carrier value from `ty.stripPatterns` back to `ty`. -/
+def PolyTyCtx.castOfStripPatterns {Eff : Effect.{0}} {krate : Crate} {fd : FunDecl}
+    (ctx : PolyTyCtx Eff krate fd) : (ty : SymTy) → ctx.carrier ty.stripPatterns → ctx.carrier ty
+  | .pattern base pat, a =>
+    cast (ctx.carrier_pattern base pat).symm (ctx.castOfStripPatterns base a)
+  | .scalar _, a | .tuple _, a | .array _ _, a | .slice _, a | .adt _ _ _ _ _, a
+  | .box _, a | .ref _ _ _, a | .rawPtr _ _, a | .fnDef _ _, a | .fnPtr _ _, a
+  | .typeVar _, a | .traitType _ _, a | .never, a => a
 /-- Key identifying a region-abstraction backward-closure slot (`loan ℓ`, `proj σ ρ`,
-    `loanInner ℓ ρ` for nested mutable borrows, or `callWire absId tag idx` for call DAG edges). -/
+    `loanInner ℓ ρ` for nested mutable borrows, `outerToPipe ℓ ρ` for call return outer-to-pipe
+    routing, or `edge prodId consId idx` for call DAG edges). -/
 inductive BackSlotKey where
-  | loan (ℓ : LLBC.Loan)
-  | proj (σ : SymId) (ρ : RegionVar)
-  | loanInner (ℓ : LLBC.Loan) (ρ : RegionVar)
-  | callWire (absId : AbsId) (tag : Nat) (idx : Nat)
+  | loan        (ℓ : LLBC.Loan)
+  | proj        (σ : SymId) (ρ : RegionVar)
+  | loanInner   (ℓ : LLBC.Loan) (ρ : RegionVar)
+  | outerToPipe (ℓ : LLBC.Loan) (ρ : RegionVar)
+  | edge        (prodId : AbsId) (consId : AbsId) (idx : Nat)
   deriving DecidableEq, Repr, Inhabited
+
 /-- Key-indexed Layer-1 slot valuation map used to route backward give-back values. -/
-abbrev SlotValMap {Eff : Effect.{0}} {krate : Crate} {fd : FunDecl} (ctx : PolyTyCtx Eff krate fd) : Type := BackSlotKey → Option (Σ τ : SymTy, ctx.carrier τ)
+abbrev SlotValMap {Eff : Effect.{0}} {krate : Crate} {fd : FunDecl} (ctx : PolyTyCtx Eff krate fd) : Type :=
+  BackSlotKey → Option (Σ τ : SymTy, ctx.carrier τ)
+
 namespace SlotValMap
 section
 variable {Eff : Effect.{0}} {krate : Crate} {fd : FunDecl} {ctx : PolyTyCtx Eff krate fd}
+
 def empty (ctx : PolyTyCtx Eff krate fd) : SlotValMap ctx := fun _ => none
-def insert (m : SlotValMap ctx) (k : BackSlotKey) (τ : SymTy) (a : ctx.carrier τ) : SlotValMap ctx := fun k' => if k' == k then some ⟨τ, a⟩ else m k'
-def erase (m : SlotValMap ctx) (k : BackSlotKey) : SlotValMap ctx := fun k' => if k' == k then none else m k'
+
+def insert (m : SlotValMap ctx) (k : BackSlotKey) (τ : SymTy) (a : ctx.carrier τ) : SlotValMap ctx :=
+  fun k' => if k' == k then some ⟨τ, a⟩ else m k'
+
+def erase (m : SlotValMap ctx) (k : BackSlotKey) : SlotValMap ctx :=
+  fun k' => if k' == k then none else m k'
+
+/-- Left-biased union of two local slot maps (`m₁` wins on overlap). -/
+def union (m₁ m₂ : SlotValMap ctx) : SlotValMap ctx :=
+  fun k => match m₁ k with | some v => some v | none => m₂ k
+
 def getTyped? (m : SlotValMap ctx) (k : BackSlotKey) (τ : SymTy) : Option (ctx.carrier τ) :=
-  match m k with | none => none | some ⟨τ', a⟩ => if h : τ' = τ then some (cast (congrArg ctx.carrier h) a) else if he : τ'.eraseSlotTy = τ.eraseSlotTy then some (cast (ctx.carrier_eq_of_eraseSlotTy_eq he) a) else match τ', τ with
-    | .slice e₁, .array e₂ len =>
-      if he₂ : e₁.eraseSlotTy = e₂.eraseSlotTy then
-        let xs : List (ctx.carrier e₁) := cast (ctx.carrier_slice e₁) a
-        if xs.length == len then
-          let xs' : List (ctx.carrier e₂) := cast (congrArg List (ctx.carrier_eq_of_eraseSlotTy_eq he₂)) xs
-          some (cast (ctx.carrier_array e₂ len).symm xs')
+  match m k with
+  | none => none
+  | some ⟨τ', a⟩ =>
+    if h : τ' = τ then some (cast (congrArg ctx.carrier h) a)
+    else if he : τ'.eraseSlotTy = τ.eraseSlotTy then some (cast (ctx.carrier_eq_of_eraseSlotTy_eq he) a)
+    else match h_er1 : τ'.eraseSlotTy, τ with
+      | .slice e₁', .array e₂ len =>
+        if he₂ : e₁' = e₂.eraseSlotTy then
+          have hcar₁ : ctx.carrier τ' = ctx.carrier (.slice e₁') :=
+            ctx.carrier_eq_of_eraseSlotTy_eq (by rw [h_er1, SymTy.eraseSlotTy, he₂, eraseSlotTy_idem])
+          let xs : List (ctx.carrier e₁') := cast (hcar₁.trans (ctx.carrier_slice e₁')) a
+          if xs.length == len then
+            have he_el : e₁'.eraseSlotTy = e₂.eraseSlotTy := by rw [he₂, eraseSlotTy_idem]
+            let xs' : List (ctx.carrier e₂) := cast (congrArg List (ctx.carrier_eq_of_eraseSlotTy_eq he_el)) xs
+            some (cast (ctx.carrier_array e₂ len).symm xs')
+          else none
         else none
-      else none
-    | _, _ => none
+      | _, _ => none
+
+/-- Swap `ℓ₁ ↔ ℓ₂` across `.loan`, `.loanInner`, and `.outerToPipe`. -/
 def swapLoan (ℓ₁ ℓ₂ : LLBC.Loan) (m : SlotValMap ctx) : SlotValMap ctx :=
+  let sw (ℓ : LLBC.Loan) := if ℓ == ℓ₁ then ℓ₂ else if ℓ == ℓ₂ then ℓ₁ else ℓ
   fun
-  | .loan ℓ => if ℓ == ℓ₁ then m (.loan ℓ₂) else if ℓ == ℓ₂ then m (.loan ℓ₁) else m (.loan ℓ)
-  | .loanInner ℓ ρ => if ℓ == ℓ₁ then m (.loanInner ℓ₂ ρ) else if ℓ == ℓ₂ then m (.loanInner ℓ₁ ρ) else m (.loanInner ℓ ρ)
+  | .loan ℓ => m (.loan (sw ℓ))
+  | .loanInner ℓ ρ => m (.loanInner (sw ℓ) ρ)
+  | .outerToPipe ℓ ρ => m (.outerToPipe (sw ℓ) ρ)
   | k => m k
+
+/-- Swap `ℓ₁ ↔ ℓ₂` across `.loan` ONLY (preserving `.loanInner` and `.outerToPipe` when
+    `ℓ₁` and `ℓ₂` share the same canonical `innerOrigin`). -/
+def swapLoanKeepInner (ℓ₁ ℓ₂ : LLBC.Loan) (m : SlotValMap ctx) : SlotValMap ctx :=
+  let sw (ℓ : LLBC.Loan) := if ℓ == ℓ₁ then ℓ₂ else if ℓ == ℓ₂ then ℓ₁ else ℓ
+  fun
+  | .loan ℓ => m (.loan (sw ℓ))
+  | k => m k
+
+/-- Swap `ℓ₁ ↔ ℓ₂` ONLY on `.loanInner` and `.outerToPipe` (leaving `.loan`, `.proj`, `.edge` untouched). -/
+def swapLoanInnerAndOuterPipeOnly (ℓ₁ ℓ₂ : LLBC.Loan) (m : SlotValMap ctx) : SlotValMap ctx :=
+  let sw (ℓ : LLBC.Loan) := if ℓ == ℓ₁ then ℓ₂ else if ℓ == ℓ₂ then ℓ₁ else ℓ
+  fun
+  | .loanInner ℓ ρ => m (.loanInner (sw ℓ) ρ)
+  | .outerToPipe ℓ ρ => m (.outerToPipe (sw ℓ) ρ)
+  | k => m k
+
 def renameLoan (ℓ_new ℓ_old : LLBC.Loan) (m : SlotValMap ctx) : SlotValMap ctx :=
   if ℓ_new == ℓ_old then m
   else fun
     | .loan ℓ => if ℓ == ℓ_new then m (.loan ℓ_old) else if ℓ == ℓ_old then none else m (.loan ℓ)
     | .loanInner ℓ ρ => if ℓ == ℓ_new then m (.loanInner ℓ_old ρ) else if ℓ == ℓ_old then none else m (.loanInner ℓ ρ)
+    | .outerToPipe ℓ ρ => if ℓ == ℓ_new then m (.outerToPipe ℓ_old ρ) else if ℓ == ℓ_old then none else m (.outerToPipe ℓ ρ)
     | k => m k
-def swapSym (σ₁ σ₂ : SymId) (m : SlotValMap ctx) : SlotValMap ctx := fun | .proj σ ρ => if σ == σ₁ then m (.proj σ₂ ρ) else if σ == σ₂ then m (.proj σ₁ ρ) else m (.proj σ ρ) | k => m k
-def renameSym (σ_new σ_old : SymId) (m : SlotValMap ctx) : SlotValMap ctx := if σ_new == σ_old then m else fun | .proj σ ρ => if σ == σ_new then m (.proj σ_old ρ) else if σ == σ_old then none else m (.proj σ ρ) | k => m k
+
+def swapSym (σ₁ σ₂ : SymId) (m : SlotValMap ctx) : SlotValMap ctx :=
+  fun | .proj σ ρ => if σ == σ₁ then m (.proj σ₂ ρ) else if σ == σ₂ then m (.proj σ₁ ρ) else m (.proj σ ρ) | k => m k
+
+def renameSym (σ_new σ_old : SymId) (m : SlotValMap ctx) : SlotValMap ctx :=
+  if σ_new == σ_old then m else fun | .proj σ ρ => if σ == σ_new then m (.proj σ_old ρ) else if σ == σ_old then none else m (.proj σ ρ) | k => m k
+
+private theorem swLoan_involutive (ℓ₁ ℓ₂ ℓ : LLBC.Loan) :
+    (let sw := fun x => if x == ℓ₁ then ℓ₂ else if x == ℓ₂ then ℓ₁ else x; sw (sw ℓ)) = ℓ := by
+  dsimp only
+  by_cases h1 : ℓ == ℓ₁
+  · have he1 : ℓ = ℓ₁ := beq_iff_eq.mp h1; subst he1
+    simp only [beq_self_eq_true, ↓reduceIte]
+    by_cases h21 : ℓ₂ == ℓ
+    · simp only [h21, ↓reduceIte]; exact beq_iff_eq.mp h21
+    · simp [h21]
+  · by_cases h2 : ℓ == ℓ₂
+    · have he2 : ℓ = ℓ₂ := beq_iff_eq.mp h2; subst he2
+      have hne : (ℓ == ℓ₁) = false := Bool.eq_false_iff.mpr fun h => h1 h
+      simp [hne]
+    · simp [h1, h2]
+
+@[simp] theorem swapLoan_involutive (ℓ₁ ℓ₂ : LLBC.Loan) (m : SlotValMap ctx) :
+    (m.swapLoan ℓ₁ ℓ₂).swapLoan ℓ₁ ℓ₂ = m := by
+  funext k; cases k <;> simp only [swapLoan, swLoan_involutive]
+
+@[simp] theorem swapLoanKeepInner_involutive (ℓ₁ ℓ₂ : LLBC.Loan) (m : SlotValMap ctx) :
+    (m.swapLoanKeepInner ℓ₁ ℓ₂).swapLoanKeepInner ℓ₁ ℓ₂ = m := by
+  funext k; cases k <;> simp only [swapLoanKeepInner, swLoan_involutive]
+
+@[simp] theorem swapLoanInnerAndOuterPipeOnly_involutive (ℓ₁ ℓ₂ : LLBC.Loan) (m : SlotValMap ctx) :
+    (m.swapLoanInnerAndOuterPipeOnly ℓ₁ ℓ₂).swapLoanInnerAndOuterPipeOnly ℓ₁ ℓ₂ = m := by
+  funext k; cases k <;> simp only [swapLoanInnerAndOuterPipeOnly, swLoan_involutive]
+
+/-- Remap incoming `.edge` keys into `A₁` (`isFirst = true`, even `2*idx`) or `A₂`
+    (`isFirst = false`, odd `2*idx + 1`) when `A₁` and `A₂` merge into `newId`. -/
+def remapMergedIn (id₁ id₂ newId : AbsId) (isFirst : Bool)
+    (m_in : SlotValMap ctx) : SlotValMap ctx :=
+  fun
+  | .edge p c idx =>
+    if isFirst && c == id₁ && p != id₂ then m_in (.edge p newId (2 * idx))
+    else if !isFirst && c == id₂ && p != id₁ then m_in (.edge p newId (2 * idx + 1))
+    else m_in (.edge p c idx)
+  | k => m_in k
+
+/-- Combine output-only maps `m₁` (from `A₁`) and `m₂` (from `A₂`) into `newId`'s output map:
+    outgoing `.edge` keys to surviving children `c ∉ {id₁, id₂, newId}` are tagged by parity
+    (`2*idx` for `A₁`, `2*idx+1` for `A₂`), internal `A₂ → A₁` edges are dropped, and non-edge
+    keys keep only those matching `keepNonEdge` with left-biased union `m₁.union m₂`. -/
+def mergeEdgeOut (id₁ id₂ newId : AbsId)
+    (m₁ m₂ : SlotValMap ctx) (keepNonEdge : BackSlotKey → Bool := fun _ => true) : SlotValMap ctx :=
+  fun
+  | .edge p c k =>
+    if p == newId && c != id₁ && c != id₂ && c != newId then
+      if k % 2 == 0 then m₁ (.edge id₁ c (k / 2))
+      else m₂ (.edge id₂ c (k / 2))
+    else none
+  | k =>
+    if keepNonEdge k then
+      match m₁ k with | some v => some v | none => m₂ k
+    else none
+
+/-- Remap a waiting child `consId`'s input map after parents `id₁`, `id₂` merge into `newId`. -/
+def remapChildEdgeIn (id₁ id₂ newId consId : AbsId)
+    (m_in : SlotValMap ctx) : SlotValMap ctx :=
+  fun
+  | .edge p c idx =>
+    if c == consId then
+      if p == id₁ then m_in (.edge newId consId (2 * idx))
+      else if p == id₂ then m_in (.edge newId consId (2 * idx + 1))
+      else m_in (.edge p c idx)
+    else m_in (.edge p c idx)
+  | k => m_in k
+
+/-- Remap a surviving parent `prodId`'s output map after children `id₁`, `id₂` merge into `newId`. -/
+def remapParentEdgeOut (prodId id₁ id₂ newId : AbsId)
+    (m_out : SlotValMap ctx) : SlotValMap ctx :=
+  fun
+  | .edge p c k =>
+    if p == prodId && c == newId then
+      if k % 2 == 0 then m_out (.edge prodId id₁ (k / 2))
+      else m_out (.edge prodId id₂ (k / 2))
+    else if p == prodId && (c == id₁ || c == id₂) then none
+    else m_out (.edge p c k)
+  | k => m_out k
+
+@[simp] theorem mergeEdgeOut_even (id₁ id₂ newId c : AbsId) (idx : Nat) (m₁ m₂ : SlotValMap ctx)
+    (hc1 : c ≠ id₁) (hc2 : c ≠ id₂) (hcn : c ≠ newId)
+    (keepNonEdge : BackSlotKey → Bool := fun _ => true) :
+    (mergeEdgeOut id₁ id₂ newId m₁ m₂ keepNonEdge) (.edge newId c (2 * idx)) = m₁ (.edge id₁ c idx) := by
+  simp [mergeEdgeOut, hc1, hc2, hcn]
+
+@[simp] theorem mergeEdgeOut_odd (id₁ id₂ newId c : AbsId) (idx : Nat) (m₁ m₂ : SlotValMap ctx)
+    (hc1 : c ≠ id₁) (hc2 : c ≠ id₂) (hcn : c ≠ newId)
+    (keepNonEdge : BackSlotKey → Bool := fun _ => true) :
+    (mergeEdgeOut id₁ id₂ newId m₁ m₂ keepNonEdge) (.edge newId c (2 * idx + 1)) = m₂ (.edge id₂ c idx) := by
+  have hd : (2 * idx + 1) / 2 = idx := by omega
+  simp [mergeEdgeOut, hc1, hc2, hcn, hd]
+
+@[simp] theorem remapChildEdgeIn_left (id₁ id₂ newId consId : AbsId) (idx : Nat) (m : SlotValMap ctx) :
+    (remapChildEdgeIn id₁ id₂ newId consId m) (.edge id₁ consId idx) = m (.edge newId consId (2 * idx)) := by
+  simp [remapChildEdgeIn]
+
+@[simp] theorem remapChildEdgeIn_right (id₁ id₂ newId consId : AbsId) (idx : Nat) (m : SlotValMap ctx)
+    (hne : id₁ ≠ id₂) :
+    (remapChildEdgeIn id₁ id₂ newId consId m) (.edge id₂ consId idx) = m (.edge newId consId (2 * idx + 1)) := by
+  simp [remapChildEdgeIn, hne.symm]
+
+@[simp] theorem remapParentEdgeOut_even (prodId id₁ id₂ newId : AbsId) (idx : Nat) (m : SlotValMap ctx) :
+    (remapParentEdgeOut prodId id₁ id₂ newId m) (.edge prodId newId (2 * idx)) = m (.edge prodId id₁ idx) := by
+  simp [remapParentEdgeOut]
+
+@[simp] theorem remapParentEdgeOut_odd (prodId id₁ id₂ newId : AbsId) (idx : Nat) (m : SlotValMap ctx) :
+    (remapParentEdgeOut prodId id₁ id₂ newId m) (.edge prodId newId (2 * idx + 1)) = m (.edge prodId id₂ idx) := by
+  have hd : (2 * idx + 1) / 2 = idx := by omega
+  simp [remapParentEdgeOut, hd]
+
+@[simp] theorem remapMergedIn_left (id₁ id₂ newId p : AbsId) (idx : Nat) (m : SlotValMap ctx)
+    (hp2 : p ≠ id₂) :
+    (remapMergedIn id₁ id₂ newId true m) (.edge p id₁ idx) = m (.edge p newId (2 * idx)) := by
+  simp [remapMergedIn, hp2]
+
+@[simp] theorem remapMergedIn_right (id₁ id₂ newId p : AbsId) (idx : Nat) (m : SlotValMap ctx)
+    (hp1 : p ≠ id₁) :
+    (remapMergedIn id₁ id₂ newId false m) (.edge p id₂ idx) = m (.edge p newId (2 * idx + 1)) := by
+  simp [remapMergedIn, hp1]
+
 end
 end SlotValMap
-/-- Full runtime symbolic execution environment pairing `vals`, key-indexed `slots`, and `backs`. -/
-structure SymExecEnv {Eff : Effect.{0}} {krate : Crate} {fd : FunDecl} (ctx : PolyTyCtx Eff krate fd) : Type where
-  vals  : SymValEnv ctx
-  slots : SlotValMap ctx := fun _ => none
-  backs : AbsId → SlotValMap ctx → ITree (termE ⊕ₑ Eff) (SlotValMap ctx) := fun _ m => pure m
+
+/-- Single-shot local value-passing backward closure: reads only its abstraction's remaining
+    inputs from `m_in` and returns a fresh output-only `SlotValMap`. -/
+abbrev LocalBackClosure {Eff : Effect.{0}} {krate : Crate} {fd : FunDecl}
+    (ctx : PolyTyCtx Eff krate fd) : Type :=
+  SlotValMap ctx → ITree (termE ⊕ₑ Eff) (SlotValMap ctx)
+
+/-- Runtime symbolic execution environment (ZERO global `slots`!). -/
+structure SymExecEnv {Eff : Effect.{0}} {krate : Crate} {fd : FunDecl}
+    (ctx : PolyTyCtx Eff krate fd) : Type where
+  vals        : SymValEnv ctx
+  backs       : AbsId → LocalBackClosure ctx := fun _ _ => pure (SlotValMap.empty ctx)
+  innerOrigin : LLBC.Loan → LLBC.Loan := id
+  usedOrigins : List LLBC.Loan := []
+
 namespace SymExecEnv
 section
 variable {Eff : Effect.{0}} {krate : Crate} {fd : FunDecl} {ctx : PolyTyCtx Eff krate fd}
+
 def ofVals (Γ : SymValEnv ctx) : SymExecEnv ctx := { vals := Γ }
 def empty (ctx : PolyTyCtx Eff krate fd) : SymExecEnv ctx := { vals := SymValEnv.empty ctx }
-def withVals (env : SymExecEnv ctx) (f : SymValEnv ctx → SymValEnv ctx) : SymExecEnv ctx := { env with vals := f env.vals }
-def insertVal (env : SymExecEnv ctx) (σ : SymId) (τ : SymTy) (a : ctx.carrier τ) : SymExecEnv ctx := { env with vals := env.vals.insert σ τ a }
-def insertSlot (env : SymExecEnv ctx) (k : BackSlotKey) (τ : SymTy) (a : ctx.carrier τ) : SymExecEnv ctx := { env with slots := env.slots.insert k τ a }
-def insertBack (env : SymExecEnv ctx) (aid : AbsId) (fn : SlotValMap ctx → ITree (termE ⊕ₑ Eff) (SlotValMap ctx)) : SymExecEnv ctx := { env with backs := fun id => if id == aid then fn else env.backs id }
-def removeBack (env : SymExecEnv ctx) (aid : AbsId) : SymExecEnv ctx := { env with backs := fun id => if id == aid then (fun m => pure m) else env.backs id }
-def composeBacks (env : SymExecEnv ctx) (id₁ id₂ newId : AbsId) : SymExecEnv ctx := let f₁ := env.backs id₁; let f₂ := env.backs id₂; { env with backs := fun id => if id == newId then fun m => do let m₁ ← f₁ m; let m₂ ← f₂ m₁; f₁ m₂ else if id == id₁ || id == id₂ then fun m => pure m else env.backs id }
-def renameLoanKey (env : SymExecEnv ctx) (ℓ_new ℓ_old : LLBC.Loan) : SymExecEnv ctx := { env with slots := env.slots.renameLoan ℓ_new ℓ_old, backs := fun id m => do let m' ← env.backs id (m.swapLoan ℓ_new ℓ_old); pure (m'.swapLoan ℓ_new ℓ_old) }
-def renameSymBKey (env : SymExecEnv ctx) (σ_new σ_old : SymId) : SymExecEnv ctx := { env with slots := env.slots.renameSym σ_new σ_old, backs := fun id m => do let m' ← env.backs id (m.swapSym σ_new σ_old); pure (m'.swapSym σ_new σ_old) }
+def withVals (env : SymExecEnv ctx) (f : SymValEnv ctx → SymValEnv ctx) : SymExecEnv ctx :=
+  { env with vals := f env.vals }
+def insertVal (env : SymExecEnv ctx) (σ : SymId) (τ : SymTy) (a : ctx.carrier τ) : SymExecEnv ctx :=
+  { env with vals := env.vals.insert σ τ a }
+def copySymBindings (env : SymExecEnv ctx) (σ_new σ_old : SymId) : SymExecEnv ctx :=
+  env.withVals (·.copyKey σ_new σ_old)
+
+def insertBack (env : SymExecEnv ctx) (aid : AbsId) (fn : LocalBackClosure ctx) :
+    SymExecEnv ctx :=
+  { env with backs := fun id => if id == aid then fn else env.backs id }
+
+def removeBack (env : SymExecEnv ctx) (aid : AbsId) : SymExecEnv ctx :=
+  env.insertBack aid (fun _ => pure (SlotValMap.empty ctx))
+
+def partialApplyKey (env : SymExecEnv ctx) (aid : AbsId)
+    (k : BackSlotKey) (τ : SymTy) (a : ctx.carrier τ) : SymExecEnv ctx :=
+  let old := env.backs aid
+  env.insertBack aid (fun m => old (m.insert k τ a))
+
+def partialApplyMap (env : SymExecEnv ctx) (aid : AbsId)
+    (m_fix : SlotValMap ctx) : SymExecEnv ctx :=
+  let old := env.backs aid
+  env.insertBack aid (fun m => old (m_fix.union m))
+
+def preMapBack (env : SymExecEnv ctx) (aid : AbsId)
+    (f : SlotValMap ctx → SlotValMap ctx) : SymExecEnv ctx :=
+  let old := env.backs aid
+  env.insertBack aid (fun m => old (f m))
+
+def postMapBack (env : SymExecEnv ctx) (aid : AbsId)
+    (g : SlotValMap ctx → SlotValMap ctx) : SymExecEnv ctx :=
+  let old := env.backs aid
+  env.insertBack aid (fun m => do let m_out ← old m; pure (g m_out))
+
+def aliasInnerLoan (env : SymExecEnv ctx) (ℓ_new ℓ₀ : LLBC.Loan) : SymExecEnv ctx :=
+  let o₀ := env.innerOrigin ℓ₀
+  { env with
+    innerOrigin := fun ℓ => if ℓ == ℓ_new then o₀ else env.innerOrigin ℓ
+    usedOrigins := o₀ :: env.usedOrigins }
+
+/-- Isolate a freshly minted loan `ℓ_fresh` so its canonical origin is `ℓ_fresh` itself,
+    evacuating any retired/live alias collision at `ℓ_fresh` to a fresh origin `o_new` via
+    `SlotValMap.swapLoanInnerAndOuterPipeOnly`. -/
+def mintFreshLoan (env : SymExecEnv ctx) (liveLoans : List LLBC.Loan) (ℓ_fresh : LLBC.Loan) :
+    SymExecEnv ctx :=
+  let collides :=
+    env.innerOrigin ℓ_fresh != ℓ_fresh ||
+    env.usedOrigins.contains ℓ_fresh ||
+    liveLoans.any (fun x => env.innerOrigin x == ℓ_fresh)
+  if !collides then
+    { env with usedOrigins := ℓ_fresh :: env.usedOrigins }
+  else
+    let o_new := 1 + (ℓ_fresh :: (liveLoans ++ liveLoans.map env.innerOrigin ++ env.usedOrigins)).foldl max 0
+    { env with
+      backs := fun id m => do
+        let m' ← env.backs id (m.swapLoanInnerAndOuterPipeOnly ℓ_fresh o_new)
+        pure (m'.swapLoanInnerAndOuterPipeOnly ℓ_fresh o_new)
+      innerOrigin := fun ℓ =>
+        if ℓ == ℓ_fresh then ℓ_fresh
+        else
+          let o := env.innerOrigin ℓ
+          if o == ℓ_fresh then o_new else o
+      usedOrigins := ℓ_fresh :: o_new :: env.usedOrigins }
+
+/-- One-way composition (`A₂` runs ONCE first, feeds cancelled loans/projs + `A₂ → A₁` edge
+    into `A₁`, `A₁` runs ONCE second) + parity remapping of waiting children & surviving parents. -/
+def composeBacks (env : SymExecEnv ctx) (id₁ id₂ newId : AbsId)
+    (childIds parentIds : List AbsId)
+    (keepNonEdge : BackSlotKey → Bool := fun _ => true) : SymExecEnv ctx :=
+  let back₁ := env.backs id₁
+  let back₂ := env.backs id₂
+  let backMerged : LocalBackClosure ctx := fun m_in => do
+    let m_out₂ ← back₂ (m_in.remapMergedIn id₁ id₂ newId false)
+    let m_out₁ ← back₁ (m_out₂.union (m_in.remapMergedIn id₁ id₂ newId true))
+    pure (SlotValMap.mergeEdgeOut id₁ id₂ newId m_out₁ m_out₂ keepNonEdge)
+  let env₁ := ((env.removeBack id₁).removeBack id₂).insertBack newId backMerged
+  let env₂ := childIds.foldl (fun e cid =>
+    e.preMapBack cid (SlotValMap.remapChildEdgeIn id₁ id₂ newId cid)) env₁
+  parentIds.foldl (fun e pid =>
+    e.postMapBack pid (SlotValMap.remapParentEdgeOut pid id₁ id₂ newId)) env₂
+
+/-- 3-branch loan rename `ℓ_old ↦ ℓ_new` across all `backs`, `innerOrigin`, and `usedOrigins`:
+    - `ℓ_new == ℓ_old`: identity.
+    - `env.innerOrigin ℓ_old == ℓ_new`: returns home to `ℓ_old`'s origin (`swapLoanKeepInner`),
+      resetting `ℓ_new`/`ℓ_old` origins without touching `usedOrigins`.
+    - Otherwise: isolates `ℓ_new` via `mintFreshLoan liveLoans ℓ_new` first, then conjugates
+      `backs`, `innerOrigin`, and `usedOrigins` by `swapLoan ℓ_new ℓ_old`. -/
+def renameLoanKey (env : SymExecEnv ctx) (liveLoans : List LLBC.Loan)
+    (ℓ_new ℓ_old : LLBC.Loan) : SymExecEnv ctx :=
+  if ℓ_new == ℓ_old then env
+  else if env.innerOrigin ℓ_old == ℓ_new then
+    { env with
+      backs := fun id m => do
+        let m' ← env.backs id (m.swapLoanKeepInner ℓ_new ℓ_old)
+        pure (m'.swapLoanKeepInner ℓ_new ℓ_old)
+      innerOrigin := fun ℓ =>
+        if ℓ == ℓ_new then ℓ_new
+        else if ℓ == ℓ_old then ℓ_old
+        else env.innerOrigin ℓ }
+  else
+    let env₀ := env.mintFreshLoan liveLoans ℓ_new
+    let sw (ℓ : LLBC.Loan) := if ℓ == ℓ_new then ℓ_old else if ℓ == ℓ_old then ℓ_new else ℓ
+    { env₀ with
+      backs := fun id m => do
+        let m' ← env₀.backs id (m.swapLoan ℓ_new ℓ_old)
+        pure (m'.swapLoan ℓ_new ℓ_old)
+      innerOrigin := fun ℓ => sw (env₀.innerOrigin (sw ℓ))
+      usedOrigins := env₀.usedOrigins.map sw }
+
+def renameSymBKey (env : SymExecEnv ctx) (σ_new σ_old : SymId) : SymExecEnv ctx :=
+  if σ_new == σ_old then env
+  else
+    { env with
+      backs := fun id m => do
+        let m' ← env.backs id (m.swapSym σ_new σ_old)
+        pure (m'.swapSym σ_new σ_old) }
+
 end
 end SymExecEnv
 
@@ -583,6 +990,18 @@ mutual
         (heqTy : τ'.eqUpToErasedRegions τ = true)
         (heq : ctx.carrier τ' = ctx.carrier τ) :
         EvalSymVal krate opaqueAdts ctx sglob Ω Γ (.symB σ τ') τ (cast heq a')
+    | symSliceAsArray {σ : SymId} {elemTy' elemTy : SymTy} {len : Nat}
+        {a' : ctx.carrier (.array elemTy' len)}
+        (hget : Γ σ (.array elemTy' len) = some a')
+        (heqTy : elemTy'.eqUpToErasedRegions elemTy = true)
+        (heq : ctx.carrier (.array elemTy' len) = ctx.carrier (.array elemTy len)) :
+        EvalSymVal krate opaqueAdts ctx sglob Ω Γ (.sym σ (.slice elemTy')) (.array elemTy len) (cast heq a')
+    | symBSliceAsArray {σ : SymId} {elemTy' elemTy : SymTy} {len : Nat}
+        {a' : ctx.carrier (.array elemTy' len)}
+        (hget : Γ σ (.array elemTy' len) = some a')
+        (heqTy : elemTy'.eqUpToErasedRegions elemTy = true)
+        (heq : ctx.carrier (.array elemTy' len) = ctx.carrier (.array elemTy len)) :
+        EvalSymVal krate opaqueAdts ctx sglob Ω Γ (.symB σ (.slice elemTy')) (.array elemTy len) (cast heq a')
     | box {inner : SymVal} {τ : SymTy} {a : ctx.carrier τ}
         (hinner : EvalSymVal krate opaqueAdts ctx sglob Ω Γ inner τ a) :
         EvalSymVal krate opaqueAdts ctx sglob Ω Γ (.box inner) (.box τ)
@@ -614,6 +1033,15 @@ mutual
         (heq : ctx.carrier entry.symTy = ctx.carrier τ) :
         EvalSymVal krate opaqueAdts ctx sglob Ω Γ (.borrowShr ℓ ty_b) (.ref ρ τ .Shared)
           (cast ((ctx.carrier_ref ρ τ .Shared).trans heq.symm).symm entry.layer1)
+    | borrowShrDynStatic {ℓ : LLBC.Loan} {ρ : RegionVar} {ty_b τ ty_s : SymTy}
+        {a' : ctx.carrier ty_s}
+        (hstat : Ω.getStaticLoan? ℓ = some ty_s)
+        (hnotGlob : ∀ gid entry, sglob gid = some entry → entry.loanId ≠ ℓ)
+        (hget : Γ.stat ℓ ty_s = some a')
+        (heqTy : ty_s.eqUpToRegions τ = true)
+        (heq : ctx.carrier ty_s = ctx.carrier τ) :
+        EvalSymVal krate opaqueAdts ctx sglob Ω Γ (.borrowShr ℓ ty_b) (.ref ρ τ .Shared)
+          (cast ((ctx.carrier_ref ρ τ .Shared).trans heq.symm).symm a')
     | loanShr {ℓ : LLBC.Loan} {snap : SymVal} {τ : SymTy} {a : ctx.carrier τ}
         (hsnap : EvalSymVal krate opaqueAdts ctx sglob Ω Γ snap τ a) :
         EvalSymVal krate opaqueAdts ctx sglob Ω Γ (.loanShr ℓ snap) τ a
@@ -1032,44 +1460,113 @@ def SymTy.isCopyable {Eff : Effect.{0}} (krate : Crate) (opaqueAdts : List TypeD
     | .typeVar vid => ctx.copyOracle (.typeVar vid)
     | .traitType tr aid => ctx.copyOracle (.traitType tr aid)
 
-/- Refresh every `.sym σ τ` inside a copyable value `v` with a fresh `.sym σ' τ`, preserving
-   `UniqueSym` across `Operand.Copy` and extending `Γ` with `(σ' ↦ Γ σ τ)`. -/
+/- Refresh every `.sym σ τ` inside a copyable value `v` with a fresh `.sym σ' τ`
+   strictly within `[s₀, s₁)` (`s₀ ≤ s₁`), preserving `UniqueSym` across multi-operand
+   expressions and extending `Γ` via `Γ.aliasSymTyped σ τ σ_new`. -/
 mutual
-  inductive RefreshCopyVal {Eff : Effect.{0}} (krate : Crate) {fd : FunDecl}
+  inductive RefreshCopyValRange {Eff : Effect.{0}} (krate : Crate) {fd : FunDecl}
       (ctx : PolyTyCtx Eff krate fd) (Ω : SymState) :
-      SymVal → SymVal → List SymId → (SymValEnv ctx → SymValEnv ctx) → Prop where
-    | leafPlain {v : SymVal}
+      SymId → SymId → SymVal → SymVal → List SymId → (SymValEnv ctx → SymValEnv ctx) → Prop where
+    | leafPlain {s₀ s₁ : SymId} {v : SymVal}
+        (hle : s₀ ≤ s₁)
         (hleaf : (match v with
           | .bool _ | .int _ _ | .char _ | .fnDef _ | .boxDerefPtr _ _
           | .borrowShr _ _ | .borrowFake _ => true
           | _ => false) = true) :
-        RefreshCopyVal krate ctx Ω v v [] id
-    | sym {σ σ_new : SymId} {τ : SymTy}
-        (hfresh : Ω.SymFresh σ_new) :
-        RefreshCopyVal krate ctx Ω (.sym σ τ) (.sym σ_new τ) [σ_new]
-          (fun Γ => match Γ σ τ with | some a => Γ.insert σ_new τ a | none => Γ)
-    | tuple {fs fs' : List SymVal} {newSyms : List SymId} {upd : SymValEnv ctx → SymValEnv ctx}
-        (hlist : RefreshCopyValList krate ctx Ω fs fs' newSyms upd) :
-        RefreshCopyVal krate ctx Ω (.tuple fs) (.tuple fs') newSyms upd
-    | variant {tyId : TypeDeclId} {vid : VariantId} {disc : Int}
+        RefreshCopyValRange krate ctx Ω s₀ s₁ v v [] id
+    | sym {s₀ s₁ : SymId} {σ σ_new : SymId} {τ : SymTy}
+        (hfresh : Ω.SymFresh σ_new)
+        (hbounds : s₀ ≤ σ_new ∧ σ_new < s₁) :
+        RefreshCopyValRange krate ctx Ω s₀ s₁ (.sym σ τ) (.sym σ_new τ) [σ_new]
+          (fun Γ => Γ.aliasSymTyped σ τ σ_new)
+    | tuple {s₀ s₁ : SymId} {fs fs' : List SymVal} {newSyms : List SymId} {upd : SymValEnv ctx → SymValEnv ctx}
+        (hlist : RefreshCopyValListRange krate ctx Ω s₀ s₁ fs fs' newSyms upd) :
+        RefreshCopyValRange krate ctx Ω s₀ s₁ (.tuple fs) (.tuple fs') newSyms upd
+    | variant {s₀ s₁ : SymId} {tyId : TypeDeclId} {vid : VariantId} {disc : Int}
         {fs fs' : List SymVal} {newSyms : List SymId} {upd : SymValEnv ctx → SymValEnv ctx}
-        (hlist : RefreshCopyValList krate ctx Ω fs fs' newSyms upd) :
-        RefreshCopyVal krate ctx Ω (.variant tyId vid disc fs) (.variant tyId vid disc fs') newSyms upd
-    | array {elemTy : SymTy} {es es' : List SymVal} {newSyms : List SymId} {upd : SymValEnv ctx → SymValEnv ctx}
-        (hlist : RefreshCopyValList krate ctx Ω es es' newSyms upd) :
-        RefreshCopyVal krate ctx Ω (.array elemTy es) (.array elemTy es') newSyms upd
+        (hlist : RefreshCopyValListRange krate ctx Ω s₀ s₁ fs fs' newSyms upd) :
+        RefreshCopyValRange krate ctx Ω s₀ s₁ (.variant tyId vid disc fs) (.variant tyId vid disc fs') newSyms upd
+    | array {s₀ s₁ : SymId} {elemTy : SymTy} {es es' : List SymVal} {newSyms : List SymId} {upd : SymValEnv ctx → SymValEnv ctx}
+        (hlist : RefreshCopyValListRange krate ctx Ω s₀ s₁ es es' newSyms upd) :
+        RefreshCopyValRange krate ctx Ω s₀ s₁ (.array elemTy es) (.array elemTy es') newSyms upd
 
-  inductive RefreshCopyValList {Eff : Effect.{0}} (krate : Crate) {fd : FunDecl}
+  inductive RefreshCopyValListRange {Eff : Effect.{0}} (krate : Crate) {fd : FunDecl}
       (ctx : PolyTyCtx Eff krate fd) (Ω : SymState) :
-      List SymVal → List SymVal → List SymId → (SymValEnv ctx → SymValEnv ctx) → Prop where
-    | nil : RefreshCopyValList krate ctx Ω [] [] [] id
-    | cons {v v' : SymVal} {vs vs' : List SymVal}
+      SymId → SymId → List SymVal → List SymVal → List SymId → (SymValEnv ctx → SymValEnv ctx) → Prop where
+    | nil {s₀ s₁ : SymId} (hle : s₀ ≤ s₁) :
+        RefreshCopyValListRange krate ctx Ω s₀ s₁ [] [] [] id
+    | cons {s₀ s_mid s₁ : SymId} {v v' : SymVal} {vs vs' : List SymVal}
         {ns₁ ns₂ : List SymId} {u₁ u₂ : SymValEnv ctx → SymValEnv ctx}
-        (hhd : RefreshCopyVal krate ctx Ω v v' ns₁ u₁)
-        (htl : RefreshCopyValList krate ctx Ω vs vs' ns₂ u₂)
-        (hdisj : ∀ s ∈ ns₁, s ∉ ns₂) :
-        RefreshCopyValList krate ctx Ω (v :: vs) (v' :: vs') (ns₁ ++ ns₂) (u₂ ∘ u₁)
+        (hhd : RefreshCopyValRange krate ctx Ω s₀ s_mid v v' ns₁ u₁)
+        (htl : RefreshCopyValListRange krate ctx Ω s_mid s₁ vs vs' ns₂ u₂) :
+        RefreshCopyValListRange krate ctx Ω s₀ s₁ (v :: vs) (v' :: vs') (ns₁ ++ ns₂) (u₂ ∘ u₁)
 end
+
+mutual
+  theorem RefreshCopyValRange.bounds {Eff : Effect.{0}} {krate : Crate} {fd : FunDecl}
+      {ctx : PolyTyCtx Eff krate fd} {Ω : SymState} {s₀ s₁ : SymId}
+      {v v' : SymVal} {ns : List SymId} {upd : SymValEnv ctx → SymValEnv ctx}
+      (h : RefreshCopyValRange krate ctx Ω s₀ s₁ v v' ns upd) :
+      s₀ ≤ s₁ ∧ (∀ s ∈ ns, s₀ ≤ s ∧ s < s₁) := by
+    cases h with
+    | leafPlain hle _ => exact ⟨hle, fun _ hm => by cases hm⟩
+    | sym _ hb => exact ⟨Nat.le_trans hb.1 (Nat.le_of_lt hb.2), fun s hm => by
+        simp only [List.mem_singleton] at hm; subst hm; exact hb⟩
+    | tuple hlist | variant hlist | array hlist => exact RefreshCopyValListRange.bounds hlist
+
+  theorem RefreshCopyValListRange.bounds {Eff : Effect.{0}} {krate : Crate} {fd : FunDecl}
+      {ctx : PolyTyCtx Eff krate fd} {Ω : SymState} {s₀ s₁ : SymId}
+      {vs vs' : List SymVal} {ns : List SymId} {upd : SymValEnv ctx → SymValEnv ctx}
+      (h : RefreshCopyValListRange krate ctx Ω s₀ s₁ vs vs' ns upd) :
+      s₀ ≤ s₁ ∧ (∀ s ∈ ns, s₀ ≤ s ∧ s < s₁) := by
+    cases h with
+    | nil hle => exact ⟨hle, fun _ hm => by cases hm⟩
+    | cons hhd htl =>
+      have b1 := RefreshCopyValRange.bounds hhd
+      have b2 := RefreshCopyValListRange.bounds htl
+      refine ⟨Nat.le_trans b1.1 b2.1, fun s hm => ?_⟩
+      rcases List.mem_append.mp hm with h1 | h2
+      · exact ⟨(b1.2 s h1).1, Nat.lt_of_lt_of_le (b1.2 s h1).2 b2.1⟩
+      · exact ⟨Nat.le_trans b1.1 (b2.2 s h2).1, (b2.2 s h2).2⟩
+end
+
+theorem RefreshCopyValRange.le {Eff : Effect.{0}} {krate : Crate} {fd : FunDecl}
+    {ctx : PolyTyCtx Eff krate fd} {Ω : SymState} {s₀ s₁ : SymId}
+    {v v' : SymVal} {ns : List SymId} {upd : SymValEnv ctx → SymValEnv ctx}
+    (h : RefreshCopyValRange krate ctx Ω s₀ s₁ v v' ns upd) : s₀ ≤ s₁ :=
+  h.bounds.1
+
+theorem RefreshCopyValListRange.le {Eff : Effect.{0}} {krate : Crate} {fd : FunDecl}
+    {ctx : PolyTyCtx Eff krate fd} {Ω : SymState} {s₀ s₁ : SymId}
+    {vs vs' : List SymVal} {ns : List SymId} {upd : SymValEnv ctx → SymValEnv ctx}
+    (h : RefreshCopyValListRange krate ctx Ω s₀ s₁ vs vs' ns upd) : s₀ ≤ s₁ :=
+  h.bounds.1
+
+def RefreshCopyVal {Eff : Effect.{0}} (krate : Crate) {fd : FunDecl}
+    (ctx : PolyTyCtx Eff krate fd) (Ω : SymState)
+    (v v' : SymVal) (newSyms : List SymId) (upd : SymValEnv ctx → SymValEnv ctx) : Prop :=
+  ∃ s₀ s₁, Ω.freshSym ≤ s₀ ∧ RefreshCopyValRange krate ctx Ω s₀ s₁ v v' newSyms upd
+
+def RefreshCopyValList {Eff : Effect.{0}} (krate : Crate) {fd : FunDecl}
+    (ctx : PolyTyCtx Eff krate fd) (Ω : SymState)
+    (vs vs' : List SymVal) (newSyms : List SymId) (upd : SymValEnv ctx → SymValEnv ctx) : Prop :=
+  ∃ s₀ s₁, Ω.freshSym ≤ s₀ ∧ RefreshCopyValListRange krate ctx Ω s₀ s₁ vs vs' newSyms upd
+
+/-- Semantic type-matching extension of `valMatchesErasedTy` allowing post-`endMutLoanLocal`
+    unsized array locals `.sym _ (.slice et)` / `.symB _ (.slice et)` to be read/moved/borrowed
+    at `.array et' _`. -/
+def semValMatchesErasedTy (krate : Crate) (opaqueAdts : List TypeDeclId := [])
+    (v : SymVal) (ty : SymTy) : Bool :=
+  valMatchesErasedTy krate opaqueAdts v ty ||
+  match v, ty with
+  | .sym _ (.slice et), .array et' _
+  | .symB _ (.slice et), .array et' _ => et.eqUpToErasedRegions et'
+  | _, _ => false
+
+theorem semValMatchesErasedTy_of_valMatches {krate : Crate} {opaqueAdts : List TypeDeclId}
+    {v : SymVal} {ty : SymTy} (h : valMatchesErasedTy krate opaqueAdts v ty = true) :
+    semValMatchesErasedTy krate opaqueAdts v ty = true := by
+  simp [semValMatchesErasedTy, h]
 
 /-- Read the symbolic value behind a `SymReadTarget` (handling holes, `'static` loans, and globals). -/
 inductive ReadTargetVal {Eff : Effect.{0}} (krate : Crate) (opaqueAdts : List TypeDeclId)
@@ -1078,7 +1575,7 @@ inductive ReadTargetVal {Eff : Effect.{0}} (krate : Crate) (opaqueAdts : List Ty
   | hole {t : SymReadTarget} {v_raw v : SymVal} {τ : SymTy}
       (ht : t.isHoleTarget = true) (hread : t.read? Ω = some v_raw)
       (hstrip : v_raw.stripLoans = v)
-      (hty : valMatchesErasedTy krate opaqueAdts v τ = true) :
+      (hty : semValMatchesErasedTy krate opaqueAdts v τ = true) :
       ReadTargetVal krate opaqueAdts ctx sglob Ω t v τ
   | staticLoan {ℓ : LLBC.Loan} {ty : SymTy} {gid : GlobalDeclId}
       {entry : StaticGlobalEntry Eff krate fd ctx} {v : SymVal}
@@ -1095,46 +1592,46 @@ inductive ReadTargetVal {Eff : Effect.{0}} (krate : Crate) (opaqueAdts : List Ty
       (hval : ∀ Γ, EvalSymVal krate opaqueAdts ctx sglob Ω Γ v entry.symTy entry.layer1) :
       ReadTargetVal krate opaqueAdts ctx sglob Ω (.global gid []) v entry.symTy
 
-/-- Parameterized `MiniRust.LLBC.Place` expression evaluation given an operand evaluator `evalOp`. -/
-inductive EvalPlaceExprWith {Eff : Effect.{0}} (krate : Crate)
+/-- Parameterized `MiniRust.LLBC.Place` expression evaluation over monotonic fresh-symbol range `[s₀, s₁)`. -/
+inductive EvalPlaceExprWithRange {Eff : Effect.{0}} (krate : Crate)
     {fd : FunDecl} (ctx : PolyTyCtx Eff krate fd)
-    (evalOp : SymState → Operand → SymVal → (τ : SymTy) → SymState →
+    (evalOp : SymId → SymId → SymState → Operand → SymVal → (τ : SymTy) → SymState →
       (SymExecEnv ctx → ITree (termE ⊕ₑ Eff) (SymExecEnv ctx × ctx.carrier τ)) → Prop) :
-    SymState → MiniRust.LLBC.Place → SymPlace → SymState →
+    SymId → SymId → SymState → MiniRust.LLBC.Place → SymPlace → SymState →
     (SymExecEnv ctx → ITree (termE ⊕ₑ Eff) (SymExecEnv ctx)) → Prop where
-  | local (Ω : SymState) (x : LocalId) (ty : Ty) :
-      EvalPlaceExprWith krate ctx evalOp Ω
+  | local {s₀ s₁ : SymId} (hle : s₀ ≤ s₁) (Ω : SymState) (x : LocalId) (ty : Ty) :
+      EvalPlaceExprWithRange krate ctx evalOp s₀ s₁ Ω
         { kind := .Local x, ty } (.ofLocal x) Ω (fun env => pure env)
-  | global (Ω : SymState) (gid : GlobalDeclId) (gs : GenericArgs) (ty : Ty) :
-      EvalPlaceExprWith krate ctx evalOp Ω
+  | global {s₀ s₁ : SymId} (hle : s₀ ≤ s₁) (Ω : SymState) (gid : GlobalDeclId) (gs : GenericArgs) (ty : Ty) :
+      EvalPlaceExprWithRange krate ctx evalOp s₀ s₁ Ω
         { kind := .Global gid gs, ty } (.ofGlobal gid) Ω (fun env => pure env)
-  | deref {Ω Ω' : SymState} (base : MiniRust.LLBC.Place) (ty : Ty) (sp : SymPlace)
+  | deref {s₀ s₁ : SymId} {Ω Ω' : SymState} (base : MiniRust.LLBC.Place) (ty : Ty) (sp : SymPlace)
       (it : SymExecEnv ctx → ITree (termE ⊕ₑ Eff) (SymExecEnv ctx))
-      (hbase : EvalPlaceExprWith krate ctx evalOp Ω base sp Ω' it) :
-      EvalPlaceExprWith krate ctx evalOp Ω
+      (hbase : EvalPlaceExprWithRange krate ctx evalOp s₀ s₁ Ω base sp Ω' it) :
+      EvalPlaceExprWithRange krate ctx evalOp s₀ s₁ Ω
         { kind := .Projection base .Deref, ty } (sp.push .deref) Ω' it
-  | field {Ω Ω' : SymState} (base : MiniRust.LLBC.Place) (vid? : Option VariantId)
+  | field {s₀ s₁ : SymId} {Ω Ω' : SymState} (base : MiniRust.LLBC.Place) (vid? : Option VariantId)
       (fid : FieldId) (ty : Ty) (sp : SymPlace)
       (it : SymExecEnv ctx → ITree (termE ⊕ₑ Eff) (SymExecEnv ctx))
-      (hbase : EvalPlaceExprWith krate ctx evalOp Ω base sp Ω' it) :
-      EvalPlaceExprWith krate ctx evalOp Ω
+      (hbase : EvalPlaceExprWithRange krate ctx evalOp s₀ s₁ Ω base sp Ω' it) :
+      EvalPlaceExprWithRange krate ctx evalOp s₀ s₁ Ω
         { kind := .Projection base (.Field vid? fid), ty } (sp.push (.field vid? fid)) Ω' it
-  | index {Ω Ω₁ Ω₂ : SymState} {base : MiniRust.LLBC.Place} {offsetOp : Operand}
+  | index {s₀ s_b s₁ : SymId} {Ω Ω₁ Ω₂ : SymState} {base : MiniRust.LLBC.Place} {offsetOp : Operand}
       {fromEnd : Bool} {ty : Ty} {sp : SymPlace}
       {it_base : SymExecEnv ctx → ITree (termE ⊕ₑ Eff) (SymExecEnv ctx)}
       {v_idx : SymVal} {idx? : Option Nat}
       {it_idx : SymExecEnv ctx → ITree (termE ⊕ₑ Eff)
         (SymExecEnv ctx × ctx.carrier (.scalar (.Integer (.Unsigned .Usize))))}
-      (hbase : EvalPlaceExprWith krate ctx evalOp Ω base sp Ω₁ it_base)
-      (hidxOp : evalOp Ω₁ offsetOp v_idx (.scalar (.Integer (.Unsigned .Usize))) Ω₂ it_idx)
+      (hbase : EvalPlaceExprWithRange krate ctx evalOp s₀ s_b Ω base sp Ω₁ it_base)
+      (hidxOp : evalOp s_b s₁ Ω₁ offsetOp v_idx (.scalar (.Integer (.Unsigned .Usize))) Ω₂ it_idx)
       (hidxNat : idx? = (match v_idx with | .int _ n => if 0 ≤ n then some n.toNat else none | _ => none)) :
-      EvalPlaceExprWith krate ctx evalOp Ω
+      EvalPlaceExprWithRange krate ctx evalOp s₀ s₁ Ω
         { kind := .Projection base (.Index offsetOp fromEnd), ty } (sp.push (.index idx? fromEnd)) Ω₂
         (fun env => do
           let env₁ ← it_base env
           let (env₂, _) ← it_idx env₁
           pure env₂)
-  | subslice {Ω Ω₁ Ω₂ Ω₃ : SymState} {base : MiniRust.LLBC.Place} {fromOp toOp : Operand}
+  | subslice {s₀ s_b s_f s₁ : SymId} {Ω Ω₁ Ω₂ Ω₃ : SymState} {base : MiniRust.LLBC.Place} {fromOp toOp : Operand}
       {fromEnd : Bool} {ty : Ty} {sp : SymPlace}
       {it_base : SymExecEnv ctx → ITree (termE ⊕ₑ Eff) (SymExecEnv ctx)}
       {v_from v_to : SymVal} {from? to? : Option Nat}
@@ -1142,12 +1639,12 @@ inductive EvalPlaceExprWith {Eff : Effect.{0}} (krate : Crate)
         (SymExecEnv ctx × ctx.carrier (.scalar (.Integer (.Unsigned .Usize))))}
       {it_to : SymExecEnv ctx → ITree (termE ⊕ₑ Eff)
         (SymExecEnv ctx × ctx.carrier (.scalar (.Integer (.Unsigned .Usize))))}
-      (hbase : EvalPlaceExprWith krate ctx evalOp Ω base sp Ω₁ it_base)
-      (hfrom : evalOp Ω₁ fromOp v_from (.scalar (.Integer (.Unsigned .Usize))) Ω₂ it_from)
-      (hto : evalOp Ω₂ toOp v_to (.scalar (.Integer (.Unsigned .Usize))) Ω₃ it_to)
+      (hbase : EvalPlaceExprWithRange krate ctx evalOp s₀ s_b Ω base sp Ω₁ it_base)
+      (hfrom : evalOp s_b s_f Ω₁ fromOp v_from (.scalar (.Integer (.Unsigned .Usize))) Ω₂ it_from)
+      (hto : evalOp s_f s₁ Ω₂ toOp v_to (.scalar (.Integer (.Unsigned .Usize))) Ω₃ it_to)
       (hfNat : from? = (match v_from with | .int _ n => if 0 ≤ n then some n.toNat else none | _ => none))
       (htNat : to? = (match v_to with | .int _ n => if 0 ≤ n then some n.toNat else none | _ => none)) :
-      EvalPlaceExprWith krate ctx evalOp Ω
+      EvalPlaceExprWithRange krate ctx evalOp s₀ s₁ Ω
         { kind := .Projection base (.Subslice fromOp toOp fromEnd), ty }
         (sp.push (.subslice from? to? fromEnd)) Ω₃
         (fun env => do
@@ -1155,25 +1652,44 @@ inductive EvalPlaceExprWith {Eff : Effect.{0}} (krate : Crate)
           let (env₂, _) ← it_from env₁
           let (env₃, _) ← it_to env₂
           pure env₃)
-  | ptrMetadata {Ω Ω' : SymState} (base : MiniRust.LLBC.Place) (ty : Ty) (sp : SymPlace)
+  | ptrMetadata {s₀ s₁ : SymId} {Ω Ω' : SymState} (base : MiniRust.LLBC.Place) (ty : Ty) (sp : SymPlace)
       (it : SymExecEnv ctx → ITree (termE ⊕ₑ Eff) (SymExecEnv ctx))
-      (hbase : EvalPlaceExprWith krate ctx evalOp Ω base sp Ω' it) :
-      EvalPlaceExprWith krate ctx evalOp Ω
+      (hbase : EvalPlaceExprWithRange krate ctx evalOp s₀ s₁ Ω base sp Ω' it) :
+      EvalPlaceExprWithRange krate ctx evalOp s₀ s₁ Ω
         { kind := .Projection base .PtrMetadata, ty } (sp.push .ptrMetadata) Ω' it
 
-/-- Parameterized `Operand` (`Copy`, `Move`, `Const`) evaluation given a place evaluator `evalPl`. -/
-inductive EvalOperandWith {Eff : Effect.{0}} (krate : Crate) (opaqueAdts : List TypeDeclId)
+mutual
+  /-- Check whether every projection index/subslice operand inside `pl` is non-moving (`Copy`/`Const`). -/
+  def _root_.MiniRust.LLBC.Place.projOperandsAllNonMoving : MiniRust.LLBC.Place → Bool
+    | ⟨.Local _, _⟩ | ⟨.Global _ _, _⟩ => true
+    | ⟨.Projection base (.Index op _), _⟩ =>
+      base.projOperandsAllNonMoving && op.isNonMoving
+    | ⟨.Projection base (.Subslice fOp tOp _), _⟩ =>
+      base.projOperandsAllNonMoving && fOp.isNonMoving && tOp.isNonMoving
+    | ⟨.Projection base _, _⟩ => base.projOperandsAllNonMoving
+  termination_by pl => sizeOf pl
+
+  /-- Check whether an `Operand` never performs a destructive `.Move` (`Const` or `.Copy` with non-moving index operands). -/
+  def _root_.MiniRust.LLBC.Operand.isNonMoving : MiniRust.LLBC.Operand → Bool
+    | .Const _ => true
+    | .Copy pl => pl.projOperandsAllNonMoving
+    | .Move _ => false
+  termination_by op => sizeOf op
+end
+
+/-- Parameterized `Operand` (`Copy`, `Move`, `Const`) evaluation over monotonic fresh-symbol range `[s₀, s₁)`. -/
+inductive EvalOperandWithRange {Eff : Effect.{0}} (krate : Crate) (opaqueAdts : List TypeDeclId)
     {fd : FunDecl} (ctx : PolyTyCtx Eff krate fd) (sglob : StaticGlobalSig Eff krate fd ctx)
-    (evalPl : SymState → MiniRust.LLBC.Place → SymPlace → SymState →
+    (evalPl : SymId → SymId → SymState → MiniRust.LLBC.Place → SymPlace → SymState →
       (SymExecEnv ctx → ITree (termE ⊕ₑ Eff) (SymExecEnv ctx)) → Prop) :
-    SymState → Operand → SymVal → (τ : SymTy) → SymState →
+    SymId → SymId → SymState → Operand → SymVal → (τ : SymTy) → SymState →
     (SymExecEnv ctx → ITree (termE ⊕ₑ Eff) (SymExecEnv ctx × ctx.carrier τ)) → Prop where
-  | copy {Ω Ω_pl : SymState} {pl : MiniRust.LLBC.Place} {sp : SymPlace}
+  | copy {s₀ s_pl s₁ : SymId} {Ω Ω_pl : SymState} {pl : MiniRust.LLBC.Place} {sp : SymPlace}
       {it_pl : SymExecEnv ctx → ITree (termE ⊕ₑ Eff) (SymExecEnv ctx)}
       {t : SymReadTarget} {v v_copy : SymVal} {τ : SymTy} {newSyms : List SymId}
       {upd : SymValEnv ctx → SymValEnv ctx}
       (valOf : SymExecEnv ctx → Option (ctx.carrier τ))
-      (hexpr : evalPl Ω pl sp Ω_pl it_pl)
+      (hexpr : evalPl s₀ s_pl Ω pl sp Ω_pl it_pl)
       (hbounds : PlaceBoundsOk Ω_pl sp)
       (hres : ResolvePlaceRead Ω_pl sp t)
       (hread : ReadTargetVal krate opaqueAdts ctx sglob Ω_pl t v τ)
@@ -1182,19 +1698,19 @@ inductive EvalOperandWith {Eff : Effect.{0}} (krate : Crate) (opaqueAdts : List 
       (hnoMut : v.hasMutOrResBorrows = false)
       (hnoBot : v.hasNoBot = true)
       (hcopyTy : τ.isCopyable krate opaqueAdts ctx = true)
-      (hrefresh : RefreshCopyVal krate ctx Ω_pl v v_copy newSyms upd)
+      (hrefresh : RefreshCopyValRange krate ctx Ω_pl s_pl s₁ v v_copy newSyms upd)
       (hval : ∀ env a, valOf env = some a ↔ EvalSymVal krate opaqueAdts ctx sglob Ω_pl env.vals v τ a) :
-      EvalOperandWith krate opaqueAdts ctx sglob evalPl Ω (.Copy pl) v_copy τ Ω_pl
+      EvalOperandWithRange krate opaqueAdts ctx sglob evalPl s₀ s₁ Ω (.Copy pl) v_copy τ Ω_pl
         (fun env => do
           let env₁ ← it_pl env
           match valOf env₁ with
           | some a => pure (env₁.withVals upd, a)
           | none => Aeneas.ITree.ub "missing sym val")
-  | copyStatic {Ω Ω_pl : SymState} {pl : MiniRust.LLBC.Place} {sp : SymPlace}
+  | copyStatic {s₀ s_pl s₁ : SymId} {Ω Ω_pl : SymState} {pl : MiniRust.LLBC.Place} {sp : SymPlace}
       {it_pl : SymExecEnv ctx → ITree (termE ⊕ₑ Eff) (SymExecEnv ctx)}
       {t : SymReadTarget} {gid : GlobalDeclId} {entry : StaticGlobalEntry Eff krate fd ctx}
       {σ_new : SymId}
-      (hexpr : evalPl Ω pl sp Ω_pl it_pl)
+      (hexpr : evalPl s₀ s_pl Ω pl sp Ω_pl it_pl)
       (hbounds : PlaceBoundsOk Ω_pl sp)
       (hres : ResolvePlaceRead Ω_pl sp t)
       (ht : (t = .staticLoan entry.loanId entry.symTy [] ∧
@@ -1203,17 +1719,38 @@ inductive EvalOperandWith {Eff : Effect.{0}} (krate : Crate) (opaqueAdts : List 
       (htyPl : ∃ ty_pl, placeSymTy? krate ctx.aliasFuel pl = some ty_pl ∧
         entry.symTy.eqUpToRegions ty_pl = true)
       (hcopyTy : entry.symTy.isCopyable krate opaqueAdts ctx = true)
-      (hfresh : Ω_pl.SymFresh σ_new) :
-      EvalOperandWith krate opaqueAdts ctx sglob evalPl Ω (.Copy pl)
+      (hfresh : Ω_pl.SymFresh σ_new)
+      (hbounds_sym : s_pl ≤ σ_new ∧ σ_new < s₁) :
+      EvalOperandWithRange krate opaqueAdts ctx sglob evalPl s₀ s₁ Ω (.Copy pl)
         (.sym σ_new entry.symTy) entry.symTy Ω_pl
         (fun env => do
           let env₁ ← it_pl env
           pure (env₁.insertVal σ_new entry.symTy entry.layer1, entry.layer1))
-  | move {Ω Ω_pl Ω' : SymState} {pl : MiniRust.LLBC.Place} {sp : SymPlace}
+  | copyDynStatic {s₀ s_pl s₁ : SymId} {Ω Ω_pl : SymState} {pl : MiniRust.LLBC.Place} {sp : SymPlace}
+      {it_pl : SymExecEnv ctx → ITree (termE ⊕ₑ Eff) (SymExecEnv ctx)}
+      {ℓ : LLBC.Loan} {ty : SymTy} {σ_new : SymId}
+      (hexpr : evalPl s₀ s_pl Ω pl sp Ω_pl it_pl)
+      (hbounds : PlaceBoundsOk Ω_pl sp)
+      (hres : ResolvePlaceRead Ω_pl sp (.staticLoan ℓ ty []))
+      (hstat : Ω_pl.getStaticLoan? ℓ = some ty)
+      (hnotGlob : ∀ gid entry, sglob gid = some entry → entry.loanId ≠ ℓ)
+      (htyPl : ∃ ty_pl, placeSymTy? krate ctx.aliasFuel pl = some ty_pl ∧
+        ty.eqUpToRegions ty_pl = true)
+      (hcopyTy : ty.isCopyable krate opaqueAdts ctx = true)
+      (hfresh : Ω_pl.SymFresh σ_new)
+      (hbounds_sym : s_pl ≤ σ_new ∧ σ_new < s₁) :
+      EvalOperandWithRange krate opaqueAdts ctx sglob evalPl s₀ s₁ Ω (.Copy pl)
+        (.sym σ_new ty) ty Ω_pl
+        (fun env => do
+          let env₁ ← it_pl env
+          match env₁.vals.stat ℓ ty with
+          | some a => pure (env₁.insertVal σ_new ty a, a)
+          | none => Aeneas.ITree.ub "missing dynStatic loan val")
+  | move {s₀ s₁ : SymId} {Ω Ω_pl Ω' : SymState} {pl : MiniRust.LLBC.Place} {sp : SymPlace}
       {it_pl : SymExecEnv ctx → ITree (termE ⊕ₑ Eff) (SymExecEnv ctx)}
       {h : SymHole} {v : SymVal} {τ : SymTy}
       (valOf : SymExecEnv ctx → Option (ctx.carrier τ))
-      (hexpr : evalPl Ω pl sp Ω_pl it_pl)
+      (hexpr : evalPl s₀ s₁ Ω pl sp Ω_pl it_pl)
       (hbounds : PlaceBoundsOk Ω_pl sp)
       (hres : ResolvePlace Ω_pl sp h)
       (hbox : noAliasedBoxDerefPtr Ω_pl sp = true)
@@ -1223,52 +1760,54 @@ inductive EvalOperandWith {Eff : Effect.{0}} (krate : Crate) (opaqueAdts : List 
       (hnoBot : v.srHasNoBot = true)
       (hnoIgn : v.hasIgnored = false)
       (hty : placeSymTy? krate ctx.aliasFuel pl = some τ)
-      (htym : valMatchesErasedTy krate opaqueAdts v τ = true)
+      (htym : semValMatchesErasedTy krate opaqueAdts v τ = true)
       (hwrite : h.write? Ω_pl (.bot τ) = some Ω')
       (hval : ∀ env a, valOf env = some a ↔ EvalSymVal krate opaqueAdts ctx sglob Ω_pl env.vals v τ a) :
-      EvalOperandWith krate opaqueAdts ctx sglob evalPl Ω (.Move pl) v τ Ω'
+      EvalOperandWithRange krate opaqueAdts ctx sglob evalPl s₀ s₁ Ω (.Move pl) v τ Ω'
         (fun env => do
           let env₁ ← it_pl env
           match valOf env₁ with
           | some a => pure (env₁, a)
           | none => Aeneas.ITree.ub "missing sym val")
-  | constBool {Ω : SymState} (b : Bool) (ty : Ty) :
-      EvalOperandWith krate opaqueAdts ctx sglob evalPl Ω (.Const ⟨.Bool b, ty⟩)
+  | constBool {s₀ s₁ : SymId} (hle : s₀ ≤ s₁) {Ω : SymState} (b : Bool) (ty : Ty)
+      (hty : ty = .Scalar .Bool) :
+      EvalOperandWithRange krate opaqueAdts ctx sglob evalPl s₀ s₁ Ω (.Const ⟨.Bool b, ty⟩)
         (.bool b) (.scalar .Bool) Ω
         (fun env => pure (env, cast ctx.carrier_bool.symm b))
-  | constUInt {Ω : SymState} (uty : UIntTy) (n : Int) (ty : Ty) (u : UScalar 64 uty)
+  | constUInt {s₀ s₁ : SymId} (hle : s₀ ≤ s₁) {Ω : SymState} (uty : UIntTy) (n : Int) (ty : Ty) (u : UScalar 64 uty)
       (hu : UScalar.ofInt? 64 uty n = some u) :
-      EvalOperandWith krate opaqueAdts ctx sglob evalPl Ω
+      EvalOperandWithRange krate opaqueAdts ctx sglob evalPl s₀ s₁ Ω
         (.Const ⟨.Integer { ty := .Unsigned uty, value := n }, ty⟩)
         (.int (.Unsigned uty) n) (.scalar (.Integer (.Unsigned uty))) Ω
         (fun env => pure (env, cast (ctx.carrier_uint uty).symm u))
-  | constSInt {Ω : SymState} (ity : IntTy) (n : Int) (ty : Ty) (i : IScalar 64 ity)
+  | constSInt {s₀ s₁ : SymId} (hle : s₀ ≤ s₁) {Ω : SymState} (ity : IntTy) (n : Int) (ty : Ty) (i : IScalar 64 ity)
       (hi : IScalar.ofInt? 64 ity n = some i) :
-      EvalOperandWith krate opaqueAdts ctx sglob evalPl Ω
+      EvalOperandWithRange krate opaqueAdts ctx sglob evalPl s₀ s₁ Ω
         (.Const ⟨.Integer { ty := .Signed ity, value := n }, ty⟩)
         (.int (.Signed ity) n) (.scalar (.Integer (.Signed ity))) Ω
         (fun env => pure (env, cast (ctx.carrier_int ity).symm i))
-  | constChar {Ω : SymState} (c : Char) (ty : Ty) :
-      EvalOperandWith krate opaqueAdts ctx sglob evalPl Ω (.Const ⟨.Char c, ty⟩)
+  | constChar {s₀ s₁ : SymId} (hle : s₀ ≤ s₁) {Ω : SymState} (c : Char) (ty : Ty)
+      (hty : ty = .Scalar .Char) :
+      EvalOperandWithRange krate opaqueAdts ctx sglob evalPl s₀ s₁ Ω (.Const ⟨.Char c, ty⟩)
         (.char c) (.scalar .Char) Ω
         (fun env => pure (env, cast ctx.carrier_char.symm c))
-  | constFn {Ω : SymState} (fp : FnPtr) (ty : Ty) (rs : List RegionVar)
+  | constFn {s₀ s₁ : SymId} (hle : s₀ ≤ s₁) {Ω : SymState} (fp : FnPtr) (ty : Ty) (rs : List RegionVar)
       (heq : ctx.carrier (.fnDef fp rs) = Unit) :
-      EvalOperandWith krate opaqueAdts ctx sglob evalPl Ω (.Const ⟨.FnDef fp, ty⟩)
+      EvalOperandWithRange krate opaqueAdts ctx sglob evalPl s₀ s₁ Ω (.Const ⟨.FnDef fp, ty⟩)
         (.fnDef fp) (.fnDef fp rs) Ω
         (fun env => pure (env, cast heq.symm ()))
-  | constUnit {Ω : SymState} (ty : Ty) :
-      EvalOperandWith krate opaqueAdts ctx sglob evalPl Ω (.Const ⟨.Adt none [], ty⟩)
+  | constUnit {s₀ s₁ : SymId} (hle : s₀ ≤ s₁) {Ω : SymState} (ty : Ty) :
+      EvalOperandWithRange krate opaqueAdts ctx sglob evalPl s₀ s₁ Ω (.Const ⟨.Adt none [], ty⟩)
         (.tuple []) .unit Ω
         (fun env => pure (env, cast ctx.carrier_unit.symm ()))
-  | constRefGlobal {Ω : SymState} (gid : GlobalDeclId) (gs : GenericArgs) (ty : Ty)
+  | constRefGlobal {s₀ s₁ : SymId} (hle : s₀ ≤ s₁) {Ω : SymState} (gid : GlobalDeclId) (gs : GenericArgs) (ty : Ty)
       (entry : StaticGlobalEntry Eff krate fd ctx)
       (hsglob : sglob gid = some entry)
       (hstat : Ω.getStaticLoan? entry.loanId = some entry.symTy) :
-      EvalOperandWith krate opaqueAdts ctx sglob evalPl Ω (.Const ⟨.RefGlobal gid gs, ty⟩)
+      EvalOperandWithRange krate opaqueAdts ctx sglob evalPl s₀ s₁ Ω (.Const ⟨.RefGlobal gid gs, ty⟩)
         (.borrowShr entry.loanId entry.symTy) (.ref .erased entry.symTy .Shared) Ω
         (fun env => pure (env, cast (ctx.carrier_ref .erased entry.symTy .Shared).symm entry.layer1))
-  | constStr {Ω : SymState} (s : String) (ty : Ty) (ℓ : LLBC.Loan)
+  | constStr {s₀ s₁ : SymId} (hle : s₀ ≤ s₁) {Ω : SymState} (s : String) (ty : Ty) (ℓ : LLBC.Loan)
       {gid : GlobalDeclId} {entry : StaticGlobalEntry Eff krate fd ctx}
       (hsglob : sglob gid = some entry)
       (hloan : entry.loanId = ℓ)
@@ -1277,67 +1816,207 @@ inductive EvalOperandWith {Eff : Effect.{0}} (krate : Crate) (opaqueAdts : List 
       (hbytes : (cast (ctx.carrier_slice (.scalar (.Integer (.Unsigned .U8))))
         (cast (congrArg ctx.carrier hty) entry.layer1)).map
         (fun u => (cast (ctx.carrier_uint .U8) u).val.toNat) = s.toUTF8.toList.map UInt8.toNat) :
-      EvalOperandWith krate opaqueAdts ctx sglob evalPl Ω (.Const ⟨.Str s, ty⟩)
+      EvalOperandWithRange krate opaqueAdts ctx sglob evalPl s₀ s₁ Ω (.Const ⟨.Str s, ty⟩)
         (.borrowShr ℓ (.slice (.scalar (.Integer (.Unsigned .U8)))))
         (.ref .erased (.slice (.scalar (.Integer (.Unsigned .U8)))) .Shared) Ω
         (fun env => pure (env,
           cast (ctx.carrier_ref .erased (.slice (.scalar (.Integer (.Unsigned .U8)))) .Shared).symm
             (cast (congrArg ctx.carrier hty) entry.layer1)))
 
-/-- Fuel-indexed `EvalPlaceExpr` / `EvalOperand` step tying the knot without `mutual` kernel checks. -/
-def EvalPlaceExprAt {Eff : Effect.{0}} (krate : Crate)
+/-- Fuel-indexed `EvalPlaceExprRange` / `EvalOperandRange` step tying the knot without `mutual` kernel checks. -/
+def EvalPlaceExprAtRange {Eff : Effect.{0}} (krate : Crate)
     {fd : FunDecl} (ctx : PolyTyCtx Eff krate fd) (sglob : StaticGlobalSig Eff krate fd ctx)
     (opaqueAdts : List TypeDeclId) :
-    Nat → SymState → MiniRust.LLBC.Place → SymPlace → SymState →
+    Nat → SymId → SymId → SymState → MiniRust.LLBC.Place → SymPlace → SymState →
     (SymExecEnv ctx → ITree (termE ⊕ₑ Eff) (SymExecEnv ctx)) → Prop
-  | 0, _, _, _, _, _ => False
-  | n + 1, Ω, pl, sp, Ω', it =>
-    EvalPlaceExprWith krate ctx
-      (fun Ω₁ op v τ Ω₂ it' =>
-        EvalOperandWith krate opaqueAdts ctx sglob (EvalPlaceExprAt krate ctx sglob opaqueAdts n)
-          Ω₁ op v τ Ω₂ it')
-      Ω pl sp Ω' it
+  | 0, _, _, _, _, _, _, _ => False
+  | n + 1, s₀, s₁, Ω, pl, sp, Ω', it =>
+    EvalPlaceExprWithRange krate ctx
+      (fun a b Ω₁ op v τ Ω₂ it' =>
+        EvalOperandWithRange krate opaqueAdts ctx sglob (EvalPlaceExprAtRange krate ctx sglob opaqueAdts n)
+          a b Ω₁ op v τ Ω₂ it')
+      s₀ s₁ Ω pl sp Ω' it
 
-/-- Fuel-indexed `Operand` evaluation at `n`. -/
-def EvalOperandAt {Eff : Effect.{0}} (krate : Crate) (opaqueAdts : List TypeDeclId)
+/-- Fuel-indexed `Operand` evaluation at `n` over `[s₀, s₁)`. -/
+def EvalOperandAtRange {Eff : Effect.{0}} (krate : Crate) (opaqueAdts : List TypeDeclId)
     {fd : FunDecl} (ctx : PolyTyCtx Eff krate fd) (sglob : StaticGlobalSig Eff krate fd ctx)
-    (n : Nat) (Ω : SymState) (op : Operand) (v : SymVal) (τ : SymTy) (Ω' : SymState)
+    (n : Nat) (s₀ s₁ : SymId) (Ω : SymState) (op : Operand) (v : SymVal) (τ : SymTy) (Ω' : SymState)
     (it : SymExecEnv ctx → ITree (termE ⊕ₑ Eff) (SymExecEnv ctx × ctx.carrier τ)) : Prop :=
-  EvalOperandWith krate opaqueAdts ctx sglob (EvalPlaceExprAt krate ctx sglob opaqueAdts n)
-    Ω op v τ Ω' it
+  EvalOperandWithRange krate opaqueAdts ctx sglob (EvalPlaceExprAtRange krate ctx sglob opaqueAdts n)
+    s₀ s₁ Ω op v τ Ω' it
 
-/-- Fuel-complete `MiniRust.LLBC.Place` evaluation in `(Ω, env)`. -/
+/-- Fuel-complete `MiniRust.LLBC.Place` evaluation in `(Ω, env)` over `[s₀, s₁)`. -/
+def EvalPlaceExprRange {Eff : Effect.{0}} (krate : Crate) (opaqueAdts : List TypeDeclId)
+    {fd : FunDecl} (ctx : PolyTyCtx Eff krate fd) (sglob : StaticGlobalSig Eff krate fd ctx)
+    (s₀ s₁ : SymId) (Ω : SymState) (pl : MiniRust.LLBC.Place) (sp : SymPlace) (Ω' : SymState)
+    (it : SymExecEnv ctx → ITree (termE ⊕ₑ Eff) (SymExecEnv ctx)) : Prop :=
+  ∃ n, EvalPlaceExprAtRange krate ctx sglob opaqueAdts n s₀ s₁ Ω pl sp Ω' it
+
+/-- Fuel-complete `Operand` evaluation (`Copy`, `Move`, `Const`) in `(Ω, env)` over `[s₀, s₁)`. -/
+def EvalOperandRange {Eff : Effect.{0}} (krate : Crate) (opaqueAdts : List TypeDeclId)
+    {fd : FunDecl} (ctx : PolyTyCtx Eff krate fd) (sglob : StaticGlobalSig Eff krate fd ctx)
+    (s₀ s₁ : SymId) (Ω : SymState) (op : Operand) (v : SymVal) (τ : SymTy) (Ω' : SymState)
+    (it : SymExecEnv ctx → ITree (termE ⊕ₑ Eff) (SymExecEnv ctx × ctx.carrier τ)) : Prop :=
+  ∃ n, EvalOperandAtRange krate opaqueAdts ctx sglob n s₀ s₁ Ω op v τ Ω' it
+
+/-- Fuel-complete `MiniRust.LLBC.Place` evaluation starting at `Ω.freshSym`. -/
 def EvalPlaceExpr {Eff : Effect.{0}} (krate : Crate) (opaqueAdts : List TypeDeclId)
     {fd : FunDecl} (ctx : PolyTyCtx Eff krate fd) (sglob : StaticGlobalSig Eff krate fd ctx)
     (Ω : SymState) (pl : MiniRust.LLBC.Place) (sp : SymPlace) (Ω' : SymState)
     (it : SymExecEnv ctx → ITree (termE ⊕ₑ Eff) (SymExecEnv ctx)) : Prop :=
-  ∃ n, EvalPlaceExprAt krate ctx sglob opaqueAdts n Ω pl sp Ω' it
+  ∃ s₀ s₁, Ω.freshSym ≤ s₀ ∧ EvalPlaceExprRange krate opaqueAdts ctx sglob s₀ s₁ Ω pl sp Ω' it
 
-/-- Fuel-complete `Operand` evaluation (`Copy`, `Move`, `Const`) in `(Ω, env)`. -/
+/-- Fuel-complete `Operand` evaluation starting at `Ω.freshSym`. -/
 def EvalOperand {Eff : Effect.{0}} (krate : Crate) (opaqueAdts : List TypeDeclId)
     {fd : FunDecl} (ctx : PolyTyCtx Eff krate fd) (sglob : StaticGlobalSig Eff krate fd ctx)
     (Ω : SymState) (op : Operand) (v : SymVal) (τ : SymTy) (Ω' : SymState)
     (it : SymExecEnv ctx → ITree (termE ⊕ₑ Eff) (SymExecEnv ctx × ctx.carrier τ)) : Prop :=
-  ∃ n, EvalOperandAt krate opaqueAdts ctx sglob n Ω op v τ Ω' it
+  ∃ s₀ s₁, Ω.freshSym ≤ s₀ ∧ EvalOperandRange krate opaqueAdts ctx sglob s₀ s₁ Ω op v τ Ω' it
+
+theorem EvalPlaceExprAtRange_le {Eff : Effect.{0}} {krate : Crate}
+    {fd : FunDecl} {ctx : PolyTyCtx Eff krate fd} {sglob : StaticGlobalSig Eff krate fd ctx}
+    {opaqueAdts : List TypeDeclId} :
+    ∀ (n : Nat) {s₀ s₁ : SymId} {Ω : SymState} {pl : MiniRust.LLBC.Place} {sp : SymPlace}
+      {Ω' : SymState} {it : SymExecEnv ctx → ITree (termE ⊕ₑ Eff) (SymExecEnv ctx)},
+      EvalPlaceExprAtRange krate ctx sglob opaqueAdts n s₀ s₁ Ω pl sp Ω' it → s₀ ≤ s₁
+  | 0, _, _, _, _, _, _, _, h => False.elim h
+  | n + 1, s₀, s₁, Ω, pl, sp, Ω', it, h => by
+    have hOp : ∀ {a b : SymId} {Ω₁ : SymState} {op : Operand} {v : SymVal} {τ : SymTy} {Ω₂ : SymState}
+        {it' : SymExecEnv ctx → ITree (termE ⊕ₑ Eff) (SymExecEnv ctx × ctx.carrier τ)},
+        EvalOperandWithRange krate opaqueAdts ctx sglob
+          (EvalPlaceExprAtRange krate ctx sglob opaqueAdts n) a b Ω₁ op v τ Ω₂ it' → a ≤ b := by
+      intro a b Ω₁ op v τ Ω₂ it' ho
+      cases ho with
+      | copy _ hex _ _ _ _ _ _ _ _ href _ =>
+        exact Nat.le_trans (EvalPlaceExprAtRange_le n hex) href.le
+      | copyStatic hex _ _ _ _ _ _ _ hb =>
+        exact Nat.le_trans (EvalPlaceExprAtRange_le n hex) (Nat.le_trans hb.1 (Nat.le_of_lt hb.2))
+      | copyDynStatic hex _ _ _ _ _ _ _ hb =>
+        exact Nat.le_trans (EvalPlaceExprAtRange_le n hex) (Nat.le_trans hb.1 (Nat.le_of_lt hb.2))
+      | move _ hex => exact EvalPlaceExprAtRange_le n hex
+      | constBool hle | constUInt hle | constSInt hle | constChar hle
+      | constFn hle | constUnit hle | constRefGlobal hle | constStr hle => exact hle
+    induction h with
+    | «local» hle | global hle => exact hle
+    | deref _ _ _ _ _ ih | field _ _ _ _ _ _ _ ih | ptrMetadata _ _ _ _ _ ih => exact ih
+    | index hbase hidx _ ih => exact Nat.le_trans ih (hOp hidx)
+    | subslice hbase hf ht _ _ ih => exact Nat.le_trans ih (Nat.le_trans (hOp hf) (hOp ht))
+
+theorem EvalOperandAtRange_le {Eff : Effect.{0}} {krate : Crate} {opaqueAdts : List TypeDeclId}
+    {fd : FunDecl} {ctx : PolyTyCtx Eff krate fd} {sglob : StaticGlobalSig Eff krate fd ctx}
+    {n : Nat} {s₀ s₁ : SymId} {Ω : SymState} {op : Operand} {v : SymVal} {τ : SymTy} {Ω' : SymState}
+    {it : SymExecEnv ctx → ITree (termE ⊕ₑ Eff) (SymExecEnv ctx × ctx.carrier τ)}
+    (h : EvalOperandAtRange krate opaqueAdts ctx sglob n s₀ s₁ Ω op v τ Ω' it) : s₀ ≤ s₁ := by
+  cases h with
+  | copy _ hex _ _ _ _ _ _ _ _ href _ =>
+    exact Nat.le_trans (EvalPlaceExprAtRange_le n hex) href.le
+  | copyStatic hex _ _ _ _ _ _ _ hb =>
+    exact Nat.le_trans (EvalPlaceExprAtRange_le n hex) (Nat.le_trans hb.1 (Nat.le_of_lt hb.2))
+  | copyDynStatic hex _ _ _ _ _ _ _ hb =>
+    exact Nat.le_trans (EvalPlaceExprAtRange_le n hex) (Nat.le_trans hb.1 (Nat.le_of_lt hb.2))
+  | move _ hex => exact EvalPlaceExprAtRange_le n hex
+  | constBool hle | constUInt hle | constSInt hle | constChar hle
+  | constFn hle | constUnit hle | constRefGlobal hle | constStr hle => exact hle
+
+theorem EvalPlaceExprRange.le {Eff : Effect.{0}} {krate : Crate} {opaqueAdts : List TypeDeclId}
+    {fd : FunDecl} {ctx : PolyTyCtx Eff krate fd} {sglob : StaticGlobalSig Eff krate fd ctx}
+    {s₀ s₁ : SymId} {Ω : SymState} {pl : MiniRust.LLBC.Place} {sp : SymPlace} {Ω' : SymState}
+    {it : SymExecEnv ctx → ITree (termE ⊕ₑ Eff) (SymExecEnv ctx)}
+    (h : EvalPlaceExprRange krate opaqueAdts ctx sglob s₀ s₁ Ω pl sp Ω' it) : s₀ ≤ s₁ :=
+  let ⟨n, hn⟩ := h; EvalPlaceExprAtRange_le n hn
+
+theorem EvalOperandRange.le {Eff : Effect.{0}} {krate : Crate} {opaqueAdts : List TypeDeclId}
+    {fd : FunDecl} {ctx : PolyTyCtx Eff krate fd} {sglob : StaticGlobalSig Eff krate fd ctx}
+    {s₀ s₁ : SymId} {Ω : SymState} {op : Operand} {v : SymVal} {τ : SymTy} {Ω' : SymState}
+    {it : SymExecEnv ctx → ITree (termE ⊕ₑ Eff) (SymExecEnv ctx × ctx.carrier τ)}
+    (h : EvalOperandRange krate opaqueAdts ctx sglob s₀ s₁ Ω op v τ Ω' it) : s₀ ≤ s₁ :=
+  let ⟨_, hn⟩ := h; EvalOperandAtRange_le hn
+
+theorem EvalPlaceExprRange.to_evalPlaceExpr {Eff : Effect.{0}} {krate : Crate} {opaqueAdts : List TypeDeclId}
+    {fd : FunDecl} {ctx : PolyTyCtx Eff krate fd} {sglob : StaticGlobalSig Eff krate fd ctx}
+    {s₀ s₁ : SymId} {Ω : SymState} {pl : MiniRust.LLBC.Place} {sp : SymPlace} {Ω' : SymState}
+    {it : SymExecEnv ctx → ITree (termE ⊕ₑ Eff) (SymExecEnv ctx)}
+    (hs₀ : Ω.freshSym ≤ s₀)
+    (h : EvalPlaceExprRange krate opaqueAdts ctx sglob s₀ s₁ Ω pl sp Ω' it) :
+    EvalPlaceExpr krate opaqueAdts ctx sglob Ω pl sp Ω' it :=
+  ⟨s₀, s₁, hs₀, h⟩
+
+theorem EvalOperandRange.to_evalOperand {Eff : Effect.{0}} {krate : Crate} {opaqueAdts : List TypeDeclId}
+    {fd : FunDecl} {ctx : PolyTyCtx Eff krate fd} {sglob : StaticGlobalSig Eff krate fd ctx}
+    {s₀ s₁ : SymId} {Ω : SymState} {op : Operand} {v : SymVal} {τ : SymTy} {Ω' : SymState}
+    {it : SymExecEnv ctx → ITree (termE ⊕ₑ Eff) (SymExecEnv ctx × ctx.carrier τ)}
+    (hs₀ : Ω.freshSym ≤ s₀)
+    (h : EvalOperandRange krate opaqueAdts ctx sglob s₀ s₁ Ω op v τ Ω' it) :
+    EvalOperand krate opaqueAdts ctx sglob Ω op v τ Ω' it :=
+  ⟨s₀, s₁, hs₀, h⟩
+
+theorem EvalPlaceExprRange.local {Eff : Effect.{0}} {krate : Crate} {opaqueAdts : List TypeDeclId}
+    {fd : FunDecl} {ctx : PolyTyCtx Eff krate fd} {sglob : StaticGlobalSig Eff krate fd ctx}
+    (s : SymId) (Ω : SymState) (x : LocalId) (ty : Ty) :
+    EvalPlaceExprRange krate opaqueAdts ctx sglob s s Ω { kind := .Local x, ty } (.ofLocal x) Ω (fun env => pure env) :=
+  ⟨1, .local (Nat.le_refl s) Ω x ty⟩
 
 theorem EvalPlaceExpr.local {Eff : Effect.{0}} {krate : Crate} {opaqueAdts : List TypeDeclId}
     {fd : FunDecl} {ctx : PolyTyCtx Eff krate fd} {sglob : StaticGlobalSig Eff krate fd ctx}
     (Ω : SymState) (x : LocalId) (ty : Ty) :
     EvalPlaceExpr krate opaqueAdts ctx sglob Ω { kind := .Local x, ty } (.ofLocal x) Ω (fun env => pure env) :=
-  ⟨1, .local Ω x ty⟩
+  ⟨Ω.freshSym, Ω.freshSym, Nat.le_refl _, EvalPlaceExprRange.local Ω.freshSym Ω x ty⟩
 
 theorem EvalPlaceExpr.global {Eff : Effect.{0}} {krate : Crate} {opaqueAdts : List TypeDeclId}
     {fd : FunDecl} {ctx : PolyTyCtx Eff krate fd} {sglob : StaticGlobalSig Eff krate fd ctx}
     (Ω : SymState) (gid : GlobalDeclId) (gs : GenericArgs) (ty : Ty) :
     EvalPlaceExpr krate opaqueAdts ctx sglob Ω { kind := .Global gid gs, ty } (.ofGlobal gid) Ω (fun env => pure env) :=
-  ⟨1, .global Ω gid gs ty⟩
+  ⟨Ω.freshSym, Ω.freshSym, Nat.le_refl _, 1, .global (Nat.le_refl _) Ω gid gs ty⟩
 
 theorem EvalOperand.constBool {Eff : Effect.{0}} {krate : Crate} {opaqueAdts : List TypeDeclId}
     {fd : FunDecl} {ctx : PolyTyCtx Eff krate fd} {sglob : StaticGlobalSig Eff krate fd ctx}
-    (Ω : SymState) (b : Bool) (ty : Ty) :
+    (Ω : SymState) (b : Bool) (ty : Ty) (hty : ty = .Scalar .Bool) :
     EvalOperand krate opaqueAdts ctx sglob Ω (.Const ⟨.Bool b, ty⟩)
       (.bool b) (.scalar .Bool) Ω (fun env => pure (env, cast ctx.carrier_bool.symm b)) :=
-  ⟨0, .constBool b ty⟩
+  ⟨Ω.freshSym, Ω.freshSym, Nat.le_refl _, 0, .constBool (Nat.le_refl _) b ty hty⟩
+
+theorem EvalOperand.constUnit {Eff : Effect.{0}} {krate : Crate} {opaqueAdts : List TypeDeclId}
+    {fd : FunDecl} {ctx : PolyTyCtx Eff krate fd} {sglob : StaticGlobalSig Eff krate fd ctx}
+    (Ω : SymState) (ty : Ty) :
+    EvalOperand krate opaqueAdts ctx sglob Ω (.Const ⟨.Adt none [], ty⟩)
+      (.tuple []) .unit Ω (fun env => pure (env, cast ctx.carrier_unit.symm ())) :=
+  ⟨Ω.freshSym, Ω.freshSym, Nat.le_refl _, 0, .constUnit (Nat.le_refl _) ty⟩
+
+theorem EvalOperandRange.constUnit {Eff : Effect.{0}} {krate : Crate} {opaqueAdts : List TypeDeclId}
+    {fd : FunDecl} {ctx : PolyTyCtx Eff krate fd} {sglob : StaticGlobalSig Eff krate fd ctx}
+    (s : SymId) (Ω : SymState) (ty : Ty) :
+    EvalOperandRange krate opaqueAdts ctx sglob s s Ω (.Const ⟨.Adt none [], ty⟩)
+      (.tuple []) .unit Ω (fun env => pure (env, cast ctx.carrier_unit.symm ())) :=
+  ⟨0, .constUnit (Nat.le_refl s) ty⟩
+
+theorem EvalOperandRange.move {Eff : Effect.{0}} {krate : Crate} {opaqueAdts : List TypeDeclId}
+    {fd : FunDecl} {ctx : PolyTyCtx Eff krate fd} {sglob : StaticGlobalSig Eff krate fd ctx}
+    {s₀ s₁ : SymId} {Ω Ω_pl Ω' : SymState} {pl : MiniRust.LLBC.Place} {sp : SymPlace}
+    {it_pl : SymExecEnv ctx → ITree (termE ⊕ₑ Eff) (SymExecEnv ctx)}
+    {h : SymHole} {v : SymVal} {τ : SymTy}
+    (valOf : SymExecEnv ctx → Option (ctx.carrier τ))
+    (hexpr : EvalPlaceExprRange krate opaqueAdts ctx sglob s₀ s₁ Ω pl sp Ω_pl it_pl)
+    (hbounds : PlaceBoundsOk Ω_pl sp)
+    (hres : ResolvePlace Ω_pl sp h)
+    (hbox : noAliasedBoxDerefPtr Ω_pl sp = true)
+    (hnotInShr : h.insideLoanShr = false)
+    (hread : h.read? Ω_pl = some v)
+    (hnoLoans : v.hasLoans = false)
+    (hnoBot : v.srHasNoBot = true)
+    (hnoIgn : v.hasIgnored = false)
+    (hty : placeSymTy? krate ctx.aliasFuel pl = some τ)
+    (htym : valMatchesErasedTy krate opaqueAdts v τ = true)
+    (hwrite : h.write? Ω_pl (.bot τ) = some Ω')
+    (hval : ∀ env a, valOf env = some a ↔ EvalSymVal krate opaqueAdts ctx sglob Ω_pl env.vals v τ a) :
+    EvalOperandRange krate opaqueAdts ctx sglob s₀ s₁ Ω (.Move pl) v τ Ω'
+      (fun env => do
+        let env₁ ← it_pl env
+        match valOf env₁ with
+        | some a => pure (env₁, a)
+        | none => Aeneas.ITree.ub "missing sym val") :=
+  let ⟨n, hn⟩ := hexpr
+  ⟨n, .move valOf hn hbounds hres hbox hnotInShr hread hnoLoans hnoBot hnoIgn hty
+    (semValMatchesErasedTy_of_valMatches htym) hwrite hval⟩
 
 theorem EvalOperand.move {Eff : Effect.{0}} {krate : Crate} {opaqueAdts : List TypeDeclId}
     {fd : FunDecl} {ctx : PolyTyCtx Eff krate fd} {sglob : StaticGlobalSig Eff krate fd ctx}
@@ -1364,31 +2043,56 @@ theorem EvalOperand.move {Eff : Effect.{0}} {krate : Crate} {opaqueAdts : List T
         match valOf env₁ with
         | some a => pure (env₁, a)
         | none => Aeneas.ITree.ub "missing sym val") :=
-  let ⟨n, hn⟩ := hexpr
-  ⟨n, .move valOf hn hbounds hres hbox hnotInShr hread hnoLoans hnoBot hnoIgn hty htym hwrite hval⟩
+  let ⟨s₀, s₁, hs₀, hex⟩ := hexpr
+  ⟨s₀, s₁, hs₀, EvalOperandRange.move valOf hex hbounds hres hbox hnotInShr hread hnoLoans hnoBot hnoIgn hty htym hwrite hval⟩
 
-/-- Evaluate a list of `Operand`s left-to-right. -/
-inductive EvalOperands {Eff : Effect.{0}} (krate : Crate) (opaqueAdts : List TypeDeclId)
+/-- Evaluate a list of `Operand`s left-to-right over monotonic fresh-symbol range `[s₀, s₁)`. -/
+inductive EvalOperandsRange {Eff : Effect.{0}} (krate : Crate) (opaqueAdts : List TypeDeclId)
     {fd : FunDecl} (ctx : PolyTyCtx Eff krate fd) (sglob : StaticGlobalSig Eff krate fd ctx) :
-    SymState → List Operand → List SymVal → (τs : List SymTy) → SymState →
+    SymId → SymId → SymState → List Operand → List SymVal → (τs : List SymTy) → SymState →
     (SymExecEnv ctx → ITree (termE ⊕ₑ Eff) (SymExecEnv ctx × rightProdType (τs.map ctx.carrier))) → Prop where
-  | nil (Ω : SymState) :
-      EvalOperands krate opaqueAdts ctx sglob Ω [] [] [] Ω (fun env => pure (env, ()))
-  | single {Ω Ω₁ : SymState} {op : Operand} {v : SymVal} {τ : SymTy}
+  | nil {s₀ s₁ : SymId} (hle : s₀ ≤ s₁) (Ω : SymState) :
+      EvalOperandsRange krate opaqueAdts ctx sglob s₀ s₁ Ω [] [] [] Ω (fun env => pure (env, ()))
+  | single {s₀ s₁ : SymId} {Ω Ω₁ : SymState} {op : Operand} {v : SymVal} {τ : SymTy}
       {it : SymExecEnv ctx → ITree (termE ⊕ₑ Eff) (SymExecEnv ctx × ctx.carrier τ)}
-      (hop : EvalOperand krate opaqueAdts ctx sglob Ω op v τ Ω₁ it) :
-      EvalOperands krate opaqueAdts ctx sglob Ω [op] [v] [τ] Ω₁ it
-  | cons {Ω Ω₁ Ω₂ : SymState} {op₁ op₂ : Operand} {ops : List Operand}
+      (hop : EvalOperandRange krate opaqueAdts ctx sglob s₀ s₁ Ω op v τ Ω₁ it) :
+      EvalOperandsRange krate opaqueAdts ctx sglob s₀ s₁ Ω [op] [v] [τ] Ω₁ it
+  | cons {s₀ s₁ s₂ : SymId} {Ω Ω₁ Ω₂ : SymState} {op₁ op₂ : Operand} {ops : List Operand}
       {v₁ v₂ : SymVal} {vs : List SymVal} {τ₁ τ₂ : SymTy} {τs : List SymTy}
       {it₁ : SymExecEnv ctx → ITree (termE ⊕ₑ Eff) (SymExecEnv ctx × ctx.carrier τ₁)}
       {it₂ : SymExecEnv ctx → ITree (termE ⊕ₑ Eff) (SymExecEnv ctx × rightProdType ((τ₂ :: τs).map ctx.carrier))}
-      (hop : EvalOperand krate opaqueAdts ctx sglob Ω op₁ v₁ τ₁ Ω₁ it₁)
-      (hrest : EvalOperands krate opaqueAdts ctx sglob Ω₁ (op₂ :: ops) (v₂ :: vs) (τ₂ :: τs) Ω₂ it₂) :
-      EvalOperands krate opaqueAdts ctx sglob Ω (op₁ :: op₂ :: ops) (v₁ :: v₂ :: vs) (τ₁ :: τ₂ :: τs) Ω₂
+      (hop : EvalOperandRange krate opaqueAdts ctx sglob s₀ s₁ Ω op₁ v₁ τ₁ Ω₁ it₁)
+      (hrest : EvalOperandsRange krate opaqueAdts ctx sglob s₁ s₂ Ω₁ (op₂ :: ops) (v₂ :: vs) (τ₂ :: τs) Ω₂ it₂) :
+      EvalOperandsRange krate opaqueAdts ctx sglob s₀ s₂ Ω (op₁ :: op₂ :: ops) (v₁ :: v₂ :: vs) (τ₁ :: τ₂ :: τs) Ω₂
         (fun env => do
           let (env₁, a₁) ← it₁ env
           let (env₂, tl) ← it₂ env₁
           pure (env₂, (a₁, tl)))
+
+def EvalOperands {Eff : Effect.{0}} (krate : Crate) (opaqueAdts : List TypeDeclId)
+    {fd : FunDecl} (ctx : PolyTyCtx Eff krate fd) (sglob : StaticGlobalSig Eff krate fd ctx)
+    (Ω : SymState) (ops : List Operand) (vs : List SymVal) (τs : List SymTy) (Ω' : SymState)
+    (it : SymExecEnv ctx → ITree (termE ⊕ₑ Eff) (SymExecEnv ctx × rightProdType (τs.map ctx.carrier))) : Prop :=
+  ∃ s₀ s₁, Ω.freshSym ≤ s₀ ∧ EvalOperandsRange krate opaqueAdts ctx sglob s₀ s₁ Ω ops vs τs Ω' it
+
+theorem EvalOperandsRange.le {Eff : Effect.{0}} {krate : Crate} {opaqueAdts : List TypeDeclId}
+    {fd : FunDecl} {ctx : PolyTyCtx Eff krate fd} {sglob : StaticGlobalSig Eff krate fd ctx}
+    {s₀ s₁ : SymId} {Ω : SymState} {ops : List Operand} {vs : List SymVal} {τs : List SymTy} {Ω' : SymState}
+    {it : SymExecEnv ctx → ITree (termE ⊕ₑ Eff) (SymExecEnv ctx × rightProdType (τs.map ctx.carrier))}
+    (h : EvalOperandsRange krate opaqueAdts ctx sglob s₀ s₁ Ω ops vs τs Ω' it) : s₀ ≤ s₁ := by
+  induction h with
+  | nil hle => exact hle
+  | single hop => exact hop.le
+  | cons hop _ ih => exact Nat.le_trans hop.le ih
+
+theorem EvalOperandsRange.to_evalOperands {Eff : Effect.{0}} {krate : Crate} {opaqueAdts : List TypeDeclId}
+    {fd : FunDecl} {ctx : PolyTyCtx Eff krate fd} {sglob : StaticGlobalSig Eff krate fd ctx}
+    {s₀ s₁ : SymId} {Ω : SymState} {ops : List Operand} {vs : List SymVal} {τs : List SymTy} {Ω' : SymState}
+    {it : SymExecEnv ctx → ITree (termE ⊕ₑ Eff) (SymExecEnv ctx × rightProdType (τs.map ctx.carrier))}
+    (hs₀ : Ω.freshSym ≤ s₀)
+    (h : EvalOperandsRange krate opaqueAdts ctx sglob s₀ s₁ Ω ops vs τs Ω' it) :
+    EvalOperands krate opaqueAdts ctx sglob Ω ops vs τs Ω' it :=
+  ⟨s₀, s₁, hs₀, h⟩
 
 def unwrapBoxField0Place : MiniRust.LLBC.Place → MiniRust.LLBC.Place
   | { kind := .Projection base (.Field _ 0), .. } => unwrapBoxField0Place base
@@ -1418,28 +2122,29 @@ def listOfRightProdReplicate {α : Type} : (n : Nat) → rightProdType (List.rep
   | 1, a => [a]
   | n + 2, (a, tl) => a :: listOfRightProdReplicate (n + 1) tl
 
-/-- Evaluate `Rvalue` in `(Ω, env)` returning `(v, τ, Ω', it)` (covers all 6 `BorrowKind`s,
-    `BoxDerefTransmute`, `Unsize`, `OverflowMode`, `Div/Rem` UB, `Aggregate`, `Discriminant`, `Len`). -/
-inductive EvalRval {Eff : Effect.{0}} (krate : Crate) (opaqueAdts : List TypeDeclId)
+/-- Evaluate `Rvalue` in `(Ω, env)` over monotonic fresh-symbol range `[s₀, s₁)` returning
+    `(v, τ, Ω', it)` (covers all 6 `BorrowKind`s, `BoxDerefTransmute`, `Unsize`,
+    `OverflowMode`, `Div/Rem` UB, `Aggregate`, `Discriminant`, `Len`). -/
+inductive EvalRvalRange {Eff : Effect.{0}} (krate : Crate) (opaqueAdts : List TypeDeclId)
     {fd : FunDecl} (ctx : PolyTyCtx Eff krate fd) (sglob : StaticGlobalSig Eff krate fd ctx) :
-    SymState → Rvalue → SymVal → (τ : SymTy) → SymState →
+    SymId → SymId → SymState → Rvalue → SymVal → (τ : SymTy) → SymState →
     (SymExecEnv ctx → ITree (termE ⊕ₑ Eff) (SymExecEnv ctx × ctx.carrier τ)) → Prop where
-  | use {Ω Ω' : SymState} {op : Operand} {wr : Bool} {v : SymVal} {τ : SymTy}
+  | use {s₀ s₁ : SymId} {Ω Ω' : SymState} {op : Operand} {wr : Bool} {v : SymVal} {τ : SymTy}
       {it : SymExecEnv ctx → ITree (termE ⊕ₑ Eff) (SymExecEnv ctx × ctx.carrier τ)}
-      (hop : EvalOperand krate opaqueAdts ctx sglob Ω op v τ Ω' it) :
-      EvalRval krate opaqueAdts ctx sglob Ω (.Use op wr) v τ Ω' it
-  | refSharedAlloc {Ω Ω₁ Ω' : SymState} {pl : MiniRust.LLBC.Place} {sp : SymPlace}
+      (hop : EvalOperandRange krate opaqueAdts ctx sglob s₀ s₁ Ω op v τ Ω' it) :
+      EvalRvalRange krate opaqueAdts ctx sglob s₀ s₁ Ω (.Use op wr) v τ Ω' it
+  | refSharedAlloc {s₀ s₁ : SymId} {Ω Ω₁ Ω' : SymState} {pl : MiniRust.LLBC.Place} {sp : SymPlace}
       {it_pl : SymExecEnv ctx → ITree (termE ⊕ₑ Eff) (SymExecEnv ctx)}
       {h : SymHole} {v : SymVal} {ty : SymTy} {ρ : RegionVar} {ℓ : LLBC.Loan}
       (valOf : SymExecEnv ctx → Option (ctx.carrier ty))
-      (hexpr : EvalPlaceExpr krate opaqueAdts ctx sglob Ω pl sp Ω₁ it_pl)
+      (hexpr : EvalPlaceExprRange krate opaqueAdts ctx sglob s₀ s₁ Ω pl sp Ω₁ it_pl)
       (hbounds : PlaceBoundsOk Ω₁ sp)
       (hres : ResolvePlace Ω₁ sp h)
       (hphys : h.hasPhysicalPlace = true)
       (hnotInShr : h.insideLoanShr = false)
       (hread : h.read? Ω₁ = some v)
       (htyPl : ∃ ty_pl, placeSymTy? krate ctx.aliasFuel pl = some ty_pl ∧ ty.eqUpToRegions ty_pl = true)
-      (htym : valMatchesErasedTy krate opaqueAdts v ty = true)
+      (htym : semValMatchesErasedTy krate opaqueAdts v ty = true)
       (hnotLoanShr : v.isLoanShr = false)
       (hnoLoans : v.hasLoans = false)
       (hnoBot : v.srHasNoBot = true)
@@ -1449,18 +2154,18 @@ inductive EvalRval {Eff : Effect.{0}} (krate : Crate) (opaqueAdts : List TypeDec
       (hfresh : Ω₁.LoanFresh ℓ)
       (hwrite : h.write? Ω₁ (.loanShr ℓ v) = some Ω')
       (hval : ∀ env a, valOf env = some a ↔ EvalSymVal krate opaqueAdts ctx sglob Ω₁ env.vals v ty a) :
-      EvalRval krate opaqueAdts ctx sglob Ω (.Ref pl .Shared)
+      EvalRvalRange krate opaqueAdts ctx sglob s₀ s₁ Ω (.Ref pl .Shared)
         (.borrowShr ℓ ty) (.ref ρ ty .Shared) Ω'
         (fun env => do
           let env₁ ← it_pl env
           match valOf env₁ with
-          | some a => pure (env₁, cast (ctx.carrier_ref ρ ty .Shared).symm a)
+          | some a => pure (env₁.mintFreshLoan Ω₁.allLoans ℓ, cast (ctx.carrier_ref ρ ty .Shared).symm a)
           | none => Aeneas.ITree.ub "missing sym val")
-  | refSharedReuse {Ω Ω₁ : SymState} {pl : MiniRust.LLBC.Place} {sp : SymPlace}
+  | refSharedReuse {s₀ s₁ : SymId} {Ω Ω₁ : SymState} {pl : MiniRust.LLBC.Place} {sp : SymPlace}
       {it_pl : SymExecEnv ctx → ITree (termE ⊕ₑ Eff) (SymExecEnv ctx)}
       {t : SymReadTarget} {ℓ : LLBC.Loan} {snap : SymVal} {ty : SymTy} {ρ : RegionVar}
       (valOf : SymExecEnv ctx → Option (ctx.carrier ty))
-      (hexpr : EvalPlaceExpr krate opaqueAdts ctx sglob Ω pl sp Ω₁ it_pl)
+      (hexpr : EvalPlaceExprRange krate opaqueAdts ctx sglob s₀ s₁ Ω pl sp Ω₁ it_pl)
       (hbounds : PlaceBoundsOk Ω₁ sp)
       (hres : ResolvePlaceRead Ω₁ sp t)
       (ht : t.isHoleTarget = true)
@@ -1468,32 +2173,32 @@ inductive EvalRval {Eff : Effect.{0}} (krate : Crate) (opaqueAdts : List TypeDec
       (htyPl : ∃ ty_pl, placeSymTy? krate ctx.aliasFuel pl = some ty_pl ∧ ty.eqUpToRegions ty_pl = true)
       (htym : valMatchesErasedTy krate opaqueAdts snap ty = true)
       (hval : ∀ env a, valOf env = some a ↔ EvalSymVal krate opaqueAdts ctx sglob Ω₁ env.vals snap ty a) :
-      EvalRval krate opaqueAdts ctx sglob Ω (.Ref pl .Shared)
+      EvalRvalRange krate opaqueAdts ctx sglob s₀ s₁ Ω (.Ref pl .Shared)
         (.borrowShr ℓ ty) (.ref ρ ty .Shared) Ω₁
         (fun env => do
           let env₁ ← it_pl env
           match valOf env₁ with
-          | some a => pure (env₁, cast (ctx.carrier_ref ρ ty .Shared).symm a)
+          | some a => pure (env₁.mintFreshLoan Ω₁.allLoans ℓ, cast (ctx.carrier_ref ρ ty .Shared).symm a)
           | none => Aeneas.ITree.ub "missing sym val")
-  | refSharedStatic {Ω Ω₁ : SymState} {pl : MiniRust.LLBC.Place} {sp : SymPlace}
+  | refSharedStatic {s₀ s₁ : SymId} {Ω Ω₁ : SymState} {pl : MiniRust.LLBC.Place} {sp : SymPlace}
       {it_pl : SymExecEnv ctx → ITree (termE ⊕ₑ Eff) (SymExecEnv ctx)}
       {gid : GlobalDeclId} {entry : StaticGlobalEntry Eff krate fd ctx}
-      (hexpr : EvalPlaceExpr krate opaqueAdts ctx sglob Ω pl sp Ω₁ it_pl)
+      (hexpr : EvalPlaceExprRange krate opaqueAdts ctx sglob s₀ s₁ Ω pl sp Ω₁ it_pl)
       (hbounds : PlaceBoundsOk Ω₁ sp)
       (hres : ResolvePlaceRead Ω₁ sp (.global gid []))
       (hsglob : sglob gid = some entry)
       (hstat : Ω₁.getStaticLoan? entry.loanId = some entry.symTy) :
-      EvalRval krate opaqueAdts ctx sglob Ω (.Ref pl .Shared)
+      EvalRvalRange krate opaqueAdts ctx sglob s₀ s₁ Ω (.Ref pl .Shared)
         (.borrowShr entry.loanId entry.symTy) (.ref .erased entry.symTy .Shared) Ω₁
         (fun env => do
           let env₁ ← it_pl env
           pure (env₁, cast (ctx.carrier_ref .erased entry.symTy .Shared).symm entry.layer1))
-  | refMut {Ω Ω₁ Ω' : SymState} {pl : MiniRust.LLBC.Place} {bk : BorrowKind} {sp : SymPlace}
+  | refMut {s₀ s₁ : SymId} {Ω Ω₁ Ω' : SymState} {pl : MiniRust.LLBC.Place} {bk : BorrowKind} {sp : SymPlace}
       {it_pl : SymExecEnv ctx → ITree (termE ⊕ₑ Eff) (SymExecEnv ctx)}
       {h : SymHole} {v : SymVal} {ty : SymTy} {ρ : RegionVar} {ℓ : LLBC.Loan}
       (valOf : SymExecEnv ctx → Option (ctx.carrier ty))
       (hbk : bk = .Mut ∨ bk = .UniqueImmutable)
-      (hexpr : EvalPlaceExpr krate opaqueAdts ctx sglob Ω pl sp Ω₁ it_pl)
+      (hexpr : EvalPlaceExprRange krate opaqueAdts ctx sglob s₀ s₁ Ω pl sp Ω₁ it_pl)
       (hbounds : PlaceBoundsOk Ω₁ sp)
       (hres : ResolvePlace Ω₁ sp h)
       (hbox : noAliasedBoxDerefPtr Ω₁ sp = true)
@@ -1501,7 +2206,7 @@ inductive EvalRval {Eff : Effect.{0}} (krate : Crate) (opaqueAdts : List TypeDec
       (hnotInShr : h.insideLoanShr = false)
       (hread : h.read? Ω₁ = some v)
       (htyPl : ∃ ty_pl, placeSymTy? krate ctx.aliasFuel pl = some ty_pl ∧ ty.eqUpToRegions ty_pl = true)
-      (htym : valMatchesErasedTy krate opaqueAdts v ty = true)
+      (htym : semValMatchesErasedTy krate opaqueAdts v ty = true)
       (hnoLoans : v.hasLoans = false)
       (hnoBot : v.srHasNoBot = true)
       (hnoRes : v.hasResBorrow = false)
@@ -1509,18 +2214,18 @@ inductive EvalRval {Eff : Effect.{0}} (krate : Crate) (opaqueAdts : List TypeDec
       (hfresh : Ω₁.LoanFresh ℓ)
       (hwrite : h.write? Ω₁ (.loanMut ℓ ty) = some Ω')
       (hval : ∀ env a, valOf env = some a ↔ EvalSymVal krate opaqueAdts ctx sglob Ω₁ env.vals v ty a) :
-      EvalRval krate opaqueAdts ctx sglob Ω (.Ref pl bk)
+      EvalRvalRange krate opaqueAdts ctx sglob s₀ s₁ Ω (.Ref pl bk)
         (.borrowMut ℓ v) (.ref ρ ty .Mut) Ω'
         (fun env => do
           let env₁ ← it_pl env
           match valOf env₁ with
-          | some a => pure (env₁, cast (ctx.carrier_ref ρ ty .Mut).symm a)
+          | some a => pure (env₁.mintFreshLoan Ω₁.allLoans ℓ, cast (ctx.carrier_ref ρ ty .Mut).symm a)
           | none => Aeneas.ITree.ub "missing sym val")
-  | refTwoPhase {Ω Ω₁ Ω' : SymState} {pl : MiniRust.LLBC.Place} {sp : SymPlace}
+  | refTwoPhase {s₀ s₁ : SymId} {Ω Ω₁ Ω' : SymState} {pl : MiniRust.LLBC.Place} {sp : SymPlace}
       {it_pl : SymExecEnv ctx → ITree (termE ⊕ₑ Eff) (SymExecEnv ctx)}
       {h : SymHole} {v : SymVal} {ty : SymTy} {ρ : RegionVar} {ℓ : LLBC.Loan}
       (valOf : SymExecEnv ctx → Option (ctx.carrier ty))
-      (hexpr : EvalPlaceExpr krate opaqueAdts ctx sglob Ω pl sp Ω₁ it_pl)
+      (hexpr : EvalPlaceExprRange krate opaqueAdts ctx sglob s₀ s₁ Ω pl sp Ω₁ it_pl)
       (hbounds : PlaceBoundsOk Ω₁ sp)
       (hres : ResolvePlace Ω₁ sp h)
       (hbox : noAliasedBoxDerefPtr Ω₁ sp = true)
@@ -1528,7 +2233,7 @@ inductive EvalRval {Eff : Effect.{0}} (krate : Crate) (opaqueAdts : List TypeDec
       (hnotInShr : h.insideLoanShr = false)
       (hread : h.read? Ω₁ = some v)
       (htyPl : ∃ ty_pl, placeSymTy? krate ctx.aliasFuel pl = some ty_pl ∧ ty.eqUpToRegions ty_pl = true)
-      (htym : valMatchesErasedTy krate opaqueAdts v ty = true)
+      (htym : semValMatchesErasedTy krate opaqueAdts v ty = true)
       (hnotLoanShr : v.isLoanShr = false)
       (hnoLoans : v.hasLoans = false)
       (hnoBot : v.srHasNoBot = true)
@@ -1537,41 +2242,42 @@ inductive EvalRval {Eff : Effect.{0}} (krate : Crate) (opaqueAdts : List TypeDec
       (hfresh : Ω₁.LoanFresh ℓ)
       (hwrite : h.write? Ω₁ (.loanShr ℓ v) = some Ω')
       (hval : ∀ env a, valOf env = some a ↔ EvalSymVal krate opaqueAdts ctx sglob Ω₁ env.vals v ty a) :
-      EvalRval krate opaqueAdts ctx sglob Ω (.Ref pl .TwoPhaseMut)
+      EvalRvalRange krate opaqueAdts ctx sglob s₀ s₁ Ω (.Ref pl .TwoPhaseMut)
         (.borrowRes ℓ ty) (.ref ρ ty .Mut) Ω'
         (fun env => do
           let env₁ ← it_pl env
           match valOf env₁ with
-          | some a => pure (env₁, cast (ctx.carrier_ref ρ ty .Mut).symm a)
+          | some a => pure (env₁.mintFreshLoan Ω₁.allLoans ℓ, cast (ctx.carrier_ref ρ ty .Mut).symm a)
           | none => Aeneas.ITree.ub "missing sym val")
-  | refFake {Ω Ω₁ : SymState} {pl : MiniRust.LLBC.Place} {bk : BorrowKind} {sp : SymPlace}
+  | refFake {s₀ s₁ : SymId} {Ω Ω₁ : SymState} {pl : MiniRust.LLBC.Place} {bk : BorrowKind} {sp : SymPlace}
       {it_pl : SymExecEnv ctx → ITree (termE ⊕ₑ Eff) (SymExecEnv ctx)}
       {t : SymReadTarget} {v : SymVal} {ty : SymTy}
       (valOf : SymExecEnv ctx → Option (ctx.carrier ty))
       (hbk : bk = .Shallow ∨ bk = .Fake)
-      (hexpr : EvalPlaceExpr krate opaqueAdts ctx sglob Ω pl sp Ω₁ it_pl)
+      (hexpr : EvalPlaceExprRange krate opaqueAdts ctx sglob s₀ s₁ Ω pl sp Ω₁ it_pl)
       (hbounds : PlaceBoundsOk Ω₁ sp)
       (hres : ResolvePlaceRead Ω₁ sp t)
       (hread : ReadTargetVal krate opaqueAdts ctx sglob Ω₁ t v ty)
       (htyPl : ∃ ty_pl, placeSymTy? krate ctx.aliasFuel pl = some ty_pl ∧ ty.eqUpToRegions ty_pl = true)
-      (htym : valMatchesErasedTy krate opaqueAdts v ty = true)
+      (htym : semValMatchesErasedTy krate opaqueAdts v ty = true)
       (hinit : v.srHasNoBot = true)
       (hval : ∀ env a, valOf env = some a ↔ EvalSymVal krate opaqueAdts ctx sglob Ω₁ env.vals v ty a) :
-      EvalRval krate opaqueAdts ctx sglob Ω (.Ref pl bk)
+      EvalRvalRange krate opaqueAdts ctx sglob s₀ s₁ Ω (.Ref pl bk)
         (.borrowFake ty) (.ref .erased ty .Shared) Ω₁
         (fun env => do
           let env₁ ← it_pl env
           match valOf env₁ with
           | some a => pure (env₁, cast (ctx.carrier_ref .erased ty .Shared).symm a)
           | none => Aeneas.ITree.ub "missing sym val")
-  | unaryScalar {Ω Ω₁ : SymState} {unop : UnOp} {op : Operand}
+  | unaryScalar {s₀ s_op s₁ : SymId} {Ω Ω₁ : SymState} {unop : UnOp} {op : Operand}
       {v : SymVal} {s_in s_out : ScalarTy} {σ_out : SymId}
       {it_op : SymExecEnv ctx → ITree (termE ⊕ₑ Eff) (SymExecEnv ctx × ctx.carrier (.scalar s_in))}
-      (hop : EvalOperand krate opaqueAdts ctx sglob Ω op v (.scalar s_in) Ω₁ it_op)
+      (hop : EvalOperandRange krate opaqueAdts ctx sglob s₀ s_op Ω op v (.scalar s_in) Ω₁ it_op)
       (hunop : unop = .Not ∨ (∃ m, unop = .Neg m) ∨ unop = .Cast (.Scalar s_out))
       (hs_eq : match unop with | .Cast (.Scalar dst) => s_out = dst | _ => s_out = s_in)
-      (hfresh : Ω₁.SymFresh σ_out) :
-      EvalRval krate opaqueAdts ctx sglob Ω (.UnaryOp unop op)
+      (hfresh : Ω₁.SymFresh σ_out)
+      (hbounds_sym : s_op ≤ σ_out ∧ σ_out < s₁) :
+      EvalRvalRange krate opaqueAdts ctx sglob s₀ s₁ Ω (.UnaryOp unop op)
         (.sym σ_out (.scalar s_out)) (.scalar s_out) Ω₁
         (fun env => do
           let (env₁, a_in) ← it_op env
@@ -1582,7 +2288,7 @@ inductive EvalRval {Eff : Effect.{0}} (krate : Crate) (opaqueAdts : List TypeDec
             match scalarValToCarrier? ctx s_out sv_out with
             | none => Aeneas.ITree.ub "unaryScalar output mismatch"
             | some a_out => pure (env₁.insertVal σ_out (.scalar s_out) a_out, a_out))
-  | boxDerefTransmute {Ω : SymState} {kind : CastKind} {op : Operand}
+  | boxDerefTransmute {s₀ s₁ : SymId} (hle : s₀ ≤ s₁) {Ω : SymState} {kind : CastKind} {op : Operand}
       {boxPl : MiniRust.LLBC.Place} {boxSp : SymPlace} {innerTy : SymTy} {rk : RefKind}
       {h_box : SymHole} {inner : SymVal}
       (hkind : kind = .Other "BoxDerefTransmute" ∨
@@ -1594,15 +2300,15 @@ inductive EvalRval {Eff : Effect.{0}} (krate : Crate) (opaqueAdts : List TypeDec
       (hres : ResolvePlace Ω boxSp h_box)
       (hbox : h_box.read? Ω = some (.box inner))
       (heq : ctx.carrier (.rawPtr innerTy rk) = Usize) :
-      EvalRval krate opaqueAdts ctx sglob Ω (.UnaryOp (.Cast kind) op)
+      EvalRvalRange krate opaqueAdts ctx sglob s₀ s₁ Ω (.UnaryOp (.Cast kind) op)
         (.boxDerefPtr boxSp innerTy) (.rawPtr innerTy rk) Ω
         (fun env => pure (env, cast heq.symm (UScalar.zero (ptrBits := 64) (ty := .Usize))))
-  | unsizeArrayShr {Ω Ω₁ : SymState} {target : Ty} {umeta : UnsizingMetadata} {path : List Nat}
+  | unsizeArrayShr {s₀ s₁ : SymId} {Ω Ω₁ : SymState} {target : Ty} {umeta : UnsizingMetadata} {path : List Nat}
       {op : Operand} {ℓ : LLBC.Loan} {ρ : RegionVar} {elemTy : SymTy} {len : Nat}
       {it_op : SymExecEnv ctx → ITree (termE ⊕ₑ Eff) (SymExecEnv ctx × ctx.carrier (.ref ρ (.array elemTy len) .Shared))}
-      (hop : EvalOperand krate opaqueAdts ctx sglob Ω op
+      (hop : EvalOperandRange krate opaqueAdts ctx sglob s₀ s₁ Ω op
         (.borrowShr ℓ (.array elemTy len)) (.ref ρ (.array elemTy len) .Shared) Ω₁ it_op) :
-      EvalRval krate opaqueAdts ctx sglob Ω (.UnaryOp (.Cast (.Unsize target umeta path)) op)
+      EvalRvalRange krate opaqueAdts ctx sglob s₀ s₁ Ω (.UnaryOp (.Cast (.Unsize target umeta path)) op)
         (.borrowShr ℓ (.slice elemTy)) (.ref ρ (.slice elemTy) .Shared) Ω₁
         (fun env => do
           let (env₁, a) ← it_op env
@@ -1611,12 +2317,12 @@ inductive EvalRval {Eff : Effect.{0}} (krate : Crate) (opaqueAdts : List TypeDec
           have h2 : ctx.carrier (.ref ρ (.slice elemTy) .Shared) = List (ctx.carrier elemTy) := by
             rw [ctx.carrier_ref, ctx.carrier_slice]
           pure (env₁, cast (h1.trans h2.symm) a))
-  | unsizeArrayMut {Ω Ω₁ : SymState} {target : Ty} {umeta : UnsizingMetadata} {path : List Nat}
+  | unsizeArrayMut {s₀ s₁ : SymId} {Ω Ω₁ : SymState} {target : Ty} {umeta : UnsizingMetadata} {path : List Nat}
       {op : Operand} {ℓ : LLBC.Loan} {ρ : RegionVar} {elemTy : SymTy} {len : Nat} {es : List SymVal}
       {it_op : SymExecEnv ctx → ITree (termE ⊕ₑ Eff) (SymExecEnv ctx × ctx.carrier (.ref ρ (.array elemTy len) .Mut))}
-      (hop : EvalOperand krate opaqueAdts ctx sglob Ω op
+      (hop : EvalOperandRange krate opaqueAdts ctx sglob s₀ s₁ Ω op
         (.borrowMut ℓ (.array elemTy es)) (.ref ρ (.array elemTy len) .Mut) Ω₁ it_op) :
-      EvalRval krate opaqueAdts ctx sglob Ω (.UnaryOp (.Cast (.Unsize target umeta path)) op)
+      EvalRvalRange krate opaqueAdts ctx sglob s₀ s₁ Ω (.UnaryOp (.Cast (.Unsize target umeta path)) op)
         (.borrowMut ℓ (.slice elemTy es)) (.ref ρ (.slice elemTy) .Mut) Ω₁
         (fun env => do
           let (env₁, a) ← it_op env
@@ -1625,37 +2331,53 @@ inductive EvalRval {Eff : Effect.{0}} (krate : Crate) (opaqueAdts : List TypeDec
           have h2 : ctx.carrier (.ref ρ (.slice elemTy) .Mut) = List (ctx.carrier elemTy) := by
             rw [ctx.carrier_ref, ctx.carrier_slice]
           pure (env₁, cast (h1.trans h2.symm) a))
-  | binaryScalar {Ω Ω₁ Ω₂ : SymState} {binop : BinOp} {lhsOp rhsOp : Operand}
-      {v_l v_r : SymVal} {s_l s_r s_out : ScalarTy} {σ_out : SymId}
-      {it_l : SymExecEnv ctx → ITree (termE ⊕ₑ Eff) (SymExecEnv ctx × ctx.carrier (.scalar s_l))}
-      {it_r : SymExecEnv ctx → ITree (termE ⊕ₑ Eff) (SymExecEnv ctx × ctx.carrier (.scalar s_r))}
-      (hlhs : EvalOperand krate opaqueAdts ctx sglob Ω lhsOp v_l (.scalar s_l) Ω₁ it_l)
-      (hrhs : EvalOperand krate opaqueAdts ctx sglob Ω₁ rhsOp v_r (.scalar s_r) Ω₂ it_r)
+  | unsizeArrayRes {s₀ s₁ : SymId} {Ω Ω₁ : SymState} {target : Ty} {umeta : UnsizingMetadata} {path : List Nat}
+      {op : Operand} {ℓ : LLBC.Loan} {ρ : RegionVar} {elemTy : SymTy} {len : Nat}
+      {it_op : SymExecEnv ctx → ITree (termE ⊕ₑ Eff) (SymExecEnv ctx × ctx.carrier (.ref ρ (.array elemTy len) .Mut))}
+      (hop : EvalOperandRange krate opaqueAdts ctx sglob s₀ s₁ Ω op
+        (.borrowRes ℓ (.array elemTy len)) (.ref ρ (.array elemTy len) .Mut) Ω₁ it_op) :
+      EvalRvalRange krate opaqueAdts ctx sglob s₀ s₁ Ω (.UnaryOp (.Cast (.Unsize target umeta path)) op)
+        (.borrowRes ℓ (.slice elemTy)) (.ref ρ (.slice elemTy) .Mut) Ω₁
+        (fun env => do
+          let (env₁, a) ← it_op env
+          have h1 : ctx.carrier (.ref ρ (.array elemTy len) .Mut) = List (ctx.carrier elemTy) := by
+            rw [ctx.carrier_ref, ctx.carrier_array]
+          have h2 : ctx.carrier (.ref ρ (.slice elemTy) .Mut) = List (ctx.carrier elemTy) := by
+            rw [ctx.carrier_ref, ctx.carrier_slice]
+          pure (env₁, cast (h1.trans h2.symm) a))
+  | binaryScalar {s₀ s_l s_r s₁ : SymId} {Ω Ω₁ Ω₂ : SymState} {binop : BinOp} {lhsOp rhsOp : Operand}
+      {v_l v_r : SymVal} {s_l_ty s_r_ty s_out : ScalarTy} {σ_out : SymId}
+      {it_l : SymExecEnv ctx → ITree (termE ⊕ₑ Eff) (SymExecEnv ctx × ctx.carrier (.scalar s_l_ty))}
+      {it_r : SymExecEnv ctx → ITree (termE ⊕ₑ Eff) (SymExecEnv ctx × ctx.carrier (.scalar s_r_ty))}
+      (hlhs : EvalOperandRange krate opaqueAdts ctx sglob s₀ s_l Ω lhsOp v_l (.scalar s_l_ty) Ω₁ it_l)
+      (hrhs : EvalOperandRange krate opaqueAdts ctx sglob s_l s_r Ω₁ rhsOp v_r (.scalar s_r_ty) Ω₂ it_r)
       (hnotChk : binop ≠ .AddChecked ∧ binop ≠ .SubChecked ∧ binop ≠ .MulChecked ∧ binop ≠ .Offset)
-      (hfresh : Ω₂.SymFresh σ_out) :
-      EvalRval krate opaqueAdts ctx sglob Ω (.BinaryOp binop lhsOp rhsOp)
+      (hfresh : Ω₂.SymFresh σ_out)
+      (hbounds_sym : s_r ≤ σ_out ∧ σ_out < s₁) :
+      EvalRvalRange krate opaqueAdts ctx sglob s₀ s₁ Ω (.BinaryOp binop lhsOp rhsOp)
         (.sym σ_out (.scalar s_out)) (.scalar s_out) Ω₂
         (fun env => do
           let (env₁, a_l) ← it_l env
           let (env₂, a_r) ← it_r env₁
-          match carrierToScalarVal? ctx s_l a_l, carrierToScalarVal? ctx s_r a_r with
+          match carrierToScalarVal? ctx s_l_ty a_l, carrierToScalarVal? ctx s_r_ty a_r with
           | some sv_l, some sv_r =>
             let sv_out ← evalIntBinOpITree binop sv_l sv_r
             match scalarValToCarrier? ctx s_out sv_out with
             | none => Aeneas.ITree.ub "binaryScalar output mismatch"
             | some a_out => pure (env₂.insertVal σ_out (.scalar s_out) a_out, a_out)
           | _, _ => Aeneas.ITree.ub "binaryScalar input mismatch")
-  | binaryChecked {Ω Ω₁ Ω₂ : SymState} {binop : BinOp} {lhsOp rhsOp : Operand}
+  | binaryChecked {s₀ s_l s_r s₁ : SymId} {Ω Ω₁ Ω₂ : SymState} {binop : BinOp} {lhsOp rhsOp : Operand}
       {v_l v_r : SymVal} {ity : IntegerTy} {σ_v σ_ov : SymId}
       {it_l : SymExecEnv ctx → ITree (termE ⊕ₑ Eff) (SymExecEnv ctx × ctx.carrier (.scalar (.Integer ity)))}
       {it_r : SymExecEnv ctx → ITree (termE ⊕ₑ Eff) (SymExecEnv ctx × ctx.carrier (.scalar (.Integer ity)))}
       (hchk : binop = .AddChecked ∨ binop = .SubChecked ∨ binop = .MulChecked)
-      (hlhs : EvalOperand krate opaqueAdts ctx sglob Ω lhsOp v_l (.scalar (.Integer ity)) Ω₁ it_l)
-      (hrhs : EvalOperand krate opaqueAdts ctx sglob Ω₁ rhsOp v_r (.scalar (.Integer ity)) Ω₂ it_r)
-      (hfresh_v : Ω₂.SymFresh σ_v) (hfresh_ov : Ω₂.SymFresh σ_ov) (hne : σ_v ≠ σ_ov)
+      (hlhs : EvalOperandRange krate opaqueAdts ctx sglob s₀ s_l Ω lhsOp v_l (.scalar (.Integer ity)) Ω₁ it_l)
+      (hrhs : EvalOperandRange krate opaqueAdts ctx sglob s_l s_r Ω₁ rhsOp v_r (.scalar (.Integer ity)) Ω₂ it_r)
+      (hfresh_v : Ω₂.SymFresh σ_v) (hfresh_ov : Ω₂.SymFresh σ_ov)
+      (hbounds_v : s_r ≤ σ_v ∧ σ_v < s₁) (hbounds_ov : s_r ≤ σ_ov ∧ σ_ov < s₁) (hne : σ_v ≠ σ_ov)
       (heqProd : ctx.carrier (.tuple [.scalar (.Integer ity), .scalar .Bool]) =
         (ctx.carrier (.scalar (.Integer ity)) × ctx.carrier (.scalar .Bool))) :
-      EvalRval krate opaqueAdts ctx sglob Ω (.BinaryOp binop lhsOp rhsOp)
+      EvalRvalRange krate opaqueAdts ctx sglob s₀ s₁ Ω (.BinaryOp binop lhsOp rhsOp)
         (.tuple [.sym σ_v (.scalar (.Integer ity)), .sym σ_ov (.scalar .Bool)])
         (.tuple [.scalar (.Integer ity), .scalar .Bool]) Ω₂
         (fun env => do
@@ -1674,18 +2396,18 @@ inductive EvalRval {Eff : Effect.{0}} (krate : Crate) (opaqueAdts : List TypeDec
               | none => Aeneas.ITree.ub "binaryChecked output mismatch"
             | _ => Aeneas.ITree.ub "binaryChecked kind mismatch"
           | _, _ => Aeneas.ITree.ub "binaryChecked input mismatch")
-  | aggregateTuple {Ω Ω' : SymState} {tref : TypeDeclRef} {ops : List Operand}
+  | aggregateTuple {s₀ s₁ : SymId} {Ω Ω' : SymState} {tref : TypeDeclRef} {ops : List Operand}
       {vs : List SymVal} {τs : List SymTy}
       {it_ops : SymExecEnv ctx → ITree (termE ⊕ₑ Eff) (SymExecEnv ctx × rightProdType (τs.map ctx.carrier))}
       (htup : ∃ ar, tref.builtin = some (.Tuple ar))
-      (hops : EvalOperands krate opaqueAdts ctx sglob Ω ops vs τs Ω' it_ops)
+      (hops : EvalOperandsRange krate opaqueAdts ctx sglob s₀ s₁ Ω ops vs τs Ω' it_ops)
       (heq : ctx.carrier (.tuple τs) = rightProdType (τs.map ctx.carrier)) :
-      EvalRval krate opaqueAdts ctx sglob Ω (.Aggregate (.Adt tref none none) ops)
+      EvalRvalRange krate opaqueAdts ctx sglob s₀ s₁ Ω (.Aggregate (.Adt tref none none) ops)
         (.tuple vs) (.tuple τs) Ω'
         (fun env => do
           let (env', tup) ← it_ops env
           pure (env', cast heq.symm tup))
-  | aggregateStruct {Ω Ω' : SymState} {tref : TypeDeclRef} {ops : List Operand}
+  | aggregateStruct {s₀ s₁ : SymId} {Ω Ω' : SymState} {tref : TypeDeclRef} {ops : List Operand}
       {rs : List RegionVar} {ts : List SymTy} {cs : List Int} {trs : List SymTraitRef}
       {fieldTys : List SymTy} {vs : List SymVal}
       {it_ops : SymExecEnv ctx → ITree (termE ⊕ₑ Eff) (SymExecEnv ctx × rightProdType (fieldTys.map ctx.carrier))}
@@ -1694,15 +2416,15 @@ inductive EvalRval {Eff : Effect.{0}} (krate : Crate) (opaqueAdts : List TypeDec
       (hadtTy : (SymTy.ofLLBCTy? krate ctx.aliasFuel (.Adt tref) 0).map (·.substRegion RegionVar.normalizeSig) =
         some (.adt tref.id rs ts cs trs))
       (hfields : structAdtFields? krate opaqueAdts tref.id rs ts cs trs ctx.aliasFuel = some (none, fieldTys))
-      (hops : EvalOperands krate opaqueAdts ctx sglob Ω ops vs fieldTys Ω' it_ops) :
-      EvalRval krate opaqueAdts ctx sglob Ω (.Aggregate (.Adt tref none none) ops)
+      (hops : EvalOperandsRange krate opaqueAdts ctx sglob s₀ s₁ Ω ops vs fieldTys Ω' it_ops) :
+      EvalRvalRange krate opaqueAdts ctx sglob s₀ s₁ Ω (.Aggregate (.Adt tref none none) ops)
         (.tuple vs) (.adt tref.id rs ts cs trs) Ω'
         (fun env => do
           let (env', tup) ← it_ops env
           match ctx.adtCodec.packStruct? tref.id rs ts cs trs fieldTys tup with
           | some a => pure (env', a)
           | none => Aeneas.ITree.ub "packStruct failed")
-  | aggregateEnum {Ω Ω' : SymState} {tref : TypeDeclRef} {vid : VariantId} {ops : List Operand}
+  | aggregateEnum {s₀ s₁ : SymId} {Ω Ω' : SymState} {tref : TypeDeclRef} {vid : VariantId} {ops : List Operand}
       {rs : List RegionVar} {ts : List SymTy} {cs : List Int} {trs : List SymTraitRef}
       {vd : VariantDecl} {fieldTys : List SymTy} {vs : List SymVal}
       {it_ops : SymExecEnv ctx → ITree (termE ⊕ₑ Eff) (SymExecEnv ctx × rightProdType (fieldTys.map ctx.carrier))}
@@ -1712,21 +2434,21 @@ inductive EvalRval {Eff : Effect.{0}} (krate : Crate) (opaqueAdts : List TypeDec
         some (.adt tref.id rs ts cs trs))
       (hfields : enumAdtVariantFields? krate opaqueAdts tref.id rs ts cs trs vid none ctx.aliasFuel =
         some (vd, fieldTys))
-      (hops : EvalOperands krate opaqueAdts ctx sglob Ω ops vs fieldTys Ω' it_ops) :
-      EvalRval krate opaqueAdts ctx sglob Ω (.Aggregate (.Adt tref (some vid) none) ops)
+      (hops : EvalOperandsRange krate opaqueAdts ctx sglob s₀ s₁ Ω ops vs fieldTys Ω' it_ops) :
+      EvalRvalRange krate opaqueAdts ctx sglob s₀ s₁ Ω (.Aggregate (.Adt tref (some vid) none) ops)
         (.variant tref.id vid vd.discriminant.value vs) (.adt tref.id rs ts cs trs) Ω'
         (fun env => do
           let (env', tup) ← it_ops env
           match ctx.adtCodec.packVariant? tref.id rs ts cs trs vid fieldTys tup with
           | some a => pure (env', a)
           | none => Aeneas.ITree.ub "packVariant failed")
-  | aggregateArray {Ω Ω' : SymState} {llbcElem : Ty} {lenConst : ConstExpr}
+  | aggregateArray {s₀ s₁ : SymId} {Ω Ω' : SymState} {llbcElem : Ty} {lenConst : ConstExpr}
       {ops : List Operand} {vs : List SymVal} {elemTy : SymTy} {len : Nat}
       {it_ops : SymExecEnv ctx → ITree (termE ⊕ₑ Eff)
         (SymExecEnv ctx × rightProdType ((List.replicate len elemTy).map ctx.carrier))}
       (hlen : ops.length = len)
-      (hops : EvalOperands krate opaqueAdts ctx sglob Ω ops vs (List.replicate len elemTy) Ω' it_ops) :
-      EvalRval krate opaqueAdts ctx sglob Ω (.Aggregate (.Array llbcElem lenConst) ops)
+      (hops : EvalOperandsRange krate opaqueAdts ctx sglob s₀ s₁ Ω ops vs (List.replicate len elemTy) Ω' it_ops) :
+      EvalRvalRange krate opaqueAdts ctx sglob s₀ s₁ Ω (.Aggregate (.Array llbcElem lenConst) ops)
         (.array elemTy vs) (.array elemTy len) Ω'
         (fun env => do
           let (env', tup) ← it_ops env
@@ -1734,32 +2456,33 @@ inductive EvalRval {Eff : Effect.{0}} (krate : Crate) (opaqueAdts : List TypeDec
             List.map_replicate
           pure (env', cast (ctx.carrier_array elemTy len).symm
             (listOfRightProdReplicate len (cast (congrArg rightProdType heq) tup))))
-  | discriminantConcrete {Ω Ω₁ : SymState} {pl : MiniRust.LLBC.Place} {sp : SymPlace}
+  | discriminantConcrete {s₀ s₁ : SymId} {Ω Ω₁ : SymState} {pl : MiniRust.LLBC.Place} {sp : SymPlace}
       {it_pl : SymExecEnv ctx → ITree (termE ⊕ₑ Eff) (SymExecEnv ctx)}
       {t : SymReadTarget} {tyId : TypeDeclId} {vid : VariantId} {disc : Int} {fs : List SymVal}
       {adtTy : SymTy} {it : IntegerTy} {a_d : ctx.carrier (.scalar (.Integer it))}
-      (hexpr : EvalPlaceExpr krate opaqueAdts ctx sglob Ω pl sp Ω₁ it_pl)
+      (hexpr : EvalPlaceExprRange krate opaqueAdts ctx sglob s₀ s₁ Ω pl sp Ω₁ it_pl)
       (hbounds : PlaceBoundsOk Ω₁ sp)
       (hres : ResolvePlaceRead Ω₁ sp t)
       (hread : ReadTargetVal krate opaqueAdts ctx sglob Ω₁ t (.variant tyId vid disc fs) adtTy)
       (hval : intToIntegerCarrier? ctx it disc = some a_d) :
-      EvalRval krate opaqueAdts ctx sglob Ω (.Discriminant pl)
+      EvalRvalRange krate opaqueAdts ctx sglob s₀ s₁ Ω (.Discriminant pl)
         (.int it disc) (.scalar (.Integer it)) Ω₁
         (fun env => do
           let env₁ ← it_pl env
           pure (env₁, a_d))
-  | discriminantSym {Ω Ω₁ : SymState} {pl : MiniRust.LLBC.Place} {sp : SymPlace}
+  | discriminantSym {s₀ s_pl s₁ : SymId} {Ω Ω₁ : SymState} {pl : MiniRust.LLBC.Place} {sp : SymPlace}
       {it_pl : SymExecEnv ctx → ITree (termE ⊕ₑ Eff) (SymExecEnv ctx)}
       {t : SymReadTarget} {v : SymVal} {σ : SymId}
       {id : TypeDeclId} {rs : List RegionVar} {ts : List SymTy} {cs : List Int} {trs : List SymTraitRef}
       {it : IntegerTy} {σ_d : SymId}
-      (hexpr : EvalPlaceExpr krate opaqueAdts ctx sglob Ω pl sp Ω₁ it_pl)
+      (hexpr : EvalPlaceExprRange krate opaqueAdts ctx sglob s₀ s_pl Ω pl sp Ω₁ it_pl)
       (hbounds : PlaceBoundsOk Ω₁ sp)
       (hres : ResolvePlaceRead Ω₁ sp t)
       (hread : ReadTargetVal krate opaqueAdts ctx sglob Ω₁ t v (.adt id rs ts cs trs))
       (hsym : v = .sym σ (.adt id rs ts cs trs) ∨ v = .symB σ (.adt id rs ts cs trs))
-      (hfresh : Ω₁.SymFresh σ_d) :
-      EvalRval krate opaqueAdts ctx sglob Ω (.Discriminant pl)
+      (hfresh : Ω₁.SymFresh σ_d)
+      (hbounds_sym : s_pl ≤ σ_d ∧ σ_d < s₁) :
+      EvalRvalRange krate opaqueAdts ctx sglob s₀ s₁ Ω (.Discriminant pl)
         (.sym σ_d (.scalar (.Integer it))) (.scalar (.Integer it)) Ω₁
         (fun env => do
           let env₁ ← it_pl env
@@ -1773,31 +2496,34 @@ inductive EvalRval {Eff : Effect.{0}} (krate : Crate) (opaqueAdts : List TypeDec
               | none => Aeneas.ITree.ub "invalid discriminant scalar"
               | some a_d =>
                 pure (env₁.insertVal σ_d (.scalar (.Integer it)) a_d, a_d))
-  | lenArray {Ω Ω₁ : SymState} {pl : MiniRust.LLBC.Place} {llbcTy : Ty} {sz? : Option ConstExpr}
+  | lenArray {s₀ s₁ : SymId} {Ω Ω₁ : SymState} {pl : MiniRust.LLBC.Place} {llbcTy : Ty} {sz? : Option ConstExpr}
       {sp : SymPlace} {it_pl : SymExecEnv ctx → ITree (termE ⊕ₑ Eff) (SymExecEnv ctx)}
       {t : SymReadTarget} {v : SymVal} {elemTy : SymTy} {len : Nat}
-      (hexpr : EvalPlaceExpr krate opaqueAdts ctx sglob Ω pl sp Ω₁ it_pl)
+      (hexpr : EvalPlaceExprRange krate opaqueAdts ctx sglob s₀ s₁ Ω pl sp Ω₁ it_pl)
       (hbounds : PlaceBoundsOk Ω₁ sp)
       (hres : ResolvePlaceRead Ω₁ sp t)
-      (hread : ReadTargetVal krate opaqueAdts ctx sglob Ω₁ t v (.array elemTy len)) :
-      EvalRval krate opaqueAdts ctx sglob Ω (.Len pl llbcTy sz?)
+      (hread : ReadTargetVal krate opaqueAdts ctx sglob Ω₁ t v (.array elemTy len))
+      (hsz : ∃ c, sz? = some c ∧ constNatVal? c = some len) :
+      EvalRvalRange krate opaqueAdts ctx sglob s₀ s₁ Ω (.Len pl llbcTy sz?)
         (.int (.Unsigned .Usize) len) (.scalar (.Integer (.Unsigned .Usize))) Ω₁
         (fun env => do
           let env₁ ← it_pl env
           let a_len ← natToUsizeCarrierITree ctx len
           pure (env₁, a_len))
-  | lenSlice {Ω Ω₁ : SymState} {pl : MiniRust.LLBC.Place} {llbcTy : Ty} {sz? : Option ConstExpr}
+  | lenSlice {s₀ s_pl s₁ : SymId} {Ω Ω₁ : SymState} {pl : MiniRust.LLBC.Place} {llbcTy : Ty} {sz? : Option ConstExpr}
       {sp : SymPlace} {it_pl : SymExecEnv ctx → ITree (termE ⊕ₑ Eff) (SymExecEnv ctx)}
       {t : SymReadTarget} {v : SymVal} {elemTy : SymTy} {σ_len : SymId}
       (valOf : SymExecEnv ctx → Option (ctx.carrier (.slice elemTy)))
-      (hexpr : EvalPlaceExpr krate opaqueAdts ctx sglob Ω pl sp Ω₁ it_pl)
+      (hexpr : EvalPlaceExprRange krate opaqueAdts ctx sglob s₀ s_pl Ω pl sp Ω₁ it_pl)
       (hbounds : PlaceBoundsOk Ω₁ sp)
       (hres : ResolvePlaceRead Ω₁ sp t)
       (hread : ReadTargetVal krate opaqueAdts ctx sglob Ω₁ t v (.slice elemTy))
       (hfresh : Ω₁.SymFresh σ_len)
+      (hbounds_sym : s_pl ≤ σ_len ∧ σ_len < s₁)
       (hval : ∀ env (a : ctx.carrier (.slice elemTy)),
-        valOf env = some a ↔ EvalSymVal krate opaqueAdts ctx sglob Ω₁ env.vals v (.slice elemTy) a) :
-      EvalRval krate opaqueAdts ctx sglob Ω (.Len pl llbcTy sz?)
+        valOf env = some a ↔ EvalSymVal krate opaqueAdts ctx sglob Ω₁ env.vals v (.slice elemTy) a)
+      (hsz : sz? = none) :
+      EvalRvalRange krate opaqueAdts ctx sglob s₀ s₁ Ω (.Len pl llbcTy sz?)
         (.sym σ_len (.scalar (.Integer (.Unsigned .Usize)))) (.scalar (.Integer (.Unsigned .Usize))) Ω₁
         (fun env => do
           let env₁ ← it_pl env
@@ -1807,28 +2533,68 @@ inductive EvalRval {Eff : Effect.{0}} (krate : Crate) (opaqueAdts : List TypeDec
             let xs : List (ctx.carrier elemTy) := cast (ctx.carrier_slice elemTy) a
             let a_len ← natToUsizeCarrierITree ctx xs.length
             pure (env₁.insertVal σ_len (.scalar (.Integer (.Unsigned .Usize))) a_len, a_len))
-  | repeatArray {Ω Ω' : SymState} {op : Operand} {llbcElem : Ty} {cnt : ConstExpr}
+  | repeatArray {s₀ s_op s₁ : SymId} {Ω Ω' : SymState} {op : Operand} {llbcElem : Ty} {cnt : ConstExpr}
       {v : SymVal} {elemTy : SymTy} {n : Nat} {vs : List SymVal}
       {upd : SymValEnv ctx → SymValEnv ctx}
       {it_op : SymExecEnv ctx → ITree (termE ⊕ₑ Eff) (SymExecEnv ctx × ctx.carrier elemTy)}
-      (hop : EvalOperand krate opaqueAdts ctx sglob Ω op v elemTy Ω' it_op)
+      (hop : EvalOperandRange krate opaqueAdts ctx sglob s₀ s_op Ω op v elemTy Ω' it_op)
       (hcnt : constNatVal? cnt = some n)
-      (hcopy : (n ≤ 1 ∧ vs = List.replicate n v ∧ upd = id) ∨
-        (elemTy.isCopyable krate opaqueAdts ctx = true ∧
-          ∃ newSyms, RefreshCopyValList krate ctx Ω' (List.replicate n v) vs newSyms upd)) :
-      EvalRval krate opaqueAdts ctx sglob Ω (.Repeat op llbcElem cnt)
+      (hcopy : (n = 1 ∧ vs = [v] ∧ upd = id ∧ s_op ≤ s₁) ∨
+        (elemTy.isCopyable krate opaqueAdts ctx = true ∧ op.isNonMoving = true ∧
+          ∃ newSyms, RefreshCopyValListRange krate ctx Ω' s_op s₁ (List.replicate n v) vs newSyms upd)) :
+      EvalRvalRange krate opaqueAdts ctx sglob s₀ s₁ Ω (.Repeat op llbcElem cnt)
         (.array elemTy vs) (.array elemTy n) Ω'
         (fun env => do
           let (env', a) ← it_op env
           pure (env'.withVals upd, cast (ctx.carrier_array elemTy n).symm (List.replicate n a)))
-  | shallowInitBox {Ω Ω' : SymState} {op : Operand} {llbcTy : Ty} {v : SymVal} {innerTy : SymTy}
-      {it_op : SymExecEnv ctx → ITree (termE ⊕ₑ Eff) (SymExecEnv ctx × ctx.carrier innerTy)}
-      (hop : EvalOperand krate opaqueAdts ctx sglob Ω op v innerTy Ω' it_op) :
-      EvalRval krate opaqueAdts ctx sglob Ω (.ShallowInitBox op llbcTy)
-        (.box v) (.box innerTy) Ω'
-        (fun env => do
-          let (env', a) ← it_op env
-          pure (env', cast (ctx.carrier_box innerTy).symm a))
+
+def EvalRval {Eff : Effect.{0}} (krate : Crate) (opaqueAdts : List TypeDeclId)
+    {fd : FunDecl} (ctx : PolyTyCtx Eff krate fd) (sglob : StaticGlobalSig Eff krate fd ctx)
+    (Ω : SymState) (rv : Rvalue) (v : SymVal) (τ : SymTy) (Ω' : SymState)
+    (it : SymExecEnv ctx → ITree (termE ⊕ₑ Eff) (SymExecEnv ctx × ctx.carrier τ)) : Prop :=
+  ∃ s₀ s₁, Ω.freshSym ≤ s₀ ∧ EvalRvalRange krate opaqueAdts ctx sglob s₀ s₁ Ω rv v τ Ω' it
+
+theorem EvalRvalRange.le {Eff : Effect.{0}} {krate : Crate} {opaqueAdts : List TypeDeclId}
+    {fd : FunDecl} {ctx : PolyTyCtx Eff krate fd} {sglob : StaticGlobalSig Eff krate fd ctx}
+    {s₀ s₁ : SymId} {Ω : SymState} {rv : Rvalue} {v : SymVal} {τ : SymTy} {Ω' : SymState}
+    {it : SymExecEnv ctx → ITree (termE ⊕ₑ Eff) (SymExecEnv ctx × ctx.carrier τ)}
+    (h : EvalRvalRange krate opaqueAdts ctx sglob s₀ s₁ Ω rv v τ Ω' it) : s₀ ≤ s₁ := by
+  cases h with
+  | use hop | unsizeArrayShr hop | unsizeArrayMut hop | unsizeArrayRes hop => exact hop.le
+  | refSharedAlloc _ hex | refSharedReuse _ hex | refSharedStatic hex | refMut _ _ hex
+  | refTwoPhase _ hex | refFake _ _ hex | discriminantConcrete hex | lenArray hex => exact hex.le
+  | unaryScalar hop _ _ _ hb => exact Nat.le_trans hop.le (Nat.le_trans hb.1 (Nat.le_of_lt hb.2))
+  | boxDerefTransmute hle => exact hle
+  | binaryScalar hlhs hrhs _ _ hb =>
+    exact Nat.le_trans hlhs.le (Nat.le_trans hrhs.le (Nat.le_trans hb.1 (Nat.le_of_lt hb.2)))
+  | binaryChecked _ hlhs hrhs _ _ hbv =>
+    exact Nat.le_trans hlhs.le (Nat.le_trans hrhs.le (Nat.le_trans hbv.1 (Nat.le_of_lt hbv.2)))
+  | aggregateTuple _ hops | aggregateStruct _ _ _ _ hops | aggregateEnum _ _ _ _ hops | aggregateArray _ hops =>
+    exact hops.le
+  | discriminantSym hex _ _ _ _ _ hb | lenSlice _ hex _ _ _ _ hb =>
+    exact Nat.le_trans hex.le (Nat.le_trans hb.1 (Nat.le_of_lt hb.2))
+  | repeatArray hop _ hcopy =>
+    rcases hcopy with ⟨_, _, _, hle⟩ | ⟨_, _, _, hrf⟩
+    · exact Nat.le_trans hop.le hle
+    · exact Nat.le_trans hop.le hrf.le
+
+theorem EvalRvalRange.to_evalRval {Eff : Effect.{0}} {krate : Crate} {opaqueAdts : List TypeDeclId}
+    {fd : FunDecl} {ctx : PolyTyCtx Eff krate fd} {sglob : StaticGlobalSig Eff krate fd ctx}
+    {s₀ s₁ : SymId} {Ω : SymState} {rv : Rvalue} {v : SymVal} {τ : SymTy} {Ω' : SymState}
+    {it : SymExecEnv ctx → ITree (termE ⊕ₑ Eff) (SymExecEnv ctx × ctx.carrier τ)}
+    (hs₀ : Ω.freshSym ≤ s₀)
+    (h : EvalRvalRange krate opaqueAdts ctx sglob s₀ s₁ Ω rv v τ Ω' it) :
+    EvalRval krate opaqueAdts ctx sglob Ω rv v τ Ω' it :=
+  ⟨s₀, s₁, hs₀, h⟩
+
+theorem EvalRval.use {Eff : Effect.{0}} {krate : Crate} {opaqueAdts : List TypeDeclId}
+    {fd : FunDecl} {ctx : PolyTyCtx Eff krate fd} {sglob : StaticGlobalSig Eff krate fd ctx}
+    {Ω Ω' : SymState} {op : Operand} {wr : Bool} {v : SymVal} {τ : SymTy}
+    {it : SymExecEnv ctx → ITree (termE ⊕ₑ Eff) (SymExecEnv ctx × ctx.carrier τ)}
+    (hop : EvalOperand krate opaqueAdts ctx sglob Ω op v τ Ω' it) :
+    EvalRval krate opaqueAdts ctx sglob Ω (.Use op wr) v τ Ω' it :=
+  let ⟨s₀, s₁, hs₀, ho⟩ := hop
+  ⟨s₀, s₁, hs₀, .use ho⟩
 
 end PlaceOperandRval
 

@@ -53,18 +53,23 @@ theorem CountingWF.endShrBorHole_reorg {ext : ExtSigEnv} {Ω Ω' : SymState}
   · exact CountingWF.endShrBorHole hc hlook (.inr (.inr ⟨ty, rfl⟩)) rfl hupd
 
 theorem CountingWF.activateResBor_reorg {ext : ExtSigEnv} {Ω Ω₁ Ω₂ Ω₃ Ω' : SymState}
-    {h_loan h_bor : SymHole} {ℓ : LLBC.Loan} {ty : SymTy} {v : SymVal}
+    {h_loan h_bor : SymHole} {ℓ : LLBC.Loan} {ty_bor ty_loan : SymTy} {v v_bor : SymVal}
     (hc : CountingWF ext Ω)
     (hloan : h_loan.read? Ω = some (.loanShr ℓ v))
-    (hbor : h_bor.read? Ω = some (.borrowRes ℓ ty))
+    (hbor : h_bor.read? Ω = some (.borrowRes ℓ ty_bor))
+    (hcompat : (ty_loan = ty_bor ∧ v_bor = v) ∨
+      ∃ elemTy elemTy' elemTy₀ es,
+        ty_bor = .slice elemTy' ∧ ty_loan = .array elemTy es.length ∧
+        v = .array elemTy₀ es ∧ v_bor = .slice elemTy₀ es ∧
+        elemTy'.eqUpToRegions elemTy = true)
     (hvalid : v.canEndMutBor = true)
-    (hclear₁ : h_bor.write? Ω (.bot (.ref .erased ty .Mut)) = some Ω₁)
+    (hclear₁ : h_bor.write? Ω (.bot (.ref .erased ty_bor .Mut)) = some Ω₁)
     (hclear₂ : h_loan.write? Ω₁ v = some Ω₂)
     (hfresh : Ω₂.LoanFresh ℓ)
-    (hupd₁ : h_bor.write? Ω (.borrowMut ℓ v) = some Ω₃)
-    (hupd₂ : h_loan.write? Ω₃ (.loanMut ℓ ty) = some Ω') :
+    (hupd₁ : h_bor.write? Ω (.borrowMut ℓ v_bor) = some Ω₃)
+    (hupd₂ : h_loan.write? Ω₃ (.loanMut ℓ ty_loan) = some Ω') :
     CountingWF ext Ω' :=
-  CountingWF.activateResBor hc hloan hbor (SymVal.canEndMutBor_imp_hasLoans_false v hvalid)
+  CountingWF.activateResBor hc hloan hbor hcompat (SymVal.canEndMutBor_imp_hasLoans_false v hvalid)
     (SymVal.canEndMutBor_imp_hasResBorrow_false v hvalid) hclear₁ hclear₂ hfresh hupd₁ hupd₂
 
 theorem reorgWF_absEntry_loanVal?_counts {e : AbsProjEntry} {v : SymVal}
@@ -1417,7 +1422,7 @@ private theorem reorgWF_releaseAbsEntries_CountingWF {ext : ExtSigEnv} {allowNes
                 by_cases htb : ty.hasBorrows = true
                 · simp only [htb, ↓reduceIte, w, SymVal.mkSym, SymVal.countSymBRegion, bne_iff_ne.mpr hne, Bool.true_and, beq_self_eq_true]
                   have hcov := hcover htb
-                  simp only [childProjLoansCover, List.all_eq_true, Bool.or_eq_true, beq_iff_eq] at hcov
+                  simp only [childProjLoansCover, Bool.and_eq_true, List.all_eq_true, Bool.or_eq_true, beq_iff_eq] at hcov
                   have hmap_count : ∀ (As : List RegionAbs),
                       (As.map fun B => if B.parents.contains aid && (childProjRegs ty B).contains ρ then 1 else 0).sum =
                       if ty.containsRegion ρ then As.countP (fun B => B.parents.contains aid && B.regions.contains ρ) else 0 := fun As => by
@@ -1440,7 +1445,7 @@ private theorem reorgWF_releaseAbsEntries_CountingWF {ext : ExtSigEnv} {allowNes
                   rw [hmap_count Ω.abs]
                   by_cases htr : ty.containsRegion ρ = true
                   · simp only [htr, ↓reduceIte]
-                    have hc1 := hcov ρ ((SymTy.containsRegion_iff_mem_allRegions ρ ty).mp htr)
+                    have hc1 := hcov.2 ρ ((SymTy.containsRegion_iff_mem_allRegions ρ ty).mp htr)
                     rcases hc1 with he | hc1'
                     · exact absurd he hne
                     · rw [hc1']; simp

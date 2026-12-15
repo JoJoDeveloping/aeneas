@@ -707,7 +707,7 @@ mutual
       | _ => 0
     | .slice _ es =>
       match ovsStripPatterns τ with
-      | .slice elemTy' =>
+      | .slice elemTy' | .array elemTy' _ =>
         typedValShrFracSumList krate L R F ℓ_phys 0 es (List.replicate es.length elemTy')
       | _ => 0
     | _ => 0
@@ -1010,7 +1010,7 @@ mutual
         typedValShrFracSum.eq_def (R := R₂)]
       dsimp only
       cases ovsStripPatterns τ with
-      | slice elemTy' => exact typedValShrFracSumList_split_append krate L hdisj F ℓ_phys 0 es _
+      | slice elemTy' | array elemTy' _ => exact typedValShrFracSumList_split_append krate L hdisj F ℓ_phys 0 es _
       | _ => exact (Rat.add_zero 0).symm
     | .bool _, _ | .int _ _, _ | .char _, _ | .fnDef _, _ | .boxDerefPtr _ _, _
     | .bot _, _ | .loanMut _ _, _ | .borrowMut _ _, _ | .loanShr _ _, _
@@ -1309,6 +1309,16 @@ mutual
         cases v_llbc with
         | slice vs =>
           refine (OwnValLoanFrac_slice_iff env L Γ Γ_symB S γt F elemTy elemTy' fs vs).1.trans ?_
+          iintro ⟨_, Hlist⟩; rw [symValErasedComplBag.eq_def]
+          iapply (ovs_ownValLoanFracList_to_symValErasedComplBag_of_noLB env L Γ Γ_symB S γt F 0
+            fs (List.replicate fs.length elemTy') vs hm hOrig' hnoIn'); iexact Hlist
+        | _ => unfold OwnValLoanFrac; rw [ownValLoanFracCore.eq_def]; iintro %hf; cases hf
+      | array elemTy' len =>
+        have hOrig' : SymBOrigTyOkList env.krate Γ_symB fs (List.replicate fs.length elemTy') := by
+          simpa [SymBOrigTyOk, hs] using hOrig
+        cases v_llbc with
+        | array vs =>
+          refine (OwnValLoanFrac_slice_at_array_iff env L Γ Γ_symB S γt F elemTy elemTy' fs len vs).1.trans ?_
           iintro ⟨_, Hlist⟩; rw [symValErasedComplBag.eq_def]
           iapply (ovs_ownValLoanFracList_to_symValErasedComplBag_of_noLB env L Γ Γ_symB S γt F 0
             fs (List.replicate fs.length elemTy') vs hm hOrig' hnoIn'); iexact Hlist
@@ -1719,6 +1729,24 @@ mutual
             · iapply (ovs_OwnValLoanFrac_stripPatterns env L Γ Γ_symB S γt F.half (.slice elemTy fs) (.slice vs) hnot τ).2
               rw [hs]
               iapply (OwnValLoanFrac_slice_iff env L Γ Γ_symB S γt F.half elemTy elemTy' fs vs).2
+              isplitr; · { ipureintro; exact hl }; iexact Hlist'
+            · iexact Habs
+          | _ => unfold OwnValLoanFrac; rw [ownValLoanFracCore.eq_def]; iintro %hf; cases hf
+        | array elemTy' len =>
+          cases v_llbc with
+          | array vs =>
+            refine (OwnValLoanFrac_slice_at_array_iff env L Γ Γ_symB S γt F elemTy elemTy' fs len vs).1.trans ?_
+            iintro ⟨%hl, Hlist⟩
+            icases (ovs_splitList_valToSymB_toAbsF env L Γ Γ_symB S γt F 0 hinner (List.replicate fs.length elemTy') vs hm_nsb hm_nl hm_mp) $$ Hlist with
+              ⟨%qs_new, %hsum, Hlist', Habs⟩
+            iexists qs_new
+            isplitr
+            · ipureintro; intro ℓ_phys
+              simpa [valShrFracSum] using hsum ℓ_phys
+            isplitl [Hlist']
+            · iapply (ovs_OwnValLoanFrac_stripPatterns env L Γ Γ_symB S γt F.half (.slice elemTy fs) (.array vs) hnot τ).2
+              rw [hs]
+              iapply (OwnValLoanFrac_slice_at_array_iff env L Γ Γ_symB S γt F.half elemTy elemTy' fs len vs).2
               isplitr; · { ipureintro; exact hl }; iexact Hlist'
             · iexact Habs
           | _ => unfold OwnValLoanFrac; rw [ownValLoanFracCore.eq_def]; iintro %hf; cases hf
@@ -2269,6 +2297,20 @@ mutual
           isplitl [Habs]; · iexact Habs
           rw [symValErasedComplBag.eq_def]; iexact Hc
         | _ => unfold OwnValLoanFrac; rw [ownValLoanFracCore.eq_def]; iintro %hf; cases hf
+      | array elemTy' len =>
+        have hOrig' : SymBOrigTyOkList env.krate Γ_symB fs (List.replicate fs.length elemTy') := by
+          simpa [SymBOrigTyOk, hs] using hOrig
+        cases v_llbc with
+        | array vs =>
+          refine (OwnValLoanFrac_slice_at_array_iff env L Γ Γ_symB S γt F elemTy elemTy' fs len vs).1.trans ?_
+          iintro ⟨_, Hlist⟩
+          icases (ovs_OwnValLoanFracList_valToAbsEntriesF env L Γ Γ_symB S γt F 0
+            fs (List.replicate fs.length elemTy') vs es hOrig' hnoIn' hmut' hve) $$ Hlist with
+            ⟨%fs_ab, %hsum, Habs, Hc⟩; iexists fs_ab
+          isplitr; · ipureintro; intro ℓ_phys; rw [valShrFracSum.eq_def]; exact hsum ℓ_phys
+          isplitl [Habs]; · iexact Habs
+          rw [symValErasedComplBag.eq_def]; iexact Hc
+        | _ => unfold OwnValLoanFrac; rw [ownValLoanFracCore.eq_def]; iintro %hf; cases hf
       | _ => unfold OwnValLoanFrac; rw [ownValLoanFracCore.eq_def]; iintro %hf; cases hf
   termination_by v _ _ _ => sizeOf v
   decreasing_by all_goals simp_wf; all_goals omega
@@ -2506,6 +2548,18 @@ private theorem ovs_toAbsF_slice_aux (env : HiTypeEnv T GF Eff pc) (L : LLBC.Loa
     cases v_llbc with
     | slice vs =>
       refine (OwnValLoanFrac_slice_iff env L Γ Γ_symB S γt F elemTy elemTy' fs vs).1.trans ?_
+      iintro ⟨_, Hlist⟩
+      icases (hlist (List.replicate fs.length elemTy') vs hOrig') $$ Hlist with ⟨%fs_ab, %hsum, Habs, Hc⟩
+      iexists fs_ab; isplitr; · { ipureintro; intro ℓ_phys; simpa [valShrFracSum] using hsum ℓ_phys }
+      isplitl [Habs]; · iexact Habs
+      rw [symValErasedComplBag.eq_def]; iexact Hc
+    | _ => unfold OwnValLoanFrac; rw [ownValLoanFracCore.eq_def]; iintro %hf; cases hf
+  | array elemTy' len =>
+    have hOrig' : SymBOrigTyOkList env.krate Γ_symB fs (List.replicate fs.length elemTy') := by
+      simpa [SymBOrigTyOk, hs] using hOrig
+    cases v_llbc with
+    | array vs =>
+      refine (OwnValLoanFrac_slice_at_array_iff env L Γ Γ_symB S γt F elemTy elemTy' fs len vs).1.trans ?_
       iintro ⟨_, Hlist⟩
       icases (hlist (List.replicate fs.length elemTy') vs hOrig') $$ Hlist with ⟨%fs_ab, %hsum, Habs, Hc⟩
       iexists fs_ab; isplitr; · { ipureintro; intro ℓ_phys; simpa [valShrFracSum] using hsum ℓ_phys }
@@ -2921,6 +2975,15 @@ mutual
         cases v_llbc with
         | slice vs =>
           refine (OwnValLoanFrac_slice_iff env L Γ Γ_symB S γt F elemTy elemTy' fs vs).1.trans ?_
+          iintro ⟨_, Hlist⟩
+          icases (ovs_valShrFracSumList_eq_typedValShrFracSumList_aux env L Γ Γ_symB S γt R hadt hEr F 0 fs (List.replicate fs.length elemTy') vs hnl' hpl' hnr'
+            (fun t ht ρ hρ => by obtain ⟨_, rfl⟩ := List.mem_replicate.mp ht; exact hcov ρ (by rw [← ovs_allRegions_stripPatterns τ, hs]; simpa [SymTy.allRegions] using hρ))) $$ Hlist with %heq
+          ipureintro; intro ℓ_phys; rw [valShrFracSum.eq_def, typedValShrFracSum.eq_def]; dsimp only; rw [hs]; exact heq ℓ_phys
+        | _ => unfold OwnValLoanFrac; rw [ownValLoanFracCore.eq_def]; iintro %hf; cases hf
+      | array elemTy' len =>
+        cases v_llbc with
+        | array vs =>
+          refine (OwnValLoanFrac_slice_at_array_iff env L Γ Γ_symB S γt F elemTy elemTy' fs len vs).1.trans ?_
           iintro ⟨_, Hlist⟩
           icases (ovs_valShrFracSumList_eq_typedValShrFracSumList_aux env L Γ Γ_symB S γt R hadt hEr F 0 fs (List.replicate fs.length elemTy') vs hnl' hpl' hnr'
             (fun t ht ρ hρ => by obtain ⟨_, rfl⟩ := List.mem_replicate.mp ht; exact hcov ρ (by rw [← ovs_allRegions_stripPatterns τ, hs]; simpa [SymTy.allRegions] using hρ))) $$ Hlist with %heq

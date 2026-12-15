@@ -1451,7 +1451,7 @@ theorem compileCrateDropGlues?_sound {krate : Crate} {inputs : List DropGlueInpu
       let spec := mkCrateSymOracleSpec krate e.fd aliasFuel opaqueFuns availFids isNoopDrop externCallSig?
       checkBorrowChecksDropGlue? krate e.fd e.input.ty e.input.ptrLoan e.input.v_init e.input.Ω₀
         opaqueAdts aliasFuel spec e.cert = true ∧
-      tebCheckDropGlueExtractCompat? krate e.fd e.input.v_init e.input.Ω₀
+      tebCheckDropGlueExtractCompat? krate e.fd e.input.ty e.input.v_init e.input.Ω₀
         opaqueAdts aliasFuel spec e.cert = true := by
   unfold compileCrateDropGlues? at h
   induction inputs generalizing entries with
@@ -1500,7 +1500,7 @@ noncomputable def compileCrateDropGlue_borrowChecks {Eff : Effect.{0}} {krate : 
     (hchk : checkBorrowChecksDropGlue? krate e.fd e.input.ty e.input.ptrLoan e.input.v_init e.input.Ω₀
         opaqueAdts aliasFuel
         (mkCrateSymOracleSpec krate e.fd aliasFuel opaqueFuns (models.map (·.fid)) isNoopDrop externCallSig?) e.cert = true)
-    (hcomp : tebCheckDropGlueExtractCompat? krate e.fd e.input.v_init e.input.Ω₀
+    (hcomp : tebCheckDropGlueExtractCompat? krate e.fd e.input.ty e.input.v_init e.input.Ω₀
         opaqueAdts aliasFuel
         (mkCrateSymOracleSpec krate e.fd aliasFuel opaqueFuns (models.map (·.fid)) isNoopDrop externCallSig?) e.cert = true)
     (hsglob : ∀ tyCarriers constVals layouts dicts,

@@ -418,6 +418,7 @@ mutual
       simp only [SymVal.substLoan, osib_map_attach_substLoan, List.length_map]
       cases ovsStripPatterns τ with
       | slice elemTy' => exact typedValShrTokBagList_substLoan krate S γt R F ℓ_new ℓ_old hL_new hL_ne 0 es _ hm
+      | array elemTy' _ => exact typedValShrTokBagList_substLoan krate S γt R F ℓ_new ℓ_old hL_new hL_ne 0 es _ hm
       | _ => rfl
     | .bool _, _, _ | .int _ _, _, _ | .char _, _, _ | .fnDef _, _, _ | .boxDerefPtr _ _, _, _
     | .bot _, _, _ | .loanMut _ _, _, _ | .borrowMut _ _, _, _ | .loanShr _ _, _, _
@@ -545,6 +546,7 @@ mutual
       rw [typedValShrFracSum.eq_def, typedValShrFracSum.eq_def]; dsimp only
       cases ovsStripPatterns τ with
       | slice elemTy' => exact typedValShrFracSumList_congr_L krate R F ℓ_phys 0 es _ hm
+      | array elemTy' _ => exact typedValShrFracSumList_congr_L krate R F ℓ_phys 0 es _ hm
       | _ => rfl
     | .bool _, _, _ | .int _ _, _, _ | .char _, _, _ | .fnDef _, _, _ | .boxDerefPtr _ _, _, _
     | .bot _, _, _ | .loanMut _ _, _, _ | .borrowMut _ _, _, _ | .loanShr _ _, _, _
@@ -649,6 +651,7 @@ mutual
       simp only [SymVal.substLoan, osib_map_attach_substLoan, List.length_map]
       cases ovsStripPatterns τ with
       | slice elemTy' => exact typedValShrFracSumList_substLoan krate R F ℓ_new ℓ_old ℓ_phys hL_new hL_ne 0 es _ hm
+      | array elemTy' _ => exact typedValShrFracSumList_substLoan krate R F ℓ_new ℓ_old ℓ_phys hL_new hL_ne 0 es _ hm
       | _ => rfl
     | .bool _, _, _ | .int _ _, _, _ | .char _, _, _ | .fnDef _, _, _ | .boxDerefPtr _ _, _, _
     | .bot _, _, _ | .loanMut _ _, _, _ | .borrowMut _ _, _, _ | .loanShr _ _, _, _

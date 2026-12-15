@@ -1086,17 +1086,36 @@ theorem CountingWF.endMutLoan_loanFresh {ext : ExtSigEnv} {Ω Ω₁ Ω' : SymSta
   · exact hnotShrRes' h
 
 theorem CountingWF.activateResBor {ext : ExtSigEnv} {Ω Ω₁ Ω₂ Ω₃ Ω' : SymState}
-    {h_loan h_bor : SymHole} {ℓ : LLBC.Loan} {ty : SymTy} {v : SymVal}
+    {h_loan h_bor : SymHole} {ℓ : LLBC.Loan} {ty_bor ty_loan : SymTy} {v v_bor : SymVal}
     (hc : CountingWF ext Ω)
     (hloan : h_loan.read? Ω = some (.loanShr ℓ v))
-    (hbor : h_bor.read? Ω = some (.borrowRes ℓ ty))
+    (hbor : h_bor.read? Ω = some (.borrowRes ℓ ty_bor))
+    (hcompat : (ty_loan = ty_bor ∧ v_bor = v) ∨
+      ∃ elemTy elemTy' elemTy₀ es,
+        ty_bor = .slice elemTy' ∧ ty_loan = .array elemTy es.length ∧
+        v = .array elemTy₀ es ∧ v_bor = .slice elemTy₀ es ∧
+        elemTy'.eqUpToRegions elemTy = true)
     (hnoLoans : v.hasLoans = false) (hnoRes : v.hasResBorrow = false)
-    (hclear₁ : h_bor.write? Ω (.bot (.ref .erased ty .Mut)) = some Ω₁)
+    (hclear₁ : h_bor.write? Ω (.bot (.ref .erased ty_bor .Mut)) = some Ω₁)
     (hclear₂ : h_loan.write? Ω₁ v = some Ω₂)
     (hfresh : Ω₂.LoanFresh ℓ)
-    (hupd₁ : h_bor.write? Ω (.borrowMut ℓ v) = some Ω₃)
-    (hupd₂ : h_loan.write? Ω₃ (.loanMut ℓ ty) = some Ω') :
+    (hupd₁ : h_bor.write? Ω (.borrowMut ℓ v_bor) = some Ω₃)
+    (hupd₂ : h_loan.write? Ω₃ (.loanMut ℓ ty_loan) = some Ω') :
     CountingWF ext Ω' := by
+  have hv_bor_cnt :
+      (∀ ℓ', (mutLoansInVal v_bor).count ℓ' = (mutLoansInVal v).count ℓ') ∧
+      (∀ ℓ', (mutBorrowsInVal v_bor).count ℓ' = (mutBorrowsInVal v).count ℓ') ∧
+      (∀ ℓ', (shrLoansInVal v_bor).count ℓ' = (shrLoansInVal v).count ℓ') ∧
+      (∀ ℓ', (shrBorrowsInVal v_bor).count ℓ' = (shrBorrowsInVal v).count ℓ') ∧
+      (∀ ℓ', (resBorrowsInVal v_bor).count ℓ' = (resBorrowsInVal v).count ℓ') ∧
+      (∀ σ ρ, v_bor.countSymBRegion σ ρ = v.countSymBRegion σ ρ) := by
+    rcases hcompat with ⟨_, rfl⟩ | ⟨_, _, _, es, _, _, rfl, rfl, _⟩
+    · exact ⟨fun _ => rfl, fun _ => rfl, fun _ => rfl, fun _ => rfl, fun _ => rfl, fun _ _ => rfl⟩
+    · refine ⟨fun _ => by simp [mutLoansInVal], fun _ => by simp [mutBorrowsInVal],
+        fun _ => by simp [shrLoansInVal], fun _ => by simp [shrBorrowsInVal],
+        fun _ => by simp [resBorrowsInVal], fun σ ρ => ?_⟩
+      rw [SymVal.countSymBRegion.eq_def, SymVal.countSymBRegion.eq_def]
+  obtain ⟨hc_ml, hc_mb, hc_sl, hc_sb, hc_rb, hc_csb⟩ := hv_bor_cnt
   have hloan₁ := SymHole.read?_loanShr_write?_borrowRes hloan hbor hnoRes hclear₁ hclear₂
   have hloan₃ := SymHole.read?_loanShr_write?_borrowRes hloan hbor hnoRes hupd₁ hupd₂
   have habs₁ := SymHole.write?_abs_eq hclear₁
@@ -1122,68 +1141,70 @@ theorem CountingWF.activateResBor {ext : ExtSigEnv} {Ω Ω₁ Ω₂ Ω₃ Ω' : 
     intro hm
     have hcB := hc.mutCons.extLoan_unique_borrow hm
     have hb_c1 := cntWrite?_hole_count_bal hbor hclear₁ LocalSlot.mutBorrows mutBorrowsInVal ℓ (fun _ => rfl)
-      (fun C w => by have h1 := count_mutBorrowsInVal_plug C w ℓ; have h2 := count_mutBorrowsInVal_plug C (.borrowRes ℓ ty) ℓ; omega)
+      (fun C w => by have h1 := count_mutBorrowsInVal_plug C w ℓ; have h2 := count_mutBorrowsInVal_plug C (.borrowRes ℓ ty_bor) ℓ; omega)
     have hb_c2 := cntWrite?_hole_count_bal hloan₁ hclear₂ LocalSlot.mutBorrows mutBorrowsInVal ℓ (fun _ => rfl)
       (fun C w => by have h1 := count_mutBorrowsInVal_plug C w ℓ; have h2 := count_mutBorrowsInVal_plug C (.loanShr ℓ v) ℓ; omega)
     have hcΩ := SymState.count_allMutBorrows_eq Ω ℓ
     have hcΩ₁ := SymState.count_allMutBorrows_eq Ω₁ ℓ
     have hcΩ₂ := SymState.count_allMutBorrows_eq Ω₂ ℓ
     rw [habs₁] at hcΩ₁; rw [habs₂, habs₁] at hcΩ₂
-    have h1 : (mutBorrowsInVal (.borrowRes ℓ ty)).count ℓ = 0 := by rw [cntMutBorrowsInVal_borrowRes]; simp
-    have h2 : (mutBorrowsInVal (.bot (.ref .erased ty .Mut))).count ℓ = 0 := by simp [mutBorrowsInVal, collectInVal]
+    have h1 : (mutBorrowsInVal (.borrowRes ℓ ty_bor)).count ℓ = 0 := by rw [cntMutBorrowsInVal_borrowRes]; simp
+    have h2 : (mutBorrowsInVal (.bot (.ref .erased ty_bor .Mut))).count ℓ = 0 := by simp [mutBorrowsInVal, collectInVal]
     have h3 : (mutBorrowsInVal (.loanShr ℓ v)).count ℓ = (mutBorrowsInVal v).count ℓ := by simp [mutBorrowsInVal, collectInVal_loanShr]
     rw [h1, h2] at hb_c1; rw [h3] at hb_c2
     omega
   have hML : ∀ ℓ', Ω'.allMutLoans.count ℓ' = Ω.allMutLoans.count ℓ' + (if ℓ' = ℓ then 1 else 0) := fun ℓ' => by
     have hb1 := cntWrite?_hole_count_bal hbor hupd₁ LocalSlot.mutLoans mutLoansInVal ℓ' (fun _ => rfl)
-      (fun C w => by have h1 := count_mutLoansInVal_plug C w ℓ'; have h2 := count_mutLoansInVal_plug C (.borrowRes ℓ ty) ℓ'; omega)
+      (fun C w => by have h1 := count_mutLoansInVal_plug C w ℓ'; have h2 := count_mutLoansInVal_plug C (.borrowRes ℓ ty_bor) ℓ'; omega)
     have hb2 := cntWrite?_hole_count_bal hloan₃ hupd₂ LocalSlot.mutLoans mutLoansInVal ℓ' (fun _ => rfl)
       (fun C w => by have h1 := count_mutLoansInVal_plug C w ℓ'; have h2 := count_mutLoansInVal_plug C (.loanShr ℓ v) ℓ'; omega)
     have hcΩ := count_allMutLoans_eq Ω ℓ'
     have hcΩ₃ := count_allMutLoans_eq Ω₃ ℓ'
     have hcΩ' := count_allMutLoans_eq Ω' ℓ'
     rw [habs₃] at hcΩ₃; rw [habs', habs₃] at hcΩ'
-    have h1 : (mutLoansInVal (.borrowRes ℓ ty)).count ℓ' = 0 := by rw [cntMutLoansInVal_borrowRes]; simp
-    have h2 : (mutLoansInVal (.borrowMut ℓ v)).count ℓ' = 0 := by simp [mutLoansInVal, collectInVal_borrowMut, hl_v.1]
+    have h1 : (mutLoansInVal (.borrowRes ℓ ty_bor)).count ℓ' = 0 := by rw [cntMutLoansInVal_borrowRes]; simp
+    have h2 : (mutLoansInVal (.borrowMut ℓ v_bor)).count ℓ' = 0 := by
+      simp [mutLoansInVal, collectInVal_borrowMut, hc_ml ℓ', hl_v.1]
     have h3 : (mutLoansInVal (.loanShr ℓ v)).count ℓ' = 0 := by simp [mutLoansInVal, collectInVal_loanShr, hl_v.1]
-    have h4 : (mutLoansInVal (.loanMut ℓ ty)).count ℓ' = if ℓ' = ℓ then 1 else 0 := by
+    have h4 : (mutLoansInVal (.loanMut ℓ ty_loan)).count ℓ' = if ℓ' = ℓ then 1 else 0 := by
       rw [cntMutLoansInVal_loanMut, List.count_cons, List.count_nil]
       by_cases he : ℓ' = ℓ <;> simp [he, Ne.symm]
     rw [h1, h2] at hb1; rw [h3, h4] at hb2
     omega
   have hMB : ∀ ℓ', Ω'.allMutBorrows.count ℓ' = Ω.allMutBorrows.count ℓ' + (if ℓ' = ℓ then 1 else 0) := fun ℓ' => by
     have hb1 := cntWrite?_hole_count_bal hbor hupd₁ LocalSlot.mutBorrows mutBorrowsInVal ℓ' (fun _ => rfl)
-      (fun C w => by have h1 := count_mutBorrowsInVal_plug C w ℓ'; have h2 := count_mutBorrowsInVal_plug C (.borrowRes ℓ ty) ℓ'; omega)
+      (fun C w => by have h1 := count_mutBorrowsInVal_plug C w ℓ'; have h2 := count_mutBorrowsInVal_plug C (.borrowRes ℓ ty_bor) ℓ'; omega)
     have hb2 := cntWrite?_hole_count_bal hloan₃ hupd₂ LocalSlot.mutBorrows mutBorrowsInVal ℓ' (fun _ => rfl)
       (fun C w => by have h1 := count_mutBorrowsInVal_plug C w ℓ'; have h2 := count_mutBorrowsInVal_plug C (.loanShr ℓ v) ℓ'; omega)
     have hcΩ := SymState.count_allMutBorrows_eq Ω ℓ'
     have hcΩ₃ := SymState.count_allMutBorrows_eq Ω₃ ℓ'
     have hcΩ' := SymState.count_allMutBorrows_eq Ω' ℓ'
     rw [habs₃] at hcΩ₃; rw [habs', habs₃] at hcΩ'
-    have h1 : (mutBorrowsInVal (.borrowRes ℓ ty)).count ℓ' = 0 := by rw [cntMutBorrowsInVal_borrowRes]; simp
-    have h2 : (mutBorrowsInVal (.borrowMut ℓ v)).count ℓ' = (if ℓ' = ℓ then 1 else 0) + (mutBorrowsInVal v).count ℓ' := by
-      rw [cntMutBorrowsInVal_borrowMut, List.count_cons]
+    have h1 : (mutBorrowsInVal (.borrowRes ℓ ty_bor)).count ℓ' = 0 := by rw [cntMutBorrowsInVal_borrowRes]; simp
+    have h2 : (mutBorrowsInVal (.borrowMut ℓ v_bor)).count ℓ' = (if ℓ' = ℓ then 1 else 0) + (mutBorrowsInVal v).count ℓ' := by
+      rw [cntMutBorrowsInVal_borrowMut, List.count_cons, hc_mb ℓ']
       by_cases he : ℓ' = ℓ <;> simp [he, Ne.symm]; omega
     have h3 : (mutBorrowsInVal (.loanShr ℓ v)).count ℓ' = (mutBorrowsInVal v).count ℓ' := by
       simp [mutBorrowsInVal, collectInVal_loanShr]
-    have h4 : (mutBorrowsInVal (.loanMut ℓ ty)).count ℓ' = 0 := by rw [cntMutBorrowsInVal_loanMut]; simp
+    have h4 : (mutBorrowsInVal (.loanMut ℓ ty_loan)).count ℓ' = 0 := by rw [cntMutBorrowsInVal_loanMut]; simp
     rw [h1, h2] at hb1; rw [h3, h4] at hb2
     omega
   have hSL : ∀ ℓ', Ω'.allShrLoans.count ℓ' + (if ℓ' = ℓ then 1 else 0) = Ω.allShrLoans.count ℓ' := fun ℓ' => by
     have hb1 := cntWrite?_hole_count_bal hbor hupd₁ LocalSlot.shrLoans shrLoansInVal ℓ' (fun _ => rfl)
-      (fun C w => by have h1 := count_shrLoansInVal_plug C w ℓ'; have h2 := count_shrLoansInVal_plug C (.borrowRes ℓ ty) ℓ'; omega)
+      (fun C w => by have h1 := count_shrLoansInVal_plug C w ℓ'; have h2 := count_shrLoansInVal_plug C (.borrowRes ℓ ty_bor) ℓ'; omega)
     have hb2 := cntWrite?_hole_count_bal hloan₃ hupd₂ LocalSlot.shrLoans shrLoansInVal ℓ' (fun _ => rfl)
       (fun C w => by have h1 := count_shrLoansInVal_plug C w ℓ'; have h2 := count_shrLoansInVal_plug C (.loanShr ℓ v) ℓ'; omega)
     have hcΩ := count_allShrLoans_eq Ω ℓ'
     have hcΩ₃ := count_allShrLoans_eq Ω₃ ℓ'
     have hcΩ' := count_allShrLoans_eq Ω' ℓ'
     rw [habs₃, hstat₃] at hcΩ₃; rw [habs', habs₃, hstat', hstat₃] at hcΩ'
-    have h1 : (shrLoansInVal (.borrowRes ℓ ty)).count ℓ' = 0 := by rw [cntShrLoansInVal_borrowRes]; simp
-    have h2 : (shrLoansInVal (.borrowMut ℓ v)).count ℓ' = 0 := by simp [shrLoansInVal, collectInVal_borrowMut, hl_v.2]
+    have h1 : (shrLoansInVal (.borrowRes ℓ ty_bor)).count ℓ' = 0 := by rw [cntShrLoansInVal_borrowRes]; simp
+    have h2 : (shrLoansInVal (.borrowMut ℓ v_bor)).count ℓ' = 0 := by
+      simp [shrLoansInVal, collectInVal_borrowMut, hc_sl ℓ', hl_v.2]
     have h3 : (shrLoansInVal (.loanShr ℓ v)).count ℓ' = if ℓ' = ℓ then 1 else 0 := by
       rw [cntShrLoansInVal_loanShr, List.count_cons, hl_v.2]
       by_cases he : ℓ' = ℓ <;> simp [he, Ne.symm]
-    have h4 : (shrLoansInVal (.loanMut ℓ ty)).count ℓ' = 0 := by rw [cntShrLoansInVal_loanMut]; simp
+    have h4 : (shrLoansInVal (.loanMut ℓ ty_loan)).count ℓ' = 0 := by rw [cntShrLoansInVal_loanMut]; simp
     rw [h1, h2] at hb1; rw [h3, h4] at hb2
     omega
   have hSRB_bal : ∀ ℓ',
@@ -1196,7 +1217,7 @@ theorem CountingWF.activateResBor {ext : ExtSigEnv} {Ω Ω₁ Ω₂ Ω₃ Ω' : 
       (fun s => s.shrBorrows ++ s.resBorrows) (fun w => shrBorrowsInVal w ++ resBorrowsInVal w) ℓ' (fun _ => rfl)
       (fun C w => by
         have h1 := count_shrBorrowsInVal_plug C w ℓ'; have h2 := count_resBorrowsInVal_plug C w ℓ'
-        have h3 := count_shrBorrowsInVal_plug C (.borrowRes ℓ ty) ℓ'; have h4 := count_resBorrowsInVal_plug C (.borrowRes ℓ ty) ℓ'
+        have h3 := count_shrBorrowsInVal_plug C (.borrowRes ℓ ty_bor) ℓ'; have h4 := count_resBorrowsInVal_plug C (.borrowRes ℓ ty_bor) ℓ'
         simp only [List.count_append] at *; omega)
     have hb2 := cntWrite?_hole_count_bal hloan₃ hupd₂
       (fun s => s.shrBorrows ++ s.resBorrows) (fun w => shrBorrowsInVal w ++ resBorrowsInVal w) ℓ' (fun _ => rfl)
@@ -1204,16 +1225,16 @@ theorem CountingWF.activateResBor {ext : ExtSigEnv} {Ω Ω₁ Ω₂ Ω₃ Ω' : 
         have h1 := count_shrBorrowsInVal_plug C w ℓ'; have h2 := count_resBorrowsInVal_plug C w ℓ'
         have h3 := count_shrBorrowsInVal_plug C (.loanShr ℓ v) ℓ'; have h4 := count_resBorrowsInVal_plug C (.loanShr ℓ v) ℓ'
         simp only [List.count_append] at *; omega)
-    have h1 : (shrBorrowsInVal (.borrowRes ℓ ty) ++ resBorrowsInVal (.borrowRes ℓ ty)).count ℓ' = if ℓ' = ℓ then 1 else 0 := by
+    have h1 : (shrBorrowsInVal (.borrowRes ℓ ty_bor) ++ resBorrowsInVal (.borrowRes ℓ ty_bor)).count ℓ' = if ℓ' = ℓ then 1 else 0 := by
       rw [cntShrBorrowsInVal_borrowRes, cntResBorrowsInVal_borrowRes]
       by_cases he : ℓ' = ℓ <;> simp [he, Ne.symm]
-    have h2 : (shrBorrowsInVal (.borrowMut ℓ v) ++ resBorrowsInVal (.borrowMut ℓ v)).count ℓ' =
+    have h2 : (shrBorrowsInVal (.borrowMut ℓ v_bor) ++ resBorrowsInVal (.borrowMut ℓ v_bor)).count ℓ' =
         (shrBorrowsInVal v ++ resBorrowsInVal v).count ℓ' := by
-      simp [shrBorrowsInVal, resBorrowsInVal, collectInVal_borrowMut]
+      simp [shrBorrowsInVal, resBorrowsInVal, collectInVal_borrowMut, hc_sb ℓ', hc_rb ℓ']
     have h3 : (shrBorrowsInVal (.loanShr ℓ v) ++ resBorrowsInVal (.loanShr ℓ v)).count ℓ' =
         (shrBorrowsInVal v ++ resBorrowsInVal v).count ℓ' := by
       simp [shrBorrowsInVal, resBorrowsInVal, collectInVal_loanShr]
-    have h4 : (shrBorrowsInVal (.loanMut ℓ ty) ++ resBorrowsInVal (.loanMut ℓ ty)).count ℓ' = 0 := by
+    have h4 : (shrBorrowsInVal (.loanMut ℓ ty_loan) ++ resBorrowsInVal (.loanMut ℓ ty_loan)).count ℓ' = 0 := by
       rw [cntShrBorrowsInVal_loanMut, cntResBorrowsInVal_loanMut]; rfl
     rw [h1, h2] at hb1; rw [h3, h4] at hb2
     omega
@@ -1224,15 +1245,15 @@ theorem CountingWF.activateResBor {ext : ExtSigEnv} {Ω Ω₁ Ω₂ Ω₃ Ω' : 
     rw [habs', habs₃] at hcΩ'; omega
   have hΩ_ML0 : Ω.allMutLoans.count ℓ = 0 := by
     have hb1 := cntWrite?_hole_count_bal hbor hclear₁ LocalSlot.mutLoans mutLoansInVal ℓ (fun _ => rfl)
-      (fun C w => by have h1 := count_mutLoansInVal_plug C w ℓ; have h2 := count_mutLoansInVal_plug C (.borrowRes ℓ ty) ℓ; omega)
+      (fun C w => by have h1 := count_mutLoansInVal_plug C w ℓ; have h2 := count_mutLoansInVal_plug C (.borrowRes ℓ ty_bor) ℓ; omega)
     have hb2 := cntWrite?_hole_count_bal hloan₁ hclear₂ LocalSlot.mutLoans mutLoansInVal ℓ (fun _ => rfl)
       (fun C w => by have h1 := count_mutLoansInVal_plug C w ℓ; have h2 := count_mutLoansInVal_plug C (.loanShr ℓ v) ℓ; omega)
     have hcΩ := count_allMutLoans_eq Ω ℓ
     have hcΩ₁ := count_allMutLoans_eq Ω₁ ℓ
     have hcΩ₂ := count_allMutLoans_eq Ω₂ ℓ
     rw [habs₁] at hcΩ₁; rw [habs₂, habs₁] at hcΩ₂
-    have h1 : (mutLoansInVal (.borrowRes ℓ ty)).count ℓ = 0 := by rw [cntMutLoansInVal_borrowRes]; rfl
-    have h2 : (mutLoansInVal (.bot (.ref .erased ty .Mut))).count ℓ = 0 := by simp [mutLoansInVal, collectInVal]
+    have h1 : (mutLoansInVal (.borrowRes ℓ ty_bor)).count ℓ = 0 := by rw [cntMutLoansInVal_borrowRes]; rfl
+    have h2 : (mutLoansInVal (.bot (.ref .erased ty_bor .Mut))).count ℓ = 0 := by simp [mutLoansInVal, collectInVal]
     have h3 : (mutLoansInVal (.loanShr ℓ v)).count ℓ = 0 := by simp [mutLoansInVal, collectInVal_loanShr, hl_v.1]
     have h4 : (mutLoansInVal v).count ℓ = 0 := by simp [hl_v.1]
     rw [h1, h2] at hb1; rw [h3, h4] at hb2
@@ -1242,7 +1263,7 @@ theorem CountingWF.activateResBor {ext : ExtSigEnv} {Ω Ω₁ Ω₂ Ω₃ Ω' : 
       (fun s => s.shrBorrows ++ s.resBorrows) (fun w => shrBorrowsInVal w ++ resBorrowsInVal w) ℓ (fun _ => rfl)
       (fun C w => by
         have h1 := count_shrBorrowsInVal_plug C w ℓ; have h2 := count_resBorrowsInVal_plug C w ℓ
-        have h3 := count_shrBorrowsInVal_plug C (.borrowRes ℓ ty) ℓ; have h4 := count_resBorrowsInVal_plug C (.borrowRes ℓ ty) ℓ
+        have h3 := count_shrBorrowsInVal_plug C (.borrowRes ℓ ty_bor) ℓ; have h4 := count_resBorrowsInVal_plug C (.borrowRes ℓ ty_bor) ℓ
         simp only [List.count_append] at *; omega)
     have hb_c2 := cntWrite?_hole_count_bal hloan₁ hclear₂
       (fun s => s.shrBorrows ++ s.resBorrows) (fun w => shrBorrowsInVal w ++ resBorrowsInVal w) ℓ (fun _ => rfl)
@@ -1254,9 +1275,9 @@ theorem CountingWF.activateResBor {ext : ExtSigEnv} {Ω Ω₁ Ω₂ Ω₃ Ω' : 
     have hcΩ₁ := count_allShrResBorrows_eq Ω₁ ℓ
     have hcΩ₂ := count_allShrResBorrows_eq Ω₂ ℓ
     rw [habs₁] at hcΩ₁; rw [habs₂, habs₁] at hcΩ₂
-    have h1 : (shrBorrowsInVal (.borrowRes ℓ ty) ++ resBorrowsInVal (.borrowRes ℓ ty)).count ℓ = 1 := by
+    have h1 : (shrBorrowsInVal (.borrowRes ℓ ty_bor) ++ resBorrowsInVal (.borrowRes ℓ ty_bor)).count ℓ = 1 := by
       rw [cntShrBorrowsInVal_borrowRes, cntResBorrowsInVal_borrowRes]; simp
-    have h2 : (shrBorrowsInVal (.bot (.ref .erased ty .Mut)) ++ resBorrowsInVal (.bot (.ref .erased ty .Mut))).count ℓ = 0 := by
+    have h2 : (shrBorrowsInVal (.bot (.ref .erased ty_bor .Mut)) ++ resBorrowsInVal (.bot (.ref .erased ty_bor .Mut))).count ℓ = 0 := by
       simp [shrBorrowsInVal, resBorrowsInVal, collectInVal]
     have h3 : (shrBorrowsInVal (.loanShr ℓ v) ++ resBorrowsInVal (.loanShr ℓ v)).count ℓ =
         (shrBorrowsInVal v ++ resBorrowsInVal v).count ℓ := by
@@ -1336,7 +1357,7 @@ theorem CountingWF.activateResBor {ext : ExtSigEnv} {Ω Ω₁ Ω₂ Ω₃ Ω' : 
             have hb1 := cntWrite?_hole_sum_bal hbor hupd₁ (LocalSlot.countSymBRegion σ ρ) (SymVal.countSymBRegion σ ρ)
               (fun _ => rfl) (fun C w => by
                 have h1 := SymVal.countSymBRegion_plug σ ρ C w
-                have h2 := SymVal.countSymBRegion_plug σ ρ C (.borrowRes ℓ ty); omega)
+                have h2 := SymVal.countSymBRegion_plug σ ρ C (.borrowRes ℓ ty_bor); omega)
             have hb2 := cntWrite?_hole_sum_bal hloan₃ hupd₂ (LocalSlot.countSymBRegion σ ρ) (SymVal.countSymBRegion σ ρ)
               (fun _ => rfl) (fun C w => by
                 have h1 := SymVal.countSymBRegion_plug σ ρ C w
@@ -1345,10 +1366,10 @@ theorem CountingWF.activateResBor {ext : ExtSigEnv} {Ω Ω₁ Ω₂ Ω₃ Ω' : 
               simp [projLoanRegionCount, habs', habs₃]
             have hpb : projBorrowRegionCount Ω' σ ρ = projBorrowRegionCount Ω σ ρ := by
               dsimp only [projBorrowRegionCount]; rw [habs', habs₃]
-              have hbr0 : (SymVal.borrowRes ℓ ty).countSymBRegion σ ρ = 0 := by simp [SymVal.countSymBRegion]
-              have hlm0 : (SymVal.loanMut ℓ ty).countSymBRegion σ ρ = 0 := by simp [SymVal.countSymBRegion]
-              have hbm_v : (SymVal.borrowMut ℓ v).countSymBRegion σ ρ = v.countSymBRegion σ ρ := by
-                rw [SymVal.countSymBRegion.eq_def]
+              have hbr0 : (SymVal.borrowRes ℓ ty_bor).countSymBRegion σ ρ = 0 := by simp [SymVal.countSymBRegion]
+              have hlm0 : (SymVal.loanMut ℓ ty_loan).countSymBRegion σ ρ = 0 := by simp [SymVal.countSymBRegion]
+              have hbm_v : (SymVal.borrowMut ℓ v_bor).countSymBRegion σ ρ = v.countSymBRegion σ ρ := by
+                rw [SymVal.countSymBRegion.eq_def]; dsimp only; exact hc_csb σ ρ
               have hls_v : (SymVal.loanShr ℓ v).countSymBRegion σ ρ = v.countSymBRegion σ ρ := by
                 rw [SymVal.countSymBRegion.eq_def]
               rw [hbr0, hbm_v] at hb1; rw [hls_v, hlm0] at hb2; omega

@@ -1502,18 +1502,23 @@ theorem reorgWF_ctx_no_overlap_same_root {C₁ C₂ : SymValCtx} {v₁ v₂ w : 
     | _ => simp [SymValCtx.plug] at heq
 
 theorem PartialStateWF.activateResBor {krate : Crate} {Ω Ω₁ Ω₂ Ω₃ Ω' : SymState}
-    {h_loan h_bor : SymHole} {ℓ : LLBC.Loan} {ty : SymTy} {v : SymVal}
+    {h_loan h_bor : SymHole} {ℓ : LLBC.Loan} {ty_bor ty_loan : SymTy} {v v_bor : SymVal}
     (hwf : PartialStateWF krate Ω)
     (hloan : h_loan.read? Ω = some (.loanShr ℓ v))
-    (hbor : h_bor.read? Ω = some (.borrowRes ℓ ty))
+    (hbor : h_bor.read? Ω = some (.borrowRes ℓ ty_bor))
+    (hcompat : (ty_loan = ty_bor ∧ v_bor = v) ∨
+      ∃ elemTy elemTy' elemTy₀ es,
+        ty_bor = .slice elemTy' ∧ ty_loan = .array elemTy es.length ∧
+        v = .array elemTy₀ es ∧ v_bor = .slice elemTy₀ es ∧
+        elemTy'.eqUpToRegions elemTy = true)
     (hnotInShrLoan : h_loan.insideLoanShr = false)
     (hnotInBor : h_bor.insideBorrowMut = false ∧ h_bor.insideLoanShr = false)
     (hvalid : v.canEndMutBor = true)
-    (hclear₁ : h_bor.write? Ω (.bot (.ref .erased ty .Mut)) = some Ω₁)
+    (hclear₁ : h_bor.write? Ω (.bot (.ref .erased ty_bor .Mut)) = some Ω₁)
     (hclear₂ : h_loan.write? Ω₁ v = some Ω₂)
     (hfresh : Ω₂.LoanFresh ℓ)
-    (hupd₁ : h_bor.write? Ω (.borrowMut ℓ v) = some Ω₃)
-    (hupd₂ : h_loan.write? Ω₃ (.loanMut ℓ ty) = some Ω') :
+    (hupd₁ : h_bor.write? Ω (.borrowMut ℓ v_bor) = some Ω₃)
+    (hupd₂ : h_loan.write? Ω₃ (.loanMut ℓ ty_loan) = some Ω') :
     PartialStateWF krate Ω' := by
   have hnoLoans : v.hasLoans = false := SymVal.canEndMutBor_imp_hasLoans_false v hvalid
   have hnoRes : v.hasResBorrow = false := SymVal.canEndMutBor_imp_hasResBorrow_false v hvalid
@@ -1522,6 +1527,21 @@ theorem PartialStateWF.activateResBor {krate : Crate} {Ω Ω₁ Ω₂ Ω₃ Ω' 
   have hwf₁ := reorgWF_write?_bot_PartialStateWF hwf hbor hclear₁
   have hloan₁ := SymHole.read?_loanShr_write?_borrowRes hloan hbor hnoRes hclear₁ hclear₂
   have hvWF : ValWF krate false v := (ValWF.loanShr_iff ℓ v).mp (PartialStateWF_read?_hole hwf hloan) |>.2
+  have hv_bor_rel : ValWF krate false v_bor ∧ symsInVal v_bor = symsInVal v ∧
+      mutLoansInVal v_bor = mutLoansInVal v ∧ shrLoansInVal v_bor = shrLoansInVal v ∧
+      mutBorrowsInVal v_bor = mutBorrowsInVal v ∧
+      (∀ ℓ', v_bor.containsLoanMut ℓ' = v.containsLoanMut ℓ') ∧
+      (∀ ℓ', v_bor.containsLoanShr ℓ' = v.containsLoanShr ℓ') ∧
+      (∀ ℓ', v_bor.containsBorrowMut ℓ' = v.containsBorrowMut ℓ') ∧
+      (∀ ℓ', v_bor.containsBorrowRes ℓ' = v.containsBorrowRes ℓ') := by
+    rcases hcompat with ⟨_, rfl⟩ | ⟨_, _, _, es, _, _, rfl, rfl, _⟩
+    · exact ⟨hvWF, rfl, rfl, rfl, rfl, fun _ => rfl, fun _ => rfl, fun _ => rfl, fun _ => rfl⟩
+    · exact ⟨by simpa [ValWF.array_iff, ValWF.slice_iff] using hvWF,
+        by simp [symsInVal], by simp [mutLoansInVal],
+        by simp [shrLoansInVal], by simp [mutBorrowsInVal],
+        fun _ => by simp [SymVal.containsLoanMut], fun _ => by simp [SymVal.containsLoanShr],
+        fun _ => by simp [SymVal.containsBorrowMut], fun _ => by simp [SymVal.containsBorrowRes]⟩
+  obtain ⟨hvBorWF, hsyms_eq, hml_eq, hsl_eq, hmb_eq, hcLM_eq, hcLS_eq, hcBM_eq, hcBR_eq⟩ := hv_bor_rel
   have hwf₂ : PartialStateWF krate Ω₂ := by
     refine PartialStateWF_write?_hole hwf₁ hloan₁ hclear₂ hvWF
       (Or.inl (SymValCtx.endsInLoanShr_eq_false_of_not_insideLoanShr hnotInShrLoan))
@@ -1535,9 +1555,9 @@ theorem PartialStateWF.activateResBor {krate : Crate} {Ω Ω₁ Ω₂ Ω₃ Ω' 
         · exfalso; rw [← mem_mutLoansInVal_iff, hl_v.1] at hm; cases hm
         · exact Or.inr (Or.inl (by simpa [SymVal.containsBorrowMut] using hb)))
       (fun ℓ' hc => by exfalso; rw [← mem_resBorrowsInVal_iff, hr_v] at hc; cases hc)
-  have hnot1in2 : ∀ C : SymValCtx, C ≠ .hole → C.extract? (.borrowRes ℓ ty) = some (.loanShr ℓ v) → False := by
+  have hnot1in2 : ∀ C : SymValCtx, C ≠ .hole → C.extract? (.borrowRes ℓ ty_bor) = some (.loanShr ℓ v) → False := by
     intro C hne hex; cases C with | hole => exact hne rfl | _ => simp [SymValCtx.extract?] at hex
-  have hnot2in1 : ∀ C : SymValCtx, C ≠ .hole → C.extract? (.loanShr ℓ v) = some (.borrowRes ℓ ty) → False := by
+  have hnot2in1 : ∀ C : SymValCtx, C ≠ .hole → C.extract? (.loanShr ℓ v) = some (.borrowRes ℓ ty_bor) → False := by
     intro C _ hex; rw [SymValCtx.extract?_eq_some_iff] at hex
     have hm : ℓ ∈ resBorrowsInVal (.loanShr ℓ v) := by
       rw [hex, mem_resBorrowsInVal_plug]; exact Or.inr (by simp [resBorrowsInVal, collectInVal])
@@ -1554,7 +1574,7 @@ theorem PartialStateWF.activateResBor {krate : Crate} {Ω Ω₁ Ω₂ Ω₃ Ω' 
           obtain ⟨_, hsome⟩ := SymHole.read?_isSome_of_write? hupd₂
           simp only [SymHole.read?, hΩ₃, SymState.getLocal?_setLocal_self] at hsome
           dsimp only [SymHole.ctx] at hsome
-          exact reorgWF_ctx_no_overlap_same_root (w := .borrowMut ℓ v) (h1.symm.trans h2) hnot1in2 hnot2in1
+          exact reorgWF_ctx_no_overlap_same_root (w := .borrowMut ℓ v_bor) (h1.symm.trans h2) hnot1in2 hnot2in1
             (by intro h; cases h) (by intro h; cases h) (Option.isSome_iff_exists.mpr ⟨_, hsome⟩)
         · cases hB
       · cases hL
@@ -1569,7 +1589,7 @@ theorem PartialStateWF.activateResBor {krate : Crate} {Ω Ω₁ Ω₂ Ω₃ Ω' 
           obtain ⟨_, hsome⟩ := SymHole.read?_isSome_of_write? hupd₂
           simp only [SymHole.read?, hΩ₃, SymState.getAnon?_setAnon_self] at hsome
           dsimp only [SymHole.ctx] at hsome
-          exact reorgWF_ctx_no_overlap_same_root (w := .borrowMut ℓ v) (h1.symm.trans h2) hnot1in2 hnot2in1
+          exact reorgWF_ctx_no_overlap_same_root (w := .borrowMut ℓ v_bor) (h1.symm.trans h2) hnot1in2 hnot2in1
             (by intro h; cases h) (by intro h; cases h) (Option.isSome_iff_exists.mpr ⟨_, hsome⟩)
   have hread_other : ∀ (S₀ S₁ : SymState) (w₁ w_b : SymVal),
       h_loan.write? S₀ w₁ = some S₁ → h_bor.read? S₀ = some w_b → h_bor.read? S₁ = some w_b := by
@@ -1579,13 +1599,13 @@ theorem PartialStateWF.activateResBor {krate : Crate} {Ω Ω₁ Ω₂ Ω₃ Ω' 
     · exact SymHole.read?_write?_anon_of_local (hl ▸ hw)
     · exact SymHole.read?_write?_local_of_anon (hl ▸ hw)
     · exact SymHole.read?_write?_ne_anon (hdiffRoot.2 _ _ _ _ hl hb) (hl ▸ hw)
-  have hbor₂ : h_bor.read? Ω₂ = some (.bot (.ref .erased ty .Mut)) :=
+  have hbor₂ : h_bor.read? Ω₂ = some (.bot (.ref .erased ty_bor .Mut)) :=
     hread_other Ω₁ Ω₂ v _ hclear₂ (SymHole.read?_write?_same hclear₁)
   have hloan₂ : h_loan.read? Ω₂ = some v := SymHole.read?_write?_same hclear₂
-  obtain ⟨Ω₂', hloan_w⟩ := SymHole.write?_isSome_of_read? hloan₂ (.loanMut ℓ ty)
-  have hbor₂' : h_bor.read? Ω₂' = some (.bot (.ref .erased ty .Mut)) :=
-    hread_other Ω₂ Ω₂' (.loanMut ℓ ty) _ hloan_w hbor₂
-  obtain ⟨Ω'', hbor_w⟩ := SymHole.write?_isSome_of_read? hbor₂' (.borrowMut ℓ v)
+  obtain ⟨Ω₂', hloan_w⟩ := SymHole.write?_isSome_of_read? hloan₂ (.loanMut ℓ ty_loan)
+  have hbor₂' : h_bor.read? Ω₂' = some (.bot (.ref .erased ty_bor .Mut)) :=
+    hread_other Ω₂ Ω₂' (.loanMut ℓ ty_loan) _ hloan_w hbor₂
+  obtain ⟨Ω'', hbor_w⟩ := SymHole.write?_isSome_of_read? hbor₂' (.borrowMut ℓ v_bor)
   have hEqΩ' : Ω'' = Ω' := by
     have hcomm : ∀ {h₁ h₂ : SymHole} {w₁ w₂ : SymVal} {S₀ S₁ S₂ S₃ S₄ : SymState},
         (∀ x₁ x₂ C₁ C₂, h₁ = .localHole x₁ C₁ → h₂ = .localHole x₂ C₂ → x₁ ≠ x₂) →
@@ -1648,16 +1668,16 @@ theorem PartialStateWF.activateResBor {krate : Crate} {Ω Ω₁ Ω₂ Ω₃ Ω' 
           · subst hk2; rw [SymState.getAnon?_setAnon_self, SymState.getAnon?_setAnon_ne _ _ hne, SymState.getAnon?_setAnon_self]
           · rw [SymState.getAnon?_setAnon_ne _ _ hk2, SymState.getAnon?_setAnon_ne _ _ hk1,
                 SymState.getAnon?_setAnon_ne _ _ hk1, SymState.getAnon?_setAnon_ne _ _ hk2]
-    have hclear_eq : h_loan.write? Ω₁ (.loanMut ℓ ty) = some Ω₂' := by
+    have hclear_eq : h_loan.write? Ω₁ (.loanMut ℓ ty_loan) = some Ω₂' := by
       rw [← SymHole.write?_write?_same hclear₂]; exact hloan_w
-    have hbor_l_w : h_bor.write? Ω₁ (.borrowMut ℓ v) = some Ω₃ := by
+    have hbor_l_w : h_bor.write? Ω₁ (.borrowMut ℓ v_bor) = some Ω₃ := by
       rw [SymHole.write?_write?_same hclear₁]; exact hupd₁
     exact (hcomm (fun x₁ x₂ C₁ C₂ hb hl => (hdiffRoot.1 x₂ x₁ C₂ C₁ hl hb).symm)
       (fun u₁ u₂ C₁ C₂ hb hl => (hdiffRoot.2 u₂ u₁ C₂ C₁ hl hb).symm)
       hbor_l_w hupd₂ hclear_eq hbor_w).symm
   subst hEqΩ'
   have hwf₂' : PartialStateWF krate Ω₂' := by
-    refine PartialStateWF_write?_hole hwf₂ hloan₂ hloan_w (ValWF.loanMut ℓ ty) (Or.inr rfl)
+    refine PartialStateWF_write?_hole hwf₂ hloan₂ hloan_w (ValWF.loanMut ℓ ty_loan) (Or.inr rfl)
       (fun _ => Or.inl (by simp [symsInVal, collectInVal]))
       (fun ℓ' => by
         by_cases h1 : ℓ' = ℓ
@@ -1684,7 +1704,7 @@ theorem PartialStateWF.activateResBor {krate : Crate} {Ω Ω₁ Ω₂ Ω₃ Ω' 
     have hm' := List.count_pos_iff.mpr ((mem_allMutBorrows_iff_containsBorrowMut Ω₂' ℓ).mpr hm)
     have hz0 : Ω₂.allMutBorrows.count ℓ = 0 :=
       List.count_eq_zero.mpr (mt (mem_allMutBorrows_iff_containsBorrowMut Ω₂ ℓ).mp hfresh.not_containsBorrowMut)
-    have hbotM : mutBorrowsInVal (.loanMut ℓ ty) = [] := by rw [mutBorrowsInVal, collectInVal.eq_def]
+    have hbotM : mutBorrowsInVal (.loanMut ℓ ty_loan) = [] := by rw [mutBorrowsInVal, collectInVal.eq_def]
     dsimp only [mutBorrowsInVal] at h1 h0 hbal hbotM
     rw [hbotM, List.count_nil] at hbal
     rw [SymHole.write?_abs_eq hloan_w] at h1; omega
@@ -1695,41 +1715,43 @@ theorem PartialStateWF.activateResBor {krate : Crate} {Ω Ω₁ Ω₂ Ω₃ Ω' 
     have hm' := List.count_pos_iff.mpr ((mem_allShrLoans_iff_containsLoanShr Ω₂' ℓ).mpr hm)
     have hz0 : Ω₂.allShrLoans.count ℓ = 0 :=
       List.count_eq_zero.mpr (mt (mem_allShrLoans_iff_containsLoanShr Ω₂ ℓ).mp hfresh.not_containsLoanShr)
-    have hbotS : shrLoansInVal (.loanMut ℓ ty) = [] := by rw [shrLoansInVal, collectInVal.eq_def]
+    have hbotS : shrLoansInVal (.loanMut ℓ ty_loan) = [] := by rw [shrLoansInVal, collectInVal.eq_def]
     dsimp only [shrLoansInVal] at h1 h0 hbal hbotS
     rw [hbotS, List.count_nil] at hbal
     rw [SymHole.write?_abs_eq hloan_w, SymHole.write?_staticLoans_eq hloan_w] at h1; omega
-  exact PartialStateWF_write?_hole hwf₂' hbor₂' hbor_w ((ValWF.borrowMut_iff ℓ v).mpr hvWF)
+  exact PartialStateWF_write?_hole hwf₂' hbor₂' hbor_w ((ValWF.borrowMut_iff ℓ v_bor).mpr hvBorWF)
     (Or.inl (SymValCtx.endsInLoanShr_eq_false_of_not_insideLoanShr hnotInBor.2))
     (fun σ => by
+      simp only [symsInVal, collectInVal_borrowMut, hsyms_eq]
       by_cases hm : σ ∈ symsInVal v
-      · right; simpa [symsInVal, collectInVal_borrowMut] using hv_fresh_syms σ hm
-      · left; simp [symsInVal, collectInVal_borrowMut, List.count_eq_zero.mpr hm])
-    (fun ℓ' => by left; simp [mutLoansInVal, collectInVal_borrowMut, hl_v.1])
-    (fun ℓ' => by left; simp [shrLoansInVal, collectInVal_borrowMut, hl_v.2])
+      · right; exact hv_fresh_syms σ hm
+      · left; simp [List.count_eq_zero.mpr hm])
+    (fun ℓ' => by left; simp [mutLoansInVal, collectInVal_borrowMut, hml_eq, hl_v.1])
+    (fun ℓ' => by left; simp [shrLoansInVal, collectInVal_borrowMut, hsl_eq, hl_v.2])
     (fun ℓ' => by
+      rw [cntMutBorrowsInVal_borrowMut, hmb_eq]
       by_cases h1 : ℓ' = ℓ
       · subst h1
         have hnot_v : ℓ' ∉ mutBorrowsInVal v := fun hm => hfresh (SymState.containsLoan_of_containsBorrowMut
           (reorgWF_loanTarget_containsBorrowMut (t := .symHole h_loan) hloan₂ ((mem_mutBorrowsInVal_iff ℓ' v).mp hm)))
         right; refine ⟨hℓ_not_mb₂', hℓ_not_ls₂', ?_⟩
-        rw [cntMutBorrowsInVal_borrowMut, List.count_cons_self, List.count_eq_zero.mpr hnot_v]
+        rw [List.count_cons_self, List.count_eq_zero.mpr hnot_v]
       · by_cases hm : ℓ' ∈ mutBorrowsInVal v
         · right; obtain ⟨hnb, hns, hle⟩ := hv_fresh_mb ℓ' hm
           refine ⟨hnb, hns, ?_⟩
-          rw [cntMutBorrowsInVal_borrowMut, List.count_cons, beq_false_of_ne (Ne.symm h1)]; simpa using hle
-        · left; rw [cntMutBorrowsInVal_borrowMut, List.count_cons, beq_false_of_ne (Ne.symm h1),
+          rw [List.count_cons, beq_false_of_ne (Ne.symm h1)]; simpa using hle
+        · left; rw [List.count_cons, beq_false_of_ne (Ne.symm h1),
             List.count_eq_zero.mpr hm]; simp)
-    (fun ℓ' hc => by exfalso; simp only [SymVal.containsLoanShr] at hc; rw [← mem_shrLoansInVal_iff, hl_v.2] at hc; cases hc)
+    (fun ℓ' hc => by exfalso; simp only [SymVal.containsLoanShr] at hc; rw [hcLS_eq, ← mem_shrLoansInVal_iff, hl_v.2] at hc; cases hc)
     (fun ℓ' hc => by
       rcases hc with hm | hb
-      · exfalso; simp only [SymVal.containsLoanMut] at hm; rw [← mem_mutLoansInVal_iff, hl_v.1] at hm; cases hm
+      · exfalso; simp only [SymVal.containsLoanMut] at hm; rw [hcLM_eq, ← mem_mutLoansInVal_iff, hl_v.1] at hm; cases hm
       · right; right
         simp only [SymVal.containsBorrowMut, Bool.or_eq_true, beq_iff_eq] at hb
         rcases hb with rfl | hb'
         · exact hℓ_not_ls₂'
-        · exact (hv_fresh_mb ℓ' ((mem_mutBorrowsInVal_iff ℓ' v).mpr hb')).2.1)
-    (fun ℓ' hc => by exfalso; simp only [SymVal.containsBorrowRes] at hc; rw [← mem_resBorrowsInVal_iff, hr_v] at hc; cases hc)
+        · rw [hcBM_eq] at hb'; exact (hv_fresh_mb ℓ' ((mem_mutBorrowsInVal_iff ℓ' v).mpr hb')).2.1)
+    (fun ℓ' hc => by exfalso; simp only [SymVal.containsBorrowRes] at hc; rw [hcBR_eq, ← mem_resBorrowsInVal_iff, hr_v] at hc; cases hc)
 
 theorem reorgWF_symsInVal_zip_mkSym (σs : List SymId) (tys : List SymTy) (mk : SymId → SymTy → SymVal)
     (hmk : ∀ σ ty, symsInVal (mk σ ty) = [σ]) :

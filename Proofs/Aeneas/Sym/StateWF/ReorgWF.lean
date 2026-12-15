@@ -2905,7 +2905,7 @@ theorem PartialStateWF.reorgOne {krate : Crate} {opaqueAdts : List TypeDeclId}
   | endMutLoan => exact hwf.endMutLoan ‹_› ‹_› ‹_› ‹_› ‹_› ‹_› ‹_› ‹_› ‹_›
   | endShrLoan => exact hwf.endShrLoan ‹_› ‹_› ‹_›
   | endShrBorHole => exact hwf.endShrBorHole ‹_› ‹_› ‹_›
-  | activateResBor => exact hwf.activateResBor ‹_› ‹_› ‹_› ‹_› ‹_› ‹_› ‹_› ‹_› ‹_› ‹_›
+  | activateResBor => exact hwf.activateResBor ‹_› ‹_› ‹_› ‹_› ‹_› ‹_› ‹_› ‹_› ‹_› ‹_› ‹_›
   | expandSymTuple => exact hwf.expandSymTuple ‹_› ‹_› ‹_› ‹_› ‹_› ‹_› ‹_›
   | expandSymBTuple => exact hwf.expandSymBTuple ‹_› ‹_› ‹_› ‹_› ‹_› ‹_› ‹_›
   | expandSymStruct =>
@@ -2928,7 +2928,7 @@ theorem PartialStateWF.reorgOne {krate : Crate} {opaqueAdts : List TypeDeclId}
   | expandSymRefShr => exact hwf.expandSymRefShr ‹_› ‹_› ‹_› ‹_› ‹_› ‹_› ‹_› ‹_›
   | splitPendingMutBorrow => exact hwf.splitPendingMutBorrow ‹_› ‹_› ‹_› ‹_› ‹_› ‹_› ‹_› ‹_› ‹_›
   | splitPendingMutBorrowMulti =>
-    rename_i h17
+    rename_i h17 _
     exact hwf.splitPendingMutBorrowMulti ‹_› ‹_› ‹_› ‹_› ‹_› ‹_› ‹_› ‹_› ‹_› fun t ht =>
       let ⟨A, hA, _⟩ := h17 t ht; ⟨A, hA⟩
   | endAbsFlat => exact hwf.endAbsFlat ‹_› ‹_› ‹_› ‹_›
@@ -2944,7 +2944,7 @@ theorem CountingWF.reorgOne {krate : Crate} {opaqueAdts : List TypeDeclId}
   | endMutLoan => exact hc.endMutLoan_reorg ‹_› ‹_› ‹_› ‹_› ‹_› ‹_› ‹_›
   | endShrLoan => exact hc.endShrLoan_reorg ‹_› ‹_› ‹_› ‹_› ‹_›
   | endShrBorHole => exact hc.endShrBorHole_reorg ‹_› ‹_› ‹_›
-  | activateResBor => exact hc.activateResBor_reorg ‹_› ‹_› ‹_› ‹_› ‹_› ‹_› ‹_› ‹_›
+  | activateResBor => exact hc.activateResBor_reorg ‹_› ‹_› ‹_› ‹_› ‹_› ‹_› ‹_› ‹_› ‹_›
   | expandSymTuple => exact hc.expandSymTuple ‹_› ‹_› ‹_›
   | expandSymBTuple => exact hc.expandSymBTuple_guarded ‹_› ‹_› ‹_› ‹_› ‹_› ‹_› ‹_› ‹_›
   | expandSymStruct =>
@@ -2970,15 +2970,18 @@ theorem CountingWF.reorgOne {krate : Crate} {opaqueAdts : List TypeDeclId}
     rename_i hinnerRegs _ _ _ _
     exact hc.expandSymRefMut_guarded ‹_› ‹_› ‹_› ‹_› fun ρ' hne htr =>
       (hinnerRegs ρ' (List.contains_iff_mem.mp htr)).elim (fun h => absurd h hne) id
-  | expandSymRefShr => exact hc.expandSymRefShr_guarded ‹_› ‹_› ‹_› ‹_› ‹_› ‹_› ‹_› ‹_›
+  | expandSymRefShr =>
+    rename_i halign _ _ _ _
+    exact hc.expandSymRefShr_guarded ‹_› ‹_› ‹_› ‹_› ‹_› ‹_› ‹_› fun A hA e he hs ha =>
+      (halign A hA e he hs ha).1
   | splitPendingMutBorrow =>
-    rename_i hloan huniqO hbor _ _ hvalid hsplitOK hreg hupd₁ _ hupd₂ hpipe huniqP _
+    rename_i hloan huniqO hbor _ _ hvalid hsplitOK hreg hupd₁ _ hupd₂ hpipe huniqP _ _
     have hvWF : ValWF krate false _ := (ValWF.borrowMut_iff _ _).mp (PartialStateWF_read?_hole hwf hbor)
     have hvWF_false := reorgWF_valWF_allowRes_false hvWF (reorgWF_canSplitPendingMut_imp hvalid).1
     exact hc.splitPendingMutBorrow_guarded hwf hloan huniqO hbor hvalid hsplitOK hupd₁ hupd₂ hpipe huniqP
       (reorgWF_splitPendingByTy_maskAndSymB _ _ _ hvWF_false hsplitOK hreg.1 hreg.2)
   | splitPendingMutBorrowMulti =>
-    rename_i Ω₁ Ω₂ outerId idx h_bor ℓ ty_in v_inner targets _ hnd hdisj htargets_reg _ hloan huniqO hbor _ _ hvalid hsplitOK _ hupd₁ _ hupd₂ hpipes
+    rename_i Ω₁ Ω₂ outerId idx h_bor ℓ ty_in v_inner targets _ hnd hdisj htargets_reg _ hloan huniqO hbor _ _ hvalid hsplitOK _ hupd₁ _ hupd₂ hpipes _
     have hmask : ∀ e ∈ (targets.map fun t => (splitPendingByTyDag t.R_reg v_inner ty_in).2).flatten,
         AbsEntryMaskWF e := by
       intro e he

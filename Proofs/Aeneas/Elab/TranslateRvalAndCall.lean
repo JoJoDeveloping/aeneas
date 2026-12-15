@@ -29,86 +29,111 @@ open _root_.MiniRust.Iris (termE)
 
 section OperandsAndRvalITree
 
-/-- Extract `ITree` for a list of `Operand`s against expected types `τs`. -/
-def extractOperandsITree? {Eff : Effect.{0}} (krate : Crate) (opaqueAdts : List TypeDeclId)
+/-- Extract `ITree` for a list of `Operand`s against expected types `τs` threading `nextSym`. -/
+def extractOperandsRangeITree? {Eff : Effect.{0}} (krate : Crate) (opaqueAdts : List TypeDeclId)
     {fd : FunDecl} (ctx : PolyTyCtx Eff krate fd) :
-    SymState → List Operand → (τs : List SymTy) →
-    Option (List SymVal × SymState ×
+    SymId → SymState → List Operand → (τs : List SymTy) →
+    Option (List SymVal × SymState × SymId ×
       (SymExecEnv ctx → ITree (termE ⊕ₑ Eff) (SymExecEnv ctx × rightProdType (τs.map ctx.carrier))))
-  | Ω, [], [] => some ([], Ω, fun env => pure (env, ()))
-  | Ω, [op], [τ] =>
-    match extractOperandITree? krate opaqueAdts ctx Ω op with
-    | some (v, ⟨τ', Ω₁, it⟩) =>
-      if h : τ' = τ then some ([v], Ω₁, h ▸ it) else none
+  | nextSym, Ω, [], [] => some ([], Ω, nextSym, fun env => pure (env, ()))
+  | nextSym, Ω, [op], [τ] =>
+    match extractOperandRangeITree? krate opaqueAdts ctx nextSym Ω op with
+    | some (v, ⟨τ', Ω₁, s₁, it⟩) =>
+      if h : τ' = τ then some ([v], Ω₁, s₁, h ▸ it) else none
     | none => none
-  | Ω, op₁ :: op₂ :: ops, τ₁ :: τ₂ :: τs =>
-    match extractOperandITree? krate opaqueAdts ctx Ω op₁ with
-    | some (v₁, ⟨τ₁', Ω₁, it₁⟩) =>
+  | nextSym, Ω, op₁ :: op₂ :: ops, τ₁ :: τ₂ :: τs =>
+    match extractOperandRangeITree? krate opaqueAdts ctx nextSym Ω op₁ with
+    | some (v₁, ⟨τ₁', Ω₁, s₁, it₁⟩) =>
       if h : τ₁' = τ₁ then
-        (extractOperandsITree? krate opaqueAdts ctx Ω₁ (op₂ :: ops) (τ₂ :: τs)).map fun (vs, Ω₂, it₂) =>
-          (v₁ :: vs, Ω₂, fun env => do
+        (extractOperandsRangeITree? krate opaqueAdts ctx s₁ Ω₁ (op₂ :: ops) (τ₂ :: τs)).map fun (vs, Ω₂, s₂, it₂) =>
+          (v₁ :: vs, Ω₂, s₂, fun env => do
             let (env₁, a₁) ← (h ▸ it₁) env
             let (env₂, tl) ← it₂ env₁
             pure (env₂, (a₁, tl)))
       else none
     | none => none
-  | _, _, _ => none
+  | _, _, _, _ => none
 
-theorem extractOperandsITree?_sound {Eff : Effect.{0}} {krate : Crate} {opaqueAdts : List TypeDeclId}
+def extractOperandsITree? {Eff : Effect.{0}} (krate : Crate) (opaqueAdts : List TypeDeclId)
+    {fd : FunDecl} (ctx : PolyTyCtx Eff krate fd) (Ω : SymState) (ops : List Operand) (τs : List SymTy) :
+    Option (List SymVal × SymState ×
+      (SymExecEnv ctx → ITree (termE ⊕ₑ Eff) (SymExecEnv ctx × rightProdType (τs.map ctx.carrier)))) :=
+  (extractOperandsRangeITree? krate opaqueAdts ctx Ω.freshSym Ω ops τs).map fun (vs, Ω', _, it) => (vs, Ω', it)
+
+theorem extractOperandsRangeITree?_sound {Eff : Effect.{0}} {krate : Crate} {opaqueAdts : List TypeDeclId}
     {fd : FunDecl} (ctx : PolyTyCtx Eff krate fd) {sglob : StaticGlobalSig Eff krate fd ctx} :
-    ∀ (ops : List Operand) (τs : List SymTy) (Ω Ω' : SymState) (vs : List SymVal),
+    ∀ (ops : List Operand) (τs : List SymTy) (s₀ s₁ : SymId) (Ω Ω' : SymState) (vs : List SymVal),
       StaticGlobalSigValid Ω sglob →
-      dagPrep_evalOperands? krate opaqueAdts ctx.aliasFuel Ω ops τs = some (vs, Ω') →
+      (∀ σ, s₀ ≤ σ → Ω.SymFresh σ) →
+      dagPrep_evalOperandsRange? krate opaqueAdts ctx.aliasFuel s₀ Ω ops τs = some (vs, Ω', s₁) →
+      StaticLoansMono Ω Ω' ∧ s₀ ≤ s₁ ∧ (∀ σ, s₁ ≤ σ → Ω'.SymFresh σ) ∧
       ∃ it,
-        extractOperandsITree? krate opaqueAdts ctx Ω ops τs = some (vs, Ω', it) ∧
-        StaticLoansMono Ω Ω' ∧ EvalOperands krate opaqueAdts ctx sglob Ω ops vs τs Ω' it
-  | [], [], Ω, Ω', vs, _, h => by
-    simp only [dagPrep_evalOperands?, Option.some.injEq, Prod.mk.injEq] at h
-    rcases h with ⟨rfl, rfl⟩
-    exact ⟨_, rfl, StaticLoansMono.refl _, .nil Ω⟩
-  | [op], [τ], Ω, Ω', vs, hsglob, h => by
-    dsimp only [dagPrep_evalOperands?] at h
-    cases ho : dagPrep_evalOperand? krate opaqueAdts ctx.aliasFuel Ω op with
+        extractOperandsRangeITree? krate opaqueAdts ctx s₀ Ω ops τs = some (vs, Ω', s₁, it) ∧
+        EvalOperandsRange krate opaqueAdts ctx sglob s₀ s₁ Ω ops vs τs Ω' it
+  | [], [], s₀, s₁, Ω, Ω', vs, _, hfr, h => by
+    simp only [dagPrep_evalOperandsRange?, Option.some.injEq, Prod.mk.injEq] at h
+    rcases h with ⟨rfl, rfl, rfl⟩
+    exact ⟨StaticLoansMono.refl _, Nat.le_refl _, hfr, _, rfl, .nil (Nat.le_refl _) Ω⟩
+  | [op], [τ], s₀, s₁, Ω, Ω', vs, hsglob, hfr, h => by
+    dsimp only [dagPrep_evalOperandsRange?] at h
+    cases ho : dagPrep_evalOperandRange? krate opaqueAdts ctx.aliasFuel s₀ Ω op with
     | none => rw [ho] at h; cases h
     | some p =>
-      rcases p with ⟨v, τ', Ω₁⟩; rw [ho] at h; dsimp only at h
+      rcases p with ⟨v, τ', Ω₁, s₁'⟩; rw [ho] at h; dsimp only at h
       split at h <;> try contradiction
       rename_i heq; simp only [beq_iff_eq] at heq; subst heq
       simp only [Option.map_some, Option.some.injEq, Prod.mk.injEq] at h
-      rcases h with ⟨rfl, rfl⟩
-      obtain ⟨it, hex, hm, hev⟩ := extractOperandITree?_sound ctx hsglob ho
-      exact ⟨it, by simp [extractOperandsITree?, hex], hm, .single hev⟩
-  | op₁ :: op₂ :: ops, τ₁ :: τ₂ :: τs, Ω, Ω', vs, hsglob, h => by
-    dsimp only [dagPrep_evalOperands?] at h
-    cases ho : dagPrep_evalOperand? krate opaqueAdts ctx.aliasFuel Ω op₁ with
+      rcases h with ⟨rfl, rfl, rfl⟩
+      obtain ⟨hle, hfr', it, hex, hm, hev⟩ := extractOperandRangeITree?_sound ctx hsglob hfr ho
+      exact ⟨hm, hle, hfr', it, by simp [extractOperandsRangeITree?, hex], .single hev⟩
+  | op₁ :: op₂ :: ops, τ₁ :: τ₂ :: τs, s₀, s₂, Ω, Ω', vs, hsglob, hfr, h => by
+    dsimp only [dagPrep_evalOperandsRange?] at h
+    cases ho : dagPrep_evalOperandRange? krate opaqueAdts ctx.aliasFuel s₀ Ω op₁ with
     | none => rw [ho] at h; cases h
     | some p =>
-      rcases p with ⟨v₁, τ₁', Ω₁⟩; rw [ho] at h; dsimp only at h
+      rcases p with ⟨v₁, τ₁', Ω₁, s₁⟩; rw [ho] at h; dsimp only at h
       split at h <;> try contradiction
       rename_i heq; simp only [beq_iff_eq] at heq; subst heq
       simp only [Option.map_eq_some_iff] at h
-      rcases h with ⟨⟨vs', Ω₂⟩, hrest, hEq⟩
-      injection hEq with hvs hΩ; subst hvs hΩ
-      obtain ⟨it₁, hex₁, hm₁, hev₁⟩ := extractOperandITree?_sound ctx hsglob ho
-      obtain ⟨it₂, hex₂, hm₂, hev₂⟩ := extractOperandsITree?_sound ctx (op₂ :: ops) (τ₂ :: τs) Ω₁ Ω₂ vs'
-        (StaticGlobalSigValid.mono hsglob hm₁) hrest
+      rcases h with ⟨⟨vs', Ω₂, s₂'⟩, hrest, hEq⟩
+      injection hEq with hvs hrestEq
+      injection hrestEq with hΩ hs₂; subst hvs hΩ hs₂
+      obtain ⟨hle₁, hfr₁, it₁, hex₁, hm₁, hev₁⟩ := extractOperandRangeITree?_sound ctx hsglob hfr ho
+      obtain ⟨hm₂, hle₂, hfr₂, it₂, hex₂, hev₂⟩ := extractOperandsRangeITree?_sound ctx (op₂ :: ops) (τ₂ :: τs)
+        s₁ s₂' Ω₁ Ω₂ vs' (StaticGlobalSigValid.mono hsglob hm₁) hfr₁ hrest
       cases vs' with
       | nil => cases hev₂
       | cons v₂ vs =>
-        refine ⟨_, ?_, hm₁.trans hm₂, .cons hev₁ hev₂⟩
-        dsimp only [extractOperandsITree?]
+        refine ⟨hm₁.trans hm₂, Nat.le_trans hle₁ hle₂, hfr₂, _, ?_, .cons hev₁ hev₂⟩
+        dsimp only [extractOperandsRangeITree?]
         rw [hex₁]; simp only [↓reduceDIte, hex₂, Option.map_some]
-  | [], _ :: _, _, _, _, _, h | _ :: _, [], _, _, _, _, h => by simp [dagPrep_evalOperands?] at h
-  | [_], _ :: _ :: _, _, _, _, _, h => by
-    dsimp only [dagPrep_evalOperands?] at h
-    cases ho : dagPrep_evalOperand? krate opaqueAdts ctx.aliasFuel _ _ with
+  | [], _ :: _, _, _, _, _, _, _, _, h | _ :: _, [], _, _, _, _, _, _, _, h => by
+    simp [dagPrep_evalOperandsRange?] at h
+  | [_], _ :: _ :: _, _, _, _, _, _, _, _, h => by
+    dsimp only [dagPrep_evalOperandsRange?] at h
+    cases ho : dagPrep_evalOperandRange? krate opaqueAdts ctx.aliasFuel _ _ _ with
     | none => rw [ho] at h; cases h
     | some _ => rw [ho] at h; dsimp only at h; split at h <;> cases h
-  | _ :: _ :: _, [_], _, _, _, _, h => by
-    dsimp only [dagPrep_evalOperands?] at h
-    cases ho : dagPrep_evalOperand? krate opaqueAdts ctx.aliasFuel _ _ with
+  | _ :: _ :: _, [_], _, _, _, _, _, _, _, h => by
+    dsimp only [dagPrep_evalOperandsRange?] at h
+    cases ho : dagPrep_evalOperandRange? krate opaqueAdts ctx.aliasFuel _ _ _ with
     | none => rw [ho] at h; cases h
     | some _ => rw [ho] at h; dsimp only at h; split at h <;> cases h
+
+theorem extractOperandsITree?_sound {Eff : Effect.{0}} {krate : Crate} {opaqueAdts : List TypeDeclId}
+    {fd : FunDecl} (ctx : PolyTyCtx Eff krate fd) {sglob : StaticGlobalSig Eff krate fd ctx}
+    (ops : List Operand) (τs : List SymTy) (Ω Ω' : SymState) (vs : List SymVal)
+    (hsglob : StaticGlobalSigValid Ω sglob)
+    (h : dagPrep_evalOperands? krate opaqueAdts ctx.aliasFuel Ω ops τs = some (vs, Ω')) :
+    ∃ it,
+      extractOperandsITree? krate opaqueAdts ctx Ω ops τs = some (vs, Ω', it) ∧
+      StaticLoansMono Ω Ω' ∧ EvalOperands krate opaqueAdts ctx sglob Ω ops vs τs Ω' it := by
+  simp only [dagPrep_evalOperands?, Option.map_eq_some_iff, Prod.mk.injEq] at h
+  rcases h with ⟨⟨vs', Ω'', s₁⟩, h', rfl, rfl⟩
+  have hfr : ∀ σ, Ω.freshSym ≤ σ → Ω.SymFresh σ := fun σ hle hcon =>
+    not_mem_of_listMaxNat_lt (Nat.lt_of_succ_le hle) ((mem_allSyms_iff_containsSym Ω σ).mpr hcon)
+  obtain ⟨hm, _, _, it, hex, hit⟩ := extractOperandsRangeITree?_sound ctx ops τs Ω.freshSym s₁ Ω Ω'' vs' hsglob hfr h'
+  exact ⟨it, by simp [extractOperandsITree?, hex], hm, Ω.freshSym, s₁, Nat.le_refl _, hit⟩
 
 def extractRefSharedReuseITree? {Eff : Effect.{0}} (krate : Crate) (opaqueAdts : List TypeDeclId)
     {fd : FunDecl} (ctx : PolyTyCtx Eff krate fd) (Ω₁ : SymState)
@@ -128,7 +153,7 @@ def extractRefSharedReuseITree? {Eff : Effect.{0}} (krate : Crate) (opaqueAdts :
         some (.borrowShr ℓ ty, ⟨.ref ρ ty .Shared, Ω₁, fun env => do
           let env₁ ← it_pl env
           match valOf env₁ with
-          | some a => pure (env₁, cast (ctx.carrier_ref ρ ty .Shared).symm a)
+          | some a => pure (env₁.mintFreshLoan Ω₁.allLoans ℓ, cast (ctx.carrier_ref ρ ty .Shared).symm a)
           | none => Aeneas.ITree.ub "missing sym val"⟩)
       else none
     | _, _ => none
@@ -147,7 +172,7 @@ def extractRefSharedAllocITree? {Eff : Effect.{0}} (krate : Crate) (opaqueAdts :
     else match h.read? Ω₁, placeSymTy? krate ctx.aliasFuel pl with
     | some v, some ty_pl =>
       let ty := match destTy? with | some (.ref _ t_d .Shared) => t_d | _ => ty_pl
-      if ty.eqUpToRegions ty_pl && valMatchesErasedTy krate opaqueAdts v ty &&
+      if ty.eqUpToRegions ty_pl && semValMatchesErasedTy krate opaqueAdts v ty &&
          !v.isLoanShr && !v.hasLoans && v.srHasNoBot && !v.hasResBorrow &&
          !v.hasIgnored && v.hasNoSymB &&
          dagPrep_canEvalFn krate opaqueAdts Ω₁ ctx.aliasFuel 32 v ty then
@@ -157,28 +182,29 @@ def extractRefSharedAllocITree? {Eff : Effect.{0}} (krate : Crate) (opaqueAdts :
           (.borrowShr ℓ ty, ⟨.ref ρ ty .Shared, Ω', fun env => do
             let env₁ ← it_pl env
             match valOf env₁ with
-            | some a => pure (env₁, cast (ctx.carrier_ref ρ ty .Shared).symm a)
+            | some a => pure (env₁.mintFreshLoan Ω₁.allLoans ℓ, cast (ctx.carrier_ref ρ ty .Shared).symm a)
             | none => Aeneas.ITree.ub "missing sym val"⟩)
       else none
     | _, _ => none
 
-def extractRvalRefITree? {Eff : Effect.{0}} (krate : Crate) (opaqueAdts : List TypeDeclId)
-    {fd : FunDecl} (ctx : PolyTyCtx Eff krate fd) (Ω : SymState)
+def extractRvalRefRangeITree? {Eff : Effect.{0}} (krate : Crate) (opaqueAdts : List TypeDeclId)
+    {fd : FunDecl} (ctx : PolyTyCtx Eff krate fd) (nextSym : SymId) (Ω : SymState)
     (pl : MiniRust.LLBC.Place) (bk : BorrowKind) (destTy? : Option SymTy) :
-    Option (SymVal × Σ τ : SymTy, SymState × (SymExecEnv ctx → ITree (termE ⊕ₑ Eff) (SymExecEnv ctx × ctx.carrier τ))) :=
+    Option (SymVal × Σ τ : SymTy, SymState × SymId × (SymExecEnv ctx → ITree (termE ⊕ₑ Eff) (SymExecEnv ctx × ctx.carrier τ))) :=
   match bk with
   | .Shared =>
-    match extractPlaceExprITree? krate opaqueAdts ctx Ω pl with
+    match extractPlaceExprRangeITree? krate opaqueAdts ctx nextSym Ω pl with
     | none => none
-    | some (sp, Ω₁, it_pl) =>
+    | some (sp, Ω₁, s₁, it_pl) =>
       if !dagPrep_checkPlaceBounds Ω₁ sp then none
-      else (extractRefSharedReuseITree? krate opaqueAdts ctx Ω₁ sp pl destTy? it_pl).orElse fun _ =>
-        extractRefSharedAllocITree? krate opaqueAdts ctx Ω₁ sp pl destTy? it_pl
+      else ((extractRefSharedReuseITree? krate opaqueAdts ctx Ω₁ sp pl destTy? it_pl).orElse fun _ =>
+        extractRefSharedAllocITree? krate opaqueAdts ctx Ω₁ sp pl destTy? it_pl).map fun (v, ⟨τ, Ω', it⟩) =>
+          (v, ⟨τ, Ω', s₁, it⟩)
   | .Mut | .UniqueImmutable =>
     let ρ := match destTy? with | some (.ref r _ .Mut) => r | _ => .erased
-    match extractPlaceExprITree? krate opaqueAdts ctx Ω pl with
+    match extractPlaceExprRangeITree? krate opaqueAdts ctx nextSym Ω pl with
     | none => none
-    | some (sp, Ω₁, it_pl) =>
+    | some (sp, Ω₁, s₁, it_pl) =>
       if !dagPrep_checkPlaceBounds Ω₁ sp then none
       else match resolvePlace? Ω₁ sp 16 with
       | none => none
@@ -187,24 +213,24 @@ def extractRvalRefITree? {Eff : Effect.{0}} (krate : Crate) (opaqueAdts : List T
         else match h.read? Ω₁, placeSymTy? krate ctx.aliasFuel pl with
         | some v, some ty_pl =>
           let ty := match destTy? with | some (.ref _ t_d .Mut) => t_d | _ => ty_pl
-          if ty.eqUpToRegions ty_pl && valMatchesErasedTy krate opaqueAdts v ty &&
+          if ty.eqUpToRegions ty_pl && semValMatchesErasedTy krate opaqueAdts v ty &&
              !v.hasLoans && v.srHasNoBot && !v.hasResBorrow && !v.hasIgnored &&
              dagPrep_canEvalFn krate opaqueAdts Ω₁ ctx.aliasFuel 32 v ty then
             let ℓ := Ω₁.freshLoan
             (h.write? Ω₁ (.loanMut ℓ ty)).map fun Ω' =>
               let valOf := fun env : SymExecEnv ctx => evalSymValFn? krate opaqueAdts ctx Ω₁ env.vals 32 v ty
-              (.borrowMut ℓ v, ⟨.ref ρ ty .Mut, Ω', fun env => do
+              (.borrowMut ℓ v, ⟨.ref ρ ty .Mut, Ω', s₁, fun env => do
                 let env₁ ← it_pl env
                 match valOf env₁ with
-                | some a => pure (env₁, cast (ctx.carrier_ref ρ ty .Mut).symm a)
+                | some a => pure (env₁.mintFreshLoan Ω₁.allLoans ℓ, cast (ctx.carrier_ref ρ ty .Mut).symm a)
                 | none => Aeneas.ITree.ub "missing sym val"⟩)
           else none
         | _, _ => none
   | .TwoPhaseMut =>
     let ρ := match destTy? with | some (.ref r _ .Mut) => r | _ => .erased
-    match extractPlaceExprITree? krate opaqueAdts ctx Ω pl with
+    match extractPlaceExprRangeITree? krate opaqueAdts ctx nextSym Ω pl with
     | none => none
-    | some (sp, Ω₁, it_pl) =>
+    | some (sp, Ω₁, s₁, it_pl) =>
       if !dagPrep_checkPlaceBounds Ω₁ sp then none
       else match resolvePlace? Ω₁ sp 16 with
       | none => none
@@ -213,23 +239,23 @@ def extractRvalRefITree? {Eff : Effect.{0}} (krate : Crate) (opaqueAdts : List T
         else match h.read? Ω₁, placeSymTy? krate ctx.aliasFuel pl with
         | some v, some ty_pl =>
           let ty := match destTy? with | some (.ref _ t_d .Mut) => t_d | _ => ty_pl
-          if ty.eqUpToRegions ty_pl && valMatchesErasedTy krate opaqueAdts v ty &&
+          if ty.eqUpToRegions ty_pl && semValMatchesErasedTy krate opaqueAdts v ty &&
              !v.isLoanShr && !v.hasLoans && v.srHasNoBot && !v.hasResBorrow && !v.hasIgnored &&
              dagPrep_canEvalFn krate opaqueAdts Ω₁ ctx.aliasFuel 32 v ty then
             let ℓ := Ω₁.freshLoan
             (h.write? Ω₁ (.loanShr ℓ v)).map fun Ω' =>
               let valOf := fun env : SymExecEnv ctx => evalSymValFn? krate opaqueAdts ctx Ω₁ env.vals 32 v ty
-              (.borrowRes ℓ ty, ⟨.ref ρ ty .Mut, Ω', fun env => do
+              (.borrowRes ℓ ty, ⟨.ref ρ ty .Mut, Ω', s₁, fun env => do
                 let env₁ ← it_pl env
                 match valOf env₁ with
-                | some a => pure (env₁, cast (ctx.carrier_ref ρ ty .Mut).symm a)
+                | some a => pure (env₁.mintFreshLoan Ω₁.allLoans ℓ, cast (ctx.carrier_ref ρ ty .Mut).symm a)
                 | none => Aeneas.ITree.ub "missing sym val"⟩)
           else none
         | _, _ => none
   | .Shallow | .Fake =>
-    match extractPlaceExprITree? krate opaqueAdts ctx Ω pl with
+    match extractPlaceExprRangeITree? krate opaqueAdts ctx nextSym Ω pl with
     | none => none
-    | some (sp, Ω₁, it_pl) =>
+    | some (sp, Ω₁, s₁, it_pl) =>
       if !dagPrep_checkPlaceBounds Ω₁ sp then none
       else match resolvePlaceRead? Ω₁ sp 16 with
       | none => none
@@ -239,10 +265,10 @@ def extractRvalRefITree? {Eff : Effect.{0}} (krate : Crate) (opaqueAdts : List T
         | some v_raw, some ty_pl =>
           let v := v_raw.stripLoans
           let ty := match destTy? with | some (.ref _ t_d .Shared) => t_d | _ => ty_pl
-          if ty.eqUpToRegions ty_pl && valMatchesErasedTy krate opaqueAdts v ty && v.srHasNoBot &&
+          if ty.eqUpToRegions ty_pl && semValMatchesErasedTy krate opaqueAdts v ty && v.srHasNoBot &&
              dagPrep_canEvalFn krate opaqueAdts Ω₁ ctx.aliasFuel 32 v ty then
             let valOf := fun env : SymExecEnv ctx => evalSymValFn? krate opaqueAdts ctx Ω₁ env.vals 32 v ty
-            some (.borrowFake ty, ⟨.ref .erased ty .Shared, Ω₁, fun env => do
+            some (.borrowFake ty, ⟨.ref .erased ty .Shared, Ω₁, s₁, fun env => do
               let env₁ ← it_pl env
               match valOf env₁ with
               | some a => pure (env₁, cast (ctx.carrier_ref .erased ty .Shared).symm a)
@@ -250,10 +276,17 @@ def extractRvalRefITree? {Eff : Effect.{0}} (krate : Crate) (opaqueAdts : List T
           else none
         | _, _ => none
 
-def extractRvalUnaryITree? {Eff : Effect.{0}} (krate : Crate) (opaqueAdts : List TypeDeclId)
+def extractRvalRefITree? {Eff : Effect.{0}} (krate : Crate) (opaqueAdts : List TypeDeclId)
     {fd : FunDecl} (ctx : PolyTyCtx Eff krate fd) (Ω : SymState)
-    (unop : UnOp) (op : Operand) (destTy? : Option SymTy) :
+    (pl : MiniRust.LLBC.Place) (bk : BorrowKind) (destTy? : Option SymTy) :
     Option (SymVal × Σ τ : SymTy, SymState × (SymExecEnv ctx → ITree (termE ⊕ₑ Eff) (SymExecEnv ctx × ctx.carrier τ))) :=
+  (extractRvalRefRangeITree? krate opaqueAdts ctx Ω.freshSym Ω pl bk destTy?).map
+    fun (v, ⟨τ, Ω', _, it⟩) => (v, ⟨τ, Ω', it⟩)
+
+def extractRvalUnaryRangeITree? {Eff : Effect.{0}} (krate : Crate) (opaqueAdts : List TypeDeclId)
+    {fd : FunDecl} (ctx : PolyTyCtx Eff krate fd) (nextSym : SymId) (Ω : SymState)
+    (unop : UnOp) (op : Operand) (destTy? : Option SymTy) :
+    Option (SymVal × Σ τ : SymTy, SymState × SymId × (SymExecEnv ctx → ITree (termE ⊕ₑ Eff) (SymExecEnv ctx × ctx.carrier τ))) :=
   match unop with
   | .Cast kind =>
     match extractBoxPlaceAndTy? krate ctx.aliasFuel op with
@@ -272,7 +305,7 @@ def extractRvalUnaryITree? {Eff : Effect.{0}} (krate : Crate) (opaqueAdts : List
         | some h_box =>
           match h_box.read? Ω with
           | some (.box _) =>
-            some (.boxDerefPtr boxSp innerTy, ⟨.rawPtr innerTy rk, Ω,
+            some (.boxDerefPtr boxSp innerTy, ⟨.rawPtr innerTy rk, Ω, nextSym,
               fun env => pure (env, cast (ctx.carrier_rawPtr innerTy rk).symm (UScalar.zero (ptrBits := 64) (ty := .Usize)))⟩)
           | _ => none
         | none => none
@@ -280,13 +313,13 @@ def extractRvalUnaryITree? {Eff : Effect.{0}} (krate : Crate) (opaqueAdts : List
     | none =>
       match kind with
       | .Unsize _ _ _ =>
-        match extractOperandITree? krate opaqueAdts ctx Ω op with
-        | some (.borrowShr ℓ (.array elemTy len), ⟨.ref ρ (.array elemTy' len') .Shared, Ω₁, it_op⟩) =>
+        match extractOperandRangeITree? krate opaqueAdts ctx nextSym Ω op with
+        | some (.borrowShr ℓ (.array elemTy len), ⟨.ref ρ (.array elemTy' len') .Shared, Ω₁, s₁, it_op⟩) =>
           if h : elemTy == elemTy' && len == len' then
             let ⟨he, hl⟩ := Bool.and_eq_true _ _ |>.mp h
             have h1 : elemTy = elemTy' := beq_iff_eq.mp he
             have h2 : len = len' := beq_iff_eq.mp hl
-            some (.borrowShr ℓ (.slice elemTy), ⟨.ref ρ (.slice elemTy) .Shared, Ω₁, fun env => do
+            some (.borrowShr ℓ (.slice elemTy), ⟨.ref ρ (.slice elemTy) .Shared, Ω₁, s₁, fun env => do
               let (env₁, a) ← it_op env
               have hc1 : ctx.carrier (.ref ρ (.array elemTy' len') .Shared) = List (ctx.carrier elemTy) := by
                 rw [← h1, ← h2, ctx.carrier_ref, ctx.carrier_array]
@@ -294,10 +327,10 @@ def extractRvalUnaryITree? {Eff : Effect.{0}} (krate : Crate) (opaqueAdts : List
                 rw [ctx.carrier_ref, ctx.carrier_slice]
               pure (env₁, cast (hc1.trans hc2.symm) a)⟩)
           else none
-        | some (.borrowMut ℓ (.array elemTy es), ⟨.ref ρ (.array elemTy' len) .Mut, Ω₁, it_op⟩) =>
+        | some (.borrowMut ℓ (.array elemTy es), ⟨.ref ρ (.array elemTy' len) .Mut, Ω₁, s₁, it_op⟩) =>
           if h : elemTy == elemTy' then
             have h1 : elemTy = elemTy' := beq_iff_eq.mp h
-            some (.borrowMut ℓ (.slice elemTy es), ⟨.ref ρ (.slice elemTy) .Mut, Ω₁, fun env => do
+            some (.borrowMut ℓ (.slice elemTy es), ⟨.ref ρ (.slice elemTy) .Mut, Ω₁, s₁, fun env => do
               let (env₁, a) ← it_op env
               have hc1 : ctx.carrier (.ref ρ (.array elemTy' len) .Mut) = List (ctx.carrier elemTy) := by
                 rw [h1, ctx.carrier_ref, ctx.carrier_array]
@@ -305,12 +338,25 @@ def extractRvalUnaryITree? {Eff : Effect.{0}} (krate : Crate) (opaqueAdts : List
                 rw [ctx.carrier_ref, ctx.carrier_slice]
               pure (env₁, cast (hc1.trans hc2.symm) a)⟩)
           else none
+        | some (.borrowRes ℓ (.array elemTy len), ⟨.ref ρ (.array elemTy' len') .Mut, Ω₁, s₁, it_op⟩) =>
+          if h : elemTy == elemTy' && len == len' then
+            let ⟨he, hl⟩ := Bool.and_eq_true _ _ |>.mp h
+            have h1 : elemTy = elemTy' := beq_iff_eq.mp he
+            have h2 : len = len' := beq_iff_eq.mp hl
+            some (.borrowRes ℓ (.slice elemTy), ⟨.ref ρ (.slice elemTy) .Mut, Ω₁, s₁, fun env => do
+              let (env₁, a) ← it_op env
+              have hc1 : ctx.carrier (.ref ρ (.array elemTy' len') .Mut) = List (ctx.carrier elemTy) := by
+                rw [← h1, ← h2, ctx.carrier_ref, ctx.carrier_array]
+              have hc2 : ctx.carrier (.ref ρ (.slice elemTy) .Mut) = List (ctx.carrier elemTy) := by
+                rw [ctx.carrier_ref, ctx.carrier_slice]
+              pure (env₁, cast (hc1.trans hc2.symm) a)⟩)
+          else none
         | _ => none
       | .Scalar s_out =>
-        match extractOperandITree? krate opaqueAdts ctx Ω op with
-        | some (_, ⟨.scalar s_in, Ω₁, it_op⟩) =>
-          let σ_out := Ω₁.freshSym
-          some (.sym σ_out (.scalar s_out), ⟨.scalar s_out, Ω₁, fun env => do
+        match extractOperandRangeITree? krate opaqueAdts ctx nextSym Ω op with
+        | some (_, ⟨.scalar s_in, Ω₁, s_op, it_op⟩) =>
+          let σ_out := s_op
+          some (.sym σ_out (.scalar s_out), ⟨.scalar s_out, Ω₁, s_op + 1, fun env => do
             let (env₁, a_in) ← it_op env
             match carrierToScalarVal? ctx s_in a_in with
             | none => Aeneas.ITree.ub "unaryScalar input mismatch"
@@ -322,10 +368,10 @@ def extractRvalUnaryITree? {Eff : Effect.{0}} (krate : Crate) (opaqueAdts : List
         | _ => none
       | _ => none
   | .Not | .Neg _ =>
-    match extractOperandITree? krate opaqueAdts ctx Ω op with
-    | some (_, ⟨.scalar s_in, Ω₁, it_op⟩) =>
-      let σ_out := Ω₁.freshSym
-      some (.sym σ_out (.scalar s_in), ⟨.scalar s_in, Ω₁, fun env => do
+    match extractOperandRangeITree? krate opaqueAdts ctx nextSym Ω op with
+    | some (_, ⟨.scalar s_in, Ω₁, s_op, it_op⟩) =>
+      let σ_out := s_op
+      some (.sym σ_out (.scalar s_in), ⟨.scalar s_in, Ω₁, s_op + 1, fun env => do
         let (env₁, a_in) ← it_op env
         match carrierToScalarVal? ctx s_in a_in with
         | none => Aeneas.ITree.ub "unaryScalar input mismatch"
@@ -337,23 +383,30 @@ def extractRvalUnaryITree? {Eff : Effect.{0}} (krate : Crate) (opaqueAdts : List
     | _ => none
   | _ => none
 
-def extractRvalBinaryITree? {Eff : Effect.{0}} (krate : Crate) (opaqueAdts : List TypeDeclId)
+def extractRvalUnaryITree? {Eff : Effect.{0}} (krate : Crate) (opaqueAdts : List TypeDeclId)
     {fd : FunDecl} (ctx : PolyTyCtx Eff krate fd) (Ω : SymState)
-    (binop : BinOp) (lhs rhs : Operand) (destTy? : Option SymTy) :
+    (unop : UnOp) (op : Operand) (destTy? : Option SymTy) :
     Option (SymVal × Σ τ : SymTy, SymState × (SymExecEnv ctx → ITree (termE ⊕ₑ Eff) (SymExecEnv ctx × ctx.carrier τ))) :=
+  (extractRvalUnaryRangeITree? krate opaqueAdts ctx Ω.freshSym Ω unop op destTy?).map
+    fun (v, ⟨τ, Ω', _, it⟩) => (v, ⟨τ, Ω', it⟩)
+
+def extractRvalBinaryRangeITree? {Eff : Effect.{0}} (krate : Crate) (opaqueAdts : List TypeDeclId)
+    {fd : FunDecl} (ctx : PolyTyCtx Eff krate fd) (nextSym : SymId) (Ω : SymState)
+    (binop : BinOp) (lhs rhs : Operand) (destTy? : Option SymTy) :
+    Option (SymVal × Σ τ : SymTy, SymState × SymId × (SymExecEnv ctx → ITree (termE ⊕ₑ Eff) (SymExecEnv ctx × ctx.carrier τ))) :=
   if binop == .Offset then none
   else if binop == .AddChecked || binop == .SubChecked || binop == .MulChecked then
-    match extractOperandITree? krate opaqueAdts ctx Ω lhs with
-    | some (_, ⟨.scalar (.Integer ity), Ω₁, it_l⟩) =>
-      match extractOperandITree? krate opaqueAdts ctx Ω₁ rhs with
-      | some (_, ⟨.scalar (.Integer ity'), Ω₂, it_r⟩) =>
+    match extractOperandRangeITree? krate opaqueAdts ctx nextSym Ω lhs with
+    | some (_, ⟨.scalar (.Integer ity), Ω₁, s_l, it_l⟩) =>
+      match extractOperandRangeITree? krate opaqueAdts ctx s_l Ω₁ rhs with
+      | some (_, ⟨.scalar (.Integer ity'), Ω₂, s_r, it_r⟩) =>
         if h : ity = ity' then
-          let σ_v := Ω₂.freshSym
-          let σ_ov := σ_v + 1
+          let σ_v := s_r
+          let σ_ov := s_r + 1
           let outTy := SymTy.tuple [.scalar (.Integer ity), .scalar .Bool]
           have heqProd : ctx.carrier outTy = (ctx.carrier (.scalar (.Integer ity)) × ctx.carrier (.scalar .Bool)) := by
             rw [ctx.carrier_tuple]; rfl
-          some (.tuple [.sym σ_v (.scalar (.Integer ity)), .sym σ_ov (.scalar .Bool)], ⟨outTy, Ω₂, fun env => do
+          some (.tuple [.sym σ_v (.scalar (.Integer ity)), .sym σ_ov (.scalar .Bool)], ⟨outTy, Ω₂, s_r + 2, fun env => do
             let (env₁, a_l) ← it_l env
             let (env₂, a_r) ← (h ▸ it_r) env₁
             match carrierToScalarVal? ctx (.Integer ity) a_l, carrierToScalarVal? ctx (.Integer ity) a_r with
@@ -373,17 +426,17 @@ def extractRvalBinaryITree? {Eff : Effect.{0}} (krate : Crate) (opaqueAdts : Lis
       | _ => none
     | _ => none
   else
-    match extractOperandITree? krate opaqueAdts ctx Ω lhs with
-    | some (_, ⟨.scalar s_l, Ω₁, it_l⟩) =>
-      match extractOperandITree? krate opaqueAdts ctx Ω₁ rhs with
-      | some (_, ⟨.scalar s_r, Ω₂, it_r⟩) =>
+    match extractOperandRangeITree? krate opaqueAdts ctx nextSym Ω lhs with
+    | some (_, ⟨.scalar s_l, Ω₁, s_l_id, it_l⟩) =>
+      match extractOperandRangeITree? krate opaqueAdts ctx s_l_id Ω₁ rhs with
+      | some (_, ⟨.scalar s_r, Ω₂, s_r_id, it_r⟩) =>
         let s_out := match destTy? with
           | some (.scalar s) => s
           | _ => match binop with
             | .Eq | .Ne | .Lt | .Le | .Ge | .Gt => .Bool
             | _ => s_r
-        let σ_out := Ω₂.freshSym
-        some (.sym σ_out (.scalar s_out), ⟨.scalar s_out, Ω₂, fun env => do
+        let σ_out := s_r_id
+        some (.sym σ_out (.scalar s_out), ⟨.scalar s_out, Ω₂, s_r_id + 1, fun env => do
           let (env₁, a_l) ← it_l env
           let (env₂, a_r) ← it_r env₁
           match carrierToScalarVal? ctx s_l a_l, carrierToScalarVal? ctx s_r a_r with
@@ -396,18 +449,25 @@ def extractRvalBinaryITree? {Eff : Effect.{0}} (krate : Crate) (opaqueAdts : Lis
       | _ => none
     | _ => none
 
-def extractRvalAggITree? {Eff : Effect.{0}} (krate : Crate) (opaqueAdts : List TypeDeclId)
+def extractRvalBinaryITree? {Eff : Effect.{0}} (krate : Crate) (opaqueAdts : List TypeDeclId)
     {fd : FunDecl} (ctx : PolyTyCtx Eff krate fd) (Ω : SymState)
-    (kind : AggregateKind) (ops : List Operand) (destTy? : Option SymTy) :
+    (binop : BinOp) (lhs rhs : Operand) (destTy? : Option SymTy) :
     Option (SymVal × Σ τ : SymTy, SymState × (SymExecEnv ctx → ITree (termE ⊕ₑ Eff) (SymExecEnv ctx × ctx.carrier τ))) :=
+  (extractRvalBinaryRangeITree? krate opaqueAdts ctx Ω.freshSym Ω binop lhs rhs destTy?).map
+    fun (v, ⟨τ, Ω', _, it⟩) => (v, ⟨τ, Ω', it⟩)
+
+def extractRvalAggRangeITree? {Eff : Effect.{0}} (krate : Crate) (opaqueAdts : List TypeDeclId)
+    {fd : FunDecl} (ctx : PolyTyCtx Eff krate fd) (nextSym : SymId) (Ω : SymState)
+    (kind : AggregateKind) (ops : List Operand) (destTy? : Option SymTy) :
+    Option (SymVal × Σ τ : SymTy, SymState × SymId × (SymExecEnv ctx → ITree (termE ⊕ₑ Eff) (SymExecEnv ctx × ctx.carrier τ))) :=
   match kind with
   | .Adt tref none none =>
     match tref.builtin with
     | some (.Tuple _) =>
       match destTy? with
       | some (.tuple τs) =>
-        (extractOperandsITree? krate opaqueAdts ctx Ω ops τs).map fun (vs, Ω', it_ops) =>
-          (.tuple vs, ⟨.tuple τs, Ω', fun env => do
+        (extractOperandsRangeITree? krate opaqueAdts ctx nextSym Ω ops τs).map fun (vs, Ω', s₁, it_ops) =>
+          (.tuple vs, ⟨.tuple τs, Ω', s₁, fun env => do
             let (env', tup) ← it_ops env
             pure (env', cast (ctx.carrier_tuple τs).symm tup)⟩)
       | _ => none
@@ -419,8 +479,8 @@ def extractRvalAggITree? {Eff : Effect.{0}} (krate : Crate) (opaqueAdts : List T
         if tid != tref.id then none
         else match structAdtFields? krate opaqueAdts tid rs ts cs trs ctx.aliasFuel with
         | some (none, fieldTys) =>
-          (extractOperandsITree? krate opaqueAdts ctx Ω ops fieldTys).map fun (vs, Ω', it_ops) =>
-            (.tuple vs, ⟨.adt tid rs ts cs trs, Ω', fun env => do
+          (extractOperandsRangeITree? krate opaqueAdts ctx nextSym Ω ops fieldTys).map fun (vs, Ω', s₁, it_ops) =>
+            (.tuple vs, ⟨.adt tid rs ts cs trs, Ω', s₁, fun env => do
               let (env', tup) ← it_ops env
               match ctx.adtCodec.packStruct? tid rs ts cs trs fieldTys tup with
               | some a => pure (env', a)
@@ -436,8 +496,8 @@ def extractRvalAggITree? {Eff : Effect.{0}} (krate : Crate) (opaqueAdts : List T
       if tid != tref.id then none
       else match enumAdtVariantFields? krate opaqueAdts tid rs ts cs trs vid none ctx.aliasFuel with
       | some (vd, fieldTys) =>
-        (extractOperandsITree? krate opaqueAdts ctx Ω ops fieldTys).map fun (vs, Ω', it_ops) =>
-          (.variant tid vid vd.discriminant.value vs, ⟨.adt tid rs ts cs trs, Ω', fun env => do
+        (extractOperandsRangeITree? krate opaqueAdts ctx nextSym Ω ops fieldTys).map fun (vs, Ω', s₁, it_ops) =>
+          (.variant tid vid vd.discriminant.value vs, ⟨.adt tid rs ts cs trs, Ω', s₁, fun env => do
             let (env', tup) ← it_ops env
             match ctx.adtCodec.packVariant? tid rs ts cs trs vid fieldTys tup with
             | some a => pure (env', a)
@@ -448,9 +508,9 @@ def extractRvalAggITree? {Eff : Effect.{0}} (krate : Crate) (opaqueAdts : List T
     match (SymTy.ofLLBCTy? krate ctx.aliasFuel llbcElem 0).map
         (fun (x : SymTy) => x.substRegion RegionVar.normalizeSig) with
     | some elemTy =>
-      (extractOperandsITree? krate opaqueAdts ctx Ω ops (List.replicate ops.length elemTy)).map
-        fun (vs, Ω', it_ops) =>
-          (.array elemTy vs, ⟨.array elemTy ops.length, Ω', fun env => do
+      (extractOperandsRangeITree? krate opaqueAdts ctx nextSym Ω ops (List.replicate ops.length elemTy)).map
+        fun (vs, Ω', s₁, it_ops) =>
+          (.array elemTy vs, ⟨.array elemTy ops.length, Ω', s₁, fun env => do
             let (env', tup) ← it_ops env
             have heq : (List.replicate ops.length elemTy).map ctx.carrier = List.replicate ops.length (ctx.carrier elemTy) :=
               List.map_replicate
@@ -459,18 +519,25 @@ def extractRvalAggITree? {Eff : Effect.{0}} (krate : Crate) (opaqueAdts : List T
     | none => none
   | _ => none
 
-def extractRvalDiscLenRepITree? {Eff : Effect.{0}} (krate : Crate) (opaqueAdts : List TypeDeclId)
+def extractRvalAggITree? {Eff : Effect.{0}} (krate : Crate) (opaqueAdts : List TypeDeclId)
     {fd : FunDecl} (ctx : PolyTyCtx Eff krate fd) (Ω : SymState)
-    (rv : Rvalue) (destTy? : Option SymTy) :
+    (kind : AggregateKind) (ops : List Operand) (destTy? : Option SymTy) :
     Option (SymVal × Σ τ : SymTy, SymState × (SymExecEnv ctx → ITree (termE ⊕ₑ Eff) (SymExecEnv ctx × ctx.carrier τ))) :=
+  (extractRvalAggRangeITree? krate opaqueAdts ctx Ω.freshSym Ω kind ops destTy?).map
+    fun (v, ⟨τ, Ω', _, it⟩) => (v, ⟨τ, Ω', it⟩)
+
+def extractRvalDiscLenRepRangeITree? {Eff : Effect.{0}} (krate : Crate) (opaqueAdts : List TypeDeclId)
+    {fd : FunDecl} (ctx : PolyTyCtx Eff krate fd) (nextSym : SymId) (Ω : SymState)
+    (rv : Rvalue) (destTy? : Option SymTy) :
+    Option (SymVal × Σ τ : SymTy, SymState × SymId × (SymExecEnv ctx → ITree (termE ⊕ₑ Eff) (SymExecEnv ctx × ctx.carrier τ))) :=
   match rv with
   | .Discriminant pl =>
     let it : IntegerTy := match destTy? with
       | some (.scalar (.Integer it')) => it'
       | _ => .Signed .Isize
-    match extractPlaceExprITree? krate opaqueAdts ctx Ω pl with
+    match extractPlaceExprRangeITree? krate opaqueAdts ctx nextSym Ω pl with
     | none => none
-    | some (sp, Ω₁, it_pl) =>
+    | some (sp, Ω₁, s_pl, it_pl) =>
       if !dagPrep_checkPlaceBounds Ω₁ sp then none
       else match resolvePlaceRead? Ω₁ sp 16 with
       | none => none
@@ -485,15 +552,15 @@ def extractRvalDiscLenRepITree? {Eff : Effect.{0}} (krate : Crate) (opaqueAdts :
             | some adtTy =>
               if valMatchesErasedTy krate opaqueAdts (.variant tyId vid disc fs) adtTy then
                 (intToIntegerCarrier? ctx it disc).map fun a_d =>
-                  (.int it disc, ⟨.scalar (.Integer it), Ω₁, fun env => do
+                  (.int it disc, ⟨.scalar (.Integer it), Ω₁, s_pl, fun env => do
                     let env₁ ← it_pl env
                     pure (env₁, a_d)⟩)
               else none
             | none => none
           | .sym σ (.adt id rs ts cs trs) | .symB σ (.adt id rs ts cs trs) =>
             if valMatchesErasedTy krate opaqueAdts (.sym σ (.adt id rs ts cs trs)) (.adt id rs ts cs trs) then
-              let σ_d := Ω₁.freshSym
-              some (.sym σ_d (.scalar (.Integer it)), ⟨.scalar (.Integer it), Ω₁, fun env => do
+              let σ_d := s_pl
+              some (.sym σ_d (.scalar (.Integer it)), ⟨.scalar (.Integer it), Ω₁, s_pl + 1, fun env => do
                 let env₁ ← it_pl env
                 match env₁.vals σ (.adt id rs ts cs trs) with
                 | none => Aeneas.ITree.ub "missing sym enum"
@@ -506,10 +573,10 @@ def extractRvalDiscLenRepITree? {Eff : Effect.{0}} (krate : Crate) (opaqueAdts :
                     | some a_d => pure (env₁.insertVal σ_d (.scalar (.Integer it)) a_d, a_d)⟩)
             else none
           | _ => none
-  | .Len pl _ _ =>
-    match extractPlaceExprITree? krate opaqueAdts ctx Ω pl with
+  | .Len pl _ sz? =>
+    match extractPlaceExprRangeITree? krate opaqueAdts ctx nextSym Ω pl with
     | none => none
-    | some (sp, Ω₁, it_pl) =>
+    | some (sp, Ω₁, s_pl, it_pl) =>
       if !dagPrep_checkPlaceBounds Ω₁ sp then none
       else match resolvePlaceRead? Ω₁ sp 16 with
       | none => none
@@ -517,18 +584,19 @@ def extractRvalDiscLenRepITree? {Eff : Effect.{0}} (krate : Crate) (opaqueAdts :
         if !t.isHoleTarget then none
         else match t.read? Ω₁, placeSymTy? krate ctx.aliasFuel pl with
         | some v_raw, some (.array elemTy len) =>
-          if valMatchesErasedTy krate opaqueAdts v_raw.stripLoans (.array elemTy len) then
-            some (.int (.Unsigned .Usize) len, ⟨.scalar (.Integer (.Unsigned .Usize)), Ω₁, fun env => do
+          let szOk := match sz? with | some c => constNatVal? c == some len | none => false
+          if szOk && valMatchesErasedTy krate opaqueAdts v_raw.stripLoans (.array elemTy len) then
+            some (.int (.Unsigned .Usize) len, ⟨.scalar (.Integer (.Unsigned .Usize)), Ω₁, s_pl, fun env => do
               let env₁ ← it_pl env
               let a_len ← natToUsizeCarrierITree ctx len
               pure (env₁, a_len)⟩)
           else none
         | some v_raw, some (.slice elemTy) =>
-          if valMatchesErasedTy krate opaqueAdts v_raw.stripLoans (.slice elemTy) &&
+          if sz?.isNone && valMatchesErasedTy krate opaqueAdts v_raw.stripLoans (.slice elemTy) &&
              dagPrep_canEvalFn krate opaqueAdts Ω₁ ctx.aliasFuel 32 v_raw.stripLoans (.slice elemTy) then
-            let σ_len := Ω₁.freshSym
+            let σ_len := s_pl
             let valOf := fun env : SymExecEnv ctx => evalSymValFn? krate opaqueAdts ctx Ω₁ env.vals 32 v_raw.stripLoans (.slice elemTy)
-            some (.sym σ_len (.scalar (.Integer (.Unsigned .Usize))), ⟨.scalar (.Integer (.Unsigned .Usize)), Ω₁, fun env => do
+            some (.sym σ_len (.scalar (.Integer (.Unsigned .Usize))), ⟨.scalar (.Integer (.Unsigned .Usize)), Ω₁, s_pl + 1, fun env => do
               let env₁ ← it_pl env
               match valOf env₁ with
               | none => Aeneas.ITree.ub "missing sym slice"
@@ -542,21 +610,43 @@ def extractRvalDiscLenRepITree? {Eff : Effect.{0}} (krate : Crate) (opaqueAdts :
     match constNatVal? cnt with
     | none => none
     | some n =>
-      match extractOperandITree? krate opaqueAdts ctx Ω op with
+      match extractOperandRangeITree? krate opaqueAdts ctx nextSym Ω op with
       | none => none
-      | some (v, ⟨elemTy, Ω', it_op⟩) =>
-        if n ≤ 1 then
-          some (.array elemTy (List.replicate n v), ⟨.array elemTy n, Ω', fun env => do
+      | some (v, ⟨elemTy, Ω', s_op, it_op⟩) =>
+        if n == 1 then
+          some (.array elemTy [v], ⟨.array elemTy n, Ω', s_op, fun env => do
             let (env', a) ← it_op env
             pure (env'.withVals id, cast (ctx.carrier_array elemTy n).symm (List.replicate n a))⟩)
-        else if dagPrep_isAlwaysCopyable elemTy 16 then
-          (dagPrep_refreshCopyVal?.dagPrep_refreshCopyList? Ω'.freshSym (List.replicate n v)).map
-            fun (vs, _, _) =>
-              let upd := tebApplyCopyUpd.tebApplyCopyUpdList ctx Ω'.freshSym (List.replicate n v)
-              (.array elemTy vs, ⟨.array elemTy n, Ω', fun env => do
+        else if dagPrep_isAlwaysCopyable elemTy 16 && op.isNonMoving then
+          (dagPrep_refreshCopyVal?.dagPrep_refreshCopyList? s_op (List.replicate n v)).map
+            fun (vs, _, s₁) =>
+              let upd := tebApplyCopyUpd.tebApplyCopyUpdList ctx s_op (List.replicate n v)
+              (.array elemTy vs, ⟨.array elemTy n, Ω', s₁, fun env => do
                 let (env', a) ← it_op env
                 pure (env'.withVals upd, cast (ctx.carrier_array elemTy n).symm (List.replicate n a))⟩)
         else none
+  | _ => none
+
+def extractRvalDiscLenRepITree? {Eff : Effect.{0}} (krate : Crate) (opaqueAdts : List TypeDeclId)
+    {fd : FunDecl} (ctx : PolyTyCtx Eff krate fd) (Ω : SymState)
+    (rv : Rvalue) (destTy? : Option SymTy) :
+    Option (SymVal × Σ τ : SymTy, SymState × (SymExecEnv ctx → ITree (termE ⊕ₑ Eff) (SymExecEnv ctx × ctx.carrier τ))) :=
+  (extractRvalDiscLenRepRangeITree? krate opaqueAdts ctx Ω.freshSym Ω rv destTy?).map
+    fun (v, ⟨τ, Ω', _, it⟩) => (v, ⟨τ, Ω', it⟩)
+
+/-- Computable `EvalRvalRange` `ITree` extractor mirroring `dagPrep_evalRvalRange?`. -/
+def extractRvalRangeITree? {Eff : Effect.{0}} (krate : Crate) (opaqueAdts : List TypeDeclId)
+    {fd : FunDecl} (ctx : PolyTyCtx Eff krate fd) (nextSym : SymId) (Ω : SymState) (rv : Rvalue)
+    (destTy? : Option SymTy := none) :
+    Option (SymVal × Σ τ : SymTy, SymState × SymId × (SymExecEnv ctx → ITree (termE ⊕ₑ Eff) (SymExecEnv ctx × ctx.carrier τ))) :=
+  match rv with
+  | .Use op _ => extractOperandRangeITree? krate opaqueAdts ctx nextSym Ω op
+  | .Ref pl bk => extractRvalRefRangeITree? krate opaqueAdts ctx nextSym Ω pl bk destTy?
+  | .UnaryOp unop op => extractRvalUnaryRangeITree? krate opaqueAdts ctx nextSym Ω unop op destTy?
+  | .BinaryOp binop lhs rhs => extractRvalBinaryRangeITree? krate opaqueAdts ctx nextSym Ω binop lhs rhs destTy?
+  | .Aggregate kind ops => extractRvalAggRangeITree? krate opaqueAdts ctx nextSym Ω kind ops destTy?
+  | .Discriminant _ | .Len _ _ _ | .Repeat _ _ _ =>
+    extractRvalDiscLenRepRangeITree? krate opaqueAdts ctx nextSym Ω rv destTy?
   | _ => none
 
 /-- Computable `EvalRval` `ITree` extractor mirroring `dagPrep_evalRval?`. -/
@@ -564,76 +654,34 @@ def extractRvalITree? {Eff : Effect.{0}} (krate : Crate) (opaqueAdts : List Type
     {fd : FunDecl} (ctx : PolyTyCtx Eff krate fd) (Ω : SymState) (rv : Rvalue)
     (destTy? : Option SymTy := none) :
     Option (SymVal × Σ τ : SymTy, SymState × (SymExecEnv ctx → ITree (termE ⊕ₑ Eff) (SymExecEnv ctx × ctx.carrier τ))) :=
-  match rv with
-  | .Use op _ => extractOperandITree? krate opaqueAdts ctx Ω op
-  | .Ref pl bk => extractRvalRefITree? krate opaqueAdts ctx Ω pl bk destTy?
-  | .UnaryOp unop op => extractRvalUnaryITree? krate opaqueAdts ctx Ω unop op destTy?
-  | .BinaryOp binop lhs rhs => extractRvalBinaryITree? krate opaqueAdts ctx Ω binop lhs rhs destTy?
-  | .Aggregate kind ops => extractRvalAggITree? krate opaqueAdts ctx Ω kind ops destTy?
-  | .Discriminant _ | .Len _ _ _ | .Repeat _ _ _ =>
-    extractRvalDiscLenRepITree? krate opaqueAdts ctx Ω rv destTy?
-  | _ => none
+  (extractRvalRangeITree? krate opaqueAdts ctx Ω.freshSym Ω rv destTy?).map fun (v, ⟨τ, Ω', _, it⟩) => (v, ⟨τ, Ω', it⟩)
 
-private theorem extractRvalRefITree?_sound {Eff : Effect.{0}} {krate : Crate} {opaqueAdts : List TypeDeclId}
+private theorem extractRvalRefRangeITree?_sound {Eff : Effect.{0}} {krate : Crate} {opaqueAdts : List TypeDeclId}
     {fd : FunDecl} (ctx : PolyTyCtx Eff krate fd) {sglob : StaticGlobalSig Eff krate fd ctx}
-    {Ω Ω' : SymState} {pl : MiniRust.LLBC.Place} {bk : BorrowKind} {destTy? : Option SymTy}
+    {s₀ s₁ : SymId} {Ω Ω' : SymState} {pl : MiniRust.LLBC.Place} {bk : BorrowKind} {destTy? : Option SymTy}
     {v : SymVal} {τ : SymTy}
     (hsglob : StaticGlobalSigValid Ω sglob)
-    (h : dagPrep_evalRval? krate opaqueAdts ctx.aliasFuel Ω (.Ref pl bk) destTy? = some (v, τ, Ω')) :
+    (hfr : ∀ σ, s₀ ≤ σ → Ω.SymFresh σ)
+    (h : dagPrep_evalRvalRange? krate opaqueAdts ctx.aliasFuel s₀ Ω (.Ref pl bk) destTy? = some (v, τ, Ω', s₁)) :
+    StaticLoansMono Ω Ω' ∧ s₀ ≤ s₁ ∧ (∀ σ, s₁ ≤ σ → Ω'.SymFresh σ) ∧
     ∃ it,
-      extractRvalRefITree? krate opaqueAdts ctx Ω pl bk destTy? = some (v, ⟨τ, Ω', it⟩) ∧
-      StaticLoansMono Ω Ω' ∧ EvalRval krate opaqueAdts ctx sglob Ω (.Ref pl bk) v τ Ω' it := by
+      extractRvalRefRangeITree? krate opaqueAdts ctx s₀ Ω pl bk destTy? = some (v, ⟨τ, Ω', s₁, it⟩) ∧
+      EvalRvalRange krate opaqueAdts ctx sglob s₀ s₁ Ω (.Ref pl bk) v τ Ω' it := by
   cases bk with
   | Shared =>
-    dsimp only [dagPrep_evalRval?] at h
-    cases hp : dagPrep_evalPlaceExpr? krate opaqueAdts ctx.aliasFuel Ω pl with
+    dsimp only [dagPrep_evalRvalRange?] at h
+    cases hp : dagPrep_evalPlaceExprRange? krate opaqueAdts ctx.aliasFuel s₀ Ω pl with
     | none => rw [hp] at h; cases h
     | some p =>
-      rcases p with ⟨sp, Ω₁⟩; rw [hp] at h; dsimp only at h
+      rcases p with ⟨sp, Ω₁, s_pl⟩; rw [hp] at h; dsimp only at h
       obtain ⟨hbnd', h⟩ := dp_ite_none_some h
       have hbnd : dagPrep_checkPlaceBounds Ω₁ sp = true := by cases hbc : dagPrep_checkPlaceBounds Ω₁ sp <;> simp_all
-      obtain ⟨itp, hexp, hm₁, hev₁⟩ := extractPlaceExprITree?_sound ctx hsglob hp
+      obtain ⟨hle₁, hfr₁, itp, hexp, hm₁, hev₁⟩ := extractPlaceExprRangeITree?_sound ctx hsglob hfr hp
       have hs₁ := StaticGlobalSigValid.mono hsglob hm₁
       let ρ := match destTy? with | some (.ref r _ .Shared) => r | _ => .erased
-      have hbody : (match resolvePlaceRead? Ω₁ sp 16 with
-          | some t =>
-            if !t.isHoleTarget then none
-            else match t.read? Ω₁, placeSymTy? krate ctx.aliasFuel pl with
-            | some (.loanShr ℓ snap), some ty_pl =>
-              let ty := match destTy? with | some (.ref _ t_d .Shared) => t_d | _ => ty_pl
-              if ty.eqUpToRegions ty_pl && valMatchesErasedTy krate opaqueAdts snap ty &&
-                 dagPrep_canEvalFn krate opaqueAdts Ω₁ ctx.aliasFuel 32 snap ty then
-                (some (.borrowShr ℓ ty, .ref ρ ty .Shared, Ω₁) : Option (SymVal × SymTy × SymState))
-              else none
-            | _, _ => none
-          | none => none).orElse (fun _ =>
-          match resolvePlace? Ω₁ sp 16 with
-          | none => none
-          | some hHole =>
-            if !hHole.hasPhysicalPlace || hHole.insideLoanShr then none
-            else match hHole.read? Ω₁, placeSymTy? krate ctx.aliasFuel pl with
-            | some v₀, some ty_pl =>
-              let ty := match destTy? with | some (.ref _ t_d .Shared) => t_d | _ => ty_pl
-              if ty.eqUpToRegions ty_pl && valMatchesErasedTy krate opaqueAdts v₀ ty &&
-                 !v₀.isLoanShr && !v₀.hasLoans && v₀.srHasNoBot && !v₀.hasResBorrow &&
-                 !v₀.hasIgnored && v₀.hasNoSymB &&
-                 dagPrep_canEvalFn krate opaqueAdts Ω₁ ctx.aliasFuel 32 v₀ ty then
-                let ℓ := Ω₁.freshLoan
-                (hHole.write? Ω₁ (.loanShr ℓ v₀)).map fun Ω' => (.borrowShr ℓ ty, .ref ρ ty .Shared, Ω')
-              else none
-            | _, _ => none) = some (v, τ, Ω') := h
-      cases hreuse : (match resolvePlaceRead? Ω₁ sp 16 with
-          | some t =>
-            if !t.isHoleTarget then none
-            else match t.read? Ω₁, placeSymTy? krate ctx.aliasFuel pl with
-            | some (.loanShr ℓ snap), some ty_pl =>
-              let ty := match destTy? with | some (.ref _ t_d .Shared) => t_d | _ => ty_pl
-              if ty.eqUpToRegions ty_pl && valMatchesErasedTy krate opaqueAdts snap ty &&
-                 dagPrep_canEvalFn krate opaqueAdts Ω₁ ctx.aliasFuel 32 snap ty then
-                (some (.borrowShr ℓ ty, .ref ρ ty .Shared, Ω₁) : Option (SymVal × SymTy × SymState))
-              else none
-            | _, _ => none
-          | none => none) with
+      simp only [Option.map_eq_some_iff, Prod.mk.injEq] at h
+      rcases h with ⟨⟨v₀, τ₀, Ω₀⟩, hbody, rfl, rfl, rfl, rfl⟩
+      cases hreuse : dagPrep_evalRefSharedReuse? krate opaqueAdts ctx.aliasFuel Ω₁ sp pl destTy? with
       | none =>
         rw [hreuse, Option.orElse_none] at hbody
         have hreN : extractRefSharedReuseITree? krate opaqueAdts ctx Ω₁ sp pl destTy? itp = none := by
@@ -641,6 +689,7 @@ private theorem extractRvalRefITree?_sound {Eff : Effect.{0}} {krate : Crate} {o
           cases hrr : resolvePlaceRead? Ω₁ sp 16 with
           | none => rfl
           | some t =>
+            dsimp only [dagPrep_evalRefSharedReuse?] at hreuse
             rw [hrr] at hreuse; dsimp only at hreuse ⊢
             cases htc : t.isHoleTarget
             · rfl
@@ -657,6 +706,7 @@ private theorem extractRvalRefITree?_sound {Eff : Effect.{0}} {krate : Crate} {o
                     dsimp only at hreuse ⊢
                     split at hreuse <;> simp_all
                   | _ => rfl
+        dsimp only [dagPrep_evalRefSharedAlloc?] at hbody
         cases hres : resolvePlace? Ω₁ sp 16 with
         | none => rw [hres] at hbody; cases hbody
         | some hHole =>
@@ -677,19 +727,23 @@ private theorem extractRvalRefITree?_sound {Eff : Effect.{0}} {krate : Crate} {o
               simp only [Option.map_eq_some_iff, Prod.mk.injEq] at hbody
               rcases hbody with ⟨Ωw, hw, rfl, rfl, rfl⟩
               have hval := evalSymValFn?_spec hs₁ hcan
-              refine ⟨_, ?_, hm₁.trans (staticLoans_eq_imp_mono (SymHole.write?_staticLoans_eq hw)),
+              have hfrW : ∀ σ, s_pl ≤ σ → Ωw.SymFresh σ := fun σ hs =>
+                symHole_write?_symFresh_of_sub hread hw
+                  (fun hm => by simp only [symsInVal, collectInVal_loanShr] at hm; exact hm) (hfr₁ σ hs)
+              refine ⟨hm₁.trans (staticLoans_eq_imp_mono (SymHole.write?_staticLoans_eq hw)), hle₁, hfrW, _, ?_,
                 .refSharedAlloc (fun env => evalSymValFn? krate opaqueAdts ctx Ω₁ env.vals 32 v₀ _)
                   hev₁ (dagPrep_checkPlaceBounds_sound hbnd) (resolvePlace?_sound hres)
                   hcond1'.1 hcond1'.2 hread ⟨ty_pl, hplTy, heqTy⟩ htym hnlS hnl hnb hnr hni hnsb
                   Ω₁.freshLoan_isFresh hw (fun env a => hval env.vals a)⟩
-              dsimp only [extractRvalRefITree?]
+              dsimp only [extractRvalRefRangeITree?]
               rw [hexp]; simp only [hbnd, Bool.not_true, Bool.false_eq_true, ↓reduceIte, hreN, Option.orElse_none]
               dsimp only [extractRefSharedAllocITree?]
               rw [hres]; simp only [hcond1'.1, hcond1'.2, Bool.not_true, Bool.false_eq_true, Bool.or_self, ↓reduceIte,
-                hread, hplTy, heqTy, htym, hnlS, Bool.not_false, hnl, hnb, hnr, hni, hnsb, hcan, Bool.and_self, hw,
-                Option.map_some]; rfl
+                hread, hplTy, hnlS, Bool.not_false, hnl, hnb, hnr, hni, hnsb, hw]
+              erw [heqTy, htym, hcan]; rfl
       | some r =>
         rw [hreuse, Option.orElse_some, Option.some.injEq] at hbody; subst hbody
+        dsimp only [dagPrep_evalRefSharedReuse?] at hreuse
         cases hresR : resolvePlaceRead? Ω₁ sp 16 with
         | none => rw [hresR] at hreuse; cases hreuse
         | some t =>
@@ -711,22 +765,22 @@ private theorem extractRvalRefITree?_sound {Eff : Effect.{0}} {krate : Crate} {o
                 simp only [Option.some.injEq, Prod.mk.injEq] at hreuse
                 rcases hreuse with ⟨rfl, rfl, rfl⟩
                 have hval := evalSymValFn?_spec hs₁ hcan
-                refine ⟨_, ?_, hm₁, .refSharedReuse
+                refine ⟨hm₁, hle₁, hfr₁, _, ?_, .refSharedReuse
                   (fun env => evalSymValFn? krate opaqueAdts ctx Ω₁ env.vals 32 snap _)
                   hev₁ (dagPrep_checkPlaceBounds_sound hbnd) (resolvePlaceRead?_sound hresR)
                   ht hrt ⟨ty_pl, hplTy, heqTy⟩ htym (fun env a => hval env.vals a)⟩
-                dsimp only [extractRvalRefITree?]
+                dsimp only [extractRvalRefRangeITree?]
                 rw [hexp]; simp only [hbnd, Bool.not_true, Bool.false_eq_true, ↓reduceIte]
                 dsimp only [extractRefSharedReuseITree?]
-                rw [hresR]; simp only [ht, Bool.not_true, Bool.false_eq_true, ↓reduceIte, hrt, hplTy,
-                  heqTy, htym, hcan, Bool.and_self, Option.orElse_some]; rfl
+                rw [hresR]; simp only [ht, Bool.not_true, Bool.false_eq_true, ↓reduceIte, hrt, hplTy]
+                erw [heqTy, htym, hcan]; rfl
             | _ => rw [hrt] at hreuse; cases placeSymTy? krate ctx.aliasFuel pl <;> simp_all
   | Mut | UniqueImmutable =>
-    dsimp only [dagPrep_evalRval?] at h
-    cases hp : dagPrep_evalPlaceExpr? krate opaqueAdts ctx.aliasFuel Ω pl with
+    dsimp only [dagPrep_evalRvalRange?] at h
+    cases hp : dagPrep_evalPlaceExprRange? krate opaqueAdts ctx.aliasFuel s₀ Ω pl with
     | none => rw [hp] at h; cases h
     | some p =>
-      rcases p with ⟨sp, Ω₁⟩; rw [hp] at h; dsimp only at h
+      rcases p with ⟨sp, Ω₁, s_pl⟩; rw [hp] at h; dsimp only at h
       obtain ⟨hbnd', h⟩ := dp_ite_none_some h
       have hbnd : dagPrep_checkPlaceBounds Ω₁ sp = true := by cases hbc : dagPrep_checkPlaceBounds Ω₁ sp <;> simp_all
       cases hres : resolvePlace? Ω₁ sp 16 with
@@ -748,26 +802,29 @@ private theorem extractRvalRefITree?_sound {Eff : Effect.{0}} {krate : Crate} {o
             simp only [Bool.and_eq_true, Bool.not_eq_true'] at hcond2
             rcases hcond2 with ⟨⟨⟨⟨⟨⟨heqTy, htym⟩, hnl⟩, hnb⟩, hnr⟩, hni⟩, hcan⟩
             simp only [Option.map_eq_some_iff, Prod.mk.injEq] at h
-            rcases h with ⟨Ωw, hw, rfl, rfl, rfl⟩
-            obtain ⟨itp, hexp, hm₁, hev₁⟩ := extractPlaceExprITree?_sound ctx hsglob hp
+            rcases h with ⟨Ωw, hw, rfl, rfl, rfl, rfl⟩
+            obtain ⟨hle₁, hfr₁, itp, hexp, hm₁, hev₁⟩ := extractPlaceExprRangeITree?_sound ctx hsglob hfr hp
             have hval := evalSymValFn?_spec (StaticGlobalSigValid.mono hsglob hm₁) hcan
-            refine ⟨_, ?_, hm₁.trans (staticLoans_eq_imp_mono (SymHole.write?_staticLoans_eq hw)),
+            have hfrW : ∀ σ, s_pl ≤ σ → Ωw.SymFresh σ := fun σ hs =>
+              symHole_write?_symFresh_of_sub hread hw
+                (fun hm => by simp [symsInVal, collectInVal] at hm) (hfr₁ σ hs)
+            refine ⟨hm₁.trans (staticLoans_eq_imp_mono (SymHole.write?_staticLoans_eq hw)), hle₁, hfrW, _, ?_,
               .refMut (fun env => evalSymValFn? krate opaqueAdts ctx Ω₁ env.vals 32 v₀ _)
                 (by first | exact .inl rfl | exact .inr rfl)
                 hev₁ (dagPrep_checkPlaceBounds_sound hbnd) (resolvePlace?_sound hres)
                 hcond1'.1 hcond1'.2.1 hcond1'.2.2 hread ⟨ty_pl, hplTy, heqTy⟩ htym hnl hnb hnr hni
                 Ω₁.freshLoan_isFresh hw (fun env a => hval env.vals a)⟩
-            dsimp only [extractRvalRefITree?]
+            dsimp only [extractRvalRefRangeITree?]
             rw [hexp]; simp only [hbnd, Bool.not_true, Bool.false_eq_true, ↓reduceIte, hres,
               hcond1'.1, hcond1'.2.1, hcond1'.2.2, Bool.or_self, hread, hplTy,
               hnl, Bool.not_false, hnb, hnr, hni]
             erw [heqTy, htym, hcan, hw]; rfl
   | TwoPhaseMut =>
-    dsimp only [dagPrep_evalRval?] at h
-    cases hp : dagPrep_evalPlaceExpr? krate opaqueAdts ctx.aliasFuel Ω pl with
+    dsimp only [dagPrep_evalRvalRange?] at h
+    cases hp : dagPrep_evalPlaceExprRange? krate opaqueAdts ctx.aliasFuel s₀ Ω pl with
     | none => rw [hp] at h; cases h
     | some p =>
-      rcases p with ⟨sp, Ω₁⟩; rw [hp] at h; dsimp only at h
+      rcases p with ⟨sp, Ω₁, s_pl⟩; rw [hp] at h; dsimp only at h
       obtain ⟨hbnd', h⟩ := dp_ite_none_some h
       have hbnd : dagPrep_checkPlaceBounds Ω₁ sp = true := by cases hbc : dagPrep_checkPlaceBounds Ω₁ sp <;> simp_all
       cases hres : resolvePlace? Ω₁ sp 16 with
@@ -789,25 +846,28 @@ private theorem extractRvalRefITree?_sound {Eff : Effect.{0}} {krate : Crate} {o
             simp only [Bool.and_eq_true, Bool.not_eq_true'] at hcond2
             rcases hcond2 with ⟨⟨⟨⟨⟨⟨⟨heqTy, htym⟩, hnlS⟩, hnl⟩, hnb⟩, hnr⟩, hni⟩, hcan⟩
             simp only [Option.map_eq_some_iff, Prod.mk.injEq] at h
-            rcases h with ⟨Ωw, hw, rfl, rfl, rfl⟩
-            obtain ⟨itp, hexp, hm₁, hev₁⟩ := extractPlaceExprITree?_sound ctx hsglob hp
+            rcases h with ⟨Ωw, hw, rfl, rfl, rfl, rfl⟩
+            obtain ⟨hle₁, hfr₁, itp, hexp, hm₁, hev₁⟩ := extractPlaceExprRangeITree?_sound ctx hsglob hfr hp
             have hval := evalSymValFn?_spec (StaticGlobalSigValid.mono hsglob hm₁) hcan
-            refine ⟨_, ?_, hm₁.trans (staticLoans_eq_imp_mono (SymHole.write?_staticLoans_eq hw)),
+            have hfrW : ∀ σ, s_pl ≤ σ → Ωw.SymFresh σ := fun σ hs =>
+              symHole_write?_symFresh_of_sub hread hw
+                (fun hm => by simp only [symsInVal, collectInVal_loanShr] at hm; exact hm) (hfr₁ σ hs)
+            refine ⟨hm₁.trans (staticLoans_eq_imp_mono (SymHole.write?_staticLoans_eq hw)), hle₁, hfrW, _, ?_,
               .refTwoPhase (fun env => evalSymValFn? krate opaqueAdts ctx Ω₁ env.vals 32 v₀ _)
                 hev₁ (dagPrep_checkPlaceBounds_sound hbnd) (resolvePlace?_sound hres)
                 hcond1'.1 hcond1'.2.1 hcond1'.2.2 hread ⟨ty_pl, hplTy, heqTy⟩ htym hnlS hnl hnb hnr hni
                 Ω₁.freshLoan_isFresh hw (fun env a => hval env.vals a)⟩
-            dsimp only [extractRvalRefITree?]
+            dsimp only [extractRvalRefRangeITree?]
             rw [hexp]; simp only [hbnd, Bool.not_true, Bool.false_eq_true, ↓reduceIte, hres,
               hcond1'.1, hcond1'.2.1, hcond1'.2.2, Bool.or_self, hread, hplTy,
               hnlS, Bool.not_false, hnl, hnb, hnr, hni]
             erw [heqTy, htym, hcan, hw]; rfl
   | Shallow | Fake =>
-    dsimp only [dagPrep_evalRval?] at h
-    cases hp : dagPrep_evalPlaceExpr? krate opaqueAdts ctx.aliasFuel Ω pl with
+    dsimp only [dagPrep_evalRvalRange?] at h
+    cases hp : dagPrep_evalPlaceExprRange? krate opaqueAdts ctx.aliasFuel s₀ Ω pl with
     | none => rw [hp] at h; cases h
     | some p =>
-      rcases p with ⟨sp, Ω₁⟩; rw [hp] at h; dsimp only at h
+      rcases p with ⟨sp, Ω₁, s_pl⟩; rw [hp] at h; dsimp only at h
       obtain ⟨hbnd', h⟩ := dp_ite_none_some h
       have hbnd : dagPrep_checkPlaceBounds Ω₁ sp = true := by cases hbc : dagPrep_checkPlaceBounds Ω₁ sp <;> simp_all
       cases hres : resolvePlaceRead? Ω₁ sp 16 with
@@ -827,30 +887,32 @@ private theorem extractRvalRefITree?_sound {Eff : Effect.{0}} {krate : Crate} {o
             simp only [Bool.and_eq_true] at hcond
             rcases hcond with ⟨⟨⟨heqTy, htym⟩, hnb⟩, hcan⟩
             simp only [Option.some.injEq, Prod.mk.injEq] at h
-            rcases h with ⟨rfl, rfl, rfl⟩
-            obtain ⟨itp, hexp, hm₁, hev₁⟩ := extractPlaceExprITree?_sound ctx hsglob hp
+            rcases h with ⟨rfl, rfl, rfl, rfl⟩
+            obtain ⟨hle₁, hfr₁, itp, hexp, hm₁, hev₁⟩ := extractPlaceExprRangeITree?_sound ctx hsglob hfr hp
             have hval := evalSymValFn?_spec (StaticGlobalSigValid.mono hsglob hm₁) hcan
-            refine ⟨_, ?_, hm₁, .refFake (fun env => evalSymValFn? krate opaqueAdts ctx Ω₁ env.vals 32 v_raw.stripLoans _)
+            refine ⟨hm₁, hle₁, hfr₁, _, ?_, .refFake (fun env => evalSymValFn? krate opaqueAdts ctx Ω₁ env.vals 32 v_raw.stripLoans _)
               (by first | exact .inl rfl | exact .inr rfl)
               hev₁ (dagPrep_checkPlaceBounds_sound hbnd) (resolvePlaceRead?_sound hres)
               (.hole ht hread rfl htym) ⟨ty_pl, hplTy, heqTy⟩ htym hnb (fun env a => hval env.vals a)⟩
-            dsimp only [extractRvalRefITree?]
+            dsimp only [extractRvalRefRangeITree?]
             rw [hexp]; simp only [hbnd, Bool.not_true, Bool.false_eq_true, ↓reduceIte, hres,
               ht, hread, hplTy, hnb]
             erw [heqTy, htym, hcan]; rfl
 
-private theorem extractRvalUnaryITree?_sound {Eff : Effect.{0}} {krate : Crate} {opaqueAdts : List TypeDeclId}
+private theorem extractRvalUnaryRangeITree?_sound {Eff : Effect.{0}} {krate : Crate} {opaqueAdts : List TypeDeclId}
     {fd : FunDecl} (ctx : PolyTyCtx Eff krate fd) {sglob : StaticGlobalSig Eff krate fd ctx}
-    {Ω Ω' : SymState} {unop : UnOp} {op : Operand} {destTy? : Option SymTy}
+    {s₀ s₁ : SymId} {Ω Ω' : SymState} {unop : UnOp} {op : Operand} {destTy? : Option SymTy}
     {v : SymVal} {τ : SymTy}
     (hsglob : StaticGlobalSigValid Ω sglob)
-    (h : dagPrep_evalRval? krate opaqueAdts ctx.aliasFuel Ω (.UnaryOp unop op) destTy? = some (v, τ, Ω')) :
+    (hfr : ∀ σ, s₀ ≤ σ → Ω.SymFresh σ)
+    (h : dagPrep_evalRvalRange? krate opaqueAdts ctx.aliasFuel s₀ Ω (.UnaryOp unop op) destTy? = some (v, τ, Ω', s₁)) :
+    StaticLoansMono Ω Ω' ∧ s₀ ≤ s₁ ∧ (∀ σ, s₁ ≤ σ → Ω'.SymFresh σ) ∧
     ∃ it,
-      extractRvalUnaryITree? krate opaqueAdts ctx Ω unop op destTy? = some (v, ⟨τ, Ω', it⟩) ∧
-      StaticLoansMono Ω Ω' ∧ EvalRval krate opaqueAdts ctx sglob Ω (.UnaryOp unop op) v τ Ω' it := by
+      extractRvalUnaryRangeITree? krate opaqueAdts ctx s₀ Ω unop op destTy? = some (v, ⟨τ, Ω', s₁, it⟩) ∧
+      EvalRvalRange krate opaqueAdts ctx sglob s₀ s₁ Ω (.UnaryOp unop op) v τ Ω' it := by
   cases unop with
   | Cast kind =>
-    dsimp only [dagPrep_evalRval?] at h
+    dsimp only [dagPrep_evalRvalRange?] at h
     cases hext : extractBoxPlaceAndTy? krate ctx.aliasFuel op with
     | some boxT =>
       rcases boxT with ⟨boxPl, boxSp, innerTy⟩; rw [hext] at h; dsimp only at h
@@ -865,12 +927,13 @@ private theorem extractRvalUnaryITree?_sound {Eff : Effect.{0}} {krate : Crate} 
            else match resolvePlace? Ω boxSp 16 with
            | some h_box =>
              match h_box.read? Ω with
-             | some (.box _) => some (.boxDerefPtr boxSp innerTy, .rawPtr innerTy rk, Ω)
+             | some (.box _) => some (.boxDerefPtr boxSp innerTy, .rawPtr innerTy rk, Ω, s₀)
              | _ => none
-           | none => none) = some (v, τ, Ω') →
+           | none => none) = some (v, τ, Ω', s₁) →
+          StaticLoansMono Ω Ω' ∧ s₀ ≤ s₁ ∧ (∀ σ, s₁ ≤ σ → Ω'.SymFresh σ) ∧
           ∃ it,
-            extractRvalUnaryITree? krate opaqueAdts ctx Ω (.Cast kind) op destTy? = some (v, ⟨τ, Ω', it⟩) ∧
-            StaticLoansMono Ω Ω' ∧ EvalRval krate opaqueAdts ctx sglob Ω (.UnaryOp (.Cast kind) op) v τ Ω' it := fun rk hrk h' => by
+            extractRvalUnaryRangeITree? krate opaqueAdts ctx s₀ Ω (.Cast kind) op destTy? = some (v, ⟨τ, Ω', s₁, it⟩) ∧
+            EvalRvalRange krate opaqueAdts ctx sglob s₀ s₁ Ω (.UnaryOp (.Cast kind) op) v τ Ω' it := fun rk hrk h' => by
         obtain ⟨hbnd', h'⟩ := dp_ite_none_some h'
         have hbnd : dagPrep_checkPlaceBounds Ω boxSp = true := by cases hbc : dagPrep_checkPlaceBounds Ω boxSp <;> simp_all
         cases hres : resolvePlace? Ω boxSp 16 with
@@ -882,7 +945,7 @@ private theorem extractRvalUnaryITree?_sound {Eff : Effect.{0}} {krate : Crate} 
           | some vb =>
             cases vb with
             | box inner =>
-              rw [hrb] at h'; simp only [Option.some.injEq, Prod.mk.injEq] at h'; rcases h' with ⟨rfl, rfl, rfl⟩
+              rw [hrb] at h'; simp only [Option.some.injEq, Prod.mk.injEq] at h'; rcases h' with ⟨rfl, rfl, rfl, rfl⟩
               have hkind : kind = .Other "BoxDerefTransmute" ∨
                   ∃ t, kind = .Transmute t ∧
                     (SymTy.ofLLBCTy? krate ctx.aliasFuel t 0).map (·.substRegion RegionVar.normalizeSig) =
@@ -901,10 +964,11 @@ private theorem extractRvalUnaryITree?_sound {Eff : Effect.{0}} {krate : Crate} 
                       exact .inr ⟨t, rfl, hm⟩
                     | _ => simp [hm] at hrk
                 | _ => simp at hrk
-              refine ⟨_, ?_, StaticLoansMono.refl _, .boxDerefTransmute hkind hext
-                (dagPrep_checkPlaceBounds_sound hbnd) (resolvePlace?_sound hres) hrb
-                (ctx.carrier_rawPtr innerTy rk)⟩
-              dsimp only [extractRvalUnaryITree?]; rw [hext]; dsimp only
+              refine ⟨StaticLoansMono.refl _, Nat.le_refl _, hfr, _, ?_,
+                .boxDerefTransmute (Nat.le_refl _) hkind hext
+                  (dagPrep_checkPlaceBounds_sound hbnd) (resolvePlace?_sound hres) hrb
+                  (ctx.carrier_rawPtr innerTy rk)⟩
+              dsimp only [extractRvalUnaryRangeITree?]; rw [hext]; dsimp only
               change (match (match kind with
                 | .Other "BoxDerefTransmute" => match destTy? with | some (.rawPtr _ rk) => some rk | _ => some .Mut
                 | .Transmute t =>
@@ -922,11 +986,11 @@ private theorem extractRvalUnaryITree?_sound {Eff : Effect.{0}} {krate : Crate} 
       cases kind with
       | Unsize _ _ _ =>
         dsimp only at h
-        cases ho : dagPrep_evalOperand? krate opaqueAdts ctx.aliasFuel Ω op with
+        cases ho : dagPrep_evalOperandRange? krate opaqueAdts ctx.aliasFuel s₀ Ω op with
         | none => rw [ho] at h; cases h
         | some p =>
-          rcases p with ⟨v₀, τ₀, Ω₁⟩; rw [ho] at h
-          obtain ⟨ito, hexo, hm₁, hev₁⟩ := extractOperandITree?_sound ctx hsglob ho
+          rcases p with ⟨v₀, τ₀, Ω₁, s_op⟩; rw [ho] at h
+          obtain ⟨hle₁, hfr₁, ito, hexo, hm₁, hev₁⟩ := extractOperandRangeITree?_sound ctx hsglob hfr ho
           cases v₀ with
           | borrowShr ℓ tv =>
             cases tv <;> cases τ₀ <;> try (simp only at h; cases h; done)
@@ -934,115 +998,126 @@ private theorem extractRvalUnaryITree?_sound {Eff : Effect.{0}} {krate : Crate} 
             cases tv' <;> cases rk <;> try (simp only at h; cases h; done)
             dsimp only at h; obtain ⟨hc, h1⟩ := dp_ite_some h
             simp only [Bool.and_eq_true, beq_iff_eq] at hc; rcases hc with ⟨rfl, rfl⟩
-            simp only [Option.some.injEq, Prod.mk.injEq] at h1; rcases h1 with ⟨rfl, rfl, rfl⟩
-            refine ⟨_, ?_, hm₁, .unsizeArrayShr hev₁⟩
-            simp [extractRvalUnaryITree?, hext, hexo]
+            simp only [Option.some.injEq, Prod.mk.injEq] at h1; rcases h1 with ⟨rfl, rfl, rfl, rfl⟩
+            refine ⟨hm₁, hle₁, hfr₁, _, ?_, .unsizeArrayShr hev₁⟩
+            simp [extractRvalUnaryRangeITree?, hext, hexo]
           | borrowMut ℓ tv =>
             cases tv <;> cases τ₀ <;> try (simp only at h; cases h; done)
             rename_i ρ tv' rk
             cases tv' <;> cases rk <;> try (simp only at h; cases h; done)
             dsimp only at h; obtain ⟨heq, h1⟩ := dp_ite_some h
             simp only [beq_iff_eq] at heq; subst heq
-            simp only [Option.some.injEq, Prod.mk.injEq] at h1; rcases h1 with ⟨rfl, rfl, rfl⟩
-            refine ⟨_, ?_, hm₁, .unsizeArrayMut hev₁⟩
-            simp [extractRvalUnaryITree?, hext, hexo]
+            simp only [Option.some.injEq, Prod.mk.injEq] at h1; rcases h1 with ⟨rfl, rfl, rfl, rfl⟩
+            refine ⟨hm₁, hle₁, hfr₁, _, ?_, .unsizeArrayMut hev₁⟩
+            simp [extractRvalUnaryRangeITree?, hext, hexo]
+          | borrowRes ℓ tv =>
+            cases tv <;> cases τ₀ <;> try (simp only at h; cases h; done)
+            rename_i ρ tv' rk
+            cases tv' <;> cases rk <;> try (simp only at h; cases h; done)
+            dsimp only at h; obtain ⟨hc, h1⟩ := dp_ite_some h
+            simp only [Bool.and_eq_true, beq_iff_eq] at hc; rcases hc with ⟨rfl, rfl⟩
+            simp only [Option.some.injEq, Prod.mk.injEq] at h1; rcases h1 with ⟨rfl, rfl, rfl, rfl⟩
+            refine ⟨hm₁, hle₁, hfr₁, _, ?_, .unsizeArrayRes hev₁⟩
+            simp [extractRvalUnaryRangeITree?, hext, hexo]
           | _ => simp only at h; cases h
       | Scalar s_out =>
         dsimp only at h
-        cases ho : dagPrep_evalOperand? krate opaqueAdts ctx.aliasFuel Ω op with
+        cases ho : dagPrep_evalOperandRange? krate opaqueAdts ctx.aliasFuel s₀ Ω op with
         | none => rw [ho] at h; cases h
         | some p =>
-          rcases p with ⟨v₀, τ₀, Ω₁⟩
-          cases τ₀ with
+          rcases p with ⟨v₀, τ₀, Ω₁, s_op⟩; cases τ₀ with
           | scalar s_in =>
-            simp only [ho, Option.some.injEq, Prod.mk.injEq] at h; rcases h with ⟨rfl, rfl, rfl⟩
-            obtain ⟨ito, hexo, hm₁, hev₁⟩ := extractOperandITree?_sound ctx hsglob ho
-            refine ⟨_, ?_, hm₁, .unaryScalar hev₁ (.inr (.inr rfl)) rfl Ω₁.freshSym_isFresh⟩
-            simp [extractRvalUnaryITree?, hext, hexo]; rfl
+            simp only [ho, Option.some.injEq, Prod.mk.injEq] at h; rcases h with ⟨rfl, rfl, rfl, rfl⟩
+            obtain ⟨hle₁, hfr₁, ito, hexo, hm₁, hev₁⟩ := extractOperandRangeITree?_sound ctx hsglob hfr ho
+            refine ⟨hm₁, Nat.le_trans hle₁ (Nat.le_succ _), fun σ hle => hfr₁ σ (Nat.le_trans (Nat.le_succ _) hle),
+              _, ?_, .unaryScalar hev₁ (.inr (.inr rfl)) rfl (hfr₁ s_op (Nat.le_refl _)) ⟨Nat.le_refl _, Nat.lt_succ_self _⟩⟩
+            simp [extractRvalUnaryRangeITree?, hext, hexo]; rfl
           | _ => rw [ho] at h; cases h
       | _ => cases h
   | Not =>
-    dsimp only [dagPrep_evalRval?] at h
-    cases ho : dagPrep_evalOperand? krate opaqueAdts ctx.aliasFuel Ω op with
+    dsimp only [dagPrep_evalRvalRange?] at h
+    cases ho : dagPrep_evalOperandRange? krate opaqueAdts ctx.aliasFuel s₀ Ω op with
     | none => rw [ho] at h; cases h
     | some p =>
-      rcases p with ⟨v₀, τ₀, Ω₁⟩
-      cases τ₀ with
+      rcases p with ⟨v₀, τ₀, Ω₁, s_op⟩; cases τ₀ with
       | scalar s_in =>
-        simp only [ho, Option.some.injEq, Prod.mk.injEq] at h; rcases h with ⟨rfl, rfl, rfl⟩
-        obtain ⟨ito, hexo, hm₁, hev₁⟩ := extractOperandITree?_sound ctx hsglob ho
-        refine ⟨_, ?_, hm₁, .unaryScalar hev₁ (.inl rfl) rfl Ω₁.freshSym_isFresh⟩
-        simp [extractRvalUnaryITree?, hexo]; rfl
+        simp only [ho, Option.some.injEq, Prod.mk.injEq] at h; rcases h with ⟨rfl, rfl, rfl, rfl⟩
+        obtain ⟨hle₁, hfr₁, ito, hexo, hm₁, hev₁⟩ := extractOperandRangeITree?_sound ctx hsglob hfr ho
+        refine ⟨hm₁, Nat.le_trans hle₁ (Nat.le_succ _), fun σ hle => hfr₁ σ (Nat.le_trans (Nat.le_succ _) hle),
+          _, ?_, .unaryScalar hev₁ (.inl rfl) rfl (hfr₁ s_op (Nat.le_refl _)) ⟨Nat.le_refl _, Nat.lt_succ_self _⟩⟩
+        simp [extractRvalUnaryRangeITree?, hexo]; rfl
       | _ => rw [ho] at h; cases h
   | Neg m =>
-    dsimp only [dagPrep_evalRval?] at h
-    cases ho : dagPrep_evalOperand? krate opaqueAdts ctx.aliasFuel Ω op with
+    dsimp only [dagPrep_evalRvalRange?] at h
+    cases ho : dagPrep_evalOperandRange? krate opaqueAdts ctx.aliasFuel s₀ Ω op with
     | none => rw [ho] at h; cases h
     | some p =>
-      rcases p with ⟨v₀, τ₀, Ω₁⟩
-      cases τ₀ with
+      rcases p with ⟨v₀, τ₀, Ω₁, s_op⟩; cases τ₀ with
       | scalar s_in =>
-        simp only [ho, Option.some.injEq, Prod.mk.injEq] at h; rcases h with ⟨rfl, rfl, rfl⟩
-        obtain ⟨ito, hexo, hm₁, hev₁⟩ := extractOperandITree?_sound ctx hsglob ho
-        refine ⟨_, ?_, hm₁, .unaryScalar hev₁ (.inr (.inl ⟨m, rfl⟩)) rfl Ω₁.freshSym_isFresh⟩
-        simp [extractRvalUnaryITree?, hexo]; rfl
+        simp only [ho, Option.some.injEq, Prod.mk.injEq] at h; rcases h with ⟨rfl, rfl, rfl, rfl⟩
+        obtain ⟨hle₁, hfr₁, ito, hexo, hm₁, hev₁⟩ := extractOperandRangeITree?_sound ctx hsglob hfr ho
+        refine ⟨hm₁, Nat.le_trans hle₁ (Nat.le_succ _), fun σ hle => hfr₁ σ (Nat.le_trans (Nat.le_succ _) hle),
+          _, ?_, .unaryScalar hev₁ (.inr (.inl ⟨m, rfl⟩)) rfl (hfr₁ s_op (Nat.le_refl _)) ⟨Nat.le_refl _, Nat.lt_succ_self _⟩⟩
+        simp [extractRvalUnaryRangeITree?, hexo]; rfl
       | _ => rw [ho] at h; cases h
   | _ =>
-    dsimp only [dagPrep_evalRval?] at h
-    cases ho : dagPrep_evalOperand? krate opaqueAdts ctx.aliasFuel Ω op with
+    dsimp only [dagPrep_evalRvalRange?] at h
+    cases ho : dagPrep_evalOperandRange? krate opaqueAdts ctx.aliasFuel s₀ Ω op with
     | none => rw [ho] at h; cases h
-    | some p => rcases p with ⟨_, τ₀, _⟩; cases τ₀ <;> simp [ho] at h
+    | some p => rcases p with ⟨_, τ₀, _, _⟩; cases τ₀ <;> simp [ho] at h
 
-private theorem extractRvalBinaryITree?_sound {Eff : Effect.{0}} {krate : Crate} {opaqueAdts : List TypeDeclId}
+private theorem extractRvalBinaryRangeITree?_sound {Eff : Effect.{0}} {krate : Crate} {opaqueAdts : List TypeDeclId}
     {fd : FunDecl} (ctx : PolyTyCtx Eff krate fd) {sglob : StaticGlobalSig Eff krate fd ctx}
-    {Ω Ω' : SymState} {binop : BinOp} {lhs rhs : Operand} {destTy? : Option SymTy}
+    {s₀ s₁ : SymId} {Ω Ω' : SymState} {binop : BinOp} {lhs rhs : Operand} {destTy? : Option SymTy}
     {v : SymVal} {τ : SymTy}
     (hsglob : StaticGlobalSigValid Ω sglob)
-    (h : dagPrep_evalRval? krate opaqueAdts ctx.aliasFuel Ω (.BinaryOp binop lhs rhs) destTy? = some (v, τ, Ω')) :
+    (hfr : ∀ σ, s₀ ≤ σ → Ω.SymFresh σ)
+    (h : dagPrep_evalRvalRange? krate opaqueAdts ctx.aliasFuel s₀ Ω (.BinaryOp binop lhs rhs) destTy? = some (v, τ, Ω', s₁)) :
+    StaticLoansMono Ω Ω' ∧ s₀ ≤ s₁ ∧ (∀ σ, s₁ ≤ σ → Ω'.SymFresh σ) ∧
     ∃ it,
-      extractRvalBinaryITree? krate opaqueAdts ctx Ω binop lhs rhs destTy? = some (v, ⟨τ, Ω', it⟩) ∧
-      StaticLoansMono Ω Ω' ∧ EvalRval krate opaqueAdts ctx sglob Ω (.BinaryOp binop lhs rhs) v τ Ω' it := by
-  dsimp only [dagPrep_evalRval?] at h
+      extractRvalBinaryRangeITree? krate opaqueAdts ctx s₀ Ω binop lhs rhs destTy? = some (v, ⟨τ, Ω', s₁, it⟩) ∧
+      EvalRvalRange krate opaqueAdts ctx sglob s₀ s₁ Ω (.BinaryOp binop lhs rhs) v τ Ω' it := by
+  dsimp only [dagPrep_evalRvalRange?] at h
   by_cases hoff : (binop == .Offset) = true
   · simp [hoff] at h
   · have hoffF : (binop == .Offset) = false := Bool.eq_false_iff.mpr hoff
     simp only [hoffF, Bool.false_eq_true, ↓reduceIte] at h
     by_cases hchk : (binop == .AddChecked || binop == .SubChecked || binop == .MulChecked) = true
     · simp only [hchk, ↓reduceIte] at h
-      cases hl : dagPrep_evalOperand? krate opaqueAdts ctx.aliasFuel Ω lhs with
+      cases hl : dagPrep_evalOperandRange? krate opaqueAdts ctx.aliasFuel s₀ Ω lhs with
       | none => rw [hl] at h; cases h
       | some p1 =>
-        rcases p1 with ⟨vl, τl, Ω₁⟩
-        cases τl with
+        rcases p1 with ⟨vl, τl, Ω₁, s_l⟩; cases τl with
         | scalar sl =>
           cases sl with
           | Integer ity =>
             rw [hl] at h; dsimp only at h
-            cases hr : dagPrep_evalOperand? krate opaqueAdts ctx.aliasFuel Ω₁ rhs with
+            cases hr : dagPrep_evalOperandRange? krate opaqueAdts ctx.aliasFuel s_l Ω₁ rhs with
             | none => rw [hr] at h; cases h
             | some p2 =>
-              rcases p2 with ⟨vr, τr, Ω₂⟩
-              cases τr with
+              rcases p2 with ⟨vr, τr, Ω₂, s_r⟩; cases τr with
               | scalar sr =>
                 cases sr with
                 | Integer ity' =>
                   rw [hr] at h; dsimp only at h
                   obtain ⟨heq, h1⟩ := dp_ite_some h
                   obtain rfl : ity = ity' := decide_eq_true_eq.mp heq
-                  simp only [Option.some.injEq, Prod.mk.injEq] at h1; rcases h1 with ⟨rfl, rfl, rfl⟩
-                  obtain ⟨itl, hexl, hm₁, hev₁⟩ := extractOperandITree?_sound ctx hsglob hl
-                  obtain ⟨itr, hexr, hm₂, hev₂⟩ := extractOperandITree?_sound ctx (StaticGlobalSigValid.mono hsglob hm₁) hr
+                  simp only [Option.some.injEq, Prod.mk.injEq] at h1; rcases h1 with ⟨rfl, rfl, rfl, rfl⟩
+                  obtain ⟨hle₁, hfr₁, itl, hexl, hm₁, hev₁⟩ := extractOperandRangeITree?_sound ctx hsglob hfr hl
+                  obtain ⟨hle₂, hfr₂, itr, hexr, hm₂, hev₂⟩ :=
+                    extractOperandRangeITree?_sound ctx (StaticGlobalSigValid.mono hsglob hm₁) hfr₁ hr
                   have hchk' : binop = .AddChecked ∨ binop = .SubChecked ∨ binop = .MulChecked := by
                     cases binop <;> first | exact .inl rfl | exact .inr (.inl rfl) | exact .inr (.inr rfl) | exact False.elim (Bool.false_ne_true hchk)
-                  have hfr2 : Ω₂.SymFresh (Ω₂.freshSym + 1) := fun hcon =>
-                    not_mem_of_listMaxNat_lt (by dsimp only [SymState.freshSym]; omega)
-                      ((mem_allSyms_iff_containsSym Ω₂ (Ω₂.freshSym + 1)).mpr hcon)
                   have heqProd : ctx.carrier (.tuple [.scalar (.Integer ity), .scalar .Bool]) =
                       (ctx.carrier (.scalar (.Integer ity)) × ctx.carrier (.scalar .Bool)) := by
                     rw [ctx.carrier_tuple]; rfl
-                  refine ⟨_, ?_, hm₁.trans hm₂, .binaryChecked hchk' hev₁ hev₂ Ω₂.freshSym_isFresh hfr2
-                    (Nat.ne_of_lt (Nat.lt_succ_self _)) heqProd⟩
-                  simp [extractRvalBinaryITree?, hoffF, hchk, hexl, hexr]; rfl
+                  refine ⟨hm₁.trans hm₂,
+                    Nat.le_trans hle₁ (Nat.le_trans hle₂ (Nat.le_trans (Nat.le_succ _) (Nat.le_succ _))),
+                    fun σ hle => hfr₂ σ (Nat.le_trans (Nat.le_trans (Nat.le_succ _) (Nat.le_succ _)) hle),
+                    _, ?_, .binaryChecked hchk' hev₁ hev₂ (hfr₂ s_r (Nat.le_refl _)) (hfr₂ (s_r + 1) (Nat.le_succ _))
+                      ⟨Nat.le_refl _, Nat.lt_trans (Nat.lt_succ_self _) (Nat.lt_succ_self _)⟩
+                      ⟨Nat.le_succ _, Nat.lt_succ_self _⟩ (Nat.ne_of_lt (Nat.lt_succ_self _)) heqProd⟩
+                  simp [extractRvalBinaryRangeITree?, hoffF, hchk, hexl, hexr]; rfl
                 | _ => rw [hr] at h; cases h
               | _ => rw [hr] at h; cases h
           | _ => rw [hl] at h; cases h
@@ -1050,48 +1125,51 @@ private theorem extractRvalBinaryITree?_sound {Eff : Effect.{0}} {krate : Crate}
     · have hchkF : (binop == .AddChecked || binop == .SubChecked || binop == .MulChecked) = false :=
         Bool.eq_false_iff.mpr hchk
       simp only [hchkF, Bool.false_eq_true, ↓reduceIte] at h
-      cases hl : dagPrep_evalOperand? krate opaqueAdts ctx.aliasFuel Ω lhs with
+      cases hl : dagPrep_evalOperandRange? krate opaqueAdts ctx.aliasFuel s₀ Ω lhs with
       | none => rw [hl] at h; cases h
       | some p1 =>
-        rcases p1 with ⟨vl, τl, Ω₁⟩
-        cases τl with
-        | scalar s_l =>
+        rcases p1 with ⟨vl, τl, Ω₁, s_l⟩; cases τl with
+        | scalar s_l_ty =>
           rw [hl] at h; dsimp only at h
-          cases hr : dagPrep_evalOperand? krate opaqueAdts ctx.aliasFuel Ω₁ rhs with
+          cases hr : dagPrep_evalOperandRange? krate opaqueAdts ctx.aliasFuel s_l Ω₁ rhs with
           | none => rw [hr] at h; cases h
           | some p2 =>
-            rcases p2 with ⟨vr, τr, Ω₂⟩
-            cases τr with
+            rcases p2 with ⟨vr, τr, Ω₂, s_r_id⟩; cases τr with
             | scalar s_r =>
-              simp only [hr, Option.some.injEq, Prod.mk.injEq] at h; rcases h with ⟨rfl, rfl, rfl⟩
-              obtain ⟨itl, hexl, hm₁, hev₁⟩ := extractOperandITree?_sound ctx hsglob hl
-              obtain ⟨itr, hexr, hm₂, hev₂⟩ := extractOperandITree?_sound ctx (StaticGlobalSigValid.mono hsglob hm₁) hr
+              simp only [hr, Option.some.injEq, Prod.mk.injEq] at h; rcases h with ⟨rfl, rfl, rfl, rfl⟩
+              obtain ⟨hle₁, hfr₁, itl, hexl, hm₁, hev₁⟩ := extractOperandRangeITree?_sound ctx hsglob hfr hl
+              obtain ⟨hle₂, hfr₂, itr, hexr, hm₂, hev₂⟩ :=
+                extractOperandRangeITree?_sound ctx (StaticGlobalSigValid.mono hsglob hm₁) hfr₁ hr
               have hnotChk : binop ≠ .AddChecked ∧ binop ≠ .SubChecked ∧ binop ≠ .MulChecked ∧ binop ≠ .Offset :=
                 ⟨(fun he => by subst he; cases hchkF), (fun he => by subst he; cases hchkF),
                  (fun he => by subst he; cases hchkF), (fun he => by subst he; cases hoffF)⟩
-              refine ⟨_, ?_, hm₁.trans hm₂, .binaryScalar hev₁ hev₂ hnotChk Ω₂.freshSym_isFresh⟩
-              dsimp only [extractRvalBinaryITree?]
+              refine ⟨hm₁.trans hm₂, Nat.le_trans hle₁ (Nat.le_trans hle₂ (Nat.le_succ _)),
+                fun σ hle => hfr₂ σ (Nat.le_trans (Nat.le_succ _) hle),
+                _, ?_, .binaryScalar hev₁ hev₂ hnotChk (hfr₂ s_r_id (Nat.le_refl _)) ⟨Nat.le_refl _, Nat.lt_succ_self _⟩⟩
+              dsimp only [extractRvalBinaryRangeITree?]
               simp only [hoffF, hchkF, Bool.false_eq_true, ↓reduceIte, hexl, hexr]; rfl
             | _ => rw [hr] at h; cases h
         | _ => rw [hl] at h; cases h
 
-private theorem extractRvalAggITree?_sound {Eff : Effect.{0}} {krate : Crate} {opaqueAdts : List TypeDeclId}
+private theorem extractRvalAggRangeITree?_sound {Eff : Effect.{0}} {krate : Crate} {opaqueAdts : List TypeDeclId}
     {fd : FunDecl} (ctx : PolyTyCtx Eff krate fd) {sglob : StaticGlobalSig Eff krate fd ctx}
-    {Ω Ω' : SymState} {kind : AggregateKind} {ops : List Operand} {destTy? : Option SymTy}
+    {s₀ s₁ : SymId} {Ω Ω' : SymState} {kind : AggregateKind} {ops : List Operand} {destTy? : Option SymTy}
     {v : SymVal} {τ : SymTy}
     (hsglob : StaticGlobalSigValid Ω sglob)
-    (h : dagPrep_evalRval? krate opaqueAdts ctx.aliasFuel Ω (.Aggregate kind ops) destTy? = some (v, τ, Ω')) :
+    (hfr : ∀ σ, s₀ ≤ σ → Ω.SymFresh σ)
+    (h : dagPrep_evalRvalRange? krate opaqueAdts ctx.aliasFuel s₀ Ω (.Aggregate kind ops) destTy? = some (v, τ, Ω', s₁)) :
+    StaticLoansMono Ω Ω' ∧ s₀ ≤ s₁ ∧ (∀ σ, s₁ ≤ σ → Ω'.SymFresh σ) ∧
     ∃ it,
-      extractRvalAggITree? krate opaqueAdts ctx Ω kind ops destTy? = some (v, ⟨τ, Ω', it⟩) ∧
-      StaticLoansMono Ω Ω' ∧ EvalRval krate opaqueAdts ctx sglob Ω (.Aggregate kind ops) v τ Ω' it := by
+      extractRvalAggRangeITree? krate opaqueAdts ctx s₀ Ω kind ops destTy? = some (v, ⟨τ, Ω', s₁, it⟩) ∧
+      EvalRvalRange krate opaqueAdts ctx sglob s₀ s₁ Ω (.Aggregate kind ops) v τ Ω' it := by
   cases kind with
   | Adt tref vid? fn? =>
     cases fn? with
-    | some _ => simp [dagPrep_evalRval?] at h
+    | some _ => simp [dagPrep_evalRvalRange?] at h
     | none =>
       cases vid? with
       | none =>
-        dsimp only [dagPrep_evalRval?] at h
+        dsimp only [dagPrep_evalRvalRange?] at h
         cases hb : tref.builtin with
         | some bi =>
           cases bi with
@@ -1103,10 +1181,11 @@ private theorem extractRvalAggITree?_sound {Eff : Effect.{0}} {krate : Crate} {o
               cases dt with
               | tuple τs =>
                 simp only [Option.map_eq_some_iff, Prod.mk.injEq] at h
-                rcases h with ⟨⟨vs, Ω''⟩, hops, rfl, rfl, rfl⟩
-                obtain ⟨it, hex, hm, hev⟩ := extractOperandsITree?_sound ctx ops τs Ω Ω'' vs hsglob hops
-                refine ⟨_, ?_, hm, .aggregateTuple ⟨ar, hb⟩ hev (ctx.carrier_tuple τs)⟩
-                simp [extractRvalAggITree?, hb, hex]
+                rcases h with ⟨⟨vs, Ω'', s₁'⟩, hops, rfl, rfl, rfl, rfl⟩
+                obtain ⟨hm, hle, hfr', it, hex, hev⟩ :=
+                  extractOperandsRangeITree?_sound ctx ops τs s₀ s₁' Ω Ω'' vs hsglob hfr hops
+                refine ⟨hm, hle, hfr', _, ?_, .aggregateTuple ⟨ar, hb⟩ hev (ctx.carrier_tuple τs)⟩
+                simp [extractRvalAggRangeITree?, hb, hex]
               | _ => cases h
           | _ => rw [hb] at h; cases h
         | none =>
@@ -1129,19 +1208,20 @@ private theorem extractRvalAggITree?_sound {Eff : Effect.{0}} {krate : Crate} {o
                 | some _ => rw [hf] at h; cases h
                 | none =>
                   simp only [hf, Option.map_eq_some_iff, Prod.mk.injEq] at h
-                  rcases h with ⟨⟨vs, Ω''⟩, hops, rfl, rfl, rfl⟩
-                  obtain ⟨it, hex, hm, hev⟩ := extractOperandsITree?_sound ctx ops fieldTys Ω Ω'' vs hsglob hops
-                  refine ⟨_, ?_, hm, .aggregateStruct hb hnoOpF hadt hf hev⟩
-                  dsimp only [extractRvalAggITree?]
+                  rcases h with ⟨⟨vs, Ω'', s₁'⟩, hops, rfl, rfl, rfl, rfl⟩
+                  obtain ⟨hm, hle, hfr', it, hex, hev⟩ :=
+                    extractOperandsRangeITree?_sound ctx ops fieldTys s₀ s₁' Ω Ω'' vs hsglob hfr hops
+                  refine ⟨hm, hle, hfr', _, ?_, .aggregateStruct hb hnoOpF hadt hf hev⟩
+                  dsimp only [extractRvalAggRangeITree?]
                   rw [hb]; simp only [hnoOpF, Bool.false_eq_true, ↓reduceIte]
                   rw [hadt]; simp only [bne_self_eq_false, Bool.false_eq_true, ↓reduceIte]
                   rw [hf]; simp only [hex, Option.map_some]
-                  congr 4; funext env
+                  congr 5; funext env
                   refine congrArg (Bind.bind (it env)) (funext fun ⟨_, tup⟩ => ?_)
                   cases ctx.adtCodec.packStruct? tref.id rs ts cs trs fieldTys tup <;> rfl
             | _ => rw [hadt] at h; cases h
       | some vid =>
-        dsimp only [dagPrep_evalRval?] at h
+        dsimp only [dagPrep_evalRvalRange?] at h
         obtain ⟨hc, h⟩ := dp_ite_none_some h
         have hcF : tref.builtin = none ∧ opaqueAdts.contains tref.id = false := by
           cases hbi : tref.builtin <;> cases ho : opaqueAdts.contains tref.id <;> simp_all
@@ -1159,45 +1239,49 @@ private theorem extractRvalAggITree?_sound {Eff : Effect.{0}} {krate : Crate} {o
             | some p =>
               rcases p with ⟨vd, fieldTys⟩
               simp only [hf, Option.map_eq_some_iff, Prod.mk.injEq] at h
-              rcases h with ⟨⟨vs, Ω''⟩, hops, rfl, rfl, rfl⟩
-              obtain ⟨it, hex, hm, hev⟩ := extractOperandsITree?_sound ctx ops fieldTys Ω Ω'' vs hsglob hops
-              refine ⟨_, ?_, hm, .aggregateEnum hcF.1 hcF.2 hadt hf hev⟩
-              dsimp only [extractRvalAggITree?]
+              rcases h with ⟨⟨vs, Ω'', s₁'⟩, hops, rfl, rfl, rfl, rfl⟩
+              obtain ⟨hm, hle, hfr', it, hex, hev⟩ :=
+                extractOperandsRangeITree?_sound ctx ops fieldTys s₀ s₁' Ω Ω'' vs hsglob hfr hops
+              refine ⟨hm, hle, hfr', _, ?_, .aggregateEnum hcF.1 hcF.2 hadt hf hev⟩
+              dsimp only [extractRvalAggRangeITree?]
               simp only [hcF.1, hcF.2, Option.isSome_none, Bool.false_or, Bool.false_eq_true, ↓reduceIte]
               rw [hadt]; simp only [bne_self_eq_false, Bool.false_eq_true, ↓reduceIte]
               rw [hf]; simp only [hex, Option.map_some]
-              congr 4; funext env
+              congr 5; funext env
               refine congrArg (Bind.bind (it env)) (funext fun ⟨_, tup⟩ => ?_)
               cases ctx.adtCodec.packVariant? tref.id rs ts cs trs vid fieldTys tup <;> rfl
           | _ => rw [hadt] at h; cases h
   | Array llbcElem lenConst =>
-    simp only [dagPrep_evalRval?] at h
+    simp only [dagPrep_evalRvalRange?] at h
     cases helem : (SymTy.ofLLBCTy? krate ctx.aliasFuel llbcElem 0).map
         (fun (x : SymTy) => x.substRegion RegionVar.normalizeSig) with
     | none => rw [helem] at h; cases h
     | some elemTy =>
       simp only [helem, Option.map_eq_some_iff, Prod.mk.injEq] at h
-      rcases h with ⟨⟨vs, Ω''⟩, hops, rfl, rfl, rfl⟩
-      obtain ⟨it, hex, hm, hev⟩ := extractOperandsITree?_sound ctx ops (List.replicate ops.length elemTy) Ω Ω'' vs hsglob hops
-      exact ⟨_, by simp [extractRvalAggITree?, helem, hex], hm, .aggregateArray rfl hev⟩
-  | RawPtr _ _ => simp [dagPrep_evalRval?] at h
+      rcases h with ⟨⟨vs, Ω'', s₁'⟩, hops, rfl, rfl, rfl, rfl⟩
+      obtain ⟨hm, hle, hfr', it, hex, hev⟩ :=
+        extractOperandsRangeITree?_sound ctx ops (List.replicate ops.length elemTy) s₀ s₁' Ω Ω'' vs hsglob hfr hops
+      exact ⟨hm, hle, hfr', _, by simp [extractRvalAggRangeITree?, helem, hex], .aggregateArray rfl hev⟩
+  | RawPtr _ _ => simp [dagPrep_evalRvalRange?] at h
 
-private theorem extractRvalDiscLenRepITree?_sound {Eff : Effect.{0}} {krate : Crate} {opaqueAdts : List TypeDeclId}
+private theorem extractRvalDiscLenRepRangeITree?_sound {Eff : Effect.{0}} {krate : Crate} {opaqueAdts : List TypeDeclId}
     {fd : FunDecl} (ctx : PolyTyCtx Eff krate fd) {sglob : StaticGlobalSig Eff krate fd ctx}
-    {Ω Ω' : SymState} {rv : Rvalue} {destTy? : Option SymTy}
+    {s₀ s₁ : SymId} {Ω Ω' : SymState} {rv : Rvalue} {destTy? : Option SymTy}
     {v : SymVal} {τ : SymTy}
     (hsglob : StaticGlobalSigValid Ω sglob)
+    (hfr : ∀ σ, s₀ ≤ σ → Ω.SymFresh σ)
     (hrv : (∃ pl, rv = .Discriminant pl) ∨ (∃ pl t s, rv = .Len pl t s) ∨ (∃ op t c, rv = .Repeat op t c))
-    (h : dagPrep_evalRval? krate opaqueAdts ctx.aliasFuel Ω rv destTy? = some (v, τ, Ω')) :
+    (h : dagPrep_evalRvalRange? krate opaqueAdts ctx.aliasFuel s₀ Ω rv destTy? = some (v, τ, Ω', s₁)) :
+    StaticLoansMono Ω Ω' ∧ s₀ ≤ s₁ ∧ (∀ σ, s₁ ≤ σ → Ω'.SymFresh σ) ∧
     ∃ it,
-      extractRvalDiscLenRepITree? krate opaqueAdts ctx Ω rv destTy? = some (v, ⟨τ, Ω', it⟩) ∧
-      StaticLoansMono Ω Ω' ∧ EvalRval krate opaqueAdts ctx sglob Ω rv v τ Ω' it := by
+      extractRvalDiscLenRepRangeITree? krate opaqueAdts ctx s₀ Ω rv destTy? = some (v, ⟨τ, Ω', s₁, it⟩) ∧
+      EvalRvalRange krate opaqueAdts ctx sglob s₀ s₁ Ω rv v τ Ω' it := by
   rcases hrv with ⟨pl, rfl⟩ | ⟨pl, llbcTy, sz?, rfl⟩ | ⟨op, llbcElem, cnt, rfl⟩
-  · dsimp only [dagPrep_evalRval?] at h
-    cases hp : dagPrep_evalPlaceExpr? krate opaqueAdts ctx.aliasFuel Ω pl with
+  · dsimp only [dagPrep_evalRvalRange?] at h
+    cases hp : dagPrep_evalPlaceExprRange? krate opaqueAdts ctx.aliasFuel s₀ Ω pl with
     | none => rw [hp] at h; cases h
     | some p =>
-      rcases p with ⟨sp, Ω₁⟩; rw [hp] at h; dsimp only at h
+      rcases p with ⟨sp, Ω₁, s_pl⟩; rw [hp] at h; dsimp only at h
       obtain ⟨hbnd', h⟩ := dp_ite_none_some h
       have hbnd : dagPrep_checkPlaceBounds Ω₁ sp = true := by cases hbc : dagPrep_checkPlaceBounds Ω₁ sp <;> simp_all
       cases hres : resolvePlaceRead? Ω₁ sp 16 with
@@ -1210,7 +1294,7 @@ private theorem extractRvalDiscLenRepITree?_sound {Eff : Effect.{0}} {krate : Cr
         | none => rw [hread] at h; cases h
         | some v_raw =>
           rw [hread] at h; dsimp only at h
-          obtain ⟨itp, hexp, hm₁, hev₁⟩ := extractPlaceExprITree?_sound ctx hsglob hp
+          obtain ⟨hle₁, hfr₁, itp, hexp, hm₁, hev₁⟩ := extractPlaceExprRangeITree?_sound ctx hsglob hfr hp
           cases hs : v_raw.stripLoans with
           | variant tyId vid disc fs =>
             rw [hs] at h; dsimp only at h
@@ -1220,7 +1304,7 @@ private theorem extractRvalDiscLenRepITree?_sound {Eff : Effect.{0}} {krate : Cr
               rw [hpt] at h; dsimp only at h
               obtain ⟨htym, h0⟩ := dp_ite_some h
               obtain ⟨hokInt, h1⟩ := dp_ite_some h0
-              simp only [Option.some.injEq, Prod.mk.injEq] at h1; rcases h1 with ⟨rfl, rfl, rfl⟩
+              simp only [Option.some.injEq, Prod.mk.injEq] at h1; rcases h1 with ⟨rfl, rfl, rfl, rfl⟩
               have hint : ∀ it', (match it' with | .Unsigned u => (UScalar.ofInt? 64 u disc).isSome | .Signed i => (IScalar.ofInt? 64 i disc).isSome) = true →
                   ∃ a_d, intToIntegerCarrier? ctx it' disc = some a_d := fun it' hok => by
                 cases it' with
@@ -1231,9 +1315,9 @@ private theorem extractRvalDiscLenRepITree?_sound {Eff : Effect.{0}} {krate : Cr
                   obtain ⟨x, hx⟩ := Option.isSome_iff_exists.mp hok
                   exact ⟨cast (ctx.carrier_int i).symm x, by simp [intToIntegerCarrier?, hx]⟩
               obtain ⟨a_d, ha_d⟩ := hint _ hokInt
-              refine ⟨_, ?_, hm₁, .discriminantConcrete hev₁ (dagPrep_checkPlaceBounds_sound hbnd)
-                (resolvePlaceRead?_sound hres) (.hole ht hread hs htym) ha_d⟩
-              dsimp only [extractRvalDiscLenRepITree?]
+              refine ⟨hm₁, hle₁, hfr₁, _, ?_, .discriminantConcrete hev₁ (dagPrep_checkPlaceBounds_sound hbnd)
+                (resolvePlaceRead?_sound hres) (.hole ht hread hs (semValMatchesErasedTy_of_valMatches htym)) ha_d⟩
+              dsimp only [extractRvalDiscLenRepRangeITree?]
               rw [hexp]; simp only [hbnd, Bool.not_true, Bool.false_eq_true, ↓reduceIte]
               rw [hres]; simp only [ht, Bool.not_true, Bool.false_eq_true, ↓reduceIte]
               rw [hread]; dsimp only; rw [hs]; dsimp only; rw [hpt]
@@ -1243,10 +1327,12 @@ private theorem extractRvalDiscLenRepITree?_sound {Eff : Effect.{0}} {krate : Cr
             | adt id rs ts cs trs =>
               rw [hs] at h; dsimp only at h
               obtain ⟨htym, h⟩ := dp_ite_some h
-              simp only [Option.some.injEq, Prod.mk.injEq] at h; rcases h with ⟨rfl, rfl, rfl⟩
-              refine ⟨_, ?_, hm₁, .discriminantSym hev₁ (dagPrep_checkPlaceBounds_sound hbnd)
-                (resolvePlaceRead?_sound hres) (.hole ht hread hs htym) (.inl rfl) Ω₁.freshSym_isFresh⟩
-              dsimp only [extractRvalDiscLenRepITree?]
+              simp only [Option.some.injEq, Prod.mk.injEq] at h; rcases h with ⟨rfl, rfl, rfl, rfl⟩
+              refine ⟨hm₁, Nat.le_trans hle₁ (Nat.le_succ _), fun σ' hle => hfr₁ σ' (Nat.le_trans (Nat.le_succ _) hle),
+                _, ?_, .discriminantSym hev₁ (dagPrep_checkPlaceBounds_sound hbnd)
+                  (resolvePlaceRead?_sound hres) (.hole ht hread hs (semValMatchesErasedTy_of_valMatches htym))
+                  (.inl rfl) (hfr₁ s_pl (Nat.le_refl _)) ⟨Nat.le_refl _, Nat.lt_succ_self _⟩⟩
+              dsimp only [extractRvalDiscLenRepRangeITree?]
               rw [hexp]; simp only [hbnd, Bool.not_true, Bool.false_eq_true, ↓reduceIte]
               rw [hres]; simp only [ht, Bool.not_true, Bool.false_eq_true, ↓reduceIte]
               rw [hread]; dsimp only; rw [hs]; simp only [htym, ↓reduceIte]; rfl
@@ -1256,22 +1342,24 @@ private theorem extractRvalDiscLenRepITree?_sound {Eff : Effect.{0}} {krate : Cr
             | adt id rs ts cs trs =>
               rw [hs] at h; dsimp only at h
               obtain ⟨htym, h⟩ := dp_ite_some h
-              simp only [Option.some.injEq, Prod.mk.injEq] at h; rcases h with ⟨rfl, rfl, rfl⟩
+              simp only [Option.some.injEq, Prod.mk.injEq] at h; rcases h with ⟨rfl, rfl, rfl, rfl⟩
               have htym' : valMatchesErasedTy krate opaqueAdts (.sym σ (.adt id rs ts cs trs)) (.adt id rs ts cs trs) = true := by
                 simpa [valMatchesErasedTy] using htym
-              refine ⟨_, ?_, hm₁, .discriminantSym hev₁ (dagPrep_checkPlaceBounds_sound hbnd)
-                (resolvePlaceRead?_sound hres) (.hole ht hread hs htym) (.inr rfl) Ω₁.freshSym_isFresh⟩
-              dsimp only [extractRvalDiscLenRepITree?]
+              refine ⟨hm₁, Nat.le_trans hle₁ (Nat.le_succ _), fun σ' hle => hfr₁ σ' (Nat.le_trans (Nat.le_succ _) hle),
+                _, ?_, .discriminantSym hev₁ (dagPrep_checkPlaceBounds_sound hbnd)
+                  (resolvePlaceRead?_sound hres) (.hole ht hread hs (semValMatchesErasedTy_of_valMatches htym))
+                  (.inr rfl) (hfr₁ s_pl (Nat.le_refl _)) ⟨Nat.le_refl _, Nat.lt_succ_self _⟩⟩
+              dsimp only [extractRvalDiscLenRepRangeITree?]
               rw [hexp]; simp only [hbnd, Bool.not_true, Bool.false_eq_true, ↓reduceIte]
               rw [hres]; simp only [ht, Bool.not_true, Bool.false_eq_true, ↓reduceIte]
               rw [hread]; dsimp only; rw [hs]; simp only [htym', ↓reduceIte]; rfl
             | _ => rw [hs] at h; cases h
           | _ => rw [hs] at h; cases h
-  · dsimp only [dagPrep_evalRval?] at h
-    cases hp : dagPrep_evalPlaceExpr? krate opaqueAdts ctx.aliasFuel Ω pl with
+  · dsimp only [dagPrep_evalRvalRange?] at h
+    cases hp : dagPrep_evalPlaceExprRange? krate opaqueAdts ctx.aliasFuel s₀ Ω pl with
     | none => rw [hp] at h; cases h
     | some p =>
-      rcases p with ⟨sp, Ω₁⟩; rw [hp] at h; dsimp only at h
+      rcases p with ⟨sp, Ω₁, s_pl⟩; rw [hp] at h; dsimp only at h
       obtain ⟨hbnd', h⟩ := dp_ite_none_some h
       have hbnd : dagPrep_checkPlaceBounds Ω₁ sp = true := by cases hbc : dagPrep_checkPlaceBounds Ω₁ sp <;> simp_all
       cases hres : resolvePlaceRead? Ω₁ sp 16 with
@@ -1287,59 +1375,92 @@ private theorem extractRvalDiscLenRepITree?_sound {Eff : Effect.{0}} {krate : Cr
           | none => rw [hread, hpt] at h; cases h
           | some ty_pl =>
             rw [hread, hpt] at h
-            obtain ⟨itp, hexp, hm₁, hev₁⟩ := extractPlaceExprITree?_sound ctx hsglob hp
+            obtain ⟨hle₁, hfr₁, itp, hexp, hm₁, hev₁⟩ := extractPlaceExprRangeITree?_sound ctx hsglob hfr hp
             have hs₁ := StaticGlobalSigValid.mono hsglob hm₁
             cases ty_pl with
             | array elemTy len =>
-              obtain ⟨htym, h⟩ := dp_ite_some h
-              simp only [Option.some.injEq, Prod.mk.injEq] at h; rcases h with ⟨rfl, rfl, rfl⟩
-              refine ⟨_, ?_, hm₁, .lenArray hev₁ (dagPrep_checkPlaceBounds_sound hbnd)
-                (resolvePlaceRead?_sound hres) (.hole ht hread rfl htym)⟩
-              dsimp only [extractRvalDiscLenRepITree?]
+              obtain ⟨hcond, h⟩ := dp_ite_some h
+              simp only [Bool.and_eq_true] at hcond
+              simp only [Option.some.injEq, Prod.mk.injEq] at h; rcases h with ⟨rfl, rfl, rfl, rfl⟩
+              have hsz : ∃ c, sz? = some c ∧ constNatVal? c = some len := by
+                cases hszc : sz? with
+                | none => rw [hszc] at hcond; cases hcond.1
+                | some c => rw [hszc] at hcond; exact ⟨c, rfl, beq_iff_eq.mp hcond.1⟩
+              refine ⟨hm₁, hle₁, hfr₁, _, ?_, .lenArray hev₁ (dagPrep_checkPlaceBounds_sound hbnd)
+                (resolvePlaceRead?_sound hres) (.hole ht hread rfl (semValMatchesErasedTy_of_valMatches hcond.2)) hsz⟩
+              dsimp only [extractRvalDiscLenRepRangeITree?]
               rw [hexp]; simp only [hbnd, Bool.not_true, Bool.false_eq_true, ↓reduceIte]
               rw [hres]; simp only [ht, Bool.not_true, Bool.false_eq_true, ↓reduceIte]
-              rw [hread, hpt]; simp only [htym, ↓reduceIte]
+              rw [hread, hpt]; simp only [hcond.2, Bool.and_true]
+              rcases hsz with ⟨c, rfl, hceq⟩; simp [hceq]
             | slice elemTy =>
               obtain ⟨hcond, h⟩ := dp_ite_some h
               simp only [Bool.and_eq_true] at hcond
-              simp only [Option.some.injEq, Prod.mk.injEq] at h; rcases h with ⟨rfl, rfl, rfl⟩
+              simp only [Option.some.injEq, Prod.mk.injEq] at h; rcases h with ⟨rfl, rfl, rfl, rfl⟩
+              have hsz : sz? = none := Option.isNone_iff_eq_none.mp hcond.1.1
               have hval := evalSymValFn?_spec hs₁ hcond.2
-              refine ⟨_, ?_, hm₁, .lenSlice
-                (fun env => evalSymValFn? krate opaqueAdts ctx Ω₁ env.vals 32 v_raw.stripLoans (.slice elemTy))
-                hev₁ (dagPrep_checkPlaceBounds_sound hbnd) (resolvePlaceRead?_sound hres)
-                (.hole ht hread rfl hcond.1) Ω₁.freshSym_isFresh (fun env a => hval env.vals a)⟩
-              dsimp only [extractRvalDiscLenRepITree?]
+              refine ⟨hm₁, Nat.le_trans hle₁ (Nat.le_succ _), fun σ hle => hfr₁ σ (Nat.le_trans (Nat.le_succ _) hle),
+                _, ?_, .lenSlice
+                  (fun env => evalSymValFn? krate opaqueAdts ctx Ω₁ env.vals 32 v_raw.stripLoans (.slice elemTy))
+                  hev₁ (dagPrep_checkPlaceBounds_sound hbnd) (resolvePlaceRead?_sound hres)
+                  (.hole ht hread rfl (semValMatchesErasedTy_of_valMatches hcond.1.2)) (hfr₁ s_pl (Nat.le_refl _))
+                  ⟨Nat.le_refl _, Nat.lt_succ_self _⟩ (fun env a => hval env.vals a) hsz⟩
+              dsimp only [extractRvalDiscLenRepRangeITree?]
               rw [hexp]; simp only [hbnd, Bool.not_true, Bool.false_eq_true, ↓reduceIte]
               rw [hres]; simp only [ht, Bool.not_true, Bool.false_eq_true, ↓reduceIte]
-              rw [hread, hpt]; simp only [hcond.1, hcond.2, Bool.and_self, ↓reduceIte]; rfl
+              rw [hread, hpt]; simp only [hcond.1.1, hcond.1.2, hcond.2, Bool.and_self, ↓reduceIte]; rfl
             | _ => cases h
-  · dsimp only [dagPrep_evalRval?] at h
+  · dsimp only [dagPrep_evalRvalRange?] at h
     cases hcnt : constNatVal? cnt with
     | none => rw [hcnt] at h; cases h
     | some n =>
       rw [hcnt] at h; dsimp only at h
-      cases ho : dagPrep_evalOperand? krate opaqueAdts ctx.aliasFuel Ω op with
+      cases ho : dagPrep_evalOperandRange? krate opaqueAdts ctx.aliasFuel s₀ Ω op with
       | none => rw [ho] at h; cases h
       | some p =>
-        rcases p with ⟨v₀, elemTy, Ω₁⟩; rw [ho] at h; dsimp only at h
-        obtain ⟨ito, hexo, hm₁, hev₁⟩ := extractOperandITree?_sound ctx hsglob ho
-        by_cases hn1 : n ≤ 1
+        rcases p with ⟨v₀, elemTy, Ω₁, s_op⟩; rw [ho] at h; dsimp only at h
+        obtain ⟨hle₁, hfr₁, ito, hexo, hm₁, hev₁⟩ := extractOperandRangeITree?_sound ctx hsglob hfr ho
+        by_cases hn1 : n == 1
         · simp only [hn1, ↓reduceIte, Option.some.injEq, Prod.mk.injEq] at h
-          rcases h with ⟨rfl, rfl, rfl⟩
-          refine ⟨_, ?_, hm₁, .repeatArray hev₁ hcnt (.inl ⟨hn1, rfl, rfl⟩)⟩
-          dsimp only [extractRvalDiscLenRepITree?]
+          rcases h with ⟨rfl, rfl, rfl, rfl⟩
+          refine ⟨hm₁, hle₁, hfr₁, _, ?_, .repeatArray hev₁ hcnt (.inl ⟨beq_iff_eq.mp hn1, rfl, rfl, Nat.le_refl _⟩)⟩
+          dsimp only [extractRvalDiscLenRepRangeITree?]
           rw [hcnt, hexo]; simp only [hn1, ↓reduceIte]
-        · simp only [hn1, ↓reduceIte] at h
-          obtain ⟨hcp, h⟩ := dp_ite_some h
+        · have hn1F : (n == 1) = false := Bool.eq_false_iff.mpr hn1
+          simp only [hn1F, Bool.false_eq_true, ↓reduceIte] at h
+          obtain ⟨hcond, h⟩ := dp_ite_some h
+          simp only [Bool.and_eq_true] at hcond
           simp only [Option.map_eq_some_iff, Prod.mk.injEq] at h
-          rcases h with ⟨⟨vs, ns, n'⟩, href, rfl, rfl, rfl⟩
-          obtain ⟨_, _, hrf⟩ := tebRefreshCopyValList_spec ctx (List.replicate n v₀) vs Ω₁.freshSym n' ns
-            (fun σ hle hcon => not_mem_of_listMaxNat_lt (Nat.lt_of_succ_le hle)
-              ((mem_allSyms_iff_containsSym Ω₁ σ).mpr hcon)) href
-          refine ⟨_, ?_, hm₁, .repeatArray hev₁ hcnt
-            (.inr ⟨dagPrep_isAlwaysCopyable_sound ctx 16 elemTy hcp, ns, hrf⟩)⟩
-          dsimp only [extractRvalDiscLenRepITree?]
-          rw [hcnt, hexo]; simp only [hn1, ↓reduceIte, hcp, href, Option.map_some]
+          rcases h with ⟨⟨vs, ns, n'⟩, href, rfl, rfl, rfl, rfl⟩
+          obtain ⟨hle_rf, _, hrf⟩ := tebRefreshCopyValList_spec ctx (List.replicate n v₀) vs s_op n' ns hfr₁ href
+          refine ⟨hm₁, Nat.le_trans hle₁ hle_rf, fun σ hle => hfr₁ σ (Nat.le_trans hle_rf hle),
+            _, ?_, .repeatArray hev₁ hcnt (.inr ⟨dagPrep_isAlwaysCopyable_sound ctx 16 elemTy hcond.1, hcond.2, ns, hrf⟩)⟩
+          dsimp only [extractRvalDiscLenRepRangeITree?]
+          rw [hcnt, hexo]; simp only [hn1F, Bool.false_eq_true, ↓reduceIte, hcond.1, hcond.2, Bool.and_self, href, Option.map_some]
+
+theorem extractRvalRangeITree?_sound {Eff : Effect.{0}} {krate : Crate} {opaqueAdts : List TypeDeclId}
+    {fd : FunDecl} (ctx : PolyTyCtx Eff krate fd) {sglob : StaticGlobalSig Eff krate fd ctx}
+    {s₀ s₁ : SymId} {Ω Ω' : SymState} {rv : Rvalue} {destTy? : Option SymTy} {v : SymVal} {τ : SymTy}
+    (hsglob : StaticGlobalSigValid Ω sglob)
+    (hfr : ∀ σ, s₀ ≤ σ → Ω.SymFresh σ)
+    (h : dagPrep_evalRvalRange? krate opaqueAdts ctx.aliasFuel s₀ Ω rv destTy? = some (v, τ, Ω', s₁)) :
+    StaticLoansMono Ω Ω' ∧ s₀ ≤ s₁ ∧ (∀ σ, s₁ ≤ σ → Ω'.SymFresh σ) ∧
+    ∃ it,
+      extractRvalRangeITree? krate opaqueAdts ctx s₀ Ω rv destTy? = some (v, ⟨τ, Ω', s₁, it⟩) ∧
+      EvalRvalRange krate opaqueAdts ctx sglob s₀ s₁ Ω rv v τ Ω' it := by
+  cases rv with
+  | Use op wr =>
+    obtain ⟨hle, hfr', it, hex, hm, hev⟩ := extractOperandRangeITree?_sound ctx hsglob hfr h
+    exact ⟨hm, hle, hfr', it, hex, .use hev⟩
+  | Ref pl bk => exact extractRvalRefRangeITree?_sound ctx hsglob hfr h
+  | UnaryOp unop op => exact extractRvalUnaryRangeITree?_sound ctx hsglob hfr h
+  | BinaryOp binop lhs rhs => exact extractRvalBinaryRangeITree?_sound ctx hsglob hfr h
+  | Aggregate kind ops => exact extractRvalAggRangeITree?_sound ctx hsglob hfr h
+  | Discriminant pl => exact extractRvalDiscLenRepRangeITree?_sound ctx hsglob hfr (.inl ⟨pl, rfl⟩) h
+  | Len pl t s => exact extractRvalDiscLenRepRangeITree?_sound ctx hsglob hfr (.inr (.inl ⟨pl, t, s, rfl⟩)) h
+  | Repeat op t c => exact extractRvalDiscLenRepRangeITree?_sound ctx hsglob hfr (.inr (.inr ⟨op, t, c, rfl⟩)) h
+  | RawPtr _ _ | NullaryOp _ _ | ShallowInitBox _ _ | Unsupported =>
+    simp [dagPrep_evalRvalRange?] at h
 
 theorem extractRvalITree?_sound {Eff : Effect.{0}} {krate : Crate} {opaqueAdts : List TypeDeclId}
     {fd : FunDecl} (ctx : PolyTyCtx Eff krate fd) {sglob : StaticGlobalSig Eff krate fd ctx}
@@ -1349,19 +1470,12 @@ theorem extractRvalITree?_sound {Eff : Effect.{0}} {krate : Crate} {opaqueAdts :
     ∃ it,
       extractRvalITree? krate opaqueAdts ctx Ω rv destTy? = some (v, ⟨τ, Ω', it⟩) ∧
       StaticLoansMono Ω Ω' ∧ EvalRval krate opaqueAdts ctx sglob Ω rv v τ Ω' it := by
-  cases rv with
-  | Use op wr =>
-    obtain ⟨it, hex, hm, hev⟩ := extractOperandITree?_sound ctx hsglob h
-    exact ⟨it, hex, hm, .use hev⟩
-  | Ref pl bk => exact extractRvalRefITree?_sound ctx hsglob h
-  | UnaryOp unop op => exact extractRvalUnaryITree?_sound ctx hsglob h
-  | BinaryOp binop lhs rhs => exact extractRvalBinaryITree?_sound ctx hsglob h
-  | Aggregate kind ops => exact extractRvalAggITree?_sound ctx hsglob h
-  | Discriminant pl => exact extractRvalDiscLenRepITree?_sound ctx hsglob (.inl ⟨pl, rfl⟩) h
-  | Len pl t s => exact extractRvalDiscLenRepITree?_sound ctx hsglob (.inr (.inl ⟨pl, t, s, rfl⟩)) h
-  | Repeat op t c => exact extractRvalDiscLenRepITree?_sound ctx hsglob (.inr (.inr ⟨op, t, c, rfl⟩)) h
-  | RawPtr _ _ | NullaryOp _ _ | ShallowInitBox _ _ | Unsupported =>
-    simp [dagPrep_evalRval?] at h
+  simp only [dagPrep_evalRval?, Option.map_eq_some_iff, Prod.mk.injEq] at h
+  rcases h with ⟨⟨v', τ', Ω'', s₁⟩, h', rfl, rfl, rfl⟩
+  have hfr : ∀ σ, Ω.freshSym ≤ σ → Ω.SymFresh σ := fun σ hle hcon =>
+    not_mem_of_listMaxNat_lt (Nat.lt_of_succ_le hle) ((mem_allSyms_iff_containsSym Ω σ).mpr hcon)
+  obtain ⟨hm, _, _, it, hex, hit⟩ := extractRvalRangeITree?_sound ctx hsglob hfr h'
+  exact ⟨it, by simp [extractRvalITree?, hex], hm, Ω.freshSym, s₁, Nat.le_refl _, hit⟩
 
 end OperandsAndRvalITree
 
@@ -1423,7 +1537,8 @@ def extractCallSiteMatch? (krate : Crate) (opaqueAdts : List TypeDeclId) (fd : F
     (Ω_in : SymState) (info : InferredSigSlots) (argVals : List SymVal) :
     Option (SymVal × SymState × List (RegionVar × AbsId) × List (RegionVar × AbsId) ×
       (RegionVar → List AbsProjEntry) × (RegionVar → List AbsProjEntry) ×
-      (RegionVar → List AbsProjEntry) × (RegionVar → List AbsProjEntry)) :=
+      (RegionVar → List AbsProjEntry) × (RegionVar → List AbsProjEntry) ×
+      List (LLBC.Loan × SymTy)) :=
   if !info.isDag then none
   else match dagPrep_callArgsToAbs? krate opaqueAdts Ω_in info.sig.inputs argVals with
   | none => none
@@ -1446,18 +1561,18 @@ def extractCallSiteMatch? (krate : Crate) (opaqueAdts : List TypeDeclId) (fd : F
         let newAbs := buildDagAbsList info mainPairs pipePairs pipeEntries mainEntries true
         let newStat := S_ret.foldl (fun m (ℓ, ty) => m.insert ℓ ty) Ω_in.staticLoans
         some (retVal, { Ω_in with staticLoans := newStat, abs := Ω_in.abs ++ newAbs },
-          mainPairs, pipePairs, A_in, P_in, A_out, P_out)
+          mainPairs, pipePairs, A_in, P_in, A_out, P_out, S_ret)
 
 theorem extractCallSiteMatch?_sound {krate : Crate} {opaqueAdts : List TypeDeclId} {fd : FunDecl}
     {Ω_in Ω_post : SymState} {info : InferredSigSlots} {argVals : List SymVal} {retVal : SymVal}
     (h : dagPrep_checkCallSite? krate opaqueAdts fd Ω_in info argVals = some (retVal, Ω_post)) :
-    ∃ mainPairs pipePairs A_in P_in A_out P_out,
+    ∃ mainPairs pipePairs A_in P_in A_out P_out S_ret,
       extractCallSiteMatch? krate opaqueAdts fd Ω_in info argVals =
-        some (retVal, Ω_post, mainPairs, pipePairs, A_in, P_in, A_out, P_out) ∧
+        some (retVal, Ω_post, mainPairs, pipePairs, A_in, P_in, A_out, P_out, S_ret) ∧
       StaticLoansMono Ω_in Ω_post ∧
       ∃ (m : CallSiteAbsMatch krate opaqueAdts fd Ω_in Ω_post info argVals retVal),
         m.mainPairs = mainPairs ∧ m.pipePairs = pipePairs ∧
-        m.A_in = A_in ∧ m.P_in = P_in ∧ m.A_out = A_out ∧ m.P_out = P_out := by
+        m.A_in = A_in ∧ m.P_in = P_in ∧ m.A_out = A_out ∧ m.P_out = P_out ∧ m.S_ret = S_ret := by
   have h0 := h
   dsimp only [dagPrep_checkCallSite?] at h
   obtain ⟨hdag', h⟩ := dp_ite_none_some h
@@ -1491,7 +1606,7 @@ theorem extractCallSiteMatch?_sound {krate : Crate} {opaqueAdts : List TypeDeclI
         (Ω_in.LoanFresh_iff_not_mem_allLoans p.1).mpr
           (not_mem_of_listMaxNat_lt (Nat.lt_of_succ_le
             (hrange.loanBound p.1 (Or.inr (Or.inr (Or.inr (List.mem_map_of_mem hp))))).1))
-      refine ⟨_, _, A_in, P_in, A_out, P_out, ?_, hmono, ⟨{
+      refine ⟨_, _, A_in, P_in, A_out, P_out, S_ret, ?_, hmono, ⟨{
         mainPairs := info.outlivesDagOrder.zipIdx.map fun (ρ, i) => (ρ, Ω_in.freshAbsId + i)
         pipePairs := info.sig.nestedInnerRegions.zipIdx.map fun (ρ, i) =>
           (ρ, Ω_in.freshAbsId + info.outlivesDagOrder.length + i)
@@ -1522,7 +1637,7 @@ theorem extractCallSiteMatch?_sound {krate : Crate} {opaqueAdts : List TypeDeclI
         hstat_fresh := hstat_fresh
         hpost_loc := rfl, hpost_anon := rfl, hpost_stat := rfl, hpost_abs := rfl
         houtlives := fun p hp => dagPrep_callerOutlivesOk_sound (List.all_eq_true.mp houtlB p hp)
-      }, rfl, rfl, rfl, rfl, rfl, rfl⟩⟩
+      }, rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩⟩
       simp [extractCallSiteMatch?, hdag, hargs, hout, hdisjB, houtlB]
 
 
@@ -1673,12 +1788,12 @@ noncomputable def extractStraightStepITree? {Eff : Effect.{0}} (krate : Crate) (
   match s with
   | .Assign dest rv =>
     let destTy? := placeSymTy? krate ctx.aliasFuel dest
-    match extractRvalITree? krate opaqueAdts ctx Ω rv destTy? with
+    match extractRvalRangeITree? krate opaqueAdts ctx Ω.freshSym Ω rv destTy? with
     | none => none
-    | some (v_new, ⟨τ_new, Ω₁, it_rv⟩) =>
-      match extractPlaceExprITree? krate opaqueAdts ctx Ω₁ dest with
+    | some (v_new, ⟨τ_new, Ω₁, s₁, it_rv⟩) =>
+      match extractPlaceExprRangeITree? krate opaqueAdts ctx s₁ Ω₁ dest with
       | none => none
-      | some (sp, Ω₂, it_pl) =>
+      | some (sp, Ω₂, _, it_pl) =>
         if !dagPrep_checkPlaceBounds Ω₂ sp then none
         else match resolvePlace? Ω₂ sp 16 with
         | none => none
@@ -1855,7 +1970,7 @@ noncomputable def extractStraightStepITree? {Eff : Effect.{0}} (krate : Crate) (
                 | some (argVals, Ω_args, it_args) =>
                   match extractCallSiteMatch? krate opaqueAdts fd Ω_args entry.info argVals with
                   | none => none
-                  | some (v_ret, Ω_mid, mainPairs, pipePairs, A_in, P_in, A_out, P_out) =>
+                  | some (v_ret, Ω_mid, mainPairs, pipePairs, A_in, P_in, A_out, P_out, S_ret) =>
                     match resolvePlace? Ω_mid sp_dest 16 with
                     | none => none
                     | some h_destPost =>
@@ -1869,18 +1984,23 @@ noncomputable def extractStraightStepITree? {Eff : Effect.{0}} (krate : Crate) (
                               let env₀ ← it_dest env
                               let (env₁, argTup) ← it_args env₀
                               let callRes ← entry.callModel argTup
+                              let callFreshLoans :=
+                                (loansInVal v_ret ++
+                                  (entry.info.outlivesDagOrder.flatMap fun ρ => (A_out ρ).flatMap loansInAbsEntry) ++
+                                  S_ret.map Prod.fst).eraseDups
+                              let env₁_mint := callFreshLoans.foldl (fun e ℓ => e.mintFreshLoan Ω_args.allLoans ℓ) env₁
                               let env_call : SymExecEnv ctx :=
                                 if hmut : entry.info.sig.hasNonStaticMutSignature then
                                   let resPair : ctx.carrier entry.outputTy ×
                                       BackClosureTuple Eff krate fd ctx.tyCarriers ctx.constVals ctx.dicts entry.info ctx.adtMap :=
                                     cast (by simp [CallSpecResult, hmut]) callRes
-                                  let env₁' := env₁.withVals
+                                  let env₁' := env₁_mint.withVals
                                     (bindProjOutput ctx mainPairs A_out entry.outputTy v_ret resPair.1)
                                   registerCallBacks ctx entry.info mainPairs pipePairs
                                     A_in P_in A_out P_out resPair.2 env₁' (some argVals) (some v_ret)
                                 else
                                   let a_ret : ctx.carrier entry.outputTy := cast (by simp [CallSpecResult, hmut]) callRes
-                                  env₁.withVals (bindProjOutput ctx mainPairs A_out entry.outputTy v_ret a_ret)
+                                  env₁_mint.withVals (bindProjOutput ctx mainPairs A_out entry.outputTy v_ret a_ret)
                               let env₂ ← xf_rel env_call
                               pure (SymExitVal.normal env₂))
                         else none
@@ -1924,14 +2044,14 @@ theorem extractStraightStepITree?_sound {Eff : Effect.{0}} {krate : Crate}
   cases s with
   | Assign dest rv =>
     dsimp only [dagPrep_checkStraightStep?] at hm
-    cases hrv : dagPrep_evalRval? krate opaqueAdts ctx.aliasFuel Ω rv (placeSymTy? krate ctx.aliasFuel dest) with
+    cases hrv : dagPrep_evalRvalRange? krate opaqueAdts ctx.aliasFuel Ω.freshSym Ω rv (placeSymTy? krate ctx.aliasFuel dest) with
     | none => rw [hrv] at hm; cases hm
     | some p =>
-      rcases p with ⟨v_new, τ_new, Ω₁⟩; rw [hrv] at hm; dsimp only at hm
-      cases hp : dagPrep_evalPlaceExpr? krate opaqueAdts ctx.aliasFuel Ω₁ dest with
+      rcases p with ⟨v_new, τ_new, Ω₁, s₁⟩; rw [hrv] at hm; dsimp only at hm
+      cases hp : dagPrep_evalPlaceExprRange? krate opaqueAdts ctx.aliasFuel s₁ Ω₁ dest with
       | none => rw [hp] at hm; cases hm
       | some q =>
-        rcases q with ⟨sp, Ω₂⟩; rw [hp] at hm; dsimp only at hm
+        rcases q with ⟨sp, Ω₂, s₂⟩; rw [hp] at hm; dsimp only at hm
         obtain ⟨hbnd', hm⟩ := dp_ite_none_some hm
         have hbnd : dagPrep_checkPlaceBounds Ω₂ sp = true := by cases hbc : dagPrep_checkPlaceBounds Ω₂ sp <;> simp_all
         cases hres : resolvePlace? Ω₂ sp 16 with
@@ -1949,9 +2069,12 @@ theorem extractStraightStepITree?_sound {Eff : Effect.{0}} {krate : Crate}
             | some τ_dest =>
               rw [hread, hty] at hm; dsimp only at hm
               obtain ⟨hc, hw⟩ := dp_ite_some hm; simp only [Bool.and_eq_true] at hc
-              obtain ⟨it_rv, hex_rv, hm1, hevRv⟩ := extractRvalITree?_sound ctx hsglob hrv
-              obtain ⟨it_pl, hex_pl, _, hevPl⟩ := extractPlaceExprITree?_sound ctx (StaticGlobalSigValid.mono hsglob hm1) hp
-              refine ⟨_, ?_, .assign hevRv hevPl (dagPrep_checkPlaceBounds_sound hbnd) (resolvePlace?_sound hres)
+              have hfr0 : ∀ σ, Ω.freshSym ≤ σ → Ω.SymFresh σ := fun σ hle hcon =>
+                not_mem_of_listMaxNat_lt (Nat.lt_of_succ_le hle) ((mem_allSyms_iff_containsSym Ω σ).mpr hcon)
+              obtain ⟨hm1, _, hfr1, it_rv, hex_rv, hevRv⟩ := extractRvalRangeITree?_sound ctx hsglob hfr0 hrv
+              obtain ⟨_, _, it_pl, hex_pl, _, hevPl⟩ :=
+                extractPlaceExprRangeITree?_sound ctx (StaticGlobalSigValid.mono hsglob hm1) hfr1 hp
+              refine ⟨_, ?_, .assign (Nat.le_refl _) hevRv hevPl (dagPrep_checkPlaceBounds_sound hbnd) (resolvePlace?_sound hres)
                 hal'.1 hal'.2 hread hc.1 hty hc.2 hw hpostF hxf_rel⟩
               dsimp only [extractStraightStepITree?]
               rw [hex_rv]; dsimp only; rw [hex_pl]
@@ -2249,8 +2372,8 @@ theorem extractStraightStepITree?_sound {Eff : Effect.{0}} {krate : Crate}
                         (StaticGlobalSigValid.mono hsglob (hm1.trans hm2)) hargs'
                       have hcs' : dagPrep_checkCallSite? krate opaqueAdts fd Ω_args entry.info argVals = some (v_ret, Ω_mid') := by
                         rw [hinfo]; exact hcs
-                      obtain ⟨mainPairs, pipePairs, A_in, P_in, A_out, P_out, hex_cs, _, matchAbs,
-                        hm1', hm2', hm3', hm4', hm5', hm6'⟩ := extractCallSiteMatch?_sound hcs'
+                      obtain ⟨mainPairs, pipePairs, A_in, P_in, A_out, P_out, S_ret, hex_cs, _, matchAbs,
+                        hm1', hm2', hm3', hm4', hm5', hm6', hm7'⟩ := extractCallSiteMatch?_sound hcs'
                       have htyEq : entry.outputTy.eqUpToRegions τ_dest = true := by
                         rw [← entry.hsigOut, hinfo]; exact hc.2
                       refine ⟨_, ?_, .call hentry hevPl (dagPrep_checkPlaceBounds_sound hbnd) (resolvePlace?_sound hresPre)
@@ -2258,7 +2381,7 @@ theorem extractStraightStepITree?_sound {Eff : Effect.{0}} {krate : Crate}
                         hnsPost htyEq hw hpostF hxf_rel (matchAbs := matchAbs)⟩
                       simp [extractStraightStepITree?, hentry, hex_dest, hbnd, hresPre, hal'.1, hal'.2,
                         hread, hty, hc.1, htyEq, hdeinit, hex_args, hex_cs, hresPost, hnsPost, hw, hmono, hex_rel,
-                        hm1', hm2', hm3', hm4', hm5', hm6']
+                        hm1', hm2', hm3', hm4', hm5', hm6', hm7']
   | Nop =>
     simp only [dagPrep_checkStraightStep?, Option.some.injEq] at hm; subst hm
     refine ⟨_, ?_, .postWeaken (.nop hpostM) (tebPostRefines_normalStep halive hxf_rel)⟩

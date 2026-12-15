@@ -1799,6 +1799,54 @@ def StateRelMergeCompat (gs : GenSubst) (ntc : Nat) (tyVarsOfReg : RegionVar →
 
 /-- Stepwise compatibility predicate characterizing polymorphic `StateRelStepRel` steps whose
     instantiation under `(gs, ntc, tyVarsOfReg)` refines directly to `substGSymState gs ntc tyVarsOfReg Ω'`. -/
+private theorem mem_shrBorrowsInVal_iff_containsBorrowShr (ℓ : LLBC.Loan) (v : SymVal) :
+    ℓ ∈ shrBorrowsInVal v ↔ v.containsBorrowShr ℓ = true := by
+  induction v using SymVal.ind with
+  | borrowShr _ _ => simp [shrBorrowsInVal, collectInVal, SymVal.containsBorrowShr]
+  | borrowMut _ _ ih | loanShr _ _ ih | box _ ih => simp [shrBorrowsInVal, SymVal.containsBorrowShr, ih]
+  | tuple fs ih | variant _ _ _ fs ih | array _ fs ih | slice _ fs ih =>
+    simp only [shrBorrowsInVal, collectInVal_tuple, collectInVal_variant, collectInVal_array, collectInVal_slice,
+      SymVal.containsBorrowShr, List.mem_flatMap, List.any_eq_true, List.mem_attach, true_and, Subtype.exists]
+    exact ⟨fun ⟨f, hf, h⟩ => ⟨f, hf, (ih f hf).mp h⟩, fun ⟨f, hf, h⟩ => ⟨f, hf, (ih f hf).mpr h⟩⟩
+  | _ => simp [shrBorrowsInVal, collectInVal, SymVal.containsBorrowShr]
+
+private theorem mem_shrBorrowsInAbsEntry_iff_containsBorrowShr (ℓ : LLBC.Loan) (e : AbsProjEntry) :
+    ℓ ∈ shrBorrowsInAbsEntry e ↔ e.containsBorrowShr ℓ = true := by
+  cases e with
+  | borrowShr _ _ => simp [shrBorrowsInAbsEntry, AbsProjEntry.containsBorrowShr]
+  | borrowMut _ _ | loanShr _ _ => simp [shrBorrowsInAbsEntry, AbsProjEntry.containsBorrowShr, mem_shrBorrowsInVal_iff_containsBorrowShr]
+  | _ => simp [shrBorrowsInAbsEntry, AbsProjEntry.containsBorrowShr]
+
+private theorem containsBorrowShr_substGSymState_iff (gs : GenSubst) (ntc : Nat)
+    (tyVarsOfReg : RegionVar → List TypeVarId) (Ω : SymState) (ℓ : LLBC.Loan) :
+    (substGSymState gs ntc tyVarsOfReg Ω).containsBorrowShr ℓ ↔ Ω.containsBorrowShr ℓ := by
+  have hloc : ∀ x v', (substGSymState gs ntc tyVarsOfReg Ω).getLocal? x = some (.live v') ↔
+      ∃ v, Ω.getLocal? x = some (.live v) ∧ substGSymVal gs ntc v = v' := fun x v' => by
+    rw [getLocal?_substGSymState]; cases Ω.getLocal? x with | none => simp | some slot => cases slot <;> simp [substGLocalSlot, eq_comm]
+  have hanon : ∀ u v', (substGSymState gs ntc tyVarsOfReg Ω).getAnon? u = some v' ↔
+      ∃ v, Ω.getAnon? u = some v ∧ substGSymVal gs ntc v = v' := fun u v' => by
+    rw [getAnon?_substGSymState]; cases Ω.getAnon? u <;> simp [eq_comm]
+  simp only [SymState.containsBorrowShr, hloc, hanon, ← mem_shrBorrowsInVal_iff_containsBorrowShr]
+  constructor
+  · rintro (⟨x, _, ⟨v, hx, rfl⟩, hv⟩ | ⟨u, _, ⟨v, hu, rfl⟩, hv⟩ | ⟨A', hA', hc⟩)
+    · exact Or.inl ⟨x, v, hx, by simpa using hv⟩
+    · exact Or.inr (Or.inl ⟨u, v, hu, by simpa using hv⟩)
+    · obtain ⟨A, hA, rfl⟩ := List.mem_map.mp hA'
+      simp only [RegionAbs.containsBorrowShr, List.any_eq_true, ← mem_shrBorrowsInAbsEntry_iff_containsBorrowShr] at hc
+      have hsh := congrArg (ℓ ∈ ·) (shrBorrowsInAbs_substGRegionAbsDedup gs ntc tyVarsOfReg A)
+      simp only [shrBorrowsInAbs, List.mem_flatMap] at hsh
+      obtain ⟨e₀, he₀, h0⟩ := hsh.mp hc
+      exact Or.inr (Or.inr ⟨A, hA, List.any_eq_true.mpr ⟨e₀, he₀, (mem_shrBorrowsInAbsEntry_iff_containsBorrowShr ℓ e₀).mp h0⟩⟩)
+  · rintro (⟨x, v, hx, hv⟩ | ⟨u, v, hu, hv⟩ | ⟨A, hA, hc⟩)
+    · exact Or.inl ⟨x, _, ⟨v, hx, rfl⟩, by simpa using hv⟩
+    · exact Or.inr (Or.inl ⟨u, _, ⟨v, hu, rfl⟩, by simpa using hv⟩)
+    · simp only [RegionAbs.containsBorrowShr, List.any_eq_true, ← mem_shrBorrowsInAbsEntry_iff_containsBorrowShr] at hc
+      have hsh := congrArg (ℓ ∈ ·) (shrBorrowsInAbs_substGRegionAbsDedup gs ntc tyVarsOfReg A)
+      simp only [shrBorrowsInAbs, List.mem_flatMap] at hsh
+      refine Or.inr (Or.inr ⟨_, List.mem_map.mpr ⟨A, hA, rfl⟩, ?_⟩)
+      simp only [RegionAbs.containsBorrowShr, List.any_eq_true, ← mem_shrBorrowsInAbsEntry_iff_containsBorrowShr]
+      exact hsh.mpr hc
+
 def StateRelStepCompat (krate : Crate) (opaqueAdts : List TypeDeclId)
     (gs : GenSubst) (ntc : Nat) (tyVarsOfReg : RegionVar → List TypeVarId)
     (Ω : SymState) : StateRelStep → Prop
@@ -1856,7 +1904,8 @@ def StateRelStepCompat (krate : Crate) (opaqueAdts : List TypeDeclId)
       StateRelMergeCompat gs ntc tyVarsOfReg A₁ A₂
   | .absEndSharedLoanDrop aid idx =>
     ∀ A pre ℓ snap suf, Ω.findAbs? aid = some A → A.entries = pre ++ [.loanShr ℓ snap] ++ suf → pre.length = idx →
-      (substGSymVal gs ntc snap).hasNoSymB = true
+      (substGSymVal gs ntc snap).hasNoSymB = true ∧
+      (substGSymState gs ntc tyVarsOfReg Ω).hasSymBOrProjBorrows = false
 
 private theorem stateRelG_findAbs?_mem_unique {Ω : SymState} {aid : AbsId} {A B : RegionAbs}
     (hfind : Ω.findAbs? aid = some A) (huniq : Ω.UniqueAbsAt aid)
@@ -2102,7 +2151,8 @@ theorem stateRelStepRel_substG_compat {krate : Crate} {opaqueAdts : List TypeDec
       hne ((uniqueAbsAt_substGSymState_iff _ _ _ _ _).mpr hu₁) ((uniqueAbsAt_substGSymState_iff _ _ _ _ _).mpr hu₂)
       ⟨by simpa using hr1, by simpa using hr2⟩ (by simpa [removeAbs_substGSymState] using (absIdFresh_substGSymState_iff _ _ _ _ _).mpr hf)
       (mergeAbs_substGRegionAbsDedup gs ntc tyVarsOfReg hreg hmerge hmc.1 hmc.2)
-      (fun ℓ h1 h2 => by simpa using hmut ℓ (by simpa using h1) (by simpa using h2))
+      ⟨fun ℓ h1 h2 => by simpa using hmut.1 ℓ (by simpa using h1) (by simpa using h2),
+       fun ℓ h1 h2 => by simpa using hmut.2 ℓ (by simpa using h1) (by simpa using h2)⟩
       ⟨stateRelG_hasUncancProj_substGRegionAbsDedup gs ntc tyVarsOfReg hnup.1, stateRelG_hasUncancProj_substGRegionAbsDedup gs ntc tyVarsOfReg hnup.2⟩
       (fun ℓ h1 h2 => let ⟨hfℓ, hncℓ⟩ := hdmut ℓ (by simpa using h1) (by simpa using h2)
         ⟨by simpa [removeAbs_substGSymState] using (loanFresh_substGSymState_iff _ _ _ _ _).mpr hfℓ, by simpa using hncℓ⟩)
@@ -2122,7 +2172,8 @@ theorem stateRelStepRel_substG_compat {krate : Crate} {opaqueAdts : List TypeDec
       ((uniqueAbsAt_substGSymState_iff _ _ _ _ _).mpr hu₁) ((uniqueAbsAt_substGSymState_iff _ _ _ _ _).mpr hu₂)
       (by simpa using hnb) (by simpa [substGRegionAbsDedup] using hnoInd) (by simpa [removeAbs_substGSymState] using (absIdFresh_substGSymState_iff _ _ _ _ _).mpr hf)
       (by simpa [substGRegionAbsDedup] using mergeAbs_substGRegionAbsDedup gs ntc tyVarsOfReg hreg hmerge hmc.1 hmc.2)
-      (fun ℓ h1 h2 => by simpa using hmut ℓ (by simpa using h1) (by simpa using h2))
+      ⟨fun ℓ h1 h2 => by simpa using hmut.1 ℓ (by simpa using h1) (by simpa using h2),
+       fun ℓ h1 h2 => by simpa using hmut.2 ℓ (by simpa using h1) (by simpa using h2)⟩
       (stateRelG_hasUncancProj_substGRegionAbsDedup gs ntc tyVarsOfReg hnup)
       (fun ℓ h1 h2 => let ⟨hfℓ, hncℓ⟩ := hdmut ℓ (by simpa using h1) (by simpa using h2)
         ⟨by simpa [removeAbs_substGSymState] using (loanFresh_substGSymState_iff _ _ _ _ _).mpr hfℓ, by simpa using hncℓ⟩)
@@ -2131,9 +2182,34 @@ theorem stateRelStepRel_substG_compat {krate : Crate} {opaqueAdts : List TypeDec
         exact hdshr ℓ ((containsBorrowShrRes_substGRegionAbsDedup_iff _ _ _ _ _).mp h1)
           (Bool.eq_false_iff.mpr fun ht => by rw [(containsBorrowShrRes_substGRegionAbsDedup_iff _ _ _ _ _).mpr ht] at h2; cases h2) hc))
   | Ω, _, _, .absEndSharedLoanDrop (A := A) (ℓ := ℓ) (snap := snap) (pre := pre) (suf := suf)
-      hA huniq hes hlen hnb hdrop hfr hback, hcompat => by
+      hA huniq hes hlen hnb hdrop hfr hback hnoSymB, hcompat => by
     have hupd := stateRelG_updateAbs_eq gs ntc tyVarsOfReg Ω A.id (pre ++ suf)
       (pre.flatMap (substGAbsProjDedup gs ntc tyVarsOfReg) ++ suf.flatMap (substGAbsProjDedup gs ntc tyVarsOfReg)) (by simp [List.flatMap_append])
+    have hsb0 := (hcompat _ _ _ _ _ hA hes hlen).2
+    have hsb_upd : (substGSymState gs ntc tyVarsOfReg (Ω.updateAbsEntries A.id (pre ++ suf))).hasSymBOrProjBorrows = false := by
+      rw [hupd]
+      have hsub : ∀ e ∈ pre.flatMap (substGAbsProjDedup gs ntc tyVarsOfReg) ++ suf.flatMap (substGAbsProjDedup gs ntc tyVarsOfReg),
+          e ∈ (substGRegionAbsDedup gs ntc tyVarsOfReg A).entries := fun e he => by
+        simp only [substGRegionAbsDedup, hes, List.flatMap_append, List.flatMap_cons, List.flatMap_nil,
+          List.append_nil, List.mem_append] at he ⊢
+        rcases he with h1 | h2
+        · exact .inl (.inl h1)
+        · exact .inr h2
+      dsimp only [SymState.hasSymBOrProjBorrows, SymState.updateAbsEntries] at hsb0 ⊢
+      simp only [Bool.or_eq_false_iff, List.any_eq_false] at hsb0 ⊢
+      refine ⟨⟨hsb0.1.1, hsb0.1.2⟩, fun B hB => ?_⟩
+      simp only [List.mem_map] at hB
+      rcases hB with ⟨B₀, hB₀, rfl⟩
+      split
+      · rename_i hid
+        have hB₀_eq : B₀ = substGRegionAbsDedup gs ntc tyVarsOfReg A := by
+          have hu' := (uniqueAbsAt_substGSymState_iff gs ntc tyVarsOfReg Ω A.id).mpr huniq
+          exact stateRelG_findAbs?_mem_unique (by simp [findAbs?_substGSymState, hA]) hu' hB₀
+            (by simpa [substGRegionAbsDedup_id] using beq_iff_eq.mp hid)
+        subst hB₀_eq; intro hbad
+        obtain ⟨e, he, hbad'⟩ := List.any_eq_true.mp hbad
+        exact (hsb0.2 _ hB₀) (List.any_eq_true.mpr ⟨e, hsub e he, hbad'⟩)
+      · exact hsb0.2 B₀ hB₀
     rw [hupd]
     exact .of_step (.absEndSharedLoanDrop (A := substGRegionAbsDedup gs ntc tyVarsOfReg A) (ℓ := ℓ)
       (snap := substGSymVal gs ntc snap) (pre := pre.flatMap (substGAbsProjDedup gs ntc tyVarsOfReg))
@@ -2141,9 +2217,14 @@ theorem stateRelStepRel_substG_compat {krate : Crate} {opaqueAdts : List TypeDec
       ((uniqueAbsAt_substGSymState_iff _ _ _ _ _).mpr huniq)
       (by simp [substGRegionAbsDedup, hes, List.flatMap_append, substGAbsProjDedup, substGAbsProjDedup?]) rfl
       (by rwa [containsBorrowShrRes_substGSymState_iff])
-      (stateRelG_isShrDropVal_of_noSymB gs ntc hdrop (hcompat _ _ _ _ _ hA hes hlen))
+      (stateRelG_isShrDropVal_of_noSymB gs ntc hdrop (hcompat _ _ _ _ _ hA hes hlen).1)
       (by rw [substGRegionAbsDedup_id, ← hupd, loanFresh_substGSymState_iff]; exact hfr)
-      (fun ℓ₂ hm => by rw [shrBorrowsInVal_substGSymVal] at hm; rw [substGRegionAbsDedup_id, ← hupd, containsLoanShr_substGSymState_iff]; exact hback ℓ₂ hm))
+      (fun ℓ₂ hm => by
+        rw [shrBorrowsInVal_substGSymVal] at hm
+        rw [substGRegionAbsDedup_id, ← hupd]
+        exact ⟨(containsLoanShr_substGSymState_iff _ _ _ _ _).mpr (hback ℓ₂ hm).1,
+          fun hsb => False.elim (Bool.false_ne_true (hsb_upd ▸ hsb))⟩)
+      hsb0)
   | Ω, _, _, .absEndDupSharedBorrow (A := A) (ℓ := ℓ) (ty₁ := ty₁) (ty₂ := ty₂) (pre := pre) (suf := suf)
       hA huniq hes _ hls, _ => by
     have hupd := stateRelG_updateAbs_eq gs ntc tyVarsOfReg Ω A.id (pre ++ [.borrowShr ℓ ty₁] ++ suf)

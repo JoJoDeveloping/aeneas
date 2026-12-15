@@ -1,18 +1,13 @@
-import Proofs.Aeneas.Elab.TranslateBodyExtract
+import Proofs.Aeneas.Elab.TranslateEnvAgreeCore
 
 /-!
-# Typed-Symbol Environment Agreement & `InitParamEnv` Uniqueness (`Aeneas.Elab.TranslateEnvAgree`)
+# `InitParamEnv` Uniqueness (`Aeneas.Elab.TranslateEnvAgree`)
 
-Splits Section 2A (`EnvAgree`) and Section 2B (`InitParamEnv` uniqueness) out of
-`Proofs/Aeneas/Elab/TranslateExprAndBody.lean` into a fast companion module (`≤ 2,650` LoC):
-
-1. **Section 2A (`EnvAgree`)**: `tebValHasTypedSym`, `tebEntryHasTypedSym`, `tebStateHasTypedSym`,
-   `EnvValsAgreePred`, `EnvStateAgree`, and congruence lemmas for `evalSymValFn?`,
-   `bindSymPairsTyped?`, `bindSymsRightProd?`, and `tebApplyCopyUpd`.
-2. **Section 2B (`InitParamEnvUniqueness`)**: computable `buildSymValEnvFromVal`,
-   `buildInitParamValEnv`, `mkInitSymResult?_disj`, `projOutputDagBuild?_eval_reachable`,
-   and `initParamEnv_agrees` (proving `InitParamEnv` uniqueness on live state typed symbols
-   with zero `Classical.choose` and zero `sorry`).
+Companion module to `Proofs/Aeneas/Elab/TranslateEnvAgreeCore` (`≤ 2,700` LoC):
+contains Section 2B (`InitParamEnvUniqueness`): computable `buildSymValEnvFromVal`,
+`buildInitParamValEnv`, `mkInitSymResult?_disj`, `projOutputDagBuild?_eval_reachable`,
+and `initParamEnv_agrees` (proving `InitParamEnv` uniqueness on live state typed symbols
+with zero `Classical.choose` and zero `sorry`).
 -/
 
 set_option autoImplicit false
@@ -27,916 +22,6 @@ open Aeneas.Std
 open Aeneas.ITree
 open _root_.ITree (Effect ITree ITreeF)
 open _root_.MiniRust.Iris (termE)
-
-/-! ## Section 2: `InitParamEnv` Uniqueness, `ITreeRel` Congruence, & Universal Packagers -/
-
-/-! ### 2A. Typed Symbol Membership & `EnvStateAgree` Lemmas -/
-
-section EnvAgree
-
-/-- Whether `(σ, τ)` occurs as a typed symbolic leaf `.sym σ τ` or `.symB σ τ` in `v`. -/
-def tebValHasTypedSym (σ : SymId) (τ : SymTy) : SymVal → Bool
-  | .sym σ' τ' | .symB σ' τ' => (σ' == σ) && (τ' == τ)
-  | .box inner | .borrowMut _ inner | .loanShr _ inner => tebValHasTypedSym σ τ inner
-  | .tuple fs | .variant _ _ _ fs | .array _ fs | .slice _ fs =>
-    fs.attach.any fun ⟨f, hf⟩ =>
-      have := list_mem_sizeOf_lt hf
-      tebValHasTypedSym σ τ f
-  | _ => false
-termination_by v => sizeOf v
-
-/-- Whether `(σ, τ)` occurs inside a value-carrying abstraction entry (`.loanShr`, `.borrowMut`, or `.projLoans`). -/
-def tebEntryHasTypedSym (σ : SymId) (τ : SymTy) : AbsProjEntry → Bool
-  | .loanShr _ snap | .borrowMut _ snap => tebValHasTypedSym σ τ snap
-  | .projLoans σ' τ' _ => (σ' == σ) && (τ' == τ)
-  | _ => false
-
-/-- Whether `(σ, τ)` occurs anywhere in live locals, anons, or value-carrying abs entries of `Ω`. -/
-def tebStateHasTypedSym (Ω : SymState) (σ : SymId) (τ : SymTy) : Bool :=
-  Ω.locals.toList.any (fun (_, s) => match s with | .live v => tebValHasTypedSym σ τ v | .dead _ => false) ||
-  Ω.anons.toList.any (fun (_, v) => tebValHasTypedSym σ τ v) ||
-  Ω.abs.any (fun A => A.entries.any (tebEntryHasTypedSym σ τ))
-
-/-- Pointwise typed-symbol agreement between two `SymValEnv ctx`s on predicate `P`. -/
-def EnvValsAgreePred {Eff : Effect.{0}} {krate : Crate} {fd : FunDecl}
-    {ctx : PolyTyCtx Eff krate fd} (P : SymId → SymTy → Prop) (Γ₁ Γ₂ : SymValEnv ctx) : Prop :=
-  ∀ σ τ, P σ τ → Γ₁ σ τ = Γ₂ σ τ
-
-/-- Two `SymExecEnv ctx`s agree wrt `Ω` iff they share identical `slots`, `backs`, and
-    equal `vals σ τ` on every `(σ, τ)` occurring in `Ω`. -/
-def EnvStateAgree {Eff : Effect.{0}} {krate : Crate} {fd : FunDecl} {ctx : PolyTyCtx Eff krate fd}
-    (Ω : SymState) (env₁ env₂ : SymExecEnv ctx) : Prop :=
-  env₁.slots = env₂.slots ∧
-  env₁.backs = env₂.backs ∧
-  EnvValsAgreePred (fun σ τ => tebStateHasTypedSym Ω σ τ = true) env₁.vals env₂.vals
-
-theorem EnvValsAgreePred.insert {Eff : Effect.{0}} {krate : Crate} {fd : FunDecl}
-    {ctx : PolyTyCtx Eff krate fd} {P : SymId → SymTy → Prop} {Γ₁ Γ₂ : SymValEnv ctx}
-    (h : EnvValsAgreePred P Γ₁ Γ₂) (σ₀ : SymId) (τ₀ : SymTy) (a : ctx.carrier τ₀) :
-    EnvValsAgreePred (fun σ τ => P σ τ ∨ (σ = σ₀ ∧ τ = τ₀)) (Γ₁.insert σ₀ τ₀ a) (Γ₂.insert σ₀ τ₀ a) := by
-  intro σ τ hP
-  by_cases he : σ = σ₀ ∧ τ = τ₀
-  · rcases he with ⟨rfl, rfl⟩; simp
-  · have hne : σ ≠ σ₀ ∨ τ ≠ τ₀ := by
-      by_cases h1 : σ = σ₀
-      · right; exact fun h2 => he ⟨h1, h2⟩
-      · left; exact h1
-    rw [SymValEnv.insert_ne _ _ _ _ hne, SymValEnv.insert_ne _ _ _ _ hne]
-    rcases hP with hP0 | hEq
-    · exact h σ τ hP0
-    · exact absurd hEq he
-
-theorem EnvValsAgreePred.mono {Eff : Effect.{0}} {krate : Crate} {fd : FunDecl}
-    {ctx : PolyTyCtx Eff krate fd} {P Q : SymId → SymTy → Prop} {Γ₁ Γ₂ : SymValEnv ctx}
-    (hsub : ∀ σ τ, Q σ τ → P σ τ) (h : EnvValsAgreePred P Γ₁ Γ₂) :
-    EnvValsAgreePred Q Γ₁ Γ₂ :=
-  fun σ τ hq => h σ τ (hsub σ τ hq)
-
-theorem EnvStateAgree.symm {Eff : Effect.{0}} {krate : Crate} {fd : FunDecl}
-    {ctx : PolyTyCtx Eff krate fd} {Ω : SymState} {env₁ env₂ : SymExecEnv ctx}
-    (h : EnvStateAgree Ω env₁ env₂) : EnvStateAgree Ω env₂ env₁ :=
-  ⟨h.1.symm, h.2.1.symm, fun σ τ ht => (h.2.2 σ τ ht).symm⟩
-
-theorem EnvStateAgree.mono {Eff : Effect.{0}} {krate : Crate} {fd : FunDecl}
-    {ctx : PolyTyCtx Eff krate fd} {Ω₁ Ω₂ : SymState} {env₁ env₂ : SymExecEnv ctx}
-    (hsub : ∀ σ τ, tebStateHasTypedSym Ω₂ σ τ = true → tebStateHasTypedSym Ω₁ σ τ = true)
-    (h : EnvStateAgree Ω₁ env₁ env₂) : EnvStateAgree Ω₂ env₁ env₂ :=
-  ⟨h.1, h.2.1, h.2.2.mono hsub⟩
-
-theorem tebValHasTypedSym_stripLoans {v : SymVal} {σ : SymId} {τ : SymTy} :
-    tebValHasTypedSym σ τ v.stripLoans = true → tebValHasTypedSym σ τ v = true := by
-  intro h
-  induction v using SymVal.ind with
-  | loanShr _ snap ih =>
-    simp only [SymVal.stripLoans] at h
-    simpa [tebValHasTypedSym] using ih h
-  | _ => exact h
-
-theorem tebValHasTypedSym_of_extract {C : SymValCtx} {root v : SymVal} {σ : SymId} {τ : SymTy}
-    (hex : C.extract? root = some v) (hv : tebValHasTypedSym σ τ v = true) :
-    tebValHasTypedSym σ τ root = true := by
-  rw [SymValCtx.extract?_eq_some_iff] at hex; subst hex
-  induction C with
-  | hole => exact hv
-  | tuple pre C post ih | variant _ _ _ pre C post ih | array _ pre C post ih | slice _ pre C post ih =>
-    simp only [SymValCtx.plug, tebValHasTypedSym, List.any_eq_true, List.mem_attach, true_and, Subtype.exists]
-    exact ⟨C.plug v, by simp, ih⟩
-  | box _ ih | borrowMut _ _ ih | loanShr _ _ ih =>
-    simpa [SymValCtx.plug, tebValHasTypedSym] using ih
-
-theorem tebValHasTypedSym_plug {C : SymValCtx} {root mid w : SymVal} {σ : SymId} {τ : SymTy}
-    (hex : C.extract? root = some mid)
-    (hw : tebValHasTypedSym σ τ (C.plug w) = true) :
-    tebValHasTypedSym σ τ root = true ∨ tebValHasTypedSym σ τ w = true := by
-  rw [SymValCtx.extract?_eq_some_iff] at hex; subst hex
-  induction C with
-  | hole => exact .inr hw
-  | tuple pre C post ih | variant _ _ _ pre C post ih | array _ pre C post ih | slice _ pre C post ih =>
-    simp only [SymValCtx.plug, tebValHasTypedSym, List.any_eq_true, List.mem_attach, true_and, Subtype.exists] at hw
-    obtain ⟨x, hx, hxt⟩ := hw
-    simp only [List.mem_append, List.mem_cons] at hx
-    rcases hx with hpre | rfl | hpost
-    · left; simp only [SymValCtx.plug, tebValHasTypedSym, List.any_eq_true, List.mem_attach, true_and, Subtype.exists]
-      exact ⟨x, by simp [hpre], hxt⟩
-    · rcases ih hxt with hL | hR
-      · left; simp only [SymValCtx.plug, tebValHasTypedSym, List.any_eq_true, List.mem_attach, true_and, Subtype.exists]
-        exact ⟨C.plug mid, by simp, hL⟩
-      · exact .inr hR
-    · left; simp only [SymValCtx.plug, tebValHasTypedSym, List.any_eq_true, List.mem_attach, true_and, Subtype.exists]
-      exact ⟨x, by simp [hpost], hxt⟩
-  | box _ ih | borrowMut _ _ ih | loanShr _ _ ih =>
-    simp only [SymValCtx.plug, tebValHasTypedSym] at hw ⊢
-    exact ih hw
-
-theorem tebSymHole_read?_hasTypedSym {Ω : SymState} {h : SymHole} {v : SymVal} {σ : SymId} {τ : SymTy}
-    (hread : h.read? Ω = some v) (hv : tebValHasTypedSym σ τ v = true) :
-    tebStateHasTypedSym Ω σ τ = true := by
-  cases h with
-  | localHole x C =>
-    simp only [SymHole.read?] at hread
-    cases hx : Ω.getLocal? x with
-    | none => simp [hx] at hread
-    | some sl =>
-      cases sl with
-      | dead _ => simp [hx] at hread
-      | live root =>
-        simp only [hx] at hread
-        have hmem := (Ω.getLocal?_eq_some_iff_mem_toList x (.live root)).mp hx
-        simp only [tebStateHasTypedSym, Bool.or_eq_true, List.any_eq_true]
-        exact .inl (.inl ⟨(x, .live root), hmem, tebValHasTypedSym_of_extract hread hv⟩)
-  | anonHole u C =>
-    simp only [SymHole.read?] at hread
-    cases hu : Ω.getAnon? u with
-    | none => simp [hu] at hread
-    | some root =>
-      simp only [hu] at hread
-      have hmem := (Ω.getAnon?_eq_some_iff_mem_toList u root).mp hu
-      simp only [tebStateHasTypedSym, Bool.or_eq_true, List.any_eq_true]
-      exact .inl (.inr ⟨(u, root), hmem, tebValHasTypedSym_of_extract hread hv⟩)
-
-theorem tebReadTarget_read?_hasTypedSym {Ω : SymState} {t : SymReadTarget} {v : SymVal}
-    {σ : SymId} {τ : SymTy} (ht : t.isHoleTarget = true) (hread : t.read? Ω = some v)
-    (hv : tebValHasTypedSym σ τ v = true) : tebStateHasTypedSym Ω σ τ = true := by
-  cases t with
-  | symHole h => exact tebSymHole_read?_hasTypedSym hread hv
-  | absHole aid idx C =>
-    simp only [SymReadTarget.read?] at hread
-    cases hA : Ω.findAbs? aid with
-    | none => simp [hA] at hread
-    | some A =>
-      simp only [hA] at hread
-      cases he : A.entries[idx]? with
-      | none => simp [he] at hread
-      | some e =>
-        have hAm : A ∈ Ω.abs := List.mem_of_find?_eq_some hA
-        have hem := List.mem_of_getElem? he
-        simp only [he] at hread
-        match e with
-        | .borrowMut ℓ val =>
-          dsimp only [AbsProjEntry.val?, Option.bind] at hread
-          have hr : tebValHasTypedSym σ τ (.borrowMut ℓ val) = true := tebValHasTypedSym_of_extract hread hv
-          have hr' : tebEntryHasTypedSym σ τ (.borrowMut ℓ val) = true := by
-            simpa [tebEntryHasTypedSym, tebValHasTypedSym] using hr
-          simp only [tebStateHasTypedSym, Bool.or_eq_true, List.any_eq_true]
-          exact .inr ⟨A, hAm, _, hem, hr'⟩
-        | .loanShr ℓ snap =>
-          dsimp only [AbsProjEntry.val?, Option.bind] at hread
-          have hr : tebValHasTypedSym σ τ (.loanShr ℓ snap) = true := tebValHasTypedSym_of_extract hread hv
-          have hr' : tebEntryHasTypedSym σ τ (.loanShr ℓ snap) = true := by
-            simpa [tebEntryHasTypedSym, tebValHasTypedSym] using hr
-          simp only [tebStateHasTypedSym, Bool.or_eq_true, List.any_eq_true]
-          exact .inr ⟨A, hAm, _, hem, hr'⟩
-        | .loanMut _ _ | .borrowShr _ _ => simp [AbsProjEntry.val?] at hread
-  | staticLoan _ _ _ | global _ _ => simp [SymReadTarget.isHoleTarget] at ht
-
-theorem tebLoanTarget_read?_hasTypedSym {Ω : SymState} {lt : SymLoanTarget} {v : SymVal}
-    {σ : SymId} {τ : SymTy} (hread : lt.read? Ω = some v)
-    (hv : tebValHasTypedSym σ τ v = true) : tebStateHasTypedSym Ω σ τ = true := by
-  cases lt with
-  | symHole h => exact tebSymHole_read?_hasTypedSym hread hv
-  | absHole aid idx C =>
-    simp only [SymLoanTarget.read?] at hread
-    cases hA : Ω.findAbs? aid with
-    | none => simp [hA] at hread
-    | some A =>
-      simp only [hA] at hread
-      cases he : A.entries[idx]? with
-      | none => simp [he] at hread
-      | some e =>
-        have hAm : A ∈ Ω.abs := List.mem_of_find?_eq_some hA
-        have hem := List.mem_of_getElem? he
-        simp only [he] at hread
-        match e with
-        | .loanMut _ _ =>
-          cases C <;> simp [AbsProjEntry.loanVal?, SymValCtx.extract?] at hread
-          cases hread; simp [tebValHasTypedSym] at hv
-        | .loanShr ℓ snap =>
-          dsimp only [AbsProjEntry.loanVal?, Option.bind] at hread
-          have hr : tebValHasTypedSym σ τ (.loanShr ℓ snap) = true := tebValHasTypedSym_of_extract hread hv
-          have hr' : tebEntryHasTypedSym σ τ (.loanShr ℓ snap) = true := by
-            simpa [tebEntryHasTypedSym, tebValHasTypedSym] using hr
-          simp only [tebStateHasTypedSym, Bool.or_eq_true, List.any_eq_true]
-          exact .inr ⟨A, hAm, _, hem, hr'⟩
-        | .borrowMut ℓ val =>
-          dsimp only [AbsProjEntry.loanVal?, Option.bind] at hread
-          have hr : tebValHasTypedSym σ τ (.borrowMut ℓ val) = true := tebValHasTypedSym_of_extract hread hv
-          have hr' : tebEntryHasTypedSym σ τ (.borrowMut ℓ val) = true := by
-            simpa [tebEntryHasTypedSym, tebValHasTypedSym] using hr
-          simp only [tebStateHasTypedSym, Bool.or_eq_true, List.any_eq_true]
-          exact .inr ⟨A, hAm, _, hem, hr'⟩
-        | .borrowShr _ _ =>
-          cases C <;> simp [AbsProjEntry.loanVal?, SymValCtx.extract?] at hread
-          cases hread; simp [tebValHasTypedSym] at hv
-
-theorem tebStateHasTypedSym_setLocal {Ω : SymState} {x : LocalId} {sl : LocalSlot}
-    {σ : SymId} {τ : SymTy} (h : tebStateHasTypedSym (Ω.setLocal x sl) σ τ = true) :
-    tebStateHasTypedSym Ω σ τ = true ∨
-      (match sl with | .live v => tebValHasTypedSym σ τ v = true | .dead _ => False) := by
-  simp only [tebStateHasTypedSym, SymState.setLocal, Bool.or_eq_true, List.any_eq_true] at h ⊢
-  rcases h with (⟨⟨y, s⟩, hm, hs⟩ | han) | habs
-  · have hm' : (Ω.setLocal x sl).getLocal? y = some s :=
-      (SymState.getLocal?_eq_some_iff_mem_toList (Ω.setLocal x sl) y s).mpr hm
-    by_cases hyx : y = x
-    · subst hyx
-      rw [SymState.getLocal?_setLocal_self] at hm'; injection hm' with hEq; subst hEq
-      cases sl with | dead _ => cases hs | live v => exact .inr hs
-    · rw [SymState.getLocal?_setLocal_ne Ω sl (Ne.symm hyx)] at hm'
-      exact .inl (.inl (.inl ⟨(y, s), (SymState.getLocal?_eq_some_iff_mem_toList Ω y s).mp hm', hs⟩))
-  · exact .inl (.inl (.inr han))
-  · exact .inl (.inr habs)
-
-theorem tebStateHasTypedSym_setAnon {Ω : SymState} {u : LLBC.Unnamed} {v : SymVal}
-    {σ : SymId} {τ : SymTy} (h : tebStateHasTypedSym (Ω.setAnon u v) σ τ = true) :
-    tebStateHasTypedSym Ω σ τ = true ∨ tebValHasTypedSym σ τ v = true := by
-  simp only [tebStateHasTypedSym, SymState.setAnon, Bool.or_eq_true, List.any_eq_true] at h ⊢
-  rcases h with (hloc | ⟨⟨u', v'⟩, hm, hv⟩) | habs
-  · exact .inl (.inl (.inl hloc))
-  · have hm' : (Ω.setAnon u v).getAnon? u' = some v' :=
-      (SymState.getAnon?_eq_some_iff_mem_toList (Ω.setAnon u v) u' v').mpr hm
-    by_cases hu : u' = u
-    · subst hu
-      rw [SymState.getAnon?_setAnon_self] at hm'; injection hm' with hEq; subst hEq; exact .inr hv
-    · rw [SymState.getAnon?_setAnon_ne Ω v (Ne.symm hu)] at hm'
-      exact .inl (.inl (.inr ⟨(u', v'), (SymState.getAnon?_eq_some_iff_mem_toList Ω u' v').mp hm', hv⟩))
-  · exact .inl (.inr habs)
-
-theorem tebSymHole_write?_hasTypedSym {Ω Ω' : SymState} {h : SymHole} {w : SymVal}
-    {σ : SymId} {τ : SymTy} (hw : h.write? Ω w = some Ω')
-    (ht : tebStateHasTypedSym Ω' σ τ = true) :
-    tebStateHasTypedSym Ω σ τ = true ∨ tebValHasTypedSym σ τ w = true := by
-  cases h with
-  | localHole x C =>
-    simp only [SymHole.write?] at hw
-    cases hx : Ω.getLocal? x <;> simp only [hx] at hw <;> try contradiction
-    rename_i sl; cases sl <;> simp only at hw <;> try contradiction
-    rename_i root
-    split at hw <;> try contradiction
-    rename_i hex; obtain ⟨mid, hmid⟩ := Option.isSome_iff_exists.mp hex
-    injection hw with hEq; subst hEq
-    rcases tebStateHasTypedSym_setLocal ht with h0 | hnew
-    · exact .inl h0
-    · rcases tebValHasTypedSym_plug hmid hnew with hroot | hw'
-      · left; simp only [tebStateHasTypedSym, Bool.or_eq_true, List.any_eq_true]
-        exact .inl (.inl ⟨(x, .live root), (SymState.getLocal?_eq_some_iff_mem_toList Ω x (.live root)).mp hx, hroot⟩)
-      · exact .inr hw'
-  | anonHole u C =>
-    simp only [SymHole.write?] at hw
-    cases hu : Ω.getAnon? u <;> simp only [hu] at hw <;> try contradiction
-    rename_i root
-    split at hw <;> try contradiction
-    rename_i hex; obtain ⟨mid, hmid⟩ := Option.isSome_iff_exists.mp hex
-    injection hw with hEq; subst hEq
-    rcases tebStateHasTypedSym_setAnon ht with h0 | hnew
-    · exact .inl h0
-    · rcases tebValHasTypedSym_plug hmid hnew with hroot | hw'
-      · left; simp only [tebStateHasTypedSym, Bool.or_eq_true, List.any_eq_true]
-        exact .inl (.inr ⟨(u, root), (SymState.getAnon?_eq_some_iff_mem_toList Ω u root).mp hu, hroot⟩)
-      · exact .inr hw'
-
-theorem tebStateHasTypedSym_storageDead {Ω Ω' : SymState} {x : LocalId} {ty : SymTy}
-    {σ : SymId} {τ : SymTy} (hd : Ω.storageDead x ty = some Ω')
-    (ht : tebStateHasTypedSym Ω' σ τ = true) : tebStateHasTypedSym Ω σ τ = true := by
-  rcases SymState.storageDead_eq_some_cases hd with
-      ⟨_, _, rfl⟩ | ⟨_, _, _, rfl⟩ | ⟨v, u, _, hx, _, _, _, rfl⟩
-  · exact ht
-  · rcases tebStateHasTypedSym_setLocal ht with h0 | hdead
-    · exact h0
-    · cases hdead
-  · rcases tebStateHasTypedSym_setLocal ht with h1 | hdead
-    · rcases tebStateHasTypedSym_setAnon h1 with h0 | hv
-      · exact h0
-      · simp only [tebStateHasTypedSym, Bool.or_eq_true, List.any_eq_true]
-        exact .inl (.inl ⟨(x, .live v), (SymState.getLocal?_eq_some_iff_mem_toList Ω x (.live v)).mp hx, hv⟩)
-    · cases hdead
-
-theorem tebStateHasTypedSym_storageLive {Ω : SymState} {x : LocalId} {ty : SymTy}
-    {σ : SymId} {τ : SymTy} (ht : tebStateHasTypedSym (Ω.storageLive x ty) σ τ = true) :
-    tebStateHasTypedSym Ω σ τ = true := by
-  rcases tebStateHasTypedSym_setLocal ht with h0 | hbot
-  · exact h0
-  · simp [tebValHasTypedSym] at hbot
-
-theorem evalSymValFn?_congr {Eff : Effect.{0}} {krate : Crate} {opaqueAdts : List TypeDeclId}
-    {fd : FunDecl} (ctx : PolyTyCtx Eff krate fd) (Ω : SymState)
-    {Γ₁ Γ₂ : SymValEnv ctx}
-    (hΩ : ∀ σ τ', tebStateHasTypedSym Ω σ τ' = true → Γ₁ σ τ' = Γ₂ σ τ') :
-    ∀ (fuel : Nat) (v : SymVal) (τ : SymTy),
-      (∀ σ τ', tebValHasTypedSym σ τ' v = true → Γ₁ σ τ' = Γ₂ σ τ') →
-      evalSymValFn? krate opaqueAdts ctx Ω Γ₁ fuel v τ =
-        evalSymValFn? krate opaqueAdts ctx Ω Γ₂ fuel v τ
-  | 0, _, _, _ => rfl
-  | fuel' + 1, v, τ, hv => by
-    have ihVal : ∀ (v' : SymVal) (τ' : SymTy),
-        (∀ σ τ₀, tebValHasTypedSym σ τ₀ v' = true → Γ₁ σ τ₀ = Γ₂ σ τ₀) →
-        evalSymValFn? krate opaqueAdts ctx Ω Γ₁ fuel' v' τ' =
-          evalSymValFn? krate opaqueAdts ctx Ω Γ₂ fuel' v' τ' :=
-      fun v' τ' hv' => evalSymValFn?_congr ctx Ω hΩ fuel' v' τ' hv'
-    have ihList : ∀ (vs : List SymVal) (elemTy : SymTy),
-        (∀ f ∈ vs, ∀ σ τ₀, tebValHasTypedSym σ τ₀ f = true → Γ₁ σ τ₀ = Γ₂ σ τ₀) →
-        evalSymValListWith? ctx (fun x t => evalSymValFn? krate opaqueAdts ctx Ω Γ₁ fuel' x t) vs elemTy =
-          evalSymValListWith? ctx (fun x t => evalSymValFn? krate opaqueAdts ctx Ω Γ₂ fuel' x t) vs elemTy := by
-      intro vs elemTy hvs
-      induction vs with
-      | nil => rfl
-      | cons x xs ihxs =>
-        simp only [evalSymValListWith?]
-        rw [ihVal x elemTy (hvs x (.head _)), ihxs (fun y hy => hvs y (.tail _ hy))]
-    have ihTup : ∀ (vs : List SymVal) (τs : List SymTy),
-        (∀ f ∈ vs, ∀ σ τ₀, tebValHasTypedSym σ τ₀ f = true → Γ₁ σ τ₀ = Γ₂ σ τ₀) →
-        evalSymValTupleWith? ctx (fun x t => evalSymValFn? krate opaqueAdts ctx Ω Γ₁ fuel' x t) vs τs =
-          evalSymValTupleWith? ctx (fun x t => evalSymValFn? krate opaqueAdts ctx Ω Γ₂ fuel' x t) vs τs := by
-      intro vs
-      induction vs with
-      | nil => intro τs _; cases τs <;> rfl
-      | cons x xs ihxs =>
-        intro τs hvs
-        cases τs with
-        | nil => simp only [evalSymValTupleWith?]
-        | cons t ts =>
-          cases xs <;> cases ts <;> simp only [evalSymValTupleWith?]
-          · exact ihVal x t (hvs x (.head _))
-          · rw [ihVal x t (hvs x (.head _)), ihxs _ (fun y hy => hvs y (.tail _ hy))]
-    have hmem : ∀ {fs : List SymVal} {f : SymVal}, f ∈ fs →
-        (v = .tuple fs ∨ (∃ a b c, v = .variant a b c fs) ∨ (∃ a, v = .array a fs) ∨ (∃ a, v = .slice a fs)) →
-        ∀ σ τ₀, tebValHasTypedSym σ τ₀ f = true → Γ₁ σ τ₀ = Γ₂ σ τ₀ := by
-      intro fs f hf hc σ τ₀ hft
-      rcases hc with rfl | ⟨_, _, _, rfl⟩ | ⟨_, rfl⟩ | ⟨_, rfl⟩ <;>
-        exact hv σ τ₀ (by
-          simp only [tebValHasTypedSym, List.any_eq_true, List.mem_attach, true_and, Subtype.exists]
-          exact ⟨f, hf, hft⟩)
-    have hshr : ∀ (ℓ : LLBC.Loan) (innerTy : SymTy) (ρ : RegionVar) (rk : RefKind),
-        (match findLoanShr? Ω ℓ with
-         | some t_loan =>
-           if t_loan.isHoleTarget then
-             match t_loan.read? Ω with
-             | some (.loanShr ℓ' snap) =>
-               if ℓ' == ℓ then Option.map (cast (ctx.carrier_ref ρ innerTy rk).symm)
-                 (evalSymValFn? krate opaqueAdts ctx Ω Γ₁ fuel' snap innerTy) else none
-             | _ => none
-           else none
-         | none => none) =
-        (match findLoanShr? Ω ℓ with
-         | some t_loan =>
-           if t_loan.isHoleTarget then
-             match t_loan.read? Ω with
-             | some (.loanShr ℓ' snap) =>
-               if ℓ' == ℓ then Option.map (cast (ctx.carrier_ref ρ innerTy rk).symm)
-                 (evalSymValFn? krate opaqueAdts ctx Ω Γ₂ fuel' snap innerTy) else none
-             | _ => none
-           else none
-         | none => none) := by
-      intro ℓ innerTy ρ rk
-      cases hf : findLoanShr? Ω ℓ
-      · rfl
-      · rename_i t_loan
-        dsimp only
-        cases ht : t_loan.isHoleTarget
-        · rfl
-        · cases hr : t_loan.read? Ω
-          · rfl
-          · rename_i v_r
-            cases v_r <;> try rfl
-            rename_i ℓ' snap
-            dsimp only
-            cases (ℓ' == ℓ)
-            · rfl
-            · simp only [↓reduceIte]; congr 1; apply ihVal
-              intro σ τ₀ hs
-              exact hΩ σ τ₀ (tebReadTarget_read?_hasTypedSym ht hr (by simpa [tebValHasTypedSym] using hs))
-    cases τ with
-    | pattern base pat =>
-      cases v <;> rw [evalSymValFn?.eq_def, evalSymValFn?.eq_def] <;> dsimp only
-      all_goals (first | rfl | exact congrArg _ (ihVal _ _ hv))
-    | scalar st =>
-      cases st with
-      | Bool | Char | Float =>
-        cases v <;> rw [evalSymValFn?.eq_def, evalSymValFn?.eq_def] <;> dsimp only <;>
-          (first
-            | rfl
-            | (split <;> first | rfl | exact congrArg _ (hv _ _ (by simp [tebValHasTypedSym])))
-            | exact ihVal _ _ (fun σ τ₀ h => hv σ τ₀ (by simpa [tebValHasTypedSym] using h)))
-      | Integer it' =>
-        cases it' with
-        | Unsigned u' =>
-          cases v with
-          | int it n =>
-            cases it with
-            | Unsigned u => rw [evalSymValFn?.eq_def, evalSymValFn?.eq_def]
-            | Signed _ => rw [evalSymValFn?.eq_def, evalSymValFn?.eq_def]
-          | sym _ _ | symB _ _ =>
-            rw [evalSymValFn?.eq_def, evalSymValFn?.eq_def]; dsimp only
-            split <;> first | rfl | exact congrArg _ (hv _ _ (by simp [tebValHasTypedSym]))
-          | loanShr _ _ =>
-            rw [evalSymValFn?.eq_def, evalSymValFn?.eq_def]; dsimp only
-            exact ihVal _ _ (fun σ τ₀ h => hv σ τ₀ (by simpa [tebValHasTypedSym] using h))
-          | _ => rw [evalSymValFn?.eq_def, evalSymValFn?.eq_def]
-        | Signed i' =>
-          cases v with
-          | int it n =>
-            cases it with
-            | Unsigned _ => rw [evalSymValFn?.eq_def, evalSymValFn?.eq_def]
-            | Signed i => rw [evalSymValFn?.eq_def, evalSymValFn?.eq_def]
-          | sym _ _ | symB _ _ =>
-            rw [evalSymValFn?.eq_def, evalSymValFn?.eq_def]; dsimp only
-            split <;> first | rfl | exact congrArg _ (hv _ _ (by simp [tebValHasTypedSym]))
-          | loanShr _ _ =>
-            rw [evalSymValFn?.eq_def, evalSymValFn?.eq_def]; dsimp only
-            exact ihVal _ _ (fun σ τ₀ h => hv σ τ₀ (by simpa [tebValHasTypedSym] using h))
-          | _ => rw [evalSymValFn?.eq_def, evalSymValFn?.eq_def]
-    | never | rawPtr _ _ | fnDef _ _ | fnPtr _ _ | typeVar _ | traitType _ _ =>
-      cases v <;> rw [evalSymValFn?.eq_def, evalSymValFn?.eq_def] <;> dsimp only <;>
-        (first
-          | rfl
-          | (split <;> first | rfl | exact congrArg _ (hv _ _ (by simp [tebValHasTypedSym])))
-          | exact ihVal _ _ (fun σ τ₀ h => hv σ τ₀ (by simpa [tebValHasTypedSym] using h)))
-    | box innerTy =>
-      cases v <;> rw [evalSymValFn?.eq_def, evalSymValFn?.eq_def] <;> dsimp only <;>
-        (first
-          | rfl
-          | (split <;> first | rfl | exact congrArg _ (hv _ _ (by simp [tebValHasTypedSym])))
-          | exact congrArg _ (ihVal _ _ (fun σ τ₀ h => hv σ τ₀ (by simpa [tebValHasTypedSym] using h)))
-          | exact ihVal _ _ (fun σ τ₀ h => hv σ τ₀ (by simpa [tebValHasTypedSym] using h)))
-    | ref ρ innerTy rk =>
-      cases rk with
-      | Shared =>
-        cases v <;> rw [evalSymValFn?.eq_def, evalSymValFn?.eq_def] <;> dsimp only <;>
-          (first
-            | rfl
-            | (split <;> first | rfl | exact congrArg _ (hv _ _ (by simp [tebValHasTypedSym])) | exact hshr _ innerTy ρ .Shared)
-            | exact ihVal _ _ (fun σ τ₀ h => hv σ τ₀ (by simpa [tebValHasTypedSym] using h)))
-      | Mut =>
-        cases v <;> rw [evalSymValFn?.eq_def, evalSymValFn?.eq_def] <;> dsimp only <;>
-          (first
-            | rfl
-            | (split <;> first | rfl | exact congrArg _ (hv _ _ (by simp [tebValHasTypedSym])))
-            | exact congrArg _ (ihVal _ _ (fun σ τ₀ h => hv σ τ₀ (by simpa [tebValHasTypedSym] using h)))
-            | exact ihVal _ _ (fun σ τ₀ h => hv σ τ₀ (by simpa [tebValHasTypedSym] using h))
-            | exact hshr _ innerTy ρ .Mut)
-    | array elemTy' len =>
-      cases v <;> rw [evalSymValFn?.eq_def, evalSymValFn?.eq_def] <;> dsimp only <;>
-        (first
-          | rfl
-          | (split <;> first | rfl | exact congrArg _ (hv _ _ (by simp [tebValHasTypedSym])))
-          | exact ihVal _ _ (fun σ τ₀ h => hv σ τ₀ (by simpa [tebValHasTypedSym] using h))
-          | (congr 2; exact ihList _ _ (fun f hf => hmem hf (.inr (.inr (.inl ⟨_, rfl⟩)))))
-          | (congr 2; exact ihList _ _ (fun f hf => hmem hf (.inr (.inr (.inr ⟨_, rfl⟩))))))
-    | slice elemTy' =>
-      cases v <;> rw [evalSymValFn?.eq_def, evalSymValFn?.eq_def] <;> dsimp only <;>
-        (first
-          | rfl
-          | (split <;> first | rfl | exact congrArg _ (hv _ _ (by simp [tebValHasTypedSym])))
-          | exact ihVal _ _ (fun σ τ₀ h => hv σ τ₀ (by simpa [tebValHasTypedSym] using h))
-          | (split
-             · exact congrArg (Option.map _) (ihList _ _ (fun f hf => hmem hf (.inr (.inr (.inl ⟨_, rfl⟩)))))
-             · rfl)
-          | (split
-             · exact congrArg (Option.map _) (ihList _ _ (fun f hf => hmem hf (.inr (.inr (.inr ⟨_, rfl⟩)))))
-             · rfl))
-    | tuple τs =>
-      cases v <;> rw [evalSymValFn?.eq_def, evalSymValFn?.eq_def] <;> dsimp only <;>
-        (first
-          | rfl
-          | (split <;> first | rfl | exact congrArg _ (hv _ _ (by simp [tebValHasTypedSym])))
-          | exact ihVal _ _ (fun σ τ₀ h => hv σ τ₀ (by simpa [tebValHasTypedSym] using h))
-          | (congr 1; exact ihTup _ _ (fun f hf => hmem hf (.inl rfl))))
-    | adt id rs ts cs trs =>
-      cases v <;> rw [evalSymValFn?.eq_def, evalSymValFn?.eq_def] <;> dsimp only <;>
-        (first
-          | rfl
-          | (split <;> first | rfl | exact congrArg _ (hv _ _ (by simp [tebValHasTypedSym])))
-          | exact ihVal _ _ (fun σ τ₀ h => hv σ τ₀ (by simpa [tebValHasTypedSym] using h))
-          | (split
-             · rw [ihTup _ _ (fun f hf => hmem hf (.inl rfl))]
-             · rfl)
-          | (split
-             · split
-               · rw [ihTup _ _ (fun f hf => hmem hf (.inr (.inl ⟨_, _, _, rfl⟩)))]
-               · rfl
-             · rfl))
-
-theorem bindSymPairsTyped?_congr {Eff : Effect.{0}} {krate : Crate} {fd : FunDecl}
-    (ctx : PolyTyCtx Eff krate fd) (P : SymId → SymTy → Prop)
-    {pairs : List (SymId × SymTy)} {vs : List (Σ τ : SymTy, ctx.carrier τ)}
-    {Γ₁ Γ₂ : SymValEnv ctx} (hP : EnvValsAgreePred P Γ₁ Γ₂) :
-    ∀ Γ₁' Γ₂',
-      bindSymPairsTyped? ctx pairs vs Γ₁ = some Γ₁' →
-      bindSymPairsTyped? ctx pairs vs Γ₂ = some Γ₂' →
-      EnvValsAgreePred (fun σ τ => P σ τ ∨ (σ, τ) ∈ pairs) Γ₁' Γ₂' := by
-  induction pairs generalizing P vs Γ₁ Γ₂ with
-  | nil =>
-    intro Γ₁' Γ₂' h1 h2 σ τ hmem
-    cases vs <;> simp only [bindSymPairsTyped?, Option.some.injEq] at h1 h2 <;> try contradiction
-    subst h1; subst h2
-    rcases hmem with h0 | h0
-    · exact hP σ τ h0
-    · cases h0
-  | cons p ps ih =>
-    intro Γ₁' Γ₂' h1 h2 σ τ hmem
-    cases vs with
-    | nil => simp [bindSymPairsTyped?] at h1
-    | cons v vs' =>
-      rcases p with ⟨σ₀, τ₀⟩; rcases v with ⟨τv, a⟩
-      dsimp only [bindSymPairsTyped?] at h1 h2
-      split at h1 <;> try contradiction
-      rename_i heq; subst heq; simp only [↓reduceDIte] at h2
-      have hins := hP.insert σ₀ τv a
-      have ihRes := ih (fun s t => P s t ∨ (s = σ₀ ∧ t = τv)) hins Γ₁' Γ₂' h1 h2
-      refine ihRes σ τ ?_
-      rcases hmem with h0 | hm
-      · exact .inl (.inl h0)
-      · rcases List.mem_cons.mp hm with hEq | htl
-        · cases hEq; exact .inl (.inr ⟨rfl, rfl⟩)
-        · exact .inr htl
-
-theorem bindSymsRightProd?_congr {Eff : Effect.{0}} {krate : Crate} {fd : FunDecl}
-    (ctx : PolyTyCtx Eff krate fd) (P : SymId → SymTy → Prop)
-    {σs : List SymId} {τs : List SymTy} {tup : rightProdType (τs.map ctx.carrier)}
-    {Γ₁ Γ₂ : SymValEnv ctx} (hP : EnvValsAgreePred P Γ₁ Γ₂) :
-    ∀ Γ₁' Γ₂',
-      bindSymsRightProd? ctx σs τs tup Γ₁ = some Γ₁' →
-      bindSymsRightProd? ctx σs τs tup Γ₂ = some Γ₂' →
-      EnvValsAgreePred (fun σ τ => P σ τ ∨ (σ, τ) ∈ σs.zip τs) Γ₁' Γ₂' := by
-  induction σs generalizing P τs Γ₁ Γ₂ with
-  | nil =>
-    intro Γ₁' Γ₂' h1 h2 σ τ hmem
-    cases τs <;> simp only [bindSymsRightProd?, Option.some.injEq] at h1 h2 <;> try contradiction
-    subst h1; subst h2
-    rcases hmem with h0 | h0
-    · exact hP σ τ h0
-    · cases h0
-  | cons σ₀ σs' ih =>
-    intro Γ₁' Γ₂' h1 h2 σ τ hmem
-    cases τs with
-    | nil => simp [bindSymsRightProd?] at h1
-    | cons τ₀ τs' =>
-      cases σs' with
-      | nil =>
-        cases τs' with
-        | nil =>
-          simp only [bindSymsRightProd?, Option.some.injEq] at h1 h2
-          subst h1; subst h2
-          have hins := hP.insert σ₀ τ₀ tup
-          refine hins σ τ ?_
-          rcases hmem with h0 | hm
-          · exact .inl h0
-          · simp only [List.zip_cons_cons, List.zip_nil_left, List.mem_singleton] at hm
-            cases hm; exact .inr ⟨rfl, rfl⟩
-        | cons _ _ => simp [bindSymsRightProd?] at h1
-      | cons σ₁ σs'' =>
-        cases τs' with
-        | nil => simp [bindSymsRightProd?] at h1
-        | cons τ₁ τs'' =>
-          rcases tup with ⟨a₀, tl⟩
-          dsimp only [bindSymsRightProd?] at h1 h2
-          have hins := hP.insert σ₀ τ₀ a₀
-          have ihRes := ih (fun s t => P s t ∨ (s = σ₀ ∧ t = τ₀)) (τs := τ₁ :: τs'') (tup := tl) hins Γ₁' Γ₂' h1 h2
-          refine ihRes σ τ ?_
-          rcases hmem with h0 | hm
-          · exact .inl (.inl h0)
-          · rcases List.mem_cons.mp hm with hEq | htl
-            · cases hEq; exact .inl (.inr ⟨rfl, rfl⟩)
-            · exact .inr htl
-
-theorem evalSymValFn?_some_hasTypedSym_isSome {Eff : Effect.{0}} {krate : Crate}
-    {opaqueAdts : List TypeDeclId} {fd : FunDecl} (ctx : PolyTyCtx Eff krate fd)
-    (Ω : SymState) (Γ : SymValEnv ctx) :
-    ∀ (fuel : Nat) (v : SymVal) (τ : SymTy) (a : ctx.carrier τ),
-      evalSymValFn? krate opaqueAdts ctx Ω Γ fuel v τ = some a →
-      ∀ σ τ', tebValHasTypedSym σ τ' v = true → (Γ σ τ').isSome = true := by
-  intro fuel
-  induction fuel with
-  | zero => intro v τ a h; rw [evalSymValFn?.eq_def] at h; cases h
-  | succ fuel' ih =>
-    have ihList : ∀ (vs : List SymVal) (elemTy : SymTy) (as' : List (ctx.carrier elemTy)),
-        evalSymValListWith? ctx (fun x t => evalSymValFn? krate opaqueAdts ctx Ω Γ fuel' x t) vs elemTy = some as' →
-        ∀ f ∈ vs, ∀ σ τ', tebValHasTypedSym σ τ' f = true → (Γ σ τ').isSome = true := by
-      intro vs elemTy as' hl f hf σ τ' hft
-      induction vs generalizing as' with
-      | nil => cases hf
-      | cons x xs ihxs =>
-        dsimp only [evalSymValListWith?] at hl
-        cases hx : evalSymValFn? krate opaqueAdts ctx Ω Γ fuel' x elemTy <;> rw [hx] at hl <;> try contradiction
-        cases hxs : evalSymValListWith? ctx (fun x t => evalSymValFn? krate opaqueAdts ctx Ω Γ fuel' x t) xs elemTy <;>
-          rw [hxs] at hl <;> try contradiction
-        rcases List.mem_cons.mp hf with hfx | htl
-        · subst hfx; exact ih f elemTy _ hx σ τ' hft
-        · exact ihxs _ hxs htl
-    have ihTup : ∀ (vs : List SymVal) (τs : List SymTy) (tup : rightProdType (τs.map ctx.carrier)),
-        evalSymValTupleWith? ctx (fun x t => evalSymValFn? krate opaqueAdts ctx Ω Γ fuel' x t) vs τs = some tup →
-        ∀ f ∈ vs, ∀ σ τ', tebValHasTypedSym σ τ' f = true → (Γ σ τ').isSome = true := by
-      intro vs
-      induction vs with
-      | nil => intro τs tup _ f hf; cases hf
-      | cons x xs ihxs =>
-        intro τs tup ht f hf σ τ' hft
-        cases τs with
-        | nil => simp only [evalSymValTupleWith?] at ht; cases ht
-        | cons t ts =>
-          cases xs with
-          | nil =>
-            cases ts with
-            | nil =>
-              rcases List.mem_cons.mp hf with hfx | htl
-              · subst hfx; exact ih f t tup ht σ τ' hft
-              · cases htl
-            | cons _ _ => simp only [evalSymValTupleWith?] at ht; cases ht
-          | cons y ys =>
-            cases ts with
-            | nil => simp only [evalSymValTupleWith?] at ht; cases ht
-            | cons t₂ ts' =>
-              dsimp only [evalSymValTupleWith?] at ht
-              cases hx : evalSymValFn? krate opaqueAdts ctx Ω Γ fuel' x t <;> rw [hx] at ht <;> try contradiction
-              cases htl : evalSymValTupleWith? ctx (fun x t => evalSymValFn? krate opaqueAdts ctx Ω Γ fuel' x t)
-                  (y :: ys) (t₂ :: ts') <;> rw [htl] at ht <;> try contradiction
-              rcases List.mem_cons.mp hf with hfx | hmem
-              · subst hfx; exact ih f t _ hx σ τ' hft
-              · exact ihxs (t₂ :: ts') _ htl f hmem σ τ' hft
-    have hsymLeaf : ∀ (σ₀ : SymId) (ty₀ τ : SymTy) (a : ctx.carrier τ),
-        (if h : ty₀.eqUpToErasedRegions τ = true then Option.map (cast (ctx.carrier_eq_of_eraseSlotTy_eq (eqUpToErasedRegions_imp_eraseSlotTy_eq h))) (Γ σ₀ ty₀) else none) = some a →
-        ∀ σ τ', (σ₀ == σ && ty₀ == τ') = true → (Γ σ τ').isSome = true := by
-      intro σ₀ ty₀ τ a hs σ τ' hv
-      simp only [Bool.and_eq_true, beq_iff_eq] at hv; rcases hv with ⟨rfl, rfl⟩
-      split at hs <;> try cases hs
-      rw [Option.map_eq_some_iff] at hs; rcases hs with ⟨a', ha', _⟩; simp [ha']
-    intro v τ a h σ τ' hv
-    cases τ with
-    | pattern base pat =>
-      cases v <;> rw [evalSymValFn?.eq_def] at h <;> dsimp only at h <;> try cases h
-      all_goals (rw [Option.map_eq_some_iff] at h; rcases h with ⟨a', ha', _⟩; exact ih _ _ a' ha' σ τ' hv)
-    | scalar st =>
-      cases st with
-      | Bool | Char | Float =>
-        cases v <;> rw [evalSymValFn?.eq_def] at h <;> dsimp only at h <;> try cases h
-        all_goals (first
-          | (simp only [tebValHasTypedSym] at hv; exact hsymLeaf _ _ _ _ h σ τ' hv)
-          | exact ih _ _ _ h σ τ' (by simpa [tebValHasTypedSym] using hv)
-          | simp [tebValHasTypedSym] at hv)
-      | Integer it' =>
-        cases it' <;> cases v <;> rw [evalSymValFn?.eq_def] at h <;> dsimp only at h <;> try cases h
-        all_goals (first
-          | (simp only [tebValHasTypedSym] at hv; exact hsymLeaf _ _ _ _ h σ τ' hv)
-          | exact ih _ _ _ h σ τ' (by simpa [tebValHasTypedSym] using hv)
-          | simp [tebValHasTypedSym] at hv)
-    | never | rawPtr _ _ | fnDef _ _ | fnPtr _ _ | typeVar _ | traitType _ _ =>
-      cases v <;> rw [evalSymValFn?.eq_def] at h <;> dsimp only at h <;> try cases h
-      all_goals (first
-        | (simp only [tebValHasTypedSym] at hv; exact hsymLeaf _ _ _ _ h σ τ' hv)
-        | exact ih _ _ _ h σ τ' (by simpa [tebValHasTypedSym] using hv)
-        | simp [tebValHasTypedSym] at hv)
-    | box innerTy =>
-      cases v <;> rw [evalSymValFn?.eq_def] at h <;> dsimp only at h <;> try cases h
-      all_goals (first
-        | (simp only [tebValHasTypedSym] at hv; exact hsymLeaf _ _ _ _ h σ τ' hv)
-        | (rw [Option.map_eq_some_iff] at h; rcases h with ⟨a', ha', _⟩; exact ih _ _ a' ha' σ τ' (by simpa [tebValHasTypedSym] using hv))
-        | exact ih _ _ _ h σ τ' (by simpa [tebValHasTypedSym] using hv))
-    | ref ρ innerTy rk =>
-      cases rk <;> cases v <;> rw [evalSymValFn?.eq_def] at h <;> dsimp only at h <;> try cases h
-      all_goals (first
-        | (simp only [tebValHasTypedSym] at hv; exact hsymLeaf _ _ _ _ h σ τ' hv)
-        | (rw [Option.map_eq_some_iff] at h; rcases h with ⟨a', ha', _⟩; exact ih _ _ a' ha' σ τ' (by simpa [tebValHasTypedSym] using hv))
-        | exact ih _ _ _ h σ τ' (by simpa [tebValHasTypedSym] using hv)
-        | simp [tebValHasTypedSym] at hv)
-    | array elemTy' len =>
-      cases v <;> rw [evalSymValFn?.eq_def] at h <;> dsimp only at h <;> try cases h
-      all_goals (first
-        | (simp only [tebValHasTypedSym] at hv; exact hsymLeaf _ _ _ _ h σ τ' hv)
-        | exact ih _ _ _ h σ τ' (by simpa [tebValHasTypedSym] using hv)
-        | (split at h <;> try cases h
-           rw [Option.map_eq_some_iff] at h; rcases h with ⟨as', has', _⟩
-           simp only [tebValHasTypedSym, List.any_eq_true, List.mem_attach, true_and, Subtype.exists] at hv
-           rcases hv with ⟨f, hf, hft⟩; exact ihList _ _ as' has' f hf σ τ' hft))
-    | slice elemTy' =>
-      cases v <;> rw [evalSymValFn?.eq_def] at h <;> dsimp only at h <;> try cases h
-      all_goals (first
-        | (simp only [tebValHasTypedSym] at hv; exact hsymLeaf _ _ _ _ h σ τ' hv)
-        | exact ih _ _ _ h σ τ' (by simpa [tebValHasTypedSym] using hv)
-        | ((try (split at h <;> try cases h))
-           rw [Option.map_eq_some_iff] at h; rcases h with ⟨as', has', _⟩
-           simp only [tebValHasTypedSym, List.any_eq_true, List.mem_attach, true_and, Subtype.exists] at hv
-           rcases hv with ⟨f, hf, hft⟩; exact ihList _ _ as' has' f hf σ τ' hft))
-    | tuple τs =>
-      cases v <;> rw [evalSymValFn?.eq_def] at h <;> dsimp only at h <;> try cases h
-      all_goals (first
-        | (simp only [tebValHasTypedSym] at hv; exact hsymLeaf _ _ _ _ h σ τ' hv)
-        | exact ih _ _ _ h σ τ' (by simpa [tebValHasTypedSym] using hv)
-        | (rw [Option.map_eq_some_iff] at h; rcases h with ⟨tup, htup, _⟩
-           simp only [tebValHasTypedSym, List.any_eq_true, List.mem_attach, true_and, Subtype.exists] at hv
-           rcases hv with ⟨f, hf, hft⟩; exact ihTup _ _ tup htup f hf σ τ' hft))
-    | adt id rs ts cs trs =>
-      cases v <;> rw [evalSymValFn?.eq_def] at h <;> dsimp only at h <;> try cases h
-      all_goals (first
-        | (simp only [tebValHasTypedSym] at hv; exact hsymLeaf _ _ _ _ h σ τ' hv)
-        | exact ih _ _ _ h σ τ' (by simpa [tebValHasTypedSym] using hv)
-        | (split at h <;> try cases h
-           simp only [Option.bind_eq_some_iff] at h; rcases h with ⟨tup, htup, _⟩
-           simp only [tebValHasTypedSym, List.any_eq_true, List.mem_attach, true_and, Subtype.exists] at hv
-           rcases hv with ⟨f, hf, hft⟩; exact ihTup _ _ tup htup f hf σ τ' hft)
-        | (split at h <;> try cases h
-           split at h <;> try cases h
-           simp only [Option.bind_eq_some_iff] at h; rcases h with ⟨tup, htup, _⟩
-           simp only [tebValHasTypedSym, List.any_eq_true, List.mem_attach, true_and, Subtype.exists] at hv
-           rcases hv with ⟨f, hf, hft⟩; exact ihTup _ _ tup htup f hf σ τ' hft))
-
-private theorem tebApplyCopyUpd_pres {Eff : Effect.{0}} {krate : Crate} {fd : FunDecl}
-    (ctx : PolyTyCtx Eff krate fd) :
-    ∀ (y : SymVal) (n₀ n₁ : SymId) (y' : SymVal) (nsy : List SymId) (E₁ E₂ : SymValEnv ctx),
-      dagPrep_refreshCopyVal? n₀ y = some (y', nsy, n₁) →
-      (∀ s t, tebValHasTypedSym s t y = true → E₁ s t = E₂ s t ∧ (E₁ s t).isSome = true) →
-      ∀ s t, E₁ s t = E₂ s t ∧ (E₁ s t).isSome = true →
-        tebApplyCopyUpd ctx n₀ y E₁ s t = tebApplyCopyUpd ctx n₀ y E₂ s t ∧
-        (tebApplyCopyUpd ctx n₀ y E₁ s t).isSome = true := by
-  intro y
-  induction y using SymVal.ind with
-  | sym s₀ t₀ =>
-    intro n₀ n₁ y' nsy E₁ E₂ hry hy s t ⟨hsEq, hsSome⟩
-    simp only [dagPrep_refreshCopyVal?, Option.some.injEq, Prod.mk.injEq] at hry
-    rcases hry with ⟨rfl, rfl, rfl⟩
-    obtain ⟨he₀, hs₀⟩ := hy s₀ t₀ (by simp [tebValHasTypedSym])
-    obtain ⟨a₀, ha₀⟩ := Option.isSome_iff_exists.mp hs₀
-    have ha₀' := he₀.symm.trans ha₀
-    dsimp only [tebApplyCopyUpd]; rw [ha₀, ha₀']; dsimp only
-    by_cases hc : s = n₀ ∧ t = t₀
-    · rcases hc with ⟨rfl, rfl⟩; simp
-    · have hne : s ≠ n₀ ∨ t ≠ t₀ := by
-        by_cases h1 : s = n₀
-        · right; exact fun h2 => hc ⟨h1, h2⟩
-        · left; exact h1
-      rw [SymValEnv.insert_ne _ _ _ _ hne, SymValEnv.insert_ne _ _ _ _ hne]
-      exact ⟨hsEq, hsSome⟩
-  | tuple ys ihy | variant _ _ _ ys ihy | array _ ys ihy =>
-    intro n₀ n₁ y' nsy E₁ E₂ hry hy s t hst
-    have auxL : ∀ (zs zs' : List SymVal) (m₀ m₁ : SymId) (nsz : List SymId) (F₁ F₂ : SymValEnv ctx),
-        dagPrep_refreshCopyVal?.dagPrep_refreshCopyList? m₀ zs = some (zs', nsz, m₁) →
-        (∀ z ∈ zs, ∀ s' t', tebValHasTypedSym s' t' z = true → F₁ s' t' = F₂ s' t' ∧ (F₁ s' t').isSome = true) →
-        (∀ z ∈ zs, ∀ n₀ n₁ y' nsy E₁ E₂, dagPrep_refreshCopyVal? n₀ z = some (y', nsy, n₁) →
-          (∀ s' t', tebValHasTypedSym s' t' z = true → E₁ s' t' = E₂ s' t' ∧ (E₁ s' t').isSome = true) →
-          ∀ s' t', E₁ s' t' = E₂ s' t' ∧ (E₁ s' t').isSome = true →
-            tebApplyCopyUpd ctx n₀ z E₁ s' t' = tebApplyCopyUpd ctx n₀ z E₂ s' t' ∧
-            (tebApplyCopyUpd ctx n₀ z E₁ s' t').isSome = true) →
-        (F₁ s t = F₂ s t ∧ (F₁ s t).isSome = true) →
-        tebApplyCopyUpd.tebApplyCopyUpdList ctx m₀ zs F₁ s t =
-          tebApplyCopyUpd.tebApplyCopyUpdList ctx m₀ zs F₂ s t ∧
-        (tebApplyCopyUpd.tebApplyCopyUpdList ctx m₀ zs F₁ s t).isSome = true := by
-      intro zs; induction zs with
-      | nil => intro _ _ _ _ F₁ F₂ _ _ _ h; exact h
-      | cons z zs ihzs =>
-        intro zs' m₀ m₁ nsz F₁ F₂ hrz hz ihz h
-        dsimp only [dagPrep_refreshCopyVal?.dagPrep_refreshCopyList?] at hrz
-        cases hz1 : dagPrep_refreshCopyVal? m₀ z with
-        | none => rw [hz1] at hrz; cases hrz
-        | some p1 =>
-          rcases p1 with ⟨z', _, m_mid⟩; rw [hz1] at hrz; dsimp only at hrz
-          rw [Option.map_eq_some_iff] at hrz; rcases hrz with ⟨⟨zs'', _, _⟩, hztl, _⟩
-          dsimp only [tebApplyCopyUpd.tebApplyCopyUpdList]; rw [hz1]
-          have hz_pres : ∀ s' t', F₁ s' t' = F₂ s' t' ∧ (F₁ s' t').isSome = true →
-              tebApplyCopyUpd ctx m₀ z F₁ s' t' = tebApplyCopyUpd ctx m₀ z F₂ s' t' ∧
-              (tebApplyCopyUpd ctx m₀ z F₁ s' t').isSome = true :=
-            ihz z (.head _) m₀ m_mid z' _ F₁ F₂ hz1 (fun s' t' ht' => hz z (.head _) s' t' ht')
-          exact ihzs zs'' m_mid _ _ (tebApplyCopyUpd ctx m₀ z F₁) (tebApplyCopyUpd ctx m₀ z F₂) hztl
-            (fun w hw s' t' ht' => hz_pres s' t' (hz w (.tail _ hw) s' t' ht'))
-            (fun w hw => ihz w (.tail _ hw)) (hz_pres s t h)
-    dsimp only [dagPrep_refreshCopyVal?] at hry
-    rw [Option.map_eq_some_iff] at hry; rcases hry with ⟨⟨ys', nsy', na⟩, hys, _⟩
-    exact auxL ys ys' n₀ na nsy' E₁ E₂ hys
-      (fun y hy0 s' t' ht' => hy s' t' (by
-        simp only [tebValHasTypedSym, List.any_eq_true, List.mem_attach, true_and, Subtype.exists]
-        exact ⟨y, hy0, ht'⟩))
-      ihy hst
-  | _ =>
-    intro n₀ n₁ y' nsy E₁ E₂ hry _ s t hst
-    exact hst
-
-theorem tebApplyCopyUpd_agree {Eff : Effect.{0}} {krate : Crate} {fd : FunDecl}
-    (ctx : PolyTyCtx Eff krate fd) :
-    ∀ (v : SymVal) (P : SymId → SymTy → Prop) {Γ₁ Γ₂ : SymValEnv ctx}
-      (_hP : EnvValsAgreePred P Γ₁ Γ₂)
-      (v' : SymVal) (nextSym nextSym' : SymId) (ns : List SymId),
-      dagPrep_refreshCopyVal? nextSym v = some (v', ns, nextSym') →
-      (∀ σ τ, tebValHasTypedSym σ τ v = true → Γ₁ σ τ = Γ₂ σ τ ∧ (Γ₁ σ τ).isSome = true) →
-      EnvValsAgreePred (fun σ τ => P σ τ ∨ tebValHasTypedSym σ τ v' = true)
-        (tebApplyCopyUpd ctx nextSym v Γ₁) (tebApplyCopyUpd ctx nextSym v Γ₂) := by
-  intro v
-  induction v using SymVal.ind with
-  | bool _ | int _ _ | char _ | fnDef _ | boxDerefPtr _ _ | borrowShr _ _ | borrowFake _ =>
-    intro P Γ₁ Γ₂ hP v' ns₀ ns₁ ns hr _ σ τ hmem
-    simp only [dagPrep_refreshCopyVal?, Option.some.injEq, Prod.mk.injEq] at hr
-    rcases hr with ⟨rfl, rfl, rfl⟩
-    rcases hmem with h0 | h1
-    · exact hP σ τ h0
-    · simp [tebValHasTypedSym] at h1
-  | sym σ₀ τ₀ =>
-    intro P Γ₁ Γ₂ hP v' ns₀ ns₁ ns hr hv
-    simp only [dagPrep_refreshCopyVal?, Option.some.injEq, Prod.mk.injEq] at hr
-    rcases hr with ⟨rfl, rfl, rfl⟩
-    obtain ⟨heq, hsome⟩ := hv σ₀ τ₀ (by simp [tebValHasTypedSym])
-    obtain ⟨a, ha1⟩ := Option.isSome_iff_exists.mp hsome
-    have ha2 : Γ₂ σ₀ τ₀ = some a := heq.symm.trans ha1
-    dsimp only [tebApplyCopyUpd]; rw [ha1, ha2]
-    intro σ τ hmem
-    rcases hmem with h0 | h1
-    · exact hP.insert ns₀ τ₀ a σ τ (.inl h0)
-    · simp only [tebValHasTypedSym, Bool.and_eq_true, beq_iff_eq] at h1
-      exact hP.insert ns₀ τ₀ a σ τ (.inr ⟨h1.1.symm, h1.2.symm⟩)
-  | tuple fs ih | variant tid vid disc fs ih | array elemTy fs ih =>
-    have hL : ∀ (xs xs' : List SymVal) (ns₀ ns₁ : SymId) (ns : List SymId)
-        (P₀ : SymId → SymTy → Prop) (G₁ G₂ : SymValEnv ctx),
-        EnvValsAgreePred P₀ G₁ G₂ →
-        (∀ x ∈ xs, ∀ (P' : SymId → SymTy → Prop) (G₁' G₂' : SymValEnv ctx),
-          EnvValsAgreePred P' G₁' G₂' →
-          ∀ v' n₀ n₁ ns',
-            dagPrep_refreshCopyVal? n₀ x = some (v', ns', n₁) →
-            (∀ σ τ, tebValHasTypedSym σ τ x = true → G₁' σ τ = G₂' σ τ ∧ (G₁' σ τ).isSome = true) →
-            EnvValsAgreePred (fun σ τ => P' σ τ ∨ tebValHasTypedSym σ τ v' = true)
-              (tebApplyCopyUpd ctx n₀ x G₁') (tebApplyCopyUpd ctx n₀ x G₂')) →
-        dagPrep_refreshCopyVal?.dagPrep_refreshCopyList? ns₀ xs = some (xs', ns, ns₁) →
-        (∀ σ τ, tebValHasTypedSym σ τ (SymVal.tuple xs) = true → G₁ σ τ = G₂ σ τ ∧ (G₁ σ τ).isSome = true) →
-        EnvValsAgreePred (fun σ τ => P₀ σ τ ∨ tebValHasTypedSym σ τ (SymVal.tuple xs') = true)
-          (tebApplyCopyUpd.tebApplyCopyUpdList ctx ns₀ xs G₁)
-          (tebApplyCopyUpd.tebApplyCopyUpdList ctx ns₀ xs G₂) := by
-      intro xs
-      induction xs with
-      | nil =>
-        intro xs' ns₀ ns₁ ns P₀ G₁ G₂ hP₀ _ hr _ σ τ hmem
-        simp only [dagPrep_refreshCopyVal?.dagPrep_refreshCopyList?, Option.some.injEq, Prod.mk.injEq] at hr
-        rcases hr with ⟨rfl, rfl, rfl⟩
-        rcases hmem with h0 | h1
-        · exact hP₀ σ τ h0
-        · simp [tebValHasTypedSym] at h1
-      | cons x xs ihxs =>
-        intro xs' ns₀ ns₁ ns P₀ G₁ G₂ hP₀ ihx hr hv
-        dsimp only [dagPrep_refreshCopyVal?.dagPrep_refreshCopyList?] at hr
-        cases hx : dagPrep_refreshCopyVal? ns₀ x with
-        | none => rw [hx] at hr; cases hr
-        | some p1 =>
-          rcases p1 with ⟨x', ns₁x, n₁⟩; rw [hx] at hr; dsimp only at hr
-          rw [Option.map_eq_some_iff] at hr
-          rcases hr with ⟨⟨xs'', ns₂x, n₂⟩, htl, rfl, rfl, rfl⟩
-          have hP1 := ihx x (.head _) P₀ G₁ G₂ hP₀ x' ns₀ n₁ ns₁x hx fun σ τ hx' =>
-            hv σ τ (by
-              simp only [tebValHasTypedSym, List.any_eq_true, List.mem_attach, true_and, Subtype.exists]
-              exact ⟨x, .head _, hx'⟩)
-          have htlPres : ∀ σ τ, tebValHasTypedSym σ τ (SymVal.tuple xs) = true →
-              tebApplyCopyUpd ctx ns₀ x G₁ σ τ = tebApplyCopyUpd ctx ns₀ x G₂ σ τ ∧
-              (tebApplyCopyUpd ctx ns₀ x G₁ σ τ).isSome = true := fun σ τ hxs => by
-            have hmem_xs : tebValHasTypedSym σ τ (SymVal.tuple (x :: xs)) = true := by
-              simp only [tebValHasTypedSym, List.any_eq_true, List.mem_attach, true_and, Subtype.exists] at hxs ⊢
-              rcases hxs with ⟨f, hf, hft⟩; exact ⟨f, .tail _ hf, hft⟩
-            exact tebApplyCopyUpd_pres ctx x ns₀ n₁ x' ns₁x G₁ G₂ hx
-              (fun s' t' hx' => hv s' t' (by
-                simp only [tebValHasTypedSym, List.any_eq_true, List.mem_attach, true_and, Subtype.exists]
-                exact ⟨x, .head _, hx'⟩))
-              σ τ (hv σ τ hmem_xs)
-          have hP2 := ihxs xs'' n₁ n₂ ns₂x (fun σ τ => P₀ σ τ ∨ tebValHasTypedSym σ τ x' = true)
-            (tebApplyCopyUpd ctx ns₀ x G₁) (tebApplyCopyUpd ctx ns₀ x G₂) hP1
-            (fun y hy => ihx y (.tail _ hy)) htl htlPres
-          dsimp only [tebApplyCopyUpd.tebApplyCopyUpdList]; rw [hx]
-          intro σ τ hmem
-          rcases hmem with h0 | h1
-          · exact hP2 σ τ (.inl (.inl h0))
-          · simp only [tebValHasTypedSym, List.any_eq_true, List.mem_attach, true_and, Subtype.exists] at h1
-            rcases h1 with ⟨f, hf, hft⟩
-            rcases List.mem_cons.mp hf with rfl | htlF
-            · exact hP2 σ τ (.inl (.inr hft))
-            · exact hP2 σ τ (.inr (by
-                simp only [tebValHasTypedSym, List.any_eq_true, List.mem_attach, true_and, Subtype.exists]
-                exact ⟨f, htlF, hft⟩))
-    all_goals
-      intro P Γ₁ Γ₂ hP v' ns₀ ns₁ ns hr hv
-      dsimp only [dagPrep_refreshCopyVal?] at hr
-      rw [Option.map_eq_some_iff] at hr
-      rcases hr with ⟨⟨fs', nsa, na⟩, hlist, hEq⟩
-      injection hEq with hvEq _; subst hvEq
-      have hRes := hL fs fs' ns₀ na nsa P Γ₁ Γ₂ hP ih hlist
-        (fun σ τ hxs => hv σ τ (by simpa [tebValHasTypedSym] using hxs))
-      intro σ τ hmem
-      rcases hmem with h0 | h1
-      · exact hRes σ τ (.inl h0)
-      · exact hRes σ τ (.inr (by simpa [tebValHasTypedSym] using h1))
-  | _ =>
-    intro P Γ₁ Γ₂ _ v' ns₀ ns₁ ns hr _
-    simp [dagPrep_refreshCopyVal?] at hr
-
-end EnvAgree
 
 /-! ### 2B. `buildSymValEnvFromVal`, `buildInitParamValEnv`, & `InitParamEnv` Uniqueness -/
 
@@ -1098,6 +183,27 @@ private theorem SymTy.sizeOf_eraseAllRegions_pattern (base : SymTy) (pat : TypeP
   simp only [SymTy.eraseAllRegions, SymTy.substRegion, SymTy.pattern.sizeOf_spec]
   omega
 
+private theorem sizeOf_eraseAllRegions_slice_le_array (a b : SymTy) (len : Nat)
+    (h : a.eqUpToErasedRegions b = true) :
+    sizeOf (SymTy.slice a).eraseAllRegions ≤ sizeOf (SymTy.array b len).eraseAllRegions := by
+  have hiff : a.substRegion (fun _ => .erased) = b.substRegion (fun _ => .erased) :=
+    (eqUpToErasedRegions_iff a b).mp h
+  have h1 : (SymTy.slice a).eraseAllRegions = .slice (a.substRegion fun _ => .erased) := by
+    dsimp only [SymTy.eraseAllRegions]; rw [SymTy.substRegion]
+  have h2 : (SymTy.array b len).eraseAllRegions = .array (b.substRegion fun _ => .erased) len := by
+    dsimp only [SymTy.eraseAllRegions]; rw [SymTy.substRegion]
+  rw [h1, h2, hiff]; simp +arith
+
+private theorem eqUpToErasedRegions_slice_array_false (a b : SymTy) (len : Nat)
+    (h : (SymTy.slice a).eqUpToErasedRegions (.array b len) = true) : False := by
+  have h1 : (SymTy.slice a).eraseAllRegions = .slice (a.substRegion fun _ => .erased) := by
+    dsimp only [SymTy.eraseAllRegions]; rw [SymTy.substRegion]
+  have h2 : (SymTy.array b len).eraseAllRegions = .array (b.substRegion fun _ => .erased) len := by
+    dsimp only [SymTy.eraseAllRegions]; rw [SymTy.substRegion]
+  rw [SymTy.eqUpToErasedRegions, h1, h2] at h
+  have hEq := beq_iff_eq.mp h
+  cases hEq
+
 private theorem evalSymVal_sym_sizeOf_le {Eff : Effect.{0}} {krate : Crate}
     {opaqueAdts : List TypeDeclId} {fd : FunDecl} {ctx : PolyTyCtx Eff krate fd}
     {sglob : StaticGlobalSig Eff krate fd ctx} {Ω : SymState} {Γ₀ : SymValEnv ctx}
@@ -1113,6 +219,8 @@ private theorem evalSymVal_sym_sizeOf_le {Eff : Effect.{0}} {krate : Crate}
     | pattern hb₁ _ =>
       exact Nat.le_trans (evalSymVal_sym_sizeOf_le _ _ hb₁)
         (Nat.le_of_lt (SymTy.sizeOf_eraseAllRegions_pattern _ _))
+    | symSliceAsArray _ hc₁ _ =>
+      exact sizeOf_eraseAllRegions_slice_le_array _ _ _ hc₁
 termination_by τ₁ _ _ => sizeOf τ₁
 
 private theorem evalSymVal_symB_sizeOf_le {Eff : Effect.{0}} {krate : Crate}
@@ -1130,6 +238,8 @@ private theorem evalSymVal_symB_sizeOf_le {Eff : Effect.{0}} {krate : Crate}
     | pattern hb₁ _ =>
       exact Nat.le_trans (evalSymVal_symB_sizeOf_le _ _ hb₁)
         (Nat.le_of_lt (SymTy.sizeOf_eraseAllRegions_pattern _ _))
+    | symBSliceAsArray _ hc₁ _ =>
+      exact sizeOf_eraseAllRegions_slice_le_array _ _ _ hc₁
 termination_by τ₁ _ _ => sizeOf τ₁
 
 private theorem evalSymVal_sym_eq {Eff : Effect.{0}} {krate : Crate} {opaqueAdts : List TypeDeclId}
@@ -1148,6 +258,8 @@ private theorem evalSymVal_sym_eq {Eff : Effect.{0}} {krate : Crate} {opaqueAdts
       have hlt := SymTy.sizeOf_eraseAllRegions_pattern b p
       have hiff := (eqUpToErasedRegions_iff _ _).mp hc
       unfold EqUpToRegions at hiff; rw [hiff] at hle; omega
+    | symSliceAsArray _ _ _ =>
+      exact absurd hc (fun hc' => eqUpToErasedRegions_slice_array_false _ _ _ hc')
 
 private theorem evalSymVal_symB_eq {Eff : Effect.{0}} {krate : Crate} {opaqueAdts : List TypeDeclId}
     {fd : FunDecl} {ctx : PolyTyCtx Eff krate fd} {sglob : StaticGlobalSig Eff krate fd ctx}
@@ -1165,6 +277,8 @@ private theorem evalSymVal_symB_eq {Eff : Effect.{0}} {krate : Crate} {opaqueAdt
       have hlt := SymTy.sizeOf_eraseAllRegions_pattern b p
       have hiff := (eqUpToErasedRegions_iff _ _).mp hc
       unfold EqUpToRegions at hiff; rw [hiff] at hle; omega
+    | symBSliceAsArray _ _ _ =>
+      exact absurd hc (fun hc' => eqUpToErasedRegions_slice_array_false _ _ _ hc')
 
 private theorem evalSymValList_eq_length {Eff : Effect.{0}} {krate : Crate}
     {opaqueAdts : List TypeDeclId} {fd : FunDecl} {ctx : PolyTyCtx Eff krate fd}
@@ -1231,6 +345,20 @@ private theorem evalSymVal_loanShr_inv {Eff : Effect.{0}} {krate : Crate}
     | pattern hb he => exact .pattern (evalSymVal_loanShr_inv _ _ hb) he
 termination_by τ _ _ => sizeOf τ
 
+private theorem tebNoSliceAsArrayFn_loanShr {krate : Crate} {opaqueAdts : List TypeDeclId}
+    {aliasFuel : Nat} {Ω : SymState} {fuel' : Nat} {ℓ : LLBC.Loan} {snap : SymVal} :
+    ∀ (τ : SymTy),
+      tebNoSliceAsArrayFn krate opaqueAdts aliasFuel Ω (fuel' + 1) (.loanShr ℓ snap) τ =
+        tebNoSliceAsArrayFn krate opaqueAdts aliasFuel Ω (fuel' + 1) snap τ
+  | .pattern base _ => by
+    rw [tebNoSliceAsArrayFn.eq_def]; dsimp only
+    conv => rhs; rw [tebNoSliceAsArrayFn.eq_def]
+    exact tebNoSliceAsArrayFn_loanShr base
+  | .ref _ _ rk => by cases rk <;> rw [tebNoSliceAsArrayFn.eq_def]
+  | .scalar _ | .never | .rawPtr _ _ | .fnDef _ _ | .fnPtr _ _
+  | .typeVar _ | .traitType _ _ | .box _ | .slice _
+  | .array _ _ | .tuple _ | .adt _ _ _ _ _ => by rw [tebNoSliceAsArrayFn.eq_def]
+
 theorem buildSymValEnvFromVal_eq_of_eval {Eff : Effect.{0}} {krate : Crate}
     {opaqueAdts : List TypeDeclId} {fd : FunDecl} (ctx : PolyTyCtx Eff krate fd)
     {sglob : StaticGlobalSig Eff krate fd ctx} {Ω : SymState}
@@ -1240,6 +368,7 @@ theorem buildSymValEnvFromVal_eq_of_eval {Eff : Effect.{0}} {krate : Crate}
     ∀ (key : Nat × Nat × Nat) (fuel : Nat) (v : SymVal) (τ : SymTy) (a : ctx.carrier τ)
       (Γ_acc : SymValEnv ctx),
       key = (fuel, sizeOf v, sizeOf τ) →
+      tebNoSliceAsArrayFn krate opaqueAdts ctx.aliasFuel Ω fuel v τ = true →
       EvalSymVal krate opaqueAdts ctx sglob Ω Γ₀ v τ a →
       ∀ σ τ',
         (ReachableTypedSym Ω σ τ' fuel v = true →
@@ -1249,21 +378,23 @@ theorem buildSymValEnvFromVal_eq_of_eval {Eff : Effect.{0}} {krate : Crate}
   intro key
   induction key using WellFounded.induction (Prod.lex Nat.lt_wfRel (Prod.lex Nat.lt_wfRel Nat.lt_wfRel)).wf with
   | h key ih =>
-    intro fuel v τ a Γ_acc hkey hEval σ τ'
+    intro fuel v τ a Γ_acc hkey hnosa hEval σ τ'
     subst hkey
     have ihVal : ∀ (f' : Nat) (v' : SymVal) (τ₁ : SymTy) (a₁ : ctx.carrier τ₁) (G : SymValEnv ctx),
         Prod.Lex (· < ·) (Prod.Lex (· < ·) (· < ·)) (f', sizeOf v', sizeOf τ₁) (fuel, sizeOf v, sizeOf τ) →
+        tebNoSliceAsArrayFn krate opaqueAdts ctx.aliasFuel Ω f' v' τ₁ = true →
         EvalSymVal krate opaqueAdts ctx sglob Ω Γ₀ v' τ₁ a₁ →
         (ReachableTypedSym Ω σ τ' f' v' = true →
           buildSymValEnvFromVal krate opaqueAdts ctx Ω f' v' τ₁ a₁ G σ τ' = Γ₀ σ τ') ∧
         (ReachableTypedSym Ω σ τ' f' v' = false →
           buildSymValEnvFromVal krate opaqueAdts ctx Ω f' v' τ₁ a₁ G σ τ' = G σ τ') :=
-      fun f' v' τ₁ a₁ G hlt he => ih (f', sizeOf v', sizeOf τ₁) hlt f' v' τ₁ a₁ G rfl he σ τ'
+      fun f' v' τ₁ a₁ G hlt hn he => ih (f', sizeOf v', sizeOf τ₁) hlt f' v' τ₁ a₁ G rfl hn he σ τ'
     cases fuel with
     | zero => exact ⟨fun h => (by rw [ReachableTypedSym.eq_def] at h; cases h), fun _ => by rw [buildSymValEnvFromVal.eq_def]⟩
     | succ fuel' =>
       have ihList : ∀ (vs : List SymVal) (elemTy : SymTy) (as' : List (ctx.carrier elemTy)) (G : SymValEnv ctx),
           sizeOf vs < sizeOf v →
+          vs.all (fun x => tebNoSliceAsArrayFn krate opaqueAdts ctx.aliasFuel Ω (fuel' + 1) x elemTy) = true →
           EvalSymValList krate opaqueAdts ctx sglob Ω Γ₀ vs elemTy as' →
           (vs.any (ReachableTypedSym Ω σ τ' (fuel' + 1)) = true →
             buildSymValEnvList krate opaqueAdts ctx Ω (fuel' + 1) vs elemTy as' G σ τ' = Γ₀ σ τ') ∧
@@ -1272,16 +403,17 @@ theorem buildSymValEnvFromVal_eq_of_eval {Eff : Effect.{0}} {krate : Crate}
         intro vs
         induction vs with
         | nil =>
-          intro elemTy as' G _ hl; cases hl
+          intro elemTy as' G _ _ hl; cases hl
           exact ⟨fun h => (by simp at h), fun _ => by rw [buildSymValEnvList.eq_def]⟩
         | cons x xs ih_xs =>
-          intro elemTy as' G hsz hl
+          intro elemTy as' G hsz hna hl
+          simp only [List.all_cons, Bool.and_eq_true] at hna
           cases hl with | cons hhd htl =>
           rename_i ax axs
           have hxsz : sizeOf x < sizeOf v := by simp +arith at hsz; omega
           have hxssz : sizeOf xs < sizeOf v := by simp +arith at hsz; omega
-          have ih_x := ihVal (fuel' + 1) x elemTy ax G (.right _ (.left _ _ hxsz)) hhd
-          have ih_rest := ih_xs elemTy axs (buildSymValEnvFromVal krate opaqueAdts ctx Ω (fuel' + 1) x elemTy ax G) hxssz htl
+          have ih_x := ihVal (fuel' + 1) x elemTy ax G (.right _ (.left _ _ hxsz)) hna.1 hhd
+          have ih_rest := ih_xs elemTy axs (buildSymValEnvFromVal krate opaqueAdts ctx Ω (fuel' + 1) x elemTy ax G) hxssz hna.2 htl
           rw [buildSymValEnvList.eq_def]; dsimp only
           constructor
           · intro hmem
@@ -1296,6 +428,7 @@ theorem buildSymValEnvFromVal_eq_of_eval {Eff : Effect.{0}} {krate : Crate}
             rw [ih_rest.2 hnot.2, ih_x.2 hnot.1]
       have ihTup : ∀ (vs : List SymVal) (τs : List SymTy) (tup : rightProdType (τs.map ctx.carrier)) (G : SymValEnv ctx),
           sizeOf vs < sizeOf v →
+          (vs.zip τs).all (fun p => tebNoSliceAsArrayFn krate opaqueAdts ctx.aliasFuel Ω (fuel' + 1) p.1 p.2) = true →
           EvalSymValTuple krate opaqueAdts ctx sglob Ω Γ₀ vs τs tup →
           (vs.any (ReachableTypedSym Ω σ τ' (fuel' + 1)) = true →
             buildSymValEnvTuple krate opaqueAdts ctx Ω (fuel' + 1) vs τs (unpackRightProd ctx τs tup) G σ τ' = Γ₀ σ τ') ∧
@@ -1304,14 +437,15 @@ theorem buildSymValEnvFromVal_eq_of_eval {Eff : Effect.{0}} {krate : Crate}
         intro vs
         induction vs with
         | nil =>
-          intro τs tup G _ htup; cases htup
+          intro τs tup G _ _ htup; cases htup
           exact ⟨fun h => (by simp at h), fun _ => by rw [buildSymValEnvTuple.eq_def]⟩
         | cons x xs ih_xs =>
-          intro τs tup G hsz htup
+          intro τs tup G hsz hna htup
           cases htup with
           | single ha =>
+            simp only [List.zip_cons_cons, List.all_cons, Bool.and_eq_true] at hna
             have hxsz : sizeOf x < sizeOf v := by simp +arith at hsz; omega
-            have ih_x := ihVal (fuel' + 1) x _ _ G (.right _ (.left _ _ hxsz)) ha
+            have ih_x := ihVal (fuel' + 1) x _ _ G (.right _ (.left _ _ hxsz)) hna.1 ha
             simp only [unpackRightProd]
             rw [buildSymValEnvTuple.eq_def]; dsimp only; rw [buildSymValEnvTuple.eq_def]; simp only [↓reduceDIte, cast_eq]
             constructor
@@ -1319,12 +453,13 @@ theorem buildSymValEnvFromVal_eq_of_eval {Eff : Effect.{0}} {krate : Crate}
             · intro hm; simp only [List.any_cons, List.any_nil, Bool.or_false] at hm; exact ih_x.2 hm
           | cons hhd htl =>
             rename_i x₂ xs' t₁ t₂ ts ax₁ tl
+            rw [List.zip_cons_cons, List.all_cons, Bool.and_eq_true] at hna
             have hxsz : sizeOf x < sizeOf v := by simp +arith at hsz; omega
             have hxssz : sizeOf (x₂ :: xs') < sizeOf v := by
               have hlt : sizeOf (x₂ :: xs') < sizeOf (x :: x₂ :: xs') := by simp +arith
               exact Nat.lt_trans hlt hsz
-            have ih_x := ihVal (fuel' + 1) x t₁ ax₁ G (.right _ (.left _ _ hxsz)) hhd
-            have ih_rest := ih_xs (t₂ :: ts) tl (buildSymValEnvFromVal krate opaqueAdts ctx Ω (fuel' + 1) x t₁ ax₁ G) hxssz htl
+            have ih_x := ihVal (fuel' + 1) x t₁ ax₁ G (.right _ (.left _ _ hxsz)) hna.1 hhd
+            have ih_rest := ih_xs (t₂ :: ts) tl (buildSymValEnvFromVal krate opaqueAdts ctx Ω (fuel' + 1) x t₁ ax₁ G) hxssz hna.2 htl
             rw [unpackRightProd_cons2, buildSymValEnvTuple.eq_def]; simp only [↓reduceDIte, cast_eq]
             constructor
             · intro hmem
@@ -1371,8 +506,27 @@ theorem buildSymValEnvFromVal_eq_of_eval {Eff : Effect.{0}} {krate : Crate}
                   cast (ctx.carrier_pattern base pat) (cast heq ab) = ab := fun _ _ => by simp
               rw [hcast]
               have hR := ihVal (fuel' + 1) (.sym σ₀ τ₀) base _ Γ_acc
-                (.right _ (.right _ (by simp +arith))) hbase
+                (.right _ (.right _ (by simp +arith)))
+                (by rw [tebNoSliceAsArrayFn.eq_def] at hnosa; exact hnosa) hbase
               simpa only [ReachableTypedSym.eq_def] using hR
+        | array elemTy len =>
+          cases hEval with
+          | sym hget hc _ =>
+            rw [buildSymValEnvFromVal.eq_def, ReachableTypedSym.eq_def]; dsimp only
+            simp only [hc, ↓reduceDIte]
+            constructor
+            · intro hr
+              simp only [Bool.and_eq_true, beq_iff_eq] at hr
+              rcases hr with ⟨rfl, rfl⟩
+              simpa using hget.symm
+            · intro hr
+              have hne : σ ≠ σ₀ ∨ τ' ≠ τ₀ := by
+                by_cases h1 : σ = σ₀
+                · right; intro h2; subst h1 h2; simp at hr
+                · left; exact h1
+              exact SymValEnv.insert_ne Γ_acc τ₀ τ' _ hne
+          | symSliceAsArray _ _ _ =>
+            rw [tebNoSliceAsArrayFn.eq_def] at hnosa; cases hnosa
         | _ =>
           cases hEval with
           | sym hget hc _ =>
@@ -1415,8 +569,27 @@ theorem buildSymValEnvFromVal_eq_of_eval {Eff : Effect.{0}} {krate : Crate}
                   cast (ctx.carrier_pattern base pat) (cast heq ab) = ab := fun _ _ => by simp
               rw [hcast]
               have hR := ihVal (fuel' + 1) (.symB σ₀ τ₀) base _ Γ_acc
-                (.right _ (.right _ (by simp +arith))) hbase
+                (.right _ (.right _ (by simp +arith)))
+                (by rw [tebNoSliceAsArrayFn.eq_def] at hnosa; exact hnosa) hbase
               simpa only [ReachableTypedSym.eq_def] using hR
+        | array elemTy len =>
+          cases hEval with
+          | symB hget hc _ =>
+            rw [buildSymValEnvFromVal.eq_def, ReachableTypedSym.eq_def]; dsimp only
+            simp only [hc, ↓reduceDIte]
+            constructor
+            · intro hr
+              simp only [Bool.and_eq_true, beq_iff_eq] at hr
+              rcases hr with ⟨rfl, rfl⟩
+              simpa using hget.symm
+            · intro hr
+              have hne : σ ≠ σ₀ ∨ τ' ≠ τ₀ := by
+                by_cases h1 : σ = σ₀
+                · right; intro h2; subst h1 h2; simp at hr
+                · left; exact h1
+              exact SymValEnv.insert_ne Γ_acc τ₀ τ' _ hne
+          | symBSliceAsArray _ _ _ =>
+            rw [tebNoSliceAsArrayFn.eq_def] at hnosa; cases hnosa
         | _ =>
           cases hEval with
           | symB hget hc _ =>
@@ -1435,7 +608,9 @@ theorem buildSymValEnvFromVal_eq_of_eval {Eff : Effect.{0}} {krate : Crate}
               exact SymValEnv.insert_ne Γ_acc τ₀ τ' _ hne
       | loanShr ℓ snap =>
         rw [buildSymValEnvFromVal.eq_def, ReachableTypedSym.eq_def]; dsimp only
-        exact ihVal (fuel' + 1) snap τ a Γ_acc (.right _ (.left _ _ (by simp +arith)))
+        have hnosa' : tebNoSliceAsArrayFn krate opaqueAdts ctx.aliasFuel Ω (fuel' + 1) snap τ = true := by
+          rwa [← tebNoSliceAsArrayFn_loanShr (ℓ := ℓ) τ]
+        exact ihVal (fuel' + 1) snap τ a Γ_acc (.right _ (.left _ _ (by simp +arith))) hnosa'
           (evalSymVal_loanShr_inv τ a hEval)
       | box inner =>
         cases τ with
@@ -1445,14 +620,16 @@ theorem buildSymValEnvFromVal_eq_of_eval {Eff : Effect.{0}} {krate : Crate}
             have hcast : ∀ (heq : ctx.carrier base = ctx.carrier (.pattern base pat)) (ab : ctx.carrier base),
                 cast (ctx.carrier_pattern base pat) (cast heq ab) = ab := fun _ _ => by simp
             rw [hcast]
-            exact ihVal (fuel' + 1) (.box inner) base _ Γ_acc (.right _ (.right _ (by simp +arith))) hbase
+            exact ihVal (fuel' + 1) (.box inner) base _ Γ_acc (.right _ (.right _ (by simp +arith)))
+              (by rw [tebNoSliceAsArrayFn.eq_def] at hnosa; exact hnosa) hbase
         | box innerTy =>
           cases hEval with | box hinner =>
             rw [buildSymValEnvFromVal.eq_def, ReachableTypedSym.eq_def]; dsimp only
             have hcast : ∀ (heq : ctx.carrier innerTy = ctx.carrier innerTy.box) (ab : ctx.carrier innerTy),
                 cast (ctx.carrier_box innerTy) (cast heq ab) = ab := fun _ _ => by simp
             rw [hcast]
-            exact ihVal (fuel' + 1) inner innerTy _ Γ_acc (.right _ (.left _ _ (by simp +arith))) hinner
+            exact ihVal (fuel' + 1) inner innerTy _ Γ_acc (.right _ (.left _ _ (by simp +arith)))
+              (by rw [tebNoSliceAsArrayFn.eq_def] at hnosa; exact hnosa) hinner
         | _ => cases hEval
       | borrowMut ℓ inner =>
         cases τ with
@@ -1462,7 +639,8 @@ theorem buildSymValEnvFromVal_eq_of_eval {Eff : Effect.{0}} {krate : Crate}
             have hcast : ∀ (heq : ctx.carrier base = ctx.carrier (.pattern base pat)) (ab : ctx.carrier base),
                 cast (ctx.carrier_pattern base pat) (cast heq ab) = ab := fun _ _ => by simp
             rw [hcast]
-            exact ihVal (fuel' + 1) (.borrowMut ℓ inner) base _ Γ_acc (.right _ (.right _ (by simp +arith))) hbase
+            exact ihVal (fuel' + 1) (.borrowMut ℓ inner) base _ Γ_acc (.right _ (.right _ (by simp +arith)))
+              (by rw [tebNoSliceAsArrayFn.eq_def] at hnosa; exact hnosa) hbase
         | ref ρ innerTy rk =>
           cases rk with
           | Shared => cases hEval
@@ -1472,7 +650,8 @@ theorem buildSymValEnvFromVal_eq_of_eval {Eff : Effect.{0}} {krate : Crate}
               have hcast : ∀ (heq : ctx.carrier innerTy = ctx.carrier (.ref ρ innerTy .Mut)) (ab : ctx.carrier innerTy),
                   cast (ctx.carrier_ref ρ innerTy .Mut) (cast heq ab) = ab := fun _ _ => by simp
               rw [hcast]
-              exact ihVal (fuel' + 1) inner innerTy _ Γ_acc (.right _ (.left _ _ (by simp +arith))) hinner
+              exact ihVal (fuel' + 1) inner innerTy _ Γ_acc (.right _ (.left _ _ (by simp +arith)))
+                (by rw [tebNoSliceAsArrayFn.eq_def] at hnosa; exact hnosa) hinner
         | _ => cases hEval
       | borrowShr ℓ ty_b =>
         cases τ with
@@ -1482,7 +661,8 @@ theorem buildSymValEnvFromVal_eq_of_eval {Eff : Effect.{0}} {krate : Crate}
             have hcast : ∀ (heq : ctx.carrier base = ctx.carrier (.pattern base pat)) (ab : ctx.carrier base),
                 cast (ctx.carrier_pattern base pat) (cast heq ab) = ab := fun _ _ => by simp
             rw [hcast]
-            exact ihVal (fuel' + 1) (.borrowShr ℓ ty_b) base _ Γ_acc (.right _ (.right _ (by simp +arith))) hbase
+            exact ihVal (fuel' + 1) (.borrowShr ℓ ty_b) base _ Γ_acc (.right _ (.right _ (by simp +arith)))
+              (by rw [tebNoSliceAsArrayFn.eq_def] at hnosa; exact hnosa) hbase
         | ref ρ innerTy rk =>
           cases rk with
           | Mut => cases hEval
@@ -1507,13 +687,16 @@ theorem buildSymValEnvFromVal_eq_of_eval {Eff : Effect.{0}} {krate : Crate}
                       cases hEval with
                       | borrowShrStatic hsg hl _ _ =>
                         have hst := (hsglob _ _ hsg).1; rw [hl, hdisj ℓ' t_loan hf ht] at hst; cases hst
+                      | borrowShrDynStatic hstat _ _ _ _ =>
+                        rw [hdisj ℓ' t_loan hf ht] at hstat; cases hstat
                       | borrowShrLocal hf' ht' hr' hsnap =>
                         rw [hf, Option.some.injEq] at hf'; subst hf'
                         rw [hr, Option.some.injEq, SymVal.loanShr.injEq] at hr'; rcases hr' with ⟨_, rfl⟩
                         have hcast : ∀ (heq : ctx.carrier innerTy = ctx.carrier (.ref ρ innerTy .Shared)) (ab : ctx.carrier innerTy),
                             cast (ctx.carrier_ref ρ innerTy .Shared) (cast heq ab) = ab := fun _ _ => by simp
                         rw [hcast]
-                        exact ihVal fuel' snap innerTy _ Γ_acc (.left _ _ (Nat.lt_succ_self _)) hsnap
+                        exact ihVal fuel' snap innerTy _ Γ_acc (.left _ _ (Nat.lt_succ_self _))
+                          (by rw [tebNoSliceAsArrayFn.eq_def] at hnosa; simp [hf, ht, hr] at hnosa; exact hnosa) hsnap
                     · have hbf : (ℓ' == ℓ) = false := beq_false_of_ne hleq
                       rw [hbf]
                       exact ⟨fun h => (by cases h), fun _ => rfl⟩
@@ -1527,7 +710,8 @@ theorem buildSymValEnvFromVal_eq_of_eval {Eff : Effect.{0}} {krate : Crate}
             have hcast : ∀ (heq : ctx.carrier base = ctx.carrier (.pattern base pat)) (ab : ctx.carrier base),
                 cast (ctx.carrier_pattern base pat) (cast heq ab) = ab := fun _ _ => by simp
             rw [hcast]
-            exact ihVal (fuel' + 1) (.tuple vs) base _ Γ_acc (.right _ (.right _ (by simp +arith))) hbase
+            exact ihVal (fuel' + 1) (.tuple vs) base _ Γ_acc (.right _ (.right _ (by simp +arith)))
+              (by rw [tebNoSliceAsArrayFn.eq_def] at hnosa; exact hnosa) hbase
         | tuple τs =>
           cases hEval with
           | tuple htup heq ha =>
@@ -1537,7 +721,9 @@ theorem buildSymValEnvFromVal_eq_of_eval {Eff : Effect.{0}} {krate : Crate}
                 (ab : rightProdType (τs.map ctx.carrier)),
                 cast (ctx.carrier_tuple τs) (cast heq' ab) = ab := fun _ _ => by simp
             subst ha; rw [hcast]
-            exact ihTup vs τs _ Γ_acc (by simp +arith) htup
+            exact ihTup vs τs _ Γ_acc (by simp +arith)
+              (by rw [tebNoSliceAsArrayFn.eq_def] at hnosa; dsimp only at hnosa
+                  rw [tebNoSliceAsArrayTupleFn_eq] at hnosa; exact hnosa) htup
         | adt id rs ts cs trs =>
           cases hEval with
           | structAdt hfields htup hpack =>
@@ -1545,7 +731,11 @@ theorem buildSymValEnvFromVal_eq_of_eval {Eff : Effect.{0}} {krate : Crate}
             rw [hfields]; dsimp only
             rw [ctx.adtCodec.struct_roundtrip id rs ts cs trs _ _ a hpack]; dsimp only
             simp only [hListAny_eq]
-            exact ihTup vs _ _ Γ_acc (by simp +arith) htup
+            exact ihTup vs _ _ Γ_acc (by simp +arith)
+              (by rw [tebNoSliceAsArrayFn.eq_def] at hnosa; dsimp only at hnosa
+                  rw [hfields] at hnosa; dsimp only at hnosa
+                  rw [tebNoSliceAsArrayTupleFn_eq] at hnosa; exact hnosa)
+              htup
         | _ => cases hEval
       | variant id vid disc vs =>
         cases τ with
@@ -1555,7 +745,8 @@ theorem buildSymValEnvFromVal_eq_of_eval {Eff : Effect.{0}} {krate : Crate}
             have hcast : ∀ (heq : ctx.carrier base = ctx.carrier (.pattern base pat)) (ab : ctx.carrier base),
                 cast (ctx.carrier_pattern base pat) (cast heq ab) = ab := fun _ _ => by simp
             rw [hcast]
-            exact ihVal (fuel' + 1) (.variant id vid disc vs) base _ Γ_acc (.right _ (.right _ (by simp +arith))) hbase
+            exact ihVal (fuel' + 1) (.variant id vid disc vs) base _ Γ_acc (.right _ (.right _ (by simp +arith)))
+              (by rw [tebNoSliceAsArrayFn.eq_def] at hnosa; exact hnosa) hbase
         | adt id' rs ts cs trs =>
           cases hEval with
           | enumAdt hfields htup hpack =>
@@ -1563,7 +754,10 @@ theorem buildSymValEnvFromVal_eq_of_eval {Eff : Effect.{0}} {krate : Crate}
             obtain ⟨disc', hunp⟩ := ctx.adtCodec.variant_roundtrip id rs ts cs trs vid _ _ a hpack
             simp only [beq_self_eq_true, ↓reduceIte]; rw [hfields]; dsimp only; rw [hunp]; dsimp only
             simp only [beq_self_eq_true, ↓reduceIte, hListAny_eq]
-            exact ihTup vs _ _ Γ_acc (by simp +arith) htup
+            exact ihTup vs _ _ Γ_acc (by simp +arith)
+              (by rw [tebNoSliceAsArrayFn.eq_def] at hnosa; dsimp only at hnosa
+                  simp only [beq_self_eq_true, ↓reduceIte, hfields, tebNoSliceAsArrayTupleFn_eq] at hnosa; exact hnosa)
+              htup
         | _ => cases hEval
       | array elemTy es =>
         cases τ with
@@ -1573,21 +767,26 @@ theorem buildSymValEnvFromVal_eq_of_eval {Eff : Effect.{0}} {krate : Crate}
             have hcast : ∀ (heq : ctx.carrier base = ctx.carrier (.pattern base pat)) (ab : ctx.carrier base),
                 cast (ctx.carrier_pattern base pat) (cast heq ab) = ab := fun _ _ => by simp
             rw [hcast]
-            exact ihVal (fuel' + 1) (.array elemTy es) base _ Γ_acc (.right _ (.right _ (by simp +arith))) hbase
+            exact ihVal (fuel' + 1) (.array elemTy es) base _ Γ_acc (.right _ (.right _ (by simp +arith)))
+              (by rw [tebNoSliceAsArrayFn.eq_def] at hnosa; exact hnosa) hbase
         | array elemTy' len =>
           cases hEval with | array _ _ helems =>
             rw [buildSymValEnvFromVal.eq_def, ReachableTypedSym.eq_def]; dsimp only; simp only [hListAny_eq]
             have hcast : ∀ (heq : List (ctx.carrier elemTy') = ctx.carrier (elemTy'.array len))
                 (ab : List (ctx.carrier elemTy')),
                 cast (ctx.carrier_array elemTy' len) (cast heq ab) = ab := fun _ _ => by simp
-            rw [hcast]; exact ihList es elemTy' _ Γ_acc (by simp +arith) helems
+            rw [hcast]; exact ihList es elemTy' _ Γ_acc (by simp +arith)
+              (by rw [tebNoSliceAsArrayFn.eq_def] at hnosa; dsimp only at hnosa
+                  rw [tebNoSliceAsArrayListFn_eq] at hnosa; exact hnosa) helems
         | slice elemTy' =>
           cases hEval with | arrayAsSlice _ helems =>
             rw [buildSymValEnvFromVal.eq_def, ReachableTypedSym.eq_def]; dsimp only; simp only [hListAny_eq]
             have hcast : ∀ (heq : List (ctx.carrier elemTy') = ctx.carrier elemTy'.slice)
                 (ab : List (ctx.carrier elemTy')),
                 cast (ctx.carrier_slice elemTy') (cast heq ab) = ab := fun _ _ => by simp
-            rw [hcast]; exact ihList es elemTy' _ Γ_acc (by simp +arith) helems
+            rw [hcast]; exact ihList es elemTy' _ Γ_acc (by simp +arith)
+              (by rw [tebNoSliceAsArrayFn.eq_def] at hnosa; dsimp only at hnosa
+                  rw [tebNoSliceAsArrayListFn_eq] at hnosa; exact hnosa) helems
         | _ => cases hEval
       | slice elemTy es =>
         cases τ with
@@ -1597,21 +796,26 @@ theorem buildSymValEnvFromVal_eq_of_eval {Eff : Effect.{0}} {krate : Crate}
             have hcast : ∀ (heq : ctx.carrier base = ctx.carrier (.pattern base pat)) (ab : ctx.carrier base),
                 cast (ctx.carrier_pattern base pat) (cast heq ab) = ab := fun _ _ => by simp
             rw [hcast]
-            exact ihVal (fuel' + 1) (.slice elemTy es) base _ Γ_acc (.right _ (.right _ (by simp +arith))) hbase
+            exact ihVal (fuel' + 1) (.slice elemTy es) base _ Γ_acc (.right _ (.right _ (by simp +arith)))
+              (by rw [tebNoSliceAsArrayFn.eq_def] at hnosa; exact hnosa) hbase
         | slice elemTy' =>
           cases hEval with | slice _ helems =>
             rw [buildSymValEnvFromVal.eq_def, ReachableTypedSym.eq_def]; dsimp only; simp only [hListAny_eq]
             have hcast : ∀ (heq : List (ctx.carrier elemTy') = ctx.carrier elemTy'.slice)
                 (ab : List (ctx.carrier elemTy')),
                 cast (ctx.carrier_slice elemTy') (cast heq ab) = ab := fun _ _ => by simp
-            rw [hcast]; exact ihList es elemTy' _ Γ_acc (by simp +arith) helems
+            rw [hcast]; exact ihList es elemTy' _ Γ_acc (by simp +arith)
+              (by rw [tebNoSliceAsArrayFn.eq_def] at hnosa; dsimp only at hnosa
+                  rw [tebNoSliceAsArrayListFn_eq] at hnosa; exact hnosa) helems
         | array elemTy' len =>
           cases hEval with | sliceAsArray _ _ helems =>
             rw [buildSymValEnvFromVal.eq_def, ReachableTypedSym.eq_def]; dsimp only; simp only [hListAny_eq]
             have hcast : ∀ (heq : List (ctx.carrier elemTy') = ctx.carrier (elemTy'.array len))
                 (ab : List (ctx.carrier elemTy')),
                 cast (ctx.carrier_array elemTy' len) (cast heq ab) = ab := fun _ _ => by simp
-            rw [hcast]; exact ihList es elemTy' _ Γ_acc (by simp +arith) helems
+            rw [hcast]; exact ihList es elemTy' _ Γ_acc (by simp +arith)
+              (by rw [tebNoSliceAsArrayFn.eq_def] at hnosa; dsimp only at hnosa
+                  rw [tebNoSliceAsArrayListFn_eq] at hnosa; exact hnosa) helems
         | _ => cases hEval
       | bool _ | int _ _ | char _ | fnDef _ | boxDerefPtr _ _ | bot _ | loanMut _ _
       | borrowRes _ _ | borrowFake _ | ignored _ =>
@@ -2498,6 +1702,8 @@ private theorem projOutputDagBuild?_eval_reachable {Eff : Effect.{0}} {krate : C
                   cases heval with
                   | borrowShrStatic hsg hl _ _ =>
                     have hst := (hsglob _ _ hsg).1; rw [hl, hΩ_stat ρ hρ st.nextLoan (.sym st.nextSym inner) (by simp)] at hst; cases hst
+                  | borrowShrDynStatic hstat _ _ _ _ =>
+                    rw [hΩ_stat ρ hρ st.nextLoan (.sym st.nextSym inner) (by simp)] at hstat; cases hstat
                   | borrowShrLocal hf hhole hr hsnap =>
                     have hsp := hΩ_snap ρ hρ st.nextLoan (.sym st.nextSym inner) _ (by simp) _ hf hhole hr
                     subst hsp
@@ -2529,6 +1735,8 @@ private theorem projOutputDagBuild?_eval_reachable {Eff : Effect.{0}} {krate : C
               cases heval with
               | borrowShrStatic hsg hl _ _ =>
                 have hst := (hsglob _ _ hsg).1; rw [hl, hΩ_stat ρ hρ st.nextLoan vi (by simp)] at hst; cases hst
+              | borrowShrDynStatic hstat _ _ _ _ =>
+                rw [hΩ_stat ρ hρ st.nextLoan vi (by simp)] at hstat; cases hstat
               | borrowShrLocal hf hhole hr hsnap =>
                 have hsp := hΩ_snap ρ hρ st.nextLoan vi _ (by simp) _ hf hhole hr
                 subst hsp
@@ -2735,6 +1943,414 @@ private theorem unpackRightProd_length {Eff : Effect.{0}} {krate : Crate} {fd : 
   | [_], _ => rfl
   | _ :: t₂ :: ts, (_, tl) => congrArg Nat.succ (unpackRightProd_length ctx (t₂ :: ts) tl)
 
+private theorem tebNoSliceAsArrayFn_sym_of_ne {krate : Crate} {opaqueAdts : List TypeDeclId}
+    {aliasFuel : Nat} {Ω : SymState} {σ : SymId} (τ_s : SymTy) (hne : ∀ t, τ_s ≠ .slice t) :
+    ∀ (k : Nat) (τ : SymTy), tebNoSliceAsArrayFn krate opaqueAdts aliasFuel Ω k (.sym σ τ_s) τ = true
+  | 0, _ => by rw [tebNoSliceAsArrayFn.eq_def]
+  | k' + 1, τ => by
+    cases τ with
+    | pattern base _ =>
+      rw [tebNoSliceAsArrayFn.eq_def]; dsimp only
+      exact tebNoSliceAsArrayFn_sym_of_ne τ_s hne (k' + 1) base
+    | ref _ _ rk =>
+      cases τ_s with
+      | slice t => exact absurd rfl (hne t)
+      | _ => cases rk <;> rw [tebNoSliceAsArrayFn.eq_def]
+    | _ =>
+      cases τ_s with
+      | slice t => exact absurd rfl (hne t)
+      | _ => rw [tebNoSliceAsArrayFn.eq_def]
+
+private theorem tebNoSliceAsArrayFn_sym_self {krate : Crate} {opaqueAdts : List TypeDeclId}
+    {aliasFuel : Nat} {Ω : SymState} {σ : SymId} (τ : SymTy) :
+    ∀ (k : Nat), tebNoSliceAsArrayFn krate opaqueAdts aliasFuel Ω k (.sym σ τ) τ = true
+  | 0 => by rw [tebNoSliceAsArrayFn.eq_def]
+  | k' + 1 => by
+    cases τ with
+    | slice t => rw [tebNoSliceAsArrayFn.eq_def]
+    | _ => exact tebNoSliceAsArrayFn_sym_of_ne _ (fun _ hc => by cases hc) (k' + 1) _
+
+private theorem tebNoSliceAsArrayFn_symB_of_ne {krate : Crate} {opaqueAdts : List TypeDeclId}
+    {aliasFuel : Nat} {Ω : SymState} {σ : SymId} (τ_s : SymTy) (hne : ∀ t, τ_s ≠ .slice t) :
+    ∀ (k : Nat) (τ : SymTy), tebNoSliceAsArrayFn krate opaqueAdts aliasFuel Ω k (.symB σ τ_s) τ = true
+  | 0, _ => by rw [tebNoSliceAsArrayFn.eq_def]
+  | k' + 1, τ => by
+    cases τ with
+    | pattern base _ =>
+      rw [tebNoSliceAsArrayFn.eq_def]; dsimp only
+      exact tebNoSliceAsArrayFn_symB_of_ne τ_s hne (k' + 1) base
+    | ref _ _ rk =>
+      cases τ_s with
+      | slice t => exact absurd rfl (hne t)
+      | _ => cases rk <;> rw [tebNoSliceAsArrayFn.eq_def]
+    | _ =>
+      cases τ_s with
+      | slice t => exact absurd rfl (hne t)
+      | _ => rw [tebNoSliceAsArrayFn.eq_def]
+
+private theorem tebNoSliceAsArrayFn_symB_self {krate : Crate} {opaqueAdts : List TypeDeclId}
+    {aliasFuel : Nat} {Ω : SymState} {σ : SymId} (τ : SymTy) :
+    ∀ (k : Nat), tebNoSliceAsArrayFn krate opaqueAdts aliasFuel Ω k (.symB σ τ) τ = true
+  | 0 => by rw [tebNoSliceAsArrayFn.eq_def]
+  | k' + 1 => by
+    cases τ with
+    | slice t => rw [tebNoSliceAsArrayFn.eq_def]
+    | _ => exact tebNoSliceAsArrayFn_symB_of_ne _ (fun _ hc => by cases hc) (k' + 1) _
+
+private theorem projOutputDagBuild?_loanInv {krate : Crate} {opaqueAdts : List TypeDeclId}
+    {aliasFuel : Nat} :
+    ∀ (sz : Nat) (τ : SymTy) (st st' : InitGenState) (v : SymVal)
+      (A P : RegionVar → List AbsProjEntry) (S : List (LLBC.Loan × SymTy)),
+      sizeOf τ ≤ sz →
+      projOutputDagBuild? τ st = some (v, A, P, S, st') →
+      ∃ L : LLBC.Loan → Option SymTy,
+        (∀ ℓ ty, L ℓ = some ty → st.nextLoan ≤ ℓ ∧ ℓ < st'.nextLoan) ∧
+        (∀ (Ω : SymState) (fuel : Nat),
+          (∀ ℓ ty, L ℓ = some ty → ∀ t_loan snap,
+            findLoanShr? Ω ℓ = some t_loan → t_loan.isHoleTarget = true →
+            t_loan.read? Ω = some (.loanShr ℓ snap) →
+            tebNoSliceAsArrayFn krate opaqueAdts aliasFuel Ω fuel snap ty = true) →
+          tebNoSliceAsArrayFn krate opaqueAdts aliasFuel Ω (fuel + 1) v τ = true) ∧
+        (∀ ρ ℓ snap, .loanShr ℓ snap ∈ A ρ → ∃ ty, L ℓ = some ty ∧
+          ∀ (Ω : SymState) (fuel : Nat),
+            (∀ ℓ' ty', L ℓ' = some ty' → ∀ t_loan snap',
+              findLoanShr? Ω ℓ' = some t_loan → t_loan.isHoleTarget = true →
+              t_loan.read? Ω = some (.loanShr ℓ' snap') →
+              tebNoSliceAsArrayFn krate opaqueAdts aliasFuel Ω fuel snap' ty' = true) →
+            tebNoSliceAsArrayFn krate opaqueAdts aliasFuel Ω (fuel + 1) snap ty = true) := by
+  intro sz
+  induction sz using WellFounded.induction Nat.lt_wfRel.wf with
+  | h sz ih =>
+    have ihList : ∀ (τs : List SymTy) (st st' : InitGenState) (vs : List SymVal)
+        (A P : RegionVar → List AbsProjEntry) (S : List (LLBC.Loan × SymTy)),
+        (∀ t ∈ τs, sizeOf t < sz) →
+        projOutputDagListBuild? τs st = some (vs, A, P, S, st') →
+        ∃ L : LLBC.Loan → Option SymTy,
+          (∀ ℓ ty, L ℓ = some ty → st.nextLoan ≤ ℓ ∧ ℓ < st'.nextLoan) ∧
+          (∀ (Ω : SymState) (fuel : Nat),
+            (∀ ℓ ty, L ℓ = some ty → ∀ t_loan snap,
+              findLoanShr? Ω ℓ = some t_loan → t_loan.isHoleTarget = true →
+              t_loan.read? Ω = some (.loanShr ℓ snap) →
+              tebNoSliceAsArrayFn krate opaqueAdts aliasFuel Ω fuel snap ty = true) →
+            (vs.zip τs).all (fun p => tebNoSliceAsArrayFn krate opaqueAdts aliasFuel Ω (fuel + 1) p.1 p.2) = true) ∧
+          (∀ ρ ℓ snap, .loanShr ℓ snap ∈ A ρ → ∃ ty, L ℓ = some ty ∧
+            ∀ (Ω : SymState) (fuel : Nat),
+              (∀ ℓ' ty', L ℓ' = some ty' → ∀ t_loan snap',
+                findLoanShr? Ω ℓ' = some t_loan → t_loan.isHoleTarget = true →
+                t_loan.read? Ω = some (.loanShr ℓ' snap') →
+                tebNoSliceAsArrayFn krate opaqueAdts aliasFuel Ω fuel snap' ty' = true) →
+              tebNoSliceAsArrayFn krate opaqueAdts aliasFuel Ω (fuel + 1) snap ty = true) := by
+      intro τs
+      induction τs with
+      | nil =>
+        intro st st' vs A P S _ h
+        rw [projOutputDagListBuild?.eq_def] at h
+        simp only [Option.some.injEq, Prod.mk.injEq] at h; rcases h with ⟨rfl, rfl, rfl, rfl, rfl⟩
+        exact ⟨fun _ => none, fun _ _ h => (by cases h), fun _ _ _ => rfl, fun _ _ _ hm => by cases hm⟩
+      | cons t ts ihts =>
+        intro st st' vs A P S hlt h
+        rw [projOutputDagListBuild?.eq_def] at h
+        cases hb1 : projOutputDagBuild? t st with
+        | none => simp [hb1] at h
+        | some res1 =>
+          rcases res1 with ⟨vh, Ah, Ph, Sh, st₁⟩; simp only [hb1] at h
+          cases hb2 : projOutputDagListBuild? ts st₁ with
+          | none => simp [hb2] at h
+          | some res2 =>
+            rcases res2 with ⟨vt, At, Pt, St, st₂⟩
+            simp only [hb2, Option.some.injEq, Prod.mk.injEq] at h; rcases h with ⟨rfl, rfl, rfl, rfl, rfl⟩
+            have hlm1 := (projOutputDagBuild?_tebProps t st st₁ vh Ah Ph Sh hb1).1
+            have hlm2 := (projOutputDagListBuild?_tebProps ts st₁ st₂ vt At Pt St hb2).1
+            obtain ⟨Lh, hLb1, hLv1, hLA1⟩ := ih (sizeOf t) (hlt t (.head _)) t st st₁ vh Ah Ph Sh (Nat.le_refl _) hb1
+            obtain ⟨Lt, hLb2, hLv2, hLA2⟩ := ihts st₁ st₂ vt At Pt St (fun t' ht' => hlt t' (.tail _ ht')) hb2
+            let L : LLBC.Loan → Option SymTy := fun ℓ => if ℓ < st₁.nextLoan then Lh ℓ else Lt ℓ
+            have hLh : ∀ ℓ ty, Lh ℓ = some ty → L ℓ = some ty := fun ℓ ty hL => by
+              have h1 := hLb1 ℓ ty hL; simp [L, h1.2, hL]
+            have hLt : ∀ ℓ ty, Lt ℓ = some ty → L ℓ = some ty := fun ℓ ty hL => by
+              have h2 := hLb2 ℓ ty hL; have hnot : ¬ (ℓ < st₁.nextLoan) := Nat.not_lt.mpr h2.1
+              simp [L, hnot, hL]
+            refine ⟨L, ?_, ?_, ?_⟩
+            · intro ℓ ty hL; dsimp only [L] at hL; split at hL
+              · have h1 := hLb1 ℓ ty hL; exact ⟨h1.1, Nat.lt_of_lt_of_le h1.2 hlm2⟩
+              · have h2 := hLb2 ℓ ty hL; exact ⟨Nat.le_trans hlm1 h2.1, h2.2⟩
+            · intro Ω fuel hΩ
+              simp only [List.zip_cons_cons, List.all_cons, Bool.and_eq_true]
+              exact ⟨hLv1 Ω fuel (fun ℓ ty hL => hΩ ℓ ty (hLh ℓ ty hL)),
+                     hLv2 Ω fuel (fun ℓ ty hL => hΩ ℓ ty (hLt ℓ ty hL))⟩
+            · intro ρ ℓ snap hm
+              rcases List.mem_append.mp hm with hm1 | hm2
+              · obtain ⟨ty, hL1, hok⟩ := hLA1 ρ ℓ snap hm1
+                exact ⟨ty, hLh ℓ ty hL1, fun Ω fuel hΩ => hok Ω fuel (fun ℓ' ty' hL' => hΩ ℓ' ty' (hLh ℓ' ty' hL'))⟩
+              · obtain ⟨ty, hL2, hok⟩ := hLA2 ρ ℓ snap hm2
+                exact ⟨ty, hLt ℓ ty hL2, fun Ω fuel hΩ => hok Ω fuel (fun ℓ' ty' hL' => hΩ ℓ' ty' (hLt ℓ' ty' hL'))⟩
+    intro τ st st' v A P S hsz h
+    rw [projOutputDagBuild?.eq_def] at h
+    cases hnb : τ.hasBorrows
+    · simp only [hnb, Bool.not_false, ↓reduceIte, Option.some.injEq, Prod.mk.injEq] at h
+      rcases h with ⟨rfl, rfl, rfl, rfl, rfl⟩
+      exact ⟨fun _ => none, fun _ _ h => (by cases h),
+             fun Ω fuel _ => tebNoSliceAsArrayFn_sym_self τ (fuel + 1),
+             fun _ _ _ hm => by cases hm⟩
+    · simp only [hnb, Bool.not_true, Bool.false_eq_true, ↓reduceIte] at h
+      cases τ with
+      | scalar _ | rawPtr _ _ | fnDef _ _ | fnPtr _ _ | typeVar _ | never => simp [SymTy.hasBorrows] at hnb
+      | array _ _ | slice _ => simp at h
+      | tuple elems =>
+        simp only [Option.map_eq_some_iff, Prod.exists] at h
+        rcases h with ⟨vs, A', P', S', st₁, hb, rfl, rfl, rfl, rfl, rfl⟩
+        obtain ⟨L, hLb, hLv, hLA⟩ := ihList elems st st' vs A P S
+          (fun t ht => Nat.lt_of_lt_of_le (SymTy.mem_tuple_sizeOf_lt ht) hsz) hb
+        refine ⟨L, hLb, fun Ω fuel hΩ => ?_, hLA⟩
+        rw [tebNoSliceAsArrayFn.eq_def]; dsimp only
+        rw [tebNoSliceAsArrayTupleFn_eq]
+        exact hLv Ω fuel hΩ
+      | box inner =>
+        simp only [Option.map_eq_some_iff, Prod.exists] at h
+        rcases h with ⟨vi, A', P', S', st₁, hb, rfl, rfl, rfl, rfl, rfl⟩
+        have hlt_in : sizeOf inner < sz := by simp +arith at hsz; omega
+        obtain ⟨L, hLb, hLv, hLA⟩ := ih (sizeOf inner) hlt_in inner st st' vi A P S (Nat.le_refl _) hb
+        refine ⟨L, hLb, fun Ω fuel hΩ => ?_, hLA⟩
+        rw [tebNoSliceAsArrayFn.eq_def]; exact hLv Ω fuel hΩ
+      | pattern base pat =>
+        have hlt_b : sizeOf base < sz := by simp +arith at hsz; omega
+        obtain ⟨L, hLb, hLv, hLA⟩ := ih (sizeOf base) hlt_b base st st' v A P S (Nat.le_refl _) h
+        refine ⟨L, hLb, fun Ω fuel hΩ => ?_, hLA⟩
+        rw [tebNoSliceAsArrayFn.eq_def]; exact hLv Ω fuel hΩ
+      | ref ρ inner kind =>
+        cases kind with
+        | Shared =>
+          dsimp only at h
+          cases her : (ρ == .erased) <;> simp only [her, ↓reduceIte, Bool.false_eq_true] at h
+          · cases hunf : (inner.hasBorrows && inner.canUnfoldShared) <;>
+              simp only [hunf, Bool.false_eq_true, ↓reduceIte] at h
+            · cases hbi : inner.hasBorrows <;>
+                simp only [hbi, Bool.not_false, Bool.not_true, Bool.false_eq_true, ↓reduceIte] at h
+              · simp only [Option.some.injEq, Prod.mk.injEq] at h; rcases h with ⟨rfl, rfl, rfl, rfl, rfl⟩
+                refine ⟨fun ℓ' => if ℓ' == st.nextLoan then some inner else none, ?_, ?_, ?_⟩
+                · intro ℓ' ty hL; dsimp only at hL
+                  by_cases heq : ℓ' = st.nextLoan
+                  · subst heq; exact ⟨Nat.le_refl _, Nat.lt_succ_self _⟩
+                  · have hne : (ℓ' == st.nextLoan) = false := beq_false_of_ne heq
+                    simp [hne] at hL
+                · intro Ω fuel hΩ
+                  rw [tebNoSliceAsArrayFn.eq_def]; dsimp only
+                  cases hf : findLoanShr? Ω st.nextLoan with
+                  | none => rfl
+                  | some t_loan =>
+                    dsimp only
+                    cases ht : t_loan.isHoleTarget with
+                    | false => rfl
+                    | true =>
+                      cases hr : t_loan.read? Ω with
+                      | none => rfl
+                      | some vr =>
+                        cases vr with
+                        | loanShr ℓ' snap =>
+                          dsimp only
+                          by_cases heq : ℓ' = st.nextLoan
+                          · subst heq; simp only [beq_self_eq_true, ↓reduceIte]
+                            exact hΩ st.nextLoan inner (by simp) t_loan snap hf ht hr
+                          · simp [beq_false_of_ne heq]
+                        | _ => rfl
+                · intro ρ' ℓ' snap hm; obtain ⟨_, hmk⟩ := teb_mem_if_eq hm; cases hmk
+                  exact ⟨inner, by simp, fun _ fuel _ => tebNoSliceAsArrayFn_sym_self inner (fuel + 1)⟩
+              · cases h
+            · simp only [Option.map_eq_some_iff, Prod.exists] at h
+              rcases h with ⟨vi, A_in, P_in, S_in, st₂, hb, rfl, rfl, rfl, rfl, rfl⟩
+              have hlt_in : sizeOf inner < sz :=
+                Nat.lt_of_lt_of_le (by simp +arith) hsz
+              have hlm_in := (projOutputDagBuild?_tebProps inner { st with nextLoan := st.nextLoan + 1 } st' vi A_in P S hb).1
+              obtain ⟨Lin, hLbin, hLvin, hLAin⟩ := ih (sizeOf inner) hlt_in inner { st with nextLoan := st.nextLoan + 1 } st' vi A_in P S (Nat.le_refl _) hb
+              let L : LLBC.Loan → Option SymTy := fun ℓ' => if ℓ' == st.nextLoan then some inner else Lin ℓ'
+              have hLin : ∀ ℓ' ty', Lin ℓ' = some ty' → L ℓ' = some ty' := fun ℓ' ty' hL => by
+                have hb1 := hLbin ℓ' ty' hL
+                have hne : (ℓ' == st.nextLoan) = false :=
+                  beq_false_of_ne (Nat.ne_of_gt (Nat.lt_of_succ_le hb1.1))
+                dsimp only [L]; rw [hne]; exact hL
+              refine ⟨L, ?_, ?_, ?_⟩
+              · intro ℓ' ty hL; dsimp only [L] at hL
+                by_cases heq : ℓ' = st.nextLoan
+                · subst heq; exact ⟨Nat.le_refl _, Nat.lt_of_lt_of_le (Nat.lt_succ_self _) hlm_in⟩
+                · have hne : (ℓ' == st.nextLoan) = false := beq_false_of_ne heq
+                  simp only [hne, Bool.false_eq_true, ↓reduceIte] at hL
+                  have hb1 := hLbin ℓ' ty hL; exact ⟨Nat.le_trans (Nat.le_succ _) hb1.1, hb1.2⟩
+              · intro Ω fuel hΩ
+                rw [tebNoSliceAsArrayFn.eq_def]; dsimp only
+                cases hf : findLoanShr? Ω st.nextLoan with
+                | none => rfl
+                | some t_loan =>
+                  dsimp only
+                  cases ht : t_loan.isHoleTarget with
+                  | false => rfl
+                  | true =>
+                    cases hr : t_loan.read? Ω with
+                    | none => rfl
+                    | some vr =>
+                      cases vr with
+                      | loanShr ℓ' snap =>
+                        dsimp only
+                        by_cases heq : ℓ' = st.nextLoan
+                        · subst heq; simp only [beq_self_eq_true, ↓reduceIte]
+                          exact hΩ st.nextLoan inner (by simp [L]) t_loan snap hf ht hr
+                        · simp [beq_false_of_ne heq]
+                      | _ => rfl
+              · intro ρ' ℓ' snap hm
+                rcases List.mem_append.mp hm with hm1 | hm2
+                · obtain ⟨_, hmk⟩ := teb_mem_if_eq hm1; cases hmk
+                  exact ⟨inner, by simp [L], fun Ω fuel hΩ => hLvin Ω fuel (fun ℓ₀ ty₀ hL₀ => hΩ ℓ₀ ty₀ (hLin ℓ₀ ty₀ hL₀))⟩
+                · obtain ⟨ty, hL1, hok⟩ := hLAin ρ' ℓ' snap hm2
+                  exact ⟨ty, hLin ℓ' ty hL1, fun Ω fuel hΩ => hok Ω fuel (fun ℓ₀ ty₀ hL₀ => hΩ ℓ₀ ty₀ (hLin ℓ₀ ty₀ hL₀))⟩
+          · cases hnbi : inner.hasBorrows <;>
+              simp only [hnbi, Bool.not_false, Bool.not_true, Bool.false_eq_true, ↓reduceIte] at h
+            · simp only [Option.some.injEq, Prod.mk.injEq] at h; rcases h with ⟨rfl, rfl, rfl, rfl, rfl⟩
+              refine ⟨fun ℓ' => if ℓ' == st.nextLoan then some inner else none, ?_, ?_, fun _ _ _ hm => by cases hm⟩
+              · intro ℓ' ty hL; dsimp only at hL
+                by_cases heq : ℓ' = st.nextLoan
+                · subst heq; exact ⟨Nat.le_refl _, Nat.lt_succ_self _⟩
+                · have hne : (ℓ' == st.nextLoan) = false := beq_false_of_ne heq
+                  simp [hne] at hL
+              · intro Ω fuel hΩ
+                rw [tebNoSliceAsArrayFn.eq_def]; dsimp only
+                cases hf : findLoanShr? Ω st.nextLoan with
+                | none => rfl
+                | some t_loan =>
+                  dsimp only
+                  cases ht : t_loan.isHoleTarget with
+                  | false => rfl
+                  | true =>
+                    cases hr : t_loan.read? Ω with
+                    | none => rfl
+                    | some vr =>
+                      cases vr with
+                      | loanShr ℓ' snap =>
+                        dsimp only
+                        by_cases heq : ℓ' = st.nextLoan
+                        · subst heq; simp only [beq_self_eq_true, ↓reduceIte]
+                          exact hΩ st.nextLoan inner (by simp) t_loan snap hf ht hr
+                        · simp [beq_false_of_ne heq]
+                      | _ => rfl
+            · cases h
+        | Mut =>
+          dsimp only at h
+          cases hne_b : (ρ == .erased) <;> simp only [hne_b, ↓reduceIte, Bool.false_eq_true] at h
+          · cases hbi : inner.hasBorrows <;>
+              simp only [hbi, Bool.not_false, Bool.not_true, Bool.false_eq_true, ↓reduceIte] at h
+            · simp only [Option.some.injEq, Prod.mk.injEq] at h; rcases h with ⟨rfl, rfl, rfl, rfl, rfl⟩
+              refine ⟨fun _ => none, fun _ _ hL => (by cases hL), fun Ω fuel _ => ?_, ?_⟩
+              · rw [tebNoSliceAsArrayFn.eq_def]; exact tebNoSliceAsArrayFn_sym_self inner (fuel + 1)
+              · intro _ _ _ hm; obtain ⟨_, hmk⟩ := teb_mem_if_eq hm; cases hmk
+            · cases hcond : (inner.nestedMutShapeOk && !inner.containsRegion ρ && inner.dagNoSelfNestedMut && inner.noRefInRef) <;>
+                simp only [hcond, Bool.false_eq_true, ↓reduceIte] at h
+              · cases h
+              · simp only [Option.some.injEq, Prod.mk.injEq] at h; rcases h with ⟨rfl, rfl, rfl, rfl, rfl⟩
+                refine ⟨fun _ => none, fun _ _ hL => (by cases hL), fun Ω fuel _ => ?_, ?_⟩
+                · rw [tebNoSliceAsArrayFn.eq_def]; exact tebNoSliceAsArrayFn_symB_self inner (fuel + 1)
+                · intro _ _ _ hm
+                  rcases List.mem_append.mp hm with hm1 | hm2
+                  · obtain ⟨_, hmk⟩ := teb_mem_if_eq hm1; cases hmk
+                  · obtain ⟨_, hmk⟩ := teb_mem_if_cond_eq hm2; cases hmk
+          · cases h
+      | adt id rs ts cs trs | traitType id rs =>
+        dsimp only at h
+        split at h <;> try contradiction
+        simp only [Option.some.injEq, Prod.mk.injEq] at h; rcases h with ⟨rfl, rfl, rfl, rfl, rfl⟩
+        exact ⟨fun _ => none, fun _ _ hL => (by cases hL),
+               fun _ fuel _ => tebNoSliceAsArrayFn_symB_self _ (fuel + 1),
+               fun _ _ _ hm => by obtain ⟨_, hmk⟩ := teb_mem_if_cond_eq hm; cases hmk⟩
+
+private theorem projOutputDagListBuild?_tebNoSliceAsArray {krate : Crate} {opaqueAdts : List TypeDeclId}
+    {aliasFuel : Nat} (Ω : SymState) (τs : List SymTy) (st st' : InitGenState)
+    (vs : List SymVal) (A P : RegionVar → List AbsProjEntry) (S : List (LLBC.Loan × SymTy))
+    (h : projOutputDagListBuild? τs st = some (vs, A, P, S, st'))
+    (hread : ∀ t ℓ snap_r, findLoanShr? Ω ℓ = some t → t.isHoleTarget = true →
+      t.read? Ω = some (.loanShr ℓ snap_r) → ∃ ρ, .loanShr ℓ snap_r ∈ A ρ) :
+    ∀ (fuel : Nat),
+      (vs.zip τs).all (fun p => tebNoSliceAsArrayFn krate opaqueAdts aliasFuel Ω fuel p.1 p.2) = true := by
+  have hInv : ∀ (τs : List SymTy) (st st' : InitGenState) (vs : List SymVal)
+      (A P : RegionVar → List AbsProjEntry) (S : List (LLBC.Loan × SymTy)),
+      projOutputDagListBuild? τs st = some (vs, A, P, S, st') →
+      ∃ L : LLBC.Loan → Option SymTy,
+        (∀ ℓ ty, L ℓ = some ty → st.nextLoan ≤ ℓ ∧ ℓ < st'.nextLoan) ∧
+        (∀ (Ω₀ : SymState) (fuel : Nat),
+          (∀ ℓ ty, L ℓ = some ty → ∀ t_loan snap,
+            findLoanShr? Ω₀ ℓ = some t_loan → t_loan.isHoleTarget = true →
+            t_loan.read? Ω₀ = some (.loanShr ℓ snap) →
+            tebNoSliceAsArrayFn krate opaqueAdts aliasFuel Ω₀ fuel snap ty = true) →
+          (vs.zip τs).all (fun p => tebNoSliceAsArrayFn krate opaqueAdts aliasFuel Ω₀ (fuel + 1) p.1 p.2) = true) ∧
+        (∀ ρ ℓ snap, .loanShr ℓ snap ∈ A ρ → ∃ ty, L ℓ = some ty ∧
+          ∀ (Ω₀ : SymState) (fuel : Nat),
+            (∀ ℓ' ty', L ℓ' = some ty' → ∀ t_loan snap',
+              findLoanShr? Ω₀ ℓ' = some t_loan → t_loan.isHoleTarget = true →
+              t_loan.read? Ω₀ = some (.loanShr ℓ' snap') →
+              tebNoSliceAsArrayFn krate opaqueAdts aliasFuel Ω₀ fuel snap' ty' = true) →
+            tebNoSliceAsArrayFn krate opaqueAdts aliasFuel Ω₀ (fuel + 1) snap ty = true) := by
+    intro τs'
+    induction τs' with
+    | nil =>
+      intro st₀ st₁ vs₀ A₀ P₀ S₀ h₀
+      rw [projOutputDagListBuild?.eq_def] at h₀
+      simp only [Option.some.injEq, Prod.mk.injEq] at h₀; rcases h₀ with ⟨rfl, rfl, rfl, rfl, rfl⟩
+      exact ⟨fun _ => none, fun _ _ hL => (by cases hL), fun _ _ _ => rfl, fun _ _ _ hm => by cases hm⟩
+    | cons t ts ih =>
+      intro st₀ st₁ vs₀ A₀ P₀ S₀ h₀
+      rw [projOutputDagListBuild?.eq_def] at h₀
+      cases hb1 : projOutputDagBuild? t st₀ with
+      | none => simp [hb1] at h₀
+      | some res1 =>
+        rcases res1 with ⟨vh, Ah, Ph, Sh, st_m⟩; simp only [hb1] at h₀
+        cases hb2 : projOutputDagListBuild? ts st_m with
+        | none => simp [hb2] at h₀
+        | some res2 =>
+          rcases res2 with ⟨vt, At, Pt, St, st₂⟩
+          simp only [hb2, Option.some.injEq, Prod.mk.injEq] at h₀; rcases h₀ with ⟨rfl, rfl, rfl, rfl, rfl⟩
+          have hlm1 := (projOutputDagBuild?_tebProps t st₀ st_m vh Ah Ph Sh hb1).1
+          have hlm2 := (projOutputDagListBuild?_tebProps ts st_m st₂ vt At Pt St hb2).1
+          obtain ⟨Lh, hLb1, hLv1, hLA1⟩ := projOutputDagBuild?_loanInv (krate := krate) (opaqueAdts := opaqueAdts)
+            (aliasFuel := aliasFuel) (sizeOf t) t st₀ st_m vh Ah Ph Sh (Nat.le_refl _) hb1
+          obtain ⟨Lt, hLb2, hLv2, hLA2⟩ := ih st_m st₂ vt At Pt St hb2
+          let L : LLBC.Loan → Option SymTy := fun ℓ => if ℓ < st_m.nextLoan then Lh ℓ else Lt ℓ
+          have hLh : ∀ ℓ ty, Lh ℓ = some ty → L ℓ = some ty := fun ℓ ty hL => by
+            have h1 := hLb1 ℓ ty hL; simp [L, h1.2, hL]
+          have hLt : ∀ ℓ ty, Lt ℓ = some ty → L ℓ = some ty := fun ℓ ty hL => by
+            have h2 := hLb2 ℓ ty hL; have hnot : ¬ (ℓ < st_m.nextLoan) := Nat.not_lt.mpr h2.1
+            simp [L, hnot, hL]
+          refine ⟨L, ?_, ?_, ?_⟩
+          · intro ℓ ty hL; dsimp only [L] at hL; split at hL
+            · have h1 := hLb1 ℓ ty hL; exact ⟨h1.1, Nat.lt_of_lt_of_le h1.2 hlm2⟩
+            · have h2 := hLb2 ℓ ty hL; exact ⟨Nat.le_trans hlm1 h2.1, h2.2⟩
+          · intro Ω₀ fuel hΩ
+            simp only [List.zip_cons_cons, List.all_cons, Bool.and_eq_true]
+            exact ⟨hLv1 Ω₀ fuel (fun ℓ ty hL => hΩ ℓ ty (hLh ℓ ty hL)),
+                   hLv2 Ω₀ fuel (fun ℓ ty hL => hΩ ℓ ty (hLt ℓ ty hL))⟩
+          · intro ρ ℓ snap hm
+            rcases List.mem_append.mp hm with hm1 | hm2
+            · obtain ⟨ty, hL1, hok⟩ := hLA1 ρ ℓ snap hm1
+              exact ⟨ty, hLh ℓ ty hL1, fun Ω₀ fuel hΩ => hok Ω₀ fuel (fun ℓ' ty' hL' => hΩ ℓ' ty' (hLh ℓ' ty' hL'))⟩
+            · obtain ⟨ty, hL2, hok⟩ := hLA2 ρ ℓ snap hm2
+              exact ⟨ty, hLt ℓ ty hL2, fun Ω₀ fuel hΩ => hok Ω₀ fuel (fun ℓ' ty' hL' => hΩ ℓ' ty' (hLt ℓ' ty' hL'))⟩
+  obtain ⟨L, _, hLv, hLA⟩ := hInv τs st st' vs A P S h
+  have hL_ok : ∀ (fuel : Nat) (ℓ : LLBC.Loan) (ty : SymTy),
+      L ℓ = some ty → ∀ t_loan snap,
+        findLoanShr? Ω ℓ = some t_loan → t_loan.isHoleTarget = true →
+        t_loan.read? Ω = some (.loanShr ℓ snap) →
+        tebNoSliceAsArrayFn krate opaqueAdts aliasFuel Ω fuel snap ty = true := by
+    intro fuel
+    induction fuel with
+    | zero => intro _ _ _ _ _ _ _ _; rw [tebNoSliceAsArrayFn.eq_def]
+    | succ f' ihf =>
+      intro ℓ ty hL t_loan snap hf ht hr
+      obtain ⟨ρ, hm⟩ := hread t_loan ℓ snap hf ht hr
+      obtain ⟨ty', hL', hok⟩ := hLA ρ ℓ snap hm
+      rw [hL, Option.some.injEq] at hL'; subst hL'
+      exact hok Ω f' ihf
+  intro fuel
+  cases fuel with
+  | zero =>
+    rw [List.all_eq_true]; intro p _
+    rw [tebNoSliceAsArrayFn.eq_def]
+  | succ f' =>
+    exact hLv Ω f' (hL_ok f')
+
 private theorem buildSymValEnvTuple_agrees {Eff : Effect.{0}} {krate : Crate}
     {opaqueAdts : List TypeDeclId} {fd : FunDecl} (ctx : PolyTyCtx Eff krate fd)
     {sglob : StaticGlobalSig Eff krate fd ctx} {Ω : SymState}
@@ -2744,6 +2360,7 @@ private theorem buildSymValEnvTuple_agrees {Eff : Effect.{0}} {krate : Crate}
     ∀ (vs : List SymVal) (τs : List SymTy) (as' : List (Σ τ : SymTy, ctx.carrier τ))
       (Γ_acc : SymValEnv ctx),
       vs.length = τs.length → τs.length = as'.length →
+      (vs.zip τs).all (fun p => tebNoSliceAsArrayFn krate opaqueAdts ctx.aliasFuel Ω fuel p.1 p.2) = true →
       (∀ (i : Nat) (v : SymVal) (τ : SymTy) (p : Σ τ' : SymTy, ctx.carrier τ'),
         vs[i]? = some v → τs[i]? = some τ → as'[i]? = some p →
         ∃ hτ : p.1 = τ, EvalSymVal krate opaqueAdts ctx sglob Ω Γ₀ v τ (cast (congrArg ctx.carrier hτ) p.2)) →
@@ -2755,11 +2372,11 @@ private theorem buildSymValEnvTuple_agrees {Eff : Effect.{0}} {krate : Crate}
   intro vs
   induction vs with
   | nil =>
-    intro τs as' Γ_acc hlen1 hlen2 _ σ τ'
+    intro τs as' Γ_acc hlen1 hlen2 _ _ σ τ'
     cases τs <;> cases as' <;> simp at hlen1 hlen2
     exact ⟨fun h => by simp at h, fun _ => by rw [buildSymValEnvTuple.eq_def]⟩
   | cons v vs' ih =>
-    intro τs as' Γ_acc hlen1 hlen2 hmatch σ τ'
+    intro τs as' Γ_acc hlen1 hlen2 hnosa hmatch σ τ'
     cases τs with
     | nil => simp at hlen1
     | cons τ τs' =>
@@ -2767,6 +2384,7 @@ private theorem buildSymValEnvTuple_agrees {Eff : Effect.{0}} {krate : Crate}
       | nil => simp at hlen2
       | cons p as'' =>
         rcases p with ⟨τp, ap⟩
+        simp only [List.zip_cons_cons, List.all_cons, Bool.and_eq_true] at hnosa
         obtain ⟨hτ, heval⟩ := hmatch 0 v τ ⟨τp, ap⟩ rfl rfl rfl
         have hlen1' : vs'.length = τs'.length := by simp at hlen1; exact hlen1
         have hlen2' : τs'.length = as''.length := by simp at hlen2; exact hlen2
@@ -2778,10 +2396,10 @@ private theorem buildSymValEnvTuple_agrees {Eff : Effect.{0}} {krate : Crate}
         subst hτ
         simp only [cast_eq] at heval
         have h1 := buildSymValEnvFromVal_eq_of_eval ctx hsglob hdisj (fuel, sizeOf v, sizeOf τp) fuel v τp
-          ap Γ_acc rfl heval σ τ'
+          ap Γ_acc rfl hnosa.1 heval σ τ'
         have h2 := ih τs' as'' (if h : τp = τp then
             buildSymValEnvFromVal krate opaqueAdts ctx Ω fuel v τp ap Γ_acc else Γ_acc)
-          hlen1' hlen2' hm' σ τ'
+          hlen1' hlen2' hnosa.2 hm' σ τ'
         rw [buildSymValEnvTuple.eq_def]; simp only [↓reduceDIte, cast_eq] at h2 ⊢
         constructor
         · intro hm
@@ -2822,15 +2440,18 @@ theorem initParamEnv_agrees {Eff : Effect.{0}} {krate : Crate} {opaqueAdts : Lis
     {initRes : InitSymResult} (hinit : mkInitSymResult? krate fd ctx.aliasFuel = some initRes)
     (hsglob : StaticGlobalSigValid initRes.state sglob)
     {args : rightProdType (initRes.info.sig.inputs.map ctx.carrier)}
-    {env₀ : SymExecEnv ctx} (hslots : env₀.slots = SlotValMap.empty ctx)
+    {env₀ : SymExecEnv ctx}
     (hbacks : env₀.backs = initParamBacks ctx initRes)
+    (hinner : env₀.innerOrigin = id)
+    (hused : env₀.usedOrigins = initRes.state.allLoans)
     (hparam : InitParamEnv krate opaqueAdts ctx sglob initRes.state initRes.info initRes.paramVals args env₀.vals) :
     EnvStateAgree initRes.state env₀
       { vals := buildInitParamValEnv krate opaqueAdts ctx initRes args,
-        slots := SlotValMap.empty ctx,
-        backs := initParamBacks ctx initRes } := by
+        backs := initParamBacks ctx initRes,
+        innerOrigin := id,
+        usedOrigins := initRes.state.allLoans } := by
   rcases hparam with ⟨hmatch⟩
-  refine ⟨hslots, hbacks, fun σ τ₀ hst => ?_⟩
+  refine ⟨hbacks, hinner, hused, fun σ τ₀ hst => ?_⟩
   have hraw := hinit
   dsimp only [mkInitSymResult?] at hraw
   cases hinf : inferSigSlots? krate ctx.aliasFuel fd <;> rw [hinf] at hraw <;> try contradiction
@@ -3048,9 +2669,13 @@ theorem initParamEnv_agrees {Eff : Effect.{0}} {krate : Crate} {opaqueAdts : Lis
   obtain ⟨i, v, hvi, hreach⟩ := projOutputDagListBuild?_eval_reachable
     Ω₀ hsglob info.outlivesDagOrder hnd σ τ₀ info.sig.inputs st₁ st₂ paramVals A_out P_out staticLoans
     hparB hcov hΩ_snap hΩ_stat_A htupEval hfuel ht_in
+  have hnosa : (paramVals.zip info.sig.inputs).all
+      (fun p => tebNoSliceAsArrayFn krate opaqueAdts ctx.aliasFuel Ω₀ (initParamEnvFuel res0) p.1 p.2) = true :=
+    projOutputDagListBuild?_tebNoSliceAsArray Ω₀ info.sig.inputs st₁ st₂ paramVals A_out P_out staticLoans hparB
+      hread_in_A_out (initParamEnvFuel res0)
   have hagree := buildSymValEnvTuple_agrees ctx hsglob hdisj (initParamEnvFuel res0)
     paramVals info.sig.inputs (unpackRightProd ctx info.sig.inputs args) (SymValEnv.empty ctx)
-    hlen1 hlen2 hmatch σ τ₀
+    hlen1 hlen2 hnosa hmatch σ τ₀
   have hany : paramVals.any (ReachableTypedSym Ω₀ σ τ₀ _) = true :=
     List.any_eq_true.mpr ⟨v, List.mem_of_getElem? hvi, hreach⟩
   exact (hagree.1 hany).symm

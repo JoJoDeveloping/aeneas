@@ -674,7 +674,7 @@ private def pickEndSharedLoanDropStep? (Ω Ω_dst : SymState) : Option StateRelS
         | .loanShr ℓ snap =>
           let wantLoanShr := Ω_dst.abs.any (fun Ad => countLoanShrInEntries ℓ Ad.entries > 0)
           let Ω' := Ω.updateAbsEntries A.id (pre ++ suf)
-          if !wantLoanShr && !Ω.hasBorrowShrRes ℓ && snap.isShrDropVal && !Ω'.hasLoan ℓ &&
+          if !wantLoanShr && !Ω.hasSymBOrProjBorrows && !Ω.hasBorrowShrRes ℓ && snap.isShrDropVal && !Ω'.hasLoan ℓ &&
              (shrBorrowsInVal snap).all (Ω'.hasLoanShr ·) then
             some (.absEndSharedLoanDrop A.id pre.length)
           else none

@@ -41,9 +41,11 @@ private theorem placeInboundsFor_vecHiTyRelWithSem_wp
     (hZst : elemSz.bytesNat = 0 → VecZstShareSpec H_T) (vecAl : Align)
     (hlay_vec : vecSem.resolvedTy.ty.layout? T = some (_root_.MiniRust.LayoutStrategy.Sized ((Target.ptrSize T).mulNat 3) vecAl))
     (p_v : MrPlace) :
-    PlaceInboundsFor (vecHiTyRelWithSem H_T elemSz elemAl vecSem br hZst) p_v =
-      live_place_inbounds T p_v ((Target.ptrSize T).mulNat 3) :=
-  PlaceInboundsFor_sized hlay_vec
+    PlaceInboundsFor (vecHiTyRelWithSem H_T elemSz elemAl vecSem br hZst) p_v ⊢@{IProp GF}
+      live_place_inbounds T p_v ((Target.ptrSize T).mulNat 3) := by
+  have hlay : (vecHiTyRelWithSem H_T elemSz elemAl vecSem br hZst).semInterp.resolvedTy.ty.layout? T =
+      some (_root_.MiniRust.LayoutStrategy.Sized ((Target.ptrSize T).mulNat 3) vecAl) := hlay_vec
+  exact PlaceInboundsFor_sized_live hlay
 
 omit [OutputGS GF] [ThreadStatusGS GF] [ParLockGS GF] [LLBCBaseGS GF] in
 private theorem live_frame_args_pts_congr {env : GlobalEnv (BasicMem T)} {fr : StackFrame (BasicMem T)}
@@ -78,8 +80,8 @@ theorem dropGlueFnSpec_lfn_wp_of_vecDropGlueSpec
   have hmeta' : p_v.ptr.metadata = none := (placeMetaOkFor_none_iff p_v).mp hmeta
   have h_inb_ent :
       PlaceInboundsFor (vecHiTyRelWithSem H_T elemSz elemAl vecSem br hZst) p_v ⊢@{IProp GF}
-        live_place_inbounds T p_v ((Target.ptrSize T).mulNat 3) := by
-    rw [placeInboundsFor_vecHiTyRelWithSem_wp H_T elemSz elemAl vecSem br hZst vecAl hlay_vec]
+        live_place_inbounds T p_v ((Target.ptrSize T).mulNat 3) :=
+    placeInboundsFor_vecHiTyRelWithSem_wp H_T elemSz elemAl vecSem br hZst vecAl hlay_vec p_v
   icases h_inb_ent $$ Hinb with #Hinb'
   have h_drop_ent :
       ITREE_WP[MSpecs γt; TermPost] ((vecHiTyRelWithSem H_T elemSz elemAl vecSem br hZst).dropItree xs) {{ Ψ }} ⊢@{IProp GF}
@@ -279,13 +281,20 @@ theorem dropGlueFnSpec_of_vecDropGlueHiRelSpec
     hZst (Target.ptrAlign X86_64) hlay MSpecs TermPost func p_v xs Ψ
 
 omit [OutputGS GF] [ThreadStatusGS GF] [ParLockGS GF] in
-/-- Extract `PlaceInboundsFor (nodeRecHiTyRel (GF := GF) Eff pc) p_node = live_place_inbounds X86_64 p_node ⟨32⟩`. -/
+/-- Extract `PlaceInboundsFor (nodeRecHiTyRel (GF := GF) Eff pc) p_node`. -/
 theorem placeInboundsFor_nodeRecHiTyRel {pc : ProgCtx X86_64} (p_node : MrPlace) :
     PlaceInboundsFor (nodeRecHiTyRel (GF := GF) Eff pc) p_node =
-      live_place_inbounds X86_64 p_node (Size.fromBytesConst 32) := by
+      iprop(⌜SizedPlaceAddrBounds X86_64 p_node (Size.fromBytesConst 32) ⟨3⟩⌝ ∗
+        live_place_inbounds X86_64 p_node (Size.fromBytesConst 32)) := by
   have hlay : (nodeRecHiTyRel (GF := GF) Eff pc).semInterp.resolvedTy.ty.layout? X86_64 =
       some (_root_.MiniRust.LayoutStrategy.Sized (Size.fromBytesConst 32) ⟨3⟩) := rfl
   exact PlaceInboundsFor_sized hlay
+
+omit [OutputGS GF] [ThreadStatusGS GF] [ParLockGS GF] in
+theorem placeInboundsFor_nodeRecHiTyRel_live {pc : ProgCtx X86_64} (p_node : MrPlace) :
+    PlaceInboundsFor (nodeRecHiTyRel (GF := GF) Eff pc) p_node ⊢@{IProp GF}
+      live_place_inbounds X86_64 p_node (Size.fromBytesConst 32) := by
+  rw [placeInboundsFor_nodeRecHiTyRel]; iintro ⟨_, #H⟩; iexact H
 
 /-- Lift `nodeDropGlueSpec` (`VecHiRel.Node`) into `OwnStateSpecs.dropGlueFnSpec`, given the
     8-byte field-1 `SpecInt.inBounds` witness for `Node.children` and 1-arg `mfn.args`. -/
@@ -305,8 +314,8 @@ theorem dropGlueFnSpec_lfn_wp_of_nodeDropGlueSpec {pc : ProgCtx X86_64}
   have hmeta' : p_node.ptr.metadata = none := (placeMetaOkFor_none_iff p_node).mp hmeta
   have h_inb_ent :
       PlaceInboundsFor (nodeRecHiTyRel (GF := GF) Eff pc) p_node ⊢@{IProp GF}
-        live_place_inbounds X86_64 p_node (Size.fromBytesConst 32) := by
-    rw [placeInboundsFor_nodeRecHiTyRel]
+        live_place_inbounds X86_64 p_node (Size.fromBytesConst 32) :=
+    placeInboundsFor_nodeRecHiTyRel_live p_node
   icases h_inb_ent $$ Hinb with #Hinb'
   have hlen_ap := hp.2.2.2.2.2.2.2.2.2.1
   rw [ha] at hlen_ap
@@ -469,8 +478,8 @@ theorem nodeDropGlue_crate_lfn_wp {pc : ProgCtx X86_64}
   icases Hdg with ⟨%v_node, %⟨ha, hmeta, hal, hnz⟩, Hown, #Hinb, Hpool_u, Hwp_it⟩
   have h_inb_ent :
       PlaceInboundsFor (nodeRecHiTyRel (GF := GF) Eff pc) p_node ⊢@{IProp GF}
-        live_place_inbounds X86_64 p_node (Size.fromBytesConst 32) := by
-    rw [placeInboundsFor_nodeRecHiTyRel]
+        live_place_inbounds X86_64 p_node (Size.fromBytesConst 32) :=
+    placeInboundsFor_nodeRecHiTyRel_live p_node
   icases h_inb_ent $$ Hinb with #Hinb'
   have hinb_ent2 :
       live_place_inbounds (GF := GF) X86_64 p_node (Size.fromBytesConst 32) ⊢@{IProp GF}

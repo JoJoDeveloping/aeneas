@@ -109,7 +109,7 @@ mutual
       | _ => iprop(emp)
     | .slice _ es =>
       match ovsStripPatterns τ with
-      | .slice elemTy' =>
+      | .slice elemTy' | .array elemTy' _ =>
         typedValShrTokBagList krate L S γt R F 0 es (List.replicate es.length elemTy')
       | _ => iprop(emp)
     | _ => iprop(emp)
@@ -203,7 +203,7 @@ mutual
       conv => rhs; rw [typedValShrTokBag.eq_def]
       dsimp only
       cases ovsStripPatterns τ with
-      | slice elemTy' => exact typedValShrTokBagList_congr krate γt R F 0 es _ hm
+      | slice elemTy' | array elemTy' _ => exact typedValShrTokBagList_congr krate γt R F 0 es _ hm
       | _ => rfl
     | .bool _, _, _ | .int _ _, _, _ | .char _, _, _ | .fnDef _, _, _ | .boxDerefPtr _ _, _, _
     | .bot _, _, _ | .loanMut _ _, _, _ | .borrowMut _ _, _, _ | .loanShr _ _, _, _
@@ -294,7 +294,7 @@ mutual
       conv => rhs; rw [typedValShrTokBag.eq_def]
       dsimp only
       cases ovsStripPatterns τ with
-      | slice elemTy' => exact typedValShrTokBagList_eq_of_set_eq krate L S γt heq F 0 es _
+      | slice elemTy' | array elemTy' _ => exact typedValShrTokBagList_eq_of_set_eq krate L S γt heq F 0 es _
       | _ => rfl
     | .bool _, _ | .int _ _, _ | .char _, _ | .fnDef _, _ | .boxDerefPtr _ _, _
     | .bot _, _ | .loanMut _ _, _ | .borrowMut _ _, _ | .loanShr _ _, _
@@ -407,7 +407,7 @@ mutual
         typedValShrTokBag.eq_def (R := R₂)]
       dsimp only
       cases ovsStripPatterns τ with
-      | slice elemTy' => exact typedValShrTokBagList_split_append krate L S γt hdisj F 0 es _
+      | slice elemTy' | array elemTy' _ => exact typedValShrTokBagList_split_append krate L S γt hdisj F 0 es _
       | _ => exact ovs_emp_sep_emp_iff
     | .bool _, _ | .int _ _, _ | .char _, _ | .fnDef _, _ | .boxDerefPtr _ _, _
     | .bot _, _ | .loanMut _ _, _ | .borrowMut _ _, _ | .loanShr _ _, _
@@ -494,7 +494,7 @@ mutual
     | .slice _ es, τ => by
       rw [typedValShrTokBag.eq_def]; dsimp only
       cases ovsStripPatterns τ with
-      | slice elemTy' => exact typedValShrTokBagList_empty krate L S γt F 0 es _
+      | slice elemTy' | array elemTy' _ => exact typedValShrTokBagList_empty krate L S γt F 0 es _
       | _ => exact .rfl
     | .bool _, _ | .int _ _, _ | .char _, _ | .fnDef _, _ | .boxDerefPtr _ _, _
     | .bot _, _ | .loanMut _ _, _ | .borrowMut _ _, _ | .loanShr _ _, _
@@ -715,6 +715,12 @@ mutual
           refine (OwnValLoanFrac_slice_iff env L Γ Γ_symB S γt F elemTy elemTy' es vs).1.trans ?_
           iintro ⟨_, Hlist⟩; iapply OwnValLoanFracList_to_typedValShrTokBagList; iexact Hlist
         | _ => unfold OwnValLoanFrac; rw [ownValLoanFracCore.eq_def]; iintro %hf; cases hf
+      | array elemTy' len =>
+        cases v_llbc with
+        | array vs =>
+          refine (OwnValLoanFrac_slice_at_array_iff env L Γ Γ_symB S γt F elemTy elemTy' es len vs).1.trans ?_
+          iintro ⟨_, Hlist⟩; iapply OwnValLoanFracList_to_typedValShrTokBagList; iexact Hlist
+        | _ => unfold OwnValLoanFrac; rw [ownValLoanFracCore.eq_def]; iintro %hf; cases hf
       | _ => unfold OwnValLoanFrac; rw [ownValLoanFracCore.eq_def]; iintro %hf; cases hf
     | .bool _, _, _ | .int _ _, _, _ | .char _, _, _ | .fnDef _, _, _ | .boxDerefPtr _ _, _, _
     | .bot _, _, _ | .loanMut _ _, _, _ | .borrowMut _ _, _, _ | .loanShr _ _, _, _
@@ -796,7 +802,7 @@ mutual
       | _ => True
     | .slice _ es =>
       match ovsStripPatterns τ with
-      | .slice elemTy' => SymBOrigTyOkList krate Γ_symB es (List.replicate es.length elemTy')
+      | .slice elemTy' | .array elemTy' _ => SymBOrigTyOkList krate Γ_symB es (List.replicate es.length elemTy')
       | _ => True
     | _ => True
   termination_by (sizeOf v, 0)
@@ -844,7 +850,7 @@ mutual
     | .slice elemTy es, τ, h => by
       have hm := ovs_hasNoSymB_list_mem (by simpa [SymVal.hasNoSymB] using h)
       rw [SymBOrigTyOk]; cases ovsStripPatterns τ <;> try trivial
-      exact symBOrigTyOkList_of_hasNoSymB krate Γ_symB es _ hm
+      all_goals exact symBOrigTyOkList_of_hasNoSymB krate Γ_symB es _ hm
     | .bool _, _, _ | .int _ _, _, _ | .char _, _, _ | .fnDef _, _, _ | .boxDerefPtr _ _, _, _
     | .bot _, _, _ | .loanMut _ _, _, _ | .borrowShr _ _, _, _ | .borrowRes _ _, _, _
     | .borrowFake _, _, _ | .sym _ _, _, _ | .ignored _, _, _ => by rw [SymBOrigTyOk.eq_def]; trivial
@@ -1663,6 +1669,17 @@ mutual
             fs (List.replicate fs.length elemTy') vs es hOrig' hnoIn' hve)
           iexact Hlist
         | _ => unfold OwnValLoanFrac; rw [ownValLoanFracCore.eq_def]; iintro %hf; cases hf
+      | array elemTy' len =>
+        have hOrig' : SymBOrigTyOkList env.krate Γ_symB fs (List.replicate fs.length elemTy') := by
+          simpa [SymBOrigTyOk, hs] using hOrig
+        cases v_llbc with
+        | array vs =>
+          refine (OwnValLoanFrac_slice_at_array_iff env L Γ Γ_symB S γt F elemTy elemTy' fs len vs).1.trans ?_
+          iintro ⟨_, Hlist⟩
+          iapply (ovs_OwnValLoanFracList_valToAbsEntries env L Γ Γ_symB S γt F 0
+            fs (List.replicate fs.length elemTy') vs es hOrig' hnoIn' hve)
+          iexact Hlist
+        | _ => unfold OwnValLoanFrac; rw [ownValLoanFracCore.eq_def]; iintro %hf; cases hf
       | _ => unfold OwnValLoanFrac; rw [ownValLoanFracCore.eq_def]; iintro %hf; cases hf
   termination_by v _ _ _ => sizeOf v
   decreasing_by
@@ -1874,6 +1891,15 @@ private theorem ovs_toAbs_slice_aux (env : HiTypeEnv T GF Eff pc) (L : LLBC.Loan
     cases v_llbc with
     | slice vs =>
       refine (OwnValLoanFrac_slice_iff env L Γ Γ_symB S γt F elemTy elemTy' fs vs).1.trans ?_
+      iintro ⟨_, Hlist⟩
+      iapply (hlist (List.replicate fs.length elemTy') vs hOrig'); iexact Hlist
+    | _ => unfold OwnValLoanFrac; rw [ownValLoanFracCore.eq_def]; iintro %hf; cases hf
+  | array elemTy' len =>
+    have hOrig' : SymBOrigTyOkList env.krate Γ_symB fs (List.replicate fs.length elemTy') := by
+      simpa [SymBOrigTyOk, hs] using hOrig
+    cases v_llbc with
+    | array vs =>
+      refine (OwnValLoanFrac_slice_at_array_iff env L Γ Γ_symB S γt F elemTy elemTy' fs len vs).1.trans ?_
       iintro ⟨_, Hlist⟩
       iapply (hlist (List.replicate fs.length elemTy') vs hOrig'); iexact Hlist
     | _ => unfold OwnValLoanFrac; rw [ownValLoanFracCore.eq_def]; iintro %hf; cases hf
@@ -2137,6 +2163,13 @@ mutual
       | slice elemTy' =>
         cases v_llbc with
         | slice vs =>
+          dsimp only; split
+          · exact ovs_ownValLoanFracListCore_frac_irrel_of_noLB env L Γ Γ_symB S γt allowSymB F₁ F₂ 0 es _ vs hm
+          · rfl
+        | _ => rfl
+      | array elemTy' len =>
+        cases v_llbc with
+        | array vs =>
           dsimp only; split
           · exact ovs_ownValLoanFracListCore_frac_irrel_of_noLB env L Γ Γ_symB S γt allowSymB F₁ F₂ 0 es _ vs hm
           · rfl
@@ -2481,6 +2514,17 @@ mutual
             icases (ovs_splitList_valToSymB_toAbs env L Γ Γ_symB S γt F 0 hinner (List.replicate fs.length elemTy') vs hm_nsb hm_nl hm_mp) $$ Hlist with ⟨Hlist', Habs⟩
             isplitl [Hlist']
             · iapply (OwnValLoanFrac_slice_iff env L Γ Γ_symB S γt F.half elemTy elemTy' fs vs).2
+              isplitr; · { ipureintro; exact hl }; iexact Hlist'
+            · iexact Habs
+          | _ => unfold OwnValLoanFrac; rw [ownValLoanFracCore.eq_def]; iintro %hf; cases hf
+        | array elemTy' len =>
+          cases v_llbc with
+          | array vs =>
+            refine (OwnValLoanFrac_slice_at_array_iff env L Γ Γ_symB S γt F elemTy elemTy' fs len vs).1.trans ?_
+            iintro ⟨%hl, Hlist⟩
+            icases (ovs_splitList_valToSymB_toAbs env L Γ Γ_symB S γt F 0 hinner (List.replicate fs.length elemTy') vs hm_nsb hm_nl hm_mp) $$ Hlist with ⟨Hlist', Habs⟩
+            isplitl [Hlist']
+            · iapply (OwnValLoanFrac_slice_at_array_iff env L Γ Γ_symB S γt F.half elemTy elemTy' fs len vs).2
               isplitr; · { ipureintro; exact hl }; iexact Hlist'
             · iexact Habs
           | _ => unfold OwnValLoanFrac; rw [ownValLoanFracCore.eq_def]; iintro %hf; cases hf

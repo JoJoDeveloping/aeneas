@@ -43,17 +43,24 @@ variable {T : Type} [Target T] {GF : BundledGFunctors} {hlc : HasLC}
   [InvGS_gen hlc GF] [BasicMemGS T GF] [LLBCBaseGS GF] [ArcLibGS GF]
   {Eff : _root_.ITree.Effect.{0}} {pc : ProgCtx T}
 
-omit [LLBCBaseGS GF] in
-theorem placeInboundsFor_arcHiTyRelWithSem {H_T : HiTyRel T GF Eff pc} [ArcLibGS GF]
+theorem placeInboundsFor_arcHiTyRelWithSem {H_T : HiTyRel T GF Eff pc}
     (L : ArcInnerLayout T) (arcSem : SemTyInterp T GF pc) (br : ArcPtrBridge pc arcSem)
     (harc_lay : arcSem.resolvedTy.ty.layout? T = some (.Sized (Target.ptrSize T) (Target.ptrAlign T)))
     (p : MrPlace) :
     PlaceInboundsFor (arcHiTyRelWithSem H_T L arcSem br) p =
-      live_place_inbounds T p (Target.ptrSize T) := by
-  dsimp only [arcHiTyRelWithSem, mkNoSafePtrHiTyRel]
-  exact PlaceInboundsFor_sized harc_lay
+      iprop(⌜SizedPlaceAddrBounds T p (Target.ptrSize T) (Target.ptrAlign T)⌝ ∗
+        live_place_inbounds T p (Target.ptrSize T)) :=
+  PlaceInboundsFor_sized (H := arcHiTyRelWithSem H_T L arcSem br) harc_lay
 
-omit [LLBCBaseGS GF] in
+theorem placeInboundsFor_arcHiTyRelWithSem_live {H_T : HiTyRel T GF Eff pc}
+    (L : ArcInnerLayout T) (arcSem : SemTyInterp T GF pc) (br : ArcPtrBridge pc arcSem)
+    (harc_lay : arcSem.resolvedTy.ty.layout? T = some (.Sized (Target.ptrSize T) (Target.ptrAlign T)))
+    (p : MrPlace) :
+    PlaceInboundsFor (arcHiTyRelWithSem H_T L arcSem br) p ⊢@{IProp GF}
+      live_place_inbounds T p (Target.ptrSize T) :=
+  PlaceInboundsFor_sized_live (H := arcHiTyRelWithSem H_T L arcSem br) harc_lay
+
+omit [ArcLibGS GF] in
 theorem arcSem_metaKind_none (arcSem : SemTyInterp T GF pc)
     (harc_lay : arcSem.resolvedTy.ty.layout? T = some (.Sized (Target.ptrSize T) (Target.ptrAlign T))) :
     arcSem.resolvedTy.pointee.layout.metaKind = .None := by
@@ -72,10 +79,11 @@ private theorem arc_evalHiCarrier_ref_adt {krate : Crate} {fd : FunDecl}
   simp only [evalHiCarrier]; conv => lhs; rw [evalHiCarrierCore.eq_def]
 
 omit [InvGS_gen hlc GF] [BasicMemGS T GF] [LLBCBaseGS GF] [ArcLibGS GF] in
-private theorem arc_cast_itree_eq_pure {α β : Type} (a : α) (h : α = β) :
-    cast (congrArg (_root_.ITree.ITree (termE ⊕ₑ Eff)) h) (pure a : _root_.ITree.ITree (termE ⊕ₑ Eff) α) =
-      pure (cast h a) := by
-  subst h; rfl
+private theorem arc_cast_itree_eq_pure {α β : Type} (a : α)
+    (h : _root_.ITree.ITree (termE ⊕ₑ Eff) α = _root_.ITree.ITree (termE ⊕ₑ Eff) β) (h' : α = β) :
+    cast h (pure a : _root_.ITree.ITree (termE ⊕ₑ Eff) α) =
+      pure (cast h' a) := by
+  subst h'; rfl
 
 omit [ArcLibGS GF] in
 private theorem arc_ownCallRetAndBacks_false {krate : Crate} {fd : FunDecl}
@@ -93,11 +101,12 @@ private theorem arc_ownCallRetAndBacks_false {krate : Crate} {fd : FunDecl}
     (rv : MrValue) :
     OwnCallRetAndBacks env ctx bridge opaqueSpec MSpecs TermPost binds retCur wirePreds γt res rv =
       iprop(OwnCallRet env ctx bridge opaqueSpec retCur γt (cast (by rw [hnoMut]; rfl) res : ctx.carrier info.sig.output) rv ∗
-        ShrReturnWands binds retCur γt) := by
+        ShrReturnWands opaqueSpec binds retCur γt) := by
   unfold OwnCallRetAndBacks; split
   · rename_i ht; rw [hnoMut] at ht; contradiction
   · rfl
 
+omit [ArcLibGS GF] in
 theorem arc_ownCallRet_ref_shr_intro {krate : Crate} {fd : FunDecl}
     (env : HiTypeEnv T GF Eff pc) (ctx : PolyTyCtx Eff krate fd) (bridge : HiCarrierBridge env ctx)
     (opaqueSpec : OpaqueBorrowAdtSpec T GF Eff pc)
@@ -117,21 +126,30 @@ theorem arc_ownCallRet_ref_shr_intro {krate : Crate} {fd : FunDecl}
   have hpop_ret : popCallShrBind retCur ρ = (some b_ret, { shrBinds := fun _ => [] }) := by
     unfold popCallShrBind retCur; simp only [beq_self_eq_true, ↓reduceIte]
     congr 2; funext r; split <;> simp_all
-  have h_pop_eq : popCallValBinds false info.sig.output retCur = (true, ({ shrBinds := fun _ => [] } : CallBindCursor T GF Eff pc)) := by
-    rw [h_out, cell_popCallValBinds_ref_shr_borrowFree _ helem_nb, hpop_ret]; rfl
+  have hpop_eq :
+      ∀ (τ₁ τ₂ : SymTy) (hτ : τ₁ = τ₂) (a₁ : ctx.carrier τ₁) (a₂ : ctx.carrier τ₂), HEq a₁ a₂ →
+        popCallValBindsVal ctx opaqueSpec γt false τ₁ a₁ retCur =
+          popCallValBindsVal ctx opaqueSpec γt false τ₂ a₂ retCur := by
+    intro τ₁ τ₂ hτ a₁ a₂ he; subst hτ; cases he; rfl
+  have h_pop_eq : popCallValBindsVal ctx opaqueSpec γt false info.sig.output a_ret retCur =
+      (true, ({ shrBinds := fun _ => [] } : CallBindCursor T GF Eff pc)) := by
+    rw [hpop_eq _ _ h_out a_ret (cast (by rw [h_out]) a_ret) (cast_heq _ _).symm,
+        popCallValBindsVal_ref_shr_borrowFree ctx opaqueSpec γt false ρ elemTy _ retCur helem_nb, hpop_ret]
+    rfl
   have h_core_eq :
       ∀ (τ₁ τ₂ : SymTy) (hτ : τ₁ = τ₂) (a₁ : ctx.carrier τ₁) (a₂ : ctx.carrier τ₂), HEq a₁ a₂ →
         ownCallValCore env ctx bridge opaqueSpec γt 32 false false τ₁ a₁ rv (.Ptr (.Ref .Immutable H_T.semInterp.resolvedTy.pointee)) retCur =
           ownCallValCore env ctx bridge opaqueSpec γt 32 false false τ₂ a₂ rv (.Ptr (.Ref .Immutable H_T.semInterp.resolvedTy.pointee)) retCur := by
     intro τ₁ τ₂ hτ a₁ a₂ he; subst hτ; cases he; rfl
+  have hb_nb : b_ret.innerTy.hasBorrows = false := by rw [h_b_in]; exact helem_nb
   rw [h_pop_eq, h_core_eq _ _ h_out a_ret (cast (by rw [h_out]) a_ret) (cast_heq _ _).symm,
       cell_ownCallValCore_ref_shr_borrowFree env ctx bridge opaqueSpec γt false ρ elemTy _ rv _ retCur helem_nb, hpop_ret]
   dsimp only; split
   · rename_i hnone; rw [hres_T] at hnone; cases hnone
   · rename_i H' h'; rw [hres_T] at h'; cases h'
-    isplitr; · ipureintro; exact ⟨rfl, fun _ => ⟨rfl, rfl, rfl⟩⟩
+    isplitr; · ipureintro; exact ⟨rfl, fun _ => ⟨rfl, rfl, rfl, rfl, rfl, rfl⟩⟩
     iexists h_b_H
-    isplitr; · ipureintro; refine ⟨hp.1, rfl, hp.2.1, by rw [h_b_in], by simpa using hp.2.2⟩
+    isplitr; · ipureintro; refine ⟨hp.1, rfl, hp.2.1, by rw [h_b_in], hb_nb, by simpa using hp.2.2⟩
     isplitr; · iexact Haddr
     isplitl [Hshr]; · iexact Hshr
     iexact Hinb
@@ -156,6 +174,7 @@ structure ArcInstResolved
   hres_T   : hvalid.env.resolve? elemTy = some H_T
   hres_arc : hvalid.env.resolve? arcTy = some H_arc
   hH_arc   : H_arc = arcHiTyRelWithSem H_T L arcSem br
+  hdata_eq : L.dataTy = H_T.semInterp.resolvedTy.ty
   harc_lay : arcSem.resolvedTy.ty.layout? T = some (.Sized (Target.ptrSize T) (Target.ptrAlign T))
   hbr_arc  : ∀ (a_l1 : hvalid.ctx.carrier arcTy) (a_hi : H_arc.HiTy),
     hvalid.bridge.rel arcTy H_arc hres_arc a_l1 a_hi ↔
@@ -271,8 +290,11 @@ theorem arcNew_aeneasPolyFnSpec_of_core
             hvalid.ctx.tyCarriers hvalid.ctx.constVals hvalid.ctx.layouts hvalid.ctx.dicts
             (cast (cell_paramTuple_eq_of_hinf hvalid hinf hadt).symm binds.a_args)) =
           pure res_val := by
-      unfold arcNewPolyITreeModel; dsimp only; rw [hv_lay, ite_eq_left rfl]
-      rw [arc_cast_itree_eq_pure _ (cell_itree_returnAndBack_eq_of_hinf hvalid hinf hadt)]
+      unfold arcNewPolyITreeModel; dsimp only; rw [hv_lay]; simp only [↓reduceIte]
+      rw [arc_cast_itree_eq_pure _ (cell_itree_returnAndBack_eq_of_hinf hvalid hinf hadt)
+        (by
+          simp only [ReturnAndBackTuple, hinf, hnoMut, hsigOut, Bool.false_eq_true, ↓reduceIte]
+          unfold PolyTyCtx.carrier; rw [hadt])]
       refine congrArg _root_.Pure.pure ?_
       apply eq_of_heq; dsimp only [res_val]
       exact (cast_heq _ _).trans ((cast_heq _ _).trans ((cast_heq _ _).trans ((cast_heq _ _).trans (cast_heq _ _).symm)))
@@ -306,9 +328,11 @@ theorem arcNew_aeneasPolyFnSpec_of_core
           have hrel_a : hvalid.bridge.rel arcTy (arcHiTyRelWithSem H_T L arcSem br) hres_arc
               (cast (by rw [hsigOut]) (cast (by rw [hnoMut]; rfl) res_val : hvalid.ctx.carrier info.sig.output)) a_hi := by
             apply (hbr_arc _ a_hi).mpr
-            have ha_eq : cast (by unfold PolyTyCtx.carrier; rw [hadt]; exact harc_elem_car _ _ _ _)
+            have ha_eq :
+                cast (show hvalid.ctx.carrier arcTy = hvalid.ctx.carrier elemTy from by
+                  unfold PolyTyCtx.carrier; rw [hadt]; exact harc_elem_car _ _ _ _)
                 (cast (by rw [hsigOut]) (cast (by rw [hnoMut]; rfl) res_val : hvalid.ctx.carrier info.sig.output)) =
-                cast (by rw [hsigIn]) binds.a_args := by
+                cast (by rw [hsigIn]; rfl) binds.a_args := by
               apply eq_of_heq; dsimp only [res_val]
               exact (cast_heq _ _).trans ((cast_heq _ _).trans ((cast_heq _ _).trans ((cast_heq _ _).trans (cast_heq _ _).symm)))
             rw [ha_eq]; exact hrel_x
@@ -409,7 +433,7 @@ noncomputable def arcClonePolyITreeModel
   fun tyCarriers constVals layouts dicts param =>
     let x : evalHiCarrier krate fd tyCarriers constVals dicts arcTy adtMap 64 :=
       cast (by
-        simp only [ParamTuple, hinf, hsigIn]
+        simp only [ParamTuple, hinf, hsigIn, List.map, rightProdType]
         rw [arc_evalHiCarrier_ref_adt]) param
     cast (by simp [ReturnAndBackTuple, hinf, hnoMut, hsigOut]) (arc_clone_itree (Eff := Eff) x)
 
@@ -464,17 +488,26 @@ theorem arcClone_aeneasPolyFnSpec_of_core
     | some b =>
       icases (cell_ownCallValCore_ref_shr_elim hvalid.env hvalid.ctx hvalid.bridge opaqueSpec γt ρ arcTy _ mv_arg ty_arg
           binds.toCursor cur₁ b harc_nb hpop hres_arc) $$ Harg_hd with
-        ⟨%hH, %⟨hmv, hty_mr, hal_b, _her_b, hrel_b⟩, #Haddr_b, Hshr_b, #Hinb_b⟩
+        ⟨%hH, %⟨hmv, hty_mr, hal_b, _her_b, _hb_nb, hrel_b⟩, #Haddr_b, Hshr_b, #Hinb_b⟩
       subst hmv; subst hty_mr
-      have hrem : ∀ r, cur₁.mutBinds r = [] ∧ cur₁.nestedMutBinds r = [] ∧ cur₁.shrBinds r = [] := by
-        rw [cell_popCallValBinds_ref_shr_borrowFree _ harc_nb, hpop] at hrem_pop; exact hrem_pop.2
+      have hrem : ∀ r, cur₁.mutBinds r = [] ∧ cur₁.nestedMutBinds r = [] ∧
+          cur₁.shrBinds r = [] ∧ cur₁.compoundShrBinds r = [] ∧
+          cur₁.projMutBinds r = [] ∧ cur₁.nestedProjMutBinds r = [] := by
+        rw [popCallValBindsVal_ref_shr_borrowFree hvalid.ctx opaqueSpec γt false ρ arcTy _ binds.toCursor harc_nb, hpop] at hrem_pop
+        exact hrem_pop.2
+      have hcomp_nil : binds.compoundShrBinds ρ = [] := by
+        have := (hrem ρ).2.2.2.1
+        have hcb : cur₁.compoundShrBinds ρ = binds.compoundShrBinds ρ := by
+          unfold popCallShrBind AeneasCallBinds.toCursor at hpop; dsimp only at hpop
+          cases hlist : binds.shrBinds ρ <;> rw [hlist] at hpop <;> cases hpop; rfl
+        rw [← hcb]; exact this
       have hshr_eq : binds.shrBinds ρ = [b] := by
         unfold popCallShrBind AeneasCallBinds.toCursor at hpop; dsimp only at hpop
         cases hlist : binds.shrBinds ρ with
         | nil => rw [hlist] at hpop; cases hpop
         | cons b' tl =>
           rw [hlist] at hpop; dsimp only at hpop; injection hpop with hb' hcur₁
-          have := (hrem ρ).2.2; rw [← hcur₁] at this; have htl_nil : tl = [] := by simpa using this
+          have := (hrem ρ).2.2.1; rw [← hcur₁] at this; have htl_nil : tl = [] := by simpa using this
           cases hb'; subst htl_nil; rfl
       have hlen_ap := hp.2.2.2.2.2.2.2.2.2.1
       have hmk_arc : H_arc.semInterp.resolvedTy.pointee.layout.metaKind = .None := by
@@ -502,7 +535,7 @@ theorem arcClone_aeneasPolyFnSpec_of_core
             H_arc.shrHiPlace γt b.q b.place (hH ▸ b.a_hi) (hH ▸ b.w) b.u := by subst hH; rfl
         rw [heq1]; subst hH_arc; exact .rfl
       have hinb_conv : PlaceInboundsFor b.H_in b.place ⊢@{IProp GF} live_place_inbounds T b.place (Target.ptrSize T) := by
-        rw [hH, hH_arc, placeInboundsFor_arcHiTyRelWithSem L arcSem br harc_lay]
+        rw [hH, hH_arc]; exact placeInboundsFor_arcHiTyRelWithSem_live L arcSem br harc_lay b.place
       icases hshr_conv $$ Hshr_b with Hshr_b'
       icases hinb_conv $$ Hinb_b with #Hinb_b'
       let res_val :
@@ -511,7 +544,7 @@ theorem arcClone_aeneasPolyFnSpec_of_core
             BackClosureTuple Eff krate fd hvalid.ctx.tyCarriers hvalid.ctx.constVals hvalid.ctx.dicts info hvalid.ctx.adtMap
           else hvalid.ctx.carrier info.sig.output) :=
         cast (by
-          simp only [hnoMut, hsigIn, hsigOut, Bool.false_eq_true, ↓reduceIte]
+          simp only [hnoMut, hsigIn, hsigOut, List.map, rightProdType, Bool.false_eq_true, ↓reduceIte]
           exact hvalid.ctx.carrier_ref ρ arcTy .Shared) binds.a_args
       have hwp_eq :
           wpWith (MSpecs γt) ⊤ TermPost
@@ -528,8 +561,10 @@ theorem arcClone_aeneasPolyFnSpec_of_core
                 (cast (cell_paramTuple_eq_of_hinf hvalid hinf hadt).symm binds.a_args)) =
               pure res_val := by
           unfold arcClonePolyITreeModel arc_clone_itree; dsimp only
-          rw [arc_cast_itree_eq_pure _ (by simp [ReturnAndBackTuple, hinf, hnoMut, hsigOut]),
-              arc_cast_itree_eq_pure _ (cell_itree_returnAndBack_eq_of_hinf hvalid hinf hadt)]
+          rw [arc_cast_itree_eq_pure _ (by simp [ReturnAndBackTuple, hinf, hnoMut, hsigOut])
+                (by simp [ReturnAndBackTuple, hinf, hnoMut, hsigOut]),
+              arc_cast_itree_eq_pure _ (cell_itree_returnAndBack_eq_of_hinf hvalid hinf hadt)
+                (by simp only [ReturnAndBackTuple, hinf, hnoMut, hsigOut, Bool.false_eq_true, ↓reduceIte]; unfold PolyTyCtx.carrier; rw [hadt])]
           refine congrArg _root_.Pure.pure ?_
           apply eq_of_heq; dsimp only [res_val]
           exact (cast_heq _ _).trans ((cast_heq _ _).trans ((cast_heq _ _).trans ((cast_heq _ _).trans (cast_heq _ _).symm)))
@@ -568,18 +603,22 @@ theorem arcClone_aeneasPolyFnSpec_of_core
             rw [arc_ownCallRetAndBacks_false _ _ _ _ _ _ _ _ _ _ hnoMut]
             isplitl [Hhi_arc]
             · subst hH_arc
+              have h_x_eq : x_c = ((hH ▸ b.a_hi) : (arcHiTyRelWithSem H_T L arcSem br).HiTy) := by
+                apply eq_of_heq; dsimp only [x_c]; exact cast_heq _ _
               have hrel_out : hvalid.bridge.rel arcTy (arcHiTyRelWithSem H_T L arcSem br) hres_arc
                   (cast (by rw [hsigOut]) (cast (by rw [hnoMut]; rfl) res_val : hvalid.ctx.carrier info.sig.output)) x_c := by
                 have h_a_eq : cast (by rw [hsigOut]) (cast (by rw [hnoMut]; rfl) res_val : hvalid.ctx.carrier info.sig.output) =
-                    cast (hvalid.ctx.carrier_ref ρ arcTy .Shared) (cast (by rw [hsigIn]) binds.a_args) := by
+                    cast (hvalid.ctx.carrier_ref ρ arcTy .Shared) (cast (by rw [hsigIn]; rfl) binds.a_args) := by
                   apply eq_of_heq; dsimp only [res_val]
-                  exact (cast_heq _ _).trans ((cast_heq _ _).trans ((cast_heq _ _).trans ((cast_heq _ _).trans (cast_heq _ _).symm)))
-                have h_x_eq : x_c = hH ▸ b.a_hi := by
-                  apply eq_of_heq; dsimp only [x_c]; exact cast_heq _ _
-                rw [h_a_eq, h_x_eq]; exact hrel_b
+                  exact ((cast_heq _ _).trans ((cast_heq _ _).trans (cast_heq _ _))).trans
+                    ((cast_heq _ _).symm.trans (cast_heq _ _).symm)
+                rw [h_a_eq, h_x_eq]
+                exact hrel_b
               iapply (cell_ownCallRet_borrowFree hvalid.env hvalid.ctx hvalid.bridge opaqueSpec γt info _ rv arcTy hsigOut harc_nb hres_arc x_c hrel_out)
               iexact Hhi_arc
-            · unfold ShrReturnWands; rw [hact]
+            · iapply (ShrReturnWands_of_noCompound binds _ γt (by
+                intro r hr; simp only [hact, List.mem_singleton] at hr; subst hr; exact hcomp_nil))
+              rw [hact]
               iapply (BigSepL.bigSepL_singleton (PROP := IProp GF)).mpr
               iintro _; rw [hshr_eq]
               iapply (BigSepL.bigSepL_singleton (PROP := IProp GF)).mpr
@@ -663,12 +702,12 @@ noncomputable def arcDerefPolyITreeModel
   fun tyCarriers constVals layouts dicts param =>
     let x : evalHiCarrier krate fd tyCarriers constVals dicts arcTy adtMap 64 :=
       cast (by
-        simp only [ParamTuple, hinf, hsigIn]
+        simp only [ParamTuple, hinf, hsigIn, List.map, rightProdType]
         rw [arc_evalHiCarrier_ref_adt]) param
     cast (by
       simp only [ReturnAndBackTuple, hinf, hnoMut, hsigOut, Bool.false_eq_true, ↓reduceIte]
       rw [arc_evalHiCarrier_ref_adt]
-      exact (harc_elem_car tyCarriers constVals layouts dicts).symm)
+      exact congrArg (_root_.ITree.ITree (termE ⊕ₑ Eff)) (harc_elem_car tyCarriers constVals layouts dicts))
       (arc_deref_itree (Eff := Eff) x)
 
 /-- Lift `arcDerefWpSpec` (lock-free, no `[HiSend]` / `[HiSync]` needed on `H_T`)
@@ -693,6 +732,7 @@ theorem arcDeref_aeneasPolyFnSpec_of_core
     (hres_arc : hvalid.env.resolve? arcTy = some H_arc)
     (arcSem : SemTyInterp T GF pc) (br : ArcPtrBridge pc arcSem)
     (hH_arc : H_arc = arcHiTyRelWithSem H_T L arcSem br)
+    (hdata_eq : L.dataTy = H_T.semInterp.resolvedTy.ty)
     (harc_lay : arcSem.resolvedTy.ty.layout? T = some (.Sized (Target.ptrSize T) (Target.ptrAlign T)))
     (dSz : Size) (dAl : Align) (hlay_d : H_T.semInterp.resolvedTy.ty.layout? T = some (.Sized dSz dAl))
     (hbr_arc : ∀ (a_l1 : hvalid.ctx.carrier arcTy) (a_hi : H_arc.HiTy),
@@ -727,17 +767,26 @@ theorem arcDeref_aeneasPolyFnSpec_of_core
     | some b =>
       icases (cell_ownCallValCore_ref_shr_elim hvalid.env hvalid.ctx hvalid.bridge opaqueSpec γt ρ arcTy _ mv_arg ty_arg
           binds.toCursor cur₁ b harc_nb hpop hres_arc) $$ Harg_hd with
-        ⟨%hH, %⟨hmv, hty_mr, hal_b, _her_b, hrel_b⟩, #Haddr_b, Hshr_b, #Hinb_b⟩
+        ⟨%hH, %⟨hmv, hty_mr, hal_b, _her_b, _hb_nb, hrel_b⟩, #Haddr_b, Hshr_b, #Hinb_b⟩
       subst hmv; subst hty_mr
-      have hrem : ∀ r, cur₁.mutBinds r = [] ∧ cur₁.nestedMutBinds r = [] ∧ cur₁.shrBinds r = [] := by
-        rw [cell_popCallValBinds_ref_shr_borrowFree _ harc_nb, hpop] at hrem_pop; exact hrem_pop.2
+      have hrem : ∀ r, cur₁.mutBinds r = [] ∧ cur₁.nestedMutBinds r = [] ∧
+          cur₁.shrBinds r = [] ∧ cur₁.compoundShrBinds r = [] ∧
+          cur₁.projMutBinds r = [] ∧ cur₁.nestedProjMutBinds r = [] := by
+        rw [popCallValBindsVal_ref_shr_borrowFree hvalid.ctx opaqueSpec γt false ρ arcTy _ binds.toCursor harc_nb, hpop] at hrem_pop
+        exact hrem_pop.2
+      have hcomp_nil : binds.compoundShrBinds ρ = [] := by
+        have := (hrem ρ).2.2.2.1
+        have hcb : cur₁.compoundShrBinds ρ = binds.compoundShrBinds ρ := by
+          unfold popCallShrBind AeneasCallBinds.toCursor at hpop; dsimp only at hpop
+          cases hlist : binds.shrBinds ρ <;> rw [hlist] at hpop <;> cases hpop; rfl
+        rw [← hcb]; exact this
       have hshr_eq : binds.shrBinds ρ = [b] := by
         unfold popCallShrBind AeneasCallBinds.toCursor at hpop; dsimp only at hpop
         cases hlist : binds.shrBinds ρ with
         | nil => rw [hlist] at hpop; cases hpop
         | cons b' tl =>
           rw [hlist] at hpop; dsimp only at hpop; injection hpop with hb' hcur₁
-          have := (hrem ρ).2.2; rw [← hcur₁] at this; have htl_nil : tl = [] := by simpa using this
+          have := (hrem ρ).2.2.1; rw [← hcur₁] at this; have htl_nil : tl = [] := by simpa using this
           cases hb'; subst htl_nil; rfl
       have hlen_ap := hp.2.2.2.2.2.2.2.2.2.1
       have hmk_arc : H_arc.semInterp.resolvedTy.pointee.layout.metaKind = .None := by
@@ -765,8 +814,27 @@ theorem arcDeref_aeneasPolyFnSpec_of_core
             H_arc.shrHiPlace γt b.q b.place (hH ▸ b.a_hi) (hH ▸ b.w) b.u := by subst hH; rfl
         rw [heq1]; subst hH_arc; exact .rfl
       have hinb_conv : PlaceInboundsFor b.H_in b.place ⊢@{IProp GF} live_place_inbounds T b.place (Target.ptrSize T) := by
-        rw [hH, hH_arc, placeInboundsFor_arcHiTyRelWithSem L arcSem br harc_lay]
+        rw [hH, hH_arc]; exact placeInboundsFor_arcHiTyRelWithSem_live L arcSem br harc_lay b.place
       icases hshr_conv $$ Hshr_b with Hshr_b'
+      have h_shr_meta :
+          (arcHiTyRelWithSem H_T L arcSem br).shrHiPlace γt b.q b.place x_c w_c b.u ⊢@{IProp GF}
+            ⌜dAl.isAligned (L.dataPlace w_c.ptr).ptr.thin_pointer.addr = true⌝ ∗
+            (arcHiTyRelWithSem H_T L arcSem br).shrHiPlace γt b.q b.place x_c w_c b.u := by
+        have hshr_unfold :
+            (arcHiTyRelWithSem H_T L arcSem br).shrHiPlace γt b.q b.place x_c w_c b.u =
+              iprop(arcShrRel H_T L arcSem br γt b.q x_c w_c b.u ∗ arcSem.shrPlace γt b.q b.place b.u) := rfl
+        rw [hshr_unfold]
+        iintro ⟨Hsr, Hsp⟩
+        icases arc_shrRel_extract_meta H_T L arcSem br γt b.q x_c w_c b.u $$ Hsr with
+          ⟨%⟨_, _, _, _, _, _, _, hfs_al⟩, Hsr'⟩
+        have hd_mem : (L.dataOff, L.dataTy) ∈ L.sizedFields := by
+          rcases L.fields_cases with ⟨_, _, hsf⟩ | ⟨_, _, hsf⟩ <;> simp [hsf]
+        have hd_al : dAl.isAligned (L.dataPlace w_c.ptr).ptr.thin_pointer.addr = true :=
+          hfs_al (L.dataOff, L.dataTy) hd_mem dSz dAl (hdata_eq ▸ hlay_d)
+        isplitr; · ipureintro; exact hd_al
+        isplitl [Hsr']; · iexact Hsr'
+        iexact Hsp
+      icases h_shr_meta $$ Hshr_b' with ⟨%hd_al_d, Hshr_b'⟩
       icases hinb_conv $$ Hinb_b with #Hinb_b'
       let res_val :
           (if info.sig.hasNonStaticMutSignature then
@@ -778,7 +846,7 @@ theorem arcDeref_aeneasPolyFnSpec_of_core
               evalHiCarrier krate fd hvalid.ctx.tyCarriers hvalid.ctx.constVals hvalid.ctx.dicts elemTy adtMap 64 :=
             harc_elem_car _ _ _ _
           simp only [hnoMut, hsigIn, hsigOut, List.map, rightProdType, Bool.false_eq_true, ↓reduceIte]
-          rw [hvalid.ctx.carrier_ref, hvalid.ctx.carrier_ref]; unfold PolyTyCtx.carrier; rw [hadt]; exact hc.symm) binds.a_args
+          rw [hvalid.ctx.carrier_ref, hvalid.ctx.carrier_ref]; unfold PolyTyCtx.carrier; rw [hadt]; exact hc) binds.a_args
       have hwp_eq :
           wpWith (MSpecs γt) ⊤ TermPost
             (cast (cell_itree_returnAndBack_eq_of_hinf hvalid hinf hadt)
@@ -799,8 +867,17 @@ theorem arcDeref_aeneasPolyFnSpec_of_core
                 ReturnAndBackTuple Eff krate fd hvalid.ctx.tyCarriers hvalid.ctx.constVals hvalid.ctx.dicts adtMap aliasFuel := by
             simp only [ReturnAndBackTuple, hinf, hnoMut, hsigOut, Bool.false_eq_true, ↓reduceIte]
             rw [arc_evalHiCarrier_ref_adt]
-          rw [arc_cast_itree_eq_pure _ (by rw [← hT0]; exact (harc_elem_car _ _ _ _).symm),
-              arc_cast_itree_eq_pure _ (cell_itree_returnAndBack_eq_of_hinf hvalid hinf hadt)]
+          rw [arc_cast_itree_eq_pure _
+                (by
+                  simp only [ReturnAndBackTuple, hinf, hnoMut, hsigOut, Bool.false_eq_true, ↓reduceIte]
+                  rw [arc_evalHiCarrier_ref_adt]
+                  exact congrArg (_root_.ITree.ITree (termE ⊕ₑ Eff)) (harc_elem_car _ _ _ _))
+                (by rw [← hT0]; exact harc_elem_car _ _ _ _),
+              arc_cast_itree_eq_pure _ (cell_itree_returnAndBack_eq_of_hinf hvalid hinf hadt)
+                (by
+                  rw [← hT0]; simp only [hnoMut, hsigOut, Bool.false_eq_true, ↓reduceIte]
+                  exact (congrFun (cell_carrier_adtMap_eq hvalid hadt) elemTy).trans
+                    (hvalid.ctx.carrier_ref ρ elemTy .Shared).symm)]
           refine congrArg _root_.Pure.pure ?_
           apply eq_of_heq; dsimp only [res_val]
           exact (cast_heq _ _).trans ((cast_heq _ _).trans ((cast_heq _ _).trans ((cast_heq _ _).trans (cast_heq _ _).symm)))
@@ -825,7 +902,7 @@ theorem arcDeref_aeneasPolyFnSpec_of_core
         · iexact Hpool
       · iintro %rv %cth %hjmp ⟨Hpost, Hpool'⟩ Hpts
         iunfold arcDerefWpSpec at Hpost; iunfold arcUnsyncLFnSpec at Hpost
-        icases Hpost with ⟨⟨%hrv, Hshr_in, #Hinb_d, Hspl, _, Hwand, HΦ⟩, Hpool_u'⟩
+        icases Hpost with ⟨⟨%⟨hrv, hd_pos, hd_end_inb⟩, Hshr_in, #Hinb_d, Hspl, _, Hwand, HΦ⟩, Hpool_u'⟩
         iapply threadWP_fupd
         imod (loanAddrTok_alloc (L.dataPlace w_c.ptr)) with ⟨%ℓ_ret, #Haddr_ret⟩
         imodintro
@@ -851,11 +928,12 @@ theorem arcDeref_aeneasPolyFnSpec_of_core
                 have h_a_eq :
                     cast (by rw [hsigOut]; exact hvalid.ctx.carrier_ref ρ elemTy .Shared)
                       (cast (by rw [hnoMut]; rfl) res_val : hvalid.ctx.carrier info.sig.output) =
-                    cast (by unfold PolyTyCtx.carrier; rw [hadt]; exact harc_elem_car _ _ _ _)
+                    cast (show hvalid.ctx.carrier arcTy = hvalid.ctx.carrier elemTy from by
+                      unfold PolyTyCtx.carrier; rw [hadt]; exact harc_elem_car _ _ _ _)
                       (cast (hvalid.ctx.carrier_ref ρ arcTy .Shared) (cast (by rw [hsigIn]; rfl) binds.a_args)) := by
                   apply eq_of_heq; dsimp only [res_val]
-                  exact (cast_heq _ _).trans ((cast_heq _ _).trans ((cast_heq _ _).trans
-                    ((cast_heq _ _).trans ((cast_heq _ _).symm.trans (cast_heq _ _).symm).symm)))
+                  exact ((cast_heq _ _).trans ((cast_heq _ _).trans (cast_heq _ _))).trans
+                    ((cast_heq _ _).symm.trans ((cast_heq _ _).symm.trans (cast_heq _ _).symm))
                 rw [h_a_eq, h_x_eq]
                 exact (hbr_arc _ (hH ▸ b.a_hi)).mp hrel_b
               have hd_al : (L.dataPlace w_c.ptr).aligned = true := rfl
@@ -863,8 +941,12 @@ theorem arcDeref_aeneasPolyFnSpec_of_core
                 _ rv b_ret elemTy helem_nb H_T hres_T ρ hsigOut rfl rfl ⟨hrv, hd_al, hrel_out⟩)
               isplitr; · iexact Haddr_ret
               isplitl [Hshr_in]; · iexact Hshr_in
-              rw [PlaceInboundsFor_sized hlay_d]; iexact Hinb_d
-            · unfold ShrReturnWands; rw [hact]
+              rw [PlaceInboundsFor_sized hlay_d]
+              isplitr; · ipureintro; exact ⟨hd_pos, hd_al_d, hd_end_inb⟩
+              iexact Hinb_d
+            · iapply (ShrReturnWands_of_noCompound binds retCur γt (by
+                intro r hr; simp only [hact, List.mem_singleton] at hr; subst hr; exact hcomp_nil))
+              rw [hact]
               iapply (BigSepL.bigSepL_singleton (PROP := IProp GF)).mpr
               iintro Hlist
               have hlist_ret : retCur.shrBinds ρ = [b_ret] := by simp [retCur]
@@ -924,7 +1006,7 @@ noncomputable def mkArcDerefExternFunCharon
     obtain ⟨rw, dSz, dAl, ⟨hlay_d⟩, ⟨argLoc, hargs_fn⟩⟩ := hResolved hvalid hadt fnName mfn hkey hfn
     iapply (arcDeref_aeneasPolyFnSpec_of_core MSpecs TermPost hvalid info hinf ρ
       elemTy arcTy hsigIn hsigOut hnoMut hact helem_nb harc_nb hadt harc_elem_car
-      rw.L rw.hres_T rw.hres_arc rw.arcSem rw.br rw.hH_arc rw.harc_lay dSz dAl hlay_d
+      rw.L rw.hres_T rw.hres_arc rw.arcSem rw.br rw.hH_arc rw.hdata_eq rw.harc_lay dSz dAl hlay_d
       rw.hbr_arc binds mfn ⟨argLoc, hargs_fn⟩ fnEnv.opaqueSpec)
     iapply hCore $$ [Hsglob Hspecs] %hvalid %hadt %fnName %mfn %rw %dSz %dAl []
     · isplitr; · iexact Hsglob
@@ -958,12 +1040,12 @@ theorem arcDropGlue_dropGlueFnSpec_of_core
   iintro Hcore %γt %F %tid %callers %caller_fr %nb %ub %caller_ret_ptr %st %up
     %callee_fr %ret_ptr %arg_ptrs %args %callee_ret_ty %hp ⟨Hpre, Hpool⟩ Hret Hargs Hdst Hcont
   iunfold dropGlueFnSpec at Hpre
-  icases Hpre with ⟨%v, %⟨ha, hmeta, hal, _hnz⟩, Hown, #Hinb, Hpool_u, Hwp_it⟩
+  icases Hpre with ⟨%v, %⟨ha, hmeta, hal, hnz⟩, Hown, #Hinb, Hpool_u, Hwp_it⟩
   have hmeta' : p.ptr.metadata = none := (placeMetaOkFor_none_iff p).mp hmeta
   have hinb_conv :
       PlaceInboundsFor (arcHiTyRelWithSem H_T L arcSem br) p ⊢@{IProp GF}
-        live_place_inbounds T p (Target.ptrSize T) := by
-    rw [placeInboundsFor_arcHiTyRelWithSem L arcSem br harc_lay]
+        live_place_inbounds T p (Target.ptrSize T) :=
+    placeInboundsFor_arcHiTyRelWithSem_live L arcSem br harc_lay p
   icases hinb_conv $$ Hinb with #Hinb'
   ihave Hcore' := Hcore $$ %γt
   iapply Hcore' $$ %γt %F %tid %callers %caller_fr %nb %ub %caller_ret_ptr %st %up
@@ -973,7 +1055,7 @@ theorem arcDropGlue_dropGlueFnSpec_of_core
     · unfold arcDropGlueWpSpec arcUnsyncLFnSpec
       isplitr [Hpool_u]
       · iexists v
-        isplitr; · ipureintro; exact ⟨ha, hmeta', hal⟩
+        isplitr; · ipureintro; exact ⟨ha, hmeta', hal, hnz⟩
         iframe Hown Hinb' Hwp_it
       · iexact Hpool_u
     · iexact Hpool
@@ -1064,6 +1146,35 @@ private noncomputable def arcDerefCharonSanity {T : Type} [Target T] {GF : Bundl
     ExternFunCharon T GF Eff pc sglob tbl TermPost MSpecs krate fnEnv :=
   mkArcDerefExternFunCharon sglob tbl TermPost MSpecs krate fnEnv funId fd hfind (fun _ _ _ => none) 64 {}
     info hinf ρ elemTy arcTy hsigIn hsigOut hnoMut hact helem_nb harc_nb harc_elem_car hCore hResolved
+
+private example {Eff : _root_.ITree.Effect.{0}}
+    (krate : Crate) (fd : FunDecl) (arcId : TypeDeclId) (td : TypeDecl)
+    (hnt : 0 < fd.generics.numTypes)
+    (htd : (krate.typeDecls[arcId]?).join = some td)
+    (hnv : isVecTypeDecl krate td = false)
+    (hna : isArcTypeDecl krate td = true)
+    (cv : Fin fd.generics.numConsts → Int) (l : Fin fd.generics.numTypes → RustLayout)
+    (d1 : TraitDictTuple Eff krate fd (fun _ => UInt32) cv l)
+    (d2 : TraitDictTuple Eff krate fd (fun _ => Bool) cv l) :
+    evalHiCarrier krate fd (fun _ => UInt32) cv d1 (.adt arcId [] [.typeVar 0] [] []) (fun _ _ _ => none) 64 = UInt32 ∧
+    evalHiCarrier krate fd (fun _ => UInt32) cv d1 (.typeVar 0) (fun _ _ _ => none) 64 = UInt32 ∧
+    evalHiCarrier krate fd (fun _ => Bool) cv d2 (.adt arcId [] [.typeVar 0] [] []) (fun _ _ _ => none) 64 = Bool ∧
+    evalHiCarrier krate fd (fun _ => Bool) cv d2 (.typeVar 0) (fun _ _ _ => none) 64 = Bool := by
+  have harc : ∀ (tc : Fin fd.generics.numTypes → Type)
+      (d : TraitDictTuple Eff krate fd tc cv l),
+      evalHiCarrier krate fd tc cv d (.adt arcId [] [.typeVar 0] [] []) (fun _ _ _ => none) 64 =
+        tc ⟨0, hnt⟩ := by
+    intro tc d
+    unfold evalHiCarrier
+    conv => lhs; rw [evalHiCarrierCore.eq_def]
+    simp only [htd, hnv, hna, Bool.false_eq_true, ↓reduceIte, List.attach_cons, List.attach_nil,
+      List.map_cons, List.map_nil, List.headD_cons]
+    rw [evalHiCarrierCore.eq_def]; simp [hnt]
+  have htv : ∀ (tc : Fin fd.generics.numTypes → Type)
+      (d : TraitDictTuple Eff krate fd tc cv l),
+      evalHiCarrier krate fd tc cv d (.typeVar 0) (fun _ _ _ => none) 64 = tc ⟨0, hnt⟩ := by
+    intro tc d; simp [evalHiCarrier_typeVar hnt]
+  exact ⟨harc _ d1, htv _ d1, harc _ d2, htv _ d2⟩
 
 end ArcSanityCanaries
 

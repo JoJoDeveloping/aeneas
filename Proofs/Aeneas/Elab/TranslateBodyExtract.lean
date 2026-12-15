@@ -559,7 +559,7 @@ mutual
               match extractOperandITree? krate opaqueAdts ctx Ω₀ data.scrutinee with
               | some (.bool b, ⟨.scalar .Bool, Ω₁, it_s⟩) =>
                 let idx := switchTargetIdx data.branches data.fallback fun c =>
-                  match constExprMatchInt? c with | some n => (n != 0) == b | none => false
+                  match constExprMatchInt? krate c with | some n => n == (if b then 1 else 0) | none => false
                 match hget : branches[idx]? with
                 | some blk =>
                   have : sizeOf blk.statements < 1 + sizeOf data + sizeOf branches :=
@@ -586,7 +586,7 @@ mutual
                         if !valMatchesErasedTy krate opaqueAdts (.variant tyId vid disc fs) adtTy then none
                         else
                           let idx := switchTargetIdx data.branches data.fallback fun c =>
-                            match constExprMatchInt? c with | some n => n == disc | none => false
+                            match constExprMatchInt? krate c with | some n => n == disc | none => false
                           match hget : branches[idx]? with
                           | some blk =>
                             have : sizeOf blk.statements < 1 + sizeOf data + sizeOf branches :=
@@ -608,9 +608,9 @@ mutual
             match extractOperandITree? krate opaqueAdts ctx Ω₀ data.scrutinee with
             | some (.sym _ (.scalar .Bool), ⟨.scalar .Bool, Ω₁, it_s⟩) =>
               let idxT := switchTargetIdx data.branches data.fallback fun c =>
-                match constExprMatchInt? c with | some n => n != 0 | none => false
+                match constExprMatchInt? krate c with | some n => n == 1 | none => false
               let idxF := switchTargetIdx data.branches data.fallback fun c =>
-                match constExprMatchInt? c with | some n => n == 0 | none => false
+                match constExprMatchInt? krate c with | some n => n == 0 | none => false
               match hT : branches[idxT]?, hF : branches[idxF]? with
               | some blkT, some blkF =>
                 have : sizeOf blkT.statements < 1 + sizeOf data + sizeOf branches := teb_sizeOf_blk_lt_stmt hT
@@ -753,7 +753,7 @@ mutual
     match rem, armCerts, armEnds?, armRels with
     | [], [], [], [] => some []
     | (c, brIdx) :: rest, ac :: acs, ae :: aes, ar :: ars =>
-      match constExprMatchInt? c, hblk : allBranches[brIdx]? with
+      match constExprMatchInt? krate c, hblk : allBranches[brIdx]? with
       | some k, some blk =>
         have : sizeOf blk.statements < sizeOf allBranches := by
           have := teb_sizeOf_getElem?_lt hblk; cases blk; simp +arith at *; omega
@@ -783,7 +783,7 @@ mutual
     | [], [], [], [] => some []
     | br :: rest, ac :: acs, ae :: aes, ar :: ars =>
       let idx := switchTargetIdx dataBranches fallback fun c =>
-        match constExprMatchInt? c with | some n => n == br.disc | none => false
+        match constExprMatchInt? krate c with | some n => n == br.disc | none => false
       match hblk : allBranches[idx]? with
       | some blk =>
         have : sizeOf blk.statements < sizeOf allBranches := by
@@ -842,7 +842,8 @@ private theorem tebRunPre?_sound {Eff : Effect.{0}} {krate : Crate}
     {preReorg : List ReorgStep} {preRel : List StateRelStep}
     {tgt : SymEvalTarget ctx} {post : SymPost}
     (hsglob : StaticGlobalSigValid Ω sglob)
-    (hpre : tebRunPre? krate opaqueAdts ctx.aliasFuel Ω preReorg preRel = some Ω') :
+    (hpre : tebRunPre? krate opaqueAdts ctx.aliasFuel Ω preReorg preRel = some Ω')
+    (htgt : tgt.isStmtOrStmts = true := by rfl) :
     ∃ xfR xfS,
       extractPreITree? krate opaqueAdts ctx Ω preReorg preRel = some (Ω', xfR, xfS) ∧
       StaticLoansMono Ω Ω' ∧
@@ -855,7 +856,7 @@ private theorem tebRunPre?_sound {Eff : Effect.{0}} {krate : Crate}
   obtain ⟨xfR, hexR, hm1, hre1⟩ := extractReorgTraceITree?_sound ctx hsglob hr1
   obtain ⟨xfS, hexS, hm2, hre2⟩ := extractStateRelTraceITree?_sound ctx (StaticGlobalSigValid.mono hsglob hm1) hr2
   exact ⟨xfR, xfS, by simp [extractPreITree?, hexR, hexS], hm1.trans hm2,
-    fun {_it} hit => .reorgPre hre1 (.stateRelPre hre2 hit)⟩
+    fun {_it} hit => .reorgPre hre1 (.stateRelPre hre2 hit htgt) htgt⟩
 
 private theorem tebRunStraightWithPostRel?_sound {Eff : Effect.{0}} {krate : Crate}
     {opaqueAdts : List TypeDeclId} {fd : FunDecl} {ctx : PolyTyCtx Eff krate fd}
@@ -913,100 +914,112 @@ private theorem tebCheckArmWithJoin?_sound {Eff : Effect.{0}} {krate : Crate}
         argCount Ω_in ss (some Ω_join) (some Ω_e) joinRel post checkArm extractArm halive hsglob hchk harm
 
 mutual
-  private theorem extractPlaceExprAtITree?_to_dagPrep {Eff : Effect.{0}} {krate : Crate}
+  private theorem extractPlaceExprAtRangeITree?_to_dagPrep {Eff : Effect.{0}} {krate : Crate}
       {opaqueAdts : List TypeDeclId} {fd : FunDecl} (ctx : PolyTyCtx Eff krate fd) :
-      ∀ (n : Nat) (Ω : SymState) (pl : MiniRust.LLBC.Place) (sp : SymPlace) (Ω' : SymState)
+      ∀ (n : Nat) (s₀ : SymId) (Ω : SymState) (pl : MiniRust.LLBC.Place) (sp : SymPlace)
+        (Ω' : SymState) (s₁ : SymId)
         (it : SymExecEnv ctx → ITree (termE ⊕ₑ Eff) (SymExecEnv ctx)),
-        extractPlaceExprAtITree? krate opaqueAdts ctx n Ω pl = some (sp, Ω', it) →
-        dagPrep_evalPlaceExprAt? krate opaqueAdts ctx.aliasFuel n Ω pl = some (sp, Ω')
-    | 0, _, _, _, _, _, h => by simp [extractPlaceExprAtITree?] at h
-    | n + 1, Ω, ⟨kind, ty⟩, sp, Ω', it, h => by
+        extractPlaceExprAtRangeITree? krate opaqueAdts ctx n s₀ Ω pl = some (sp, Ω', s₁, it) →
+        dagPrep_evalPlaceExprAtRange? krate opaqueAdts ctx.aliasFuel n s₀ Ω pl = some (sp, Ω', s₁)
+    | 0, _, _, _, _, _, _, _, h => by simp [extractPlaceExprAtRangeITree?] at h
+    | n + 1, s₀, Ω, ⟨kind, ty⟩, sp, Ω', s₁, it, h => by
       cases kind with
-      | Local x => simp only [extractPlaceExprAtITree?, Option.some.injEq, Prod.mk.injEq] at h; rcases h with ⟨rfl, rfl, _⟩; simp [dagPrep_evalPlaceExprAt?]
-      | Global gid gs => simp only [extractPlaceExprAtITree?, Option.some.injEq, Prod.mk.injEq] at h; rcases h with ⟨rfl, rfl, _⟩; simp [dagPrep_evalPlaceExprAt?]
+      | Local x =>
+        simp only [extractPlaceExprAtRangeITree?, Option.some.injEq, Prod.mk.injEq] at h
+        rcases h with ⟨rfl, rfl, rfl, _⟩; simp [dagPrep_evalPlaceExprAtRange?]
+      | Global gid gs =>
+        simp only [extractPlaceExprAtRangeITree?, Option.some.injEq, Prod.mk.injEq] at h
+        rcases h with ⟨rfl, rfl, rfl, _⟩; simp [dagPrep_evalPlaceExprAtRange?]
       | Projection base elem =>
         cases elem with
         | Deref | Field _ _ | PtrMetadata =>
-          simp only [extractPlaceExprAtITree?, Option.map_eq_some_iff, Prod.mk.injEq] at h
-          rcases h with ⟨⟨sp₀, Ω₀, it₀⟩, hb, rfl, rfl, _⟩
-          have hb' := extractPlaceExprAtITree?_to_dagPrep ctx (n + 1) Ω base sp₀ Ω₀ it₀ hb
-          simp [dagPrep_evalPlaceExprAt?, hb']
+          simp only [extractPlaceExprAtRangeITree?, Option.map_eq_some_iff, Prod.mk.injEq] at h
+          rcases h with ⟨⟨sp₀, Ω₀, s₀', it₀⟩, hb, rfl, rfl, rfl, _⟩
+          have hb' := extractPlaceExprAtRangeITree?_to_dagPrep ctx (n + 1) s₀ Ω base sp₀ Ω₀ s₀' it₀ hb
+          simp [dagPrep_evalPlaceExprAtRange?, hb']
         | Index op fromEnd =>
-          rw [extractPlaceExprAtITree?.eq_def] at h; dsimp only at h
-          cases hb : extractPlaceExprAtITree? krate opaqueAdts ctx (n + 1) Ω base with
+          rw [extractPlaceExprAtRangeITree?.eq_def] at h; dsimp only at h
+          cases hb : extractPlaceExprAtRangeITree? krate opaqueAdts ctx (n + 1) s₀ Ω base with
           | none => rw [hb] at h; cases h
           | some p =>
-            rcases p with ⟨sp₀, Ω₁, itb⟩; rw [hb] at h; dsimp only at h
-            cases ho : extractOperandAtITree? krate opaqueAdts ctx n Ω₁ op with
+            rcases p with ⟨sp₀, Ω₁, s_b, itb⟩; rw [hb] at h; dsimp only at h
+            cases ho : extractOperandAtRangeITree? krate opaqueAdts ctx n s_b Ω₁ op with
             | none => rw [ho] at h; cases h
             | some q =>
-              rcases q with ⟨v_i, τ_i, Ω₂, ito⟩; cases τ_i <;> try (rw [ho] at h; cases h)
+              rcases q with ⟨v_i, τ_i, Ω₂, s₁', ito⟩; cases τ_i <;> try (rw [ho] at h; cases h)
               rename_i sc; cases sc <;> try (rw [ho] at h; cases h)
               rename_i it'; cases it' <;> try (rw [ho] at h; cases h)
               rename_i u; cases u <;> simp only [ho] at h <;> try contradiction
-              simp only [Option.some.injEq, Prod.mk.injEq] at h; rcases h with ⟨rfl, rfl, _⟩
-              have hb' := extractPlaceExprAtITree?_to_dagPrep ctx (n + 1) Ω base sp₀ Ω₁ itb hb
-              have ho' := extractOperandAtITree?_to_dagPrep ctx n Ω₁ op v_i _ Ω₂ ito ho
-              rw [dagPrep_evalPlaceExprAt?.eq_def]; simp only [hb', ho']; rfl
+              simp only [Option.some.injEq, Prod.mk.injEq] at h; rcases h with ⟨rfl, rfl, rfl, _⟩
+              have hb' := extractPlaceExprAtRangeITree?_to_dagPrep ctx (n + 1) s₀ Ω base sp₀ Ω₁ s_b itb hb
+              have ho' := extractOperandAtRangeITree?_to_dagPrep ctx n s_b Ω₁ op v_i _ Ω₂ s₁' ito ho
+              rw [dagPrep_evalPlaceExprAtRange?.eq_def]; simp only [hb', ho']; rfl
         | Subslice fOp tOp fromEnd =>
-          rw [extractPlaceExprAtITree?.eq_def] at h; dsimp only at h
-          cases hb : extractPlaceExprAtITree? krate opaqueAdts ctx (n + 1) Ω base with
+          rw [extractPlaceExprAtRangeITree?.eq_def] at h; dsimp only at h
+          cases hb : extractPlaceExprAtRangeITree? krate opaqueAdts ctx (n + 1) s₀ Ω base with
           | none => rw [hb] at h; cases h
           | some p =>
-            rcases p with ⟨sp₀, Ω₁, itb⟩; rw [hb] at h; dsimp only at h
-            cases hf : extractOperandAtITree? krate opaqueAdts ctx n Ω₁ fOp with
+            rcases p with ⟨sp₀, Ω₁, s_b, itb⟩; rw [hb] at h; dsimp only at h
+            cases hf : extractOperandAtRangeITree? krate opaqueAdts ctx n s_b Ω₁ fOp with
             | none => rw [hf] at h; cases h
             | some q1 =>
-              rcases q1 with ⟨vf, τf, Ω₂, itf⟩; cases τf <;> try (rw [hf] at h; cases h)
+              rcases q1 with ⟨vf, τf, Ω₂, s_f, itf⟩; cases τf <;> try (rw [hf] at h; cases h)
               rename_i sf; cases sf <;> try (rw [hf] at h; cases h)
               rename_i itf'; cases itf' <;> try (rw [hf] at h; cases h)
               rename_i uf; cases uf <;> simp only [hf] at h <;> try contradiction
-              cases ht : extractOperandAtITree? krate opaqueAdts ctx n Ω₂ tOp with
+              cases ht : extractOperandAtRangeITree? krate opaqueAdts ctx n s_f Ω₂ tOp with
               | none => rw [ht] at h; cases h
               | some q2 =>
-                rcases q2 with ⟨vt, τt, Ω₃, itt⟩; cases τt <;> try (rw [ht] at h; cases h)
+                rcases q2 with ⟨vt, τt, Ω₃, s₁', itt⟩; cases τt <;> try (rw [ht] at h; cases h)
                 rename_i st; cases st <;> try (rw [ht] at h; cases h)
                 rename_i itt'; cases itt' <;> try (rw [ht] at h; cases h)
                 rename_i ut; cases ut <;> simp only [ht] at h <;> try contradiction
-                simp only [Option.some.injEq, Prod.mk.injEq] at h; rcases h with ⟨rfl, rfl, _⟩
-                have hb' := extractPlaceExprAtITree?_to_dagPrep ctx (n + 1) Ω base sp₀ Ω₁ itb hb
-                have hf' := extractOperandAtITree?_to_dagPrep ctx n Ω₁ fOp vf _ Ω₂ itf hf
-                have ht' := extractOperandAtITree?_to_dagPrep ctx n Ω₂ tOp vt _ Ω₃ itt ht
-                rw [dagPrep_evalPlaceExprAt?.eq_def]; simp only [hb', hf', ht']; rfl
-        | Offset _ _ => simp [extractPlaceExprAtITree?] at h
+                simp only [Option.some.injEq, Prod.mk.injEq] at h; rcases h with ⟨rfl, rfl, rfl, _⟩
+                have hb' := extractPlaceExprAtRangeITree?_to_dagPrep ctx (n + 1) s₀ Ω base sp₀ Ω₁ s_b itb hb
+                have hf' := extractOperandAtRangeITree?_to_dagPrep ctx n s_b Ω₁ fOp vf _ Ω₂ s_f itf hf
+                have ht' := extractOperandAtRangeITree?_to_dagPrep ctx n s_f Ω₂ tOp vt _ Ω₃ s₁' itt ht
+                rw [dagPrep_evalPlaceExprAtRange?.eq_def]; simp only [hb', hf', ht']; rfl
+        | Offset _ _ => simp [extractPlaceExprAtRangeITree?] at h
 
-  private theorem extractOperandAtITree?_to_dagPrep {Eff : Effect.{0}} {krate : Crate}
+  private theorem extractOperandAtRangeITree?_to_dagPrep {Eff : Effect.{0}} {krate : Crate}
       {opaqueAdts : List TypeDeclId} {fd : FunDecl} (ctx : PolyTyCtx Eff krate fd) :
-      ∀ (n : Nat) (Ω : SymState) (op : Operand) (v : SymVal) (τ : SymTy) (Ω' : SymState)
+      ∀ (n : Nat) (s₀ : SymId) (Ω : SymState) (op : Operand) (v : SymVal) (τ : SymTy)
+        (Ω' : SymState) (s₁ : SymId)
         (it : SymExecEnv ctx → ITree (termE ⊕ₑ Eff) (SymExecEnv ctx × ctx.carrier τ)),
-        extractOperandAtITree? krate opaqueAdts ctx n Ω op = some (v, ⟨τ, Ω', it⟩) →
-        dagPrep_evalOperandAt? krate opaqueAdts ctx.aliasFuel n Ω op = some (v, τ, Ω')
-    | _, Ω, .Const c, _, _, _, _, h => by
+        extractOperandAtRangeITree? krate opaqueAdts ctx n s₀ Ω op = some (v, ⟨τ, Ω', s₁, it⟩) →
+        dagPrep_evalOperandAtRange? krate opaqueAdts ctx.aliasFuel n s₀ Ω op = some (v, τ, Ω', s₁)
+    | _, s₀, Ω, .Const c, _, _, _, _, _, h => by
       rcases c with ⟨kd, ty⟩; cases kd with
-      | Bool _ | Char _ | FnDef _ =>
-        simp only [extractOperandAtITree?, Option.some.injEq, Prod.mk.injEq, Sigma.mk.injEq] at h
-        rcases h with ⟨rfl, hτ, heq⟩; cases hτ; cases heq; simp [dagPrep_evalOperandAt?]
+      | Bool _ | Char _ =>
+        cases ty with
+        | Scalar sc =>
+          cases sc <;> simp only [extractOperandAtRangeITree?, Option.some.injEq, Prod.mk.injEq, Sigma.mk.injEq] at h <;> try contradiction
+          rcases h with ⟨rfl, hτ, heq⟩; cases hτ; cases heq; simp [dagPrep_evalOperandAtRange?]
+        | _ => simp [extractOperandAtRangeITree?] at h
+      | FnDef _ =>
+        simp only [extractOperandAtRangeITree?, Option.some.injEq, Prod.mk.injEq, Sigma.mk.injEq] at h
+        rcases h with ⟨rfl, hτ, heq⟩; cases hτ; cases heq; simp [dagPrep_evalOperandAtRange?]
       | Integer iv =>
         rcases iv with ⟨ity, ival⟩
         cases ity with
         | Unsigned u =>
-          cases hu : UScalar.ofInt? 64 u ival <;> simp [extractOperandAtITree?, hu] at h
+          cases hu : UScalar.ofInt? 64 u ival <;> simp [extractOperandAtRangeITree?, hu] at h
           rcases h with ⟨rfl, hτ, heq⟩; cases hτ; cases heq
-          simp [dagPrep_evalOperandAt?, hu]
+          simp [dagPrep_evalOperandAtRange?, hu]
         | Signed i =>
-          cases hi : IScalar.ofInt? 64 i ival <;> simp [extractOperandAtITree?, hi] at h
+          cases hi : IScalar.ofInt? 64 i ival <;> simp [extractOperandAtRangeITree?, hi] at h
           rcases h with ⟨rfl, hτ, heq⟩; cases hτ; cases heq
-          simp [dagPrep_evalOperandAt?, hi]
+          simp [dagPrep_evalOperandAtRange?, hi]
       | Adt var? args =>
-        cases var? <;> cases args <;> simp only [extractOperandAtITree?, Option.some.injEq, Prod.mk.injEq, Sigma.mk.injEq] at h <;> try contradiction
-        rcases h with ⟨rfl, hτ, heq⟩; cases hτ; cases heq; simp [dagPrep_evalOperandAt?]
-      | _ => simp [extractOperandAtITree?] at h
-    | n, Ω, .Copy pl, v, τ, Ω', it, h => by
-      rw [extractOperandAtITree?.eq_def] at h; dsimp only at h
-      cases hp : extractPlaceExprAtITree? krate opaqueAdts ctx n Ω pl with
+        cases var? <;> cases args <;> simp only [extractOperandAtRangeITree?, Option.some.injEq, Prod.mk.injEq, Sigma.mk.injEq] at h <;> try contradiction
+        rcases h with ⟨rfl, hτ, heq⟩; cases hτ; cases heq; simp [dagPrep_evalOperandAtRange?]
+      | _ => simp [extractOperandAtRangeITree?] at h
+    | n, s₀, Ω, .Copy pl, v, τ, Ω', s₁, it, h => by
+      rw [extractOperandAtRangeITree?.eq_def] at h; dsimp only at h
+      cases hp : extractPlaceExprAtRangeITree? krate opaqueAdts ctx n s₀ Ω pl with
       | none => rw [hp] at h; cases h
       | some p =>
-        rcases p with ⟨sp, Ω_pl, itp⟩; rw [hp] at h; dsimp only at h
+        rcases p with ⟨sp, Ω_pl, s_pl, itp⟩; rw [hp] at h; dsimp only at h
         obtain ⟨hbnd, h⟩ := dp_ite_none_some h
         cases hres : resolvePlaceRead? Ω_pl sp 16 with
         | none => rw [hres] at h; cases h
@@ -1017,15 +1030,15 @@ mutual
           dsimp only at h; obtain ⟨hcond, h⟩ := dp_ite_some h
           simp only [Option.map_eq_some_iff, Prod.mk.injEq, Sigma.mk.injEq] at h
           rcases h with ⟨⟨v_c, ns, n'⟩, href, rfl, hτ, heq⟩; cases hτ; cases heq
-          have hp' := extractPlaceExprAtITree?_to_dagPrep ctx n Ω pl sp _ itp hp
-          simp only [dagPrep_evalOperandAt?, hp', hbnd, Bool.false_eq_true, ↓reduceIte,
+          have hp' := extractPlaceExprAtRangeITree?_to_dagPrep ctx n s₀ Ω pl sp _ s_pl itp hp
+          simp only [dagPrep_evalOperandAtRange?, hp', hbnd, Bool.false_eq_true, ↓reduceIte,
             hres, ht, hrd, hty, hcond, href, Option.map_some]
-    | n, Ω, .Move pl, v, τ, Ω', it, h => by
-      rw [extractOperandAtITree?.eq_def] at h; dsimp only at h
-      cases hp : extractPlaceExprAtITree? krate opaqueAdts ctx n Ω pl with
+    | n, s₀, Ω, .Move pl, v, τ, Ω', s₁, it, h => by
+      rw [extractOperandAtRangeITree?.eq_def] at h; dsimp only at h
+      cases hp : extractPlaceExprAtRangeITree? krate opaqueAdts ctx n s₀ Ω pl with
       | none => rw [hp] at h; cases h
       | some p =>
-        rcases p with ⟨sp, Ω_pl, itp⟩; rw [hp] at h; dsimp only at h
+        rcases p with ⟨sp, Ω_pl, s_pl, itp⟩; rw [hp] at h; dsimp only at h
         obtain ⟨hbnd, h⟩ := dp_ite_none_some h
         cases hres : resolvePlace? Ω_pl sp 16 with
         | none => rw [hres] at h; cases h
@@ -1036,8 +1049,8 @@ mutual
           dsimp only at h; obtain ⟨hcond, h⟩ := dp_ite_some h
           simp only [Option.map_eq_some_iff, Prod.mk.injEq, Sigma.mk.injEq] at h
           rcases h with ⟨Ωw, hw, rfl, hτ, heq⟩; cases hτ; cases heq
-          have hp' := extractPlaceExprAtITree?_to_dagPrep ctx n Ω pl sp _ itp hp
-          rw [dagPrep_evalOperandAt?.eq_def]; dsimp only
+          have hp' := extractPlaceExprAtRangeITree?_to_dagPrep ctx n s₀ Ω pl sp _ s₁ itp hp
+          rw [dagPrep_evalOperandAtRange?.eq_def]; dsimp only
           rw [hp']; dsimp only
           simp only [hbnd, Bool.false_eq_true, ↓reduceIte, hres, hal, hrd, hty, hcond, hw, Option.map_some]
 end
@@ -1066,11 +1079,11 @@ private theorem tebSwitchBoolTry_eq_none {Eff : Effect.{0}} {krate : Crate}
       dagPrep_evalOperand? krate opaqueAdts ctx.aliasFuel Ω₀ data.scrutinee =
         some (.bool b, .scalar .Bool, Ω₁) →
       branches[switchTargetIdx data.branches data.fallback fun c =>
-        match constExprMatchInt? c with | some n => (n != 0) == b | none => false]? = some blk → False) :
+        match constExprMatchInt? krate c with | some n => n == (if b then 1 else 0) | none => false]? = some blk → False) :
     (match extractOperandITree? krate opaqueAdts ctx Ω₀ data.scrutinee with
      | some (.bool b, ⟨.scalar .Bool, Ω₁, it_s⟩) =>
        let idx := switchTargetIdx data.branches data.fallback fun c =>
-         match constExprMatchInt? c with | some n => (n != 0) == b | none => false
+         match constExprMatchInt? krate c with | some n => n == (if b then 1 else 0) | none => false
        match hget : branches[idx]? with
        | some blk =>
          have hlt : sizeOf blk.statements < 1 + sizeOf data + sizeOf branches := teb_sizeOf_blk_lt_stmt hget
@@ -1081,12 +1094,19 @@ private theorem tebSwitchBoolTry_eq_none {Eff : Effect.{0}} {krate : Crate}
   | none => rfl
   | some p =>
     rcases p with ⟨v_op, τ_op, Ω_op, it_op⟩
-    have hdp := extractOperandAtITree?_to_dagPrep ctx 16 Ω₀ data.scrutinee v_op τ_op Ω_op it_op hex
-    cases v_op <;> cases τ_op <;> try rfl
+    have hex' := hex
+    simp only [extractOperandITree?, extractOperandRangeITree?, Option.map_eq_some_iff, Prod.mk.injEq,
+      Sigma.mk.injEq] at hex'
+    rcases hex' with ⟨⟨v', τ', Ω', s₁, it'⟩, hexr, rfl, hτ, heq⟩
+    cases hτ; cases heq
+    have hdp_r := extractOperandAtRangeITree?_to_dagPrep ctx 16 Ω₀.freshSym Ω₀ data.scrutinee v' τ' Ω' s₁ it' hexr
+    have hdp : dagPrep_evalOperand? krate opaqueAdts ctx.aliasFuel Ω₀ data.scrutinee = some (v', τ', Ω') := by
+      simp [dagPrep_evalOperand?, dagPrep_evalOperandRange?, hdp_r]
+    cases v' <;> cases τ' <;> try rfl
     rename_i b sc; cases sc <;> try rfl
     dsimp only
     split
-    · rename_i blk hget; exact False.elim (htbNone b Ω_op blk hdp hget)
+    · rename_i blk hget; exact False.elim (htbNone b Ω' blk hdp hget)
     · rfl
 
 private theorem tebEvalReturn_sound {Eff : Effect.{0}} {krate : Crate}
@@ -1244,7 +1264,7 @@ private theorem tebEvalSwitchConcreteBool_sound {Eff : Effect.{0}} {krate : Crat
       | none => cs.isEmpty) = true)
     (ho : dagPrep_evalOperand? krate opaqueAdts ctx.aliasFuel Ω₀ data.scrutinee = some (.bool b, .scalar .Bool, Ω₁))
     (hg : branches[switchTargetIdx data.branches data.fallback fun c =>
-      match constExprMatchInt? c with | some n => (n != 0) == b | none => false]? = some blk)
+      match constExprMatchInt? krate c with | some n => n == (if b then 1 else 0) | none => false]? = some blk)
     (hArm : tebCheckArmWithJoin? krate opaqueAdts ctx.aliasFuel Ω₁ joinState? armEnd? joinRel post
       (checkSymStmts? krate opaqueAdts ctx.aliasFuel fd spec argCount initRes? Ω₁ blk.statements armCerts) = true)
     (harm : ∀ (post' : SymPost), StaticGlobalSigValid Ω₁ sglob → SymPostAlive post' →
@@ -1351,7 +1371,7 @@ private theorem tebEvalSwitchConcreteEnum_sound {Eff : Effect.{0}} {krate : Crat
       dagPrep_evalOperand? krate opaqueAdts ctx.aliasFuel Ω₀ data.scrutinee =
         some (.bool b, .scalar .Bool, Ω₁) →
       branches[switchTargetIdx data.branches data.fallback fun c =>
-        match constExprMatchInt? c with | some n => (n != 0) == b | none => false]? = some blk → False)
+        match constExprMatchInt? krate c with | some n => n == (if b then 1 else 0) | none => false]? = some blk → False)
     (hscr : data.scrutinee = .Copy pl)
     (hp : dagPrep_evalPlaceExpr? krate opaqueAdts ctx.aliasFuel Ω₀ pl = some (sp, Ω₁))
     (hb : dagPrep_checkPlaceBounds Ω₁ sp = true)
@@ -1362,7 +1382,7 @@ private theorem tebEvalSwitchConcreteEnum_sound {Eff : Effect.{0}} {krate : Crat
     (hs : v_raw.stripLoans = .variant tyId vid disc fs)
     (htym : valMatchesErasedTy krate opaqueAdts (.variant tyId vid disc fs) adtTy = true)
     (hg : branches[switchTargetIdx data.branches data.fallback fun c =>
-      match constExprMatchInt? c with | some n => n == disc | none => false]? = some blk)
+      match constExprMatchInt? krate c with | some n => n == disc | none => false]? = some blk)
     (hArm : tebCheckArmWithJoin? krate opaqueAdts ctx.aliasFuel Ω₁ joinState? armEnd? joinRel post
       (checkSymStmts? krate opaqueAdts ctx.aliasFuel fd spec argCount initRes? Ω₁ blk.statements armCerts) = true)
     (harm : ∀ (post' : SymPost), StaticGlobalSigValid Ω₁ sglob → SymPostAlive post' →
@@ -1396,7 +1416,7 @@ private theorem tebEvalSwitchConcreteEnum_sound {Eff : Effect.{0}} {krate : Crat
       (match joinState? with | some Ω_j => post.withNormal Ω_j | none => { post with normal? := none })
       (fun env => do let env₁ ← it_pl env; it_br env₁) :=
     .switchEnumConcrete hscr hevPl (dagPrep_checkPlaceBounds_sound hb)
-      (resolvePlaceRead?_sound hrr) (.hole ht hrd hs htym) hg (by cases joinState? <;> exact hbr)
+      (resolvePlaceRead?_sound hrr) (.hole ht hrd hs (semValMatchesErasedTy_of_valMatches htym)) hg (by cases joinState? <;> exact hbr)
   have htryNone := tebSwitchBoolTry_eq_none ctx Ω₀ data branches
     (fun Ω_t blk_t _ =>
       extractArmWithJoinITree? krate opaqueAdts ctx Ω_t joinState? armEnd? joinRel post
@@ -1695,7 +1715,7 @@ mutual
                     dagPrep_evalOperand? krate opaqueAdts ctx.aliasFuel Ω₀ data.scrutinee =
                       some (.bool b, .scalar .Bool, Ω₁) →
                     branches[switchTargetIdx data.branches data.fallback fun c =>
-                      match constExprMatchInt? c with | some n => (n != 0) == b | none => false]? = some blk → False := by
+                      match constExprMatchInt? krate c with | some n => n == (if b then 1 else 0) | none => false]? = some blk → False := by
                   intro b Ω₁ blk ho hg; rw [ho] at htbNone; dsimp only at htbNone
                   split at htbNone
                   · cases htbNone
@@ -1964,7 +1984,7 @@ mutual
           | nil => simp [checkSymIntArms?] at h
           | cons ar ars =>
             rw [checkSymIntArms?.eq_def] at h; dsimp only at h
-            cases hk : constExprMatchInt? c with
+            cases hk : constExprMatchInt? krate c with
             | none => rw [hk] at h; cases h
             | some k =>
               cases hblk : allBranches[brIdx]? with

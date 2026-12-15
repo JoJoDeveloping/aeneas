@@ -100,7 +100,7 @@ mutual
             some
               ((fun r => (if r == ρ then [.borrowMut ℓ (.ignored τ_in)] else []) ++
                   (if r != .erased && τ_in.containsRegion r then [.projBorrows σ τ_in [r]] else [])),
-               (fun r => if r != .erased && τ_in.containsRegion r then [.symProj σ τ_in [r] true] else []))
+               (fun _ => []))
           else none
         | _ => none
       | _, .symB σ τ_sv =>
@@ -262,7 +262,7 @@ mutual
                 simp only [Bool.and_eq_true, Bool.not_eq_true'] at hcond
                 simp only [Option.some.injEq, Prod.mk.injEq] at h1; rcases h1 with ⟨rfl, rfl⟩
                 refine ⟨.refMutNestedSym hne hbi hcond.1.1.1.1 hcond.1.1.1.2 hcond.1.1.2 hcond.1.2 hcond.2,
-                  fun r hr => ?_, fun r hr => ?_⟩
+                  fun r hr => ?_, fun _ hr => by simp at hr⟩
                 · dsimp only at hr
                   cases hre : (r == ρ)
                   · simp only [hre, Bool.false_eq_true, ↓reduceIte, List.nil_append] at hr
@@ -273,11 +273,6 @@ mutual
                       exact List.mem_cons_of_mem _ ((SymTy.containsRegion_iff_mem_allRegions r τ_in).mp hc.2)
                     · simp at hr
                   · rw [beq_iff_eq.mp hre]; simp [SymTy.allRegions]
-                · dsimp only at hr; split at hr
-                  · rename_i hc; simp only [Bool.and_eq_true] at hc
-                    simp only [SymTy.allRegions]
-                    exact List.mem_cons_of_mem _ ((SymTy.containsRegion_iff_mem_allRegions r τ_in).mp hc.2)
-                  · simp at hr
               | _ => cases h
           | symB σ τ_sv =>
             dsimp only at h; obtain ⟨hcond, _⟩ := dp_ite_some h; simp [SymTy.isSymProjHeadDag] at hcond

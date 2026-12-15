@@ -703,7 +703,7 @@ private def buildInitMarkedAbs? (krate : Crate) (opaqueAdts : List TypeDeclId :=
           buildInitMarkedAbs? krate opaqueAdts cur₁ cur₂ trace₁ trace₂ sup (acc ++ [markAbs .right B]) rest
         else
           let (newId, sup') := sup.allocAbs
-          if B.parents.isEmpty && cur₂.abs.all (fun C => !C.parents.contains B.id) then
+          if B.canEnd && B.parents.isEmpty && cur₂.abs.all (fun C => !C.parents.contains B.id) then
             match applyStepsAcc? krate opaqueAdts cur₂ trace₂
                     [.pushEmptyAbs newId B.regions, .mergeAbs newId B.id newId, .pushEmptyAbs B.id B.regions],
                   applyStepsAcc? krate opaqueAdts cur₁ trace₁ [.pushEmptyAbs newId B.regions] with
@@ -721,7 +721,7 @@ private def buildInitMarkedAbs? (krate : Crate) (opaqueAdts : List TypeDeclId :=
       else
         -- Same `id` with differing `regions`: separate `B` onto a fresh `newId` when acyclic.
         let (newId, sup') := sup.allocAbs
-        if A.parents.isEmpty && B.parents.isEmpty && cur₂.abs.all (fun C => !C.parents.contains B.id) then
+        if A.canEnd && B.canEnd && A.parents.isEmpty && B.parents.isEmpty && cur₂.abs.all (fun C => !C.parents.contains B.id) then
           match applyStepsAcc? krate opaqueAdts cur₂ trace₂
                   [.pushEmptyAbs newId B.regions, .mergeAbs newId B.id newId, .pushEmptyAbs A.id A.regions],
                 applyStepsAcc? krate opaqueAdts cur₁ trace₁ [.pushEmptyAbs newId B.regions] with
@@ -1406,7 +1406,8 @@ private def collapseElimShr? (krate : Crate) (opaqueAdts : List TypeDeclId := []
         match me.mark, me.entry with
         | some side, .loanShr ℓ snap =>
           let Ω' := updateMarkedAbsEntries cs.marked A.id (pre ++ suf)
-          if snap.isShrDropVal && !(cs.marked.projMarked side).hasBorrowShrRes ℓ &&
+          if snap.isShrDropVal && !(cs.marked.projMarked side).hasSymBOrProjBorrows &&
+             !(cs.marked.projMarked side).hasBorrowShrRes ℓ &&
              !(Ω'.projMarked side).hasLoan ℓ &&
              (shrBorrowsInVal snap).all ((Ω'.projMarked side).hasLoanShr ·) then
             let stSide := match side with | .left => cs.st₁ | .right => cs.st₂

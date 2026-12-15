@@ -407,6 +407,22 @@ mutual
               hF
           · exact .rfl
         | _ => exact .rfl
+      | array elemTy' len =>
+        cases v_llbc with
+        | array vs =>
+          dsimp only; split
+          · exact ownValLoanFracListCore_congr_aux env L₁ L₂ Γ₁ Γ₂ Γ_symB₁ Γ_symB₂ S₁ S₂ γt
+              allowSymB F₁ F₂ 0 es (List.replicate es.length elemTy') vs
+              (fun f hf ℓ hl => hL ℓ (by simp only [SymVal.containsLoan]; exact containsLoan_any_true hf hl))
+              (fun f hf σ hs => hΓ σ (by simp only [SymVal.containsSym]; exact containsSym_any_true hf hs))
+              (fun f hf σ hs => hΓB σ (by simp only [SymVal.containsSymB]; exact containsSymB_any_true hf hs))
+              (fun f hf σ e hs => hExt σ e (by simp only [SymVal.containsSymB]; exact containsSymB_any_true hf hs))
+              (fun f hf ℓ ho => hS ℓ (ho.elim
+                (fun h => Or.inl (by simp only [SymVal.containsLoanShr]; exact containsLoanShr_any_true hf h))
+                (fun h => Or.inr (by simp only [SymVal.containsBorrowShrRes]; exact containsBorrowShrRes_any_true hf h))))
+              hF
+          · exact .rfl
+        | _ => exact .rfl
       | _ => exact .rfl
     | allowSymB, F₁, F₂, .box inner, τ, v_llbc, hL, hΓ, hΓB, hExt, hS, hF => by
       rw [ownValLoanFracCore.eq_def, ownValLoanFracCore.eq_def]; dsimp only
@@ -676,8 +692,8 @@ theorem OwnValLoanFrac_fracMap_ext (env : HiTypeEnv T GF Eff pc)
     (fun _ _ _ _ => ⟨fun _ _ => rfl, fun _ _ => rfl, fun _ _ => rfl⟩) (fun _ _ => rfl) hF
 
 private theorem substLoan_slice_match_iff (ℓ_new ℓ_old : LLBC.Loan) (inner : SymVal) (N : Nat) :
-    (match inner.substLoan ℓ_new ℓ_old with | .slice _ es => es.length = N | _ => False) ↔
-    (match inner with | .slice _ es => es.length = N | _ => False) := by
+    (match inner.substLoan ℓ_new ℓ_old with | .slice _ es => es.length = N | .sym _ _ | .symB _ _ | .ignored _ => True | _ => False) ↔
+    (match inner with | .slice _ es => es.length = N | .sym _ _ | .symB _ _ | .ignored _ => True | _ => False) := by
   cases inner <;> simp [SymVal.substLoan]
 
 mutual
@@ -886,6 +902,17 @@ mutual
       | slice elemTy' =>
         cases v_llbc with
         | slice vs =>
+          dsimp only; simp only [List.length_map]; split
+          · exact ownValLoanFracListCore_substLoan_aux env L L' Γ Γ_symB S γt ℓ_new ℓ_old
+              hL_new hL_ne allowSymB F F' 0 es (List.replicate es.length elemTy') vs
+              (containsLoan_list_false (by simpa [SymVal.containsLoan] using hfr))
+              (fun f hf σ e hs => hfrB σ e (by simp only [SymVal.containsSymB]; exact containsSymB_any_true hf hs))
+              hF
+          · exact .rfl
+        | _ => exact .rfl
+      | array elemTy' len =>
+        cases v_llbc with
+        | array vs =>
           dsimp only; simp only [List.length_map]; split
           · exact ownValLoanFracListCore_substLoan_aux env L L' Γ Γ_symB S γt ℓ_new ℓ_old
               hL_new hL_ne allowSymB F F' 0 es (List.replicate es.length elemTy') vs

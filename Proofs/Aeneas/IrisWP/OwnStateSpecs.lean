@@ -1072,7 +1072,7 @@ mutual
                 iprop(∃ (pt : PointeeInfo) (mv_in : MrValue),
                   ⌜mv = .Ptr b.place.ptr ∧ ty_mr = .Ptr (.Ref .Mutable pt) ∧
                     b.ty_mr.layout? T = some pt.layout ∧ b.place.aligned = true ∧
-                    b.innerTy.eraseSlotTy = inner.eraseSlotTy ∧ b.innerTy.hasBorrows = true ∧
+                    b.innerTy = inner ∧ b.innerTy.hasBorrows = true ∧
                     env.resolve? b.innerTy = none ∧
                     b.H_in.semInterp.resolvedTy.ty.layout? T = some pt.layout⌝ ∗
                   (b.loan ↦addr b.place) ∗ live_place_pts T pc.env b.place (.own 1) mv_in b.ty_mr ∗
@@ -1239,7 +1239,7 @@ mutual
                 iprop(∃ (pt : PointeeInfo) (mv_in : MrValue),
                   ⌜mv = .Ptr b.place.ptr ∧ ty_mr = .Ptr (.Ref .Mutable pt) ∧
                     b.ty_mr.layout? T = some pt.layout ∧ b.place.aligned = true ∧
-                    b.innerTy.eraseSlotTy = inner.eraseSlotTy ∧ b.innerTy.hasBorrows = true ∧
+                    b.innerTy = inner ∧ b.innerTy.hasBorrows = true ∧
                     env.resolve? b.innerTy = none ∧
                     b.H_in.semInterp.resolvedTy.ty.layout? T = some pt.layout⌝ ∗
                   (b.loan ↦addr b.place) ∗ live_place_pts T pc.env b.place (.own 1) mv_in b.ty_mr ∗
@@ -1758,7 +1758,7 @@ noncomputable def OwnMainSlotTuple {krate : Crate} {fd : FunDecl}
 noncomputable def MainBackClosureSpec {krate : Crate} {fd : FunDecl}
     (env : HiTypeEnv T GF Eff pc) (ctx : PolyTyCtx Eff krate fd) (bridge : HiCarrierBridge env ctx)
     (opaqueSpec : OpaqueBorrowAdtSpec T GF Eff pc)
-    (MSpecs : LLBCThreadId → MagicSpecs GF Eff) (TermPost : TerminationInfo → IProp GF)
+    (MSpecs : LLBCThreadId → MagicSpecs GF Eff) (_TermPost : TerminationInfo → IProp GF)
     {info : InferredSigSlots} (binds : AeneasCallBinds T GF Eff pc ctx info)
     (retCur : CallBindCursor T GF Eff pc) (wirePreds : DagWirePreds T GF Eff pc ctx)
     (γt : LLBCThreadId) (ρ : RegionVar)
@@ -1774,14 +1774,15 @@ noncomputable def MainBackClosureSpec {krate : Crate} {fd : FunDecl}
   let outProjOrig := info.sig.inputs.flatMap (SymTy.projMutOrigAdtTysAt ρ)
   let outNestLen := (if info.sig.nestedInnerRegions.contains ρ then info.sig.inputs.flatMap (SymTy.nestedMutInnerSlotsAt ρ) else []).length
   let outNestOrig := if info.sig.nestedInnerRegions.contains ρ then info.sig.inputs.flatMap (SymTy.nestedMutOrigInnerTysAt ρ) else []
-  iprop(∀ (a_in : rightProdType ((mainInSlotTysAt info ρ).map ctx.carrier))
+  iprop(∀ (TermPost' : TerminationInfo → IProp GF)
+      (a_in : rightProdType ((mainInSlotTysAt info ρ).map ctx.carrier))
       (Ψ_back : rightProdType ((mainOutSlotTysAt info ρ).map ctx.carrier) → IProp GF),
     NaPool γt (↑unsyncN) -∗
     OwnMainSlotTuple env ctx bridge opaqueSpec γt ρ inDirLen inProjLen inNestLen
       inProjOrig inNestOrig (retCur.mutBinds ρ) (retCur.projMutBinds ρ)
       (retCur.nestedMutBinds ρ) (retCur.nestedProjMutBinds ρ)
       (wirePreds.mainInWire ρ) (unpackRightProd ctx (mainInSlotTysAt info ρ) a_in) -∗
-    wpWith (MSpecs γt) ⊤ TermPost (cl a_in) Ψ_back -∗
+    wpWith (MSpecs γt) ⊤ TermPost' (cl a_in) Ψ_back -∗
     |={⊤}=> ∃ a_out,
       NaPool γt (↑unsyncN) ∗
       OwnMainSlotTuple env ctx bridge opaqueSpec γt ρ outDirLen outProjLen outNestLen
@@ -1939,7 +1940,7 @@ noncomputable def OwnPipeOutNestedSlots {krate : Crate} {fd : FunDecl}
 noncomputable def PipeBackClosureSpec {krate : Crate} {fd : FunDecl}
     (env : HiTypeEnv T GF Eff pc) (ctx : PolyTyCtx Eff krate fd) (bridge : HiCarrierBridge env ctx)
     (opaqueSpec : OpaqueBorrowAdtSpec T GF Eff pc)
-    (MSpecs : LLBCThreadId → MagicSpecs GF Eff) (TermPost : TerminationInfo → IProp GF)
+    (MSpecs : LLBCThreadId → MagicSpecs GF Eff) (_TermPost : TerminationInfo → IProp GF)
     {info : InferredSigSlots} (binds : AeneasCallBinds T GF Eff pc ctx info)
     (retCur : CallBindCursor T GF Eff pc) (wirePreds : DagWirePreds T GF Eff pc ctx)
     (γt : LLBCThreadId) (ρ : RegionVar)
@@ -1951,14 +1952,15 @@ noncomputable def PipeBackClosureSpec {krate : Crate} {fd : FunDecl}
     (unpackRightProd ctx info.sig.inputs binds.a_args) binds.toCursor).1
   let outNestOrig := info.sig.output.nestedMutOrigInnerTysAt ρ
   let shrPool := fun r => binds.shrBinds r ++ retCur.shrBinds r
-  iprop(∀ (a_in : rightProdType ((pipeInSlotTysAt info ρ).map ctx.carrier))
+  iprop(∀ (TermPost' : TerminationInfo → IProp GF)
+      (a_in : rightProdType ((pipeInSlotTysAt info ρ).map ctx.carrier))
       (Ψ_pipe : rightProdType ((pipeOutSlotTysAt info ρ).map ctx.carrier) → IProp GF),
     NaPool γt (↑unsyncN) -∗
     OwnPipeInNestedSlots env ctx bridge opaqueSpec wirePreds γt ρ inLoans (binds.nestedProjMutBinds ρ)
       ((unpackRightProd ctx (pipeInSlotTysAt info ρ) a_in).take inNestLen) shrPool -∗
     ([∗list] k ↦ p ∈ (unpackRightProd ctx (pipeInSlotTysAt info ρ) a_in).drop inNestLen,
       wirePreds.pipeInWire ρ k p.1 p.2) -∗
-    wpWith (MSpecs γt) ⊤ TermPost (cl a_in) Ψ_pipe -∗
+    wpWith (MSpecs γt) ⊤ TermPost' (cl a_in) Ψ_pipe -∗
     |={⊤}=> ∃ a_out,
       NaPool γt (↑unsyncN) ∗
       OwnPipeOutNestedSlots env ctx bridge opaqueSpec wirePreds γt ρ 0 outNestOrig (retCur.nestedProjMutBinds ρ)

@@ -243,22 +243,23 @@ def SymExitValRel {Eff : Effect.{0}} {krate : Crate} {fd : FunDecl} {ctx : PolyT
     ∃ Ω, post.get .ret = some Ω ∧ EnvStateAgree Ω e₁ e₂
   | _, _ => False
 
-/-- Framed `EnvStateAgree`: identical `slots`/`backs` and equal `vals` on `(tebStateHasTypedSym Ω ∨ P)`. -/
+/-- Framed `EnvStateAgree`: identical `backs`/`innerOrigin`/`usedOrigins` and equal `vals` on `(tebStateHasTypedSym Ω ∨ P)`. -/
 def EnvStateAgreeP {Eff : Effect.{0}} {krate : Crate} {fd : FunDecl} {ctx : PolyTyCtx Eff krate fd}
     (Ω : SymState) (P : SymId → SymTy → Prop) (env₁ env₂ : SymExecEnv ctx) : Prop :=
-  env₁.slots = env₂.slots ∧
   env₁.backs = env₂.backs ∧
+  env₁.innerOrigin = env₂.innerOrigin ∧
+  env₁.usedOrigins = env₂.usedOrigins ∧
   EnvValsAgreePred (fun σ τ => tebStateHasTypedSym Ω σ τ = true ∨ P σ τ) env₁.vals env₂.vals
 
 theorem EnvStateAgreeP.to_agree {Eff : Effect.{0}} {krate : Crate} {fd : FunDecl}
     {ctx : PolyTyCtx Eff krate fd} {Ω : SymState} {env₁ env₂ : SymExecEnv ctx}
     (h : EnvStateAgreeP Ω (fun _ _ => False) env₁ env₂) : EnvStateAgree Ω env₁ env₂ :=
-  ⟨h.1, h.2.1, fun σ τ ht => h.2.2 σ τ (.inl ht)⟩
+  ⟨h.1, h.2.1, h.2.2.1, fun _ _ ht => h.2.2.2 _ _ (.inl ht)⟩
 
 theorem EnvStateAgree.to_P {Eff : Effect.{0}} {krate : Crate} {fd : FunDecl}
     {ctx : PolyTyCtx Eff krate fd} {Ω : SymState} {env₁ env₂ : SymExecEnv ctx}
     (h : EnvStateAgree Ω env₁ env₂) : EnvStateAgreeP Ω (fun _ _ => False) env₁ env₂ :=
-  ⟨h.1, h.2.1, fun σ τ ht => by rcases ht with ht | hf; exact h.2.2 σ τ ht; cases hf⟩
+  ⟨h.1, h.2.1, h.2.2.1, fun _ _ ht => by rcases ht with ht | hf; exact h.2.2.2 _ _ ht; cases hf⟩
 
 theorem EnvStateAgreeP.mono {Eff : Effect.{0}} {krate : Crate} {fd : FunDecl}
     {ctx : PolyTyCtx Eff krate fd} {Ω₁ Ω₂ : SymState} {P Q : SymId → SymTy → Prop}
@@ -267,7 +268,7 @@ theorem EnvStateAgreeP.mono {Eff : Effect.{0}} {krate : Crate} {fd : FunDecl}
       tebStateHasTypedSym Ω₁ σ τ = true ∨ P σ τ)
     (h : EnvStateAgreeP Ω₁ P env₁ env₂) :
     EnvStateAgreeP Ω₂ Q env₁ env₂ :=
-  ⟨h.1, h.2.1, h.2.2.mono hsub⟩
+  ⟨h.1, h.2.1, h.2.2.1, h.2.2.2.mono hsub⟩
 
 end ITreeRelCore
 
@@ -1244,18 +1245,20 @@ private theorem tebSplitPendingByTyDag_snd_noTypedSym (R : List RegionVar)
 termination_by sizeOf v
 
 theorem tebExtractReleaseAbsEntriesSyms?_hasTypedSym (allowNested : Bool) (releasingAid : AbsId) :
-    ∀ (es : List AbsProjEntry) (Ω Ω' : SymState) (outSyms : List (LLBC.Loan × SymId × SymTy))
+    ∀ (es : List AbsProjEntry) (Ω Ω' : SymState)
+      (outSyms : List (LLBC.Loan × SymId × SymTy))
+      (projLinks : List (AbsId × SymId × List RegionVar))
       (σ : SymId) (τ : SymTy),
-      tebExtractReleaseAbsEntriesSyms? allowNested releasingAid Ω es = some (outSyms, Ω') →
+      tebExtractReleaseAbsEntriesSyms? allowNested releasingAid Ω es = some (outSyms, projLinks, Ω') →
       tebStateHasTypedSym Ω' σ τ = true →
       tebStateHasTypedSym Ω σ τ = true ∨ ∃ ℓ, (ℓ, σ, τ) ∈ outSyms
-  | [], Ω, Ω', outSyms, σ, τ, hex, ht => by
+  | [], Ω, Ω', outSyms, projLinks, σ, τ, hex, ht => by
     simp only [tebExtractReleaseAbsEntriesSyms?, Option.some.injEq, Prod.mk.injEq] at hex
-    rcases hex with ⟨rfl, rfl⟩; exact .inl ht
-  | e :: es, Ω, Ω', outSyms, σ, τ, hex, ht => by
+    rcases hex with ⟨rfl, rfl, rfl⟩; exact .inl ht
+  | e :: es, Ω, Ω', outSyms, projLinks, σ, τ, hex, ht => by
     cases e with
     | borrowShr ℓ ty =>
-      rcases tebExtractReleaseAbsEntriesSyms?_hasTypedSym allowNested releasingAid es _ Ω' outSyms σ τ hex ht with h1 | h2
+      rcases tebExtractReleaseAbsEntriesSyms?_hasTypedSym allowNested releasingAid es _ Ω' outSyms projLinks σ τ hex ht with h1 | h2
       · rcases tebStateHasTypedSym_setAnon h1 with h0 | hbs
         · exact .inl h0
         · simp [tebValHasTypedSym] at hbs
@@ -1268,11 +1271,11 @@ theorem tebExtractReleaseAbsEntriesSyms?_hasTypedSym (allowNested : Bool) (relea
         rw [hty] at hex; dsimp only at hex
         split at hex <;> try contradiction
         rw [Option.map_eq_some_iff] at hex
-        rcases hex with ⟨⟨os, Ω_mid⟩, hex', hEq⟩
+        rcases hex with ⟨⟨os, pl, Ω_mid⟩, hex', hEq⟩
         simp only [Prod.mk.injEq] at hEq
-        rcases hEq with ⟨rfl, hΩ⟩
+        rcases hEq with ⟨rfl, rfl, hΩ⟩
         rw [← hΩ] at ht
-        rcases tebExtractReleaseAbsEntriesSyms?_hasTypedSym allowNested releasingAid es _ Ω_mid os σ τ hex' ht with h1 | h2
+        rcases tebExtractReleaseAbsEntriesSyms?_hasTypedSym allowNested releasingAid es _ Ω_mid os pl σ τ hex' ht with h1 | h2
         · have hdep : ∀ (Ω₁ : SymState),
               tebStateHasTypedSym (if ty.hasBorrows then { Ω₁ with abs := depositChildProjLoans releasingAid Ω.freshSym ty Ω₁.abs } else Ω₁) σ τ = true →
               tebStateHasTypedSym Ω₁ σ τ = true ∨ (σ = Ω.freshSym ∧ τ = ty) := by
@@ -1302,15 +1305,21 @@ theorem tebExtractReleaseAbsEntriesSyms?_hasTypedSym (allowNested : Bool) (relea
     | projBorrows σ_p ty_p R_p =>
       dsimp only [tebExtractReleaseAbsEntriesSyms?] at hex
       split at hex <;> try contradiction
-      rename_i Ω₁ hm
+      rename_i hm
+      rw [Option.map_eq_some_iff] at hex
+      rcases hex with ⟨⟨os, pl, Ω_mid⟩, hex', hEq⟩
+      simp only [Prod.mk.injEq] at hEq
+      rcases hEq with ⟨rfl, rfl, rfl⟩
       obtain ⟨A_anc, _, hA⟩ := dagPrep_findSome?_mem hm
       obtain ⟨idx, _, hidx⟩ := dagPrep_findSome?_mem hA
+      dsimp only [tebMatchProjBorrowsEntry?] at hidx
       split at hidx <;> try contradiction
       split at hidx <;> try contradiction
       split at hidx <;> try contradiction
       rename_i hcond
-      simp only [Option.some.injEq] at hidx; subst hidx
-      rcases tebExtractReleaseAbsEntriesSyms?_hasTypedSym allowNested releasingAid es _ Ω' outSyms σ τ hex ht with h1 | h2
+      simp only [Option.some.injEq, Prod.mk.injEq] at hidx
+      obtain ⟨_, hΩ₁⟩ := hidx; subst hΩ₁
+      rcases tebExtractReleaseAbsEntriesSyms?_hasTypedSym allowNested releasingAid es _ Ω_mid os pl σ τ hex' ht with h1 | h2
       · left
         have hA_mem : A_anc ∈ Ω.abs := List.mem_of_find?_eq_some (by
           simp only [Bool.and_eq_true, beq_iff_eq] at hcond; exact hcond.1.1.1.1)
@@ -1325,15 +1334,21 @@ theorem tebExtractReleaseAbsEntriesSyms?_hasTypedSym (allowNested : Bool) (relea
       | false =>
         dsimp only [tebExtractReleaseAbsEntriesSyms?] at hex
         split at hex <;> try contradiction
-        rename_i Ω₁ hm
+        rename_i hm
+        rw [Option.map_eq_some_iff] at hex
+        rcases hex with ⟨⟨os, pl, Ω_mid⟩, hex', hEq⟩
+        simp only [Prod.mk.injEq] at hEq
+        rcases hEq with ⟨rfl, rfl, rfl⟩
         obtain ⟨A_anc, _, hA⟩ := dagPrep_findSome?_mem hm
         obtain ⟨idx, _, hidx⟩ := dagPrep_findSome?_mem hA
+        dsimp only [tebMatchSymProjEntry?] at hidx
         split at hidx <;> try contradiction
         split at hidx <;> try contradiction
         split at hidx <;> try contradiction
         rename_i hcond
-        simp only [Option.some.injEq] at hidx; subst hidx
-        rcases tebExtractReleaseAbsEntriesSyms?_hasTypedSym allowNested releasingAid es _ Ω' outSyms σ τ hex ht with h1 | h2
+        simp only [Option.some.injEq, Prod.mk.injEq] at hidx
+        obtain ⟨_, hΩ₁⟩ := hidx; subst hΩ₁
+        rcases tebExtractReleaseAbsEntriesSyms?_hasTypedSym allowNested releasingAid es _ Ω_mid os pl σ τ hex' ht with h1 | h2
         · left
           have hA_mem : A_anc ∈ Ω.abs := List.mem_of_find?_eq_some (by
             simp only [Bool.and_eq_true, beq_iff_eq] at hcond; exact hcond.1.1.1.1)
@@ -1494,9 +1509,74 @@ theorem tebStateSameTyForSym_spec {Ω : SymState} {σ₀ : SymId} {ty₀ τ : Sy
   · exact tebValSameTyForSym_spec (hs.1.2 (u, v) hm) hv
   · exact tebEntrySameTyForSym_spec (hs.2 A hA e he) het
 
+/-- Guard ensuring `extractToAbsBackSyncAux?` avoids `symSliceAsArray` inside `evalSymValFn?`. -/
+def tebToAbsBackSyncAgreeOk (krate : Crate) (opaqueAdts : List TypeDeclId) (aliasFuel : Nat)
+    (Ω : SymState) : Nat → SymVal → List (List AbsProjEntry) → Bool
+  | 0, _, _ => true
+  | fuel' + 1, v, esL =>
+    match v with
+    | .box inner => tebToAbsBackSyncAgreeOk krate opaqueAdts aliasFuel Ω fuel' inner esL
+    | .borrowMut _ inner =>
+      match esL with
+      | es :: _ =>
+        match es with
+        | .borrowMut _ (.ignored ty) :: subEntries =>
+          if inner.hasNoLoansOrBorrows then
+            tebNoSliceAsArrayFn krate opaqueAdts aliasFuel Ω 32 inner ty
+          else match inner with
+          | .borrowMut ℓ_in inner' =>
+            match ty.stripPatterns, subEntries with
+            | .ref _ τ_o .Mut, .borrowMut ℓ_in' (.ignored ty_in) :: _ =>
+              if ℓ_in' == ℓ_in && (ty_in.eraseSlotTy == τ_o.eraseSlotTy) then
+                tebToAbsBackSyncAgreeOk krate opaqueAdts aliasFuel Ω fuel' (.borrowMut ℓ_in inner') [subEntries]
+              else true
+            | _, _ => true
+          | _ => true
+        | _ => true
+      | [] => true
+    | .tuple fs | .variant _ _ _ fs | .array _ fs | .slice _ fs =>
+      tebToAbsBackSyncListAgreeOk krate opaqueAdts aliasFuel Ω fuel' fs esL
+    | _ => true
+where
+  tebToAbsBackSyncListAgreeOk (krate : Crate) (opaqueAdts : List TypeDeclId) (aliasFuel : Nat)
+      (Ω : SymState) (fuel' : Nat) : List SymVal → List (List AbsProjEntry) → Bool
+    | [], _ => true
+    | f :: fs, esL =>
+      if tebToAbsBackSyncAgreeOk krate opaqueAdts aliasFuel Ω fuel' f esL then
+        match dagPrep_toAbsBackSyncRem? krate opaqueAdts Ω aliasFuel fuel' f esL with
+        | some esL₁ => tebToAbsBackSyncListAgreeOk krate opaqueAdts aliasFuel Ω fuel' fs esL₁
+        | none => true
+      else false
+
+/-- `[P1-3]` Guard ensuring `ReorgOneWithEnv` preserves `EnvStateAgree` across `evalSymValFn?`. -/
+def tebReorgStepAgreeOk (krate : Crate) (opaqueAdts : List TypeDeclId) (aliasFuel : Nat)
+    (Ω : SymState) : ReorgStep → Bool
+  | .endMutLoan h_loan h_bor =>
+    match h_loan, h_loan.read? Ω, h_bor.read? Ω with
+    | .absHole _ _ _, some (.loanMut _ ty), some (.borrowMut _ v_in) =>
+      tebNoSliceAsArrayFn krate opaqueAdts aliasFuel Ω 32 v_in ty
+    | _, _, _ => true
+  | .splitPendingMutBorrow h_loan h_bor _ _ | .splitPendingMutBorrowMulti h_loan h_bor _ =>
+    match h_loan, h_loan.read? Ω, h_bor.read? Ω with
+    | .absHole _ _ _, some (.loanMut _ ty_in), some (.borrowMut _ v_inner) =>
+      tebNoSliceAsArrayFn krate opaqueAdts aliasFuel Ω 32 v_inner ty_in
+    | _, _, _ => true
+  | _ => true
+
+/-- Check `tebReorgStepAgreeOk` along every step of a `ReorgStep` trace. -/
+def tebCheckReorgTraceAgree? (krate : Crate) (opaqueAdts : List TypeDeclId) (aliasFuel : Nat)
+    (Ω : SymState) : List ReorgStep → Bool
+  | [] => true
+  | step :: rest =>
+    if tebReorgStepAgreeOk krate opaqueAdts aliasFuel Ω step then
+      match applyReorgStep? krate opaqueAdts Ω step with
+      | some Ω' => tebCheckReorgTraceAgree? krate opaqueAdts aliasFuel Ω' rest
+      | none => false
+    else false
+
 /-- `[P1-3]` Guard ensuring `StateRelStepWithEnv` preserves `EnvStateAgree` across
-    `.splitProjTuple`, `.splitProjAdt`, and `.substSymB`. -/
-def tebStateRelStepAgreeOk (krate : Crate) (opaqueAdts : List TypeDeclId)
+    `.splitProjTuple`, `.splitProjAdt`, `.substSymB`, `.valToSym`, `.valToSymB`, and `.freshMutLoanAbs`. -/
+def tebStateRelStepAgreeOk (krate : Crate) (opaqueAdts : List TypeDeclId) (aliasFuel : Nat)
     (Ω : SymState) : StateRelStep → Bool
   | .splitProjTuple aid idx =>
     match Ω.findAbs? aid with
@@ -1525,6 +1605,31 @@ def tebStateRelStepAgreeOk (krate : Crate) (opaqueAdts : List TypeDeclId)
     match dagPrep_findSymBTy? Ω σ_old with
     | some ty => tebStateSameTyForSym Ω σ_old ty
     | none => false
+  | .valToSym h _ ty | .valToSymB h _ ty _ _ =>
+    match h.read? Ω with
+    | some v => tebNoSliceAsArrayFn krate opaqueAdts aliasFuel Ω 32 v ty
+    | none => true
+  | .freshMutLoanAbs h _ _ _ ty? =>
+    match h.read? Ω with
+    | some v =>
+      match ty?.orElse (fun _ => v.ty?) with
+      | some ty => tebNoSliceAsArrayFn krate opaqueAdts aliasFuel Ω 32 v ty
+      | none => true
+    | none => true
+  | .anonToAbs u aidBase regions =>
+    match Ω.getAnon? u with
+    | some v =>
+      match toAbs? krate opaqueAdts aidBase regions v none with
+      | some (As, _) => tebToAbsBackSyncAgreeOk krate opaqueAdts aliasFuel Ω 32 v (As.map RegionAbs.entries)
+      | none => true
+    | none => true
+  | .borToAbs h aidBase regions ty =>
+    match h.read? Ω with
+    | some v =>
+      match toAbs? krate opaqueAdts aidBase regions v (some ty) with
+      | some (As, _) => tebToAbsBackSyncAgreeOk krate opaqueAdts aliasFuel Ω 32 v (As.map RegionAbs.entries)
+      | none => true
+    | none => true
   | _ => true
 
 /-- Check `tebStateRelStepAgreeOk` along every step of a `StateRelStep` trace. -/
@@ -1532,7 +1637,7 @@ def tebCheckStateRelTraceAgree? (krate : Crate) (opaqueAdts : List TypeDeclId) (
     (Ω : SymState) : List StateRelStep → Bool
   | [] => true
   | step :: rest =>
-    if tebStateRelStepAgreeOk krate opaqueAdts Ω step then
+    if tebStateRelStepAgreeOk krate opaqueAdts aliasFuel Ω step then
       match checkStateRelStepWithEnv? krate opaqueAdts aliasFuel Ω step with
       | some Ω' => tebCheckStateRelTraceAgree? krate opaqueAdts aliasFuel Ω' rest
       | none => false
@@ -1546,11 +1651,11 @@ private theorem tebBindReleasedMutSyms?_congr {Eff : Effect.{0}} {krate : Crate}
         bindReleasedMutSyms? ctx m Γ₁ outSyms = r₁ →
         bindReleasedMutSyms? ctx m Γ₂ outSyms = r₂ →
         (r₁ = none ∧ r₂ = none) ∨
-        (∃ m₁ Γ₁' Γ₂', r₁ = some (m₁, Γ₁') ∧ r₂ = some (m₁, Γ₂') ∧
+        (∃ Γ₁' Γ₂', r₁ = some Γ₁' ∧ r₂ = some Γ₂' ∧
           EnvValsAgreePred (fun σ τ => P σ τ ∨ ∃ ℓ, (ℓ, σ, τ) ∈ outSyms) Γ₁' Γ₂')
   | [], Γ₁, Γ₂, hP, r₁, r₂, h1, h2 => by
     simp only [bindReleasedMutSyms?] at h1 h2; subst h1; subst h2
-    right; refine ⟨m, Γ₁, Γ₂, rfl, rfl, fun σ τ hm => ?_⟩
+    right; refine ⟨Γ₁, Γ₂, rfl, rfl, fun σ τ hm => ?_⟩
     rcases hm with h0 | ⟨ℓ, hc⟩
     · exact hP σ τ h0
     · cases hc
@@ -1561,10 +1666,10 @@ private theorem tebBindReleasedMutSyms?_congr {Eff : Effect.{0}} {krate : Crate}
     | some a =>
       rw [hm] at h1 h2; dsimp only at h1 h2
       have hP' := hP.insert σ₀ ty₀ a
-      rcases tebBindReleasedMutSyms?_congr ctx _ (fun σ τ => P σ τ ∨ (σ = σ₀ ∧ τ = ty₀))
-          rest hP' r₁ r₂ h1 h2 with ⟨rfl, rfl⟩ | ⟨m₁, Γ₁', Γ₂', rfl, rfl, hfin⟩
+      rcases tebBindReleasedMutSyms?_congr ctx m (fun σ τ => P σ τ ∨ (σ = σ₀ ∧ τ = ty₀))
+          rest hP' r₁ r₂ h1 h2 with ⟨rfl, rfl⟩ | ⟨Γ₁', Γ₂', rfl, rfl, hfin⟩
       · exact .inl ⟨rfl, rfl⟩
-      · right; refine ⟨m₁, Γ₁', Γ₂', rfl, rfl, fun σ τ hmem => hfin σ τ ?_⟩
+      · right; refine ⟨Γ₁', Γ₂', rfl, rfl, fun σ τ hmem => hfin σ τ ?_⟩
         rcases hmem with h0 | ⟨ℓ', hmem'⟩
         · exact .inl (.inl h0)
         · rcases List.mem_cons.mp hmem' with hEq | htl
@@ -1575,118 +1680,148 @@ private theorem tebFoldl_insertBack_congr {Eff : Effect.{0}} {krate : Crate} {fd
     {ctx : PolyTyCtx Eff krate fd} {α : Type _} (xs : List α)
     (step : SymExecEnv ctx → α → SymExecEnv ctx)
     (hstep : ∀ (a₁ a₂ : SymExecEnv ctx) (x : α),
-      a₁.slots = a₂.slots → a₁.backs = a₂.backs →
-      (step a₁ x).slots = (step a₂ x).slots ∧
+      a₁.backs = a₂.backs → a₁.innerOrigin = a₂.innerOrigin → a₁.usedOrigins = a₂.usedOrigins →
       (step a₁ x).backs = (step a₂ x).backs ∧
+      (step a₁ x).innerOrigin = (step a₂ x).innerOrigin ∧
+      (step a₁ x).usedOrigins = (step a₂ x).usedOrigins ∧
       (step a₁ x).vals = a₁.vals ∧
       (step a₂ x).vals = a₂.vals)
-    {e₁ e₂ : SymExecEnv ctx} (hs : e₁.slots = e₂.slots) (hb : e₁.backs = e₂.backs) :
-    (xs.foldl step e₁).slots = (xs.foldl step e₂).slots ∧
+    {e₁ e₂ : SymExecEnv ctx} (hb : e₁.backs = e₂.backs)
+    (hi : e₁.innerOrigin = e₂.innerOrigin) (hu : e₁.usedOrigins = e₂.usedOrigins) :
     (xs.foldl step e₁).backs = (xs.foldl step e₂).backs ∧
+    (xs.foldl step e₁).innerOrigin = (xs.foldl step e₂).innerOrigin ∧
+    (xs.foldl step e₁).usedOrigins = (xs.foldl step e₂).usedOrigins ∧
     (xs.foldl step e₁).vals = e₁.vals ∧
     (xs.foldl step e₂).vals = e₂.vals := by
   induction xs generalizing e₁ e₂ with
-  | nil => exact ⟨hs, hb, rfl, rfl⟩
+  | nil => exact ⟨hb, hi, hu, rfl, rfl⟩
   | cons x xs ih =>
     dsimp only [List.foldl_cons]
-    obtain ⟨h1, h2, h3, h4⟩ := hstep e₁ e₂ x hs hb
-    have ih' := ih h1 h2
-    exact ⟨ih'.1, ih'.2.1, ih'.2.2.1.trans h3, ih'.2.2.2.trans h4⟩
+    obtain ⟨h1, h2, h3, h4, h5⟩ := hstep e₁ e₂ x hb hi hu
+    have ih' := ih h1 h2 h3
+    exact ⟨ih'.1, ih'.2.1, ih'.2.2.1, ih'.2.2.2.1.trans h4, ih'.2.2.2.2.trans h5⟩
 
-private theorem tebExecEndAbsBack_congr {Eff : Effect.{0}} {krate : Crate} {fd : FunDecl}
+theorem tebExecEndAbsBack_congr {Eff : Effect.{0}} {krate : Crate} {fd : FunDecl}
     (ctx : PolyTyCtx Eff krate fd) (aid : AbsId)
-    (outSyms : List (LLBC.Loan × SymId × SymTy)) (childIds : List AbsId)
+    (outSyms : List (LLBC.Loan × SymId × SymTy))
+    (projLinks : List (AbsId × SymId × List RegionVar)) (childIds : List AbsId)
     {P : SymId → SymTy → Prop} {env₁ env₂ : SymExecEnv ctx}
-    (hs : env₁.slots = env₂.slots) (hb : env₁.backs = env₂.backs) (hv : EnvValsAgreePred P env₁.vals env₂.vals) :
-    ITreeRel (fun e₁ e₂ => e₁.slots = e₂.slots ∧ e₁.backs = e₂.backs ∧
+    (hb : env₁.backs = env₂.backs) (hi : env₁.innerOrigin = env₂.innerOrigin)
+    (hu : env₁.usedOrigins = env₂.usedOrigins) (hv : EnvValsAgreePred P env₁.vals env₂.vals) :
+    ITreeRel (fun e₁ e₂ => e₁.backs = e₂.backs ∧ e₁.innerOrigin = e₂.innerOrigin ∧
+        e₁.usedOrigins = e₂.usedOrigins ∧
         EnvValsAgreePred (fun σ τ => P σ τ ∨ ∃ ℓ, (ℓ, σ, τ) ∈ outSyms) e₁.vals e₂.vals)
-      (execEndAbsBack ctx aid outSyms childIds env₁)
-      (execEndAbsBack ctx aid outSyms childIds env₂) := by
+      (execEndAbsBack ctx aid outSyms projLinks childIds env₁)
+      (execEndAbsBack ctx aid outSyms projLinks childIds env₂) := by
   dsimp only [execEndAbsBack]
-  rw [hs, hb]
+  rw [hb]
   refine ITreeRel.bind (ITreeRel.refl_eq _) fun m₁ m₂ hm => ?_
   subst hm
-  rcases tebBindReleasedMutSyms?_congr ctx m₁ P outSyms hv _ _ rfl rfl with ⟨h1, h2⟩ | ⟨m'', Γ₁', Γ₂', h1, h2, hP'⟩
+  rcases tebBindReleasedMutSyms?_congr ctx m₁ P outSyms hv _ _ rfl rfl with ⟨h1, h2⟩ | ⟨Γ₁', Γ₂', h1, h2, hP'⟩
   · rw [h1, h2]; exact ITreeRel.ub _ _
   · rw [h1, h2]; dsimp only
-    split
-    · exact ITreeRel.pure ⟨rfl, by simp [SymExecEnv.removeBack, hb], hP'⟩
-    · have hf := tebFoldl_insertBack_congr childIds
-        (fun eAcc cid =>
-          let oldChildBack := eAcc.backs cid
-          eAcc.insertBack cid fun m_child => do
-            let m_routed ← env₂.backs aid (outSyms.foldl (fun acc (ℓ, σ, ty) =>
-              if ty.hasBorrows then
-                (ty.allRegions.eraseDups.filter (· != .erased)).foldl (fun acc₂ r =>
-                  match ty.giveBackSlotTy? [r] with
-                  | some ty_r =>
-                    match acc₂.getTyped? (.proj σ r) ty_r with
-                    | some a_r => acc₂.insert (.loanInner ℓ r) ty_r a_r
-                    | none => acc₂
-                  | none => acc₂) acc
-              else acc) m_child)
-            oldChildBack m_routed)
-        (fun a₁ a₂ cid hs' hb' =>
-          ⟨hs', by funext k; simp only [SymExecEnv.insertBack]; split <;> simp [hb'], rfl, rfl⟩)
-        (e₁ := { vals := Γ₁', slots := m'', backs := (env₁.removeBack aid).backs })
-        (e₂ := { vals := Γ₂', slots := m'', backs := (env₂.removeBack aid).backs })
-        rfl (by simp [SymExecEnv.removeBack, hb])
-      refine ITreeRel.pure ⟨hf.1, hf.2.1, ?_⟩
-      have hagree : ∀ (g1 g2 : SymValEnv ctx), g1 = Γ₁' → g2 = Γ₂' →
-          EnvValsAgreePred (fun σ τ => P σ τ ∨ ∃ ℓ, (ℓ, σ, τ) ∈ outSyms) g1 g2 := by
-        rintro _ _ rfl rfl; exact hP'
-      exact hagree _ _ hf.2.2.1 hf.2.2.2
+    have hfProj := tebFoldl_insertBack_congr projLinks
+      (fun eAcc (ancId, σ, R') =>
+        let m_proj : SlotValMap ctx := fun
+          | .proj σ' r => if σ' == σ && R'.contains r then m₁ (.proj σ' r) else none
+          | _ => none
+        eAcc.partialApplyMap ancId m_proj)
+      (fun a₁ a₂ ⟨ancId, σ, R'⟩ hb' hi' hu' =>
+        ⟨by funext k; simp only [SymExecEnv.partialApplyMap, SymExecEnv.insertBack]; split <;> simp [hb'],
+         hi', hu', rfl, rfl⟩)
+      (e₁ := { (env₁.removeBack aid) with vals := Γ₁' })
+      (e₂ := { (env₂.removeBack aid) with vals := Γ₂' })
+      (by funext k; dsimp only [SymExecEnv.removeBack, SymExecEnv.insertBack]; split <;> simp [hb]) hi hu
+    have hfChild := tebFoldl_insertBack_congr childIds
+      (fun eAcc cid =>
+        let m_edge : SlotValMap ctx := fun
+          | .edge p c k => if p == aid && c == cid then m₁ (.edge p c k) else none
+          | .outerToPipe ℓ r => m₁ (.outerToPipe ℓ r)
+          | _ => none
+        let routeProjToInner (m_c : SlotValMap ctx) : SlotValMap ctx :=
+          outSyms.foldl (fun acc (ℓ, σ, ty) =>
+            if ty.hasBorrows then
+              (ty.allRegions.eraseDups.filter (· != .erased)).foldl (fun acc₂ r =>
+                match ty.giveBackSlotTy? [r] with
+                | some ty_r =>
+                  match acc₂.getTyped? (.proj σ r) ty_r with
+                  | some a_r => acc₂.insert (.loanInner (env₁.innerOrigin ℓ) r) ty_r a_r
+                  | none => acc₂
+                | none => acc₂) acc
+            else acc) m_c
+        eAcc.preMapBack cid (fun m_c => m_edge.union (routeProjToInner m_c)))
+      (fun a₁ a₂ cid hb' hi' hu' =>
+        ⟨by funext k; simp only [SymExecEnv.preMapBack, SymExecEnv.insertBack]; split <;> simp [hb'],
+         hi', hu', rfl, rfl⟩)
+      hfProj.1 hfProj.2.1 hfProj.2.2.1
+    rw [hi] at hfChild ⊢
+    refine ITreeRel.pure ⟨hfChild.1, hfChild.2.1, hfChild.2.2.1, ?_⟩
+    have hagree : ∀ (g1 g2 : SymValEnv ctx), g1 = Γ₁' → g2 = Γ₂' →
+        EnvValsAgreePred (fun σ τ => P σ τ ∨ ∃ ℓ, (ℓ, σ, τ) ∈ outSyms) g1 g2 := by
+      rintro _ _ rfl rfl; exact hP'
+    exact hagree _ _ (hfChild.2.2.2.1.trans hfProj.2.2.2.1) (hfChild.2.2.2.2.trans hfProj.2.2.2.2)
+
+private theorem tebPreMapBack_ite_congr {Eff : Effect.{0}} {krate : Crate} {fd : FunDecl}
+    {ctx : PolyTyCtx Eff krate fd} (c : Bool) (aid : AbsId) (f : SlotValMap ctx → SlotValMap ctx)
+    {a₁ a₂ : SymExecEnv ctx} (hb : a₁.backs = a₂.backs) (hi : a₁.innerOrigin = a₂.innerOrigin)
+    (hu : a₁.usedOrigins = a₂.usedOrigins) :
+    (if c then a₁ else a₁.preMapBack aid f).backs = (if c then a₂ else a₂.preMapBack aid f).backs ∧
+    (if c then a₁ else a₁.preMapBack aid f).innerOrigin = (if c then a₂ else a₂.preMapBack aid f).innerOrigin ∧
+    (if c then a₁ else a₁.preMapBack aid f).usedOrigins = (if c then a₂ else a₂.preMapBack aid f).usedOrigins ∧
+    (if c then a₁ else a₁.preMapBack aid f).vals = a₁.vals ∧
+    (if c then a₂ else a₂.preMapBack aid f).vals = a₂.vals := by
+  cases c
+  · exact ⟨by funext k; dsimp only [SymExecEnv.preMapBack, SymExecEnv.insertBack]; split <;> simp [hb],
+      hi, hu, rfl, rfl⟩
+  · exact ⟨hb, hi, hu, rfl, rfl⟩
 
 private theorem tebPrePackBoxBacks_congr {Eff : Effect.{0}} {krate : Crate} {fd : FunDecl}
     (ctx : PolyTyCtx Eff krate fd) (abs : List RegionAbs) (σ σ' : SymId) (innerTy : SymTy)
-    {e₁ e₂ : SymExecEnv ctx} (hs : e₁.slots = e₂.slots) (hb : e₁.backs = e₂.backs) :
-    (prePackBoxBacks ctx abs σ σ' innerTy e₁).slots = (prePackBoxBacks ctx abs σ σ' innerTy e₂).slots ∧
+    {e₁ e₂ : SymExecEnv ctx}
+    (hb : e₁.backs = e₂.backs) (hi : e₁.innerOrigin = e₂.innerOrigin) (hu : e₁.usedOrigins = e₂.usedOrigins) :
     (prePackBoxBacks ctx abs σ σ' innerTy e₁).backs = (prePackBoxBacks ctx abs σ σ' innerTy e₂).backs ∧
+    (prePackBoxBacks ctx abs σ σ' innerTy e₁).innerOrigin = (prePackBoxBacks ctx abs σ σ' innerTy e₂).innerOrigin ∧
+    (prePackBoxBacks ctx abs σ σ' innerTy e₁).usedOrigins = (prePackBoxBacks ctx abs σ σ' innerTy e₂).usedOrigins ∧
     (prePackBoxBacks ctx abs σ σ' innerTy e₁).vals = e₁.vals ∧
-    (prePackBoxBacks ctx abs σ σ' innerTy e₂).vals = e₂.vals :=
-  tebFoldl_insertBack_congr abs _
-    (fun a₁ a₂ A hs' hb' => by
-      dsimp only
-      split
-      · exact ⟨hs', hb', rfl, rfl⟩
-      · exact ⟨hs', by funext k; simp only [SymExecEnv.insertBack]; split <;> simp [hb'], rfl, rfl⟩)
-    hs hb
+    (prePackBoxBacks ctx abs σ σ' innerTy e₂).vals = e₂.vals := by
+  dsimp only [prePackBoxBacks]
+  refine tebFoldl_insertBack_congr abs _ ?_ hb hi hu
+  intro _ _ A hb' hi' hu'
+  exact tebPreMapBack_ite_congr _ A.id _ hb' hi' hu'
 
 private theorem tebPrePackTupleBacks_congr {Eff : Effect.{0}} {krate : Crate} {fd : FunDecl}
     (ctx : PolyTyCtx Eff krate fd) (abs : List RegionAbs) (σ : SymId)
     (σs : List SymId) (elemTys : List SymTy) (origTup : rightProdType (elemTys.map ctx.carrier))
-    {e₁ e₂ : SymExecEnv ctx} (hs : e₁.slots = e₂.slots) (hb : e₁.backs = e₂.backs) :
-    (prePackTupleBacks ctx abs σ σs elemTys origTup e₁).slots = (prePackTupleBacks ctx abs σ σs elemTys origTup e₂).slots ∧
+    {e₁ e₂ : SymExecEnv ctx}
+    (hb : e₁.backs = e₂.backs) (hi : e₁.innerOrigin = e₂.innerOrigin) (hu : e₁.usedOrigins = e₂.usedOrigins) :
     (prePackTupleBacks ctx abs σ σs elemTys origTup e₁).backs = (prePackTupleBacks ctx abs σ σs elemTys origTup e₂).backs ∧
+    (prePackTupleBacks ctx abs σ σs elemTys origTup e₁).innerOrigin = (prePackTupleBacks ctx abs σ σs elemTys origTup e₂).innerOrigin ∧
+    (prePackTupleBacks ctx abs σ σs elemTys origTup e₁).usedOrigins = (prePackTupleBacks ctx abs σ σs elemTys origTup e₂).usedOrigins ∧
     (prePackTupleBacks ctx abs σ σs elemTys origTup e₁).vals = e₁.vals ∧
-    (prePackTupleBacks ctx abs σ σs elemTys origTup e₂).vals = e₂.vals :=
-  tebFoldl_insertBack_congr abs _
-    (fun a₁ a₂ A hs' hb' => by
-      dsimp only
-      split
-      · exact ⟨hs', hb', rfl, rfl⟩
-      · exact ⟨hs', by funext k; simp only [SymExecEnv.insertBack]; split <;> simp [hb'], rfl, rfl⟩)
-    hs hb
+    (prePackTupleBacks ctx abs σ σs elemTys origTup e₂).vals = e₂.vals := by
+  dsimp only [prePackTupleBacks]
+  refine tebFoldl_insertBack_congr abs _ ?_ hb hi hu
+  intro _ _ A hb' hi' hu'
+  exact tebPreMapBack_ite_congr _ A.id _ hb' hi' hu'
 
 private theorem tebPrePackAdtBacks_congr {Eff : Effect.{0}} {krate : Crate} {fd : FunDecl}
     (ctx : PolyTyCtx Eff krate fd) (abs : List RegionAbs) (σ : SymId)
     (id : TypeDeclId) (rs : List RegionVar) (ts : List SymTy) (cs : List Int) (trs : List SymTraitRef)
     (vid? : Option VariantId) (fieldTys : List SymTy) (origTup : rightProdType (fieldTys.map ctx.carrier))
     (fields : List (SymId × SymTy)) {e₁ e₂ : SymExecEnv ctx}
-    (hs : e₁.slots = e₂.slots) (hb : e₁.backs = e₂.backs) :
-    (prePackAdtBacks ctx abs σ id rs ts cs trs vid? fieldTys origTup fields e₁).slots =
-      (prePackAdtBacks ctx abs σ id rs ts cs trs vid? fieldTys origTup fields e₂).slots ∧
+    (hb : e₁.backs = e₂.backs) (hi : e₁.innerOrigin = e₂.innerOrigin) (hu : e₁.usedOrigins = e₂.usedOrigins) :
     (prePackAdtBacks ctx abs σ id rs ts cs trs vid? fieldTys origTup fields e₁).backs =
       (prePackAdtBacks ctx abs σ id rs ts cs trs vid? fieldTys origTup fields e₂).backs ∧
+    (prePackAdtBacks ctx abs σ id rs ts cs trs vid? fieldTys origTup fields e₁).innerOrigin =
+      (prePackAdtBacks ctx abs σ id rs ts cs trs vid? fieldTys origTup fields e₂).innerOrigin ∧
+    (prePackAdtBacks ctx abs σ id rs ts cs trs vid? fieldTys origTup fields e₁).usedOrigins =
+      (prePackAdtBacks ctx abs σ id rs ts cs trs vid? fieldTys origTup fields e₂).usedOrigins ∧
     (prePackAdtBacks ctx abs σ id rs ts cs trs vid? fieldTys origTup fields e₁).vals = e₁.vals ∧
-    (prePackAdtBacks ctx abs σ id rs ts cs trs vid? fieldTys origTup fields e₂).vals = e₂.vals :=
-  tebFoldl_insertBack_congr abs _
-    (fun a₁ a₂ A hs' hb' => by
-      dsimp only
-      split
-      · exact ⟨hs', hb', rfl, rfl⟩
-      · exact ⟨hs', by funext k; simp only [SymExecEnv.insertBack]; split <;> simp [hb'], rfl, rfl⟩)
-    hs hb
+    (prePackAdtBacks ctx abs σ id rs ts cs trs vid? fieldTys origTup fields e₂).vals = e₂.vals := by
+  dsimp only [prePackAdtBacks]
+  refine tebFoldl_insertBack_congr abs _ ?_ hb hi hu
+  intro _ _ A hb' hi' hu'
+  exact tebPreMapBack_ite_congr _ A.id _ hb' hi' hu'
 
 private theorem tebBindSymsRightProd?_isSome_iff {Eff : Effect.{0}} {krate : Crate} {fd : FunDecl}
     (ctx : PolyTyCtx Eff krate fd) :
@@ -1749,14 +1884,27 @@ private theorem tebBindSymsRightProd?_agree_of_list {Eff : Effect.{0}} {krate : 
   obtain ⟨Γ₂', h2⟩ := Option.isSome_iff_exists.mp his
   exact ⟨Γ₂', h2, bindSymsRightProd?_congr ctx P hP Γ₁' Γ₂' h1 h2⟩
 
+private theorem tebMintFreshLoan_agree {Eff : Effect.{0}} {krate : Crate} {fd : FunDecl}
+    {ctx : PolyTyCtx Eff krate fd} {e₁ e₂ : SymExecEnv ctx} (used : List LLBC.Loan) (ℓ : LLBC.Loan)
+    (hb : e₁.backs = e₂.backs) (hi : e₁.innerOrigin = e₂.innerOrigin) (hu : e₁.usedOrigins = e₂.usedOrigins) :
+    (e₁.mintFreshLoan used ℓ).backs = (e₂.mintFreshLoan used ℓ).backs ∧
+    (e₁.mintFreshLoan used ℓ).innerOrigin = (e₂.mintFreshLoan used ℓ).innerOrigin ∧
+    (e₁.mintFreshLoan used ℓ).usedOrigins = (e₂.mintFreshLoan used ℓ).usedOrigins ∧
+    (e₁.mintFreshLoan used ℓ).vals = e₁.vals ∧
+    (e₂.mintFreshLoan used ℓ).vals = e₂.vals := by
+  dsimp only [SymExecEnv.mintFreshLoan]
+  simp only [hi, hu, hb]
+  split <;> exact ⟨rfl, rfl, rfl, rfl, rfl⟩
+
 theorem extractReorgStepITree?_congr {Eff : Effect.{0}} {krate : Crate}
     {opaqueAdts : List TypeDeclId} {fd : FunDecl} (ctx : PolyTyCtx Eff krate fd)
     {Ω Ω' : SymState} {step : ReorgStep}
     {xf : SymExecEnv ctx → ITree (termE ⊕ₑ Eff) (SymExecEnv ctx)}
+    (hreorgAgree : tebReorgStepAgreeOk krate opaqueAdts ctx.aliasFuel Ω step = true)
     (hex : extractReorgStepITree? krate opaqueAdts ctx Ω step = some (Ω', xf))
     {env₁ env₂ : SymExecEnv ctx} (hagree : EnvStateAgree Ω env₁ env₂) :
     ITreeRel (EnvStateAgree Ω') (xf env₁) (xf env₂) := by
-  rcases hagree with ⟨hs, hb, hv⟩
+  rcases hagree with ⟨hb, hi, hu, hv⟩
   dsimp only [extractReorgStepITree?] at hex
   split at hex <;> try contradiction
   cases step with
@@ -1779,8 +1927,36 @@ theorem extractReorgStepITree?_congr {Eff : Effect.{0}} {krate : Crate}
       · exact tebSymHole_read?_hasTypedSym hbor (by simpa [tebValHasTypedSym] using coerceEndedMutVal_hasTypedSym hco hvo)
     cases h_loan with
     | symHole h₀ =>
+      dsimp only at hex
+      cases hl : (SymLoanTarget.symHole h₀).read? Ω <;> rw [hl] at hex <;> try contradiction
+      rename_i vl; cases vl <;> try contradiction
+      cases hbr : h_bor.read? Ω <;> rw [hbr] at hex <;> try contradiction
+      rename_i vb; cases vb <;> try contradiction
+      rename_i ℓ ty ℓ' v_in
       simp only [Option.some.injEq, Prod.mk.injEq] at hex; rcases hex with ⟨rfl, rfl⟩
-      exact ITreeRel.pure ⟨hs, hb, fun σ τ ht => hv σ τ (hmemΩ σ τ ht)⟩
+      dsimp only [endMutLoanLocalEnv]
+      cases ty with
+      | array elemTy len =>
+        cases v_in with
+        | sym σ τ' | symB σ τ' =>
+          cases τ' with
+          | slice elemTy' =>
+            have hv_eq : env₁.vals σ (.slice elemTy') = env₂.vals σ (.slice elemTy') :=
+              hv σ (.slice elemTy') (tebSymHole_read?_hasTypedSym hbr (by simp [tebValHasTypedSym]))
+            dsimp only; rw [hv_eq]
+            cases env₂.vals σ (.slice elemTy') with
+            | none => exact ITreeRel.ub _ _
+            | some a_sl =>
+              dsimp only
+              split
+              · split
+                · exact ITreeRel.pure ⟨hb, hi, hu, ((hv.insert _ _ _).insert _ _ _).mono fun s t ht =>
+                    .inl (.inl (hmemΩ s t ht))⟩
+                · exact ITreeRel.ub _ _
+              · exact ITreeRel.ub _ _
+          | _ => exact ITreeRel.pure ⟨hb, hi, hu, fun σ τ ht => hv σ τ (hmemΩ σ τ ht)⟩
+        | _ => exact ITreeRel.pure ⟨hb, hi, hu, fun σ τ ht => hv σ τ (hmemΩ σ τ ht)⟩
+      | _ => exact ITreeRel.pure ⟨hb, hi, hu, fun σ τ ht => hv σ τ (hmemΩ σ τ ht)⟩
     | absHole aid idx C =>
       dsimp only at hex
       cases hl : (SymLoanTarget.absHole aid idx C).read? Ω <;> rw [hl] at hex <;> try contradiction
@@ -1789,18 +1965,19 @@ theorem extractReorgStepITree?_congr {Eff : Effect.{0}} {krate : Crate}
       rename_i vb; cases vb <;> try contradiction
       rename_i ℓ ty ℓ' v_in
       simp only [Option.some.injEq, Prod.mk.injEq] at hex; rcases hex with ⟨rfl, rfl⟩
-      have hev := evalSymValFn?_congr (opaqueAdts := opaqueAdts) ctx Ω hv 32 v_in ty (fun σ τ₀ ht =>
+      dsimp only [tebReorgStepAgreeOk] at hreorgAgree; rw [hl, hbr] at hreorgAgree
+      have hev := evalSymValFn?_congr (opaqueAdts := opaqueAdts) ctx Ω hv 32 v_in ty hreorgAgree (fun σ τ₀ ht =>
         hv σ τ₀ (tebSymHole_read?_hasTypedSym hbr (by simpa [tebValHasTypedSym] using ht)))
       dsimp only; rw [hev]
       cases evalSymValFn? krate opaqueAdts ctx Ω env₂.vals 32 v_in ty with
       | none => exact ITreeRel.ub _ _
       | some a =>
-        exact ITreeRel.pure ⟨by simp [SymExecEnv.insertSlot, hs], by simp [SymExecEnv.insertSlot, hb],
-          fun σ τ ht => hv σ τ (hmemΩ σ τ ht)⟩
+        exact ITreeRel.pure ⟨by funext k; simp only [SymExecEnv.partialApplyKey, SymExecEnv.insertBack]; split <;> simp [hb],
+          hi, hu, fun σ τ ht => hv σ τ (hmemΩ σ τ ht)⟩
   | endShrLoan h_loan =>
     dsimp only at hex; simp only [Option.map_eq_some_iff, Prod.mk.injEq] at hex
     rcases hex with ⟨Ω₁, hr, rfl, rfl⟩
-    refine ITreeRel.pure ⟨hs, hb, fun σ τ ht => hv σ τ ?_⟩
+    refine ITreeRel.pure ⟨hb, hi, hu, fun σ τ ht => hv σ τ ?_⟩
     simp only [reorgEndShrLoan?] at hr
     cases hl : h_loan.read? Ω <;> rw [hl] at hr <;> try contradiction
     rename_i vl; cases vl <;> try contradiction
@@ -1811,7 +1988,7 @@ theorem extractReorgStepITree?_congr {Eff : Effect.{0}} {krate : Crate}
   | endShrBorHole h_bor =>
     dsimp only at hex; simp only [Option.map_eq_some_iff, Prod.mk.injEq] at hex
     rcases hex with ⟨Ω₁, hr, rfl, rfl⟩
-    refine ITreeRel.pure ⟨hs, hb, fun σ τ ht => hv σ τ ?_⟩
+    refine ITreeRel.pure ⟨hb, hi, hu, fun σ τ ht => hv σ τ ?_⟩
     simp only [reorgEndShrBorHole?] at hr; split at hr <;> try contradiction
     split at hr <;> try contradiction
     · split at hr <;> try contradiction
@@ -1822,23 +1999,34 @@ theorem extractReorgStepITree?_congr {Eff : Effect.{0}} {krate : Crate}
   | activateResBor h_loan h_bor =>
     dsimp only at hex; simp only [Option.map_eq_some_iff, Prod.mk.injEq] at hex
     rcases hex with ⟨Ω₁, hr, rfl, rfl⟩
-    refine ITreeRel.pure ⟨hs, hb, fun σ τ ht => hv σ τ ?_⟩
+    refine ITreeRel.pure ⟨hb, hi, hu, fun σ τ ht => hv σ τ ?_⟩
     simp only [reorgActivateResBor?] at hr; split at hr <;> try contradiction
     cases hl : h_loan.read? Ω <;> rw [hl] at hr <;> try contradiction
     rename_i vl; cases vl <;> try contradiction
     cases hb' : h_bor.read? Ω <;> rw [hb'] at hr <;> try contradiction
     rename_i vb; cases vb <;> try contradiction
-    rename_i ℓ v ℓ' ty; dsimp only at hr; split at hr <;> try contradiction
-    cases hw1 : h_bor.write? Ω (.bot (.ref .erased ty .Mut)) <;> rw [hw1] at hr <;> try contradiction
-    rename_i Ω_hw1; dsimp only at hr
-    cases hw2 : h_loan.write? Ω_hw1 v <;> rw [hw2] at hr <;> try contradiction
-    rename_i Ω_hw2; dsimp only at hr; split at hr <;> try contradiction
-    cases hw3 : h_bor.write? Ω (.borrowMut ℓ v) <;> rw [hw3] at hr <;> try contradiction
-    rcases tebSymHole_write?_hasTypedSym hr ht with h1 | hlmut
-    · rcases tebSymHole_write?_hasTypedSym hw3 h1 with h0 | hbm
-      · exact h0
-      · exact tebSymHole_read?_hasTypedSym hl (by simpa [tebValHasTypedSym] using hbm)
-    · simp [tebValHasTypedSym] at hlmut
+    rename_i ℓ v ℓ' ty_bor; dsimp only at hr; split at hr <;> try contradiction
+    split at hr <;> try contradiction
+    rename_i ty_loan v_bor hp
+    cases hw1 : h_bor.write? Ω (.bot (.ref .erased ty_bor .Mut)) with
+    | none => rw [hw1] at hr; cases hr
+    | some Ω_hw1 =>
+      rw [hw1] at hr; dsimp only at hr
+      cases hw2 : h_loan.write? Ω_hw1 v <;> rw [hw2] at hr <;> try contradiction
+      dsimp only at hr; split at hr <;> try contradiction
+      cases hw3 : h_bor.write? Ω (.borrowMut ℓ v_bor) with
+      | none => rw [hw3] at hr; cases hr
+      | some Ω_hw3 =>
+        rw [hw3] at hr; dsimp only at hr
+        rcases tebSymHole_write?_hasTypedSym hr ht with h1 | hlmut
+        · rcases tebSymHole_write?_hasTypedSym hw3 h1 with h0 | hbm
+          · exact h0
+          · have hvbor : tebValHasTypedSym σ τ v = true := by
+              rcases activateResBorPair?_spec hp with ⟨_, rfl⟩ | ⟨_, _, _, es, _, _, rfl, rfl, _⟩
+              · simpa [tebValHasTypedSym] using hbm
+              · simpa [tebValHasTypedSym] using hbm
+            exact tebSymHole_read?_hasTypedSym hl (by simpa [tebValHasTypedSym] using hvbor)
+        · simp [tebValHasTypedSym] at hlmut
   | expandSymTuple t =>
     dsimp only at hex
     cases hr : reorgExpandSymTuple? Ω t <;> rw [hr] at hex <;> try contradiction
@@ -1866,7 +2054,7 @@ theorem extractReorgStepITree?_congr {Eff : Effect.{0}} {krate : Crate}
       | some Γ₁' =>
         obtain ⟨Γ₂', hbs2, hagreeB⟩ := tebBindSymsRightProd?_agree_of_list ctx hv hbs
         rw [hbs2]
-        refine ITreeRel.pure ⟨hs, hb, fun s t ht => hagreeB s t ?_⟩
+        refine ITreeRel.pure ⟨hb, hi, hu, fun s t ht => hagreeB s t ?_⟩
         simp only [reorgExpandSymTuple?] at hr; split at hr <;> try contradiction
         rw [htr] at hr; dsimp only at hr; split at hr <;> try contradiction
         rcases tebLoanTarget_replaceWithVal?_hasTypedSym hr ht with h0 | hnew
@@ -1909,9 +2097,9 @@ theorem extractReorgStepITree?_congr {Eff : Effect.{0}} {krate : Crate}
         obtain ⟨Γ₂', hbs2, hagreeB⟩ := tebBindSymsRightProd?_agree_of_list ctx hv hbs
         rw [hbs2]
         have hpp := tebPrePackTupleBacks_congr ctx Ω₁.abs σ (Ω.freshSymsList elemTys.length) elemTys
-          (cast (ctx.carrier_tuple elemTys) a_tup) (e₁ := env₁.withVals (fun _ => Γ₁')) (e₂ := env₂.withVals (fun _ => Γ₂')) hs hb
-        refine ITreeRel.pure ⟨hpp.1, hpp.2.1, fun s t ht => ?_⟩
-        rw [hpp.2.2.1, hpp.2.2.2]
+          (cast (ctx.carrier_tuple elemTys) a_tup) (e₁ := env₁.withVals (fun _ => Γ₁')) (e₂ := env₂.withVals (fun _ => Γ₂')) hb hi hu
+        refine ITreeRel.pure ⟨hpp.1, hpp.2.1, hpp.2.2.1, fun s t ht => ?_⟩
+        rw [hpp.2.2.2.1, hpp.2.2.2.2]
         apply hagreeB s t
         simp only [reorgExpandSymBTuple?] at hr; split at hr <;> try contradiction
         rw [htr] at hr; dsimp only at hr; split at hr <;> try contradiction
@@ -1967,7 +2155,7 @@ theorem extractReorgStepITree?_congr {Eff : Effect.{0}} {krate : Crate}
       cases var? with
       | none =>
         dsimp only
-        cases hu : ctx.adtCodec.unpackStruct? id rs ts cs trs fieldTys a_adt with
+        cases hunpack : ctx.adtCodec.unpackStruct? id rs ts cs trs fieldTys a_adt with
         | none => exact ITreeRel.ub _ _
         | some tup =>
           dsimp only
@@ -1982,10 +2170,10 @@ theorem extractReorgStepITree?_congr {Eff : Effect.{0}} {krate : Crate}
             rw [hbs2]; exact ITreeRel.ub _ _
           | some Γ₁' =>
             obtain ⟨Γ₂', hbs2, hagreeB⟩ := tebBindSymsRightProd?_agree_of_list ctx hv hbs
-            rw [hbs2]; exact ITreeRel.pure ⟨hs, hb, fun s t ht => hagreeB s t (hmemΩ' s t ht)⟩
+            rw [hbs2]; exact ITreeRel.pure ⟨hb, hi, hu, fun s t ht => hagreeB s t (hmemΩ' s t ht)⟩
       | some vid =>
         dsimp only
-        cases hu : ctx.adtCodec.unpackVariant? id rs ts cs trs a_adt with
+        cases hunpack : ctx.adtCodec.unpackVariant? id rs ts cs trs a_adt with
         | none => exact ITreeRel.ub _ _
         | some varRes =>
           rcases varRes with ⟨_, _, ⟨fts, tup⟩⟩
@@ -2001,7 +2189,7 @@ theorem extractReorgStepITree?_congr {Eff : Effect.{0}} {krate : Crate}
             rw [hbs2]; exact ITreeRel.ub _ _
           | some Γ₁' =>
             obtain ⟨Γ₂', hbs2, hagreeB⟩ := tebBindSymPairsTyped?_agree_of_list ctx hv hbs
-            rw [hbs2]; exact ITreeRel.pure ⟨hs, hb, fun s t ht => hagreeB s t (hmemΩ' s t ht)⟩
+            rw [hbs2]; exact ITreeRel.pure ⟨hb, hi, hu, fun s t ht => hagreeB s t (hmemΩ' s t ht)⟩
   | expandSymBStruct t =>
     dsimp only at hex
     cases hr : reorgExpandSymBStruct? krate opaqueAdts Ω t <;> rw [hr] at hex <;> try contradiction
@@ -2053,7 +2241,7 @@ theorem extractReorgStepITree?_congr {Eff : Effect.{0}} {krate : Crate}
       cases var? with
       | none =>
         dsimp only
-        cases hu : ctx.adtCodec.unpackStruct? id rs ts cs trs fieldTys a_adt with
+        cases hunpack : ctx.adtCodec.unpackStruct? id rs ts cs trs fieldTys a_adt with
         | none => exact ITreeRel.ub _ _
         | some tup =>
           dsimp only
@@ -2071,13 +2259,13 @@ theorem extractReorgStepITree?_congr {Eff : Effect.{0}} {krate : Crate}
             rw [hbs2]
             have hpp := tebPrePackAdtBacks_congr ctx Ω₁.abs σ id rs ts cs trs none fieldTys tup
               ((Ω.freshSymsList fieldTys.length).zip fieldTys)
-              (e₁ := env₁.withVals (fun _ => Γ₁')) (e₂ := env₂.withVals (fun _ => Γ₂')) hs hb
-            refine ITreeRel.pure ⟨hpp.1, hpp.2.1, fun s t ht => ?_⟩
-            rw [hpp.2.2.1, hpp.2.2.2]; exact hagreeB s t (hmemΩ' s t ht)
+              (e₁ := env₁.withVals (fun _ => Γ₁')) (e₂ := env₂.withVals (fun _ => Γ₂')) hb hi hu
+            refine ITreeRel.pure ⟨hpp.1, hpp.2.1, hpp.2.2.1, fun s t ht => ?_⟩
+            rw [hpp.2.2.2.1, hpp.2.2.2.2]; exact hagreeB s t (hmemΩ' s t ht)
       | some p =>
         rcases p with ⟨vid, _⟩
         dsimp only
-        cases hu : ctx.adtCodec.unpackVariant? id rs ts cs trs a_adt with
+        cases hunpack : ctx.adtCodec.unpackVariant? id rs ts cs trs a_adt with
         | none => exact ITreeRel.ub _ _
         | some varRes =>
           rcases varRes with ⟨_, _, ⟨fts, tup⟩⟩
@@ -2096,9 +2284,9 @@ theorem extractReorgStepITree?_congr {Eff : Effect.{0}} {krate : Crate}
             rw [hbs2]
             have hpp := tebPrePackAdtBacks_congr ctx Ω₁.abs σ id rs ts cs trs (some vid) fts tup
               ((Ω.freshSymsList fieldTys.length).zip fieldTys)
-              (e₁ := env₁.withVals (fun _ => Γ₁')) (e₂ := env₂.withVals (fun _ => Γ₂')) hs hb
-            refine ITreeRel.pure ⟨hpp.1, hpp.2.1, fun s t ht => ?_⟩
-            rw [hpp.2.2.1, hpp.2.2.2]; exact hagreeB s t (hmemΩ' s t ht)
+              (e₁ := env₁.withVals (fun _ => Γ₁')) (e₂ := env₂.withVals (fun _ => Γ₂')) hb hi hu
+            refine ITreeRel.pure ⟨hpp.1, hpp.2.1, hpp.2.2.1, fun s t ht => ?_⟩
+            rw [hpp.2.2.2.1, hpp.2.2.2.2]; exact hagreeB s t (hmemΩ' s t ht)
   | expandSymBox t =>
     dsimp only at hex
     cases hr : reorgExpandSymBox? Ω t <;> rw [hr] at hex <;> try contradiction
@@ -2113,7 +2301,7 @@ theorem extractReorgStepITree?_congr {Eff : Effect.{0}} {krate : Crate}
     cases env₂.vals σ (.box innerTy) with
     | none => exact ITreeRel.ub _ _
     | some a_box =>
-      refine ITreeRel.pure ⟨hs, hb, ?_⟩
+      refine ITreeRel.pure ⟨hb, hi, hu, ?_⟩
       apply (hv.insert Ω.freshSym innerTy _).mono
       intro s t ht
       simp only [reorgExpandSymBox?] at hr; split at hr <;> try contradiction
@@ -2142,9 +2330,9 @@ theorem extractReorgStepITree?_congr {Eff : Effect.{0}} {krate : Crate}
     | some a_box =>
       have hpp := tebPrePackBoxBacks_congr ctx Ω₁.abs σ Ω.freshSym innerTy
         (e₁ := env₁.insertVal Ω.freshSym innerTy (cast (ctx.carrier_box innerTy) a_box))
-        (e₂ := env₂.insertVal Ω.freshSym innerTy (cast (ctx.carrier_box innerTy) a_box)) hs hb
-      refine ITreeRel.pure ⟨hpp.1, hpp.2.1, ?_⟩
-      rw [hpp.2.2.1, hpp.2.2.2]
+        (e₂ := env₂.insertVal Ω.freshSym innerTy (cast (ctx.carrier_box innerTy) a_box)) hb hi hu
+      refine ITreeRel.pure ⟨hpp.1, hpp.2.1, hpp.2.2.1, ?_⟩
+      rw [hpp.2.2.2.1, hpp.2.2.2.2]
       apply (hv.insert Ω.freshSym innerTy _).mono
       intro s t ht
       simp only [reorgExpandSymBBox?] at hr; split at hr <;> try contradiction
@@ -2177,7 +2365,14 @@ theorem extractReorgStepITree?_congr {Eff : Effect.{0}} {krate : Crate}
     cases env₂.vals σ (.ref ρ innerTy .Mut) with
     | none => exact ITreeRel.ub _ _
     | some a_ref =>
-      refine ITreeRel.pure ⟨hs, by funext k; simp only [SymExecEnv.insertBack, SymExecEnv.insertVal]; split <;> simp [hb], ?_⟩
+      have hm := tebMintFreshLoan_agree Ω.allLoans Ω.freshLoan
+        (e₁ := env₁.insertVal Ω.freshSym innerTy (cast (ctx.carrier_ref ρ innerTy .Mut) a_ref))
+        (e₂ := env₂.insertVal Ω.freshSym innerTy (cast (ctx.carrier_ref ρ innerTy .Mut) a_ref))
+        hb hi hu
+      refine ITreeRel.pure ⟨by funext k; dsimp only [SymExecEnv.insertBack]; split; rfl; exact congrFun hm.1 k,
+        hm.2.1, hm.2.2.1, ?_⟩
+      dsimp only [SymExecEnv.insertBack]
+      rw [hm.2.2.2.1, hm.2.2.2.2]
       apply (hv.insert Ω.freshSym innerTy _).mono
       intro s t ht
       simp only [reorgExpandSymRefMut?] at hr; split at hr <;> try contradiction
@@ -2195,6 +2390,7 @@ theorem extractReorgStepITree?_congr {Eff : Effect.{0}} {krate : Crate}
   | expandSymRefShr t =>
     dsimp only at hex
     cases hr : reorgExpandSymRefShr? Ω t <;> rw [hr] at hex <;> try contradiction
+    rename_i Ω_end
     cases htr : t.read? Ω <;> rw [htr] at hex <;> try contradiction
     rename_i vt; cases vt <;> try contradiction
     rename_i σ ty_t; cases ty_t <;> try contradiction
@@ -2206,85 +2402,145 @@ theorem extractReorgStepITree?_congr {Eff : Effect.{0}} {krate : Crate}
     cases env₂.vals σ (.ref ρ innerTy .Shared) with
     | none => exact ITreeRel.ub _ _
     | some a_ref =>
-      refine ITreeRel.pure ⟨hs, hb, ?_⟩
-      apply (hv.insert Ω.freshSym innerTy _).mono
-      intro s t ht
-      simp only [reorgExpandSymRefShr?] at hr; split at hr <;> try contradiction
-      rw [htr] at hr; dsimp only at hr; split at hr <;> try contradiction
-      simp only [Option.map_eq_some_iff] at hr
-      rcases hr with ⟨Ω₁, hrep, rfl⟩
-      rcases tebStateHasTypedSym_pushAbs ht with h2 | ⟨e, he, het⟩
-      · simp only [tebStateHasTypedSym, Bool.or_eq_true, List.any_eq_true] at h2
-        have hfrom1 : tebStateHasTypedSym Ω₁ s t = true ∨ (s = Ω.freshSym ∧ t = innerTy) := by
-          rcases h2 with hlocan | ⟨A', hA', e', he', he'T⟩
-          · exact .inl (by simp only [tebStateHasTypedSym, Bool.or_eq_true, List.any_eq_true]; exact .inl hlocan)
-          · obtain ⟨A, hA, rfl⟩ := List.mem_map.mp hA'
-            rcases tebExpandSymRefShrInEntries_hasTypedSym σ Ω.freshSym ρ innerTy s t A.entries he' he'T with ⟨e, he, het⟩ | hm
-            · exact .inl (by simp only [tebStateHasTypedSym, Bool.or_eq_true, List.any_eq_true]; exact .inr ⟨A, hA, e, he, het⟩)
-            · exact .inr hm
-        rcases hfrom1 with h1 | hm
-        · rcases tebLoanTarget_replaceWithVal?_hasTypedSym hrep h1 with h0 | hbsh
-          · exact .inl h0
-          · simp [tebValHasTypedSym] at hbsh
-        · exact .inr hm
-      · rcases List.mem_cons.mp he with rfl | htl
-        · simp [tebEntryHasTypedSym] at het
-        · simp only [List.mem_singleton] at htl; subst htl
-          simp only [tebEntryHasTypedSym] at het
-          exact .inr (tebVal_mkSym_hasTypedSym Ω.freshSym s innerTy t het)
+      have hmemShr : ∀ s t, tebStateHasTypedSym Ω_end s t = true →
+          tebStateHasTypedSym Ω s t = true ∨ (s = Ω.freshSym ∧ t = innerTy) := by
+        intro s t ht
+        simp only [reorgExpandSymRefShr?] at hr; split at hr <;> try contradiction
+        rw [htr] at hr; dsimp only at hr; split at hr <;> try contradiction
+        simp only [Option.map_eq_some_iff] at hr
+        rcases hr with ⟨Ω₁, hrep, rfl⟩
+        rcases tebStateHasTypedSym_pushAbs ht with h2 | ⟨e, he, het⟩
+        · simp only [tebStateHasTypedSym, Bool.or_eq_true, List.any_eq_true] at h2
+          have hfrom1 : tebStateHasTypedSym Ω₁ s t = true ∨ (s = Ω.freshSym ∧ t = innerTy) := by
+            rcases h2 with hlocan | ⟨A', hA', e', he', he'T⟩
+            · exact .inl (by simp only [tebStateHasTypedSym, Bool.or_eq_true, List.any_eq_true]; exact .inl hlocan)
+            · obtain ⟨A, hA, rfl⟩ := List.mem_map.mp hA'
+              rcases tebExpandSymRefShrInEntries_hasTypedSym σ Ω.freshSym ρ innerTy s t A.entries he' he'T with ⟨e, he, het⟩ | hm
+              · exact .inl (by simp only [tebStateHasTypedSym, Bool.or_eq_true, List.any_eq_true]; exact .inr ⟨A, hA, e, he, het⟩)
+              · exact .inr hm
+          rcases hfrom1 with h1 | hm
+          · rcases tebLoanTarget_replaceWithVal?_hasTypedSym hrep h1 with h0 | hbsh
+            · exact .inl h0
+            · simp [tebValHasTypedSym] at hbsh
+          · exact .inr hm
+        · rcases List.mem_cons.mp he with rfl | htl
+          · simp [tebEntryHasTypedSym] at het
+          · simp only [List.mem_singleton] at htl; subst htl
+            simp only [tebEntryHasTypedSym] at het
+            exact .inr (tebVal_mkSym_hasTypedSym Ω.freshSym s innerTy t het)
+      have hm := tebMintFreshLoan_agree Ω.allLoans Ω.freshLoan
+        (e₁ := env₁.insertVal Ω.freshSym innerTy (cast (ctx.carrier_ref ρ innerTy .Shared) a_ref))
+        (e₂ := env₂.insertVal Ω.freshSym innerTy (cast (ctx.carrier_ref ρ innerTy .Shared) a_ref))
+        hb hi hu
+      dsimp only
+      split
+      · have hf := tebFoldl_insertBack_congr Ω.abs
+          (fun envAcc A =>
+            if (A.entries.foldl (fun (acc : List RegionVar) e =>
+              match e with
+              | .projLoans σ' _ R | .symProj σ' _ R true =>
+                if σ' == σ then acc ++ R.filter (fun r => innerTy.containsRegion r && (innerTy.giveBackSlotTy? [r]).isSome)
+                else acc
+              | _ => acc) []).isEmpty then envAcc
+            else envAcc.preMapBack A.id (fun m_in =>
+              (A.entries.foldl (fun (acc : List RegionVar) e =>
+                match e with
+                | .projLoans σ' _ R | .symProj σ' _ R true =>
+                  if σ' == σ then acc ++ R.filter (fun r => innerTy.containsRegion r && (innerTy.giveBackSlotTy? [r]).isSome)
+                  else acc
+                | _ => acc) []).foldl (fun acc r => acc.erase (.proj Ω.freshSym r)) m_in))
+          (fun _ _ A hb' hi' hu' => tebPreMapBack_ite_congr _ A.id _ hb' hi' hu')
+          hm.1 hm.2.1 hm.2.2.1
+        refine ITreeRel.pure ⟨hf.1, hf.2.1, hf.2.2.1, ?_⟩
+        have hv12 := (hv.insert Ω.freshSym innerTy (cast (ctx.carrier_ref ρ innerTy .Shared) a_ref)).mono hmemShr
+        intro s t ht
+        have h1 := congrFun (congrArg SymValEnv.sym (hf.2.2.2.1.trans hm.2.2.2.1)) s
+        have h2 := congrFun (congrArg SymValEnv.sym (hf.2.2.2.2.trans hm.2.2.2.2)) s
+        exact (congrArg (fun f => f t) h1).trans ((hv12 s t ht).trans (congrArg (fun f => f t) h2).symm)
+      · refine ITreeRel.pure ⟨hm.1, hm.2.1, hm.2.2.1, ?_⟩
+        rw [hm.2.2.2.1, hm.2.2.2.2]
+        exact (hv.insert Ω.freshSym innerTy _).mono hmemShr
   | splitPendingMutBorrow h_loan h_bor pipeId R_reg =>
     dsimp only at hex
-    cases hr : reorgSplitPendingMutBorrow? Ω h_loan h_bor pipeId R_reg <;> rw [hr] at hex <;> try contradiction
-    cases hl : h_loan.read? Ω <;> rw [hl] at hex <;> try contradiction
-    rename_i vl; cases vl <;> try contradiction
-    cases hb' : h_bor.read? Ω <;> rw [hb'] at hex <;> try contradiction
-    rename_i vb; cases vb <;> try contradiction
-    rename_i ℓ ty_in ℓ' v_inner
-    simp only [Option.some.injEq, Prod.mk.injEq] at hex; rcases hex with ⟨rfl, rfl⟩
-    have hev := evalSymValFn?_congr (opaqueAdts := opaqueAdts) ctx Ω hv 32 v_inner ty_in (fun s t ht =>
-      hv s t (tebSymHole_read?_hasTypedSym hb' (by simpa [tebValHasTypedSym] using ht)))
-    dsimp only; rw [hev]
-    cases evalSymValFn? krate opaqueAdts ctx Ω env₂.vals 32 v_inner ty_in with
-    | none => exact ITreeRel.ub _ _
-    | some a =>
-      refine ITreeRel.pure ⟨by simp [SymExecEnv.insertBack, SymExecEnv.insertSlot, hs],
-        by funext k; simp only [SymExecEnv.insertBack, SymExecEnv.insertSlot]; split <;> simp [hb],
-        fun s t ht => hv s t ?_⟩
-      simp only [reorgSplitPendingMutBorrow?] at hr
-      cases h_loan with
-      | symHole _ => cases hr
-      | absHole oId idx C =>
-        cases C with
-        | hole =>
-          dsimp only at hr; rw [hl, hb'] at hr; dsimp only at hr; split at hr <;> try contradiction
-          cases hw1 : h_bor.write? Ω (.bot (.ref .erased ty_in .Mut)) <;> rw [hw1] at hr <;> try contradiction
-          rename_i Ω₁; dsimp only at hr; split at hr <;> try contradiction
-          cases hw2 : (SymLoanTarget.absHole oId idx .hole).replaceWithVal? Ω₁ (splitPendingByTy R_reg v_inner ty_in).1 <;>
-            rw [hw2] at hr <;> try contradiction
-          rename_i Ω₂; dsimp only at hr
-          cases hAp : Ω₂.findAbs? pipeId <;> rw [hAp] at hr <;> try contradiction
-          rename_i Ap; dsimp only at hr; split at hr <;> try contradiction
-          injection hr with hEq; subst hEq
-          rename_i hc1 _ hc2
-          simp only [Bool.and_eq_true] at hc1
-          have hokSP := hc1.1.1.2
-          have hmem2 : tebStateHasTypedSym Ω₂ s t = true ∨ tebValHasTypedSym s t v_inner = true := by
-            rcases tebStateHasTypedSym_updateAbsEntries ht with h2 | ⟨e', he', het⟩
-            · exact .inl h2
-            · rcases List.mem_append.mp he' with hAp' | hnew
-              · exact .inl (by
-                  simp only [tebStateHasTypedSym, Bool.or_eq_true, List.any_eq_true]
-                  exact .inr ⟨Ap, List.mem_of_find?_eq_some hAp, e', hAp', het⟩)
-              · exact .inr (tebSplitPendingByTy_hasTypedSym R_reg v_inner ty_in s t hokSP (.inr ⟨e', hnew, het⟩))
-          rcases hmem2 with h2 | hv_in
-          · rcases tebLoanTarget_replaceWithVal?_hasTypedSym hw2 h2 with h1 | h1'
-            · rcases tebSymHole_write?_hasTypedSym hw1 h1 with h0 | hbot
-              · exact h0
-              · simp [tebValHasTypedSym] at hbot
-            · exact tebSymHole_read?_hasTypedSym hb' (by
-                simpa [tebValHasTypedSym] using tebSplitPendingByTy_hasTypedSym R_reg v_inner ty_in s t hokSP (.inl h1'))
-          · exact tebSymHole_read?_hasTypedSym hb' (by simpa [tebValHasTypedSym] using hv_in)
-        | _ => cases hr
+    cases h_loan with
+    | symHole _ => cases hex
+    | absHole outerId idx C =>
+      cases C with
+      | hole =>
+        cases hr : reorgSplitPendingMutBorrow? Ω (.absHole outerId idx .hole) h_bor pipeId R_reg <;> rw [hr] at hex <;> try contradiction
+        cases hl : (SymLoanTarget.absHole outerId idx .hole).read? Ω <;> rw [hl] at hex <;> try contradiction
+        rename_i vl; cases vl <;> try contradiction
+        cases hb' : h_bor.read? Ω <;> rw [hb'] at hex <;> try contradiction
+        rename_i vb; cases vb <;> try contradiction
+        rename_i ℓ ty_in ℓ' v_inner
+        dsimp only at hex
+        simp only [Option.some.injEq, Prod.mk.injEq] at hex; rcases hex with ⟨rfl, rfl⟩
+        dsimp only [tebReorgStepAgreeOk] at hreorgAgree; rw [hl, hb'] at hreorgAgree
+        have hev := evalSymValFn?_congr (opaqueAdts := opaqueAdts) ctx Ω hv 32 v_inner ty_in hreorgAgree (fun s t ht =>
+          hv s t (tebSymHole_read?_hasTypedSym hb' (by simpa [tebValHasTypedSym] using ht)))
+        dsimp only; rw [hev]
+        cases evalSymValFn? krate opaqueAdts ctx Ω env₂.vals 32 v_inner ty_in with
+        | none => exact ITreeRel.ub _ _
+        | some a =>
+          let mkEnv : SymExecEnv ctx → SymExecEnv ctx := fun env =>
+            let env_pa := env.partialApplyKey outerId (.loan ℓ) ty_in a
+            if (splitPendingByTy R_reg v_inner ty_in).1.hasBorrows then
+              env_pa.postMapBack outerId
+                (fun m_out => (splitPendingOuterMap ctx R_reg v_inner ty_in a).union m_out)
+            else env_pa
+          have hback_pa : (env₁.partialApplyKey outerId (.loan ℓ) ty_in a).backs =
+              (env₂.partialApplyKey outerId (.loan ℓ) ty_in a).backs := by
+            funext k; simp only [SymExecEnv.partialApplyKey, SymExecEnv.insertBack]; split <;> simp [hb]
+          have hmkB : (mkEnv env₁).backs = (mkEnv env₂).backs := by
+            dsimp only [mkEnv]; split
+            · funext k; simp only [SymExecEnv.postMapBack, SymExecEnv.insertBack]; split <;> simp [hback_pa]
+            · exact hback_pa
+          have hmkI1 : (mkEnv env₁).innerOrigin = env₁.innerOrigin := by dsimp only [mkEnv]; split <;> rfl
+          have hmkI2 : (mkEnv env₂).innerOrigin = env₂.innerOrigin := by dsimp only [mkEnv]; split <;> rfl
+          have hmkU1 : (mkEnv env₁).usedOrigins = env₁.usedOrigins := by dsimp only [mkEnv]; split <;> rfl
+          have hmkU2 : (mkEnv env₂).usedOrigins = env₂.usedOrigins := by dsimp only [mkEnv]; split <;> rfl
+          have hmkV1 : (mkEnv env₁).vals = env₁.vals := by dsimp only [mkEnv]; split <;> rfl
+          have hmkV2 : (mkEnv env₂).vals = env₂.vals := by dsimp only [mkEnv]; split <;> rfl
+          change ITreeRel (EnvStateAgree _)
+            (pure ((mkEnv env₁).postMapBack pipeId (splitPendingPostMap ctx (env₁.innerOrigin ℓ) R_reg v_inner ty_in)))
+            (pure ((mkEnv env₂).postMapBack pipeId (splitPendingPostMap ctx (env₂.innerOrigin ℓ) R_reg v_inner ty_in)))
+          refine ITreeRel.pure ⟨by rw [hi]; funext k; dsimp only [SymExecEnv.postMapBack, SymExecEnv.insertBack]; split <;> simp [hmkB],
+            by dsimp only [SymExecEnv.postMapBack, SymExecEnv.insertBack]; rw [hmkI1, hmkI2, hi],
+            by dsimp only [SymExecEnv.postMapBack, SymExecEnv.insertBack]; rw [hmkU1, hmkU2, hu],
+            fun s t ht => by
+              rw [show ((mkEnv env₁).postMapBack pipeId (splitPendingPostMap ctx (env₁.innerOrigin ℓ) R_reg v_inner ty_in)).vals = env₁.vals from hmkV1,
+                show ((mkEnv env₂).postMapBack pipeId (splitPendingPostMap ctx (env₂.innerOrigin ℓ) R_reg v_inner ty_in)).vals = env₂.vals from hmkV2]
+              apply hv s t
+              simp only [reorgSplitPendingMutBorrow?] at hr
+              rw [hl, hb'] at hr; dsimp only at hr; split at hr <;> try contradiction
+              cases hw1 : h_bor.write? Ω (.bot (.ref .erased ty_in .Mut)) <;> rw [hw1] at hr <;> try contradiction
+              rename_i Ω₁; dsimp only at hr; split at hr <;> try contradiction
+              cases hw2 : (SymLoanTarget.absHole outerId idx .hole).replaceWithVal? Ω₁ (splitPendingByTy R_reg v_inner ty_in).1 <;>
+                rw [hw2] at hr <;> try contradiction
+              rename_i Ω₂; dsimp only at hr
+              cases hAp : Ω₂.findAbs? pipeId <;> rw [hAp] at hr <;> try contradiction
+              rename_i Ap; dsimp only at hr; split at hr <;> try contradiction
+              injection hr with hEq; subst hEq
+              rename_i hc1 _ hc2
+              simp only [Bool.and_eq_true] at hc1
+              have hokSP := hc1.1.1.1.2
+              have hmem2 : tebStateHasTypedSym Ω₂ s t = true ∨ tebValHasTypedSym s t v_inner = true := by
+                rcases tebStateHasTypedSym_updateAbsEntries ht with h2 | ⟨e', he', het⟩
+                · exact .inl h2
+                · rcases List.mem_append.mp he' with hAp' | hnew
+                  · exact .inl (by
+                      simp only [tebStateHasTypedSym, Bool.or_eq_true, List.any_eq_true]
+                      exact .inr ⟨Ap, List.mem_of_find?_eq_some hAp, e', hAp', het⟩)
+                  · exact .inr (tebSplitPendingByTy_hasTypedSym R_reg v_inner ty_in s t hokSP (.inr ⟨e', hnew, het⟩))
+              rcases hmem2 with h2 | hv_in
+              · rcases tebLoanTarget_replaceWithVal?_hasTypedSym hw2 h2 with h1 | h1'
+                · rcases tebSymHole_write?_hasTypedSym hw1 h1 with h0 | hbot
+                  · exact h0
+                  · simp [tebValHasTypedSym] at hbot
+                · exact tebSymHole_read?_hasTypedSym hb' (by
+                    simpa [tebValHasTypedSym] using tebSplitPendingByTy_hasTypedSym R_reg v_inner ty_in s t hokSP (.inl h1'))
+              · exact tebSymHole_read?_hasTypedSym hb' (by simpa [tebValHasTypedSym] using hv_in)⟩
+      | _ => cases hex
   | splitPendingMutBorrowMulti h_loan h_bor targets =>
     dsimp only at hex
     cases hr : reorgSplitPendingMutBorrowMulti? Ω h_loan h_bor targets <;> rw [hr] at hex <;> try contradiction
@@ -2300,23 +2556,42 @@ theorem extractReorgStepITree?_congr {Eff : Effect.{0}} {krate : Crate}
         rename_i vb; cases vb <;> try contradiction
         rename_i ℓ ty_in ℓ' v_inner
         simp only [Option.some.injEq, Prod.mk.injEq] at hex; rcases hex with ⟨rfl, rfl⟩
-        have hev := evalSymValFn?_congr (opaqueAdts := opaqueAdts) ctx Ω hv 32 v_inner ty_in (fun s t ht =>
+        dsimp only [tebReorgStepAgreeOk] at hreorgAgree; rw [hl, hb'] at hreorgAgree
+        have hev := evalSymValFn?_congr (opaqueAdts := opaqueAdts) ctx Ω hv 32 v_inner ty_in hreorgAgree (fun s t ht =>
           hv s t (tebSymHole_read?_hasTypedSym hb' (by simpa [tebValHasTypedSym] using ht)))
         dsimp only; rw [hev]
         cases evalSymValFn? krate opaqueAdts ctx Ω env₂.vals 32 v_inner ty_in with
         | none => exact ITreeRel.ub _ _
         | some a =>
+          let mkEnv₁ : SymExecEnv ctx → SymExecEnv ctx := fun env =>
+            let R_all := targets.flatMap SplitPendingTarget.R_reg
+            let vo := (splitPendingByTyDag R_all v_inner ty_in).1
+            let env_pa := env.partialApplyKey outerId (.loan ℓ) ty_in a
+            if vo.hasBorrows then
+              env_pa.postMapBack outerId
+                (fun m_out => (splitPendingOuterMap ctx R_all v_inner ty_in a).union m_out)
+            else env_pa
+          have hback_pa : (env₁.partialApplyKey outerId (.loan ℓ) ty_in a).backs =
+              (env₂.partialApplyKey outerId (.loan ℓ) ty_in a).backs := by
+            funext k; simp only [SymExecEnv.partialApplyKey, SymExecEnv.insertBack]; split <;> simp [hb]
+          have hmkB : (mkEnv₁ env₁).backs = (mkEnv₁ env₂).backs := by
+            dsimp only [mkEnv₁]; split
+            · funext k; simp only [SymExecEnv.postMapBack, SymExecEnv.insertBack]; split <;> simp [hback_pa]
+            · exact hback_pa
+          have hmkI1 : (mkEnv₁ env₁).innerOrigin = env₁.innerOrigin := by dsimp only [mkEnv₁]; split <;> rfl
+          have hmkI2 : (mkEnv₁ env₂).innerOrigin = env₂.innerOrigin := by dsimp only [mkEnv₁]; split <;> rfl
+          have hmkU1 : (mkEnv₁ env₁).usedOrigins = env₁.usedOrigins := by dsimp only [mkEnv₁]; split <;> rfl
+          have hmkU2 : (mkEnv₁ env₂).usedOrigins = env₂.usedOrigins := by dsimp only [mkEnv₁]; split <;> rfl
+          have hmkV1 : (mkEnv₁ env₁).vals = env₁.vals := by dsimp only [mkEnv₁]; split <;> rfl
+          have hmkV2 : (mkEnv₁ env₂).vals = env₂.vals := by dsimp only [mkEnv₁]; split <;> rfl
           have hbf := tebFoldl_insertBack_congr targets
             (fun envAcc t =>
-              let oldPipe := envAcc.backs t.pipeId
-              envAcc.insertBack t.pipeId fun m => do
-                let m₁ ← oldPipe m
-                pure (splitPendingRelay ctx ℓ t.R_reg v_inner ty_in m₁))
-            (fun a₁ a₂ t hs' hb' =>
-              ⟨hs', by funext k; simp only [SymExecEnv.insertBack]; split <;> simp [hb'], rfl, rfl⟩)
-            (e₁ := env₁.insertSlot (.loan ℓ) ty_in a)
-            (e₂ := env₂.insertSlot (.loan ℓ) ty_in a)
-            (by simp [SymExecEnv.insertSlot, hs]) (by simp [SymExecEnv.insertSlot, hb])
+              envAcc.postMapBack t.pipeId
+                (splitPendingPostMap ctx (env₁.innerOrigin ℓ) t.R_reg v_inner ty_in))
+            (fun a₁ a₂ t hb'' hi'' hu'' =>
+              ⟨by funext k; simp only [SymExecEnv.postMapBack, SymExecEnv.insertBack]; split <;> simp [hb''],
+               hi'', hu'', rfl, rfl⟩)
+            hmkB (by rw [hmkI1, hmkI2, hi]) (by rw [hmkU1, hmkU2, hu])
           have hmemΩ' : ∀ s t, tebStateHasTypedSym Ω_end s t = true → tebStateHasTypedSym Ω s t = true := by
             intro s t ht
             simp only [reorgSplitPendingMutBorrowMulti?] at hr
@@ -2324,7 +2599,7 @@ theorem extractReorgStepITree?_congr {Eff : Effect.{0}} {krate : Crate}
             split at hr <;> try contradiction
             rename_i hc
             simp only [Bool.and_eq_true, List.all_eq_true] at hc
-            have hokSP := hc.1.2
+            have hokSP := hc.1.1.2
             cases hw1 : h_bor.write? Ω (.bot (.ref .erased ty_in .Mut)) <;> rw [hw1] at hr <;> try contradiction
             rename_i Ω₁; dsimp only at hr; split at hr <;> try contradiction
             cases hw2 : (SymLoanTarget.absHole outerId idx .hole).replaceWithVal? Ω₁
@@ -2354,28 +2629,25 @@ theorem extractReorgStepITree?_congr {Eff : Effect.{0}} {krate : Crate}
               · exact tebSymHole_read?_hasTypedSym hb' (by
                   simpa [tebValHasTypedSym] using tebSplitPendingByTyDag_hasTypedSym _ v_inner ty_in s t hokSP (.inl h1'))
             · exact tebSymHole_read?_hasTypedSym hb' (by simpa [tebValHasTypedSym] using hv_in)
-          have hagreeV : ∀ (g1 g2 : SymValEnv ctx), g1 = env₁.vals → g2 = env₂.vals →
-              EnvValsAgreePred (fun s t => tebStateHasTypedSym Ω_end s t = true) g1 g2 := by
-            rintro _ _ rfl rfl; exact fun s t ht => hv s t (hmemΩ' s t ht)
-          dsimp only; split
-          · exact ITreeRel.pure ⟨hbf.1, hbf.2.1, hagreeV _ _ hbf.2.2.1 hbf.2.2.2⟩
-          · refine ITreeRel.pure ⟨hbf.1, ?_, hagreeV _ _ hbf.2.2.1 hbf.2.2.2⟩
-            funext k; dsimp only [SymExecEnv.insertBack]
-            split
-            · funext m; exact congrArg (fun fn => fn >>= fun m₁ => pure (splitPendingRelay ctx ℓ _ v_inner ty_in m₁))
-                (congrFun (congrFun hbf.2.1 outerId) m)
-            · exact congrFun hbf.2.1 k
+          dsimp only
+          change ITreeRel (EnvStateAgree Ω_end)
+            (pure (targets.foldl (fun envAcc t => envAcc.postMapBack t.pipeId (splitPendingPostMap ctx (env₁.innerOrigin ℓ) t.R_reg v_inner ty_in)) (mkEnv₁ env₁)))
+            (pure (targets.foldl (fun envAcc t => envAcc.postMapBack t.pipeId (splitPendingPostMap ctx (env₂.innerOrigin ℓ) t.R_reg v_inner ty_in)) (mkEnv₁ env₂)))
+          rw [hi] at hbf ⊢
+          refine ITreeRel.pure ⟨hbf.1, hbf.2.1, hbf.2.2.1, fun s t ht => ?_⟩
+          rw [hbf.2.2.2.1, hbf.2.2.2.2, hmkV1, hmkV2]
+          exact hv s t (hmemΩ' s t ht)
       | _ => contradiction
   | endAbsFlat aid =>
     dsimp only at hex
     cases hA : Ω.findAbs? aid <;> rw [hA] at hex <;> try contradiction
     rename_i A; dsimp only at hex; split at hex <;> try contradiction
     rw [Option.map_eq_some_iff] at hex
-    rcases hex with ⟨⟨outSyms, Ω''⟩, hexR, hEq⟩
+    rcases hex with ⟨⟨outSyms, projLinks, Ω''⟩, hexR, hEq⟩
     injection hEq with h1 h2; subst h1; subst h2
-    refine ITreeRel.mono (fun e₁ e₂ h => ⟨h.1, h.2.1, fun s t ht => h.2.2 s t ?_⟩)
-      (tebExecEndAbsBack_congr ctx aid outSyms [] hs hb hv)
-    rcases tebExtractReleaseAbsEntriesSyms?_hasTypedSym false aid A.entries (Ω.removeAbs aid) Ω'' outSyms s t hexR ht with hrm | hout
+    refine ITreeRel.mono (fun e₁ e₂ h => ⟨h.1, h.2.1, h.2.2.1, fun s t ht => h.2.2.2 s t ?_⟩)
+      (tebExecEndAbsBack_congr ctx aid outSyms projLinks [] hb hi hu hv)
+    rcases tebExtractReleaseAbsEntriesSyms?_hasTypedSym false aid A.entries (Ω.removeAbs aid) Ω'' outSyms projLinks s t hexR ht with hrm | hout
     · exact .inl (tebStateHasTypedSym_removeAbs hrm)
     · exact .inr hout
   | endAbsDag aid =>
@@ -2383,13 +2655,13 @@ theorem extractReorgStepITree?_congr {Eff : Effect.{0}} {krate : Crate}
     cases hA : Ω.findAbs? aid <;> rw [hA] at hex <;> try contradiction
     rename_i A; dsimp only at hex; split at hex <;> try contradiction
     rw [Option.map_eq_some_iff] at hex
-    rcases hex with ⟨⟨outSyms, Ω_mid⟩, hexR, hEq⟩
+    rcases hex with ⟨⟨outSyms, projLinks, Ω_mid⟩, hexR, hEq⟩
     injection hEq with h1 h2; subst h1; subst h2
-    refine ITreeRel.mono (fun e₁ e₂ h => ⟨h.1, h.2.1, fun s t ht => h.2.2 s t ?_⟩)
-      (tebExecEndAbsBack_congr ctx aid outSyms _ hs hb hv)
+    refine ITreeRel.mono (fun e₁ e₂ h => ⟨h.1, h.2.1, h.2.2.1, fun s t ht => h.2.2.2 s t ?_⟩)
+      (tebExecEndAbsBack_congr ctx aid outSyms projLinks _ hb hi hu hv)
     dsimp only at ht
     rw [tebStateHasTypedSym_removeParentAll] at ht
-    rcases tebExtractReleaseAbsEntriesSyms?_hasTypedSym true aid A.entries (Ω.removeAbs aid) Ω_mid outSyms s t hexR ht with hrm | hout
+    rcases tebExtractReleaseAbsEntriesSyms?_hasTypedSym true aid A.entries (Ω.removeAbs aid) Ω_mid outSyms projLinks s t hexR ht with hrm | hout
     · exact .inl (tebStateHasTypedSym_removeAbs hrm)
     · exact .inr hout
 
@@ -2397,15 +2669,19 @@ theorem extractReorgTraceITree?_congr {Eff : Effect.{0}} {krate : Crate}
     {opaqueAdts : List TypeDeclId} {fd : FunDecl} (ctx : PolyTyCtx Eff krate fd) :
     ∀ {tr : List ReorgStep} {Ω Ω' : SymState}
       {xf : SymExecEnv ctx → ITree (termE ⊕ₑ Eff) (SymExecEnv ctx)},
+      tebCheckReorgTraceAgree? krate opaqueAdts ctx.aliasFuel Ω tr = true →
       extractReorgTraceITree? krate opaqueAdts ctx Ω tr = some (Ω', xf) →
       ∀ {env₁ env₂ : SymExecEnv ctx}, EnvStateAgree Ω env₁ env₂ →
         ITreeRel (EnvStateAgree Ω') (xf env₁) (xf env₂)
-  | [], Ω, Ω', xf, hex, env₁, env₂, hagree => by
+  | [], Ω, Ω', xf, _, hex, env₁, env₂, hagree => by
     simp only [extractReorgTraceITree?] at hex
     split at hex <;> try contradiction
     simp only [Option.some.injEq, Prod.mk.injEq] at hex; rcases hex with ⟨rfl, rfl⟩
     exact ITreeRel.pure hagree
-  | step :: rest, Ω, Ω', xf, hex, env₁, env₂, hagree => by
+  | step :: rest, Ω, Ω', xf, hok, hex, env₁, env₂, hagree => by
+    dsimp only [tebCheckReorgTraceAgree?] at hok
+    split at hok <;> try contradiction
+    rename_i hstepOk
     dsimp only [extractReorgTraceITree?] at hex
     cases hs : extractReorgStepITree? krate opaqueAdts ctx Ω step with
     | none => rw [hs] at hex; cases hex
@@ -2414,6 +2690,124 @@ theorem extractReorgTraceITree?_congr {Eff : Effect.{0}} {krate : Crate}
       rw [hs, Option.map_eq_some_iff] at hex
       rcases hex with ⟨⟨Ω₂, xf₂⟩, hrest, hEq⟩
       injection hEq with h1 h2; subst h1; subst h2
-      exact ITreeRel.bind (extractReorgStepITree?_congr ctx hs hagree) fun e₁ e₂ h1 =>
-        extractReorgTraceITree?_congr ctx hrest h1
+      have hchk1 : applyReorgStep? krate opaqueAdts Ω step = some Ω₁ := by
+        dsimp only [extractReorgStepITree?] at hs
+        split at hs <;> try contradiction
+        cases step with
+        | endAbsFlat aid =>
+          dsimp only at hs
+          cases hA : Ω.findAbs? aid <;> rw [hA] at hs <;> try contradiction
+          rename_i A; dsimp only at hs; split at hs <;> try contradiction
+          rename_i hcond
+          rw [Option.map_eq_some_iff] at hs
+          rcases hs with ⟨⟨os, pl, Ωm⟩, hexR, hEq⟩
+          injection hEq with heq1 _
+          dsimp only [applyReorgStep?, reorgEndAbsFlat?]; rw [hA]; dsimp only
+          simp only [hcond, ↓reduceIte, ← heq1]
+          exact tebExtractReleaseAbsEntriesSyms?_to_releaseAbsEntries? false aid A.entries (Ω.removeAbs aid) Ωm os pl hexR
+        | endAbsDag aid =>
+          dsimp only at hs
+          cases hA : Ω.findAbs? aid <;> rw [hA] at hs <;> try contradiction
+          rename_i A; dsimp only at hs; split at hs <;> try contradiction
+          rename_i hcond
+          rw [Option.map_eq_some_iff] at hs
+          rcases hs with ⟨⟨os, pl, Ωm⟩, hexR, hEq⟩
+          injection hEq with heq1 _
+          dsimp only [applyReorgStep?, reorgEndAbsDag?]; rw [hA]; dsimp only
+          simp only [hcond, ↓reduceIte, ← heq1, Option.map_eq_some_iff]
+          exact ⟨Ωm, tebExtractReleaseAbsEntriesSyms?_to_releaseAbsEntries? true aid A.entries (Ω.removeAbs aid) Ωm os pl hexR, rfl⟩
+        | endMutLoan h_loan h_bor =>
+          dsimp only [applyReorgStep?]; dsimp only at hs
+          cases hr : reorgEndMutLoan? Ω h_loan h_bor with
+          | none => rw [hr] at hs; simp at hs
+          | some Ωr =>
+            rw [hr] at hs
+            cases hl : h_loan.read? Ω with
+            | none => rw [hl] at hs; simp at hs
+            | some v_l =>
+              rw [hl] at hs
+              cases hb' : h_bor.read? Ω with
+              | none => rw [hb'] at hs; simp at hs
+              | some v_b =>
+                rw [hb'] at hs
+                cases v_l <;> cases v_b <;> try (simp at hs; done)
+                cases h_loan <;>
+                  (simp only [Option.some.injEq, Prod.mk.injEq] at hs; rcases hs with ⟨rfl, _⟩; rfl)
+        | endShrLoan h_loan =>
+          dsimp only [applyReorgStep?]; dsimp only at hs
+          rw [Option.map_eq_some_iff] at hs; rcases hs with ⟨_, hs', hEq⟩; cases hEq; exact hs'
+        | endShrBorHole h_bor =>
+          dsimp only [applyReorgStep?]; dsimp only at hs
+          rw [Option.map_eq_some_iff] at hs; rcases hs with ⟨_, hs', hEq⟩; cases hEq; exact hs'
+        | activateResBor h_loan h_bor =>
+          dsimp only [applyReorgStep?]; dsimp only at hs
+          rw [Option.map_eq_some_iff] at hs; rcases hs with ⟨_, hs', hEq⟩; cases hEq; exact hs'
+        | expandSymTuple t =>
+          dsimp only [applyReorgStep?]; dsimp only at hs
+          cases hr : reorgExpandSymTuple? Ω t <;> rw [hr] at hs <;> try contradiction
+          cases ht : t.read? Ω <;> rw [ht] at hs <;> try contradiction
+          split at hs <;> try contradiction
+          simp only [Option.some.injEq, Prod.mk.injEq] at hs; rcases hs with ⟨rfl, _⟩; assumption
+        | expandSymBTuple t =>
+          dsimp only [applyReorgStep?]; dsimp only at hs
+          cases hr : reorgExpandSymBTuple? Ω t <;> rw [hr] at hs <;> try contradiction
+          cases ht : t.read? Ω <;> rw [ht] at hs <;> try contradiction
+          split at hs <;> try contradiction
+          split at hs <;> try contradiction
+          simp only [Option.some.injEq, Prod.mk.injEq] at hs; rcases hs with ⟨rfl, _⟩; assumption
+        | expandSymStruct t =>
+          dsimp only [applyReorgStep?]; dsimp only at hs
+          cases hr : reorgExpandSymStruct? krate opaqueAdts Ω t <;> rw [hr] at hs <;> try contradiction
+          cases ht : t.read? Ω <;> rw [ht] at hs <;> try contradiction
+          split at hs <;> try contradiction
+          split at hs <;> try contradiction
+          simp only [Option.some.injEq, Prod.mk.injEq] at hs; rcases hs with ⟨rfl, _⟩; assumption
+        | expandSymBStruct t =>
+          dsimp only [applyReorgStep?]; dsimp only at hs
+          cases hr : reorgExpandSymBStruct? krate opaqueAdts Ω t <;> rw [hr] at hs <;> try contradiction
+          cases ht : t.read? Ω <;> rw [ht] at hs <;> try contradiction
+          split at hs <;> try contradiction
+          split at hs <;> try contradiction
+          split at hs <;> try contradiction
+          simp only [Option.some.injEq, Prod.mk.injEq] at hs; rcases hs with ⟨rfl, _⟩; assumption
+        | expandSymBox t =>
+          dsimp only [applyReorgStep?]; dsimp only at hs
+          cases hr : reorgExpandSymBox? Ω t <;> rw [hr] at hs <;> try contradiction
+          cases ht : t.read? Ω <;> rw [ht] at hs <;> try contradiction
+          split at hs <;> try contradiction
+          simp only [Option.some.injEq, Prod.mk.injEq] at hs; rcases hs with ⟨rfl, _⟩; assumption
+        | expandSymBBox t =>
+          dsimp only [applyReorgStep?]; dsimp only at hs
+          cases hr : reorgExpandSymBBox? Ω t <;> rw [hr] at hs <;> try contradiction
+          cases ht : t.read? Ω <;> rw [ht] at hs <;> try contradiction
+          split at hs <;> try contradiction
+          split at hs <;> try contradiction
+          simp only [Option.some.injEq, Prod.mk.injEq] at hs; rcases hs with ⟨rfl, _⟩; assumption
+        | expandSymRefMut h =>
+          dsimp only [applyReorgStep?]; dsimp only at hs
+          cases hr : reorgExpandSymRefMut? Ω h <;> rw [hr] at hs <;> try contradiction
+          cases hh : h.read? Ω <;> rw [hh] at hs <;> try contradiction
+          split at hs <;> try contradiction
+          simp only [Option.some.injEq, Prod.mk.injEq] at hs; rcases hs with ⟨rfl, _⟩; assumption
+        | expandSymRefShr t =>
+          dsimp only [applyReorgStep?]; dsimp only at hs
+          cases hr : reorgExpandSymRefShr? Ω t <;> rw [hr] at hs <;> try contradiction
+          cases ht : t.read? Ω <;> rw [ht] at hs <;> try contradiction
+          split at hs <;> try contradiction
+          simp only [Option.some.injEq, Prod.mk.injEq] at hs; rcases hs with ⟨rfl, _⟩; assumption
+        | splitPendingMutBorrow h_loan h_bor pipeId R_reg =>
+          dsimp only [applyReorgStep?]; dsimp only at hs
+          cases hr : reorgSplitPendingMutBorrow? Ω h_loan h_bor pipeId R_reg <;> rw [hr] at hs <;> try contradiction
+          cases h_loan <;> try contradiction
+          split at hs <;> try contradiction
+          simp only [Option.some.injEq, Prod.mk.injEq] at hs; rcases hs with ⟨rfl, _⟩; assumption
+        | splitPendingMutBorrowMulti h_loan h_bor targets =>
+          dsimp only [applyReorgStep?]; dsimp only at hs
+          cases hr : reorgSplitPendingMutBorrowMulti? Ω h_loan h_bor targets <;> rw [hr] at hs <;> try contradiction
+          cases h_loan <;> try contradiction
+          split at hs <;> try contradiction
+          simp only [Option.some.injEq, Prod.mk.injEq] at hs; rcases hs with ⟨rfl, _⟩; assumption
+      rw [hchk1] at hok
+      exact ITreeRel.bind (extractReorgStepITree?_congr ctx hstepOk hs hagree) fun e₁ e₂ h1 =>
+        extractReorgTraceITree?_congr ctx hok hrest h1
 

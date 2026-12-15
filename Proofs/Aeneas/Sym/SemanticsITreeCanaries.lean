@@ -78,31 +78,23 @@ private theorem idU64Cert :
       have hinfC : inferSigSlots? emptySemCrate 64 idU64Fd = some contract.info :=
         hcInfo ▸ hinfInit
       have hcRet : contract.retVal = .sym 1 u64Sym := by
-        have hret0 : ((mkInitSymResult? emptySemCrate idU64Fd).bind
-            (fun r => checkFinalSymDag? emptySemCrate r Ω_end)).map (·.2.retVal) =
-            some (.sym 1 u64Sym) := by cbv
-        rw [hres, hfin] at hret0; exact Option.some.inj hret0
+        have h0 : ((mkInitSymResult? emptySemCrate idU64Fd).bind (fun r => checkFinalSymDag? emptySemCrate r Ω_end)).map (·.2.retVal) = some (.sym 1 u64Sym) := by cbv
+        rw [hres, hfin] at h0; exact Option.some.inj h0
       have hcOut : contract.info.sig.output = u64Sym := by
-        have hout0 : ((mkInitSymResult? emptySemCrate idU64Fd).bind
-            (fun r => checkFinalSymDag? emptySemCrate r Ω_end)).map (·.2.info.sig.output) =
-            some u64Sym := by cbv
-        rw [hres, hfin] at hout0; exact Option.some.inj hout0
+        have h0 : ((mkInitSymResult? emptySemCrate idU64Fd).bind (fun r => checkFinalSymDag? emptySemCrate r Ω_end)).map (·.2.info.sig.output) = some u64Sym := by cbv
+        rw [hres, hfin] at h0; exact Option.some.inj h0
       have hcIn : initRes.info.sig.inputs = [u64Sym] := by
-        have hin0 : (mkInitSymResult? emptySemCrate idU64Fd).map (·.info.sig.inputs) = some [u64Sym] := by cbv
-        rw [hres] at hin0; exact Option.some.inj hin0
+        have h0 : (mkInitSymResult? emptySemCrate idU64Fd).map (·.info.sig.inputs) = some [u64Sym] := by cbv
+        rw [hres] at h0; exact Option.some.inj h0
       have hcPar : initRes.paramVals = [.sym 1 u64Sym] := by
-        have hp0 : (mkInitSymResult? emptySemCrate idU64Fd).map (·.paramVals) = some [.sym 1 u64Sym] := by cbv
-        rw [hres] at hp0; exact Option.some.inj hp0
+        have h0 : (mkInitSymResult? emptySemCrate idU64Fd).map (·.paramVals) = some [.sym 1 u64Sym] := by cbv
+        rw [hres] at h0; exact Option.some.inj h0
       have hcMut : contract.info.sig.hasNonStaticMutSignature = false := by
-        have hm0 : ((mkInitSymResult? emptySemCrate idU64Fd).bind
-            (fun r => checkFinalSymDag? emptySemCrate r Ω_end)).map
-            (·.2.info.sig.hasNonStaticMutSignature) = some false := by cbv
-        rw [hres, hfin] at hm0; exact Option.some.inj hm0
+        have h0 : ((mkInitSymResult? emptySemCrate idU64Fd).bind (fun r => checkFinalSymDag? emptySemCrate r Ω_end)).map (·.2.info.sig.hasNonStaticMutSignature) = some false := by cbv
+        rw [hres, hfin] at h0; exact Option.some.inj h0
       have hcOrd : contract.info.outlivesDagOrder = [] := by
-        have ho0 : ((mkInitSymResult? emptySemCrate idU64Fd).bind
-            (fun r => checkFinalSymDag? emptySemCrate r Ω_end)).map
-            (·.2.info.outlivesDagOrder) = some [] := by cbv
-        rw [hres, hfin] at ho0; exact Option.some.inj ho0
+        have h0 : ((mkInitSymResult? emptySemCrate idU64Fd).bind (fun r => checkFinalSymDag? emptySemCrate r Ω_end)).map (·.2.info.outlivesDagOrder) = some [] := by cbv
+        rw [hres, hfin] at h0; exact Option.some.inj h0
       have hpb1 : PlaceBoundsOk initRes.state (SymPlace.ofLocal 1) :=
         PlaceBoundsOk.of_no_index (checkPlaceDerefPrefixInit_sound (fuel := 16) (by rw [hst]; cbv)) (fun _ h => by cases h)
       have hres1 : ResolvePlace initRes.state (SymPlace.ofLocal 1) (.localHole 1 .hole) :=
@@ -128,11 +120,11 @@ private theorem idU64Cert :
           ({} : CalleeSpecTable EmptyE emptySemCrate idU64Fd).callOracle 1
           initRes.state (idU64Fd.body.get (by cbv)).body.statements (SymPost.ofRet Ω_end) _ :=
         SymEval.cons
-          (.assign (.use (EvalOperand.move (symValLookupFn ctx 1 u64Sym)
-            (.local initRes.state 1 u64LLBC) hpb1 hres1 hbox1 rfl hread1
+          (.assign (Nat.le_refl _) (.use (EvalOperandRange.move (symValLookupFn ctx 1 u64Sym)
+            (EvalPlaceExprRange.local _ initRes.state 1 u64LLBC) hpb1 hres1 hbox1 rfl hread1
             (by cbv) (by cbv) (by cbv) hty1 (by cbv) hw1
             (symValLookupFn_spec (hnoPat := by trivial))))
-          (.local Ω_mid 0 u64LLBC) hpb0 hres0 hbox0 rfl hread0 (by cbv) hty0 (by cbv) hw0 rfl
+          (EvalPlaceExprRange.local _ Ω_mid 0 u64LLBC) hpb0 hres0 hbox0 rfl hread0 (by cbv) hty0 (by cbv) hw0 rfl
           (.nil Ω_end halive_end))
           (.consDiverge (.«return» hret_live (by cbv) rfl))
       let valOf : SymExecEnv ctx → Option (ctx.carrier contract.info.sig.output) :=
@@ -162,7 +154,7 @@ private theorem idU64Cert :
             (hnoPat := by trivial) env (cast (congrArg ctx.carrier hcOut) a)).mpr ha'
           rw [hlk]
           simp only [Option.map_some, cast_cast, cast_eq]
-      · intro args env₀ _ _ ⟨_, hparEnv⟩ hinfC'
+      · intro args env₀ _ _ _ ⟨_, hparEnv⟩ hinfC'
         cases hparEnv with
         | mk hmatch =>
           have hunpAux : ∀ (ins : List SymTy) (hins : ins = [u64Sym])
@@ -371,9 +363,8 @@ private example :
       checkFinalSymDag? emptySemCrate initRes Ω_end = some (Ω_fin, contract) ∧
       let u99 : ctx.carrier u64Sym := cast (ctx.carrier_uint .U64).symm ⟨BitVec.ofNat 64 99⟩
       let env_end : SymExecEnv ctx :=
-        { vals := SymValEnv.empty ctx
-          slots := (SlotValMap.empty ctx).insert (.loan 2) u64Sym u99
-          backs := initParamBacks ctx initRes }
+        ({ vals := SymValEnv.empty ctx
+           backs := initParamBacks ctx initRes } : SymExecEnv ctx).partialApplyKey 0 (.loan 2) u64Sym u99
       ∃ hty : BackClosureTuple EmptyE emptySemCrate incFd ctx.tyCarriers ctx.constVals ctx.dicts contract.info ctx.adtMap =
           (Unit → ITree (termE ⊕ₑ EmptyE) (ctx.carrier u64Sym)),
         cast hty (synthesizeFinalBackTuple ctx initRes contract env_end) () = pure u99 := by
@@ -391,18 +382,11 @@ private example :
   obtain ⟨⟨Ω_fin, contract⟩, hfin⟩ := Option.isSome_iff_exists.mp hfin0
   refine ⟨initRes, Ω_fin, contract, hfin, ?_⟩
   have hcInfo : contract.info = incInfo := by
-    have h0 : ((mkInitSymResult? emptySemCrate incFd).bind
-        (fun r => checkFinalSymDag? emptySemCrate r Ω_end)).map (·.2.info) = some incInfo := by cbv
+    have h0 : ((mkInitSymResult? emptySemCrate incFd).bind (fun r => checkFinalSymDag? emptySemCrate r Ω_end)).map (·.2.info) = some incInfo := by cbv
     rw [hres, hfin] at h0; exact Option.some.inj h0
-  have hcSpecs : contract.backClosures =
-      [{ region := .free 0, isPipe := false, absId := 0,
-         inSlotTys := [], outSlotTys := [u64Sym],
-         inEntries := [], outEntries := [.borrowMut 1 (.ignored u64Sym)] }] := by
-    have h0 : ((mkInitSymResult? emptySemCrate incFd).bind
-        (fun r => checkFinalSymDag? emptySemCrate r Ω_end)).map (·.2.backClosures) =
-        some [{ region := .free 0, isPipe := false, absId := 0,
-                inSlotTys := [], outSlotTys := [u64Sym],
-                inEntries := [], outEntries := [.borrowMut 1 (.ignored u64Sym)] }] := by cbv
+  have hcSpecs : contract.backClosures = [{ region := .free 0, isPipe := false, absId := 0, inSlotTys := [], outSlotTys := [u64Sym], inEntries := [], outEntries := [.borrowMut 1 (.ignored u64Sym)] }] := by
+    have h0 : ((mkInitSymResult? emptySemCrate incFd).bind (fun r => checkFinalSymDag? emptySemCrate r Ω_end)).map (·.2.backClosures) =
+        some [{ region := .free 0, isPipe := false, absId := 0, inSlotTys := [], outSlotTys := [u64Sym], inEntries := [], outEntries := [.borrowMut 1 (.ignored u64Sym)] }] := by cbv
     rw [hres, hfin] at h0; exact Option.some.inj h0
   have hiMain : initRes.mainAbsIds = [(.free 0, 0)] := by
     have h0 : (mkInitSymResult? emptySemCrate incFd).map (·.mainAbsIds) = some [(.free 0, 0)] := by cbv
@@ -413,16 +397,12 @@ private example :
   have hiExt : initRes.extEntries (.free 0) = [.borrowMut 1 (.ignored u64Sym)] := by
     have h0 : (mkInitSymResult? emptySemCrate incFd).map (·.extEntries (.free 0)) = some [.borrowMut 1 (.ignored u64Sym)] := by cbv
     rw [hres] at h0; exact Option.some.inj h0
-  have hiAbs : initRes.state.findAbs? 0 =
-      some { id := 0, regions := [.free 0], parents := [],
-             entries := [.borrowMut 1 (.ignored u64Sym), .loanMut 2 u64Sym], canEnd := false } := by
+  have hiAbs : initRes.state.findAbs? 0 = some { id := 0, regions := [.free 0], parents := [], entries := [.borrowMut 1 (.ignored u64Sym), .loanMut 2 u64Sym], canEnd := false } := by
     have h0 : (mkInitSymResult? emptySemCrate incFd).map (·.state.findAbs? 0) =
-        some (some { id := 0, regions := [.free 0], parents := [],
-                     entries := [.borrowMut 1 (.ignored u64Sym), .loanMut 2 u64Sym], canEnd := false }) := by cbv
+        some (some { id := 0, regions := [.free 0], parents := [], entries := [.borrowMut 1 (.ignored u64Sym), .loanMut 2 u64Sym], canEnd := false }) := by cbv
     rw [hres] at h0; exact Option.some.inj h0
   have hcRet : contract.retVal = .tuple [] := by
-    have h0 : ((mkInitSymResult? emptySemCrate incFd).bind
-        (fun r => checkFinalSymDag? emptySemCrate r Ω_end)).map (·.2.retVal) = some (.tuple []) := by cbv
+    have h0 : ((mkInitSymResult? emptySemCrate incFd).bind (fun r => checkFinalSymDag? emptySemCrate r Ω_end)).map (·.2.retVal) = some (.tuple []) := by cbv
     rw [hres, hfin] at h0; exact Option.some.inj h0
   rcases contract with ⟨cRet, cInfo, cBacks⟩
   dsimp only at hcInfo hcSpecs hcRet ⊢
@@ -443,10 +423,9 @@ private example :
     rfl
   refine ⟨hty, ?_⟩
   let env_end : SymExecEnv ctx :=
-    { vals := SymValEnv.empty ctx
-      slots := (SlotValMap.empty ctx).insert (.loan 2) u64Sym
-        (cast (ctx.carrier_uint .U64).symm ⟨BitVec.ofNat 64 99⟩)
-      backs := initParamBacks ctx initRes }
+    ({ vals := SymValEnv.empty ctx
+       backs := initParamBacks ctx initRes } : SymExecEnv ctx).partialApplyKey 0 (.loan 2) u64Sym
+      (cast (ctx.carrier_uint .U64).symm ⟨BitVec.ofNat 64 99⟩)
   have hiInfo : initRes.info = incInfo := by
     have h0 : (mkInitSymResult? emptySemCrate incFd).map (·.info) = some incInfo := by cbv
     rw [hres] at h0; exact Option.some.inj h0
@@ -455,7 +434,7 @@ private example :
       backClosures := [{ region := .free 0, isPipe := false, absId := 0,
                          inSlotTys := [], outSlotTys := [u64Sym],
                          inEntries := [], outEntries := [.borrowMut 1 (.ignored u64Sym)] }] }
-  have h_inK : finalSpecInKeys incInfo (.free 0) false [] = [] := by cbv
+  have h_inK : finalSpecInKeys incInfo (.free 0) false [] (some (.tuple [])) = [] := by cbv
   have h_outK : finalSpecOutKeys initRes (.free 0) false [.borrowMut 1 (.ignored u64Sym)] (some (.tuple [])) = [.loan 1] := by
     have h0 := inc_finalOut_init
     rw [hres] at h0; exact Option.some.inj h0
@@ -472,11 +451,11 @@ private example :
     cases x
     dsimp only [synthesizeSlotClosure]
     rw [h_find]
-    dsimp only
+    dsimp only [c₀, env_end, SymExecEnv.partialApplyKey, SymExecEnv.insertBack]
     rw [h_inK, h_outK]
-    dsimp only [c₀, incInfo]
+    dsimp only [incInfo]
     simp only [routeRetNestedLoans_unit]
-    dsimp only [writeSlotKeysRightProd, env_end, initParamBacks]
+    dsimp only [writeSlotKeysRightProd, initParamBacks]
     rw [hiMain, hiPipe]
     dsimp only [List.foldl]
     rw [hiAbs, hiExt]
@@ -485,12 +464,8 @@ private example :
     have h00 : ((0 : AbsId) == 0) = true := rfl
     have hk22 : (BackSlotKey.loan 2 == BackSlotKey.loan 2) = true := rfl
     have hk11 : (BackSlotKey.loan 1 == BackSlotKey.loan 1) = true := rfl
-    have hk12 : (BackSlotKey.loan 1 == BackSlotKey.loan 2) = false := rfl
-    simp only [h00, ↓reduceIte, ↓reduceDIte, cast_eq, LawfulMonad.pure_bind]
-    dsimp only [SlotValMap.insert]
-    simp only [hk22, ↓reduceIte, ↓reduceDIte, cast_eq]
-    simp only [SlotValMap.insertIfAbsent, SlotValMap.insert, SlotValMap.empty,
-      hk12, hk11, Option.isSome_none, Bool.false_eq_true, ↓reduceIte, ↓reduceDIte, cast_eq]
+    simp only [h00, Bool.false_eq_true, ↓reduceIte, ↓reduceDIte, cast_eq, LawfulMonad.pure_bind,
+      SlotValMap.union, SlotValMap.insert, hk22, hk11]
   have h_aux : ∀ (regs : List RegionVar), regs = [.free 0] →
       HEq (synthesizeFinalBackTupleAux ctx initRes c₀ env_end regs)
         (fun _ : Unit => (pure (cast (ctx.carrier_uint .U64).symm ⟨BitVec.ofNat 64 99⟩) :
@@ -587,16 +562,20 @@ private def setChoiceOmega2 : SymState :=
 private theorem setChoice_o2_fresh :
     setChoiceOmega2.hasLoan 12 = false ∧ setChoiceOmega2.hasSym 11 = false ∧ setChoiceOmega2.hasAbsId 2 = false := by cbv
 
+private theorem setChoice_o2_no12 : setChoiceOmega2.allLoans.any (fun x => id x == 12) = false := by cbv
+
+private theorem setChoice_join_init_facts :
+    (SymHole.localHole 2 .hole).read? setChoiceInitState = some (.borrowMut 3 (.sym 2 u64Sym)) ∧
+    setChoiceInitState.hasSym 10 = false ∧ setChoiceInitState.hasAbsId 1 = false ∧
+    absListLoanCompat (setChoiceInitState.setLocal 2 (.live (.symB 10 (.ref (.free 0) u64Sym .Mut))))
+      [{ id := 1, regions := [.free 0], entries := [.borrowMut 3 (.ignored u64Sym)] }] = true := by cbv
+
 private theorem setChoice_mutU64_facts :
-    (SymVal.borrowMut 3 (.sym 2 u64Sym)).hasNoLoans = true ∧
-    (SymVal.borrowMut 3 (.sym 2 u64Sym)).hasNoSymB = true ∧
-    (SymVal.borrowMut 3 (.sym 2 u64Sym)).mutBorrowPayloadsPlain = true ∧
-    (SymVal.borrowMut 3 (.sym 2 u64Sym)).canMove = true ∧
-    (SymTy.ref (.free 0) u64Sym .Mut).hasBorrows = true ∧
-    (SymTy.ref (.free 0) u64Sym .Mut).flatMut = true ∧
+    (SymVal.borrowMut 3 (.sym 2 u64Sym)).hasNoLoans = true ∧ (SymVal.borrowMut 3 (.sym 2 u64Sym)).hasNoSymB = true ∧
+    (SymVal.borrowMut 3 (.sym 2 u64Sym)).mutBorrowPayloadsPlain = true ∧ (SymVal.borrowMut 3 (.sym 2 u64Sym)).canMove = true ∧
+    (SymTy.ref (.free 0) u64Sym .Mut).hasBorrows = true ∧ (SymTy.ref (.free 0) u64Sym .Mut).flatMut = true ∧
     valMatchesErasedTy emptySemCrate [] (.borrowMut 3 (.sym 2 u64Sym)) (.ref (.free 0) u64Sym .Mut) = true ∧
-    (SymVal.sym 2 u64Sym).hasNoLoansOrBorrows = true ∧
-    valMatchesErasedTy emptySemCrate [] (.sym 2 u64Sym) u64Sym = true ∧
+    (SymVal.sym 2 u64Sym).hasNoLoansOrBorrows = true ∧ valMatchesErasedTy emptySemCrate [] (.sym 2 u64Sym) u64Sym = true ∧
     (SymTy.ref (.free 0) u64Sym .Mut).projRegions = [.free 0] := by cbv
 
 private def setChoicePreAbsExp : SymState :=
@@ -608,23 +587,14 @@ private def setChoicePreAbsExp : SymState :=
 
 private theorem setChoice_preAbsExp_abs :
     setChoicePreAbsExp.abs =
-      [ { id := 0, regions := [.free 0], parents := [],
-          entries := [.borrowMut 1 (.ignored u64Sym), .borrowMut 2 (.ignored u64Sym),
-                      .loanMut 3 u64Sym, .loanMut 4 u64Sym], canEnd := false }
-      , { id := 1, regions := [.free 0],
-          entries := [.borrowMut 3 (.ignored u64Sym),
-                      .projLoans 10 (.ref (.free 0) u64Sym .Mut) [.free 0]] }
-      , { id := 2, regions := [.free 0], parents := [],
-          entries := [.projBorrows 10 (.ref (.free 0) u64Sym .Mut) [.free 0]], canEnd := true } ] := by cbv
+      [ { id := 0, regions := [.free 0], parents := [], entries := [.borrowMut 1 (.ignored u64Sym), .borrowMut 2 (.ignored u64Sym), .loanMut 3 u64Sym, .loanMut 4 u64Sym], canEnd := false }
+      , { id := 1, regions := [.free 0], entries := [.borrowMut 3 (.ignored u64Sym), .projLoans 10 (.ref (.free 0) u64Sym .Mut) [.free 0]] }
+      , { id := 2, regions := [.free 0], parents := [], entries := [.projBorrows 10 (.ref (.free 0) u64Sym .Mut) [.free 0]], canEnd := true } ] := by cbv
 
 private theorem setChoice_preAbsExp_rm2_abs :
     (setChoicePreAbsExp.removeAbs 2).abs =
-      [ { id := 0, regions := [.free 0], parents := [],
-          entries := [.borrowMut 1 (.ignored u64Sym), .borrowMut 2 (.ignored u64Sym),
-                      .loanMut 3 u64Sym, .loanMut 4 u64Sym], canEnd := false }
-      , { id := 1, regions := [.free 0],
-          entries := [.borrowMut 3 (.ignored u64Sym),
-                      .projLoans 10 (.ref (.free 0) u64Sym .Mut) [.free 0]] } ] := by cbv
+      [ { id := 0, regions := [.free 0], parents := [], entries := [.borrowMut 1 (.ignored u64Sym), .borrowMut 2 (.ignored u64Sym), .loanMut 3 u64Sym, .loanMut 4 u64Sym], canEnd := false }
+      , { id := 1, regions := [.free 0], entries := [.borrowMut 3 (.ignored u64Sym), .projLoans 10 (.ref (.free 0) u64Sym .Mut) [.free 0]] } ] := by cbv
 
 private def setChoicePostAbsExp : SymState :=
   (setChoiceInitState.setLocal 2 (.live (.bot (.ref .erased u64Sym .Mut)))).pushAbs
@@ -632,14 +602,53 @@ private def setChoicePostAbsExp : SymState :=
 
 private theorem setChoice_postAbsExp_abs :
     setChoicePostAbsExp.abs =
-      [ { id := 0, regions := [.free 0], parents := [],
-          entries := [.borrowMut 1 (.ignored u64Sym), .borrowMut 2 (.ignored u64Sym),
-                      .loanMut 3 u64Sym, .loanMut 4 u64Sym], canEnd := false }
+      [ { id := 0, regions := [.free 0], parents := [], entries := [.borrowMut 1 (.ignored u64Sym), .borrowMut 2 (.ignored u64Sym), .loanMut 3 u64Sym, .loanMut 4 u64Sym], canEnd := false }
       , { id := 1, regions := [.free 0], entries := [.borrowMut 3 (.ignored u64Sym)] } ] := by cbv
 
 private theorem setChoice_postAbsExp_fresh :
     (setChoicePostAbsExp.removeAbs 1).AnonFresh 0 ∧
     (setChoicePostAbsExp.removeAbs 1).hasSym 20 = false := by cbv
+
+private theorem setChoice_postAbsExp_syms_lt :
+    ∀ s ∈ (setChoicePostAbsExp.removeAbs 1).allSyms, s < 20 := by
+  intro s hs
+  rw [mem_allSyms_iff_containsSym] at hs
+  rcases hs with ⟨x, v, hx, hv⟩ | ⟨u, v, hu, hv⟩ | ⟨A, hA, hAs⟩
+  · have hx' : (setChoicePostAbsExp.removeAbs 1).getLocal? x = some (.live v) := hx
+    simp only [setChoicePostAbsExp, SymState.getLocal?_removeAbs, SymState.getLocal?_pushAbs] at hx'
+    by_cases hx2 : x = 2
+    · subst hx2; rw [SymState.getLocal?_setLocal_self] at hx'
+      injection hx' with h1; injection h1 with h1; subst h1
+      simp [SymVal.containsSym] at hv
+    · rw [SymState.getLocal?_setLocal_ne _ _ (Ne.symm hx2)] at hx'
+      dsimp only [setChoiceInitState] at hx'
+      change ((((SymState.empty.setLocal 0 (.live (.bot .unit))).setLocal 1
+        (.live (.sym 1 (.scalar .Bool)))).setLocal 2 (.live (.borrowMut 3 (.sym 2 u64Sym)))).setLocal 3
+        (.live (.borrowMut 4 (.sym 3 u64Sym)))).getLocal? x = some (.live v) at hx'
+      by_cases hx3 : x = 3
+      · subst hx3; rw [SymState.getLocal?_setLocal_self] at hx'
+        injection hx' with h1; injection h1 with h1; subst h1
+        simp [SymVal.containsSym] at hv; subst hv; decide
+      · rw [SymState.getLocal?_setLocal_ne _ _ (Ne.symm hx3), SymState.getLocal?_setLocal_ne _ _ (Ne.symm hx2)] at hx'
+        by_cases hx1 : x = 1
+        · subst hx1; rw [SymState.getLocal?_setLocal_self] at hx'
+          injection hx' with h1; injection h1 with h1; subst h1
+          simp [SymVal.containsSym] at hv; subst hv; decide
+        · rw [SymState.getLocal?_setLocal_ne _ _ (Ne.symm hx1)] at hx'
+          by_cases hx0 : x = 0
+          · subst hx0; rw [SymState.getLocal?_setLocal_self] at hx'
+            injection hx' with h1; injection h1 with h1; subst h1
+            simp [SymVal.containsSym] at hv
+          · rw [SymState.getLocal?_setLocal_ne _ _ (Ne.symm hx0)] at hx'; simp [SymState.empty, SymState.getLocal?] at hx'
+  · dsimp only [setChoicePostAbsExp, setChoiceInitState] at hu
+    change SymState.empty.getAnon? u = some v at hu
+    simp at hu
+  · have hrm : (setChoicePostAbsExp.removeAbs 1).abs =
+        [{ id := 0, regions := [.free 0], parents := [],
+           entries := [.borrowMut 1 (.ignored u64Sym), .borrowMut 2 (.ignored u64Sym),
+                       .loanMut 3 u64Sym, .loanMut 4 u64Sym], canEnd := false }] := by cbv
+    rw [hrm, List.mem_singleton] at hA; subst hA
+    simp [RegionAbs.containsSym, AbsProjEntry.containsSym, SymVal.containsSym] at hAs
 
 private def setChoicePostAbsJoin : SymState :=
   (setChoiceInitState.setLocal 2 (.live (.bot (.ref .erased u64Sym .Mut)))).setAnon 0
@@ -650,24 +659,17 @@ private def setChoicePostEnd2Mid : SymState :=
     (.bot (.ref .erased u64Sym .Mut))
 
 private def setChoicePostEnd2 : SymState :=
-  { (SymState.empty.setLocal 0 (.live (.bot .unit)))
-      |>.setLocal 1 (.live (.sym 1 (.scalar .Bool)))
+  { (SymState.empty.setLocal 0 (.live (.bot .unit))).setLocal 1 (.live (.sym 1 (.scalar .Bool)))
       |>.setLocal 2 (.live (.bot (.ref .erased u64Sym .Mut)))
-      |>.setLocal 3 (.live (.borrowMut 4 (.sym 3 u64Sym)))
-      |>.setAnon 0 (.bot (.ref .erased u64Sym .Mut)) with
-    abs := [{ id := 0, regions := [.free 0], parents := [],
-              entries := [.borrowMut 1 (.ignored u64Sym), .borrowMut 2 (.ignored u64Sym), .loanMut 4 u64Sym],
-              canEnd := false }] }
+      |>.setLocal 3 (.live (.borrowMut 4 (.sym 3 u64Sym))) |>.setAnon 0 (.bot (.ref .erased u64Sym .Mut)) with
+    abs := [{ id := 0, regions := [.free 0], parents := [], entries := [.borrowMut 1 (.ignored u64Sym), .borrowMut 2 (.ignored u64Sym), .loanMut 4 u64Sym], canEnd := false }] }
 
 private theorem setChoice_end2_facts :
-    (SymLoanTarget.absHole 0 2 .hole).replaceWithVal? setChoicePostEnd2Mid (.sym 20 u64Sym) =
-      some setChoicePostEnd2 ∧
+    (SymLoanTarget.absHole 0 2 .hole).replaceWithVal? setChoicePostEnd2Mid (.sym 20 u64Sym) = some setChoicePostEnd2 ∧
     (SymLoanTarget.absHole 0 2 .hole).read? setChoicePostAbsJoin = some (.loanMut 3 u64Sym) ∧
     (SymHole.anonHole 0 .hole).read? setChoicePostAbsJoin = some (.borrowMut 3 (.sym 20 u64Sym)) ∧
-    (SymVal.sym 20 u64Sym).canEndMutBor = true ∧
-    setChoicePostAbsJoin.UniqueAbsAt 0 ∧
-    (SymVal.sym 20 u64Sym).isPlain = true ∧
-    setChoicePostEnd2Mid.hasBorrowMut 3 = false := by
+    (SymVal.sym 20 u64Sym).canEndMutBor = true ∧ setChoicePostAbsJoin.UniqueAbsAt 0 ∧
+    (SymVal.sym 20 u64Sym).isPlain = true ∧ setChoicePostEnd2Mid.hasBorrowMut 3 = false := by
   refine ⟨by cbv, by cbv, by cbv, by cbv, by decide, by cbv, by cbv⟩
 
 private theorem setChoice_preAbsExp_upd_eq :
@@ -697,7 +699,7 @@ private theorem setChoice_valToSymB_step
     (m : SlotValMap ctx) (a : ctx.carrier u64Sym)
     (hm : m.getTyped? (.proj 10 (.free 0)) u64Sym = some a) :
     valToSymBRelay [] ctx 10 (.ref (.free 0) u64Sym .Mut) (.borrowMut 3 (.sym 2 u64Sym)) m =
-    m.insertIfAbsent (.loan 3) u64Sym a := by
+    (SlotValMap.empty ctx).insert (.loan 3) u64Sym a := by
   dsimp only [valToSymBRelay, relayValToSymBAtSlot]
   have hpr : (SymTy.ref (.free 0) u64Sym .Mut).projRegions = [.free 0] := by cbv
   have hgb : (SymTy.ref (.free 0) u64Sym .Mut).giveBackSlotTy? [.free 0] = some u64Sym := by cbv
@@ -712,23 +714,175 @@ private theorem setChoice_finalOut_init :
     some [.loan 1, .loan 2] := by cbv
 
 private theorem setChoice_slot_facts :
-    setChoiceInfo.sig.nestedInnerRegions = [] ∧
-    mainInSlotTysAt setChoiceInfo (.free 0) = [] ∧
+    setChoiceInfo.sig.nestedInnerRegions = [] ∧ mainInSlotTysAt setChoiceInfo (.free 0) = [] ∧
     mainOutSlotTysAt setChoiceInfo (.free 0) = [u64Sym, u64Sym] ∧
-    finalSpecInKeys setChoiceInfo (.free 0) false [] = [] ∧
+    finalSpecInKeys setChoiceInfo (.free 0) false [] (some (.tuple [])) = [] ∧
     (let ext := [AbsProjEntry.borrowMut 1 (.ignored u64Sym), AbsProjEntry.borrowMut 2 (.ignored u64Sym)]
      let allKeys := ext.filterMap (outSlotKeyOfEntry? (.free 0))
-     let n_ext := (ext.filterMap (outSlotKeyOfEntry? (.free 0))).length
-     (partitionLoanBeforeProj (allKeys.take n_ext) ++ allKeys.drop n_ext).map Prod.fst) = [.loan 1, .loan 2] ∧
-    (([{ region := RegionVar.free 0, isPipe := false, absId := 0, inSlotTys := [],
-         outSlotTys := [u64Sym, u64Sym], inEntries := [],
-         outEntries := [AbsProjEntry.borrowMut 1 (.ignored u64Sym),
-                        AbsProjEntry.borrowMut 2 (.ignored u64Sym)] }] : List BackClosureSpec).find?
-      (fun s => s.region == RegionVar.free 0 && s.isPipe == false)) =
-      some { region := RegionVar.free 0, isPipe := false, absId := 0, inSlotTys := [],
-             outSlotTys := [u64Sym, u64Sym], inEntries := [],
-             outEntries := [AbsProjEntry.borrowMut 1 (.ignored u64Sym),
-                            AbsProjEntry.borrowMut 2 (.ignored u64Sym)] } := by cbv
+     (partitionLoanBeforeProj (allKeys.take allKeys.length) ++ allKeys.drop allKeys.length).map Prod.fst) = [.loan 1, .loan 2] ∧
+    (([{ region := RegionVar.free 0, isPipe := false, absId := 0, inSlotTys := [], outSlotTys := [u64Sym, u64Sym],
+         inEntries := [], outEntries := [AbsProjEntry.borrowMut 1 (.ignored u64Sym), AbsProjEntry.borrowMut 2 (.ignored u64Sym)] }] :
+       List BackClosureSpec).find? (fun s => s.region == RegionVar.free 0 && s.isPipe == false)) =
+      some { region := RegionVar.free 0, isPipe := false, absId := 0, inSlotTys := [], outSlotTys := [u64Sym, u64Sym],
+             inEntries := [], outEntries := [AbsProjEntry.borrowMut 1 (.ignored u64Sym), AbsProjEntry.borrowMut 2 (.ignored u64Sym)] } := by cbv
+
+private theorem execEndAbsBack_1_u64
+    {ctx : PolyTyCtx EmptyE emptySemCrate setChoiceFd}
+    (e : SymExecEnv ctx) (v : ctx.carrier u64Sym)
+    (hb : e.backs 1 (SlotValMap.empty ctx) = pure ((SlotValMap.empty ctx).insert (.loan 3) u64Sym v)) :
+    execEndAbsBack ctx 1 [(3, 20, u64Sym)] [] [] e =
+      pure { e.removeBack 1 with vals := e.vals.insert 20 u64Sym v } := by
+  rw [execEndAbsBack, hb, LawfulMonad.pure_bind]
+  have hk3_3 : (BackSlotKey.loan 3 == BackSlotKey.loan 3) = true := rfl
+  simp only [bindReleasedMutSyms?, SlotValMap.getTyped?, SlotValMap.insert,
+    hk3_3, ↓reduceIte, ↓reduceDIte, cast_eq, List.foldl]
+
+private theorem mintFreshLoan_fresh_id
+    {Eff : Effect.{0}} {krate : Crate} {fd : FunDecl} {ctx : PolyTyCtx Eff krate fd}
+    (e : SymExecEnv ctx) (ls : List LLBC.Loan) (ℓ : LLBC.Loan)
+    (ho : e.innerOrigin = id) (hu : e.usedOrigins = [])
+    (hn : ls.any (fun x => id x == ℓ) = false) :
+    e.mintFreshLoan ls ℓ = { e with usedOrigins := [ℓ] } := by
+  dsimp only [SymExecEnv.mintFreshLoan]
+  rw [ho, hu, hn]
+  simp only [id, bne_self_eq_false, List.contains_nil, Bool.or_self, Bool.not_false, ↓reduceIte]
+
+private theorem backs_partialApplyMap_removeBack_1
+    {Eff : Effect.{0}} {krate : Crate} {fd : FunDecl} {ctx : PolyTyCtx Eff krate fd}
+    (e : SymExecEnv ctx) (m_p : SlotValMap ctx) :
+    ((e.removeBack 2).partialApplyMap 1 m_p).backs 1 (SlotValMap.empty ctx) =
+    e.backs 1 (m_p.union (SlotValMap.empty ctx)) := by
+  dsimp only [SymExecEnv.partialApplyMap, SymExecEnv.removeBack, SymExecEnv.insertBack]
+  simp only [show ((1 : AbsId) == 1) = true from rfl, show ((1 : AbsId) == 2) = false from rfl,
+    Bool.false_eq_true, ↓reduceIte]
+
+private theorem backs_partialApplyKey_2
+    {Eff : Effect.{0}} {krate : Crate} {fd : FunDecl} {ctx : PolyTyCtx Eff krate fd}
+    (e : SymExecEnv ctx) (k : BackSlotKey) (τ : SymTy) (a : ctx.carrier τ) (m : SlotValMap ctx) :
+    (e.partialApplyKey 2 k τ a).backs 1 m = e.backs 1 m := by
+  dsimp only [SymExecEnv.partialApplyKey, SymExecEnv.insertBack]
+  simp only [show ((1 : AbsId) == 2) = false from rfl, Bool.false_eq_true, ↓reduceIte]
+
+private theorem backs_insertBack_2
+    {Eff : Effect.{0}} {krate : Crate} {fd : FunDecl} {ctx : PolyTyCtx Eff krate fd}
+    (e : SymExecEnv ctx) (f : LocalBackClosure ctx) (m : SlotValMap ctx) :
+    (e.insertBack 2 f).backs 1 m = e.backs 1 m := by
+  dsimp only [SymExecEnv.insertBack]
+  simp only [show ((1 : AbsId) == 2) = false from rfl, Bool.false_eq_true, ↓reduceIte]
+
+private theorem backs_insertBack_1
+    {Eff : Effect.{0}} {krate : Crate} {fd : FunDecl} {ctx : PolyTyCtx Eff krate fd}
+    (e : SymExecEnv ctx) (f : LocalBackClosure ctx) (m : SlotValMap ctx) :
+    (e.insertBack 1 f).backs 1 m = f m := by
+  dsimp only [SymExecEnv.insertBack]
+  simp only [show ((1 : AbsId) == 1) = true from rfl, ↓reduceIte]
+
+private theorem setChoice_tail_eq
+    (ctx : PolyTyCtx EmptyE emptySemCrate setChoiceFd)
+    (initRes : InitSymResult)
+    (u10 u77 : ctx.carrier u64Sym)
+    (hu77 : u77 = cast (ctx.carrier_uint .U64).symm ⟨BitVec.ofNat 64 77⟩)
+    (heq_mainOut : finalSpecOutKeys initRes (.free 0) false
+      [.borrowMut 1 (.ignored u64Sym), .borrowMut 2 (.ignored u64Sym)] (some (.tuple [])) = [.loan 1, .loan 2])
+    (e3 e4 : SymExecEnv ctx)
+    (h_e4 : execEndAbsBack ctx 2 [] [(1, 10, [.free 0])] [] e3 = pure e4)
+    (he4_b1 : e4.backs 1 (SlotValMap.empty ctx) =
+      pure ((SlotValMap.empty ctx).insert (.loan 3) u64Sym u77))
+    (hb0_e6 : ({ e4.removeBack 1 with vals := e4.vals.insert 20 u64Sym u77 }.partialApplyKey
+      0 (.loan 3) u64Sym u77).backs 0 (SlotValMap.empty ctx) =
+      pure (((SlotValMap.empty ctx).insert (.loan 1) u64Sym u77).insert (.loan 2) u64Sym u10))
+    (horig_e4 : e4.innerOrigin = id) :
+    ∃ hty : BackClosureTuple EmptyE emptySemCrate setChoiceFd ctx.tyCarriers ctx.constVals ctx.dicts setChoiceInfo ctx.adtMap =
+        (Unit → ITree (termE ⊕ₑ EmptyE) (ctx.carrier u64Sym × ctx.carrier u64Sym)),
+      (do
+        let e4' ← execEndAbsBack ctx 2 [] [(1, 10, [.free 0])] [] e3
+        let e5' ← execEndAbsBack ctx 1 [(3, 20, u64Sym)] [] [] e4'
+        let env_end ← (match symValLookupFn ctx 20 u64Sym e5' with
+          | some a => pure (e5'.partialApplyKey 0 (.loan 3) u64Sym a)
+          | none => Aeneas.ITree.ub "missing endMutLoan value")
+        cast hty (synthesizeFinalBackTuple ctx initRes
+          { retVal := .tuple [], info := setChoiceInfo,
+            backClosures := [{ region := .free 0, isPipe := false, absId := 0, inSlotTys := [],
+                               outSlotTys := [u64Sym, u64Sym], inEntries := [],
+                               outEntries := [.borrowMut 1 (.ignored u64Sym), .borrowMut 2 (.ignored u64Sym)] }] }
+          env_end) ()) = pure (u77, u10) := by
+  subst hu77
+  let r0 : RegionVar := .free 0
+  let u77 : ctx.carrier u64Sym := cast (ctx.carrier_uint .U64).symm ⟨BitVec.ofNat 64 77⟩
+  let c₀ : FinalSymContract :=
+    { retVal := .tuple [], info := setChoiceInfo,
+      backClosures := [{ region := r0, isPipe := false, absId := 0, inSlotTys := [],
+                         outSlotTys := [u64Sym, u64Sym], inEntries := [],
+                         outEntries := [.borrowMut 1 (.ignored u64Sym), .borrowMut 2 (.ignored u64Sym)] }] }
+  have h_ord : setChoiceInfo.outlivesDagOrder = [r0] := rfl
+  have hscsf := setChoice_slot_facts
+  have h_ni : setChoiceInfo.sig.nestedInnerRegions = [] := hscsf.1
+  have h_mainIn : mainInSlotTysAt setChoiceInfo r0 = [] := by dsimp only [r0]; exact hscsf.2.1
+  have h_mainOut : mainOutSlotTysAt setChoiceInfo r0 = [u64Sym, u64Sym] := by dsimp only [r0]; exact hscsf.2.2.1
+  have hty : BackClosureTuple EmptyE emptySemCrate setChoiceFd ctx.tyCarriers ctx.constVals ctx.dicts
+      setChoiceInfo ctx.adtMap =
+      (Unit → ITree (termE ⊕ₑ EmptyE) (ctx.carrier u64Sym × ctx.carrier u64Sym)) := by
+    dsimp only [BackClosureTuple]; rw [h_ord]
+    dsimp only [List.map, rightProdType, BackRegionClosure]; rw [h_ni]
+    dsimp only [List.contains, List.elem_nil, Bool.false_eq_true, ↓reduceIte]
+    rw [h_mainIn, h_mainOut]; rfl
+  refine ⟨hty, ?_⟩
+  have heq_mainIn : (finalSpecInKeys setChoiceInfo r0 false [] (some (.tuple []))) = [] := by
+    dsimp only [r0]; exact hscsf.2.2.2.1
+  let specChoice : BackClosureSpec :=
+    { region := r0, isPipe := false, absId := 0, inSlotTys := [],
+      outSlotTys := [u64Sym, u64Sym], inEntries := [],
+      outEntries := [.borrowMut 1 (.ignored u64Sym), .borrowMut 2 (.ignored u64Sym)] }
+  have h_find : c₀.backClosures.find? (fun s => s.region == r0 && s.isPipe == false) =
+      some specChoice := by
+    dsimp only [c₀, specChoice, r0]; exact hscsf.2.2.2.2.2
+  have hniF : setChoiceInfo.sig.nestedInnerRegions.contains r0 = false := by rw [h_ni]; rfl
+  have h_cl_eq : ∀ (inS outS : List SymTy) (env_e : SymExecEnv ctx),
+      inS = [] → outS = [u64Sym, u64Sym] →
+      env_e.innerOrigin = id →
+      env_e.backs 0 (SlotValMap.empty ctx) =
+        pure (((SlotValMap.empty ctx).insert (.loan 1) u64Sym u77).insert (.loan 2) u64Sym u10) →
+      HEq (synthesizeSlotClosure ctx initRes c₀ env_e r0 false inS outS)
+        (fun _ : Unit => (pure (u77, u10) :
+          ITree (termE ⊕ₑ EmptyE) (ctx.carrier u64Sym × ctx.carrier u64Sym))) := by
+    rintro _ _ env_e rfl rfl horig hb0
+    apply heq_of_eq; funext x; cases x
+    dsimp only [synthesizeSlotClosure]; rw [h_find]
+    dsimp only [c₀, specChoice]
+    rw [horig, heq_mainIn, heq_mainOut]
+    dsimp only [setChoiceInfo]
+    simp only [routeRetNestedLoans_unit]
+    dsimp only [writeSlotKeysRightProd, readSlotKeysRightProd?]
+    rw [hb0, LawfulMonad.pure_bind]
+    have hk11 : (BackSlotKey.loan 1 == BackSlotKey.loan 1) = true := rfl
+    have hk22 : (BackSlotKey.loan 2 == BackSlotKey.loan 2) = true := rfl
+    have hk12 : (BackSlotKey.loan 1 == BackSlotKey.loan 2) = false := rfl
+    simp only [SlotValMap.getTyped?, SlotValMap.union, SlotValMap.insert,
+      hk12, hk11, hk22, Bool.false_eq_true, ↓reduceIte, ↓reduceDIte, cast_eq, pure]
+    rfl
+  let e5 : SymExecEnv ctx := { e4.removeBack 1 with vals := e4.vals.insert 20 u64Sym u77 }
+  let e6 : SymExecEnv ctx := e5.partialApplyKey 0 (.loan 3) u64Sym u77
+  have h_e5 : execEndAbsBack ctx 1 [(3, 20, u64Sym)] [] [] e4 = pure e5 :=
+    execEndAbsBack_1_u64 e4 u77 he4_b1
+  have h_e6_val : e5.vals 20 u64Sym = some u77 := by
+    dsimp only [e5, SymValEnv.insert]; simp
+  have h_aux : ∀ (regs : List RegionVar), regs = [r0] →
+      HEq (synthesizeFinalBackTupleAux ctx initRes c₀ e6 regs)
+        (fun _ : Unit => (pure (u77, u10) :
+          ITree (termE ⊕ₑ EmptyE) (ctx.carrier u64Sym × ctx.carrier u64Sym))) := by
+    rintro _ rfl
+    rw [synthesizeFinalBackTupleAux]; dsimp only [c₀]
+    simp only [hniF, Bool.false_eq_true, ↓reduceDIte]
+    exact (cast_heq _ _).trans (h_cl_eq _ _ e6 h_mainIn h_mainOut horig_e4 hb0_e6)
+  have h_fn : cast hty (synthesizeFinalBackTuple ctx initRes c₀ e6) =
+      fun _ : Unit => pure (u77, u10) :=
+    eq_of_heq ((cast_heq hty _).trans (h_aux setChoiceInfo.outlivesDagOrder h_ord))
+  rw [h_e4, LawfulMonad.pure_bind, h_e5, LawfulMonad.pure_bind]
+  dsimp only [symValLookupFn]
+  rw [h_e6_val]
+  simp only [LawfulMonad.pure_bind]
+  dsimp only [c₀, u77, r0] at h_fn
+  exact congrFun h_fn ()
 
 private example :
     let ctx : PolyTyCtx EmptyE emptySemCrate setChoiceFd :=
@@ -779,10 +933,8 @@ private example :
               entries := [.projBorrows 10 mutU64Ty [r0]], canEnd := true }) xf_end1 ∧
         let Ω_preAbsExp :=
           ((initRes.state.setLocal 2 (.live (.bot (.ref .erased u64Sym .Mut)))).pushAbs
-            { id := 1, regions := [r0],
-              entries := [.borrowMut 3 (.ignored u64Sym), .projLoans 10 mutU64Ty [r0]] }).pushAbs
-            { id := 2, regions := [r0], parents := [],
-              entries := [.projBorrows 10 mutU64Ty [r0]], canEnd := true }
+            { id := 1, regions := [r0], entries := [.borrowMut 3 (.ignored u64Sym), .projLoans 10 mutU64Ty [r0]] }).pushAbs
+            { id := 2, regions := [r0], parents := [], entries := [.projBorrows 10 mutU64Ty [r0]], canEnd := true }
         let Ω_postAbsExp :=
           (initRes.state.setLocal 2 (.live (.bot (.ref .erased u64Sym .Mut)))).pushAbs
             { id := 1, regions := [r0], entries := [.borrowMut 3 (.ignored u64Sym)] }
@@ -791,19 +943,14 @@ private example :
           (initRes.state.setLocal 2 (.live (.bot (.ref .erased u64Sym .Mut)))).setAnon 0 (.borrowMut 3 (.sym 20 u64Sym))
         ReorgOneWithEnv emptySemCrate [] ctx (StaticGlobalSig.empty ctx) Ω_postAbsExp Ω_postAbsJoin xf_absJoin ∧
         let Ω_postEnd2 :=
-          { (SymState.empty.setLocal 0 (.live (.bot .unit)))
-              |>.setLocal 1 (.live (.sym 1 (.scalar .Bool)))
+          { (SymState.empty.setLocal 0 (.live (.bot .unit))).setLocal 1 (.live (.sym 1 (.scalar .Bool)))
               |>.setLocal 2 (.live (.bot (.ref .erased u64Sym .Mut)))
-              |>.setLocal 3 (.live (.borrowMut 4 (.sym 3 u64Sym)))
-              |>.setAnon 0 (.bot (.ref .erased u64Sym .Mut)) with
-            abs := [{ id := 0, regions := [r0], parents := [],
-                      entries := [.borrowMut 1 (.ignored u64Sym), .borrowMut 2 (.ignored u64Sym),
-                                  .loanMut 4 u64Sym], canEnd := false }] }
+              |>.setLocal 3 (.live (.borrowMut 4 (.sym 3 u64Sym))) |>.setAnon 0 (.bot (.ref .erased u64Sym .Mut)) with
+            abs := [{ id := 0, regions := [r0], parents := [], entries := [.borrowMut 1 (.ignored u64Sym), .borrowMut 2 (.ignored u64Sym), .loanMut 4 u64Sym], canEnd := false }] }
         ReorgOneWithEnv emptySemCrate [] ctx (StaticGlobalSig.empty ctx) Ω_postAbsJoin Ω_postEnd2 xf_end2 ∧
         let env₀ : SymExecEnv ctx :=
-          { vals := ((SymValEnv.empty ctx).insert 2 u64Sym u5).insert 3 u64Sym u10
-            slots := (SlotValMap.empty ctx).insert (.loan 4) u64Sym u10
-            backs := initParamBacks ctx initRes }
+          ({ vals := ((SymValEnv.empty ctx).insert 2 u64Sym u5).insert 3 u64Sym u10
+             backs := initParamBacks ctx initRes } : SymExecEnv ctx).partialApplyKey 0 (.loan 4) u64Sym u10
         ∃ hty : BackClosureTuple EmptyE emptySemCrate setChoiceFd ctx.tyCarriers ctx.constVals ctx.dicts contract.info ctx.adtMap =
             (Unit → ITree (termE ⊕ₑ EmptyE) (ctx.carrier u64Sym × ctx.carrier u64Sym)),
           (do
@@ -848,7 +995,7 @@ private example :
         cases hi with
         | sym hget _ _ => exact ⟨_, hget, rfl⟩
   have hr_join : (SymHole.localHole 2 .hole).read? initRes.state = some (.borrowMut 3 (.sym 2 u64Sym)) := by
-    rw [hst]; cbv
+    rw [hst]; exact setChoice_join_init_facts.1
   have hw_join : (SymHole.localHole 2 .hole).write? initRes.state (.symB 10 mutU64Ty) =
       some (initRes.state.setLocal 2 (.live (.symB 10 mutU64Ty))) := by
     rw [hst]; rfl
@@ -859,11 +1006,12 @@ private example :
       (Ω_mid := initRes.state.setLocal 2 (.live (.symB 10 mutU64Ty)))
       valOfJoin hr_join rfl rfl hmf.1 hmf.2.1 hmf.2.2.1 hmf.2.2.2.1
       hmf.2.2.2.2.1 (by rw [hmf.2.2.2.2.2.2.2.2.2]; simp) hmf.2.2.2.2.2.1 (by dsimp only [r0]; decide) hmf.2.2.2.2.2.2.1
-      ((initRes.state.hasSym_false_iff_symFresh 10).mp (by rw [hst]; cbv))
-      ((initRes.state.hasAbsId_false_iff_absIdFresh 1).mp (by rw [hst]; cbv))
+      (by rw [hst]; cbv)
+      ((initRes.state.hasSym_false_iff_symFresh 10).mp (by rw [hst]; exact setChoice_join_init_facts.2.1))
+      ((initRes.state.hasAbsId_false_iff_absIdFresh 1).mp (by rw [hst]; exact setChoice_join_init_facts.2.2.1))
       (.mutBorrow (v := .sym 2 u64Sym) 1 [r0] u64Sym (.empty (v := .sym 2 u64Sym) hmf.2.2.2.2.2.2.2.1)
         (by simp) hmf.2.2.2.2.2.2.2.2.1 (by dsimp only [r0]; decide))
-      hw_join hvalJoin
+      hw_join hvalJoin (by rw [hst]; dsimp only [mutU64Ty, r0]; exact setChoice_join_init_facts.2.2.2)
   rw [List.flatMap_cons, List.flatMap_nil, List.append_nil, hmf.2.2.2.2.2.2.2.2.2,
     List.map_cons, List.map_nil, List.cons_append, List.nil_append] at hJoin
   let Ω₂ := (initRes.state.setLocal 2 (.live (.symB 10 mutU64Ty))).pushAbs
@@ -892,18 +1040,15 @@ private example :
   let Ω₄ :=
     ((initRes.state.setLocal 2 (.live (.borrowMut 12 (.int (.Unsigned .U64) 77)))).pushAbs
       { id := 1, regions := [r0], entries := [.borrowMut 3 (.ignored u64Sym), .projLoans 10 mutU64Ty [r0]] }).pushAbs
-      { id := 2, regions := [r0], parents := [],
-        entries := [.projBorrows 10 mutU64Ty [r0], .loanMut 12 u64Sym], canEnd := true }
+      { id := 2, regions := [r0], parents := [], entries := [.projBorrows 10 mutU64Ty [r0], .loanMut 12 u64Sym], canEnd := true }
   let Ω₄_mid :=
     ((initRes.state.setLocal 2 (.live (.bot (.ref .erased u64Sym .Mut)))).pushAbs
       { id := 1, regions := [r0], entries := [.borrowMut 3 (.ignored u64Sym), .projLoans 10 mutU64Ty [r0]] }).pushAbs
-      { id := 2, regions := [r0], parents := [],
-        entries := [.projBorrows 10 mutU64Ty [r0], .loanMut 12 u64Sym], canEnd := true }
+      { id := 2, regions := [r0], parents := [], entries := [.projBorrows 10 mutU64Ty [r0], .loanMut 12 u64Sym], canEnd := true }
   let Ω_preAbsExp :=
     ((initRes.state.setLocal 2 (.live (.bot (.ref .erased u64Sym .Mut)))).pushAbs
       { id := 1, regions := [r0], entries := [.borrowMut 3 (.ignored u64Sym), .projLoans 10 mutU64Ty [r0]] }).pushAbs
-      { id := 2, regions := [r0], parents := [],
-        entries := [.projBorrows 10 mutU64Ty [r0]], canEnd := true }
+      { id := 2, regions := [r0], parents := [], entries := [.projBorrows 10 mutU64Ty [r0]], canEnd := true }
   have hw_end1a : (SymHole.localHole 2 .hole).write? Ω₄ (.bot (.ref .erased u64Sym .Mut)) = some Ω₄_mid := by
     dsimp only [Ω₄, Ω₄_mid]; rw [hst]; rfl
   have hw_end1b : (SymLoanTarget.absHole 2 1 .hole).replaceWithVal? Ω₄_mid (.int (.Unsigned .U64) 77) =
@@ -926,20 +1071,12 @@ private example :
     dsimp only [Ω_preAbsExp, setChoicePreAbsExp, r0, mutU64Ty]; rw [hst]
   have hΩ_postAbsExp_lit : Ω_postAbsExp = setChoicePostAbsExp := by
     dsimp only [Ω_postAbsExp, setChoicePostAbsExp, r0]; rw [hst]
-  have h_abs_pre2 : (Ω_preAbsExp.removeAbs 2).abs =
-      [ { id := 0, regions := [r0], parents := [],
-          entries := [.borrowMut 1 (.ignored u64Sym), .borrowMut 2 (.ignored u64Sym),
-                      .loanMut 3 u64Sym, .loanMut 4 u64Sym], canEnd := false }
-      , { id := 1, regions := [r0],
-          entries := [.borrowMut 3 (.ignored u64Sym), .projLoans 10 mutU64Ty [r0]] } ] := by
-    rw [hΩ_preAbsExp_lit]; exact setChoice_preAbsExp_rm2_abs
-  have hRel2 : ReleaseAbsEntriesSyms false 2 (Ω_preAbsExp.removeAbs 2) [.projBorrows 10 mutU64Ty [r0]] [] Ω_postAbsExp :=
+  have hRel2 : ReleaseAbsEntriesSyms false 2 (Ω_preAbsExp.removeAbs 2) [.projBorrows 10 mutU64Ty [r0]] [] [(1, 10, [r0])] Ω_postAbsExp :=
     .projBorrows (ancId := 1) (pre := [.borrowMut 3 (.ignored u64Sym)]) (suf := [])
-      (by dsimp only [Ω_preAbsExp]; rw [hst]; cbv)
-      (by dsimp only [Ω_preAbsExp]; rw [hst]; decide) rfl
+      (by dsimp only [Ω_preAbsExp]; rw [hst]; cbv) (by dsimp only [Ω_preAbsExp]; rw [hst]; decide) rfl
       (by intro e he; simp only [List.mem_append, List.mem_singleton, List.not_mem_nil, or_false] at he; subst he; simp [AbsProjEntry.kind])
       (by intro B hB hBne e he
-          rw [h_abs_pre2] at hB
+          rw [hΩ_preAbsExp_lit, setChoice_preAbsExp_rm2_abs] at hB
           simp only [List.mem_cons, List.not_mem_nil, or_false] at hB
           rcases hB with rfl | rfl
           · simp only [List.mem_cons, List.not_mem_nil, or_false] at he
@@ -950,15 +1087,8 @@ private example :
     ReorgOneWithEnv.endAbsFlat (aid := 2) (by dsimp only [Ω_preAbsExp]; rw [hst]; cbv)
       (by dsimp only [Ω_preAbsExp]; rw [hst]; decide) (by cbv)
       (by intro C hC
-          have h_abs_full : Ω_preAbsExp.abs =
-              [ { id := 0, regions := [r0], parents := [],
-                  entries := [.borrowMut 1 (.ignored u64Sym), .borrowMut 2 (.ignored u64Sym),
-                              .loanMut 3 u64Sym, .loanMut 4 u64Sym], canEnd := false }
-              , { id := 1, regions := [r0],
-                  entries := [.borrowMut 3 (.ignored u64Sym), .projLoans 10 mutU64Ty [r0]] }
-              , { id := 2, regions := [r0], parents := [],
-                  entries := [.projBorrows 10 mutU64Ty [r0]], canEnd := true } ] := by
-            rw [hΩ_preAbsExp_lit]; exact setChoice_preAbsExp_abs
+          have h_abs_full := setChoice_preAbsExp_abs
+          rw [← hΩ_preAbsExp_lit] at h_abs_full
           rw [h_abs_full] at hC
           simp only [List.mem_cons, List.not_mem_nil, or_false] at hC
           rcases hC with rfl | rfl | rfl <;> decide) hRel2
@@ -968,11 +1098,12 @@ private example :
   have hΩ_postAbsJoin_lit : Ω_postAbsJoin = setChoicePostAbsJoin := by
     dsimp only [Ω_postAbsJoin, setChoicePostAbsJoin]; rw [hst]
   have hRel1 : ReleaseAbsEntriesSyms false 1 (Ω_postAbsExp.removeAbs 1) [.borrowMut 3 (.ignored u64Sym)]
-      [(3, 20, u64Sym)] Ω_postAbsJoin :=
+      [(3, 20, u64Sym)] [] Ω_postAbsJoin :=
     .borrowMut (u := 0) (σ := 20) (ty := u64Sym) rfl
       ⟨setChoice_ignored_clean.1, setChoice_ignored_clean.2.1⟩ (fun _ => setChoice_ignored_clean.2.2)
       (by rw [hΩ_postAbsExp_lit]; exact h_paf.1)
       ((Ω_postAbsExp.removeAbs 1).hasSym_false_iff_symFresh 20 |>.mp (by rw [hΩ_postAbsExp_lit]; exact h_paf.2))
+      (by rw [hΩ_postAbsExp_lit]; exact setChoice_postAbsExp_syms_lt)
       (fun h => False.elim (Bool.false_ne_true (setChoice_ignored_clean.2.2.symm.trans h)))
       (by rw [hΩ_postAbsExp_lit, hΩ_postAbsJoin_lit, setChoice_postAbsJoin_eq]; exact .nil _)
   have hAbsJoin : ReorgOneWithEnv emptySemCrate [] ctx sglob Ω_postAbsExp Ω_postAbsJoin _ :=
@@ -981,12 +1112,8 @@ private example :
       (by rw [hΩ_postAbsExp_lit]; exact setChoice_postAbsExp_abs1.2)
       rfl
       (by intro C hC
-          have h_abs : Ω_postAbsExp.abs =
-              [ { id := 0, regions := [r0], parents := [],
-                  entries := [.borrowMut 1 (.ignored u64Sym), .borrowMut 2 (.ignored u64Sym),
-                              .loanMut 3 u64Sym, .loanMut 4 u64Sym], canEnd := false }
-              , { id := 1, regions := [r0], entries := [.borrowMut 3 (.ignored u64Sym)] } ] := by
-            rw [hΩ_postAbsExp_lit]; exact setChoice_postAbsExp_abs
+          have h_abs := setChoice_postAbsExp_abs
+          rw [← hΩ_postAbsExp_lit] at h_abs
           rw [h_abs] at hC
           simp only [List.mem_cons, List.not_mem_nil, or_false] at hC
           rcases hC with rfl | rfl <;> decide) hRel1
@@ -1028,228 +1155,106 @@ private example :
   rcases contract with ⟨cRet, cInfo, cBacks⟩
   dsimp only at hcInfo hcSpecs hcRet ⊢
   subst hcRet; subst hcInfo; subst hcSpecs
-  have h_ord : setChoiceInfo.outlivesDagOrder = [r0] := rfl
-  have hscsf := setChoice_slot_facts
-  have h_ni : setChoiceInfo.sig.nestedInnerRegions = [] := hscsf.1
-  have h_mainIn : mainInSlotTysAt setChoiceInfo r0 = [] := by dsimp only [r0]; exact hscsf.2.1
-  have h_mainOut : mainOutSlotTysAt setChoiceInfo r0 = [u64Sym, u64Sym] := by dsimp only [r0]; exact hscsf.2.2.1
-  have hty : BackClosureTuple EmptyE emptySemCrate setChoiceFd ctx.tyCarriers ctx.constVals ctx.dicts
-      setChoiceInfo ctx.adtMap =
-      (Unit → ITree (termE ⊕ₑ EmptyE) (ctx.carrier u64Sym × ctx.carrier u64Sym)) := by
-    dsimp only [BackClosureTuple]; rw [h_ord]
-    dsimp only [List.map, rightProdType, BackRegionClosure]; rw [h_ni]
-    dsimp only [List.contains, List.elem_nil, Bool.false_eq_true, ↓reduceIte]
-    rw [h_mainIn, h_mainOut]; rfl
-  refine ⟨hty, ?_⟩
-  let env₀ : SymExecEnv ctx :=
-    { vals := ((SymValEnv.empty ctx).insert 2 u64Sym u5).insert 3 u64Sym u10
-      slots := (SlotValMap.empty ctx).insert (.loan 4) u64Sym u10
-      backs := initParamBacks ctx initRes }
   have heq_mainOut : (finalSpecOutKeys initRes r0 false
       [.borrowMut 1 (.ignored u64Sym), .borrowMut 2 (.ignored u64Sym)] (some (.tuple []))) = [.loan 1, .loan 2] := by
     have h0 := setChoice_finalOut_init
     rw [hres] at h0; exact Option.some.inj h0
-  have heq_mainIn : (finalSpecInKeys setChoiceInfo r0 false []) = [] := by
-    dsimp only [r0]; exact hscsf.2.2.2.1
-  let specChoice : BackClosureSpec :=
-    { region := r0, isPipe := false, absId := 0, inSlotTys := [],
-      outSlotTys := [u64Sym, u64Sym], inEntries := [],
-      outEntries := [.borrowMut 1 (.ignored u64Sym), .borrowMut 2 (.ignored u64Sym)] }
-  let c₀ : FinalSymContract :=
-    { retVal := .tuple [], info := setChoiceInfo, backClosures := [specChoice] }
-  have h_find : c₀.backClosures.find? (fun s => s.region == r0 && s.isPipe == false) =
-      some specChoice := by
-    dsimp only [c₀, specChoice, r0]; exact hscsf.2.2.2.2.2
-  have hniF : setChoiceInfo.sig.nestedInnerRegions.contains r0 = false := by rw [h_ni]; rfl
-  have h_cl_eq : ∀ (inS outS : List SymTy) (env_e : SymExecEnv ctx),
-      inS = [] → outS = [u64Sym, u64Sym] →
-      env_e.slots (.loan 1) = none →
-      env_e.slots (.loan 2) = none →
-      env_e.slots (.loan 3) = some ⟨u64Sym, u77⟩ →
-      env_e.slots (.loan 4) = some ⟨u64Sym, u10⟩ →
-      env_e.backs 0 = (initParamBacks ctx initRes) 0 →
-      HEq (synthesizeSlotClosure ctx initRes c₀ env_e r0 false inS outS)
-        (fun _ : Unit => (pure (u77, u10) :
-          ITree (termE ⊕ₑ EmptyE) (ctx.carrier u64Sym × ctx.carrier u64Sym))) := by
-    rintro _ _ env_e rfl rfl hs1 hs2 hs3 hs4 hb0
-    apply heq_of_eq; funext x; cases x
-    dsimp only [synthesizeSlotClosure]; rw [h_find]; dsimp only
-    rw [heq_mainIn, heq_mainOut]
-    dsimp only [c₀, setChoiceInfo]
-    simp only [routeRetNestedLoans_unit]
-    dsimp only [writeSlotKeysRightProd, readSlotKeysRightProd?]
-    rw [hb0]; dsimp only [initParamBacks]; rw [hiMain, hiPipe]; dsimp only [List.foldl]; rw [hiAbs, hiExt]
-    simp only [inSlotKeyOfEntry?, outSlotKeyOfEntry?, List.filterMap, List.zip, List.zipWith, List.foldl,
-      SlotValMap.getTyped?]
-    have h00 : ((0 : AbsId) == 0) = true := rfl
-    simp only [h00, ↓reduceIte, LawfulMonad.pure_bind]
-    have hk41 : (BackSlotKey.loan 4 == BackSlotKey.loan 1) = false := rfl
-    have hk11 : (BackSlotKey.loan 1 == BackSlotKey.loan 1) = true := rfl
-    have hk22 : (BackSlotKey.loan 2 == BackSlotKey.loan 2) = true := rfl
-    have hk12 : (BackSlotKey.loan 1 == BackSlotKey.loan 2) = false := rfl
-    have hk21 : (BackSlotKey.loan 2 == BackSlotKey.loan 1) = false := rfl
-    rw [hs3]
-    simp only [↓reduceDIte, cast_eq]
-    rw [SlotValMap.insertIfAbsent_of_none _ (.loan 1) _ _ hs1]
-    simp only [SlotValMap.insert, hk41, Bool.false_eq_true, ↓reduceIte]
-    rw [hs4]
-    simp only [↓reduceDIte, cast_eq]
-    have h2_none : (env_e.slots.insert (.loan 1) u64Sym u77) (.loan 2) = none := by
-      simp [SlotValMap.insert, hk21, hs2]
-    rw [SlotValMap.insertIfAbsent_of_none _ (.loan 2) _ _ h2_none]
-    simp only [SlotValMap.insert, hk11, hk22, hk12, ↓reduceIte, Bool.false_eq_true, ↓reduceDIte, cast_eq, pure]
-    rfl
-  have h120 : ((1 : AbsId) == 2) = false := rfl
-  have h110 : ((1 : AbsId) == 1) = true := rfl
-  have h220 : ((2 : AbsId) == 2) = true := rfl
-  have hk12_12 : (BackSlotKey.loan 12 == BackSlotKey.loan 12) = true := rfl
-  have hk3_3 : (BackSlotKey.loan 3 == BackSlotKey.loan 3) = true := rfl
-  have hk4_3 : (BackSlotKey.loan 4 == BackSlotKey.loan 3) = false := rfl
-  have hk4_10 : (BackSlotKey.loan 4 == BackSlotKey.proj 10 r0) = false := rfl
-  have hk4_12 : (BackSlotKey.loan 4 == BackSlotKey.loan 12) = false := rfl
-  have hk3_4 : (BackSlotKey.loan 3 == BackSlotKey.loan 4) = false := rfl
-  have hk3_10 : (BackSlotKey.loan 3 == BackSlotKey.proj 10 (.free 0)) = false := rfl
-  have hk3_12 : (BackSlotKey.loan 3 == BackSlotKey.loan 12) = false := rfl
-  have hk1_3 : (BackSlotKey.loan 1 == BackSlotKey.loan 3) = false := rfl
-  have hk1_10 : (BackSlotKey.loan 1 == BackSlotKey.proj 10 r0) = false := rfl
-  have hk1_12 : (BackSlotKey.loan 1 == BackSlotKey.loan 12) = false := rfl
-  have hk1_4 : (BackSlotKey.loan 1 == BackSlotKey.loan 4) = false := rfl
-  have hk2_3 : (BackSlotKey.loan 2 == BackSlotKey.loan 3) = false := rfl
-  have hk2_10 : (BackSlotKey.loan 2 == BackSlotKey.proj 10 r0) = false := rfl
-  have hk2_12 : (BackSlotKey.loan 2 == BackSlotKey.loan 12) = false := rfl
-  have hk2_4 : (BackSlotKey.loan 2 == BackSlotKey.loan 4) = false := rfl
+  let env₀ : SymExecEnv ctx :=
+    ({ vals := ((SymValEnv.empty ctx).insert 2 u64Sym u5).insert 3 u64Sym u10
+       backs := initParamBacks ctx initRes } : SymExecEnv ctx).partialApplyKey 0 (.loan 4) u64Sym u10
   have h77u : UScalar.ofInt? 64 .U64 77 = some ⟨BitVec.ofNat 64 77⟩ := by decide
   let e1 : SymExecEnv ctx :=
     (env₀.insertVal 10 mutU64Ty (cast (ctx.carrier_ref r0 u64Sym .Mut).symm u5)).insertBack 1
       (fun m => pure (valToSymBRelay [] ctx 10 mutU64Ty (.borrowMut 3 (.sym 2 u64Sym)) m))
   let e2 : SymExecEnv ctx :=
-    (e1.insertVal 11 u64Sym (cast (ctx.carrier_ref r0 u64Sym .Mut)
-      (cast (ctx.carrier_ref r0 u64Sym .Mut).symm u5))).insertBack 2
-      (fun m => match m.getTyped? (.loan 12) u64Sym with
-        | some a => pure (m.insertIfAbsent (.proj 10 r0) u64Sym a)
-        | none => pure m)
-  let e3 : SymExecEnv ctx := e2.insertSlot (.loan 12) u64Sym u77
-  let e4 : SymExecEnv ctx :=
-    { e3.removeBack 2 with slots := e3.slots.insert (.proj 10 r0) u64Sym u77 }
-  let e5 : SymExecEnv ctx :=
-    { e4.removeBack 1 with
-      vals := e4.vals.insert 20 u64Sym u77
-      slots := e4.slots.insert (.loan 3) u64Sym u77 }
-  let e6 : SymExecEnv ctx := e5.insertSlot (.loan 3) u64Sym u77
-  have h_e4 : execEndAbsBack ctx 2 [] [] e3 = pure e4 := by
-    dsimp only [execEndAbsBack, bindReleasedMutSyms?, e4, e3, e2, e1, env₀,
-      SymExecEnv.removeBack, SymExecEnv.insertBack, SymExecEnv.insertSlot, SymExecEnv.insertVal]
-    have hkp10_12 : (BackSlotKey.proj 10 r0 == BackSlotKey.loan 12) = false := rfl
-    have hkp10_4 : (BackSlotKey.proj 10 r0 == BackSlotKey.loan 4) = false := rfl
-    simp only [h220, ↓reduceIte, SlotValMap.getTyped?, SlotValMap.insertIfAbsent, SlotValMap.insert,
-      SlotValMap.empty, hk12_12, hkp10_12, hkp10_4, Option.isSome, Bool.false_eq_true,
-      ↓reduceIte, ↓reduceDIte, cast_eq, LawfulMonad.pure_bind, List.isEmpty_nil, Bool.true_or]
-  have h_e5 : execEndAbsBack ctx 1 [(3, 20, u64Sym)] [] e4 = pure e5 := by
-    dsimp only [execEndAbsBack, e5, e4, e3, e2, e1, env₀, SymExecEnv.removeBack, SymExecEnv.insertBack,
-      SymExecEnv.insertSlot, SymExecEnv.insertVal, mutU64Ty, r0]
-    simp only [h120, h110, Bool.false_eq_true, ↓reduceIte]
-    have hkp10f : (BackSlotKey.proj 10 (.free 0) == BackSlotKey.proj 10 (.free 0)) = true := rfl
-    have hm10 : (((((SlotValMap.empty ctx).insert (.loan 4) u64Sym u10).insert (.loan 12) u64Sym u77).insert
-        (.proj 10 (.free 0)) u64Sym u77).getTyped? (.proj 10 (.free 0)) u64Sym) = some u77 := by
-      simp only [SlotValMap.getTyped?, SlotValMap.insert, hkp10f, ↓reduceIte, ↓reduceDIte, cast_eq]
-    rw [setChoice_valToSymB_step ctx _ u77 hm10]
-    dsimp only [bindReleasedMutSyms?]
-    simp only [SlotValMap.getTyped?, SlotValMap.insertIfAbsent, SlotValMap.insert, SlotValMap.empty,
-      hk3_3, hk3_10, hk3_12, hk3_4, Option.isSome, ↓reduceIte, ↓reduceDIte, cast_eq,
-      setChoice_ignored_clean.2.2, Bool.false_eq_true, LawfulMonad.pure_bind, List.isEmpty_nil, Bool.true_or]
-  have h_e6_val : e5.vals 20 u64Sym = some u77 := by
-    dsimp only [e5, SymValEnv.insert]; simp
-  have hs1_e6 : e6.slots (.loan 1) = none := by
-    dsimp only [e6, e5, e4, e3, e2, e1, env₀, SymExecEnv.insertSlot, SymExecEnv.removeBack,
-      SymExecEnv.insertBack, SymExecEnv.insertVal, SlotValMap.insert, SlotValMap.empty]
-    simp [hk1_3, hk1_10, hk1_12, hk1_4]
-  have hs2_e6 : e6.slots (.loan 2) = none := by
-    dsimp only [e6, e5, e4, e3, e2, e1, env₀, SymExecEnv.insertSlot, SymExecEnv.removeBack,
-      SymExecEnv.insertBack, SymExecEnv.insertVal, SlotValMap.insert, SlotValMap.empty]
-    simp [hk2_3, hk2_10, hk2_12, hk2_4]
-  have hs3_e6 : e6.slots (.loan 3) = some ⟨u64Sym, u77⟩ := by
-    dsimp only [e6, SymExecEnv.insertSlot, SlotValMap.insert]; simp
-  have hs4_e6 : e6.slots (.loan 4) = some ⟨u64Sym, u10⟩ := by
-    dsimp only [e6, e5, e4, e3, e2, e1, env₀, SymExecEnv.insertSlot, SymExecEnv.removeBack,
-      SymExecEnv.insertBack, SymExecEnv.insertVal, SlotValMap.insert]
-    simp [hk4_3, hk4_10, hk4_12]
-  have hb0_e6 : e6.backs 0 = (initParamBacks ctx initRes) 0 := by
-    dsimp only [e6, e5, e4, e3, e2, e1, env₀, SymExecEnv.insertSlot, SymExecEnv.removeBack,
-      SymExecEnv.insertBack, SymExecEnv.insertVal]
-    simp
-  have h_aux : ∀ (regs : List RegionVar), regs = [r0] →
-      HEq (synthesizeFinalBackTupleAux ctx initRes c₀ e6 regs)
-        (fun _ : Unit => (pure (u77, u10) :
-          ITree (termE ⊕ₑ EmptyE) (ctx.carrier u64Sym × ctx.carrier u64Sym))) := by
-    rintro _ rfl
-    rw [synthesizeFinalBackTupleAux]; dsimp only [c₀]
-    simp only [hniF, Bool.false_eq_true, ↓reduceDIte]
-    exact (cast_heq _ _).trans (h_cl_eq _ _ e6 h_mainIn h_mainOut hs1_e6 hs2_e6 hs3_e6 hs4_e6 hb0_e6)
-  have h_fn : cast hty (synthesizeFinalBackTuple ctx initRes c₀ e6) =
-      fun _ : Unit => pure (u77, u10) :=
-    eq_of_heq ((cast_heq hty _).trans (h_aux setChoiceInfo.outlivesDagOrder h_ord))
+    ({ (e1.insertVal 11 u64Sym (cast (ctx.carrier_ref r0 u64Sym .Mut)
+        (cast (ctx.carrier_ref r0 u64Sym .Mut).symm u5))) with
+       usedOrigins := [12] }).insertBack 2
+      (fun m_in => match m_in.getTyped? (.loan 12) u64Sym with
+        | some a => pure ((SlotValMap.empty ctx).insert (.proj 10 r0) u64Sym a)
+        | none => Aeneas.ITree.ub "missing expandSymRefMut input")
+  let e3 : SymExecEnv ctx := e2.partialApplyKey 2 (.loan 12) u64Sym u77
+  let m_out2 : SlotValMap ctx := (SlotValMap.empty ctx).insert (.proj 10 r0) u64Sym u77
+  let m_proj2 : SlotValMap ctx := fun
+    | .proj σ' r => if σ' == 10 && [r0].contains r then m_out2 (.proj σ' r) else none
+    | _ => none
+  let e4 : SymExecEnv ctx := (e3.removeBack 2).partialApplyMap 1 m_proj2
   have h_val0 : valOfJoin env₀ = some (cast (ctx.carrier_ref r0 u64Sym .Mut).symm u5) := by
-    dsimp only [valOfJoin, env₀, SymValEnv.insert]
-    simp
+    dsimp only [valOfJoin, env₀, SymExecEnv.partialApplyKey, SymExecEnv.insertBack, SymValEnv.insert]; simp
   have h_e1_val : e1.vals 10 mutU64Ty = some (cast (ctx.carrier_ref r0 u64Sym .Mut).symm u5) := by
-    dsimp only [e1, SymExecEnv.insertBack, SymExecEnv.insertVal, SymValEnv.insert]
-    simp
+    dsimp only [e1, SymExecEnv.insertBack, SymExecEnv.insertVal, SymValEnv.insert]; simp
+  have h_allL₂ : Ω₂.allLoans.any (fun x => id x == 12) = false := by
+    rw [hΩ₂_lit]; exact setChoice_o2_no12
+  have h_mint := mintFreshLoan_fresh_id
+    (e1.insertVal 11 u64Sym (cast (ctx.carrier_ref r0 u64Sym .Mut) (cast (ctx.carrier_ref r0 u64Sym .Mut).symm u5)))
+    Ω₂.allLoans 12 rfl rfl h_allL₂
   rw [h_val0]
   simp only [LawfulMonad.pure_bind]
   rw [h_e1_val]
   simp only [LawfulMonad.pure_bind]
   dsimp only [scalarLiteralValFn?]
   simp only [h77u, Option.map_some, ↓reduceDIte, LawfulMonad.pure_bind]
-  have h_bind3 :
-      (execEndAbsBack ctx 2 [] [] e3 >>= fun e4' =>
-        execEndAbsBack ctx 1 [(3, 20, u64Sym)] [] e4' >>= fun e5' =>
-          (match symValLookupFn ctx 20 u64Sym e5' with
-            | some a => pure (e5'.insertSlot (.loan 3) u64Sym a)
-            | none => Aeneas.ITree.ub "missing endMutLoan value") >>= fun env_end =>
-            cast hty (synthesizeFinalBackTuple ctx initRes c₀ env_end) ()) =
-      pure (u77, u10) := by
-    rw [h_e4, LawfulMonad.pure_bind, h_e5, LawfulMonad.pure_bind]
-    dsimp only [symValLookupFn]
-    rw [h_e6_val]
-    simp only [LawfulMonad.pure_bind]
-    exact congrFun h_fn ()
-  have hb_cong : ∀ {α β : Type} {x₁ x₂ : ITree (termE ⊕ₑ EmptyE) α}
+  rw [h_mint]
+  have he4_b1 : e4.backs 1 (SlotValMap.empty ctx) =
+      pure ((SlotValMap.empty ctx).insert (.loan 3) u64Sym u77) := by
+    have hm10 : ((m_proj2.union (SlotValMap.empty ctx)).getTyped? (.proj 10 (.free 0)) u64Sym) = some u77 := by
+      have hr0c : ([RegionVar.free 0] : List RegionVar).contains (.free 0) = true := rfl
+      dsimp only [m_proj2, m_out2, r0, SlotValMap.getTyped?, SlotValMap.union, SlotValMap.insert, SlotValMap.empty]
+      simp only [beq_self_eq_true, hr0c, Bool.and_self, ↓reduceIte, ↓reduceDIte, cast_eq]
+    have hstep := setChoice_valToSymB_step ctx (m_proj2.union (SlotValMap.empty ctx)) u77 hm10
+    change ((e3.removeBack 2).partialApplyMap 1 m_proj2).backs 1 (SlotValMap.empty ctx) = _
+    rw [backs_partialApplyMap_removeBack_1, show e3 = e2.partialApplyKey 2 (.loan 12) u64Sym u77 from rfl,
+      backs_partialApplyKey_2, show e2.backs 1 (m_proj2.union (SlotValMap.empty ctx)) = _ from backs_insertBack_2 _ _ _,
+      show ({ (e1.insertVal 11 u64Sym (cast (ctx.carrier_ref r0 u64Sym .Mut) (cast (ctx.carrier_ref r0 u64Sym .Mut).symm u5))) with usedOrigins := [12] } : SymExecEnv ctx).backs 1 = e1.backs 1 from rfl,
+      show e1 = (env₀.insertVal 10 mutU64Ty (cast (ctx.carrier_ref r0 u64Sym .Mut).symm u5)).insertBack 1 _ from rfl,
+      backs_insertBack_1]
+    dsimp only [m_proj2, m_out2, mutU64Ty, r0] at hstep ⊢; rw [hstep]
+  have hb0_e6 : ({ e4.removeBack 1 with vals := e4.vals.insert 20 u64Sym u77 }.partialApplyKey
+      0 (.loan 3) u64Sym u77).backs 0 (SlotValMap.empty ctx) =
+      pure (((SlotValMap.empty ctx).insert (.loan 1) u64Sym u77).insert (.loan 2) u64Sym u10) := by
+    have h00 : ((0 : AbsId) == 0) = true := rfl; have h01 : ((0 : AbsId) == 1) = false := rfl
+    have h02 : ((0 : AbsId) == 2) = false := rfl
+    dsimp only [e4, e3, e2, e1, env₀, SymExecEnv.partialApplyKey, SymExecEnv.partialApplyMap,
+      SymExecEnv.removeBack, SymExecEnv.insertBack, SymExecEnv.insertVal, initParamBacks]
+    rw [hiMain, hiPipe]; dsimp only [List.foldl]; rw [hiAbs, hiExt]
+    simp only [h01, h02, h00, Bool.false_eq_true, ↓reduceIte, inSlotKeyOfEntry?, outSlotKeyOfEntry?,
+      List.filterMap, List.zip, List.zipWith, List.foldl, SlotValMap.getTyped?, SlotValMap.insert,
+      SlotValMap.empty]
+    have hk33 : (BackSlotKey.loan 3 == BackSlotKey.loan 3) = true := rfl
+    have hk44 : (BackSlotKey.loan 4 == BackSlotKey.loan 4) = true := rfl
+    have hk34 : (BackSlotKey.loan 3 == BackSlotKey.loan 4) = false := rfl
+    simp only [hk34, hk44, hk33, Bool.false_eq_true, ↓reduceIte, ↓reduceDIte, cast_eq]
+  let e2_base := e1.insertVal 11 u64Sym (cast (ctx.carrier_ref r0 u64Sym .Mut)
+    (cast (ctx.carrier_ref r0 u64Sym .Mut).symm u5))
+  let e3_goal : SymExecEnv ctx :=
+    (({ vals := e2_base.vals, backs := e2_base.backs, innerOrigin := e2_base.innerOrigin, usedOrigins := [12] } :
+        SymExecEnv ctx).insertBack 2
+      fun m_in => match m_in.getTyped? (.loan 12) u64Sym with
+        | some a => pure ((SlotValMap.empty ctx).insert (.proj 10 r0) u64Sym a)
+        | none => Aeneas.ITree.ub "missing expandSymRefMut input").partialApplyKey 2 (.loan 12) u64Sym u77
+  have h_e4_goal : execEndAbsBack ctx 2 [] [(1, 10, [.free 0])] [] e3_goal = pure e4 := by
+    dsimp only [execEndAbsBack, e4, e3_goal, e2_base, e3, e2, e1, env₀, m_out2, m_proj2,
+      SymExecEnv.partialApplyKey, SymExecEnv.insertBack]
+    have h220 : ((2 : AbsId) == 2) = true := rfl
+    have hk12_12 : (BackSlotKey.loan 12 == BackSlotKey.loan 12) = true := rfl
+    simp only [h220, ↓reduceIte, SlotValMap.getTyped?, SlotValMap.insert, hk12_12,
+      ↓reduceDIte, cast_eq, LawfulMonad.pure_bind, bindReleasedMutSyms?, List.foldl]; rfl
+  obtain ⟨hty, h_ex⟩ := setChoice_tail_eq ctx initRes u10 u77 rfl heq_mainOut e3_goal e4 h_e4_goal he4_b1 hb0_e6 rfl
+  refine ⟨hty, ?_⟩
+  dsimp only [e3_goal, e2_base] at h_ex
+  have h_r0_eq : r0 = .free 0 := rfl
+  have h_u77_eq : u77 = cast (ctx.carrier_uint .U64).symm ⟨BitVec.ofNat 64 77⟩ := rfl
+  rw [h_r0_eq] at h_ex
+  rw [h_r0_eq, ← h_u77_eq]
+  refine Eq.mp (congrArg (· = _) ?_) h_ex
+  have hbc : ∀ {α β : Type} {x₁ x₂ : ITree (termE ⊕ₑ EmptyE) α}
       {f₁ f₂ : α → ITree (termE ⊕ₑ EmptyE) β},
-      x₁ = x₂ → f₁ = f₂ → (x₁ >>= f₁) = (x₂ >>= f₂) := by
-    rintro _ _ _ _ _ _ rfl rfl; rfl
-  have h_eq1 :
-      (({ vals := ((SymValEnv.empty ctx).insert 2 u64Sym u5).insert 3 u64Sym u10,
-          slots := (SlotValMap.empty ctx).insert (.loan 4) u64Sym u10,
-          backs := initParamBacks ctx initRes } : SymExecEnv ctx).insertVal
-        10 mutU64Ty (cast (ctx.carrier_ref r0 u64Sym .Mut).symm u5)).insertBack 1
-        (fun m => pure (valToSymBRelay [] ctx 10 mutU64Ty (.borrowMut 3 (.sym 2 u64Sym)) m)) =
-      e1 := rfl
-  have h_eq3 : ∀ (f₂ : SlotValMap ctx → ITree (termE ⊕ₑ EmptyE) (SlotValMap ctx)),
-      f₂ = (fun m : SlotValMap ctx =>
-        (match m.getTyped? (.loan 12) u64Sym with
-         | some a => pure (m.insertIfAbsent (.proj 10 r0) u64Sym a)
-         | none => pure m : ITree (termE ⊕ₑ EmptyE) (SlotValMap ctx))) →
-      ((((({ vals := ((SymValEnv.empty ctx).insert 2 u64Sym u5).insert 3 u64Sym u10,
-              slots := (SlotValMap.empty ctx).insert (.loan 4) u64Sym u10,
-              backs := initParamBacks ctx initRes } : SymExecEnv ctx).insertVal
-            10 mutU64Ty (cast (ctx.carrier_ref r0 u64Sym .Mut).symm u5)).insertBack 1
-          (fun m => pure (valToSymBRelay [] ctx 10 mutU64Ty (.borrowMut 3 (.sym 2 u64Sym)) m))).insertVal
-        11 u64Sym (cast (ctx.carrier_ref r0 u64Sym .Mut) (cast (ctx.carrier_ref r0 u64Sym .Mut).symm u5))).insertBack 2
-        f₂).insertSlot (.loan 12) u64Sym
-        (cast (ctx.carrier_uint .U64).symm ⟨BitVec.ofNat 64 77⟩) =
-      e3 := by
-    rintro f₂ rfl
-    rw [h_eq1]
-  refine Eq.mp (congrArg (· = pure (u77, u10)) ?_) h_bind3
-  refine hb_cong (congrArg (execEndAbsBack ctx 2 [] [])
-    (h_eq3 _ (by funext m; cases m.getTyped? (.loan 12) u64Sym <;> rfl)).symm) ?_
-  · funext e4'
-    refine hb_cong rfl ?_
-    funext e5'
-    refine hb_cong ?_ ?_
-    · cases symValLookupFn ctx 20 u64Sym e5' <;> rfl
-    · funext env_end
-      dsimp only [c₀, specChoice, r0]
+      x₁ = x₂ → (∀ y, f₁ y = f₂ y) → (x₁ >>= f₁) = (x₂ >>= f₂) := by
+    rintro _ _ _ _ _ _ rfl hf; exact congrArg _ (funext hf)
+  refine hbc ?_ fun e4' => hbc rfl fun e5' => hbc ?_ fun env_end => ?_
+  · congr 6; funext m_in; cases m_in.getTyped? (.loan 12) u64Sym <;> rfl
+  · cases symValLookupFn ctx 20 u64Sym e5' <;> rfl
+  · rfl
 
 /-- Canary 7 (`[P1-3]` Nested-Borrow `pipeAbsIds` + `splitPendingMutBorrow` Relay on
     `set_nested<'a, 'b>(pp: &'a mut &'b mut u64, y: &'b mut u64) { *pp = y; }`):
@@ -1458,121 +1463,103 @@ private theorem symState_opt_eq_of_beq {o : Option SymState} {s : SymState}
   obtain ⟨s', hs', hb⟩ := Option.map_eq_some_iff.mp h
   rw [hs', SymState.beq_sound hb]
 
+private theorem heq_prod {α₁ α₂ β₁ β₂ : Type} {a₁ : α₁} {a₂ : α₂} {b₁ : β₁} {b₂ : β₂}
+    (hα : α₁ = α₂) (hβ : β₁ = β₂) (ha : a₁ ≍ a₂) (hb : b₁ ≍ b₂) : (a₁, b₁) ≍ (a₂, b₂) := by
+  subst hα hβ; cases eq_of_heq ha; cases eq_of_heq hb; rfl
+
+private def setNestedPreSplit : SymState :=
+  let r0 : RegionVar := .free 0; let r1 : RegionVar := .free 1; let refB : SymTy := .ref r1 u64Sym .Mut
+  { (SymState.empty.setLocal 0 (.live (.bot .unit))).setLocal 1 (.live (.borrowMut 3 (.borrowMut 4 (.sym 3 u64Sym))))
+      |>.setLocal 2 (.live (.bot (.ref .erased u64Sym .Mut))) with
+    abs := [ { id := 0, regions := [r0], parents := [], entries := [.borrowMut 1 (.ignored refB), .loanMut 3 refB], canEnd := false }
+           , { id := 2, regions := [r1], parents := [0], entries := [.symProj 1 refB [r1] true], canEnd := false }
+           , { id := 1, regions := [r1], parents := [2], entries := [.projBorrows 1 refB [r1], .borrowMut 2 (.ignored u64Sym), .loanMut 4 u64Sym], canEnd := false } ] }
+
+private def setNestedSplit1 : SymState :=
+  let refB : SymTy := .ref (.free 1) u64Sym .Mut
+  { (SymState.empty.setLocal 0 (.live (.bot .unit))).setLocal 1 (.live (.bot (.ref .erased refB .Mut)))
+      |>.setLocal 2 (.live (.bot (.ref .erased u64Sym .Mut))) with
+    abs := setNestedPreSplit.abs }
+
+private def setNestedSplit2 : SymState :=
+  let r0 : RegionVar := .free 0; let r1 : RegionVar := .free 1; let refB : SymTy := .ref r1 u64Sym .Mut
+  { setNestedSplit1 with
+    abs := [ { id := 0, regions := [r0], parents := [], entries := [.borrowMut 1 (.ignored refB)], canEnd := false }
+           , { id := 2, regions := [r1], parents := [0], entries := [.symProj 1 refB [r1] true], canEnd := false }
+           , { id := 1, regions := [r1], parents := [2], entries := [.projBorrows 1 refB [r1], .borrowMut 2 (.ignored u64Sym), .loanMut 4 u64Sym], canEnd := false } ] }
+
+private def setNestedPostSplit : SymState := { setNestedSplit1 with abs := setNestedEndState.abs }
+
 private theorem setNested_split_facts :
-    let r0 : RegionVar := .free 0
     let r1 : RegionVar := .free 1
     let refB : SymTy := .ref r1 u64Sym .Mut
     let v_in : SymVal := .borrowMut 4 (.sym 3 u64Sym)
-    let Ω_pre : SymState :=
-      { (SymState.empty.setLocal 0 (.live (.bot .unit)))
-          |>.setLocal 1 (.live (.borrowMut 3 v_in))
-          |>.setLocal 2 (.live (.bot (.ref .erased u64Sym .Mut))) with
-        abs :=
-          [ { id := 0, regions := [r0], parents := [],
-              entries := [.borrowMut 1 (.ignored refB), .loanMut 3 refB], canEnd := false }
-          , { id := 2, regions := [r1], parents := [0],
-              entries := [.symProj 1 refB [r1] true], canEnd := false }
-          , { id := 1, regions := [r1], parents := [2],
-              entries := [.projBorrows 1 refB [r1], .borrowMut 2 (.ignored u64Sym), .loanMut 4 u64Sym],
-              canEnd := false } ] }
-    let Ω_s1 : SymState :=
-      { (SymState.empty.setLocal 0 (.live (.bot .unit)))
-          |>.setLocal 1 (.live (.bot (.ref .erased refB .Mut)))
-          |>.setLocal 2 (.live (.bot (.ref .erased u64Sym .Mut))) with
-        abs := Ω_pre.abs }
-    let Ω_s2 : SymState :=
-      { (SymState.empty.setLocal 0 (.live (.bot .unit)))
-          |>.setLocal 1 (.live (.bot (.ref .erased refB .Mut)))
-          |>.setLocal 2 (.live (.bot (.ref .erased u64Sym .Mut))) with
-        abs :=
-          [ { id := 0, regions := [r0], parents := [],
-              entries := [.borrowMut 1 (.ignored refB)], canEnd := false }
-          , { id := 2, regions := [r1], parents := [0],
-              entries := [.symProj 1 refB [r1] true], canEnd := false }
-          , { id := 1, regions := [r1], parents := [2],
-              entries := [.projBorrows 1 refB [r1], .borrowMut 2 (.ignored u64Sym), .loanMut 4 u64Sym],
-              canEnd := false } ] }
-    let Ω_post : SymState :=
-      { (SymState.empty.setLocal 0 (.live (.bot .unit)))
-          |>.setLocal 1 (.live (.bot (.ref .erased refB .Mut)))
-          |>.setLocal 2 (.live (.bot (.ref .erased u64Sym .Mut))) with
-        abs :=
-          [ { id := 0, regions := [r0], parents := [],
-              entries := [.borrowMut 1 (.ignored refB)], canEnd := false }
-          , { id := 2, regions := [r1], parents := [0],
-              entries := [.symProj 1 refB [r1] true, .borrowMut 4 (.ignored u64Sym)], canEnd := false }
-          , { id := 1, regions := [r1], parents := [2],
-              entries := [.projBorrows 1 refB [r1], .borrowMut 2 (.ignored u64Sym), .loanMut 4 u64Sym],
-              canEnd := false } ] }
-    (SymLoanTarget.absHole 0 1 .hole).read? Ω_pre = some (.loanMut 3 refB) ∧
-    (SymHole.localHole 1 .hole).read? Ω_pre = some (.borrowMut 3 v_in) ∧
+    (SymLoanTarget.absHole 0 1 .hole).read? setNestedPreSplit = some (.loanMut 3 refB) ∧
+    (SymHole.localHole 1 .hole).read? setNestedPreSplit = some (.borrowMut 3 v_in) ∧
     (refB.hasBorrows = true ∧ refB.flatMut = true) ∧
     v_in.canSplitPendingMut = true ∧
     splitPendingArgOK [r1] v_in refB = true ∧
-    ((SymHole.localHole 1 .hole).write? Ω_pre (.bot (.ref .erased refB .Mut))).map (·.beq Ω_s1) = some true ∧
-    Ω_s1.hasBorrowMut 3 = false ∧
-    ((SymLoanTarget.absHole 0 1 .hole).replaceWithVal? Ω_s1 (splitPendingByTy [r1] v_in refB).1).map (·.beq Ω_s2) = some true ∧
-    Ω_s2.findAbs? 2 = some { id := 2, regions := [r1], parents := [0], entries := [.symProj 1 refB [r1] true], canEnd := false } ∧
-    (Ω_s2.updateAbsEntries 2
+    ((SymHole.localHole 1 .hole).write? setNestedPreSplit (.bot (.ref .erased refB .Mut))).map (·.beq setNestedSplit1) = some true ∧
+    setNestedSplit1.hasBorrowMut 3 = false ∧
+    ((SymLoanTarget.absHole 0 1 .hole).replaceWithVal? setNestedSplit1 (splitPendingByTy [r1] v_in refB).1).map (·.beq setNestedSplit2) = some true ∧
+    setNestedSplit2.findAbs? 2 = some { id := 2, regions := [r1], parents := [0], entries := [.symProj 1 refB [r1] true], canEnd := false } ∧
+    (setNestedSplit2.updateAbsEntries 2
       (({ id := 2, regions := [r1], parents := [0], entries := [.symProj 1 refB [r1] true], canEnd := false } : RegionAbs).entries ++
-        (splitPendingByTy [r1] v_in refB).2)).beq Ω_post = true := by cbv
+        (splitPendingByTy [r1] v_in refB).2)).beq setNestedPostSplit = true := by cbv
+
+private theorem setNested_find_facts :
+    let r0 : RegionVar := .free 0
+    let r1 : RegionVar := .free 1
+    let refB : SymTy := .ref r1 u64Sym .Mut
+    let bs : List BackClosureSpec :=
+      [ { region := r0, isPipe := false, absId := 0, inSlotTys := [], outSlotTys := [u64Sym],
+          inEntries := [], outEntries := [.borrowMut 1 (.ignored refB)] }
+      , { region := r1, isPipe := true, absId := 2, inSlotTys := [u64Sym], outSlotTys := [u64Sym],
+          inEntries := [.symProj 1 refB [r1] true], outEntries := [.borrowMut 4 (.ignored u64Sym)] }
+      , { region := r1, isPipe := false, absId := 1, inSlotTys := [u64Sym], outSlotTys := [u64Sym, u64Sym],
+          inEntries := [.loanMut 4 u64Sym], outEntries := [.projBorrows 1 refB [r1], .borrowMut 2 (.ignored u64Sym)] } ]
+    bs.find? (fun s => s.region == r0 && s.isPipe == false) =
+      some { region := r0, isPipe := false, absId := 0, inSlotTys := [], outSlotTys := [u64Sym],
+             inEntries := [], outEntries := [.borrowMut 1 (.ignored refB)] } ∧
+    bs.find? (fun s => s.region == r1 && s.isPipe == true) =
+      some { region := r1, isPipe := true, absId := 2, inSlotTys := [u64Sym], outSlotTys := [u64Sym],
+             inEntries := [.symProj 1 refB [r1] true], outEntries := [.borrowMut 4 (.ignored u64Sym)] } ∧
+    bs.find? (fun s => s.region == r1 && s.isPipe == false) =
+      some { region := r1, isPipe := false, absId := 1, inSlotTys := [u64Sym], outSlotTys := [u64Sym, u64Sym],
+             inEntries := [.loanMut 4 u64Sym], outEntries := [.projBorrows 1 refB [r1], .borrowMut 2 (.ignored u64Sym)] } ∧
+    finalSpecInKeys setNestedInfo r1 true [.symProj 1 refB [r1] true] (some (.tuple [])) = [.proj 1 r1] ∧
+    (SymTy.ref (.free 1) u64Sym .Mut).eraseSlotTy = u64Sym.eraseSlotTy := by cbv
 
 private theorem setNested_pipeTargets_v2 :
-    (([(SymTy.ref (.free 0) (.ref (.free 1) u64Sym .Mut) .Mut,
-        SymVal.borrowMut 3 (.symB 2 (.ref (.free 1) u64Sym .Mut))),
-       (SymTy.ref (.free 1) u64Sym .Mut,
-        SymVal.borrowMut 4 (.sym 3 u64Sym))]).flatMap fun x =>
-      nestedParamPipeSlots (.free 1) x.fst x.snd) =
-    [(3, u64Sym)] := by cbv
-
+    (([(SymTy.ref (.free 0) (.ref (.free 1) u64Sym .Mut) .Mut, SymVal.borrowMut 3 (.symB 2 (.ref (.free 1) u64Sym .Mut))),
+       (SymTy.ref (.free 1) u64Sym .Mut, SymVal.borrowMut 4 (.sym 3 u64Sym))]).flatMap fun x =>
+      nestedParamPipeSlots (.free 1) x.fst x.snd) = [(3, u64Sym)] := by cbv
 private theorem setNested_pipeInKeys :
-    ([AbsProjEntry.symProj 1 (.ref (.free 1) u64Sym .Mut) [.free 1] true].filterMap
-      (inSlotKeyOfEntry? (.free 1))) =
+    ([AbsProjEntry.symProj 1 (.ref (.free 1) u64Sym .Mut) [.free 1] true].filterMap (inSlotKeyOfEntry? (.free 1))) =
     [(BackSlotKey.proj 1 (.free 1), u64Sym)] := by cbv
-
 private theorem setNested_finalIn1 :
-    finalSpecInKeys setNestedInfo (.free 1) false [.loanMut 4 u64Sym] = [.loan 4] := by cbv
-
+    finalSpecInKeys setNestedInfo (.free 1) false [.loanMut 4 u64Sym] (some (.tuple [])) = [.loan 4] := by cbv
 private theorem setNested_finalIn0 :
-    finalSpecInKeys setNestedInfo (.free 0) false [] = [] := by cbv
-
+    finalSpecInKeys setNestedInfo (.free 0) false [] (some (.tuple [])) = [] := by cbv
 private theorem setNested_finalOut0 :
-    (let allKeys := [AbsProjEntry.borrowMut 1 (.ignored (.ref (.free 1) u64Sym .Mut))].filterMap
-        (outSlotKeyOfEntry? (.free 0))
-     let n_ext := ([AbsProjEntry.borrowMut 1 (.ignored (.ref (.free 1) u64Sym .Mut))].filterMap
-        (outSlotKeyOfEntry? (.free 0))).length
-     (partitionLoanBeforeProj (allKeys.take n_ext) ++ allKeys.drop n_ext).map Prod.fst) =
-    [.loan 1] := by cbv
-
+    (let allKeys := [AbsProjEntry.borrowMut 1 (.ignored (.ref (.free 1) u64Sym .Mut))].filterMap (outSlotKeyOfEntry? (.free 0))
+     (partitionLoanBeforeProj (allKeys.take allKeys.length) ++ allKeys.drop allKeys.length).map Prod.fst) = [.loan 1] := by cbv
 private theorem setNested_main1InKeys :
-    ([AbsProjEntry.projBorrows 1 (.ref (.free 1) u64Sym .Mut) [.free 1],
-      AbsProjEntry.borrowMut 2 (.ignored u64Sym),
-      AbsProjEntry.projLoans 2 (.ref (.free 1) u64Sym .Mut) [.free 1],
-      AbsProjEntry.loanMut 4 u64Sym].filterMap (inSlotKeyOfEntry? (.free 1))) =
+    ([AbsProjEntry.projBorrows 1 (.ref (.free 1) u64Sym .Mut) [.free 1], AbsProjEntry.borrowMut 2 (.ignored u64Sym),
+      AbsProjEntry.projLoans 2 (.ref (.free 1) u64Sym .Mut) [.free 1], AbsProjEntry.loanMut 4 u64Sym].filterMap (inSlotKeyOfEntry? (.free 1))) =
     [(BackSlotKey.proj 2 (.free 1), u64Sym), (BackSlotKey.loan 4, u64Sym)] := by cbv
-
 private theorem setNested_main1OutKeys :
-    ([AbsProjEntry.projBorrows 1 (.ref (.free 1) u64Sym .Mut) [.free 1],
-      AbsProjEntry.borrowMut 2 (.ignored u64Sym)].filterMap (outSlotKeyOfEntry? (.free 1))) =
+    ([AbsProjEntry.projBorrows 1 (.ref (.free 1) u64Sym .Mut) [.free 1], AbsProjEntry.borrowMut 2 (.ignored u64Sym)].filterMap (outSlotKeyOfEntry? (.free 1))) =
     [(BackSlotKey.proj 1 (.free 1), u64Sym), (BackSlotKey.loan 2, u64Sym)] := by cbv
-
 private theorem setNested_main0InKeys :
-    ([AbsProjEntry.borrowMut 1 (.ignored (.ref (.free 1) u64Sym .Mut)),
-      AbsProjEntry.loanMut 3 (.ref (.free 1) u64Sym .Mut)].filterMap (inSlotKeyOfEntry? (.free 0))) =
+    ([AbsProjEntry.borrowMut 1 (.ignored (.ref (.free 1) u64Sym .Mut)), AbsProjEntry.loanMut 3 (.ref (.free 1) u64Sym .Mut)].filterMap (inSlotKeyOfEntry? (.free 0))) =
     [(BackSlotKey.loan 3, SymTy.ref (.free 1) u64Sym .Mut)] := by cbv
-
 private theorem setNested_main0OutKeys :
-    ([AbsProjEntry.borrowMut 1 (.ignored (.ref (.free 1) u64Sym .Mut))].filterMap
-      (outSlotKeyOfEntry? (.free 0))) =
+    ([AbsProjEntry.borrowMut 1 (.ignored (.ref (.free 1) u64Sym .Mut))].filterMap (outSlotKeyOfEntry? (.free 0))) =
     [(BackSlotKey.loan 1, SymTy.ref (.free 1) u64Sym .Mut)] := by cbv
-
 private theorem setNested_finalOut1 :
-    (let allKeys := [AbsProjEntry.projBorrows 1 (.ref (.free 1) u64Sym .Mut) [.free 1],
-        AbsProjEntry.borrowMut 2 (.ignored u64Sym)].filterMap (outSlotKeyOfEntry? (.free 1))
-     let n_ext := ([AbsProjEntry.projBorrows 1 (.ref (.free 1) u64Sym .Mut) [.free 1],
-        AbsProjEntry.borrowMut 2 (.ignored u64Sym)].filterMap (outSlotKeyOfEntry? (.free 1))).length
-     (partitionLoanBeforeProj (allKeys.take n_ext) ++ allKeys.drop n_ext).map Prod.fst) =
-    [.loan 2, .proj 1 (.free 1)] := by cbv
+    (let allKeys := [AbsProjEntry.projBorrows 1 (.ref (.free 1) u64Sym .Mut) [.free 1], AbsProjEntry.borrowMut 2 (.ignored u64Sym)].filterMap (outSlotKeyOfEntry? (.free 1))
+     (partitionLoanBeforeProj (allKeys.take allKeys.length) ++ allKeys.drop allKeys.length).map Prod.fst) = [.loan 2, .proj 1 (.free 1)] := by cbv
 
 private example :
     let ctx : PolyTyCtx EmptyE emptySemCrate setNestedFd :=
@@ -1580,56 +1567,18 @@ private example :
         constVals := fun i => Fin.elim0 i
         layouts := fun i => Fin.elim0 i
         dicts := PUnit.unit }
-    let r0 : RegionVar := .free 0
     let r1 : RegionVar := .free 1
-    let refB : SymTy := .ref r1 u64Sym .Mut
     let u11 : ctx.carrier u64Sym := cast (ctx.carrier_uint .U64).symm ⟨BitVec.ofNat 64 11⟩
     let u42 : ctx.carrier u64Sym := cast (ctx.carrier_uint .U64).symm ⟨BitVec.ofNat 64 42⟩
     let u888 : ctx.carrier u64Sym := cast (ctx.carrier_uint .U64).symm ⟨BitVec.ofNat 64 888⟩
     ∃ initRes Ω_fin contract,
-      let Ω_end : SymState :=
-        { (SymState.empty.setLocal 0 (.live (.tuple [])))
-            |>.setLocal 1 (.live (.bot (.ref .erased refB .Mut)))
-            |>.setLocal 2 (.live (.bot (.ref .erased u64Sym .Mut))) with
-          abs :=
-            [ { id := 0, regions := [r0], parents := [],
-                entries := [.borrowMut 1 (.ignored refB)], canEnd := false }
-            , { id := 2, regions := [r1], parents := [0],
-                entries := [.symProj 1 refB [r1] true, .borrowMut 4 (.ignored u64Sym)], canEnd := false }
-            , { id := 1, regions := [r1], parents := [2],
-                entries := [.projBorrows 1 refB [r1], .borrowMut 2 (.ignored u64Sym), .loanMut 4 u64Sym],
-                canEnd := false } ] }
-      checkFinalSymDag? emptySemCrate initRes Ω_end = some (Ω_fin, contract) ∧
+      checkFinalSymDag? emptySemCrate initRes setNestedEndState = some (Ω_fin, contract) ∧
       ∃ xf_split : SymExecEnv ctx → ITree (termE ⊕ₑ EmptyE) (SymExecEnv ctx),
-        let Ω_preSplit : SymState :=
-          { (SymState.empty.setLocal 0 (.live (.bot .unit)))
-              |>.setLocal 1 (.live (.borrowMut 3 (.borrowMut 4 (.sym 3 u64Sym))))
-              |>.setLocal 2 (.live (.bot (.ref .erased u64Sym .Mut))) with
-            abs :=
-              [ { id := 0, regions := [r0], parents := [],
-                  entries := [.borrowMut 1 (.ignored refB), .loanMut 3 refB], canEnd := false }
-              , { id := 2, regions := [r1], parents := [0],
-                  entries := [.symProj 1 refB [r1] true], canEnd := false }
-              , { id := 1, regions := [r1], parents := [2],
-                  entries := [.projBorrows 1 refB [r1], .borrowMut 2 (.ignored u64Sym), .loanMut 4 u64Sym],
-                  canEnd := false } ] }
-        let Ω_postSplit : SymState :=
-          { (SymState.empty.setLocal 0 (.live (.bot .unit)))
-              |>.setLocal 1 (.live (.bot (.ref .erased refB .Mut)))
-              |>.setLocal 2 (.live (.bot (.ref .erased u64Sym .Mut))) with
-            abs :=
-              [ { id := 0, regions := [r0], parents := [],
-                  entries := [.borrowMut 1 (.ignored refB)], canEnd := false }
-              , { id := 2, regions := [r1], parents := [0],
-                  entries := [.symProj 1 refB [r1] true, .borrowMut 4 (.ignored u64Sym)], canEnd := false }
-              , { id := 1, regions := [r1], parents := [2],
-                  entries := [.projBorrows 1 refB [r1], .borrowMut 2 (.ignored u64Sym), .loanMut 4 u64Sym],
-                  canEnd := false } ] }
-        ReorgOneWithEnv emptySemCrate [] ctx (StaticGlobalSig.empty ctx) Ω_preSplit Ω_postSplit xf_split ∧
+        ReorgOneWithEnv emptySemCrate [] ctx (StaticGlobalSig.empty ctx)
+          setNestedPreSplit setNestedPostSplit xf_split ∧
         let env_pre : SymExecEnv ctx :=
-          { vals := (SymValEnv.empty ctx).insert 3 u64Sym u42
-            slots := (SlotValMap.empty ctx).insert (.proj 2 r1) u64Sym u11
-            backs := initParamBacks ctx initRes }
+          ({ vals := (SymValEnv.empty ctx).insert 3 u64Sym u42
+             backs := initParamBacks ctx initRes } : SymExecEnv ctx).partialApplyKey 1 (.proj 2 r1) u64Sym u11
         ∃ hty : BackClosureTuple EmptyE emptySemCrate setNestedFd ctx.tyCarriers ctx.constVals ctx.dicts contract.info ctx.adtMap =
             ((Unit → ITree (termE ⊕ₑ EmptyE) (ctx.carrier u64Sym)) ×
              ((ctx.carrier u64Sym → ITree (termE ⊕ₑ EmptyE) (ctx.carrier u64Sym)) ×
@@ -1639,7 +1588,8 @@ private example :
             let backs := cast hty (synthesizeFinalBackTuple ctx initRes contract env_end)
             pure (← backs.1 (), ← backs.2.1 u888, ← backs.2.2 u888)) =
           pure (u42, u888, (u888, u11)) := by
-  intro ctx r0 r1 refB u11 u42 u888
+  intro ctx r1 u11 u42 u888
+  let r0 : RegionVar := .free 0; let refB : SymTy := .ref r1 u64Sym .Mut
   have hinit : (mkInitSymResult? emptySemCrate setNestedFd).isSome = true := setNested_init_some
   obtain ⟨initRes, hres⟩ := Option.isSome_iff_exists.mp hinit
   let Ω_end : SymState := setNestedEndState
@@ -1651,78 +1601,39 @@ private example :
   let sglob := StaticGlobalSig.empty ctx
   let valOfSplit : SymExecEnv ctx → Option (ctx.carrier refB) :=
     fun env => (env.vals 3 u64Sym).map (cast (ctx.carrier_ref r1 u64Sym .Mut).symm)
-  let Ω_preSplit : SymState :=
-    { (SymState.empty.setLocal 0 (.live (.bot .unit)))
-        |>.setLocal 1 (.live (.borrowMut 3 (.borrowMut 4 (.sym 3 u64Sym))))
-        |>.setLocal 2 (.live (.bot (.ref .erased u64Sym .Mut))) with
-      abs :=
-        [ { id := 0, regions := [r0], parents := [],
-            entries := [.borrowMut 1 (.ignored refB), .loanMut 3 refB], canEnd := false }
-        , { id := 2, regions := [r1], parents := [0],
-            entries := [.symProj 1 refB [r1] true], canEnd := false }
-        , { id := 1, regions := [r1], parents := [2],
-            entries := [.projBorrows 1 refB [r1], .borrowMut 2 (.ignored u64Sym), .loanMut 4 u64Sym],
-            canEnd := false } ] }
   have hvalSplit : ∀ env (a : ctx.carrier refB),
-      valOfSplit env = some a ↔ EvalSymVal emptySemCrate [] ctx sglob Ω_preSplit env.vals
+      valOfSplit env = some a ↔ EvalSymVal emptySemCrate [] ctx sglob setNestedPreSplit env.vals
         (.borrowMut 4 (.sym 3 u64Sym)) refB a := by
     intro env a; dsimp only [valOfSplit]; rw [Option.map_eq_some_iff]
     constructor
     · rintro ⟨a', ha', rfl⟩; exact .borrowMut (.sym ha' (by simp [SymTy.eqUpToErasedRegions]) rfl)
     · intro h; dsimp only [refB] at h; cases h with
       | borrowMut hi => cases hi with | sym hget _ _ => exact ⟨_, hget, rfl⟩
-  let Ω_split1 : SymState :=
-    { (SymState.empty.setLocal 0 (.live (.bot .unit)))
-        |>.setLocal 1 (.live (.bot (.ref .erased refB .Mut)))
-        |>.setLocal 2 (.live (.bot (.ref .erased u64Sym .Mut))) with
-      abs :=
-        [ { id := 0, regions := [r0], parents := [],
-            entries := [.borrowMut 1 (.ignored refB), .loanMut 3 refB], canEnd := false }
-        , { id := 2, regions := [r1], parents := [0],
-            entries := [.symProj 1 refB [r1] true], canEnd := false }
-        , { id := 1, regions := [r1], parents := [2],
-            entries := [.projBorrows 1 refB [r1], .borrowMut 2 (.ignored u64Sym), .loanMut 4 u64Sym],
-            canEnd := false } ] }
-  let Ω_split2 : SymState :=
-    { (SymState.empty.setLocal 0 (.live (.bot .unit)))
-        |>.setLocal 1 (.live (.bot (.ref .erased refB .Mut)))
-        |>.setLocal 2 (.live (.bot (.ref .erased u64Sym .Mut))) with
-      abs :=
-        [ { id := 0, regions := [r0], parents := [],
-            entries := [.borrowMut 1 (.ignored refB)], canEnd := false }
-        , { id := 2, regions := [r1], parents := [0],
-            entries := [.symProj 1 refB [r1] true], canEnd := false }
-        , { id := 1, regions := [r1], parents := [2],
-            entries := [.projBorrows 1 refB [r1], .borrowMut 2 (.ignored u64Sym), .loanMut 4 u64Sym],
-            canEnd := false } ] }
   have hspf := setNested_split_facts
-  have hSplit : ReorgOneWithEnv emptySemCrate [] ctx sglob Ω_preSplit _ _ :=
+  have hSplit : ReorgOneWithEnv emptySemCrate [] ctx sglob setNestedPreSplit _ _ :=
     ReorgOneWithEnv.splitPendingMutBorrow (outerId := 0) (pipeId := 2) (idx := 1)
       (h_bor := .localHole 1 .hole) (ℓ := 3) (ty_in := refB) (v_inner := .borrowMut 4 (.sym 3 u64Sym))
-      (R_reg := [r1]) (Ω₁ := Ω_split1) (Ω₂ := Ω_split2)
+      (R_reg := [r1]) (Ω₁ := setNestedSplit1) (Ω₂ := setNestedSplit2)
       valOfSplit (by decide) hspf.1
       (by decide) hspf.2.1 ⟨rfl, rfl⟩
       hspf.2.2.1 hspf.2.2.2.1 hspf.2.2.2.2.1 (by decide) (symState_opt_eq_of_beq hspf.2.2.2.2.2.1)
       (SymState.not_containsBorrowMut_of_hasBorrowMut_false hspf.2.2.2.2.2.2.1)
-      (symState_opt_eq_of_beq hspf.2.2.2.2.2.2.2.1) hspf.2.2.2.2.2.2.2.2.1 (by decide) (by simp) hvalSplit
-  let Ω_postSplit_lit : SymState :=
-    { (SymState.empty.setLocal 0 (.live (.bot .unit)))
-        |>.setLocal 1 (.live (.bot (.ref .erased refB .Mut)))
-        |>.setLocal 2 (.live (.bot (.ref .erased u64Sym .Mut))) with
-      abs :=
-        [ { id := 0, regions := [r0], parents := [],
-            entries := [.borrowMut 1 (.ignored refB)], canEnd := false }
-        , { id := 2, regions := [r1], parents := [0],
-            entries := [.symProj 1 refB [r1] true, .borrowMut 4 (.ignored u64Sym)], canEnd := false }
-        , { id := 1, regions := [r1], parents := [2],
-            entries := [.projBorrows 1 refB [r1], .borrowMut 2 (.ignored u64Sym), .loanMut 4 u64Sym],
-            canEnd := false } ] }
+      (symState_opt_eq_of_beq hspf.2.2.2.2.2.2.2.1) hspf.2.2.2.2.2.2.2.2.1 (by decide) (by simp)
+      (fun r hr => by simp only [List.mem_singleton] at hr; subst hr; decide)
+      ⟨{ id := 2, regions := [.free 1], parents := [0],
+         entries := [.symProj 1 (.ref (.free 1) u64Sym .Mut) [.free 1] true], canEnd := false },
+       by cbv, fun r hr => by simp only [List.mem_singleton] at hr; subst hr; dsimp only [r1]; simp⟩
+      ⟨{ id := 0, regions := [.free 0], parents := [],
+         entries := [.borrowMut 1 (.ignored (.ref (.free 1) u64Sym .Mut)),
+                     .loanMut 3 (.ref (.free 1) u64Sym .Mut)], canEnd := false },
+       by cbv, fun r hr _ _ => by dsimp only [refB, r1] at hr ⊢; simp only [SymTy.allRegions, u64Sym, List.mem_cons, List.not_mem_nil, or_false] at hr; subst hr; simp⟩
+      hvalSplit
   have hSplitEq :
-      Ω_split2.updateAbsEntries 2
+      setNestedSplit2.updateAbsEntries 2
         (({ id := 2, regions := [r1], parents := [0], entries := [.symProj 1 refB [r1] true],
             canEnd := false } : RegionAbs).entries ++
           (splitPendingByTy [r1] (.borrowMut 4 (.sym 3 u64Sym)) refB).2) =
-      Ω_postSplit_lit := SymState.beq_sound hspf.2.2.2.2.2.2.2.2.2
+      setNestedPostSplit := SymState.beq_sound hspf.2.2.2.2.2.2.2.2.2
   rw [hSplitEq] at hSplit
   refine ⟨_, hSplit, ?_⟩
   have h_fin_all := setNested_fin_fields
@@ -1752,15 +1663,11 @@ private example :
     rw [h_mIn0, h_mOut0, h_pIn1, h_pOut1, h_mIn1, h_mOut1]; rfl
   refine ⟨hty, ?_⟩
   let env_pre : SymExecEnv ctx :=
-    { vals := (SymValEnv.empty ctx).insert 3 u64Sym u42
-      slots := (SlotValMap.empty ctx).insert (.proj 2 r1) u64Sym u11
-      backs := initParamBacks ctx initRes }
+    ({ vals := (SymValEnv.empty ctx).insert 3 u64Sym u42
+       backs := initParamBacks ctx initRes } : SymExecEnv ctx).partialApplyKey 1 (.proj 2 r1) u64Sym u11
   let env_end : SymExecEnv ctx :=
-    let env₁ := env_pre.insertSlot (.loan 3) refB (cast (ctx.carrier_ref r1 u64Sym .Mut).symm u42)
-    let oldPipe := env₁.backs 2
-    env₁.insertBack 2 fun m => do
-      let m₁ ← oldPipe m
-      pure (splitPendingRelay ctx 3 [r1] (.borrowMut 4 (.sym 3 u64Sym)) refB m₁)
+    (env_pre.partialApplyKey 0 (.loan 3) refB (cast (ctx.carrier_ref r1 u64Sym .Mut).symm u42)).postMapBack 2
+      (splitPendingPostMap ctx (env_pre.innerOrigin 3) [r1] (.borrowMut 4 (.sym 3 u64Sym)) refB)
   let c₀ : FinalSymContract :=
     { retVal := .tuple [], info := setNestedInfo,
       backClosures :=
@@ -1771,73 +1678,45 @@ private example :
         , { region := r1, isPipe := false, absId := 1, inSlotTys := [u64Sym], outSlotTys := [u64Sym, u64Sym],
             inEntries := [.loanMut 4 u64Sym],
             outEntries := [.projBorrows 1 refB [r1], .borrowMut 2 (.ignored u64Sym)] } ] }
-  have h00 : ((0 : AbsId) == 0) = true := rfl
-  have h11 : ((1 : AbsId) == 1) = true := rfl
-  have h22 : ((2 : AbsId) == 2) = true := rfl
-  have h02 : ((0 : AbsId) == 2) = false := rfl
-  have h01 : ((0 : AbsId) == 1) = false := rfl
-  have h20 : ((2 : AbsId) == 0) = false := rfl
-  have h21 : ((2 : AbsId) == 1) = false := rfl
-  have h10 : ((1 : AbsId) == 0) = false := rfl
+  have h00 : ((0 : AbsId) == 0) = true := rfl; have h11 : ((1 : AbsId) == 1) = true := rfl
+  have h22 : ((2 : AbsId) == 2) = true := rfl; have h02 : ((0 : AbsId) == 2) = false := rfl
+  have h01 : ((0 : AbsId) == 1) = false := rfl; have h20 : ((2 : AbsId) == 0) = false := rfl
+  have h21 : ((2 : AbsId) == 1) = false := rfl; have h10 : ((1 : AbsId) == 0) = false := rfl
   have h12 : ((1 : AbsId) == 2) = false := rfl
-  have hk11 : (BackSlotKey.loan 1 == BackSlotKey.loan 1) = true := rfl
-  have hk22 : (BackSlotKey.loan 2 == BackSlotKey.loan 2) = true := rfl
-  have hk33 : (BackSlotKey.loan 3 == BackSlotKey.loan 3) = true := rfl
-  have hk44 : (BackSlotKey.loan 4 == BackSlotKey.loan 4) = true := rfl
-  have hk42 : (BackSlotKey.loan 4 == BackSlotKey.loan 2) = false := rfl
-  have hk2_p2 : (BackSlotKey.loan 2 == BackSlotKey.proj 2 (.free 1)) = false := rfl
-  have hk2_p1 : (BackSlotKey.loan 2 == BackSlotKey.proj 1 (.free 1)) = false := rfl
+  have hk11 : (BackSlotKey.loan 1 == BackSlotKey.loan 1) = true := rfl; have hk22 : (BackSlotKey.loan 2 == BackSlotKey.loan 2) = true := rfl
+  have hk33 : (BackSlotKey.loan 3 == BackSlotKey.loan 3) = true := rfl; have hk44 : (BackSlotKey.loan 4 == BackSlotKey.loan 4) = true := rfl
   have hkp1 : (BackSlotKey.proj 1 (.free 1) == BackSlotKey.proj 1 (.free 1)) = true := rfl
   have hkp2 : (BackSlotKey.proj 2 (.free 1) == BackSlotKey.proj 2 (.free 1)) = true := rfl
   have hki3 : (BackSlotKey.loanInner 3 (.free 1) == BackSlotKey.loanInner 3 (.free 1)) = true := rfl
-  have hk3_p2 : (BackSlotKey.loan 3 == BackSlotKey.proj 2 (.free 1)) = false := rfl
   have hkp1_l2 : (BackSlotKey.proj 1 (.free 1) == BackSlotKey.loan 2) = false := rfl
-  have hkp2_l3 : (BackSlotKey.proj 2 (.free 1) == BackSlotKey.loan 3) = false := rfl
-  have hkp2_l4 : (BackSlotKey.proj 2 (.free 1) == BackSlotKey.loan 4) = false := rfl
-  have hki3_l4 : (BackSlotKey.loanInner 3 (.free 1) == BackSlotKey.loan 4) = false := rfl
-  have hk4_p1 : (BackSlotKey.loan 4 == BackSlotKey.proj 1 (.free 1)) = false := rfl
   have hk4_p2 : (BackSlotKey.loan 4 == BackSlotKey.proj 2 (.free 1)) = false := rfl
-  have hk4_i3 : (BackSlotKey.loan 4 == BackSlotKey.loanInner 3 (.free 1)) = false := rfl
-  have hk1_3 : (BackSlotKey.loan 1 == BackSlotKey.loan 3) = false := rfl
-  have hk1_p2 : (BackSlotKey.loan 1 == BackSlotKey.proj 2 (.free 1)) = false := rfl
-  have hki3_p1 : (BackSlotKey.loanInner 3 (.free 1) == BackSlotKey.proj 1 (.free 1)) = false := rfl
-  have hki3_3 : (BackSlotKey.loanInner 3 (.free 1) == BackSlotKey.loan 3) = false := rfl
-  have hki3_p2 : (BackSlotKey.loanInner 3 (.free 1) == BackSlotKey.proj 2 (.free 1)) = false := rfl
-  have hk4_3 : (BackSlotKey.loan 4 == BackSlotKey.loan 3) = false := rfl
-  have hkp1_l4 : (BackSlotKey.proj 1 (.free 1) == BackSlotKey.loan 4) = false := rfl
-  have hkp1_l3 : (BackSlotKey.proj 1 (.free 1) == BackSlotKey.loan 3) = false := rfl
-  have hkp1_p2 : (BackSlotKey.proj 1 (.free 1) == BackSlotKey.proj 2 (.free 1)) = false := rfl
-  have hk2_l3 : (BackSlotKey.loan 2 == BackSlotKey.loan 3) = false := rfl
-  have hk2_l4 : (BackSlotKey.loan 2 == BackSlotKey.loan 4) = false := rfl
+  have hff_sn := setNested_find_facts
   have h_cl_m0 : ∀ inS outS, inS = [] → outS = [u64Sym] →
       HEq (synthesizeSlotClosure ctx initRes c₀ env_end r0 false inS outS)
         (fun _ : Unit => (pure u42 : ITree (termE ⊕ₑ EmptyE) (ctx.carrier u64Sym))) := by
     rintro _ _ rfl rfl; apply heq_of_eq; funext x; cases x
     dsimp only [synthesizeSlotClosure]
-    have hf0 : c₀.backClosures.find? (fun s => s.region == r0 && s.isPipe == false) =
-        some { region := r0, isPipe := false, absId := 0, inSlotTys := [], outSlotTys := [u64Sym],
-               inEntries := [], outEntries := [.borrowMut 1 (.ignored refB)] } := by
-      dsimp only [c₀, r0, r1, refB]; cbv
-    rw [hf0]; dsimp only
-    have hin0 : finalSpecInKeys setNestedInfo r0 false [] = [] := by
+    rw [show c₀.backClosures.find? (fun s => s.region == r0 && s.isPipe == false) =
+      some { region := r0, isPipe := false, absId := 0, inSlotTys := [], outSlotTys := [u64Sym],
+             inEntries := [], outEntries := [.borrowMut 1 (.ignored refB)] } from hff_sn.1]
+    dsimp only [c₀, env_end, env_pre, SymExecEnv.postMapBack, SymExecEnv.partialApplyKey, SymExecEnv.insertBack]
+    have hin0 : finalSpecInKeys setNestedInfo r0 false [] (some (.tuple [])) = [] := by
       dsimp only [r0]; exact setNested_finalIn0
     have hout0 : finalSpecOutKeys initRes r0 false [.borrowMut 1 (.ignored refB)] (some (.tuple [])) = [.loan 1] := by
       have h0 := setNested_finalOut0_init; rw [hres] at h0; exact Option.some.inj h0
     rw [hin0, hout0]
-    dsimp only [c₀, setNestedInfo]
+    dsimp only [setNestedInfo]
     simp only [routeRetNestedLoans_unit]
-    dsimp only [writeSlotKeysRightProd, readSlotKeysRightProd?, env_end, env_pre,
-      SymExecEnv.insertBack, SymExecEnv.insertSlot, initParamBacks]
+    dsimp only [writeSlotKeysRightProd, readSlotKeysRightProd?, initParamBacks]
     rw [hiMain, hiPipe]; dsimp only [List.foldl]
     rw [hiAbs0, hiAbs1, hiExt0, hiExt1, hiExtPipe1, hiInputs, hiParams]
     dsimp only [refB, r1, r0]
     rw [setNested_main0InKeys, setNested_main0OutKeys]
     simp only [h02, h01, h00, Bool.false_eq_true, ↓reduceIte, LawfulMonad.pure_bind,
       List.zip, List.zipWith, List.foldl]
-    have heq_er : (SymTy.ref (.free 1) u64Sym .Mut).eraseSlotTy = u64Sym.eraseSlotTy := by cbv
-    simp only [SlotValMap.getTyped?, SlotValMap.insertIfAbsent, SlotValMap.insert, SlotValMap.empty,
-      hk33, hk11, hk1_3, hk1_p2, heq_er, Option.isSome, Bool.false_eq_true,
-      ↓reduceIte, ↓reduceDIte, cast_cast, cast_eq, pure]
+    have heq_er : (SymTy.ref (.free 1) u64Sym .Mut).eraseSlotTy = u64Sym.eraseSlotTy := hff_sn.2.2.2.2
+    simp only [SlotValMap.getTyped?, SlotValMap.union, SlotValMap.insert,
+      hk33, hk11, heq_er, ↓reduceIte, ↓reduceDIte, cast_cast, cast_eq, pure]
     have h_ite : (if h : SymTy.ref (.free 1) u64Sym .Mut = u64Sym then some u42 else some u42) = some u42 := by
       split <;> rfl
     rw [h_ite]
@@ -1846,62 +1725,58 @@ private example :
         (fun x : ctx.carrier u64Sym => (pure x : ITree (termE ⊕ₑ EmptyE) (ctx.carrier u64Sym))) := by
     rintro _ _ rfl rfl; apply heq_of_eq; funext x
     dsimp only [synthesizeSlotClosure]
-    have hf2 : c₀.backClosures.find? (fun s => s.region == r1 && s.isPipe == true) =
-        some { region := r1, isPipe := true, absId := 2, inSlotTys := [u64Sym], outSlotTys := [u64Sym],
-               inEntries := [.symProj 1 refB [r1] true], outEntries := [.borrowMut 4 (.ignored u64Sym)] } := by
-      dsimp only [c₀, r0, r1, refB]; cbv
-    rw [hf2]; dsimp only
-    have hin2 : finalSpecInKeys setNestedInfo r1 true [.symProj 1 refB [r1] true] = [.proj 1 r1] := by
-      dsimp only [r1, refB]; cbv
+    rw [show c₀.backClosures.find? (fun s => s.region == r1 && s.isPipe == true) =
+      some { region := r1, isPipe := true, absId := 2, inSlotTys := [u64Sym], outSlotTys := [u64Sym],
+             inEntries := [.symProj 1 refB [r1] true], outEntries := [.borrowMut 4 (.ignored u64Sym)] } from hff_sn.2.1]
+    dsimp only [c₀, env_end, env_pre, SymExecEnv.postMapBack, SymExecEnv.partialApplyKey, SymExecEnv.insertBack]
+    have hin2 : finalSpecInKeys setNestedInfo r1 true [.symProj 1 refB [r1] true] (some (.tuple [])) = [.proj 1 r1] :=
+      hff_sn.2.2.2.1
     have hout2 : finalSpecOutKeys initRes r1 true [.borrowMut 4 (.ignored u64Sym)] (some (.tuple [])) = [.loan 4] := by
       have h0 := setNested_pipeOut_init; rw [hres] at h0; exact Option.some.inj h0
     rw [hin2, hout2]
-    dsimp only [c₀, setNestedInfo]
+    dsimp only [setNestedInfo]
     simp only [routeRetNestedLoans_unit]
-    dsimp only [writeSlotKeysRightProd, readSlotKeysRightProd?, env_end, env_pre,
-      SymExecEnv.insertBack, SymExecEnv.insertSlot, initParamBacks]
+    dsimp only [writeSlotKeysRightProd, readSlotKeysRightProd?, initParamBacks]
     rw [hiMain, hiPipe]; dsimp only [List.foldl]; rw [hiAbs0, hiAbs1, hiExt0, hiExt1, hiExtPipe1, hiInputs, hiParams]
     dsimp only [refB, r1, r0, List.zip, List.zipWith]
     rw [setNested_pipeInKeys, setNested_pipeTargets_v2]
-    simp only [h22, ↓reduceIte, LawfulMonad.pure_bind, List.zipWith, List.foldl]
-    simp only [SlotValMap.getTyped?, SlotValMap.insert, hkp1, ↓reduceDIte, cast_eq]
-    dsimp only [splitPendingRelay, splitPendingRelayAtSlot]
+    simp only [h20, h21, h22, Bool.false_eq_true, ↓reduceIte, List.zipWith, List.foldl]
+    simp only [SlotValMap.getTyped?, SlotValMap.insert, hkp1, ↓reduceDIte, cast_eq, LawfulMonad.pure_bind]
+    dsimp only [splitPendingPostMap, splitPendingRelayAtSlot, id]
     simp only [List.foldl]
     rw [setNested_refB_facts.2.2.2]
     have hr11 : (RegionVar.free 1 == RegionVar.free 1) = true := rfl
-    simp only [SlotValMap.getTyped?, SlotValMap.insertIfAbsent, SlotValMap.insert, SlotValMap.empty,
-      hki3, hki3_p1, hki3_3, hki3_p2, hk44, hk4_i3, hk4_p1, hk4_3, hk4_p2,
-      hr11, Option.isSome_none, Bool.false_eq_true, ↓reduceIte, ↓reduceDIte, cast_eq, pure]
+    simp only [SlotValMap.getTyped?, SlotValMap.insert,
+      hki3, hk44, hr11, ↓reduceIte, ↓reduceDIte, cast_eq, pure]
   have h_cl_m1 : ∀ inS outS, inS = [u64Sym] → outS = [u64Sym, u64Sym] →
       HEq (synthesizeSlotClosure ctx initRes c₀ env_end r1 false inS outS)
         (fun x : ctx.carrier u64Sym => (pure (x, u11) :
           ITree (termE ⊕ₑ EmptyE) (ctx.carrier u64Sym × ctx.carrier u64Sym))) := by
     rintro _ _ rfl rfl; apply heq_of_eq; funext x
     dsimp only [synthesizeSlotClosure]
-    have hf1 : c₀.backClosures.find? (fun s => s.region == r1 && s.isPipe == false) =
-        some { region := r1, isPipe := false, absId := 1, inSlotTys := [u64Sym], outSlotTys := [u64Sym, u64Sym],
-               inEntries := [.loanMut 4 u64Sym],
-               outEntries := [.projBorrows 1 refB [r1], .borrowMut 2 (.ignored u64Sym)] } := by
-      dsimp only [c₀, r0, r1, refB]; cbv
-    rw [hf1]; dsimp only
-    have hin1 : finalSpecInKeys setNestedInfo r1 false [.loanMut 4 u64Sym] = [.loan 4] := by
+    rw [show c₀.backClosures.find? (fun s => s.region == r1 && s.isPipe == false) =
+      some { region := r1, isPipe := false, absId := 1, inSlotTys := [u64Sym], outSlotTys := [u64Sym, u64Sym],
+             inEntries := [.loanMut 4 u64Sym],
+             outEntries := [.projBorrows 1 refB [r1], .borrowMut 2 (.ignored u64Sym)] } from hff_sn.2.2.1]
+    dsimp only [c₀, env_end, env_pre, SymExecEnv.postMapBack, SymExecEnv.partialApplyKey, SymExecEnv.insertBack]
+    have hin1 : finalSpecInKeys setNestedInfo r1 false [.loanMut 4 u64Sym] (some (.tuple [])) = [.loan 4] := by
       dsimp only [r1]; exact setNested_finalIn1
     have hout1 : finalSpecOutKeys initRes r1 false [.projBorrows 1 refB [r1], .borrowMut 2 (.ignored u64Sym)] (some (.tuple [])) =
         [.loan 2, .proj 1 r1] := by
       have h0 := setNested_finalOut1_init; rw [hres] at h0; exact Option.some.inj h0
     rw [hin1, hout1]
-    dsimp only [c₀, setNestedInfo]
+    dsimp only [setNestedInfo]
     simp only [routeRetNestedLoans_unit]
-    dsimp only [writeSlotKeysRightProd, readSlotKeysRightProd?, env_end, env_pre,
-      SymExecEnv.insertBack, SymExecEnv.insertSlot, initParamBacks]
+    dsimp only [writeSlotKeysRightProd, readSlotKeysRightProd?, initParamBacks]
     rw [hiMain, hiPipe]; dsimp only [List.foldl]; rw [hiAbs0, hiAbs1, hiExt0, hiExt1, hiExtPipe1, hiInputs, hiParams]
     dsimp only [refB, r1, r0, List.zip, List.zipWith]
     rw [setNested_main1InKeys, setNested_main1OutKeys]
-    simp only [h12, h11, Bool.false_eq_true, ↓reduceIte, LawfulMonad.pure_bind, List.zipWith, List.foldl]
-    simp only [SlotValMap.getTyped?, SlotValMap.insertIfAbsent, SlotValMap.insert, SlotValMap.empty,
-      hk44, hk4_p1, hk22, hk2_p1, hk2_l4, hk2_l3, hk2_p2, hkp2, hkp2_l4, hkp2_l3,
-      hkp1, hkp1_l4, hkp1_l3, hkp1_p2, hkp1_l2, Option.isSome_none,
-      ↓reduceIte, Bool.false_eq_true, ↓reduceDIte, cast_eq, pure]
+    simp only [h12, h10, h11, Bool.false_eq_true, ↓reduceIte, List.zipWith, List.foldl]
+    simp only [SlotValMap.getTyped?, SlotValMap.insert,
+      hk44, hk4_p2, hkp2, Bool.false_eq_true, ↓reduceIte, ↓reduceDIte, cast_eq]
+    rw [LawfulMonad.pure_bind]
+    simp only [SlotValMap.union, SlotValMap.insert,
+      hk22, hkp1, hkp1_l2, Bool.false_eq_true, ↓reduceIte, ↓reduceDIte, cast_eq, pure]
     rfl
   have h_aux0 : ∀ regs, regs = [r0, r1] →
       HEq (synthesizeFinalBackTupleAux ctx initRes c₀ env_end regs)
@@ -1923,17 +1798,11 @@ private example :
       rw [synthesizeFinalBackTupleAux]; dsimp only [c₀, r1]
       simp only [h_ni1, ↓reduceDIte]
       refine (cast_heq _ _).trans ?_
-      have heq_p : ∀ {α₁ α₂ β₁ β₂ : Type} {a₁ : α₁} {a₂ : α₂} {b₁ : β₁} {b₂ : β₂},
-          α₁ = α₂ → β₁ = β₂ → a₁ ≍ a₂ → b₁ ≍ b₂ → (a₁, b₁) ≍ (a₂, b₂) := by
-        rintro _ _ _ _ _ _ _ _ rfl rfl ha hb; cases eq_of_heq ha; cases eq_of_heq hb; rfl
-      exact heq_p
+      exact heq_prod
         (by rw [h_pIn1, h_pOut1]; dsimp only [BackSlotClosure, rightProdType, List.map])
         (by rw [h_mIn1, h_mOut1]; dsimp only [BackSlotClosure, rightProdType, List.map])
         (h_cl_p1 _ _ h_pIn1 h_pOut1) (h_cl_m1 _ _ h_mIn1 h_mOut1)
-    have heq_p2 : ∀ {α₁ α₂ β₁ β₂ : Type} {a₁ : α₁} {a₂ : α₂} {b₁ : β₁} {b₂ : β₂},
-        α₁ = α₂ → β₁ = β₂ → a₁ ≍ a₂ → b₁ ≍ b₂ → (a₁, b₁) ≍ (a₂, b₂) := by
-      rintro _ _ _ _ _ _ _ _ rfl rfl ha hb; cases eq_of_heq ha; cases eq_of_heq hb; rfl
-    exact heq_p2
+    exact heq_prod
       (by dsimp only [List.map, rightProdType, BackRegionClosure, c₀, r0]
           rw [h_ni0, h_mIn0, h_mOut0]
           dsimp only [BackSlotClosure, rightProdType, List.map]; rfl)
@@ -1944,8 +1813,11 @@ private example :
   have h_fn : cast hty (synthesizeFinalBackTuple ctx initRes c₀ env_end) =
       ((fun _ : Unit => pure u42, (fun x => pure x, fun x => pure (x, u11)))) :=
     eq_of_heq ((cast_heq hty _).trans (h_aux0 setNestedInfo.outlivesDagOrder h_ord))
-  dsimp only [valOfSplit, SymValEnv.insert]
+  dsimp only [valOfSplit, env_pre, SymExecEnv.partialApplyKey, SymExecEnv.insertBack, SymValEnv.insert]
   simp only [↓reduceDIte, and_self, cast_eq, Option.map_some, LawfulMonad.pure_bind]
+  have h_vo_noBor : (splitPendingByTy [r1] (.borrowMut 4 (.sym 3 u64Sym)) refB).1.hasBorrows = false := by cbv
+  rw [h_vo_noBor]
+  simp only [Bool.false_eq_true, ↓reduceIte, id]
   change (do
     let backs := cast hty (synthesizeFinalBackTuple ctx initRes c₀ env_end)
     pure (← backs.1 (), ← backs.2.1 u888, ← backs.2.2 u888)) = pure (u42, u888, (u888, u11))
@@ -1975,60 +1847,32 @@ private def idNestedFd : MiniRust.LLBC.FunDecl :=
                 .Return ] } } }
 
 private def idNestedInfo : InferredSigSlots :=
-  let r0 : RegionVar := .free 0
-  let r1 : RegionVar := .free 1
-  let refB : SymTy := .ref r1 u64Sym .Mut
-  let refA : SymTy := .ref r0 refB .Mut
+  let r0 : RegionVar := .free 0; let r1 : RegionVar := .free 1; let refA : SymTy := .ref r0 (.ref r1 u64Sym .Mut) .Mut
   { sig := { regions := [r0, r1], inputs := [refA], output := refA }
     remSlotTys := [], remEdgeSlotTys := [], outlivesDagOrder := [r0, r1], isDag := true }
 
 private def idNestedInitState : SymState :=
-  let r0 : RegionVar := .free 0
-  let r1 : RegionVar := .free 1
-  let refB : SymTy := .ref r1 u64Sym .Mut
-  let refA : SymTy := .ref r0 refB .Mut
-  { (SymState.empty.setLocal 0 (.live (.bot refA)))
-      |>.setLocal 1 (.live (.borrowMut 2 (.symB 2 refB))) with
-    abs :=
-      [ { id := 0, regions := [r0], parents := [],
-          entries := [.borrowMut 1 (.ignored refB), .loanMut 2 refB], canEnd := false }
-      , { id := 2, regions := [r1], parents := [0],
-          entries := [.symProj 1 refB [r1] true], canEnd := false }
-      , { id := 1, regions := [r1], parents := [2],
-          entries := [.projBorrows 1 refB [r1], .projLoans 2 refB [r1]], canEnd := false } ] }
+  let r0 : RegionVar := .free 0; let r1 : RegionVar := .free 1
+  let refB : SymTy := .ref r1 u64Sym .Mut; let refA : SymTy := .ref r0 refB .Mut
+  { (SymState.empty.setLocal 0 (.live (.bot refA))).setLocal 1 (.live (.borrowMut 2 (.symB 2 refB))) with
+    abs := [ { id := 0, regions := [r0], parents := [], entries := [.borrowMut 1 (.ignored refB), .loanMut 2 refB], canEnd := false }
+           , { id := 2, regions := [r1], parents := [0], entries := [.symProj 1 refB [r1] true], canEnd := false }
+           , { id := 1, regions := [r1], parents := [2], entries := [.projBorrows 1 refB [r1], .projLoans 2 refB [r1]], canEnd := false } ] }
 
 private def idNestedMidState : SymState :=
-  let r0 : RegionVar := .free 0
-  let r1 : RegionVar := .free 1
-  let refB : SymTy := .ref r1 u64Sym .Mut
-  let refA : SymTy := .ref r0 refB .Mut
-  { (SymState.empty.setLocal 0 (.live (.bot refA)))
-      |>.setLocal 1 (.live (.bot refA)) with
-    abs := idNestedInitState.abs }
+  let refA : SymTy := .ref (.free 0) (.ref (.free 1) u64Sym .Mut) .Mut
+  { (SymState.empty.setLocal 0 (.live (.bot refA))).setLocal 1 (.live (.bot refA)) with abs := idNestedInitState.abs }
 
 private def idNestedAfterMoveState : SymState :=
-  let r0 : RegionVar := .free 0
-  let r1 : RegionVar := .free 1
-  let refB : SymTy := .ref r1 u64Sym .Mut
-  let refA : SymTy := .ref r0 refB .Mut
-  { (SymState.empty.setLocal 0 (.live (.borrowMut 2 (.symB 2 refB))))
-      |>.setLocal 1 (.live (.bot refA)) with
-    abs := idNestedInitState.abs }
+  let refB : SymTy := .ref (.free 1) u64Sym .Mut; let refA : SymTy := .ref (.free 0) refB .Mut
+  { (SymState.empty.setLocal 0 (.live (.borrowMut 2 (.symB 2 refB)))).setLocal 1 (.live (.bot refA)) with abs := idNestedInitState.abs }
 
 private def idNestedEndState : SymState :=
-  let r0 : RegionVar := .free 0
-  let r1 : RegionVar := .free 1
-  let refB : SymTy := .ref r1 u64Sym .Mut
-  let refA : SymTy := .ref r0 refB .Mut
-  { (SymState.empty.setLocal 0 (.live (.borrowMut 2 (.symB 2 refB))))
-      |>.setLocal 1 (.live (.bot refA)) with
-    abs :=
-      [ { id := 0, regions := [r0], parents := [],
-          entries := [.loanMut 2 refB, .borrowMut 1 (.ignored refB)], canEnd := false }
-      , { id := 2, regions := [r1], parents := [0],
-          entries := [.symProj 1 refB [r1] true], canEnd := false }
-      , { id := 1, regions := [r1], parents := [2],
-          entries := [.projLoans 2 refB [r1], .projBorrows 1 refB [r1]], canEnd := false } ] }
+  let r0 : RegionVar := .free 0; let r1 : RegionVar := .free 1; let refB : SymTy := .ref r1 u64Sym .Mut
+  { idNestedAfterMoveState with
+    abs := [ { id := 0, regions := [r0], parents := [], entries := [.loanMut 2 refB, .borrowMut 1 (.ignored refB)], canEnd := false }
+           , { id := 2, regions := [r1], parents := [0], entries := [.symProj 1 refB [r1] true], canEnd := false }
+           , { id := 1, regions := [r1], parents := [2], entries := [.projLoans 2 refB [r1], .projBorrows 1 refB [r1]], canEnd := false } ] }
 
 private theorem idNested_init_some : (mkInitSymResult? emptySemCrate idNestedFd).isSome = true := by cbv
 
@@ -2070,90 +1914,59 @@ private theorem idNested_fin_fields :
           outEntries := [.projBorrows 1 (.ref (.free 1) u64Sym .Mut) [.free 1]] } ]) := by cbv
 
 private theorem idNested_slot_facts :
-    idNestedInfo.sig.nestedInnerRegions = [.free 1] ∧
-    mainInSlotTysAt idNestedInfo (.free 0) = [u64Sym] ∧
-    mainOutSlotTysAt idNestedInfo (.free 0) = [u64Sym, u64Sym] ∧
-    pipeInSlotTysAt idNestedInfo (.free 1) = [u64Sym, u64Sym] ∧
-    pipeOutSlotTysAt idNestedInfo (.free 1) = [u64Sym] ∧
-    mainInSlotTysAt idNestedInfo (.free 1) = [u64Sym] ∧
+    idNestedInfo.sig.nestedInnerRegions = [.free 1] ∧ mainInSlotTysAt idNestedInfo (.free 0) = [u64Sym] ∧
+    mainOutSlotTysAt idNestedInfo (.free 0) = [u64Sym, u64Sym] ∧ pipeInSlotTysAt idNestedInfo (.free 1) = [u64Sym, u64Sym] ∧
+    pipeOutSlotTysAt idNestedInfo (.free 1) = [u64Sym] ∧ mainInSlotTysAt idNestedInfo (.free 1) = [u64Sym] ∧
     mainOutSlotTysAt idNestedInfo (.free 1) = [u64Sym] := by cbv
 
 private theorem idNested_key_facts :
-    let refB : SymTy := .ref (.free 1) u64Sym .Mut
-    let vRet : SymVal := .borrowMut 2 (.symB 2 refB)
+    let refB : SymTy := .ref (.free 1) u64Sym .Mut; let vRet : SymVal := .borrowMut 2 (.symB 2 refB)
     let stubInit : InitSymResult :=
-      { info := idNestedInfo, mainAbsIds := [(.free 0, 0), (.free 1, 1)], pipeAbsIds := [(.free 1, 2)],
-        paramVals := [vRet],
-        extEntries := fun r =>
-          if r == .free 0 then [.borrowMut 1 (.ignored refB)]
-          else if r == .free 1 then [.projBorrows 1 refB [.free 1]] else [],
-        extEntriesPipe := fun r => if r == .free 1 then [.symProj 1 refB [.free 1] true] else [],
-        state := SymState.empty }
-    finalSpecInKeys idNestedInfo (.free 0) false [.loanMut 2 refB] = [.loan 2] ∧
-    finalSpecOutKeys stubInit (.free 0) false [.borrowMut 1 (.ignored refB)] (some vRet) =
-      [.loan 1, .loanInner 2 (.free 1)] ∧
-    finalSpecInKeys idNestedInfo (.free 1) true [.symProj 1 refB [.free 1] true] =
-      [.proj 1 (.free 1), .callWire 0 777777 0] ∧
+      { info := idNestedInfo, mainAbsIds := [(.free 0, 0), (.free 1, 1)], pipeAbsIds := [(.free 1, 2)], paramVals := [vRet],
+        extEntries := fun r => if r == .free 0 then [.borrowMut 1 (.ignored refB)] else if r == .free 1 then [.projBorrows 1 refB [.free 1]] else [],
+        extEntriesPipe := fun r => if r == .free 1 then [.symProj 1 refB [.free 1] true] else [], state := SymState.empty }
+    finalSpecInKeys idNestedInfo (.free 0) false [.loanMut 2 refB] (some vRet) = [.loan 2] ∧
+    finalSpecOutKeys stubInit (.free 0) false [.borrowMut 1 (.ignored refB)] (some vRet) = [.loan 1, .outerToPipe 2 (.free 1)] ∧
+    finalSpecInKeys idNestedInfo (.free 1) true [.symProj 1 refB [.free 1] true] (some vRet) = [.proj 1 (.free 1), .outerToPipe 2 (.free 1)] ∧
     finalSpecOutKeys stubInit (.free 1) true [] (some vRet) = [.loanInner 2 (.free 1)] ∧
-    finalSpecInKeys idNestedInfo (.free 1) false [.projLoans 2 refB [.free 1]] = [.proj 2 (.free 1)] ∧
-    finalSpecOutKeys stubInit (.free 1) false [.projBorrows 1 refB [.free 1]] (some vRet) =
-      [.proj 1 (.free 1)] ∧
+    finalSpecInKeys idNestedInfo (.free 1) false [.projLoans 2 refB [.free 1]] (some vRet) = [.proj 2 (.free 1)] ∧
+    finalSpecOutKeys stubInit (.free 1) false [.projBorrows 1 refB [.free 1]] (some vRet) = [.proj 1 (.free 1)] ∧
     ((([.borrowMut 1 (.ignored refB), .loanMut 2 refB] : List AbsProjEntry).filterMap (inSlotKeyOfEntry? (.free 0))).zip
-      ([.borrowMut 1 (.ignored refB)].filterMap (outSlotKeyOfEntry? (.free 0)))) =
-      [((.loan 2, refB), (.loan 1, refB))] ∧
+      ([.borrowMut 1 (.ignored refB)].filterMap (outSlotKeyOfEntry? (.free 0)))) = [((.loan 2, refB), (.loan 1, refB))] ∧
     ((([.projBorrows 1 refB [.free 1], .projLoans 2 refB [.free 1]] : List AbsProjEntry).filterMap (inSlotKeyOfEntry? (.free 1))).zip
-      ([.projBorrows 1 refB [.free 1]].filterMap (outSlotKeyOfEntry? (.free 1)))) =
-      [((.proj 2 (.free 1), u64Sym), (.proj 1 (.free 1), u64Sym))] ∧
+      ([.projBorrows 1 refB [.free 1]].filterMap (outSlotKeyOfEntry? (.free 1)))) = [((.proj 2 (.free 1), u64Sym), (.proj 1 (.free 1), u64Sym))] ∧
     (([.symProj 1 refB [.free 1] true].filterMap (inSlotKeyOfEntry? (.free 1))).zip
-      (([SymTy.ref (.free 0) refB .Mut].zip [vRet]).flatMap
-        fun (t, v) => nestedParamPipeSlots (.free 1) t v)) =
+      (([SymTy.ref (.free 0) refB .Mut].zip [vRet]).flatMap fun (t, v) => nestedParamPipeSlots (.free 1) t v)) =
       [((.proj 1 (.free 1), u64Sym), (2, u64Sym))] := by cbv
 
 private theorem idNested_find_facts :
-    let r0 : RegionVar := .free 0
-    let r1 : RegionVar := .free 1
-    let refB : SymTy := .ref r1 u64Sym .Mut
+    let r0 : RegionVar := .free 0; let r1 : RegionVar := .free 1; let refB : SymTy := .ref r1 u64Sym .Mut
     let bs : List BackClosureSpec :=
-      [ { region := r0, isPipe := false, absId := 0, inSlotTys := [u64Sym], outSlotTys := [u64Sym, u64Sym],
-          inEntries := [.loanMut 2 refB], outEntries := [.borrowMut 1 (.ignored refB)] }
-      , { region := r1, isPipe := true, absId := 2, inSlotTys := [u64Sym, u64Sym], outSlotTys := [u64Sym],
-          inEntries := [.symProj 1 refB [r1] true], outEntries := [] }
-      , { region := r1, isPipe := false, absId := 1, inSlotTys := [u64Sym], outSlotTys := [u64Sym],
-          inEntries := [.projLoans 2 refB [r1]], outEntries := [.projBorrows 1 refB [r1]] } ]
+      [ { region := r0, isPipe := false, absId := 0, inSlotTys := [u64Sym], outSlotTys := [u64Sym, u64Sym], inEntries := [.loanMut 2 refB], outEntries := [.borrowMut 1 (.ignored refB)] }
+      , { region := r1, isPipe := true, absId := 2, inSlotTys := [u64Sym, u64Sym], outSlotTys := [u64Sym], inEntries := [.symProj 1 refB [r1] true], outEntries := [] }
+      , { region := r1, isPipe := false, absId := 1, inSlotTys := [u64Sym], outSlotTys := [u64Sym], inEntries := [.projLoans 2 refB [r1]], outEntries := [.projBorrows 1 refB [r1]] } ]
     (bs.find? (fun s => s.region == r0 && s.isPipe == false)) =
-      some { region := r0, isPipe := false, absId := 0, inSlotTys := [u64Sym], outSlotTys := [u64Sym, u64Sym],
-             inEntries := [.loanMut 2 refB], outEntries := [.borrowMut 1 (.ignored refB)] } ∧
+      some { region := r0, isPipe := false, absId := 0, inSlotTys := [u64Sym], outSlotTys := [u64Sym, u64Sym], inEntries := [.loanMut 2 refB], outEntries := [.borrowMut 1 (.ignored refB)] } ∧
     (bs.find? (fun s => s.region == r1 && s.isPipe == true)) =
-      some { region := r1, isPipe := true, absId := 2, inSlotTys := [u64Sym, u64Sym], outSlotTys := [u64Sym],
-             inEntries := [.symProj 1 refB [r1] true], outEntries := [] } ∧
+      some { region := r1, isPipe := true, absId := 2, inSlotTys := [u64Sym, u64Sym], outSlotTys := [u64Sym], inEntries := [.symProj 1 refB [r1] true], outEntries := [] } ∧
     (bs.find? (fun s => s.region == r1 && s.isPipe == false)) =
-      some { region := r1, isPipe := false, absId := 1, inSlotTys := [u64Sym], outSlotTys := [u64Sym],
-             inEntries := [.projLoans 2 refB [r1]], outEntries := [.projBorrows 1 refB [r1]] } := by cbv
+      some { region := r1, isPipe := false, absId := 1, inSlotTys := [u64Sym], outSlotTys := [u64Sym], inEntries := [.projLoans 2 refB [r1]], outEntries := [.projBorrows 1 refB [r1]] } := by cbv
 
 private theorem idNested_out0_init :
-    let refB : SymTy := .ref (.free 1) u64Sym .Mut
-    let vRet : SymVal := .borrowMut 2 (.symB 2 refB)
-    (mkInitSymResult? emptySemCrate idNestedFd).map
-      (fun r => finalSpecOutKeys r (.free 0) false [.borrowMut 1 (.ignored refB)] (some vRet)) =
-    some [.loan 1, .loanInner 2 (.free 1)] := by cbv
-
+    let refB : SymTy := .ref (.free 1) u64Sym .Mut; let vRet : SymVal := .borrowMut 2 (.symB 2 refB)
+    (mkInitSymResult? emptySemCrate idNestedFd).map (fun r => finalSpecOutKeys r (.free 0) false [.borrowMut 1 (.ignored refB)] (some vRet)) =
+    some [.loan 1, .outerToPipe 2 (.free 1)] := by cbv
 private theorem idNested_pipeOut_init :
-    let refB : SymTy := .ref (.free 1) u64Sym .Mut
-    let vRet : SymVal := .borrowMut 2 (.symB 2 refB)
-    (mkInitSymResult? emptySemCrate idNestedFd).map
-      (fun r => finalSpecOutKeys r (.free 1) true [] (some vRet)) =
+    let refB : SymTy := .ref (.free 1) u64Sym .Mut; let vRet : SymVal := .borrowMut 2 (.symB 2 refB)
+    (mkInitSymResult? emptySemCrate idNestedFd).map (fun r => finalSpecOutKeys r (.free 1) true [] (some vRet)) =
     some [.loanInner 2 (.free 1)] := by cbv
-
 private theorem idNested_out1_init :
-    let refB : SymTy := .ref (.free 1) u64Sym .Mut
-    let vRet : SymVal := .borrowMut 2 (.symB 2 refB)
-    (mkInitSymResult? emptySemCrate idNestedFd).map
-      (fun r => finalSpecOutKeys r (.free 1) false [.projBorrows 1 refB [.free 1]] (some vRet)) =
+    let refB : SymTy := .ref (.free 1) u64Sym .Mut; let vRet : SymVal := .borrowMut 2 (.symB 2 refB)
+    (mkInitSymResult? emptySemCrate idNestedFd).map (fun r => finalSpecOutKeys r (.free 1) false [.projBorrows 1 refB [.free 1]] (some vRet)) =
     some [.proj 1 (.free 1)] := by cbv
 
 private theorem idNested_eval_facts :
-    let refB : SymTy := .ref (.free 1) u64Sym .Mut
-    let refA : SymTy := .ref (.free 0) refB .Mut
+    let refB : SymTy := .ref (.free 1) u64Sym .Mut; let refA : SymTy := .ref (.free 0) refB .Mut
     let vRet : SymVal := .borrowMut 2 (.symB 2 refB)
     placeSymTy? emptySemCrate 64 { kind := .Local 1, ty := refR0RefR1U64LLBC } = some refA ∧
     placeSymTy? emptySemCrate 64 { kind := .Local 0, ty := refR0RefR1U64LLBC } = some refA ∧
@@ -2165,16 +1978,13 @@ private theorem idNested_eval_facts :
     ((SymHole.localHole 0 .hole).write? idNestedMidState vRet).map (·.beq idNestedAfterMoveState) = some true ∧
     valMatchesErasedTy emptySemCrate [] vRet refA = true ∧
     vRet.hasLoans = false ∧ vRet.srHasNoBot = true ∧ vRet.hasIgnored = false ∧
-    idNestedAfterMoveState.getLocal? 0 = some (.live vRet) ∧
-    vRet.isOwnedReturned = true := by cbv
+    idNestedAfterMoveState.getLocal? 0 = some (.live vRet) ∧ vRet.isOwnedReturned = true := by cbv
 
 private theorem idNested_route_facts :
     (SymTy.ref (.free 1) u64Sym .Mut).eraseSlotTy = u64Sym.eraseSlotTy ∧
-    (RegionVar.free 0 != RegionVar.erased &&
-      (SymTy.ref (.free 1) u64Sym .Mut).hasBorrows &&
+    (RegionVar.free 0 != RegionVar.erased && (SymTy.ref (.free 1) u64Sym .Mut).hasBorrows &&
       (SymTy.ref (.free 1) u64Sym .Mut).nestedMutShapeOk) = true ∧
-    (([.free 1] : List RegionVar).filter
-      (fun ρ_in => ρ_in != .free 0 && (SymTy.ref (.free 1) u64Sym .Mut).containsRegion ρ_in)) = [.free 1] ∧
+    (([.free 1] : List RegionVar).filter (fun ρ_in => ρ_in != .free 0 && (SymTy.ref (.free 1) u64Sym .Mut).containsRegion ρ_in)) = [.free 1] ∧
     (SymTy.ref (.free 1) u64Sym .Mut).giveBackSlotTy? [.free 1] = some u64Sym ∧
     checkPlaceDerefPrefixInit idNestedInitState (SymPlace.ofLocal 1) 16 = true ∧
     resolvePlace? idNestedInitState (SymPlace.ofLocal 1) 16 = some (.localHole 1 .hole) ∧
@@ -2182,8 +1992,7 @@ private theorem idNested_route_facts :
     resolvePlace? idNestedMidState (SymPlace.ofLocal 0) 16 = some (.localHole 0 .hole) ∧
     idNestedAfterMoveState.checkBoxDerefPtrsAlive 16 = true ∧
     (SymVal.bot (.ref (.free 0) (.ref (.free 1) u64Sym .Mut) .Mut)).hasNoLoansOrBorrows = true ∧
-    (SymTy.ref (.free 0) (.ref (.free 1) u64Sym .Mut) .Mut).eqUpToRegions
-      (.ref (.free 0) (.ref (.free 1) u64Sym .Mut) .Mut) = true := by cbv
+    (SymTy.ref (.free 0) (.ref (.free 1) u64Sym .Mut) .Mut).eqUpToRegions (.ref (.free 0) (.ref (.free 1) u64Sym .Mut) .Mut) = true := by cbv
 
 private example :
     let ctx : PolyTyCtx EmptyE emptySemCrate idNestedFd :=
@@ -2205,7 +2014,6 @@ private example :
       checkFinalSymDag? emptySemCrate initRes idNestedEndState = some (Ω_fin, contract) ∧
       let env_end : SymExecEnv ctx :=
         { vals := (SymValEnv.empty ctx).insert 2 refB (cast (ctx.carrier_ref r1 u64Sym .Mut).symm u11)
-          slots := SlotValMap.empty ctx
           backs := initParamBacks ctx initRes }
       ∃ hty : BackClosureTuple EmptyE emptySemCrate idNestedFd ctx.tyCarriers ctx.constVals ctx.dicts
           contract.info ctx.adtMap =
@@ -2263,11 +2071,11 @@ private example :
       ({} : CalleeSpecTable EmptyE emptySemCrate idNestedFd).callOracle 1
       initRes.state (idNestedFd.body.get (by cbv)).body.statements (SymPost.ofRet idNestedAfterMoveState) _ :=
     SymEval.cons
-      (.assign (.use (EvalOperand.move valOf (.local initRes.state 1 refR0RefR1U64LLBC)
+      (.assign (Nat.le_refl _) (.use (EvalOperandRange.move valOf (EvalPlaceExprRange.local _ initRes.state 1 refR0RefR1U64LLBC)
           hpb1 hres1 (by rw [hst]; exact hef.2.2.1) rfl (by rw [hst]; exact hef.2.2.2.2.1)
           hef.2.2.2.2.2.2.2.2.2.1 hef.2.2.2.2.2.2.2.2.2.2.1 hef.2.2.2.2.2.2.2.2.2.2.2.1
           hef.1 hef.2.2.2.2.2.2.2.2.1 (by rw [hst]; exact symState_opt_eq_of_beq hef.2.2.2.2.2.1) hval))
-        (.local idNestedMidState 0 refR0RefR1U64LLBC) hpb0 hres0 hbox0 rfl
+        (EvalPlaceExprRange.local _ idNestedMidState 0 refR0RefR1U64LLBC) hpb0 hres0 hbox0 rfl
         hef.2.2.2.2.2.2.1 hrf.2.2.2.2.2.2.2.2.2.1 hef.2.1 hrf.2.2.2.2.2.2.2.2.2.2 (symState_opt_eq_of_beq hef.2.2.2.2.2.2.2.1) rfl (.nil idNestedAfterMoveState halive))
       (.consDiverge (.«return» hef.2.2.2.2.2.2.2.2.2.2.2.2.1 hef.2.2.2.2.2.2.2.2.2.2.2.2.2 rfl))
   refine ⟨initRes, Ω_fin, contract, _, hev, hfin, ?_⟩
@@ -2293,7 +2101,6 @@ private example :
   refine ⟨hty, ?_⟩
   let env_end : SymExecEnv ctx :=
     { vals := (SymValEnv.empty ctx).insert 2 refB (cast (ctx.carrier_ref r1 u64Sym .Mut).symm u11)
-      slots := SlotValMap.empty ctx
       backs := initParamBacks ctx initRes }
   let c₀ : FinalSymContract :=
     { retVal := vRet, info := idNestedInfo
@@ -2304,20 +2111,16 @@ private example :
             inEntries := [.symProj 1 refB [r1] true], outEntries := [] }
         , { region := r1, isPipe := false, absId := 1, inSlotTys := [u64Sym], outSlotTys := [u64Sym],
             inEntries := [.projLoans 2 refB [r1]], outEntries := [.projBorrows 1 refB [r1]] } ] }
-  have h00 : ((0 : AbsId) == 0) = true := rfl
-  have h11 : ((1 : AbsId) == 1) = true := rfl
-  have h22 : ((2 : AbsId) == 2) = true := rfl
-  have h02 : ((0 : AbsId) == 2) = false := rfl
-  have h01 : ((0 : AbsId) == 1) = false := rfl
-  have h12 : ((1 : AbsId) == 2) = false := rfl
-  have hk22 : (BackSlotKey.loan 2 == BackSlotKey.loan 2) = true := rfl
-  have hk11 : (BackSlotKey.loan 1 == BackSlotKey.loan 1) = true := rfl
+  have h00 : ((0 : AbsId) == 0) = true := rfl; have h11 : ((1 : AbsId) == 1) = true := rfl
+  have h22 : ((2 : AbsId) == 2) = true := rfl; have h02 : ((0 : AbsId) == 2) = false := rfl
+  have h01 : ((0 : AbsId) == 1) = false := rfl; have h12 : ((1 : AbsId) == 2) = false := rfl
+  have hk22 : (BackSlotKey.loan 2 == BackSlotKey.loan 2) = true := rfl; have hk11 : (BackSlotKey.loan 1 == BackSlotKey.loan 1) = true := rfl
   have hki22 : (BackSlotKey.loanInner 2 (.free 1) == BackSlotKey.loanInner 2 (.free 1)) = true := rfl
   have hk2_i2 : (BackSlotKey.loan 2 == BackSlotKey.loanInner 2 (.free 1)) = false := rfl
   have hk1_i2 : (BackSlotKey.loan 1 == BackSlotKey.loanInner 2 (.free 1)) = false := rfl
   have hkp11 : (BackSlotKey.proj 1 (.free 1) == BackSlotKey.proj 1 (.free 1)) = true := rfl
   have hkp22 : (BackSlotKey.proj 2 (.free 1) == BackSlotKey.proj 2 (.free 1)) = true := rfl
-  have hkp1_w : (BackSlotKey.proj 1 (.free 1) == BackSlotKey.callWire 0 777777 0) = false := rfl
+  have hkp1_w : (BackSlotKey.proj 1 (.free 1) == BackSlotKey.outerToPipe 2 (.free 1)) = false := rfl
   have hff := idNested_find_facts
   have h_cl_m0 : ∀ inS outS, inS = [u64Sym] → outS = [u64Sym, u64Sym] →
       HEq (synthesizeSlotClosure ctx initRes c₀ env_end r0 false inS outS)
@@ -2328,36 +2131,35 @@ private example :
     rw [show c₀.backClosures.find? (fun s => s.region == r0 && s.isPipe == false) =
       some { region := r0, isPipe := false, absId := 0, inSlotTys := [u64Sym], outSlotTys := [u64Sym, u64Sym],
              inEntries := [.loanMut 2 refB], outEntries := [.borrowMut 1 (.ignored refB)] } from hff.1]
-    dsimp only
-    have hin0 : finalSpecInKeys idNestedInfo r0 false [.loanMut 2 refB] = [.loan 2] := hkf.1
+    dsimp only [c₀, env_end]
+    have hin0 : finalSpecInKeys idNestedInfo r0 false [.loanMut 2 refB] (some vRet) = [.loan 2] := hkf.1
     have hout0 : finalSpecOutKeys initRes r0 false [.borrowMut 1 (.ignored refB)] (some vRet) =
-        [.loan 1, .loanInner 2 r1] := by
+        [.loan 1, .outerToPipe 2 r1] := by
       have h0 := idNested_out0_init; rw [hres] at h0; exact Option.some.inj h0
     rw [hin0, hout0]
-    dsimp only [writeSlotKeysRightProd, readSlotKeysRightProd?, env_end, initParamBacks]
+    dsimp only [writeSlotKeysRightProd, readSlotKeysRightProd?, initParamBacks]
     rw [hiMain, hiPipe]; dsimp only [List.foldl]; rw [hiAbs0, hiAbs1, hiExt0, hiExt1, hiExtPipe1, hiParams]
-    dsimp only [c₀]; rw [h_ni]
+    rw [h_ni]
     dsimp only [idNestedInfo, refB, vRet, r0, r1]
-    rw [routeRetNestedLoans.eq_def]; dsimp only
+    rw [routeRetNestedLoans.eq_def, routeRetNestedLoansAux.eq_def]; dsimp only [id]
     have heq_refB := hrf.1
     have hcnd := hrf.2.1
     have hfilt := hrf.2.2.1
     have hgb := hrf.2.2.2.1
     have hr11 : (RegionVar.free 1 == RegionVar.free 1) = true := rfl
-    have hki2_l2 : (BackSlotKey.loanInner 2 (.free 1) == BackSlotKey.loan 2) = false := rfl
+    have hko2_l1 : (BackSlotKey.outerToPipe 2 (.free 1) == BackSlotKey.loan 1) = false := rfl
+    have hko22 : (BackSlotKey.outerToPipe 2 (.free 1) == BackSlotKey.outerToPipe 2 (.free 1)) = true := rfl
     have hne_ty : u64Sym ≠ SymTy.ref (.free 1) u64Sym .Mut := by intro h; cases h
     simp only [hcnd, ↓reduceIte, SlotValMap.getTyped?, SlotValMap.insert, SlotValMap.empty,
-      hk22, hki2_l2, heq_refB, hne_ty, ↓reduceDIte, hfilt, List.foldl, hgb, Bool.false_eq_true]
+      hk22, heq_refB, hne_ty, ↓reduceDIte, hfilt, List.foldl, hgb, Bool.false_eq_true]
     rw [extractGiveBackSlotFromCarrier?.eq_def]
     simp only [hr11, ↓reduceIte, heq_refB, ↓reduceDIte, cast_cast, cast_eq]
     rw [hkf.2.2.2.2.2.2.1]
     simp only [h02, h01, h00, Bool.false_eq_true, ↓reduceIte, List.foldl,
-      SlotValMap.insert, hk22, hk2_i2, heq_refB, hne_ty, ↓reduceDIte, cast_eq]
+      SlotValMap.insert, hk22, heq_refB, hne_ty, ↓reduceDIte, cast_eq]
     rw [LawfulMonad.pure_bind]
-    have hki2_l1 : (BackSlotKey.loanInner 2 (.free 1) == BackSlotKey.loan 1) = false := rfl
-    have hk12 : (BackSlotKey.loan 1 == BackSlotKey.loan 2) = false := rfl
-    simp only [SlotValMap.insertIfAbsent, SlotValMap.insert, SlotValMap.empty,
-      hk12, hk11, hk1_i2, hki2_l1, hki22, hne_ty.symm, heq_refB, Option.isSome,
+    simp only [SlotValMap.union, SlotValMap.insert, SlotValMap.empty,
+      hk11, hko2_l1, hko22, heq_refB, hne_ty.symm,
       Bool.false_eq_true, ↓reduceIte, ↓reduceDIte, cast_cast, cast_eq]
     rfl
   have h_cl_p1 : ∀ inS outS, inS = [u64Sym, u64Sym] → outS = [u64Sym] →
@@ -2369,31 +2171,19 @@ private example :
     rw [show c₀.backClosures.find? (fun s => s.region == r1 && s.isPipe == true) =
       some { region := r1, isPipe := true, absId := 2, inSlotTys := [u64Sym, u64Sym], outSlotTys := [u64Sym],
              inEntries := [.symProj 1 refB [r1] true], outEntries := [] } from hff.2.1]
-    dsimp only
-    have hin2 : finalSpecInKeys idNestedInfo r1 true [.symProj 1 refB [r1] true] =
-        [.proj 1 r1, .callWire 0 777777 0] := hkf.2.2.1
+    dsimp only [c₀, env_end]
+    have hin2 : finalSpecInKeys idNestedInfo r1 true [.symProj 1 refB [r1] true] (some vRet) =
+        [.proj 1 r1, .outerToPipe 2 r1] := hkf.2.2.1
     have hout2 : finalSpecOutKeys initRes r1 true [] (some vRet) = [.loanInner 2 r1] := by
       have h0 := idNested_pipeOut_init; rw [hres] at h0; exact Option.some.inj h0
     rw [hin2, hout2]
-    dsimp only [writeSlotKeysRightProd, readSlotKeysRightProd?, env_end, initParamBacks]
+    dsimp only [writeSlotKeysRightProd, readSlotKeysRightProd?, initParamBacks]
     rw [hiMain, hiPipe, hiInfo]; dsimp only [List.foldl]; rw [hiAbs0, hiAbs1, hiExt0, hiExt1, hiExtPipe1, hiParams]
-    dsimp only [c₀, idNestedInfo, refB, vRet, r0, r1]
-    have hl2_kp1 : (BackSlotKey.loan 2 == BackSlotKey.proj 1 (.free 1)) = false := rfl
-    have hl2_kw : (BackSlotKey.loan 2 == BackSlotKey.callWire 0 777777 0) = false := rfl
-    have hkp1_kw : (BackSlotKey.proj 1 (.free 1) == BackSlotKey.callWire 0 777777 0) = false := rfl
-    have hki2_p1 : (BackSlotKey.loanInner 2 (.free 1) == BackSlotKey.proj 1 (.free 1)) = false := rfl
-    have hki2_l2 : (BackSlotKey.loanInner 2 (.free 1) == BackSlotKey.loan 2) = false := rfl
-    have hki2_kw : (BackSlotKey.loanInner 2 (.free 1) == BackSlotKey.callWire 0 777777 0) = false := rfl
-    rw [routeRetNestedLoans.eq_def]; dsimp only
-    have hcnd := hrf.2.1
-    simp only [hcnd, ↓reduceIte, SlotValMap.getTyped?, SlotValMap.insert, SlotValMap.empty,
-      hl2_kp1, hl2_kw, Bool.false_eq_true, ↓reduceIte]
+    dsimp only [idNestedInfo, refB, vRet, r0, r1]
     rw [hkf.2.2.2.2.2.2.2.2]
-    simp only [h22, ↓reduceIte, List.foldl,
-      SlotValMap.insert, hkp1_kw, hkp11, Bool.false_eq_true, ↓reduceDIte, cast_eq]
-    rw [LawfulMonad.pure_bind]
-    simp only [SlotValMap.insertIfAbsent, SlotValMap.insert, SlotValMap.empty,
-      hki2_p1, hki2_kw, hki22, Option.isSome, Bool.false_eq_true, ↓reduceIte, ↓reduceDIte, cast_eq]
+    simp only [h22, ↓reduceIte, List.foldl, SlotValMap.getTyped?, SlotValMap.insert,
+      hkp11, hkp1_w, hki22, Bool.false_eq_true, ↓reduceDIte, cast_eq,
+      LawfulMonad.pure_bind]
   have h_cl_m1 : ∀ inS outS, inS = [u64Sym] → outS = [u64Sym] →
       HEq (synthesizeSlotClosure ctx initRes c₀ env_end r1 false inS outS)
         (fun x : ctx.carrier u64Sym => (pure x :
@@ -2403,17 +2193,16 @@ private example :
     rw [show c₀.backClosures.find? (fun s => s.region == r1 && s.isPipe == false) =
       some { region := r1, isPipe := false, absId := 1, inSlotTys := [u64Sym], outSlotTys := [u64Sym],
              inEntries := [.projLoans 2 refB [r1]], outEntries := [.projBorrows 1 refB [r1]] } from hff.2.2]
-    dsimp only
-    have hin1 : finalSpecInKeys idNestedInfo r1 false [.projLoans 2 refB [r1]] = [.proj 2 r1] := hkf.2.2.2.2.1
+    dsimp only [c₀, env_end]
+    have hin1 : finalSpecInKeys idNestedInfo r1 false [.projLoans 2 refB [r1]] (some vRet) = [.proj 2 r1] := hkf.2.2.2.2.1
     have hout1 : finalSpecOutKeys initRes r1 false [.projBorrows 1 refB [r1]] (some vRet) = [.proj 1 r1] := by
       have h0 := idNested_out1_init; rw [hres] at h0; exact Option.some.inj h0
     rw [hin1, hout1]
-    dsimp only [writeSlotKeysRightProd, readSlotKeysRightProd?, env_end, initParamBacks]
+    dsimp only [writeSlotKeysRightProd, readSlotKeysRightProd?, initParamBacks]
     rw [hiMain, hiPipe]; dsimp only [List.foldl]; rw [hiAbs0, hiAbs1, hiExt0, hiExt1, hiExtPipe1, hiParams]
-    dsimp only [c₀, idNestedInfo, refB, vRet, r0, r1]
+    dsimp only [idNestedInfo, refB, vRet, r0, r1]
     have hl2_kp2 : (BackSlotKey.loan 2 == BackSlotKey.proj 2 (.free 1)) = false := rfl
-    have hkp1_kp2 : (BackSlotKey.proj 1 (.free 1) == BackSlotKey.proj 2 (.free 1)) = false := rfl
-    rw [routeRetNestedLoans.eq_def]; dsimp only
+    rw [routeRetNestedLoans.eq_def, routeRetNestedLoansAux.eq_def]; dsimp only [id]
     have hcnd := hrf.2.1
     simp only [hcnd, ↓reduceIte, SlotValMap.getTyped?, SlotValMap.insert, SlotValMap.empty,
       hl2_kp2, Bool.false_eq_true, ↓reduceIte]
@@ -2421,8 +2210,8 @@ private example :
     simp only [h12, h11, Bool.false_eq_true, ↓reduceIte, List.foldl,
       SlotValMap.insert, hkp22, ↓reduceDIte, cast_eq]
     rw [LawfulMonad.pure_bind]
-    simp only [SlotValMap.insertIfAbsent, SlotValMap.insert, SlotValMap.empty,
-      hkp1_kp2, hkp11, Option.isSome, Bool.false_eq_true, ↓reduceIte, ↓reduceDIte, cast_eq]
+    simp only [SlotValMap.union, SlotValMap.insert,
+      hkp11, ↓reduceIte, ↓reduceDIte, cast_eq]
   have h_aux0 : ∀ regs, regs = [r0, r1] →
       HEq (synthesizeFinalBackTupleAux ctx initRes c₀ env_end regs)
         ((fun x : ctx.carrier u64Sym => (pure (x, x) : ITree (termE ⊕ₑ EmptyE) (ctx.carrier u64Sym × ctx.carrier u64Sym)),
@@ -2443,17 +2232,11 @@ private example :
       have h_ni1' : c₀.info.sig.nestedInnerRegions.contains r1 = true := h_ni1
       simp only [h_ni1', ↓reduceDIte]
       refine (cast_heq _ _).trans ?_
-      have heq_p : ∀ {α₁ α₂ β₁ β₂ : Type} {a₁ : α₁} {a₂ : α₂} {b₁ : β₁} {b₂ : β₂},
-          α₁ = α₂ → β₁ = β₂ → a₁ ≍ a₂ → b₁ ≍ b₂ → (a₁, b₁) ≍ (a₂, b₂) := by
-        rintro _ _ _ _ _ _ _ _ rfl rfl ha hb; cases eq_of_heq ha; cases eq_of_heq hb; rfl
-      exact heq_p
+      exact heq_prod
         (by rw [hsf.2.2.2.1, hsf.2.2.2.2.1]; dsimp only [BackSlotClosure, rightProdType, List.map])
         (by rw [hsf.2.2.2.2.2.1, hsf.2.2.2.2.2.2]; dsimp only [BackSlotClosure, rightProdType, List.map])
         (h_cl_p1 _ _ hsf.2.2.2.1 hsf.2.2.2.2.1) (h_cl_m1 _ _ hsf.2.2.2.2.2.1 hsf.2.2.2.2.2.2)
-    have heq_p2 : ∀ {α₁ α₂ β₁ β₂ : Type} {a₁ : α₁} {a₂ : α₂} {b₁ : β₁} {b₂ : β₂},
-        α₁ = α₂ → β₁ = β₂ → a₁ ≍ a₂ → b₁ ≍ b₂ → (a₁, b₁) ≍ (a₂, b₂) := by
-      rintro _ _ _ _ _ _ _ _ rfl rfl ha hb; cases eq_of_heq ha; cases eq_of_heq hb; rfl
-    exact heq_p2
+    exact heq_prod
       (by dsimp only [List.map, rightProdType, BackRegionClosure, c₀, r0]
           rw [h_ni0, hsf.2.1, hsf.2.2.1]
           dsimp only [BackSlotClosure, rightProdType, List.map]; rfl)
@@ -2469,6 +2252,469 @@ private example :
     pure (← backs.1 u11, ← backs.2.1 (u22, u33), ← backs.2.2 u44)) = pure ((u11, u11), u22, u44)
   rw [h_fn]
   simp only [LawfulMonad.pure_bind]
+
+/-- Canary 9 (Hybrid C 2-iteration `&mut` call loop regression canary):
+    constructs a concrete `SymEval.loop` calling `foo(&mut x)` (`*p += 1`) across Iteration 1
+    and Iteration 2 with `endAbsFlat` + `endMutLoanLocal` + `valToSym`, and proves in the kernel
+    that Iteration 2 re-executes `foo`'s backward closure and updates `x` twice (`10 → 11 → 12`). -/
+private def loopCanaryFooCall : Call :=
+  { func := .Regular ⟨.Fun 1, ⟨[], [], [], []⟩⟩, args := [.Move { kind := .Local 3, ty := refU64LLBC }] }
+
+private def loopCanaryCmpSt : Statement :=
+  .Assign { kind := .Local 2, ty := .Scalar .Bool }
+    (.BinaryOp .Eq (.Copy { kind := .Local 1, ty := u64LLBC })
+      (.Const ⟨.Integer { ty := .Unsigned .U64, value := 12 }, u64LLBC⟩))
+
+private def loopCanarySwSt : Statement :=
+  .Switch
+    { scrutinee := .Move { kind := .Local 2, ty := .Scalar .Bool }
+      branches := [(⟨.Bool false, .Scalar .Bool⟩, 1)], fallback := 0 }
+    [ { statements := [.Break 0] }
+    , { statements :=
+          [ .Assign { kind := .Local 3, ty := refU64LLBC } (.Ref { kind := .Local 1, ty := u64LLBC } .Mut)
+          , .Call loopCanaryFooCall { kind := .Local 4, ty := unitLLBCCanary } { statements := [] } ] } ]
+
+private def loopCanaryBody : Block := { statements := [loopCanaryCmpSt, loopCanarySwSt] }
+
+private def loopΩ_inv : SymState :=
+  ((((SymState.empty.setLocal 0 (.live (.bot .unit)))
+      |>.setLocal 1 (.live (.sym 10 u64Sym)))
+      |>.setLocal 2 (.live (.bot (.scalar .Bool))))
+      |>.setLocal 3 (.live (.bot (.ref (.free 0) u64Sym .Mut))))
+      |>.setLocal 4 (.live (.tuple []))
+
+private def loopΩ_cmp : SymState := loopΩ_inv.setLocal 2 (.live (.sym 12 (.scalar .Bool)))
+private def loopΩ_ref : SymState :=
+  (loopΩ_inv.setLocal 1 (.live (.loanMut 20 u64Sym))).setLocal 3 (.live (.borrowMut 20 (.sym 10 u64Sym)))
+private def loopΩ_callPre : SymState :=
+  (loopΩ_ref.setLocal 4 (.live (.bot .unit))).setLocal 3 (.live (.bot (.ref (.free 0) u64Sym .Mut)))
+private def loopΩ_callDest : SymState :=
+  { loopΩ_callPre.setLocal 4 (.live (.tuple [])) with
+    abs := [{ id := 1, regions := [.free 0], entries := [.borrowMut 20 (.ignored u64Sym)], canEnd := true }] }
+private def loopΩ_postAbs : SymState :=
+  { loopΩ_callDest with abs := [] }.setAnon 0 (.borrowMut 20 (.sym 13 u64Sym))
+private def loopΩ_postEnd1 : SymState := loopΩ_postAbs.setAnon 0 (.bot (.ref .erased u64Sym .Mut))
+private def loopΩ_postEnd : SymState := loopΩ_postEnd1.setLocal 1 (.live (.sym 13 u64Sym))
+private def loopΩ_erased : SymState := loopΩ_postEnd.eraseAnon 0
+
+private theorem loop_callDest_syms_lt :
+    ∀ s ∈ (loopΩ_callDest.removeAbs 1).allSyms, s < 13 := by
+  intro s hs
+  rw [mem_allSyms_iff_containsSym] at hs
+  rcases hs with ⟨x, v, hx, hv⟩ | ⟨u, v, hu, hv⟩ | ⟨A, hA, hAs⟩
+  · have hx' : (loopΩ_callDest.removeAbs 1).getLocal? x = some (.live v) := hx
+    simp only [SymState.getLocal?_removeAbs] at hx'
+    change (loopΩ_callPre.setLocal 4 (.live (.tuple []))).getLocal? x = some (.live v) at hx'
+    by_cases hx4 : x = 4
+    · subst hx4; rw [SymState.getLocal?_setLocal_self] at hx'
+      injection hx' with h1; injection h1 with h1; subst h1
+      simp [SymVal.containsSym] at hv
+    · rw [SymState.getLocal?_setLocal_ne _ _ (Ne.symm hx4)] at hx'
+      dsimp only [loopΩ_callPre, loopΩ_ref, loopΩ_inv] at hx'
+      by_cases hx3 : x = 3
+      · subst hx3; rw [SymState.getLocal?_setLocal_self] at hx'
+        injection hx' with h1; injection h1 with h1; subst h1
+        simp [SymVal.containsSym] at hv
+      · rw [SymState.getLocal?_setLocal_ne _ _ (Ne.symm hx3), SymState.getLocal?_setLocal_ne _ _ (Ne.symm hx4),
+          SymState.getLocal?_setLocal_ne _ _ (Ne.symm hx3)] at hx'
+        by_cases hx1 : x = 1
+        · subst hx1
+          rw [SymState.getLocal?_setLocal_self] at hx'
+          injection hx' with h1; injection h1 with h1; subst h1
+          simp [SymVal.containsSym] at hv
+        · rw [SymState.getLocal?_setLocal_ne _ _ (Ne.symm hx1), SymState.getLocal?_setLocal_ne _ _ (Ne.symm hx4),
+            SymState.getLocal?_setLocal_ne _ _ (Ne.symm hx3)] at hx'
+          by_cases hx2 : x = 2
+          · subst hx2; rw [SymState.getLocal?_setLocal_self] at hx'
+            injection hx' with h1; injection h1 with h1; subst h1
+            simp [SymVal.containsSym] at hv
+          · rw [SymState.getLocal?_setLocal_ne _ _ (Ne.symm hx2)] at hx'
+            by_cases hx1' : (1 : LocalId) = x
+            · exact absurd hx1'.symm hx1
+            · rw [SymState.getLocal?_setLocal_ne _ _ hx1'] at hx'
+              by_cases hx0 : x = 0
+              · subst hx0; rw [SymState.getLocal?_setLocal_self] at hx'
+                injection hx' with h1; injection h1 with h1; subst h1
+                simp [SymVal.containsSym] at hv
+              · rw [SymState.getLocal?_setLocal_ne _ _ (Ne.symm hx0)] at hx'; simp [SymState.empty, SymState.getLocal?] at hx'
+  · dsimp only [loopΩ_callDest, loopΩ_callPre, loopΩ_ref, loopΩ_inv] at hu
+    change SymState.empty.getAnon? u = some v at hu
+    simp at hu
+  · have hrm : (loopΩ_callDest.removeAbs 1).abs = [] := by cbv
+    rw [hrm] at hA; cases hA
+
+private theorem loopCanary_facts :
+    placeSymTy? emptySemCrate 64 { kind := .Local 1, ty := u64LLBC } = some u64Sym ∧
+    placeSymTy? emptySemCrate 64 { kind := .Local 2, ty := .Scalar .Bool } = some (.scalar .Bool) ∧
+    placeSymTy? emptySemCrate 64 { kind := .Local 3, ty := refU64LLBC } = some (.ref (.free 0) u64Sym .Mut) ∧
+    placeSymTy? emptySemCrate 64 { kind := .Local 4, ty := unitLLBCCanary } = some .unit ∧
+    loopΩ_inv.allBoxDerefPtrPlaces = [] ∧ loopΩ_inv.hasSym 11 = false ∧ loopΩ_inv.hasSym 12 = false ∧
+    loopΩ_inv.hasLoan 20 = false ∧ loopΩ_callPre.hasAbsId 1 = false ∧ (loopΩ_callDest.removeAbs 1).AnonFresh 0 ∧
+    (loopΩ_callDest.removeAbs 1).hasSym 13 = false ∧ loopΩ_erased.hasSym 10 = false ∧
+    ((SymHole.localHole 2 .hole).write? loopΩ_inv (.sym 12 (.scalar .Bool))).map (·.beq loopΩ_cmp) = some true ∧
+    ((SymHole.localHole 2 .hole).write? loopΩ_cmp (.bot (.scalar .Bool))).map (·.beq loopΩ_inv) = some true ∧
+    ((SymHole.localHole 1 .hole).write? loopΩ_inv (.loanMut 20 u64Sym)).map (·.beq (loopΩ_inv.setLocal 1 (.live (.loanMut 20 u64Sym)))) = some true ∧
+    ((SymHole.localHole 3 .hole).write? (loopΩ_inv.setLocal 1 (.live (.loanMut 20 u64Sym))) (.borrowMut 20 (.sym 10 u64Sym))).map (·.beq loopΩ_ref) = some true ∧
+    ((SymHole.localHole 4 .hole).write? loopΩ_ref (.bot .unit)).map (·.beq (loopΩ_ref.setLocal 4 (.live (.bot .unit)))) = some true ∧
+    ((SymHole.localHole 3 .hole).write? (loopΩ_ref.setLocal 4 (.live (.bot .unit))) (.bot (.ref (.free 0) u64Sym .Mut))).map (·.beq loopΩ_callPre) = some true ∧
+    ((SymHole.localHole 4 .hole).write? { loopΩ_callPre with abs := loopΩ_callDest.abs } (.tuple [])).map (·.beq loopΩ_callDest) = some true ∧
+    ((loopΩ_callDest.removeAbs 1).setAnon 0 (.borrowMut 20 (.sym 13 u64Sym))).beq loopΩ_postAbs = true ∧
+    ((SymHole.anonHole 0 .hole).write? loopΩ_postAbs (.bot (.ref .erased u64Sym .Mut))).map (·.beq loopΩ_postEnd1) = some true ∧
+    loopΩ_postEnd1.hasBorrowMut 20 = false ∧
+    ((SymLoanTarget.symHole (.localHole 1 .hole)).replaceWithVal? loopΩ_postEnd1 (.sym 13 u64Sym)).map (·.beq loopΩ_postEnd) = some true ∧
+    ((SymHole.localHole 1 .hole).write? loopΩ_erased (.sym 10 u64Sym)).map (·.beq loopΩ_inv) = some true := by cbv
+
+private theorem loopCanary_facts2 :
+    incInfo.sig.hasNonStaticMutSignature = true ∧ incInfo.sig.nestedInnerRegions = [] ∧
+    mainInSlotTysAt incInfo (.free 0) = [] ∧ mainOutSlotTysAt incInfo (.free 0) = [u64Sym] ∧
+    buildDagAbsList incInfo [(.free 0, 1)] [] (fun _ => [])
+      (fun r => dagAppendDedupLoanShr ((if r == .free 0 then [.borrowMut 20 (.ignored u64Sym)] else []) ++ []) []) true =
+      [{ id := 1, regions := [.free 0], entries := [.borrowMut 20 (.ignored u64Sym)], canEnd := true }] ∧
+    loopΩ_cmp.allBoxDerefPtrPlaces = [] ∧ (loopΩ_inv.setLocal 1 (.live (.loanMut 20 u64Sym))).allBoxDerefPtrPlaces = [] ∧
+    loopΩ_ref.allBoxDerefPtrPlaces = [] ∧ loopΩ_callDest.allBoxDerefPtrPlaces = [] ∧ loopΩ_postEnd.allBoxDerefPtrPlaces = [] ∧
+    checkPlaceDerefPrefixInit loopΩ_inv (.ofLocal 1) 16 = true ∧ resolvePlace? loopΩ_inv (.ofLocal 1) 16 = some (.localHole 1 .hole) ∧
+    noAliasedBoxDerefPtr loopΩ_inv (.ofLocal 1) = true ∧
+    checkPlaceDerefPrefixInit loopΩ_inv (.ofLocal 2) 16 = true ∧ resolvePlace? loopΩ_inv (.ofLocal 2) 16 = some (.localHole 2 .hole) ∧
+    noAliasedBoxDerefPtr loopΩ_inv (.ofLocal 2) = true ∧
+    checkPlaceDerefPrefixInit loopΩ_cmp (.ofLocal 2) 16 = true ∧ resolvePlace? loopΩ_cmp (.ofLocal 2) 16 = some (.localHole 2 .hole) ∧
+    noAliasedBoxDerefPtr loopΩ_cmp (.ofLocal 2) = true ∧
+    checkPlaceDerefPrefixInit (loopΩ_inv.setLocal 1 (.live (.loanMut 20 u64Sym))) (.ofLocal 3) 16 = true ∧
+    resolvePlace? (loopΩ_inv.setLocal 1 (.live (.loanMut 20 u64Sym))) (.ofLocal 3) 16 = some (.localHole 3 .hole) ∧
+    noAliasedBoxDerefPtr (loopΩ_inv.setLocal 1 (.live (.loanMut 20 u64Sym))) (.ofLocal 3) = true ∧
+    checkPlaceDerefPrefixInit loopΩ_ref (.ofLocal 4) 16 = true ∧ resolvePlace? loopΩ_ref (.ofLocal 4) 16 = some (.localHole 4 .hole) ∧
+    noAliasedBoxDerefPtr loopΩ_ref (.ofLocal 4) = true ∧
+    checkPlaceDerefPrefixInit (loopΩ_ref.setLocal 4 (.live (.bot .unit))) (.ofLocal 3) 16 = true ∧
+    resolvePlace? (loopΩ_ref.setLocal 4 (.live (.bot .unit))) (.ofLocal 3) 16 = some (.localHole 3 .hole) ∧
+    noAliasedBoxDerefPtr (loopΩ_ref.setLocal 4 (.live (.bot .unit))) (.ofLocal 3) = true ∧
+    resolvePlace? { loopΩ_callPre with abs := loopΩ_callDest.abs } (.ofLocal 4) 16 = some (.localHole 4 .hole) ∧
+    (SymHole.localHole 1 .hole).read? loopΩ_inv = some (.sym 10 u64Sym) ∧
+    (SymHole.localHole 2 .hole).read? loopΩ_inv = some (.bot (.scalar .Bool)) ∧
+    (SymHole.localHole 2 .hole).read? loopΩ_cmp = some (.sym 12 (.scalar .Bool)) ∧
+    (SymHole.localHole 3 .hole).read? (loopΩ_inv.setLocal 1 (.live (.loanMut 20 u64Sym))) = some (.bot (.ref (.free 0) u64Sym .Mut)) ∧
+    (SymHole.localHole 4 .hole).read? loopΩ_ref = some (.tuple []) ∧
+    (SymHole.localHole 3 .hole).read? (loopΩ_ref.setLocal 4 (.live (.bot .unit))) = some (.borrowMut 20 (.sym 10 u64Sym)) ∧
+    (SymLoanTarget.symHole (.localHole 1 .hole)).read? loopΩ_postAbs = some (.loanMut 20 u64Sym) ∧
+    (SymHole.anonHole 0 .hole).read? loopΩ_postAbs = some (.borrowMut 20 (.sym 13 u64Sym)) ∧
+    (SymHole.localHole 1 .hole).read? loopΩ_erased = some (.sym 13 u64Sym) := by cbv
+
+private theorem loopCanary_ty_facts :
+    valMatchesErasedTy emptySemCrate [] (.sym 10 u64Sym) u64Sym = true ∧
+    valMatchesErasedTy emptySemCrate [] (.sym 12 (.scalar .Bool)) (.scalar .Bool) = true ∧
+    valMatchesErasedTy emptySemCrate [] (.sym 13 u64Sym) u64Sym = true ∧
+    valMatchesErasedTy emptySemCrate [] (.borrowMut 20 (.sym 10 u64Sym)) (.ref (.free 0) u64Sym .Mut) = true ∧
+    (SymTy.ref (.free 0) u64Sym .Mut).eqUpToRegions (.ref (.free 0) u64Sym .Mut) = true ∧
+    u64Sym.eqUpToRegions u64Sym = true ∧ (.scalar .Bool : SymTy).eqUpToRegions (.scalar .Bool) = true ∧ SymTy.unit.eqUpToRegions .unit = true ∧
+    (SymVal.sym 10 u64Sym).hasLoans = false ∧ (SymVal.sym 10 u64Sym).hasBorrows = false ∧ (SymVal.sym 10 u64Sym).hasMutOrResBorrows = false ∧
+    (SymVal.sym 10 u64Sym).hasNoBot = true ∧ (SymVal.sym 10 u64Sym).srHasNoBot = true ∧
+    (SymVal.sym 10 u64Sym).hasIgnored = false ∧ (SymVal.sym 10 u64Sym).hasResBorrow = false ∧
+    (SymVal.bot (.scalar .Bool)).hasNoLoansOrBorrows = true ∧
+    (SymVal.sym 12 (.scalar .Bool)).hasLoans = false ∧ (SymVal.sym 12 (.scalar .Bool)).srHasNoBot = true ∧
+    (SymVal.sym 12 (.scalar .Bool)).hasIgnored = false ∧
+    (SymVal.bot (.ref (.free 0) u64Sym .Mut)).hasNoLoansOrBorrows = true ∧ (SymVal.tuple []).hasNoLoansOrBorrows = true ∧
+    (SymVal.borrowMut 20 (.sym 10 u64Sym)).hasLoans = false ∧ (SymVal.borrowMut 20 (.sym 10 u64Sym)).srHasNoBot = true ∧
+    (SymVal.borrowMut 20 (.sym 10 u64Sym)).hasIgnored = false ∧
+    (SymVal.ignored u64Sym).hasLoans = false ∧ (SymVal.ignored u64Sym).hasBorrows = false ∧ u64Sym.hasBorrows = false ∧
+    (SymVal.sym 13 u64Sym).canEndMutBor = true ∧ (SymVal.bot (.ref .erased u64Sym .Mut)).hasNoLoansOrBorrows = true ∧
+    (SymVal.sym 13 u64Sym).hasNoLoansOrBorrows = true ∧ (SymVal.sym 13 u64Sym).isPlain = true := by cbv
+
+private theorem loopCallMutTwice_canary :
+    let ctx : PolyTyCtx EmptyE emptySemCrate idU64Fd :=
+      { tyCarriers := fun i => Fin.elim0 i, constVals := fun i => Fin.elim0 i
+        layouts := fun i => Fin.elim0 i, dicts := PUnit.unit }
+    let sglob := StaticGlobalSig.empty ctx
+    let mkU64 (n : Nat) : ctx.carrier u64Sym := cast (ctx.carrier_uint .U64).symm ⟨BitVec.ofNat 64 n⟩
+    let fooSpec : CallSpecEntry EmptyE emptySemCrate ctx :=
+      { info := incInfo, isDag := rfl, inputTys := [.ref (.free 0) u64Sym .Mut], outputTy := .unit
+        hsigIn := rfl, hsigOut := rfl
+        callModel := fun a_in =>
+          let x := cast (ctx.carrier_uint .U64) (cast (ctx.carrier_ref (.free 0) u64Sym .Mut) a_in)
+          let hty : BackClosureTuple EmptyE emptySemCrate idU64Fd ctx.tyCarriers ctx.constVals ctx.dicts incInfo ctx.adtMap =
+              (Unit → ITree (termE ⊕ₑ EmptyE) (ctx.carrier u64Sym)) := by
+            dsimp only [BackClosureTuple]; rw [show incInfo.outlivesDagOrder = [.free 0] from rfl]
+            dsimp only [List.map, rightProdType, BackRegionClosure]
+            rw [loopCanary_facts2.2.1]
+            simp only [List.contains, List.elem_nil, Bool.false_eq_true, ↓reduceIte]
+            rw [loopCanary_facts2.2.2.1, loopCanary_facts2.2.2.2.1]; rfl
+          let res : ctx.carrier .unit × BackClosureTuple EmptyE emptySemCrate idU64Fd
+              ctx.tyCarriers ctx.constVals ctx.dicts incInfo ctx.adtMap :=
+            (cast ctx.carrier_unit.symm (), cast hty.symm fun _ => pure (cast (ctx.carrier_uint .U64).symm ⟨x.bv + 1#64⟩))
+          pure (cast (by simp [CallSpecResult, loopCanary_facts2.1]) res) }
+    let callOracle : CallSpecOracle EmptyE emptySemCrate ctx := fun _ => some fooSpec
+    let dropOracle : DropSpecOracle EmptyE emptySemCrate ctx :=
+      { isNoopDrop := fun _ _ => true, dropItree := fun _ _ _ => pure () }
+    ∃ it_loop,
+      SymEval emptySemCrate [] ctx sglob dropOracle callOracle 1 loopΩ_inv
+        (.stmt (.Loop loopCanaryBody)) (SymPost.ofNormal loopΩ_inv) it_loop ∧
+      (let env₀ : SymExecEnv ctx := { vals := (SymValEnv.empty ctx).insert 10 u64Sym (mkU64 10) }
+       (it_loop env₀ >>= fun | .normal e => pure (e.vals 10 u64Sym) | _ => Aeneas.ITree.ub "bad") =
+         ITree.tau (ITree.tau (pure (some (mkU64 12))))) := by
+  intro ctx sglob mkU64 fooSpec callOracle dropOracle
+  obtain ⟨ht1, ht2, ht3, ht4, hal, hf11, hf12, hf20, hfA1, hfAn, hf13, hf10,
+    hwCmp, hwInv, hwR1, hwR2, hwC1, hwC2, hwC3, hpAbs, hwE1, hb20, hwE2, hwBack⟩ := loopCanary_facts
+  obtain ⟨_, _, _, _, hDagL, hnbCmp, hnbR1, hnbRef, hnbCD, hnbPE,
+    hp1, hr1, hbx1, hp2i, hr2i, hbx2i, hp2c, hr2c, hbx2c, hp3r, hr3r, hbx3r,
+    hp4r, hr4r, hbx4r, hp3c, hr3c, hbx3c, hr4d,
+    hrd1i, hrd2i, hrd2c, hrd3r, hrd4r, hrd3c, hrdL1, hrdAn, hrd1e⟩ := loopCanary_facts2
+  obtain ⟨hv10, hv12, hv13, hvb20, heqrRef, heqr64, heqrB, heqrU,
+    hl10, hbr10, hm10, hnb10, hsb10, hi10, hrb10, hlb2, hl12, hsb12, hi12,
+    hlbr, hlbt, hlb20, hsb20, hi20, hli, hbi, hbu, hce13, hlbe, hlb13, hpl13⟩ := loopCanary_ty_facts
+  have hpb : ∀ {Ω : SymState} {x : LocalId}, checkPlaceDerefPrefixInit Ω (.ofLocal x) 16 = true →
+      PlaceBoundsOk Ω (.ofLocal x) := fun h =>
+    PlaceBoundsOk.of_no_index (checkPlaceDerefPrefixInit_sound (fuel := 16) h) (fun _ hm => by cases hm)
+  have hsv10 : semValMatchesErasedTy emptySemCrate [] (.sym 10 u64Sym) u64Sym = true := by cbv
+  have hfr_inv : loopΩ_inv.freshSym ≤ 11 := by cbv
+  have hcopy : EvalOperandRange emptySemCrate [] ctx sglob 11 12 loopΩ_inv (.Copy { kind := .Local 1, ty := u64LLBC })
+      (.sym 11 u64Sym) u64Sym loopΩ_inv _ :=
+    ⟨1, .copy (τ := u64Sym) (v := .sym 10 u64Sym) (symValLookupFn ctx 10 u64Sym) (.local (Nat.le_refl _) loopΩ_inv 1 u64LLBC)
+      (hpb hp1) (resolvePlace?_sound (fuel := 16) hr1).to_read
+      (.hole (v_raw := .sym 10 u64Sym) rfl hrd1i rfl hsv10) ⟨u64Sym, ht1, heqr64⟩ hl10 hm10 hnb10 rfl
+      (.sym ((loopΩ_inv.hasSym_false_iff_symFresh 11).mp hf11) ⟨Nat.le_refl _, by decide⟩) (symValLookupFn_spec (hnoPat := by trivial))⟩
+  have hcmp : SymEval emptySemCrate [] ctx sglob dropOracle callOracle 1 loopΩ_inv
+      (.stmt loopCanaryCmpSt) (((SymPost.ofNormal loopΩ_inv).enterLoop loopΩ_inv).withNormal loopΩ_cmp) _ :=
+    .assign hfr_inv (.binaryScalar (s₁ := 13) hcopy ⟨0, .constUInt (Nat.le_refl _) .U64 12 u64LLBC ⟨BitVec.ofNat 64 12⟩ (by decide)⟩
+      ⟨by decide, by decide, by decide, by decide⟩ ((loopΩ_inv.hasSym_false_iff_symFresh 12).mp hf12) ⟨Nat.le_refl _, by decide⟩)
+      (EvalPlaceExprRange.local _ loopΩ_inv 2 (.Scalar .Bool)) (hpb hp2i) (resolvePlace?_sound (fuel := 16) hr2i)
+      hbx2i rfl hrd2i hlb2 ht2 heqrB (symState_opt_eq_of_beq hwCmp) rfl (.nil _ (SymState.boxDerefPtrsAlive_of_nil hnbCmp))
+  have hmv2 : EvalOperand emptySemCrate [] ctx sglob loopΩ_cmp (.Move { kind := .Local 2, ty := .Scalar .Bool })
+      (.sym 12 (.scalar .Bool)) (.scalar .Bool) loopΩ_inv _ :=
+    .move (symValLookupFn ctx 12 (.scalar .Bool)) (.local loopΩ_cmp 2 (.Scalar .Bool))
+      (hpb hp2c) (resolvePlace?_sound (fuel := 16) hr2c) hbx2c rfl hrd2c hl12 hsb12 hi12
+      ht2 hv12 (symState_opt_eq_of_beq hwInv) (symValLookupFn_spec (hnoPat := by trivial))
+  let matchAbs : CallSiteAbsMatch emptySemCrate [] idU64Fd loopΩ_callPre
+      { loopΩ_callPre with abs := loopΩ_callDest.abs } incInfo [.borrowMut 20 (.sym 10 u64Sym)] (.tuple []) :=
+    { mainPairs := [(.free 0, 1)], pipePairs := []
+      A_in := fun r => (if r == .free 0 then [.borrowMut 20 (.ignored u64Sym)] else []) ++ []
+      P_in := fun _ => [] ++ [], A_out := fun _ => [], P_out := fun _ => [], S_ret := []
+      pipeEntries := fun _ => [], mainEntries := fun r => dagAppendDedupLoanShr ((if r == .free 0 then [.borrowMut 20 (.ignored u64Sym)] else []) ++ []) []
+      hmain_keys := rfl, hpipe_keys := loopCanary_facts2.2.1.symm, hall_nd := (by decide)
+      hargs_abs := .cons (.«mut» (ρ := .free 0) (v_in := .sym 10 u64Sym) (by decide) hbu ⟨hl10, hbr10⟩ hv10) .nil
+      hret_proj := .tuple .nil
+      hdisjLoan := (fun _ _ => ⟨(fun ⟨_, _, h, _⟩ => by cases h), (fun ⟨_, _, h, _⟩ => by cases h)⟩)
+      hdisjSym := (fun _ _ => ⟨(fun ⟨_, _, h, _⟩ => by cases h), (fun ⟨_, _, h, _⟩ => by cases h)⟩)
+      hdisjInRet := ⟨(fun _ _ => by cbv), (fun _ _ => ⟨by cbv, (fun h => by cases h)⟩)⟩
+      hstat_nd := .nil, hmain_ent := (fun _ => rfl), hpipe_ent := (fun _ => rfl)
+      habs_fresh := (fun A hA => by
+        rw [hDagL] at hA; simp only [List.mem_singleton] at hA; subst hA
+        exact (loopΩ_callPre.hasAbsId_false_iff_absIdFresh 1).mp hfA1)
+      hret_fresh := (fun _ h => by cbv at h), hret_loans := (fun _ h => by cbv at h), hstat_fresh := (fun _ h => by cases h)
+      hpost_loc := rfl, hpost_anon := rfl, hpost_stat := rfl, hpost_abs := (by cbv), houtlives := (fun _ h => by cases h) }
+  let valOfRef : SymExecEnv ctx → Option (ctx.carrier u64Sym) := symValLookupFn ctx 10 u64Sym
+  let valOfMov : SymExecEnv ctx → Option (ctx.carrier (.ref (.free 0) u64Sym .Mut)) :=
+    fun env => (env.vals 10 u64Sym).map (cast (ctx.carrier_ref (.free 0) u64Sym .Mut).symm)
+  have hvalMov : ∀ env a, valOfMov env = some a ↔ EvalSymVal emptySemCrate [] ctx sglob (loopΩ_ref.setLocal 4 (.live (.bot .unit))) env.vals (.borrowMut 20 (.sym 10 u64Sym)) (.ref (.free 0) u64Sym .Mut) a := by
+    intro env a; dsimp only [valOfMov]; rw [Option.map_eq_some_iff]; constructor
+    · rintro ⟨a', ha', rfl⟩; exact .borrowMut (.sym ha' (by simp [SymTy.eqUpToErasedRegions]) rfl)
+    · intro h; cases h with | borrowMut hi => cases hi with | sym hg _ _ => exact ⟨_, hg, rfl⟩
+  have href : SymEval emptySemCrate [] ctx sglob dropOracle callOracle 1 loopΩ_inv
+      (.stmt (.Assign { kind := .Local 3, ty := refU64LLBC } (.Ref { kind := .Local 1, ty := u64LLBC } .Mut)))
+      (((SymPost.ofNormal loopΩ_inv).enterLoop loopΩ_inv).withNormal loopΩ_ref) _ :=
+    SymEval.assign (Nat.le_refl _) (.refMut valOfRef (.inl rfl) (EvalPlaceExprRange.local _ loopΩ_inv 1 u64LLBC) (hpb hp1)
+      (resolvePlace?_sound (fuel := 16) hr1) hbx1 rfl rfl hrd1i ⟨u64Sym, ht1, heqr64⟩ hsv10 hl10 hsb10 hrb10 hi10
+      ((loopΩ_inv.hasLoan_false_iff_loanFresh 20).mp hf20) (symState_opt_eq_of_beq hwR1) (symValLookupFn_spec (hnoPat := by trivial)))
+    (EvalPlaceExprRange.local _ _ 3 refU64LLBC) (hpb hp3r) (resolvePlace?_sound (fuel := 16) hr3r) hbx3r rfl hrd3r hlbr ht3 heqrRef
+    (symState_opt_eq_of_beq hwR2) rfl (.nil _ (SymState.boxDerefPtrsAlive_of_nil hnbRef))
+  have hcall : SymEval emptySemCrate [] ctx sglob dropOracle callOracle 1 loopΩ_ref
+      (.stmt (Statement.Call loopCanaryFooCall { kind := .Local 4, ty := unitLLBCCanary } { statements := [] }))
+      (((SymPost.ofNormal loopΩ_inv).enterLoop loopΩ_inv).withNormal loopΩ_callDest) _ :=
+    .call (matchAbs := matchAbs) rfl (.local loopΩ_ref 4 unitLLBCCanary) (hpb hp4r)
+      (resolvePlace?_sound (fuel := 16) hr4r) hbx4r rfl hrd4r hlbt ht4 (symState_opt_eq_of_beq hwC1)
+      ⟨_, _, Nat.le_refl _, .single (EvalOperandRange.move valOfMov (EvalPlaceExprRange.local _ _ 3 refU64LLBC) (hpb hp3c) (resolvePlace?_sound (fuel := 16) hr3c) hbx3c rfl hrd3c hlb20 hsb20 hi20 ht3 hvb20 (symState_opt_eq_of_beq hwC2) hvalMov)⟩
+      (resolvePlace?_sound (fuel := 16) hr4d) rfl heqrU (symState_opt_eq_of_beq hwC3) rfl (.nil _ (SymState.boxDerefPtrsAlive_of_nil hnbCD))
+  have hRelEnd : ReleaseAbsEntriesSyms false 1 (loopΩ_callDest.removeAbs 1) [.borrowMut 20 (.ignored u64Sym)] [(20, 13, u64Sym)] [] loopΩ_postAbs :=
+    .borrowMut (u := 0) (σ := 13) (ty := u64Sym) rfl ⟨hli, hbi⟩ (fun _ => hbu) hfAn
+      (((loopΩ_callDest.removeAbs 1).hasSym_false_iff_symFresh 13).mp hf13)
+      (loop_callDest_syms_lt) (fun h => by cases hbu.symm.trans h)
+      (by simp only [hbu, Bool.false_eq_true, ↓reduceIte, SymVal.mkSym]; rw [SymState.beq_sound hpAbs]; exact .nil _)
+  have hReorgTail : ReorgWithEnv emptySemCrate [] ctx sglob loopΩ_callDest loopΩ_postEnd _ :=
+    .cons (.endAbsFlat (aid := 1) rfl (by decide) rfl (fun C hC => by simp only [loopΩ_callDest, List.mem_singleton] at hC; subst hC; decide) hRelEnd)
+      (.cons (.endMutLoanLocal rfl hrdL1 hrdAn rfl ⟨rfl, rfl⟩ hce13 rfl (symState_opt_eq_of_beq hwE1)
+        (SymState.not_containsBorrowMut_of_hasBorrowMut_false hb20) (symState_opt_eq_of_beq hwE2))
+        (.nil _ (SymState.boxDerefPtrsAlive_of_nil hnbPE)))
+  have hRelTail : StateRelWithEnv emptySemCrate [] ctx sglob loopΩ_postEnd loopΩ_inv _ :=
+    .cons (.pureStep (.eraseAnon (u := 0) (v := .bot (.ref .erased u64Sym .Mut)) rfl hlbe) trivial trivial)
+      (.cons (.valToSym (symValLookupFn ctx 13 u64Sym) hrd1e hlb13 hpl13 hbu hv13
+        ((loopΩ_erased.hasSym_false_iff_symFresh 10).mp hf10) (symState_opt_eq_of_beq hwBack)
+        (symValLookupFn_spec (hnoPat := by trivial))) (.nil _ (SymState.boxDerefPtrsAlive_of_nil hal)))
+  have hbody : SymEval emptySemCrate [] ctx sglob dropOracle callOracle 1 loopΩ_inv (.stmts loopCanaryBody.statements)
+      ((SymPost.ofNormal loopΩ_inv).enterLoop loopΩ_inv) _ :=
+    .cons hcmp (.cons (.switchSymBool hmv2 rfl rfl (.consDiverge (.«break» 0 rfl))
+      (.cons href (.cons hcall (.reorgPre hReorgTail (.stateRelPre hRelTail (.nil rfl)))))) (.nil rfl))
+  refine ⟨_, .loop (.nil loopΩ_inv (SymState.boxDerefPtrsAlive_of_nil hal)) hbody, ?_⟩
+  dsimp only
+  rw [LawfulMonad.pure_bind]
+  have h10_12 : (compare (⟨BitVec.ofNat 64 10⟩ : UScalar 64 .U64).val (⟨BitVec.ofNat 64 12⟩ : UScalar 64 .U64).val == .eq) = false := rfl
+  have h11_12 : (compare (⟨BitVec.ofNat 64 11⟩ : UScalar 64 .U64).val (⟨BitVec.ofNat 64 12⟩ : UScalar 64 .U64).val == .eq) = false := rfl
+  have h12_12 : (compare (⟨BitVec.ofNat 64 12⟩ : UScalar 64 .U64).val (⟨BitVec.ofNat 64 12⟩ : UScalar 64 .U64).val == .eq) = true := rfl
+  have hk20 : (BackSlotKey.loan 20 == BackSlotKey.loan 20) = true := rfl; have h11 : ((1 : AbsId) == 1) = true := rfl
+  have hord : incInfo.outlivesDagOrder = [.free 0] := rfl
+  have hni := loopCanary_facts2.2.1; have hmi := loopCanary_facts2.2.2.1
+  have hmo := loopCanary_facts2.2.2.2.1; have hmut := loopCanary_facts2.1
+  have hi11 : ∀ (Γ : SymValEnv ctx) (a : ctx.carrier u64Sym), (Γ.insert 11 u64Sym a) 10 u64Sym = Γ 10 u64Sym :=
+    fun Γ a => SymValEnv.insert_ne Γ u64Sym u64Sym a (Or.inl (by decide))
+  have hi12 : ∀ (Γ : SymValEnv ctx) (a : ctx.carrier (.scalar .Bool)), (Γ.insert 12 (.scalar .Bool) a) 10 u64Sym = Γ 10 u64Sym :=
+    fun Γ a => SymValEnv.insert_ne Γ (.scalar .Bool) u64Sym a (Or.inl (by decide))
+  have stepSimp : ∀ (n : Nat), (n = 10 ∨ n = 11) → (BitVec.ofNat 64 n + 1#64) = BitVec.ofNat 64 (n + 1) := by
+    rintro _ (rfl | rfl) <;> rfl
+  have hty_inc : BackClosureTuple EmptyE emptySemCrate idU64Fd ctx.tyCarriers ctx.constVals ctx.dicts incInfo ctx.adtMap =
+      (Unit → ITree (termE ⊕ₑ EmptyE) (ctx.carrier u64Sym)) := by
+    dsimp only [BackClosureTuple]; rw [hord]
+    dsimp only [List.map, rightProdType, BackRegionClosure]
+    rw [hni]; simp only [List.contains, List.elem_nil, Bool.false_eq_true, ↓reduceIte]
+    rw [hmi, hmo]; rfl
+  have h_reg_aux : ∀ (regs : List RegionVar), regs = [.free 0] →
+      ∀ (b : rightProdType (regs.map (BackRegionClosure EmptyE emptySemCrate idU64Fd ctx.tyCarriers ctx.constVals ctx.dicts incInfo · ctx.adtMap)))
+        (cl : Unit → ITree (termE ⊕ₑ EmptyE) (ctx.carrier u64Sym)) (env : SymExecEnv ctx),
+        b ≍ cl →
+        (registerCallBacksAux ctx incInfo matchAbs.mainPairs matchAbs.pipePairs matchAbs.A_in
+          matchAbs.P_in matchAbs.A_out matchAbs.P_out (some [.borrowMut 20 (.sym 10 u64Sym)]) (some (.tuple []))
+          regs b env).backs 1 (SlotValMap.empty ctx) =
+        (do let a_out ← cl ()
+            pure ((SlotValMap.empty ctx).insert (.loan 20) u64Sym a_out)) := by
+    rintro _ rfl b cl env hb; rw [registerCallBacksAux]; dsimp only [matchAbs, lookupDagAbsId?]
+    simp only [List.findSome?, beq_self_eq_true, ↓reduceIte]
+    have hnif : incInfo.sig.nestedInnerRegions.contains (.free 0) = false := by rw [hni]; rfl
+    rw [dite_eq_right (fun h => False.elim (Bool.false_ne_true (hnif.symm.trans h)))]
+    have hmk : ∀ (inKeys outKeys : List BackSlotKey) (inTys outTys : List SymTy),
+        inKeys = [] → outKeys = [.loan 20] → inTys = [] → outTys = [u64Sym] →
+        ∀ (f : BackSlotClosure EmptyE emptySemCrate idU64Fd ctx.tyCarriers ctx.constVals ctx.dicts
+          inTys outTys ctx.adtMap), f ≍ cl →
+        makeCallBack ctx inKeys outKeys inTys outTys f (SlotValMap.empty ctx) =
+        (do let a_out ← cl (); pure ((SlotValMap.empty ctx).insert (.loan 20) u64Sym a_out)) := by
+      rintro _ _ _ _ rfl rfl rfl rfl f hf; obtain rfl := eq_of_heq hf
+      dsimp only [makeCallBack, writeSlotKeysRightProd, readSlotKeysRightProd?]; rfl
+    dsimp only [SymExecEnv.insertBack]; simp only [h11, ↓reduceIte]
+    exact hmk _ _ _ _ (by cbv) (by cbv) hmi hmo _ ((cast_heq _ _).trans hb)
+  have h_reg : ∀ (cl : Unit → ITree (termE ⊕ₑ EmptyE) (ctx.carrier u64Sym)) (env : SymExecEnv ctx)
+      (h_ty : BackClosureTuple EmptyE emptySemCrate idU64Fd ctx.tyCarriers ctx.constVals ctx.dicts incInfo ctx.adtMap =
+        (Unit → ITree (termE ⊕ₑ EmptyE) (ctx.carrier u64Sym))),
+      (registerCallBacks ctx incInfo matchAbs.mainPairs matchAbs.pipePairs matchAbs.A_in
+        matchAbs.P_in matchAbs.A_out matchAbs.P_out (cast h_ty.symm cl) env
+        (some [.borrowMut 20 (.sym 10 u64Sym)]) (some (.tuple []))).backs 1 (SlotValMap.empty ctx) =
+      (do let a_out ← cl (); pure ((SlotValMap.empty ctx).insert (.loan 20) u64Sym a_out)) :=
+    fun cl env h_ty => h_reg_aux incInfo.outlivesDagOrder hord (cast h_ty.symm cl) cl env (cast_heq _ _)
+  have hmint_vals : ∀ (e : SymExecEnv ctx) ls ℓ, (e.mintFreshLoan ls ℓ).vals = e.vals :=
+    fun e ls ℓ => by dsimp only [SymExecEnv.mintFreshLoan]; split <;> rfl
+  have hmint_sym : ∀ (e : SymExecEnv ctx) ls ℓ s t, (e.mintFreshLoan ls ℓ).vals.sym s t = e.vals.sym s t :=
+    fun e ls ℓ s t => by rw [hmint_vals]
+  have halias_10 : ∀ (Γ : SymValEnv ctx), (Γ.aliasSymTyped 10 u64Sym 11).sym 10 u64Sym = Γ.sym 10 u64Sym :=
+    fun Γ => by change (Γ.aliasSymTyped 10 u64Sym 11) 10 u64Sym = Γ 10 u64Sym; simp [show ((10 : SymId) == 11) = false from rfl]
+  have halias_11 : ∀ (Γ : SymValEnv ctx), (Γ.aliasSymTyped 10 u64Sym 11).sym 11 u64Sym = Γ.sym 10 u64Sym :=
+    fun Γ => by change (Γ.aliasSymTyped 10 u64Sym 11) 11 u64Sym = Γ 10 u64Sym; simp [SymTy.eqUpToErasedRegions]
+  have hi12_sym : ∀ (Γ : SymValEnv ctx) (a : ctx.carrier (.scalar .Bool)), (Γ.insert 12 (.scalar .Bool) a).sym 10 u64Sym = Γ.sym 10 u64Sym :=
+    fun Γ a => hi12 Γ a
+  have h_loans_unit : (loansInVal (.tuple []) ++
+      (incInfo.outlivesDagOrder.flatMap fun ρ => (matchAbs.A_out ρ).flatMap loansInAbsEntry) ++
+      matchAbs.S_ret.map Prod.fst).eraseDups = [] := by cbv
+  rw [Aeneas.ITree.loop_ret_inl]; rotate_right 1
+  · dsimp only [symValLookupFn, SymExecEnv.withVals, SymExecEnv.insertVal, carrierToScalarVal?, evalIntBinOpITree,
+      liftScalarResult, evalIntBinOp, evalRelBinOp, scalarValToCarrier?, valOfRef, valOfMov, fooSpec,
+      execEndAbsBack, endMutLoanLocalEnv, bindReleasedMutSyms?, List.foldl]
+    simp only [hmint_sym, h_loans_unit, List.foldl, hi12_sym, halias_10,
+      SymValEnv.insert_self, hmut, h10_12, Bool.false_eq_true, ↓reduceIte,
+      ↓reduceDIte, cast_cast, cast_eq, Option.map_some, LawfulMonad.pure_bind, mkU64]
+    rw [h_reg _ _ hty_inc, LawfulMonad.pure_bind]
+    simp only [stepSimp 10 (Or.inl rfl), SlotValMap.getTyped?, SlotValMap.insert, hk20,
+      SymValEnv.insert_self, ↓reduceIte, ↓reduceDIte, cast_eq, LawfulMonad.pure_bind]; rfl
+  · rw [ITree.tau_bind, Aeneas.ITree.loop_ret_inl]; rotate_right 1
+    · dsimp only [symValLookupFn, SymExecEnv.withVals, SymExecEnv.insertVal, carrierToScalarVal?, evalIntBinOpITree,
+        liftScalarResult, evalIntBinOp, evalRelBinOp, scalarValToCarrier?, valOfRef, valOfMov, fooSpec,
+        execEndAbsBack, endMutLoanLocalEnv, bindReleasedMutSyms?, List.foldl]
+      simp only [hmint_sym, h_loans_unit, List.foldl, hi12_sym, halias_10,
+        SymValEnv.insert_self, hmut, h11_12, Bool.false_eq_true, ↓reduceIte,
+        ↓reduceDIte, cast_cast, cast_eq, Option.map_some, LawfulMonad.pure_bind]
+      rw [h_reg _ _ hty_inc, LawfulMonad.pure_bind]
+      simp only [stepSimp 11 (Or.inr rfl), SlotValMap.getTyped?, SlotValMap.insert, hk20,
+        SymValEnv.insert_self, ↓reduceIte, ↓reduceDIte, cast_eq, LawfulMonad.pure_bind]; rfl
+    · rw [ITree.tau_bind, Aeneas.ITree.loop_ret_inr]; rotate_right 1
+      · dsimp only [symValLookupFn, SymExecEnv.withVals, SymExecEnv.insertVal, carrierToScalarVal?, evalIntBinOpITree,
+          liftScalarResult, evalIntBinOp, evalRelBinOp, scalarValToCarrier?, mkU64]
+        simp only [SymValEnv.insert_self, h12_12, ↓reduceIte, ↓reduceDIte, cast_cast, cast_eq, LawfulMonad.pure_bind]; rfl
+      · rw [show ∀ (x : SymExitVal (SymExecEnv ctx))
+              (f : SymExitVal (SymExecEnv ctx) → ITree (termE ⊕ₑ EmptyE) (Option (ctx.carrier u64Sym))),
+              (ITree.ret x >>= f) = f x from fun x f => LawfulMonad.pure_bind x f]
+        dsimp only
+        rw [hi12_sym]
+        simp only [halias_10, SymValEnv.insert_self, mkU64]
+
+/-- Canary 10 (Hybrid C `freshMutLoanAbs` + `endAbsFlat` regression canary):
+    verifies `StateRelStepWithEnv.freshMutLoanAbs` captures `valOf` into an output-only closure
+    and `ReorgOneWithEnv.endAbsFlat` binds the captured Layer-1 value (`42`) without `ITree.ub`. -/
+private theorem freshMutLoanAbs_endAbs_canary :
+    let ctx : PolyTyCtx EmptyE emptySemCrate idU64Fd :=
+      { tyCarriers := fun i => Fin.elim0 i, constVals := fun i => Fin.elim0 i
+        layouts := fun i => Fin.elim0 i, dicts := PUnit.unit }
+    let sglob := StaticGlobalSig.empty ctx
+    let u42 : ctx.carrier u64Sym := cast (ctx.carrier_uint .U64).symm ⟨BitVec.ofNat 64 42⟩
+    let Ω₀ : SymState := SymState.empty.setLocal 1 (.live (.sym 1 u64Sym))
+    let Ω₁ : SymState := (SymState.empty.setLocal 1 (.live (.loanMut 10 u64Sym))).pushAbs
+      { id := 0, regions := [.free 0], entries := [.borrowMut 10 (.ignored u64Sym)] }
+    let Ω₂ : SymState := (SymState.empty.setLocal 1 (.live (.loanMut 10 u64Sym))).setAnon 0
+      (.borrowMut 10 (.sym 2 u64Sym))
+    ∃ xf_fresh xf_end,
+      StateRelStepWithEnv emptySemCrate [] ctx sglob Ω₀
+        (.freshMutLoanAbs (.localHole 1 .hole) 10 0 [.free 0] (some u64Sym)) Ω₁ xf_fresh ∧
+      ReorgOneWithEnv emptySemCrate [] ctx sglob Ω₁ Ω₂ xf_end ∧
+      (let env₀ : SymExecEnv ctx := { vals := (SymValEnv.empty ctx).insert 1 u64Sym u42 }
+       (do let e1 ← xf_fresh env₀; let e2 ← xf_end e1; pure (e2.vals 2 u64Sym)) = pure (some u42)) := by
+  intro ctx sglob u42 Ω₀ Ω₁ Ω₂
+  have hrel : ReleaseAbsEntriesSyms false 0 (Ω₁.removeAbs 0) [.borrowMut 10 (.ignored u64Sym)]
+      [(10, 2, u64Sym)] [] Ω₂ :=
+    .borrowMut (u := 0) (σ := 2) (ty := u64Sym) rfl ⟨by cbv, by cbv⟩ (fun _ => by cbv)
+      (by cbv) (((Ω₁.removeAbs 0).hasSym_false_iff_symFresh 2).mp (by cbv))
+      (fun s hs => by
+        exfalso
+        rw [mem_allSyms_iff_containsSym] at hs
+        rcases hs with ⟨x, v, hx, hv⟩ | ⟨u, v, hu, hv⟩ | ⟨A, hA, _⟩
+        · have hx' : (Ω₁.removeAbs 0).getLocal? x = some (.live v) := hx
+          simp only [SymState.getLocal?_removeAbs] at hx'
+          change (SymState.empty.setLocal 1 (.live (.loanMut 10 u64Sym))).getLocal? x = some (.live v) at hx'
+          by_cases hx1 : x = 1
+          · subst hx1; rw [SymState.getLocal?_setLocal_self] at hx'
+            injection hx' with h1; injection h1 with h1; subst h1; simp [SymVal.containsSym] at hv
+          · rw [SymState.getLocal?_setLocal_ne _ _ (Ne.symm hx1)] at hx'; simp [SymState.empty, SymState.getLocal?] at hx'
+        · dsimp only [Ω₁] at hu
+          change SymState.empty.getAnon? u = some v at hu
+          simp at hu
+        · have hrm : (Ω₁.removeAbs 0).abs = [] := by cbv
+          rw [hrm] at hA; cases hA) (fun h => by cases (by cbv : u64Sym.hasBorrows = false).symm.trans h)
+      (by rw [show (if u64Sym.hasBorrows then _ else _) = Ω₂ by cbv]; exact .nil _)
+  refine ⟨_, _, .freshMutLoanAbs (symValLookupFn ctx 1 u64Sym) rfl rfl rfl (by cbv) rfl (by cbv) (by cbv)
+    (by decide) ((Ω₀.hasLoan_false_iff_loanFresh 10).mp (by cbv))
+    ((Ω₀.hasAbsId_false_iff_absIdFresh 0).mp (by cbv)) rfl (symValLookupFn_spec (hnoPat := by trivial)),
+    .endAbsFlat (aid := 0) (by cbv) (by decide) (by cbv)
+      (fun C hC => by
+        simp only [Ω₁, SymState.pushAbs, List.mem_append, List.mem_singleton] at hC
+        rcases hC with h | rfl
+        · cases h
+        · decide) hrel, ?_⟩
+  have h_no10 : Ω₀.allLoans.any (fun x => id x == 10) = false := by cbv
+  dsimp only
+  rw [mintFreshLoan_fresh_id _ Ω₀.allLoans 10 rfl rfl h_no10]
+  dsimp only [symValLookupFn, execEndAbsBack, bindReleasedMutSyms?, SymExecEnv.insertBack,
+    SymExecEnv.removeBack]
+  have hk10 : (BackSlotKey.loan 10 == BackSlotKey.loan 10) = true := rfl
+  have h00 : ((0 : AbsId) == 0) = true := rfl
+  simp only [↓reduceDIte, cast_eq, LawfulMonad.pure_bind, h00, ↓reduceIte,
+    SlotValMap.getTyped?, SlotValMap.insert, hk10, List.foldl, SymValEnv.insert_self]
+
+/-- Canary 11 (Seam-1 `CallArgToAbs.refMutNestedSym` + `P_in = fun _ => []` regression canary):
+    verifies forwarding an existing symbolic `&'a mut &'r mut u64` parameter to a nested helper call
+    uses `CallArgToAbs.refMutNestedSym` with empty `P_in` and routes `.loan 2` (`'a`) and `.proj 2 'r` (`'r`). -/
+private theorem nestedCallArgToAbs_canary :
+    let r0 : RegionVar := .free 0; let r1 : RegionVar := .free 1
+    let refB : SymTy := .ref r1 u64Sym .Mut; let refA : SymTy := .ref r0 refB .Mut
+    let vArg : SymVal := .borrowMut 2 (.symB 2 refB)
+    ∃ A_in, CallArgToAbs emptySemCrate [] SymState.empty refA vArg A_in (fun _ => []) ∧
+      A_in r0 = [.borrowMut 2 (.ignored refB)] ∧
+      A_in r1 = [.projBorrows 2 refB [r1]] ∧
+      callPipeArgKeysAt id r1 refA vArg = [.loanInner 2 r1] ∧
+      callOuterToPipeKeysAt id r0 r1 refA vArg = [.outerToPipe 2 r1] ∧
+      callDirectMutKeysAt r0 refA vArg = [.loan 2] ∧
+      callNestedMutInnerKeysAt r1 refA vArg = [.proj 2 r1] := by
+  intro r0 r1 refB refA vArg
+  refine ⟨_, CallArgToAbs.refMutNestedSym (ρ' := r0) (τ_in := refB) (τ_sv := refB) (ℓ := 2) (σ := 2)
+    (by decide) (by cbv) (by cbv) (by cbv) (by cbv) (by cbv) (by cbv),
+    by cbv, by cbv, by cbv, by cbv, by cbv, by cbv⟩
 
 end LitmusCanaries
 

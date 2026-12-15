@@ -80,24 +80,27 @@ theorem mem_itree_returnAndBack_eq_of_hinf {krate : Crate} {fd : FunDecl}
 
 theorem placeInboundsFor_sized_eq {H : HiTyRel T GF Eff pc}
     (hsized : H.semInterp.resolvedTy.pointee.layout.isSized = true) (p : MrPlace) :
-    PlaceInboundsFor H p = live_place_inbounds T p (sliceElemSz H hsized) := by
-  obtain ⟨sz, al, hlay, _, _⟩ := hiTyRel_sized_layout H hsized
-  have helay := sliceElem_layout H hsized
-  rw [hlay] at helay
-  injection helay with h1; injection h1 with hsz _
-  rw [← hsz]
-  exact PlaceInboundsFor_sized hlay
+    PlaceInboundsFor H p =
+      iprop(⌜SizedPlaceAddrBounds T p (sliceElemSz H hsized) (sliceElemAl H hsized)⌝ ∗
+        live_place_inbounds T p (sliceElemSz H hsized)) :=
+  PlaceInboundsFor_sized (sliceElem_layout H hsized)
+
+theorem placeInboundsFor_sized_live {H : HiTyRel T GF Eff pc}
+    (hsized : H.semInterp.resolvedTy.pointee.layout.isSized = true) (p : MrPlace) :
+    PlaceInboundsFor H p ⊢@{IProp GF} live_place_inbounds T p (sliceElemSz H hsized) :=
+  PlaceInboundsFor_sized_live (sliceElem_layout H hsized)
 
 theorem placeInboundsFor_sliceHiTyRel (H_T : HiTyRel T GF Eff pc)
     (hsized : H_T.semInterp.resolvedTy.pointee.layout.isSized = true) (p_slice : MrPlace) :
-    PlaceInboundsFor (sliceHiTyRel H_T hsized) p_slice = iprop(emp) := by
-  unfold PlaceInboundsFor
+    PlaceInboundsFor (sliceHiTyRel H_T hsized) p_slice =
+      iprop(⌜(sliceElemAl H_T hsized).isAligned p_slice.ptr.thin_pointer.addr = true⌝ ∗
+        SlicePlaceInbounds T p_slice (sliceElemSz H_T hsized)) := by
   have helay := sliceElem_layout H_T hsized
   have hlay : (sliceHiTyRel H_T hsized).semInterp.resolvedTy.ty.layout? T =
       some (.Slice (sliceElemSz H_T hsized) (sliceElemAl H_T hsized)) := by
     rw [sliceHiTyRel_ty_eq]
     simp [_root_.MiniRust.Ty.layout?, helay]
-  rw [hlay]
+  exact PlaceInboundsFor_slice (H := sliceHiTyRel H_T hsized) hlay
 
 theorem symTy_eq_typeVar_of_eraseSlotTy_eq_resolve_some
     {env : HiTypeEnv T GF Eff pc} {t : SymTy} {vid : TypeVarId} {H_b : HiTyRel T GF Eff pc}
@@ -162,8 +165,8 @@ theorem ownCallRetAndBacks_true {krate : Crate} {fd : FunDecl}
     OwnCallRetAndBacks env ctx bridge opaqueSpec MSpecs TermPost binds retCur wirePreds γt
       (cast (by simp [hmut]) pair) rv =
       iprop(OwnCallRet env ctx bridge opaqueSpec retCur γt pair.1 rv ∗
-        BackTupleSpec env ctx bridge MSpecs TermPost binds retCur wirePreds γt pair.2 ∗
-        ShrReturnWands binds retCur γt) := by
+        BackTupleSpec env ctx bridge opaqueSpec MSpecs TermPost binds retCur wirePreds γt pair.2 ∗
+        ShrReturnWands opaqueSpec binds retCur γt) := by
   unfold OwnCallRetAndBacks
   split
   · simp [cast_cast]
@@ -171,22 +174,24 @@ theorem ownCallRetAndBacks_true {krate : Crate} {fd : FunDecl}
 
 theorem backTupleSpecAux_single {krate : Crate} {fd : FunDecl}
     (env : HiTypeEnv T GF Eff pc) (ctx : PolyTyCtx Eff krate fd) (bridge : HiCarrierBridge env ctx)
+    (opaqueSpec : OpaqueBorrowAdtSpec T GF Eff pc)
     (MSpecs : LLBCThreadId → MagicSpecs GF Eff) (TermPost : TerminationInfo → IProp GF)
     {info : InferredSigSlots} (binds : AeneasCallBinds T GF Eff pc ctx info)
     (retCur : CallBindCursor T GF Eff pc) (wirePreds : DagWirePreds T GF Eff pc ctx)
     (γt : LLBCThreadId) {ρ : RegionVar} (regs : List RegionVar) (hdag : regs = [ρ])
     (hni : info.sig.nestedInnerRegions.contains ρ = false)
     (backs : rightProdType (regs.map (BackRegionClosure Eff krate fd ctx.tyCarriers ctx.constVals ctx.dicts info · ctx.adtMap))) :
-    BackTupleSpecAux env ctx bridge MSpecs TermPost binds retCur wirePreds γt regs backs =
-      MainBackClosureSpec env ctx bridge MSpecs TermPost binds retCur wirePreds γt ρ
+    BackTupleSpecAux env ctx bridge opaqueSpec MSpecs TermPost binds retCur wirePreds γt regs backs =
+      MainBackClosureSpec env ctx bridge opaqueSpec MSpecs TermPost binds retCur wirePreds γt ρ
         (cast (by
           rw [hdag]; dsimp only [List.map, rightProdType, BackRegionClosure]
           simp only [hni, Bool.false_eq_true, ↓reduceIte]) backs) := by
   subst hdag; rw [BackTupleSpecAux.eq_def]; dsimp only
-  simp only [hni, Bool.false_eq_true]; rfl
+  rw [dite_eq_right (by rw [hni]; decide)]
 
 theorem backTupleSpecAux_pair {krate : Crate} {fd : FunDecl}
     (env : HiTypeEnv T GF Eff pc) (ctx : PolyTyCtx Eff krate fd) (bridge : HiCarrierBridge env ctx)
+    (opaqueSpec : OpaqueBorrowAdtSpec T GF Eff pc)
     (MSpecs : LLBCThreadId → MagicSpecs GF Eff) (TermPost : TerminationInfo → IProp GF)
     {info : InferredSigSlots} (binds : AeneasCallBinds T GF Eff pc ctx info)
     (retCur : CallBindCursor T GF Eff pc) (wirePreds : DagWirePreds T GF Eff pc ctx)
@@ -202,21 +207,20 @@ theorem backTupleSpecAux_pair {krate : Crate} {fd : FunDecl}
       cast (by
         rw [hdag]; dsimp only [List.map, rightProdType, BackRegionClosure]
         simp only [hni0, hni1, Bool.false_eq_true, ↓reduceIte]) backs
-    BackTupleSpecAux env ctx bridge MSpecs TermPost binds retCur wirePreds γt regs backs =
-      iprop(MainBackClosureSpec env ctx bridge MSpecs TermPost binds retCur wirePreds γt ρ₀ p.1 ∗
-        MainBackClosureSpec env ctx bridge MSpecs TermPost binds retCur wirePreds γt ρ₁ p.2) := by
+    BackTupleSpecAux env ctx bridge opaqueSpec MSpecs TermPost binds retCur wirePreds γt regs backs =
+      iprop(MainBackClosureSpec env ctx bridge opaqueSpec MSpecs TermPost binds retCur wirePreds γt ρ₀ p.1 ∗
+        MainBackClosureSpec env ctx bridge opaqueSpec MSpecs TermPost binds retCur wirePreds γt ρ₁ p.2) := by
   subst hdag
   rcases backs with ⟨b₀, b₁⟩
   rw [BackTupleSpecAux.eq_def]; dsimp only
   rw [BackTupleSpecAux.eq_def, BackTupleSpecAux.eq_def]; dsimp only
-  simp only [hni0, hni1, Bool.false_eq_true]
+  rw [dite_eq_right (by rw [hni0]; decide), dite_eq_right (by rw [hni1]; decide)]
   have hcp : ∀ {A₁ A₂ B₁ B₂ : Type} (hP : (A₁ × B₁) = (A₂ × B₂)) (hA : A₁ = A₂) (hB : B₁ = B₂)
       (a : A₁) (b : B₁), cast hP (a, b) = (cast hA a, cast hB b) := fun _ hA hB _ _ => by
     subst hA; subst hB; rfl
   rw [hcp _
     (by dsimp only [BackRegionClosure]; simp only [hni0, Bool.false_eq_true, ↓reduceIte])
     (by dsimp only [List.map, rightProdType, BackRegionClosure]; simp only [hni1, Bool.false_eq_true, ↓reduceIte])]
-  rfl
 
 omit [InvGS_gen hlc GF] [BasicMemGS T GF] [LLBCBaseGS GF] in
 theorem mem_cast_closure1_app {A_in A_out B_out F_back : Type}
@@ -265,28 +269,55 @@ theorem mem_unpackRightProd_singleton_cast {krate : Crate} {fd : FunDecl}
     unpackRightProd ctx ms (cast (by rw [h]; simp [rightProdType]) x) = [⟨τ, x⟩] := by
   subst h; simp [unpackRightProd]
 
+theorem popCallMutBind_false_fields {cur cur' : CallBindCursor T GF Eff pc}
+    {ρ : RegionVar} {b : MutPlaceBind T GF Eff pc}
+    (h : popCallMutBind false cur ρ = (some b, cur')) :
+    cur'.nestedMutBinds = cur.nestedMutBinds ∧
+    cur'.shrBinds = cur.shrBinds ∧
+    cur'.compoundShrBinds = cur.compoundShrBinds ∧
+    cur'.projMutBinds = cur.projMutBinds ∧
+    cur'.nestedProjMutBinds = cur.nestedProjMutBinds := by
+  unfold popCallMutBind at h
+  cases hlist : cur.mutBinds ρ <;> rw [hlist] at h <;> cases h
+  exact ⟨rfl, rfl, rfl, rfl, rfl⟩
+
 theorem popCallMutBind_false_nested {cur cur' : CallBindCursor T GF Eff pc}
     {ρ : RegionVar} {b : MutPlaceBind T GF Eff pc}
     (h : popCallMutBind false cur ρ = (some b, cur')) :
-    cur'.nestedMutBinds = cur.nestedMutBinds := by
-  unfold popCallMutBind at h
-  cases hlist : cur.mutBinds ρ <;> rw [hlist] at h <;> cases h; rfl
+    cur'.nestedMutBinds = cur.nestedMutBinds :=
+  (popCallMutBind_false_fields h).1
+
+omit [InvGS_gen hlc GF] [BasicMemGS T GF] [LLBCBaseGS GF] in
+theorem mem_projMutOrigAdtTysAt_flatMap_nil {inputs : List SymTy} {ρ : RegionVar}
+    (hp0 : (inputs.flatMap (SymTy.projMutSlotTysAt ρ)).length = 0) :
+    inputs.flatMap (SymTy.projMutOrigAdtTysAt ρ) = [] := by
+  apply List.eq_nil_of_length_eq_zero
+  simp only [List.length_flatMap] at hp0 ⊢
+  simpa [SymTy.projMutOrigAdtTysAt_length] using hp0
 
 theorem ownMainSlotTuple_direct_singleton_mpr {krate : Crate} {fd : FunDecl}
     (env : HiTypeEnv T GF Eff pc) (ctx : PolyTyCtx Eff krate fd) (bridge : HiCarrierBridge env ctx)
-    (γt : LLBCThreadId) (dirLen projLen nestLen : Nat)
+    (opaqueSpec : OpaqueBorrowAdtSpec T GF Eff pc) (γt : LLBCThreadId) (ρ : RegionVar)
+    (dirLen projLen nestLen : Nat) (projOrigAdtTys nestOrigTys : List SymTy)
     (hd1 : dirLen = 1) (hp0 : projLen = 0) (hn0 : nestLen = 0)
-    (b : MutPlaceBind T GF Eff pc) (τ : SymTy) (x : ctx.carrier τ) :
-    OwnMutBindPlace env ctx bridge γt b τ x ⊢@{IProp GF}
-      OwnMainSlotTuple env ctx bridge γt dirLen projLen nestLen [b] [] (fun _ _ => iprop(emp)) [⟨τ, x⟩] := by
-  subst hd1; subst hp0; subst hn0
+    (hpo : projOrigAdtTys = []) (hno : nestOrigTys = [])
+    (b : MutPlaceBind T GF Eff pc) (τ : SymTy) (x : ctx.carrier τ)
+    (wirePred : Nat → (τ' : SymTy) → ctx.carrier τ' → IProp GF)
+    (shrPool : RegionVar → List (ShrPlaceBind T GF Eff pc))
+    (mutNestedTicket : RegionVar → LLBC.Loan → Nat → MrPlace → IProp GF) :
+    OwnMutBindPlace env ctx bridge γt b τ x shrPool mutNestedTicket opaqueSpec ⊢@{IProp GF}
+      OwnMainSlotTuple env ctx bridge opaqueSpec γt ρ dirLen projLen nestLen
+        projOrigAdtTys nestOrigTys [b] [] [] [] wirePred [⟨τ, x⟩] shrPool mutNestedTicket := by
+  subst hd1; subst hp0; subst hn0; subst hpo; subst hno
   simp only [OwnMainSlotTuple, List.take_succ_cons, List.take_zero, List.drop_succ_cons,
-    List.drop_zero, OwnMutBindSlotsExact, OwnProjAdtSlotsExact]
+    List.drop_zero, OwnMutBindSlotsExact, OwnProjAdtSlotsExact, OwnNestedMutSlotsExact]
   iintro H
   isplitl [H]
   · isplitl [H]; · iexact H
     itrivial
-  · isplitr <;> (try isplitr) <;> itrivial
+  · isplitr; · itrivial
+    isplitr; · itrivial
+    iapply (BigSepL.bigSepL_nil (PROP := IProp GF)).mpr; itrivial
 
 omit [LLBCBaseGS GF] in
 theorem mem_ptr_addr_ne_zero_of_val_valid_ref (env : GlobalEnv (BasicMem T))
@@ -420,45 +451,38 @@ theorem ownMutBindPlace_restore_typeVar {krate : Crate} {fd : FunDecl}
     {env : HiTypeEnv T GF Eff pc} {ctx : PolyTyCtx Eff krate fd}
     (bridge : HiCarrierBridge env ctx)
     (γt : LLBCThreadId) (b : MutPlaceBind T GF Eff pc) (vid : TypeVarId)
-    {H_T : HiTyRel T GF Eff pc} (hsized : H_T.semInterp.resolvedTy.pointee.layout.isSized = true)
+    {H_T : HiTyRel T GF Eff pc}
     (hres_T : env.resolve? (.typeVar vid) = some H_T)
-    (hb_H : b.H_in = H_T)
+    (hb_nb : b.innerTy.hasBorrows = false)
     (hb_er : b.innerTy.eraseSlotTy = (SymTy.typeVar vid).eraseSlotTy)
     (a_slot : ctx.carrier (.typeVar vid)) (a_hi : H_T.HiTy) (v_in : LLBCVal)
     (hal : b.place.aligned = true)
-    (hrel : bridge.rel (.typeVar vid) H_T hres_T a_slot a_hi) :
+    (hrel : bridge.rel (.typeVar vid) H_T hres_T a_slot a_hi)
+    (shrPool : RegionVar → List (ShrPlaceBind T GF Eff pc) := fun _ => [])
+    (mutNestedTicket : RegionVar → LLBC.Loan → Nat → MrPlace → IProp GF := fun _ _ _ _ => iprop(emp))
+    (opaqueSpec : OpaqueBorrowAdtSpec T GF Eff pc := OpaqueBorrowAdtSpec.empty) :
     (b.loan ↦addr b.place) ∗ H_T.ownHiPlace γt b.place a_hi v_in ∗
-      live_place_inbounds T b.place (sliceElemSz H_T hsized) ⊢@{IProp GF}
-      OwnMutBindPlace env ctx bridge γt b (.typeVar vid) a_slot := by
-  rcases b with ⟨b_inner, b_H, b_pl, b_ln⟩
-  dsimp only at hb_H hb_er hal ⊢
-  subst b_H
-  iintro ⟨Haddr, Hown, #Hinb⟩
-  unfold OwnMutBindPlace
-  dsimp only
+      PlaceInboundsFor H_T b.place ⊢@{IProp GF}
+      OwnMutBindPlace env ctx bridge γt b (.typeVar vid) a_slot shrPool mutNestedTicket opaqueSpec := by
+  rcases b with ⟨b_inner, b_H, b_pl, b_ln, b_ty⟩
+  dsimp only at hb_nb hb_er hal ⊢
+  have hb_eq : b_inner = .typeVar vid :=
+    symTy_eq_typeVar_of_eraseSlotTy_eq_hasBorrows_false hb_nb
+      (by simpa [SymTy.eraseSlotTy] using hb_er)
+  subst hb_eq
+  unfold OwnMutBindPlace; dsimp only
   split
-  · icases H_T.hi_load_val_hiPlace γt b_pl a_hi v_in hsized $$ Hown with ⟨%mv_in, Hpts, _, _⟩
-    iexists mv_in, H_T.semInterp.resolvedTy.ty
-    isplitr; · ipureintro; exact hal
-    isplitl [Haddr]; · iexact Haddr
-    isplitl [Hpts]; · iexact Hpts
-    rw [placeInboundsFor_sized_eq hsized]
-    iexact Hinb
   · rename_i H_b hres_b
-    have hb_eq : b_inner = .typeVar vid :=
-      symTy_eq_typeVar_of_eraseSlotTy_eq_resolve_some (by simpa [SymTy.eraseSlotTy] using hb_er) hres_b
-    subst hb_eq
-    have hH_eq : H_b = H_T := by rw [hres_T] at hres_b; cases hres_b; rfl
-    subst hH_eq
-    have he : (SymTy.typeVar vid).eraseSlotTy = (SymTy.typeVar vid).eraseSlotTy := rfl
-    rw [dite_eq_left he]
+    rw [hres_T] at hres_b; cases hres_b
+    rw [dite_eq_left rfl]
+    iintro ⟨Haddr, Hown, #Hinb⟩
     iexists v_in, a_hi
     isplitr
     · ipureintro; exact ⟨hal, by simpa using hrel⟩
     · isplitl [Haddr]; · iexact Haddr
       isplitl [Hown]; · iexact Hown
-      rw [placeInboundsFor_sized_eq hsized]
       iexact Hinb
+  · rename_i hnone; rw [hres_T] at hnone; cases hnone
 
 theorem mem_unpackRightProd_singleton {krate : Crate} {fd : FunDecl}
     (ctx : PolyTyCtx Eff krate fd) {τ₀ : SymTy} {xs : List SymTy} (h_in : xs = [τ₀])
@@ -472,6 +496,34 @@ theorem mem_unpackRightProd_pair {krate : Crate} {fd : FunDecl}
     let p : ctx.carrier τ₀ × ctx.carrier τ₁ := cast (by rw [h_in]; rfl) a
     unpackRightProd ctx xs a = [⟨τ₀, p.1⟩, ⟨τ₁, p.2⟩] := by
   subst h_in; rfl
+
+theorem mem_popCallValListBindsVal_singleton_eq {krate : Crate} {fd : FunDecl}
+    (ctx : PolyTyCtx Eff krate fd) (opaqueSpec : OpaqueBorrowAdtSpec T GF Eff pc)
+    (γt : LLBCThreadId) {τ₀ : SymTy} {xs : List SymTy} (h_in : xs = [τ₀])
+    (a : rightProdType (xs.map ctx.carrier)) (cur₀ : CallBindCursor T GF Eff pc) :
+    popCallValListBindsVal ctx opaqueSpec γt false xs (unpackRightProd ctx xs a) cur₀ =
+      popCallValBindsVal ctx opaqueSpec γt false τ₀ (cast (by rw [h_in]; rfl) a) cur₀ := by
+  rw [mem_unpackRightProd_singleton ctx h_in a]
+  subst h_in
+  simp only [popCallValListBindsVal_cons, popCallValListBindsVal_nil]
+  cases popCallValBindsVal ctx opaqueSpec γt false τ₀ (cast (by rfl) a) cur₀; simp
+
+theorem mem_popCallValListBindsVal_pair_eq {krate : Crate} {fd : FunDecl}
+    (ctx : PolyTyCtx Eff krate fd) (opaqueSpec : OpaqueBorrowAdtSpec T GF Eff pc)
+    (γt : LLBCThreadId) {τ₀ τ₁ : SymTy} {xs : List SymTy} (h_in : xs = [τ₀, τ₁])
+    (a : rightProdType (xs.map ctx.carrier)) (cur₀ : CallBindCursor T GF Eff pc) :
+    popCallValListBindsVal ctx opaqueSpec γt false xs (unpackRightProd ctx xs a) cur₀ =
+      (let p : ctx.carrier τ₀ × ctx.carrier τ₁ := cast (by rw [h_in]; rfl) a
+       let (ok₁, cur₁) := popCallValBindsVal ctx opaqueSpec γt false τ₀ p.1 cur₀
+       let (ok₂, cur₂) := popCallValBindsVal ctx opaqueSpec γt false τ₁ p.2 cur₁
+       (ok₁ && ok₂, cur₂)) := by
+  rw [mem_unpackRightProd_pair ctx h_in a]
+  subst h_in
+  simp only [popCallValListBindsVal_cons, popCallValListBindsVal_nil]
+  cases popCallValBindsVal ctx opaqueSpec γt false τ₀ (cast (by rfl) a : ctx.carrier τ₀ × ctx.carrier τ₁).1 cur₀ with
+  | mk ok₁ cur₁ =>
+    cases popCallValBindsVal ctx opaqueSpec γt false τ₁ (cast (by rfl) a : ctx.carrier τ₀ × ctx.carrier τ₁).2 cur₁ with
+    | mk ok₂ cur₂ => simp
 
 theorem mem_popCallValListBinds_singleton_eq {τ₀ : SymTy} {xs : List SymTy} (h_in : xs = [τ₀])
     (cur₀ : CallBindCursor T GF Eff pc) :
@@ -558,6 +610,7 @@ theorem mem_ownCallValCore_ref_mut_borrowFree {krate : Crate} {fd : FunDecl}
               ty_mr = .Ptr (.Ref .Mutable H_in.semInterp.resolvedTy.pointee) ∧
               b.place.aligned = true ∧
               b.innerTy.eraseSlotTy = inner.eraseSlotTy ∧
+              b.innerTy.hasBorrows = false ∧
               b.H_in = H_in ∧
               bridge.rel inner H_in hres (cast (ctx.carrier_ref ρ inner .Mut) a_l1) a_hi⌝ ∗
             (b.loan ↦addr b.place) ∗
@@ -584,6 +637,7 @@ theorem mem_ownCallValCore_ref_mut_elim {krate : Crate} {fd : FunDecl}
           ty_mr = .Ptr (.Ref .Mutable H_in.semInterp.resolvedTy.pointee) ∧
           b.place.aligned = true ∧
           b.innerTy.eraseSlotTy = inner.eraseSlotTy ∧
+          b.innerTy.hasBorrows = false ∧
           b.H_in = H_in ∧
           bridge.rel inner H_in hres (cast (ctx.carrier_ref ρ inner .Mut) a_l1) a_hi⌝ ∗
         (b.loan ↦addr b.place) ∗
@@ -628,15 +682,17 @@ theorem mem_ownCallArgs_1 {krate : Crate} {fd : FunDecl}
     OwnCallArgs env ctx bridge opaqueSpec binds γt args ⊢@{IProp GF}
       ∃ (mv0 : MrValue) (ty0 : _root_.MiniRust.Ty),
         ⌜args = [(mv0, ty0)]⌝ ∗
-        (let (ok, cur_rem) := popCallValBinds false τ₀ binds.toCursor
-         iprop(⌜ok = true ∧ ∀ ρ, cur_rem.mutBinds ρ = [] ∧ cur_rem.nestedMutBinds ρ = [] ∧ cur_rem.shrBinds ρ = []⌝ ∗
-           ownCallValCore env ctx bridge opaqueSpec γt 32 false false τ₀
-             (cast (by rw [h_in]; rfl) binds.a_args) mv0 ty0 binds.toCursor)) := by
+        (let a₀ : ctx.carrier τ₀ := cast (by rw [h_in]; rfl) binds.a_args
+         let (ok, cur_rem) := popCallValBindsVal ctx opaqueSpec γt false τ₀ a₀ binds.toCursor
+         iprop(⌜ok = true ∧ ∀ ρ, cur_rem.mutBinds ρ = [] ∧ cur_rem.nestedMutBinds ρ = [] ∧
+             cur_rem.shrBinds ρ = [] ∧ cur_rem.compoundShrBinds ρ = [] ∧
+             cur_rem.projMutBinds ρ = [] ∧ cur_rem.nestedProjMutBinds ρ = []⌝ ∗
+           ownCallValCore env ctx bridge opaqueSpec γt 32 false false τ₀ a₀ mv0 ty0 binds.toCursor)) := by
   unfold OwnCallArgs; dsimp only
-  rw [mem_unpackRightProd_singleton ctx h_in binds.a_args,
-      mem_popCallValListBinds_singleton_eq h_in binds.toCursor,
+  rw [mem_popCallValListBindsVal_singleton_eq ctx opaqueSpec γt h_in binds.a_args binds.toCursor,
+      mem_unpackRightProd_singleton ctx h_in binds.a_args,
       mem_ownCallValListCore_singleton_eq env ctx bridge opaqueSpec γt τ₀ h_in]
-  cases popCallValBinds false τ₀ binds.toCursor with
+  cases popCallValBindsVal ctx opaqueSpec γt false τ₀ (cast (by rw [h_in]; rfl) binds.a_args) binds.toCursor with
   | mk ok cur_rem =>
     dsimp only; iintro ⟨%hrem, Hcore⟩
     cases args with
@@ -645,9 +701,9 @@ theorem mem_ownCallArgs_1 {krate : Crate} {fd : FunDecl}
       cases rest with
       | cons _ _ =>
         rcases p0 with ⟨mv, ty_mr⟩; irevert Hcore
-        rw [ownCallValListCore.eq_def]; dsimp only; rw [ownCallValListCore.eq_def]; dsimp only
+        rw [ownCallValListCore.eq_def]; dsimp only
         split
-        · iintro ⟨_, %hf⟩; exact False.elim hf
+        · rw [ownCallValListCore.eq_def]; dsimp only; iintro ⟨_, %hf⟩; exact False.elim hf
         · iintro %hf; exact False.elim hf
       | nil =>
         rcases p0 with ⟨mv, ty_mr⟩; irevert Hcore
@@ -669,26 +725,33 @@ theorem mem_ownCallArgs_2 {krate : Crate} {fd : FunDecl}
     OwnCallArgs env ctx bridge opaqueSpec binds γt args ⊢@{IProp GF}
       ∃ (mv0 : MrValue) (ty0 : _root_.MiniRust.Ty) (mv1 : MrValue) (ty1 : _root_.MiniRust.Ty),
         ⌜args = [(mv0, ty0), (mv1, ty1)]⌝ ∗
-        ⌜(popCallValBinds false τ₀ binds.toCursor).1 = true ∧
-          (popCallValBinds false τ₁ (popCallValBinds false τ₀ binds.toCursor).2).1 = true ∧
-          ∀ ρ, (popCallValBinds false τ₁ (popCallValBinds false τ₀ binds.toCursor).2).2.mutBinds ρ = [] ∧
-            (popCallValBinds false τ₁ (popCallValBinds false τ₀ binds.toCursor).2).2.nestedMutBinds ρ = [] ∧
-            (popCallValBinds false τ₁ (popCallValBinds false τ₀ binds.toCursor).2).2.shrBinds ρ = []⌝ ∗
-        ownCallValCore env ctx bridge opaqueSpec γt 32 false false τ₀
-          (cast (by rw [h_in]; rfl) binds.a_args : ctx.carrier τ₀ × ctx.carrier τ₁).1 mv0 ty0 binds.toCursor ∗
-        ownCallValCore env ctx bridge opaqueSpec γt 32 false false τ₁
-          (cast (by rw [h_in]; rfl) binds.a_args : ctx.carrier τ₀ × ctx.carrier τ₁).2 mv1 ty1
-          (popCallValBinds false τ₀ binds.toCursor).2 := by
+        (let a_p : ctx.carrier τ₀ × ctx.carrier τ₁ := cast (by rw [h_in]; rfl) binds.a_args
+         let (ok₁, cur₁) := popCallValBindsVal ctx opaqueSpec γt false τ₀ a_p.1 binds.toCursor
+         let (ok₂, cur₂) := popCallValBindsVal ctx opaqueSpec γt false τ₁ a_p.2 cur₁
+         iprop(⌜ok₁ = true ∧ ok₂ = true ∧ ∀ ρ, cur₂.mutBinds ρ = [] ∧ cur₂.nestedMutBinds ρ = [] ∧
+             cur₂.shrBinds ρ = [] ∧ cur₂.compoundShrBinds ρ = [] ∧
+             cur₂.projMutBinds ρ = [] ∧ cur₂.nestedProjMutBinds ρ = []⌝ ∗
+           ownCallValCore env ctx bridge opaqueSpec γt 32 false false τ₀ a_p.1 mv0 ty0 binds.toCursor ∗
+           ownCallValCore env ctx bridge opaqueSpec γt 32 false false τ₁ a_p.2 mv1 ty1 cur₁)) := by
   unfold OwnCallArgs; dsimp only
-  rw [mem_unpackRightProd_pair ctx h_in binds.a_args,
-      mem_popCallValListBinds_pair_eq h_in binds.toCursor,
-      mem_ownCallValListCore_pair_eq env ctx bridge opaqueSpec γt τ₀ τ₁ h_in]
-  cases h1 : popCallValBinds false τ₀ binds.toCursor with
+  have hunp := mem_unpackRightProd_pair ctx h_in binds.a_args
+  have hpop := mem_popCallValListBindsVal_pair_eq ctx opaqueSpec γt h_in binds.a_args binds.toCursor
+  have hlist := mem_ownCallValListCore_pair_eq env ctx bridge opaqueSpec γt τ₀ τ₁ h_in
+    (cast (by rw [h_in]; rfl : rightProdType (info.sig.inputs.map ctx.carrier) = (ctx.carrier τ₀ × ctx.carrier τ₁)) binds.a_args).1
+    (cast (by rw [h_in]; rfl : rightProdType (info.sig.inputs.map ctx.carrier) = (ctx.carrier τ₀ × ctx.carrier τ₁)) binds.a_args).2
+    args binds.toCursor
+  rw [hpop, hunp, hlist]
+  dsimp only
+  cases h1 : popCallValBindsVal ctx opaqueSpec γt false τ₀
+      (cast (by rw [h_in]; rfl : rightProdType (info.sig.inputs.map ctx.carrier) = (ctx.carrier τ₀ × ctx.carrier τ₁)) binds.a_args).1
+      binds.toCursor with
   | mk ok1 cur1 =>
-    dsimp only
-    cases h2 : popCallValBinds false τ₁ cur1 with
+    cases h2 : popCallValBindsVal ctx opaqueSpec γt false τ₁
+        (cast (by rw [h_in]; rfl : rightProdType (info.sig.inputs.map ctx.carrier) = (ctx.carrier τ₀ × ctx.carrier τ₁)) binds.a_args).2
+        cur1 with
     | mk ok2 cur_rem =>
-      dsimp only; iintro ⟨%hrem, Hcore⟩
+      dsimp only; iintro ⟨%⟨hband, hrem⟩, Hcore⟩
+      have hand := Bool.and_eq_true_iff.mp hband
       cases args with
       | nil => irevert Hcore; rw [ownCallValListCore.eq_def]; dsimp only; iintro %hf; exact False.elim hf
       | cons p0 rest0 =>
@@ -704,10 +767,10 @@ theorem mem_ownCallArgs_2 {krate : Crate} {fd : FunDecl}
             rcases p0 with ⟨mv0, ty0⟩; rcases p1 with ⟨mv1, ty1⟩; irevert Hcore
             rw [ownCallValListCore.eq_def]; dsimp only
             split
-            · simp only [Bool.false_eq_true, ↓reduceIte, h1]
+            · simp only [Bool.false_eq_true, ↓reduceIte, cast_eq, h1]
               iintro ⟨_, Hrest⟩; irevert Hrest; rw [ownCallValListCore.eq_def]; dsimp only
               split
-              · simp only [Bool.false_eq_true, ↓reduceIte, h2]
+              · simp only [Bool.false_eq_true, ↓reduceIte, cast_eq, h2]
                 iintro ⟨_, Hrest2⟩; irevert Hrest2; rw [ownCallValListCore.eq_def]; dsimp only; iintro %hf; exact False.elim hf
               · iintro %hf; exact False.elim hf
             · iintro %hf; exact False.elim hf
@@ -723,11 +786,8 @@ theorem mem_ownCallArgs_2 {krate : Crate} {fd : FunDecl}
                 iintro ⟨H0, H1, _⟩
                 iexists mv0, ty0, mv1, ty1
                 isplitr; · ipureintro; rfl
-                isplitr
-                · ipureintro
-                  have hand := (Bool.and_eq_true ok1 ok2).mp hrem.1
-                  exact ⟨hand.1, hand.2, hrem.2⟩
-                · iframe H0 H1
+                isplitr; · ipureintro; exact ⟨hand.1, hand.2, hrem⟩
+                iframe H0 H1
               · iintro ⟨_, %hf⟩; exact False.elim hf
             · iintro %hf; exact False.elim hf
 
@@ -738,12 +798,20 @@ theorem mem_ownCallRet_borrowFree {krate : Crate} {fd : FunDecl}
     (γt : LLBCThreadId) (a_ret : ctx.carrier info.sig.output) (rv : MrValue)
     (τ_out : SymTy) (h_out : info.sig.output = τ_out) (hnb : τ_out.hasBorrows = false)
     {H : HiTyRel T GF Eff pc} (hres : env.resolve? τ_out = some H)
-    (hrem : ∀ ρ, retCur.mutBinds ρ = [] ∧ retCur.nestedMutBinds ρ = [] ∧ retCur.shrBinds ρ = [])
+    (hrem : ∀ ρ, retCur.mutBinds ρ = [] ∧ retCur.nestedMutBinds ρ = [] ∧
+      retCur.shrBinds ρ = [] ∧ retCur.compoundShrBinds ρ = [] ∧
+      retCur.projMutBinds ρ = [] ∧ retCur.nestedProjMutBinds ρ = [])
     (a_hi : H.HiTy) (hrel : bridge.rel τ_out H hres (cast (by rw [h_out]) a_ret) a_hi) :
     H.hiOwnVal γt a_hi rv ⊢@{IProp GF} OwnCallRet env ctx bridge opaqueSpec retCur γt a_ret rv := by
   unfold OwnCallRet
-  have hpop : popCallValBinds false info.sig.output retCur = (true, retCur) := by
-    rw [h_out, popCallValBinds.eq_def]; simp [hnb]
+  have hpop_eq :
+      ∀ (τ₁ τ₂ : SymTy) (hτ : τ₁ = τ₂) (a₁ : ctx.carrier τ₁) (a₂ : ctx.carrier τ₂), HEq a₁ a₂ →
+        popCallValBindsVal ctx opaqueSpec γt false τ₁ a₁ retCur =
+          popCallValBindsVal ctx opaqueSpec γt false τ₂ a₂ retCur := by
+    intro τ₁ τ₂ hτ a₁ a₂ he; subst hτ; cases he; rfl
+  have hpop : popCallValBindsVal ctx opaqueSpec γt false info.sig.output a_ret retCur = (true, retCur) := by
+    rw [hpop_eq _ _ h_out a_ret (cast (by rw [h_out]) a_ret) (cast_heq _ _).symm,
+        popCallValBindsVal_borrowFree ctx opaqueSpec γt false τ_out _ retCur hnb]
   rw [hpop]
   iintro Hval
   iexists H.semInterp.resolvedTy.ty
@@ -961,10 +1029,13 @@ theorem memReplace_aeneasPolyFnSpec_of_core
     | some b =>
       icases (mem_ownCallValCore_ref_mut_elim hvalid.env hvalid.ctx hvalid.bridge opaqueSpec
           γt (.free 0) (.typeVar 0) _ mv0 ty0 binds.toCursor cur1 b hne0 hb_tv hpop hres_T) $$ Hhd with
-        ⟨%v_dest, %a_dest, %⟨hmv0, hty0, hal_b, her_b, hH_b, hrel_dest⟩, #Haddr_b, Hown_b, #Hinb_b⟩
+        ⟨%v_dest, %a_dest, %⟨hmv0, hty0, hal_b, her_b, hb_nb, _hH_b, hrel_dest⟩, #Haddr_b, Hown_b, #Hinb_b⟩
       subst hmv0; subst hty0
-      have hpop1 : (popCallValBinds false (.ref (.free 0) (.typeVar 0) .Mut) binds.toCursor).2 = cur1 := by
-        rw [mem_popCallValBinds_ref_mut_borrowFree _ hne0 hb_tv, hpop]
+      have hpop1 : (popCallValBindsVal hvalid.ctx opaqueSpec γt false (.ref (.free 0) (.typeVar 0) .Mut)
+          (cast (by rw [hsig_in]; rfl : rightProdType (info.sig.inputs.map hvalid.ctx.carrier) =
+            (hvalid.ctx.carrier (.ref (.free 0) (.typeVar 0) .Mut) × hvalid.ctx.carrier (.typeVar 0))) binds.a_args).1
+          binds.toCursor).2 = cur1 := by
+        rw [popCallValBindsVal_ref_mut_borrowFree _ _ _ _ _ _ _ _ hne0 hb_tv, hpop]
       irevert Htl
       rw [hpop1]
       rw [mem_ownCallValCore_borrowFree hvalid.env hvalid.ctx hvalid.bridge opaqueSpec γt false false (.typeVar 0) _ mv1 ty1 cur1 hb_tv]
@@ -972,12 +1043,13 @@ theorem memReplace_aeneasPolyFnSpec_of_core
       icases (mem_ownBorrowFreeArg_elim hvalid.env hvalid.ctx hvalid.bridge γt (.typeVar 0) _ mv1 ty1 hres_T) $$ Htl with
         ⟨%a_src, %⟨hty1, hrel_src⟩, Hval_src⟩
       subst hty1
-      have hrem' : ∀ r, cur1.mutBinds r = [] ∧ cur1.nestedMutBinds r = [] ∧ cur1.shrBinds r = [] := by
-        rw [mem_popCallValBinds_ref_mut_borrowFree _ hne0 hb_tv, hpop] at hrem_ok
-        have h2 := hrem_ok.2
-        rw [show popCallValBinds false (.typeVar 0) cur1 = (true, cur1) from by
-          rw [popCallValBinds.eq_def]; simp [hb_tv]] at h2
-        exact h2.2
+      have hrem' : ∀ r, cur1.mutBinds r = [] ∧ cur1.nestedMutBinds r = [] ∧
+          cur1.shrBinds r = [] ∧ cur1.compoundShrBinds r = [] ∧
+          cur1.projMutBinds r = [] ∧ cur1.nestedProjMutBinds r = [] := by
+        have h2 := hrem_ok.2.2
+        rw [hpop1, popCallValBindsVal_borrowFree _ _ _ _ _ _ _ hb_tv] at h2
+        exact h2
+      have hf1 := popCallMutBind_false_fields hpop
       have hmut_eq : binds.mutBinds (.free 0) = [b] := by
         unfold popCallMutBind AeneasCallBinds.toCursor at hpop; dsimp only at hpop
         cases hlist : binds.mutBinds (.free 0) with
@@ -988,15 +1060,11 @@ theorem memReplace_aeneasPolyFnSpec_of_core
           have htl_nil : tl = [] := by
             have h0 := (hrem' (.free 0)).1; rw [← hcur1] at h0; exact h0
           subst hb'; subst htl_nil; rfl
-      have hnest_eq : binds.nestedMutBinds (.free 0) = [] := by
-        have h0 := (hrem' (.free 0)).2.1
-        rw [popCallMutBind_false_nested hpop] at h0; exact h0
-      have hshr_eq : binds.shrBinds (.free 0) = [] := by
-        have h0 := (hrem' (.free 0)).2.2
-        have hcur_eq : cur1.shrBinds (.free 0) = binds.shrBinds (.free 0) := by
-          unfold popCallMutBind AeneasCallBinds.toCursor at hpop; dsimp only at hpop
-          cases hlist : binds.mutBinds (.free 0) <;> rw [hlist] at hpop <;> cases hpop; rfl
-        rw [← hcur_eq]; exact h0
+      have hnest_eq : binds.nestedMutBinds (.free 0) = [] := (congrFun hf1.1 (.free 0)).symm.trans (hrem' (.free 0)).2.1
+      have hshr_eq : binds.shrBinds (.free 0) = [] := (congrFun hf1.2.1 (.free 0)).symm.trans (hrem' (.free 0)).2.2.1
+      have hcomp_eq : binds.compoundShrBinds (.free 0) = [] := (congrFun hf1.2.2.1 (.free 0)).symm.trans (hrem' (.free 0)).2.2.2.1
+      have hproj_eq : binds.projMutBinds (.free 0) = [] := (congrFun hf1.2.2.2.1 (.free 0)).symm.trans (hrem' (.free 0)).2.2.2.2.1
+      have hnest_proj_eq : binds.nestedProjMutBinds (.free 0) = [] := (congrFun hf1.2.2.2.2 (.free 0)).symm.trans (hrem' (.free 0)).2.2.2.2.2
       have hlen_ap := hp.2.2.2.2.2.2.2.2.2.1
       obtain ⟨sz_el, al_el, hlay_el, hpt_lay, _⟩ := hiTyRel_sized_layout H_T hsized
       have hmk_el : H_T.semInterp.resolvedTy.pointee.layout.metaKind = .None := by rw [hpt_lay]; rfl
@@ -1007,7 +1075,7 @@ theorem memReplace_aeneasPolyFnSpec_of_core
       icases (extract_ptr_meta_nz_of_frame_args2_fst .Mutable H_T.semInterp.resolvedTy.pointee hmk_el
           callee_fr a0 a1 p0 p1 b.place (mv1, H_T.semInterp.resolvedTy.ty)) $$ Hargs with
         ⟨%⟨hmeta_b, hnz_b⟩, Hargs⟩
-      irevert Hinb_b; rw [placeInboundsFor_sized_eq hsized]; iintro #Hinb_b
+      icases (placeInboundsFor_sized_live hsized b.place) $$ Hinb_b with #Hinb_b_live
       let a_in_pair : hvalid.ctx.carrier (.typeVar 0) × hvalid.ctx.carrier (.typeVar 0) :=
         cast (by rw [hsig_in]; simp [rightProdType, PolyTyCtx.carrier_ref]) binds.a_args
       let bk_raw : BackClosureTuple Eff krate fd hvalid.ctx.tyCarriers hvalid.ctx.constVals hvalid.ctx.dicts info hvalid.ctx.adtMap :=
@@ -1088,7 +1156,7 @@ theorem memReplace_aeneasPolyFnSpec_of_core
       · isplitr [Hpool]
         · unfold memReplaceLFnSpec
           isplitr; · ipureintro; exact ⟨rfl, hmeta_b, hal_b⟩
-          iframe Hpool_u Hown_b Hinb_b Hval_src Hwp
+          iframe Hpool_u Hown_b Hinb_b_live Hval_src Hwp
         · iexact Hpool
       · iintro %rv %cth %hjmp ⟨Hpost, Hpool'⟩ Hpts
         iunfold memReplaceLFnSpec at Hpost
@@ -1098,7 +1166,7 @@ theorem memReplace_aeneasPolyFnSpec_of_core
         · isplitr [Hpool']
           · iunfold aeneasPolyFnSpec
             iunfold aeneasSigFnSpec
-            iexists res_val, {}, {}
+            iexists res_val, {}, ({} : DagWirePreds T GF Eff pc hvalid.ctx)
             isplitl [Hψ]; · iexact Hψ
             isplitl [Hpool_u']; · iexact Hpool_u'
             rw [show res_val = cast (by simp [hmut_true])
@@ -1106,7 +1174,7 @@ theorem memReplace_aeneasPolyFnSpec_of_core
               ownCallRetAndBacks_true _ _ _ _ _ _ _ _ _ _ hmut_true]
             isplitl [Hval_ret]
             · iapply (mem_ownCallRet_borrowFree hvalid.env hvalid.ctx hvalid.bridge opaqueSpec _ γt _ rv
-                (.typeVar 0) hsig_out hb_tv hres_T (fun _ => ⟨rfl, rfl, rfl⟩) a_dest ?_)
+                (.typeVar 0) hsig_out hb_tv hres_T (fun _ => ⟨rfl, rfl, rfl, rfl, rfl, rfl⟩) a_dest ?_)
               · have hc := mem_cast_prod_compat
                   (B := hvalid.ctx.carrier (.ref (.free 0) (.typeVar 0) .Mut))
                   (C := hvalid.ctx.carrier (.typeVar 0))
@@ -1124,10 +1192,9 @@ theorem memReplace_aeneasPolyFnSpec_of_core
               iexact Hval_ret
             isplitl [Hown_new]
             · unfold BackTupleSpec
-              rw [backTupleSpecAux_single _ _ _ _ _ _ _ _ _ _ hdag_eq hno_ni]
+              rw [backTupleSpecAux_single _ _ _ _ _ _ _ _ _ _ _ hdag_eq hno_ni]
               unfold MainBackClosureSpec
-              iintro %a_in %Ψ_back Hpool_b _ Hk_back
-              irevert Hk_back; rw [hmut_eq, hnest_eq]; iintro Hk_back
+              iintro %_TermPost' %a_in %Ψ_back Hpool_b _ Hwp_back
               have hmi : mainInSlotTysAt info (.free 0) = [] := by
                 rw [hinfo_eq, show info.sig = memReplaceSig from hsig]; exact memReplace_mainInSlotTys
               have hmo : mainOutSlotTysAt info (.free 0) = [.typeVar 0] := by
@@ -1158,33 +1225,50 @@ theorem memReplace_aeneasPolyFnSpec_of_core
               have hcl_eq' := hcl_eq.trans (congrArg Pure.pure
                 (by dsimp only [a_out]; rw [cast_cast] :
                   cast _ (cast (mem_carrier_typeVar hvalid.ctx hnt) a_in_pair.2) = a_out))
-              dsimp only [bk_raw] at hcl_eq' ⊢
-              rw [hcl_eq', wpWith_pure]
-              imodintro
-              iapply Hk_back $$ Hpool_b
-              rw [mem_unpackRightProd_singleton_cast hvalid.ctx hmo a_in_pair.2]
-              have hd1 : (info.sig.inputs.flatMap (SymTy.directMutSlotTysAt (.free 0))).length = 1 := by
-                rw [hsig_in]; simp [SymTy.directMutSlotTysAt.eq_def]
-              have hp0 : (info.sig.inputs.flatMap (SymTy.projMutSlotTysAt (.free 0))).length = 0 := by
-                rw [hsig_in]; rw [List.flatMap_cons, List.flatMap_cons, List.flatMap_nil]
-                rw [SymTy.projMutSlotTysAt.eq_def, SymTy.projMutSlotTysAt.eq_def]; simp
-              have hn0 : (if info.sig.nestedInnerRegions.contains (.free 0) then
-                  info.sig.inputs.flatMap (SymTy.nestedMutInnerSlotsAt (.free 0)) else []).length = 0 := by
-                rw [hno_ni]; rfl
-              iapply (ownMainSlotTuple_direct_singleton_mpr hvalid.env hvalid.ctx hvalid.bridge γt _ _ _ hd1 hp0 hn0)
-              iapply (ownMutBindPlace_restore_typeVar hvalid.bridge γt b 0 hsized hres_T hH_b her_b
-                a_in_pair.2 a_src v_new hal_b (by
-                  have hc := mem_cast_prod_compat
-                    (B := hvalid.ctx.carrier (.ref (.free 0) (.typeVar 0) .Mut))
-                    (C := hvalid.ctx.carrier (.typeVar 0))
-                    (D := hvalid.ctx.carrier (.typeVar 0))
-                    (E := hvalid.ctx.carrier (.typeVar 0))
-                    (by rw [hsig_in]; rfl)
-                    (by rw [hsig_in]; simp [rightProdType, PolyTyCtx.carrier_ref])
-                    (hvalid.ctx.carrier_ref (.free 0) (.typeVar 0) .Mut) rfl binds.a_args
-                  dsimp only [a_in_pair]; rw [← hc.2, cast_eq]; exact hrel_src))
-              iframe Haddr_b Hown_new Hinb_b
-            · unfold ShrReturnWands
+              irevert Hwp_back; dsimp only [bk_raw] at hcl_eq' ⊢
+              rw [hcl_eq', wpWith_pure]; iintro Hwp_back
+              imod Hwp_back with Hψ_back; imodintro
+              iexists a_out
+              isplitl [Hpool_b]; · iexact Hpool_b
+              isplitr [Hψ_back]
+              · rw [hmut_eq, hproj_eq, hnest_eq, hnest_proj_eq,
+                    mem_unpackRightProd_singleton_cast hvalid.ctx hmo a_in_pair.2]
+                have hd1 : (info.sig.inputs.flatMap (SymTy.directMutSlotTysAt (.free 0))).length = 1 := by
+                  rw [hsig_in]; simp [SymTy.directMutSlotTysAt.eq_def]
+                have hp0 : (info.sig.inputs.flatMap (SymTy.projMutSlotTysAt (.free 0))).length = 0 := by
+                  rw [hsig_in]; rw [List.flatMap_cons, List.flatMap_cons, List.flatMap_nil]
+                  rw [SymTy.projMutSlotTysAt.eq_def, SymTy.projMutSlotTysAt.eq_def]; simp
+                have hn0 : (if info.sig.nestedInnerRegions.contains (.free 0) then
+                    info.sig.inputs.flatMap (SymTy.nestedMutInnerSlotsAt (.free 0)) else []).length = 0 := by
+                  rw [hno_ni]; rfl
+                have hno_orig : (if info.sig.nestedInnerRegions.contains (.free 0) then
+                    info.sig.inputs.flatMap (SymTy.nestedMutOrigInnerTysAt (.free 0)) else []) = [] := by
+                  rw [hno_ni]; rfl
+                iapply (ownMainSlotTuple_direct_singleton_mpr hvalid.env hvalid.ctx hvalid.bridge opaqueSpec
+                  γt (.free 0) _ _ _ _ _ hd1 hp0 hn0 (mem_projMutOrigAdtTysAt_flatMap_nil hp0) hno_orig
+                  b (.typeVar 0) a_in_pair.2
+                  (({} : DagWirePreds T GF Eff pc hvalid.ctx).mainOutWire (.free 0))
+                  (fun r => binds.shrBinds r ++ ({} : CallBindCursor T GF Eff pc).shrBinds r)
+                  ({} : DagWirePreds T GF Eff pc hvalid.ctx).nestedInTicket)
+                iapply (ownMutBindPlace_restore_typeVar hvalid.bridge γt b 0 hres_T hb_nb her_b
+                  a_in_pair.2 a_src v_new hal_b (by
+                    have hc := mem_cast_prod_compat
+                      (B := hvalid.ctx.carrier (.ref (.free 0) (.typeVar 0) .Mut))
+                      (C := hvalid.ctx.carrier (.typeVar 0))
+                      (D := hvalid.ctx.carrier (.typeVar 0))
+                      (E := hvalid.ctx.carrier (.typeVar 0))
+                      (by rw [hsig_in]; rfl)
+                      (by rw [hsig_in]; simp [rightProdType, PolyTyCtx.carrier_ref])
+                      (hvalid.ctx.carrier_ref (.free 0) (.typeVar 0) .Mut) rfl binds.a_args
+                    dsimp only [a_in_pair]; rw [← hc.2, cast_eq]; exact hrel_src)
+                  (fun r => binds.shrBinds r ++ ({} : CallBindCursor T GF Eff pc).shrBinds r)
+                  ({} : DagWirePreds T GF Eff pc hvalid.ctx).nestedInTicket opaqueSpec)
+                isplitr; · iexact Haddr_b
+                isplitl [Hown_new]; · iexact Hown_new
+                iexact Hinb_b
+              · iexact Hψ_back
+            · iapply (ShrReturnWands_of_noCompound binds {} γt (by
+                intro r hr; simp only [hact_eq, List.mem_singleton] at hr; subst hr; exact hcomp_eq))
               rw [hact_eq]
               iapply (BigSepL.bigSepL_singleton (PROP := IProp GF)).mpr
               iintro _
@@ -1225,7 +1309,10 @@ noncomputable def mkMemReplaceExternFunCharon
               (memReplaceLFnSpec MSpecs TermPost H_T hsized p_dest a_dest a_src v_dest mv_src Ψ))
     (hResolved :
       ∀ (hvalid : ValidHiInst T GF Eff pc krate fd adtMap aliasFuel l1Env)
-        (mfn : MiniRust.Function),
+        (_hadt : hvalid.ctx.adtMap = adtMap)
+        (fnName : FnName) (mfn : MiniRust.Function),
+        tbl.fnOfKey { funId := funId, env := hvalid.hκ.monoEnv } = some fnName →
+        pc.env.prog.functions.get fnName = some mfn →
         ∃ (H_T : HiTyRel T GF Eff pc) (_hsized : H_T.semInterp.resolvedTy.pointee.layout.isSized = true)
           (a0 a1 : LocalName),
           hvalid.env.resolve? (.typeVar 0) = some H_T ∧ mfn.args = [a0, a1]) :
@@ -1242,7 +1329,7 @@ noncomputable def mkMemReplaceExternFunCharon
   fModel    := memReplacePolyITreeModel info hinf hsig hinfo_eq hnt
   hSound    := by
     iintro ⟨#Hsglob, #Hspecs⟩ %hvalid %hadt %fnName %mfn %binds ⟨%hkey, %hfn⟩
-    obtain ⟨H_T, hsized, a0, a1, hres_T, hargs_fn⟩ := hResolved hvalid mfn
+    obtain ⟨H_T, hsized, a0, a1, hres_T, hargs_fn⟩ := hResolved hvalid hadt fnName mfn hkey hfn
     iapply (memReplace_aeneasPolyFnSpec_of_core MSpecs TermPost hvalid info hinf hsig hinfo_eq
       hnt hadt hres_T hsized binds mfn ⟨a0, a1, hargs_fn⟩ fnEnv.opaqueSpec)
     iapply hCore $$ [Hsglob Hspecs] %hvalid %fnName %mfn %H_T %hsized []
@@ -1314,7 +1401,7 @@ noncomputable def memTakePolyITreeModel
       (constVals : Fin fd.generics.numConsts → Int)
       (layouts : Fin fd.generics.numTypes → RustLayout)
       (_dicts : TraitDictTuple Eff krate fd tyCarriers constVals layouts),
-      tyCarriers ⟨0, hnt⟩) :
+      Option (tyCarriers ⟨0, hnt⟩)) :
     PolyFnITreeModel Eff krate fd adtMap aliasFuel :=
   fun tyCarriers constVals layouts dicts param =>
     let a_dest : tyCarriers ⟨0, hnt⟩ :=
@@ -1323,8 +1410,11 @@ noncomputable def memTakePolyITreeModel
           mem_evalHiCarrier_typeVar_adt _ _ _ _ hnt]) param
     let it : _root_.ITree.ITree (termE ⊕ₑ Eff)
         (tyCarriers ⟨0, hnt⟩ × (Unit → _root_.ITree.ITree (termE ⊕ₑ Eff) (tyCarriers ⟨0, hnt⟩))) :=
-      (mem_take_itree (dfltModel tyCarriers constVals layouts dicts) a_dest).bind fun (old, new) =>
-        pure (old, fun () => pure new)
+      match dfltModel tyCarriers constVals layouts dicts with
+      | some dflt =>
+        (mem_take_itree dflt a_dest).bind fun (old, new) =>
+          pure (old, fun () => pure new)
+      | none => _root_.Aeneas.ITree.ub "missing Default::default dict"
     cast (by
       simp only [ReturnAndBackTuple, hinf]
       rw [hinfo_eq, hsig]
@@ -1382,14 +1472,15 @@ theorem memTake_aeneasPolyFnSpec_of_core
       (constVals : Fin fd.generics.numConsts → Int)
       (layouts : Fin fd.generics.numTypes → RustLayout)
       (_dicts : TraitDictTuple Eff krate fd tyCarriers constVals layouts),
-      tyCarriers ⟨0, hnt⟩)
+      Option (tyCarriers ⟨0, hnt⟩))
     (hadt : hvalid.ctx.adtMap = adtMap)
     {H_T : HiTyRel T GF Eff pc} (hres_T : hvalid.env.resolve? (.typeVar 0) = some H_T)
     (hsized : H_T.semInterp.resolvedTy.pointee.layout.isSized = true)
+    (dflt_raw : hvalid.ctx.tyCarriers ⟨0, hnt⟩)
+    (hdflt : dfltModel hvalid.ctx.tyCarriers hvalid.ctx.constVals hvalid.ctx.layouts hvalid.ctx.dicts = some dflt_raw)
     (a_dflt : H_T.HiTy)
     (hrel_dflt : hvalid.bridge.rel (.typeVar 0) H_T hres_T
-      (cast (mem_carrier_typeVar hvalid.ctx hnt).symm
-        (dfltModel hvalid.ctx.tyCarriers hvalid.ctx.constVals hvalid.ctx.layouts hvalid.ctx.dicts)) a_dflt)
+      (cast (mem_carrier_typeVar hvalid.ctx hnt).symm dflt_raw) a_dflt)
     (binds : AeneasCallBinds T GF Eff pc hvalid.ctx info)
     (func : Function)
     (hargs_fn : ∃ a0, func.args = [a0])
@@ -1434,11 +1525,14 @@ theorem memTake_aeneasPolyFnSpec_of_core
     | some b =>
       icases (mem_ownCallValCore_ref_mut_elim hvalid.env hvalid.ctx hvalid.bridge opaqueSpec
           γt (.free 0) (.typeVar 0) _ mv0 ty0 binds.toCursor cur1 b hne0 hb_tv hpop hres_T) $$ Harg_hd with
-        ⟨%v_dest, %a_dest, %⟨hmv0, hty0, hal_b, her_b, hH_b, hrel_dest⟩, #Haddr_b, Hown_b, #Hinb_b⟩
+        ⟨%v_dest, %a_dest, %⟨hmv0, hty0, hal_b, her_b, hb_nb, _hH_b, hrel_dest⟩, #Haddr_b, Hown_b, #Hinb_b⟩
       subst hmv0; subst hty0
-      have hrem' : ∀ r, cur1.mutBinds r = [] ∧ cur1.nestedMutBinds r = [] ∧ cur1.shrBinds r = [] := by
-        rw [mem_popCallValBinds_ref_mut_borrowFree _ hne0 hb_tv, hpop] at hrem_ok
+      have hrem' : ∀ r, cur1.mutBinds r = [] ∧ cur1.nestedMutBinds r = [] ∧
+          cur1.shrBinds r = [] ∧ cur1.compoundShrBinds r = [] ∧
+          cur1.projMutBinds r = [] ∧ cur1.nestedProjMutBinds r = [] := by
+        rw [popCallValBindsVal_ref_mut_borrowFree _ _ _ _ _ _ _ _ hne0 hb_tv, hpop] at hrem_ok
         exact hrem_ok.2
+      have hf1 := popCallMutBind_false_fields hpop
       have hmut_eq : binds.mutBinds (.free 0) = [b] := by
         unfold popCallMutBind AeneasCallBinds.toCursor at hpop; dsimp only at hpop
         cases hlist : binds.mutBinds (.free 0) with
@@ -1449,15 +1543,11 @@ theorem memTake_aeneasPolyFnSpec_of_core
           have htl_nil : tl = [] := by
             have h0 := (hrem' (.free 0)).1; rw [← hcur1] at h0; exact h0
           subst hb'; subst htl_nil; rfl
-      have hnest_eq : binds.nestedMutBinds (.free 0) = [] := by
-        have h0 := (hrem' (.free 0)).2.1
-        rw [popCallMutBind_false_nested hpop] at h0; exact h0
-      have hshr_eq : binds.shrBinds (.free 0) = [] := by
-        have h0 := (hrem' (.free 0)).2.2
-        have hcur_eq : cur1.shrBinds (.free 0) = binds.shrBinds (.free 0) := by
-          unfold popCallMutBind AeneasCallBinds.toCursor at hpop; dsimp only at hpop
-          cases hlist : binds.mutBinds (.free 0) <;> rw [hlist] at hpop <;> cases hpop; rfl
-        rw [← hcur_eq]; exact h0
+      have hnest_eq : binds.nestedMutBinds (.free 0) = [] := (congrFun hf1.1 (.free 0)).symm.trans (hrem' (.free 0)).2.1
+      have hshr_eq : binds.shrBinds (.free 0) = [] := (congrFun hf1.2.1 (.free 0)).symm.trans (hrem' (.free 0)).2.2.1
+      have hcomp_eq : binds.compoundShrBinds (.free 0) = [] := (congrFun hf1.2.2.1 (.free 0)).symm.trans (hrem' (.free 0)).2.2.2.1
+      have hproj_eq : binds.projMutBinds (.free 0) = [] := (congrFun hf1.2.2.2.1 (.free 0)).symm.trans (hrem' (.free 0)).2.2.2.2.1
+      have hnest_proj_eq : binds.nestedProjMutBinds (.free 0) = [] := (congrFun hf1.2.2.2.2 (.free 0)).symm.trans (hrem' (.free 0)).2.2.2.2.2
       have hlen_ap := hp.2.2.2.2.2.2.2.2.2.1
       obtain ⟨sz_el, al_el, hlay_el, hpt_lay, _⟩ := hiTyRel_sized_layout H_T hsized
       have hmk_el : H_T.semInterp.resolvedTy.pointee.layout.metaKind = .None := by rw [hpt_lay]; rfl
@@ -1467,12 +1557,10 @@ theorem memTake_aeneasPolyFnSpec_of_core
       iapply threadWP_fupd
       icases (extract_ptr_meta_nz_of_frame_args1 .Mutable H_T.semInterp.resolvedTy.pointee hmk_el
           callee_fr a0 p0 b.place) $$ Hargs with ⟨%⟨hmeta_b, hnz_b⟩, Hargs⟩
-      irevert Hinb_b; rw [placeInboundsFor_sized_eq hsized]; iintro #Hinb_b
       let a_in : hvalid.ctx.carrier (.typeVar 0) :=
         cast (by rw [hsig_in]; simp [rightProdType, PolyTyCtx.carrier_ref]) binds.a_args
       let dflt_l1 : hvalid.ctx.carrier (.typeVar 0) :=
-        cast (mem_carrier_typeVar hvalid.ctx hnt).symm
-          (dfltModel hvalid.ctx.tyCarriers hvalid.ctx.constVals hvalid.ctx.layouts hvalid.ctx.dicts)
+        cast (mem_carrier_typeVar hvalid.ctx hnt).symm dflt_raw
       let bk_raw : BackClosureTuple Eff krate fd hvalid.ctx.tyCarriers hvalid.ctx.constVals hvalid.ctx.dicts info hvalid.ctx.adtMap :=
         cast (by
           rw [hinfo_eq, show info.sig = memTakeSig from hsig]
@@ -1483,7 +1571,7 @@ theorem memTake_aeneasPolyFnSpec_of_core
           simp only [List.contains_nil, Bool.false_eq_true, ↓reduceIte, BackSlotClosure]
           rw [memTake_mainInSlotTys, memTake_mainOutSlotTys]
           simp [rightProdType, mem_evalHiCarrier_typeVar_adt _ _ _ _ hnt])
-          (fun (_ : Unit) => (pure (dfltModel hvalid.ctx.tyCarriers hvalid.ctx.constVals hvalid.ctx.layouts hvalid.ctx.dicts) :
+          (fun (_ : Unit) => (pure dflt_raw :
             _root_.ITree.ITree (termE ⊕ₑ Eff) (hvalid.ctx.tyCarriers ⟨0, hnt⟩)))
       let res_val :
           (if info.sig.hasNonStaticMutSignature then
@@ -1509,6 +1597,8 @@ theorem memTake_aeneasPolyFnSpec_of_core
                 (cast (mem_paramTuple_eq_of_hinf hvalid hinf hadt).symm binds.a_args))) =
             pure res_val := by
           unfold memTakePolyITreeModel mem_take_itree mem_replace_itree
+          dsimp only
+          rw [hdflt]
           dsimp only
           rw [mem_itree_pure_bind, cast_cast]
           have h_bk_eq :
@@ -1538,7 +1628,6 @@ theorem memTake_aeneasPolyFnSpec_of_core
       · ipureintro; exact hp
       · isplitr [Hpool]
         · unfold memTakeUnaryLFnSpec
-          rw [placeInboundsFor_sized_eq hsized]
           isplitr; · ipureintro; exact ⟨rfl, hmeta_b, hal_b⟩
           iframe Hpool_u Hown_b Hinb_b Hwp
         · iexact Hpool
@@ -1550,7 +1639,7 @@ theorem memTake_aeneasPolyFnSpec_of_core
         · isplitr [Hpool']
           · iunfold aeneasPolyFnSpec
             iunfold aeneasSigFnSpec
-            iexists res_val, {}, {}
+            iexists res_val, {}, ({} : DagWirePreds T GF Eff pc hvalid.ctx)
             isplitl [Hψ]; · iexact Hψ
             isplitl [Hpool_u']; · iexact Hpool_u'
             rw [show res_val = cast (by simp [hmut_true])
@@ -1558,15 +1647,14 @@ theorem memTake_aeneasPolyFnSpec_of_core
               ownCallRetAndBacks_true _ _ _ _ _ _ _ _ _ _ hmut_true]
             isplitl [Hval_ret]
             · iapply (mem_ownCallRet_borrowFree hvalid.env hvalid.ctx hvalid.bridge opaqueSpec _ γt _ rv
-                (.typeVar 0) hsig_out hb_tv hres_T (fun _ => ⟨rfl, rfl, rfl⟩) a_dest
+                (.typeVar 0) hsig_out hb_tv hres_T (fun _ => ⟨rfl, rfl, rfl, rfl, rfl, rfl⟩) a_dest
                 (by simpa [a_in] using hrel_dest))
               iexact Hval_ret
             isplitl [Hown_new]
             · unfold BackTupleSpec
-              rw [backTupleSpecAux_single _ _ _ _ _ _ _ _ _ _ hdag_eq hno_ni]
+              rw [backTupleSpecAux_single _ _ _ _ _ _ _ _ _ _ _ hdag_eq hno_ni]
               unfold MainBackClosureSpec
-              iintro %a_in' %Ψ_back Hpool_b _ Hk_back
-              irevert Hk_back; rw [hmut_eq, hnest_eq]; iintro Hk_back
+              iintro %_TermPost' %a_in' %Ψ_back Hpool_b _ Hwp_back
               have hmi : mainInSlotTysAt info (.free 0) = [] := by
                 rw [hinfo_eq, show info.sig = memTakeSig from hsig]; exact memTake_mainInSlotTys
               have hmo : mainOutSlotTysAt info (.free 0) = [.typeVar 0] := by
@@ -1592,28 +1680,45 @@ theorem memTake_aeneasPolyFnSpec_of_core
                   simp only [hno_ni, Bool.false_eq_true, ↓reduceIte])
                 (by rw [hmi]; rfl)
                 (by rw [hmo]; simp [rightProdType, mem_evalHiCarrier_typeVar_adt _ _ _ _ hnt])
-                (dfltModel hvalid.ctx.tyCarriers hvalid.ctx.constVals hvalid.ctx.layouts hvalid.ctx.dicts) a_in'
+                dflt_raw a_in'
               have hcl_eq' := hcl_eq.trans (congrArg Pure.pure
                 (by dsimp only [a_out, dflt_l1]; rw [cast_cast] :
-                  cast _ (dfltModel hvalid.ctx.tyCarriers hvalid.ctx.constVals hvalid.ctx.layouts hvalid.ctx.dicts) = a_out))
-              dsimp only [bk_raw] at hcl_eq' ⊢
-              rw [hcl_eq', wpWith_pure]
-              imodintro
-              iapply Hk_back $$ Hpool_b
-              rw [mem_unpackRightProd_singleton_cast hvalid.ctx hmo dflt_l1]
-              have hd1 : (info.sig.inputs.flatMap (SymTy.directMutSlotTysAt (.free 0))).length = 1 := by
-                rw [hsig_in]; simp [SymTy.directMutSlotTysAt.eq_def]
-              have hp0 : (info.sig.inputs.flatMap (SymTy.projMutSlotTysAt (.free 0))).length = 0 := by
-                rw [hsig_in]; rw [List.flatMap_cons, List.flatMap_nil]
-                rw [SymTy.projMutSlotTysAt.eq_def]; simp
-              have hn0 : (if info.sig.nestedInnerRegions.contains (.free 0) then
-                  info.sig.inputs.flatMap (SymTy.nestedMutInnerSlotsAt (.free 0)) else []).length = 0 := by
-                rw [hno_ni]; rfl
-              iapply (ownMainSlotTuple_direct_singleton_mpr hvalid.env hvalid.ctx hvalid.bridge γt _ _ _ hd1 hp0 hn0)
-              iapply (ownMutBindPlace_restore_typeVar hvalid.bridge γt b 0 hsized hres_T hH_b her_b
-                dflt_l1 a_dflt v_new hal_b hrel_dflt)
-              iframe Haddr_b Hown_new Hinb_b
-            · unfold ShrReturnWands
+                  cast _ dflt_raw = a_out))
+              irevert Hwp_back; dsimp only [bk_raw] at hcl_eq' ⊢
+              rw [hcl_eq', wpWith_pure]; iintro Hwp_back
+              imod Hwp_back with Hψ_back; imodintro
+              iexists a_out
+              isplitl [Hpool_b]; · iexact Hpool_b
+              isplitr [Hψ_back]
+              · rw [hmut_eq, hproj_eq, hnest_eq, hnest_proj_eq,
+                    mem_unpackRightProd_singleton_cast hvalid.ctx hmo dflt_l1]
+                have hd1 : (info.sig.inputs.flatMap (SymTy.directMutSlotTysAt (.free 0))).length = 1 := by
+                  rw [hsig_in]; simp [SymTy.directMutSlotTysAt.eq_def]
+                have hp0 : (info.sig.inputs.flatMap (SymTy.projMutSlotTysAt (.free 0))).length = 0 := by
+                  rw [hsig_in]; rw [List.flatMap_cons, List.flatMap_nil]
+                  rw [SymTy.projMutSlotTysAt.eq_def]; simp
+                have hn0 : (if info.sig.nestedInnerRegions.contains (.free 0) then
+                    info.sig.inputs.flatMap (SymTy.nestedMutInnerSlotsAt (.free 0)) else []).length = 0 := by
+                  rw [hno_ni]; rfl
+                have hno_orig : (if info.sig.nestedInnerRegions.contains (.free 0) then
+                    info.sig.inputs.flatMap (SymTy.nestedMutOrigInnerTysAt (.free 0)) else []) = [] := by
+                  rw [hno_ni]; rfl
+                iapply (ownMainSlotTuple_direct_singleton_mpr hvalid.env hvalid.ctx hvalid.bridge opaqueSpec
+                  γt (.free 0) _ _ _ _ _ hd1 hp0 hn0 (mem_projMutOrigAdtTysAt_flatMap_nil hp0) hno_orig
+                  b (.typeVar 0) dflt_l1
+                  (({} : DagWirePreds T GF Eff pc hvalid.ctx).mainOutWire (.free 0))
+                  (fun r => binds.shrBinds r ++ ({} : CallBindCursor T GF Eff pc).shrBinds r)
+                  ({} : DagWirePreds T GF Eff pc hvalid.ctx).nestedInTicket)
+                iapply (ownMutBindPlace_restore_typeVar hvalid.bridge γt b 0 hres_T hb_nb her_b
+                  dflt_l1 a_dflt v_new hal_b hrel_dflt
+                  (fun r => binds.shrBinds r ++ ({} : CallBindCursor T GF Eff pc).shrBinds r)
+                  ({} : DagWirePreds T GF Eff pc hvalid.ctx).nestedInTicket opaqueSpec)
+                isplitr; · iexact Haddr_b
+                isplitl [Hown_new]; · iexact Hown_new
+                iexact Hinb_b
+              · iexact Hψ_back
+            · iapply (ShrReturnWands_of_noCompound binds {} γt (by
+                intro r hr; simp only [hact_eq, List.mem_singleton] at hr; subst hr; exact hcomp_eq))
               rw [hact_eq]
               iapply (BigSepL.bigSepL_singleton (PROP := IProp GF)).mpr
               iintro _
@@ -1642,7 +1747,7 @@ noncomputable def mkMemTakeExternFunCharon
       (constVals : Fin fd.generics.numConsts → Int)
       (layouts : Fin fd.generics.numTypes → RustLayout)
       (_dicts : TraitDictTuple Eff krate fd tyCarriers constVals layouts),
-      tyCarriers ⟨0, hnt⟩)
+      Option (tyCarriers ⟨0, hnt⟩))
     (hCore :
       sglob.inv ∗ □ ▷ CrateFnSpecsCharon pc tbl TermPost MSpecs krate fnEnv ⊢@{IProp GF}
         ∀ (hvalid : ValidHiInst T GF Eff pc krate fd adtMap aliasFuel l1Env)
@@ -1653,6 +1758,11 @@ noncomputable def mkMemTakeExternFunCharon
           ⌜tbl.fnOfKey { funId := funId, env := hvalid.hκ.monoEnv } = some fnName ∧
             pc.env.prog.functions.get fnName = some mfn ∧
             hvalid.env.resolve? (.typeVar 0) = some H_T ∧
+            (∃ (hres_T : hvalid.env.resolve? (.typeVar 0) = some H_T)
+               (dflt_raw : hvalid.ctx.tyCarriers ⟨0, hnt⟩),
+              dfltModel hvalid.ctx.tyCarriers hvalid.ctx.constVals hvalid.ctx.layouts hvalid.ctx.dicts = some dflt_raw ∧
+              hvalid.bridge.rel (.typeVar 0) H_T hres_T
+                (cast (mem_carrier_typeVar hvalid.ctx hnt).symm dflt_raw) a_dflt) ∧
             ∃ a0, mfn.args = [a0]⌝ -∗
           ∀ (p_dest : MrPlace) (a_dest : H_T.HiTy) (v_dest : LLBCVal)
             (Ψ : H_T.HiTy × H_T.HiTy → IProp GF),
@@ -1660,13 +1770,17 @@ noncomputable def mkMemTakeExternFunCharon
               (memTakeUnaryLFnSpec MSpecs TermPost H_T hsized p_dest a_dest a_dflt v_dest Ψ))
     (hResolved :
       ∀ (hvalid : ValidHiInst T GF Eff pc krate fd adtMap aliasFuel l1Env)
-        (mfn : MiniRust.Function),
+        (_hadt : hvalid.ctx.adtMap = adtMap)
+        (fnName : FnName) (mfn : MiniRust.Function),
+        tbl.fnOfKey { funId := funId, env := hvalid.hκ.monoEnv } = some fnName →
+        pc.env.prog.functions.get fnName = some mfn →
         ∃ (H_T : HiTyRel T GF Eff pc) (_hsized : H_T.semInterp.resolvedTy.pointee.layout.isSized = true)
           (hres_T : hvalid.env.resolve? (.typeVar 0) = some H_T)
+          (dflt_raw : hvalid.ctx.tyCarriers ⟨0, hnt⟩)
           (a_dflt : H_T.HiTy) (a0 : LocalName),
+          dfltModel hvalid.ctx.tyCarriers hvalid.ctx.constVals hvalid.ctx.layouts hvalid.ctx.dicts = some dflt_raw ∧
           hvalid.bridge.rel (.typeVar 0) H_T hres_T
-            (cast (mem_carrier_typeVar hvalid.ctx hnt).symm
-              (dfltModel hvalid.ctx.tyCarriers hvalid.ctx.constVals hvalid.ctx.layouts hvalid.ctx.dicts)) a_dflt ∧
+            (cast (mem_carrier_typeVar hvalid.ctx hnt).symm dflt_raw) a_dflt ∧
           mfn.args = [a0]) :
     ExternFunCharon T GF Eff pc sglob tbl TermPost MSpecs krate fnEnv where
   funId     := funId
@@ -1681,13 +1795,14 @@ noncomputable def mkMemTakeExternFunCharon
   fModel    := memTakePolyITreeModel info hinf hsig hinfo_eq hnt dfltModel
   hSound    := by
     iintro ⟨#Hsglob, #Hspecs⟩ %hvalid %hadt %fnName %mfn %binds ⟨%hkey, %hfn⟩
-    obtain ⟨H_T, hsized, hres_T, a_dflt, a0, hrel_dflt, hargs_fn⟩ := hResolved hvalid mfn
+    obtain ⟨H_T, hsized, hres_T, dflt_raw, a_dflt, a0, hdflt, hrel_dflt, hargs_fn⟩ :=
+      hResolved hvalid hadt fnName mfn hkey hfn
     iapply (memTake_aeneasPolyFnSpec_of_core MSpecs TermPost hvalid info hinf hsig hinfo_eq
-      hnt dfltModel hadt hres_T hsized a_dflt hrel_dflt binds mfn ⟨a0, hargs_fn⟩ fnEnv.opaqueSpec)
+      hnt dfltModel hadt hres_T hsized dflt_raw hdflt a_dflt hrel_dflt binds mfn ⟨a0, hargs_fn⟩ fnEnv.opaqueSpec)
     iapply hCore $$ [Hsglob Hspecs] %hvalid %fnName %mfn %H_T %hsized %a_dflt []
     · isplitr; · iexact Hsglob
       iexact Hspecs
-    · ipureintro; exact ⟨hkey, hfn, hres_T, a0, hargs_fn⟩
+    · ipureintro; exact ⟨hkey, hfn, hres_T, ⟨hres_T, dflt_raw, hdflt, hrel_dflt⟩, a0, hargs_fn⟩
 
 end MemReplaceAndTakeSection
 
@@ -1874,10 +1989,13 @@ theorem memSwap_aeneasPolyFnSpec_of_core
     | some b_x =>
       icases (mem_ownCallValCore_ref_mut_elim hvalid.env hvalid.ctx hvalid.bridge opaqueSpec
           γt (.free 0) (.typeVar 0) _ mv0 ty0 binds.toCursor cur1 b_x hne0 hb_tv hpop0 hres_T) $$ Hhd with
-        ⟨%v_x, %a_x, %⟨hmv0, hty0, hal_x, her_x, hHx, hrel_x⟩, #Haddr_x, Hown_x, #Hinb_x⟩
+        ⟨%v_x, %a_x, %⟨hmv0, hty0, hal_x, her_x, hb_x_nb, _hHx, hrel_x⟩, #Haddr_x, Hown_x, #Hinb_x⟩
       subst hmv0; subst hty0
-      have hpop1_step : (popCallValBinds false (.ref (.free 0) (.typeVar 0) .Mut) binds.toCursor).2 = cur1 := by
-        rw [mem_popCallValBinds_ref_mut_borrowFree _ hne0 hb_tv, hpop0]
+      have hpop1_step : (popCallValBindsVal hvalid.ctx opaqueSpec γt false (.ref (.free 0) (.typeVar 0) .Mut)
+          (cast (by rw [hsig_in]; rfl : rightProdType (info.sig.inputs.map hvalid.ctx.carrier) =
+            (hvalid.ctx.carrier (.ref (.free 0) (.typeVar 0) .Mut) × hvalid.ctx.carrier (.ref (.free 1) (.typeVar 0) .Mut))) binds.a_args).1
+          binds.toCursor).2 = cur1 := by
+        rw [popCallValBindsVal_ref_mut_borrowFree _ _ _ _ _ _ _ _ hne0 hb_tv, hpop0]
       irevert Htl
       rw [hpop1_step]
       iintro Htl
@@ -1891,13 +2009,16 @@ theorem memSwap_aeneasPolyFnSpec_of_core
         | some b_y =>
           icases (mem_ownCallValCore_ref_mut_elim hvalid.env hvalid.ctx hvalid.bridge opaqueSpec
               γt (.free 1) (.typeVar 0) _ mv1 ty1 cur1 cur2 b_y hne1 hb_tv hpop1 hres_T) $$ Htl with
-            ⟨%v_y, %a_y, %⟨hmv1, hty1, hal_y, her_y, hHy, hrel_y⟩, #Haddr_y, Hown_y, #Hinb_y⟩
+            ⟨%v_y, %a_y, %⟨hmv1, hty1, hal_y, her_y, hb_y_nb, _hHy, hrel_y⟩, #Haddr_y, Hown_y, #Hinb_y⟩
           subst hmv1; subst hty1
-          have hrem' : ∀ r, cur2.mutBinds r = [] ∧ cur2.nestedMutBinds r = [] ∧ cur2.shrBinds r = [] := by
-            rw [mem_popCallValBinds_ref_mut_borrowFree _ hne0 hb_tv, hpop0] at hrem_ok
-            have h2 := hrem_ok.2
-            rw [mem_popCallValBinds_ref_mut_borrowFree _ hne1 hb_tv, hpop1] at h2
-            exact h2.2
+          have hrem' : ∀ r, cur2.mutBinds r = [] ∧ cur2.nestedMutBinds r = [] ∧
+              cur2.shrBinds r = [] ∧ cur2.compoundShrBinds r = [] ∧
+              cur2.projMutBinds r = [] ∧ cur2.nestedProjMutBinds r = [] := by
+            have h2 := hrem_ok.2.2
+            rw [hpop1_step, popCallValBindsVal_ref_mut_borrowFree _ _ _ _ _ _ _ _ hne1 hb_tv, hpop1] at h2
+            exact h2
+          have hf0 := popCallMutBind_false_fields hpop0
+          have hf1 := popCallMutBind_false_fields hpop1
           have hmut0_eq : binds.mutBinds (.free 0) = [b_x] := by
             unfold popCallMutBind AeneasCallBinds.toCursor at hpop0; dsimp only at hpop0
             cases h0 : binds.mutBinds (.free 0) with
@@ -1927,38 +2048,16 @@ theorem memSwap_aeneasPolyFnSpec_of_core
               have htl1 : tl1 = [] := by
                 have hr1 := (hrem' (.free 1)).1; rw [← hcur2] at hr1; exact hr1
               subst hby'; subst htl1; rfl
-          have hnest0_eq : binds.nestedMutBinds (.free 0) = [] := by
-            have hr := (hrem' (.free 0)).2.1
-            rw [popCallMutBind_false_nested hpop1, popCallMutBind_false_nested hpop0] at hr; exact hr
-          have hnest1_eq : binds.nestedMutBinds (.free 1) = [] := by
-            have hr := (hrem' (.free 1)).2.1
-            rw [popCallMutBind_false_nested hpop1, popCallMutBind_false_nested hpop0] at hr; exact hr
-          have hshr0_eq : binds.shrBinds (.free 0) = [] := by
-            have hr := (hrem' (.free 0)).2.2
-            have hc1 : cur1.shrBinds (.free 0) = binds.shrBinds (.free 0) := by
-              unfold popCallMutBind AeneasCallBinds.toCursor at hpop0; dsimp only at hpop0
-              cases h0 : binds.mutBinds (.free 0) with
-              | nil => rw [h0] at hpop0; cases hpop0
-              | cons _ _ => rw [h0] at hpop0; cases hpop0; rfl
-            have hc2 : cur2.shrBinds (.free 0) = cur1.shrBinds (.free 0) := by
-              unfold popCallMutBind at hpop1
-              cases h1 : cur1.mutBinds (.free 1) with
-              | nil => rw [h1] at hpop1; cases hpop1
-              | cons _ _ => rw [h1] at hpop1; cases hpop1; rfl
-            rw [← hc1, ← hc2]; exact hr
-          have hshr1_eq : binds.shrBinds (.free 1) = [] := by
-            have hr := (hrem' (.free 1)).2.2
-            have hc1 : cur1.shrBinds (.free 1) = binds.shrBinds (.free 1) := by
-              unfold popCallMutBind AeneasCallBinds.toCursor at hpop0; dsimp only at hpop0
-              cases h0 : binds.mutBinds (.free 0) with
-              | nil => rw [h0] at hpop0; cases hpop0
-              | cons _ _ => rw [h0] at hpop0; cases hpop0; rfl
-            have hc2 : cur2.shrBinds (.free 1) = cur1.shrBinds (.free 1) := by
-              unfold popCallMutBind at hpop1
-              cases h1 : cur1.mutBinds (.free 1) with
-              | nil => rw [h1] at hpop1; cases hpop1
-              | cons _ _ => rw [h1] at hpop1; cases hpop1; rfl
-            rw [← hc1, ← hc2]; exact hr
+          have hnest0_eq : binds.nestedMutBinds (.free 0) = [] := ((congrFun hf1.1 (.free 0)).trans (congrFun hf0.1 (.free 0))).symm.trans (hrem' (.free 0)).2.1
+          have hnest1_eq : binds.nestedMutBinds (.free 1) = [] := ((congrFun hf1.1 (.free 1)).trans (congrFun hf0.1 (.free 1))).symm.trans (hrem' (.free 1)).2.1
+          have hshr0_eq : binds.shrBinds (.free 0) = [] := ((congrFun hf1.2.1 (.free 0)).trans (congrFun hf0.2.1 (.free 0))).symm.trans (hrem' (.free 0)).2.2.1
+          have hshr1_eq : binds.shrBinds (.free 1) = [] := ((congrFun hf1.2.1 (.free 1)).trans (congrFun hf0.2.1 (.free 1))).symm.trans (hrem' (.free 1)).2.2.1
+          have hcomp0_eq : binds.compoundShrBinds (.free 0) = [] := ((congrFun hf1.2.2.1 (.free 0)).trans (congrFun hf0.2.2.1 (.free 0))).symm.trans (hrem' (.free 0)).2.2.2.1
+          have hcomp1_eq : binds.compoundShrBinds (.free 1) = [] := ((congrFun hf1.2.2.1 (.free 1)).trans (congrFun hf0.2.2.1 (.free 1))).symm.trans (hrem' (.free 1)).2.2.2.1
+          have hproj0_eq : binds.projMutBinds (.free 0) = [] := ((congrFun hf1.2.2.2.1 (.free 0)).trans (congrFun hf0.2.2.2.1 (.free 0))).symm.trans (hrem' (.free 0)).2.2.2.2.1
+          have hproj1_eq : binds.projMutBinds (.free 1) = [] := ((congrFun hf1.2.2.2.1 (.free 1)).trans (congrFun hf0.2.2.2.1 (.free 1))).symm.trans (hrem' (.free 1)).2.2.2.2.1
+          have hnest_proj0_eq : binds.nestedProjMutBinds (.free 0) = [] := ((congrFun hf1.2.2.2.2 (.free 0)).trans (congrFun hf0.2.2.2.2 (.free 0))).symm.trans (hrem' (.free 0)).2.2.2.2.2
+          have hnest_proj1_eq : binds.nestedProjMutBinds (.free 1) = [] := ((congrFun hf1.2.2.2.2 (.free 1)).trans (congrFun hf0.2.2.2.2 (.free 1))).symm.trans (hrem' (.free 1)).2.2.2.2.2
           have hlen_ap := hp.2.2.2.2.2.2.2.2.2.1
           obtain ⟨sz_el, al_el, hlay_el, hpt_lay, _⟩ := hiTyRel_sized_layout H_T hsized
           have hmk_el : H_T.semInterp.resolvedTy.pointee.layout.metaKind = .None := by rw [hpt_lay]; rfl
@@ -1970,8 +2069,8 @@ theorem memSwap_aeneasPolyFnSpec_of_core
               H_T.semInterp.resolvedTy.pointee H_T.semInterp.resolvedTy.pointee hmk_el hmk_el
               callee_fr a0 a1 p0 p1 b_x.place b_y.place) $$ Hargs with
             ⟨%⟨hmeta_x, hnz_x, hmeta_y, hnz_y⟩, Hargs⟩
-          irevert Hinb_x; rw [placeInboundsFor_sized_eq hsized]; iintro #Hinb_x
-          irevert Hinb_y; rw [placeInboundsFor_sized_eq hsized]; iintro #Hinb_y
+          icases (placeInboundsFor_sized_live hsized b_x.place) $$ Hinb_x with #Hinb_x_live
+          icases (placeInboundsFor_sized_live hsized b_y.place) $$ Hinb_y with #Hinb_y_live
           let a_in_pair : hvalid.ctx.carrier (.typeVar 0) × hvalid.ctx.carrier (.typeVar 0) :=
             cast (by rw [hsig_in]; simp [rightProdType, PolyTyCtx.carrier_ref]) binds.a_args
           let bk_raw : BackClosureTuple Eff krate fd hvalid.ctx.tyCarriers hvalid.ctx.constVals hvalid.ctx.dicts info hvalid.ctx.adtMap :=
@@ -2057,7 +2156,7 @@ theorem memSwap_aeneasPolyFnSpec_of_core
           · isplitr [Hpool]
             · unfold memSwapLFnSpec
               isplitr; · ipureintro; exact ⟨rfl, hmeta_x, hal_x, hmeta_y, hal_y⟩
-              iframe Hpool_u Hown_x Hinb_x Hown_y Hinb_y Hwp
+              iframe Hpool_u Hown_x Hinb_x_live Hown_y Hinb_y_live Hwp
             · iexact Hpool
           · iintro %rv %cth %hjmp ⟨Hpost, Hpool'⟩ Hpts
             iunfold memSwapLFnSpec at Hpost
@@ -2067,7 +2166,7 @@ theorem memSwap_aeneasPolyFnSpec_of_core
             · isplitr [Hpool']
               · iunfold aeneasPolyFnSpec
                 iunfold aeneasSigFnSpec
-                iexists res_val, {}, {}
+                iexists res_val, {}, ({} : DagWirePreds T GF Eff pc hvalid.ctx)
                 isplitl [Hψ]; · iexact Hψ
                 isplitl [Hpool_u']; · iexact Hpool_u'
                 rw [show res_val = cast (by simp [hmut_true])
@@ -2077,13 +2176,13 @@ theorem memSwap_aeneasPolyFnSpec_of_core
                 · have hres_u : hvalid.env.resolve? .unit = some (unitHiTyRel pc) := by
                     dsimp only [HiTypeEnv.resolve?]; exact resolveSymHiTyRel?_unit hvalid.env
                   iapply (mem_ownCallRet_borrowFree hvalid.env hvalid.ctx hvalid.bridge opaqueSpec _ γt _ rv
-                    .unit hsig_out hb_unit hres_u (fun _ => ⟨rfl, rfl, rfl⟩) ()
+                    .unit hsig_out hb_unit hres_u (fun _ => ⟨rfl, rfl, rfl, rfl, rfl, rfl⟩) ()
                     ((hvalid.bridge.rel_unit hres_u _ ()).mpr trivial))
                   iapply (unitHiTyRel_hiOwnVal_iff pc γt () rv).mpr
                   ipureintro; exact hrv
                 isplitl [Hown_x' Hown_y']
                 · unfold BackTupleSpec
-                  rw [backTupleSpecAux_pair _ _ _ _ _ _ _ _ _ _ hdag_eq hno_ni0 hno_ni1]
+                  rw [backTupleSpecAux_pair _ _ _ _ _ _ _ _ _ _ _ hdag_eq hno_ni0 hno_ni1]
                   have hmi0 : mainInSlotTysAt info (.free 0) = [] := by
                     rw [hinfo_eq, hsig]; exact memSwapPoly_mainInSlotTys0
                   have hmo0 : mainOutSlotTysAt info (.free 0) = [.typeVar 0] := by
@@ -2102,8 +2201,7 @@ theorem memSwap_aeneasPolyFnSpec_of_core
                     (hvalid.ctx.carrier_ref (.free 1) (.typeVar 0) .Mut) binds.a_args
                   isplitl [Hown_x']
                   · unfold MainBackClosureSpec
-                    iintro %a_in %Ψ_back Hpool_b _ Hk_back
-                    irevert Hk_back; rw [hmut0_eq, hnest0_eq]; iintro Hk_back
+                    iintro %_TermPost' %a_in %Ψ_back Hpool_b _ Hwp_back
                     let a_out : rightProdType ((mainOutSlotTysAt info (.free 0)).map hvalid.ctx.carrier) :=
                       cast (by rw [hmo0]; simp [rightProdType]) a_in_pair.2
                     have hcl_eq := mem_cast_closure2_app_1 (Eff := Eff)
@@ -2136,27 +2234,42 @@ theorem memSwap_aeneasPolyFnSpec_of_core
                     have hcl_eq' := hcl_eq.trans (congrArg Pure.pure
                       (by dsimp only [a_out]; rw [cast_cast] :
                         cast _ (cast (mem_carrier_typeVar hvalid.ctx hnt) a_in_pair.2) = a_out))
-                    dsimp only [bk_raw] at hcl_eq' ⊢
-                    rw [hcl_eq', wpWith_pure]
-                    imodintro
-                    iapply Hk_back $$ Hpool_b
-                    rw [mem_unpackRightProd_singleton_cast hvalid.ctx hmo0 a_in_pair.2]
-                    have hd1 : (info.sig.inputs.flatMap (SymTy.directMutSlotTysAt (.free 0))).length = 1 := by
-                      rw [hsig_in]; simp [SymTy.directMutSlotTysAt.eq_def]
-                    have hp0 : (info.sig.inputs.flatMap (SymTy.projMutSlotTysAt (.free 0))).length = 0 := by
-                      rw [hsig_in, List.flatMap_cons, List.flatMap_cons, List.flatMap_nil]
-                      rw [SymTy.projMutSlotTysAt.eq_def, SymTy.projMutSlotTysAt.eq_def]; simp
-                    have hn0 : (if info.sig.nestedInnerRegions.contains (.free 0) then
-                        info.sig.inputs.flatMap (SymTy.nestedMutInnerSlotsAt (.free 0)) else []).length = 0 := by
-                      rw [hno_ni0]; rfl
-                    iapply (ownMainSlotTuple_direct_singleton_mpr hvalid.env hvalid.ctx hvalid.bridge γt _ _ _ hd1 hp0 hn0)
-                    iapply (ownMutBindPlace_restore_typeVar hvalid.bridge γt b_x 0 hsized hres_T hHx her_x
-                        a_in_pair.2 a_y v_x' hal_x (by
-                          dsimp only [a_in_pair]; rw [← hc_swap.2]; exact hrel_y))
-                    iframe Haddr_x Hown_x' Hinb_x
+                    irevert Hwp_back; dsimp only [bk_raw] at hcl_eq' ⊢
+                    rw [hcl_eq', wpWith_pure]; iintro Hwp_back
+                    imod Hwp_back with Hψ_back; imodintro
+                    iexists a_out
+                    isplitl [Hpool_b]; · iexact Hpool_b
+                    isplitr [Hψ_back]
+                    · rw [hmut0_eq, hproj0_eq, hnest0_eq, hnest_proj0_eq,
+                          mem_unpackRightProd_singleton_cast hvalid.ctx hmo0 a_in_pair.2]
+                      have hd1 : (info.sig.inputs.flatMap (SymTy.directMutSlotTysAt (.free 0))).length = 1 := by
+                        rw [hsig_in]; simp [SymTy.directMutSlotTysAt.eq_def]
+                      have hp0 : (info.sig.inputs.flatMap (SymTy.projMutSlotTysAt (.free 0))).length = 0 := by
+                        rw [hsig_in, List.flatMap_cons, List.flatMap_cons, List.flatMap_nil]
+                        rw [SymTy.projMutSlotTysAt.eq_def, SymTy.projMutSlotTysAt.eq_def]; simp
+                      have hn0 : (if info.sig.nestedInnerRegions.contains (.free 0) then
+                          info.sig.inputs.flatMap (SymTy.nestedMutInnerSlotsAt (.free 0)) else []).length = 0 := by
+                        rw [hno_ni0]; rfl
+                      have hno0_orig : (if info.sig.nestedInnerRegions.contains (.free 0) then
+                          info.sig.inputs.flatMap (SymTy.nestedMutOrigInnerTysAt (.free 0)) else []) = [] := by
+                        rw [hno_ni0]; rfl
+                      iapply (ownMainSlotTuple_direct_singleton_mpr hvalid.env hvalid.ctx hvalid.bridge opaqueSpec
+                        γt (.free 0) _ _ _ _ _ hd1 hp0 hn0 (mem_projMutOrigAdtTysAt_flatMap_nil hp0) hno0_orig
+                        b_x (.typeVar 0) a_in_pair.2
+                        (({} : DagWirePreds T GF Eff pc hvalid.ctx).mainOutWire (.free 0))
+                        (fun r => binds.shrBinds r ++ ({} : CallBindCursor T GF Eff pc).shrBinds r)
+                        ({} : DagWirePreds T GF Eff pc hvalid.ctx).nestedInTicket)
+                      iapply (ownMutBindPlace_restore_typeVar hvalid.bridge γt b_x 0 hres_T hb_x_nb her_x
+                          a_in_pair.2 a_y v_x' hal_x (by
+                            dsimp only [a_in_pair]; rw [← hc_swap.2]; exact hrel_y)
+                          (fun r => binds.shrBinds r ++ ({} : CallBindCursor T GF Eff pc).shrBinds r)
+                          ({} : DagWirePreds T GF Eff pc hvalid.ctx).nestedInTicket opaqueSpec)
+                      isplitr; · iexact Haddr_x
+                      isplitl [Hown_x']; · iexact Hown_x'
+                      iexact Hinb_x
+                    · iexact Hψ_back
                   · unfold MainBackClosureSpec
-                    iintro %a_in %Ψ_back Hpool_b _ Hk_back
-                    irevert Hk_back; rw [hmut1_eq, hnest1_eq]; iintro Hk_back
+                    iintro %_TermPost' %a_in %Ψ_back Hpool_b _ Hwp_back
                     let a_out : rightProdType ((mainOutSlotTysAt info (.free 1)).map hvalid.ctx.carrier) :=
                       cast (by rw [hmo1]; simp [rightProdType]) a_in_pair.1
                     have hcl_eq := mem_cast_closure2_app_2 (Eff := Eff)
@@ -2189,25 +2302,46 @@ theorem memSwap_aeneasPolyFnSpec_of_core
                     have hcl_eq' := hcl_eq.trans (congrArg Pure.pure
                       (by dsimp only [a_out]; rw [cast_cast] :
                         cast _ (cast (mem_carrier_typeVar hvalid.ctx hnt) a_in_pair.1) = a_out))
-                    dsimp only [bk_raw] at hcl_eq' ⊢
-                    rw [hcl_eq', wpWith_pure]
-                    imodintro
-                    iapply Hk_back $$ Hpool_b
-                    rw [mem_unpackRightProd_singleton_cast hvalid.ctx hmo1 a_in_pair.1]
-                    have hd1 : (info.sig.inputs.flatMap (SymTy.directMutSlotTysAt (.free 1))).length = 1 := by
-                      rw [hsig_in]; simp [SymTy.directMutSlotTysAt.eq_def]
-                    have hp0 : (info.sig.inputs.flatMap (SymTy.projMutSlotTysAt (.free 1))).length = 0 := by
-                      rw [hsig_in, List.flatMap_cons, List.flatMap_cons, List.flatMap_nil]
-                      rw [SymTy.projMutSlotTysAt.eq_def, SymTy.projMutSlotTysAt.eq_def]; simp
-                    have hn0 : (if info.sig.nestedInnerRegions.contains (.free 1) then
-                        info.sig.inputs.flatMap (SymTy.nestedMutInnerSlotsAt (.free 1)) else []).length = 0 := by
-                      rw [hno_ni1]; rfl
-                    iapply (ownMainSlotTuple_direct_singleton_mpr hvalid.env hvalid.ctx hvalid.bridge γt _ _ _ hd1 hp0 hn0)
-                    iapply (ownMutBindPlace_restore_typeVar hvalid.bridge γt b_y 0 hsized hres_T hHy her_y
-                        a_in_pair.1 a_x v_y' hal_y (by
-                          dsimp only [a_in_pair]; rw [← hc_swap.1]; exact hrel_x))
-                    iframe Haddr_y Hown_y' Hinb_y
-                · unfold ShrReturnWands
+                    irevert Hwp_back; dsimp only [bk_raw] at hcl_eq' ⊢
+                    rw [hcl_eq', wpWith_pure]; iintro Hwp_back
+                    imod Hwp_back with Hψ_back; imodintro
+                    iexists a_out
+                    isplitl [Hpool_b]; · iexact Hpool_b
+                    isplitr [Hψ_back]
+                    · rw [hmut1_eq, hproj1_eq, hnest1_eq, hnest_proj1_eq,
+                          mem_unpackRightProd_singleton_cast hvalid.ctx hmo1 a_in_pair.1]
+                      have hd1 : (info.sig.inputs.flatMap (SymTy.directMutSlotTysAt (.free 1))).length = 1 := by
+                        rw [hsig_in]; simp [SymTy.directMutSlotTysAt.eq_def]
+                      have hp0 : (info.sig.inputs.flatMap (SymTy.projMutSlotTysAt (.free 1))).length = 0 := by
+                        rw [hsig_in, List.flatMap_cons, List.flatMap_cons, List.flatMap_nil]
+                        rw [SymTy.projMutSlotTysAt.eq_def, SymTy.projMutSlotTysAt.eq_def]; simp
+                      have hn0 : (if info.sig.nestedInnerRegions.contains (.free 1) then
+                          info.sig.inputs.flatMap (SymTy.nestedMutInnerSlotsAt (.free 1)) else []).length = 0 := by
+                        rw [hno_ni1]; rfl
+                      have hno1_orig : (if info.sig.nestedInnerRegions.contains (.free 1) then
+                          info.sig.inputs.flatMap (SymTy.nestedMutOrigInnerTysAt (.free 1)) else []) = [] := by
+                        rw [hno_ni1]; rfl
+                      iapply (ownMainSlotTuple_direct_singleton_mpr hvalid.env hvalid.ctx hvalid.bridge opaqueSpec
+                        γt (.free 1) _ _ _ _ _ hd1 hp0 hn0 (mem_projMutOrigAdtTysAt_flatMap_nil hp0) hno1_orig
+                        b_y (.typeVar 0) a_in_pair.1
+                        (({} : DagWirePreds T GF Eff pc hvalid.ctx).mainOutWire (.free 1))
+                        (fun r => binds.shrBinds r ++ ({} : CallBindCursor T GF Eff pc).shrBinds r)
+                        ({} : DagWirePreds T GF Eff pc hvalid.ctx).nestedInTicket)
+                      iapply (ownMutBindPlace_restore_typeVar hvalid.bridge γt b_y 0 hres_T hb_y_nb her_y
+                          a_in_pair.1 a_x v_y' hal_y (by
+                            dsimp only [a_in_pair]; rw [← hc_swap.1]; exact hrel_x)
+                          (fun r => binds.shrBinds r ++ ({} : CallBindCursor T GF Eff pc).shrBinds r)
+                          ({} : DagWirePreds T GF Eff pc hvalid.ctx).nestedInTicket opaqueSpec)
+                      isplitr; · iexact Haddr_y
+                      isplitl [Hown_y']; · iexact Hown_y'
+                      iexact Hinb_y
+                    · iexact Hψ_back
+                · iapply (ShrReturnWands_of_noCompound binds {} γt (by
+                    intro r hr; simp only [hact_eq, List.mem_cons, List.not_mem_nil] at hr
+                    rcases hr with rfl | rfl | hnil
+                    · exact hcomp0_eq
+                    · exact hcomp1_eq
+                    · exact False.elim hnil))
                   rw [hact_eq]
                   iapply (BigSepL.bigSepL_cons (PROP := IProp GF)).mpr
                   isplitr
@@ -2244,7 +2378,10 @@ noncomputable def mkMemSwapExternFunCharon
               (memSwapLFnSpec MSpecs TermPost H_T hsized p_x p_y a_x a_y v_x v_y Ψ))
     (hResolved :
       ∀ (hvalid : ValidHiInst T GF Eff pc krate fd adtMap aliasFuel l1Env)
-        (mfn : MiniRust.Function),
+        (_hadt : hvalid.ctx.adtMap = adtMap)
+        (fnName : FnName) (mfn : MiniRust.Function),
+        tbl.fnOfKey { funId := funId, env := hvalid.hκ.monoEnv } = some fnName →
+        pc.env.prog.functions.get fnName = some mfn →
         ∃ (H_T : HiTyRel T GF Eff pc) (_hsized : H_T.semInterp.resolvedTy.pointee.layout.isSized = true)
           (a0 a1 : LocalName),
           hvalid.env.resolve? (.typeVar 0) = some H_T ∧ mfn.args = [a0, a1]) :
@@ -2261,7 +2398,7 @@ noncomputable def mkMemSwapExternFunCharon
   fModel    := memSwapPolyITreeModel info hinf hsig hinfo_eq hnt
   hSound    := by
     iintro ⟨#Hsglob, #Hspecs⟩ %hvalid %hadt %fnName %mfn %binds ⟨%hkey, %hfn⟩
-    obtain ⟨H_T, hsized, a0, a1, hres_T, hargs_fn⟩ := hResolved hvalid mfn
+    obtain ⟨H_T, hsized, a0, a1, hres_T, hargs_fn⟩ := hResolved hvalid hadt fnName mfn hkey hfn
     iapply (memSwap_aeneasPolyFnSpec_of_core MSpecs TermPost hvalid info hinf hsig hinfo_eq
       hnt hadt hres_T hsized binds mfn ⟨a0, a1, hargs_fn⟩ fnEnv.opaqueSpec)
     iapply hCore $$ [Hsglob Hspecs] %hvalid %fnName %mfn %H_T %hsized []

@@ -1462,7 +1462,7 @@ theorem activateResBor_substGSymState {krate : Crate} {opaqueAdts : List TypeDec
   simp only [substGSymVal_borrowMut] at hupd₁'
   have hupd₂' := write?_substGSymHole gs ntc tyVarsOfReg hupd₂
   simp only [substGSymVal_loanMut] at hupd₂'
-  exact .activateResBor hloan' hbor' hnsl' hnb' hvalid' hclear₁' hclear₂' hfresh' hupd₁' hupd₂'
+  exact .activateResBor hloan' hbor' (.inl ⟨rfl, rfl⟩) hnsl' hnb' hvalid' hclear₁' hclear₂' hfresh' hupd₁' hupd₂'
 
 theorem coerceEndedMutVal_substGSymVal (gs : GenSubst) (ntc : Nat)
     {ty : SymTy} {v_in v_out : SymVal}
@@ -1628,7 +1628,9 @@ theorem endMutLoan_to_splitPendingMutBorrow {krate : Crate} {opaqueAdts : List T
     (hreg : R_reg.Nodup ∧ .erased ∉ R_reg)
     (hpipe : Ω.findAbs? pipeId = some A_pipe)
     (huniqPipe : Ω.UniqueAbsAt pipeId)
-    (hparent : outerId ∈ A_pipe.parents) :
+    (hparent : outerId ∈ A_pipe.parents)
+    (huniqPipeReg' : ∀ r ∈ R_reg,
+      ((substGSymState gs ntc tyVarsOfReg Ω).abs.countP fun P => P.parents.contains outerId && P.regions.contains r) == 1) :
     let Ω_inst := substGSymState gs ntc tyVarsOfReg Ω
     let τ_T := gs.substSymTy ntc ty_poly
     let v_inst := substGSymVal gs ntc v_in
@@ -1679,7 +1681,7 @@ theorem endMutLoan_to_splitPendingMutBorrow {krate : Crate} {opaqueAdts : List T
   have huniqPipe' : Ω₂_inst.UniqueAbsAt pipeId := uniqueAbsAt_updateAbsEntries_other Ω₁_inst outerId _ huniqPipe₁
   have hparent' : outerId ∈ (substGRegionAbsDedup gs ntc tyVarsOfReg A_pipe).parents := by simpa [substGRegionAbsDedup] using hparent
   exact ⟨Ω₂_inst, hupd₂', .splitPendingMutBorrow hne hloan' huniqOuter' hbor' hnb' hflatT hvalid'
-    hsplitOK hreg hupd₁' huniqBor' hupd₂' hpipe_inst huniqPipe' hparent'⟩
+    hsplitOK hreg hupd₁' huniqBor' hupd₂' hpipe_inst huniqPipe' hparent' huniqPipeReg'⟩
 
 /-- Stage 3b-1 specialization: when `v_inner` in `Ω_inst` holds a concrete `&'a U` shared borrow
     `.borrowShr ℓ_s ty_v` matching `ValidTyArgFlat` type `τ_T` with `ρ ∈ R_reg`,
@@ -1702,7 +1704,9 @@ theorem splitPendingMutBorrow_stage3b1_transfer {krate : Crate} {opaqueAdts : Li
     (huniqBor : ¬ Ω₁.containsBorrowMut ℓ)
     (hpipe : Ω₁.findAbs? pipeId = some A_pipe)
     (huniqPipe : Ω₁.UniqueAbsAt pipeId)
-    (hparent : outerId ∈ A_pipe.parents) :
+    (hparent : outerId ∈ A_pipe.parents)
+    (huniqPipeReg : ∀ r ∈ R_reg,
+      (Ω.abs.countP fun P => P.parents.contains outerId && P.regions.contains r) == 1) :
     let Ω₂ := Ω₁.updateAbsEntries outerId
       (A_outer.entries.take idx ++ A_outer.entries.drop (idx + 1))
     ReorgOne krate opaqueAdts Ω
@@ -1729,7 +1733,7 @@ theorem splitPendingMutBorrow_stage3b1_transfer {krate : Crate} {opaqueAdts : Li
     uniqueAbsAt_updateAbsEntries_other Ω₁ outerId _ huniqPipe
   have hres := ReorgOne.splitPendingMutBorrow (krate := krate) (opaqueAdts := opaqueAdts)
     hne hloan huniqOuter hbor hnotInBor ⟨by simp [SymTy.hasBorrows], by simpa [SymTy.flatMut] using hflat.1⟩
-    (by simp [SymVal.canSplitPendingMut]) hsplitOK hreg hupd₁ huniqBor hupd₂ hpipe₂ huniqPipe₂ hparent
+    (by simp [SymVal.canSplitPendingMut]) hsplitOK hreg hupd₁ huniqBor hupd₂ hpipe₂ huniqPipe₂ hparent huniqPipeReg
   simpa [hsplit] using hres
 
 /-- Upgrade polymorphic `endMutLoan` on `.loanMut ℓ ty_poly` inside `outerId` to
@@ -1760,7 +1764,9 @@ theorem endMutLoan_to_splitPendingMutBorrowMulti {krate : Crate} {opaqueAdts : L
       splitPendingTargetNoOverlap t.R_reg (substGSymVal gs ntc v_in)
         (gs.substSymTy ntc ty_poly) = true)
     (hpipes : ∀ t ∈ targets, ∃ A_pipe,
-      Ω.findAbs? t.pipeId = some A_pipe ∧ Ω.UniqueAbsAt t.pipeId ∧ outerId ∈ A_pipe.parents) :
+      Ω.findAbs? t.pipeId = some A_pipe ∧ Ω.UniqueAbsAt t.pipeId ∧ outerId ∈ A_pipe.parents)
+    (huniqPipeReg' : ∀ t ∈ targets, ∀ r ∈ t.R_reg,
+      ((substGSymState gs ntc tyVarsOfReg Ω).abs.countP fun P => P.parents.contains outerId && P.regions.contains r) == 1) :
     let Ω_inst := substGSymState gs ntc tyVarsOfReg Ω
     let τ_T := gs.substSymTy ntc ty_poly
     let v_inst := substGSymVal gs ntc v_in
@@ -1810,7 +1816,7 @@ theorem endMutLoan_to_splitPendingMutBorrowMulti {krate : Crate} {opaqueAdts : L
     refine ⟨substGRegionAbsDedup gs ntc tyVarsOfReg A_pipe, ?_, uniqueAbsAt_updateAbsEntries_other Ω₁_inst outerId _ huniq₁, by simpa [substGRegionAbsDedup] using hpar_p⟩
     rw [SymState.findAbs?_updateAbsEntries_ne Ω₁_inst (hnes t ht).symm, SymState.findAbs?, habs_eq₁, ← SymState.findAbs?]; exact hfa_p₀
   exact ⟨Ω₂_inst, hupd₂', .splitPendingMutBorrowMulti htargets_ne htargets_nd htargets_disj htargets_reg hnes
-    hloan' huniqOuter' hbor' hnb' hnestedT hvalid' hsplitOK htargetNoOverlap hupd₁' huniqBor' hupd₂' hpipes'⟩
+    hloan' huniqOuter' hbor' hnb' hnestedT hvalid' hsplitOK htargetNoOverlap hupd₁' huniqBor' hupd₂' hpipes' huniqPipeReg'⟩
 
 /-! ### 2.3 Symbolic Expansion Upgrades (`expandSym*` → `expandSymB*`, `expandSymRefShr`, `expandSymRefMut`) -/
 
@@ -2217,7 +2223,8 @@ theorem expandSymRefShr_substGSymState {krate : Crate} {opaqueAdts : List TypeDe
     (hρ : ρ ≠ .erased)
     (halign' : ∀ A ∈ (substGSymState gs ntc tyVarsOfReg Ω).abs, ∀ e ∈ A.entries,
       e.symId? = some σ → e.isActiveLoan = true →
-      ∀ r ∈ e.regions, r = gs.mapRegionSingle ρ ∨ (gs.substSymTy ntc innerTy).containsRegion r = true)
+      (∀ r ∈ e.regions, r = gs.mapRegionSingle ρ ∨ (gs.substSymTy ntc innerTy).containsRegion r = true) ∧
+      (∃ ρ₀ inner₀, e.ty? = some (.ref ρ₀ inner₀ .Shared)))
     (hfreshLoan : Ω.LoanFresh ℓ)
     (hfreshSym : Ω.SymFresh σ_in)
     (hfreshAbs : Ω.AbsIdFresh aid)

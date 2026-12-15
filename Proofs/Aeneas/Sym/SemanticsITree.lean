@@ -87,38 +87,38 @@ end
     AND `pipeAbsIds`'s `(.proj σ_ext ρ)` in `P_ext ρ` to `(.loanInner ℓ_out ρ)` for nested mutable borrows. -/
 def initParamBacks {Eff : Effect.{0}} {krate : Crate} {fd : FunDecl}
     (ctx : PolyTyCtx Eff krate fd) (initRes : InitSymResult) :
-    AbsId → SlotValMap ctx → ITree (termE ⊕ₑ Eff) (SlotValMap ctx) :=
-  let mainBacks := initRes.mainAbsIds.foldl (fun backs (ρ, id_m) =>
+    AbsId → LocalBackClosure ctx :=
+  let mainBacks : AbsId → LocalBackClosure ctx := initRes.mainAbsIds.foldl (fun backs (ρ, id_m) =>
     match initRes.state.findAbs? id_m with
     | none => backs
     | some A_m =>
       let inKeys := A_m.entries.filterMap (inSlotKeyOfEntry? ρ)
       let outKeys := (initRes.extEntries ρ).filterMap (outSlotKeyOfEntry? ρ)
       let pairs := inKeys.zip outKeys
-      let fn : SlotValMap ctx → ITree (termE ⊕ₑ Eff) (SlotValMap ctx) := fun m =>
+      let fn : LocalBackClosure ctx := fun m =>
         pure (pairs.foldl (fun acc ((k_in, ty_in), (k_out, ty_out)) =>
-          match acc.getTyped? k_in ty_in with
+          match m.getTyped? k_in ty_in with
           | some a =>
-            if h : ty_in = ty_out then acc.insertIfAbsent k_out ty_out (cast (congrArg ctx.carrier h) a)
+            if h : ty_in = ty_out then acc.insert k_out ty_out (cast (congrArg ctx.carrier h) a)
             else if he : ty_in.eraseSlotTy = ty_out.eraseSlotTy then
-              acc.insertIfAbsent k_out ty_out (cast (ctx.carrier_eq_of_eraseSlotTy_eq he) a)
+              acc.insert k_out ty_out (cast (ctx.carrier_eq_of_eraseSlotTy_eq he) a)
             else acc
-          | none => acc) m)
-      fun id => if id == id_m then fn else backs id) (fun _ m => pure m)
+          | none => acc) (SlotValMap.empty ctx))
+      fun id => if id == id_m then fn else backs id) (fun _ _ => pure (SlotValMap.empty ctx))
   initRes.pipeAbsIds.foldl (fun backs (ρ, id_p) =>
     let inKeys := (initRes.extEntriesPipe ρ).filterMap (inSlotKeyOfEntry? ρ)
     let outTargets := (initRes.info.sig.inputs.zip initRes.paramVals).flatMap fun (t, v) =>
       nestedParamPipeSlots ρ t v
     let pairs := inKeys.zip outTargets
-    let fn : SlotValMap ctx → ITree (termE ⊕ₑ Eff) (SlotValMap ctx) := fun m =>
+    let fn : LocalBackClosure ctx := fun m =>
       pure (pairs.foldl (fun acc ((k_in, ty_in), (ℓ_out, ty_out)) =>
-        match acc.getTyped? k_in ty_in with
+        match m.getTyped? k_in ty_in with
         | some a =>
-          if h : ty_in = ty_out then acc.insertIfAbsent (.loanInner ℓ_out ρ) ty_out (cast (congrArg ctx.carrier h) a)
+          if h : ty_in = ty_out then acc.insert (.loanInner ℓ_out ρ) ty_out (cast (congrArg ctx.carrier h) a)
           else if he : ty_in.eraseSlotTy = ty_out.eraseSlotTy then
-            acc.insertIfAbsent (.loanInner ℓ_out ρ) ty_out (cast (ctx.carrier_eq_of_eraseSlotTy_eq he) a)
+            acc.insert (.loanInner ℓ_out ρ) ty_out (cast (ctx.carrier_eq_of_eraseSlotTy_eq he) a)
           else acc
-        | none => acc) m)
+        | none => acc) (SlotValMap.empty ctx))
     fun id => if id == id_p then fn else backs id) mainBacks
 
 /-- Like `inSlotKeyOfEntry?`, but for `outlLinks (rs, ρ)` entries `.projLoans σ τ [r]` /
@@ -150,83 +150,100 @@ def partitionExtOutKeys (ρ : RegionVar) (extEntries : List AbsProjEntry) :
   directLoan ++ nonNestedProj ++ nestedProj
 
 mutual
-  def retNestedPipeOutKeysAt (ρ : RegionVar) : SymTy → SymVal → List BackSlotKey
-    | .tuple τs, .tuple vs => retNestedPipeOutKeysAtList ρ τs vs
-    | .box τ, .box v => retNestedPipeOutKeysAt ρ τ v
-    | .pattern τ _, v => retNestedPipeOutKeysAt ρ τ v
+  def retNestedPipeOutKeysAt (innerOrigin : LLBC.Loan → LLBC.Loan) (ρ : RegionVar) :
+      SymTy → SymVal → List BackSlotKey
+    | .tuple τs, .tuple vs => retNestedPipeOutKeysAtList innerOrigin ρ τs vs
+    | .box τ, .box v => retNestedPipeOutKeysAt innerOrigin ρ τ v
+    | .pattern τ _, v => retNestedPipeOutKeysAt innerOrigin ρ τ v
     | .ref ρ' inner .Mut, .borrowMut ℓ_r _ =>
       if ρ != .erased && ρ' != .erased && ρ' != ρ && inner.hasBorrows &&
          inner.nestedMutShapeOk && inner.containsRegion ρ &&
-         (inner.giveBackSlotTy? [ρ]).isSome then [.loanInner ℓ_r ρ]
+         (inner.giveBackSlotTy? [ρ]).isSome then [.loanInner (innerOrigin ℓ_r) ρ]
       else []
     | _, _ => []
 
-  def retNestedPipeOutKeysAtList (ρ : RegionVar) : List SymTy → List SymVal → List BackSlotKey
-    | t :: ts, v :: vs => retNestedPipeOutKeysAt ρ t v ++ retNestedPipeOutKeysAtList ρ ts vs
+  def retNestedPipeOutKeysAtList (innerOrigin : LLBC.Loan → LLBC.Loan) (ρ : RegionVar) :
+      List SymTy → List SymVal → List BackSlotKey
+    | t :: ts, v :: vs => retNestedPipeOutKeysAt innerOrigin ρ t v ++ retNestedPipeOutKeysAtList innerOrigin ρ ts vs
     | _, _ => []
 end
 
-@[simp] theorem retNestedPipeOutKeysAt_unit (ρ : RegionVar) (v : SymVal) :
-    retNestedPipeOutKeysAt ρ .unit v = [] := by
+@[simp] theorem retNestedPipeOutKeysAt_unit (innerOrigin : LLBC.Loan → LLBC.Loan) (ρ : RegionVar) (v : SymVal) :
+    retNestedPipeOutKeysAt innerOrigin ρ .unit v = [] := by
   cases v with | tuple vs => cases vs <;> rfl | _ => rfl
 
 mutual
-  def retOuterToPipeKeysAt (ρ_out ρ_in : RegionVar) : SymTy → SymVal → List BackSlotKey
-    | .tuple τs, .tuple vs => retOuterToPipeKeysAtList ρ_out ρ_in τs vs
-    | .box τ, .box v => retOuterToPipeKeysAt ρ_out ρ_in τ v
-    | .pattern τ _, v => retOuterToPipeKeysAt ρ_out ρ_in τ v
+  def retOuterToPipeKeysAt (innerOrigin : LLBC.Loan → LLBC.Loan := id)
+      (ρ_out ρ_in : RegionVar) : SymTy → SymVal → List BackSlotKey
+    | .tuple τs, .tuple vs => retOuterToPipeKeysAtList innerOrigin ρ_out ρ_in τs vs
+    | .box τ, .box v => retOuterToPipeKeysAt innerOrigin ρ_out ρ_in τ v
+    | .pattern τ _, v => retOuterToPipeKeysAt innerOrigin ρ_out ρ_in τ v
     | .ref ρ' inner .Mut, .borrowMut ℓ_r _ =>
       if ρ' == ρ_out && ρ' != ρ_in && inner.hasBorrows && inner.nestedMutShapeOk &&
          inner.containsRegion ρ_in && (inner.giveBackSlotTy? [ρ_in]).isSome then
-        [.loanInner ℓ_r ρ_in]
+        [.outerToPipe (innerOrigin ℓ_r) ρ_in]
       else []
     | _, _ => []
 
-  def retOuterToPipeKeysAtList (ρ_out ρ_in : RegionVar) : List SymTy → List SymVal → List BackSlotKey
-    | t :: ts, v :: vs => retOuterToPipeKeysAt ρ_out ρ_in t v ++ retOuterToPipeKeysAtList ρ_out ρ_in ts vs
+  def retOuterToPipeKeysAtList (innerOrigin : LLBC.Loan → LLBC.Loan := id)
+      (ρ_out ρ_in : RegionVar) : List SymTy → List SymVal → List BackSlotKey
+    | t :: ts, v :: vs =>
+      retOuterToPipeKeysAt innerOrigin ρ_out ρ_in t v ++
+      retOuterToPipeKeysAtList innerOrigin ρ_out ρ_in ts vs
     | _, _ => []
 end
 
-@[simp] theorem retOuterToPipeKeysAt_unit (ρ_out ρ_in : RegionVar) (v : SymVal) :
-    retOuterToPipeKeysAt ρ_out ρ_in .unit v = [] := by
+@[simp] theorem retOuterToPipeKeysAt_unit (innerOrigin : LLBC.Loan → LLBC.Loan)
+    (ρ_out ρ_in : RegionVar) (v : SymVal) :
+    retOuterToPipeKeysAt innerOrigin ρ_out ρ_in .unit v = [] := by
   cases v with | tuple vs => cases vs <;> rfl | _ => rfl
 
 mutual
-  def routeRetNestedLoans {Eff : Effect.{0}} {krate : Crate} {fd : FunDecl}
-      (ctx : PolyTyCtx Eff krate fd) (ni : List RegionVar) :
+  def routeRetNestedLoansAux {Eff : Effect.{0}} {krate : Crate} {fd : FunDecl}
+      (ctx : PolyTyCtx Eff krate fd) (innerOrigin : LLBC.Loan → LLBC.Loan)
+      (ni : List RegionVar) (m_in : SlotValMap ctx) :
       SymTy → SymVal → SlotValMap ctx → SlotValMap ctx
-    | .tuple τs, .tuple vs, m => routeRetNestedLoansList ctx ni τs vs m
-    | .box τ, .box v, m => routeRetNestedLoans ctx ni τ v m
-    | .pattern τ _, v, m => routeRetNestedLoans ctx ni τ v m
-    | .ref ρ' inner .Mut, .borrowMut ℓ_r _, m =>
+    | .tuple τs, .tuple vs, acc => routeRetNestedLoansAuxList ctx innerOrigin ni m_in τs vs acc
+    | .box τ, .box v, acc => routeRetNestedLoansAux ctx innerOrigin ni m_in τ v acc
+    | .pattern τ _, v, acc => routeRetNestedLoansAux ctx innerOrigin ni m_in τ v acc
+    | .ref ρ' inner .Mut, .borrowMut ℓ_r _, acc =>
       if ρ' != .erased && inner.hasBorrows && inner.nestedMutShapeOk then
-        match m.getTyped? (.loan ℓ_r) inner with
-        | none => m
+        match m_in.getTyped? (.loan ℓ_r) inner with
+        | none => acc
         | some a_outer =>
-          (ni.filter (fun ρ_in => ρ_in != ρ' && inner.containsRegion ρ_in)).foldl (fun acc ρ_in =>
+          (ni.filter (fun ρ_in => ρ_in != ρ' && inner.containsRegion ρ_in)).foldl (fun acc' ρ_in =>
             match inner.giveBackSlotTy? [ρ_in] with
-            | none => acc
+            | none => acc'
             | some slotTy =>
-              match acc.getTyped? (.loanInner ℓ_r ρ_in) slotTy with
-              | some _ => acc
+              match acc'.getTyped? (.outerToPipe (innerOrigin ℓ_r) ρ_in) slotTy with
+              | some _ => acc'
               | none =>
                 match extractGiveBackSlotFromCarrier? ctx ρ_in 32 inner a_outer slotTy with
-                | some a_in => acc.insert (.loanInner ℓ_r ρ_in) slotTy a_in
-                | none => acc) m
-      else m
-    | _, _, m => m
+                | some a_in => acc'.insert (.outerToPipe (innerOrigin ℓ_r) ρ_in) slotTy a_in
+                | none => acc') acc
+      else acc
+    | _, _, acc => acc
 
-  def routeRetNestedLoansList {Eff : Effect.{0}} {krate : Crate} {fd : FunDecl}
-      (ctx : PolyTyCtx Eff krate fd) (ni : List RegionVar) :
+  def routeRetNestedLoansAuxList {Eff : Effect.{0}} {krate : Crate} {fd : FunDecl}
+      (ctx : PolyTyCtx Eff krate fd) (innerOrigin : LLBC.Loan → LLBC.Loan)
+      (ni : List RegionVar) (m_in : SlotValMap ctx) :
       List SymTy → List SymVal → SlotValMap ctx → SlotValMap ctx
-    | t :: ts, v :: vs, m =>
-      routeRetNestedLoansList ctx ni ts vs (routeRetNestedLoans ctx ni t v m)
-    | _, _, m => m
+    | t :: ts, v :: vs, acc =>
+      routeRetNestedLoansAuxList ctx innerOrigin ni m_in ts vs
+        (routeRetNestedLoansAux ctx innerOrigin ni m_in t v acc)
+    | _, _, acc => acc
 end
 
+def routeRetNestedLoans {Eff : Effect.{0}} {krate : Crate} {fd : FunDecl}
+    (ctx : PolyTyCtx Eff krate fd) (ni : List RegionVar)
+    (τ : SymTy) (v : SymVal) (m₀ : SlotValMap ctx)
+    (innerOrigin : LLBC.Loan → LLBC.Loan := id) : SlotValMap ctx :=
+  routeRetNestedLoansAux ctx innerOrigin ni m₀ τ v (SlotValMap.empty ctx)
+
 @[simp] theorem routeRetNestedLoans_unit {Eff : Effect.{0}} {krate : Crate} {fd : FunDecl}
-    (ctx : PolyTyCtx Eff krate fd) (ni : List RegionVar) (v : SymVal) (m : SlotValMap ctx) :
-    routeRetNestedLoans ctx ni .unit v m = m := by
+    (ctx : PolyTyCtx Eff krate fd) (ni : List RegionVar) (v : SymVal) (m : SlotValMap ctx)
+    (innerOrigin : LLBC.Loan → LLBC.Loan := id) :
+    routeRetNestedLoans ctx ni .unit v m innerOrigin = SlotValMap.empty ctx := by
   cases v with | tuple vs => cases vs <;> rfl | _ => rfl
 
 /-- Order `A_out_ret` input keys as `directLoanKeys ++ nonNestedProjKeys ++ nestedProjKeys`,
@@ -248,32 +265,43 @@ def partitionRetInKeys (ρ : RegionVar) (retEntries : List AbsProjEntry) :
   directLoan ++ nonNestedProj ++ nestedProj
 
 /-- Extract ordered input `BackSlotKey`s from `spec.inEntries`, matching `[r]` on `outlLinks`
-    entries and reordering `A_out_ret` so `.loan` keys precede non-nested and nested `.proj` keys. -/
+    entries and ordering `A_out_ret` in exact `mutBorrowSlotTysAt ++ nestedMutInnerSlotsAt` slot order. -/
 def finalSpecInKeys (info : InferredSigSlots) (ρ : RegionVar) (isPipe : Bool)
-    (inEntries : List AbsProjEntry) : List BackSlotKey :=
+    (inEntries : List AbsProjEntry) (retVal? : Option SymVal := none)
+    (innerOrigin : LLBC.Loan → LLBC.Loan := id) : List BackSlotKey :=
   if isPipe then
     let baseKeys := (inEntries.filterMap (finalInSlotKeyOfEntry? ρ)).map Prod.fst
-    let outerInSlots := ((info.sig.outerRegionsOfInner ρ).filter (info.sig.activeRegions.contains ·)).flatMap
-      (fun ρ' => info.sig.output.dagOuterEdgeSlotTysFor ρ' ρ)
-    let outerInKeys := (List.range outerInSlots.length).map (BackSlotKey.callWire 0 777777)
+    let outerInKeys := match retVal? with
+      | some v_ret =>
+        ((info.sig.outerRegionsOfInner ρ).filter (info.sig.activeRegions.contains ·)).flatMap
+          (fun ρ' => retOuterToPipeKeysAt innerOrigin ρ' ρ info.sig.output v_ret)
+      | none => []
     baseKeys ++ outerInKeys
   else
     let allKeys := inEntries.filterMap (finalInSlotKeyOfEntry? ρ)
     let n_links := (if info.sig.nestedInnerRegions.contains ρ then (info.remSlotTysFor ρ).length else 0) +
       (outlInSlotTysAt info ρ).length
     let n_ret := allKeys.length - n_links
-    let retEntries := (inEntries.filter (fun e => (finalInSlotKeyOfEntry? ρ e).isSome)).take n_ret
-    let retPart := partitionRetInKeys ρ retEntries
-    (retPart ++ allKeys.drop n_ret).map Prod.fst
+    let retKeys := match retVal? with
+      | some v_ret =>
+        callDirectMutKeysAt ρ info.sig.output v_ret ++
+        callProjMutKeysAt ρ info.sig.output v_ret ++
+        (if info.sig.nestedInnerRegions.contains ρ then callNestedMutInnerKeysAt ρ info.sig.output v_ret else [])
+      | none =>
+        let retEntries := (inEntries.filter (fun e => (finalInSlotKeyOfEntry? ρ e).isSome)).take n_ret
+        (partitionRetInKeys ρ retEntries).map Prod.fst
+    retKeys ++ (allKeys.drop n_ret).map Prod.fst
 
 /-- Extract ordered output `BackSlotKey`s from `spec.outEntries`, ordering `A_ext` as
     `directLoanKeys ++ nonNestedProjKeys ++ nestedProjKeys`, wiring returned nested muts
-    via `.loanInner ℓ_r ρ`, and preserving trailing `pipeLinks`/`outlLinks`. -/
+    via `.loanInner (innerOrigin ℓ_r) ρ` / `.outerToPipe (innerOrigin ℓ_r) ρ_in`, and preserving
+    trailing `pipeLinks`/`outlLinks`. -/
 def finalSpecOutKeys (initRes : InitSymResult) (ρ : RegionVar) (isPipe : Bool)
-    (outEntries : List AbsProjEntry) (retVal? : Option SymVal := none) : List BackSlotKey :=
+    (outEntries : List AbsProjEntry) (retVal? : Option SymVal := none)
+    (innerOrigin : LLBC.Loan → LLBC.Loan := id) : List BackSlotKey :=
   if isPipe then
     let retNestKeys := match retVal? with
-      | some v_ret => retNestedPipeOutKeysAt ρ initRes.info.sig.output v_ret
+      | some v_ret => retNestedPipeOutKeysAt innerOrigin ρ initRes.info.sig.output v_ret
       | none => []
     let remKeys := (outEntries.filterMap (outSlotKeyOfEntry? ρ)).map Prod.fst
     retNestKeys ++ remKeys
@@ -291,7 +319,7 @@ def finalSpecOutKeys (initRes : InitSymResult) (ρ : RegionVar) (isPipe : Bool)
       | some v_ret =>
         (initRes.info.sig.nestedInnerRegions.filter (fun ρ_in =>
           (initRes.info.sig.outerRegionsOfInner ρ_in).contains ρ)).flatMap fun ρ_in =>
-            retOuterToPipeKeysAt ρ ρ_in initRes.info.sig.output v_ret
+            retOuterToPipeKeysAt innerOrigin ρ ρ_in initRes.info.sig.output v_ret
       | none => []
     extPart.map Prod.fst ++ outerToPipeKeys ++ (allKeys.drop n_ext).map Prod.fst
 
@@ -305,15 +333,16 @@ def synthesizeSlotClosure {Eff : Effect.{0}} {krate : Crate} {fd : FunDecl}
     match contract.backClosures.find? (fun s => s.region == ρ && s.isPipe == isPipe) with
     | none => Aeneas.ITree.ub "missing BackClosureSpec"
     | some spec =>
-      let inKeys := finalSpecInKeys contract.info ρ isPipe spec.inEntries
-      let outKeys := finalSpecOutKeys initRes ρ isPipe spec.outEntries (some contract.retVal)
-      match writeSlotKeysRightProd ctx env_end.slots inKeys inSlots a_in with
+      let inKeys := finalSpecInKeys contract.info ρ isPipe spec.inEntries (some contract.retVal) env_end.innerOrigin
+      let outKeys := finalSpecOutKeys initRes ρ isPipe spec.outEntries (some contract.retVal) env_end.innerOrigin
+      match writeSlotKeysRightProd ctx (SlotValMap.empty ctx) inKeys inSlots a_in with
       | none => Aeneas.ITree.ub "final back input slot arity mismatch"
       | some m₀ => do
-        let m₀' := routeRetNestedLoans ctx contract.info.sig.nestedInnerRegions
-          contract.info.sig.output contract.retVal m₀
-        let m₁ ← env_end.backs spec.absId m₀'
-        match readSlotKeysRightProd? ctx m₁ outKeys outSlots with
+        let m_out ← env_end.backs spec.absId m₀
+        let m_final := if isPipe then m_out
+          else m_out.union (routeRetNestedLoans ctx contract.info.sig.nestedInnerRegions
+                 contract.info.sig.output contract.retVal m₀ env_end.innerOrigin)
+        match readSlotKeysRightProd? ctx m_final outKeys outSlots with
         | none => Aeneas.ITree.ub "final back output slot missing"
         | some a_out => pure a_out
 
@@ -450,7 +479,8 @@ structure BorrowChecksCharonGen {Eff : Effect.{0}} (krate : Crate) (fd : FunDecl
         FinalRetExtract krate opaqueAdts fd ctx sglob Ω_end contract valOf ∧
         ∀ (args : ParamTuple krate fd tyCarriers constVals dicts adtMap aliasFuel)
           (env₀ : SymExecEnv ctx),
-          env₀.slots = SlotValMap.empty ctx →
+          env₀.innerOrigin = id →
+          env₀.usedOrigins = initRes.state.allLoans →
           env₀.backs = initParamBacks ctx initRes →
           (∃ hinf : inferSigSlots? krate aliasFuel fd = some initRes.info,
             InitParamEnv krate opaqueAdts ctx sglob initRes.state initRes.info initRes.paramVals
@@ -497,8 +527,9 @@ structure BorrowChecksDropGlue {Eff : Effect.{0}} (krate : Crate) (fd : FunDecl)
           Ω₀ sb.body.statements (SymPost.ofRet Ω_end) it ∧
         FinalSymDropGlue ty ptrLoan v_init Ω_end ∧
         ∀ (a_self : ctx.carrier ty) (env₀ : SymExecEnv ctx),
-          env₀.slots = SlotValMap.empty ctx →
-          env₀.backs = (fun _ m => pure m) →
+          env₀.innerOrigin = id →
+          env₀.usedOrigins = Ω₀.allLoans →
+          env₀.backs = (fun _ _ => pure (SlotValMap.empty ctx)) →
           EvalSymVal krate opaqueAdts ctx sglob Ω₀ env₀.vals v_init ty a_self →
           dropModel tyCarriers constVals layouts dicts a_self =
             (it env₀ >>= fun | .ret _ => pure () | _ => Aeneas.ITree.ub "non-return exit in drop_glue")

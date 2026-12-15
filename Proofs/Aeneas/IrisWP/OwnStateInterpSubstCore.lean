@@ -1211,6 +1211,10 @@ mutual
     | _, _, _, .boxDerefPtr heqTy heq, _ => by simp only [SymVal.substLoan]; exact .boxDerefPtr heqTy heq
     | _, _, _, .sym hget heqTy heq, _ => by simp only [SymVal.substLoan]; exact .sym hget heqTy heq
     | _, _, _, .symB hget heqTy heq, _ => by simp only [SymVal.substLoan]; exact .symB hget heqTy heq
+    | _, _, _, .symSliceAsArray hget heqTy heq, _ => by
+      simp only [SymVal.substLoan]; exact .symSliceAsArray hget heqTy heq
+    | _, _, _, .symBSliceAsArray hget heqTy heq, _ => by
+      simp only [SymVal.substLoan]; exact .symBSliceAsArray hget heqTy heq
     | _, _, _, .box hinner, hfr => by
       simp only [SymVal.substLoan]
       exact .box (EvalSymVal_substLoan ℓ_new ℓ_old huniq hfresh hstat hno_old_stat hinner
@@ -1247,6 +1251,10 @@ mutual
       have hne : ℓ ≠ ℓ_old := fun heq => by subst heq; rw [hno_old_stat] at hst_get; cases hst_get
       simp only [SymVal.substLoan, beq_false_of_ne hne, Bool.false_eq_true, ↓reduceIte]
       exact .borrowShrStatic hsglob hloan heqTy heq
+    | _, _, _, .borrowShrDynStatic (ℓ := ℓ) hst_get hnotGlob hget heqTy heq, _ => by
+      have hne : ℓ ≠ ℓ_old := fun heq => by subst heq; rw [hno_old_stat] at hst_get; cases hst_get
+      simp only [SymVal.substLoan, beq_false_of_ne hne, Bool.false_eq_true, ↓reduceIte]
+      exact .borrowShrDynStatic (by simpa [SymState.getStaticLoan?, SymState.substLoan] using hst_get) hnotGlob hget heqTy heq
     | _, _, _, .loanShr hsnap, hfr => by
       have h1 := hfr.1; have h2 := hfr.2
       simp only [SymVal.containsLoanShr, Bool.or_eq_false_iff] at h1
@@ -1709,8 +1717,10 @@ private theorem osib_containsSymB_false_of_hasNoSymB :
 termination_by v => sizeOf v
 
 private theorem osib_substLoan_slice_match_iff (ℓ_new ℓ_old : LLBC.Loan) (v : SymVal) (N : Nat) :
-    (match v.substLoan ℓ_new ℓ_old with | .slice _ es => es.length = N | _ => False) ↔
-      (match v with | .slice _ es => es.length = N | _ => False) := by
+    (match v.substLoan ℓ_new ℓ_old with
+      | .slice _ es => es.length = N | .sym _ _ | .symB _ _ | .ignored _ => True | _ => False) ↔
+      (match v with
+      | .slice _ es => es.length = N | .sym _ _ | .symB _ _ | .ignored _ => True | _ => False) := by
   cases v <;> simp [SymVal.substLoan]
 
 private theorem osib_ownVal_substLoan_noSymB (env : HiTypeEnv T GF Eff pc)
@@ -2102,6 +2112,16 @@ mutual
           refine (OwnValLoanFrac_slice_iff env L' Γ (Γ_symB.substLoan ℓ_new ℓ_old) S γt F'
             elemTy elemTy' (es.map (SymVal.substLoan ℓ_new ℓ_old)) vs).trans ?_
           refine .trans ?_ (OwnValLoanFrac_slice_iff env L Γ Γ_symB S γt F elemTy elemTy' es vs).symm
+          simp only [List.length_map]
+          exact BI.sep_congr .rfl (osib_ownValList_substLoan_symB_aux env L L' Γ Γ_symB S γt ℓ_new ℓ_old
+            hL_new hL_ne F F' 0 es (List.replicate es.length elemTy') vs hm hfrB hF)
+        | _ => unfold OwnValLoanFrac; rw [ownValLoanFracCore.eq_def, ownValLoanFracCore.eq_def]; exact .rfl
+      | array elemTy' len =>
+        cases v_llbc with
+        | array vs =>
+          refine (OwnValLoanFrac_slice_at_array_iff env L' Γ (Γ_symB.substLoan ℓ_new ℓ_old) S γt F'
+            elemTy elemTy' (es.map (SymVal.substLoan ℓ_new ℓ_old)) len vs).trans ?_
+          refine .trans ?_ (OwnValLoanFrac_slice_at_array_iff env L Γ Γ_symB S γt F elemTy elemTy' es len vs).symm
           simp only [List.length_map]
           exact BI.sep_congr .rfl (osib_ownValList_substLoan_symB_aux env L L' Γ Γ_symB S γt ℓ_new ℓ_old
             hL_new hL_ne F F' 0 es (List.replicate es.length elemTy') vs hm hfrB hF)

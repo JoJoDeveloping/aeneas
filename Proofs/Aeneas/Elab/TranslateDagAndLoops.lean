@@ -167,6 +167,79 @@ private def tdlDestPlaceOfStmt? : Statement → Option MiniRust.LLBC.Place
   | .Call _ dest _ => some dest
   | _ => none
 
+mutual
+  private def tdlCollectMoveToAnonSteps? (krate : Crate) (opaqueAdts : List TypeDeclId)
+      (aliasFuel : Nat) (h : SymHole) (v : SymVal) (ty : SymTy) (nextU : LLBC.Unnamed) :
+      Option (List StateRelStep × SymVal × LLBC.Unnamed) :=
+    if !v.hasBorrows then some ([], v, nextU)
+    else if (mutBorrowsInVal v).isEmpty || (v.isMoveToAnonModeBOk && ty.isMoveToAnonModeBTy) then
+      some ([.moveToAnon h nextU ty], .bot ty, nextU + 1)
+    else match v, ty with
+    | .box inner, .box innerTy =>
+      (tdlCollectMoveToAnonSteps? krate opaqueAdts aliasFuel (h.comp (.box .hole)) inner innerTy nextU).map
+        fun (tr, inner', u') => (tr, .box inner', u')
+    | .tuple fs, .tuple ts =>
+      if fs.length != ts.length then none
+      else
+        (tdlCollectMoveToAnonList? krate opaqueAdts aliasFuel
+          (fun pre post => h.comp (.tuple pre .hole post)) [] fs ts nextU).map
+          fun (tr, fs', u') => (tr, .tuple fs', u')
+    | .tuple fs, .adt id rs ts cs trs =>
+      match structAdtFields? krate opaqueAdts id rs ts cs trs aliasFuel with
+      | some (none, fieldTys) =>
+        if fs.length != fieldTys.length then none
+        else
+          (tdlCollectMoveToAnonList? krate opaqueAdts aliasFuel
+            (fun pre post => h.comp (.tuple pre .hole post)) [] fs fieldTys nextU).map
+            fun (tr, fs', u') => (tr, .tuple fs', u')
+      | _ => none
+    | .variant tid vid disc fs, .adt id rs ts cs trs =>
+      if tid != id then none
+      else match enumAdtVariantFields? krate opaqueAdts id rs ts cs trs vid (some disc) aliasFuel with
+      | some (_, fieldTys) =>
+        if fs.length != fieldTys.length then none
+        else
+          (tdlCollectMoveToAnonList? krate opaqueAdts aliasFuel
+            (fun pre post => h.comp (.variant tid vid disc pre .hole post)) [] fs fieldTys nextU).map
+            fun (tr, fs', u') => (tr, .variant tid vid disc fs', u')
+      | none => none
+    | .array elemTy fs, .array elemTy' _ =>
+      (tdlCollectMoveToAnonArr? krate opaqueAdts aliasFuel
+        (fun pre post => h.comp (.array elemTy pre .hole post)) [] fs elemTy' nextU).map
+        fun (tr, fs', u') => (tr, .array elemTy fs', u')
+    | _, _ => none
+  termination_by sizeOf v
+  decreasing_by
+    all_goals (simp_wf; try omega)
+
+  private def tdlCollectMoveToAnonList? (krate : Crate) (opaqueAdts : List TypeDeclId)
+      (aliasFuel : Nat) (mkH : List SymVal → List SymVal → SymHole)
+      (revPre : List SymVal) :
+      List SymVal → List SymTy → LLBC.Unnamed → Option (List StateRelStep × List SymVal × LLBC.Unnamed)
+    | [], [], nextU => some ([], [], nextU)
+    | f :: fs, t :: ts, nextU => do
+      let (stps1, f', nextU1) ← tdlCollectMoveToAnonSteps? krate opaqueAdts aliasFuel
+        (mkH revPre.reverse fs) f t nextU
+      let (stps2, fs', nextU2) ← tdlCollectMoveToAnonList? krate opaqueAdts aliasFuel mkH
+        (f' :: revPre) fs ts nextU1
+      return (stps1 ++ stps2, f' :: fs', nextU2)
+    | _, _, _ => none
+  termination_by fs => sizeOf fs
+
+  private def tdlCollectMoveToAnonArr? (krate : Crate) (opaqueAdts : List TypeDeclId)
+      (aliasFuel : Nat) (mkH : List SymVal → List SymVal → SymHole)
+      (revPre : List SymVal) :
+      List SymVal → SymTy → LLBC.Unnamed → Option (List StateRelStep × List SymVal × LLBC.Unnamed)
+    | [], _, nextU => some ([], [], nextU)
+    | f :: fs, elemTy, nextU => do
+      let (stps1, f', nextU1) ← tdlCollectMoveToAnonSteps? krate opaqueAdts aliasFuel
+        (mkH revPre.reverse fs) f elemTy nextU
+      let (stps2, fs', nextU2) ← tdlCollectMoveToAnonArr? krate opaqueAdts aliasFuel mkH
+        (f' :: revPre) fs elemTy nextU1
+      return (stps1 ++ stps2, f' :: fs', nextU2)
+  termination_by fs => sizeOf fs
+end
+
 private def tdlSynthMoveToAnonPreRel? (krate : Crate) (opaqueAdts : List TypeDeclId)
     (aliasFuel : Nat) (Ω : SymState) (s : Statement) : Option (SymState × List StateRelStep) :=
   match tdlDestPlaceOfStmt? s with
@@ -183,11 +256,13 @@ private def tdlSynthMoveToAnonPreRel? (krate : Crate) (opaqueAdts : List TypeDec
         | some v_old, some ty =>
           if v_old.hasBorrows && !v_old.isBot && !v_old.hasOuterLoan &&
              !h.insideBorrowMut && !h.insideLoanShr then
-            let step := StateRelStep.moveToAnon h Ω.freshAnon ty
-            let tr := [step]
-            if tebCheckStateRelTraceAgree? krate opaqueAdts aliasFuel Ω tr then
-              (checkStateRelTraceWithEnv? krate opaqueAdts aliasFuel Ω tr).map (·, tr)
-            else none
+            match tdlCollectMoveToAnonSteps? krate opaqueAdts aliasFuel h v_old ty Ω.freshAnon with
+            | some (tr, _, _) =>
+              if tr.isEmpty then none
+              else if tebCheckStateRelTraceAgree? krate opaqueAdts aliasFuel Ω tr then
+                (checkStateRelTraceWithEnv? krate opaqueAdts aliasFuel Ω tr).map (·, tr)
+              else none
+            | none => none
           else none
         | _, _ => none
 
@@ -321,33 +396,33 @@ private def tdlCheckReturnSummary? (krate : Crate) (opaqueAdts : List TypeDeclId
   (tdlSynthRetCert? krate opaqueAdts aliasFuel initRes? Ω).isSome ||
   (synthReturnTeardown? krate opaqueAdts Ω 8 64).isSome
 
-private def evalLoopSummaryIntArms?
+private def evalLoopSummaryIntArms? (krate : Crate)
     (evalBlk : SymState → List Statement → Option (LoopBodySummary × Option SymState))
     (allBranches : List Block) (Ω₁ : SymState) :
     List (ConstExpr × Nat) → Option (LoopBodySummary × List (Option SymState))
   | [] => some ({ contStates := [], brk0States := [] }, [])
   | (c, brIdx) :: rest =>
-    match constExprMatchInt? c, allBranches[brIdx]? with
+    match constExprMatchInt? krate c, allBranches[brIdx]? with
     | some _, some blk =>
-      match evalBlk Ω₁ blk.statements, evalLoopSummaryIntArms? evalBlk allBranches Ω₁ rest with
+      match evalBlk Ω₁ blk.statements, evalLoopSummaryIntArms? krate evalBlk allBranches Ω₁ rest with
       | some (s1, e1?), some (sRest, esRest) =>
         some ({ contStates := s1.contStates ++ sRest.contStates,
                 brk0States := s1.brk0States ++ sRest.brk0States }, e1? :: esRest)
       | _, _ => none
     | _, _ => none
 
-private def evalLoopSummaryEnumArms?
+private def evalLoopSummaryEnumArms? (krate : Crate)
     (evalBlk : SymState → List Statement → Option (LoopBodySummary × Option SymState))
     (dataBranches : List (ConstExpr × Nat)) (fallback : Nat) (allBranches : List Block) :
     List ExpandEnumBranch → Option (LoopBodySummary × List (Option SymState))
   | [] => some ({ contStates := [], brk0States := [] }, [])
   | br :: rest =>
     let idx := switchTargetIdx dataBranches fallback fun c =>
-      match constExprMatchInt? c with | some n => n == br.disc | none => false
+      match constExprMatchInt? krate c with | some n => n == br.disc | none => false
     match allBranches[idx]? with
     | some blk =>
       match evalBlk br.state blk.statements,
-            evalLoopSummaryEnumArms? evalBlk dataBranches fallback allBranches rest with
+            evalLoopSummaryEnumArms? krate evalBlk dataBranches fallback allBranches rest with
       | some (s1, e1?), some (sRest, esRest) =>
         some ({ contStates := s1.contStates ++ sRest.contStates,
                 brk0States := s1.brk0States ++ sRest.brk0States }, e1? :: esRest)
@@ -416,7 +491,7 @@ private def evalLoopSummaryAux? (krate : Crate) (opaqueAdts : List TypeDeclId) (
           match dagPrep_evalOperand? krate opaqueAdts aliasFuel Ω₀ data.scrutinee with
           | some (.bool b, .scalar .Bool, Ω₁) =>
             let idx := switchTargetIdx data.branches data.fallback fun c =>
-              match constExprMatchInt? c with | some n => (n != 0) == b | none => false
+              match constExprMatchInt? krate c with | some n => n == (if b then 1 else 0) | none => false
             match branches[idx]? with
             | some blk =>
               (evalSub Ω₁ blk.statements).bind fun (aSum, aEnd?) =>
@@ -444,7 +519,7 @@ private def evalLoopSummaryAux? (krate : Crate) (opaqueAdts : List TypeDeclId) (
                     if !valMatchesErasedTy krate opaqueAdts (.variant tyId vid disc fs) adtTy then none
                     else
                       let idx := switchTargetIdx data.branches data.fallback fun c =>
-                        match constExprMatchInt? c with | some n => n == disc | none => false
+                        match constExprMatchInt? krate c with | some n => n == disc | none => false
                       match branches[idx]? with
                       | some blk =>
                         (evalSub Ω₁ blk.statements).bind fun (aSum, aEnd?) =>
@@ -464,9 +539,9 @@ private def evalLoopSummaryAux? (krate : Crate) (opaqueAdts : List TypeDeclId) (
           match dagPrep_evalOperand? krate opaqueAdts aliasFuel Ω₀ data.scrutinee with
           | some (.sym _ (.scalar .Bool), .scalar .Bool, Ω₁) =>
             let idxT := switchTargetIdx data.branches data.fallback fun c =>
-              match constExprMatchInt? c with | some n => n != 0 | none => false
+              match constExprMatchInt? krate c with | some n => n == 1 | none => false
             let idxF := switchTargetIdx data.branches data.fallback fun c =>
-              match constExprMatchInt? c with | some n => n == 0 | none => false
+              match constExprMatchInt? krate c with | some n => n == 0 | none => false
             match branches[idxT]?, branches[idxF]? with
             | some blkT, some blkF =>
               match evalSub Ω₁ blkT.statements, evalSub Ω₁ blkF.statements with
@@ -490,7 +565,7 @@ private def evalLoopSummaryAux? (krate : Crate) (opaqueAdts : List TypeDeclId) (
           | some (_, .scalar (.Integer _), Ω₁) =>
             match branches[data.fallback]? with
             | some blkD =>
-              match evalLoopSummaryIntArms? evalSub branches Ω₁ data.branches,
+              match evalLoopSummaryIntArms? krate evalSub branches Ω₁ data.branches,
                     evalSub Ω₁ blkD.statements with
               | some (sA, armEnds?), some (sD, defEnd?) =>
                 match tdlJoinSwitchArms? krate opaqueAdts aliasFuel (armEnds? ++ [defEnd?]) with
@@ -522,7 +597,7 @@ private def evalLoopSummaryAux? (krate : Crate) (opaqueAdts : List TypeDeclId) (
                 | some tyId =>
                   match expandSymEnum? krate opaqueAdts Ω₁ (.symHole h_scrut) tyId with
                   | some enumBranches =>
-                    match evalLoopSummaryEnumArms? evalSub data.branches data.fallback branches enumBranches with
+                    match evalLoopSummaryEnumArms? krate evalSub data.branches data.fallback branches enumBranches with
                     | some (sE, armEnds?) =>
                       match tdlJoinSwitchArms? krate opaqueAdts aliasFuel armEnds? with
                       | some (join?, _) =>
@@ -833,7 +908,7 @@ def synthDropGlueCert? (krate : Crate) (fd : FunDecl) (ty : SymTy) (ptrLoan : LL
     | some (certs, none, some preRetState) =>
       let cert : SymDropGlueCert := { stmts := certs, endState := preRetState }
       if checkBorrowChecksDropGlue? krate fd ty ptrLoan v_init Ω₀ opaqueAdts aliasFuel spec cert &&
-         tebCheckDropGlueExtractCompat? krate fd v_init Ω₀ opaqueAdts aliasFuel spec cert then
+         tebCheckDropGlueExtractCompat? krate fd ty v_init Ω₀ opaqueAdts aliasFuel spec cert then
         some cert
       else none
     | _ => none
@@ -843,7 +918,7 @@ theorem synthDropGlueCert?_sound {krate : Crate} {fd : FunDecl} {ty : SymTy} {pt
     {spec : SymOracleSpec} {loopDepth : Nat} {cert : SymDropGlueCert}
     (h : synthDropGlueCert? krate fd ty ptrLoan v_init Ω₀ opaqueAdts aliasFuel spec loopDepth = some cert) :
     checkBorrowChecksDropGlue? krate fd ty ptrLoan v_init Ω₀ opaqueAdts aliasFuel spec cert = true ∧
-    tebCheckDropGlueExtractCompat? krate fd v_init Ω₀ opaqueAdts aliasFuel spec cert = true := by
+    tebCheckDropGlueExtractCompat? krate fd ty v_init Ω₀ opaqueAdts aliasFuel spec cert = true := by
   dsimp only [synthDropGlueCert?] at h
   cases hsb : fd.body with
   | none => rw [hsb] at h; cases h
@@ -1188,7 +1263,7 @@ private example :
     (match synthDropGlueCert? tdlCanEmptyCrate tdlCanDropGlueFd tdlU64Sym 1 (.sym 1 tdlU64Sym) Ω₀ with
      | some cert =>
        checkBorrowChecksDropGlue? tdlCanEmptyCrate tdlCanDropGlueFd tdlU64Sym 1 (.sym 1 tdlU64Sym) Ω₀ [] 64 {} cert &&
-       tebCheckDropGlueExtractCompat? tdlCanEmptyCrate tdlCanDropGlueFd (.sym 1 tdlU64Sym) Ω₀ [] 64 {} cert
+       tebCheckDropGlueExtractCompat? tdlCanEmptyCrate tdlCanDropGlueFd tdlU64Sym (.sym 1 tdlU64Sym) Ω₀ [] 64 {} cert
      | none => false) = true := by
   cbv
 

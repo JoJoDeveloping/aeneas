@@ -45,12 +45,6 @@ variable {T : Type} [Target T] {GF : BundledGFunctors} {hlc : HasLC}
   [LLBCBaseGS GF]
   {Eff : _root_.ITree.Effect.{0}} {pc : ProgCtx T}
 
-omit [InvGS_gen hlc GF] [BasicMemGS T GF] [OutputGS GF] [ThreadStatusGS GF] [ParLockGS GF] [LLBCBaseGS GF] in
-/-- Effect dispatcher mapping a Layer-1 element carrier `α : Type` to `(Val, α = Val, SpinMutexE Val -< Eff)`.
-    Avoids fixing a single `Val` across `∀ tc cv lay d` on polymorphic `SpinMutex<T>` signatures (`[P1-1]`). -/
-abbrev SpinMutexEffDispatch (Eff : _root_.ITree.Effect.{0}) :=
-  ∀ α : Type, Option (Σ Val : Type, PLift (α = Val) × (SpinMutexE Val -< Eff))
-
 omit [OutputGS GF] [ThreadStatusGS GF] [ParLockGS GF] in
 private theorem smg_carrier_adtMap_eq {krate : Crate} {fd : FunDecl}
     {adtMap : AdtCarrierMap} {aliasFuel : Nat} {l1Env : CrateL1Env Eff krate fd adtMap aliasFuel}
@@ -164,14 +158,52 @@ structure SmgOpaqueBorrowAdtSpec (T : Type) [Target T] (GF : BundledGFunctors) {
 
 def SmgOpaqueBorrowAdtSpec.empty : SmgOpaqueBorrowAdtSpec T GF Eff pc := {}
 
-/-- Pre-`B3a` `OwnStateSpecs.OpaqueBorrowAdtSpec` for `SpinMutexGuard<'a, T>` (`ownAdt?`),
+private def smgCompoundBindToTuple6 (b : CompoundShrPlaceBind T) :
+    MrPlace × LLBC.Loan × Qp × MrValue × _root_.MiniRust.Ty × SymTy :=
+  (b.place, b.loan, b.q, b.mv_in, b.ty_in, b.innerTy)
+
+private def smgCallBindCursorOfOwn (c : CallBindCursor T GF Eff pc) :
+    SmgCallBindCursor T GF Eff pc where
+  mutBinds         := c.mutBinds
+  nestedMutBinds   := c.nestedMutBinds
+  shrBinds         := c.shrBinds
+  compoundShrBinds := fun r => (c.compoundShrBinds r).map smgCompoundBindToTuple6
+  projMutBinds     := c.projMutBinds
+
+private def smgCallBindCursorMergeToOwn (c₀ : CallBindCursor T GF Eff pc)
+    (s : SmgCallBindCursor T GF Eff pc) : CallBindCursor T GF Eff pc where
+  mutBinds           := s.mutBinds
+  nestedMutBinds     := s.nestedMutBinds
+  shrBinds           := s.shrBinds
+  compoundShrBinds   := c₀.compoundShrBinds
+  projMutBinds       := s.projMutBinds
+  nestedProjMutBinds := c₀.nestedProjMutBinds
+
+/-- Convert a `SmgOpaqueBorrowAdtSpec` into `OwnStateSpecs.OpaqueBorrowAdtSpec` so
+    `SmgMainBackClosureSpec` matches `OwnStateSpecs.MainBackClosureSpec` definitionally. -/
+noncomputable def smgToOwnOpaqueSpec (s : SmgOpaqueBorrowAdtSpec T GF Eff pc) :
+    OpaqueBorrowAdtSpec T GF Eff pc where
+  ownAdt? := fun ctx γt id rs ts cs trs a_l1 mv ty_mr cur =>
+    (s.ownAdt? ctx γt id rs ts cs trs a_l1 mv ty_mr (smgCallBindCursorOfOwn cur)).map
+      fun (P, s₁) => (P, smgCallBindCursorMergeToOwn cur s₁)
+  ownProjSlot? := s.ownProjSlot?
+  popAdt? := fun ctx id rs ts cs trs a_l1 cur =>
+    (s.popAdt? ctx id rs ts cs trs a_l1 (smgCallBindCursorOfOwn cur)).map
+      (smgCallBindCursorMergeToOwn cur)
+  ownShrAdt? := fun ctx γt ρ id rs ts cs trs a_l1 b cur =>
+    if b.boxHeap?.isSome then some (iprop(⌜False⌝), cur)
+    else
+      (s.ownShrAdt? ctx γt ρ id rs ts cs trs a_l1 (smgCompoundBindToTuple6 b) (smgCallBindCursorOfOwn cur)).map
+        fun (P, s₁) => (P, smgCallBindCursorMergeToOwn cur s₁)
+
+/-- `OwnStateSpecs.OpaqueBorrowAdtSpec` for `SpinMutexGuard<'a, T>` (`ownAdt?`),
     directly usable against current `OwnStateSpecs.lean`. -/
 noncomputable def spinMutexGuardOpaqueBorrowAdtSpec {H_T : HiTyRel T GF Eff pc}
     (cfg : SpinMutexLayoutCfg T pc H_T) (gcfg : SpinMutexGuardLayoutCfg T cfg)
     (Inv : H_T.HiTy → IProp GF) (γt_canon : LLBCThreadId)
     (mtxSem : SemTyInterp T GF pc) (_br : SpinMutexSemBridge cfg mtxSem)
     (guardId : TypeDeclId) : OpaqueBorrowAdtSpec T GF Eff pc where
-  ownAdt? γt id _rs _ts _cs _trs mv ty_mr cur :=
+  ownAdt? {_ _} _ctx γt id _rs _ts _cs _trs _a_l1 mv ty_mr cur :=
     if id == guardId then
       some (iprop(∃ (q : Qp) (p_mtx : MrPlace) (a : SpinMutexId) (u : LLBCVal) (x : H_T.HiTy),
         ⌜mv = .Tuple [.Ptr p_mtx.ptr] ∧ ty_mr = gcfg.guardTy⌝ ∗
@@ -179,16 +211,18 @@ noncomputable def spinMutexGuardOpaqueBorrowAdtSpec {H_T : HiTyRel T GF Eff pc}
     else none
 
 omit [OutputGS GF] [ThreadStatusGS GF] [ParLockGS GF] in
-/-- Pre-`B3a` helper extracting `spinMutexGuardRel` from `spinMutexGuardOpaqueBorrowAdtSpec`. -/
+/-- Helper extracting `spinMutexGuardRel` from `spinMutexGuardOpaqueBorrowAdtSpec`. -/
 theorem spinMutexGuardOpaqueBorrowAdtSpec_self {H_T : HiTyRel T GF Eff pc}
+    {krate : Crate} {fd : FunDecl} (ctx : PolyTyCtx Eff krate fd)
     (cfg : SpinMutexLayoutCfg T pc H_T) (gcfg : SpinMutexGuardLayoutCfg T cfg)
     (Inv : H_T.HiTy → IProp GF) (γt_canon : LLBCThreadId)
     (mtxSem : SemTyInterp T GF pc) (br : SpinMutexSemBridge cfg mtxSem)
     (guardId : TypeDeclId) (γt : LLBCThreadId) (rs : List RegionVar) (ts : List SymTy)
-    (cs : List Int) (trs : List SymTraitRef) (mv : MrValue) (ty_mr : _root_.MiniRust.Ty)
+    (cs : List Int) (trs : List SymTraitRef) (a_l1 : ctx.carrier (.adt guardId rs ts cs trs))
+    (mv : MrValue) (ty_mr : _root_.MiniRust.Ty)
     (cur : CallBindCursor T GF Eff pc) :
     (spinMutexGuardOpaqueBorrowAdtSpec cfg gcfg Inv γt_canon mtxSem br guardId).ownAdt?
-        γt guardId rs ts cs trs mv ty_mr cur =
+        ctx γt guardId rs ts cs trs a_l1 mv ty_mr cur =
       some (iprop(∃ (q : Qp) (p_mtx : MrPlace) (a : SpinMutexId) (u : LLBCVal) (x : H_T.HiTy),
         ⌜mv = .Tuple [.Ptr p_mtx.ptr] ∧ ty_mr = gcfg.guardTy⌝ ∗
         spinMutexGuardRel cfg Inv γt_canon γt q a u p_mtx x mv), cur) := by
@@ -238,6 +272,7 @@ noncomputable def spinMutexOpaqueHooks {Val : Type} {H_T : HiTyRel T GF Eff pc}
           | _ => cur
         some (iprop(∃ (q : Qp) (p_mtx : MrPlace) (a : SpinMutexId) (u : LLBCVal) (x : H_T.HiTy),
           ⌜g = ⟨a.mutexId, cast hHi_T x⟩ ∧ (requireFullOrZst → q = 1 ∨ cfg.dtSz.bytesNat = 0) ∧
+            SizedPlaceAddrBounds T p_mtx cfg.head.headSizeAndAlign.1 cfg.head.align ∧
             mv = .Tuple [.Ptr p_mtx.ptr] ∧ ty_mr = gcfg.guardTy⌝ ∗
           smgGuardRelOpt useLater cfg Inv γt_canon γt q a u p_mtx x mv), cur₁)
     else if hoid : id = optGuardId then
@@ -254,7 +289,9 @@ noncomputable def spinMutexOpaqueHooks {Val : Type} {H_T : HiTyRel T GF Eff pc}
             if gId == guardId && ρ_a != .erased then (smgPopCallShrBind cur ρ_a).2 else cur
           | _ => cur
         some (iprop(∃ (q : Qp) (p_mtx : MrPlace) (a : SpinMutexId) (u : LLBCVal) (x : H_T.HiTy),
-          ⌜g = ⟨a.mutexId, cast hHi_T x⟩ ∧ mv = .Variant ocfg.someDisc (.Tuple [.Ptr p_mtx.ptr]) ∧ ty_mr = ocfg.optTy⌝ ∗
+          ⌜g = ⟨a.mutexId, cast hHi_T x⟩ ∧
+            SizedPlaceAddrBounds T p_mtx cfg.head.headSizeAndAlign.1 cfg.head.align ∧
+            mv = .Variant ocfg.someDisc (.Tuple [.Ptr p_mtx.ptr]) ∧ ty_mr = ocfg.optTy⌝ ∗
           smgGuardRelOpt useLater cfg Inv γt_canon γt q a u p_mtx x (.Tuple [.Ptr p_mtx.ptr])), cur₁)
     else none
   popAdt? {_ _} ctx id rs ts cs trs a_l1 cur :=
@@ -292,6 +329,7 @@ noncomputable def spinMutexOpaqueHooks {Val : Type} {H_T : HiTyRel T GF Eff pc}
       | some g =>
         some (iprop(∃ (q : Qp) (p_mtx : MrPlace) (a : SpinMutexId) (u : LLBCVal) (x : H_T.HiTy),
           ⌜g = ⟨a.mutexId, cast hHi_T x⟩ ∧ b.2.2.1 = 1 ∧ (q = 1 ∨ cfg.dtSz.bytesNat = 0) ∧
+            SizedPlaceAddrBounds T p_mtx cfg.head.headSizeAndAlign.1 cfg.head.align ∧
             b.2.2.2.1 = .Tuple [.Ptr p_mtx.ptr] ∧ b.2.2.2.2.1 = gcfg.guardTy⌝ ∗
           smgGuardRelOpt useLater cfg Inv γt_canon γt q a u p_mtx x (.Tuple [.Ptr p_mtx.ptr])), cur)
     else none
@@ -402,15 +440,16 @@ noncomputable def smgOwnCallValCore {krate : Crate} {fd : FunDecl}
           else
             match inner with
             | .adt id rs ts cs trs =>
-              iprop(∃ (ty_in : _root_.MiniRust.Ty) (pt : PointeeInfo) (mv_in : MrValue),
+              iprop(∃ (pt : PointeeInfo) (mv_in : MrValue),
                 ⌜mv = .Ptr b.place.ptr ∧ ty_mr = .Ptr (.Ref .Mutable pt) ∧
-                  ty_in.layout? T = some pt.layout ∧ b.place.aligned = true ∧
-                  b.innerTy.hasBorrows = true ∧ env.resolve? b.innerTy = none⌝ ∗
-                (b.loan ↦addr b.place) ∗ live_place_pts T pc.env b.place (.own 1) mv_in ty_in ∗
-                PlaceInboundsFor b.H_in b.place ∗
-                (match ty_in.layout? T with | some (.Sized sz _) => live_place_inbounds T b.place sz | _ => iprop(⌜False⌝)) ∗
+                  b.ty_mr.layout? T = some pt.layout ∧ b.place.aligned = true ∧
+                  b.innerTy = .adt id rs ts cs trs ∧ b.innerTy.hasBorrows = true ∧
+                  env.resolve? b.innerTy = none ∧
+                  b.H_in.semInterp.resolvedTy.ty.layout? T = some pt.layout⌝ ∗
+                (b.loan ↦addr b.place) ∗ live_place_pts T pc.env b.place (.own 1) mv_in b.ty_mr ∗
+                PlaceInboundsForTy T b.ty_mr b.place ∗
                 match opaqueSpec.ownAdt? ctx γt id rs ts cs trs
-                    (cast (ctx.carrier_ref ρ (.adt id rs ts cs trs) .Mut) a_l1) mv_in ty_in cur₁ with
+                    (cast (ctx.carrier_ref ρ (.adt id rs ts cs trs) .Mut) a_l1) mv_in b.ty_mr cur₁ with
                 | some (P_op, _) => P_op
                 | none => iprop(⌜False⌝))
             | _ => iprop(⌜False⌝)
@@ -509,34 +548,43 @@ noncomputable def SmgShrReturnWands {krate : Crate} {fd : FunDecl}
           smgOwnOpaqueShrAdtInputs ctx opaqueSpec binds γt ρ)))
 
 /-- Post-`B3a` Item-6 consuming-`wpWith` `MainBackClosureSpec` (`naPool`, `OwnMainSlotTuple`,
-    `wpWith ... (cl a_in) Ψ_back -∗ |={⊤}=> ∃ a_out, naPool ∗ OwnMainSlotTuple ∗ Ψ_back a_out`). -/
+    `∀ TermPost', ... wpWith ... TermPost' (cl a_in) Ψ_back -∗ |={⊤}=> ∃ a_out, naPool ∗ OwnMainSlotTuple ∗ Ψ_back a_out`). -/
 noncomputable def SmgMainBackClosureSpec {krate : Crate} {fd : FunDecl}
     (env : HiTypeEnv T GF Eff pc) (ctx : PolyTyCtx Eff krate fd) (bridge : HiCarrierBridge env ctx)
-    (_opaqueSpec : SmgOpaqueBorrowAdtSpec T GF Eff pc)
-    (MSpecs : LLBCThreadId → MagicSpecs GF Eff) (TermPost : TerminationInfo → IProp GF)
+    (opaqueSpec : SmgOpaqueBorrowAdtSpec T GF Eff pc)
+    (MSpecs : LLBCThreadId → MagicSpecs GF Eff) (_TermPost : TerminationInfo → IProp GF)
     {info : InferredSigSlots} (binds : SmgCallBinds T GF Eff pc ctx info)
     (retCur : SmgCallBindCursor T GF Eff pc) (wirePreds : DagWirePreds T GF Eff pc ctx)
     (γt : LLBCThreadId) (ρ : RegionVar)
     (cl : BackSlotClosure Eff krate fd ctx.tyCarriers ctx.constVals ctx.dicts
       (mainInSlotTysAt info ρ) (mainOutSlotTysAt info ρ) ctx.adtMap) : IProp GF :=
+  let ownOp := smgToOwnOpaqueSpec opaqueSpec
   let inDirLen := (info.sig.output.directMutSlotTysAt ρ).length
   let inProjLen := (info.sig.output.projMutSlotTysAt ρ).length
+  let inProjOrig := info.sig.output.projMutOrigAdtTysAt ρ
   let inNestLen := (if info.sig.nestedInnerRegions.contains ρ then info.sig.output.nestedMutInnerSlotsAt ρ else []).length
+  let inNestOrig := if info.sig.nestedInnerRegions.contains ρ then info.sig.output.nestedMutOrigInnerTysAt ρ else []
   let outDirLen := (info.sig.inputs.flatMap (SymTy.directMutSlotTysAt ρ)).length
   let outProjLen := (info.sig.inputs.flatMap (SymTy.projMutSlotTysAt ρ)).length
+  let outProjOrig := info.sig.inputs.flatMap (SymTy.projMutOrigAdtTysAt ρ)
   let outNestLen := (if info.sig.nestedInnerRegions.contains ρ then info.sig.inputs.flatMap (SymTy.nestedMutInnerSlotsAt ρ) else []).length
-  iprop(∀ (a_in : rightProdType ((mainInSlotTysAt info ρ).map ctx.carrier))
+  let outNestOrig := if info.sig.nestedInnerRegions.contains ρ then info.sig.inputs.flatMap (SymTy.nestedMutOrigInnerTysAt ρ) else []
+  iprop(∀ (TermPost' : TerminationInfo → IProp GF)
+      (a_in : rightProdType ((mainInSlotTysAt info ρ).map ctx.carrier))
       (Ψ_back : rightProdType ((mainOutSlotTysAt info ρ).map ctx.carrier) → IProp GF),
     NaPool γt (↑unsyncN) -∗
-    OwnMainSlotTuple env ctx bridge γt inDirLen inProjLen inNestLen
-      (retCur.mutBinds ρ) (retCur.nestedMutBinds ρ) (fun τ a => wirePreds.mainInWire ρ τ a)
-      (unpackRightProd ctx (mainInSlotTysAt info ρ) a_in) -∗
-    wpWith (MSpecs γt) ⊤ TermPost (cl a_in) Ψ_back -∗
+    OwnMainSlotTuple env ctx bridge ownOp γt ρ inDirLen inProjLen inNestLen
+      inProjOrig inNestOrig (retCur.mutBinds ρ) (retCur.projMutBinds ρ)
+      (retCur.nestedMutBinds ρ) []
+      (wirePreds.mainInWire ρ) (unpackRightProd ctx (mainInSlotTysAt info ρ) a_in) -∗
+    wpWith (MSpecs γt) ⊤ TermPost' (cl a_in) Ψ_back -∗
     |={⊤}=> ∃ a_out,
       NaPool γt (↑unsyncN) ∗
-      OwnMainSlotTuple env ctx bridge γt outDirLen outProjLen outNestLen
-        (binds.mutBinds ρ) (binds.nestedMutBinds ρ) (fun τ a => wirePreds.mainOutWire ρ τ a)
-        (unpackRightProd ctx (mainOutSlotTysAt info ρ) a_out) ∗
+      OwnMainSlotTuple env ctx bridge ownOp γt ρ outDirLen outProjLen outNestLen
+        outProjOrig outNestOrig (binds.mutBinds ρ) (binds.projMutBinds ρ)
+        (binds.nestedMutBinds ρ) []
+        (wirePreds.mainOutWire ρ) (unpackRightProd ctx (mainOutSlotTysAt info ρ) a_out)
+        (fun r => binds.shrBinds r ++ retCur.shrBinds r) wirePreds.nestedInTicket ∗
       Ψ_back a_out)
 
 /-- Post-`B3a` 1-arg `OwnCallArgs` (`smgPopCallValBindsVal`, 5 empty-queue checks, `smgOwnCallValCore`). -/
@@ -898,7 +946,9 @@ theorem smg_ownCallArgs_1_shr_elim {krate : Crate} {fd : FunDecl}
           binds.shrBinds ρ = [b_mtx] ∧ binds.compoundShrBinds ρ = [] ∧
           b_mtx.place = p_mtx ∧ b_mtx.H_in = H_mtx ∧ b_mtx.q = q ∧ b_mtx.u = u ∧
           (∃ hH : b_mtx.H_in = H_mtx, cast (by rw [hH_mtx]; rfl) (hH ▸ b_mtx.a_hi) = a_id) ∧
-          a_id.mutexId = cast hcar_mtx (cast (ctx.carrier_ref ρ mtxTy .Shared) (cast (by rw [hsigIn]; rfl) binds.a_args))⌝ ∗
+          a_id.mutexId = cast hcar_mtx (cast (ctx.carrier_ref ρ mtxTy .Shared) (cast (by rw [hsigIn]; rfl) binds.a_args)) ∧
+          p_mtx.aligned = true ∧
+          SizedPlaceAddrBounds T p_mtx cfg.head.headSizeAndAlign.1 cfg.head.align⌝ ∗
         (b_mtx.loan ↦addr b_mtx.place) ∗
         (spinMutexHiTyRelWithSem cfg Inv γt_canon mtxSem br).shrHiPlace γt q p_mtx a_id () u ∗
         live_place_inbounds T p_mtx cfg.head.headSizeAndAlign.1 := by
@@ -917,7 +967,7 @@ theorem smg_ownCallArgs_1_shr_elim {krate : Crate} {fd : FunDecl}
       split
       · rename_i hn; rw [hres_mtx] at hn; cases hn
       · rename_i H' h'; rw [hres_mtx] at h'; cases h'
-        iintro ⟨%hH, %⟨hmv, hty, _, _, _, hrel⟩, #Haddr, Hshr, #Hinb⟩
+        iintro ⟨%hH, %⟨hmv, hty, hal_b, _, _, hrel⟩, #Haddr, Hshr, #Hinb⟩
         subst hmv; subst hty
         have hshr_eq : binds.shrBinds ρ = [b] := by
           unfold smgPopCallShrBind SmgCallBinds.toCursor at hpop; dsimp only at hpop
@@ -939,12 +989,14 @@ theorem smg_ownCallArgs_1_shr_elim {krate : Crate} {fd : FunDecl}
         let a_id : SpinMutexId := cast (by rw [hH_mtx]; rfl) a_mtx
         have hmid_eq : a_id.mutexId = cast hcar_mtx (cast (ctx.carrier_ref ρ mtxTy .Shared) (cast (by rw [hsigIn]; rfl) binds.a_args)) :=
           (hbr_mtx _ a_mtx).mp hrel
-        have hinb_conv : PlaceInboundsFor b.H_in b.place ⊢@{IProp GF} live_place_inbounds T b.place cfg.head.headSizeAndAlign.1 := by
+        have hinb_conv : PlaceInboundsFor b.H_in b.place ⊢@{IProp GF}
+            ⌜SizedPlaceAddrBounds T b.place cfg.head.headSizeAndAlign.1 cfg.head.align⌝ ∗
+            live_place_inbounds T b.place cfg.head.headSizeAndAlign.1 := by
           rw [hH, hH_mtx, placeInboundsFor_spinMutex]
-        ihave #Hinb' := hinb_conv $$ Hinb
+        icases hinb_conv $$ Hinb with ⟨%hb_mtx, #Hinb'⟩
         have hshr_conv := smg_shrHiPlace_of_bind cfg Inv γt_canon mtxSem br hH_mtx γt b a_id ⟨hH, rfl⟩
         iexists b, b.q, b.place, a_id, b.u
-        isplitr; · ipureintro; exact ⟨by rw [hpt_mtx], hshr_eq, hcomp_eq, rfl, hH, rfl, rfl, ⟨hH, rfl⟩, hmid_eq⟩
+        isplitr; · ipureintro; exact ⟨by rw [hpt_mtx], hshr_eq, hcomp_eq, rfl, hH, rfl, rfl, ⟨hH, rfl⟩, hmid_eq, hal_b, hb_mtx⟩
         isplitr; · iexact Haddr
         isplitl [Hshr]; · iapply hshr_conv; iexact Hshr
         · iexact Hinb'
@@ -1053,7 +1105,7 @@ theorem spinMutexLock_mode1_postB3a_sig_wp {Val : Type} [subVal : SpinMutexE Val
   icases Hpre with ⟨HownArgs, Hpool_u, Hwp⟩
   icases (smg_ownCallArgs_1_shr_elim env ctx bridge opaqueSpec binds γt args ρ mtxTy hsigIn
       hmtx_nb hcar_mtx hres_mtx cfg gcfg hpt_mtx Inv γt_canon mtxSem br hH_mtx hbr_mtx) $$ HownArgs with
-    ⟨%b_mtx, %q, %p_mtx, %a_id, %u, %⟨hargs_eq, hshr_eq, hcomp_eq, _, _, _, _, _, hmid_eq⟩, #Haddr_b, Hshr, #Hinb⟩
+    ⟨%b_mtx, %q, %p_mtx, %a_id, %u, %⟨hargs_eq, hshr_eq, hcomp_eq, _, _, _, _, _, hmid_eq, _hal_mtx, hb_mtx⟩, #Haddr_b, Hshr, #Hinb⟩
   subst hargs_eq
   let h_ty_res : SpinMutexGuardVal Val =
       (if info.sig.hasNonStaticMutSignature then
@@ -1144,7 +1196,7 @@ theorem spinMutexLock_mode1_postB3a_sig_wp {Val : Type} [subVal : SpinMutexE Val
               spinMutexOpaqueHooks, ↓reduceDIte, cast_eq, hdec_gd, smgGuardRelOpt]
             iexists q, p_mtx, a_id, u, x
             isplitr
-            · ipureintro; refine ⟨?_, False.elim, hrv, trivial⟩; dsimp only [a_gd]; rw [cast_cast, cast_eq]
+            · ipureintro; refine ⟨?_, False.elim, hb_mtx, hrv, trivial⟩; dsimp only [a_gd]; rw [cast_cast, cast_eq]
             · rw [hrv]; iexact Hgd
         · unfold SmgShrReturnWands; rw [hact]
           iapply (BigSepL.bigSepL_singleton (PROP := IProp GF)).mpr
@@ -1320,7 +1372,7 @@ theorem spinMutexTryLock_mode1_postB3a_sig_wp {Val : Type} [subVal : SpinMutexE 
   iunfold smgB3aSigFnSpec at Hpre; icases Hpre with ⟨HownArgs, Hpool_u, Hwp⟩
   icases (smg_ownCallArgs_1_shr_elim env ctx bridge opaqueSpec binds γt args ρ mtxTy hsigIn
       hmtx_nb hcar_mtx hres_mtx cfg gcfg hpt_mtx Inv γt_canon mtxSem br hH_mtx hbr_mtx) $$ HownArgs with
-    ⟨%b_mtx, %q, %p_mtx, %a_id, %u, %⟨hargs_eq, hshr_eq, hcomp_eq, hp_eq, hH_eq, hq_eq, hu_eq, ha_eq, hmid_eq⟩, #Haddr_b, Hshr, #Hinb⟩
+    ⟨%b_mtx, %q, %p_mtx, %a_id, %u, %⟨hargs_eq, hshr_eq, hcomp_eq, hp_eq, hH_eq, hq_eq, hu_eq, ha_eq, hmid_eq, _hal_mtx, hb_mtx⟩, #Haddr_b, Hshr, #Hinb⟩
   subst hargs_eq
   let optSymTy := SymTy.adt optGuardId [] [.adt guardId [ρ] [elemTy] [] []] [] []
   let h_ty_res : Option (SpinMutexGuardVal Val) = (if info.sig.hasNonStaticMutSignature then
@@ -1433,7 +1485,7 @@ theorem spinMutexTryLock_mode1_postB3a_sig_wp {Val : Type} [subVal : SpinMutexE 
           · rw [hcore_eq_helper _ _ hsigOut _ a_out a_opt (cast_heq (congrArg ctx.carrier hsigOut.symm) a_opt), smgOwnCallValCore]
             simp only [h_opt_bor, Bool.not_true, Bool.false_eq_true, ↓reduceIte, opaqueSpec, spinMutexOpaqueHooks,
               hne_ids, ↓reduceDIte, cast_eq, h_some, smgGuardRelOpt]
-            iexists q, p_mtx, a_id, u, x; isplitr; { ipureintro; exact ⟨rfl, hrv, trivial⟩ }; iexact Hgd
+            iexists q, p_mtx, a_id, u, x; isplitr; { ipureintro; exact ⟨rfl, hb_mtx, hrv, trivial⟩ }; iexact Hgd
         · unfold SmgShrReturnWands; rw [hact]
           iapply (BigSepL.bigSepL_singleton (PROP := IProp GF)).mpr
           iintro Hpool_s ⟨Hshr_ret, _⟩
@@ -1579,7 +1631,10 @@ noncomputable def mkSpinMutexLockMode1PostB3aExternSpec
       ∀ (hvalid : ValidHiInst T GF Eff pc krate fd adtMap aliasFuel l1Env) (hadt : hvalid.ctx.adtMap = adtMap)
         (fnName : FnName) (mfn : MiniRust.Function) (rw : SpinMutexGuardConcreteResolved elemTy mtxTy guardId optGuardId hmtx_car hvalid hadt)
         (subVal : SpinMutexE rw.Val -< Eff),
-        ⌜tbl.fnOfKey { funId := funId, env := hvalid.hκ.monoEnv } = some fnName ∧ pc.env.prog.functions.get fnName = some mfn⌝ -∗
+        ⌜tbl.fnOfKey { funId := funId, env := hvalid.hκ.monoEnv } = some fnName ∧
+          pc.env.prog.functions.get fnName = some mfn ∧
+          hvalid.env.resolve? elemTy = some rw.H_T ∧
+          hvalid.env.resolve? mtxTy = some rw.H_mtx⌝ -∗
         ∀ (q : Qp) (p_mtx : MrPlace) (a : SpinMutexId) (u : LLBCVal) (γt_call : LLBCThreadId) (Φ : SpinMutexGuardVal rw.H_T.HiTy → IProp GF),
           letI : SpinMutexE rw.H_T.HiTy -< Eff := sm_cast_subeff rw.hHi_T subVal
           lfn_wp pc TermPost mfn (spinMutexLockWpSpec rw.cfg rw.gcfg rw.Inv rw.γt_canon rw.mtxSem rw.br (MSpecs γt_call) TermPost Φ q p_mtx a u))
@@ -1608,7 +1663,7 @@ noncomputable def mkSpinMutexLockMode1PostB3aExternSpec
       rw.Inv rw.γt_canon rw.mtxSem rw.br rw.hH_mtx rw.hHi_T rw.hbr_mtx rw.decodeGuard? rw.decodeOptGuard? hdec_gd binds mfn)
     iapply hCore $$ [Hsglob Hspecs] %hvalid %hadt %fnName %mfn %rw %subVal []
     · isplitr; · { iexact Hsglob }; iexact Hspecs
-    · ipureintro; exact ⟨hkey, hfn⟩
+    · ipureintro; exact ⟨hkey, hfn, rw.hres_T, rw.hres_mtx⟩
 
 /-- Package Mode-1 `SpinMutex<T>::try_lock(&'0 self) -> Option<SpinMutexGuard<'0, T>>` via
     `SpinMutexEffDispatch` (`[P1-1]`) with 5-arg guarded `hResolved` and arbitrary `Inv`. -/
@@ -1638,7 +1693,10 @@ noncomputable def mkSpinMutexTryLockMode1PostB3aExternSpec
       ∀ (hvalid : ValidHiInst T GF Eff pc krate fd adtMap aliasFuel l1Env) (hadt : hvalid.ctx.adtMap = adtMap)
         (fnName : FnName) (mfn : MiniRust.Function) (rw : SpinMutexGuardConcreteResolved elemTy mtxTy guardId optGuardId hmtx_car hvalid hadt)
         (subVal : SpinMutexE rw.Val -< Eff),
-        ⌜tbl.fnOfKey { funId := funId, env := hvalid.hκ.monoEnv } = some fnName ∧ pc.env.prog.functions.get fnName = some mfn⌝ -∗
+        ⌜tbl.fnOfKey { funId := funId, env := hvalid.hκ.monoEnv } = some fnName ∧
+          pc.env.prog.functions.get fnName = some mfn ∧
+          hvalid.env.resolve? elemTy = some rw.H_T ∧
+          hvalid.env.resolve? mtxTy = some rw.H_mtx⌝ -∗
         ∀ (q : Qp) (p_mtx : MrPlace) (a : SpinMutexId) (u : LLBCVal) (γt_call : LLBCThreadId) (Φ : Option (SpinMutexGuardVal rw.H_T.HiTy) → IProp GF),
           letI : SpinMutexE rw.H_T.HiTy -< Eff := sm_cast_subeff rw.hHi_T subVal
           lfn_wp pc TermPost mfn (spinMutexTryLockWpSpec rw.cfg rw.gcfg rw.ocfg rw.Inv rw.γt_canon rw.mtxSem rw.br (MSpecs γt_call) TermPost Φ q p_mtx a u))
@@ -1667,7 +1725,7 @@ noncomputable def mkSpinMutexTryLockMode1PostB3aExternSpec
       rw.Inv rw.γt_canon rw.mtxSem rw.br rw.hH_mtx rw.hHi_T rw.hbr_mtx rw.decodeGuard? rw.decodeOptGuard? hdec_opt hne_ids binds mfn)
     iapply hCore $$ [Hsglob Hspecs] %hvalid %hadt %fnName %mfn %rw %subVal []
     · isplitr; · { iexact Hsglob }; iexact Hspecs
-    · ipureintro; exact ⟨hkey, hfn⟩
+    · ipureintro; exact ⟨hkey, hfn, rw.hres_T, rw.hres_mtx⟩
 
 end SpinMutexMode1LockSection
 
@@ -1826,6 +1884,7 @@ theorem spinMutexGuardDeref_postB3a_sig_wp {Val : Type}
       have h_op_eq : opaqueSpec.ownShrAdt? ctx γt ρ_g guardId [ρ_a] [elemTy] [] [] a_gd_in b_in cur₁ =
           some (iprop(∃ (q : Qp) (p_mtx : MrPlace) (a : SpinMutexId) (u : LLBCVal) (x : H_T.HiTy),
             ⌜cast hcar_gd a_gd_in = ⟨a.mutexId, cast hHi_T x⟩ ∧ b_in.2.2.1 = 1 ∧ (q = 1 ∨ cfg.dtSz.bytesNat = 0) ∧
+              SizedPlaceAddrBounds T p_mtx cfg.head.headSizeAndAlign.1 cfg.head.align ∧
               b_in.2.2.2.1 = .Tuple [.Ptr p_mtx.ptr] ∧ b_in.2.2.2.2.1 = gcfg.guardTy⌝ ∗
             spinMutexGuardRel cfg Inv γt_canon γt q a u p_mtx x (.Tuple [.Ptr p_mtx.ptr])), cur₁) := by
         simp [opaqueSpec, spinMutexOpaqueHooks, hdec_gd, smgGuardRelOpt]
@@ -1835,7 +1894,7 @@ theorem spinMutexGuardDeref_postB3a_sig_wp {Val : Type}
       rw [smg_ownCallValCore_ref_shr_adt env ctx bridge opaqueSpec γt ρ_g hne_g guardId [ρ_a] [elemTy] [] [] _ mv0 ty0 binds.toCursor hgd_bor, hpop]
       dsimp only; rw [h_op_eq]; dsimp only
       iintro ⟨%gdPt, %⟨hmv0, hty0, _hlay_b, _hal_gd, _her_gd, _hbor_b⟩, #Haddr_gd, Hpts_gd, #Hinb_gd,
-        %q, %p_mtx, %a_id, %u, %x, %⟨hg_eq, hq1, hq_or_zst, hmv_in, hty_in⟩, Hgd⟩
+        %q, %p_mtx, %a_id, %u, %x, %⟨hg_eq, hq1, hq_or_zst, hb_mtx, hmv_in, hty_in⟩, Hgd⟩
       subst hmv0 hty0
       have hcomp_eq : binds.compoundShrBinds ρ_g = [b_in] := by
         unfold smgPopCallCompoundShrBind SmgCallBinds.toCursor at hpop; dsimp only at hpop
@@ -1948,7 +2007,8 @@ theorem spinMutexGuardDeref_postB3a_sig_wp {Val : Type}
                     exact eq_of_heq (((cast_heq hcar_el _).trans ((cast_heq _ _).trans ((cast_heq _ _).trans (cast_heq hcar_el.symm _))))).symm
                   isplitr; · iexact Haddr_ret
                   isplitl [Hshr_dt]; · iexact Hshr_dt
-                  rw [placeInboundsFor_sized_spinMutex_T H_T cfg.hT_lay]; iexact Hinb_dt'
+                  rw [placeInboundsFor_sized_spinMutex_T H_T cfg.hT_lay]
+                  isplitr; · { ipureintro; exact sm_dt_sizedPlaceAddrBounds cfg p_mtx hb_mtx hfit_dt }; iexact Hinb_dt'
             · unfold SmgShrReturnWands
               let W_g : IProp GF := iprop(NaPool γt (↑unsyncN) -∗
                 (([∗list] b_ret ∈ retCur.shrBinds ρ_g,
@@ -1975,6 +2035,7 @@ theorem spinMutexGuardDeref_postB3a_sig_wp {Val : Type}
                 have h_inp_eq : smgOwnOpaqueShrAdtInputs ctx opaqueSpec binds γt ρ_g =
                     iprop(∃ (q' : Qp) (p_m' : MrPlace) (a' : SpinMutexId) (u' : LLBCVal) (x' : H_T.HiTy),
                       ⌜cast hcar_gd a_gd_in = ⟨a'.mutexId, cast hHi_T x'⟩ ∧ (1 : Qp) = 1 ∧ (q' = 1 ∨ cfg.dtSz.bytesNat = 0) ∧
+                        SizedPlaceAddrBounds T p_m' cfg.head.headSizeAndAlign.1 cfg.head.align ∧
                         (.Tuple [.Ptr p_mtx.ptr] : MrValue) = .Tuple [.Ptr p_m'.ptr] ∧ gcfg.guardTy = gcfg.guardTy⌝ ∗
                       spinMutexGuardRel cfg Inv γt_canon γt q' a' u' p_m' x' (.Tuple [.Ptr p_m'.ptr])) := by
                   rw [h_inp]; simp only [opaqueSpec, spinMutexOpaqueHooks, ↓reduceDIte, cast_eq, hdec_gd, smgGuardRelOpt]; rfl
@@ -1984,7 +2045,7 @@ theorem spinMutexGuardDeref_postB3a_sig_wp {Val : Type}
                 · iapply (BigSepL.bigSepL_singleton (PROP := IProp GF)).mpr
                   isplitr; · { iexact Haddr_gd' }; iexact Hgd_pts
                 · rw [h_inp_eq]; iexists q, p_mtx, a_id, u, x
-                  isplitr; · { ipureintro; exact ⟨hg_eq, rfl, hq_or_zst, rfl, rfl⟩ }; iexact Hgd_rel'
+                  isplitr; · { ipureintro; exact ⟨hg_eq, rfl, hq_or_zst, hb_mtx, rfl, rfl⟩ }; iexact Hgd_rel'
               rcases hact with hact_1 | ⟨hne_ag, hact_2⟩
               · rw [hact_1]; iapply (BigSepL.bigSepL_singleton (PROP := IProp GF)).mpr; iapply hW_g; iframe Haddr_gd Hgd_pts Hclose
               · rw [hact_2, BigSepL.bigSepL_cons.to_eq, BigSepL.bigSepL_cons.to_eq]
@@ -2135,7 +2196,10 @@ noncomputable def mkSpinMutexGuardDerefPostB3aExternSpec
     (hCore : sglob.inv ∗ □ ▷ CrateFnSpecsCharon pc tbl TermPost MSpecs krate fnEnv ⊢@{IProp GF}
       ∀ (hvalid : ValidHiInst T GF Eff pc krate fd adtMap aliasFuel l1Env) (hadt : hvalid.ctx.adtMap = adtMap)
         (fnName : FnName) (mfn : MiniRust.Function) (rw : SpinMutexGuardConcreteResolved elemTy mtxTy guardId optGuardId hmtx_car hvalid hadt),
-        ⌜tbl.fnOfKey { funId := funId, env := hvalid.hκ.monoEnv } = some fnName ∧ pc.env.prog.functions.get fnName = some mfn⌝ -∗
+        ⌜tbl.fnOfKey { funId := funId, env := hvalid.hκ.monoEnv } = some fnName ∧
+          pc.env.prog.functions.get fnName = some mfn ∧
+          hvalid.env.resolve? elemTy = some rw.H_T ∧
+          hvalid.env.resolve? mtxTy = some rw.H_mtx⌝ -∗
         ∀ (gdPt : PointeeInfo) (q : Qp) (p_gd p_mtx : MrPlace) (a : SpinMutexId) (u : LLBCVal) (x : rw.H_T.HiTy),
           lfn_wp pc TermPost mfn (spinMutexGuardDerefAuthSpec rw.cfg rw.gcfg rw.Inv rw.γt_canon rw.mtxSem rw.br gdPt q p_gd p_mtx a u x))
     (hResolved : ∀ (hvalid : ValidHiInst T GF Eff pc krate fd adtMap aliasFuel l1Env) (hadt : hvalid.ctx.adtMap = adtMap)
@@ -2160,7 +2224,7 @@ noncomputable def mkSpinMutexGuardDerefPostB3aExternSpec
       rw.Inv rw.γt_canon rw.mtxSem rw.br rw.hHi_T rw.hbr_T rw.hfit_dt rw.decodeGuard? rw.decodeOptGuard? hdec_gd binds mfn)
     iapply hCore $$ [Hsglob Hspecs] %hvalid %hadt %fnName %mfn %rw []
     · isplitr; · { iexact Hsglob }; iexact Hspecs
-    · ipureintro; exact ⟨hkey, hfn⟩
+    · ipureintro; exact ⟨hkey, hfn, rw.hres_T, rw.hres_mtx⟩
 
 end SpinMutexGuardDerefSection
 
@@ -2209,15 +2273,16 @@ private theorem smg_ownCallValCore_ref_mut_adt {krate : Crate} {fd : FunDecl}
       match ob with
       | none => iprop(⌜False⌝)
       | some b =>
-        iprop(∃ (ty_in : _root_.MiniRust.Ty) (pt : PointeeInfo) (mv_in : MrValue),
+        iprop(∃ (pt : PointeeInfo) (mv_in : MrValue),
           ⌜mv = .Ptr b.place.ptr ∧ ty_mr = .Ptr (.Ref .Mutable pt) ∧
-            ty_in.layout? T = some pt.layout ∧ b.place.aligned = true ∧
-            b.innerTy.hasBorrows = true ∧ env.resolve? b.innerTy = none⌝ ∗
-          (b.loan ↦addr b.place) ∗ live_place_pts T pc.env b.place (.own 1) mv_in ty_in ∗
-          PlaceInboundsFor b.H_in b.place ∗
-          (match ty_in.layout? T with | some (.Sized sz _) => live_place_inbounds T b.place sz | _ => iprop(⌜False⌝)) ∗
+            b.ty_mr.layout? T = some pt.layout ∧ b.place.aligned = true ∧
+            b.innerTy = .adt id rs ts cs trs ∧ b.innerTy.hasBorrows = true ∧
+            env.resolve? b.innerTy = none ∧
+            b.H_in.semInterp.resolvedTy.ty.layout? T = some pt.layout⌝ ∗
+          (b.loan ↦addr b.place) ∗ live_place_pts T pc.env b.place (.own 1) mv_in b.ty_mr ∗
+          PlaceInboundsForTy T b.ty_mr b.place ∗
           match opaqueSpec.ownAdt? ctx γt id rs ts cs trs
-              (cast (ctx.carrier_ref ρ (.adt id rs ts cs trs) .Mut) a) mv_in ty_in cur₁ with
+              (cast (ctx.carrier_ref ρ (.adt id rs ts cs trs) .Mut) a) mv_in b.ty_mr cur₁ with
           | some (P_op, _) => P_op
           | none => iprop(⌜False⌝)) := by
   have hmut : (SymTy.ref ρ (.adt id rs ts cs trs) .Mut).hasBorrows = true := by rw [SymTy.hasBorrows.eq_def]
@@ -2226,21 +2291,87 @@ private theorem smg_ownCallValCore_ref_mut_adt {krate : Crate} {fd : FunDecl}
   simp only [hmut, hne_er, Bool.not_true, Bool.false_eq_true, ↓reduceIte, hbor]
 
 omit [OutputGS GF] [ThreadStatusGS GF] [ParLockGS GF] in
-private theorem smg_ownMutBindPlace_none_intro {krate : Crate} {fd : FunDecl}
+private theorem smg_ownNestedMutTarget_adt_opaque {krate : Crate} {fd : FunDecl}
     (env : HiTypeEnv T GF Eff pc) (ctx : PolyTyCtx Eff krate fd) (bridge : HiCarrierBridge env ctx)
-    (γt : LLBCThreadId) (b : MutPlaceBind T GF Eff pc) (slotTy : SymTy) (a_slot : ctx.carrier slotTy)
-    (hnone : env.resolve? b.innerTy = none) (hal : b.place.aligned = true)
-    (mv_in : MrValue) (ty_in : _root_.MiniRust.Ty) :
-    (b.loan ↦addr b.place) ∗ live_place_pts T pc.env b.place (.own 1) mv_in ty_in ∗
-      PlaceInboundsFor b.H_in b.place ⊢@{IProp GF}
-      OwnMutBindPlace env ctx bridge γt b slotTy a_slot := by
-  unfold OwnMutBindPlace; dsimp only; split
-  · iintro ⟨#Haddr, Hpts, #Hinb⟩; iexists mv_in, ty_in
+    (ownOp : OpaqueBorrowAdtSpec T GF Eff pc)
+    (shrPool : RegionVar → List (ShrPlaceBind T GF Eff pc))
+    (mutNestedTicket : RegionVar → LLBC.Loan → Nat → MrPlace → IProp GF)
+    (γt : LLBCThreadId) (ℓ : LLBC.Loan) (fuel : Nat)
+    (id : TypeDeclId) (rs : List RegionVar) (ts : List SymTy) (cs : List Int) (trs : List SymTraitRef)
+    (a_adt : ctx.carrier (.adt id rs ts cs trs)) (mv_in : MrValue) (ty_mr : _root_.MiniRust.Ty)
+    (nextIdx : RegionVar → Nat)
+    (hbor : (SymTy.adt id rs ts cs trs).hasBorrows = true)
+    (P_op : IProp GF) (cur_op : CallBindCursor T GF Eff pc)
+    (hop : ownOp.ownAdt? ctx γt id rs ts cs trs a_adt mv_in ty_mr {} = some (P_op, cur_op)) :
+    ownNestedMutTargetValCore env ctx bridge ownOp shrPool mutNestedTicket γt ℓ (fuel + 1)
+      (.adt id rs ts cs trs) a_adt mv_in ty_mr nextIdx = P_op := by
+  rw [ownNestedMutTargetValCore.eq_def]
+  simp only [hbor, Bool.not_true, Bool.false_eq_true, ↓reduceIte, hop]
+
+omit [OutputGS GF] [ThreadStatusGS GF] [ParLockGS GF] in
+private theorem smg_ownMutBindPlace_adt_opaque_intro {krate : Crate} {fd : FunDecl}
+    (env : HiTypeEnv T GF Eff pc) (ctx : PolyTyCtx Eff krate fd) (bridge : HiCarrierBridge env ctx)
+    (γt : LLBCThreadId) (b : MutPlaceBind T GF Eff pc)
+    (id : TypeDeclId) (rs : List RegionVar) (ts : List SymTy) (cs : List Int) (trs : List SymTraitRef)
+    (slotTy : SymTy) (a_slot : ctx.carrier slotTy)
+    (shrPool : RegionVar → List (ShrPlaceBind T GF Eff pc))
+    (mutNestedTicket : RegionVar → LLBC.Loan → Nat → MrPlace → IProp GF)
+    (ownOp : OpaqueBorrowAdtSpec T GF Eff pc)
+    (hb_eq : b.innerTy = .adt id rs ts cs trs)
+    (hbor : (SymTy.adt id rs ts cs trs).hasBorrows = true)
+    (hnone : env.resolve? b.innerTy = none)
+    (he : slotTy.eraseSlotTy = b.innerTy.eraseSlotTy)
+    (hal : b.place.aligned = true)
+    (mv_in : MrValue) (P_op : IProp GF) (cur_op : CallBindCursor T GF Eff pc)
+    (hop : ownOp.ownAdt? ctx γt id rs ts cs trs
+      (cast (congrArg ctx.carrier hb_eq) (cast (ctx.carrier_eq_of_eraseSlotTy_eq he) a_slot))
+      mv_in b.ty_mr {} = some (P_op, cur_op)) :
+    (b.loan ↦addr b.place) ∗ live_place_pts T pc.env b.place (.own 1) mv_in b.ty_mr ∗
+      PlaceInboundsForTy T b.ty_mr b.place ∗ P_op ⊢@{IProp GF}
+      OwnMutBindPlace env ctx bridge γt b slotTy a_slot shrPool mutNestedTicket ownOp := by
+  rcases b with ⟨b_inner, b_H, b_pl, b_ln, b_ty⟩
+  change b_inner = .adt id rs ts cs trs at hb_eq
+  subst hb_eq
+  change env.resolve? (.adt id rs ts cs trs) = none at hnone
+  change slotTy.eraseSlotTy = (SymTy.adt id rs ts cs trs).eraseSlotTy at he
+  change b_pl.aligned = true at hal
+  change ownOp.ownAdt? ctx γt id rs ts cs trs
+    (cast (ctx.carrier_eq_of_eraseSlotTy_eq he) a_slot) mv_in b_ty {} = some (P_op, cur_op) at hop
+  unfold OwnMutBindPlace
+  split
+  · rename_i H' h'; change env.resolve? (.adt id rs ts cs trs) = some H' at h'; rw [hnone] at h'; cases h'
+  · rw [dite_eq_left he]
+    change _ ⊢ iprop(∃ mv_in' : MrValue,
+      ⌜b_pl.aligned = true⌝ ∗ (b_ln ↦addr b_pl) ∗
+      live_place_pts T pc.env b_pl (.own 1) mv_in' b_ty ∗ PlaceInboundsForTy T b_ty b_pl ∗
+      ownNestedMutTargetValCore env ctx bridge ownOp shrPool mutNestedTicket γt b_ln
+        (31 + 1) (.adt id rs ts cs trs) (cast (ctx.carrier_eq_of_eraseSlotTy_eq he) a_slot) mv_in' b_ty (fun _ => 0))
+    iintro ⟨#Haddr, Hpts, #Hinb, HP⟩
+    iexists mv_in
+    rw [smg_ownNestedMutTarget_adt_opaque env ctx bridge ownOp shrPool mutNestedTicket γt b_ln 31
+      id rs ts cs trs _ mv_in b_ty (fun _ => 0) hbor P_op cur_op hop]
     isplitr; · ipureintro; exact hal
     isplitr; · iexact Haddr
     isplitl [Hpts]; · iexact Hpts
-    iexact Hinb
-  · rename_i h'; rw [hnone] at h'; cases h'
+    isplitr; · iexact Hinb
+    iexact HP
+
+omit [OutputGS GF] [ThreadStatusGS GF] [ParLockGS GF] in
+private theorem smg_ownMainSlotTuple_direct_singleton_mp {krate : Crate} {fd : FunDecl}
+    (env : HiTypeEnv T GF Eff pc) (ctx : PolyTyCtx Eff krate fd) (bridge : HiCarrierBridge env ctx)
+    (ownOp : OpaqueBorrowAdtSpec T GF Eff pc) (γt : LLBCThreadId) (ρ : RegionVar)
+    (dirLen projLen nestLen : Nat) (projOrig nestOrig : List SymTy)
+    (hd1 : dirLen = 1) (hp0 : projLen = 0) (hn0 : nestLen = 0)
+    (hpOrig : projOrig = []) (hnOrig : nestOrig = [])
+    (b : MutPlaceBind T GF Eff pc) (τ : SymTy) (x : ctx.carrier τ)
+    (wirePred : Nat → (τ' : SymTy) → ctx.carrier τ' → IProp GF) :
+    OwnMainSlotTuple env ctx bridge ownOp γt ρ dirLen projLen nestLen projOrig nestOrig
+      [b] [] [] [] wirePred [⟨τ, x⟩] ⊢@{IProp GF}
+      OwnMutBindPlace env ctx bridge γt b τ x (fun _ => []) (fun _ _ _ _ => iprop(emp)) ownOp := by
+  subst hd1; subst hp0; subst hn0; subst hpOrig; subst hnOrig
+  simp only [OwnMainSlotTuple, List.take_succ_cons, List.take_zero, List.drop_succ_cons,
+    List.drop_zero, OwnMutBindSlotsExact]
+  iintro ⟨⟨Hp, _⟩, _⟩; iexact Hp
 
 /-- Direct consuming-`wpWith` lifting (`SmgMainBackClosureSpec`, post-`B3a` Item 6) of
     `spinMutexGuardDerefMutAuthSpec` via `spinMutexGuardDerefMut_hi_back_wp_lfn_wp_of_auth`. -/
@@ -2331,20 +2462,24 @@ theorem spinMutexGuardDerefMut_postB3a_sig_wp {Val : Type}
       subst hargs_eq; irevert Hcore_arg
       rw [smg_ownCallValCore_ref_mut_adt env ctx bridge opaqueSpec γt ρ_g hne_g guardId [ρ_a] [elemTy] [] [] _ mv0 ty0 binds.toCursor hgd_bor, hpop]
       dsimp only
-      iintro ⟨%ty_in, %gdPt, %mv_in, %⟨hmv0, hty0, _hlay_in, hal_gd, _hb_bor, hnone_gd⟩, #Haddr_gd, Hpts_gd, #Hinb_gd_b, Hinb_gd_ty, H_op⟩
+      iintro ⟨%gdPt, %mv_in, %⟨hmv0, hty0, _hlay_in, hal_gd, hb_eq, _hb_bor, hnone_gd, _hlay_Hin⟩, #Haddr_gd, Hpts_gd, #Hinb_gd_ty, H_op⟩
       subst hmv0 hty0
-      have h_op_simpl : opaqueSpec.ownAdt? ctx γt guardId [ρ_a] [elemTy] [] [] a_gd_in mv_in ty_in cur₁ =
+      have h_op_simpl : opaqueSpec.ownAdt? ctx γt guardId [ρ_a] [elemTy] [] [] a_gd_in mv_in b_gd.ty_mr cur₁ =
           some (iprop(∃ (q : Qp) (p_mtx : MrPlace) (a : SpinMutexId) (u : LLBCVal) (x : H_T.HiTy),
             ⌜cast hcar_gd a_gd_in = ⟨a.mutexId, cast hHi_T x⟩ ∧ (True → q = 1 ∨ cfg.dtSz.bytesNat = 0) ∧
-              mv_in = .Tuple [.Ptr p_mtx.ptr] ∧ ty_in = gcfg.guardTy⌝ ∗
+              SizedPlaceAddrBounds T p_mtx cfg.head.headSizeAndAlign.1 cfg.head.align ∧
+              mv_in = .Tuple [.Ptr p_mtx.ptr] ∧ b_gd.ty_mr = gcfg.guardTy⌝ ∗
             spinMutexGuardRel cfg Inv γt_canon γt q a u p_mtx x mv_in),
             if ρ_a != .erased then (smgPopCallShrBind cur₁ ρ_a).2 else cur₁) := by
         simp [opaqueSpec, spinMutexOpaqueHooks, hdec_gd, smgGuardRelOpt]
       irevert H_op; rw [h_op_simpl]; dsimp only
-      iintro ⟨%q, %p_mtx, %a_id, %u, %x, %⟨hg_eq, hq_imp, hmv_in, hty_in⟩, Hgd⟩
-      subst hmv_in hty_in
-      irevert Hinb_gd_ty; try rw [gcfg.hguard_lay]
-      dsimp only; iintro #Hinb_gd
+      iintro ⟨%q, %p_mtx, %a_id, %u, %x, %⟨hg_eq, hq_imp, hb_mtx, hmv_in, hty_in⟩, Hgd⟩
+      subst hmv_in
+      have hinb_gd_live : PlaceInboundsForTy T b_gd.ty_mr b_gd.place ⊢@{IProp GF}
+          live_place_inbounds T b_gd.place (Target.ptrSize T) := by
+        unfold PlaceInboundsForTy; rw [hty_in, gcfg.hguard_lay]; iintro ⟨_, #H⟩; iexact H
+      icases hinb_gd_live $$ Hinb_gd_ty with #Hinb_gd
+      irevert Hpts_gd; rw [hty_in]; iintro Hpts_gd
       have hq_or_zst : q = 1 ∨ cfg.dtSz.bytesNat = 0 := hq_imp trivial
       have hmut_eq : binds.mutBinds ρ_g = [b_gd] := by
         unfold smgPopCallMutBind SmgCallBinds.toCursor at hpop; dsimp only at hpop
@@ -2364,6 +2499,10 @@ theorem spinMutexGuardDerefMut_postB3a_sig_wp {Val : Type}
         cases hlist : binds.mutBinds ρ_g <;> rw [hlist] at hpop <;> cases hpop; simpa using h0
       have hcomp_eq : binds.compoundShrBinds ρ_g = [] := by
         have h0 := (hrem ρ_g).2.2.2.1
+        unfold smgPopCallMutBind SmgCallBinds.toCursor at hpop; dsimp only at hpop
+        cases hlist : binds.mutBinds ρ_g <;> rw [hlist] at hpop <;> cases hpop; exact h0
+      have hproj_eq : binds.projMutBinds ρ_g = [] := by
+        have h0 := (hrem ρ_g).2.2.2.2
         unfold smgPopCallMutBind SmgCallBinds.toCursor at hpop; dsimp only at hpop
         cases hlist : binds.mutBinds ρ_g <;> rw [hlist] at hpop <;> cases hpop; exact h0
       icases (show spinMutexGuardRel cfg Inv γt_canon γt q a_id u p_mtx x (.Tuple [.Ptr p_mtx.ptr]) ⊢@{IProp GF}
@@ -2492,49 +2631,78 @@ theorem spinMutexGuardDerefMut_postB3a_sig_wp {Val : Type}
                     exact eq_of_heq (((cast_heq hcar_el _).trans ((cast_heq _ _).trans ((cast_heq _ _).trans (cast_heq hcar_el.symm _))))).symm
                   isplitr; · iexact Haddr_ret
                   isplitl [Hown_dt]; · iexact Hown_dt
-                  rw [placeInboundsFor_sized_spinMutex_T H_T cfg.hT_lay]; iexact Hinb_dt
+                  rw [placeInboundsFor_sized_spinMutex_T H_T cfg.hT_lay]
+                  isplitr; · { ipureintro; exact sm_dt_sizedPlaceAddrBounds cfg p_mtx hb_mtx hfit_dt }; iexact Hinb_dt
             isplitl [HInv Hclose]
             · -- Consuming-`wpWith` `SmgMainBackClosureSpec` (`post-B3a` Item 6) via `spinMutexGuardDerefMut_hi_back_wp_lfn_wp_of_auth`!
               rw [smg_backTupleSpec_single env ctx bridge opaqueSpec MSpecs TermPost binds retCur ({} : DagWirePreds T GF Eff pc ctx) γt hdag hno_ni bk]
               unfold SmgMainBackClosureSpec
-              iintro %a_in %Ψ_back Hpool_b Hmain_in Hwp_b
+              iintro %TermPost' %a_in %Ψ_back Hpool_b Hmain_in Hwp_b
               have hret_mut : retCur.mutBinds ρ_g = [b_ret] := by simp [retCur]
+              have hret_proj : retCur.projMutBinds ρ_g = [] := rfl
               have hret_nest : retCur.nestedMutBinds ρ_g = [] := rfl
               have hdir_in : (info.sig.output.directMutSlotTysAt ρ_g).length = 1 := by
                 rw [hsigOut, SymTy.directMutSlotTysAt.eq_def]; simp
               have hproj_in : (info.sig.output.projMutSlotTysAt ρ_g).length = 0 := by
                 rw [hsigOut, SymTy.projMutSlotTysAt.eq_def]; rfl
+              have hnest_in : (if info.sig.nestedInnerRegions.contains ρ_g then info.sig.output.nestedMutInnerSlotsAt ρ_g else []).length = 0 := by
+                rw [hno_ni]; rfl
+              have hporig_in : info.sig.output.projMutOrigAdtTysAt ρ_g = [] := by
+                rw [hsigOut, SymTy.projMutOrigAdtTysAt.eq_def]
+              have hnorig_in : (if info.sig.nestedInnerRegions.contains ρ_g then info.sig.output.nestedMutOrigInnerTysAt ρ_g else []) = [] := by
+                rw [hno_ni]; rfl
               have hdir_out : (info.sig.inputs.flatMap (SymTy.directMutSlotTysAt ρ_g)).length = 1 := by
                 simp only [hsigIn, List.flatMap_cons, List.flatMap_nil, List.append_nil]
                 rw [SymTy.directMutSlotTysAt.eq_def]; simp
               have hproj_out : (info.sig.inputs.flatMap (SymTy.projMutSlotTysAt ρ_g)).length = 0 := by
                 simp only [hsigIn, List.flatMap_cons, List.flatMap_nil, List.append_nil]
                 rw [SymTy.projMutSlotTysAt.eq_def]; simp
+              have hnest_out : (if info.sig.nestedInnerRegions.contains ρ_g then info.sig.inputs.flatMap (SymTy.nestedMutInnerSlotsAt ρ_g) else []).length = 0 := by
+                rw [hno_ni]; rfl
+              have hporig_out : info.sig.inputs.flatMap (SymTy.projMutOrigAdtTysAt ρ_g) = [] := by
+                simp only [hsigIn, List.flatMap_cons, List.flatMap_nil, List.append_nil]
+                rw [SymTy.projMutOrigAdtTysAt.eq_def]
+              have hnorig_out : (if info.sig.nestedInnerRegions.contains ρ_g then info.sig.inputs.flatMap (SymTy.nestedMutOrigInnerTysAt ρ_g) else []) = [] := by
+                rw [hno_ni]; rfl
               let a_el : ctx.carrier elemTy := cast (by
                 have hc := ctx.carrier_eq_of_eraseSlotTy_eq (sm_eraseSlotTy_idem elemTy)
                 rw [hmi_eq]; simp [rightProdType]; exact hc) a_in
               have hu_in :
-                  OwnMainSlotTuple env ctx bridge γt
+                  OwnMainSlotTuple env ctx bridge (smgToOwnOpaqueSpec opaqueSpec) γt ρ_g
                     (info.sig.output.directMutSlotTysAt ρ_g).length
                     (info.sig.output.projMutSlotTysAt ρ_g).length
                     (if info.sig.nestedInnerRegions.contains ρ_g then info.sig.output.nestedMutInnerSlotsAt ρ_g else []).length
-                    (retCur.mutBinds ρ_g) (retCur.nestedMutBinds ρ_g) (fun τ a => ({} : DagWirePreds T GF Eff pc ctx).mainInWire ρ_g τ a)
+                    (info.sig.output.projMutOrigAdtTysAt ρ_g)
+                    (if info.sig.nestedInnerRegions.contains ρ_g then info.sig.output.nestedMutOrigInnerTysAt ρ_g else [])
+                    (retCur.mutBinds ρ_g) (retCur.projMutBinds ρ_g) (retCur.nestedMutBinds ρ_g) []
+                    (({} : DagWirePreds T GF Eff pc ctx).mainInWire ρ_g)
                     (unpackRightProd ctx (mainInSlotTysAt info ρ_g) a_in) ⊢@{IProp GF}
-                    OwnMutBindPlace env ctx bridge γt b_ret elemTy.eraseSlotTy (cast (by rw [hmi_eq]; rfl) a_in) := by
-                rw [hdir_in, hproj_in, hno_ni, hret_mut, hret_nest, sm_unpackRightProd_singleton ctx hmi_eq a_in]
-                dsimp only [OwnMainSlotTuple, List.take, List.drop, OwnMutBindSlotsExact, List.length_nil]
-                iintro ⟨⟨Hp, _⟩, _⟩; iexact Hp
+                    OwnMutBindPlace env ctx bridge γt b_ret elemTy.eraseSlotTy (cast (by rw [hmi_eq]; rfl) a_in)
+                      (fun _ => []) (fun _ _ _ _ => iprop(emp)) (smgToOwnOpaqueSpec opaqueSpec) := by
+                rw [hret_mut, hret_proj, hret_nest, sm_unpackRightProd_singleton ctx hmi_eq a_in]
+                exact smg_ownMainSlotTuple_direct_singleton_mp env ctx bridge (smgToOwnOpaqueSpec opaqueSpec) γt ρ_g
+                  _ _ _ _ _ hdir_in hproj_in hnest_in hporig_in hnorig_in b_ret elemTy.eraseSlotTy _ _
               icases hu_in $$ Hmain_in with Hpl_el
-              irevert Hpl_el; unfold OwnMutBindPlace; dsimp only; split
-              · { rename_i hn; rw [hres_T] at hn; cases hn }
-              rename_i H' h'; rw [hres_T] at h'; cases h'
-              have he_el : elemTy.eraseSlotTy.eraseSlotTy = b_ret.innerTy.eraseSlotTy := sm_eraseSlotTy_idem elemTy
-              rw [dite_eq_left he_el]
-              iintro ⟨%v_dt_new, %x_new, %⟨_, hrel_new⟩, _, Hown_new, _⟩
-              have hx_new_eq : cast hHi_T x_new = cast hcar_el a_el := (hbr_T _ x_new).mp (by
-                have ha_eq : cast (ctx.carrier_eq_of_eraseSlotTy_eq he_el) (cast (by rw [hmi_eq]; rfl) a_in) = a_el := by
-                  dsimp only [a_el]; apply eq_of_heq; exact (cast_heq _ _).trans ((cast_heq _ _).trans (cast_heq _ _).symm)
-                rw [← ha_eq]; exact hrel_new)
+              have hown_el_in :
+                  OwnMutBindPlace env ctx bridge γt b_ret elemTy.eraseSlotTy (cast (by rw [hmi_eq]; rfl) a_in)
+                    (fun _ => []) (fun _ _ _ _ => iprop(emp)) (smgToOwnOpaqueSpec opaqueSpec) ⊢@{IProp GF}
+                    ∃ (v_dt_new : LLBCVal) (x_new : H_T.HiTy),
+                      ⌜cast hHi_T x_new = cast hcar_el a_el⌝ ∗
+                      H_T.ownHiPlace γt p_dt x_new v_dt_new := by
+                unfold OwnMutBindPlace; split
+                · rename_i H' h'; change env.resolve? elemTy = some H' at h'; rw [hres_T] at h'; cases h'
+                  have he_el : elemTy.eraseSlotTy.eraseSlotTy = b_ret.innerTy.eraseSlotTy := sm_eraseSlotTy_idem elemTy
+                  rw [dite_eq_left he_el]
+                  iintro ⟨%v_dt_new, %x_new, %⟨_, hrel_new⟩, _, Hown_new, _⟩
+                  have hx_new_eq : cast hHi_T x_new = cast hcar_el a_el := (hbr_T _ x_new).mp (by
+                    have ha_eq : cast (ctx.carrier_eq_of_eraseSlotTy_eq he_el) (cast (by rw [hmi_eq]; rfl) a_in) = a_el := by
+                      dsimp only [a_el]; apply eq_of_heq; exact (cast_heq _ _).trans ((cast_heq _ _).trans (cast_heq _ _).symm)
+                    rw [← ha_eq]; exact hrel_new)
+                  iexists v_dt_new, x_new
+                  isplitr; · { ipureintro; exact hx_new_eq }
+                  iexact Hown_new
+                · rename_i hn; change env.resolve? elemTy = none at hn; rw [hres_T] at hn; cases hn
+              icases hown_el_in $$ Hpl_el with ⟨%v_dt_new, %x_new, %hx_new_eq, Hown_new⟩
               ihave HInv_new := hInv_emp x_new
               let a_out : rightProdType ((mainOutSlotTysAt info ρ_g).map ctx.carrier) :=
                 cast (by
@@ -2565,20 +2733,84 @@ theorem spinMutexGuardDerefMut_postB3a_sig_wp {Val : Type}
                   (⟨g_hi.mutexId, cast hHi_T g_hi.val⟩ : SpinMutexGuardVal Val))
               have hΨ_eq : Ψ_hi (SpinMutexGuardVal.setVal ⟨a_id.mutexId, x⟩ x_new) = Ψ_back a_out := by
                 dsimp only [Ψ_hi, a_out]; rfl
-              imod Hclose $$ %x_new %v_dt_new %Ψ_hi Hown_new HInv_new [HΨ_b] with ⟨Hgd_pts', _Hgd_rel', HΨ_b'⟩
+              imod Hclose $$ %x_new %v_dt_new %Ψ_hi Hown_new HInv_new [HΨ_b] with ⟨Hgd_pts', Hgd_rel', HΨ_b'⟩
               · rw [wpWith_ret]; imodintro; rw [hΨ_eq]; iexact HΨ_b
               irevert HΨ_b'; rw [hΨ_eq]; iintro HΨ_b'
-              imodintro; iexists a_out; isplitl [Hpool_b]; { iexact Hpool_b }
-              isplitl [Hgd_pts']
-              · rw [sm_unpackRightProd_singleton ctx hmo_eq a_out]; dsimp only [OwnMainSlotTuple]
-                rw [hdir_out, hproj_out, hno_ni, hmut_eq, hnest_eq]
-                dsimp only [List.length_nil, List.take, List.drop, OwnMutBindSlotsExact, OwnProjAdtSlotsExact]
-                isplitl [Hgd_pts']
-                · isplitl [Hgd_pts']; · { iapply (smg_ownMutBindPlace_none_intro env ctx bridge γt b_gd _ _ hnone_gd hal_gd _ _); iframe Haddr_gd Hgd_pts' Hinb_gd_b }; itrivial
-                · isplitr; · itrivial
-                  isplitr; · { simp only [Bool.false_eq_true, ↓reduceIte, List.length_nil, List.take]; unfold OwnMutBindSlotsExact; itrivial }
-                  itrivial
-              · iexact HΨ_b'
+              irevert Hgd_pts'; rw [← hty_in]; iintro Hgd_pts'
+              have he_gd : guardSymTy.eraseSlotTy.eraseSlotTy = b_gd.innerTy.eraseSlotTy := by
+                rw [hb_eq]; exact sm_eraseSlotTy_idem guardSymTy
+              let a_slot_out : ctx.carrier guardSymTy.eraseSlotTy := cast (by rw [hmo_eq]; rfl) a_out
+              let a_gd_out : ctx.carrier guardSymTy :=
+                cast (congrArg ctx.carrier hb_eq) (cast (ctx.carrier_eq_of_eraseSlotTy_eq he_gd) a_slot_out)
+              have ha_gd_out_eq : cast hcar_gd a_gd_out = ⟨a_id.mutexId, cast hHi_T x_new⟩ := by
+                change cast hcar_gd a_gd_out = SpinMutexGuardVal.setVal ⟨a_id.mutexId, cast hHi_T x⟩ (cast hHi_T x_new)
+                dsimp only [a_gd_out, a_slot_out, a_out]; apply eq_of_heq
+                exact (cast_heq hcar_gd _).trans ((cast_heq _ _).trans ((cast_heq _ _).trans ((cast_heq _ _).trans (cast_heq _ _))))
+              let P_op_out : IProp GF :=
+                iprop(∃ (q' : Qp) (p_m' : MrPlace) (a' : SpinMutexId) (u' : LLBCVal) (x' : H_T.HiTy),
+                  ⌜(⟨a_id.mutexId, cast hHi_T x_new⟩ : SpinMutexGuardVal Val) = ⟨a'.mutexId, cast hHi_T x'⟩ ∧
+                    (True → q' = 1 ∨ cfg.dtSz.bytesNat = 0) ∧
+                    SizedPlaceAddrBounds T p_m' cfg.head.headSizeAndAlign.1 cfg.head.align ∧
+                    (.Tuple [.Ptr p_mtx.ptr] : MrValue) = .Tuple [.Ptr p_m'.ptr] ∧
+                    b_gd.ty_mr = gcfg.guardTy⌝ ∗
+                  spinMutexGuardRel cfg Inv γt_canon γt q' a' u' p_m' x' (.Tuple [.Ptr p_mtx.ptr]))
+              let cur_op_out : CallBindCursor T GF Eff pc :=
+                smgCallBindCursorMergeToOwn {}
+                  (if ρ_a != .erased then (smgPopCallShrBind (smgCallBindCursorOfOwn {}) ρ_a).2
+                   else smgCallBindCursorOfOwn {})
+              have hop_out :
+                  (smgToOwnOpaqueSpec opaqueSpec).ownAdt? ctx γt guardId [ρ_a] [elemTy] [] [] a_gd_out
+                      (.Tuple [.Ptr p_mtx.ptr]) b_gd.ty_mr {} =
+                    some (P_op_out, cur_op_out) := by
+                simp only [smgToOwnOpaqueSpec, opaqueSpec, spinMutexOpaqueHooks, ↓reduceDIte,
+                  Bool.false_eq_true, ↓reduceIte, cast_eq, hdec_gd, ha_gd_out_eq, Option.map, smgGuardRelOpt]
+                rfl
+              have hmain_out_intro :
+                  (b_gd.loan ↦addr b_gd.place) ∗
+                    live_place_pts T pc.env b_gd.place (.own 1) (.Tuple [.Ptr p_mtx.ptr]) b_gd.ty_mr ∗
+                    PlaceInboundsForTy T b_gd.ty_mr b_gd.place ∗
+                    spinMutexGuardRel cfg Inv γt_canon γt q a_id u p_mtx x_new (.Tuple [.Ptr p_mtx.ptr]) ⊢@{IProp GF}
+                    OwnMainSlotTuple env ctx bridge (smgToOwnOpaqueSpec opaqueSpec) γt ρ_g
+                      (info.sig.inputs.flatMap (SymTy.directMutSlotTysAt ρ_g)).length
+                      (info.sig.inputs.flatMap (SymTy.projMutSlotTysAt ρ_g)).length
+                      (if info.sig.nestedInnerRegions.contains ρ_g then info.sig.inputs.flatMap (SymTy.nestedMutInnerSlotsAt ρ_g) else []).length
+                      (info.sig.inputs.flatMap (SymTy.projMutOrigAdtTysAt ρ_g))
+                      (if info.sig.nestedInnerRegions.contains ρ_g then info.sig.inputs.flatMap (SymTy.nestedMutOrigInnerTysAt ρ_g) else [])
+                      (binds.mutBinds ρ_g) (binds.projMutBinds ρ_g) (binds.nestedMutBinds ρ_g) []
+                      (({} : DagWirePreds T GF Eff pc ctx).mainOutWire ρ_g)
+                      (unpackRightProd ctx (mainOutSlotTysAt info ρ_g) a_out)
+                      (fun r => binds.shrBinds r ++ retCur.shrBinds r)
+                      ({} : DagWirePreds T GF Eff pc ctx).nestedInTicket := by
+                rw [hmut_eq, hproj_eq, hnest_eq, sm_unpackRightProd_singleton ctx hmo_eq a_out]
+                refine .trans ?_ (sm_ownMainSlotTuple_direct_singleton_mpr env ctx bridge
+                  (smgToOwnOpaqueSpec opaqueSpec) γt ρ_g _ _ _ _ _ hdir_out hproj_out hnest_out hporig_out hnorig_out
+                  b_gd guardSymTy.eraseSlotTy a_slot_out
+                  (({} : DagWirePreds T GF Eff pc ctx).mainOutWire ρ_g)
+                  (fun r => binds.shrBinds r ++ retCur.shrBinds r)
+                  ({} : DagWirePreds T GF Eff pc ctx).nestedInTicket)
+                iintro ⟨#Ha, Hp, #Hi, Hrel⟩
+                iapply (smg_ownMutBindPlace_adt_opaque_intro env ctx bridge γt b_gd
+                  guardId [ρ_a] [elemTy] [] [] guardSymTy.eraseSlotTy a_slot_out
+                  (fun r => binds.shrBinds r ++ retCur.shrBinds r)
+                  ({} : DagWirePreds T GF Eff pc ctx).nestedInTicket
+                  (smgToOwnOpaqueSpec opaqueSpec) hb_eq hgd_bor hnone_gd he_gd hal_gd
+                  (.Tuple [.Ptr p_mtx.ptr]) P_op_out cur_op_out hop_out)
+                isplitr; · iexact Ha
+                isplitl [Hp]; · iexact Hp
+                isplitr; · iexact Hi
+                dsimp only [P_op_out]
+                iexists q, p_mtx, a_id, u, x_new
+                isplitr; · { ipureintro; exact ⟨rfl, fun _ => hq_or_zst, hb_mtx, rfl, hty_in⟩ }
+                iexact Hrel
+              ihave Hout_gd := hmain_out_intro $$ [Hgd_pts' Hgd_rel']
+              · isplitr; · { iexact Haddr_gd }
+                isplitl [Hgd_pts']; · { iexact Hgd_pts' }
+                isplitr; · { iexact Hinb_gd_ty }
+                iexact Hgd_rel'
+              imodintro; iexists a_out
+              isplitl [Hpool_b]; { iexact Hpool_b }
+              isplitl [Hout_gd]; { iexact Hout_gd }
+              iexact HΨ_b'
             · unfold SmgShrReturnWands; rw [hact]
               iapply (BigSepL.bigSepL_singleton (PROP := IProp GF)).mpr
               iintro Hpool_s _
@@ -2779,7 +3011,10 @@ noncomputable def mkSpinMutexGuardDerefMutPostB3aExternSpec
     (hCore : sglob.inv ∗ □ ▷ CrateFnSpecsCharon pc tbl TermPost MSpecs krate fnEnv ⊢@{IProp GF}
       ∀ (hvalid : ValidHiInst T GF Eff pc krate fd adtMap aliasFuel l1Env) (hadt : hvalid.ctx.adtMap = adtMap)
         (fnName : FnName) (mfn : MiniRust.Function) (rw : SpinMutexGuardConcreteResolved elemTy mtxTy guardId optGuardId hmtx_car hvalid hadt),
-        ⌜tbl.fnOfKey { funId := funId, env := hvalid.hκ.monoEnv } = some fnName ∧ pc.env.prog.functions.get fnName = some mfn⌝ -∗
+        ⌜tbl.fnOfKey { funId := funId, env := hvalid.hκ.monoEnv } = some fnName ∧
+          pc.env.prog.functions.get fnName = some mfn ∧
+          hvalid.env.resolve? elemTy = some rw.H_T ∧
+          hvalid.env.resolve? mtxTy = some rw.H_mtx⌝ -∗
         ∀ (gdPt : PointeeInfo) (q : Qp) (p_gd p_mtx : MrPlace) (a : SpinMutexId) (u : LLBCVal) (x : rw.H_T.HiTy),
           lfn_wp pc TermPost mfn (spinMutexGuardDerefMutAuthSpec rw.cfg rw.gcfg rw.Inv rw.γt_canon rw.mtxSem rw.br gdPt q p_gd p_mtx a u x))
     (hResolved : ∀ (hvalid : ValidHiInst T GF Eff pc krate fd adtMap aliasFuel l1Env) (hadt : hvalid.ctx.adtMap = adtMap)
@@ -2805,7 +3040,7 @@ noncomputable def mkSpinMutexGuardDerefMutPostB3aExternSpec
       rw.Inv hInv_emp rw.γt_canon rw.mtxSem rw.br rw.hHi_T rw.hbr_T rw.hfit_dt rw.decodeGuard? rw.decodeOptGuard? hdec_gd binds mfn)
     iapply hCore $$ [Hsglob Hspecs] %hvalid %hadt %fnName %mfn %rw []
     · isplitr; · { iexact Hsglob }; iexact Hspecs
-    · ipureintro; exact ⟨hkey, hfn⟩
+    · ipureintro; exact ⟨hkey, hfn, rw.hres_T, rw.hres_mtx⟩
 
 end SpinMutexGuardDerefMutSection
 
@@ -2896,14 +3131,13 @@ theorem spinMutexGuardDropGlue_dropGlueFnSpec_of_compat (cfg : SpinMutexLayoutCf
       lfn_wp pc TermPost func (dropGlueFnSpec pc MSpecs TermPost H_gd .None p_gd g_hi Ψ) := by
   have hlay_gd : H_gd.semInterp.resolvedTy.ty.layout? T = some (.Sized (Target.ptrSize T) (Target.ptrAlign T)) := by
     rw [hc.hTy_gd, gcfg.hguard_lay]
-  have hinb_eq : PlaceInboundsFor H_gd p_gd = live_place_inbounds T p_gd (Target.ptrSize T) := PlaceInboundsFor_sized hlay_gd
   iintro Hcore
   unfold lfn_wp live_fn_wp
   iintro %γt %F %tid %callers %caller_fr %nb %ub %caller_ret_ptr %st %up
     %callee_fr %ret_ptr %arg_ptrs %args %callee_ret_ty %hp ⟨Hpre, Hpool⟩ Hret Hargs Hdst Hcont
   iunfold dropGlueFnSpec at Hpre
-  icases Hpre with ⟨%v_gd, %⟨hargs, hmeta, hal, hnz⟩, Hown, #Hinb, Hpu, Hwp⟩
-  irevert Hinb; rw [hinb_eq]; iintro #Hinb
+  icases Hpre with ⟨%v_gd, %⟨hargs, hmeta, hal, hnz⟩, Hown, #Hinb_raw, Hpu, Hwp⟩
+  icases (PlaceInboundsFor_sized_live hlay_gd) $$ Hinb_raw with #Hinb
   icases (hc.hOwn_gd γt p_gd g_hi v_gd) $$ Hown with ⟨%q, %p_mtx, %a_id, %u, %ha_eq, Hgd_pts, Hgd_rel⟩
   let x_val := (cast hc.hHi_gd g_hi).val
   have hg_eq : (⟨a_id.mutexId, x_val⟩ : SpinMutexGuardVal H_T.HiTy) = cast hc.hHi_gd g_hi := by
@@ -2987,17 +3221,19 @@ section SpinMutexGuardWPCanaries
 private example {T : Type} [Target T] {GF : BundledGFunctors} {hlc : HasLC}
     [InvGS_gen hlc GF] [BasicMemGS T GF] [OutputGS GF] [ThreadStatusGS GF] [ParLockGS GF] [LLBCBaseGS GF]
     {Eff : _root_.ITree.Effect.{0}} {pc : ProgCtx T} {H_T : HiTyRel T GF Eff pc}
+    {krate : Crate} {fd : FunDecl} (ctx : PolyTyCtx Eff krate fd)
     (cfg : SpinMutexLayoutCfg T pc H_T) (gcfg : SpinMutexGuardLayoutCfg T cfg)
     (Inv : H_T.HiTy → IProp GF) (γt_canon : LLBCThreadId) (mtxSem : SemTyInterp T GF pc)
     (br : SpinMutexSemBridge cfg mtxSem) (guardId : TypeDeclId) (γt : LLBCThreadId)
     (rs : List RegionVar) (ts : List SymTy) (cs : List Int) (trs : List SymTraitRef)
+    (a_l1 : ctx.carrier (.adt guardId rs ts cs trs))
     (mv : MrValue) (ty_mr : _root_.MiniRust.Ty) (cur : CallBindCursor T GF Eff pc) :
     (spinMutexGuardOpaqueBorrowAdtSpec cfg gcfg Inv γt_canon mtxSem br guardId).ownAdt?
-        γt guardId rs ts cs trs mv ty_mr cur =
+        ctx γt guardId rs ts cs trs a_l1 mv ty_mr cur =
       some (iprop(∃ (q : Qp) (p_mtx : MrPlace) (a : SpinMutexId) (u : LLBCVal) (x : H_T.HiTy),
         ⌜mv = .Tuple [.Ptr p_mtx.ptr] ∧ ty_mr = gcfg.guardTy⌝ ∗
         spinMutexGuardRel cfg Inv γt_canon γt q a u p_mtx x mv), cur) :=
-  spinMutexGuardOpaqueBorrowAdtSpec_self cfg gcfg Inv γt_canon mtxSem br guardId γt rs ts cs trs mv ty_mr cur
+  spinMutexGuardOpaqueBorrowAdtSpec_self ctx cfg gcfg Inv γt_canon mtxSem br guardId γt rs ts cs trs a_l1 mv ty_mr cur
 
 private example {T : Type} [Target T] {GF : BundledGFunctors} {hlc : HasLC}
     [InvGS_gen hlc GF] [BasicMemGS T GF] [OutputGS GF] [ThreadStatusGS GF] [ParLockGS GF] [LLBCBaseGS GF]

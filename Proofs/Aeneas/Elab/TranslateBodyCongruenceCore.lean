@@ -165,8 +165,7 @@ theorem tebDagPrep_callArgToAbs?_noTypedSym {krate : Crate} {opaqueAdts : List T
                         · split at h2 <;> simp only [List.mem_singleton, List.not_mem_nil] at h2
                           subst h2; rfl
                       · intro r e hm _ _
-                        dsimp only at hm; split at hm <;> simp only [List.mem_singleton, List.not_mem_nil] at hm
-                        subst hm; rfl
+                        cases hm
                     | _ => cases h
                   · simp only [hbi, Bool.not_false, ↓reduceIte] at h
                     split at h <;> try contradiction
@@ -649,11 +648,11 @@ private theorem tebBindProjOutput_congr {Eff : Effect.{0}} {krate : Crate} {fd :
 private theorem tebExtractCallSiteMatch?_props {krate : Crate} {opaqueAdts : List TypeDeclId}
     {fd : FunDecl} {Ω_in Ω_mid : SymState} {info : InferredSigSlots} {argVals : List SymVal}
     {v_ret : SymVal} {mainPairs pipePairs : List (RegionVar × AbsId)}
-    {A_in P_in A_out P_out : RegionVar → List AbsProjEntry}
+    {A_in P_in A_out P_out : RegionVar → List AbsProjEntry} {S_ret : List (LLBC.Loan × SymTy)}
     (hex : extractCallSiteMatch? krate opaqueAdts fd Ω_in info argVals =
-      some (v_ret, Ω_mid, mainPairs, pipePairs, A_in, P_in, A_out, P_out)) :
-    (∃ S_ret st', projOutputDagBuild? info.sig.output { nextSym := Ω_in.freshSym, nextLoan := Ω_in.freshLoan } =
-        some (v_ret, A_out, P_out, S_ret, st')) ∧
+      some (v_ret, Ω_mid, mainPairs, pipePairs, A_in, P_in, A_out, P_out, S_ret)) :
+    (∃ S_ret' st', projOutputDagBuild? info.sig.output { nextSym := Ω_in.freshSym, nextLoan := Ω_in.freshLoan } =
+        some (v_ret, A_out, P_out, S_ret', st')) ∧
     (∀ ρ₁ ρ₂ ℓ s₁ s₂, .loanShr ℓ s₁ ∈ A_out ρ₁ → .loanShr ℓ s₂ ∈ A_out ρ₂ → s₁ = s₂) ∧
     (∀ s t, tebStateHasTypedSym Ω_mid s t = true →
       tebStateHasTypedSym Ω_in s t = true ∨
@@ -667,16 +666,16 @@ private theorem tebExtractCallSiteMatch?_props {krate : Crate} {opaqueAdts : Lis
     cases ho : projOutputDagBuild? info.sig.output { nextSym := Ω_in.freshSym, nextLoan := Ω_in.freshLoan } with
     | none => rw [ho] at hex; cases hex
     | some q =>
-      rcases q with ⟨vr, Ao, Po, S_ret, st'⟩; rw [ho] at hex; dsimp only at hex
+      rcases q with ⟨vr, Ao, Po, S_ret', st'⟩; rw [ho] at hex; dsimp only at hex
       split at hex <;> try contradiction
       split at hex <;> try contradiction
       simp only [Option.some.injEq, Prod.mk.injEq] at hex
-      rcases hex with ⟨rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩
+      rcases hex with ⟨rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩
       obtain ⟨hPo, huniq⟩ := tebProjOutputDagBuild?_props (sizeOf info.sig.output) info.sig.output
-        { nextSym := Ω_in.freshSym, nextLoan := Ω_in.freshLoan } st' vr Ao Po S_ret
+        { nextSym := Ω_in.freshSym, nextLoan := Ω_in.freshLoan } st' vr Ao Po S_ret'
         (Nat.le_refl _) ho
       obtain ⟨hnoAi, hnoPi⟩ := tebDagPrep_callArgsToAbs?_noTypedSym info.sig.inputs argVals Ai Pi ha
-      refine ⟨⟨S_ret, st', rfl⟩, huniq, fun s t ht => ?_⟩
+      refine ⟨⟨S_ret', st', rfl⟩, huniq, fun s t ht => ?_⟩
       simp only [tebStateHasTypedSym, Bool.or_eq_true, List.any_eq_true] at ht ⊢
       rcases ht with hlocan | ⟨A, hAm, e, he, heT⟩
       · exact .inl (.inl hlocan)
@@ -716,7 +715,7 @@ private theorem tebRegisterCallBacksAux_cons2 {Eff : Effect.{0}} {krate : Crate}
         (registerCallBacksAux ctx info mainPairs pipePairs A_in P_in A_out P_out argVals? retVal? [ρ₁] br₁ env) := by
   rw [registerCallBacksAux.eq_def]
 
-private theorem tebRegisterCallBacks_slots_backs {Eff : Effect.{0}} {krate : Crate} {fd : FunDecl}
+private theorem tebRegisterCallBacks_backs_origins {Eff : Effect.{0}} {krate : Crate} {fd : FunDecl}
     (ctx : PolyTyCtx Eff krate fd) (info : InferredSigSlots)
     (mainPairs pipePairs : List (RegionVar × AbsId))
     (A_in P_in A_out P_out : RegionVar → List AbsProjEntry)
@@ -724,42 +723,560 @@ private theorem tebRegisterCallBacks_slots_backs {Eff : Effect.{0}} {krate : Cra
     ∀ (regs : List RegionVar)
       (backs : rightProdType (regs.map (BackRegionClosure Eff krate fd ctx.tyCarriers ctx.constVals ctx.dicts info · ctx.adtMap)))
       {e₁ e₂ : SymExecEnv ctx},
-      e₁.slots = e₂.slots → e₁.backs = e₂.backs →
-      (registerCallBacksAux ctx info mainPairs pipePairs A_in P_in A_out P_out argVals? retVal? regs backs e₁).slots =
-        (registerCallBacksAux ctx info mainPairs pipePairs A_in P_in A_out P_out argVals? retVal? regs backs e₂).slots ∧
+      e₁.backs = e₂.backs → e₁.innerOrigin = e₂.innerOrigin → e₁.usedOrigins = e₂.usedOrigins →
       (registerCallBacksAux ctx info mainPairs pipePairs A_in P_in A_out P_out argVals? retVal? regs backs e₁).backs =
         (registerCallBacksAux ctx info mainPairs pipePairs A_in P_in A_out P_out argVals? retVal? regs backs e₂).backs ∧
+      (registerCallBacksAux ctx info mainPairs pipePairs A_in P_in A_out P_out argVals? retVal? regs backs e₁).innerOrigin =
+        (registerCallBacksAux ctx info mainPairs pipePairs A_in P_in A_out P_out argVals? retVal? regs backs e₂).innerOrigin ∧
+      (registerCallBacksAux ctx info mainPairs pipePairs A_in P_in A_out P_out argVals? retVal? regs backs e₁).usedOrigins =
+        (registerCallBacksAux ctx info mainPairs pipePairs A_in P_in A_out P_out argVals? retVal? regs backs e₂).usedOrigins ∧
       (registerCallBacksAux ctx info mainPairs pipePairs A_in P_in A_out P_out argVals? retVal? regs backs e₁).vals = e₁.vals ∧
       (registerCallBacksAux ctx info mainPairs pipePairs A_in P_in A_out P_out argVals? retVal? regs backs e₂).vals = e₂.vals
-  | [], _, _, _, hs, hb => by
+  | [], _, _, _, hb, hi, hu => by
     simp only [tebRegisterCallBacksAux_nil]
-    exact ⟨hs, hb, trivial, trivial⟩
-  | [ρ], br, e₁, e₂, hs, hb => by
+    exact ⟨hb, hi, hu, trivial, trivial⟩
+  | [ρ], br, e₁, e₂, hb, hi, hu => by
     iterate 2 (rw [registerCallBacksAux.eq_def]; dsimp only)
     cases lookupDagAbsId? mainPairs ρ with
-    | none => exact ⟨hs, hb, rfl, rfl⟩
+    | none => exact ⟨hb, hi, hu, rfl, rfl⟩
     | some id_m =>
       by_cases hni : info.sig.nestedInnerRegions.contains ρ
       · simp only [hni, ↓reduceDIte]
         cases lookupDagAbsId? pipePairs ρ with
         | none =>
-          refine ⟨hs, ?_, rfl, rfl⟩
-          funext k; simp only [SymExecEnv.insertBack]; split <;> simp [hb]
+          refine ⟨?_, hi, hu, rfl, rfl⟩
+          funext k; simp only [SymExecEnv.insertBack]
+          split
+          · rw [hi]
+          · exact congrFun hb k
         | some id_p =>
-          refine ⟨hs, ?_, rfl, rfl⟩
-          funext k; simp only [SymExecEnv.insertBack]; split <;> try rfl
-          split <;> simp [hb]
+          refine ⟨?_, hi, hu, rfl, rfl⟩
+          funext k; simp only [SymExecEnv.insertBack]
+          split
+          · rw [hi]
+          · split
+            · rw [hi]
+            · exact congrFun hb k
       · simp only [dite_eq_right hni]
-        refine ⟨hs, ?_, rfl, rfl⟩
-        funext k; simp only [SymExecEnv.insertBack]; split <;> simp [hb]
-  | ρ₁ :: ρ₂ :: rest, (br₁, tl), e₁, e₂, hs, hb => by
+        refine ⟨?_, hi, hu, rfl, rfl⟩
+        funext k; simp only [SymExecEnv.insertBack]
+        split
+        · rw [hi]
+        · exact congrFun hb k
+  | ρ₁ :: ρ₂ :: rest, (br₁, tl), e₁, e₂, hb, hi, hu => by
     simp only [tebRegisterCallBacksAux_cons2]
-    obtain ⟨h1, h2, h3, h4⟩ := tebRegisterCallBacks_slots_backs ctx info mainPairs pipePairs A_in P_in A_out P_out
-      argVals? retVal? [ρ₁] br₁ hs hb
-    obtain ⟨h1', h2', h3', h4'⟩ := tebRegisterCallBacks_slots_backs ctx info mainPairs pipePairs A_in P_in A_out P_out
-      argVals? retVal? (ρ₂ :: rest) tl h1 h2
-    exact ⟨h1', h2', h3'.trans h3, h4'.trans h4⟩
-  termination_by regs _ _ _ _ _ => regs.length
+    obtain ⟨h1, h2, h3, h4, h5⟩ := tebRegisterCallBacks_backs_origins ctx info mainPairs pipePairs A_in P_in A_out P_out
+      argVals? retVal? [ρ₁] br₁ hb hi hu
+    obtain ⟨h1', h2', h3', h4', h5'⟩ := tebRegisterCallBacks_backs_origins ctx info mainPairs pipePairs A_in P_in A_out P_out
+      argVals? retVal? (ρ₂ :: rest) tl h1 h2 h3
+    exact ⟨h1', h2', h3', h4'.trans h4, h5'.trans h5⟩
+  termination_by regs _ _ _ _ _ _ => regs.length
+
+private theorem tebFoldl_mintFreshLoan_agree {Eff : Effect.{0}} {krate : Crate} {fd : FunDecl}
+    {ctx : PolyTyCtx Eff krate fd} (loans : List LLBC.Loan) (used : List LLBC.Loan)
+    {e₁ e₂ : SymExecEnv ctx} (hb : e₁.backs = e₂.backs)
+    (hi : e₁.innerOrigin = e₂.innerOrigin) (hu : e₁.usedOrigins = e₂.usedOrigins) :
+    (loans.foldl (fun e ℓ => e.mintFreshLoan used ℓ) e₁).backs =
+      (loans.foldl (fun e ℓ => e.mintFreshLoan used ℓ) e₂).backs ∧
+    (loans.foldl (fun e ℓ => e.mintFreshLoan used ℓ) e₁).innerOrigin =
+      (loans.foldl (fun e ℓ => e.mintFreshLoan used ℓ) e₂).innerOrigin ∧
+    (loans.foldl (fun e ℓ => e.mintFreshLoan used ℓ) e₁).usedOrigins =
+      (loans.foldl (fun e ℓ => e.mintFreshLoan used ℓ) e₂).usedOrigins ∧
+    (loans.foldl (fun e ℓ => e.mintFreshLoan used ℓ) e₁).vals = e₁.vals ∧
+    (loans.foldl (fun e ℓ => e.mintFreshLoan used ℓ) e₂).vals = e₂.vals := by
+  induction loans generalizing e₁ e₂ with
+  | nil => exact ⟨hb, hi, hu, rfl, rfl⟩
+  | cons ℓ ls ih =>
+    dsimp only [List.foldl_cons]
+    have hm := tebMintFreshLoan_agree' used ℓ hb hi hu
+    have ih' := ih hm.1 hm.2.1 hm.2.2.1
+    exact ⟨ih'.1, ih'.2.1, ih'.2.2.1, ih'.2.2.2.1.trans hm.2.2.2.1, ih'.2.2.2.2.trans hm.2.2.2.2⟩
+
+private theorem tebExtractOperandsRangeITree?_props {Eff : Effect.{0}} {krate : Crate}
+    {opaqueAdts : List TypeDeclId} {fd : FunDecl} (ctx : PolyTyCtx Eff krate fd) :
+    ∀ (ops : List Operand) (τs : List SymTy) (s₀ s₁ : SymId) (Ω Ω' : SymState) (vs : List SymVal)
+      {it : SymExecEnv ctx → ITree (termE ⊕ₑ Eff) (SymExecEnv ctx × rightProdType (τs.map ctx.carrier))},
+      (∀ s t, tebStateHasTypedSym Ω s t = true → s < s₀) →
+      extractOperandsRangeITree? krate opaqueAdts ctx s₀ Ω ops τs = some (vs, Ω', s₁, it) →
+      s₀ ≤ s₁ ∧ (∀ s t, tebStateHasTypedSym Ω' s t = true → s < s₁) ∧
+      (∀ v ∈ vs, ∀ s t, tebValHasTypedSym s t v = true → s < s₁)
+  | [], [], s₀, s₁, Ω, Ω', vs, it, hΩ, hex => by
+    simp only [extractOperandsRangeITree?, Option.some.injEq, Prod.mk.injEq] at hex
+    rcases hex with ⟨rfl, rfl, rfl, rfl⟩
+    exact ⟨Nat.le_refl _, hΩ, fun _ hc => by cases hc⟩
+  | [op], [τ], s₀, s₁, Ω, Ω', vs, it, hΩ, hex => by
+    dsimp only [extractOperandsRangeITree?] at hex
+    cases ho : extractOperandRangeITree? krate opaqueAdts ctx s₀ Ω op with
+    | none => rw [ho] at hex; cases hex
+    | some p =>
+      rcases p with ⟨v, ⟨τ', Ω₁, s₁', it_op⟩⟩; rw [ho] at hex; dsimp only at hex
+      split at hex <;> try contradiction
+      simp only [Option.some.injEq, Prod.mk.injEq] at hex; rcases hex with ⟨rfl, rfl, rfl, rfl⟩
+      obtain ⟨_, hle, hsub, hbv⟩ := extractOperandAtRangeITree?_props ctx 16 s₀ Ω op v τ' Ω₁ s₁' hΩ ho
+      exact ⟨hle, fun s t ht => Nat.lt_of_lt_of_le (hΩ s t (hsub s t ht)) hle,
+        fun w hw => by simp only [List.mem_singleton] at hw; subst hw; exact hbv⟩
+  | op₁ :: op₂ :: ops, τ₁ :: τ₂ :: τs, s₀, s₂, Ω, Ω', vs, it, hΩ, hex => by
+    dsimp only [extractOperandsRangeITree?] at hex
+    cases ho : extractOperandRangeITree? krate opaqueAdts ctx s₀ Ω op₁ with
+    | none => rw [ho] at hex; cases hex
+    | some p =>
+      rcases p with ⟨v₁, ⟨τ₁', Ω₁, s₁, it₁⟩⟩; rw [ho] at hex; dsimp only at hex
+      split at hex <;> try contradiction
+      rw [Option.map_eq_some_iff] at hex
+      rcases hex with ⟨⟨vs', Ω₂, s₂', it₂⟩, hrest, hEq⟩
+      injection hEq with hvs hEq2; injection hEq2 with hΩ2 hEq3; injection hEq3 with hs2 _
+      subst hvs hΩ2 hs2
+      obtain ⟨_, hle1, hsub1, hbv1⟩ := extractOperandAtRangeITree?_props ctx 16 s₀ Ω op₁ v₁ τ₁' Ω₁ s₁ hΩ ho
+      have hΩ₁ : ∀ s t, tebStateHasTypedSym Ω₁ s t = true → s < s₁ :=
+        fun s t ht => Nat.lt_of_lt_of_le (hΩ s t (hsub1 s t ht)) hle1
+      obtain ⟨hle2, hΩ2', hbv2⟩ :=
+        tebExtractOperandsRangeITree?_props ctx (op₂ :: ops) (τ₂ :: τs) s₁ s₂' Ω₁ Ω₂ vs' hΩ₁ hrest
+      refine ⟨Nat.le_trans hle1 hle2, hΩ2', fun w hw s t ht => ?_⟩
+      rcases List.mem_cons.mp hw with rfl | htl
+      · exact Nat.lt_of_lt_of_le (hbv1 s t ht) hle2
+      · exact hbv2 w htl s t ht
+  | [], _ :: _, _, _, _, _, _, _, _, hex | _ :: _, [], _, _, _, _, _, _, _, hex => by
+    simp [extractOperandsRangeITree?] at hex
+  | [_], _ :: _ :: _, _, _, _, _, _, _, _, hex | _ :: _ :: _, [_], _, _, _, _, _, _, _, hex => by
+    simp [extractOperandsRangeITree?] at hex
+
+private theorem tebExtractRvalRangeITree?_props {Eff : Effect.{0}} {krate : Crate}
+    {opaqueAdts : List TypeDeclId} {fd : FunDecl} (ctx : PolyTyCtx Eff krate fd)
+    {s₀ s₁ : SymId} {Ω Ω' : SymState} {rv : Rvalue} {destTy? : Option SymTy}
+    {v : SymVal} {τ : SymTy}
+    {it : SymExecEnv ctx → ITree (termE ⊕ₑ Eff) (SymExecEnv ctx × ctx.carrier τ)}
+    (hΩ : ∀ s t, tebStateHasTypedSym Ω s t = true → s < s₀)
+    (hex : extractRvalRangeITree? krate opaqueAdts ctx s₀ Ω rv destTy? = some (v, ⟨τ, Ω', s₁, it⟩)) :
+    s₀ ≤ s₁ ∧ (∀ s t, tebStateHasTypedSym Ω' s t = true → s < s₁) ∧
+    (∀ s t, tebValHasTypedSym s t v = true → s < s₁) := by
+  have list_has : ∀ {xs : List SymVal}, (∀ x ∈ xs, ∀ s t, tebValHasTypedSym s t x = true → s < s₁) →
+      ∀ s t, (xs.attach.any fun ⟨f, _⟩ => tebValHasTypedSym s t f) = true → s < s₁ := by
+    intro xs hxs s t ha
+    simp only [List.any_eq_true, List.mem_attach, true_and, Subtype.exists] at ha
+    rcases ha with ⟨f, hf, hft⟩; exact hxs f hf s t hft
+  cases rv with
+  | Use op _ =>
+    obtain ⟨_, hle, hsub, hbv⟩ := extractOperandAtRangeITree?_props ctx 16 s₀ Ω op v τ Ω' s₁ hΩ hex
+    exact ⟨hle, fun s t ht => Nat.lt_of_lt_of_le (hΩ s t (hsub s t ht)) hle, hbv⟩
+  | Ref pl bk =>
+    cases bk with
+    | Shared =>
+      dsimp only [extractRvalRangeITree?, extractRvalRefRangeITree?] at hex
+      cases hp : extractPlaceExprRangeITree? krate opaqueAdts ctx s₀ Ω pl with
+      | none => rw [hp] at hex; cases hex
+      | some p =>
+        rcases p with ⟨sp, Ω₁, s_pl, it_pl⟩; rw [hp] at hex; dsimp only at hex
+        obtain ⟨_, hex⟩ := teb_ite_none_some hex (by simp)
+        obtain ⟨_, hle, hsub⟩ := extractPlaceExprAtRangeITree?_props ctx 16 s₀ Ω pl sp Ω₁ s_pl hΩ hp
+        cases hreuse : extractRefSharedReuseITree? krate opaqueAdts ctx Ω₁ sp pl destTy? it_pl with
+        | some q =>
+          rcases q with ⟨v_q, ⟨τ_q, Ω_q, it_q⟩⟩
+          rw [hreuse, Option.orElse_some, Option.map_some, Option.some.injEq, Prod.mk.injEq] at hex
+          rcases hex with ⟨rfl, hsig⟩; cases hsig
+          dsimp only [extractRefSharedReuseITree?] at hreuse
+          cases hres : resolvePlaceRead? Ω₁ sp 16 with
+          | none => rw [hres] at hreuse; cases hreuse
+          | some t =>
+            rw [hres] at hreuse; dsimp only at hreuse
+            by_cases ht : t.isHoleTarget
+            · simp only [ht, Bool.not_true, Bool.false_eq_true, ↓reduceIte] at hreuse
+              cases hread : t.read? Ω₁ with
+              | none => simp [hread] at hreuse
+              | some v_r =>
+                cases hpt : placeSymTy? krate ctx.aliasFuel pl with
+                | none => simp [hread, hpt] at hreuse
+                | some ty_pl =>
+                  rw [hread, hpt] at hreuse
+                  cases v_r with
+                  | loanShr ℓ snap =>
+                    dsimp only at hreuse; obtain ⟨_, hreuse⟩ := teb_ite_some hreuse
+                    cases hreuse
+                    exact ⟨hle, fun s t ht' => Nat.lt_of_lt_of_le (hΩ s t (hsub s t ht')) hle,
+                      fun _ _ h => by simp [tebValHasTypedSym] at h⟩
+                  | _ => cases hreuse
+            · simp [ht] at hreuse
+        | none =>
+          rw [hreuse, Option.orElse_none, Option.map_eq_some_iff] at hex
+          rcases hex with ⟨⟨v₀, ⟨τ₀, Ω₀, it₀⟩⟩, hexA, hEq⟩
+          injection hEq with hv hsig; subst hv; cases hsig
+          dsimp only [extractRefSharedAllocITree?] at hexA
+          cases hres : resolvePlace? Ω₁ sp 16 with
+          | none => rw [hres] at hexA; cases hexA
+          | some hHole =>
+            rw [hres] at hexA; dsimp only at hexA
+            obtain ⟨_, hexA⟩ := teb_ite_none_some hexA (by simp)
+            cases hread : hHole.read? Ω₁ <;> cases hpt : placeSymTy? krate ctx.aliasFuel pl <;>
+              rw [hread, hpt] at hexA <;> try cases hexA
+            dsimp only at hexA; obtain ⟨_, hexA⟩ := teb_ite_some hexA
+            rw [Option.map_eq_some_iff] at hexA
+            rcases hexA with ⟨Ωw, hw, hEq⟩
+            injection hEq with hv hsig; subst hv; cases hsig
+            refine ⟨hle, fun s t ht => Nat.lt_of_lt_of_le (hΩ s t (hsub s t ?_)) hle, fun _ _ h => by simp [tebValHasTypedSym] at h⟩
+            rcases tebSymHole_write?_hasTypedSym hw ht with h0 | hls
+            · exact h0
+            · exact tebSymHole_read?_hasTypedSym hread (by simpa [tebValHasTypedSym] using hls)
+    | Mut | UniqueImmutable =>
+      dsimp only [extractRvalRangeITree?, extractRvalRefRangeITree?] at hex
+      cases hp : extractPlaceExprRangeITree? krate opaqueAdts ctx s₀ Ω pl with
+      | none => rw [hp] at hex; cases hex
+      | some p =>
+        rcases p with ⟨sp, Ω₁, s_pl, it_pl⟩; rw [hp] at hex; dsimp only at hex
+        obtain ⟨_, hex⟩ := teb_ite_none_some hex (by simp)
+        obtain ⟨_, hle, hsub⟩ := extractPlaceExprAtRangeITree?_props ctx 16 s₀ Ω pl sp Ω₁ s_pl hΩ hp
+        cases hres : resolvePlace? Ω₁ sp 16 with
+        | none => rw [hres] at hex; cases hex
+        | some hHole =>
+          rw [hres] at hex; dsimp only at hex
+          obtain ⟨_, hex⟩ := teb_ite_none_some hex (by simp)
+          cases hread : hHole.read? Ω₁ <;> cases hpt : placeSymTy? krate ctx.aliasFuel pl <;>
+            rw [hread, hpt] at hex <;> try cases hex
+          dsimp only at hex; obtain ⟨_, hex⟩ := teb_ite_some hex
+          rw [Option.map_eq_some_iff] at hex
+          rcases hex with ⟨Ωw, hw, hEq⟩
+          injection hEq with hv hsig; subst hv; cases hsig
+          refine ⟨hle, fun s t ht => Nat.lt_of_lt_of_le (hΩ s t (hsub s t ?_)) hle,
+            fun s t ht => Nat.lt_of_lt_of_le (hΩ s t (hsub s t (tebSymHole_read?_hasTypedSym hread (by simpa [tebValHasTypedSym] using ht)))) hle⟩
+          rcases tebSymHole_write?_hasTypedSym hw ht with h0 | hlm
+          · exact h0
+          · simp [tebValHasTypedSym] at hlm
+    | TwoPhaseMut =>
+      dsimp only [extractRvalRangeITree?, extractRvalRefRangeITree?] at hex
+      cases hp : extractPlaceExprRangeITree? krate opaqueAdts ctx s₀ Ω pl with
+      | none => rw [hp] at hex; cases hex
+      | some p =>
+        rcases p with ⟨sp, Ω₁, s_pl, it_pl⟩; rw [hp] at hex; dsimp only at hex
+        obtain ⟨_, hex⟩ := teb_ite_none_some hex (by simp)
+        obtain ⟨_, hle, hsub⟩ := extractPlaceExprAtRangeITree?_props ctx 16 s₀ Ω pl sp Ω₁ s_pl hΩ hp
+        cases hres : resolvePlace? Ω₁ sp 16 with
+        | none => rw [hres] at hex; cases hex
+        | some hHole =>
+          rw [hres] at hex; dsimp only at hex
+          obtain ⟨_, hex⟩ := teb_ite_none_some hex (by simp)
+          cases hread : hHole.read? Ω₁ <;> cases hpt : placeSymTy? krate ctx.aliasFuel pl <;>
+            rw [hread, hpt] at hex <;> try cases hex
+          dsimp only at hex; obtain ⟨_, hex⟩ := teb_ite_some hex
+          rw [Option.map_eq_some_iff] at hex
+          rcases hex with ⟨Ωw, hw, hEq⟩
+          injection hEq with hv hsig; subst hv; cases hsig
+          refine ⟨hle, fun s t ht => Nat.lt_of_lt_of_le (hΩ s t (hsub s t ?_)) hle, fun _ _ h => by simp [tebValHasTypedSym] at h⟩
+          rcases tebSymHole_write?_hasTypedSym hw ht with h0 | hls
+          · exact h0
+          · exact tebSymHole_read?_hasTypedSym hread (by simpa [tebValHasTypedSym] using hls)
+    | Shallow | Fake =>
+      dsimp only [extractRvalRangeITree?, extractRvalRefRangeITree?] at hex
+      cases hp : extractPlaceExprRangeITree? krate opaqueAdts ctx s₀ Ω pl with
+      | none => rw [hp] at hex; cases hex
+      | some p =>
+        rcases p with ⟨sp, Ω₁, s_pl, it_pl⟩; rw [hp] at hex; dsimp only at hex
+        obtain ⟨_, hex⟩ := teb_ite_none_some hex (by simp)
+        obtain ⟨_, hle, hsub⟩ := extractPlaceExprAtRangeITree?_props ctx 16 s₀ Ω pl sp Ω₁ s_pl hΩ hp
+        cases hres : resolvePlaceRead? Ω₁ sp 16 with
+        | none => rw [hres] at hex; cases hex
+        | some t =>
+          rw [hres] at hex; dsimp only at hex
+          obtain ⟨_, hex⟩ := teb_ite_none_some hex (by simp)
+          cases hread : t.read? Ω₁ <;> cases hpt : placeSymTy? krate ctx.aliasFuel pl <;>
+            rw [hread, hpt] at hex <;> try cases hex
+          dsimp only at hex; obtain ⟨_, hex⟩ := teb_ite_some hex
+          simp only [Option.some.injEq, Prod.mk.injEq] at hex; rcases hex with ⟨rfl, hsig⟩; cases hsig
+          exact ⟨hle, fun s t ht => Nat.lt_of_lt_of_le (hΩ s t (hsub s t ht)) hle, fun _ _ h => by simp [tebValHasTypedSym] at h⟩
+  | UnaryOp unop op =>
+    dsimp only [extractRvalRangeITree?, extractRvalUnaryRangeITree?] at hex
+    cases unop with
+    | Cast kind =>
+      cases hbx : extractBoxPlaceAndTy? krate ctx.aliasFuel op with
+      | some bp =>
+        rcases bp with ⟨_, boxSp, innerTy⟩; rw [hbx] at hex; dsimp only at hex
+        split at hex <;> try contradiction
+        by_cases hbd : dagPrep_checkPlaceBounds Ω boxSp = true
+        · simp only [hbd, Bool.not_true, Bool.false_eq_true, ↓reduceIte] at hex
+          cases hres : resolvePlace? Ω boxSp 16 <;> rw [hres] at hex <;> try cases hex
+          dsimp only at hex; cases hrb : SymHole.read? Ω _ <;> rw [hrb] at hex <;> try cases hex
+          rename_i vb; cases vb <;> try (cases hex; done)
+          simp only [Option.some.injEq, Prod.mk.injEq] at hex
+          rcases hex with ⟨rfl, hsig⟩; cases hsig
+          exact ⟨Nat.le_refl _, hΩ, fun _ _ h => by simp [tebValHasTypedSym] at h⟩
+        · simp [hbd] at hex
+      | none =>
+        rw [hbx] at hex; dsimp only at hex
+        cases kind with
+        | Unsize _ _ _ =>
+          cases ho : extractOperandRangeITree? krate opaqueAdts ctx s₀ Ω op with
+          | none => rw [ho] at hex; cases hex
+          | some q =>
+            rcases q with ⟨v₀, ⟨τ₀, Ω₁, s_op, it_op⟩⟩
+            have hprops := extractOperandAtRangeITree?_props ctx 16 s₀ Ω op v₀ τ₀ Ω₁ s_op hΩ ho
+            rw [ho] at hex; dsimp only at hex
+            split at hex <;> try contradiction
+            · rename_i heqU
+              injection heqU with hp1; injection hp1 with _ hsig0; cases hsig0
+              split at hex <;> try contradiction
+              simp only [Option.some.injEq, Prod.mk.injEq] at hex; rcases hex with ⟨rfl, hsig⟩; cases hsig
+              exact ⟨hprops.2.1, fun s t ht => Nat.lt_of_lt_of_le (hΩ s t (hprops.2.2.1 s t ht)) hprops.2.1,
+                fun _ _ h => by simp [tebValHasTypedSym] at h⟩
+            · rename_i heqU
+              injection heqU with hp1; injection hp1 with hvo hsig0; cases hsig0
+              split at hex <;> try contradiction
+              simp only [Option.some.injEq, Prod.mk.injEq] at hex; rcases hex with ⟨rfl, hsig⟩; cases hsig
+              refine ⟨hprops.2.1, fun s t ht => Nat.lt_of_lt_of_le (hΩ s t (hprops.2.2.1 s t ht)) hprops.2.1, fun s t ht => ?_⟩
+              have hbv := hprops.2.2.2 s t
+              rw [hvo] at hbv
+              exact hbv (by simpa [tebValHasTypedSym] using ht)
+            · rename_i heqU
+              injection heqU with hp1; injection hp1 with _ hsig0; cases hsig0
+              split at hex <;> try contradiction
+              simp only [Option.some.injEq, Prod.mk.injEq] at hex; rcases hex with ⟨rfl, hsig⟩; cases hsig
+              exact ⟨hprops.2.1, fun s t ht => Nat.lt_of_lt_of_le (hΩ s t (hprops.2.2.1 s t ht)) hprops.2.1,
+                fun _ _ h => by simp [tebValHasTypedSym] at h⟩
+        | Scalar _ =>
+          cases ho : extractOperandRangeITree? krate opaqueAdts ctx s₀ Ω op with
+          | none => rw [ho] at hex; cases hex
+          | some q =>
+            rcases q with ⟨v₀, ⟨τ₀, Ω₁, s_op, it_op⟩⟩
+            cases τ₀ with
+            | scalar _ =>
+              rw [ho] at hex
+              obtain ⟨_, hle, hsub, _⟩ := extractOperandAtRangeITree?_props ctx 16 s₀ Ω op v₀ _ Ω₁ s_op hΩ ho
+              simp only [Option.some.injEq, Prod.mk.injEq] at hex; rcases hex with ⟨rfl, hsig⟩; cases hsig
+              refine ⟨Nat.le_trans hle (Nat.le_succ _),
+                fun s t ht => Nat.lt_of_lt_of_le (hΩ s t (hsub s t ht)) (Nat.le_trans hle (Nat.le_succ _)),
+                fun s t ht => ?_⟩
+              simp only [tebValHasTypedSym, Bool.and_eq_true, beq_iff_eq] at ht; rw [← ht.1]; exact Nat.lt_succ_self _
+            | _ => rw [ho] at hex; cases hex
+        | _ => cases hex
+    | Not | Neg _ =>
+      cases ho : extractOperandRangeITree? krate opaqueAdts ctx s₀ Ω op with
+      | none => rw [ho] at hex; cases hex
+      | some q =>
+        rcases q with ⟨v₀, ⟨τ₀, Ω₁, s_op, it_op⟩⟩
+        cases τ₀ with
+        | scalar _ =>
+          rw [ho] at hex
+          obtain ⟨_, hle, hsub, _⟩ := extractOperandAtRangeITree?_props ctx 16 s₀ Ω op v₀ _ Ω₁ s_op hΩ ho
+          simp only [Option.some.injEq, Prod.mk.injEq] at hex; rcases hex with ⟨rfl, hsig⟩; cases hsig
+          refine ⟨Nat.le_trans hle (Nat.le_succ _),
+            fun s t ht => Nat.lt_of_lt_of_le (hΩ s t (hsub s t ht)) (Nat.le_trans hle (Nat.le_succ _)),
+            fun s t ht => ?_⟩
+          simp only [tebValHasTypedSym, Bool.and_eq_true, beq_iff_eq] at ht; rw [← ht.1]; exact Nat.lt_succ_self _
+        | _ => rw [ho] at hex; cases hex
+    | _ => cases hex
+  | BinaryOp binop lhs rhs =>
+    dsimp only [extractRvalRangeITree?, extractRvalBinaryRangeITree?] at hex
+    split at hex; cases hex
+    split at hex
+    · cases hl : extractOperandRangeITree? krate opaqueAdts ctx s₀ Ω lhs with
+      | none => rw [hl] at hex; cases hex
+      | some q1 =>
+        rcases q1 with ⟨vl, ⟨τl, Ω₁, s_l, it_l⟩⟩
+        cases τl with
+        | scalar sl =>
+          cases sl with
+          | Integer ity =>
+            rw [hl] at hex; dsimp only at hex
+            cases hr : extractOperandRangeITree? krate opaqueAdts ctx s_l Ω₁ rhs with
+            | none => rw [hr] at hex; cases hex
+            | some q2 =>
+              rcases q2 with ⟨vr, ⟨τr, Ω₂, s_r, it_r⟩⟩
+              cases τr with
+              | scalar sr =>
+                cases sr with
+                | Integer ity' =>
+                  rw [hr] at hex; dsimp only at hex
+                  split at hex <;> try contradiction
+                  obtain ⟨_, hle1, hsub1, _⟩ := extractOperandAtRangeITree?_props ctx 16 s₀ Ω lhs vl _ Ω₁ s_l hΩ hl
+                  have hΩ1 : ∀ s t, tebStateHasTypedSym Ω₁ s t = true → s < s_l :=
+                    fun s t ht => Nat.lt_of_lt_of_le (hΩ s t (hsub1 s t ht)) hle1
+                  obtain ⟨_, hle2, hsub2, _⟩ := extractOperandAtRangeITree?_props ctx 16 s_l Ω₁ rhs vr _ Ω₂ s_r hΩ1 hr
+                  simp only [Option.some.injEq, Prod.mk.injEq] at hex; rcases hex with ⟨rfl, hsig⟩; cases hsig
+                  have hle12 : s₀ ≤ s_r + 2 := Nat.le_trans hle1 (Nat.le_trans hle2 (by omega))
+                  refine ⟨hle12, fun s t ht => Nat.lt_of_lt_of_le (hΩ1 s t (hsub2 s t ht)) (Nat.le_trans hle2 (by omega)), fun s t ht => ?_⟩
+                  simp only [tebValHasTypedSym, List.any_eq_true, List.mem_attach, true_and, Subtype.exists,
+                    List.mem_cons] at ht
+                  rcases ht with ⟨_, rfl | rfl | hc, hft⟩
+                  · simp only [tebValHasTypedSym, Bool.and_eq_true, beq_iff_eq] at hft
+                    rw [← hft.1]; exact Nat.lt_trans (Nat.lt_succ_self _) (Nat.lt_succ_self _)
+                  · simp only [tebValHasTypedSym, Bool.and_eq_true, beq_iff_eq] at hft
+                    rw [← hft.1]; exact Nat.lt_succ_self _
+                  · cases hc
+                | _ => rw [hr] at hex; cases hex
+              | _ => rw [hr] at hex; cases hex
+          | _ => rw [hl] at hex; cases hex
+        | _ => rw [hl] at hex; cases hex
+    · cases hl : extractOperandRangeITree? krate opaqueAdts ctx s₀ Ω lhs with
+      | none => rw [hl] at hex; cases hex
+      | some q1 =>
+        rcases q1 with ⟨vl, ⟨τl, Ω₁, s_l_id, it_l⟩⟩
+        cases τl with
+        | scalar _ =>
+          rw [hl] at hex; dsimp only at hex
+          cases hr : extractOperandRangeITree? krate opaqueAdts ctx s_l_id Ω₁ rhs with
+          | none => rw [hr] at hex; cases hex
+          | some q2 =>
+            rcases q2 with ⟨vr, ⟨τr, Ω₂, s_r_id, it_r⟩⟩
+            cases τr with
+            | scalar _ =>
+              rw [hr] at hex
+              obtain ⟨_, hle1, hsub1, _⟩ := extractOperandAtRangeITree?_props ctx 16 s₀ Ω lhs vl _ Ω₁ s_l_id hΩ hl
+              have hΩ1 : ∀ s t, tebStateHasTypedSym Ω₁ s t = true → s < s_l_id :=
+                fun s t ht => Nat.lt_of_lt_of_le (hΩ s t (hsub1 s t ht)) hle1
+              obtain ⟨_, hle2, hsub2, _⟩ := extractOperandAtRangeITree?_props ctx 16 s_l_id Ω₁ rhs vr _ Ω₂ s_r_id hΩ1 hr
+              simp only [Option.some.injEq, Prod.mk.injEq] at hex; rcases hex with ⟨rfl, hsig⟩; cases hsig
+              refine ⟨Nat.le_trans hle1 (Nat.le_trans hle2 (Nat.le_succ _)),
+                fun s t ht => Nat.lt_of_lt_of_le (hΩ1 s t (hsub2 s t ht)) (Nat.le_trans hle2 (Nat.le_succ _)), fun s t ht => ?_⟩
+              simp only [tebValHasTypedSym, Bool.and_eq_true, beq_iff_eq] at ht; rw [← ht.1]; exact Nat.lt_succ_self _
+            | _ => rw [hr] at hex; cases hex
+        | _ => rw [hl] at hex; cases hex
+  | Aggregate kind ops =>
+    dsimp only [extractRvalRangeITree?, extractRvalAggRangeITree?] at hex
+    cases kind with
+    | RawPtr _ _ => cases hex
+    | Array llbcElem _ =>
+      dsimp only at hex
+      cases he : (SymTy.ofLLBCTy? krate ctx.aliasFuel llbcElem 0).map (fun (x : SymTy) => x.substRegion RegionVar.normalizeSig) <;>
+        rw [he] at hex <;> try cases hex
+      rw [Option.map_eq_some_iff] at hex
+      rcases hex with ⟨⟨vs, Ω'', s₁', it'⟩, hops, hEq⟩
+      injection hEq with hv hsig; subst hv; cases hsig
+      obtain ⟨hle, hΩ', hvs⟩ := tebExtractOperandsRangeITree?_props ctx ops _ s₀ s₁' Ω Ω'' vs hΩ hops
+      exact ⟨hle, hΩ', fun s t ht => list_has hvs s t (by simpa [tebValHasTypedSym] using ht)⟩
+    | Adt tref vid? fn? =>
+      cases fn? with
+      | some _ => simp at hex
+      | none =>
+        cases vid? with
+        | none =>
+          dsimp only at hex
+          cases htb : tref.builtin with
+          | some bi =>
+            rw [htb] at hex; (try dsimp only at hex)
+            cases bi <;> try cases hex
+            cases destTy? <;> try cases hex
+            rename_i dt; cases dt <;> try cases hex
+            rw [Option.map_eq_some_iff] at hex
+            rcases hex with ⟨⟨vs, Ω'', s₁', it'⟩, hops, hEq⟩
+            injection hEq with hv hsig; subst hv; cases hsig
+            obtain ⟨hle, hΩ', hvs⟩ := tebExtractOperandsRangeITree?_props ctx ops _ s₀ s₁' Ω Ω'' vs hΩ hops
+            exact ⟨hle, hΩ', fun s t ht => list_has hvs s t (by simpa [tebValHasTypedSym] using ht)⟩
+          | none =>
+            rw [htb] at hex; dsimp only at hex; obtain ⟨_, hex⟩ := teb_ite_none_some hex (by simp)
+            cases hadt : (SymTy.ofLLBCTy? krate ctx.aliasFuel (.Adt tref) 0).map (fun (x : SymTy) => x.substRegion RegionVar.normalizeSig) <;>
+              rw [hadt] at hex <;> try cases hex
+            rename_i tyA; cases tyA <;> try cases hex
+            dsimp only at hex; obtain ⟨_, hex⟩ := teb_ite_none_some hex (by simp)
+            cases hf : structAdtFields? krate opaqueAdts _ _ _ _ _ ctx.aliasFuel <;> rw [hf] at hex <;> try cases hex
+            rename_i p; rcases p with ⟨var?, fTys⟩; cases var? <;> try cases hex
+            rw [Option.map_eq_some_iff] at hex
+            rcases hex with ⟨⟨vs, Ω'', s₁', it'⟩, hops, hEq⟩
+            injection hEq with hv hsig; subst hv; cases hsig
+            obtain ⟨hle, hΩ', hvs⟩ := tebExtractOperandsRangeITree?_props ctx ops fTys s₀ s₁' Ω Ω'' vs hΩ hops
+            exact ⟨hle, hΩ', fun s t ht => list_has hvs s t (by simpa [tebValHasTypedSym] using ht)⟩
+        | some vid =>
+          dsimp only at hex; obtain ⟨_, hex⟩ := teb_ite_none_some hex (by simp)
+          cases hadt : (SymTy.ofLLBCTy? krate ctx.aliasFuel (.Adt tref) 0).map (fun (x : SymTy) => x.substRegion RegionVar.normalizeSig) <;>
+            rw [hadt] at hex <;> try cases hex
+          rename_i tyA; cases tyA <;> try cases hex
+          dsimp only at hex; obtain ⟨_, hex⟩ := teb_ite_none_some hex (by simp)
+          cases hf : enumAdtVariantFields? krate opaqueAdts _ _ _ _ _ vid none ctx.aliasFuel <;> rw [hf] at hex <;> try cases hex
+          rename_i p; rcases p with ⟨vd, fTys⟩
+          rw [Option.map_eq_some_iff] at hex
+          rcases hex with ⟨⟨vs, Ω'', s₁', it'⟩, hops, hEq⟩
+          injection hEq with hv hsig; subst hv; cases hsig
+          obtain ⟨hle, hΩ', hvs⟩ := tebExtractOperandsRangeITree?_props ctx ops fTys s₀ s₁' Ω Ω'' vs hΩ hops
+          exact ⟨hle, hΩ', fun s t ht => list_has hvs s t (by simpa [tebValHasTypedSym] using ht)⟩
+  | Discriminant pl =>
+    dsimp only [extractRvalRangeITree?, extractRvalDiscLenRepRangeITree?] at hex
+    cases hp : extractPlaceExprRangeITree? krate opaqueAdts ctx s₀ Ω pl with
+    | none => rw [hp] at hex; cases hex
+    | some p =>
+      rcases p with ⟨sp, Ω₁, s_pl, it_pl⟩; rw [hp] at hex; dsimp only at hex
+      obtain ⟨_, hex⟩ := teb_ite_none_some hex (by simp)
+      obtain ⟨_, hle, hsub⟩ := extractPlaceExprAtRangeITree?_props ctx 16 s₀ Ω pl sp Ω₁ s_pl hΩ hp
+      cases hres : resolvePlaceRead? Ω₁ sp 16 with
+      | none => rw [hres] at hex; cases hex
+      | some t =>
+        rw [hres] at hex; dsimp only at hex
+        obtain ⟨_, hex⟩ := teb_ite_none_some hex (by simp)
+        cases hread : t.read? Ω₁ with
+        | none => rw [hread] at hex; cases hex
+        | some v_raw =>
+          rw [hread] at hex; dsimp only at hex
+          cases hs : v_raw.stripLoans with
+          | variant _ _ _ _ =>
+            rw [hs] at hex; dsimp only at hex
+            cases hpt : placeSymTy? krate ctx.aliasFuel pl <;> rw [hpt] at hex <;> try cases hex
+            dsimp only at hex; obtain ⟨_, hex⟩ := teb_ite_some hex
+            rw [Option.map_eq_some_iff] at hex; rcases hex with ⟨a_d, _, hEq⟩
+            injection hEq with hv hsig; subst hv; cases hsig
+            exact ⟨hle, fun s t ht => Nat.lt_of_lt_of_le (hΩ s t (hsub s t ht)) hle, fun _ _ h => by simp [tebValHasTypedSym] at h⟩
+          | sym _ tyA | symB _ tyA =>
+            cases tyA with
+            | adt _ _ _ _ _ =>
+              rw [hs] at hex; dsimp only at hex; obtain ⟨_, hex⟩ := teb_ite_some hex
+              simp only [Option.some.injEq, Prod.mk.injEq] at hex; rcases hex with ⟨rfl, hsig⟩; cases hsig
+              refine ⟨Nat.le_trans hle (Nat.le_succ _),
+                fun s t ht => Nat.lt_of_lt_of_le (hΩ s t (hsub s t ht)) (Nat.le_trans hle (Nat.le_succ _)),
+                fun s t ht => ?_⟩
+              simp only [tebValHasTypedSym, Bool.and_eq_true, beq_iff_eq] at ht; rw [← ht.1]; exact Nat.lt_succ_self _
+            | _ => rw [hs] at hex; cases hex
+          | _ => rw [hs] at hex; cases hex
+  | Len pl _ _ =>
+    dsimp only [extractRvalRangeITree?, extractRvalDiscLenRepRangeITree?] at hex
+    cases hp : extractPlaceExprRangeITree? krate opaqueAdts ctx s₀ Ω pl with
+    | none => rw [hp] at hex; cases hex
+    | some p =>
+      rcases p with ⟨sp, Ω₁, s_pl, it_pl⟩; rw [hp] at hex; dsimp only at hex
+      obtain ⟨_, hex⟩ := teb_ite_none_some hex (by simp)
+      obtain ⟨_, hle, hsub⟩ := extractPlaceExprAtRangeITree?_props ctx 16 s₀ Ω pl sp Ω₁ s_pl hΩ hp
+      cases hres : resolvePlaceRead? Ω₁ sp 16 with
+      | none => rw [hres] at hex; cases hex
+      | some t =>
+        rw [hres] at hex; dsimp only at hex
+        obtain ⟨_, hex⟩ := teb_ite_none_some hex (by simp)
+        cases hread : t.read? Ω₁ <;> cases hpt : placeSymTy? krate ctx.aliasFuel pl <;>
+          rw [hread, hpt] at hex <;> try cases hex
+        rename_i ty_pl; cases ty_pl with
+        | array _ _ =>
+          obtain ⟨_, hex⟩ := teb_ite_some hex
+          simp only [Option.some.injEq, Prod.mk.injEq] at hex; rcases hex with ⟨rfl, hsig⟩; cases hsig
+          exact ⟨hle, fun s t ht => Nat.lt_of_lt_of_le (hΩ s t (hsub s t ht)) hle, fun _ _ h => by simp [tebValHasTypedSym] at h⟩
+        | slice _ =>
+          dsimp only at hex; split at hex <;> try contradiction
+          simp only [Option.some.injEq, Prod.mk.injEq] at hex; rcases hex with ⟨rfl, hsig⟩; cases hsig
+          refine ⟨Nat.le_trans hle (Nat.le_succ _),
+            fun s t ht => Nat.lt_of_lt_of_le (hΩ s t (hsub s t ht)) (Nat.le_trans hle (Nat.le_succ _)),
+            fun s t ht => ?_⟩
+          simp only [tebValHasTypedSym, Bool.and_eq_true, beq_iff_eq] at ht; rw [← ht.1]; exact Nat.lt_succ_self _
+        | _ => cases hex
+  | Repeat op _ cnt =>
+    dsimp only [extractRvalRangeITree?, extractRvalDiscLenRepRangeITree?] at hex
+    cases hcnt : constNatVal? cnt with
+    | none => rw [hcnt] at hex; cases hex
+    | some n =>
+      rw [hcnt] at hex; dsimp only at hex
+      cases ho : extractOperandRangeITree? krate opaqueAdts ctx s₀ Ω op with
+      | none => rw [ho] at hex; cases hex
+      | some p =>
+        rcases p with ⟨v₀, ⟨elemTy, Ω₁, s_op, it_op⟩⟩; rw [ho] at hex; dsimp only at hex
+        obtain ⟨_, hle, hsub, hbv⟩ := extractOperandAtRangeITree?_props ctx 16 s₀ Ω op v₀ elemTy Ω₁ s_op hΩ ho
+        by_cases hn1 : n == 1
+        · simp only [hn1, ↓reduceIte, Option.some.injEq, Prod.mk.injEq] at hex
+          rcases hex with ⟨rfl, hsig⟩; cases hsig
+          refine ⟨hle, fun s t ht => Nat.lt_of_lt_of_le (hΩ s t (hsub s t ht)) hle, fun s t ht => ?_⟩
+          simp only [tebValHasTypedSym, List.any_eq_true, List.mem_attach, true_and, Subtype.exists, List.mem_singleton] at ht
+          rcases ht with ⟨_, rfl, hft⟩; exact hbv s t hft
+        · have hn1F : (n == 1) = false := Bool.eq_false_iff.mpr hn1
+          simp only [hn1F, Bool.false_eq_true, ↓reduceIte] at hex
+          obtain ⟨_, hex⟩ := teb_ite_some hex; rw [Option.map_eq_some_iff] at hex
+          rcases hex with ⟨⟨vs, ns, n'⟩, href, hEq⟩
+          injection hEq with hv hsig; subst hv; cases hsig
+          have href' : dagPrep_refreshCopyVal? s_op (.array elemTy (List.replicate n v₀)) =
+              some (.array elemTy vs, ns, n') := by
+            rw [dagPrep_refreshCopyVal?.eq_def]; simp [href]
+          have hrb := tebRefreshCopyVal?_syms_bound (.array elemTy (List.replicate n v₀)) (.array elemTy vs) s_op n' ns href'
+          refine ⟨Nat.le_trans hle hrb.1, fun s t ht => Nat.lt_of_lt_of_le (hΩ s t (hsub s t ht)) (Nat.le_trans hle hrb.1),
+            fun s t ht => (hrb.2 s t ht).2⟩
+  | RawPtr _ _ | NullaryOp _ _ | ShallowInitBox _ _ | Unsupported =>
+    simp [extractRvalRangeITree?] at hex
 
 theorem tebWrapPostWeaken_congr {Eff : Effect.{0}} {krate : Crate} {fd : FunDecl}
     (ctx : PolyTyCtx Eff krate fd) {p₁ p₂ : SymPost}
@@ -807,14 +1324,63 @@ theorem tebWrapPostWeaken_normal_congr {Eff : Effect.{0}} {krate : Crate} {fd : 
     | cont_loop d => exact ⟨Ω₁, hget, fun _ _ h => ITreeRel.pure h⟩
     | ret => exact ⟨Ω₁, hget, fun _ _ h => ITreeRel.pure h⟩) hit
 
+def tebStraightStepAgreeOk (krate : Crate) (opaqueAdts : List TypeDeclId) (aliasFuel : Nat)
+    (spec : SymOracleSpec) (Ω : SymState) (s : Statement) : Bool :=
+  match s with
+  | .Assign dest rv =>
+    tebRvalAgreeOk krate opaqueAdts aliasFuel Ω rv (placeSymTy? krate aliasFuel dest) &&
+    match dagPrep_evalRvalRange? krate opaqueAdts aliasFuel Ω.freshSym Ω rv (placeSymTy? krate aliasFuel dest) with
+    | some (_, _, Ω₁, s₁) => tebPlaceExprAtRangeAgreeOk krate opaqueAdts aliasFuel 16 s₁ Ω₁ dest
+    | none => true
+  | .SetDiscriminant pl _ | .PlaceMention pl =>
+    tebPlaceExprAgreeOk krate opaqueAdts aliasFuel Ω pl
+  | .Drop pl fnPtr kind _ =>
+    tebPlaceExprAgreeOk krate opaqueAdts aliasFuel Ω pl &&
+    match dagPrep_evalPlaceExpr? krate opaqueAdts aliasFuel Ω pl with
+    | some (sp, Ω₁) =>
+      match resolvePlace? Ω₁ sp 16 with
+      | some h_pl =>
+        match h_pl.read? Ω₁ with
+        | some v =>
+          if kind == .Conditional && v.isBot then true
+          else match placeSymTy? krate aliasFuel pl with
+          | some ty =>
+            if spec.isNoopDrop fnPtr ty then true
+            else tebNoSliceAsArrayFn krate opaqueAdts aliasFuel Ω₁ 32 v ty
+          | none => true
+        | none => true
+      | none => true
+    | none => true
+  | .Assert data _ => tebOperandAgreeOk krate opaqueAdts aliasFuel Ω data.cond
+  | .Call c dest _ =>
+    tebPlaceExprAgreeOk krate opaqueAdts aliasFuel Ω dest &&
+    match spec.callSig? c.func with
+    | some info =>
+      match dagPrep_evalPlaceExpr? krate opaqueAdts aliasFuel Ω dest with
+      | some (sp_dest, Ω_destPre) =>
+        match resolvePlace? Ω_destPre sp_dest 16 with
+        | some h_destPre =>
+          match placeSymTy? krate aliasFuel dest with
+          | some τ_dest =>
+            match h_destPre.write? Ω_destPre (.bot τ_dest) with
+            | some Ω_preArgs => tebOperandsAgreeOk krate opaqueAdts aliasFuel Ω_preArgs c.args info.sig.inputs
+            | none => true
+          | none => true
+        | none => true
+      | none => true
+    | none => true
+  | _ => true
+
 theorem extractStraightStepITree?_congr {Eff : Effect.{0}} {krate : Crate}
     {opaqueAdts : List TypeDeclId} {fd : FunDecl} (ctx : PolyTyCtx Eff krate fd)
     (dropOracle : DropSpecOracle Eff krate ctx) (callOracle : CallSpecOracle Eff krate ctx)
     {spec : SymOracleSpec}
+    (hdrop : ∀ fp ty, dropOracle.isNoopDrop fp ty = spec.isNoopDrop fp ty)
     (hcall : ∀ fnOp, (callOracle fnOp).map (fun e => e.info) = spec.callSig? fnOp)
     {argCount : Nat} {Ω Ω_mid Ω_fin : SymState} {s : Statement} {postRel : List StateRelStep}
     {it : SymExecEnv ctx → ITree (termE ⊕ₑ Eff) (SymExitVal (SymExecEnv ctx))}
     (post₀ : SymPost)
+    (hstepAgree : tebStraightStepAgreeOk krate opaqueAdts ctx.aliasFuel spec Ω s = true)
     (hs : dagPrep_checkStraightStep? krate opaqueAdts ctx.aliasFuel fd spec argCount Ω s = some Ω_mid)
     (hmono : tebStaticLoansMonoB Ω Ω_mid = true)
     (hrelAgree : tebCheckStateRelTraceAgree? krate opaqueAdts ctx.aliasFuel Ω_mid postRel = true)
@@ -833,14 +1399,16 @@ theorem extractStraightStepITree?_congr {Eff : Effect.{0}} {krate : Crate}
   cases s with
   | Assign dest rv =>
     dsimp only [dagPrep_checkStraightStep?] at hs
-    cases hrv : dagPrep_evalRval? krate opaqueAdts ctx.aliasFuel Ω rv (placeSymTy? krate ctx.aliasFuel dest) with
+    dsimp only [tebStraightStepAgreeOk] at hstepAgree
+    simp only [Bool.and_eq_true] at hstepAgree; rcases hstepAgree with ⟨hokRv, hokPl⟩
+    cases hrv : dagPrep_evalRvalRange? krate opaqueAdts ctx.aliasFuel Ω.freshSym Ω rv (placeSymTy? krate ctx.aliasFuel dest) with
     | none => rw [hrv] at hs; cases hs
     | some p =>
-      rcases p with ⟨v_new, τ_new, Ω₁⟩; rw [hrv] at hs; dsimp only at hs
-      cases hp : dagPrep_evalPlaceExpr? krate opaqueAdts ctx.aliasFuel Ω₁ dest with
+      rcases p with ⟨v_new, τ_new, Ω₁, s₁⟩; rw [hrv] at hs hokPl; dsimp only at hs hokPl
+      cases hp : dagPrep_evalPlaceExprRange? krate opaqueAdts ctx.aliasFuel s₁ Ω₁ dest with
       | none => rw [hp] at hs; cases hs
       | some q =>
-        rcases q with ⟨sp, Ω₂⟩; rw [hp] at hs; dsimp only at hs
+        rcases q with ⟨sp, Ω₂, s₂⟩; rw [hp] at hs; dsimp only at hs
         obtain ⟨hbnd', hs⟩ := dp_ite_none_some hs
         have hbnd : dagPrep_checkPlaceBounds Ω₂ sp = true := by cases hbc : dagPrep_checkPlaceBounds Ω₂ sp <;> simp_all
         cases hres : resolvePlace? Ω₂ sp 16 with
@@ -858,21 +1426,27 @@ theorem extractStraightStepITree?_congr {Eff : Effect.{0}} {krate : Crate}
             | some τ_dest =>
               rw [hread, hty] at hs; dsimp only at hs
               obtain ⟨hc, hw⟩ := dp_ite_some hs; simp only [Bool.and_eq_true] at hc
-              obtain ⟨it_rv, hex_rv, hm1, _⟩ := extractRvalITree?_sound ctx hsglob hrv
-              obtain ⟨it_pl, hex_pl, _, _⟩ := extractPlaceExprITree?_sound ctx (StaticGlobalSig.empty_valid ctx Ω₁) hp
+              have hfr0 : ∀ σ, Ω.freshSym ≤ σ → Ω.SymFresh σ := fun σ hle hcon =>
+                not_mem_of_listMaxNat_lt (Nat.lt_of_succ_le hle) ((mem_allSyms_iff_containsSym Ω σ).mpr hcon)
+              obtain ⟨hm1, _, hfr1, it_rv, hex_rv, _⟩ := extractRvalRangeITree?_sound ctx hsglob hfr0 hrv
+              obtain ⟨_, hΩ₁, hv₁⟩ := tebExtractRvalRangeITree?_props ctx (fun _ _ ht => tebStateHasTypedSym_lt_freshSym ht) hex_rv
+              obtain ⟨_, _, it_pl, hex_pl, _, _⟩ :=
+                extractPlaceExprRangeITree?_sound ctx (StaticGlobalSig.empty_valid ctx Ω₁) hfr1 hp
               dsimp only [extractStraightStepITree?] at hex
               rw [hex_rv] at hex; dsimp only at hex; rw [hex_pl] at hex
               simp only [hbnd, Bool.not_true, Bool.false_eq_true, ↓reduceIte, hres, hal'.1, hal'.2,
                 Bool.or_self, hread, hty, hc.1, hc.2, Bool.and_self, hw, hmono, hex_rel, Option.map_some,
                 Option.some.injEq, Prod.mk.injEq] at hex
               rcases hex with ⟨_, rfl⟩
-              refine ITreeRel.bind (extractRvalITree?_congr ctx (fun _ _ => False) hex_rv hagree.to_P)
+              refine ITreeRel.bind (extractRvalRangeITree?_congr ctx (fun _ _ => False) hokRv
+                  (fun _ _ ht => tebStateHasTypedSym_lt_freshSym ht) (fun _ _ hf => False.elim hf) hex_rv hagree.to_P)
                 fun ⟨e₁, _⟩ ⟨e₂, _⟩ ⟨h1, _⟩ => ?_
-              refine ITreeRel.bind (extractPlaceExprITree?_congr ctx
-                (fun s t => False ∨ tebValHasTypedSym s t v_new = true) hex_pl h1)
+              refine ITreeRel.bind (extractPlaceExprAtRangeITree?_congr ctx 16 s₁ Ω₁ dest sp Ω₂ s₂
+                  (fun s t => False ∨ tebValHasTypedSym s t v_new = true) hokPl hΩ₁
+                  (fun s t hm => by rcases hm with hf | hv'; cases hf; exact hv₁ s t hv') hex_pl h1)
                 fun e₁' e₂' h2 => ?_
               have h2mid : EnvStateAgree Ω_mid e₁' e₂' :=
-                ⟨h2.1, h2.2.1, fun s t ht => h2.2.2 s t (by
+                ⟨h2.1, h2.2.1, h2.2.2.1, fun s t ht => h2.2.2.2 s t (by
                   rcases tebSymHole_write?_hasTypedSym hw ht with h0 | hv
                   · exact .inl h0
                   · exact .inr (.inr hv))⟩
@@ -918,14 +1492,16 @@ theorem extractStraightStepITree?_congr {Eff : Effect.{0}} {krate : Crate}
                     rw [hvd] at hs; dsimp only at hs
                     obtain ⟨hfl, hw⟩ := dp_ite_some hs
                     obtain ⟨it_pl, hex_pl, _, _⟩ := extractPlaceExprITree?_sound ctx hsglob hp
+                    dsimp only [tebStraightStepAgreeOk] at hstepAgree
                     simp only [extractStraightStepITree?, hex_pl, hbnd, Bool.not_true, Bool.false_eq_true, ↓reduceIte,
                       hres, hal'.1, hal'.2, Bool.or_self, hread, hty, hcond'.1, hcond'.2, htd, hkind, hvd, hfl,
                       hw, hmono, hex_rel, Option.map_some, Option.some.injEq, Prod.mk.injEq] at hex
                     rcases hex with ⟨_, rfl⟩
-                    refine ITreeRel.bind (extractPlaceExprITree?_congr ctx (fun _ _ => False) hex_pl hagree.to_P)
+                    refine ITreeRel.bind (extractPlaceExprITree?_congr ctx (fun _ _ => False) hstepAgree
+                        (fun _ _ hf => False.elim hf) hex_pl hagree.to_P)
                       fun e₁ e₂ h1 => ?_
                     have h1mid : EnvStateAgree Ω_mid e₁ e₂ :=
-                      ⟨h1.1, h1.2.1, fun s t ht => h1.2.2 s t (by
+                      ⟨h1.1, h1.2.1, h1.2.2.1, fun s t ht => h1.2.2.2 s t (by
                         rcases tebSymHole_write?_hasTypedSym hw ht with h0 | hvar
                         · exact .inl h0
                         · simp [tebValHasTypedSym] at hvar)⟩
@@ -1001,6 +1577,7 @@ theorem extractStraightStepITree?_congr {Eff : Effect.{0}} {krate : Crate}
         (ITreeRel.pure ⟨Ω, SymPost.get_withNormal_normal _ _, hagree⟩)
   | PlaceMention pl =>
     dsimp only [dagPrep_checkStraightStep?] at hs
+    dsimp only [tebStraightStepAgreeOk] at hstepAgree
     cases hp : dagPrep_evalPlaceExpr? krate opaqueAdts ctx.aliasFuel Ω pl with
     | none => rw [hp] at hs; cases hs
     | some p =>
@@ -1012,21 +1589,24 @@ theorem extractStraightStepITree?_congr {Eff : Effect.{0}} {krate : Crate}
         Option.some.injEq, Prod.mk.injEq] at hex
       rcases hex with ⟨_, rfl⟩
       refine tebWrapPostWeaken_normal_congr ctx hxf_congr ?_
-      refine ITreeRel.bind (extractPlaceExprITree?_congr ctx (fun _ _ => False) hex_pl hagree.to_P)
+      refine ITreeRel.bind (extractPlaceExprITree?_congr ctx (fun _ _ => False) hstepAgree
+          (fun _ _ hf => False.elim hf) hex_pl hagree.to_P)
         fun e₁ e₂ h1 => ?_
       exact ITreeRel.pure ⟨Ω₁, SymPost.get_withNormal_normal _ _, h1.to_agree⟩
   | Drop pl fnPtr kind uw =>
     dsimp only [dagPrep_checkStraightStep?] at hs
+    dsimp only [tebStraightStepAgreeOk] at hstepAgree
+    simp only [Bool.and_eq_true] at hstepAgree; rcases hstepAgree with ⟨hokPl, hokDrop⟩
     cases hp : dagPrep_evalPlaceExpr? krate opaqueAdts ctx.aliasFuel Ω pl with
     | none => rw [hp] at hs; cases hs
     | some p =>
-      rcases p with ⟨sp, Ω₁⟩; rw [hp] at hs; dsimp only at hs
+      rcases p with ⟨sp, Ω₁⟩; rw [hp] at hs hokDrop; dsimp only at hs hokDrop
       obtain ⟨hbnd', hs⟩ := dp_ite_none_some hs
       have hbnd : dagPrep_checkPlaceBounds Ω₁ sp = true := by cases hb : dagPrep_checkPlaceBounds Ω₁ sp <;> simp_all
       cases hres : resolvePlace? Ω₁ sp 16 with
       | none => rw [hres] at hs; cases hs
       | some h_pl =>
-        rw [hres] at hs; dsimp only at hs
+        rw [hres] at hs hokDrop; dsimp only at hs hokDrop
         obtain ⟨hbox', hs⟩ := dp_ite_none_some hs
         have hbox : noAliasedBoxDerefPtr Ω₁ sp = true := by cases hb : noAliasedBoxDerefPtr Ω₁ sp <;> simp_all
         obtain ⟨it_pl, hex_pl, _, _⟩ := extractPlaceExprITree?_sound ctx hsglob hp
@@ -1043,6 +1623,11 @@ theorem extractStraightStepITree?_congr {Eff : Effect.{0}} {krate : Crate}
                    h_pl.write? Ω₁ (.bot ty)
                  else none
                | none => none) = some Ω_mid,
+              (match placeSymTy? krate ctx.aliasFuel pl with
+               | some ty =>
+                 if spec.isNoopDrop fnPtr ty then true
+                 else tebNoSliceAsArrayFn krate opaqueAdts ctx.aliasFuel Ω₁ 32 v ty
+               | none => true) = true →
               (match placeSymTy? krate ctx.aliasFuel pl with
                | some ty =>
                  if v.hasNoLoansOrBorrows && !v.isBot &&
@@ -1070,17 +1655,18 @@ theorem extractStraightStepITree?_congr {Eff : Effect.{0}} {krate : Crate}
                  else none
                | none => none) = some (Ω_fin, it) →
               ITreeRel (SymExitValRel (post₀.withNormal Ω_fin)) (it env₁) (it env₂) := by
-            intro ha hExA
+            intro ha hnosa hExA
             obtain ⟨hns, ha⟩ := dp_ite_none_some ha
             cases hty : placeSymTy? krate ctx.aliasFuel pl with
             | none => rw [hty] at ha; cases ha
             | some ty =>
-              rw [hty] at ha; dsimp only at ha
+              rw [hty] at ha hnosa; dsimp only at ha hnosa
               obtain ⟨hcond, hw⟩ := dp_ite_some ha
               simp only [hty, hcond, ↓reduceIte, hw, hmono, hex_rel, Option.map_some,
                 Option.some.injEq, Prod.mk.injEq] at hExA
               rcases hExA with ⟨_, rfl⟩
-              refine ITreeRel.bind (extractPlaceExprITree?_congr ctx (fun _ _ => False) hex_pl hagree.to_P)
+              refine ITreeRel.bind (extractPlaceExprITree?_congr ctx (fun _ _ => False) hokPl
+                  (fun _ _ hf => False.elim hf) hex_pl hagree.to_P)
                 fun e₁ e₂ h1 => ?_
               have h1ag := h1.to_agree
               have h1mid : EnvStateAgree Ω_mid e₁ e₂ :=
@@ -1093,9 +1679,11 @@ theorem extractStraightStepITree?_congr {Eff : Effect.{0}} {krate : Crate}
                 refine ITreeRel.bind (hxf_congr e₁ e₂ h1mid) fun e₁' e₂' h2 => ?_
                 exact ITreeRel.pure ⟨Ω_fin, SymPost.get_withNormal_normal _ _, h2⟩
               · have hndF : dropOracle.isNoopDrop fnPtr ty = false := Bool.eq_false_iff.mpr hnd
+                have hndS : spec.isNoopDrop fnPtr ty = false := (hdrop fnPtr ty).symm.trans hndF
+                simp only [hndS, Bool.false_eq_true, ↓reduceIte] at hnosa
                 simp only [hndF, Bool.false_eq_true, ↓reduceIte]
-                have hev := evalSymValFn?_congr (opaqueAdts := opaqueAdts) ctx Ω₁ h1ag.2.2 32 v ty
-                  (fun s t ht => h1ag.2.2 s t (tebSymHole_read?_hasTypedSym hread ht))
+                have hev := evalSymValFn?_congr (opaqueAdts := opaqueAdts) ctx Ω₁ h1ag.2.2.2 32 v ty hnosa
+                  (fun s t ht => h1ag.2.2.2 s t (tebSymHole_read?_hasTypedSym hread ht))
                 rw [hev]
                 cases evalSymValFn? krate opaqueAdts ctx Ω₁ e₂.vals 32 v ty with
                 | none => exact ITreeRel.ub _ _
@@ -1105,12 +1693,12 @@ theorem extractStraightStepITree?_congr {Eff : Effect.{0}} {krate : Crate}
                   exact ITreeRel.pure ⟨Ω_fin, SymPost.get_withNormal_normal _ _, h2⟩
           cases kind with
           | Precise =>
-            rw [hread] at hs
+            rw [hread] at hs hokDrop
             have hns : h_pl.insideLoanShr = false := by dsimp only at hs; split at hs <;> simp_all
             dsimp only [extractStraightStepITree?] at hex
             rw [hex_pl] at hex
             simp only [hbnd, Bool.not_true, Bool.false_eq_true, ↓reduceIte, hres, hbox, hread, hns] at hex
-            exact doActive hs hex
+            exact doActive hs hokDrop hex
           | Conditional =>
             by_cases hbot : v.isBot = true
             · cases v <;> try (simp [SymVal.isBot] at hbot; done)
@@ -1121,7 +1709,8 @@ theorem extractStraightStepITree?_congr {Eff : Effect.{0}} {krate : Crate}
                 hmono, hex_rel, Option.map_some, Option.some.injEq, Prod.mk.injEq] at hex
               rcases hex with ⟨_, rfl⟩
               refine tebWrapPostWeaken_normal_congr ctx hxf_congr ?_
-              refine ITreeRel.bind (extractPlaceExprITree?_congr ctx (fun _ _ => False) hex_pl hagree.to_P)
+              refine ITreeRel.bind (extractPlaceExprITree?_congr ctx (fun _ _ => False) hokPl
+                  (fun _ _ hf => False.elim hf) hex_pl hagree.to_P)
                 fun e₁ e₂ h1 => ?_
               exact ITreeRel.pure ⟨Ω₁, SymPost.get_withNormal_normal _ _, h1.to_agree⟩
             · have hbotF : v.isBot = false := Bool.eq_false_iff.mpr hbot
@@ -1136,6 +1725,13 @@ theorem extractStraightStepITree?_congr {Eff : Effect.{0}} {krate : Crate}
                   | none => none) = some Ω_mid := by
                 rw [hread] at hs; cases v <;> simp [SymVal.isBot] at hbotF <;> exact hs
               have hns : h_pl.insideLoanShr = false := by split at hs' <;> simp_all
+              have hnosa' : (match placeSymTy? krate ctx.aliasFuel pl with
+                  | some ty =>
+                    if spec.isNoopDrop fnPtr ty then true
+                    else tebNoSliceAsArrayFn krate opaqueAdts ctx.aliasFuel Ω₁ 32 v ty
+                  | none => true) = true := by
+                rw [hread] at hokDrop
+                simpa [hbotF] using hokDrop
               dsimp only [extractStraightStepITree?] at hex
               rw [hex_pl] at hex
               simp only [hbnd, Bool.not_true, Bool.false_eq_true, ↓reduceIte, hres, hbox, hread] at hex
@@ -1168,9 +1764,10 @@ theorem extractStraightStepITree?_congr {Eff : Effect.{0}} {krate : Crate}
                   | none => none) = some (Ω_fin, it) := by
                 cases v <;> simp [SymVal.isBot] at hbotF <;> exact hex
               simp only [hns, Bool.false_eq_true, ↓reduceIte] at hexA
-              exact doActive hs' hexA
+              exact doActive hs' hnosa' hexA
   | Assert data uw =>
     dsimp only [dagPrep_checkStraightStep?] at hs
+    dsimp only [tebStraightStepAgreeOk] at hstepAgree
     cases ho : dagPrep_evalOperand? krate opaqueAdts ctx.aliasFuel Ω data.cond with
     | none => rw [ho] at hs; cases hs
     | some p =>
@@ -1184,12 +1781,13 @@ theorem extractStraightStepITree?_congr {Eff : Effect.{0}} {krate : Crate}
           simp only [hmono, ↓reduceIte, hex_rel, Option.map_some, Option.some.injEq, Prod.mk.injEq] at hex
           rcases hex with ⟨_, rfl⟩
           refine tebWrapPostWeaken_normal_congr ctx hxf_congr ?_
-          refine ITreeRel.bind (extractOperandITree?_congr ctx (fun _ _ => False) hex_c hagree.to_P)
+          refine ITreeRel.bind (extractOperandITree?_congr ctx (fun _ _ => False) hstepAgree
+              (fun _ _ hf => False.elim hf) hex_c hagree.to_P)
             fun ⟨e₁, a₁⟩ ⟨e₂, a₂⟩ ⟨h1, ha, _⟩ => ?_
           subst ha; dsimp only
           split
           · exact ITreeRel.pure ⟨Ω₁, SymPost.get_withNormal_normal _ _,
-              ⟨h1.1, h1.2.1, fun s t ht => h1.2.2 s t (.inl ht)⟩⟩
+              ⟨h1.1, h1.2.1, h1.2.2.1, fun s t ht => h1.2.2.2 s t (.inl ht)⟩⟩
           · split
             · exact ITreeRel.ub _ _
             · exact ITreeRel.panic _
@@ -1197,24 +1795,26 @@ theorem extractStraightStepITree?_congr {Eff : Effect.{0}} {krate : Crate}
       | _ => rw [ho] at hs; cases hs
   | Call c dest uw =>
     dsimp only [dagPrep_checkStraightStep?] at hs
+    dsimp only [tebStraightStepAgreeOk] at hstepAgree
+    simp only [Bool.and_eq_true] at hstepAgree; rcases hstepAgree with ⟨hokDest, hokArgs⟩
     cases hsig : spec.callSig? c.func with
     | none => rw [hsig] at hs; cases hs
     | some info =>
-      rw [hsig] at hs; dsimp only at hs
+      rw [hsig] at hs hokArgs; dsimp only at hs hokArgs
       have hcallEq := hcall c.func
       rw [hsig, Option.map_eq_some_iff] at hcallEq
       rcases hcallEq with ⟨entry, hentry, hinfo⟩
       cases hp : dagPrep_evalPlaceExpr? krate opaqueAdts ctx.aliasFuel Ω dest with
       | none => rw [hp] at hs; cases hs
       | some p =>
-        rcases p with ⟨sp_dest, Ω_destPre⟩; rw [hp] at hs; dsimp only at hs
+        rcases p with ⟨sp_dest, Ω_destPre⟩; rw [hp] at hs hokArgs; dsimp only at hs hokArgs
         obtain ⟨_, hs⟩ := dp_ite_none_some hs
         have hbnd : dagPrep_checkPlaceBounds Ω_destPre sp_dest = true := by
           cases hb : dagPrep_checkPlaceBounds Ω_destPre sp_dest <;> simp_all
         cases hresPre : resolvePlace? Ω_destPre sp_dest 16 with
         | none => rw [hresPre] at hs; cases hs
         | some h_destPre =>
-          rw [hresPre] at hs; dsimp only at hs
+          rw [hresPre] at hs hokArgs; dsimp only at hs hokArgs
           obtain ⟨hal, hs⟩ := dp_ite_none_some hs
           have hal' : noAliasedBoxDerefPtr Ω_destPre sp_dest = true ∧ h_destPre.insideLoanShr = false := by
             cases h1 : noAliasedBoxDerefPtr Ω_destPre sp_dest <;> cases h2 : h_destPre.insideLoanShr <;> simp_all
@@ -1224,12 +1824,12 @@ theorem extractStraightStepITree?_congr {Eff : Effect.{0}} {krate : Crate}
             cases hty : placeSymTy? krate ctx.aliasFuel dest with
             | none => rw [hread, hty] at hs; cases hs
             | some τ_dest =>
-              rw [hread, hty] at hs; dsimp only at hs
+              rw [hread, hty] at hs; rw [hty] at hokArgs; dsimp only at hs hokArgs
               obtain ⟨hc, hs⟩ := dp_ite_some hs; simp only [Bool.and_eq_true] at hc
               cases hdeinit : h_destPre.write? Ω_destPre (.bot τ_dest) with
               | none => rw [hdeinit] at hs; cases hs
               | some Ω_preArgs =>
-                rw [hdeinit] at hs; dsimp only at hs
+                rw [hdeinit] at hs hokArgs; dsimp only at hs hokArgs
                 cases hargs : dagPrep_evalOperands? krate opaqueAdts ctx.aliasFuel Ω_preArgs c.args info.sig.inputs with
                 | none => rw [hargs] at hs; cases hs
                 | some q =>
@@ -1250,9 +1850,11 @@ theorem extractStraightStepITree?_congr {Eff : Effect.{0}} {krate : Crate}
                           some (argVals, Ω_args) := by rw [← entry.hsigIn, hinfo]; exact hargs
                       obtain ⟨it_args, hex_args, _, _⟩ := extractOperandsITree?_sound ctx c.args entry.inputTys Ω_preArgs Ω_args argVals
                         (StaticGlobalSig.empty_valid ctx Ω_preArgs) hargs'
+                      have hokArgs' : tebOperandsAgreeOk krate opaqueAdts ctx.aliasFuel Ω_preArgs c.args entry.inputTys = true := by
+                        rw [← entry.hsigIn, hinfo]; exact hokArgs
                       have hcs' : dagPrep_checkCallSite? krate opaqueAdts fd Ω_args entry.info argVals = some (v_ret, Ω_mid') := by
                         rw [hinfo]; exact hcs
-                      obtain ⟨mainPairs, pipePairs, A_in, P_in, A_out, P_out, hex_cs, _, _⟩ :=
+                      obtain ⟨mainPairs, pipePairs, A_in, P_in, A_out, P_out, S_ret, hex_cs, _, _⟩ :=
                         extractCallSiteMatch?_sound hcs'
                       have htyEq : entry.outputTy.eqUpToRegions τ_dest = true := by
                         rw [← entry.hsigOut, hinfo]; exact hc.2
@@ -1263,41 +1865,54 @@ theorem extractStraightStepITree?_congr {Eff : Effect.{0}} {krate : Crate}
                         Bool.or_self, hread, hty, hc.1, htyEq, Bool.and_self, hdeinit, hex_args, hex_cs,
                         hresPost, hnsPost, hw, hmono, hex_rel, Option.map_some, Option.some.injEq, Prod.mk.injEq] at hex
                       rcases hex with ⟨_, rfl⟩
-                      obtain ⟨⟨S_ret, st', hpo⟩, huniq, hmid⟩ := tebExtractCallSiteMatch?_props hex_cs
-                      refine ITreeRel.bind (extractPlaceExprITree?_congr ctx (fun _ _ => False) hex_dest hagree.to_P)
+                      obtain ⟨⟨S_ret', st', hpo⟩, huniq, hmid⟩ := tebExtractCallSiteMatch?_props hex_cs
+                      refine ITreeRel.bind (extractPlaceExprITree?_congr ctx (fun _ _ => False) hokDest
+                          (fun _ _ hf => False.elim hf) hex_dest hagree.to_P)
                         fun e₀₁ e₀₂ h0 => ?_
                       have h0pre : EnvStateAgree Ω_preArgs e₀₁ e₀₂ :=
                         h0.to_agree.mono (fun s t ht => by
                           rcases tebSymHole_write?_hasTypedSym hdeinit ht with ha | hbot
                           · exact ha
                           · simp [tebValHasTypedSym] at hbot)
-                      refine ITreeRel.bind (extractOperandsITree?_congr ctx c.args entry.inputTys Ω_preArgs Ω_args
-                          argVals (fun _ _ => False) hex_args h0pre.to_P)
+                      refine ITreeRel.bind (extractOperandsITree?_congr ctx (fun _ _ => False) hokArgs'
+                          (fun _ _ hf => False.elim hf) hex_args h0pre.to_P)
                         fun ⟨e₁₁, argTup₁⟩ ⟨e₁₂, argTup₂⟩ ⟨h1, hargEq⟩ => ?_
                       subst hargEq
                       refine ITreeRel.bind (ITreeRel.refl_eq _) fun cr₁ cr₂ hcr => ?_
                       subst hcr
                       have h1ag : EnvStateAgree Ω_args e₁₁ e₁₂ :=
-                        ⟨h1.1, h1.2.1, fun s t ht => h1.2.2 s t (.inl ht)⟩
+                        ⟨h1.1, h1.2.1, h1.2.2.1, fun s t ht => h1.2.2.2 s t (.inl ht)⟩
+                      let callFreshLoans :=
+                        (loansInVal v_ret ++
+                          (entry.info.outlivesDagOrder.flatMap fun ρ => (A_out ρ).flatMap loansInAbsEntry) ++
+                          S_ret.map Prod.fst).eraseDups
+                      have hmint := tebFoldl_mintFreshLoan_agree callFreshLoans Ω_args.allLoans h1ag.1 h1ag.2.1 h1ag.2.2.1
                       have heqCall : ∀ (a_ret : ctx.carrier entry.outputTy),
                           EnvStateAgree Ω_mid
-                            (e₁₁.withVals (bindProjOutput ctx mainPairs A_out entry.outputTy v_ret a_ret))
-                            (e₁₂.withVals (bindProjOutput ctx mainPairs A_out entry.outputTy v_ret a_ret)) := fun a_ret => by
+                            ((callFreshLoans.foldl (fun e ℓ => e.mintFreshLoan Ω_args.allLoans ℓ) e₁₁).withVals
+                              (bindProjOutput ctx mainPairs A_out entry.outputTy v_ret a_ret))
+                            ((callFreshLoans.foldl (fun e ℓ => e.mintFreshLoan Ω_args.allLoans ℓ) e₁₂).withVals
+                              (bindProjOutput ctx mainPairs A_out entry.outputTy v_ret a_ret)) := fun a_ret => by
                         have hbp := tebBindProjOutput_congr ctx mainPairs A_out huniq (sizeOf entry.info.sig.output)
-                          (fun s t => tebStateHasTypedSym Ω_args s t = true) e₁₁.vals e₁₂.vals
+                          (fun s t => tebStateHasTypedSym Ω_args s t = true)
+                          (callFreshLoans.foldl (fun e ℓ => e.mintFreshLoan Ω_args.allLoans ℓ) e₁₁).vals
+                          (callFreshLoans.foldl (fun e ℓ => e.mintFreshLoan Ω_args.allLoans ℓ) e₁₂).vals
                           entry.info.sig.output { nextSym := Ω_args.freshSym, nextLoan := Ω_args.freshLoan } st'
-                          v_ret A_out P_out S_ret (cast (congrArg ctx.carrier entry.hsigOut.symm) a_ret)
-                          (Nat.le_refl _) (hinfo ▸ hcallOutNoPat c dest uw info rfl hsig) h1ag.2.2 hpo (fun _ _ hm => hm)
+                          v_ret A_out P_out S_ret' (cast (congrArg ctx.carrier entry.hsigOut.symm) a_ret)
+                          (Nat.le_refl _) (hinfo ▸ hcallOutNoPat c dest uw info rfl hsig)
+                          (by rw [hmint.2.2.2.1, hmint.2.2.2.2]; exact h1ag.2.2.2) hpo (fun _ _ hm => hm)
                         have hcastBind : ∀ (τ₁ τ₂ : SymTy) (he : τ₁ = τ₂) (a : ctx.carrier τ₂) Γ,
                             bindProjOutput ctx mainPairs A_out τ₁ v_ret (cast (congrArg ctx.carrier he.symm) a) Γ =
                               bindProjOutput ctx mainPairs A_out τ₂ v_ret a Γ := fun _ _ he a Γ => by subst he; rfl
                         have hbp' : EnvValsAgreePred (fun s t => tebStateHasTypedSym Ω_args s t = true ∨
                               tebValHasTypedSym s t v_ret = true ∨
                               ∃ ρ e, e ∈ A_out ρ ∧ tebEntryHasTypedSym s t e = true)
-                            (bindProjOutput ctx mainPairs A_out entry.outputTy v_ret a_ret e₁₁.vals)
-                            (bindProjOutput ctx mainPairs A_out entry.outputTy v_ret a_ret e₁₂.vals) := by
+                            (bindProjOutput ctx mainPairs A_out entry.outputTy v_ret a_ret
+                              (callFreshLoans.foldl (fun e ℓ => e.mintFreshLoan Ω_args.allLoans ℓ) e₁₁).vals)
+                            (bindProjOutput ctx mainPairs A_out entry.outputTy v_ret a_ret
+                              (callFreshLoans.foldl (fun e ℓ => e.mintFreshLoan Ω_args.allLoans ℓ) e₁₂).vals) := by
                           simpa only [hcastBind entry.info.sig.output entry.outputTy entry.hsigOut] using hbp
-                        refine ⟨h1ag.1, h1ag.2.1, fun s t ht => hbp' s t ?_⟩
+                        refine ⟨hmint.1, hmint.2.1, hmint.2.2.1, fun s t ht => hbp' s t ?_⟩
                         rcases tebSymHole_write?_hasTypedSym hw ht with hmid_st | hv_ret
                         · rcases hmid s t hmid_st with hargs_st | hA_st
                           · exact .inl hargs_st
@@ -1308,36 +1923,38 @@ theorem extractStraightStepITree?_congr {Eff : Effect.{0}} {krate : Crate}
                             let resPair : ctx.carrier entry.outputTy ×
                                 BackClosureTuple Eff krate fd ctx.tyCarriers ctx.constVals ctx.dicts entry.info ctx.adtMap :=
                               cast (by simp [CallSpecResult, hmut]) cr₁
-                            let env₁' := e₁₁.withVals
+                            let env₁' := (callFreshLoans.foldl (fun e ℓ => e.mintFreshLoan Ω_args.allLoans ℓ) e₁₁).withVals
                               (bindProjOutput ctx mainPairs A_out entry.outputTy v_ret resPair.1)
                             registerCallBacks ctx entry.info mainPairs pipePairs A_in P_in A_out P_out resPair.2 env₁'
                               (some argVals) (some v_ret)
                           else
                             let a_ret : ctx.carrier entry.outputTy := cast (by simp [CallSpecResult, hmut]) cr₁
-                            e₁₁.withVals (bindProjOutput ctx mainPairs A_out entry.outputTy v_ret a_ret))
+                            (callFreshLoans.foldl (fun e ℓ => e.mintFreshLoan Ω_args.allLoans ℓ) e₁₁).withVals
+                              (bindProjOutput ctx mainPairs A_out entry.outputTy v_ret a_ret))
                           (if hmut : entry.info.sig.hasNonStaticMutSignature then
                             let resPair : ctx.carrier entry.outputTy ×
                                 BackClosureTuple Eff krate fd ctx.tyCarriers ctx.constVals ctx.dicts entry.info ctx.adtMap :=
                               cast (by simp [CallSpecResult, hmut]) cr₁
-                            let env₁' := e₁₂.withVals
+                            let env₁' := (callFreshLoans.foldl (fun e ℓ => e.mintFreshLoan Ω_args.allLoans ℓ) e₁₂).withVals
                               (bindProjOutput ctx mainPairs A_out entry.outputTy v_ret resPair.1)
                             registerCallBacks ctx entry.info mainPairs pipePairs A_in P_in A_out P_out resPair.2 env₁'
                               (some argVals) (some v_ret)
                           else
                             let a_ret : ctx.carrier entry.outputTy := cast (by simp [CallSpecResult, hmut]) cr₁
-                            e₁₂.withVals (bindProjOutput ctx mainPairs A_out entry.outputTy v_ret a_ret)) := by
+                            (callFreshLoans.foldl (fun e ℓ => e.mintFreshLoan Ω_args.allLoans ℓ) e₁₂).withVals
+                              (bindProjOutput ctx mainPairs A_out entry.outputTy v_ret a_ret)) := by
                         by_cases hmut : entry.info.sig.hasNonStaticMutSignature
                         · simp only [hmut, ↓reduceDIte]
                           let resPair := (cast (by simp [CallSpecResult, hmut]) cr₁ :
                             ctx.carrier entry.outputTy ×
                               BackClosureTuple Eff krate fd ctx.tyCarriers ctx.constVals ctx.dicts entry.info ctx.adtMap)
                           have hbase := heqCall resPair.1
-                          have hreg := tebRegisterCallBacks_slots_backs ctx entry.info mainPairs pipePairs
+                          have hreg := tebRegisterCallBacks_backs_origins ctx entry.info mainPairs pipePairs
                             A_in P_in A_out P_out (some argVals) (some v_ret) entry.info.outlivesDagOrder resPair.2
-                            hbase.1 hbase.2.1
-                          refine ⟨hreg.1, hreg.2.1, ?_⟩
+                            hbase.1 hbase.2.1 hbase.2.2.1
+                          refine ⟨hreg.1, hreg.2.1, hreg.2.2.1, ?_⟩
                           dsimp only [registerCallBacks]
-                          rw [hreg.2.2.1, hreg.2.2.2]; exact hbase.2.2
+                          rw [hreg.2.2.2.1, hreg.2.2.2.2]; exact hbase.2.2.2
                         · simp only [hmut]
                           exact heqCall _
                       refine ITreeRel.bind (hxf_congr _ _ hcallEnv) fun e₂₁ e₂₂ h2 => ?_
@@ -1352,10 +1969,47 @@ theorem extractStraightStepITree?_congr {Eff : Effect.{0}} {krate : Crate}
   | UndefinedBehavior | Unsupported _ | Switch _ _ | Loop _ =>
     simp [dagPrep_checkStraightStep?] at hs
 
+def tebCheckShallowBoxDropAgreeOk (krate : Crate) (opaqueAdts : List TypeDeclId) (aliasFuel : Nat)
+    (Ω : SymState) (tmpPl bPl destPl : MiniRust.LLBC.Place) : Bool :=
+  tebPlaceExprAgreeOk krate opaqueAdts aliasFuel Ω bPl &&
+  match dagPrep_evalPlaceExpr? krate opaqueAdts aliasFuel Ω bPl with
+  | some (sp_b, Ω_b) =>
+    tebPlaceExprAgreeOk krate opaqueAdts aliasFuel Ω_b tmpPl &&
+    match resolvePlace? Ω_b sp_b 16, placeSymTy? krate aliasFuel bPl with
+    | some h_b, some (.box innerTy) =>
+      match dagPrep_evalPlaceExpr? krate opaqueAdts aliasFuel Ω_b tmpPl with
+      | some (.ofLocal tmpLoc, Ω_tmp) =>
+        match resolvePlace? Ω_tmp (.ofLocal tmpLoc) 16 with
+        | some h_tmp =>
+          match h_b.write? Ω_tmp (.bot (.box innerTy)) with
+          | some Ω₁ =>
+            match h_tmp.write? Ω₁ (.bot (.ref .erased (.box innerTy) .Mut)) with
+            | some Ω₂ => tebPlaceExprAgreeOk krate opaqueAdts aliasFuel Ω₂ destPl
+            | none => true
+          | none => true
+        | none => true
+      | _ => true
+    | _, _ => true
+  | none => true
+
+private theorem tebExtractPlaceExprITree?_to_dagPrep' {Eff : Effect.{0}} {krate : Crate}
+    {opaqueAdts : List TypeDeclId} {fd : FunDecl} (ctx : PolyTyCtx Eff krate fd)
+    {Ω : SymState} {pl : MiniRust.LLBC.Place} {sp : SymPlace} {Ω' : SymState}
+    {it : SymExecEnv ctx → ITree (termE ⊕ₑ Eff) (SymExecEnv ctx)}
+    (hex : extractPlaceExprITree? krate opaqueAdts ctx Ω pl = some (sp, Ω', it)) :
+    dagPrep_evalPlaceExpr? krate opaqueAdts ctx.aliasFuel Ω pl = some (sp, Ω') := by
+  simp only [extractPlaceExprITree?, Option.map_eq_some_iff, Prod.mk.injEq] at hex
+  rcases hex with ⟨⟨sp', Ω'', s₁, it'⟩, h, rfl, rfl, _⟩
+  have hp := (extractPlaceExprAtRangeITree?_props ctx 16 Ω.freshSym Ω pl sp' Ω'' s₁
+    (fun _ _ ht => tebStateHasTypedSym_lt_freshSym ht) h).1
+  change dagPrep_evalPlaceExprRange? krate opaqueAdts ctx.aliasFuel Ω.freshSym Ω pl = some (sp', Ω'', s₁) at hp
+  simp only [dagPrep_evalPlaceExpr?, hp, Option.map_some]
+
 theorem extractShallowBoxDropITree?_congr {Eff : Effect.{0}} {krate : Crate}
     {opaqueAdts : List TypeDeclId} {fd : FunDecl} (ctx : PolyTyCtx Eff krate fd)
     {Ω Ω₃ : SymState} {tmpPl bPl destPl : MiniRust.LLBC.Place} {c : Call}
     {it_b it_tmp it_dest : SymExecEnv ctx → ITree (termE ⊕ₑ Eff) (SymExecEnv ctx)}
+    (hshOk : tebCheckShallowBoxDropAgreeOk krate opaqueAdts ctx.aliasFuel Ω tmpPl bPl destPl = true)
     (hex : extractShallowBoxDropITree? krate opaqueAdts ctx Ω tmpPl bPl destPl c = some (Ω₃, it_b, it_tmp, it_dest))
     {env₁ env₂ : SymExecEnv ctx} (hagree : EnvStateAgree Ω env₁ env₂) :
     ITreeRel (EnvStateAgree Ω₃)
@@ -1467,9 +2121,20 @@ theorem extractShallowBoxDropITree?_congr {Eff : Effect.{0}} {krate : Crate}
                                                         split at hex <;> try contradiction
                                                         simp only [Option.map_eq_some_iff, Prod.mk.injEq] at hex
                                                         rcases hex with ⟨Ωw, hw3, rfl, rfl, rfl, rfl⟩
-                                                        refine ITreeRel.bind (extractPlaceExprITree?_congr ctx (fun _ _ => False) hb hagree.to_P)
+                                                        dsimp only [tebCheckShallowBoxDropAgreeOk] at hshOk
+                                                        simp only [Bool.and_eq_true] at hshOk; rcases hshOk with ⟨hokB, hokRest⟩
+                                                        rw [tebExtractPlaceExprITree?_to_dagPrep' ctx hb] at hokRest; dsimp only at hokRest
+                                                        simp only [Bool.and_eq_true] at hokRest; rcases hokRest with ⟨hokTmp, hokDest⟩
+                                                        rw [hrb, htyb, tebExtractPlaceExprITree?_to_dagPrep' ctx htmp] at hokDest
+                                                        dsimp only at hokDest
+                                                        rw [hrtmp] at hokDest; dsimp only at hokDest
+                                                        rw [hw1] at hokDest; dsimp only at hokDest
+                                                        rw [hw2] at hokDest; dsimp only at hokDest
+                                                        refine ITreeRel.bind (extractPlaceExprITree?_congr ctx (fun _ _ => False) hokB
+                                                            (fun _ _ hf => False.elim hf) hb hagree.to_P)
                                                           fun e₁ e₂ h1 => ?_
-                                                        refine ITreeRel.bind (extractPlaceExprITree?_congr ctx (fun _ _ => False) htmp h1.to_agree.to_P)
+                                                        refine ITreeRel.bind (extractPlaceExprITree?_congr ctx (fun _ _ => False) hokTmp
+                                                            (fun _ _ hf => False.elim hf) htmp h1.to_agree.to_P)
                                                           fun e₁' e₂' h2 => ?_
                                                         have h2_1 : EnvStateAgree Ω₁ e₁' e₂' := h2.to_agree.mono fun s t ht => by
                                                           rcases tebSymHole_write?_hasTypedSym hw1 ht with h0 | hbot
@@ -1484,7 +2149,8 @@ theorem extractShallowBoxDropITree?_congr {Eff : Effect.{0}} {krate : Crate}
                                                             rcases tebSymHole_write?_hasTypedSym hw3 ht with h0 | htup
                                                             · exact h0
                                                             · simp [tebValHasTypedSym] at htup)
-                                                          (extractPlaceExprITree?_congr ctx (fun _ _ => False) hd h2_2.to_P)
+                                                          (extractPlaceExprITree?_congr ctx (fun _ _ => False) hokDest
+                                                            (fun _ _ hf => False.elim hf) hd h2_2.to_P)
                                                   | _ => rw [htyd] at hex; cases hex
                                   | _ => rw [htyt] at hex; cases hex
                                 | _ => rw [htyt] at hex; cases hex
@@ -1595,12 +2261,14 @@ theorem tebStateTypedSymsIn_sound {Ω : SymState} {v_init : SymVal} {σ : SymId}
 
 def tebCheckPreRelAgree? (krate : Crate) (opaqueAdts : List TypeDeclId) (aliasFuel : Nat)
     (Ω : SymState) (preReorg : List ReorgStep) (preRel : List StateRelStep) : Option SymState :=
-  match checkReorgTraceWithEnv? krate opaqueAdts aliasFuel Ω preReorg with
-  | none => none
-  | some Ω₁ =>
-    if tebCheckStateRelTraceAgree? krate opaqueAdts aliasFuel Ω₁ preRel then
-      checkStateRelTraceWithEnv? krate opaqueAdts aliasFuel Ω₁ preRel
-    else none
+  if tebCheckReorgTraceAgree? krate opaqueAdts aliasFuel Ω preReorg then
+    match checkReorgTraceWithEnv? krate opaqueAdts aliasFuel Ω preReorg with
+    | none => none
+    | some Ω₁ =>
+      if tebCheckStateRelTraceAgree? krate opaqueAdts aliasFuel Ω₁ preRel then
+        checkStateRelTraceWithEnv? krate opaqueAdts aliasFuel Ω₁ preRel
+      else none
+  else none
 
 def tebCheckArmCompat? (krate : Crate) (opaqueAdts : List TypeDeclId) (aliasFuel : Nat)
     (Ω_in : SymState) (joinState? armEnd? : Option SymState) (joinRel : List StateRelStep)
@@ -1634,12 +2302,14 @@ mutual
           | .shallowBoxDrop _ _ =>
             match rv, ss' with
             | .Ref bPl .Mut, .Call cCall destPl _ :: rest =>
+              tebCheckShallowBoxDropAgreeOk krate opaqueAdts aliasFuel Ω₀ tmpPl bPl destPl &&
               match tebCheckShallowBoxDrop? krate opaqueAdts aliasFuel Ω₀ tmpPl bPl destPl cCall with
               | some Ω₃ =>
                 tebCheckSymStmtsCompat? krate opaqueAdts aliasFuel fd spec argCount initRes? Ω₃ rest cs' post
               | none => false
             | _, _ => false
           | .plain _ _ postRel =>
+            tebStraightStepAgreeOk krate opaqueAdts aliasFuel spec Ω₀ s &&
             match dagPrep_checkStraightStep? krate opaqueAdts aliasFuel fd spec argCount Ω₀ s with
             | some Ω_mid =>
               tebStaticLoansMonoB Ω₀ Ω_mid &&
@@ -1658,6 +2328,7 @@ mutual
              | some info => tebSymTyHasNoPattern info.sig.output
              | none => false
            | _ => true) &&
+          tebStraightStepAgreeOk krate opaqueAdts aliasFuel spec Ω₀ s &&
           match c with
           | .plain _ _ postRel =>
             match dagPrep_checkStraightStep? krate opaqueAdts aliasFuel fd spec argCount Ω₀ s with
@@ -1682,6 +2353,7 @@ mutual
               match prepFinalSymDag? krate opaqueAdts initRes Ω₀ prepFuel with
               | some prepRes =>
                 prepRes.endState.beq Ω_end &&
+                tebCheckReorgTraceAgree? krate opaqueAdts aliasFuel Ω₀ prepRes.reorgTrace &&
                 tebCheckStateRelTraceAgree? krate opaqueAdts aliasFuel prepRes.midState prepRes.stateRelTrace &&
                 checkSymStmts? krate opaqueAdts aliasFuel fd spec argCount initRes? Ω [s] [c] post
               | none => false
@@ -1703,11 +2375,12 @@ mutual
               match dagPrep_evalOperand? krate opaqueAdts aliasFuel Ω₀ data.scrutinee with
               | some (.bool b, .scalar .Bool, Ω₁) =>
                 let idx := switchTargetIdx data.branches data.fallback fun ce =>
-                  match constExprMatchInt? ce with | some n => (n != 0) == b | none => false
+                  match constExprMatchInt? krate ce with | some n => n == (if b then 1 else 0) | none => false
                 match hblk : branches[idx]? with
                 | some blk =>
                   have : sizeOf blk.statements < 1 + sizeOf data + sizeOf branches := teb_sizeOf_blk_lt_stmt hblk
-                  some (checkCont joinState? &&
+                  some (tebOperandAgreeOk krate opaqueAdts aliasFuel Ω₀ data.scrutinee &&
+                    checkCont joinState? &&
                     tebCheckArmCompat? krate opaqueAdts aliasFuel Ω₁ joinState? armEnd? joinRel post
                       (tebCheckSymStmtsCompat? krate opaqueAdts aliasFuel fd spec argCount initRes? Ω₁ blk.statements armCerts))
                 | none => none
@@ -1728,10 +2401,11 @@ mutual
                         if !valMatchesErasedTy krate opaqueAdts (.variant tyId vid disc fs) adtTy then false
                         else
                           let idx := switchTargetIdx data.branches data.fallback fun ce =>
-                            match constExprMatchInt? ce with | some n => n == disc | none => false
+                            match constExprMatchInt? krate ce with | some n => n == disc | none => false
                           match hblk : branches[idx]? with
                           | some blk =>
                             have : sizeOf blk.statements < 1 + sizeOf data + sizeOf branches := teb_sizeOf_blk_lt_stmt hblk
+                            tebPlaceExprAgreeOk krate opaqueAdts aliasFuel Ω₀ pl &&
                             checkCont joinState? &&
                             tebCheckArmCompat? krate opaqueAdts aliasFuel Ω₁ joinState? armEnd? joinRel post
                               (tebCheckSymStmtsCompat? krate opaqueAdts aliasFuel fd spec argCount initRes? Ω₁ blk.statements armCerts)
@@ -1748,13 +2422,14 @@ mutual
             match dagPrep_evalOperand? krate opaqueAdts aliasFuel Ω₀ data.scrutinee with
             | some (.sym _ (.scalar .Bool), .scalar .Bool, Ω₁) =>
               let idxT := switchTargetIdx data.branches data.fallback fun ce =>
-                match constExprMatchInt? ce with | some n => n != 0 | none => false
+                match constExprMatchInt? krate ce with | some n => n == 1 | none => false
               let idxF := switchTargetIdx data.branches data.fallback fun ce =>
-                match constExprMatchInt? ce with | some n => n == 0 | none => false
+                match constExprMatchInt? krate ce with | some n => n == 0 | none => false
               match hT : branches[idxT]?, hF : branches[idxF]? with
               | some blkT, some blkF =>
                 have : sizeOf blkT.statements < 1 + sizeOf data + sizeOf branches := teb_sizeOf_blk_lt_stmt hT
                 have : sizeOf blkF.statements < 1 + sizeOf data + sizeOf branches := teb_sizeOf_blk_lt_stmt hF
+                tebOperandAgreeOk krate opaqueAdts aliasFuel Ω₀ data.scrutinee &&
                 checkCont joinState? &&
                 tebCheckArmCompat? krate opaqueAdts aliasFuel Ω₁ joinState? tEnd? tRel post
                   (tebCheckSymStmtsCompat? krate opaqueAdts aliasFuel fd spec argCount initRes? Ω₁ blkT.statements tCerts) &&
@@ -1769,6 +2444,7 @@ mutual
               | some blkD =>
                 have : sizeOf blkD.statements < 1 + sizeOf data + sizeOf branches := teb_sizeOf_blk_lt_stmt hD
                 have : sizeOf branches < 1 + sizeOf data + sizeOf branches := by omega
+                tebOperandAgreeOk krate opaqueAdts aliasFuel Ω₀ data.scrutinee &&
                 checkCont joinState? &&
                 tebCheckSymIntArmsCompat? krate opaqueAdts aliasFuel fd spec argCount initRes?
                   Ω₁ data.branches branches armCerts armEnds? joinState? armRels post &&
@@ -1789,6 +2465,7 @@ mutual
                     match expandSymEnum? krate opaqueAdts Ω₁ (.symHole h_scrut) tyId with
                     | some enumBranches =>
                       have : sizeOf branches < 1 + sizeOf data + sizeOf branches := by omega
+                      tebPlaceExprAgreeOk krate opaqueAdts aliasFuel Ω₀ pl &&
                       checkCont joinState? &&
                       tebCheckSymEnumArmsCompat? krate opaqueAdts aliasFuel fd spec argCount initRes?
                         Ω₁ enumBranches data.branches data.fallback branches armCerts armEnds? joinState? armRels post
@@ -1829,7 +2506,7 @@ mutual
     match rem, armCerts, armEnds?, armRels with
     | [], [], [], [] => true
     | (c, brIdx) :: rest, ac :: acs, ae :: aes, ar :: ars =>
-      match constExprMatchInt? c, hblk : allBranches[brIdx]? with
+      match constExprMatchInt? krate c, hblk : allBranches[brIdx]? with
       | some _, some blk =>
         have : sizeOf blk.statements < sizeOf allBranches := by
           have := teb_sizeOf_getElem?_lt hblk; cases blk; simp +arith at *; omega
@@ -1852,7 +2529,7 @@ mutual
     | [], [], [], [] => true
     | br :: rest, ac :: acs, ae :: aes, ar :: ars =>
       let idx := switchTargetIdx dataBranches fallback fun c =>
-        match constExprMatchInt? c with | some n => n == br.disc | none => false
+        match constExprMatchInt? krate c with | some n => n == br.disc | none => false
       match hblk : allBranches[idx]? with
       | some blk =>
         have : sizeOf blk.statements < sizeOf allBranches := by
@@ -1882,11 +2559,13 @@ def tebCheckCharonExtractCompat? (krate : Crate) (fd : FunDecl)
       match prepFinalSymDag? krate opaqueAdts initRes cert.preRetState cert.prepFuel with
       | none => false
       | some prepRes =>
+        tebNoSliceAsArrayFn krate opaqueAdts aliasFuel prepRes.endState (cert.prepFuel + 16)
+          prepRes.contract.retVal prepRes.contract.info.sig.output &&
         tebCheckSymStmtsCompat? krate opaqueAdts aliasFuel fd spec sb.argCount (some initRes)
           initRes.state sb.body.statements cert.stmts (SymPost.ofRet prepRes.endState)
 
 /-- Top-level compatibility check for `mkCanonicalBorrowChecksDropGlue`. -/
-def tebCheckDropGlueExtractCompat? (krate : Crate) (fd : FunDecl)
+def tebCheckDropGlueExtractCompat? (krate : Crate) (fd : FunDecl) (ty : SymTy)
     (v_init : SymVal) (Ω₀ : SymState) (opaqueAdts : List TypeDeclId := [])
     (aliasFuel : Nat := 64) (spec : SymOracleSpec := {}) (cert : SymDropGlueCert) : Bool :=
   match fd.body with
@@ -1895,6 +2574,7 @@ def tebCheckDropGlueExtractCompat? (krate : Crate) (fd : FunDecl)
     tebNoLoanShr v_init &&
     tebStateStaticDisjLoanShrB Ω₀ &&
     tebStateTypedSymsIn Ω₀ v_init &&
+    tebNoSliceAsArrayFn krate opaqueAdts aliasFuel Ω₀ 1 v_init ty &&
     tebCheckSymStmtsCompat? krate opaqueAdts aliasFuel fd spec sb.argCount none
       Ω₀ sb.body.statements cert.stmts (SymPost.ofRet cert.endState)
 

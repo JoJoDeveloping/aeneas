@@ -1072,13 +1072,19 @@ theorem OwnValLoanFrac_focus_ctx_insertPin {env : HiTypeEnv T GF Eff pc}
   · iexact Hsub'
 
 private theorem slice_match_of_eq_len (inner inner' : SymVal) (N : Nat) :
-    (match inner with | .slice _ es => es.length = N | _ => False) →
+    (match inner with | .slice _ es => es.length = N | .sym _ _ | .symB _ _ | .ignored _ => True | _ => False) →
     (∀ elemTy es, inner = .slice elemTy es →
       ∃ elemTy' es', inner' = .slice elemTy' es' ∧ es'.length = es.length) →
-    (match inner' with | .slice _ es => es.length = N | _ => False) := by
-  intro h1 h2
+    (((∃ σ ty, inner = .sym σ ty) ∨ (∃ σ ty, inner = .symB σ ty) ∨ (∃ ty, inner = .ignored ty)) →
+      (∃ σ' ty', inner' = .sym σ' ty') ∨ (∃ σ' ty', inner' = .symB σ' ty') ∨
+        (∃ ty', inner' = .ignored ty')) →
+    (match inner' with | .slice _ es => es.length = N | .sym _ _ | .symB _ _ | .ignored _ => True | _ => False) := by
+  intro h1 h2 h3
   cases inner with
   | slice elemTy es => obtain ⟨elemTy', es', rfl, heq⟩ := h2 elemTy es rfl; simpa [heq] using h1
+  | sym σ ty => rcases h3 (Or.inl ⟨σ, ty, rfl⟩) with ⟨_, _, rfl⟩ | ⟨_, _, rfl⟩ | ⟨_, rfl⟩ <;> trivial
+  | symB σ ty => rcases h3 (Or.inr (Or.inl ⟨σ, ty, rfl⟩)) with ⟨_, _, rfl⟩ | ⟨_, _, rfl⟩ | ⟨_, rfl⟩ <;> trivial
+  | ignored ty => rcases h3 (Or.inr (Or.inr ⟨ty, rfl⟩)) with ⟨_, _, rfl⟩ | ⟨_, _, rfl⟩ | ⟨_, rfl⟩ <;> trivial
   | _ => cases h1
 
 /-- Single-step focus inside unsized `.borrowMut ℓ inner` (`isUnsizedTarget`),
@@ -1098,7 +1104,10 @@ theorem OwnValLoanFrac_focus_borrowMut_unsized (env : HiTypeEnv T GF Eff pc)
            (F_in' : BorShrFracMap) (inner' : SymVal) (v_in' : LLBCVal),
           ⌜L' ℓ = L ℓ ∧
             (∀ elemTy es, inner = .slice elemTy es →
-              ∃ elemTy' es', inner' = .slice elemTy' es' ∧ es'.length = es.length)⌝ -∗
+              ∃ elemTy' es', inner' = .slice elemTy' es' ∧ es'.length = es.length) ∧
+            (((∃ σ ty, inner = .sym σ ty) ∨ (∃ σ ty, inner = .symB σ ty) ∨ (∃ ty, inner = .ignored ty)) →
+              (∃ σ' ty', inner' = .sym σ' ty') ∨ (∃ σ' ty', inner' = .symB σ' ty') ∨
+                (∃ ty', inner' = .ignored ty'))⌝ -∗
           I.ownPlace γt p' v_in' -∗
           OwnValLoanFrac env L' Γ' Γ_symB' S' γt F_in' inner' innerTy v_in' -∗
           OwnValLoanFrac env L' Γ' Γ_symB' S' γt (F.plugPath [0] F_in')
@@ -1111,7 +1120,7 @@ theorem OwnValLoanFrac_focus_borrowMut_unsized (env : HiTypeEnv T GF Eff pc)
   isplitl [Hpl]; · iexact Hpl
   isplitl [Hin]; · iexact Hin
   icases Hdisj with ⟨%heq | ⟨%p_thin, %N, %arrMiniTy, %id, %off, #Ha_thin, #Hpm, %hmeta, %hw, %hal, %hlen, %harrTy⟩⟩
-  · iintro %L' %Γ' %Γ_symB' %S' %F_in' %inner' %v_in' %⟨hLℓ, _⟩ Hpl' Hin'
+  · iintro %L' %Γ' %Γ_symB' %S' %F_in' %inner' %v_in' %⟨hLℓ, _, _⟩ Hpl' Hin'
     have heq' : ℓ_w = L' ℓ := heq.trans hLℓ.symm
     rw [heq']
     iapply (OwnValLoanFrac_borrowMut_unsized_of_native env L' Γ' Γ_symB' S' γt
@@ -1122,10 +1131,10 @@ theorem OwnValLoanFrac_focus_borrowMut_unsized (env : HiTypeEnv T GF Eff pc)
       simpa [BorShrFracMap.atInner] using BorShrFracMap.plugPath_atIdx_eq_plugCtx 0 .hole F F_in'
     rw [heq_f]
     iexact Hin'
-  · iintro %L' %Γ' %Γ_symB' %S' %F_in' %inner' %v_in' %⟨hLℓ, hsliceLen⟩ Hpl' Hin'
+  · iintro %L' %Γ' %Γ_symB' %S' %F_in' %inner' %v_in' %⟨hLℓ, hsliceLen, hsymPres⟩ Hpl' Hin'
     iapply (OwnValLoanFrac_borrowMut_unsized_of_wide env L' Γ' Γ_symB' S' γt
       (F.plugPath [0] F_in') ℓ ℓ_w inner' ρ innerTy p_thin p' N arrMiniTy id off v_in' hsem hunsized
-      hmeta hw hal (slice_match_of_eq_len inner inner' N hlen hsliceLen) harrTy)
+      hmeta hw hal (slice_match_of_eq_len inner inner' N hlen hsliceLen hsymPres) harrTy)
     isplitr; · iexact Haddr
     isplitr; · rw [hLℓ]; iexact Ha_thin
     isplitr; · iexact Hpm
@@ -1968,7 +1977,10 @@ theorem OwnValPlace_borrowMut_slice_deref_acc (env : HiTypeEnv T GF Eff pc)
            (F_in' : BorShrFracMap) (inner' : SymVal) (v_in' : LLBCVal),
           ⌜L' ℓ = L ℓ ∧
             (∀ elemTy es, inner = .slice elemTy es →
-              ∃ elemTy' es', inner' = .slice elemTy' es' ∧ es'.length = es.length)⌝ -∗
+              ∃ elemTy' es', inner' = .slice elemTy' es' ∧ es'.length = es.length) ∧
+            (((∃ σ ty, inner = .sym σ ty) ∨ (∃ σ ty, inner = .symB σ ty) ∨ (∃ ty, inner = .ignored ty)) →
+              (∃ σ' ty', inner' = .sym σ' ty') ∨ (∃ σ' ty', inner' = .symB σ' ty') ∨
+                (∃ ty', inner' = .ignored ty'))⌝ -∗
           live_place_pts T pc.env p (.own 1) (.Ptr p'.ptr) rty.ty -∗
           I_slice.ownPlace γt p' v_in' -∗
           OwnValLoanFrac env L' Γ' Γ_symB' S' γt F_in' inner' (.slice elemTy) v_in' -∗
@@ -1991,7 +2003,7 @@ theorem OwnValPlace_borrowMut_slice_deref_acc (env : HiTypeEnv T GF Eff pc)
   isplitl [Hsl_pl]; · iexact Hsl_pl
   isplitl [Hsl_val]; · iexact Hsl_val
   icases Hdisj with ⟨%heq | ⟨%p_thin, %N, %arrMiniTy, %id, %off, #Ha_thin, #Hpm, %hmeta, %hw, %hal, %hlen, %harrTy⟩⟩
-  · iintro %L' %Γ' %Γ_symB' %S' %F_in' %inner' %v_in' %⟨hLℓ, _⟩ Hpts' Hsl_pl' Hsl_val'
+  · iintro %L' %Γ' %Γ_symB' %S' %F_in' %inner' %v_in' %⟨hLℓ, _, _⟩ Hpts' Hsl_pl' Hsl_val'
     have heq' : ℓ_w = L' ℓ := heq.trans hLℓ.symm
     isplitl [Hsl_pl' Hsl_val']
     · rw [heq']
@@ -2005,11 +2017,11 @@ theorem OwnValPlace_borrowMut_slice_deref_acc (env : HiTypeEnv T GF Eff pc)
       iexact Hsl_val'
     · iapply (ovs_eq_entails (ownValPlace_refMut_borrowRes env.hκ.toInstCtx hpr hgp γt p ℓ_w).symm)
       iexists p₀'; iframe Hpts' Haddr0
-  · iintro %L' %Γ' %Γ_symB' %S' %F_in' %inner' %v_in' %⟨hLℓ, hsliceLen⟩ Hpts' Hsl_pl' Hsl_val'
+  · iintro %L' %Γ' %Γ_symB' %S' %F_in' %inner' %v_in' %⟨hLℓ, hsliceLen, hsymPres⟩ Hpts' Hsl_pl' Hsl_val'
     isplitl [Hsl_pl' Hsl_val']
     · iapply (OwnValLoanFrac_borrowMut_unsized_of_wide env L' Γ' Γ_symB' S' γt
         (F.plugPath [0] F_in') ℓ ℓ_w inner' ρ (.slice elemTy) p_thin p₀' N arrMiniTy id off v_in' hsem hunsized
-        hmeta hw hal (slice_match_of_eq_len inner inner' N hlen hsliceLen) harrTy)
+        hmeta hw hal (slice_match_of_eq_len inner inner' N hlen hsliceLen hsymPres) harrTy)
       isplitr; · iexact Haddr0
       isplitr; · rw [hLℓ]; iexact Ha_thin
       isplitr; · iexact Hpm

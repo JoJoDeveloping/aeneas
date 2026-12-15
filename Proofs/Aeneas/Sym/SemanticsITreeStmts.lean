@@ -11,36 +11,6 @@ open Aeneas.ITree
 open _root_.ITree (Effect ITree)
 open _root_.MiniRust.Iris (termE)
 
-/-- Insert `(k, τ, a)` into `m : SlotValMap ctx` only when slot `k` is not yet populated
-    (`(m k).isNone`), matching `ToAbsBackSync.symB` and `applySlotClosureToMap` so backward
-    relay closures are idempotent once their output keys have fired (and never clobber keys
-    subsequently retyped by `splitProjAdt`). -/
-def SlotValMap.insertIfAbsent {Eff : Effect.{0}} {krate : Crate} {fd : FunDecl}
-    {ctx : PolyTyCtx Eff krate fd} (m : SlotValMap ctx) (k : BackSlotKey) (τ : SymTy)
-    (a : ctx.carrier τ) : SlotValMap ctx :=
-  if (m k).isSome then m else m.insert k τ a
-
-@[simp] theorem SlotValMap.insertIfAbsent_of_none {Eff : Effect.{0}} {krate : Crate} {fd : FunDecl}
-    {ctx : PolyTyCtx Eff krate fd} (m : SlotValMap ctx) (k : BackSlotKey) (τ : SymTy)
-    (a : ctx.carrier τ) (h : m k = none) :
-    m.insertIfAbsent k τ a = m.insert k τ a := by
-  simp [SlotValMap.insertIfAbsent, h]
-
-@[simp] theorem SlotValMap.insertIfAbsent_of_isSome {Eff : Effect.{0}} {krate : Crate} {fd : FunDecl}
-    {ctx : PolyTyCtx Eff krate fd} (m : SlotValMap ctx) (k : BackSlotKey) (τ : SymTy)
-    (a : ctx.carrier τ) (h : (m k).isSome = true) :
-    m.insertIfAbsent k τ a = m := by
-  simp [SlotValMap.insertIfAbsent, h]
-
-theorem SlotValMap.insertIfAbsent_apply_ne {Eff : Effect.{0}} {krate : Crate} {fd : FunDecl}
-    {ctx : PolyTyCtx Eff krate fd} (m : SlotValMap ctx) (k k' : BackSlotKey) (τ : SymTy)
-    (a : ctx.carrier τ) (hne : k' ≠ k) :
-    m.insertIfAbsent k τ a k' = m k' := by
-  unfold SlotValMap.insertIfAbsent
-  split
-  · rfl
-  · simp [SlotValMap.insert, beq_false_of_ne hne]
-
 /-! ## Section 3: Structured `SymOutcome`, `SymPost`, `Reorg`/`StateRel`, & `SymEvalStmtsCharon` -/
 
 section StmtsAndControl
@@ -184,31 +154,37 @@ def partitionLoanBeforeProj (ks : List (BackSlotKey × SymTy)) : List (BackSlotK
   ks.filter (fun p => match p.1 with | .proj _ _ => true | _ => false)
 
 /-- `ReleaseAbsEntriesSyms`: mirrors `ReleaseAbsEntries` while recording the sequence of
-    `(ℓ, σ, ty)` triples minted by `.borrowMut` releases. -/
+    `(ℓ, σ, ty)` triples minted by `.borrowMut` releases and `(ancId, σ, R')` ancestor links
+    minted by `.projBorrows` / `.symProj` releases. -/
 inductive ReleaseAbsEntriesSyms (allowNested : Bool) (releasingAid : AbsId) :
-    SymState → List AbsProjEntry → List (LLBC.Loan × SymId × SymTy) → SymState → Prop where
+    SymState → List AbsProjEntry → List (LLBC.Loan × SymId × SymTy) →
+    List (AbsId × SymId × List RegionVar) → SymState → Prop where
   | nil (Ω : SymState) :
-      ReleaseAbsEntriesSyms allowNested releasingAid Ω [] [] Ω
+      ReleaseAbsEntriesSyms allowNested releasingAid Ω [] [] [] Ω
   | borrowShr {Ω Ω' : SymState} {ℓ : LLBC.Loan} {ty : SymTy}
-      {es : List AbsProjEntry} {outSyms : List (LLBC.Loan × SymId × SymTy)} {u : LLBC.Unnamed}
+      {es : List AbsProjEntry} {outSyms : List (LLBC.Loan × SymId × SymTy)}
+      {projLinks : List (AbsId × SymId × List RegionVar)} {u : LLBC.Unnamed}
       (hfresh : Ω.AnonFresh u)
-      (hrest : ReleaseAbsEntriesSyms allowNested releasingAid (Ω.setAnon u (.borrowShr ℓ ty)) es outSyms Ω') :
-      ReleaseAbsEntriesSyms allowNested releasingAid Ω (.borrowShr ℓ ty :: es) outSyms Ω'
+      (hrest : ReleaseAbsEntriesSyms allowNested releasingAid (Ω.setAnon u (.borrowShr ℓ ty)) es outSyms projLinks Ω') :
+      ReleaseAbsEntriesSyms allowNested releasingAid Ω (.borrowShr ℓ ty :: es) outSyms projLinks Ω'
   | borrowMut {Ω Ω' : SymState} {ℓ : LLBC.Loan} {v' : SymVal} {ty : SymTy}
-      {es : List AbsProjEntry} {outSyms : List (LLBC.Loan × SymId × SymTy)} {u : LLBC.Unnamed} {σ : SymId}
+      {es : List AbsProjEntry} {outSyms : List (LLBC.Loan × SymId × SymTy)}
+      {projLinks : List (AbsId × SymId × List RegionVar)} {u : LLBC.Unnamed} {σ : SymId}
       (hty : v'.absBorrowMutPointeeTy? = some ty)
       (hclean : v'.hasLoans = false ∧ v'.hasBorrows = false)
       (hflat : allowNested = false → ty.hasBorrows = false)
       (hfreshAnon : Ω.AnonFresh u)
       (hfreshSym : Ω.SymFresh σ)
+      (hgtSym : ∀ s ∈ Ω.allSyms, s < σ)
       (hcover : ty.hasBorrows = true → childProjLoansCover releasingAid ty Ω.abs = true)
       (hrest : ReleaseAbsEntriesSyms allowNested releasingAid
         (let Ω₁ := Ω.setAnon u (.borrowMut ℓ (SymVal.mkSym σ ty))
          if ty.hasBorrows then { Ω₁ with abs := depositChildProjLoans releasingAid σ ty Ω₁.abs }
-         else Ω₁) es outSyms Ω') :
-      ReleaseAbsEntriesSyms allowNested releasingAid Ω (.borrowMut ℓ v' :: es) ((ℓ, σ, ty) :: outSyms) Ω'
+         else Ω₁) es outSyms projLinks Ω') :
+      ReleaseAbsEntriesSyms allowNested releasingAid Ω (.borrowMut ℓ v' :: es) ((ℓ, σ, ty) :: outSyms) projLinks Ω'
   | projBorrows {Ω Ω' : SymState} {σ : SymId} {ty ty' : SymTy} {R R' : List RegionVar}
-      {es : List AbsProjEntry} {outSyms : List (LLBC.Loan × SymId × SymTy)} {ancId : AbsId}
+      {es : List AbsProjEntry} {outSyms : List (LLBC.Loan × SymId × SymTy)}
+      {projLinks : List (AbsId × SymId × List RegionVar)} {ancId : AbsId}
       {A_anc : RegionAbs} {pre suf : List AbsProjEntry}
       (hanc : Ω.findAbs? ancId = some A_anc)
       (huniq : Ω.UniqueAbsAt ancId)
@@ -217,10 +193,11 @@ inductive ReleaseAbsEntriesSyms (allowNested : Bool) (releasingAid : AbsId) :
       (huniqLender : ∀ B ∈ Ω.abs, B.id ≠ ancId → ∀ e ∈ B.entries,
         ¬ (e.kind = .projLoans ∧ e.symId? = some σ ∧ e.regions = R'))
       (hmask : projMaskMatch ty R ty' R' = true)
-      (hrest : ReleaseAbsEntriesSyms allowNested releasingAid (Ω.updateAbsEntries ancId (pre ++ suf)) es outSyms Ω') :
-      ReleaseAbsEntriesSyms allowNested releasingAid Ω (.projBorrows σ ty R :: es) outSyms Ω'
+      (hrest : ReleaseAbsEntriesSyms allowNested releasingAid (Ω.updateAbsEntries ancId (pre ++ suf)) es outSyms projLinks Ω') :
+      ReleaseAbsEntriesSyms allowNested releasingAid Ω (.projBorrows σ ty R :: es) outSyms ((ancId, σ, R') :: projLinks) Ω'
   | symProjBorrow {Ω Ω' : SymState} {σ : SymId} {ty ty' : SymTy} {R R' : List RegionVar}
-      {es : List AbsProjEntry} {outSyms : List (LLBC.Loan × SymId × SymTy)} {ancId : AbsId}
+      {es : List AbsProjEntry} {outSyms : List (LLBC.Loan × SymId × SymTy)}
+      {projLinks : List (AbsId × SymId × List RegionVar)} {ancId : AbsId}
       {A_anc : RegionAbs} {pre suf : List AbsProjEntry}
       (hanc : Ω.findAbs? ancId = some A_anc)
       (huniq : Ω.UniqueAbsAt ancId)
@@ -230,41 +207,30 @@ inductive ReleaseAbsEntriesSyms (allowNested : Bool) (releasingAid : AbsId) :
       (huniqLender : ∀ B ∈ Ω.abs, B.id ≠ ancId → ∀ e ∈ B.entries,
         ¬ (e.kind = .symProj ∧ e.symId? = some σ ∧ e.regions = R' ∧ e.isActiveLoan = true))
       (hmask : projMaskMatch ty R ty' R' = true)
-      (hrest : ReleaseAbsEntriesSyms allowNested releasingAid (Ω.updateAbsEntries ancId (pre ++ suf)) es outSyms Ω') :
-      ReleaseAbsEntriesSyms allowNested releasingAid Ω (.symProj σ ty R false :: es) outSyms Ω'
+      (hrest : ReleaseAbsEntriesSyms allowNested releasingAid (Ω.updateAbsEntries ancId (pre ++ suf)) es outSyms projLinks Ω') :
+      ReleaseAbsEntriesSyms allowNested releasingAid Ω (.symProj σ ty R false :: es) outSyms ((ancId, σ, R') :: projLinks) Ω'
 
 theorem ReleaseAbsEntriesSyms.to_release {allowNested : Bool} {releasingAid : AbsId}
     {Ω Ω' : SymState} {es : List AbsProjEntry} {outSyms : List (LLBC.Loan × SymId × SymTy)}
-    (h : ReleaseAbsEntriesSyms allowNested releasingAid Ω es outSyms Ω') :
+    {projLinks : List (AbsId × SymId × List RegionVar)}
+    (h : ReleaseAbsEntriesSyms allowNested releasingAid Ω es outSyms projLinks Ω') :
     ReleaseAbsEntries allowNested releasingAid Ω es Ω' := by
   induction h with
   | nil _ => exact .nil _
   | borrowShr hfr _ ih => exact .borrowShr hfr ih
-  | borrowMut hty hcl hfl hfa hfs hcov _ ih => exact .borrowMut hty hcl hfl hfa hfs hcov ih
+  | borrowMut hty hcl hfl hfa hfs _ hcov _ ih => exact .borrowMut hty hcl hfl hfa hfs hcov ih
   | projBorrows ha hu he hus hul hm _ ih => exact .projBorrows ha hu he hus hul hm ih
   | symProjBorrow ha hu he hus hul hm _ ih => exact .symProjBorrow ha hu he hus hul hm ih
 
-/-- Bind released `.borrowMut` output `SymId`s into `env.vals` (and child `.proj` slots if nested)
-    from `m'`, preferring `.loanInner ℓ r` when populated for nested borrows. -/
+/-- Bind released `.borrowMut` output `SymId`s into `env.vals` from `m_out`. -/
 def bindReleasedMutSyms? {Eff : Effect.{0}} {krate : Crate} {fd : FunDecl}
-    (ctx : PolyTyCtx Eff krate fd) :
-    SlotValMap ctx → SymValEnv ctx → List (LLBC.Loan × SymId × SymTy) →
-    Option (SlotValMap ctx × SymValEnv ctx)
-  | m, Γ, [] => some (m, Γ)
-  | m, Γ, (ℓ, σ, ty) :: rest =>
-    match m.getTyped? (.loan ℓ) ty with
+    (ctx : PolyTyCtx Eff krate fd) (m_out : SlotValMap ctx) :
+    SymValEnv ctx → List (LLBC.Loan × SymId × SymTy) → Option (SymValEnv ctx)
+  | Γ, [] => some Γ
+  | Γ, (ℓ, σ, ty) :: rest =>
+    match m_out.getTyped? (.loan ℓ) ty with
     | none => none
-    | some a =>
-      let m₁ := if ty.hasBorrows then
-        (ty.allRegions.eraseDups.filter (· != .erased)).foldl (fun acc r =>
-          match ty.giveBackSlotTy? [r] with
-          | some ty_r =>
-            match m.getTyped? (.loanInner ℓ r) ty_r with
-            | some a_r => acc.insert (.proj σ r) ty_r a_r
-            | none => acc
-          | none => acc) m
-        else m
-      bindReleasedMutSyms? ctx m₁ (Γ.insert σ ty a) rest
+    | some a => bindReleasedMutSyms? ctx m_out (Γ.insert σ ty a) rest
 
 /-- Pack a heterogeneous list of `ctx.carrier` values into `rightProdType (τs.map ctx.carrier)`. -/
 def rightProdOfTypedList? {Eff : Effect.{0}} {krate : Crate} {fd : FunDecl}
@@ -499,11 +465,11 @@ def packActiveProjTuple {Eff : Effect.{0}} {krate : Crate} {fd : FunDecl}
     (m : SlotValMap ctx) : SlotValMap ctx :=
   match collectActiveProjSlots? ctx r m fields with
   | none | some [] => m
-  | some [⟨ty_s, a⟩] => m.insertIfAbsent (.proj σ r) ty_s a
+  | some [⟨ty_s, a⟩] => m.insert (.proj σ r) ty_s a
   | some (p₁ :: p₂ :: ps) =>
     let ts := (p₁ :: p₂ :: ps).map Sigma.fst
     match rightProdOfTypedList? ctx ts (p₁ :: p₂ :: ps) with
-    | some tup => m.insertIfAbsent (.proj σ r) (.tuple ts) (cast (ctx.carrier_tuple ts).symm tup)
+    | some tup => m.insert (.proj σ r) (.tuple ts) (cast (ctx.carrier_tuple ts).symm tup)
     | none => m
 
 def prePackBoxBacks {Eff : Effect.{0}} {krate : Crate} {fd : FunDecl}
@@ -515,16 +481,14 @@ def prePackBoxBacks {Eff : Effect.{0}} {krate : Crate} {fd : FunDecl}
       | _ => []
     if regs.isEmpty then envAcc
     else
-      let oldBack := envAcc.backs A.id
-      envAcc.insertBack A.id fun m =>
-        let m_pre := regs.foldl (fun acc r =>
+      envAcc.preMapBack A.id fun m =>
+        regs.foldl (fun acc r =>
           match innerTy.giveBackSlotTy? [r] with
           | some ty_r =>
             match acc.getTyped? (.proj σ' r) ty_r with
-            | some a => acc.insertIfAbsent (.proj σ r) ty_r a
+            | some a => acc.insert (.proj σ r) ty_r a
             | none => acc
-          | none => acc) m
-        oldBack m_pre) env
+          | none => acc) m) env
 
 def prePackTupleBacks {Eff : Effect.{0}} {krate : Crate} {fd : FunDecl}
     (ctx : PolyTyCtx Eff krate fd) (abs : List RegionAbs) (σ : SymId)
@@ -537,10 +501,8 @@ def prePackTupleBacks {Eff : Effect.{0}} {krate : Crate} {fd : FunDecl}
       | _ => []
     if regs.isEmpty then envAcc
     else
-      let oldBack := envAcc.backs A.id
-      envAcc.insertBack A.id fun m =>
-        let m_pre := regs.foldl (fun acc r => packActiveProjTuple ctx σ r (σs.zip elemTys) origVals acc) m
-        oldBack m_pre) env
+      envAcc.preMapBack A.id fun m =>
+        regs.foldl (fun acc r => packActiveProjTuple ctx σ r (σs.zip elemTys) origVals acc) m) env
 
 def collectAdtUpdFields? {Eff : Effect.{0}} {krate : Crate} {fd : FunDecl}
     (ctx : PolyTyCtx Eff krate fd) (r : RegionVar) (acc : SlotValMap ctx) :
@@ -572,9 +534,8 @@ def prePackAdtBacks {Eff : Effect.{0}} {krate : Crate} {fd : FunDecl}
       | _ => []
     if regs.isEmpty then envAcc
     else
-      let oldBack := envAcc.backs A.id
-      envAcc.insertBack A.id fun m =>
-        let m_pre := regs.foldl (fun acc r =>
+      envAcc.preMapBack A.id fun m =>
+        regs.foldl (fun acc r =>
           match adtTy.giveBackSlotTy? [r] with
           | none => acc
           | some slotAdtTy =>
@@ -590,10 +551,9 @@ def prePackAdtBacks {Eff : Effect.{0}} {krate : Crate} {fd : FunDecl}
                 match packed? with
                 | some a_new =>
                   if he : adtTy.eraseSlotTy = slotAdtTy.eraseSlotTy then
-                    acc.insertIfAbsent (.proj σ r) slotAdtTy (cast (ctx.carrier_eq_of_eraseSlotTy_eq he) a_new)
+                    acc.insert (.proj σ r) slotAdtTy (cast (ctx.carrier_eq_of_eraseSlotTy_eq he) a_new)
                   else acc
-                | none => acc) m
-        oldBack m_pre) env
+                | none => acc) m) env
 
 def splitPendingRelayAtSlot {Eff : Effect.{0}} {krate : Crate} {fd : FunDecl}
     (ctx : PolyTyCtx Eff krate fd) (r : RegionVar) :
@@ -602,14 +562,14 @@ def splitPendingRelayAtSlot {Eff : Effect.{0}} {krate : Crate} {fd : FunDecl}
   | 0, _, _, _, _, acc => acc
   | fuel' + 1, v, ty, slotTy, a_slot, acc =>
     match v, ty with
-    | .borrowMut ℓ_in _, .ref ρ' ty' .Mut =>
+    | .borrowMut ℓ_in w, .ref ρ' ty' .Mut =>
       if ρ' == r then
         if he : slotTy.eraseSlotTy = ty'.eraseSlotTy then
-          acc.insertIfAbsent (.loan ℓ_in) ty' (cast (ctx.carrier_eq_of_eraseSlotTy_eq he) a_slot)
+          acc.insert (.loan ℓ_in) ty' (cast (ctx.carrier_eq_of_eraseSlotTy_eq he) a_slot)
         else acc
-      else acc
+      else splitPendingRelayAtSlot ctx r fuel' w ty' slotTy a_slot acc
     | .symB σ_in _, _ =>
-      if ty.containsRegion r then acc.insertIfAbsent (.proj σ_in r) slotTy a_slot else acc
+      if ty.containsRegion r then acc.insert (.proj σ_in r) slotTy a_slot else acc
     | .box w, .box ty' => splitPendingRelayAtSlot ctx r fuel' w ty' slotTy a_slot acc
     | .box w, .pattern base _ => splitPendingRelayAtSlot ctx r fuel' (.box w) base slotTy a_slot acc
     | w, .pattern base _ => splitPendingRelayAtSlot ctx r fuel' w base slotTy a_slot acc
@@ -636,50 +596,157 @@ def splitPendingRelayAtSlot {Eff : Effect.{0}} {krate : Crate} {fd : FunDecl}
       | _ => acc
     | _, _ => acc
 
-def splitPendingRelay {Eff : Effect.{0}} {krate : Crate} {fd : FunDecl}
-    (ctx : PolyTyCtx Eff krate fd) (ℓ : LLBC.Loan) (regs : List RegionVar)
-    (v_inner : SymVal) (ty_in : SymTy) (m : SlotValMap ctx) : SlotValMap ctx :=
+mutual
+  def symValFuelSize : SymVal → Nat
+    | .box inner | .borrowMut _ inner | .loanShr _ inner => 1 + symValFuelSize inner
+    | .tuple fs | .variant _ _ _ fs | .array _ fs | .slice _ fs => 1 + symValListFuelSize fs
+    | _ => 1
+
+  def symValListFuelSize : List SymVal → Nat
+    | [] => 0
+    | f :: fs => symValFuelSize f + symValListFuelSize fs
+end
+
+mutual
+  def symTyFuelSize : SymTy → Nat
+    | .ref _ inner _ | .box inner | .pattern inner _ | .array inner _ | .slice inner =>
+      1 + symTyFuelSize inner
+    | .tuple elems => 1 + symTyListFuelSize elems
+    | .adt _ _ ts _ _ => 1 + symTyListFuelSize ts
+    | _ => 1
+
+  def symTyListFuelSize : List SymTy → Nat
+    | [] => 0
+    | t :: ts => symTyFuelSize t + symTyListFuelSize ts
+end
+
+def splitPendingOuterMapAux {Eff : Effect.{0}} {krate : Crate} {fd : FunDecl}
+    (ctx : PolyTyCtx Eff krate fd) (R : List RegionVar) :
+    Nat → (v : SymVal) → (ty : SymTy) → ctx.carrier ty → SlotValMap ctx → SlotValMap ctx
+  | 0, _, _, _, acc => acc
+  | fuel' + 1, v, .pattern base pat, a, acc =>
+    splitPendingOuterMapAux ctx R fuel' v base (cast (ctx.carrier_pattern base pat) a) acc
+  | _ + 1, .symB σ _, ty_s, a_s, acc =>
+    if !ty_s.containsAnyRegion R then
+      (ty_s.allRegions.eraseDups.filter (· != .erased)).foldl (fun acc' r =>
+        match ty_s.giveBackSlotTy? [r] with
+        | some slotTy =>
+          match extractGiveBackSlotFromCarrier? ctx r (symTyFuelSize ty_s + 32) ty_s a_s slotTy with
+          | some a_slot => acc'.insert (.proj σ r) slotTy a_slot
+          | none => acc'
+        | none => acc') acc
+    else acc
+  | fuel' + 1, .borrowMut _ w, .ref ρ' ty' .Mut, a, acc =>
+    splitPendingOuterMapAux ctx R fuel' w ty' (cast (ctx.carrier_ref ρ' ty' .Mut) a) acc
+  | fuel' + 1, .box w, .box ty', a, acc =>
+    splitPendingOuterMapAux ctx R fuel' w ty' (cast (ctx.carrier_box ty') a) acc
+  | fuel' + 1, .tuple vs, .tuple ts, a, acc =>
+    let xs := unpackRightProd ctx ts (cast (ctx.carrier_tuple ts) a)
+    ((vs.zip ts).zip xs).foldl (fun acc' ((vᵢ, tᵢ), ⟨τ', aᵢ⟩) =>
+      if h : τ' = tᵢ then
+        splitPendingOuterMapAux ctx R fuel' vᵢ tᵢ (cast (congrArg ctx.carrier h) aᵢ) acc'
+      else acc') acc
+  | fuel' + 1, .array _ vs, .array elem len, a, acc =>
+    let xs := cast (ctx.carrier_array elem len) a
+    (vs.zip xs).foldl (fun acc' (vᵢ, aᵢ) =>
+      splitPendingOuterMapAux ctx R fuel' vᵢ elem aᵢ acc') acc
+  | fuel' + 1, .slice _ vs, .slice elem, a, acc =>
+    let xs := cast (ctx.carrier_slice elem) a
+    (vs.zip xs).foldl (fun acc' (vᵢ, aᵢ) =>
+      splitPendingOuterMapAux ctx R fuel' vᵢ elem aᵢ acc') acc
+  | _, _, _, _, acc => acc
+
+def splitPendingOuterMap {Eff : Effect.{0}} {krate : Crate} {fd : FunDecl}
+    (ctx : PolyTyCtx Eff krate fd) (R : List RegionVar)
+    (v_inner : SymVal) (ty_in : SymTy) (a : ctx.carrier ty_in) : SlotValMap ctx :=
+  splitPendingOuterMapAux ctx R (symValFuelSize v_inner + symTyFuelSize ty_in + 1) v_inner ty_in a
+    (SlotValMap.empty ctx)
+
+def splitPendingPostMap {Eff : Effect.{0}} {krate : Crate} {fd : FunDecl}
+    (ctx : PolyTyCtx Eff krate fd) (ℓ_orig : LLBC.Loan) (regs : List RegionVar)
+    (v_inner : SymVal) (ty_in : SymTy) (m_out : SlotValMap ctx) : SlotValMap ctx :=
+  let m_clean : SlotValMap ctx :=
+    (regs.filter fun r => (ty_in.giveBackSlotTy? [r]).isSome).foldl
+      (fun acc r => acc.erase (.loanInner ℓ_orig r)) m_out
   regs.foldl (fun acc r =>
     match ty_in.giveBackSlotTy? [r] with
     | some slotTy =>
-      match m.getTyped? (.loanInner ℓ r) slotTy with
-      | some a_slot => splitPendingRelayAtSlot ctx r 32 v_inner ty_in slotTy a_slot acc
+      match m_out.getTyped? (.loanInner ℓ_orig r) slotTy with
+      | some a_slot =>
+        splitPendingRelayAtSlot ctx r (symValFuelSize v_inner + symTyFuelSize ty_in + 1)
+          v_inner ty_in slotTy a_slot acc
       | none => acc
-    | none => acc) m
+    | none => acc) m_clean
 
-/-- Execute an ended abstraction's key-indexed backward closure `env.backs aid` over `env.slots`,
-    bind every minted output `SymId` into `env.vals` (emitting `ITree.ub` if missing), and for `endAbsDag`
-    prepend a `(.proj σ r) ↦ (.loanInner ℓ r)` + `oldOuterBack` relay onto every surviving `cid ∈ childIds`. -/
+/-- Execute an ended abstraction's single-shot backward closure `env.backs aid (SlotValMap.empty ctx)`,
+    bind every minted output `SymId` into `env.vals` (emitting `ITree.ub` if missing), partially
+    apply released `.proj` slots into ancestor abstractions `projLinks`, and wire edge / inner-loan
+    inputs onto surviving children `childIds`. -/
 def execEndAbsBack {Eff : Effect.{0}} {krate : Crate} {fd : FunDecl}
-    (ctx : PolyTyCtx Eff krate fd) (aid : AbsId) (outSyms : List (LLBC.Loan × SymId × SymTy))
+    (ctx : PolyTyCtx Eff krate fd) (aid : AbsId)
+    (outSyms : List (LLBC.Loan × SymId × SymTy))
+    (projLinks : List (AbsId × SymId × List RegionVar) := [])
     (childIds : List AbsId := [])
     (env : SymExecEnv ctx) : ITree (termE ⊕ₑ Eff) (SymExecEnv ctx) := do
-  let oldOuterBack := env.backs aid
-  let m' ← oldOuterBack env.slots
-  match bindReleasedMutSyms? ctx m' env.vals outSyms with
+  let m_out ← env.backs aid (SlotValMap.empty ctx)
+  match bindReleasedMutSyms? ctx m_out env.vals outSyms with
   | none => Aeneas.ITree.ub "missing abs backward output for loan"
-  | some (m'', Γ') =>
-    let env₁ := { (env.removeBack aid) with vals := Γ', slots := m'' }
-    if childIds.isEmpty || !outSyms.any (fun (_, _, ty) => ty.hasBorrows) then
-      pure env₁
-    else
-      let childPreStep (m_child : SlotValMap ctx) : ITree (termE ⊕ₑ Eff) (SlotValMap ctx) :=
-        let m_inner := outSyms.foldl (fun acc (ℓ, σ, ty) =>
+  | some Γ' =>
+    let env₁ := { (env.removeBack aid) with vals := Γ' }
+    let env₂ := projLinks.foldl (fun eAcc (ancId, σ, R') =>
+      let m_proj : SlotValMap ctx := fun
+        | .proj σ' r => if σ' == σ && R'.contains r then m_out (.proj σ' r) else none
+        | _ => none
+      eAcc.partialApplyMap ancId m_proj) env₁
+    let env₃ := childIds.foldl (fun eAcc cid =>
+      let m_edge : SlotValMap ctx := fun
+        | .edge p c k => if p == aid && c == cid then m_out (.edge p c k) else none
+        | .outerToPipe ℓ r => m_out (.outerToPipe ℓ r)
+        | _ => none
+      let routeProjToInner (m_c : SlotValMap ctx) : SlotValMap ctx :=
+        outSyms.foldl (fun acc (ℓ, σ, ty) =>
           if ty.hasBorrows then
             (ty.allRegions.eraseDups.filter (· != .erased)).foldl (fun acc₂ r =>
               match ty.giveBackSlotTy? [r] with
               | some ty_r =>
                 match acc₂.getTyped? (.proj σ r) ty_r with
-                | some a_r => acc₂.insertIfAbsent (.loanInner ℓ r) ty_r a_r
+                | some a_r => acc₂.insert (.loanInner (env.innerOrigin ℓ) r) ty_r a_r
                 | none => acc₂
               | none => acc₂) acc
-          else acc) m_child
-        oldOuterBack m_inner
-      pure (childIds.foldl (fun eAcc cid =>
-        let oldChildBack := eAcc.backs cid
-        eAcc.insertBack cid fun m_child => do
-          let m_routed ← childPreStep m_child
-          oldChildBack m_routed) env₁)
+          else acc) m_c
+      eAcc.preMapBack cid (fun m_c => m_edge.union (routeProjToInner m_c))) env₂
+    pure env₃
+
+/-- Update `env.vals` when `endMutLoanLocal` closes an `unsizeArrayMut` borrow
+    (`.loanMut ℓ (.array elemTy len)` against `.borrowMut ℓ (.sym σ (.slice elemTy'))`) by
+    binding `σ` at `.array elemTy len` after checking `eraseSlotTy` and length `len`. -/
+def endMutLoanLocalEnv {Eff : Effect.{0}} {krate : Crate} {fd : FunDecl}
+    (ctx : PolyTyCtx Eff krate fd) (ty : SymTy) (v_in : SymVal)
+    (env : SymExecEnv ctx) : ITree (termE ⊕ₑ Eff) (SymExecEnv ctx) :=
+  match ty, v_in with
+  | .array elemTy len, .sym σ (.slice elemTy')
+  | .array elemTy len, .symB σ (.slice elemTy') =>
+    match env.vals σ (.slice elemTy') with
+    | some a_sl =>
+      if he : elemTy'.eraseSlotTy = elemTy.eraseSlotTy then
+        let xs : List (ctx.carrier elemTy') := cast (ctx.carrier_slice elemTy') a_sl
+        if xs.length == len then
+          let xs' : List (ctx.carrier elemTy) :=
+            cast (congrArg List (ctx.carrier_eq_of_eraseSlotTy_eq he)) xs
+          let a_arr' : ctx.carrier (.array elemTy' len) := cast (ctx.carrier_array elemTy' len).symm xs
+          let a_arr : ctx.carrier (.array elemTy len) := cast (ctx.carrier_array elemTy len).symm xs'
+          pure ((env.insertVal σ (.array elemTy' len) a_arr').insertVal σ (.array elemTy len) a_arr)
+        else Aeneas.ITree.ub "endMutLoanLocal length mismatch"
+      else Aeneas.ITree.ub "endMutLoanLocal carrier mismatch"
+    | none => Aeneas.ITree.ub "missing endMutLoanLocal slice sym"
+  | _, _ => pure env
+
+/-- Output `(BackSlotKey, SymTy)` pairs extracted from a single `AbsProjEntry` (definitionally equal to `absOutKeysOfEntry`). -/
+def symAbsOutKeysOfEntry : AbsProjEntry → List (BackSlotKey × SymTy)
+  | .borrowMut ℓ v => (v.absBorrowMutPointeeTy?).toList.map fun τ => (.loan ℓ, τ)
+  | .projBorrows σ τ rs => rs.filterMap fun r => (τ.giveBackSlotTy? [r]).map fun τ_s => (.proj σ r, τ_s)
+  | .symProj σ τ rs false => rs.filterMap fun r => (τ.giveBackSlotTy? [r]).map fun τ_s => (.proj σ r, τ_s)
+  | _ => []
 
 /-- Single-step `ITree`-coupled borrow reorganization (`ReorgOneWithEnv`), updating `SymExecEnv`
     genuinely for `endMutLoan`, `expandSym*`, and `endAbs*` (`[P1-3]`, `[P1-6]`). -/
@@ -701,15 +768,21 @@ inductive ReorgOneWithEnv {Eff : Effect.{0}} (krate : Crate) (opaqueAdts : List 
       (hupd : h_bor.write? Ω v_bot = some Ω') :
       ReorgOneWithEnv krate opaqueAdts ctx sglob Ω Ω' (fun env => pure env)
   | activateResBor {Ω Ω₁ Ω₂ Ω₃ Ω' : SymState} {h_loan h_bor : SymHole}
-      {ℓ : LLBC.Loan} {ty : SymTy} {v : SymVal}
-      (hloan : h_loan.read? Ω = some (.loanShr ℓ v)) (hbor : h_bor.read? Ω = some (.borrowRes ℓ ty))
+      {ℓ : LLBC.Loan} {ty_bor ty_loan : SymTy} {v v_bor : SymVal}
+      (hloan : h_loan.read? Ω = some (.loanShr ℓ v))
+      (hbor : h_bor.read? Ω = some (.borrowRes ℓ ty_bor))
+      (hcompat : (ty_loan = ty_bor ∧ v_bor = v) ∨
+        ∃ elemTy elemTy' elemTy₀ es,
+          ty_bor = .slice elemTy' ∧ ty_loan = .array elemTy es.length ∧
+          v = .array elemTy₀ es ∧ v_bor = .slice elemTy₀ es ∧
+          elemTy'.eqUpToRegions elemTy = true)
       (hnotInShrLoan : h_loan.insideLoanShr = false)
       (hnotInBor : h_bor.insideBorrowMut = false ∧ h_bor.insideLoanShr = false)
       (hvalid : v.canEndMutBor = true)
-      (hclear₁ : h_bor.write? Ω (.bot (.ref .erased ty .Mut)) = some Ω₁)
+      (hclear₁ : h_bor.write? Ω (.bot (.ref .erased ty_bor .Mut)) = some Ω₁)
       (hclear₂ : h_loan.write? Ω₁ v = some Ω₂) (hfresh : Ω₂.LoanFresh ℓ)
-      (hupd₁ : h_bor.write? Ω (.borrowMut ℓ v) = some Ω₃)
-      (hupd₂ : h_loan.write? Ω₃ (.loanMut ℓ ty) = some Ω') :
+      (hupd₁ : h_bor.write? Ω (.borrowMut ℓ v_bor) = some Ω₃)
+      (hupd₂ : h_loan.write? Ω₃ (.loanMut ℓ ty_loan) = some Ω') :
       ReorgOneWithEnv krate opaqueAdts ctx sglob Ω Ω' (fun env => pure env)
   | splitPendingMutBorrow {Ω Ω₁ Ω₂ : SymState} {outerId pipeId : AbsId}
       {idx : Nat} {h_bor : SymHole} {ℓ : LLBC.Loan} {ty_in : SymTy} {v_inner : SymVal}
@@ -729,17 +802,28 @@ inductive ReorgOneWithEnv {Eff : Effect.{0}} (krate : Crate) (opaqueAdts : List 
         (splitPendingByTy R_reg v_inner ty_in).1 = some Ω₂)
       (hpipe : Ω₂.findAbs? pipeId = some A_pipe) (huniqPipe : Ω₂.UniqueAbsAt pipeId)
       (hparent : outerId ∈ A_pipe.parents)
+      (huniqPipeReg : ∀ r ∈ R_reg,
+        (Ω.abs.countP fun P => P.parents.contains outerId && P.regions.contains r) == 1)
+      (hpipe_regs : ∃ A_p, Ω.findAbs? pipeId = some A_p ∧ ∀ r ∈ R_reg, r ∈ A_p.regions)
+      (hcover_regs : ∃ A_outer, Ω.findAbs? outerId = some A_outer ∧
+        ∀ r ∈ ty_in.allRegions, r ≠ .erased → (ty_in.giveBackSlotTy? [r]).isSome → r ∈ A_outer.regions ++ R_reg)
+      (hvo_no_out : ∀ outerEs, valToAbsEntries? (splitPendingByTy R_reg v_inner ty_in).1 = some outerEs →
+        outerEs.flatMap symAbsOutKeysOfEntry = [])
       (hval : ∀ env a, valOf env = some a ↔ EvalSymVal krate opaqueAdts ctx sglob Ω env.vals v_inner ty_in a) :
       ReorgOneWithEnv krate opaqueAdts ctx sglob Ω (Ω₂.updateAbsEntries pipeId
         (A_pipe.entries ++ (splitPendingByTy R_reg v_inner ty_in).2))
         (fun env => match valOf env with
           | none => Aeneas.ITree.ub "missing splitPendingMutBorrow value"
           | some a =>
-            let env₁ := env.insertSlot (.loan ℓ) ty_in a
-            let oldPipe := env₁.backs pipeId
-            pure (env₁.insertBack pipeId fun m => do
-              let m₁ ← oldPipe m
-              pure (splitPendingRelay ctx ℓ R_reg v_inner ty_in m₁)))
+            let vo := (splitPendingByTy R_reg v_inner ty_in).1
+            let env_pa := env.partialApplyKey outerId (.loan ℓ) ty_in a
+            let env₁ :=
+              if vo.hasBorrows then
+                env_pa.postMapBack outerId
+                  (fun m_out => (splitPendingOuterMap ctx R_reg v_inner ty_in a).union m_out)
+              else env_pa
+            pure (env₁.postMapBack pipeId
+              (splitPendingPostMap ctx (env.innerOrigin ℓ) R_reg v_inner ty_in)))
   | splitPendingMutBorrowMulti {Ω Ω₁ Ω₂ : SymState} {outerId : AbsId}
       {idx : Nat} {h_bor : SymHole} {ℓ : LLBC.Loan} {ty_in : SymTy} {v_inner : SymVal}
       {targets : List SplitPendingTarget}
@@ -762,25 +846,31 @@ inductive ReorgOneWithEnv {Eff : Effect.{0}} (krate : Crate) (opaqueAdts : List 
         (splitPendingByTyDag (targets.flatMap SplitPendingTarget.R_reg) v_inner ty_in).1 = some Ω₂)
       (hpipes : ∀ t ∈ targets, ∃ A_pipe,
         Ω₂.findAbs? t.pipeId = some A_pipe ∧ Ω₂.UniqueAbsAt t.pipeId ∧ outerId ∈ A_pipe.parents)
+      (huniqPipeReg : ∀ t ∈ targets, ∀ r ∈ t.R_reg,
+        (Ω.abs.countP fun P => P.parents.contains outerId && P.regions.contains r) == 1)
+      (hpipe_regs : ∀ t ∈ targets, ∃ A_p, Ω.findAbs? t.pipeId = some A_p ∧ ∀ r ∈ t.R_reg, r ∈ A_p.regions)
+      (hcover_regs : ∃ A_outer, Ω.findAbs? outerId = some A_outer ∧
+        ∀ r ∈ ty_in.allRegions, r ≠ .erased → (ty_in.giveBackSlotTy? [r]).isSome →
+          r ∈ A_outer.regions ++ targets.flatMap SplitPendingTarget.R_reg)
+      (hvo_no_out : ∀ outerEs, valToAbsEntries? (splitPendingByTyDag (targets.flatMap SplitPendingTarget.R_reg) v_inner ty_in).1 = some outerEs →
+        outerEs.flatMap symAbsOutKeysOfEntry = [])
       (hval : ∀ env a, valOf env = some a ↔ EvalSymVal krate opaqueAdts ctx sglob Ω env.vals v_inner ty_in a) :
       ReorgOneWithEnv krate opaqueAdts ctx sglob Ω (updateAbsListMultiSplit Ω₂ targets v_inner ty_in)
         (fun env => match valOf env with
           | none => Aeneas.ITree.ub "missing splitPendingMutBorrowMulti value"
           | some a =>
-            let env₁ := env.insertSlot (.loan ℓ) ty_in a
-            let env₂ := targets.foldl (fun envAcc t =>
-              let oldPipe := envAcc.backs t.pipeId
-              envAcc.insertBack t.pipeId fun m => do
-                let m₁ ← oldPipe m
-                pure (splitPendingRelay ctx ℓ t.R_reg v_inner ty_in m₁)) env₁
-            let splitRegs := targets.flatMap SplitPendingTarget.R_reg
-            let unsplitRegs := ty_in.allRegions.eraseDups.filter (fun r => r != .erased && !splitRegs.contains r)
-            if unsplitRegs.isEmpty then pure env₂
-            else
-              let oldOuter := env₂.backs outerId
-              pure (env₂.insertBack outerId fun m => do
-                let m₁ ← oldOuter m
-                pure (splitPendingRelay ctx ℓ unsplitRegs v_inner ty_in m₁)))
+            let R_all := targets.flatMap SplitPendingTarget.R_reg
+            let vo := (splitPendingByTyDag R_all v_inner ty_in).1
+            let env_pa := env.partialApplyKey outerId (.loan ℓ) ty_in a
+            let env₁ :=
+              if vo.hasBorrows then
+                env_pa.postMapBack outerId
+                  (fun m_out => (splitPendingOuterMap ctx R_all v_inner ty_in a).union m_out)
+              else env_pa
+            let ℓ_orig := env.innerOrigin ℓ
+            pure (targets.foldl (fun envAcc t =>
+              envAcc.postMapBack t.pipeId
+                (splitPendingPostMap ctx ℓ_orig t.R_reg v_inner ty_in)) env₁))
   | endMutLoanLocal {Ω Ω₁ Ω' : SymState} {h_loan : SymLoanTarget} {h_bor : SymHole}
       {ℓ : LLBC.Loan} {ty : SymTy} {v_in v_out : SymVal}
       (hloc : h_loan.absId? = none)
@@ -793,7 +883,7 @@ inductive ReorgOneWithEnv {Eff : Effect.{0}} (krate : Crate) (opaqueAdts : List 
       (hupd₁ : h_bor.write? Ω (.bot (.ref .erased ty .Mut)) = some Ω₁)
       (huniqBor : ¬ Ω₁.containsBorrowMut ℓ)
       (hupd₂ : h_loan.replaceWithVal? Ω₁ v_out = some Ω') :
-      ReorgOneWithEnv krate opaqueAdts ctx sglob Ω Ω' (fun env => pure env)
+      ReorgOneWithEnv krate opaqueAdts ctx sglob Ω Ω' (endMutLoanLocalEnv ctx ty v_in)
   | endMutLoanAbs {Ω Ω₁ Ω' : SymState} {aid : AbsId} {idx : Nat} {C : SymValCtx}
       {h_bor : SymHole} {ℓ : LLBC.Loan} {ty : SymTy} {v_in v_out : SymVal}
       (valOf : SymExecEnv ctx → Option (ctx.carrier ty))
@@ -811,7 +901,7 @@ inductive ReorgOneWithEnv {Eff : Effect.{0}} (krate : Crate) (opaqueAdts : List 
       (hval : ∀ env a, valOf env = some a ↔ EvalSymVal krate opaqueAdts ctx sglob Ω env.vals v_in ty a) :
       ReorgOneWithEnv krate opaqueAdts ctx sglob Ω Ω'
         (fun env => match valOf env with
-          | some a => pure (env.insertSlot (.loan ℓ) ty a)
+          | some a => pure (env.partialApplyKey aid (.loan ℓ) ty a)
           | none => Aeneas.ITree.ub "missing endMutLoan value")
   | expandSymTuple {Ω Ω' : SymState} {t : SymLoanTarget} {σ : SymId}
       {elemTys : List SymTy} {σs : List SymId}
@@ -971,11 +1061,11 @@ inductive ReorgOneWithEnv {Eff : Effect.{0}} (krate : Crate) (opaqueAdts : List 
         (Ω₁.pushAbs (RegionAbs.mk aid [ρ] [] [.projBorrows σ (.ref ρ innerTy .Mut) [ρ], .loanMut ℓ innerTy] true))
         (fun env => match env.vals σ (.ref ρ innerTy .Mut) with
           | some a_ref =>
-            let env₁ := env.insertVal σ_in innerTy (cast (ctx.carrier_ref ρ innerTy .Mut) a_ref)
-            pure (env₁.insertBack aid fun m =>
-              match m.getTyped? (.loan ℓ) innerTy with
-              | some a => pure (m.insertIfAbsent (.proj σ ρ) innerTy a)
-              | none => pure m)
+            let env₁ := (env.insertVal σ_in innerTy (cast (ctx.carrier_ref ρ innerTy .Mut) a_ref)).mintFreshLoan Ω.allLoans ℓ
+            pure (env₁.insertBack aid fun m_in =>
+              match m_in.getTyped? (.loan ℓ) innerTy with
+              | some a => pure ((SlotValMap.empty ctx).insert (.proj σ ρ) innerTy a)
+              | none => Aeneas.ITree.ub "missing expandSymRefMut input")
           | none => Aeneas.ITree.ub "missing symB mut ref")
   | expandSymRefShr {Ω Ω₁ : SymState} {t : SymLoanTarget} {σ σ_in : SymId}
       {ρ : RegionVar} {innerTy : SymTy} {ℓ : LLBC.Loan} {aid : AbsId}
@@ -985,7 +1075,8 @@ inductive ReorgOneWithEnv {Eff : Effect.{0}} (krate : Crate) (opaqueAdts : List 
       (hflat : innerTy.flatMut = true ∧ innerTy.hasMutBorrow = false)
       (hreg : ρ ≠ .erased)
       (halign : ∀ A ∈ Ω.abs, ∀ e ∈ A.entries, e.symId? = some σ → e.isActiveLoan = true →
-        ∀ ρ' ∈ e.regions, ρ' = ρ ∨ innerTy.containsRegion ρ' = true)
+        (∀ ρ' ∈ e.regions, ρ' = ρ ∨ innerTy.containsRegion ρ' = true) ∧
+        (∃ ρ₀ inner₀, e.ty? = some (.ref ρ₀ inner₀ .Shared)))
       (hfreshLoan : Ω.LoanFresh ℓ) (hfreshSym : Ω.SymFresh σ_in) (hfreshAbs : Ω.AbsIdFresh aid)
       (hupd : t.replaceWithVal? Ω (.borrowShr ℓ innerTy) = some Ω₁) :
       ReorgOneWithEnv krate opaqueAdts ctx sglob Ω
@@ -994,22 +1085,40 @@ inductive ReorgOneWithEnv {Eff : Effect.{0}} (krate : Crate) (opaqueAdts : List 
               { A with entries := expandSymRefShrInEntries σ σ_in ρ innerTy A.entries } }
           (RegionAbs.mk aid [ρ] [] [.projBorrows σ (.ref ρ innerTy .Shared) [ρ], .loanShr ℓ (SymVal.mkSym σ_in innerTy)] true))
         (fun env => match env.vals σ (.ref ρ innerTy .Shared) with
-          | some a_ref => pure (env.insertVal σ_in innerTy (cast (ctx.carrier_ref ρ innerTy .Shared) a_ref))
+          | some a_ref =>
+            let env₁ := (env.insertVal σ_in innerTy (cast (ctx.carrier_ref ρ innerTy .Shared) a_ref)).mintFreshLoan Ω.allLoans ℓ
+            let env₂ := if innerTy.hasBorrows then
+              Ω.abs.foldl (fun envAcc A =>
+                let rem := A.entries.foldl (fun (acc : List RegionVar) e =>
+                  match e with
+                  | .projLoans σ' _ R | .symProj σ' _ R true =>
+                    if σ' == σ then acc ++ R.filter (fun r => innerTy.containsRegion r && (innerTy.giveBackSlotTy? [r]).isSome)
+                    else acc
+                  | _ => acc) []
+                if rem.isEmpty then envAcc
+                else envAcc.preMapBack A.id (fun m_in => rem.foldl (fun acc r => acc.erase (.proj σ_in r)) m_in)) env₁
+              else env₁
+            pure env₂
           | none => Aeneas.ITree.ub "missing symB shr ref")
-  | endAbsFlat {Ω Ω' : SymState} {aid : AbsId} {A : RegionAbs} {outSyms : List (LLBC.Loan × SymId × SymTy)}
+  | endAbsFlat {Ω Ω' : SymState} {aid : AbsId} {A : RegionAbs}
+      {outSyms : List (LLBC.Loan × SymId × SymTy)}
+      {projLinks : List (AbsId × SymId × List RegionVar)}
       (hA : Ω.findAbs? aid = some A)
       (huniq : Ω.UniqueAbsAt aid)
       (hcanEnd : A.canEndNow = true)
       (hnoWaiter : ∀ C ∈ Ω.abs, aid ∉ C.parents)
-      (hrel : ReleaseAbsEntriesSyms false aid (Ω.removeAbs aid) A.entries outSyms Ω') :
-      ReorgOneWithEnv krate opaqueAdts ctx sglob Ω Ω' (execEndAbsBack ctx aid outSyms)
-  | endAbsDag {Ω Ω_mid : SymState} {aid : AbsId} {A : RegionAbs} {outSyms : List (LLBC.Loan × SymId × SymTy)}
+      (hrel : ReleaseAbsEntriesSyms false aid (Ω.removeAbs aid) A.entries outSyms projLinks Ω') :
+      ReorgOneWithEnv krate opaqueAdts ctx sglob Ω Ω' (execEndAbsBack ctx aid outSyms projLinks [])
+  | endAbsDag {Ω Ω_mid : SymState} {aid : AbsId} {A : RegionAbs}
+      {outSyms : List (LLBC.Loan × SymId × SymTy)}
+      {projLinks : List (AbsId × SymId × List RegionVar)}
       (hA : Ω.findAbs? aid = some A)
       (huniq : Ω.UniqueAbsAt aid)
       (hcanEnd : A.canEndNow = true)
-      (hrel : ReleaseAbsEntriesSyms true aid (Ω.removeAbs aid) A.entries outSyms Ω_mid) :
+      (hrel : ReleaseAbsEntriesSyms true aid (Ω.removeAbs aid) A.entries outSyms projLinks Ω_mid) :
       ReorgOneWithEnv krate opaqueAdts ctx sglob Ω (Ω_mid.removeParentAll aid)
-        (execEndAbsBack ctx aid outSyms ((Ω.abs.filter (fun A_c => A_c.parents.contains aid)).map RegionAbs.id))
+        (execEndAbsBack ctx aid outSyms projLinks
+          ((Ω.abs.filter (fun A_c => A_c.parents.contains aid)).map RegionAbs.id))
 
 theorem ReorgOneWithEnv.to_reorgOne {Eff : Effect.{0}} {krate : Crate} {opaqueAdts : List TypeDeclId}
     {fd : FunDecl} {ctx : PolyTyCtx Eff krate fd} {sglob : StaticGlobalSig Eff krate fd ctx}
@@ -1019,11 +1128,11 @@ theorem ReorgOneWithEnv.to_reorgOne {Eff : Effect.{0}} {krate : Crate} {opaqueAd
   cases h with
   | endShrLoan h1 h2 h3 h4 h5 => exact .endShrLoan h1 h2 h3 h4 h5
   | endShrBorHole h1 h2 h3 h4 => exact .endShrBorHole h1 h2 h3 h4
-  | activateResBor h1 h2 h3 h4 h5 h6 h7 h8 h9 h10 => exact .activateResBor h1 h2 h3 h4 h5 h6 h7 h8 h9 h10
-  | splitPendingMutBorrow _ h1 h2 h3 h4 h5 h6 h7 h8 h9 h10 h11 h12 h13 h14 h15 _ =>
-    exact .splitPendingMutBorrow h1 h2 h3 h4 h5 h6 h7 h8 h9 h10 h11 h12 h13 h14 h15
-  | splitPendingMutBorrowMulti _ h1 h2 h3 h4 h5 h6 h7 h8 h9 h10 h11 h12 h13 h14 h15 h16 h17 _ =>
-    exact .splitPendingMutBorrowMulti h1 h2 h3 h4 h5 h6 h7 h8 h9 h10 h11 h12 h13 h14 h15 h16 h17
+  | activateResBor h1 h2 hc h3 h4 h5 h6 h7 h8 h9 h10 => exact .activateResBor h1 h2 hc h3 h4 h5 h6 h7 h8 h9 h10
+  | splitPendingMutBorrow _ h1 h2 h3 h4 h5 h6 h7 h8 h9 h10 h11 h12 h13 h14 h15 hu _ _ _ _ =>
+    exact .splitPendingMutBorrow h1 h2 h3 h4 h5 h6 h7 h8 h9 h10 h11 h12 h13 h14 h15 hu
+  | splitPendingMutBorrowMulti _ h1 h2 h3 h4 h5 h6 h7 h8 h9 h10 h11 h12 h13 h14 h15 h16 h17 hu _ _ _ _ =>
+    exact .splitPendingMutBorrowMulti h1 h2 h3 h4 h5 h6 h7 h8 h9 h10 h11 h12 h13 h14 h15 h16 h17 hu
   | endMutLoanLocal hloc hl hb hns hnb hv hco hu₁ hub hu₂ =>
     exact .endMutLoan hl hb hns hnb hv (fun aid ha => by rw [hloc] at ha; cases ha)
       (fun ha => by cases ‹SymLoanTarget› <;> simp [SymLoanTarget.insideAbs, SymLoanTarget.absId?] at ha hloc)
@@ -1075,7 +1184,7 @@ def relayValToSymBFull {Eff : Effect.{0}} {krate : Crate} (opaqueAdts : List Typ
   | fuel' + 1, ty, v, a, acc =>
     match ty, v with
     | .ref ρ' inner .Mut, .borrowMut ℓ _ =>
-      if ρ' == r then acc.insertIfAbsent (.loan ℓ) inner (cast (ctx.carrier_ref ρ' inner .Mut) a) else acc
+      if ρ' == r then acc.insert (.loan ℓ) inner (cast (ctx.carrier_ref ρ' inner .Mut) a) else acc
     | .box inner, .box v_in =>
       relayValToSymBFull opaqueAdts ctx r fuel' inner v_in (cast (ctx.carrier_box inner) a) acc
     | .pattern base pat, v =>
@@ -1130,7 +1239,7 @@ def relayValToSymBAtSlot {Eff : Effect.{0}} {krate : Crate} (opaqueAdts : List T
     | .ref ρ' inner .Mut, .borrowMut ℓ _ =>
       if ρ' == r then
         if he : slotTy.eraseSlotTy = inner.eraseSlotTy then
-          acc.insertIfAbsent (.loan ℓ) inner (cast (ctx.carrier_eq_of_eraseSlotTy_eq he) a_slot)
+          acc.insert (.loan ℓ) inner (cast (ctx.carrier_eq_of_eraseSlotTy_eq he) a_slot)
         else acc
       else acc
     | .box inner, .box v_in =>
@@ -1170,26 +1279,14 @@ def relayValToSymBAtSlot {Eff : Effect.{0}} {krate : Crate} (opaqueAdts : List T
     across `.ref`, `.box`, `.tuple`, `.array`, `.slice`, and `.adt` (structs & enums). -/
 def valToSymBRelay {Eff : Effect.{0}} {krate : Crate} (opaqueAdts : List TypeDeclId := [])
     {fd : FunDecl} (ctx : PolyTyCtx Eff krate fd) (σ : SymId) (ty : SymTy) (v : SymVal)
-    (m : SlotValMap ctx) : SlotValMap ctx :=
+    (m_in : SlotValMap ctx) : SlotValMap ctx :=
   ty.projRegions.foldl (fun acc r =>
     match ty.giveBackSlotTy? [r] with
     | some ty_r =>
-      match m.getTyped? (.proj σ r) ty_r with
+      match m_in.getTyped? (.proj σ r) ty_r with
       | some a => relayValToSymBAtSlot opaqueAdts ctx r 32 ty v ty_r a acc
       | none => acc
-    | none => acc) m
-
-def forwardLoanInner {Eff : Effect.{0}} {krate : Crate} {fd : FunDecl}
-    (ctx : PolyTyCtx Eff krate fd) (ℓ_from ℓ_to : LLBC.Loan) (ty : SymTy)
-    (m : SlotValMap ctx) : SlotValMap ctx :=
-  if !ty.hasBorrows then m
-  else (ty.allRegions.eraseDups.filter (· != .erased)).foldl (fun acc r =>
-    match ty.giveBackSlotTy? [r] with
-    | some ty_r =>
-      match acc.getTyped? (.loanInner ℓ_from r) ty_r with
-      | some a_r => acc.insertIfAbsent (.loanInner ℓ_to r) ty_r a_r
-      | none => acc
-    | none => acc) m
+    | none => acc) (SlotValMap.empty ctx)
 
 mutual
   /-- Synchronizes `SymExecEnv.backs` for every `ToAbs` value moved into abstractions
@@ -1215,7 +1312,8 @@ mutual
     | sharedBorrow (aid : AbsId) (regions : List RegionVar) (ℓ : LLBC.Loan) (ty : SymTy) :
         ToAbsBackSync krate opaqueAdts ctx sglob Ω (.borrowShr ℓ ty)
           [{ id := aid, regions, entries := [.borrowShr ℓ ty] }] (fun env => pure env)
-    | sharedLoan (aid : AbsId) (regions : List RegionVar) (ℓ : LLBC.Loan) (snap : SymVal) :
+    | sharedLoan (aid : AbsId) (regions : List RegionVar) (ℓ : LLBC.Loan) (snap : SymVal)
+        (hnoMut : snap.hasMutOrResBorrows = false) (hnoSymB : snap.hasNoSymB = true) :
         ToAbsBackSync krate opaqueAdts ctx sglob Ω (.loanShr ℓ snap)
           [{ id := aid, regions, entries := [.loanShr ℓ snap] }] (fun env => pure env)
     | mutLoan (aid : AbsId) (regions : List RegionVar) (ℓ : LLBC.Loan) (ty : SymTy) :
@@ -1228,48 +1326,63 @@ mutual
         ToAbsBackSync krate opaqueAdts ctx sglob Ω (.borrowMut ℓ v)
           [{ id := aid, regions, entries := [.borrowMut ℓ (.ignored ty)] }]
           (fun env => match valOf env with
-            | some a => pure (env.insertBack aid (fun m => pure (m.insertIfAbsent (.loan ℓ) ty a)))
+            | some a => pure (env.insertBack aid (fun _ => pure ((SlotValMap.empty ctx).insert (.loan ℓ) ty a)))
             | none => Aeneas.ITree.ub "missing ToAbs mutBorrow value")
     | mutBorrowLoan (aid : AbsId) (regions : List RegionVar) (ℓ ℓ_in : LLBC.Loan) (ty : SymTy) :
         ToAbsBackSync krate opaqueAdts ctx sglob Ω (.borrowMut ℓ (.loanMut ℓ_in ty))
           [{ id := aid, regions, entries := [.borrowMut ℓ (.ignored ty), .loanMut ℓ_in ty] }]
-          (fun env => pure (env.insertBack aid fun m =>
-            let m₁ := forwardLoanInner ctx ℓ ℓ_in ty m
-            match m₁.getTyped? (.loan ℓ_in) ty with
-            | some a => pure (m₁.insertIfAbsent (.loan ℓ) ty a)
-            | none => pure m₁))
+          (fun env =>
+            let env₁ :=
+              if ty.hasBorrows then
+                if Ω.abs.any (fun A => A.containsLoanMut ℓ) then env.aliasInnerLoan ℓ_in ℓ
+                else env.mintFreshLoan (Ω.allLoans.filter (· != ℓ_in)) ℓ_in
+              else env
+            pure (env₁.insertBack aid fun m_in =>
+              match m_in.getTyped? (.loan ℓ_in) ty with
+              | some a => pure ((SlotValMap.empty ctx).insert (.loan ℓ) ty a)
+              | none => Aeneas.ITree.ub "missing ToAbs mutBorrowLoan input"))
     | mutBorrowNested (aid : AbsId) (regions : List RegionVar) (ℓ ℓ_in : LLBC.Loan)
-        (ty_outer : SymTy) (inner : SymVal) (As_in : List RegionAbs)
+        (ty_outer : SymTy) (ρ_o : RegionVar) (τ_o : SymTy)
+        (hty_outer : ty_outer.stripPatterns = .ref ρ_o τ_o .Mut)
+        (inner : SymVal) (As_in : List RegionAbs)
         (hrelay : As_in.any (fun A => A.entries.any (fun e => match e with | .borrowMut ℓ' _ => ℓ' == ℓ_in | _ => false)) = true)
+        (hmem_in : ∃ A ∈ As_in, ∃ v_in τ_in, .borrowMut ℓ_in v_in ∈ A.entries ∧
+          v_in.absBorrowMutPointeeTy? = some τ_in ∧ τ_in.eraseSlotTy = τ_o.eraseSlotTy)
         (xf_in : SymExecEnv ctx → ITree (termE ⊕ₑ Eff) (SymExecEnv ctx))
         (hinner : ToAbsBackSync krate opaqueAdts ctx sglob Ω (.borrowMut ℓ_in inner) As_in xf_in) :
         ToAbsBackSync krate opaqueAdts ctx sglob Ω (.borrowMut ℓ (.borrowMut ℓ_in inner))
           [{ id := aid, regions, entries := .borrowMut ℓ (.ignored ty_outer) :: As_in.flatMap RegionAbs.entries }]
           (fun env => do
             let env₁ ← xf_in env
-            let f_in := As_in.foldl (fun acc A => fun m => do let m₁ ← acc m; env₁.backs A.id m₁) (fun m => pure m)
+            let f_in : LocalBackClosure ctx := fun m_in =>
+              As_in.foldl (fun accM A => do
+                let m_acc ← accM
+                let m_a ← env₁.backs A.id (m_acc.union m_in)
+                pure (m_a.union m_acc)) (pure (SlotValMap.empty ctx))
             let env₂ := As_in.foldl (fun e A => e.removeBack A.id) env₁
-            pure (env₂.insertBack aid fun m => do
-              let m₀ := forwardLoanInner ctx ℓ ℓ_in ty_outer m
-              let m' ← f_in m₀
-              match m'.getTyped? (.loan ℓ_in) ty_outer with
-              | some a => pure (m'.insertIfAbsent (.loan ℓ) ty_outer a)
-              | none => pure m'))
+            pure (env₂.insertBack aid fun m_in => do
+              let m_out_in ← f_in m_in
+              match m_out_in.getTyped? (.loan ℓ_in) τ_o with
+              | some a =>
+                let a_ref : ctx.carrier (.ref ρ_o τ_o .Mut) := cast (ctx.carrier_ref ρ_o τ_o .Mut).symm a
+                let a_outer : ctx.carrier ty_outer :=
+                  ctx.castOfStripPatterns ty_outer (cast (congrArg ctx.carrier hty_outer.symm) a_ref)
+                pure (m_out_in.insert (.loan ℓ) ty_outer a_outer)
+              | none => Aeneas.ITree.ub "missing ToAbs mutBorrowNested input"))
     | symB (aid : AbsId) (regions : List RegionVar) (σ : SymId) (ty : SymTy) :
         ToAbsBackSync krate opaqueAdts ctx sglob Ω (.symB σ ty)
           [{ id := aid, regions, entries := ty.projRegions.map (fun r => .projBorrows σ ty [r]) }]
           (fun env => match env.vals σ ty with
             | none => Aeneas.ITree.ub "missing ToAbs symB value"
             | some a =>
-              pure (env.insertBack aid fun m =>
+              pure (env.insertBack aid fun _ =>
                 pure (ty.projRegions.foldl (fun acc r =>
                   match ty.giveBackSlotTy? [r] with
                   | some ty_r =>
-                    if (acc (.proj σ r)).isSome then acc
-                    else match extractGiveBackSlotFromCarrier? ctx r 32 ty a ty_r with
-                      | some a_r => acc.insert (.proj σ r) ty_r a_r
-                      | none => acc
-                  | none => acc) m)))
+                    match extractGiveBackSlotFromCarrier? ctx r 32 ty a ty_r with
+                    | some a_r => acc.insert (.proj σ r) ty_r a_r
+                    | none => acc
+                  | none => acc) (SlotValMap.empty ctx))))
 
   inductive ToAbsListBackSync {Eff : Effect.{0}} (krate : Crate) (opaqueAdts : List TypeDeclId)
       {fd : FunDecl} (ctx : PolyTyCtx Eff krate fd) (sglob : StaticGlobalSig Eff krate fd ctx)
@@ -1309,11 +1422,10 @@ def splitProjAdtExtractField? {Eff : Effect.{0}} {krate : Crate} {fd : FunDecl}
       else none
     else splitProjAdtExtractField? ctx r fSlotTy rest
 
-noncomputable def splitProjAdtBackWrap {Eff : Effect.{0}} (krate : Crate)
+def splitProjAdtBackWrap {Eff : Effect.{0}} (krate : Crate)
     (opaqueAdts : List TypeDeclId) {fd : FunDecl} (ctx : PolyTyCtx Eff krate fd)
     (aid : AbsId) (e : AbsProjEntry)
     (env : SymExecEnv ctx) : ITree (termE ⊕ₑ Eff) (SymExecEnv ctx) :=
-  let oldBack := env.backs aid
   match e with
   | .projLoans σ (.adt id rsArgs tsArgs csArgs trsArgs) rs =>
     let adtTy : SymTy := .adt id rsArgs tsArgs csArgs trsArgs
@@ -1323,57 +1435,50 @@ noncomputable def splitProjAdtBackWrap {Eff : Effect.{0}} (krate : Crate)
       | none => pure env
       | some origTup =>
         let origVals := unpackRightProd ctx fieldTys origTup
-        pure (env.insertBack aid fun m => do
-          let (m_pre, restores) := rs.foldl (fun (accM, accR) r =>
+        pure (env.preMapBack aid fun m_in =>
+          rs.foldl (fun accM r =>
             match fieldTys.find? (fun ty => ty.hasBorrows && ty.containsRegion r),
                   adtTy.giveBackSlotTy? [r] with
             | some ty_f, some adtSlotTy =>
               match ty_f.giveBackSlotTy? [r] with
-              | none => (accM, accR)
+              | none =>
+                if he : adtTy.eraseSlotTy = adtSlotTy.eraseSlotTy then
+                  accM.insert (.proj σ r) adtSlotTy (cast (ctx.carrier_eq_of_eraseSlotTy_eq he) a_orig)
+                else accM
               | some fSlotTy =>
                 match accM.getTyped? (.proj σ r) fSlotTy with
-                | none => (accM, accR)
+                | none => accM
                 | some a_field =>
                   match splitProjAdtMergeFields? ctx r a_field (fieldTys.zip origVals) with
-                  | none => (accM, accR)
+                  | none => accM
                   | some updVals =>
                     match rightProdOfTypedList? ctx fieldTys updVals with
-                    | none => (accM, accR)
+                    | none => accM
                     | some tup' =>
                       match ctx.adtCodec.packStruct? id rsArgs tsArgs csArgs trsArgs fieldTys tup' with
-                      | none => (accM, accR)
+                      | none => accM
                       | some a_new =>
                         if he : adtTy.eraseSlotTy = adtSlotTy.eraseSlotTy then
                           let a_adt : ctx.carrier adtSlotTy := cast (ctx.carrier_eq_of_eraseSlotTy_eq he) a_new
-                          (accM.insert (.proj σ r) adtSlotTy a_adt,
-                           (r, ⟨adtSlotTy, a_adt, ⟨fSlotTy, a_field⟩⟩) :: accR)
-                        else (accM, accR)
-            | _, _ => (accM, accR))
-            (m, ([] : List (RegionVar × Σ (adtSlotTy : SymTy), ctx.carrier adtSlotTy ×
-              Σ (fSlotTy : SymTy), ctx.carrier fSlotTy)))
-          let m' ← oldBack m_pre
-          let _ := Classical.propDecidable
-          let m_restored := restores.foldl (fun accM (r, ⟨adtSlotTy, a_adt, ⟨fSlotTy, a_field⟩⟩) =>
-            if accM (.proj σ r) = some ⟨adtSlotTy, a_adt⟩ then
-              accM.insert (.proj σ r) fSlotTy a_field
-            else accM) m'
-          pure m_restored)
+                          accM.insert (.proj σ r) adtSlotTy a_adt
+                        else accM
+            | _, _ => accM) m_in)
     | _, _ => pure env
   | .projBorrows σ (.adt id rsArgs tsArgs csArgs trsArgs) rs =>
     let adtTy : SymTy := .adt id rsArgs tsArgs csArgs trsArgs
     match structFieldSymTys? krate opaqueAdts 16 id rsArgs tsArgs csArgs trsArgs with
     | none => pure env
     | some fieldTys =>
-      pure (env.insertBack aid fun m => do
-        let m' ← oldBack m
-        pure (rs.foldl (fun accM r =>
+      pure (env.postMapBack aid fun m_out =>
+        let m_clean := rs.foldl (fun accM r => accM.erase (.proj σ r)) m_out
+        rs.foldl (fun accM r =>
           match fieldTys.find? (fun ty => ty.hasBorrows && ty.containsRegion r),
                 adtTy.giveBackSlotTy? [r] with
           | some ty_f, some adtSlotTy =>
             match ty_f.giveBackSlotTy? [r] with
             | none => accM
             | some fSlotTy =>
-              match accM.getTyped? (.proj σ r) adtSlotTy with
+              match m_out.getTyped? (.proj σ r) adtSlotTy with
               | none => accM
               | some a_adt =>
                 if he : adtSlotTy.eraseSlotTy = adtTy.eraseSlotTy then
@@ -1386,11 +1491,155 @@ noncomputable def splitProjAdtBackWrap {Eff : Effect.{0}} (krate : Crate)
                     | none => accM
                     | some a_field => accM.insert (.proj σ r) fSlotTy a_field
                 else accM
-          | _, _ => accM) m'))
+          | _, _ => accM) m_clean)
   | _ => pure env
 
+/-- Compatibility between a `.borrowMut ℓ v` pointee type `ty` and a `.loanMut ℓ τ_l` type `τ_l`:
+    either `ty.eqUpToRegions τ_l = true` (preventing 0-field enum `.ref` vs non-`.ref` spoofing
+    while implying `ty.eraseSlotTy = τ_l.eraseSlotTy`), or `ty = .slice e₁` and
+    `τ_l = .array e₂ len` with `e₁.eqUpToRegions e₂ = true` (for `EvalRval.unsizeArrayMut`). -/
+def mutBorrowLoanTyCompat (ty τ_l : SymTy) : Bool :=
+  ty.eqUpToRegions τ_l ||
+  match ty, τ_l with
+  | .slice e₁, .array e₂ _ => e₁.eqUpToRegions e₂
+  | _, _ => false
+
+mutual
+  def valLoanMutCompat (ℓ : LLBC.Loan) (ty : SymTy) : SymVal → Bool
+    | .loanMut ℓ' τ_l => if ℓ' == ℓ then mutBorrowLoanTyCompat ty τ_l else true
+    | .borrowMut _ v | .loanShr _ v | .box v => valLoanMutCompat ℓ ty v
+    | .tuple fs | .variant _ _ _ fs | .array _ fs | .slice _ fs => valListLoanMutCompat ℓ ty fs
+    | _ => true
+
+  def valListLoanMutCompat (ℓ : LLBC.Loan) (ty : SymTy) : List SymVal → Bool
+    | [] => true
+    | v :: vs => valLoanMutCompat ℓ ty v && valListLoanMutCompat ℓ ty vs
+end
+
+/-- Ensure every `.loanMut ℓ τ_l` anywhere in `Ω` (`locals`, `anons`, `abs`) is compatible with `ty`. -/
+def loanMutEraseTyCompat (Ω : SymState) (ℓ : LLBC.Loan) (ty : SymTy) : Bool :=
+  (Ω.locals.toList.all fun (_, slot) =>
+    match slot with | .live v => valLoanMutCompat ℓ ty v | .dead _ => true) &&
+  (Ω.anons.toList.all fun (_, v) => valLoanMutCompat ℓ ty v) &&
+  (Ω.abs.all fun A => A.entries.all fun
+    | .loanMut ℓ' τ_l => if ℓ' == ℓ then mutBorrowLoanTyCompat ty τ_l else true
+    | .borrowMut _ v | .loanShr _ v => valLoanMutCompat ℓ ty v
+    | _ => true)
+
+/-- Check `loanMutEraseTyCompat` on every `.borrowMut ℓ v'` entry emitted in `As` against `Ω`. -/
+def absListLoanCompat (Ω : SymState) (As : List RegionAbs) : Bool :=
+  As.all fun A => A.entries.all fun
+    | .borrowMut ℓ v' =>
+      match v'.absBorrowMutPointeeTy? with
+      | some ty => loanMutEraseTyCompat Ω ℓ ty
+      | none => false
+    | _ => true
+
+/-- Keep only non-edge keys that remain live outputs of `A_merged` (or `.loanInner`/`.outerToPipe` wires)
+    when composing `mergeAbs` / `mergeParentChild`. -/
+def keepMergedNonEdge (A_merged : RegionAbs) : BackSlotKey → Bool
+  | .loan ℓ => A_merged.entries.any (fun | .borrowMut ℓ' _ => ℓ' == ℓ | _ => false)
+  | .proj σ r => A_merged.entries.any (fun
+      | .projBorrows σ' _ rs | .symProj σ' _ rs false => σ' == σ && rs.contains r
+      | _ => false)
+  | _ => true
+
+/-- Ensure `A_merged.entries` contains no uncancelled overlap between active loan projectors and
+    borrow projectors sharing `(σ, r)`. -/
+def noSelfProjConflict (A : RegionAbs) : Bool :=
+  A.entries.all fun
+    | .projLoans σ _ R₁ | .symProj σ _ R₁ true =>
+      A.entries.all fun
+        | .projBorrows σ' _ R₂ | .symProj σ' _ R₂ false =>
+          !(σ' == σ && R₁.any (fun r => R₂.contains r))
+        | _ => true
+    | _ => true
+
+/-- Forbid merging child `A₁` into parent `A₂` while `A₂` still holds an unsplit nested
+    `.borrowMut` or `.loanMut` mentioning `A₁.regions` (`[P1-Leaf-3]`). -/
+def noUnsplitParentNestedFor (childRegions : List RegionVar) (A_parent : RegionAbs) : Bool :=
+  A_parent.entries.all fun
+    | .borrowMut _ v =>
+      match v.absBorrowMutPointeeTy? with
+      | some ty => !ty.hasBorrows || !ty.containsAnyRegion childRegions
+      | none => true
+    | .loanMut _ ty => !ty.hasBorrows || !ty.containsAnyRegion childRegions
+    | _ => true
+
+/-- Forbid cancelling a nested (`ty.hasBorrows = true`) `.loanMut` during `mergeAbs` /
+    `mergeParentChild` when `A_merged` is endable (`canEnd = true`) with surviving children
+    or when `A₂` has surviving children (`[P1-1]`). -/
+def noOrphanNestedMutCancel (Ω : SymState) (A₁ A₂ A_merged : RegionAbs) : Bool :=
+  let hasNestedCancel := A₁.entries.any fun
+    | .loanMut ℓ ty =>
+      (ty.hasBorrows || A₂.entries.any fun
+        | .borrowMut ℓ' v₀ =>
+          ℓ' == ℓ && match v₀.absBorrowMutPointeeTy? with | some ty₀ => ty₀.hasBorrows | none => false
+        | _ => false) &&
+      A₂.containsBorrowMut ℓ && !A_merged.containsLoanMut ℓ
+    | _ => false
+  if !hasNestedCancel then true
+  else if A_merged.canEnd then
+    !Ω.abs.any (fun C => C.id != A₁.id && C.id != A₂.id &&
+      (C.parents.contains A₁.id || C.parents.contains A₂.id))
+  else
+    !Ω.abs.any (fun C => C.id != A₁.id && C.id != A₂.id && C.parents.contains A₂.id)
+
+def SymValCtx.hasNoSlice : SymValCtx → Bool
+  | .hole => true
+  | .box c | .borrowMut _ c | .loanShr _ c => c.hasNoSlice
+  | .tuple _ c _ | .variant _ _ _ _ c _ | .array _ _ c _ => c.hasNoSlice
+  | .slice _ _ _ _ => false
+
+mutual
+  def _root_.Aeneas.Sym.SymVal.isMoveToAnonModeBOk : SymVal → Bool
+    | .borrowMut _ _ | .borrowShr _ _ | .borrowRes _ _ | .borrowFake _
+    | .bool _ | .int _ _ | .char _ | .fnDef _ => true
+    | .box inner => inner.isMoveToAnonModeBOk
+    | .tuple fs => isMoveToAnonModeBOkList fs
+    | _ => false
+  termination_by v => sizeOf v
+
+  def isMoveToAnonModeBOkList : List SymVal → Bool
+    | [] => true
+    | f :: fs => f.isMoveToAnonModeBOk && isMoveToAnonModeBOkList fs
+  termination_by fs => sizeOf fs
+end
+
+mutual
+  def _root_.Aeneas.Sym.SymTy.isMoveToAnonModeBTy : SymTy → Bool
+    | .ref _ _ _ | .box _ | .scalar _ | .fnDef _ _ => true
+    | .pattern b _ => b.isMoveToAnonModeBTy
+    | .tuple ts => isMoveToAnonModeBTyList ts
+    | _ => false
+  termination_by τ => sizeOf τ
+
+  def isMoveToAnonModeBTyList : List SymTy → Bool
+    | [] => true
+    | t :: ts => t.isMoveToAnonModeBTy && isMoveToAnonModeBTyList ts
+  termination_by ts => sizeOf ts
+end
+
+def PureStateRelStepOk (Ω Ω' : SymState) : StateRelStep → Prop
+  | .weakenToBot h _ =>
+    Ω'.boxDerefPtrsAlive ∧
+    match h with
+    | .localHole _ C => C.hasNoSlice = true
+    | .anonHole _ C => C = .hole
+  | .moveToAnon h _ ty =>
+    Ω'.boxDerefPtrsAlive ∧
+    match h, h.read? Ω with
+    | .localHole _ C, some v =>
+      C.hasNoSlice = true ∧ v.hasLoans = false ∧ (mutBorrowsInVal v).all Ω.hasLoanMut = true ∧
+      (C = .hole ∨ boxDerefPtrPlacesInVal v = []) ∧
+      ((mutBorrowsInVal v).isEmpty || (v.isMoveToAnonModeBOk && ty.isMoveToAnonModeBTy)) = true
+    | .anonHole _ C, some v =>
+      C = .hole ∧ v.hasLoans = false ∧ (mutBorrowsInVal v).all Ω.hasLoanMut = true
+    | _, none => False
+  | _ => True
+
 /-- Single-step `ITree`-coupled state coarsening (`StateRelStepWithEnv`), updating `SymExecEnv`
-    genuinely on `valToSym`, `valToSymB`, `substSymB`, `substLoan`, `ToAbs`, `reborrow*`, `splitProjAdt`, and `mergeAbs*`. -/
+    genuinely on `valToSym`, `valToSymB`, `substSymB`, `substLoan`, `ToAbs`, `reborrow*`, `splitProjAdt`, `clearAbs`, and `mergeAbs*`. -/
 inductive StateRelStepWithEnv {Eff : Effect.{0}} (krate : Crate) (opaqueAdts : List TypeDeclId)
     {fd : FunDecl} (ctx : PolyTyCtx Eff krate fd) (sglob : StaticGlobalSig Eff krate fd ctx) :
     SymState → StateRelStep → SymState →
@@ -1399,12 +1648,29 @@ inductive StateRelStepWithEnv {Eff : Effect.{0}} (krate : Crate) (opaqueAdts : L
       (hstep : StateRelStepRel krate opaqueAdts Ω step Ω')
       (hpure : match step with
         | .weakenToBot .. | .moveToAnon .. | .eraseAnon .. | .eraseAllAnons
-        | .freshSharedLoan .. | .freshSharedBorrow ..
+        | .freshSharedBorrow ..
         | .splitProjTuple .. | .splitProjRegions ..
         | .absEndSharedLoanDrop .. | .absEndDupSharedBorrow ..
-        | .absPerm .. | .clearAbs .. | .pushEmptyAbs .. => True
-        | _ => False) :
+        | .absPerm .. | .pushEmptyAbs .. => True
+        | _ => False)
+      (hpureOk : PureStateRelStepOk Ω Ω' step) :
       StateRelStepWithEnv krate opaqueAdts ctx sglob Ω step Ω' (fun env => pure env)
+  | freshSharedLoan {Ω Ω' : SymState} {h : SymHole} {v : SymVal} {ℓ_new : LLBC.Loan}
+      (hread : h.read? Ω = some v) (hphys : h.hasPhysicalPlace = true)
+      (hnotInShr : h.insideLoanShr = false) (hnotLoanShr : v.isLoanShr = false)
+      (hnoLoans : v.hasLoans = false) (hnoBot : v.srHasNoBot = true)
+      (hnoRes : v.hasResBorrow = false) (hnoIgn : v.hasIgnored = false)
+      (hnoSymB : v.hasNoSymB = true)
+      (hbackedMut : (mutBorrowsInVal v).all Ω.hasLoanMut = true)
+      (hfreshLoan : Ω.LoanFresh ℓ_new) (hwrite : h.write? Ω (.loanShr ℓ_new v) = some Ω') :
+      StateRelStepWithEnv krate opaqueAdts ctx sglob Ω (.freshSharedLoan h ℓ_new) Ω'
+        (fun env => pure (env.mintFreshLoan Ω.allLoans ℓ_new))
+  | clearAbs {Ω : SymState} {A : RegionAbs}
+      (hA : Ω.findAbs? A.id = some A) (huniq : Ω.UniqueAbsAt A.id)
+      (hempty : A.entries = []) (hparents : A.parents = []) (hcanEnd : A.canEnd = true)
+      (hnoWaiter : ∀ C ∈ Ω.abs, A.id ∉ C.parents) :
+      StateRelStepWithEnv krate opaqueAdts ctx sglob Ω (.clearAbs A.id) (Ω.removeAbs A.id)
+        (execEndAbsBack ctx A.id [] [] [])
   | splitProjAdt {Ω : SymState} {A : RegionAbs} {idx : Nat} {e : AbsProjEntry}
       {pre suf repl : List AbsProjEntry}
       (hA : Ω.findAbs? A.id = some A) (huniq : Ω.UniqueAbsAt A.id)
@@ -1434,9 +1700,11 @@ inductive StateRelStepWithEnv {Eff : Effect.{0}} (krate : Crate) (opaqueAdts : L
       (hproj : ty.projRegions ≠ [])
       (hflat : ty.flatMut = true) (hnoErased : regions.all (· != .erased) = true)
       (hty : valMatchesErasedTy krate opaqueAdts v ty = true)
+      (hbackedMut : (mutBorrowsInVal v).all Ω.hasLoanMut = true)
       (hfreshSym : Ω.SymFresh σ) (hfreshAbs : Ω.AbsIdFresh aid)
       (htoAbs : ToAbs krate opaqueAdts v As) (hwrite : h.write? Ω (.symB σ ty) = some Ω_mid)
-      (hval : ∀ env a, valOf env = some a ↔ EvalSymVal krate opaqueAdts ctx sglob Ω env.vals v ty a) :
+      (hval : ∀ env a, valOf env = some a ↔ EvalSymVal krate opaqueAdts ctx sglob Ω env.vals v ty a)
+      (hcompat : absListLoanCompat Ω_mid As = true) :
       StateRelStepWithEnv krate opaqueAdts ctx sglob Ω (.valToSymB h σ ty aid regions)
         (Ω_mid.pushAbs
           { id := aid, regions
@@ -1445,24 +1713,23 @@ inductive StateRelStepWithEnv {Eff : Effect.{0}} (krate : Crate) (opaqueAdts : L
           | some a => pure ((env.insertVal σ ty a).insertBack aid
               (fun m => pure (valToSymBRelay opaqueAdts ctx σ ty v m)))
           | none => Aeneas.ITree.ub "missing valToSymB value")
-  | substSymB {Ω : SymState} {σ_new σ_old : SymId} {ty : SymTy}
-      (hbound : Ω.containsSymB σ_old) (hat : Ω.hasSymBAt σ_old ty) (hfresh : Ω.SymFresh σ_new)
+  | substSymB {Ω : SymState} {σ_new σ_old : SymId}
+      (hbound : Ω.containsSymB σ_old) (hfresh : Ω.SymFresh σ_new)
       (hvalid : Ω.ValidSubstSymB σ_old) :
       StateRelStepWithEnv krate opaqueAdts ctx sglob Ω (.substSymB σ_new σ_old) (Ω.substSymB σ_new σ_old)
-        (fun env => match env.vals σ_old ty with
-          | some a => pure ((env.insertVal σ_new ty a).renameSymBKey σ_new σ_old)
-          | none => Aeneas.ITree.ub "missing substSymB value")
+        (fun env => pure ((env.copySymBindings σ_new σ_old).renameSymBKey σ_new σ_old))
   | substLoan {Ω : SymState} {ℓ_new ℓ_old : LLBC.Loan}
       (hfresh : Ω.LoanFresh ℓ_new) (hvalid : Ω.ValidSubstLoan ℓ_old)
       (hnotStatic : Ω.getStaticLoan? ℓ_old = none) :
       StateRelStepWithEnv krate opaqueAdts ctx sglob Ω (.substLoan ℓ_new ℓ_old) (Ω.substLoan ℓ_new ℓ_old)
-        (fun env => pure (env.renameLoanKey ℓ_new ℓ_old))
+        (fun env => pure (env.renameLoanKey Ω.allLoans ℓ_new ℓ_old))
   | anonToAbs {Ω : SymState} {u : LLBC.Unnamed} {v : SymVal} {aidBase : AbsId}
       {regions : List RegionVar} {As : List RegionAbs}
       {xf : SymExecEnv ctx → ITree (termE ⊕ₑ Eff) (SymExecEnv ctx)}
       (hlook : Ω.getAnon? u = some v) (hnoErased : regions.all (· != .erased) = true)
       (htoAbs : ToAbs krate opaqueAdts v As) (hfresh : ∀ A ∈ As, Ω.AbsIdFresh A.id)
-      (hsync : ToAbsBackSync krate opaqueAdts ctx sglob Ω v As xf) :
+      (hsync : ToAbsBackSync krate opaqueAdts ctx sglob Ω v As xf)
+      (hcompat : absListLoanCompat ((Ω.eraseAnon u).pushAbsList As) As = true) :
       StateRelStepWithEnv krate opaqueAdts ctx sglob Ω (.anonToAbs u aidBase regions)
         ((Ω.eraseAnon u).pushAbsList As) xf
   | borToAbs {Ω Ω₁ : SymState} {h : SymHole} {v : SymVal} {aidBase : AbsId}
@@ -1471,23 +1738,30 @@ inductive StateRelStepWithEnv {Eff : Effect.{0}} (krate : Crate) (opaqueAdts : L
       (hread : h.read? Ω = some v) (hnoOut : v.hasOuterLoan = false) (hnotBot : v.isBot = false)
       (hnotInBor : h.insideBorrowMut = false) (hnotInShr : h.insideLoanShr = false)
       (hnoErased : regions.all (· != .erased) = true) (hty : valMatchesErasedTy krate opaqueAdts v ty = true)
+      (hbackedMut : (mutBorrowsInVal v).all Ω.hasLoanMut = true)
       (htoAbs : ToAbs krate opaqueAdts v As) (hfresh : ∀ A ∈ As, Ω.AbsIdFresh A.id)
       (hwrite : h.write? Ω (.bot ty) = some Ω₁)
-      (hsync : ToAbsBackSync krate opaqueAdts ctx sglob Ω v As xf) :
+      (hsync : ToAbsBackSync krate opaqueAdts ctx sglob Ω v As xf)
+      (hcompat : absListLoanCompat (Ω₁.pushAbsList As) As = true) :
       StateRelStepWithEnv krate opaqueAdts ctx sglob Ω (.borToAbs h aidBase regions ty)
         (Ω₁.pushAbsList As) xf
   | freshMutLoanAbs {Ω Ω₁ : SymState} {h : SymHole} {v : SymVal} {ℓ_new : LLBC.Loan}
       {aid : AbsId} {regions : List RegionVar} {ty? : Option SymTy} {ty : SymTy}
+      (valOf : SymExecEnv ctx → Option (ctx.carrier ty))
       (hread : h.read? Ω = some v) (hphys : h.hasPhysicalPlace = true)
       (hnotInShr : h.insideLoanShr = false) (hplain : v.isPlain = true)
       (hty : ty?.orElse (fun _ => v.ty?) = some ty) (hnoBorTy : ty.hasBorrows = false)
       (hmatch : valMatchesErasedTy krate opaqueAdts v ty = true)
       (hnoErased : regions.all (· != .erased) = true)
       (hfreshLoan : Ω.LoanFresh ℓ_new) (hfreshAbs : Ω.AbsIdFresh aid)
-      (hwrite : h.write? Ω (.loanMut ℓ_new ty) = some Ω₁) :
+      (hwrite : h.write? Ω (.loanMut ℓ_new ty) = some Ω₁)
+      (hval : ∀ env a, valOf env = some a ↔ EvalSymVal krate opaqueAdts ctx sglob Ω env.vals v ty a) :
       StateRelStepWithEnv krate opaqueAdts ctx sglob Ω (.freshMutLoanAbs h ℓ_new aid regions ty?)
         (Ω₁.pushAbs { id := aid, regions, entries := [.borrowMut ℓ_new (.ignored ty)] })
-        (fun env => pure (env.insertBack aid (fun m => pure m)))
+        (fun env => match valOf env with
+          | some a => pure ((env.mintFreshLoan Ω.allLoans ℓ_new).insertBack aid
+              (fun _ => pure ((SlotValMap.empty ctx).insert (.loan ℓ_new) ty a)))
+          | none => Aeneas.ITree.ub "missing freshMutLoanAbs value")
   | reborrowMutBorAbs {Ω Ω₁ : SymState} {h : SymHole} {ℓ₀ ℓ_new : LLBC.Loan} {v : SymVal}
       {aid : AbsId} {regions : List RegionVar} {ty? : Option SymTy} {ty : SymTy}
       (hread : h.read? Ω = some (.borrowMut ℓ₀ v)) (hnotInShr : h.insideLoanShr = false)
@@ -1495,15 +1769,21 @@ inductive StateRelStepWithEnv {Eff : Effect.{0}} (krate : Crate) (opaqueAdts : L
       (hnested : (!ty.hasBorrows || ty.nestedMutShapeOk) = true)
       (hmatch : valMatchesErasedTy krate opaqueAdts v ty = true)
       (hnoErased : regions.all (· != .erased) = true)
+      (hbackedMut : Ω.hasLoanMut ℓ₀ = true)
       (hfreshLoan : Ω.LoanFresh ℓ_new) (hfreshAbs : Ω.AbsIdFresh aid)
-      (hwrite : h.write? Ω (.borrowMut ℓ_new v) = some Ω₁) :
+      (hwrite : h.write? Ω (.borrowMut ℓ_new v) = some Ω₁)
+      (hcompat : loanMutEraseTyCompat Ω ℓ₀ ty = true) :
       StateRelStepWithEnv krate opaqueAdts ctx sglob Ω (.reborrowMutBorAbs h ℓ_new aid regions ty?)
         (Ω₁.pushAbs { id := aid, regions, entries := [.borrowMut ℓ₀ (.ignored ty), .loanMut ℓ_new ty] })
-        (fun env => pure (env.insertBack aid fun m =>
-          let m₁ := forwardLoanInner ctx ℓ₀ ℓ_new ty m
-          match m₁.getTyped? (.loan ℓ_new) ty with
-          | some a => pure (m₁.insertIfAbsent (.loan ℓ₀) ty a)
-          | none => pure m₁))
+        (fun env =>
+          let env₀ := env.mintFreshLoan Ω.allLoans ℓ_new
+          let env₁ :=
+            if ty.hasBorrows && Ω.abs.any (fun A => A.containsLoanMut ℓ₀) then env₀.aliasInnerLoan ℓ_new ℓ₀
+            else env₀
+          pure (env₁.insertBack aid fun m_in =>
+            match m_in.getTyped? (.loan ℓ_new) ty with
+            | some a => pure ((SlotValMap.empty ctx).insert (.loan ℓ₀) ty a)
+            | none => Aeneas.ITree.ub "missing reborrowMutBorAbs input"))
   | reborrowMutLoanAbs {Ω Ω₁ : SymState} {h : SymHole} {ℓ₀ ℓ_new : LLBC.Loan} {ty : SymTy}
       {aid : AbsId} {regions : List RegionVar}
       (hread : h.read? Ω = some (.loanMut ℓ₀ ty)) (hphys : h.hasPhysicalPlace = true)
@@ -1514,27 +1794,61 @@ inductive StateRelStepWithEnv {Eff : Effect.{0}} (krate : Crate) (opaqueAdts : L
       (hwrite : h.write? Ω (.loanMut ℓ_new ty) = some Ω₁) :
       StateRelStepWithEnv krate opaqueAdts ctx sglob Ω (.reborrowMutLoanAbs h ℓ_new aid regions)
         (Ω₁.pushAbs { id := aid, regions, entries := [.borrowMut ℓ_new (.ignored ty), .loanMut ℓ₀ ty] })
-        (fun env => pure (env.insertBack aid fun m =>
-          let m₁ := forwardLoanInner ctx ℓ_new ℓ₀ ty m
-          match m₁.getTyped? (.loan ℓ₀) ty with
-          | some a => pure (m₁.insertIfAbsent (.loan ℓ_new) ty a)
-          | none => pure m₁))
+        (fun env =>
+          let env₀ := env.mintFreshLoan Ω.allLoans ℓ_new
+          let env₁ :=
+            if ty.hasBorrows && Ω.abs.any (fun A => A.containsLoanMut ℓ₀) then env₀.aliasInnerLoan ℓ_new ℓ₀
+            else env₀
+          pure (env₁.insertBack aid fun m_in =>
+            match m_in.getTyped? (.loan ℓ₀) ty with
+            | some a => pure ((SlotValMap.empty ctx).insert (.loan ℓ_new) ty a)
+            | none => Aeneas.ITree.ub "missing reborrowMutLoanAbs input"))
   | mergeAbs {Ω : SymState} {A₁ A₂ A_merged : RegionAbs}
+      (hA₁ : Ω.findAbs? A₁.id = some A₁) (hA₂ : Ω.findAbs? A₂.id = some A₂)
       (hstep : StateRelStepRel krate opaqueAdts Ω (.mergeAbs A₁.id A₂.id A_merged.id)
         (((((Ω.removeAbs A₁.id).removeAbs A₂.id).rewriteParentAll A_merged.id A₁.id).rewriteParentAll
-          A_merged.id A₂.id).dedupParentsAll.pushAbs A_merged)) :
+          A_merged.id A₂.id).dedupParentsAll.pushAbs A_merged))
+      (hnoConflict : noSelfProjConflict A_merged = true)
+      (hnoOrphan : noOrphanNestedMutCancel Ω A₁ A₂ A_merged = true)
+      (hnoCrossWire : noCrossWireMerge Ω A₁ A₂ = true)
+      (hcanEnd_ne : (!A₁.canEnd && !A₂.canEnd) = false)
+      (hnonEnd₁ : !A₁.canEnd → A_merged.id = A₁.id ∧ A₂.parents = [] ∧ ∀ B ∈ Ω.abs, A₂.id ∉ B.parents)
+      (hnonEnd₂ : !A₂.canEnd → A_merged.id = A₂.id ∧ A₁.parents = [] ∧ ∀ B ∈ Ω.abs, A₁.id ∉ B.parents)
+      (hnoDualBor : noDualNestedMutBorPostCancel Ω A₁ A₂ = true) :
       StateRelStepWithEnv krate opaqueAdts ctx sglob Ω (.mergeAbs A₁.id A₂.id A_merged.id)
         (((((Ω.removeAbs A₁.id).removeAbs A₂.id).rewriteParentAll A_merged.id A₁.id).rewriteParentAll
           A_merged.id A₂.id).dedupParentsAll.pushAbs A_merged)
-        (fun env => pure (env.composeBacks A₁.id A₂.id A_merged.id))
+        (fun env =>
+          let childIds := ((Ω.abs.filter (fun B =>
+            B.id != A₁.id && B.id != A₂.id &&
+            (B.parents.contains A₁.id || B.parents.contains A₂.id))).map RegionAbs.id).eraseDups
+          let parentIds := ((A₁.parents ++ A₂.parents).filter
+            (fun pid => pid != A₁.id && pid != A₂.id)).eraseDups
+          pure (env.composeBacks A₁.id A₂.id A_merged.id childIds parentIds (keepMergedNonEdge A_merged)))
   | mergeParentChild {Ω : SymState} {A₁ A₂ A_merged : RegionAbs}
+      (hA₁ : Ω.findAbs? A₁.id = some A₁) (hA₂ : Ω.findAbs? A₂.id = some A₂)
       (hstep : StateRelStepRel krate opaqueAdts Ω (.mergeParentChild A₁.id A₂.id A_merged.id)
         (((((Ω.removeAbs A₁.id).removeAbs A₂.id).rewriteParentAll A_merged.id A₁.id).rewriteParentAll
-          A_merged.id A₂.id).dedupParentsAll.pushAbs A_merged)) :
+          A_merged.id A₂.id).dedupParentsAll.pushAbs A_merged))
+      (hnoConflict : noSelfProjConflict A_merged = true)
+      (hnoNestedParent : noUnsplitParentNestedFor A₁.regions A₂ = true)
+      (hnoOrphan : noOrphanNestedMutCancel Ω A₁ A₂ A_merged = true)
+      (hparentCanEnd : A₂.canEnd = true)
+      (hnoCrossWire : noCrossWireMerge Ω A₁ A₂ = true)
+      (hcanEnd_ne : (!A₁.canEnd && !A₂.canEnd) = false)
+      (hnonEnd₁ : !A₁.canEnd → A_merged.id = A₁.id ∧ A₂.parents = [] ∧ ∀ B ∈ Ω.abs, A₂.id ∉ B.parents)
+      (hnonEnd₂ : !A₂.canEnd → A_merged.id = A₂.id ∧ A₁.parents = [] ∧ ∀ B ∈ Ω.abs, A₁.id ∉ B.parents)
+      (hnoDualBor : noDualNestedMutBorPostCancel Ω A₁ A₂ = true) :
       StateRelStepWithEnv krate opaqueAdts ctx sglob Ω (.mergeParentChild A₁.id A₂.id A_merged.id)
         (((((Ω.removeAbs A₁.id).removeAbs A₂.id).rewriteParentAll A_merged.id A₁.id).rewriteParentAll
           A_merged.id A₂.id).dedupParentsAll.pushAbs A_merged)
-        (fun env => pure (env.composeBacks A₁.id A₂.id A_merged.id))
+        (fun env =>
+          let childIds := ((Ω.abs.filter (fun B =>
+            B.id != A₁.id && B.id != A₂.id &&
+            (B.parents.contains A₁.id || B.parents.contains A₂.id))).map RegionAbs.id).eraseDups
+          let parentIds := ((A₁.parents ++ A₂.parents).filter
+            (fun pid => pid != A₁.id && pid != A₂.id)).eraseDups
+          pure (env.composeBacks A₁.id A₂.id A_merged.id childIds parentIds (keepMergedNonEdge A_merged)))
 
 theorem StateRelStepWithEnv.to_stepRel {Eff : Effect.{0}} {krate : Crate} {opaqueAdts : List TypeDeclId}
     {fd : FunDecl} {ctx : PolyTyCtx Eff krate fd} {sglob : StaticGlobalSig Eff krate fd ctx}
@@ -1543,18 +1857,21 @@ theorem StateRelStepWithEnv.to_stepRel {Eff : Effect.{0}} {krate : Crate} {opaqu
     (h : StateRelStepWithEnv krate opaqueAdts ctx sglob Ω step Ω' xf) :
     StateRelStepRel krate opaqueAdts Ω step Ω' := by
   cases h with
-  | pureStep hs _ | mergeAbs hs | mergeParentChild hs => exact hs
+  | pureStep hs _ _ | mergeAbs _ _ hs _ _ _ _ _ _ _ | mergeParentChild _ _ hs _ _ _ _ _ _ _ _ _ => exact hs
+  | freshSharedLoan h1 h2 h3 h4 h5 h6 h7 h8 h9 _ h10 h11 =>
+    exact .freshSharedLoan h1 h2 h3 h4 h5 h6 h7 h8 h9 h10 h11
+  | clearAbs h1 h2 h3 h4 h5 h6 => exact .clearAbs h1 h2 h3 h4 h5 h6
   | splitProjAdt h1 h2 h3 h4 h5 => exact .splitProjAdt h1 h2 h3 h4 h5
   | valToSym _ h1 h2 h3 h4 h5 h6 h7 _ => exact .valToSym h1 h2 h3 h4 h5 h6 h7
-  | valToSymB _ h1 h2 h3 h4 h5 h6 h7 h8 h9 h10 h11 h12 h13 h14 h15 h16 _ =>
+  | valToSymB _ h1 h2 h3 h4 h5 h6 h7 h8 h9 h10 h11 h12 _ h13 h14 h15 h16 _ _ =>
     exact .valToSymB h1 h2 h3 h4 h5 h6 h7 h8 h9 h10 h11 h12 h13 h14 h15 h16
-  | substSymB h1 _ h3 h4 => exact .substSymB h1 h3 h4
+  | substSymB h1 h2 h3 => exact .substSymB h1 h2 h3
   | substLoan h1 h2 h3 => exact .substLoan h1 h2 h3
-  | anonToAbs h1 h2 h3 h4 _ => exact .anonToAbs h1 h2 h3 h4
-  | borToAbs h1 h2 h3 h4 h5 h6 h7 h8 h9 h10 _ => exact .borToAbs h1 h2 h3 h4 h5 h6 h7 h8 h9 h10
-  | freshMutLoanAbs h1 h2 h3 h4 h5 h6 h7 h8 h9 h10 h11 =>
+  | anonToAbs h1 h2 h3 h4 _ _ => exact .anonToAbs h1 h2 h3 h4
+  | borToAbs h1 h2 h3 h4 h5 h6 h7 _ h8 h9 h10 _ _ => exact .borToAbs h1 h2 h3 h4 h5 h6 h7 h8 h9 h10
+  | freshMutLoanAbs _ h1 h2 h3 h4 h5 h6 h7 h8 h9 h10 h11 _ =>
     exact .freshMutLoanAbs h1 h2 h3 h4 h5 h6 h7 h8 h9 h10 h11
-  | reborrowMutBorAbs h1 h2 h3 h4 h5 h6 h7 h8 h9 h10 =>
+  | reborrowMutBorAbs h1 h2 h3 h4 h5 h6 h7 _ h8 h9 h10 _ =>
     exact .reborrowMutBorAbs h1 h2 h3 h4 h5 h6 h7 h8 h9 h10
   | reborrowMutLoanAbs h1 h2 h3 h4 h5 h6 h7 h8 =>
     exact .reborrowMutLoanAbs h1 h2 h3 h4 h5 h6 h7 h8
@@ -1696,7 +2013,7 @@ mutual
         CallArgToAbs krate opaqueAdts Ω_in (.ref ρ' τ_in .Mut) (.borrowMut ℓ (.symB σ τ_sv))
           (fun ρ => (if ρ == ρ' then [.borrowMut ℓ (.ignored τ_in)] else []) ++
                     (if ρ != .erased && τ_in.containsRegion ρ then [.projBorrows σ τ_in [ρ]] else []))
-          (fun ρ => if ρ != .erased && τ_in.containsRegion ρ then [.symProj σ τ_in [ρ] true] else [])
+          (fun _ => [])
     | symProj {τ τ_sv : SymTy} {σ : SymId}
         (hbor : τ.hasBorrows = true) (hflat : τ.flatMut = true)
         (hhead : τ.isSymProjHeadDag = true) (hnoRefInRef : τ.noRefInRef = true)
@@ -1742,7 +2059,7 @@ def bindProjOutput {Eff : Effect.{0}} {krate : Crate} {fd : FunDecl}
   | .ref ρ τ .Mut, .borrowMut _ v_in, a, Γ =>
     bindProjOutput ctx mainPairs A_out τ v_in (cast (ctx.carrier_ref ρ τ .Mut) a) Γ
   | .ref ρ τ .Shared, .borrowShr ℓ _, a, Γ =>
-    if ρ == .erased then Γ
+    if ρ == .erased then Γ.insertStat ℓ τ (cast (ctx.carrier_ref ρ τ .Shared) a)
     else match (A_out ρ).findSome? (fun | .loanShr ℓ' snap => if ℓ' == ℓ then some snap else none | _ => none) with
       | some snap => bindProjOutput ctx mainPairs A_out τ snap (cast (ctx.carrier_ref ρ τ .Shared) a) Γ
       | none => Γ
@@ -1758,20 +2075,20 @@ where
       bindProjOutputList ctx mainPairs A_out τs vs as' Γ₁
     | _, _, _, Γ => Γ
 
-/-- Wrap a `BackSlotClosure` into a key-indexed `SlotValMap` transformer for `registerCallBacks`. -/
-def applySlotClosureToMap {Eff : Effect.{0}} {krate : Crate} {fd : FunDecl}
-    (ctx : PolyTyCtx Eff krate fd) (firedKey : BackSlotKey)
+/-- Wrap a `BackSlotClosure` into a single-shot output-only `LocalBackClosure` for `registerCallBacks`. -/
+def makeCallBack {Eff : Effect.{0}} {krate : Crate} {fd : FunDecl}
+    (ctx : PolyTyCtx Eff krate fd)
     (inKeys outKeys : List BackSlotKey) (inSlots outSlots : List SymTy)
-    (cl : BackSlotClosure Eff krate fd ctx.tyCarriers ctx.constVals ctx.dicts inSlots outSlots ctx.adtMap)
-    (m : SlotValMap ctx) : ITree (termE ⊕ₑ Eff) (SlotValMap ctx) :=
-  if (m firedKey).isSome then pure m
-  else match readSlotKeysRightProd? ctx m inKeys inSlots with
-    | none => pure m
+    (cl : BackSlotClosure Eff krate fd ctx.tyCarriers ctx.constVals ctx.dicts inSlots outSlots ctx.adtMap) :
+    LocalBackClosure ctx :=
+  fun m_in =>
+    match readSlotKeysRightProd? ctx m_in inKeys inSlots with
+    | none => Aeneas.ITree.ub "missing call backward input"
     | some a_in => do
       let a_out ← cl a_in
-      match writeSlotKeysRightProd ctx m outKeys outSlots a_out with
-      | none => Aeneas.ITree.ub "call backward closure arity mismatch"
-      | some m' => pure (m'.insert firedKey .unit (cast ctx.carrier_unit.symm ()))
+      match writeSlotKeysRightProd ctx (SlotValMap.empty ctx) outKeys outSlots a_out with
+      | none => Aeneas.ITree.ub "call backward output arity mismatch"
+      | some m_out => pure m_out
 
 mutual
   def callDirectMutKeysAt (ρ : RegionVar) : SymTy → SymVal → List BackSlotKey
@@ -1824,14 +2141,38 @@ mutual
 end
 
 mutual
-  def callPipeArgKeysAt (ρ : RegionVar) : SymTy → SymVal → List BackSlotKey
-    | .tuple τs, .tuple vs => callPipeArgKeysAtList ρ τs vs
-    | .box τ, .box v => callPipeArgKeysAt ρ τ v
-    | .pattern τ _, v => callPipeArgKeysAt ρ τ v
+  def callOuterToPipeKeysAt (innerOrigin : LLBC.Loan → LLBC.Loan)
+      (ρ_out ρ_in : RegionVar) : SymTy → SymVal → List BackSlotKey
+    | .tuple τs, .tuple vs => callOuterToPipeKeysAtList innerOrigin ρ_out ρ_in τs vs
+    | .box τ, .box v => callOuterToPipeKeysAt innerOrigin ρ_out ρ_in τ v
+    | .pattern τ _, v => callOuterToPipeKeysAt innerOrigin ρ_out ρ_in τ v
+    | .ref ρ' inner .Mut, .borrowMut ℓ_r _ =>
+      if ρ' == ρ_out && ρ' != ρ_in && inner.hasBorrows && inner.nestedMutShapeOk &&
+         inner.containsRegion ρ_in && (inner.giveBackSlotTy? [ρ_in]).isSome then
+        [.outerToPipe (innerOrigin ℓ_r) ρ_in]
+      else []
+    | _, _ => []
+  termination_by τ _ => sizeOf τ
+
+  def callOuterToPipeKeysAtList (innerOrigin : LLBC.Loan → LLBC.Loan)
+      (ρ_out ρ_in : RegionVar) : List SymTy → List SymVal → List BackSlotKey
+    | t :: ts, v :: vs =>
+      callOuterToPipeKeysAt innerOrigin ρ_out ρ_in t v ++
+      callOuterToPipeKeysAtList innerOrigin ρ_out ρ_in ts vs
+    | _, _ => []
+  termination_by τs _ => sizeOf τs
+end
+
+mutual
+  def callPipeArgKeysAt (innerOrigin : LLBC.Loan → LLBC.Loan) (ρ : RegionVar) :
+      SymTy → SymVal → List BackSlotKey
+    | .tuple τs, .tuple vs => callPipeArgKeysAtList innerOrigin ρ τs vs
+    | .box τ, .box v => callPipeArgKeysAt innerOrigin ρ τ v
+    | .pattern τ _, v => callPipeArgKeysAt innerOrigin ρ τ v
     | .ref ρ' inner .Mut, .borrowMut ℓ_pp _ =>
       if ρ != .erased && ρ' != .erased && ρ' != ρ && inner.hasBorrows &&
          inner.nestedMutShapeOk && inner.containsRegion ρ &&
-         (inner.giveBackSlotTy? [ρ]).isSome then [.loanInner ℓ_pp ρ]
+         (inner.giveBackSlotTy? [ρ]).isSome then [.loanInner (innerOrigin ℓ_pp) ρ]
       else []
     | .ref ρ' inner .Mut, .symB σ _ =>
       if ρ != .erased && ρ' != .erased && ρ' != ρ && inner.hasBorrows &&
@@ -1841,27 +2182,30 @@ mutual
     | _, _ => []
   termination_by τ _ => sizeOf τ
 
-  def callPipeArgKeysAtList (ρ : RegionVar) : List SymTy → List SymVal → List BackSlotKey
-    | t :: ts, v :: vs => callPipeArgKeysAt ρ t v ++ callPipeArgKeysAtList ρ ts vs
+  def callPipeArgKeysAtList (innerOrigin : LLBC.Loan → LLBC.Loan) (ρ : RegionVar) :
+      List SymTy → List SymVal → List BackSlotKey
+    | t :: ts, v :: vs => callPipeArgKeysAt innerOrigin ρ t v ++ callPipeArgKeysAtList innerOrigin ρ ts vs
     | _, _ => []
   termination_by τs _ => sizeOf τs
 end
 
 mutual
-  def callPipeOutKeysAt (ρ : RegionVar) : SymTy → SymVal → List BackSlotKey
-    | .tuple τs, .tuple vs => callPipeOutKeysAtList ρ τs vs
-    | .box τ, .box v => callPipeOutKeysAt ρ τ v
-    | .pattern τ _, v => callPipeOutKeysAt ρ τ v
+  def callPipeOutKeysAt (innerOrigin : LLBC.Loan → LLBC.Loan) (ρ : RegionVar) :
+      SymTy → SymVal → List BackSlotKey
+    | .tuple τs, .tuple vs => callPipeOutKeysAtList innerOrigin ρ τs vs
+    | .box τ, .box v => callPipeOutKeysAt innerOrigin ρ τ v
+    | .pattern τ _, v => callPipeOutKeysAt innerOrigin ρ τ v
     | .ref ρ' inner .Mut, .borrowMut ℓ_r _ =>
       if ρ != .erased && ρ' != .erased && ρ' != ρ && inner.hasBorrows &&
          inner.nestedMutShapeOk && inner.containsRegion ρ &&
-         (inner.giveBackSlotTy? [ρ]).isSome then [.loanInner ℓ_r ρ]
+         (inner.giveBackSlotTy? [ρ]).isSome then [.loanInner (innerOrigin ℓ_r) ρ]
       else []
     | _, _ => []
   termination_by τ _ => sizeOf τ
 
-  def callPipeOutKeysAtList (ρ : RegionVar) : List SymTy → List SymVal → List BackSlotKey
-    | t :: ts, v :: vs => callPipeOutKeysAt ρ t v ++ callPipeOutKeysAtList ρ ts vs
+  def callPipeOutKeysAtList (innerOrigin : LLBC.Loan → LLBC.Loan) (ρ : RegionVar) :
+      List SymTy → List SymVal → List BackSlotKey
+    | t :: ts, v :: vs => callPipeOutKeysAt innerOrigin ρ t v ++ callPipeOutKeysAtList innerOrigin ρ ts vs
     | _, _ => []
   termination_by τs _ => sizeOf τs
 end
@@ -1898,13 +2242,13 @@ def registerCallBacksAux {Eff : Effect.{0}} {krate : Crate} {fd : FunDecl}
                 | (.proj σ r, _) => some (BackSlotKey.proj σ r)
                 | _ => none).take n_ret_nest
           let remKeys := match lookupDagAbsId? pipePairs ρ with
-            | some id_p => (List.range n_rem).map (BackSlotKey.callWire id_p 0)
+            | some id_p => (List.range n_rem).map (BackSlotKey.edge id_p id_m)
             | none => []
           retNestKeys ++ remKeys
         else []
       let mainOutlInKeys := (outlChildren ρ).flatMap fun r_short =>
         match lookupDagAbsId? mainPairs r_short with
-        | some id_s => (List.range (info.remEdgeSlotTysFor r_short ρ).length).map (BackSlotKey.callWire id_m id_s)
+        | some id_s => (List.range (info.remEdgeSlotTysFor r_short ρ).length).map (BackSlotKey.edge id_s id_m)
         | none => []
       let mainInKeys := mainRetKeys ++ mainPipeInKeys ++ mainOutlInKeys
       let mainBackOutKeys := match argVals? with
@@ -1919,14 +2263,17 @@ def registerCallBacksAux {Eff : Effect.{0}} {krate : Crate} {fd : FunDecl}
           | none => []
         else []
       let mainOuterToPipeKeys := (ni.filter (fun ρ_in => (outerOf ρ_in).contains ρ)).flatMap fun ρ_in =>
-        match lookupDagAbsId? pipePairs ρ_in with
-        | some id_p_in =>
-          (List.range (info.sig.output.dagOuterEdgeSlotTysFor ρ ρ_in).length).map
-            (BackSlotKey.callWire id_p_in (id_m + 1))
-        | none => []
+        match retVal? with
+        | some v_ret => callOuterToPipeKeysAt env.innerOrigin ρ ρ_in info.sig.output v_ret
+        | none =>
+          match lookupDagAbsId? pipePairs ρ_in with
+          | some id_p_in =>
+            (List.range (info.sig.output.dagOuterEdgeSlotTysFor ρ ρ_in).length).map
+              (BackSlotKey.edge id_m id_p_in)
+          | none => []
       let mainOutlEdgeKeys := (regs.filter (fun r_long => (outlChildren r_long).contains ρ)).flatMap fun r_long =>
         match lookupDagAbsId? mainPairs r_long with
-        | some id_l => (List.range (info.remEdgeSlotTysFor ρ r_long).length).map (BackSlotKey.callWire id_l id_m)
+        | some id_l => (List.range (info.remEdgeSlotTysFor ρ r_long).length).map (BackSlotKey.edge id_m id_l)
         | none => []
       let mainOutKeys := mainBackOutKeys ++ mainNestedOutKeys ++ mainOuterToPipeKeys ++ mainOutlEdgeKeys
       if hni : ni.contains ρ then
@@ -1938,28 +2285,31 @@ def registerCallBacksAux {Eff : Effect.{0}} {krate : Crate} {fd : FunDecl}
             dsimp only [List.map, rightProdType, BackRegionClosure]
             exact ite_eq_left_of_eq_true _ _ (eq_true hni)) br
         let env_m := env.insertBack id_m
-          (applySlotClosureToMap ctx (BackSlotKey.callWire id_m 888888 0) mainInKeys mainOutKeys
+          (makeCallBack ctx mainInKeys mainOutKeys
             (mainInSlotTysAt info ρ) (mainOutSlotTysAt info ρ) p.2)
         match lookupDagAbsId? pipePairs ρ with
         | some id_p =>
           let pipeArgKeys := match argVals? with
-            | some argVals => (info.sig.inputs.zip argVals).flatMap (fun (t, v) => callPipeArgKeysAt ρ t v)
+            | some argVals => (info.sig.inputs.zip argVals).flatMap (fun (t, v) => callPipeArgKeysAt env.innerOrigin ρ t v)
             | none => ((P_in ρ).filterMap (inSlotKeyOfEntry? ρ)).map Prod.fst
           let pipeOuterInKeys := ((outerOf ρ).filter (regs.contains ·)).flatMap fun ρ' =>
-            match lookupDagAbsId? mainPairs ρ' with
-            | some id_m_p =>
-              (List.range (info.sig.output.dagOuterEdgeSlotTysFor ρ' ρ).length).map
-                (BackSlotKey.callWire id_p (id_m_p + 1))
-            | none => []
+            match retVal? with
+            | some v_ret => callOuterToPipeKeysAt env.innerOrigin ρ' ρ info.sig.output v_ret
+            | none =>
+              match lookupDagAbsId? mainPairs ρ' with
+              | some id_m_p =>
+                (List.range (info.sig.output.dagOuterEdgeSlotTysFor ρ' ρ).length).map
+                  (BackSlotKey.edge id_m_p id_p)
+              | none => []
           let pipeInKeys := pipeArgKeys ++ pipeOuterInKeys
           let pipeRetNestKeys := match retVal? with
-            | some v_ret => callPipeOutKeysAt ρ info.sig.output v_ret
-            | none => (List.range n_ret_nest).map (BackSlotKey.callWire id_p 999999)
+            | some v_ret => callPipeOutKeysAt env.innerOrigin ρ info.sig.output v_ret
+            | none => (List.range n_ret_nest).map (BackSlotKey.edge id_p id_p)
           let pipeOutKeys :=
             pipeRetNestKeys ++
-            (List.range n_rem).map (BackSlotKey.callWire id_p 0)
+            (List.range n_rem).map (BackSlotKey.edge id_p id_m)
           env_m.insertBack id_p
-            (applySlotClosureToMap ctx (BackSlotKey.callWire id_p 888889 0) pipeInKeys pipeOutKeys
+            (makeCallBack ctx pipeInKeys pipeOutKeys
               (pipeInSlotTysAt info ρ) (pipeOutSlotTysAt info ρ) p.1)
         | none => env_m
       else
@@ -1969,7 +2319,7 @@ def registerCallBacksAux {Eff : Effect.{0}} {krate : Crate} {fd : FunDecl}
             dsimp only [List.map, rightProdType, BackRegionClosure]
             exact ite_eq_right_of_eq_false _ _ (eq_false hni)) br
         env.insertBack id_m
-          (applySlotClosureToMap ctx (BackSlotKey.callWire id_m 888888 0) mainInKeys mainOutKeys
+          (makeCallBack ctx mainInKeys mainOutKeys
             (mainInSlotTysAt info ρ) (mainOutSlotTysAt info ρ) cl)
     | none => env
   | ρ₁ :: ρ₂ :: rest, (br₁, tl), env =>
@@ -2034,12 +2384,15 @@ def switchTargetIdx (branches : List (ConstExpr × Nat)) (fallback : Nat)
   | some (_, idx) => idx
   | none => fallback
 
-/-- Helper extracting `Enum` discriminant integer value from `ConstExpr`. -/
-def constExprMatchInt? : ConstExpr → Option Int
+/-- Helper extracting `Enum` discriminant / switch integer value from `ConstExpr`. -/
+def constExprMatchInt? (krate : Crate) : ConstExpr → Option Int
   | ⟨.Integer iv, _⟩ => some iv.value
   | ⟨.Bool b, _⟩ => some (if b then 1 else 0)
   | ⟨.Char c, _⟩ => some (Int.ofNat c.val.toNat)
-  | ⟨.Discriminant _ _, _⟩ => none
+  | ⟨.Discriminant tref vid, _⟩ =>
+    match (krate.typeDecls[tref.id]?).join with
+    | some td => match td.kind with | .Enum vs => (vs[vid]?).map (·.discriminant.value) | _ => none
+    | none => none
   | _ => none
 
 /-- Discriminator for unified `SymEval` judgment (`stmt`, `stmts`, `intArms`, `enumArms`). -/
@@ -2054,6 +2407,12 @@ inductive SymEvalTarget {Eff : Effect.{0}} {krate : Crate} {fd : FunDecl}
       (arms : List (Int × (List (Σ τ : SymTy, ctx.carrier τ) →
         SymExecEnv ctx → ITree (termE ⊕ₑ Eff) (SymExitVal (SymExecEnv ctx)))))
 
+/-- Whether `tgt` is a statement or statement list (canonical target for `reorgPre`/`stateRelPre`/`postWeaken`). -/
+def SymEvalTarget.isStmtOrStmts {Eff : Effect.{0}} {krate : Crate} {fd : FunDecl}
+    {ctx : PolyTyCtx Eff krate fd} : SymEvalTarget ctx → Bool
+  | .stmt _ | .stmts _ => true
+  | _ => false
+
 /- Unified declarative `ITree`-coupled symbolic execution for structured Charon `0.1.340`
    statements and statement lists (`SymEvalStmt` / `SymEvalStmtsCharon`). -/
 inductive SymEval {Eff : Effect.{0}} (krate : Crate) (opaqueAdts : List TypeDeclId)
@@ -2067,8 +2426,9 @@ inductive SymEval {Eff : Effect.{0}} (krate : Crate) (opaqueAdts : List TypeDecl
       {v_new v_old : SymVal} {τ_new τ_dest : SymTy} {h_dest : SymHole}
       {it_rv : SymExecEnv ctx → ITree (termE ⊕ₑ Eff) (SymExecEnv ctx × ctx.carrier τ_new)}
       {xf_rel : SymExecEnv ctx → ITree (termE ⊕ₑ Eff) (SymExecEnv ctx)} {post : SymPost}
-      (hrv : EvalRval krate opaqueAdts ctx sglob Ω rv v_new τ_new Ω₁ it_rv)
-      (hexpr : EvalPlaceExpr krate opaqueAdts ctx sglob Ω₁ dest sp Ω₂ it_pl)
+      {s₀ s₁ s₂ : SymId} (hs₀ : Ω.freshSym ≤ s₀)
+      (hrv : EvalRvalRange krate opaqueAdts ctx sglob s₀ s₁ Ω rv v_new τ_new Ω₁ it_rv)
+      (hexpr : EvalPlaceExprRange krate opaqueAdts ctx sglob s₁ s₂ Ω₁ dest sp Ω₂ it_pl)
       (hbounds : PlaceBoundsOk Ω₂ sp)
       (hres : ResolvePlace Ω₂ sp h_dest)
       (hbox : noAliasedBoxDerefPtr Ω₂ sp = true)
@@ -2245,19 +2605,24 @@ inductive SymEval {Eff : Effect.{0}} (krate : Crate) (opaqueAdts : List TypeDecl
           let env₀ ← it_dest env
           let (env₁, argTup) ← it_args env₀
           let callRes ← entry.callModel argTup
+          let callFreshLoans :=
+            (loansInVal v_ret ++
+              (entry.info.outlivesDagOrder.flatMap fun ρ => (matchAbs.A_out ρ).flatMap loansInAbsEntry) ++
+              matchAbs.S_ret.map Prod.fst).eraseDups
+          let env₁_mint := callFreshLoans.foldl (fun e ℓ => e.mintFreshLoan Ω_args.allLoans ℓ) env₁
           let env_call : SymExecEnv ctx :=
             if hmut : entry.info.sig.hasNonStaticMutSignature then
               let resPair : ctx.carrier entry.outputTy ×
                   BackClosureTuple Eff krate fd ctx.tyCarriers ctx.constVals ctx.dicts entry.info ctx.adtMap :=
                 cast (by simp [CallSpecResult, hmut]) callRes
-              let env₁' := env₁.withVals
+              let env₁' := env₁_mint.withVals
                 (bindProjOutput ctx matchAbs.mainPairs matchAbs.A_out entry.outputTy v_ret resPair.1)
               registerCallBacks ctx entry.info matchAbs.mainPairs matchAbs.pipePairs
                 matchAbs.A_in matchAbs.P_in matchAbs.A_out matchAbs.P_out resPair.2 env₁'
                 (some argVals) (some v_ret)
             else
               let a_ret : ctx.carrier entry.outputTy := cast (by simp [CallSpecResult, hmut]) callRes
-              env₁.withVals (bindProjOutput ctx matchAbs.mainPairs matchAbs.A_out entry.outputTy v_ret a_ret)
+              env₁_mint.withVals (bindProjOutput ctx matchAbs.mainPairs matchAbs.A_out entry.outputTy v_ret a_ret)
           let env₂ ← xf_rel env_call
           pure (.normal env₂))
   | panicStmt {Ω : SymState} {c : Call} {uw : Block} {post : SymPost} :
@@ -2270,7 +2635,7 @@ inductive SymEval {Eff : Effect.{0}} (krate : Crate) (opaqueAdts : List TypeDecl
       (hscrut : EvalOperand krate opaqueAdts ctx sglob Ω data.scrutinee v_s (.scalar .Bool) Ω₁ it_s)
       (hbool : v_s = .bool b)
       (hget : branches[switchTargetIdx data.branches data.fallback (fun c =>
-        match constExprMatchInt? c with | some n => (n != 0) == b | none => false)]? = some blk)
+        match constExprMatchInt? krate c with | some n => n == (if b then 1 else 0) | none => false)]? = some blk)
       (hbr : SymEval krate opaqueAdts ctx sglob dropOracle callOracle argCount
         Ω₁ (.stmts blk.statements) post it_br) :
       SymEval krate opaqueAdts ctx sglob dropOracle callOracle argCount Ω
@@ -2282,9 +2647,9 @@ inductive SymEval {Eff : Effect.{0}} (krate : Crate) (opaqueAdts : List TypeDecl
       {it_T it_F : SymExecEnv ctx → ITree (termE ⊕ₑ Eff) (SymExitVal (SymExecEnv ctx))}
       (hscrut : EvalOperand krate opaqueAdts ctx sglob Ω data.scrutinee (.sym σ (.scalar .Bool)) (.scalar .Bool) Ω₁ it_s)
       (hgetT : branches[switchTargetIdx data.branches data.fallback (fun c =>
-        match constExprMatchInt? c with | some n => n != 0 | none => false)]? = some blkT)
+        match constExprMatchInt? krate c with | some n => n == 1 | none => false)]? = some blkT)
       (hgetF : branches[switchTargetIdx data.branches data.fallback (fun c =>
-        match constExprMatchInt? c with | some n => n == 0 | none => false)]? = some blkF)
+        match constExprMatchInt? krate c with | some n => n == 0 | none => false)]? = some blkF)
       (hbrT : SymEval krate opaqueAdts ctx sglob dropOracle callOracle argCount Ω₁ (.stmts blkT.statements) post it_T)
       (hbrF : SymEval krate opaqueAdts ctx sglob dropOracle callOracle argCount Ω₁ (.stmts blkF.statements) post it_F) :
       SymEval krate opaqueAdts ctx sglob dropOracle callOracle argCount Ω
@@ -2300,7 +2665,7 @@ inductive SymEval {Eff : Effect.{0}} (krate : Crate) (opaqueAdts : List TypeDecl
       {allBranches : List Block} {k : Int} {blk : Block} {post : SymPost}
       {it_k it_rest : SymExecEnv ctx → ITree (termE ⊕ₑ Eff) (SymExitVal (SymExecEnv ctx))}
       {restArms : List (Int × (SymExecEnv ctx → ITree (termE ⊕ₑ Eff) (SymExitVal (SymExecEnv ctx))))}
-      (hk : constExprMatchInt? c = some k)
+      (hk : constExprMatchInt? krate c = some k)
       (hblk : allBranches[brIdx]? = some blk)
       (hbr : SymEval krate opaqueAdts ctx sglob dropOracle callOracle argCount Ω₁ (.stmts blk.statements) post it_k)
       (hrest : SymEval krate opaqueAdts ctx sglob dropOracle callOracle argCount Ω₁
@@ -2343,7 +2708,7 @@ inductive SymEval {Eff : Effect.{0}} (krate : Crate) (opaqueAdts : List TypeDecl
       (hres : ResolvePlaceRead Ω₁ sp t)
       (hread : ReadTargetVal krate opaqueAdts ctx sglob Ω₁ t (.variant tyId vid disc fs) adtTy)
       (hget : branches[switchTargetIdx data.branches data.fallback (fun c =>
-        match constExprMatchInt? c with | some n => n == disc | none => false)]? = some blk)
+        match constExprMatchInt? krate c with | some n => n == disc | none => false)]? = some blk)
       (hbr : SymEval krate opaqueAdts ctx sglob dropOracle callOracle argCount Ω₁ (.stmts blk.statements) post it_br) :
       SymEval krate opaqueAdts ctx sglob dropOracle callOracle argCount Ω
         (.stmt (.Switch data branches)) post
@@ -2359,7 +2724,7 @@ inductive SymEval {Eff : Effect.{0}} (krate : Crate) (opaqueAdts : List TypeDecl
       {restArms : List (Int × (List (Σ τ : SymTy, ctx.carrier τ) →
         SymExecEnv ctx → ITree (termE ⊕ₑ Eff) (SymExitVal (SymExecEnv ctx))))}
       (hblk : allBranches[switchTargetIdx dataBranches fallback (fun c =>
-        match constExprMatchInt? c with | some n => n == br.disc | none => false)]? = some blk)
+        match constExprMatchInt? krate c with | some n => n == br.disc | none => false)]? = some blk)
       (hbr : SymEval krate opaqueAdts ctx sglob dropOracle callOracle argCount
         br.state (.stmts blk.statements) post it_br)
       (hrest : SymEval krate opaqueAdts ctx sglob dropOracle callOracle argCount Ω
@@ -2532,7 +2897,8 @@ inductive SymEval {Eff : Effect.{0}} (krate : Crate) (opaqueAdts : List TypeDecl
       {it : SymExecEnv ctx → ITree (termE ⊕ₑ Eff) (SymExitVal (SymExecEnv ctx))}
       (hreorg : ReorgWithEnv krate opaqueAdts ctx sglob Ω Ω' xf)
       (hrest : SymEval krate opaqueAdts ctx sglob dropOracle callOracle argCount
-        Ω' tgt post it) :
+        Ω' tgt post it)
+      (htgt : tgt.isStmtOrStmts = true := by rfl) :
       SymEval krate opaqueAdts ctx sglob dropOracle callOracle argCount
         Ω tgt post (fun env => xf env >>= it)
   | stateRelPre {Ω Ω' : SymState} {tgt : SymEvalTarget ctx} {post : SymPost}
@@ -2540,7 +2906,8 @@ inductive SymEval {Eff : Effect.{0}} (krate : Crate) (opaqueAdts : List TypeDecl
       {it : SymExecEnv ctx → ITree (termE ⊕ₑ Eff) (SymExitVal (SymExecEnv ctx))}
       (hrel : StateRelWithEnv krate opaqueAdts ctx sglob Ω Ω' xf)
       (hrest : SymEval krate opaqueAdts ctx sglob dropOracle callOracle argCount
-        Ω' tgt post it) :
+        Ω' tgt post it)
+      (htgt : tgt.isStmtOrStmts = true := by rfl) :
       SymEval krate opaqueAdts ctx sglob dropOracle callOracle argCount
         Ω tgt post (fun env => xf env >>= it)
   | postWeaken {Ω : SymState} {tgt : SymEvalTarget ctx} {post₁ post₂ : SymPost}
@@ -2548,7 +2915,8 @@ inductive SymEval {Eff : Effect.{0}} (krate : Crate) (opaqueAdts : List TypeDecl
       {it : SymExecEnv ctx → ITree (termE ⊕ₑ Eff) (SymExitVal (SymExecEnv ctx))}
       (hbody : SymEval krate opaqueAdts ctx sglob dropOracle callOracle argCount
         Ω tgt post₁ it)
-      (hweak : SymPostRefines krate opaqueAdts ctx sglob post₁ post₂ xf) :
+      (hweak : SymPostRefines krate opaqueAdts ctx sglob post₁ post₂ xf)
+      (htgt : tgt.isStmtOrStmts = true := by rfl) :
       SymEval krate opaqueAdts ctx sglob dropOracle callOracle argCount
         Ω tgt post₂
         (fun env => do

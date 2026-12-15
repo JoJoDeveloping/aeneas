@@ -206,7 +206,8 @@ private theorem dpRunPre?_sound {Eff : Effect.{0}} {krate : Crate} {opaqueAdts :
     (hsglob : StaticGlobalSigValid Ω sglob)
     (hpre : dpRunPre? krate opaqueAdts ctx.aliasFuel Ω preReorg preRel = some Ω')
     (hsub : StaticGlobalSigValid Ω' sglob →
-      ∃ it, SymEval krate opaqueAdts ctx sglob dropOracle callOracle argCount Ω' tgt post it) :
+      ∃ it, SymEval krate opaqueAdts ctx sglob dropOracle callOracle argCount Ω' tgt post it)
+    (htgt : tgt.isStmtOrStmts = true := by rfl) :
     ∃ it', SymEval krate opaqueAdts ctx sglob dropOracle callOracle argCount Ω tgt post it' := by
   dsimp only [dpRunPre?] at hpre
   rw [Option.bind_eq_some_iff] at hpre
@@ -214,7 +215,7 @@ private theorem dpRunPre?_sound {Eff : Effect.{0}} {krate : Crate} {opaqueAdts :
   obtain ⟨hm1, xf1, hre1⟩ := checkReorgTraceWithEnv?_sound hsglob hr1
   obtain ⟨hm2, xf2, hre2⟩ := checkStateRelTraceWithEnv?_sound (StaticGlobalSigValid.mono hsglob hm1) hr2
   obtain ⟨it, hit⟩ := hsub (StaticGlobalSigValid.mono hsglob (hm1.trans hm2))
-  exact ⟨_, .reorgPre hre1 (.stateRelPre hre2 hit)⟩
+  exact ⟨_, .reorgPre hre1 (.stateRelPre hre2 hit htgt) htgt⟩
 
 /-- Single straight-line statement symbolic step (before `postRel`), used by `checkSymStmts?`. -/
 def dagPrep_checkStraightStep? (krate : Crate) (opaqueAdts : List TypeDeclId) (aliasFuel : Nat)
@@ -223,12 +224,12 @@ def dagPrep_checkStraightStep? (krate : Crate) (opaqueAdts : List TypeDeclId) (a
   match s with
   | .Assign dest rv =>
     let destTy? := placeSymTy? krate aliasFuel dest
-    match dagPrep_evalRval? krate opaqueAdts aliasFuel Ω rv destTy? with
+    match dagPrep_evalRvalRange? krate opaqueAdts aliasFuel Ω.freshSym Ω rv destTy? with
     | none => none
-    | some (v_new, τ_new, Ω₁) =>
-      match dagPrep_evalPlaceExpr? krate opaqueAdts aliasFuel Ω₁ dest with
+    | some (v_new, τ_new, Ω₁, s₁) =>
+      match dagPrep_evalPlaceExprRange? krate opaqueAdts aliasFuel s₁ Ω₁ dest with
       | none => none
-      | some (sp, Ω₂) =>
+      | some (sp, Ω₂, _) =>
         if !dagPrep_checkPlaceBounds Ω₂ sp then none
         else match resolvePlace? Ω₂ sp 16 with
         | none => none
@@ -364,14 +365,14 @@ private theorem dagPrep_checkStraightStep?_sound {Eff : Effect.{0}} {krate : Cra
   cases s with
   | Assign dest rv =>
     dsimp only [dagPrep_checkStraightStep?] at hstep
-    cases hrv : dagPrep_evalRval? krate opaqueAdts ctx.aliasFuel Ω rv (placeSymTy? krate ctx.aliasFuel dest) with
+    cases hrv : dagPrep_evalRvalRange? krate opaqueAdts ctx.aliasFuel Ω.freshSym Ω rv (placeSymTy? krate ctx.aliasFuel dest) with
     | none => rw [hrv] at hstep; cases hstep
     | some p =>
-      rcases p with ⟨v_new, τ_new, Ω₁⟩; rw [hrv] at hstep; dsimp only at hstep
-      cases hp : dagPrep_evalPlaceExpr? krate opaqueAdts ctx.aliasFuel Ω₁ dest with
+      rcases p with ⟨v_new, τ_new, Ω₁, s₁⟩; rw [hrv] at hstep; dsimp only at hstep
+      cases hp : dagPrep_evalPlaceExprRange? krate opaqueAdts ctx.aliasFuel s₁ Ω₁ dest with
       | none => rw [hp] at hstep; cases hstep
       | some q =>
-        rcases q with ⟨sp, Ω₂⟩; rw [hp] at hstep; dsimp only at hstep
+        rcases q with ⟨sp, Ω₂, s₂⟩; rw [hp] at hstep; dsimp only at hstep
         obtain ⟨_, hstep⟩ := dp_ite_none_some hstep
         have hbnd : dagPrep_checkPlaceBounds Ω₂ sp = true := by cases hbc : dagPrep_checkPlaceBounds Ω₂ sp <;> simp_all
         cases hres : resolvePlace? Ω₂ sp 16 with
@@ -390,11 +391,13 @@ private theorem dagPrep_checkStraightStep?_sound {Eff : Effect.{0}} {krate : Cra
               rw [hread, hty] at hstep; dsimp only at hstep
               obtain ⟨hc, hw⟩ := dp_ite_some hstep
               simp only [Bool.and_eq_true] at hc
-              obtain ⟨hm1, _, hevRv⟩ := dagPrep_evalRval?_sound ctx hsglob hrv
-              obtain ⟨hm2, _, hevPl⟩ := dagPrep_evalPlaceExpr?_sound ctx (StaticGlobalSigValid.mono hsglob hm1) hp
+              have hfr0 : ∀ σ, Ω.freshSym ≤ σ → Ω.SymFresh σ := fun σ hle hcon =>
+                not_mem_of_listMaxNat_lt (Nat.lt_of_succ_le hle) ((mem_allSyms_iff_containsSym Ω σ).mpr hcon)
+              obtain ⟨hm1, _, hfr1, _, hevRv⟩ := dagPrep_evalRvalRange?_sound ctx hsglob hfr0 hrv
+              obtain ⟨hm2, _, _, _, hevPl⟩ := dagPrep_evalPlaceExprRange?_sound ctx (StaticGlobalSigValid.mono hsglob hm1) hfr1 hp
               have hm3 := staticLoans_eq_imp_mono (SymHole.write?_staticLoans_eq hw)
               exact ⟨((hm1.trans hm2).trans hm3).trans hmRel, _,
-                .assign hevRv hevPl (dagPrep_checkPlaceBounds_sound hbnd) (resolvePlace?_sound hres)
+                .assign (Nat.le_refl _) hevRv hevPl (dagPrep_checkPlaceBounds_sound hbnd) (resolvePlace?_sound hres)
                   hal'.1 hal'.2 hread hc.1 hty hc.2 hw hpostF hrel⟩
   | SetDiscriminant dest vid =>
     dsimp only [dagPrep_checkStraightStep?] at hstep
@@ -1177,7 +1180,7 @@ mutual
               match dagPrep_evalOperand? krate opaqueAdts aliasFuel Ω₀ data.scrutinee with
               | some (.bool b, .scalar .Bool, Ω₁) =>
                 let idx := switchTargetIdx data.branches data.fallback fun c =>
-                  match constExprMatchInt? c with | some n => (n != 0) == b | none => false
+                  match constExprMatchInt? krate c with | some n => n == (if b then 1 else 0) | none => false
                 match hget : branches[idx]? with
                 | some blk =>
                   have : sizeOf blk.statements < 1 + sizeOf data + sizeOf branches :=
@@ -1202,7 +1205,7 @@ mutual
                         if !valMatchesErasedTy krate opaqueAdts (.variant tyId vid disc fs) adtTy then false
                         else
                           let idx := switchTargetIdx data.branches data.fallback fun c =>
-                            match constExprMatchInt? c with | some n => n == disc | none => false
+                            match constExprMatchInt? krate c with | some n => n == disc | none => false
                           match hget : branches[idx]? with
                           | some blk =>
                             have : sizeOf blk.statements < 1 + sizeOf data + sizeOf branches :=
@@ -1225,9 +1228,9 @@ mutual
             match dagPrep_evalOperand? krate opaqueAdts aliasFuel Ω₀ data.scrutinee with
             | some (.sym _ (.scalar .Bool), .scalar .Bool, Ω₁) =>
               let idxT := switchTargetIdx data.branches data.fallback fun c =>
-                match constExprMatchInt? c with | some n => n != 0 | none => false
+                match constExprMatchInt? krate c with | some n => n == 1 | none => false
               let idxF := switchTargetIdx data.branches data.fallback fun c =>
-                match constExprMatchInt? c with | some n => n == 0 | none => false
+                match constExprMatchInt? krate c with | some n => n == 0 | none => false
               match hT : branches[idxT]?, hF : branches[idxF]? with
               | some blkT, some blkF =>
                 have : sizeOf blkT.statements < 1 + sizeOf data + sizeOf branches := dp_sizeOf_blk_lt_stmt hT
@@ -1318,7 +1321,7 @@ mutual
     match rem, armCerts, armEnds?, armRels with
     | [], [], [], [] => true
     | (c, brIdx) :: rest, ac :: acs, ae :: aes, ar :: ars =>
-      match constExprMatchInt? c, hblk : allBranches[brIdx]? with
+      match constExprMatchInt? krate c, hblk : allBranches[brIdx]? with
       | some _, some blk =>
         have : sizeOf blk.statements < sizeOf allBranches := by
           have := dp_sizeOf_getElem?_lt hblk; cases blk; simp +arith at *; omega
@@ -1344,7 +1347,7 @@ mutual
     | [], [], [], [] => true
     | br :: rest, ac :: acs, ae :: aes, ar :: ars =>
       let idx := switchTargetIdx dataBranches fallback fun c =>
-        match constExprMatchInt? c with | some n => n == br.disc | none => false
+        match constExprMatchInt? krate c with | some n => n == br.disc | none => false
       match hblk : allBranches[idx]? with
       | some blk =>
         have : sizeOf blk.statements < sizeOf allBranches := by
@@ -1641,7 +1644,7 @@ mutual
                 let tb? : Option Bool := match dagPrep_evalOperand? krate opaqueAdts ctx.aliasFuel Ω₀ data.scrutinee with
                   | some (.bool b, .scalar .Bool, Ω₁) =>
                     let idx := switchTargetIdx data.branches data.fallback fun c =>
-                      match constExprMatchInt? c with | some n => (n != 0) == b | none => false
+                      match constExprMatchInt? krate c with | some n => n == (if b then 1 else 0) | none => false
                     match branches[idx]? with
                     | some blk =>
                       some (dpCheckArmWithJoin? krate opaqueAdts ctx.aliasFuel Ω₁ joinState? armEnd? joinRel post
@@ -1651,7 +1654,7 @@ mutual
                 have htb_cases : (∃ b Ω₁ blk, dagPrep_evalOperand? krate opaqueAdts ctx.aliasFuel Ω₀ data.scrutinee =
                       some (.bool b, .scalar .Bool, Ω₁) ∧
                       branches[switchTargetIdx data.branches data.fallback fun c =>
-                        match constExprMatchInt? c with | some n => (n != 0) == b | none => false]? = some blk ∧
+                        match constExprMatchInt? krate c with | some n => n == (if b then 1 else 0) | none => false]? = some blk ∧
                       dpCheckArmWithJoin? krate opaqueAdts ctx.aliasFuel Ω₁ joinState? armEnd? joinRel post
                         (checkSymStmts? krate opaqueAdts ctx.aliasFuel fd spec argCount initRes? Ω₁ blk.statements armCerts) = true) ∨
                     (∃ pl sp Ω₁ t v_raw adtTy tyId vid disc fs blk,
@@ -1663,7 +1666,7 @@ mutual
                       v_raw.stripLoans = .variant tyId vid disc fs ∧
                       valMatchesErasedTy krate opaqueAdts (.variant tyId vid disc fs) adtTy = true ∧
                       branches[switchTargetIdx data.branches data.fallback fun c =>
-                        match constExprMatchInt? c with | some n => n == disc | none => false]? = some blk ∧
+                        match constExprMatchInt? krate c with | some n => n == disc | none => false]? = some blk ∧
                       dpCheckArmWithJoin? krate opaqueAdts ctx.aliasFuel Ω₁ joinState? armEnd? joinRel post
                         (checkSymStmts? krate opaqueAdts ctx.aliasFuel fd spec argCount initRes? Ω₁ blk.statements armCerts) = true) := by
                   split at hArm
@@ -1677,7 +1680,7 @@ mutual
                       rename_i b sc; cases sc <;> try cases heqTB
                       dsimp only at heqTB
                       cases hg : branches[switchTargetIdx data.branches data.fallback fun c =>
-                          match constExprMatchInt? c with | some n => (n != 0) == b | none => false]? <;>
+                          match constExprMatchInt? krate c with | some n => n == (if b then 1 else 0) | none => false]? <;>
                         rw [hg] at heqTB
                       · cases heqTB
                       · simp only [Option.some.injEq] at heqTB
@@ -1713,7 +1716,7 @@ mutual
                                 have htym : valMatchesErasedTy krate opaqueAdts (.variant tyId vid disc fs) adtTy = true := by
                                   cases h1 : valMatchesErasedTy krate opaqueAdts (.variant tyId vid disc fs) adtTy <;> simp_all
                                 cases hg : branches[switchTargetIdx data.branches data.fallback fun c =>
-                                    match constExprMatchInt? c with | some n => n == disc | none => false]? with
+                                    match constExprMatchInt? krate c with | some n => n == disc | none => false]? with
                                 | none => rw [hg] at hArm; cases hArm
                                 | some blk =>
                                   rw [hg] at hArm; dsimp only at hArm
@@ -1736,7 +1739,7 @@ mutual
                     fun post' hal' h' =>
                       checkSymStmts?_sound dropOracle callOracle hdrop hcall hinit Ω₁ blk.statements armCerts post' hs1 hal' h'
                   exact finishSw (SymEval.switchEnumConcrete hscr hevPl (dagPrep_checkPlaceBounds_sound hb)
-                    (resolvePlaceRead?_sound hrr) (.hole ht hrd hs htym) hg hbr)
+                    (resolvePlaceRead?_sound hrr) (.hole ht hrd hs (semValMatchesErasedTy_of_valMatches htym)) hg hbr)
             | switchSym _ _ tCerts fCerts tEnd? fEnd? joinState? tRel fRel =>
               dsimp only at h
               cases ho : dagPrep_evalOperand? krate opaqueAdts ctx.aliasFuel Ω₀ data.scrutinee with
@@ -1752,11 +1755,11 @@ mutual
                       cases scv <;> cases sc <;> try (dsimp only at h; cases h; done)
                       dsimp only at h
                       cases hT : branches[switchTargetIdx data.branches data.fallback fun c =>
-                          match constExprMatchInt? c with | some n => n != 0 | none => false]? with
+                          match constExprMatchInt? krate c with | some n => n == 1 | none => false]? with
                       | none => rw [hT] at h; try (dsimp only at h); cases h
                       | some blkT =>
                         cases hF : branches[switchTargetIdx data.branches data.fallback fun c =>
-                            match constExprMatchInt? c with | some n => n == 0 | none => false]? with
+                            match constExprMatchInt? krate c with | some n => n == 0 | none => false]? with
                         | none => rw [hT, hF] at h; try (dsimp only at h); cases h
                         | some blkF =>
                           rw [hT, hF] at h; dsimp only at h
@@ -1968,7 +1971,7 @@ mutual
           | nil => simp [checkSymIntArms?] at h
           | cons ar ars =>
             rw [checkSymIntArms?.eq_def] at h; dsimp only at h
-            cases hk : constExprMatchInt? c with
+            cases hk : constExprMatchInt? krate c with
             | none => rw [hk] at h; cases h
             | some k =>
               cases hblk : allBranches[brIdx]? with
@@ -2030,7 +2033,7 @@ mutual
           | cons ar ars =>
             rw [checkSymEnumArms?.eq_def] at h; dsimp only at h
             cases hblk : allBranches[switchTargetIdx dataBranches fallback fun c =>
-                match constExprMatchInt? c with | some n => n == br.disc | none => false]? with
+                match constExprMatchInt? krate c with | some n => n == br.disc | none => false]? with
             | none => rw [hblk] at h; cases h
             | some blk =>
               rw [hblk] at h
@@ -2189,7 +2192,8 @@ noncomputable def mkBorrowChecksCharonGen {Eff : Effect.{0}} {krate : Crate} {fd
             sb.argCount initRes.state sb.body.statements (SymPost.ofRet prepRes.endState) it →
           let valOf := fun env : SymExecEnv ctx => evalSymValFn? krate opaqueAdts ctx prepRes.endState env.vals
             (cert.prepFuel + 16) prepRes.contract.retVal prepRes.contract.info.sig.output
-          ∀ args env₀, env₀.slots = SlotValMap.empty ctx → env₀.backs = initParamBacks ctx initRes →
+          ∀ args env₀, env₀.innerOrigin = id → env₀.usedOrigins = initRes.state.allLoans →
+            env₀.backs = initParamBacks ctx initRes →
             (∃ hinf : inferSigSlots? krate aliasFuel fd = some initRes.info,
               InitParamEnv krate opaqueAdts ctx sglob initRes.state initRes.info initRes.paramVals
                 (cast (by simp only [ParamTuple, hinf]; rfl) args) env₀.vals) →
@@ -2255,7 +2259,8 @@ noncomputable def mkBorrowChecksDropGlue {Eff : Effect.{0}} {krate : Crate} {fd 
           SymEvalStmtsCharon krate opaqueAdts ctx sglob calleeSpecs.dropOracle calleeSpecs.callOracle
             sb.argCount Ω₀ sb.body.statements (SymPost.ofRet cert.endState) it →
           ∀ (a_self : ctx.carrier ty) (env₀ : SymExecEnv ctx),
-            env₀.slots = SlotValMap.empty ctx → env₀.backs = (fun _ m => pure m) →
+            env₀.innerOrigin = id → env₀.usedOrigins = Ω₀.allLoans →
+            env₀.backs = (fun _ _ => pure (SlotValMap.empty ctx)) →
             EvalSymVal krate opaqueAdts ctx sglob Ω₀ env₀.vals v_init ty a_self →
             dropModel tyCarriers constVals layouts dicts a_self =
               (it env₀ >>= fun | .ret _ => pure () | _ => Aeneas.ITree.ub "non-return exit in drop_glue")) :

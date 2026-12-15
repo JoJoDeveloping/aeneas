@@ -686,7 +686,10 @@ private theorem osib_typedValShrFracSum_id_le_phys (krate : Crate) (L : LLBC.Loa
     cases ovsStripPatterns τ with | array elemTy' _ => exact aux 0 es (List.replicate es.length elemTy') F ih | _ => exact Rat.le_refl
   | slice _ es ih =>
     intro F τ; rw [typedValShrFracSum.eq_def, typedValShrFracSum.eq_def]; dsimp only
-    cases ovsStripPatterns τ with | slice elemTy' => exact aux 0 es (List.replicate es.length elemTy') F ih | _ => exact Rat.le_refl
+    cases ovsStripPatterns τ with
+    | slice elemTy' => exact aux 0 es (List.replicate es.length elemTy') F ih
+    | array elemTy' _ => exact aux 0 es (List.replicate es.length elemTy') F ih
+    | _ => exact Rat.le_refl
   | bool _ | int _ _ | char _ | fnDef _ | boxDerefPtr _ _ | bot _
   | loanMut _ _ | borrowMut _ _ | loanShr _ _ | borrowRes _ _
   | borrowFake _ | sym _ _ | symB _ _ | ignored _ =>
@@ -813,6 +816,10 @@ private theorem osib_typedValShrFracSum_sym_substLoan (krate : Crate) (R : List 
     rw [typedValShrFracSum.eq_def]; simp only [SymVal.substLoan, osib_map_attach_substLoan, List.length_map]
     cases hst : ovsStripPatterns τ with
     | slice elemTy' =>
+      dsimp only
+      rw [aux 0 fs (List.replicate fs.length elemTy') F ih hm]
+      congr 1; funext ℓ₁; symm; rw [typedValShrFracSum.eq_def]; simp [hst]
+    | array elemTy' _ =>
       dsimp only
       rw [aux 0 fs (List.replicate fs.length elemTy') F ih hm]
       congr 1; funext ℓ₁; symm; rw [typedValShrFracSum.eq_def]; simp [hst]
@@ -1178,8 +1185,8 @@ private theorem osib_absEntriesSymB_id_le_phys (o : LLBC.Loan → Bool) (Γ_symB
     grind
 
 /-- `LocalShrLoanLedger` preservation across `Ω.substLoan ℓ_new ℓ_old`, `Γ_symB.substLoan ℓ_new ℓ_old`,
-    and `L'`. -/
-theorem LocalShrLoanLedger_substLoan {env : HiTypeEnv T GF Eff pc} {L L' : LLBC.Loan → LLBC.Loan}
+    and `L'`, also tracking the substituted entry snapshot list. -/
+theorem LocalShrLoanLedger_substLoan_with_snaps {env : HiTypeEnv T GF Eff pc} {L L' : LLBC.Loan → LLBC.Loan}
     {Γ : SymValTypedEnv T GF Eff pc} {Γ_symB : SymBValEnv} {S : ShrLoanPin T GF Eff pc}
     {γt : LLBCThreadId} {Ω : SymState} {F_loc : LocalId → BorShrFracMap}
     {F_anon : LLBC.Unnamed → BorShrFracMap} {F_abs : AbsId → List AbsEntryFrac}
@@ -1199,7 +1206,8 @@ theorem LocalShrLoanLedger_substLoan {env : HiTypeEnv T GF Eff pc} {L L' : LLBC.
         (Ω.substLoan ℓ_new ℓ_old)
         (fun y => (F_loc y).renameLoan ℓ_new ℓ_old) (fun u => (F_anon u).renameLoan ℓ_new ℓ_old)
         (fun aid => (F_abs aid).map (AbsEntryFrac.substLoan ℓ_new ℓ_old)) complSyms,
-      ledger.inv ⊢@{IProp GF} ledger'.inv := by
+      ledger'.entries.map (·.snap) = ledger.entries.map (fun e => e.snap.substLoan ℓ_new ℓ_old) ∧
+      (ledger.inv ⊢@{IProp GF} ledger'.inv) := by
   have hfr_loc : ∀ x v, Ω.getLocal? x = some (.live v) → v.containsLoan ℓ_new = false := fun x v hx =>
     Bool.eq_false_iff.mpr fun hc => hfresh (Or.inl ⟨x, v, hx, hc⟩)
   have hfr_an : ∀ u v, Ω.getAnon? u = some v → v.containsLoan ℓ_new = false := fun u v hu =>
@@ -1757,7 +1765,21 @@ theorem LocalShrLoanLedger_substLoan {env : HiTypeEnv T GF Eff pc} {L L' : LLBC.
         simp only [SymVal.containsLoan, Bool.or_eq_false_iff, beq_eq_false_iff_ne] at hfr
         obtain ⟨e, he, hroot⟩ := ledger.covers ℓ₀ ⟨h, snap₀, hr⟩
         exact ⟨tr e he, List.mem_map.mpr ⟨⟨e, he⟩, List.mem_attach _ _, rfl⟩, by dsimp only [tr]; rw [hroot]; exact (SymVal.loanShr.inj hw).1.symm⟩ }
-  refine ⟨ledger', ?_⟩; unfold LocalShrLoanLedger.inv; dsimp only [ledger', entries']
+  have hsnaps' : ledger'.entries.map (·.snap) = ledger.entries.map (fun e => e.snap.substLoan ℓ_new ℓ_old) := by
+    dsimp only [ledger', entries']
+    rw [List.map_map]
+    have haux_sn : ∀ (l : List (LocalShrLoanLedgerEntry T GF Eff pc env L Γ Γ_symB S γt Ω F_loc F_anon F_abs complSyms))
+        (hl : ∀ e ∈ l, LocalShrLoanLedgerEntry T GF Eff pc env L' Γ (Γ_symB.substLoan ℓ_new ℓ_old) S γt
+          (Ω.substLoan ℓ_new ℓ_old)
+          (fun y => (F_loc y).renameLoan ℓ_new ℓ_old) (fun u => (F_anon u).renameLoan ℓ_new ℓ_old)
+          (fun aid => (F_abs aid).map (AbsEntryFrac.substLoan ℓ_new ℓ_old)) complSyms)
+        (hsn : ∀ e (he : e ∈ l), (hl e he).snap = e.snap.substLoan ℓ_new ℓ_old),
+        (l.attach.map fun p => (hl p.1 p.2).snap) = l.map fun x => x.snap.substLoan ℓ_new ℓ_old := by
+      intro l; induction l with | nil => intro _ _; rfl | cons e es ih =>
+        intro hl hsn; simp only [List.attach_cons, List.map_cons, List.map_map, Function.comp_def, hsn e (.head _)]
+        exact congrArg _ (ih (fun x hx => hl x (.tail _ hx)) (fun x hx => hsn x (.tail _ hx)))
+    exact haux_sn ledger.entries tr (fun _ _ => rfl)
+  refine ⟨ledger', hsnaps', ?_⟩; unfold LocalShrLoanLedger.inv; dsimp only [ledger', entries']
   have aux_inv : ∀ (l : List (LocalShrLoanLedgerEntry T GF Eff pc env L Γ Γ_symB S γt Ω F_loc F_anon F_abs complSyms))
       (hl : ∀ e ∈ l, LocalShrLoanLedgerEntry T GF Eff pc env L' Γ (Γ_symB.substLoan ℓ_new ℓ_old) S γt
         (Ω.substLoan ℓ_new ℓ_old)
@@ -1773,6 +1795,33 @@ theorem LocalShrLoanLedger_substLoan {env : HiTypeEnv T GF Eff pc} {L L' : LLBC.
       · rw [hrt e (.head _)]; iexact He
       · iapply (ih (fun x hx => hl x (.tail _ hx)) (fun x hx => hrt x (.tail _ hx))); iexact Hes
   exact aux_inv ledger.entries tr (fun e he => rfl)
+
+/-- `LocalShrLoanLedger` preservation across `Ω.substLoan ℓ_new ℓ_old`, `Γ_symB.substLoan ℓ_new ℓ_old`,
+    and `L'`. -/
+theorem LocalShrLoanLedger_substLoan {env : HiTypeEnv T GF Eff pc} {L L' : LLBC.Loan → LLBC.Loan}
+    {Γ : SymValTypedEnv T GF Eff pc} {Γ_symB : SymBValEnv} {S : ShrLoanPin T GF Eff pc}
+    {γt : LLBCThreadId} {Ω : SymState} {F_loc : LocalId → BorShrFracMap}
+    {F_anon : LLBC.Unnamed → BorShrFracMap} {F_abs : AbsId → List AbsEntryFrac}
+    {complSyms : List SymId}
+    (ledger : LocalShrLoanLedger T GF Eff pc env L Γ Γ_symB S γt Ω F_loc F_anon F_abs complSyms)
+    (ℓ_new ℓ_old : LLBC.Loan) (hfresh : Ω.LoanFresh ℓ_new)
+    (hL_new : L' ℓ_new = L ℓ_old) (hL_ne : ∀ ℓ, ℓ ≠ ℓ_new → L' ℓ = L ℓ)
+    (hfr_sb : ∀ σ e, (Ω.containsSymB σ ∨ σ ∈ complSyms) → Γ_symB.get? σ = some e →
+      e.valSym.containsLoanShr ℓ_new = false ∧ e.valSym.containsBorrowShrRes ℓ_new = false)
+    (hfr_in : ∀ σ e v_in F_in, (Ω.containsSymB σ ∨ σ ∈ complSyms) → Γ_symB.get? σ = some e →
+      e.innerSnap? = some (v_in, F_in) →
+      v_in.containsLoanShr ℓ_new = false ∧ v_in.containsBorrowShrRes ℓ_new = false)
+    (hfr_ledger : ∀ e ∈ ledger.entries, e.snap.containsLoan ℓ_new = false)
+    (hfr_ledger_sb : ∀ e ∈ ledger.entries, ∀ σ entry, e.snap.containsSymB σ = true →
+      Γ_symB.get? σ = some entry → entry.valSym.containsLoan ℓ_new = false) :
+    ∃ ledger' : LocalShrLoanLedger T GF Eff pc env L' Γ (Γ_symB.substLoan ℓ_new ℓ_old) S γt
+        (Ω.substLoan ℓ_new ℓ_old)
+        (fun y => (F_loc y).renameLoan ℓ_new ℓ_old) (fun u => (F_anon u).renameLoan ℓ_new ℓ_old)
+        (fun aid => (F_abs aid).map (AbsEntryFrac.substLoan ℓ_new ℓ_old)) complSyms,
+      ledger.inv ⊢@{IProp GF} ledger'.inv :=
+  let ⟨ledger', _, hinv⟩ := LocalShrLoanLedger_substLoan_with_snaps ledger ℓ_new ℓ_old hfresh
+    hL_new hL_ne hfr_sb hfr_in hfr_ledger hfr_ledger_sb
+  ⟨ledger', hinv⟩
 
 /-- `StaticShrLoanReserve` preservation across `Ω.substLoan ℓ_new ℓ_old` and `L'`. -/
 theorem StaticShrLoanReserve_substLoan {sglob : StaticGlobalEnv T GF Eff pc} {S : ShrLoanPin T GF Eff pc}

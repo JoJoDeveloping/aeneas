@@ -811,6 +811,11 @@ def freshAbsId (Ω : SymState) : AbsId := listMaxNat Ω.allAbsIds + 1
 
 theorem freshLoan_isFresh (Ω : SymState) : Ω.LoanFresh Ω.freshLoan := (LoanFresh_iff_not_mem_allLoans Ω Ω.freshLoan).mpr (not_mem_of_listMaxNat_lt (Nat.lt_succ_self _))
 theorem freshSym_isFresh (Ω : SymState) : Ω.SymFresh Ω.freshSym := (SymFresh_iff_not_mem_allSyms Ω Ω.freshSym).mpr (not_mem_of_listMaxNat_lt (Nat.lt_succ_self _))
+theorem freshSym_gt_allSyms (Ω : SymState) : ∀ s ∈ Ω.allSyms, s < Ω.freshSym :=
+  fun _ hs => Nat.lt_succ_of_le (le_listMaxNat hs)
+theorem allSyms_lt_of_all {Ω : SymState} {σ : SymId}
+    (h : Ω.allSyms.all (fun s => Nat.blt s σ) = true) : ∀ s ∈ Ω.allSyms, s < σ :=
+  fun s hs => Nat.blt_eq.mp (List.all_eq_true.mp h s hs)
 theorem freshAnon_isFresh (Ω : SymState) : Ω.AnonFresh Ω.freshAnon := (AnonFresh_iff_not_mem_allAnonIds Ω Ω.freshAnon).mpr (not_mem_of_listMaxNat_lt (Nat.lt_succ_self _))
 theorem freshAbsId_isFresh (Ω : SymState) : Ω.AbsIdFresh Ω.freshAbsId := (AbsIdFresh_iff_not_mem_allAbsIds Ω Ω.freshAbsId).mpr (not_mem_of_listMaxNat_lt (Nat.lt_succ_self _))
 

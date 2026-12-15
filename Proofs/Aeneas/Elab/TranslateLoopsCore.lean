@@ -62,7 +62,12 @@ private def tlcExtractToAbsBackSyncAux? {Eff : Effect.{0}} (krate : Crate) (opaq
     | .bool _ | .int _ _ | .char _ | .fnDef _ | .boxDerefPtr _ _
     | .bot _ | .sym _ _ | .ignored _ | .borrowFake _ => some (As, fun env => pure env)
     | .borrowRes _ _ => none
-    | .borrowShr _ _ | .loanShr _ _ | .loanMut _ _ =>
+    | .loanShr _ snap =>
+      if snap.hasMutOrResBorrows || !snap.hasNoSymB then none
+      else match As with
+      | _ :: rest => some (rest, fun env => pure env)
+      | [] => none
+    | .borrowShr _ _ | .loanMut _ _ =>
       match As with
       | _ :: rest => some (rest, fun env => pure env)
       | [] => none
@@ -72,15 +77,14 @@ private def tlcExtractToAbsBackSyncAux? {Eff : Effect.{0}} (krate : Crate) (opaq
         some (rest, fun env => match env.vals σ ty with
           | none => Aeneas.ITree.ub "missing ToAbs symB value"
           | some a =>
-            pure (env.insertBack A.id fun m =>
+            pure (env.insertBack A.id fun _ =>
               pure (ty.projRegions.foldl (fun acc r =>
                 match ty.giveBackSlotTy? [r] with
                 | some ty_r =>
-                  if (acc (.proj σ r)).isSome then acc
-                  else match extractGiveBackSlotFromCarrier? ctx r 32 ty a ty_r with
-                    | some a_r => acc.insert (.proj σ r) ty_r a_r
-                    | none => acc
-                | none => acc) m)))
+                  match extractGiveBackSlotFromCarrier? ctx r 32 ty a ty_r with
+                  | some a_r => acc.insert (.proj σ r) ty_r a_r
+                  | none => acc
+                | none => acc) (SlotValMap.empty ctx))))
       | [] => none
     | .box inner => tlcExtractToAbsBackSyncAux? krate opaqueAdts ctx Ω fuel' inner As
     | .borrowMut ℓ inner =>
@@ -92,33 +96,50 @@ private def tlcExtractToAbsBackSyncAux? {Eff : Effect.{0}} (krate : Crate) (opaq
             if dagPrep_canEvalFn krate opaqueAdts Ω ctx.aliasFuel 32 inner ty then
               let valOf := fun env : SymExecEnv ctx => evalSymValFn? krate opaqueAdts ctx Ω env.vals 32 inner ty
               some (rest, fun env => match valOf env with
-                | some a => pure (env.insertBack A.id (fun m => pure (m.insert (.loan ℓ) ty a)))
+                | some a => pure (env.insertBack A.id (fun _ => pure ((SlotValMap.empty ctx).insert (.loan ℓ) ty a)))
                 | none => Aeneas.ITree.ub "missing ToAbs mutBorrow value")
             else none
           else match inner with
           | .loanMut ℓ_in ty' =>
             if ty' == ty then
-              some (rest, fun env => pure (env.insertBack A.id fun m =>
-                let m₁ := forwardLoanInner ctx ℓ ℓ_in ty m
-                match m₁.getTyped? (.loan ℓ_in) ty with
-                | some a => pure (m₁.insert (.loan ℓ) ty a)
-                | none => pure m₁))
+              some (rest, fun env =>
+                let env₁ :=
+                  if ty.hasBorrows then
+                    if Ω.abs.any (fun A => A.containsLoanMut ℓ) then env.aliasInnerLoan ℓ_in ℓ
+                    else env.mintFreshLoan (Ω.allLoans.filter (· != ℓ_in)) ℓ_in
+                  else env
+                pure (env₁.insertBack A.id fun m_in =>
+                  match m_in.getTyped? (.loan ℓ_in) ty with
+                  | some a => pure ((SlotValMap.empty ctx).insert (.loan ℓ) ty a)
+                  | none => Aeneas.ITree.ub "missing ToAbs mutBorrowLoan input"))
             else none
           | .borrowMut ℓ_in inner' =>
-            let As_in : List RegionAbs := [{ id := A.id + 1, regions := A.regions, entries := subEntries }]
-            match tlcExtractToAbsBackSyncAux? krate opaqueAdts ctx Ω fuel' (.borrowMut ℓ_in inner') As_in with
-            | some ([], xf_in) =>
-              some (rest, fun env => do
-                let env₁ ← xf_in env
-                let f_in := As_in.foldl (fun acc A_i => fun m => do let m₁ ← acc m; env₁.backs A_i.id m₁) (fun m => pure m)
-                let env₂ := As_in.foldl (fun e A_i => e.removeBack A_i.id) env₁
-                pure (env₂.insertBack A.id fun m => do
-                  let m₀ := forwardLoanInner ctx ℓ ℓ_in ty m
-                  let m' ← f_in m₀
-                  match m'.getTyped? (.loan ℓ_in) ty with
-                  | some a => pure (m'.insert (.loan ℓ) ty a)
-                  | none => pure m'))
-            | _ => none
+            match hstrip : ty.stripPatterns, subEntries with
+            | .ref ρ_o τ_o .Mut, .borrowMut ℓ_in' (.ignored ty_in) :: _ =>
+              if ℓ_in' == ℓ_in && (ty_in.eraseSlotTy == τ_o.eraseSlotTy) then
+                let As_in : List RegionAbs := [{ id := A.id + 1, regions := A.regions, entries := subEntries }]
+                match tlcExtractToAbsBackSyncAux? krate opaqueAdts ctx Ω fuel' (.borrowMut ℓ_in inner') As_in with
+                | some ([], xf_in) =>
+                  some (rest, fun env => do
+                    let env₁ ← xf_in env
+                    let f_in : LocalBackClosure ctx := fun m_in =>
+                      As_in.foldl (fun accM A_i => do
+                        let m_acc ← accM
+                        let m_a ← env₁.backs A_i.id (m_acc.union m_in)
+                        pure (m_a.union m_acc)) (pure (SlotValMap.empty ctx))
+                    let env₂ := As_in.foldl (fun e A => e.removeBack A.id) env₁
+                    pure (env₂.insertBack A.id fun m_in => do
+                      let m_out_in ← f_in m_in
+                      match m_out_in.getTyped? (.loan ℓ_in) τ_o with
+                      | some a =>
+                        let a_ref : ctx.carrier (.ref ρ_o τ_o .Mut) := cast (ctx.carrier_ref ρ_o τ_o .Mut).symm a
+                        let a_outer : ctx.carrier ty :=
+                          ctx.castOfStripPatterns ty (cast (congrArg ctx.carrier hstrip.symm) a_ref)
+                        pure (m_out_in.insert (.loan ℓ) ty a_outer)
+                      | none => Aeneas.ITree.ub "missing ToAbs mutBorrowNested input"))
+                | _ => none
+              else none
+            | _, _ => none
           | _ => none
         | _ => none
       | [] => none
@@ -383,9 +404,13 @@ private theorem tlcExtractToAbsBackSyncAux?_sound_shape {Eff : Effect.{0}} {krat
         Option.some.injEq] at hok
       exact ⟨hok.symm, _, rfl, .sharedBorrow aid regs ℓ ty⟩
     | sharedLoan aid regs ℓ snap =>
-      simp only [dagPrep_toAbsBackSyncRem?, List.map_cons, List.map_nil, List.cons_append, List.nil_append,
-        Option.some.injEq] at hok
-      exact ⟨hok.symm, _, rfl, .sharedLoan aid regs ℓ snap⟩
+      simp only [dagPrep_toAbsBackSyncRem?, List.map_cons, List.map_nil, List.cons_append, List.nil_append] at hok
+      split at hok <;> try contradiction
+      rename_i hno
+      simp only [Option.some.injEq] at hok
+      have hno1 : snap.hasMutOrResBorrows = false := by cases hm : snap.hasMutOrResBorrows <;> simp_all
+      have hno2 : snap.hasNoSymB = true := by cases hsb : snap.hasNoSymB <;> simp_all
+      exact ⟨hok.symm, _, by simp [tlcExtractToAbsBackSyncAux?, hno1, hno2], .sharedLoan aid regs ℓ snap hno1 hno2⟩
     | mutLoan aid regs ℓ ty =>
       simp only [dagPrep_toAbsBackSyncRem?, List.map_cons, List.map_nil, List.cons_append, List.nil_append,
         Option.some.injEq] at hok
@@ -423,36 +448,66 @@ private theorem tlcExtractToAbsBackSyncAux?_sound_shape {Eff : Effect.{0}} {krat
             refine ⟨rfl, _, ?_, .mutBorrowLoan aid regs ℓ ℓ_in ty'⟩
             simp [tlcExtractToAbsBackSyncAux?, hplF]; rfl
         | borrowMut ℓ_in inner' =>
-          cases hrec' : dagPrep_toAbsBackSyncRem? krate opaqueAdts Ω ctx.aliasFuel fuel'
-              (.borrowMut ℓ_in inner') [As_sub.flatMap RegionAbs.entries] with
-          | none => simp [hrec'] at hok
-          | some recOut =>
-            cases recOut with
-            | cons _ _ => simp [hrec'] at hok
-            | nil =>
-              rw [hrec'] at hok; simp only [Option.some.injEq] at hok; subst hok
-              obtain ⟨_, _, ty_in, As_sub₂, hAsSub, hinner₂⟩ := tlcShape_mutBorrow_inner_eq hinner
-              let As_in : List RegionAbs :=
-                [{ id := aid + 1, regions := regs,
-                   entries := .borrowMut ℓ_in (.ignored ty_in) :: As_sub₂.flatMap RegionAbs.entries }]
-              have hrem_in : dagPrep_toAbsBackSyncRem? krate opaqueAdts Ω ctx.aliasFuel fuel'
-                  (.borrowMut ℓ_in inner') (As_in.map RegionAbs.entries ++ []) = some [] := by
-                simpa [As_in, hAsSub] using hrec'
-              obtain ⟨_, xf_in, hex_in, hsync_in⟩ := tlcExtractToAbsBackSyncAux?_sound_shape ctx hsglob fuel'
-                (.borrowMut ℓ_in inner') As_in [] [] [] (.mutBorrow (aid + 1) regs ty_in hinner₂) hrem_in
-              simp only [List.append_nil] at hex_in
-              have hflat : As_sub.flatMap RegionAbs.entries = As_in.flatMap RegionAbs.entries := by
-                simp [hAsSub, As_in]
-              have hsub_eq : As_sub.flatMap RegionAbs.entries =
-                  .borrowMut ℓ_in (.ignored ty_in) :: As_sub₂.flatMap RegionAbs.entries := by
-                rw [hAsSub]; simp
-              exact ⟨rfl, _, by
-                simp only [tlcExtractToAbsBackSyncAux?, hplF, Bool.false_eq_true, ↓reduceIte, List.cons_append,
-                  List.nil_append, hsub_eq]
-                change (match tlcExtractToAbsBackSyncAux? krate opaqueAdts ctx Ω fuel' (.borrowMut ℓ_in inner') As_in with
-                  | some ([], xf_in) => some (As₂, _) | _ => none) = some (As₂, _)
-                rw [hex_in],
-                by rw [hflat]; exact ToAbsBackSync.mutBorrowNested aid regs ℓ ℓ_in ty inner' As_in (by simp [As_in]) xf_in hsync_in⟩
+          obtain ⟨_, _, ty_in, As_sub₂, hAsSub, hinner₂⟩ := tlcShape_mutBorrow_inner_eq hinner
+          have hsub_eq : As_sub.flatMap RegionAbs.entries =
+              .borrowMut ℓ_in (.ignored ty_in) :: As_sub₂.flatMap RegionAbs.entries := by
+            rw [hAsSub]; simp
+          cases hstrip : ty.stripPatterns with
+          | ref ρ_o τ_o rk_o =>
+            cases rk_o with
+            | Shared => simp [hstrip, hsub_eq] at hok
+            | Mut =>
+              have htyEr : ty_in.eraseSlotTy = τ_o.eraseSlotTy := by
+                by_cases he : ty_in.eraseSlotTy = τ_o.eraseSlotTy
+                · exact he
+                · simp [hstrip, hsub_eq, he] at hok
+              simp [hstrip, hsub_eq, htyEr] at hok
+              cases hrec' : dagPrep_toAbsBackSyncRem? krate opaqueAdts Ω ctx.aliasFuel fuel'
+                  (.borrowMut ℓ_in inner') [.borrowMut ℓ_in (.ignored ty_in) :: As_sub₂.flatMap RegionAbs.entries] with
+              | none => rw [hrec'] at hok; cases hok
+              | some recOut =>
+                rw [hrec'] at hok
+                cases recOut with
+                | cons _ _ => cases hok
+                | nil =>
+                  simp only [Option.some.injEq] at hok; subst hok
+                  let As_in : List RegionAbs :=
+                    [{ id := aid + 1, regions := regs,
+                       entries := .borrowMut ℓ_in (.ignored ty_in) :: As_sub₂.flatMap RegionAbs.entries }]
+                  have hrem_in : dagPrep_toAbsBackSyncRem? krate opaqueAdts Ω ctx.aliasFuel fuel'
+                      (.borrowMut ℓ_in inner') (As_in.map RegionAbs.entries ++ []) = some [] := by
+                    simpa [As_in] using hrec'
+                  obtain ⟨_, xf_in, hex_in, hsync_in⟩ := tlcExtractToAbsBackSyncAux?_sound_shape ctx hsglob fuel'
+                    (.borrowMut ℓ_in inner') As_in [] [] [] (.mutBorrow (aid + 1) regs ty_in hinner₂) hrem_in
+                  simp only [List.append_nil] at hex_in
+                  have hflat : As_sub.flatMap RegionAbs.entries = As_in.flatMap RegionAbs.entries := by
+                    simp [hAsSub, As_in]
+                  have hsync : ToAbsBackSync krate opaqueAdts ctx sglob Ω
+                      (.borrowMut ℓ (.borrowMut ℓ_in inner'))
+                      [{ id := aid, regions := regs,
+                         entries := .borrowMut ℓ (.ignored ty) :: As_in.flatMap RegionAbs.entries }]
+                      _ :=
+                    ToAbsBackSync.mutBorrowNested aid regs ℓ ℓ_in ty ρ_o τ_o hstrip inner' As_in
+                      (List.any_eq_true.mpr ⟨_, List.mem_singleton.mpr rfl,
+                        List.any_eq_true.mpr ⟨_, List.mem_cons_self, by simp⟩⟩)
+                      ⟨_, List.mem_singleton.mpr rfl, .ignored ty_in, ty_in, List.mem_cons_self, rfl, htyEr⟩
+                      xf_in hsync_in
+                  rw [← hflat] at hsync
+                  refine ⟨rfl, _, ?_, hsync⟩
+                  simp only [tlcExtractToAbsBackSyncAux?, hplF, Bool.false_eq_true, ↓reduceIte, List.cons_append,
+                    List.nil_append, hsub_eq]
+                  split
+                  · next ρ₁ τ₁ ℓ₁ ty₁ tail₁ heq₁ heq₂ =>
+                    rw [hstrip] at heq₁; cases heq₁; cases heq₂
+                    simp only [beq_self_eq_true, htyEr, Bool.and_self, ↓reduceIte]
+                    have hex_in' := hex_in
+                    dsimp only [As_in] at hex_in'
+                    rw [hex_in']
+                    dsimp only [As_in]
+                    rfl
+                  · next hno =>
+                    exact False.elim (hno ρ_o τ_o ℓ_in ty_in _ hstrip rfl)
+          | _ => simp [hstrip, hsub_eq] at hok
         | _ => simp at hok
 
 private theorem tlcExtractToAbsBackSyncAux?_sound {Eff : Effect.{0}} {krate : Crate}
@@ -486,11 +541,15 @@ def extractStateRelStepPureITree? {Eff : Effect.{0}} (krate : Crate) (opaqueAdts
   | some Ω' =>
     match step with
     | .weakenToBot _ _ | .moveToAnon _ _ _ | .eraseAnon _ | .eraseAllAnons
-    | .freshSharedLoan _ _ | .freshSharedBorrow _ _ _ _
+    | .freshSharedBorrow _ _ _ _
     | .splitProjTuple _ _ | .splitProjRegions _ _ _ _
     | .absEndSharedLoanDrop _ _ | .absEndDupSharedBorrow _ _
-    | .absPerm _ _ | .clearAbs _ | .pushEmptyAbs _ _ =>
+    | .absPerm _ _ | .pushEmptyAbs _ _ =>
       some (Ω', fun env => pure env)
+    | .freshSharedLoan _ ℓ_new =>
+      some (Ω', fun env => pure (env.mintFreshLoan Ω.allLoans ℓ_new))
+    | .clearAbs aid =>
+      some (Ω', execEndAbsBack ctx aid [] [] [])
     | .splitProjAdt _ _ => none
     | .valToSym h σ ty =>
       match h.read? Ω with
@@ -509,14 +568,9 @@ def extractStateRelStepPureITree? {Eff : Effect.{0}} (krate : Crate) (opaqueAdts
           | none => Aeneas.ITree.ub "missing valToSymB value")
       | none => none
     | .substSymB σ_new σ_old =>
-      match dagPrep_findSymBTy? Ω σ_old with
-      | some ty =>
-        some (Ω', fun env => match env.vals σ_old ty with
-          | some a => pure ((env.insertVal σ_new ty a).renameSymBKey σ_new σ_old)
-          | none => Aeneas.ITree.ub "missing substSymB value")
-      | none => none
+      some (Ω', fun env => pure ((env.copySymBindings σ_new σ_old).renameSymBKey σ_new σ_old))
     | .substLoan ℓ_new ℓ_old =>
-      some (Ω', fun env => pure (env.renameLoanKey ℓ_new ℓ_old))
+      some (Ω', fun env => pure (env.renameLoanKey Ω.allLoans ℓ_new ℓ_old))
     | .anonToAbs u aidBase regions =>
       match Ω.getAnon? u with
       | some v =>
@@ -537,31 +591,58 @@ def extractStateRelStepPureITree? {Eff : Effect.{0}} (krate : Crate) (opaqueAdts
           | _ => none
         | none => none
       | none => none
-    | .freshMutLoanAbs _ _ aid _ _ =>
-      some (Ω', fun env => pure (env.insertBack aid (fun m => pure m)))
+    | .freshMutLoanAbs h ℓ_new aid _ ty? =>
+      match h.read? Ω with
+      | some v =>
+        match ty?.orElse (fun _ => v.ty?) with
+        | some ty =>
+          let valOf := fun env : SymExecEnv ctx => evalSymValFn? krate opaqueAdts ctx Ω env.vals 32 v ty
+          some (Ω', fun env => match valOf env with
+            | some a => pure ((env.mintFreshLoan Ω.allLoans ℓ_new).insertBack aid
+                (fun _ => pure ((SlotValMap.empty ctx).insert (.loan ℓ_new) ty a)))
+            | none => Aeneas.ITree.ub "missing freshMutLoanAbs value")
+        | none => none
+      | none => none
     | .reborrowMutBorAbs h ℓ_new aid _ ty? =>
       match h.read? Ω with
       | some (.borrowMut ℓ₀ v) =>
         match ty?.orElse (fun _ => v.ty?) with
         | some ty =>
-          some (Ω', fun env => pure (env.insertBack aid fun m =>
-            let m₁ := forwardLoanInner ctx ℓ₀ ℓ_new ty m
-            match m₁.getTyped? (.loan ℓ_new) ty with
-            | some a => pure (m₁.insert (.loan ℓ₀) ty a)
-            | none => pure m₁))
+          some (Ω', fun env =>
+            let env₀ := env.mintFreshLoan Ω.allLoans ℓ_new
+            let env₁ :=
+              if ty.hasBorrows && Ω.abs.any (fun A => A.containsLoanMut ℓ₀) then env₀.aliasInnerLoan ℓ_new ℓ₀
+              else env₀
+            pure (env₁.insertBack aid fun m_in =>
+              match m_in.getTyped? (.loan ℓ_new) ty with
+              | some a => pure ((SlotValMap.empty ctx).insert (.loan ℓ₀) ty a)
+              | none => Aeneas.ITree.ub "missing reborrowMutBorAbs input"))
         | none => none
       | _ => none
     | .reborrowMutLoanAbs h ℓ_new aid _ =>
       match h.read? Ω with
       | some (.loanMut ℓ₀ ty) =>
-        some (Ω', fun env => pure (env.insertBack aid fun m =>
-          let m₁ := forwardLoanInner ctx ℓ_new ℓ₀ ty m
-          match m₁.getTyped? (.loan ℓ₀) ty with
-          | some a => pure (m₁.insert (.loan ℓ_new) ty a)
-          | none => pure m₁))
+        some (Ω', fun env =>
+          let env₀ := env.mintFreshLoan Ω.allLoans ℓ_new
+          let env₁ :=
+            if ty.hasBorrows && Ω.abs.any (fun A => A.containsLoanMut ℓ₀) then env₀.aliasInnerLoan ℓ_new ℓ₀
+            else env₀
+          pure (env₁.insertBack aid fun m_in =>
+            match m_in.getTyped? (.loan ℓ₀) ty with
+            | some a => pure ((SlotValMap.empty ctx).insert (.loan ℓ_new) ty a)
+            | none => Aeneas.ITree.ub "missing reborrowMutLoanAbs input"))
       | _ => none
     | .mergeAbs aid₁ aid₂ newAid | .mergeParentChild aid₁ aid₂ newAid =>
-      some (Ω', fun env => pure (env.composeBacks aid₁ aid₂ newAid))
+      match Ω'.findAbs? newAid with
+      | some A_merged =>
+        let childIds := ((Ω.abs.filter (fun B =>
+          B.id != aid₁ && B.id != aid₂ &&
+          (B.parents.contains aid₁ || B.parents.contains aid₂))).map RegionAbs.id).eraseDups
+        let parentIds := match Ω.findAbs? aid₁, Ω.findAbs? aid₂ with
+          | some A₁, some A₂ => ((A₁.parents ++ A₂.parents).filter (fun pid => pid != aid₁ && pid != aid₂)).eraseDups
+          | _, _ => []
+        some (Ω', fun env => pure (env.composeBacks aid₁ aid₂ newAid childIds parentIds (keepMergedNonEdge A_merged)))
+      | none => none
 
 /-- 100% computable `List StateRelStep` `SymExecEnv` transformer extractor (`extractStateRelTracePureITree?`). -/
 def extractStateRelTracePureITree? {Eff : Effect.{0}} (krate : Crate) (opaqueAdts : List TypeDeclId)
@@ -609,18 +690,34 @@ theorem extractStateRelStepPureITree?_sound {Eff : Effect.{0}} {krate : Crate}
       exact ⟨hmono, .valToSym (fun env => evalSymValFn? krate opaqueAdts ctx Ω env.vals 32 _ _)
         h1 h2 h3 h4 h5 h6 h7 (fun env a => hval env.vals a)⟩
     | valToSymB h1 h2 h3 h4 h5 h6 h7 h8 h9 h10 h11 h12 h13 h14 h15 h16 =>
+      rename_i Ω_mid h_hole v σ ty aid regions As
+      have happ := hstep
+      simp only [applyStateRelStep?, h1] at hstep
+      split at hstep <;> try contradiction
+      cases hto? : toAbs? krate opaqueAdts (aid + 1) [] v (some ty) <;>
+        simp only [hto?, h16] at hstep <;> try contradiction
+      rename_i pair; rcases pair with ⟨As', nextId⟩
+      have hlast := congrArg (fun Ω'' : SymState => (Ω''.abs.getLast?).map RegionAbs.entries) (Option.some.inj hstep)
+      simp only [SymState.pushAbs, List.getLast?_concat, Option.map_some, Option.some.injEq] at hlast
+      have hflat : As'.flatMap RegionAbs.entries = As.flatMap RegionAbs.entries :=
+        List.append_cancel_right hlast
+      simp only [dagPrep_stateRelStepWithEnvOk, h1, hto?, h16, Bool.and_eq_true] at hok'
+      have hval := evalSymValFn?_spec hsglob hok'.1.1
+      have hcomp : absListLoanCompat Ω_mid As = true := by
+        have hcomp' := hok'.2
+        simp only [absListLoanCompat, List.all_eq_true] at hcomp' ⊢
+        intro A hA e he
+        have he' : e ∈ As'.flatMap RegionAbs.entries := hflat ▸ List.mem_flatMap.mpr ⟨A, hA, he⟩
+        obtain ⟨A', hA', heA'⟩ := List.mem_flatMap.mp he'
+        exact hcomp' A' hA' e heA'
       simp only [h1, Option.some.injEq, Prod.mk.injEq] at h
       rcases h with ⟨rfl, rfl⟩
-      simp only [dagPrep_stateRelStepWithEnvOk, h1] at hok'
-      have hval := evalSymValFn?_spec hsglob hok'
       exact ⟨hmono, .valToSymB (fun env => evalSymValFn? krate opaqueAdts ctx Ω env.vals 32 _ _)
-        h1 h2 h3 h4 h5 h6 h7 h8 h9 h10 h11 h12 h13 h14 h15 h16 (fun env a => hval env.vals a)⟩
+        h1 h2 h3 h4 h5 h6 h7 h8 h9 h10 h11 h12 hok'.1.2 h13 h14 h15 h16 (fun env a => hval env.vals a) hcomp⟩
     | substSymB h1 h2 h3 =>
-      simp only [dagPrep_stateRelStepWithEnvOk] at hok'
-      obtain ⟨ty, hty⟩ := Option.isSome_iff_exists.mp hok'
-      simp only [hty, Option.some.injEq, Prod.mk.injEq] at h
+      simp only [Option.some.injEq, Prod.mk.injEq] at h
       rcases h with ⟨rfl, rfl⟩
-      exact ⟨hmono, .substSymB h1 (dagPrep_findSymBTy?_spec hty) h2 h3⟩
+      exact ⟨hmono, .substSymB h1 h2 h3⟩
     | anonToAbs h1 h2 h3 h4 =>
       rename_i u v aidBase regions As
       simp only [applyStateRelStep?, h1, h2] at hstep
@@ -635,15 +732,15 @@ theorem extractStateRelStepPureITree?_sound {Eff : Effect.{0}} {krate : Crate}
           have hAs : As' = As := @List.append_cancel_left _ Ω.abs As' As
             (by simpa [SymState.pushAbsList] using congrArg SymState.abs hstep)
           subst hAs
-          simp only [dagPrep_stateRelStepWithEnvOk, h1, hto?] at hok'
-          obtain ⟨rest, hok''⟩ := Option.isSome_iff_exists.mp hok'
+          simp only [dagPrep_stateRelStepWithEnvOk, h1, hto?, Bool.and_eq_true] at hok'
+          obtain ⟨rest, hok''⟩ := Option.isSome_iff_exists.mp hok'.1
           have hok''' : dagPrep_toAbsBackSyncRem? krate opaqueAdts Ω ctx.aliasFuel 32 v
               (As'.map RegionAbs.entries ++ []) = some rest := by simpa using hok''
           obtain ⟨xf', hex_to, hxf⟩ := tlcExtractToAbsBackSyncAux?_sound ctx hsglob (As₂ := []) h3 hok'''
           simp only [List.append_nil] at hex_to
           simp only [h1, hto?, hex_to, Option.some.injEq, Prod.mk.injEq] at h
           rcases h with ⟨rfl, rfl⟩
-          exact ⟨hmono, .anonToAbs h1 h2 h3 h4 hxf⟩
+          exact ⟨hmono, .anonToAbs h1 h2 h3 h4 hxf hok'.2⟩
     | borToAbs h1 h2 h3 h4 h5 h6 h7 h8 h9 h10 =>
       rename_i Ω₂ h_bor v aidBase regions ty As
       simp only [applyStateRelStep?, h1, h2, h3, h4, h5, h6, h7] at hstep
@@ -658,74 +755,161 @@ theorem extractStateRelStepPureITree?_sound {Eff : Effect.{0}} {krate : Crate}
           have hAs : As' = As := @List.append_cancel_left _ Ω₂.abs As' As
             (by simpa [SymState.pushAbsList] using congrArg SymState.abs hstep)
           subst hAs
-          simp only [dagPrep_stateRelStepWithEnvOk, h1, hto?] at hok'
-          obtain ⟨rest, hok''⟩ := Option.isSome_iff_exists.mp hok'
+          simp only [dagPrep_stateRelStepWithEnvOk, h1, hto?, h10, Bool.and_eq_true] at hok'
+          obtain ⟨rest, hok''⟩ := Option.isSome_iff_exists.mp hok'.2.1
           have hok''' : dagPrep_toAbsBackSyncRem? krate opaqueAdts Ω ctx.aliasFuel 32 v
               (As'.map RegionAbs.entries ++ []) = some rest := by simpa using hok''
           obtain ⟨xf', hex_to, hxf⟩ := tlcExtractToAbsBackSyncAux?_sound ctx hsglob (As₂ := []) h8 hok'''
           simp only [List.append_nil] at hex_to
           simp only [h1, hto?, hex_to, Option.some.injEq, Prod.mk.injEq] at h
           rcases h with ⟨rfl, rfl⟩
-          exact ⟨hmono, .borToAbs h1 h2 h3 h4 h5 h6 h7 h8 h9 h10 hxf⟩
+          exact ⟨hmono, .borToAbs h1 h2 h3 h4 h5 h6 h7 hok'.1 h8 h9 h10 hxf hok'.2.2⟩
     | freshMutLoanAbs h1 h2 h3 h4 h5 h6 h7 h8 h9 h10 h11 =>
-      simp only [Option.some.injEq, Prod.mk.injEq] at h; rcases h with ⟨rfl, rfl⟩
-      exact ⟨hmono, .freshMutLoanAbs h1 h2 h3 h4 h5 h6 h7 h8 h9 h10 h11⟩
+      simp only [dagPrep_stateRelStepWithEnvOk, h1, h5] at hok'
+      have hval := evalSymValFn?_spec hsglob hok'
+      dsimp only at h; rw [h1] at h; dsimp only at h; rw [h5] at h
+      simp only [Option.some.injEq, Prod.mk.injEq] at h
+      rcases h with ⟨rfl, rfl⟩
+      exact ⟨hmono, .freshMutLoanAbs (fun env => evalSymValFn? krate opaqueAdts ctx Ω env.vals 32 _ _)
+        h1 h2 h3 h4 h5 h6 h7 h8 h9 h10 h11 (fun env a => hval env.vals a)⟩
     | reborrowMutBorAbs h1 h2 h3 h4 h5 h6 h7 h8 h9 h10 =>
       rename_i _ _ _ _ v₀ _ _ ty? ty
+      simp only [dagPrep_stateRelStepWithEnvOk, h1, h4, Bool.and_eq_true] at hok'
       have h4' : ty?.orElse (fun _ => v₀.ty?) = some ty := h4
-      simp only [h1, h4', Option.some.injEq, Prod.mk.injEq] at h; rcases h with ⟨rfl, rfl⟩
-      exact ⟨hmono, .reborrowMutBorAbs h1 h2 h3 h4 h5 h6 h7 h8 h9 h10⟩
+      simp only [h1, h4', Option.some.injEq, Prod.mk.injEq] at h
+      rcases h with ⟨rfl, rfl⟩
+      exact ⟨hmono, .reborrowMutBorAbs h1 h2 h3 h4 h5 h6 h7 hok'.1 h8 h9 h10 hok'.2⟩
     | reborrowMutLoanAbs h1 h2 h3 h4 h5 h6 h7 h8 =>
       simp only [h1, Option.some.injEq, Prod.mk.injEq] at h; rcases h with ⟨rfl, rfl⟩
       exact ⟨hmono, .reborrowMutLoanAbs h1 h2 h3 h4 h5 h6 h7 h8⟩
     | mergeAbs h1 h2 h3 h4 h5 h6 h7 h8 h9 h10 h11 h12 =>
-      simp only [Option.some.injEq, Prod.mk.injEq] at h; rcases h with ⟨rfl, rfl⟩
-      exact ⟨hmono, .mergeAbs (.mergeAbs h1 h2 h3 h4 h5 h6 h7 h8 h9 h10 h11 h12)⟩
+      rename_i A₁ A₂ A_merged
+      have hfNew : ((((Ω.removeAbs A₁.id).removeAbs A₂.id).rewriteParentAll A_merged.id A₁.id).rewriteParentAll
+          A_merged.id A₂.id).dedupParentsAll.AbsIdFresh A_merged.id := by
+        rintro ⟨B, hB, hBid⟩
+        simp only [SymState.dedupParentsAll, SymState.rewriteParentAll, List.mem_map] at hB
+        rcases hB with ⟨B₁, ⟨B₂, ⟨B₃, hB₃, rfl⟩, rfl⟩, rfl⟩
+        exact h7 ⟨B₃, hB₃, hBid⟩
+      have hfind := SymState.findAbs?_pushAbs_self hfNew
+      simp only [dagPrep_stateRelStepWithEnvOk, h1, h2, hstep, hfind, Bool.and_eq_true] at hok'
+      rcases hok' with ⟨⟨⟨⟨⟨⟨hc1, hc2⟩, hc3⟩, hc4⟩, hc5⟩, hc6⟩, hc7⟩
+      have hnonEnd₁ : !A₁.canEnd → A_merged.id = A₁.id ∧ A₂.parents = [] ∧ ∀ B ∈ Ω.abs, A₂.id ∉ B.parents := fun hne => by
+        have hcF : A₁.canEnd = false := by cases hc : A₁.canEnd <;> simp [hc] at hne; rfl
+        rw [hcF] at hc5
+        simp only [Bool.false_or, Bool.and_eq_true, beq_iff_eq, List.isEmpty_iff,
+          List.all_eq_true, Bool.not_eq_true', List.contains_eq_mem, decide_eq_false_iff_not] at hc5
+        exact ⟨hc5.1.1, hc5.1.2, hc5.2⟩
+      have hnonEnd₂ : !A₂.canEnd → A_merged.id = A₂.id ∧ A₁.parents = [] ∧ ∀ B ∈ Ω.abs, A₁.id ∉ B.parents := fun hne => by
+        have hcF : A₂.canEnd = false := by cases hc : A₂.canEnd <;> simp [hc] at hne; rfl
+        rw [hcF] at hc6
+        simp only [Bool.false_or, Bool.and_eq_true, beq_iff_eq, List.isEmpty_iff,
+          List.all_eq_true, Bool.not_eq_true', List.contains_eq_mem, decide_eq_false_iff_not] at hc6
+        exact ⟨hc6.1.1, hc6.1.2, hc6.2⟩
+      simp only [hfind, h1, h2, Option.some.injEq, Prod.mk.injEq] at h
+      rcases h with ⟨rfl, rfl⟩
+      exact ⟨hmono, .mergeAbs h1 h2 (.mergeAbs h1 h2 h3 h4 h5 h6 h7 h8 h9 h10 h11 h12)
+        hc1 hc2 hc3 (by cases hA : A₁.canEnd <;> cases hB : A₂.canEnd <;> simp_all) hnonEnd₁ hnonEnd₂ hc7⟩
     | mergeParentChild h1 h2 h3 h4 h5 h6 h7 h8 h9 h10 h11 h12 h13 h14 h15 =>
-      simp only [Option.some.injEq, Prod.mk.injEq] at h; rcases h with ⟨rfl, rfl⟩
-      exact ⟨hmono, .mergeParentChild (.mergeParentChild h1 h2 h3 h4 h5 h6 h7 h8 h9 h10 h11 h12 h13 h14 h15)⟩
+      rename_i A₁ A₂ A_merged
+      have hfNew : ((((Ω.removeAbs A₁.id).removeAbs A₂.id).rewriteParentAll A_merged.id A₁.id).rewriteParentAll
+          A_merged.id A₂.id).dedupParentsAll.AbsIdFresh A_merged.id := by
+        rintro ⟨B, hB, hBid⟩
+        simp only [SymState.dedupParentsAll, SymState.rewriteParentAll, List.mem_map] at hB
+        rcases hB with ⟨B₁, ⟨B₂, ⟨B₃, hB₃, rfl⟩, rfl⟩, rfl⟩
+        exact h10 ⟨B₃, hB₃, hBid⟩
+      have hfind := SymState.findAbs?_pushAbs_self hfNew
+      simp only [dagPrep_stateRelStepWithEnvOk, h1, h2, hstep, hfind, Bool.and_eq_true] at hok'
+      rcases hok' with ⟨⟨⟨⟨⟨⟨⟨⟨hc1, hc2⟩, hc3⟩, hc4⟩, hc5⟩, hc6⟩, hc7⟩, hc8⟩, hc9⟩
+      have hnonEnd₁ : !A₁.canEnd → A_merged.id = A₁.id ∧ A₂.parents = [] ∧ ∀ B ∈ Ω.abs, A₂.id ∉ B.parents := fun hne => by
+        have hcF : A₁.canEnd = false := by cases hc : A₁.canEnd <;> simp [hc] at hne; rfl
+        rw [hcF] at hc7
+        simp only [Bool.false_or, Bool.and_eq_true, beq_iff_eq, List.isEmpty_iff,
+          List.all_eq_true, Bool.not_eq_true', List.contains_eq_mem, decide_eq_false_iff_not] at hc7
+        exact ⟨hc7.1.1, hc7.1.2, hc7.2⟩
+      have hnonEnd₂ : !A₂.canEnd → A_merged.id = A₂.id ∧ A₁.parents = [] ∧ ∀ B ∈ Ω.abs, A₁.id ∉ B.parents := fun hne => by
+        have hcF : A₂.canEnd = false := by cases hc : A₂.canEnd <;> simp [hc] at hne; rfl
+        rw [hcF] at hc8
+        simp only [Bool.false_or, Bool.and_eq_true, beq_iff_eq, List.isEmpty_iff,
+          List.all_eq_true, Bool.not_eq_true', List.contains_eq_mem, decide_eq_false_iff_not] at hc8
+        exact ⟨hc8.1.1, hc8.1.2, hc8.2⟩
+      simp only [hfind, h1, h2, Option.some.injEq, Prod.mk.injEq] at h
+      rcases h with ⟨rfl, rfl⟩
+      exact ⟨hmono, .mergeParentChild h1 h2 (.mergeParentChild h1 h2 h3 h4 h5 h6 h7 h8 h9 h10 h11 h12 h13 h14 h15)
+        hc1 hc2 hc3 hc4 hc5 (by cases hA : A₁.canEnd <;> cases hB : A₂.canEnd <;> simp_all) hnonEnd₁ hnonEnd₂ hc9⟩
     | substLoan h1 h2 h3 =>
       simp only [Option.some.injEq, Prod.mk.injEq] at h; rcases h with ⟨rfl, rfl⟩
       exact ⟨hmono, .substLoan h1 h2 h3⟩
     | weakenToBot h1 h2 h3 h4 h5 h6 =>
+      rename_i h_hole _ _
       simp only [Option.some.injEq, Prod.mk.injEq] at h; rcases h with ⟨rfl, rfl⟩
-      exact ⟨hmono, .pureStep (.weakenToBot h1 h2 h3 h4 h5 h6) trivial⟩
+      simp only [dagPrep_stateRelStepWithEnvOk, hstep] at hok'
+      cases h_hole with
+      | localHole x C =>
+        simp only [Bool.and_eq_true] at hok'
+        exact ⟨hmono, .pureStep (.weakenToBot h1 h2 h3 h4 h5 h6) trivial
+          ⟨SymState.checkBoxDerefPtrsAlive_sound hok'.1, hok'.2⟩⟩
+      | anonHole u C =>
+        cases C <;> simp only [Bool.and_eq_true, Bool.and_false] at hok' <;> try contradiction
+        exact ⟨hmono, .pureStep (.weakenToBot h1 h2 h3 h4 h5 h6) trivial
+          ⟨SymState.checkBoxDerefPtrsAlive_sound hok'.1, rfl⟩⟩
     | moveToAnon h1 h2 h3 h4 h5 h6 h7 h8 =>
+      rename_i h_hole v _ _
       simp only [Option.some.injEq, Prod.mk.injEq] at h; rcases h with ⟨rfl, rfl⟩
-      exact ⟨hmono, .pureStep (.moveToAnon h1 h2 h3 h4 h5 h6 h7 h8) trivial⟩
+      simp only [dagPrep_stateRelStepWithEnvOk, hstep, h1] at hok'
+      cases h_hole with
+      | localHole x C =>
+        cases C with
+        | hole =>
+          simp only [Bool.and_eq_true, Bool.not_eq_true', Bool.and_true] at hok'
+          refine ⟨hmono, .pureStep (.moveToAnon h1 h2 h3 h4 h5 h6 h7 h8) trivial ?_⟩
+          dsimp only [PureStateRelStepOk]; rw [h1]
+          exact ⟨SymState.checkBoxDerefPtrsAlive_sound hok'.1, rfl, hok'.2.1.1, hok'.2.1.2, Or.inl rfl, hok'.2.2.2⟩
+        | _ =>
+          simp only [Bool.and_eq_true, Bool.not_eq_true', List.isEmpty_iff] at hok'
+          refine ⟨hmono, .pureStep (.moveToAnon h1 h2 h3 h4 h5 h6 h7 h8) trivial ?_⟩
+          dsimp only [PureStateRelStepOk]; rw [h1]
+          exact ⟨SymState.checkBoxDerefPtrsAlive_sound hok'.1, hok'.2.2.1.1, hok'.2.1.1, hok'.2.1.2,
+            Or.inr hok'.2.2.1.2, by simpa [List.isEmpty_iff] using hok'.2.2.2⟩
+      | anonHole u C =>
+        cases C <;> simp only [Bool.and_false] at hok' <;> try contradiction
+        simp only [Bool.and_eq_true, Bool.not_eq_true', Bool.and_true] at hok'
+        refine ⟨hmono, .pureStep (.moveToAnon h1 h2 h3 h4 h5 h6 h7 h8) trivial ?_⟩
+        dsimp only [PureStateRelStepOk]; rw [h1]
+        exact ⟨SymState.checkBoxDerefPtrsAlive_sound hok'.1, rfl, hok'.2.1, hok'.2.2⟩
     | eraseAnon h1 h2 =>
       simp only [Option.some.injEq, Prod.mk.injEq] at h; rcases h with ⟨rfl, rfl⟩
-      exact ⟨hmono, .pureStep (.eraseAnon h1 h2) trivial⟩
+      exact ⟨hmono, .pureStep (.eraseAnon h1 h2) trivial trivial⟩
     | eraseAllAnons h1 =>
       simp only [Option.some.injEq, Prod.mk.injEq] at h; rcases h with ⟨rfl, rfl⟩
-      exact ⟨hmono, .pureStep (.eraseAllAnons h1) trivial⟩
+      exact ⟨hmono, .pureStep (.eraseAllAnons h1) trivial trivial⟩
     | freshSharedLoan h1 h2 h3 h4 h5 h6 h7 h8 h9 h10 h11 =>
       simp only [Option.some.injEq, Prod.mk.injEq] at h; rcases h with ⟨rfl, rfl⟩
-      exact ⟨hmono, .pureStep (.freshSharedLoan h1 h2 h3 h4 h5 h6 h7 h8 h9 h10 h11) trivial⟩
+      simp only [dagPrep_stateRelStepWithEnvOk, h1] at hok'
+      exact ⟨hmono, .freshSharedLoan h1 h2 h3 h4 h5 h6 h7 h8 h9 hok' h10 h11⟩
     | freshSharedBorrow h1 h2 h3 =>
       simp only [Option.some.injEq, Prod.mk.injEq] at h; rcases h with ⟨rfl, rfl⟩
-      exact ⟨hmono, .pureStep (.freshSharedBorrow h1 h2 h3) trivial⟩
+      exact ⟨hmono, .pureStep (.freshSharedBorrow h1 h2 h3) trivial trivial⟩
     | splitProjTuple h1 h2 h3 h4 h5 =>
       simp only [Option.some.injEq, Prod.mk.injEq] at h; rcases h with ⟨rfl, rfl⟩
-      exact ⟨hmono, .pureStep (.splitProjTuple h1 h2 h3 h4 h5) trivial⟩
+      exact ⟨hmono, .pureStep (.splitProjTuple h1 h2 h3 h4 h5) trivial trivial⟩
     | splitProjRegions h1 h2 h3 h4 h5 =>
       simp only [Option.some.injEq, Prod.mk.injEq] at h; rcases h with ⟨rfl, rfl⟩
-      exact ⟨hmono, .pureStep (.splitProjRegions h1 h2 h3 h4 h5) trivial⟩
-    | absEndSharedLoanDrop h1 h2 h3 h4 h5 h6 h7 h8 =>
+      exact ⟨hmono, .pureStep (.splitProjRegions h1 h2 h3 h4 h5) trivial trivial⟩
+    | absEndSharedLoanDrop h1 h2 h3 h4 h5 h6 h7 h8 h9 =>
       simp only [Option.some.injEq, Prod.mk.injEq] at h; rcases h with ⟨rfl, rfl⟩
-      exact ⟨hmono, .pureStep (.absEndSharedLoanDrop h1 h2 h3 h4 h5 h6 h7 h8) trivial⟩
+      exact ⟨hmono, .pureStep (.absEndSharedLoanDrop h1 h2 h3 h4 h5 h6 h7 h8 h9) trivial trivial⟩
     | absEndDupSharedBorrow h1 h2 h3 h4 h5 =>
       simp only [Option.some.injEq, Prod.mk.injEq] at h; rcases h with ⟨rfl, rfl⟩
-      exact ⟨hmono, .pureStep (.absEndDupSharedBorrow h1 h2 h3 h4 h5) trivial⟩
+      exact ⟨hmono, .pureStep (.absEndDupSharedBorrow h1 h2 h3 h4 h5) trivial trivial⟩
     | absPerm h1 h2 h3 =>
       simp only [Option.some.injEq, Prod.mk.injEq] at h; rcases h with ⟨rfl, rfl⟩
-      exact ⟨hmono, .pureStep (.absPerm h1 h2 h3) trivial⟩
+      exact ⟨hmono, .pureStep (.absPerm h1 h2 h3) trivial trivial⟩
     | clearAbs h1 h2 h3 h4 h5 h6 =>
       simp only [Option.some.injEq, Prod.mk.injEq] at h; rcases h with ⟨rfl, rfl⟩
-      exact ⟨hmono, .pureStep (.clearAbs h1 h2 h3 h4 h5 h6) trivial⟩
+      exact ⟨hmono, .clearAbs h1 h2 h3 h4 h5 h6⟩
     | pushEmptyAbs h1 h2 =>
       simp only [Option.some.injEq, Prod.mk.injEq] at h; rcases h with ⟨rfl, rfl⟩
-      exact ⟨hmono, .pureStep (.pushEmptyAbs h1 h2) trivial⟩
+      exact ⟨hmono, .pureStep (.pushEmptyAbs h1 h2) trivial trivial⟩
 
 theorem extractStateRelTracePureITree?_sound {Eff : Effect.{0}} {krate : Crate}
     {opaqueAdts : List TypeDeclId} {fd : FunDecl} (ctx : PolyTyCtx Eff krate fd)
@@ -1633,7 +1817,8 @@ theorem extractBreakPostContITree?_sound {Eff : Effect.{0}} {krate : Crate}
       StaticGlobalSigValid Ω_p sglob →
       extractCont Ω_p = some it_c →
       SymEval krate opaqueAdts ctx sglob dropOracle callOracle argCount Ω_p tgt post it_c)
-    (h : extractBreakPostContITree? krate opaqueAdts ctx Ω_brk extractCont deadLocals fuel = some (Ω_post, it_out)) :
+    (h : extractBreakPostContITree? krate opaqueAdts ctx Ω_brk extractCont deadLocals fuel = some (Ω_post, it_out))
+    (htgt : tgt.isStmtOrStmts = true := by rfl) :
     StaticLoansMono Ω_brk Ω_post ∧
     SymEval krate opaqueAdts ctx sglob dropOracle callOracle argCount Ω_brk tgt post it_out := by
   dsimp only [extractBreakPostContITree?] at h
@@ -1644,7 +1829,7 @@ theorem extractBreakPostContITree?_sound {Eff : Effect.{0}} {krate : Crate}
     rw [hex] at h; simp only [Option.map_eq_some_iff, Prod.mk.injEq] at h
     rcases h with ⟨it_c, hc, rfl, rfl⟩
     obtain ⟨hm, hre, _⟩ := extractBreakPostReorgITree?_sound ctx hsBrk hex
-    exact ⟨hm, .reorgPre hre (hCont Ω' it_c (StaticGlobalSigValid.mono hsBrk hm) hc)⟩
+    exact ⟨hm, .reorgPre hre (hCont Ω' it_c (StaticGlobalSigValid.mono hsBrk hm) hc) htgt⟩
 
 end LoopsAndPostReorg
 
@@ -1911,7 +2096,8 @@ def certifyDagFnFromBodyExtractor? {Eff : Effect.{0}} {krate : Crate} {fd : FunD
         extractBody ctx sb initRes prepRes = some it →
         SymEvalStmtsCharon krate opaqueAdts ctx sglob calleeSpecs.dropOracle calleeSpecs.callOracle
           sb.argCount initRes.state sb.body.statements (SymPost.ofRet prepRes.endState) it →
-        ∀ args env₀, env₀.slots = SlotValMap.empty ctx → env₀.backs = initParamBacks ctx initRes →
+        ∀ args env₀, env₀.innerOrigin = id → env₀.usedOrigins = initRes.state.allLoans →
+          env₀.backs = initParamBacks ctx initRes →
           (∃ hinf : inferSigSlots? krate aliasFuel fd = some initRes.info,
             InitParamEnv krate opaqueAdts ctx sglob initRes.state initRes.info initRes.paramVals
               (cast (by simp only [ParamTuple, hinf]; rfl) args) env₀.vals) →
@@ -2000,7 +2186,8 @@ theorem certifyDagFnFromBodyExtractor?_isSome {Eff : Effect.{0}} {krate : Crate}
         extractBody ctx sb initRes prepRes = some it →
         SymEvalStmtsCharon krate opaqueAdts ctx sglob calleeSpecs.dropOracle calleeSpecs.callOracle
           sb.argCount initRes.state sb.body.statements (SymPost.ofRet prepRes.endState) it →
-        ∀ args env₀, env₀.slots = SlotValMap.empty ctx → env₀.backs = initParamBacks ctx initRes →
+        ∀ args env₀, env₀.innerOrigin = id → env₀.usedOrigins = initRes.state.allLoans →
+          env₀.backs = initParamBacks ctx initRes →
           (∃ hinf : inferSigSlots? krate aliasFuel fd = some initRes.info,
             InitParamEnv krate opaqueAdts ctx sglob initRes.state initRes.info initRes.paramVals
               (cast (by simp only [ParamTuple, hinf]; rfl) args) env₀.vals) →
@@ -2054,7 +2241,8 @@ def certifyDagFnFromSymBodyCert? {Eff : Effect.{0}} {krate : Crate} {fd : FunDec
           sb.argCount initRes.state sb.body.statements (SymPost.ofRet prepRes.endState) it →
         let valOf := fun env : SymExecEnv ctx => evalSymValFn? krate opaqueAdts ctx prepRes.endState env.vals
           (cert.prepFuel + 16) prepRes.contract.retVal prepRes.contract.info.sig.output
-        ∀ args env₀, env₀.slots = SlotValMap.empty ctx → env₀.backs = initParamBacks ctx initRes →
+        ∀ args env₀, env₀.innerOrigin = id → env₀.usedOrigins = initRes.state.allLoans →
+          env₀.backs = initParamBacks ctx initRes →
           (∃ hinf : inferSigSlots? krate aliasFuel fd = some initRes.info,
             InitParamEnv krate opaqueAdts ctx sglob initRes.state initRes.info initRes.paramVals
               (cast (by simp only [ParamTuple, hinf]; rfl) args) env₀.vals) →
@@ -2128,7 +2316,8 @@ def certifyDagDropGlueFromExtractor? {Eff : Effect.{0}} {krate : Crate} {fd : Fu
       ∀ sb it, fd.body = some sb → extractBody ctx sb = some it →
         SymEvalStmtsCharon krate opaqueAdts ctx sglob calleeSpecs.dropOracle calleeSpecs.callOracle
           sb.argCount Ω₀ sb.body.statements (SymPost.ofRet Ω_end) it →
-        ∀ a_self env₀, env₀.slots = SlotValMap.empty ctx → env₀.backs = (fun _ m => pure m) →
+        ∀ a_self env₀, env₀.innerOrigin = id → env₀.usedOrigins = Ω₀.allLoans →
+          env₀.backs = (fun _ _ => pure (SlotValMap.empty ctx)) →
           EvalSymVal krate opaqueAdts ctx sglob Ω₀ env₀.vals v_init ty a_self →
           dropModel tyCarriers constVals layouts dicts a_self =
             (it env₀ >>= fun | .ret _ => pure () | _ => Aeneas.ITree.ub "non-return exit in drop_glue")) :
@@ -2177,7 +2366,8 @@ def certifyDagDropGlueFromCert? {Eff : Effect.{0}} {krate : Crate} {fd : FunDecl
       ∀ sb it, fd.body = some sb → StaticGlobalSigValid Ω₀ sglob →
         SymEvalStmtsCharon krate opaqueAdts ctx sglob calleeSpecs.dropOracle calleeSpecs.callOracle
           sb.argCount Ω₀ sb.body.statements (SymPost.ofRet cert.endState) it →
-        ∀ a_self env₀, env₀.slots = SlotValMap.empty ctx → env₀.backs = (fun _ m => pure m) →
+        ∀ a_self env₀, env₀.innerOrigin = id → env₀.usedOrigins = Ω₀.allLoans →
+          env₀.backs = (fun _ _ => pure (SlotValMap.empty ctx)) →
           EvalSymVal krate opaqueAdts ctx sglob Ω₀ env₀.vals v_init ty a_self →
           dropModel tyCarriers constVals layouts dicts a_self =
             (it env₀ >>= fun | .ret _ => pure () | _ => Aeneas.ITree.ub "non-return exit in drop_glue")) :
@@ -2415,10 +2605,10 @@ private theorem tlcCanaryUnit_hbody :
   simp only [Bool.and_eq_true, Bool.not_eq_true', beq_iff_eq, List.isEmpty_iff] at hfacts
   rcases hfacts with ⟨⟨⟨⟨⟨⟨hloc0, hbdp⟩, _⟩, _⟩, hbdpEnd⟩, _⟩, hbeqEnd, _⟩
   have hprepEnd : prepRes.endState = tlcCanaryPreRetState := SymState.beq_sound hbeqEnd
-  have hevUnit : EvalOperand tlcCanaryCrate [] ctx sglob initRes.state
-      (.Const { kind := .Adt none [], ty := tlcUnitLLBC }) (.tuple []) .unit initRes.state
+  have hevUnit : EvalOperandRange tlcCanaryCrate [] ctx sglob initRes.state.freshSym initRes.state.freshSym
+      initRes.state (.Const { kind := .Adt none [], ty := tlcUnitLLBC }) (.tuple []) .unit initRes.state
       (fun env => pure (env, cast ctx.carrier_unit.symm ())) :=
-    ⟨0, EvalOperandWith.constUnit tlcUnitLLBC⟩
+    EvalOperandRange.constUnit initRes.state.freshSym initRes.state tlcUnitLLBC
   have hres0 := ResolvePlace.loc hloc0
   have hwrite : (SymHole.localHole 0 .hole).write? initRes.state (.tuple []) = some tlcCanaryPreRetState := by
     dsimp only [tlcCanaryPreRetState]
@@ -2441,7 +2631,8 @@ private theorem tlcCanaryUnit_hbody :
       (.Assign { kind := .Local 0, ty := tlcUnitLLBC }
         (.Use (.Const { kind := .Adt none [], ty := tlcUnitLLBC }) false))
       ((SymPost.ofRet prepRes.endState).withNormal prepRes.endState) _ :=
-    SymEval.assign (.use hevUnit) (EvalPlaceExpr.local initRes.state 0 tlcUnitLLBC)
+    SymEval.assign (Nat.le_refl _) (.use hevUnit)
+      (EvalPlaceExprRange.local initRes.state.freshSym initRes.state 0 tlcUnitLLBC)
       ⟨PlaceDerefPrefixInit.of_resolvePlace hres0, .nil _⟩
       hres0 (noAliasedBoxDerefPtr_of_root_ne fun _ hm => by rw [hbdp] at hm; cases hm)
       rfl (by rw [SymHole.read?, hloc0]; rfl) (by cbv) (by cbv) (by cbv)
@@ -2468,7 +2659,7 @@ private example :
       tlcCanaryUnit_extractBody tlcCanaryUnit_hpreCond
       (fun _ _ _ _ _ _ => StaticGlobalSig.empty_valid _ _)
       tlcCanaryUnit_hbody (fun tyCarriers constVals layouts dicts => by
-        intro _adtCodec _copyOracle ctx sglob sb initRes prepRes it _ hinit hprep hex _ args env₀ _ _ _ _
+        intro _adtCodec _copyOracle ctx sglob sb initRes prepRes it _ hinit hprep hex _ args env₀ _ _ _ _ _
         simp only [tlcCanaryUnit_extractBody, Option.some.injEq] at hex; subst hex
         have hfacts := tlcCanaryInitPrep_facts
         rw [hinit] at hfacts; dsimp only at hfacts

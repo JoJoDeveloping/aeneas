@@ -40,20 +40,19 @@ theorem EvalPlaceExpr.ofLocal_eq {Eff : Effect.{0}} {krate : Crate} {opaqueAdts 
     {it : SymExecEnv ctx → ITree (termE ⊕ₑ Eff) (SymExecEnv ctx)}
     (h : EvalPlaceExpr krate opaqueAdts ctx sglob Ω pl (.ofLocal x) Ω' it) :
     Ω' = Ω := by
-  rcases h with ⟨n, hn⟩
+  rcases h with ⟨s₀, s₁, _, n, hn⟩
   cases n with
   | zero => exact False.elim hn
   | succ n' =>
-    have aux : ∀ {evalOp : SymState → Operand → SymVal → (τ : SymTy) → SymState →
+    have aux : ∀ {evalOp : SymId → SymId → SymState → Operand → SymVal → (τ : SymTy) → SymState →
           (SymExecEnv ctx → ITree (termE ⊕ₑ Eff) (SymExecEnv ctx × ctx.carrier τ)) → Prop}
-        {Ω₀ Ω₁ : SymState} {pl₀ : MiniRust.LLBC.Place} {sp : SymPlace}
+        {a b : SymId} {Ω₀ Ω₁ : SymState} {pl₀ : MiniRust.LLBC.Place} {sp : SymPlace}
         {it₀ : SymExecEnv ctx → ITree (termE ⊕ₑ Eff) (SymExecEnv ctx)},
-        EvalPlaceExprWith krate ctx evalOp Ω₀ pl₀ sp Ω₁ it₀ →
+        EvalPlaceExprWithRange krate ctx evalOp a b Ω₀ pl₀ sp Ω₁ it₀ →
         sp = .ofLocal x → Ω₁ = Ω₀ := by
-      intro evalOp Ω₀ Ω₁ pl₀ sp it₀ hpl heq
+      intro evalOp a b Ω₀ Ω₁ pl₀ sp it₀ hpl heq
       cases hpl with
-      | «local» => rfl
-      | global => cases heq
+      | «local» | global => rfl
       | deref | field | index | subslice | ptrMetadata =>
         have hproj := congrArg SymPlace.proj heq
         simp [SymPlace.push, SymPlace.ofLocal] at hproj
@@ -180,18 +179,20 @@ theorem StateWF.symEval_assign {Eff : Effect.{0}} {krate : Crate} {opaqueAdts : 
     {v_new v_old : SymVal} {τ_new : SymTy} {h_dest : SymHole}
     {it_rv : SymExecEnv ctx → ITree (termE ⊕ₑ Eff) (SymExecEnv ctx × ctx.carrier τ_new)}
     {xf_rel : SymExecEnv ctx → ITree (termE ⊕ₑ Eff) (SymExecEnv ctx)}
+    {s₀ s₁ s₂ : SymId}
     (hwf : StateWF krate opaqueAdts ext Ω)
-    (hrv : EvalRval krate opaqueAdts ctx sglob Ω rv v_new τ_new Ω₁ it_rv)
+    (hs₀ : Ω.freshSym ≤ s₀)
+    (hrv : EvalRvalRange krate opaqueAdts ctx sglob s₀ s₁ Ω rv v_new τ_new Ω₁ it_rv)
     (hhyp : EvalRvalWFHyp krate opaqueAdts ctx sglob ext Ω Ω₁ [] rv v_new)
-    (hexpr : EvalPlaceExpr krate opaqueAdts ctx sglob Ω₁ dest sp Ω₂ it_pl)
+    (hexpr : EvalPlaceExprRange krate opaqueAdts ctx sglob s₁ s₂ Ω₁ dest sp Ω₂ it_pl)
     (hread : h_dest.read? Ω₂ = some v_old)
     (hnoLB : v_old.hasNoLoansOrBorrows = true)
     (hwrite : h_dest.write? Ω₂ v_new = some Ω₃)
     (hrel : StateRelWithEnv krate opaqueAdts ctx sglob Ω₃ Ω₄ xf_rel) :
     StateWF krate opaqueAdts ext Ω₃ ∧ StateWF krate opaqueAdts ext Ω₄ := by
   have hwf₁ : StateWFWithPending krate opaqueAdts ext Ω₁ [v_new] :=
-    (StateWFWithPending.nil_iff.mpr hwf).evalRval hrv hhyp
-  have hwf₂ : StateWFWithPending krate opaqueAdts ext Ω₂ [v_new] := hwf₁.evalPlaceExpr hexpr
+    (StateWFWithPending.nil_iff.mpr hwf).evalRvalRange hs₀ hrv hhyp
+  have hwf₂ : StateWFWithPending krate opaqueAdts ext Ω₂ [v_new] := hwf₁.evalPlaceExprRange hexpr
   have hwf₃ : StateWF krate opaqueAdts ext Ω₃ := hwf₂.hole_write_in hread hnoLB hrv.isLoanShr_false hwrite
   exact ⟨hwf₃, hwf₃.stateRelWithEnv hrel⟩
 
@@ -438,8 +439,9 @@ inductive SymEval.StepHyps {Eff : Effect.{0}} {krate : Crate} {opaqueAdts : List
       {v_new v_old : SymVal} {τ_new τ_dest : SymTy} {h_dest : SymHole}
       {it_rv : SymExecEnv ctx → ITree (termE ⊕ₑ Eff) (SymExecEnv ctx × ctx.carrier τ_new)}
       {xf_rel : SymExecEnv ctx → ITree (termE ⊕ₑ Eff) (SymExecEnv ctx)} {post : SymPost}
-      {hrv : EvalRval krate opaqueAdts ctx sglob Ω rv v_new τ_new Ω₁ it_rv}
-      {hexpr : EvalPlaceExpr krate opaqueAdts ctx sglob Ω₁ dest sp Ω₂ it_pl}
+      {s₀ s₁ s₂ : SymId} {hs₀ : Ω.freshSym ≤ s₀}
+      {hrv : EvalRvalRange krate opaqueAdts ctx sglob s₀ s₁ Ω rv v_new τ_new Ω₁ it_rv}
+      {hexpr : EvalPlaceExprRange krate opaqueAdts ctx sglob s₁ s₂ Ω₁ dest sp Ω₂ it_pl}
       {hbounds : PlaceBoundsOk Ω₂ sp} {hres : ResolvePlace Ω₂ sp h_dest}
       {hbox : noAliasedBoxDerefPtr Ω₂ sp = true} {hnotInShr : h_dest.insideLoanShr = false}
       {hread : h_dest.read? Ω₂ = some v_old} {hnoLB : v_old.hasNoLoansOrBorrows = true}
@@ -448,7 +450,7 @@ inductive SymEval.StepHyps {Eff : Effect.{0}} {krate : Crate} {opaqueAdts : List
       {hpost : post.get .cont_normal = some Ω₄}
       {hrel : StateRelWithEnv krate opaqueAdts ctx sglob Ω₃ Ω₄ xf_rel}
       (hhyp : EvalRvalWFHyp krate opaqueAdts ctx sglob ext Ω Ω₁ [] rv v_new) :
-      SymEval.StepHyps ext (.assign hrv hexpr hbounds hres hbox hnotInShr hread hnoLB htyDest htyEq hwrite hpost hrel)
+      SymEval.StepHyps ext (.assign hs₀ hrv hexpr hbounds hres hbox hnotInShr hread hnoLB htyDest htyEq hwrite hpost hrel)
   | setDiscriminant {Ω Ω₁ Ω₂ Ω₃ : SymState} {dest : MiniRust.LLBC.Place} {vid : VariantId}
       {sp : SymPlace} {it_pl : SymExecEnv ctx → ITree (termE ⊕ₑ Eff) (SymExecEnv ctx)}
       {h_dest : SymHole} {v_old : SymVal} {tid : TypeDeclId} {rs : List RegionVar}
@@ -553,7 +555,7 @@ inductive SymEval.StepHyps {Eff : Effect.{0}} {krate : Crate} {opaqueAdts : List
       {hscrut : EvalOperand krate opaqueAdts ctx sglob Ω data.scrutinee v_s (.scalar .Bool) Ω₁ it_s}
       {hbool : v_s = .bool b}
       {hget : branches[switchTargetIdx data.branches data.fallback (fun c =>
-        match constExprMatchInt? c with | some n => (n != 0) == b | none => false)]? = some blk}
+        match constExprMatchInt? krate c with | some n => n == (if b then 1 else 0) | none => false)]? = some blk}
       {hbr : SymEval krate opaqueAdts ctx sglob dropOracle callOracle argCount Ω₁ (.stmts blk.statements) post it_br}
       (hbr_wf : SymEval.StepHyps ext hbr) :
       SymEval.StepHyps ext (.switchConcreteBool hscrut hbool hget hbr)
@@ -562,9 +564,9 @@ inductive SymEval.StepHyps {Eff : Effect.{0}} {krate : Crate} {opaqueAdts : List
       {it_T it_F : SymExecEnv ctx → ITree (termE ⊕ₑ Eff) (SymExitVal (SymExecEnv ctx))}
       {hscrut : EvalOperand krate opaqueAdts ctx sglob Ω data.scrutinee (.sym σ (.scalar .Bool)) (.scalar .Bool) Ω₁ it_s}
       {hgetT : branches[switchTargetIdx data.branches data.fallback (fun c =>
-        match constExprMatchInt? c with | some n => n != 0 | none => false)]? = some blkT}
+        match constExprMatchInt? krate c with | some n => n == 1 | none => false)]? = some blkT}
       {hgetF : branches[switchTargetIdx data.branches data.fallback (fun c =>
-        match constExprMatchInt? c with | some n => n == 0 | none => false)]? = some blkF}
+        match constExprMatchInt? krate c with | some n => n == 0 | none => false)]? = some blkF}
       {hbrT : SymEval krate opaqueAdts ctx sglob dropOracle callOracle argCount Ω₁ (.stmts blkT.statements) post it_T}
       {hbrF : SymEval krate opaqueAdts ctx sglob dropOracle callOracle argCount Ω₁ (.stmts blkF.statements) post it_F}
       (hbrT_wf : SymEval.StepHyps ext hbrT) (hbrF_wf : SymEval.StepHyps ext hbrF) :
@@ -575,7 +577,7 @@ inductive SymEval.StepHyps {Eff : Effect.{0}} {krate : Crate} {opaqueAdts : List
       {k : Int} {blk : Block} {post : SymPost}
       {it_k it_rest : SymExecEnv ctx → ITree (termE ⊕ₑ Eff) (SymExitVal (SymExecEnv ctx))}
       {restArms : List (Int × (SymExecEnv ctx → ITree (termE ⊕ₑ Eff) (SymExitVal (SymExecEnv ctx))))}
-      {hk : constExprMatchInt? c = some k} {hblk : allBranches[brIdx]? = some blk}
+      {hk : constExprMatchInt? krate c = some k} {hblk : allBranches[brIdx]? = some blk}
       {hbr : SymEval krate opaqueAdts ctx sglob dropOracle callOracle argCount Ω₁ (.stmts blk.statements) post it_k}
       {hrest : SymEval krate opaqueAdts ctx sglob dropOracle callOracle argCount Ω₁ (.intArms rest allBranches restArms) post it_rest}
       (hbr_wf : SymEval.StepHyps ext hbr) (hrest_wf : SymEval.StepHyps ext hrest) :
@@ -598,7 +600,7 @@ inductive SymEval.StepHyps {Eff : Effect.{0}} {krate : Crate} {opaqueAdts : List
       {hbounds : PlaceBoundsOk Ω₁ sp} {hres : ResolvePlaceRead Ω₁ sp t}
       {hread : ReadTargetVal krate opaqueAdts ctx sglob Ω₁ t (.variant tyId vid disc fs) adtTy}
       {hget : branches[switchTargetIdx data.branches data.fallback (fun c =>
-        match constExprMatchInt? c with | some n => n == disc | none => false)]? = some blk}
+        match constExprMatchInt? krate c with | some n => n == disc | none => false)]? = some blk}
       {hbr : SymEval krate opaqueAdts ctx sglob dropOracle callOracle argCount Ω₁ (.stmts blk.statements) post it_br}
       (hbr_wf : SymEval.StepHyps ext hbr) :
       SymEval.StepHyps ext (.switchEnumConcrete hcopy hexpr hbounds hres hread hget hbr)
@@ -609,7 +611,7 @@ inductive SymEval.StepHyps {Eff : Effect.{0}} {krate : Crate} {opaqueAdts : List
       {it_br it_rest : SymExecEnv ctx → ITree (termE ⊕ₑ Eff) (SymExitVal (SymExecEnv ctx))}
       {restArms : List (Int × (List (Σ τ : SymTy, ctx.carrier τ) → SymExecEnv ctx → ITree (termE ⊕ₑ Eff) (SymExitVal (SymExecEnv ctx))))}
       {hblk : allBranches[switchTargetIdx dataBranches fallback (fun c =>
-        match constExprMatchInt? c with | some n => n == br.disc | none => false)]? = some blk}
+        match constExprMatchInt? krate c with | some n => n == br.disc | none => false)]? = some blk}
       {hbr : SymEval krate opaqueAdts ctx sglob dropOracle callOracle argCount br.state (.stmts blk.statements) post it_br}
       {hrest : SymEval krate opaqueAdts ctx sglob dropOracle callOracle argCount Ω (.enumArms rest dataBranches fallback allBranches restArms) post it_rest}
       (hbr_wf : SymEval.StepHyps ext hbr) (hrest_wf : SymEval.StepHyps ext hrest) :
@@ -702,22 +704,25 @@ inductive SymEval.StepHyps {Eff : Effect.{0}} {krate : Crate} {opaqueAdts : List
       {it : SymExecEnv ctx → ITree (termE ⊕ₑ Eff) (SymExitVal (SymExecEnv ctx))}
       {hreorg : ReorgWithEnv krate opaqueAdts ctx sglob Ω Ω' xf}
       {hrest : SymEval krate opaqueAdts ctx sglob dropOracle callOracle argCount Ω' tgt post it}
+      {htgt : tgt.isStmtOrStmts = true}
       (hrest_wf : SymEval.StepHyps ext hrest) :
-      SymEval.StepHyps ext (.reorgPre hreorg hrest)
+      SymEval.StepHyps ext (.reorgPre hreorg hrest htgt)
   | stateRelPre {Ω Ω' : SymState} {tgt : SymEvalTarget ctx} {post : SymPost}
       {xf : SymExecEnv ctx → ITree (termE ⊕ₑ Eff) (SymExecEnv ctx)}
       {it : SymExecEnv ctx → ITree (termE ⊕ₑ Eff) (SymExitVal (SymExecEnv ctx))}
       {hrel : StateRelWithEnv krate opaqueAdts ctx sglob Ω Ω' xf}
       {hrest : SymEval krate opaqueAdts ctx sglob dropOracle callOracle argCount Ω' tgt post it}
+      {htgt : tgt.isStmtOrStmts = true}
       (hrest_wf : SymEval.StepHyps ext hrest) :
-      SymEval.StepHyps ext (.stateRelPre hrel hrest)
+      SymEval.StepHyps ext (.stateRelPre hrel hrest htgt)
   | postWeaken {Ω : SymState} {tgt : SymEvalTarget ctx} {post₁ post₂ : SymPost}
       {xf : SymOutcome → SymExecEnv ctx → ITree (termE ⊕ₑ Eff) (SymExecEnv ctx)}
       {it : SymExecEnv ctx → ITree (termE ⊕ₑ Eff) (SymExitVal (SymExecEnv ctx))}
       {hbody : SymEval krate opaqueAdts ctx sglob dropOracle callOracle argCount Ω tgt post₁ it}
       {hweak : SymPostRefines krate opaqueAdts ctx sglob post₁ post₂ xf}
+      {htgt : tgt.isStmtOrStmts = true}
       (hbody_wf : SymEval.StepHyps ext hbody) :
-      SymEval.StepHyps ext (.postWeaken hbody hweak)
+      SymEval.StepHyps ext (.postWeaken hbody hweak htgt)
 
 /-- Target-indexed input `StateWF` invariant for `SymEval`:
     `StateWF Ω` for `.stmt`/`.stmts`/`.intArms`, and `∀ br ∈ rem, StateWF br.state` for `.enumArms`. -/
@@ -762,8 +767,8 @@ theorem SymEval.stateWF_reaches {Eff : Effect.{0}} {krate : Crate} {opaqueAdts :
   induction hsafe with
   | assign hhyp =>
     intro hwf
-    have hassignWF := StateWF.symEval_assign hwf ‹EvalRval _ _ _ _ _ _ _ _ _ _› hhyp
-      ‹EvalPlaceExpr _ _ _ _ _ _ _ _ _› ‹SymHole.read? _ _ = some _›
+    have hassignWF := StateWF.symEval_assign hwf ‹_› ‹EvalRvalRange _ _ _ _ _ _ _ _ _ _ _ _› hhyp
+      ‹EvalPlaceExprRange _ _ _ _ _ _ _ _ _ _ _› ‹SymHole.read? _ _ = some _›
       ‹SymVal.hasNoLoansOrBorrows _ = true› ‹SymHole.write? _ _ _ = some _›
       ‹StateRelWithEnv _ _ _ _ _ _ _›
     exact ⟨(· = .cont_normal), fun o ho => ho ▸ ⟨_, ‹SymPost.get _ .cont_normal = some _›, hassignWF.2⟩⟩
@@ -969,8 +974,8 @@ private theorem symEval_reaches_nonempty {Eff : Effect.{0}} {krate : Crate}
   induction hsafe with
   | assign hhyp =>
     intro hwf _
-    have hassignWF := StateWF.symEval_assign hwf ‹EvalRval _ _ _ _ _ _ _ _ _ _› hhyp
-      ‹EvalPlaceExpr _ _ _ _ _ _ _ _ _› ‹SymHole.read? _ _ = some _›
+    have hassignWF := StateWF.symEval_assign hwf ‹_› ‹EvalRvalRange _ _ _ _ _ _ _ _ _ _ _ _› hhyp
+      ‹EvalPlaceExprRange _ _ _ _ _ _ _ _ _ _ _› ‹SymHole.read? _ _ = some _›
       ‹SymVal.hasNoLoansOrBorrows _ = true› ‹SymHole.write? _ _ _ = some _›
       ‹StateRelWithEnv _ _ _ _ _ _ _›
     exact ⟨(· = .cont_normal), ⟨.cont_normal, rfl⟩,
@@ -1188,14 +1193,15 @@ private example {Eff : Effect.{0}} {fd : FunDecl} {ctx : PolyTyCtx Eff stmtCanCr
     ∃ it, SymEvalStmtsCharon stmtCanCrate [] ctx sglob dropOracle callOracle 1 Ω₀ ss (SymPost.ofRet Ω_ret) it ∧
       StateWF stmtCanCrate [] ext Ω_ret := by
   intro Ω₀ Ω_ret pl0 ss
-  have hev : EvalOperand stmtCanCrate [] ctx sglob Ω₀
+  have hev : EvalOperandRange stmtCanCrate [] ctx sglob Ω₀.freshSym Ω₀.freshSym Ω₀
       (.Const { kind := .Bool true, ty := .Scalar .Bool }) (.bool true) (.scalar .Bool) Ω₀
-      (fun env => pure (env, cast ctx.carrier_bool.symm true)) := ⟨0, EvalOperandWith.constBool true (.Scalar .Bool)⟩
+      (fun env => pure (env, cast ctx.carrier_bool.symm true)) :=
+    ⟨0, EvalOperandWithRange.constBool (Nat.le_refl _) true (.Scalar .Bool) rfl⟩
   have hres0 : ResolvePlace Ω₀ (.ofLocal 0) (.localHole 0 .hole) := ResolvePlace.loc (by cbv)
   let hassign : SymEvalStmt stmtCanCrate [] ctx sglob dropOracle callOracle 1 Ω₀
       (.Assign pl0 (.Use (.Const { kind := .Bool true, ty := .Scalar .Bool }) false))
       ((SymPost.ofRet Ω_ret).withNormal Ω_ret) _ :=
-    SymEval.assign (.use hev) (EvalPlaceExpr.local Ω₀ 0 (.Scalar .Bool))
+    SymEval.assign (Nat.le_refl _) (.use hev) (EvalPlaceExprRange.local Ω₀.freshSym Ω₀ 0 (.Scalar .Bool))
       ⟨PlaceDerefPrefixInit.of_resolvePlace hres0, .nil _⟩ hres0 (by cbv) rfl (by cbv) (by cbv)
       (by cbv) (by cbv) (by dsimp only [Ω₀, Ω_ret, SymHole.write?, SymValCtx.plug]; cbv) rfl
       (.nil Ω_ret (SymState.boxDerefPtrsAlive_of_nil (by cbv)))
@@ -1206,7 +1212,8 @@ private example {Eff : Effect.{0}} {fd : FunDecl} {ctx : PolyTyCtx Eff stmtCanCr
     SymEval.cons hassign (SymEval.consDiverge (ss := []) hret)
   have hsafe_assign : SymEval.StepHyps ext hassign :=
     SymEval.StepHyps.assign (dropOracle := dropOracle) (callOracle := callOracle) (argCount := 1)
-      (hrv := .use hev) (hexpr := EvalPlaceExpr.local Ω₀ 0 (.Scalar .Bool))
+      (hs₀ := Nat.le_refl _) (hrv := .use hev)
+      (hexpr := EvalPlaceExprRange.local Ω₀.freshSym Ω₀ 0 (.Scalar .Bool))
       (hbounds := ⟨PlaceDerefPrefixInit.of_resolvePlace hres0, .nil _⟩) (hres := hres0)
       (hbox := (by cbv)) (hnotInShr := rfl) (hread := (by cbv)) (hnoLB := (by cbv))
       (htyDest := (by cbv)) (htyEq := (by cbv))

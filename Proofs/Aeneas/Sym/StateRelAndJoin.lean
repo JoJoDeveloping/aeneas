@@ -177,6 +177,22 @@ theorem SymVal.isShrDropVal_imp_hasNoLoans (v : SymVal) (h : v.isShrDropVal = tr
     simp only [SymVal.hasLoans, List.any_eq_false, List.mem_attach, true_implies, Bool.not_eq_true]
     intro ⟨f, hf⟩; exact ih f hf (h ⟨f, hf⟩)
 
+def SymVal.containsBorrowShr (ℓ : LLBC.Loan) : SymVal → Bool
+  | .borrowShr ℓ' _ => ℓ == ℓ'
+  | .borrowMut _ inner | .loanShr _ inner | .box inner => inner.containsBorrowShr ℓ
+  | .tuple fs | .variant _ _ _ fs | .array _ fs | .slice _ fs =>
+    fs.attach.any fun ⟨f, hf⟩ => have := list_mem_sizeOf_lt hf; f.containsBorrowShr ℓ
+  | _ => false
+termination_by v => sizeOf v
+
+def SymVal.hasAnySymB : SymVal → Bool
+  | .symB _ _ => true
+  | .borrowMut _ inner | .loanShr _ inner | .box inner => inner.hasAnySymB
+  | .tuple fs | .variant _ _ _ fs | .array _ fs | .slice _ fs =>
+    fs.attach.any fun ⟨f, hf⟩ => have := list_mem_sizeOf_lt hf; f.hasAnySymB
+  | _ => false
+termination_by v => sizeOf v
+
 end TypeAndValHelpers
 
 section StateBoolHelpers
@@ -189,10 +205,25 @@ def isBorrowMut : AbsProjEntry → Bool | .borrowMut _ _ => true | _ => false
 def isLoanShr : AbsProjEntry → Bool | .loanShr _ _ => true | _ => false
 def isBorrowShr : AbsProjEntry → Bool | .borrowShr _ _ => true | _ => false
 def isSymProj : AbsProjEntry → Bool | .symProj _ _ _ _ => true | _ => false
+
+def containsBorrowShr (ℓ : LLBC.Loan) : AbsProjEntry → Bool
+  | .borrowShr ℓ' _ => ℓ == ℓ'
+  | .borrowMut _ v | .loanShr _ v => v.containsBorrowShr ℓ
+  | _ => false
+
+def hasAnySymB : AbsProjEntry → Bool
+  | .projLoans _ _ _ | .projBorrows _ _ _ | .symProj _ _ _ _ => true
+  | .borrowMut _ v | .loanShr _ v => v.hasAnySymB
+  | _ => false
 end AbsProjEntry
+
+namespace RegionAbs
+def containsBorrowShr (ℓ : LLBC.Loan) (A : RegionAbs) : Bool := A.entries.any (·.containsBorrowShr ℓ)
+end RegionAbs
 
 namespace LocalSlot
 def containsSymB (σ : SymId) : LocalSlot → Bool | .dead _ => false | .live v => v.containsSymB σ
+def containsBorrowShr (ℓ : LLBC.Loan) : LocalSlot → Bool | .dead _ => false | .live v => v.containsBorrowShr ℓ
 end LocalSlot
 
 namespace SymHole
@@ -218,6 +249,24 @@ def hasSymB (Ω : SymState) (σ : SymId) : Bool :=
   Ω.abs.any (fun A => A.containsSymB σ)
 
 def hasAbsId (Ω : SymState) (aid : AbsId) : Bool := Ω.abs.any (fun A => A.id == aid)
+
+def containsBorrowShr (Ω : SymState) (ℓ : LLBC.Loan) : Prop :=
+  (∃ x v, Ω.getLocal? x = some (.live v) ∧ v.containsBorrowShr ℓ = true) ∨
+  (∃ u v, Ω.getAnon? u = some v ∧ v.containsBorrowShr ℓ = true) ∨
+  (∃ A ∈ Ω.abs, A.containsBorrowShr ℓ = true)
+
+def hasBorrowShr (Ω : SymState) (ℓ : LLBC.Loan) : Bool :=
+  Ω.locals.toList.any (fun (_, s) => s.containsBorrowShr ℓ) ||
+  Ω.anons.toList.any (fun (_, v) => v.containsBorrowShr ℓ) ||
+  Ω.abs.any (fun A => A.containsBorrowShr ℓ)
+
+def hasSymBOrProjBorrows (Ω : SymState) : Bool :=
+  Ω.locals.toList.any (fun (_, s) => match s with | .dead _ => false | .live v => v.hasAnySymB) ||
+  Ω.anons.toList.any (fun (_, v) => v.hasAnySymB) ||
+  Ω.abs.any (fun A => A.entries.any fun
+    | .projBorrows _ _ _ => true
+    | .borrowMut _ v | .loanShr _ v => v.hasAnySymB
+    | _ => false)
 
 def beq (Ω₁ Ω₂ : SymState) : Bool :=
   (Ω₁.locals.toList == Ω₂.locals.toList) && (Ω₁.anons.toList == Ω₂.anons.toList) &&
@@ -266,6 +315,12 @@ theorem hasLoanShr_iff_containsLoanShr (Ω : SymState) (ℓ : LLBC.Loan) :
 
 theorem hasBorrowShrRes_iff_containsBorrowShrRes (Ω : SymState) (ℓ : LLBC.Loan) :
     Ω.hasBorrowShrRes ℓ = true ↔ Ω.containsBorrowShrRes ℓ := hasBorrowShrRes_eq_true_iff Ω ℓ
+
+theorem hasBorrowShr_iff_containsBorrowShr (Ω : SymState) (ℓ : LLBC.Loan) :
+    Ω.hasBorrowShr ℓ = true ↔ Ω.containsBorrowShr ℓ := by
+  have hloc := loc_any_iff Ω (SymVal.containsBorrowShr ℓ) (LocalSlot.containsBorrowShr ℓ) (fun _ => rfl) (fun _ => rfl)
+  have han := anon_any_iff Ω (SymVal.containsBorrowShr ℓ)
+  simp only [hasBorrowShr, containsBorrowShr, Bool.or_eq_true, hloc, han, List.any_eq_true, or_assoc]
 
 theorem hasSym_iff_containsSym (Ω : SymState) (σ : SymId) :
     Ω.hasSym σ = true ↔ Ω.containsSym σ := by
@@ -655,6 +710,9 @@ private def toAbsListAux (nextId : AbsId) (regions : List RegionVar)
       | none => none
     | none => none
 
+private def toAbsMutEntryTy (inner : SymVal) (ty : SymTy) : SymTy :=
+  match inner with | .borrowMut _ _ => ty.eraseAllRegions | _ => ty
+
 /-- Computable `ToAbs` converter threading a monotonically increasing fresh `AbsId` counter
     and an optional `SymTy` hint for `.variant` / `.tuple` / `.borrowMut` decomposition. -/
 def toAbs? (krate : Crate) (opaqueAdts : List TypeDeclId := [])
@@ -682,7 +740,7 @@ def toAbs? (krate : Crate) (opaqueAdts : List TypeDeclId := [])
       | some ty =>
         if valMatchesErasedTy krate opaqueAdts inner ty then
           (toAbs? krate opaqueAdts (nextId + 1) regions inner (some ty)).map fun (As, nextId') =>
-            ([{ id := nextId, regions, entries := .borrowMut ℓ (.ignored ty) :: As.flatMap RegionAbs.entries }], nextId')
+            ([{ id := nextId, regions, entries := .borrowMut ℓ (.ignored (toAbsMutEntryTy inner ty)) :: As.flatMap RegionAbs.entries }], nextId')
         else none
       | none => none
     | .symB σ ty =>
@@ -761,6 +819,400 @@ private theorem toAbsListAux_spec {krate : Crate} {opaqueAdts : List TypeDeclId}
         · exact ⟨(hrng₁ a ha₁).1, Nat.lt_of_lt_of_le (hrng₁ a ha₁).2 hleR⟩
         · exact ⟨Nat.le_trans hle₁ (hrngR a ha₂).1, (hrngR a ha₂).2⟩
 
+private theorem sr_map_attach_eq {α β : Type _} (xs : List α) (f : α → β) :
+    (xs.attach.map fun ⟨x, _⟩ => f x) = xs.map f := by
+  induction xs with
+  | nil => rfl
+  | cons x xs ih => simp only [List.attach_cons, List.map_cons, List.map_map, Function.comp_def]; exact congrArg (f x :: ·) ih
+
+private theorem sr_map_attach_snd_eq {α β γ : Type _} (xs : List (α × β)) (f : β → γ) :
+    (xs.attach.map fun ⟨⟨a, b⟩, _⟩ => (a, f b)) = xs.map fun (a, b) => (a, f b) := by
+  induction xs with
+  | nil => rfl
+  | cons p xs ih => simp only [List.attach_cons, List.map_cons, List.map_map, Function.comp_def]; exact congrArg ((p.1, f p.2) :: ·) ih
+
+private def SymTraitRef.eraseAllRegions (tr : SymTraitRef) : SymTraitRef :=
+  tr.substRegion (fun _ => .erased)
+
+mutual
+  private theorem eraseAllRegions_tr_idem (tr : SymTraitRef) :
+      tr.eraseAllRegions.eraseAllRegions = tr.eraseAllRegions := by
+    cases tr with
+    | clause _ | selfId => simp [SymTraitRef.eraseAllRegions, SymTraitRef.substRegion]
+    | parentClause b _ =>
+      dsimp only [SymTraitRef.eraseAllRegions]; rw [SymTraitRef.substRegion, SymTraitRef.substRegion]
+      exact congrArg (SymTraitRef.parentClause · _) (eraseAllRegions_tr_idem b)
+    | itemClause b _ _ =>
+      dsimp only [SymTraitRef.eraseAllRegions]; rw [SymTraitRef.substRegion, SymTraitRef.substRegion]
+      exact congrArg (fun x => SymTraitRef.itemClause x _ _) (eraseAllRegions_tr_idem b)
+    | traitImpl id rs ts cs trs =>
+      simp only [SymTraitRef.eraseAllRegions, SymTraitRef.substRegion, sr_map_attach_eq, List.map_map, Function.comp_def]
+      exact congr (congrArg (fun x => SymTraitRef.traitImpl id (rs.map fun _ => .erased) x cs)
+        (List.map_congr_left fun t ht => have := @SymTraitRef.mem_traitImpl_types_sizeOf_lt id rs ts cs trs t ht; eraseAllRegions_ty_idem t))
+        (List.map_congr_left fun r hr => have := @SymTraitRef.mem_traitImpl_traitRefs_sizeOf_lt id rs ts cs trs r hr; eraseAllRegions_tr_idem r)
+    | builtinOrAuto tid assocTys =>
+      simp only [SymTraitRef.eraseAllRegions, SymTraitRef.substRegion, sr_map_attach_snd_eq, List.map_map, Function.comp_def]
+      congr 1; refine List.map_congr_left fun ⟨a, t⟩ ht => ?_
+      have h1 := SymTraitRef.mem_builtinOrAuto_assocTys_sizeOf_lt (tid := tid) ht
+      have : sizeOf t < 1 + tid + sizeOf assocTys := by simp only [SymTraitRef.builtinOrAuto.sizeOf_spec] at h1; exact h1
+      exact Prod.ext rfl (eraseAllRegions_ty_idem t)
+  termination_by sizeOf tr
+
+  private theorem eraseAllRegions_ty_idem (t : SymTy) :
+      t.eraseAllRegions.eraseAllRegions = t.eraseAllRegions := by
+    cases t with
+    | scalar _ | typeVar _ | never => simp [SymTy.eraseAllRegions, SymTy.substRegion]
+    | fnDef _ _ => simp [SymTy.eraseAllRegions, SymTy.substRegion, List.map_map, Function.comp_def]
+    | tuple elems =>
+      simp only [SymTy.eraseAllRegions, SymTy.substRegion, sr_map_attach_eq, List.map_map, Function.comp_def]
+      congr 1; exact List.map_congr_left fun e he => have := SymTy.mem_tuple_sizeOf_lt he; eraseAllRegions_ty_idem e
+    | array e _ =>
+      dsimp only [SymTy.eraseAllRegions]; rw [SymTy.substRegion, SymTy.substRegion]
+      exact congrArg (SymTy.array · _) (eraseAllRegions_ty_idem e)
+    | slice e =>
+      dsimp only [SymTy.eraseAllRegions]; rw [SymTy.substRegion, SymTy.substRegion]
+      exact congrArg SymTy.slice (eraseAllRegions_ty_idem e)
+    | box e =>
+      dsimp only [SymTy.eraseAllRegions]; rw [SymTy.substRegion, SymTy.substRegion]
+      exact congrArg SymTy.box (eraseAllRegions_ty_idem e)
+    | ref _ e _ =>
+      dsimp only [SymTy.eraseAllRegions]; rw [SymTy.substRegion, SymTy.substRegion]
+      exact congrArg (fun x => SymTy.ref .erased x _) (eraseAllRegions_ty_idem e)
+    | rawPtr e _ =>
+      dsimp only [SymTy.eraseAllRegions]; rw [SymTy.substRegion, SymTy.substRegion]
+      exact congrArg (SymTy.rawPtr · _) (eraseAllRegions_ty_idem e)
+    | pattern e _ =>
+      dsimp only [SymTy.eraseAllRegions]; rw [SymTy.substRegion, SymTy.substRegion]
+      exact congrArg (SymTy.pattern · _) (eraseAllRegions_ty_idem e)
+    | fnPtr inputs output =>
+      simp only [SymTy.eraseAllRegions, SymTy.substRegion, sr_map_attach_eq, List.map_map, Function.comp_def]
+      exact congr (congrArg SymTy.fnPtr (List.map_congr_left fun e he =>
+        have := @SymTy.mem_fnPtr_inputs_sizeOf_lt inputs output e he; eraseAllRegions_ty_idem e)) (eraseAllRegions_ty_idem output)
+    | adt id rs ts cs trs =>
+      simp only [SymTy.eraseAllRegions, SymTy.substRegion, sr_map_attach_eq, List.map_map, Function.comp_def]
+      exact congr (congrArg (fun x => SymTy.adt id (rs.map fun _ => .erased) x cs)
+        (List.map_congr_left fun e he => have := @SymTy.mem_adt_types_sizeOf_lt id rs ts cs trs e he; eraseAllRegions_ty_idem e))
+        (List.map_congr_left fun r hr => have := @SymTy.mem_adt_traitRefs_sizeOf_lt id rs ts cs trs r hr; eraseAllRegions_tr_idem r)
+    | traitType tr _ =>
+      dsimp only [SymTy.eraseAllRegions]; rw [SymTy.substRegion, SymTy.substRegion]
+      exact congrArg (SymTy.traitType · _) (eraseAllRegions_tr_idem tr)
+  termination_by sizeOf t
+end
+
+mutual
+  private theorem eraseAllRegions_tr_substGenerics (rs : List RegionVar) (ts : List SymTy) (trs : List SymTraitRef)
+      (tr : SymTraitRef) :
+      (tr.substGenerics (rs.map fun _ => .erased) (ts.map SymTy.eraseAllRegions) (trs.map SymTraitRef.eraseAllRegions)).eraseAllRegions =
+        (tr.substGenerics rs ts trs).eraseAllRegions := by
+    cases tr with
+    | clause cid =>
+      simp only [SymTraitRef.substGenerics, List.getElem?_map]
+      cases trs[cid]? with
+      | none => simp [SymTraitRef.eraseAllRegions, SymTraitRef.substRegion]
+      | some v => exact eraseAllRegions_tr_idem v
+    | selfId => simp [SymTraitRef.substGenerics, SymTraitRef.eraseAllRegions, SymTraitRef.substRegion]
+    | parentClause b _ =>
+      dsimp only [SymTraitRef.eraseAllRegions]; rw [SymTraitRef.substGenerics, SymTraitRef.substGenerics, SymTraitRef.substRegion, SymTraitRef.substRegion]
+      exact congrArg (SymTraitRef.parentClause · _) (eraseAllRegions_tr_substGenerics rs ts trs b)
+    | itemClause b _ _ =>
+      dsimp only [SymTraitRef.eraseAllRegions]; rw [SymTraitRef.substGenerics, SymTraitRef.substGenerics, SymTraitRef.substRegion, SymTraitRef.substRegion]
+      exact congrArg (fun x => SymTraitRef.itemClause x _ _) (eraseAllRegions_tr_substGenerics rs ts trs b)
+    | traitImpl id rs' ts' cs' trs' =>
+      simp only [SymTraitRef.substGenerics, SymTraitRef.eraseAllRegions, SymTraitRef.substRegion, sr_map_attach_eq, List.map_map, Function.comp_def]
+      exact congr (congrArg (fun x => SymTraitRef.traitImpl id (rs'.map fun _ => .erased) x cs')
+        (List.map_congr_left fun t ht => have := @SymTraitRef.mem_traitImpl_types_sizeOf_lt id rs' ts' cs' trs' t ht; eraseAllRegions_ty_substGenerics rs ts trs t))
+        (List.map_congr_left fun r hr => have := @SymTraitRef.mem_traitImpl_traitRefs_sizeOf_lt id rs' ts' cs' trs' r hr; eraseAllRegions_tr_substGenerics rs ts trs r)
+    | builtinOrAuto tid assocTys =>
+      simp only [SymTraitRef.substGenerics, SymTraitRef.eraseAllRegions, SymTraitRef.substRegion, sr_map_attach_snd_eq, List.map_map, Function.comp_def]
+      congr 1; refine List.map_congr_left fun ⟨a, t⟩ ht => ?_
+      have h1 := SymTraitRef.mem_builtinOrAuto_assocTys_sizeOf_lt (tid := tid) ht
+      have : sizeOf t < 1 + tid + sizeOf assocTys := by simp only [SymTraitRef.builtinOrAuto.sizeOf_spec] at h1; exact h1
+      exact Prod.ext rfl (eraseAllRegions_ty_substGenerics rs ts trs t)
+  termination_by sizeOf tr
+
+  private theorem eraseAllRegions_ty_substGenerics (rs : List RegionVar) (ts : List SymTy) (trs : List SymTraitRef)
+      (t : SymTy) :
+      (t.substGenerics (rs.map fun _ => .erased) (ts.map SymTy.eraseAllRegions) (trs.map SymTraitRef.eraseAllRegions)).eraseAllRegions =
+        (t.substGenerics rs ts trs).eraseAllRegions := by
+    cases t with
+    | scalar _ | never => simp [SymTy.substGenerics, SymTy.eraseAllRegions, SymTy.substRegion]
+    | fnDef _ _ => simp [SymTy.substGenerics, SymTy.eraseAllRegions, SymTy.substRegion, List.map_map, Function.comp_def]
+    | typeVar vid =>
+      simp only [SymTy.substGenerics, List.getElem?_map]
+      cases ts[vid]? with
+      | none => simp [SymTy.eraseAllRegions, SymTy.substRegion]
+      | some v => exact eraseAllRegions_ty_idem v
+    | tuple elems =>
+      simp only [SymTy.substGenerics, SymTy.eraseAllRegions, SymTy.substRegion, sr_map_attach_eq, List.map_map, Function.comp_def]
+      congr 1; exact List.map_congr_left fun e he => have := SymTy.mem_tuple_sizeOf_lt he; eraseAllRegions_ty_substGenerics rs ts trs e
+    | array e _ =>
+      dsimp only [SymTy.eraseAllRegions]; rw [SymTy.substGenerics, SymTy.substGenerics, SymTy.substRegion, SymTy.substRegion]
+      exact congrArg (SymTy.array · _) (eraseAllRegions_ty_substGenerics rs ts trs e)
+    | slice e =>
+      dsimp only [SymTy.eraseAllRegions]; rw [SymTy.substGenerics, SymTy.substGenerics, SymTy.substRegion, SymTy.substRegion]
+      exact congrArg SymTy.slice (eraseAllRegions_ty_substGenerics rs ts trs e)
+    | box e =>
+      dsimp only [SymTy.eraseAllRegions]; rw [SymTy.substGenerics, SymTy.substGenerics, SymTy.substRegion, SymTy.substRegion]
+      exact congrArg SymTy.box (eraseAllRegions_ty_substGenerics rs ts trs e)
+    | ref ρ e _ =>
+      dsimp only [SymTy.eraseAllRegions]; rw [SymTy.substGenerics, SymTy.substGenerics, SymTy.substRegion, SymTy.substRegion]
+      exact congrArg (fun x => SymTy.ref .erased x _) (eraseAllRegions_ty_substGenerics rs ts trs e)
+    | rawPtr e _ =>
+      dsimp only [SymTy.eraseAllRegions]; rw [SymTy.substGenerics, SymTy.substGenerics, SymTy.substRegion, SymTy.substRegion]
+      exact congrArg (SymTy.rawPtr · _) (eraseAllRegions_ty_substGenerics rs ts trs e)
+    | pattern e _ =>
+      dsimp only [SymTy.eraseAllRegions]; rw [SymTy.substGenerics, SymTy.substGenerics, SymTy.substRegion, SymTy.substRegion]
+      exact congrArg (SymTy.pattern · _) (eraseAllRegions_ty_substGenerics rs ts trs e)
+    | fnPtr inputs output =>
+      simp only [SymTy.substGenerics, SymTy.eraseAllRegions, SymTy.substRegion, sr_map_attach_eq, List.map_map, Function.comp_def]
+      exact congr (congrArg SymTy.fnPtr (List.map_congr_left fun e he =>
+        have := @SymTy.mem_fnPtr_inputs_sizeOf_lt inputs output e he; eraseAllRegions_ty_substGenerics rs ts trs e))
+        (eraseAllRegions_ty_substGenerics rs ts trs output)
+    | adt id rs' ts' cs' trs' =>
+      simp only [SymTy.substGenerics, SymTy.eraseAllRegions, SymTy.substRegion, sr_map_attach_eq, List.map_map, Function.comp_def]
+      exact congr (congrArg (fun x => SymTy.adt id (rs'.map fun _ => .erased) x cs')
+        (List.map_congr_left fun e he => have := @SymTy.mem_adt_types_sizeOf_lt id rs' ts' cs' trs' e he; eraseAllRegions_ty_substGenerics rs ts trs e))
+        (List.map_congr_left fun r hr => have := @SymTy.mem_adt_traitRefs_sizeOf_lt id rs' ts' cs' trs' r hr; eraseAllRegions_tr_substGenerics rs ts trs r)
+    | traitType tr _ =>
+      dsimp only [SymTy.eraseAllRegions]; rw [SymTy.substGenerics, SymTy.substGenerics, SymTy.substRegion, SymTy.substRegion]
+      exact congrArg (SymTy.traitType · _) (eraseAllRegions_tr_substGenerics rs ts trs tr)
+  termination_by sizeOf t
+end
+
+private theorem valMatchesErasedTy_eraseAllRegions {krate : Crate} {opaqueAdts : List TypeDeclId} :
+    ∀ (fuel : Nat) (v : SymVal) (ty : SymTy),
+      valMatchesErasedTy krate opaqueAdts v ty.eraseAllRegions fuel =
+        valMatchesErasedTy krate opaqueAdts v ty fuel
+  | 0, _, _ => rfl
+  | fuel' + 1, v, ty => by
+    have heq_right : ∀ a b : SymTy,
+        eqErasedRegionsB a b.eraseAllRegions = eqErasedRegionsB a b := fun a b => by
+      dsimp only [eqErasedRegionsB]
+      change (a.eraseAllRegions == b.eraseAllRegions.eraseAllRegions) = (a.eraseAllRegions == b.eraseAllRegions)
+      rw [eraseAllRegions_ty_idem]
+    cases ty with
+    | pattern base pat =>
+      have h1 : (SymTy.pattern base pat).eraseAllRegions = .pattern base.eraseAllRegions pat := by
+        dsimp only [SymTy.eraseAllRegions]; rw [SymTy.substRegion]
+      rw [h1, valMatchesErasedTy.eq_def, valMatchesErasedTy.eq_def]; dsimp only
+      rw [valMatchesErasedTy_eraseAllRegions fuel' v base]
+      congr 1; cases v <;> try rfl
+      all_goals dsimp only; rw [← h1, heq_right]
+    | scalar s =>
+      have h1 : (SymTy.scalar s).eraseAllRegions = .scalar s := by
+        dsimp only [SymTy.eraseAllRegions]; rw [SymTy.substRegion]
+      rw [h1]
+    | fnDef fp rs =>
+      have h1 : (SymTy.fnDef fp rs).eraseAllRegions = .fnDef fp (rs.map fun _ => .erased) := by
+        dsimp only [SymTy.eraseAllRegions]; rw [SymTy.substRegion]
+      rw [h1]
+      cases v with
+      | loanShr _ snap =>
+        rw [valMatchesErasedTy.eq_def, valMatchesErasedTy.eq_def]; dsimp only
+        rw [← h1]; exact valMatchesErasedTy_eraseAllRegions fuel' snap (.fnDef fp rs)
+      | _ =>
+        rw [valMatchesErasedTy.eq_def, valMatchesErasedTy.eq_def]; try dsimp only
+        try rfl
+        all_goals rw [← h1, heq_right]
+    | rawPtr innerTy' rk =>
+      have h1 : (SymTy.rawPtr innerTy' rk).eraseAllRegions = .rawPtr innerTy'.eraseAllRegions rk := by
+        dsimp only [SymTy.eraseAllRegions]; rw [SymTy.substRegion]
+      rw [h1]
+      cases v with
+      | boxDerefPtr _ t =>
+        rw [valMatchesErasedTy.eq_def, valMatchesErasedTy.eq_def]; dsimp only
+        exact heq_right t innerTy'
+      | loanShr _ snap =>
+        rw [valMatchesErasedTy.eq_def, valMatchesErasedTy.eq_def]; dsimp only
+        rw [← h1]; exact valMatchesErasedTy_eraseAllRegions fuel' snap (.rawPtr innerTy' rk)
+      | _ =>
+        rw [valMatchesErasedTy.eq_def, valMatchesErasedTy.eq_def]; try dsimp only
+        try rfl
+        all_goals rw [← h1, heq_right]
+    | tuple ts =>
+      have h1 : (SymTy.tuple ts).eraseAllRegions = .tuple (ts.map SymTy.eraseAllRegions) := by
+        dsimp only [SymTy.eraseAllRegions]; rw [SymTy.substRegion, sr_map_attach_eq]; rfl
+      rw [h1]
+      cases v with
+      | tuple fs =>
+        rw [valMatchesErasedTy.eq_def, valMatchesErasedTy.eq_def]; dsimp only
+        simp only [List.length_map, List.zip_map_right, List.all_map, Function.comp_def]
+        exact congrArg (fs.length == ts.length && ·)
+          (congrArg (fs.zip ts).all (funext fun ⟨f, t⟩ => valMatchesErasedTy_eraseAllRegions fuel' f t))
+      | loanShr _ snap =>
+        rw [valMatchesErasedTy.eq_def, valMatchesErasedTy.eq_def]; dsimp only
+        rw [← h1]; exact valMatchesErasedTy_eraseAllRegions fuel' snap (.tuple ts)
+      | _ =>
+        rw [valMatchesErasedTy.eq_def, valMatchesErasedTy.eq_def]; try dsimp only
+        try rfl
+        all_goals rw [← h1, heq_right]
+    | array et' len =>
+      have h1 : (SymTy.array et' len).eraseAllRegions = .array et'.eraseAllRegions len := by
+        dsimp only [SymTy.eraseAllRegions]; rw [SymTy.substRegion]
+      rw [h1]
+      cases v with
+      | array et es =>
+        rw [valMatchesErasedTy.eq_def, valMatchesErasedTy.eq_def]; dsimp only
+        rw [heq_right et et']
+        exact congrArg (_ && ·)
+          (congrArg es.all (funext fun e => valMatchesErasedTy_eraseAllRegions fuel' e et'))
+      | loanShr _ snap =>
+        rw [valMatchesErasedTy.eq_def, valMatchesErasedTy.eq_def]; dsimp only
+        rw [← h1]; exact valMatchesErasedTy_eraseAllRegions fuel' snap (.array et' len)
+      | _ =>
+        rw [valMatchesErasedTy.eq_def, valMatchesErasedTy.eq_def]; try dsimp only
+        try rfl
+        all_goals rw [← h1, heq_right]
+    | slice et' =>
+      have h1 : (SymTy.slice et').eraseAllRegions = .slice et'.eraseAllRegions := by
+        dsimp only [SymTy.eraseAllRegions]; rw [SymTy.substRegion]
+      rw [h1]
+      cases v with
+      | slice et es =>
+        rw [valMatchesErasedTy.eq_def, valMatchesErasedTy.eq_def]; dsimp only
+        rw [heq_right et et']
+        exact congrArg (_ && ·)
+          (congrArg es.all (funext fun e => valMatchesErasedTy_eraseAllRegions fuel' e et'))
+      | loanShr _ snap =>
+        rw [valMatchesErasedTy.eq_def, valMatchesErasedTy.eq_def]; dsimp only
+        rw [← h1]; exact valMatchesErasedTy_eraseAllRegions fuel' snap (.slice et')
+      | _ =>
+        rw [valMatchesErasedTy.eq_def, valMatchesErasedTy.eq_def]; try dsimp only
+        try rfl
+        all_goals rw [← h1, heq_right]
+    | box innerTy =>
+      have h1 : (SymTy.box innerTy).eraseAllRegions = .box innerTy.eraseAllRegions := by
+        dsimp only [SymTy.eraseAllRegions]; rw [SymTy.substRegion]
+      rw [h1]
+      cases v with
+      | box inner =>
+        rw [valMatchesErasedTy.eq_def, valMatchesErasedTy.eq_def]; dsimp only
+        exact valMatchesErasedTy_eraseAllRegions fuel' inner innerTy
+      | loanShr _ snap =>
+        rw [valMatchesErasedTy.eq_def, valMatchesErasedTy.eq_def]; dsimp only
+        rw [← h1]; exact valMatchesErasedTy_eraseAllRegions fuel' snap (.box innerTy)
+      | _ =>
+        rw [valMatchesErasedTy.eq_def, valMatchesErasedTy.eq_def]; try dsimp only
+        try rfl
+        all_goals rw [← h1, heq_right]
+    | ref ρ t' kd =>
+      have h1 : (SymTy.ref ρ t' kd).eraseAllRegions = .ref .erased t'.eraseAllRegions kd := by
+        dsimp only [SymTy.eraseAllRegions]; rw [SymTy.substRegion]
+      rw [h1]
+      cases kd <;> cases v with
+      | borrowShr _ t | borrowFake t =>
+        rw [valMatchesErasedTy.eq_def, valMatchesErasedTy.eq_def]; try dsimp only
+        try exact heq_right t t'
+      | borrowRes _ t =>
+        rw [valMatchesErasedTy.eq_def, valMatchesErasedTy.eq_def]; try dsimp only
+        try exact heq_right t t'
+      | borrowMut _ inner =>
+        rw [valMatchesErasedTy.eq_def, valMatchesErasedTy.eq_def]; try dsimp only
+        try exact valMatchesErasedTy_eraseAllRegions fuel' inner t'
+      | loanShr _ snap =>
+        rw [valMatchesErasedTy.eq_def, valMatchesErasedTy.eq_def]; dsimp only
+        rw [← h1]; exact valMatchesErasedTy_eraseAllRegions fuel' snap (.ref ρ t' _)
+      | _ =>
+        rw [valMatchesErasedTy.eq_def, valMatchesErasedTy.eq_def]; try dsimp only
+        try rfl
+        all_goals rw [← h1, heq_right]
+    | adt tyId rs ts cs trs =>
+      have h1 : (SymTy.adt tyId rs ts cs trs).eraseAllRegions =
+          .adt tyId (rs.map fun _ => .erased) (ts.map SymTy.eraseAllRegions) cs (trs.map SymTraitRef.eraseAllRegions) := by
+        dsimp only [SymTy.eraseAllRegions]; rw [SymTy.substRegion, sr_map_attach_eq, sr_map_attach_eq]; rfl
+      rw [h1]
+      cases v with
+      | tuple fs =>
+        rw [valMatchesErasedTy.eq_def, valMatchesErasedTy.eq_def]; dsimp only
+        rw [List.length_map, List.length_map, List.length_map]
+        split <;> try rfl
+        split <;> try rfl
+        split <;> try rfl
+        split <;> try rfl
+        split <;> try rfl
+        split <;> try rfl
+        rename_i rawTys hraw
+        rw [List.length_map, List.length_map]
+        have heq_f : ∀ (fs : List SymVal),
+            (fs.zip (rawTys.map (SymTy.substGenerics (List.map (fun _ => .erased) rs)
+              (List.map SymTy.eraseAllRegions ts) (List.map SymTraitRef.eraseAllRegions trs)))).all
+              (fun (f, t) => valMatchesErasedTy krate opaqueAdts f t fuel') =
+            (fs.zip (rawTys.map (SymTy.substGenerics rs ts trs))).all
+              (fun (f, t) => valMatchesErasedTy krate opaqueAdts f t fuel') := fun fs => by
+          rw [List.zip_map_right, List.zip_map_right, List.all_map, List.all_map]
+          refine congrArg (fs.zip rawTys).all (funext fun ⟨f, r⟩ => ?_)
+          simp only [Function.comp_def, Prod.map_apply, id_eq]
+          rw [← valMatchesErasedTy_eraseAllRegions fuel' f,
+              ← valMatchesErasedTy_eraseAllRegions fuel' f (r.substGenerics rs ts trs)]
+          exact congrArg (fun x => valMatchesErasedTy krate opaqueAdts f x fuel')
+            (eraseAllRegions_ty_substGenerics rs ts trs r)
+        exact congrArg (_ && ·) (heq_f _)
+      | variant tyId' vid disc fs =>
+        rw [valMatchesErasedTy.eq_def, valMatchesErasedTy.eq_def]; dsimp only
+        rw [List.length_map, List.length_map, List.length_map]
+        split <;> try rfl
+        split <;> try rfl
+        split <;> try rfl
+        split <;> try rfl
+        split <;> try rfl
+        split <;> try rfl
+        rename_i rawTys hraw
+        rw [List.length_map, List.length_map]
+        have heq_f : ∀ (fs : List SymVal),
+            (fs.zip (rawTys.map (SymTy.substGenerics (List.map (fun _ => .erased) rs)
+              (List.map SymTy.eraseAllRegions ts) (List.map SymTraitRef.eraseAllRegions trs)))).all
+              (fun (f, t) => valMatchesErasedTy krate opaqueAdts f t fuel') =
+            (fs.zip (rawTys.map (SymTy.substGenerics rs ts trs))).all
+              (fun (f, t) => valMatchesErasedTy krate opaqueAdts f t fuel') := fun fs => by
+          rw [List.zip_map_right, List.zip_map_right, List.all_map, List.all_map]
+          refine congrArg (fs.zip rawTys).all (funext fun ⟨f, r⟩ => ?_)
+          simp only [Function.comp_def, Prod.map_apply, id_eq]
+          rw [← valMatchesErasedTy_eraseAllRegions fuel' f,
+              ← valMatchesErasedTy_eraseAllRegions fuel' f (r.substGenerics rs ts trs)]
+          exact congrArg (fun x => valMatchesErasedTy krate opaqueAdts f x fuel')
+            (eraseAllRegions_ty_substGenerics rs ts trs r)
+        exact congrArg (_ && ·) (heq_f _)
+      | loanShr _ snap =>
+        rw [valMatchesErasedTy.eq_def, valMatchesErasedTy.eq_def]; dsimp only
+        rw [← h1]; exact valMatchesErasedTy_eraseAllRegions fuel' snap (.adt tyId rs ts cs trs)
+      | _ =>
+        rw [valMatchesErasedTy.eq_def, valMatchesErasedTy.eq_def]; try dsimp only
+        try rfl
+        all_goals rw [← h1, heq_right]
+    | fnPtr inputs output =>
+      have h1 : (SymTy.fnPtr inputs output).eraseAllRegions =
+          .fnPtr (inputs.map SymTy.eraseAllRegions) output.eraseAllRegions := by
+        dsimp only [SymTy.eraseAllRegions]; rw [SymTy.substRegion, sr_map_attach_eq]; rfl
+      rw [h1]
+      cases v with
+      | loanShr _ snap =>
+        rw [valMatchesErasedTy.eq_def, valMatchesErasedTy.eq_def]; dsimp only
+        rw [← h1]; exact valMatchesErasedTy_eraseAllRegions fuel' snap (.fnPtr inputs output)
+      | _ =>
+        rw [valMatchesErasedTy.eq_def, valMatchesErasedTy.eq_def]; try dsimp only
+        try rfl
+        all_goals rw [← h1, heq_right]
+    | typeVar vid =>
+      have h1 : (SymTy.typeVar vid).eraseAllRegions = .typeVar vid := by
+        dsimp only [SymTy.eraseAllRegions]; rw [SymTy.substRegion]
+      rw [h1]
+    | traitType tr aid =>
+      have h1 : (SymTy.traitType tr aid).eraseAllRegions = .traitType tr.eraseAllRegions aid := by
+        dsimp only [SymTy.eraseAllRegions]; rw [SymTy.substRegion]; rfl
+      rw [h1]
+      cases v with
+      | loanShr _ snap =>
+        rw [valMatchesErasedTy.eq_def, valMatchesErasedTy.eq_def]; dsimp only
+        rw [← h1]; exact valMatchesErasedTy_eraseAllRegions fuel' snap (.traitType tr aid)
+      | _ =>
+        rw [valMatchesErasedTy.eq_def, valMatchesErasedTy.eq_def]; try dsimp only
+        try rfl
+        all_goals rw [← h1, heq_right]
+    | never =>
+      have h1 : SymTy.never.eraseAllRegions = .never := by
+        dsimp only [SymTy.eraseAllRegions]; rw [SymTy.substRegion]
+      rw [h1]
+
 theorem toAbs?_spec {krate : Crate} {opaqueAdts : List TypeDeclId}
     {nextId₀ nextId₁ : AbsId} {regions : List RegionVar}
     {v : SymVal} {tyHint? : Option SymTy} {As : List RegionAbs}
@@ -808,7 +1260,11 @@ theorem toAbs?_spec {krate : Crate} {opaqueAdts : List TypeDeclId}
       rcases h with ⟨As_i, next_i, hrec, rfl, rfl⟩
       obtain ⟨hi_to, hi_le, hi_rng⟩ := ih hrec
       have hnotMem : nextId₀ ∉ As_i.map RegionAbs.id := fun hm => Nat.not_succ_le_self _ (hi_rng nextId₀ hm).1
-      refine ⟨.mutBorrow nextId₀ regions ty hi_to hnotMem hmatch hreg,
+      have hmatch' : valMatchesErasedTy krate opaqueAdts inner (toAbsMutEntryTy inner ty) = true := by
+        cases inner with
+        | borrowMut _ _ => simpa [toAbsMutEntryTy, valMatchesErasedTy_eraseAllRegions] using hmatch
+        | _ => exact hmatch
+      refine ⟨.mutBorrow nextId₀ regions (toAbsMutEntryTy inner ty) hi_to hnotMem hmatch' hreg,
         Nat.le_trans (Nat.le_succ _) hi_le,
         fun id hid => by simp at hid; subst hid; exact ⟨Nat.le_refl _, Nat.lt_of_lt_of_le (Nat.lt_succ_self _) hi_le⟩⟩
     | symB σ ty =>
@@ -1586,6 +2042,68 @@ end SplitProjAndExpandEnum
 
 section StateRelSection
 
+def hasInnerInBackingParent (Ω : SymState) (C : RegionAbs) (r : RegionVar) : Bool :=
+  Ω.abs.any fun P =>
+    C.parents.contains P.id &&
+    (!P.canEnd || P.entries.any fun
+      | .borrowMut _ v =>
+        match v.absBorrowMutPointeeTy? with
+        | some ty => ty.hasBorrows && (ty.giveBackSlotTy? [r]).isSome
+        | none => false
+      | _ => false)
+
+def hasInnerOutBackingParent (Ω : SymState) (P : RegionAbs) (r : RegionVar) : Bool :=
+  Ω.abs.any fun Al =>
+    P.parents.contains Al.id &&
+    (!Al.canEnd || Al.entries.any fun
+      | .loanMut _ ty => ty.hasBorrows && (ty.giveBackSlotTy? [r]).isSome
+      | _ => false)
+
+def absHoldsNestedFor (A : RegionAbs) (r : RegionVar) : Bool :=
+  A.entries.any fun
+    | .loanMut _ ty => ty.hasBorrows && (ty.giveBackSlotTy? [r]).isSome
+    | .borrowMut _ v =>
+      match v.absBorrowMutPointeeTy? with
+      | some ty => ty.hasBorrows && (ty.giveBackSlotTy? [r]).isSome
+      | none => false
+    | _ => false
+
+def noCrossWireMerge (Ω : SymState) (A₁ A₂ : RegionAbs) : Bool :=
+  let noCancel := A₁.regions.all fun r =>
+    if r != .erased && A₂.regions.contains r then
+      !(hasInnerOutBackingParent Ω A₂ r && hasInnerInBackingParent Ω A₁ r) &&
+      !(hasInnerOutBackingParent Ω A₁ r && hasInnerInBackingParent Ω A₂ r)
+    else true
+  let noChildAdopt := Ω.abs.all fun C =>
+    if C.id != A₁.id && C.id != A₂.id then
+      (!(C.parents.contains A₂.id && !C.parents.contains A₁.id) ||
+        !C.regions.any fun r => r != .erased && absHoldsNestedFor A₁ r) &&
+      (!(C.parents.contains A₁.id && !C.parents.contains A₂.id) ||
+        !C.regions.any fun r => r != .erased && absHoldsNestedFor A₂ r)
+    else true
+  let noParentAdopt := Ω.abs.all fun P =>
+    if P.id != A₁.id && P.id != A₂.id then
+      (!(A₁.parents.contains P.id && !A₂.parents.contains P.id) ||
+        !A₂.regions.any fun r => r != .erased && !A₁.regions.contains r && absHoldsNestedFor P r) &&
+      (!(A₂.parents.contains P.id && !A₁.parents.contains P.id) ||
+        !A₁.regions.any fun r => r != .erased && !A₂.regions.contains r && absHoldsNestedFor P r)
+    else true
+  noCancel && noChildAdopt && noParentAdopt
+
+def entryIsNestedMutBor : AbsProjEntry → Bool
+  | .borrowMut _ v =>
+    match v.absBorrowMutPointeeTy? with
+    | some ty => ty.hasBorrows
+    | none => false
+  | _ => false
+
+def noDualNestedMutBorPostCancel (Ω : SymState) (A₁ A₂ : RegionAbs) : Bool :=
+  if !(A₁.canEnd && A₂.canEnd) then true
+  else
+    let Ω_rem := (Ω.removeAbs A₁.id).removeAbs A₂.id
+    let rem := applyMultiCancel Ω_rem A₁.entries A₂.entries
+    !(rem.1.any entryIsNestedMutBor && rem.2.any entryIsNestedMutBor)
+
 /-- High-level symbolic state refinement step descriptor (`StateRelStep`). -/
 inductive StateRelStep where
   | valToSym              (h : SymHole) (σ : SymId) (ty : SymTy)
@@ -1743,7 +2261,9 @@ inductive StateRelStepRel (krate : Crate) (opaqueAdts : List TypeDeclId := []) :
       (hacyc : Ω.parentsReachable A₁.id A₂.id = false ∧ Ω.parentsReachable A₂.id A₁.id = false)
       (hfresh : ((Ω.removeAbs A₁.id).removeAbs A₂.id).AbsIdFresh A_merged.id)
       (hmerge : MergeAbs A₁ A₂ A_merged)
-      (hnoUncancMut : ∀ ℓ, A₁.containsLoanMut ℓ = true → A₂.containsBorrowMut ℓ = true → A_merged.containsLoanMut ℓ = false)
+      (hnoUncancMut :
+        (∀ ℓ, A₁.containsLoanMut ℓ = true → A₂.containsBorrowMut ℓ = true → A_merged.containsLoanMut ℓ = false) ∧
+        (∀ ℓ, A₂.containsLoanMut ℓ = true → A₁.containsBorrowMut ℓ = true → A_merged.containsLoanMut ℓ = false))
       (hnoUncancProj : hasUncancProj A₁ A₂ A_merged = false ∧ hasUncancProj A₂ A₁ A_merged = false)
       (hnoDupMut : ∀ ℓ, A₁.containsLoanMut ℓ = true → A_merged.containsLoanMut ℓ = false →
         ((Ω.removeAbs A₁.id).removeAbs A₂.id).LoanFresh ℓ ∧ A_merged.containsLoan ℓ = false)
@@ -1760,7 +2280,9 @@ inductive StateRelStepRel (krate : Crate) (opaqueAdts : List TypeDeclId := []) :
       (hnoIndirect : ∀ p ∈ A₁.parents, p ≠ A₂.id → Ω.parentsReachable p A₂.id = false)
       (hfresh : ((Ω.removeAbs A₁.id).removeAbs A₂.id).AbsIdFresh A_merged.id)
       (hmerge : MergeAbs { A₁ with parents := A₁.parents.filter (· != A₂.id) } A₂ A_merged)
-      (hnoUncancMut : ∀ ℓ, A₁.containsLoanMut ℓ = true → A₂.containsBorrowMut ℓ = true → A_merged.containsLoanMut ℓ = false)
+      (hnoUncancMut :
+        (∀ ℓ, A₁.containsLoanMut ℓ = true → A₂.containsBorrowMut ℓ = true → A_merged.containsLoanMut ℓ = false) ∧
+        (∀ ℓ, A₂.containsLoanMut ℓ = true → A₁.containsBorrowMut ℓ = true → A_merged.containsLoanMut ℓ = false))
       (hnoUncancProj : hasUncancProj A₁ A₂ A_merged = false)
       (hnoDupMut : ∀ ℓ, A₁.containsLoanMut ℓ = true → A_merged.containsLoanMut ℓ = false →
         ((Ω.removeAbs A₁.id).removeAbs A₂.id).LoanFresh ℓ ∧ A_merged.containsLoan ℓ = false)
@@ -1775,7 +2297,11 @@ inductive StateRelStepRel (krate : Crate) (opaqueAdts : List TypeDeclId := []) :
       (hes : A.entries = pre ++ [.loanShr ℓ snap] ++ suf) (hlen : pre.length = idx)
       (hnoBor : ¬ Ω.containsBorrowShrRes ℓ) (hdrop : snap.isShrDropVal = true)
       (hfresh : (Ω.updateAbsEntries A.id (pre ++ suf)).LoanFresh ℓ)
-      (hbacked : ∀ ℓ₂ ∈ shrBorrowsInVal snap, (Ω.updateAbsEntries A.id (pre ++ suf)).containsLoanShr ℓ₂) :
+      (hbacked : ∀ ℓ₂ ∈ shrBorrowsInVal snap,
+        (Ω.updateAbsEntries A.id (pre ++ suf)).containsLoanShr ℓ₂ ∧
+        ((Ω.updateAbsEntries A.id (pre ++ suf)).hasSymBOrProjBorrows = true →
+          (Ω.updateAbsEntries A.id (pre ++ suf)).containsBorrowShr ℓ₂))
+      (hnoSymB : Ω.hasSymBOrProjBorrows = false) :
       StateRelStepRel krate opaqueAdts Ω (.absEndSharedLoanDrop A.id idx) (Ω.updateAbsEntries A.id (pre ++ suf))
   | absEndDupSharedBorrow {Ω : SymState} {A : RegionAbs} {idx : Nat} {ℓ : LLBC.Loan}
       {ty₁ ty₂ : SymTy} {pre suf : List AbsProjEntry}
@@ -1840,12 +2366,19 @@ private def mergeAbsCond (Ω : SymState) (A₁ A₂ : RegionAbs) (aid₁ aid₂ 
     if A_merged.containsLoanMut ℓ then true else !Ω_rem.hasLoan ℓ && !A_merged.containsLoan ℓ
   let dupShrOk := A₂.entries.all fun e => (shrBorrowsInAbsEntry e ++ resBorrowsInAbsEntry e).all fun ℓ =>
     if A_merged.containsBorrowShrRes ℓ then true else !Ω_rem.hasLoanShr ℓ
+  let noUncancMut :=
+    !(A₁.entries.any fun e => (mutLoansInAbsEntry e).any fun ℓ => A₂.containsBorrowMut ℓ && A_merged.containsLoanMut ℓ) &&
+    !(A₂.entries.any fun e => (mutLoansInAbsEntry e).any fun ℓ => A₁.containsBorrowMut ℓ && A_merged.containsLoanMut ℓ)
+  let nonEndGuards :=
+    (A₁.canEnd || A₂.canEnd) &&
+    (A₁.canEnd || (newAid == aid₁ && A₂.parents.isEmpty && Ω.abs.all (fun B => !B.parents.contains aid₂))) &&
+    (A₂.canEnd || (newAid == aid₂ && A₁.parents.isEmpty && Ω.abs.all (fun B => !B.parents.contains aid₁)))
   A₁.id == aid₁ && A₂.id == aid₂ && decide (aid₁ ≠ aid₂) &&
     decide (Ω.UniqueAbsAt aid₁) && decide (Ω.UniqueAbsAt aid₂) && !Ω_rem.hasAbsId newAid &&
     A₁.regions.all (· != .erased) && A₂.regions.all (· != .erased) && acycOk &&
-    !(A₁.entries.any fun e => (mutLoansInAbsEntry e).any fun ℓ => A₂.containsBorrowMut ℓ && A_merged.containsLoanMut ℓ) &&
+    noUncancMut &&
     !hasUncancProj A₁ A₂ A_merged && (isParentChild || !hasUncancProj A₂ A₁ A_merged) &&
-    dupMutOk && dupShrOk
+    dupMutOk && dupShrOk && nonEndGuards && noCrossWireMerge Ω A₁ A₂ && noDualNestedMutBorPostCancel Ω A₁ A₂
 
 private def evalMergeAbs? (Ω : SymState) (aid₁ aid₂ newAid : AbsId) (isParentChild : Bool) : Option SymState :=
   match Ω.findAbs? aid₁, Ω.findAbs? aid₂ with
@@ -2013,8 +2546,9 @@ def applyStateRelStep? (krate : Crate) (opaqueAdts : List TypeDeclId := [])
         match splitListAt? A.entries idx with
         | some (pre, .loanShr ℓ snap, suf) =>
           let Ω' := Ω.updateAbsEntries aid (pre ++ suf)
-          if !Ω.hasBorrowShrRes ℓ && snap.isShrDropVal && !Ω'.hasLoan ℓ &&
-             (shrBorrowsInVal snap).all (Ω'.hasLoanShr ·) then some Ω' else none
+          if !Ω.hasSymBOrProjBorrows && !Ω.hasBorrowShrRes ℓ && snap.isShrDropVal && !Ω'.hasLoan ℓ &&
+             (shrBorrowsInVal snap).all (fun ℓ₂ =>
+               Ω'.hasLoanShr ℓ₂ && (!Ω'.hasSymBOrProjBorrows || Ω'.hasBorrowShr ℓ₂)) then some Ω' else none
         | _ => none
       else none
     | none => none
@@ -2109,16 +2643,16 @@ private theorem evalMergeAbs?_sound {krate : Crate} {opaqueAdts : List TypeDeclI
         | false =>
           simp only [mergeAbsCond, Bool.false_eq_true, ↓reduceIte, Bool.false_or, Bool.and_eq_true,
             Bool.not_eq_true', beq_iff_eq, decide_eq_true_eq, List.contains_eq_mem, decide_eq_false_iff_not] at hc
-          rcases hc with ⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨rfl, rfl⟩, hne⟩, hu₁⟩, hu₂⟩, hfNew⟩, hreg₁⟩, hreg₂⟩, ⟨⟨⟨hn21, hn12⟩, hr12⟩, hr21⟩⟩, hnoMut⟩, hnoP₁⟩, hnoP₂⟩, hdMut⟩, hdShr⟩
+          rcases hc with ⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨rfl, rfl⟩, hne⟩, hu₁⟩, hu₂⟩, hfNew⟩, hreg₁⟩, hreg₂⟩, ⟨⟨⟨hn21, hn12⟩, hr12⟩, hr21⟩⟩, ⟨hnoMut₁, hnoMut₂⟩⟩, hnoP₁⟩, hnoP₂⟩, hdMut⟩, hdShr⟩, _⟩, _⟩, _⟩
           exact .mergeAbs hfa₁ hfa₂ hne hu₁ hu₂ ⟨hr12, hr21⟩
             ((_root_.Aeneas.Sym.SymState.hasAbsId_false_iff_absIdFresh _ _).mp hfNew)
             (mergeAbs_of_applyMultiCancel hne ⟨hn21, hn12⟩ ⟨hreg₁, hreg₂⟩)
-            (noUncancMut_sound hnoMut) ⟨hnoP₁, hnoP₂⟩
+            ⟨noUncancMut_sound hnoMut₁, noUncancMut_sound hnoMut₂⟩ ⟨hnoP₁, hnoP₂⟩
             (dupMutOk_sound hdMut) (dupShrOk_sound hdShr)
         | true =>
           simp only [mergeAbsCond, ↓reduceIte, Bool.true_or, and_true, Bool.and_eq_true,
             Bool.not_eq_true', beq_iff_eq, decide_eq_true_eq, List.contains_eq_mem, decide_eq_false_iff_not] at hc
-          rcases hc with ⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨rfl, rfl⟩, hne⟩, hu₁⟩, hu₂⟩, hfNew⟩, hreg₁⟩, hreg₂⟩, ⟨⟨⟨h12, hn21⟩, hr21⟩, hnoInd⟩⟩, hnoMut⟩, hnoP₁⟩, hdMut⟩, hdShr⟩
+          rcases hc with ⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨rfl, rfl⟩, hne⟩, hu₁⟩, hu₂⟩, hfNew⟩, hreg₁⟩, hreg₂⟩, ⟨⟨⟨h12, hn21⟩, hr21⟩, hnoInd⟩⟩, ⟨hnoMut₁, hnoMut₂⟩⟩, hnoP₁⟩, hdMut⟩, hdShr⟩, _⟩, _⟩, _⟩
           have hnoIndirect : ∀ p ∈ A₁.parents, p ≠ A₂.id → Ω.parentsReachable p A₂.id = false := by
             intro p hp hne_p
             have hp' := List.all_eq_true.mp hnoInd p hp
@@ -2132,7 +2666,7 @@ private theorem evalMergeAbs?_sound {krate : Crate} {opaqueAdts : List TypeDeclI
             hne hwaits ⟨hreg₁, hreg₂⟩
           exact .mergeParentChild hfa₁ hfa₂ hne h12 hn21 hu₁ hu₂ hr21 hnoIndirect
             ((_root_.Aeneas.Sym.SymState.hasAbsId_false_iff_absIdFresh _ _).mp hfNew)
-            hm (noUncancMut_sound hnoMut) hnoP₁
+            hm ⟨noUncancMut_sound hnoMut₁, noUncancMut_sound hnoMut₂⟩ hnoP₁
             (dupMutOk_sound hdMut) (dupShrOk_sound hdShr)
 
 theorem applyStateRelStep?_sound {krate : Crate} {opaqueAdts : List TypeDeclId}
@@ -2269,9 +2803,15 @@ theorem applyStateRelStep?_sound {krate : Crate} {opaqueAdts : List TypeDeclId}
     injection h with hEq; subst hEq
     obtain ⟨hes, hlen⟩ := splitListAt?_eq_some_iff.mp hsp
     exact .absEndSharedLoanDrop hA hu (by simpa using hes) hlen
-      (fun hb => by rw [(Ω.hasBorrowShrRes_iff_containsBorrowShrRes ℓ).mpr hb] at hc₂; cases hc₂.1.1.1)
+      (fun hb => by rw [(Ω.hasBorrowShrRes_iff_containsBorrowShrRes ℓ).mpr hb] at hc₂; cases hc₂.1.1.1.2)
       hc₂.1.1.2 (((Ω.updateAbsEntries A.id (pre ++ suf)).hasLoan_false_iff_loanFresh ℓ).mp hc₂.1.2)
-      (fun ℓ₂ hmem => ((Ω.updateAbsEntries A.id (pre ++ suf)).hasLoanShr_iff_containsLoanShr ℓ₂).mp (hc₂.2 ℓ₂ hmem))
+      (fun ℓ₂ hmem => by
+        have h₂ := hc₂.2 ℓ₂ hmem
+        simp only [Bool.or_eq_true, Bool.not_eq_true'] at h₂
+        exact ⟨((Ω.updateAbsEntries A.id (pre ++ suf)).hasLoanShr_iff_containsLoanShr ℓ₂).mp h₂.1,
+          fun hsb => ((Ω.updateAbsEntries A.id (pre ++ suf)).hasBorrowShr_iff_containsBorrowShr ℓ₂).mp
+            (h₂.2.elim (fun hf => by rw [hsb] at hf; cases hf) id)⟩)
+      hc₂.1.1.1.1
   | absEndDupSharedBorrow aid idx =>
     simp only [applyStateRelStep?] at h; split at h <;> try contradiction
     rename_i A hA; split at h <;> try contradiction

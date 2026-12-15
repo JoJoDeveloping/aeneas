@@ -1008,7 +1008,7 @@ theorem PartialStateWF.stateRelStep {krate : Crate} {opaqueAdts : List TypeDeclI
     exact srelWF_partialStateWF_merge_aux hwf hA₁ hA₂ hne huniq₁ huniq₂ hfresh
       (B₁ := { A₁ with parents := A₁.parents.filter (· != A₂.id) }) rfl rfl (Or.inr rfl)
       hmerge hnoIndirect hnoBack
-  | @absEndSharedLoanDrop A idx ℓ snap pre suf hA huniq hes _ _ _ _ =>
+  | @absEndSharedLoanDrop A idx ℓ snap pre suf hA huniq hes _ _ _ _ _ _ =>
     have hAWF := hwf.absWF A (List.mem_of_find?_eq_some hA)
     refine srelWF_partialStateWF_updateAbsEntries_shrink hwf hA huniq
       (fun x hx => hAWF.entriesWF x (hes ▸ (List.mem_append.mp hx).elim
@@ -2169,8 +2169,8 @@ theorem CountingWF.stateRelStep {krate : Crate} {opaqueAdts : List TypeDeclId}
   | @mergeParentChild A₁ A₂ A_merged hA₁ hA₂ hne _ _ huniq₁ huniq₂ _ _ hfresh hmerge _ _ _ _ =>
     exact MergeAbs.countingWF hc hA₁ hA₂ hne huniq₁ huniq₂ hfresh
       (B₁ := { A₁ with parents := A₁.parents.filter (· != A₂.id) }) rfl rfl rfl hmerge
-  | absEndSharedLoanDrop hA huniq hes _ hnoBor hdrop hfresh hbacked =>
-    exact srelWF_countingWF_absEndSharedLoanDrop hc hA huniq hes hnoBor hdrop hfresh hbacked
+  | absEndSharedLoanDrop hA huniq hes _ hnoBor hdrop hfresh hbacked _ =>
+    exact srelWF_countingWF_absEndSharedLoanDrop hc hA huniq hes hnoBor hdrop hfresh (fun ℓ₂ hm => (hbacked ℓ₂ hm).1)
   | @absEndDupSharedBorrow A idx ℓ ty₁ ty₂ pre suf hA huniq hes _ hloan =>
     have hperm : A.entries.Perm (.borrowShr ℓ ty₂ :: (pre ++ [.borrowShr ℓ ty₁] ++ suf)) := by
       rw [hes]

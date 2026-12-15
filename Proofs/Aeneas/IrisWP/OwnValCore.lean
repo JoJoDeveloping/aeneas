@@ -1310,6 +1310,13 @@ mutual
             ownValLoanFracListCore env L Γ Γ_symB S γt allowSymB F 0 es (List.replicate es.length elemTy') vs
           else iprop(⌜False⌝)
         | _ => iprop(⌜False⌝)
+      | .array elemTy' len =>
+        match v_llbc with
+        | .array vs =>
+          if es.length == len && vs.length == es.length then
+            ownValLoanFracListCore env L Γ Γ_symB S γt allowSymB F 0 es (List.replicate es.length elemTy') vs
+          else iprop(⌜False⌝)
+        | _ => iprop(⌜False⌝)
       | _ => iprop(⌜False⌝)
     | .box inner =>
       match τ with
@@ -1338,7 +1345,7 @@ mutual
                   ⌜p_thin.ptr.metadata = none ∧
                     p'.ptr = ThinPointer.widen p_thin.ptr.thin_pointer (some (.ElementCount (Int.ofNat N))) ∧
                     p'.aligned = p_thin.aligned ∧
-                    (match inner with | .slice _ es => es.length = N | _ => False) ∧
+                    (match inner with | .slice _ es => es.length = N | .sym _ _ | .symB _ _ | .ignored _ => True | _ => False) ∧
                     (∀ elemMiniTy, I.resolvedTy.ty = .Slice elemMiniTy →
                       arrMiniTy = .Array elemMiniTy (Int.ofNat N))⌝) ∗
               I.ownPlace γt p' v_in ∗
@@ -1563,6 +1570,15 @@ mutual
       | slice elemTy' =>
         cases v_llbc with
         | slice vs =>
+          dsimp only; split
+          · exact ownValLoanFracListCore_allowSymB_irrel env L Γ Γ_symB S γt F 0 es
+              (List.replicate es.length elemTy') vs
+              (hasNoSymB_list_mem (by simpa [SymVal.hasNoSymB] using hno))
+          · rfl
+        | _ => rfl
+      | array elemTy' len =>
+        cases v_llbc with
+        | array vs =>
           dsimp only; split
           · exact ownValLoanFracListCore_allowSymB_irrel env L Γ Γ_symB S γt F 0 es
               (List.replicate es.length elemTy') vs
@@ -1895,6 +1911,14 @@ theorem OwnValLoanFrac_slice_iff (elemTy elemTy' : SymTy) (es : List SymVal) (vs
   unfold OwnValLoanFrac OwnValLoanFracList; rw [ownValLoanFracCore.eq_def]
   exact ite_beq_sep_iff _ _ _
 
+@[simp] theorem OwnValLoanFrac_slice_at_array_iff (elemTy elemTy' : SymTy) (es : List SymVal)
+    (len : Nat) (vs : List LLBCVal) :
+    OwnValLoanFrac env L Γ Γ_symB S γt F (.slice elemTy es) (.array elemTy' len) (.array vs) ⊣⊢@{IProp GF}
+      ⌜es.length = len ∧ vs.length = es.length⌝ ∗
+        OwnValLoanFracList env L Γ Γ_symB S γt F 0 es (List.replicate es.length elemTy') vs := by
+  unfold OwnValLoanFrac OwnValLoanFracList; rw [ownValLoanFracCore.eq_def]
+  exact ite_beq_and_sep_iff _ _ _ _
+
 theorem OwnValLoanFrac_box_iff (inner : SymVal) (innerTy : SymTy)
     (p_heap : MrPlace) (inner_v : LLBCVal) :
     OwnValLoanFrac env L Γ Γ_symB S γt F (.box inner) (.box innerTy) (.box p_heap inner_v) ⊣⊢@{IProp GF}
@@ -1954,7 +1978,7 @@ theorem OwnValLoanFrac_borrowMut_unsized_iff (ℓ : LLBC.Loan) (inner : SymVal)
             ⌜p_thin.ptr.metadata = none ∧
               p'.ptr = ThinPointer.widen p_thin.ptr.thin_pointer (some (.ElementCount (Int.ofNat N))) ∧
               p'.aligned = p_thin.aligned ∧
-              (match inner with | .slice _ es => es.length = N | _ => False) ∧
+              (match inner with | .slice _ es => es.length = N | .sym _ _ | .symB _ _ | .ignored _ => True | _ => False) ∧
               (∀ elemMiniTy, I.resolvedTy.ty = .Slice elemMiniTy →
                 arrMiniTy = .Array elemMiniTy (Int.ofNat N))⌝) ∗
         I.ownPlace γt p' v_in ∗
@@ -1991,7 +2015,7 @@ theorem OwnValLoanFrac_borrowMut_unsized_of_wide (ℓ ℓ_w : LLBC.Loan) (inner 
     (hmeta : p_thin.ptr.metadata = none)
     (hwiden : p'.ptr = ThinPointer.widen p_thin.ptr.thin_pointer (some (.ElementCount (Int.ofNat N))))
     (hal : p'.aligned = p_thin.aligned)
-    (hlen : match inner with | .slice _ es => es.length = N | _ => False)
+    (hlen : match inner with | .slice _ es => es.length = N | .sym _ _ | .symB _ _ | .ignored _ => True | _ => False)
     (harrTy : ∀ elemMiniTy, I.resolvedTy.ty = .Slice elemMiniTy →
       arrMiniTy = .Array elemMiniTy (Int.ofNat N)) :
     (ℓ_w ↦addr p') ∗ (L ℓ ↦addr p_thin) ∗
